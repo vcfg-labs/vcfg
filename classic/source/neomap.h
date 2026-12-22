@@ -598,10 +598,20 @@ static void neo_ps5_find(void)
     for (uint32_t k = 0; k < 24u && vcfg_va_readable((uintptr_t)fn, 24); k++) snprintf(hex + 2u * k, 3, "%02x", ((const uint8_t *)fn)[k]);
     STAGE("NEOMAP: %s: found %s, slot 0x%llx, its code %s", k_neo_fn[NEO_PS5], how, at ? at + 0x400000ull : 0ull, hex);
 }
+static void neo_imports(void)   // the functions gi_slots looks for, but "is this a PS5?" (neo_ps5_find)
+{
+    void *has = NULL;
+    g_neo_imp[0].fn = (uintptr_t)sceKernelIsNeoMode;
+    if (sceKernelDlsym(NEO_LIBKERNEL, k_neo_fn[1], &has) == 0) g_neo_imp[1].fn = (uintptr_t)has;
+    for (int i = NEO_I_CLOCK; i < NEO_I_VIDEO; i++) if (sceKernelDlsym(NEO_LIBKERNEL, k_neo_clock[i - NEO_I_CLOCK], &has) == 0) g_neo_imp[i].fn = (uintptr_t)has;
+    g_neo_imp[NEO_I_VIDEO].fn = (uintptr_t)sceVideoOutOpen;
+    g_neo_imp[NEO_I_VIDEO + 1].fn = (uintptr_t)sceVideoOutRegisterBuffers;
+    g_neo_imp[NEO_I_DLSYM].fn = (uintptr_t)sceKernelDlsym;
+}
 static void neo_boot(void)   // plugin_load, after uc_boot
 {
     Ps4Stat st;
-    void *has = NULL, *hk = (void *)&neo_slot_hook, *yes = (void *)&neo_ps5_hook, *byname = (void *)&neo_dlsym_hook;
+    void *hk = (void *)&neo_slot_hook, *yes = (void *)&neo_ps5_hook, *byname = (void *)&neo_dlsym_hook;
     uint64_t self;
     g_neo_census = ps4_stat(LOG_DIR "/neomap", &st) == 0;
     if (!g_neo_census && !g_uc_cmd.nneo && !g_uc_cmd.ps5) return;
@@ -609,12 +619,7 @@ static void neo_boot(void)   // plugin_load, after uc_boot
     __asm__ volatile(".byte " NEO_STR(NEO_SELF) : "=a"(self));   // what the counters will note
     g_neo_main = self == (uint64_t)(uintptr_t)scePthreadSelf() ? self : 0u;
     g_neo_want = 200u;
-    g_neo_imp[0].fn = (uintptr_t)sceKernelIsNeoMode;
-    if (sceKernelDlsym(NEO_LIBKERNEL, k_neo_fn[1], &has) == 0) g_neo_imp[1].fn = (uintptr_t)has;
-    for (int i = NEO_I_CLOCK; i < NEO_I_VIDEO; i++) if (sceKernelDlsym(NEO_LIBKERNEL, k_neo_clock[i - NEO_I_CLOCK], &has) == 0) g_neo_imp[i].fn = (uintptr_t)has;
-    g_neo_imp[NEO_I_VIDEO].fn = (uintptr_t)sceVideoOutOpen;
-    g_neo_imp[NEO_I_VIDEO + 1].fn = (uintptr_t)sceVideoOutRegisterBuffers;
-    g_neo_imp[NEO_I_DLSYM].fn = (uintptr_t)sceKernelDlsym;
+    neo_imports();
     neo_ps5_find();
     int ok = neo_scan();
     if (!ok) STAGE("NEOMAP: the game's import of the question is not there at the start%s", g_uc_cmd.nneo ? ": UNCAP neo does nothing" : ", looking again later");

@@ -315,6 +315,7 @@ static void rm_blame(void)
     if (n > 0) sceKernelWrite(fd, t, (size_t)n < sizeof(t) ? (size_t)n : sizeof(t) - 1u);
     sceKernelClose(fd);
 }
+static int g_rm_excused;   // uncap_auto.h, just before: the last start died of a change on trial there, so a proven size is not blamed
 // plugin_load, before the first self-healer reads its marks. No record: one refused open.
 static void rm_last_start(void)
 {
@@ -326,6 +327,7 @@ static void rm_last_start(void)
     for (int i = 0; i < g_rm.n; i++) {
         RmRec *r = &g_rm.rec[i];
         int k = r->open, proven = rm_proven(r, k, r->mode), seen = r->seen, crash = sig && sig != r->crash, died;
+        if (g_rm_excused && proven) { crash = 0; r->seen = 1; }
         int s = rm_settle(r, crash, &died);
         if (!s) continue;
         STAGE("RENDER MODE: the last start at %ux%u with candidate %d (%s): %s%s -> %s", k_rm_w[r->mode], k_rm_h[r->mode], k,

@@ -1,0 +1,727 @@
+#!/usr/bin/env python3
+"""UNCAP AUTO (feat120 AUTO): the menu row "Unlock FPS" (classic/source/uncap_auto.h, config key uncap_auto).
+
+render_scale.h, render_mode.h, uncap.h, neomap.h and uncap_auto.h are compiled unchanged around a small console (files in
+memory with a disk behind them, a clock, a game image of made-up machine code). A "start" is what plugin_load and the io
+thread do. The game's rate, picture and end depend on which of its functions are told "this is a Pro".
+A. the rule: images of random functions, each with a known set of evidence; the candidates have to be the ones, and in the
+   order, that follow from how the image was made. A frame rate alone, a larger picture, the video output, a function that
+   only hands the answer on, evidence too far away or in the next function, another question: no candidate.
+B. off: nothing read, scanned or written; a PS4 Pro the same.
+C. the first start: limited, no limit, never judged, held by the plugin itself; it never changes the game.
+D. every line of the verdict table, before and after a verdict, and how many starts change the game.
+E. the record: every cut, damaged copies, another title, an update of the game, a disk that cannot be written.
+F. the power goes at every single write, before it and in the middle of it: the game is never changed without the mark on
+   the disk, and the search ends at the same place.
+G. a flag file, the census, a render size on trial or proven; the self-healers are not told about a start on trial.
+H. the texts of the row and its place in the menu.
+Then the same program with broken copies of the headers has to fail.
+"""
+import concurrent.futures
+import json
+import pathlib
+import re
+import subprocess
+import sys
+
+ROOT = pathlib.Path(__file__).resolve().parents[2]
+SRC = ROOT / "classic" / "source"
+LLVM = pathlib.Path(json.loads((ROOT / "config.json").read_text(encoding="utf-8"))["llvm_bin"])
+OUT = ROOT / "build" / "tests" / "uncap_auto"
+
+
+def read(name: str) -> str:
+    return (SRC / name).read_text(encoding="utf-8", errors="replace").replace("\r\n", "\n")
+
+
+def fn(s: str, head: str) -> str:
+    a = s.index(head)
+    return s[a:s.index("\n}\n", a) + 3]
+
+
+MAIN, UPS, RSCALE, RMODE, UAUTO = read("main.c"), read("upscale.h"), read("render_scale.h"), read("render_mode.h"), read("uncap_auto.h")
+RSCALE = RSCALE[:RSCALE.index("static const VoAttr *rs_scanout_note(")]
+heal = MAIN[MAIN.index("/* beta heal core */"):MAIN.index("/* end beta heal core */")]
+gate = MAIN[MAIN.index("/* mem gate core */"):MAIN.index("/* end mem gate core */")]
+ups = (UPS[UPS.index("typedef struct { int on; uint32_t c100; } UpsCfg;"):UPS.index("// Which scan-outs the stage takes")]
+       + fn(UPS, "static int ups_size_ok(") + "static int g_ups_auto = 0;\n")
+real = "".join(fn(MAIN, h) for h in ("static uint32_t fnv1a_bytes(", "static int flag_fd_text(", "static int mem_read_text("))
+marker = fn(MAIN, "static void safe_path(") + fn(MAIN, "static int safe_marker(") + fn(MAIN, "static int beta_exp_write(")
+
+PRE = r"""
+#include <stdarg.h>
+#include <stdint.h>
+#include <stddef.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#define LOG_DIR "/data/bb_probe"
+#define INJECT_AFTER_FLIPS 120
+#define VM_PROT_READ 1
+#define VM_PROT_WRITE 2
+#define VM_PROT_ALL 7
+#define VCFG_IS_BETA 1
+#define UPS_OUT_W 1920u
+#define UPS_OUT_H 1080u
+#define NEO_SELF 0x65, 0x48, 0x8B, 0x04, 0x25, 0x30, 0x00, 0x00, 0x00   /* mov rax, gs:[0x30]: the thread, as Windows has it */
+__declspec(dllimport) void *VirtualAlloc(void *, size_t, unsigned long, unsigned long);
+/* files in memory; data = what a program reads, disk = what is left when the power goes. The mark of a write: `cut` */
+typedef struct { char path[96]; char data[2048], disk[2048]; long n, dn, mtime; int used; } F;
+static F g_fs[24];
+static struct { int f; long pos; } g_fd[8];
+static long g_mt = 100;
+static int g_opens, g_writes, g_pages, g_modlists, g_readonly, g_refuse;
+static int g_ops, g_cut, g_half, g_dead;               /* disk operations so far; the one the power goes at; in its middle */
+static F *fs_find(const char *p) { for (int i = 0; i < 24; i++) if (g_fs[i].used && !strcmp(g_fs[i].path, p)) return &g_fs[i]; return 0; }
+static int gone(void) { if (!g_dead && g_cut && ++g_ops == g_cut) g_dead = 1; return g_dead; }
+static int sceKernelOpen(const char *p, int flags, int mode)
+{
+    F *f = fs_find(p);
+    g_opens++;
+    if (flags && (g_readonly || gone())) return -1;
+    if (!f && !flags) return -1;
+    for (int i = 0; !f; i++) if (!g_fs[i].used) { f = &g_fs[i]; memset(f, 0, sizeof(*f)); f->used = 1; snprintf(f->path, 96, "%s", p); }
+    if (flags) { f->n = f->dn = 0; f->mtime = ++g_mt; g_writes++; }
+    for (int i = 0; i < 8; i++) if (g_fd[i].f == 0) { g_fd[i].f = (int)(f - g_fs) + 1; g_fd[i].pos = 0; return i + 3; }
+    return -1;
+}
+static long sceKernelRead(int fd, void *b, size_t n)
+{
+    F *f = &g_fs[g_fd[fd - 3].f - 1]; long k = f->n - g_fd[fd - 3].pos;
+    if (k > (long)n) k = (long)n;
+    memcpy(b, f->data + g_fd[fd - 3].pos, (size_t)k); g_fd[fd - 3].pos += k;
+    return k;
+}
+static long sceKernelWrite(int fd, const void *b, size_t n)
+{
+    F *f = &g_fs[g_fd[fd - 3].f - 1];
+    const int was = g_dead;
+    if (f->n + (long)n >= (long)sizeof(f->data)) return -1;
+    if (gone()) { if (!was && g_half) { memcpy(f->disk, b, n / 2); f->dn = (long)(n / 2); } return -1; }
+    memcpy(f->data + f->n, b, n); f->n += (long)n; f->data[f->n] = 0; f->mtime = ++g_mt;
+    memcpy(f->disk, f->data, (size_t)f->n / 3); f->dn = f->n / 3;                  /* until the fsync a part of it at most */
+    return (long)n;
+}
+static int sceKernelClose(int fd) { g_fd[fd - 3].f = 0; return 0; }
+static int sceKernelFsync(int fd) { F *f = &g_fs[g_fd[fd - 3].f - 1]; if (gone()) return -1; memcpy(f->disk, f->data, sizeof(f->disk)); f->dn = f->n; return 0; }
+static int sceKernelMkdir(const char *p, int m) { return 0; }
+static int sceKernelUnlink(const char *p) { F *f = fs_find(p); if (!f || gone()) return -1; f->used = 0; return 0; }
+static int sceKernelRename(const char *a, const char *b) { F *f = fs_find(a), *o = fs_find(b); if (!f || gone()) return -1; if (o) o->used = 0; snprintf(f->path, 96, "%s", b); return 0; }
+static void power(void) { for (int i = 0; i < 24; i++) { F *f = &g_fs[i]; memcpy(f->data, f->disk, sizeof(f->data)); f->n = f->dn; f->data[f->n] = 0; } memset(g_fd, 0, sizeof(g_fd)); g_dead = g_cut = g_ops = 0; }   /* back on */
+typedef struct { struct { long tv_sec; } st_mtim; long st_size; } Ps4Stat;
+static int ps4_stat(const char *p, Ps4Stat *st) { F *f = fs_find(p); if (!f) return -1; st->st_mtim.tv_sec = f->mtime; st->st_size = f->n; return 0; }
+static void fs_put(const char *p, const char *t) { int fd = sceKernelOpen(p, 0x601, 0); if (fd < 0) return; sceKernelWrite(fd, t, strlen(t)); sceKernelFsync(fd); sceKernelClose(fd); }
+static const char *fs_get(const char *p) { F *f = fs_find(p); if (!f) return ""; f->data[f->n] = 0; return f->data; }
+
+typedef int64_t off_t;
+typedef int OrbisKernelModule;
+typedef void *OrbisPthread;
+typedef struct { void *unk01, *unk02; int64_t offset; int32_t unk04; } OrbisKernelVirtualQueryInfo;
+typedef struct { void *address; uint32_t size; int32_t prot; } Seg;
+typedef struct { size_t size; char name[256]; Seg segmentInfo[4]; uint32_t segmentCount; } OrbisKernelModuleInfo;
+enum { STUBS = 0x100, TLEN = 0x30000, SLOTS = 0x31000, DATA = 0x32000, IEND = 0x34000 };
+static uint8_t *g_img, g_clean[IEND];
+static int sceKernelGetModuleList(OrbisKernelModule *l, size_t cap, size_t *n) { g_modlists++; l[0] = 1; l[1] = 2; *n = 2; return 0; }
+static int sceKernelGetModuleInfo(OrbisKernelModule m, OrbisKernelModuleInfo *i)
+{
+    snprintf(i->name, sizeof(i->name), "%s", m == 2 ? "eboot.bin" : "libkernel.sprx");
+    i->segmentCount = 3;
+    i->segmentInfo[0] = (Seg){ g_img, TLEN, 5 }; i->segmentInfo[1] = (Seg){ g_img + SLOTS, 0x1000, 1 }; i->segmentInfo[2] = (Seg){ g_img + DATA, 0x2000, 3 };
+    return 0;
+}
+static void mark_seen(void);
+static int sceKernelMprotect(const void *a, size_t n, int prot) { if (prot != VM_PROT_ALL) return 0; g_pages++; mark_seen(); return g_pages == g_refuse ? -1 : 0; }
+static int sceKernelVirtualQuery(const void *a, int f, OrbisKernelVirtualQueryInfo *q, size_t n) { return -1; }
+static int sceKernelMmap(void *a, size_t n, int prot, int fl, int fd, int64_t o, void **p) { return -1; }
+static int sceKernelMunmap(void *a, size_t n) { return 0; }
+static off_t sceKernelLseek(int fd, off_t at, int how) { return -1; }
+static OrbisPthread scePthreadSelf(void) { void *p; __asm__ volatile("movq %%gs:0x30, %0" : "=r"(p)); return p; }
+static int scePthreadGetname(OrbisPthread t, char *n) { n[0] = 0; return 0; }
+static uint64_t g_now = 1000000;
+static uint64_t sceKernelGetProcessTime(void) { return g_now; }
+static int vcfg_va_readable(uintptr_t va, size_t len) { return va >= (uintptr_t)g_img && va + len <= (uintptr_t)g_img + IEND; }
+static int g_talk;
+static char g_said[8192];
+#define SAY(...) do { size_t l_ = strlen(g_said); if (l_ < 7000) snprintf(g_said + l_, 1000, __VA_ARGS__); if (g_talk) printf(__VA_ARGS__); } while (0)
+#define STAGE(...) do { SAY(__VA_ARGS__); SAY("\n"); } while (0)
+#define lg(...) SAY(__VA_ARGS__)
+
+static char g_title_id[16] = "TITLE00001";
+static struct { int render_mode, uncap_auto, fps_lock; } g_cfg;
+static volatile int g_is_neo = 0;
+static int g_bench_enabled = 0, g_adapt_early_crashes, g_adapt_oom_fg_off;
+static uint32_t g_flips, g_vo_submit_flips;
+static volatile int g_rm_trying, g_ua_trying;
+static struct { int state; uint32_t own_w, own_h; } g_ups;
+static char g_app[8] = "01.00";
+static const char *gv_appver(void) { return g_app; }
+static uint32_t g_tw, g_th, g_td;
+static uint32_t gv_main_target(uint32_t *w, uint32_t *h) { *w = g_tw; *h = g_th; return g_td; }
+static void classic_memo_path(char *p, size_t cap) { snprintf(p, cap, LOG_DIR "/classic-%s.auto", g_title_id); }
+static int classic_memo_read(char *out, size_t cap) { return 0; }
+static uint32_t boot_stage_flips(void) { return g_flips; }
+/* what the plugin itself does to the rate */
+static uint64_t g_pace_next;
+static volatile int g_out_hz = 120, g_st_fg_on = 1, g_hw_flip_rate_applied = 0;
+static uint32_t g_em = 2;
+static int g_lock30, g_planner;
+#define VCFG_EFF_MULT_NOW() g_em
+static int player_lock30(void) { return g_lock30; }
+static int slotplan_on(void) { return g_planner != 0; }
+static uint32_t slotplan_n_min(void) { return (uint32_t)g_planner; }
+/* the system's functions */
+static int32_t sceKernelIsNeoMode(void) { return 0; }
+static int32_t f_has(void) { return 0; }
+static int32_t f_ps5(void) { return 0; }
+static int32_t f_tsc(void) { return 1; }
+static int32_t f_gtod(void) { return 2; }
+static int32_t f_other(void) { return 77; }
+static int32_t sceVideoOutOpen(void) { return 3; }
+static int32_t sceVideoOutRegisterBuffers(void) { return 4; }
+static int32_t sceKernelDlsym(int h, const char *n, void **p)
+{
+    *p = !strcmp(n, "sceKernelHasNeoMode") ? (void *)f_has : !strcmp(n, "sceKernelReadTsc") ? (void *)f_tsc : !strcmp(n, "gettimeofday") ? (void *)f_gtod : 0;
+    return h == 0x2001 && *p ? 0 : -1;
+}
+static int32_t sceKernelAvailableFlexibleMemorySize(size_t *n) { *n = 0; return 0; }
+static size_t sceKernelGetDirectMemorySize(void) { return 1u << 30; }
+static int32_t sceKernelAvailableDirectMemorySize(off_t a, off_t b, size_t al, off_t *p, size_t *n) { *n = 0; return 0; }
+"""
+
+T = r"""
+static int bad;
+#define CHECK(c, ...) do { if (!(c)) { if (bad++ < 40) { printf("FAIL line %d: ", __LINE__); printf(__VA_ARGS__); printf("\n"); } } } while (0)
+#define REC LOG_DIR "/uncap-TITLE00001.txt"
+#define RREC LOG_DIR "/rmode-TITLE00001.txt"
+#define CRASH LOG_DIR "/crash-TITLE00001.txt"
+#define FLAG LOG_DIR "/uncap"
+
+/* ---- the image: functions of nops with a known set of questions and evidence ---- */
+enum { E_T = 1, E_C = 2, E_R = 4, E_SIZE = 8, E_VIDEO = 16, E_REF = 32, E_PS5 = 64, E_GET = 128, E_CALL = 256 };
+enum { S_NEO = 17, S_HAS = 23, S_PS5 = 27, S_TSC = 30, S_GTOD = 31, S_OPEN = 32, S_REG = 33 };
+#define STUB(i) (STUBS + 16u * (size_t)(i))
+#define SLOT(i) (SLOTS + 0x20u + 8u * (size_t)(i))
+#define VAR (DATA + 0x104)
+static size_t put(size_t at, const char *hex) { for (unsigned v; *hex; hex += 2) { sscanf(hex, "%2x", &v); g_clean[at++] = (uint8_t)v; } return at; }
+static size_t rel(size_t at, const char *op, size_t to) { at = put(at, op); int32_t d = (int32_t)(to - (at + 4)); memcpy(g_clean + at, &d, 4); return at + 4; }
+static size_t cmp_var(size_t at, const char *imm) { return put(rel(at, "803d", VAR - 1), imm); }
+#define MAXF 40
+typedef struct { size_t at; int what, places, d_t, d_c, d_r; size_t q[4]; } Fn;    /* d_ = distance of the evidence from the first question */
+static Fn g_f[MAXF];
+static int g_nf;
+static size_t g_end;
+static void image0(void)      /* stubs, slots, and the function that asks once and keeps the answer */
+{
+    memset(g_clean, 0x90, TLEN); memset(g_clean + TLEN, 0, IEND - TLEN);
+    for (int i = 0; i < 40; i++) {
+        size_t q = rel(STUB(i), "ff25", SLOT(i)); q = put(q, "68"); memcpy(g_clean + q, &i, 4); rel(q + 4, "e9", STUBS);
+        uintptr_t v = (uintptr_t)(i == S_NEO ? (void *)sceKernelIsNeoMode : i == S_HAS ? (void *)f_has : i == S_PS5 ? (void *)f_ps5 : i == S_TSC ? (void *)f_tsc : i == S_GTOD ? (void *)f_gtod
+                                  : i == S_OPEN ? (void *)sceVideoOutOpen : i == S_REG ? (void *)sceVideoOutRegisterBuffers : (void *)f_other);
+        memcpy(g_clean + SLOT(i), &v, 8);
+    }
+    size_t q = put(0x800, "554889e54883ec20"); q = rel(q, "e8", STUB(S_NEO)); q = rel(put(q, "85c0"), "0f9505", VAR); put(q, "4883c4205dc3");
+    g_nf = 0; g_end = 0x1000;
+}
+static Fn *func(int what, int places, int d_t, int d_c, int d_r)
+{
+    Fn *f = &g_f[g_nf++];
+    *f = (Fn){ g_end, what, places, d_t, d_c, d_r };
+    put(f->at, "554889e54883ec20");
+    const size_t q0 = f->at + 0x700;
+    for (int i = 0; i < places; i++) {
+        size_t q = f->q[i] = q0 + 0x20u * (size_t)i;
+        if (what & E_REF) put(rel(q, "3a05", VAR), "7402");                       /* cmp al, [v]: cannot be answered */
+        else if (what & E_PS5) put(rel(q, "e8", STUB(S_PS5)), "85c07402");
+        else if (what & E_CALL) put(rel(q, "e8", STUB(S_HAS)), "85c07402");
+        else if (what & E_GET) put(rel(q, "0fb605", VAR), "4883c4205dc3");          /* returns the answer to its callers */
+        else put(cmp_var(q, "00"), "7402");
+    }
+    if (what & E_T) put(q0 + (size_t)(ptrdiff_t)d_t - 2, "c7038988083d");           /* mov dword [rbx], 1/30: the number at d_t */
+    if (what & E_C) rel(q0 + (size_t)(ptrdiff_t)d_c, "e8", STUB(g_nf & 1 ? S_TSC : S_GTOD));
+    if (what & E_R) put(q0 + (size_t)(ptrdiff_t)d_r - 1, "b80000f041");             /* mov eax, 30.0 */
+    if (what & E_SIZE) put(f->at + 0x40, "b9000f0000ba70080000");                   /* 3840, 2160 */
+    if (what & E_VIDEO) rel(f->at + 0x60, "e8", STUB(g_nf & 1 ? S_OPEN : S_REG));
+    g_end = f->at + 0x1000;
+    if (what & E_GET) { put(g_end, "554889e54883ec20"); put(rel(g_end + 8, "e8", f->at + 0x6F0), "85c07402"); put(f->at + 0x6F0, "554889e54883ec20"); for (int i = 8; i < 16; i++) g_clean[f->at + 0x6F0 + i] = 0x90; g_end += 0x400; }
+    return f;
+}
+static uint32_t want_rank(const Fn *f)     /* as the image was made; 0 = no candidate */
+{
+    static const int kinds[3] = { E_T, E_C, E_R };
+    uint32_t best = 0;
+    if (f->what & (E_SIZE | E_VIDEO | E_REF | E_PS5 | E_GET)) return 0;
+    for (int i = 0; i < f->places; i++) {
+        const int d[3] = { f->d_t - 0x20 * i, f->d_c - 0x20 * i, f->d_r - 0x20 * i };
+        uint32_t n = 0, near = 9999, strong = 0;
+        for (int j = 0; j < 3; j++) if ((f->what & kinds[j]) && d[j] >= -0x400 && d[j] < 0x400) { n++; strong |= j < 2; if ((uint32_t)abs(d[j]) < near) near = (uint32_t)abs(d[j]); }
+        const uint32_t r = strong ? (3u - n) * 0x1000u + near + 1u : 0u;
+        if (r && (!best || r < best)) best = r;
+    }
+    return best;
+}
+static void boot_only(void);
+static int cand_of(const Fn *f) { for (uint32_t k = 0; k < g_ua.cands; k++) if (g_ua.cand[k].from == (uintptr_t)g_img + f->at) return (int)k; return -1; }
+static void a_rule(void)
+{
+    int full = 0, none = 0, ps5 = 0;
+    for (int round = 0; round < 300; round++) {
+        image0();
+        const int n = 1 + rand() % 9;
+        for (int i = 0; i < n; i++) {
+            static const int extra[12] = { 0, 0, 0, 0, 0, 0, E_CALL, E_SIZE, E_VIDEO, E_REF, E_PS5, E_GET };
+            const int e = extra[rand() % 12], span = 0x500;
+            int d[3];
+            for (int j = 0; j < 3; j++) { do d[j] = ((rand() % (2 * span) - span) & ~7) | 1; while (d[j] > -0x20 && d[j] < 0xA0); }   /* odd: no displacement read out of place finds a number */
+            if (abs(d[0] - d[1]) < 16) d[1] += 16;
+            if (abs(d[0] - d[2]) < 16 || abs(d[1] - d[2]) < 16) d[2] += 40;
+            func((rand() & 7) | e, e & E_GET ? 1 : 1 + rand() % 3, d[0], d[1], d[2]);
+        }
+        boot_only();
+        uint32_t used[MAXF] = { 0 };
+        for (uint32_t k = 0; k < UA_CANDS; k++) {                                    /* the k-th best by how it was made */
+            int best = -1;
+            for (int i = 0; i < g_nf; i++) if (!used[i] && want_rank(&g_f[i]) && (best < 0 || want_rank(&g_f[i]) < want_rank(&g_f[best]))) best = i;
+            if (best < 0) { CHECK(g_ua.cands == k, "round %d: %u candidates, there are %u", round, g_ua.cands, k); none += k == 0; break; }
+            used[best] = 1;
+            CHECK(k < g_ua.cands && g_ua.cand[k].rank == want_rank(&g_f[best]), "round %d: candidate %u of %u has rank %x, expected function %d (what %x) with %x", round, k, g_ua.cands,
+                  k < g_ua.cands ? g_ua.cand[k].rank : 0u, best, g_f[best].what, want_rank(&g_f[best]));
+            full += k == 2;
+        }
+        for (uint32_t i = 0; i < g_neo.n + g_neo_v.n; i++)                          /* all questions of a candidate, and no other */
+            for (int j = 0; j < g_nf; j++) for (int q = 0; q < g_f[j].places; q++)
+                if (neo_site(i)->at == (uintptr_t)g_img + g_f[j].q[q]) CHECK(g_ua.of[i] == (want_rank(&g_f[j]) ? cand_of(&g_f[j]) + 1 : 0), "round %d: function %d, question %d belongs to %d", round, j, q, g_ua.of[i]);
+        /* where the plugin also knows the function "is this a PS5?" (LOG_DIR/uncap "ps5"), its places change nothing */
+        static UaCand c[UA_CANDS]; static uint8_t of[2 * NEO_MAX];
+        const uint32_t was = g_neo.n + g_neo_v.n;
+        memset(&g_neo, 0, sizeof(g_neo)); memset(&g_neo_v, 0, sizeof(g_neo_v)); g_neo_imp[2].fn = (uintptr_t)f_ps5; neo_scan();
+        const uint32_t m = ua_rule(&g_neo, &g_neo_v, (uintptr_t)g_img, (uintptr_t)g_img + TLEN, g_neo_imp, neo_inside, c, of);
+        CHECK(m == g_ua.cands && !memcmp(c, g_ua.cand, m * sizeof(c[0])), "round %d: %u candidates with the PS5's places, %u without", round, m, g_ua.cands);
+        ps5 += g_neo.n + g_neo_v.n > was;
+        if (bad > 10) return;
+    }
+    CHECK(ps5 > 20, "%d images with a PS5's question", ps5);
+    CHECK(full > 20 && none > 20, "the images are too alike: %d full, %d empty", full, none);
+}
+
+/* ---- the game of the trial: three functions look like the limit; the best one asks twice ---- */
+enum { F0, F1, F2, F_DECOY };
+static int g_version;
+static void game_image(int cands)
+{
+    image0();
+    put(0x900, "48b88007000038040000");  put(0x920, "48b98007000038040000");        /* two places with 1920x1080, for render_mode.h */
+    func(E_SIZE | E_T | E_C, 1, 0x100, 0x140, 0);                                    /* the scan-out of a Pro: never */
+    func(cands > 0 ? E_T | E_C : 0, 2, 0x100, 0x200, 0);
+    func(cands > 1 ? E_T : 0, 1, 0x200, 0, 0);
+    func(cands > 2 ? E_C : 0, 1, 0, 0x200, 0);
+    func(E_R, 1, 0, 0, 0x100);
+    if (g_version == 1) func(0, 1, 0, 0, 0);                                         /* another version: one more question */
+    if (g_version == 2) g_clean[g_f[1].q[0] + 9] = 0x91;                             /* another one: the same places, other code behind one */
+}
+static struct { int fps0, fps1, right, big, target, crash, hang, stop, film; } G;    /* bit masks of F0..F2; film = seconds at 30 first */
+static int told(void)
+{
+    int m = 0;
+    for (int i = 0; i < 3; i++) for (int q = 0; q < g_f[1 + i].places; q++) if (memcmp(g_img + g_f[1 + i].q[q], g_clean + g_f[1 + i].q[q], 7)) m |= 1 << i;
+    return m;
+}
+static int touched(void) { return memcmp(g_img, g_clean, TLEN) != 0; }
+static int g_unmarked;       /* pages opened for a candidate without its mark on the disk */
+static void mark_seen(void)
+{
+    static char t[2048];
+    UaRec r[UA_LINES];
+    if (g_ua.k < 0 || g_dead) return;
+    F *f = fs_find(REC);
+    if (f) { memcpy(t, f->disk, sizeof(t)); t[f->dn] = 0; }
+    if (!f || ua_read(t, g_title_id, r) < 1 || r[0].open != g_ua.k || r[0].seen) g_unmarked++;
+}
+static void reset(void)
+{
+    memcpy(g_img, g_clean, IEND);
+    memset(&g_rs, 0, sizeof(g_rs)); memset(&g_rs_cmd, 0, sizeof(g_rs_cmd)); memset(&g_rs_ue, 0, sizeof(g_rs_ue));
+    g_rs_ue_done = 0; g_rs_ue_val = 0; g_rs_file = 0; g_rs_fd = -1;
+    memset(&g_rm, 0, sizeof(g_rm)); g_rm.k = g_rm.result = g_rm.last = -1;
+    memset(&g_ups, 0, sizeof(g_ups)); memset(&g_bx, 0, sizeof(g_bx));
+    memset(&g_neo, 0, sizeof(g_neo)); memset(&g_neo_v, 0, sizeof(g_neo_v)); memset(g_neo_imp, 0, sizeof(g_neo_imp)); g_neo_census = g_neo_told = 0; g_neo_cnt = 0;
+    memset(&g_ua, 0, sizeof(g_ua)); g_ua.k = -1; g_rm_excused = 0;
+    g_rm_trying = g_ua_trying = g_ups_auto = 0; g_flips = g_vo_submit_flips = 0; g_tw = g_th = g_td = 0; g_said[0] = 0;
+    g_opens = g_writes = g_pages = g_modlists = 0;
+}
+static void boot_only(void) { reset(); memset(g_fs, 0, sizeof(g_fs)); g_cfg.uncap_auto = 1; ua_boot(); }
+static void start2(int on, int mode)          /* plugin_load */
+{
+    reset();
+    g_cfg.uncap_auto = on; g_cfg.render_mode = mode;
+    ua_last_start(); rm_last_start();
+    rs_boot(); uc_boot(); neo_boot(); ua_boot();
+    CHECK(!g_unmarked, "changed without a mark on the disk: %s", fs_get(REC)); g_unmarked = 0;
+}
+static void start(void) { start2(1, 0); }
+static void sec(int fps) { g_now += 1000000; g_flips += (uint32_t)fps; rs_io_tick(g_now); neo_io_tick(g_now); ua_io_tick(g_now); }
+static void secs(int n, int fps) { for (int i = 0; i < n && !g_dead; i++) sec(fps); }
+static uint32_t size_at(int h) { uint32_t v; memcpy(&v, g_img + 0x902 + 4 * h, 4); return v; }
+static int play(int s)                        /* s seconds; 0 = it died */
+{
+    const int m = told();
+    if (m & G.hang) { secs(s, 0); return 0; }
+    for (int i = 0; i < s && !g_dead; i++) {
+        if (i == 1) { g_ups.own_w = m & G.big ? 3200 : size_at(0); g_ups.own_h = m & G.big ? 1800 : size_at(1); }
+        if (i == 3) { g_tw = m & G.target ? 3200 : g_ups.own_w; g_th = m & G.target ? 1800 : g_ups.own_h; g_td = 900; }
+        if (i == 6 && (m & G.crash)) { fs_put(CRASH, "report"); return 0; }
+        if (i >= 8 && (m & G.stop)) sec(0);
+        else sec(i < G.film ? 30 : m & G.right ? G.fps1 : G.fps0);
+    }
+    return !(m & G.stop);
+}
+static void plugin(void) { g_out_hz = 120; g_st_fg_on = 1; g_hw_flip_rate_applied = 0; g_em = 2; g_lock30 = g_planner = 0; g_cfg.fps_lock = 0; }
+static void clean(int cands, int right)
+{
+    memset(g_fs, 0, sizeof(g_fs)); memset(&G, 0, sizeof(G)); g_version = 0; snprintf(g_app, sizeof(g_app), "01.00");
+    g_is_neo = 0; g_readonly = g_refuse = g_cut = g_dead = g_ops = g_half = 0; plugin();
+    G.fps0 = 30; G.fps1 = 60; G.right = right;
+    game_image(cands);
+}
+static UaRec now(void) { static UaRec r[UA_LINES]; memset(r, 0, sizeof(r)); r[0].pick = r[0].open = -9; ua_read(fs_get(REC), g_title_id, r); return r[0]; }
+static int row(int want) { int b; return ua_row(want, &b); }
+static int row_ok(int want, const char *why) { OptState s; memset(&s, 0, sizeof(s)); s.uncap_auto = want; s.uc = ua_row(want, &s.uc_boot); if (strcmp(opt_uncap(&s).why, why)) { printf("the row says \"%s\", not \"%s\"\n", opt_uncap(&s).why, why); return 0; } return 1; }
+static void reference(void) { start(); play(40); }                                 /* the first start, done */
+
+static void b_off(void)
+{
+    clean(3, 1); start2(0, 0); play(60);
+    CHECK(!g_writes && !g_pages && !g_modlists && !touched(), "off: %d writes, %d pages, %d module lists", g_writes, g_pages, g_modlists);
+    CHECK(row(0) == OPT_UC_OPEN && row_ok(0, "") && row_ok(1, "save and restart the game"), "off: the row");
+    start2(1, 0); play(40); start2(1, 0); CHECK(touched(), "on"); play(60); CHECK(row_ok(1, "up to 60 now") && row_ok(0, "save and restart the game"), "switched off in the game");
+    start2(0, 0); play(60); CHECK(!touched() && !g_pages && !g_modlists && row(0) == OPT_UC_OPEN && now().pick == 0, "off again: %s", fs_get(REC));
+    start2(0, 0); CHECK(!g_writes, "off, second start");
+    clean(3, 1); g_is_neo = 1;
+    for (int i = 0; i < 3; i++) { start(); play(60); CHECK(!g_writes && !g_modlists && !touched() && row(1) == OPT_UC_HIDDEN && row(0) == OPT_UC_HIDDEN, "PS4 Pro"); }
+}
+static void c_first(void)
+{
+    clean(3, 1); start();
+    CHECK(g_ua.cands == 3 && !touched() && !g_writes && row_ok(1, "measuring, keep playing"), "%u candidates\n%s", g_ua.cands, g_said);
+    sec(30); g_ups.own_w = 1920; g_ups.own_h = 1080;
+    secs(19, 30); CHECK(!g_writes, "19 s are not enough"); sec(30);
+    UaRec r = now(); CHECK(r.ref == 300 && r.w == 1920 && r.h == 1080 && r.open == -1 && !r.none && row_ok(1, "trying, restart the game") && !touched(), "limited: %s", fs_get(REC));
+    secs(9, 40); CHECK(now().ref == 300, "9 s are not enough"); sec(40); CHECK(now().ref == 400 && row_ok(1, "no 30 limit in this game"), "a picture at 30, then the game: %s", fs_get(REC));
+    for (int i = 0; i < 3; i++) { start(); play(60); CHECK(!touched() && !g_modlists && !g_writes && row_ok(1, "no 30 limit in this game"), "never tried, never scanned"); }
+    start2(0, 0); CHECK(row(0) == OPT_UC_HIDDEN && row(1) != OPT_UC_HIDDEN, "of no use and off: the row goes");
+    /* the edges of the two rates; a row has to be unbroken */
+    static const struct { int fps, dt, limited, free; } e[] = { { 285, 10, 1, 0 }, { 284, 10, 0, 0 }, { 315, 10, 1, 0 }, { 316, 10, 0, 0 }, { 335, 10, 0, 0 }, { 336, 10, 0, 1 }, { 600, 10, 0, 1 }, { 240, 10, 0, 0 } };
+    for (size_t i = 0; i < sizeof(e) / sizeof(e[0]); i++) {
+        clean(3, 1); start(); g_ups.own_w = 1920; g_ups.own_h = 1080;
+        for (int s = 0; s < 40; s++) { g_now += 1000000ull * (unsigned)e[i].dt; g_flips += (uint32_t)e[i].fps; ua_io_tick(g_now); }
+        r = now(); CHECK((r.ref > 0 && r.ref <= UA_FREE) == e[i].limited && (r.ref > UA_FREE) == e[i].free, "%d.%d fps: %s", e[i].fps / 10, e[i].fps % 10, fs_get(REC));
+    }
+    clean(3, 1); start(); sec(30); g_ups.own_w = 1920; g_ups.own_h = 1080;
+    for (int i = 0; i < 10; i++) { secs(18, 30); sec(20); secs(8, 45); sec(20); }
+    CHECK(!g_writes, "broken rows: %s", fs_get(REC));
+    for (int i = 0; i < 10; i++) { start(); G.fps0 = 24; play(300); CHECK(!touched() && !g_writes && row_ok(1, "measuring, keep playing"), "a game that never holds 30 is not judged"); }
+    clean(3, 1); start(); secs(100, 30); CHECK(!g_writes, "no scan-out seen: nothing to compare with later");
+    /* the plugin's own doing */
+    for (int how = 0; how < 9; how++) {
+        clean(3, 1); start(); play(4);
+        if (how == 0) g_out_hz = 60;
+        if (how == 1) g_em = 4;
+        if (how == 2) g_lock30 = 1;
+        if (how == 3) g_cfg.fps_lock = 20;
+        if (how == 4) { g_out_hz = 100; g_em = 3; }
+        if (how == 5) { g_out_hz = 60; g_st_fg_on = 0; g_hw_flip_rate_applied = 1; }
+        if (how == 6) g_planner = 4;
+        for (int i = 0; i < 60; i++) { if (how >= 7) g_pace_next += 5; if (how == 8) g_cfg.fps_lock = 60; sec(30); }
+        CHECK(how == 8 ? now().ref == 300 : !g_writes && row_ok(1, "needs 120 Hz, x2, no lock"), "held by the plugin, %d: %s", how, fs_get(REC));
+        plugin(); secs(25, 30); CHECK(now().ref == 300, "free again, %d", how);
+    }
+    static const struct { int hz, em, fg, rate; } ok[] = { { 120, 2, 1, 0 }, { 120, 3, 1, 0 }, { 100, 2, 1, 0 }, { 60, 2, 0, 0 }, { 60, 4, 0, -1 }, { 120, 2, 0, 1 }, { 120, 2, 0, 2 } };
+    for (size_t i = 0; i < sizeof(ok) / sizeof(ok[0]); i++) { plugin(); g_out_hz = ok[i].hz; g_em = (uint32_t)ok[i].em; g_st_fg_on = ok[i].fg; g_hw_flip_rate_applied = ok[i].rate; CHECK(!ua_held(), "not held, %d", (int)i); }
+    /* nothing to try: known at once, without a single start */
+    clean(0, 0); start(); CHECK(now().none == 1 && !touched() && row_ok(1, "not possible in this game"), "no candidate: %s", fs_get(REC));
+    start(); play(60); CHECK(!g_modlists && !g_writes && row_ok(1, "not possible in this game"), "and not scanned again");
+    snprintf(g_app, sizeof(g_app), "01.01"); start(); CHECK(g_modlists && now().none, "another version: looked at again");
+}
+static int changing(int max, int s)           /* starts of s seconds until nothing more happens; how many changed the game */
+{
+    int n = 0;
+    for (int i = 0; i < max; i++) { start(); n += told() != 0; play(s); }
+    return n;
+}
+static void self_healers(const char *what, int blamed)   /* the start after a death: what is left for the others */
+{
+    BetaExpState b; beta_exp_parse(fs_get(LOG_DIR "/betaexp-TITLE00001.ini"), &b);
+    CHECK((b.exp == 0) == !blamed && !fs_find(LOG_DIR "/safe-TITLE00001.boot") == !blamed, "%s: frame generation %s", what, blamed ? "is not judged" : "is blamed");
+}
+static void healers_armed(void) { fs_put(LOG_DIR "/safe-TITLE00001.boot", "1"); g_bx.exp = g_bx.run = 1; beta_exp_write(); }
+static void d_table(void)
+{
+    /* good */
+    clean(3, 1); reference(); start();
+    CHECK(told() == 1 && g_ua.k == 0 && g_ua_trying && row_ok(1, "trying, keep playing") && memcmp(g_img + g_f[1].q[1], g_clean + g_f[1].q[1], 7), "the best one first, all its questions\n%s", g_said);
+    int changed = 0; for (int i = 0; i < TLEN; i++) changed += g_img[i] != g_clean[i]; CHECK(changed == 2, "%d bytes changed, one in each question", changed);
+    play(24); CHECK(now().pick == -1 && g_ua_trying, "too early: %u frames", g_flips);
+    secs(1, 60); CHECK(now().pick == 0 && now().open == 0 && !g_ua_trying && row_ok(1, "up to 60 now"), "15 s of frames and 10 s more: %s", fs_get(REC));
+    for (int i = 0; i < 3; i++) { start(); CHECK(told() == 1 && !g_ua_trying && row_ok(1, "up to 60 now"), "used from then on"); play(300); }
+    G.fps1 = 30; start(); play(300); CHECK(now().pick == 0, "a proven one is not asked for its rate again");
+    /* no effect: exactly 60 s, then the next ones; at the end never again */
+    clean(3, 0); reference(); start(); play(30); secs(59, 30); CHECK(!now().why[0], "59 s"); sec(30); CHECK(now().why[0] == UA_NO && row_ok(1, "trying, restart the game"), "60 s: %s", fs_get(REC));
+    start(); CHECK(told() == 2 && !g_ua.watch.stall, "the second one"); play(120); start(); CHECK(told() == 4, "the third one"); play(120);
+    CHECK(now().none && row_ok(1, "not possible in this game"), "%s", fs_get(REC));
+    CHECK(changing(5, 60) == 0 && !g_modlists && !g_writes, "never again");
+    clean(3, 4); reference(); CHECK(changing(6, 120) == 6 && now().pick == 2 && now().why[0] == UA_NO && now().why[1] == UA_NO, "the third one is the right one: %s", fs_get(REC));
+    /* a film, or a scene the GPU draws at 30: no effect for now, good later in the same start */
+    clean(3, 1); reference(); G.film = 150; start(); play(149); CHECK(now().why[0] == UA_NO, "a film: %s", fs_get(REC)); G.film = 0; secs(12, 45);
+    CHECK(now().pick == 0 && !now().why[0] && row_ok(1, "up to 60 now"), "after the film: %s", fs_get(REC));
+    /* larger pictures. The scan-out from the first moment, the target from frame 900 */
+    clean(3, 1); G.big = 1; reference(); start(); play(3); CHECK(now().why[0] == UA_SIZE && now().pick == -1 && g_ua_trying, "scan-out: %s", fs_get(REC)); secs(60, 60);
+    CHECK(now().why[0] == UA_SIZE && now().pick == -1, "nothing else is asked"); start(); CHECK(told() == 2, "next");
+    clean(3, 1); G.target = 1; reference(); start(); play(14); CHECK(!now().why[0], "%u frames", g_flips); sec(60); CHECK(now().why[0] == UA_SIZE, "main target: %s", fs_get(REC));
+    g_writes = 0; g_tw = 1920; g_th = 1080; secs(100, 60); CHECK(!g_writes && now().why[0] == UA_SIZE && now().pick == -1 && g_ua_trying, "a smaller scene later does not make it good");
+    clean(3, 1); reference(); start(); play(40); g_tw = 2560; g_th = 1440; sec(60); CHECK(now().why[0] == UA_SIZE && now().pick == -1, "a proven one too");
+    clean(3, 1); reference(); start(); play(14); g_tw = 1920; g_th = 1088; g_ups.own_h = 1088; secs(30, 60); CHECK(now().pick == 0, "rows rounded up are not larger");
+    clean(3, 1); reference(); start(); play(14); g_td = 40; g_tw = 3840; g_th = 2160; secs(30, 60); CHECK(now().pick == 0, "a scan of a loading picture is no measurement");
+    /* deaths: a crash report, no frame, frames that stop */
+    for (int how = 0; how < 3; how++) {
+        clean(3, 2); fs_put(CRASH, "an old one"); reference(); *(how == 0 ? &G.crash : how == 1 ? &G.hang : &G.stop) = 1;
+        start(); healers_armed(); CHECK(told() == 1 && !play(25), "it dies (%d)", how);
+        start(); CHECK(told() == 2 && now().why[0] == UA_DIED, "after death %d: %s", how, fs_get(REC)); self_healers("death on trial", 0);
+        long long counted; mem_strike_parse(fs_get(LOG_DIR "/memstrike-TITLE00001.ini"), &counted); CHECK(counted == fs_find(CRASH)->mtime, "the crash report counts as seen");
+        play(60); CHECK(now().pick == 1, "and on: %s", fs_get(REC));
+    }
+    clean(3, 4); G.crash = 3; reference(); CHECK(changing(8, 60) == 2 && now().none && row(1) == OPT_UC_NONE, "the second death ends the search: %s", fs_get(REC));
+    /* the change stays in force after its verdict: a death then is its own as well */
+    for (int how = 0; how < 2; how++) {
+        clean(3, 2); reference(); if (how) G.big = 1; start(); healers_armed(); play(how ? 4 : 120); CHECK(now().why[0] == (how ? UA_SIZE : UA_NO), "%s", fs_get(REC)); fs_put(CRASH, "later");
+        start(); CHECK(now().why[0] == ((how ? UA_SIZE : UA_NO) | UA_DIED) && told() == 2, "%s", fs_get(REC)); self_healers("death after the verdict", 0);
+    }
+    /* slower: no verdict, however long */
+    clean(3, 1); reference(); G.fps1 = 25; start(); play(2000); CHECK(!now().why[0] && now().pick == -1 && now().again == 0 && row_ok(1, "trying, keep playing"), "25 fps: %s", fs_get(REC));
+    G.fps1 = 33; start(); play(2000); CHECK(!now().why[0] && now().pick == -1, "33 fps: %s", fs_get(REC));
+    /* closed early: twice nothing, three times the next one, ten starts in all */
+    clean(3, 0); start(); play(20); CHECK(!g_writes && !touched(), "20 s are no reference"); start(); play(40);
+    int n = 0; for (int i = 0; i < 9; i++) { start(); CHECK(told() == 1 << i / 3, "start %d changes %d: %s", i, told(), fs_get(REC)); n += told() != 0; play(20); }
+    CHECK(changing(5, 20) == 0 && now().none && n == 9 && now().why[0] == UA_SHORT && now().why[2] == UA_SHORT, "then never again: %s", fs_get(REC));
+    clean(3, 1); reference(); start(); play(20); start(); play(20); start(); CHECK(told() == 1, "twice"); play(60); CHECK(now().pick == 0 && now().again == 0, "then played");
+    /* a proven one: one death is forgiven, a good start forgets it, two in a row take it back and the search goes on */
+    clean(3, 3); reference(); start(); play(60);
+    G.crash = 1; start(); play(60); G.crash = 0; start(); CHECK(told() == 1 && now().again == 1, "one death: %s", fs_get(REC)); play(60); start(); CHECK(told() == 1 && now().again == 0, "forgotten"); play(60);
+    healers_armed(); fs_put(CRASH, "late"); start(); CHECK(told() == 1, "one late death"); self_healers("a proven one", 1); play(200); fs_put(CRASH, "late again"); start();
+    CHECK(told() == 2 && now().why[0] == UA_DIED && now().pick == -1, "two in a row: %s", fs_get(REC)); play(60); CHECK(now().pick == 1, "the next one works");
+    fs_put(CRASH, "3"); start(); play(60); fs_put(CRASH, "4"); start(); CHECK(!touched() && now().none, "two of them: the end: %s", fs_get(REC));
+    /* a page that does not open, at the first or the second question: nothing is changed */
+    for (int i = 1; i <= 2; i++) { clean(3, 1); reference(); g_refuse = i; start(); CHECK(!touched() && !g_ua_trying && now().open == -1 && now().why[0] == UA_NO && row_ok(1, "trying, restart the game"), "page %d: %s", i, fs_get(REC)); g_refuse = 0; play(60); start(); CHECK(told() == 2, "then the next one"); }
+    /* how many starts change the game */
+    static const struct { const char *what; int cands, right, crash, s, want; } k[] = { { "right at once, 12 starts", 3, 1, 0, 60, 12 }, { "no effect at all", 3, 0, 0, 120, 3 }, { "all die", 3, 0, 7, 60, 2 }, { "closed after 20 s", 3, 1, 0, 20, 9 }, { "one weak candidate, no effect", 1, 0, 0, 120, 1 }, { "nothing to try", 0, 0, 0, 60, 0 } };
+    for (size_t i = 0; i < sizeof(k) / sizeof(k[0]); i++) { clean(k[i].cands, k[i].right); G.crash = k[i].crash; reference(); n = changing(12, k[i].s); CHECK(n == k[i].want, "%s: %d starts changed the game, not %d", k[i].what, n, k[i].want); printf("  %-32s %d changed starts\n", k[i].what, n); }
+    clean(3, 1); G.fps0 = 45; CHECK(changing(12, 60) == 0, "a game without a limit is never changed");
+}
+static void e_record(void)
+{
+    static char good[UA_TEXT], t[2 * UA_TEXT + 64];
+    clean(3, 4); reference(); changing(3, 120);
+    snprintf(good, sizeof(good), "%s", fs_get(REC)); CHECK(now().pick == 2 && now().why[0] == UA_NO, "%s", good);
+    if (!good[0]) return;
+    for (size_t n = 0; n < strlen(good); n++) { snprintf(t, sizeof(t), "%.*s", (int)n, good); fs_put(REC, t); start(); CHECK(n + 1 >= strlen(good) ? told() == 4 : !touched() && g_ua.st == OPT_UC_REF, "cut at %zu: %d", n, told()); }
+    srand(7);
+    for (int i = 0; i < 20000; i++) {
+        snprintf(t, sizeof(t), "%s%s", good, good); size_t n = strlen(t);
+        for (int j = 0; j <= rand() % 4; j++) t[(size_t)rand() % n] = (char)(1 + rand() % 255);
+        UaRec r[UA_LINES]; int m = ua_read(t, g_title_id, r);
+        for (int j = 0; j < m; j++) CHECK(r[j].pick >= -1 && r[j].pick < UA_CANDS && r[j].open >= -1 && r[j].open < UA_CANDS && r[j].ref >= 0 && (!r[j].ref || (r[j].w > 0 && r[j].h > 0)) && r[j].seen <= 2 && r[j].why[0] <= UA_WHY, "damaged copy %d", i);
+        if (i < 600) { fs_put(REC, t); start(); CHECK(!touched() || g_ua.k >= 0, "damaged copy %d", i); }
+    }
+    snprintf(g_title_id, sizeof(g_title_id), "TITLE00002"); snprintf(t, sizeof(t), LOG_DIR "/uncap-%s.txt", g_title_id);
+    fs_put(t, good); start(); CHECK(!touched() && g_ua.n == 1, "another title's record"); snprintf(g_title_id, sizeof(g_title_id), "TITLE00001");
+    /* an update starts over, whether the places move or only the code around them changes; the old version finds its line */
+    for (int v = 1; v <= 2; v++) {
+        fs_put(REC, good); g_version = v; game_image(3); snprintf(g_app, sizeof(g_app), "01.0%d", v); start();
+        CHECK(!touched() && g_ua.n == 2 && g_ua.st == OPT_UC_REF, "version %d starts over\n%s", v, g_said); play(40);
+        g_version = 0; game_image(3); start(); CHECK(told() == 4 && !g_ua_trying, "the old version finds its line: %s", fs_get(REC));
+    }
+    clean(3, 1); for (int i = 0; i < 9; i++) { game_image(3); g_clean[g_f[1].q[0] + 9] = (uint8_t)(0x91 + i); reference(); CHECK(g_ua.n <= UA_LINES && now().ref == 300, "%d lines", g_ua.n); }
+    clean(3, 1); reference(); g_readonly = 1; start(); CHECK(!touched() && !g_ua_trying && row_ok(1, "trying, restart the game"), "a record that cannot be written: nothing is changed"); play(60);
+    UaRec r[UA_LINES], q[UA_LINES]; memset(r, 0, sizeof(r));
+    for (int i = 0; i < UA_LINES; i++) { r[i].list = 0xFFFFFFFFu; snprintf(r[i].app, 8, "99.999"); r[i].none = 1; r[i].ref = 99999; r[i].w = r[i].h = 9999; r[i].pick = r[i].open = 2; r[i].seen = 2; r[i].again = 99; r[i].crash = 9007199254740991LL; r[i].why[0] = r[i].why[1] = r[i].why[2] = 15; }
+    CHECK(ua_write(t, UA_TEXT, "TITLE00001", r, UA_LINES) > 0 && ua_read(t, "TITLE00001", q) == UA_LINES && !memcmp(q, r, sizeof(r)), "the longest record comes back the same");
+}
+static void f_power(void)
+{
+    /* a whole search: the first start, one without effect, one that dies, the right one, two proven starts */
+    int cuts = 0, early = 0;
+    for (int half = 0; half < 2; half++)
+        for (int cut = 1, over = 0; !over && !bad; cut++) {
+            clean(3, 4); G.crash = 2; int went = 0;
+            for (int i = 0; i < 16; i++) {
+                if (!went) { g_ops = i ? g_ops : 0; g_cut = cut; g_half = half; }
+                start(); play(120);
+                if (g_dead) {
+                    const char *r; power(); went = 1; cuts++; r = fs_get(REC);
+                    UaRec x[UA_LINES]; int n = ua_read(r, g_title_id, x);
+                    CHECK(!*r || n == 1, "cut %d: the record is damaged: %s", cut, r);
+                }
+            }
+            over = !went; g_cut = 0;
+            /* a start that lost its power before its frames were noted counts as dead. With the one that did die that makes two: the end */
+            const UaRec r = now();
+            int dead = 0;
+            for (int k = 0; k < UA_CANDS; k++) dead += (r.why[k] & UA_DIED) != 0;
+            early += r.pick != 2;
+            CHECK(r.pick == 2 || (went && r.none && dead == 2), "the power went at write %d%s: %s", cut, half ? ", in the middle" : "", fs_get(REC));
+            start(); CHECK(!touched() == !!r.none, "cut %d: and stays so", cut);
+        }
+    CHECK(cuts > 30, "%d writes", cuts); /* only where the note "frames" gets lost: its 4 disk operations, in 2 ways, on the 2 candidates that do not die by themselves */
+    CHECK(early == 4 * 2 * 2, "%d searches ended early", early); printf("  power lost at %d writes, %d searches ended early by it\n", cuts, early);
+}
+static void g_others(void)
+{
+    static const char *const flags[] = { "neo v1", "ue4", "sleep", "", "ps5" };
+    for (int i = 0; i < 5; i++) { clean(3, 1); reference(); fs_put(FLAG, flags[i]); const int w = g_writes; start(); CHECK(g_ua.k < 0 && !g_writes && row_ok(1, "a test file decides"), "flag \"%s\", %d", flags[i], w); play(60); CHECK(now().pick == -1, "flag"); }
+    clean(3, 1); reference(); fs_put(LOG_DIR "/neomap", ""); start(); CHECK(g_ua.k < 0 && row_ok(1, "a test file decides"), "the census");
+    /* a render size on trial: nothing else in that start, not even the measuring */
+    clean(3, 1); start2(1, 3); CHECK(g_rm_trying && !told() && g_ua.st == OPT_UC_WAIT && row_ok(1, "waits for Render scale"), "render size first"); play(60); CHECK(!now().list && !g_rm_trying, "then its verdict: %s", fs_get(RREC));
+    start2(1, 3); CHECK(!g_rm_trying && g_ua.st == OPT_UC_REF, "proven: now the measuring"); play(40); CHECK(now().w == 1920 && now().h == 1080 && g_ups.own_w == 1280, "the game's own size is 1920x1080: %s", fs_get(REC));
+    start2(1, 3); CHECK(told() == 1 && g_ups_auto && g_ua_trying, "both"); play(60); CHECK(now().pick == 0, "%s", fs_get(REC));
+    start2(1, 0); play(60); CHECK(now().pick == 0, "without the render size the scan-out is not larger than the game's own: %s", fs_get(REC));
+    start2(1, 1); CHECK(g_rm_trying && !told() && g_ua.st == OPT_UC_WAIT, "another size on trial: the proven answer waits too"); play(60); start2(1, 1); CHECK(told() == 1 && !g_rm_trying, "and is back");
+    clean(3, 1); start2(1, 3); play(60); start2(1, 3); play(40); start2(1, 3); play(14); g_tw = 1920; g_th = 1080; secs(30, 60); CHECK(!(now().why[0] & UA_SIZE), "a scene at the game's own size is not the Pro's");
+    /* a death on trial does not cost the proven render size anything */
+    clean(3, 4); G.crash = 3; start2(1, 3); play(60); start2(1, 3); play(40);
+    for (int i = 0; i < 2; i++) { start2(1, 3); CHECK(told() == 1 << i && g_rm.k >= 0, "start %d", i); play(60); }
+    start2(1, 3); RmRec r[RM_LINES]; CHECK(rm_read(fs_get(RREC), g_title_id, r) == 1 && r[0].pick >= 0 && !r[0].again && g_ups_auto && !told(), "the render size stays: %s", fs_get(RREC));
+    /* and a proven answer beside it: a death counts for both */
+    clean(3, 1); start2(1, 3); play(60); start2(1, 3); play(40); start2(1, 3); play(60); fs_put(CRASH, "x"); start2(1, 3);
+    CHECK(now().again == 1 && rm_read(fs_get(RREC), g_title_id, r) == 1 && r[0].again == 1, "both proven: %s%s", fs_get(REC), fs_get(RREC));
+}
+static void h_menu(void)
+{
+    for (int uc = OPT_UC_HIDDEN; uc <= OPT_UC_FILE; uc++) for (int m = 0; m < 2; m++) for (int b = 0; b < 2; b++) {
+        OptState s; memset(&s, 0, sizeof(s)); s.uncap_auto = m; s.uc = uc; s.uc_boot = b;
+        char t[96]; opt_row_detail(t, sizeof(t), OPT_ROW_UNCAP, opt_row_stat(&s, OPT_ROW_UNCAP)); CHECK(strlen(t) <= 38, "\"%s\"", t);
+        char l[600]; opt_format(l, sizeof(l), &s); CHECK(!strstr(l, "uncap_auto") == !(m && uc), "%s", l);
+        CHECK(opt_uncap(&s).st != OPT_ACTIVE || (m && b && uc == OPT_UC_ON), "active only when it is");
+    }
+    for (int fg = 0; fg < 2; fg++) for (int cv = 0; cv < 2; cv++) for (int rm = 0; rm < 2; rm++) {
+        int a[OPT_ROW_N], b[OPT_ROW_N], n = opt_menu_add_render(a, opt_menu_rows_cv(fg, 0, 0, cv, a), rm ? OPT_RM_OPEN : OPT_RM_HIDDEN), k = opt_menu_add_uncap(memcpy(b, a, sizeof(b)), n, OPT_UC_HIDDEN);
+        CHECK(k == n && !memcmp(a, b, sizeof(int) * (size_t)n), "hidden: the menu as before");
+        k = opt_menu_add_uncap(b, n, OPT_UC_OPEN);
+        CHECK(k == n + 1 && k <= OPT_ROW_N && k <= 16 && b[k - 1] == OPT_ROW_OPACITY && b[k - 2] == OPT_ROW_UNCAP && (!rm || b[k - 3] == OPT_ROW_RENDER) && !memcmp(a, b, sizeof(int) * (size_t)(n - 1)), "behind Render scale, in front of Opacity");
+    }
+    printf("  memory: %u bytes of state, %u a record line, %u the record's buffers\n", (unsigned)sizeof(g_ua), (unsigned)sizeof(UaRec), 2u * UA_TEXT);
+}
+int main(int argc, char **argv)
+{
+    g_talk = argc > 1 && argv[1][0] == 'v';
+    g_img = VirtualAlloc(0, IEND + 0x10000, 0x3000, 4);
+    srand(1);
+    a_rule(); b_off(); c_first(); d_table(); e_record(); f_power(); g_others(); h_menu();
+    printf("%d failures\n", bad);
+    return bad != 0;
+}
+"""
+
+
+def run(name: str, rmode: str, uauto: str) -> tuple[int, str]:
+    c, bc = OUT / f"{name}.c", OUT / f"{name}.bc"
+    body = [PRE, heal, gate, "static BetaExpState g_bx;\n", real, marker, ups, '#include "opt_status.h"\n', RSCALE, rmode,
+            '#include "uncap.h"\n#include "game_imports.h"\n#include "neomap.h"\n', uauto, T]
+    c.write_text("\n".join(body).replace("#pragma once\n", ""), encoding="utf-8", newline="\n")
+    r = subprocess.run([str(LLVM / "clang.exe"), "--target=x86_64-pc-windows-msvc", "-O1", "-w", "-I", str(SRC), "-emit-llvm", "-c", str(c), "-o", str(bc)],
+                       capture_output=True, text=True)
+    if r.returncode:
+        return 2, r.stderr[:3000]
+    try:
+        r = subprocess.run([str(LLVM / "lli.exe"), str(bc), *sys.argv[1:]], capture_output=True, text=True, errors="replace", timeout=600)
+    except subprocess.TimeoutExpired:
+        return 3, "no end"
+    return r.returncode, r.stdout[-9000:] + r.stderr[-1500:]
+
+
+OUT.mkdir(parents=True, exist_ok=True)
+rc, out = run("t", RMODE, UAUTO)
+print(out)
+fail = rc != 0
+# a broken copy has to be noticed. (name, header, what, instead)
+M = (
+    ("evidence", "u", "if (!(what & (NEO_TIME | NEO_CLOCK)) ||", "if (!what ||"),
+    ("bars", "u", " || neo_bar(s->at, lo, hi, im) ||", " ||"),
+    ("getter", "u", " || neo_for_all(calls, readers, i)) continue;", ") continue;"),
+    ("question", "u", "        if (s->fn > 1u || !neo_answer(s, b)) continue;                     //", "        if (!neo_answer(s, b)) continue; //"),
+    ("order", "u", "for (; k > 0 && c[k - 1u].rank > rank; k--)", "for (; 0; k--)"),
+    ("twice", "u", "if (k < n && c[k].rank <= rank) continue;", ""),
+    ("no_mark", "u", "    if (!ua_save()) { r->open = -1;", "    if (!ua_save() && 0) { r->open = -1;"),
+    ("late_mark", "u", "r->open = k; r->seen = 0; r->crash = rm_crash_sig();", "r->seen = 0; r->crash = rm_crash_sig();"),
+    ("fsync", "u", "const int kept = sceKernelFsync(fd) >= 0;", "const int kept = 1;"),
+    ("in_place", "u", 'snprintf(tmp, sizeof(tmp), "%s.tmp", p);', 'snprintf(tmp, sizeof(tmp), "%s", p);'),
+    ("rollback", "u", "for (uint32_t i = 0; i < done && !ok; i++)", "for (uint32_t i = 0; 0; i++)"),
+    ("low", "u", "UA_LOW = 285", "UA_LOW = 284"),
+    ("high", "u", "UA_HIGH = 315", "UA_HIGH = 316"),
+    ("free", "u", "UA_FREE = 335", "UA_FREE = 336"),
+    ("ref_s", "u", "UA_REF_S = 20", "UA_REF_S = 19"),
+    ("free_s", "u", "UA_FREE_S = 10", "UA_FREE_S = 9"),
+    ("same_s", "u", "UA_SAME_S = 60", "UA_SAME_S = 59"),
+    ("frame900", "u", "#define UA_SHOWN 900u", "#define UA_SHOWN 700u"),
+    ("dead", "u", "#define UA_MAX_DEAD 2", "#define UA_MAX_DEAD 3"),
+    ("short", "u", "#define UA_MAX_SHORT 3", "#define UA_MAX_SHORT 4"),
+    ("proven2", "u", "(proven ? 2 : *died", "(proven ? 3 : *died"),
+    ("proven1", "u", "(proven ? 2 : *died", "(proven ? 1 : *died"),
+    ("scanout", "u", "if (so_w > (uint32_t)r->w + 15u || so_h > (uint32_t)r->h + 15u || ", "if ("),
+    ("target", "u", "(draws >= 128u && (t_w > w + 16u || t_h > h + 16u))", "0"),
+    ("size_last", "u", "if (r->why[k] & UA_SIZE) return;", ""),
+    ("film", "u", "(r->pick == k || (r->why[k] & v))", "(r->pick == k || r->why[k])"),
+    ("free_later", "u", "if (!ref || (r->ref && ref <= UA_FREE)) return;", "if (!ref || r->ref) return;"),
+    ("held", "u", "    return hz < 36u * n;", "    return 0;"),
+    ("paced", "u", "if (paced || ", "if ("),
+    ("blame", "u", "{ rm_blame(); g_rm_excused = 1; }", "g_rm_excused = 1;"),
+    ("excuse", "r", "if (g_rm_excused && proven) { crash = 0; r->seen = 1; }", ""),
+    ("render_first", "u", "if (g_rm_trying) {", "if (0) {"),
+    ("hand", "u", 'if (g_neo_census || ps4_stat(LOG_DIR "/uncap", &st) == 0) {', "if (0) {"),
+    ("pro", "u", "if (!g_ua.want || g_is_neo > 0) return;", "if (!g_ua.want) return;"),
+    ("off", "u", "if (!g_ua.want || g_is_neo > 0) return;", "if (g_is_neo > 0) return;"),
+    ("code_around", "u", "h = fnv1a_bytes(h, (const void *)(s->at - 16u), 48);", ";"),
+    ("rescan", "u", "if (!ua_ended(r) || !r->app[0] || strcmp(r->app, gv_appver())) continue;", "continue;"),
+    ("render_size", "u", "const int small = g_rm.k >= 0;", "const int small = 0;"),
+    ("scanout_unknown", "u", "held || !g_ups.own_w)", "held)"),
+)
+
+
+def mutant(m):
+    name, where, a, b = m
+    src = UAUTO if where == "u" else RMODE
+    assert src.count(a) == 1, (name, src.count(a))
+    s = src.replace(a, b)
+    return name, run("m_" + name, s if where == "r" else RMODE, s if where == "u" else UAUTO)
+
+
+if rc == 0 and len(sys.argv) == 1:
+    with concurrent.futures.ThreadPoolExecutor(2) as ex:
+        for name, (rc, out) in ex.map(mutant, M):
+            if rc != 1:
+                print(f"FAIL: the broken copy \"{name}\" gives {rc}\n{out[-600:]}")
+                fail = True
+    print(f"{len(M)} broken copies")
+
+# main.c: where the pieces are called, the config key, the crash handler
+load = MAIN[MAIN.index("load_early_adapt_cfg();"):]
+order = [load.index(x) for x in ("ua_last_start();", "rm_last_start();", "beta_exp_heal();", "safe_marker(0)", "rs_boot();", "uc_boot();", "neo_boot();", "ua_boot();")]
+hooks = read("debug_hooks.h")
+for ok, what in (
+    (order == sorted(order), "plugin_load: the last start is settled before the self-healers, the game changed after them and after the other three"),
+    (MAIN.count("ua_boot();") == 1 and MAIN.count("ua_last_start();") == 1 and MAIN.count("ua_io_tick(") == 2, "one call of each"),
+    ('strcmp(key, "uncap_auto") == 0) c->uncap_auto = (val != 0);' in MAIN, "the config key"),
+    ("g_cfg.uncap_auto    = c.uncap_auto;" in MAIN, "the early config"),
+    (re.search(r"c->uncap_auto\s+= 0;", MAIN), "off by default"),
+    ('if (c.uncap_auto) fprintf(f, "uncap_auto = 1\\n");' in MAIN, "the menu's save"),
+    ("case OPT_ROW_UNCAP: c->uncap_auto = !c->uncap_auto; break;" in MAIN, "left / right"),
+    (len(re.findall(r"nvis = opt_menu_add_render\(vis, nvis, os\.rm\);\n +nvis = opt_menu_add_uncap\(vis, nvis, os\.uc\);", MAIN)) == 3, "the row is drawn and counted the same way"),
+    (MAIN.index("vov_row(&m, OPT_RENDER_LABEL") < MAIN.index("vov_row(&m, OPT_UNCAP_LABEL") < MAIN.index('vov_row(&m, "Opacity"'), "drawn where it is counted"),
+    (hooks.index("} else if (RM_TRYING) {") < hooks.index("} else if (UA_TRYING) {") < hooks.index('} else if (strncmp(g_title_id, "CUSA", 4) == 0) {', hooks.index("} else if (RM_TRYING) {")), "a crash on trial adapts nothing"),
+    ("#define UA_TRYING g_ua_trying" in MAIN, "the crash handler sees the flag"),
+    ('"uncap_auto"' in (ROOT / "launcher/src/main.c").read_text(encoding="utf-8", errors="replace"), "the app keeps the key"),
+    (not re.search(r"CUSA\d", UAUTO), "no title in the code"),
+    (all("`uncap_auto`" in (ROOT / f).read_text(encoding="utf-8") for f in ("README.md", "README_RU.md")), "both READMEs"),
+):
+    if not ok:
+        print("FAIL:", what)
+        fail = True
+print("test_uncap_auto:", "FAIL" if fail else "PASS")
+sys.exit(1 if fail else 0)
