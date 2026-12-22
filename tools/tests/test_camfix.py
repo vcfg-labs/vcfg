@@ -24,6 +24,7 @@ HERE = pathlib.Path(__file__).resolve().parent
 _spec = importlib.util.spec_from_file_location("test_cam_cb", HERE / "test_cam_cb.py")
 T = importlib.util.module_from_spec(_spec)
 _spec.loader.exec_module(T)
+T.own_out("camfix")
 SRC = T.SRC
 
 # Real wave4 TABLE / CB chunks (profile-*.bin, round 0) holding the offline ViewProj finds

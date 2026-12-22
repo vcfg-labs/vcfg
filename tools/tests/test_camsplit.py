@@ -17,6 +17,7 @@ HERE = pathlib.Path(__file__).resolve().parent
 _spec = importlib.util.spec_from_file_location("test_camfix", HERE / "test_camfix.py")
 CF = importlib.util.module_from_spec(_spec)
 _spec.loader.exec_module(CF)
+CF.T.own_out("camsplit")
 T = CF.T
 SRC = T.SRC
 

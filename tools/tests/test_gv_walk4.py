@@ -29,6 +29,7 @@ def load(name: str):
 
 
 tgw = load("test_gv_walk")
+tgw.OUT = tgw.OUT.with_name("gv_walk4")   # its run() writes string.h / stdio.h there: not into test_gv_walk's folder
 GV = tgw.GV
 PRE = tgw.PM4[:tgw.PM4.index("/* a resumable scan as gv.c runs it")]
 

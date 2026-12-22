@@ -35,6 +35,7 @@ SRC = prod.SRC
 GV = prod.GV
 LLVM = prod.LLVM
 OUT = ROOT / "build" / "tests" / "gv_scan"
+prod.OUT = OUT / "prod"   # its run() writes string.h / stdio.h there: not into test_gv_prod's folder
 
 
 def run_c(name: str, body: str) -> str:
