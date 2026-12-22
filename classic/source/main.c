@@ -9386,6 +9386,7 @@ static void ses_collect(VcfgSession *s, uint64_t now_us)
 #if VCFG_DEV_REMOTE
 static void upsrep_dump_io(uint64_t now);   // ups_report.h
 static void upm_io(uint64_t now);           // ups_meter.h
+static void dgp_io(uint64_t now);           // draw_guard_ps4.h
 #endif
 static void rs_io_tick(uint64_t now);   // render_scale.h
 static void uc_io_tick(uint64_t now);   // uncap.h
@@ -9432,6 +9433,7 @@ static void *io_thread(void *arg)
 #if VCFG_DEV_REMOTE
         upsrep_dump_io(sceKernelGetProcessTime());   // ups_report.h (dev): LOG_DIR/ups_dump writes the shown buffer once
         upm_io(sceKernelGetProcessTime());           // ups_meter.h (dev): GPU time of the game's own frame
+        dgp_io(sceKernelGetProcessTime());           // draw_guard_ps4.h (dev): what the guard found
 #endif
         rs_io_tick(sceKernelGetProcessTime());   // render_scale.h, once a second: the verdict of a render mode start, Unreal 4's percentage
         uc_io_tick(sceKernelGetProcessTime());   // uncap.h: the game's own frame limit (flag LOG_DIR/uncap)
@@ -13226,6 +13228,7 @@ static int32_t flip_inner_ex(int has_wl, uint32_t workload, uint32_t count, void
 }
 
 #include "vout_trace.h"
+#include "draw_guard_ps4.h"   // DRAW GUARD dev: draws past the end of a bound target (flag LOG_DIR/draw_guard, off by default)
 
 int32_t sceGnmSubmitAndFlipCommandBuffers_hook(uint32_t count, void *dcb[], uint32_t *dcbSz, void *ccb[], uint32_t *ccbSz, uint32_t handle, uint32_t index, uint32_t flipMode, int64_t flipArg)
 {
@@ -13234,6 +13237,7 @@ int32_t sceGnmSubmitAndFlipCommandBuffers_hook(uint32_t count, void *dcb[], uint
                              int32_t (*)(uint32_t, void **, uint32_t *, void **, uint32_t *, uint32_t, uint32_t, uint32_t, int64_t),
                              count, dcb, dcbSz, ccb, ccbSz, handle, index, flipMode, flipArg);
     }
+    DG_SUBMIT(count, dcb, dcbSz);   // before anything of ours and the driver
     int ss = gv_sub_scr_acq();
     void *ld[GV_MAXE]; uint32_t ls[GV_MAXE]; void *lc[GV_MAXE]; uint32_t lcs[GV_MAXE];
     void **gd = ss >= 0 ? g_sub_scr[ss].d : ld;
@@ -13250,6 +13254,7 @@ int32_t sceGnmSubmitAndFlipCommandBuffers_hook(uint32_t count, void *dcb[], uint
     uint32_t gn = (ss >= 0 || count <= 16u) ? gv_rewrite(count, dcb, dcbSz, ccb, ccbSz, gd, gs, gc, gcs, 1) : 0u;
     if (gn) { count = gn; dcb = gd; dcbSz = gs; if (ccb) ccb = gc; if (ccbSz) ccbSz = gcs; }
     gv_frame_flip(index, g_pitch, tile_idx_now(), g_t_dfmt, cv_rate);
+    DG_FLIP();
     vcfg_in_submit_inc();
     int32_t rc = flip_inner_ex(0, 0, count, dcb, dcbSz, ccb, ccbSz, handle, index, flipMode, flipArg);
     vcfg_in_submit_dec();
@@ -13276,6 +13281,7 @@ int32_t sceGnmSubmitCommandBuffers_hook(uint32_t count, void *dcb[], uint32_t *d
         return HOOK_CONTINUE(sceGnmSubmitCommandBuffers, int32_t (*)(uint32_t, void **, uint32_t *, void **, uint32_t *),
                              count, dcb, dcbSz, ccb, ccbSz);
     }
+    DG_SUBMIT(count, dcb, dcbSz);   // before anything of ours and the driver
     int ss = gv_sub_scr_acq();
     void *ld[GV_MAXE]; uint32_t ls[GV_MAXE]; void *lc[GV_MAXE]; uint32_t lcs[GV_MAXE];
     void **gd = ss >= 0 ? g_sub_scr[ss].d : ld;
@@ -13324,6 +13330,7 @@ int32_t sceGnmSubmitCommandBuffersForWorkload_hook(uint32_t workload, uint32_t c
                              int32_t (*)(uint32_t, uint32_t, void **, uint32_t *, void **, uint32_t *),
                              workload, count, dcb, dcbSz, ccb, ccbSz);
     }
+    DG_SUBMIT(count, dcb, dcbSz);   // before anything of ours and the driver
     int ss = gv_sub_scr_acq();
     void *ld[GV_MAXE]; uint32_t ls[GV_MAXE]; void *lc[GV_MAXE]; uint32_t lcs[GV_MAXE];
     void **gd = ss >= 0 ? g_sub_scr[ss].d : ld;
@@ -13366,6 +13373,7 @@ int32_t sceGnmSubmitAndFlipCommandBuffersForWorkload_hook(uint32_t workload, uin
                              int32_t (*)(uint32_t, uint32_t, void **, uint32_t *, void **, uint32_t *, uint32_t, uint32_t, uint32_t, int64_t),
                              workload, count, dcb, dcbSz, ccb, ccbSz, handle, index, flipMode, flipArg);
     }
+    DG_SUBMIT(count, dcb, dcbSz);   // before anything of ours and the driver
     int ss = gv_sub_scr_acq();
     void *ld[GV_MAXE]; uint32_t ls[GV_MAXE]; void *lc[GV_MAXE]; uint32_t lcs[GV_MAXE];
     void **gd = ss >= 0 ? g_sub_scr[ss].d : ld;
@@ -13382,6 +13390,7 @@ int32_t sceGnmSubmitAndFlipCommandBuffersForWorkload_hook(uint32_t workload, uin
     uint32_t gn = (ss >= 0 || count <= 16u) ? gv_rewrite(count, dcb, dcbSz, ccb, ccbSz, gd, gs, gc, gcs, 1) : 0u;
     if (gn) { count = gn; dcb = gd; dcbSz = gs; if (ccb) ccb = gc; if (ccbSz) ccbSz = gcs; }
     gv_frame_flip(index, g_pitch, tile_idx_now(), g_t_dfmt, cv_rate);
+    DG_FLIP();
     vcfg_in_submit_inc();
     int32_t rc = flip_inner_ex(1, workload, count, dcb, dcbSz, ccb, ccbSz, handle, index, flipMode, flipArg);
     vcfg_in_submit_dec();
@@ -13495,6 +13504,7 @@ int32_t sceVideoOutSubmitFlip_hook(int32_t handle, int32_t index, uint32_t mode,
     }
     tick(vf, (uint32_t)handle, u_idx, mode);
     gv_frame_flip(u_idx, g_pitch, tile_idx_now(), g_t_dfmt, cv_rate);
+    DG_FLIP();
     uint64_t raw_dt_us = (prev_flip_t && g_freq) ? ((g_last - prev_flip_t) * 1000000ull / g_freq) : 33366ull;
 
 #if INJECT
