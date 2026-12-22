@@ -48,11 +48,13 @@ fn_hz_revert = extract_func(MAIN_C, "static void hz_revert(void)")
 fn_hz_apply = extract_func(MAIN_C, "static int hz_apply_mode(")
 fn_hz_mon = extract_func(MAIN_C, "static void hz_monitor_step(int live_hz)")
 fn_cfg_save = extract_func(MAIN_C, "static void cfg_save_game_ini(")
+BUSY_H = (ROOT / "classic" / "source" / "busy_memo.h").read_text(encoding="utf-8").replace("\r\n", "\n")
 memo_fns = "\n".join([
     extract_func(MAIN_C, "static int classic_memo_keeps_on_upgrade("),
     extract_func(MAIN_C, "static int classic_memo_res_gt1080(") if "static int classic_memo_res_gt1080(" in MAIN_C else "",
     extract_func(MAIN_C, "static void classic_memo_path("),
     "static int g_memo_retry;\n" + extract_func(MAIN_C, "static int classic_memo_read("),
+    "#define GBM_WHY \"CANVAS GPU BUSY\"\nstatic int g_memo_wait;\nstatic char g_memo_line[192];\n" + "\n".join(extract_func(BUSY_H, "static inline unsigned " + f) for f in ("gbm_wait_first(", "gbm_num(")),   # memo_retry, flag off
     extract_func(MAIN_C, "static void classic_memo_write("),
 ])
 # plugin_load's block that fills g_pro_res_gt1080 before the game registers its buffers

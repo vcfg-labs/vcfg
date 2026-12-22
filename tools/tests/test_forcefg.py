@@ -468,7 +468,7 @@ def want_fg() -> str:
 
 
 def pace_cond() -> str:
-    m = re.search(r"else if \((g_cfg\.fps_lock == 30 && !g_detected_60fps && want_fg)\) pace_hz\(30\);", MAIN_C)
+    m = re.search(r"else if \((g_cfg\.fps_lock == 30 && !g_detected_60fps && want_fg)(?: && !cv_gov_lock_free\(\))?\) pace_hz\(30\);", MAIN_C)   # FREE30: 0 without the flag hfr60_tier
     check(m is not None, "nothing-injected pace_hz(30) condition found")
     return m[1] if m else "0"
 
