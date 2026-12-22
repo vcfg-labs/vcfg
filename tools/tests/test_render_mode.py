@@ -22,7 +22,10 @@ G. Unreal 4, the order of the three ways: the code that reads the percentage whe
    costs that size only, a scene that stays at 1080p costs all, a page that does not open costs nothing; a menu whose
    1920x1080 target has the most draws does not count against it; the variable is not held on top of it.
 H. sizes, the texts of the row, where it is in the menu.
-Then the same program with a broken copy of the header has to fail (the mark, the ranking, the limit, the blame).
+I. the scan-out stays 1920x1080 and the scene alone gets the size: that works too. Only a frame of the scene decides (a menu
+   does not, however long), in two scans that agree; a target that has the size by chance below a 1080p scene does not
+   count; a game that is never scanned, or never shows a scene, does not hold up the search.
+Then the same program with a broken copy of the header has to fail (the mark, the ranking, the limit, the blame, the verdicts).
 """
 import json
 import pathlib
@@ -148,10 +151,13 @@ static uint32_t g_scene_w, g_scene_h;   /* another target of the same frame */
 typedef struct { uint32_t w, h, draws, flags; } pm4_rt_t;
 typedef struct { pm4_rt_t rt[64]; uint32_t nrt, draws; } pm4_frame_t;
 @TARGET@
+static int g_every = 1;                 /* seconds from scan to scan */
+static int g_noscan;
 static void scan_frame(void)            /* a shadow map, the target with the most draws, the other one, one only bound as a texture */
 {
     static pm4_frame_t f;
-    if (!g_tw) return;
+    static int s;
+    if (!g_tw || g_noscan || ++s % g_every) return;
     f.nrt = 4; f.draws = g_td;
     f.rt[0] = (pm4_rt_t){ 2048, 2048, 900, 0 }; f.rt[1] = (pm4_rt_t){ g_tw, g_th, 30, 0 };
     f.rt[2] = (pm4_rt_t){ g_scene_w, g_scene_h, g_scene_w ? 10 : 0, 0 }; f.rt[3] = (pm4_rt_t){ 1280, 720, 40, PM4RT_TSONLY };
@@ -197,7 +203,7 @@ static void start(int mode)                           /* plugin_load */
     g_rs_ue_done = 0; g_rs_ue_val = 0; g_rs_ue_read = 0; g_scene_w = g_scene_h = 0; g_rs_file = 0; g_rs_fd = -1;
     memset(&g_rm, 0, sizeof(g_rm)); g_rm.k = g_rm.result = g_rm.last = -1;
     memset(&g_ups, 0, sizeof(g_ups)); memset(&g_bx, 0, sizeof(g_bx));
-    g_rm_trying = g_ups_auto = 0; g_flips = g_vo_submit_flips = 0; g_tw = g_th = g_td = 0; g_main_w = g_main_h = g_main_draws = g_main_nsizes = 0;
+    g_rm_trying = g_ups_auto = 0; g_flips = g_vo_submit_flips = 0; g_tw = g_th = g_td = 0; g_main_w = g_main_h = g_main_draws = g_main_nsizes = g_main_scans = 0;
     g_writes = g_mprotect = g_modlists = 0; g_order[0] = 0;
     g_cfg.render_mode = mode;
     rm_last_start();
@@ -500,6 +506,51 @@ static void g_reader(void)
     fs_put(LOG_DIR "/render_scale", "ue"); start(3); CHECK(!touched() && !fs_find(REC) && row(3) == OPT_RM_FILE, "ue: look only");
     fs_put(LOG_DIR "/render_scale", "ue 75"); start(3); v = unreal(); sec(30); CHECK(reads() == 75.0f && v[0] == 90.0f && !fs_find(REC) && !g_ups_auto, "ue 75");
 }
+/* the scan-out stays 1920x1080 and the scene alone gets the size: seconds, then what the frames look like */
+static void frames(int s, uint32_t w, uint32_t h, uint32_t ow, uint32_t oh, uint32_t draws)
+{
+    g_tw = w; g_th = h; g_scene_w = ow; g_scene_h = oh; g_td = draws;
+    for (int i = 0; i < s; i++) sec(30);
+}
+static void s_start(int m) { clean(); image(1, 0); game(99, 0, 0, 0); start(m); g_ups.own_w = 1920; g_ups.own_h = 1080; }
+static int struck(int m) { RmRec r = now(); return r.ntried == 1 && (r.tried[0].why & 1) && r.pick == -1 && row_ok(m, "no effect, restart to try on"); }
+static void i_scene(void)
+{
+    CHECK(rm_scene(3, 1280, 720, 127, 1) == -1 && rm_scene(3, 0, 0, 0, 0) == -1 && rm_scene(3, 1280, 720, 128, 1) == 1 && rm_scene(3, 1296, 736, 128, 1) == 1
+          && !rm_scene(3, 1297, 720, 128, 1) && !rm_scene(3, 1280, 737, 128, 1) && !rm_scene(3, 1280, 720, 128, 0) && !rm_scene(1, 1920, 1080, 900, 1), "the rule");
+    static const char *size[4] = { "", "1600x900", "1440x810", "1280x720" };
+    for (int m = 1; m <= 3; m++) {   /* the menu is drawn at 1080p and says nothing, the scene does; its picture ends in a 1080p target */
+        s_start(m); int k = g_rm.k;
+        frames(300, 1920, 1080, 0, 0, 40);
+        CHECK(g_rm_trying && g_rm.result < 0 && now().open == k && !now().ntried && row_ok(m, "trying, keep playing"), "mode %d, menu: %s", m, fs_get(REC));
+        frames(20, k_rm_w[m], k_rm_h[m], 1920, 1080, 900);
+        CHECK(!g_rm_trying && now().pick == k && (now().ok & (1 << m | 1)) == (1 << m | 1) && row_ok(m, size[m]), "mode %d, scene: %s", m, fs_get(REC));
+        frames(60, 1920, 1080, 0, 0, 40); frames(60, 1920, 1080, 0, 0, 900);
+        CHECK(now().pick == k && row_ok(m, size[m]), "mode %d: a proven one stays: %s", m, fs_get(REC));
+        start(m); CHECK(g_rm.k == k && !g_rm_trying && g_rm.n == 1, "mode %d: the next start", m);
+    }
+    /* a bloom step or a half size target of 1280x720 below a scene of 1080p */
+    s_start(3); frames(60, 1920, 1080, 1280, 720, 900); CHECK(struck(3), "by chance: %s", fs_get(REC));
+    /* the scene stays at 1080p */
+    s_start(3); frames(40, 1920, 1080, 0, 0, 40); frames(20, 1920, 1080, 0, 0, 900); CHECK(struck(3), "no effect: %s", fs_get(REC));
+    /* smaller, but not the size asked for */
+    s_start(3); frames(60, 960, 540, 1920, 1080, 900); CHECK(struck(3), "another size: %s", fs_get(REC));
+    s_start(1); frames(60, 1600, 900, 1920, 1080, 900); CHECK(now().pick >= 0 && !now().ntried, "1600x900: %s", fs_get(REC));
+    /* one scan, looked at again every second, does not decide; the second one does, and one that differs starts over */
+    g_every = 40; s_start(3); for (int i = 0; i < 200 && gv_target_scans() < 1u; i++) frames(1, 1280, 720, 1920, 1080, 900);
+    frames(30, 1280, 720, 1920, 1080, 900); CHECK(g_rm.result < 0 && g_rm.same > RM_SURE && gv_target_scans() == 1u, "one scan: %s", fs_get(REC));
+    frames(40, 1920, 1080, 1280, 720, 900); CHECK(g_rm.result < 0 && gv_target_scans() == 2u, "another one, the other way: %s", fs_get(REC));
+    frames(40, 1280, 720, 1920, 1080, 900); CHECK(g_rm.result < 0 && gv_target_scans() == 3u, "back: %s", fs_get(REC));
+    frames(40, 1280, 720, 1920, 1080, 900); CHECK(g_rm.result == 1 && now().pick >= 0 && !now().ntried, "two that agree: %s", fs_get(REC));
+    g_every = 1;
+    /* no frame is ever scanned: no effect, as the scan-out says, but not before 3600 frames */
+    g_noscan = 1; s_start(3); frames(100, 1280, 720, 0, 0, 900); CHECK(g_rm.result < 0, "not yet"); frames(40, 1280, 720, 0, 0, 900); CHECK(struck(3), "no scan: %s", fs_get(REC)); g_noscan = 0;
+    /* only menus: three starts without a verdict, then the next place */
+    s_start(3); int k = g_rm.k; for (int i = 0; i < 3; i++) { CHECK(g_rm.k == k, "menu start %d", i); g_ups.own_w = 1920; g_ups.own_h = 1080; frames(120, 1920, 1080, 0, 0, 40); start(3); }
+    CHECK(g_rm.k >= 0 && g_rm.k != k, "a game without a scene: %s", fs_get(REC));
+    /* a crash on trial is still a death */
+    s_start(3); k = g_rm.k; frames(60, 1920, 1080, 0, 0, 40); fs_put(CRASH, "report"); start(3); CHECK(g_rm.k != k && rm_why(&g_rm.rec[0], k) == 1 << 3, "died in the menu: %s", fs_get(REC));
+}
 static void h_menu(void)
 {
     static const char *name[4] = { "Off", "Quality", "Balanced", "Performance" };
@@ -525,7 +576,7 @@ static void h_menu(void)
 int main(int argc, char **argv)
 {
     g_talk = argc > 1; (void)argv;
-    a_off(); b_search(); c_proven(); d_closed(); e_record(); f_flags(); g_unreal(); g_reader(); h_menu();
+    a_off(); b_search(); c_proven(); d_closed(); e_record(); f_flags(); g_unreal(); g_reader(); i_scene(); h_menu();
     printf("%d failures\n", bad);
     return bad != 0;
 }
@@ -556,7 +607,12 @@ for name, a, b in (
     ("blame", "if (died && !proven) rm_blame();", ""),
     ("reader_last", "    rm_choose(base);\n    if (g_rm.k < 0 ||", "    return 0;\n    if (g_rm.k < 0 ||"),
     ("reader_size", "(rm_is_reader(l) ? 0 : 1 << 3)", "1 << 3"),
-    ("reader_menu", "draws < 128u || gv_has_target(k_rm_w[g_rm.mode], k_rm_h[g_rm.mode])", "rm_effect(g_rm.mode, k_rm_w[g_rm.mode], k_rm_h[g_rm.mode], w, h, draws)"),
+    ("reader_menu", "rm_is_reader(&g_rs) ? draws < 128u || has", "rm_is_reader(&g_rs) ? rm_effect(g_rm.mode, k_rm_w[g_rm.mode], k_rm_h[g_rm.mode], w, h, draws)"),
+    ("scene_chance", "return has && t_w <= k_rm_w[mode] + 16u && t_h <= k_rm_h[mode] + 16u;", "return has;"),
+    ("scene_size", "return has && t_w", "return t_w"),
+    ("scene_menu", "if (draws < 128u) return -1;", "if (draws < 128u) return 0;"),
+    ("scene_scans", "(!alone || draws < 128u || scans != g_rm.from)", "1"),
+    ("scene_noscan", "if (good < 0 && !draws && flips >= 4u * RM_FLIPS) good = 0;", ""),
     ("reader_upscaler", "    if (rm_is_reader(&g_rs)) {\n        STAGE", "    g_ups_auto = 1;\n    if (rm_is_reader(&g_rs)) {\n        STAGE"),
     ("verdict", "return draws < 128u || (t_w <= so_w + 16u && t_h <= so_h + 16u);", "return 1;"),
 ):

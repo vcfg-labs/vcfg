@@ -189,6 +189,8 @@ const char *gv_appver(void);
 uint32_t gv_main_target(uint32_t *w, uint32_t *h);
 // Did that frame draw into any target of this size (16 pixels more or less)?
 int gv_has_target(uint32_t w, uint32_t h);
+// How many frames have been scanned that had a main target: a second look at the same scan is no second scan
+uint32_t gv_target_scans(void);
 // main.c's measured GPU timestamp rate (ticks per second), for the GPU budget watchdog
 void gv_set_gpu_rate(double ticks_per_s);
 // shader code / RSRC of the new passes (from shaders.h, set by main.c)

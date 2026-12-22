@@ -9,6 +9,7 @@
 // One place (candidate) is changed per start, the best ranked one that has not failed, at the size the player asked for.
 // Before the change the record gets a mark ("open"). After RM_FLIPS frames the io thread decides:
 //   good       the game's own scan-out has the size asked for and no main target is larger -> "pick", used from then on
+//              or it is 1920x1080 as ever and the scene alone has the size (rm_scene): the game scales its picture up itself
 //   no effect  anything else: the mark goes, the next start tries the next candidate
 // Every start settles the mark of the one before. That start died when it left a crash report, or before the verdict
 // showed no frame or had stopped showing them. The candidate is then not used again at that size (a proven one: after the
@@ -242,6 +243,14 @@ static int rm_effect(int mode, uint32_t so_w, uint32_t so_h, uint32_t t_w, uint3
     if (so_w - k_rm_w[mode] > 15u || so_h - k_rm_h[mode] > 15u) return 0;   // some games round the size up (810 -> 812 rows)
     return draws < 128u || (t_w <= so_w + 16u && t_h <= so_h + 16u);
 }
+// The scan-out is 1920x1080 as ever: the scene alone may have shrunk. Only a frame of the scene can tell, -1 = none seen yet.
+// has = that frame drew into a target of the size asked for. A half size one or a bloom step can have it by chance, so the
+// main target must not be larger.
+static int rm_scene(int mode, uint32_t t_w, uint32_t t_h, uint32_t draws, int has)
+{
+    if (draws < 128u) return -1;
+    return has && t_w <= k_rm_w[mode] + 16u && t_h <= k_rm_h[mode] + 16u;
+}
 static void rm_verdict(RmRec *r, int k, int mode, int good, int seen)   // seen = its main target was measured
 {
     if (!good) {
@@ -273,6 +282,7 @@ static struct {
     int st;          // OPT_RM_*, decided at this start; 0 = nothing decided
     int result;      // the verdict so far, -1 = none
     int last, same;  // what the measurements say, and for how many seconds
+    uint32_t from;   // the scan they began with
     BetaWatch watch;
 } g_rm = { .k = -1, .result = -1, .last = -1 };
 
@@ -425,12 +435,17 @@ static void rm_io(void)
     }
     // the main target of a loading picture or a menu may come first: the verdict can change until a proven one saw the scene's
     if (flips >= RM_FLIPS && g_ups.own_w && !(rm_proven(r, g_rm.k, g_rm.mode) && (r->ok & 1))) {
-        uint32_t w = 0, h = 0, draws = gv_main_target(&w, &h);
-        int good = rm_is_reader(&g_rs) ? draws < 128u || gv_has_target(k_rm_w[g_rm.mode], k_rm_h[g_rm.mode])
-                                       : rm_effect(g_rm.mode, g_ups.own_w, g_ups.own_h, w, h, draws), now = good * 2 + (draws >= 128u);
-        g_rm.same = now == g_rm.last ? g_rm.same + 1 : 1;
+        uint32_t w = 0, h = 0, draws = gv_main_target(&w, &h), scans = gv_target_scans();
+        const int has = gv_has_target(k_rm_w[g_rm.mode], k_rm_h[g_rm.mode]), alone = g_ups.own_w == 1920u && g_ups.own_h - 1080u < 16u;
+        int good = rm_is_reader(&g_rs) ? draws < 128u || has
+                 : alone ? rm_scene(g_rm.mode, w, h, draws, has) : rm_effect(g_rm.mode, g_ups.own_w, g_ups.own_h, w, h, draws);
+        if (good < 0 && !draws && flips >= 4u * RM_FLIPS) good = 0;   // no frame of this game is ever scanned
+        const int now = good < 0 ? -1 : good * 2 + (draws >= 128u);
+        if (now != g_rm.last || now < 0) { g_rm.same = 0; g_rm.from = scans; }
+        g_rm.same++;
         g_rm.last = now;
-        if (g_rm.same == RM_SURE && (good != g_rm.result || now == 3)) {
+        // where the scene alone decides, one scan is not enough
+        if (now >= 0 && g_rm.same >= RM_SURE && (!alone || draws < 128u || scans != g_rm.from) && (good != g_rm.result || now == 3)) {
             rm_result(good, now == 3);
             lg("RENDER MODE: candidate %d at %ux%u: the game's scan-out %ux%u, main target %ux%u (%u draws) -> %s\n", g_rm.k,
                k_rm_w[g_rm.mode], k_rm_h[g_rm.mode], g_ups.own_w, g_ups.own_h, w, h, draws, good ? "works" : "no effect");
