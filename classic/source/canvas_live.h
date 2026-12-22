@@ -2,6 +2,7 @@
 #pragma once
 #include "canvas_plan.h"
 #include "canvas_weights.h"
+#include "room60.h"
 #if defined(VCFG_DEV_REMOTE) && VCFG_DEV_REMOTE
 #ifndef SHOT_FRAME_INFO_DEFINED
 #define SHOT_FRAME_INFO_DEFINED
@@ -558,6 +559,7 @@ static uint32_t cv_pending_seq, cv_pending_slot, cv_last_seq, cv_last_route;
 /* LOOP line (loop_probe.h): submit time of the canvas frame cv_lp_sub_seq, and the last window's canvas GPU time */
 static volatile uint64_t cv_lp_sub_t;
 static volatile uint32_t cv_lp_sub_seq, cv_lp_canvas_us;
+static volatile uint32_t cv_lp_frame_us;   /* ROOM60: the GPU time of the last finished canvas frame (0: not calibrated yet) */
 static uint32_t cv_last_dt, cv_pending_dt, cv_pending_load, cv_last_handle;
 static volatile int cv_gov_hz_flush;
 static volatile uint32_t cv_gov_vb_us = 16683u, cv_gov_n_mids = 1u, cv_gov_pair_slots = 2u, cv_last_used_c236 = 0u;
@@ -776,6 +778,17 @@ static uint32_t cv_own_enc_stale, cv_own_zev_stale, cv_own_pyr_seq, cv_own_pend_
 static volatile int cv_gov_hfr60_on;
 static volatile uint32_t cv_gov_own60;   /* main.c, before every build: 1 = the 60 -> 120 regime */
 static uint32_t cv_gov_own60_was, cv_gov_own60_tier = 4u, cv_gov_own60_backoff;   /* 4: not entered yet */
+static uint64_t cv_gov_own60_t;   /* when the regime was left */
+/* ROOM60 (room60.h): in that regime the tier follows the room between the game's own GPU work and the refresh its frame
+   needs, one sample per shown pair from main.c's monitor thread. A frame that our work made late steps down within
+   5 of 8 frames, straight to a tier whose cost fits the room (CHEAP is a tier here without game vectors too: the pair is
+   half as long as at 30 fps, and the other choice is no FG at all); a dearer tier is taken when the room has held it for
+   2 s. No window without FG is needed for either. Frames late by the game itself and OFF are left to the rules below. */
+static rm_ring_t cv_room;
+static uint32_t cv_gov_room_tier = 4u, cv_gov_room_from, cv_gov_room_ok, cv_gov_room_bo, cv_gov_room_on;
+static uint64_t cv_gov_room_up_t, cv_gov_room_last_up;
+static uint32_t cv_gov_cost[3];   /* the measured GPU time of the generating tiers on this motion source (us; 0: not yet) */
+enum { CV_GOV_ROOM_SKIP = 6u, CV_GOV_ROOM_DOWN_US = RM_FLIP_US + 200u, CV_GOV_ROOM_UP_US = RM_FLIP_US + 700u };
 
 static uint32_t cv_gov_med24(const uint32_t *in, uint32_t *p25_out)
 {
@@ -867,9 +880,13 @@ static int cv_gov_c236_route(void)
 }
 /* the next cheaper tier this mode has, or the same tier when there is none: pc-lite has full and off only, route 0
    (no confirmed game vectors) has 0 -> 1 -> off, and off is a tier for the late-frame rule only at 60 fps / pc-lite */
+static uint32_t cv_gov_cheapest(void)
+{
+    return g_cv_lite >= 3 ? CV_GOV_FULL : cv_gov_no_vec() && !cv_gov_own60_was ? CV_GOV_LITE : CV_GOV_CHEAP;
+}
 static uint32_t cv_gov_cheaper(uint32_t t)
 {
-    uint32_t cheap = g_cv_lite >= 3 ? CV_GOV_FULL : cv_gov_no_vec() ? CV_GOV_LITE : CV_GOV_CHEAP;
+    uint32_t cheap = cv_gov_cheapest();
     if (t < cheap) return t + 1u;
     if (t >= CV_GOV_OFF) return t;
     return (cv_gov_is60 || g_cv_lite >= 3) ? (uint32_t)CV_GOV_OFF : cheap;
@@ -878,7 +895,7 @@ static uint32_t cv_gov_cheaper(uint32_t t)
 static uint32_t cv_gov_dearer(uint32_t t)
 {
     if (t == CV_GOV_OFF && g_cv_lite >= 3) return CV_GOV_FULL;
-    if (t == CV_GOV_OFF && cv_gov_no_vec()) return CV_GOV_LITE;
+    if (t == CV_GOV_OFF && cv_gov_no_vec()) return cv_gov_cheapest();
     if (t == CV_GOV_CHEAP && cv_gov_no_vec()) return CV_GOV_LITE;
     return t > CV_GOV_FULL ? t - 1u : t;
 }
@@ -890,6 +907,7 @@ static void cv_gov_route(uint32_t r)
 {
     if (r == cv_gov_route_id) return;
     cv_gov_route_id = r;
+    cv_gov_cost[0] = cv_gov_cost[1] = cv_gov_cost[2] = 0u;   /* ROOM60: other passes, other cost */
     if (cv_gov_off_all) {   /* the verdict was on the other source's tiers */
         cv_gov_off_all = 0u; cv_gov_clear_win();
         lg("CANVAS: budget governor: the motion source changed: FG is no longer off for the session\n");
@@ -898,6 +916,7 @@ static void cv_gov_route(uint32_t r)
         if (cv_gov_probing) cv_gov_tier = cv_gov_trial_from;
         cv_gov_trial = cv_gov_probing = 0u; cv_gov_clear_win();
     }
+    if (cv_gov_own60_was) return;   /* ROOM60: the room decides, CHEAP is a tier without vectors too */
     /* C236T2 / NOCHEAP: frames without confirmed vectors never stay on CHEAP (tier 2): back to the 2.36 tier if a
        vector-route step was never measured on the 2.36 tier, else tier 1 (LITE). */
     if (cv_gov_no_vec() && (cv_gov_tier == CV_GOV_LITE || cv_gov_tier == CV_GOV_CHEAP) &&
@@ -922,7 +941,8 @@ static void cv_gov_c236_track(uint32_t t0)
 }
 /* test switch, live /data/bb_probe/govpin (any content; read by cv_gov_pin_io): the governor is held on tier 0 (FULL:
    the 2.36 tier on a title without game vectors) whatever the frame times say - to see the tier without its steps to
-   CHEAP. Late frames are then not answered. No file = the governor as it is. */
+   CHEAP. Late frames are then not answered. No file = the governor as it is. "t1" / "t2" / "t3" as the first word: held on
+   LITE / CHEAP / no FG (the cost of each on one scene). */
 static volatile uint32_t cv_gov_pin;
 static uint32_t cv_gov_pin_was;
 static uint64_t cv_gov_pin_t;
@@ -933,8 +953,11 @@ static void __attribute__((unused)) cv_gov_pin_io(void)
     if (cv_gov_pin_t && now - cv_gov_pin_t < 2000000u) return;
     cv_gov_pin_t = now;
     FILE *g = fopen("/data/bb_probe/govpin", "r");
+    uint32_t pin = g ? 1u : 0u;
+    char w[4] = { 0, 0, 0, 0 };
+    if (g && fread(w, 1, 2, g) == 2u && w[0] == 't' && w[1] >= '0' && w[1] <= '3') pin = 1u + (uint32_t)(w[1] - '0');
     if (g) fclose(g);
-    __atomic_store_n(&cv_gov_pin, g ? 1u : 0u, __ATOMIC_RELEASE);
+    __atomic_store_n(&cv_gov_pin, pin, __ATOMIC_RELEASE);
 }
 static uint32_t cv_gov_isqrt(uint64_t v)   /* for the log */
 {
@@ -955,28 +978,97 @@ static void cv_gov_own60_step(uint64_t now)
     if (own == cv_gov_own60_was || __atomic_load_n(&cv_gov_pin, __ATOMIC_ACQUIRE)) return;
     if (!own) {
         cv_gov_own60_tier = cv_gov_meas ? cv_gov_meas_tier : cv_gov_probing ? cv_gov_trial_from : cv_gov_tier;
-        cv_gov_own60_backoff = cv_gov_backoff;
-    }
-    uint32_t cheapest = g_cv_lite >= 3 ? CV_GOV_FULL : cv_gov_no_vec() ? CV_GOV_LITE : CV_GOV_CHEAP;
+        cv_gov_own60_backoff = cv_gov_backoff; cv_gov_own60_t = now;
+    } else if (cv_gov_own60_tier == CV_GOV_OFF && now - cv_gov_own60_t >= CV_GOV_HOLD_US)
+        cv_gov_own60_tier = 4u;   /* "nothing fits" was another scene: the cheapest tier is asked again */
     cv_gov_reset();
     cv_gov_own60_was = own;
     if (own) {
         cv_gov_is60 = 1u;
-        cv_gov_tier = cv_gov_own60_tier <= CV_GOV_OFF ? cv_gov_own60_tier : cheapest;
+        cv_gov_tier = cv_gov_own60_tier <= CV_GOV_OFF ? cv_gov_own60_tier : cv_gov_cheapest();
         cv_gov_backoff = cv_gov_own60_backoff;
         cv_gov_down_t = now;
+        cv_gov_room_tier = 4u; cv_gov_room_up_t = now; cv_gov_room_last_up = 0ull; cv_gov_room_bo = 0u;
     }
     __atomic_store_n(&cv_need_cold, 1, __ATOMIC_RELEASE);
     lg("CANVAS: budget governor: %s: tier %u\n", !own ? "the 60 -> 120 regime ended" :
        cv_gov_own60_tier <= CV_GOV_OFF ? "the 60 -> 120 regime again, the tier found before" :
        "the 60 -> 120 regime starts on the cheapest tier", cv_gov_tier);
 }
+/* FREE30 (with hfr60_tier): FG is off by a verdict, not for a window without FG. main.c's 30 fps lock is there for even
+   pairs; with no pairs it only held a game that makes 40..60 fps by itself at 30 for the rest of the session, and hid
+   its rate from the 60 -> 120 regime (console 2026-12-22 CUSA09171: a loading dip ended the regime, x4 cost too much,
+   then 30.0 fps to the end; the classic engine shows 41 + 41 there) */
+static int cv_gov_lock_free(void)
+{
+    return cv_gov_hfr60_on && !cv_gov_own60_was && cv_gov_tier == CV_GOV_OFF && !cv_gov_meas;
+}
+static uint32_t cv_gov_cost_of(uint32_t t)
+{
+    static const uint32_t est[3] = { 5700u, 3400u, 1800u };   /* console, 1080p x2, own flow */
+    return cv_gov_cost[t] ? cv_gov_cost[t] : est[t];
+}
+/* ROOM60: gpu_med = the block's median canvas time at the end of a block of 24 frames, 0 between them. 1: the room has
+   judged this frame, the rules on the period do not run. */
+static int cv_gov_room_step(uint64_t now, uint32_t gpu_med)
+{
+    uint32_t t = cv_gov_tier, w = __atomic_load_n(&cv_room.w, __ATOMIC_ACQUIRE);
+    if (!cv_gov_own60_was) return 0;
+    if (t != cv_gov_room_tier) {   /* pairs built on the old tier are still on their way to the screen */
+        cv_gov_room_tier = t; cv_gov_room_from = w + CV_GOV_ROOM_SKIP; cv_gov_room_ok = cv_gov_room_on = 0u;
+        return 0;
+    }
+    if (t >= CV_GOV_OFF) return 0;
+    int32_t have = (int32_t)(w - cv_gov_room_from);
+    if (have < 8) return 0;
+    cv_gov_room_on = 1u;
+    if (gpu_med) cv_gov_cost[t] = gpu_med;
+    rm_stat_t s8, s;
+    rm_stat(&cv_room, 8u, &s8);
+    rm_stat(&cv_room, have < 24 ? (uint32_t)have : 24u, &s);
+    uint32_t cheapest = cv_gov_cheapest(), next = t;
+    if (t < cheapest && (s8.ours >= 5u || (have >= 24 && s.ours >= 4u))) {
+        do next++; while (next < cheapest && cv_gov_cost_of(next) + CV_GOV_ROOM_DOWN_US > s.med);
+    } else if (t >= cheapest && (cv_gov_probing ? s8.ours >= 5u : have >= 48)) {   /* no cheaper tier to ask: two blocks */
+        rm_stat_t s48; rm_stat(&cv_room, 48u, &s48);
+        if (cv_gov_probing || s48.ours >= 8u) next = CV_GOV_OFF;
+    }
+    if (next != t) {
+        if (cv_gov_room_last_up && now - cv_gov_room_last_up < 2u * CV_GOV_PROBE_US) { if (cv_gov_room_bo < 4u) cv_gov_room_bo++; }
+        else if (cv_gov_room_bo) cv_gov_room_bo--;
+        cv_gov_room_up_t = now + (CV_GOV_PROBE_US << cv_gov_room_bo);
+        uint32_t cost = cv_gov_cost_of(t);
+        cv_gov_down(next, now);
+        cv_gov_bound = next == CV_GOV_OFF ? 2u : 0u;
+        if (next == CV_GOV_OFF) __atomic_store_n(&cv_need_cold, 1, __ATOMIC_RELEASE);
+        lg("CANVAS: budget governor: room: %u of the last %u frames came a refresh late by our work (room %u us, tier %u "
+           "takes %u us): tier %u -> %u, a dearer one not before %u s\n", s.ours, s.n, s.med, t, cost, t, next,
+           (uint32_t)((next == CV_GOV_OFF ? CV_GOV_PROBE_US << cv_gov_backoff : CV_GOV_PROBE_US << cv_gov_room_bo) / 1000000ull));
+        return 1;
+    }
+    if (cv_gov_probing || cv_gov_trial || s.late >= 4u) { cv_gov_room_ok = 0u; return 0; }
+    if (!gpu_med) return 0;
+    uint32_t up = cv_gov_dearer(t), need = cv_gov_cost_of(up) + CV_GOV_ROOM_UP_US;
+    cv_gov_room_ok = up != t && have >= 24 && s.late <= 1u && s.low >= need ? cv_gov_room_ok + 1u : 0u;
+    if (cv_gov_room_ok >= 5u && now >= cv_gov_room_up_t) {
+        cv_gov_tier = up; cv_gov_bound = 0u; cv_gov_room_last_up = now; cv_gov_down_t = now;
+        cv_gov_clear_win(); cv_gov_busy_clear();
+        __atomic_store_n(&cv_lp_canvas_us, 0u, __ATOMIC_RELAXED);
+        cv_gov_depth_win = cv_gov_depth_cwin = 0u;
+        lg("CANVAS: budget governor: room: %u us between the game's work and its refresh, tier %u needs %u: tier %u -> %u\n",
+           s.low, up, need, t, up);
+    }
+    cv_gov_ok_t = 0ull;
+    return 1;
+}
 static void cv_gov_sample(uint64_t now, uint32_t dt_us, uint32_t gpu_us, uint32_t slack_us)
 {
-    if (__atomic_load_n(&cv_gov_pin, __ATOMIC_ACQUIRE)) {
-        if (!cv_gov_pin_was || cv_gov_tier != CV_GOV_FULL) {
-            cv_gov_reset(); cv_gov_pin_was = 1u;
-            lg("CANVAS: budget governor: pinned on tier 0 (/data/bb_probe/govpin): no measurements, no steps\n");
+    uint32_t pin = __atomic_load_n(&cv_gov_pin, __ATOMIC_ACQUIRE);
+    if (pin) {
+        if (cv_gov_pin_was != pin || cv_gov_tier != pin - 1u) {
+            cv_gov_reset(); cv_gov_pin_was = pin; cv_gov_tier = pin - 1u;
+            if (pin > 1u) __atomic_store_n(&cv_need_cold, 1, __ATOMIC_RELEASE);
+            lg("CANVAS: budget governor: pinned on tier %u (/data/bb_probe/govpin): no measurements, no steps\n", pin - 1u);
         }
         return;
     }
@@ -993,6 +1085,7 @@ static void cv_gov_sample(uint64_t now, uint32_t dt_us, uint32_t gpu_us, uint32_
     cv_gov_holdr[cv_gov_pos] = cv_gov_tier == CV_GOV_OFF ? 0u : __atomic_load_n(&cv_gov_hold_now, __ATOMIC_RELAXED);
     cv_gov_pos = (cv_gov_pos + 1u) % CV_GOV_WIN;
     if (cv_gov_n < CV_GOV_WIN) cv_gov_n++;
+    if (cv_gov_room_step(now, 0u)) return;    /* ROOM60: nothing outside the 60 -> 120 regime */
     if (++cv_gov_hold < CV_GOV_WIN) return;   /* a block of 24 frames: the whole ring */
     cv_gov_hold = 0u;
     uint32_t p25 = 0u, med = cv_gov_med24(cv_gov_dt, &p25), gpu_med = cv_gov_med24(cv_gov_gpu, 0);
@@ -1060,6 +1153,7 @@ static void cv_gov_sample(uint64_t now, uint32_t dt_us, uint32_t gpu_us, uint32_
     cv_gov_blk[cv_gov_nblk % CV_GOV_LONG] = sum; cv_gov_sq[cv_gov_nblk % CV_GOV_LONG] = sq;
     cv_gov_dbl[cv_gov_nblk % CV_GOV_LONG] = dbl; cv_gov_slk[cv_gov_nblk % CV_GOV_LONG] = cv_gov_med24(cv_gov_slack, 0);
     cv_gov_hblk[cv_gov_nblk % CV_GOV_LONG] = cv_gov_med24(cv_gov_holdr, 0);
+    if (cv_gov_room_step(now, gpu_med)) return;
     cv_gov_nblk++;   /* 32 bits: 4e9 blocks; a saturated count froze the ring (review RR2: after ~14.5 h at 30 fps) */
     /* the GPU time is an estimate until the timestamps are calibrated: it is only logged, never decides anything */
     const char *gpu_est = cv_rate ? "" : " estimated";
@@ -1273,7 +1367,8 @@ static void cv_gov_sample(uint64_t now, uint32_t dt_us, uint32_t gpu_us, uint32_
     int own_up = cv_gov_bound == 1u &&
                  !(cv_gov_ceil < 4u && up_t <= cv_gov_ceil &&
                    cv_gov_off_ex - cv_gov_ceil_off < felt && cv_gov_ceil_off - cv_gov_off_ex < felt);
-    if ((ex < felt / 2 || own_up) && up_t != cv_gov_tier) {
+    int by_room = cv_gov_own60_was && cv_gov_room_on && cv_gov_tier != CV_GOV_OFF;   /* ROOM60 climbs by the room only */
+    if ((ex < felt / 2 || own_up) && up_t != cv_gov_tier && !by_room) {
         if (!cv_gov_ok_t) cv_gov_ok_t = now;
         uint64_t need = CV_GOV_PROBE_US << cv_gov_backoff;
         if (now >= cv_gov_ok_t && now - cv_gov_ok_t >= need && now >= cv_gov_down_t && now - cv_gov_down_t >= need) {
@@ -2530,6 +2625,7 @@ static void canvas_harvest(void)
         uint64_t ft = t[cv_pend_count] - t[0];
         ft = ft > fence ? ft - fence : 0;
         gov_ticks = ft;
+        __atomic_store_n(&cv_lp_frame_us, cv_rate ? (uint32_t)((ft * 1000ull) / cv_rate) : 0u, __ATOMIC_RELAXED);
         __atomic_add_fetch(&cv_np_gpu_sum, ft, __ATOMIC_RELAXED);
         if (ft > __atomic_load_n(&cv_np_gpu_max, __ATOMIC_RELAXED)) __atomic_store_n(&cv_np_gpu_max, ft, __ATOMIC_RELAXED);
         __atomic_add_fetch(&cv_np_gpu_n, 1u, __ATOMIC_RELAXED);

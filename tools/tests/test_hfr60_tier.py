@@ -2,10 +2,11 @@
 """hfr60_tier (/data/bb_probe/hfr60_tier): a native-60 title at 120 Hz starts on the cheapest tier and keeps its frame rate.
 
 The real canvas_build + canvas_harvest + cv_gov_* of canvas_live.h on the harness of test_gpu_governor.py, 120 Hz output, one
-generated frame. Each case gives the game's frame period on FULL / LITE / without FG; 120 s are played.
+generated frame. Each case gives the game's frame period on FULL / LITE / CHEAP / without FG; 120 s are played. No room samples
+(test_room60.py plays them): the rules on the period alone, as on a console where the monitor sees no pair.
   1  flag off, FULL slower than 40 fps: the governor takes the title for a 30 fps game and never reacts (the measured case,
      CUSA01113 at 39.5 fps) - the defect, kept here so that the difference is visible.
-  2  flag on: FULL and LITE too dear -> generation off within 8 s, no CHEAP without vectors, short probes only.
+  2  flag on: every tier too dear -> generation off within 8 s, short probes of CHEAP only; only CHEAP fits: it stays.
   3  flag on: LITE fits -> stays there, a failed probe of FULL is under a second; everything fits -> FULL.
   4  the game falls to 30 fps and comes back: FULL for the 30 fps phase, the tier found before at 60; no new search.
   5  flag off: the same tiers frame by frame, with or without the regime reported by main.c.
@@ -25,26 +26,25 @@ import test_gpu_governor as G  # noqa: E402
 
 MAIN = r"""
 static uint64_t in_tier[4], slow_us;
-static uint32_t cheap_seen;
-static void hz120(int flag, uint32_t full, uint32_t lite, uint32_t off)
+static void hz120(int flag, uint32_t full, uint32_t lite, uint32_t cheap, uint32_t off)
 {
     cv_gov_hfr60_on = 0; cv_gov_reset();
     reset_session("01.00", 0); strcpy(g_title, "CUSA05571"); strcpy(g_title_id, "CUSA05571"); arm_z_direct(); V.ok = 0;
     cv_gov_reset(); cv_gov_own60_tier = 4u; cv_gov_own60_backoff = 0u;
     cv_gov_hfr60_on = flag; cv_gov_own60 = 1u; cv_gov_vb_us = 8342u; cv_gov_n_mids = 1u; cv_gov_pair_slots = 2u;
-    gov_cost(full, lite, 0u, off); gs_clear();
+    gov_cost(full, lite, cheap, off); gs_clear();
 }
 static void play(uint64_t us)
 {
     uint64_t t0 = sim_now;
-    in_tier[0] = in_tier[1] = in_tier[2] = in_tier[3] = slow_us = 0; cheap_seen = 0;
+    in_tier[0] = in_tier[1] = in_tier[2] = in_tier[3] = slow_us = 0;
     while (sim_now - t0 < us) {
         uint64_t a = sim_now; uint32_t t = cv_gov_tier;
         run_cost();
         in_tier[t] += sim_now - a; if (sim_now - a > 18000u) slow_us += sim_now - a;
-        if (t == CV_GOV_CHEAP) cheap_seen = 1u;
     }
-    printf("   FULL %.1f LITE %.1f OFF %.1f s, below 60 fps %.1f s\n", in_tier[0] / 1e6, in_tier[1] / 1e6, in_tier[3] / 1e6, slow_us / 1e6);
+    printf("   FULL %.1f LITE %.1f CHEAP %.1f OFF %.1f s, below 60 fps %.1f s\n", in_tier[0] / 1e6, in_tier[1] / 1e6, in_tier[2] / 1e6,
+           in_tier[3] / 1e6, slow_us / 1e6);
 }
 #define S 1000000ull
 int main(void)
@@ -54,36 +54,40 @@ int main(void)
     g_gpu = gpu; g_work = work; g_pre_work = work; tail[0] = PKT3(0x10, 63, 0);
 
     printf("1 flag off, 39.5 fps on FULL:\n");
-    hz120(0, 25300u, 25020u, 16683u); play(120 * S);
+    hz120(0, 25300u, 25020u, 25010u, 16683u); play(120 * S);
     ASSERT(in_tier[0] >= 119 * S && cv_gov_is60 == 0u);
 
     printf("2 flag on, no tier fits:\n");
-    hz120(1, 25300u, 25020u, 16683u); play(8 * S);
+    hz120(1, 25300u, 25020u, 25010u, 16683u); play(8 * S);
     ASSERT(cv_gov_tier == CV_GOV_OFF && in_tier[0] < 40000u);   /* the first frame of the session is built before its regime is known */
     play(112 * S);
-    ASSERT(slow_us < 8 * S && in_tier[0] == 0u && !cheap_seen && cv_gov_is60 == 1u);
+    ASSERT(slow_us < 8 * S && in_tier[0] == 0u && in_tier[1] == 0u && cv_gov_is60 == 1u);   /* the probes ask the cheapest tier */
+
+    printf("2 flag on, only CHEAP fits:\n");
+    hz120(1, 25300u, 25020u, 16683u, 16683u); play(120 * S);
+    ASSERT(cv_gov_tier == CV_GOV_CHEAP && slow_us < 4 * S && in_tier[3] == 0u);
 
     printf("3 flag on, LITE fits:\n");
-    hz120(1, 25300u, 16683u, 16683u); play(120 * S);
+    hz120(1, 25300u, 16683u, 16683u, 16683u); play(120 * S);
     ASSERT(cv_gov_tier == CV_GOV_LITE && slow_us < 3 * S && in_tier[3] == 0u);
     printf("3 flag on, everything fits:\n");
-    hz120(1, 16683u, 16683u, 16683u); play(60 * S);
+    hz120(1, 16683u, 16683u, 16683u, 16683u); play(60 * S);
     ASSERT(cv_gov_tier == CV_GOV_FULL && slow_us == 0u);
 
     printf("4 off at 60, a 30 fps phase, 60 again:\n");
-    hz120(1, 25300u, 25020u, 16683u); play(10 * S);
+    hz120(1, 25300u, 25020u, 25010u, 16683u); play(10 * S);
     ASSERT(cv_gov_tier == CV_GOV_OFF);
-    cv_gov_own60 = 0u; cv_gov_n_mids = 3u; cv_gov_pair_slots = 4u; gov_cost(33367u, 33367u, 0u, 33367u);   /* 30 -> 120 */
+    cv_gov_own60 = 0u; cv_gov_n_mids = 3u; cv_gov_pair_slots = 4u; gov_cost(33367u, 33367u, 33367u, 33367u);   /* 30 -> 120 */
     play(20 * S);
     ASSERT(in_tier[0] > 19 * S && cv_gov_is60 == 0u);
-    cv_gov_own60 = 1u; cv_gov_n_mids = 1u; cv_gov_pair_slots = 2u; gov_cost(25300u, 25020u, 0u, 16683u);
+    cv_gov_own60 = 1u; cv_gov_n_mids = 1u; cv_gov_pair_slots = 2u; gov_cost(25300u, 25020u, 25010u, 16683u);
     play(10 * S);
     ASSERT(in_tier[3] > 9 * S && slow_us < S / 10);
 
     /* 5: without the flag main.c's regime word changes nothing */
     static uint8_t trace[2][6000];
     for (int own = 0; own < 2; own++) {
-        hz120(0, 24000u, 20000u, 16683u); cv_gov_own60 = (uint32_t)own; gc_i = 0u;
+        hz120(0, 24000u, 20000u, 19000u, 16683u); cv_gov_own60 = (uint32_t)own; gc_i = 0u;
         for (int i = 0; i < 6000; i++) { run_cost(); trace[own][i] = (uint8_t)(cv_gov_tier | (cv_gov_is60 << 2) | (cv_gov_meas << 3)); }
         ASSERT(cv_gov_own60_was == 0u);
     }

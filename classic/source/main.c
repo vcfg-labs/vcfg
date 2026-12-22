@@ -9633,8 +9633,9 @@ static void *mon_thread(void *arg)
             if (sq && sq != lp_seen && lb && *lb == sq) {
                 uint64_t st = __atomic_load_n(&cv_lp_sub_t, __ATOMIC_RELAXED);
                 lp_seen = sq;
-                if (__atomic_load_n(&cv_lp_sub_seq, __ATOMIC_ACQUIRE) == sq)
-                    lp_on_done(&g_lp, st, sceKernelGetProcessTime(), __atomic_load_n(&cv_lp_canvas_us, __ATOMIC_RELAXED));
+                if (__atomic_load_n(&cv_lp_sub_seq, __ATOMIC_ACQUIRE) == sq)   // ROOM60: the last frame's time, not the last window's
+                    lp_on_done(&g_lp, st, sceKernelGetProcessTime(),
+                               __atomic_load_n(cv_gov_hfr60_on ? &cv_lp_frame_us : &cv_lp_canvas_us, __ATOMIC_RELAXED));
             }
         }
         __atomic_store_n(&g_cur_gcq, (uint32_t)(fs.gcQueueNum > 0 ? fs.gcQueueNum : 0), __ATOMIC_RELEASE);
@@ -9713,8 +9714,18 @@ static void *mon_thread(void *arg)
                 ft_mid_nv = 0;
             }
             if (fs.currentBuffer >= 0 && !IS_MID(fs.currentBuffer)) g_last_real_buf = fs.currentBuffer;
-            if (fs.currentBuffer >= 0 && IS_MID(fs.currentBuffer) && (last_buf < 0 || !IS_MID(last_buf) || fs.currentBuffer != last_buf))
+            if (fs.currentBuffer >= 0 && IS_MID(fs.currentBuffer) && (last_buf < 0 || !IS_MID(last_buf) ||
+                (fs.currentBuffer != last_buf && __atomic_load_n(&cv_gov_n_mids, __ATOMIC_RELAXED) <= 1u)))   // x3 / x4: the pair's first
+            {
+                uint64_t rm_pm = g_lp.have_prev ? g_lp.pm : 0ull;
+                uint32_t rm_f = g_lp.frames;
                 lp_on_mid(&g_lp, fs.processTime);   // LOOP: a generated frame came on screen
+                if (cv_gov_hfr60_on && rm_pm && g_lp.frames != rm_f && g_lp.pg < g_lp.pe) {   // ROOM60: one sample per pair
+                    uint32_t rm_vb = __atomic_load_n(&cv_gov_vb_us, __ATOMIC_RELAXED);
+                    uint32_t rm_ps = __atomic_load_n(&cv_gov_own60, __ATOMIC_RELAXED) ? 2u : __atomic_load_n(&cv_gov_pair_slots, __ATOMIC_RELAXED);
+                    if (rm_vb < 12500u) rm_push(&cv_room, rm_sample(rm_pm, g_lp.pm, g_lp.pg, rm_vb, (rm_ps < 2u ? 2u : rm_ps) * rm_vb));
+                }
+            }
             last_count = fs.count;
             last_t = fs.processTime;
             last_buf = fs.currentBuffer;
@@ -9831,6 +9842,12 @@ static void *mon_thread(void *arg)
                 lp_format(lpb, sizeof(lpb), &g_lp, __atomic_load_n(&cv_lp_canvas_us, __ATOMIC_RELAXED));
                 lgd("%s", lpb);
                 lp_window_reset(&g_lp);
+                if (cv_gov_hfr60_on) {
+                    rm_stat_t rs;
+                    rm_stat(&cv_room, 48u, &rs);
+                    if (rs.n) lgd("ROOM60: last %u pairs: late %u, by our work %u, room %u us median %u low, last canvas %u us\n",
+                                  rs.n, rs.late, rs.ours, rs.med, rs.low, __atomic_load_n(&cv_lp_frame_us, __ATOMIC_RELAXED));
+                }
             }
             {
                 static stall_t stall_mon;
@@ -10505,6 +10522,17 @@ static void tick(uint32_t n, uint32_t handle, uint32_t index, uint32_t mode)
                               (g_cfg.fps_lock == 30 && !g_auto_route),
                               g_game_flip_rate, __atomic_load_n(&g_pair_slots, __ATOMIC_RELAXED),
                               dtu, m3, hold_u);
+            // FREE30: FG off at the 30 fps class, the lock released, and the game makes 40 fps or more by itself: x2 at its
+            // own rate (the regime holds down to 26.5 ms) instead of nothing
+            static uint32_t s_free_fast;
+            s_free_fast = !s_hfr60.regime && ohz_t >= 100 && g_game_flip_rate < 1 && !(g_cfg.fps_lock == 30 && !g_auto_route) &&
+                          cv_gov_lock_free() && m3 < 25800u ? s_free_fast + 1u : 0u;
+            if (s_free_fast >= 48u) {
+                s_free_fast = 0u;
+                s_hfr60.regime = 1;
+                lg("FREE30: the game makes %u.%u ms frames without FG and without the 30 fps lock: x2 at its own rate\n",
+                   m3 / 1000u, m3 % 1000u / 100u);
+            }
             __atomic_store_n(&g_hfr_60_regime, s_hfr60.regime, __ATOMIC_RELEASE);
             __atomic_store_n(&g_hfr_60_probe, s_hfr60.probe_rem, __ATOMIC_RELEASE);
             if (!prev_reg && s_hfr60.regime && ohz_t >= 100 && strncmp(g_inert_reason, "60FPS NATIVE", 12) == 0)
@@ -12394,7 +12422,7 @@ static int32_t flip_inner_ex(int has_wl, uint32_t workload, uint32_t count, void
                     int32_t rc0 = gnm_submit_and_flip_raw(has_wl, workload, count, dcb, dcbSz, ccb, ccbSz, handle, index, flipMode, flipArg);
                     if (!hib_skip) {
                         if (g_cfg.fps_lock == 20) pace_hz(20);
-                        else if (g_cfg.fps_lock == 30 && !g_detected_60fps && want_fg) pace_hz(30);
+                        else if (g_cfg.fps_lock == 30 && !g_detected_60fps && want_fg && !cv_gov_lock_free()) pace_hz(30);
                     }
                     g_rel_t = sceKernelGetProcessTime();
                     return rc0;
@@ -12635,7 +12663,8 @@ static int32_t flip_inner_ex(int has_wl, uint32_t workload, uint32_t count, void
                     g_rel_t = t_s2e;
                 }
                 // Canvas frame that carries only the overlay (busy skip): keep the 30 fps lock of the plain path above.
-                if (g_canvas_mode && !cv_built && !hib_skip && g_cfg.fps_lock == 30 && !g_detected_60fps && want_fg) pace_hz(30);
+                if (g_canvas_mode && !cv_built && !hib_skip && g_cfg.fps_lock == 30 && !g_detected_60fps && want_fg &&
+                    !cv_gov_lock_free()) pace_hz(30);
                 if (!second_flip) g_rel_t = sceKernelGetProcessTime();   // FG off: release -> submit is measured too
                 if (second_flip) {   // where the game's thread spends its time inside this hook (FG frames)
                     static uint64_t a_build, a_sub, a_hold, a_flip2, a_pace, a_n;
