@@ -12918,6 +12918,7 @@ int32_t sceVideoOutSubmitFlip_hook(int32_t handle, int32_t index, uint32_t mode,
         if (g_vt_hooked && g_vt_n >= VT_N) vt_dump();
         return vr;
     }
+    if (g_ups.fn) ups_front_vout(handle, (uint32_t)index);   // UPSCALE, front order
     gv_note_submit(4, 0, NULL);
 
     uint64_t dt_enter_us = g_vo_last_submit_enter_t ? (t_hook_in - g_vo_last_submit_enter_t) : 33366ull;

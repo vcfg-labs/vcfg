@@ -11,7 +11,7 @@
 // a flip of a low-resolution buffer - real or generated - becomes: the game's command buffers without their flip tail, our
 // pass into the next buffer of our ring, the tail, a flip of the ring buffer. The count and the order of the flips do not
 // change; "which buffer is on the screen" is mapped back in read_flip_status and in the status the game polls.
-// VideoOutSubmitFlip titles are not covered by either.
+// VideoOutSubmitFlip titles: FRONT only, the pass is submitted alone and waited for on the CPU (ups_front_vout).
 //
 // Switch: LOG_DIR/upscale, absent = nothing below runs beyond integer tests per flip. Text "<c * 100> <buffers> <show>
 // <front>", every field optional: sharpness of the cubic (default 80, 50 = Catmull-Rom); ring size 3 or 4 (default 3, read at
@@ -320,6 +320,31 @@ static int ups_front_take(UpsList *L, int32_t handle, uint32_t *count, void **dc
     if (handle != g_ups.handle || idx >= g_ups.fn || !*count || *count > GV_MAXE - 2u) return 0;
     return ups_insert(L, count, dcb, dcbSz, ccb, ccbSz, handle, idx, g_ups.fsrc[idx], g_ups.fgame.width, g_ups.fgame.height,
                       g_ups.fgame.pitchInPixel, (uint64_t)(uintptr_t)g_ups.fdst[idx]);
+}
+// FRONT for a game that flips with sceVideoOutSubmitFlip, i.e. after it saw its frame finished: our pass goes out as a buffer
+// of its own and is waited for (it takes under half a millisecond on a free GPU), at most 40 ms, then the flip goes on.
+static void ups_front_vout(int32_t handle, uint32_t idx)
+{
+    if (handle != g_ups.handle || idx >= g_ups.fn) return;
+    uint32_t seq = g_ups.seq + 1u ? g_ups.seq + 1u : 1u, slot = seq % UPS_SLOTS;
+    if (!ups_slot_free(slot)) return;
+    uint8_t *sb = g_ups.ctl + UPS_SLOTS_OFF + slot * UPS_SLOT_BYTES;
+    uint32_t *q = (uint32_t *)(void *)(sb + UPS_SLOT_DCB), h = g_ups.fgame.height, pitch = g_ups.fgame.pitchInPixel;
+    static const uint32_t none[7] = { PKT3(0x10, 6, 0) };   // the buffer has left the screen: the game drew the next frame for it
+    volatile uint64_t *ts = (volatile uint64_t *)(void *)(sb + 0x80u);
+    ups_fill_table((uint32_t *)(void *)sb, g_ups.fsrc[idx], g_ups.fgame.width, h, pitch, (uint64_t)(uintptr_t)g_ups.fdst[idx], tile_idx_now(),
+                   g_ups.c100);
+    for (int i = 0; i < 4; i++) ts[i] = 0;
+    uint32_t rows = g_ups.fgame.tilingMode == 0 ? (h + 63u) & ~63u : h, z = 0;
+    uint32_t m = ups_build(q, (uint64_t)(uintptr_t)g_ups.ctl, slot, seq, g_ups.fsrc[idx], pitch * rows * 4u, none);
+    void *d = q, *c = NULL;
+    m *= 4u;
+    vcfg_in_submit_inc();
+    int32_t rc = HOOK_CONTINUE(sceGnmSubmitCommandBuffers, int32_t (*)(uint32_t, void **, uint32_t *, void **, uint32_t *), 1u, &d, &m, &c, &z);
+    vcfg_in_submit_dec();
+    if (rc != 0) return;
+    g_ups.busy[slot] = 1; g_ups.seq = seq; g_ups.shown++;
+    for (uint64_t t0 = sceKernelGetProcessTime(); (uint32_t)ts[3] == 0u && sceKernelGetProcessTime() - t0 < 40000u;) sceKernelUsleep(100);
 }
 // The flag's text; NULL = no file.
 static const char *ups_flag(char *t, size_t cap)
