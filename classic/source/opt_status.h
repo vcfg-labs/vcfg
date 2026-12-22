@@ -364,26 +364,29 @@ static inline OptStat opt_mult(const OptState *s)
     if (ohz == 100 && em == 3) return opt_stat(OPT_ACTIVE, "x3 (100 hz)");
     return opt_stat(OPT_ACTIVE, em == 4 ? "x4 (30 -> 120)" : em == 3 ? "x3 (40 -> 120)" : "x2");
 }
+// The next two say whether the row works in this game and what the player can do next, without the row's name in front of it
+// (opt_row_detail). A text with "restart" in it is what menu_restart.h goes by.
 // Render scale: a change needs a new start, except in Unreal Engine 4.
 static inline const char *opt_render_name(int m) { return m == 1 ? "Quality" : m == 2 ? "Balanced" : m == 3 ? "Performance" : "Off"; }
 static inline OptStat opt_render(const OptState *s)
 {
-    static const char *const size[4] = { "", "1600x900", "1440x810", "1280x720" }, *const pct[4] = { "", "83 percent", "75 percent", "67 percent" };
+    static const char *const size[4] = { "", "it works: the game draws 1600x900", "it works: the game draws 1440x810", "it works: the game draws 1280x720" },
+                      *const pct[4] = { "", "it works: the game draws at 83 percent", "it works: the game draws at 75 percent", "it works: the game draws at 67 percent" };
     int m = s->render_mode & 3;
     if (s->rm == OPT_RM_HIDDEN) return opt_stat(OPT_OFF, "");
-    if (s->rm == OPT_RM_FILE) return opt_stat(OPT_INERT, "a test file decides");
+    if (s->rm == OPT_RM_FILE) return opt_stat(OPT_INERT, "set by a test file, not by this row");
     if (s->rm == OPT_RM_LIVE) return m ? opt_stat(OPT_ACTIVE, pct[m]) : opt_stat(OPT_OFF, "");
-    if (s->rm == OPT_RM_WAIT) return m ? opt_stat(OPT_READY, "starting") : opt_stat(OPT_OFF, "");
-    if (m && s->rm == OPT_RM_NONE) return opt_stat(OPT_INERT, "not possible in this game");
-    if (m != s->rm_boot) return opt_stat(OPT_READY, "save and restart the game");
+    if (s->rm == OPT_RM_WAIT) return m ? opt_stat(OPT_READY, "switched on, waiting for the game") : opt_stat(OPT_OFF, "");
+    if (m && s->rm == OPT_RM_NONE) return opt_stat(OPT_INERT, "does not work in this game, set Off");
+    if (m != s->rm_boot) return opt_stat(OPT_READY, m ? "restart the game to use it" : "restart the game to switch it off");
     if (!m) return opt_stat(OPT_OFF, "");
     switch (s->rm) {
-    case OPT_RM_TRY: return opt_stat(OPT_READY, "trying, keep playing");
-    case OPT_RM_NEXT: return opt_stat(OPT_LIMITED, "no effect, restart to try on");
-    case OPT_RM_NOSIZE: return opt_stat(OPT_INERT, "not at this size");
-    case OPT_RM_NOMEM: return opt_stat(OPT_LIMITED, "no memory to upscale");
+    case OPT_RM_TRY: return opt_stat(OPT_READY, "testing, play on for about a minute");
+    case OPT_RM_NEXT: return opt_stat(OPT_LIMITED, "no effect yet, restart to try again");
+    case OPT_RM_NOSIZE: return opt_stat(OPT_INERT, "not at this size, choose another one");
+    case OPT_RM_NOMEM: return opt_stat(OPT_LIMITED, "works, but no memory for a sharp image");
     case OPT_RM_ON: return opt_stat(OPT_ACTIVE, size[m]);
-    default: return opt_stat(OPT_READY, "save and restart the game");
+    default: return opt_stat(OPT_READY, "restart the game to use it");
     }
 }
 // Unlock FPS: always a new start.
@@ -391,19 +394,19 @@ static inline OptStat opt_uncap(const OptState *s)
 {
     int on = s->uncap_auto != 0;
     if (s->uc == OPT_UC_HIDDEN) return opt_stat(OPT_OFF, "");
-    if (s->uc == OPT_UC_FILE) return opt_stat(OPT_INERT, "a test file decides");
-    if (on && s->uc == OPT_UC_NONE) return opt_stat(OPT_INERT, "not possible in this game");
-    if (on && s->uc == OPT_UC_FREE) return opt_stat(OPT_INERT, "no 30 limit seen so far");
-    if (on != (s->uc_boot != 0)) return opt_stat(OPT_READY, "save and restart the game");
+    if (s->uc == OPT_UC_FILE) return opt_stat(OPT_INERT, "set by a test file, not by this row");
+    if (on && s->uc == OPT_UC_NONE) return opt_stat(OPT_INERT, "does not work in this game, set Off");
+    if (on && s->uc == OPT_UC_FREE) return opt_stat(OPT_INERT, "no 30 fps limit seen, nothing to do");
+    if (on != (s->uc_boot != 0)) return opt_stat(OPT_READY, on ? "restart the game to use it" : "restart the game to switch it off");
     if (!on) return opt_stat(OPT_OFF, "");
     switch (s->uc) {
-    case OPT_UC_REF: return opt_stat(OPT_READY, "measuring, keep playing");
-    case OPT_UC_HELD: return opt_stat(OPT_LIMITED, "needs 120 Hz, x2, no lock");
-    case OPT_UC_TRY: return opt_stat(OPT_READY, "trying, keep playing");
-    case OPT_UC_NEXT: return opt_stat(OPT_READY, "trying, restart the game");
-    case OPT_UC_WAIT: return opt_stat(OPT_READY, "waits for Render scale");
-    case OPT_UC_ON: return opt_stat(OPT_ACTIVE, "up to 60 now");
-    default: return opt_stat(OPT_READY, "save and restart the game");
+    case OPT_UC_REF: return opt_stat(OPT_READY, "measuring the game, play on a minute");
+    case OPT_UC_HELD: return opt_stat(OPT_LIMITED, "set 120 Hz, x2 and FPS lock Auto");
+    case OPT_UC_TRY: return opt_stat(OPT_READY, "testing, play on for about a minute");
+    case OPT_UC_NEXT: return opt_stat(OPT_READY, "restart the game for the next test");
+    case OPT_UC_WAIT: return opt_stat(OPT_READY, "waits for the Render scale test");
+    case OPT_UC_ON: return opt_stat(OPT_ACTIVE, "it works: the limit is now 60 fps");
+    default: return opt_stat(OPT_READY, "restart the game to use it");
     }
 }
 // A row whose text asks for a new start of the game: menu_restart.h offers one there.
@@ -418,7 +421,7 @@ static inline int opt_wants_restart(OptStat t)
     return 0;
 }
 // The footer (35 characters are drawn), and the header line while the button is held.
-#define OPT_HINTS "\xe2\x86\x95 \xe2\x86\x90 \xe2\x86\x92  \xc3\x97 APPLY  \xe2\x96\xa1 RESET  \xe2\x96\xb3 SAVE  \xe2\x97\x8b"
+#define OPT_HINTS "\xe2\x86\x95 \xe2\x86\x90 \xe2\x86\x92  \xc3\x97 APPLY  \xe2\x96\xa1 RESET  \xe2\x97\x8b SAVE"   // closing saves; so does triangle
 #define OPT_HOLD_WARNING "progress since last save will be lost"
 static inline const char *opt_hints(int hold, OptStat sel)
 {
@@ -472,7 +475,8 @@ static inline int opt_row_detail(char *out, size_t cap, int row, OptStat t)
         int k = snprintf(out, cap, "Lower input lag, holds 60 below 30 FPS");
         return k > 0;
     }
-    const char *nm = row == OPT_ROW_RENDER ? "RENDER" : row == OPT_ROW_UNCAP ? "UNLOCK FPS" : (row == OPT_ROW_MODE && (t.why[0] == 's' || t.why[0] == 'c')) ? "MODE" : names[row];
+    if (row == OPT_ROW_RENDER || row == OPT_ROW_UNCAP) return snprintf(out, cap, "%s", t.why) > 0;
+    const char *nm = (row == OPT_ROW_MODE && (t.why[0] == 's' || t.why[0] == 'c')) ? "MODE" : names[row];
     const char *why = t.why[0] ? t.why : opt_word(t, 0);
     // the state word is on the row already: the header says the reason ("BELOW 30: MEMORY TIGHT"), or the word alone
     int k = snprintf(out, cap, "%s: %s", nm, why);

@@ -236,7 +236,7 @@ static void a_off(void)
     clean(); image(1, 0); game(VAR, 0, 0, 0);
     start(0); play(60);
     CHECK(!g_writes && !g_mprotect && !g_modlists && !touched() && !g_ups_auto, "off: %d writes, %d pages, %d module lists", g_writes, g_mprotect, g_modlists);
-    CHECK(row(0) == OPT_RM_OPEN && row_ok(0, "") && row_ok(3, "save and restart the game"), "off: the row");
+    CHECK(row(0) == OPT_RM_OPEN && row_ok(0, "") && row_ok(3, "restart the game to use it"), "off: the row");
     start(3); play(60); start(0); play(60);           /* off again: the start before is settled, the game is its own */
     CHECK(!touched() && !g_mprotect && !g_modlists && !g_ups_auto && row(0) == OPT_RM_OPEN, "off after on");
     start(0); play(60);
@@ -250,17 +250,17 @@ static void b_search(void)
     start(3);
     CHECK(g_rs.n == 6, "%u places", g_rs.n);
     CHECK(changed(VAR) && size_at(VAR, 0) == 1280 && size_at(VAR, 1) == 720 && !changed(MOVABS), "the variable goes first");
-    CHECK(g_ups_auto && g_rm_trying && row(3) == OPT_RM_TRY && row_ok(3, "trying, keep playing"), "on trial");
+    CHECK(g_ups_auto && g_rm_trying && row(3) == OPT_RM_TRY && row_ok(3, "testing, play on for about a minute"), "on trial");
     CHECK(ups_parse(ups_flag((char[48]){ 0 }, 48)).on, "the upscaler is on without its file");
     play(60);
     RmRec r = now();
-    CHECK(r.pick == VAR && r.ok == (1 << 3 | 1) && !r.ntried && !g_rm_trying && row_ok(3, "1280x720"), "it works: %s", fs_get(REC));
+    CHECK(r.pick == VAR && r.ok == (1 << 3 | 1) && !r.ntried && !g_rm_trying && row_ok(3, "it works: the game draws 1280x720"), "it works: %s", fs_get(REC));
 
     /* no variable; the right place is the pair of register moves: movabs, movabs, then this one; never the table's stores */
     clean(); image(0, 0); game(REGS, 0, 0, 0);
     int first[3];
     for (int i = 0; i < 3; i++) { start(3); first[i] = g_rm.k; CHECK(!strncmp(g_order, "MI", 2), "the mark comes before the change: %s", g_order); play(60);
-        CHECK(i == 2 || row_ok(3, "no effect, restart to try on"), "start %d: the row", i); }
+        CHECK(i == 2 || row_ok(3, "no effect yet, restart to try again"), "start %d: the row", i); }
     CHECK(first[0] == MOVABS && first[1] == MOVABS2 && first[2] == REGS, "order %d %d %d", first[0], first[1], first[2]);
     r = now(); CHECK(r.pick == REGS && r.ntried == 2 && rm_why(&r, MOVABS) == 1, "%s", fs_get(REC));
 
@@ -287,7 +287,7 @@ static void b_search(void)
     for (int i = 0; i < 2; i++) { start(3); CHECK(!touched() && !g_ups_auto && g_rm.k < 0, "after %d dead starts", RM_MAX_DEAD); play(60); }
     CHECK(!g_writes || g_writes == 1, "only the list is written: %d", g_writes);
     CHECK(row(3) == OPT_RM_NONE, "row %d", row(3));
-    CHECK(row_ok(3, "not possible in this game") && now().none == 1, "%s", fs_get(REC));
+    CHECK(row_ok(3, "does not work in this game, set Off") && now().none == 1, "%s", fs_get(REC));
     CHECK(row_ok(0, ""), "off: no new start needed, the game is as it was");
     start(0); CHECK(row(0) == OPT_RM_HIDDEN && row(3) != OPT_RM_HIDDEN && !touched(), "and at the next start the row goes");
     snprintf(g_app, sizeof(g_app), "01.05"); start(0); CHECK(row(0) == OPT_RM_OPEN, "a game update: open again");
@@ -333,10 +333,10 @@ static void c_proven(void)
     crashes = 0; start(3); CHECK(changed(VAR), "after one crash"); play(60); CHECK(now().again == 1, "still counted: a later crash would be the second");
     start(3); CHECK(now().again == 0 && changed(VAR), "a good start forgets it");
     crashes = 1 << VAR; play(60); start(3); CHECK(changed(VAR), "one"); play(60);
-    start(3); CHECK(!touched() && !g_ups_auto && row_ok(3, "not possible in this game"), "two in a row: %s", fs_get(REC));
+    start(3); CHECK(!touched() && !g_ups_auto && row_ok(3, "does not work in this game, set Off"), "two in a row: %s", fs_get(REC));
     /* the same late in the game, after the verdict; it dies at the largest size only */
     clean(); game(VAR, 0, 0, 0); start(1); play(200); fs_put(CRASH, "late"); start(1); CHECK(changed(VAR), "one late crash"); play(200); fs_put(CRASH, "late again");
-    start(1); CHECK(!touched() && row_ok(1, "not at this size") && row_ok(3, "save and restart the game"), "1600x900 only: %s", fs_get(REC));
+    start(1); CHECK(!touched() && row_ok(1, "not at this size, choose another one") && row_ok(3, "restart the game to use it"), "1600x900 only: %s", fs_get(REC));
     start(3); CHECK(changed(VAR) && play(60) && row(3) == OPT_RM_ON, "1280x720 still works");
 }
 static void d_closed(void)
@@ -392,7 +392,7 @@ static void e_record(void)
 static void f_flags(void)
 {
     clean(); image(1, 0); game(VAR, 0, 0, 0); fs_put(LOG_DIR "/render_scale", "scan");
-    start(3); play(60); CHECK(!touched() && !fs_find(REC) && !g_ups_auto && row(3) == OPT_RM_FILE && row_ok(3, "a test file decides"), "scan wins");
+    start(3); play(60); CHECK(!touched() && !fs_find(REC) && !g_ups_auto && row(3) == OPT_RM_FILE && row_ok(3, "set by a test file, not by this row"), "scan wins");
     fs_put(LOG_DIR "/render_scale", "set 1 1600x900"); start(3); play(60);
     CHECK(changed(MOVABS) && !changed(VAR) && size_at(MOVABS, 0) == 1600 && !fs_find(REC), "set wins");
     fs_put(LOG_DIR "/render_scale", "nonsense"); start(3); CHECK(!touched(), "a file not understood: nothing");
@@ -400,7 +400,7 @@ static void f_flags(void)
     fs_put(LOG_DIR "/upscale", "120"); CHECK(ups_parse(ups_flag(t, 48)).c100 == 120, "its sharpness too");
     clean(); start(0); CHECK(!ups_parse(ups_flag(t, 48)).on, "no file, no mode: no upscaler");
     /* no memory for the upscaler: the row says it; switched off, the canvas's memo about the low scan-out goes */
-    clean(); start(3); g_ups.state = -1; play(60); CHECK(row_ok(3, "no memory to upscale"), "no memory");
+    clean(); start(3); g_ups.state = -1; play(60); CHECK(row_ok(3, "works, but no memory for a sharp image"), "no memory");
     fs_put(LOG_DIR "/classic-TITLE00001.auto", "CANVAS RES 1280x720"); sec(30); CHECK(fs_find(LOG_DIR "/classic-TITLE00001.auto") != 0, "kept while on");
     g_cfg.render_mode = 0; sec(30); CHECK(!fs_find(LOG_DIR "/classic-TITLE00001.auto"), "gone when off");
     fs_put(LOG_DIR "/classic-TITLE00001.auto", "CANVAS LOWMEM"); sec(30); CHECK(fs_find(LOG_DIR "/classic-TITLE00001.auto") != 0, "another reason stays");
@@ -421,7 +421,7 @@ static void g_unreal(void)
     name16(0x3000, "r.ScreenPercentage"); rip(0x1000, "488d3d", DATA + 0x200); rip(0x1007, "488d35", 0x3000);
     start(1); sec(30);
     CHECK(!touched() && !fs_find(REC) && !g_ups_auto && row(1) == OPT_RM_WAIT, "Unreal 4: names %u uses %u n %u, row %d", g_rs_ue.names, g_rs_ue.uses, g_rs_ue.n, row(1));
-    float *v = unreal(); sec(30); CHECK(v[0] == 83.0f && v[1] == 90.0f && row_ok(1, "83 percent"), "quality: %.1f", v[0]);
+    float *v = unreal(); sec(30); CHECK(v[0] == 83.0f && v[1] == 90.0f && row_ok(1, "it works: the game draws at 83 percent"), "quality: %.1f", v[0]);
     g_cfg.render_mode = 2; sec(30); CHECK(v[0] == 75.0f, "balanced"); g_cfg.render_mode = 3; sec(30); CHECK(v[0] == 67.0f, "performance");
     v[0] = 100.0f; sec(30); CHECK(v[0] == 67.0f, "held");
     g_cfg.render_mode = 0; sec(30); CHECK(v[0] == 90.0f && row_ok(0, ""), "off: the game's own value");
@@ -462,36 +462,36 @@ static int uplay(int s, int deadly, int scene)        /* deadly = a mask of mode
 static void g_reader(void)
 {
     static const float pct[4] = { 0, 83.33333f, 75.0f, 66.666664f };
-    static const char *size[4] = { "", "1600x900", "1440x810", "1280x720" };
+    static const char *size[4] = { "", "it works: the game draws 1600x900", "it works: the game draws 1440x810", "it works: the game draws 1280x720" };
     float *v;
     reader_image(); start(0); CHECK(!touched() && !g_modlists, "off: not even searched");
     for (int m = 3; m >= 1; m--) {
         start(m);
         CHECK(reads() == pct[m] && !places() && strstr(g_order, "MI") && !strstr(g_order, "IM"), "mode %d: the code reads %.3f, order %s", m, reads(), g_order);
-        CHECK(!g_ups_auto && g_rm_trying && row_ok(m, "trying, keep playing"), "mode %d: on trial, the scan-out stays, no upscaler", m);
+        CHECK(!g_ups_auto && g_rm_trying && row_ok(m, "testing, play on for about a minute"), "mode %d: on trial, the scan-out stays, no upscaler", m);
         v = unreal(); uplay(60, 0, 0);
         CHECK(v[0] == 90.0f && v[1] == 90.0f, "mode %d: the variable is not held on top of it: %.1f", m, v[0]);
         CHECK(now().pick == 0 && (now().ok & (1 << m | 1)) == (1 << m | 1) && !g_rm_trying && row_ok(m, size[m]), "mode %d: %s", m, fs_get(REC));
     }
-    start(3); CHECK(reads() == pct[3] && !g_rm_trying && row_ok(3, "1280x720") && g_rm.n == 1, "proven: %s", fs_get(REC));
-    CHECK(row_ok(1, "save and restart the game") && row_ok(0, "save and restart the game"), "another size, or off: at the next start");
+    start(3); CHECK(reads() == pct[3] && !g_rm_trying && row_ok(3, "it works: the game draws 1280x720") && g_rm.n == 1, "proven: %s", fs_get(REC));
+    CHECK(row_ok(1, "restart the game to use it") && row_ok(0, "restart the game to switch it off"), "another size, or off: at the next start");
     start(0); CHECK(!touched() && row(0) == OPT_RM_OPEN, "off");
 
     /* it dies at 1280x720: that size is out, for the variable too; the larger ones are tried */
     reader_image(); start(3); CHECK(!uplay(60, 1 << 3, 0), "dies");
-    start(3); CHECK(!touched() && !g_rm_trying && row_ok(3, "not at this size"), "after a dead start: %s", fs_get(REC));
+    start(3); CHECK(!touched() && !g_rm_trying && row_ok(3, "not at this size, choose another one"), "after a dead start: %s", fs_get(REC));
     v = unreal(); uplay(60, 0, 0); CHECK(v[0] == 90.0f, "and the variable is not held at the deadly size: %.1f", v[0]);
-    start(2); CHECK(reads() == pct[2] && uplay(60, 1 << 3, 0) && row_ok(2, "1440x810"), "the next larger one: %s", fs_get(REC));
+    start(2); CHECK(reads() == pct[2] && uplay(60, 1 << 3, 0) && row_ok(2, "it works: the game draws 1440x810"), "the next larger one: %s", fs_get(REC));
     start(3); CHECK(!touched(), "still out");
     reader_image(); for (int m = 1; m <= 3; m++) { start(m); uplay(60, 14, 0); }
-    start(1); CHECK(!touched() && row_ok(1, "not possible in this game") && !places(), "dead at every size: %s", fs_get(REC));
+    start(1); CHECK(!touched() && row_ok(1, "does not work in this game, set Off") && !places(), "dead at every size: %s", fs_get(REC));
     /* proven, then two crashes in a row */
     reader_image(); start(3); uplay(60, 0, 0); start(3); uplay(60, 1 << 3, 0); start(3); CHECK(reads() != 0.0f, "one crash is forgiven"); uplay(60, 1 << 3, 0);
     start(3); CHECK(!touched(), "two in a row are not");
 
     /* the scene stays at 1080p */
     reader_image(); start(3); uplay(60, 0, 1);
-    CHECK(now().pick == -1 && row_ok(3, "not possible in this game"), "no effect: %s", fs_get(REC));
+    CHECK(now().pick == -1 && row_ok(3, "does not work in this game, set Off"), "no effect: %s", fs_get(REC));
     start(3); CHECK(!touched(), "not again");
     /* the page does not open: the variable is held as before, and nothing is held against the size */
     reader_image(); g_refuse = 1; start(3); v = unreal(); sec(30);
@@ -513,16 +513,16 @@ static void frames(int s, uint32_t w, uint32_t h, uint32_t ow, uint32_t oh, uint
     for (int i = 0; i < s; i++) sec(30);
 }
 static void s_start(int m) { clean(); image(1, 0); game(99, 0, 0, 0); start(m); g_ups.own_w = 1920; g_ups.own_h = 1080; }
-static int struck(int m) { RmRec r = now(); return r.ntried == 1 && (r.tried[0].why & 1) && r.pick == -1 && row_ok(m, "no effect, restart to try on"); }
+static int struck(int m) { RmRec r = now(); return r.ntried == 1 && (r.tried[0].why & 1) && r.pick == -1 && row_ok(m, "no effect yet, restart to try again"); }
 static void i_scene(void)
 {
     CHECK(rm_scene(3, 1280, 720, 127, 1) == -1 && rm_scene(3, 0, 0, 0, 0) == -1 && rm_scene(3, 1280, 720, 128, 1) == 1 && rm_scene(3, 1296, 736, 128, 1) == 1
           && !rm_scene(3, 1297, 720, 128, 1) && !rm_scene(3, 1280, 737, 128, 1) && !rm_scene(3, 1280, 720, 128, 0) && !rm_scene(1, 1920, 1080, 900, 1), "the rule");
-    static const char *size[4] = { "", "1600x900", "1440x810", "1280x720" };
+    static const char *size[4] = { "", "it works: the game draws 1600x900", "it works: the game draws 1440x810", "it works: the game draws 1280x720" };
     for (int m = 1; m <= 3; m++) {   /* the menu is drawn at 1080p and says nothing, the scene does; its picture ends in a 1080p target */
         s_start(m); int k = g_rm.k;
         frames(300, 1920, 1080, 0, 0, 40);
-        CHECK(g_rm_trying && g_rm.result < 0 && now().open == k && !now().ntried && row_ok(m, "trying, keep playing"), "mode %d, menu: %s", m, fs_get(REC));
+        CHECK(g_rm_trying && g_rm.result < 0 && now().open == k && !now().ntried && row_ok(m, "testing, play on for about a minute"), "mode %d, menu: %s", m, fs_get(REC));
         frames(20, k_rm_w[m], k_rm_h[m], 1920, 1080, 900);
         CHECK(!g_rm_trying && now().pick == k && (now().ok & (1 << m | 1)) == (1 << m | 1) && row_ok(m, size[m]), "mode %d, scene: %s", m, fs_get(REC));
         frames(60, 1920, 1080, 0, 0, 40); frames(60, 1920, 1080, 0, 0, 900);

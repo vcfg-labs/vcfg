@@ -126,6 +126,23 @@ int main(void)
     }
     CHECK(strstr(h[2], "HOLD") && strstr(h[2], "SAVE GAME FIRST") && strstr(h[3], "LET GO TO CANCEL") && strlen(OPT_HOLD_WARNING) <= 38 && strstr(OPT_HOLD_WARNING, "progress since last save"));
     CHECK(!opt_wants_restart(opt_stat(OPT_READY, "restar")) && !opt_wants_restart(opt_stat(OPT_READY, "")) && opt_wants_restart(opt_stat(OPT_LIMITED, "1 mid buf: save, restart")));
+    /* a new start is asked for exactly where one changes something, and every other text of the two rows says something else */
+    for (int st = OPT_RM_HIDDEN; st <= OPT_RM_FILE; st++) for (int m = 0; m < 4; m++) for (int b = 0; b < 4; b++) {
+        OptState o; memset(&o, 0, sizeof(o)); o.render_mode = m; o.rm = st; o.rm_boot = b;
+        const int live = st == OPT_RM_HIDDEN || st == OPT_RM_FILE || st == OPT_RM_LIVE || st == OPT_RM_WAIT || (m && st == OPT_RM_NONE);
+        const int want = !live && (m != b || (m && (st == OPT_RM_NEXT || st == OPT_RM_OPEN)));
+        if (opt_wants_restart(opt_render(&o)) != want) { printf("render %d %d %d: %s\n", st, m, b, opt_render(&o).why); return 1; }
+        CHECK(!m || st == OPT_RM_HIDDEN || opt_render(&o).why[0]);
+        CHECK((opt_render(&o).st == OPT_ACTIVE) == !!strstr(opt_render(&o).why, "it works"));
+    }
+    for (int st = OPT_UC_HIDDEN; st <= OPT_UC_FILE; st++) for (int m = 0; m < 2; m++) for (int b = 0; b < 2; b++) {
+        OptState o; memset(&o, 0, sizeof(o)); o.uncap_auto = m; o.uc = st; o.uc_boot = b;
+        const int live = st == OPT_UC_HIDDEN || st == OPT_UC_FILE || (m && (st == OPT_UC_NONE || st == OPT_UC_FREE));
+        const int want = !live && (m != b || (m && (st == OPT_UC_NEXT || st == OPT_UC_OPEN)));
+        if (opt_wants_restart(opt_uncap(&o)) != want) { printf("uncap %d %d %d: %s\n", st, m, b, opt_uncap(&o).why); return 1; }
+        CHECK(!m || st == OPT_UC_HIDDEN || opt_uncap(&o).why[0]);
+        CHECK((opt_uncap(&o).st == OPT_ACTIVE) == !!strstr(opt_uncap(&o).why, "it works"));
+    }
     return 0;
 }
 """
