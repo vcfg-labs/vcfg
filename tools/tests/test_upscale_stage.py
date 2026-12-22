@@ -11,6 +11,10 @@ console calls.
   D. the pass: every packet well formed, <= UPS_HEAD_DW dwords, 240 x 135 groups, waits for the game's rendering first
      and for the ring buffer's flip before the dispatch, code address / registers of ups4
   E. the status map: the game and the pacers see the source buffer, not ours
+  F. FRONT order: without the flag's fourth field the registration is untouched; with it the game's 720p set is registered
+     as ours at 1080p, the pass goes buffer i -> buffer i under the game's own index and tail, the RING stage stays out of
+     it; a 1080p set, a set at another start, too many buffers, PQ, a Pro and too little memory pass through untouched; a
+     later 1080p registration switches it off, a later 720p one reuses the memory
 """
 import json
 import pathlib
@@ -63,7 +67,7 @@ static void *alloc_flex_gpu(size_t n, size_t a) { void *m = calloc(1, n + a); re
 static uint64_t sceKernelGetProcessTime(void) { return f_now; }
 static int sceKernelOpen(const char *p, int f, int m) { return f_file ? 5 : -1; }
 static long sceKernelRead(int fd, void *b, size_t n) { size_t l = strlen(f_text); memcpy(b, f_text, l); return (long)l; }
-static void sceKernelClose(int fd) {}
+static void sceKernelClose(int fd) { }
 static int dcb_mem_ok(uintptr_t a, size_t n) { return 1; }
 static uint32_t tile_idx_now(void) { return g_attr.tilingMode == 0 ? 10u : 8u; }
 static int32_t insert_wait_flip_done(uint32_t *p, uint32_t n, int32_t h, uint32_t i) { f_wait_idx = (int)i; for (uint32_t k = 0; k < n; k++) p[k] = PKT3(0x10, n - 1, 0) * (k == 0) + (k ? 0xAB000000u + i : 0); return 0; }
@@ -128,6 +132,32 @@ int main(int argc, char **argv)
     if (mode == 3) { g_is_neo = 1; io(1, "80"); g_flips = 125; flip(0, 7); ck(g_ups.state == -1 && !f_alloc && same(), "PS4 Pro: refused, untouched");
         g_is_neo = 0; g_ups.state = 0; f_free = 0x4000000u + 0x1000000u; flip(0, 7); ck(g_ups.state == -1 && !f_alloc && same(), "less than 64 MB would be left: refused, untouched");
         g_ups.state = 0; f_free = 0x40000000u; g_bw = 1920; g_bh = 1080; flip(0, 7); ck(g_ups.state == -1 && !f_alloc && same(), "1080p scan-out: refused, untouched"); return bad; }
+    if (mode == 4) {   /* F */
+        static uint8_t gb[4][64]; void *const gad[5] = { gb[0], gb[1], gb[2], gb[3], gb[0] };
+        VoAttr a7 = { 0x80000000u, 0, 0, 1280, 720, 1280, 0, 0, 0 }, a10 = a7, apq = a7; a10.width = a10.pitchInPixel = 1920; a10.height = 1080; apq.format = 0x88740000u;
+        void *const *ad = gad; const VoAttr *at = &a7;
+#define REG(st, n, A) (ad = gad, at = &(A), ups_front_register(7, st, &ad, n, &at), ad == gad && at == &(A))
+        f_file = 0; ck(REG(0, 2, a7) && !f_alloc && g_ups.state == 0, "front: no flag file, registration untouched");
+        f_file = 1; strcpy(f_text, "80 3 1"); ck(REG(0, 2, a7) && !f_alloc && g_ups.state == 0, "front: flag of the ring order, registration untouched");
+        strcpy(f_text, "80 3 1 1");
+        ck(REG(0, 2, a10) && REG(2, 2, a7) && REG(0, 5, a7) && REG(0, 1, a7) && REG(0, 2, apq) && !f_alloc && g_ups.state == 0, "front: 1080p, another start, 5 or 1 buffers, PQ: untouched");
+        g_is_neo = 1; ck(REG(0, 2, a7) && !f_alloc && g_ups.state == -1, "front: PS4 Pro refused"); g_is_neo = 0; g_ups.state = 0;
+        f_free = 0x4000000u + 0x800000u; ck(REG(0, 2, a7) && !f_alloc && g_ups.state == -1, "front: less than 64 MB would be left: refused"); g_ups.state = 0; f_free = 0x40000000u;
+        ck(!REG(0, 2, a7) && f_alloc == 1 && 0x40000000u - f_free == 0x1000000u && at->width == 1920 && at->height == 1080 && at->pitchInPixel == 1920 && at->format == a7.format && at->tilingMode == 0
+           && ad[0] == (void *)g_ups.mem && ad[1] == (void *)(g_ups.mem + 0x800000), "front: two buffers of ours, 16 MB, 1920x1080 in the game's format");
+        g_bw = 1920; g_bh = 1080; g_pitch = 1920; g_buf[0] = (uintptr_t)ad[0]; g_buf[1] = (uintptr_t)ad[1]; g_attr = *at;
+        int e = 0;
+        for (int i = 0; i < 300; i++) { UpsList L; uint32_t n = 2, idx = i & 1; if (i) finish();
+            if (!ups_front_take(&L, 7, &n, D, S, C, CS, idx) || n != 3 || L.d[0] != D[0] || L.d[1] != game || L.s[1] != 160 || memcmp((uint8_t *)L.d[2] + L.s[2] - 256, game + 40, 256) || f_wait_idx != (int)idx) e++;
+            const uint32_t *t = (const uint32_t *)(g_ups.ctl + UPS_SLOTS_OFF + (g_ups.seq % UPS_SLOTS) * UPS_SLOT_BYTES);
+            if (t[0] != (uint32_t)((uintptr_t)gad[idx] >> 8) || (t[2] & 0x3FFF) != 1279 || t[8] != (uint32_t)((uintptr_t)ad[idx] >> 8) || (t[10] & 0x3FFF) != 1919) e++; }
+        ck(!e && f_reg == 0 && f_alloc == 1, "front: 300 flips: game's buffer i -> our buffer i, wait for index i, the game's tail last, no registration of our own");
+        g_flips = 500; io(1, "80 3 1 1"); f_last.dcb = 0; flip(0, 7); ck(same() && f_last.index == 0 && g_ups.state == 2, "front: the ring stage stays out of the raw submit");
+        VoFlipStatus st; f_cur = 1; read_flip_status(7, &st); ck(st.currentBuffer == 1, "front: flip status not mapped");
+        UpsList L; uint32_t n = 2; ck(!ups_front_take(&L, 8, &n, D, S, C, CS, 0) && !ups_front_take(&L, 7, &n, D, S, C, CS, 2) && n == 2, "front: another handle or index: untouched");
+        io(1, "50 3 1 1"); ck(g_ups.c100 == 50, "front: live sharpness");
+        ck(REG(0, 2, a10) && g_ups.fn == 0 && !ups_front_take(&L, 7, &n, D, S, C, CS, 0), "front: the game goes to 1080p: its own buffers, no pass");
+        ck(!REG(0, 2, a7) && f_alloc == 1 && g_ups.fn == 2, "front: back at 720p: the same memory"); ck(REG(0, 3, a7) && g_ups.fn == 0, "front: more buffers than allocated: untouched"); return bad; }
     /* C, D, E */
     io(1, "80 3 1"); for (int i = 0; i < 100; i++) flip(i % 3, 7);
     ck(same() && !f_alloc, "nothing before the frame-120 set-up"); g_flips = 125;
@@ -179,7 +209,7 @@ def main():
     if r.returncode:
         sys.exit("compile failed\n" + r.stderr[-4000:])
     fails = 0
-    for mode in "0123":
+    for mode in "01234":
         r = subprocess.run([str(LLVM / "lli.exe"), "--dlopen=msvcrt.dll", str(OUT / "t.bc"), mode], capture_output=True, text=True)
         print(r.stdout, end="")
         if r.returncode:
@@ -187,7 +217,8 @@ def main():
             fails += 1
     # the wiring in main.c: one call site, behind the integer test
     ok = MAIN_C.count("ups_take(") == 1 and "if (__atomic_load_n(&g_ups.want, __ATOMIC_RELAXED) &&\n        ups_take(" in MAIN_C
-    print("ok  " if ok else "FAIL", "main.c: one call site, behind the flag")
+    ok = ok and MAIN_C.count("ups_front_take(") == 1 and "if (g_ups.fn && ups_front_take(" in MAIN_C and MAIN_C.count("ups_front_register(") == 1
+    print("ok  " if ok else "FAIL", "main.c: one call site for each order, behind the flag")
     sys.exit("FAILED" if fails or not ok else print("PASS"))
 
 

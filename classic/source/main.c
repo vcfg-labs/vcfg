@@ -11754,6 +11754,12 @@ static int32_t flip_inner_ex(int has_wl, uint32_t workload, uint32_t count, void
 {
     RS_HOOK_SCOPE(1);
     uint64_t t_hook_in = sceKernelGetProcessTime();
+    UpsList upf;
+    if (g_ups.fn && ups_front_take(&upf, (int32_t)handle, &count, dcb, dcbSz, ccb, ccbSz, index)) {   // UPSCALE, front order
+        dcb = upf.d; dcbSz = upf.s;
+        if (ccb) ccb = upf.c;
+        if (ccbSz) ccbSz = upf.cs;
+    }
     uint64_t dt_enter_us = g_last_submit_enter_t ? (t_hook_in - g_last_submit_enter_t) : 33366ull;
     if (index < 16u) __atomic_store_n(&g_sub_t[index], t_hook_in, __ATOMIC_RELEASE);
     uint64_t prev_flip_t = g_last;
@@ -13349,6 +13355,7 @@ int32_t sceVideoOutRegisterBuffers_hook(int32_t handle, int32_t startIndex, void
               attr->pitchInPixel, fixed_attr.pitchInPixel, attr->width, attr->height);
         attr = &fixed_attr;
     }
+    ups_front_register(handle, startIndex, &addresses, bufferNum, &attr);   // UPSCALE, front order: 1080p buffers of ours instead
     if (attr)
         STAGE("  attr: fmt=0x%x tiling=%u aspect=%u %ux%u pitch=%u option=%u", attr->format, attr->tilingMode,
               attr->aspectRatio, attr->width, attr->height, attr->pitchInPixel, attr->option);
