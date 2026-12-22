@@ -112,8 +112,6 @@ volatile int g_gv_cal_locked = 0;
 static volatile int g_last_pace_pre = 1;
 static void pacefix_io(void);   // PACEFIX test switch (defined next to the pacers)
 static void ups_io(uint64_t now);   // UPSCALE switch and GPU time line (upscale.h)
-static int ups_missed(uint64_t buf);   // UPSCALE front: this buffer of ours holds an old picture (upscale.h)
-#define UPS_MISS_GATE 1   // canvas_live.h asks it
 static volatile int g_pacefix;  // PACEFIX mode: 0 off, 1 post-submit vblank pacing, 2 + release one refresh earlier
 static volatile int g_menu_open = 0, g_menu_sel = 0, g_cfg_save_req = 0;
 static volatile uint64_t g_osd_toast_until = 0;
@@ -12142,6 +12140,7 @@ static int32_t gnm_submit_and_flip_raw(int has_wl, uint32_t workload, uint32_t c
     g_raw_enter_t = t0;
     int32_t r = gnm_sf_raw_call(has_wl, workload, count, dcb, dcbSz, ccb, ccbSz, handle, index, flipMode, flipArg);
     rs_raw_end(&g_rs_gnm, 1u, t0);
+    if (r != 0) ups_refused(count, dcb);   // UPSCALE front: a pass in this list never runs
     return r;
 }
 
@@ -12156,7 +12155,8 @@ static int32_t flip_inner_ex(int has_wl, uint32_t workload, uint32_t count, void
     }
 #endif
     UpsList upf;
-    if (g_ups.fn && ups_front_take(&upf, (int32_t)handle, &count, dcb, dcbSz, ccb, ccbSz, index)) {   // UPSCALE, front order
+    int ups = g_ups.fn ? ups_front_take(&upf, (int32_t)handle, &count, dcb, dcbSz, ccb, ccbSz, index) : 0;   // UPSCALE, front order
+    if (ups > 0) {
         dcb = upf.d; dcbSz = upf.s;
         if (ccb) ccb = upf.c;
         if (ccbSz) ccbSz = upf.cs;
@@ -12226,6 +12226,16 @@ static int32_t flip_inner_ex(int has_wl, uint32_t workload, uint32_t count, void
             lat_fifo_push(index, flipArg, t_hook_in, t_sub_hib, 0ull);
             return gnm_submit_and_flip_raw(has_wl, workload, count, dcb, dcbSz, ccb, ccbSz, handle, index, flipMode, flipArg);
         }
+    }
+    if (ups < 0) {   // UPSCALE front: our buffer holds an old picture. No generation, no OSD pass; the next frame starts cold
+        pyr_cache_invalidate();
+        g_prev2_idx = g_prev_idx = 0xFFFFFFFFu;
+        uint64_t t_sub_ups = sceKernelGetProcessTime();
+        g_last_submit_enter_t = t_sub_ups;
+        lat_fifo_push(index, flipArg, t_hook_in, t_sub_ups, 0ull);
+        int32_t rc_ups = gnm_submit_and_flip_raw(has_wl, workload, count, dcb, dcbSz, ccb, ccbSz, handle, index, flipMode, flipArg);
+        if (rc_ups == 0) ups_late(index);
+        return rc_ups;
     }
 
     if (g_inject_on && g_flips >= INJECT_AFTER_FLIPS && count >= 1 && count <= (GV_MAXE - 1u) && dcb && dcbSz && index < (uint32_t)g_nbuf) {
@@ -13315,7 +13325,7 @@ int32_t sceVideoOutSubmitFlip_hook(int32_t handle, int32_t index, uint32_t mode,
         if (g_vt_hooked && g_vt_n >= VT_N) vt_dump();
         return vr;
     }
-    if (g_ups.fn) ups_front_vout(handle, (uint32_t)index);   // UPSCALE, front order
+    int ups = g_ups.fn ? ups_front_vout(handle, (uint32_t)index) : 0;   // UPSCALE, front order
     gv_note_submit(4, 0, NULL);
 
     uint64_t dt_enter_us = g_vo_last_submit_enter_t ? (t_hook_in - g_vo_last_submit_enter_t) : 33366ull;
@@ -13377,6 +13387,17 @@ int32_t sceVideoOutSubmitFlip_hook(int32_t handle, int32_t index, uint32_t mode,
             if (g_vt_hooked && g_vt_n >= VT_N) vt_dump();
             return vr_hib;
         }
+    }
+    if (ups < 0) {   // UPSCALE front: our pass is not finished: as in flip_inner_ex; it was sent before the flip, if at all
+        pyr_cache_invalidate();
+        g_prev2_idx = g_prev_idx = 0xFFFFFFFFu;
+        uint64_t vo_t_ups = sceKernelGetProcessTime();
+        g_vo_last_submit_enter_t = vo_t_ups;
+        lat_fifo_push(u_idx, arg, t_hook_in, vo_t_ups, 0ull);
+        int32_t vr_ups = vo_submit_flip_raw(handle, index, mode, arg);
+        if (!gv_search_locked()) prof_flip();
+        if (g_vt_hooked && g_vt_n >= VT_N) vt_dump();
+        return vr_ups;
     }
 
     if (g_inject_on && (vf >= INJECT_AFTER_FLIPS || g_flips >= INJECT_AFTER_FLIPS || g_vout_fg_inited) && u_idx < (uint32_t)g_nbuf) {

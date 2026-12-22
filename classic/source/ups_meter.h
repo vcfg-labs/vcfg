@@ -77,13 +77,14 @@ static int upm_wrap(UpsList *L, uint32_t *count, void **dcb, uint32_t *dcbSz, vo
     p = upm_eop(p, (uint64_t)(uintptr_t)sb);
     L->d[e] = q; L->s[e] = (uint32_t)(p - q) * 4u; L->c[e] = NULL; L->cs[e++] = 0u;
     for (uint32_t i = 0; i < n; i++, e++) { L->d[e] = dcb[i]; L->s[e] = dcbSz[i]; L->c[e] = ccb ? ccb[i] : NULL; L->cs[e] = ccbSz ? ccbSz[i] : 0u; }
-    if (tail == nd) e--; else L->s[e - 1u] = (nd - tail) * 4u;
+    if (tail && tail == nd) e--;                   // only the tail: ours takes its place and keeps its constant buffer
+    else { L->s[e - 1u] = (nd - tail) * 4u; L->c[e] = NULL; L->cs[e] = 0u; }
     q = p = (uint32_t *)(void *)(flip_idx >= 0 ? g_upm.ctl + 0x10000u + f * 0x200u : sb + 0x48u);
     *p++ = PKT3(0x46, 1, 0); *p++ = 0x0000002E;
     *p++ = PKT3(0x46, 1, 0); *p++ = 0x00000407;
     p = upm_eop(p, (uint64_t)(uintptr_t)sb + 8u);
     if (tail) { memcpy(p, ld + (nd - tail), tail * 4u); p += tail; }
-    L->d[e] = q; L->s[e] = (uint32_t)(p - q) * 4u; L->c[e] = NULL; L->cs[e++] = 0u;
+    L->d[e] = q; L->s[e++] = (uint32_t)(p - q) * 4u;
     *count = e;
     return 1;
 }

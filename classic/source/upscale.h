@@ -139,7 +139,6 @@ static struct {
     uint64_t ts_sum; uint32_t ts_n, ts_max;
     uint64_t cal_ts, cal_cpu;
     uint32_t shown, no_tail, missed;
-    uint32_t stale;                    // FRONT: bit i = the last flip of index i went out without our pass
     volatile uint32_t line_ready; float line_avg, line_max; uint32_t line_n;
 } g_ups = { .c100 = 80u };
 
@@ -203,10 +202,21 @@ static int ups_slot_free(uint32_t slot)
     return 1;
 }
 typedef struct { void *d[GV_MAXE + 1]; uint32_t s[GV_MAXE + 1]; void *c[GV_MAXE + 1]; uint32_t cs[GV_MAXE + 1]; } UpsList;
+// The pass of the game's buffer idx into ours, written into the slot. `wait` = 7 dwords before the dispatch. Returns dwords.
+static uint32_t ups_pass(uint32_t **q, uint32_t slot, uint32_t seq, uint32_t idx, const uint32_t wait[7])
+{
+    uint8_t *sb = g_ups.ctl + UPS_SLOTS_OFF + slot * UPS_SLOT_BYTES;
+    const VoAttr *a = &g_ups.fgame;
+    uint64_t src = (uint64_t)(uintptr_t)g_ups.fsrc[idx];
+    uint32_t rows = a->tilingMode == 0 ? (a->height + 63u) & ~63u : a->height;
+    ups_fill_table((uint32_t *)(void *)sb, src, a->width, a->height, a->pitchInPixel, (uint64_t)(uintptr_t)g_ups.fdst[idx], tile_idx_now(), g_ups.c100);
+    for (int i = 0; i < 4; i++) ((volatile uint64_t *)(void *)(sb + 0x80u))[i] = 0;
+    *q = (uint32_t *)(void *)(sb + UPS_SLOT_DCB);
+    return ups_build(*q, (uint64_t)(uintptr_t)g_ups.ctl, slot, seq, src, a->pitchInPixel * rows * 4u, wait);
+}
 // The submit list with our pass between the game's rendering and its flip tail: L = the game's buffers, the last one without
-// its tail, then ours (pass + tail). `out` = the display index of dst. 0 = the list stays as it is.
-static int ups_insert(UpsList *L, uint32_t *count, void **dcb, uint32_t *dcbSz, void **ccb, uint32_t *ccbSz, int32_t handle, uint32_t out,
-                      uint64_t src, uint32_t w, uint32_t h, uint32_t pitch, uint64_t dst)
+// its tail, then ours (pass + tail). 0 = the list stays as it is.
+static int ups_insert(UpsList *L, uint32_t *count, void **dcb, uint32_t *dcbSz, void **ccb, uint32_t *ccbSz, int32_t handle, uint32_t idx)
 {
     uint32_t n = *count;
     const uint32_t *ld = (const uint32_t *)dcb[n - 1u];
@@ -215,72 +225,68 @@ static int ups_insert(UpsList *L, uint32_t *count, void **dcb, uint32_t *dcbSz, 
     if (!tail) { g_ups.no_tail++; return 0; }
     uint32_t seq = g_ups.seq + 1u ? g_ups.seq + 1u : 1u, slot = seq % UPS_SLOTS;
     if (!ups_slot_free(slot)) return 0;
-    uint32_t wait[7];
-    if (insert_wait_flip_done(wait, 7, handle, out) != 0) return 0;
-    uint8_t *sb = g_ups.ctl + UPS_SLOTS_OFF + slot * UPS_SLOT_BYTES;
-    uint32_t *q = (uint32_t *)(void *)(sb + UPS_SLOT_DCB);
-    ups_fill_table((uint32_t *)(void *)sb, src, w, h, pitch, dst, tile_idx_now(), g_ups.c100);
-    for (int i = 0; i < 4; i++) ((volatile uint64_t *)(void *)(sb + 0x80u))[i] = 0;
-    uint32_t rows = g_attr.tilingMode == 0 ? (h + 63u) & ~63u : h;
-    uint32_t m = ups_build(q, (uint64_t)(uintptr_t)g_ups.ctl, slot, seq, src, pitch * rows * 4u, wait);
+    uint32_t wait[7], *q;
+    if (insert_wait_flip_done(wait, 7, handle, idx) != 0) return 0;
+    uint32_t m = ups_pass(&q, slot, seq, idx, wait);
     memcpy(q + m, ld + (nd - tail), tail * 4u);
     for (uint32_t i = 0; i < n; i++) { L->d[i] = dcb[i]; L->s[i] = dcbSz[i]; L->c[i] = ccb ? ccb[i] : NULL; L->cs[i] = ccbSz ? ccbSz[i] : 0u; }
     uint32_t e = n;
-    if (nd == tail) e = n - 1u; else L->s[n - 1u] = (nd - tail) * 4u;
-    L->d[e] = q; L->s[e] = (m + tail) * 4u; L->c[e] = NULL; L->cs[e] = 0u;
+    if (nd == tail) e = n - 1u;                    // only the tail: ours takes its place and keeps its constant buffer
+    else { L->s[n - 1u] = (nd - tail) * 4u; L->c[e] = NULL; L->cs[e] = 0u; }
+    L->d[e] = q; L->s[e] = (m + tail) * 4u;
     g_ups.busy[slot] = 1; g_ups.seq = seq; g_ups.shown++;
     *count = e + 1u;
     return 1;
 }
-// FRONT: did our pass go out for this flip of index idx? If not, our buffer still holds the picture of its last turn, 2 to 4
-// frames old. The canvas makes nothing from such a buffer (ups_missed, canvas_build_locked): the frame is shown alone, and the
-// gap in the frame numbers makes the next one start cold, as after a scene cut.
-static int ups_note(uint32_t idx, int ok)
+// The driver refused a list: a pass of ours in it never runs and never writes its stamps. Its slot is free again; without this
+// it would stay taken, and 16 flips later no pass would go out any more.
+static void ups_refused(uint32_t count, void **dcb)
 {
-    if (ok) { g_ups.stale &= ~(1u << idx); return 1; }
-    g_ups.stale |= 1u << idx;
-    g_ups.missed++;
-    return 0;
+    for (uint32_t i = 0; g_ups.ctl && dcb && i < count; i++) {
+        uintptr_t o = (uintptr_t)dcb[i] - (uintptr_t)(g_ups.ctl + UPS_SLOTS_OFF);
+        if (o < UPS_SLOTS * UPS_SLOT_BYTES) g_ups.busy[o / UPS_SLOT_BYTES] = 0;
+    }
 }
-static int ups_missed(uint64_t buf)
-{
-    if (!g_ups.stale) return 0;
-    for (uint32_t i = 0; i < g_ups.fn; i++) if ((uint64_t)(uintptr_t)g_ups.fdst[i] == buf) return (int)(g_ups.stale >> i & 1u);
-    return 0;
-}
-// FRONT, top of flip_inner_ex: 1 = the caller goes on with L; the index stays, it is our buffer's.
+// FRONT, top of flip_inner_ex: 1 = the caller goes on with L; the index stays, it is our buffer's. 0 = not a flip of ours.
+// -1 = our pass is not in this flip, so our buffer still holds the picture of its last turn, 2 to 4 frames old: the caller
+// makes nothing from it, sends the frame alone, then ups_late. (Never another index instead: the game's next list waits until
+// the buffer it draws has left the screen, and with two buffers that would be the one we put there again.)
 static int ups_front_take(UpsList *L, int32_t handle, uint32_t *count, void **dcb, uint32_t *dcbSz, void **ccb, uint32_t *ccbSz, uint32_t idx)
 {
     if (handle != g_ups.handle || idx >= g_ups.fn) return 0;
-    return ups_note(idx, *count && *count <= GV_MAXE - 2u &&
-                    ups_insert(L, count, dcb, dcbSz, ccb, ccbSz, handle, idx, (uint64_t)(uintptr_t)g_ups.fsrc[idx], g_ups.fgame.width,
-                               g_ups.fgame.height, g_ups.fgame.pitchInPixel, (uint64_t)(uintptr_t)g_ups.fdst[idx]));
+    if (*count && *count <= GV_MAXE - 2u && ups_insert(L, count, dcb, dcbSz, ccb, ccbSz, handle, idx)) return 1;
+    g_ups.missed++;
+    return -1;
 }
-// FRONT for a game that flips with sceVideoOutSubmitFlip, i.e. after it saw its frame finished: our pass goes out as a buffer
-// of its own and is waited for (it takes under half a millisecond on a free GPU), at most 40 ms, then the flip goes on.
-static void ups_front_vout(int32_t handle, uint32_t idx)
+// Our pass as a command buffer of its own, behind everything the game has sent; it waits for no flip. NULL = not sent.
+static volatile uint64_t *ups_send(uint32_t idx)
 {
-    if (handle != g_ups.handle || idx >= g_ups.fn) return;
-    uint32_t seq = g_ups.seq + 1u ? g_ups.seq + 1u : 1u, slot = seq % UPS_SLOTS;
-    if (!ups_slot_free(slot)) { ups_note(idx, 0); return; }
-    uint8_t *sb = g_ups.ctl + UPS_SLOTS_OFF + slot * UPS_SLOT_BYTES;
-    uint32_t *q = (uint32_t *)(void *)(sb + UPS_SLOT_DCB), h = g_ups.fgame.height, pitch = g_ups.fgame.pitchInPixel;
-    static const uint32_t none[7] = { PKT3(0x10, 6, 0) };   // the buffer has left the screen: the game drew the next frame for it
-    volatile uint64_t *ts = (volatile uint64_t *)(void *)(sb + 0x80u);
-    uint64_t src = (uint64_t)(uintptr_t)g_ups.fsrc[idx];
-    ups_fill_table((uint32_t *)(void *)sb, src, g_ups.fgame.width, h, pitch, (uint64_t)(uintptr_t)g_ups.fdst[idx], tile_idx_now(), g_ups.c100);
-    for (int i = 0; i < 4; i++) ts[i] = 0;
-    uint32_t rows = g_ups.fgame.tilingMode == 0 ? (h + 63u) & ~63u : h, z = 0;
-    uint32_t m = ups_build(q, (uint64_t)(uintptr_t)g_ups.ctl, slot, seq, src, pitch * rows * 4u, none);
+    static const uint32_t none[7] = { PKT3(0x10, 6, 0) };
+    uint32_t seq = g_ups.seq + 1u ? g_ups.seq + 1u : 1u, slot = seq % UPS_SLOTS, *q, z = 0;
+    if (!ups_slot_free(slot)) return NULL;
+    uint32_t m = ups_pass(&q, slot, seq, idx, none) * 4u;
     void *d = q, *c = NULL;
-    m *= 4u;
     vcfg_in_submit_inc();
     int32_t rc = HOOK_CONTINUE(sceGnmSubmitCommandBuffers, int32_t (*)(uint32_t, void **, uint32_t *, void **, uint32_t *), 1u, &d, &m, &c, &z);
     vcfg_in_submit_dec();
-    if (rc != 0) { ups_note(idx, 0); return; }
+    if (rc != 0) return NULL;
     g_ups.busy[slot] = 1; g_ups.seq = seq; g_ups.shown++;
-    for (uint64_t t0 = sceKernelGetProcessTime(); (uint32_t)ts[3] == 0u && sceKernelGetProcessTime() - t0 < 40000u;) sceKernelUsleep(100);
-    ups_note(idx, (uint32_t)ts[3] != 0u);      // not finished after 40 ms: nobody knows what the buffer holds at the flip
+    return (volatile uint64_t *)(void *)(g_ups.ctl + UPS_SLOTS_OFF + slot * UPS_SLOT_BYTES + 0x80u);
+}
+// After a flip without our pass: the pass follows at once. It runs right behind the game's rendering, mostly before the screen
+// takes the buffer: at worst one refresh is torn, instead of a whole frame from the past.
+static void ups_late(uint32_t idx) { if (idx < g_ups.fn) (void)ups_send(idx); }
+// FRONT for a game that flips with sceVideoOutSubmitFlip, i.e. after it saw its frame finished: our pass goes out as a buffer
+// of its own (the buffer has left the screen: the game drew the next frame for it) and is waited for (it takes under half a
+// millisecond on a free GPU), at most 40 ms, then the flip goes on. -1 = not finished: as in ups_front_take.
+static int ups_front_vout(int32_t handle, uint32_t idx)
+{
+    if (handle != g_ups.handle || idx >= g_ups.fn) return 0;
+    volatile uint64_t *ts = ups_send(idx);
+    for (uint64_t t0 = sceKernelGetProcessTime(); ts && (uint32_t)ts[3] == 0u && sceKernelGetProcessTime() - t0 < 40000u;) sceKernelUsleep(100);
+    if (ts && (uint32_t)ts[3] != 0u) return 0;
+    g_ups.missed++;
+    return -1;
 }
 // Every registration of the plugin and the game ends here. SHARED: the game's set goes to VideoOut as the game made it.
 static int32_t vo_register_raw(int32_t handle, int32_t start, void *const *addresses, int32_t num, const VoAttr *attr)
@@ -345,7 +351,6 @@ static void ups_front_register(int32_t handle, int32_t start, void *const **addr
     at.width = UPS_OUT_W; at.height = UPS_OUT_H; at.pitchInPixel = UPS_OUT_W;
     g_ups.handle = handle;
     g_ups.fn = (uint32_t)num;
-    g_ups.stale = 0;
     STAGE("UPSCALE front: the game's %d buffers %ux%u pitch %u are %s ours of %ux%u (%p, 0x%zx DirectMemory left free), c %u/100", num,
           a->width, a->height, a->pitchInPixel, g_ups.shared ? "SHARED with" : "registered as", UPS_OUT_W, UPS_OUT_H, (void *)g_ups.mem, dm_avail(0x200000u), g_ups.c100);
     *addresses = g_ups.fdst;
