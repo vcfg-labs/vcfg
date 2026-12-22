@@ -654,9 +654,10 @@ def build(root: pathlib.Path = ROOT, keep: pathlib.Path | None = None) -> pathli
 @dataclasses.dataclass
 class Run:
     shown: list       # (frame, kind, vblank, t)
-    game: list        # per frame (content us, hand-over us, GPU done us, multiplier, pair length, flip rate, planned refresh us)
+    game: list        # per frame (content us, hand-over us, GPU done us, multiplier, pair length, flip rate)
     end: dict
     vb_us: float
+    due: list         # per frame: the refresh its first generated frame is planned for, us (slot planner; else 0)
 
 
 def run(exe: pathlib.Path, hz: int, trace, **kw) -> Run:
@@ -665,18 +666,19 @@ def run(exe: pathlib.Path, hz: int, trace, **kw) -> Run:
     args = [f"{k}={v}" for k, v in dict(hz=hz, vb_us=vb, frames=len(trace), **kw).items()]
     out = subprocess.run([str(exe), *args], input="\n".join(f"{c:.3f} {g:.3f}" for c, g in trace), text=True,
                          capture_output=True, check=True, timeout=120).stdout
-    sh, ga, end = [], [], {}
+    sh, ga, due, end = [], [], [], {}
     for line in out.splitlines():
         f = line.split()
         if f[0] == "S":
             sh.append((int(f[1]), int(f[2]), int(f[3]), int(f[4]) / 65536.0))
         elif f[0] == "G":
-            ga.append((int(f[2]) / 1e3, int(f[3]) / 1e3, int(f[4]) / 1e3, int(f[5]), int(f[6]), int(f[7]), int(f[8])))
+            ga.append((int(f[2]) / 1e3, int(f[3]) / 1e3, int(f[4]) / 1e3, int(f[5]), int(f[6]), int(f[7])))
+            due.append(int(f[8]))
         elif f[0] == "E":
             end = {f[i]: int(f[i + 1]) for i in range(1, len(f), 2)}
         else:
             raise RuntimeError(line)
-    return Run(sh, ga, end, vb)
+    return Run(sh, ga, end, vb, due)
 
 
 def pairs(r: Run, first: int, last: int) -> list:

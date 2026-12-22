@@ -192,7 +192,7 @@ def planner() -> None:
         shown = {f: int(3000 + v * r.vb_us) for f, kind, v, _ in r.shown if kind == 1}
         base = rig.metrics(rig.run(exe, 120, tr, mult=5, nmid=4, slotplan=4, vout=vout, no_vec=1, c1=100, c2=100, c3=100,
                                    limit_us=t if not noise else 0), first, n - 10)["fps"]
-        rows = [(k, shown[k - 1], shown[k], int(r.game[k][2] - cost - late_gpu), r.game[k][6]) for k in range(first, n - 5) if k in shown and k - 1 in shown]
+        rows = [(k, shown[k - 1], shown[k], int(r.game[k][2] - cost - late_gpu), r.due[k]) for k in range(first, n - 5) if k in shown and k - 1 in shown]
         res = []
         for plan in (1, 0):
             use = [x for x in rows if x[4]] if plan else rows
