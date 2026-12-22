@@ -78,8 +78,8 @@ regenerates `classic/source/shaders.h` on every build.
    option that can be inert shows what it does now (ACTIVE, READY, INERT or LIMITED) and the header gives the reason of
    the selected row; `probe.log` gets an `options effective:` line at start, at each change and when a state changes.
    **Force FG** (shown only with FG on; `force_fg = 0|1` in `/data/bb_probe/config-<TITLE>.ini`, default 0) keeps
-   frame generation on in a game that runs a stable native 60: the game is paced to 30 (as FPS lock 30; a lock of 20
-   stays 20) and FG generates up to 60. The FG row then says `forced on 60 fps game` and `probe.log` gets one
+   frame generation on in a game that runs a stable native 60. On a 60 Hz output the game is paced to 30 (as FPS lock
+   30; a lock of 20 stays 20) and FG generates up to 60; at 120 Hz the game keeps its own rate (60 + 60). The FG row then says `forced on 60 fps game` and `probe.log` gets one
    `FORCEFG: native 60 seen ..., FG kept on (force_fg=1)` line. Safety exits still win (no FG buffers, low memory,
    crash counter, the GPU budget governor). The app keeps the key when it saves the game's settings.
    **Experimental keys** (no menu row, default 0 = off; set `key = 1` by hand in
