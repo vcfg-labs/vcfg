@@ -7214,8 +7214,13 @@ static void safe_try_activate(uint32_t handle)
     size_t cv_pool_extra = 0u;
     if (g_canvas_mode) {
         if (!g_pre_work && !(g_cv_np & CV_NP_SCRATCH)) cv_pool_extra += cv_pool_need();
-        if (!g_pre_gpu) cv_pool_extra += GPU_SZ;
-        if (!cv_ctl) cv_pool_extra += CV_CTL_BYTES;
+        // np_slim puts control + base into FlexibleMemory first (np_slim_ctl_flex, the same test): not DirectMemory then
+        int own_flex = 0;
+#ifdef VCFG_NETPOOL
+        own_flex = g_np_slim && g_cv_np && g_np_slim_own_flex;
+#endif
+        if (!g_pre_gpu && !own_flex) cv_pool_extra += GPU_SZ;
+        if (!cv_ctl && !own_flex) cv_pool_extra += CV_CTL_BYTES;
 #ifdef VCFG_NETPOOL
         if (g_cv_np && !(g_cv_np & CV_NP_HISTORY) && !g_cv_hist)
             cv_pool_extra += (size_t)(CV_CODE_OFFSET - CV_HISTORY_OFFSET);
