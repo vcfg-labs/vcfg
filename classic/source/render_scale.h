@@ -7,6 +7,7 @@
 //   set <n> <w>x<h>    write one candidate (several: "set 3,7 1280x720")
 //   pct <p>            Unreal Engine 4: hold the engine's own r.ScreenPercentage at p (25..100). The scan-out and the HUD
 //                      stay as they are. Read again every second: another number takes effect in the running game
+//   ue [p]             Unreal Engine 4: the code that reads that variable gets p instead (ue_scale.h); without p look only
 // A candidate is a place in the game's own image that holds the pair 1920, 1080: two neighbouring int32 (a table or a
 // variable), one 8-byte immediate, or two 4-byte immediates of mov instructions close together. The pattern only
 // proposes; the measured target sizes decide.
@@ -225,10 +226,12 @@ static int rs_write(const RsCand *c, uint32_t w, uint32_t h)
 // is held: the engine reads this variable there, when it lays out a view, and passes the result on; the other float
 // belongs to the render thread, which may be in the middle of a frame.
 #define RS_UE_MAX 32
+#define RS_UE_USES 8
 #define RS_UE_NAMES 8   // a linker that does not merge strings leaves one copy per source file that uses the name
 typedef struct {
     uintptr_t name[RS_UE_NAMES];
     uintptr_t at[RS_UE_MAX];      // writable addresses near a use, the nearest first
+    uintptr_t use[RS_UE_USES];    // the code that takes the address of a name
     uint32_t n, names, uses;
 } RsUe;
 static int rs_is16(const uint8_t *p, const char *s, size_t n)   // the n characters of s in UTF-16
@@ -282,6 +285,7 @@ static void rs_ue_uses(RsUe *u, const uint8_t *lo, const uint8_t *hi, uintptr_t 
                 uint32_t i = 0;
                 while (i < u->names && u->name[i] != t) i++;
                 if (i == u->names) continue;
+                if (u->uses < RS_UE_USES) u->use[u->uses] = (uintptr_t)p;
                 u->uses++;
                 for (int d = 4; d <= 160; d++) {
                     if (p + d + 7 <= hi) rs_ue_near(u, p + d, wlo, whi);
@@ -319,7 +323,7 @@ static volatile float *rs_ue_value(const RsUe *u, int (*readable)(uintptr_t va, 
     return 0;
 }
 static void rs_ue_hold(volatile float *val, float want) { if (val[0] != want) val[0] = want; }   // the game thread's float
-typedef struct { int mode; uint32_t lo, hi, w, h, nset, pct; uint16_t set[16]; } RsCmd;   // mode 0 off, 1 scan, 2 tag, 3 set, 4 pct
+typedef struct { int mode; uint32_t lo, hi, w, h, nset, pct; uint16_t set[16]; } RsCmd;   // mode 0 off, 1 scan, 2 tag, 3 set, 4 pct, 5 ue
 static const char *rs_num(const char *s, uint32_t *v)
 {
     while (*s == ' ') s++;
@@ -338,6 +342,9 @@ static void rs_parse(const char *s, RsCmd *c)
         if (q) rs_num(q, &c->hi);
     } else if (!strncmp(s, "pct", 3)) {
         if (rs_num(s + 3, &c->pct) && c->pct >= 25u && c->pct <= 100u) c->mode = 4;
+    } else if (!strncmp(s, "ue", 2) && (s[2] <= ' ')) {
+        if (!rs_num(s + 2, &c->pct)) c->pct = 0;
+        if (!c->pct || (c->pct >= 25u && c->pct <= 100u)) c->mode = 5;
     } else if (!strncmp(s, "set", 3)) {
         const char *q = s + 2;
         uint32_t v;
@@ -461,14 +468,15 @@ static void rs_boot(void)
     g_rs_fd = sceKernelOpen(t, 0x601, 0666);
     uint64_t t0 = sceKernelGetProcessTime();
     uintptr_t base = (uintptr_t)mi.segmentInfo[0].address;
-    if (g_rs_cmd.mode == 1 || g_rs_cmd.mode == 4) rs_ue_boot(&mi);
+    if (g_rs_cmd.mode == 1 || g_rs_cmd.mode >= 4) rs_ue_boot(&mi);
+    if (g_rs_cmd.mode == 5) return;   // us_boot goes on from here (ue_scale.h)
     if (!g_rs_file && g_rs_ue.n) {   // Unreal 4: nothing in the image is changed, rs_io_tick holds the percentage
         g_rs_cmd.mode = 0;
         if (g_rs_fd >= 0) { sceKernelClose(g_rs_fd); g_rs_fd = -1; }
         STAGE("RENDER MODE: Unreal 4, r.ScreenPercentage %u from the running game", k_rm_pct[g_cfg.render_mode & 3]);
         return;
     }
-    for (uint32_t s = 0; g_rs_cmd.mode != 4 && s < mi.segmentCount && s < 4u; s++) {
+    for (uint32_t s = 0; g_rs_cmd.mode < 4 && s < mi.segmentCount && s < 4u; s++) {
         const uint8_t *lo = (const uint8_t *)mi.segmentInfo[s].address;
         size_t len = mi.segmentInfo[s].size, done = 0;
         int prot = mi.segmentInfo[s].prot;
