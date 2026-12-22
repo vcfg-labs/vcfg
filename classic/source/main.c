@@ -9356,6 +9356,7 @@ static void upsrep_dump_io(uint64_t now);   // ups_report.h
 static void upm_io(uint64_t now);           // ups_meter.h
 #endif
 static void rs_io_tick(uint64_t now);   // render_scale.h
+static void uc_io_tick(uint64_t now);   // uncap.h
 #if VCFG_DEV_REMOTE
 static void wm_tick(uint64_t now);      // waitmap.h
 #endif
@@ -9399,6 +9400,7 @@ static void *io_thread(void *arg)
         upm_io(sceKernelGetProcessTime());           // ups_meter.h (dev): GPU time of the game's own frame
 #endif
         rs_io_tick(sceKernelGetProcessTime());   // render_scale.h: Unreal 4 mode of the flag LOG_DIR/render_scale
+        uc_io_tick(sceKernelGetProcessTime());   // uncap.h: the game's own frame limit (flag LOG_DIR/uncap)
 #if VCFG_DEV_REMOTE
         wm_tick(sceKernelGetProcessTime());
 #endif
@@ -13882,6 +13884,7 @@ static void pro_res_classic_now(uint32_t fmt)
 static void upsrep_note(const char *where);   // ups_report.h (dev): how often the game has asked for the display size
 #endif
 #include "render_scale.h"   // RSCALE: the game's own 1920x1080 constants (flag LOG_DIR/render_scale, off by default)
+#include "uncap.h"          // UNCAP: the frame limit a game puts on itself (flag LOG_DIR/uncap, off by default)
 
 int32_t sceVideoOutRegisterBuffers_hook(int32_t handle, int32_t startIndex, void *const *addresses, int32_t bufferNum, const VoAttr *attr)
 {
@@ -16572,6 +16575,7 @@ s32 attr_public __attribute__((force_align_arg_pointer)) plugin_load(s32 argc, c
     g_hooks_installed = 1;
     STAGE("hooks installed");
     rs_boot();   // LOG_DIR/render_scale only: before the game runs and creates its render targets
+    uc_boot();   // LOG_DIR/uncap only (uncap.h)
 #if VCFG_DEV_REMOTE
     padhook_install();   // dev build with LOG_DIR/pad_hook only: next to the other hooks, before the game reads the pad
     voev_install();      // dev build with LOG_DIR/voev or LOG_DIR/voev_<CUSA> only: the game's video-out events (avtrace_voev.h)
