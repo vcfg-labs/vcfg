@@ -39,6 +39,7 @@ D. gv.c static glue: resume only on scan-only frames of a title whose vectors ar
 import importlib.util
 import json
 import pathlib
+import re
 import subprocess
 import sys
 
@@ -472,6 +473,7 @@ static void session13323(int wide)
     memset(g_mvban, 0, sizeof(g_mvban)); g_mvban_req = 0;
     memset(g_mvw, 0, sizeof(g_mvw)); g_mvw_next_req = 0;
     g_mvw_unk_next = 0; g_mvw_unk_addr = 0; g_mvw_unk_n = 0; g_mvw_route_said = 0; g_mvw_gaveup = 0;
+    g_mvw_dead_gvc = 0; g_mvw_mov_us = 0; g_mvw_retry_mov0 = 0; g_mvw_retry_pend = 0; g_mvw_retry_done = 0;
     g_tr_gen = 0xffffffffu; g_tr_good0 = 0; g_tr_ok = 0; g_gvwn.head = g_gvwn.tail = g_gvwn.lost = 0; g_mvw_ndead = 0;
     g_gvc_req = 0; g_gvc_vgood = g_gvc_zgood = 0; g_gvc_vscore = g_gvc_vtok = 0;
     memset(&g_gvwc, 0, sizeof(g_gvwc));
@@ -491,22 +493,23 @@ int main(void)
     pm4_rt_t r1[2] = { tso(AX, 7, 1920, 1080, 960), cbrow(AH, 960, 540, 2, 0) };
     scan_rows(r1, 2);
     ASSERT(g_mvc[0].wdraws == 0 && g_mvc[0].late == 1 && g_mvc[1].wdraws == 2);
-    ASSERT(V.ok && V.wide && V.addr == AX && V.hyp == 0 && !strcmp(V.dec.name, "px") && V.nhyp == 6);
+    ASSERT(V.ok && V.wide && V.addr == AX && V.hyp == 0 && !strcmp(V.dec.name, "px") && V.nhyp == 11);
     ASSERT(seen("GVM title CUSA13323 has no measured velocity decode"));
     ASSERT(seen("GVW writer unknown (T#-only, sampled late) 1524c80000 16_16 FLOAT 1920x1080, score 80: to the canvas check "
                 "(trial 1 of 4"));
     ASSERT(gv_mvfg_target(t, &a, &b, &gen, &sc) == 1 && a == AX);
     /* each failed check: the next decode of the same address, no new trial */
-    const char *want[6] = { "px", "uv", "-px", "-uv", "-ndc", "+ndc" };
-    for (int k = 1; k < 6; k++) {
+    /* (5043112: the mixed-sign decodes of gvw_hyps_ext follow the six of gvw_hyps) */
+    const char *want[11] = { "px", "uv", "-px", "-uv", "-ndc", "+ndc", "uv+-", "-uv+", "px+-", "-px+", "+ndc+" };
+    for (int k = 1; k < 11; k++) {
         gv_mvfg_invalid();
         sim_now += 2000000u;
         scan_rows(r1, 2);
         ASSERT(V.ok && V.wide && V.addr == AX && V.hyp == k && !strcmp(V.dec.name, want[k]) && g_mvw_unk_n == 1);
         ASSERT(seen("GVW decode"));
     }
-    ASSERT(seen("GVW decode 5/6 '-ndc' of 1524c80000 failed the canvas check: the next decode now"));
-    printf("C1 writer unknown + late + 1920x1080: canvas check with the decodes px, uv, -px, -uv, -ndc, +ndc (one trial)\n");
+    ASSERT(seen("GVW decode 5/11 '-ndc' of 1524c80000 failed the canvas check: the next decode now"));
+    printf("C1 writer unknown + late + 1920x1080: canvas check with the decodes px, uv, -px, -uv, -ndc, +ndc, then the 5 mixed-sign ones (one trial)\n");
 
     /* C2: not late / half size -> refused (the known-writer half-size candidate is taken instead) */
     session13323(1);
@@ -545,7 +548,7 @@ int main(void)
     ASSERT(!V.ok && seen("GVW writer unknown 1526510000: no canvas check now (next trial after the pause)"));
     sim_now += GVW_UNK_GAP_US;
     scan_rows(r3b, 1);
-    ASSERT(V.ok && V.addr == AY && V.nhyp == 2 && g_mvw_unk_n == 2);
+    ASSERT(V.ok && V.addr == AY && V.nhyp == 6 && g_mvw_unk_n == 2);
     mvw_ban(AY, sim_now); V.ok = 0;
     g_mvw_unk_n = GVW_UNK_MAX; sim_now += GVW_UNK_GAP_US;
     pm4_rt_t r3c[1] = { tso(0x1527500000ull, 7, 1920, 1080, 960) };
@@ -589,34 +592,54 @@ int main(void)
     }
     printf("C7 ALIASED from the latest game-size scan only (a clean scan clears it, a 40-draw frame does not set it)\n");
 
-    /* C8 (round 2): every decode fails -> no game vectors for the rest of the session, 'vfails' counted in gvcache;
-       GVC_FAIL_MAX sessions -> the search is off for the version; a confirmation resets the count */
+    /* C8 (round 2): every decode fails -> no game vectors for the rest of the session. Since 13b36e9 the first give-up is
+       a pause (60 s of real motion, then every ban is cleared for one more round; the end of that round is the give-up)
+       and gvcache keeps the failed candidate as 'ban <address> <sessions left>' where it counted 'vfails': the next
+       session in which nothing else is eligible searches again. 'vfails' of older files: the search is off for the
+       version, now for GVC_BAN_TTL sessions; a confirmation resets the count */
     fs_reset();
     for (int sess = 1; sess <= 2; sess++) {
         session13323(1);
         tick();
+        ASSERT(GC.nban == (sess == 2) && g_mvw_ndead == (sess == 2));
         pm4_rt_t r8[1] = { cbrow(AX, 1920, 1080, 114, 113) };
         scan_rows(r8, 1);
+        ASSERT(seen("in gvcache ban list: clearing bans and restarting search") == (sess == 2));
         ASSERT(V.ok && V.hyp == 0);
-        for (int k = 1; k <= 6; k++) { gv_mvfg_invalid(); scan_rows(r8, 1); }
-        ASSERT(!V.ok && g_mvw_gaveup && seen("no game vectors for the rest of this session"));
-        scan_rows(r8, 1);
-        ASSERT(!V.ok);
-        tick();
-        char want8[32]; _snprintf(want8, sizeof(want8), "vfails %d\n", sess);
-        ASSERT(fs_get(F13323) && strstr(fs_get(F13323), want8));
-        /* the notes for gvw-<CUSA>.txt: TRY / FAIL / GIVE UP queued */
-        int tries = 0, fails = 0, gave = 0;
-        for (uint32_t q = g_gvwn.tail; q != g_gvwn.head; q++) {
-            const char *l = g_gvwn.line[q % GVW_NOTE_N];
-            tries += strstr(l, " TRY 1524c80000") != 0; fails += strstr(l, " FAIL 1524c80000") != 0;
-            gave += strstr(l, " GIVE UP 1524c80000") != 0;
+        for (int round = 1; round <= 2; round++) {
+            for (int k = 1; k <= 11; k++) { gv_mvfg_invalid(); scan_rows(r8, 1); tick(); }
+            ASSERT(!V.ok && g_mvw_gaveup && g_mvw_retry_pend == (round == 1));
+            ASSERT(seen("paused for 60 s of real motion before one retry round"));
+            ASSERT(seen("no game vectors for the rest of this session") == (round == 2));
+            ASSERT(fs_get(F13323) && strstr(fs_get(F13323), "ban 1524c80000 3\n") && !strstr(fs_get(F13323), "vfails"));
+            /* the notes for gvw-<CUSA>.txt: TRY / FAIL / GIVE UP queued */
+            int tries = 0, fails = 0, gave = 0;
+            for (uint32_t q = g_gvwn.tail; q != g_gvwn.head; q++) {
+                const char *l = g_gvwn.line[q % GVW_NOTE_N];
+                tries += strstr(l, " TRY 1524c80000") != 0; fails += strstr(l, " FAIL 1524c80000") != 0;
+                gave += strstr(l, " GIVE UP 1524c80000") != 0;
+            }
+            ASSERT(tries == 11 && fails == 11 && gave == 1);
+            g_gvwn.head = g_gvwn.tail = 0;
+            sim_now += 600000000u;                                       /* time alone does not count, motion does */
+            g_mvw_mov_us += MVW_ALLBAN_RETRY_US - 1u; scan_rows(r8, 1); tick();
+            ASSERT(!V.ok && g_mvw_gaveup);
+            g_mvw_mov_us += 1u; g_gvwn.head = g_gvwn.tail; scan_rows(r8, 1);
+            ASSERT((V.ok && V.hyp == 0) == (round == 1) && g_mvw_gaveup == (round == 2) && g_mvw_retry_done);
+            if (round == 1) { tick(); ASSERT(!GC.nban && !fs_get(F13323)); }
         }
-        ASSERT(tries == 6 && fails == 6 && gave == 1);
     }
+    for (int sess = 1; sess <= (int)GVC_BAN_TTL + 1; sess++) {           /* an older file with 2 give-ups */
+        if (sess == 1) fs_put(F13323, "gvcache 2\ntitle CUSA13323\nver 02.19\nfails 0\nvfails 2\n");
+        session13323(1);
+        tick();
+        ASSERT(g_mvw_gaveup == (sess <= (int)GVC_BAN_TTL));
+        ASSERT(seen("the velocity search gave up in 2 sessions") == g_mvw_gaveup);
+    }
+    fs_put(F13323, "gvcache 2\ntitle CUSA13323\nver 02.19\nfails 0\nvfails 2\n");
     session13323(1);
     tick();
-    ASSERT(g_mvw_gaveup && seen("the velocity search gave up in 2 sessions"));
+    ASSERT(g_mvw_gaveup);
     pm4_rt_t r8b[1] = { cbrow(AX, 1920, 1080, 114, 113) };
     scan_rows(r8b, 1);
     ASSERT(!V.ok);
@@ -628,7 +651,7 @@ int main(void)
     scan_rows(r8b, 1);
     tick(); goods(30); tick();
     ASSERT(strstr(fs_get(F13323), " dn px\n") && !strstr(fs_get(F13323), "vfails"));
-    printf("C8 all decodes failed: own flow for the session, 'vfails' in gvcache, 2 sessions -> search off, a confirmation "
+    printf("C8 all decodes failed: own flow for the session, one retry round after 60 s of motion, a ban in gvcache; 'vfails 2' of an older file -> search off, a confirmation "
            "resets it; TRY / FAIL / GIVE UP notes for gvw-<CUSA>.txt\n");
 
     /* C12 (review of 10a2977): a candidate whose decodes all failed -> the next eligible candidate first, the session
@@ -637,11 +660,12 @@ int main(void)
     session13323(1);
     {
         pm4_rt_t two[2] = { cbrow(AX, 1920, 1080, 114, 113), cbrow(AY, 1920, 1080, 90, 80) };
+        g_mvw_retry_done = 1;                                            /* the retry round (C8) is behind us */
         scan_rows(two, 2);
         ASSERT(V.ok && V.addr == AX && V.hyp == 0);
-        for (int k = 1; k <= 6; k++) { gv_mvfg_invalid(); scan_rows(two, 2); }
-        ASSERT(V.ok && V.addr == AY && V.hyp == 0 && !g_mvw_gaveup && seen("1524c80000: all 6 decodes failed the canvas check: the next candidate"));
-        for (int k = 1; k <= 6; k++) { gv_mvfg_invalid(); scan_rows(two, 2); }
+        for (int k = 1; k <= 11; k++) { gv_mvfg_invalid(); scan_rows(two, 2); }
+        ASSERT(V.ok && V.addr == AY && V.hyp == 0 && !g_mvw_gaveup && seen("1524c80000: all 11 decodes failed the canvas check: the next candidate"));
+        for (int k = 1; k <= 11; k++) { gv_mvfg_invalid(); scan_rows(two, 2); }
         ASSERT(!V.ok && g_mvw_gaveup && seen("(2 candidates tried): no game vectors for the rest of this session"));
     }
     printf("C12 every decode of a candidate failed: the next eligible candidate, give-up after the last one\n");
@@ -654,13 +678,16 @@ int main(void)
     goods(29); ASSERT(!gv_mvfg_trusted(g9));
     goods(1);  ASSERT(gv_mvfg_trusted(g9) && seen("confirmed in the shadow (30 good checks)"));
     ASSERT(!gv_mvfg_trusted(g9 + 2u));                                  /* another target / decode: starts over */
-    strcpy(g_title, "CUSA08519");                                      /* a measured profile: trusted at once */
-    ASSERT(gv_mvfg_trusted(g9 + 4u));
+    strcpy(g_title, "CUSA08519");                       /* a measured profile: the standard target is trusted at once ... */
+    ASSERT(V.wide && !gv_mvfg_trusted(g9 + 4u));        /* ... a gv_wide hypothesis of that title is not */
+    V.wide = 0; ASSERT(gv_mvfg_trusted(g9 + 6u));
     strcpy(g_title, "CUSA13323");
-    V.seeded = 1; ASSERT(gv_mvfg_trusted(g9 + 6u)); V.seeded = 0;      /* confirmed in an earlier session */
+    V.wide = 1; V.seeded = 1;                           /* a gvcache seed: checked in the shadow like a found one (#81) */
+    ASSERT(!gv_mvfg_trusted(g9 + 8u)); goods(30); ASSERT(gv_mvfg_trusted(g9 + 8u));
+    V.seeded = 0;
     gv_mvfg_window(90, 0, 90, 0, 37);
-    ASSERT(seen("GVW check window 1524c80000 decode 1/6 'px': shadow 90 frames, good 0 (") && seen("moving without evidence 37/120"));
-    printf("C9 trust: 30 good checks of the same generation (profile / gvcache seed at once); check window line\n");
+    ASSERT(seen("GVW check window 1524c80000 decode 1/11 'px': shadow 90 frames, good 0 (") && seen("moving without evidence 37/120"));
+    printf("C9 trust: 30 good checks of the same generation (only a measured profile at once); check window line\n");
 
     /* C10 (round 2): 'late' and the writer only from a complete game scan (a partial merged walk does not tell) */
     session13323(1);
@@ -702,7 +729,7 @@ int main(void)
     const char *f = fs_get(F13323);
     ASSERT(f && strstr(f, "mv 1524c80000 fmt 5 num 7 w 1920 h 1080 pitch 1920 alloch 1080 tile 14 score ") &&
            strstr(f, " dec 1920:1080:0:0 dn uv\n"));
-    ASSERT(seen("GVW decode 2/6 'uv' of 1524c80000 confirmed by the canvas (30 good checks)") &&
+    ASSERT(seen("GVW decode 2/11 'uv' of 1524c80000 confirmed by the canvas (30 good checks)") &&
            seen("gvcache stored " F13323) && seen("decode 'uv'"));
     /* next launch: seeded with the stored decode, kept by later scans */
     session13323(1);
@@ -817,7 +844,7 @@ int main(void)
 {
     for (int i = 0; i < NR; i++) { rs_[i] = 0x1000000000ull + (uintptr_t)i * 0x4000000ull; re_[i] = rs_[i] + 0x200000ull; }
     for (int i = NR - 4; i < NR; i++) { rs_[i] = 0x7EF000000000ull + (uintptr_t)(i - NR + 4) * 0x100000000ull; re_[i] = rs_[i] + 0x1000000ull; }   /* system mappings high up, as in a game process */
-    uint32_t q0 = queries, ok = 0;
+    uint32_t q0 = queries, ok = 0, truth = 0;
     for (int frame = 0; frame < 4; frame++) {
         g_mcn = 0;
         for (int k = 0; k < 3000; k++) {
@@ -826,9 +853,10 @@ int main(void)
             else a = ((uintptr_t)(rnd() % 0x20u) << 32) | ((uintptr_t)rnd() << 8 & 0xFFFFFFFCu);   /* garbage pairs */
             if (a < 0x100000u) continue;
             ok += mem_ok(a, 512, PROT_CPU_READ);
+            for (int i = 0; i < NR; i++) if (a >= rs_[i] && a + 512 <= re_[i]) { truth++; break; }
         }
     }
-    printf("MEM %u %u\n", (queries - q0) / 4u, ok);
+    printf("MEM %u %u %u\n", (queries - q0) / 4u, ok, truth);
     return 0;
 }
 '''
@@ -940,7 +968,11 @@ def part_mem_threads() -> None:
     users_w = [l for l in GV.splitlines() if "g_mcw" in l and not l.lstrip().startswith("//")]
     users_c = [l for l in GV.splitlines() if "g_mcc" in l and not l.lstrip().startswith("//")]
     assert "g_mcn" not in GV and "g_mc[" not in GV, "the shared cache is gone"
-    assert len(users_w) == 3 and any("g_mcw.n = 0;" in l for l in users_w), users_w        # decl, mem_ok, frame_begin
+    # decl, mem_ok, frame_begin, and the two lines of pm4_region_end (crashfix CUSA29533: the walk's own callback, reads only)
+    region = GV[GV.index("static uintptr_t pm4_region_end("):]
+    region = region[:region.index("\n}\n")]
+    assert len(users_w) == 5 and any("g_mcw.n = 0;" in l for l in users_w) and region.count("g_mcw") == 5 and "g_mcw.n =" not in region, users_w
+    assert GV.count("pm4_region_end") == 1 + GV.count("R.pf.region_end = pm4_region_end;") > 1, "only the walk's scan state gets it"
     assert len(users_c) == 2, users_c                                                         # decl, mem_ok_canvas
     fb = GV[GV.index("static void frame_begin(void)"):GV.index("static void cs_now(")]
     assert "g_mcw.n = 0;" in fb
@@ -976,34 +1008,42 @@ def run_inc(name: str, body: str, inc: pathlib.Path) -> str:
 
 
 ROUND1 = "fc008d6"
+MEM_QUERIES_MAX = 800   # system queries per frame in the R2 model (660 when this was written)
 
 
 def part_round2_measure() -> None:
+    # Round 1 (fc008d6) never reached a published branch: where that object is missing, only the working tree is measured,
+    # against the truth of the model and an absolute bound instead of "3 times fewer queries than round 1"
+    have = subprocess.run(["git", "-C", str(ROOT), "cat-file", "-e", ROUND1], capture_output=True).returncode == 0
     old_dir = OUT / "round1"
-    old_dir.mkdir(parents=True, exist_ok=True)
-    for f in ("pm4scan.c", "pm4scan.h"):
-        (old_dir / f).write_text(git_show(ROUND1, f"classic/source/{f}"), encoding="utf-8")
+    if have:
+        old_dir.mkdir(parents=True, exist_ok=True)
+        for f in ("pm4scan.c", "pm4scan.h"):
+            (old_dir / f).write_text(git_show(ROUND1, f"classic/source/{f}"), encoding="utf-8")
     helpers = PM4[:PM4.index("int main(void)")]
     res = {}
-    for tag, inc in (("round1", old_dir), ("now", SRC)):
+    for tag, inc in ((("round1", old_dir),) if have else ()) + (("now", SRC),):
         out = run_inc(f"pm4_drift_{tag}", helpers + DRIFT_MAIN, inc)
         line = [x for x in out.splitlines() if x.startswith("DRIFT ")][0].split()
         res[tag] = [int(v) for v in line[1:]]
-    o, n = res["round1"], res["now"]
+    n = res["now"]
+    o = res.get("round1", n)
     names = {0: "one frame", 1: "complete", 2: "piece limit", 3: "no progress", 4: "structure changed", 5: "other"}
-    print(f"R1 pass count changing every other frame: round 1 (strict pass number) -> {names[o[0]]}, restarts {o[1]}, "
+    print(f"R1 pass count changing every other frame: round 1 (strict pass number) -> "
+          f"{names[o[0]] if have else 'not in this repository'}, restarts {o[1]}, "
           f"coverage {o[3]}/{o[4]}, velocity writes {o[5]}; now (tolerant resync) -> {names[n[0]]}, restarts {n[1]}, "
           f"{n[2]} pieces, coverage {n[3]}/{n[4]}, velocity writes {n[5]}")
     assert n[0] == 1 and n[1] == 0 and n[5] > 0 and n[6] == 0, n
-    assert o[0] != 1 or o[1] > 0, o
+    assert not have or o[0] != 1 or o[1] > 0, o
     q = {}
-    for tag, text in (("round1", git_show(ROUND1, "classic/source/gv.c")), ("now", GV)):
+    for tag, text in ((("round1", git_show(ROUND1, "classic/source/gv.c")),) if have else ()) + (("now", GV),):
         out = run_inc(f"mem_{tag}", mem_body(text, 64 if tag == "round1" else 128), SRC)
         q[tag] = [int(v) for v in [x for x in out.splitlines() if x.startswith("MEM ")][0].split()[1:]]
     print(f"R2 mem_ok model (3000 checks per frame, 30 % table pointers into 40 of 300 mappings + 4 high system mappings, 70 % garbage pairs): "
-          f"system queries per frame round 1 {q['round1'][0]}, now {q['now'][0]} "
-          f"({q['round1'][0] / max(1, q['now'][0]):.1f} x fewer), same answers: {q['round1'][1] == q['now'][1]}")
-    assert q["round1"][1] == q["now"][1] and q["now"][0] * 3 <= q["round1"][0], q
+          f"system queries per frame round 1 {q['round1'][0] if have else '-'}, now {q['now'][0]}, "
+          f"answers as the map: {q['now'][1]} of {q['now'][2]}")
+    assert q["now"][1] == q["now"][2] and q["now"][0] <= MEM_QUERIES_MAX, q
+    assert not have or (q["round1"][1] == q["now"][1] and q["now"][0] * 3 <= q["round1"][0]), q
 
 
 # round 2, safety: the canvas with an unconfirmed target (the shadow) and the hypothesis verdict on prolonged
@@ -1153,8 +1193,7 @@ def part_shadow() -> None:
     text = (HERE / "test_canvas_runtime.py").read_text(encoding="utf-8")
     s0 = text.index("pre=r'''") + len("pre=r'''")
     pre = text[s0:text.index("'''\n    checks=", s0)]
-    code = tcr.macro('PKT3') + pre + tcr.DESC[tcr.DESC.index('static inline void make_t_ex'):
-                                               tcr.DESC.index('static inline void fill_pcopy8_table')]
+    code = tcr.macro('PKT3') + pre + tcr.T_SRC
     code += tcr.macro('PASS_BARRIER') + tcr.macro('SET_PASS') + SHADOW_MAIN
     OUT.mkdir(parents=True, exist_ok=True)
     src, bc = OUT / "canvas_shadow.c", OUT / "canvas_shadow.bc"
@@ -1187,24 +1226,25 @@ def part_d() -> None:
     fb = GV[GV.index("static void frame_begin(void)"):GV.index("static void cs_now(")]
     assert "if (scan && R.rs.wait) { R.rs.wait--; scan = 0; }" in fb
     assert "if (scan && R.rs.active && track) scan = 0;" in fb
-    arm = "if (R.mode == PM4_FULL && g_probe && g_mvsearch) pm4_resume_arm(&R.rs, &R.pf);"
+    arm = "if (R.mode == PM4_FULL && g_probe && gv_resumable_walk()) pm4_resume_arm(&R.rs, &R.pf);"
     assert "R.pf.rs_on = 0;" in fb and arm in fb and fb.index(arm) < fb.index("pm4_frame_begin(&R.pf);")
     fe = GV[GV.index("void gv_frame_end(void)"):GV.index("\nvoid gv_slot_stats(")]
-    assert "if (R.mode == PM4_FULL && g_probe && g_mvsearch) publish = pm4_resume_step(&R.rs, &R.pf, &g_scan);" in fe
+    assert "if (R.mode == PM4_FULL && g_probe && gv_resumable_walk()) publish = pm4_resume_step(&R.rs, &R.pf, &g_scan);" in fe
     assert "g_scan_rs = R.rs;" in fe and fe.index("g_scan_rs = R.rs;") < fe.index("__atomic_store_n(&g_scan_state, 2")
-    ps = GV[GV.index("static void probe_scan(void)"):]
-    assert ps.index("walk_log(&g_scan_rs);") < ps.index("if (f->draws < 16u && P.retries < 4u)")
-    wl = GV[GV.index("static void walk_log("):GV.index("static void probe_scan(void)")]
+    ps = GVC.fn("probe_scan")
+    assert ps.index("walk_log(&g_scan_rs);") < re.search(r"if \([^\n]*f->draws < 16u && P\.retries < 4u", ps).start()
+    wl = GVC.fn("walk_log")
     assert "GVP walk resumed at #%u (pass %u), coverage %u/%u draws over %u frames" in wl
     assert "GVP walk of scan %u: %u frames (%u pieces), coverage %u/%u draws, %s" in wl
     assert "gvw_tokens(&g_gvwc, b, mvw_title_match, NULL);" in GV
     # round 2
-    pt = GV[GV.index("static void probe_tick(void)"):]
-    pt = pt[:pt.index("\n}\n")]
-    assert "if (g_gvwide_fg && g_scan_state != 2 && __atomic_load_n(&g_mvw_next_req, __ATOMIC_ACQUIRE)) mvfg_pick();" in pt
-    assert "(!Z.ok || (g_mvfg && !V.ok && !g_mvw_gaveup))" in pt
-    ps = GV[GV.index("static void probe_scan(void)"):]
-    ps = ps[:ps.index("\n}\n")]
+    pt = GVC.fn("probe_tick")
+    # a failed decode is replaced without a new scan (by request, or a repick after a silent buffer)
+    assert re.search(r"if \(g_gvwide_fg && g_scan_state != 2 && \(?__atomic_load_n\(&g_mvw_next_req, __ATOMIC_ACQUIRE\)[^{;]*\{[^}]*"
+                     r"mvfg_pick\(\);", pt)
+    # the search pace asks for the velocity only while it is wanted and the search has not given up
+    every = re.search(r"uint64_t every = .*?;\n", pt, re.S).group(0)
+    assert re.search(r"g_mvfg && \(!V\.ok[^\n]*!g_mvw_gaveup", every), every
     assert "if (f->draws >= GVW_GAME_DRAWS) g_gvc_game_n++;" in ps
     assert "S.zrev = z_rev_of(z);" in ps   # depthfix: decided per address (ZR, Z, ZC, ZP, gvcache), not from ALWAYS-only
     zr = GV[GV.index("static int z_rev_of(const pm4_rt_t *z)\n{"):]
