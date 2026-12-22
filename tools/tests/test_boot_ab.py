@@ -565,7 +565,7 @@ class Build(Base):
             real = c.collect
 
             def collect(t, out):
-                (out / f"trace-{T}.txt").write_text(text)
+                (out / f"trace-{T}.txt").write_bytes(text.encode())   # the console's LF, on Windows too
                 return real(t, out)
             c.collect = collect
         for git, rc in (("2c4fa68", 0), ("2c4fa6846bcd" + "0" * 28, 0), ("4567138f", 3)):
