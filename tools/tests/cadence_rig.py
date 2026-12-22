@@ -144,8 +144,12 @@ static volatile uint64_t g_vblank_t_us, g_vblank_cnt, g_pll_phi_us, g_pll_vb_cnt
 static volatile uint32_t g_pll_period_q8 = (16683u << 8) | 85u, g_pll_t_interp_q16 = 32768u, g_pll_t2_q16 = 43690u;
 static volatile uint32_t g_pair_slots = 2u, g_pll_t_permille = 500u, g_pll_lock;
 static volatile uint32_t g_last_pace_us, g_unpaced_frame_us = 33366u, g_osd_frame_ms_x10;
-static volatile uint32_t cv_gov_own60;   /* REACH: the native-60 class, set by the hooks */
+/* REACH, flag hfr60_tier off in this rig: no x2 cap, the 30 fps lock stays */
+static volatile uint32_t cv_gov_nm_cap;
+static volatile uint32_t cv_gov_planned; static volatile uint64_t cv_rm_due[32];
+static int cv_gov_lock_free(void) { return 0; }
 static volatile uint32_t cv_gov_vb_us = 16683u, cv_gov_n_mids = 1u, cv_gov_pair_slots = 2u, cv_gov_hold_now;
+static volatile uint32_t cv_gov_own60;   /* HFR60T (canvas_live.h): the hooks tell the governor the 60 -> 120 regime */
 static uint32_t g_pll_shortened, g_ema_frame_us = 33366u, g_cpu_ema_us, g_dt_ring[3] = { 33366u, 33366u, 33366u };
 static uint64_t g_pair_next, g_pace_next, g_dbl_frames;
 static int64_t g_pace_off;
@@ -529,6 +533,7 @@ int main(int argc, char **argv)
     for (int i = 0; i < frames; i++) if (scanf("%lf %lf", &cpu_us[i], &gpu_us[i]) != 2) { printf("ERR trace\n"); return 2; }
     static int64_t content[1 << 16], handed[1 << 16];
     static uint32_t plan_log[1 << 16][3];
+    static uint64_t due_log[1 << 16];            /* ROOM60: the refresh the pair's first generated frame is planned for */
     int64_t grid = 0, last_hook = 0;
     uint32_t gov_seen[2] = { 0u, 0u }, gov_changes = 0u, reg_changes = 0u;
     int reg_seen = 0;
@@ -555,13 +560,14 @@ int main(int argc, char **argv)
         gov_seen[0] = cv_gov_n_mids; gov_seen[1] = cv_gov_pair_slots;
         reg_changes += k && reg_seen != g_hfr_60_regime; reg_seen = g_hfr_60_regime;
         plan_log[k][0] = g_eff_mult; plan_log[k][1] = g_pair_slots; plan_log[k][2] = (uint32_t)hw_rate;
+        due_log[k] = cur_nm ? cv_rm_due[cur_mid_buf[0] & 31] : 0;
     }
     advance_to(T + 200000000);
     for (int i = 0; i < nshown; i++)
         printf("S %d %d %lld %u\n", shown[i].frame, shown[i].kind, (long long)shown[i].vb, shown[i].t_q16);
     for (int k = 0; k < frames; k++)
-        printf("G %d %lld %lld %lld %u %u %u\n", k, (long long)content[k], (long long)handed[k], (long long)done_t[k],
-               plan_log[k][0], plan_log[k][1], plan_log[k][2]);
+        printf("G %d %lld %lld %lld %u %u %u %llu\n", k, (long long)content[k], (long long)handed[k], (long long)done_t[k],
+               plan_log[k][0], plan_log[k][1], plan_log[k][2], (unsigned long long)due_log[k]);
     printf("E stall_us %llu qpeak %d over %u regime %d busy %u c236 %u c236_in %u gov %u reg_changes %u sub %u\n", (unsigned long long)(stall_ns / 1000), qpeak,
            over_n, g_hfr_60_regime, busy_skips, c236_n, c236_in, gov_changes, reg_changes, g_last_sub_mult);
     return 0;
@@ -657,6 +663,7 @@ class Run:
     game: list        # per frame (content us, hand-over us, GPU done us, multiplier, pair length, flip rate)
     end: dict
     vb_us: float
+    due: list         # per frame: the refresh its first generated frame is planned for, us (slot planner; else 0)
 
 
 def run(exe: pathlib.Path, hz: int, trace, **kw) -> Run:
@@ -665,18 +672,19 @@ def run(exe: pathlib.Path, hz: int, trace, **kw) -> Run:
     args = [f"{k}={v}" for k, v in dict(hz=hz, vb_us=vb, frames=len(trace), **kw).items()]
     out = subprocess.run([str(exe), *args], input="\n".join(f"{c:.3f} {g:.3f}" for c, g in trace), text=True,
                          capture_output=True, check=True, timeout=120).stdout
-    sh, ga, end = [], [], {}
+    sh, ga, due, end = [], [], [], {}
     for line in out.splitlines():
         f = line.split()
         if f[0] == "S":
             sh.append((int(f[1]), int(f[2]), int(f[3]), int(f[4]) / 65536.0))
         elif f[0] == "G":
             ga.append((int(f[2]) / 1e3, int(f[3]) / 1e3, int(f[4]) / 1e3, int(f[5]), int(f[6]), int(f[7])))
+            due.append(int(f[8]))
         elif f[0] == "E":
             end = {f[i]: int(f[i + 1]) for i in range(1, len(f), 2)}
         else:
             raise RuntimeError(line)
-    return Run(sh, ga, end, vb)
+    return Run(sh, ga, end, vb, due)
 
 
 def pairs(r: Run, first: int, last: int) -> list:

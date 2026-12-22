@@ -789,7 +789,9 @@ def check_warp_baseline() -> None:
             ir = ir.replace(a, b)
         assert optimized_ir(f"{name}_same_size", ir) == base, f"{name}: not the b903226 shader when mid1080 is not used"
 
-    cur = shader_blocks((SRC / "shaders.h").read_text(encoding="utf-8").replace("\r\n", "\n"))
+    # feat120 UPS: ups4 (the upscaler) is a new shader and is taken out first; all others must be the ones of b903226
+    text = re.sub(r"#define UPS4_RSRC1 .*?\n\};\n\n?", "", (SRC / "shaders.h").read_text(encoding="utf-8").replace("\r\n", "\n"), flags=re.S)
+    cur = shader_blocks(text)
     was = shader_blocks(git_show("classic/source/shaders.h"))
     assert cur.keys() == was.keys()
     diff = {k for k in cur if cur[k] != was[k]}
@@ -858,7 +860,8 @@ def check_static_invariants() -> None:
         ).stdout.split()
         # beta21 #35: me1 / me1c gain the fade_hi branch (consts.flags bit 13, test_me1_fade_hi); the bit is clear unless
         # the option sets it, so their output is b903226's by default
-        assert set(d) <= {"classic/shaders/warp8.ll", "classic/shaders/warp8g.ll", "classic/source/shaders.h",
+        # feat120 UPS: ups4.ll is a new shader of its own stage (flag upscale); no classic pass uses it
+        assert set(d) <= {"classic/shaders/ups4.ll", "classic/shaders/warp8.ll", "classic/shaders/warp8g.ll", "classic/source/shaders.h",
                           "classic/shaders/me1.ll", "classic/shaders/me1c.ll"}, \
             f"unexpected shader diff vs b903226: {d}"
         check_warp_baseline()

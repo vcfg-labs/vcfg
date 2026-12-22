@@ -924,7 +924,7 @@ class TestR18LifecycleFuzzer(unittest.TestCase):
 
         # Verify release_early_mem in main.c
         m_rel = re.search(
-            r"static\s+void\s+release_early_mem\s*\(\s*void\s*\)\s*\{([^}]*)\}",
+            r"static\s+void\s+release_early_mem\s*\(\s*void\s*\)\s*\{(.*?)\n\}",
             self.main_c,
             re.DOTALL,
         )

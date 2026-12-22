@@ -111,6 +111,9 @@ volatile int g_gv_cal_winner = -1;
 volatile int g_gv_cal_locked = 0;
 static volatile int g_last_pace_pre = 1;
 static void pacefix_io(void);   // PACEFIX test switch (defined next to the pacers)
+static void ups_io(uint64_t now);   // UPSCALE switch and GPU time line (upscale.h)
+static int ups_missed(uint64_t buf);   // UPSCALE front: this buffer of ours holds an old picture (upscale.h)
+#define UPS_MISS_GATE 1   // canvas_live.h asks it
 static volatile int g_pacefix;  // PACEFIX mode: 0 off, 1 post-submit vblank pacing, 2 + release one refresh earlier
 static volatile int g_menu_open = 0, g_menu_sel = 0, g_cfg_save_req = 0;
 static volatile uint64_t g_osd_toast_until = 0;
@@ -5910,7 +5913,9 @@ static int canvas_np_choose(size_t one)
         form = np_fit(pl, &in);
         g_ss_scan_short = form == NP_FIT_NONE && !in.have_reserve && pl->mask == NP_ALL;
         // poolbig: the scanout into the pool too (np_fit_scan); never into a sysflex pool (beta21)
-        if (form == NP_FIT_NONE && mp_scan_pool_ok(g_sfp.src) && !np_scan_refused()) {
+        // pool_fallback: not at all. VideoOut takes DirectMemory only (0x80290013: refused in 33 tester logs, accepted in
+        // none); the try ended the launch as LOWMEM although the 720p rung below may fit
+        if (form == NP_FIT_NONE && mp_scan_pool_ok(g_sfp.src) && !g_np_fb && !np_scan_refused()) {
             form = np_fit_scan(pl, &in, va, size, one);
             if (form == NP_FIT_SCAN && vcfg_in_family(g_title_id, "CUSA02299")) {
                 // one-group titles re-register the game's own buffers together with ours (safe_one_group): a refusal
@@ -6540,7 +6545,10 @@ static void mem_plan_note(const char *where, const char *why, size_t need)
 static int mem_pool_step2(void)
 {
     if (!mem_planner_on()) return np_auto_step2_defer();   // release builds: exactly as before
-    if (!g_auto_canvas || g_np.on || g_auto_np_tried) return 0;
+    // pool_fallback: the kit's flag file arms the pool for every title, so g_np.on alone says nothing about a pool being
+    // there. Without BinLoader (2 of 5 beta21 starts) the armed service has failed by now: the in-process pool is next
+    int lost = g_np_fb && np_lost();
+    if (!g_auto_canvas || (g_np.on && !lost) || g_auto_np_tried) return 0;
     int nopool = np_strike_read();
     MpIn in;
     memset(&in, 0, sizeof(in));
@@ -6548,7 +6556,7 @@ static int mem_pool_step2(void)
     in.sf_on = mem_on(MEM_SYSFLEX) && !nopool;
     in.sf_pass = in.sf_on && sfp_ok_read();
     in.avail.sysflex = sfp_avail();
-    in.physhm = !nopool && np_pool_present();
+    in.physhm = !lost && !nopool && np_pool_present();
     MpOut o = mp_place(&in);
     if (o.where != MP_SYSFLEX) {   // the physhm pool or none: HEAD's step 2 with its STAGE lines
         if (!np_auto_step2_defer()) return 0;
@@ -6558,6 +6566,7 @@ static int mem_pool_step2(void)
     g_sfp.src = 1;
     g_sfp.physhm_after = in.physhm;
     g_np_thread_fn = sfp_thread;   // g_mem_plan_str = "sysflex" only once sfp_open has the pool
+    if (lost) np_rearm();
     np_auto_defer_go();
     STAGE("safe mode frame %u: step 2 CANVAS LOWMEM -> sysflex pool (%s, fallback %s), deferring activation", g_flips,
           o.why, in.physhm ? "physhm" : "none");
@@ -6645,9 +6654,17 @@ static int classic_memo_boots(int neo, int auto_canvas, int m, int bench, int cl
     return neo <= 0 && auto_canvas && m == 8 && !bench && !cls_title;
 }
 
+// pool_fallback: 1 = this start tries the canvas although classic-<title>.auto (and .nopool) lie on the disk (gbm_memo_retry)
+static int g_memo_retry = 0;   // 2: memo_retry (LOG_DIR/memo_retry), the pause of a passing refusal is over
+static int g_memo_wait = 0;    // memo_retry: the flag
+static int g_memo_busy_try = 0;   // memo_retry: this start tries again after CANVAS GPU BUSY: 1 = not decided yet, -1 = busy again
 static int classic_memo_read(char *out, size_t cap)
 {
     char p[96];
+    if (g_memo_retry) {
+        if (out && cap) out[0] = 0;
+        return 0;
+    }
     classic_memo_path(p, sizeof(p));
     int fd = sceKernelOpen(p, 0, 0);
     if (fd < 0) {
@@ -6664,14 +6681,26 @@ static int classic_memo_read(char *out, size_t cap)
     return 1;
 }
 
+// The memo that plugin_load read, with another pool digit ('1': the retry is used up, '0': it is not). 1 = written
+static char g_memo_line[192];
 static void classic_memo_write(const char *why, uint32_t fmt)
 {
     char p[96], line[192];
     classic_memo_path(p, sizeof(p));
+    const char *pool = "";
+    char wait[40] = "";
+    unsigned wl = gbm_wait_first(why ? why : "CANVAS LOWMEM");
+    if (g_memo_wait && wl) {   // memo_retry: a failed retry keeps the doubled pause of its own memo
+        if (g_memo_retry == 2) wl = gbm_num(g_memo_line, " next=", wl);
+        snprintf(wait, sizeof(wait), " left=%u next=%u", wl, wl);
+    }
+#ifdef VCFG_NETPOOL
+    if (g_np_fb) pool = g_memo_retry || __atomic_load_n(&g_np.st, __ATOMIC_ACQUIRE) == NP_READY ? " pool=1" : " pool=0";
+#endif
     int n = snprintf(line, sizeof(line),
-                     "%s need=0x%zx free=0x%zx short=0x%zx (%u.%uMB) fmt=0x%08x %ux%u neo=%d\n",
+                     "%s need=0x%zx free=0x%zx short=0x%zx (%u.%uMB)%s%s fmt=0x%08x %ux%u neo=%d\n",
                      why ? why : "CANVAS LOWMEM", g_cv_fail_need, g_cv_fail_free, g_cv_fail_short,
-                     g_cv_short_10th_mb / 10u, g_cv_short_10th_mb % 10u, fmt, g_bw, g_bh, (int)g_is_neo);
+                     g_cv_short_10th_mb / 10u, g_cv_short_10th_mb % 10u, pool, wait, fmt, g_bw, g_bh, (int)g_is_neo);
     if (n <= 0) return;
     if ((size_t)n >= sizeof(line)) n = (int)(sizeof(line) - 1u);
     int fd = sceKernelOpen(p, 0x601 /*O_WRONLY|O_CREAT|O_TRUNC*/, 0666);
@@ -6679,6 +6708,93 @@ static void classic_memo_write(const char *why, uint32_t fmt)
         sceKernelWrite(fd, line, (size_t)n);
         sceKernelClose(fd);
     }
+}
+
+static int classic_memo_put(void)
+{
+    char p[96];
+    classic_memo_path(p, sizeof(p));
+    int fd = sceKernelOpen(p, 0x601 /*O_WRONLY|O_CREAT|O_TRUNC*/, 0666);
+    if (fd < 0) return 0;
+    long n = (long)strlen(g_memo_line), w = (long)sceKernelWrite(fd, g_memo_line, (size_t)n);
+    sceKernelClose(fd);
+    return w == n;
+}
+static int classic_memo_mark(char pool)
+{
+    char *at = strstr(g_memo_line, " pool=");
+    if (!at) return 0;
+    at[6] = pool;
+    return classic_memo_put();
+}
+// memo_retry: other counters in the memo that plugin_load read
+static int classic_memo_wait_put(unsigned left, unsigned next)
+{
+    char line[192];
+    if (!gbm_wait_line(line, sizeof(line), g_memo_line, left, next)) return 0;
+    memcpy(g_memo_line, line, sizeof(line));
+    return classic_memo_put();
+}
+// plugin_load, before anything reads the memo (raw kernel IO only: stdio faults there)
+static void classic_memo_retry_check(void)
+{
+#ifdef VCFG_NETPOOL
+    if (!g_np_fb || !classic_memo_read(g_memo_line, sizeof(g_memo_line))) return;
+    if (!gbm_memo_retry(g_memo_line, mem_on(MEM_SYSFLEX) && sfp_ok_read())) return;
+    if (!classic_memo_mark('1')) return;   // cannot be marked: classic, or every start would retry
+    g_memo_retry = g_np_retry = 1;
+    STAGE("pool_fallback: classic-%s.auto was written without a pool and sysflex.ok says PASS -> this start tries the canvas "
+          "once more (%s)", g_title_id, g_memo_line);
+#endif
+}
+// memo_retry (busy_memo.h gbm_wait_step), plugin_load after the check above
+static void classic_memo_wait_check(void)
+{
+    unsigned left = 0u, next = 0u;
+    if (!g_memo_wait || g_memo_retry || !classic_memo_read(g_memo_line, sizeof(g_memo_line))) return;
+    int st = gbm_wait_step(g_memo_line, &left, &next);
+    if (st == GBW_NONE || !classic_memo_wait_put(left, next)) return;   // cannot be written: classic, not a retry every start
+    if (st == GBW_TRY) {
+        g_memo_retry = 2;
+        g_memo_busy_try = !strncmp(g_memo_line, GBM_WHY, sizeof(GBM_WHY) - 1u);
+#ifdef VCFG_NETPOOL
+        g_np_retry = 1;
+#endif
+        STAGE("memo_retry: the pause of classic-%s.auto is over -> this start tries the canvas again (%s)", g_title_id, g_memo_line);
+    } else STAGE("memo_retry: classic-%s.auto: %u more starts on classic, then the canvas is tried again", g_title_id, left);
+}
+// frame 120 without a verdict (native 60): the retry stays open for the next start
+static void classic_memo_retry_open(void)
+{
+    if (g_memo_retry == 1) classic_memo_mark('0');
+    else if (g_memo_retry == 2) classic_memo_wait_put(0u, gbm_num(g_memo_line, " next=", 0u));
+}
+// the canvas is set up (or its next start takes the display reserve): the memo of the earlier refusal is over
+static void classic_memo_retry_done(void)
+{
+    if (!g_memo_retry || (g_memo_busy_try && g_safe_active)) return;   // after GPU BUSY the set-up proves nothing yet
+    char p[96];
+    classic_memo_path(p, sizeof(p));
+    sceKernelUnlink(p);
+#ifdef VCFG_NETPOOL
+    np_strike_path(p, sizeof(p));
+    sceKernelUnlink(p);
+#endif
+    STAGE("%s: frame %u: the canvas is back -> classic-%s.auto deleted", g_memo_retry == 2 ? "memo_retry" : "pool_fallback", g_flips,
+          g_title_id);
+    g_memo_retry = 0;
+}
+// memo_retry after GPU BUSY (io thread): 3 minutes of generated frames without a busy OFF end the memo
+static void classic_memo_busy_poll(uint64_t now, uint32_t busy_offs, int gen)
+{
+    static uint64_t t0, held;
+    if (g_memo_busy_try <= 0) return;
+    if (busy_offs) { g_memo_busy_try = -1; return; }   // failed: the doubled pause on the disk stays
+    if (t0 && gen && now > t0) held += now - t0 < 5000000ull ? now - t0 : 0ull;
+    t0 = now;
+    if (held < 180000000ull) return;
+    g_memo_busy_try = 0;
+    classic_memo_retry_done();
 }
 
 // Frame INJECT_AFTER_FLIPS on a Pro: a stale CANVAS RES memo (classic_memo_res_stale) is deleted; this start keeps
@@ -6696,6 +6812,13 @@ static void classic_memo_res_check(void)
 #else
 static void classic_memo_write(const char *why, uint32_t fmt) { (void)why; (void)fmt; }
 #define classic_memo_res_check() ((void)0)
+#define classic_memo_retry_check() ((void)0)
+#define classic_memo_retry_done() ((void)0)
+#define classic_memo_mark(c) ((void)0)
+#define classic_memo_wait_check() ((void)0)
+#define classic_memo_retry_open() ((void)0)
+#define classic_memo_busy_poll(t, n, g) ((void)0)
+#define g_memo_retry 0
 #endif
 
 static int (*g_late60_fallback)(uint32_t fmt) = 0;   // BETAFIX4 A: late60_fallback_write, set in plugin_load
@@ -6718,6 +6841,7 @@ static void ladder_memo_classic_step4(const char *why)
     if (ss_on_refuse(why ? why : "CANVAS LOWMEM")) {
         STAGE("safe mode frame %u: canvas failed (%s, short=0x%zx) -> scanout-%s.early instead of classic-%s.auto",
               g_flips, g_cv_fail_tag, g_cv_fail_short, g_title_id, g_title_id);
+        classic_memo_retry_done();
         canvas_lite_drop();
         safe_refuse(why ? why : "CANVAS LOWMEM");
         return;
@@ -6876,6 +7000,7 @@ static void safe_try_activate(uint32_t handle)
         return;
     }
     if (g_auto_canvas && g_canvas_mode && g_detected_60fps && !hfr_allows_60fps_fg()) {
+        classic_memo_retry_open();   // no memory was asked for: the retry is still open (late60 may use it)
         safe_refuse("60FPS NATIVE");
         return;
     }
@@ -6889,12 +7014,15 @@ static void safe_try_activate(uint32_t handle)
            "64K 0x%zx 2M 0x%zx\n", g_flips, g_pre_mem ? "held" : "given back to the game by a valve", g_pre_size,
            g_pre_mem_phys, dm_avail(0x10000), dm_avail(0x200000));
 #ifdef CV_10BIT_FORMAT
-    if (g_auto_canvas && g_canvas_mode && !g_cv_10bit && !g_detected_60fps &&
+    // HFR60T: a native-60 start gets here only at 100 / 120 Hz (60FPS NATIVE above). The canvas is the same at any rate; its
+    // cost at 60 fps is the governor's business
+    if (g_auto_canvas && g_canvas_mode && !g_cv_10bit && (!g_detected_60fps || cv_gov_hfr60_on) &&
         (!g_is_neo || pro_cv_ok) && g_bw == 1920u && g_bh == 1080u &&
         g_t_dfmt == 9u && g_cv_scanout_fmt == CV_10BIT_FORMAT) {
         g_cv_10bit = 1;
         g_auto_10bit_used = 1;
-        STAGE("safe mode frame %u: step 3 auto-enabled canvas_10bit for 2_10_10_10 fmt=0x%x (~30 fps)", g_flips, g_cv_scanout_fmt);
+        STAGE("safe mode frame %u: step 3 auto-enabled canvas_10bit for 2_10_10_10 fmt=0x%x (~%d fps)", g_flips, g_cv_scanout_fmt,
+              g_detected_60fps ? 60 : 30);
     }
 #endif
     if (g_canvas_mode && ((g_is_neo && !pro_cv_ok) || g_bw != 1920u || g_bh != 1080u || !cv_dfmt_ok(g_t_dfmt, g_cv_scanout_fmt))) {
@@ -7086,8 +7214,13 @@ static void safe_try_activate(uint32_t handle)
     size_t cv_pool_extra = 0u;
     if (g_canvas_mode) {
         if (!g_pre_work && !(g_cv_np & CV_NP_SCRATCH)) cv_pool_extra += cv_pool_need();
-        if (!g_pre_gpu) cv_pool_extra += GPU_SZ;
-        if (!cv_ctl) cv_pool_extra += CV_CTL_BYTES;
+        // np_slim puts control + base into FlexibleMemory first (np_slim_ctl_flex, the same test): not DirectMemory then
+        int own_flex = 0;
+#ifdef VCFG_NETPOOL
+        own_flex = g_np_slim && g_cv_np && g_np_slim_own_flex;
+#endif
+        if (!g_pre_gpu && !own_flex) cv_pool_extra += GPU_SZ;
+        if (!cv_ctl && !own_flex) cv_pool_extra += CV_CTL_BYTES;
 #ifdef VCFG_NETPOOL
         if (g_cv_np && !(g_cv_np & CV_NP_HISTORY) && !g_cv_hist)
             cv_pool_extra += (size_t)(CV_CODE_OFFSET - CV_HISTORY_OFFSET);
@@ -7412,6 +7545,7 @@ static void safe_try_activate(uint32_t handle)
               g_ss_held ? "held, the scanout" : "not used", g_title_id);
     __atomic_store_n(&g_hz_apply_req, 1, __ATOMIC_RELEASE);
     g_inert_reason[0] = 0;
+    if (g_canvas_mode) classic_memo_retry_done();
     STAGE("safe mode activated at frame %u: nm=%d base=%d game flip rate was %d, SetFlipRate(0)=0x%08x", g_flips, nm, base,
           (int)g_game_flip_rate, (unsigned)rr);
     lg("safe mode: activated at frame %u (base=%d, extra=%d, SetFlipRate(0)=0x%08x)\n", g_flips, base, nm, (unsigned)rr);
@@ -7940,6 +8074,7 @@ static uint32_t fg_eff_mult_now(void)
     } else {
         if ((fm >= 3 || (g_cfg.fps_lock == 30 && !g_auto_route)) && g_nmid >= 2) em = 3u;
     }
+    if (em > 2u && cv_gov_nm_cap) em = 2u;   // MULTCAP: the governor found every tier too dear at x3 / x4
     __atomic_store_n(&g_eff_mult, em, __ATOMIC_RELAXED);
     return em;
 }
@@ -9037,12 +9172,14 @@ static int fg_live_now(void)
 #ifdef VCFG_NETPOOL
 // betafix2 C: the netpool's send to 127.0.0.1:9090 found no listener (physhm_probe.h ph_d_autostart, g_ph_d_noconn):
 // one log line and one notice per session; the canvas decides without the pool as for any pool failure
-/* 1 = nothing reached 127.0.0.1:9090: no pool can come in this launch, the frame-120 set-up need not wait for it */
-static int np_loader_gone(void) { return __atomic_load_n(&g_ph_d_noconn, __ATOMIC_ACQUIRE) != 0; }
+/* 1 = nothing reached 127.0.0.1:9090: no pool can come in this launch, the frame-120 set-up need not wait for it
+   (g_sfp.src: the in-process pool took over, it needs no loader) */
+static int np_loader_gone(void) { return __atomic_load_n(&g_ph_d_noconn, __ATOMIC_ACQUIRE) != 0 && !g_sfp.src; }
 static void np_loader_notice(void)
 {
     static int told = 0;
     if (told || !np_loader_gone()) return;
+    if (g_np_fb && !__atomic_load_n(&g_fg_decided, __ATOMIC_ACQUIRE)) return;   // the canvas may not need that pool
     told = 1;
     lg("netpool: 127.0.0.1:%d (GoldHEN BinLoader) refused the connect -> no external memory pool in this launch; "
        "player told to turn the BinLoader on\n", PH_D_PORT);
@@ -9211,6 +9348,11 @@ static void ses_collect(VcfgSession *s, uint64_t now_us)
     s->gf_rung = g_gf_rung >= 0 ? g_gf_rung : VS_NA;
 }
 
+#if VCFG_DEV_REMOTE
+static void upsrep_dump_io(uint64_t now);   // ups_report.h
+static void upm_io(uint64_t now);           // ups_meter.h
+#endif
+static void rs_io_tick(uint64_t now);   // render_scale.h
 static void *io_thread(void *arg)
 {
     (void)arg;
@@ -9246,6 +9388,11 @@ static void *io_thread(void *arg)
         opt_status_tick(sceKernelGetProcessTime());
         vs_io_tick(sceKernelGetProcessTime(), ses_collect);   // session summary: at once, then every 30 s
         REM_IO_TICK(sceKernelGetProcessTime());   // dev builds only: LOG_DIR/remote.txt (rec / stop / play / quit)
+#if VCFG_DEV_REMOTE
+        upsrep_dump_io(sceKernelGetProcessTime());   // ups_report.h (dev): LOG_DIR/ups_dump writes the shown buffer once
+        upm_io(sceKernelGetProcessTime());           // ups_meter.h (dev): GPU time of the game's own frame
+#endif
+        rs_io_tick(sceKernelGetProcessTime());   // render_scale.h: Unreal 4 mode of the flag LOG_DIR/render_scale
         PH_CALL(ph_io_tick());   // physhm probe (stage A): once, off unless /data/bb_probe/physhm_probe lists the title
         SF_CALL(sf_io_tick());   // sysflex probe (beta21 1a): once per boot at g_flips >= 150, mem_on(MEM_SYSFLEX_PROBE)
         pool_io_tick(sceKernelGetProcessTime());   // [pool] memory state line (pool_log)
@@ -9292,6 +9439,7 @@ static void *io_thread(void *arg)
         if (g_canvas_mode) cv_gov_pin_io();   // test switch /data/bb_probe/govpin (the governor held on tier 0)
         pacefix_io();                         // test switch /data/bb_probe/pacefix (post-submit vblank pacing)
         slotplan_io();                        // switch /data/bb_probe/slotplan (the slot planner, multiplier Auto)
+        ups_io(sceKernelGetProcessTime());    // switch /data/bb_probe/upscale (upscale.h)
         if (g_canvas_mode) {   // GOVBUSY: the busy-skip rule switched FG off (the FG-off notice, once per session)
             static uint32_t s_busy_off_seen, s_depth_off_seen;
             static int s_busy_memo;
@@ -9300,6 +9448,7 @@ static void *io_thread(void *arg)
             uint32_t dn = __atomic_load_n(&cv_gov_depth_off_n, __ATOMIC_ACQUIRE);
             if (dn != s_depth_off_seen) { if (!s_busy_off_seen && !s_depth_off_seen) vn_event_s(VN_INERT_OTHER, "GPU too busy"); s_depth_off_seen = dn; }
             if (n != s_busy_off_seen) { if (!s_busy_off_seen && !s_depth_off_seen) vn_event_s(VN_INERT_OTHER, "GPU too busy"); s_busy_off_seen = n; }
+            classic_memo_busy_poll(sceKernelGetProcessTime(), n + dn, g_safe_active && g_cfg.framegen && !g_fg_off && cv_gov_tier < CV_GOV_OFF);
             // GOVBUSY3: the second busy OFF (the first probe up failed the same way): classic 2.36 from the next start
             const char *skip = 0;
             int d = gbm_decide(n, s_busy_memo, g_is_neo > 0 && !g_pro_auto, g_bench_enabled, __atomic_load_n(&g_late60_active, __ATOMIC_ACQUIRE),
@@ -9606,8 +9755,9 @@ static void *mon_thread(void *arg)
             if (sq && sq != lp_seen && lb && *lb == sq) {
                 uint64_t st = __atomic_load_n(&cv_lp_sub_t, __ATOMIC_RELAXED);
                 lp_seen = sq;
-                if (__atomic_load_n(&cv_lp_sub_seq, __ATOMIC_ACQUIRE) == sq)
-                    lp_on_done(&g_lp, st, sceKernelGetProcessTime(), __atomic_load_n(&cv_lp_canvas_us, __ATOMIC_RELAXED));
+                if (__atomic_load_n(&cv_lp_sub_seq, __ATOMIC_ACQUIRE) == sq)   // ROOM60: the last frame's time, not the last window's
+                    lp_on_done(&g_lp, st, sceKernelGetProcessTime(),
+                               __atomic_load_n(cv_gov_hfr60_on ? &cv_lp_frame_us : &cv_lp_canvas_us, __ATOMIC_RELAXED));
                 pll_canvas_done(sceKernelGetProcessTime());
             }
         }
@@ -9692,8 +9842,21 @@ static void *mon_thread(void *arg)
                 ft_mid_nv = 0;
             }
             if (fs.currentBuffer >= 0 && !IS_MID(fs.currentBuffer)) g_last_real_buf = fs.currentBuffer;
-            if (fs.currentBuffer >= 0 && IS_MID(fs.currentBuffer) && (last_buf < 0 || !IS_MID(last_buf) || fs.currentBuffer != last_buf))
+            if (fs.currentBuffer >= 0 && IS_MID(fs.currentBuffer) && (last_buf < 0 || !IS_MID(last_buf) ||
+                (fs.currentBuffer != last_buf && __atomic_load_n(&cv_gov_n_mids, __ATOMIC_RELAXED) <= 1u)))   // x3 / x4: the pair's first
+            {
+                uint64_t rm_pm = g_lp.have_prev ? g_lp.pm : 0ull;
+                uint32_t rm_f = g_lp.frames;
                 lp_on_mid(&g_lp, fs.processTime);   // LOOP: a generated frame came on screen
+                if (cv_gov_hfr60_on && rm_pm && g_lp.frames != rm_f && g_lp.pg < g_lp.pe) {   // ROOM60: one sample per pair
+                    uint32_t rm_vb = __atomic_load_n(&cv_gov_vb_us, __ATOMIC_RELAXED);
+                    uint32_t rm_ps = __atomic_load_n(&cv_gov_own60, __ATOMIC_RELAXED) ? 2u : __atomic_load_n(&cv_gov_pair_slots, __ATOMIC_RELAXED);
+                    uint32_t rm_t = (rm_ps < 2u ? 2u : rm_ps) * rm_vb;
+                    uint64_t rm_due = __atomic_load_n(&cv_rm_due[(uint32_t)fs.currentBuffer & 31u], __ATOMIC_RELAXED);
+                    if (rm_due) rm_t = rm_due > rm_pm + rm_vb && rm_due - rm_pm < 200000u ? (uint32_t)(rm_due - rm_pm) : 0u;   // slot planner; 0: no sample
+                    if (rm_vb < 12500u) rm_push(&cv_room, rm_sample(rm_pm, g_lp.pm, g_lp.pg, rm_vb, rm_t));
+                }
+            }
             last_count = fs.count;
             last_t = fs.processTime;
             last_buf = fs.currentBuffer;
@@ -9816,6 +9979,12 @@ static void *mon_thread(void *arg)
                 lp_format(lpb, sizeof(lpb), &g_lp, __atomic_load_n(&cv_lp_canvas_us, __ATOMIC_RELAXED));
                 lgd("%s", lpb);
                 lp_window_reset(&g_lp);
+                if (cv_gov_hfr60_on) {
+                    rm_stat_t rs;
+                    rm_stat(&cv_room, 48u, &rs);
+                    if (rs.n) lgd("ROOM60: last %u pairs: late %u, by our work %u, room %u us median %u low, last canvas %u us\n",
+                                  rs.n, rs.late, rs.ours, rs.med, rs.low, __atomic_load_n(&cv_lp_frame_us, __ATOMIC_RELAXED));
+                }
             }
             {
                 static stall_t stall_mon;
@@ -10142,7 +10311,7 @@ static uint32_t slotplan_pair(int32_t handle)
     if (mx > 2u && cv_gov_tier != CV_GOV_FULL) mx = 2u;
     // no game vectors and a steady 60 fps game: always one, so that the 2.36 tier can make it (cheaper than the net)
     int single = g_sp.cls == 2 && cv_gov_no_vec();
-    if (single) mx = 1u;
+    if (single || cv_gov_nm_cap) mx = 1u;   // MULTCAP (hfr60_tier): the governor allows one generated frame per pair
     cv_plan_multi = !single;
     uint32_t room = pend + 1u < SP_FIFO ? SP_FIFO - 1u - pend : 1u;
     in.m_max = mx < room ? mx : room;
@@ -10688,6 +10857,17 @@ static void tick(uint32_t n, uint32_t handle, uint32_t index, uint32_t mode)
                               (g_cfg.fps_lock == 30 && !g_auto_route),
                               g_game_flip_rate, slotplan_on() ? 2u : __atomic_load_n(&g_pair_slots, __ATOMIC_RELAXED),   // the planner never holds the game: a long frame is its own
                               dtu, m3, hold_u);
+            // FREE30: FG off at the 30 fps class, the lock released, and the game makes 40 fps or more by itself: x2 at its
+            // own rate (the regime holds down to 26.5 ms) instead of nothing
+            static uint32_t s_free_fast;
+            s_free_fast = !s_hfr60.regime && ohz_t >= 100 && g_game_flip_rate < 1 && !(g_cfg.fps_lock == 30 && !g_auto_route) &&
+                          cv_gov_lock_free() && m3 < 25800u ? s_free_fast + 1u : 0u;
+            if (s_free_fast >= 48u) {
+                s_free_fast = 0u;
+                s_hfr60.regime = 1;
+                lg("FREE30: the game makes %u.%u ms frames without FG and without the 30 fps lock: x2 at its own rate\n",
+                   m3 / 1000u, m3 % 1000u / 100u);
+            }
             __atomic_store_n(&g_hfr_60_regime, s_hfr60.regime, __ATOMIC_RELEASE);
             __atomic_store_n(&g_hfr_60_probe, s_hfr60.probe_rem, __ATOMIC_RELEASE);
             if (!prev_reg && s_hfr60.regime && ohz_t >= 100 && strncmp(g_inert_reason, "60FPS NATIVE", 12) == 0)
@@ -11973,6 +12153,13 @@ static uint32_t fgs_canvas_why_now(void)
                           cv_gov_tier == CV_GOV_OFF, cv_stop_why);
 }
 
+#include "upscale.h"   // UPSCALE: a scan-out below 1080p shown through our own 1080p buffers (flag LOG_DIR/upscale)
+#if VCFG_DEV_REMOTE
+#include "ups_meter.h"   // UPSMETER dev: GPU time of the game's own frame (flag LOG_DIR/ups_meter)
+#else
+#define UPM_SUBMIT() ((void)0)
+#endif
+
 static int32_t gnm_submit_and_flip_raw(int has_wl, uint32_t workload, uint32_t count, void *dcb[], uint32_t *dcbSz,
                                        void *ccb[], uint32_t *ccbSz, uint32_t handle, uint32_t index, uint32_t flipMode, int64_t flipArg)
 {
@@ -11987,6 +12174,18 @@ static int32_t flip_inner_ex(int has_wl, uint32_t workload, uint32_t count, void
 {
     RS_HOOK_SCOPE(1);
     uint64_t t_hook_in = sceKernelGetProcessTime();
+#if VCFG_DEV_REMOTE
+    UpsList um0;
+    if (g_upm.on && upm_wrap(&um0, &count, dcb, dcbSz, ccb, ccbSz, (int32_t)handle, (int)index)) {
+        dcb = um0.d; dcbSz = um0.s; if (ccb) ccb = um0.c; if (ccbSz) ccbSz = um0.cs;
+    }
+#endif
+    UpsList upf;
+    if (g_ups.fn && ups_front_take(&upf, (int32_t)handle, &count, dcb, dcbSz, ccb, ccbSz, index)) {   // UPSCALE, front order
+        dcb = upf.d; dcbSz = upf.s;
+        if (ccb) ccb = upf.c;
+        if (ccbSz) ccbSz = upf.cs;
+    }
     uint64_t dt_enter_us = g_last_submit_enter_t ? (t_hook_in - g_last_submit_enter_t) : 33366ull;
     if (index < 16u) __atomic_store_n(&g_sub_t[index], t_hook_in, __ATOMIC_RELEASE);
     uint64_t prev_flip_t = g_last;
@@ -12320,6 +12519,9 @@ static int32_t flip_inner_ex(int has_wl, uint32_t workload, uint32_t count, void
                         cv_gov_vb_us = vblank_period_us();
                         // under the planner the governor sees one class: a pair of another length is not a new regime
                         cv_gov_n_mids = sp_on ? SP_M_MAX : nm_out;
+                        cv_gov_own60 = (uint32_t)__atomic_load_n(&g_hfr_60_regime, __ATOMIC_RELAXED);
+                        cv_gov_planned = (uint32_t)sp_on;   // ROOM60: the refresh this pair's first generated frame is planned for
+                        __atomic_store_n(&cv_rm_due[mids_i[0] & 31u], sp_on && g_sp_real_us ? g_sp_real_us - (uint64_t)nm_out * vblank_period_us() : 0ull, __ATOMIC_RELAXED);
                         __atomic_store_n(&cv_gov_pair_slots, sp_on ? SP_M_MAX + 1u : __atomic_load_n(&g_pair_slots, __ATOMIC_RELAXED), __ATOMIC_RELAXED);
                         uint32_t mid = mids_i[0];
                         if (nm_out > 1u)
@@ -12588,7 +12790,7 @@ static int32_t flip_inner_ex(int has_wl, uint32_t workload, uint32_t count, void
                     if (!hib_skip) {
                         if (g_cfg.fps_lock == 20) pace_hz(20);
                         else if (sp_on) slotplan_pace();
-                        else if (g_cfg.fps_lock == 30 && !g_detected_60fps && want_fg) pace_hz(30);
+                        else if (g_cfg.fps_lock == 30 && !g_detected_60fps && want_fg && !cv_gov_lock_free()) pace_hz(30);
                     }
                     g_rel_t = sceKernelGetProcessTime();
                     return rc0;
@@ -12826,7 +13028,8 @@ static int32_t flip_inner_ex(int has_wl, uint32_t workload, uint32_t count, void
                     g_rel_t = t_s2e;
                 }
                 // Canvas frame that carries only the overlay (busy skip): keep the 30 fps lock of the plain path above.
-                if (g_canvas_mode && !cv_built && !hib_skip && g_cfg.fps_lock == 30 && !g_detected_60fps && want_fg && !sp_on) pace_hz(30);
+                if (g_canvas_mode && !cv_built && !hib_skip && g_cfg.fps_lock == 30 && !g_detected_60fps && want_fg && !sp_on &&
+                    !cv_gov_lock_free()) pace_hz(30);
                 if (!second_flip) g_rel_t = sceKernelGetProcessTime();   // FG off: release -> submit is measured too
                 if (second_flip) {   // where the game's thread spends its time inside this hook (FG frames)
                     static uint64_t a_build, a_sub, a_hold, a_flip2, a_pace, a_n;
@@ -12971,6 +13174,7 @@ int32_t sceGnmSubmitCommandBuffers_hook(uint32_t count, void *dcb[], uint32_t *d
     }
     if (g_vt_on && count >= 1 && count <= 16 && dcb && dcbSz)
         vt_rec(VT_SUBMIT, count, dcbSz[count - 1], ccbSz ? ccbSz[count - 1] : 0, (uint32_t)(uintptr_t)dcb[count - 1], (const uint32_t *)dcb[count - 1], dcbSz[count - 1]);
+    UPM_SUBMIT();   // dev builds: the first submit of a frame starts the GPU meter (ups_meter.h)
     int32_t rc;
     vcfg_in_submit_inc();
     if (gn)
@@ -13018,6 +13222,7 @@ int32_t sceGnmSubmitCommandBuffersForWorkload_hook(uint32_t workload, uint32_t c
     }
     if (g_vt_on && count >= 1 && count <= 16 && dcb && dcbSz)
         vt_rec(VT_SUBMIT, count, dcbSz[count - 1], ccbSz ? ccbSz[count - 1] : 0, (uint32_t)(uintptr_t)dcb[count - 1], (const uint32_t *)dcb[count - 1], dcbSz[count - 1]);
+    UPM_SUBMIT();   // dev builds: the first submit of a frame starts the GPU meter (ups_meter.h)
     int32_t rc;
     vcfg_in_submit_inc();
     if (gn)
@@ -13137,6 +13342,7 @@ int32_t sceVideoOutSubmitFlip_hook(int32_t handle, int32_t index, uint32_t mode,
         if (g_vt_hooked && g_vt_n >= VT_N) vt_dump();
         return vr;
     }
+    if (g_ups.fn) ups_front_vout(handle, (uint32_t)index);   // UPSCALE, front order
     gv_note_submit(4, 0, NULL);
 
     uint64_t dt_enter_us = g_vo_last_submit_enter_t ? (t_hook_in - g_vo_last_submit_enter_t) : 33366ull;
@@ -13245,6 +13451,9 @@ int32_t sceVideoOutSubmitFlip_hook(int32_t handle, int32_t index, uint32_t mode,
                     uint32_t tidx = tile_idx_now();
                     cv_gov_vb_us = vblank_period_us();
                     cv_gov_n_mids = sp_on ? SP_M_MAX : nm_out;
+                    cv_gov_own60 = (uint32_t)__atomic_load_n(&g_hfr_60_regime, __ATOMIC_RELAXED);
+                    cv_gov_planned = (uint32_t)sp_on;   // ROOM60: as in the other hook
+                    __atomic_store_n(&cv_rm_due[mids_i[0] & 31u], sp_on && g_sp_real_us ? g_sp_real_us - (uint64_t)nm_out * vblank_period_us() : 0ull, __ATOMIC_RELAXED);
                     __atomic_store_n(&cv_gov_pair_slots, sp_on ? SP_M_MAX + 1u : __atomic_load_n(&g_pair_slots, __ATOMIC_RELAXED), __ATOMIC_RELAXED);
                     uint32_t mid = mids_i[0];
                     if (nm_out > 1u)
@@ -13583,12 +13792,22 @@ static void pro_res_classic_now(uint32_t fmt)
 }
 #endif
 
+#if VCFG_DEV_REMOTE
+static void upsrep_note(const char *where);   // ups_report.h (dev): how often the game has asked for the display size
+#endif
+#include "render_scale.h"   // RSCALE: the game's own 1920x1080 constants (flag LOG_DIR/render_scale, off by default)
+
 int32_t sceVideoOutRegisterBuffers_hook(int32_t handle, int32_t startIndex, void *const *addresses, int32_t bufferNum, const VoAttr *attr)
 {
+#if VCFG_DEV_REMOTE
+    upsrep_note("RegisterBuffers");
+#endif
     cusa10249_apply_deferred_tail_if_needed();
     flush_map_run();
     if (g_dbg_hooks) crash_handlers_install();
     STAGE("RegisterBuffers enter: handle=%d start=%d num=%d", handle, startIndex, bufferNum);
+    VoAttr rs_attr;
+    if (g_rs_cmd.mode == 2) attr = rs_scanout_note(attr, &rs_attr);   // tag start: the candidate behind the scan-out size
     VoAttr fixed_attr;
     if (attr && attr->tilingMode == 0 && (attr->pitchInPixel & 127u) != 0) {
         fixed_attr = *attr;
@@ -13597,6 +13816,7 @@ int32_t sceVideoOutRegisterBuffers_hook(int32_t handle, int32_t startIndex, void
               attr->pitchInPixel, fixed_attr.pitchInPixel, attr->width, attr->height);
         attr = &fixed_attr;
     }
+    ups_front_register(handle, startIndex, &addresses, bufferNum, &attr);   // UPSCALE, front order: 1080p buffers of ours instead
     if (attr)
         STAGE("  attr: fmt=0x%x tiling=%u aspect=%u %ux%u pitch=%u option=%u", attr->format, attr->tilingMode,
               attr->aspectRatio, attr->width, attr->height, attr->pitchInPixel, attr->option);
@@ -14036,8 +14256,7 @@ int32_t sceVideoOutRegisterBuffers_hook(int32_t handle, int32_t startIndex, void
             }
         }
     }
-    int32_t rn = HOOK_CONTINUE(sceVideoOutRegisterBuffers, int32_t (*)(int32_t, int32_t, void *const *, int32_t, const VoAttr *),
-                               handle, startIndex, addresses, bufferNum, attr);
+    int32_t rn = vo_register_raw(handle, startIndex, addresses, bufferNum, attr);
     if (rn >= 0 && startIndex == 0) g_game_attr_slot = rn;
     if (rn >= 0 && startIndex == 0 && g_og2_active &&
         og2_game_reregistered(handle, attr, g_game_idx_hi > bufferNum ? g_game_idx_hi : bufferNum))
@@ -15256,6 +15475,7 @@ static void padhook_install(void)
            ok_r ? "" : ")", hs, hr, hse, hre);
 }
 #include "avtrace_voev.h"   // VOEV dev telemetry: needs padhook_prologue_bad / padhook_hex above
+#include "ups_report.h"     // UPSREP dev experiment: a smaller display reported to the game (same helpers)
 #endif
 
 typedef int32_t (*pad_state_fn)(int32_t, void *);
@@ -15610,7 +15830,30 @@ s32 attr_public __attribute__((force_align_arg_pointer)) plugin_load(s32 argc, c
     beta_ini_note();                      // BETADEF: post_budget / late_tail / fade_hi defaults after BETAHEAL + their line
     mem_flags_read();                     // beta21 memory items: flags, mem_stage, per-title strikes (memstrike-<TITLE>.ini)
     mem_defaults_note();                  // BETADEF: "beta defaults mem: ..." the same for the memory items
+#ifdef VCFG_NETPOOL
     np_slim_note();                       // np_slim flag (g_np_slim): before anything sizes a canvas rung
+#endif
+    // HFR60T (canvas_live.h): LOG_DIR/hfr60_tier, no file or "0" = off
+    cv_gov_hfr60_on = beta_flag_fd(sceKernelOpen(LOG_DIR "/hfr60_tier", 0, 0), "hfr60_tier", 1);
+    if (cv_gov_hfr60_on) STAGE("hfr60_tier: ON");
+#ifdef LOG_DIR
+    // memo_retry (busy_memo.h): LOG_DIR/memo_retry, no file or "0" = off
+    g_memo_wait = beta_flag_fd(sceKernelOpen(LOG_DIR "/memo_retry", 0, 0), "memo_retry", 1);
+    if (g_memo_wait) STAGE("memo_retry: ON");
+#endif
+#ifdef VCFG_NETPOOL
+    // pool_fallback (LOG_DIR/pool_fallback, no file or "0" = off): the in-process pool after an armed pool whose creator
+    // did not come, no scanout tried in a pool, one retry of a LOWMEM memo that was written without a pool
+    {
+        char t[8];
+        int has = flag_fd_text(sceKernelOpen(LOG_DIR "/pool_fallback", 0, 0), t, sizeof(t));
+        g_np_fb = beta_flag_eff(has ? t : NULL, beta_default("pool_fallback"), 1);
+#if VCFG_DEV_REMOTE
+        if (g_np_fb && has && t[0] == '2') g_np_fb = 2;   // dev build: "2" = the creator is not sent (a console with BinLoader off)
+#endif
+        if (g_np_fb) STAGE("pool_fallback: ON%s", g_np_fb == 2 ? " (test: the pool creator is not sent)" : "");
+    }
+#endif
 #ifdef VCFG_SCAN_TAIL_STATE
     scan_tail_note();                     // scan_tail / cv_fence0 flags (H1)
 #endif
@@ -15823,6 +16066,7 @@ s32 attr_public __attribute__((force_align_arg_pointer)) plugin_load(s32 argc, c
             }
         }
         g_fgp_want = fg_want;
+        if (fp == FGP_AUTO && m == 8 && !g_bench_enabled) { classic_memo_retry_check(); classic_memo_wait_check(); }   // before anything reads the memo
         g_auto_route = fp == FGP_AUTO && !g_cfg.manual_mode;   // BETAFIX5: no lock forced onto a 60 fps game
         forcefg_sync_boot(-1, g_auto_route);   // FORCEFG: the player's 30 lock path, FG on at 60; this route is the player's
         g_fgp = fp;
@@ -16240,9 +16484,11 @@ s32 attr_public __attribute__((force_align_arg_pointer)) plugin_load(s32 argc, c
     HOOK32(sceVideoOutSubmitFlip);
     g_hooks_installed = 1;
     STAGE("hooks installed");
+    rs_boot();   // LOG_DIR/render_scale only: before the game runs and creates its render targets
 #if VCFG_DEV_REMOTE
     padhook_install();   // dev build with LOG_DIR/pad_hook only: next to the other hooks, before the game reads the pad
     voev_install();      // dev build with LOG_DIR/voev or LOG_DIR/voev_<CUSA> only: the game's video-out events (avtrace_voev.h)
+    upsrep_install();    // dev build with LOG_DIR/ups_report only: the display size the game is told (ups_report.h)
 #endif
     {
         int ff = file_flags();
@@ -16286,6 +16532,7 @@ s32 attr_public __attribute__((force_align_arg_pointer)) plugin_unload(s32 argc,
     if (g_padhook_s) { if (g_padimpl_s) memcpy((void *)(uintptr_t)scePadReadState, g_padsave_s, 16); else UNHOOK(scePadReadState); g_padhook_s = 0; }
     if (g_padhook_r) { if (g_padimpl_r) memcpy((void *)(uintptr_t)scePadRead, g_padsave_r, 16); else UNHOOK(scePadRead); g_padhook_r = 0; }
     voev_remove();
+    upsrep_remove();
 #endif
     canvas_close();
     if (g_vt_hooked) UNHOOK(sceGnmSubmitDone);

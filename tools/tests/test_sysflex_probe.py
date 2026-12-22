@@ -17,6 +17,8 @@ import subprocess
 import sys
 import tempfile
 
+import host_cc  # noqa: E402  (tools/tests)
+
 ROOT = pathlib.Path(__file__).resolve().parents[2]
 SRC = ROOT / "classic" / "source"
 SF_H = (SRC / "sysflex_probe.h").read_text(encoding="utf-8")
@@ -238,8 +240,9 @@ def build(tmp):
     c = pathlib.Path(tmp) / "sf.c"
     c.write_text(HARNESS, encoding="utf-8")
     exe = pathlib.Path(tmp) / "sf"
-    subprocess.run(["cc", "-O1", "-Wall", "-Wextra", "-Werror", "-Wno-unused-function", "-Wno-unused-parameter",
-                    str(c), "-o", str(exe)], check=True)
+    subprocess.run(host_cc.cmd("-O1", "-Wall", "-Wextra", "-Werror", "-Wno-unused-function", "-Wno-unused-parameter",
+                               "-Wno-unused-but-set-global",   # clang 23: the stubs keep what the probe stored
+                               str(c), "-o", str(exe)), check=True)
     return exe
 
 

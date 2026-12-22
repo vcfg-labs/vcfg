@@ -44,6 +44,12 @@ static volatile int g_out_hz = 60;
 static volatile uint32_t g_last_hz_x10 = 599;
 static lp_t g_lp;
 static uint32_t g_hist8[2][8];
+/* ROOM60 (room60.h, flag hfr60_tier off here) */
+#include "room60.h"
+static rm_ring_t cv_room;
+static volatile uint64_t cv_rm_due[32];
+static volatile int cv_gov_hfr60_on;
+static volatile uint32_t cv_gov_n_mids = 1u, cv_gov_vb_us = 16683u, cv_gov_own60, cv_gov_pair_slots = 2u;
 """ + extract_function(main_c, "static uint32_t refresh_period_q8(void)\n{")
 
 

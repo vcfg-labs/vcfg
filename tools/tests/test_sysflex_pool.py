@@ -14,6 +14,8 @@ Compiles the real header core (MP_HOST_ONLY) on the PC with host cc and checks:
 from __future__ import annotations
 import itertools, os, pathlib, subprocess, sys
 
+import host_cc  # noqa: E402  (tools/tests)
+
 HERE = pathlib.Path(__file__).resolve().parent
 ROOT = pathlib.Path(os.environ.get("VCFG_TEST_ROOT", str(HERE.parents[1]))).resolve()
 SRC = ROOT / "classic" / "source"
@@ -76,7 +78,7 @@ def main():
     c = OUT / "mp.c"
     exe = OUT / "mp"
     c.write_text(C)
-    r = subprocess.run(["cc", "-std=c11", "-Wall", "-Wextra", "-Werror", "-I", str(SRC), str(c), "-o", str(exe)],
+    r = subprocess.run(host_cc.cmd("-std=c11", "-Wall", "-Wextra", "-Werror", "-I", str(SRC), str(c), "-o", str(exe)),
                        capture_output=True, text=True)
     check(r.returncode == 0, "host cc builds the sysflex.h core" + ("" if r.returncode == 0 else ": " + r.stderr[:400]))
     if r.returncode:

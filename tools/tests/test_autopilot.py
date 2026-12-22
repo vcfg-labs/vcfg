@@ -14,6 +14,8 @@ import shutil
 import subprocess
 import tempfile
 
+import host_cc  # noqa: E402  (tools/tests)
+
 ROOT = pathlib.Path(__file__).resolve().parents[2]
 SRCDIR = ROOT / "classic" / "source"
 MAIN = (SRCDIR / "main.c").read_text(encoding="utf-8").replace("\r\n", "\n")
@@ -42,13 +44,11 @@ _EXE = None
 def exe():
     global _EXE
     if _EXE is None:
-        cc = next((shutil.which(c) for c in ("clang", "cc", "gcc") if shutil.which(c)), None)
-        assert cc, "no host C compiler"
         d = tempfile.mkdtemp()
         src = pathlib.Path(d) / "ap.c"
         src.write_text(DRIVER)
         _EXE = pathlib.Path(d) / "ap"
-        subprocess.run([cc, "-std=gnu11", "-Wall", "-Wextra", "-Werror", f"-I{SRCDIR}", str(src), "-o", str(_EXE)],
+        subprocess.run(host_cc.cmd("-std=gnu11", "-Wall", "-Wextra", "-Werror", f"-I{SRCDIR}", str(src), "-o", str(_EXE)),
                        check=True)
     return _EXE
 
