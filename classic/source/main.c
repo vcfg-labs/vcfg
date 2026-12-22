@@ -9402,6 +9402,7 @@ static void ses_collect(VcfgSession *s, uint64_t now_us)
 static void upsrep_dump_io(uint64_t now);   // ups_report.h
 static void upm_io(uint64_t now);           // ups_meter.h
 static void dgp_io(uint64_t now);           // draw_guard_ps4.h
+static void lpk_io(uint64_t now);           // live_poke.h
 #endif
 static void rs_io_tick(uint64_t now);   // render_scale.h
 static void uc_io_tick(uint64_t now);   // uncap.h
@@ -9450,6 +9451,7 @@ static void *io_thread(void *arg)
         upsrep_dump_io(sceKernelGetProcessTime());   // ups_report.h (dev): LOG_DIR/ups_dump writes the shown buffer once
         upm_io(sceKernelGetProcessTime());           // ups_meter.h (dev): GPU time of the game's own frame
         dgp_io(sceKernelGetProcessTime());           // draw_guard_ps4.h (dev): what the guard found
+        lpk_io(sceKernelGetProcessTime());           // live_poke.h (dev): LOG_DIR/live_poke, once a second
 #endif
         rs_io_tick(sceKernelGetProcessTime());   // render_scale.h, once a second: the verdict of a render mode start, Unreal 4's percentage
         uc_io_tick(sceKernelGetProcessTime());   // uncap.h: the game's own frame limit (flag LOG_DIR/uncap)
@@ -15656,6 +15658,7 @@ static void padhook_install(void)
 #include "avtrace_voev.h"   // VOEV dev telemetry: needs padhook_prologue_bad / padhook_hex above
 #include "waitmap.h"        // WAITMAP dev census: what the game waits for between two flips (flag LOG_DIR/waitmap)
 #include "poke.h"           // POKE dev only: a few bytes of the game's image (flag LOG_DIR/poke)
+#include "live_poke.h"      // LIVE POKE dev only: numbers in the running game's data (flag LOG_DIR/live_poke)
 #include "ups_report.h"     // UPSREP dev experiment: a smaller display reported to the game (same helpers)
 #endif
 
