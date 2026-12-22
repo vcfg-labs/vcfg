@@ -789,6 +789,11 @@ static uint64_t cv_gov_own60_t;   /* when the regime was left */
    half as long as at 30 fps, and the other choice is no FG at all); a dearer tier is taken when the room has held it for
    2 s. No window without FG is needed for either. Frames late by the game itself and OFF are left to the rules below. */
 static rm_ring_t cv_room;
+/* The slot planner shows a pair later on purpose (its latency holds our cost and half a refresh): then a frame is late when
+   it misses the refresh it was PLANNED for (cv_rm_due: by buffer of the pair's first generated frame, 0 = no plan; main.c),
+   and the room is only what the plan left, no budget: it steps down on misses, the rules on the period do the rest. */
+static volatile uint64_t cv_rm_due[32];
+static volatile uint32_t cv_gov_planned;
 static uint32_t cv_gov_room_tier = 4u, cv_gov_room_from, cv_gov_room_ok, cv_gov_room_bo, cv_gov_room_on;
 static uint64_t cv_gov_room_up_t, cv_gov_room_last_up;
 static uint32_t cv_gov_cost[3];   /* the measured GPU time of the generating tiers on this motion source (us; 0: not yet) */
@@ -1048,6 +1053,12 @@ static void cv_gov_cap_step(uint64_t now)
 {
     if (!cv_gov_nm_cap || cv_gov_own60_was || cv_gov_tier != CV_GOV_FULL) { cv_gov_cap_ok = 0u; return; }
     rm_stat_t s;
+    if (cv_gov_planned) {   /* the planner's room says nothing about x3 / x4: asked again after a minute, then 2, 4, 8 */
+        if (now - cv_gov_cap_t < (CV_GOV_HOLD_US << cv_gov_cap_bo) || cv_gov_bound) return;
+        cv_gov_nm_cap = 0u; cv_gov_cap_t = now;
+        lg("CANVAS: budget governor: x2 no longer asked for (after the pause)\n");
+        return;
+    }
     if ((int32_t)(__atomic_load_n(&cv_room.w, __ATOMIC_ACQUIRE) - cv_gov_cap_from) < 24) return;
     rm_stat(&cv_room, 24u, &s);
     cv_gov_cap_ok = s.n >= 20u && s.late <= 1u && s.low >= cv_gov_cap_need ? cv_gov_cap_ok + 1u : 0u;
@@ -1078,8 +1089,8 @@ static int cv_gov_room_step(uint64_t now, uint32_t gpu_med)
     rm_stat_t s8, s;
     rm_stat(&cv_room, 8u, &s8);
     rm_stat(&cv_room, have < 24 ? (uint32_t)have : 24u, &s);
-    uint32_t cheapest = cv_gov_cheapest(), next = t;
-    if (t < cheapest && (s8.ours >= 5u || (have >= 24 && s.ours >= 4u))) {
+    uint32_t cheapest = cv_gov_cheapest(), next = t, planned = __atomic_load_n(&cv_gov_planned, __ATOMIC_RELAXED);
+    if (t < cheapest && (s8.ours >= 5u || (have >= 24 && s.ours >= (planned ? 10u : 4u)))) {
         do next++; while (next < cheapest && cv_gov_cost_of(next) + CV_GOV_ROOM_DOWN_US > s.med);
     } else if (t >= cheapest && (cv_gov_probing ? s8.ours >= 5u : have >= 48)) {   /* no cheaper tier to ask: two blocks */
         rm_stat_t s48; rm_stat(&cv_room, 48u, &s48);
@@ -1098,7 +1109,7 @@ static int cv_gov_room_step(uint64_t now, uint32_t gpu_med)
            (uint32_t)((next == CV_GOV_OFF ? CV_GOV_PROBE_US << cv_gov_backoff : CV_GOV_PROBE_US << cv_gov_room_bo) / 1000000ull));
         return 1;
     }
-    if (cv_gov_probing || cv_gov_trial || s.late >= 4u) { cv_gov_room_ok = 0u; return 0; }
+    if (planned || cv_gov_probing || cv_gov_trial || s.late >= 4u) { cv_gov_room_ok = 0u; return 0; }
     if (!gpu_med) return 0;
     uint32_t up = cv_gov_dearer(t), need = cv_gov_cost_of(up) + CV_GOV_ROOM_UP_US;
     cv_gov_room_ok = up != t && have >= 24 && s.late <= 1u && s.low >= need ? cv_gov_room_ok + 1u : 0u;
@@ -1426,7 +1437,7 @@ static void cv_gov_sample(uint64_t now, uint32_t dt_us, uint32_t gpu_us, uint32_
     int own_up = cv_gov_bound == 1u &&
                  !(cv_gov_ceil < 4u && up_t <= cv_gov_ceil &&
                    cv_gov_off_ex - cv_gov_ceil_off < felt && cv_gov_ceil_off - cv_gov_off_ex < felt);
-    int by_room = cv_gov_own60_was && cv_gov_room_on && cv_gov_tier != CV_GOV_OFF;   /* ROOM60 climbs by the room only */
+    int by_room = cv_gov_own60_was && cv_gov_room_on && cv_gov_tier != CV_GOV_OFF && !cv_gov_planned;   /* ROOM60 climbs by the room only */
     if ((ex < felt / 2 || own_up) && up_t != cv_gov_tier && !by_room) {
         if (!cv_gov_ok_t) cv_gov_ok_t = now;
         uint64_t need = CV_GOV_PROBE_US << cv_gov_backoff;

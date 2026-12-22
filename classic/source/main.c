@@ -9831,7 +9831,10 @@ static void *mon_thread(void *arg)
                 if (cv_gov_hfr60_on && rm_pm && g_lp.frames != rm_f && g_lp.pg < g_lp.pe) {   // ROOM60: one sample per pair
                     uint32_t rm_vb = __atomic_load_n(&cv_gov_vb_us, __ATOMIC_RELAXED);
                     uint32_t rm_ps = __atomic_load_n(&cv_gov_own60, __ATOMIC_RELAXED) ? 2u : __atomic_load_n(&cv_gov_pair_slots, __ATOMIC_RELAXED);
-                    if (rm_vb < 12500u) rm_push(&cv_room, rm_sample(rm_pm, g_lp.pm, g_lp.pg, rm_vb, (rm_ps < 2u ? 2u : rm_ps) * rm_vb));
+                    uint32_t rm_t = (rm_ps < 2u ? 2u : rm_ps) * rm_vb;
+                    uint64_t rm_due = __atomic_load_n(&cv_rm_due[(uint32_t)fs.currentBuffer & 31u], __ATOMIC_RELAXED);
+                    if (rm_due) rm_t = rm_due > rm_pm + rm_vb && rm_due - rm_pm < 200000u ? (uint32_t)(rm_due - rm_pm) : 0u;   // slot planner; 0: no sample
+                    if (rm_vb < 12500u) rm_push(&cv_room, rm_sample(rm_pm, g_lp.pm, g_lp.pg, rm_vb, rm_t));
                 }
             }
             last_count = fs.count;
@@ -12495,6 +12498,8 @@ static int32_t flip_inner_ex(int has_wl, uint32_t workload, uint32_t count, void
                         // under the planner the governor sees one class: a pair of another length is not a new regime
                         cv_gov_n_mids = sp_on ? SP_M_MAX : nm_out;
                         cv_gov_own60 = (uint32_t)__atomic_load_n(&g_hfr_60_regime, __ATOMIC_RELAXED);
+                        cv_gov_planned = (uint32_t)sp_on;   // ROOM60: the refresh this pair's first generated frame is planned for
+                        __atomic_store_n(&cv_rm_due[mids_i[0] & 31u], sp_on && g_sp_real_us ? g_sp_real_us - (uint64_t)nm_out * vblank_period_us() : 0ull, __ATOMIC_RELAXED);
                         __atomic_store_n(&cv_gov_pair_slots, sp_on ? SP_M_MAX + 1u : __atomic_load_n(&g_pair_slots, __ATOMIC_RELAXED), __ATOMIC_RELAXED);
                         uint32_t mid = mids_i[0];
                         if (nm_out > 1u)
@@ -13422,6 +13427,8 @@ int32_t sceVideoOutSubmitFlip_hook(int32_t handle, int32_t index, uint32_t mode,
                     cv_gov_vb_us = vblank_period_us();
                     cv_gov_n_mids = sp_on ? SP_M_MAX : nm_out;
                     cv_gov_own60 = (uint32_t)__atomic_load_n(&g_hfr_60_regime, __ATOMIC_RELAXED);
+                    cv_gov_planned = (uint32_t)sp_on;   // ROOM60: as in the other hook
+                    __atomic_store_n(&cv_rm_due[mids_i[0] & 31u], sp_on && g_sp_real_us ? g_sp_real_us - (uint64_t)nm_out * vblank_period_us() : 0ull, __ATOMIC_RELAXED);
                     __atomic_store_n(&cv_gov_pair_slots, sp_on ? SP_M_MAX + 1u : __atomic_load_n(&g_pair_slots, __ATOMIC_RELAXED), __ATOMIC_RELAXED);
                     uint32_t mid = mids_i[0];
                     if (nm_out > 1u)
