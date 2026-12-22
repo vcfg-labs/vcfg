@@ -115,11 +115,16 @@ static inline void game_oom_stamp(uint64_t len, int desc_probe)
 #ifndef PH_CALL
 #define PH_CALL(x) do { } while (0)   // physhm_probe.h not included (host replay harness)
 #endif   // PH_CALL
-#ifdef VCFG_MIDS_LIVE
-static int ml_give_back(const char *why);   // mids_live.h
-#define ML_GIVE_BACK(why) ml_give_back(why)
-#else
-#define ML_GIVE_BACK(why) 0   // host harnesses without mids_live.h
+#ifdef VCFG_MIDS_LIVE   // mids_live.h: the buffers added for x3 / x4 while the game ran
+static volatile uint32_t g_ml_frees;   // how often memory of theirs was freed
+static int ml_game_short(uint32_t *seen, long s, long e, size_t len, size_t align);
+static size_t ml_not_ours(long start, size_t len);
+static void ml_closed(int32_t handle);
+#else                   // host harnesses without mids_live.h
+static const uint32_t g_ml_frees = 0;
+static inline int ml_game_short(uint32_t *seen, long s, long e, size_t len, size_t align) { (void)seen; (void)s; (void)e; (void)len; (void)align; return 0; }
+static inline size_t ml_not_ours(long start, size_t len) { (void)start; return len; }
+static inline void ml_closed(int32_t handle) { (void)handle; }
 #endif
 #ifndef LATE60_NOTE_GAME_ALLOC
 #define LATE60_NOTE_GAME_ALLOC() do { } while (0)   // host replay harnesses without late60 state
@@ -1161,6 +1166,7 @@ int32_t sceVideoOutClose_hook(int32_t h)
     release_pbuf();
     STAGE("game VideoOutClose(handle=%d)", h);
     int32_t r = HOOK_CONTINUE(sceVideoOutClose, int32_t (*)(int32_t), h);
+    if (r == 0) ml_closed(h);
     api_ring_push("VideoOutClose(h=%d) = 0x%08x", h, (unsigned)r);
     STAGE("game VideoOutClose done = 0x%08x", (unsigned)r);
     return r;
@@ -1954,6 +1960,7 @@ int32_t sceKernelAllocateDirectMemory_hook(long s, long e, size_t len, size_t al
     }
 
     int desc_probe = 0;   // this refused request is a descending-size probe (is_desc_probe below; game_oom_stamp)
+    uint32_t ml_seen = __atomic_load_n(&g_ml_frees, __ATOMIC_ACQUIRE);
     int32_t r = HOOK_CONTINUE(sceKernelAllocateDirectMemory, int32_t (*)(long, long, size_t, size_t, int, long *),
                               s, e, len, align, type, phys);
     int c01967_cache_probe = (!own_alloc_now() && (uint32_t)r == 0x80020023u && c01967_cache_probe_req(len, align, type));
@@ -1967,8 +1974,9 @@ int32_t sceKernelAllocateDirectMemory_hook(long s, long e, size_t len, size_t al
         int boot_phase = (g_flips == 0 && g_gpu_state == 0);
         int pre_gpu_phase = (g_gpu_state == 0);
         int work_hibernated_here = 0;   // step 2/4 freed the work block for this request (step 4b)
-        // The buffers added for x3 / x4 while the game ran (mids_live.h) go back before anything else is given up.
-        while (!boot_phase && (uint32_t)r == 0x80020023u && ML_GIVE_BACK("the game needs memory"))
+        // The buffers added for x3 / x4 while the game ran (mids_live.h) go back before anything else is given up, when they
+        // can be enough. Asked again also when another thread of the game got them back since our request.
+        while (!boot_phase && (uint32_t)r == 0x80020023u && ml_game_short(&ml_seen, s, e, len, eff_align))
             r = HOOK_CONTINUE(sceKernelAllocateDirectMemory, int32_t (*)(long, long, size_t, size_t, int, long *),
                               s, e, len, align, type, phys);
         if (pre_gpu_phase && g_dump_mem) {
@@ -2770,6 +2778,8 @@ static int32_t handle_release_dm_common(off_t start, size_t len, int is_checked,
                 }
             }
         }
+        len = ml_not_ours(rel_s, len);
+        if (!len) return 0;
     }
     int is_ours = own_alloc_now() ||
                   (g_pre_mem && start >= (off_t)g_pre_mem_phys && start < (off_t)(g_pre_mem_phys + (long)g_pre_size)) ||

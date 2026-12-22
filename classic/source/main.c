@@ -14441,6 +14441,12 @@ int32_t sceVideoOutRegisterBuffers_hook(int32_t handle, int32_t startIndex, void
         }
     }
     int32_t rn = vo_register_raw(handle, startIndex, addresses, bufferNum, attr);
+#ifdef VCFG_MIDS_LIVE
+    if (rn < 0 && g_ml_n) {   // mids_live.h: VideoOut has four slots, ours may hold two of them
+        ml_make_room("VideoOut refused the game's buffers");
+        rn = vo_register_raw(handle, startIndex, addresses, bufferNum, attr);
+    }
+#endif
     if (rn >= 0 && startIndex == 0) g_game_attr_slot = rn;
     if (rn >= 0 && startIndex == 0 && g_og2_active &&
         og2_game_reregistered(handle, attr, g_game_idx_hi > bufferNum ? g_game_idx_hi : bufferNum))
