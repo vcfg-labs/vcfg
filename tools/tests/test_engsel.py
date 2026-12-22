@@ -543,7 +543,7 @@ static int ph_ps4_read_text(const char *p, char *b, int n) { int i = vf_find(p);
 static int np_flag_on(const char *b, const char *t, int (*same)(const char *, const char *)) { (void)t; (void)same; return strchr(b, '*') != NULL; }
 static int np_pool_present(void) { return pool_present; }
 /* pool_fallback: off everywhere but in memo_retry() */
-static int g_np_fb, g_np_retry, sf_pass;
+static int g_np_fb, g_np_retry, sf_pass, g_safe_active;
 enum { MEM_SYSFLEX = 1 };
 static int mem_on(int i) { return i == MEM_SYSFLEX; }
 static int sfp_ok_read(void) { return sf_pass; }
@@ -568,7 +568,7 @@ static void boot(void)
 {
     const int m = 8, m_cfg = 8;
     int pro_cv_struck = get(LOG_DIR "/pro_try-%s.strike") != NULL, pro_cls_struck = get(LOG_DIR "/pro_cls-%s.strike") != NULL;
-    boot_log[0] = 0; done = forced = 0; np_reset_state(); g_memo_retry = g_np_retry = 0;
+    boot_log[0] = 0; done = forced = 0; np_reset_state(); g_memo_retry = g_np_retry = g_memo_busy_try = g_safe_active = 0;
     g_canvas_mode = g_safe = g_ladder_canvas_boot = g_ladder_classic_boot = g_ladder_memo_boot = g_ladder_wrote_memo = 0;
     g_pro_try = g_pro_cv_try = g_pro_auto = g_pro_cls = g_pro_cls_off = 0; g_ladder_memo_line[0] = g_cv_fail_tag[0] = 0;
     g_pro_cls_why = 0; g_pro_strike_kind = "pro_try";
@@ -675,6 +675,24 @@ static void memo_retry(void)
         CHECK(!g_canvas_mode && strstr(get(MEMO), " pool=0 "));   /* the player's CLASSIC: nothing is touched */
     }
     g_np_fb = sf_pass = 0;
+    /* the memo_retry flag: GPU BUSY / LOWMEM memos of any build are classic for N starts, then one start is the new mode */
+    static const char *const w[] = { "CANVAS GPU BUSY", "CANVAS LOWMEM", "CANVAS FORMAT" };
+    for (int i = 0; i < 2; i++) for (int k = 0; k < 3; k++) for (int on = 0; on < 2; on++) {
+        char m0[160]; int n = 0, wait = k ? 8 : 4;
+        snprintf(m0, sizeof(m0), "%s need=0x0 free=0x0 short=0x0 (0.0MB) fmt=0x80000000 1920x1080 neo=0\n", w[k]);
+        g_memo_wait = on; ini(FGP_AUTO, 0, 120, 4); fresh(t[i], 0, 1); put(MEMO, m0); put(NOPOOL, w[k]);
+        for (boot(); !g_canvas_mode && n < 100; n++) { CHECK((i || g_ladder_memo_boot) && !g_np.on); boot(); }
+        CHECK(n == (on && k < 2 ? wait : 100));
+        if (n == 100) { CHECK(!strcmp(get(MEMO), m0)); continue; }
+        CHECK(g_np.on && g_memo_retry == 2 && get(NOPOOL));
+        boot(); CHECK(!g_canvas_mode);                               /* that start crashed: classic again, twice as long */
+        for (n = 1; !g_canvas_mode && n < 100; n++) boot();
+        CHECK(n == 2 * wait + 1);
+        g_safe_active = 1; classic_memo_retry_done(); CHECK(!get(MEMO) == (k == 1));
+        if (!k) for (uint64_t now = 1; now < 200000000u; now += 2000000u) classic_memo_busy_poll(now, 0u, 1);
+        boot(); CHECK(g_canvas_mode && !g_memo_retry && !get(MEMO) && !get(NOPOOL));
+    }
+    g_memo_wait = 0;
 }
 /* classic runs, the ini asks for L3 x4 at 120 Hz: the menu rows and the "options effective" line name what really runs */
 static void classic_status(void)

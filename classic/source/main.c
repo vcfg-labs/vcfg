@@ -6649,7 +6649,9 @@ static int classic_memo_boots(int neo, int auto_canvas, int m, int bench, int cl
 }
 
 // pool_fallback: 1 = this start tries the canvas although classic-<title>.auto (and .nopool) lie on the disk (gbm_memo_retry)
-static int g_memo_retry = 0;
+static int g_memo_retry = 0;   // 2: memo_retry (LOG_DIR/memo_retry), the pause of a passing refusal is over
+static int g_memo_wait = 0;    // memo_retry: the flag
+static int g_memo_busy_try = 0;   // memo_retry: this start tries again after CANVAS GPU BUSY: 1 = not decided yet, -1 = busy again
 static int classic_memo_read(char *out, size_t cap)
 {
     char p[96];
@@ -6673,18 +6675,26 @@ static int classic_memo_read(char *out, size_t cap)
     return 1;
 }
 
+// The memo that plugin_load read, with another pool digit ('1': the retry is used up, '0': it is not). 1 = written
+static char g_memo_line[192];
 static void classic_memo_write(const char *why, uint32_t fmt)
 {
     char p[96], line[192];
     classic_memo_path(p, sizeof(p));
     const char *pool = "";
+    char wait[40] = "";
+    unsigned wl = gbm_wait_first(why ? why : "CANVAS LOWMEM");
+    if (g_memo_wait && wl) {   // memo_retry: a failed retry keeps the doubled pause of its own memo
+        if (g_memo_retry == 2) wl = gbm_num(g_memo_line, " next=", wl);
+        snprintf(wait, sizeof(wait), " left=%u next=%u", wl, wl);
+    }
 #ifdef VCFG_NETPOOL
     if (g_np_fb) pool = g_memo_retry || __atomic_load_n(&g_np.st, __ATOMIC_ACQUIRE) == NP_READY ? " pool=1" : " pool=0";
 #endif
     int n = snprintf(line, sizeof(line),
-                     "%s need=0x%zx free=0x%zx short=0x%zx (%u.%uMB)%s fmt=0x%08x %ux%u neo=%d\n",
+                     "%s need=0x%zx free=0x%zx short=0x%zx (%u.%uMB)%s%s fmt=0x%08x %ux%u neo=%d\n",
                      why ? why : "CANVAS LOWMEM", g_cv_fail_need, g_cv_fail_free, g_cv_fail_short,
-                     g_cv_short_10th_mb / 10u, g_cv_short_10th_mb % 10u, pool, fmt, g_bw, g_bh, (int)g_is_neo);
+                     g_cv_short_10th_mb / 10u, g_cv_short_10th_mb % 10u, pool, wait, fmt, g_bw, g_bh, (int)g_is_neo);
     if (n <= 0) return;
     if ((size_t)n >= sizeof(line)) n = (int)(sizeof(line) - 1u);
     int fd = sceKernelOpen(p, 0x601 /*O_WRONLY|O_CREAT|O_TRUNC*/, 0666);
@@ -6694,19 +6704,30 @@ static void classic_memo_write(const char *why, uint32_t fmt)
     }
 }
 
-// The memo that plugin_load read, with another pool digit ('1': the retry is used up, '0': it is not). 1 = written
-static char g_memo_line[192];
-static int classic_memo_mark(char pool)
+static int classic_memo_put(void)
 {
-    char *at = strstr(g_memo_line, " pool="), p[96];
-    if (!at) return 0;
-    at[6] = pool;
+    char p[96];
     classic_memo_path(p, sizeof(p));
     int fd = sceKernelOpen(p, 0x601 /*O_WRONLY|O_CREAT|O_TRUNC*/, 0666);
     if (fd < 0) return 0;
     long n = (long)strlen(g_memo_line), w = (long)sceKernelWrite(fd, g_memo_line, (size_t)n);
     sceKernelClose(fd);
     return w == n;
+}
+static int classic_memo_mark(char pool)
+{
+    char *at = strstr(g_memo_line, " pool=");
+    if (!at) return 0;
+    at[6] = pool;
+    return classic_memo_put();
+}
+// memo_retry: other counters in the memo that plugin_load read
+static int classic_memo_wait_put(unsigned left, unsigned next)
+{
+    char line[192];
+    if (!gbm_wait_line(line, sizeof(line), g_memo_line, left, next)) return 0;
+    memcpy(g_memo_line, line, sizeof(line));
+    return classic_memo_put();
 }
 // plugin_load, before anything reads the memo (raw kernel IO only: stdio faults there)
 static void classic_memo_retry_check(void)
@@ -6720,10 +6741,32 @@ static void classic_memo_retry_check(void)
           "once more (%s)", g_title_id, g_memo_line);
 #endif
 }
+// memo_retry (busy_memo.h gbm_wait_step), plugin_load after the check above
+static void classic_memo_wait_check(void)
+{
+    unsigned left = 0u, next = 0u;
+    if (!g_memo_wait || g_memo_retry || !classic_memo_read(g_memo_line, sizeof(g_memo_line))) return;
+    int st = gbm_wait_step(g_memo_line, &left, &next);
+    if (st == GBW_NONE || !classic_memo_wait_put(left, next)) return;   // cannot be written: classic, not a retry every start
+    if (st == GBW_TRY) {
+        g_memo_retry = 2;
+        g_memo_busy_try = !strncmp(g_memo_line, GBM_WHY, sizeof(GBM_WHY) - 1u);
+#ifdef VCFG_NETPOOL
+        g_np_retry = 1;
+#endif
+        STAGE("memo_retry: the pause of classic-%s.auto is over -> this start tries the canvas again (%s)", g_title_id, g_memo_line);
+    } else STAGE("memo_retry: classic-%s.auto: %u more starts on classic, then the canvas is tried again", g_title_id, left);
+}
+// frame 120 without a verdict (native 60): the retry stays open for the next start
+static void classic_memo_retry_open(void)
+{
+    if (g_memo_retry == 1) classic_memo_mark('0');
+    else if (g_memo_retry == 2) classic_memo_wait_put(0u, gbm_num(g_memo_line, " next=", 0u));
+}
 // the canvas is set up (or its next start takes the display reserve): the memo of the earlier refusal is over
 static void classic_memo_retry_done(void)
 {
-    if (!g_memo_retry) return;
+    if (!g_memo_retry || (g_memo_busy_try && g_safe_active)) return;   // after GPU BUSY the set-up proves nothing yet
     char p[96];
     classic_memo_path(p, sizeof(p));
     sceKernelUnlink(p);
@@ -6731,8 +6774,21 @@ static void classic_memo_retry_done(void)
     np_strike_path(p, sizeof(p));
     sceKernelUnlink(p);
 #endif
+    STAGE("%s: frame %u: the canvas is back -> classic-%s.auto deleted", g_memo_retry == 2 ? "memo_retry" : "pool_fallback", g_flips,
+          g_title_id);
     g_memo_retry = 0;
-    STAGE("pool_fallback: frame %u: the canvas is back -> classic-%s.auto deleted", g_flips, g_title_id);
+}
+// memo_retry after GPU BUSY (io thread): 3 minutes of generated frames without a busy OFF end the memo
+static void classic_memo_busy_poll(uint64_t now, uint32_t busy_offs, int gen)
+{
+    static uint64_t t0, held;
+    if (g_memo_busy_try <= 0) return;
+    if (busy_offs) { g_memo_busy_try = -1; return; }   // failed: the doubled pause on the disk stays
+    if (t0 && gen && now > t0) held += now - t0 < 5000000ull ? now - t0 : 0ull;
+    t0 = now;
+    if (held < 180000000ull) return;
+    g_memo_busy_try = 0;
+    classic_memo_retry_done();
 }
 
 // Frame INJECT_AFTER_FLIPS on a Pro: a stale CANVAS RES memo (classic_memo_res_stale) is deleted; this start keeps
@@ -6753,6 +6809,9 @@ static void classic_memo_write(const char *why, uint32_t fmt) { (void)why; (void
 #define classic_memo_retry_check() ((void)0)
 #define classic_memo_retry_done() ((void)0)
 #define classic_memo_mark(c) ((void)0)
+#define classic_memo_wait_check() ((void)0)
+#define classic_memo_retry_open() ((void)0)
+#define classic_memo_busy_poll(t, n, g) ((void)0)
 #define g_memo_retry 0
 #endif
 
@@ -6935,7 +6994,7 @@ static void safe_try_activate(uint32_t handle)
         return;
     }
     if (g_auto_canvas && g_canvas_mode && g_detected_60fps && !hfr_allows_60fps_fg()) {
-        if (g_memo_retry) classic_memo_mark('0');   // no memory was asked for: the retry is still open (late60 may use it)
+        classic_memo_retry_open();   // no memory was asked for: the retry is still open (late60 may use it)
         safe_refuse("60FPS NATIVE");
         return;
     }
@@ -9328,6 +9387,7 @@ static void *io_thread(void *arg)
             uint32_t dn = __atomic_load_n(&cv_gov_depth_off_n, __ATOMIC_ACQUIRE);
             if (dn != s_depth_off_seen) { if (!s_busy_off_seen && !s_depth_off_seen) vn_event_s(VN_INERT_OTHER, "GPU too busy"); s_depth_off_seen = dn; }
             if (n != s_busy_off_seen) { if (!s_busy_off_seen && !s_depth_off_seen) vn_event_s(VN_INERT_OTHER, "GPU too busy"); s_busy_off_seen = n; }
+            classic_memo_busy_poll(sceKernelGetProcessTime(), n + dn, g_safe_active && g_cfg.framegen && !g_fg_off && cv_gov_tier < CV_GOV_OFF);
             // GOVBUSY3: the second busy OFF (the first probe up failed the same way): classic 2.36 from the next start
             const char *skip = 0;
             int d = gbm_decide(n, s_busy_memo, g_is_neo > 0 && !g_pro_auto, g_bench_enabled, __atomic_load_n(&g_late60_active, __ATOMIC_ACQUIRE),
@@ -15442,6 +15502,11 @@ s32 attr_public __attribute__((force_align_arg_pointer)) plugin_load(s32 argc, c
     // HFR60T (canvas_live.h): LOG_DIR/hfr60_tier, no file or "0" = off
     cv_gov_hfr60_on = beta_flag_fd(sceKernelOpen(LOG_DIR "/hfr60_tier", 0, 0), "hfr60_tier", 1);
     if (cv_gov_hfr60_on) STAGE("hfr60_tier: ON");
+#ifdef LOG_DIR
+    // memo_retry (busy_memo.h): LOG_DIR/memo_retry, no file or "0" = off
+    g_memo_wait = beta_flag_fd(sceKernelOpen(LOG_DIR "/memo_retry", 0, 0), "memo_retry", 1);
+    if (g_memo_wait) STAGE("memo_retry: ON");
+#endif
 #ifdef VCFG_NETPOOL
     // pool_fallback (LOG_DIR/pool_fallback, no file or "0" = off): the in-process pool after an armed pool whose creator
     // did not come, no scanout tried in a pool, one retry of a LOWMEM memo that was written without a pool
@@ -15667,7 +15732,7 @@ s32 attr_public __attribute__((force_align_arg_pointer)) plugin_load(s32 argc, c
             }
         }
         g_fgp_want = fg_want;
-        if (fp == FGP_AUTO && m == 8 && !g_bench_enabled) classic_memo_retry_check();   // before anything reads the memo
+        if (fp == FGP_AUTO && m == 8 && !g_bench_enabled) { classic_memo_retry_check(); classic_memo_wait_check(); }   // before anything reads the memo
         g_auto_route = fp == FGP_AUTO && !g_cfg.manual_mode;   // BETAFIX5: no lock forced onto a 60 fps game
         forcefg_sync_boot(-1, g_auto_route);   // FORCEFG: the player's 30 lock path, FG on at 60; this route is the player's
         g_fgp = fp;
