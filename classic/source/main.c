@@ -777,8 +777,6 @@ static int g_cv_fence0 __attribute__((unused));
 
 #define VCFG_EFF_MULT_NOW() (__atomic_load_n(&g_eff_mult, __ATOMIC_RELAXED))
 #define VCFG_SUB_MULT_NOW() (__atomic_load_n(&g_last_sub_mult, __ATOMIC_RELAXED))
-static inline int32_t ups_status_map(int32_t cur);   // upscale.h: our upscaled buffer -> the buffer it was made from
-#define VCFG_STATUS_MAP(cur) ups_status_map(cur)
 #include "two_buffer_test.h"
 #include "pace_policy.h"
 #include "slot_plan.h"
@@ -12140,13 +12138,6 @@ static uint32_t fgs_canvas_why_now(void)
 static int32_t gnm_submit_and_flip_raw(int has_wl, uint32_t workload, uint32_t count, void *dcb[], uint32_t *dcbSz,
                                        void *ccb[], uint32_t *ccbSz, uint32_t handle, uint32_t index, uint32_t flipMode, int64_t flipArg)
 {
-    UpsList ups;
-    if (__atomic_load_n(&g_ups.want, __ATOMIC_RELAXED) &&
-        ups_take(&ups, (int32_t)handle, &count, dcb, dcbSz, ccb, ccbSz, &index)) {
-        dcb = ups.d; dcbSz = ups.s;
-        if (ccb) ccb = ups.c;
-        if (ccbSz) ccbSz = ups.cs;
-    }
     uint64_t t0 = sceKernelGetProcessTimeCounter();
     g_raw_enter_t = t0;
     int32_t r = gnm_sf_raw_call(has_wl, workload, count, dcb, dcbSz, ccb, ccbSz, handle, index, flipMode, flipArg);
