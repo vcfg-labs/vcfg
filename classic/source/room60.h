@@ -5,6 +5,7 @@
 // For a pair: pm = the previous pair's generated frame came on screen, m = this one's, e = our work seen done, g = e minus
 // its GPU time: the game's own part of the frame is done. The frame is due at pm + t_nat. The game alone would have it on
 // screen at v = the first refresh from the due one on with v >= g + RM_FLIP_US.
+// g may lie before pm: a game that hands its frames over early (a deep flip queue) has all the room.
 //   room = v - g   the time our work may take without moving the frame by a refresh
 //   late           shown after the due refresh
 //   ours           shown after v: without our work it would have come at least one refresh sooner
@@ -27,7 +28,7 @@ typedef struct { uint32_t n, late, ours, med, low; } rm_stat_t;           // low
 // one shown pair; 0 = no sample (times out of order, a gap)
 static inline uint32_t rm_sample(uint64_t pm, uint64_t m, uint64_t g, uint32_t vb, uint32_t t_nat)
 {
-    if (vb < 4000u || t_nat < vb || m <= pm || g <= pm || m - pm > 200000u || g > m) return 0u;
+    if (vb < 4000u || t_nat < vb || m <= pm || g + 100000u <= pm || m - pm > 200000u || g > m) return 0u;
     uint64_t due = pm + t_nat, v = due;
     while (v < g + RM_FLIP_US) v += vb;
     uint32_t r = (uint32_t)(v - g);
