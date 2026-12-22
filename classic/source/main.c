@@ -12807,7 +12807,7 @@ static int32_t flip_inner_ex(int has_wl, uint32_t workload, uint32_t count, void
                     uint32_t hold_p = (uint32_t)(pace_pre ? (t_p1 - t_p0) : (t_end - t_s2e));
                     a_build += t_p0 - t_hook_in - shq_wait - fifo_wait_us; a_sub += t_s1e - t_s1; a_hold += t_hold - t_s1e; a_flip2 += t_s2e - t_hold;
                     a_pace += hold_p + fifo_wait_us; a_n++;
-                    if (!third_flip && !sp_on) hold_p += fifo_wait_us;   // x2: a hold like the pacer's, seen by the 60 -> 120 regime
+                    if (!fourth_flip && !sp_on) hold_p += fifo_wait_us;  // a hold like the pacer's, seen by the 60 -> 120 regime; x4 stays at 30 fps
                     __atomic_store_n(&g_last_pace_us, hold_p, __ATOMIC_RELAXED);
                     __atomic_store_n(&cv_gov_hold_now, hold_p, __ATOMIC_RELAXED);
                     if (a_n >= 60) {
@@ -13475,7 +13475,7 @@ int32_t sceVideoOutSubmitFlip_hook(int32_t handle, int32_t index, uint32_t mode,
                 }
                 if (second_flip) {   // PACEFIX: the pacer's hold of this frame, for the budget governor & unpaced EMA
                     uint32_t hold_p = (uint32_t)(pace_pre ? (vo_t_p1 - vo_t_p0) : (sceKernelGetProcessTime() - vo_t_s1e));
-                    if (!third_flip && !sp_on) hold_p += fifo_wait_us;   // as the gnm path
+                    if (!fourth_flip && !sp_on) hold_p += fifo_wait_us;  // as the gnm path
                     __atomic_store_n(&g_last_pace_us, hold_p, __ATOMIC_RELAXED);
                     __atomic_store_n(&cv_gov_hold_now, hold_p, __ATOMIC_RELAXED);
                 }
