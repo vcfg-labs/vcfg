@@ -3703,7 +3703,8 @@ static uint32_t canvas_build_locked(uint32_t **out, uint64_t B, const uint64_t *
     }
 #endif
 #if CV_MV_FG
-    if (cv_mv_prev && (!mvmode || shadow) && g_cv_lite < 3
+    /* a cold frame has no vectors whatever the source is: it ends no trial (after every window without FG) */
+    if (cv_mv_prev && (!mvmode || shadow) && !cold && g_cv_lite < 3
 #if CV_C2
         && !c2mode
 #endif

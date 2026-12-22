@@ -660,11 +660,7 @@ def static_checks():
             stack.pop()
         elif re.search(r"\b(np_\w+\(|g_np\.|NP_HOLD\(|NP_CALL\(|canvas_np_\w+\()", ln) and not any(stack) and not t.startswith("//"):
             outside.append(ln)
-    # OPEN (DEV_TFIX report): plugin_load calls np_slim_note() (5fa9202) without the #ifdef its definition is in, so main.c
-    # no longer builds without netpool.h. No build does that today; anything else outside is a failure.
-    known = [ln for ln in outside if ln.strip().startswith("np_slim_note();")]
-    assert outside == known, f"netpool code outside #ifdef VCFG_NETPOOL: {[ln for ln in outside if ln not in known][:3]}"
-    print("XFAIL np_slim_note() is called outside #ifdef VCFG_NETPOOL" if known else "XPASS no netpool code outside its #ifdef")
+    assert not outside, f"netpool code outside #ifdef VCFG_NETPOOL: {outside[:3]}"
     # the frame path: canvas_build_locked has no netpool call and no new CPU write into the pool
     build = between(LIVE_H, "static uint32_t canvas_build_locked(", "static uint32_t canvas_build(")
     # one read since 9b5525d: where egomo's transient buffers go (the DirectMemory scratch or, on a pool scratch, elsewhere)

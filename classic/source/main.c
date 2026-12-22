@@ -15794,7 +15794,9 @@ s32 attr_public __attribute__((force_align_arg_pointer)) plugin_load(s32 argc, c
     beta_ini_note();                      // BETADEF: post_budget / late_tail / fade_hi defaults after BETAHEAL + their line
     mem_flags_read();                     // beta21 memory items: flags, mem_stage, per-title strikes (memstrike-<TITLE>.ini)
     mem_defaults_note();                  // BETADEF: "beta defaults mem: ..." the same for the memory items
+#ifdef VCFG_NETPOOL
     np_slim_note();                       // np_slim flag (g_np_slim): before anything sizes a canvas rung
+#endif
     // HFR60T (canvas_live.h): LOG_DIR/hfr60_tier, no file or "0" = off
     cv_gov_hfr60_on = beta_flag_fd(sceKernelOpen(LOG_DIR "/hfr60_tier", 0, 0), "hfr60_tier", 1);
     if (cv_gov_hfr60_on) STAGE("hfr60_tier: ON");

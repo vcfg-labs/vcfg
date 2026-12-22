@@ -1808,17 +1808,10 @@ int main(void)
     ASSERT(cv_gov_tier == CV_GOV_OFF && cv_gov_meas_tier == CV_GOV_FULL && seen("one window without FG"));
     { int k = 0; while (cv_gov_meas) { ASSERT(++k <= 48); sim_now += 33333u; cv_gov_sample(sim_now, 33333u, 0u, 0u); } }
     ASSERT(cv_gov_tier == CV_GOV_FULL && cv_gov_trial == 3u);
-    /* Open product defect (cce7704): the first frame after the window without FG is cold, egomo is off on it, and
-       canvas_build calls cv_gov_route(0) for a frame without vectors after one with them: the source "changed" and the
-       trial that should judge the measured tier is dropped, so the governor never steps down on egomo vectors. The rest
-       of the ladder is checked with the trial put back. */
+    /* the first frame after the window without FG is cold and has no egomo vectors: that is no change of the source, the
+       trial that judges the measured tier goes on (until 22.12 the governor never stepped down on egomo vectors) */
     frame(1, 0.f, "gov_after_off");
-    if (cv_gov_trial != 3u) {
-        printf("C XFAIL governor: the cold frame after the window without FG ends the measured tier's trial (egomo)\n");
-        ASSERT(cv_gov_trial == 0u && cv_gov_tier == CV_GOV_FULL);
-        { int k = 0; while (cv_gov_route_id != 1u) { ASSERT(++k <= 4); frame(1, 0.f, "gov_after_off"); } }  /* vectors again */
-        cv_gov_trial = 3u; cv_gov_trial_from = CV_GOV_FULL;
-    } else printf("C XPASS governor: the measured tier's trial outlives the cold frame (egomo): drop the XFAIL branch\n");
+    ASSERT(cv_gov_trial == 3u && cv_gov_route_id == 1u);
     /* PACEFIX: the first 2 s after FG comes back are not judged (settle): + 72 frames */
     { int k = 0; while (cv_gov_tier != CV_GOV_LITE) { ASSERT(++k <= 96 + 72); frame(1, 0.f, "gov_check_full"); } }
     ASSERT(cv_gov_trial == 2u && seen("our cost (one tier down"));
