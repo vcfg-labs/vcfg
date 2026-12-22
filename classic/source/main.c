@@ -10120,12 +10120,12 @@ static uint32_t pll_vb_p_to_m(uint64_t v_m_us, uint32_t vb_us, uint64_t dt_enter
 static uint32_t pll_predict_t_interp_q16(int32_t handle, uint64_t now_us, uint64_t dt_enter_us, uint32_t hold_mid_us)
 {
     uint32_t vb_us = 16683u;
-    uint32_t mid_vb = hfr_mid_refreshes();
+    uint32_t flip_step_vb = hfr_mid_refreshes();
     uint64_t v_m_us = pll_first_mid_vb_us(handle, now_us, 0u, &vb_us);
     uint32_t extra_mid_vb = (hold_mid_us > (vb_us >> 1)) ? ((hold_mid_us + (vb_us >> 1)) / vb_us) : 0u;
     uint32_t ps_now = __atomic_load_n(&g_pair_slots, __ATOMIC_ACQUIRE);
-    uint32_t n_mids_pll = (mid_vb == 1u && ps_now >= 3u) ? (ps_now - 1u) : 1u;
-    uint32_t vb_m_to_c = n_mids_pll * mid_vb + extra_mid_vb;
+    uint32_t n_mids_pll = (flip_step_vb == 1u && ps_now >= 3u) ? (ps_now - 1u) : 1u;
+    uint32_t vb_m_to_c = n_mids_pll * flip_step_vb + extra_mid_vb;
     uint32_t vb_p_to_m = pll_vb_p_to_m(v_m_us, vb_us, dt_enter_us, vb_m_to_c);
     uint32_t vb_p_to_c = vb_p_to_m + vb_m_to_c;
     uint32_t t_q16 = 32768u, t2_q16 = 43690u;
@@ -10144,12 +10144,12 @@ static uint32_t pll_predict_t_interp_q16(int32_t handle, uint64_t now_us, uint64
 static void pll_commit_frame_vblank(int32_t handle, uint64_t submit_us, uint32_t hold_mid_us)
 {
     uint32_t vb_us = 16683u;
-    uint32_t mid_vb = hfr_mid_refreshes();
+    uint32_t flip_step_vb = hfr_mid_refreshes();
     uint64_t v_m_us = pll_first_mid_vb_us(handle, submit_us, 0u, &vb_us);
     uint32_t extra_mid_vb = (hold_mid_us > (vb_us >> 1)) ? ((hold_mid_us + (vb_us >> 1)) / vb_us) : 0u;
     uint32_t ps_now = __atomic_load_n(&g_pair_slots, __ATOMIC_ACQUIRE);
-    uint32_t n_mids_pll = (mid_vb == 1u && ps_now >= 3u) ? (ps_now - 1u) : 1u;
-    uint32_t vb_m_to_c = n_mids_pll * mid_vb + extra_mid_vb;
+    uint32_t n_mids_pll = (flip_step_vb == 1u && ps_now >= 3u) ? (ps_now - 1u) : 1u;
+    uint32_t vb_m_to_c = n_mids_pll * flip_step_vb + extra_mid_vb;
     uint64_t v_c_us = v_m_us + (uint64_t)vb_m_to_c * (uint64_t)vb_us;
     __atomic_store_n(&g_pll_last_real_vb_us, v_c_us, __ATOMIC_RELEASE);
 }
@@ -10214,13 +10214,13 @@ static uint64_t pll_queued_real_us(int32_t handle, uint32_t vb_us, uint32_t *pen
 // cap until g_sp_next + the period anyway: as much of that hold as is needed comes before the submit instead, and the game
 // goes on at the same time. A game with a limiter of its own: sp_room_step finds out whether the wait costs it anything.
 static SpRoom g_sp_room;
-static uint64_t slotplan_room_until(uint64_t now_us, uint32_t vb_us, uint32_t want)
+static uint64_t slotplan_room_until(uint64_t now_us, uint32_t vb_us, uint32_t flips)
 {
     if (!g_freq || !g_sp_next) return 0ull;
     int64_t left = (int64_t)(g_sp_next + vb_ticks(g_freq, refresh_period_q8(), slotplan_n_min())) - (int64_t)sceKernelGetProcessTimeCounter();
     left = left * 1000000 / (int64_t)g_freq - 1000;                 // the build and the submit themselves
     if (left > (int64_t)vb_us) { g_sp_room.len = 0u; return now_us + (uint64_t)left; }
-    return sp_room_step(&g_sp_room, now_us, cc_pending_flips() + want > SP_FIFO) ? now_us + 3u * vb_us : 0ull;
+    return sp_room_step(&g_sp_room, now_us, flips > SP_FIFO) ? now_us + 3u * vb_us : 0ull;
 }
 static uint32_t hfr_fifo_wait(int32_t handle, uint32_t n_gen, int planned)
 {
@@ -10247,7 +10247,8 @@ static uint32_t hfr_fifo_wait(int32_t handle, uint32_t n_gen, int planned)
     } else x2_per_us = x2_row = x2_hold_us = g_x2_once = 0u;
     uint32_t flips = x2 ? hfr_mid_refreshes() : n_gen;              // flips before the real one
     uint32_t want = planned ? __atomic_load_n(&g_sp_mult, __ATOMIC_RELAXED) : 0u;   // flips of the planner's usual pair
-    uint64_t room_us = planned ? slotplan_room_until(t0, vb_us, want) : 0ull;       // until then room is waited for
+    if (planned) (void)pll_queued_real_us(handle, vb_us, &pend);
+    uint64_t room_us = planned ? slotplan_room_until(t0, vb_us, pend + want) : 0ull;   // until then room is waited for
     uint32_t lim = planned ? SP_FIFO - 2u :                         // room for a pair of one: normally no wait
                    n_gen >= 3u ? (g_nmid >= 4 ? 1u : 2u) : 3u;
     for (;; now = sceKernelGetProcessTime()) {
@@ -13001,7 +13002,7 @@ static int32_t flip_inner_ex(int has_wl, uint32_t workload, uint32_t count, void
                     lat_fifo_push(flip_idx, flipArg, t_hook_in, t_s1, pace_pre ? (t_p1 - t_p0) : 0ull);
                 }
                 int mid_again = second_flip && !third_flip && hfr_mid_refreshes() == 2u;   // the generated frame is flipped twice
-                if (mid_again) { for (uint32_t i = 0; i < tail_dw; i++) fb2[i] = tail[i]; }
+                if (mid_again) { mid2_flip_idx = flip_idx; for (uint32_t i = 0; i < tail_dw; i++) fb2[i] = tail[i]; }
                 __atomic_store_n(&g_last_sub_mult, fourth_flip ? 4u : (third_flip || mid_again ? 3u : (second_flip ? 2u : 1u)), __ATOMIC_RELEASE);
                 if (hfr_out && cv_built && raw_dt_us <= 66667ull)
                     pll_canvas_pair((int32_t)handle, sceKernelGetProcessTime(), dt_enter_us, slot, g_flips, fourth_flip ? 3u : (third_flip ? 2u : 1u));
@@ -13012,7 +13013,7 @@ static int32_t flip_inner_ex(int has_wl, uint32_t workload, uint32_t count, void
                 if (third_flip || mid_again) {
                     void *dm2[1] = { fb2 };
                     uint32_t sm2[1] = { tail_dw * 4u };
-                    gnm_submit_and_flip_raw(has_wl, workload, 1, dm2, sm2, NULL, NULL, handle, third_flip ? mid2_flip_idx : flip_idx, flipMode, flipArg);
+                    gnm_submit_and_flip_raw(has_wl, workload, 1, dm2, sm2, NULL, NULL, handle, mid2_flip_idx, flipMode, flipArg);
                 }
                 if (fourth_flip) {
                     void *dm3[1] = { fb3 };
@@ -13694,6 +13695,7 @@ int32_t sceVideoOutSubmitFlip_hook(int32_t handle, int32_t index, uint32_t mode,
                     fourth_flip = 0;
                 }
                 int mid_again = second_flip && !third_flip && hfr_mid_refreshes() == 2u;
+                if (mid_again) mid2_flip_idx = flip_idx;
                 __atomic_store_n(&g_last_sub_mult, fourth_flip ? 4u : (third_flip || mid_again ? 3u : (second_flip ? 2u : 1u)), __ATOMIC_RELEASE);
                 if (vf == INJECT_AFTER_FLIPS || (vf % 600u) == 0)
                     lg("vout inject #%u: dcb=%u dw submit=0x%08x flip_idx=%u show_idx=%u pcopy=%d pace_pre=%d\n",
@@ -13708,7 +13710,7 @@ int32_t sceVideoOutSubmitFlip_hook(int32_t handle, int32_t index, uint32_t mode,
                     vout_prepare_flip_tail(tail);
                     vout_submit_and_flip(tail, 64u, handle, flip_idx, mode, arg);
                 } else if (third_flip || mid_again) {
-                    vo_submit_flip_raw(handle, (int32_t)(third_flip ? mid2_flip_idx : flip_idx), mode, arg);
+                    vo_submit_flip_raw(handle, (int32_t)mid2_flip_idx, mode, arg);
                 }
                 if (fourth_flip) {
                     vo_submit_flip_raw(handle, (int32_t)mid3_flip_idx, mode, arg);
