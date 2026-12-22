@@ -860,7 +860,8 @@ def check_static_invariants() -> None:
         ).stdout.split()
         # beta21 #35: me1 / me1c gain the fade_hi branch (consts.flags bit 13, test_me1_fade_hi); the bit is clear unless
         # the option sets it, so their output is b903226's by default
-        assert set(d) <= {"classic/shaders/warp8.ll", "classic/shaders/warp8g.ll", "classic/source/shaders.h",
+        # feat120 UPS: ups4.ll is a new shader of its own stage (flag upscale); no classic pass uses it
+        assert set(d) <= {"classic/shaders/ups4.ll", "classic/shaders/warp8.ll", "classic/shaders/warp8g.ll", "classic/source/shaders.h",
                           "classic/shaders/me1.ll", "classic/shaders/me1c.ll"}, \
             f"unexpected shader diff vs b903226: {d}"
         check_warp_baseline()

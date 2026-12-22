@@ -215,6 +215,7 @@ static inline int cusa10249_audio_fix(void) {{
     return (strcmp(g_title_id, "CUSA10249") == 0 && (g_cfg.audio_fix == 1 || g_cfg.audio_fix == 2)) ? g_cfg.audio_fix : 0;
 }}
 static void cusa10249_apply_deferred_tail_if_needed(void) {{}}
+static void ups_front_register(int32_t h, int32_t s, void *const **a, int32_t n, const VoAttr **at) {{ (void)h; (void)s; (void)a; (void)n; (void)at; }}   // upscale.h, flag off
 static void flush_map_run(void) {{}}
 static void crash_handlers_install(void) {{}}
 static void pyr_cache_invalidate(void) {{}}
