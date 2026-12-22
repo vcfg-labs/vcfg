@@ -806,7 +806,7 @@ enum { CV_GOV_ROOM_SKIP = 6u, CV_GOV_ROOM_DOWN_US = RM_FLIP_US + 200u, CV_GOV_RO
    when the game falls below 30 fps because of it, or when it does not show a quarter more frames; and without that suspicion
    there is no window without FG. Its rate is read against 60 from then on: 33..40 fps lie between the classes, and every
    change of the class threw a probe away (console 2026-12-22 CUSA18723: OFF since a loading screen of 60 fps, then 36 fps in
-   the game, and FG never came back). */
+   the game, and FG never came back; then a change of the pair's slots did the same to the first probe: back after 38 s). */
 #define CV_GOV_FLOOR_US 34757u   /* 30 fps and the felt margin: below it the game feels slow and the net sees large steps */
 static uint32_t cv_gov_free;
 static int cv_gov_worth(uint32_t with_us, uint32_t off_us, uint32_t mult, uint32_t vb_us)
@@ -1174,6 +1174,7 @@ static void cv_gov_sample(uint64_t now, uint32_t dt_us, uint32_t gpu_us, uint32_
     if (nm_gov < 1u || nm_gov > 4u) nm_gov = 1u;
     if (ps_gov < 2u || ps_gov > 4u) ps_gov = 2u;
     uint32_t vb_cls = vb_us < 9200u ? 120u : (vb_us < 12500u ? 100u : 60u);
+    if (cv_gov_free && vb_cls > 60u) cv_gov_last_ps = ps_gov;   /* GOVFREE: judged without the slots of a pair, which follow its rate */
     if (vb_cls != cv_gov_last_vb_us || nm_gov != cv_gov_last_nm || ps_gov != cv_gov_last_ps) {
         cv_gov_last_vb_us = vb_cls; cv_gov_last_nm = nm_gov; cv_gov_last_ps = ps_gov;
         if (cv_gov_meas) {
@@ -1476,7 +1477,7 @@ static void cv_gov_sample(uint64_t now, uint32_t dt_us, uint32_t gpu_us, uint32_
     int free_up = freed && !late;   /* GOVFREE: worth it on a cheaper tier is on time; from OFF the probe tells */
     if ((ex < felt / 2 || own_up || free_up) && up_t != cv_gov_tier && !by_room) {
         if (!cv_gov_ok_t) cv_gov_ok_t = now;
-        uint64_t need = CV_GOV_PROBE_US << cv_gov_backoff;
+        uint64_t need = (freed ? CV_GOV_PROBE_US / 3u : CV_GOV_PROBE_US) << cv_gov_backoff;   /* GOVFREE: its load follows the scene */
         if (now >= cv_gov_ok_t && now - cv_gov_ok_t >= need && now >= cv_gov_down_t && now - cv_gov_down_t >= need) {
             uint32_t prev = cv_gov_tier;
             cv_gov_tier = cv_gov_dearer(prev); if (cv_gov_bound == 2u) cv_gov_bound = 0u;

@@ -722,24 +722,27 @@ int main(int argc, char **argv)
     printf("GOVFREE slow: tier %u, off %llu of %llu frames, free %u\n", cv_gov_tier, (unsigned long long)gs_off, (unsigned long long)gs_frames, cv_gov_free);
     ASSERT(cv_gov_tier != CV_GOV_OFF && gs_off * 20u < gs_frames);
     /* CUSA18723: off since a loading screen that runs at 60 without FG (44.8 with it), then the game at 36.5 of its own, as a
-       mix of 3 and 4 refreshes: FG comes back within a minute and stays */
+       mix of 3 and 4 refreshes: FG comes back within 11 s, though its pairs take other slots than in the loading, and stays */
     FREE_MENU();
     gov_cost(22300u, 21600u, 21600u, 16683u);
     run_cost_for(30000000ull);
     printf("GOVFREE load: tier %u, free %u, offall %u\n", cv_gov_tier, cv_gov_free, cv_gov_off_all);
     ASSERT(!cv_gov_free && cv_gov_tier == CV_GOV_OFF && !cv_gov_off_all);
+    uint32_t slots0 = __atomic_load_n(&cv_gov_pair_slots, __ATOMIC_RELAXED);
     for (uint32_t k = 0, t0 = 0, late = 0; t0 < 300000000u; k++) {
         uint32_t m = k * 7u % 25u, off = m < 18u ? 25023u : 33364u, on = m < 14u ? 25023u : 33364u;
-        if (!late && t0 >= 60000000u) {
+        if (!late && t0 >= 11000000u) {
             late = 1u;
-            printf("GOVFREE game, 60 s: tier %u, free %u\n", cv_gov_tier, cv_gov_free);
+            printf("GOVFREE game, 11 s: tier %u, free %u\n", cv_gov_tier, cv_gov_free);
             ASSERT(cv_gov_free && cv_gov_tier != CV_GOV_OFF); gs_clear();
         }
+        if (cv_gov_tier != CV_GOV_OFF) __atomic_store_n(&cv_gov_pair_slots, 4u, __ATOMIC_RELAXED);
         gov_cost(on, on, on, off);
         t0 += cv_gov_tier == CV_GOV_OFF ? off : on; run_cost();
     }
     printf("GOVFREE game, end: tier %u, off %llu of %llu frames\n", cv_gov_tier, (unsigned long long)gs_off, (unsigned long long)gs_frames);
     ASSERT(cv_gov_tier == CV_GOV_FULL && gs_off * 50u < gs_frames);
+    __atomic_store_n(&cv_gov_pair_slots, slots0, __ATOMIC_RELAXED);
     /* a game that holds 60 without FG is not such a game: the old rule, one tier down */
     FREE_MENU();
     gov_cost(18200u, 16683u, 16683u, 16683u);
