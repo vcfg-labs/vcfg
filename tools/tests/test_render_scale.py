@@ -4,15 +4,19 @@
 The core block of the header is compiled unchanged and run over images built here:
 A. every form a pair takes is found once, with the right two addresses: a variable in .data, the immediate of
    mov r64, two mov immediates (stack, RIP-relative, register, with and without REX, height before width), an int64
-   pair; what only looks like one is not: a compare, an unaligned pair in data, a lone 1920, a float pair.
+   pair; what only looks like one is not: a compare, an unaligned pair in data, a lone 1920, a float pair, and the
+   fields 0x780 and 0x438 of a structure (B8..BF or C7 as the operand byte of a load, a compare, movss, lea, VEX).
 B. random images: the 16-byte steps find exactly what a byte-by-byte search finds, at every alignment and at the end.
 C. the scan of a writable segment stops in .bss and does not read past the stop (reading takes memory from the game).
 D. tag sizes: all 360 numbers differ, stay below 1920x1080, and survive an engine that rounds up to 16 x 8.
 E. the command line of the flag file: scan / tag / set / pct, and nothing for anything else.
 F. Unreal 4, an image in small: from the name r.ScreenPercentage to the two floats of its variable, for both forms of
-   the start-up code; nothing before that code ran, for a longer name, a neighbouring variable or a wrong shape.
+   the start-up code; nothing before that code ran, for a longer name, a neighbouring variable or a wrong shape. The
+   next variable of the file, a percentage too and nearer to the name, is not taken. Only the game thread's float is
+   written. A segment that begins like the middle of the name: no byte in front of it is read (that page is closed).
 G. the write: a candidate in a segment without write permission, whatever its number, gets its page opened first (real
-   page rights: without that the test program dies); a refused page or changed bytes = nothing written.
+   page rights: without that the test program dies) and closed again; a refused page or changed bytes = nothing written.
+H. how much of a segment can be read: all of it, several mappings, a closed page in the middle.
 """
 import json
 import pathlib
@@ -34,12 +38,15 @@ T = r"""
 __declspec(dllimport) void *VirtualAlloc(void *, size_t, unsigned long, unsigned long);
 __declspec(dllimport) int VirtualProtect(void *, size_t, unsigned long, unsigned long *);
 #define VM_PROT_ALL 7
-static int opened, refuse;
+static int opened, refuse, rights;
 static int sceKernelMprotect(const void *a, size_t n, int prot)      /* the console's call on the PC's real page rights */
 {
+    static const unsigned long win[8] = { 0x01, 0x02, 0x04, 0x04, 0x10, 0x20, 0x40, 0x40 };
     unsigned long old;
-    opened++;
-    return refuse || prot != VM_PROT_ALL || !VirtualProtect((void *)a, n, 0x40, &old) ? -1 : 0;
+    opened += prot == VM_PROT_ALL;
+    if (refuse || !VirtualProtect((void *)a, n, win[prot & 7], &old)) return -1;
+    rights = prot;
+    return 0;
 }
 %s
 static int bad;
@@ -75,6 +82,8 @@ static size_t rip(size_t at, const char *op, size_t to)      /* op = rex, opcode
 static void name16(size_t at, const char *n) { do { img[at++] = (uint8_t)*n; img[at++] = 0; } while (*n++); }
 static void object(size_t o, size_t var, size_t val, float a, float b)      /* what the start-up code leaves behind */
 {
+    name16(HEAP + 0x1000, "To render in lower resolution and upscale for better performance"); name16(HEAP + 0x1100, "Maximum frame rate");
+    uintptr_t t = (uintptr_t)(img + (var == HEAP + 0x100 ? HEAP + 0x1000 : HEAP + 0x1100)); memcpy(img + var + 8, &t, 8);
     uintptr_t p = (uintptr_t)(img + var); memcpy(img + o + 8, &p, 8);
     p = (uintptr_t)(img + var + val); memcpy(img + o + 16, &p, 8);
     memcpy(img + var + val, &a, 4); memcpy(img + var + val + 4, &b, 4);
@@ -117,7 +126,23 @@ static void unreal(void)
         ue_scan();
         v = (const float *)rs_ue_value(&U, rd);
         CHECK(v == (const float *)(img + HEAP + 0x160), "unreal %%d: the inlined form", k);
+        /* the next variable's object, 60.0, is nearer to the name than the right one: help text of its own */
+        ue_noise();
+        name16(n, "r.ScreenPercentage");
+        q = rip(c, "488d3d", o); q = rip(q + 30, "488d35", n); put(q, "e800000000"); rip(q + 5, "488d3d", o + 64);
+        object(o + 64, HEAP + 0x400, 0x48, 60.0f, 60.0f);
+        ue_scan();
+        CHECK(U.n >= 2u && U.at[0] == (uintptr_t)(img + o + 64), "unreal %%d: the neighbour is not the nearest", k);
+        CHECK(!rs_ue_value(&U, rd), "unreal %%d: the next variable was taken", k);
+        object(o, HEAP + 0x100, 0x48, 100.0f, 100.0f);
+        v = (const float *)rs_ue_value(&U, rd);
+        CHECK(v == (const float *)(img + HEAP + 0x148), "unreal %%d: the right one behind its neighbour", k);
+        rs_ue_hold((volatile float *)(img + HEAP + 0x148), 67.0f);
+        CHECK(v && v[0] == 67.0f && v[1] == 100.0f, "unreal %%d: the floats after the write", k);
         /* the value is not a percentage: another variable */
+        ue_noise();
+        name16(n, "r.ScreenPercentage"); rip(c, "488d35", n); rip(c + 60, "488905", o + 8); ue_scan();
+        object(o, HEAP + 0x100, 0x60, 0.0f, 0.0f);
         object(o, HEAP + 0x100, 0x60, 0.0f, 0.0f);
         CHECK(!rs_ue_value(&U, rd), "unreal %%d: 0 taken for a percentage", k);
         object(o, HEAP + 0x100, 0x300, 100.0f, 100.0f);
@@ -139,6 +164,9 @@ static void unreal(void)
         if (bad > 5) return;
     }
 }
+static int asked;
+static int whole(uintptr_t va, size_t n) { asked++; return 1; }
+static int pages(uintptr_t va, size_t n) { return n <= 0x4000u && va + n <= 0x10C000u; }      /* every page a mapping of its own */
 int main(void)
 {
     /* A */
@@ -165,6 +193,20 @@ int main(void)
     one("width, height, pitch", "b9 80070000 41b8 38040000 41b9 80070000", 33, 1, RS_IMM, 1, 7);
     one("pitch on the stack, width, height", "c70424 80070000 b904000000 41b8 80070000 41b9 38040000", 33, 1, RS_IMM, 14, 20);
     one("at the end", "80070000 38040000", 4096 - 8, 0, RS_DATA, 0, 4);
+    one("mov edi, [rax+780]; mov esi, [rsi+438]", "8bb8 80070000 8bbe 38040000", 33, 1, 0, 0, 0);
+    one("mov [rcx+780], r15d; mov [rcx+438], r15d", "4489b9 80070000 4489b9 38040000", 33, 1, 0, 0, 0);
+    one("mov r12d, [rax+780] after mov edi, eax (89 C7)", "89c7 448ba0 80070000 89c7 448ba6 38040000", 33, 1, 0, 0, 0);
+    one("cmp dword [rax+780], 5; cmp byte [rbx+438], 0", "83b8 80070000 05 80bb 38040000 00", 33, 1, 0, 0, 0);
+    one("lea rdi, [rbx+780]; lea r15, [rbx+438]", "488dbb 80070000 4c8dbb 38040000", 33, 1, 0, 0, 0);
+    one("movss xmm7, [rax+780]; movss xmm7, [rax+438]", "f30f10b8 80070000 f30f10b8 38040000", 33, 1, 0, 0, 0);
+    one("vmovss xmm7, [rax+780]; vmovss xmm7, [rax+438]", "c5fa10b8 80070000 c5fa10b8 38040000", 33, 1, 0, 0, 0);
+    one("a field and a true constant", "8bb8 80070000 be 38040000", 33, 1, 0, 0, 0);
+    one("after mov rax, [rbx] and mov rax, [rcx]", "488b03 be 80070000 488b01 ba 38040000", 33, 1, RS_IMM, 4, 12);
+    one("a field after mov rax, [rbx]", "488b03 8bb8 80070000 488b01 8bb8 38040000", 33, 1, 0, 0, 0);
+    one("cmp byte [rax+780], 0 after or [rcx], ecx", "0909 80b8 80070000 00 0909 80b8 38040000 00", 33, 1, 0, 0, 0);
+    one("after xor eax, eax", "31c0 bf 80070000 31c9 be 38040000", 33, 1, RS_IMM, 3, 10);
+    one("after mov edi, eax", "89c7 be 80070000 89d1 ba 38040000", 33, 1, RS_IMM, 3, 10);
+    one("after a call backwards", "e8112233ff bf 80070000 e8112233ff c7442410 38040000", 33, 1, RS_IMM, 6, 19);
     /* B */
     srand(7);
     uint32_t total = 0;
@@ -196,10 +238,10 @@ int main(void)
     memcpy(w + 0x8000, "\x80\x07\0\0\x38\x04\0\0", 8);
     memcpy(w + 0x90000, "\x80\x07\0\0\x38\x04\0\0", 8);     /* behind 0x84000 zero bytes: still .data */
     memcpy(w + 0x300000, "\x80\x07\0\0\x38\x04\0\0", 8);    /* behind the stop */
-    size_t done = rs_segment(&L, w, big, 0, 1, 2);
+    size_t done = rs_segment(&L, w, big, 3, 2);
     CHECK(L.n == 2u && done < 0x90000 + 0x4000 + RS_ZERO_STOP, ".bss: %%u candidates, stopped at 0x%%zx", L.n, done);
     memset(&L, 0, sizeof(L));
-    done = rs_segment(&L, w, big, 0, 0, 1);
+    done = rs_segment(&L, w, big, 1, 1);
     CHECK(L.n == 3u && done == big, "read-only segment: %%u candidates, read 0x%%zx", L.n, done);
     /* D */
     for (uint32_t k = 0; k < RS_MAX; k++) {
@@ -214,25 +256,39 @@ int main(void)
     /* F */
     unreal();
     /* G: one pair in each kind of segment; the page rights are real, a write to a closed page ends this program */
-    static const struct { const char *name; int text, writable, seg; unsigned long page; } sg[4] = {
-        { "code", 1, 0, 0, 0x20 }, { "data", 0, 1, 1, 0x04 }, { "relocated data", 0, 0, 2, 0x02 }, { "data as segment 0", 0, 1, 0, 0x04 } };
+    static const struct { const char *name; int prot, writable, seg; unsigned long page; } sg[4] = {
+        { "code", 5, 0, 0, 0x20 }, { "data", 3, 1, 1, 0x04 }, { "relocated data", 1, 0, 2, 0x02 }, { "data as segment 0", 3, 1, 0, 0x04 } };
     for (int i = 0; i < 4; i++) {
         unsigned long old;
         uint8_t *m = VirtualAlloc(0, 0x4000, 0x3000, 0x04);
         memcpy(m + 0x100, "\x80\x07\0\0\x38\x04\0\0", 8);
         VirtualProtect(m, 0x4000, sg[i].page, &old);
         memset(&L, 0, sizeof(L)); opened = 0;
-        rs_segment(&L, m, 0x4000, sg[i].text, sg[i].writable, sg[i].seg);
+        rs_segment(&L, m, 0x4000, sg[i].prot, sg[i].seg);
         CHECK(L.n == 1u, "%%s: %%u candidates", sg[i].name, L.n);
         if (L.n != 1u) continue;
         if (!sg[i].writable) {
             refuse = 1; CHECK(!rs_write(&L.c[0], 1280, 720) && rs_u32(m + 0x100) == 1920u, "%%s: written without the right", sg[i].name); refuse = 0;
         }
-        opened = 0;
+        opened = 0; rights = sg[i].prot;
         CHECK(rs_write(&L.c[0], 1280, 720) && rs_u32(m + 0x100) == 1280u && rs_u32(m + 0x104) == 720u, "%%s: not written", sg[i].name);
         CHECK(opened == !sg[i].writable, "%%s: page opened %%d times", sg[i].name, opened);
+        CHECK(rights == sg[i].prot, "%%s: left with the rights %%d", sg[i].name, rights);
         CHECK(!rs_write(&L.c[0], 1600, 900) && rs_u32(m + 0x100) == 1280u, "%%s: written over other bytes", sg[i].name);
     }
+    /* H; then F's segment behind a closed page: 00 2E are its first bytes */
+    CHECK(rs_readable(0x100000, 0x9000, whole) == 0x9000u && asked == 1, "one mapping: %%d questions", asked);
+    CHECK(rs_readable(0x100000, 0x9000, pages) == 0x9000u, "several mappings");
+    CHECK(rs_readable(0x100000, 0x10000, pages) == 0xC000u, "a closed page: 0x%%zx", rs_readable(0x100000, 0x10000, pages));
+    CHECK(rs_readable(0x10C000, 0x4000, pages) == 0u, "a closed segment");
+    uint8_t *two = VirtualAlloc(0, 0x2000, 0x2000, 0x04), *seg = two + 0x1000;
+    VirtualAlloc(seg, 0x1000, 0x1000, 0x04);
+    memcpy(seg, "\0.", 2);
+    memset(&U, 0, sizeof(U)); rs_ue_name(&U, seg, seg + 0x1000);
+    CHECK(!U.names, "half a name at the start of a segment");
+    for (size_t i = 0; i < 19; i++) { seg[2 * i] = (uint8_t)"r.ScreenPercentage"[i]; seg[2 * i + 1] = 0; }
+    memset(&U, 0, sizeof(U)); rs_ue_name(&U, seg, seg + 0x1000);
+    CHECK(U.names == 1u && U.name[0] == (uintptr_t)seg, "the name as the first thing of a segment");
     /* E */
     RsCmd c;
     rs_parse("scan\n", &c); CHECK(c.mode == 1, "scan");
