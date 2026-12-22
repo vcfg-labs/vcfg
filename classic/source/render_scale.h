@@ -18,7 +18,8 @@
 enum { RS_DATA = 1,   // two neighbouring int32, 4-byte aligned, outside an instruction
        RS_MOVABS,     // the same 8 bytes as the immediate of mov r64, imm64
        RS_IMM,        // two immediates of mov instructions
-       RS_QUAD };     // two neighbouring int64
+       RS_QUAD,       // two neighbouring int64
+       RS_READER };   // not a size: the code that reads Unreal 4's render scale (ue_scale.h), alone in its list
 typedef struct {
     uintptr_t w, h;     // addresses of the two values
     uint8_t kind, seg;
@@ -29,8 +30,8 @@ typedef struct { RsCand c[RS_MAX]; uint32_t n, dropped; } RsList;
 
 static const char *rs_kind_name(int k)
 {
-    static const char *n[5] = { "?", "data", "movabs", "imm", "quad" };
-    return n[k >= 1 && k <= 4 ? k : 0];
+    static const char *n[6] = { "?", "data", "movabs", "imm", "quad", "reader" };
+    return n[k >= 1 && k <= 5 ? k : 0];
 }
 static uint32_t rs_u32(const uint8_t *p) { uint32_t v; memcpy(&v, p, 4); return v; }
 
@@ -366,10 +367,12 @@ static RsCmd g_rs_cmd;
 static RsUe g_rs_ue;
 static int g_rs_ue_done;               // the image was searched for the variable
 static volatile float *g_rs_ue_val;    // the variable, once the game has made it
+static int g_rs_ue_read;               // this start goes by the code that reads the variable (rm_reader): nothing is held
 static int g_rs_file;                  // LOG_DIR/render_scale was there at the start: it wins over the config key render_mode
 static int g_rs_fd = -1;
 static const uint8_t k_rm_pct[4] = { 0, 83, 75, 67 };   // r.ScreenPercentage for the config key render_mode (render_mode.h)
 static void rm_choose(uintptr_t base);
+static int rm_reader(const OrbisKernelModuleInfo *mi);
 static void rm_not_written(void);
 static void rm_io(void);
 static void rs_log(const char *fmt, ...) __attribute__((format(printf, 1, 2)));
@@ -435,6 +438,7 @@ static void rs_io_tick(uint64_t now)
     if (now < next) return;
     next = now + 1000000ull;
     rm_io();
+    if (g_rs_ue_read) return;
     if (g_rs_file ? g_rs_cmd.mode != 4 : g_rs_cmd.mode != 0 || g_is_neo > 0) return;   // no Unreal 4 start
     RsCmd c;
     uint32_t pct = g_rs_file ? (rs_flag(&c) && c.mode == 4 ? c.pct : 0u) : k_rm_pct[g_cfg.render_mode & 3];
@@ -470,10 +474,11 @@ static void rs_boot(void)
     uintptr_t base = (uintptr_t)mi.segmentInfo[0].address;
     if (g_rs_cmd.mode == 1 || g_rs_cmd.mode >= 4) rs_ue_boot(&mi);
     if (g_rs_cmd.mode == 5) return;   // us_boot goes on from here (ue_scale.h)
-    if (!g_rs_file && g_rs_ue.n) {   // Unreal 4: nothing in the image is changed, rs_io_tick holds the percentage
+    if (!g_rs_file && g_rs_ue.n) {   // Unreal 4: the code that reads the percentage; none found: rs_io_tick holds the variable
         g_rs_cmd.mode = 0;
+        g_rs_ue_read = rm_reader(&mi);
         if (g_rs_fd >= 0) { sceKernelClose(g_rs_fd); g_rs_fd = -1; }
-        STAGE("RENDER MODE: Unreal 4, r.ScreenPercentage %u from the running game", k_rm_pct[g_cfg.render_mode & 3]);
+        if (!g_rs_ue_read) STAGE("RENDER MODE: Unreal 4, r.ScreenPercentage %u from the running game", k_rm_pct[g_cfg.render_mode & 3]);
         return;
     }
     for (uint32_t s = 0; g_rs_cmd.mode < 4 && s < mi.segmentCount && s < 4u; s++) {

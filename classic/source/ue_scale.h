@@ -1,5 +1,6 @@
 // UE SCALE (feat120 CAP, experiment): Unreal Engine 4, the place where the game's code READS r.ScreenPercentage.
-// Switch: the command "ue [p]" of the flag file LOG_DIR/render_scale (render_scale.h), read once in plugin_load.
+// The menu's "Render scale" uses it at 83 / 75 / 67 (rm_reader in render_mode.h). For tests: the command "ue [p]" of the flag
+// file LOG_DIR/render_scale (render_scale.h), read once in plugin_load.
 //   ue        look only: what was found goes into LOG_DIR/rscale-<TITLE>.txt, nothing is written
 //   ue 67     from the first frame on that code reads 67 (25..100), whatever the game's settings put into the variable later
 // "pct" of render_scale.h holds the variable itself; this one needs neither its object nor the io thread.
@@ -120,26 +121,29 @@ static int us_put(uintptr_t at, const void *b, size_t n, int prot)
     if (!(prot & 2)) sceKernelMprotect((void *)at, n, prot);   // code does not stay writable
     return !memcmp((const void *)at, b, n);
 }
-// The number of readers changed; the constant is there before the first one. 67 and 83 mean two thirds and five sixths, a hair
+// All readers or none: their number, 0 = every one is as it was. The constant is there before the first one. 67 and 83 mean two thirds and five sixths, a hair
 // below: a size rounded up must not become 1281 or 1601.
 static uint32_t us_write(const UsRead *r, uint32_t pct, int prot)
 {
     const float p = pct == 67u ? 66.666664f : pct == 83u ? 83.33333f : (float)pct, two[2] = { p, p };
-    uint32_t ok = 0;
+    uint8_t was[US_MAX][7], b[7];
     if (!r->n || !r->room || r->dropped || !us_put(r->room, two, 8, prot)) return 0;
     for (uint32_t i = 0; i < r->n; i++) {
-        uint8_t b[7];
         const int32_t d = (int32_t)((intptr_t)r->room - (intptr_t)(r->at[i] + 7u));
-        memcpy(b, (const void *)r->at[i], 3);
+        memcpy(was[i], (const void *)r->at[i], 7);
+        memcpy(b, was[i], 3);
         b[1] = 0x8Du;   // mov reg, [rip + d32] -> lea reg, [rip + d32]
         memcpy(b + 3, &d, 4);
-        ok += (uint32_t)us_put(r->at[i], b, 7, prot);
+        if (us_put(r->at[i], b, 7, prot)) continue;
+        while (i-- > 0) us_put(r->at[i], was[i], 7, prot);
+        return 0;
     }
-    return ok;
+    return r->n;
 }
 /* end ue scale core */
 
 static const uint8_t *g_us_base;
+static UsRead g_us;
 static void us_bytes(uintptr_t at, uintptr_t end)   // up to 32 bytes of code as text: a reader of another shape can be read from a log
 {
     static char t[72];
@@ -147,32 +151,35 @@ static void us_bytes(uintptr_t at, uintptr_t end)   // up to 32 bytes of code as
     for (uint32_t i = 0; i < 32u && at + i < end; i++) n += snprintf(t + n, sizeof(t) - (size_t)n, "%02x", ((const uint8_t *)at)[i]);
     rs_log("    0x%08llx %s\n", (unsigned long long)(at - (uintptr_t)g_us_base + 0x400000u), t);
 }
-// plugin_load, right after rs_boot: with the command "ue" the name and its uses are known, the log file is still open.
-static void us_boot(void)
+// The readers of this image; the name and its uses are known (rs_ue_boot), the log file is open.
+static void us_scan(const OrbisKernelModuleInfo *mi)
 {
-    static UsRead r;
-    static OrbisKernelModuleInfo mi;
-    if (g_rs_cmd.mode != 5 || !g_rs_ue_done || !rs_image(&mi)) return;
-    const uint32_t pct = g_rs_cmd.pct;
     const uint64_t t0 = sceKernelGetProcessTime();
-    const uint8_t *text = (const uint8_t *)mi.segmentInfo[0].address, *hi = text + rs_readable((uintptr_t)text, mi.segmentInfo[0].size, vcfg_va_readable);
+    const uint8_t *text = (const uint8_t *)mi->segmentInfo[0].address, *hi = text + rs_readable((uintptr_t)text, mi->segmentInfo[0].size, vcfg_va_readable);
     uintptr_t wlo = 0, whi = 0;
-    uint32_t done = 0;
     g_us_base = text;
-    for (uint32_t s = 1; s < mi.segmentCount && s < 4u; s++)
-        if (mi.segmentInfo[s].prot & 2) { wlo = (uintptr_t)mi.segmentInfo[s].address; whi = wlo + mi.segmentInfo[s].size; }
-    us_find(&r, &g_rs_ue, text, hi, wlo, whi, vcfg_va_readable);
-    if (pct) done = us_write(&r, pct, mi.segmentInfo[0].prot);
+    for (uint32_t s = 1; s < mi->segmentCount && s < 4u; s++)
+        if (mi->segmentInfo[s].prot & 2) { wlo = (uintptr_t)mi->segmentInfo[s].address; whi = wlo + mi->segmentInfo[s].size; }
+    memset(&g_us, 0, sizeof(g_us));
+    us_find(&g_us, &g_rs_ue, text, hi, wlo, whi, vcfg_va_readable);
     for (uint32_t i = 0; i < g_rs_ue.uses && i < RS_UE_USES; i++) {
-        rs_log("use %u, kept at 0x%08llx\n", i, (unsigned long long)(r.keep[i] ? r.keep[i] - (uintptr_t)text + 0x400000u : 0u));
+        rs_log("use %u, kept at 0x%08llx\n", i, (unsigned long long)(g_us.keep[i] ? g_us.keep[i] - (uintptr_t)text + 0x400000u : 0u));
         for (uint32_t k = 0; k < 6u; k++) us_bytes(g_rs_ue.use[i] + 32u * k, (uintptr_t)hi);
     }
-    for (uint32_t i = 0; i < r.n; i++) {
-        rs_log("reader %u, the float load at +%u\n", i, (unsigned)(r.load[i] - r.at[i]));
-        us_bytes(r.at[i], (uintptr_t)hi); us_bytes(r.load[i], (uintptr_t)hi);
+    for (uint32_t i = 0; i < g_us.n; i++) {
+        rs_log("reader %u, the float load at +%u\n", i, (unsigned)(g_us.load[i] - g_us.at[i]));
+        us_bytes(g_us.at[i], (uintptr_t)hi); us_bytes(g_us.load[i], (uintptr_t)hi);
     }
-    rs_log("room 0x%08llx, %u readers, %u dropped, %u written, %u us\n", (unsigned long long)(r.room ? r.room - (uintptr_t)text + 0x400000u : 0u), r.n, r.dropped, done,
+    rs_log("room 0x%08llx, %u readers, %u dropped, %u us\n", (unsigned long long)(g_us.room ? g_us.room - (uintptr_t)text + 0x400000u : 0u), g_us.n, g_us.dropped,
            (unsigned)(sceKernelGetProcessTime() - t0));
+}
+// plugin_load, right after rs_boot: the command "ue".
+static void us_boot(void)
+{
+    static OrbisKernelModuleInfo mi;
+    if (g_rs_cmd.mode != 5 || !g_rs_ue_done || !rs_image(&mi)) return;
+    us_scan(&mi);
     if (g_rs_fd >= 0) { sceKernelClose(g_rs_fd); g_rs_fd = -1; }
-    STAGE("UE SCALE: %u uses of r.ScreenPercentage, %u readers (%u dropped), %u now read %u", g_rs_ue.uses, r.n, r.dropped, done, pct);
+    const uint32_t done = g_rs_cmd.pct ? us_write(&g_us, g_rs_cmd.pct, mi.segmentInfo[0].prot) : 0u;
+    STAGE("UE SCALE: %u uses of r.ScreenPercentage, %u readers (%u dropped), %u now read %u", g_rs_ue.uses, g_us.n, g_us.dropped, done, g_rs_cmd.pct);
 }

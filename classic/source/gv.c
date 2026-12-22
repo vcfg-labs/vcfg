@@ -2734,17 +2734,29 @@ static void write_scan_file(const pm4_frame_t *f, uint32_t n)
 
 // The main target: of those with the shape of the screen (a shadow map is square) the one with the most draws.
 static uint32_t g_main_w, g_main_h, g_main_draws;   // io thread only
+static uint32_t g_main_sizes[16], g_main_nsizes;    // width << 16 | height of every target of that shape in the same frame
 static void main_target_note(const pm4_frame_t *f)
 {
-    uint32_t most = 0;
+    uint32_t most = 0, n = 0;
     for (uint32_t i = 0; i < f->nrt; i++) {
         const pm4_rt_t *r = &f->rt[i];
-        if ((r->flags & PM4RT_TSONLY) || r->draws <= most || r->w * 9u < r->h * 15u || r->w * 9u > r->h * 17u) continue;
+        if ((r->flags & PM4RT_TSONLY) || !r->draws || r->w * 9u < r->h * 15u || r->w * 9u > r->h * 17u) continue;
+        const uint32_t size = r->w << 16 | r->h;
+        uint32_t j = 0;
+        while (j < n && g_main_sizes[j] != size) j++;
+        if (j == n && n < 16u) { g_main_sizes[n++] = size; g_main_nsizes = n; }
+        if (r->draws <= most) continue;
         most = r->draws;
         g_main_w = r->w; g_main_h = r->h; g_main_draws = f->draws;
     }
 }
 uint32_t gv_main_target(uint32_t *w, uint32_t *h) { *w = g_main_w; *h = g_main_h; return g_main_draws; }
+int gv_has_target(uint32_t w, uint32_t h)
+{
+    for (uint32_t i = 0; i < g_main_nsizes; i++)
+        if ((g_main_sizes[i] >> 16) + 16u - w <= 32u && (g_main_sizes[i] & 0xFFFFu) + 16u - h <= 32u) return 1;
+    return 0;
+}
 
 static void process_scan(void)
 {

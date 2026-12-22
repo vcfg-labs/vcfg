@@ -16,7 +16,11 @@ E. the record: every cut and thousands of damaged copies are read without harm; 
    changed executable starts over and the old one still finds its line; a line written by hand is used; a record that
    cannot be written means an unchanged game.
 F. the flag files win over the menu.
-G. Unreal 4: nothing in the image is changed, the percentage follows the menu, off gives the game's own value back.
+G. Unreal 4, the order of the three ways: the code that reads the percentage when there is some (ue_scale.h), else the held
+   variable (nothing in the image is changed, the percentage follows the menu, off gives the game's own value back), and the
+   1920x1080 places only in a game of another engine. The first one has a record: the mark before the change, a dead start
+   costs that size only, a scene that stays at 1080p costs all, a page that does not open costs nothing; a menu whose
+   1920x1080 target has the most draws does not count against it; the variable is not held on top of it.
 H. sizes, the texts of the row, where it is in the menu.
 Then the same program with a broken copy of the header has to fail (the mark, the ranking, the limit, the blame).
 """
@@ -42,6 +46,8 @@ def fn(s: str, head: str) -> str:
 
 
 MAIN, UPS, RSCALE, RMODE = read("main.c"), read("upscale.h"), read("render_scale.h"), read("render_mode.h")
+USCALE, GVC = read("ue_scale.h"), read("gv.c")
+target = GVC[GVC.index("static uint32_t g_main_w, g_main_h"):GVC.index("static void process_scan(void)")]
 RSCALE = RSCALE[:RSCALE.index("static const VoAttr *rs_scanout_note(")]   # only a tag start uses it
 heal = MAIN[MAIN.index("/* beta heal core */"):MAIN.index("/* end beta heal core */")]
 gate = MAIN[MAIN.index("/* mem gate core */"):MAIN.index("/* end mem gate core */")]
@@ -137,11 +143,25 @@ static struct { int state; uint32_t own_w, own_h; } g_ups;
 static char g_app[8] = "01.00";
 static const char *gv_appver(void) { return g_app; }
 static uint32_t g_tw, g_th, g_td;
-static uint32_t gv_main_target(uint32_t *w, uint32_t *h) { *w = g_tw; *h = g_th; return g_td; }
+static uint32_t g_scene_w, g_scene_h;   /* another target of the same frame */
+#define PM4RT_TSONLY 0x1000u
+typedef struct { uint32_t w, h, draws, flags; } pm4_rt_t;
+typedef struct { pm4_rt_t rt[64]; uint32_t nrt, draws; } pm4_frame_t;
+@TARGET@
+static void scan_frame(void)            /* a shadow map, the target with the most draws, the other one, one only bound as a texture */
+{
+    static pm4_frame_t f;
+    if (!g_tw) return;
+    f.nrt = 4; f.draws = g_td;
+    f.rt[0] = (pm4_rt_t){ 2048, 2048, 900, 0 }; f.rt[1] = (pm4_rt_t){ g_tw, g_th, 30, 0 };
+    f.rt[2] = (pm4_rt_t){ g_scene_w, g_scene_h, g_scene_w ? 10 : 0, 0 }; f.rt[3] = (pm4_rt_t){ 1280, 720, 40, PM4RT_TSONLY };
+    main_target_note(&f);
+}
 static void classic_memo_path(char *p, size_t cap) { snprintf(p, cap, LOG_DIR "/classic-%s.auto", g_title_id); }
 static int classic_memo_read(char *out, size_t cap) { char p[96]; classic_memo_path(p, sizeof(p)); if (!fs_find(p)) return 0; snprintf(out, cap, "%s", fs_get(p)); return 1; }
 """
 
+PRE = PRE.replace("@TARGET@", target)
 T = r"""
 static int bad;
 #define CHECK(c, ...) do { if (!(c)) { bad++; printf("FAIL line %d: ", __LINE__); printf(__VA_ARGS__); printf("\n"); } } while (0)
@@ -169,20 +189,22 @@ static uint32_t size_at(int k, int h) { uint32_t v; memcpy(&v, g_img + k_at[k][h
 static int changed(int k) { return memcmp(g_img + k_at[k][0], g_clean + k_at[k][0], 4) != 0; }
 static int hit(int mask) { for (int k = 0; k < 6; k++) if ((mask >> k & 1) && changed(k)) return 1; return 0; }
 static int touched(void) { return memcmp(g_img, g_clean, sizeof(g_img)) != 0; }
+static int touched_code(void) { return memcmp(g_img, g_clean, TEXT_LEN) != 0; }
 static void start(int mode)                           /* plugin_load */
 {
     memcpy(g_img, g_clean, sizeof(g_img));
     memset(&g_rs, 0, sizeof(g_rs)); memset(&g_rs_cmd, 0, sizeof(g_rs_cmd)); memset(&g_rs_ue, 0, sizeof(g_rs_ue));
-    g_rs_ue_done = 0; g_rs_ue_val = 0; g_rs_file = 0; g_rs_fd = -1;
+    g_rs_ue_done = 0; g_rs_ue_val = 0; g_rs_ue_read = 0; g_scene_w = g_scene_h = 0; g_rs_file = 0; g_rs_fd = -1;
     memset(&g_rm, 0, sizeof(g_rm)); g_rm.k = g_rm.result = g_rm.last = -1;
     memset(&g_ups, 0, sizeof(g_ups)); memset(&g_bx, 0, sizeof(g_bx));
-    g_rm_trying = g_ups_auto = 0; g_flips = g_vo_submit_flips = 0; g_tw = g_th = g_td = 0;
+    g_rm_trying = g_ups_auto = 0; g_flips = g_vo_submit_flips = 0; g_tw = g_th = g_td = 0; g_main_w = g_main_h = g_main_draws = g_main_nsizes = 0;
     g_writes = g_mprotect = g_modlists = 0; g_order[0] = 0;
     g_cfg.render_mode = mode;
     rm_last_start();
     rs_boot();
+    us_boot();
 }
-static void sec(int fps) { g_now += 1000000; g_flips += (uint32_t)fps; rs_io_tick(g_now); }
+static void sec(int fps) { g_now += 1000000; g_flips += (uint32_t)fps; scan_frame(); rs_io_tick(g_now); }
 static uint32_t g_round = 1;                          /* the game rounds its rows up to this */
 static int play(int s)                                /* s seconds of the game; 0 = it died */
 {
@@ -276,6 +298,8 @@ static void b_search(void)
     /* the page does not open: nothing written, the next start tries the next one */
     clean(); image(0, 0); game(MOVABS, 0, 0, 0); g_refuse = 1; start(3);
     CHECK(!touched() && !g_ups_auto && !g_rm_trying && row(3) == OPT_RM_NEXT && now().open == -1, "a closed page: %s", fs_get(REC));
+    g_main_nsizes = 1; g_main_sizes[0] = 1280u << 16 | 720u;
+    CHECK(gv_has_target(1280, 720) && gv_has_target(1296, 736) && gv_has_target(1264, 704) && !gv_has_target(1297, 720) && !gv_has_target(1263, 720) && !gv_has_target(1280, 737) && !gv_has_target(1920, 1080), "16 pixels");
     /* no RegisterBuffers call was seen: that is no measurement */
     clean(); image(1, 0); game(VAR, 0, 0, 0); start(3); for (int i = 0; i < 60; i++) sec(30);
     CHECK(now().pick == -1 && !now().ntried && row(3) == OPT_RM_TRY, "no scan-out seen: %s", fs_get(REC));
@@ -399,6 +423,83 @@ static void g_unreal(void)
     g_cfg.render_mode = 3; sec(30); sec(30); CHECK(v[0] == 67.0f && row(3) == OPT_RM_LIVE && !g_mprotect, "switched on in the running game");
     fs_put(LOG_DIR "/render_scale", "pct 50"); start(3); v = unreal(); sec(30); CHECK(v[0] == 50.0f && row(3) == OPT_RM_FILE, "the flag file wins: %.1f", v[0]);
 }
+/* a game whose code reads the percentage: the look-up by name, the reader, dead bytes in front of the next function */
+enum { SITE = 0x2030, ROOM = 0x21F8 };
+static void reader_image(void)
+{
+    clean(); image(1, 0); game(VAR, 0, 0, 0);
+    name16(0x3000, "r.ScreenPercentage"); rip(0x1000, "488d3d", DATA + 0x200); rip(0x1007, "488d35", 0x3000);
+    rip(0x2000, "488d35", 0x3000); put(0x2007, "ff9088000000" "4889c1"); rip(0x2010, "48890d", DATA + 0x300);
+    rip(SITE, "488b05", DATA + 0x300); put(SITE + 7, "c5f057c9" "c5fa1000"); put(0x2200, "554889e5");
+}
+static float reads(void)                              /* what the game's code reads; 0 = its own variable */
+{
+    float v[2];
+    if (g_img[SITE + 1] == 0x8B) return 0.0f;
+    memcpy(v, g_img + ROOM, 8);
+    CHECK(g_img[SITE + 1] == 0x8D && rs_rip(g_img + SITE) == (uintptr_t)(g_img + ROOM) && v[0] == v[1], "the reader's bytes");
+    return v[0];
+}
+static int places(void) { return hit(63); }           /* was one of the 1920x1080 places changed? */
+static int uplay(int s, int deadly, int scene)        /* deadly = a mask of modes; scene: 0 follows the code, 1 stays at 1080p */
+{
+    const float p = reads(), q = p ? p : 100.0f;
+    for (int i = 0; i < s; i++) {
+        if (i == 1) { g_ups.own_w = 1920; g_ups.own_h = 1080; }
+        if (i == 5) { g_tw = 1920; g_th = 1080; g_td = 40; }
+        if (i == 6 && p && (deadly >> g_cfg.render_mode & 1)) { fs_put(CRASH, "report"); return 0; }
+        if (i == 45) { g_td = 900; g_scene_w = scene ? 1920u : (uint32_t)(19.2f * q + 0.5f); g_scene_h = scene ? 1080u : (uint32_t)(10.8f * q + 0.5f); }
+        sec(30);
+    }
+    return 1;
+}
+static void g_reader(void)
+{
+    static const float pct[4] = { 0, 83.33333f, 75.0f, 66.666664f };
+    static const char *size[4] = { "", "1600x900", "1440x810", "1280x720" };
+    float *v;
+    reader_image(); start(0); CHECK(!touched() && !g_modlists, "off: not even searched");
+    for (int m = 3; m >= 1; m--) {
+        start(m);
+        CHECK(reads() == pct[m] && !places() && strstr(g_order, "MI") && !strstr(g_order, "IM"), "mode %d: the code reads %.3f, order %s", m, reads(), g_order);
+        CHECK(!g_ups_auto && g_rm_trying && row_ok(m, "trying, keep playing"), "mode %d: on trial, the scan-out stays, no upscaler", m);
+        v = unreal(); uplay(60, 0, 0);
+        CHECK(v[0] == 90.0f && v[1] == 90.0f, "mode %d: the variable is not held on top of it: %.1f", m, v[0]);
+        CHECK(now().pick == 0 && (now().ok & (1 << m | 1)) == (1 << m | 1) && !g_rm_trying && row_ok(m, size[m]), "mode %d: %s", m, fs_get(REC));
+    }
+    start(3); CHECK(reads() == pct[3] && !g_rm_trying && row_ok(3, "1280x720") && g_rm.n == 1, "proven: %s", fs_get(REC));
+    CHECK(row_ok(1, "save and restart the game") && row_ok(0, "save and restart the game"), "another size, or off: at the next start");
+    start(0); CHECK(!touched() && row(0) == OPT_RM_OPEN, "off");
+
+    /* it dies at 1280x720: that size is out, for the variable too; the larger ones are tried */
+    reader_image(); start(3); CHECK(!uplay(60, 1 << 3, 0), "dies");
+    start(3); CHECK(!touched() && !g_rm_trying && row_ok(3, "not at this size"), "after a dead start: %s", fs_get(REC));
+    v = unreal(); uplay(60, 0, 0); CHECK(v[0] == 90.0f, "and the variable is not held at the deadly size: %.1f", v[0]);
+    start(2); CHECK(reads() == pct[2] && uplay(60, 1 << 3, 0) && row_ok(2, "1440x810"), "the next larger one: %s", fs_get(REC));
+    start(3); CHECK(!touched(), "still out");
+    reader_image(); for (int m = 1; m <= 3; m++) { start(m); uplay(60, 14, 0); }
+    start(1); CHECK(!touched() && row_ok(1, "not possible in this game") && !places(), "dead at every size: %s", fs_get(REC));
+    /* proven, then two crashes in a row */
+    reader_image(); start(3); uplay(60, 0, 0); start(3); uplay(60, 1 << 3, 0); start(3); CHECK(reads() != 0.0f, "one crash is forgiven"); uplay(60, 1 << 3, 0);
+    start(3); CHECK(!touched(), "two in a row are not");
+
+    /* the scene stays at 1080p */
+    reader_image(); start(3); uplay(60, 0, 1);
+    CHECK(now().pick == -1 && row_ok(3, "not possible in this game"), "no effect: %s", fs_get(REC));
+    start(3); CHECK(!touched(), "not again");
+    /* the page does not open: the variable is held as before, and nothing is held against the size */
+    reader_image(); g_refuse = 1; start(3); v = unreal(); sec(30);
+    CHECK(!touched_code() && v[0] == 67.0f && row(3) == OPT_RM_LIVE && !g_rm_trying && now().open == -1 && !now().ntried, "a closed page: %.1f %s", v[0], fs_get(REC));
+    g_refuse = 0; start(3); CHECK(reads() == pct[3], "the next start tries again");
+    /* no dead bytes: the variable, never a 1920x1080 place */
+    reader_image(); put(0x2200, "90909090"); start(3); v = unreal(); sec(30);
+    CHECK(!touched_code() && !fs_find(REC) && v[0] == 67.0f && row(3) == OPT_RM_LIVE, "no room: %.1f", v[0]);
+    reader_image(); g_readonly = 1; start(3); CHECK(!touched() && !g_rm_trying, "a record that cannot be written");
+    /* the flag file wins */
+    reader_image(); fs_put(LOG_DIR "/render_scale", "pct 50"); start(3); v = unreal(); sec(30); CHECK(!touched_code() && v[0] == 50.0f && !fs_find(REC), "pct");
+    fs_put(LOG_DIR "/render_scale", "ue"); start(3); CHECK(!touched() && !fs_find(REC) && row(3) == OPT_RM_FILE, "ue: look only");
+    fs_put(LOG_DIR "/render_scale", "ue 75"); start(3); v = unreal(); sec(30); CHECK(reads() == 75.0f && v[0] == 90.0f && !fs_find(REC) && !g_ups_auto, "ue 75");
+}
 static void h_menu(void)
 {
     static const char *name[4] = { "Off", "Quality", "Balanced", "Performance" };
@@ -424,7 +525,7 @@ static void h_menu(void)
 int main(int argc, char **argv)
 {
     g_talk = argc > 1; (void)argv;
-    a_off(); b_search(); c_proven(); d_closed(); e_record(); f_flags(); g_unreal(); h_menu();
+    a_off(); b_search(); c_proven(); d_closed(); e_record(); f_flags(); g_unreal(); g_reader(); h_menu();
     printf("%d failures\n", bad);
     return bad != 0;
 }
@@ -433,7 +534,7 @@ int main(int argc, char **argv)
 
 def run(name: str, rmode: str) -> tuple[int, str]:
     c, bc = OUT / f"{name}.c", OUT / f"{name}.bc"
-    body = [PRE, heal, gate, "static BetaExpState g_bx;\n", real, marker, ups, '#include "opt_status.h"\n', RSCALE, rmode, T]
+    body = [PRE, heal, gate, "static BetaExpState g_bx;\n", real, marker, ups, '#include "opt_status.h"\n', RSCALE, USCALE, rmode, T]
     c.write_text("\n".join(body).replace("#pragma once\n", ""), encoding="utf-8", newline="\n")
     r = subprocess.run([str(LLVM / "clang.exe"), "--target=x86_64-pc-windows-msvc", "-O0", "-w", "-I", str(SRC), "-emit-llvm", "-c", str(c), "-o", str(bc)],
                        capture_output=True, text=True)
@@ -453,6 +554,10 @@ for name, a, b in (
     ("rank", "return c->prot & 2 ? 0 : 4;", "return 4;"),
     ("limit", "if (out >= RM_MAX_TRIES || dead >= RM_MAX_DEAD) return -1;", ""),
     ("blame", "if (died && !proven) rm_blame();", ""),
+    ("reader_last", "    rm_choose(base);\n    if (g_rm.k < 0 ||", "    return 0;\n    if (g_rm.k < 0 ||"),
+    ("reader_size", "(rm_is_reader(l) ? 0 : 1 << 3)", "1 << 3"),
+    ("reader_menu", "draws < 128u || gv_has_target(k_rm_w[g_rm.mode], k_rm_h[g_rm.mode])", "rm_effect(g_rm.mode, k_rm_w[g_rm.mode], k_rm_h[g_rm.mode], w, h, draws)"),
+    ("reader_upscaler", "    if (rm_is_reader(&g_rs)) {\n        STAGE", "    g_ups_auto = 1;\n    if (rm_is_reader(&g_rs)) {\n        STAGE"),
     ("verdict", "return draws < 128u || (t_w <= so_w + 16u && t_h <= so_h + 16u);", "return 1;"),
 ):
     assert RMODE.count(a) == 1, name
