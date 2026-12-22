@@ -111,6 +111,7 @@ volatile int g_gv_cal_winner = -1;
 volatile int g_gv_cal_locked = 0;
 static volatile int g_last_pace_pre = 1;
 static void pacefix_io(void);   // PACEFIX test switch (defined next to the pacers)
+static void ups_io(uint64_t now);   // UPSCALE switch and GPU time line (upscale.h)
 static volatile int g_pacefix;  // PACEFIX mode: 0 off, 1 post-submit vblank pacing, 2 + release one refresh earlier
 static volatile int g_menu_open = 0, g_menu_sel = 0, g_cfg_save_req = 0;
 static volatile uint64_t g_osd_toast_until = 0;
@@ -774,6 +775,8 @@ static int g_cv_fence0 __attribute__((unused));
 
 #define VCFG_EFF_MULT_NOW() (__atomic_load_n(&g_eff_mult, __ATOMIC_RELAXED))
 #define VCFG_SUB_MULT_NOW() (__atomic_load_n(&g_last_sub_mult, __ATOMIC_RELAXED))
+static inline int32_t ups_status_map(int32_t cur);   // upscale.h: our upscaled buffer -> the buffer it was made from
+#define VCFG_STATUS_MAP(cur) ups_status_map(cur)
 #include "two_buffer_test.h"
 #include "pace_policy.h"
 #include "slot_plan.h"
@@ -9271,6 +9274,10 @@ static void ses_collect(VcfgSession *s, uint64_t now_us)
     s->gf_rung = g_gf_rung >= 0 ? g_gf_rung : VS_NA;
 }
 
+#if VCFG_DEV_REMOTE
+static void upsrep_dump_io(uint64_t now);   // ups_report.h
+static void upm_io(uint64_t now);           // ups_meter.h
+#endif
 static void *io_thread(void *arg)
 {
     (void)arg;
@@ -9306,6 +9313,10 @@ static void *io_thread(void *arg)
         opt_status_tick(sceKernelGetProcessTime());
         vs_io_tick(sceKernelGetProcessTime(), ses_collect);   // session summary: at once, then every 30 s
         REM_IO_TICK(sceKernelGetProcessTime());   // dev builds only: LOG_DIR/remote.txt (rec / stop / play / quit)
+#if VCFG_DEV_REMOTE
+        upsrep_dump_io(sceKernelGetProcessTime());   // ups_report.h (dev): LOG_DIR/ups_dump writes the shown buffer once
+        upm_io(sceKernelGetProcessTime());           // ups_meter.h (dev): GPU time of the game's own frame
+#endif
         PH_CALL(ph_io_tick());   // physhm probe (stage A): once, off unless /data/bb_probe/physhm_probe lists the title
         SF_CALL(sf_io_tick());   // sysflex probe (beta21 1a): once per boot at g_flips >= 150, mem_on(MEM_SYSFLEX_PROBE)
         pool_io_tick(sceKernelGetProcessTime());   // [pool] memory state line (pool_log)
@@ -9352,6 +9363,7 @@ static void *io_thread(void *arg)
         if (g_canvas_mode) cv_gov_pin_io();   // test switch /data/bb_probe/govpin (the governor held on tier 0)
         pacefix_io();                         // test switch /data/bb_probe/pacefix (post-submit vblank pacing)
         slotplan_io();                        // switch /data/bb_probe/slotplan (the slot planner, multiplier Auto)
+        ups_io(sceKernelGetProcessTime());    // switch /data/bb_probe/upscale (upscale.h)
         if (g_canvas_mode) {   // GOVBUSY: the busy-skip rule switched FG off (the FG-off notice, once per session)
             static uint32_t s_busy_off_seen, s_depth_off_seen;
             static int s_busy_memo;
@@ -11990,9 +12002,23 @@ static uint32_t fgs_canvas_why_now(void)
                           cv_gov_tier == CV_GOV_OFF, cv_stop_why);
 }
 
+#include "upscale.h"   // UPSCALE: a scan-out below 1080p shown through our own 1080p buffers (flag LOG_DIR/upscale)
+#if VCFG_DEV_REMOTE
+#include "ups_meter.h"   // UPSMETER dev: GPU time of the game's own frame (flag LOG_DIR/ups_meter)
+#else
+#define UPM_SUBMIT() ((void)0)
+#endif
+
 static int32_t gnm_submit_and_flip_raw(int has_wl, uint32_t workload, uint32_t count, void *dcb[], uint32_t *dcbSz,
                                        void *ccb[], uint32_t *ccbSz, uint32_t handle, uint32_t index, uint32_t flipMode, int64_t flipArg)
 {
+    UpsList ups;
+    if (__atomic_load_n(&g_ups.want, __ATOMIC_RELAXED) &&
+        ups_take(&ups, (int32_t)handle, &count, dcb, dcbSz, ccb, ccbSz, &index)) {
+        dcb = ups.d; dcbSz = ups.s;
+        if (ccb) ccb = ups.c;
+        if (ccbSz) ccbSz = ups.cs;
+    }
     uint64_t t0 = sceKernelGetProcessTimeCounter();
     g_raw_enter_t = t0;
     int32_t r = gnm_sf_raw_call(has_wl, workload, count, dcb, dcbSz, ccb, ccbSz, handle, index, flipMode, flipArg);
@@ -12004,6 +12030,21 @@ static int32_t flip_inner_ex(int has_wl, uint32_t workload, uint32_t count, void
 {
     RS_HOOK_SCOPE(1);
     uint64_t t_hook_in = sceKernelGetProcessTime();
+#if VCFG_DEV_REMOTE
+    UpsList um0, um1;
+    if (g_upm.on && upm_head(&um0, &count, dcb, dcbSz, ccb, ccbSz, (int32_t)handle, (int)index)) {
+        dcb = um0.d; dcbSz = um0.s; if (ccb) ccb = um0.c; if (ccbSz) ccbSz = um0.cs;
+    }
+    if (g_upm.on && upm_end(&um1, &count, dcb, dcbSz, ccb, ccbSz)) {
+        dcb = um1.d; dcbSz = um1.s; if (ccb) ccb = um1.c; if (ccbSz) ccbSz = um1.cs;
+    }
+#endif
+    UpsList upf;
+    if (g_ups.fn && ups_front_take(&upf, (int32_t)handle, &count, dcb, dcbSz, ccb, ccbSz, index)) {   // UPSCALE, front order
+        dcb = upf.d; dcbSz = upf.s;
+        if (ccb) ccb = upf.c;
+        if (ccbSz) ccbSz = upf.cs;
+    }
     uint64_t dt_enter_us = g_last_submit_enter_t ? (t_hook_in - g_last_submit_enter_t) : 33366ull;
     if (index < 16u) __atomic_store_n(&g_sub_t[index], t_hook_in, __ATOMIC_RELEASE);
     uint64_t prev_flip_t = g_last;
@@ -12993,6 +13034,7 @@ int32_t sceGnmSubmitCommandBuffers_hook(uint32_t count, void *dcb[], uint32_t *d
     }
     if (g_vt_on && count >= 1 && count <= 16 && dcb && dcbSz)
         vt_rec(VT_SUBMIT, count, dcbSz[count - 1], ccbSz ? ccbSz[count - 1] : 0, (uint32_t)(uintptr_t)dcb[count - 1], (const uint32_t *)dcb[count - 1], dcbSz[count - 1]);
+    UPM_SUBMIT();   // dev builds: the first submit of a frame starts the GPU meter (ups_meter.h)
     int32_t rc;
     vcfg_in_submit_inc();
     if (gn)
@@ -13040,6 +13082,7 @@ int32_t sceGnmSubmitCommandBuffersForWorkload_hook(uint32_t workload, uint32_t c
     }
     if (g_vt_on && count >= 1 && count <= 16 && dcb && dcbSz)
         vt_rec(VT_SUBMIT, count, dcbSz[count - 1], ccbSz ? ccbSz[count - 1] : 0, (uint32_t)(uintptr_t)dcb[count - 1], (const uint32_t *)dcb[count - 1], dcbSz[count - 1]);
+    UPM_SUBMIT();   // dev builds: the first submit of a frame starts the GPU meter (ups_meter.h)
     int32_t rc;
     vcfg_in_submit_inc();
     if (gn)
@@ -13607,8 +13650,14 @@ static void pro_res_classic_now(uint32_t fmt)
 }
 #endif
 
+#if VCFG_DEV_REMOTE
+static void upsrep_note(const char *where);   // ups_report.h (dev): how often the game has asked for the display size
+#endif
 int32_t sceVideoOutRegisterBuffers_hook(int32_t handle, int32_t startIndex, void *const *addresses, int32_t bufferNum, const VoAttr *attr)
 {
+#if VCFG_DEV_REMOTE
+    upsrep_note("RegisterBuffers");
+#endif
     cusa10249_apply_deferred_tail_if_needed();
     flush_map_run();
     if (g_dbg_hooks) crash_handlers_install();
@@ -13621,6 +13670,7 @@ int32_t sceVideoOutRegisterBuffers_hook(int32_t handle, int32_t startIndex, void
               attr->pitchInPixel, fixed_attr.pitchInPixel, attr->width, attr->height);
         attr = &fixed_attr;
     }
+    ups_front_register(handle, startIndex, &addresses, bufferNum, &attr);   // UPSCALE, front order: 1080p buffers of ours instead
     if (attr)
         STAGE("  attr: fmt=0x%x tiling=%u aspect=%u %ux%u pitch=%u option=%u", attr->format, attr->tilingMode,
               attr->aspectRatio, attr->width, attr->height, attr->pitchInPixel, attr->option);
@@ -15280,6 +15330,7 @@ static void padhook_install(void)
            ok_r ? "" : ")", hs, hr, hse, hre);
 }
 #include "avtrace_voev.h"   // VOEV dev telemetry: needs padhook_prologue_bad / padhook_hex above
+#include "ups_report.h"     // UPSREP dev experiment: a smaller display reported to the game (same helpers)
 #endif
 
 typedef int32_t (*pad_state_fn)(int32_t, void *);
@@ -16284,6 +16335,7 @@ s32 attr_public __attribute__((force_align_arg_pointer)) plugin_load(s32 argc, c
 #if VCFG_DEV_REMOTE
     padhook_install();   // dev build with LOG_DIR/pad_hook only: next to the other hooks, before the game reads the pad
     voev_install();      // dev build with LOG_DIR/voev or LOG_DIR/voev_<CUSA> only: the game's video-out events (avtrace_voev.h)
+    upsrep_install();    // dev build with LOG_DIR/ups_report only: the display size the game is told (ups_report.h)
 #endif
     {
         int ff = file_flags();
@@ -16327,6 +16379,7 @@ s32 attr_public __attribute__((force_align_arg_pointer)) plugin_unload(s32 argc,
     if (g_padhook_s) { if (g_padimpl_s) memcpy((void *)(uintptr_t)scePadReadState, g_padsave_s, 16); else UNHOOK(scePadReadState); g_padhook_s = 0; }
     if (g_padhook_r) { if (g_padimpl_r) memcpy((void *)(uintptr_t)scePadRead, g_padsave_r, 16); else UNHOOK(scePadRead); g_padhook_r = 0; }
     voev_remove();
+    upsrep_remove();
 #endif
     canvas_close();
     if (g_vt_hooked) UNHOOK(sceGnmSubmitDone);
