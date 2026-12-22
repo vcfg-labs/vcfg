@@ -168,7 +168,8 @@ static struct {
     // GPU time of the pass, written on the flip thread, printed by the io thread
     uint64_t ts_sum; uint32_t ts_n, ts_max;
     uint64_t cal_ts, cal_cpu;
-    uint32_t shown, no_tail;
+    uint32_t shown, no_tail, missed;
+    uint32_t stale;                    // FRONT: bit i = the last flip of index i went out without our pass
     volatile uint32_t line_ready; float line_avg, line_max; uint32_t line_n;
 } g_ups = { .src = { -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1 }, .c100 = 80u, .bufs = 3u, .show = 1u };
 
@@ -326,12 +327,29 @@ static int ups_take(UpsList *L, int32_t handle, uint32_t *count, void **dcb, uin
     *index = out;
     return 1;
 }
+// FRONT: did our pass go out for this flip of index idx? If not, our buffer still holds the picture of its last turn, 2 to 4
+// frames old. The canvas makes nothing from such a buffer (ups_missed, canvas_build_locked): the frame is shown alone, and the
+// gap in the frame numbers makes the next one start cold, as after a scene cut.
+static int ups_note(uint32_t idx, int ok)
+{
+    if (ok) { g_ups.stale &= ~(1u << idx); return 1; }
+    g_ups.stale |= 1u << idx;
+    g_ups.missed++;
+    return 0;
+}
+static int ups_missed(uint64_t buf)
+{
+    if (!g_ups.stale) return 0;
+    for (uint32_t i = 0; i < g_ups.fn; i++) if ((uint64_t)(uintptr_t)g_ups.fdst[i] == buf) return (int)(g_ups.stale >> i & 1u);
+    return 0;
+}
 // FRONT, top of flip_inner_ex: 1 = the caller goes on with L; the index stays, it is our buffer's.
 static int ups_front_take(UpsList *L, int32_t handle, uint32_t *count, void **dcb, uint32_t *dcbSz, void **ccb, uint32_t *ccbSz, uint32_t idx)
 {
-    if (handle != g_ups.handle || idx >= g_ups.fn || !*count || *count > GV_MAXE - 2u) return 0;
-    return ups_insert(L, count, dcb, dcbSz, ccb, ccbSz, handle, idx, (uint64_t)(uintptr_t)g_ups.fsrc[idx], g_ups.fgame.width, g_ups.fgame.height,
-                      g_ups.fgame.pitchInPixel, (uint64_t)(uintptr_t)g_ups.fdst[idx]);
+    if (handle != g_ups.handle || idx >= g_ups.fn) return 0;
+    return ups_note(idx, *count && *count <= GV_MAXE - 2u &&
+                    ups_insert(L, count, dcb, dcbSz, ccb, ccbSz, handle, idx, (uint64_t)(uintptr_t)g_ups.fsrc[idx], g_ups.fgame.width,
+                               g_ups.fgame.height, g_ups.fgame.pitchInPixel, (uint64_t)(uintptr_t)g_ups.fdst[idx]));
 }
 // FRONT for a game that flips with sceVideoOutSubmitFlip, i.e. after it saw its frame finished: our pass goes out as a buffer
 // of its own and is waited for (it takes under half a millisecond on a free GPU), at most 40 ms, then the flip goes on.
@@ -339,7 +357,7 @@ static void ups_front_vout(int32_t handle, uint32_t idx)
 {
     if (handle != g_ups.handle || idx >= g_ups.fn) return;
     uint32_t seq = g_ups.seq + 1u ? g_ups.seq + 1u : 1u, slot = seq % UPS_SLOTS;
-    if (!ups_slot_free(slot)) return;
+    if (!ups_slot_free(slot)) { ups_note(idx, 0); return; }
     uint8_t *sb = g_ups.ctl + UPS_SLOTS_OFF + slot * UPS_SLOT_BYTES;
     uint32_t *q = (uint32_t *)(void *)(sb + UPS_SLOT_DCB), h = g_ups.fgame.height, pitch = g_ups.fgame.pitchInPixel;
     static const uint32_t none[7] = { PKT3(0x10, 6, 0) };   // the buffer has left the screen: the game drew the next frame for it
@@ -354,9 +372,10 @@ static void ups_front_vout(int32_t handle, uint32_t idx)
     vcfg_in_submit_inc();
     int32_t rc = HOOK_CONTINUE(sceGnmSubmitCommandBuffers, int32_t (*)(uint32_t, void **, uint32_t *, void **, uint32_t *), 1u, &d, &m, &c, &z);
     vcfg_in_submit_dec();
-    if (rc != 0) return;
+    if (rc != 0) { ups_note(idx, 0); return; }
     g_ups.busy[slot] = 1; g_ups.seq = seq; g_ups.shown++;
     for (uint64_t t0 = sceKernelGetProcessTime(); (uint32_t)ts[3] == 0u && sceKernelGetProcessTime() - t0 < 40000u;) sceKernelUsleep(100);
+    ups_note(idx, (uint32_t)ts[3] != 0u);      // not finished after 40 ms: nobody knows what the buffer holds at the flip
 }
 // Every registration of the plugin and the game ends here. SHARED: the game's set goes to VideoOut as the game made it.
 static int32_t vo_register_raw(int32_t handle, int32_t start, void *const *addresses, int32_t num, const VoAttr *attr)
@@ -421,6 +440,7 @@ static void ups_front_register(int32_t handle, int32_t start, void *const **addr
     at.width = UPS_OUT_W; at.height = UPS_OUT_H; at.pitchInPixel = UPS_OUT_W;
     g_ups.handle = handle;
     g_ups.fn = (uint32_t)num;
+    g_ups.stale = 0;
     STAGE("UPSCALE front: the game's %d buffers %ux%u pitch %u are %s ours of %ux%u (%p, 0x%zx DirectMemory left free), c %u/100", num,
           a->width, a->height, a->pitchInPixel, g_ups.shared ? "SHARED with" : "registered as", UPS_OUT_W, UPS_OUT_H, (void *)g_ups.mem, dm_avail(0x200000u), g_ups.c100);
     *addresses = g_ups.fdst;
@@ -433,9 +453,9 @@ static void ups_io(uint64_t now)
     static UpsCfg last = { -1, 0, 0, 0, 0 };
     if (__atomic_load_n(&g_ups.line_ready, __ATOMIC_ACQUIRE)) {
         int fr = g_ups.state == 2;
-        lg("UPSCALE%s: GPU %.3f ms avg %.3f max per pass (%u passes, %ux%u -> 1080p, c %u/100) | upscaled %u, without a flip tail %u\n",
+        lg("UPSCALE%s: GPU %.3f ms avg %.3f max per pass (%u passes, %ux%u -> 1080p, c %u/100) | upscaled %u, without a flip tail %u, flips without our pass %u\n",
            fr ? " front" : "", (double)g_ups.line_avg, (double)g_ups.line_max, g_ups.line_n, fr ? g_ups.fgame.width : g_bw,
-           fr ? g_ups.fgame.height : g_bh, g_ups.c100, g_ups.shown, g_ups.no_tail);
+           fr ? g_ups.fgame.height : g_bh, g_ups.c100, g_ups.shown, g_ups.no_tail, g_ups.missed);
         __atomic_store_n(&g_ups.line_ready, 0u, __ATOMIC_RELEASE);
     }
     if (now < next) return;

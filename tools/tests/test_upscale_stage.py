@@ -172,8 +172,17 @@ int main(int argc, char **argv)
         { uint32_t s0 = g_ups.seq, sl; finish(); sl = (s0 + 1) % UPS_SLOTS; uint8_t *sb = g_ups.ctl + UPS_SLOTS_OFF + sl * UPS_SLOT_BYTES; f_done = (volatile uint64_t *)(void *)(sb + 0x98); uint64_t t0 = f_now;
           ups_front_vout(7, 1); const uint32_t *t = (const uint32_t *)sb; int lone = f_alone == 1 && g_ups.seq == s0 + 1 && f_now - t0 == 100 && t[0] == (uint32_t)((uintptr_t)gad[1] >> 8) && t[8] == (uint32_t)((uintptr_t)ad[1] >> 8);
           int flip = 0; for (uint32_t i = 0; i < f_alone_n / 4; i++) flip |= f_alone_d[i] >> 16 == 0x6875;
+          ck(!ups_missed((uintptr_t)ad[1]), "front, VideoOutSubmitFlip: a finished pass is no miss");
           f_done = 0; t0 = f_now; ups_front_vout(7, 0); ck(lone && !flip && !f_insub && f_alone == 2 && f_now - t0 >= 40000 && f_now - t0 <= 40100, "front, VideoOutSubmitFlip: one buffer alone, waited for, given up after 40 ms");
           ups_front_vout(8, 0); ups_front_vout(7, 2); ck(f_alone == 2, "front, VideoOutSubmitFlip: another handle or index: nothing"); for (uint32_t i = 0; i < UPS_SLOTS; i++) g_ups.busy[i] = 0; }
+        { uint32_t m0 = g_ups.missed; ck(ups_missed((uintptr_t)ad[0]) && !ups_missed((uintptr_t)ad[1]) && !ups_missed((uintptr_t)gb[3]) && m0 == 1, "miss: the pass given up after 40 ms marks its own buffer only");
+          n = 2; ck(ups_front_take(&L, 7, &n, D, S, C, CS, 0) && !ups_missed((uintptr_t)ad[0]) && g_ups.missed == m0, "miss: the next pass into that buffer clears it");
+          for (uint32_t i = 0; i < UPS_SLOTS; i++) g_ups.busy[i] = 0;
+          mkgame(40, 0); n = 2; ck(!ups_front_take(&L, 7, &n, D, S, C, CS, 1) && n == 2 && ups_missed((uintptr_t)ad[1]) && !ups_missed((uintptr_t)ad[0]) && g_ups.missed == m0 + 1, "miss: no flip tail"); mkgame(40, 64);
+          n = GV_MAXE - 1; ck(!ups_front_take(&L, 7, &n, D, S, C, CS, 0) && ups_missed((uintptr_t)ad[0]) && g_ups.missed == m0 + 2, "miss: no room in the list");
+          for (uint32_t i = 0; i < UPS_SLOTS; i++) { g_ups.busy[i] = 1; memset(g_ups.ctl + UPS_SLOTS_OFF + i * UPS_SLOT_BYTES + 0x80, 0, 32); }
+          n = 2; ck(!ups_front_take(&L, 7, &n, D, S, C, CS, 1) && g_ups.missed == m0 + 3, "miss: the slot is still on the GPU"); int al = f_alone; ups_front_vout(7, 1); ck(f_alone == al && g_ups.missed == m0 + 4, "miss, VideoOutSubmitFlip: the slot is still on the GPU");
+          for (uint32_t i = 0; i < UPS_SLOTS; i++) g_ups.busy[i] = 0; ck(!REG(0, 2, a7) && !g_ups.stale, "miss: a new registration starts clean"); }
         ck(REG(0, 2, a10) && g_ups.fn == 0 && !ups_front_take(&L, 7, &n, D, S, C, CS, 0), "front: the game goes to 1080p: its own buffers, no pass");
         ck(!REG(0, 2, a7) && f_alloc == 1 && g_ups.fn == 2, "front: back at 720p: the same memory"); ck(REG(0, 3, a7) && g_ups.fn == 0, "front: more buffers than allocated: untouched"); return bad; }
     /* C, D, E */
@@ -237,6 +246,13 @@ def main():
     ok = MAIN_C.count("ups_take(") == 1 and "if (__atomic_load_n(&g_ups.want, __ATOMIC_RELAXED) &&\n        ups_take(" in MAIN_C
     ok = ok and MAIN_C.count("ups_front_take(") == 1 and "if (g_ups.fn && ups_front_take(" in MAIN_C and MAIN_C.count("ups_front_register(") == 1 and MAIN_C.count("if (g_ups.fn) ups_front_vout(") == 1
     print("ok  " if ok else "FAIL", "main.c: one call site for each order, behind the flag")
+    # a missed pass: the canvas asks before it takes the frame, and a frame it leaves out makes the next one cold
+    cv = (SRC / "canvas_live.h").read_text(encoding="utf-8")
+    i, j, k = cv.find("if (ups_missed(B)) return 0;"), cv.find("if (cv_pending_seq) {   /* the previous"), cv.find("|| cv_last_seq + 1u != seq ||")
+    miss = cv.count("ups_missed(") == 1 and 0 < cv.find("static uint32_t canvas_build_locked(") < i < j < k and MAIN_C.count("#define UPS_MISS_GATE 1") == 1
+    miss = miss and MAIN_C.find("#define UPS_MISS_GATE 1") < MAIN_C.find('#include "canvas_live.h"')
+    print("ok  " if miss else "FAIL", "canvas_live.h: a buffer without our pass is left out before the frame is taken")
+    ok = ok and miss
     sys.exit("FAILED" if fails or not ok else print("PASS"))
 
 
