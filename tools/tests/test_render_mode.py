@@ -183,11 +183,12 @@ static void start(int mode)                           /* plugin_load */
     rs_boot();
 }
 static void sec(int fps) { g_now += 1000000; g_flips += (uint32_t)fps; rs_io_tick(g_now); }
+static uint32_t g_round = 1;                          /* the game rounds its rows up to this */
 static int play(int s)                                /* s seconds of the game; 0 = it died */
 {
     if (hit(hangs)) { for (int i = 0; i < s; i++) sec(0); return 0; }
     for (int i = 0; i < s; i++) {
-        if (i == 1) { g_ups.own_w = size_at(right, 0); g_ups.own_h = size_at(right, 1); }
+        if (i == 1) { g_ups.own_w = size_at(right, 0); g_ups.own_h = (size_at(right, 1) + g_round - 1u) & ~(g_round - 1u); }
         if (i == 5) { g_tw = scene1080 ? 1920 : g_ups.own_w; g_th = scene1080 ? 1080 : g_ups.own_h; g_td = 40; }    /* a loading picture */
         if (i == 45) g_td = 900;
         if (i == 6 && hit(crashes)) { fs_put(CRASH, "report"); return 0; }
@@ -292,6 +293,11 @@ static void c_proven(void)
         start(m); CHECK(g_rm.k == VAR && g_rm_trying && size_at(VAR, 0) == k_rm_w[m] && size_at(VAR, 1) == k_rm_h[m], "mode %d", m);
         CHECK(play(60) && now().ok == ((1 << 3 | 1) | (m == 2 ? 6 : 2)), "mode %d: %s", m, fs_get(REC));
     }
+    /* a game that rounds its rows up (1440x810 -> 1440x812, console 2026-12-22) has the size asked for */
+    { char keep[RM_TEXT]; snprintf(keep, sizeof(keep), "%s", fs_get(REC)); clean(); g_round = 4;
+      start(2); play(60); CHECK(g_ups.own_h == 812 && now().pick == VAR && (now().ok & 4), "rounded rows: %s", fs_get(REC)); g_round = 1; fs_put(REC, keep); }
+    CHECK(rm_effect(2, 1440, 810, 0, 0, 0) && rm_effect(2, 1440, 816, 0, 0, 0) && !rm_effect(2, 1440, 826, 0, 0, 0) && !rm_effect(2, 1440, 808, 0, 0, 0)
+          && !rm_effect(2, 1424, 810, 0, 0, 0) && !rm_effect(2, 1920, 1080, 0, 0, 0), "rounded up only, by less than 16");
     /* a proven size: one crash is forgiven, a good start forgets it, two in a row are not */
     crashes = 1 << VAR; start(3); play(60);
     crashes = 0; start(3); CHECK(changed(VAR), "after one crash"); play(60); CHECK(now().again == 1, "still counted: a later crash would be the second");

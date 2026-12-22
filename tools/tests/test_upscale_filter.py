@@ -7,7 +7,8 @@ for every output pixel:
   2. a flat picture stays exactly flat, and green never leaves the range of its four nearest input texels (no ringing)
   3. on a synthetic frame (text strokes, slanted edges, texture) it beats bilinear by at least 0.5 dB at 1.5x, and
      Catmull-Rom sharpness (c = 0.5) and c = 0.8 are both on the right side of it
-  4. gfx700 limits: <= 64 VGPRs, no scratch, no LDS, and the code fits the free end of the mode-8 shader region
+  4. the same shader makes our 1080p picture smaller to 1280x720 (second pass, SHARED at a size VideoOut refuses)
+  5. gfx700 limits: <= 64 VGPRs, no scratch, no LDS, and the code fits the free end of the mode-8 shader region
 """
 import json
 import pathlib
@@ -41,7 +42,7 @@ typedef float f4 __attribute__((ext_vector_type(4)));
 typedef float f3 __attribute__((ext_vector_type(3)));
 typedef int i8 __attribute__((ext_vector_type(8)));
 typedef int i4 __attribute__((ext_vector_type(4)));
-static float *in, *out; static int W, H; enum { OW = 1920, OH = 1080 };
+static float *in, *out; static int W, H, OW, OH;
 static float tx(int x, int y, int c) {
     x = x < 0 ? 0 : x >= W ? W - 1 : x; y = y < 0 ? 0 : y >= H ? H - 1 : y; return in[(y * W + x) * 3 + c]; }
 void c_sample(float u, float v, float *o) {
@@ -55,7 +56,7 @@ void c_store(int x, int y, float r, float g, float b) {
     if (x >= OW || y >= OH) return; float *p = out + (y * OW + x) * 3; p[0] = r; p[1] = g; p[2] = b; }
 void ups_main(void *tbl, int gx, int gy, int tid);
 int main(int argc, char **argv) {
-    W = atoi(argv[2]); H = atoi(argv[3]); float c = (float)atof(argv[4]);
+    W = atoi(argv[2]); H = atoi(argv[3]); float c = (float)atof(argv[4]); OW = atoi(argv[6]); OH = atoi(argv[7]);
     in = malloc((size_t)W * H * 12); out = calloc((size_t)OW * OH * 3, 4);
     FILE *f = fopen(argv[1], "rb"); if (!f || fread(in, 12, (size_t)W * H, f) != (size_t)W * H) return 2; fclose(f);
     static union { float f[32]; int i[32]; } t __attribute__((aligned(32)));
@@ -126,7 +127,7 @@ def host_build():
 
 def shader(img, c):
     img.astype(np.float32).tofile(OUT / "in.f32")
-    run([LLVM / "lli.exe", "--dlopen=msvcrt.dll", OUT / "all.bc", OUT / "in.f32", img.shape[1], img.shape[0], c, OUT / "out.f32"])
+    run([LLVM / "lli.exe", "--dlopen=msvcrt.dll", OUT / "all.bc", OUT / "in.f32", img.shape[1], img.shape[0], c, OUT / "out.f32", OW, OH])
     return np.fromfile(OUT / "out.f32", np.float32).reshape(OH, OW, 3)
 
 
@@ -218,6 +219,17 @@ for w, h in ((1280, 720), (1600, 900), (1504, 846)):
 flat = np.full((720, 1280, 3), [0.25, 0.5, 0.75])
 e = np.abs(shader(flat, 0.8) - flat[0, 0]).max()
 check(e < 1e-6, f"a flat picture stays flat ({e:.1e})")
+
+# the second pass of SHARED at a size VideoOut refuses: our 1080p picture made smaller to 1280x720
+low, want = down(full, 1440, 810), down(full, 1280, 720)
+big = shader(low, 0.8)
+OW, OH = 1280, 720
+ref, bil, _, _ = reference(big, 0.5)
+got = shader(big, 0.5)
+e = np.abs(got - ref).max()
+check(e < 2e-3, f"1080p -> 720p: shader equals the reference (largest difference {e:.2e})")
+check(psnr(got, want) > 30, f"1440x810 -> 1080p -> 720p against the frame at 720p: PSNR {psnr(got, want):.2f} dB (bilinear {psnr(bil, want):.2f})")
+OW, OH = 1920, 1080
 
 asm = run([cfg["llc_gfx700"], "-mcpu=gfx700", "-O2", "-filetype=asm", LL, "-o", "-"])
 stat = {k: int(re.search(r";\s*%s:\s*(\d+)" % k, asm)[1]) for k in ("NumVgprs", "TotalNumSgprs", "ScratchSize", "LDSByteSize")}

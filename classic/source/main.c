@@ -13929,6 +13929,7 @@ static void pro_res_classic_now(uint32_t fmt)
 #if VCFG_DEV_REMOTE
 static void upsrep_note(const char *where);   // ups_report.h (dev): how often the game has asked for the display size
 #endif
+#include "vo_probe.h"       // VOPROBE dev: the scan-out sizes VideoOut takes (flag LOG_DIR/voprobe)
 #include "render_scale.h"   // RSCALE: the game's own 1920x1080 constants (flag LOG_DIR/render_scale, off by default)
 #include "render_mode.h"    // RENDER MODE: the menu row "Render scale" on top of it (config key render_mode, off by default)
 #include "uncap.h"          // UNCAP: the frame limit a game puts on itself (flag LOG_DIR/uncap, off by default)
@@ -14418,6 +14419,9 @@ int32_t sceVideoOutRegisterBuffers_hook(int32_t handle, int32_t startIndex, void
            g_ext_nm, g_mbase, attr->format, g_t_dfmt, startIndex, startIndex + bufferNum - 1, (unsigned)r_ext);
     }
     STAGE("RegisterBuffers done (unchanged%s) = 0x%08x", g_mbuf_state == -1 ? ", no extra buffers -> native" : "", (unsigned)rn);
+#if VCFG_DEV_REMOTE
+    if (rn >= 0 && startIndex == 0) vop_note(handle, addresses, bufferNum, attr);
+#endif
     return rn;
 }
 

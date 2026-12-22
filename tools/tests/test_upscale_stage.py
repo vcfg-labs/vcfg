@@ -13,6 +13,9 @@ console calls.
      later 1080p registration switches it off, a later 720p one reuses the memory; SHARED; VideoOutSubmitFlip; missed passes
   G. ups_pool: SHARED with one buffer in the netpool: only with the full canvas layout, one buffer per index again without it;
      its place in the pool of the console logs, against the motion pairs
+  H. sizes VideoOut refuses: the rows a game rounds up are left out on the screen and in the pass; any other size goes to the
+     screen as 1280x720 with a second pass; the game sees no error it would not get anyway; off = one call as before
+  I. VOPROBE (dev): every size once, the game's sets untouched, nothing left registered or allocated
 """
 import json
 import pathlib
@@ -69,7 +72,8 @@ static int dcb_mem_ok(uintptr_t a, size_t n) { return 1; }
 static uint32_t tile_idx_now(void) { return g_attr.tilingMode == 0 ? 10u : 8u; }
 static int32_t insert_wait_flip_done(uint32_t *p, uint32_t n, int32_t h, uint32_t i) { f_wait_idx = (int)i; for (uint32_t k = 0; k < n; k++) p[k] = PKT3(0x10, n - 1, 0) * (k == 0) + (k ? 0xAB000000u + i : 0); return 0; }
 static void *f_reg_ad[4]; static size_t f_flex; static int g_safe; static int32_t sceKernelAvailableFlexibleMemorySize(size_t *n) { *n = f_flex; return 0; }
-static int32_t f_register(int32_t h, int32_t start, void *const *ad, int32_t n, const VoAttr *at) { f_reg++; for (int i = 0; i < n && i < 4; i++) f_reg_ad[i] = ad[i]; f_reg_start = start; f_reg_n = n; f_reg_attr = *at; return 1; }
+static int32_t (*f_rule)(int32_t start, void *const *ad, int32_t n, const VoAttr *at);
+static int32_t f_register(int32_t h, int32_t start, void *const *ad, int32_t n, const VoAttr *at) { f_reg++; int32_t rr = f_rule ? f_rule(start, ad, n, at) : 1; if (rr < 0) return rr; for (int i = 0; i < n && i < 4; i++) f_reg_ad[i] = ad[i]; f_reg_start = start; f_reg_n = n; f_reg_attr = *at; return rr; }
 static int32_t f_status(int32_t h, VoFlipStatus *s);
 #define HOOK_CONTINUE(name, type, ...) f_##name(__VA_ARGS__)
 static uint32_t f_alone, *f_alone_d, f_alone_n; static volatile uint64_t *f_done; static int f_insub;
@@ -80,7 +84,12 @@ static void sceKernelUsleep(uint32_t us) { f_now += us; if (f_done) *f_done = 1;
 #define f_sceVideoOutGetFlipStatus f_status
 static int32_t sceVideoOutGetFlipStatus(int32_t h, VoFlipStatus *s) { return f_status(h, s); }
 static int g_status_hooked = 1;
-static int g_canvas_mode, g_cv_lite, g_ups_pool_want; static uint32_t g_cv_np, g_prev_idx, g_prev2_idx; static uint64_t g_ups_pool_va;
+static int g_canvas_mode, g_cv_lite, g_ups_pool_want; static uint32_t g_cv_np, g_prev_idx, g_prev2_idx; static uint64_t g_ups_pool_va; static int g_og2 = -1;
+static int f_unreg, f_unreg_rc, f_dm_n; static uint8_t f_dm[64]; static int32_t (*f_unrule)(int32_t slot);
+static int32_t sceVideoOutUnregisterBuffers(int32_t h, int32_t slot) { f_unreg++; return f_unrule ? f_unrule(slot) : f_unreg_rc; }
+static void *alloc_dm_range(long s, long e, size_t n, size_t a, int t, long *p) { if (f_free < n || t != 3) return NULL; f_dm_n++; f_free -= n; *p = 0x100000; return f_dm; }
+static void free_dm_block(void **m, long *p, size_t *n, const char *tag) { f_dm_n--; f_free += *n; *m = NULL; }
+#define VCFG_DEV_REMOTE 1
 #include "fg8_table_min.h"
 #include "pool_min.h"
 """
@@ -95,6 +104,28 @@ static void mkgame(uint32_t body, uint32_t tail) {
 static void io(int file, const char *t) { f_file = file; strcpy(f_text, t); f_now += 3000000; ups_io(f_now); }
 static int f_skip = -1;   /* a slot the GPU never runs */
 static void finish(void) { for (uint32_t s = 0; s < UPS_SLOTS; s++) { if ((int)s == f_skip) continue; uint64_t *t = (uint64_t *)(g_ups.ctl + UPS_SLOTS_OFF + s * UPS_SLOT_BYTES + 0x80); if (!t[3]) { t[0] = 1000; t[1] = 1500; t[2] = t[3] = 1; } } }
+/* VideoOut of the console logs: 16:9 only, not under 1280x720; f_min = the only size it takes; pitches */
+static int f_only, f_pitch;
+static int32_t rule(int32_t start, void *const *ad, int32_t n, const VoAttr *a) {
+    if (a->width * 9u != a->height * 16u || a->width < 1280u) return (int32_t)0x80290005;
+    if (f_only && a->width != 1280u) return (int32_t)0x80290005;
+    return f_pitch && a->pitchInPixel != (uint32_t)f_pitch ? (int32_t)0x80290004 : 1; }
+static int32_t none(int32_t start, void *const *ad, int32_t n, const VoAttr *a) { return (int32_t)0x80290005; }
+static int32_t full(int32_t start, void *const *ad, int32_t n, const VoAttr *a) { return (int32_t)0x80290010; }
+/* VideoOut with its sixteen indices and four sets, for the probe */
+static void *vo_at[16]; static int vo_set[16], vo_low, vo_bad; static uint32_t vo_calls;
+static size_t g_have;
+static int32_t vo_reg(int32_t start, void *const *ad, int32_t n, const VoAttr *a) {
+    int s = 0; vo_calls++;
+    if (n != 1 || start < vo_low) vo_bad++;                     /* the game's own indices are never named */
+    if (ad[0] == f_dm && f_dm_n != 1) vo_bad++;                 /* only while it is allocated */
+    if (ad[0] != f_dm && (size_t)a->pitchInPixel * ((a->height + 63) & ~63) * 4 > g_have) vo_bad++;
+    if (vo_at[start]) return (int32_t)0x80290010;
+    int32_t r = rule(start, ad, n, a); if (r < 0) return r;
+    for (int i = 0; i < 16; i++) if (vo_at[i] && vo_set[i] >= s) s = vo_set[i] + 1;
+    if (s > 3) return (int32_t)0x8029000F;
+    vo_at[start] = ad[0]; vo_set[start] = s; return s; }
+static int32_t vo_unreg(int32_t slot) { int k = 0; if (f_unreg_rc) return f_unreg_rc; for (int i = 0; i < 16; i++) if (vo_at[i] && vo_set[i] == slot) { vo_at[i] = NULL; k = 1; } return k ? 0 : -1; }
 int main(int argc, char **argv)
 {
     int mode = atoi(argv[1]);
@@ -195,6 +226,72 @@ int main(int argc, char **argv)
           ck(g_ups.busy[sl] == 1, "a refused list without our pass frees nothing"); finish(); }
         ck(REG(0, 2, a10) && g_ups.fn == 0 && !ups_front_take(&L, 7, &n, D, S, C, CS, 0), "front: the game goes to 1080p: its own buffers, no pass");
         ck(!REG(0, 2, a7) && f_alloc == 1 && g_ups.fn == 2, "front: back at 720p: the same memory"); ck(REG(0, 3, a7) && g_ups.fn == 0, "front: more buffers than allocated: untouched"); return bad; }
+    if (mode == 6) {   /* H: sizes VideoOut refuses */
+        static uint8_t gb[2][64]; void *const gad[2] = { gb[0], gb[1] }; void *const *ad; const VoAttr *at; UpsList L; uint32_t n; int e = 0;
+        ck(ups_rows(1440, 812) == 810 && ups_rows(1440, 816) == 810 && ups_rows(1600, 904) == 900 && ups_rows(1408, 800) == 792, "rows: what a game rounds up is left out");
+        ck(ups_rows(1280, 720) == 720 && ups_rows(1440, 810) == 810 && ups_rows(1440, 808) == 808 && ups_rows(1280, 736) == 736 && ups_rows(1366, 768) == 768 && ups_rows(1280, 800) == 800, "rows: 16:9, fewer rows, 16 rows more, other shapes stay");
+#define SZ(w_, h_, p_) (VoAttr){ 0x80000000u, 0, 0, (w_), (h_), (p_), 0, 0, 0 }
+#define START(A, sh) (memset(&g_ups, 0, sizeof(g_ups)), g_ups.c100 = 80, f_file = 1, strcpy(f_text, "80"), g_safe = 1, f_flex = 0x10000000u, f_free = (sh) ? 0 : 0x40000000u, f_reg = 0, \
+        g_ups_pool_va = 0, ad = gad, at = &(A), ups_front_register(7, 0, &ad, 2, &at), g_buf[0] = (uintptr_t)ad[0], g_buf[1] = (uintptr_t)ad[1])
+#define TAB(o) ((const uint32_t *)(g_ups.ctl + UPS_SLOTS_OFF + (g_ups.seq % UPS_SLOTS) * UPS_SLOT_BYTES + (o)))
+#define SEES(t, a, w, h, p, b, ow, oh, op) ((t)[0] == (uint32_t)((uintptr_t)(a) >> 8) && ((t)[2] & 0x3FFF) == (w) - 1 && ((t)[2] >> 14 & 0x3FFF) == (h) - 1 && ((t)[4] >> 13 & 0x3FFF) == (p) - 1 \
+        && (t)[8] == (uint32_t)((uintptr_t)(b) >> 8) && ((t)[10] & 0x3FFF) == (ow) - 1 && ((t)[10] >> 14 & 0x3FFF) == (oh) - 1 && ((t)[12] >> 13 & 0x3FFF) == (op) - 1 \
+        && ((const float *)(t))[16] == 1.f / (ow) && ((const float *)(t))[17] == 1.f / (oh) && ((const float *)(t))[18] == (float)(w) && ((const float *)(t))[19] == (float)(h) && ((const float *)(t))[21] == 1.f / (h))
+        VoAttr b812 = SZ(1440, 812, 1536), b810 = SZ(1440, 810, 1536), q900 = SZ(1600, 900, 1664), p720 = SZ(1280, 720, 1280), odd = SZ(1440, 808, 1536);
+        f_rule = rule;
+        START(b812, 1); int32_t rc = vo_register_raw(7, 0, ad, 2, at);
+        ck(g_ups.shared && rc == 1 && f_reg == 1 && f_reg_ad[0] == gad[0] && f_reg_ad[1] == gad[1] && f_reg_attr.width == 1440 && f_reg_attr.height == 810 && f_reg_attr.pitchInPixel == 1536 && !g_ups.small,
+           "shared, 1440x812 (the title of the crash): VideoOut gets the game's buffers as 1440x810, no refused call");
+        finish(); n = 2; ck(ups_front_take(&L, 7, &n, D, S, C, CS, 1) == 1 && SEES(TAB(0), gad[1], 1440, 810, 1536, ad[1], 1920, 1080, 1920), "shared, 1440x812: our pass reads the same 810 rows, so real and generated frames cover the same rectangle");
+        ck(g_og2 == 0, "shared: no one group with buffers VideoOut does not know"); g_og2 = -1;
+        START(b812, 0); rc = vo_register_raw(7, 0, ad, 2, at); finish(); n = 2;
+        ck(!g_ups.shared && rc == 1 && f_reg == 1 && f_reg_attr.width == 1920 && g_og2 == -1 && ups_front_take(&L, 7, &n, D, S, C, CS, 0) == 1 && SEES(TAB(0), gad[0], 1440, 810, 1536, ad[0], 1920, 1080, 1920), "registered, 1440x812: 1080p to VideoOut, the empty rows are not enlarged");
+        START(q900, 1); rc = vo_register_raw(7, 0, ad, 2, at); ck(rc == 1 && f_reg == 1 && !memcmp(&f_reg_attr, &q900, sizeof(q900)) && !g_ups.small, "shared, 1600x900: as before, the game's own attributes, one call");
+        { finish(); n = 2; ups_front_take(&L, 7, &n, D, S, C, CS, 0); uint32_t m = L.s[2] / 4 - 64, disp = 0; const uint32_t *q = L.d[2]; for (uint32_t i = 0; i < m; i += ((q[i] >> 16) & 0x3FFF) + 2) disp += ((q[i] >> 8) & 0xFF) == 0x15; ck(disp == 1, "shared, 1600x900: one dispatch"); }
+        for (int k = 0; k < 4; k++) {   /* a size VideoOut does not take at all; k 1: nor another pitch; k 2: rows it was given wrongly; k 3: our picture in the pool */
+            VoAttr *A = k == 2 ? &odd : &b810; uint32_t want = k == 1 ? 1280 : 1536; static uint8_t pool[64];
+            f_only = 1; f_pitch = k == 1 ? 1280 : 0; START(*A, 1); rc = vo_register_raw(7, 0, ad, 2, at);
+            e = !(rc == 1 && f_reg == (k == 1 ? 3 : 2) && f_reg_ad[0] == gad[0] && f_reg_ad[1] == gad[1] && f_reg_attr.width == 1280 && f_reg_attr.height == 720 && f_reg_attr.pitchInPixel == want && g_ups.small == want);
+            void *ours = g_ups.fdst[1]; if (k == 3) { g_canvas_mode = 1; g_cv_np = NP_ALL; g_ups_pool_va = (uintptr_t)pool; ours = pool; }
+            finish(); n = 2; e |= ups_front_take(&L, 7, &n, D, S, C, CS, 1) != 1; g_canvas_mode = 0; g_cv_np = 0;
+            e |= !SEES(TAB(0), gad[1], 1440, A->height, 1536, ours, 1920, 1080, 1920) || !SEES(TAB(UPS_SLOT_T2), ours, 1920, 1080, 1920, gad[1], 1280, 720, want);
+            const uint32_t *q = L.d[2]; uint32_t m = L.s[2] / 4 - 64, i = 0, disp = 0, order = 1, ud = 0, flush = 0, stamp = 0, tab2 = (uint32_t)(uintptr_t)TAB(UPS_SLOT_T2);
+            while (i < m) { uint32_t op = (q[i] >> 8) & 0xFF, len = ((q[i] >> 16) & 0x3FFF) + 2;
+                if (op == 0x76 && q[i + 1] == 0x240) { ud++; if (ud == 2 && (q[i + 2] != tab2 || !flush)) order = 0; }
+                if (op == 0x46 && q[i + 1] == 0x407 && disp) flush++;
+                if (op == 0x15) { disp++; if (disp == 1 && (q[i + 1] != 240 || q[i + 2] != 135)) order = 0; if (disp == 2 && (q[i + 1] != 160 || q[i + 2] != 90 || ud != 2)) order = 0; }
+                if (op == 0x47 && q[i + 2] == (uint32_t)(uintptr_t)TAB(0x88)) { stamp = 1; if (disp != 2 || flush != 2) order = 0; }
+                i += len; }
+            e |= i != m || m > UPS_HEAD_DW || disp != 2 || !order || !stamp || memcmp(q + m, game + 40, 256) != 0;
+            ck(!e, k == 0 ? "shared, a size VideoOut refuses: 1280x720 in the game's buffers at its pitch, every pass ends with our picture made smaller into it" : k == 1 ? "the same at a pitch of 1280 when VideoOut wants that"
+               : k == 2 ? "the same for 1440x808" : "the same with our picture in the netpool"); if (k == 0) printf("     both passes: %u dwords\n", m); }
+        f_only = f_pitch = 0; f_rule = none;
+        START(b810, 1); ck(vo_register_raw(7, 0, ad, 2, at) == (int32_t)0x80290005 && f_reg == 3 && !g_ups.small, "shared, everything refused: the first answer");
+        START(p720, 1); ck(vo_register_raw(7, 0, ad, 2, at) == (int32_t)0x80290005 && f_reg == 1, "shared, 1280x720 refused: nothing smaller to try");
+        f_rule = full; START(b810, 1); ck(vo_register_raw(7, 0, ad, 2, at) == (int32_t)0x80290010 && f_reg == 1, "shared, another error than the size: passed on");
+        f_rule = rule; memset(&g_ups, 0, sizeof(g_ups)); g_ups_auto = 0; f_reg = 0;
+        ck(vo_register_raw(7, 0, gad, 2, &b812) == (int32_t)0x80290005 && f_reg == 1, "off: one call, VideoOut's answer");
+        g_ups_auto = 1; f_reg = 0; ck(vo_register_raw(7, 0, gad, 2, &b812) == 1 && f_reg == 2 && f_reg_ad[1] == gad[1] && f_reg_attr.height == 810 && f_reg_attr.pitchInPixel == 1536, "render mode without room for our buffers: the game's set without the 2 rows");
+        f_reg = 0; ck(vo_register_raw(7, 0, gad, 2, &q900) == 1 && f_reg == 1 && vo_register_raw(7, 0, gad, 2, &odd) < 0 && f_reg == 2, "and no second call where there is nothing to leave out");
+        f_rule = NULL; return bad; }
+    if (mode == 7) {   /* I: the probe */
+        static uint8_t gb[3][64]; void *const gad[3] = { gb[0], gb[1], gb[2] }; VoAttr full1080 = { 0x80000000u, 0, 0, 1920, 1080, 1920, 0, 0, 0 }, small720 = { 0x80000000u, 0, 0, 1280, 720, 1280, 0, 0, 0 };
+        static VopSize l[VOP_MAX]; int nl = vop_list(l), dup = 0, has = 0; static const uint16_t must[8][2] = { { 1344, 756 }, { 1408, 792 }, { 1440, 810 }, { 1472, 828 }, { 1536, 864 }, { 1600, 900 }, { 1664, 936 }, { 1792, 1008 } };
+        for (int i = 0; i < nl; i++) for (int j = 0; j < i; j++) dup += !memcmp(&l[i], &l[j], sizeof(l[0]));
+        for (int k = 0; k < 8; k++) for (uint32_t r = 1; r <= 16; r = r == 1 ? 4 : r * 2) for (int i = 0; i < nl; i++) if (l[i].w == must[k][0] && l[i].h == ((must[k][1] + r - 1) & ~(r - 1)) && !l[i].pitch) { has++; break; }
+        ck(nl <= VOP_MAX && !dup && has == 32, "probe: every size asked for with its rows as given and rounded to 4, 8, 16; none twice"); printf("     %d sizes\n", nl);
+#define VO(A, m) (memset(vo_at, 0, sizeof(vo_at)), vo_at[0] = gb[0], vo_at[1] = gb[1], vo_at[2] = gb[2], vo_set[0] = vo_set[1] = vo_set[2] = 0, vo_low = 3, vo_bad = 0, vo_calls = 0, f_unreg = 0, \
+        g_stage = 0, g_have = (size_t)(A).pitchInPixel * (((A).height + 63) & ~63) * 4, f_free = (m), f_rule = vo_reg, f_unrule = vo_unreg)
+#define CLEAN(k) (vo_at[0] == gb[0] && vo_at[1] == gb[1] && vo_at[2] == gb[2] && !vo_bad && !f_dm_n && ({ int x = 0; for (int i = 3; i < 16; i++) x += vo_at[i] != NULL; x; }) == (k))
+        f_file = 0; VO(full1080, 0x800000); vop_note(7, gad, 3, &full1080); ck(!vo_calls && !g_stage, "probe: no flag, nothing");
+        vop_run(7, 3, gb[0], &full1080); ck(vo_calls == (uint32_t)nl + 1 && g_stage == nl + 3 && f_unreg > 10 && CLEAN(0) && f_free == 0x800000, "probe, a 1080p set: one answer per size and a control, one line each, no memory, the game's set untouched, nothing left");
+        VO(small720, 0x800000); vop_run(7, 3, gb[0], &small720); ck(vo_calls == (uint32_t)nl + 1 && CLEAN(0) && f_free == 0x800000, "probe, a 720p set: larger sizes on 8 MB of ours, given back");
+        VO(small720, 0); vop_run(7, 3, gb[0], &small720); ck(vo_calls > 5 && vo_calls < (uint32_t)nl && g_stage == nl + 3 && CLEAN(0), "probe, no memory: those sizes are skipped and said so");
+        VO(full1080, 0x800000); vo_at[15] = gb[1]; vo_set[15] = 1; vop_run(7, 3, gb[0], &full1080); ck(vo_calls == (uint32_t)nl + 2 && vo_at[15] == gb[1] && CLEAN(1), "probe, index 15 taken: the next one, the other set stays");
+        VO(full1080, 0x800000); f_unreg_rc = -1; vop_run(7, 3, gb[0], &full1080); ck(vo_calls == 1 && g_stage == 3, "probe, a set that cannot be taken back: stops at once"); f_unreg_rc = 0;
+        VO(full1080, 0x800000); f_rule = none; vop_run(7, 3, gb[0], &full1080); ck(f_dm_n == 0 && f_unreg == 0 && g_stage == 4, "probe, the control refused twice: stops, memory given back");
+        f_file = 1; VO(full1080, 0x800000); vop_note(7, gad, 3, &full1080); { uint32_t c0 = vo_calls; vop_note(7, gad, 3, &full1080); ck(c0 == (uint32_t)nl + 1 && vo_calls == c0, "probe: once per launch"); }
+        f_rule = NULL; f_unrule = NULL; return bad; }
     if (mode == 5) {   /* the place in the pool: the groups and views of the console logs */
         static const uint64_t grp[NP_NG] = { 10813440, 4849664, 8388608, 327680, 524288 }, view[3] = { 0x2049a8000ull, 0x212484000ull, 0x200000000ull };
         for (int i = 0; i < 3; i++) { NpPlan p; np_plan_at(&p, view[i], 0x2000000, grp); g_np_tail_st = NP_TAIL_FREE; g_np_scan_end = 0;
@@ -253,6 +350,7 @@ def main():
                                     + cut(MAIN_C, "/* ups pool core */", "/* end ups pool core */"), encoding="utf-8")
     src = (PRE + (SRC / "upscale.h").read_text(encoding="utf-8").replace("#pragma once", "")
            + (SRC / "ups_meter.h").read_text(encoding="utf-8").replace("#pragma once", "")
+           + (SRC / "vo_probe.h").read_text(encoding="utf-8").replace("#pragma once", "")
            + "\n" + TESTS)
     (OUT / "t.c").write_text(src, encoding="utf-8")
     r = subprocess.run([str(LLVM / "clang.exe"), "--target=x86_64-pc-windows-msvc", "-O1", "-w", "-I", str(SRC), "-I", str(OUT),
@@ -260,7 +358,7 @@ def main():
     if r.returncode:
         sys.exit("compile failed\n" + r.stderr[-4000:])
     fails = 0
-    for mode in "01245":
+    for mode in "0124567":
         r = subprocess.run([str(LLVM / "lli.exe"), "--dlopen=msvcrt.dll", str(OUT / "t.bc"), mode], capture_output=True, text=True)
         print(r.stdout, end="")
         if r.returncode:
