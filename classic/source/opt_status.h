@@ -136,7 +136,8 @@ typedef struct {
         render_mode,     // "Render scale" as set: 0 off, 1..3
         rm, rm_boot,     // OPT_RM_*; the mode this start was made with
         uncap_auto,      // "Unlock FPS" as set
-        uc, uc_boot;     // OPT_UC_*; what this start was made with
+        uc, uc_boot,     // OPT_UC_*; what this start was made with
+        hold;            // menu_restart.h: 0 no restart from the menu, 1 there is one, 2 its button is held
 } OptState;
 #define FG_MULT_AUTO 5   // as main.c: the slot planner chooses the multiplier per frame
 
@@ -404,6 +405,25 @@ static inline OptStat opt_uncap(const OptState *s)
     case OPT_UC_ON: return opt_stat(OPT_ACTIVE, "up to 60 now");
     default: return opt_stat(OPT_READY, "save and restart the game");
     }
+}
+// A row whose text asks for a new start of the game: menu_restart.h offers one there.
+static inline int opt_wants_restart(OptStat t)
+{
+    static const char k[] = "restart";
+    for (const char *p = t.why; p && *p; p++) {
+        int i = 0;
+        while (k[i] && p[i] == k[i]) i++;
+        if (!k[i]) return 1;
+    }
+    return 0;
+}
+// The footer (35 characters are drawn), and the header line while the button is held.
+#define OPT_HINTS "\xe2\x86\x95 \xe2\x86\x90 \xe2\x86\x92  \xc3\x97 APPLY  \xe2\x96\xa1 RESET  \xe2\x96\xb3 SAVE  \xe2\x97\x8b"
+#define OPT_HOLD_WARNING "progress since last save will be lost"
+static inline const char *opt_hints(int hold, OptStat sel)
+{
+    if (!hold || !opt_wants_restart(sel)) return OPT_HINTS;
+    return hold == 1 ? "HOLD \xc3\x97 TO RESTART: SAVE GAME FIRST" : "KEEP HOLDING \xc3\x97, OR LET GO TO CANCEL";
 }
 static inline const char *opt_fg_ver_name(int v) { return v == 1 ? "l3" : v == 2 ? "2.37" : "auto"; }
 

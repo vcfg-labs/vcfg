@@ -35,7 +35,7 @@ FNS = (
     "static int hz_is_confirmed(", "static void hz_confirm_save(", "static void hz_flush_confirm_save_io(",
     "static void hz_confirm_accept(", "static void hz_confirm_cancel_pad(", "static void hz_confirm_timeout_io(",
     "static void hz_io_tick(uint64_t now)", "static void cfg_save_game_ini(void)", "static int cfg_file_framegen(void)",
-    "static void menu_save_io(uint64_t now)", "static void pad_swallow(", "static void menu_adjust_row(", "static void pad_menu_real(")
+    "static int menu_save_io(uint64_t now)", "static void pad_swallow(", "static void menu_adjust_row(", "static void pad_menu_real(")
 
 STUBS = r"""
 #include <stdlib.h>
@@ -379,7 +379,7 @@ M = [
     ("at every press", "now - t_last >= MENU_SAVE_IDLE_US", "1"),
     ("always at closing", "if (req || (memcmp(&e, &was, sizeof(e)) != 0 &&", "if (req || (1 &&"),
     ("a write is not remembered", "else { was = e; was.target_hz = g_cfg.target_hz; }", ""),
-    ("does not wait for the answer", "    if (__atomic_load_n(&g_hz_confirm_until, __ATOMIC_ACQUIRE)) return;\n    fg_config_t e", "    fg_config_t e"),
+    ("does not wait for the answer", "    if (__atomic_load_n(&g_hz_confirm_until, __ATOMIC_ACQUIRE)) return 1;\n    fg_config_t e", "    fg_config_t e"),
     ("the picked rate is dropped", "if (pick != g_cfg.target_hz) {", "if (0) {"),
     ("a refused rate counts", "hz > 60 && hz != __atomic_load_n(&g_out_hz, __ATOMIC_ACQUIRE) ? was.target_hz : hz;", "hz;"),
     ("a failed write is taken for done", "owed = !g_last_disk_hash;", "owed = 0;"),

@@ -2368,13 +2368,16 @@ static void osd_build_slot(uint8_t *osd_mem, uint32_t *xy_out, uint32_t *wh_out,
         if (VIS(OPT_ROW_UNCAP)) vov_row(&m, OPT_UNCAP_LABEL, VOV_TOGGLE, c.uncap_auto, 0, "");
         vov_row(&m, "Opacity", VOV_SEGMENTS, 0, c.menu_opacity, "");
 #undef VIS
+        OptStat cur = opt_stat(OPT_OFF, "");
         for (int i = 0; i < m.nrows && i < nvis; i++) {
             OptStat t = opt_row_stat(&os, vis[i]);
+            if (i == m.sel) cur = t;
             m.rows[i].tag = t.st;   // OPT_ACTIVE / READY / INERT / LIMITED == VOV_TAG_ACTIVE / READY / INERT / LIMITED
             char d[48];
             if (i == m.sel && opt_row_detail(d, sizeof(d), vis[i], t)) vov_cpy(m.status, d, sizeof(m.status));
         }
-        vov_cpy(m.hints, "\xe2\x86\x95 \xe2\x86\x90 \xe2\x86\x92  \xc3\x97 APPLY  \xe2\x96\xa1 RESET  \xe2\x96\xb3 SAVE  \xe2\x97\x8b", sizeof(m.hints));
+        if (os.hold == 2 && opt_wants_restart(cur)) vov_cpy(m.status, OPT_HOLD_WARNING, sizeof(m.status));
+        vov_cpy(m.hints, opt_hints(os.hold, cur), sizeof(m.hints));
     }
     if (!vov_menu(&m, &g_vov_pal, &g_vov_pix, &w, &h)) return;
     *xy_out = (g_bh >= 360u && g_bh < 800u) ? (32u | (2u << 12) | (32u << 16)) : (64u | (64u << 16));
@@ -8918,6 +8921,7 @@ static void hz_io_tick(uint64_t now)
 
 static int rm_row(int want, int *boot);   // render_mode.h
 static int ua_row(int want, int *boot);   // uncap_auto.h
+static int g_mr_hold;   // menu_restart.h, for the menu: 0 no restart offered, 1 offered, 2 its button is held
 // Option status (opt_status.h) from the settings c and the state the flip hooks copied (g_st_*) or keep anyway.
 static void opt_state_now(const fg_config_t *c, OptState *s)
 {
@@ -8958,6 +8962,7 @@ static void opt_state_now(const fg_config_t *c, OptState *s)
     s->rm = rm_row(c->render_mode, &s->rm_boot);
     s->uncap_auto = c->uncap_auto;
     s->uc = ua_row(c->uncap_auto, &s->uc_boot);
+    s->hold = g_mr_hold;
     s->out_hz = __atomic_load_n(&g_out_hz, __ATOMIC_ACQUIRE);
     s->eff_mult = (int)fg_eff_mult_now();
     if (g_canvas_mode) {
@@ -9188,7 +9193,7 @@ static int cfg_file_framegen(void)
 // While a new output rate waits for its 15 s answer nothing is written: the answer asks for the save, and only a rate
 // that was kept is in it. A rate that was picked but not applied is applied when the menu closes, with that question.
 #define MENU_SAVE_IDLE_US 3000000ull
-static void menu_save_io(uint64_t now)
+static int menu_save_io(uint64_t now)   // 1: the file is behind the menu
 {
     static fg_config_t was, last;            // the rows as the file has them; the rows at the last pass
     static uint64_t t_last;
@@ -9197,7 +9202,7 @@ static void menu_save_io(uint64_t now)
     if (!live && !open) {
         if (__atomic_exchange_n(&g_cfg_save_req, 0, __ATOMIC_ACQ_REL)) cfg_save_game_ini();
         if (!owed) was = g_cfg;              // what the menu will open with
-        return;
+        return owed;
     }
     if (!live) {
         live = 1; t_last = now;
@@ -9207,7 +9212,7 @@ static void menu_save_io(uint64_t now)
         }
         last = was;
     }
-    if (__atomic_load_n(&g_hz_confirm_until, __ATOMIC_ACQUIRE)) return;
+    if (__atomic_load_n(&g_hz_confirm_until, __ATOMIC_ACQUIRE)) return 1;
     fg_config_t e = g_menu_edit;
     const int pick = e.target_hz == 100 || e.target_hz == 120 ? e.target_hz : 60, hz = g_cfg.target_hz;
     e.target_hz = hz > 60 && hz != __atomic_load_n(&g_out_hz, __ATOMIC_ACQUIRE) ? was.target_hz : hz;   // only a rate the display runs is a change
@@ -9223,14 +9228,15 @@ static void menu_save_io(uint64_t now)
         if (owed) { g_last_disk_hash = h; g_cfg.framegen = e.framegen; }
         else { was = e; was.target_hz = g_cfg.target_hz; }
     }
-    if (open) return;
+    if (open) return owed;
     if (pick != g_cfg.target_hz) {
         e.target_hz = pick;
         g_menu_edit = e;
         cfg_apply_live(&e, "menu-close");
-        return;                              // hz_io_tick applies it; then once more through here
+        return 1;                            // hz_io_tick applies it; then once more through here
     }
     live = 0;
+    return owed;
 }
 
 // the profile's HEADER / STATE line (and the evidence pack's snapshot, gv_evpack_bind): build, display, ladder, memory,
@@ -9476,6 +9482,7 @@ static void dgp_io(uint64_t now);           // draw_guard_ps4.h
 #endif
 static void rs_io_tick(uint64_t now);   // render_scale.h
 static uint32_t rm_looking(void);       // render_mode.h
+static void menu_restart_io(uint64_t now);   // menu_restart.h
 static void uc_io_tick(uint64_t now);   // uncap.h
 static void neo_io_tick(uint64_t now);  // neomap.h
 static void ua_io_tick(uint64_t now);   // uncap_auto.h
@@ -9515,6 +9522,7 @@ static void *io_thread(void *arg)
         hz_flush_confirm_save_io();
         hz_io_tick(sceKernelGetProcessTime());
         menu_save_io(sceKernelGetProcessTime());   // after hz_io_tick: a new output rate is asked about before anything is written
+        menu_restart_io(sceKernelGetProcessTime());   // menu_restart.h: cross held on a row that wants a new start (flag LOG_DIR/menu_restart)
         opt_status_tick(sceKernelGetProcessTime());
         vs_io_tick(sceKernelGetProcessTime(), ses_collect);   // session summary: at once, then every 30 s
         REM_IO_TICK(sceKernelGetProcessTime());   // dev builds only: LOG_DIR/remote.txt (rec / stop / play / quit)
@@ -15539,6 +15547,8 @@ static void pad_menu_real(PadDataRaw *pkts, int count)
         snprintf(g_osd_toast, sizeof(g_osd_toast), "SAVING INI...");
     }
 }
+
+#include "menu_restart.h"
 
 // A pad read of the game. Dev builds: the real pad is recorded before the plugin's menu looks at it, and a replayed
 // route replaces it after: the menu always works from the real pad, never from a route.
