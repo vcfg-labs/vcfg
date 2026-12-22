@@ -32,9 +32,16 @@ static int vq_active(void) { return (g_vq_on || g_ngame == 2 || g_runtime_2buf |
 static int32_t g_tb_last_p = -1, g_tb_last_g = -1, g_tb_last_vp = -1, g_tb_last_vg = -1;
 static uint32_t g_tb_exit_p[8], g_tb_exit_g[8], g_tb_exit_vp[8], g_tb_exit_vg[8], g_tb_virt_calls, g_tb_status_calls, g_tb_status_logged;
 static void tb_hist(uint32_t *h, int32_t v) { if (v >= 0) __atomic_add_fetch(&h[v > 7 ? 7 : v], 1u, __ATOMIC_RELAXED); }
+#if VCFG_DEV_REMOTE
+static void wm_flip(void);   // waitmap.h
+static void wm_status_poll(const void *ra);
+#endif
 // Called by the game's thread when it submits a frame: the last poll before it is the one that released the wait.
 static void tb_on_game_submit(void)
 {
+#if VCFG_DEV_REMOTE
+    wm_flip();
+#endif
     if (!g_status_hooked) return;
     tb_hist(g_tb_exit_p, __atomic_exchange_n(&g_tb_last_p, -1, __ATOMIC_RELAXED));
     tb_hist(g_tb_exit_g, __atomic_exchange_n(&g_tb_last_g, -1, __ATOMIC_RELAXED));
@@ -68,6 +75,9 @@ static int32_t insert_wait_flip_done(uint32_t *p, uint32_t n, int32_t h, uint32_
 
 int32_t sceVideoOutGetFlipStatus_hook(int32_t h, VoFlipStatus *s)
 {
+#if VCFG_DEV_REMOTE
+    wm_status_poll(__builtin_return_address(0));
+#endif
     int32_t r = HOOK_CONTINUE(sceVideoOutGetFlipStatus, int32_t (*)(int32_t, VoFlipStatus *), h, s);
     if (h == g_handle) {
         uint32_t n = __atomic_add_fetch(&g_tb_status_calls, 1u, __ATOMIC_RELAXED);
