@@ -1,5 +1,5 @@
 // UPSMETER (feat120 UPS): how long does the GPU work on the game's own frame? DEV BUILDS ONLY (#if VCFG_DEV_REMOTE).
-// Switch: LOG_DIR/ups_meter, looked for every 2 s on the io thread; absent = one integer test per submit.
+// Switch: LOG_DIR/ups_meter, looked for every 2 s on the io thread; absent or text "0" = one integer test per submit.
 // Every submit of the game gets a time stamp in front (everything before it has finished) and one behind its last command
 // (in front of the flip tail, so before our upscale and generation passes). busy = the sum over the submits of a frame, the
 // gaps in which the GPU waits for the CPU are not in it; span = first stamp to last. A wait INSIDE a submit counts as busy; the
@@ -69,8 +69,8 @@ static int upm_wrap(UpsList *L, uint32_t *count, void **dcb, uint32_t *dcbSz, vo
         tail = ld && nd >= 16u && dcb_mem_ok((uintptr_t)ld, dcbSz[n - 1u]) ? ups_tail_dw(ld, nd) : 0u;
     }
     if (g_upm.num[f] >= UPM_PER_FRAME || (flip_idx >= 0 && !tail)) { g_upm.num[f] = UPM_PER_FRAME + 1u; return 0; }
-    uint8_t *sb = g_upm.ctl + (g_upm.rec++ % UPM_RECS) * 0x80u;
-    g_upm.num[f]++;
+    uint8_t *sb = g_upm.ctl + (__atomic_fetch_add(&g_upm.rec, 1u, __ATOMIC_RELAXED) % UPM_RECS) * 0x80u;
+    __atomic_fetch_add(&g_upm.num[f], 1u, __ATOMIC_RELAXED);
     ((volatile uint64_t *)(void *)sb)[0] = 0; ((volatile uint64_t *)(void *)sb)[1] = 0;
     uint32_t *q = (uint32_t *)(void *)(sb + 0x10u), *p = q;
     if (alone && flip_idx >= 0 && insert_wait_flip_done(p, 7, handle, (uint32_t)flip_idx) == 0) p += 7;
@@ -102,7 +102,9 @@ static void upm_io(uint64_t now)
     if (now < next) return;
     next = now + 2000000ull;
     int fd = sceKernelOpen(LOG_DIR "/ups_meter", 0, 0);
-    if (fd >= 0) sceKernelClose(fd);
-    if (fd >= 0 && !g_upm.ctl) g_upm.ctl = (uint8_t *)alloc_flex_gpu(0x20000u, 0x10000u);
-    g_upm.on = fd >= 0 && g_upm.ctl;
+    char c = 0;
+    if (fd >= 0) { if (sceKernelRead(fd, &c, 1) != 1) c = '1'; sceKernelClose(fd); }
+    int on = fd >= 0 && c != '0';
+    if (on && !g_upm.ctl) g_upm.ctl = (uint8_t *)alloc_flex_gpu(0x20000u, 0x10000u);
+    g_upm.on = on && g_upm.ctl;
 }
