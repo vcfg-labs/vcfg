@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """UNCAP AUTO (feat120 AUTO): the menu row "Unlock FPS" (classic/source/uncap_auto.h, config key uncap_auto).
 
-render_scale.h, render_mode.h, uncap.h, neomap.h and uncap_auto.h are compiled unchanged around a small console (files in
+render_scale.h, ue_scale.h, render_mode.h, uncap.h, neomap.h and uncap_auto.h are compiled unchanged around a small console (files in
 memory with a disk behind them, a clock, a game image of made-up machine code). A "start" is what plugin_load and the io
 thread do. The game's rate, picture and end depend on which of its functions are told "this is a Pro".
 A. the rule: images of random functions, each with a known set of evidence; the candidates have to be the ones, and in the
@@ -41,6 +41,7 @@ def fn(s: str, head: str) -> str:
 
 
 MAIN, UPS, RSCALE, RMODE, UAUTO = read("main.c"), read("upscale.h"), read("render_scale.h"), read("render_mode.h"), read("uncap_auto.h")
+USCALE = read("ue_scale.h")   # render_mode.h uses it for Unreal 4
 RSCALE = RSCALE[:RSCALE.index("static const VoAttr *rs_scanout_note(")]
 heal = MAIN[MAIN.index("/* beta heal core */"):MAIN.index("/* end beta heal core */")]
 gate = MAIN[MAIN.index("/* mem gate core */"):MAIN.index("/* end mem gate core */")]
@@ -158,6 +159,8 @@ static char g_app[8] = "01.00";
 static const char *gv_appver(void) { return g_app; }
 static uint32_t g_tw, g_th, g_td;
 static uint32_t gv_main_target(uint32_t *w, uint32_t *h) { *w = g_tw; *h = g_th; return g_td; }
+static int gv_has_target(uint32_t w, uint32_t h) { return g_tw + 16u - w <= 32u && g_th + 16u - h <= 32u; }   /* one target a frame here */
+static uint32_t gv_target_scans(void) { static uint32_t n; return g_td ? ++n : n; }   /* a new scan every time it is asked */
 static void classic_memo_path(char *p, size_t cap) { snprintf(p, cap, LOG_DIR "/classic-%s.auto", g_title_id); }
 static int classic_memo_read(char *out, size_t cap) { return 0; }
 static uint32_t boot_stage_flips(void) { return g_flips; }
@@ -661,7 +664,7 @@ int main(int argc, char **argv)
 
 def run(name: str, rmode: str, uauto: str) -> tuple[int, str]:
     c, bc = OUT / f"{name}.c", OUT / f"{name}.bc"
-    body = [PRE, heal, gate, "static BetaExpState g_bx;\n", real, marker, ups, '#include "opt_status.h"\n', RSCALE, rmode,
+    body = [PRE, heal, gate, "static BetaExpState g_bx;\n", real, marker, ups, '#include "opt_status.h"\n', RSCALE, USCALE, rmode,
             '#include "uncap.h"\n#include "game_imports.h"\n#include "neomap.h"\n', uauto, T]
     c.write_text("\n".join(body).replace("#pragma once\n", ""), encoding="utf-8", newline="\n")
     r = subprocess.run([str(LLVM / "clang.exe"), "--target=x86_64-pc-windows-msvc", "-O1", "-w", "-I", str(SRC), "-emit-llvm", "-c", str(c), "-o", str(bc)],
