@@ -65,8 +65,8 @@ def test_keep_list_is_the_frame_refusals():
 
 def test_memo_line_starts_with_reason():
     w = body("static void classic_memo_write(const char *why, uint32_t fmt)")
-    # the reason first; a feature may add a field between the numbers and the format (feat120 pool_fallback: " pool=N")
-    assert re.search(r'"%s need=0x%zx free=0x%zx short=0x%zx \(%u\.%uMB\)(?:%s)? fmt=0x%08x %ux%u neo=%d\\n"', w), w
+    # the reason first; a feature may add a field between the numbers and the format (feat120 pool_fallback: " pool=N", memo_retry: " left=N next=N")
+    assert re.search(r'"%s need=0x%zx free=0x%zx short=0x%zx \(%u\.%uMB\)(?:%s){0,2} fmt=0x%08x %ux%u neo=%d\\n"', w), w
     assert 'why ? why : "CANVAS LOWMEM"' in w
     # field lines (TRIAGE-beta18 C1) and the version-dependent reasons
     assert keeps("CANVAS RES need=0x0 free=0x0 short=0x0 (0.0MB) fmt=0x80000000 2560x1440 neo=1")

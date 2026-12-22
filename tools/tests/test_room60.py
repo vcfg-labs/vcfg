@@ -1,0 +1,175 @@
+#!/usr/bin/env python3
+"""ROOM60 (classic/source/room60.h + cv_gov_room_step): in the 60 -> 120 regime the tier follows the measured room between
+the game's own GPU work and the refresh its frame needs.
+
+The real canvas_build + canvas_harvest + cv_gov_* on the harness of test_gpu_governor.py in a closed loop: the game's GPU work
+starts when the previous generated frame comes on screen (CUSA01113, console 2026-12-22: 13.7 ms after it) and takes D, then the
+canvas takes the cost of the tier the governor chose, the pair is shown on the next 8.34 ms refresh, and the monitor's sample
+of the pair reaches the ring two frames later.
+  1  rm_sample: due refresh, late, ours, the room of a frame late by itself.
+  2  D 13.7 (CUSA01113): starts on CHEAP and holds 60, LITE (3.4 ms, 40 fps on the console) is never tried.
+  3  D 8 -> FULL, D 10.5 -> LITE and no probe of FULL; no frame lost on the way up.
+  4  the load rises 8 -> 12 -> 13.7 ms: FULL -> LITE -> CHEAP, each within half a second.
+  5  D 16: nothing fits: off within 2 s, short probes with a growing pause; D 13: generation comes back and stays.
+  6  D 18 (the game alone makes 40 fps): FG stays on, the frames are not charged to it.
+  8  MULTCAP: every tier too dear at x4 -> x2, not off; back to x4 only when the room holds its cost; flag off: as it was.
+  7  FREE30: the 30 fps lock is released only when a verdict switched FG off; main.c: one sample per pair (the first
+     generated frame of an x3 / x4 pair), both lock calls ask, the regime starts for a game of 40 fps or more.
+"""
+from __future__ import annotations
+import os
+import pathlib
+import re
+import sys
+
+HERE = pathlib.Path(__file__).resolve().parent
+ROOT = HERE.parents[1]
+os.environ.setdefault("VCFG_TEST_OUT", str(ROOT / "build" / "tests" / "room60"))
+sys.path.insert(0, str(HERE))
+import test_gpu_governor as G  # noqa: E402
+
+MAIN = r"""
+#define VB 8342u
+#define S 1000000ull
+static const uint32_t cost[4] = { 5700u, 3400u, 1700u, 0u };
+static uint64_t in_tier[4], slow_us, last_slow;
+static uint32_t steps, tiers;
+static uint64_t pm_t;
+static uint32_t lagq[2];
+static void start(void)
+{
+    cv_gov_hfr60_on = 0; cv_gov_reset();
+    reset_session("01.00", 0); strcpy(g_title, "CUSA05571"); strcpy(g_title_id, "CUSA05571"); arm_z_direct(); V.ok = 0;
+    cv_gov_reset(); cv_gov_own60_tier = 4u; cv_gov_own60_backoff = 0u; memset((void *)&cv_room, 0, sizeof(cv_room));
+    cv_gov_cost[0] = cv_gov_cost[1] = cv_gov_cost[2] = 0u; cv_gov_nm_cap = 0u; cv_gov_pin_was = 0u;
+    cv_gov_hfr60_on = 1; cv_gov_own60 = 1u; cv_gov_vb_us = VB; cv_gov_n_mids = 1u; cv_gov_pair_slots = 2u;
+    pm_t = sim_now; lagq[0] = lagq[1] = 0u;
+}
+static void frame(uint32_t d)
+{
+    static uint32_t r = 1u;
+    r = r * 1103515245u + 12345u;
+    uint32_t t = cv_gov_tier, dd = d + (r >> 16) % 400u - 200u;   /* +- 0.2 ms */
+    uint64_t g = pm_t + dd, e = g + cost[t], m = pm_t + 2u * VB;
+    while (m < e + 100u) m += VB;
+    uint32_t dt = (uint32_t)(m - pm_t), smp = t < CV_GOV_OFF ? rm_sample(pm_t, m, g + (r >> 8) % 500u, VB, 2u * VB) : 0u;
+    rm_push(&cv_room, lagq[0]); lagq[0] = lagq[1]; lagq[1] = smp;
+    uint64_t a = sim_now;
+    run_one(dt, cost[t], 10u, 0.f);
+    in_tier[t] += sim_now - a; tiers |= 1u << t;
+    if (dt > 18000u) { slow_us += dt; last_slow = sim_now; }
+    if (cv_gov_tier != t) steps++;
+    pm_t = m;
+}
+static void play(uint32_t d, uint64_t us)
+{
+    uint64_t t0 = sim_now;
+    in_tier[0] = in_tier[1] = in_tier[2] = in_tier[3] = slow_us = last_slow = 0; steps = tiers = 0;
+    while (sim_now - t0 < us) frame(d);
+    if (last_slow) last_slow -= t0;
+    printf("   D %.1f ms: FULL %.1f LITE %.1f CHEAP %.1f OFF %.1f s, below 60 fps %.2f s, steps %u, tier %u\n", d / 1e3,
+           in_tier[0] / 1e6, in_tier[1] / 1e6, in_tier[2] / 1e6, in_tier[3] / 1e6, slow_us / 1e6, steps, cv_gov_tier);
+}
+/* the 30 fps class at 120 Hz, x4 chosen: the game's GPU work takes d, then the canvas; main.c applies the cap */
+static uint32_t capped; static uint64_t cap_t;
+static void frame30(uint32_t d)
+{
+    static const uint32_t c4[4] = { 10900u, 9800u, 9000u, 0u }, c2[4] = { 5900u, 4000u, 3000u, 0u };
+    uint32_t nm = cv_gov_nm_cap ? cv_gov_nm_cap : 3u, c = nm > 1u ? c4[cv_gov_tier] : c2[cv_gov_tier];
+    cv_gov_n_mids = nm; cv_gov_pair_slots = nm > 1u ? 4u : 2u;
+    uint64_t g = pm_t + d, m = pm_t + 4u * VB;
+    while (m < g + c + 100u) m += VB;
+    uint32_t dt = (uint32_t)(m - pm_t);
+    if (cv_gov_tier < CV_GOV_OFF) rm_push(&cv_room, rm_sample(pm_t, m, g, VB, 4u * VB));
+    uint64_t a = sim_now;
+    run_one(dt, c, 10u, 0.f);
+    in_tier[cv_gov_tier] += sim_now - a;
+    if (nm > 1u && cv_gov_nm_cap) { capped++; cap_t = sim_now; }
+    if (dt > 35000u) { slow_us += dt; last_slow = sim_now; }
+    pm_t = m;
+}
+static void play30(uint32_t d, uint64_t us)
+{
+    uint64_t t0 = sim_now;
+    in_tier[0] = in_tier[1] = in_tier[2] = in_tier[3] = slow_us = last_slow = 0; capped = 0u;
+    while (sim_now - t0 < us) frame30(d);
+    printf("   D %.1f ms: FULL %.1f LITE %.1f CHEAP %.1f OFF %.1f s, below 30 fps %.2f s, cap %u (taken %u)\n", d / 1e3,
+           in_tier[0] / 1e6, in_tier[1] / 1e6, in_tier[2] / 1e6, in_tier[3] / 1e6, slow_us / 1e6, cv_gov_nm_cap, capped);
+}
+int main(void)
+{
+    work = fixed_alloc(0x3000000000ull, CV_POOL_BYTES); gpu = fixed_alloc(0x3100000000ull, GPU_SZ);
+    ctl = fixed_alloc(0x3200000000ull, 0x20000u); egoflex = fixed_alloc(0x3300000000ull, 0x180000u);
+    g_gpu = gpu; g_work = work; g_pre_work = work; tail[0] = PKT3(0x10, 63, 0);
+
+    uint32_t s = rm_sample(100000u, 116684u, 113700u, VB, 2u * VB);
+    ASSERT(s && !(s & (RM_LATE | RM_OURS)) && (s & RM_ROOM_MASK) == 2984u);
+    s = rm_sample(100000u, 125026u, 113700u, VB, 2u * VB);
+    ASSERT((s & RM_LATE) && (s & RM_OURS) && (s & RM_ROOM_MASK) == 2984u);
+    s = rm_sample(100000u, 125026u, 118000u, VB, 2u * VB);           /* late by itself, room up to its own refresh */
+    ASSERT((s & RM_LATE) && !(s & RM_OURS) && (s & RM_ROOM_MASK) == 7026u);
+    s = rm_sample(100000u, 133368u, 118000u, VB, 2u * VB);           /* and one refresh more by our work */
+    ASSERT((s & RM_LATE) && (s & RM_OURS));
+    ASSERT(!rm_sample(100000u, 99000u, 98000u, VB, 2u * VB) && !rm_sample(100000u, 400000u, 113700u, VB, 2u * VB));
+
+    printf("2 CUSA01113:\n"); start(); play(13700u, 20 * S);
+    ASSERT(cv_gov_tier == CV_GOV_CHEAP && in_tier[2] > 19 * S && slow_us < S / 10 && !(tiers & 2u));
+    printf("3 room for more:\n"); start(); play(8000u, 12 * S);
+    ASSERT(cv_gov_tier == CV_GOV_FULL && slow_us < S / 10);
+    printf("4 the load rises:\n"); play(12000u, 5 * S);
+    ASSERT(cv_gov_tier == CV_GOV_LITE && steps == 1u && last_slow < S / 2);
+    play(13700u, 5 * S);
+    ASSERT(cv_gov_tier == CV_GOV_CHEAP && steps == 1u && last_slow < S / 2);
+    start(); play(10500u, 12 * S);
+    ASSERT(cv_gov_tier == CV_GOV_LITE && slow_us < S / 10 && !(tiers & (1u << CV_GOV_OFF)));
+    printf("5 nothing fits:\n"); start(); play(16000u, 60 * S);
+    ASSERT(cv_gov_tier == CV_GOV_OFF && slow_us < 3 * S && in_tier[3] > 56 * S);
+    play(13000u, 125 * S);
+    ASSERT(cv_gov_tier == CV_GOV_CHEAP && slow_us < S);
+    printf("6 the game alone is late:\n"); start(); play(18000u, 40 * S);
+    ASSERT(cv_gov_tier != CV_GOV_OFF && in_tier[3] < 4 * S);
+
+    printf("8 x4 too dear at 30 fps, x2 fits:\n"); start(); cv_gov_own60 = 0u; play30(24000u, 90 * S);
+    ASSERT(cv_gov_nm_cap == 1u && capped == 1u && cv_gov_tier == CV_GOV_FULL && !cv_gov_off_all && slow_us < 40 * S);
+    play30(24000u, 200 * S);
+    ASSERT(cv_gov_nm_cap == 1u && !capped && slow_us < S);       /* no way back while the room of x2 is too small for x4 */
+    play30(15000u, 60 * S);
+    ASSERT(cv_gov_nm_cap == 0u && slow_us < S);                  /* a lighter scene: the chosen multiplier again */
+    start(); cv_gov_own60 = 0u; cv_gov_hfr60_on = 0; play30(24000u, 90 * S);
+    ASSERT(cv_gov_nm_cap == 0u && cv_gov_off_all && cv_gov_tier == CV_GOV_OFF);   /* without the flag: as it was */
+    /* FREE30: the 30 fps lock goes only with a verdict "off" of the 30 fps class, with the flag */
+    for (int i = 0; i < 16; i++) {
+        cv_gov_hfr60_on = i & 1; cv_gov_own60_was = (uint32_t)(i >> 1) & 1u; cv_gov_meas = (uint32_t)(i >> 2) & 1u;
+        cv_gov_tier = i & 8 ? CV_GOV_OFF : CV_GOV_LITE;
+        ASSERT(cv_gov_lock_free() == (i == 9));
+    }
+    return 0;
+}
+"""
+
+
+def wiring() -> None:
+    m = (ROOT / "classic" / "source" / "main.c").read_text(encoding="utf-8").replace("\r\n", "\n")
+    i = m.index("rm_push(&cv_room")
+    blk = m[m.rindex("if (cv_gov_hfr60_on && rm_pm", 0, i):i]
+    assert m.count("rm_push(") == 1 and "g_lp.pg < g_lp.pe" in blk and "&cv_gov_own60" in blk
+    locks = [ln for ln in re.sub(r"\n +!cv_gov", " !cv_gov", m).split("\n") if "pace_hz(30);" in ln and "pace_30(void)" not in ln]
+    assert len(locks) == 2 and all(re.search(r"want_fg (?:&& !sp_on )?&& !cv_gov_lock_free\(\)\) pace_hz\(30\);", ln) for ln in locks), locks
+    free = m[m.index("static uint32_t s_free_fast;"):m.index("s_hfr60.regime = 1;")]
+    assert "cv_gov_lock_free() && m3 < 25800u" in free and "g_game_flip_rate < 1" in free and "s_free_fast >= 48u" in free
+    call = m.rindex("lp_on_mid(&g_lp, fs.processTime);", 0, i)
+    assert re.search(r"!IS_MID\(last_buf\) \|\|\s*\(fs\.currentBuffer != last_buf && [^\n]*cv_gov_n_mids[^\n]*<= 1u\)\)\)[^\n]*\n\s*\{\s*uint64_t rm_pm", m[call - 500:call])
+    assert "__atomic_load_n(cv_gov_hfr60_on ? &cv_lp_frame_us : &cv_lp_canvas_us, __ATOMIC_RELAXED)" in m
+    assert "if (em > 2u && cv_gov_nm_cap) em = 2u;" in m[m.index("\nstatic uint32_t fg_eff_mult_now(void)\n"):m.index("\nstatic int32_t hfr_desired_flip_rate(void)\n")]
+    print("7 main.c: OK")
+
+
+def main() -> None:
+    G.C_BODY = G.C_BODY[:G.C_BODY.index("int main(int argc, char **argv)")] + MAIN
+    print(G.run_lli(G.build_bin()), end="")
+    wiring()
+    print("test_room60: OK")
+
+
+if __name__ == "__main__":
+    main()

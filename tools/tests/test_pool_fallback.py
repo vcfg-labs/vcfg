@@ -8,6 +8,7 @@ classic_memo_* functions; mp_place of sysflex.h; gbm_memo_retry of busy_memo.h.
   B  the frame-120 decision on the 28 LOWMEM refusals of the beta20 / 21 packs (free memory as logged): before / after.
   C  the memo: pool=0 is retried once when sysflex.ok says PASS, every way out of that start is safe.
   D  flag off: the same decisions, the same memo line as before.
+  E  memo_retry: classic for N starts after GPU BUSY (4) / LOWMEM (8), then one start tries again; the pause doubles to 64.
 """
 from __future__ import annotations
 import json
@@ -72,7 +73,7 @@ static size_t g_cv_fail_need, g_cv_fail_free, g_cv_fail_short;
 static uint32_t g_cv_short_10th_mb, g_flips = 120, g_bw = 1920, g_bh = 1080;
 static volatile int g_is_neo;
 static int g_auto_canvas = 1, g_canvas_mode = 1, g_safe_done, g_auto_np_tried, g_auto_np_waiting, g_np_slim = 1, g_np_slim_own_flex,
-           g_ss_scan_short, g_cv_720, planner = 1, sysflex_on = 1, res_plan_on = 1, sf_pass_v = 1, scan_refused_v, stages;
+           g_ss_scan_short, g_cv_720, g_safe_active, planner = 1, sysflex_on = 1, res_plan_on = 1, sf_pass_v = 1, scan_refused_v, stages;
 static void *g_pre_mem; static size_t g_pre_size;
 static uint64_t g_cv_np_scan;
 static size_t dm2m, dm64, flexav;
@@ -254,6 +255,60 @@ int main(void)
     classic_memo_retry_check(); ASSERT(!g_memo_retry && fs_memo_on);
     ASSERT(!mem_pool_step2());   /* an armed pool: no step 2, as before */
     printf("D flag off: OK\n");
+
+    /* E: memo_retry (pool_fallback off) */
+    static const char *const why[2] = { "CANVAS GPU BUSY", "CANVAS LOWMEM" };
+    for (int k = 0; k < 2; k++) {
+        unsigned pause = k ? 8u : 4u; char want[40];
+        g_memo_wait = 1; g_memo_retry = g_np_retry = g_memo_busy_try = 0; g_safe_active = 0; fs_nopool = !k;
+        classic_memo_write(why[k], 0x80000000u);
+        for (int round = 0; round < 6; round++) {
+            int starts = 0;
+            snprintf(want, sizeof(want), " left=%u next=%u fmt=", pause, pause); ASSERT(strstr(fs_memo, want));
+            for (;;) {   /* plugin_load of one start after another */
+                g_memo_retry = g_np_retry = g_memo_busy_try = 0;
+                classic_memo_retry_check(); classic_memo_wait_check();
+                if (g_memo_retry) break;
+                ASSERT(classic_memo_read(line, sizeof(line)) && !strncmp(line, why[k], strlen(why[k])) && ++starts < 100);
+            }
+            ASSERT((unsigned)starts == pause && g_memo_retry == 2 && !classic_memo_read(line, sizeof(line)) && !np_strike_read());
+            pause = pause * 2u > 64u ? 64u : pause * 2u;
+            snprintf(want, sizeof(want), " left=%u next=%u fmt=", pause, pause); ASSERT(strstr(fs_memo, want));   /* a crash now: classic */
+            if (round == 1) {   /* native 60 at frame 120: the next start tries again */
+                classic_memo_retry_open(); ASSERT(strstr(fs_memo, " left=0 next="));
+                g_memo_retry = g_np_retry = g_memo_busy_try = 0; classic_memo_wait_check(); ASSERT(g_memo_retry == 2);
+                pause = pause * 2u > 64u ? 64u : pause * 2u;
+            }
+            classic_memo_write(why[k], 0x80000000u);   /* refused / busy again */
+        }
+        ASSERT(pause == 64u);
+        do { g_memo_retry = g_np_retry = 0; classic_memo_wait_check(); } while (!g_memo_retry);
+        g_safe_active = 1; classic_memo_retry_done();   /* the canvas is set up */
+        ASSERT(fs_memo_on == !k);
+        if (!k) {
+            uint64_t t = 1000000; int i;
+            for (i = 0; i < 50; i++) { classic_memo_busy_poll(t, 0u, 1); t += 2000000; }
+            for (i = 0; i < 500; i++) { classic_memo_busy_poll(t, 0u, 0); t += 2000000; }   /* no generation: not counted */
+            ASSERT(fs_memo_on && fs_nopool);
+            for (i = 0; i < 45; i++) { classic_memo_busy_poll(t, 0u, 1); t += 2000000; }
+            ASSERT(!fs_memo_on && !fs_nopool && !g_memo_retry);
+        }
+    }
+    /* a memo of an older build gets the counters; busy again: the memo stays; a read-only disk: classic; other reasons: never */
+    fs_memo_on = 1; g_safe_active = 0; g_memo_retry = g_memo_busy_try = 0;
+    snprintf(fs_memo, sizeof(fs_memo), "CANVAS GPU BUSY need=0x0 free=0x0 short=0x0 (0.0MB) fmt=0x80000000 1920x1080 neo=0\n");
+    classic_memo_wait_check();
+    ASSERT(!g_memo_retry && !strcmp(fs_memo, "CANVAS GPU BUSY need=0x0 free=0x0 short=0x0 (0.0MB) left=3 next=4 fmt=0x80000000 1920x1080 neo=0"));
+    for (int i = 0; i < 4; i++) classic_memo_wait_check();
+    ASSERT(g_memo_retry == 2 && g_memo_busy_try);
+    g_safe_active = 1; classic_memo_busy_poll(1, 1u, 1); classic_memo_retry_done();
+    ASSERT(fs_memo_on && g_memo_busy_try < 0 && strstr(fs_memo, " left=8 next=8 "));
+    fs_memo_on = 1; g_safe_active = 0; g_memo_retry = 0; snprintf(fs_memo, sizeof(fs_memo), "CANVAS LOWMEM left=0 next=8 fmt=0x0 1x1 neo=0");
+    fs_ro = 1; classic_memo_wait_check(); ASSERT(!g_memo_retry && classic_memo_read(line, sizeof(line))); fs_ro = 0;
+    snprintf(fs_memo, sizeof(fs_memo), "CANVAS RES left=0 next=8 fmt=0x0 1x1 neo=0"); classic_memo_wait_check(); ASSERT(!g_memo_retry);
+    ASSERT(!gbm_wait_first("CANVAS FORMAT") && !gbm_wait_first("LATE60 LOWMEM") && !gbm_wait_first(0));
+    g_memo_wait = 0; snprintf(fs_memo, sizeof(fs_memo), "CANVAS LOWMEM left=0 next=8 fmt=0x0 1x1 neo=0"); classic_memo_wait_check(); ASSERT(!g_memo_retry);
+    printf("E memo_retry: OK\n");
     if (g_fail) return 1;
     printf("test_pool_fallback: OK\n");
     return 0;
@@ -269,7 +324,10 @@ def main() -> None:
     act = MAIN_C[MAIN_C.index("static void safe_try_activate(uint32_t handle)\n{"):]
     assert act.index("g_safe_active = 1;\n    if (g_canvas_mode && g_ss_memo_boot)") < act.index("if (g_canvas_mode) classic_memo_retry_done();"), \
         "the memo goes only after a complete set-up"
-    assert act.index("classic_memo_mark('0');") < act.index('safe_refuse("60FPS NATIVE");')
+    assert act.index("classic_memo_retry_open();") < act.index('safe_refuse("60FPS NATIVE");')
+    assert load.index('LOG_DIR "/memo_retry"') < load.index("classic_memo_retry_check(); classic_memo_wait_check(); }") < load.index("classic_memo_read(0, 0)")
+    io = MAIN_C[MAIN_C.index("static void *io_thread"):]
+    assert io.index("classic_memo_busy_poll(") < io.index("gbm_decide(")
     world = NPT.TESTS[:NPT.TESTS.index("int main(void)\n{")]
     world = world.replace("CV_NP_STATE_HERE", NPT.CV_NP_STATE).replace("CV_ADDR_HERE", NPT.CV_ADDR)
     body = STUBS
