@@ -71,9 +71,14 @@ static void sceKernelClose(int fd) { }
 static int dcb_mem_ok(uintptr_t a, size_t n) { return 1; }
 static uint32_t tile_idx_now(void) { return g_attr.tilingMode == 0 ? 10u : 8u; }
 static int32_t insert_wait_flip_done(uint32_t *p, uint32_t n, int32_t h, uint32_t i) { f_wait_idx = (int)i; for (uint32_t k = 0; k < n; k++) p[k] = PKT3(0x10, n - 1, 0) * (k == 0) + (k ? 0xAB000000u + i : 0); return 0; }
-static int32_t f_register(int32_t h, int32_t start, void *const *ad, int32_t n, const VoAttr *at) { f_reg++; f_reg_start = start; f_reg_n = n; f_reg_attr = *at; return 1; }
+static void *f_reg_ad[4]; static size_t f_flex; static int g_safe; static int32_t sceKernelAvailableFlexibleMemorySize(size_t *n) { *n = f_flex; return 0; }
+static int32_t f_register(int32_t h, int32_t start, void *const *ad, int32_t n, const VoAttr *at) { f_reg++; for (int i = 0; i < n && i < 4; i++) f_reg_ad[i] = ad[i]; f_reg_start = start; f_reg_n = n; f_reg_attr = *at; return 1; }
 static int32_t f_status(int32_t h, VoFlipStatus *s);
 #define HOOK_CONTINUE(name, type, ...) f_##name(__VA_ARGS__)
+static uint32_t f_alone, *f_alone_d, f_alone_n; static volatile uint64_t *f_done; static int f_insub;
+static int32_t f_sceGnmSubmitCommandBuffers(uint32_t n, void **d, uint32_t *s, void **c, uint32_t *cs) { f_alone += n; f_alone_d = d[0]; f_alone_n = s[0]; return f_insub == 1 ? 0 : -1; }
+static void vcfg_in_submit_inc(void) { f_insub++; } static void vcfg_in_submit_dec(void) { f_insub--; }
+static void sceKernelUsleep(uint32_t us) { f_now += us; if (f_done) *f_done = 1; }
 #define f_sceVideoOutRegisterBuffers f_register
 #define f_sceVideoOutGetFlipStatus f_status
 static int32_t sceVideoOutGetFlipStatus(int32_t h, VoFlipStatus *s) { return f_status(h, s); }
@@ -142,6 +147,14 @@ int main(int argc, char **argv)
         strcpy(f_text, "80 3 1 1");
         ck(REG(0, 2, a10) && REG(2, 2, a7) && REG(0, 5, a7) && REG(0, 1, a7) && REG(0, 2, apq) && !f_alloc && g_ups.state == 0, "front: 1080p, another start, 5 or 1 buffers, PQ: untouched");
         g_is_neo = 1; ck(REG(0, 2, a7) && !f_alloc && g_ups.state == -1, "front: PS4 Pro refused"); g_is_neo = 0; g_ups.state = 0;
+        ck(vo_register_raw(7, 0, gad, 2, &a7) == 1 && f_reg == 1 && f_reg_ad[0] == gad[0] && f_reg_attr.width == 1280, "raw registration: passed on"); f_reg = 0;
+        f_free = 0x4000000u + 0x800000u; f_flex = 0x1000000u + 0x1000000u; g_safe = 1;
+        ck(!REG(0, 2, a7) && !f_alloc && g_ups.shared && g_ups.state == 2 && at->width == 1920 && f_free == 0x4800000u, "front, shared: too little DirectMemory, ours in FlexibleMemory");
+        ck(vo_register_raw(7, 0, ad, 2, at) == 1 && f_reg_n == 2 && f_reg_ad[0] == gad[0] && f_reg_ad[1] == gad[1] && f_reg_attr.width == 1280 && f_reg_attr.pitchInPixel == 1280, "front, shared: VideoOut gets the game's own set");
+        { void *const all[3] = { ad[0], ad[1], gb[3] }; f_reg = 0; ck(vo_register_raw(7, 0, all, 3, at) < 0 && !f_reg && vo_register_raw(7, 14, all + 2, 1, at) == 1 && f_reg_ad[0] == gb[3] && f_reg_attr.width == 1920, "front, shared: one group with ours refused, our own group passed on"); }
+        { UpsList L; uint32_t n = 2; ck(ups_front_take(&L, 7, &n, D, S, C, CS, 1) && n == 3 && f_wait_idx == 1, "front, shared: the pass is the same"); }
+        memset(&g_ups, 0, sizeof(g_ups)); f_reg = 0; f_wait_idx = -1; f_flex -= 1; ck(REG(0, 2, a7) && g_ups.state == -1, "front, shared: less than 16 MB of FlexibleMemory would be left: refused");
+        memset(&g_ups, 0, sizeof(g_ups)); f_flex = 0x10000000u; g_safe = 0; ck(REG(0, 2, a7) && g_ups.state == -1, "front, shared: not for 2.36"); f_flex = 0; g_ups.state = 0;
         f_free = 0x4000000u + 0x800000u; ck(REG(0, 2, a7) && !f_alloc && g_ups.state == -1, "front: less than 64 MB would be left: refused"); g_ups.state = 0; f_free = 0x40000000u;
         ck(!REG(0, 2, a7) && f_alloc == 1 && 0x40000000u - f_free == 0x1000000u && at->width == 1920 && at->height == 1080 && at->pitchInPixel == 1920 && at->format == a7.format && at->tilingMode == 0
            && ad[0] == (void *)g_ups.mem && ad[1] == (void *)(g_ups.mem + 0x800000), "front: two buffers of ours, 16 MB, 1920x1080 in the game's format");
@@ -156,6 +169,11 @@ int main(int argc, char **argv)
         VoFlipStatus st; f_cur = 1; read_flip_status(7, &st); ck(st.currentBuffer == 1, "front: flip status not mapped");
         UpsList L; uint32_t n = 2; ck(!ups_front_take(&L, 8, &n, D, S, C, CS, 0) && !ups_front_take(&L, 7, &n, D, S, C, CS, 2) && n == 2, "front: another handle or index: untouched");
         io(1, "50 3 1 1"); ck(g_ups.c100 == 50, "front: live sharpness");
+        { uint32_t s0 = g_ups.seq, sl; finish(); sl = (s0 + 1) % UPS_SLOTS; uint8_t *sb = g_ups.ctl + UPS_SLOTS_OFF + sl * UPS_SLOT_BYTES; f_done = (volatile uint64_t *)(void *)(sb + 0x98); uint64_t t0 = f_now;
+          ups_front_vout(7, 1); const uint32_t *t = (const uint32_t *)sb; int lone = f_alone == 1 && g_ups.seq == s0 + 1 && f_now - t0 == 100 && t[0] == (uint32_t)((uintptr_t)gad[1] >> 8) && t[8] == (uint32_t)((uintptr_t)ad[1] >> 8);
+          int flip = 0; for (uint32_t i = 0; i < f_alone_n / 4; i++) flip |= f_alone_d[i] >> 16 == 0x6875;
+          f_done = 0; t0 = f_now; ups_front_vout(7, 0); ck(lone && !flip && !f_insub && f_alone == 2 && f_now - t0 >= 40000 && f_now - t0 <= 40100, "front, VideoOutSubmitFlip: one buffer alone, waited for, given up after 40 ms");
+          ups_front_vout(8, 0); ups_front_vout(7, 2); ck(f_alone == 2, "front, VideoOutSubmitFlip: another handle or index: nothing"); for (uint32_t i = 0; i < UPS_SLOTS; i++) g_ups.busy[i] = 0; }
         ck(REG(0, 2, a10) && g_ups.fn == 0 && !ups_front_take(&L, 7, &n, D, S, C, CS, 0), "front: the game goes to 1080p: its own buffers, no pass");
         ck(!REG(0, 2, a7) && f_alloc == 1 && g_ups.fn == 2, "front: back at 720p: the same memory"); ck(REG(0, 3, a7) && g_ups.fn == 0, "front: more buffers than allocated: untouched"); return bad; }
     /* C, D, E */
@@ -217,7 +235,7 @@ def main():
             fails += 1
     # the wiring in main.c: one call site, behind the integer test
     ok = MAIN_C.count("ups_take(") == 1 and "if (__atomic_load_n(&g_ups.want, __ATOMIC_RELAXED) &&\n        ups_take(" in MAIN_C
-    ok = ok and MAIN_C.count("ups_front_take(") == 1 and "if (g_ups.fn && ups_front_take(" in MAIN_C and MAIN_C.count("ups_front_register(") == 1
+    ok = ok and MAIN_C.count("ups_front_take(") == 1 and "if (g_ups.fn && ups_front_take(" in MAIN_C and MAIN_C.count("ups_front_register(") == 1 and MAIN_C.count("if (g_ups.fn) ups_front_vout(") == 1
     print("ok  " if ok else "FAIL", "main.c: one call site for each order, behind the flag")
     sys.exit("FAILED" if fails or not ok else print("PASS"))
 

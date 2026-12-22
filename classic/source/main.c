@@ -13320,6 +13320,7 @@ int32_t sceVideoOutSubmitFlip_hook(int32_t handle, int32_t index, uint32_t mode,
         if (g_vt_hooked && g_vt_n >= VT_N) vt_dump();
         return vr;
     }
+    if (g_ups.fn) ups_front_vout(handle, (uint32_t)index);   // UPSCALE, front order
     gv_note_submit(4, 0, NULL);
 
     uint64_t dt_enter_us = g_vo_last_submit_enter_t ? (t_hook_in - g_vo_last_submit_enter_t) : 33366ull;
@@ -14228,8 +14229,7 @@ int32_t sceVideoOutRegisterBuffers_hook(int32_t handle, int32_t startIndex, void
             }
         }
     }
-    int32_t rn = HOOK_CONTINUE(sceVideoOutRegisterBuffers, int32_t (*)(int32_t, int32_t, void *const *, int32_t, const VoAttr *),
-                               handle, startIndex, addresses, bufferNum, attr);
+    int32_t rn = vo_register_raw(handle, startIndex, addresses, bufferNum, attr);
     if (rn >= 0 && startIndex == 0) g_game_attr_slot = rn;
     if (rn >= 0 && startIndex == 0 && g_og2_active &&
         og2_game_reregistered(handle, attr, g_game_idx_hi > bufferNum ? g_game_idx_hi : bufferNum))
