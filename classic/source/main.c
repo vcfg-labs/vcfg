@@ -7039,9 +7039,10 @@ static void safe_try_activate(uint32_t handle)
            "64K 0x%zx 2M 0x%zx\n", g_flips, g_pre_mem ? "held" : "given back to the game by a valve", g_pre_size,
            g_pre_mem_phys, dm_avail(0x10000), dm_avail(0x200000));
 #ifdef CV_10BIT_FORMAT
-    // HFR60T: a native-60 start gets here only at 100 / 120 Hz (60FPS NATIVE above). The canvas is the same at any rate; its
-    // cost at 60 fps is the governor's business
-    if (g_auto_canvas && g_canvas_mode && !g_cv_10bit && (!g_detected_60fps || cv_gov_hfr60_on) &&
+    // At any rate: a start at ~60 fps gets here only at 100 / 120 Hz (60FPS NATIVE above), and an 8-bit game of that kind has
+    // the canvas there as well. It used to be refused here, and the memo made every later start classic 2.36 (CUSA09171: a
+    // logo at 60, then 45 in 1080p and no FG). What it costs at 60 fps is the governor's business
+    if (g_auto_canvas && g_canvas_mode && !g_cv_10bit &&
         (!g_is_neo || pro_cv_ok) && g_bw == 1920u && g_bh == 1080u &&
         g_t_dfmt == 9u && g_cv_scanout_fmt == CV_10BIT_FORMAT) {
         g_cv_10bit = 1;

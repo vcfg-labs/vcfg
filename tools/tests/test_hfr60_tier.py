@@ -123,7 +123,7 @@ def gate() -> None:
     m = (ROOT / "classic" / "source" / "main.c").read_text(encoding="utf-8").replace("\r\n", "\n")
     fn = m[m.index("static void safe_try_activate(uint32_t handle)\n{"):]
     i60 = fn.index("if (g_auto_canvas && g_canvas_mode && g_detected_60fps && !hfr_allows_60fps_fg()) {")
-    cond = re.search(r"if \((g_auto_canvas && g_canvas_mode && !g_cv_10bit && .*?)\) \{\n", fn, re.S)[1]
+    cond = re.search(r"if \((g_auto_canvas && g_canvas_mode && !g_cv_10bit &&\s.*?)\) \{\n", fn, re.S)[1]
     assert i60 < fn.index(cond), "60FPS NATIVE is decided first: below 100 Hz a native-60 start never reaches the format step"
     expr = re.sub(r"\s+", " ", cond).replace("&&", " and ").replace("||", " or ").replace("!=", " NE ").replace("!", " not ").replace(" NE ", "!=")
     expr = re.sub(r"(\d+)u", r"\1", expr)
@@ -132,7 +132,7 @@ def gate() -> None:
     for flag in (0, 1):
         for d60 in (0, 1):
             got = bool(eval(expr, {}, dict(base, g_detected_60fps=d60, cv_gov_hfr60_on=flag)))
-            assert got == bool(flag or not d60), (flag, d60, got)
+            assert got, (flag, d60, got)   # 8-bit games never needed the flag here; since 2026-12-22 neither do 10-bit ones
     assert not eval(expr, {}, dict(base, g_detected_60fps=1, cv_gov_hfr60_on=1, g_cv_scanout_fmt=0x88740000)), "HDR PQ stays refused"
     assert m.count("cv_gov_own60 = (uint32_t)__atomic_load_n(&g_hfr_60_regime, __ATOMIC_RELAXED);") == 2, "both flip paths report the regime"
     print("6 the 10-bit gate: OK")

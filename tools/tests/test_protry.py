@@ -280,8 +280,8 @@ def grab(src, pat, what):
 e_fmt_new = grab(sta, r"if \(g_canvas_mode && \((\(g_is_neo && !pro_cv_ok\) \|\| g_bw != 1920u \|\| g_bh != 1080u \|\| !cv_dfmt_ok\(g_t_dfmt, g_cv_scanout_fmt\))\)\) \{",
                  "the canvas format condition")
 e_fmt_old = "g_is_neo || g_bw != 1920u || g_bh != 1080u || !cv_dfmt_ok(g_t_dfmt, g_cv_scanout_fmt)"
-# hfr60_tier (2026-12-22): the ~60 fps start takes the step too with the flag; the Neo term under test is unchanged
-e_10_new = grab(sta, r"!g_cv_10bit && \(!g_detected_60fps \|\| cv_gov_hfr60_on\) &&\s*(\(!g_is_neo \|\| pro_cv_ok\)) && g_bw == 1920u", "the 10-bit step-3 term")
+# 2026-12-22: the ~60 fps start takes the step too (it gets there at 100 / 120 Hz only); the Neo term under test is unchanged
+e_10_new = grab(sta, r"!g_cv_10bit &&\s*(\(!g_is_neo \|\| pro_cv_ok\)) && g_bw == 1920u", "the 10-bit step-3 term")
 e_10_old = "!g_is_neo"
 e_fw_new = grab(sta, r"\"CANVAS HDR PQ\" :\s*(\(g_is_neo && !pro_cv_ok && !g_pro_auto\)) \? \"CANVAS NEO\"", "the fwhy term")
 e_fw_old = "g_is_neo"

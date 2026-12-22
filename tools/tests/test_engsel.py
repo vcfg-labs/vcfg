@@ -777,9 +777,10 @@ static void frame120_gate(void)
     g_safe_active = 1; g_mbuf_state = 1;
 }
 /* the game reaches frame 120 at 60 or 30 fps with a 2_10_10_10 1920x1080 scanout; toast = the one message on screen */
+static uint32_t scan_fmt = CV_10BIT_FORMAT;
 static void frame120(int fps60, char *toast, size_t cap)
 {
-    g_bw = 1920; g_bh = 1080; g_attr.format = g_cv_scanout_fmt = CV_10BIT_FORMAT; g_t_dfmt = 9u;
+    g_bw = 1920; g_bh = 1080; g_attr.format = g_cv_scanout_fmt = scan_fmt; g_t_dfmt = 9u;
     g_cv_10bit = g_auto_10bit_used = g_safe_active = g_ladder_native60 = 0; g_detected_60fps = fps60;
     g_cv_fail_need = g_cv_fail_free = g_cv_fail_short = 0; g_cv_short_10th_mb = 0;
     g_mbuf_state = !g_canvas_mode; g_inject_on = 8; g_inert_reason[0] = trace[0] = 0;
@@ -800,27 +801,33 @@ static void case_09171(void)
     ini(FGP_AUTO, 0, 60, 2); boot(); frame120(1, t, sizeof(t));
     CHECK(g_canvas_mode && !get(MEMO) && !strcmp(g_inert_reason, "INERT: SAFE 60FPS NATIVE"));   /* 60 Hz: as before, no memo */
     CHECK(!strcmp(t, "VCFG: already 60 fps - FG starts if it drops to 30") && strstr(trace, "LADDER step 5 (native_60fps): "));
+    /* at 120 Hz the canvas takes it, without a flag file and without a memo (until 2026-12-22 it was refused: CANVAS FORMAT) */
     ini(FGP_AUTO, 1, 120, 4); boot(); frame120(1, t, sizeof(t));
-    CHECK(g_canvas_mode && !g_safe_active && !strcmp(g_inert_reason, "INERT: SAFE CANVAS FORMAT") && g_ladder_native60);
-    CHECK(get(MEMO) && !strcmp(get(MEMO), MEMO_LINE) && !get(NOPOOL));   /* the file the console has */
+    CHECK(g_canvas_mode && g_safe_active && g_cv_10bit && !get(MEMO) && !get(NOPOOL) && strstr(boot_log, "(~60 fps)"));
+    /* what the canvas cannot take is still classic 2.36 from the next start: the same game in HDR PQ */
+    scan_fmt = 0x88740000u;
+    boot(); frame120(1, t, sizeof(t));
+    CHECK(g_canvas_mode && !g_safe_active && !strcmp(g_inert_reason, "INERT: SAFE CANVAS HDR PQ") && g_ladder_native60);
+    CHECK(get(MEMO) && !strcmp(get(MEMO), "CANVAS HDR PQ need=0x0 free=0x0 short=0x0 (0.0MB) fmt=0x88740000 1920x1080 neo=0\n") && !get(NOPOOL));
     printf("D start 1 (120 Hz x4): '%s'\n   %s", t, strstr(trace, "LADDER") ? strstr(trace, "LADDER") : "no LADDER line\n");
     CHECK(strstr(t, "restart the game for FG (classic 2.36)"));
-    CHECK(strstr(trace, "LADDER step 4 (classic_memo): canvas failed (CANVAS FORMAT: ") && strstr(trace, "restart the game for FG (classic 2.36); late60 armed"));
+    CHECK(strstr(trace, "LADDER step 4 (classic_memo): canvas failed (CANVAS HDR PQ: ") && strstr(trace, "restart the game for FG (classic 2.36); late60 armed"));
     boot(); frame120(1, t, sizeof(t));
     CHECK(!g_canvas_mode && !g_np.on && !native60_blocks_fg());   /* classic, 60 -> 120 allowed */
     printf("D start 2 (120 Hz x4): '%s'\n   %s", t, strstr(trace, "LADDER") ? strstr(trace, "LADDER") : "no LADDER line\n");
-    CHECK(strstr(trace, "LADDER step 4 (classic_236): classic 2.36 from plugin_load (memo: CANVAS FORMAT") && strstr(t, "classic 2.36 active"));
+    CHECK(strstr(trace, "LADDER step 4 (classic_236): classic 2.36 from plugin_load (memo: CANVAS HDR PQ") && strstr(t, "classic 2.36 active"));
     /* back to 60 Hz: still classic, inert at 60 fps, FG when the game drops to 30 */
     ini(FGP_AUTO, 0, 60, 2); boot(); frame120(1, t, sizeof(t));
     CHECK(!g_canvas_mode && native60_blocks_fg() && !strcmp(t, "VCFG: already 60 fps - FG starts if it drops to 30"));
     /* the explicit NEW tries the canvas again; its refusal promises no restart, because NEW never reads the memo */
     ini(FGP_NEW, 1, 120, 4); boot(); frame120(1, t, sizeof(t));
     CHECK(g_canvas_mode && !g_safe_active && !strstr(t, "restart the game"));
+    scan_fmt = CV_10BIT_FORMAT;
     /* the same scanout at ~30 fps: the canvas takes it (ladder step 3), no refusal and no memo */
     fresh("CUSA09171", 0, 1);
     ini(FGP_AUTO, 1, 120, 4); boot(); frame120(0, t, sizeof(t));
     CHECK(g_canvas_mode && g_safe_active && g_cv_10bit && !get(MEMO));
-    /* hfr60_tier: the native-60 start at 120 Hz takes the same step; at 60 Hz nothing changes */
+    /* hfr60_tier changes nothing here: the native-60 start at 120 Hz takes the same step, at 60 Hz it stays native */
     cv_gov_hfr60_on = 1;
     fresh("CUSA09171", 0, 1);
     ini(FGP_AUTO, 0, 120, 4); boot(); frame120(1, t, sizeof(t));
