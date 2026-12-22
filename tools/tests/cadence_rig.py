@@ -134,6 +134,7 @@ static void gpu_step(int64_t dt)
 static struct { int framegen, fps_lock, fg_mult, target_hz, pace_order, dbg_rec_shift, present_copy, preset; } g_cfg;
 static uint64_t g_freq = 1000000000ull;
 static volatile int g_out_hz = 60;
+static struct { int on, lock, route; } g_ff;   /* Force FG: the lock is set for it, the player's own values are kept here */
 static int g_fg_off, g_canvas_mode = 1, g_nmid = 1, g_ov_only, g_auto_route = 1, g_mbase = 4, g_ngame = 3, g_nbuf = 16;
 static volatile uint32_t g_eff_mult = 2u, g_last_sub_mult = 1u;
 static volatile int g_hfr_60_regime;
@@ -523,7 +524,9 @@ int main(int argc, char **argv)
     g_pll_period_q8 = hz == 120 ? ((8341u << 8) | 171u) : hz == 100 ? (10000u << 8) : ((16683u << 8) | 85u);
     g_vb_win_q8 = (uint32_t)(vb_us * 256.0 + 0.5);
     g_cfg.framegen = 1; g_cfg.fps_lock = (int)A("fps_lock", 30); g_cfg.fg_mult = (int)A("mult", 2); g_cfg.target_hz = hz;
-    g_auto_route = (int)A("auto", 1); g_nmid = (int)A("nmid", 1); g_canvas_mode = (int)A("canvas", 1);
+    g_auto_route = (int)A("auto", 1);
+    if ((int)A("force_fg", 0)) { g_ff.on = 1; g_ff.lock = g_cfg.fps_lock; g_ff.route = g_auto_route; g_cfg.fps_lock = 30; g_auto_route = 0; }
+    g_nmid = (int)A("nmid", 1); g_canvas_mode = (int)A("canvas", 1);
     g_game_flip_rate = (int)A("game_rate", 0); pace_timer_cfg = (int)A("timer", 0); g_cfg.pace_order = (int)A("pace_order", 0);
     nbuf_game = g_ngame = (int)A("nbuf", 3);
     int inflight = (int)A("inflight", 2);

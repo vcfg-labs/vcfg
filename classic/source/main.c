@@ -1033,7 +1033,8 @@ static int __attribute__((unused)) fg60_step(fg60_t *s, int fg_setup, uint32_t f
 /* end fg60 core */
 /* forcefg core (host-tested: tools/tests/test_forcefg.py). force_fg = 1 in config-<CUSA>.ini: frame generation also on a
    game that runs a stable native 60. The game is paced to 30 by the player's fps_lock = 30 path (fps_lock 30,
-   g_auto_route 0: pace_hz(30) / the FG pairs) and FG generates up to 60. The native-60 decisions (frame-120
+   g_auto_route 0: pace_hz(30) / the FG pairs) and FG generates up to 60; at 120 Hz the game keeps its own rate
+   (player_lock30). The native-60 decisions (frame-120
    auto-detect, fg60 LEAVE, late60 at 60 class, dev late60_test) then leave g_detected_60fps at 0, so the frame-120
    ladder never takes its native_60fps step and late60 / LADDER 60->30 never has to bring FG back. Only while FG is
    on: every safety block ends the override, and then force_fg behaves as if it were off (a native 60 stays 60):
@@ -10194,6 +10195,12 @@ static uint64_t pll_queued_real_us(int32_t handle, uint32_t vb_us, uint32_t *pen
     if (pending) *pending = (uint32_t)fs.flipPendingNum;
     return v;
 }
+// The player's own FPS lock 30. Force FG sets the same lock (forcefg_sync_do) for a 60 Hz output; at 120 Hz a 60 fps game
+// is better off with 60 + 60 than held for 30 + 30, so there only what g_ff keeps as the player's counts.
+static int player_lock30(void)
+{
+    return g_ff.on ? g_ff.lock == 30 && !g_ff.route : g_cfg.fps_lock == 30 && !g_auto_route;
+}
 // >= 100 Hz: the flip queue holds the game. A pair of n_gen generated frames is started when the pairs before it have
 // nearly left the queue (VideoOut takes 6 flips), or earlier when the GPU needs that long to have it ready in time, but
 // never before the canvas of the pair before is finished. It runs BEFORE the pair is built: waiting between the build and
@@ -10205,7 +10212,7 @@ static uint64_t pll_queued_real_us(int32_t handle, uint32_t vb_us, uint32_t *pen
 // pair of 3 every 8 s), a late one moves it back. The two limits lie apart: jitter does not move the place to and fro.
 // x2_per_us is the time per pair, taken only when the pair before was not held. A game faster than 4 refreshes is not
 // held, over 40 fps it loses the second flip too (g_x2_once). A long row of holds hides the game's own speed, so it ends by
-// itself. Under the player's 30 lock every faster game is held, and one that is held only briefly counts as one of 4.
+// itself. Under the player's own 30 lock every faster game is held, and one that is held only briefly counts as one of 4.
 // A long hold there would hide a limiter of the game's own for good (it needs only one fast moment to begin): now and then a
 // pair comes one refresh early, and a game that takes 4 refreshes all the same is not held any more.
 // No other hold for such a pair: never 0, the pair timer stays out.
@@ -10237,7 +10244,7 @@ static uint32_t hfr_fifo_wait(int32_t handle, uint32_t n_gen, int planned)
     uint32_t ready = g_canvas_mode ? pll_ready_us(n_gen) : 0u, need = g_canvas_mode ? ready + PLL_LEAD_US : 0u;
     if (x2 && x2_t0_us && t0 - x2_t0_us < 8u * (uint64_t)vb_us) {
         uint32_t per = (uint32_t)(t0 - x2_t0_us);
-        int lock30 = g_cfg.fps_lock == 30 && !g_auto_route, takes4;
+        int lock30 = player_lock30(), takes4;
         if (x2_hold_us <= (lock30 ? 2u * X2_EDGE_US : 0u)) x2_per_us = x2_per_us ? (x2_per_us * 15u + per) / 16u : per;
         if (lock30 || x2_per_us > 3u * vb_us + vb_us / 8u) g_x2_once = 0u;
         else if (x2_per_us < 3u * vb_us + vb_us / 16u) g_x2_once = 1u;
@@ -10251,13 +10258,13 @@ static uint32_t hfr_fifo_wait(int32_t handle, uint32_t n_gen, int planned)
         if (!lock30 && x2_row >= 150u && due > now + ready) { due -= vb_us; x2_row = 0u; }
         x2_try = lock30 && !takes4 && x2_row >= x2_pause && due > now + ready + vb_us + 2u * X2_EDGE_US;
         if (x2_try) { due -= vb_us; x2_row = 0u; }
-    } else { x2_per_us = x2_row = x2_hold_us = g_x2_once = x2_try = 0u; x2_pause = 32u; }
+    } else { x2_per_us = x2_row = x2_hold_us = x2_try = 0u; g_x2_once = 1u; x2_pause = 32u; }   // one flip until the time per pair is known
     uint32_t flips = x2 ? hfr_mid_refreshes() : n_gen;              // flips before the real one
     uint32_t want = planned ? __atomic_load_n(&g_sp_mult, __ATOMIC_RELAXED) : 0u;   // flips of the planner's usual pair
     if (planned) (void)pll_queued_real_us(handle, vb_us, &pend);
     uint64_t room_us = planned ? slotplan_room_until(t0, vb_us, pend + want) : 0ull;   // until then room is waited for
     uint32_t lim = planned ? SP_FIFO - 2u :                         // room for a pair of one: normally no wait
-                   n_gen >= 3u ? (g_nmid >= 4 ? 1u : 2u) : 3u;
+                   n_gen >= 3u ? (g_nmid >= 4 ? 1u : 2u) : x2 && g_x2_once ? 1u : 3u;
     for (;; now = sceKernelGetProcessTime()) {
         if (!g_canvas_mode || !canvas_release_blocked()) {
             uint64_t real = pll_queued_real_us(handle, vb_us, &pend);

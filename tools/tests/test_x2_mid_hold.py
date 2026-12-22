@@ -119,6 +119,29 @@ class TestX2MidHold(unittest.TestCase):
                     self.assertGreater(real.get(2, 0), 0.95 * sum(real.values()))
                     self.assertLess(m["lat"], steady + 1.5)      # as if the limiter had been there from the start
 
+    def test_force_fg_does_not_hold_a_faster_game(self) -> None:
+        """force_fg sets the same 30 lock; at 120 Hz only the player's own one holds the game."""
+        for early in (0, 1):
+            for fps in (60, 57, 45):
+                with self.subTest(early=early, fps=fps):
+                    cpu = 6000 if fps == 60 else 1e6 / fps - 300
+                    mid, _, r, m = self.holds(120, trace(cpu, 5500, 200, 200), mult=2, nmid=3, force_fg=1, early=early)
+                    self.assertEqual(set(mid), {1})
+                    self.assertGreater(m["fps"], fps - 0.5)
+                    self.assertAlmostEqual(m["pics"], 2 * m["fps"], delta=0.2)
+                    if fps == 60:
+                        self.assertLess(m["lat"], 40.0)      # 38.6 before the generated frame was flipped twice
+            with self.subTest(early=early, game="33.333 ms limiter"):
+                mid, real, r, m = self.holds(120, trace(6000, 5500, 200, 200), mult=2, nmid=3, force_fg=1, early=early,
+                                             limit_us=33333.3)
+                self.assertGreater(real.get(2, 0), 0.95 * sum(real.values()))
+                self.assertLess(m["lat"], 37.0)
+            with self.subTest(early=early, game="60 fps, the player's own 30 lock under force_fg"):
+                _, real, r, m = self.holds(120, trace(6000, 5500, 200, 200), mult=2, nmid=3, force_fg=1, auto=0,
+                                           early=early)
+                self.assertGreater(real.get(2, 0), 0.97 * sum(real.values()))
+                self.assertAlmostEqual(m["fps"], 29.97, delta=0.1)
+
     def test_slower_games_keep_two_refreshes(self) -> None:
         mid, real, _, m = self.holds(120, trace(41300, 8000, 800, 800), mult=2, nmid=3)     # 24 fps: pairs of 5
         self.assertEqual(set(mid), {2})
