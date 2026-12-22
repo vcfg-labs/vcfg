@@ -144,6 +144,7 @@ static volatile uint32_t g_pll_period_q8 = (16683u << 8) | 85u, g_pll_t_interp_q
 static volatile uint32_t g_pair_slots = 2u, g_pll_t_permille = 500u, g_pll_lock;
 static volatile uint32_t g_last_pace_us, g_unpaced_frame_us = 33366u, g_osd_frame_ms_x10;
 static volatile uint32_t cv_gov_vb_us = 16683u, cv_gov_n_mids = 1u, cv_gov_pair_slots = 2u, cv_gov_hold_now;
+static volatile uint32_t cv_gov_own60;   /* HFR60T (canvas_live.h): the hooks tell the governor the 60 -> 120 regime */
 static uint32_t g_pll_shortened, g_ema_frame_us = 33366u, g_cpu_ema_us, g_dt_ring[3] = { 33366u, 33366u, 33366u };
 static uint64_t g_pair_next, g_pace_next, g_dbl_frames;
 static int64_t g_pace_off;
