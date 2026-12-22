@@ -9371,6 +9371,7 @@ static void upm_io(uint64_t now);           // ups_meter.h
 #endif
 static void rs_io_tick(uint64_t now);   // render_scale.h
 static void uc_io_tick(uint64_t now);   // uncap.h
+static void neo_io_tick(uint64_t now);  // neomap.h
 #if VCFG_DEV_REMOTE
 static void wm_tick(uint64_t now);      // waitmap.h
 #endif
@@ -9415,6 +9416,7 @@ static void *io_thread(void *arg)
 #endif
         rs_io_tick(sceKernelGetProcessTime());   // render_scale.h, once a second: the verdict of a render mode start, Unreal 4's percentage
         uc_io_tick(sceKernelGetProcessTime());   // uncap.h: the game's own frame limit (flag LOG_DIR/uncap)
+        neo_io_tick(sceKernelGetProcessTime());  // neomap.h: the places that ask "is this a Pro?" (flag LOG_DIR/neomap)
 #if VCFG_DEV_REMOTE
         wm_tick(sceKernelGetProcessTime());
 #endif
@@ -13908,6 +13910,8 @@ static void upsrep_note(const char *where);   // ups_report.h (dev): how often t
 #include "render_scale.h"   // RSCALE: the game's own 1920x1080 constants (flag LOG_DIR/render_scale, off by default)
 #include "render_mode.h"    // RENDER MODE: the menu row "Render scale" on top of it (config key render_mode, off by default)
 #include "uncap.h"          // UNCAP: the frame limit a game puts on itself (flag LOG_DIR/uncap, off by default)
+#include "game_imports.h"   // the game's own calls of a system function, found in its image
+#include "neomap.h"         // NEOMAP: where the game asks "is this a Pro?" (flag LOG_DIR/neomap, off by default)
 
 int32_t sceVideoOutRegisterBuffers_hook(int32_t handle, int32_t startIndex, void *const *addresses, int32_t bufferNum, const VoAttr *attr)
 {
@@ -16605,6 +16609,7 @@ s32 attr_public __attribute__((force_align_arg_pointer)) plugin_load(s32 argc, c
     STAGE("hooks installed");
     rs_boot();   // LOG_DIR/render_scale or render_mode > 0 only: before the game runs and creates its render targets
     uc_boot();   // LOG_DIR/uncap only (uncap.h)
+    neo_boot();  // LOG_DIR/neomap only (neomap.h)
 #if VCFG_DEV_REMOTE
     padhook_install();   // dev build with LOG_DIR/pad_hook only: next to the other hooks, before the game reads the pad
     voev_install();      // dev build with LOG_DIR/voev or LOG_DIR/voev_<CUSA> only: the game's video-out events (avtrace_voev.h)
