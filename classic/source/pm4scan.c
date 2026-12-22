@@ -2411,7 +2411,9 @@ uint32_t pm4_sync(const uint32_t *p, uint32_t ndw, uint32_t from, uint32_t windo
             if (PKT_TYPE(h) == 2u) { q++; k++; continue; }                   // filler
             if (PKT_TYPE(h) != 3u || (h & 0xFCu) || !pm4_known_op(PKT_OP(h))) break;
             uint32_t n = (PKT_OP(h) == OP_NOP && PKT_COUNT(h) == 0x3FFFu) ? 1u : PKT_COUNT(h) + 2u;
-            if (n > ndw - q) break;
+            // The low half of an address reads as a header as well: 0xD3895000 = DMA_DATA of 5003 dwords, and the chain goes on where
+            // it lands. DMA_DATA has six dwords behind its header, and only a NOP is longer than a register file (0x400).
+            if (n > ndw - q || (PKT_OP(h) == 0x50u && n != 7u) || (n > 0x402u && PKT_OP(h) != OP_NOP)) break;
             q += n; k++;
         }
         if (k >= chain || (k > 0 && q == ndw)) return s;                     // the chain (or the buffer's end)

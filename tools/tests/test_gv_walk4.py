@@ -173,7 +173,12 @@ int main(void)
         for (uint32_t s = 0; s < ncmd; s++) {
             uint32_t at = pm4_sync(cmd, ncmd, s, 1024u, 8u);
             if (at == ~0u) { none++; continue; }
-            if (!start[at]) bad++;
+            if (!start[at] && ++bad <= 3u) {   /* say where: host addresses in the stream change from run to run */
+                uint32_t b = at; while (!start[b]) b--;
+                printf("J3 offset %u: %u dw inside the packet %08x at %u:", s, at - b, cmd[b], b);
+                for (uint32_t k = b; k < b + 12u && k < ncmd; k++) printf(" %08x", cmd[k]);
+                printf("\n");
+            }
             if (at - s > maxd) maxd = at - s;
         }
         printf("J3 pm4_sync from %u offsets: %u inside a packet, %u not found, farthest %u dw\n", ncmd, bad, none, maxd);
