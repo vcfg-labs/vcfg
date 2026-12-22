@@ -66,3 +66,33 @@ static inline void slot_plan_step(SlotPlan *s, const SlotIn *in)
     s->drain = m == 1 && n * 256 - span > band;
     s->n = (uint32_t)n; s->m = (uint32_t)m; s->p = (uint32_t)(n - m);
 }
+
+// A pair of m + 1 flips needs as many free places in VideoOut's queue. When the game hands its frame over earlier than that,
+// the hook can wait for them, but only a game with a limiter of its own makes up for the wait. So it is tried: the game's
+// time per pair without waiting, then with it; when it grew by more than 1/128 (0.25 fps of 30) there is no waiting for
+// longer and longer. The time without waiting is measured again every SP_ROOM_AGAIN pairs: waiting hides a faster game.
+#define SP_ROOM_SETTLE 6u
+#define SP_ROOM_LEN    16u
+#define SP_ROOM_AGAIN  1024u
+typedef struct {
+    uint64_t from_us;                // hand-over that began the measured row of pairs
+    uint32_t n, lack, len;           // pairs in this row, those without room, its length after settling
+    uint32_t base_us, good, back;    // time per pair without waiting; pairs waited for since; the last pause
+    int on;                          // 1: wait for room
+} SpRoom;
+static inline int sp_room_step(SpRoom *r, uint64_t now_us, int lack)
+{
+    if (!r->len || (r->from_us && now_us - r->from_us > 60000000ull)) { r->n = r->lack = 0u; r->on = 0; r->len = r->back = 2u * SP_ROOM_LEN; }
+    if (r->n <= SP_ROOM_SETTLE) r->from_us = now_us;
+    r->lack += lack != 0;
+    if (r->n++ < SP_ROOM_SETTLE + r->len) return r->on;
+    uint32_t per = (uint32_t)((now_us - r->from_us) / r->len);
+    if (!r->on) {
+        r->base_us = per; r->good = 0u; r->len = SP_ROOM_LEN;
+        r->on = r->lack * 4u >= r->n;                                   // else there is room anyway
+    } else if (per > r->base_us + r->base_us / 128u) {
+        r->on = 0; r->back = r->back < 512u ? r->back * 2u : 1024u; r->len = r->back;
+    } else if ((r->good += r->len) >= SP_ROOM_AGAIN) { r->on = 0; r->back = 2u * SP_ROOM_LEN; r->len = SP_ROOM_LEN; }
+    r->n = r->lack = 0u;
+    return r->on;
+}

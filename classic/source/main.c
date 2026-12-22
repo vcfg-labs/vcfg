@@ -10182,6 +10182,18 @@ static uint64_t pll_queued_real_us(int32_t handle, uint32_t vb_us, uint32_t step
 // never before the canvas of the pair before is finished. It runs BEFORE the pair is built: waiting between the build and
 // the submit (as it was) left a game that is faster than its pairs with a busy canvas, a native frame every second time.
 // planned: the slot planner makes a pair that fits, right after this. Returns the time waited, us (0: started at once).
+// How long the planner may wait for room in the flip queue (process time, us; 0: not at all). Its pacer holds a game with a
+// cap until g_sp_next + the period anyway: as much of that hold as is needed comes before the submit instead, and the game
+// goes on at the same time. A game with a limiter of its own: sp_room_step finds out whether the wait costs it anything.
+static SpRoom g_sp_room;
+static uint64_t slotplan_room_until(uint64_t now_us, uint32_t vb_us, uint32_t flips)
+{
+    if (!g_freq || !g_sp_next) return 0ull;
+    int64_t left = (int64_t)(g_sp_next + vb_ticks(g_freq, refresh_period_q8(), slotplan_n_min())) - (int64_t)sceKernelGetProcessTimeCounter();
+    left = left * 1000000 / (int64_t)g_freq - 1000;                 // the build and the submit themselves
+    if (left > (int64_t)vb_us) { g_sp_room.len = 0u; return now_us + (uint64_t)left; }
+    return sp_room_step(&g_sp_room, now_us, flips > SP_FIFO) ? now_us + 3u * vb_us : 0ull;
+}
 static uint32_t hfr_fifo_wait(int32_t handle, uint32_t n_gen, int planned)
 {
     static int stuck;                      // the queue or the canvas stood still: no more waiting until it moves again
@@ -10191,11 +10203,15 @@ static uint32_t hfr_fifo_wait(int32_t handle, uint32_t n_gen, int planned)
     uint32_t lim = planned ? SP_FIFO - 2u :                         // room for a pair of one: normally no wait
                    n_gen >= 3u ? (g_nmid >= 4 ? 1u : 2u) : n_gen == 2u ? 3u : step == 2u ? 1u : 3u;
     uint64_t t0 = sceKernelGetProcessTime(), now = t0, need = g_canvas_mode ? pll_ready_us(n_gen) + PLL_LEAD_US : 0u;
+    uint32_t want = planned ? __atomic_load_n(&g_sp_mult, __ATOMIC_RELAXED) : 0u;   // flips of the planner's usual pair
+    if (planned) (void)pll_queued_real_us(handle, vb_us, step, &pend);
+    uint64_t room_us = planned ? slotplan_room_until(t0, vb_us, pend + want) : 0ull;   // until then room is waited for
     for (;; now = sceKernelGetProcessTime()) {
         if (!g_canvas_mode || !canvas_release_blocked()) {
             uint64_t real = pll_queued_real_us(handle, vb_us, step, &pend);
             if (!real) pend = cc_pending_flips();
-            if (pend + n_gen + 1u <= SP_FIFO && (!real || pend <= lim || now + need >= real + step * vb_us)) { stuck = 0; break; }
+            if (pend + n_gen + 1u <= SP_FIFO && (!real || pend <= lim || now + need >= real + step * vb_us) &&
+                (now >= room_us || pend + want <= SP_FIFO)) { stuck = 0; break; }
         }
         if (now - t0 > 100000ull) stuck = 1;
         if (stuck) break;
