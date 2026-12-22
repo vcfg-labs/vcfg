@@ -184,8 +184,13 @@ static int rs_write(const RsCand *c, uint32_t w, uint32_t h)
 // in the read-only data, the code that takes its address, the writable addresses that code names; and once the start-up
 // code has run, the one of them that has this shape. Nothing in the code is changed, only the two floats are held.
 #define RS_UE_MAX 32
-typedef struct { uintptr_t at[RS_UE_MAX]; uint32_t n, names, uses; } RsUe;   // at: writable addresses near a use, nearest first
-static const uint8_t *rs_ue_name(const uint8_t *a, const uint8_t *hi)
+#define RS_UE_NAMES 8   // a linker that does not merge strings leaves one copy per source file that uses the name
+typedef struct {
+    uintptr_t name[RS_UE_NAMES];
+    uintptr_t at[RS_UE_MAX];      // writable addresses near a use, the nearest first
+    uint32_t n, names, uses;
+} RsUe;
+static void rs_ue_name(RsUe *u, const uint8_t *a, const uint8_t *hi)
 {
     static const char name[] = "r.ScreenPercentage";   // UTF-16 in the game, with its end
     const uint8_t *end = hi - 2 * sizeof(name) - 16;
@@ -198,11 +203,10 @@ static const uint8_t *rs_ue_name(const uint8_t *a, const uint8_t *hi)
             const uint8_t *p = a + k - 1;
             size_t i = 0;
             while (i < sizeof(name) && p[2 * i] == (uint8_t)name[i] && p[2 * i + 1] == 0u) i++;
-            if (i == sizeof(name)) return p;
+            if (i == sizeof(name) && u->names < RS_UE_NAMES) u->name[u->names++] = (uintptr_t)p;
         }
         a += 16;
     }
-    return 0;
 }
 // The address a "lea / mov r64, [rip + d32]" or "mov [rip + d32], r64" at p names, 0 = none.
 static uintptr_t rs_rip(const uint8_t *p)
@@ -218,7 +222,7 @@ static void rs_ue_near(RsUe *u, const uint8_t *q, uintptr_t wlo, uintptr_t whi)
     if (u->n < RS_UE_MAX) u->at[u->n++] = t;
 }
 // Every use of the name in the code [lo, hi); [wlo, whi) = the writable segment.
-static void rs_ue_uses(RsUe *u, const uint8_t *lo, const uint8_t *hi, const uint8_t *name, uintptr_t wlo, uintptr_t whi)
+static void rs_ue_uses(RsUe *u, const uint8_t *lo, const uint8_t *hi, uintptr_t wlo, uintptr_t whi)
 {
     for (uint32_t rex = 0x48u; rex <= 0x4Cu; rex += 4u) {
         const uint8_t *a = lo, *end = hi - lo > 64 ? hi - 32 : lo;
@@ -228,7 +232,11 @@ static void rs_ue_uses(RsUe *u, const uint8_t *lo, const uint8_t *hi, const uint
             if (!m) break;
             for (int k = 0; k < 16; k++) {
                 const uint8_t *p = a + k;
-                if (!(m >> k & 1u) || rs_rip(p) != (uintptr_t)name) continue;
+                if (!(m >> k & 1u)) continue;
+                uintptr_t t = rs_rip(p);
+                uint32_t i = 0;
+                while (i < u->names && u->name[i] != t) i++;
+                if (i == u->names) continue;
                 u->uses++;
                 for (int d = 4; d <= 160; d++) {
                     if (p + d + 7 <= hi) rs_ue_near(u, p + d, wlo, whi);
@@ -318,18 +326,17 @@ static int rs_flag(RsCmd *c)   // 0 = no flag file
 static void rs_ue_boot(const OrbisKernelModuleInfo *mi)
 {
     uint64_t t0 = sceKernelGetProcessTime();
-    const uint8_t *text = (const uint8_t *)mi->segmentInfo[0].address, *name = 0;
+    const uint8_t *text = (const uint8_t *)mi->segmentInfo[0].address;
     uintptr_t wlo = 0, whi = 0;
     for (uint32_t s = 0; s < mi->segmentCount && s < 4u; s++) {
         const uint8_t *lo = (const uint8_t *)mi->segmentInfo[s].address;
         size_t len = mi->segmentInfo[s].size;
         if (len <= 256u || !vcfg_va_readable((uintptr_t)lo, 16)) continue;
         if (mi->segmentInfo[s].prot & 2) { wlo = (uintptr_t)lo; whi = wlo + len; }
-        else if (!name) name = rs_ue_name(lo, lo + len);
+        else rs_ue_name(&g_rs_ue, lo, lo + len);
     }
-    if (name && whi) rs_ue_uses(&g_rs_ue, text, text + mi->segmentInfo[0].size, name, wlo, whi);
-    g_rs_ue.names = name != 0;
-    rs_log("unreal 4: name %s, %u uses, %u addresses near them, %u us\n", name ? "found" : "not found", g_rs_ue.uses, g_rs_ue.n,
+    if (g_rs_ue.names && whi) rs_ue_uses(&g_rs_ue, text, text + mi->segmentInfo[0].size, wlo, whi);
+    rs_log("unreal 4: %u names, %u uses, %u addresses near them, %u us\n", g_rs_ue.names, g_rs_ue.uses, g_rs_ue.n,
            (unsigned)(sceKernelGetProcessTime() - t0));
 }
 // io thread, every pass; mode "pct" only: the flag again once a second, the variable when the game has made it.

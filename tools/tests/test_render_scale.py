@@ -83,9 +83,8 @@ static RsUe U;
 static void ue_scan(void)
 {
     memset(&U, 0, sizeof(U));
-    const uint8_t *nm = rs_ue_name(img + NAMES, img + VARS);
-    U.names = nm != 0;
-    if (nm) rs_ue_uses(&U, img + CODE, img + NAMES, nm, (uintptr_t)(img + VARS), (uintptr_t)(img + HEAP));
+    rs_ue_name(&U, img + NAMES, img + VARS);
+    if (U.names) rs_ue_uses(&U, img + CODE, img + NAMES, (uintptr_t)(img + VARS), (uintptr_t)(img + HEAP));
 }
 static void ue_noise(void)
 {
@@ -123,6 +122,14 @@ static void unreal(void)
         CHECK(!rs_ue_value(&U, rd), "unreal %%d: 0 taken for a percentage", k);
         object(o, HEAP + 0x100, 0x300, 100.0f, 100.0f);
         CHECK(!rs_ue_value(&U, rd), "unreal %%d: a value outside its variable", k);
+        /* two copies of the name; the first one is only looked up by other code */
+        ue_noise();
+        name16(n, "r.ScreenPercentage"); name16(n + 0x400, "r.ScreenPercentage");
+        rip(c + 0x700, "488d35", n); q = rip(c, "488d3d", o); rip(q, "488d35", n + 0x400);
+        object(o, HEAP + 0x100, 0x48, 100.0f, 100.0f);
+        ue_scan();
+        v = (const float *)rs_ue_value(&U, rd);
+        CHECK(U.names == 2u && U.uses == 2u && v == (const float *)(img + HEAP + 0x148), "unreal %%d: the second copy of the name", k);
         /* only a longer name, or the name in plain ASCII */
         ue_noise();
         name16(n, "r.ScreenPercentageX"); memcpy(img + n + 100, "r.ScreenPercentage", 19);
