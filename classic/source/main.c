@@ -9170,6 +9170,7 @@ static void ses_collect(VcfgSession *s, uint64_t now_us)
     s->gf_rung = g_gf_rung >= 0 ? g_gf_rung : VS_NA;
 }
 
+static void rs_io_tick(uint64_t now);   // render_scale.h
 static void *io_thread(void *arg)
 {
     (void)arg;
@@ -9205,6 +9206,7 @@ static void *io_thread(void *arg)
         opt_status_tick(sceKernelGetProcessTime());
         vs_io_tick(sceKernelGetProcessTime(), ses_collect);   // session summary: at once, then every 30 s
         REM_IO_TICK(sceKernelGetProcessTime());   // dev builds only: LOG_DIR/remote.txt (rec / stop / play / quit)
+        rs_io_tick(sceKernelGetProcessTime());   // render_scale.h: Unreal 4 mode of the flag LOG_DIR/render_scale
         PH_CALL(ph_io_tick());   // physhm probe (stage A): once, off unless /data/bb_probe/physhm_probe lists the title
         SF_CALL(sf_io_tick());   // sysflex probe (beta21 1a): once per boot at g_flips >= 150, mem_on(MEM_SYSFLEX_PROBE)
         pool_io_tick(sceKernelGetProcessTime());   // [pool] memory state line (pool_log)

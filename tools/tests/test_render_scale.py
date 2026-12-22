@@ -8,7 +8,9 @@ A. every form a pair takes is found once, with the right two addresses: a variab
 B. random images: the 16-byte steps find exactly what a byte-by-byte search finds, at every alignment and at the end.
 C. the scan of a writable segment stops in .bss and does not read past the stop (reading takes memory from the game).
 D. tag sizes: all 360 numbers differ, stay below 1920x1080, and survive an engine that rounds up to 16 x 8.
-E. the command line of the flag file: scan / tag / set, and nothing for anything else.
+E. the command line of the flag file: scan / tag / set / pct, and nothing for anything else.
+F. Unreal 4, an image in small: from the name r.ScreenPercentage to the two floats of its variable, for both forms of
+   the start-up code; nothing before that code ran, for a longer name, a neighbouring variable or a wrong shape.
 """
 import json
 import pathlib
@@ -48,6 +50,75 @@ static void one(const char *name, const char *hex, size_t at, int text, int kind
     if (kind && L.n == 1u)
         CHECK(L.c[0].kind == kind && L.c[0].w == (uintptr_t)(img + at + dw) && L.c[0].h == (uintptr_t)(img + at + dh),
               "%%s: kind %%d w %%+d h %%+d", name, L.c[0].kind, (int)(L.c[0].w - (uintptr_t)(img + at)), (int)(L.c[0].h - (uintptr_t)(img + at)));
+}
+/* an Unreal 4 image in small: code at 0, names at NAMES, variables at VARS; the two "heap" blocks are the variables' own */
+enum { CODE = 0x1000, NAMES = 0x9000, VARS = 0x10000, HEAP = 0x18000, UEND = 0x20000 };
+static int rd(uintptr_t va, size_t n) { return va >= (uintptr_t)img && va + n <= (uintptr_t)img + UEND; }
+static size_t rip(size_t at, const char *op, size_t to)      /* op = rex, opcode, modrm */
+{
+    put(at, op);
+    int32_t d = (int32_t)(to - (at + 7)); memcpy(img + at + 3, &d, 4);
+    return at + 7;
+}
+static void name16(size_t at, const char *n) { do { img[at++] = (uint8_t)*n; img[at++] = 0; } while (*n++); }
+static void object(size_t o, size_t var, size_t val, float a, float b)      /* what the start-up code leaves behind */
+{
+    uintptr_t p = (uintptr_t)(img + var); memcpy(img + o + 8, &p, 8);
+    p = (uintptr_t)(img + var + val); memcpy(img + o + 16, &p, 8);
+    memcpy(img + var + val, &a, 4); memcpy(img + var + val + 4, &b, 4);
+}
+static RsUe U;
+static void ue_scan(void)
+{
+    memset(&U, 0, sizeof(U));
+    const uint8_t *nm = rs_ue_name(img + NAMES, img + VARS);
+    U.names = nm != 0;
+    if (nm) rs_ue_uses(&U, img + CODE, img + NAMES, nm, (uintptr_t)(img + VARS), (uintptr_t)(img + HEAP));
+}
+static void ue_noise(void)
+{
+    static const uint8_t al[8] = { 0x48, 0x8D, 0x05, 0x4C, 0x00, 0x2E, 0x72, 0x89 };
+    for (size_t i = 0; i < UEND; i++) img[i] = i < HEAP ? al[rand() & 7] : 0;
+    memset(img + VARS, 0, HEAP - VARS);
+}
+static void unreal(void)
+{
+    const float *v;
+    for (int k = 0; k < 40; k++) {
+        size_t c = CODE + 0x200 + (size_t)(rand() %% 0x6000), n = NAMES + 0x100 + 2u * (size_t)(rand() %% 0x1000), o = VARS + 0x100 + 8u * (size_t)k;
+        /* the call form: lea rdi, object; lea rsi, name; the neighbour r.Other = 100.0 is registered right after it */
+        ue_noise();
+        name16(n, "r.ScreenPercentage"); name16(n + 100, "r.ScreenPercentageX");
+        size_t q = rip(c, "488d3d", o); q = rip(q, "488d35", n); q = rip(q, "488d15", n + 100); put(q, "e800000000"); q += 5;
+        q = rip(q, "488d3d", o + 64); rip(q, "488d35", n + 100);
+        ue_scan();
+        CHECK(U.names && U.uses == 1u && U.n >= 2u, "unreal %%d: name %%u, %%u uses, %%u addresses", k, U.names, U.uses, U.n);
+        CHECK(!rs_ue_value(&U, rd), "unreal %%d: a value before the start-up code ran", k);
+        object(o + 64, HEAP + 0x400, 0x48, 100.0f, 100.0f);
+        object(o, HEAP + 0x100, 0x48, 100.0f, 100.0f);
+        v = (const float *)rs_ue_value(&U, rd);
+        CHECK(v == (const float *)(img + HEAP + 0x148), "unreal %%d: the call form", k);
+        /* inlined: stores of the variable and of the value pointer, 60 bytes after the name */
+        ue_noise();
+        name16(n, "r.ScreenPercentage");
+        rip(c, "488d35", n); rip(c + 60, "488905", o + 8); rip(c + 67, "48890d", o + 16);
+        object(o, HEAP + 0x100, 0x60, 83.0f, 83.0f);
+        ue_scan();
+        v = (const float *)rs_ue_value(&U, rd);
+        CHECK(v == (const float *)(img + HEAP + 0x160), "unreal %%d: the inlined form", k);
+        /* the value is not a percentage: another variable */
+        object(o, HEAP + 0x100, 0x60, 0.0f, 0.0f);
+        CHECK(!rs_ue_value(&U, rd), "unreal %%d: 0 taken for a percentage", k);
+        object(o, HEAP + 0x100, 0x300, 100.0f, 100.0f);
+        CHECK(!rs_ue_value(&U, rd), "unreal %%d: a value outside its variable", k);
+        /* only a longer name, or the name in plain ASCII */
+        ue_noise();
+        name16(n, "r.ScreenPercentageX"); memcpy(img + n + 100, "r.ScreenPercentage", 19);
+        rip(c, "488d35", n); rip(c + 7, "488d3d", o);
+        ue_scan();
+        CHECK(!U.names && !U.uses, "unreal %%d: a longer name was taken", k);
+        if (bad > 5) return;
+    }
 }
 int main(void)
 {
@@ -121,6 +192,8 @@ int main(void)
                 if (rs_untag(a + ra, b + rb) != (int)k) { CHECK(0, "tag %%u: %%ux%%u reads as %%d", k, a + ra, b + rb, rs_untag(a + ra, b + rb)); ra = 99; break; }
     }
     CHECK(rs_untag(1920, 1080) == -1 && rs_untag(1920, 1088) == -1 && rs_untag(1280, 720) == -1 && rs_untag(960, 540) == -1, "a normal size reads as a tag");
+    /* F */
+    unreal();
     /* E */
     RsCmd c;
     rs_parse("scan\n", &c); CHECK(c.mode == 1, "scan");
@@ -128,8 +201,9 @@ int main(void)
     rs_parse("tag 12 40", &c); CHECK(c.mode == 2 && c.lo == 12 && c.hi == 40, "tag 12 40: %%u..%%u", c.lo, c.hi);
     rs_parse("set 7 1280x720\n", &c); CHECK(c.mode == 3 && c.nset == 1 && c.set[0] == 7 && c.w == 1280 && c.h == 720, "set 7");
     rs_parse("set 7,9,30 1600x900", &c); CHECK(c.mode == 3 && c.nset == 3 && c.set[2] == 30 && c.w == 1600, "set 7,9,30");
-    static const char *no[] = { "", "1", "set", "set 7", "set 7 1280", "set 7 100x100", "set 7 3840x2160", "set 400 1280x720", "off" };
-    for (int i = 0; i < 9; i++) { rs_parse(no[i], &c); CHECK(c.mode == 0, "\"%%s\" gives mode %%d", no[i], c.mode); }
+    rs_parse("pct 67\n", &c); CHECK(c.mode == 4 && c.pct == 67, "pct 67: mode %%d %%u", c.mode, c.pct);
+    static const char *no[] = { "", "1", "set", "set 7", "set 7 1280", "set 7 100x100", "set 7 3840x2160", "set 400 1280x720", "off", "pct", "pct 10", "pct 120" };
+    for (int i = 0; i < 12; i++) { rs_parse(no[i], &c); CHECK(c.mode == 0, "\"%%s\" gives mode %%d", no[i], c.mode); }
     printf("%%u pairs in the random images; %%d failures\n", total, bad);
     return bad != 0;
 }
