@@ -301,6 +301,23 @@ static int wm_hook(int i, uintptr_t fn, void *hk, const char *name)
     lg("WAITMAP: %s %s (reason %d at +%u, first bytes %s)\n", ok ? "hooked" : "NOT hooked", name, bad, (unsigned)at, hex);
     return ok;
 }
+// The code around an address from the memory map: at plugin_load the console's module list holds the game's own modules only
+// (3 of them), neither this plugin nor the system libraries. A hook of ours may have split a library's code into several
+// mappings, so executable neighbours without a gap belong to it.
+static int wm_code(uintptr_t a, uintptr_t *lo, uintptr_t *hi)
+{
+    static OrbisKernelVirtualQueryInfo q;
+    *lo = *hi = a;
+    for (int side = 0; side < 2; side++)
+        for (int i = 0; i < 64; i++) {
+            uintptr_t at = side ? *hi : *lo - (i > 0);   // the mapping of a itself, then the one below / above
+            memset(&q, 0, sizeof(q));
+            if (sceKernelVirtualQuery((const void *)at, 0, &q, sizeof(q)) != 0 || !(q.unk04 & 4) ||
+                at < (uintptr_t)q.unk01 || at >= (uintptr_t)q.unk02) break;
+            if (side) *hi = (uintptr_t)q.unk02; else *lo = (uintptr_t)q.unk01;
+        }
+    return *hi > a;
+}
 // plugin_load, after voev_install (the game has not started yet). With LOG_DIR/voev as well, sceKernelWaitEqueue stays with it.
 static void wm_install(void)
 {
@@ -316,10 +333,15 @@ static void wm_install(void)
         mi.size = sizeof(mi);
         if (sceKernelGetModuleInfo(list[i], &mi) != 0) continue;
         uintptr_t lo = (uintptr_t)mi.segmentInfo[0].address, hi = lo + mi.segmentInfo[0].size;
-        if (!strcmp(mi.name, "eboot.bin")) { g_wm_img = lo; g_wm_img_hi = hi; }
+        if (!strcmp(mi.name, "eboot.bin")) { g_wm_img = lo; g_wm_img_hi = hi; continue; }
         for (int k = 0; k < 4; k++) if (in[k] >= lo && in[k] < hi) { g_wm_lo[k] = lo; g_wm_hi[k] = hi; }
     }
-    if (!g_wm_lo[0] || !g_wm_lo[1]) { lg("WAITMAP: this plugin or libkernel not found among %u modules, nothing hooked\n", (unsigned)nm); return; }
+    for (int k = 0; k < 4; k++) {
+        if (!g_wm_lo[k] && !wm_code(in[k], &g_wm_lo[k], &g_wm_hi[k])) g_wm_lo[k] = g_wm_hi[k] = 0;
+        lg("WAITMAP: code of %s: %llx..%llx\n", k == 0 ? "this plugin" : k == 1 ? "libkernel" : k == 2 ? "libSceVideoOut" : "libSceGnmDriver",
+           (unsigned long long)g_wm_lo[k], (unsigned long long)g_wm_hi[k]);
+    }
+    if (!g_wm_lo[0] || !g_wm_lo[1]) { lg("WAITMAP: this plugin or libkernel not found (%u modules), nothing hooked\n", (unsigned)nm); return; }
     g_wm_main = scePthreadGetthreadid();
     int n = 0;
     n += wm_hook(WM_H_EQ, (uintptr_t)sceKernelWaitEqueue, (void *)&wm_eq_hook, "sceKernelWaitEqueue");

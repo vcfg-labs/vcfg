@@ -74,6 +74,7 @@ typedef uint32_t OrbisKernelUseconds;
 typedef int OrbisKernelModule;
 typedef struct { void *address; uint32_t size; int32_t prot; } Seg;
 typedef struct { size_t size; char name[256]; Seg segmentInfo[4]; uint32_t segmentCount; } OrbisKernelModuleInfo;
+typedef struct { void *unk01, *unk02; int64_t offset; int32_t unk04; } OrbisKernelVirtualQueryInfo;
 typedef struct { int unused; } Ps4Stat;
 typedef struct { void *StubPtr; } Detour;
 typedef struct { uint64_t count; } VoVblankStatus;
@@ -120,7 +121,9 @@ static int g_nhk;
 static void *vcfg_hook_install(Detour *d, uint64_t fn, void *hk, const char *name)
 { d->StubPtr = (void *)(uintptr_t)fn; snprintf(g_hk[g_nhk].name, 40, "%s", name); g_hk[g_nhk++].hk = hk; return hk; }
 static void *hook_of(const char *n) { for (int i = 0; i < g_nhk; i++) if (!strcmp(g_hk[i].name, n)) return g_hk[i].hk; return 0; }
-static int sceKernelGetModuleList(OrbisKernelModule *l, size_t n, size_t *a) { (void)n; for (int i = 0; i < 5; i++) l[i] = i; *a = 5; return 0; }
+// as on the console: the list at plugin_load holds the game's own modules, not the plugin and no system library
+static int sceKernelGetModuleList(OrbisKernelModule *l, size_t n, size_t *a) { (void)n; l[0] = 0; *a = 1; return 0; }
+static int sceKernelVirtualQuery(const void *a, int f, OrbisKernelVirtualQueryInfo *q, size_t n);
 static int sceKernelGetModuleInfo(OrbisKernelModule m, OrbisKernelModuleInfo *i);
 #include "uncap_wait.h"
 #include "waitmap.h"
@@ -130,13 +133,21 @@ int32_t sceVideoOutIsFlipPending(int32_t h) { (void)h; return 0; }
 int nanosleep(const struct timespec *a, struct timespec *b) { (void)a; (void)b; return 0; }   // = nanosleep_stub
 static int sceKernelGetModuleInfo(OrbisKernelModule m, OrbisKernelModuleInfo *i)
 {   // the whole test is the game; the plugin and the system libraries are one byte each: no return address lies in them
-    static const char *const name[5] = { "eboot.bin", "vcfg_classic.prx", "libkernel.sprx", "libSceVideoOut.sprx", "libSceGnmDriver.sprx" };
-    const uintptr_t at[5] = { (uintptr_t)&wm_install - 0x1000000u, (uintptr_t)&wm_install, (uintptr_t)sceKernelUsleep,
-                              (uintptr_t)sceVideoOutGetVblankStatus, (uintptr_t)sceGnmSubmitDone };
-    uintptr_t a = at[m];
-    strcpy(i->name, name[m]);
-    i->segmentInfo[0].address = (void *)a; i->segmentInfo[0].size = m == 0 ? 0x2000000u : 1u;
+    (void)m;
+    strcpy(i->name, "eboot.bin");
+    i->segmentInfo[0].address = (void *)((uintptr_t)&wm_install - 0x1000000u); i->segmentInfo[0].size = 0x2000000u;
     return 0;
+}
+static int sceKernelVirtualQuery(const void *a, int f, OrbisKernelVirtualQueryInfo *q, size_t n)
+{
+    const uintptr_t at[4] = { (uintptr_t)&wm_install, (uintptr_t)sceKernelUsleep, (uintptr_t)sceVideoOutGetVblankStatus, (uintptr_t)sceGnmSubmitDone };
+    (void)f; (void)n;
+    for (int k = 0; k < 4; k++) if ((uintptr_t)a == at[k]) { q->unk01 = (void *)at[k]; q->unk02 = (void *)(at[k] + 1u); q->unk04 = 5; return 0; }
+    // a library in three mappings (a hook has split it), its data behind it, not executable
+    static const uintptr_t lib[5] = { 0x10000u, 0x14000u, 0x18000u, 0x20000u, 0x24000u };
+    for (int k = 0; k < 4; k++) if ((uintptr_t)a >= lib[k] && (uintptr_t)a < lib[k + 1]) {
+        q->unk01 = (void *)lib[k]; q->unk02 = (void *)lib[k + 1]; q->unk04 = k == 1 ? 7 : k == 3 ? 3 : 5; return 0; }
+    return -1;
 }
 // "vblank" of uncap_wait.h: a game with work_us of its own work a frame that keeps itself at every Nth refresh. kind 0 waits
 // N times on the queue, 1 = N times with sceVideoOutWaitVblank, 2 = by the counter inside the event, 3 = on a thread that does
@@ -214,6 +225,9 @@ int main(int argc, char **argv)
         for (int on = 0; on < 2; on++) { game(0, 4, 8341, 9000, on); game(0, 4, 8341, 3000, on); game(0, 1, 16683, 9000, on); }
         return 0;
     }
+    { uintptr_t lo, hi, at[3] = { 0x10000u, 0x15000u, 0x1FFFFu };
+      for (int i = 0; i < 3; i++) { int ok = wm_code(at[i], &lo, &hi); printf("CODE %d %llx..%llx\n", ok, (unsigned long long)lo, (unsigned long long)hi); }
+      printf("CODE %d %d\n", wm_code(0x21000u, &lo, &hi), wm_code(0x30000u, &lo, &hi)); }
     wm_install();
     wm_tick(g_t);
     printf("OFF hooks %d\n%s", g_nhk, g_out); g_out[0] = 0;
@@ -299,6 +313,9 @@ class Host(unittest.TestCase):
 
     def test_census(self):
         out = self.run_c()
+        # a library that a hook has split into three mappings is one piece; data and holes are not code
+        self.assertEqual(out[:4], ["CODE 1 10000..20000"] * 3 + ["CODE 0 0"])
+        out = out[4:]
         self.assertEqual(out[0], "OFF hooks 0")
         self.assertEqual(out[1], "WAITMAP: off (no /data/bb_probe/waitmap)")
         self.assertEqual(out[2], "ON hooks 14")
