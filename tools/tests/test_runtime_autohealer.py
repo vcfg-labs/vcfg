@@ -112,7 +112,9 @@ def test_classic_adapt_ini_roundtrip() -> None:
     c_path = out_dir / "runtime_autohealer_c_test.c"
     bc_path = out_dir / "runtime_autohealer_c_test.bc"
 
-    c_source = f"""#include <stdint.h>
+    c_source = f"""#define _INC_STDIO   /* busy_memo.h includes stdio.h; this harness has its own snprintf and files */
+#define _STDIO_H 1
+#include <stdint.h>
 #include <stddef.h>
 #include <stdarg.h>
 #include "menu_combo.h"
