@@ -19,6 +19,7 @@ import hashlib
 import json
 import os
 import pathlib
+import re
 import shutil
 import subprocess
 import sys
@@ -244,12 +245,22 @@ def main() -> int:
             capture_output=True,
         )
 
-        # 8. check_pkg_keys.py: refuses all-zero repo default, refuses missing Monocypher, accepts real key
+        # 8. check_pkg_keys.py: refuses an all-zero header, refuses missing Monocypher, accepts the repo's and a new key
+        # (1035f9c put the real beta public keys into launcher/src/update_keys.h, which was all zero before)
         tp_real = ROOT / "launcher" / "third_party"
+        repo_hdr = ROOT / "launcher" / "src" / "update_keys.h"
+        zero_hdr = base / "zero_keys.h"
+        zero_txt = re.sub(r"0x[0-9a-fA-F]{2}\b", "0x00", repo_hdr.read_text(encoding="utf-8"))
+        assert zero_txt.count("0x00") >= 64
+        zero_hdr.write_text(zero_txt, encoding="utf-8")
         assert check_pkg_keys.main([
-            "--keys-header", str(ROOT / "launcher" / "src" / "update_keys.h"),
+            "--keys-header", str(zero_hdr),
             "--third-party", str(tp_real),
-        ]) != 0, "check_pkg_keys must fail on default all-zero update_keys.h"
+        ]) != 0, "check_pkg_keys must fail on an all-zero update_keys.h"
+        assert check_pkg_keys.main([
+            "--keys-header", str(repo_hdr),
+            "--third-party", str(tp_real),
+        ]) == 0, "check_pkg_keys must accept the keys of the repo"
 
         real_hdr = base / "configured_keys.h"
         real_hdr.write_bytes((keys_dir / "update_keys_snippet.h").read_bytes())
