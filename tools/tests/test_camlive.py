@@ -26,6 +26,7 @@ _spec = importlib.util.spec_from_file_location("test_camtrust", HERE / "test_cam
 CT = importlib.util.module_from_spec(_spec)
 _spec.loader.exec_module(CT)
 T = CT.T
+T.own_out("camlive")
 SRC = T.SRC
 INC = CT.INC
 
