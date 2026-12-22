@@ -3,7 +3,8 @@
 // which one of them is changed, and what a start has taught about it. Unreal Engine 4 has no such places. There the code that
 // reads r.ScreenPercentage gets 83 / 75 / 67 instead (ue_scale.h), the only candidate of its list, number 0, from the first
 // frame on: the game goes on scanning out 1920x1080 and scales its own picture up, so the upscaler stays off and the verdict
-// asks for a target of the size alone (in a menu the 1920x1080 one may have the most draws). No such code found, or its page does not open: the variable is held live (rs_io_tick), without a record.
+// asks for a target of the size alone (in a menu the 1920x1080 one may have the most draws). No such code found, or its page
+// does not open: the variable is held live (rs_io_tick), without a record.
 //
 // One place (candidate) is changed per start, the best ranked one that has not failed, at the size the player asked for.
 // Before the change the record gets a mark ("open"). After RM_FLIPS frames the io thread decides:
