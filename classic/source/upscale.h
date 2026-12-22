@@ -7,6 +7,11 @@
 // Everything behind it - both generators, the overlay, the pacers, 100 / 120 Hz - sees a game with a 1080p scan-out. The
 // game's own "buffer i has left the screen" wait protects our buffer i, so no ring, index or status mapping is needed.
 //
+// FRONT, SHARED: a game that leaves no 8 MB of DirectMemory per buffer. Our 1080p buffers then live in FlexibleMemory, which
+// cannot be scanned out: the plugin works on them, but VideoOut keeps the game's own low-resolution buffers under the same
+// indices (vo_register_raw), so a real frame is enlarged by the display controller and a generated one comes from the canvas.
+// Only for the canvas (g_safe): 2.36 registers its buffers in one group with the game's. The overlay is not on real frames.
+//
 // RING (generation BEFORE the upscale). One place, gnm_submit_and_flip_raw, through which every flip of the Gnm path goes:
 // a flip of a low-resolution buffer - real or generated - becomes: the game's command buffers without their flip tail, our
 // pass into the next buffer of our ring, the tail, a flip of the ring buffer. The count and the order of the flips do not
@@ -19,7 +24,7 @@
 // front 1 = the FRONT order (read when the game registers its buffers). Re-read every 2 s on the io thread.
 //
 // Memory, all of it the game's DirectMemory (scan-outs are accepted from nowhere else): FRONT 8 MB per buffer of the game,
-// at its registration; RING 8 MB x ring size, on the first flip after the frame-120 set-up. Both + 64 KB FlexibleMemory,
+// at its registration (SHARED: the same in FlexibleMemory, 16 MB left free); RING 8 MB x ring size, on the first flip after the frame-120 set-up. Both + 64 KB FlexibleMemory,
 // taken once, and only when 64 MB stay free for the game.
 #pragma once
 
@@ -28,6 +33,7 @@
 #define UPS_BUF_BYTES 0x800000u        // 1920 x 1088 x 4 rounded up to the 64 KB grid, both tilings
 #define UPS_KEEP_FREE 0x4000000u       // left to the game after the ring
 #define UPS_RING_MAX 4u
+#define UPS_KEEP_FLEX (16u << 20)
 #define UPS_FRONT_MAX 4u               // the most game buffers FRONT stands in for (4 x 8 MB)
 #define UPS_SLOTS 16u                  // command buffers in flight: up to 4 flips per frame, 4 frames
 #define UPS_SLOT_BYTES 0x800u          // table 0x00..0x7F, stamps 0x80..0x9F, command buffer 0x100..
@@ -155,7 +161,8 @@ static struct {
     volatile int8_t src[16];           // RING: our display index -> the buffer it was made from, -1 none
     VoAttr fgame;                      // FRONT: the attributes the game registered
     uint32_t fn, fmax;                 // buffers in use now (0 = the set on the screen is not ours) and allocated
-    uint64_t fsrc[UPS_FRONT_MAX];      // the game's buffer behind each index
+    int shared;                        // FRONT: ours are not on the screen, the game's are
+    void *fsrc[UPS_FRONT_MAX];         // the game's buffer behind each index
     void *fdst[UPS_FRONT_MAX];         // ours, registered in its place
     uint8_t busy[UPS_SLOTS];           // the slot's stamps have not been read yet
     // GPU time of the pass, written on the flip thread, printed by the io thread
@@ -171,6 +178,12 @@ static void ups_refuse(const char *why)
     g_ups.state = -1;
     STAGE("UPSCALE: off for this start: %s (scan-out %ux%u pitch %u, game indices %d, ours %d..%d)", why, g_bw, g_bh, g_pitch,
           g_game_idx_hi, g_mbase, g_nbuf);
+}
+static uint8_t *ups_control(void)
+{
+    uint8_t *ctl = (uint8_t *)alloc_flex_gpu(UPS_CTL_BYTES, 0x10000u);
+    if (ctl) memcpy(ctl + UPS_CODE_OFF, ups4_code, UPS4_NWORDS * 4u);
+    return ctl;
 }
 static void ups_memory_back(void *m, long phys, uint32_t n)
 {
@@ -193,11 +206,10 @@ static void *ups_memory(uint32_t n, long *phys_out, uint8_t **ctl_out)
         if (r != 0 || !m) { sceKernelReleaseDirectMemory(phys, need); m = NULL; }
     }
     own_alloc_dec();
-    uint8_t *ctl = m ? (uint8_t *)alloc_flex_gpu(UPS_CTL_BYTES, 0x10000u) : NULL;
+    uint8_t *ctl = m ? ups_control() : NULL;
     if (m && !ctl) { ups_memory_back(m, phys, n); m = NULL; }
     if (!m) return NULL;
     memset(m, 0, need);
-    memcpy(ctl + UPS_CODE_OFF, ups4_code, UPS4_NWORDS * 4u);
     *phys_out = phys; *ctl_out = ctl;
     return m;
 }
@@ -318,7 +330,7 @@ static int ups_take(UpsList *L, int32_t handle, uint32_t *count, void **dcb, uin
 static int ups_front_take(UpsList *L, int32_t handle, uint32_t *count, void **dcb, uint32_t *dcbSz, void **ccb, uint32_t *ccbSz, uint32_t idx)
 {
     if (handle != g_ups.handle || idx >= g_ups.fn || !*count || *count > GV_MAXE - 2u) return 0;
-    return ups_insert(L, count, dcb, dcbSz, ccb, ccbSz, handle, idx, g_ups.fsrc[idx], g_ups.fgame.width, g_ups.fgame.height,
+    return ups_insert(L, count, dcb, dcbSz, ccb, ccbSz, handle, idx, (uint64_t)(uintptr_t)g_ups.fsrc[idx], g_ups.fgame.width, g_ups.fgame.height,
                       g_ups.fgame.pitchInPixel, (uint64_t)(uintptr_t)g_ups.fdst[idx]);
 }
 // FRONT for a game that flips with sceVideoOutSubmitFlip, i.e. after it saw its frame finished: our pass goes out as a buffer
@@ -332,11 +344,11 @@ static void ups_front_vout(int32_t handle, uint32_t idx)
     uint32_t *q = (uint32_t *)(void *)(sb + UPS_SLOT_DCB), h = g_ups.fgame.height, pitch = g_ups.fgame.pitchInPixel;
     static const uint32_t none[7] = { PKT3(0x10, 6, 0) };   // the buffer has left the screen: the game drew the next frame for it
     volatile uint64_t *ts = (volatile uint64_t *)(void *)(sb + 0x80u);
-    ups_fill_table((uint32_t *)(void *)sb, g_ups.fsrc[idx], g_ups.fgame.width, h, pitch, (uint64_t)(uintptr_t)g_ups.fdst[idx], tile_idx_now(),
-                   g_ups.c100);
+    uint64_t src = (uint64_t)(uintptr_t)g_ups.fsrc[idx];
+    ups_fill_table((uint32_t *)(void *)sb, src, g_ups.fgame.width, h, pitch, (uint64_t)(uintptr_t)g_ups.fdst[idx], tile_idx_now(), g_ups.c100);
     for (int i = 0; i < 4; i++) ts[i] = 0;
     uint32_t rows = g_ups.fgame.tilingMode == 0 ? (h + 63u) & ~63u : h, z = 0;
-    uint32_t m = ups_build(q, (uint64_t)(uintptr_t)g_ups.ctl, slot, seq, g_ups.fsrc[idx], pitch * rows * 4u, none);
+    uint32_t m = ups_build(q, (uint64_t)(uintptr_t)g_ups.ctl, slot, seq, src, pitch * rows * 4u, none);
     void *d = q, *c = NULL;
     m *= 4u;
     vcfg_in_submit_inc();
@@ -345,6 +357,16 @@ static void ups_front_vout(int32_t handle, uint32_t idx)
     if (rc != 0) return;
     g_ups.busy[slot] = 1; g_ups.seq = seq; g_ups.shown++;
     for (uint64_t t0 = sceKernelGetProcessTime(); (uint32_t)ts[3] == 0u && sceKernelGetProcessTime() - t0 < 40000u;) sceKernelUsleep(100);
+}
+// Every registration of the plugin and the game ends here. SHARED: the game's set goes to VideoOut as the game made it.
+static int32_t vo_register_raw(int32_t handle, int32_t start, void *const *addresses, int32_t num, const VoAttr *attr)
+{
+    if (g_ups.shared && g_ups.fn && handle == g_ups.handle && addresses && start >= 0 && (uint32_t)start < g_ups.fn && addresses[0] == g_ups.fdst[start]) {
+        if (num < 0 || (uint32_t)(start + num) > g_ups.fn) return -1;   // the game's and ours in one group: not possible here
+        addresses = g_ups.fsrc + start; attr = &g_ups.fgame;
+    }
+    return HOOK_CONTINUE(sceVideoOutRegisterBuffers, int32_t (*)(int32_t, int32_t, void *const *, int32_t, const VoAttr *),
+                         handle, start, addresses, num, attr);
 }
 // The flag's text; NULL = no file.
 static const char *ups_flag(char *t, size_t cap)
@@ -376,9 +398,15 @@ static void ups_front_register(int32_t handle, int32_t start, void *const **addr
         long phys = 0;
         uint8_t *ctl = NULL;
         void *m = g_is_neo > 0 || av < need + UPS_KEEP_FREE ? NULL : ups_memory((uint32_t)num, &phys, &ctl);
+        size_t fa = 0;
+        if (!m && g_is_neo <= 0 && g_safe) {
+            if (((int32_t (*)(size_t *))(void *)sceKernelAvailableFlexibleMemorySize)(&fa) == 0 && fa >= need + UPS_KEEP_FLEX) ctl = ups_control();
+            if (ctl) m = alloc_flex_gpu(need, 0x10000u);
+            if (m) { memset(m, 0, need); g_ups.shared = 1; }
+        }
         if (!m) {
-            STAGE("UPSCALE front: off for this start (console neo=%d, 0x%zx bytes free, 0x%zx needed + 0x%x left to the game)", g_is_neo,
-                  av, need, UPS_KEEP_FREE);
+            STAGE("UPSCALE front: off for this start (console neo=%d, 0x%zx needed; DirectMemory 0x%zx free, 0x%x stay the game's; Flexible 0x%zx "
+                  "free, 0x%x stay)", g_is_neo, need, av, UPS_KEEP_FREE, fa, UPS_KEEP_FLEX);
             g_ups.state = -1;
             return;
         }
@@ -387,14 +415,14 @@ static void ups_front_register(int32_t handle, int32_t start, void *const **addr
         __atomic_store_n(&g_ups.state, 2, __ATOMIC_RELEASE);
     }
     if ((uint32_t)num > g_ups.fmax) return;
-    for (int32_t i = 0; i < num; i++) g_ups.fsrc[i] = (uint64_t)(uintptr_t)(*addresses)[i];
+    for (int32_t i = 0; i < num; i++) g_ups.fsrc[i] = (*addresses)[i];
     g_ups.fgame = *a;
     at = *a;
     at.width = UPS_OUT_W; at.height = UPS_OUT_H; at.pitchInPixel = UPS_OUT_W;
     g_ups.handle = handle;
     g_ups.fn = (uint32_t)num;
-    STAGE("UPSCALE front: the game's %d buffers %ux%u pitch %u are registered as ours of %ux%u (%p, 0x%zx left free), c %u/100", num,
-          a->width, a->height, a->pitchInPixel, UPS_OUT_W, UPS_OUT_H, (void *)g_ups.mem, dm_avail(0x200000u), g_ups.c100);
+    STAGE("UPSCALE front: the game's %d buffers %ux%u pitch %u are %s ours of %ux%u (%p, 0x%zx DirectMemory left free), c %u/100", num,
+          a->width, a->height, a->pitchInPixel, g_ups.shared ? "SHARED with" : "registered as", UPS_OUT_W, UPS_OUT_H, (void *)g_ups.mem, dm_avail(0x200000u), g_ups.c100);
     *addresses = g_ups.fdst;
     *attr = &at;
 }
