@@ -9175,6 +9175,7 @@ static void ses_collect(VcfgSession *s, uint64_t now_us)
 
 #if VCFG_DEV_REMOTE
 static void upsrep_dump_io(uint64_t now);   // ups_report.h
+static void upm_io(uint64_t now);           // ups_meter.h
 #endif
 static void *io_thread(void *arg)
 {
@@ -9213,6 +9214,7 @@ static void *io_thread(void *arg)
         REM_IO_TICK(sceKernelGetProcessTime());   // dev builds only: LOG_DIR/remote.txt (rec / stop / play / quit)
 #if VCFG_DEV_REMOTE
         upsrep_dump_io(sceKernelGetProcessTime());   // ups_report.h (dev): LOG_DIR/ups_dump writes the shown buffer once
+        upm_io(sceKernelGetProcessTime());           // ups_meter.h (dev): GPU time of the game's own frame
 #endif
         PH_CALL(ph_io_tick());   // physhm probe (stage A): once, off unless /data/bb_probe/physhm_probe lists the title
         SF_CALL(sf_io_tick());   // sysflex probe (beta21 1a): once per boot at g_flips >= 150, mem_on(MEM_SYSFLEX_PROBE)
@@ -11732,6 +11734,11 @@ static uint32_t fgs_canvas_why_now(void)
 }
 
 #include "upscale.h"   // UPSCALE: a scan-out below 1080p shown through our own 1080p buffers (flag LOG_DIR/upscale)
+#if VCFG_DEV_REMOTE
+#include "ups_meter.h"   // UPSMETER dev: GPU time of the game's own frame (flag LOG_DIR/ups_meter)
+#else
+#define UPM_SUBMIT() ((void)0)
+#endif
 
 static int32_t gnm_submit_and_flip_raw(int has_wl, uint32_t workload, uint32_t count, void *dcb[], uint32_t *dcbSz,
                                        void *ccb[], uint32_t *ccbSz, uint32_t handle, uint32_t index, uint32_t flipMode, int64_t flipArg)
@@ -11754,6 +11761,15 @@ static int32_t flip_inner_ex(int has_wl, uint32_t workload, uint32_t count, void
 {
     RS_HOOK_SCOPE(1);
     uint64_t t_hook_in = sceKernelGetProcessTime();
+#if VCFG_DEV_REMOTE
+    UpsList um0, um1;
+    if (g_upm.on && upm_head(&um0, &count, dcb, dcbSz, ccb, ccbSz, (int32_t)handle, (int)index)) {
+        dcb = um0.d; dcbSz = um0.s; if (ccb) ccb = um0.c; if (ccbSz) ccbSz = um0.cs;
+    }
+    if (g_upm.on && upm_end(&um1, &count, dcb, dcbSz, ccb, ccbSz)) {
+        dcb = um1.d; dcbSz = um1.s; if (ccb) ccb = um1.c; if (ccbSz) ccbSz = um1.cs;
+    }
+#endif
     UpsList upf;
     if (g_ups.fn && ups_front_take(&upf, (int32_t)handle, &count, dcb, dcbSz, ccb, ccbSz, index)) {   // UPSCALE, front order
         dcb = upf.d; dcbSz = upf.s;
@@ -12734,6 +12750,7 @@ int32_t sceGnmSubmitCommandBuffers_hook(uint32_t count, void *dcb[], uint32_t *d
     }
     if (g_vt_on && count >= 1 && count <= 16 && dcb && dcbSz)
         vt_rec(VT_SUBMIT, count, dcbSz[count - 1], ccbSz ? ccbSz[count - 1] : 0, (uint32_t)(uintptr_t)dcb[count - 1], (const uint32_t *)dcb[count - 1], dcbSz[count - 1]);
+    UPM_SUBMIT();   // dev builds: the first submit of a frame starts the GPU meter (ups_meter.h)
     int32_t rc;
     vcfg_in_submit_inc();
     if (gn)
@@ -12781,6 +12798,7 @@ int32_t sceGnmSubmitCommandBuffersForWorkload_hook(uint32_t workload, uint32_t c
     }
     if (g_vt_on && count >= 1 && count <= 16 && dcb && dcbSz)
         vt_rec(VT_SUBMIT, count, dcbSz[count - 1], ccbSz ? ccbSz[count - 1] : 0, (uint32_t)(uintptr_t)dcb[count - 1], (const uint32_t *)dcb[count - 1], dcbSz[count - 1]);
+    UPM_SUBMIT();   // dev builds: the first submit of a frame starts the GPU meter (ups_meter.h)
     int32_t rc;
     vcfg_in_submit_inc();
     if (gn)
