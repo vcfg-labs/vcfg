@@ -8344,7 +8344,8 @@ static void hz_sync_flip_rate_hw(void)
     int32_t want_r = hfr_desired_flip_rate();
     if (__atomic_load_n(&g_hw_flip_rate_applied, __ATOMIC_RELAXED) == want_r) return;
     __atomic_store_n(&g_hw_flip_rate_applied, want_r, __ATOMIC_RELEASE);
-    HOOK_CONTINUE(sceVideoOutSetFlipRate, int32_t (*)(int32_t, int32_t), g_handle, want_r);
+    int32_t rr = HOOK_CONTINUE(sceVideoOutSetFlipRate, int32_t (*)(int32_t, int32_t), g_handle, want_r);
+    lg("SetFlipRate(%d) by us at %d Hz = 0x%08x\n", want_r, __atomic_load_n(&g_out_hz, __ATOMIC_RELAXED), (unsigned)rr);
 }
 
 static void hz_revert(void)
