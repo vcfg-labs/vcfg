@@ -19,7 +19,9 @@
 // mode has made the game's scan-out smaller (g_ups_auto, render_mode.h).
 //
 // Memory, at the game's registration, once: 8 MB per buffer of the game, DirectMemory when 64 MB stay free for the game, else
-// (SHARED) FlexibleMemory when 16 MB stay free; + 64 KB FlexibleMemory.
+// (SHARED) FlexibleMemory when 16 MB stay free; + 64 KB FlexibleMemory. The GPU is several times slower on FlexibleMemory (the
+// pass 1.6 .. 2.2 ms instead of 0.23, the canvas passes that read our picture 2.6 .. 3.1 times). LOG_DIR/ups_pool (absent or
+// "0" = off): SHARED then uses one buffer in the netpool while the canvas runs from there with its own history (ups_place).
 #pragma once
 
 #define UPS_OUT_W 1920u
@@ -134,6 +136,7 @@ static struct {
     uint32_t own_w, own_h;             // size of the game's own set, taken or not
     uint32_t fn, fmax;                 // buffers in use now (0 = the set on the screen is not ours) and allocated
     int shared;                        // FRONT: ours are not on the screen, the game's are
+    int pooled;                        // SHARED: every index stands for the one buffer in the netpool
     void *fsrc[UPS_FRONT_MAX];         // the game's buffer behind each index
     void *fdst[UPS_FRONT_MAX];         // ours, registered in its place
     uint8_t busy[UPS_SLOTS];           // the slot's stamps have not been read yet
@@ -249,6 +252,24 @@ static void ups_refused(uint32_t count, void **dcb)
         if (o < UPS_SLOTS * UPS_SLOT_BYTES) g_ups.busy[o / UPS_SLOT_BYTES] = 0;
     }
 }
+// SHARED, on the flip thread before the pass. The game's buffers are on the screen, so ours only carry the picture from our
+// pass to the canvas, which copies it into its history on the same ring, and our next pass waits for that: one buffer is
+// enough. Without the canvas history (2.36, ring) the previous frame is read from its own buffer: back to one per index,
+// and the next frame has no partner.
+static void ups_place(void)
+{
+    uint64_t np = g_ups.shared ? __atomic_load_n(&g_ups_pool_va, __ATOMIC_ACQUIRE) : 0u;
+    if (!np) return;
+    int in = g_canvas_mode && g_cv_np == NP_ALL && !g_cv_lite;
+    if (in == g_ups.pooled && g_buf[0] == (uint64_t)(uintptr_t)g_ups.fdst[0]) return;
+    for (uint32_t i = 0; i < g_ups.fn; i++) {
+        g_ups.fdst[i] = in ? (uint8_t *)(uintptr_t)np : g_ups.mem + (size_t)i * UPS_BUF_BYTES;
+        g_buf[i] = (uint64_t)(uintptr_t)g_ups.fdst[i];
+    }
+    if (!in) g_prev2_idx = g_prev_idx = 0xFFFFFFFFu;
+    g_ups.pooled = in;
+    g_ups.ts_sum = 0; g_ups.ts_n = 0; g_ups.ts_max = 0; g_ups.cal_ts = 0;
+}
 // FRONT, top of flip_inner_ex: 1 = the caller goes on with L; the index stays, it is our buffer's. 0 = not a flip of ours.
 // -1 = our pass is not in this flip, so our buffer still holds the picture of its last turn, 2 to 4 frames old: the caller
 // makes nothing from it, sends the frame alone, then ups_late. (Never another index instead: the game's next list waits until
@@ -256,6 +277,7 @@ static void ups_refused(uint32_t count, void **dcb)
 static int ups_front_take(UpsList *L, int32_t handle, uint32_t *count, void **dcb, uint32_t *dcbSz, void **ccb, uint32_t *ccbSz, uint32_t idx)
 {
     if (handle != g_ups.handle || idx >= g_ups.fn) return 0;
+    ups_place();
     if (*count && *count <= GV_MAXE - 2u && ups_insert(L, count, dcb, dcbSz, ccb, ccbSz, handle, idx)) return 1;
     g_ups.missed++;
     return -1;
@@ -284,6 +306,7 @@ static void ups_late(uint32_t idx) { if (idx < g_ups.fn) (void)ups_send(idx); }
 static int ups_front_vout(int32_t handle, uint32_t idx)
 {
     if (handle != g_ups.handle || idx >= g_ups.fn) return 0;
+    ups_place();
     volatile uint64_t *ts = ups_send(idx);
     for (uint64_t t0 = sceKernelGetProcessTime(); ts && (uint32_t)ts[3] == 0u && sceKernelGetProcessTime() - t0 < 40000u;) sceKernelUsleep(100);
     if (ts && (uint32_t)ts[3] != 0u) return 0;
@@ -302,6 +325,15 @@ static int32_t vo_register_raw(int32_t handle, int32_t start, void *const *addre
 }
 // The flag's text; NULL = no file.
 static int g_ups_auto = 0;   // render_mode.h changed the game's size at this start
+static int ups_pool_flag(void)
+{
+    char t[4] = { 0 };
+    int fd = sceKernelOpen(LOG_DIR "/ups_pool", 0, 0);
+    if (fd < 0) return 0;
+    (void)sceKernelRead(fd, t, 3u);
+    sceKernelClose(fd);
+    return t[0] != '0';
+}
 static const char *ups_flag(char *t, size_t cap)
 {
     int fd = sceKernelOpen(LOG_DIR "/upscale", 0, 0);
@@ -336,7 +368,7 @@ static void ups_front_register(int32_t handle, int32_t start, void *const **addr
         if (!m && g_is_neo <= 0 && g_safe) {
             if (((int32_t (*)(size_t *))(void *)sceKernelAvailableFlexibleMemorySize)(&fa) == 0 && fa >= need + UPS_KEEP_FLEX) ctl = ups_control();
             if (ctl) m = alloc_flex_gpu(need, 0x10000u);
-            if (m) { memset(m, 0, need); g_ups.shared = 1; }
+            if (m) { memset(m, 0, need); g_ups.shared = 1; g_ups_pool_want = ups_pool_flag(); }
         }
         if (!m) {
             STAGE("UPSCALE front: off for this start (console neo=%d, 0x%zx needed; DirectMemory 0x%zx free, 0x%x stay the game's; Flexible 0x%zx "
@@ -345,11 +377,11 @@ static void ups_front_register(int32_t handle, int32_t start, void *const **addr
             return;
         }
         g_ups.mem = (uint8_t *)m; g_ups.phys = phys; g_ups.ctl = ctl; g_ups.fmax = (uint32_t)num; g_ups.c100 = c.c100;
-        for (int32_t i = 0; i < num; i++) g_ups.fdst[i] = (uint8_t *)m + (size_t)i * UPS_BUF_BYTES;
         __atomic_store_n(&g_ups.state, 1, __ATOMIC_RELEASE);
     }
     if ((uint32_t)num > g_ups.fmax) return;
-    for (int32_t i = 0; i < num; i++) g_ups.fsrc[i] = (*addresses)[i];
+    g_ups.pooled = 0;                              // the next flip decides again (ups_place)
+    for (int32_t i = 0; i < num; i++) { g_ups.fsrc[i] = (*addresses)[i]; g_ups.fdst[i] = g_ups.mem + (size_t)i * UPS_BUF_BYTES; }
     g_ups.fgame = *a;
     at = *a;
     at.width = UPS_OUT_W; at.height = UPS_OUT_H; at.pitchInPixel = UPS_OUT_W;
@@ -366,9 +398,9 @@ static void ups_io(uint64_t now)
     static uint64_t next;
     static UpsCfg last = { -1, 0 };
     if (__atomic_load_n(&g_ups.line_ready, __ATOMIC_ACQUIRE)) {
-        lg("UPSCALE front: GPU %.3f ms avg %.3f max per pass (%u passes, %ux%u -> 1080p, c %u/100) | upscaled %u, without a flip tail %u, flips without our pass %u\n",
+        lg("UPSCALE front: GPU %.3f ms avg %.3f max per pass (%u passes, %ux%u -> 1080p, c %u/100) | upscaled %u, without a flip tail %u, flips without our pass %u | our picture in %s\n",
            (double)g_ups.line_avg, (double)g_ups.line_max, g_ups.line_n, g_ups.fgame.width, g_ups.fgame.height,
-           g_ups.c100, g_ups.shown, g_ups.no_tail, g_ups.missed);
+           g_ups.c100, g_ups.shown, g_ups.no_tail, g_ups.missed, !g_ups.shared ? "DirectMemory" : g_ups.pooled ? "the netpool" : "FlexibleMemory");
         __atomic_store_n(&g_ups.line_ready, 0u, __ATOMIC_RELEASE);
     }
     if (now < next) return;

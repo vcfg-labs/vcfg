@@ -626,6 +626,8 @@ static long g_cv_hist_phys;
 static size_t g_cv_hist_sz;
 static uint64_t g_cv_np_scan;   /* poolbig: our scanout in the pool (NP_FIT_SCAN), 0 = not */
 static int g_np_mem;             /* poolbig: the registered scanout is g_cv_np_scan (never ours to unmap or release) */
+static int g_ups_pool_want;      /* UPSCALE front, SHARED (upscale.h): our buffers are in FlexibleMemory, flag ups_pool is on */
+static uint64_t g_ups_pool_va;   /* 8 MB of the pool for it, 0 = none; once per launch */
 #endif
 static size_t cv_pool_need(void);
 #define WORK_SZ   0x220000u
@@ -5685,6 +5687,16 @@ static int np_scan_refused_write(int32_t rc)   // 1: the global marker
     return glob;
 }
 
+/* ups pool core */
+// UPSCALE front, SHARED: one 1080p buffer for upscale.h behind the canvas groups, claimed like a pool scanout: the 2.36
+// tier's work and the motion pairs then get what is left, or FlexibleMemory as without a pool. 0 = no room, or the tail is given.
+static uint64_t np_ups_place(const NpPlan *pl, uint64_t va, uint64_t size, uint64_t bytes)
+{
+    uint64_t at = np_scan_at(pl, va, size, bytes, 0);
+    return at && np_scan_claim(at + np_scan_bytes(bytes)) ? va + at : 0;
+}
+/* end ups pool core */
+
 // C236T2: the 2.36 tier's work (CV_C236_WORK_BYTES, 0x198000 with c236fix's W16 + tr8 / warp8t) as a sixth block of the pool, right after the five canvas groups (64 KB grid
 // by absolute address, as they are), when the tier is on and a pool layout without a pool scanout is taken. It is the
 // start of the tail the io thread gives the motion pairs / cam_cb (np_scan_claim: that tail then starts after it).
@@ -5990,6 +6002,12 @@ static int canvas_np_choose(size_t one)
             g_cv_np = pl->mask;
             if (form == NP_FIT_HIST) g_cv_lite = 1;
             __atomic_store_n(&g_np.claimed, 1, __ATOMIC_RELEASE);
+            if (g_ups_pool_want && !g_ups_pool_va && form == NP_FIT_ALL) {
+                uint64_t uv = np_ups_place(pl, va, size, 0x800000u);
+                __atomic_store_n(&g_ups_pool_va, uv, __ATOMIC_RELEASE);
+                np_logf("NETPOOL UPSCALE front: 8 MB of the pool for its output: %s (va 0x%llx, groups end +0x%llx of 0x%llx)", uv ? "taken" : "no room",
+                        (unsigned long long)uv, (unsigned long long)pl->used, (unsigned long long)size);
+            }
 #if defined(CV_C236) && CV_C236
             if (form != NP_FIT_SCAN) canvas_np_c236(pl, va, size);   // poolbig: the scanout takes that room
 #endif
