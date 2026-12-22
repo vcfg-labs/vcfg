@@ -9093,7 +9093,8 @@ static void cfg_save_game_ini(void)
     sceKernelMkdir(LOG_DIR, 0777);
     FILE *f = fopen(tmp, "w");
     if (!f) {
-        snprintf(g_osd_toast, sizeof(g_osd_toast), "ERR: SAVE FAILED");
+        snprintf(g_osd_toast, sizeof(g_osd_toast), "NOT SAVED: CANNOT WRITE FILE");
+        g_osd_toast_until = sceKernelGetProcessTime() + 5000000ull;
         lg("config: cannot write %s\n", tmp);
         return;
     }
@@ -9152,14 +9153,84 @@ static void cfg_save_game_ini(void)
 #endif
     if (c.overlay_only) fprintf(f, "overlay_only = 1\n");             // issue #41: kept by a menu save
     if (c.audio_fix_ini) fprintf(f, "audio_fix = %d\n", c.audio_fix);   // the user's audio_fix: a menu save must not drop it (the adapt latch would turn it off)
-    fflush(f);
-    fclose(f);
-    rename(tmp, path);
+    int bad = fflush(f) != 0 || ferror(f);
+    bad |= fclose(f) != 0;
+    if (bad || rename(tmp, path) != 0) {   // disk full, ...: the old file stays as it was
+        snprintf(g_osd_toast, sizeof(g_osd_toast), "NOT SAVED: CANNOT WRITE FILE");
+        g_osd_toast_until = sceKernelGetProcessTime() + 5000000ull;
+        lg("config: %s of %s failed\n", bad ? "write" : "rename", tmp);
+        return;
+    }
     g_last_disk_hash = 0;
     cfg_reload_from_disk(0);
     snprintf(g_osd_toast, sizeof(g_osd_toast), "SAVED CONFIG-%s.INI", g_title_id);
     g_osd_toast_until = sceKernelGetProcessTime() + 2500000ull;
     lg("config saved to %s\n", path);
+}
+
+// "Frame gen" as the config files have it. The plugin switches it off by itself at times (crash guard, a game that runs
+// at 60); a row the player did not touch must not carry that into his file.
+static int cfg_file_framegen(void)
+{
+    char path[96];
+    uint32_t h = 0;
+    fg_config_t c;
+    cfg_defaults(&c);
+    c.framegen = g_known_game;
+    snprintf(path, sizeof(path), LOG_DIR "/config-%s.ini", g_title_id);
+    (void)parse_ini_file(LOG_DIR "/config.ini", &c, &h);
+    (void)parse_ini_file(path, &c, &h);
+    return c.framegen;
+}
+
+// The menu saves itself (io thread): what the player changed is written as triangle writes it when the menu closes, or
+// when the open menu has not been touched for 3 s (a game can be ended with the menu open). Triangle writes at once.
+// While a new output rate waits for its 15 s answer nothing is written: the answer asks for the save, and only a rate
+// that was kept is in it. A rate that was picked but not applied is applied when the menu closes, with that question.
+#define MENU_SAVE_IDLE_US 3000000ull
+static void menu_save_io(uint64_t now)
+{
+    static fg_config_t was, last;            // the rows as the file has them; the rows at the last pass
+    static uint64_t t_last;
+    static int live, owed;                   // the menu is open or not settled yet; the last write failed
+    const int open = g_menu_open;
+    if (!live && !open) {
+        if (__atomic_exchange_n(&g_cfg_save_req, 0, __ATOMIC_ACQ_REL)) cfg_save_game_ini();
+        if (!owed) was = g_cfg;              // what the menu will open with
+        return;
+    }
+    if (!live) {
+        live = 1; t_last = now;
+        if (!owed) {                         // as pad_menu_real fills g_menu_edit
+            was.fps_lock = forcefg_player_lock();
+            if (g_reg_deferred) { was.reg_mode = g_user_reg_mode; was.shave_mode = g_user_shave_mode; }
+        }
+        last = was;
+    }
+    if (__atomic_load_n(&g_hz_confirm_until, __ATOMIC_ACQUIRE)) return;
+    fg_config_t e = g_menu_edit;
+    const int pick = e.target_hz == 100 || e.target_hz == 120 ? e.target_hz : 60, hz = g_cfg.target_hz;
+    e.target_hz = hz > 60 && hz != __atomic_load_n(&g_out_hz, __ATOMIC_ACQUIRE) ? was.target_hz : hz;   // only a rate the display runs is a change
+    if (memcmp(&e, &last, sizeof(e)) != 0) { last = e; t_last = now; }
+    const int req = __atomic_exchange_n(&g_cfg_save_req, 0, __ATOMIC_ACQ_REL);
+    if (req || (memcmp(&e, &was, sizeof(e)) != 0 && (!open || (!owed && now - t_last >= MENU_SAVE_IDLE_US)))) {
+        cfg_apply_live(&e, NULL);
+        if (!e.framegen && !was.framegen && cfg_file_framegen()) g_cfg.framegen = 1;   // for the file only: g_fg_off stays, the reload decides again
+        const uint32_t h = g_last_disk_hash;
+        g_last_disk_hash = 0;
+        cfg_save_game_ini();
+        owed = !g_last_disk_hash;            // a written file was read back
+        if (owed) { g_last_disk_hash = h; g_cfg.framegen = e.framegen; }
+        else { was = e; was.target_hz = g_cfg.target_hz; }
+    }
+    if (open) return;
+    if (pick != g_cfg.target_hz) {
+        e.target_hz = pick;
+        g_menu_edit = e;
+        cfg_apply_live(&e, "menu-close");
+        return;                              // hz_io_tick applies it; then once more through here
+    }
+    live = 0;
 }
 
 // the profile's HEADER / STATE line (and the evidence pack's snapshot, gv_evpack_bind): build, display, ladder, memory,
@@ -9441,8 +9512,8 @@ static void *io_thread(void *arg)
         }
         bench_io_tick();
         hz_flush_confirm_save_io();
-        if (__atomic_exchange_n(&g_cfg_save_req, 0, __ATOMIC_ACQ_REL)) cfg_save_game_ini();
         hz_io_tick(sceKernelGetProcessTime());
+        menu_save_io(sceKernelGetProcessTime());   // after hz_io_tick: a new output rate is asked about before anything is written
         opt_status_tick(sceKernelGetProcessTime());
         vs_io_tick(sceKernelGetProcessTime(), ses_collect);   // session summary: at once, then every 30 s
         REM_IO_TICK(sceKernelGetProcessTime());   // dev builds only: LOG_DIR/remote.txt (rec / stop / play / quit)
