@@ -682,6 +682,52 @@ int main(int argc, char **argv)
     ASSERT(!cv_gov_off_all && cv_gov_is60 == 1u && seen("rate changed: FG is no longer off"));
     cv_gov_reset();
 
+    /* 10d2. GOVFREE: x2 at 120 Hz, a game without its own limit. After a 60 fps menu the scene runs at 43.8 fps without FG and
+       36.4 with it (console 2026-12-22 CUSA05571 at 1600x900): 73 shown frames against 44, so FULL stays, after one window
+       without FG and no more for 10 minutes */
+    canvas_forget_pool();
+    arm_ownflow();
+    __atomic_store_n(&cv_gov_vb_us, 8341u, __ATOMIC_RELAXED);
+    __atomic_store_n(&cv_gov_n_mids, 1u, __ATOMIC_RELAXED);
+    #define FREE_MENU() do { cv_gov_reset(); gov_cost(16683u, 16683u, 16683u, 16683u); run_cost_for(40000000ull); \
+                             ASSERT(cv_gov_is60 == 1u && cv_gov_tier == CV_GOV_FULL && !cv_gov_free); gs_clear(); log_clear(); } while (0)
+    FREE_MENU();
+    gov_cost(27470u, 25900u, 25000u, 22830u);
+    run_cost_for(600000000ull);
+    ASSERT(cv_gov_free && seen("the shown frames count") && !seen("our cost"));
+    ASSERT(cv_gov_tier == CV_GOV_FULL && gs_meas == 1u && gs_seen == (1u << CV_GOV_FULL | 1u << CV_GOV_OFF));
+    /* a heavier scene: below 30 fps on FULL, 30.3 on LITE, 34.5 without FG: LITE, and FULL only as a probe that fails */
+    gov_cost(36000u, 33000u, 32000u, 29000u);
+    run_cost_for(300000000ull);
+    ASSERT(cv_gov_tier == CV_GOV_LITE && (gs_seen >> CV_GOV_LITE & 1u));
+    /* the light scene again: back on FULL */
+    gov_cost(27470u, 25900u, 25000u, 22830u);
+    run_cost_for(600000000ull);
+    ASSERT(cv_gov_tier == CV_GOV_FULL);
+    /* FULL shows hardly more frames than the game alone (30.3 + 30.3 against 52), LITE does (37 + 37): LITE */
+    FREE_MENU();
+    gov_cost(33000u, 27000u, 26000u, 19200u);
+    run_cost_for(120000000ull);
+    ASSERT(cv_gov_free && cv_gov_tier == CV_GOV_LITE);
+    /* 25 fps with FG, 35.7 without: our cost, one tier down (there the game counts as a 30 fps one, the old rules go on) */
+    FREE_MENU();
+    gov_cost(40000u, 38000u, 37000u, 28000u);
+    run_cost_for(300000000ull);
+    ASSERT(seen("our cost") && cv_gov_tier != CV_GOV_FULL);
+    /* a game that holds 60 without FG is not such a game: the old rule, one tier down */
+    FREE_MENU();
+    gov_cost(18200u, 16683u, 16683u, 16683u);
+    run_cost_for(60000000ull);
+    ASSERT(!cv_gov_free && (gs_seen >> CV_GOV_LITE & 1u));
+    /* the same scene on a 60 Hz output: nothing changes there */
+    __atomic_store_n(&cv_gov_vb_us, CV_GOV_VB_US, __ATOMIC_RELAXED);
+    FREE_MENU();
+    gov_cost(24500u, 23500u, 23000u, 20000u);
+    run_cost_for(120000000ull);
+    ASSERT(!cv_gov_free && (gs_seen >> CV_GOV_LITE & 1u));
+    printf("GOVFREE ok\n");
+    cv_gov_reset();
+
     /* 10e. review of #81 (finding 1): a gvcache target waits for trust in the shadow, so its frames are route 0
        and tier 1 is the cheapest. Every tier costs as in 10b, but FG never goes off for the session: with FG off no
        shadow check would run and the target could never be trusted (route 1). As before #83: back on tier 0 */

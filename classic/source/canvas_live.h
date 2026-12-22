@@ -799,6 +799,18 @@ static uint64_t cv_gov_room_up_t, cv_gov_room_last_up;
 static uint32_t cv_gov_cost[3];   /* the measured GPU time of the generating tiers on this motion source (us; 0: not yet) */
 enum { CV_GOV_ROOM_SKIP = 6u, CV_GOV_ROOM_DOWN_US = RM_FLIP_US + 200u, CV_GOV_ROOM_UP_US = RM_FLIP_US + 700u };
 
+/* GOVFREE: the rules here hold a game to the 60 fps it should make. At 100 / 120 Hz a game whose own limit is gone runs at
+   whatever it can, 40..55 fps: there is no rate to hold, and what the player sees is the number of shown frames (console
+   2026-12-22 CUSA05571 at 1600x900: 36 + 36 with FG against 44 without, and FG was switched off). Such a game is known by
+   its window without FG: it does not hold 60 there either. From then on FG is our cost only when the game falls below 30 fps
+   with it, or when it does not show a quarter more frames; and without that suspicion there is no window without FG. */
+#define CV_GOV_FLOOR_US 34757u   /* 30 fps and the felt margin: below it the game feels slow and the net sees large steps */
+static uint32_t cv_gov_free;
+static int cv_gov_worth(uint32_t with_us, uint32_t off_us, uint32_t mult, uint32_t vb_us)
+{
+    uint32_t shown = with_us / mult > vb_us ? with_us / mult : vb_us;
+    return with_us <= CV_GOV_FLOOR_US && shown * 5u <= off_us * 4u;
+}
 static uint32_t cv_gov_med24(const uint32_t *in, uint32_t *p25_out)
 {
     uint32_t s[CV_GOV_WIN];
@@ -829,7 +841,7 @@ static void cv_gov_reset(void)
     cv_gov_trial = cv_gov_trial_from = 0u;
     cv_gov_before = cv_gov_off_ex = cv_gov_base = cv_gov_verdict = cv_gov_from_ex = 0;
     cv_gov_before_v = cv_gov_off_v = cv_gov_base_v = cv_gov_from_v = 0u; cv_gov_susp_t = 0ull; cv_gov_settle_t = 0ull;
-    cv_gov_c236_dear = 0u; cv_gov_off_all = cv_gov_dear = 0u;
+    cv_gov_c236_dear = 0u; cv_gov_off_all = cv_gov_dear = 0u; cv_gov_free = 0u;
     cv_gov_busy_clear(); cv_gov_gen_t = 0ull;   /* GOVBUSY5 */
     cv_gov_own60_was = 0u;   /* HFR60T: entered again on the next build */
 }
@@ -1228,6 +1240,12 @@ static void cv_gov_sample(uint64_t now, uint32_t dt_us, uint32_t gpu_us, uint32_
         cv_gov_off_ex = cv_gov_ex(CV_GOV_OFFW, mt, &cv_gov_off_v);
         cv_gov_meas = 0u;
         cv_gov_meas_tnat = 0u;
+        if (!cv_gov_free && vb_cls > 60u && cv_gov_is60 && !cv_gov_own60_was && cv_gov_off_ex >= felt) {
+            uint32_t f = cv_gov_fps10(cv_gov_off_ex, mt);
+            cv_gov_free = 1u;
+            lg("CANVAS: budget governor: %u.%u fps without FG: the game does not hold 60 by itself, from here the shown frames count\n",
+               f / 10u, f % 10u);
+        }
         if (cv_gov_dear) {
             cv_gov_gap_us = 0ull; cv_gov_gap_tier = 4u;
             uint32_t t = cv_gov_meas_tier, f = cv_gov_fps10(cv_gov_dear_ex, mt);
@@ -1282,9 +1300,11 @@ static void cv_gov_sample(uint64_t now, uint32_t dt_us, uint32_t gpu_us, uint32_
     uint64_t vm = 0u;
     int32_t ex = cv_gov_ex(nb, t_nat, &vm);
     uint32_t fps = cv_gov_fps10(ex, t_nat), nd = cv_gov_dbl_n(nb);
+    int freed = cv_gov_free && cv_gov_is60;   /* GOVFREE: against the last window without FG */
+    int late = freed ? !cv_gov_worth((uint32_t)((int32_t)t_nat + ex), (uint32_t)((int32_t)t_nat + cv_gov_off_ex), nm_gov + 1u, vb_us) : ex >= felt;
     if (cv_gov_probing) {   /* the probe against the tier below it: back as soon as the harm is significant */
         uint32_t up = cv_gov_tier;
-        int back = ex >= felt && cv_gov_harm(ex - cv_gov_base, felt, vm, cv_gov_base_v);
+        int back = late && cv_gov_harm(ex - cv_gov_base, felt, vm, cv_gov_base_v);
         if (!back && nb < CV_GOV_LONG) return;
         cv_gov_probing = 0u;
         if (back) { cv_gov_tier = cv_gov_trial_from; if (cv_gov_backoff < 4u) cv_gov_backoff++; cv_gov_kept_up = 4u; }
@@ -1308,7 +1328,8 @@ static void cv_gov_sample(uint64_t now, uint32_t dt_us, uint32_t gpu_us, uint32_
         int use_before = kind == 3u && cv_gov_before < ex;
         int32_t with = use_before ? cv_gov_before : ex, harm = with - cv_gov_off_ex;
         uint64_t with_v = use_before ? cv_gov_before_v : vm;
-        int ours = cv_gov_harm(harm, felt, vm, cv_gov_off_v);
+        int ours = cv_gov_harm(harm, felt, vm, cv_gov_off_v) &&
+                   !(freed && cv_gov_worth((uint32_t)((int32_t)t_nat + with), (uint32_t)((int32_t)t_nat + cv_gov_off_ex), nm_gov + 1u, vb_us));
         int32_t gain = kind == 2u ? cv_gov_from_ex - ex : 0;
         int helped = kind == 2u && cv_gov_harm(gain, felt, cv_gov_from_v, vm);
         int wait_gain = kind == 2u && next == t && gain >= felt && !helped;
@@ -1412,7 +1433,7 @@ static void cv_gov_sample(uint64_t now, uint32_t dt_us, uint32_t gpu_us, uint32_
        cannot charge its lateness to generation */
     uint32_t slk_max = 0u;
     for (uint32_t i = 0; i < CV_GOV_LONG; ++i) if (cv_gov_slk[i] > slk_max) slk_max = cv_gov_slk[i];
-    if (ex >= felt && cv_gov_tier != CV_GOV_OFF && slk_max < 5000u) {
+    if (late && cv_gov_tier != CV_GOV_OFF && slk_max < 5000u) {
         if (cv_gov_bound != 1u) cv_gov_ok_t = 0ull;
         cv_gov_susp_t = now;
         uint64_t pause = cv_gov_meas_backoff ? CV_GOV_HOLD_US << (cv_gov_meas_backoff - 1u) : CV_GOV_MEAS_GAP_US;
@@ -1438,7 +1459,9 @@ static void cv_gov_sample(uint64_t now, uint32_t dt_us, uint32_t gpu_us, uint32_
                  !(cv_gov_ceil < 4u && up_t <= cv_gov_ceil &&
                    cv_gov_off_ex - cv_gov_ceil_off < felt && cv_gov_ceil_off - cv_gov_off_ex < felt);
     int by_room = cv_gov_own60_was && cv_gov_room_on && cv_gov_tier != CV_GOV_OFF && !cv_gov_planned;   /* ROOM60 climbs by the room only */
-    if ((ex < felt / 2 || own_up) && up_t != cv_gov_tier && !by_room) {
+    /* GOVFREE: above 30 fps on a cheaper tier is on time; from OFF a pair needs room, 35 fps */
+    int free_up = freed && !late && (cv_gov_tier != CV_GOV_OFF || ex + (int32_t)t_nat < 28500);
+    if ((ex < felt / 2 || own_up || free_up) && up_t != cv_gov_tier && !by_room) {
         if (!cv_gov_ok_t) cv_gov_ok_t = now;
         uint64_t need = CV_GOV_PROBE_US << cv_gov_backoff;
         if (now >= cv_gov_ok_t && now - cv_gov_ok_t >= need && now >= cv_gov_down_t && now - cv_gov_down_t >= need) {
