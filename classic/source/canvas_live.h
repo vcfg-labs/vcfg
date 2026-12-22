@@ -561,6 +561,9 @@ static volatile uint32_t cv_lp_sub_seq, cv_lp_canvas_us;
 static uint32_t cv_last_dt, cv_pending_dt, cv_pending_load, cv_last_handle;
 static volatile int cv_gov_hz_flush;
 static volatile uint32_t cv_gov_vb_us = 16683u, cv_gov_n_mids = 1u, cv_gov_pair_slots = 2u, cv_last_used_c236 = 0u;
+/* slot planner: 1 = this pair of one generated frame may be followed by longer ones. The 2.36 tier makes pairs of one
+   only, and every entry starts cold (a repeat of P): it runs where all pairs are of one, never in turn with the net */
+static volatile uint32_t cv_plan_multi = 0u;
 static uint32_t cv_gov_last_vb_us = 60u, cv_gov_last_nm = 1u, cv_gov_last_ps = 2u, cv_gov_meas_tnat = 0u, cv_gov_cur_tnat = 0u;
 static uint32_t cv_pending_mid;
 static uint32_t cv_last_dfmt = 10u;   // data format of the last built frame: the history holds that format
@@ -3557,7 +3560,7 @@ static uint32_t canvas_build_locked(uint32_t **out, uint64_t B, const uint64_t *
 #if CV_C2
         c2 = (uint32_t)c2mode;
 #endif
-        int ok = (n_mids_out == 1u) && cv_c236_frame_ok();
+        int ok = (n_mids_out == 1u) && !cv_plan_multi && cv_c236_frame_ok();
         c236_ladder = ok && cv_gov_tier == CV_GOV_FULL;
         c236 = !vec && !c2 && c236_ladder;
         c236_shx = vec == 2u && !c2 && c236_ladder;   /* a shadow check on the tier's ladder */

@@ -67,7 +67,7 @@ typedef struct { int st; const char *why; } OptStat;   // why: short lowercase r
 typedef struct {
     // settings (g_cfg)
     int framegen, preset, sharpness, upscale, hud_protect, game_vectors, fps_lock, below30, shallow_queue, post_mid,
-        present_copy, force_fg, fg_ver, target_hz, fg_mult;
+        present_copy, force_fg, fg_ver, target_hz, fg_mult;   // fg_mult: 2..4, FG_MULT_AUTO
     // state the plugin's own decisions already computed (main.c copies them, never the other way round)
     int started;         // frame generation reached its first injected frame (flip 120)
     int crisis_native;   // a memory-valve crisis released the mid reserve this session (g_work == NULL): FG cannot
@@ -86,8 +86,10 @@ typedef struct {
         hz_err,          // display rejected the requested 100/120 Hz mode
         hz_confirm_s,    // seconds left in 15s HDMI confirmation window (0 = confirmed / 60 Hz)
         cv_gv_state,     // Canvas GV state: 0 none/not found, 1 searching, 2 verifying, 3 locked, 4 camera vectors
-        c236_oom;        // 1: 2.36 tier FlexibleMemory alloc failed (menu shows 2.37 unavailable -> l3)
+        c236_oom,        // 1: 2.36 tier FlexibleMemory alloc failed (menu shows 2.37 unavailable -> l3)
+        slotplan;        // the slot planner's flag file: 0 absent, else the largest multiplier it allows
 } OptState;
+#define FG_MULT_AUTO 5   // as main.c: the slot planner chooses the multiplier per frame
 
 // g_inert_reason ("INERT: RES 1280x720", "60FPS NATIVE (FG OFF)") -> "res 1280x720", "60fps native (fg off)".
 static inline void opt_norm_reason(char *out, size_t cap, const char *in)
@@ -288,6 +290,13 @@ static inline OptStat opt_mult(const OptState *s)
     int m = s->fg_mult >= 2 ? s->fg_mult : 2;
     int ohz = s->out_hz > 0 ? s->out_hz : 60;
     int em = s->eff_mult >= 2 ? s->eff_mult : 2;
+    if (m == FG_MULT_AUTO && s->framegen && opt_fg(s).st == OPT_ACTIVE) {
+        if (ohz < 100) return opt_stat(OPT_LIMITED, "60 hz -> x2 max");
+        if (!s->canvas_mode) return opt_stat(OPT_LIMITED, "classic -> x2 max");
+        if (!s->slotplan) return opt_stat(OPT_LIMITED, "no slot planner -> x2");
+        if (s->nmid < 3) return opt_stat(OPT_LIMITED, "too few mid bufs -> x2");
+        return opt_stat(OPT_ACTIVE, em >= 4 ? "auto: up to x4 now" : em == 3 ? "auto: up to x3 now" : "auto: x2 now");
+    }
     if (m <= 2) {
         if (!opt_fg_running(s)) return opt_stat(OPT_OFF, "");
         if (ohz == 100 && em == 3) return opt_stat(OPT_ACTIVE, "auto x3 (100 hz)");
@@ -410,7 +419,7 @@ static inline size_t opt_format(char *out, size_t cap, const OptState *s)
         OPT_TOK(out, cap, &pos, "target_hz", v, opt_hz(s), 0);
     }
     if (s->fg_mult > 2) {
-        snprintf(v, sizeof(v), "x%d", s->fg_mult);
+        if (s->fg_mult == FG_MULT_AUTO) snprintf(v, sizeof(v), "auto"); else snprintf(v, sizeof(v), "x%d", s->fg_mult);
         OPT_TOK(out, cap, &pos, "fg_mult", v, opt_mult(s), 0);
     }
     if (s->present_copy || s->pcopy_on)

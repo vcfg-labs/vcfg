@@ -434,7 +434,7 @@ STUBS = r"""
 static int g_game_flip_rate;
 static fg_config_t g_cfg;
 static int g_fg_off, g_mbuf_state, g_auto_route, g_canvas_mode, g_ab_x_flag, g_fg60_hold, g_pro_try_tripped;
-static volatile int g_out_hz = 60, g_hz_last_err = 0, g_hfr_60_regime = 0;
+static volatile int g_out_hz = 60, g_hz_last_err = 0, g_hfr_60_regime = 0, g_slotplan = 0;
 static inline int hfr_allows_60fps_fg(void)
 {
     return __atomic_load_n(&g_out_hz, __ATOMIC_RELAXED) >= 100 ||

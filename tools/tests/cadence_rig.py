@@ -252,9 +252,11 @@ static uint32_t cc_pending_flips(void) { return g_cur_pending_flips; }
 static int pace_timer_on(void) { return pace_timer_cfg; }
 static void pace_hz(uint32_t hz);
 static void pace_30(void) { pace_hz(30); }
-static int g_slotplan_cfg;
 #define CV_GOV_FULL 0u
 static uint32_t cv_gov_tier;
+static volatile uint32_t cv_plan_multi;
+static int no_vec;                           /* 1: a title without game vectors */
+static int cv_gov_no_vec(void) { return no_vec; }
 static MidLru g_mid_lru;
 
 /* ---- the rest of the hook: nothing here decides about time ---- */
@@ -316,6 +318,7 @@ static void bind_texture(uint32_t *t, uint64_t a)
 #define canvas_scene_texture(t, a, ...) bind_texture((t), (a))
 #define CV_C236 1
 static uint32_t cv_pend_c236, use_c236;      /* 1: the 2.36 tier made this frame (x2 only) */
+static uint32_t c236_n, c236_in, c236_was;   /* its frames, its (cold) entries */
 @PHASE_FUNCS@
 static void canvas_phases_code(uint32_t *t, const uint64_t *mid_addrs, uint32_t n_mids_out, uint32_t slot)
 {
@@ -355,7 +358,8 @@ static uint32_t canvas_build_multi(uint32_t **out, uint64_t B, const uint64_t *m
     cur_cold = last_canvas != cur_frame - 1;
     last_canvas = cur_frame;
     slot_nm[slot] = n_mids_out;
-    cv_pend_c236 = use_c236 && n_mids_out == 1u;
+    cv_pend_c236 = use_c236 && n_mids_out == 1u && !cv_plan_multi;
+    c236_n += cv_pend_c236; c236_in += cv_pend_c236 && !c236_was; c236_was = cv_pend_c236;
     ((uint32_t *)(g_gpu + SLOT0 + slot * SLOT_SZ + 0xB00))[29] = mid_indices[0];
     canvas_phases_code((uint32_t *)(cv_ctl + slot * CV_SLOT_BYTES), mid_addrs, n_mids_out, slot);
     cur_nm = (int)n_mids_out;
@@ -510,6 +514,7 @@ int main(int argc, char **argv)
     for (int i = 0; i < 16; i++) g_buf[i] = 0x100000ull * (uint64_t)(i + 1);
     @SETUP@
     use_c236 = (uint32_t)A("c236", 0);
+    no_vec = (int)A("no_vec", (double)use_c236);
     cv_gov_tier = (uint32_t)A("tier", 0);
     if ((int)A("native60", 0)) { g_detected_60fps = 1; g_hfr_60_regime = hz >= 100; }   /* the frame-120 auto-detect */
     hz_sync_flip_rate_hw();
@@ -519,6 +524,7 @@ int main(int argc, char **argv)
     static int64_t content[1 << 16], handed[1 << 16];
     static uint32_t plan_log[1 << 16][3];
     int64_t grid = 0, last_hook = 0;
+    uint32_t gov_seen[2] = { 0u, 0u }, gov_changes = 0u;
     T = 1000000;
     for (int k = 0; k < frames; k++) {
         if (lim) { if (T < grid + lim) advance_to(grid + lim); grid = (T - (grid + lim) < 1000000) ? grid + lim : T; }
@@ -538,6 +544,8 @@ int main(int argc, char **argv)
         uint64_t raw = last_hook ? (uint64_t)(T - last_hook) / 1000ull : 33366ull;
         last_hook = T;
         if (vout) hook_vout((uint32_t)(k % nbuf_game), raw); else hook_gnm((uint32_t)(k % nbuf_game), raw);
+        gov_changes += k && (gov_seen[0] != cv_gov_n_mids || gov_seen[1] != cv_gov_pair_slots);   /* cv_gov_sample: its windows start again */
+        gov_seen[0] = cv_gov_n_mids; gov_seen[1] = cv_gov_pair_slots;
         plan_log[k][0] = g_eff_mult; plan_log[k][1] = g_pair_slots; plan_log[k][2] = (uint32_t)hw_rate;
     }
     advance_to(T + 200000000);
@@ -546,7 +554,8 @@ int main(int argc, char **argv)
     for (int k = 0; k < frames; k++)
         printf("G %d %lld %lld %lld %u %u %u\n", k, (long long)content[k], (long long)handed[k], (long long)done_t[k],
                plan_log[k][0], plan_log[k][1], plan_log[k][2]);
-    printf("E stall_us %llu qpeak %d over %u regime %d busy %u\n", (unsigned long long)(stall_ns / 1000), qpeak, over_n, g_hfr_60_regime, busy_skips);
+    printf("E stall_us %llu qpeak %d over %u regime %d busy %u c236 %u c236_in %u gov %u\n", (unsigned long long)(stall_ns / 1000), qpeak,
+           over_n, g_hfr_60_regime, busy_skips, c236_n, c236_in, gov_changes);
     return 0;
 }
 """
@@ -600,7 +609,7 @@ def source(root: pathlib.Path = ROOT) -> str:
     phase = between(cl, "        uint32_t ft_fl = (ft_mode << 16)", "#endif", cl.index("#ifdef CV_FT_CTRL\n        uint32_t ft_fl"))
     native = between(cl, "canvas_scene_texture(t + 16, n_mids_out == 3u", ";") + ";"
     rep = {
-        "@INCLUDES@": f'#include "slot_plan.h"\n#define FG_MULT_AUTO {_defs(m, "FG_MULT_AUTO")}' if (s / "slot_plan.h").exists() else "",
+        "@INCLUDES@": f'#include "slot_plan.h"\n#define FG_MULT_AUTO {_defs(_read(s / "opt_status.h"), "FG_MULT_AUTO")}' if (s / "slot_plan.h").exists() else "",
         "@PLL_LEAD@": _defs(m, "PLL_LEAD_US"), "@PLL_LATCH@": _defs(m, "PLL_LATCH_US"),
         "@FT_CTRL@": _defs(plan, "CV_FT_CTRL"), "@FT_MID0@": _defs(plan, "CV_FT_MID0"), "@FT_MID1@": _defs(plan, "CV_FT_MID1"),
         "@PHASE_FUNCS@": func(cl, "static void canvas_set_phases(") if canvas_pair else "",

@@ -43,6 +43,7 @@ static volatile uint32_t g_vb_win_q8 = 0;
 static volatile int g_out_hz = 60;
 static volatile uint32_t g_last_hz_x10 = 599;
 static lp_t g_lp;
+static uint32_t g_hist8[2][8];
 """ + extract_function(main_c, "static uint32_t refresh_period_q8(void)\n{")
 
 
