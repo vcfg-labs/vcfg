@@ -82,7 +82,7 @@ enum { OPT_UC_HIDDEN,   // a PS4 Pro, or known to be of no use and switched off
        OPT_UC_TRY,      // this start tries a place in the game that nobody has proven yet
        OPT_UC_NEXT,     // the next start tries (another) one
        OPT_UC_ON,       // the limit is off
-       OPT_UC_FREE,     // the game has no limit at 30
+       OPT_UC_FREE,     // the game runs above 30 by itself and was never held there so far
        OPT_UC_NONE,     // everything tried, or nothing to try
        OPT_UC_WAIT,     // this start tries a render size
        OPT_UC_FILE };   // a test file (LOG_DIR/uncap, neomap) decides
@@ -392,7 +392,7 @@ static inline OptStat opt_uncap(const OptState *s)
     if (s->uc == OPT_UC_HIDDEN) return opt_stat(OPT_OFF, "");
     if (s->uc == OPT_UC_FILE) return opt_stat(OPT_INERT, "a test file decides");
     if (on && s->uc == OPT_UC_NONE) return opt_stat(OPT_INERT, "not possible in this game");
-    if (on && s->uc == OPT_UC_FREE) return opt_stat(OPT_INERT, "no 30 limit in this game");
+    if (on && s->uc == OPT_UC_FREE) return opt_stat(OPT_INERT, "no 30 limit seen so far");
     if (on != (s->uc_boot != 0)) return opt_stat(OPT_READY, "save and restart the game");
     if (!on) return opt_stat(OPT_OFF, "");
     switch (s->uc) {

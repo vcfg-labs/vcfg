@@ -8,7 +8,8 @@ A. the rule: images of random functions, each with a known set of evidence; the 
    order, that follow from how the image was made. A frame rate alone, a larger picture, the video output, a function that
    only hands the answer on, evidence too far away or in the next function, another question: no candidate.
 B. off: nothing read, scanned or written; a PS4 Pro the same.
-C. the first start: limited, no limit, never judged, held by the plugin itself; it never changes the game.
+C. the first start: limited, fast, never judged, held by the plugin itself; it never changes the game. A fast menu and a
+   slow world in every order, in one start and in several: "limited" stays, "fast" ends nothing.
 D. every line of the verdict table, before and after a verdict, and how many starts change the game.
 E. the record: every cut, damaged copies, another title, an update of the game, a disk that cannot be written.
 F. the power goes at every single write, before it and in the middle of it: the game is never changed without the mark on
@@ -318,7 +319,7 @@ static void game_image(int cands)
     if (g_version == 1) func(0, 1, 0, 0, 0);                                         /* another version: one more question */
     if (g_version == 2) g_clean[g_f[1].q[0] + 9] = 0x91;                             /* another one: the same places, other code behind one */
 }
-static struct { int fps0, fps1, right, big, target, crash, hang, stop, film; } G;    /* bit masks of F0..F2; film = seconds at 30 first */
+static struct { int fps0, fps1, right, big, target, crash, hang, stop, menu, film, draws; } G;    /* bit masks of F0..F2; seconds of a menu at 60 and of a film at 30 first */
 static int told(void)
 {
     int m = 0;
@@ -367,10 +368,10 @@ static int play(int s)                        /* s seconds; 0 = it died */
     if (m & G.hang) { secs(s, 0); return 0; }
     for (int i = 0; i < s && !g_dead; i++) {
         if (i == 1) { g_ups.own_w = m & G.big ? 3200 : size_at(0); g_ups.own_h = m & G.big ? 1800 : size_at(1); }
-        if (i == 3) { g_tw = m & G.target ? 3200 : g_ups.own_w; g_th = m & G.target ? 1800 : g_ups.own_h; g_td = 900; }
+        if (i == 3) { g_tw = m & G.target ? 3200 : g_ups.own_w; g_th = m & G.target ? 1800 : g_ups.own_h; g_td = (uint32_t)G.draws; }
         if (i == 6 && (m & G.crash)) { fs_put(CRASH, "report"); return 0; }
         if (i >= 8 && (m & G.stop)) sec(0);
-        else sec(i < G.film ? 30 : m & G.right ? G.fps1 : G.fps0);
+        else sec(i < G.menu ? 60 : i < G.menu + G.film ? 30 : m & G.right ? G.fps1 : G.fps0);
     }
     return !(m & G.stop);
 }
@@ -379,20 +380,20 @@ static void clean(int cands, int right)
 {
     memset(g_fs, 0, sizeof(g_fs)); memset(&G, 0, sizeof(G)); g_version = 0; snprintf(g_app, sizeof(g_app), "01.00");
     g_is_neo = 0; g_readonly = g_refuse = g_cut = g_dead = g_ops = g_half = 0; plugin();
-    G.fps0 = 30; G.fps1 = 60; G.right = right;
+    G.fps0 = 30; G.fps1 = 60; G.right = right; G.draws = 900;
     game_image(cands);
 }
 static UaRec now(void) { static UaRec r[UA_LINES]; memset(r, 0, sizeof(r)); r[0].pick = r[0].open = -9; ua_read(fs_get(REC), g_title_id, r); return r[0]; }
 static int row(int want) { int b; return ua_row(want, &b); }
 static int row_ok(int want, const char *why) { OptState s; memset(&s, 0, sizeof(s)); s.uncap_auto = want; s.uc = ua_row(want, &s.uc_boot); if (strcmp(opt_uncap(&s).why, why)) { printf("the row says \"%s\", not \"%s\"\n", opt_uncap(&s).why, why); return 0; } return 1; }
-static void reference(void) { start(); play(40); }                                 /* the first start, done */
+static void reference(void) { start(); play(60); }                                 /* the first start, done */
 
 static void b_off(void)
 {
     clean(3, 1); start2(0, 0); play(60);
     CHECK(!g_writes && !g_pages && !g_modlists && !touched(), "off: %d writes, %d pages, %d module lists", g_writes, g_pages, g_modlists);
     CHECK(row(0) == OPT_UC_OPEN && row_ok(0, "") && row_ok(1, "save and restart the game"), "off: the row");
-    start2(1, 0); play(40); start2(1, 0); CHECK(touched(), "on"); play(60); CHECK(row_ok(1, "up to 60 now") && row_ok(0, "save and restart the game"), "switched off in the game");
+    start2(1, 0); play(60); start2(1, 0); CHECK(touched(), "on"); play(60); CHECK(row_ok(1, "up to 60 now") && row_ok(0, "save and restart the game"), "switched off in the game");
     start2(0, 0); play(60); CHECK(!touched() && !g_pages && !g_modlists && row(0) == OPT_UC_OPEN && now().pick == 0, "off again: %s", fs_get(REC));
     start2(0, 0); CHECK(!g_writes, "off, second start");
     clean(3, 1); g_is_neo = 1;
@@ -403,18 +404,33 @@ static void c_first(void)
     clean(3, 1); start();
     CHECK(g_ua.cands == 3 && !touched() && !g_writes && row_ok(1, "measuring, keep playing"), "%u candidates\n%s", g_ua.cands, g_said);
     sec(30); g_ups.own_w = 1920; g_ups.own_h = 1080;
-    secs(19, 30); CHECK(!g_writes, "19 s are not enough"); sec(30);
-    UaRec r = now(); CHECK(r.ref == 300 && r.w == 1920 && r.h == 1080 && r.open == -1 && !r.none && row_ok(1, "trying, restart the game") && !touched(), "limited: %s", fs_get(REC));
-    secs(9, 40); CHECK(now().ref == 300, "9 s are not enough"); sec(40); CHECK(now().ref == 400 && row_ok(1, "no 30 limit in this game"), "a picture at 30, then the game: %s", fs_get(REC));
-    for (int i = 0; i < 3; i++) { start(); play(60); CHECK(!touched() && !g_modlists && !g_writes && row_ok(1, "no 30 limit in this game"), "never tried, never scanned"); }
-    start2(0, 0); CHECK(row(0) == OPT_UC_HIDDEN && row(1) != OPT_UC_HIDDEN, "of no use and off: the row goes");
-    /* the edges of the two rates; a row has to be unbroken */
-    static const struct { int fps, dt, limited, free; } e[] = { { 285, 10, 1, 0 }, { 284, 10, 0, 0 }, { 315, 10, 1, 0 }, { 316, 10, 0, 0 }, { 335, 10, 0, 0 }, { 336, 10, 0, 1 }, { 600, 10, 0, 1 }, { 240, 10, 0, 0 } };
+    secs(48, 30); CHECK(!g_writes, "30 s until frame 900 and 19 s are not enough"); sec(30);
+    UaRec r = now(); CHECK(r.ref == 300 && r.w == 1920 && r.h == 1080 && r.open == -1 && !r.none && !r.fast && row_ok(1, "trying, restart the game") && !touched(), "limited: %s", fs_get(REC));
+    /* the edges of the rates; a row has to be unbroken. each 5th = every fifth second at another rate */
+    static const struct { int fps, fifth, limited, fast; } e[] = { { 285, 285, 1, 0 }, { 284, 284, 0, 0 }, { 303, 303, 1, 0 }, { 304, 304, 0, 0 }, { 299, 315, 1, 0 }, { 299, 316, 0, 0 },
+                                                                   { 295, 310, 1, 0 }, { 308, 296, 0, 0 }, { 335, 335, 0, 0 }, { 336, 336, 0, 1 }, { 600, 600, 0, 1 }, { 240, 240, 0, 0 } };
     for (size_t i = 0; i < sizeof(e) / sizeof(e[0]); i++) {
         clean(3, 1); start(); g_ups.own_w = 1920; g_ups.own_h = 1080;
-        for (int s = 0; s < 40; s++) { g_now += 1000000ull * (unsigned)e[i].dt; g_flips += (uint32_t)e[i].fps; ua_io_tick(g_now); }
-        r = now(); CHECK((r.ref > 0 && r.ref <= UA_FREE) == e[i].limited && (r.ref > UA_FREE) == e[i].free, "%d.%d fps: %s", e[i].fps / 10, e[i].fps % 10, fs_get(REC));
+        for (int s = 0; s < 40; s++) { g_now += 10000000ull; g_flips += (uint32_t)(s % 5 == 4 ? e[i].fifth : e[i].fps); ua_io_tick(g_now); }
+        r = now(); CHECK((r.ref > 0) == e[i].limited && (r.fast > 0) == e[i].fast, "%d.%d and %d.%d fps: %s", e[i].fps / 10, e[i].fps % 10, e[i].fifth / 10, e[i].fifth % 10, fs_get(REC));
     }
+    /* a fast menu, then a world at 30; the other way round; both ways: limited, and it stays so */
+    clean(3, 1); G.menu = 100; start(); play(60); CHECK(now().fast && !now().ref && !now().none && row_ok(1, "no 30 limit seen so far"), "the menu: %s", fs_get(REC));
+    secs(19, 30); CHECK(!now().ref, "19 s"); sec(30); CHECK(now().ref == 300 && now().fast && row_ok(1, "trying, restart the game"), "then the world: %s", fs_get(REC));
+    secs(200, 60); CHECK(now().ref == 300 && row_ok(1, "trying, restart the game"), "and the menu again: %s", fs_get(REC)); start(); CHECK(told() == 1, "is tried");
+    clean(3, 1); start(); play(55); CHECK(now().ref == 300 && !now().fast, "the world first"); secs(9, 60); CHECK(!now().fast, "9 s"); sec(60); CHECK(now().fast && now().ref == 300, "then a fast menu: %s", fs_get(REC)); secs(60, 30); CHECK(now().ref == 300, "and the world again");
+    /* only the menu in the first starts: nothing is final, the next starts look on without the search for places */
+    clean(3, 1); G.menu = 1000; start(); play(60);
+    for (int i = 0; i < 4; i++) { start(); CHECK(!touched() && !g_modlists && row_ok(1, "no 30 limit seen so far"), "looks on"); play(60); CHECK(!g_writes, "nothing new, nothing written"); }
+    G.menu = 20; start(); play(80); CHECK(!g_modlists && now().ref == 300, "the world, in the sixth start: %s", fs_get(REC)); start(); CHECK(g_modlists && told() == 1 && g_ua.n == 1, "now it is tried\n%s", g_said);
+    start2(0, 0); CHECK(row(0) == OPT_UC_OPEN, "off: the row stays");
+    /* a game without a limit, with a film at 30: flat, it is no scene; made of a scene, it cannot be told from a limit. Then the trial needs 180 s above 33.5 */
+    clean(3, 0); G.fps0 = 50; G.film = 90; G.draws = 4; start(); play(90); CHECK(!g_writes, "a flat film says nothing"); g_td = 900; secs(60, 50); CHECK(now().fast && !now().ref, "a free game: %s", fs_get(REC)); g_td = 4; secs(90, 30); CHECK(!now().ref, "a flat film later");
+    g_td = 900; secs(19, 30); CHECK(!now().ref, "a scene at 30, 19 s"); sec(30); CHECK(now().ref == 300 && now().fast, "20 s: %s", fs_get(REC));
+    G.film = 0; G.draws = 900; start(); CHECK(told() == 1, "tried"); play(18 + 179); CHECK(now().pick == -1 && !now().why[0], "179 s above: %s", fs_get(REC)); sec(50); CHECK(now().pick == 0, "180 s: harmless, it runs as before");
+    /* what is known to have no scene does not count; where nobody counts the draws, it does */
+    clean(3, 1); G.draws = 127; start(); play(300); CHECK(!g_writes && row_ok(1, "measuring, keep playing"), "127 draws"); g_td = 128; secs(20, 30); CHECK(now().ref == 300, "128 draws");
+    clean(3, 1); G.draws = 0; start(); play(50); CHECK(now().ref == 300, "no count of the draws: %s", fs_get(REC));
     clean(3, 1); start(); sec(30); g_ups.own_w = 1920; g_ups.own_h = 1080;
     for (int i = 0; i < 10; i++) { secs(18, 30); sec(20); secs(8, 45); sec(20); }
     CHECK(!g_writes, "broken rows: %s", fs_get(REC));
@@ -462,16 +478,39 @@ static void d_table(void)
     play(24); CHECK(now().pick == -1 && g_ua_trying, "too early: %u frames", g_flips);
     secs(1, 60); CHECK(now().pick == 0 && now().open == 0 && !g_ua_trying && row_ok(1, "up to 60 now"), "15 s of frames and 10 s more: %s", fs_get(REC));
     for (int i = 0; i < 3; i++) { start(); CHECK(told() == 1 && !g_ua_trying && row_ok(1, "up to 60 now"), "used from then on"); play(300); }
-    G.fps1 = 30; start(); play(300); CHECK(now().pick == 0, "a proven one is not asked for its rate again");
+    /* a proven one held at 30: once is forgiven (a long film), a start in which it runs forgets it, two in a row take it back */
+    G.fps1 = 30; start(); play(89); CHECK(now().seen == 1, "59 s"); sec(30); CHECK(now().seen == 3 && now().pick == 0 && !g_ua_trying && row_ok(1, "trying, keep playing"), "held at 30: %s", fs_get(REC));
+    start(); CHECK(told() == 1 && now().again == 1, "once"); G.fps1 = 45; play(1); secs(60, 45); start(); CHECK(told() == 1 && now().again == 0, "forgotten: %s", fs_get(REC));
+    G.fps1 = 30; play(200); G.fps1 = 60; secs(3 * 170 - 1, 60); CHECK(now().seen == 3, "%d s above, %d s held", g_ua.rate.above, g_ua.rate.held); sec(60); CHECK(now().seen == 1 && row_ok(1, "up to 60 now"), "three seconds above for each one held: %s", fs_get(REC));
+    G.fps1 = 30; start(); play(100); start(); CHECK(told() == 1, "once"); play(100); start(); CHECK(told() == 2 && now().pick == -1 && now().why[0] == UA_NO, "twice in a row: %s", fs_get(REC));
+    /* a fast menu and a world that is still at 30: no effect, whether the first start has seen the menu or not, whatever comes first */
+    for (int seen = 0; seen < 2; seen++) for (int film = 0; film < 2; film++) {
+        clean(3, 2); if (seen) { G.menu = 40; start(); play(100); CHECK(now().fast && now().ref == 300, "%s", fs_get(REC)); G.menu = 0; } else reference();
+        start(); CHECK(told() == 1, "tried"); play(35);                                        /* some of the world */
+        if (film) secs(60, 30);
+        secs(170, 60); CHECK((now().pick == 0) == (!seen && !film), "the menu, %d %d: %s", seen, film, fs_get(REC));
+        secs(59, 30); CHECK((now().pick == 0) == (!seen && !film), "59 s of the world, %d %d", seen, film); sec(30);
+        CHECK(now().pick == -1 && now().why[0] == UA_NO && g_ua_trying && row_ok(1, "trying, restart the game"), "the world, %d %d: %s", seen, film, fs_get(REC));
+        start(); CHECK(told() == 2, "the next one");
+    }
+    /* closed in the menu, so taken for good: two starts in the world put it right */
+    clean(3, 2); reference(); G.menu = 200; start(); play(60); CHECK(now().pick == 0, "the menu alone: %s", fs_get(REC)); G.menu = 40;
+    for (int i = 0; i < 2; i++) { start(); CHECK(told() == 1, "still used"); play(140); CHECK(now().seen == 3, "the world: %s", fs_get(REC)); }
+    start(); CHECK(told() == 2 && now().why[0] == UA_NO && now().pick == -1, "put right: %s", fs_get(REC)); play(300); CHECK(now().pick == 1, "and the right one found");
+    /* the right one in a game with a fast menu: 180 s above 33.5 */
+    clean(3, 1); G.menu = 40; start(); play(100); G.menu = 0; start(); play(15 + 179); CHECK(now().pick == -1 && !now().why[0], "179 s: %s", fs_get(REC)); sec(60); CHECK(now().pick == 0, "180 s: %s", fs_get(REC));
+    /* the right one, slowed by the GPU to about 30: not even enough for a limit, nothing is taken back */
+    clean(3, 1); reference(); start(); play(40); for (int i = 0; i < 300; i++) sec(i % 20 < 10 ? 30 : 31); CHECK(now().pick == 0 && now().why[0] == 0 && !g_ua.rate.held, "29.5 to 31: %s", fs_get(REC));
     /* no effect: exactly 60 s, then the next ones; at the end never again */
     clean(3, 0); reference(); start(); play(30); secs(59, 30); CHECK(!now().why[0], "59 s"); sec(30); CHECK(now().why[0] == UA_NO && row_ok(1, "trying, restart the game"), "60 s: %s", fs_get(REC));
     start(); CHECK(told() == 2 && !g_ua.watch.stall, "the second one"); play(120); start(); CHECK(told() == 4, "the third one"); play(120);
     CHECK(now().none && row_ok(1, "not possible in this game"), "%s", fs_get(REC));
     CHECK(changing(5, 60) == 0 && !g_modlists && !g_writes, "never again");
     clean(3, 4); reference(); CHECK(changing(6, 120) == 6 && now().pick == 2 && now().why[0] == UA_NO && now().why[1] == UA_NO, "the third one is the right one: %s", fs_get(REC));
-    /* a film, or a scene the GPU draws at 30: no effect for now, good later in the same start */
-    clean(3, 1); reference(); G.film = 150; start(); play(149); CHECK(now().why[0] == UA_NO, "a film: %s", fs_get(REC)); G.film = 0; secs(12, 45);
-    CHECK(now().pick == 0 && !now().why[0] && row_ok(1, "up to 60 now"), "after the film: %s", fs_get(REC));
+    /* a film of a scene, 120 s of it held: no effect for now, good after 360 s above 33.5 in the same start. A flat film does not count */
+    clean(3, 1); reference(); G.film = 150; start(); play(150); CHECK(now().why[0] == UA_NO, "a film: %s", fs_get(REC)); secs(359, 45); CHECK(now().pick == -1, "359 s"); sec(45);
+    CHECK(now().pick == 0 && !now().why[0] && !now().none && row_ok(1, "up to 60 now"), "after the film: %s", fs_get(REC));
+    clean(3, 1); reference(); G.film = 150; G.draws = 4; start(); play(150); CHECK(!now().why[0], "a flat film: %s", fs_get(REC)); g_td = 900; secs(10, 45); CHECK(now().pick == 0, "after the flat film: %s", fs_get(REC));
     /* larger pictures. The scan-out from the first moment, the target from frame 900 */
     clean(3, 1); G.big = 1; reference(); start(); play(3); CHECK(now().why[0] == UA_SIZE && now().pick == -1 && g_ua_trying, "scan-out: %s", fs_get(REC)); secs(60, 60);
     CHECK(now().why[0] == UA_SIZE && now().pick == -1, "nothing else is asked"); start(); CHECK(told() == 2, "next");
@@ -479,7 +518,7 @@ static void d_table(void)
     g_writes = 0; g_tw = 1920; g_th = 1080; secs(100, 60); CHECK(!g_writes && now().why[0] == UA_SIZE && now().pick == -1 && g_ua_trying, "a smaller scene later does not make it good");
     clean(3, 1); reference(); start(); play(40); g_tw = 2560; g_th = 1440; sec(60); CHECK(now().why[0] == UA_SIZE && now().pick == -1, "a proven one too");
     clean(3, 1); reference(); start(); play(14); g_tw = 1920; g_th = 1088; g_ups.own_h = 1088; secs(30, 60); CHECK(now().pick == 0, "rows rounded up are not larger");
-    clean(3, 1); reference(); start(); play(14); g_td = 40; g_tw = 3840; g_th = 2160; secs(30, 60); CHECK(now().pick == 0, "a scan of a loading picture is no measurement");
+    clean(3, 1); reference(); start(); play(14); g_td = 40; g_tw = 3840; g_th = 2160; secs(30, 60); CHECK(now().pick == -1 && !now().why[0], "a loading picture is no measurement"); g_td = 900; g_tw = 1920; g_th = 1080; secs(10, 60); CHECK(now().pick == 0, "the scene is");
     /* deaths: a crash report, no frame, frames that stop */
     for (int how = 0; how < 3; how++) {
         clean(3, 2); fs_put(CRASH, "an old one"); reference(); *(how == 0 ? &G.crash : how == 1 ? &G.hang : &G.stop) = 1;
@@ -498,7 +537,7 @@ static void d_table(void)
     clean(3, 1); reference(); G.fps1 = 25; start(); play(2000); CHECK(!now().why[0] && now().pick == -1 && now().again == 0 && row_ok(1, "trying, keep playing"), "25 fps: %s", fs_get(REC));
     G.fps1 = 33; start(); play(2000); CHECK(!now().why[0] && now().pick == -1, "33 fps: %s", fs_get(REC));
     /* closed early: twice nothing, three times the next one, ten starts in all */
-    clean(3, 0); start(); play(20); CHECK(!g_writes && !touched(), "20 s are no reference"); start(); play(40);
+    clean(3, 0); start(); play(20); CHECK(!g_writes && !touched(), "20 s are no reference"); reference();
     int n = 0; for (int i = 0; i < 9; i++) { start(); CHECK(told() == 1 << i / 3, "start %d changes %d: %s", i, told(), fs_get(REC)); n += told() != 0; play(20); }
     CHECK(changing(5, 20) == 0 && now().none && n == 9 && now().why[0] == UA_SHORT && now().why[2] == UA_SHORT, "then never again: %s", fs_get(REC));
     clean(3, 1); reference(); start(); play(20); start(); play(20); start(); CHECK(told() == 1, "twice"); play(60); CHECK(now().pick == 0 && now().again == 0, "then played");
@@ -527,7 +566,7 @@ static void e_record(void)
         snprintf(t, sizeof(t), "%s%s", good, good); size_t n = strlen(t);
         for (int j = 0; j <= rand() % 4; j++) t[(size_t)rand() % n] = (char)(1 + rand() % 255);
         UaRec r[UA_LINES]; int m = ua_read(t, g_title_id, r);
-        for (int j = 0; j < m; j++) CHECK(r[j].pick >= -1 && r[j].pick < UA_CANDS && r[j].open >= -1 && r[j].open < UA_CANDS && r[j].ref >= 0 && (!r[j].ref || (r[j].w > 0 && r[j].h > 0)) && r[j].seen <= 2 && r[j].why[0] <= UA_WHY, "damaged copy %d", i);
+        for (int j = 0; j < m; j++) CHECK(r[j].pick >= -1 && r[j].pick < UA_CANDS && r[j].open >= -1 && r[j].open < UA_CANDS && r[j].ref >= 0 && r[j].ref <= UA_HIGH && (!r[j].ref || (r[j].w > 0 && r[j].h > 0)) && r[j].seen <= 3 && r[j].fast <= 1 && r[j].why[0] <= UA_WHY, "damaged copy %d", i);
         if (i < 600) { fs_put(REC, t); start(); CHECK(!touched() || g_ua.k >= 0, "damaged copy %d", i); }
     }
     snprintf(g_title_id, sizeof(g_title_id), "TITLE00002"); snprintf(t, sizeof(t), LOG_DIR "/uncap-%s.txt", g_title_id);
@@ -535,13 +574,13 @@ static void e_record(void)
     /* an update starts over, whether the places move or only the code around them changes; the old version finds its line */
     for (int v = 1; v <= 2; v++) {
         fs_put(REC, good); g_version = v; game_image(3); snprintf(g_app, sizeof(g_app), "01.0%d", v); start();
-        CHECK(!touched() && g_ua.n == 2 && g_ua.st == OPT_UC_REF, "version %d starts over\n%s", v, g_said); play(40);
+        CHECK(!touched() && g_ua.n == 2 && g_ua.st == OPT_UC_REF, "version %d starts over\n%s", v, g_said); play(60);
         g_version = 0; game_image(3); start(); CHECK(told() == 4 && !g_ua_trying, "the old version finds its line: %s", fs_get(REC));
     }
     clean(3, 1); for (int i = 0; i < 9; i++) { game_image(3); g_clean[g_f[1].q[0] + 9] = (uint8_t)(0x91 + i); reference(); CHECK(g_ua.n <= UA_LINES && now().ref == 300, "%d lines", g_ua.n); }
     clean(3, 1); reference(); g_readonly = 1; start(); CHECK(!touched() && !g_ua_trying && row_ok(1, "trying, restart the game"), "a record that cannot be written: nothing is changed"); play(60);
     UaRec r[UA_LINES], q[UA_LINES]; memset(r, 0, sizeof(r));
-    for (int i = 0; i < UA_LINES; i++) { r[i].list = 0xFFFFFFFFu; snprintf(r[i].app, 8, "99.999"); r[i].none = 1; r[i].ref = 99999; r[i].w = r[i].h = 9999; r[i].pick = r[i].open = 2; r[i].seen = 2; r[i].again = 99; r[i].crash = 9007199254740991LL; r[i].why[0] = r[i].why[1] = r[i].why[2] = 15; }
+    for (int i = 0; i < UA_LINES; i++) { r[i].list = 0xFFFFFFFFu; snprintf(r[i].app, 8, "99.999"); r[i].none = r[i].fast = 1; r[i].ref = UA_HIGH; r[i].w = r[i].h = 9999; r[i].pick = r[i].open = 2; r[i].seen = 3; r[i].again = 99; r[i].crash = 9007199254740991LL; r[i].why[0] = r[i].why[1] = r[i].why[2] = 15; }
     CHECK(ua_write(t, UA_TEXT, "TITLE00001", r, UA_LINES) > 0 && ua_read(t, "TITLE00001", q) == UA_LINES && !memcmp(q, r, sizeof(r)), "the longest record comes back the same");
 }
 static void f_power(void)
@@ -579,17 +618,17 @@ static void g_others(void)
     clean(3, 1); reference(); fs_put(LOG_DIR "/neomap", ""); start(); CHECK(g_ua.k < 0 && row_ok(1, "a test file decides"), "the census");
     /* a render size on trial: nothing else in that start, not even the measuring */
     clean(3, 1); start2(1, 3); CHECK(g_rm_trying && !told() && g_ua.st == OPT_UC_WAIT && row_ok(1, "waits for Render scale"), "render size first"); play(60); CHECK(!now().list && !g_rm_trying, "then its verdict: %s", fs_get(RREC));
-    start2(1, 3); CHECK(!g_rm_trying && g_ua.st == OPT_UC_REF, "proven: now the measuring"); play(40); CHECK(now().w == 1920 && now().h == 1080 && g_ups.own_w == 1280, "the game's own size is 1920x1080: %s", fs_get(REC));
+    start2(1, 3); CHECK(!g_rm_trying && g_ua.st == OPT_UC_REF, "proven: now the measuring"); play(60); CHECK(now().w == 1920 && now().h == 1080 && g_ups.own_w == 1280, "the game's own size is 1920x1080: %s", fs_get(REC));
     start2(1, 3); CHECK(told() == 1 && g_ups_auto && g_ua_trying, "both"); play(60); CHECK(now().pick == 0, "%s", fs_get(REC));
     start2(1, 0); play(60); CHECK(now().pick == 0, "without the render size the scan-out is not larger than the game's own: %s", fs_get(REC));
     start2(1, 1); CHECK(g_rm_trying && !told() && g_ua.st == OPT_UC_WAIT, "another size on trial: the proven answer waits too"); play(60); start2(1, 1); CHECK(told() == 1 && !g_rm_trying, "and is back");
-    clean(3, 1); start2(1, 3); play(60); start2(1, 3); play(40); start2(1, 3); play(14); g_tw = 1920; g_th = 1080; secs(30, 60); CHECK(!(now().why[0] & UA_SIZE), "a scene at the game's own size is not the Pro's");
+    clean(3, 1); start2(1, 3); play(60); start2(1, 3); play(60); start2(1, 3); play(14); g_tw = 1920; g_th = 1080; secs(30, 60); CHECK(!(now().why[0] & UA_SIZE), "a scene at the game's own size is not the Pro's");
     /* a death on trial does not cost the proven render size anything */
-    clean(3, 4); G.crash = 3; start2(1, 3); play(60); start2(1, 3); play(40);
+    clean(3, 4); G.crash = 3; start2(1, 3); play(60); start2(1, 3); play(60);
     for (int i = 0; i < 2; i++) { start2(1, 3); CHECK(told() == 1 << i && g_rm.k >= 0, "start %d", i); play(60); }
     start2(1, 3); RmRec r[RM_LINES]; CHECK(rm_read(fs_get(RREC), g_title_id, r) == 1 && r[0].pick >= 0 && !r[0].again && g_ups_auto && !told(), "the render size stays: %s", fs_get(RREC));
     /* and a proven answer beside it: a death counts for both */
-    clean(3, 1); start2(1, 3); play(60); start2(1, 3); play(40); start2(1, 3); play(60); fs_put(CRASH, "x"); start2(1, 3);
+    clean(3, 1); start2(1, 3); play(60); start2(1, 3); play(60); start2(1, 3); play(60); fs_put(CRASH, "x"); start2(1, 3);
     CHECK(now().again == 1 && rm_read(fs_get(RREC), g_title_id, r) == 1 && r[0].again == 1, "both proven: %s%s", fs_get(REC), fs_get(RREC));
 }
 static void h_menu(void)
@@ -667,8 +706,20 @@ M = (
     ("scanout", "u", "if (so_w > (uint32_t)r->w + 15u || so_h > (uint32_t)r->h + 15u || ", "if ("),
     ("target", "u", "(draws >= 128u && (t_w > w + 16u || t_h > h + 16u))", "0"),
     ("size_last", "u", "if (r->why[k] & UA_SIZE) return;", ""),
-    ("film", "u", "(r->pick == k || (r->why[k] & v))", "(r->pick == k || r->why[k])"),
-    ("free_later", "u", "if (!ref || (r->ref && ref <= UA_FREE)) return;", "if (!ref || r->ref) return;"),
+    ("top", "u", "UA_TOP = 303", "UA_TOP = 304"),
+    ("top_low", "u", "UA_TOP = 303", "UA_TOP = 302"),
+    ("scene", "u", "|| (draws && draws < UA_SCENE);", ";"),
+    ("scene_128", "u", "#define UA_SCENE 128u", "#define UA_SCENE 127u"),
+    ("nobody_counts", "u", "|| (draws && draws < UA_SCENE);", "|| draws < UA_SCENE;"),
+    ("weight", "u", "UA_WEIGHT = 3", "UA_WEIGHT = 2"),
+    ("fast_known", "u", "const int held = r->fast && s->held < UA_SAME_S ? UA_SAME_S : s->held;", "const int held = s->held;"),
+    ("menu_wins", "u", "s->above >= UA_FREE_S && s->above >= UA_WEIGHT * held", "s->above >= UA_FREE_S"),
+    ("not_sticky", "u", "    if (fast) r->fast = 1;", "    if (fast) { r->fast = 1; r->ref = 0; }"),
+    ("fast_is_final", "u", "        if (!was->none) g_ua.r = was;\n", ""),
+    ("scan_again", "u", "(was->none || (was->fast && !was->ref))", "was->none"),
+    ("held_forgiven", "u", "(out || (proven && r->seen == 1))", "(out || proven)"),
+    ("held_unseen", "u", "shown = v == UA_NO ? 3 : 1;", "shown = 1;"),
+    ("held_at_once", "u", "if (v != UA_SIZE && g_ua.proven) {", "if (0) {"),
     ("held", "u", "    return hz < 36u * n;", "    return 0;"),
     ("paced", "u", "if (paced || ", "if ("),
     ("blame", "u", "{ rm_blame(); g_rm_excused = 1; }", "g_rm_excused = 1;"),
@@ -678,9 +729,9 @@ M = (
     ("pro", "u", "if (!g_ua.want || g_is_neo > 0) return;", "if (!g_ua.want) return;"),
     ("off", "u", "if (!g_ua.want || g_is_neo > 0) return;", "if (g_is_neo > 0) return;"),
     ("code_around", "u", "h = fnv1a_bytes(h, (const void *)(s->at - 16u), 48);", ";"),
-    ("rescan", "u", "if (!ua_ended(r) || !r->app[0] || strcmp(r->app, gv_appver())) continue;", "continue;"),
+    ("rescan", "u", "if (was && (was->none ||", "if (was && (0 ||"),
     ("render_size", "u", "const int small = g_rm.k >= 0;", "const int small = 0;"),
-    ("scanout_unknown", "u", "held || !g_ups.own_w)", "held)"),
+    ("scanout_unknown", "u", "|| !g_ups.own_w ||", "||"),
 )
 
 
