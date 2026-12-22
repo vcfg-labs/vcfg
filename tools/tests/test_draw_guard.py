@@ -91,11 +91,12 @@ int main(void)
     fresh(1); full(&a); depth(&a, 0x6000000, 1280, 720); draw(&a); g_wr = 0; go(&a); CHECK(g.over == 1 && !g.cut && g.ev[0].cut == -1 && !memcmp(o.d, a.d, sizeof(a.d)), "read-only memory");
     // too many rows alone, too wide alone
     fresh(0); full(&a); depth(&a, 0x6000000, 1920, 1024); draw(&a); depth(&a, 0x7000000, 1912, 1088); draw(&a); go(&a); CHECK(g.over == 2 && g.n_ev == 2, "rows / pitch: %u", g.over);
-    // depth is bound but the draw neither tests nor writes it, or the format is off: not compared. A clear is a write
-    fresh(0); full(&a); depth(&a, 0x6000000, 1280, 720); ctx(&a, 0x200, 0); draw(&a); ctx(&a, 0x200, 0x76); ctx(&a, 0x10, 0); draw(&a); go(&a); CHECK(!g.over && g.judged == 2, "depth not used: %u", g.over);
-    fresh(0); full(&a); depth(&a, 0x6000000, 1280, 720); ctx(&a, 0x200, 0); ctx(&a, 0, 1); draw(&a); go(&a); CHECK(g.over == 1, "a depth clear counts");
+    // depth counts as soon as it is bound, tested or not (a clear need not test); format off or no address: not bound; size not known: no verdict
+    fresh(0); full(&a); depth(&a, 0x6000000, 1280, 720); ctx(&a, 0x200, 0); draw(&a); go(&a); CHECK(g.over == 1, "bound, not tested: %u", g.over);
+    fresh(0); full(&a); depth(&a, 0x6000000, 1280, 720); ctx(&a, 0x10, 0); draw(&a); depth(&a, 0, 1280, 720); draw(&a); go(&a); CHECK(!g.over && g.judged == 2, "not bound: %u", g.over);
+    fresh(0); state(&a); colour(&a, 0, 0x5000000, 1920, 1088, 1920 * 1088, 0); area(&a, 1920, 1080); ctx(&a, 0x10, 3); draw(&a); go(&a); CHECK(!g.over && g.unknown == 1, "depth size not known");
     // stencil alone (no depth format)
-    fresh(0); full(&a); depth(&a, 0x6000000, 1280, 720); ctx(&a, 0x10, 0); ctx(&a, 0x11, 1); ctx(&a, 0x15, 0x6100000); ctx(&a, 0x200, 1); draw(&a); go(&a);
+    fresh(0); full(&a); depth(&a, 0x6000000, 1280, 720); ctx(&a, 0x10, 0); ctx(&a, 0x11, 1); ctx(&a, 0x15, 0x6100000); draw(&a); go(&a);
     CHECK(g.over == 1 && g.ev[0].base == 0x610000000ull, "stencil: %u", g.over);
     // a small colour target: slot 1, and only when the draw writes it
     fresh(0); full(&a); colour(&a, 1, 0x7000000, 1280, 720, 1280 * 768, 720u << 16 | 1280); draw(&a); go(&a); CHECK(!g.over, "slot 1 is masked off");

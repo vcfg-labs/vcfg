@@ -6,14 +6,14 @@
 #include <emmintrin.h>
 #include <smmintrin.h>
 
-enum { DGR_RENDER = 0x000, DGR_SCREEN = 0x00C, DGR_ZINFO = 0x010, DGR_SINFO = 0x011, DGR_ZW = 0x014, DGR_SW = 0x015, DGR_ZSIZE = 0x016,
+enum { DGR_SCREEN = 0x00C, DGR_ZINFO = 0x010, DGR_SINFO = 0x011, DGR_ZW = 0x014, DGR_SW = 0x015, DGR_ZSIZE = 0x016,
        DGR_WOFF = 0x080, DGR_WIN = 0x081, DGR_TMASK = 0x08E, DGR_SMASK = 0x08F, DGR_GEN = 0x090, DGR_VSC = 0x094, DGR_VP = 0x10F,
-       DGR_ZCTL = 0x200, DGR_CCTL = 0x202, DGR_VTE = 0x206, DGR_VSOUT = 0x207, DGR_MODE0 = 0x292, DGR_CB0 = 0x318 };
+       DGR_CCTL = 0x202, DGR_VTE = 0x206, DGR_VSOUT = 0x207, DGR_MODE0 = 0x292, DGR_CB0 = 0x318 };
 
-// The registers the verdict needs, one bit each: 0x000-0x017, 0x080-0x095, 0x10F-0x112, 0x200-0x207, 0x292, 0x318-0x38F.
-// Two thirds of all context writes are others and are passed over.
+// The registers the verdict needs, one bit each: the DGR_ list above, colour targets 0x318-0x38F whole. Most context writes are
+// others and are passed over.
 static const uint32_t DG_NEEDS[32] = {
-    [0x000 >> 5] = 0x00FFFFFFu, [0x080 >> 5] = 0x003FFFFFu, [0x100 >> 5] = 0x00078000u, [0x200 >> 5] = 0x000000FFu, [0x280 >> 5] = 0x00040000u,
+    [0x000 >> 5] = 0x00733000u, [0x080 >> 5] = 0x0033C007u, [0x100 >> 5] = 0x00078000u, [0x200 >> 5] = 0x000000C4u, [0x280 >> 5] = 0x00040000u,
     [0x300 >> 5] = 0xFF000000u, [0x320 >> 5] = 0xFFFFFFFFu, [0x340 >> 5] = 0xFFFFFFFFu, [0x360 >> 5] = 0xFFFFFFFFu, [0x380 >> 5] = 0x0000FFFFu };
 void dg_forget(dg_t *g) { memset(g->kn, 0, sizeof(g->kn)); memset(g->size, 0, sizeof(g->size)); g->dirty = 1; g->lost++; }
 void dg_init(dg_t *g)
@@ -67,12 +67,15 @@ static int dg_judge(dg_t *g)
 {
     const uint32_t *c = g->ctx;
     const uint8_t *k = g->kn;
-    uint32_t mask = 0, zc = c[DGR_ZCTL], rc = c[DGR_RENDER], zf = c[DGR_ZINFO] & 3u, sf = c[DGR_SINFO] & 1u;
-    if (!k[DGR_TMASK] || !k[DGR_CCTL] || !k[DGR_ZCTL] || !k[DGR_ZINFO]) return 2;
+    uint32_t mask = 0, zf = c[DGR_ZINFO] & 3u, sf = c[DGR_SINFO] & 1u;
+    if (!k[DGR_TMASK] || !k[DGR_CCTL] || !k[DGR_ZINFO]) return 2;
     if ((c[DGR_CCTL] >> 4) & 7u) mask = c[DGR_TMASK] & (k[DGR_SMASK] ? c[DGR_SMASK] : ~0u);
-    int depth = (zf && (zc & 0xAu)) || (zf && (rc & 0x05u)) || (sf && ((zc & 1u) || (rc & 0x0Au)));
-    if (depth && (!k[DGR_ZSIZE] || !k[zf ? DGR_ZW : DGR_SW] || !c[zf ? DGR_ZW : DGR_SW])) depth = 0;
-    if (!mask && !depth) return 3;
+    // Bound is enough, tested or not: no recorded game leaves a smaller depth target bound under a draw, and the pass that hung
+    // CUSA00411 is a clear. Colour targets do stay bound unwritten, there the mask decides
+    int depth = zf || sf, unknown = 0;
+    if (depth && (!k[DGR_ZSIZE] || !k[zf ? DGR_ZW : DGR_SW])) { depth = 0; unknown = 1; }
+    if (depth && !c[zf ? DGR_ZW : DGR_SW]) depth = 0;
+    if (!mask && !depth) return unknown ? 2 : 3;
     // the area: viewport 0 (vertices in window coordinates: the scissors alone), nothing shifted
     if ((k[DGR_WOFF] && c[DGR_WOFF]) || (k[DGR_VSOUT] && (c[DGR_VSOUT] & (1u << 19)))) return 2;
     if (!k[DGR_VTE]) return 2;
@@ -93,7 +96,7 @@ static int dg_judge(dg_t *g)
     dg_ev_t *e = &g->cur;
     e->w = x1; e->h = y1; e->other_w = e->other_h = 0;
     uint32_t zp = ((c[DGR_ZSIZE] & 0x7FFu) + 1u) * 8u, zh = (((c[DGR_ZSIZE] >> 11) & 0x7FFu) + 1u) * 8u, cp0 = 0, ch0 = 0;
-    int unknown = 0, over = 0;
+    int over = 0;
     for (uint32_t i = 0; i < 8u && !over; i++) {
         if (!((mask >> (4u * i)) & 0xFu)) continue;
         uint32_t r = DGR_CB0 + 15u * i;
