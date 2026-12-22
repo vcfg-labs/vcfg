@@ -10014,13 +10014,14 @@ static uint64_t pll_queued_real_us(int32_t handle, uint32_t vb_us, uint32_t step
 // nearly left the queue (VideoOut takes 6 flips), or earlier when the GPU needs that long to have it ready in time, but
 // never before the canvas of the pair before is finished. It runs BEFORE the pair is built: waiting between the build and
 // the submit (as it was) left a game that is faster than its pairs with a busy canvas, a native frame every second time.
-// planned: the slot planner chose a pair that fits. Returns the time waited, us (0: started at once).
+// planned: the slot planner makes a pair that fits, right after this. Returns the time waited, us (0: started at once).
 static uint32_t hfr_fifo_wait(int32_t handle, uint32_t n_gen, int planned)
 {
     static int stuck;                      // the queue or the canvas stood still: no more waiting until it moves again
     if (__atomic_load_n(&g_out_hz, __ATOMIC_RELAXED) < 100) return 0u;
     uint32_t vb_us = vblank_period_us(), step = (hfr_desired_flip_rate() == 1) ? 2u : 1u, pend = 0u;
-    uint32_t lim = planned ? SP_FIFO - 1u - n_gen :                 // normally no wait
+    if (planned) n_gen = 1u;
+    uint32_t lim = planned ? SP_FIFO - 2u :                         // room for a pair of one: normally no wait
                    n_gen >= 3u ? (g_nmid >= 4 ? 1u : 2u) : n_gen == 2u ? 3u : step == 2u ? 1u : 3u;
     uint64_t t0 = sceKernelGetProcessTime(), now = t0, need = g_canvas_mode ? pll_ready_us(n_gen) + PLL_LEAD_US : 0u;
     for (;; now = sceKernelGetProcessTime()) {
@@ -10106,6 +10107,7 @@ static uint32_t slotplan_pair(int32_t handle)
 {
     uint32_t vb_us = vblank_period_us(), pend = 0u, pq8 = refresh_period_q8();
     uint64_t now = sceKernelGetProcessTime(), real = pll_queued_real_us(handle, vb_us, 1u, &pend);
+    if (!real) pend = cc_pending_flips();
     SlotIn in;
     in.avg_q8 = (int32_t)(((uint64_t)g_ema_frame_us << 16) / pq8);
     // buffers: one of the ring may still be on screen; the flip queue: this pair's real frame needs a place too; the
@@ -10659,7 +10661,7 @@ static void tick(uint32_t n, uint32_t handle, uint32_t index, uint32_t mode)
             s_hfr60.probe_rem = __atomic_load_n(&g_hfr_60_probe, __ATOMIC_RELAXED);
             hfr60_regime_step(&s_hfr60, ohz_t, !g_fg_off && g_cfg.framegen,
                               (g_cfg.fps_lock == 30 && !g_auto_route),
-                              g_game_flip_rate, __atomic_load_n(&g_pair_slots, __ATOMIC_RELAXED),
+                              g_game_flip_rate, slotplan_on() ? 2u : __atomic_load_n(&g_pair_slots, __ATOMIC_RELAXED),   // the planner never holds the game: a long frame is its own
                               dtu, m3, hold_u);
             __atomic_store_n(&g_hfr_60_regime, s_hfr60.regime, __ATOMIC_RELEASE);
             __atomic_store_n(&g_hfr_60_probe, s_hfr60.probe_rem, __ATOMIC_RELEASE);
@@ -12279,9 +12281,9 @@ static int32_t flip_inner_ex(int has_wl, uint32_t workload, uint32_t count, void
                         uint32_t nm_out = (em >= 2u && em <= 4u) ? (em - 1u) : 1u;
                         if ((int)nm_out > g_nmid) nm_out = g_nmid > 0 ? (uint32_t)g_nmid : 1u;
                         sp_on = slotplan_on();
+                        fifo_wait_us = hfr_fifo_wait((int32_t)handle, nm_out, sp_on);
                         if (sp_on) nm_out = slotplan_pair((int32_t)handle);
                         else cv_plan_multi = 0u;
-                        fifo_wait_us = hfr_fifo_wait((int32_t)handle, nm_out, sp_on);
                         uint32_t mids_i[3];
                         uint64_t mids_va[3];
                         uint32_t n_ring = g_nmid > 0 ? (uint32_t)g_nmid : 1u;
@@ -13203,9 +13205,9 @@ int32_t sceVideoOutSubmitFlip_hook(int32_t handle, int32_t index, uint32_t mode,
                     uint32_t nm_out = (em >= 2u && em <= 4u) ? (em - 1u) : 1u;
                     if ((int)nm_out > g_nmid) nm_out = g_nmid > 0 ? (uint32_t)g_nmid : 1u;
                     sp_on = slotplan_on();   // as the gnm path
+                    fifo_wait_us = hfr_fifo_wait(handle, nm_out, sp_on);
                     if (sp_on) nm_out = slotplan_pair(handle);
                     else cv_plan_multi = 0u;
-                    fifo_wait_us = hfr_fifo_wait(handle, nm_out, sp_on);
                     uint32_t mids_i[3];
                     uint64_t mids_va[3];
                     uint32_t n_ring = g_nmid > 0 ? (uint32_t)g_nmid : 1u;

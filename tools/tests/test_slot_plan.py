@@ -162,6 +162,16 @@ class TestSlotPlan(unittest.TestCase):
         self.assertGreater(len({len(m) for _, m in rig.pairs(r, FIRST, N - 10)}), 2)
         self.assertEqual(r.end["gov"], 0)
 
+    def test_the_60_fps_class_is_steady(self) -> None:
+        """g_hfr_60_regime is what tells the governor "a native-60 game" (REACH, cv_gov_own60; a change restarts its windows).
+        It does not flap with the plan's own span at 45..55 fps, and it leaves when the game falls to 30."""
+        for fps in (45, 47, 50, 53, 55):
+            for sigma in (0, 2, 5):
+                r = rig.run(self.exe, 120, trace("jit", 1000 / fps, sigma), **AUTO)
+                self.assertLessEqual(r.end["reg_changes"], 1, (fps, sigma))
+        r = rig.run(self.exe, 120, trace("const", 16.7)[:700] + trace("const", 33.4)[:800], **AUTO)
+        self.assertEqual((r.end["reg_changes"], r.end["regime"]), (2, 0))
+
     def test_the_236_tier_never_takes_turns_with_the_net(self) -> None:
         """Without game vectors the 2.36 tier makes pairs of one; each entry is cold (one repeated frame)."""
         r = rig.run(self.exe, 120, trace("jit", 16.0, 0.5, gpu=4000.0), **dict(AUTO, c236=1, c1=3000), **OWN60)
