@@ -9,7 +9,7 @@ B. start-up code, the call form and the inlined form with its two stores in eith
    right in front and right behind: the pointer is the third field of the right object, a reader of the neighbour stays.
 C. nothing is written: code that only sets the variable, a register that is loaded again before the float load, a load too
    far away, a load of another field, a longer name, another help text, no dead bytes, more readers than fit.
-D. a page that does not open: that reader is not counted, and the constant is there before the first reader is changed.
+D. a page that does not open: every reader is as it was, and the constant is there before the first one is changed.
 E. the command: "ue", "ue 67"; a number out of range is off. 67 and 83 give whole sizes, never one more.
 F. the source: only the command "ue" gets here, once, before the game runs.
 """
@@ -185,6 +185,11 @@ int main(void)
         shut = (uintptr_t)(img + d);
         memcpy(img, was, UEND);
         CHECK(us_write(&R, 75u, 5) == 0u && !memcmp(img, was, UEND), "closed room %d", k);
+        shut = 0;
+        noise(); name16(n, NAME);
+        e = lookup(c, n, keep); at[0] = e; e = reader(e, f, keep); at[1] = e + 0x80; e = reader(at[1], f, keep); d = room(e + 40);
+        scan(); shut = (uintptr_t)(img + at[1] + 2);
+        CHECK(R.n == 2u && us_write(&R, 75u, 5) == 0u && !memcmp(img + at[0], was + at[0], 7) && !memcmp(img + at[1], was + at[1], 7), "the second of two closed %d: %u", k, R.n);
         shut = 0;
     }
     /* E */

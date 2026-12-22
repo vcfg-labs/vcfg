@@ -1,7 +1,10 @@
 // RENDER MODE (feat120 MODES): the menu row "Render scale", config key render_mode: 0 off (default), 1 Quality 1600x900,
 // 2 Balanced 1440x810, 3 Performance 1280x720. render_scale.h finds the places that hold the game's 1920x1080; here is
-// which one of them is changed, and what a start has taught about it. Unreal Engine 4 needs none of it: its
-// r.ScreenPercentage is held live at 83 / 75 / 67 (rs_io_tick).
+// which one of them is changed, and what a start has taught about it. Unreal Engine 4 has no such places. There the code that
+// reads r.ScreenPercentage gets 83 / 75 / 67 instead (ue_scale.h), the only candidate of its list, number 0, from the first
+// frame on: the game goes on scanning out 1920x1080 and scales its own picture up, so the upscaler stays off and the verdict
+// asks for a target of the size alone (in a menu the 1920x1080 one may have the most draws). No such code found, or its page
+// does not open: the variable is held live (rs_io_tick), without a record.
 //
 // One place (candidate) is changed per start, the best ranked one that has not failed, at the size the player asked for.
 // Before the change the record gets a mark ("open"). After RM_FLIPS frames the io thread decides:
@@ -181,8 +184,10 @@ static void rm_mark(RmRec *r, int k, int bit)
     if (i == r->ntried) { r->tried[i].k = (uint16_t)k; r->tried[i].why = 0; r->ntried++; }
     r->tried[i].why |= (uint16_t)(1 << bit);
 }
-// A candidate that died at 1280x720 is out for every size; one that died at a larger size only for that size.
-static int rm_out(int why, int mode) { return (why & (1 | 1 << 3 | 1 << mode)) != 0; }
+// A candidate that died at 1280x720 is out for every size; one that died at a larger size only for that size. The code that
+// reads Unreal's render scale is known to be the right place: there it was the size.
+static int rm_is_reader(const RsList *l) { return l->n && l->c[0].kind == RS_READER; }
+static int rm_out(const RsList *l, int why, int mode) { return (why & (1 | (rm_is_reader(l) ? 0 : 1 << 3) | 1 << mode)) != 0; }
 static int rm_proven(const RmRec *r, int k, int mode) { return k >= 0 && k == r->pick && (r->ok >> mode & 1); }
 // Ranking. In every game measured the pair in writable data was the right one when there was one; then the 8-byte immediate
 // and the two immediates of a call's arguments (registers, close together); immediates stored into memory fill tables.
@@ -197,17 +202,17 @@ static int rm_rank(const RsCand *c)
 // The candidate for a start at this mode, -1 = none.
 static int rm_next(const RsList *l, const RmRec *r, int mode)
 {
-    if (r->pick >= 0) return (uint32_t)r->pick < l->n && !rm_out(rm_why(r, r->pick), mode) ? r->pick : -1;
+    if (r->pick >= 0) return (uint32_t)r->pick < l->n && !rm_out(l, rm_why(r, r->pick), mode) ? r->pick : -1;
     int out = 0, dead = 0, best = -1, rank = 99;
     for (int i = 0; i < r->ntried; i++) {
-        if (!rm_out(r->tried[i].why, mode)) continue;
+        if (!rm_out(l, r->tried[i].why, mode)) continue;
         out++;
         dead += (r->tried[i].why & 1) == 0;
     }
     if (out >= RM_MAX_TRIES || dead >= RM_MAX_DEAD) return -1;
     for (uint32_t k = 0; k < l->n; k++) {
         int q = rm_rank(&l->c[k]);
-        if (q < rank && !rm_out(rm_why(r, (int)k), mode)) { rank = q; best = (int)k; }
+        if (q < rank && !rm_out(l, rm_why(r, (int)k), mode)) { rank = q; best = (int)k; }
     }
     return best;
 }
@@ -361,9 +366,30 @@ static void rm_choose(uintptr_t base)
     g_rm.k = k;
     g_rm.st = proven ? OPT_RM_ON : OPT_RM_TRY;
     g_rm_trying = !proven;
+    if (rm_is_reader(&g_rs)) {
+        STAGE("RENDER MODE: %u%% where the game reads r.ScreenPercentage (%s)", k_rm_pct[m], proven ? "proven" : "on trial");
+        return;
+    }
     g_ups_auto = 1;
     g_rs_cmd.mode = 3; g_rs_cmd.nset = 1; g_rs_cmd.set[0] = (uint16_t)k; g_rs_cmd.w = k_rm_w[m]; g_rs_cmd.h = k_rm_h[m];
     STAGE("RENDER MODE: %ux%u with candidate %d of %u (%s)", k_rm_w[m], k_rm_h[m], k, g_rs.n, proven ? "proven" : "on trial");
+}
+// rs_boot, Unreal 4. 1 = the record has decided: the code reads this mode's percentage now, or the game stays as it is.
+static int rm_reader(const OrbisKernelModuleInfo *mi)
+{
+    us_scan(mi);
+    if (!g_us.n || !g_us.room || g_us.dropped) return 0;
+    const uintptr_t base = (uintptr_t)mi->segmentInfo[0].address;
+    memset(&g_rs, 0, sizeof(g_rs));
+    g_rs.n = 1;
+    g_rs.c[0].w = g_us.at[0]; g_rs.c[0].h = g_us.room; g_rs.c[0].h_val = g_us.n; g_rs.c[0].kind = RS_READER;
+    rm_choose(base);
+    if (g_rm.k < 0 || us_write(&g_us, k_rm_pct[g_rm.mode], mi->segmentInfo[0].prot)) return 1;
+    STAGE("RENDER MODE: the code that reads r.ScreenPercentage cannot be changed");
+    g_rm.r->open = -1;   // no fault of the size
+    rm_save();
+    g_rm.k = -1; g_rm.st = 0; g_rm_trying = 0;
+    return 0;
 }
 static void rm_result(int good, int seen)
 {
@@ -400,7 +426,8 @@ static void rm_io(void)
     // the main target of a loading picture or a menu may come first: the verdict can change until a proven one saw the scene's
     if (flips >= RM_FLIPS && g_ups.own_w && !(rm_proven(r, g_rm.k, g_rm.mode) && (r->ok & 1))) {
         uint32_t w = 0, h = 0, draws = gv_main_target(&w, &h);
-        int good = rm_effect(g_rm.mode, g_ups.own_w, g_ups.own_h, w, h, draws), now = good * 2 + (draws >= 128u);
+        int good = rm_is_reader(&g_rs) ? draws < 128u || gv_has_target(k_rm_w[g_rm.mode], k_rm_h[g_rm.mode])
+                                       : rm_effect(g_rm.mode, g_ups.own_w, g_ups.own_h, w, h, draws), now = good * 2 + (draws >= 128u);
         g_rm.same = now == g_rm.last ? g_rm.same + 1 : 1;
         g_rm.last = now;
         if (g_rm.same == RM_SURE && (good != g_rm.result || now == 3)) {
@@ -425,7 +452,7 @@ static int rm_row(int want, int *boot)
     *boot = want || g_rm.k >= 0 ? g_rm.mode : 0;   // off, and nothing was changed: no new start needed
     if (g_is_neo > 0) return OPT_RM_HIDDEN;   // the upscaler is for the base console
     if (g_rs_file) return OPT_RM_FILE;
-    if (g_rs_ue.n) return g_rs_ue_val ? OPT_RM_LIVE : OPT_RM_WAIT;
+    if (g_rs_ue.n && !g_rs_ue_read) return g_rs_ue_val ? OPT_RM_LIVE : OPT_RM_WAIT;
     if (g_rm.st) return g_rm.st == OPT_RM_ON && g_ups.state < 0 ? OPT_RM_NOMEM : g_rm.st;
     for (int i = 0; i < g_rm.n && !want; i++)
         if (g_rm.rec[i].none && g_rm.rec[i].app[0] && !strcmp(g_rm.rec[i].app, gv_appver())) return OPT_RM_HIDDEN;
