@@ -7546,9 +7546,9 @@ static void safe_try_activate(uint32_t handle)
     __atomic_store_n(&g_hz_apply_req, 1, __ATOMIC_RELEASE);
     g_inert_reason[0] = 0;
     if (g_canvas_mode) classic_memo_retry_done();
-    STAGE("safe mode activated at frame %u: nm=%d base=%d game flip rate was %d, SetFlipRate(0)=0x%08x", g_flips, nm, base,
-          (int)g_game_flip_rate, (unsigned)rr);
-    lg("safe mode: activated at frame %u (base=%d, extra=%d, SetFlipRate(0)=0x%08x)\n", g_flips, base, nm, (unsigned)rr);
+    STAGE("safe mode activated at frame %u: nm=%d base=%d game flip rate was %d, SetFlipRate(%d)=0x%08x", g_flips, nm, base,
+          (int)g_game_flip_rate, want_r, (unsigned)rr);
+    lg("safe mode: activated at frame %u (base=%d, extra=%d, SetFlipRate(%d)=0x%08x)\n", g_flips, base, nm, want_r, (unsigned)rr);
 #ifdef VCFG_NETPOOL
     if (g_np.on && g_canvas_mode) canvas_np_report(one, nm);
 #endif
@@ -8079,19 +8079,23 @@ static uint32_t fg_eff_mult_now(void)
     return em;
 }
 
-// Refreshes the generated frame of an x2 pair stays on screen. A 30 fps game at 120 Hz: 2 of the pair's 4. This was left
-// to VideoOut's flip rate 1, but at 120 Hz that changed nothing: generated 1 refresh, real 3. So the frame is flipped
-// twice in a row (SubmitAndFlip / SubmitFlip hooks). A pair then needs 3 refreshes at least, not 4: a late one takes the
-// refresh from the real frame behind it and the next pair is on time again. hfr_fifo_wait keeps the pairs 4 apart.
-static uint32_t hfr_mid_refreshes(void)
+// x2 of a 30 fps game at 120 Hz: a pair is 4 refreshes long and its generated frame stays on screen for 2 of them. This
+// was left to VideoOut's flip rate 1, but consoles showed generated 1 refresh, real 3. So the frame is flipped twice in a
+// row (SubmitAndFlip / SubmitFlip hooks), and hfr_fifo_wait keeps the pairs evenly apart.
+static int hfr_x2_wide(void)
 {
     int ohz = __atomic_load_n(&g_out_hz, __ATOMIC_RELAXED);
-    if (!g_cfg.framegen || g_fg_off || g_ov_only || slotplan_on()) return 1u;   // the planner decides itself
-    if (ohz >= 120 && fg_eff_mult_now() <= 2u && g_cfg.fps_lock != 60 &&
-        !__atomic_load_n(&g_hfr_60_regime, __ATOMIC_RELAXED) &&
-        __atomic_load_n(&g_hfr_60_probe, __ATOMIC_RELAXED) == 0u)
-        return 2u;
-    return 1u;
+    if (!g_cfg.framegen || g_fg_off || g_ov_only || slotplan_on()) return 0;   // the planner decides itself
+    return ohz >= 120 && fg_eff_mult_now() <= 2u && g_cfg.fps_lock != 60 &&
+           !__atomic_load_n(&g_hfr_60_regime, __ATOMIC_RELAXED) &&
+           __atomic_load_n(&g_hfr_60_probe, __ATOMIC_RELAXED) == 0u;
+}
+// Refreshes the generated frame of this x2 pair gets. The second flip makes a pair at least 3 refreshes long, so a game
+// that is faster than that (over 40 fps) keeps one flip (g_x2_once, hfr_fifo_wait).
+static uint32_t g_x2_once;
+static uint32_t hfr_mid_refreshes(void)
+{
+    return hfr_x2_wide() && !g_x2_once ? 2u : 1u;
 }
 
 static int32_t hfr_desired_flip_rate(void)
@@ -8106,7 +8110,7 @@ static uint32_t hfr_pair_nvb(uint32_t em)
     int ohz = __atomic_load_n(&g_out_hz, __ATOMIC_RELAXED);
     if (ohz >= 120) {
         if (em >= 4u) return 4u;   // 30 -> 120 (4 flips x 1 vb = 33.37 ms)
-        if (em <= 2u) return (hfr_mid_refreshes() == 2u) ? 4u : 2u;   // 30 -> 60 (4 vb) or 60 -> 120 (2 vb)
+        if (em <= 2u) return hfr_x2_wide() ? 4u : 2u;   // 30 -> 60 (4 vb) or 60 -> 120 (2 vb)
         return 3u;                 // x3: 40 -> 120 (3 flips x 1 vb = 25.02 ms exact 1:1:1 cadence)
     }
     if (ohz >= 100) {
@@ -8488,7 +8492,7 @@ static void hz_sync_flip_rate_hw(void)
     if (__atomic_load_n(&g_hw_flip_rate_applied, __ATOMIC_RELAXED) == want_r) return;
     __atomic_store_n(&g_hw_flip_rate_applied, want_r, __ATOMIC_RELEASE);
     int32_t rr = HOOK_CONTINUE(sceVideoOutSetFlipRate, int32_t (*)(int32_t, int32_t), g_handle, want_r);
-    lg("SetFlipRate(%d) by us at %d Hz = 0x%08x\n", want_r, __atomic_load_n(&g_out_hz, __ATOMIC_RELAXED), (unsigned)rr);
+    STAGE("SetFlipRate(%d) by us at %d Hz = 0x%08x", want_r, __atomic_load_n(&g_out_hz, __ATOMIC_RELAXED), (unsigned)rr);
 }
 
 static void hz_revert(void)
@@ -10197,37 +10201,60 @@ static uint64_t pll_queued_real_us(int32_t handle, uint32_t vb_us, uint32_t *pen
 // never before the canvas of the pair before is finished. It runs BEFORE the pair is built: waiting between the build and
 // the submit (as it was) left a game that is faster than its pairs with a busy canvas, a native frame every second time.
 // planned: the slot planner makes a pair that fits, right after this. Returns the time waited, us (0: started at once).
-// An x2 pair of 4 refreshes (hfr_mid_refreshes) has only 3 flips, so the queue alone would let the next pair come after 3.
-// Its generated frame is due 4 refreshes after the one before: the pair is started when it will be finished in the middle
-// of the refresh before that. A pair that comes up to two refreshes late does not move the grid, the next one makes up
-// for it; the grid follows a game that stays behind. No other hold for such a pair: never 0, the pair timer stays out.
+// An x2 pair of 4 refreshes (hfr_x2_wide) has a place: 4 refreshes after the one before. A game that takes 4 refreshes by
+// itself drifts against it, 33.333 ms against 33.367 are 1 ms per second. So a pair is held only at the end of the refresh
+// before its place, X2_EDGE_US to each side at most; one that comes earlier still moves the place one refresh forward (one
+// pair of 3 every 8 s), a late one moves it back. The two limits lie apart: jitter does not move the place to and fro.
+// x2_per_us is the time per pair, taken only when the pair before was not held. A game faster than 4 refreshes is not
+// held, over 40 fps it loses the second flip too (g_x2_once). A long row of holds hides the game's own speed, so it ends by
+// itself. Under the player's 30 lock every faster game is held, and one that is held only briefly counts as one of 4.
+// No other hold for such a pair: never 0, the pair timer stays out.
+#define X2_EDGE_US 2000u
 static uint32_t hfr_fifo_wait(int32_t handle, uint32_t n_gen, int planned)
 {
     static int stuck;                      // the queue or the canvas stood still: no more waiting until it moves again
-    static uint64_t x2_due_us;             // the vblank the generated frame of the x2 pair before was due on
+    static uint64_t x2_t0_us, x2_mid_us;   // the x2 pair before: when it came, the vblank its generated frame gets
+    static uint32_t x2_per_us, x2_row;     // average time per pair; pairs held in a row
+    static uint32_t x2_hold_us;            // how long the pair before was held for its place
     if (__atomic_load_n(&g_out_hz, __ATOMIC_RELAXED) < 100) return 0u;
     if (planned) n_gen = 1u;
-    int x2 = n_gen == 1u && hfr_mid_refreshes() == 2u;
-    uint32_t vb_us = vblank_period_us(), pend = 0u, flips = x2 ? 2u : n_gen;   // flips before the real one
+    int x2 = n_gen == 1u && !planned && hfr_x2_wide();
+    uint32_t vb_us = vblank_period_us(), pend = 0u;
+    uint64_t t0 = sceKernelGetProcessTime(), now = t0, due = 0ull, held = 0ull;
+    uint32_t ready = g_canvas_mode ? pll_ready_us(n_gen) : 0u, need = g_canvas_mode ? ready + PLL_LEAD_US : 0u;
+    if (x2 && x2_t0_us && t0 - x2_t0_us < 8u * (uint64_t)vb_us) {
+        uint32_t per = (uint32_t)(t0 - x2_t0_us);
+        int lock30 = g_cfg.fps_lock == 30 && !g_auto_route, takes4;
+        if (x2_hold_us <= (lock30 ? 2u * X2_EDGE_US : 0u)) x2_per_us = x2_per_us ? (x2_per_us * 15u + per) / 16u : per;
+        if (lock30 || x2_per_us > 3u * vb_us + vb_us / 8u) g_x2_once = 0u;
+        else if (x2_per_us < 3u * vb_us + vb_us / 16u) g_x2_once = 1u;
+        takes4 = x2_per_us + vb_us / 8u >= 4u * vb_us;
+        if (ready && (takes4 || lock30)) due = x2_mid_us + 4u * vb_us;
+        while (takes4 && due > now + ready + vb_us + (lock30 ? 2u : 1u) * X2_EDGE_US) due -= vb_us;
+        if (!lock30 && x2_row >= 150u && due > now + ready) { due -= vb_us; x2_row = 0u; }
+    } else x2_per_us = x2_row = x2_hold_us = g_x2_once = 0u;
+    uint32_t flips = x2 ? hfr_mid_refreshes() : n_gen;              // flips before the real one
     uint32_t lim = planned ? SP_FIFO - 2u :                         // room for a pair of one: normally no wait
                    n_gen >= 3u ? (g_nmid >= 4 ? 1u : 2u) : 3u;
-    uint64_t t0 = sceKernelGetProcessTime(), now = t0, need = g_canvas_mode ? pll_ready_us(n_gen) + PLL_LEAD_US : 0u;
-    uint64_t due = x2 && x2_due_us ? x2_due_us + 4u * vb_us : 0ull;
-    if (due > now + 8u * vb_us) due = 0ull;
     for (;; now = sceKernelGetProcessTime()) {
         if (!g_canvas_mode || !canvas_release_blocked()) {
             uint64_t real = pll_queued_real_us(handle, vb_us, &pend);
             if (!real) pend = cc_pending_flips();
-            if (pend + flips + 1u <= SP_FIFO && (!real || pend <= lim || now + need >= real + vb_us) &&
-                now + need + vb_us / 2u >= due) { stuck = 0; break; }
+            if (pend + flips + 1u <= SP_FIFO && (!real || pend <= lim || now + need >= real + vb_us)) {
+                if (now + ready + vb_us >= due + X2_EDGE_US) { stuck = 0; break; }
+                if (!held) held = now;
+            }
         }
         if (now - t0 > 100000ull) stuck = 1;
         if (stuck) break;
         sceKernelUsleep(200);
     }
-    if (!x2) { x2_due_us = 0ull; return (uint32_t)(now - t0); }
-    uint64_t mid = pll_first_mid_vb_us(handle, now, need, &vb_us) - 2u * vb_us;
-    x2_due_us = mid > due ? mid : due;
+    x2_t0_us = x2 ? t0 : 0ull;
+    x2_hold_us = held ? (uint32_t)(now - held) : 0u;
+    x2_row = held ? x2_row + 1u : 0u;
+    if (!x2) return (uint32_t)(now - t0);
+    x2_mid_us = pll_first_mid_vb_us(handle, now, ready, &vb_us);
+    if (x2_mid_us < due) x2_mid_us = due;
     return (uint32_t)(now - t0) + 1u;
 }
 // A pair that is finished right at a vblank lands on one side of it for minutes, and the measured time alone (a poll, an

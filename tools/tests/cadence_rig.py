@@ -88,7 +88,7 @@ static int on_screen = -1;
 static int64_t last_flip_vb = -100, flip_count, flip_time;
 
 /* ---- GPU: one ring ---- */
-typedef struct { int frame, game_buf, nm, mids[3], stage; int64_t game_ns, canvas_ns, left; } Job;
+typedef struct { int frame, game_buf, nm, mids[3], stage, part; int64_t game_ns, canvas_ns, left; } Job;
 #define JMAX 64
 static Job jq[JMAX];
 static int jr, jw;
@@ -106,7 +106,7 @@ static void gpu_step(int64_t dt)
 {
     while (dt > 0 && jr != jw) {
         Job *j = &jq[jr % JMAX];
-        if (j->stage == 0) { if (buf_busy(j->game_buf, j->frame)) return; j->stage = 1; j->left = j->game_ns; }
+        if (j->stage == 0) { if (j->part != 2 && buf_busy(j->game_buf, j->frame)) return; j->stage = 1; j->left = j->game_ns; }
         if (j->stage == 1) {
             int64_t u = j->left < dt ? j->left : dt;
             j->left -= u; dt -= u;
@@ -121,6 +121,7 @@ static void gpu_step(int64_t dt)
             int64_t u = j->left < dt ? j->left : dt;
             j->left -= u; dt -= u;
             if (j->left > 0) return;
+            if (j->part == 1) { jr++; continue; }
             for (int i = 0; i < qn; i++) if (q[i].frame == j->frame) q[i].ready = 1;
             gpu_done_frame = j->frame;
             done_t[j->frame & 0xFFFF] = T;
@@ -382,6 +383,7 @@ static uint32_t canvas_build(uint32_t **out, uint64_t B, uint64_t mid, uint32_t 
     return canvas_build_multi(out, B, &mid, 1u, pitch, tile, slot, seq, dt_us, route, handle, &mid_index, tail);
 }
 static uint32_t cur_slot;
+static int early;                            /* 1: the game's own command buffers reach the GPU before the flip hook, 0: with the flip */
 static void push_job(int game_buf)   /* cur_nm 0: a native frame */
 {
     Job *j = &jq[jw++ % JMAX];
@@ -389,6 +391,13 @@ static void push_job(int game_buf)   /* cur_nm 0: a native frame */
     j->frame = cur_frame; j->game_buf = game_buf; j->nm = cur_nm;
     for (int i = 0; i < cur_nm; i++) j->mids[i] = cur_mid_buf[i];
     j->game_ns = cur_game_ns; j->canvas_ns = cost_ns[cur_nm];
+    if (early) { j->part = 2; j->game_ns = 0; }
+}
+static void push_game_job(int game_buf)
+{
+    Job *j = &jq[jw++ % JMAX];
+    memset(j, 0, sizeof(*j));
+    j->frame = cur_frame; j->game_buf = game_buf; j->part = 1; j->game_ns = cur_game_ns;
 }
 static int cur_kind;
 static uint32_t over_n;
@@ -525,6 +534,7 @@ int main(int argc, char **argv)
     use_c236 = (uint32_t)A("c236", 0);
     no_vec = (int)A("no_vec", (double)use_c236);
     rate_works = (int)A("rate_works", 0);
+    early = (int)A("early", 0);
     cv_gov_tier = (uint32_t)A("tier", 0);
     if ((int)A("native60", 0)) { g_detected_60fps = 1; g_hfr_60_regime = hz >= 100; }   /* the frame-120 auto-detect */
     hz_sync_flip_rate_hw();
@@ -551,6 +561,7 @@ int main(int argc, char **argv)
         }
         handed[k] = T;
         cur_frame = k; cur_game_ns = (int64_t)(gpu_us[k] * 1000);
+        if (early) push_game_job(k % nbuf_game);
         if (vout) g_vo_submit_flips++; else g_flips++;
         tick_block((uint32_t)k + 1u);
         uint64_t raw = last_hook ? (uint64_t)(T - last_hook) / 1000ull : 33366ull;
@@ -597,7 +608,11 @@ def source(root: pathlib.Path = ROOT) -> str:
     names[names.index("static uint32_t pll_predict_t_interp_q16("):0] = [x for x in new if x in m]
     if "static uint32_t hfr_mid_refreshes(void)" in m:                     # PRES-5
         names.insert(names.index("static int32_t hfr_desired_flip_rate(void)\n{"), "static uint32_t hfr_mid_refreshes(void)\n{")
+        if "static int hfr_x2_wide(void)" in m:
+            names.insert(names.index("static uint32_t hfr_mid_refreshes(void)\n{"), "static int hfr_x2_wide(void)\n{")
     fns = [func(m, x) for x in names]
+    if "static uint32_t g_x2_once;" in m:
+        fns.insert(0, "static uint32_t g_x2_once;")
     canvas_pair = "static void pll_canvas_pair(" in m
     if canvas_pair:
         fns.append(between(m, "static volatile uint64_t g_cv_pair_sub_us;", "static void pll_canvas_pair("))

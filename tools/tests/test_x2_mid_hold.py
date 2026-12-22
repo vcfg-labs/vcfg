@@ -3,7 +3,10 @@
 
 Consoles showed generated 1 / real 3 (CUSA13801 60 pairs of 60, CUSA09171 66 of 66): the code asked VideoOut for flip
 rate 1 and relied on it, but the rate changes nothing at 120 Hz. The virtual console of cadence_rig.py has such a
-SetFlipRate by default (rate_works=1: one that works), so these tests run the real pacing code against it."""
+SetFlipRate by default (rate_works=1: one that works), so these tests run the real pacing code against it.
+
+The pairs are kept 4 refreshes apart only for a game that takes 4 by itself, and never at the price of latency: a limiter
+of 33.333 ms runs away from 4 refreshes (33.367 ms) by 1 ms per second, which the first version added to the latency."""
 import collections
 import pathlib
 import random
@@ -59,16 +62,49 @@ class TestX2MidHold(unittest.TestCase):
         self.assertGreater(real.get(2, 0), 0.85 * sum(real.values()))
         self.assertEqual(r.end["over"], 0)               # VideoOut's queue takes 6 flips
 
-    def test_a_faster_game_is_held_to_four_refreshes(self) -> None:
-        """The queue alone would let pairs of three flips follow each other every 3 refreshes. 25 + 8 ms with the default
-        settings (CUSA09171 ran pairs of 3 and 4), 10 + 8 and 20 + 8 ms with the 30 lock (it ran away to 60 and 40 fps)."""
-        for tr, kw in ((trace(25000, 8000, 800, 800), {}), (trace(10000, 8000), dict(auto=0)),
-                       (trace(20000, 8000, 500, 500), dict(auto=0)), (trace(10000, 8000), dict(auto=0, vout=1))):
+    @staticmethod
+    def latency(r, first, last):
+        """Mean time hand-over -> on screen of the real frames first..last-1, ms."""
+        t = [vb * rig.VB_US[120] / 1e3 + 3.0 - r.game[f][1] / 1e3 for f, k, vb, _ in r.shown if k == 0 and first <= f < last]
+        return sum(t) / len(t)
+
+    def test_a_limiter_beside_the_display_clock_does_not_add_latency(self) -> None:
+        """33.333 ms, 62 s: the place moves one refresh forward now and then, and the latency stays where it was."""
+        n = 1860
+        r = random.Random(5)
+        tr = [(r.gauss(9000, 600), r.gauss(8000, 600)) for _ in range(n)]
+        for kw in (dict(nmid=3), dict(nmid=1), dict(nmid=3, vout=1), dict(nmid=3, auto=0)):   # auto=0: the player's 30 lock
             with self.subTest(**kw):
-                mid, real, r, m = self.holds(120, tr, mult=2, nmid=3, **kw)
-                self.assertEqual((set(mid), set(real)), ({2}, {2}))
+                run = rig.run(self.exe, 120, tr, mult=2, limit_us=33333.3, **kw)
+                s = [(k, vb) for f, k, vb, _ in run.shown if 150 <= f < n - 10]
+                h = [(a[0], b[1] - a[1]) for a, b in zip(s, s[1:])]
+                pairs = [(a[1], b[1]) for a, b in zip(h, h[1:]) if a[0] and not b[0]]
+                self.assertGreater(pairs.count((2, 2)), 0.95 * len(pairs))
+                lat = [self.latency(run, a, a + 250) for a in range(150, n - 260, 250)]    # one beat of 8.3 s each
+                self.assertLess(max(lat) - min(lat), 2.0)
+                self.assertLess(max(lat), 38.0)          # one flip each (before PRES-5): 30-31 ms, and one refresh more
+                self.assertAlmostEqual(rig.metrics(run, 150, n - 10)["fps"], 30.0, delta=0.05)
+
+    def test_a_faster_game_keeps_its_rate(self) -> None:
+        """Between 31 and 40 fps pairs of 3 and 4 alternate; above 40 fps the second flip would hold the game, so there is
+        none. (The first version held all of these to 30 fps.) With a limiter and without one."""
+        for fps in (32, 33, 36, 38, 40, 45):
+            for name, tr, kw in (("limiter", trace(9000, 8000, 600, 600), dict(limit_us=1e6 / fps)),
+                                 ("own work", trace(1e6 / fps, 8000, 500, 600), {})):
+                with self.subTest(fps=fps, game=name):
+                    mid, _, r, m = self.holds(120, tr, mult=2, nmid=3, **kw)
+                    self.assertGreater(m["fps"], fps - 0.5)
+                    self.assertGreater(mid.get(2 if fps < 40 else 1, 0), 0.97 * sum(mid.values()))
+                    self.assertEqual(r.end["over"], 0)
+
+    def test_the_players_30_lock_holds_every_faster_game(self) -> None:
+        for tr, kw in ((trace(10000, 8000), {}), (trace(20000, 8000, 500, 500), {}), (trace(30300, 8000, 500, 500), {}),
+                       (trace(10000, 8000), dict(vout=1))):
+            with self.subTest(cpu=tr[0][0], **kw):
+                mid, real, r, m = self.holds(120, tr, mult=2, nmid=3, auto=0, **kw)
+                self.assertEqual(set(mid), {2})
+                self.assertGreater(real.get(2, 0), 0.97 * sum(real.values()))   # 30.3 ms: now and then a pair of 3
                 self.assertAlmostEqual(m["fps"], 29.97, delta=0.1)
-                self.assertLess(m["loc"], 0.6)
                 self.assertEqual(r.end["over"], 0)
 
     def test_slower_games_keep_two_refreshes(self) -> None:
