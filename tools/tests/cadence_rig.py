@@ -76,7 +76,8 @@ typedef struct { uint64_t count, processTime; int32_t currentBuffer, flipPending
 static int64_t T, vb_ns_num, vb_phase;       /* vblank n is at vb_phase + n * vb_ns_num / 1000 */
 static int64_t vb_at(int64_t n) { return vb_phase + n * vb_ns_num / 1000; }
 static int64_t vb_n;                         /* the last vblank that happened */
-static int hw_rate;                          /* sceVideoOutSetFlipRate */
+static int hw_rate;                          /* sceVideoOutSetFlipRate: the last value asked for */
+static int rate_works;                       /* 0, as every console trace at 120 Hz shows it: rate 1 changes nothing, a flip lasts one refresh */
 
 /* ---- VideoOut ---- */
 typedef struct { int buf, frame, kind, ready; uint32_t t_q16; } Flip;   /* kind: 1.. = generated frame, 0 = the real one */
@@ -171,6 +172,7 @@ static uint32_t g_lt_n[4];
 #define SLOT0 0u
 #define SLOT_SZ 0x1000u
 #define SLOT_TB2_OFF 0x800u
+#define SLOT_FB2_OFF 0x280u
 #define DCB8_SZ 0x1000u
 #define LT_DCB2_DW 0x200u
 static uint32_t gpu_mem[0x8000 / 4];
@@ -226,9 +228,10 @@ static void advance_to(int64_t t)
         gpu_step(dt);
         if (T >= v) {
             vb_n++;
-            if (qn && q[0].ready && vb_n - last_flip_vb >= hw_rate + 1) {
+            if (qn && q[0].ready && vb_n - last_flip_vb >= (rate_works ? hw_rate : 0) + 1) {
+                int again = nshown && on_screen == q[0].buf && shown[nshown - 1].frame == q[0].frame;   /* the same picture: it stays */
                 on_screen = q[0].buf; last_flip_vb = vb_n; flip_count++; flip_time = T;
-                if (nshown < (1 << 17)) { shown[nshown].frame = q[0].frame; shown[nshown].kind = q[0].kind;
+                if (!again && nshown < (1 << 17)) { shown[nshown].frame = q[0].frame; shown[nshown].kind = q[0].kind;
                                           shown[nshown].vb = vb_n; shown[nshown].t_q16 = q[0].t_q16; nshown++; }
                 memmove(q, q + 1, sizeof(q[0]) * (size_t)(--qn));
             }
@@ -517,6 +520,7 @@ int main(int argc, char **argv)
     @SETUP@
     use_c236 = (uint32_t)A("c236", 0);
     no_vec = (int)A("no_vec", (double)use_c236);
+    rate_works = (int)A("rate_works", 0);
     cv_gov_tier = (uint32_t)A("tier", 0);
     if ((int)A("native60", 0)) { g_detected_60fps = 1; g_hfr_60_regime = hz >= 100; }   /* the frame-120 auto-detect */
     hz_sync_flip_rate_hw();
@@ -558,8 +562,8 @@ int main(int argc, char **argv)
     for (int k = 0; k < frames; k++)
         printf("G %d %lld %lld %lld %u %u %u\n", k, (long long)content[k], (long long)handed[k], (long long)done_t[k],
                plan_log[k][0], plan_log[k][1], plan_log[k][2]);
-    printf("E stall_us %llu qpeak %d over %u regime %d busy %u c236 %u c236_in %u gov %u reg_changes %u\n", (unsigned long long)(stall_ns / 1000), qpeak,
-           over_n, g_hfr_60_regime, busy_skips, c236_n, c236_in, gov_changes, reg_changes);
+    printf("E stall_us %llu qpeak %d over %u regime %d busy %u c236 %u c236_in %u gov %u reg_changes %u sub %u\n", (unsigned long long)(stall_ns / 1000), qpeak,
+           over_n, g_hfr_60_regime, busy_skips, c236_n, c236_in, gov_changes, reg_changes, g_last_sub_mult);
     return 0;
 }
 """
@@ -585,6 +589,8 @@ def source(root: pathlib.Path = ROOT) -> str:
              "static void pace_vblank_ex(", "static void pace_pair_ex(", "static uint32_t med3_u32("]
     new = ["static uint64_t pll_first_mid_vb_us(", "static uint32_t pll_vb_p_to_m("]   # not in the trees before PRES-1
     names[names.index("static uint32_t pll_predict_t_interp_q16("):0] = [x for x in new if x in m]
+    if "static uint32_t hfr_mid_refreshes(void)" in m:                     # PRES-5
+        names.insert(names.index("static int32_t hfr_desired_flip_rate(void)\n{"), "static uint32_t hfr_mid_refreshes(void)\n{")
     fns = [func(m, x) for x in names]
     canvas_pair = "static void pll_canvas_pair(" in m
     if canvas_pair:

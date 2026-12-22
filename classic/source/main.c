@@ -7944,18 +7944,26 @@ static uint32_t fg_eff_mult_now(void)
     return em;
 }
 
-static int32_t hfr_desired_flip_rate(void)
+// Refreshes the generated frame of an x2 pair stays on screen. A 30 fps game at 120 Hz: 2 of the pair's 4. This was left
+// to VideoOut's flip rate 1, but at 120 Hz that changed nothing: generated 1 refresh, real 3. So the frame is flipped
+// twice in a row (SubmitAndFlip / SubmitFlip hooks). A pair then needs 3 refreshes at least, not 4: a late one takes the
+// refresh from the real frame behind it and the next pair is on time again. hfr_fifo_wait keeps the pairs 4 apart.
+static uint32_t hfr_mid_refreshes(void)
 {
     int ohz = __atomic_load_n(&g_out_hz, __ATOMIC_RELAXED);
-    if (!g_cfg.framegen || g_fg_off || g_ov_only) {
-        return (g_game_flip_rate >= 0 && g_game_flip_rate <= 2) ? g_game_flip_rate : 0;
-    }
-    if (slotplan_on()) return 0;   // every flip one refresh: the planner decides the rest
+    if (!g_cfg.framegen || g_fg_off || g_ov_only || slotplan_on()) return 1u;   // the planner decides itself
     if (ohz >= 120 && fg_eff_mult_now() <= 2u && g_cfg.fps_lock != 60 &&
         !__atomic_load_n(&g_hfr_60_regime, __ATOMIC_RELAXED) &&
         __atomic_load_n(&g_hfr_60_probe, __ATOMIC_RELAXED) == 0u)
-        return 1;   // 30 -> 60 inside 120 Hz: 2 vblanks per flip (16.68 ms)
-    return 0;
+        return 2u;
+    return 1u;
+}
+
+static int32_t hfr_desired_flip_rate(void)
+{
+    if (!g_cfg.framegen || g_fg_off || g_ov_only)
+        return (g_game_flip_rate >= 0 && g_game_flip_rate <= 2) ? g_game_flip_rate : 0;
+    return 0;   // every flip one refresh: what stays longer is flipped again (hfr_mid_refreshes) or has no successor yet
 }
 
 static uint32_t hfr_pair_nvb(uint32_t em)
@@ -7963,7 +7971,7 @@ static uint32_t hfr_pair_nvb(uint32_t em)
     int ohz = __atomic_load_n(&g_out_hz, __ATOMIC_RELAXED);
     if (ohz >= 120) {
         if (em >= 4u) return 4u;   // 30 -> 120 (4 flips x 1 vb = 33.37 ms)
-        if (em <= 2u) return (hfr_desired_flip_rate() == 1) ? 4u : 2u;   // 30 -> 60 (4 vb) or 60 -> 120 (2 vb)
+        if (em <= 2u) return (hfr_mid_refreshes() == 2u) ? 4u : 2u;   // 30 -> 60 (4 vb) or 60 -> 120 (2 vb)
         return 3u;                 // x3: 40 -> 120 (3 flips x 1 vb = 25.02 ms exact 1:1:1 cadence)
     }
     if (ohz >= 100) {
@@ -9606,6 +9614,10 @@ static void *mon_thread(void *arg)
         __atomic_store_n(&g_cur_gcq, (uint32_t)(fs.gcQueueNum > 0 ? fs.gcQueueNum : 0), __ATOMIC_RELEASE);
         if (fs.flipPendingNum > pend_max) pend_max = fs.flipPendingNum;
         if (fs.gcQueueNum > gcq_max) gcq_max = fs.gcQueueNum;
+        if (last_count && fs.count == last_count + 1ull && fs.currentBuffer == last_buf && IS_MID(last_buf)) {
+            last_count = fs.count;   // hfr_mid_refreshes: the same generated frame for one more refresh, no new picture
+            osd_fcnt++;
+        }
         if (fs.count != last_count) {
             if (g_mon) { g_mon[1] = (uint32_t)fs.currentBuffer; g_mon[2] = (uint32_t)vs.count; }
             if (last_count) {
@@ -9895,9 +9907,9 @@ static uint32_t vblank_to_next_edge_us(int32_t handle, uint64_t now_us, uint32_t
 }
 
 // The vblank (process time, us) that will show the first generated frame of a pair submitted at now_us: the next one
-// it can still make, and never earlier than one flip (step refreshes) after the previous real frame. ready_us: the
+// it can still make, and never earlier than one refresh after the previous real frame. ready_us: the
 // measured time from the submit to the finished frame; 0 = not known, the frame then only has to beat the latch.
-static uint64_t pll_first_mid_vb_us(int32_t handle, uint64_t now_us, uint32_t ready_us, uint32_t step, uint32_t *vb_out)
+static uint64_t pll_first_mid_vb_us(int32_t handle, uint64_t now_us, uint32_t ready_us, uint32_t *vb_out)
 {
     uint32_t vb_us = 16683u;
     uint32_t to_vb_us = vblank_to_next_edge_us(handle, now_us, &vb_us);
@@ -9905,7 +9917,7 @@ static uint64_t pll_first_mid_vb_us(int32_t handle, uint64_t now_us, uint32_t re
     while (to_vb_us < need_us) to_vb_us += vb_us;
     uint64_t v_m_us = now_us + (uint64_t)to_vb_us;
     uint64_t v_p_us = __atomic_load_n(&g_pll_last_real_vb_us, __ATOMIC_ACQUIRE);
-    if (v_p_us > 0 && v_m_us < v_p_us + (uint64_t)step * vb_us) v_m_us = v_p_us + (uint64_t)step * vb_us;
+    if (v_p_us > 0 && v_m_us < v_p_us + vb_us) v_m_us = v_p_us + vb_us;
     *vb_out = vb_us;
     return v_m_us;
 }
@@ -9935,12 +9947,12 @@ static uint32_t pll_vb_p_to_m(uint64_t v_m_us, uint32_t vb_us, uint64_t dt_enter
 static uint32_t pll_predict_t_interp_q16(int32_t handle, uint64_t now_us, uint64_t dt_enter_us, uint32_t hold_mid_us)
 {
     uint32_t vb_us = 16683u;
-    uint32_t flip_step_vb = (hfr_desired_flip_rate() == 1) ? 2u : 1u;
-    uint64_t v_m_us = pll_first_mid_vb_us(handle, now_us, 0u, flip_step_vb, &vb_us);
+    uint32_t mid_vb = hfr_mid_refreshes();
+    uint64_t v_m_us = pll_first_mid_vb_us(handle, now_us, 0u, &vb_us);
     uint32_t extra_mid_vb = (hold_mid_us > (vb_us >> 1)) ? ((hold_mid_us + (vb_us >> 1)) / vb_us) : 0u;
     uint32_t ps_now = __atomic_load_n(&g_pair_slots, __ATOMIC_ACQUIRE);
-    uint32_t n_mids_pll = (flip_step_vb == 1u && ps_now >= 3u) ? (ps_now - 1u) : 1u;
-    uint32_t vb_m_to_c = n_mids_pll * flip_step_vb + extra_mid_vb;
+    uint32_t n_mids_pll = (mid_vb == 1u && ps_now >= 3u) ? (ps_now - 1u) : 1u;
+    uint32_t vb_m_to_c = n_mids_pll * mid_vb + extra_mid_vb;
     uint32_t vb_p_to_m = pll_vb_p_to_m(v_m_us, vb_us, dt_enter_us, vb_m_to_c);
     uint32_t vb_p_to_c = vb_p_to_m + vb_m_to_c;
     uint32_t t_q16 = 32768u, t2_q16 = 43690u;
@@ -9959,12 +9971,12 @@ static uint32_t pll_predict_t_interp_q16(int32_t handle, uint64_t now_us, uint64
 static void pll_commit_frame_vblank(int32_t handle, uint64_t submit_us, uint32_t hold_mid_us)
 {
     uint32_t vb_us = 16683u;
-    uint32_t flip_step_vb = (hfr_desired_flip_rate() == 1) ? 2u : 1u;
-    uint64_t v_m_us = pll_first_mid_vb_us(handle, submit_us, 0u, flip_step_vb, &vb_us);
+    uint32_t mid_vb = hfr_mid_refreshes();
+    uint64_t v_m_us = pll_first_mid_vb_us(handle, submit_us, 0u, &vb_us);
     uint32_t extra_mid_vb = (hold_mid_us > (vb_us >> 1)) ? ((hold_mid_us + (vb_us >> 1)) / vb_us) : 0u;
     uint32_t ps_now = __atomic_load_n(&g_pair_slots, __ATOMIC_ACQUIRE);
-    uint32_t n_mids_pll = (flip_step_vb == 1u && ps_now >= 3u) ? (ps_now - 1u) : 1u;
-    uint32_t vb_m_to_c = n_mids_pll * flip_step_vb + extra_mid_vb;
+    uint32_t n_mids_pll = (mid_vb == 1u && ps_now >= 3u) ? (ps_now - 1u) : 1u;
+    uint32_t vb_m_to_c = n_mids_pll * mid_vb + extra_mid_vb;
     uint64_t v_c_us = v_m_us + (uint64_t)vb_m_to_c * (uint64_t)vb_us;
     __atomic_store_n(&g_pll_last_real_vb_us, v_c_us, __ATOMIC_RELEASE);
 }
@@ -10001,12 +10013,12 @@ static uint32_t pll_ready_us(uint32_t m)
 // The previous real frame is the last flip in VideoOut's queue, and every flip of that pair is ready (a canvas frame is
 // built only after the one before it finished): it comes on screen `pending` flips after the current picture. Returns
 // its vblank (process time, us; also kept for the phases), 0 when VideoOut does not say.
-static uint64_t pll_queued_real_us(int32_t handle, uint32_t vb_us, uint32_t step, uint32_t *pending)
+static uint64_t pll_queued_real_us(int32_t handle, uint32_t vb_us, uint32_t *pending)
 {
     VoFlipStatus fs;
     memset(&fs, 0, sizeof(fs));
     if (read_flip_status(handle, &fs) != 0 || fs.currentBuffer < 0 || !fs.processTime || fs.flipPendingNum < 0) return 0ull;
-    uint64_t v = fs.processTime + (uint64_t)((uint32_t)fs.flipPendingNum * step) * vb_us;
+    uint64_t v = fs.processTime + (uint64_t)(uint32_t)fs.flipPendingNum * vb_us;
     __atomic_store_n(&g_pll_last_real_vb_us, v, __ATOMIC_RELEASE);
     if (pending) *pending = (uint32_t)fs.flipPendingNum;
     return v;
@@ -10016,26 +10028,38 @@ static uint64_t pll_queued_real_us(int32_t handle, uint32_t vb_us, uint32_t step
 // never before the canvas of the pair before is finished. It runs BEFORE the pair is built: waiting between the build and
 // the submit (as it was) left a game that is faster than its pairs with a busy canvas, a native frame every second time.
 // planned: the slot planner makes a pair that fits, right after this. Returns the time waited, us (0: started at once).
+// An x2 pair of 4 refreshes (hfr_mid_refreshes) has only 3 flips, so the queue alone would let the next pair come after 3.
+// Its generated frame is due 4 refreshes after the one before: the pair is started when it will be finished in the middle
+// of the refresh before that. A pair that comes up to two refreshes late does not move the grid, the next one makes up
+// for it; the grid follows a game that stays behind. No other hold for such a pair: never 0, the pair timer stays out.
 static uint32_t hfr_fifo_wait(int32_t handle, uint32_t n_gen, int planned)
 {
     static int stuck;                      // the queue or the canvas stood still: no more waiting until it moves again
+    static uint64_t x2_due_us;             // the vblank the generated frame of the x2 pair before was due on
     if (__atomic_load_n(&g_out_hz, __ATOMIC_RELAXED) < 100) return 0u;
-    uint32_t vb_us = vblank_period_us(), step = (hfr_desired_flip_rate() == 1) ? 2u : 1u, pend = 0u;
     if (planned) n_gen = 1u;
+    int x2 = n_gen == 1u && hfr_mid_refreshes() == 2u;
+    uint32_t vb_us = vblank_period_us(), pend = 0u, flips = x2 ? 2u : n_gen;   // flips before the real one
     uint32_t lim = planned ? SP_FIFO - 2u :                         // room for a pair of one: normally no wait
-                   n_gen >= 3u ? (g_nmid >= 4 ? 1u : 2u) : n_gen == 2u ? 3u : step == 2u ? 1u : 3u;
+                   n_gen >= 3u ? (g_nmid >= 4 ? 1u : 2u) : 3u;
     uint64_t t0 = sceKernelGetProcessTime(), now = t0, need = g_canvas_mode ? pll_ready_us(n_gen) + PLL_LEAD_US : 0u;
+    uint64_t due = x2 && x2_due_us ? x2_due_us + 4u * vb_us : 0ull;
+    if (due > now + 8u * vb_us) due = 0ull;
     for (;; now = sceKernelGetProcessTime()) {
         if (!g_canvas_mode || !canvas_release_blocked()) {
-            uint64_t real = pll_queued_real_us(handle, vb_us, step, &pend);
+            uint64_t real = pll_queued_real_us(handle, vb_us, &pend);
             if (!real) pend = cc_pending_flips();
-            if (pend + n_gen + 1u <= SP_FIFO && (!real || pend <= lim || now + need >= real + step * vb_us)) { stuck = 0; break; }
+            if (pend + flips + 1u <= SP_FIFO && (!real || pend <= lim || now + need >= real + vb_us) &&
+                now + need + vb_us / 2u >= due) { stuck = 0; break; }
         }
         if (now - t0 > 100000ull) stuck = 1;
         if (stuck) break;
         sceKernelUsleep(200);
     }
-    return (uint32_t)(now - t0);
+    if (!x2) { x2_due_us = 0ull; return (uint32_t)(now - t0); }
+    uint64_t mid = pll_first_mid_vb_us(handle, now, need, &vb_us) - 2u * vb_us;
+    x2_due_us = mid > due ? mid : due;
+    return (uint32_t)(now - t0) + 1u;
 }
 // A pair that is finished right at a vblank lands on one side of it for minutes, and the measured time alone (a poll, an
 // average) can put it on the other. So the estimate follows the outcome: every pair that came on screen a refresh
@@ -10052,10 +10076,10 @@ static void pll_canvas_landed(uint64_t real_us, uint32_t seq, uint32_t vb_us)
 // slot's tables before the submit. At 60 Hz the canvas shows one frame at t = 1/2 and never comes here.
 static void pll_canvas_pair(int32_t handle, uint64_t now_us, uint64_t dt_enter_us, uint32_t slot, uint32_t seq, uint32_t n_mids)
 {
-    uint32_t vb_us = vblank_period_us(), step = (hfr_desired_flip_rate() == 1) ? 2u : 1u, t_q16[3];
+    uint32_t vb_us = vblank_period_us(), step = n_mids == 1u ? hfr_mid_refreshes() : 1u, t_q16[3];
     if (n_mids < 1u || n_mids > 3u) return;
-    pll_canvas_landed(pll_queued_real_us(handle, vb_us, step, NULL), seq, vb_us);
-    uint64_t v_m_us = pll_first_mid_vb_us(handle, now_us, pll_ready_us(n_mids), step, &vb_us);
+    pll_canvas_landed(pll_queued_real_us(handle, vb_us, NULL), seq, vb_us);
+    uint64_t v_m_us = pll_first_mid_vb_us(handle, now_us, pll_ready_us(n_mids), &vb_us);
     uint32_t p = pll_vb_p_to_m(v_m_us, vb_us, dt_enter_us, n_mids * step);
     for (uint32_t k = 0; k < n_mids; k++) t_q16[k] = slot_phase_q16(p, k, n_mids, step);
     canvas_set_phases(slot, t_q16, n_mids);
@@ -10107,7 +10131,7 @@ static uint32_t pll_adaptive_hold_us(int32_t handle, uint64_t now_us, uint64_t d
 static uint32_t slotplan_pair(int32_t handle)
 {
     uint32_t vb_us = vblank_period_us(), pend = 0u, pq8 = refresh_period_q8();
-    uint64_t now = sceKernelGetProcessTime(), real = pll_queued_real_us(handle, vb_us, 1u, &pend);
+    uint64_t now = sceKernelGetProcessTime(), real = pll_queued_real_us(handle, vb_us, &pend);
     if (!real) pend = cc_pending_flips();
     SlotIn in;
     in.avg_q8 = (int32_t)(((uint64_t)g_ema_frame_us << 16) / pq8);
@@ -12733,17 +12757,19 @@ static int32_t flip_inner_ex(int has_wl, uint32_t workload, uint32_t count, void
                     if (g_flips > INJECT_AFTER_FLIPS) rec_shift_note_event("single_flip");
                     lat_fifo_push(flip_idx, flipArg, t_hook_in, t_s1, pace_pre ? (t_p1 - t_p0) : 0ull);
                 }
-                __atomic_store_n(&g_last_sub_mult, fourth_flip ? 4u : (third_flip ? 3u : (second_flip ? 2u : 1u)), __ATOMIC_RELEASE);
+                int mid_again = second_flip && !third_flip && hfr_mid_refreshes() == 2u;   // the generated frame is flipped twice
+                if (mid_again) { for (uint32_t i = 0; i < tail_dw; i++) fb2[i] = tail[i]; }
+                __atomic_store_n(&g_last_sub_mult, fourth_flip ? 4u : (third_flip || mid_again ? 3u : (second_flip ? 2u : 1u)), __ATOMIC_RELEASE);
                 if (hfr_out && cv_built && raw_dt_us <= 66667ull)
                     pll_canvas_pair((int32_t)handle, sceKernelGetProcessTime(), dt_enter_us, slot, g_flips, fourth_flip ? 3u : (third_flip ? 2u : 1u));
                 int32_t rc = gnm_submit_and_flip_raw(has_wl, workload, ncount, d2, s2, ccb ? c2 : ccb, ccbSz ? cs2 : ccbSz, handle, flip_idx, flipMode, flipArg);
                 if (fss >= 0) __atomic_store_n(&s_flip_scr[fss].busy, 0, __ATOMIC_RELEASE);
                 if (cv_built && rc != 0) canvas_submit_error(rc);
                 uint64_t t_s1e = sceKernelGetProcessTime(), t_hold = t_s1e, t_s2e = t_s1e;
-                if (third_flip) {
+                if (third_flip || mid_again) {
                     void *dm2[1] = { fb2 };
                     uint32_t sm2[1] = { tail_dw * 4u };
-                    gnm_submit_and_flip_raw(has_wl, workload, 1, dm2, sm2, NULL, NULL, handle, mid2_flip_idx, flipMode, flipArg);
+                    gnm_submit_and_flip_raw(has_wl, workload, 1, dm2, sm2, NULL, NULL, handle, third_flip ? mid2_flip_idx : flip_idx, flipMode, flipArg);
                 }
                 if (fourth_flip) {
                     void *dm3[1] = { fb3 };
@@ -13417,7 +13443,8 @@ int32_t sceVideoOutSubmitFlip_hook(int32_t handle, int32_t index, uint32_t mode,
                     third_flip = 0;
                     fourth_flip = 0;
                 }
-                __atomic_store_n(&g_last_sub_mult, fourth_flip ? 4u : (third_flip ? 3u : (second_flip ? 2u : 1u)), __ATOMIC_RELEASE);
+                int mid_again = second_flip && !third_flip && hfr_mid_refreshes() == 2u;
+                __atomic_store_n(&g_last_sub_mult, fourth_flip ? 4u : (third_flip || mid_again ? 3u : (second_flip ? 2u : 1u)), __ATOMIC_RELEASE);
                 if (vf == INJECT_AFTER_FLIPS || (vf % 600u) == 0)
                     lg("vout inject #%u: dcb=%u dw submit=0x%08x flip_idx=%u show_idx=%u pcopy=%d pace_pre=%d\n",
                        vf, n, (unsigned)s_rc, flip_idx, show_idx, g_pcopy_on, pace_pre);
@@ -13426,8 +13453,12 @@ int32_t sceVideoOutSubmitFlip_hook(int32_t handle, int32_t index, uint32_t mode,
                 }
                 if (!gpu_flip) vr1 = vo_submit_flip_raw(handle, (int32_t)flip_idx, mode, arg);
                 uint64_t vo_t_s1e = sceKernelGetProcessTime();
-                if (third_flip) {
-                    vo_submit_flip_raw(handle, (int32_t)mid2_flip_idx, mode, arg);
+                if (mid_again && gpu_flip) {   // behind our DCB, as the generated frame itself
+                    uint32_t *tail = (uint32_t *)(g_gpu + SLOT0 + slot * SLOT_SZ + SLOT_FB2_OFF);
+                    vout_prepare_flip_tail(tail);
+                    vout_submit_and_flip(tail, 64u, handle, flip_idx, mode, arg);
+                } else if (third_flip || mid_again) {
+                    vo_submit_flip_raw(handle, (int32_t)(third_flip ? mid2_flip_idx : flip_idx), mode, arg);
                 }
                 if (fourth_flip) {
                     vo_submit_flip_raw(handle, (int32_t)mid3_flip_idx, mode, arg);
