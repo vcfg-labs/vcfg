@@ -192,7 +192,7 @@ typedef int      (*pm4_readable_fn)(const void *p, size_t n, void *user);   // 1
 typedef uintptr_t (*pm4_region_end_fn)(const void *p, void *user);       // end of the readable VM region holding p, 0: unknown
 typedef uint64_t (*pm4_clock_us_fn)(void *user);
 
-enum { PM4_FULL = 1, PM4_TRACK = 2 };
+enum { PM4_FULL = 1, PM4_TRACK = 2, PM4_SIZES = 4 };   // SIZES, alone: the bound targets of the draws and nothing else (gvlook.h)
 enum { PM4_OK = 0, PM4_ABORT_TIME = 1, PM4_ABORT_SIZE = 2, PM4_ABORT_BADPKT = 3, PM4_ABORT_UNREADABLE = 4,
        PM4_ABORT_RESYNC = 5 };   // RESYNC: resumed walk, the frame no longer has the pass of the cursor (rs_mismatch)
 

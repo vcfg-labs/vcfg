@@ -1,0 +1,223 @@
+#!/usr/bin/env python3
+"""gvlook.h with render_mode.h and the real pm4scan.c on the host: a start on trial always gets its verdict from the scene.
+
+The case it was made for: the vectors come from the cache, the search for them ends in the menu, the last frame it scanned has
+2 draws, and no frame of the scene is scanned after that. Without looks there is no verdict in ten minutes; with them it is there
+seconds after the scene, whatever the search does. Then: menus alone decide nothing, "no effect" wants more frames than "works",
+no look after the verdict or in a proven start, lists that are filled after their submit, lists that are gone, more lists than
+fit, a frame cut short, PM4_SIZES against the full walk. Broken copies have to fail.
+"""
+import pathlib
+import re
+import subprocess
+import sys
+
+HERE = pathlib.Path(__file__).resolve().parent
+# the files in memory, the game's image and its starts: those of test_render_mode.py, whose own checks run there
+RM = (HERE / "test_render_mode.py").read_text(encoding="utf-8")
+exec(compile(RM[:RM.index("\ndef run(name: str, rmode: str)")].replace('"render_mode"\n', '"render_look"\n', 1), "test_render_mode.py", "exec"))
+LOOK, SCAN = read("gvlook.h"), read("pm4scan.c")
+
+a, b = PRE.index("#define PM4RT_TSONLY 0x1000u"), PRE.index("static int g_every = 1;")
+c = PRE.index("static void classic_memo_path(")
+PRE = PRE[:a] + "@TARGET@@LOOK@" + r"""
+/* the game's frames as command buffers */
+#define PKT3(op, n) ((3u << 30) | ((((uint32_t)(n)) & 0x3FFFu) << 16) | ((uint32_t)(op) << 8))
+static uint32_t cmd[2][1 << 16], small[256], kept[1 << 16], ncmd, *cur;   /* two frames take turns, as in a game */
+static void ctx(uint32_t off, uint32_t v) { cur[ncmd++] = PKT3(0x69, 1); cur[ncmd++] = off; cur[ncmd++] = v; }
+static void draws(uint32_t n) { while (n--) { cur[ncmd++] = PKT3(0x2D, 1); cur[ncmd++] = 3; cur[ncmd++] = 2; } }
+static void bind(uint64_t base, uint32_t w, uint32_t h)
+{
+    ctx(0x202, 1u << 4); ctx(0x08E, 0xFu); ctx(0x318, (uint32_t)(base >> 8)); ctx(0x319, w / 8u - 1u);
+    ctx(0x31A, w * ((h + 7u) & ~7u) / 64u - 1u); ctx(0x31C, 10u << 2); ctx(0x31D, 14u);
+}
+/* a shadow map with the most draws, the scene's target, another one of the same frame */
+static void picture(uint32_t *to, uint32_t w, uint32_t h, uint32_t ow, uint32_t oh, uint32_t n)
+{
+    const uint32_t shadow = n > 20 ? n * 2 / 3 : 0;
+    cur = to; ncmd = 0;
+    if (shadow) { bind(0x1500000000ull, 2048, 2048); draws(shadow); }
+    bind(0x1520000000ull, w, h); draws(n - shadow - (ow ? 1 : 0));
+    if (ow) { bind(0x1530000000ull, ow, oh); draws(1); }
+}
+static int g_search, g_looks = 1, g_late, g_walks;   /* the search still scans; looks are served; lists are filled after the submit */
+static void scan_frame(void)
+{
+    static pm4_frame_t full;
+    if (!g_tw) return;
+    uint32_t want = g_looks ? rm_looking() : 0u, bytes[2];
+    gv_look_io(g_now, want);
+    for (int i = 0; i < 4; i++) {                    /* four frames of this second: work, flip, work, flip */
+        uint32_t *big = cmd[i & 1];
+        void *l[2] = { big, small };
+        picture(big, g_tw, g_th, g_scene_w, g_scene_h, g_td); bytes[0] = ncmd * 4u;
+        picture(small, 2048, 2048, 0, 0, 1); bytes[1] = ncmd * 4u;
+        if (g_late) { memcpy(kept, big, bytes[0]); for (uint32_t k = 0; k < bytes[0] / 4; k++) big[k] = 0x80000000u; }
+        int st = g_look.st;
+        gv_look_submit(2, l, bytes);
+        g_walks += st == LOOK_SHUT;
+        if (g_late) memcpy(big, kept, bytes[0]);
+        gv_look_flip();
+        if (g_search) {
+            full.mode = PM4_FULL; full.readable = look_readable; full.max_dwords = 1u << 24;
+            pm4_frame_begin(&full); pm4_call_begin(&full); pm4_walk_entry(&full, big, bytes[0] / 4u, 0);
+            main_target_note(&full); g_search = 0;    /* one frame, then the vectors are confirmed: LOCKED */
+        }
+    }
+}
+""" + PRE[c:]
+PRE = PRE.replace("#define LOG_DIR", '#include "pm4scan.h"\n@SCAN@\n#define LOG_DIR', 1)
+PRE = PRE.replace("@TARGET@", r"""#define PROT_CPU_READ 1
+static int g_gone, g_cost;                /* this list is not there any more; microseconds a look at the clock takes */
+typedef struct { uint32_t n; } mcache_t;
+static int mem_okc(mcache_t *c, uintptr_t a, size_t n, int need);
+static uint64_t pm4_clock(void *u) { (void)u; return g_now += (uint64_t)g_cost; }
+static uint32_t rm_looking(void);
+""" + target)
+T = T[:T.index("/* the scan-out stays 1920x1080 and the scene alone gets the size")] + r"""
+static int mem_okc(mcache_t *c, uintptr_t a, size_t n, int need) { (void)need; c->n++; return a != 0x200000 && !(g_gone && a >= (uintptr_t)cmd && a < (uintptr_t)cmd + sizeof(cmd)); }
+static void frames(int s, uint32_t w, uint32_t h, uint32_t ow, uint32_t oh, uint32_t n) { g_tw = w; g_th = h; g_scene_w = ow; g_scene_h = oh; g_td = n; for (int i = 0; i < s; i++) sec(30); }
+static void begin(int m)
+{
+    clean(); image(1, 0); game(99, 0, 0, 0); start(m); g_ups.own_w = 1920; g_ups.own_h = 1080;
+    g_look.st = LOOK_IDLE; g_look.cut = 0; g_walks = 0; g_gone = g_late = g_cost = 0; g_looks = 1; g_search = 1;
+}
+/* seconds of the scene until the verdict, -1 = none */
+static int until(int most, uint32_t w, uint32_t h, uint32_t ow, uint32_t oh, uint32_t n)
+{
+    for (int i = 1; i <= most; i++) { frames(1, w, h, ow, oh, n); if (g_rm.result >= 0) return i; }
+    return -1;
+}
+static int until_works(int most, uint32_t w, uint32_t h)
+{
+    for (int i = 1; i <= most; i++) { frames(1, w, h, 1920, 1080, 900); if (g_rm.result == 1) return i; }
+    return -1;
+}
+static void a_case(void)
+{
+    begin(3); g_looks = 0; frames(120, 1920, 1080, 0, 0, 2);
+    CHECK(g_main_draws == 2 && g_main_scans == 1 && !g_search, "the search ended with a menu of 2 draws: %u, %u", g_main_draws, g_main_scans);
+    CHECK(until(600, 1920, 1080, 0, 0, 900) == -1, "without looks: no verdict in ten minutes of the scene");
+    for (int m = 1; m <= 3; m++) {
+        begin(m); frames(120, 1920, 1080, 0, 0, 2); CHECK(g_rm.result < 0, "the menu decides nothing");
+        int s = until(60, 1920, 1080, 0, 0, 900);
+        CHECK(s > 0 && s <= 20 && !g_rm.result && now().ntried == 1, "mode %d, no effect after %d s", m, s);
+        if (m == 3) printf("  no effect: %d s of the scene", s);
+        int n = g_walks; frames(60, 1920, 1080, 0, 0, 900); CHECK(g_walks - n <= 3, "%d looks in the minute after that", g_walks - n);
+        /* it was a busy menu: the scene still has its say */
+        s = until_works(180, k_rm_w[m], k_rm_h[m]); CHECK(s > 0 && s <= 90 && now().pick >= 0 && !now().tried[0].why, "mode %d, works after all: %d s, %s", m, s, fs_get(REC));
+        n = g_walks; frames(120, k_rm_w[m], k_rm_h[m], 1920, 1080, 900); CHECK(g_walks <= n + 1 && !rm_looking(), "%d looks after works", g_walks - n);
+        begin(m); frames(120, 1920, 1080, 0, 0, 2);
+        s = until(60, k_rm_w[m], k_rm_h[m], 1920, 1080, 900);
+        CHECK(s > 0 && s <= 12 && g_rm.result == 1 && now().pick >= 0, "mode %d, works after %d s", m, s);
+        if (m == 3) printf(", works: %d s\n", s);
+    }
+    /* no frame was ever scanned (frame generation off) */
+    begin(3); g_search = 0; frames(40, 1920, 1080, 0, 0, 40); CHECK(g_rm.result < 0, "menu"); CHECK(until(30, 1280, 720, 1920, 1080, 900) > 0 && g_rm.result == 1, "no search at all");
+}
+static void b_rest(void)
+{
+    /* menus alone */
+    begin(3); frames(600, 1920, 1080, 0, 0, 100); CHECK(g_rm.result < 0 && g_walks > 60 && g_walks <= 200, "ten minutes of menus: %d looks", g_walks);
+    /* one frame the other way starts the count again; "no effect" needs more of them than "works" */
+    begin(3); frames(60, 1920, 1080, 0, 0, 2); frames(8, 1920, 1080, 0, 0, 900); CHECK(g_rm.result < 0, "8 s do not say no effect");
+    frames(4, 1280, 720, 1920, 1080, 900); CHECK(until(30, 1280, 720, 1920, 1080, 900) > 0 && g_rm.result == 1, "then it works");
+    /* the verdict ends it, for this start and for the next ones when it is proven */
+    int n = g_walks; frames(120, 1280, 720, 1920, 1080, 900); CHECK(g_walks <= n + 1 && !rm_looking(), "looks after the verdict: %d", g_walks - n);
+    start(3); g_ups.own_w = 1920; g_ups.own_h = 1080; g_look.st = LOOK_IDLE; g_walks = 0; frames(120, 1280, 720, 1920, 1080, 900); CHECK(!g_walks && g_rm.k >= 0, "a proven start: %d looks", g_walks);
+    start(0); g_walks = 0; frames(120, 1920, 1080, 0, 0, 900); CHECK(!g_walks, "Off: %d looks", g_walks);
+    /* lists that get their draws after the submit, before the flip */
+    begin(3); g_late = 1; frames(40, 1920, 1080, 0, 0, 2); CHECK(until(30, 1280, 720, 1920, 1080, 900) > 0 && g_rm.result == 1, "late lists: %d", g_rm.result);
+    /* the scene's list is gone when it is looked at */
+    begin(3); frames(60, 1920, 1080, 0, 0, 2); g_gone = 1; frames(60, 1920, 1080, 0, 0, 900); CHECK(g_rm.result < 0 && g_walks > 5, "gone lists say nothing"); g_gone = 0; CHECK(until(30, 1280, 720, 1920, 1080, 900) > 0, "and later ones do");
+    /* cut short: not counted, the next one has more time; at 17 ms a frame the second one is whole, at 67 ms none is */
+    begin(3); frames(40, 1920, 1080, 0, 0, 2); g_cost = 1200; int s = until(60, 1280, 720, 1920, 1080, 900); CHECK(s > 0 && g_look.cut == 1, "slow memory: %d s, cut %u", s, g_look.cut);
+    begin(3); frames(40, 1920, 1080, 0, 0, 2); g_cost = 4500; CHECK(until(60, 1920, 1080, 0, 0, 900) == -1 && g_look.cut == 2 && g_look.f.us < 70000u, "half frames: %u us", g_look.f.us);
+    /* more lists than fit, in one submit and in many; one of them gone; no lists */
+    static void *many[3000]; static uint32_t sizes[3000];
+    g_cost = 0; picture(cmd[0], 1280, 720, 0, 0, 1); for (int i = 0; i < 3000; i++) { many[i] = i == 7 ? (void *)0x200000 : cmd[0]; sizes[i] = ncmd * 4u; }
+    g_look.st = LOOK_ASKED; gv_look_flip(); gv_look_submit(3000, many, sizes); gv_look_submit(1, 0, 0); for (int i = 0; i < 2000; i++) gv_look_submit(1, many, sizes);
+    gv_look_flip(); gv_look_flip(); CHECK(g_look.st == LOOK_SHUT, "state %d", g_look.st); gv_look_submit(0, 0, 0); CHECK(g_look.st == LOOK_DONE && g_look.f.draws == GV_LOOK_N - 1 && g_look.lost == 1, "%u draws, %u lost", g_look.f.draws, g_look.lost);
+    gv_look_io(1, 0); CHECK(g_look.st == LOOK_IDLE && g_main_draws == GV_LOOK_N - 1, "taken");
+    /* a flip without work does not end the frame */
+    g_look.st = LOOK_ASKED; gv_look_flip(); gv_look_flip(); gv_look_flip(); CHECK(g_look.st == LOOK_OPEN, "empty flips: %d", g_look.st);
+    /* the same sizes as the full walk */
+    static pm4_frame_t f[2];
+    for (int m = 1; m <= 3; m++) for (int o = 0; o < 2; o++) {
+        uint32_t r[2][4];
+        picture(cmd[0], k_rm_w[m], k_rm_h[m], o ? 1920 : 0, 1080, 500);
+        for (int k = 0; k < 2; k++) {
+            f[k].mode = k ? PM4_SIZES : PM4_FULL; f[k].readable = look_readable; f[k].max_dwords = 1u << 24;
+            pm4_frame_begin(&f[k]); pm4_call_begin(&f[k]); pm4_walk_entry(&f[k], cmd[0], ncmd, 0); main_target_note(&f[k]);
+            r[k][0] = g_main_w; r[k][1] = g_main_h; r[k][2] = g_main_draws; r[k][3] = g_main_nsizes;
+        }
+        CHECK(!memcmp(r[0], r[1], 16) && r[0][2] == 500 && r[0][0] == k_rm_w[m], "mode %d: %ux%u %u %u / %ux%u %u %u", m, r[0][0], r[0][1], r[0][2], r[0][3], r[1][0], r[1][1], r[1][2], r[1][3]);
+    }
+}
+int main(int argc, char **argv)
+{
+    g_talk = argc > 1; (void)argv;
+    a_case(); b_rest();
+    printf("%d failures\n", bad);
+    return bad != 0;
+}
+"""
+
+
+def run(name: str, look: str, scan: str, rmode: str) -> tuple[int, str]:
+    c, bc = OUT / f"{name}.c", OUT / f"{name}.bc"
+    pre = PRE.replace("@SCAN@", scan).replace("@LOOK@", look)
+    body = [pre, heal, gate, "static BetaExpState g_bx;\n", real, marker, ups, '#include "opt_status.h"\n', RSCALE, USCALE, rmode, T]
+    c.write_text("\n".join(body).replace("#pragma once\n", ""), encoding="utf-8", newline="\n")
+    r = subprocess.run([str(LLVM / "clang.exe"), "--target=x86_64-pc-windows-msvc", "-O1", "-w", "-I", str(SRC), "-emit-llvm", "-c", str(c), "-o", str(bc)],
+                       capture_output=True, text=True)
+    if r.returncode:
+        return 2, r.stderr[:3000]
+    r = subprocess.run([str(LLVM / "lli.exe"), str(bc), *sys.argv[1:]], capture_output=True, text=True, errors="replace")
+    return r.returncode, r.stdout[-6000:] + r.stderr[-1500:]
+
+
+OUT.mkdir(parents=True, exist_ok=True)
+rc, out = run("t", LOOK, SCAN, RMODE)
+print(out)
+fail = rc != 0
+for name, a, b in (
+    ("half", "if (!f->abort) main_target_note(f);\n        else ", "main_target_note(f);\n        if (f->abort) "),
+    ("no_more_time", "GV_LOOK_US << g_look.cut", "GV_LOOK_US"),
+    ("too_early", "if (st == LOOK_SHUT && ", "if (st == LOOK_OPEN && g_look.n && "),
+    ("too_many", "i < count && at < GV_LOOK_N", "i < count && at < 8u"),
+    ("empty_flip", "st == LOOK_OPEN && __atomic_load_n(&g_look.n, __ATOMIC_ACQUIRE)", "st == LOOK_OPEN"),
+    ("one_bad_list", "if (f->abort > PM4_ABORT_SIZE)", "if (0)"),
+    ("as_often", "g_rm.sure ? 10u * RM_LOOK_US : RM_LOOK_US", "RM_LOOK_US"),
+    ("never_again", "g_rm.sure ? 10u * RM_LOOK_US : RM_LOOK_US", "g_rm.sure ? 0u : RM_LOOK_US"),
+    ("proven", " || (rm_proven(g_rm.r, g_rm.k, g_rm.mode) && (g_rm.r->ok & 1))) return 0;", ") return 0;"),
+    ("too_seldom", "#define RM_LOOK_US 3000000u", "#define RM_LOOK_US 30000000u"),
+    ("no_scans", "#define RM_NO_SCANS 3u", "#define RM_NO_SCANS 1u"),
+    ("sizes", "if (r) { r->draws++; r->wdraws++; rt_area(r, &t[i]); }", "if (r) { r->draws++; r->w = t[i].d.pitch; r->h = t[i].w; }"),
+):
+    hit = [s.count(a) for s in (LOOK, SCAN, RMODE)]
+    assert sum(hit) == 1, (name, hit)
+    rc, out = run("m_" + name, LOOK.replace(a, b), SCAN.replace(a, b), RMODE.replace(a, b))
+    if rc != 1:
+        print(f"FAIL: the copy \"{name}\" gives {rc}\n{out[-400:]}")
+        fail = True
+
+hook = {h: MAIN[MAIN.index("\nint32_t " + h + "("):] for h in (
+    "sceGnmSubmitAndFlipCommandBuffers_hook", "sceGnmSubmitCommandBuffers_hook", "sceGnmSubmitCommandBuffersForWorkload_hook",
+    "sceGnmSubmitAndFlipCommandBuffersForWorkload_hook", "sceVideoOutSubmitFlip_hook")}
+hook = {h: s[:s.index("\n}\n")] for h, s in hook.items()}
+code = re.sub(r"//.*", "", LOOK)
+for ok, what in (
+    (all(("gv_look_submit(count, dcb, dcbSz);" in s) == h.startswith("sceGnm") and ("gv_look_flip();" in s) == ("Flip" in h) for h, s in hook.items()), "every submit, every flip"),
+    (all("Flip" not in h or s.index("gv_look_submit(") < s.index("gv_look_flip(") < s.index("gv_rewrite(") for h, s in hook.items() if h.startswith("sceGnm")), "noted before the frame ends, and before anything changes the lists"),
+    ("if (vcfg_in_submit_get()" in hook["sceVideoOutSubmitFlip_hook"].split("gv_look_flip")[0], "a flip nested in a submit counts once"),
+    ("gv_look_io(sceKernelGetProcessTime(), rm_looking());" in MAIN and "gv_look_" not in MAIN.replace("gv_look_io(", "").replace("gv_look_submit(count, dcb, dcbSz);", "").replace("gv_look_flip();", ""), "one place asks"),
+    # the search and its vectors: not a word about them, no lock
+    (not re.search(r"\b(g_scan\w*|g_search\w*|g_live|g_probe|g_lock\w*|g_mcw|g_mcc|P|V|Z|S|R|gvc_\w+|gvs_\w+|mv_\w+|\w*[mM]utex\w*)\b", code), "the look knows nothing of the search"),
+    (sorted(set(re.findall(r"\bg_\w+", code))) == ["g_look", "g_main_h", "g_main_w"], "its only globals"),
+):
+    if not ok:
+        print("FAIL:", what)
+        fail = True
+print("test_render_look:", "FAIL" if fail else "PASS")
+sys.exit(1 if fail else 0)

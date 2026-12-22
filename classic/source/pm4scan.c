@@ -1415,12 +1415,30 @@ void pm4_resume_cursor(const pm4_frame_t *f, uint32_t *pass, uint64_t *set, uint
     *off = f->draws + f->dispatches - f->pass_ev0 + 1u;
 }
 
+// what the draws make of a target's size
+static void rt_area(pm4_rt_t *r, const tgt_t *t)
+{
+    if (!r->w || (t->w >= 320u && t->h >= 180u &&
+                  !((r->flags & PM4RT_SAMPLED) && r->w < t->w) &&
+                  !(r->w >= 640u && r->h >= 360u && r->w < r->d.pitch && t->w == r->d.pitch) &&
+                  !(r->wdraws > 64u && (uint64_t)t->w * t->h * 2u < (uint64_t)r->w * r->h))) {
+        r->w = t->w; r->h = t->h;
+    }
+}
+
 static void on_draw(pm4_frame_t *f)
 {
     f->draws++;
     tgt_t t[9];
     uint32_t zfunc = 0; int zon = 0;
     int n = bound_targets(f, t, &zfunc, &zon);
+    if (f->mode == PM4_SIZES) {
+        for (int i = 0; i < n; i++) {
+            pm4_rt_t *r = find_rt(f, &t[i], 1);
+            if (r) { r->draws++; r->wdraws++; rt_area(r, &t[i]); }
+        }
+        return;
+    }
     uint64_t set = 0x9E3779B97F4A7C15ull, dset = 0x9E3779B97F4A7C15ull;
     for (int i = 0; i < n; i++) set = (set ^ (t[i].base + t[i].slot)) * 0x100000001B3ull;
     for (int i = 0; i < n; i++)
@@ -1452,12 +1470,7 @@ static void on_draw(pm4_frame_t *f)
                 r->wdraws++;
                 if (zon) r->wzdraws++;
                 r->last_draw = f->draws; r->last_pass = f->passes;
-                if (!r->w || (t[i].w >= 320u && t[i].h >= 180u &&
-                              !((r->flags & PM4RT_SAMPLED) && r->w < t[i].w) &&
-                              !(r->w >= 640u && r->h >= 360u && r->w < r->d.pitch && t[i].w == r->d.pitch) &&
-                              !(r->wdraws > 64u && (uint64_t)t[i].w * t[i].h * 2u < (uint64_t)r->w * r->h))) {
-                    r->w = t[i].w; r->h = t[i].h;
-                }
+                rt_area(r, &t[i]);
                 r->slot_mask |= 1u << t[i].slot;
                 r->flags |= t[i].flags;
                 if (ncb > 1 && t[i].slot < 8) r->flags |= PM4RT_WITHMRT;

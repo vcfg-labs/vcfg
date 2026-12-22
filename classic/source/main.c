@@ -9475,6 +9475,7 @@ static void upm_io(uint64_t now);           // ups_meter.h
 static void dgp_io(uint64_t now);           // draw_guard_ps4.h
 #endif
 static void rs_io_tick(uint64_t now);   // render_scale.h
+static uint32_t rm_looking(void);       // render_mode.h
 static void uc_io_tick(uint64_t now);   // uncap.h
 static void neo_io_tick(uint64_t now);  // neomap.h
 static void ua_io_tick(uint64_t now);   // uncap_auto.h
@@ -9522,6 +9523,7 @@ static void *io_thread(void *arg)
         upm_io(sceKernelGetProcessTime());           // ups_meter.h (dev): GPU time of the game's own frame
         dgp_io(sceKernelGetProcessTime());           // draw_guard_ps4.h (dev): what the guard found
 #endif
+        gv_look_io(sceKernelGetProcessTime(), rm_looking());   // gvlook.h: frames for the verdict of a render mode start
         rs_io_tick(sceKernelGetProcessTime());   // render_scale.h, once a second: the verdict of a render mode start, Unreal 4's percentage
         uc_io_tick(sceKernelGetProcessTime());   // uncap.h: the game's own frame limit (flag LOG_DIR/uncap)
         neo_io_tick(sceKernelGetProcessTime());  // neomap.h: the places that ask "is this a Pro?" (flag LOG_DIR/neomap)
@@ -13337,6 +13339,8 @@ int32_t sceGnmSubmitAndFlipCommandBuffers_hook(uint32_t count, void *dcb[], uint
     static uint32_t s_boot_flips;   // the first submits are boot stages too (B01: starts that end before the first one)
     uint32_t bf = s_boot_flips < 3 ? ++s_boot_flips : 0;
     if (bf) STAGE("SubmitAndFlip #%u enter: count=%u handle=%u index=%u flipMode=%u", bf, count, handle, index, flipMode);
+    gv_look_submit(count, dcb, dcbSz);
+    gv_look_flip();
     gv_note_submit(2, count, dcbSz);
     gv_note_submit_dcb(count, dcb, dcbSz);
     uint32_t gn = (ss >= 0 || count <= 16u) ? gv_rewrite(count, dcb, dcbSz, ccb, ccbSz, gd, gs, gc, gcs, 1) : 0u;
@@ -13376,6 +13380,7 @@ int32_t sceGnmSubmitCommandBuffers_hook(uint32_t count, void *dcb[], uint32_t *d
     uint32_t *gs = ss >= 0 ? g_sub_scr[ss].s : ls;
     void **gc = ss >= 0 ? g_sub_scr[ss].c : lc;
     uint32_t *gcs = ss >= 0 ? g_sub_scr[ss].cs : lcs;
+    gv_look_submit(count, dcb, dcbSz);
     gv_note_submit(0, count, dcbSz);
     gv_note_submit_dcb(count, dcb, dcbSz);
     uint32_t gn = (ss >= 0 || count <= 16u) ? gv_rewrite(count, dcb, dcbSz, ccb, ccbSz, gd, gs, gc, gcs, 0) : 0u;
@@ -13425,6 +13430,7 @@ int32_t sceGnmSubmitCommandBuffersForWorkload_hook(uint32_t workload, uint32_t c
     uint32_t *gs = ss >= 0 ? g_sub_scr[ss].s : ls;
     void **gc = ss >= 0 ? g_sub_scr[ss].c : lc;
     uint32_t *gcs = ss >= 0 ? g_sub_scr[ss].cs : lcs;
+    gv_look_submit(count, dcb, dcbSz);
     gv_note_submit(1, count, dcbSz);
     gv_note_submit_dcb(count, dcb, dcbSz);
     uint32_t gn = (ss >= 0 || count <= 16u) ? gv_rewrite(count, dcb, dcbSz, ccb, ccbSz, gd, gs, gc, gcs, 0) : 0u;
@@ -13473,6 +13479,8 @@ int32_t sceGnmSubmitAndFlipCommandBuffersForWorkload_hook(uint32_t workload, uin
     static uint32_t s_wl_boot_flips;
     uint32_t bf = s_wl_boot_flips < 3 ? ++s_wl_boot_flips : 0;
     if (bf) STAGE("SubmitAndFlipForWorkload #%u enter: wl=%u count=%u handle=%u index=%u flipMode=%u", bf, workload, count, handle, index, flipMode);
+    gv_look_submit(count, dcb, dcbSz);
+    gv_look_flip();
     gv_note_submit(3, count, dcbSz);
     gv_note_submit_dcb(count, dcb, dcbSz);
     uint32_t gn = (ss >= 0 || count <= 16u) ? gv_rewrite(count, dcb, dcbSz, ccb, ccbSz, gd, gs, gc, gcs, 1) : 0u;
@@ -13561,6 +13569,7 @@ int32_t sceVideoOutSubmitFlip_hook(int32_t handle, int32_t index, uint32_t mode,
         return vr;
     }
     int ups = g_ups.fn ? ups_front_vout(handle, (uint32_t)index) : 0;   // UPSCALE, front order
+    gv_look_flip();
     gv_note_submit(4, 0, NULL);
 
     uint64_t dt_enter_us = g_vo_last_submit_enter_t ? (t_hook_in - g_vo_last_submit_enter_t) : 33366ull;

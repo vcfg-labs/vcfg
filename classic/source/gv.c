@@ -2859,6 +2859,7 @@ static void process_scan(void)
     }
     start_candidate(0);
 }
+#include "gvlook.h"
 
 // 'z' view before calibration: robust centre / spread of the raw values of the last snapshot, so that 1 MAD of the raw
 // values shows as 8 px (the structure of an unknown buffer becomes visible whatever its units)
