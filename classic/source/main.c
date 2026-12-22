@@ -7977,6 +7977,7 @@ static uint32_t fg_eff_mult_now(void)
     } else {
         if ((fm >= 3 || (g_cfg.fps_lock == 30 && !g_auto_route)) && g_nmid >= 2) em = 3u;
     }
+    if (em > 2u && cv_gov_nm_cap) em = 2u;   // MULTCAP: the governor found every tier too dear at x3 / x4
     __atomic_store_n(&g_eff_mult, em, __ATOMIC_RELAXED);
     return em;
 }

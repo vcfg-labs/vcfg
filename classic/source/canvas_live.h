@@ -639,6 +639,7 @@ static uint32_t cv_gov_off_all;
    FG off no shadow check runs, so route 1 would never be reached */
 static uint32_t cv_gov_dear, cv_gov_vpend;
 static int32_t cv_gov_dear_ex, cv_gov_dear_gain;
+static uint32_t cv_gov_dear_gpu, cv_gov_full_gpu;   /* MULTCAP: the canvas time at the verdict: tier FULL's, else the trial's */
 static uint64_t cv_gov_dear_v;
 /* RELREVIEW2 S2: the tier a probe up raised to and kept (4: none). A measurement that later finds our cost on that very
    tier makes it a failed probe after all: the probe pause doubles (a game late by itself with a borderline cost went
@@ -1005,6 +1006,34 @@ static int cv_gov_lock_free(void)
 {
     return cv_gov_hfr60_on && !cv_gov_own60_was && cv_gov_tier == CV_GOV_OFF && !cv_gov_meas;
 }
+/* MULTCAP (with hfr60_tier): the verdict "every tier costs the game's frame rate" was reached with 2 or 3 generated frames
+   per pair. One costs about half of that (10-bit x4 10.9 ms, x2 about 6): x2 is asked before FG goes off for the session.
+   Back to the chosen multiplier when the room of x2 pairs (cv_room, one sample per pair) has held the cost measured at the
+   verdict for 10 blocks. main.c fg_eff_mult_now applies it. */
+static volatile uint32_t cv_gov_nm_cap;   /* 0: none, 1: x2 */
+static uint32_t cv_gov_cap_need, cv_gov_cap_ok, cv_gov_cap_from;
+static uint64_t cv_gov_cap_t;
+static uint32_t cv_gov_cap_bo;
+static int cv_gov_cap_take(uint64_t now, uint32_t nm, uint32_t gpu_med)
+{
+    if (!cv_gov_hfr60_on || nm < 2u || cv_gov_nm_cap) return 0;
+    if (cv_gov_cap_t && now - cv_gov_cap_t < 2u * CV_GOV_HOLD_US) { if (cv_gov_cap_bo < 3u) cv_gov_cap_bo++; } else cv_gov_cap_bo = 0u;
+    cv_gov_nm_cap = 1u; cv_gov_cap_need = gpu_med + CV_GOV_ROOM_UP_US; cv_gov_cap_ok = 0u; cv_gov_cap_t = now;
+    cv_gov_cap_from = __atomic_load_n(&cv_room.w, __ATOMIC_ACQUIRE) + CV_GOV_ROOM_SKIP;
+    return 1;
+}
+/* at the end of every block of 24 frames */
+static void cv_gov_cap_step(uint64_t now)
+{
+    if (!cv_gov_nm_cap || cv_gov_own60_was || cv_gov_tier != CV_GOV_FULL) { cv_gov_cap_ok = 0u; return; }
+    rm_stat_t s;
+    if ((int32_t)(__atomic_load_n(&cv_room.w, __ATOMIC_ACQUIRE) - cv_gov_cap_from) < 24) return;
+    rm_stat(&cv_room, 24u, &s);
+    cv_gov_cap_ok = s.n >= 20u && s.late <= 1u && s.low >= cv_gov_cap_need ? cv_gov_cap_ok + 1u : 0u;
+    if (cv_gov_cap_ok < 10u || now - cv_gov_cap_t < (CV_GOV_PROBE_US << cv_gov_cap_bo)) return;
+    cv_gov_nm_cap = 0u; cv_gov_cap_ok = 0u; cv_gov_cap_t = now;
+    lg("CANVAS: budget governor: room: %u us at x2, the chosen multiplier needs %u: x2 no longer asked for\n", s.low, cv_gov_cap_need);
+}
 static uint32_t cv_gov_cost_of(uint32_t t)
 {
     static const uint32_t est[3] = { 5700u, 3400u, 1800u };   /* console, 1080p x2, own flow */
@@ -1142,6 +1171,8 @@ static void cv_gov_sample(uint64_t now, uint32_t dt_us, uint32_t gpu_us, uint32_
         return;
     }
     if (cv_gov_off_all) return;
+    cv_gov_cap_step(now);
+    if (cv_gov_tier == CV_GOV_FULL) cv_gov_full_gpu = gpu_med;
     uint32_t t_nat = cv_gov_is60 ? t60_us : t30_us;
     cv_gov_cur_tnat = t_nat;
     uint32_t dbl_pad = (vb_cls == 60u && nm_gov == 1u) ? (CV_GOV_VB_US / 2u) : (vb_us / 2u);
@@ -1171,7 +1202,11 @@ static void cv_gov_sample(uint64_t now, uint32_t dt_us, uint32_t gpu_us, uint32_
             int32_t harm = cv_gov_dear_ex - cv_gov_off_ex;
             int all = cv_gov_harm(harm, felt, cv_gov_dear_v, cv_gov_off_v) && harm > 4 * felt;
             cv_gov_dear = 0u; cv_gov_clear_win(); cv_gov_down_t = now;
-            if (all) { cv_gov_tier = CV_GOV_OFF; cv_gov_off_all = 1u; cv_gov_bound = 2u; }
+            int cap = all && cv_gov_cap_take(now, nm_gov, cv_gov_dear_gpu);
+            if (cap) {   /* MULTCAP: x2 on the full tier before nothing at all */
+                cv_gov_tier = CV_GOV_FULL; cv_gov_bound = 0u; cv_gov_meas_backoff = 0u;
+                __atomic_store_n(&cv_need_cold, 1, __ATOMIC_RELEASE);
+            } else if (all) { cv_gov_tier = CV_GOV_OFF; cv_gov_off_all = 1u; cv_gov_bound = 2u; }
             else {
                 cv_gov_tier = cv_gov_trial_from; cv_gov_bound = 1u;
                 cv_gov_verdict = cv_gov_dear_ex > cv_gov_from_ex ? cv_gov_dear_ex : cv_gov_from_ex;
@@ -1182,6 +1217,7 @@ static void cv_gov_sample(uint64_t now, uint32_t dt_us, uint32_t gpu_us, uint32_
                "costs %d us, %d us faster than tier %u (felt from %d us): %s, tier %u\n", t, f / 10u, f % 10u,
                cv_gov_fps10(cv_gov_off_ex, mt) / 10u, cv_gov_fps10(cv_gov_off_ex, mt) % 10u, harm,
                cv_gov_dear_gain, cv_gov_trial_from, felt,
+               cap ? "every tier costs the game's frame rate at this multiplier: x2" :
                all ? "every tier costs the game's frame rate: FG off for the session (until the canvas is set up again)"
                    : "not confirmed (the game got slower by itself), back", cv_gov_tier);
             return;
@@ -1290,7 +1326,7 @@ static void cv_gov_sample(uint64_t now, uint32_t dt_us, uint32_t gpu_us, uint32_
             if (next != CV_GOV_OFF) cv_gov_trial = 2u;
             else { cv_gov_bound = 2u; cv_gov_meas_backoff = 0u; }
         } else if (all_dear) {
-            cv_gov_dear = 1u; cv_gov_dear_ex = ex; cv_gov_dear_v = vm; cv_gov_dear_gain = gain;
+            cv_gov_dear = 1u; cv_gov_dear_ex = ex; cv_gov_dear_v = vm; cv_gov_dear_gain = gain; cv_gov_dear_gpu = cv_gov_full_gpu > gpu_med ? cv_gov_full_gpu : gpu_med;
             cv_gov_meas_tnat = t_nat;
             cv_gov_measure(now, ex, vm); cv_gov_busy_clear();
         } else if (revert) {
