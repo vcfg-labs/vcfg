@@ -802,14 +802,17 @@ enum { CV_GOV_ROOM_SKIP = 6u, CV_GOV_ROOM_DOWN_US = RM_FLIP_US + 200u, CV_GOV_RO
 /* GOVFREE: the rules here hold a game to the 60 fps it should make. At 100 / 120 Hz a game whose own limit is gone runs at
    whatever it can, 40..55 fps: there is no rate to hold, and what the player sees is the number of shown frames (console
    2026-12-22 CUSA05571 at 1600x900: 36 + 36 with FG against 44 without, and FG was switched off). Such a game is known by
-   its window without FG: it does not hold 60 there either. From then on FG is our cost only when the game falls below 30 fps
-   with it, or when it does not show a quarter more frames; and without that suspicion there is no window without FG. */
+   its window without FG, or by the frames of the tier OFF: it holds neither 60 nor 30 there. From then on FG is our cost only
+   when the game falls below 30 fps because of it, or when it does not show a quarter more frames; and without that suspicion
+   there is no window without FG. Its rate is read against 60 from then on: 33..40 fps lie between the classes, and every
+   change of the class threw a probe away (console 2026-12-22 CUSA18723: OFF since a loading screen of 60 fps, then 36 fps in
+   the game, and FG never came back). */
 #define CV_GOV_FLOOR_US 34757u   /* 30 fps and the felt margin: below it the game feels slow and the net sees large steps */
 static uint32_t cv_gov_free;
 static int cv_gov_worth(uint32_t with_us, uint32_t off_us, uint32_t mult, uint32_t vb_us)
 {
     uint32_t shown = with_us / mult > vb_us ? with_us / mult : vb_us;
-    return with_us <= CV_GOV_FLOOR_US && shown * 5u <= off_us * 4u;
+    return (with_us <= CV_GOV_FLOOR_US || with_us * 12u <= off_us * 13u) && shown * 5u <= off_us * 4u;   /* or slow by itself */
 }
 static uint32_t cv_gov_med24(const uint32_t *in, uint32_t *p25_out)
 {
@@ -1196,7 +1199,8 @@ static void cv_gov_sample(uint64_t now, uint32_t dt_us, uint32_t gpu_us, uint32_
         if (p25 < hi_thr) cv_gov_is60 = 1u;
         else if (cv_gov_tier >= (cv_gov_no_vec() ? CV_GOV_LITE : CV_GOV_CHEAP) && p25 >= lo_thr) cv_gov_is60 = 0u;
     }
-    if (cv_gov_own60_was) cv_gov_is60 = 1u;   /* HFR60T: known, not read from the period */
+    if (vb_cls == 60u) cv_gov_free = 0u;
+    if (cv_gov_own60_was || cv_gov_free) cv_gov_is60 = 1u;   /* HFR60T: known, not read from the period; GOVFREE: no class */
     if (cv_gov_is60 != was60) {   /* the game's own rate changed: frames of the old rate do not count */
         /* a measurement, trial or probe across the change would compare periods of two different rates: it is
            cancelled, the tier it started from works again and the windows are collected anew (review) */
@@ -1300,6 +1304,16 @@ static void cv_gov_sample(uint64_t now, uint32_t dt_us, uint32_t gpu_us, uint32_
     uint64_t vm = 0u;
     int32_t ex = cv_gov_ex(nb, t_nat, &vm);
     uint32_t fps = cv_gov_fps10(ex, t_nat), nd = cv_gov_dbl_n(nb);
+    if (cv_gov_tier == CV_GOV_OFF && vb_cls > 60u && !cv_gov_own60_was && nb >= CV_GOV_LONG) {   /* GOVFREE: these frames are without FG */
+        uint32_t own = (uint32_t)((int32_t)t_nat + ex);
+        if (!cv_gov_free && own >= t60_us + t60_us / CV_GOV_FELT_DIV && own <= t30_us - t30_us / 20u) {
+            cv_gov_free = 1u;
+            lg("CANVAS: budget governor: %u.%u fps on tier %u: the game holds neither 60 nor 30 by itself, from here the shown frames count\n",
+               fps / 10u, fps % 10u, cv_gov_tier);
+            if (!cv_gov_is60) { cv_gov_is60 = 1u; cv_gov_bound = 0u; cv_gov_clear_win(); return; }
+        }
+        if (cv_gov_free) { cv_gov_off_ex = ex; cv_gov_off_v = vm; }
+    }
     int freed = cv_gov_free && cv_gov_is60;   /* GOVFREE: against the last window without FG */
     int late = freed ? !cv_gov_worth((uint32_t)((int32_t)t_nat + ex), (uint32_t)((int32_t)t_nat + cv_gov_off_ex), nm_gov + 1u, vb_us) : ex >= felt;
     if (cv_gov_probing) {   /* the probe against the tier below it: back as soon as the harm is significant */
@@ -1459,8 +1473,7 @@ static void cv_gov_sample(uint64_t now, uint32_t dt_us, uint32_t gpu_us, uint32_
                  !(cv_gov_ceil < 4u && up_t <= cv_gov_ceil &&
                    cv_gov_off_ex - cv_gov_ceil_off < felt && cv_gov_ceil_off - cv_gov_off_ex < felt);
     int by_room = cv_gov_own60_was && cv_gov_room_on && cv_gov_tier != CV_GOV_OFF && !cv_gov_planned;   /* ROOM60 climbs by the room only */
-    /* GOVFREE: above 30 fps on a cheaper tier is on time; from OFF a pair needs room, 35 fps */
-    int free_up = freed && !late && (cv_gov_tier != CV_GOV_OFF || ex + (int32_t)t_nat < 28500);
+    int free_up = freed && !late;   /* GOVFREE: worth it on a cheaper tier is on time; from OFF the probe tells */
     if ((ex < felt / 2 || own_up || free_up) && up_t != cv_gov_tier && !by_room) {
         if (!cv_gov_ok_t) cv_gov_ok_t = now;
         uint64_t need = CV_GOV_PROBE_US << cv_gov_backoff;
