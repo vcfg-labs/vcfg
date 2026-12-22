@@ -13911,7 +13911,7 @@ static void upsrep_note(const char *where);   // ups_report.h (dev): how often t
 #include "render_mode.h"    // RENDER MODE: the menu row "Render scale" on top of it (config key render_mode, off by default)
 #include "uncap.h"          // UNCAP: the frame limit a game puts on itself (flag LOG_DIR/uncap, off by default)
 #include "game_imports.h"   // the game's own calls of a system function, found in its image
-#include "neomap.h"         // NEOMAP: where the game asks "is this a Pro?" (flag LOG_DIR/neomap, off by default)
+#include "neomap.h"         // NEOMAP: where the game asks "is this a Pro?", and a yes at one place (flags LOG_DIR/neomap, LOG_DIR/uncap "neo <k>")
 
 int32_t sceVideoOutRegisterBuffers_hook(int32_t handle, int32_t startIndex, void *const *addresses, int32_t bufferNum, const VoAttr *attr)
 {
@@ -16609,7 +16609,7 @@ s32 attr_public __attribute__((force_align_arg_pointer)) plugin_load(s32 argc, c
     STAGE("hooks installed");
     rs_boot();   // LOG_DIR/render_scale or render_mode > 0 only: before the game runs and creates its render targets
     uc_boot();   // LOG_DIR/uncap only (uncap.h)
-    neo_boot();  // LOG_DIR/neomap only (neomap.h)
+    neo_boot();  // LOG_DIR/neomap or LOG_DIR/uncap "neo <k>" only (neomap.h)
 #if VCFG_DEV_REMOTE
     padhook_install();   // dev build with LOG_DIR/pad_hook only: next to the other hooks, before the game reads the pad
     voev_install();      // dev build with LOG_DIR/voev or LOG_DIR/voev_<CUSA> only: the game's video-out events (avtrace_voev.h)

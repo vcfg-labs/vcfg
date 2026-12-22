@@ -1,11 +1,15 @@
-// NEOMAP (feat120 CAP2, experiment): where does the game ask "is this a Pro?" Some games limit themselves to 30 on the base
-// console only and run free on a Pro, on a path of their own developers with a variable frame time.
-// Off by default, read once in plugin_load (the game has not run yet):
+// NEOMAP (feat120 CAP2, experiment): "is this a Pro?" answered with yes at ONE place of the game. Some games limit
+// themselves to 30 on the base console only and run free on a Pro, on a path of their own developers with a variable
+// frame time. Told "Pro" everywhere they would also take the Pro's sizes, memory and shader choices, which a base console
+// cannot serve; so every other place, and this plugin, keep the truth.
+// Off by default, both read once in plugin_load (the game has not run yet):
 //   LOG_DIR/neomap            census: every place of the game's code that asks, with the 48 bytes behind it, into the boot
 //                             log; then the places that did ask in the running game, how often, and first at which frame
+//   LOG_DIR/uncap "neo <k>"   (or "neo <k>,<k>") the places with these numbers get a yes. Nothing on a real Pro
 // The numbers come from the image, not from the run, so they are the same in every start: the calls of the function by
 // address; then, for a call whose function only hands the answer on, the callers of that function by address.
-// The counter sits in the import slot of the game, so calls of the system and of this plugin do not pass it.
+// The place itself is changed: the call becomes "mov eax, <answer>" of the same length. No hook is needed for that. The
+// census puts its counter into the import slot of the game, so calls of the system and of this plugin do not pass it.
 #pragma once
 /* neomap core (pure: tools/tests/test_neomap.py compiles it on the PC, behind the cores of render_scale.h and game_imports.h) */
 #define NEO_MAX 96
@@ -90,6 +94,17 @@ static void neo_sites(NeoMap *m, int fn, uintptr_t slot, const uint8_t *lo, cons
     const uint32_t direct = m->n;
     for (uint32_t k = first; k < direct; k++) neo_callers(m, k, direct, lo, hi);
 }
+// The bytes that answer place s: as long as the call, or for a jump at a function's end the answer and the return.
+static size_t neo_answer(const NeoSite *s, uint8_t *b)
+{
+    static const uint8_t tail[2][5] = { { 0x31, 0xC0, 0xC3, 0x90, 0x90 },     // xor eax, eax; ret
+                                        { 0x31, 0xC0, 0xFF, 0xC0, 0xC3 } };   // xor eax, eax; inc eax; ret
+    if (s->kind == NEO_REF) return 0;
+    memset(b, 0x90, 6);
+    if (s->kind == NEO_TAIL) memcpy(b, tail[s->yes & 1], 5);
+    else { memset(b, 0, 5); b[0] = 0xB8u; b[1] = s->yes & 1u; }               // mov eax, answer
+    return neo_len(s->kind);
+}
 /* end neomap core */
 
 // The questions. sceKernelHasNeoMode (is the hardware a Pro) is not linked, so it is asked for by name.
@@ -149,11 +164,20 @@ static void neo_boot(void)   // plugin_load, after uc_boot
     Ps4Stat st;
     void *has = NULL;
     g_neo_census = ps4_stat(LOG_DIR "/neomap", &st) == 0;
-    if (!g_neo_census) return;
-    if (!rs_image(&g_neo_mi)) { STAGE("NEOMAP: no eboot.bin among the modules, nothing done"); g_neo_census = 0; return; }
+    if (!g_neo_census && !g_uc_cmd.nneo) return;
+    if (!rs_image(&g_neo_mi)) { g_neo_census = 0; STAGE("NEOMAP: no eboot.bin among the modules, nothing done"); return; }
     g_neo_imp[0].fn = (uintptr_t)sceKernelIsNeoMode;
     if (sceKernelDlsym(NEO_LIBKERNEL, k_neo_fn[1], &has) == 0) g_neo_imp[1].fn = (uintptr_t)has;
-    if (!neo_scan()) STAGE("NEOMAP: the game's import of the question is not there at the start, looking again later");
+    int ok = neo_scan();
+    if (!ok) STAGE("NEOMAP: the game's import of the question is not there at the start%s", g_uc_cmd.nneo ? ": UNCAP neo does nothing" : ", looking again later");
+    for (uint32_t i = 0; ok && i < g_uc_cmd.nneo; i++) {
+        uint32_t k = g_uc_cmd.neo[i];
+        uint8_t b[6];
+        size_t n = k < g_neo.n && g_is_neo <= 0 ? neo_answer(&g_neo.s[k], b) : 0u;
+        uintptr_t at = n ? g_neo.s[k].at : 0u;
+        STAGE("UNCAP: neo %u of %u: %s 0x%08llx", k, g_neo.n, g_is_neo > 0 ? "this is a Pro, nothing done" : !n ? "no such place, nothing done" :
+              gi_put(at, b, n, gi_prot(&g_neo_mi, at)) ? "this place is told it runs on a Pro," : "NOT written,", n ? neo_va(at) : 0ull);
+    }
 }
 static void neo_io_tick(uint64_t now)   // io thread, once a second with the census flag
 {
