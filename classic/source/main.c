@@ -626,7 +626,7 @@ static long g_cv_hist_phys;
 static size_t g_cv_hist_sz;
 static uint64_t g_cv_np_scan;   /* poolbig: our scanout in the pool (NP_FIT_SCAN), 0 = not */
 static int g_np_mem;             /* poolbig: the registered scanout is g_cv_np_scan (never ours to unmap or release) */
-static int g_ups_pool_want;      /* UPSCALE front, SHARED (upscale.h): our buffers are in FlexibleMemory, flag ups_pool is on */
+static int g_ups_pool_want;      /* UPSCALE front, SHARED (upscale.h): our buffers are in FlexibleMemory (off: flag ups_pool = 0) */
 static uint64_t g_ups_pool_va;   /* 8 MB of the pool for it, 0 = none; once per launch */
 #endif
 static size_t cv_pool_need(void);

@@ -76,6 +76,8 @@ static int g_auto_canvas = 1, g_canvas_mode = 1, g_safe_done, g_auto_np_tried, g
            g_ss_scan_short, g_cv_720, g_safe_active, planner = 1, sysflex_on = 1, res_plan_on = 1, sf_pass_v = 1, scan_refused_v, stages;
 static void *g_pre_mem; static size_t g_pre_size;
 static uint64_t g_cv_np_scan;
+static int g_ups_pool_want; static uint64_t g_ups_pool_va;   // UPSCALE front, SHARED: test_upscale_stage.py part G
+static uint64_t np_ups_place(const NpPlan *pl, uint64_t va, uint64_t size, uint64_t bytes) { (void)pl; (void)va; (void)size; (void)bytes; return 0; }
 static size_t dm2m, dm64, flexav;
 static size_t dm_avail(size_t al) { return al == 0x200000u ? dm2m : dm64; }
 static size_t np_flex_avail(void) { return flexav; }

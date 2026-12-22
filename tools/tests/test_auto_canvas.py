@@ -856,6 +856,7 @@ static int g_checked_rel_hooked = 1;
 {cv_np_state}
 static uint64_t g_cv_np_scan;   // poolbig (main.c state block; canvas_live.h has none)
 static int g_np_mem;
+static int g_ups_pool_want; static uint64_t g_ups_pool_va;   // UPSCALE front, SHARED: test_upscale_stage.py part G
 
 static uint8_t *cv_ctl = NULL;
 static long cv_ctl_phys = 0;

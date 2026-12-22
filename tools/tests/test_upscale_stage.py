@@ -138,7 +138,8 @@ int main(int argc, char **argv)
 #define TWO(x) (g_buf[0] == (uintptr_t)own && g_buf[1] == (uintptr_t)(own + 0x800000) && OUTP == (uint32_t)((uintptr_t)(own + (x) * 0x800000) >> 8))
 #define ONE() (g_buf[0] == (uintptr_t)pool && g_buf[1] == (uintptr_t)pool && OUTP == (uint32_t)((uintptr_t)pool >> 8))
             uint64_t b2 = g_buf[2]; g_buf[0] = (uintptr_t)ad[0]; g_buf[1] = (uintptr_t)ad[1]; g_prev_idx = 1; g_prev2_idx = 0;
-            ck(g_ups_pool_want == 1, "pool: asked for when the flag is there and ours are in FlexibleMemory");
+            ck(g_ups_pool_want == 1, "pool: asked for when ours are in FlexibleMemory");
+            { char k[32]; int kf = f_file; strcpy(k, f_text); f_file = 0; int none = ups_pool_flag(); f_file = 1; strcpy(f_text, "0"); int off = ups_pool_flag(); f_file = kf; strcpy(f_text, k); ck(none == 1 && off == 0, "pool: on without a flag file, off with 0"); }
             g_canvas_mode = 1; g_cv_np = NP_ALL; for (int i = 0; i < 4; i++) e += GO(i & 1) != 1 || !TWO(i & 1);
             ck(!e && !g_ups.pooled, "pool: nothing given: one buffer per index, as before");
             g_ups_pool_va = (uintptr_t)pool; for (int i = 0; i < 4; i++) e += GO(i & 1) != 1 || !ONE();

@@ -20,8 +20,9 @@
 //
 // Memory, at the game's registration, once: 8 MB per buffer of the game, DirectMemory when 64 MB stay free for the game, else
 // (SHARED) FlexibleMemory when 16 MB stay free; + 64 KB FlexibleMemory. The GPU is several times slower on FlexibleMemory (the
-// pass 1.6 .. 2.2 ms instead of 0.23, the canvas passes that read our picture 2.6 .. 3.1 times). LOG_DIR/ups_pool (absent or
-// "0" = off): SHARED then uses one buffer in the netpool while the canvas runs from there with its own history (ups_place).
+// pass 1.6 .. 2.2 ms instead of 0.24, the canvas passes that read our picture 2.6 .. 3.1 times), so SHARED uses one buffer in
+// the netpool while the canvas runs from there with its own history (ups_place; console 2026-12-22 CUSA13801 at 1280x720:
+// 39 + 38 frames before, 43 + 42 with it). LOG_DIR/ups_pool = "0": off.
 #pragma once
 
 #define UPS_OUT_W 1920u
@@ -329,7 +330,7 @@ static int ups_pool_flag(void)
 {
     char t[4] = { 0 };
     int fd = sceKernelOpen(LOG_DIR "/ups_pool", 0, 0);
-    if (fd < 0) return 0;
+    if (fd < 0) return 1;
     (void)sceKernelRead(fd, t, 3u);
     sceKernelClose(fd);
     return t[0] != '0';
