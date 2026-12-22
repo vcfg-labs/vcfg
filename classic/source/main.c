@@ -9372,6 +9372,7 @@ static void upm_io(uint64_t now);           // ups_meter.h
 static void rs_io_tick(uint64_t now);   // render_scale.h
 static void uc_io_tick(uint64_t now);   // uncap.h
 static void neo_io_tick(uint64_t now);  // neomap.h
+static void neo_flip(void);
 #if VCFG_DEV_REMOTE
 static void wm_tick(uint64_t now);      // waitmap.h
 #endif
@@ -13221,6 +13222,7 @@ int32_t sceGnmSubmitAndFlipCommandBuffers_hook(uint32_t count, void *dcb[], uint
     uint32_t *gs = ss >= 0 ? g_sub_scr[ss].s : ls;
     void **gc = ss >= 0 ? g_sub_scr[ss].c : lc;
     uint32_t *gcs = ss >= 0 ? g_sub_scr[ss].cs : lcs;
+    neo_flip();                     // neomap.h: this is the thread that shows the frames
     tb_on_game_submit();            // test builds: the status poll that let the game out of its wait
     static uint32_t s_boot_flips;   // the first submits are boot stages too (B01: starts that end before the first one)
     uint32_t bf = s_boot_flips < 3 ? ++s_boot_flips : 0;
@@ -13352,6 +13354,7 @@ int32_t sceGnmSubmitAndFlipCommandBuffersForWorkload_hook(uint32_t workload, uin
     uint32_t *gs = ss >= 0 ? g_sub_scr[ss].s : ls;
     void **gc = ss >= 0 ? g_sub_scr[ss].c : lc;
     uint32_t *gcs = ss >= 0 ? g_sub_scr[ss].cs : lcs;
+    neo_flip();                     // neomap.h: this is the thread that shows the frames
     tb_on_game_submit();
     static uint32_t s_wl_boot_flips;
     uint32_t bf = s_wl_boot_flips < 3 ? ++s_wl_boot_flips : 0;
@@ -13451,6 +13454,7 @@ int32_t sceVideoOutSubmitFlip_hook(int32_t handle, int32_t index, uint32_t mode,
     uint64_t prev_flip_t = g_last;
     uint32_t vf = ++g_vo_submit_flips;
     oom_adapt_flip(vf);   // OOMADAPT: FG-off expiry at 720 flips, test crash
+    neo_flip();                     // neomap.h: this is the thread that shows the frames
     tb_on_game_submit();
     og2_tick(handle);   // one display group: a temporary group still to drop (returns at once otherwise)
 
