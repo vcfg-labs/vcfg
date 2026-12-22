@@ -115,6 +115,12 @@ static inline void game_oom_stamp(uint64_t len, int desc_probe)
 #ifndef PH_CALL
 #define PH_CALL(x) do { } while (0)   // physhm_probe.h not included (host replay harness)
 #endif   // PH_CALL
+#ifdef VCFG_MIDS_LIVE
+static int ml_give_back(const char *why);   // mids_live.h
+#define ML_GIVE_BACK(why) ml_give_back(why)
+#else
+#define ML_GIVE_BACK(why) 0   // host harnesses without mids_live.h
+#endif
 #ifndef LATE60_NOTE_GAME_ALLOC
 #define LATE60_NOTE_GAME_ALLOC() do { } while (0)   // host replay harnesses without late60 state
 #endif
@@ -1961,6 +1967,10 @@ int32_t sceKernelAllocateDirectMemory_hook(long s, long e, size_t len, size_t al
         int boot_phase = (g_flips == 0 && g_gpu_state == 0);
         int pre_gpu_phase = (g_gpu_state == 0);
         int work_hibernated_here = 0;   // step 2/4 freed the work block for this request (step 4b)
+        // The buffers added for x3 / x4 while the game ran (mids_live.h) go back before anything else is given up.
+        while (!boot_phase && (uint32_t)r == 0x80020023u && ML_GIVE_BACK("the game needs memory"))
+            r = HOOK_CONTINUE(sceKernelAllocateDirectMemory, int32_t (*)(long, long, size_t, size_t, int, long *),
+                              s, e, len, align, type, phys);
         if (pre_gpu_phase && g_dump_mem) {
             own_alloc_inc();
             release_early_dump();

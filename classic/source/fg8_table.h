@@ -71,10 +71,16 @@ static inline void fg8_resolve_2buf_history(uint64_t *P_io, uint64_t C, uint64_t
 // T# into [g_scan_lin_lo, g_scan_lin_hi) is linear (tile index 8, no alt_tile_mode) whatever tile index the caller passes
 // (the callers pass the game's one for all surfaces of a pass). 0..0 = none: base PS4, a linear game, a Neo path that stays tiled.
 static uint64_t g_scan_lin_lo = 0, g_scan_lin_hi = 0;
+static uint64_t g_scan_lin_add[2][2];   // the same for the buffers added while the game runs (mids_live.h)
+#define SCAN_LIN_ADDED(a) (((a) >= g_scan_lin_add[0][0] && (a) < g_scan_lin_add[0][1]) || \
+                           ((a) >= g_scan_lin_add[1][0] && (a) < g_scan_lin_add[1][1]))
 static inline void make_t_ex(uint32_t *t, uint64_t a, uint32_t w, uint32_t h, uint32_t pitch, uint32_t tidx, int is_neo)
 {
     uint32_t t6 = 0u;
     if (a >= g_scan_lin_lo && a < g_scan_lin_hi) tidx = 8u;
+#ifdef SCAN_LIN_ADDED
+    if (SCAN_LIN_ADDED(a)) tidx = 8u;
+#endif
     if (is_neo && tidx != 8u) {
         t6 = (g_t6_bit_override >= 0 && g_t6_bit_override <= 31) ? (1u << g_t6_bit_override) : GNM_T6_ALT_TILE_MODE_NEO;
     }

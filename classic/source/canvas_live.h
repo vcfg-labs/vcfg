@@ -4510,14 +4510,18 @@ static uint32_t canvas_build(uint32_t **out, uint64_t B, uint64_t mid, uint32_t 
     return canvas_build_multi(out, B, &mid, 1u, pitch, tile, slot, seq, dt_us, route, handle, &mid_index, tail);
 }
 
+/* status 0: the pair just built is not sent at all (the memory valve closed the gate after canvas_build). The GPU never
+   sees it, so its label never comes: without this the canvas would wait for it, native, for the rest of the session. */
 static void canvas_submit_error(int32_t status)
 {
     static uint32_t errs;
-    errs++;
+    if (status) errs++;
     /* An ambiguous API failure can leave work in the ring. Keep its allocation. A retry (canvas_retry_check) only
        after the failed canvas frame finished on the GPU, at most CV_RETRY_MAX times per session. */
     int fcur = __atomic_load_n(&cv_fault, __ATOMIC_RELAXED);
-    if (fcur == 1) {   /* already native for the session: the log at most every 300 failures */
+    if (!status) {
+        __atomic_store_n(&cv_pending_seq, 0, __ATOMIC_RELEASE);
+    } else if (fcur == 1) {   /* already native for the session: the log at most every 300 failures */
         if (errs % 300u == 1u) lg("CANVAS: submit failed 0x%08x, native only (%u failures)\n", (unsigned)status, errs);
     } else if (fcur == 2) {   /* another failure while the retry waits: wait again, quietly */
         cv_fault_t = sceKernelGetProcessTime();

@@ -32,6 +32,9 @@ static volatile int g_opt_nocf = 0;  // inject letter k: confidence fallback off
 #include "fg8_table.h"
 #include "fg_res.h"
 #include "gv.h"
+#define VCFG_MIDS_LIVE 1   // debug_hooks.h: a failed allocation of the game first takes back what mids_live.h added
+static int g_ml_add;         // how many of g_nmid were added while the game runs (mids_live.h), outside g_pre_mem
+static uint32_t g_ml_at;     // dev flag mids_live: the flip at which they are asked for
 int gv_search_locked(void);
 #include "vnotify.h"   // on-screen notifications (queued anywhere, sent from io_thread)
 #include "scanlog.h"   // persistent scan log /data/bb_probe/scan-<CUSA>.txt (queued anywhere, written by io_thread)
@@ -2592,7 +2595,7 @@ static uint32_t fg8_c236_post(uint32_t *tb, uint8_t *slotb)
 // passed (g_pro_cv_active) counts as "no Pro block". The macro does not recurse (C11 6.10.3.4): the inner g_is_neo is
 // the variable. Base PS4: g_is_neo 0 -> 0, unchanged. Tiling is not affected: the T# Neo bit is g_t_is_neo (fg8_table.h).
 #define VCFG_CV_USER_GATES 1
-#define CV_PRE_BUDGET_BYTES() ((g_nmid > 1 && g_pre_size >= (size_t)g_nmid * 0x100000u) ? (g_pre_size / (size_t)g_nmid) : g_pre_size)
+#define CV_PRE_BUDGET_BYTES() ((g_nmid - g_ml_add > 1 && g_pre_size >= (size_t)(g_nmid - g_ml_add) * 0x100000u) ? (g_pre_size / (size_t)(g_nmid - g_ml_add)) : g_pre_size)
 static volatile int g_cv_gv_on = 1, g_cv_hud_on = 1;
 #define g_is_neo (g_is_neo && !g_pro_cv_active)
 #include "canvas_live.h"
@@ -7169,6 +7172,9 @@ static void safe_try_activate(uint32_t handle)
         lg("classic_lean: late mid buffers capped at 1 (was %d)\n", want);
         want = 1;
     }
+#if VCFG_DEV_REMOTE
+    if (g_canvas_mode && g_ml_at) want = 1;   // dev flag mids_live
+#endif
 #ifdef PRODIAG_ENABLED
     if (g_is_neo > 0 && g_pro_try && !g_canvas_mode) {
         want = 1;
@@ -8113,6 +8119,8 @@ static uint32_t fg_eff_mult_now(void)
     return em;
 }
 
+#include "mids_live.h"   // MIDS LIVE: the buffers x3 / x4 need, taken while the game runs
+
 // x2 of a 30 fps game at 120 Hz: a pair is 4 refreshes long and its generated frame stays on screen for 2 of them. This
 // was left to VideoOut's flip rate 1, but consoles showed generated 1 refresh, real 3. So the frame is flipped twice in a
 // row (SubmitAndFlip / SubmitFlip hooks), and hfr_fifo_wait keeps the pairs evenly apart.
@@ -8935,7 +8943,7 @@ static void opt_state_now(const fg_config_t *c, OptState *s)
     s->force_fg = c->force_fg;
     s->forced60 = __atomic_load_n(&g_forcefg_seen, __ATOMIC_RELAXED) != 0;   // FORCEFG: a native-60 decision overridden
     s->mode8 = g_inject_on == 8;
-    s->nmid = g_nmid;
+    s->nmid = g_nmid; s->ml = g_ml_row;
     s->mem_tight_b30 = g_mem_tight && g_s14_state != 2;   // as the b30_available call in the flip hook
     s->mem_tight = g_mem_tight;                           // as the rcas gate of build_dcb_flow8
     s->pace_timer = __atomic_load_n(&g_st_pace_timer, __ATOMIC_RELAXED);
@@ -9306,7 +9314,7 @@ static void mem_avail_now(MemAvail *a)
 // (alloc_flex_gpu slots) and system flexible memory (item 1b; g_sf_kb)
 static void own_footprint(size_t *dm, size_t *flex, size_t *sys)
 {
-    *dm = (g_pre_mem && g_pre_mem_phys ? g_pre_size : 0u) + (g_pre_work && g_pre_work_phys ? g_pre_work_sz : 0u);
+    *dm = (g_pre_mem && g_pre_mem_phys ? g_pre_size : 0u) + (g_pre_work && g_pre_work_phys ? g_pre_work_sz : 0u) + ml_bytes();
     *flex = 0;
     for (int i = 0; i < FLEX_GPU_MAX; i++)
         if (g_flex_gpu_slots[i].aligned_va) *flex += g_flex_gpu_slots[i].raw_sz;
@@ -9451,6 +9459,7 @@ static void *io_thread(void *arg)
         upm_io(sceKernelGetProcessTime());           // ups_meter.h (dev): GPU time of the game's own frame
         dgp_io(sceKernelGetProcessTime());           // draw_guard_ps4.h (dev): what the guard found
 #endif
+        ml_io_tick(sceKernelGetProcessTime());   // mids_live.h: the buffers x3 / x4 need, taken while the game runs
         rs_io_tick(sceKernelGetProcessTime());   // render_scale.h, once a second: the verdict of a render mode start, Unreal 4's percentage
         uc_io_tick(sceKernelGetProcessTime());   // uncap.h: the game's own frame limit (flag LOG_DIR/uncap)
         neo_io_tick(sceKernelGetProcessTime());  // neomap.h: the places that ask "is this a Pro?" (flag LOG_DIR/neomap)
@@ -12345,6 +12354,7 @@ static int32_t flip_inner_ex(int has_wl, uint32_t workload, uint32_t count, void
     tick(g_flips, handle, index, flipMode);
     if (g_flips == 300) mid1080_probe((int32_t)handle);   // diagnostic: /data/bb_probe/mid1080_probe, runs once until mid1080_probe.armed is deleted
     if (g_flips > INJECT_AFTER_FLIPS) og2_tick((int32_t)handle);   // one display group: a temporary group still to drop
+    ml_flip((int32_t)handle);   // mids_live.h: buffers for x3 / x4 join between two pairs
     uint64_t raw_dt_us = (prev_flip_t && g_freq) ? ((g_last - prev_flip_t) * 1000000ull / g_freq) : 33366ull;
 #if VCFG_BENCH
     if (g_bench_enabled) return bench_flip(count, dcb, dcbSz, ccb, ccbSz, handle, index, flipMode, flipArg, t_hook_in);
@@ -13056,6 +13066,7 @@ static int32_t flip_inner_ex(int has_wl, uint32_t workload, uint32_t count, void
                 }
                 if (!fg_submit_try_enter(can_fg8, hib_skip)) {
                     if (fss >= 0) __atomic_store_n(&s_flip_scr[fss].busy, 0, __ATOMIC_RELEASE);
+                    if (cv_built) canvas_submit_error(0);   // never sent
                     pyr_cache_invalidate();
                     uint64_t t_sub_hib = sceKernelGetProcessTime();
                     g_last_submit_enter_t = t_sub_hib;
@@ -13501,6 +13512,7 @@ int32_t sceVideoOutSubmitFlip_hook(int32_t handle, int32_t index, uint32_t mode,
     neo_flip();                     // neomap.h: this is the thread that shows the frames
     tb_on_game_submit();
     og2_tick(handle);   // one display group: a temporary group still to drop (returns at once otherwise)
+    ml_flip(handle);    // mids_live.h: buffers for x3 / x4 join between two pairs
 
     if (vf == 1) {
 #ifdef VCFG_NETPOOL
@@ -13763,6 +13775,7 @@ int32_t sceVideoOutSubmitFlip_hook(int32_t handle, int32_t index, uint32_t mode,
                     vo_t_p1 = sceKernelGetProcessTime();
                 }
                 if (!fg_submit_try_enter(can_fg8, hib_skip)) {
+                    if (cv_built) canvas_submit_error(0);   // never sent
                     pyr_cache_invalidate();
                     uint64_t vo_t_hib = sceKernelGetProcessTime();
                     g_vo_last_submit_enter_t = vo_t_hib;
@@ -13990,6 +14003,9 @@ int32_t sceVideoOutRegisterBuffers_hook(int32_t handle, int32_t startIndex, void
               attr->aspectRatio, attr->width, attr->height, attr->pitchInPixel, attr->option);
     for (int i = 0; addresses && i < bufferNum && i < 8; i++) STAGE("  buf[%d]=%p", startIndex + i, addresses[i]);
     lg("RegisterBuffers handle=%d start=%d num=%d\n", handle, startIndex, bufferNum);
+#ifdef VCFG_MIDS_LIVE
+    ml_game_registers(startIndex, bufferNum, attr);   // mids_live.h: ours make room first
+#endif
     int is_aux_plane = (startIndex > 0 && g_bw > 0 && attr &&
                         (attr->width != g_bw || attr->height != g_bh || attr->tilingMode != g_attr.tilingMode));
     static int s_slot0_extended = 0;
@@ -16542,6 +16558,9 @@ s32 attr_public __attribute__((force_align_arg_pointer)) plugin_load(s32 argc, c
                                  vcfg_in_family(g_title_id, "CUSA18534") ||
                                  vcfg_in_family(g_title_id, "CUSA10123"));
         g_classic_lean = classic_lean_read();
+#if VCFG_DEV_REMOTE
+        ml_flag_read();   // dev flag mids_live
+#endif
         g_load_gate = load_gate_read();
         gv_set_load_gate(g_load_gate);
         // classic_lean's 8 MB early reserve only where the scanout fits it: on a Pro the scanout can exceed 8 MB
