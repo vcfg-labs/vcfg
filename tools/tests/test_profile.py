@@ -567,11 +567,14 @@ def check_p3_flip_paths() -> None:
     vout = vout[:vout.index("\n}\n") + 3]
     rets = [m.group(1).strip() for m in re.finditer(r"\breturn\s+([^;]+);", vout)]
     # the second vr_hib: beta21 #38, fg_submit_try_enter refused (the valve owns g_work): a raw flip of the real frame
-    assert rets == ["vr", "vr_hib", "vr_hib", "vr1", "vr"], f"unexpected sceVideoOutSubmitFlip_hook returns: {rets}"
+    # vr_ups: the upscaler's pass is not finished, the game's frame goes out alone
+    assert rets == ["vr", "vr_hib", "vr_ups", "vr_hib", "vr1", "vr"], f"unexpected sceVideoOutSubmitFlip_hook returns: {rets}"
     passthru = vout[:vout.index("gv_note_submit")]
     assert "prof_flip()" not in passthru and "gv_frame_end()" not in passthru, "nested/blank pass-through must not flip"
     hib = vout[vout.index("if (on_sub_hibernation_gate"):vout.index("return vr_hib;")]
     assert "prof_flip();" in hib and "gv_frame_end()" not in hib, "hibernated VideoOutSubmitFlip missing cheap prof_flip"
+    ups = vout[vout.index("if (ups < 0) {"):vout.index("return vr_ups;")]
+    assert ups.count("prof_flip();") == 1 and "gv_frame_end()" not in ups, "a missed upscale must end the frame once, cheaply"
     guard = vout[vout.index("if (!fg_submit_try_enter("):]
     guard = guard[:guard.index("return vr_hib;")]
     assert "gv_frame_end();" in guard, "the #38 guard's raw flip must end the frame (gv_frame_end -> prof_flip)"

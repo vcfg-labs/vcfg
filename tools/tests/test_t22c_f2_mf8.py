@@ -38,6 +38,12 @@ ME1_LL = ROOT / "classic" / "shaders" / "me1.ll"
 ME2_LL = ROOT / "classic" / "shaders" / "me2.ll"
 SHADERS_H = ROOT / "classic" / "source" / "shaders.h"
 LLC = pathlib.Path("/usr/bin/llc-22")
+OBJDUMP = "/usr/bin/llvm-objdump-22"
+_cfg = ROOT / "config.json"
+if not LLC.exists() and _cfg.exists():
+    import json
+    _c = json.loads(_cfg.read_text(encoding="utf-8"))
+    LLC, OBJDUMP = pathlib.Path(_c["llc_gfx700"]), str(pathlib.Path(_c["llvm_bin"]) / "llvm-objdump.exe")
 
 
 class TestT22cF2Mf8(unittest.TestCase):
@@ -145,7 +151,7 @@ class TestT22cF2Mf8(unittest.TestCase):
         m_bldg = int(F_py[4, 6, 0].view(np.uint32) & np.uint32(0xF))
         self.assertEqual(m_bldg, 0, f"Periodic facade block (4,6) must not suffer false sub8 split, got mask={m_bldg}")
 
-        with tempfile.TemporaryDirectory() as td:
+        with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as td:
             runner = _build_compiled_mf8_runner(MF8_LL.read_text(encoding="utf-8"), pathlib.Path(td))
             F_c = runner(L1p, L1c, FT, GK, V2, gm, fade=0, nx_groups=4, ny_groups=8)
             bit_diffs = int(np.count_nonzero(F_c[:8, :16].view(np.uint32) != F_py[:8, :16].view(np.uint32)))

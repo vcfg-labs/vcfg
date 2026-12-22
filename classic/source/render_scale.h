@@ -21,7 +21,7 @@ enum { RS_DATA = 1,   // two neighbouring int32, 4-byte aligned, outside an inst
 typedef struct {
     uintptr_t w, h;     // addresses of the two values
     uint8_t kind, seg;
-    uint8_t ro;         // its segment is not writable (code, constants, relocated data): open the page before a write
+    uint8_t prot;       // the rights of its segment. Not writable (code, constants, relocated data): a write opens the page
     uint16_t h_val;     // 1080 or 1088 (the height rounded up to whole tiles)
 } RsCand;
 typedef struct { RsCand c[RS_MAX]; uint32_t n, dropped; } RsList;
@@ -33,19 +33,34 @@ static const char *rs_kind_name(int k)
 }
 static uint32_t rs_u32(const uint8_t *p) { uint32_t v; memcpy(&v, p, 4); return v; }
 
+// Does an instruction start with the byte at o? B8..BF and C7 are also operands (ModR/M) of the byte in front of them:
+// 8B B8 d32 is mov edi, [rax + d32], and a write there would move a field of a structure. Any instruction compilers use
+// with such an operand says no; that loses the few moves that follow a constant ending in one of these bytes. The bytes
+// below 0x40 end an instruction themselves when they are the operand: 48 8B 03 | BE imm32 is mov rax, [rbx] and a move.
+static int rs_modrm(uint32_t op)
+{
+    static const uint8_t with[] = { 0x01, 0x03, 0x09, 0x0B, 0x21, 0x23, 0x29, 0x2B, 0x31, 0x33, 0x39, 0x3B, 0x63, 0x69,
+                                    0x6B, 0x80, 0x81, 0x83, 0x84, 0x85, 0x86, 0x87, 0x88, 0x89, 0x8A, 0x8B, 0x8D };
+    return memchr(with, (int)op, sizeof(with)) != 0;
+}
+static int rs_op(const uint8_t *o, const uint8_t *lo)
+{
+    size_t b = (size_t)(o - lo);
+    if (b >= 1 && rs_modrm(o[-1]) && (o[-1] >= 0x40u || b < 2 || !rs_modrm(o[-2]))) return 0;
+    if (b >= 2 && o[-2] == 0x0Fu) return 0;                                  // two-byte opcode: movss, movzx, cvt
+    return !(b >= 3 && o[-3] == 0xC5u) && !(b >= 4 && o[-4] == 0xC4u);       // the same with a VEX prefix
+}
 // Is p the 4-byte immediate of a "mov r32, imm32" or "mov dword [mem], imm32"? lo = first readable byte.
 // Compares (81 /7, 3D) are no: they ask which size it is, they do not set it.
 static int rs_mov_imm(const uint8_t *p, const uint8_t *lo)
 {
     size_t b = (size_t)(p - lo);
-    if (b >= 1 && p[-1] >= 0xB8u && p[-1] <= 0xBFu) return 1;
-    if (b >= 2 && p[-2] == 0xC7u && (p[-1] & 0xF8u) == 0x00u && (p[-1] & 7u) != 4u && (p[-1] & 7u) != 5u) return 1;   // [r]
-    if (b >= 3 && p[-3] == 0xC7u && p[-2] == 0x04u) return 1;                                                         // [r+r*n]
-    if (b >= 3 && p[-3] == 0xC7u && (p[-2] & 0xF8u) == 0x40u && (p[-2] & 7u) != 4u) return 1;                         // [r+d8]
-    if (b >= 4 && p[-4] == 0xC7u && p[-3] == 0x44u) return 1;                                                         // [r+r*n+d8]
-    if (b >= 6 && p[-6] == 0xC7u && p[-5] == 0x05u) return 1;                                                         // [rip+d32]
-    if (b >= 6 && p[-6] == 0xC7u && (p[-5] & 0xF8u) == 0x80u && (p[-5] & 7u) != 4u) return 1;                         // [r+d32]
-    if (b >= 7 && p[-7] == 0xC7u && p[-6] == 0x84u) return 1;                                                         // [r+r*n+d32]
+    if (b >= 1 && p[-1] >= 0xB8u && p[-1] <= 0xBFu) return rs_op(p - 1, lo);
+    for (size_t n = 2; n <= 7 && n <= b; n++) {   // n bytes from the C7 to the immediate
+        uint32_t m = p[1 - (int)n], mod = m >> 6, sib = (m & 7u) == 4u, rip = (m & 0xC7u) == 0x05u;
+        if (p[-(int)n] != 0xC7u || (m & 0x38u) || mod == 3u) continue;
+        if (n == 2u + sib + (rip || mod == 2u ? 4u : mod) && rs_op(p - n, lo)) return 1;
+    }
     return 0;
 }
 static int rs_is_h(uint32_t v) { return v == 1080u || v == 1088u; }
@@ -126,8 +141,9 @@ static void rs_scan(RsList *l, const uint8_t *a, size_t n, const uint8_t *lo, co
 // One segment of the game's image. A writable one ends in .bss: reading an untouched page there would take memory for
 // it, so the scan stops after 1 MB of zeros.
 #define RS_ZERO_STOP 0x100000u
-static size_t rs_segment(RsList *l, const uint8_t *lo, size_t len, int text, int writable, int seg)
+static size_t rs_segment(RsList *l, const uint8_t *lo, size_t len, int prot, int seg)   // prot: 1 read, 2 write, 4 execute
 {
+    const int text = (prot & 4) != 0, writable = (prot & 2) != 0;
     size_t off = 0, zeros = 0;
     uint32_t was = l->n;
     while (off < len) {
@@ -145,8 +161,17 @@ static size_t rs_segment(RsList *l, const uint8_t *lo, size_t len, int text, int
         rs_scan(l, lo + off, n, lo, lo + len, text, seg);
         off += n;
     }
-    for (uint32_t k = was; k < l->n; k++) l->c[k].ro = !writable;
+    for (uint32_t k = was; k < l->n; k++) l->c[k].prot = (uint8_t)prot;
     return off;
+}
+// How much of a segment can be read. As a rule all of it is one mapping; when somebody has changed the rights of some of
+// its pages since (a patch loader), it is walked page by page and ends at the first page that cannot be read.
+static size_t rs_readable(uintptr_t lo, size_t len, int (*readable)(uintptr_t va, size_t len))
+{
+    size_t off = 0;
+    if (readable(lo, len)) return len;
+    while (off < len && readable(lo + off, len - off < 0x4000u ? len - off : 0x4000u)) off += 0x4000u;
+    return off < len ? off : len;
 }
 // Size number k of the tag start: 18 widths x 20 heights, all below 1920x1080 and far enough apart to survive an
 // engine that rounds up to 8 or 16 pixels. Neighbouring numbers differ in both, so the height confirms the width.
@@ -173,16 +198,20 @@ static int rs_write(const RsCand *c, uint32_t w, uint32_t h)
 {
     if (!rs_still(c)) return 0;
     uintptr_t a = c->w < c->h ? c->w : c->h, e = (c->w > c->h ? c->w : c->h) + 4u;
-    if (c->ro && sceKernelMprotect((void *)a, e - a, VM_PROT_ALL) != 0) return 0;
+    if (!(c->prot & 2) && sceKernelMprotect((void *)a, e - a, VM_PROT_ALL) != 0) return 0;
     memcpy((void *)c->w, &w, 4);
     memcpy((void *)c->h, &h, 4);
+    if (!(c->prot & 2)) sceKernelMprotect((void *)a, e - a, c->prot);   // code does not stay writable
     return rs_u32((const uint8_t *)c->w) == w && rs_u32((const uint8_t *)c->h) == h;
 }
 // UNREAL ENGINE 4. The render scale is the console variable r.ScreenPercentage. The game's start-up code makes a static
 // object for it: "lea rsi, [name]; lea rdi, [object]; call", or the same inlined with stores into the object. The object
 // is { vtable, variable *, value * }, the value two floats inside the variable (game thread, render thread). So: the name
 // in the read-only data, the code that takes its address, the writable addresses that code names; and once the start-up
-// code has run, the one of them that has this shape. Nothing in the code is changed, only the two floats are held.
+// code has run, the one of them that has this shape and whose variable carries the help text of r.ScreenPercentage: the
+// next variable of the same source file has the same shape. Nothing in the code is changed. Only the game thread's float
+// is held: the engine reads this variable there, when it lays out a view, and passes the result on; the other float
+// belongs to the render thread, which may be in the middle of a frame.
 #define RS_UE_MAX 32
 #define RS_UE_NAMES 8   // a linker that does not merge strings leaves one copy per source file that uses the name
 typedef struct {
@@ -190,10 +219,16 @@ typedef struct {
     uintptr_t at[RS_UE_MAX];      // writable addresses near a use, the nearest first
     uint32_t n, names, uses;
 } RsUe;
-static void rs_ue_name(RsUe *u, const uint8_t *a, const uint8_t *hi)
+static int rs_is16(const uint8_t *p, const char *s, size_t n)   // the n characters of s in UTF-16
+{
+    size_t i = 0;
+    while (i < n && p[2 * i] == (uint8_t)s[i] && p[2 * i + 1] == 0u) i++;
+    return i == n;
+}
+static void rs_ue_name(RsUe *u, const uint8_t *lo, const uint8_t *hi)   // more than 256 bytes
 {
     static const char name[] = "r.ScreenPercentage";   // UTF-16 in the game, with its end
-    const uint8_t *end = hi - 2 * sizeof(name) - 16;
+    const uint8_t *a = lo + 1, *end = hi - 2 * sizeof(name) - 16;   // + 1: a hit is the second byte of the name
     while (a < end) {
         uint32_t m = 0;
         a = rs_step(a, end, 0x00u, 0x2Eu, &m);   // the high byte of 'r' and the '.': rarer than a letter and its 0
@@ -201,9 +236,7 @@ static void rs_ue_name(RsUe *u, const uint8_t *a, const uint8_t *hi)
         for (int k = 0; k < 16; k++) {
             if (!(m >> k & 1u)) continue;
             const uint8_t *p = a + k - 1;
-            size_t i = 0;
-            while (i < sizeof(name) && p[2 * i] == (uint8_t)name[i] && p[2 * i + 1] == 0u) i++;
-            if (i == sizeof(name) && u->names < RS_UE_NAMES) u->name[u->names++] = (uintptr_t)p;
+            if (u->names < RS_UE_NAMES && rs_is16(p, name, sizeof(name))) u->name[u->names++] = (uintptr_t)p;
         }
         a += 16;
     }
@@ -247,6 +280,16 @@ static void rs_ue_uses(RsUe *u, const uint8_t *lo, const uint8_t *hi, uintptr_t 
         }
     }
 }
+// Does the variable [var, val) point to the help text of r.ScreenPercentage? The same words in every version seen.
+static int rs_ue_help(uintptr_t var, uintptr_t val, int (*readable)(uintptr_t va, size_t len))
+{
+    static const char help[] = "To render in lower resolution";
+    for (uintptr_t a = var + 8u, t; a + 8u <= val; a += 8u) {
+        memcpy(&t, (const void *)a, 8);
+        if (!(t & 1u) && readable(t, 2 * sizeof(help)) && rs_is16((const uint8_t *)t, help, sizeof(help) - 1u)) return 1;
+    }
+    return 0;
+}
 // The two floats, when one of the addresses is (a field of) the finished object; 0 = not yet, or none of them is.
 static volatile float *rs_ue_value(const RsUe *u, int (*readable)(uintptr_t va, size_t len))
 {
@@ -256,12 +299,14 @@ static volatile float *rs_ue_value(const RsUe *u, int (*readable)(uintptr_t va, 
             if (!readable(o, 24)) continue;
             memcpy(&var, (const void *)(o + 8u), 8);
             memcpy(&val, (const void *)(o + 16u), 8);
-            if ((var & 7u) || (val & 3u) || val <= var || val - var >= 0x200u || !readable(var, 8) || !readable(val, 8)) continue;
+            if ((var & 7u) || (val & 3u) || val <= var || val - var >= 0x200u || !readable(var, val - var + 8u)) continue;
             const volatile float *v = (const volatile float *)val;
-            if (v[0] >= 25.0f && v[0] <= 200.0f && v[1] >= 25.0f && v[1] <= 200.0f) return (volatile float *)val;
+            if (v[0] < 25.0f || v[0] > 200.0f || v[1] < 25.0f || v[1] > 200.0f) continue;
+            if (rs_ue_help(var, val, readable)) return (volatile float *)val;
         }
     return 0;
 }
+static void rs_ue_hold(volatile float *val, float want) { if (val[0] != want) val[0] = want; }   // the game thread's float
 typedef struct { int mode; uint32_t lo, hi, w, h, nset, pct; uint16_t set[16]; } RsCmd;   // mode 0 off, 1 scan, 2 tag, 3 set, 4 pct
 static const char *rs_num(const char *s, uint32_t *v)
 {
@@ -328,14 +373,16 @@ static void rs_ue_boot(const OrbisKernelModuleInfo *mi)
     uint64_t t0 = sceKernelGetProcessTime();
     const uint8_t *text = (const uint8_t *)mi->segmentInfo[0].address;
     uintptr_t wlo = 0, whi = 0;
+    size_t tlen = 0;
     for (uint32_t s = 0; s < mi->segmentCount && s < 4u; s++) {
         const uint8_t *lo = (const uint8_t *)mi->segmentInfo[s].address;
-        size_t len = mi->segmentInfo[s].size;
-        if (len <= 256u || !vcfg_va_readable((uintptr_t)lo, 16)) continue;
+        size_t len = rs_readable((uintptr_t)lo, mi->segmentInfo[s].size, vcfg_va_readable);
+        if (s == 0) tlen = len;
+        if (len <= 256u) continue;
         if (mi->segmentInfo[s].prot & 2) { wlo = (uintptr_t)lo; whi = wlo + len; }
         else rs_ue_name(&g_rs_ue, lo, lo + len);
     }
-    if (g_rs_ue.names && whi) rs_ue_uses(&g_rs_ue, text, text + mi->segmentInfo[0].size, wlo, whi);
+    if (g_rs_ue.names && whi) rs_ue_uses(&g_rs_ue, text, text + tlen, wlo, whi);
     rs_log("unreal 4: %u names, %u uses, %u addresses near them, %u us\n", g_rs_ue.names, g_rs_ue.uses, g_rs_ue.n,
            (unsigned)(sceKernelGetProcessTime() - t0));
 }
@@ -357,7 +404,7 @@ static void rs_io_tick(uint64_t now)
         lg("RSCALE: r.ScreenPercentage found, the game's own value %.1f\n", (double)own);
     }
     float want = pct ? (float)pct : own;
-    if (val[0] != want || val[1] != want) { val[0] = want; val[1] = want; }
+    rs_ue_hold(val, want);
     if (told != pct + 1u) { told = pct + 1u; lg("RSCALE: r.ScreenPercentage held at %.1f\n", (double)want); }
 }
 // plugin_load, after the hooks
@@ -388,7 +435,8 @@ static void rs_boot(void)
         int prot = mi.segmentInfo[s].prot;
         uint32_t was = g_rs.n;
         uint64_t t1 = sceKernelGetProcessTime();
-        if (len > 64u && vcfg_va_readable((uintptr_t)lo, 16)) done = rs_segment(&g_rs, lo, len, (prot & 4) != 0, (prot & 2) != 0, (int)s);
+        size_t can = rs_readable((uintptr_t)lo, len, vcfg_va_readable);
+        if (can > 64u) done = rs_segment(&g_rs, lo, can, prot, (int)s);
         rs_log("segment %u +0x%llx size 0x%llx prot %d scanned 0x%llx in %u us, %u candidates\n", s,
                (unsigned long long)((uintptr_t)lo - base), (unsigned long long)len, prot, (unsigned long long)done,
                (unsigned)(sceKernelGetProcessTime() - t1), g_rs.n - was);

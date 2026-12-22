@@ -185,13 +185,11 @@ class TestT18ReferenceAndCompiledShaders(unittest.TestCase):
 
 class TestT18Vcfg16NewEngineSharp(unittest.TestCase):
     def test_a20_copy_impl_supports_preset2_sharp(self):
-        # 1. INI parser allows preset 0..2
-        self.assertIn("a21_preset = v < 0 ? 0 : (v > 2 ? 2 : v);", A20_H)
-        # 2. Menu adjust cycles 0 -> 1 -> 2 -> 0
-        self.assertRegex(A20_H, r"a21_preset\s*=\s*\(a21_preset\s*\+\s*\(right\s*\?\s*1\s*:\s*2\)\)\s*%\s*3")
-        # 3. Menu label shows Quality / Fast / Sharp
-        self.assertIn('"Sharp"', A20_H)
-        # 4. a21_emit_post boosts sharpness only when a21_preset == 2
+        # d0b3e79 (slim) fixed the preset at Quality: the INI key is read and ignored, the menu has no Mode row any more
+        # (test_slim holds the three menu rows). Before it: 0..2 from the INI, 0 -> 1 -> 2 in the menu, a "Sharp" label.
+        self.assertIn('sscanf(line,"preset=%d",&v)==1) a21_preset = 0;', A20_H)
+        self.assertNotRegex(A20_H, r"a21_preset\s*=\s*(v|\()")
+        # a21_emit_post still boosts sharpness only when a21_preset == 2
         self.assertRegex(A20_H, r"a21_preset\s*==\s*2")
 
 

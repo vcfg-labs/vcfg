@@ -26,6 +26,7 @@ import pathlib
 import re
 import shutil
 import subprocess
+import sys
 import tempfile
 import unittest
 
@@ -63,7 +64,7 @@ class TestT22aDebugRec(unittest.TestCase):
             "debug rec startup log missing in main.c",
         )
         # Run host bitcode INI parser test (tools/tests/check_classic_config.py)
-        subprocess.run(["python3", str(ROOT / "tools" / "tests" / "check_classic_config.py")], check=True)
+        subprocess.run([sys.executable, str(ROOT / "tools" / "tests" / "check_classic_config.py")], check=True)
 
     def test_2_dbg_mark_gen_dcb_and_osd8_pixel_output(self) -> None:
         """Verify bit-exact baseline at dbg_mark_gen=0 and mid-only 32x32 magenta marker at dbg_mark_gen=1."""
@@ -96,6 +97,8 @@ class TestT22aDebugRec(unittest.TestCase):
         fns = "\n\n".join(
             extract_function(self.main_c, fn)
             for fn in [
+                "mid1080_scale",
+                "mid1080_mask",
                 "osd_build_slot",
                 "calc_rcas_params",
                 "real_aa_on",
@@ -112,11 +115,7 @@ class TestT22aDebugRec(unittest.TestCase):
 #include <stdio.h>
 #include <string.h>
 
-typedef struct {{
-    int overlay, menu_opacity, framegen, preset, sharpness, upscale, game_vectors;
-    int hud_protect, fps_lock, below30, shallow_queue, post_mid;
-    int dbg_mark_gen, dbg_rec_shift;
-}} fg_config_t;
+{re.search(r'typedef struct [{].*?[}] fg_config_t;', self.main_c, re.S)[0]}
 
 static fg_config_t g_cfg, g_menu_edit;
 static int g_menu_open = 0, g_menu_sel = 0;
@@ -145,6 +144,15 @@ static uint8_t *g_work = g_work_backing;
 static uint32_t g_mon_backing[4];
 static volatile uint32_t *g_mon = g_mon_backing;
 static char g_title_id[16] = "CUSA00411";
+/* names the cut functions have got since, at their "not used" values: 5043112 (output rate, multiplier, tier 2.37, the
+   overlay asked for by request), 2bc964e (1080p mid on a Pro), d612c59 (Pro watchdog) */
+static volatile int g_out_hz = 60;
+static uint32_t fg_eff_mult_now(void) {{ return 2; }}
+static int g_is_neo = 0, g_vov_req = 0, g_vov_state = 0, g_cv_c236 = 0, cv_c236_user_off = 0;
+static uint32_t cv_last_seq = 0, cv_last_used_c236 = 0;
+static int g_mid1080 = 0;
+static uint32_t g_mid1080_w, g_mid1080_h, g_mid1080_pitch;
+static uint32_t g_pro_wd_last_seq, g_pro_wd_pend_seq, g_pro_wd_last_slot, g_pro_wd_pend_slot;
 
 #define lg(...) ((void)0)
 static uint64_t sceKernelGetProcessTime(void) {{ return 1000000ull; }}
@@ -348,6 +356,7 @@ int main(void) {{
 #define PLL_LEAD_US 2200u
 typedef struct {{ int64_t count; uint64_t processTime; uint64_t tsc; uint32_t flags; int32_t currentBuffer; uint32_t flipArg[4]; }} VoFlipStatus;
 typedef struct {{ int present_copy, dbg_mark_gen, dbg_rec_shift; }} fg_config_t;
+static volatile int g_out_hz = 60;   /* 5043112 */
 
 static fg_config_t g_cfg;
 static int g_mon_on = 1, g_opt_early = 0, g_pcopy_on = 0, g_s14_tail_extra = 0;
