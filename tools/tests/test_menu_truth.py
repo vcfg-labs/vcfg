@@ -27,9 +27,24 @@ CASES = [
     ("s.hud_protect = 1; s.active_ver = 2;", "HUD", "ACTIVE", HUD_ON),
     ("s.hud_protect = 1; s.canvas_mode = 0; s.active_ver = 2;", "HUD", "ACTIVE", HUD_ON),
     ("s.hud_protect = 0; s.game_vectors = 1; s.cv_gv_state = 1;", "HUD", "OFF", ""),
+    # FG version 2.37 while L3 makes the frames: why
+    ("s.fg_ver = 2; s.active_ver = 2;", "FG_VER", "ACTIVE", "2.37 fast"),
+    ("s.fg_ver = 2; s.c236_st = 2; s.game_vectors = 1; s.cv_gv_state = 3;", "FG_VER", "LIMITED", "game vectors in use -> l3"),
+    ("s.fg_ver = 2; s.c236_st = 1; s.game_vectors = 1; s.cv_gv_state = 2;", "FG_VER", "LIMITED", "game vectors in use -> l3"),
+    ("s.fg_ver = 2; s.neo = 1; s.gov_tier = 2;", "FG_VER", "LIMITED", "not on a PS4 Pro -> l3"),
+    ("s.fg_ver = 2; s.c236_st = 1; s.gov_tier = 2; s.game_vectors = 1; s.cv_gv_state = 1;", "FG_VER", "LIMITED", "gpu budget -> l3"),
+    ("s.fg_ver = 2; s.c236_st = 1; s.game_vectors = 1; s.cv_gv_state = 1;", "FG_VER", "READY", "switching to 2.37"),
+    ("s.fg_ver = 2; s.c236_st = 3;", "FG_VER", "READY", "switching to 2.37"),
+    ("s.fg_ver = 2; s.c236_oom = 1; s.cv_gv_state = 3;", "FG_VER", "LIMITED", "2.37 unavailable -> l3"),
+    ("s.fg_ver = 2; s.c236_st = 1; s.eff_mult = 4; s.out_hz = 120;", "FG_VER", "LIMITED", "x3/x4 -> l3"),
+    ("s.fg_ver = 2; s.c236_st = 0;", "FG_VER", "LIMITED", "layout -> l3"),   # the ring, pc-lite, canvas_720
+    ("s.fg_ver = 1; s.neo = 1;", "FG_VER", "ACTIVE", "l3 neural"),
 ]
 BROKEN = [
     ("HUD protection says it works on the own flow", "if (s->canvas_mode && s->active_ver != 2 && s->cv_gv_state < 3)", "if (0)"),
+    ("2.37 blames the layout for the vectors", 'if (s->cv_gv_state >= 2) return opt_stat(OPT_LIMITED, "game vectors', 'if (0) return opt_stat(OPT_LIMITED, "game vectors'),
+    ("2.37 blames the layout for a Pro", "if (s->neo)", "if (0)"),
+    ("2.37 blames the layout for the budget", "if (s->gov_tier > 0)", "if (0)"),
 ]
 
 

@@ -649,6 +649,10 @@ static void test_ownflow_tier(void)
     arm_ownflow();
     for (int i = 0; i < 5; i++) run_one(33367u, 5500u, 6000u, 0.f);
     ASSERT(cv_pend_order == NULL && cv_pend_c236 == 0u);
+    ASSERT(cv_c236_ask == 1u);   /* a frame the tier could make asks for its memory (review 4, 7) ... */
+    cv_c236_ask = 0u; cv_gov_tier = CV_GOV_LITE;
+    ASSERT(run_one(33367u, 3000u, 6000u, 0.f) > 0u && cv_gov_tier == CV_GOV_LITE && cv_c236_ask == 0u);   /* ... one on a cheaper tier does not */
+    cv_gov_reset(); cv_gov_tier = CV_GOV_FULL;
     log_clear();
     canvas_forget_pool();
     g_cv_c236 = 1;
@@ -1070,11 +1074,12 @@ static void test_vectors_and_switch(void)
     arm_std_mv();
     ASSERT(g_cv_c236 == 2);
     log_clear();
+    cv_c236_ask = 0u;
     for (int i = 0; i < 10; i++) {
         ASSERT(run_one(33367u, 5300u, 8000u, 0.f) > 0u);
         ASSERT(cv_pend_c236 == 0u && cv_pend_order != NULL && cv_pend_order != (const uint8_t *)0);
     }
-    ASSERT(!seen("C236: seq"));
+    ASSERT(!seen("C236: seq") && cv_c236_ask == 0u);   /* game vectors: the tier has no frame, and nothing asks for its memory */
     /* vectors lost mid-session: the tier at once, logged with the frame number */
     V.ok = 0;
     ASSERT(run_one(33367u, 3000u, 6000u, 0.f) > 0u);
@@ -1306,7 +1311,8 @@ def static_checks() -> None:
     assert "g_cv_c236 = want_l3 ? 0 : 1;" in blk, "plugin_load: the tier is armed by the engine pick"
     engine_pick()
     assert "alloc" not in re.sub(r"//[^\n]*", "", blk), "plugin_load takes no tier memory"
-    # the work is taken at the canvas set-up (safe_try_activate, the io thread), never by canvas_build_locked
+    # the work is taken on the io thread when a frame asks for it, never by canvas_build_locked. Until review 4 (7) the
+    # frame-120 set-up took it at once: 5.5 MB also where the tier never gets a frame (x3 / x4, a cheaper governor tier)
     build_fn = live[live.find("static uint32_t canvas_build_locked("):]
     build_fn = build_fn[:build_fn.find("\n}\n")]
     for bad in ("cv_c236_alloc", "alloc_flex_gpu", "cv_c236_setup", "cut_blocks8"):
@@ -1314,13 +1320,14 @@ def static_checks() -> None:
     emit = fn_text(code, "static uint32_t *cv_c236_emit(")
     assert "alloc" not in emit and "lg(" not in emit and "STAGE" not in emit, "no allocation / log on the submit path"
     act = MAIN_C[MAIN_C.find("static void safe_try_activate(uint32_t handle)"):MAIN_C.find("static uint64_t g_pace_next")]
-    assert act.count('canvas_c236_setup("the canvas set-up at frame 120")') == 1
-    assert act.rfind("canvas_c236_setup(") > act.rfind('STAGE("safe mode activated'), "after the activation"
+    assert "canvas_c236_setup(" not in act and "safe mode activated" in act
     setup = fn_text(MAIN_C, "static void canvas_c236_setup(const char *when)")
     assert "(void)cut_blocks8();" in setup and "cv_c236_alloc(when);" in setup, "cut_blocks8 read at the set-up"
     io = MAIN_C[MAIN_C.find("static void *io_thread(void *arg)"):]
     io = io[:io.find("\n}\n")]
-    assert 'canvas_c236_setup("the canvas pool came back (io thread)")' in io and "== 3" in io
+    assert io.count("canvas_c236_setup(") == 1 and "== 3" in io
+    assert re.search(r"__atomic_exchange_n\(&cv_c236_ask, 0u, __ATOMIC_ACQ_REL\)\)\n\s*canvas_c236_setup\(", io), "only when a frame asks"
+    assert MAIN_C.count("canvas_c236_setup(") == 2 and live.count("&cv_c236_ask, 1u") == 1
     # console 2026-11-20 20:17 (run auto-20261120-201735): the set-up at frame 120 ran 2 ms BEFORE gpu_init copied the
     # mode-8 shaders (gpu_init is called from the submit path at the same frame), so a shader check in the set-up turned
     # the tier off for the whole session. The shaders are checked per frame, the set-up only takes the memory.

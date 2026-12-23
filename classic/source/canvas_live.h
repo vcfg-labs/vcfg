@@ -3878,6 +3878,8 @@ static uint32_t canvas_build_locked(uint32_t **out, uint64_t B, const uint64_t *
 #if CV_C2
         c2 = (uint32_t)c2mode;
 #endif
+        if (n_mids_out == 1u && !cv_plan_multi && !vec && !c2 && cv_gov_tier == CV_GOV_FULL)
+            __atomic_store_n(&cv_c236_ask, 1u, __ATOMIC_RELEASE);   /* main.c io thread: the tier's work is taken now, if it has none */
         int ok = (n_mids_out == 1u) && !cv_plan_multi && cv_c236_frame_ok();
         c236_ladder = ok && cv_gov_tier == CV_GOV_FULL;
         c236 = !vec && !c2 && c236_ladder;

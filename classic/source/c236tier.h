@@ -12,9 +12,10 @@
    WaitFlipDone(mid) | phase8 warp8 [rcas8, the mid only, as post_mid_only()] writing the canvas scanout (mid), then the
    canvas's own retain_b (B -> history) and, with a game depth target, depth_near (the plausibility check of the depth
    goes on). Same shader code as the classic path (g_sh8_off, loaded in every mode by gpu_init), same dispatch sizes.
-     work: its own 0x198000 bytes (W8_END 0x18C000, then W16 and the tr8 / warp8t code), taken at the canvas set-up (cv_c236_alloc: main.c
-           safe_try_activate after the activation, the frame-120 thread; again from the io thread after the canvas pool
-           came back from a hibernation), never on the submit path: the netpool block (main.c canvas_np_c236, right
+     work: its own 0x198000 bytes (W8_END 0x18C000, then W16 and the tr8 / warp8t code), taken by the io thread (cv_c236_alloc)
+           after the first frame that could have run on the tier (cv_c236_ask; again after the canvas pool came back from
+           a hibernation): no memory for a tier that never gets a frame (game vectors, x3 / x4, a cheaper governor tier).
+           Never on the submit path: the netpool block (main.c canvas_np_c236, right
            after the five canvas groups) when the pool layout has one, else FlexibleMemory (alloc_flex_gpu). Given back
            in canvas_forget_pool / canvas_close (cv_c236_release). Never the global work pointer, which is the net's
            pool scratch in canvas mode.
@@ -189,9 +190,10 @@ _Static_assert(CV_C236_L3_SLOT == 256u * 135u * 8u && !(CV_C236_L3 & 0xFFu), "L3
 _Static_assert(W8_V3 < W8_V2 && W8_V2 < W8_FA && W8_FA < W8_FB && W8_FB < W8_MISC && W8_MISC < W8_S2, "2.36 field history is one range");
 _Static_assert(CV_C236_N < CV_COUNT, "2.36 stamps fit the canvas stamp page (the wait stamp is CV_COUNT + 1)");
 
-static int g_cv_c236;          /* 0 off, 1 on, memory at the canvas set-up, 2 on with its work, 3 on, the work given back
+static int g_cv_c236;          /* 0 off, 1 on, memory when a frame asks, 2 on with its work, 3 on, the work given back
                                   with the canvas pool (the io thread takes it again) */
 static volatile int cv_c236_user_off; /* 1: FG version L3 selected live in main.c -> bypass 2.36 tier */
+static volatile uint32_t cv_c236_ask; /* 1: a frame would have run on the tier if it had its work */
 static volatile int g_cv_c236_oom;    /* 1: 2.36 tier FlexibleMemory alloc failed (menu status) */
 static uint8_t *cv_c236_work;  /* the tier's own 2.36 work memory */
 static uint32_t cv_c236_flex;  /* 1: cv_c236_work is FlexibleMemory of its own (given back), 0: the netpool block */
@@ -451,7 +453,7 @@ static void __attribute__((unused)) cv_c236_tr_io(void)
     }
 }
 
-/* the canvas set-up (not the submit path): the 2.36 work memory, or the tier off for the session with one line.
+/* the io thread (not the submit path): the 2.36 work memory, or the tier off for the session with one line.
    Only for a layout that can run it: nothing is taken for the ring, pc-lite or canvas_720. */
 #if CV_CAMCAP
 /* CAMVEC's shaders into its own block: at the tier's set-up when the camera path already runs (camcap, dev camprod_load),
@@ -490,8 +492,8 @@ static int cv_c236_alloc(const char *when)
            "the own-flow tiers\n", when, canvas_mode_name(), g_cv_720 ? " 720p" : g_cv_lite == 2 ? " ring" : "");
         return 0;
     }
-    /* no shader check here: at frame 120 gpu_init copies the 2.36 shaders AFTER this set-up (submit path, same frame;
-       console 2026-11-20 20:17): cv_c236_frame_ok checks them on every frame */
+    /* no shader check here: gpu_init may copy the 2.36 shaders after this set-up (console 2026-11-20 20:17):
+       cv_c236_frame_ok checks them on every frame */
     uint8_t *w = NULL;
     uint32_t flex = 0u;
     size_t fa = 0;

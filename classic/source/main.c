@@ -2732,8 +2732,8 @@ static void forcefg_fg60_seen(int base, uint32_t sm_rfps, uint32_t raw_rfps, dou
 #include "busy_memo.h"   // GOVBUSY3: the canvas cannot generate -> classic 2.36 from the next start (IO thread)
 static lp_t g_lp;
 #include "netpool.h"   // the canvas out of the external physhm pool, off unless /data/bb_probe/netpool lists the title
-// C236T2: the 2.36 tier's set-up, off the submit path (review c236tier.h:83): the frame-120 canvas set-up and, after a
-// hibernation gave the work back with the canvas pool, the io thread. cut_blocks8 opens its threshold file once: read
+// C236T2: the 2.36 tier's set-up, off the submit path (review c236tier.h:83): the io thread, when a frame could have run on
+// the tier (cv_c236_ask), also after a hibernation gave the work back with the canvas pool. cut_blocks8 opens its threshold file once: read
 // here, so the first fg8_c236_flags on the submit thread finds it cached.
 static void canvas_c236_setup(const char *when)
 {
@@ -7632,10 +7632,6 @@ static void safe_try_activate(uint32_t handle)
 #ifdef VCFG_NETPOOL
     if (g_np.on && g_canvas_mode) canvas_np_report(one, nm);
 #endif
-#if defined(CV_C236) && CV_C236
-    if (g_canvas_mode && !__atomic_load_n(&cv_c236_user_off, __ATOMIC_ACQUIRE))
-        canvas_c236_setup("the canvas set-up at frame 120");
-#endif
 }
 
 
@@ -9093,6 +9089,9 @@ static void opt_state_now(const fg_config_t *c, OptState *s)
                   : ((__atomic_load_n(&g_cv_c236, __ATOMIC_ACQUIRE) == 2 &&
                       !__atomic_load_n(&cv_c236_user_off, __ATOMIC_ACQUIRE)) ? 2 : 1);
     s->c236_oom = __atomic_load_n(&g_cv_c236_oom, __ATOMIC_ACQUIRE);
+    s->c236_st = __atomic_load_n(&g_cv_c236, __ATOMIC_ACQUIRE);
+    s->gov_tier = g_canvas_mode ? (int)cv_gov_tier : 0;
+    s->neo = g_is_neo > 0;
     s->hz_pending = __atomic_load_n(&g_hz_apply_req, __ATOMIC_ACQUIRE) || (g_menu_open && s->target_hz != ((g_cfg.target_hz == 100 || g_cfg.target_hz == 120) ? g_cfg.target_hz : 60));
     s->hz_err = __atomic_load_n(&g_hz_last_err, __ATOMIC_ACQUIRE);
     {
@@ -9699,8 +9698,8 @@ static void *io_thread(void *arg)
 #endif
             gv_io_tick();
         }
-        // C236T2: the canvas pool came back after a hibernation: the 2.36 tier's work again (the netpool block, or
-        // FlexibleMemory), here and not on the submit path
+        // C236T2: a frame could run on the 2.36 tier and the tier has no work (the first one, or the canvas pool came back
+        // after a hibernation): taken from the netpool block or FlexibleMemory, here and not on the submit path
         if (g_canvas_mode) cv_gov_pin_io();   // test switch /data/bb_probe/govpin (the governor held on tier 0)
         cv_gov_lock_fps = player_lock() < FPS_LOCK_MAX ? (uint32_t)player_lock() : 0u;   // GOVGOAL: the rate the pairs are paced to
         pacefix_io();                         // test switch /data/bb_probe/pacefix (post-submit vblank pacing)
@@ -9734,8 +9733,9 @@ static void *io_thread(void *arg)
         if (g_canvas_mode && g_inject_on == 8 &&
             !__atomic_load_n(&cv_c236_user_off, __ATOMIC_ACQUIRE) &&
             (__atomic_load_n(&g_cv_c236, __ATOMIC_ACQUIRE) == 3 || __atomic_load_n(&g_cv_c236, __ATOMIC_ACQUIRE) == 1) &&
-            g_safe_active && g_mbuf_state == 1 && g_work && !__atomic_load_n(&g_mem_hibernating, __ATOMIC_ACQUIRE))
-            canvas_c236_setup("the canvas pool came back (io thread)");
+            g_safe_active && g_mbuf_state == 1 && g_work && !__atomic_load_n(&g_mem_hibernating, __ATOMIC_ACQUIRE) &&
+            __atomic_exchange_n(&cv_c236_ask, 0u, __ATOMIC_ACQ_REL))
+            canvas_c236_setup("a frame asks for it (io thread)");
         {
             static int s_c236_idle_l3 = 0;
             static int s_c236_draining_l3 = 0;
@@ -16730,7 +16730,7 @@ s32 attr_public __attribute__((force_align_arg_pointer)) plugin_load(s32 argc, c
         if (m == 8 && !g_bench_enabled && g_is_neo <= 0) {
             // C236T2 (c236tier.h): default is L3 neural canvas unless fg_ver=2 or override file CV_C236_FILE
             // enables the 2.36 tier (x2 only; x3/x4 always use L3 neural canvas). Read once here (raw kernel IO, as
-            // canvas_10bit). Memory is taken at the canvas set-up (cv_c236_alloc) or lazily on io_thread, never here.
+            // canvas_10bit). Memory is taken on the io thread when a frame asks for it (cv_c236_ask), never here.
             static char ct[256];
             ct[0] = 0;
             int cfd = sceKernelOpen(CV_C236_FILE, 0, 0);

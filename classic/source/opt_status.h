@@ -162,6 +162,9 @@ typedef struct {
         hz_confirm_s,    // seconds left in 15s HDMI confirmation window (0 = confirmed / 60 Hz)
         cv_gv_state,     // Canvas GV state: 0 none/not found, 1 searching, 2 verifying, 3 locked, 4 camera vectors
         c236_oom,        // 1: 2.36 tier FlexibleMemory alloc failed (menu shows 2.37 unavailable -> l3)
+        c236_st,         // g_cv_c236: 1 / 3 the 2.37 tier may run and has no memory yet
+        gov_tier,        // cv_gov_tier: 0 the canvas runs its full tier, more = a cheaper one
+        neo,             // a PS4 Pro
         slotplan,        // the slot planner's flag file: 0 absent, else the largest multiplier it allows
         render_mode,     // "Render scale" as set: 0 off, 1..4
         rm, rm_boot,     // OPT_RM_*; the mode this start was made with
@@ -355,7 +358,12 @@ static inline OptStat opt_fg_ver(const OptState *s)
     if (s->fg_ver == 1) return av == 1 ? opt_stat(OPT_ACTIVE, "l3 neural") : opt_stat(OPT_LIMITED, "governor -> 2.37");
     if (av == 2) return opt_stat(OPT_ACTIVE, "2.37 fast");
     if (s->eff_mult >= 3) return opt_stat(OPT_LIMITED, "x3/x4 -> l3");
+    // 2.37 was chosen and the frame came from L3: the first condition of the tier (canvas_live.h c236_ladder) that does not hold
+    if (s->neo) return opt_stat(OPT_LIMITED, "not on a PS4 Pro -> l3");
     if (s->c236_oom) return opt_stat(OPT_LIMITED, "2.37 unavailable -> l3");
+    if (s->cv_gv_state >= 2) return opt_stat(OPT_LIMITED, "game vectors in use -> l3");
+    if (s->gov_tier > 0) return opt_stat(OPT_LIMITED, "gpu budget -> l3");
+    if (s->c236_st == 1 || s->c236_st == 3) return opt_stat(OPT_READY, "switching to 2.37");
     return opt_stat(OPT_LIMITED, "layout -> l3");
 }
 // HDMI refresh rate (60, 100 or 120 Hz): deferred to game active; unconfirmed 100/120 Hz holds a 15s revert timer.
