@@ -135,7 +135,7 @@ static struct { int framegen, fps_lock, fg_mult, target_hz, pace_order, dbg_rec_
 static uint64_t g_freq = 1000000000ull;
 static volatile int g_out_hz = 60;
 static struct { int on, lock, route; } g_ff;   /* Force FG: the lock is set for it, the player's own values are kept here */
-static int g_fg_off, g_canvas_mode = 1, g_nmid = 1, g_ov_only, g_auto_route = 1, g_mbase = 4, g_ngame = 3, g_nbuf = 16;
+static int g_fg_off, g_canvas_mode = 1, g_nmid = 1, g_ov_only, g_boot_fg_off, g_auto_route = 1, g_mbase = 4, g_ngame = 3, g_nbuf = 16;
 static volatile uint32_t g_eff_mult = 2u, g_last_sub_mult = 1u;
 static volatile int g_hfr_60_regime;
 static volatile uint32_t g_hfr_60_probe;
@@ -292,6 +292,7 @@ static void fgs_note(int w) { (void)w; }
 static int cv_osd_pipeline_ok(void) { return 0; }
 typedef struct { uint64_t va; uint32_t w, h, pitch; } OsdPic;
 static OsdPic osd_picture(int32_t handle, uint32_t idx) { (void)handle; (void)idx; OsdPic p = { 0 }; return p; }
+static void osd_real_set(int32_t handle, uint32_t idx) { (void)handle; (void)idx; }
 static uint32_t build_dcb_canvas_osd(uint32_t **m, uint64_t b, uint32_t w, uint32_t h, uint32_t p, uint32_t t, uint32_t s, uint32_t sl, uint32_t sq, const uint32_t *tail)
 { (void)m; (void)b; (void)w; (void)h; (void)p; (void)t; (void)s; (void)sl; (void)sq; (void)tail; return 0u; }
 static uint32_t cv_osd_splice_canvas_dcb(uint32_t *m, uint32_t n, uint64_t b, uint64_t mid, uint32_t p, uint32_t t, uint32_t s, uint32_t f)

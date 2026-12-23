@@ -68,7 +68,7 @@ static void flip(uint32_t index)
 {only}
 {gate}
 {step}
-        if (g_gpu_state == 1) {{
+        if (g_gpu_state == 1 && !g_blind) {{
             uint32_t slot = g_flips & 3u, n = 0u;
 {dcb8}
             int cv_built = 0, can_fg8 = g_mbuf_state == 1 && g_work != NULL, want_fg = 1;
@@ -90,7 +90,7 @@ static void flip(uint32_t index)
 
 
 FRAME120 = "\n".join(fn(M, s) for s in (
-    "static int read_mode_raw(void)", "static void io_start(void)", "static void mon_start(void)", "static void menu_start(void)",
+    "static int read_mode_raw(void)", "static int32_t hfr_desired_flip_rate(void)\n{", "static void io_start(void)", "static void mon_start(void)", "static void menu_start(void)",
     "static void ladder_enter_scan_only(void)", "static void ladder_safe_refuse_scan_only(void)",
     "static void vout_fg_ctx_init(uint32_t handle, int from_vout)"))
 PAD_START = fn(M, "static void pad_poll_start(void)\n{")
@@ -121,7 +121,6 @@ static volatile uint32_t *g_mon, *g_done;
 static volatile int g_prof_fg_none;
 static int g_cc_iolazy, g_lg_async, g_mon_on, g_late60_flag, g_late60_in_own, g_ab_x_flag;
 static int32_t g_bench_pack_off;
-static uint32_t g_vo_submit_flips;
 static void *alloc_work_early(size_t sz, int type) { static uint8_t m[WORK_SZ]; (void)type; g_work_taken += (int)sz; g_pre_work_phys = 0x10000; return m; }
 static int cusa10249_audio_fix(void) { return 0; }
 static void pyr_cache_invalidate(void) {}
@@ -159,6 +158,8 @@ static int g_adapt_early_crashes, g_known_game = 1, g_dbg_hooks, g_safe, g_safe_
 static int g_ss_miss_new, g_ngame = 2, g_game_idx_hi = 2, g_auto_np_waiting, g_auto_canvas = 1, g_ov_only, g_nbuf = 2, g_vout_fg_inited;
 static int g_opt_phase, g_opt_early, g_opt_marker, g_tile_override, g_tile_sweep, g_is_neo, g_scan_only;
 static volatile int g_late60_active, g_mem_hibernating;
+static int32_t g_game_flip_rate = 1;
+static int g_blind;                       /* the game's lists end without a flip packet the plugin knows */
 static uint32_t g_pitch = 1920u;
 static struct { uint32_t format, tilingMode; } g_attr = { 0x80002200u, 0u };
 static uint64_t g_buf[16];
@@ -211,7 +212,6 @@ static void ladder_finish_frame120(uint32_t h) { (void)h; }
 #define UPS_SMALL_W 1280u
 #define UPS_SMALL_H 720u
 static struct { int shared; int32_t handle; uint32_t fn, small; void *fsrc[4], *flow[4], **show; struct { uint32_t width, height, pitchInPixel; } fgame; } g_ups;
-typedef struct { uint64_t va; uint32_t w, h, pitch; } OsdPic;
 """
 
 MAIN = r"""
@@ -246,7 +246,8 @@ typedef struct {
     int fmt; uint32_t w, h;
     int shared, small;
     size_t flex, dm;
-    int menu, restart;      /* expected: the menu is on the picture; "Frame generation: On" asks for a restart */
+    int menu, restart;      /* expected: the menu is on the picture; "Frame generation: On" asks for a restart, 2 = for one more try */
+    const char *none;       /* why there is no menu */
 } Start;
 #define HD 1, 1920u, 1080u, 0, 0, 0x4000000u, 0x4000000u
 static const Start k_start[] = {
@@ -260,7 +261,7 @@ static const Start k_start[] = {
     { "FG off, 120 Hz, counter",         0,120, 1, 0, 0, 1, 0, 0, 0, NULL,             HD,                                         1, 1 },
     { "FG off, a native 60 game",        0, 60, 0, 0, 0, 0, 0, 0, 1, NULL,             HD,                                         1, 1 },
     { "FG off by two crashes",           1, 60, 0, 0, 0, 0, 0, 2, 0, NULL,             HD,                                         1, 1 },
-    { "two starts that did not arrive",  1, 60, 0, 0, 0, 1, 1, 0, 0, NULL,             HD,                                         1, 0 },
+    { "two starts that did not arrive",  1, 60, 0, 0, 0, 1, 1, 0, 0, NULL,             HD,                                         1, 2 },
     { "canvas, no memory",               1, 60, 0, 0, 1, 1, 0, 0, 0, "CANVAS LOWMEM",  HD,                                         1, 0 },
     { "canvas, no memory, 120 Hz",       1,120, 0, 0, 1, 1, 0, 0, 0, "CANVAS LOWMEM",  HD,                                         1, 0 },
     { "canvas, a native 60 game",        1, 60, 0, 0, 1, 1, 0, 0, 1, "60FPS NATIVE",   HD,                                         1, 0 },
@@ -270,9 +271,10 @@ static const Start k_start[] = {
     { "FG off, the display enlarges",    0, 60, 0, 0, 0, 1, 0, 0, 0, NULL,             1, 1920u, 1080u, 1, 0, 0x4000000u, 0x4000000u, 1, 1 },
     { "refused, the display enlarges",   1, 60, 0, 0, 1, 1, 0, 0, 0, "CANVAS LOWMEM",  1, 1920u, 1080u, 1, 1, 0x4000000u, 0x4000000u, 1, 0 },
     { "FG off, FlexibleMemory full",     0, 60, 0, 0, 0, 0, 0, 0, 0, NULL,             1, 1920u, 1080u, 0, 0, 0x100000u, 0x4000000u,  1, 1 },
-    { "FG off, no memory at all",        0, 60, 0, 0, 0, 0, 0, 0, 0, NULL,             1, 1920u, 1080u, 0, 0, 0x100000u, 0x80000u,    0, 1 },
-    { "an unknown picture format",       1, 60, 0, 0, 1, 1, 0, 0, 0, "CANVAS FORMAT",  0, 1920u, 1080u, 0, 0, 0x4000000u, 0x4000000u, 0, 0 },
-    { "a postage stamp",                 1, 60, 0, 0, 1, 1, 0, 0, 0, "CANVAS RES",     1, 320u, 180u, 0, 0, 0x4000000u, 0x4000000u,   0, 0 },
+    { "FG off, no memory at all",        0, 60, 0, 0, 0, 0, 0, 0, 0, NULL,             1, 1920u, 1080u, 0, 0, 0x100000u, 0x80000u,    0, 1, "no free memory" },
+    { "an unknown picture format",       1, 60, 0, 0, 1, 1, 0, 0, 0, "CANVAS FORMAT",  0, 1920u, 1080u, 0, 0, 0x4000000u, 0x4000000u, 0, 0, "picture format" },
+    { "a postage stamp",                 1, 60, 0, 0, 1, 1, 0, 0, 0, "CANVAS RES",     1, 320u, 180u, 0, 0, 0x4000000u, 0x4000000u,   0, 0, "picture size" },
+    { "FG off, no flip packet found",    0, 60, 0, 0, 0, 0, 0, 0, 0, NULL,             HD,                                         0, 1, "its frames cannot be drawn on" },
 };
 #define CK(c) do { if (!(c)) { printf("FAIL %s, line %d: %s\n", s->name, __LINE__, #c); bad = 1; } } while (0)
 
@@ -282,6 +284,7 @@ static int run(const Start *s)
     uint8_t *shown[2] = { (uint8_t *)(uintptr_t)0x300000000ull, (uint8_t *)(uintptr_t)0x301000000ull };
     cfg_defaults(&g_file); cfg_defaults(&g_cfg);
     g_file.framegen = s->fg; g_file.target_hz = s->hz; g_file.overlay = s->overlay; g_file.overlay_only = s->only; g_file.fps_lock = 60;
+    g_blind = s->none && *s->none == 'i';
     g_adapt_early_crashes = s->ec; g_detected_60fps = s->det60; g_refuse = s->refuse; g_out_hz = 60;
     /* load_early_adapt_cfg and plugin_load */
     const int on = s->fg && s->ec < 2;
@@ -314,10 +317,17 @@ static int run(const Start *s)
     frames(9, PAD_L3 | PAD_R3); frames(4, 0);
     if (!fg && !s->overlay) CK(g_flex_calls == 0 && g_dm_calls == 0);
     /* 3. held for 3 s: the menu is on the picture the screen shows */
-    frames(130, PAD_L3 | PAD_R3);
+    frames(170, PAD_L3 | PAD_R3);
     CK(g_menu_open == s->menu);
     CK((strstr(g_log_buf, "menu opened") != NULL) == s->menu);
-    CK((strstr(g_log_buf, "menu: cannot be drawn") != NULL) == !s->menu);
+    if (!s->menu) {                                         /* said by the system, once, with the reason */
+        frames(5, 0); frames(170, PAD_L3 | PAD_R3);
+        CK(!g_menu_open && !strstr(g_log_buf, "menu opened"));
+        char *l = strstr(g_log_buf, "menu: cannot be drawn (");
+        CK(l && !strncmp(l + 23, s->none, strlen(s->none)) && !strstr(l + 1, "menu: cannot"));
+        CK(!strcmp(g_notice, s->none));
+    }
+    CK(g_notices == !s->menu);
     CK((pad(PAD_L3 | PAD_R3) == 0) == s->menu);             /* the game gets its pad while there is no menu */
     if (s->menu) {
         flip(1);
@@ -335,12 +345,33 @@ static int run(const Start *s)
     /* 4. what the row says when it is switched on */
     OptState o;
     memset(&o, 0, sizeof(o));
-    o.framegen = 1; o.started = 1; o.fg_next = fg_next_start();
+    o.framegen = 1; o.fps_lock = 60;
+    for (int k = 0; k < 4; k++) {                           /* the overlay draws 38 characters */
+        char d[64];
+        o.fg_next = k < 3 ? k : 0; o.fg_retry = k == 3; o.detected_60fps = k == 1; o.target_hz = 60;
+        CK(k == 0 || (opt_row_detail(d, sizeof(d), OPT_ROW_FG, opt_fg(&o)) && strlen(d) <= 38u));
+    }
+    memset(&o, 0, sizeof(o));
+    o.framegen = 1; o.started = 1; o.fg_next = fg_next_start(); o.fg_retry = g_safe_never && !g_boot_fg_off;   /* opt_state_now */
     opt_norm_reason(o.fg_why, sizeof(o.fg_why), g_inert_reason);
-    CK(opt_wants_restart(opt_fg(&o)) == s->restart);
-    CK(opt_wants_restart(opt_row_stat(&o, OPT_ROW_MULT)) == s->restart);
-    if (s->restart) CK(!strcmp(opt_fg(&o).why, "restart the game to use it"));
-    CK(g_prof_fg_none == s->restart && g_cc_iolazy == s->restart);
+    if (s->restart == 1 && s->det60) {                      /* the next start would not generate at 60 Hz either: that comes first */
+        o.detected_60fps = 1; o.target_hz = 60; o.fps_lock = 60;
+        CK(!strcmp(opt_fg(&o).why, "60 fps game, set 120 Hz first") && !opt_wants_restart(opt_fg(&o)));
+        o.target_hz = 120;
+    }
+    CK(opt_wants_restart(opt_fg(&o)) == (s->restart != 0));
+    CK(opt_wants_restart(opt_row_stat(&o, OPT_ROW_MULT)) == (s->restart == 1));
+    if (s->restart) CK(!strcmp(opt_fg(&o).why, s->restart == 1 ? "restart the game to use it" : "failed twice, restart to try again"));
+    CK(g_prof_fg_none == (s->restart == 1) && g_cc_iolazy == (s->restart == 1));
+    if (s->restart == 1) {                                  /* switched on and saved, 120 Hz too: until that restart the game keeps its own pace */
+        const int was = read_mode_raw();
+        CK(was == (g_ov_only ? 8 : 0));
+        g_file.framegen = 1; g_file.target_hz = 120;
+        cfg_reload_from_disk(0); g_out_hz = 120; frames(4, 0);
+        CK((g_cfg.framegen && !g_fg_off) || s->ec);
+        CK(read_mode_raw() == was && hfr_desired_flip_rate() == g_game_flip_rate && g_mbuf_state == 0);
+        g_out_hz = 60;
+    }
     /* 5. closed again: the game's own lists */
     if (s->menu && !fg && !s->overlay) {
         frames(4, 0); frames(2, PAD_CIRCLE); frames(80, 0);
@@ -414,8 +445,13 @@ def main() -> int:
         at = io.index(call)
         head = io[io.index("for (;;) {"):at]
         assert head.count("{") - head.count("}") == 1, call      # in the loop itself, under no condition
-    # the menu itself asks opt_status.h with the same fact, and menu_restart.h goes by the word in the text
-    assert "s->fg_next = fg_next_start();" in fn(M, "static void opt_state_now(const fg_config_t *c, OptState *s)\n{")
+    # the menu itself asks opt_status.h with the same facts, and menu_restart.h goes by the word in the text
+    now = fn(M, "static void opt_state_now(const fg_config_t *c, OptState *s)\n{")
+    assert "s->fg_next = fg_next_start() ? adapt_fg_forced_off() ? 2 : 1 : 0;" in now and "s->fg_retry = g_safe_never && !g_boot_fg_off;" in now
+    # the crash guard's framegen = 0 and mode = 0 are not saved as the player's: mode 0 would switch everything off for good
+    assert 'fprintf(f, "mode = %d\\n", adapt_fg_forced_off() ? 8 : c.mode);' in fn(M, "static void cfg_save_game_ini(void)\n{")
+    # both flip hooks tell the splice what the real frame is before they call it
+    assert len(re.findall(r"osd_real_set\([^;]*;\n *n = \(nm_out == 1u\) \? cv_osd_splice_canvas_dcb\(", M)) == 2
     # the other flip hook has the same lines
     v = fn(M, "int32_t sceVideoOutSubmitFlip_hook(")
     for s in ("const int osd_only = g_inject_on == 0 && osd_alone() && cv_osd_want();", "if ((g_inject_on || osd_only) && ",

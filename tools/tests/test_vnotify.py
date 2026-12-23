@@ -100,6 +100,14 @@ int main(void)
         n = vn_copy_utf8(o, 8, big);
         ASSERT(n == 6 && valid_utf8(o));
     }
+    {   /* MENU: started with frame generation off: where to switch it on; the menu that cannot be drawn */
+        char m[VN_LEN];
+        vn_format(m, sizeof(m), VN_INERT_OTHER, 0, 0, "HOLD L3 + R3");
+        ASSERT(strcmp(m, "VCFG: FG is off - hold L3 + R3 for the menu") == 0);
+        vn_format(m, sizeof(m), VN_NO_MENU, 0, 0, "its frames cannot be drawn on");
+        ASSERT(strcmp(m, "VCFG: no menu in this game (its frames cannot be drawn on) - use the launcher") == 0 && vn_utf8_chars(m) <= 80);
+        ASSERT(vn_once(VN_NO_MENU));
+    }
     ASSERT(vn_inert_kind("") == -1);
     ASSERT(vn_inert_kind("INERT: SAFE CANVAS LOWMEM") == VN_INERT_LOWMEM);
     ASSERT(vn_inert_kind("INERT: SAFE CANVAS FORMAT") == VN_INERT_FORMAT);

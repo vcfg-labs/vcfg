@@ -111,7 +111,7 @@ def build_runtime_harness() -> str:
     fn_cfg_slim = extract_func(MAIN_C, "static void cfg_slim(fg_config_t *c)")
     fn_pad_swallow = extract_func(MAIN_C, "static void pad_swallow(")
     fn_menu_adj = extract_func(MAIN_C, "static void menu_adjust_row(")
-    fn_pad_real = extract_func(MAIN_C, "static void pad_menu_real(")
+    fn_pad_real = extract_func(MAIN_C, "static void menu_none(void)") + "\n" + extract_func(MAIN_C, "static void pad_menu_real(")
 
     return r"""
 #include <stdio.h>
@@ -236,6 +236,13 @@ static int g_gpu_state = 1;
 static int g_mbuf_state = 1, g_boot_fg_off = 0;   /* frames are generated: osd_alone() is 0 (the other starts: test_menu_always.py) */
 static volatile int g_fg_decided = 1;
 static volatile uint64_t g_menu_ask = 0;
+static volatile int g_menu_seen = 0;
+static uint32_t g_vo_submit_flips = 0;
+enum { VN_NO_MENU = 30 };
+static int g_notices; static const char *g_notice = "";
+static void vn_event_s(uint32_t k, const char *s) { if (k == VN_NO_MENU) { g_notices++; g_notice = s; } }
+typedef struct { uint64_t va; uint32_t w, h, pitch; } OsdPic;
+static OsdPic g_osd_real;   /* SHARED: the real frame on the screen (2h) */
 static int g_sh8_ok = 1;
 static uint32_t g_sh8_off[17];
 static volatile int g_fmt_supported = 1;
@@ -613,6 +620,30 @@ int main(void)
     n_osd = cv_osd_splice_canvas_dcb(mine, n0, B_VA, MID_VA, 1920u, 10u, slot, seq);
     CHECK(n_osd == n0 + 33u && (tb_m720[139] >> 24) == 1u);
     g_cv_720 = 0; g_cv_lite = 0;
+
+    /* 2h: SHARED: B is not on the screen, so the real frame's overlay goes on the game's own 1280x720 buffer, last, with a table no
+     *     other pass has; the generated one as ever */
+    {
+        const OsdPic real = { 0x300000000ull, 1280u, 720u, 1280u };
+        const uint64_t mids[3] = { MID_VA, MID_VA + 0x1000000ull, MID_VA + 0x2000000ull };
+        for (int c720 = 0; c720 < 2; c720++) for (uint32_t nm = 1u; nm <= 3u; nm++) {
+            uint32_t off = !c720 && nm == 1u ? 0x7640u : 0x7400u;
+            uint32_t *tb_real = (uint32_t *)(g_cv_ctl_mem + slot * CV_SLOT_BYTES + off);
+            g_osd_real = real; g_cv_720 = c720;
+            n0 = build_fake_canvas_dcb(mine, slot, seq, tail64);
+            memcpy(ref_dcb, mine, n0 * 4u);
+            n_osd = cv_osd_splice_canvas_dcb_multi(mine, n0, B_VA, mids, nm, 1920u, 10u, slot, seq);
+            CHECK(n_osd == n0 + (nm + 1u) * 33u);
+            CHECK(memcmp(mine + (n_osd - CV_OSD_EPI_DW), ref_dcb + (n0 - CV_OSD_EPI_DW), CV_OSD_EPI_DW * 4u) == 0);
+            CHECK(tb_real[8] == (uint32_t)(real.va >> 8) && (tb_real[139] >> 24) == 2u && (tb_real[10] & 0x3FFFu) == 1279u);
+            CHECK((tb_real[138] >> 12 & 15u) == 2u && (tb_real[138] & 0xFFFu) == 42u);     /* 64 px and 512 px wide on 1080p: two thirds */
+            const uint32_t *last = mine + (n_osd - CV_OSD_EPI_DW - 33u) + 7u;                 /* the last pass reads that table */
+            CHECK(last[0] == PKT3(0x76, 3, 1) && last[2] == (uint32_t)(uintptr_t)tb_real);
+            uint32_t *tb_1 = (uint32_t *)(g_cv_ctl_mem + slot * CV_SLOT_BYTES + (!c720 && nm == 1u ? 0x7400u : 0x7640u));
+            CHECK(tb_1[16] == (uint32_t)(MID_VA >> 8) && (tb_1[139] >> 24) == 1u);
+        }
+        memset(&g_osd_real, 0, sizeof(g_osd_real)); g_cv_720 = 0;
+    }
     printf("2 canvas_splice: OK\n");
 
     /* ---- TEST 3: Native frames in a canvas session (build_dcb_canvas_osd) ---- */

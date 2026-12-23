@@ -70,6 +70,8 @@ static int cv_menu_can_open(int *w) { (void)w; return 1; }
 static int osd_alone(void) { return 0; }   /* MENU: frames are generated (the other starts: test_menu_always.py) */
 static volatile int g_fg_decided = 1;
 static volatile uint64_t g_menu_ask;
+static volatile int g_menu_seen;
+static void menu_none(void) {}
 static volatile int g_vov_state = 1, g_vov_req;
 static int g_us;   /* "Upscaler": hidden, as long as no picture is enlarged */
 static void opt_state_now(const fg_config_t *c, OptState *s) { memset(s, 0, sizeof(*s)); (void)c; s->rm = OPT_RM_OPEN; s->uc = OPT_UC_OPEN; s->us = g_us; }

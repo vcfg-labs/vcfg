@@ -126,7 +126,7 @@ def build_common_harness(root: pathlib.Path) -> tuple[str, dict[str, bool]]:
     cfg_struct = between(main_c, "typedef struct {\n    int framegen;", "static char g_title_id[16]")
     vo_attr = re.search(r"^typedef struct \{[^{}]*\} VoAttr;$", main_c, re.M | re.S).group(0)
     state = AC.decls(
-        main_c, "g_out_hz", "g_hw_flip_rate_applied", "g_ov_only", "g_handle", "g_mem_armed", "g_mem_stage", "g_mem_plan_str",
+        main_c, "g_out_hz", "g_hw_flip_rate_applied", "g_ov_only", "g_boot_fg_off", "g_handle", "g_mem_armed", "g_mem_stage", "g_mem_plan_str",
         "g_sf_kb", "g_pro_cv_try", "g_pro_cls", "g_pro_cls_off", "g_ladder_cv_denied", "g_pro_cls_why", "g_pro_strike_kind",
         "g_pro_cv_src", "g_pro_cv_struck", "g_pro_strike_why", "g_pro_cv_active", "g_pro_cv_good", "g_pro_cv_cleared",
         "g_pro_gate_code", "g_pro_gate_said", "g_ladder_tag_last", "g_prof_fg_none", "g_st_fg_on", "g_hfr_60_regime",

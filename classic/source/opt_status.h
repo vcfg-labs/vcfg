@@ -152,7 +152,9 @@ typedef struct {
         fast_pace,       // LOG_DIR/fastpace_<TITLE> read at start (FG Fast 3rd-slot cut and phases)
         canvas_mode,     // canvas engine active: 2.36-only rows (mode/sharp/aa/b30/shq) are inert
         native60,        // a native 60 fps game that gets no generated frames (main.c native60_blocks_fg)
-        fg_next,         // the game was started with frame generation off: it comes with the next start (main.c fg_next_start)
+        fg_next,         // the game was started with frame generation off: it comes with the next start (main.c fg_next_start). 2 = the
+                         // crash guard had switched it off, and lifts that when this start has run for a while
+        fg_retry,        // two starts did not arrive with it, so it is no longer tried: the restart of the menu tries once more
         forced60,        // force_fg or a lock below 60 overrode a native-60 decision this boot (main.c g_forcefg_seen)
         lock_late,       // the lock holds a native 60 game at 30 until frame generation starts late (main.c lock60_sync)
         active_ver,      // 1 = L3 neural canvas, 2 = 2.37 motion-compensated tier / classic
@@ -193,7 +195,9 @@ static inline OptStat opt_fg(const OptState *s)
 {
     int hfr_ok = s->out_hz >= 100;
     if (!s->framegen) return opt_stat(OPT_OFF, (s->detected_60fps && !hfr_ok) ? "60 fps game" : "");
-    if (s->fg_next) return opt_stat(OPT_READY, "restart the game to use it");
+    if (s->fg_next && s->detected_60fps && !hfr_ok && s->target_hz < 100 && s->fps_lock >= FPS_LOCK_MAX) return opt_stat(OPT_INERT, "60 fps game, set 120 Hz first");
+    if (s->fg_next) return opt_stat(OPT_READY, s->fg_next == 2 ? "crashed before, play on a minute" : "restart the game to use it");
+    if (s->fg_retry) return opt_stat(OPT_LIMITED, "failed twice, restart to try again");
     if (s->lock_late) return opt_stat(OPT_READY, "starts in about 10 seconds");
     if (s->fg_why[0]) return opt_stat(OPT_INERT, s->fg_why);
     if (s->crisis_native) return opt_stat(OPT_OFF, "native: memory crisis");
