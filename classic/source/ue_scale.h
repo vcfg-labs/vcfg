@@ -20,6 +20,7 @@
 typedef struct {
     uintptr_t keep[RS_UE_USES];   // per use of the name: the static variable, 0 = none
     uintptr_t at[US_MAX], load[US_MAX];   // the mov, and the float load through its register
+    uint8_t by[US_MAX];                   // whose static variable it reads: keep[by]
     uintptr_t room;
     uint32_t n, dropped;
 } UsRead;
@@ -107,7 +108,7 @@ static void us_find(UsRead *r, const RsUe *u, const uint8_t *lo, const uint8_t *
                 const uintptr_t load = i < RS_UE_USES ? us_reader(q) : 0u;
                 if (!load) continue;
                 if (r->n >= US_MAX) { r->dropped++; continue; }
-                r->at[r->n] = (uintptr_t)q; r->load[r->n++] = load;
+                r->by[r->n] = (uint8_t)i; r->at[r->n] = (uintptr_t)q; r->load[r->n++] = load;
             }
             a += 16;
         }
@@ -121,11 +122,12 @@ static int us_put(uintptr_t at, const void *b, size_t n, int prot)
     if (!(prot & 2)) sceKernelMprotect((void *)at, n, prot);   // code does not stay writable
     return !memcmp((const void *)at, b, n);
 }
-// All readers or none: their number, 0 = every one is as it was. The constant is there before the first one. 67 and 83 mean two thirds and five sixths, a hair
-// below: a size rounded up must not become 1281 or 1601.
+// 67 and 83 mean two thirds and five sixths, a hair below: a size rounded up must not become 1281 or 1601.
+static float us_float(uint32_t pct) { return pct == 67u ? 66.666664f : pct == 83u ? 83.33333f : (float)pct; }
+// All readers or none: their number, 0 = every one is as it was. The constant is there before the first one.
 static uint32_t us_write(const UsRead *r, uint32_t pct, int prot)
 {
-    const float p = pct == 67u ? 66.666664f : pct == 83u ? 83.33333f : (float)pct, two[2] = { p, p };
+    const float p = us_float(pct), two[2] = { p, p };
     uint8_t was[US_MAX][7], b[7];
     if (!r->n || !r->room || r->dropped || !us_put(r->room, two, 8, prot)) return 0;
     for (uint32_t i = 0; i < r->n; i++) {
@@ -140,10 +142,45 @@ static uint32_t us_write(const UsRead *r, uint32_t pct, int prot)
     }
     return r->n;
 }
+// THE RUNNING GAME. The code asks for the value in every frame, so another one acts at once. A start whose code reads the room
+// gets it there. In any other start the code stays as it is: the static variables that keep the pointer get the address of two
+// floats of ours. Both are one aligned store of eight bytes, so the game reads the old value or the new one, never a half.
+// The game's own two floats, which its settings go on writing to; 0 = the code has not asked for them yet, or they are something else.
+static const volatile float *us_game(const UsRead *r, const volatile float *ours, int (*readable)(uintptr_t va, size_t len))
+{
+    uintptr_t val = 0;
+    for (uint32_t i = 0; i < r->n; i++) {
+        const uintptr_t t = __atomic_load_n((const uintptr_t *)r->keep[r->by[i]], __ATOMIC_ACQUIRE);
+        if (!t || (t & 3u) || t == (uintptr_t)ours || (val && t != val)) return 0;
+        val = t;
+    }
+    if (!val || !readable(val, 8)) return 0;
+    const volatile float *v = (const volatile float *)val;
+    return v[0] >= 25.0f && v[0] <= 200.0f && v[1] >= 25.0f && v[1] <= 200.0f ? v : 0;
+}
+static void us_point(const UsRead *r, const volatile float *val)
+{
+    for (uint32_t i = 0; i < r->n; i++) __atomic_store_n((uintptr_t *)r->keep[r->by[i]], (uintptr_t)val, __ATOMIC_RELEASE);
+}
+static int us_two(uintptr_t at, float a, float b, int prot)   // at: on the 8 byte grid
+{
+    const float two[2] = { a, b };
+    uint64_t v;
+    memcpy(&v, two, 8);
+    if (__atomic_load_n((const uint64_t *)at, __ATOMIC_RELAXED) == v) return 1;
+    if (!(prot & 2) && sceKernelMprotect((void *)at, 8, VM_PROT_ALL) != 0) return 0;
+    __atomic_store_n((uint64_t *)at, v, __ATOMIC_RELEASE);
+    if (!(prot & 2)) sceKernelMprotect((void *)at, 8, prot);
+    return 1;
+}
 /* end ue scale core */
 
 static const uint8_t *g_us_base;
 static UsRead g_us;
+static int g_us_prot;                        // the rights of the code
+static int g_us_by;                          // how this start changes the value: 0 not yet, 1 the room, 2 the pointers
+static _Alignas(16) volatile float g_us_own[8];     // 2: what the code reads
+static const volatile float *g_us_game;      // the game's own two floats, 0 = not seen
 static void us_bytes(uintptr_t at, uintptr_t end)   // up to 32 bytes of code as text: a reader of another shape can be read from a log
 {
     static char t[72];
@@ -158,6 +195,7 @@ static void us_scan(const OrbisKernelModuleInfo *mi)
     const uint8_t *text = (const uint8_t *)mi->segmentInfo[0].address, *hi = text + rs_readable((uintptr_t)text, mi->segmentInfo[0].size, vcfg_va_readable);
     uintptr_t wlo = 0, whi = 0;
     g_us_base = text;
+    g_us_prot = mi->segmentInfo[0].prot;
     for (uint32_t s = 1; s < mi->segmentCount && s < 4u; s++)
         if (mi->segmentInfo[s].prot & 2) { wlo = (uintptr_t)mi->segmentInfo[s].address; whi = wlo + mi->segmentInfo[s].size; }
     memset(&g_us, 0, sizeof(g_us));
