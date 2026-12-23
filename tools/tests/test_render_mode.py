@@ -1147,6 +1147,8 @@ static void n_pro(void)
     /* the row off: nothing is looked at */
     pro_clean(); start(0); pro_frames(60, 3840, 2160, 3840, 2160); CHECK(!g_writes && !g_modlists && !rm_looking(), "off on a Pro");
     g_cfg.render_mode = 3; CHECK(row_ok(3, trial) && rm_looking(), "chosen in the running game"); pro_frames(60, 3840, 2160, 3840, 2160); CHECK(row_ok(3, "restart for 2560x1440 -> 4K") && fs_find(SIZE) && !rm_looking(), "one start is saved");
+    g_menu_open = 1; g_menu_edit.render_mode = 3; for (int i = 0; i < 5; i++) sec(30); CHECK(row_ok(3, "restart for 2560x1440 -> 4K") && !rm_waits(3), "the same in the open menu: nothing is being looked at");
+    g_menu_edit.render_mode = 2; for (int i = 0; i < 5; i++) sec(30); CHECK(row(2) == OPT_RM_OPEN && !rm_waits(2), "another size is for the next start too"); g_menu_open = 0;
     /* Unreal: the percentage counts from the scan-out */
     reader_image(); g_is_neo = 1; fs_put(SIZE, "3840x2160 2560x1440 end\n"); start(2); CHECK(reads() == 50.0f, "75 percent of a scene that is at 67: %.1f", reads());
     g_is_neo = 0;
@@ -1237,7 +1239,7 @@ for name, a, b in (
     ("rate_again", "if (g_rr.over >= 3u) { g_rr.over = g_rr.fresh = 0; g_rr_put = 0.0f; }", ""),
     ("rate_mute", "g_rm.k >= 0 && g_rr.over > 2u) return OPT_RM_BACK;", "0) return OPT_RM_BACK;"),
     ("menu_look", " || (g_menu_open && g_menu_edit.render_mode > 0)", ""),
-    ("menu_said", "    if (want && (!g_rs_ue_done || g_rm_busy) && g_menu_open) return OPT_RM_LOOK;   // rm_live, within a second\n", ""),
+    ("menu_said", "    if (want && rm_ready() && (!g_rs_ue_done || g_rm_busy) && g_menu_open) return OPT_RM_LOOK;", "    ;"),
     ("menu_pick_live", "    if (want != g_cfg.render_mode && (rm_can(want) || (g_rs_ue.n && !g_rs_ue_read))) return OPT_RM_PICK;\n", ""),
     ("menu_pick_var", "(rm_can(want) || (g_rs_ue.n && !g_rs_ue_read))) return OPT_RM_PICK;", "rm_can(want)) return OPT_RM_PICK;"),
     ("rate_first", "if (now < g_rr.first) *v = g_rr.first;", ""),
@@ -1252,6 +1254,7 @@ for name, a, b in (
     ("half_room", "g_ups.own_w == UPS_OUT_W || g_ups.half ? RM_ROOM : 0", "RM_ROOM"),
     ("half_helper", "good = rm_scene_half(w, h, z);", "(void)z;"),
     ("half_few", "if (zdraws < RM_ZDRAWS) return -1;", ""),
+    ("pro_menu", "if (want && rm_ready() && (!g_rs_ue_done", "if (want && (!g_rs_ue_done"),
     ("half_costs", "rm_mark(r, k, mode == RM_HALF ? RM_HALF : 0);", "rm_mark(r, k, 0);"),
     ("half_loses", "if (mode == RM_HALF) r->ok &= ~(1 << RM_HALF);\n        else if", "if"),
     ("half_next", "const int next = g_rm.mode == RM_HALF ? RM_HALF - 1 : g_rm.mode;", "const int next = g_rm.mode;"),
