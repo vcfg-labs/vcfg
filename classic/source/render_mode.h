@@ -10,7 +10,8 @@
 // Before the change the record gets a mark ("open"). After RM_FLIPS frames the io thread decides:
 //   good       the game's own scan-out has the size asked for and no main target is larger -> "pick", used from then on
 //              or it is 1920x1080 as ever and the scene alone has the size (rm_scene): the game scales its picture up itself
-//   no effect  anything else: the mark goes, the next start tries the next candidate
+//   no effect  anything else: the mark goes, the next start tries the next candidate; where the game's code asks for the size (rm_is_reader):
+//              it may have been a menu, so this start goes on looking and the next one tries the same again
 // Every start settles the mark of the one before. That start died when it left a crash report, or before the verdict
 // showed no frame or had stopped showing them. The candidate is then not used again at that size (a proven one: after the
 // second time in a row) and this start goes on with the next one. A game the player closed early costs nothing.
@@ -341,6 +342,15 @@ static void rm_verdict(RmRec *r, int k, int mode, int good, int seen)   // seen 
     r->none = 0;
     for (int i = 0; i < r->ntried; i++) if (r->tried[i].k == k) r->tried[i].why &= (uint16_t)~(1 | 1 << mode);
 }
+// "No effect" where the game's code asks for the size: the place is known to be the right one, so this was a scene that does not go by it, a
+// menu with a scene in it for one. It counts for this start, which goes on looking; nothing is held against the place or the size.
+static void rm_unseen(RmRec *r, int k, int mode)
+{
+    r->open = -1; r->again = 0;
+    if (r->pick != k) return;
+    r->ok &= ~(1 << mode);
+    if (!(r->ok & 0x1E)) r->pick = -1, r->ok = 0;
+}
 // What the menu says when a start at this mode has no candidate: OPT_RM_NOSIZE = another size is still possible.
 static int rm_over(const RsList *l, const RmRec *r)
 {
@@ -596,12 +606,14 @@ static void rm_result(int good, int seen)
 {
     RmRec *r = g_rm.r;
     g_rm.result = good;
-    rm_verdict(r, g_rm.k, g_rm.mode, good, seen);
+    const int unseen = !good && rm_is_reader(&g_rs) && g_rm.mode != RM_HALF;   // half: the next start goes to 1280x720
+    if (unseen) rm_unseen(r, g_rm.k, g_rm.mode);
+    else rm_verdict(r, g_rm.k, g_rm.mode, good, seen);
     g_rm_trying = good && !rm_firm(r, g_rm.k, g_rm.mode);
     snprintf(r->app, sizeof(r->app), "%.7s", gv_appver());
     const int next = g_rm.mode == RM_HALF ? RM_HALF - 1 : g_rm.mode;   // after half the next start goes back to 1280x720
-    g_rm.st = good ? OPT_RM_ON : rm_next(&g_rs, r, next) >= 0 ? OPT_RM_NEXT : rm_over(&g_rs, r);
-    r->none = g_rm.st == OPT_RM_NONE;
+    g_rm.st = good ? OPT_RM_ON : unseen ? OPT_RM_NONE : rm_next(&g_rs, r, next) >= 0 ? OPT_RM_NEXT : rm_over(&g_rs, r);
+    r->none = g_rm.st == OPT_RM_NONE && !unseen;
     rm_save();
 }
 // rs_boot: the bytes were not the ones the scan had seen, or their page did not open. The game is as it was.
@@ -716,16 +728,45 @@ static int rm_change(int m)   // 0 = not possible
     else lg("RENDER MODE: the running game reads its own value again\n");
     return 1;
 }
-// Once a second. A value that is not the last one written is the game's: the player has been in its settings.
-static int rr_hold(float share)   // 1 = the float is there
+// Once a second. The first look after a write shows what the engine has made of ours, a rounded value for one: that is ours then. Taken for
+// the player's it would be made smaller again and again. Any other value is the game's: the player has been in its settings. An engine
+// that puts something else there three times in a row does not want ours: it has its own rate back for the rest of this start.
+static int rr_hold(float share)   // 1 = the float is there, and ours to write
 {
     volatile float *v = rr_value(&g_rr, vcfg_va_readable);
-    if (!v) return 0;
-    if (*v != g_rr_put) g_rr_own = *v;
-    const float put = g_rr_own * share < g_rr.lo ? g_rr.lo : g_rr_own * share;
-    if (*v != put) { *v = put; lg("RENDER MODE: the game's render rate %.3f -> %.3f\n", (double)g_rr_own, (double)put); }
-    g_rr_put = put;
+    if (!v || g_rr.over > 2u) return 0;
+    const float now = *v, off = now > g_rr_put ? now - g_rr_put : g_rr_put - now;
+    const int ours = g_rr_put > 0.0f && off < (g_rr.fresh ? 0.101f : 0.03f);   // g_rr_put 0: nothing of ours in it
+    g_rr.over = g_rr.fresh && !ours ? g_rr.over + 1u : 0u;
+    g_rr.fresh = 0;
+    if (ours) g_rr_put = now;
+    else {
+        if (!g_rr.over) g_rr.first = now;
+        g_rr_own = now;
+    }
+    if (g_rr.over > 2u) {
+        if (now < g_rr.first) *v = g_rr.first;
+        lg("RENDER MODE: the game does not keep our render rate (%.3f now), left alone\n", (double)now);
+        return 0;
+    }
+    const float put = share < 1.0f && g_rr_own * share < g_rr.lo ? g_rr.lo : g_rr_own * share;
+    if (ours && put == g_rr.ask) return 1;
+    if (now != put) { *v = put; lg("RENDER MODE: the game's render rate %.3f -> %.3f\n", (double)g_rr_own, (double)put); }
+    g_rr.fresh = share < 1.0f;
+    g_rr.ask = put;
+    g_rr_put = share < 1.0f ? put : 0.0f;
     return 1;
+}
+// menu_restart.h: the player asks for the new start that comes now, so the end of this one says nothing about its size, before the first frame
+// or without a verdict. on = 0: the system has refused.
+static void rm_wanted(int on)
+{
+    static int open = -1;
+    RmRec *r = g_rm.r;
+    if (!r || (on ? r->open : open) < 0) return;
+    if (on) { open = r->open; r->open = -1; if (rm_proven(r, open, r->mode)) r->again = 0; }
+    else { r->open = open; open = -1; }
+    rm_save();
 }
 // Does the running game take the mode m, another one than now? For its own value that has to be known.
 static int g_rm_stay = -1;   // a mode it did not get: the record could not be written
@@ -762,7 +803,7 @@ static int rm_live(void)
     if (m != was) g_rm_stay = -1;   // the row may be on its way to another mode
     else if (rm_can(m) && !rm_change(m)) g_rm_stay = m;
     if (g_us_by == 1 && g_rm.k < 0 && g_us_game) us_two(g_us.room, g_us_game[0], g_us_game[1], g_us_prot);   // off: what the game's settings say
-    if (g_us_by == 3) rr_hold(g_rm.k >= 0 && g_rm.result ? rr_share(g_rm.mode) : 1.0f);   // no effect: its own value again
+    if (g_us_by == 3) rr_hold(g_rm.k >= 0 ? rr_share(g_rm.mode) : 1.0f);   // also after "no effect": the scene may come after a menu
     return 1;
 }
 // io thread: a start on trial has frames walked for it (gvlook.h), one every RM_LOOK_US, until the scene has decided. The search
@@ -791,6 +832,7 @@ static int rm_row(int want, int *boot)
     if (g_rs_ue.n && !g_rs_ue_read) return g_rs_ue_val ? OPT_RM_LIVE : OPT_RM_WAIT;
     if (g_rm.st == OPT_RM_ON && g_rm.want != g_rm.mode)
         return rm_half(&g_rs, g_rm.r) ? OPT_RM_STEP : g_rm.room || rm_next(&g_rs, g_rm.r, RM_HALF) < 0 ? OPT_RM_NOHALF : OPT_RM_TRY;
+    if (g_rm.st == OPT_RM_ON && rm_is_reader(&g_rs) && !g_rm.sure && !rm_firm(g_rm.r, g_rm.k, g_rm.mode)) return OPT_RM_TRY;   // a flat menu says nothing: the scan-out stays
     if (g_rm.st) return g_rm.st == OPT_RM_ON && g_ups.state < 0 ? OPT_RM_NOMEM : g_rm.st;
     for (int i = 0; i < g_rm.n && !want; i++)
         if (g_rm.rec[i].none && g_rm.rec[i].app[0] && !strcmp(g_rm.rec[i].app, gv_appver())) return OPT_RM_HIDDEN;

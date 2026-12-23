@@ -412,7 +412,7 @@ static int rm_known(void);
 static int rm_rate(const OrbisKernelModuleInfo *mi);
 static int rm_ratio(const OrbisKernelModuleInfo *mi);
 static void rx_look(const uint8_t *lo, const uint8_t *hi, uintptr_t wlo, uintptr_t whi);   // ue_scale.h: one look for the code of every engine
-static int rp_load(const uint8_t *text, size_t len);
+static int rp_load(const OrbisKernelModuleInfo *mi, size_t len);
 static void rp_save(int kind);
 static int g_rp_kind;                  // what an earlier start has found in this executable (rp_load), 0 = searched anew
 static void rs_log(const char *fmt, ...) __attribute__((format(printf, 1, 2)));
@@ -452,7 +452,7 @@ static void rs_ue_boot(const OrbisKernelModuleInfo *mi)
         if (mi->segmentInfo[s].prot & 2) { wlo = (uintptr_t)lo; whi = wlo + len; wend = wlo + mi->segmentInfo[s].size; }
         else rs_ue_name(&g_rs_ue, lo, lo + len);
     }
-    g_rp_kind = g_rs_file ? 0 : rp_load(text, tlen);
+    g_rp_kind = g_rs_file ? 0 : rp_load(mi, tlen);
     if (g_rp_kind) {
         rs_log("known places: kind %d, %u us\n", g_rp_kind, (unsigned)(sceKernelGetProcessTime() - t0));
         return;

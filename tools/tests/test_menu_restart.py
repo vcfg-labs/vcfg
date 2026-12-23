@@ -34,12 +34,14 @@ static int g_module = 1;                                                     /* 
 static int rs_image(OrbisKernelModuleInfo *mi) { (void)mi; return g_module; }
 static int sys_sdk_proc_info(struct proc_info *pi) { if (!g_path) return -1; memcpy(pi->path, g_path, strlen(g_path) < 64 ? strlen(g_path) + 1 : 64); return 0; }
 static FILE *g_log;
+static int g_wanted, g_wanted_at;                                             /* render_mode.h: told before the call; taken back after a refusal */
+static void rm_wanted(int on) { g_wanted = on; }
 static int g_calls, g_answer, g_drained, g_hz_at, g_saved_at;
 static void lg_drain(void) { g_drained++; }
 static int key(const char *k);
 static int32_t sceSystemServiceLoadExec(const char *path, char *const argv[])
 {
-    g_calls++; g_hz_at = g_out_hz; g_saved_at = key("render_mode") * 10 + g_drained;
+    g_calls++; g_wanted_at = g_wanted; g_hz_at = g_out_hz; g_saved_at = key("render_mode") * 10 + g_drained;
     if (strcmp(path, "/app0/eboot.bin") || argv) g_calls += 1000;
     return g_answer;
 }
@@ -50,7 +52,7 @@ static void begin(void)
 {
     g_rm = OPT_RM_OPEN; g_uc = OPT_UC_OPEN; g_boot = 0; g_answer = 0;
     start(PROFILE);
-    g_calls = g_drained = g_hz_at = g_saved_at = 0;
+    g_calls = g_drained = g_hz_at = g_saved_at = g_wanted = g_wanted_at = 0;
     open_menu();
 }
 static void waiting(void) { begin(); go(OPT_ROW_RENDER); press(PAD_RIGHT); }   /* "restart the game" is on the row */
@@ -71,7 +73,7 @@ int main(void)
     waiting(); CHECK(g_mr_hold == 1 && !g_saves);
     hold(PAD_CROSS, 1000); CHECK(g_mr_hold == 2 && !g_calls);
     hold(PAD_CROSS, 900); CHECK(!g_calls && g_menu_open);
-    hold(PAD_CROSS, 200); CHECK(g_calls == 1 && g_saved_at == 11 && g_hz_at == 60 && !g_menu_open && !strcmp(g_osd_toast, "RESTARTING THE GAME") && g_osd_toast_until > g_now);
+    hold(PAD_CROSS, 200); CHECK(g_wanted_at && g_wanted && g_calls == 1 && g_saved_at == 11 && g_hz_at == 60 && !g_menu_open && !strcmp(g_osd_toast, "RESTARTING THE GAME") && g_osd_toast_until > g_now);
     hold(PAD_CROSS, 20000); io(20000); CHECK(g_calls == 1 && !g_menu_open);
 
     g_part = "3 let go, a second button, another row";
@@ -114,14 +116,14 @@ int main(void)
 
     g_part = "8 refused";
     waiting(); go(OPT_ROW_HZ); press(PAD_LEFT); press(PAD_CROSS); go(OPT_ROW_RENDER); CHECK(g_out_hz == 120);
-    g_answer = -1; hold(PAD_CROSS, 2100); CHECK(g_calls == 1 && !g_menu_open && !strncmp(g_osd_toast, "RESTART REFUSED", 15) && strlen(g_osd_toast) < 39);
+    g_answer = -1; hold(PAD_CROSS, 2100); CHECK(g_wanted_at && !g_wanted && g_calls == 1 && !g_menu_open && !strncmp(g_osd_toast, "RESTART REFUSED", 15) && strlen(g_osd_toast) < 39);
     pad(0); io(1000); CHECK(g_out_hz == 120 && key("target_hz") == 120 && g_calls == 1);
     waiting(); g_answer = -1; hold(PAD_CROSS, 2100); CHECK(g_calls == 1 && !g_hz_apply_req); pad(0); open_menu(); go(OPT_ROW_RENDER); hold(PAD_CROSS, 2100); CHECK(g_calls == 2);
 
     g_part = "9 cannot be saved";
     for (int how = 1; how <= 4; how++) {
         waiting(); g_fail = how; hold(PAD_CROSS, 2100);
-        CHECK(!g_calls && !g_menu_open && !strncmp(g_osd_toast, "NOT SAVED", 9) && key("render_mode") == -1); g_fail = 0; pad(0);
+        CHECK(!g_wanted && !g_calls && !g_menu_open && !strncmp(g_osd_toast, "NOT SAVED", 9) && key("render_mode") == -1); g_fail = 0; pad(0);
     }
 
     g_part = "10 the texts";
@@ -176,6 +178,8 @@ M = [
     ("the log is lost", "    lg_drain();\n", ""),
     ("nothing is said, the menu stays", '    mr_say(r < 0 ? "RESTART REFUSED: CLOSE + START GAME" : "RESTARTING THE GAME");\n', ""),
     ("120 Hz in the game that ends", "r < 0 && hz > 60, __ATOMIC_RELEASE", "hz > 60, __ATOMIC_RELEASE"),
+    ("a start that died", "    rm_wanted(1);", "    ;"),
+    ("a refusal", "if (r < 0) rm_wanted(0);", ""),
     ("60 Hz after a refusal", "r < 0 && hz > 60, __ATOMIC_RELEASE", "0, __ATOMIC_RELEASE"),
 ]
 fail = False

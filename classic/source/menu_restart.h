@@ -51,11 +51,13 @@ static void mr_go(uint64_t now)
     if (menu_save_io(now)) { g_menu_open = 0; lg("MENU RESTART: the settings could not be saved, nothing done\n"); return; }   // the toast is there
     const int hz = __atomic_load_n(&g_out_hz, __ATOMIC_ACQUIRE);
     lg("MENU RESTART: the player asked for it, starting /app0/eboot.bin again\n");
+    rm_wanted(1);   // render_mode.h: not a start that died
     if (hz > 60) hz_revert();
     lg_drain();
     if (g_log) fflush(g_log);
     const int32_t r = sceSystemServiceLoadExec("/app0/eboot.bin", NULL);
     lg("MENU RESTART: the system answered 0x%08x\n", (unsigned)r);
+    if (r < 0) rm_wanted(0);
     __atomic_store_n(&g_hz_apply_req, r < 0 && hz > 60, __ATOMIC_RELEASE);   // the save asked for the rate again: not in a game that is ending
     mr_say(r < 0 ? "RESTART REFUSED: CLOSE + START GAME" : "RESTARTING THE GAME");
 }
