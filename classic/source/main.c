@@ -1313,7 +1313,7 @@ static volatile int g_adapt_oom_safe_prev __attribute__((unused)) = 0;
 static int g_safe_st_boot __attribute__((unused)) = 0;
 // the adapt keys of OOMADAPT step 2 (a printf format: oom_safe_prev), one text for every adapt writer
 #define ADAPT_OOM_FG_OFF_KEYS "oom_fg_off = 1\noom_safe_prev = %d\n"
-// FG forced off by the adapt file: 2 consecutive early crashes, or the 2nd OOMADAPT crash (until oom_fg_off_expire)
+// FG forced off by the adapt file: 2 consecutive early crashes, or the 2nd OOMADAPT crash (both until oom_fg_off_expire)
 static inline __attribute__((unused)) int adapt_fg_forced_off(void)
 {
     return g_adapt_early_crashes >= 2 || g_adapt_oom_fg_off;
@@ -3997,6 +3997,8 @@ static void check_title_version_upgrade(void)
         if (mfd >= 0) { mn = (long)sceKernelRead(mfd, mb, sizeof(mb) - 1); sceKernelClose(mfd); }
         if (!(mn > 0 && classic_memo_keeps_on_upgrade(mb, g_is_neo))) sceKernelUnlink(p);
     }
+    snprintf(p, sizeof(p), LOG_DIR "/early-%s.strike", g_title_id);   // FG offered again after two early crashes (oom_fg_off_expire)
+    sceKernelUnlink(p);
     snprintf(p, sizeof(p), LOG_DIR "/late60-%s.strike", g_title_id);   // late60 crash guard: a new version retries
     sceKernelUnlink(p);
     snprintf(p, sizeof(p), LOG_DIR "/camvec-%s.strike", g_title_id);   // CAMPUB crash guard: a new version retries
@@ -5134,15 +5136,29 @@ static int g_oom_fg_off_expired = 0;   // once per boot
 // that still runs out of memory with FG on goes FG off again after one crash. Raw kernel I/O, once per boot. The safe
 // state goes back first and the ini second: a start that dies between them still finds oom_fg_off and runs the
 // expiry again.
+// The other verdict, early_crashes >= 2 (two starts in a row that died early), had no end at all: the same start ends it too, but
+// only once, or a game that cannot start with FG would die at every second start. LOG_DIR/early-<TITLE>.strike says that FG was
+// offered again; the count goes back to 1, so one early crash is enough then and FG stays off. A good start with FG on removes
+// the strike (oom_adapt_flip), as do a new plugin version and the launcher's retry. The strike comes first: without it nothing ends.
+static void early_strike_path(char *p, size_t n) { snprintf(p, n, LOG_DIR "/early-%s.strike", g_title_id); }
 static void oom_fg_off_expire(void)
 {
-    if (!g_adapt_oom_fg_off || __atomic_exchange_n(&g_oom_fg_off_expired, 1, __ATOMIC_ACQ_REL)) return;
-    int prev = g_adapt_oom_safe_prev;
+    int early = 0;
+    if (g_adapt_early_crashes >= 2 && !__atomic_load_n(&g_oom_fg_off_expired, __ATOMIC_ACQUIRE)) {
+        char ep[96];
+        early_strike_path(ep, sizeof(ep));
+        int sfd = sceKernelOpen(ep, 0xA01 /*O_WRONLY|O_CREAT|O_EXCL: only when it is not there*/, 0666);
+        if (sfd >= 0) { sceKernelClose(sfd); early = 1; }
+    }
+    if ((!g_adapt_oom_fg_off && !early) || __atomic_exchange_n(&g_oom_fg_off_expired, 1, __ATOMIC_ACQ_REL)) return;
+    const int st = __atomic_load_n(&g_safe_st_boot, __ATOMIC_ACQUIRE);
+    int prev = g_adapt_oom_fg_off ? g_adapt_oom_safe_prev : st == 2 ? 1 : st;   // the early-crash rule may have written 2: 1 is the late start
     // this session now runs in state prev: a later OOM crash records it as oom_safe_prev, not 2. Stored before the flag
     // is cleared, so a crash in between keeps the loaded oom_safe_prev (also prev).
     __atomic_store_n(&g_safe_st_boot, prev, __ATOMIC_RELEASE);
     g_adapt_oom_fg_off = 0;
     g_adapt_oom_safe_prev = 0;
+    if (early) g_adapt_early_crashes = 1;
     if (prev > 0) {
         safe_state_write(prev);
     } else {
@@ -5163,18 +5179,19 @@ static void oom_fg_off_expire(void)
             while (*e && *e != '\n') e++;
             size_t len = (size_t)(e - l) + (*e ? 1u : 0u);
             int drop = adapt_line_key(l, "oom_fg_off") || adapt_line_key(l, "oom_safe_prev") ||
-                       (adapt_line_key(l, "framegen") && g_adapt_early_crashes < 2);
+                       (adapt_line_key(l, "framegen") && g_adapt_early_crashes < 2) || (early && adapt_line_key(l, "early_crashes"));
             if (!drop && o + len < sizeof(out)) { memcpy(out + o, l, len); o += len; }
             l += len;
         }
+        if (early && o + 20u < sizeof(out)) o += (size_t)snprintf(out + o, sizeof(out) - o, "early_crashes = 1\n");
         fd = sceKernelOpen(apath, 0x601 /*O_WRONLY|O_CREAT|O_TRUNC*/, 0666);
         if (fd >= 0) {
             if (o) sceKernelWrite(fd, out, o);
             sceKernelClose(fd);
         }
     }
-    STAGE("oom_adapt: %u flips without a crash -> the FG-off verdict of the 2nd OOM crash expires (oom_fg_off cleared, "
-          "safe state %d): FG is offered again next start", (unsigned)(INJECT_AFTER_FLIPS + 600), prev);
+    STAGE("oom_adapt: %u flips without a crash -> the FG-off verdict of the 2nd %s crash expires (%s cleared, "
+          "safe state %d): FG is offered again next start", (unsigned)(INJECT_AFTER_FLIPS + 600), early ? "early" : "OOM", early ? "early_crashes" : "oom_fg_off", prev);
 }
 #if defined(VCFG_DEV_REMOTE) && VCFG_DEV_REMOTE
 // OOMADAPT test (dev builds only; LOG_DIR/oom_adapt_test present and not "0", read once in plugin_load): at frame
@@ -5313,6 +5330,11 @@ static void beta_exp_io_tick(uint64_t now, uint32_t flips)
 static void oom_adapt_flip(uint32_t n)
 {
     if (n == INJECT_AFTER_FLIPS + 600) oom_fg_off_expire();
+    if (n == INJECT_AFTER_FLIPS + 600 && g_adapt_early_crashes == 1 && g_inject_on == 8 && g_cfg.framegen) {   // the start after it, with FG on: good
+        char ep[96];
+        early_strike_path(ep, sizeof(ep));
+        sceKernelUnlink(ep);
+    }
     if (n == INJECT_AFTER_FLIPS + 600) beta_exp_steady();   // BETAHEAL: steady mark, the flip watchdog arms
 #if defined(VCFG_DEV_REMOTE) && VCFG_DEV_REMOTE
     if (g_oom_adapt_test && n == INJECT_AFTER_FLIPS + 180 && __atomic_exchange_n(&g_oom_adapt_test, 0, __ATOMIC_ACQ_REL)) {

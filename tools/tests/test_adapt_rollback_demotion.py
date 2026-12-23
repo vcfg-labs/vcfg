@@ -134,8 +134,10 @@ static void lg(const char *f, ...) { (void)f; }
 /* CUSA10237 20261206_123802: last refused AllocDM 10.871 s at f:242, SIGILL at 14.175 s flips=426 */
 static void cusa10237(void) { g_game_oom_us = 10871000; g_game_oom_flips = 242; us = 14175000; g_crash_game_oom = 0; }
 static char vfs_adapt[1024], vfs_state[16];
+static int vfs_strike, vfs_full, g_inject_on;   /* early-<TITLE>.strike is there; no file can be made; 8 = FG set up */
 static int sceKernelOpen(const char *p, int flags, int mode) {
     (void)mode;
+    if (strstr(p, "/early-")) { if (flags != 0xA01 || vfs_strike || vfs_full) return -1; vfs_strike = 1; return 14; }
     if (strstr(p, "adapt-")) { if (flags) vfs_adapt[0] = 0; else if (!vfs_adapt[0]) return -1; return 10; }
     if (strstr(p, ".state")) { if (flags) vfs_state[0] = 0; else if (!vfs_state[0]) return -1; return 13; }
     return -1;
@@ -149,7 +151,7 @@ static long sceKernelWrite(int fd, const void *b, size_t n) {
     if (!d) return -1; if (n >= cap) n = cap - 1; memcpy(d, b, n); d[n] = 0; return (long)n;
 }
 static int sceKernelClose(int fd) { (void)fd; return 0; }
-static int sceKernelUnlink(const char *p) { if (strstr(p, ".state")) vfs_state[0] = 0; return 0; }
+static int sceKernelUnlink(const char *p) { if (strstr(p, ".state")) vfs_state[0] = 0; if (strstr(p, "/early-")) vfs_strike = 0; return 0; }
 static void crash_write_both(int a, int b, const char *f, ...) { (void)a; (void)b; (void)f; }
 static int crash_resolve_third_party_mod(uintptr_t a, char *o, size_t n) { (void)a; (void)o; (void)n; return 0; }
 __FUNCS__
@@ -430,11 +432,35 @@ int main(void) {
     ASSERT(strstr(vfs_adapt, "oom_fg_off = 1\noom_safe_prev = 0\n") && strcmp(vfs_state, "2\n") == 0);
     boot(); oom_adapt_flip(INJECT_AFTER_FLIPS + 600);
     ASSERT(!vfs_state[0] && !strstr(vfs_adapt, "framegen"));   /* safe state 0: the file is removed */
-    /* early_crashes >= 2 from another rule keeps its framegen = 0 through the expiry */
+    /* early_crashes >= 2 from another rule: ends in the same start since review 4 (13), once. With its strike on the disk
+       (offered again before) it keeps its framegen = 0 through the expiry, as it always did until then */
+    vfs_strike = 1;
     snprintf(vfs_adapt, sizeof(vfs_adapt), "adapt_ver = 234\nearly_crashes = 2\nframegen = 0\nshave2_failed = 1\noom_adapt = 1\noom_fg_off = 1\noom_safe_prev = 0\n");
     boot(); oom_adapt_flip(INJECT_AFTER_FLIPS + 600);
     ASSERT(strstr(vfs_adapt, "framegen = 0\n") && strstr(vfs_adapt, "early_crashes = 2\n") && !strstr(vfs_adapt, "oom_fg_off"));
     boot(); ASSERT(!g_cfg.framegen);
+    vfs_strike = 0; oom_adapt_flip(INJECT_AFTER_FLIPS + 599); ASSERT(strstr(vfs_adapt, "early_crashes = 2\n") && !vfs_strike);
+    vfs_full = 1; oom_adapt_flip(INJECT_AFTER_FLIPS + 600); ASSERT(strstr(vfs_adapt, "early_crashes = 2\n") && strstr(vfs_adapt, "framegen = 0\n"));   /* no strike, no second try */
+    vfs_full = 0; boot(); g_safe_st_boot = 0; oom_adapt_flip(INJECT_AFTER_FLIPS + 600);
+    ASSERT(vfs_strike && strstr(vfs_adapt, "early_crashes = 1\n") && !strstr(vfs_adapt, "early_crashes = 2") && !strstr(vfs_adapt, "framegen") && strstr(vfs_adapt, "shave2_failed = 1\n") && !vfs_state[0]);
+    oom_adapt_flip(INJECT_AFTER_FLIPS + 600); ASSERT(strstr(vfs_adapt, "early_crashes = 1\n") && vfs_strike);   /* the other counter */
+    boot(); ASSERT(g_cfg.framegen && g_adapt_early_crashes == 1);
+    /* it dies early again: off at once, and for good */
+    {
+        static const char was[] = "adapt_ver = 234\nearly_crashes = 1\nshave_mode = 2\nreg_mode = 2\n";
+        for (int good = 0; good < 2; good++) {
+            snprintf(vfs_adapt, sizeof(vfs_adapt), "%s", was); vfs_strike = 1; boot(); g_inject_on = 8;
+            if (good) { oom_adapt_flip(INJECT_AFTER_FLIPS + 600); ASSERT(!vfs_strike && !strcmp(vfs_adapt, was)); }   /* a good start with FG on: the strike goes */
+            g_flips = 300; g_dbg_alloc_fail = 3; g_crash_game_oom = 1; g_oom_adapt_on = 0; sim_crash(); g_crash_game_oom = 0; g_dbg_alloc_fail = 0;
+            ASSERT(strstr(vfs_adapt, "early_crashes = 2\n") && strstr(vfs_adapt, "framegen = 0\n"));
+            boot(); g_inject_on = 0; ASSERT(!g_cfg.framegen); oom_adapt_flip(INJECT_AFTER_FLIPS + 600);
+            boot(); ASSERT(g_cfg.framegen == good && vfs_strike);
+        }
+        /* the rule that also wrote safe state 2: the next start is a late one (1), not an observer */
+        snprintf(vfs_adapt, sizeof(vfs_adapt), "adapt_ver = 234\nearly_crashes = 2\nframegen = 0\nshave_mode = 2\nreg_mode = 2\n"); snprintf(vfs_state, sizeof(vfs_state), "2\n"); vfs_strike = 0;
+        boot(); g_safe_st_boot = 2; oom_adapt_flip(INJECT_AFTER_FLIPS + 600); ASSERT(!strcmp(vfs_state, "1") && g_safe_st_boot == 1);
+        boot(); ASSERT(g_cfg.framegen); vfs_strike = 0; vfs_state[0] = 0; g_oom_adapt_on = 1; g_safe_st_boot = 0; g_flips = 0;
+    }
     /* expiry, then a 2nd OOM crash in the same session (no boot in between): oom_safe_prev is the state the expiry put
        back, not 2, so the next expiry offers FG again */
     snprintf(vfs_adapt, sizeof(vfs_adapt), "adapt_ver = 234\nshave2_failed = 1\nshave_mode = 0\nreg_mode = 0\noom_adapt = 1\nframegen = 0\noom_fg_off = 1\noom_safe_prev = 1\n");
