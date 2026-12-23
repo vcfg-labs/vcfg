@@ -26,6 +26,7 @@ PRE = PRE[:a] + "@TARGET@@LOOK@" + r"""
 #define PKT3(op, n) ((3u << 30) | ((((uint32_t)(n)) & 0x3FFFu) << 16) | ((uint32_t)(op) << 8))
 static uint32_t cmd[2][1 << 16], small[256], kept[1 << 16], ncmd, *cur;   /* two frames take turns, as in a game */
 static void ctx(uint32_t off, uint32_t v) { cur[ncmd++] = PKT3(0x69, 1); cur[ncmd++] = off; cur[ncmd++] = v; }
+static int g_feed;
 static void draws(uint32_t n) { while (n--) { cur[ncmd++] = PKT3(0x2D, 1); cur[ncmd++] = 3; cur[ncmd++] = 2; } }
 static void bind(uint64_t base, uint32_t w, uint32_t h)
 {
@@ -40,6 +41,15 @@ static void picture(uint32_t *to, uint32_t w, uint32_t h, uint32_t ow, uint32_t 
     if (shadow) { bind(0x1500000000ull, 2048, 2048); draws(shadow); }
     bind(0x1520000000ull, w, h); draws(n - shadow - (ow ? 1 : 0));
     if (ow) { bind(0x1530000000ull, ow, oh); draws(1); }
+    if (g_feed) {   /* the last pass: into the buffer the game shows, reading the scene or, 2, also its last picture, through a table */
+        static uint32_t tab[2][64];
+        uint32_t *t = tab[to == cmd[1]];
+        const uint64_t a[2] = { 0x1520000000ull, g_feed == 2 ? 0x1600800000ull : 0x1530000000ull };
+        for (int i = 0; i < 2; i++) { const uint32_t v[8] = { (uint32_t)(a[i] >> 8), 10u << 20, 1919u | 1079u << 14, 4u | 5u << 3 | 6u << 6 | 7u << 9 | 14u << 20 | 9u << 28, 1919u << 13 }; memcpy(t + 8 * i, v, 32); }
+        bind(0x1600000000ull, 1920, 1080);
+        cur[ncmd++] = PKT3(0x76, 2); cur[ncmd++] = 0x0C; cur[ncmd++] = (uint32_t)(uintptr_t)t; cur[ncmd++] = (uint32_t)((uint64_t)(uintptr_t)t >> 32);
+        draws(1);
+    }
 }
 static int g_search, g_looks = 1, g_late, g_walks;   /* the search still scans; looks are served; lists are filled after the submit */
 static void scan_frame(void)
@@ -72,7 +82,10 @@ PRE = PRE.replace("@TARGET@", r"""#define PROT_CPU_READ 1
 static int g_gone, g_cost;                /* this list is not there any more; microseconds a look at the clock takes */
 static void (*g_race[2])(void);           /* what the other threads do while one is held up at this place of its submit */
 static void race(int i) { void (*f)(void) = g_race[i]; g_race[i] = 0; if (f) f(); }
-typedef struct { uint32_t n; } mcache_t;
+#define GV_MC_MAX 128u
+typedef struct { struct { uintptr_t s, e; int32_t prot; } e[GV_MC_MAX]; uint32_t n; } mcache_t;
+static uint64_t g_own[16]; static volatile uint32_t g_nown, g_own_read, g_own_looks;
+#define GV_OWN_LOOKS 6u
 static int mem_okc(mcache_t *c, uintptr_t a, size_t n, int need);
 static uint64_t pm4_clock(void *u) { (void)u; return g_now += (uint64_t)g_cost; }
 static uint32_t rm_looking(void);
@@ -80,7 +93,7 @@ static uint32_t rm_looking(void);
 T = T[:T.index("/* the scan-out stays 1920x1080 and the scene alone gets the size")] + r"""
 static uint32_t brief[2];                 /* a list of two dwords, and the most that was read of it */
 static size_t g_brief;
-static int mem_okc(mcache_t *c, uintptr_t a, size_t n, int need) { (void)need; c->n++; if (a == (uintptr_t)brief && n > g_brief) g_brief = n; return a != 0x200000 && !(g_gone && a >= (uintptr_t)cmd && a < (uintptr_t)cmd + sizeof(cmd)); }
+static int mem_okc(mcache_t *c, uintptr_t a, size_t n, int need) { (void)need; c->n++; if (a == (uintptr_t)brief && n > g_brief) g_brief = n; return a >= 0x10000000u /* 0x200000: a list that is gone; a table holds other small numbers that look like addresses */ && !(g_gone && a >= (uintptr_t)cmd && a < (uintptr_t)cmd + sizeof(cmd)); }
 static void frames(int s, uint32_t w, uint32_t h, uint32_t ow, uint32_t oh, uint32_t n) { g_tw = w; g_th = h; g_scene_w = ow; g_scene_h = oh; g_td = n; for (int i = 0; i < s; i++) sec(30); }
 static void begin(int m)
 {
@@ -191,6 +204,25 @@ static void c_depth(void)
         CHECK(rm_scene_half(r[1][0], r[1][1], r[1][2]) == half, "the rule");
     }
 }
+/* upscale.h asks: does the game read its last picture again? Nobody scans, no render mode is on trial */
+static void c_own(void)
+{
+    static void *buf[3] = { (void *)0x1600000000ull, (void *)0x1600800000ull, (void *)0x1601000000ull };
+    for (int k = 0; k < 4; k++) {   /* it does not; it does; it does from the third minute on; a slow game: every walk is cut short */
+        begin(0); g_search = 0; g_rm.k = -1; g_nown = 0; g_own_read = 0; g_feed = 1; g_look.st = LOOK_IDLE; g_walks = 0;
+        frames(30, 1280, 720, 1920, 1080, 900); CHECK(!g_walks, "nobody asks: %d looks", g_walks);
+        for (int i = 0; i < 3; i++) g_own[i] = (uint64_t)(uintptr_t)buf[i];
+        g_nown = 3; g_own_looks = GV_OWN_LOOKS; g_feed = k == 1 ? 2 : 1; g_cost = k == 3 ? 4500 : 0;
+        frames(8, 1280, 720, 0, 0, 10); CHECK(k == 1 || g_own_looks == GV_OWN_LOOKS, "%d: a menu of ten draws does not count", k);
+        frames(100, 1280, 720, 1920, 1080, 900); if (k == 2) g_feed = 2;
+        frames(300, 1280, 720, 1920, 1080, 900);
+        if (k == 1) CHECK(g_own_read && g_own_looks >= GV_OWN_LOOKS - 1, "seen at the first look: read %u, %u looks left", g_own_read, g_own_looks);
+        if (k == 0 || k == 3) CHECK(!g_own_read && !g_own_looks && g_walks <= 12, "%d: six looks and no more: read %u, %u left, %d walks", k, g_own_read, g_own_looks, g_walks);
+        if (k == 2) CHECK(g_own_read, "a later scene: seen at the last look");
+        const int n = g_walks; frames(300, 1280, 720, 1920, 1080, 900); CHECK(g_walks == n, "%d: then it is quiet: %d", k, g_walks - n);
+    }
+    g_feed = 0; g_nown = 0; g_cost = 0; g_own_read = 0; g_own_looks = 0;
+}
 static int g_steps, g_half;               /* g_half: one has written a part of its lists: that frame is not walked */
 static void others(void)
 {
@@ -219,7 +251,7 @@ static void d_threads(void)
 int main(int argc, char **argv)
 {
     g_talk = argc > 1; (void)argv;
-    a_case(); b_rest(); c_other(); c_depth(); d_threads();
+    a_case(); b_rest(); c_other(); c_depth(); c_own(); d_threads();
     printf("%d failures\n", bad);
     return bad != 0;
 }
@@ -284,7 +316,7 @@ for ok, what in (
     ("gv_look_io(sceKernelGetProcessTime(), ua_looking(rm_looking()));" in MAIN and "gv_look_" not in MAIN.replace("gv_look_io(", "").replace("gv_look_submit(count, dcb, dcbSz);", "").replace("gv_look_flip();", ""), "one place asks"),
     # the search and its vectors: not a word about them, no lock
     (not re.search(r"\b(g_scan\w*|g_search\w*|g_live|g_probe|g_lock\w*|g_mcw|g_mcc|P|V|Z|S|R|gvc_\w+|gvs_\w+|mv_\w+|\w*[mM]utex\w*)\b", code), "the look knows nothing of the search"),
-    (sorted(set(re.findall(r"\bg_\w+", code))) == ["g_look", "g_main_h", "g_main_w"], "its only globals"),
+    (sorted(set(re.findall(r"\bg_\w+", code))) == ["g_look", "g_main_h", "g_main_w", "g_nown", "g_own", "g_own_looks", "g_own_read"], "its only globals")   # g_own..: the question of upscale.h, answered here where no search runs,
 ):
     if not ok:
         print("FAIL:", what)

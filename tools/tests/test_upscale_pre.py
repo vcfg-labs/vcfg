@@ -90,13 +90,19 @@ int main(void) {
     start(&f); f.nown = 0; tex(G1); draw(X); draw(G0); printf("%u ", end(&f));                         /* nobody asks */
     pm4_frame_begin(&f); printf("%u,%u ", f.own_read, f.nown);
     start(&a); draw(G0); (void)end(&a); start(&b); tex(G0); draw(X); printf("%u:", end(&b)); f = b; pm4_merge(&f, &a); printf("%u,%u ", f.own_read, f.own_drawn); f = b; pm4_merge_add(&f, &a); printf("%u ", f.own_read);
-    start(&a); tex(G1); draw(X); (void)end(&a); start(&b); draw(G0); (void)end(&b); f = b; pm4_merge(&f, &a); printf("%u\n", f.own_read);
+    start(&a); tex(G1); draw(X); (void)end(&a); start(&b); draw(G0); (void)end(&b); f = b; pm4_merge(&f, &a); printf("%u ", f.own_read);
+    start(&f); f.mode = PM4_SIZES; draw(X); tex(X); draw(G0); { uint32_t r = end(&f); printf("%u,%u ", r, f.own_drawn); }   /* the short walk of gvlook.h: the same answers */
+    start(&f); f.mode = PM4_SIZES; draw(G0); tex(G0); draw(X); draw(G0); printf("%u ", end(&f));
+    start(&f); f.mode = PM4_SIZES; tex(G1); draw(X); tex(X); draw(G0); printf("%u ", end(&f));
+    start(&f); f.mode = PM4_SIZES; tex(G0); draw(X); draw(G0); printf("%u ", end(&f));
+    start(&f); f.mode = PM4_SIZES; f.nown = 6; f.own[1] = 0; f.own[5] = G1; tex(G1); draw(X); draw(G0); printf("%u\n", end(&f));   /* six buffers */
     return 0; }
 """, encoding="utf-8")
 run([LLVM / "clang.exe", "--target=x86_64-pc-windows-msvc", "-O1", "-w", "-I", HERE.parents[1] / "classic" / "source", "-emit-llvm", "-c", OUT / "s.c", "-o", OUT / "s.bc"])
 said = run([LLVM / "lli.exe", OUT / "s.bc"]).split()
 for i, (want, what) in enumerate((("0,1", "the usual frame: drawn, no older picture read"), ("0", "a frame that reads its own fresh picture"), ("2", "the other buffer read: the last picture"),
                                   ("1", "the same buffer read before it is drawn: an older picture"), ("0", "no buffers of the game given: nothing"), ("0,0", "a new frame starts at 0"),
-                                  ("1:0,1", "two parts, drawn in the first and read in the second: fresh"), ("0", "the same, parts added"), ("2", "two parts, an older picture read in the first"))):
+                                  ("1:0,1", "two parts, drawn in the first and read in the second: fresh"), ("0", "the same, parts added"), ("2", "two parts, an older picture read in the first"),
+                                  ("0,1", "the short walk: the usual frame"), ("0", "  its own fresh picture"), ("2", "  the other buffer"), ("1", "  the same buffer before it is drawn"), ("32", "  the sixth of six buffers"))):
     check(i < len(said) and said[i] == want, f"scanner: {what} ({said[i] if i < len(said) else 'nothing'})")
 sys.exit("FAILED: %d" % len(fails) if fails else print("PASS"))
