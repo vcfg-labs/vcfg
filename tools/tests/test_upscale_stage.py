@@ -157,7 +157,11 @@ int main(int argc, char **argv)
         f_file = 1; strcpy(f_text, "0"); ck(REG(0, 2, a7) && !f_alloc && g_ups.state == 0, "front: flag text 0, registration untouched");
         strcpy(f_text, "80");
         ck(REG(0, 2, a10) && REG(2, 2, a7) && REG(0, 5, a7) && REG(0, 1, a7) && REG(0, 2, apq) && !f_alloc && g_ups.state == 0, "front: 1080p, another start, 5 or 1 buffers, PQ: untouched");
-        g_is_neo = 1; ck(REG(0, 2, a7) && !f_alloc && g_ups.state == -1, "front: PS4 Pro refused"); g_is_neo = 0; g_ups.state = 0;
+        g_is_neo = 1; ck(REG(0, 2, a7) && !f_alloc && g_ups.state == -1, "front: PS4 Pro refused"); g_ups.state = 0;
+        { const size_t had = f_free; const int al = f_alloc; g_ups_auto = 1; f_free = 0x4000000u + 2 * 0x900000u - 1; ck(REG(0, 2, a7) && f_alloc == al && g_ups.state == -1 && !g_ups.shared, "front: PS4 Pro, chosen in the menu, one byte short: the game's own set, never shared"); g_ups.state = 0;
+          f_free++; ck(!REG(0, 2, a7) && f_alloc == al + 1 && f_free == 0x4000000u && !g_ups.shared && at->width == 1920 && at->height == 1080 && (uint8_t *)ad[1] == (uint8_t *)ad[0] + 0x900000 && ad[0] == (void *)g_ups.mem, "front: PS4 Pro, chosen in the menu: ours of 1920x1080, 9 MB each");
+          ck(REG(0, 2, a10) && g_ups.fn == 0, "front: PS4 Pro, a set of 1080p or more: untouched"); g_ups_auto = 0; f_free = had; f_alloc = al; memset(&g_ups, 0, sizeof(g_ups)); }
+        g_is_neo = 0;
         ck(vo_register_raw(7, 0, gad, 2, &a7) == 1 && f_reg == 1 && f_reg_ad[0] == gad[0] && f_reg_attr.width == 1280, "raw registration: passed on"); f_reg = 0;
         f_free = 0x4000000u + 0x800000u; f_flex = 0x1000000u + 0x1000000u; g_safe = 1;
         ck(!REG(0, 2, a7) && !f_alloc && g_ups.shared && g_ups.state == 1 && at->width == 1920 && f_free == 0x4800000u, "front, shared: too little DirectMemory, ours in FlexibleMemory");
