@@ -93,7 +93,8 @@ static int32_t f_status(int32_t h, VoFlipStatus *s);
 static uint32_t f_alone, *f_alone_d, f_alone_n; static volatile uint64_t *f_done; static int f_insub;
 static int32_t f_sceGnmSubmitCommandBuffers(uint32_t n, void **d, uint32_t *s, void **c, uint32_t *cs) { f_alone += n; f_alone_d = d[0]; f_alone_n = s[0]; return f_insub == 1 ? 0 : -1; }
 static void vcfg_in_submit_inc(void) { f_insub++; } static void vcfg_in_submit_dec(void) { f_insub--; }
-static void sceKernelUsleep(uint32_t us) { f_now += us; if (f_done) *f_done = 1; }
+static int f_during; static size_t f_seen_len; static uint64_t f_seen_room; static void during(void);
+static void sceKernelUsleep(uint32_t us) { if (f_during == 1) { f_during = 2; during(); } f_now += us; if (f_done) *f_done = 1; }
 #define f_sceVideoOutRegisterBuffers f_register
 #define f_sceVideoOutGetFlipStatus f_status
 static int32_t sceVideoOutGetFlipStatus(int32_t h, VoFlipStatus *s) { return f_status(h, s); }
@@ -108,6 +109,7 @@ static void free_dm_block(void **m, long *p, size_t *n, const char *tag) { f_dm_
 #include "pool_min.h"
 """
 TESTS = r"""
+static void during(void) { f_seen_len = ups_not_ours(0, 0x7000000u); g_shp.last = 0; f_seen_room = shp_room(g_flips + 100000u); }
 static int bad; static void ck(int c, const char *w) { printf("%s %s\n", c ? "ok  " : "FAIL", w); if (!c) bad++; }
 static uint32_t game[200]; static void *D[2]; static uint32_t S[2]; static void *C[2]; static uint32_t CS[2];
 static void mkgame(uint32_t body, uint32_t tail) {
@@ -468,7 +470,9 @@ int main(int argc, char **argv)
         f_skip = (g_ups.seq + 1) % UPS_SLOTS; int went = 0, not = 0; for (int i = 0; i < 40; i++) TAKES(i % 3) ? went++ : not++; ck(went == 16 && not == 24, "a pass the GPU never finishes: its slot is not written again, the frames go out as they are"); f_skip = -1; ck(TAKES(0) == 1, "  ... until it does");
         /* the 2 MB go back */
         TAKES(0); f_skip = g_ups.seq % UPS_SLOTS; uint64_t t0 = f_now; uint8_t *va = g_shp.va; ck(!shp_give_back(0, 0x128000000l, 0x1000000u) && f_now - t0 < 110000u && g_shp.va == va && f_alloc == 1, "the game is refused memory while the GPU is still at it: 100 ms, then ours stays, nothing is freed under a pass"); f_skip = -1;
-        finish(); g_shp.in = 1; ck(!shp_give_back(0, 0x128000000l, 0x1000000u) && g_shp.va == va, "  ... or a flip hook"); g_shp.in = 0;
+        finish(); g_shp.in = 1; ck(!shp_give_back(0, 0x128000000l, 0x1000000u) && g_shp.va == va && !g_shp.backs, "  ... or a flip hook"); g_shp.in = 0;
+        /* what the other threads see while it waits for the GPU */
+        { const long real = g_shp.phys; g_shp.phys = 0x4000000l; f_skip = g_ups.seq % UPS_SLOTS; TAKES(0); f_skip = g_ups.seq % UPS_SLOTS; f_flex = 0x10000000u; f_during = 1; ck(!shp_give_back(0, 0x7000000l, 0x100000u) && f_during == 2 && f_seen_len == 0x4000000u && !f_seen_room && !g_shp.flex && g_shp.va == va, "  ... meanwhile the range is still not the game's to release, and no second memory is taken"); f_skip = -1; g_shp.phys = real; f_flex = 0; }
         finish(); f_free = 0x400000u; ck(!shp_give_back(0, 0x128000000l, 0x800000u + SHP_BYTES + 1) && !shp_give_back(0x1000000l, 0x2000000l, 0x100000u) && g_shp.va == va, "a request that would not fit with it either, or another range: it stays"); ck(shp_give_back(0, 0x128000000l, 0x800000u + SHP_BYTES) == 1 && !f_alloc && !g_shp.va && !shp_give_back(0, 0x128000000l, 0x1000000u), "the passes are through: it goes back, once");
         f_free = 0x40000000u; f_flex = SHP_BYTES + UPS_KEEP_FLEX - 1; for (int i = 0; i < 200; i++) went = TAKES(0); ck(!went && !f_alloc, "and is not taken again in this start"); g_flips += 5000;
         ck(ROWS(OPT_US_NOMEM, OPT_INERT, "no free memory in this game"), "  FlexibleMemory is short, too: the row says so"); f_flex++; g_flips += 64; ck(TAKES(0) == 1 && g_shp.flex && !g_shp.va && !f_alloc && PLACE(TAB(0), gad[0], 1920, 1080, 1920, g_shp.flex) && ROWS(OPT_US_ON, OPT_ACTIVE, WORKS), "  2 MB of that do as well");
@@ -485,7 +489,7 @@ int main(int argc, char **argv)
             f_done = NULL; s0 = g_ups.missed; t0 = f_now; ck(shp_vout(7, 1) == -1 && f_now - t0 < 45000u && g_ups.missed == s0 + 1, "  ... not through after 40 ms: nothing is made of that frame"); finish(); f_insub = 5; ck(!shp_vout(7, 1), "  ... not sent: the game's frame as it is"); f_insub = 0; finish(); }
         /* a range the game releases: ours is not the game's */
         { const long p = 0x4000000l; g_shp.va = (uint8_t *)1; g_shp.phys = p; ck(ups_not_ours(0, 0x100000u) == 0x100000u && ups_not_ours(0, 0x8000000u) == (size_t)p && ups_not_ours(p, 0x8000000u) == 0 && ups_not_ours(p + 0x100000l, 0x1000u) == 0 && ups_not_ours(p + (long)SHP_BYTES, 0x1000u) == 0x1000u, "the game releases a range with our 2 MB in it: only what lies in front of them");
-          g_shp.va = NULL; ck(ups_not_ours(p, 0x1000u) == 0x1000u, "  ... ours are gone: all of it"); }
+          g_shp.va = NULL; g_shp.phys = 0; ck(ups_not_ours(p, 0x1000u) == 0x1000u, "  ... ours are gone: all of it"); }
         f_uns = "1"; f_free = 0x40000000u; ad = gad; at = &full; ups_front_register(7, 0, &ad, 3, &at); ck(g_ups.fn == 3 && g_ups.undo, "UNSCALE has the set: its own buffers");
         { const long p = 0x4000000l; g_ups.phys = p; ck(ups_not_ours(0, 0x8000000u) == (size_t)p && ups_not_ours(p + 0x1000000l, 0x1000u) == 0 && ups_not_ours(p + 0x1800000l, 0x1000u) == 0x1000u, "  ... and they are not the game's to release"); g_ups.shared = 1; ck(ups_not_ours(p, 0x1000u) == 0x1000u, "  (SHARED: no DirectMemory)"); g_ups.shared = 0; }
         return bad; }

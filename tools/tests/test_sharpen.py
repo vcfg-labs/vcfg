@@ -138,9 +138,10 @@ for bits, step, mark in ((8, 255, 254 / 255), (2, 1023, 1 / 3)):
         got, a, blocks = in_place(src, bits, w=k)
         whole = np.clip(src + (np.clip(d, -127 / 255, 127 / 255) if bits == 8 else np.clip(d, -127 / 511.5, 127 / 511.5))[..., None], 0, 1)
         off = np.abs(got - whole)[..., 1]
-        check(off.max() < 1.01 / 255, f"in place, {bits} bits of alpha: as written whole, changes under a level left out ({off.max() * 255:.2f} levels at most, {np.sqrt((off**2).mean()) * 255:.2f} rms)")
-        little = np.abs(d) < 0.99 / 255
-        check((got[little] == src[little]).all() and (little & (np.abs(d) > 0.6 / 255)).any(), "  a change of less than a level is none")
+        step1 = 1 / 255 if bits == 8 else 1 / 511.5              # a change of less than one step is none
+        check(off.max() < 1.01 * step1, f"in place, {bits} bits of alpha: as written whole, changes under a step left out ({off.max() * 255:.2f} levels at most, {np.sqrt((off**2).mean()) * 255:.2f} rms)")
+        little = np.abs(d) < 0.99 * step1
+        check((got[little] == src[little]).all() and (little & (np.abs(d) > 0.6 * step1)).any(), f"  a change of less than {step1 * 255:.1f} levels is none")
         on = big(blocks)
         check((got[~on] == src[~on]).all() and (a[~on] == 1).all() and np.allclose(a[on], mark) and 0.02 < blocks.mean() < 0.98, f"  {100 * blocks.mean():.0f} % of the blocks had a change: these carry the mark, the others are not touched")
     # a pixel beside a block that was changed may get a change of its own at the second showing, once

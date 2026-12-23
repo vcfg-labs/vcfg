@@ -80,7 +80,11 @@ static void tex(uint64_t a) {   /* the next draw reads it */
 #define G1 0x201000000ull
 #define X  0x210000000ull
 static void start(pm4_frame_t *f) { memset(f, 0, sizeof(*f)); f->mode = PM4_FULL; f->readable = ok; f->max_dwords = 65536; f->nown = 2; f->own[0] = G0; f->own[1] = G1; pm4_frame_begin(f); pm4_call_begin(f); memset(d, 0, sizeof(d)); n = 0; }
-static uint32_t end(pm4_frame_t *f) { return pm4_walk_entry(f, d, n, 0) == PM4_OK ? f->own_read : 99; }
+static uint32_t end(pm4_frame_t *f) { return pm4_walk_entry(f, d, n, 0) == PM4_OK ? pm4_own_old(f) : 99; }
+static void comp(uint64_t a, uint64_t b) {   /* a compute shader binds a, and b if there is one */
+    for (int k = 0; k < (b ? 2 : 1); k++) { uint64_t x = k ? b : a; uint32_t t[8] = { (uint32_t)(x >> 8), 10u << 20, 1279u | 719u << 14, 4u | 5u << 3 | 6u << 6 | 7u << 9 | 14u << 20 | 9u << 28, 1279u << 13, 0, 0, 0 };
+        d[n++] = P3(0x76, 9) | 2u; d[n++] = 0x240 + 8 * k; for (int i = 0; i < 8; i++) d[n++] = t[i]; }
+    d[n++] = P3(0x15, 4) | 2u; d[n++] = 8; d[n++] = 8; d[n++] = 1; d[n++] = 1; }
 int main(void) {
     static pm4_frame_t f, a, b;
     start(&f); draw(X); tex(X); draw(G0); { uint32_t r = end(&f); printf("%u,%u ", r, f.own_drawn); }   /* the usual frame */
@@ -95,7 +99,13 @@ int main(void) {
     start(&f); f.mode = PM4_SIZES; draw(G0); tex(G0); draw(X); draw(G0); printf("%u ", end(&f));
     start(&f); f.mode = PM4_SIZES; tex(G1); draw(X); tex(X); draw(G0); printf("%u ", end(&f));
     start(&f); f.mode = PM4_SIZES; tex(G0); draw(X); draw(G0); printf("%u ", end(&f));
-    start(&f); f.mode = PM4_SIZES; f.nown = 6; f.own[1] = 0; f.own[5] = G1; tex(G1); draw(X); draw(G0); printf("%u\n", end(&f));   /* six buffers */
+    start(&f); f.mode = PM4_SIZES; f.nown = 6; f.own[1] = 0; f.own[5] = G1; tex(G1); draw(X); draw(G0); printf("%u ", end(&f));   /* six buffers */
+    for (int k = 0; k < 2; k++) { start(&f); if (k) f.mode = PM4_SIZES;   /* compute shaders: which buffer is written is not said */
+        draw(X); comp(G0, 0); { uint32_t r = end(&f); printf("%u:%u ", r, f.own_seen); }          /* the frame is written that way */
+        start(&f); if (k) f.mode = PM4_SIZES; draw(X); comp(G0, G1); { uint32_t r = end(&f); printf("%u:%u ", r, f.own_seen); }   /* and the last one is read */
+        start(&f); if (k) f.mode = PM4_SIZES; draw(X); comp(G1, 0); draw(G0); printf("%u ", end(&f));   /* the last one is read, the frame is drawn */
+        start(&f); if (k) f.mode = PM4_SIZES; draw(X); comp(G0, 0); tex(G0); draw(G0); printf("%u ", end(&f)); }   /* written, then read back by a pass */
+    start(&a); draw(X); comp(G0, 0); (void)end(&a); start(&b); tex(G0); draw(X); (void)end(&b); f = b; pm4_merge(&f, &a); printf("%u\n", pm4_own_old(&f));   /* the same in two parts */
     return 0; }
 """, encoding="utf-8")
 run([LLVM / "clang.exe", "--target=x86_64-pc-windows-msvc", "-O1", "-w", "-I", HERE.parents[1] / "classic" / "source", "-emit-llvm", "-c", OUT / "s.c", "-o", OUT / "s.bc"])
@@ -103,6 +113,8 @@ said = run([LLVM / "lli.exe", OUT / "s.bc"]).split()
 for i, (want, what) in enumerate((("0,1", "the usual frame: drawn, no older picture read"), ("0", "a frame that reads its own fresh picture"), ("2", "the other buffer read: the last picture"),
                                   ("1", "the same buffer read before it is drawn: an older picture"), ("0", "no buffers of the game given: nothing"), ("0,0", "a new frame starts at 0"),
                                   ("1:0,1", "two parts, drawn in the first and read in the second: fresh"), ("0", "the same, parts added"), ("2", "two parts, an older picture read in the first"),
-                                  ("0,1", "the short walk: the usual frame"), ("0", "  its own fresh picture"), ("2", "  the other buffer"), ("1", "  the same buffer before it is drawn"), ("32", "  the sixth of six buffers"))):
+                                  ("0,1", "the short walk: the usual frame"), ("0", "  its own fresh picture"), ("2", "  the other buffer"), ("1", "  the same buffer before it is drawn"), ("32", "  the sixth of six buffers"),
+                                  *((w, f"compute shaders, {m}: {t}") for m in ("full walk", "short walk") for w, t in (("0:1", "the frame is written by one"), ("3:3", "and it reads the last one"), ("2", "the last one is read, the frame is drawn"), ("0", "written, then read back"))),
+                                  ("0", "written in the first part, read back in the second"))):
     check(i < len(said) and said[i] == want, f"scanner: {what} ({said[i] if i < len(said) else 'nothing'})")
 sys.exit("FAILED: %d" % len(fails) if fails else print("PASS"))

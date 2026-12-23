@@ -46,6 +46,13 @@ static void picture(uint32_t *to, uint32_t w, uint32_t h, uint32_t ow, uint32_t 
         uint32_t *t = tab[to == cmd[1]];
         const uint64_t a[2] = { 0x1520000000ull, g_feed == 2 ? 0x1600800000ull : 0x1530000000ull };
         for (int i = 0; i < 2; i++) { const uint32_t v[8] = { (uint32_t)(a[i] >> 8), 10u << 20, 1919u | 1079u << 14, 4u | 5u << 3 | 6u << 6 | 7u << 9 | 14u << 20 | 9u << 28, 1919u << 13 }; memcpy(t + 8 * i, v, 32); }
+        if (g_feed >= 3) {   /* 3: a compute shader writes the buffer the game shows (a descriptor does not say so); 4: and reads the last one */
+            const uint64_t own = 0x1600000000ull; const uint32_t k = g_feed == 3 ? 0 : 1;
+            t[0] = (uint32_t)(own >> 8); if (k) t[8] = (uint32_t)(0x1600800000ull >> 8);
+            cur[ncmd++] = PKT3(0x76, 2) | 2u; cur[ncmd++] = 0x240; cur[ncmd++] = (uint32_t)(uintptr_t)t; cur[ncmd++] = (uint32_t)((uint64_t)(uintptr_t)t >> 32);
+            cur[ncmd++] = PKT3(0x15, 3); cur[ncmd++] = 240; cur[ncmd++] = 135; cur[ncmd++] = 1; cur[ncmd++] = 1;
+            return;
+        }
         bind(0x1600000000ull, 1920, 1080);
         cur[ncmd++] = PKT3(0x76, 2); cur[ncmd++] = 0x0C; cur[ncmd++] = (uint32_t)(uintptr_t)t; cur[ncmd++] = (uint32_t)((uint64_t)(uintptr_t)t >> 32);
         draws(1);
@@ -64,11 +71,12 @@ static void scan_frame(void)
         picture(big, g_tw, g_th, g_scene_w, g_scene_h, g_td); bytes[0] = ncmd * 4u;
         picture(small, 2048, 2048, 0, 0, 1); bytes[1] = ncmd * 4u;
         if (g_late) { memcpy(kept, big, bytes[0]); for (uint32_t k = 0; k < bytes[0] / 4; k++) big[k] = 0x80000000u; }
-        int st = g_look.st;
         gv_look_submit(2, l, bytes);
-        g_walks += st == LOOK_SHUT;
         if (g_late) memcpy(big, kept, bytes[0]);
-        gv_look_flip();
+        gv_look_flip(0);
+        const int st = g_look.st;                    /* the io thread, some milliseconds later: it walks, not the game */
+        gv_look_io(g_now, want);
+        g_walks += st == LOOK_SHUT;
         if (g_search) {
             full.mode = PM4_FULL; full.readable = look_readable; full.max_dwords = 1u << 24;
             pm4_frame_begin(&full); pm4_call_begin(&full); pm4_walk_entry(&full, big, bytes[0] / 4u, 0);
@@ -85,9 +93,10 @@ static void race(int i) { void (*f)(void) = g_race[i]; g_race[i] = 0; if (f) f()
 #define GV_MC_MAX 128u
 typedef struct { struct { uintptr_t s, e; int32_t prot; } e[GV_MC_MAX]; uint32_t n; } mcache_t;
 static uint64_t g_own[16]; static volatile uint32_t g_nown, g_own_read, g_own_looks;
-#define GV_OWN_LOOKS 6u
+#define GV_OWN_LOOKS 18u
 static int mem_okc(mcache_t *c, uintptr_t a, size_t n, int need);
-static uint64_t pm4_clock(void *u) { (void)u; return g_now += (uint64_t)g_cost; }
+static int g_go_on; static void gv_look_flip(uint32_t shown);   /* so many frames of the game go by during a walk */
+static uint64_t pm4_clock(void *u) { (void)u; for (; g_go_on; g_go_on--) gv_look_flip(0); return g_now += (uint64_t)g_cost; }
 static uint32_t rm_looking(void);
 """ + target)
 T = T[:T.index("/* the scan-out stays 1920x1080 and the scene alone gets the size")] + r"""
@@ -154,11 +163,15 @@ static void b_rest(void)
     /* more lists than fit, in one submit and in many; one of them gone; no lists */
     static void *many[3000]; static uint32_t sizes[3000];
     g_cost = 0; picture(cmd[0], 1280, 720, 0, 0, 1); for (int i = 0; i < 3000; i++) { many[i] = i == 7 ? (void *)0x200000 : cmd[0]; sizes[i] = ncmd * 4u; }
-    g_look.st = LOOK_ASKED; gv_look_flip(); gv_look_submit(3000, many, sizes); gv_look_submit(1, 0, 0); for (int i = 0; i < 2000; i++) gv_look_submit(1, many, sizes);
-    gv_look_flip(); gv_look_flip(); CHECK(g_look.st == LOOK_SHUT, "state %d", g_look.st); gv_look_submit(0, 0, 0); CHECK(g_look.st == LOOK_DONE && g_look.f.draws == GV_LOOK_N - 1 && g_look.lost == 1, "%u draws, %u lost", g_look.f.draws, g_look.lost);
-    gv_look_io(1, 0); CHECK(g_look.st == LOOK_IDLE && g_main_draws == GV_LOOK_N - 1, "taken");
+    g_look.st = LOOK_ASKED; gv_look_flip(0); gv_look_submit(3000, many, sizes); gv_look_submit(1, 0, 0); for (int i = 0; i < 2000; i++) gv_look_submit(1, many, sizes);
+    gv_look_flip(0); CHECK(g_look.st == LOOK_SHUT, "state %d", g_look.st); g_main_draws = 0; gv_look_submit(1, many, sizes); gv_look_submit(0, 0, 0); CHECK(g_look.st == LOOK_SHUT && !g_main_draws, "the game's own thread does not walk");
+    gv_look_io(1, 0); CHECK(g_look.st == LOOK_IDLE && g_look.f.draws == GV_LOOK_N - 1 && g_look.lost == 1 && g_main_draws == GV_LOOK_N - 1, "the io thread does: %u draws, %u lost", g_look.f.draws, g_look.lost);
+    /* the io thread comes after another flip: the game may be writing the lists anew. Another frame, no walk */
+    g_look.st = LOOK_ASKED; gv_look_flip(0); gv_look_submit(1, many, sizes); gv_look_flip(0); gv_look_flip(0); g_main_draws = 0; gv_look_io(1, 0); CHECK(g_look.st == LOOK_ASKED && !g_main_draws, "too late: %d", g_look.st);
+    /* the game goes on while it walks: one more frame does not change the sizes, two may have written over the lists */
+    for (int k = 1; k < 3; k++) { g_look.st = LOOK_ASKED; gv_look_flip(0); gv_look_submit(1, many, sizes); gv_look_flip(0); g_main_draws = 0; g_go_on = k; gv_look_io(1, 0); CHECK(g_look.st == LOOK_IDLE && !g_go_on && (g_main_draws == 1) == (k == 1), "%d frames later: %u", k, g_main_draws); }
     /* a flip without work does not end the frame */
-    g_look.st = LOOK_ASKED; gv_look_flip(); gv_look_flip(); gv_look_flip(); CHECK(g_look.st == LOOK_OPEN, "empty flips: %d", g_look.st);
+    g_look.st = LOOK_ASKED; gv_look_flip(0); gv_look_flip(0); gv_look_flip(0); CHECK(g_look.st == LOOK_OPEN, "empty flips: %d", g_look.st);
     /* the same sizes as the full walk */
     static pm4_frame_t f[2];
     for (int m = 1; m <= 3; m++) for (int o = 0; o < 2; o++) {
@@ -208,16 +221,20 @@ static void c_depth(void)
 static void c_own(void)
 {
     static void *buf[3] = { (void *)0x1600000000ull, (void *)0x1600800000ull, (void *)0x1601000000ull };
-    for (int k = 0; k < 4; k++) {   /* it does not; it does; it does from the third minute on; a slow game: every walk is cut short */
+    /* 0 it does not; 1 it does; 2 it does from the third minute on; 3 a slow game: every walk is cut short; 4 menus alone; 5 a compute shader
+       writes the frame; 6 and reads the last one; 7 it does, but the game went on during the walk: what was read may be the next frame but one */
+    for (int k = 0; k < 8; k++) {
         begin(0); g_search = 0; g_rm.k = -1; g_nown = 0; g_own_read = 0; g_feed = 1; g_look.st = LOOK_IDLE; g_walks = 0;
         frames(30, 1280, 720, 1920, 1080, 900); CHECK(!g_walks, "nobody asks: %d looks", g_walks);
         for (int i = 0; i < 3; i++) g_own[i] = (uint64_t)(uintptr_t)buf[i];
-        g_nown = 3; g_own_looks = GV_OWN_LOOKS; g_feed = k == 1 ? 2 : 1; g_cost = k == 3 ? 4500 : 0;
-        frames(8, 1280, 720, 0, 0, 10); CHECK(k == 1 || g_own_looks == GV_OWN_LOOKS, "%d: a menu of ten draws does not count", k);
+        g_nown = 3; g_own_looks = GV_OWN_LOOKS; g_feed = k == 1 || k == 7 ? 2 : k == 5 ? 3 : k == 6 ? 4 : 1; g_cost = k == 3 ? 4500 : 0;
+        if (k == 7) { for (int i = 0; i < 400; i++) { g_go_on = 1; frames(1, 1280, 720, 1920, 1080, 900); } g_go_on = 0; CHECK(!g_own_read && !g_own_looks, "too late says neither yes nor no, and there is an end: read %u, %u left", g_own_read, g_own_looks); continue; }
+        frames(8, 1280, 720, 0, 0, 10); CHECK(k == 1 || k == 6 || (g_own_looks < GV_OWN_LOOKS && g_own_looks >= GV_OWN_LOOKS - 3), "%d: a menu of ten draws counts little: %u left", k, g_own_looks);
+        if (k == 4) { frames(1200, 1280, 720, 0, 0, 10); CHECK(!g_own_read && !g_own_looks && g_walks == 18, "menus alone: there is an end, %u left, %d looks", g_own_looks, g_walks); }
         frames(100, 1280, 720, 1920, 1080, 900); if (k == 2) g_feed = 2;
         frames(300, 1280, 720, 1920, 1080, 900);
-        if (k == 1) CHECK(g_own_read && g_own_looks >= GV_OWN_LOOKS - 1, "seen at the first look: read %u, %u looks left", g_own_read, g_own_looks);
-        if (k == 0 || k == 3) CHECK(!g_own_read && !g_own_looks && g_walks <= 12, "%d: six looks and no more: read %u, %u left, %d walks", k, g_own_read, g_own_looks, g_walks);
+        if (k == 1 || k == 6) CHECK(g_own_read && g_own_looks >= GV_OWN_LOOKS - 3, "%d: seen at the first look: read %u, %u left", k, g_own_read, g_own_looks);
+        if (k == 0 || k == 3 || k == 5) CHECK(!g_own_read && !g_own_looks && g_walks <= 12, "%d: six looks and no more: read %u, %u left, %d walks", k, g_own_read, g_own_looks, g_walks);
         if (k == 2) CHECK(g_own_read, "a later scene: seen at the last look");
         const int n = g_walks; frames(300, 1280, 720, 1920, 1080, 900); CHECK(g_walks == n, "%d: then it is quiet: %d", k, g_walks - n);
     }
@@ -228,10 +245,11 @@ static void others(void)
 {
     void *l[1] = { cmd[0] }; uint32_t b[1] = { ncmd * 4u };
     for (int i = 0; i < g_steps; i++) {
+        if (g_half) g_look.f.draws = 12345;
         if (i % 3 == 0) gv_look_submit(1, l, b);
-        if (i % 3 == 1) gv_look_flip();
+        if (i % 3 == 1) gv_look_flip(0);
         if (i % 3 == 2) gv_look_io(g_now += 4000000ull, 3000000u);
-        if (g_half) CHECK(g_look.st != LOOK_DONE, "a frame walked with a list still missing");
+        if (g_half) CHECK(g_look.f.draws == 12345, "a frame walked with a list still missing");
     }
 }
 static void d_threads(void)
@@ -239,7 +257,7 @@ static void d_threads(void)
     for (int place = 0; place < 2; place++) for (int steps = 0; steps < 40; steps++) {
         void *l[1] = { brief }; uint32_t b[1] = { 8u };
         picture(cmd[0], 1280, 720, 0, 0, 500); brief[0] = PKT3(0x10, 0); brief[1] = 0;
-        g_cost = g_gone = 0; g_brief = 0; memset((void *)&g_look, 0, sizeof(g_look)); g_look.st = LOOK_ASKED; gv_look_flip();
+        g_cost = g_gone = 0; g_brief = 0; memset((void *)&g_look, 0, sizeof(g_look)); g_look.st = LOOK_ASKED; gv_look_flip(0);
         g_steps = steps; g_race[place] = others; g_half = place;
         gv_look_submit(1, l, b); g_half = 0;
         CHECK(!g_race[place] && g_look.st <= LOOK_DONE, "held up");
@@ -281,9 +299,13 @@ rc, out = run("t", LOOK, SCAN, RMODE)
 print(out)
 fail = rc != 0
 for name, a, b in (
-    ("half", "if (!f->abort) main_target_note(f);\n        else ", "main_target_note(f);\n        if (f->abort) "),
+    ("half", "if (!f->abort && age < 2u) main_target_note(f);", "if (age < 2u) { main_target_note(f); if (f->abort && g_look.cut < 2u) g_look.cut++; }"),
     ("no_more_time", "GV_LOOK_US << g_look.cut", "GV_LOOK_US"),
-    ("too_early", "if (st == LOOK_SHUT && ", "if (st == LOOK_OPEN && g_look.n && "),
+    ("too_early", "int st = LOOK_SHUT;", "int st = LOOK_OPEN;"),
+    ("too_late", " && !__atomic_load_n(&g_look.age, __ATOMIC_ACQUIRE);", ";"),
+    ("over_written", "const uint32_t age = __atomic_load_n(&g_look.age, __ATOMIC_ACQUIRE);", "const uint32_t age = 0;"),
+    ("own_no_end", "cost = f->draws >= 64u ? 3u : 1u", "cost = f->draws >= 64u ? 3u : 0u"),
+    ("own_shown", "(f->own_seen & ~(1u << g_look.shown))", "f->own_seen"),
     ("too_many", "i < count && at < GV_LOOK_N", "i < count && at < 8u"),
     ("empty_flip", "st == LOOK_OPEN && __atomic_load_n(&g_look.n, __ATOMIC_ACQUIRE)", "st == LOOK_OPEN"),
     ("does_not_wait", "whole = !__atomic_load_n(&g_look.busy, __ATOMIC_SEQ_CST)", "whole = 1"),
@@ -310,10 +332,10 @@ hook = {h: MAIN[MAIN.index("\nint32_t " + h + "("):] for h in (
 hook = {h: s[:s.index("\n}\n")] for h, s in hook.items()}
 code = re.sub(r"//.*", "", PLAIN)
 for ok, what in (
-    (all(("gv_look_submit(count, dcb, dcbSz);" in s) == h.startswith("sceGnm") and ("gv_look_flip();" in s) == ("Flip" in h) for h, s in hook.items()), "every submit, every flip"),
+    (all(("gv_look_submit(count, dcb, dcbSz);" in s) == h.startswith("sceGnm") and bool(re.search(r"gv_look_flip\((\(uint32_t\))?index\);", s)) == ("Flip" in h) for h, s in hook.items()), "every submit, every flip"),
     (all("Flip" not in h or s.index("gv_look_submit(") < s.index("gv_look_flip(") < s.index("gv_rewrite(") for h, s in hook.items() if h.startswith("sceGnm")), "noted before the frame ends, and before anything changes the lists"),
     ("if (vcfg_in_submit_get()" in hook["sceVideoOutSubmitFlip_hook"].split("gv_look_flip")[0], "a flip nested in a submit counts once"),
-    ("gv_look_io(sceKernelGetProcessTime(), ua_looking(rm_looking()));" in MAIN and "gv_look_" not in MAIN.replace("gv_look_io(", "").replace("gv_look_submit(count, dcb, dcbSz);", "").replace("gv_look_flip();", ""), "one place asks"),
+    ("gv_look_io(sceKernelGetProcessTime(), ua_looking(rm_looking()));" in MAIN and "gv_look_" not in MAIN.replace("gv_look_io(", "").replace("gv_look_submit(count, dcb, dcbSz);", "").replace("gv_look_flip(index);", "").replace("gv_look_flip((uint32_t)index);", ""), "one place asks"),
     # the search and its vectors: not a word about them, no lock
     (not re.search(r"\b(g_scan\w*|g_search\w*|g_live|g_probe|g_lock\w*|g_mcw|g_mcc|P|V|Z|S|R|gvc_\w+|gvs_\w+|mv_\w+|\w*[mM]utex\w*)\b", code), "the look knows nothing of the search"),
     (sorted(set(re.findall(r"\bg_\w+", code))) == ["g_look", "g_main_h", "g_main_w", "g_nown", "g_own", "g_own_looks", "g_own_read"], "its only globals")   # g_own..: the question of upscale.h, answered here where no search runs,
