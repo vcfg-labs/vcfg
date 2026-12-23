@@ -86,6 +86,10 @@ static Flip q[QMAX];
 static int qn, qpeak;
 static int on_screen = -1;
 static int64_t last_flip_vb = -100, flip_count, flip_time;
+static int64_t still_t0 = -1, still_t1;      /* the display stands still from .. to: nothing leaves the queue */
+static int64_t hz2_t = -1;                   /* 120 -> 60 Hz from here on; the plugin notes it 300 ms later */
+static volatile int g_fg_submitting, g_mem_hibernating;
+static int64_t sect, sect_max;               /* the longest stay in the submit section: the memory valve gives up after 80 ms */
 
 /* ---- GPU: one ring ---- */
 typedef struct { int frame, game_buf, nm, mids[3], stage, part; int64_t game_ns, canvas_ns, write_ns, left, stall; } Job;   /* write_ns: the passes that write the generated frames, the last ones */
@@ -239,10 +243,14 @@ static void advance_to(int64_t t)
         if (n > next_poll && next_poll > T) n = next_poll;
         int64_t dt = n - T;
         T = n;
+        sect = g_fg_submitting ? sect + dt : 0;
+        if (sect > sect_max) sect_max = sect;
         gpu_step(dt);
+        if (hz2_t >= 0 && T >= hz2_t + 300000000) { g_out_hz = 60; g_last_hz_x10 = 599u; }
         if (T >= v) {
             vb_n++;
-            if (qn && q[0].ready && vb_n - last_flip_vb >= (rate_works ? hw_rate : 0) + 1) {
+            if (hz2_t >= 0 && T >= hz2_t && vb_ns_num < 12000000000ll) { vb_ns_num = 16683333333ll; vb_phase = T - vb_n * vb_ns_num / 1000; }
+            if (qn && q[0].ready && !(T >= still_t0 && T < still_t1) && vb_n - last_flip_vb >= (rate_works ? hw_rate : 0) + 1) {
                 int again = nshown && on_screen == q[0].buf && shown[nshown - 1].frame == q[0].frame;   /* the same picture: it stays */
                 on_screen = q[0].buf; last_flip_vb = vb_n; flip_count++; flip_time = T;
                 if (!again && nshown < (1 << 17)) { shown[nshown].frame = q[0].frame; shown[nshown].kind = q[0].kind;
@@ -284,8 +292,8 @@ static MidLru g_mid_lru;
 /* ---- the rest of the hook: nothing here decides about time ---- */
 typedef struct { int busy; } Scr;
 static Scr s_flip_scr[4];
-static int fg_submit_try_enter(int a, int b) { (void)a; (void)b; return 1; }
-static void fg_submit_leave(void) {}
+static int fg_submit_try_enter(int a, int b) { (void)a; (void)b; g_fg_submitting++; return 1; }
+static void fg_submit_leave(void) { g_fg_submitting--; }
 static void pyr_cache_invalidate(void) {}
 static void lat_fifo_push(uint32_t b, int64_t a, uint64_t t, uint64_t s, uint64_t p) { (void)b; (void)a; (void)t; (void)s; (void)p; }
 static void rec_shift_note_event(const char *w) { (void)w; }
@@ -417,32 +425,34 @@ static void push_game_job(int game_buf)
     j->frame = cur_frame; j->game_buf = game_buf; j->part = 1; j->game_ns = cur_game_ns;
 }
 static int cur_kind;
-static uint32_t over_n;
-static void push_flip(int buf, int ready)
+static uint32_t over_n, lost_n, miss_n;      /* flips into a full queue; the game's own among them (or its work); the vout wait for the canvas was too short */
+static int push_flip(int buf, int ready)     /* a full queue refuses it */
 {
-    if (qn >= QMAX) { printf("ERR queue\n"); exit(4); }
+    if (qn >= @FIFO@) { over_n++; lost_n += !is_mid(buf); return -1; }
     Flip f; f.buf = buf; f.frame = cur_frame; f.ready = ready;
     f.kind = is_mid(buf) ? ++cur_kind : 0;
     f.t_q16 = is_mid(buf) && !cur_cold ? mid_phase(cur_slot, buf) : 65536u;
     q[qn++] = f;
     if (qn > qpeak) qpeak = qn;
-    if (qn > @FIFO@) over_n++;
+    return 0;
 }
+@GUARD_DECL@
 static int32_t gnm_submit_and_flip_raw(int wl, uint32_t w, uint32_t c, void **d, uint32_t *s, void **cc, uint32_t *cs, uint32_t h, uint32_t index, uint32_t m, int64_t a)
 {
     (void)wl; (void)w; (void)c; (void)d; (void)s; (void)cc; (void)cs; (void)h; (void)m; (void)a;
-    if (first_flip) { push_job(cur_frame % nbuf_game); first_flip = 0; }
-    push_flip((int)index, gpu_done_frame >= cur_frame);
-    return 0;
+    @GUARD@
+    if (first_flip) { push_job(cur_frame % nbuf_game); first_flip = 0; lost_n += qn >= @FIFO@ && is_mid((int)index); }
+    return push_flip((int)index, gpu_done_frame >= cur_frame);
 }
 static int32_t vout_submit_dcb(uint32_t *m, uint32_t n) { (void)m; (void)n; push_job(cur_frame % nbuf_game); return 0; }
 static int32_t vo_submit_flip_raw(int32_t h, int32_t index, uint32_t mode, int64_t a)
-{ (void)h; (void)mode; (void)a; push_flip((int)index, 1); return 0; }
+{ (void)mode; (void)a; @GUARD@ return push_flip((int)index, 1); }
 static int canvas_wait_screen(uint32_t slot, uint32_t seq)
 {
     (void)slot; (void)seq;
     int64_t end = T + @WAIT_SCREEN@;
     while (gpu_done_frame < cur_frame && T < end) sceKernelUsleep(50);
+    miss_n += gpu_done_frame < cur_frame;
     return gpu_done_frame >= cur_frame;
 }
 
@@ -573,12 +583,12 @@ int main(int argc, char **argv)
     int64_t grid = 0, last_hook = 0;
     uint32_t gov_seen[2] = { 0u, 0u }, gov_changes = 0u, reg_changes = 0u;
     int reg_seen = 0;
-    const int fg_until = (int)A("fg_until", -1);
+    const int fg_until = (int)A("fg_until", -1), still_at = (int)A("still_at", -1), hz2_at = (int)A("hz2_at", -1);
     T = 1000000;
     for (int k = 0; k < frames; k++) {
         if (lim && k >= limit_from) { if (T < grid + lim) advance_to(grid + lim); grid = (T - (grid + lim) < 1000000) ? grid + lim : T; }
         for (int64_t t0 = T; k - inflight >= 0 && gpu_done_frame < k - inflight; advance_to(T + STEP_NS))   /* frames in flight */
-            if (T - t0 > 1000000000) { printf("ERR the GPU hangs at frame %d\n", k); return 5; }
+            if (T - t0 > 1000000000 + (still_t1 - still_t0)) { printf("ERR the GPU hangs at frame %d\n", k); return 5; }
         content[k] = T;
         advance_to(T + (int64_t)(cpu_us[k] * 1000));
         if (g_rel_t) {   /* flip_inner_ex: the game's own time release -> hand-over */
@@ -587,6 +597,8 @@ int main(int argc, char **argv)
             g_cpu_ema_us = g_cpu_ema_us ? (g_cpu_ema_us * 7u + (uint32_t)us) / 8u : (uint32_t)us;
         }
         handed[k] = T;
+        if (k == still_at) { still_t0 = T + (int64_t)(A("still_off", 0) * 1000); still_t1 = still_t0 + (int64_t)(A("still_us", 0) * 1000); }
+        if (k == hz2_at) hz2_t = T;
         if (k == fg_until) fg_on = 0;            /* generation goes off, the output and the lock stay */
         cur_frame = k; cur_game_ns = (int64_t)(gpu_us[k] * 1000);
         if (early) push_game_job(k % nbuf_game);
@@ -608,8 +620,8 @@ int main(int argc, char **argv)
     for (int k = 0; k < frames; k++)
         printf("G %d %lld %lld %lld %u %u %u %llu\n", k, (long long)content[k], (long long)handed[k], (long long)done_t[k],
                plan_log[k][0], plan_log[k][1], plan_log[k][2], (unsigned long long)due_log[k]);
-    printf("E stall_us %llu qpeak %d over %u regime %d busy %u c236 %u c236_in %u gov %u reg_changes %u sub %u tight %u\n", (unsigned long long)(stall_ns / 1000), qpeak,
-           over_n, g_hfr_60_regime, busy_skips, c236_n, c236_in, gov_changes, reg_changes, g_last_sub_mult, @TIGHT@);
+    printf("E stall_us %llu qpeak %d over %u regime %d busy %u c236 %u c236_in %u gov %u reg_changes %u sub %u tight %u lost %u miss %u section_us %u\n", (unsigned long long)(stall_ns / 1000), qpeak,
+           over_n, g_hfr_60_regime, busy_skips, c236_n, c236_in, gov_changes, reg_changes, g_last_sub_mult, @TIGHT@, lost_n, miss_n, (uint32_t)(sect_max / 1000));
     return 0;
 }
 """
@@ -691,6 +703,8 @@ def source(root: pathlib.Path = ROOT) -> str:
         "@LOCK_HOLD@": "if (!vout) lock_hold(1, g_flips);" if lock else "", "@LOCK_VO@": "lock_hold(handle, vf);" if lock else "",
         "@GNM_NATIVE@": "if (g_canvas_mode) {\n" + block(m, "                if (n == 0) {\n", fi).replace("return rc0;", "return;") + "\n    }",
         "@GNM_CANVAS@": gnm_canvas, "@GNM_CLASSIC_SLOTS@": classic_slots, "@GNM_TAIL@": gnm_tail,
+        "@GUARD_DECL@": "static int flip_room(int32_t handle, uint32_t max_us);" if "static int flip_room(int32_t handle, uint32_t max_us);" in m else "",
+        "@GUARD@": "if (g_inject_on == 8) flip_room((int32_t)h, 0u);" if "static int flip_room(int32_t handle, uint32_t max_us);" in m else "(void)h;",
         "@VO_CANVAS@": vo_canvas, "@VO_TAIL@": vo_tail, "@FIFO@": "6",
     }
     out = HARNESS

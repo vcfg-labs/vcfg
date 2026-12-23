@@ -6,7 +6,7 @@
    60 + 60. A game of 45 fps gets 40 + 80 with x3.
 2. x4 in a game that sends all its GPU work with the flip (numbers of a console log: 19.6 ms of the game, 11.1 of the canvas, 5.6 of
    them writing): 30 + 90. All four flips waited for a place before the submit: 24 + 72, the GPU idle a quarter of the time. The
-   wait for a place ends by itself when the display stands still. The same game on VideoOut's own flips.
+   same game on VideoOut's own flips. (The wait for a place itself: test_flip_room.py.)
 3. The menu row, every combination: whenever a smaller multiplier runs than the one picked it is not "active" and the text
    says what runs; a text fits the 38 characters of the header line.
 """
@@ -21,30 +21,6 @@ sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
 import cadence_rig as rig   # noqa: E402
 
 SRC = rig.ROOT / "classic" / "source"
-PLACE = r"""
-#include <stdint.h>
-#include <stdio.h>
-#include <string.h>
-#define SP_FIFO 6u
-typedef struct { int32_t flipPendingNum; } VoFlipStatus;
-static uint64_t now; static int pend = 6, rc; static uint64_t moves_at = ~0ull;
-static uint64_t sceKernelGetProcessTime(void) { return now; }
-static void sceKernelUsleep(uint32_t us) { now += us + 20; }
-static int32_t read_flip_status(int32_t h, VoFlipStatus *s) { (void)h; s->flipPendingNum = now >= moves_at ? 5 : pend; return rc; }
-@FN@
-#define CHECK(c) do { if (!(c)) { printf("FAIL line %d: %s (%llu us)\n", __LINE__, #c, (unsigned long long)now); return 1; } } while (0)
-int main(void)
-{
-    pend = 5; flip_place(1); CHECK(now == 0);                             /* there is a place */
-    pend = 6; moves_at = 8000; flip_place(1); CHECK(now >= 8000 && now < 8300);
-    moves_at = ~0ull; now = 0; flip_place(1); flip_place(1); CHECK(now >= 30000 && now < 31000);   /* it stands still: once, then no more */
-    for (int i = 0; i < 100; i++) flip_place(1);
-    CHECK(now < 31000);
-    moves_at = 0; flip_place(1); moves_at = now + 5000; flip_place(1); CHECK(now >= 35000 && now < 36300);   /* it moves again: waited for again */
-    moves_at = ~0ull; rc = -1; uint64_t t = now; flip_place(1); CHECK(now == t);   /* VideoOut does not say */
-    return 0;
-}
-"""
 ROWS = r"""
 #include <stdio.h>
 #include <string.h>
@@ -140,15 +116,6 @@ class TestMultiplier(unittest.TestCase):
                 self.assertGreater(m["pics"], 118.0, what)
                 self.assertLess(m["lat"], 64.0, what)
                 self.assertEqual(r.end["over"], 0, what)
-
-    def test_the_wait_for_a_place_ends(self) -> None:
-        with tempfile.TemporaryDirectory() as td:
-            c, exe = pathlib.Path(td) / "place.c", pathlib.Path(td) / "place.exe"
-            main = (SRC / "main.c").read_text(encoding="utf-8")
-            c.write_text(PLACE.replace("@FN@", rig.func(main, "static void flip_place(int32_t handle)\n{")), encoding="utf-8")
-            subprocess.run(["clang", "-O1", "-Wall", "-Werror", str(c), "-o", str(exe)], check=True)
-            p = subprocess.run([str(exe)], capture_output=True, text=True)
-            self.assertEqual(p.returncode, 0, p.stdout)
 
     def test_the_row_says_what_runs(self) -> None:
         with tempfile.TemporaryDirectory() as td:

@@ -865,8 +865,15 @@ static void cv_gov_give_up(const char *why)
        cv_gov_n, cv_gov_meas ? "without" : "with", us / 10u, us % 10u);
 }
 static volatile uint32_t cv_gov_nm_cap;   /* MULTCAP, below: 0: none, 1: x2 */
+/* what the governor found on each motion source (cv_gov_route); the running one is in the variables themselves */
+typedef struct { uint32_t tier, bound, backoff, meas_backoff, kept_up, ceil, gap_tier; int32_t verdict, ceil_off; uint64_t gap_us; } cv_gov_src_t;
+#define CV_GOV_SRC_NEW { .tier = CV_GOV_FULL, .kept_up = 4u, .ceil = 4u, .gap_tier = 4u }
+static cv_gov_src_t cv_gov_srcs[2] = { CV_GOV_SRC_NEW, CV_GOV_SRC_NEW };
+static uint32_t cv_gov_src_n;      /* frames of the other source in a row, the verdict is not theirs yet; 0: it is */
+static uint32_t cv_gov_src_tier, cv_gov_src_rule;   /* meanwhile: the verdict's tier, and the one the rules made of it */
 static void cv_gov_reset(void)
 {
+    cv_gov_srcs[0] = cv_gov_srcs[1] = (cv_gov_src_t)CV_GOV_SRC_NEW; cv_gov_src_n = 0u;
     cv_gov_give_up("the governor starts again");
     cv_gov_nm_cap = 0u;
     if (cv_gov_own60_was) {   /* HFR60T: the end of the regime, or a reset inside it (canvas set up again): the tier of this
@@ -965,44 +972,73 @@ static uint32_t cv_gov_dearer(uint32_t t)
     if (t == CV_GOV_CHEAP && cv_gov_no_vec()) return CV_GOV_LITE;
     return t > CV_GOV_FULL ? t - 1u : t;
 }
-/* the motion source of the finished frame: 0 the own flow, 1 anything else (game vectors, pc-lite, c2). A trial or a
-   probe compares the period on one tier with another window; frames of another source in its window would be charged
-   to the tier (review), so a change of the source ends it: a probe on the tier below, a trial down on the cheaper
-   tier (the one it started from was measured too dear) */
+/* The motion source of the finished frame: 0 the own flow, 1 anything else (game vectors, pc-lite, c2). They run other passes:
+   what one costs says nothing about the other (console 2026-12-23: the own flow was judged too dear 0.2 s before the game's vectors
+   were confirmed, and the passes behind the vectors stayed on tier 1). So each source keeps its tier and what was found on it,
+   and one that was never judged starts on FULL. The verdict changes sides when the other source has held for a block of
+   frames; its frames before that run on the tier there is (where the rules without vectors below allow it) and are in no
+   window: a few frames without vectors leave the tier, the windows and a running trial alone. A change that holds ends a trial:
+   a probe on the tier below, a trial down on the cheaper tier (the one it started from was measured too dear) */
+static uint32_t cv_gov_rule_tier(void)   /* C236T2 / NOCHEAP: the tier for a frame of this source while the verdict says cv_gov_tier */
+{
+    if (!cv_gov_no_vec() || cv_gov_own60_was) return cv_gov_tier;   /* ROOM60: the room decides, CHEAP is a tier without vectors too */
+    if ((cv_gov_tier == CV_GOV_LITE || cv_gov_tier == CV_GOV_CHEAP) && !cv_gov_c236_dear && cv_gov_c236_route()) return CV_GOV_FULL;
+    return cv_gov_tier == CV_GOV_CHEAP ? (uint32_t)CV_GOV_LITE : cv_gov_tier;
+}
+static void cv_gov_src_swap(void)
+{
+    cv_gov_src_t *was = &cv_gov_srcs[cv_gov_route_id ^ 1u], *own = &cv_gov_srcs[cv_gov_route_id];
+    uint32_t t0 = cv_gov_tier;
+    if (t0 == cv_gov_src_rule) cv_gov_tier = cv_gov_src_tier;
+    cv_gov_give_up("the motion source changed");
+    if (cv_gov_probing) cv_gov_tier = cv_gov_trial_from;
+    cv_gov_probing = cv_gov_src_n = 0u;
+    *was = (cv_gov_src_t){ cv_gov_tier, cv_gov_bound, cv_gov_backoff, cv_gov_meas_backoff, cv_gov_kept_up, cv_gov_ceil, cv_gov_gap_tier,
+                           cv_gov_verdict, cv_gov_ceil_off, cv_gov_gap_us };
+    cv_gov_bound = own->bound; cv_gov_backoff = own->backoff; cv_gov_meas_backoff = own->meas_backoff; cv_gov_kept_up = own->kept_up;
+    cv_gov_ceil = own->ceil; cv_gov_gap_tier = own->gap_tier; cv_gov_verdict = own->verdict; cv_gov_ceil_off = own->ceil_off;
+    cv_gov_gap_us = own->gap_us;
+    cv_gov_tier = own->tier;
+    cv_gov_down(cv_gov_rule_tier(), sceKernelGetProcessTime());
+    if (cv_gov_tier != t0)
+        lg("CANVAS: budget governor: the motion source changed (%s): tier %u -> %u, what was found on this source\n",
+           cv_gov_no_vec() ? "own flow" : "vectors", t0, cv_gov_tier);
+}
 static void cv_gov_route(uint32_t r)
 {
-    if (r == cv_gov_route_id) return;
+    if (cv_gov_own60_was) cv_gov_src_n = 0u;
+    if (r == cv_gov_route_id) {
+        if (cv_gov_src_n && cv_gov_tier != CV_GOV_OFF && ++cv_gov_src_n > CV_GOV_WIN) cv_gov_src_swap();
+        return;
+    }
     cv_gov_route_id = r;
     cv_gov_cost[0] = cv_gov_cost[1] = cv_gov_cost[2] = 0u;   /* ROOM60: other passes, other cost */
     if (cv_gov_off_all) {   /* the verdict was on the other source's tiers */
         cv_gov_off_all = 0u; cv_gov_clear_win();
         lg("CANVAS: budget governor: the motion source changed: FG is no longer off for the session\n");
     }
-    if (cv_gov_trial || cv_gov_probing) {
-        cv_gov_give_up("the motion source changed");
-        if (cv_gov_probing) cv_gov_tier = cv_gov_trial_from;
-        cv_gov_trial = cv_gov_probing = 0u; cv_gov_clear_win();
+    if (cv_gov_own60_was) return;
+    if (cv_gov_src_n) {   /* back before the other one had held */
+        cv_gov_src_n = 0u;
+        if (cv_gov_tier == cv_gov_src_rule) cv_gov_tier = cv_gov_src_tier;
+        cv_gov_tier = cv_gov_rule_tier();   /* a step down meanwhile */
+        return;
     }
-    if (cv_gov_own60_was) return;   /* ROOM60: the room decides, CHEAP is a tier without vectors too */
-    /* C236T2 / NOCHEAP: frames without confirmed vectors never stay on CHEAP (tier 2): back to the 2.36 tier if a
+    cv_gov_src_n = 1u;
+    cv_gov_src_tier = cv_gov_tier;
+    /* C236T2 / NOCHEAP: frames without confirmed vectors never run on CHEAP (tier 2): back to the 2.36 tier if a
        vector-route step was never measured on the 2.36 tier, else tier 1 (LITE). */
-    if (cv_gov_no_vec() && (cv_gov_tier == CV_GOV_LITE || cv_gov_tier == CV_GOV_CHEAP) &&
-        !cv_gov_c236_dear && cv_gov_c236_route()) {
-        uint32_t prev = cv_gov_tier;
-        cv_gov_tier = CV_GOV_FULL;
-        cv_gov_bound = 0u; cv_gov_clear_win(); cv_gov_busy_clear();
+    cv_gov_src_rule = cv_gov_tier = cv_gov_rule_tier();
+    if (cv_gov_tier == CV_GOV_FULL && cv_gov_src_tier != CV_GOV_FULL)
         lg("CANVAS: budget governor: no game vectors: back to the 2.36 tier (tier %u was decided on the vector route, "
-           "never measured on the 2.36 tier)\n", prev);
-    } else if (cv_gov_no_vec() && cv_gov_tier == CV_GOV_CHEAP) {
-        cv_gov_tier = CV_GOV_LITE;
-        cv_gov_bound = 0u; cv_gov_clear_win(); cv_gov_busy_clear();
+           "never measured on the 2.36 tier)\n", cv_gov_src_tier);
+    else if (cv_gov_tier != cv_gov_src_tier)
         lg("CANVAS: budget governor: no game vectors: tier 2 -> 1 (CHEAP disabled without game vectors)\n");
-    }
 }
 /* after any governor decision on route 0: did it step from the 2.36 tier to its cheaper tier (a verdict on the tier) */
 static void cv_gov_c236_track(uint32_t t0)
 {
-    if (!cv_gov_c236_route()) return;
+    if (cv_gov_src_n || !cv_gov_c236_route()) return;
     if (cv_gov_tier == CV_GOV_FULL) cv_gov_c236_dear = 0u;
     else if (cv_gov_tier == CV_GOV_LITE && t0 != CV_GOV_LITE) cv_gov_c236_dear = 1u;
 }
@@ -1218,6 +1254,7 @@ static void cv_gov_sample(uint64_t now, uint32_t dt_us, uint32_t gpu_us, uint32_
         return;
     }
     if (dt_us < 4000u || dt_us > 100000u) return;
+    if (cv_gov_src_n && cv_gov_tier != CV_GOV_OFF) return;   /* cv_gov_route: a frame of the other motion source */
     cv_gov_dt[cv_gov_pos] = dt_us; cv_gov_gpu[cv_gov_pos] = gpu_us; cv_gov_slack[cv_gov_pos] = slack_us;
     cv_gov_holdr[cv_gov_pos] = cv_gov_tier == CV_GOV_OFF ? 0u : __atomic_load_n(&cv_gov_hold_now, __ATOMIC_RELAXED);
     cv_gov_pos = (cv_gov_pos + 1u) % CV_GOV_WIN;
