@@ -168,14 +168,17 @@ def parts():
     lin = lin[:lin.index("static inline void make_t_ex")] + sub(lin[lin.index("static inline void make_t_ex"):], "(1u << g_t6_bit_override)", "1u")
     lru = PACE[PACE.index("#define MID_LRU_MAX 4u"):PACE.index("// The pair flipped a (and then b when two)")]
     safe = lv.MAIN_SAFE_ACTIVATE
-    return dict(ring=ring, hook=hook, lin=lin, lru=lru, safe=safe)
+    g = MAIN.find("for (uint32_t m = 0u; n && m < nm_out; ++m)")
+    guard = "    " + MAIN[g:MAIN.index("\n", g)] if g >= 0 else ""
+    return dict(ring=ring, hook=hook, lin=lin, lru=lru, safe=safe, guard=guard)
 
 
 GLUE = r"""
 static int g_hfr_60_regime, g_hfr_60_probe, cv_gov_nm_cap, g_eff_mult, cv_plan_multi, g_mid_ready;
 static int plan_n = 3;
 static uint32_t slotplan_pair(int32_t h) { (void)h; return (uint32_t)plan_n; }
-static uint32_t hfr_fifo_wait(int32_t h, uint32_t n, int sp) { (void)h; (void)n; (void)sp; return 0u; }
+static void (*g_in_fifo_wait)(void), (*g_before_build)(void);
+static uint32_t hfr_fifo_wait(int32_t h, uint32_t n, int sp) { (void)h; (void)n; (void)sp; if (g_in_fifo_wait) g_in_fifo_wait(); return 0u; }
 """
 
 HOOK_STUBS = r"""
@@ -227,7 +230,7 @@ static void start(int nm, size_t one, size_t free_mb)
     for (int i = 0; i < nm; i++) { g_ext_va[i] = (uint8_t *)g_pre_mem + (size_t)i * one; g_buf[g_mbase + i] = (uint64_t)(uintptr_t)g_ext_va[i]; }
     g_ext_attr_slot = raw_sceVideoOutRegisterBuffers(1, g_mbase, g_ext_va, nm, &g_ext_attr);
     ASSERT(g_ext_attr_slot == 1);
-    g_sim_refused_cb = NULL;
+    g_sim_refused_cb = NULL; g_in_fifo_wait = g_before_build = NULL;
     g_pre_work = g_backing_buf; g_pre_work_phys = -1; g_pre_work_sz = 0x1000; g_work = (uint8_t *)g_pre_work;   /* the canvas pool outside game memory */
     ASSERT(raw_sceKernelAllocateDirectMemory(0, 0x40000000L, dm_free() - (free_mb << 20), 0x200000, 0, &hog) == 0);
     ASSERT(dm_avail(0x200000u) == free_mb << 20);
@@ -256,8 +259,13 @@ static void frame_build(void)
         for (uint32_t k = 0; k < m; k++) ASSERT(mids_i[k] != mids_i[m]);
         F.mids[m] = mids_i[m];
     }
+    if (g_before_build) g_before_build();
+    if (g_mem_hibernating) return;                   /* canvas_build refuses while the gate is closed */
+    uint32_t n = 1u;
+    cv_pending_seq = g_flips;                        /* canvas_build holds the buffers from here on */
+@GUARD@
+    if (!n) return;
     F.n = (int)nm_out; F.built = 1;
-    cv_pending_seq = g_flips;
     if (sp_on) slotplan_built(mids_i, nm_out);
 }
 static int frame_send(void)
@@ -384,7 +392,7 @@ static void test_memory(void)
     ASSERT(play(40) == 1 && g_nmid == 1 && g_ml_row == OPT_ML_NOMEM && dm_free() == 8u << 20);
     /* the allocation itself fails although the size looked free */
     start(1, ONE, 64);
-    play(1); g_out_hz = 120; g_cfg.fg_mult = 3; g_sim_alloc_fail = 1;
+    play(1); g_out_hz = 120; g_cfg.fg_mult = 3; g_sim_alloc_fail = 1; g_sim_flex_avail = 64u << 20;   /* a scan-out never goes to FlexibleMemory */
     while (g_sim_alloc_fail) { io(); world(100000); }
     ASSERT(g_ml_step == 0 && g_ml_row == OPT_ML_WAIT && g_nmid == 1);
     ASSERT(play(4) == 2);
@@ -493,14 +501,17 @@ static void test_valve(void)
     g_fg_submitting = 0;
     ASSERT(game_alloc(0x1000000, &p) == 0 && g_nmid == 1);
     ok();
-    /* the screen does not move: nothing is freed, the game waits once, and the memory goes back when the screen moves */
+    /* the screen does not move: nothing is freed, the game waits four times at most, and the memory goes back when the screen moves */
     grown();
     frame_build(); frame_send(); vo_stuck = 1;
     uint64_t t = T;
     ASSERT(game_alloc(0x1000000, &p) != 0 && T - t > 100000 && T - t < 300000 && g_nmid == 1 && dm_free() == 0 && vo_unregs == 0);
     t = T;
     for (int i = 0; i < 20; i++) { ASSERT(game_alloc(0x1000000, &p) != 0); io(); }
-    ASSERT(T - t < 1000 && dm_free() == 0 && vo_unregs == 0);
+    ASSERT(T - t < 3 * 200000 && dm_free() == 0 && vo_unregs == 0);   /* three more wait, then the requests only look */
+    t = T;
+    for (int i = 0; i < 20; i++) ASSERT(game_alloc(0x1000000, &p) != 0);
+    ASSERT(T == t);
     vo_stuck = 0; world(100000); io();
     ASSERT(dm_free() == 16u << 20 && g_ml_n == 0 && vo_unreg_in_use == 0 && strstr(g_said, "all added blocks freed")); ok();
     ASSERT(run(200) == 1);
@@ -782,6 +793,53 @@ static void test_close(void)
     for (int i = 0; i < 50; i++) { io(); world(100000); }
     ASSERT(vo_unregs == 0 && dm_free() == 16u << 20 && g_ml_n == 0);
 }
+/* the game takes the buffers back while the thread that flips waits for room in the queue (up to 100 ms) */
+static void take_in_wait(void) { long p; g_in_fifo_wait = NULL; ASSERT(game_alloc(0x1000000, &p) == 0); }
+/* that thread stands still with its buffers chosen, nothing built yet, while another one flips: they leave and are freed */
+static void gone_before_build(void)
+{
+    g_before_build = NULL;
+    g_cfg.fg_mult = 2; g_ml_step = ML_LEAVE;
+    ml_flip(1);
+    for (int i = 0; i < 40; i++) { world(100000); io(); }
+}
+static void test_stale_pair(void)
+{
+    grown();
+    g_in_fifo_wait = take_in_wait;
+    ASSERT(frame() == 0 && g_nmid == 1); ok();       /* frame_build stops at two equal buffers in one pair */
+    grown();
+    g_before_build = gone_before_build;
+    frame_build();
+    ASSERT(g_nmid == 1 && g_ml_n == 0 && dm_free() == 16u << 20 && !F.built && !cv_pending_seq);
+    ASSERT(frame_send() == 0 && run(5) == 1); ok();
+}
+static void leaves_soon(uint32_t us) { (void)us; if (++t2_n == 3) fg_submit_leave(); }
+static void moves_soon(uint32_t us) { (void)us; if (++t2_n == 40) vo_stuck = 0; }
+static void other_frees(uint32_t us) { (void)us; if (++t2_n == 790) { ml_put_away(300); } }
+static void test_no_false_refusal(void)
+{
+    long p;
+    /* a submit that once took longer than the valve waits: the next one is waited for again */
+    grown();
+    ASSERT(fg_submit_try_enter(1, 0) == 1 && game_alloc(0x1000000, &p) != 0 && g_nmid == 3);
+    fg_submit_leave();
+    g_mem_hibernating = 0;
+    ASSERT(fg_submit_try_enter(1, 0) == 1);
+    t2_n = 0; g_sim_usleep_cb = leaves_soon;
+    ASSERT(game_alloc(0x1000000, &p) == 0 && g_nmid == 1); ok();
+    /* the first request waited in vain, the screen moves 20 ms after the second one came */
+    grown();
+    frame_build(); frame_send(); vo_stuck = 1;
+    ASSERT(game_alloc(0x1000000, &p) != 0);
+    t2_n = 0; g_sim_usleep_cb = moves_soon;
+    ASSERT(game_alloc(0x1000000, &p) == 0 && vo_unreg_in_use == 0); ok();
+    /* the lock stays taken for longer than anybody waits, but the memory was freed meanwhile */
+    grown();
+    g_ml_lock = 1; ml_leave(0); t2_n = 0; g_sim_usleep_cb = other_frees;
+    ASSERT(game_alloc(0x1000000, &p) == 0 && g_ml_lock);   /* and it is still the other one's */
+    g_sim_usleep_cb = NULL; g_ml_lock = 0;
+}
 static void test_counted_once(void)
 {
     /* one block in use, the next one just taken, one shortage: x4 comes back after a minute */
@@ -835,7 +893,7 @@ static void test_idle(void)
 }
 static void test_submit_failed(void)
 {
-    /* a refused submit: its label never comes. The game waits once; ours leave when a later frame got through */
+    /* a refused submit: its label never comes. The game waits a bounded time; ours leave when a later frame got through */
     long p;
     grown();
     world(200000);
@@ -848,7 +906,7 @@ static void test_submit_failed(void)
     ASSERT(game_alloc(0x1000000, &p) != 0 && T - t < 300000 && vo_unregs == 0);
     t = T;
     for (int i = 0; i < 100; i++) ASSERT(game_alloc(0x1000000, &p) != 0);
-    ASSERT(T - t < 1000 && dm_free() == 0);
+    ASSERT(T - t < 3 * 200000 && dm_free() == 0);
     /* meanwhile the game registers its buffers again and a group in another format: ours of the start alone go with it */
     void *g[2] = { (void *)(uintptr_t)0xA00000000ull, (void *)(uintptr_t)0xA00800000ull }, *was[3];
     VoAttr hdr = at1080; hdr.format = 0x88000000u;
@@ -879,7 +937,7 @@ static void test_busy_once(void)
 int main(void)
 {
     test_want(); test_row();
-    test_two_threads(); test_first_block(); test_slots(); test_no_help(); test_game_releases(); test_close(); test_counted_once(); test_busy_once(); test_idle(); test_submit_failed();
+    test_two_threads(); test_first_block(); test_slots(); test_no_help(); test_game_releases(); test_close(); test_stale_pair(); test_no_false_refusal(); test_counted_once(); test_busy_once(); test_idle(); test_submit_failed();
     test_growth(); test_memory(); test_refused(); test_valve(); test_registers_again(); test_scan_kinds(); test_flag();
     printf("test_mids_live: PASS\n");
     return 0;
@@ -919,7 +977,7 @@ def main():
         + "static int sceKernelOpen(const char *p, int a, int b) { (void)a; (void)b; return f_text && strstr(p, \"mids_live\") ? 3 : -1; }\n"
         + "static long sceKernelRead(int fd, void *b, size_t n) { (void)fd; size_t k = strlen(f_text); if (k > n) k = n; memcpy(b, f_text, k); return (long)k; }\n"
         + "static int sceKernelClose(int fd) { (void)fd; return 0; }\n"
-        + "#define VCFG_DEV_REMOTE 1\n" + ML + "#undef VCFG_DEV_REMOTE\n" + HOOK_STUBS + P["hook"] + sub(TESTS, "@RING@", P["ring"])
+        + "#define VCFG_DEV_REMOTE 1\n" + ML + "#undef VCFG_DEV_REMOTE\n" + HOOK_STUBS + P["hook"] + sub(sub(TESTS, "@RING@", P["ring"]), "@GUARD@", P["guard"])
     )
     out = ROOT / "build" / "tests"
     out.mkdir(parents=True, exist_ok=True)
@@ -937,6 +995,7 @@ def main():
         assert hook.index("og2_tick(") < hook.index(call) < hook.index("on_sub_hibernation_gate(") < hook.index("fg_eff_mult_now()")
         gate = hook.index("if (!fg_submit_try_enter(can_fg8, hib_skip)) {")
         assert gate < hook.index("if (cv_built) canvas_submit_error(0);") < hook.index("return ", gate)
+    assert MAIN.count("if (nm_out > n_ring) nm_out = n_ring;") == 2 and MAIN.count("if (g_buf[mids_i[m]] != mids_va[m]) { canvas_submit_error(0); n = 0u; }") == 2
     assert MAIN.count("ml_flip(") == 2 and MAIN.count("ml_io_tick(") == 1
     assert len(re.findall(r"if \(g_canvas_mode && g_ml_at\) want = 1;", MAIN)) == 1
 

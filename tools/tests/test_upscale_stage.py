@@ -377,6 +377,8 @@ def main():
         use = [body.find(w) for w in ("canvas_build(", "canvas_build_multi(", "build_dcb_canvas_osd(", "int can_fg8 =", "build_dcb_flow8(")]
         miss = miss and 0 < i < min(u for u in use if u > 0) and len([u for u in use if u > 0]) >= 4
         miss = miss and "g_prev2_idx = g_prev_idx = 0xFFFFFFFFu;" in block and "pyr_cache_invalidate();" in block and raw in block and "return " in block
+        gate = body[body.find("if (on_sub_hibernation_gate("):i]   # hibernation must not flip our unwritten buffer as a finished one
+        miss = miss and "if (ups >= 0 && !(g_canvas_mode" in gate
         if "ups_late(" in block:
             miss = miss and block.find(raw) < block.find("== 0) ups_late(index);")
     print("ok  " if miss else "FAIL", "main.c: a buffer without our pass is flipped alone in both hooks, before any reader of it")
