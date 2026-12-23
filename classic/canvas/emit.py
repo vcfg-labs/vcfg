@@ -1411,6 +1411,15 @@ def _sf_mad3(k,p,q):
     d=[k.fn('fabs',k.fs(a,b)) for a,b in zip(p,q)]
     return k.fm(k.fa(k.fa(d[0],d[1]),d[2]),f(1/3))
 
+def subfix_still(k,cx,cy,gone=False):
+    """0..1: quarter cell (cx, cy) shows a real still overlay, proven by still_history4 (hud_anchor: + up to .5 per frame
+    pair in which the cell agrees between A and B, 0 at the first one that does not; -1 = a still, textured cell that
+    changed now, counted with gone). subfix needs it: one pixel that agrees between A and B is no proof. In moving
+    branches dark falls on dark and sky on sky everywhere, and each such pixel became a speck of the unmoved frame."""
+    h=k.read('still_history4',k.op('add',k.op('mul',cy,QW),cx))
+    if gone:h=k.fn('fabs',h)
+    return k.clampf(k.fm(k.fs(h,f(.35)),f(4)),0,1)
+
 def subfix_source_drop(k,s,cf0,cf1,au,av,bu,bv,ac,bc,dab,shA,shB,w_a,w_b,*,has_hist=True,has_box4=True,has_onesided_gate=True,rgb_fn=None):
     """Generalized static-overlay source tap drop (bit 8 subfix) composed with 981c248 periodic-plank safety gates.
     Caller must be inside a conflict-gated branch (moving & dab > 0.025).
@@ -1729,11 +1738,12 @@ def subfix_lean_dest_core(k,x,y,rgb,nt_q,label_in,tag=''):
     out=[k.v(f'phi float [{rgb[c]},%{label_in}],[{locked[c]},%sf_lcore{tag}]') for c in range(3)]
     return out,f'sf_lcore_done{tag}'
 
-def subfix_dest_core(k,s,u,v,cf0,cf1,au,av,bu,bv,rgb,d0,b0,moving,label_in,tag='',*,has_box4=True,rgb_fn=None,a0=None):
+def subfix_dest_core(k,s,u,v,cf0,cf1,au,av,bu,bv,rgb,d0,b0,moving,label_in,tag='',*,has_box4=True,rgb_fn=None,a0=None,still=None):
     """Generalized destination steady core lock (bit 8 subfix), guarded by high-frequency local contrast
     (hf_p), min(df_a,df_b) flow continuity (0 thin-pole FG holes), and opposite-slope symmetric-crossing
     rejection (da_y*db_y >= -1e-4 & da_x*db_x >= -1e-4) so moving periodic planks never crack.
-    has_box4=False avoids aliased b4 in pc_out & c2_out via 2-tap +-2px low-pass of b."""
+    has_box4=False avoids aliased b4 in pc_out & c2_out via 2-tap +-2px low-pass of b.
+    still(): subfix_still of the cell of p."""
     dm=_sf_mad3(k,b0,rgb)
     run_c=k.op('and',k.compare('olt',d0,f(.045),'float'),k.compare('ogt',dm,f(.028),'float'),'i1')
     k.e(f'  br i1 {run_c},label %sf_core{tag},label %sf_core_done{tag}')
@@ -1775,6 +1785,7 @@ def subfix_dest_core(k,s,u,v,cf0,cf1,au,av,bu,bv,rgb,d0,b0,moving,label_in,tag='
     spd=_sf_max(k,k.fm(_sf_max(k,k.fn('fabs',cf0),k.fn('fabs',cf1)),f(8)),f(1))
     not_thin=k.clampf(k.fm(k.fs(_sf_max(k,f(12),k.fm(spd,f(.35))),_sf_min(k,df_a,df_b)),
                            k.fn('amdgcn.rcp',_sf_max(k,f(6),k.fm(spd,f(.15))))),0,1)
+    if still is not None:moving=k.fm(moving,still())
     w_core=k.fm(k.fm(k.fm(core_s,core_m),k.fm(hf_p,same_sl)),k.fm(moving,not_thin))
     locked=[k.lerp(rgb[c],b0[c],w_core) for c in range(3)]
     k.e(f'  br label %sf_core_done{tag}')
