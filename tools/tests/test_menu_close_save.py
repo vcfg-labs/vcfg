@@ -356,12 +356,19 @@ static int part_f(void)
 }
 static int part_g(void)
 {
-    g_part = "U";   /* the row "Upscaler": Sharp unless told otherwise, saved only then, at work without a new start */
+    g_part = "U";   /* the row "Upscaler": Sharp unless told otherwise, at work without a new start */
     start(PROFILE); CHECK(g_cfg.upscaler == 1 && key("upscaler") == -1);
     g_us = OPT_US_ON; open_menu(); go(OPT_ROW_UPSCALER); CHECK(g_menu_edit.upscaler == 1); press(PAD_RIGHT); CHECK(!g_menu_edit.upscaler); press(PAD_LEFT); CHECK(g_menu_edit.upscaler == 1); press(PAD_LEFT);
     press(PAD_CIRCLE); io(4000); CHECK(g_saves == 1 && !g_menu_open && key("upscaler") == 0 && g_cfg.upscaler == 0);
     g_last_disk_hash = 0; g_cfg.upscaler = 1; cfg_reload_from_disk(1); CHECK(g_cfg.upscaler == 0);
-    open_menu(); go(OPT_ROW_UPSCALER); press(PAD_RIGHT); press(PAD_CIRCLE); io(4000); CHECK(key("upscaler") == -1 && g_cfg.upscaler == 1);
+    /* the default is written too since review 4 (14 a), it was left out until then: config.ini for all games may say something else */
+    open_menu(); go(OPT_ROW_UPSCALER); press(PAD_RIGHT); press(PAD_CIRCLE); io(4000); CHECK(key("upscaler") == 1 && g_cfg.upscaler == 1);
+    put_file("config.ini", "[bb_probe]\nrender_mode=1\nuncap_auto=1\nupscaler=0\n");
+    start(PROFILE); CHECK(g_cfg.render_mode == 1 && g_cfg.uncap_auto == 1 && !g_cfg.upscaler);
+    open_menu(); go(OPT_ROW_RENDER); press(PAD_LEFT); go(OPT_ROW_UNCAP); press(PAD_RIGHT); go(OPT_ROW_UPSCALER); press(PAD_RIGHT); press(PAD_CIRCLE); io(4000);
+    CHECK(!g_cfg.render_mode && !g_cfg.uncap_auto && g_cfg.upscaler == 1 && !key("render_mode") && !key("uncap_auto") && key("upscaler") == 1);
+    g_last_disk_hash = 0; cfg_reload_from_disk(1); CHECK(!g_cfg.render_mode && !g_cfg.uncap_auto && g_cfg.upscaler == 1);   /* the next start */
+    put_file("config.ini", 0);
     g_us = OPT_US_HIDDEN;
     g_part = "G";
     for (int cv = 0; cv < 2; cv++) for (int down = 0; down < 12 + cv; down++) {

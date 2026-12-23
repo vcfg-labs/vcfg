@@ -9291,14 +9291,15 @@ static void cfg_save_game_ini(void)
     fprintf(f, "target_hz = %d\n", save_hz);
     fprintf(f, "fg_mult = %d\n", (c.fg_mult >= 3 && c.fg_mult <= 5) ? c.fg_mult : 2);
     fprintf(f, "cv_gv = %d\n", c.cv_gv ? 1 : 0);
+    // every row is written, the default as well: a key that is missing here is taken from config.ini, and with it the old value
 #ifdef OPT_ROW_RENDER   // a host harness without opt_status.h has no such field
-    if (c.render_mode) fprintf(f, "render_mode = %d\n", c.render_mode);
+    fprintf(f, "render_mode = %d\n", c.render_mode);
 #endif
 #ifdef OPT_ROW_UNCAP
-    if (c.uncap_auto) fprintf(f, "uncap_auto = 1\n");
+    fprintf(f, "uncap_auto = %d\n", c.uncap_auto ? 1 : 0);
 #endif
 #ifdef OPT_ROW_UPSCALER
-    if (!c.upscaler) fprintf(f, "upscaler = 0\n");
+    fprintf(f, "upscaler = %d\n", c.upscaler ? 1 : 0);
 #endif
     if (c.overlay_only) fprintf(f, "overlay_only = 1\n");             // issue #41: kept by a menu save
     if (c.audio_fix_ini) fprintf(f, "audio_fix = %d\n", c.audio_fix);   // the user's audio_fix: a menu save must not drop it (the adapt latch would turn it off)
