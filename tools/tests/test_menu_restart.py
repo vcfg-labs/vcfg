@@ -6,6 +6,9 @@ as in io_thread. Cross held alone for two seconds on a row that wants a new star
 written, then one call of the system with the game's first program. No call: in another program of the game, on any other row,
 with any other button, let go in time, with a second button, held since another row, when the game stops reading the pad, while the
 output rate is asked about, when the settings cannot be written, while a save of the game is open. A refusal is said and the game goes on. Broken copies fail.
+Before the call everything is at rest (mr_rest): the message has been on three frames, nothing is generated, the display has read 60 Hz for
+two seconds without a break, the game's thread stands behind its last flip and the flips are through. A display that does not come back: no
+call, the game goes on. No step waits for ever, whatever does not answer.
 """
 import pathlib
 import re
@@ -53,14 +56,49 @@ static int ps4_stat(const char *p, Ps4Stat *st)
     st->st_dev = g_mounts >> i & 1u ? 100u + (uint32_t)i : 7u;
     return 0;
 }
-static void lg_drain(void) { g_drained++; g_mounts |= g_mount_late; }
+static void lg_drain(void) { g_drained++; }
+/* the game while the io thread waits: a flip every 33 ms, shown two refreshes later, until its thread is held; the GPU; a slow display */
+typedef struct { int flipPendingNum, gcQueueNum; } VoFlipStatus;
+static volatile uint64_t g_mr_hold_until;
+static int g_inject_on, g_mbuf_state, g_valve, g_gpu_busy, g_no_flips, g_stuck_flip, g_status_rc;   /* the two last: a flip that is never shown; the status cannot be read */
+static uint64_t g_flip_t, g_held_t, g_hz_ok_t, g_hz_bad_t, g_out_t, g_gpu_t; static int g_pending, g_hz_bad = -1;   /* the display reads g_hz_bad until g_hz_ok_t, and for 100 ms at g_hz_bad_t */
+static uint64_t g_seen_t, g_shown; static int g_call_pend, g_call_shown, g_call_valve; static uint64_t g_call_still, g_call_held;
+static void sceKernelUsleep(unsigned us)
+{
+    g_now += us;
+    if (g_now < g_mr_hold_until) { if (!g_held_t) g_held_t = g_now; } else g_held_t = 0;
+    while (g_now - g_flip_t >= 33000u) {
+        g_flip_t += 33000u;
+        if (g_flip_t + 1000000u < g_now) g_flip_t = g_now;
+        if (g_pending > g_stuck_flip) g_pending--;
+        if (!g_held_t && !g_no_flips) { g_flips++; if (g_pending < 2) g_pending++; if (!strcmp(g_osd_toast, "RESTARTING THE GAME") && !g_menu_open) g_shown++; }
+    }
+}
+static int read_flip_status(int h, VoFlipStatus *fs) { (void)h; if (g_status_rc) return g_status_rc; fs->flipPendingNum = g_pending; fs->gcQueueNum = g_pending ? 1 : 0; return 0; }
+static int valve_hibernate_and_drain_gpu(void) { g_valve++; g_gpu_t = g_now + 30000u; return 1; }
+static int g_mount_at_rest;                                                  /* a save begins while the flips run out */
+static int canvas_release_blocked(void) { if (g_mount_at_rest && g_mr_hold_until) g_mounts = 1u; return g_gpu_busy || g_now < g_gpu_t; }
 static int key(const char *k);
 static int32_t sceSystemServiceLoadExec(const char *path, char *const argv[])
 {
-    g_calls++; g_wanted_at = g_wanted; g_hz_at = g_out_hz; g_saved_at = key("render_mode") * 10 + g_drained;
+    g_calls++; g_wanted_at = g_wanted; g_hz_at = g_out_hz;
+    g_call_pend = g_pending; g_call_shown = (int)g_shown; g_call_valve = g_valve; g_call_still = g_now - g_out_t; g_call_held = g_held_t ? g_now - g_held_t : 0; g_saved_at = key("render_mode") * 10 + g_drained;
     if (strcmp(path, "/app0/eboot.bin") || argv) g_calls += 1000;
     return g_answer;
 }
+"""
+for a, b in (("static int hz_query_active(int v) { (void)v; return g_out_hz; }", "static int hz_query_active(int v);"),
+             ("static void hz_revert(void) { g_out_hz = 60; g_reverts++; }", "static void hz_revert(void);")):
+    assert STUBS.count(a) == 1
+    STUBS = STUBS.replace(a, b)
+STUBS += r"""
+static int hz_query_active(int v)
+{
+    (void)v;
+    if (g_now < g_hz_ok_t || (g_hz_bad_t && g_now - g_hz_bad_t < 100000u)) { g_out_t = g_now; return g_hz_bad; }
+    return g_out_hz;
+}
+static void hz_revert(void) { sceKernelUsleep(2500000); g_out_hz = 60; g_reverts++; g_out_t = g_now; g_mounts |= g_mount_late; }
 """
 PROGRAM = PROGRAM[:PROGRAM.index("static int part_a(void)")].replace("        menu_save_io(g_now);\n", "        menu_save_io(g_now);\n        menu_restart_io(g_now);\n") + r"""
 static void hold(uint32_t b, int ms) { for (; ms > 0; ms -= 20) { pad(b); io(20); } }
@@ -68,6 +106,7 @@ static void begin(void)
 {
     g_rm = OPT_RM_OPEN; g_uc = OPT_UC_OPEN; g_boot = 0; g_answer = 0;
     start(PROFILE);
+    g_mr_hold_until = 0; g_inject_on = 8; g_mbuf_state = 1; g_valve = g_gpu_busy = g_no_flips = g_stuck_flip = g_status_rc = g_pending = 0; g_hz_ok_t = g_hz_bad_t = 0; g_shown = 0; g_hz_bad = -1;
     g_calls = g_drained = g_hz_at = g_saved_at = g_told = g_wanted = g_wanted_at = 0; g_mounts = g_dirs = g_mount_late = 0; g_root = 1;
     open_menu();
 }
@@ -161,7 +200,27 @@ int main(void)
     waiting(); g_root = 0; hold(PAD_CROSS, 2100); CHECK(g_calls == 1); pad(0); waiting(); g_root = 0; g_mounts = 1u; hold(PAD_CROSS, 2100); CHECK(!g_calls); pad(0);
     waiting(); go(OPT_ROW_HZ); press(PAD_LEFT); press(PAD_CROSS); go(OPT_ROW_RENDER); CHECK(g_out_hz == 120);
     const int before = g_reverts; g_mounts = 1u; hold(PAD_CROSS, 2100); CHECK(!g_calls && g_reverts == before && g_out_hz == 120); pad(0);     /* the display is left alone */
-    g_mounts = 0; g_mount_late = 1u; open_menu(); go(OPT_ROW_RENDER); hold(PAD_CROSS, 2100); CHECK(!g_calls && g_reverts == before + 1 && !strcmp(g_osd_toast, "SAVING, WAIT")); pad(0); io(1000); CHECK(g_out_hz == 120);   /* it began while the display changed */
+    g_mr_hold_until = 0; g_mounts = 0; g_mount_late = 1u; open_menu(); go(OPT_ROW_RENDER); hold(PAD_CROSS, 2100); CHECK(!g_calls && g_reverts == before + 1 && !strcmp(g_osd_toast, "SAVING, WAIT")); pad(0); io(1000); CHECK(g_out_hz == 120);   /* it began while the display changed */
+
+    g_part = "9c at rest";
+#define AT120() do { waiting(); go(OPT_ROW_HZ); press(PAD_LEFT); press(PAD_CROSS); go(OPT_ROW_RENDER); CHECK(g_out_hz == 120); } while (0)
+    AT120(); hold(PAD_CROSS, 2100);
+    CHECK(g_calls == 1 && g_hz_at == 60 && g_call_still >= 2000000u && g_call_still < 2600000u && g_call_shown >= 3 && g_call_valve == 2 && !g_call_pend && g_call_held >= 30000u);
+    { uint32_t f = g_flips; sceKernelUsleep(5000000); CHECK(g_flips == f && g_out_hz == 60); }          /* the game's thread stays where it is ... */
+    sceKernelUsleep(6000000); { uint32_t f = g_flips; sceKernelUsleep(1000000); CHECK(g_flips > f); } pad(0);   /* ... but not for ever, should the system never end the program */
+    waiting(); hold(PAD_CROSS, 2100); CHECK(g_calls == 1 && g_call_shown >= 3 && g_call_valve == 1 && !g_call_pend && g_call_held >= 30000u); pad(0);   /* at 60 Hz: no two seconds */
+    waiting(); g_mbuf_state = 0; hold(PAD_CROSS, 2100); CHECK(g_calls == 1 && !g_call_valve); pad(0);                       /* nothing is generated in this start */
+    AT120(); g_hz_bad = 120; g_hz_ok_t = g_now + 8000000u; hold(PAD_CROSS, 2100); CHECK(g_calls == 1 && g_call_still >= 2000000u && g_hz_at == 60); pad(0);   /* it follows late */
+    AT120(); g_hz_bad_t = g_now + 5600000u; hold(PAD_CROSS, 2100); CHECK(g_calls == 1 && g_call_still >= 2000000u); pad(0);    /* it is away once more */
+    for (int bad = -1; bad <= 120; bad += 121) {                                                     /* it never comes back, or nobody can tell */
+        AT120(); g_hz_bad = bad; g_hz_ok_t = ~0ull; uint64_t t = g_now; hold(PAD_CROSS, 2100);
+        CHECK(!g_calls && !g_wanted && !g_mr_hold_until && !g_told && !strncmp(g_osd_toast, "RESTART REFUSED", 15) && g_now - t < 13000000u); pad(0); g_hz_ok_t = 0;
+        uint32_t f = g_flips; sceKernelUsleep(1000000); CHECK(g_flips > f); io(1000); CHECK(g_out_hz == 120);
+    }
+    static const struct { int *v; int to; } dead[] = { { &g_gpu_busy, 1 }, { &g_no_flips, 1 }, { &g_stuck_flip, 1 }, { &g_status_rc, -1 } };
+    for (int i = 0; i < 4; i++) { waiting(); *dead[i].v = dead[i].to; g_pending = 1; uint64_t t = g_now; hold(PAD_CROSS, 2100); CHECK(g_calls == 1 && g_now - t < 4000000u); pad(0); *dead[i].v = 0; }
+    waiting(); g_answer = -1; hold(PAD_CROSS, 2100); CHECK(g_calls == 1 && !g_mr_hold_until); { uint32_t f = g_flips; sceKernelUsleep(200000); CHECK(g_flips > f); } pad(0);
+    waiting(); g_mount_at_rest = 1; hold(PAD_CROSS, 2100); CHECK(!g_calls && !g_mr_hold_until && !strcmp(g_osd_toast, "SAVING, WAIT")); pad(0); g_mount_at_rest = 0;
 
     g_part = "10 the texts";
     const char *h[] = { opt_hints(0, opt_stat(OPT_READY, "please restart it")), opt_hints(1, opt_stat(OPT_READY, "")), opt_hints(1, opt_stat(OPT_READY, "please restart")), opt_hints(2, opt_stat(OPT_READY, "restart")), opt_hints(2, opt_stat(OPT_READY, 0)) };
@@ -213,19 +272,33 @@ M = [
     ("the answer to the rate", "(b & PAD_CROSS) && !asked;", "(b & PAD_CROSS);"),
     ("not saved", "    __atomic_store_n(&g_cfg_save_req, 1, __ATOMIC_RELEASE);\n    if (menu_save_io(now)) {", "    if (0) {"),
     ("a failed save", "if (menu_save_io(now)) {", "if (menu_save_io(now), 0) {"),
-    ("the display stays", "if (hz > 60) hz_revert();", ""),
+    ("the display stays", "        hz_revert();\n", ""),
+    ("no look at the display", "if (out != 60) since = t;", ""),
+    ("no two seconds", "#define MR_STILL_US 2000000ull", "#define MR_STILL_US 200000ull"),
+    ("no end of the look", "t - since < MR_STILL_US && t < end", "t - since < MR_STILL_US && (t < end || g_now < end + 100000000ull)"),
+    ("a display that is lost", "if (t - since < MR_STILL_US) {", "if (0) {"),
+    ("the message is not seen", "    while (g_flips + g_vo_submit_flips - f0 < 3u && sceKernelGetProcessTime() - t0 < MR_SEEN_US) sceKernelUsleep(5000);\n", ""),
+    ("it goes on generating", "    if (g_inject_on == 8 && g_mbuf_state == 1) (void)valve_hibernate_and_drain_gpu();   // comes back by itself (try_recover_hibernated_work_at)\n", ""),
+    ("it comes back", "        if (g_inject_on == 8 && g_mbuf_state == 1) (void)valve_hibernate_and_drain_gpu();   // it may have come back meanwhile\n", ""),
+    ("a GPU that never ends", " && sceKernelGetProcessTime() - t1 < MR_GPU_US", " && sceKernelGetProcessTime() - t1 < 50 * MR_GPU_US"),
+    ("the game's thread runs on", "t3 + MR_WAIT_US, __ATOMIC_RELEASE", "0, __ATOMIC_RELEASE"),
+    ("a flip on the way", "sceKernelGetProcessTime() - t3 < MR_IDLE_US", "0"),
+    ("a flip that never comes", "sceKernelGetProcessTime() - t3 < MR_IDLE_US", "sceKernelGetProcessTime() - t3 < 50 * MR_IDLE_US"),
+    ("a refused restart stands still", "    __atomic_store_n(&g_mr_hold_until, 0ull, __ATOMIC_RELEASE);\n", ""),
+    ("the thread runs into the end", "    if (r >= 0) return;", "    if (r >= 0) { g_mr_hold_until = 0; return; }"),
     ("the log is lost", "    lg_drain();\n", ""),
     ("in the middle of a save", '    if (mr_saving()) { mr_say("SAVING, WAIT"); return; }\n', ""),
-    ("a save that begins", "const int saving = mr_saving();", "const int saving = 0;"),
+    ("a save that begins", "const int saving = rest && mr_saving();", "const int saving = 0;"),
     ("the first folder only", "for (int i = 0; i < 16; i++) {", "for (int i = 0; i < 1; i++) {"),
     ("an empty folder", " || (known && st.st_dev == root.st_dev)) continue;", ") continue;"),
     ("no root, no save", "(known && st.st_dev == root.st_dev)", "(!known || st.st_dev == root.st_dev)"),
     ("taken for a death", "    ua_restarts();\n", ""),
-    ("nothing is said, the menu stays", '    mr_say(saving ? "SAVING, WAIT" : r < 0 ? "RESTART REFUSED: CLOSE + START GAME" : "RESTARTING THE GAME");\n', ""),
-    ("120 Hz in the game that ends", "r < 0 && hz > 60, __ATOMIC_RELEASE", "hz > 60, __ATOMIC_RELEASE"),
+    ("nothing is said, the menu stays", '    mr_say("RESTARTING THE GAME");\n', ""),
+    ("a refusal is not said", '    mr_say(saving ? "SAVING, WAIT" : "RESTART REFUSED: CLOSE + START GAME");\n', ""),
+    ("120 Hz in the game that ends", "r < 0 && hz > 60 ? HZ_ASKED : 0", "hz > 60 ? HZ_ASKED : 0"),
     ("a start that died", "    rm_wanted(1);", "    ;"),
-    ("a refusal", "if (r < 0) rm_wanted(0);", ""),
-    ("60 Hz after a refusal", "r < 0 && hz > 60, __ATOMIC_RELEASE", "0, __ATOMIC_RELEASE"),
+    ("a refusal", "    rm_wanted(0);\n", ""),
+    ("60 Hz after a refusal", "r < 0 && hz > 60 ? HZ_ASKED : 0", "0"),
 ]
 fail = False
 rc, out = run("restart", MAIN)
@@ -256,6 +329,8 @@ for ok, what in (
     ("if (os.hold == 2 && opt_wants_restart(cur)) vov_cpy(m.status, OPT_HOLD_WARNING" in osd and "vov_cpy(m.hints, opt_hints(os.hold, cur)" in osd, "the menu says it"),
     ("s->hold = g_mr_hold;" in MAIN, "the menu's state"),
     (not re.search(r"CUSA\d", RESTART), "no title in the code"),
+    (re.match(r"static void lock_hold\([^)]*\)\s*\{\s*mr_flip_wait\(\);", _fn(MAIN, "static void lock_hold(")) is not None, "the game's thread waits at the end of every flip hook, before the lock"),
+    ("sceKernelGetProcessTime() < until" in _fn(MAIN, "static void mr_flip_wait(void)"), "and not for ever"),
 ):
     if not ok:
         print("FAIL:", what)
