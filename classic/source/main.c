@@ -8329,6 +8329,8 @@ static void lock_even(void)
 
 static int shp_give_back(long s, long e, size_t len);   // upscale.h: 8 MB of ours that a refused request of the game gets first
 #define SHP_GIVE_BACK shp_give_back
+static size_t ups_not_ours(long start, size_t len);   // upscale.h: its DirectMemory is not the game's to release
+#define UPS_NOT_OURS ups_not_ours
 #include "mids_live.h"   // MIDS LIVE: the buffers x3 / x4 need, taken while the game runs
 
 // x2 of a 30 fps game at 120 Hz: a pair is 4 refreshes long and its generated frame stays on screen for 2 of them. This

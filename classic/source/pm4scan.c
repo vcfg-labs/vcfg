@@ -1440,6 +1440,10 @@ static void on_draw(pm4_frame_t *f)
             if (r) { r->draws++; r->wdraws++; rt_area(r, &t[i]); }
             if (r && zon) { r->zdraws++; r->wzdraws++; }
         }
+        if (f->nown) {   // an older picture is read by a pass over the whole screen: no depth, one or two targets
+            if (!zon && n && n <= 2) { scan_user_data(f, f->sh + SH_USER_DATA_PS_0, 1u, -1); scan_user_data(f, f->sh + SH_USER_DATA_VS_0, 0u, -1); }
+            for (int i = 0; i < n; i++) for (uint32_t k = 0; k < f->nown; k++) if (f->own[k] == t[i].base && !t[i].d.depth) f->own_drawn |= 1u << k;
+        }
         return;
     }
     uint64_t set = 0x9E3779B97F4A7C15ull, dset = 0x9E3779B97F4A7C15ull;
@@ -1568,6 +1572,7 @@ static void on_dispatch(pm4_frame_t *f)
     f->dispatches++;
     if (f->ncam_watch) cam_watch_step(f, 2u, f->sh + SH_COMPUTE_USER_DATA_0);
     if (rs_before(f, 0)) return;   // resumable walk: before the cursor (or the frame changed)
+    if (f->mode == PM4_SIZES && f->nown) scan_user_data(f, f->sh + SH_COMPUTE_USER_DATA_0, 2u, -1);
     if (f->mode & PM4_FULL) {
         uint32_t th0 = f->tsharp_hits;
         uint32_t ev_id = f->draws + f->dispatches;

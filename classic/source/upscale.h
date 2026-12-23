@@ -35,7 +35,7 @@
 // generated frames both come from the sharp one, and with "Soft" nothing runs. What has been sharpened carries a mark in its
 // alpha, which no screen shows: a game that shows a buffer again without drawing it anew (a pause, a loading picture) does not get
 // it sharper each time. A title that reads its last picture again is left alone (gv_own_read, as with "pre").
-// The 8 MB: DirectMemory as soon as 64 MB stay free besides, once the generator has its buffers; they go back when the game is
+// The 8 MB: DirectMemory as soon as 24 MB stay free besides, once the generator has its buffers; they go back when the game is
 // refused memory (shp_give_back). Else 8 MB of the netpool, if the start had a render mode. LOG_DIR/sharpen: "0" = off, another
 // number = percent of the usual strength; wins over the row.
 //
@@ -282,6 +282,8 @@ static struct {
     uint32_t small;                    // SHARED: VideoOut shows UPS_SMALL_W x H at this pitch in the buffers `show`, 0 = the game's as fgame
     void **show;                       // fsrc, or flow when the game's are too small for that
     void *flow[UPS_FRONT_MAX];         // ours of UPS_SMALL_BYTES, made when VideoOut has refused a set below that size
+    long low_phys;
+    int idle;                          // SHARED: frame generation is off, our picture is not made
     int half;                          // a start with a set below 1280x720 can show a picture, too (0 = not known, or no memory)
     uint32_t own_w, own_h;             // size of the game's own set, taken or not
     int no;                            // OPT_US_*: why it was not taken, 0 = nothing was asked of us
@@ -300,7 +302,8 @@ static struct {
 
 // SHARPEN, the set of the game on the screen
 #define SHP_BYTES 0x800000u
-#define SHP_DM 0x6000000u               // DirectMemory with less than this free before the generator: three of its frames, ours, 64 MB
+#define SHP_KEEP 0x1800000u             // DirectMemory left free besides ours: two more frames of the generator and what mids_live.h leaves. Ours goes back when asked for
+#define SHP_DM 0x3800000u               // with less than this free before the generator the netpool is asked: three of its frames, ours, SHP_KEEP
 #define SHP_FLIPS 600u                 // no DirectMemory before: the generator comes first (frame 120, or a little later)
 static struct {
     uint64_t src[16];                  // the game's buffers of 1920x1080 by index, 0 = not one we can work on
@@ -333,7 +336,7 @@ static void ups_memory_back(void *m, long phys, uint32_t n)
     own_alloc_dec();
 }
 // DirectMemory the display can show, from the top of the game's range. NULL = nothing is kept.
-static void *ups_direct(size_t need, long *phys_out)
+static void *ups_direct(size_t need, long *phys_out, int clear)
 {
     size_t range = sceKernelGetDirectMemorySize();
     long top = (long)(range & ~(size_t)0x1FFFFFu), phys = 0;
@@ -346,14 +349,14 @@ static void *ups_direct(size_t need, long *phys_out)
         if (r != 0 || !m) { sceKernelReleaseDirectMemory(phys, need); m = NULL; }
     }
     own_alloc_dec();
-    if (m) memset(m, 0, need);
+    if (m && clear) memset(m, 0, need);
     *phys_out = phys;
     return m;
 }
 // n buffers of 8 MB in the game's DirectMemory and the control block with the shader. NULL = nothing is kept.
 static void *ups_memory(uint32_t n, long *phys, uint8_t **ctl)
 {
-    void *m = ups_direct((size_t)n * ups_buf_bytes(), phys);
+    void *m = ups_direct((size_t)n * ups_buf_bytes(), phys, 1);
     *ctl = m ? ups_control() : NULL;
     if (m && !*ctl) { ups_memory_back(m, *phys, n); m = NULL; }
     return m;
@@ -411,6 +414,8 @@ static int uns_now(void)
 // SHARPEN: for which mode the frame is made sharper now, 0 = not at all.
 static int shp_mode(void) { return g_shp.pct >= 0 ? g_shp.pct ? rm_now() : 0 : g_cfg.upscaler ? rm_now() : 0; }
 static uint32_t shp_pct(void) { return g_shp.pct > 0 ? (uint32_t)g_shp.pct : 100u; }
+// The alpha of what has been sharpened: two bits of it in 2_10_10_10, else eight.
+static float shp_mark(void) { return g_t_dfmt == 9u ? 1.0f / 3.0f : 254.0f / 255.0f; }
 // The pass of the game's buffer idx into ours, written into the slot. `wait` = 7 dwords before the dispatch. Returns dwords.
 static uint32_t ups_pass(uint32_t **q, uint32_t slot, uint32_t seq, uint32_t idx, const uint32_t wait[7])
 {
@@ -434,9 +439,10 @@ static uint32_t ups_pass(uint32_t **q, uint32_t slot, uint32_t seq, uint32_t idx
     if (pre) {   // the game's picture sharpened into ours, copied back, then our pass from there
         uint64_t mid = (uint64_t)(uintptr_t)g_ups.fdst[idx];
         uint32_t *t2 = (uint32_t *)(void *)(sb + UPS_SLOT_T2), *t3 = (uint32_t *)(void *)(sb + UPS_SLOT_T3);
-        ups_fill_table(t2, src, a->width, a->height, a->pitchInPixel, mid, a->width, a->height, a->pitchInPixel, tile_idx_now(), 200u, 0);
+        ups_fill_table(t2, src, a->width, a->height, a->pitchInPixel, mid, a->width, a->height, a->pitchInPixel, tile_idx_now(), 0u, 0);
         ups_fill_table(t3, mid, a->width, a->height, a->pitchInPixel, src, a->width, a->height, a->pitchInPixel, tile_idx_now(), 80u, 0);
         t2[28] = 3u; t3[28] = 4u;
+        ((float *)(void *)t2)[22] = ((float *)(void *)t3)[29] = shp_mark();   // a frame shown again is not sharpened again
         ((float *)(void *)t2)[29] = -0.0768f; ((float *)(void *)t2)[30] = -0.0053f; ((float *)(void *)t2)[31] = 0.0174f;
     }
     if (g_ups.small)
@@ -444,7 +450,7 @@ static uint32_t ups_pass(uint32_t **q, uint32_t slot, uint32_t seq, uint32_t idx
                        (uint64_t)(uintptr_t)g_ups.show[idx], UPS_SMALL_W, UPS_SMALL_H, g_ups.small, tile_idx_now(), 50u, 0);
     for (int i = 0; i < 4; i++) ((volatile uint64_t *)(void *)(sb + 0x80u))[i] = 0;
     *q = (uint32_t *)(void *)(sb + UPS_SLOT_DCB);
-    return ups_build(*q, (uint64_t)(uintptr_t)g_ups.ctl, slot, seq, src, a->pitchInPixel * rows * 4u, wait, pre ? prerun : run, pre ? 3u : g_ups.small ? 2u : 1u);
+    return ups_build(*q, (uint64_t)(uintptr_t)g_ups.ctl, slot, seq, src, a->pitchInPixel * rows * 4u, wait, pre ? prerun : run, pre ? g_ups.idle ? 2u : 3u : g_ups.small ? 2u : 1u);
 }
 // SHARPEN: the game's buffer idx into the 8 MB at mem, sharper, and back with the mark.
 static uint32_t shp_pass(uint32_t **q, uint32_t slot, uint32_t seq, uint32_t idx, const uint32_t wait[7])
@@ -454,7 +460,7 @@ static uint32_t shp_pass(uint32_t **q, uint32_t slot, uint32_t seq, uint32_t idx
     uint32_t *t = (uint32_t *)(void *)sb, *t2 = (uint32_t *)(void *)(sb + UPS_SLOT_T2);
     const VoAttr *a = &g_shp.a;
     const uint64_t src = g_shp.src[idx], mem = g_shp.at;
-    const float mark = g_t_dfmt == 9u ? 1.0f / 3.0f : 254.0f / 255.0f;   // two bits of alpha there, eight here
+    const float mark = shp_mark();
     ups_fill_table(t, src, UPS_OUT_W, UPS_OUT_H, a->pitchInPixel, mem, UPS_OUT_W, UPS_OUT_H, UPS_OUT_W, tile_idx_now(), 0u, 0);
     ups_fill_table(t2, mem, UPS_OUT_W, UPS_OUT_H, UPS_OUT_W, src, UPS_OUT_W, UPS_OUT_H, a->pitchInPixel, tile_idx_now(), 0u, 0);
     ((float *)(void *)t)[22] = mark;
@@ -515,6 +521,16 @@ static void ups_place(void)
     g_ups.pooled = in;
     g_ups.ts_sum = 0; g_ups.ts_n = 0; g_ups.ts_max = 0; g_ups.cal_ts = 0;
 }
+// SHARED with frame generation off: only generated frames are made of our picture, so it is not made. 1 = no pass at all, the game's
+// frame goes out as it is; with "pre" the game's own picture is still sharpened. Where VideoOut shows our picture made smaller it
+// is needed. Back on: ours holds an old picture, the next frame has no partner.
+static int ups_idle(void)
+{
+    const int was = g_ups.idle;
+    g_ups.idle = g_ups.shared && !g_ups.small && !g_cfg.framegen;
+    if (was && !g_ups.idle) { pyr_cache_invalidate(); g_prev2_idx = g_prev_idx = 0xFFFFFFFFu; }
+    return g_ups.idle && !ups_pre_now();
+}
 // FRONT, top of flip_inner_ex: 1 = the caller goes on with L; the index stays, it is our buffer's. 0 = not a flip of ours.
 // -1 = our pass is not in this flip, so our buffer still holds the picture of its last turn, 2 to 4 frames old: the caller
 // makes nothing from it, sends the frame alone, then ups_late. (Never another index instead: the game's next list waits until
@@ -523,6 +539,7 @@ static int ups_front_take(UpsList *L, int32_t handle, uint32_t *count, void **dc
 {
     if (handle != g_ups.handle || idx >= g_ups.fn) return 0;
     ups_place();
+    if (ups_idle()) return 0;
     if (*count && *count <= GV_MAXE - 2u && ups_insert(L, count, dcb, dcbSz, ccb, ccbSz, handle, idx)) return 1;
     g_ups.missed++;
     return -1;
@@ -557,6 +574,7 @@ static int ups_front_vout(int32_t handle, uint32_t idx)
 {
     if (handle != g_ups.handle || idx >= g_ups.fn) return 0;
     ups_place();
+    if (ups_idle()) return 0;
     volatile uint64_t *ts = ups_send(idx);
     for (uint64_t t0 = sceKernelGetProcessTime(); ts && (uint32_t)ts[3] == 0u && sceKernelGetProcessTime() - t0 < 40000u;) sceKernelUsleep(100);
     if (ts && (uint32_t)ts[3] != 0u) return 0;
@@ -578,7 +596,7 @@ static uint64_t shp_room(uint32_t flips)
     if (g_shp.backs || flips < SHP_FLIPS || flips - g_shp.last < 64u) return 0;
     g_shp.last = flips;
     long phys = 0;
-    if (dm_avail(0x200000u) < (size_t)SHP_BYTES + UPS_KEEP_FREE || !(va = (uint8_t *)ups_direct(SHP_BYTES, &phys))) return 0;
+    if (dm_avail(0x200000u) < (size_t)SHP_BYTES + SHP_KEEP || !(va = (uint8_t *)ups_direct(SHP_BYTES, &phys, 0))) return 0;   // not cleared: written before it is read
     g_shp.phys = phys;
     __atomic_store_n(&g_shp.va, va, __ATOMIC_SEQ_CST);
     lg("SHARPEN: 8 MB of DirectMemory at flip %u, 0x%zx left free\n", flips, dm_avail(0x200000u));
@@ -591,7 +609,7 @@ static int shp_can(int32_t handle, uint32_t idx)
         if (dm_avail(0x200000u) < SHP_DM && !g_cv_c236) g_ups_pool_want = 1;   // the 2.36 tier comes first there
     }
     if (!(g_shp.mode = shp_mode()) || idx >= 16u || !g_shp.src[idx] || handle != g_shp.handle || g_is_neo > 0) return 0;
-    if (!g_shp.own) { g_shp.own = 1; gv_set_own((void *const *)(void *)g_shp.src, 4u); }
+    if (!g_shp.own) { g_shp.own = 1; gv_set_own((void *const *)(void *)g_shp.src, 16u); }
     if (!g_ups.ctl) g_ups.ctl = ups_control();
     return g_ups.ctl && !gv_own_read();
 }
@@ -618,7 +636,18 @@ static int shp_vout(int32_t handle, uint32_t idx)
     __atomic_store_n(&g_shp.in, 0, __ATOMIC_SEQ_CST);
     for (uint64_t t0 = sceKernelGetProcessTime(); ts && (uint32_t)ts[3] == 0u && sceKernelGetProcessTime() - t0 < 40000u;) sceKernelUsleep(100);
     if (ts) g_shp.done = flips;
-    return 0;
+    if (!ts || (uint32_t)ts[3] != 0u) return 0;   // not sent: the game's frame as it is
+    g_ups.missed++;
+    return -1;                                     // still writing: as in ups_front_vout
+}
+// How much of a range the game releases lies in front of DirectMemory of ours: the rest is not the game's (debug_hooks.h, any thread).
+static size_t ups_not_ours(long start, size_t len)
+{
+    const long at[3] = { g_shp.va ? g_shp.phys : 0, g_ups.mem && !g_ups.shared ? g_ups.phys : 0, g_ups.flow[0] ? g_ups.low_phys : 0 };
+    const size_t sz[3] = { SHP_BYTES, (size_t)g_ups.fmax * ups_buf_bytes(), (size_t)g_ups.fmax * UPS_SMALL_BYTES };
+    for (int i = 0; i < 3; i++)
+        if (at[i] && start < at[i] + (long)sz[i] && start + (long)len > at[i]) len = at[i] > start ? (size_t)(at[i] - start) : 0u;
+    return len;
 }
 // The game was refused DirectMemory (debug_hooks.h), any thread: 1 = ours is back, ask again. No new pass gets it from here on;
 // the ones under way have to be through. A GPU that does not get there in 100 ms: ours stays, nothing is freed under it. Not for a
@@ -653,7 +682,7 @@ static int ups_low(void)   // the buffers of 1280x720, once; 0 = no memory
 {
     long phys = 0;
     uint8_t *m = g_ups.flow[0];
-    if (!m && dm_avail(0x200000u) >= (size_t)g_ups.fmax * UPS_SMALL_BYTES + UPS_KEEP_SMALL) m = ups_direct((size_t)g_ups.fmax * UPS_SMALL_BYTES, &phys);
+    if (!m && dm_avail(0x200000u) >= (size_t)g_ups.fmax * UPS_SMALL_BYTES + UPS_KEEP_SMALL) { m = ups_direct((size_t)g_ups.fmax * UPS_SMALL_BYTES, &phys, 1); g_ups.low_phys = phys; }
     for (uint32_t i = 0; m && i < g_ups.fmax; i++) g_ups.flow[i] = m + (size_t)i * UPS_SMALL_BYTES;
     return m != NULL;
 }
@@ -834,7 +863,7 @@ static int ups_row(int want, int boot, int rm)
         return shp_pool() || g_shp.va ? OPT_US_CHECK : !g_cfg.framegen ? OPT_US_FG : g_shp.asked ? OPT_US_NOMEM : OPT_US_RESTART;   // the pool comes with the canvas
     }
     if (g_ups.undo)
-        return g_ups.undo_soft >= 0 ? OPT_US_FILE : g_uns_verdict == 2 ? OPT_US_ON : g_ups.undo_said == 2 ? OPT_US_REST : g_ups.undo_said ? OPT_US_ON : OPT_US_CHECK;
+        return g_ups.undo_soft >= 0 || (g_uns_verdict == 2 && g_shp.pct >= 0) ? OPT_US_FILE : g_uns_verdict == 2 ? rm_now() ? OPT_US_ON : want ? OPT_US_WAIT : OPT_US_SCALE : g_ups.undo_said == 2 ? OPT_US_REST : g_ups.undo_said ? OPT_US_ON : OPT_US_CHECK;
     if (g_ups.file) return OPT_US_FILE;
     if (!g_ups.shared) return OPT_US_ON;
     if (!UPS_PRE_ROW) return OPT_US_LATER;
@@ -887,7 +916,7 @@ static void ups_io(uint64_t now)
     if (__atomic_load_n(&g_ups.line_ready, __ATOMIC_ACQUIRE)) {
         lg("UPSCALE front: GPU %.3f ms avg %.3f max per pass (%u passes, %ux%u -> 1080p, c %u/100%s) | upscaled %u, without a flip tail %u, flips without our pass %u | our picture in %s\n",
            (double)g_ups.line_avg, (double)g_ups.line_max, g_ups.line_n, g_ups.fn ? g_ups.fgame.width : UPS_OUT_W, g_ups.fn ? g_ups.fgame.height : UPS_OUT_H,
-           g_ups.c100, !g_ups.fn ? ", sharpened in the game's buffer" : ups_pre_now() ? ", sharpened first, then as the display controller" : ups_as_vout() ? ", as the display controller" : ups_own() ? ", 20 texels" : !g_ups.undo ? "" : uns_now() ? ", the game's scaler undone" : ", the frame as it is", g_ups.shown, g_ups.no_tail, g_ups.missed, !g_ups.fn ? g_shp.va ? "8 MB of DirectMemory" : "8 MB of the netpool" : !g_ups.shared ? "DirectMemory" : g_ups.pooled ? "the netpool" : "FlexibleMemory");
+           g_ups.c100, !g_ups.fn ? ", sharpened in the game's buffer" : ups_pre_now() ? ", sharpened first, then as the display controller" : ups_as_vout() ? ", as the display controller" : ups_own() ? ", 20 texels" : !g_ups.undo ? "" : uns_now() ? ", the game's scaler undone" : g_uns_verdict == 2 && g_ups.undo_soft < 0 && shp_mode() ? ", sharpened" : ", the frame as it is", g_ups.shown, g_ups.no_tail, g_ups.missed, !g_ups.fn ? g_shp.va ? "8 MB of DirectMemory" : "8 MB of the netpool" : !g_ups.shared ? "DirectMemory" : g_ups.pooled ? "the netpool" : "FlexibleMemory");
         __atomic_store_n(&g_ups.line_ready, 0u, __ATOMIC_RELEASE);
     }
     if (now < next) return;

@@ -525,14 +525,16 @@ static mv_cand_t g_mvc[MV_NC]; static int g_mvc_n = 0;       // IO thread
 #include "scene.h"
 static scene_t g_scene, g_scene_next;
 static volatile uint32_t g_scene_wh = 0;   // width << 16 | height of a scaled scene, 0 = the scan-out size (any thread)
-static uint64_t g_own[4];
-static volatile uint32_t g_nown, g_own_read;
+static uint64_t g_own[16];
+static volatile uint32_t g_nown, g_own_read, g_own_looks;   // the last: how many frames of the scene are still to be looked at for that (gvlook.h)
+#define GV_OWN_LOOKS 6u   // 3, 6, 12, 24, 48 and 96 seconds apart
 void gv_set_own(void *const *bufs, uint32_t n)
 {
     __atomic_store_n(&g_nown, 0u, __ATOMIC_RELEASE);
     __atomic_store_n(&g_own_read, 0u, __ATOMIC_RELEASE);
-    for (uint32_t i = 0; i < n && i < 4u; i++) g_own[i] = (uint64_t)(uintptr_t)bufs[i];
-    __atomic_store_n(&g_nown, n > 4u ? 4u : n, __ATOMIC_RELEASE);
+    for (uint32_t i = 0; i < n && i < 16u; i++) g_own[i] = (uint64_t)(uintptr_t)bufs[i];
+    __atomic_store_n(&g_nown, n > 16u ? 16u : n, __ATOMIC_RELEASE);
+    __atomic_store_n(&g_own_looks, GV_OWN_LOOKS, __ATOMIC_RELEASE);
 }
 int gv_own_read(void) { return __atomic_load_n(&g_own_read, __ATOMIC_ACQUIRE) != 0u; }
 uint32_t gv_scene_wh(void) { return __atomic_load_n(&g_scene_wh, __ATOMIC_ACQUIRE); }

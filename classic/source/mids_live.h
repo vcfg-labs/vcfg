@@ -263,8 +263,12 @@ static void ml_closed(int32_t handle)
 }
 
 // How much of a range the game releases lies in front of the first added block in it: the rest is not the game's.
+#ifndef UPS_NOT_OURS
+#define UPS_NOT_OURS(start, len) (len)   // a host harness without upscale.h
+#endif
 static size_t ml_not_ours(long start, size_t len)
 {
+    len = UPS_NOT_OURS(start, len);
     for (int i = 0; i < ML_BLOCKS; i++)
         if (g_ml[i].va && start < g_ml[i].phys + (long)g_ml[i].sz && start + (long)len > g_ml[i].phys)
             len = g_ml[i].phys > start ? (size_t)(g_ml[i].phys - start) : 0u;
