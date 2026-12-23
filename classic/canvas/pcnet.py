@@ -1498,7 +1498,7 @@ def pc_out(k, s):
     # a source is dropped only where the history of its cell proves a still overlay
     cell_at = lambda qx, qy: (k.op('lshr', _near(k, qx, FW), 2), k.op('lshr', _near(k, qy, FH), 2))  # noqa: E731
     shA = k.fm(shA, subfix_still(k, *cell_at(b1x, b1y), gone=True))
-    shB = k.fm(shB, subfix_still(k, *cell_at(q1x, q1y), gone=True))
+    shB = k.fm(shB, subfix_still(k, *cell_at(q1x, q1y)))
     c_a1 = _rgb(k, 'a', b1x, b1y)
     c_b1 = _rgb(k, 'b', q1x, q1y)
     dab_pc = _sf_mad3(k, c_a1, c_b1)
@@ -1519,7 +1519,7 @@ def pc_out(k, s):
     cf1_pc = k.channel(cf, 1)
     da_pc, db_pc, sm_pc = subfix_source_drop(
         k, s, cf0_pc, cf1_pc, au_pc, av_pc, bu_pc, bv_pc, c_a1, c_b1, dab_pc, shA, shB,
-        k.fm(wa_sum, inv_ws), k.fm(wb_sum, inv_ws), has_hist=False, has_box4=False,
+        k.fm(wa_sum, inv_ws), k.fm(wb_sum, inv_ws), has_hist=True, has_box4=False,
         rgb_fn=lambda side, su, sv: _rgb_uv(k, side, su, sv), has_onesided_gate=False,
     )
     a0_sf = _rgb_at(k, 'a', x, y)

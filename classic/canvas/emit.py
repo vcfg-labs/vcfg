@@ -1423,13 +1423,13 @@ def subfix_still(k,cx,cy,gone=False):
     if gone:h=k.fn('fabs',h)
     return k.clampf(k.fm(k.fs(h,f(.35)),f(4)),0,1)
 
-def subfix_still_uv(k,u,v,gone=True):
+def subfix_still_uv(k,u,v,gone=False):
     """subfix_still of the cell under texture coordinate (u, v)"""
     cx=k.cast('fptosi',k.clampf(k.fm(u,f(QW)),0,QW-1),'float','i32')
     cy=k.cast('fptosi',k.clampf(k.fm(v,f(QH)),0,QH-1),'float','i32')
     return subfix_still(k,cx,cy,gone)
 
-def subfix_source_drop(k,s,cf0,cf1,au,av,bu,bv,ac,bc,dab,shA,shB,w_a,w_b,*,has_hist=True,has_box4=True,has_onesided_gate=True,rgb_fn=None):
+def subfix_source_drop(k,s,cf0,cf1,au,av,bu,bv,ac,bc,dab,shA,shB,w_a,w_b,*,has_hist=True,has_box4=True,has_onesided_gate=True,rgb_fn=None,bar=None):
     """Generalized static-overlay source tap drop (bit 8 subfix) composed with 981c248 periodic-plank safety gates.
     Caller must be inside a conflict-gated branch (moving & dab > 0.025).
     has_box4=False avoids aliased a4/b4 in pc_out & c2_out (overwritten by h1/lg0/lg1) via 2-tap +-2px low-pass.
@@ -1523,8 +1523,14 @@ def subfix_source_drop(k,s,cf0,cf1,au,av,bu,bv,ac,bc,dab,shA,shB,w_a,w_b,*,has_h
         conf_981=k.clampf(k.fm(k.fs(dab,f(.045)),f(1/.045)),0,1)
         ca_1s=ca_eg if has_box4 else hf_a
         cb_1s=cb_eg if has_box4 else hf_b
-        d1a=k.fm(k.fm(conf_981,k.clampf(k.fm(k.fs(f(.035),sa_px),f(1/.020)),0,1)),k.fm(ca_1s,shA))
-        d1b=k.fm(k.fm(conf_981,k.clampf(k.fm(k.fs(f(.035),sb_px),f(1/.020)),0,1)),k.fm(cb_1s,shB))
+        # bar: the motion ramps without the still history. The 981c248 bar then also judges two-sided warps, as the
+        # bit-7 rule does with bit 8 off: a source with no proven still overlay keeps that protection
+        mA,mB=bar if bar is not None else (shA,shB)
+        d1a=k.fm(k.fm(conf_981,k.clampf(k.fm(k.fs(f(.035),sa_px),f(1/.020)),0,1)),k.fm(ca_1s,mA))
+        d1b=k.fm(k.fm(conf_981,k.clampf(k.fm(k.fs(f(.035),sb_px),f(1/.020)),0,1)),k.fm(cb_1s,mB))
+        if bar is not None:
+            da_2s=_sf_max(k,da_2s,k.fm(d1a,k.fs(f(1),d1b)))
+            db_2s=_sf_max(k,db_2s,k.fm(d1b,k.fs(f(1),d1a)))
         def _hud_hist(su,sv):
             h=k.tex('hud',su,sv,True,7)
             hv=_sf_max(k,k.channel(h,1),k.channel(h,2))
@@ -1552,7 +1558,7 @@ def subfix_quarter_eval(k,s,x,y,q,w_a,w_b,*,flow_mode='corrected',hist_ch2=True)
     shA=k.clampf(k.fm(k.fs(k.fm(_sf_max(k,k.fn('fabs',q[0]),k.fn('fabs',q[1])),f(4)),f(2)),f(.5)),0,1)
     shB=k.clampf(k.fm(k.fs(k.fm(_sf_max(k,k.fn('fabs',q[2]),k.fn('fabs',q[3])),f(4)),f(2)),f(.5)),0,1)
     sf_mov=_sf_max(k,shA,shB)
-    ga,gb=subfix_still_uv(k,au,av),subfix_still_uv(k,bu,bv)
+    ga,gb=subfix_still_uv(k,au,av,True),subfix_still_uv(k,bu,bv)
     shA,shB=k.fm(shA,ga),k.fm(shB,gb)
     a4_qa=k.tex('a4',au,av,True,7)
     b4_qb=k.tex('b4',bu,bv,True,7)
@@ -2025,10 +2031,11 @@ def gather(k,s,post=None):
             k.e(f'  br i1 {run_sf},label %sf_conf,label %sf_conf_alt')
             k.e('sf_conf:')
             if gfix is not None:
-                shA=k.fm(shA,subfix_still_uv(k,au,av))
-                shB=k.fm(shB,subfix_still_uv(k,bu,bv))
+                still_a=k.fm(shA,subfix_still_uv(k,au,av,True))
+                still_b=k.fm(shB,subfix_still_uv(k,bu,bv))
                 # gmv_gather: full SUB2 source drop + 981c248 (R1) mutual exclusion & (R2) one-sided protect4 gate
-                da_s,db_s,_=subfix_source_drop(k,s,d[0],d[1],au,av,bu,bv,ac,bc,dab,shA,shB,w_a,w_b,has_hist=True)
+                da_s,db_s,_=subfix_source_drop(k,s,d[0],d[1],au,av,bu,bv,ac,bc,dab,still_a,still_b,w_a,w_b,has_hist=True,
+                                                bar=(shA,shB))
             else:
                 # screen_gather (FULL): quarter-res zero_q precompute in edge_guide4.w + ultra-lean full-res thin-glyph
                 # drop (keeps <=48V / 5 waves occupancy, matching auto).
@@ -2561,7 +2568,7 @@ def gather_t(k,s):
                  k.op('and',k.compare('ogt',_sf_max(k,shA_t,shB_t),f(0),'float'),k.compare('ogt',dab_t,f(.025),'float'),'i1'),'i1')
     k.e(f'  br i1 {run_sft},label %ft_sfc,label %ft_sfc_done')
     k.e('ft_sfc:')
-    shA_t=k.fm(shA_t,subfix_still_uv(k,au,av))
+    shA_t=k.fm(shA_t,subfix_still_uv(k,au,av,True))
     shB_t=k.fm(shB_t,subfix_still_uv(k,bu,bv))
     da_ft,db_ft=subfix_lean_source_drop(k,au,av,bu,bv,ac_t,bc_t,dab_t,shA_t,shB_t,w_a,w_b)
     wa_sf=k.fm(w_a,k.fs(f(1),da_ft))
