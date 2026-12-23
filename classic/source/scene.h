@@ -66,6 +66,14 @@ static int scene_read(const pm4_frame_t *f, uint32_t dw, uint32_t dh, scene_t *o
         if (r->w <= z->w + SCENE_TOL && r->h <= z->h + SCENE_TOL) continue;
         if (half || n * 8u > zn) return SCENE_NONE;
     }
+    // a scene smaller than the scan-out under a picture that is mostly drawn without a depth test at a larger size: a menu
+    // with a 3D view of an item in it. In a game that scales its scene up the HUD is a small part (up to 24 draws to 375)
+    if (z->w + SCENE_TOL < dw)
+        for (uint32_t i = 0; i < f->nrt; i++) {
+            const pm4_rt_t *r = &f->rt[i];
+            if (r->d.depth || (r->flags & PM4RT_TSONLY) || r->draws < r->zdraws || scene_shape(r->w, r->h, dw, dh) != 1) continue;
+            if (r->w > z->w + SCENE_TOL && r->draws - r->zdraws > cn) return SCENE_NONE;
+        }
     o->w = z->w; o->h = z->h; o->pitch = z->d.pitch; o->alloc_h = z->d.alloc_h; o->zn = zn; o->cn = cn;
     if (scene_shape(z->w, z->h, dw, dh) == 2) o->kind = SCENE_HALFW;
     else if (scene_near(z->w, dw) && scene_near(z->h, dh)) o->kind = SCENE_FULL;

@@ -525,6 +525,16 @@ static mv_cand_t g_mvc[MV_NC]; static int g_mvc_n = 0;       // IO thread
 #include "scene.h"
 static scene_t g_scene, g_scene_next;
 static volatile uint32_t g_scene_wh = 0;   // width << 16 | height of a scaled scene, 0 = the scan-out size (any thread)
+// gv_scene_changed: the game was told another size (render_mode.h, any thread). The canvas gets no target from that moment on;
+// SCENE_MOVE_US later, when no frame of the old size is under way, the IO thread drops them and the search starts anew
+#define SCENE_MOVE_US 300000u
+static volatile uint64_t g_scene_moved = 0;   // process time of the change, 0 = none
+static int g_scene_ask = 0;                   // IO thread: 1 = dropped, no scan has told the new size yet
+static int scene_moving(void)                 // at most a second: never the end of the vectors if the IO thread stands
+{
+    uint64_t t = __atomic_load_n(&g_scene_moved, __ATOMIC_ACQUIRE);
+    return t && sceKernelGetProcessTime() - t < 1000000u;
+}
 static int scene_scaled(void) { return __atomic_load_n(&g_scene_wh, __ATOMIC_ACQUIRE) != 0u; }
 // the size the game's depth and velocity targets are measured against
 static void scene_size(uint32_t *w, uint32_t *h)
@@ -4147,6 +4157,58 @@ static int pin_to_search(void)
 // scene.h: the scene size of this scan, before the velocity and depth targets are chosen. Only a complete game scan says
 // it. A pinned title has its pin and the standard gate (exactly the scan-out size) for that size alone: at another
 // scene size it searches like every other title, and the pin counts again when the scene is back at the scan-out size
+static void scene_clear_search(void)   // candidates, failures and bans of another scene size mean nothing
+{
+    g_mvc_n = 0;
+    memset(g_mvban, 0, sizeof(g_mvban));
+    memset(g_mvw, 0, sizeof(g_mvw));
+    g_mvw_ndead = 0; g_mvw_dead_gvc = 0; g_mvw_gaveup = 0; g_mvw_retry_pend = 0; g_mvw_retry_done = 0;
+    g_mvw_unk_n = 0; g_mvw_unk_addr = 0; g_mvw_unk_next = 0;
+#if GV_FIT
+    memset(g_gvf_ord, 0, sizeof(g_gvf_ord));
+    g_gvf_addr = 0;
+#endif
+}
+// 1 = a target of w in pitch goes with the scene s (its size, its half, or a part of the same allocation)
+static int scene_fits(const scene_t *s, uint32_t w, uint32_t pitch)
+{
+    uint32_t sw = s->kind == SCENE_SCALED ? s->w : g_dw;
+    return scene_near(w, sw) || scene_near(2u * w, sw) || (s->kind == SCENE_SCALED ? pitch == s->pitch : pitch >= g_dw);
+}
+// the targets that do not go with the scene s (NULL: both) are dropped. Their memory stays readable with the last vectors
+// of the old size in it, so nothing else would stop the canvas before its own check has failed
+static void scene_drop(const scene_t *s)
+{
+    if (__atomic_load_n(&V.ok, __ATOMIC_ACQUIRE) && !(s && scene_fits(s, V.w, V.d.pitch))) {
+        if (g_vn_trust_addr == V.addr) g_vn_trust_addr = 0;
+        __atomic_store_n(&V.id, 0, __ATOMIC_RELEASE);
+        __atomic_add_fetch(&V.gen, 1u, __ATOMIC_ACQ_REL);
+        __atomic_store_n(&V.ok, 0, __ATOMIC_RELEASE); V.seeded = 0; V.pinned = 0; V.id_miss = 0u; V.lost++;
+        __atomic_add_fetch(&V.gen, 1u, __ATOMIC_ACQ_REL);
+        V.want_scan = 1;
+    }
+    if (__atomic_load_n(&Z.ok, __ATOMIC_ACQUIRE) && !(s && scene_fits(s, Z.w, Z.d.pitch))) {
+        uint32_t zg = z_write_begin();
+        __atomic_store_n(&Z.ok, 0, __ATOMIC_RELEASE); Z.seeded = 0;
+        __atomic_store_n(&Z.id, 0, __ATOMIC_RELEASE);
+        __atomic_store_n(&Z.want_scan, 1, __ATOMIC_RELEASE);
+        z_write_end(zg);
+    }
+}
+static void scene_moved_tick(uint64_t now)
+{
+    uint64_t t = __atomic_load_n(&g_scene_moved, __ATOMIC_ACQUIRE);
+    if (!t || now - t < SCENE_MOVE_US) return;
+    if (V.ok || Z.ok || g_scene.kind != SCENE_NONE)
+        lg("GV SCENE the game was told another size: velocity %010llx and depth %010llx dropped, the search starts again\n",
+           (unsigned long long)(V.ok ? V.addr : 0ull), (unsigned long long)(Z.ok ? Z.addr : 0ull));
+    scene_drop(NULL);
+    scene_clear_search();
+    memset(&g_scene, 0, sizeof(g_scene)); memset(&g_scene_next, 0, sizeof(g_scene_next));
+    __atomic_store_n(&g_scene_wh, 0u, __ATOMIC_RELEASE);
+    g_scene_ask = 1;
+    (void)__atomic_compare_exchange_n(&g_scene_moved, &t, 0ull, 0, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE);   // told again: once more
+}
 static void scene_note(const pm4_frame_t *f)
 {
     scene_t now;
@@ -4156,6 +4218,7 @@ static void scene_note(const pm4_frame_t *f)
     const scene_t *s = &g_scene;
     __atomic_store_n(&g_scene_wh, s->kind == SCENE_SCALED ? s->w << 16 | s->h : 0u, __ATOMIC_RELEASE);
     if (!changed) return;
+    g_scene_ask = 0;
     if (!first || s->kind != SCENE_FULL)
         lg("GV SCENE %ux%u in %ux%u, scan-out %ux%u: %s (scan %u, draws: depth %u, colour %u)\n", s->w, s->h, s->pitch,
            s->alloc_h, g_dw, g_dh, s->kind == SCENE_FULL ? "the scan-out size" :
@@ -4163,17 +4226,7 @@ static void scene_note(const pm4_frame_t *f)
            s->kind == SCENE_SCALED ? "scaled, targets are searched at this size" :
            s->kind == SCENE_HALFW ? "half width (checkerboard), not supported: treated as the scan-out size" :
            "outside 1/2 .. 2 x the scan-out, not supported: treated as the scan-out size", P.scans, s->zn, s->cn);
-    if (!first) {   // the targets of the old size are gone: their candidates, failures and bans mean nothing now
-        g_mvc_n = 0;
-        memset(g_mvban, 0, sizeof(g_mvban));
-        memset(g_mvw, 0, sizeof(g_mvw));
-        g_mvw_ndead = 0; g_mvw_dead_gvc = 0; g_mvw_gaveup = 0; g_mvw_retry_pend = 0; g_mvw_retry_done = 0;
-        g_mvw_unk_n = 0; g_mvw_unk_addr = 0; g_mvw_unk_next = 0;
-#if GV_FIT
-        memset(g_gvf_ord, 0, sizeof(g_gvf_ord));
-        g_gvf_addr = 0;
-#endif
-    }
+    if (!first) { scene_clear_search(); scene_drop(s); }   // the targets of the old size are gone
     if (s->kind == SCENE_SCALED && g_mvfg && !g_gvwide_fg && !g_gvwc.diag && !g_mv_done)
         lg("GVM the scene is not at the scan-out size: the mv= pin does not apply, %s\n", pin_to_search()
            ? "gv_wide searches the velocity target" : "but the gmv_splat_w code slot is not staged: no velocity target");
@@ -5586,6 +5639,9 @@ static void gvc_tick(uint64_t now)
     gvc_confirm();
     if (g_camcb && g_gvc_cam_dirty) { g_gvc_cam_dirty = 0; gvc_store("camera confirmed"); }
     if (g_probe_idle || !GC.file || g_scan_done) return;   // gv_scan gave up: no target any more this session
+#ifdef SCENE_MOVE_US
+    if (g_scene_moved || g_scene_ask) return;   // the record may be the one of the old size
+#endif
     if (g_mvfg && !gvc_mv_done() && GC.v.ok && !V.ok && now >= GC.v_retry && GC.v_unread < GVC_UNREAD_MAX) gvc_seed_v();
     if (g_zfg && GC.z.ok && !Z.ok && now >= GC.z_retry && GC.z_unread < GVC_UNREAD_MAX &&
         !(Z.drs_n && GC.z.addr == Z.addr) && !gvc_odd(GC.z.w, GC.z.pitch)) gvc_seed_z();   // not the old size of a depth dropped because its size changes
@@ -6085,6 +6141,7 @@ void gv_io_tick(void)
 #endif
         // scan2 (review F1): gvcache first (seed / confirm / failure counts), then the scan state machine
         if (g_live) {
+            scene_moved_tick(io_now);
             gvc_tick(io_now);
             if (!locked && mv_confirmed_holding()) {
                 if (gv_resumable_walk() || g_sum_found_req || g_verdict_req || g_cam_only_scan) gvs_tick(io_now);
@@ -6316,6 +6373,9 @@ int gv_zfg_depthless_ok(void)
 
 int gv_zfg_target(uint32_t t[8], uint64_t *addr, uint32_t *bytes, int *zrev, uint32_t *gen)
 {
+#ifdef SCENE_MOVE_US
+    if (scene_moving()) return 0;
+#endif
     if (!g_zfg || __atomic_load_n(&g_scan_done, __ATOMIC_ACQUIRE)) return 0;   // gv_scan gave up: no depth read either
 #ifdef GVCAM_MAX_CAND
     if (!g_egomo) {
@@ -6807,8 +6867,16 @@ static int mvw_target(uint32_t t[8], uint64_t *addr, uint32_t *bytes, uint32_t *
 
 // T# (FLOAT 16_16, 1920x1080) of the cached velocity target + its decode scale; 0 = no target / not mapped / not
 // GPU-readable (the canvas runs its own flow). The GPU range is re-checked every 60 frames and on a new address.
+void gv_scene_changed(void)
+{
+    uint64_t now = sceKernelGetProcessTime();
+    __atomic_store_n(&g_scene_moved, now ? now : 1ull, __ATOMIC_RELEASE);
+}
 int gv_mvfg_target(uint32_t t[8], uint64_t *addr, uint32_t *bytes, uint32_t *gen, float *scale)
 {
+#ifdef SCENE_MOVE_US
+    if (scene_moving()) return 0;
+#endif
     if (!g_mvfg || g_scan_done) return 0;
 #ifdef GVCAM_MAX_CAND
     if (__atomic_load_n(&g_mv_done, __ATOMIC_ACQUIRE)) return 0;
@@ -7016,7 +7084,7 @@ static void gv_probe_reset_locked(void)
     S.st = ST_OFF;
     memset(&R, 0, sizeof(R));
     g_mvc_n = 0;
-    memset(&g_scene, 0, sizeof(g_scene)); memset(&g_scene_next, 0, sizeof(g_scene_next)); g_scene_wh = 0;
+    memset(&g_scene, 0, sizeof(g_scene)); memset(&g_scene_next, 0, sizeof(g_scene_next)); g_scene_wh = 0; g_scene_moved = 0; g_scene_ask = 0;
     g_sum_n = 0; memset(g_sum, 0, sizeof(g_sum));
     g_sum_cmax = 0; g_sum_said = 0; g_sum_found_req = 0;
     g_verdict_req = 0; g_zero_cand_scans = 0; g_zero_cand_gp = 0; g_zero_slow = 0; g_zero_slow_z = 0; g_gvc_game_n = 0;

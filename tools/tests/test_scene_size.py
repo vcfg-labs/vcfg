@@ -363,6 +363,67 @@ static const char *text_of(const char *path)   // without the CR of a text file 
     return o;
 }
 static int has(const char *path, const char *s) { return strstr(text_of(path), s) != NULL; }
+// the size changes in the running game
+static void part6(void)
+{
+    uint32_t w, h; float d[4];
+    // told (render_mode.h): from that moment the canvas gets no target of the old size, although the search is locked
+    memset(g_keep_p, 0, sizeof(g_keep_p));
+    start(PIN);
+    feed("h-same-1920x1080"); goods(); idle(); idle();
+    ASSERT(g_search_locked && canvas_v(&w, &h, d) && canvas_z(&w, &h));
+    gv_scene_changed();
+    ASSERT(!canvas_v(&w, &h, d) && !canvas_z(&w, &h) && V.ok && Z.ok);
+    idle();
+    ASSERT(V.ok && Z.ok);   // frames of the old size are still under way: a scan now would find it again
+    for (int i = 0; i < 4; i++) idle();
+    ASSERT(!V.ok && !Z.ok && !g_search_locked && g_scene.kind == SCENE_NONE && log_seen("the game was told another size"));
+    for (int i = 0; i < 20; i++) idle();
+    ASSERT(!V.ok && !Z.ok);   // the record of the old size is not seeded again while nobody knows the new one
+    feed("h-scaled-1280x720"); idle();
+    ASSERT(g_scene.kind == SCENE_SCALED && canvas_v(&w, &h, d) && w == 1280u && NEAR(d[0], 1.5f) && canvas_z(&w, &h) && w == 1280u);
+    ASSERT(has(GMAIN, "mv 08c2610000 "));
+    goods(); idle();
+    // and back: the first scan opens the record of that size, which is seeded at once
+    gv_scene_changed();
+    for (int i = 0; i < 5; i++) idle();
+    ASSERT(!V.ok && !Z.ok);
+    feed("h-same-1920x1080"); idle(); idle();
+    ASSERT(g_scene.kind == SCENE_FULL && canvas_v(&w, &h, d) && w == 1920u && NEAR(d[0], 1.f) && canvas_z(&w, &h) && w == 1920u);
+    // an IO thread that stands still does not keep the vectors away for good
+    gv_scene_changed();
+    ASSERT(!canvas_v(&w, &h, d));
+    g_now += 1000000u;
+    ASSERT(canvas_v(&w, &h, d));
+    // not told (the game does it itself) while the search is on: two scans tell it, and targets of the old size go even if
+    // no new one is in sight. A locked search does not scan: there the canvas check has to fail first, as before
+    memset(g_keep_p, 0, sizeof(g_keep_p));
+    start(PIN);
+    feed("h-same-1920x1080");
+    for (int i = 0; i < 2; i++) {
+        ASSERT(!g_search_locked && V.ok && V.w == 1920u);
+        frame_new(600u, 40u);
+        row_t z = Row(0x0b00000000ull, 1, 3, 7, 1280u, 720u, 1280u, 768u, 300u, PM4RT_SAMPLED), c = Row(0x0b04000000ull, 0, 10, 0, 1280u, 720u, 1280u, 768u, 300u, PM4RT_SAMPLED);
+        one_row(&z, 2000u); one_row(&c, 2000u);
+        scan_done();
+    }
+    ASSERT(g_scene.kind == SCENE_SCALED && !V.ok && !canvas_v(&w, &h, d) && Z.ok && Z.w == 1280u);
+    // a menu at the scan-out size with a small 3D view of an item is no scaled scene: nothing is thrown away
+    start(PIN);
+    feed("h-same-1920x1080");
+    for (int i = 0; i < 3; i++) {
+        ASSERT(!g_search_locked);
+        frame_new(300u, 10u);
+        row_t ui = Row(0x0c00000000ull, 0, 10, 0, 1920u, 1080u, 1920u, 1088u, 200u, 0u);
+        row_t z = Row(0x0c04000000ull, 1, 3, 7, 1280u, 720u, 1280u, 768u, 40u, PM4RT_SAMPLED), c = Row(0x0c08000000ull, 0, 10, 0, 1280u, 720u, 1280u, 768u, 40u, PM4RT_SAMPLED);
+        ui.z = 0u;
+        one_row(&ui, 400u); one_row(&z, 400u); one_row(&c, 400u);
+        scan_done();
+    }
+    ASSERT(g_scene.kind == SCENE_FULL && V.ok && V.addr == 0x08c2610000ull && GC.size == 0u);
+    printf("6 a new size in the running game: told, no old target from the next frame on and found after one scan; not told, after two; "
+           "a menu with a 3D view of an item changes nothing\n");
+}
 static void part5(void)
 {
     static char full[1024], small[1024];
@@ -505,6 +566,7 @@ int main(int argc, char **argv)
 {
     snprintf(g_bb_dir, sizeof(g_bb_dir), "%s", argv[1]);
     part1(); part2(); part4(); part4b(); part5();
+    part6();
     printf("all checks passed\n");
     return 0;
 }
