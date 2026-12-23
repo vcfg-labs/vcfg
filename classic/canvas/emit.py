@@ -2227,6 +2227,8 @@ def _ft_flags(k,s):
     fw0=k.v(f'extractelement <4 x i32> {ctrl},i32 0')
     fw1=k.v(f'extractelement <4 x i32> {ctrl},i32 1')
     fw=k.sel(k.compare('eq','%ft_step',0),fw0,fw1,'i32')
+    if getattr(k,'ft_middle',False):   # pc_out_t: step 2 is the middle frame of x4
+        fw=k.sel(k.compare('eq','%ft_step',2),k.v(f'extractelement <4 x i32> {ctrl},i32 2'),fw,'i32')
     tq16=k.op('and',fw,0xFFFF)
     tf=k.clampf(k.fm(k.cast('uitofp',tq16,'i32','float'),f(1/65536.0)),1/64.0,63/64.0)
     ft_mode=k.op('and',k.op('lshr',fw,16),3)
@@ -2253,6 +2255,12 @@ def _tstore_mid_ft_raw(k,s,x,y,color):
     # Branch on uniform %ft_step instead of select <8 x i32> so both 8-SGPR T#s are never live together (saves 8 SGPRs).
     k.n+=1
     tag=k.n
+    if getattr(k,'ft_middle',False):   # the frame that pc_out writes at x2 and x4
+        k.e(f'  br i1 {k.compare("eq","%ft_step",2)},label %ftm2_{tag},label %ftm01_{tag}')
+        k.e(f'ftm2_{tag}:')
+        k.e(f'  call void @llvm.amdgcn.image.store.2d.v4f32.i32(<4 x float> {color},i32 15,i32 {x},i32 {y},<8 x i32> {k.desc(TEXTURES["mid"],8)},i32 0,i32 0)')
+        k.e(f'  br label %ftme_{tag}')
+        k.e(f'ftm01_{tag}:')
     is0=k.compare('eq','%ft_step',0)
     k.e(f'  br i1 {is0},label %ftm0_{tag},label %ftm1_{tag}')
     k.e(f'ftm0_{tag}:')

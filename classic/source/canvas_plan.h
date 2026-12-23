@@ -363,7 +363,7 @@ static const struct { const char *name; const uint32_t *code; uint32_t bytes, r1
     { "gather_t", cv_gather_t, 6144u, 0x002c028au, 0x00000186u, 32400u, 1u, 274688u },
     { "flow_t_clear", cv_flow_t_clear, 256u, 0x002c0041u, 0x00000184u, 507u, 1u, 280832u },
     { "pc_still", cv_pc_still, 1280u, 0x002c0105u, 0x00000184u, 2025u, 1u, 281088u },
-    { "pc_out_t", cv_pc_out_t, 4352u, 0x002c024fu, 0x00000186u, 32400u, 1u, 282368u },
+    { "pc_out_t", cv_pc_out_t, 4352u, 0x002c028fu, 0x00000186u, 32400u, 1u, 282368u },
 };
 #define CV_RETAIN_PASS 88u
 #define CV_720_COUNT 7u
@@ -376,7 +376,7 @@ static const struct { const char *name; const uint32_t *code; uint32_t bytes, r1
     { "c2_out_720", cv_c2_out_720, 5888u, 0x002c02cfu, 0x00000184u, 32400u, 1u, 304896u },
     { "tr_gather_fast_720", cv_tr_gather_fast_720, 2304u, 0x002c0186u, 0x00000184u, 32400u, 1u, 310784u },
     { "gather_t_720", cv_gather_t_720, 6144u, 0x002c028au, 0x00000186u, 32400u, 1u, 313088u },
-    { "pc_out_t_720", cv_pc_out_t_720, 4608u, 0x002c028du, 0x00000186u, 32400u, 1u, 319232u },
+    { "pc_out_t_720", cv_pc_out_t_720, 4608u, 0x002c02cdu, 0x00000186u, 32400u, 1u, 319232u },
 };
 #define CV_GWIDE 2896u
 #define CV_W_COUNT 1u

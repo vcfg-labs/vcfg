@@ -3306,9 +3306,9 @@ static int cv_hitch(uint32_t dt_us)
 }
 
 #if CV_MV_FG && CV_PC && defined(CV_FLOW_T_PASS)
-/* x3 / x4 in the net order, at the place of pc_out or right after it: pc_still once, then pc_out_t for the first and the last
-   generated frame (ft_ctrl[0 / 1] and the T#s mid0 / mid1, as flow_t + gather_t have them) */
-static uint32_t *canvas_net_phases(uint32_t *p, uint64_t gb)
+/* x3 / x4 in the net order, in place of pc_out: pc_still once, then pc_out_t for the first and the last generated frame
+   (ft_ctrl[0 / 1] and the T#s mid0 / mid1, as flow_t + gather_t have them) and for the middle one of x4 (ft_ctrl[2], pc_out's T#) */
+static uint32_t *canvas_net_phases(uint32_t *p, uint64_t gb, uint32_t n_mids)
 {
     uint32_t v = CV_720_COUNT;
     if (g_cv_720) for (v = 0u; v < CV_720_COUNT && cv_720_of[v] != CV_PC_OUT_T_PASS; ++v) {}
@@ -3317,7 +3317,7 @@ static uint32_t *canvas_net_phases(uint32_t *p, uint64_t gb)
     PASS_BARRIER();
     if (v < CV_720_COUNT) SET_PASS(cv_pass720[v].offset, cv_pass720[v].r1, cv_pass720[v].r2);
     else SET_PASS(cv_pass[CV_PC_OUT_T_PASS].offset, cv_pass[CV_PC_OUT_T_PASS].r1, cv_pass[CV_PC_OUT_T_PASS].r2);
-    for (uint32_t m = 0u; m < 2u; ++m) {
+    for (uint32_t m = 0u; m < n_mids; ++m) {
         *p++ = PKT3(0x76, 2, 1); *p++ = 0x242; *p++ = m;
         *p++ = PKT3(0x15, 4, 1); *p++ = cv_pass[CV_PC_OUT_T_PASS].gx; *p++ = cv_pass[CV_PC_OUT_T_PASS].gy; *p++ = 1; *p++ = 1;
         PASS_BARRIER();
@@ -4378,7 +4378,7 @@ static uint32_t canvas_build_locked(uint32_t **out, uint64_t B, const uint64_t *
 #endif
 #ifdef CV_FLOW_T_PASS
     uint32_t ft_mode = 0u, sf_kind = 0u, ft_is_gv = 0u;
-    int net_t = 0;   /* x3 / x4: the outer frames from the net too (pc_out_t), not from flow_t + gather_t */
+    int net_t = 0;   /* x3 / x4: every generated frame from pc_out_t, not from flow_t + gather_t (and pc_out) */
 #if CV_MV_FG && CV_PC
     net_t = pcmode && g_cv_lite < 3;
 #endif
@@ -4437,7 +4437,7 @@ static uint32_t canvas_build_locked(uint32_t **out, uint64_t B, const uint64_t *
            pair will be shown on are known */
         fc[0] = (65536u + (n_mids_out + 1u) / 2u) / (n_mids_out + 1u) | ft_fl;
         fc[1] = (65536u * n_mids_out + (n_mids_out + 1u) / 2u) / (n_mids_out + 1u) | ft_fl;
-        fc[2] = 0u;
+        fc[2] = 32768u | ft_fl;   /* the middle one of x4 (pc_out_t only) */
         fc[3] = 0u;
         canvas_scene_texture(t + CV_FT_MID0 / 4u, mid_addrs[0], g_cv_720 ? 1280u : 1920u, g_cv_720 ? 720u : 1080u,
                              g_cv_720 ? 1280u : pitch, g_cv_720 ? 8u : tile, dfmt);
@@ -4471,8 +4471,8 @@ static uint32_t canvas_build_locked(uint32_t **out, uint64_t B, const uint64_t *
             p = canvas_stamp(p, ts + (CV_COUNT + 1u) * 8u, 1, 0);
         }
 #ifdef CV_FLOW_T_PASS
-        if (k == wait && n_mids_out == 2u) {   /* x3 (30 -> 90 / 33 -> 100): emit t = 1/3 (mid0) and t = 2/3 (mid1) */
-            if (net_t) p = canvas_net_phases(p, gb);
+        if (k == wait && (n_mids_out == 2u || (net_t && n_mids_out == 3u))) {   /* x3 (30 -> 90 / 33 -> 100): emit t = 1/3 (mid0) and t = 2/3 (mid1) */
+            if (net_t) p = canvas_net_phases(p, gb, n_mids_out);
             for (uint32_t m = net_t ? 2u : 0u; m < 2u; ++m) {
 #ifdef CV_FLOW_T_CLEAR_PASS
                 SET_PASS(cv_pass[CV_FLOW_T_CLEAR_PASS].offset, cv_pass[CV_FLOW_T_CLEAR_PASS].r1, cv_pass[CV_FLOW_T_CLEAR_PASS].r2);
@@ -4539,8 +4539,7 @@ static uint32_t canvas_build_locked(uint32_t **out, uint64_t B, const uint64_t *
         PASS_BARRIER();
 #ifdef CV_FLOW_T_PASS
         if (k == wait && n_mids_out == 3u) {   /* x4 (30 -> 120): mid1 (t=0.5) ran above; now emit mid0 (1/4) & mid2 (3/4) */
-            if (net_t) p = canvas_net_phases(p, gb);
-            for (uint32_t s = net_t ? 2u : 0u; s < 2u; ++s) {
+            for (uint32_t s = 0u; s < 2u; ++s) {
 #ifdef CV_FLOW_T_CLEAR_PASS
                 SET_PASS(cv_pass[CV_FLOW_T_CLEAR_PASS].offset, cv_pass[CV_FLOW_T_CLEAR_PASS].r1, cv_pass[CV_FLOW_T_CLEAR_PASS].r2);
                 *p++ = PKT3(0x15, 4, 1); *p++ = cv_pass[CV_FLOW_T_CLEAR_PASS].gx; *p++ = cv_pass[CV_FLOW_T_CLEAR_PASS].gy; *p++ = 1; *p++ = 1;
@@ -4674,8 +4673,9 @@ static uint32_t canvas_build_locked(uint32_t **out, uint64_t B, const uint64_t *
 
 /* The phases (Q16, in display order) of the pair just built in this slot, before its submit: main.c pll_canvas_pair knows
    which refreshes it will be shown on. x3 / x4: the first and the last generated frame through ft_ctrl (pc_out_t, or
-   flow_t + gather_t without the net); the middle one of x4 and the only one of x2 come from writers whose field is built for t = 1/2 and have no
-   phase input. The 2.36 tier (x2): phase8's override (its own limits 1/4..3/4), not on a repeat (its t is 0). */
+   flow_t + gather_t without the net), the middle one of x4 too with the net. Without it that one, and the only one of x2 always,
+   come from writers whose field is built for t = 1/2 and have no phase input. The 2.36 tier (x2): phase8's override (its own
+   limits 1/4..3/4), not on a repeat (its t is 0). */
 static void canvas_set_phases(uint32_t slot, const uint32_t *t_q16, uint32_t n_mids)
 {
 #if CV_C236
@@ -4691,6 +4691,7 @@ static void canvas_set_phases(uint32_t slot, const uint32_t *t_q16, uint32_t n_m
         uint32_t *fc = (uint32_t *)(cv_ctl + slot * CV_SLOT_BYTES + CV_FT_CTRL);
         fc[0] = (fc[0] & ~0xFFFFu) | (t_q16[0] & 0xFFFFu);
         fc[1] = (fc[1] & ~0xFFFFu) | (t_q16[n_mids - 1u] & 0xFFFFu);
+        if (n_mids > 2u) fc[2] = (fc[2] & ~0xFFFFu) | (t_q16[1] & 0xFFFFu);
         CV_SFENCE();
     }
 #else

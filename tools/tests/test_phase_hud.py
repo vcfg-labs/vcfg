@@ -94,16 +94,16 @@ def frames(A, B, v, hud=0, flags=413, ts=(1 / 3, 2 / 3), net=None, va=None):
     tex(4, zero + .5, 1)
     for i in (5, 6, 7):
         tex(i, zero, 1)
-    mids = [np.zeros((FH, FW, 4), np.float32) for _ in range(2)]
-    for j, m in enumerate(mids):
-        keep.append(m)
-        lib.rt_set_texture(8 + j, m.ctypes.data, FW, FH, FW, 1)
-        T[(D["CV_FT_MID0"] + 32 * j) // 4] = 8 + j
+    mids = [np.zeros((FH, FW, 4), np.float32) for _ in range(3)]
+    # first and last generated frame, and the middle one of x4 at pc_out's own T#
+    for m, i, at in zip(mids, (8, 9, 14), (D["CV_FT_MID0"], D["CV_FT_MID1"], TEXTURES["mid"])):
+        lib.rt_set_texture(i, m.ctypes.data, FW, FH, FW, 1)
+        T[at // 4] = i
     g = D["CV_GTABLE"] // 4
     T[g:g + 4] = [1, 0, np.float32(1).view(np.uint32), hud]
     T[D["CV_GFLAGS2"] // 4] = flags
     vsharp(D["CV_FT_VBUF"], D["CV_GMV_VEC_OFFSET"], D["CV_FT_BUF_BYTES"])
-    T[D["CV_FT_CTRL"] // 4:D["CV_FT_CTRL"] // 4 + 2] = [int(t * 65536 + .5) | 1 << 20 for t in ts]
+    T[D["CV_FT_CTRL"] // 4:D["CV_FT_CTRL"] // 4 + len(ts)] = [int(t * 65536 + .5) | 1 << 20 for t in ts]
     if net is not None:
         P, bufs = D["CV_PTABLE"], man["pc_buffers"]
         T[P // 4] = 1
@@ -124,7 +124,7 @@ def frames(A, B, v, hud=0, flags=413, ts=(1 / 3, 2 / 3), net=None, va=None):
         for n in PASSES if net is None else NET[j > 0:]:
             assert lib.rt_run(ctypes.cast(getattr(lib, "k_" + n), ctypes.c_void_p), step[n]["gx"], step[n]["gy"], 0) == 0
     assert ctypes.c_uint64.in_dll(lib, "g_oob").value == 0
-    return [m[..., :3].copy() for m in mids]
+    return [m[..., :3].copy() for m in mids[:len(ts)]]
 
 
 rng = np.random.default_rng(7)
@@ -265,6 +265,12 @@ for t, m in zip((1 / 3, 2 / 3), g):
     at = int(np.argmax(m[500, 200:-200, 0] > .5)) + 200
     check(abs(at - (960 + V * (t - .5))) < 4, f"net, t {t:.2f}: its decision for x = 960 at 1/2 is used at x = {at}")
 
+# x4: the middle frame is step 2, with the same rule for the overlays
+g = frames(A, B, (-V, 0), net=logits(WAB1=0., WB1=0.), ts=(1 / 4, 3 / 4, 1 / 2))
+off = [np.abs(m - world(V * t)).mean(-1)[inner & ~halo(t)[1]].mean() * 255 for t, m in zip((1 / 4, 3 / 4, 1 / 2), g)]
+hud = [np.abs(m - col).mean(-1)[on].mean() * 255 for m in g]
+check(max(off) < 1.5 and max(hud) < 12 and min(hud[:2]) - .5 < hud[2] < max(hud[:2]) + .5, f"net, x4: the middle one between the others, picture {off[0]:.2f} {off[2]:.2f} {off[1]:.2f} off, overlay {hud[0]:.1f} {hud[2]:.1f} {hud[1]:.1f}")
+
 src = (ROOT / "classic" / "source" / "canvas_live.h").read_text(encoding="utf-8")
 fn = re.search(r"static uint32_t \*canvas_net_phases\(.*?\n\}\n", src, re.S)[0]
 (OUT / "n.c").write_text("""#include <stdint.h>
@@ -285,7 +291,7 @@ int main(void)
 {
     uint32_t b[256];
     for (g_cv_720 = 0; g_cv_720 < 2; g_cv_720++) {
-        uint32_t *e = canvas_net_phases(b, 0);
+        uint32_t *e = canvas_net_phases(b, 0, 2u + (uint32_t)g_cv_720);
         for (uint32_t *p = b; p < e; p += ((*p >> 16) & 0x3FFFu) + 1u) printf("%x:%u ", (*p >> 8) & 255u, (*p >> 8 & 255u) == 0x76u ? p[2] : p[1]);
         printf("\n");
     }
@@ -295,8 +301,8 @@ int main(void)
 llvm = pathlib.Path(json.loads((ROOT / "config.json").read_text())["llvm_bin"])
 subprocess.run([str(llvm / "clang.exe"), "--target=x86_64-pc-windows-msvc", "-O1", "-w", "-I", str(gen), "-emit-llvm", "-c", str(OUT / "n.c"), "-o", str(OUT / "n.bc")], check=True)
 said = subprocess.run([str(llvm / "lli.exe"), "--dlopen=msvcrt.dll", str(OUT / "n.bc")], capture_output=True, text=True, check=True).stdout.splitlines()
-want = "pc_still | {} | | 15:2025 76:0 15:32400 76:1 15:32400"
-check([x_.strip() for x_ in said] == [want.format("pc_out_t"), want.format("pc_out_t_720")], f"packets of the net's way: {said}")
+want = ["pc_still | pc_out_t | | 15:2025 76:0 15:32400 76:1 15:32400", "pc_still | pc_out_t_720 | | | 15:2025 76:0 15:32400 76:1 15:32400 76:2 15:32400"]
+check([x_.strip() for x_ in said] == want, f"packets of the net's way: {said}")
 
 print("FAILED" if fails else "all ok", fails)
 sys.exit(bool(fails))

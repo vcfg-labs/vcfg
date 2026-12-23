@@ -369,7 +369,8 @@ static void canvas_phases_code(uint32_t *t, const uint64_t *mid_addrs, uint32_t 
         @PHASE_CODE@
     }
 }
-/* the phase of a generated frame as the GPU will read it: 1/2 from the writer that has no phase input, else ft_ctrl */
+/* the phase of a generated frame as the GPU will read it: 1/2 from the writer that has no phase input (x2), else ft_ctrl; the middle one of x4
+   as the net's pc_out_t reads it (without the net it is made for 1/2) */
 static uint32_t mid_phase(uint32_t slot, int buf)
 {
     uint32_t *t = (uint32_t *)(cv_ctl + slot * CV_SLOT_BYTES);
@@ -382,7 +383,7 @@ static uint32_t mid_phase(uint32_t slot, int buf)
         if (bound[slot][CV_FT_MID0 / 4u] == a) return t[CV_FT_CTRL / 4u] & 0xFFFFu;
         if (bound[slot][CV_FT_MID1 / 4u] == a) return t[CV_FT_CTRL / 4u + 1u] & 0xFFFFu;
     }
-    if (bound[slot][16] == a) return 32768u;
+    if (bound[slot][16] == a) return slot_nm[slot] == 3u ? t[CV_FT_CTRL / 4u + 2u] & 0xFFFFu : 32768u;
     printf("ERR no writer for buffer %d\n", buf);
     exit(3);
 }

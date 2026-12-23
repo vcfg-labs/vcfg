@@ -1738,7 +1738,8 @@ def pc_still(k, s):
 
 
 def pc_out_t(k, s):
-    """pc_out at the phase t of ft_ctrl[%ft_step], from the one evaluation of the net at t = 1/2.
+    """pc_out at the phase t of ft_ctrl[%ft_step], from the one evaluation of the net at t = 1/2. Step 0 / 1: the first / the last
+    generated frame, step 2: the middle one of x4 (one rule for the overlays in all three, else they flicker).
 
     The net says which of its candidates to trust for a piece of the picture, and that piece is at p' = p + (t - 1/2) v at
     t = 1/2 (v: the game's vector of the source that lands on p, geometry's second step). So the logits and the splat
@@ -1746,7 +1747,7 @@ def pc_out_t(k, s):
     A's side x (1 - t), of B's x t. Against the net evaluated at t itself this costs 0.2 dB and saves the whole net.
     Still overlays: pc_still's map (no source from there, its own pixels stay); the hud file with gather_t's soft edges."""
     from emit import TEXTURES, FT_DECLS, _ft_flags, _tstore_mid_ft
-    k.ft_step = True
+    k.ft_step = k.ft_middle = True
     scale = _setup(k, s, vel=True)
     k.decls = k.decls + ''.join(l_ + '\n' for l_ in FT_DECLS.splitlines() if l_ and l_ not in k.decls)
     # 8x8 pixels per wave, the layout of the textures (as gather_t): a wave reads a quarter of the cache lines of a 64x1 one
