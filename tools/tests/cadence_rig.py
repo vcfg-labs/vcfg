@@ -282,7 +282,7 @@ static uint64_t g_cc_off_rel;
 #define CV_GOV_FULL 0u
 #define CV_GOV_CHEAP 2u
 static volatile uint32_t cv_gov_more;        /* multiplier Auto to the governor */
-static uint32_t cv_gov_tier, cv_gov_bound = 1u; static int cv_need_cold;   /* bound 1: no cheaper tier to try; "lite" below has one */
+static uint32_t cv_gov_tier, cv_gov_meas_backoff = 1u; static int cv_need_cold;   /* backoff: no cheaper tier to try; "lite" below has one */
 static double lite;                          /* > 0: LITE costs this part of the canvas, and a small governor takes it when it is asked to */
 static int cv_gov_c236_route(void) { return 0; }
 static void cv_gov_reset(void) { cv_gov_tier = 0u; }
@@ -617,7 +617,7 @@ int main(int argc, char **argv)
         plan_log[k][0] = g_eff_mult; plan_log[k][1] = g_pair_slots; plan_log[k][2] = (uint32_t)hw_rate;
         if (lite > 0) {
             static uint32_t asked; static int64_t up;
-            cv_gov_bound = 0u;
+            cv_gov_meas_backoff = 0u;
             asked = cv_gov_more == 2u && !cv_gov_tier ? asked + 1u : 0u;
             if (asked >= 96u) { cv_gov_tier = 1u; up = T; }
             else if (cv_gov_tier && T - up > 15000000000ll) { up = T; cv_gov_tier = 0u; }   /* the probe */
@@ -713,8 +713,8 @@ def source(root: pathlib.Path = ROOT) -> str:
         "@LOCK_HOLD@": "if (!vout) lock_hold(1, g_flips);" if lock else "", "@LOCK_VO@": "lock_hold(handle, vf);" if lock else "",
         "@GNM_NATIVE@": "if (g_canvas_mode) {\n" + block(m, "                if (n == 0) {\n", fi).replace("return rc0;", "return;") + "\n    }",
         "@GNM_CANVAS@": gnm_canvas, "@GNM_CLASSIC_SLOTS@": classic_slots, "@GNM_TAIL@": gnm_tail,
-        "@GUARD_DECL@": "static int flip_room(int32_t handle, uint32_t max_us);" if "static int flip_room(int32_t handle, uint32_t max_us);" in m else "",
-        "@GUARD@": "if (g_inject_on == 8) flip_room((int32_t)h, 0u);" if "static int flip_room(int32_t handle, uint32_t max_us);" in m else "(void)h;",
+        "@GUARD_DECL@": "static int flip_room(int32_t handle, int gen);" if "static int flip_room(int32_t handle, int gen);" in m else "",
+        "@GUARD@": "if (g_inject_on == 8 && !g_fg_submitting) flip_room((int32_t)h, 0);" if "static int flip_room(int32_t handle, int gen);" in m else "(void)h;",
         "@VO_CANVAS@": vo_canvas, "@VO_TAIL@": vo_tail, "@FIFO@": "6",
     }
     out = HARNESS

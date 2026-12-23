@@ -870,7 +870,7 @@ typedef struct { uint32_t tier, bound, backoff, meas_backoff, kept_up, ceil, gap
 #define CV_GOV_SRC_NEW { .tier = CV_GOV_FULL, .kept_up = 4u, .ceil = 4u, .gap_tier = 4u }
 static cv_gov_src_t cv_gov_srcs[2] = { CV_GOV_SRC_NEW, CV_GOV_SRC_NEW };
 static uint32_t cv_gov_src_n;      /* frames of the other source in a row, the verdict is not theirs yet; 0: it is */
-static uint32_t cv_gov_src_tier, cv_gov_src_rule;   /* meanwhile: the verdict's tier, and the one the rules made of it */
+static uint32_t cv_gov_src_tier;   /* meanwhile: the verdict's tier, cv_gov_tier is what the rules make of it */
 static void cv_gov_reset(void)
 {
     cv_gov_srcs[0] = cv_gov_srcs[1] = (cv_gov_src_t)CV_GOV_SRC_NEW; cv_gov_src_n = 0u;
@@ -989,7 +989,7 @@ static void cv_gov_src_swap(void)
 {
     cv_gov_src_t *was = &cv_gov_srcs[cv_gov_route_id ^ 1u], *own = &cv_gov_srcs[cv_gov_route_id];
     uint32_t t0 = cv_gov_tier;
-    if (t0 == cv_gov_src_rule) cv_gov_tier = cv_gov_src_tier;
+    cv_gov_tier = cv_gov_src_tier;
     cv_gov_give_up("the motion source changed");
     if (cv_gov_probing) cv_gov_tier = cv_gov_trial_from;
     cv_gov_probing = cv_gov_src_n = 0u;
@@ -1020,15 +1020,15 @@ static void cv_gov_route(uint32_t r)
     if (cv_gov_own60_was) return;
     if (cv_gov_src_n) {   /* back before the other one had held */
         cv_gov_src_n = 0u;
-        if (cv_gov_tier == cv_gov_src_rule) cv_gov_tier = cv_gov_src_tier;
-        cv_gov_tier = cv_gov_rule_tier();   /* a step down meanwhile */
+        cv_gov_tier = cv_gov_src_tier;
+        cv_gov_tier = cv_gov_rule_tier();
         return;
     }
     cv_gov_src_n = 1u;
     cv_gov_src_tier = cv_gov_tier;
     /* C236T2 / NOCHEAP: frames without confirmed vectors never run on CHEAP (tier 2): back to the 2.36 tier if a
        vector-route step was never measured on the 2.36 tier, else tier 1 (LITE). */
-    cv_gov_src_rule = cv_gov_tier = cv_gov_rule_tier();
+    cv_gov_tier = cv_gov_rule_tier();
     if (cv_gov_tier == CV_GOV_FULL && cv_gov_src_tier != CV_GOV_FULL)
         lg("CANVAS: budget governor: no game vectors: back to the 2.36 tier (tier %u was decided on the vector route, "
            "never measured on the 2.36 tier)\n", cv_gov_src_tier);
@@ -3344,7 +3344,9 @@ static uint32_t canvas_build_locked(uint32_t **out, uint64_t B, const uint64_t *
             if (busy_ok) cv_gov_busy += 2u;   /* GOVBUSY5/7: not during the guard or before the new tier's windows */
         }
         if (cv_gov_busy >= 8u && busy_next != cv_gov_tier && busy_ok && busy_counts) {
-            uint32_t prev = cv_gov_down(busy_next, sceKernelGetProcessTime());
+            uint32_t prev = cv_gov_tier;
+            if (cv_gov_src_n) cv_gov_src_swap();   /* too dear on the source of these frames: its verdict steps, not the other one's */
+            (void)cv_gov_down(cv_gov_tier > busy_next ? cv_gov_tier : busy_next, sceKernelGetProcessTime());
             if (cv_gov_tier != CV_GOV_OFF) { cv_gov_busy_guard = CV_GOV_BUSY_GUARD; cv_gov_busy_stepped = 1u; }
             cv_gov_c236_track(prev);
             if (cv_gov_tier == CV_GOV_OFF) {
@@ -3365,6 +3367,17 @@ static uint32_t canvas_build_locked(uint32_t **out, uint64_t B, const uint64_t *
     cv_busy_run = 0; if (cv_gov_busy) cv_gov_busy--;
     if (dt_us > 66667u) cv_win_stall++;   /* GOVBUSY4: a stalled game frame of this window (loading) */
     if (cv_gov_tier == CV_GOV_OFF) {
+#if CV_MV_FG
+        /* "off for the session" was found on the own flow when there were no vectors to wait for. Now there are some: their passes
+           were never judged, and only generated frames can confirm them. So the probes up run again */
+        if (cv_gov_off_all && cv_gov_no_vec() && seq % 64u == 0u && __atomic_load_n(&g_cv_gv_on, __ATOMIC_ACQUIRE)) {
+            uint32_t vt[8], vbytes, vgen; uint64_t va; float vscale;
+            if (gv_mvfg_target(vt, &va, &vbytes, &vgen, &vscale)) {
+                cv_gov_off_all = 0u; cv_gov_clear_win();
+                lg("CANVAS: budget governor: the game has motion vectors now: FG is no longer off for the session\n");
+            }
+        }
+#endif
         cv_gov_sample(sceKernelGetProcessTime(), dt_us, 0u, 0u);
         cv_gov_c236_track(CV_GOV_OFF);   /* the end of a measurement window */
         if (cv_gov_tier == CV_GOV_OFF) { cv_last_dt = dt_us; return 0; }
