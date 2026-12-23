@@ -1135,7 +1135,7 @@ for ok, what in (
     ('strcmp(key, "uncap_auto") == 0) c->uncap_auto = (val != 0);' in MAIN, "the config key"),
     ("g_cfg.uncap_auto    = c.uncap_auto;" in MAIN, "the early config"),
     (re.search(r"c->uncap_auto\s+= 0;", MAIN), "off by default"),
-    ('if (c.uncap_auto) fprintf(f, "uncap_auto = 1\\n");' in MAIN, "the menu's save"),
+    ('    fprintf(f, "uncap_auto = %d\\n", c.uncap_auto ? 1 : 0);' in MAIN, "the menu's save"),
     ("case OPT_ROW_UNCAP: c->uncap_auto = !c->uncap_auto; break;" in MAIN, "left / right"),
     (len(re.findall(r"nvis = opt_menu_add_render\(vis, nvis, os\.rm\);\n +nvis = opt_menu_add_uncap\(vis, nvis, os\.uc\);", MAIN)) == MAIN.count("nvis = opt_menu_rows_cv(") == 4, "the row is drawn and counted the same way"),
     (MAIN.index("vov_row(&m, OPT_RENDER_LABEL") < MAIN.index("vov_row(&m, OPT_UNCAP_LABEL") < MAIN.index('vov_row(&m, "Opacity"'), "drawn where it is counted"),
