@@ -161,6 +161,7 @@ typedef struct {
     uint8_t lx, ly, rx, ry;
     uint8_t l2, r2;
     uint64_t timestamp;
+    uint8_t connected;
 } PadDataRaw;
 
 #define PAD_L3       0x0002u
@@ -515,7 +516,7 @@ int main(void)
         pkt.timestamp = g_now_us;
         pad_menu_real(&pkt);
         CHECK(g_menu_open == 1);
-        g_menu_seen = 1; g_pad_menu_t = g_now_us; pad_keep(1, &pkt, 1, g_now_us);
+        g_menu_seen = 1; g_pad_menu_t = g_now_us; pad_keep(&pkt, 1, g_now_us);
         CHECK(pkt.buttons == 0);      /* what the game gets, once it is on the screen (pad_keep.h; the menu's own read is not the game's any more) */
         CHECK(g_dm_calls == 0);       /* 0 DirectMemory bytes in canvas mode */
         CHECK(g_flex_calls == 1);
@@ -527,7 +528,7 @@ int main(void)
         pkt.buttons = PAD_CROSS; pkt.lx = pkt.ly = pkt.rx = pkt.ry = 0x80; pkt.timestamp = ++g_now_us;
         pad_menu_real(&pkt);
         CHECK(g_menu_open == 0);
-        { PadDataRaw q = pkt; q.buttons = 0; pad_keep(1, &q, 1, g_now_us); pad_keep(1, &pkt, 1, g_now_us); }
+        { PadDataRaw q = pkt; q.buttons = 0; pad_keep(&q, 1, g_now_us); pad_keep(&pkt, 1, g_now_us); }
         CHECK(pkt.buttons == PAD_CROSS); /* not swallowed! */
     }
     g_fmt_supported = 1;

@@ -399,7 +399,7 @@ static inline OptStat opt_hz(const OptState *s)
     int thz = s->target_hz > 0 ? s->target_hz : 60;
     int ohz = s->out_hz > 0 ? s->out_hz : 60;
     if (s->hz_confirm_s > 0) return opt_stat(OPT_READY, "x keep / o 60 hz");
-    if (s->hz_pending) return opt_stat(OPT_READY, "press x to switch");
+    if (s->hz_pending && (thz > 60 || ohz > 60)) return opt_stat(OPT_READY, "press x to switch");   // 60 on a display that runs 60: there is nothing to switch
     if (thz <= 60) return opt_stat(OPT_OFF, ohz > 60 ? "press x for 60 hz" : "");
     if (s->hz_err == 2) return opt_stat(OPT_READY, "not set at start, x tries it");
     if (s->hz_err) return opt_stat(OPT_INERT, "display refused, x asks again");
@@ -566,7 +566,9 @@ static inline OptStat opt_row_stat(const OptState *s, int row)
 {
     if (s->framegen && s->fg_next && row != OPT_ROW_FG && !opt_row_visible(row, 0, 0, 0) && opt_row_visible(row, 1, 0, 0)) {   // the rows that come with frame generation
         const int off = row == OPT_ROW_FORCE ? !s->force_fg : row == OPT_ROW_GV ? !s->game_vectors : row == OPT_ROW_HUD && s->hud_protect <= 0;
-        return off ? opt_stat(OPT_OFF, "") : opt_stat(OPT_READY, "after the restart");
+        const OptStat f = opt_fg(s);   // a restart is offered here only where it brings frame generation
+        if (off) return opt_stat(OPT_OFF, "");
+        return f.st != OPT_READY ? opt_stat(OPT_INERT, "fg inert") : opt_stat(OPT_READY, opt_wants_restart(f) ? "after the restart" : "fg comes later");
     }
     switch (row) {
     case OPT_ROW_FG: return opt_fg(s);

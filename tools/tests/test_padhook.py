@@ -15,6 +15,8 @@
  3. padhook_try: the 16-byte thunk becomes a jump to the hook, its target is called with no copy of anything, its bytes are kept for
     the unload; a function that is refused, or whose page does not open, is not touched. (The rule by which the menu's thread gave way
     to the game's reads was tested here: it is gone, the menu always reads for itself.)
+ 4. padhook_install: both functions or none, and the note of a start on trial only when they are about to be changed (review 9A, 7: a firmware
+    whose functions cannot be taken had "none 1" after two starts, and no line with its bytes any more).
 """
 import json
 import os
@@ -61,6 +63,9 @@ assert "g_pad_menu_tid, scePthreadGetthreadid()" in poll
 
 block = keep[keep.index("/* padhook core */"):keep.index("/* end padhook core */")]
 tryfn = keep[keep.index("// 1 hooked, 0 refused"):keep.index("/* pad note core")]
+inst = keep[keep.index("static int padhook_fit("):]
+inst = "\n".join(l for l in inst.splitlines() if not l.startswith("//"))
+hexfn = keep[keep.index("static void padhook_hex("):keep.index("// 1 hooked, 0 refused")]
 jump = common[common.index("static inline void vcfg_write_pi14_jump"):common.index("static inline void *vcfg_hook_install(")]
 l2 = common[common.index("static inline int vcfg_is_l2_thunk"):common.index("static inline void vcfg_build_stub")]
 pi14 = l2 + common[common.index("static inline int vcfg_can_patch_pi14"):common.index("static inline void vcfg_write_pi14_jump")]
@@ -75,10 +80,23 @@ C = r'''
 ''' + block + pi14 + jump + r"""
 typedef struct { int n; } Detour;
 #define VM_PROT_ALL 7
-static int g_closed, g_opened, g_installs;
+static int g_closed, g_opened, g_installs, g_stub = 1;
 static int sceKernelMprotect(void *p, size_t n, int prot) { g_opened++; return g_closed ? -1 : 0; }
-static void *vcfg_hook_install(Detour *d, uint64_t fn, void *hk, const char *name) { g_installs++; return hk; }
-""" + tryfn + r'''
+static void *vcfg_hook_install(Detour *d, uint64_t fn, void *hk, const char *name) { g_installs++; return g_stub ? hk : NULL; }
+""" + hexfn + tryfn + r"""
+static uint8_t f_state[64], f_read[64], g_padsave_s[16], g_padsave_r[16];
+#define scePadReadState f_state
+#define scePadRead f_read
+static Detour Detour_scePadReadState, Detour_scePadRead;
+static int g_padhook_s, g_padhook_r, g_pad_tries = -1, g_notes, g_note, g_unreadable; static uintptr_t g_padimpl_s, g_padimpl_r; static char g_line[400];
+static int vcfg_va_readable(uintptr_t va, size_t n) { return !g_unreadable; }
+static int pad_note(int n) { g_notes++; g_note = n; return 1; }
+static int padhook_may(void) { g_pad_tries = 1; pad_note(1); return 1; }
+#define STAGE(...) snprintf(g_line, sizeof(g_line), __VA_ARGS__)
+#define UNHOOK(x) ((void)0)
+static int32_t padhook_read_state(int32_t h, void *d) { return 0; }
+static int32_t padhook_read(int32_t h, void *d, int32_t n) { return 0; }
+""" + inst + r'''
 /* a vector is 'bytes' followed by int3 padding, so a check that runs past it stops on a trap */
 static int check(const char *hex, size_t *len, size_t *at)
 {
@@ -157,7 +175,24 @@ int main(void)
         memcpy(f, plain, 16);
         ASSERT(padhook_try(&d, (uintptr_t)f, (void *)hk, "f", why, sizeof(why), 0xD2, &impl, save) == 1 && !impl && g_installs == 1);
     }
-    printf("test_padhook: source guards, prologue check (accepts %d, refuses 17), same as the pi14 installer, padhook_try: OK\n", 3);
+    /* 4. padhook_install */
+    {
+        static const uint8_t ts[16] = { 0x31,0xd2,0xe9,0x49,0xec,0xff,0xff,0x90,0x90,0x90,0x90,0x90,0x90,0x90,0x90,0x90 }, tr[16] = { 0x31,0xc9,0xe9,0xe9,0xed,0xff,0xff,0x90,0x90,0x90,0x90,0x90,0x90,0x90,0x90,0x90 };
+        static const uint8_t odd[16] = { 0x33,0xd2,0xe9,0x49,0xec,0xff,0xff,0x90,0x90,0x90,0x90,0x90,0x90,0x90,0x90,0x90 }, plain[16] = { 0x55,0x48,0x89,0xe5,0x41,0x57,0x41,0x56,0x53,0x48,0x83,0xec,0x18,0x48,0x89,0xfb };
+        const struct { const uint8_t *s, *r; int closed, unreadable, stub, hooks, note; } c[] = {      /* note: what the disk says at the end, -9 = nothing was written */
+            { ts, tr, 0, 0, 1, 2, 1 }, { odd, odd, 0, 0, 1, 0, -9 }, { ts, odd, 0, 0, 1, 0, -9 }, { odd, tr, 0, 0, 1, 0, -9 }, { ts, tr, 1, 0, 1, 0, -9 }, { ts, tr, 0, 1, 1, 0, -9 },
+            { plain, plain, 0, 0, 1, 2, 1 }, { plain, tr, 0, 0, 0, 0, 0 }, { ts, plain, 0, 0, 0, 1, 1 } };
+        for (int i = 0; i < 9; i++) {
+            memcpy(f_state, c[i].s, 16); memcpy(f_read, c[i].r, 16); g_closed = c[i].closed; g_unreadable = c[i].unreadable; g_stub = c[i].stub; g_note = -9; g_notes = g_padhook_s = g_padhook_r = 0; g_line[0] = 0;
+            padhook_install();
+            if (g_padhook_s + g_padhook_r != c[i].hooks || g_note != c[i].note) { printf("case %d: %d %d, note %d: %s\n", i, g_padhook_s, g_padhook_r, g_note, g_line); return 1; }
+            ASSERT(!strncmp(g_line, c[i].hooks == 2 ? "PADHOOK: hooked scePadReadState (" : c[i].hooks ? "PADHOOK: REFUSED in half" : "PADHOOK: REFUSED scePad", 24 - 2 * (c[i].hooks == 0)));
+            if (!c[i].hooks) ASSERT(!memcmp(f_state, c[i].s, 16) && !memcmp(f_read, c[i].r, 16));
+            if (c[i].s == odd) ASSERT(strstr(g_line, "33d2e949ecffff"));      /* every start says how the library begins */
+            if (c[i].s == ts) { padhook_remove(); ASSERT(!memcmp(f_state, ts, 16)); }
+        }
+    }
+    printf("test_padhook: source guards, prologue check (accepts %d, refuses 17), same as the pi14 installer, padhook_try, padhook_install: OK\n", 3);
     return 0;
 }
 '''
