@@ -311,11 +311,11 @@ static struct {
     uint64_t src[16];                  // the game's buffers of 1920x1080 by index, 0 = not one we can work on
     int32_t handle;
     VoAttr a;
-    uint8_t *va; long phys;            // DirectMemory of ours, NULL = none
+    uint8_t *va; long phys;            // DirectMemory of ours, NULL = none. phys stays until it is released, va only while passes may use it
     uint8_t *flex;                     // or FlexibleMemory, for good
     uint64_t at; int mode;             // flip thread: the memory and the mode of this pass
     volatile int in;                   // a flip hook is about to use the memory
-    int backs;                         // the game needed it back: not again in this start
+    volatile int backs;                // the game needed it back: 1 = not again in this start, 2 = it is on its way
     volatile uint32_t done;            // the flip of the last pass, 0 = none
     int own;                           // the scanner watches the set (gv_set_own)
     volatile int pct;                  // the flag file: -1 = none, 0 = off, else percent
@@ -607,7 +607,7 @@ static uint64_t shp_room(uint32_t flips)
     uint8_t *va = __atomic_load_n(&g_shp.va, __ATOMIC_SEQ_CST);
     if (!va) va = g_shp.flex;
     if (va) return (uint64_t)(uintptr_t)va;
-    if (flips < SHP_FLIPS || flips - g_shp.last < 64u) return 0;
+    if (flips < SHP_FLIPS || flips - g_shp.last < 64u || g_shp.backs == 2) return 0;
     g_shp.last = flips;
     long phys = 0;
     size_t fa = 0;
@@ -656,7 +656,7 @@ static int shp_vout(int32_t handle, uint32_t idx)
 // How much of a range the game releases lies in front of DirectMemory of ours: the rest is not the game's (debug_hooks.h, any thread).
 static size_t ups_not_ours(long start, size_t len)
 {
-    const long at[3] = { g_shp.va ? g_shp.phys : 0, g_ups.mem && !g_ups.shared ? g_ups.phys : 0, g_ups.flow[0] ? g_ups.low_phys : 0 };
+    const long at[3] = { g_shp.phys, g_ups.mem && !g_ups.shared ? g_ups.phys : 0, g_ups.flow[0] ? g_ups.low_phys : 0 };
     const size_t sz[3] = { SHP_BYTES, (size_t)g_ups.fmax * ups_buf_bytes(), (size_t)g_ups.fmax * UPS_SMALL_BYTES };
     for (int i = 0; i < 3; i++)
         if (at[i] && start < at[i] + (long)sz[i] && start + (long)len > at[i]) len = at[i] > start ? (size_t)(at[i] - start) : 0u;
@@ -668,20 +668,23 @@ static size_t ups_not_ours(long start, size_t len)
 static int shp_give_back(long s, long e, size_t len)
 {
     if (!g_shp.va || g_shp.phys >= e || g_shp.phys + (long)SHP_BYTES <= s || 2u * dm_avail_range(s, e, 0x4000u, NULL) + SHP_BYTES + ml_bytes() < len) return 0;
-    uint8_t *va = __atomic_exchange_n(&g_shp.va, NULL, __ATOMIC_SEQ_CST);
-    if (!va) return 0;
-    g_shp.backs = 1;
+    const int was = __atomic_exchange_n(&g_shp.backs, 2, __ATOMIC_SEQ_CST);
+    uint8_t *va = was == 2 ? NULL : __atomic_exchange_n(&g_shp.va, NULL, __ATOMIC_SEQ_CST);
+    if (!va) { if (was != 2) g_shp.backs = was; return 0; }   // another thread is at it, or was
     for (const uint64_t t0 = sceKernelGetProcessTime();;) {
         int busy = __atomic_load_n(&g_shp.in, __ATOMIC_SEQ_CST);
         for (uint32_t s = 0; s < UPS_SLOTS; s++) busy |= g_ups.busy[s] && !((volatile uint64_t *)(void *)(g_ups.ctl + UPS_SLOTS_OFF + s * UPS_SLOT_BYTES + 0x80u))[3];
         if (!busy) break;
-        if (sceKernelGetProcessTime() - t0 > 100000u) { __atomic_store_n(&g_shp.va, va, __ATOMIC_SEQ_CST); return 0; }
+        if (sceKernelGetProcessTime() - t0 > 100000u) { __atomic_store_n(&g_shp.va, va, __ATOMIC_SEQ_CST); g_shp.backs = 0; return 0; }
         sceKernelUsleep(200);
     }
+    const long phys = g_shp.phys;
     own_alloc_inc();
     sceKernelMunmap(va, SHP_BYTES);
-    sceKernelReleaseDirectMemory(g_shp.phys, SHP_BYTES);
+    g_shp.phys = 0;                                // from here on the range is not ours
+    sceKernelReleaseDirectMemory(phys, SHP_BYTES);
     own_alloc_dec();
+    g_shp.backs = 1;
     STAGE("SHARPEN: the game needs memory: our 2 MB of DirectMemory are free again, FlexibleMemory from now on");
     return 1;
 }

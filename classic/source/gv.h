@@ -206,7 +206,7 @@ uint32_t gv_target_scans(void);
 // gvlook.h: such a frame on request, also when the search for vectors has stopped. Every submit; every flip; the io thread (every: microseconds
 // from one to the next, 0 = none wanted)
 void gv_look_submit(uint32_t count, void *const *dcb, const uint32_t *bytes);
-void gv_look_flip(void);
+void gv_look_flip(uint32_t shown);
 void gv_look_io(uint64_t now, uint32_t every);
 // main.c's measured GPU timestamp rate (ticks per second), for the GPU budget watchdog
 void gv_set_gpu_rate(double ticks_per_s);

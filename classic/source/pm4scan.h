@@ -356,10 +356,18 @@ typedef struct {
     uint32_t ntaa_src, taa_tbl_miss; uint64_t taa_src[4][2];
     pm4_taa_tex_t taa_ev[PM4_TAA_EVT];
     pm4_taa_t taa[PM4_MAX_TAA];
-    uint32_t own_drawn, own_read;   // bit i: the frame drew into own[i]; bound it as a texture before that, i.e. an older picture
+    uint32_t own_drawn, own_read, own_cs, own_seen;   // bit i: the frame drew into own[i]; a draw bound it as a texture before that,
+                                // i.e. an older picture; a compute shader bound it, to read or to write; anything bound it
     pm4_pro_disp_t pro_disp;    // read-only snapshot of game CB/T# targeting PM4RT_DISPLAY (logged on Pro only)
 } pm4_frame_t;
 
+// The buffers of own[] an older picture was read from. A descriptor does not say whether a compute shader reads or writes: a game that
+// writes its frame that way binds the one buffer it shows next. Only another one beside the one drawn or written is an older picture.
+static inline uint32_t pm4_own_old(const pm4_frame_t *f)
+{
+    const uint32_t c = f->own_cs;
+    return f->own_read | (f->own_drawn ? c & ~f->own_drawn : c & (c - 1u) ? c : 0u);
+}
 void pm4_frame_begin(pm4_frame_t *f);
 // start of one sceGnmSubmit* call (the tracker's entry indices are per call)
 void pm4_call_begin(pm4_frame_t *f);

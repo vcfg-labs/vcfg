@@ -13796,7 +13796,7 @@ int32_t sceGnmSubmitAndFlipCommandBuffers_hook(uint32_t count, void *dcb[], uint
     uint32_t bf = s_boot_flips < 3 ? ++s_boot_flips : 0;
     if (bf) STAGE("SubmitAndFlip #%u enter: count=%u handle=%u index=%u flipMode=%u", bf, count, handle, index, flipMode);
     gv_look_submit(count, dcb, dcbSz);
-    gv_look_flip();
+    gv_look_flip(index);
     gv_note_submit(2, count, dcbSz);
     gv_note_submit_dcb(count, dcb, dcbSz);
     uint32_t gn = (ss >= 0 || count <= 16u) ? gv_rewrite(count, dcb, dcbSz, ccb, ccbSz, gd, gs, gc, gcs, 1) : 0u;
@@ -13939,7 +13939,7 @@ int32_t sceGnmSubmitAndFlipCommandBuffersForWorkload_hook(uint32_t workload, uin
     uint32_t bf = s_wl_boot_flips < 3 ? ++s_wl_boot_flips : 0;
     if (bf) STAGE("SubmitAndFlipForWorkload #%u enter: wl=%u count=%u handle=%u index=%u flipMode=%u", bf, workload, count, handle, index, flipMode);
     gv_look_submit(count, dcb, dcbSz);
-    gv_look_flip();
+    gv_look_flip(index);
     gv_note_submit(3, count, dcbSz);
     gv_note_submit_dcb(count, dcb, dcbSz);
     uint32_t gn = (ss >= 0 || count <= 16u) ? gv_rewrite(count, dcb, dcbSz, ccb, ccbSz, gd, gs, gc, gcs, 1) : 0u;
@@ -14031,7 +14031,7 @@ int32_t sceVideoOutSubmitFlip_hook(int32_t handle, int32_t index, uint32_t mode,
         return vr;
     }
     int ups = g_ups.fn ? ups_front_vout(handle, (uint32_t)index) : shp_vout(handle, (uint32_t)index);   // UPSCALE, front order; SHARPEN
-    gv_look_flip();
+    gv_look_flip((uint32_t)index);
     gv_note_submit(4, 0, NULL);
 
     uint64_t dt_enter_us = g_vo_last_submit_enter_t ? (t_hook_in - g_vo_last_submit_enter_t) : 33366ull;

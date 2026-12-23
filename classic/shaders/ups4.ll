@@ -38,7 +38,7 @@
 ; In place (8 more in 0x70: 11 and 13 the sixth path, 12 the way back): the result has to end up in the picture that was read, and
 ; the neighbours still need the old one. Written and read back whole, that is 33 MB of traffic at 1080p (console 2026-12-23: 0.70 ms
 ; in a title whose memory is busy). So the sixth path writes the changes of green only, one signed byte a pixel, 64 in a row for a
-; block of 8x8 pixels, and nothing for a block without any; a change of less than one level (of 255) counts as none. The way back
+; block of 8x8 pixels, and nothing for a block without any; a change of less than one step (a level of 255, half of one in 2_10_10_10) counts as none. The way back
 ; visits every block, leaves at once where nothing changed, and adds the changes elsewhere: 1 load, 1 store.
 ; table:
 ;   +0x00 T#in (the frame to enlarge)      +0x20 T#out (the frame to show)
@@ -889,10 +889,10 @@ pre:
   br i1 %s.thru, label %keep, label %write
 
 keep:
-  %h.a = call float @llvm.fabs.f32(float %s.t47)
-  %h.no = fcmp olt float %h.a, 0x3F70101020000000
-  %h.v = select i1 %h.no, float 0.0, float %s.t47
-  %h.s = fmul float %h.v, %row
+  %h.w = fmul float %s.t47, %row
+  %h.a = call float @llvm.fabs.f32(float %h.w)
+  %h.no = fcmp olt float %h.a, 0x3FEFFF2E40000000
+  %h.s = select i1 %h.no, float 0.0, float %h.w
   %h.r = call float @llvm.rint.f32(float %h.s)
   %h.lo = call float @llvm.maxnum.f32(float %h.r, float -127.0)
   %h.hi = call float @llvm.minnum.f32(float %h.lo, float 127.0)
