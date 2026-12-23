@@ -531,7 +531,7 @@ static int beta_default(const char *name) { (void)name; return g_beta_build; }
 static char g_title_id[16] = "CUSA02299";
 static char g_family_id[16] = "CUSA02299";
 static char g_osd_toast[32]; static uint64_t g_osd_toast_until; static uint32_t g_last_disk_hash;
-static volatile uint64_t g_hz_confirm_until = 0; static volatile uint32_t g_edid_crc = 0;
+static volatile uint64_t g_hz_confirm_until = 0; static volatile uint32_t g_edid_crc = 0; static volatile int g_out_hz = 60;
 static int hz_is_confirmed(uint32_t crc, int hz) { (void)crc; return hz <= 60; }
 static void hz_flush_confirm_save_io(void) {}
 static void tile_load(int idx) { (void)idx; }
