@@ -1684,6 +1684,7 @@ static void cv_gov_sample(uint64_t now, uint32_t dt_us, uint32_t gpu_us, uint32_
    holds the previous frame's. depth_mbs runs only when the previous frame's depth passed the CPU check in
    canvas_harvest (cv_zok_seq) for the same target generation. Otherwise both passes exit at once. */
 static uint32_t cv_zpar, cv_zpend_read, cv_zpend_slot, cv_zpend_gen, cv_zok_seq, cv_zok_gen, cv_zbad;
+static int cv_zpend_flat;
 static uint32_t cv_zn_read, cv_zn_used, cv_zn_bad, cv_zlogged;
 static uint64_t cv_zaddr_log;
 
@@ -1700,11 +1701,11 @@ static float cv_half(uint16_t h)
    Sky-dominant scenes (e.g. hero large against open reversed-Z=0 sky) can miss an 8x8 grid (0..6 hits):
    when all 64 coarse samples are finite in [0, 1] but sparse, fall back to a 16x16 scan (nz >= 6, nd >= 3),
    which still rejects cleared / constant depth buffers (nd == 1) while keeping zero extra cost on normal frames. */
-/* 1 depth, 0 not now (cleared, constant), -1 no depth at all: more than 1/8 of the cells hold depth_near's mark (raw words outside
-   0..1). The 64 cells move over the whole picture from frame to frame. A game that only copies its depth for later passes leaves the
-   surface it drew into compressed: 11 of 54 titles gave the canvas such words for depth, and the check below saw nothing wrong with
-   them, they are 0..1 after the clamp (evidence packs, 2026-12-24) */
-#define CV_Z_NOISE_MIN 8u
+/* 1 depth, 0 not now (cleared, constant), -1 no depth at all: more than 3 of 8 cells hold depth_near's mark (raw words outside 0..1;
+   with a fifth of them the picture is still no worse than with a flat depth). The 64 cells move over the whole picture from frame to
+   frame. A game that only copies its depth for later passes leaves the surface it drew into compressed: 11 of 54 titles gave the canvas
+   such words for depth, and the check below saw nothing wrong with them, they are 0..1 after the clamp (evidence packs, 2026-12-24) */
+#define CV_Z_NOISE_MIN 24u
 static int canvas_depth_plausible(const uint8_t *buf)
 {
     const uint16_t *z = (const uint16_t *)buf;
@@ -1762,22 +1763,22 @@ static uint32_t cv_zstale, cv_zfresh, cv_zstale_gen = 0xffffffffu;
 static uint32_t cv_zcheck(int plausible, uint32_t gen)
 {
     if (gen != cv_zbad_gen) { cv_zbad_gen = gen; cv_zbad = 0; cv_zgood_gen = 0; }   /* NP11: per target generation */
-    if (plausible) {
+    if (plausible > 0) {
         cv_zbad = 0;
         if (cv_zgood_gen < 0xffffffffu) cv_zgood_gen++;
         return 0;
     }
+    if (plausible < 0) { cv_zbad = 0; return 0; }   /* no depth at all: cv_znoise_step decides, nothing is dropped for it */
     if (cv_zgood_gen >= CV_Z_PROVEN) { cv_zbad++; return 0; }   /* identified: per-frame zuse = 0 only, never dropped */
     if (++cv_zbad < CV_Z_BAD_NEW) return 0;
     cv_zbad = 0;
     return CV_Z_BAD_NEW;
 }
-/* no depth at all (canvas_depth_plausible -1) for CV_Z_BAD_NEW frames without a plausible one between: the target is refused for the
-   session, a proven one too. A menu that clears its depth is not that */
+/* no depth at all (canvas_depth_plausible -1) for CV_Z_BAD_NEW frames in a row: gv hands the target out flat from now on */
 static int cv_znoise_step(int plausible, uint32_t gen)
 {
     static uint32_t run, of = 0xffffffffu;
-    if (gen != of || plausible > 0) { of = gen; run = 0u; }
+    if (gen != of || plausible >= 0) { of = gen; run = 0u; }
     if (plausible < 0 && ++run >= CV_Z_BAD_NEW) { run = 0u; return 1; }
     return 0;
 }
@@ -1787,6 +1788,7 @@ static int cv_znoise_step(int plausible, uint32_t gen)
 static int cv_zstale_step(int plausible, uint32_t gen)
 {
     if (gen != cv_zstale_gen) { cv_zstale_gen = gen; cv_zstale = 0; cv_zfresh = 0; }   /* gv: another generation */
+    if (plausible < 0) return 0;
     if (plausible) {
         if (cv_zstale && ++cv_zfresh >= CV_Z_FRESH) { cv_zstale = 0; cv_zfresh = 0; return -1; }
         return 0;
@@ -2950,11 +2952,11 @@ static void canvas_harvest(void)
     if (cv_zpend_read) {
         int zpl = canvas_depth_plausible(cv_ptr(cv_zpend_slot));
 #ifdef GV_HAS_ZNOISE
-        if (cv_znoise_step(zpl, cv_zpend_gen)) gv_zfg_noise(cv_zpend_gen);
-        if (gv_zfg_noisy()) zpl = 1;
+        if (cv_zpend_flat == 2) { gv_zfg_looked(cv_zpend_gen, zpl > 0); zpl = -1; }   /* a look: this frame is no depth for the next one */
+        else if (cv_zpend_flat) zpl = 1;
+        else if (cv_znoise_step(zpl, cv_zpend_gen)) gv_zfg_noise(cv_zpend_gen);
 #endif
-        zpl = zpl > 0;
-        if (zpl) {
+        if (zpl > 0) {
             cv_zok_seq = cv_pending_seq; cv_zok_gen = cv_zpend_gen;
             gv_zfg_good();   /* gvcache: confirmation */
         } else {
@@ -3588,7 +3590,7 @@ static uint32_t canvas_build_locked(uint32_t **out, uint64_t B, const uint64_t *
 #if CV_DEPTH_FG
     uint64_t zaddr = 0;
     uint32_t zbytes = 0, zgen = 0, zread = 0, zuse = 0, zslot = cv_zpar ? CV_DEPTH_B_OFFSET : CV_DEPTH_A_OFFSET;
-    int zrev = 0;
+    int zrev = 0, zflat = 0;
     uint32_t *zf = t + CV_ZFLAGS / 4u;
     zf[0] = zf[1] = zf[2] = zf[3] = 0;
     if (gv_zfg_on() && gv_zfg_target(t + CV_ZTEX / 4u, &zaddr, &zbytes, &zrev, &zgen)) {
@@ -3599,13 +3601,14 @@ static uint32_t canvas_build_locked(uint32_t **out, uint64_t B, const uint64_t *
         zread = 1;
         z1080 = ((t[CV_ZTEX / 4u + 2u] & 0x0FFFFFFFu) == ((1079u << 14) | 1919u));
         zuse = !cold && !c2prev && cv_zok_seq && cv_zok_seq + 1u == seq && cv_zok_gen == zgen;
+#ifdef GV_HAS_ZNOISE
+        zflat = gv_zfg_flat();
+        if (zflat == 2) zuse = 0;
+#endif
         make_v(t + CV_BUFFER_BASE / 4u + CV_DEPTH_B_INDEX * 4u, cv_addr(zslot), CV_DEPTH_BYTES);
         make_v(t + CV_BUFFER_BASE / 4u + CV_DEPTH_A_INDEX * 4u,
                cv_addr(cv_zpar ? CV_DEPTH_A_OFFSET : CV_DEPTH_B_OFFSET), CV_DEPTH_BYTES);
         zf[0] = 1u; zf[1] = cv_gov_tier ? 0u : zuse; zf[2] = (uint32_t)(zrev != 0);
-#ifdef GV_HAS_ZNOISE
-        zf[3] = (uint32_t)gv_zfg_noisy();
-#endif
 #if defined(GV_HAS_SCAN)
         if (!gv_zfg_mbs()) zf[1] = 0u;   /* gv_scan: depth_mbs exits (the net order's frame as without depth); the gmv
                                             passes still get zuse (gf[1]) for the check of the vectors */
@@ -3674,7 +3677,8 @@ static uint32_t canvas_build_locked(uint32_t **out, uint64_t B, const uint64_t *
     int cammode = 0;
 #if CV_CAMMV
     float camh[16];
-    if (cv_gv_allow && !vtgt && g_cv_lite < 3 && gv_cam_mv_on() && canvas_cam_ready() && gv_cam_mv_capture(seq, camh) && z1080) {
+    if (cv_gv_allow && !vtgt && g_cv_lite < 3 && gv_cam_mv_on() && canvas_cam_ready() && gv_cam_mv_capture(seq, camh) && z1080 &&
+        !zflat) {   /* a camera and one flat depth give one motion for everything, the hero too: no vectors from that, egomo neither */
         cammode = 1;
         vtgt = 1;
         mvmode = 1;
@@ -3708,7 +3712,7 @@ static uint32_t canvas_build_locked(uint32_t **out, uint64_t B, const uint64_t *
         if (cammode) ego_why = 2u;
         else if (vtgt && !vtgt_unconf) ego_why = 1u;
         else if (g_cv_lite >= 3) ego_why = 3u;
-        else if (!z1080) ego_why = 4u;
+        else if (!z1080 || zflat) ego_why = 4u;
         else if (cold) ego_why = 5u;
         else if (cv_ego_drops >= CV_EGO_MAX_DROPS) ego_why = 6u;
         else if (!canvas_ego_ready()) ego_why = 7u;
@@ -4738,7 +4742,7 @@ static uint32_t canvas_build_locked(uint32_t **out, uint64_t B, const uint64_t *
 #endif
 #endif
 #if CV_DEPTH_FG
-    cv_zpend_read = zread; cv_zpend_slot = zslot; cv_zpend_gen = zgen;
+    cv_zpend_read = zread; cv_zpend_slot = zslot; cv_zpend_gen = zgen; cv_zpend_flat = zflat;
 #if CV_C2
     if (zread && !c2mode) cv_zpar ^= 1u;
 #else

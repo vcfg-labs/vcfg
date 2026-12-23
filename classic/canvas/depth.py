@@ -12,8 +12,7 @@ depth_mbs:  same-layer block search on the quarter grid, only in tiles with a de
             (<= NW0 * ours + NW1). Then one symmetric LK step per cell (3x3, layer weights, Cauchy). Writes
             corrected_flow and the zero candidate's cost channel 1 of the accepted cells only.
 Both passes exit at once when the runtime flags say depth is off: the generated frame is then the old one exactly.
-Flags (16 bytes at step['zflags']): x = depth read this frame, y = depth A and B valid (MBS may run), z = reverse Z,
-w = the target holds no depth (depth_near: flat).
+Flags (16 bytes at step['zflags']): x = depth read this frame, y = depth A and B valid (MBS may run), z = reverse Z.
 """
 from emit import f, QW, QH, QN, q_sample
 
@@ -65,9 +64,7 @@ def depth_near(k, s):
     k.e(f'  br i1 {on},label %zread,label %exit')
     k.e('zread:')
     t = k.desc(s['ztex'], 8)
-    # zflags.w: the words of the target are known to be no depth (gv_zfg_noisy): one flat depth instead
-    flat = k.compare('ne', k.v(f'extractelement <4 x i32> {k.desc(s["zflags"])},i32 3'), 0)
-    vals = [k.sel(flat, f(.5), v) for v in _zload4(k, t, x, y, 'zn')]
+    vals = _zload4(k, t, x, y, 'zn')
     mx, mn = vals[0], vals[0]
     for v in vals[1:]:
         mx = k.v(f'call float @llvm.maxnum.f32(float {mx},float {v})')

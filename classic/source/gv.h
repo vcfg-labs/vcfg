@@ -56,8 +56,9 @@ int  gv_zfg_target(uint32_t t[8], uint64_t *addr, uint32_t *bytes, int *zrev, ui
 int  gv_zfg_depthless_ok(void);
 void gv_zfg_invalid(uint32_t gen);
 #define GV_HAS_ZNOISE 1
-void gv_zfg_noise(uint32_t gen);   // its words are no depth (compressed, never expanded): refused for the session, proven or not
-int  gv_zfg_noisy(void);           // the game has no other depth: a refused one is in use, the canvas takes a flat depth for its words
+void gv_zfg_noise(uint32_t gen);   // its words are no depth: gv_zfg_target hands out a flat depth for them, the vectors run on
+int  gv_zfg_flat(void);            // the T# handed out last: 0 = the words of the target, 1 = flat, 2 = the words for one frame, to look:
+void gv_zfg_looked(uint32_t gen, int depth);   // the answer of the canvas to 2 (1 = they are depth again)
 #define GV_HAS_ZSTALE 1
 void gv_zfg_stale(uint32_t gen, int on);   // DEPTHFIX-b: a proven depth implausible for 90 frames
 // mv_fg (canvas build): /data/bb_probe/mv_fg lists the title (it also arms depth_fg). gv_mvfg_target fills the T# of
