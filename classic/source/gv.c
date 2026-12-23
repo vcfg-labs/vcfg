@@ -4122,6 +4122,7 @@ static int z_drs_usable_wh(uint32_t w, uint32_t h, uint32_t fmt);
 static void gvz_check_identity(const pm4_frame_t *f, int complete_game_scan);
 // a pinned title starts to search during the session: the wide gate (0 = its code slot was not staged) and the
 // resumable search walk. The caller rates the candidates again
+#define GV_PIN_SEARCH 1   // for the gvcache block, which host tests also compile alone
 static int pin_to_search(void)
 {
     int wcode = __atomic_load_n(&g_gvwide_code_ok, __ATOMIC_ACQUIRE) != 0;
@@ -5297,6 +5298,10 @@ static void gvc_seed_v(void)
     memset(&d, 0, sizeof(d));
     d.fmt = GC.v.fmt; d.num = GC.v.num; d.pitch = GC.v.pitch; d.alloc_h = GC.v.alloch; d.tile = GC.v.tile;
     if (GC.v.dec) {   // a gv_wide decode: needs the wide pass of the canvas (the title listed in gv_wide without 'diag')
+#ifdef GV_PIN_SEARCH
+        // the record of a scaled scene in a pinned title: the pin does not apply there (scene_note), the search is open
+        if (!g_gvwide_fg && (GC.size > 1u || GC.sp) && g_mv_npin > 0 && !g_gvwc.diag) (void)pin_to_search();
+#endif
         if (!g_gvwide_fg) {
             GC.v_unread = GVC_UNREAD_MAX;   // no more tries this session; the file is kept for a run with gv_wide
             lg("gvcache: the stored velocity target %010llx has a gv_wide decode '%s': not seeded (the title is not listed "
@@ -5388,7 +5393,13 @@ static void gvc_confirm(void)
         memset(&e, 0, sizeof(e));
         e.addr = V.addr; e.fmt = V.d.fmt; e.num = V.d.num; e.w = V.w; e.h = V.h; e.pitch = V.d.pitch;
         e.alloch = V.d.alloc_h; e.tile = V.d.tile;
-        if (V.wide) {   // gv_wide: the decode hypothesis that passed GVC_CONFIRM canvas checks is stored with the target
+        int std = 0;    // a pinned title back at the scan-out size: its pin's record stays one the standard gate can seed
+#ifdef SCENE_TOL
+        const char *note = "";
+        std = V.wide && g_mv_npin > 0 && !g_mv_pin_hint && e.w == 1920u && e.h == 1080u && e.fmt == 5u && e.num == 7u &&
+              V.dec.ax == 1.f && V.dec.ay == 1.f && V.dec.bx == 0.f && V.dec.by == 0.f && mv_profile_scale(&note) == 1.f;
+#endif
+        if (V.wide && !std) {   // gv_wide: the decode hypothesis that passed GVC_CONFIRM canvas checks is stored with the target
             e.dec = 1; e.dx[0] = V.dec.ax; e.dx[1] = V.dec.ay; e.dx[2] = V.dec.bx; e.dx[3] = V.dec.by;
             memcpy(e.dname, V.dec.name, sizeof(e.dname) - 1u);
             for (char *q = e.dname; *q; q++) if (*q == ' ') *q = '_';
