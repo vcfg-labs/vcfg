@@ -310,8 +310,8 @@ static int part_d(void)
         CHECK(g_out_hz == 120 && g_hz_confirm_until && key("target_hz") == 60);
         press(PAD_CROSS); io(20000); CHECK(g_out_hz == 120 && !g_hz_confirm_until && key("target_hz") == 120 && g_cfg.target_hz == 120 && g_modes == 1);
         if (!g_menu_open) open_menu(); go(OPT_ROW_COUNTER); press(PAD_RIGHT); press(PAD_CIRCLE); io(9000); CHECK(key("overlay") == 3 && key("target_hz") == 120 && g_out_hz == 120 && g_modes == 1);
-        g_out_hz = 60; g_edid_crc = 0; g_last_disk_hash = 0; cfg_reload_from_disk(1); io(1000);          /* the next start */
-        CHECK(g_out_hz == 60 && !g_hz_confirm_until && g_modes == 1 && g_hz_last_err == 2 && !strcmp(g_osd_toast, "NEW DISPLAY: NOT 120 HZ YET")); io(20000); CHECK(key("target_hz") == 120);
+        g_out_hz = 60; g_edid_crc = 0; g_last_disk_hash = 0; cfg_reload_from_disk(1); io(12000);         /* the next start; it asks the display for its name for 10 s */
+        CHECK(g_out_hz == 60 && !g_hz_confirm_until && g_modes == 1 && g_hz_last_err == 2 && !strcmp(g_osd_toast, "UNKNOWN DISPLAY: NOT 120 HZ")); io(20000); CHECK(key("target_hz") == 120);
         open_menu(); go(OPT_ROW_COUNTER); press(PAD_RIGHT); press(PAD_CROSS); press(PAD_CIRCLE); io(9000); CHECK(g_modes == 1 && key("overlay") == 4 && key("target_hz") == 120);   /* another row: not asked, and the file keeps the rate */
         open_menu(); go(OPT_ROW_HZ); press(PAD_CROSS); CHECK(g_modes == 2 && g_out_hz == 120 && g_hz_confirm_until); io(20000); CHECK(g_out_hz == 60); press(PAD_CIRCLE); io(1000); CHECK(key("target_hz") == 60);
         g_no_edid = 0;

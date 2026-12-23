@@ -9189,6 +9189,7 @@ static void hz_io_tick(uint64_t now)
 
     hz_try_over(now, 0);
     static uint64_t s_hz_look;
+    static int s_hz_dumb;   // looks at a display that did not tell what it is: one was seen to do so at a start and to answer later
     const int req = now < s_hz_look ? 0 : __atomic_exchange_n(&g_hz_apply_req, 0, __ATOMIC_ACQ_REL);
     if (req) {
         int thz = (g_cfg.target_hz == 100 || g_cfg.target_hz == 120) ? g_cfg.target_hz : 60;
@@ -9205,9 +9206,13 @@ static void hz_io_tick(uint64_t now)
             const uint32_t crc = __atomic_load_n(&g_edid_crc, __ATOMIC_ACQUIRE);
             const int conf = hz_is_confirmed(crc, thz), dead = !(req & HZ_ASKED) && hz_try_left(crc, thz);
             if ((req & HZ_ASKED) || (conf && !dead)) (void)hz_apply_mode(thz == 120 ? 13u : 12u, !conf);
-            else {   // a start changes the rate only on a display it was kept on, and not where the last time was the end of the game
+            else if (!crc && s_hz_dumb < 10) {
+                s_hz_dumb++;
+                s_hz_look = now + 1000000ull;
+                __atomic_fetch_or(&g_hz_apply_req, req, __ATOMIC_ACQ_REL);
+            } else {   // a start changes the rate only on a display it was kept on, and not where the last time was the end of the game
                 __atomic_store_n(&g_hz_last_err, HZ_NOT_HERE, __ATOMIC_RELEASE);
-                snprintf(g_osd_toast, sizeof(g_osd_toast), dead ? "%d HZ FAILED BEFORE: SEE MENU" : "NEW DISPLAY: NOT %d HZ YET", thz);
+                snprintf(g_osd_toast, sizeof(g_osd_toast), dead ? "%d HZ FAILED BEFORE: SEE MENU" : crc ? "NEW DISPLAY: NOT %d HZ YET" : "UNKNOWN DISPLAY: NOT %d HZ", thz);
                 g_osd_toast_until = sceKernelGetProcessTime() + 8000000ull;
                 lg("hz start: %d Hz is not asked for, %s (edid=%08x)\n", thz, dead ? "the last start that did was not outlived" : "it was never kept on this display", (unsigned)crc);
             }

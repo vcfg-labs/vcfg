@@ -1001,6 +1001,13 @@ static int case_a_start_asks_only_what_it_knows(void) {
     /* the display was changed while the game ran: it is the one of now that counts */
     fresh(); TICK(); ASSERT(g_out_hz == 120); g_cfg.target_hz = 60; g_hz_apply_req = 1; TICK(); ASSERT(g_out_hz == 60);
     g_mock_chg3_flags[0] = 0; g_mock_edid_serial = 9; g_cfg.target_hz = 120; g_hz_apply_req = 1; TICK(); ASSERT(!g_mock_chg3_flags[0] && g_hz_last_err == HZ_NOT_HERE);
+    /* it does not tell what it is at first (seen on a console at 5 s, and it answered later): looked at again for 10 s, nothing asked meanwhile */
+    sceKernelUnlink(LOG_DIR "/hz_try"); fresh(); g_mock_edid_rc = -1;
+    for (int i = 0; i < 40; i++) { TICK(); g_mock_now += 100000ull; } ASSERT(!g_mock_chg3_flags[0] && g_hz_apply_req && !g_hz_last_err && g_mock_edid_calls <= 10);   /* 4 s, two reads each */
+    g_mock_edid_rc = 0; g_mock_now += 1000000ull; TICK(); ASSERT(g_out_hz == 120 && !g_hz_confirm_until && !g_hz_apply_req);
+    sceKernelUnlink(LOG_DIR "/hz_try"); fresh(); g_mock_edid_rc = -1;
+    for (int i = 0; i < 200; i++) { TICK(); g_mock_now += 100000ull; } ASSERT(!g_mock_chg3_flags[0] && !g_hz_apply_req && g_hz_last_err == HZ_NOT_HERE && !strcmp(g_osd_toast, "UNKNOWN DISPLAY: NOT 120 HZ") && strlen(g_osd_toast) < 32);
+    g_mock_edid_rc = 0; g_hz_has_saved = 0;
     /* nothing can be read from the output: nothing is asked, not even the EDID, until it can */
     sceKernelUnlink(LOG_DIR "/hz_try"); fresh(); g_mock_query_hz = -1; g_mock_getcur_calls = 0;
     for (int i = 0; i < 100; i++) { g_mock_now += 100000ull; TICK(); }
