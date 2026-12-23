@@ -178,7 +178,7 @@ static int g_hfr_60_regime, g_hfr_60_probe, cv_gov_nm_cap, g_eff_mult, cv_plan_m
 static int plan_n = 3;
 static uint32_t slotplan_pair(int32_t h) { (void)h; return (uint32_t)plan_n; }
 static void (*g_in_fifo_wait)(void), (*g_before_build)(void);
-static uint32_t hfr_fifo_wait(int32_t h, uint32_t n, int sp) { (void)h; (void)n; (void)sp; if (g_in_fifo_wait) g_in_fifo_wait(); return 0u; }
+static uint32_t hfr_fifo_wait(int32_t h, uint32_t n, int sp, int vout) { (void)h; (void)n; (void)sp; (void)vout; if (g_in_fifo_wait) g_in_fifo_wait(); return 0u; }
 """
 
 HOOK_STUBS = r"""

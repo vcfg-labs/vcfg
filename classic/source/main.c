@@ -450,8 +450,11 @@ static void rs_hook_end(rs_hook_t *h)
     rs_note(&g_rs_own, 3u, tot > raw ? tot - raw : 0u);
 }
 #define RS_HOOK_SCOPE(on) rs_hook_t rs_h __attribute__((cleanup(rs_hook_end))) = rs_hook_begin(on)
+static int g_inject_on;
+static int flip_room(int32_t handle, uint32_t max_us);
 static int32_t vo_submit_flip_raw(int32_t handle, int32_t index, uint32_t mode, int64_t arg)
 {
+    if (g_inject_on == 8) flip_room(handle, 0u);   // our frames may fill the queue
     uint64_t t0 = sceKernelGetProcessTimeCounter();
     g_raw_enter_t = t0;
     int32_t r = HOOK_CONTINUE(sceVideoOutSubmitFlip, int32_t (*)(int32_t, int32_t, uint32_t, int64_t), handle, index, mode, arg);
@@ -10629,20 +10632,42 @@ static uint64_t slotplan_room_until(uint64_t now_us, uint32_t vb_us, uint32_t fl
     if (left > (int64_t)vb_us) { g_sp_room.len = 0u; return now_us + (uint64_t)left; }
     return sp_room_step(&g_sp_room, now_us, flips > SP_FIFO) ? now_us + 3u * vb_us : 0ull;
 }
-// An x4 pair has 4 flips for the 6 places of VideoOut's queue. Waiting for all 4 places before the submit left 3 refreshes, 25 ms, for
-// the GPU work of a pair that is shown for 33 (a game that sends all its work with the flip: 24 + 72, the GPU idle for 11 ms of every
-// pair). So the pair is sent when its first two flips have a place, and the last two go when the pair before has moved on, here.
-static void flip_place(int32_t handle)
+// VideoOut takes SP_FIFO flips and refuses the next one. A frame of the game refused there is lost, and the game waits for it. With
+// generated frames in the queue it can be full when the game flips: the display stands still for a moment (another output mode, a long
+// GPU frame). So the game's own flip waits for a place, as long as VideoOut answers and has none; a generated frame waits max_us and is
+// dropped then. Returns 1 when there is a place.
+static int flip_full(int32_t handle)
 {
-    static int full;                       // no place came the last time: the display stands still, only looked at until it moves
     VoFlipStatus fs;
-    for (uint64_t t0 = sceKernelGetProcessTime();;) {
-        if (read_flip_status(handle, &fs) != 0 || fs.flipPendingNum < (int32_t)SP_FIFO) { full = 0; return; }
-        if (full || sceKernelGetProcessTime() - t0 > 30000ull) { full = 1; return; }   // twice: less than the memory valve waits for this hook
+    return read_flip_status(handle, &fs) == 0 && fs.flipPendingNum >= (int32_t)SP_FIFO;
+}
+static int flip_room(int32_t handle, uint32_t max_us)   // 0: the game's own flip
+{
+    uint64_t t0 = sceKernelGetProcessTime(), t = 0ull;
+    for (; flip_full(handle); t = sceKernelGetProcessTime() - t0) {
+        if (max_us && t > max_us) return 0;
         sceKernelUsleep(200);
     }
+    if (t > 100000ull) lg("PACE: the flip queue was full for %u ms, the game's frame waited for its place\n", (uint32_t)(t / 1000u));
+    return 1;
 }
-static uint32_t hfr_fifo_wait(int32_t handle, uint32_t n_gen, int planned)
+// A pair's flips behind the first one. An x4 pair has 4 for the 6 places. Waiting for all 4 before the submit left 3 refreshes, 25 ms,
+// for the GPU work of a pair that is shown for 33 (a game that sends all its work with the flip: 24 + 72, the GPU idle for 11 ms of
+// every pair). So the pair is sent when its first two flips have a place, and the last two go when the pair before has moved on, here.
+// The wait is outside the submit section: the memory valve waits 80 ms for that and frees nothing then. The first submit is out, the
+// valve waits for the GPU. Returns 0 when there is no place, or the valve took the memory meanwhile: no buffer of ours is shown then.
+#define MID_PLACE_US 30000u
+static int flip_place(int32_t handle, uint32_t max_us)
+{
+    if (!flip_full(handle)) return 1;
+    fg_submit_leave();
+    int ok = flip_room(handle, max_us);
+    __atomic_add_fetch(&g_fg_submitting, 1, __ATOMIC_SEQ_CST);   // as fg_submit_try_enter: up before the look at the gate
+    return ok && !__atomic_load_n(&g_mem_hibernating, __ATOMIC_SEQ_CST);
+}
+// vout: VideoOut's own flips. The game's work is with the GPU before the hook there and the hook waits for the finished canvas frame, two
+// refreshes of 60 Hz at most: all places of the pair come first, or the canvas waits for its buffers in that time.
+static uint32_t hfr_fifo_wait(int32_t handle, uint32_t n_gen, int planned, int vout)
 {
     static int stuck;                      // the queue or the canvas stood still: no more waiting until it moves again
     static uint64_t x2_t0_us, x2_mid_us;   // the x2 pair before: when it came, the vblank its generated frame gets
@@ -10675,7 +10700,7 @@ static uint32_t hfr_fifo_wait(int32_t handle, uint32_t n_gen, int planned)
         if (!g_canvas_mode || !canvas_release_blocked()) {
             uint64_t real = pll_queued_real_us(handle, vb_us, &pend);
             if (!real) pend = cc_pending_flips();
-            if (pend + (n_gen >= 3u ? 2u : flips + 1u) <= SP_FIFO && (!real || pend <= lim || now + need >= real + vb_us)) {
+            if (pend + (n_gen >= 3u && !vout ? 2u : flips + 1u) <= SP_FIFO && (!real || pend <= lim || now + need >= real + vb_us)) {
                 if (now + ready + vb_us >= due + X2_EDGE_US && (now >= room_us || pend + want <= SP_FIFO)) { stuck = 0; break; }
                 if (!held) held = now;
             }
@@ -12713,6 +12738,7 @@ static void osd_real_set(int32_t handle, uint32_t idx)   // in front of cv_osd_s
 static int32_t gnm_submit_and_flip_raw(int has_wl, uint32_t workload, uint32_t count, void *dcb[], uint32_t *dcbSz,
                                        void *ccb[], uint32_t *ccbSz, uint32_t handle, uint32_t index, uint32_t flipMode, int64_t flipArg)
 {
+    if (g_inject_on == 8) flip_room((int32_t)handle, 0u);   // our frames may fill the queue
     uint64_t t0 = sceKernelGetProcessTimeCounter();
     g_raw_enter_t = t0;
     int32_t r = gnm_sf_raw_call(has_wl, workload, count, dcb, dcbSz, ccb, ccbSz, handle, index, flipMode, flipArg);
@@ -13072,7 +13098,7 @@ static int32_t flip_inner_ex(int has_wl, uint32_t workload, uint32_t count, void
                         uint32_t nm_out = (em >= 2u && em <= 4u) ? (em - 1u) : 1u;
                         if ((int)nm_out > g_nmid) nm_out = g_nmid > 0 ? (uint32_t)g_nmid : 1u;
                         sp_on = slotplan_on();
-                        fifo_wait_us = hfr_fifo_wait((int32_t)handle, nm_out, sp_on);
+                        fifo_wait_us = hfr_fifo_wait((int32_t)handle, nm_out, sp_on, 0);
                         if (sp_on) nm_out = slotplan_pair((int32_t)handle);
                         else cv_plan_multi = 0u;
                         uint32_t mids_i[3];
@@ -13252,7 +13278,7 @@ static int32_t flip_inner_ex(int has_wl, uint32_t workload, uint32_t count, void
                     }
                     if (__atomic_load_n(&g_out_hz, __ATOMIC_RELAXED) >= 100 && !two_mids)
                         __atomic_store_n(&g_pair_slots, hfr_pair_nvb(2u), __ATOMIC_RELEASE);
-                    fifo_wait_us = hfr_fifo_wait((int32_t)handle, two_mids ? 2u : 1u, 0);
+                    fifo_wait_us = hfr_fifo_wait((int32_t)handle, two_mids ? 2u : 1u, 0, 0);
 
                     // 3-slot pair of the below-30 regime (FG Quality): the present-copy block below drops the 2nd generated
                     // frame whenever a copy is possible; it comes back when the copy did not run (pcopy cleared: one copy
@@ -13485,6 +13511,7 @@ static int32_t flip_inner_ex(int has_wl, uint32_t workload, uint32_t count, void
                     }
                     t_p1 = sceKernelGetProcessTime();
                 }
+                flip_room((int32_t)handle, 0u);   // hfr_fifo_wait gives up on a display that stands still; the first flip carries the game's work
                 if (!fg_submit_try_enter(can_fg8, hib_skip)) {
                     if (fss >= 0) __atomic_store_n(&s_flip_scr[fss].busy, 0, __ATOMIC_RELEASE);
                     if (cv_built) canvas_submit_error(0);   // never sent
@@ -13538,24 +13565,24 @@ static int32_t flip_inner_ex(int has_wl, uint32_t workload, uint32_t count, void
                 if (fss >= 0) __atomic_store_n(&s_flip_scr[fss].busy, 0, __ATOMIC_RELEASE);
                 if (cv_built && rc != 0) canvas_submit_error(rc);
                 uint64_t t_s1e = sceKernelGetProcessTime(), t_hold = t_s1e, t_s2e = t_s1e;
-                if (third_flip || mid_again) {
+                if ((third_flip || mid_again) && flip_place((int32_t)handle, MID_PLACE_US)) {
                     void *dm2[1] = { fb2 };
                     uint32_t sm2[1] = { tail_dw * 4u };
                     gnm_submit_and_flip_raw(has_wl, workload, 1, dm2, sm2, NULL, NULL, handle, mid2_flip_idx, flipMode, flipArg);
                 }
-                if (fourth_flip) {
-                    flip_place((int32_t)handle);
+                if (fourth_flip && flip_place((int32_t)handle, MID_PLACE_US)) {
                     void *dm3[1] = { fb3 };
                     uint32_t sm3[1] = { tail_dw * 4u };
                     gnm_submit_and_flip_raw(has_wl, workload, 1, dm3, sm3, NULL, NULL, handle, mid3_flip_idx, flipMode, flipArg);
                 }
                 if (second_flip) {
                     if (hold_mid_us > 0) sceKernelUsleep(hold_mid_us);
-                    if (fourth_flip) flip_place((int32_t)handle);
+                    int ours = flip_place((int32_t)handle, 0u);
+                    if (!ours) show_idx = index;   // the copy buffer went back to the game: its own buffer still holds the frame
                     t_hold = sceKernelGetProcessTime();
                     void *d3[1] = { fb };
                     uint32_t s3[1] = { tail_dw * 4u };
-                    uint32_t lt_n = dcb8 ? g_lt_n[slot & 3u] : 0u;
+                    uint32_t lt_n = dcb8 && ours ? g_lt_n[slot & 3u] : 0u;
                     if (lt_n && lt_n + tail_dw <= DCB8_SZ / 4u - LT_DCB2_DW) {   // late_tail.h: DCB2 + the game's flip packet
                         uint32_t *q = mine + LT_DCB2_DW;
                         for (uint32_t i = 0; i < tail_dw; i++) q[lt_n + i] = tail[i];
@@ -14050,7 +14077,7 @@ int32_t sceVideoOutSubmitFlip_hook(int32_t handle, int32_t index, uint32_t mode,
                     uint32_t nm_out = (em >= 2u && em <= 4u) ? (em - 1u) : 1u;
                     if ((int)nm_out > g_nmid) nm_out = g_nmid > 0 ? (uint32_t)g_nmid : 1u;
                     sp_on = slotplan_on();   // as the gnm path
-                    fifo_wait_us = hfr_fifo_wait(handle, nm_out, sp_on);
+                    fifo_wait_us = hfr_fifo_wait(handle, nm_out, sp_on, 1);
                     if (sp_on) nm_out = slotplan_pair(handle);
                     else cv_plan_multi = 0u;
                     uint32_t mids_i[3];
@@ -14146,7 +14173,7 @@ int32_t sceVideoOutSubmitFlip_hook(int32_t handle, int32_t index, uint32_t mode,
                 }
                 if (__atomic_load_n(&g_out_hz, __ATOMIC_RELAXED) >= 100 && !two_mids)
                     __atomic_store_n(&g_pair_slots, hfr_pair_nvb(2u), __ATOMIC_RELEASE);
-                fifo_wait_us = hfr_fifo_wait(handle, two_mids ? 2u : 1u, 0);
+                fifo_wait_us = hfr_fifo_wait(handle, two_mids ? 2u : 1u, 0, 1);
 
                 on_flip_2buf_track(u_idx);
                 int vo_two_buf_now = (g_cfg.two_buffer || g_runtime_2buf || g_ngame == 2 || g_cfg.present_copy == 1);
@@ -14217,6 +14244,7 @@ int32_t sceVideoOutSubmitFlip_hook(int32_t handle, int32_t index, uint32_t mode,
                     }
                     vo_t_p1 = sceKernelGetProcessTime();
                 }
+                flip_room(handle, 0u);   // as the gnm path
                 if (!fg_submit_try_enter(can_fg8, hib_skip)) {
                     if (cv_built) canvas_submit_error(0);   // never sent
                     pyr_cache_invalidate();
@@ -14280,20 +14308,21 @@ int32_t sceVideoOutSubmitFlip_hook(int32_t handle, int32_t index, uint32_t mode,
                 }
                 if (!gpu_flip) vr1 = vo_submit_flip_raw(handle, (int32_t)flip_idx, mode, arg);
                 uint64_t vo_t_s1e = sceKernelGetProcessTime();
-                if (mid_again && gpu_flip) {   // behind our DCB, as the generated frame itself
+                if ((third_flip || mid_again) && !flip_place(handle, MID_PLACE_US)) {
+                    // no place: it is dropped
+                } else if (mid_again && gpu_flip) {   // behind our DCB, as the generated frame itself
                     uint32_t *tail = (uint32_t *)(g_gpu + SLOT0 + slot * SLOT_SZ + SLOT_FB2_OFF);
                     vout_prepare_flip_tail(tail);
                     vout_submit_and_flip(tail, 64u, handle, flip_idx, mode, arg);
                 } else if (third_flip || mid_again) {
                     vo_submit_flip_raw(handle, (int32_t)mid2_flip_idx, mode, arg);
                 }
-                if (fourth_flip) {
-                    flip_place(handle);
+                if (fourth_flip && flip_place(handle, MID_PLACE_US)) {
                     vo_submit_flip_raw(handle, (int32_t)mid3_flip_idx, mode, arg);
                 }
                 if (second_flip) {
                     if (hold_mid_us > 0) sceKernelUsleep(hold_mid_us);
-                    if (fourth_flip) flip_place(handle);
+                    if (!flip_place(handle, 0u)) show_idx = u_idx;   // as the gnm path
                     uint64_t vo_t_hold = sceKernelGetProcessTime();
                     uint64_t vo_pace_us = (pace_pre ? (vo_t_p1 - vo_t_p0) : 0ull) + (vo_t_hold - vo_t_s1e);
                     lat_fifo_push(show_idx, arg, t_hook_in, vo_t_hold, vo_pace_us);
