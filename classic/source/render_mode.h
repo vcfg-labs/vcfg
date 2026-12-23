@@ -531,7 +531,7 @@ static void rm_choose(uintptr_t base)
     g_rm.st = proven ? OPT_RM_ON : OPT_RM_TRY;
     g_rm_trying = !proven;
     if (rm_is_reader(&g_rs)) {
-        STAGE("RENDER MODE: %u%% where the game reads its %s (%s)", g_rm_pct[m], g_rs.c[0].kind == RS_RATE ? "render rate" : "r.ScreenPercentage", proven ? "proven" : "on trial");
+        STAGE("RENDER MODE: %u%% where the game reads its %s (%s)", g_rm_pct[m], g_rs.c[0].kind == RS_RATE ? "render rate" : g_rs.c[0].kind == RS_RATIO ? "number in the list of ratios" : "r.ScreenPercentage", proven ? "proven" : "on trial");
         return;
     }
     g_ups_auto = 1;
@@ -575,6 +575,21 @@ static int rm_rate(const OrbisKernelModuleInfo *mi)
     if (!rm_rate_list(mi)) return 0;
     rm_choose((uintptr_t)mi->segmentInfo[0].address);
     g_us_by = 3;
+    return 1;
+}
+// rs_boot, neither of the two: 1 = the game has a list of ratios. Its code gets the number before it runs, so there is nothing live.
+static int rm_ratio(const OrbisKernelModuleInfo *mi)
+{
+    if (!rq_scan(mi)) return 0;
+    memset(&g_rs, 0, sizeof(g_rs));
+    g_rs.n = 1;
+    g_rs.c[0].w = g_rq.put; g_rs.c[0].h = g_rq.boot; g_rs.c[0].kind = RS_RATIO;
+    rm_choose((uintptr_t)mi->segmentInfo[0].address);
+    if (g_rm.k < 0 || rq_write(&g_rq, g_rm.mode, mi->segmentInfo[0].prot)) return 1;
+    STAGE("RENDER MODE: the code that applies the ratio cannot be changed");
+    g_rm.r->open = -1;   // no fault of the size
+    rm_save();
+    g_rm.k = -1; g_rm.st = 0; g_rm_trying = 0;
     return 1;
 }
 static void rm_result(int good, int seen)
