@@ -1009,7 +1009,7 @@ def main():
     vout = MAIN[MAIN.index("int32_t sceVideoOutSubmitFlip_hook("):]
     for hook, call in ((gnm, "ml_flip((int32_t)handle);"), (vout, "ml_flip(handle);")):
         assert hook.index("og2_tick(") < hook.index(call) < hook.index("on_sub_hibernation_gate(") < hook.index("fg_eff_mult_now()")
-        gate = hook.index("if (!fg_submit_try_enter(can_fg8, hib_skip)) {")
+        gate = hook.index("|| !fg_submit_try_enter(can_fg8, hib_skip)) {")   # or no place in the flip queue: the same way out
         assert gate < hook.index("if (cv_built) canvas_submit_error(0);") < hook.index("return ", gate)
     assert MAIN.count("if (nm_out > n_ring) nm_out = n_ring;") == 2 and MAIN.count("if (g_buf[mids_i[m]] != mids_va[m]) { canvas_submit_error(0); n = 0u; }") == 2
     assert MAIN.count("ml_flip(") == 2 and MAIN.count("ml_io_tick(") == 1
