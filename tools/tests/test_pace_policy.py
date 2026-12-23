@@ -311,7 +311,7 @@ class TestFgOffTimings(unittest.TestCase):
         fn = extract_function(MAIN_C, "static int32_t flip_inner_ex(")
         self.assertIn("if (!second_flip) g_rel_t = sceKernelGetProcessTime();", fn)
         n0 = fn.index("if (n == 0) {")
-        self.assertIn("g_rel_t = sceKernelGetProcessTime();\n                    return rc0;", fn[n0:n0 + 900])
+        self.assertIn("g_rel_t = sceKernelGetProcessTime();\n                    return rc0;", fn[n0:n0 + 1100])
 
 
 def extract_block(src: str, marker: str) -> str:

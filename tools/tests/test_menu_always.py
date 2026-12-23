@@ -52,8 +52,9 @@ def flip_hook() -> str:
     dcb8 = re.search(r"^ *int dcb8 = .*$\n *uint32_t \*mine = .*$", f, re.M)[0]
     canvas = block(f, "if (!cv_built && cv_osd_pipeline_ok()) {")
     native = block(f, "else if (!g_canvas_mode && (g_inject_on == 8 || osd_only)")
-    want = re.search(r"^ *if \(osd_only\) want_fg = 0;", f, re.M)[0]
+    want = re.search(r"^ *if \(osd_only \|\| g_mid_last\) want_fg = 0;", f, re.M)[0]
     return f"""
+static int g_mid_last;                      /* a refused flip behind a generated frame: never here */
 static uint32_t g_out[8192], g_out_n;       /* the list with our overlay, 0 dwords: the game's own list went out */
 static void flip(uint32_t index)
 {{
@@ -541,7 +542,7 @@ def main() -> int:
     v = fn(M, "int32_t sceVideoOutSubmitFlip_hook(")
     for s in ("menu_rest();", "const int osd_only = g_inject_on == 0 && osd_alone() && cv_osd_want();", "if ((g_inject_on || osd_only) && ",
               "if (!hib_skip) gpu_init_step((uint32_t)handle);", "int dcb8 = (g_inject_on == 8 || osd_only) && ",
-              "if (osd_only) want_fg = 0;", "if (!cv_built && cv_osd_pipeline_ok()) {",
+              "if (osd_only || g_mid_last) want_fg = 0;", "if (!cv_built && cv_osd_pipeline_ok()) {",
               "} else if (!g_canvas_mode && (g_inject_on == 8 || osd_only) && g_sh8_ok && osd_fits()) {"):
         assert v.count(s) == 1, s
     assert v.count("osd_picture(handle, u_idx)") == 2

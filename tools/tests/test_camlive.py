@@ -1230,9 +1230,11 @@ def part_n() -> None:
     mc = (SRC / "main.c").read_text(encoding="utf-8")
     vout = T.cut_fn(mc, "int32_t sceVideoOutSubmitFlip_hook(")
     # every flip of the hook records its dt before any of its exits, through gv_frame_flip (5043112; it was one
-    # gv_note_flip_dt on each of the 3 exits); only the pass-through of a flip nested in a gnm hook returns earlier
+    # gv_note_flip_dt on each of the 3 exits); only the pass-through of a flip nested in a gnm hook returns earlier,
+    # and the flip of a frame that the game sends again because VideoOut had refused it (owed_again): that frame has been recorded
     flip = re.search(r"^    gv_frame_flip\(", vout, re.M)
-    assert flip and len(re.findall(r"\breturn\b", vout[:flip.start()])) == 1 and "vcfg_in_submit_get()" in vout[:flip.start()], \
+    before = vout[:flip.start()] if flip else ""
+    assert flip and len(re.findall(r"\breturn\b", before)) == 2 and "vcfg_in_submit_get()" in before and "return" in T.cut_fn(before, "if (owed_again("), \
         "sceVideoOutSubmitFlip_hook must record the flip dt on every exit"
     assert "gv_note_flip_dt(" in T.cut_fn(gv, "void gv_frame_flip(")
     defs = walk_defs(gv)
