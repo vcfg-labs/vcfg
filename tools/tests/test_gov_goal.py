@@ -100,6 +100,25 @@ MAIN = r"""
     FRESH(16683u, 1u);
     SCENE(20500u, 19500u, 19200u, 16683u); jit = 100u; PLAY(120); jit = 250u;
     ASSERT(cv_gov_tier == CV_GOV_OFF && !cv_gov_off_us);
+    /* FREE60: the pairs are one or two refreshes long. A game of 45 fps alone fills the rest of the 60 with FG: 40 + 20, one look without FG and none
+       after it. One that makes 60 alone does better without */
+    cv_fill60 = 1u;
+    FRESH(16683u, 1u);
+    SCENE(25000u, 24000u, 23800u, 22200u); jit = 8000u; PLAY(120); PLAY(240);
+    printf("FREE60, 45 alone, 40 + 20: tier %u, off %.2f s in the second 240\n", cv_gov_tier, off_us / 1e6);
+    ASSERT(cv_gov_tier == CV_GOV_FULL && off_us == 0 && !cv_gov_off_all);
+    SCENE(17900u, 17700u, 17600u, 17500u); PLAY(60);                                  /* 56 + 4 against 57 */
+    ASSERT(cv_gov_tier != CV_GOV_OFF && off_us < 1700000ull);
+    SCENE(36500u, 33000u, 32500u, 24500u); log_clear(); PLAY(60);                                  /* 27 real frames because of FG: the cheaper tier */
+    ASSERT(cv_gov_tier != CV_GOV_OFF && off_us < 1700000ull && line_has("trial of tier 1", ": fits, tier 1"));
+    FRESH(16683u, 1u);
+    SCENE(19300u, 18900u, 18700u, 16683u); jit = 100u; PLAY(120);
+    ASSERT(cv_gov_tier == CV_GOV_OFF);
+    cv_gov_lock_fps = 45u;                                                            /* the lock is the rate to hold then: 45 + 15 is on time */
+    FRESH(16683u, 1u); cv_gov_lock_fps = 45u;
+    SCENE(22222u, 22222u, 22222u, 22222u); PLAY(120);
+    ASSERT(cv_gov_tier == CV_GOV_FULL && off_us < 1700000ull);
+    cv_fill60 = 0u; jit = 250u;
     /* 105 fps without FG at 120 Hz: the pairs show hardly more: off, as before */
     FRESH(8342u, 1u);
     SCENE(18900u, 17900u, 17500u, 9500u); PLAY(60);

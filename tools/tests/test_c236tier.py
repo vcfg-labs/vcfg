@@ -555,6 +555,35 @@ static int want_l3_for(const char *text, int fv)
     return @WANT_L3@;
 }
 
+/* FREE60: a frame without a generated one: the tier's passes up to its last map, no wait for a buffer, nothing that writes one; the next pair goes on */
+static void test_keep_only(void)
+{
+    arm_ownflow();
+    cv_gov_reset(); canvas_forget_pool(); g_cv_c236 = 1; expect_tr = 2; __atomic_store_n(&cv_c236_tr, 2u, __ATOMIC_RELEASE);
+    ASSERT(cv_c236_alloc("the canvas set-up") == 1);
+    st_gmx = 7u; st_rcas = 1u;
+    for (int i = 0; i < 4; i++) run_one(33367u, 3000u, 8000u, 0.f);
+    walk(dcb, last_n);
+    static Disp pair[64];
+    uint32_t n = dn, waits = 0, k = 0;
+    memcpy(pair, dl, sizeof(pair));
+    ASSERT(cv_pend_c236 == 1u && cv_moved_seq == last_seq && cv_moved > .069f && cv_moved < .071f);
+    cv_fill60 = 1u;
+    for (int f = 0; f < 4; f++) {
+        cv_keep_only = f != 2;
+        ASSERT(run_one(f == 2 ? 33367u : 16683u, 2000u, 8000u, 0.f) && cv_pend_c236 == 1u && !((uint32_t *)(cv_ctl + last_slot * CV_SLOT_BYTES))[61]);
+        walk(dcb, last_n);
+        if (!cv_keep_only) { check_c236_frame(1, 0, 0); continue; }
+        waits = k = 0;
+        for (uint32_t i = 0; i < n; i++) {   /* the pair's list without the wait and what follows phase8 up to retain_b */
+            int out = pair[i].wait || pair[i].code == (uint64_t)(uintptr_t)cv_c236_work + CV_C236_W8T_AT || pair[i].code == sh(5u) || pair[i].code == sh(14u);
+            waits += out;
+            if (!out) { ASSERT(k < dn && !dl[k].wait && dl[k].code == pair[i].code && dl[k].gx == pair[i].gx); k++; }
+        }
+        ASSERT(k == dn && waits == 3u);
+    }
+    cv_fill60 = cv_keep_only = 0u; st_gmx = st_rcas = 0u;
+}
 static void test_parser(void)
 {
     ASSERT(cv_c236_on(0, "CUSA08519"));                 /* no file: on (the default) */
@@ -1261,6 +1290,7 @@ int main(int argc, char **argv)
     test_route_reset();
     test_vectors_and_switch();
     test_nocheap_c236();
+    test_keep_only();
     printf("test_c236tier: all checks passed\n");
 #endif
     return 0;

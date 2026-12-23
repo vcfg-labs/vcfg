@@ -2924,15 +2924,17 @@ static void canvas_harvest(void)
 #if CV_C236
     if (cv_pend_c236) reason = cv_pend_c236 == 2u ? 1.f : 0.f;   /* the net did not run: its reset flag is from before */
 #endif
-#if CV_EDGE_HISTORY && defined(GV_HAS_NOTE_MOTION)
-    /* observed motion for gv_wide's re-search: cut_pause's luminance distance of the net, or on a 2.36 frame its own
-       statistics (dominant motion, foreground blocks; review canvas_live.h:2013) */
+#if CV_EDGE_HISTORY
     cv_moved = reason != 0.f ? 0.f :   /* FREE60: by it the clock of the game is found (f60_motion) */
 #if CV_C236
         cv_pend_c236 ? cv_c236_moved(cv_pending_slot) :
 #endif
         *((const volatile float *)(g_work + CV_O(RESET)) + 2);
     cv_moved_seq = cv_pending_seq;
+#endif
+#if CV_EDGE_HISTORY && defined(GV_HAS_NOTE_MOTION)
+    /* observed motion for gv_wide's re-search: cut_pause's luminance distance of the net, or on a 2.36 frame its own
+       statistics (dominant motion, foreground blocks; review canvas_live.h:2013) */
     if (reason == 0.f &&
 #if CV_C236
         (cv_pend_c236 ? cv_c236_moving(cv_pending_slot) :

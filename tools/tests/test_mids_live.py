@@ -250,7 +250,7 @@ static void frame_build(void)
     F.on = 1; F.idx = index; F.seq = g_flips;
     if (on_sub_hibernation_gate(g_flips)) return;
     if (cv_pending_seq && *cv_label == cv_pending_seq) cv_pending_seq = 0;   /* canvas_harvest */
-    int sp_on; uint32_t fifo_wait_us;
+    int sp_on, fr; uint32_t fifo_wait_us; const uint64_t raw_dt_us = 33333ull;
 @RING@
     (void)fifo_wait_us;
     if (cv_pending_seq) return;                      /* the previous one is still on the GPU: native */
@@ -657,6 +657,9 @@ static void test_want(void)
         used = slotplan_on() ? 3 : (int)fg_eff_mult_now() - 1;
         ASSERT((w ? w : 1) == used);
         if (w) { g_nmid = w; ASSERT((slotplan_on() ? 3 : (int)fg_eff_mult_now() - 1) == w); }
+        t_free60 = 1;                                                 /* FREE60: at 60 Hz a second one, as one may be on screen while the next is made */
+        ASSERT(ml_want() == (g_out_hz >= 100 ? w : g_canvas_mode && g_cfg.framegen && !g_fg_off && (!g_cfg.fps_lock || g_cfg.fps_lock > 30) ? 2 : 0));
+        t_free60 = 0;
         n++;
     }
     ASSERT(n > 900);
@@ -982,6 +985,8 @@ def main():
         + "static volatile int g_slotplan; static volatile uint32_t g_sp_mult = 2u;\n"
         + re.sub(r"#include [^\n]*\n|#pragma once\n", "", (SRC / "auto_mult.h").read_text(encoding="utf-8")) + "static AutoMult g_am; static volatile uint32_t g_am_most = 2u;\n"
         + "static int player_lock(void) { return g_cfg.fps_lock > 0 ? g_cfg.fps_lock : 60; }\n"
+        + "static int t_free60; static int free60_want(void) { return t_free60 && g_canvas_mode && player_lock() > 30; }\n"
+        + "static int free60_frame(int32_t h, uint32_t seq, uint32_t dt, uint32_t *w) { (void)h; (void)seq; (void)dt; (void)w; return -1; }\n"
         + fn(MAIN, "static int slotplan_on(void)\n{") + fn(MAIN, "static uint32_t fg_eff_mult_now(void)\n{")
         + fn(MAIN, "static uint32_t slotplan_mid(uint32_t j)\n{") + fn(MAIN, "static void slotplan_built(const uint32_t *mids_i, uint32_t n)\n{")
         + "static const char *f_text;\n#define LOG_DIR \"/x\"\n"

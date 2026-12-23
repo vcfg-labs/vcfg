@@ -291,12 +291,13 @@ static double lite;                          /* > 0: LITE costs this part of the
 static int cv_gov_c236_route(void) { return 0; }
 static void cv_gov_reset(void) { cv_gov_tier = 0u; }
 static volatile uint32_t cv_plan_multi;
+static int no_vec;                           /* 1: a title without game vectors */
+static int cv_gov_no_vec(void) { return no_vec; }
+/* FREE60: canvas_live.h's names, and the clock of the game */
 static uint32_t cv_keep_only, cv_moved_seq, keep_n;
 static float cv_moved, move_px;              /* move: how much the picture changes per ms of the game's clock; 0: it stands still */
 static int clock_lag, clock_mean;            /* the picture of frame n shows the time frame n - clock_lag began; or its clock is a mean of so many intervals */
 static int64_t began[1 << 16], content[1 << 16];   /* when a frame of the game began, and the time its picture shows */
-static int no_vec;                           /* 1: a title without game vectors */
-static int cv_gov_no_vec(void) { return no_vec; }
 static MidLru g_mid_lru;
 
 /* ---- the rest of the hook: nothing here decides about time ---- */
@@ -619,13 +620,13 @@ int main(int argc, char **argv)
     const int64_t front_ns = (int64_t)(A("front", 0) * 1000); copy_ns = (int64_t)(A("copy", 0) * 1000);
     no_vec = (int)A("no_vec", (double)use_c236);
     rate_works = (int)A("rate_works", 0);
+    clock_lag = (int)A("clock_lag", 0); clock_mean = (int)A("clock_mean", 0); move_px = (float)A("move", 0); keep_ns = (int64_t)(A("keep", 0) * 1000);
     fg_on = (int)A("fg", 1);
     if (!fg_on) { g_cfg.framegen = 0; g_fg_off = 1; }
     int limit_from = (int)A("limit_from", 0);   /* the game's limiter begins at this frame */
     early = (int)A("early", 0);
     cv_gov_tier = (uint32_t)A("tier", 0);
     lite = A("lite", 0);
-    clock_lag = (int)A("clock_lag", 0); clock_mean = (int)A("clock_mean", 0); move_px = (float)A("move", 0); keep_ns = (int64_t)(A("keep", 0) * 1000);
     if ((int)A("native60", 0)) { g_detected_60fps = 1; g_hfr_60_regime = hz >= 100; }   /* the frame-120 auto-detect */
     hz_sync_flip_rate_hw();
     static double cpu_us[1 << 16], gpu_us[1 << 16];
@@ -663,6 +664,7 @@ int main(int argc, char **argv)
         handed[k] = T;
         if (k == still_at) { still_t0 = T + (int64_t)(A("still_off", 0) * 1000); still_t1 = still_t0 + (int64_t)(A("still_us", 0) * 1000); still_gap = (int64_t)(A("still_gap", 0) * 1000); }
         if (k == hz2_at) hz2_t = T;
+        @F60_SWITCH@
         if (k == fg_until) fg_on = 0;            /* generation goes off, the output and the lock stay */
         cur_frame = k; cur_game_ns = (int64_t)(gpu_us[k] * 1000);
         if (early) push_game_job(k % nbuf_game);
@@ -783,6 +785,7 @@ def source(root: pathlib.Path = ROOT) -> str:
         "@CANVAS_DONE@": "pll_canvas_done(done_us);" if canvas_pair else "", "@NATIVE_MID@": native, "@PHASE_CODE@": tables + phase,
         "@MAIN_FUNCS@": "\n".join(fns), "@MAIN_EXTRA@": "", "@TICK@": tick,
         "@SETUP@": ('g_slotplan = (int)A("slotplan", 0);' if canvas_pair and planner else "") + (' g_free60 = (int)A("free60", 0);' if f60 else ""),
+        "@F60_SWITCH@": 'if (k == (int)A("sw_off", -1)) g_free60 = 0; if (k == (int)A("sw_on", -1)) g_free60 = (int)A("sw_to", 1);' if f60 else "",
         "@F60_START@": "free60_start((vout ? g_vo_submit_flips : g_flips) + 1u);" if f60 else "",
         "@F60_END@": "g_f60.lag, g_f60.known, (uint32_t)g_f60.on" if f60 else "0u, 0u, 0u",
         "@LOCK_DEFAULT@": "60" if lock else "30",             # what a config without the key means in that tree

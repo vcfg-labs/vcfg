@@ -344,6 +344,15 @@ int main(void)
     boot(60, 0, 0, ""); g_mbuf_state = -1; g_ff_spin = 1; forcefg_sync(); ASSERT(g_ff.on && g_cfg.fps_lock == 30);
     g_ff_spin = 0; forcefg_sync(); ASSERT(!g_ff.on && g_cfg.fps_lock == 60 && g_ff_spin == 0);
     printf("11 lock: the tick skips a held g_ff_spin, the next window ends the force\n");
+
+    /* 12. FREE60: at 60 Hz a game that makes 60 by itself is no reason to leave FG out, with a safety block it is */
+    boot(60, 1, 0, ""); e = g_cfg; e.force_fg = 0; e.fps_lock = 60; apply(e); ASSERT(!fg_forced() && frame120(59.9, 100) == 1);
+    boot(60, 1, 0, ""); e = g_cfg; e.force_fg = 0; e.fps_lock = 60; apply(e); t_free60 = 1;
+    ASSERT(!fg_forced() && frame120(59.9, 100) == 0 && g_inert_reason[0] == 0 && (g_forcefg_seen & 1u));
+    ASSERT(native60_take() == 1 && g_detected_60fps == 1);   /* the switch goes off again (lock60_sync): the native 60 is taken */
+    boot(60, 1, -1, ""); e = g_cfg; e.force_fg = 0; e.fps_lock = 60; apply(e); ASSERT(frame120(59.9, 100) == 1);
+    t_free60 = 0;
+    printf("12 FREE60: a native 60 keeps FG, not with a safety block\n");
     return 0;
 }
 """
@@ -444,6 +453,8 @@ static inline int hfr_allows_60fps_fg(void)
 }
 @NATIVE60@
 static uint32_t cv_gov_off_all, g_forcefg_seen;
+static int t_free60;   /* FREE60: the switch */
+static int free60_want(void) { return t_free60; }
 static int g_menu_open, g_fg60_left, g_late60_30_wins;
 static fg_config_t g_menu_edit;
 static char g_inert_reason[32];

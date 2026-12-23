@@ -2938,7 +2938,7 @@ static uint32_t cv_osd_splice_canvas_dcb_multi(uint32_t *mine, uint32_t n, uint6
     uint8_t *slotb = g_gpu + SLOT0 + slot * SLOT_SZ;
     uint32_t osd_xy = 0, osd_wh = 0;
     // ring mode (lite 2 / pc-lite 4): B is the next frame's A (read in place, no history), so the overlay goes on mid only
-    osd_build_slot(slotb + OSD_SLOT_OFF, &osd_xy, &osd_wh, (g_cv_lite == 2 || g_cv_lite == 4) ? 1u /*mid*/ : cv_keep_only ? 2u : 3u /*mid + B*/);
+    osd_build_slot(slotb + OSD_SLOT_OFF, &osd_xy, &osd_wh, cv_keep_only ? 2u : (g_cv_lite == 2 || g_cv_lite == 4) ? 1u /*mid*/ : 3u /*mid + B*/);
     if (g_osd_real.va) osd_wh &= ~(2u << 24);   // SHARED: B is never on the screen, the real frame gets a pass of its own on what is
     if (((osd_wh >> 24) & OSD_FLAG_DBG_MARK) && (cv_gov_pend_cold || B == mid)) { osd_xy = 0u; osd_wh = 0u; }
     if (!osd_wh) return n;
@@ -9273,7 +9273,7 @@ static void opt_state_now(const fg_config_t *c, OptState *s)
     s->out_hz = __atomic_load_n(&g_out_hz, __ATOMIC_ACQUIRE);
     s->eff_mult = (int)fg_eff_mult_now();
     uint32_t fr = __atomic_load_n(&g_f60_real_x10, __ATOMIC_RELAXED), fg = __atomic_load_n(&g_f60_gen_x10, __ATOMIC_RELAXED);
-    s->free60 = free60_run();
+    s->free60 = !free60_run() ? 0 : __atomic_load_n(&g_osd_real_fps_x10, __ATOMIC_RELAXED) >= 570u ? 2 : 1;
     if (s->free60 && fr) snprintf(s->f60_text, sizeof(s->f60_text), fg < 5u ? "x2: %u fps of the game, no gaps" : "x2: %u + %u fps now", (fr + 5u) / 10u, (fg + 5u) / 10u);
     if (g_canvas_mode) {
         uint32_t mvm = __atomic_load_n(&cv_mvg_mvmode, __ATOMIC_RELAXED);
@@ -10894,12 +10894,14 @@ static void free60_start(uint32_t seq)                     // both hooks, before
 // waited: as hfr_fifo_wait returns it, the canvas of the frame before is finished then.
 static int free60_frame(int32_t handle, uint32_t seq, uint32_t dt_us, uint32_t *waited)
 {
-    static int stuck;                                      // the canvas or the queue stood still: no more waiting until it moves again
-    static struct { uint64_t t; uint32_t n, m, late, two; int64_t lat; } w;
+    static int stuck, sw_was;                              // the canvas or the queue stood still: no more waiting until it moves again
+    static struct { uint64_t t; uint32_t n, m; int64_t lat; } w;   // since the last log line
+    const int sw = __atomic_load_n(&g_free60, __ATOMIC_RELAXED);
     uint32_t vb_us = vblank_period_us(), pend = 0u, r0, r1;
     uint64_t t0 = sceKernelGetProcessTime();
     int was = g_f60.on, can = free60_run();
     g_f60_seq = seq;
+    if (sw != sw_was) { sw_was = sw; f60_again(&g_f60); }
     if (!can) g_f60.on = 0;
     if (!can || !f60_regime(&g_f60, t0, dt_us, __atomic_load_n(&g_last_pace_us, __ATOMIC_RELAXED), vb_us)) {
         if (was) { g_pair_next = 0ull; lg("FREE60: off, pairs of two refreshes (%u us per frame%s)\n", g_f60.per_us, g_f60.known == 2u ? ", the game averages its clock" : ""); }
@@ -10909,7 +10911,7 @@ static int free60_frame(int32_t handle, uint32_t seq, uint32_t dt_us, uint32_t *
         return -1;
     }
     if (!was) { g_f60_lock = 0ull; lg("FREE60: on, the game keeps its own rate (%u us per frame of its own)\n", g_f60.own_us); }
-    if (cv_moved_seq != g_f60.last_seq && f60_motion(&g_f60, cv_moved_seq, cv_moved))
+    if (sw != F60_LOOSE && cv_moved_seq != g_f60.last_seq && f60_motion(&g_f60, cv_moved_seq, cv_moved))
         lg("FREE60: the picture shows the time frame n - %u began%s (fit %.2f %.2f %.2f)\n", g_f60.lag, g_f60.known == 2u ? ": no, a mean of its last frames" : "",
            (double)(g_f60.xy[0] / g_f60.yy[0]), (double)(g_f60.xy[1] / g_f60.yy[1]), (double)(g_f60.xy[2] / g_f60.yy[2]));
     F60In in;
@@ -11328,15 +11330,19 @@ static void slotplan_io(void)
        on ? "available" : "off, the fixed patterns", on ? on : 2);
 }
 // FREE60's switch: LOG_DIR/free60, read by plugin_load and every 2 s by the io thread. "2": the start of the game's frames is never moved.
+static int free60_read(void)                               // no stdio: plugin_load comes here
+{
+    char t[4];
+    if (!flag_fd_text(sceKernelOpen(LOG_DIR "/free60", 0, 0), t, sizeof(t)) || t[0] == '0') return F60_OFF;
+    return t[0] == '2' ? F60_LOOSE : F60_BEAT;
+}
 static void free60_io(void)
 {
     static uint64_t last;
     uint64_t now = sceKernelGetProcessTime();
     if (last && now - last < 2000000ull) return;
     last = now;
-    FILE *f = fopen(LOG_DIR "/free60", "r");
-    int on = F60_OFF;
-    if (f) { int c = fgetc(f); on = c == '0' ? F60_OFF : c == '2' ? F60_LOOSE : F60_BEAT; fclose(f); }
+    int on = free60_read();
     if (on == __atomic_load_n(&g_free60, __ATOMIC_ACQUIRE)) return;
     __atomic_store_n(&g_free60, on, __ATOMIC_RELEASE);
     lg("FREE60: %s (" LOG_DIR "/free60)\n", !on ? "off, 30 + 30 at 60 Hz" : on == F60_LOOSE ? "available, the game's frames start when they like" : "available, the game's frames start on the display's beat");
@@ -13595,7 +13601,8 @@ static int32_t flip_inner_ex(int has_wl, uint32_t workload, uint32_t count, void
                     int32_t rc0 = gnm_submit_and_flip_raw(has_wl, workload, count, dcb, dcbSz, ccb, ccbSz, handle, index, flipMode, flipArg);
                     if (!hib_skip) {
                         if (sp_on) slotplan_pace();
-                        else if (!g_detected_60fps && want_fg && fr < 0 && !cv_gov_lock_free()) g_lk.want = fg_eff_mult_now();
+                        else if (!g_detected_60fps && want_fg && !cv_gov_lock_free()) g_lk.want = fg_eff_mult_now();
+                        if (fr >= 0) g_lk.want = 0u;   // FREE60: the rate of the pairs is no limit
                     }
                     g_rel_t = sceKernelGetProcessTime();
                     return rc0;
@@ -13844,8 +13851,9 @@ static int32_t flip_inner_ex(int has_wl, uint32_t workload, uint32_t count, void
                     g_rel_t = t_s2e;
                 }
                 // Canvas frame that carries only the overlay (busy skip): keep the 30 fps lock of the plain path above.
-                if (g_canvas_mode && !cv_built && !hib_skip && !g_detected_60fps && want_fg && !sp_on && fr < 0 &&
+                if (g_canvas_mode && !cv_built && !hib_skip && !g_detected_60fps && want_fg && !sp_on &&
                     !cv_gov_lock_free()) g_lk.want = fg_eff_mult_now();
+                if (fr >= 0) g_lk.want = 0u;   // FREE60
                 if (!second_flip) g_rel_t = sceKernelGetProcessTime();   // FG off: release -> submit is measured too
                 if (second_flip) {   // where the game's thread spends its time inside this hook (FG frames)
                     static uint64_t a_build, a_sub, a_hold, a_flip2, a_pace, a_n;
@@ -16787,7 +16795,8 @@ s32 attr_public __attribute__((force_align_arg_pointer)) plugin_load(s32 argc, c
     // HFR60T (canvas_live.h): LOG_DIR/hfr60_tier, no file or "0" = off
     cv_gov_hfr60_on = beta_flag_fd(sceKernelOpen(LOG_DIR "/hfr60_tier", 0, 0), "hfr60_tier", 1);
     if (cv_gov_hfr60_on) STAGE("hfr60_tier: ON");
-    free60_io();
+    g_free60 = free60_read();
+    if (g_free60) STAGE("free60: %d", g_free60);
 #ifdef LOG_DIR
     // memo_retry (busy_memo.h): LOG_DIR/memo_retry, no file or "0" = off
     g_memo_wait = beta_flag_fd(sceKernelOpen(LOG_DIR "/memo_retry", 0, 0), "memo_retry", 1);

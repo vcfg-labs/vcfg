@@ -266,7 +266,7 @@ static fg_config_t g_cfg, g_menu_edit;
 static volatile uint32_t cv_pending_seq = 0;
 static uint32_t cv_pending_slot = 0;
 static uint32_t cv_last_dfmt = 10u;
-static uint32_t cv_gov_pend_cold = 0u;
+static uint32_t cv_gov_pend_cold = 0u, cv_keep_only = 0u;   /* cv_keep_only: FREE60, no generated frame in front of this one */
 static int g_cv_720 = 0;
 static int g_cv_lite = 0;   /* 2 / 4: ring mode, the overlay on mid only */
 
@@ -577,6 +577,15 @@ int main(void)
     CHECK(mine[disp_i] == PKT3(0x15, 4, 1));
     CHECK(mine[disp_i + 1] == (tb_osd[139] & 0xFFu) * 2u);
     CHECK(mine[disp_i + 2] == ((tb_osd[139] >> 8) & 0xFFu) * 2u);
+
+    /* FREE60: no generated frame in front of this one: the overlay on the real frame only, and no address of a buffer nobody has waited for */
+    for (int s720 = 0; s720 < 2; s720++) {
+        cv_keep_only = 1u; g_cv_720 = s720;
+        n0 = build_fake_canvas_dcb(mine, slot, seq, tail64);
+        n_osd = cv_osd_splice_canvas_dcb(mine, n0, B_VA, MID_VA, 1920u, 10u, slot, seq);
+        CHECK(n_osd == n0 + 33u && tb_osd[8] == (uint32_t)(B_VA >> 8) && tb_osd[16] == (uint32_t)(B_VA >> 8) && (tb_osd[139] >> 24) == 2u);
+        cv_keep_only = 0u; g_cv_720 = 0;
+    }
 
     /* 2d: Capture frames (shot / bench) stay clean (bit-identical) even with menu OPEN & counter ON */
     g_menu_open = 1; g_menu_edit = g_cfg;
@@ -897,7 +906,7 @@ def check_static_invariants() -> None:
     assert MAIN_C.count("build_dcb_canvas_osd(") >= 3, "expected def + 2 submit call sites for build_dcb_canvas_osd"
     assert "if (cv_built && rc != 0) canvas_submit_error(room ? rc : 0);" in MAIN_C   # 0 since 23.12: refused by a full flip queue, never sent
     assert "if (cv_built && s_rc != 0) canvas_submit_error(s_rc);" in MAIN_C
-    assert "if (cv_built && (s_rc != 0 || !canvas_wait_screen(slot, vf)))" in MAIN_C
+    assert "if (cv_built && second_flip && (s_rc != 0 || !canvas_wait_screen(slot, vf)))" in MAIN_C   # FREE60: a frame without a generated one waits for nothing
     assert "if (!g_canvas_mode || cv_built)" in MAIN_C
     assert "int dm_try = !is_cusa06782() && !g_canvas_mode;" in MAIN_C
     assert "if (g_canvas_mode && __atomic_exchange_n(&g_vov_req, 0, __ATOMIC_ACQ_REL))" in MAIN_C

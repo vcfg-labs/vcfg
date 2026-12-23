@@ -13,7 +13,7 @@
 //  - The free way runs only while it brings more than today's 30 + 30 (f60_regime): a game with a 30 fps limiter of its own never
 //    enters it, one that cannot make 31.5 fps goes back.
 #define F60_RING    16u
-#define F60_SPARE   1500        // us the slowest frame is finished before its refresh
+#define F60_SPARE   2000        // us the slowest frame is finished before its refresh
 #define F60_SPAN    64u         // frames; the slowest of the last one to two spans counts
 #define F60_MOVES   .02f        // change of the picture (canvas_live.h, luminance distance) that says the camera moves
 enum { F60_OFF = 0, F60_BEAT = 1, F60_LOOSE = 2 };   // the switch: 2 = the start of the game's frames is never moved
@@ -35,6 +35,14 @@ typedef struct {
 } F60In;
 
 static inline uint64_t f60_start(const Free60 *f, uint32_t n) { return f->start[n % F60_RING]; }
+static inline void f60_fresh(Free60 *f) { f->lat = 0; for (int i = 0; i < 2; i++) f->most[i] = 0; f->span = 0u; }
+// Another setting: what was found out counts no more, and the free way may be tried at once.
+static inline void f60_again(Free60 *f)
+{
+    for (int h = 0; h < 3; h++) f->xy[h] = f->yy[h] = 0.f;
+    f->known = f->back = 0u; f->next_us = 0;
+    f60_fresh(f);
+}
 // The first refresh at or after t.
 static inline uint64_t f60_refresh(uint64_t vblank, uint32_t vb_us, uint64_t t)
 {
@@ -51,7 +59,7 @@ static inline void f60_need(Free60 *f, uint32_t n, uint64_t done, uint32_t vb_us
     if (need > f->lat + vb_us / 2u) need = f->lat + vb_us / 2u;
     if (++f->span > F60_SPAN) { f->span = 1u; f->most[1] = f->most[0]; f->most[0] = 0; }
     if (need > f->most[0]) f->most[0] = need;
-    int64_t most = f->most[0] > f->most[1] ? f->most[0] : f->most[1], up = vb_us / 8u, down = vb_us / 256u;
+    int64_t most = f->most[0] > f->most[1] ? f->most[0] : f->most[1], up = vb_us / 8u, down = vb_us / 128u;
     if (f->most[1] || most > f->lat) f->lat += most > f->lat + up ? up : most < f->lat - down ? -down : most - f->lat;
 }
 // Frame n was handed over: 1 = a generated frame goes in front of it, 0 = it comes right after the one before.
@@ -61,7 +69,7 @@ static inline uint32_t f60_plan(Free60 *f, uint32_t n, const F60In *in)
     uint64_t c = f60_start(f, n - f->lag);
     int64_t vb = in->vb_us, e0, e1;
     if (!c || !in->real || c > in->now || (int64_t)(in->real - in->now) > 8 * vb || (int64_t)(in->now - in->real) > 8 * vb) {
-        f->lat = f->most[0] = f->most[1] = 0;                        // a gap: a new start
+        f60_fresh(f);                                                // a gap: a new start
         return f->m = 1u;
     }
     uint64_t next = in->real + in->vb_us, at = in->now - in->vb_us / 4u;   // ready is an average: a refresh is given up only when it is missed by more
@@ -102,7 +110,7 @@ static inline int f60_motion(Free60 *f, uint32_t n, float m)
     uint32_t was_lag = f->lag, was = f->known;
     if (best < .2f) { if (f->yy[0] > 6.f) f->known = 2u; }
     else if (b == f->lag || best > f->xy[f->lag] / f->yy[f->lag] + .3f) { f->lag = b; f->known = 1u; }
-    if (f->lag != was_lag) f->lat = f->most[0] = f->most[1] = 0;
+    if (f->lag != was_lag) f60_fresh(f);
     return f->lag != was_lag || f->known != was;                         // something to say in the log
 }
 // Once per real frame: dt since the frame before, held: how long the plugin held the game in it. Returns 1 while the game runs free.
@@ -114,8 +122,9 @@ static inline int f60_regime(Free60 *f, uint64_t now, uint32_t dt_us, uint32_t h
         f->own_us = f->own_us ? (f->own_us * 7u + own) / 8u : own;
         f->row = f->own_us + vb_us / 8u < 2u * vb_us ? f->row + 1u : 0u;    // 2 ms of room under the pairs of today
         if (f->row < 24u || now < f->next_us) return 0;
-        if (f->known == 2u) { f->known = 0u; for (uint32_t h = 0; h < 3u; h++) f->xy[h] = f->yy[h] = 0.f; }   // measured again
-        f->on = 1; f->on_us = now; f->per_us = f->row = 0u; f->lat = f->most[0] = f->most[1] = 0;
+        if (f->known == 2u) f60_again(f);                              // measured again
+        f->on = 1; f->on_us = now; f->per_us = f->row = 0u;
+        f60_fresh(f);
         return 1;
     }
     f->per_us = f->per_us ? (f->per_us * 15u + dt_us) / 16u : dt_us;
