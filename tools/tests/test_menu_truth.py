@@ -1,0 +1,83 @@
+#!/usr/bin/env python3
+"""What a menu row says is what the plugin does (review 4 of feat120): opt_status.h, one line per case that once said
+something else. Every case is a state as main.c opt_state_now fills it, the row, and the state and words it has to show.
+The same cases against broken copies of the header have to fail."""
+import pathlib
+import shutil
+import subprocess
+import sys
+import tempfile
+
+ROOT = pathlib.Path(__file__).resolve().parents[2]
+SRC = ROOT / "classic" / "source"
+OPT = (SRC / "opt_status.h").read_text(encoding="utf-8")
+CLANG = shutil.which("clang-22") or shutil.which("clang")
+
+# frame generation runs in the canvas on its own flow, everything else at its default
+BASE = "s.framegen = 1; s.started = 1; s.fg_path = 1; s.canvas_mode = 1; s.active_ver = 1; s.eff_mult = 2; s.nmid = 1; s.fps_lock = 60; s.out_hz = 60;"
+HUD_WAIT, HUD_NO, HUD_ON = "acts once game vectors are found", "works only with game vectors", "static ui guard"
+CASES = [
+    # HUD protection: the canvas reads the switch only in frames made from game vectors and in the 2.37 tier
+    ("s.hud_protect = 1; s.game_vectors = 1; s.cv_gv_state = 1;", "HUD", "READY", HUD_WAIT),
+    ("s.hud_protect = 1; s.game_vectors = 1; s.cv_gv_state = 2;", "HUD", "READY", HUD_WAIT),
+    ("s.hud_protect = 1; s.game_vectors = 1; s.cv_gv_state = 0;", "HUD", "INERT", HUD_NO),
+    ("s.hud_protect = 1; s.game_vectors = 0; s.cv_gv_state = 1;", "HUD", "INERT", HUD_NO),
+    ("s.hud_protect = 1; s.game_vectors = 1; s.cv_gv_state = 3;", "HUD", "ACTIVE", HUD_ON),
+    ("s.hud_protect = 1; s.game_vectors = 1; s.cv_gv_state = 4; s.hud_rect = 1;", "HUD", "ACTIVE", "static + hud rect"),
+    ("s.hud_protect = 1; s.active_ver = 2;", "HUD", "ACTIVE", HUD_ON),
+    ("s.hud_protect = 1; s.canvas_mode = 0; s.active_ver = 2;", "HUD", "ACTIVE", HUD_ON),
+    ("s.hud_protect = 0; s.game_vectors = 1; s.cv_gv_state = 1;", "HUD", "OFF", ""),
+]
+BROKEN = [
+    ("HUD protection says it works on the own flow", "if (s->canvas_mode && s->active_ver != 2 && s->cv_gv_state < 3)", "if (0)"),
+]
+
+
+def run(header: str) -> list[str]:
+    body = "".join(f"    {{ OptState s; memset(&s, 0, sizeof(s)); {BASE} {c} say(&s, OPT_ROW_{row}); }}\n" for c, row, _, _ in CASES)
+    code = r"""
+#include <string.h>
+#include "opt_status.h"
+static void say(const OptState *s, int row)
+{
+    static const char *const st[] = { "OFF", "ACTIVE", "READY", "INERT", "LIMITED" };
+    char d[80];
+    OptStat t = opt_row_stat(s, row);
+    opt_row_detail(d, sizeof(d), row, t);
+    printf("%s|%s|%u\n", st[t.st], t.why, (unsigned)strlen(d));
+}
+int main(void)
+{
+""" + body + "    return 0;\n}\n"
+    with tempfile.TemporaryDirectory() as td:
+        t = pathlib.Path(td)
+        (t / "opt_status.h").write_text(header, encoding="utf-8")
+        shutil.copy(SRC / "pace_policy.h", t / "pace_policy.h")
+        (t / "t.c").write_text(code, encoding="utf-8")
+        r = subprocess.run([CLANG, "-O1", "-Wall", "-Wextra", "-Werror", "-Wno-unused-function", str(t / "t.c"), "-o", str(t / "t.exe")],
+                           capture_output=True, text=True)
+        assert r.returncode == 0, r.stderr[-3000:]
+        out = subprocess.run([str(t / "t.exe")], capture_output=True, text=True, check=True).stdout.splitlines()
+    assert len(out) == len(CASES)
+    bad = []
+    for (c, row, st, why), got in zip(CASES, out):
+        g_st, g_why, n = got.split("|")
+        if (g_st, g_why) != (st, why):
+            bad.append(f"{row}: {c}\n    wanted {st} \"{why}\", got {g_st} \"{g_why}\"")
+        elif int(n) > 38:   # the overlay's header line
+            bad.append(f"{row}: \"{why}\" makes a line of {n} characters")
+    return bad
+
+
+if __name__ == "__main__":
+    fail = run(OPT)
+    print("\n".join(fail))
+    if not fail:
+        for name, a, b in BROKEN:
+            assert OPT.count(a) == 1, (name, OPT.count(a))
+            if not run(OPT.replace(a, b)):
+                fail.append(name)
+                print(f"FAIL: the broken copy \"{name}\" passes")
+        print(f"{len(CASES)} cases, {len(BROKEN)} broken copies")
+    print("test_menu_truth:", "FAIL" if fail else "PASS")
+    sys.exit(1 if fail else 0)

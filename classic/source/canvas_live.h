@@ -3437,7 +3437,7 @@ static uint32_t canvas_build_locked(uint32_t **out, uint64_t B, const uint64_t *
            speckles (e.g. CUSA08519: 643 speckles, -0.95 dB). Keep bit 256 off on non-vector passes unless
            explicitly forced via /data/bb_probe/gmv_flags; mvmode restores full cv_gmv_flags below. */
         if (!__atomic_load_n(&cv_gmv_flags_file, __ATOMIC_ACQUIRE)) fl0 &= ~256u;
-        if (!cv_hud_allow && !__atomic_load_n(&cv_gmv_flags_file, __ATOMIC_ACQUIRE)) fl0 &= ~(8u | 256u);
+        if (!cv_hud_allow) fl0 &= ~(8u | 256u);   /* the menu's Off, also with a gmv_flags file */
         g2[0] = fl0; g2[1] = g2[2] = g2[3] = 0;
     }
 #endif
@@ -3637,7 +3637,7 @@ static uint32_t canvas_build_locked(uint32_t **out, uint64_t B, const uint64_t *
             uint32_t *g2 = t + CV_GFLAGS2 / 4u;
             uint32_t flm = __atomic_load_n(&cv_gmv_flags, __ATOMIC_ACQUIRE);
             if (shadow && !__atomic_load_n(&cv_gmv_flags_file, __ATOMIC_ACQUIRE)) flm &= ~256u;
-            if (!cv_hud_allow && !__atomic_load_n(&cv_gmv_flags_file, __ATOMIC_ACQUIRE)) flm &= ~(8u | 256u);
+            if (!cv_hud_allow) flm &= ~(8u | 256u);
             g2[0] = flm; g2[1] = g2[2] = g2[3] = 0;
 #ifdef CV_F1Q
 #if CV_PC
@@ -3814,7 +3814,7 @@ static uint32_t canvas_build_locked(uint32_t **out, uint64_t B, const uint64_t *
 #ifdef CV_GFLAGS2
             fl = __atomic_load_n(&cv_gmv_flags, __ATOMIC_ACQUIRE);
             if (!__atomic_load_n(&cv_gmv_flags_file, __ATOMIC_ACQUIRE)) fl &= ~256u;
-            if (!cv_hud_allow && !__atomic_load_n(&cv_gmv_flags_file, __ATOMIC_ACQUIRE)) fl &= ~(8u | 256u);
+            if (!cv_hud_allow) fl &= ~(8u | 256u);
             { uint32_t *g2 = t + CV_GFLAGS2 / 4u; g2[0] = fl; g2[1] = g2[2] = g2[3] = 0u; }
 #endif
         }

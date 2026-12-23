@@ -672,9 +672,12 @@ int main(void)
     }
     /* HUD protection: real ON/OFF toggle */
     st.hud_protect = 0; CHECK(opt_row_stat(&st, OPT_ROW_HUD).st == OPT_OFF);
-    st.hud_protect = 1; CHECK(opt_row_stat(&st, OPT_ROW_HUD).st == OPT_ACTIVE && strcmp(opt_row_stat(&st, OPT_ROW_HUD).why, "static ui guard") == 0);
+    /* review 4, 6: the canvas's own flow (no vectors, not the 2.37 tier) does not read the switch, so the row no longer
+       says "active" there (test_menu_truth.py); with locked vectors it is what it was */
+    st.hud_protect = 1; CHECK(opt_row_stat(&st, OPT_ROW_HUD).st == OPT_INERT && strcmp(opt_row_stat(&st, OPT_ROW_HUD).why, "works only with game vectors") == 0);
+    st.cv_gv_state = 3; CHECK(opt_row_stat(&st, OPT_ROW_HUD).st == OPT_ACTIVE && strcmp(opt_row_stat(&st, OPT_ROW_HUD).why, "static ui guard") == 0);
     st.hud_rect = 1; CHECK(opt_row_stat(&st, OPT_ROW_HUD).st == OPT_ACTIVE && strcmp(opt_row_stat(&st, OPT_ROW_HUD).why, "static + hud rect") == 0);
-    st.hud_protect = 0; st.hud_rect = 0;
+    st.hud_protect = 0; st.hud_rect = 0; st.cv_gv_state = 0;
     int inert_rows[5] = { OPT_ROW_MODE, OPT_ROW_SHARP, OPT_ROW_AA, OPT_ROW_B30, OPT_ROW_SHQ };
     for (int i = 0; i < 5; ++i) {
         OptStat r = opt_row_stat(&st, inert_rows[i]);

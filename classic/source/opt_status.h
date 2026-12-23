@@ -303,11 +303,15 @@ static inline OptStat opt_gv(const OptState *s)
     return s->gv_active ? opt_stat(OPT_ACTIVE, "") : opt_stat(OPT_READY, "calibrating");
 }
 // HUD protection: ON enables static UI / HUD guard (+ hud_<TITLE> rect when present); OFF disables it live.
+// The canvas reads the switch in the frames that are made from game vectors and in the 2.37 tier. Its own flow has a guard for
+// still pixels that is always on (canvas_live.h gflags2): there On and Off are the same picture.
 static inline OptStat opt_hud(const OptState *s)
 {
     if (s->hud_protect <= 0) return opt_stat(OPT_OFF, "");
     OptStat f = opt_fg(s);
     if (f.st != OPT_ACTIVE) return opt_stat(f.st == OPT_READY ? OPT_READY : OPT_INERT, f.st == OPT_READY ? "fg starting" : "fg inert");
+    if (s->canvas_mode && s->active_ver != 2 && s->cv_gv_state < 3)
+        return s->game_vectors && s->cv_gv_state ? opt_stat(OPT_READY, "acts once game vectors are found") : opt_stat(OPT_INERT, "works only with game vectors");
     return opt_stat(OPT_ACTIVE, s->hud_rect ? "static + hud rect" : "static ui guard");
 }
 // Force FG (force_fg): FG also on a game that runs a native 60, paced to 30. Active: FG runs; "60 fps game: fg forced"

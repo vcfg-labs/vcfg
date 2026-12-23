@@ -505,7 +505,16 @@ int main(void) {
             for (unsigned j=0;j<64u;j++) { st[4*j]=.2f; st[4*j+1]=.1f; st[4*j+2]=2.f; st[4*j+3]=.5f; }
             finish(seq,0.f);
             seq++;
+#ifdef CV_GFLAGS2
+            if (f==1u) { g_cv_hud_on=0; cv_gmv_flags_file=1u; }   /* the menu's "HUD protection" Off counts with a gmv_flags file too */
+#endif
             CHECK(canvas_build(&d3,b,mid,1920,8,seq%4u,seq,33333,1,1,15,tail));
+#ifdef CV_GFLAGS2
+            if (f==1u) {
+                CHECK((cv_gmv_flags&(8u|256u))==(8u|256u) && !(((uint32_t *)(ctl+(seq%4u)*CV_SLOT_BYTES))[CV_GFLAGS2/4u]&(8u|256u)));
+                g_cv_hud_on=1; cv_gmv_flags_file=0u;
+            }
+#endif
 #ifdef CV_F1Q
             if (f==0u) CHECK(((uint32_t *)(ctl+(seq%4u)*CV_SLOT_BYTES))[CV_GFLAGS2/4u+1u]==0u);   /* f1q off -> gflags2.y 0 */
 #endif
