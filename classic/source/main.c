@@ -2249,7 +2249,7 @@ static int vov_ready(void)
     if (alone) {
         mem = menu_memory(vsz = dbl_full_vsz, 0x10000, &g_menu_phys);
         if (!mem) mem = menu_memory(vsz = min_full_vsz, 0x10000, &g_menu_phys);
-        g_menu_va = mem; g_menu_sz = mem ? vsz : 0u;
+        g_menu_sz = mem ? vsz : 0u; g_menu_va = mem;
         no_flex = 1;
     }
     if (!mem && !no_flex && !g_mem_tight) { vsz = dbl_full_vsz; mem = alloc_flex_gpu(vsz, 0x10000); }
@@ -2335,15 +2335,24 @@ static void menu_rest(void)
 {
     static uint64_t used;
     uint64_t now;
-    if (!g_menu_va || !osd_alone()) return;
+    if (!g_menu_va) return;
     now = sceKernelGetProcessTime();
-    if (cv_osd_want()) { used = now; return; }
-    if (now - used < 5000000ull || (g_osd_done && *g_osd_done != g_osd_done_seq)) return;
+    if (!osd_alone() || cv_osd_want()) { used = now; return; }   // frames were generated for a while: their lists had the menu too
+    if (now - used < 5000000ull) return;
+    if (g_osd_done && *g_osd_done != g_osd_done_seq && now - used < 30000000ull) return;   // 30 s: that list was never sent
     int ready = 1;
     if (!__atomic_compare_exchange_n(&g_vov_state, &ready, 2, 0, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) return;
     free_dm_block(&g_menu_va, &g_menu_phys, &g_menu_sz, "menu bitmaps");
     __atomic_store_n(&g_vov_state, 0, __ATOMIC_RELEASE);
     lg("overlay: not shown for 5 s, its bitmaps are the game's again\n");
+}
+// The part of a range the game releases that lies in front of the bitmaps, when they are DirectMemory (menu_memory): the rest is not
+// the game's (mids_live.h ml_not_ours).
+static size_t menu_not_ours(long start, size_t len)
+{
+    const long at = g_menu_va ? g_menu_phys : -1L;
+    if (at <= 0 || start >= at + (long)g_menu_sz || start + (long)len <= at) return len;
+    return at > start ? (size_t)(at - start) : 0u;
 }
 
 static int cv_menu_can_open(int *waiting_out)
@@ -8381,7 +8390,7 @@ static void lock_even(void)
 static int shp_give_back(long s, long e, size_t len);   // upscale.h: 8 MB of ours that a refused request of the game gets first
 #define SHP_GIVE_BACK shp_give_back
 static size_t ups_not_ours(long start, size_t len);   // upscale.h: its DirectMemory is not the game's to release
-#define UPS_NOT_OURS ups_not_ours
+#define UPS_NOT_OURS(start, len) menu_not_ours(start, ups_not_ours(start, len))
 #include "mids_live.h"   // MIDS LIVE: the buffers x3 / x4 need, taken while the game runs
 
 // x2 of a 30 fps game at 120 Hz: a pair is 4 refreshes long and its generated frame stays on screen for 2 of them. This

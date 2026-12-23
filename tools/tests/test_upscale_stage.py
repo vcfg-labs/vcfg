@@ -580,7 +580,8 @@ def main():
             print(f"mode {mode}: exit {r.returncode} {r.stderr[-500:]}")
             fails += 1
     # the wiring in main.c: one call site, behind the integer test
-    ok = MAIN_C.count("ups_front_take(") == 1 and "int ups = g_ups.fn ? ups_front_take(" in MAIN_C and MAIN_C.count("ups_front_register(") == 1 and MAIN_C.count("int ups = g_ups.fn ? ups_front_vout(") == 1 and MAIN_C.count("shp_take(") == 1 and MAIN_C.count(": shp_vout(") == 1 and 0 < MAIN_C.find("#define SHP_GIVE_BACK shp_give_back\n") < MAIN_C.find("#define UPS_NOT_OURS ups_not_ours\n") < MAIN_C.find("#include \"mids_live.h\"")
+    # UPS_NOT_OURS: the bitmaps of the menu are asked for in the same place since round 3 (menu_not_ours, test_menu_always.py)
+    ok = MAIN_C.count("ups_front_take(") == 1 and "int ups = g_ups.fn ? ups_front_take(" in MAIN_C and MAIN_C.count("ups_front_register(") == 1 and MAIN_C.count("int ups = g_ups.fn ? ups_front_vout(") == 1 and MAIN_C.count("shp_take(") == 1 and MAIN_C.count(": shp_vout(") == 1 and 0 < MAIN_C.find("#define SHP_GIVE_BACK shp_give_back\n") < MAIN_C.find("#define UPS_NOT_OURS(start, len) menu_not_ours(start, ups_not_ours(start, len))\n") < MAIN_C.find("#include \"mids_live.h\"")
     print("ok  " if ok else "FAIL", "main.c: one call site for each entry, behind the flag")
     row = MAIN_C.count("    g_cfg.upscaler      = c.upscaler;") == 1 and "    c->upscaler       = 1;" in MAIN_C   # plugin_load: Soft from the first frame on
     print("ok  " if row else "FAIL", "main.c: the menu's key is known before the first frame, Sharp without one")
