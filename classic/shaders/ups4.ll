@@ -5,10 +5,18 @@
 ;   out = bilinear RGB + (G4x4 - bilinear G), G4x4 = separable 4x4 cubic on green, held inside the range of the four
 ;   nearest texels (no halo around text). The cubic's parameter is the sharpness: c = 0.5 is Catmull-Rom.
 ; 5 fetches: 1 bilinear RGB + 4 gather4 on green. No LDS, no branch on the picture: the cost does not depend on it.
+;
+; Second path, taken when the word 0x5C of the table is not 0: the picture the display controller makes of the same frame. In
+; SHARED the controller enlarges the real frames and this pass the ones the generated frames are made of; both are on the screen
+; in turn. The controller (measured on captures, DEV_UPS.md "UPS4 AGAINST THE DISPLAY CONTROLLER"): Lanczos-3, 6 taps each way,
+; 16 phases, the phase cut off. Here: the same cut, 4 taps each way that come closest to its 6, on red, green and blue alike, no
+; clamp. 5 bilinear reads as well: the two middle taps of an axis have one sign and share a read, the four corners (at most
+; 0.013 each) go to the centre.
 ; table:
 ;   +0x00 T#in (the frame to enlarge)      +0x20 T#out (the frame to show)
 ;   +0x40 f32x4 { 1 / out_w, 1 / out_h, in_w, in_h }
-;   +0x50 f32x4 { 1 / in_w, 1 / in_h, c, 0 }
+;   +0x50 f32x4 { 1 / in_w, 1 / in_h, c, cut }   cut: 0 = the first path; else added to 16 x the phase before it is cut off:
+;                                                -0.01 where the step in / out is not exact in binary, +0.01 where it is
 ;   +0x60 S# bilinear, clamp to edge, normalised coordinates
 ; Dispatch: ceil(out_w / 8) x ceil(out_h / 8) groups of 8x8 (a store outside T#out is dropped by the hardware).
 target triple = "amdgcn--"
@@ -67,6 +75,49 @@ define internal float @quad(<4 x float> %q, float %wa, float %wb, float %wt, flo
   ret float %r
 }
 
+; second path, one axis: position p in texels -> { weight of texel -1, of the middle pair, of texel 2, where to read the pair }
+;   f = the phase, cut to a sixteenth; w(-1) = f (1 - f) (a0 + a1 f), w(2) the same mirrored, the middle pair the rest to 1;
+;   a0 -0.6168, a1 0.4720 (fitted together with w(0) = 1 + f^2 (-2.2118 + 1.1876 f))
+;   the pair is read at texel 0 + w(1) / (w(0) + w(1)), here f (0.7928 + 0.5929 f - 0.3613 f^2): within 0.0011 texel
+define internal <4 x float> @axis(float %p, float %cut) alwaysinline {
+  %i = call float @llvm.floor.f32(float %p)
+  %f0 = fsub float %p, %i
+  %f1 = fmul float %f0, 16.0
+  %f2 = fadd float %f1, %cut
+  %f3 = call float @llvm.floor.f32(float %f2)
+  %f4 = call float @llvm.maxnum.f32(float %f3, float 0.0)
+  %f = fmul float %f4, 0.0625
+  %m = fsub float 1.0, %f
+  %fm = fmul float %f, %m
+  %a = fmul float %f, 0x3FDE353F80000000
+  %b = fadd float %a, 0xBFE3BCD360000000
+  %wa = fmul float %fm, %b
+  %c = fmul float %m, 0x3FDE353F80000000
+  %d = fadd float %c, 0xBFE3BCD360000000
+  %wd = fmul float %fm, %d
+  %n0 = fsub float 1.0, %wa
+  %mid = fsub float %n0, %wd
+  %o0 = fmul float %f, 0xBFD71F8A00000000
+  %o1 = fadd float %o0, 0x3FE2F90960000000
+  %o2 = fmul float %f, %o1
+  %o3 = fadd float %o2, 0x3FE95E9E20000000
+  %o = fmul float %f, %o3
+  %x = fadd float %i, %o
+  %r0 = insertelement <4 x float> undef, float %wa, i32 0
+  %r1 = insertelement <4 x float> %r0, float %mid, i32 1
+  %r2 = insertelement <4 x float> %r1, float %wd, i32 2
+  %r3 = insertelement <4 x float> %r2, float %x, i32 3
+  ret <4 x float> %r3
+}
+
+define internal <3 x float> @add(<3 x float> %s, <3 x float> %v, float %w) alwaysinline {
+  %w0 = insertelement <3 x float> undef, float %w, i32 0
+  %w1 = shufflevector <3 x float> %w0, <3 x float> undef, <3 x i32> zeroinitializer
+  %t = fmul <3 x float> %v, %w1
+  %r = fadd <3 x float> %s, %t
+  ret <3 x float> %r
+}
+
 define internal float @sat(float %x) alwaysinline {
   %a = call float @llvm.maxnum.f32(float %x, float 0.0)
   %b = call float @llvm.minnum.f32(float %a, float 1.0)
@@ -106,6 +157,12 @@ entry:
   %py0 = fmul float %v, %ih
   %px = fadd float %px0, -0.5
   %py = fadd float %py0, -0.5
+  %cut = extractelement <4 x float> %j, i32 3
+  %cuti = bitcast float %cut to i32
+  %second = icmp ne i32 %cuti, 0
+  br i1 %second, label %controller, label %keys
+
+keys:
   %fx0 = call float @llvm.floor.f32(float %px)
   %fy0 = call float @llvm.floor.f32(float %py)
   %fx = fsub float %px, %fx0
@@ -162,9 +219,67 @@ entry:
   %d = fsub float %g2, %bg
   %or0 = fadd float %br, %d
   %ob0 = fadd float %bb, %d
-  %or = call float @sat(float %or0)
-  %og = call float @sat(float %g2)
-  %ob = call float @sat(float %ob0)
+  br label %write
+
+controller:
+  %c.ax = call <4 x float> @axis(float %px, float %cut)
+  %c.ay = call <4 x float> @axis(float %py, float %cut)
+  %c.xa = extractelement <4 x float> %c.ax, i32 0
+  %c.xm = extractelement <4 x float> %c.ax, i32 1
+  %c.xd = extractelement <4 x float> %c.ax, i32 2
+  %c.xo = extractelement <4 x float> %c.ax, i32 3
+  %c.ya = extractelement <4 x float> %c.ay, i32 0
+  %c.ym = extractelement <4 x float> %c.ay, i32 1
+  %c.yd = extractelement <4 x float> %c.ay, i32 2
+  %c.yo = extractelement <4 x float> %c.ay, i32 3
+
+  ; texel -1, the middle pair, texel 2
+  %c.ix = call float @llvm.floor.f32(float %px)
+  %c.iy = call float @llvm.floor.f32(float %py)
+  %c.x0 = fadd float %c.ix, -0.5
+  %c.x1 = fadd float %c.xo, 0.5
+  %c.x2 = fadd float %c.ix, 2.5
+  %c.y0 = fadd float %c.iy, -0.5
+  %c.y1 = fadd float %c.yo, 0.5
+  %c.y2 = fadd float %c.iy, 2.5
+  %c.u0 = fmul float %c.x0, %riw
+  %c.u1 = fmul float %c.x1, %riw
+  %c.u2 = fmul float %c.x2, %riw
+  %c.v0 = fmul float %c.y0, %rih
+  %c.v1 = fmul float %c.y1, %rih
+  %c.v2 = fmul float %c.y2, %rih
+  %c.sc = call <3 x float> @llvm.amdgcn.image.sample.lz.2d.v3f32.f32(i32 7, float %c.u1, float %c.v1, <8 x i32> %ti, <4 x i32> %sm, i1 false, i32 0, i32 0)
+  %c.sl = call <3 x float> @llvm.amdgcn.image.sample.lz.2d.v3f32.f32(i32 7, float %c.u0, float %c.v1, <8 x i32> %ti, <4 x i32> %sm, i1 false, i32 0, i32 0)
+  %c.sr = call <3 x float> @llvm.amdgcn.image.sample.lz.2d.v3f32.f32(i32 7, float %c.u2, float %c.v1, <8 x i32> %ti, <4 x i32> %sm, i1 false, i32 0, i32 0)
+  %c.st = call <3 x float> @llvm.amdgcn.image.sample.lz.2d.v3f32.f32(i32 7, float %c.u1, float %c.v0, <8 x i32> %ti, <4 x i32> %sm, i1 false, i32 0, i32 0)
+  %c.sb = call <3 x float> @llvm.amdgcn.image.sample.lz.2d.v3f32.f32(i32 7, float %c.u1, float %c.v2, <8 x i32> %ti, <4 x i32> %sm, i1 false, i32 0, i32 0)
+  ; the corners belong to the centre
+  %c.xs = fadd float %c.xa, %c.xd
+  %c.ys = fadd float %c.ya, %c.yd
+  %c.co = fmul float %c.xs, %c.ys
+  %c.mm = fmul float %c.xm, %c.ym
+  %c.wc = fadd float %c.mm, %c.co
+  %c.wl = fmul float %c.xa, %c.ym
+  %c.wr = fmul float %c.xd, %c.ym
+  %c.wt = fmul float %c.xm, %c.ya
+  %c.wb = fmul float %c.xm, %c.yd
+  %c.q0 = call <3 x float> @add(<3 x float> zeroinitializer, <3 x float> %c.sc, float %c.wc)
+  %c.q1 = call <3 x float> @add(<3 x float> %c.q0, <3 x float> %c.sl, float %c.wl)
+  %c.q2 = call <3 x float> @add(<3 x float> %c.q1, <3 x float> %c.sr, float %c.wr)
+  %c.q3 = call <3 x float> @add(<3 x float> %c.q2, <3 x float> %c.st, float %c.wt)
+  %c.q = call <3 x float> @add(<3 x float> %c.q3, <3 x float> %c.sb, float %c.wb)
+  %c.r0 = extractelement <3 x float> %c.q, i32 0
+  %c.g0 = extractelement <3 x float> %c.q, i32 1
+  %c.b0 = extractelement <3 x float> %c.q, i32 2
+  br label %write
+
+write:
+  %r = phi float [ %or0, %keys ], [ %c.r0, %controller ]
+  %gg = phi float [ %g2, %keys ], [ %c.g0, %controller ]
+  %bl = phi float [ %ob0, %keys ], [ %c.b0, %controller ]
+  %or = call float @sat(float %r)
+  %og = call float @sat(float %gg)
+  %ob = call float @sat(float %bl)
   %o0 = insertelement <4 x float> undef, float %or, i32 0
   %o1 = insertelement <4 x float> %o0, float %og, i32 1
   %o2 = insertelement <4 x float> %o1, float %ob, i32 2
