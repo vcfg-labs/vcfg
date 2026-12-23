@@ -562,13 +562,18 @@ static int ups_front_vout(int32_t handle, uint32_t idx)
     g_ups.missed++;
     return -1;
 }
+// The 8 MB of the netpool, while the canvas runs from there with its own history (as ups_place). 0 = not there.
+static uint64_t shp_pool(void)
+{
+    return g_canvas_mode && g_cv_np == NP_ALL && !g_cv_lite ? __atomic_load_n(&g_ups_pool_va, __ATOMIC_ACQUIRE) : 0u;
+}
 // The 8 MB to work in, 0 = none now. Flip thread.
 static uint64_t shp_room(uint32_t flips)
 {
     uint8_t *va = __atomic_load_n(&g_shp.va, __ATOMIC_SEQ_CST);
     if (va) return (uint64_t)(uintptr_t)va;
-    const uint64_t np = __atomic_load_n(&g_ups_pool_va, __ATOMIC_ACQUIRE);
-    if (np && g_canvas_mode && g_cv_np == NP_ALL && !g_cv_lite) return np;
+    const uint64_t np = shp_pool();
+    if (np) return np;
     if (g_shp.backs || flips < SHP_FLIPS || flips - g_shp.last < 64u) return 0;
     g_shp.last = flips;
     long phys = 0;
@@ -825,7 +830,7 @@ static int ups_row(int want, int boot, int rm)
         if (gv_own_read()) return OPT_US_NONE;
         if (!g_cfg.upscaler || (g_shp.done && flips - g_shp.done < 120u)) return OPT_US_ON;
         if (flips < SHP_FLIPS + 1200u) return OPT_US_CHECK;
-        return g_ups_pool_va || g_shp.va ? OPT_US_CHECK : !g_cfg.framegen ? OPT_US_FG : g_shp.asked ? OPT_US_NOMEM : OPT_US_RESTART;   // the pool comes with the canvas
+        return shp_pool() || g_shp.va ? OPT_US_CHECK : !g_cfg.framegen ? OPT_US_FG : g_shp.asked ? OPT_US_NOMEM : OPT_US_RESTART;   // the pool comes with the canvas
     }
     if (g_ups.undo)
         return g_ups.undo_soft >= 0 ? OPT_US_FILE : g_uns_verdict == 2 ? OPT_US_ON : g_ups.undo_said == 2 ? OPT_US_REST : g_ups.undo_said ? OPT_US_ON : OPT_US_CHECK;
@@ -880,7 +885,7 @@ static void ups_io(uint64_t now)
     static UpsCfg last = { -1, 0 };
     if (__atomic_load_n(&g_ups.line_ready, __ATOMIC_ACQUIRE)) {
         lg("UPSCALE front: GPU %.3f ms avg %.3f max per pass (%u passes, %ux%u -> 1080p, c %u/100%s) | upscaled %u, without a flip tail %u, flips without our pass %u | our picture in %s\n",
-           (double)g_ups.line_avg, (double)g_ups.line_max, g_ups.line_n, g_ups.fgame.width, g_ups.fgame.height,
+           (double)g_ups.line_avg, (double)g_ups.line_max, g_ups.line_n, g_ups.fn ? g_ups.fgame.width : UPS_OUT_W, g_ups.fn ? g_ups.fgame.height : UPS_OUT_H,
            g_ups.c100, !g_ups.fn ? ", sharpened in the game's buffer" : ups_pre_now() ? ", sharpened first, then as the display controller" : ups_as_vout() ? ", as the display controller" : ups_own() ? ", 20 texels" : !g_ups.undo ? "" : uns_now() ? ", the game's scaler undone" : ", the frame as it is", g_ups.shown, g_ups.no_tail, g_ups.missed, !g_ups.fn ? g_shp.va ? "8 MB of DirectMemory" : "8 MB of the netpool" : !g_ups.shared ? "DirectMemory" : g_ups.pooled ? "the netpool" : "FlexibleMemory");
         __atomic_store_n(&g_ups.line_ready, 0u, __ATOMIC_RELEASE);
     }
