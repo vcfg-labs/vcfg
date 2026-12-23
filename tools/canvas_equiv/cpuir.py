@@ -109,6 +109,11 @@ define internal void @w.raw.buffer.store.v4f32(<4 x float> %x,<4 x i32> %d,i32 %
   call void @rt_st32(i32 %x3,i32 %b,i32 %n,i32 %v3,i32 %s)
   ret void
 }
+define internal void @w.raw.buffer.store.v4i32(<4 x i32> %x,<4 x i32> %d,i32 %v,i32 %s,i32 %c) #9 {
+  %f = bitcast <4 x i32> %x to <4 x float>
+  call void @w.raw.buffer.store.v4f32(<4 x float> %f,<4 x i32> %d,i32 %v,i32 %s,i32 %c)
+  ret void
+}
 define internal <2 x i32> @w.raw.buffer.load.v2i32(<4 x i32> %d,i32 %v,i32 %s,i32 %c) #9 {
   %b = extractelement <4 x i32> %d,i32 0
   %n = extractelement <4 x i32> %d,i32 2
@@ -200,7 +205,7 @@ def vector_loads():
     return '\n'.join(out)
 
 KNOWN = {'raw.buffer.load.i16', 'raw.buffer.load.f32', 'raw.buffer.store.i16', 'raw.buffer.store.f32',
-         'raw.buffer.store.v4f32', 's.buffer.load.i32', 's.buffer.load.f32', 's.buffer.load.v2f32',
+         'raw.buffer.store.v4f32', 'raw.buffer.store.v4i32', 's.buffer.load.i32', 's.buffer.load.f32', 's.buffer.load.v2f32',
          's.buffer.load.v4f32', 's.buffer.load.v8f32', 's.buffer.load.v16f32', 'image.load.2d.v4f32.i32',
          'image.sample.lz.2d.v4f32.f32', 'image.store.2d.v4f32.i32', 'fmad.ftz.f32', 'rcp.f32', 's.barrier',
          'raw.buffer.load.i32', 'raw.buffer.store.i32', 'raw.buffer.load.v2i32', 'raw.buffer.store.v2i32',
@@ -209,6 +214,7 @@ KNOWN = {'raw.buffer.load.i16', 'raw.buffer.load.f32', 'raw.buffer.store.i16', '
 
 def lower(text, name):
     out = []
+    step = None
     for line in text.splitlines():
         if line.startswith(';') or line.startswith('target triple'):
             continue
@@ -222,6 +228,16 @@ def lower(text, name):
             m = re.match(r'@norms = internal addrspace\(3\) global \[(\d+) x float\] undef', line)
             assert m and int(m.group(1)) <= 8192, line                 # rt.c norms[8192]
             out.append(f'@norms = external global [{m.group(1)} x float], align 16')
+            continue
+        if line == 'define amdgpu_cs void @main(ptr addrspace(4) inreg %tbl, i32 inreg %ft_step, i32 inreg %gx, i32 inreg %gy, i32 %tid) #0 {':
+            # the third user SGPR (flow_t / gather_t: which generated frame) comes from the table's last dword
+            exp = 'dllexport ' if WIN else ''
+            out.append(f'define {exp}void @k_{name}(ptr %tbl, i32 %gx, i32 %gy, i32 %tid) #0 {{')
+            step = ['  %ft_step_p = getelementptr i8,ptr %tbl,i64 4092', '  %ft_step = load i32,ptr %ft_step_p,align 4']
+            continue
+        if step and line == 'entry:':
+            out += [line, *step]
+            step = None
             continue
         if line.startswith('define amdgpu_cs void @main('):
             assert line == 'define amdgpu_cs void @main(ptr addrspace(4) inreg %tbl, i32 inreg %gx, i32 inreg %gy, i32 %tid) #0 {', line

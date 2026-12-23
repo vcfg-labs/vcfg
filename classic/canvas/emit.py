@@ -2227,6 +2227,8 @@ def _ft_flags(k,s):
     fw0=k.v(f'extractelement <4 x i32> {ctrl},i32 0')
     fw1=k.v(f'extractelement <4 x i32> {ctrl},i32 1')
     fw=k.sel(k.compare('eq','%ft_step',0),fw0,fw1,'i32')
+    if getattr(k,'ft_middle',False):   # pc_out_t: step 2 is the middle frame of x4
+        fw=k.sel(k.compare('eq','%ft_step',2),k.v(f'extractelement <4 x i32> {ctrl},i32 2'),fw,'i32')
     tq16=k.op('and',fw,0xFFFF)
     tf=k.clampf(k.fm(k.cast('uitofp',tq16,'i32','float'),f(1/65536.0)),1/64.0,63/64.0)
     ft_mode=k.op('and',k.op('lshr',fw,16),3)
@@ -2253,6 +2255,12 @@ def _tstore_mid_ft_raw(k,s,x,y,color):
     # Branch on uniform %ft_step instead of select <8 x i32> so both 8-SGPR T#s are never live together (saves 8 SGPRs).
     k.n+=1
     tag=k.n
+    if getattr(k,'ft_middle',False):   # the frame that pc_out writes at x2 and x4
+        k.e(f'  br i1 {k.compare("eq","%ft_step",2)},label %ftm2_{tag},label %ftm01_{tag}')
+        k.e(f'ftm2_{tag}:')
+        k.e(f'  call void @llvm.amdgcn.image.store.2d.v4f32.i32(<4 x float> {color},i32 15,i32 {x},i32 {y},<8 x i32> {k.desc(TEXTURES["mid"],8)},i32 0,i32 0)')
+        k.e(f'  br label %ftme_{tag}')
+        k.e(f'ftm01_{tag}:')
     is0=k.compare('eq','%ft_step',0)
     k.e(f'  br i1 {is0},label %ftm0_{tag},label %ftm1_{tag}')
     k.e(f'ftm0_{tag}:')
@@ -2279,11 +2287,42 @@ def _ft_apply_mode(k,c0,c1,c2,c3,z0,pc_hole,use_b_neg):
     d3=k.fm(k.sel(pc_hole,c3,k.sel(use_b_neg,nc1,c3)),keep)
     return d0,d1,d2,d3
 
+HUD_FADE,HUD_BAND=10,32   # px: edge of the hud file's shape (inside it) and of its source drop (outside it)
+
+def still_overlay(k,qx,qy,ax,ay):
+    """0..1: the quarter cell shows a still overlay on a moving picture. 4x4 pixels, 3 apart, around the cell: A and B
+    correlate at the same place, there is contrast, and the game's vector (ax, ay: middle -> A, quarter cells) explains the
+    pixels of B worse than standing still does. The last part is what a periodic texture that moved by about one period,
+    or a sky, does not pass. One pair is enough: an overlay that has just appeared or changed needs no history."""
+    # the vector of B's content in this cell: the field is that of t = 1/2, where this content is ax, ay further
+    near=lambda q,d,n:k.clip(k.cast('fptosi',k.fn('floor',k.fa(k.clampf(k.fa(k.cf(q),d),-1,n),f(.5))),'float','i32'),0,n-1)
+    own=k.tex('corrected',near(qx,ax,QW),near(qy,ay,QH),mask=3)
+    ax,ay=k.channel(own,0),k.channel(own,1)
+    du,dv=k.fa(k.fm(ax,f(8)),f(.5)),k.fa(k.fm(ay,f(8)),f(.5))
+    def luma(c):return k.fm(k.fa(k.fa(k.channel(c,0),k.channel(c,1)),k.channel(c,2)),f(1/3))
+    def tap(it,acc):
+        x=k.clip(k.op('add',k.op('shl',qx,2),k.op('sub',k.op('mul',k.op('and',it,3),3),3)),0,FULL_W-1)
+        y=k.clip(k.op('add',k.op('shl',qy,2),k.op('sub',k.op('mul',k.op('lshr',it,2),3),3)),0,FULL_H-1)
+        a,b=luma(k.tex('a',x,y,mask=7)),luma(k.tex('b',x,y,mask=7))
+        m=luma(k.tex('a',k.fm(k.fa(k.cf(x),du),f(1/FULL_W)),k.fm(k.fa(k.cf(y),dv),f(1/FULL_H)),True,7))
+        v=[a,b,k.fm(a,a),k.fm(b,b),k.fm(a,b),k.fn('fabs',k.fs(a,b)),k.fn('fabs',k.fs(m,b))]
+        return [k.fa(p,q) for p,q in zip(acc,v)]
+    ma,mb,aa,bb,ab,still,moved=[k.fm(v,f(1/16)) for v in k.accumulate('ft_still',16,[f(0)]*7,tap)]
+    va,vb=k.fs(aa,k.fm(ma,ma)),k.fs(bb,k.fm(mb,mb))
+    corr=k.fm(k.fs(ab,k.fm(ma,mb)),k.fn('amdgcn.rcp',k.fn('sqrt',_sf_max(k,k.fm(va,vb),f(1e-9)))))
+    std=k.fn('sqrt',_sf_max(k,_sf_min(k,va,vb),f(0)))
+    ramp=lambda v,lo,w:k.clampf(k.fm(k.fs(v,lo),f(1/w)),0,1)
+    shape=k.fm(ramp(corr,f(.5),.25),ramp(std,f(.03),.03))
+    # no contrast inside a flat overlay (the red of an icon): there A and B must be equal and far from what the vector finds
+    shape=_sf_max(k,shape,k.fm(ramp(k.fs(f(.008),still),f(0),.004),ramp(moved,f(.07),.03)))
+    return k.fm(shape,ramp(moved,k.fa(k.fm(still,f(1.1)),f(.01)),.02))
+
 def flow_t(k,s):
     """Arbitrary-phase synthesis pass 1 (480x270): pre-normalize quarter-cell (m0, z0, nt_eg, sign flags) into the
     upper half of fttable [518400..1036800) so gather_t needs 0 mask/zero/edge_guide T#s, and forward-splat t=0.5 field
     to phase t (ft_ctrl[%ft_step]) into flow_t_key [0..518400). Depth-prioritizes splat when game depth is valid.
-    In ft_mode==2 (pc_order), derives m0 from depth_a/depth_b + frame bounds instead of clobbered gmv_mask."""
+    In ft_mode==2 (pc_order), derives m0 from depth_a/depth_b + frame bounds instead of clobbered gmv_mask.
+    With the game's vectors the nt_eg byte carries still_overlay instead, measured once per pair (step 0)."""
     k.ft_step=True
     k.decls=FT_DECLS+'declare void @llvm.amdgcn.raw.buffer.store.i32(i32,<4 x i32>,i32,i32,i32 immarg)\n'
     cid,qx,qy=k.init(QW,QH,1,'reset_flag')
@@ -2343,12 +2382,27 @@ def flow_t(k,s):
         k.e('  br label %ft_eg_done')
         k.e('ft_eg_done:')
         nt_u8=k.v(f'phi i32 [0,%ft_m_done],[{nt_u8_v},%ft_eg_ld]')
+    kd=k.desc(s['fttable'])
+    meta_at=k.op('add',QW*QH*4,k.op('shl',cid,2))
+    sf_word=k.v(f'extractelement <4 x i32> {k.desc(s["mvflags"])},i32 0')
+    so_on=k.op('and',is_gv,k.compare('ne',k.op('and',sf_word,256),0),'i1')
+    so_in='ft_m_done' if getattr(k,'ay',False) else 'ft_eg_done'
+    k.e(f'  br i1 {so_on},label %ft_so,label %ft_so_done')
+    k.e('ft_so:')
+    k.e(f'  br i1 {k.compare("eq","%ft_step",0)},label %ft_so_new,label %ft_so_old')
+    k.e('ft_so_new:')
+    so_new=k.cast('fptosi',k.fa(k.fm(still_overlay(k,qx,qy,c0,c1),f(255)),f(.5)),'float','i32')
+    k.e('  br label %ft_so_done')
+    k.e('ft_so_old:')
+    so_old=k.op('and',k.op('lshr',k.v(f'call i32 @llvm.amdgcn.raw.buffer.load.i32(<4 x i32> {kd},i32 {meta_at},i32 0,i32 0)'),16),255)
+    k.e('  br label %ft_so_done')
+    k.e('ft_so_done:')
+    nt_u8=k.v(f'phi i32 [{nt_u8},%{so_in}],[{so_new},%ft_still_done],[{so_old},%ft_so_old]')
     m_u8=k.clip(k.cast('fptosi',k.fa(k.fm(m0,f(255)),f(.5)),'float','i32'),0,255)
     z_u8=k.clip(k.cast('fptosi',k.fa(k.fm(z0,f(255)),f(.5)),'float','i32'),0,255)
     b_fl=k.op('or',k.sel(pc_hole,1,0,'i32'),k.sel(use_b_neg,2,0,'i32'))
     meta=k.op('or',k.op('or',m_u8,k.op('shl',z_u8,8)),k.op('or',k.op('shl',nt_u8,16),k.op('shl',b_fl,24)))
-    kd=k.desc(s['fttable'])
-    k.e(f'  call void @llvm.amdgcn.raw.buffer.store.i32(i32 {meta},<4 x i32> {kd},i32 {k.op("add",QW*QH*4,k.op("shl",cid,2))},i32 0,i32 0)')
+    k.e(f'  call void @llvm.amdgcn.raw.buffer.store.i32(i32 {meta},<4 x i32> {kd},i32 {meta_at},i32 0,i32 0)')
     om0=k.fs(f(1),m0)
     vx=k.fm(k.fs(k.fm(om0,d2),k.fm(m0,d0)),f(2))
     vy=k.fm(k.fs(k.fm(om0,d3),k.fm(m0,d1)),f(2))
@@ -2378,7 +2432,7 @@ def flow_t(k,s):
     zbin_v=k.clip(k.cast('fptosi',k.fa(k.fm(zb_s,f(511)),f(.5)),'float','i32'),0,511)
     k.e('  br label %ft_mprio')
     k.e('ft_mprio:')
-    pbin=k.v(f'phi i32 [{mbin},%{"ft_m_done" if getattr(k,"ay",False) else "ft_eg_done"}],[{zbin_v},%ft_zprio]')
+    pbin=k.v(f'phi i32 [{mbin},%ft_so_done],[{zbin_v},%ft_zprio]')
     prio=k.v(f'call i32 @llvm.smax.i32(i32 {k.op("or",k.op("shl",pbin,5),qbin)},i32 1)')
     key=k.op('or',k.op('shl',prio,17),k.op('add',cid,1))
     for n in range(4):
@@ -2409,7 +2463,9 @@ def gather_t(k,s):
     """Arbitrary-phase synthesis pass 2 (1920x1080 / V720 / VHY): 8x8 2D wave tiles, disocclusion background probe,
     Bayes phase occlusion weight, 48-px smoothstep border fade, stationary %owners & HUD anchor (never clobbered
     protect4 in ft_mode>=2), hud-file source drop, lean full-res static-overlay source drop, SUB2 core lock, and
-    v2.36 hud236 + hud_rect guard when is_gv & hudflag."""
+    v2.36 hud236 + hud_rect guard when is_gv & hudflag.
+    With the game's vectors still_overlay (flow_t's byte) replaces the lean drop: a source that lands on a still overlay is
+    not used, and a pixel of one stays where it is."""
     k.ft_step=True
     k.decls=FT_DECLS
     k.gx,k.gy=(FULL_W//8)*(FULL_H//8),1
@@ -2531,32 +2587,26 @@ def gather_t(k,s):
         k.e(f'{hlab}:')
         if hlab=='ft_hc':
             hcx,hcy=k.cf(k.op('shl',hb[0],1)),k.cf(k.op('shl',hb[1],1))
-            hd1=k.op('shl',k.op('add',hb[2],1),1)
-            hr2=k.cf(k.op('mul',hd1,hd1))
+            hr=k.cf(k.op('shl',k.op('add',hb[2],1),1))
         else:
             hcx=k.cf(k.op('add',hb[0],k.op('sub',hb[2],1)))
             hcy=k.cf(k.op('add',hb[1],k.op('sub',hb[3],1)))
             hhx=k.cf(k.op('add',k.op('sub',hb[2],hb[0]),2))
             hhy=k.cf(k.op('add',k.op('sub',hb[3],hb[1]),2))
-        def hbad(su,sv):
+        # 0 inside, 1 from HUD_BAND px outside on: with a hard edge the step from two sources to one drew the shape again
+        def hfree(su,sv):
             ex=k.fs(k.fs(k.fm(su,f(2*FULL_W)),f(1)),hcx)
             ey=k.fs(k.fs(k.fm(sv,f(2*FULL_H)),f(1)),hcy)
             if hlab=='ft_hc':
-                return k.compare('ole',k.fa(k.fm(ex,ex),k.fm(ey,ey)),hr2,'float')
-            return k.op('and',k.compare('ole',k.fn('fabs',ex),hhx,'float'),
-                        k.compare('ole',k.fn('fabs',ey),hhy,'float'),'i1')
-        houts[hlab]=(k.sel(hbad(au,av),f(0),ea_f),k.sel(hbad(bu,bv),f(0),eb_f))
+                far=k.fs(k.fn('sqrt',k.fa(k.fm(ex,ex),k.fm(ey,ey))),hr)
+            else:
+                far=_sf_max(k,k.fs(k.fn('fabs',ex),hhx),k.fs(k.fn('fabs',ey),hhy))
+            return k.clampf(k.fm(far,f(.5/HUD_BAND)),0,1)
+        houts[hlab]=(k.fm(ea_f,hfree(au,av)),k.fm(eb_f,hfree(bu,bv)))
         k.e('  br label %ft_hj')
     k.e('ft_hj:')
     ea_h=k.v(f'phi float [{ea_f},%ft_hq],[{houts["ft_hc"][0]},%ft_hc],[{houts["ft_hr"][0]},%ft_hr]')
     eb_h=k.v(f'phi float [{eb_f},%ft_hq],[{houts["ft_hc"][1]},%ft_hc],[{houts["ft_hr"][1]},%ft_hr]')
-    wa0,wb0=k.fm(mt,ea_h),k.fm(k.fs(f(1),mt),eb_h)
-    se=k.fa(wa0,wb0)
-    se_ok=k.compare('ogt',se,f(1e-4),'float')
-    w_a=k.sel(se_ok,k.fm(wa0,k.fn('amdgcn.rcp',_sf_max(k,se,f(1e-4)))),k.sel(k.compare('ogt',ea,f(0),'float'),f(1),f(0)))
-    w_b=k.fs(f(1),w_a)
-    recheck=k.sel(moving,k.clampf(k.fm(k.fs(f(.18),se),f(1/.18)),0,1),f(0))
-    protect=_sf_max(k,protect,recheck)
     a_col=k.tex('a',au,av,True,7)
     b_col=k.tex('b',bu,bv,True,7)
     ac_t=[k.channel(a_col,c) for c in range(3)]
@@ -2564,8 +2614,37 @@ def gather_t(k,s):
     dab_t=_sf_mad3(k,ac_t,bc_t)
     shA_t=k.clampf(k.fm(k.fs(k.fm(_sf_max(k,k.fn('fabs',oax),k.fn('fabs',oay)),f(4)),f(2)),f(.5)),0,1)
     shB_t=k.clampf(k.fm(k.fs(k.fm(_sf_max(k,k.fn('fabs',obx),k.fn('fabs',oby)),f(4)),f(2)),f(.5)),0,1)
-    run_sft=k.op('and',k.op('and',subfix,k.op('or',is_gv,k.compare('ne',sf_kind,0),'i1'),'i1'),
-                 k.op('and',k.compare('ogt',_sf_max(k,shA_t,shB_t),f(0),'float'),k.compare('ogt',dab_t,f(.025),'float'),'i1'),'i1')
+    sh_t=_sf_max(k,shA_t,shB_t)
+    run_so=k.op('and',k.op('and',is_gv,subfix,'i1'),k.compare('ogt',sh_t,f(0),'float'),'i1')
+    k.e(f'  br i1 {run_so},label %ft_so,label %ft_so_done')
+    k.e('ft_so:')
+    def overlay(cx,cy):
+        cell=k.op('add',k.op('mul',cy,QW),cx)
+        w=k.v(f'call i32 @llvm.amdgcn.raw.buffer.load.i32(<4 x i32> {kd},i32 {k.op("add",QW*QH*4,k.op("shl",cell,2))},i32 0,i32 0)')
+        return k.fm(k.cast('uitofp',k.op('and',k.op('lshr',w,16),255),'i32','float'),f(1/255.0))
+    def overlay_uv(su,sv):
+        return overlay(k.cast('fptosi',k.clampf(k.fm(su,f(QW)),0,QW-1),'float','i32'),k.cast('fptosi',k.clampf(k.fm(sv,f(QH)),0,QH-1),'float','i32'))
+    differ=k.clampf(k.fm(k.fs(dab_t,f(.025)),f(1/.030)),0,1)
+    ea_o=k.fm(ea_h,k.fs(f(1),k.fm(k.fm(overlay_uv(au,av),shA_t),differ)))
+    eb_o=k.fm(eb_h,k.fs(f(1),k.fm(k.fm(overlay_uv(bu,bv),shB_t),differ)))
+    own_o=k.fm(overlay(k.op('lshr',x,2),k.op('lshr',y,2)),sh_t)
+    k.e('  br label %ft_so_done')
+    k.e('ft_so_done:')
+    ea_h=k.v(f'phi float [{ea_h},%ft_hj],[{ea_o},%ft_so]')
+    eb_h=k.v(f'phi float [{eb_h},%ft_hj],[{eb_o},%ft_so]')
+    anchor=_sf_max(k,anchor,k.v(f'phi float [{f(0)},%ft_hj],[{own_o},%ft_so]'))
+    # one source refused and the other one hidden by the mask: the hidden one is still better than the unmoved picture
+    left=k.sel(run_so,f(.004),f(0))
+    wa0,wb0=k.fm(k.fa(mt,left),ea_h),k.fm(k.fa(k.fs(f(1),mt),left),eb_h)
+    se=k.fa(wa0,wb0)
+    seen=k.sel(run_so,_sf_max(k,ea_h,eb_h),se)
+    se_ok=k.compare('ogt',se,f(1e-4),'float')
+    w_a=k.sel(se_ok,k.fm(wa0,k.fn('amdgcn.rcp',_sf_max(k,se,f(1e-4)))),k.sel(k.compare('ogt',ea,f(0),'float'),f(1),f(0)))
+    w_b=k.fs(f(1),w_a)
+    recheck=k.sel(k.op('or',moving,run_so,'i1'),k.clampf(k.fm(k.fs(f(.18),seen),f(1/.18)),0,1),f(0))
+    protect=_sf_max(k,protect,recheck)
+    run_sft=k.op('and',k.op('and',subfix,k.compare('ne',sf_kind,0),'i1'),
+                 k.op('and',k.compare('ogt',sh_t,f(0),'float'),k.compare('ogt',dab_t,f(.025),'float'),'i1'),'i1')
     k.e(f'  br i1 {run_sft},label %ft_sfc,label %ft_sfc_done')
     k.e('ft_sfc:')
     shA_t=k.fm(shA_t,subfix_still_uv(k,au,av,True))
@@ -2580,9 +2659,9 @@ def gather_t(k,s):
     fb_sf=_sf_max(k,protect,k.clampf(k.fm(k.fs(f(.18),ts_sf),f(1/.18)),0,1))
     k.e('  br label %ft_sfc_done')
     k.e('ft_sfc_done:')
-    w_a=k.v(f'phi float [{w_a},%ft_hj],[{na_sf},%ft_sfc]')
-    w_b=k.v(f'phi float [{w_b},%ft_hj],[{nb_sf},%ft_sfc]')
-    protect=k.v(f'phi float [{protect},%ft_hj],[{fb_sf},%ft_sfc]')
+    w_a=k.v(f'phi float [{w_a},%ft_so_done],[{na_sf},%ft_sfc]')
+    w_b=k.v(f'phi float [{w_b},%ft_so_done],[{nb_sf},%ft_sfc]')
+    protect=k.v(f'phi float [{protect},%ft_so_done],[{fb_sf},%ft_sfc]')
     rgb=[k.fa(k.fm(ac_t[c],w_a),k.fm(bc_t[c],w_b)) for c in range(3)]
     ui=k.op('or',k.compare('ogt',protect,f(0),'float'),
             k.op('or',k.compare('ogt',zt,f(0),'float'),k.compare('ogt',anchor,f(0),'float'),'i1'),'i1')
@@ -2616,7 +2695,7 @@ def gather_t(k,s):
     k.e('sf_gt_done:')
     out=[k.v(f'phi float [{out[c]},%render_t],[{out[c]},%sf_gt_chk],[{o_sf[c]},%{o_lbl}]') for c in range(3)]
     from gmv import hud236
-    sd_hud=dict(s,_hudflag=hudflag)
+    sd_hud=dict(s,_hudflag=hudflag,_hudsoft=(use_a_cp,HUD_FADE))
     out=hud236(k,sd_hud,x,y,[oax,oay,obx,oby],out)
     _tstore_mid_ft(k,s,x,y,k.vec(out+[f(1)]))
 

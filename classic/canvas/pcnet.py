@@ -86,6 +86,8 @@ TENSORS = {'h0': ([('h0a', 0, 4), ('h0b', 4, 8)], QN), 'h1': ([('h1', 0, 12)], Q
            'e1': ([('e1', 0, 16)], EN), 'e2': ([('e2', 0, 16)], EN), 'u': ([('u', 0, 12)], EN)}
 PASSES = ('pc_cell', 'pc_splat', 'pc_resolve', 'pc_nbr', 'pc_feat', 'pc_l1', 'pc_pool', 'pc_d1', 'pc_d2', 'pc_d3', 'pc_l5a',
           'pc_l5', 'pc_out', 'pc_vcopy')
+# the net's frame at any phase (x3: 1/3 and 2/3, x4: 1/4 and 3/4): dispatched after pc_l5 or pc_out, never in cv_pc_order
+PHASE_PASSES = ('pc_still', 'pc_out_t')
 # per pass: pool buffers read / written (build.place_pc checks the lifetimes with these)
 USES = {'pc_cell': ('cellstat', 'gmv_key'), 'pc_splat': ('vprev', 'gmv_key'),
         'pc_resolve': ('vprev', 'gmv_key', 'cellstat', 'corrected_flow'),
@@ -452,8 +454,8 @@ def _reset_gate(k, w, h, label='work'):
     return k.init(w, h, 1, 'reset_flag', label=label)
 
 
-def geometry(k, s, px, py, X, Y, vA, scale):
-    """sample positions of pixel p: q1 = p - .5 vB(p), q2 = p - .5 vB(n1), b1 = q1 + vB(n1), b2 = q2 + vB(n2),
+def geometry(k, s, px, py, X, Y, vA, scale, to_a=f(.5), to_b=f(.5)):
+    """(to_a = t, to_b = 1 - t: pc_out_t; written here for t = 1/2) sample positions of pixel p: q1 = p - .5 vB(p), q2 = p - .5 vB(n1), b1 = q1 + vB(n1), b2 = q2 + vB(n2),
     a1 = p + .5 vA, d / e = 4 x the bilinear corrected_flow (B splat: A at p + d, B at p - d; A splat: A at p - e).
     vq2: A's vector (va_pixel, 4 vprev loads) first: its loads do not depend on the game vector chain and must not
     wait behind the uniform branches of the three _vel reads (each closes a basic block; the loads after them were
@@ -463,16 +465,16 @@ def geometry(k, s, px, py, X, Y, vA, scale):
     if early:
         vA = va_pixel(k, s, px, py, scale)
     vx, vy = _vel(k, s, px, py, scale)
-    q1x, q1y = k.fs(X, k.fm(vx, f(.5))), k.fs(Y, k.fm(vy, f(.5)))
+    q1x, q1y = k.fs(X, k.fm(vx, to_b)), k.fs(Y, k.fm(vy, to_b))
     n1x, n1y = _near(k, q1x, FW), _near(k, q1y, FH)
     v1x, v1y = _vel(k, s, n1x, n1y, scale)
-    q2x, q2y = k.fs(X, k.fm(v1x, f(.5))), k.fs(Y, k.fm(v1y, f(.5)))
+    q2x, q2y = k.fs(X, k.fm(v1x, to_b)), k.fs(Y, k.fm(v1y, to_b))
     n2x, n2y = _near(k, q2x, FW), _near(k, q2y, FH)
     v2x, v2y = _vel(k, s, n2x, n2y, scale)
     if va_bilinear() and not early:
         vA = va_pixel(k, s, px, py, scale)
     g = dict(q1=(q1x, q1y), q2=(q2x, q2y), n1=(n1x, n1y), n2=(n2x, n2y), b1=(k.fa(q1x, v1x), k.fa(q1y, v1y)),
-             b2=(k.fa(q2x, v2x), k.fa(q2y, v2y)), a1=(k.fa(X, k.fm(vA[0], f(.5))), k.fa(Y, k.fm(vA[1], f(.5)))))
+             b2=(k.fa(q2x, v2x), k.fa(q2y, v2y)), a1=(k.fa(X, k.fm(vA[0], to_a)), k.fa(Y, k.fm(vA[1], to_a))))
     return g
 
 
@@ -1725,5 +1727,146 @@ def pc_vcopy(k, s):
     _sth(k, d, k.op('add', b, 2), vy)
 
 
-EMITTERS = {n: globals()[n] for n in PASSES}
+def pc_still(k, s):
+    """once per pair, before the first pc_out_t: emit.still_overlay of every quarter cell, FP32, into h1's bytes (nothing
+    reads h1 after pc_l5)"""
+    from emit import still_overlay
+    _setup(k, s)
+    i, x, y = _reset_gate(k, QW, QH)
+    cf = k.tex('corrected', x, y, mask=3)
+    _stf(k, _vdesc(k, s, 'h1'), k.op('shl', i, 2), still_overlay(k, x, y, k.channel(cf, 0), k.channel(cf, 1)))
+
+
+def pc_out_t(k, s):
+    """pc_out at the phase t of ft_ctrl[%ft_step], from the one evaluation of the net at t = 1/2. Step 0 / 1: the first / the last
+    generated frame, step 2: the middle one of x4 (one rule for the overlays in all three, else they flicker).
+
+    The net says which of its candidates to trust for a piece of the picture, and that piece is at p' = p + (t - 1/2) v at
+    t = 1/2 (v: the game's vector of the source that lands on p, geometry's second step). So the logits and the splat
+    vectors are read at p', and the candidates are sampled at t. A real frame counts by its nearness in time: weights of
+    A's side x (1 - t), of B's x t. Against the net evaluated at t itself this costs 0.2 dB and saves the whole net.
+    Still overlays: pc_still's map (no source from there, its own pixels stay); the hud file with gather_t's soft edges."""
+    from emit import TEXTURES, FT_DECLS, _ft_flags, _tstore_mid_ft
+    k.ft_step = k.ft_middle = True
+    scale = _setup(k, s, vel=True)
+    k.decls = k.decls + ''.join(l_ + '\n' for l_ in FT_DECLS.splitlines() if l_ and l_ not in k.decls)
+    # 8x8 pixels per wave, the layout of the textures (as gather_t): a wave reads a quarter of the cache lines of a 64x1 one
+    k.gx, k.gy = (FW // 8) * (FH // 8), 1
+    x = k.op('add', k.op('shl', k.op('urem', '%gx', FW // 8), 3), k.op('and', '%tid', 7))
+    y = k.op('add', k.op('shl', k.op('udiv', '%gx', FW // 8), 3), k.op('lshr', '%tid', 3))
+    t, _, _, _ = _ft_flags(k, s)
+    t1 = k.fs(f(1), t)
+    near_a = k.compare('olt', t, f(.5), 'float')
+    reset = k.read('reset_flag', 0)
+    paused = k.compare('une', reset, f(0), 'float')
+    k.e(f'  br i1 {paused},label %copy,label %infer')
+    k.e('copy:')
+    _tstore_mid_ft(k, s, x, y, k.tex('b', x, y))
+    k.e('  br label %exit')
+    k.e('infer:')
+    X, Y = k.cf(x), k.cf(y)
+    g = geometry(k, s, x, y, X, Y, None, scale, t, t1)
+    dt = k.fs(t, f(.5))
+    um = k.fm(k.fa(k.fa(X, k.fm(k.fs(g['b2'][0], g['q2'][0]), dt)), f(.5)), f(1 / FW))
+    vm = k.fm(k.fa(k.fa(Y, k.fm(k.fs(g['b2'][1], g['q2'][1]), dt)), f(.5)), f(1 / FH))
+    L = []
+    for j in range(3):
+        c = _img_sample(k, k.desc(s['ptable'] + 32 * (j + 1), 8), um, vm)
+        L += [k.channel(c, c_) for c_ in range(4)]
+    cm = _img_sample(k, k.desc(TEXTURES['corrected'], 8), um, vm)
+    pm = k.v(f'extractelement <4 x i32> {k.desc(s["ptable"])},i32 1')
+    for bit, ns in ((1, (5, 6)), (2, (4,))):          # the runtime candidate mask, as pc_out
+        off = k.compare('ne', k.op('and', pm, bit), 0)
+        for j in ns:
+            L[j] = k.sel(off, f(-1000), L[j])
+    m = L[0]
+    for l_ in L[1:]:
+        m = _mx(k, m, l_)
+    wn = {}
+    for l_, n in zip(L, CAND12):
+        w = k.fn('exp2', k.fs(l_, m))
+        wn[n] = w if n not in wn else k.fa(wn[n], w)
+    # corrected_flow at p' (quarter cells to the sources from t = 1/2) -> px at t
+    ga, gb = k.fm(t, f(8)), k.fm(t1, f(8))
+    c4 = [k.channel(cm, j) for j in range(4)]
+    pts = dict(WB1=g['q1'], WB2=g['q2'], WAB1=g['b1'], WAB2=g['b2'], WA1=g['a1'],
+               SA=(k.fa(X, k.fm(c4[0], ga)), k.fa(Y, k.fm(c4[1], ga))), SB=(k.fs(X, k.fm(c4[0], gb)), k.fs(Y, k.fm(c4[1], gb))),
+               SAA=(k.fs(X, k.fm(c4[2], ga)), k.fs(Y, k.fm(c4[3], ga))))
+    g2 = k.v(f'extractelement <4 x i32> {k.desc(s["gtable"] + 128)},i32 0')
+    keep = _hud_soft(k, s, g2, pts, x, y)
+    # still overlays: the share of the cell that the main source of each side lands on
+    still_d = _vdesc(k, s, 'h1')
+    on = k.compare('ne', k.op('and', g2, 256), 0)
+    shift = lambda q: k.clampf(k.fm(k.fs(_mx(k, k.fn('fabs', k.fs(q[0], X)), k.fn('fabs', k.fs(q[1], Y))), f(2)), f(.5)), 0, 1)  # noqa: E731
+    cell = lambda qx, qy: k.op('shl', k.op('add', k.op('mul', k.op('lshr', qy, 2), QW), k.op('lshr', qx, 2)), 2)  # noqa: E731
+    sh_a, sh_b = shift(g['b1']), shift(g['q1'])
+    o_a = _ldf(k, still_d, cell(_near(k, g['b1'][0], FW), _near(k, g['b1'][1], FH)))
+    o_b = _ldf(k, still_d, cell(*g['n1']))
+    o_a1 = _ldf(k, still_d, cell(_near(k, g['a1'][0], FW), _near(k, g['a1'][1], FH)))      # by A's own vector, another place in a turn
+    own = k.sel(on, k.fm(_ldf(k, still_d, cell(x, y)), _mx(k, sh_a, sh_b)), f(0))
+    side = dict(a=k.fm(t1, k.fs(f(1), k.sel(on, k.fm(o_a, sh_a), f(0)))), b=k.fm(t, k.fs(f(1), k.sel(on, k.fm(o_b, sh_b), f(0)))),
+                a1=k.fm(t1, k.fs(f(1), k.sel(on, k.fm(o_a1, shift(g['a1'])), f(0)))))
+    tot = None
+    acc = [None] * 3
+    real = {}
+    fetch = dict(WB1='b', WB2='b', SB='b')
+    for n in STREAM:
+        if n in ('A0', 'B0'):
+            real[n] = c = _rgb_at(k, n[0].lower(), x, y)
+            w = k.fm(wn[n], t1 if n == 'A0' else t)
+        else:
+            c = _rgb(k, fetch.get(n, 'a'), *pts[n])
+            w = k.fm(k.fm(wn[n], keep[n]), side['a1' if n in ('WA1', 'SAA') else _side(n)])
+        tot = w if tot is None else k.fa(tot, w)
+        for j in range(3):
+            v = k.fm(w, c[j])
+            acc[j] = v if acc[j] is None else k.fa(acc[j], v)
+    a0, b0 = real['A0'], real['B0']
+    still = [k.fa(k.fm(p, t1), k.fm(q, t)) for p, q in zip(a0, b0)]
+    # every source dropped, or a non-finite blend: the unmoved picture
+    good = k.op('and', k.compare('ogt', tot, f(.01), 'float'), k.compare('olt', tot, f(INF), 'float'), 'i1')
+    inv = k.fn('amdgcn.rcp', tot)
+    out = [k.sel(good, k.clampf(k.fm(v, inv), 0, 1), q) for v, q in zip(acc, still)]
+    same = k.clampf(k.fm(k.fs(f(.065), _mad3(k, a0, b0)), f(1 / .040)), 0, 1)
+    own = k.fm(own, same)
+    out = [k.lerp(v, q, own) for v, q in zip(out, still)]
+    out = [k.lerp(v, k.sel(near_a, p, q), keep['p']) for v, p, q in zip(out, a0, b0)]
+    _tstore_mid_ft(k, s, x, y, k.vec(out + [f(1)]))
+
+
+def _hud_soft(k, s, g2, pts, x, y):
+    """the hud file (as _hud_file: hud236 flag, circle or rectangle in 8 px units) with soft edges: per sample point 0 inside
+    .. 1 from HUD_BAND px outside on; 'p': the weight of the still picture at (x, y), 1 inside .. 0 at the edge over HUD_FADE px.
+    No file: 1 .. 1 and 0. The circle's distance is taken from the square (|e|^2 - r^2) / 2 r: exact at the edge."""
+    from emit import HUD_FADE, HUD_BAND
+    hudw = k.v(f'extractelement <4 x i32> {k.desc(s["gtable"])},i32 3')
+    live = k.op('and', k.compare('ne', k.op('and', g2, 8), 0), k.compare('ne', hudw, 0), 'i1')
+    hb = [k.cf(k.op('shl', k.op('and', k.op('lshr', hudw, 8 * j), 255), 3)) for j in range(4)]
+    circ = k.compare('oeq', hb[3], f(0), 'float')
+    X, Y = k.cf(x), k.cf(y)
+    k.e('  br label %hs_in')
+    k.e('hs_in:')
+    k.e(f'  br i1 {live},label %hs,label %hs_done')
+    k.e('hs:')
+    k.e(f'  br i1 {circ},label %hs_c,label %hs_r')
+    out = {}
+    k.e('hs_c:')
+    r = hb[2]
+    r2, i2r = k.fm(r, r), k.fm(k.fn('amdgcn.rcp', r), f(.5))
+    far = lambda q: k.fm(k.fs(k.fa(k.fm(k.fs(q[0], hb[0]), k.fs(q[0], hb[0])), k.fm(k.fs(q[1], hb[1]), k.fs(q[1], hb[1]))), r2), i2r)  # noqa: E731
+    out['c'] = {n: k.clampf(k.fm(k.fs(far(q), f(1)), f(1 / HUD_BAND)), 0, 1) for n, q in pts.items()}
+    out['c']['p'] = k.clampf(k.fm(far((X, Y)), f(-1 / HUD_FADE)), 0, 1)
+    k.e('  br label %hs_done')
+    k.e('hs_r:')
+    cx, cy = k.fm(k.fa(hb[0], hb[2]), f(.5)), k.fm(k.fa(hb[1], hb[3]), f(.5))
+    hx, hy = k.fm(k.fs(hb[2], hb[0]), f(.5)), k.fm(k.fs(hb[3], hb[1]), f(.5))
+    far = lambda q: _mx(k, k.fs(k.fn('fabs', k.fs(q[0], cx)), hx), k.fs(k.fn('fabs', k.fs(q[1], cy)), hy))  # noqa: E731
+    out['r'] = {n: k.clampf(k.fm(k.fs(far(q), f(1)), f(1 / HUD_BAND)), 0, 1) for n, q in pts.items()}
+    out['r']['p'] = k.clampf(k.fm(far((X, Y)), f(-1 / HUD_FADE)), 0, 1)
+    k.e('  br label %hs_done')
+    k.e('hs_done:')
+    return {n: k.v(f'phi float [{f(0) if n == "p" else f(1)},%hs_in],[{out["c"][n]},%hs_c],[{out["r"][n]},%hs_r]') for n in (*pts, 'p')}
+
+
+EMITTERS = {n: globals()[n] for n in PASSES + PHASE_PASSES}
 hudfix_uses()

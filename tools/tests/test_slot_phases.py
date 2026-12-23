@@ -55,8 +55,8 @@ class TestSlotPhases(unittest.TestCase):
         self.check(100, trace(10000, 6000), dict(mult=3, nmid=3, **OWN30), 0.03, 0.05)
 
     def test_x3_x4_of_a_slow_game(self) -> None:
-        # x4: the middle frame comes from the writer without a phase input (t = 1/2)
-        self.check(120, trace(41300, 8000, 700, 500), dict(mult=4, nmid=4, c3=6650), 0.03, 0.10, lambda n, k: not (n == 3 and k == 1))
+        # x4: the middle frame has a phase input too since the net draws it (pc_out_t)
+        self.check(120, trace(41300, 8000, 700, 500), dict(mult=4, nmid=4, c3=6650), 0.03, 0.10)
         self.check(120, trace(37000, 8000, 700, 500), dict(mult=3, nmid=3), 0.02, 0.06)
 
     def test_the_236_tier_takes_the_same_phase(self) -> None:
