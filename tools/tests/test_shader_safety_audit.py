@@ -1387,7 +1387,7 @@ void run_dispatch(const uint8_t *tbl, int32_t ngx, int32_t ngy) {
             self.assertLessEqual(sgprs, 104, f"Canvas shader {name} SGPRs={sgprs} > 104")
             self.assertLessEqual(lds_bytes, 32768, f"Canvas shader {name} LDS={lds_bytes} > 32768")
             # flow_t / gather_t: the table pointer + the index of the generated frame (COMPUTE_USER_DATA_2, checked below)
-            want_sgpr = 3 if re.fullmatch(r"(flow|gather)_t(_720)?(_y)?", name) else 2
+            want_sgpr = 3 if re.fullmatch(r"(flow_t|gather_t|pc_out_t)(_720)?(_y)?", name) else 2
             self.assertEqual(user_sgpr, want_sgpr, f"Canvas shader {name} USER_SGPR={user_sgpr} != {want_sgpr}")
             self.assertEqual(tgid_x_en, 1, f"Canvas shader {name} TGID_X_EN != 1")
             self.assertEqual(nbytes % 256, 0, f"Canvas shader {name} bytes={nbytes} not 256-B aligned")
@@ -1398,6 +1398,10 @@ void run_dispatch(const uint8_t *tbl, int32_t ngx, int32_t ngy) {
         self.assertGreaterEqual(len(picks), 4)
         for before in picks:
             self.assertRegex(before, r"PKT3\(0x76, 2, 1\); \*p\+\+ = 0x242; \*p\+\+ = [ms];")
+        # and in front of every dispatch of pc_out_t, which has one place: canvas_net_phases
+        net = re.search(r"static uint32_t \*canvas_net_phases\(.*?\n\}\n", live_h, re.S)[0]
+        self.assertRegex(net, r"= 0x242; \*p\+\+ = m;\n[^\n]*PKT3\(0x15, 4, 1\); \*p\+\+ = cv_pass\[CV_PC_OUT_T_PASS\]\.gx;")
+        self.assertEqual(len(re.findall(r"SET_PASS\(cv_pass\[CV_PC_OUT_T_PASS\]", live_h)), 1)
 
         self.assertEqual(len(tr_seen), 14, f"Expected 14 tr_* shaders (13 + 720p variant), got {sorted(tr_seen)}")
 

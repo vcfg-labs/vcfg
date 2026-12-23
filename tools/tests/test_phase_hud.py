@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
-"""x3 / x4: a still overlay on a moving picture at t = 1/3 and 2/3 (flow_t + gather_t with the game's vectors).
+"""x3 / x4: the frames at t = 1/3 and 2/3, and a still overlay on a moving picture in them. Two ways to make them: flow_t + gather_t with the
+game's vectors, and pc_out_t (net order: pc_still once, then the frame at any t from the net's one evaluation at 1/2).
 
 The real passes run on the host (tools/canvas_equiv), from the same generator run that must give the words of the committed headers.
  - icons, a thin ring and text on a texture that moves 48 px: they stay whole, and no copy of them shows beside them, in the first pair
@@ -7,6 +8,8 @@ The real passes run on the host (tools/canvas_equiv), from the same generator ru
  - the moving picture itself is the known one, everywhere else
  - a periodic texture that moved by one period is no overlay: it moves on (still_overlay must not fire)
  - the hud file: no edge of its shape in the picture around the overlay it protects, the nearer real frame inside
+ - the net's way with fixed logits: every candidate is sampled at t, the logits are read where the piece of the picture is at 1/2, the nearer
+   real frame weighs more where the two sides differ, and the packets of canvas_net_phases (canvas_live.h, compiled here)
  - gmv flag 256 off: the frame without the rule, so the test itself sees the defect it is about
 """
 import ctypes
@@ -28,6 +31,8 @@ from emit import BUFFER_BASE, TEXTURES          # noqa: E402
 
 FH, FW, QH, QW = 1080, 1920, 270, 480
 PASSES = ("flow_t_clear", "flow_t", "gather_t")
+NET = ("pc_still", "pc_out_t")
+CAND = ("WB1", "WB2", "WAB1", "WAB2", "WA1", "A0", "B0", "SA", "SB", "SA", "SB", "SAA")      # pcnet.CAND12
 fails = 0
 
 
@@ -49,7 +54,7 @@ for h in ("canvas_shaders.h", "canvas_plan.h"):
 
 man = json.loads((gen / "manifest.json").read_text())
 D = {k: int(v) for k, v in re.findall(r"#define (CV_\w+) (\d+)u", (gen / "canvas_plan.h").read_text())}
-lib = ctypes.CDLL(str(cpuir.build_dll(gen / "ir", PASSES, OUT / "dll", linker(OUT))))
+lib = ctypes.CDLL(str(cpuir.build_dll(gen / "ir", PASSES + NET, OUT / "dll", linker(OUT))))
 lib.rt_run.argtypes = [ctypes.c_void_p, ctypes.c_uint32, ctypes.c_uint32, ctypes.c_int]
 lib.rt_set_texture.argtypes = [ctypes.c_uint32, ctypes.c_void_p] + [ctypes.c_uint32] * 4
 pool = np.zeros(man["pool_bytes"] + 64, np.uint8)
@@ -63,8 +68,9 @@ def vsharp(at, off, size):
     T[at // 4:at // 4 + 4] = [off, 0, size, 0x27FAC]
 
 
-def frames(A, B, v, hud=0, flags=413, ts=(1 / 3, 2 / 3)):
-    """gather order: middle -> A = v / 2 (display px), both sources seen; -> the generated frames, float RGB"""
+def frames(A, B, v, hud=0, flags=413, ts=(1 / 3, 2 / 3), net=None):
+    """gather order: middle -> A = v / 2 (display px), both sources seen; -> the generated frames, float RGB
+    net: (270, 480, 12) logits -> the same frames by pc_still + pc_out_t"""
     keep = []
 
     def tex(i, a, kind):
@@ -97,9 +103,24 @@ def frames(A, B, v, hud=0, flags=413, ts=(1 / 3, 2 / 3)):
     T[D["CV_GFLAGS2"] // 4] = flags
     vsharp(D["CV_FT_VBUF"], D["CV_GMV_VEC_OFFSET"], D["CV_FT_BUF_BYTES"])
     T[D["CV_FT_CTRL"] // 4:D["CV_FT_CTRL"] // 4 + 2] = [int(t * 65536 + .5) | 1 << 20 for t in ts]
+    if net is not None:
+        P, bufs = D["CV_PTABLE"], man["pc_buffers"]
+        T[P // 4] = 1
+        for j, (off, size) in enumerate(bufs.values()):
+            vsharp(P + 128 + 16 * j, off, size)
+        for j in range(3):
+            T[(P + 32 * (j + 1)) // 4] = 10 + j
+            tex(10 + j, net[..., 4 * j:4 * j + 4].astype(np.float32), 1)
+        vel = np.zeros((FH, FW, 4), np.float32)
+        vel[..., 0], vel[..., 1] = v
+        T[(D["CV_GTABLE"] + 32) // 4] = 13
+        tex(13, vel, 1)
+        off = bufs["vprev"][0]                   # A's own vectors: the same motion
+        pool[off:off + QH * QW * 4] = np.tile(np.array(v, np.float16), QH * QW).view(np.uint8)
+        flow[..., 2], flow[..., 3] = -v[0] / 8, -v[1] / 8
     for j in range(len(ts)):
         T[1023] = j                              # %ft_step (cpuir.lower)
-        for n in PASSES:
+        for n in PASSES if net is None else NET[j > 0:]:
             assert lib.rt_run(ctypes.cast(getattr(lib, "k_" + n), ctypes.c_void_p), step[n]["gx"], step[n]["gy"], 0) == 0
     assert ctypes.c_uint64.in_dll(lib, "g_oob").value == 0
     return [m[..., :3].copy() for m in mids]
@@ -190,6 +211,74 @@ for t, m in zip((1 / 3, 2 / 3), g):
     w = world(V * t)
     d = np.abs((m - w)[ring].mean(-1)).mean() - np.abs((m - w)[out1].mean(-1)).mean()
     check(abs(d) * 255 < 6, f"hud file, t {t:.2f}: {d * 255:.1f} levels of step at the edge of its shape")
+
+# ---- the net's way
+def logits(**want):
+    L = np.full((QH, QW, 12), -20., np.float32)
+    for n, x_ in want.items():
+        L[..., [i for i, c in enumerate(CAND) if c == n]] = np.asarray(x_, np.float32)[..., None] if np.ndim(x_) else x_
+    return L
+
+
+# one candidate per stripe of 200 px, from x = 160 on
+WARPED = ("WB1", "WB2", "WAB1", "WAB2", "WA1", "SA", "SB", "SAA")
+stripe = {}
+for i, n in enumerate(WARPED):
+    stripe[n] = np.full((QH, QW), -20.)
+    stripe[n][:, 40 + 50 * i:90 + 50 * i] = 0
+g = frames(world(0), world(V), (-V, 0), net=logits(**stripe))
+for i, n in enumerate(WARPED):
+    e = [np.abs(m - world(V * t))[60:-60, 180 + 200 * i:340 + 200 * i].mean() * 255 for t, m in zip((1 / 3, 2 / 3), g)]
+    check(max(e) < 1.5, f"net, {n} alone: sampled at t, {e[0]:.2f} and {e[1]:.2f} levels off")
+g = frames(A, B, (-V, 0), net=logits(WAB1=0., WB1=0.))        # the trained net itself also trusts A0 / B0 on an overlay
+for t, m in zip((1 / 3, 2 / 3), g):
+    one, any_ = halo(t)
+    one[900:] = False
+    e = np.abs(m - world(V * t)).mean(-1)
+    a = np.abs(m - col).mean(-1)[on].mean() * 255, (e[one] > .1).mean() * 100, e[inner & ~any_].mean() * 255
+    check(a[0] < 12 and a[1] < 12 and a[2] < 1.5, f"net, t {t:.2f}: overlay {a[0]:.1f} levels off, copy on {a[1]:.1f} % beside it, picture {a[2]:.2f} off")
+g = frames(np.full_like(A, .2), np.full_like(A, .8), (-V, 0), net=logits(WAB1=0., WB1=0.))
+check(abs(g[0][500, 900, 0] - .4) < .01 and abs(g[1][500, 900, 0] - .6) < .01, "net: where the sides differ the nearer real frame weighs 2 : 1")
+# the net trusts A in the columns left of x = 960 at t = 1/2, B right of them: that border moves with the picture
+left = np.zeros((QH, QW))
+left[:, 240:] = -20
+g = frames(np.full_like(A, .2), np.full_like(A, .8), (-V, 0), net=logits(WAB1=left, WB1=-20 - left))
+for t, m in zip((1 / 3, 2 / 3), g):
+    at = int(np.argmax(m[500, 200:-200, 0] > .5)) + 200
+    check(abs(at - (960 + V * (t - .5))) < 4, f"net, t {t:.2f}: its decision for x = 960 at 1/2 is used at x = {at}")
+
+src = (ROOT / "classic" / "source" / "canvas_live.h").read_text(encoding="utf-8")
+fn = re.search(r"static uint32_t \*canvas_net_phases\(.*?\n\}\n", src, re.S)[0]
+(OUT / "n.c").write_text("""#include <stdint.h>
+#include <stdio.h>
+static int g_cv_720;
+""" + (gen / "canvas_plan.h").read_text() + r"""
+#define PKT3(op, n, c) (0xC0000000u | (n) << 16 | (op) << 8 | (c) << 1)
+#define PASS_BARRIER() (printf("| "))
+#define SET_PASS(off, a, b) (printf("%s ", name(off)))
+static const char *name(uint32_t off)
+{
+    for (unsigned i = 0; i < CV_COUNT; i++) if (cv_pass[i].offset == off) return cv_pass[i].name;
+    for (unsigned i = 0; i < CV_720_COUNT; i++) if (cv_pass720[i].offset == off) return cv_pass720[i].name;
+    return "?";
+}
+""" + fn + r"""
+int main(void)
+{
+    uint32_t b[256];
+    for (g_cv_720 = 0; g_cv_720 < 2; g_cv_720++) {
+        uint32_t *e = canvas_net_phases(b, 0);
+        for (uint32_t *p = b; p < e; p += ((*p >> 16) & 0x3FFFu) + 1u) printf("%x:%u ", (*p >> 8) & 255u, (*p >> 8 & 255u) == 0x76u ? p[2] : p[1]);
+        printf("\n");
+    }
+    return 0;
+}
+""", encoding="utf-8")
+llvm = pathlib.Path(json.loads((ROOT / "config.json").read_text())["llvm_bin"])
+subprocess.run([str(llvm / "clang.exe"), "--target=x86_64-pc-windows-msvc", "-O1", "-w", "-I", str(gen), "-emit-llvm", "-c", str(OUT / "n.c"), "-o", str(OUT / "n.bc")], check=True)
+said = subprocess.run([str(llvm / "lli.exe"), "--dlopen=msvcrt.dll", str(OUT / "n.bc")], capture_output=True, text=True, check=True).stdout.splitlines()
+want = "pc_still | {} | | 15:2025 76:0 15:32400 76:1 15:32400"
+check([x_.strip() for x_ in said] == [want.format("pc_out_t"), want.format("pc_out_t_720")], f"packets of the net's way: {said}")
 
 print("FAILED" if fails else "all ok", fails)
 sys.exit(bool(fails))

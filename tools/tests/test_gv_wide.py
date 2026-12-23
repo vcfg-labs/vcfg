@@ -754,10 +754,12 @@ B22_HFR_NEW_SHADERS = {
     "flow_t", "gather_t", "gather_t_720",
     "flow_t_y", "gather_t_y", "gather_t_720_y",
     "flow_t_clear",
+    "pc_still", "pc_out_t", "pc_out_t_720",   # the net's frame at 1/3, 2/3, 1/4, 3/4
 }
 B22_NEW_DEFS = {
     "CV_LOWBIT", "CV_INT8W", "CV_FT_VBUF", "CV_FT_CTRL", "CV_FT_MID0", "CV_FT_MID1",
     "CV_FLOW_T_PASS", "CV_GATHER_T_PASS", "CV_FLOW_T_CLEAR_PASS", "CV_FT_KEY_BYTES", "CV_FT_BUF_BYTES",
+    "CV_PC_STILL_PASS", "CV_PC_OUT_T_PASS",
 }
 # word hashes of the shaders changed since 36c863fa: 2.37-beta22, head 3b6beaa + review round 4; a mismatch = regenerated
 # or edited shader: update the pin together with the reason

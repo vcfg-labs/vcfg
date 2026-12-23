@@ -2286,6 +2286,10 @@ def still_overlay(k,qx,qy,ax,ay):
     correlate at the same place, there is contrast, and the game's vector (ax, ay: middle -> A, quarter cells) explains the
     pixels of B worse than standing still does. The last part is what a periodic texture that moved by about one period,
     or a sky, does not pass. One pair is enough: an overlay that has just appeared or changed needs no history."""
+    # the vector of B's content in this cell: the field is that of t = 1/2, where this content is ax, ay further
+    near=lambda q,d,n:k.clip(k.cast('fptosi',k.fn('floor',k.fa(k.clampf(k.fa(k.cf(q),d),-1,n),f(.5))),'float','i32'),0,n-1)
+    own=k.tex('corrected',near(qx,ax,QW),near(qy,ay,QH),mask=3)
+    ax,ay=k.channel(own,0),k.channel(own,1)
     du,dv=k.fa(k.fm(ax,f(8)),f(.5)),k.fa(k.fm(ay,f(8)),f(.5))
     def luma(c):return k.fm(k.fa(k.fa(k.channel(c,0),k.channel(c,1)),k.channel(c,2)),f(1/3))
     def tap(it,acc):
@@ -2618,12 +2622,15 @@ def gather_t(k,s):
     ea_h=k.v(f'phi float [{ea_h},%ft_hj],[{ea_o},%ft_so]')
     eb_h=k.v(f'phi float [{eb_h},%ft_hj],[{eb_o},%ft_so]')
     anchor=_sf_max(k,anchor,k.v(f'phi float [{f(0)},%ft_hj],[{own_o},%ft_so]'))
-    wa0,wb0=k.fm(mt,ea_h),k.fm(k.fs(f(1),mt),eb_h)
+    # one source refused and the other one hidden by the mask: the hidden one is still better than the unmoved picture
+    left=k.sel(run_so,f(.004),f(0))
+    wa0,wb0=k.fm(k.fa(mt,left),ea_h),k.fm(k.fa(k.fs(f(1),mt),left),eb_h)
     se=k.fa(wa0,wb0)
+    seen=k.sel(run_so,_sf_max(k,ea_h,eb_h),se)
     se_ok=k.compare('ogt',se,f(1e-4),'float')
     w_a=k.sel(se_ok,k.fm(wa0,k.fn('amdgcn.rcp',_sf_max(k,se,f(1e-4)))),k.sel(k.compare('ogt',ea,f(0),'float'),f(1),f(0)))
     w_b=k.fs(f(1),w_a)
-    recheck=k.sel(k.op('or',moving,run_so,'i1'),k.clampf(k.fm(k.fs(f(.18),se),f(1/.18)),0,1),f(0))
+    recheck=k.sel(k.op('or',moving,run_so,'i1'),k.clampf(k.fm(k.fs(f(.18),seen),f(1/.18)),0,1),f(0))
     protect=_sf_max(k,protect,recheck)
     run_sft=k.op('and',k.op('and',subfix,k.compare('ne',sf_kind,0),'i1'),
                  k.op('and',k.compare('ogt',sh_t,f(0),'float'),k.compare('ogt',dab_t,f(.025),'float'),'i1'),'i1')
