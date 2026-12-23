@@ -453,16 +453,22 @@ static void rs_hook_end(rs_hook_t *h)
     rs_note(&g_rs_own, 3u, tot > raw ? tot - raw : 0u);
 }
 #define RS_HOOK_SCOPE(on) rs_hook_t rs_h __attribute__((cleanup(rs_hook_end))) = rs_hook_begin(on)
-static int g_inject_on;
+// 1: a generated frame is the last picture in the queue, the flip of the game's frame behind it was refused (owe_flip). It stays on the screen
+// until another flip comes, and a new pair's GPU work would wait for its buffer: for ever. So no pair before a frame of the game is in.
+static int g_mid_last;
+// When the last pair went out. Generation goes off (the menu, the memory gate) and the queue is still full of ours for some refreshes: the game
+// would get refusals that it never sees without us. So for 0.1 s its flips wait like a generated frame, 30 ms at most.
+static uint64_t g_pair_t;
 static volatile int g_fg_submitting;
 static int flip_room(int32_t handle, int gen);
 static int32_t vo_submit_flip_raw(int32_t handle, int32_t index, uint32_t mode, int64_t arg)
 {
-    if (g_inject_on == 8 && !g_fg_submitting) flip_room(handle, 0);   // our frames may fill the queue; in the section flip_place has looked
+    if (!g_fg_submitting && sceKernelGetProcessTime() - g_pair_t < 100000ull) flip_room(handle, 1);
     uint64_t t0 = sceKernelGetProcessTimeCounter();
     g_raw_enter_t = t0;
     int32_t r = HOOK_CONTINUE(sceVideoOutSubmitFlip, int32_t (*)(int32_t, int32_t, uint32_t, int64_t), handle, index, mode, arg);
     rs_raw_end(&g_rs_vo, 2u, t0);
+    if (r == 0) g_mid_last = 0;
     return r;
 }
 
@@ -10865,10 +10871,12 @@ static uint64_t slotplan_room_until(uint64_t now_us, uint32_t vb_us, uint32_t fl
 }
 // VideoOut takes SP_FIFO flips and refuses the next one. A frame of the game refused there is lost, and the game waits for it. With
 // generated frames in the queue it can be full when the game flips: the display stands still for a moment (another output mode, a long
-// GPU frame, the console's menu). So the game's own flip waits for a place for as long as VideoOut says that there is none, as the game would
-// wait for its flips on such a display: whatever stays on the screen then is a real frame, and generation goes on behind it. Refused all the
-// same, it is repeated once when the game's work went to the GPU before it, else the game gets the error. A generated frame waits 30 ms and
-// is dropped then. Returns 1 when there is a place. Other displays than ours have none of our frames.
+// GPU frame, the console's menu). So while generation is on the game's own flip waits for a place, PLACE_SLEEPS in all: about 10 s, the
+// game's thread has more to do than this. Then the game gets VideoOut's own refusal, at once each time until the queue has moved, and can go
+// on as it would without us. With generation off, or the memory gone back, no flip waits. A generated frame waits 30 ms and is dropped then. Returns 1 when there is a place. Other displays than ours have none
+// of our frames.
+#define PLACE_SLEEPS 45000u
+static uint32_t g_place_n;   // sleeps the game's own flips have waited since the queue had a place at the start of a pair
 static int flip_full(int32_t handle)
 {
     VoFlipStatus fs;
@@ -10878,8 +10886,12 @@ static int flip_room(int32_t handle, int gen)   // 0: the game's own flip
 {
     uint32_t n = 0u;
     for (; flip_full(handle); n++) {
-        if (gen && n >= 150u) return 0;
+        if (gen ? n >= 150u : g_place_n >= PLACE_SLEEPS) {
+            if (n && !gen) lg("PACE: the display has stood still for about 10 s: the game gets VideoOut's answer for its flip\n");
+            return 0;
+        }
         if (n == 5000u) lg("PACE: the display has stood still for a second, the game's frame waits for its place\n");
+        if (!gen) g_place_n++;
         sceKernelUsleep(200);
     }
     if (n >= 500u) lg("PACE: the flip queue was full for %u ms or more, the game's frame waited for its place\n", n / 5u);
@@ -10900,6 +10912,44 @@ static int flip_place(int32_t handle, int gen)
         __atomic_add_fetch(&g_fg_submitting, 1, __ATOMIC_SEQ_CST);   // as fg_submit_try_enter: up before the look at the gate
     }
     return ok && !__atomic_load_n(&g_mem_hibernating, __ATOMIC_SEQ_CST);
+}
+// The first flip of a pair: hfr_fifo_wait gives up on a display that stands still, and this flip carries the game's work.
+static int pair_room(int32_t handle)
+{
+    if (!flip_full(handle)) g_place_n = 0u;
+    return flip_room(handle, 0);
+}
+// The game's flip refused behind a generated frame that went out: its work is with the GPU, the game hears the truth. When it sends the
+// same frame again (gnm: the same lists word for word, a new frame may use the same memory), only the flip goes out, without a wait.
+static struct { int on; int32_t handle, index; int64_t arg; uint64_t sum; uint32_t count, dw, *fb, tail[128]; } g_owed;   // fb: its place in the GPU's memory
+static int dcb_mem_ok(uintptr_t a, size_t n);
+static uint64_t lists_sum(uint32_t count, void *const dcb[], const uint32_t *size)   // 0: not to be read
+{
+    uint64_t s = 1469598103934665603ull;
+    for (uint32_t i = 0; i < count; i++) {
+        const uint32_t *p = (const uint32_t *)dcb[i];
+        if (!p || !dcb_mem_ok((uintptr_t)p, size[i])) return 0ull;
+        for (uint32_t k = 0; k < size[i] / 4u; k++) s = (s ^ p[k]) * 1099511628211ull;
+    }
+    return s ? s : 1ull;
+}
+static void owe_flip(int32_t handle, int32_t index, int64_t arg, uint32_t count, void *const dcb[], const uint32_t *size, uint32_t *fb, const uint32_t *tail, uint32_t dw)
+{
+    static int said;
+    for (uint32_t i = 0; i < dw; i++) g_owed.tail[i] = tail[i];
+    g_owed.handle = handle; g_owed.index = index; g_owed.arg = arg; g_owed.count = count; g_owed.fb = fb; g_owed.dw = dw;
+    g_owed.sum = count ? lists_sum(count, dcb, size) : 0ull;
+    g_owed.on = !count || g_owed.sum;
+    g_mid_last = 1;
+    pyr_cache_invalidate();
+    if (said < 8 && ++said) lg("PACE: the flip of the game's frame was refused behind a generated one, the game knows\n");
+}
+static int owed_again(int32_t handle, int32_t index, int64_t arg, uint32_t count, void *const dcb[], const uint32_t *size)
+{
+    if (!g_owed.on) return 0;
+    g_owed.on = 0;
+    return g_owed.handle == handle && g_owed.index == index && g_owed.arg == arg && g_owed.count == count &&
+           (!count || lists_sum(count, dcb, size) == g_owed.sum);
 }
 // vout: VideoOut's own flips. The game's work is with the GPU before the hook there and the hook waits for the finished canvas frame, two
 // refreshes of 60 Hz at most: all places of the pair come first, or the canvas waits for its buffers in that time.
@@ -13110,11 +13160,12 @@ static void osd_real_set(int32_t handle, uint32_t idx)   // in front of cv_osd_s
 static int32_t gnm_submit_and_flip_raw(int has_wl, uint32_t workload, uint32_t count, void *dcb[], uint32_t *dcbSz,
                                        void *ccb[], uint32_t *ccbSz, uint32_t handle, uint32_t index, uint32_t flipMode, int64_t flipArg)
 {
-    if (g_inject_on == 8 && !g_fg_submitting) flip_room((int32_t)handle, 0);   // as vo_submit_flip_raw
+    if (!g_fg_submitting && sceKernelGetProcessTime() - g_pair_t < 100000ull) flip_room((int32_t)handle, 1);
     uint64_t t0 = sceKernelGetProcessTimeCounter();
     g_raw_enter_t = t0;
     int32_t r = gnm_sf_raw_call(has_wl, workload, count, dcb, dcbSz, ccb, ccbSz, handle, index, flipMode, flipArg);
     rs_raw_end(&g_rs_gnm, 1u, t0);
+    if (r == 0) g_mid_last = 0;
     if (r != 0) ups_refused(count, dcb);   // UPSCALE front: a pass in this list never runs
     return r;
 }
@@ -13122,6 +13173,15 @@ static int32_t gnm_submit_and_flip_raw(int has_wl, uint32_t workload, uint32_t c
 static int32_t flip_inner_ex(int has_wl, uint32_t workload, uint32_t count, void *dcb[], uint32_t *dcbSz, void *ccb[], uint32_t *ccbSz, uint32_t handle, uint32_t index, uint32_t flipMode, int64_t flipArg)
 {
     RS_HOOK_SCOPE(1);
+    void **own_d = dcb; const uint32_t *own_s = dcbSz, own_n = count;   // the game's lists as they came
+    if (owed_again((int32_t)handle, (int32_t)index, flipArg, count, dcb, dcbSz)) {
+        void *d[1] = { g_owed.fb };
+        uint32_t s[1] = { g_owed.dw * 4u };
+        for (uint32_t i = 0; i < g_owed.dw; i++) g_owed.fb[i] = g_owed.tail[i];
+        int32_t rc = gnm_submit_and_flip_raw(has_wl, workload, 1, d, s, NULL, NULL, handle, index, flipMode, flipArg);
+        g_owed.on = rc != 0;
+        return rc;
+    }
     uint64_t t_hook_in = sceKernelGetProcessTime();
 #if VCFG_DEV_REMOTE
     UpsList um0;
@@ -13455,7 +13515,7 @@ static int32_t flip_inner_ex(int has_wl, uint32_t workload, uint32_t count, void
                               (!native60_blocks_fg()) &&
                               !(g_detected_60fps && __atomic_load_n(&g_out_hz, __ATOMIC_RELAXED) < 100 && hfr_allows_60fps_fg()) &&
                               !__atomic_load_n(&g_fg60_hold, __ATOMIC_ACQUIRE);   // fg60: watching the game's own rate
-                if (osd_only) want_fg = 0;   // no pair is missing: nothing holds the game for one
+                if (osd_only || g_mid_last) want_fg = 0;   // no pair is missing: nothing holds the game for one
 
                 g_st_fg_frames++; if (!g_canvas_mode && can_fg8 && want_fg) { g_st_fg_hits++; __atomic_store_n(&g_st_fg_path, 1, __ATOMIC_RELAXED); }   // status copy
                 __atomic_fetch_add(&g_pb_real, 1u, __ATOMIC_RELAXED); if (!g_canvas_mode && can_fg8 && want_fg) __atomic_fetch_add(&g_pb_gen, 1u, __ATOMIC_RELAXED);
@@ -13759,6 +13819,7 @@ static int32_t flip_inner_ex(int has_wl, uint32_t workload, uint32_t count, void
                     uint64_t t_sub0 = sceKernelGetProcessTime();
                     g_last_submit_enter_t = t_sub0;
                     lat_fifo_push(index, flipArg, t_hook_in, t_sub0, 0ull);
+                    if (can_fg8 && want_fg) pair_room((int32_t)handle);   // no pair this time, but ours are in the queue
                     int32_t rc0 = gnm_submit_and_flip_raw(has_wl, workload, count, dcb, dcbSz, ccb, ccbSz, handle, index, flipMode, flipArg);
                     if (!hib_skip) {
                         if (sp_on) slotplan_pace();
@@ -13888,8 +13949,7 @@ static int32_t flip_inner_ex(int has_wl, uint32_t workload, uint32_t count, void
                     }
                     t_p1 = sceKernelGetProcessTime();
                 }
-                flip_room((int32_t)handle, 0);   // hfr_fifo_wait gives up on a display that stands still; the first flip carries the game's work
-                if (!fg_submit_try_enter(can_fg8, hib_skip)) {
+                if ((can_fg8 && want_fg && !pair_room((int32_t)handle)) || !fg_submit_try_enter(can_fg8, hib_skip)) {   // no place: the game's frame as it is
                     if (fss >= 0) __atomic_store_n(&s_flip_scr[fss].busy, 0, __ATOMIC_RELEASE);
                     if (cv_built) canvas_submit_error(0);   // never sent
                     pyr_cache_invalidate();
@@ -13984,21 +14044,15 @@ static int32_t flip_inner_ex(int has_wl, uint32_t workload, uint32_t count, void
                     uint64_t pace_sleep_us = (pace_pre ? (t_p1 - t_p0) : 0ull) + (t_hold - t_s1e);
                     lat_fifo_push(show_idx, real_arg, t_hook_in, t_hold, pace_sleep_us);
                     int32_t r2 = gnm_submit_and_flip_raw(has_wl, workload, 1, d3, s3, NULL, NULL, handle, show_idx, flipMode, real_arg);
-                    if (r2 != 0) {   // the game's work is with the GPU: an error would have the game send it again. Only this flip is repeated, once
-                        if (!flip_place((int32_t)handle, 0)) { show_idx = index; d3[0] = fb; s3[0] = tail_dw * 4u; }
-                        uint32_t *fp = (uint32_t *)d3[0] + s3[0] / 4u - tail_dw;   // the flip packet, behind late_tail's DCB2 if there is one
-                        for (uint32_t i = 0; i < tail_dw; i++) fp[i] = tail[i];
-                        int32_t r1 = r2; static int said;
-                        r2 = gnm_submit_and_flip_raw(has_wl, workload, 1, d3, s3, NULL, NULL, handle, show_idx, flipMode, real_arg);
-                        if (said < 8 && ++said) lg("PACE: the flip of the game's frame was refused 0x%08x, repeated: 0x%08x%s\n", (unsigned)r1, (unsigned)r2, r2 ? ", the frame is not shown" : "");
-                    }
                     t_s2e = sceKernelGetProcessTime();
                     if (rc == 0 && r2 == 0) late60_note_good_fg_frame();
                     if (rc == 0 && r2 == 0) camvec_note_good_fg_frame();
                     if (g_is_neo > 0 && rc == 0 && r2 == 0) pro_cv_note_good_fg_frame();
                     if (g_flips < INJECT_AFTER_FLIPS + 12) lg("mode4 #%u: gnm flip(mid idx %u)=0x%08x, gnm flip(cur idx %u)=0x%08x\n", g_flips, flip_idx, (unsigned)rc, index, (unsigned)r2);
+                    if (r2 != 0) { owe_flip((int32_t)handle, (int32_t)index, flipArg, own_n, own_d, own_s, fb, tail, tail_dw); rc = r2; }
                 }
                 fg_submit_leave();
+                if (second_flip) g_pair_t = sceKernelGetProcessTime();
                 if (fr >= 0 && cv_built) free60_pace(fifo_wait_us);
                 else if (!pace_pre) {
                     if (sp_on) slotplan_pace();
@@ -14351,6 +14405,12 @@ int32_t sceVideoOutSubmitFlip_hook(int32_t handle, int32_t index, uint32_t mode,
         if (g_vt_hooked && g_vt_n >= VT_N) vt_dump();
         return vr;
     }
+    int fg_now = 0;   // generation is on for this frame
+    if (owed_again(handle, index, arg, 0u, NULL, NULL)) {   // the pair is out already: only the flip, no second pair
+        int32_t vr = vo_submit_flip_raw(handle, index, mode, arg);
+        g_owed.on = vr != 0;
+        return vr;
+    }
     int ups = g_ups.fn ? ups_front_vout(handle, (uint32_t)index) : shp_vout(handle, (uint32_t)index);   // UPSCALE, front order; SHARPEN
     gv_look_flip((uint32_t)index);
     gv_note_submit(4, 0, NULL);
@@ -14456,7 +14516,8 @@ int32_t sceVideoOutSubmitFlip_hook(int32_t handle, int32_t index, uint32_t mode,
                           (!native60_blocks_fg()) &&
                           !(g_detected_60fps && __atomic_load_n(&g_out_hz, __ATOMIC_RELAXED) < 100 && hfr_allows_60fps_fg()) &&
                           !__atomic_load_n(&g_fg60_hold, __ATOMIC_ACQUIRE);   // fg60: watching the game's own rate
-            if (osd_only) want_fg = 0;   // as in flip_inner_ex
+            if (osd_only || g_mid_last) want_fg = 0;   // as in flip_inner_ex
+            fg_now = can_fg8 && want_fg;
             g_st_fg_frames++; if (!g_canvas_mode && can_fg8 && want_fg) { g_st_fg_hits++; __atomic_store_n(&g_st_fg_path, 2, __ATOMIC_RELAXED); }   // status copy
             __atomic_fetch_add(&g_pb_real, 1u, __ATOMIC_RELAXED); if (!g_canvas_mode && can_fg8 && want_fg) __atomic_fetch_add(&g_pb_gen, 1u, __ATOMIC_RELAXED);
             fgs_note(can_fg8 && want_fg ? FGW_NONE : hib_skip ? FGW_HIBERNATION : fgs_gate_why_now());
@@ -14637,8 +14698,7 @@ int32_t sceVideoOutSubmitFlip_hook(int32_t handle, int32_t index, uint32_t mode,
                     }
                     vo_t_p1 = sceKernelGetProcessTime();
                 }
-                flip_room(handle, 0);   // as the gnm path
-                if (!fg_submit_try_enter(can_fg8, hib_skip)) {
+                if ((fg_now && !pair_room(handle)) || !fg_submit_try_enter(can_fg8, hib_skip)) {   // as the gnm path
                     if (cv_built) canvas_submit_error(0);   // never sent
                     pyr_cache_invalidate();
                     uint64_t vo_t_hib = sceKernelGetProcessTime();
@@ -14734,19 +14794,17 @@ int32_t sceVideoOutSubmitFlip_hook(int32_t handle, int32_t index, uint32_t mode,
                     }
                     if (vr2 != 0)
                         vr2 = vo_submit_flip_raw(handle, (int32_t)show_idx, mode, arg);
-                    if (vr2 != 0) {   // as the gnm path: an error would have the game flip again and us make the pair again
-                        if (!flip_place(handle, 0)) show_idx = u_idx;
-                        vr2 = vo_submit_flip_raw(handle, (int32_t)show_idx, mode, arg);
-                    }
                     if (s_rc == 0 && vr1 == 0 && vr2 == 0) late60_note_good_fg_frame();
                     if (s_rc == 0 && vr1 == 0 && vr2 == 0) camvec_note_good_fg_frame();
                     if (g_is_neo > 0 && s_rc == 0 && vr1 == 0 && vr2 == 0) pro_cv_note_good_fg_frame();
                     if (vf < INJECT_AFTER_FLIPS + 12)
                         lg("vout fg #%u: flip(mid %u)=0x%08x flip(real %u)=0x%08x%s\n",
                            vf, flip_idx, (unsigned)vr1, show_idx, (unsigned)vr2, gpu_flip ? " (gpu)" : "");
+                    if (vr1 == 0 && vr2 != 0) owe_flip(handle, index, arg, 0u, NULL, NULL, NULL, NULL, 0u);
                     vr1 = vr2;   // the game asked for this flip, not for the generated one
                 }
                 fg_submit_leave();
+                if (second_flip) g_pair_t = sceKernelGetProcessTime();
                 gv_frame_end();
                 if (fr >= 0 && cv_built) free60_pace(fifo_wait_us);
                 else if (!pace_pre) {
@@ -14781,6 +14839,7 @@ int32_t sceVideoOutSubmitFlip_hook(int32_t handle, int32_t index, uint32_t mode,
     g_vo_last_submit_enter_t = vo_t_fb;
     lat_fifo_push(u_idx, arg, t_hook_in, vo_t_fb, 0ull);
     __atomic_store_n(&g_last_sub_mult, 1u, __ATOMIC_RELEASE);
+    if (fg_now) pair_room(handle);   // as the gnm path
     int32_t vr = vo_submit_flip_raw(handle, index, mode, arg);
     if (!gv_search_locked()) prof_flip();
     if (gv_scan_only_on()) gv_scan_only_flip();

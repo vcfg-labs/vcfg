@@ -316,7 +316,8 @@ static void pyr_cache_invalidate(void) {}
 static void lat_fifo_push(uint32_t b, int64_t a, uint64_t t, uint64_t s, uint64_t p) { (void)b; (void)a; (void)t; (void)s; (void)p; }
 static void rec_shift_note_event(const char *w) { (void)w; }
 static uint32_t fault_n;                     /* errors the canvas was told of: FG off for the session in the end */
-static void canvas_submit_error(int32_t rc) { fault_n += rc != 0; }
+static int last_canvas;
+static void canvas_submit_error(int32_t rc) { fault_n += rc != 0; if (!rc) last_canvas = -1; }   /* never sent: nothing to wait for */
 static void late60_note_good_fg_frame(void) {}
 static void camvec_note_good_fg_frame(void) {}
 static void pro_cv_note_good_fg_frame(void) {}
@@ -445,10 +446,13 @@ static uint32_t canvas_build(uint32_t **out, uint64_t B, uint64_t mid, uint32_t 
 {
     return canvas_build_multi(out, B, &mid, 1u, pitch, tile, slot, seq, dt_us, route, handle, &mid_index, tail);
 }
+static int cur_buf;
+static int sent_f = -1;                      /* the last frame whose work the GPU has */
 static uint32_t cur_slot;
 static int early;                            /* 1: the game's own command buffers reach the GPU before the flip hook, 0: with the flip */
 static void push_job(int game_buf)   /* cur_nm 0: a native frame */
 {
+    sent_f = cur_frame;                  /* taken: the game waits for no frame it gave up */
     Job *j = &jq[jw++ % JMAX];
     memset(j, 0, sizeof(*j));
     j->frame = cur_frame; j->game_buf = game_buf; j->nm = cur_nm;
@@ -475,13 +479,18 @@ static void push_front_job(int frame, int64_t ns)
 static int cur_kind;
 static uint32_t over_n, lost_n, miss_n;      /* flips into a full queue; frames of the game not shown though the hook said yes; the vout wait for the canvas was too short */
 static uint32_t twice_n, orphan_n;           /* the game's work sent a second time; flips of a frame whose work was refused */
-static int refused_f = -1, sent_f = -1, real_f = -1, game_rc;
+static uint32_t blank_n;                     /* shown though its work never went to the GPU */
+static uint32_t dup_n, given_n;              /* a frame of the game taken twice; frames it gave up after `tries` refusals */
+static int64_t hook_max;                     /* the longest stay of the game's thread in one call */
+static int refused_f = -1, real_f = -1, game_rc;
+static int dcb_mem_ok(uintptr_t a, size_t n) { (void)a; (void)n; return 1; }
+static uint32_t game_list[64];               /* the game's command list: the same memory for every frame, other contents */
 static int drop, drop_f = -1;                /* every so many frames the first flip is refused, once */
 static int push_flip(int buf, int ready)     /* a full queue refuses it */
 {
     if (qn >= @FIFO@) { over_n++; return (int32_t)0x80290012; }      /* what VideoOut says then */
     orphan_n += refused_f == cur_frame;
-    if (!is_mid(buf)) real_f = cur_frame; else mid_f = cur_frame;
+    if (!is_mid(buf)) { dup_n += real_f == cur_frame; blank_n += sent_f != cur_frame; real_f = cur_frame; } else mid_f = cur_frame;
     Flip f; f.buf = buf; f.frame = cur_frame; f.ready = ready;
     f.kind = is_mid(buf) ? ++cur_kind : 0;
     f.t_q16 = is_mid(buf) && !cur_cold ? mid_phase(cur_slot, buf) : 65536u;
@@ -490,6 +499,7 @@ static int push_flip(int buf, int ready)     /* a full queue refuses it */
     return 0;
 }
 @GUARD_DECL@
+static int g_mid_last; static uint64_t g_pair_t;
 static int32_t gnm_submit_and_flip_raw(int wl, uint32_t w, uint32_t c, void **d, uint32_t *s, void **cc, uint32_t *cs, uint32_t h, uint32_t index, uint32_t m, int64_t a)
 {
     (void)wl; (void)w; (void)c; (void)d; (void)s; (void)cc; (void)cs; (void)h; (void)m; (void)a;
@@ -499,17 +509,19 @@ static int32_t gnm_submit_and_flip_raw(int wl, uint32_t w, uint32_t c, void **d,
         if (drop && cur_frame % drop == 0 && drop_f != cur_frame) { drop_f = refused_f = cur_frame; return -1; }
         if (qn >= @FIFO@) { refused_f = cur_frame; over_n++; return (int32_t)0x80290012; }
         twice_n += sent_f == cur_frame; sent_f = cur_frame;
-        push_job(cur_frame % nbuf_game);
+        push_job(cur_buf);
     }
-    return push_flip((int)index, gpu_done_frame >= cur_frame);
+    int32_t r = push_flip((int)index, gpu_done_frame >= cur_frame);
+    @MID_LAST@
+    return r;
 }
-static int32_t vout_submit_dcb(uint32_t *m, uint32_t n) { (void)m; (void)n; push_job(cur_frame % nbuf_game); return 0; }
+static int32_t vout_submit_dcb(uint32_t *m, uint32_t n) { (void)m; (void)n; push_job(cur_buf); return 0; }
 static int32_t vo_submit_flip_raw(int32_t h, int32_t index, uint32_t mode, int64_t a)
 {
     (void)mode; (void)a;
     @GUARD@
     if (drop && is_mid(index) && cur_frame % drop == 0) return -1;
-    return push_flip((int)index, 1);
+    int32_t r = push_flip((int)index, 1); @MID_LAST@ return r;
 }
 static int canvas_wait_screen(uint32_t slot, uint32_t seq)
 {
@@ -541,9 +553,13 @@ static void hook_gnm(uint32_t index, uint64_t raw_dt_us)
     uint64_t t_hook_in = sceKernelGetProcessTime();
     uint64_t dt_enter_us = g_last_submit_enter_t ? (t_hook_in - g_last_submit_enter_t) : 33366ull;
     static uint32_t prev = 0, prev2 = 0;
-    const int has_wl = 0, can_fg8 = 1, want_fg = fg_on, hib_skip = 0, dcb8 = 1; const uint32_t workload = 0, count = 1, handle = 1, flipMode = 1;
+    const int has_wl = 0, can_fg8 = 1, want_fg = fg_on@MID_WANT@, hib_skip = 0, dcb8 = 1; const uint32_t workload = 0, count = 1, handle = 1, flipMode = 1;
     const int64_t flipArg = 0; const uint32_t tail_dw = 64; const uint32_t *tail64 = k_nop64_pkt, *tail = k_nop64_pkt;
-    void **dcb = NULL, **ccb = NULL, **d2 = NULL, **c2 = NULL; uint32_t *dcbSz = NULL, *ccbSz = NULL, *s2 = NULL, *cs2 = NULL;
+    void *gl[1] = { game_list }; uint32_t gs[1] = { sizeof(game_list) };
+    void **dcb = gl, **ccb = NULL, **d2 = NULL, **c2 = NULL; uint32_t *dcbSz = gs, *ccbSz = NULL, *s2 = NULL, *cs2 = NULL;
+    void **own_d = dcb; const uint32_t *own_s = dcbSz, own_n = count; (void)own_d; (void)own_s; (void)own_n;
+    game_list[1] = (uint32_t)cur_frame;
+    @OWED_GNM@
     uint32_t *mine = dummy_dcb, *fb = dummy_dcb, *fb2 = dummy_dcb, *fb3 = dummy_dcb;
     uint32_t slot = g_flips & 3u, n = 0, flip_idx = index, show_idx = index, mid2_flip_idx = 0, mid3_flip_idx = 0, ncount = 1;
     int second_flip = 0, third_flip = 0, fourth_flip = 0, cv_built = 0, sp_on = 0, fr = -1, fss = -1; uint32_t fifo_wait_us = 0u;
@@ -575,8 +591,9 @@ static void hook_vout(uint32_t u_idx, uint64_t raw_dt_us)
     uint64_t t_hook_in = sceKernelGetProcessTime();
     uint64_t dt_enter_us = g_vo_last_submit_enter_t ? (t_hook_in - g_vo_last_submit_enter_t) : 33366ull;
     static uint32_t prev = 0, prev2 = 0;
-    const int can_fg8 = 1, want_fg = fg_on, hib_skip = 0, dcb8 = 1; const int32_t handle = 1, index = (int32_t)u_idx; const uint32_t mode = 1;
+    const int can_fg8 = 1, want_fg = fg_on@MID_WANT@, fg_now = want_fg, hib_skip = 0, dcb8 = 1; const int32_t handle = 1, index = (int32_t)u_idx; const uint32_t mode = 1;
     const int64_t arg = 0;
+    @OWED_VO@
     uint32_t vf = g_vo_submit_flips, slot = vf & 3u, n = 0, flip_idx = u_idx, show_idx = u_idx, mid2_flip_idx = 0, mid3_flip_idx = 0;
     uint32_t *mine = dummy_dcb;
     int second_flip = 0, third_flip = 0, fourth_flip = 0, cv_built = 0, sp_on = 0, fr = -1; uint32_t fifo_wait_us = 0u;
@@ -590,6 +607,7 @@ static void hook_vout(uint32_t u_idx, uint64_t raw_dt_us)
         g_vo_last_submit_enter_t = sceKernelGetProcessTime();
         if (sent_f != cur_frame) push_job((int)u_idx);
         sent_f = cur_frame;
+        @NATIVE_ROOM@
         game_rc = vo_submit_flip_raw(handle, index, mode, arg);
         @LOCK_VO@
         return;
@@ -655,12 +673,14 @@ int main(int argc, char **argv)
     int64_t grid = 0, last_hook = 0;
     uint32_t gov_seen[2] = { 0u, 0u }, gov_changes = 0u, reg_changes = 0u;
     int reg_seen = 0;
-    const int fg_until = (int)A("fg_until", -1), still_at = (int)A("still_at", -1), hz2_at = (int)A("hz2_at", -1);
+    const int fg_until = (int)A("fg_until", -1), still_at = (int)A("still_at", -1), hz2_at = (int)A("hz2_at", -1), tries = (int)A("tries", 100000);
     T = 1000000;
     for (int k = 0; k < frames; k++) {
         if (lim && k >= limit_from) { if (T < grid + lim) advance_to(grid + lim); grid = (T - (grid + lim) < 1000000) ? grid + lim : T; }
-        for (int64_t t0 = T; k - inflight >= 0 && gpu_done_frame < k - inflight; advance_to(T + STEP_NS))   /* frames in flight */
+        for (int64_t t0 = T; k - inflight >= 0 && gpu_done_frame < (k - inflight > sent_f ? sent_f : k - inflight); advance_to(T + STEP_NS)) {   /* frames in flight */
+            if (still_t1 - still_t0 > 500000000000ll && T - t0 > 60000000000ll) { frames = k; goto stopped; }   /* the display never moves again: the game waits for its GPU */
             if (T - t0 > 1000000000 + (still_t1 - still_t0)) { printf("ERR the GPU hangs at frame %d\n", k); return 5; }
+        }
         if (front_ns) {
             while (front_done < k - 1) advance_to(T + STEP_NS);
             push_front_job(k, front_ns);
@@ -685,18 +705,23 @@ int main(int argc, char **argv)
         if (k == (int)A("off_from", -1)) { gov_off = 1; cv_gov_tier = CV_GOV_OFF; }
         if (k == (int)A("off_to", -1)) { gov_off = 0; cv_gov_tier = 0u; }
         if (k == fg_until) fg_on = 0;            /* generation goes off, the output and the lock stay */
+        cur_buf = (int)((uint32_t)k - given_n) % nbuf_game;      /* the buffer of a frame it gave up is free again */
         cur_frame = k; cur_game_ns = (int64_t)(gpu_us[k] * 1000);
-        if (early) push_game_job(k % nbuf_game);
+        if (early) push_game_job(cur_buf);
         if (vout) g_vo_submit_flips++; else g_flips++;
         tick_block((uint32_t)k + 1u);
         uint64_t raw = last_hook ? (uint64_t)(T - last_hook) / 1000ull : 33366ull;
         last_hook = T;
-        for (int again = 0; again < 3; again++) {    /* a game that sends the frame again when it is refused */
+        for (int again = 0; again < tries; again++) {    /* refused, the game looks at its events and sends the frame again */
+            if (again) advance_to(T + 16000000);
             game_rc = 0;
-            if (vout) hook_vout((uint32_t)(k % nbuf_game), raw); else hook_gnm((uint32_t)(k % nbuf_game), raw);
+            int64_t in = T;
+            if (vout) hook_vout((uint32_t)cur_buf, raw); else hook_gnm((uint32_t)cur_buf, raw);
+            if (T - in > hook_max) hook_max = T - in;
             if (!game_rc) break;
         }
-        lost_n += real_f != k;
+        lost_n += !game_rc && real_f != k;
+        given_n += game_rc != 0;
         @LOCK_HOLD@
         gov_changes += k && (gov_seen[0] != cv_gov_n_mids || gov_seen[1] != cv_gov_pair_slots);   /* cv_gov_sample: its windows start again */
         gov_seen[0] = cv_gov_n_mids; gov_seen[1] = cv_gov_pair_slots;
@@ -713,13 +738,14 @@ int main(int argc, char **argv)
         due_log[k] = cur_nm ? cv_rm_due[cur_mid_buf[0] & 31] : 0;
     }
     advance_to((T > still_t1 ? T : still_t1) + 200000000);
+stopped:
     for (int i = 0; i < nshown; i++)
         printf("S %d %d %lld %u\n", shown[i].frame, shown[i].kind, (long long)shown[i].vb, shown[i].t_q16);
     for (int k = 0; k < frames; k++)
         printf("G %d %lld %lld %lld %u %u %u %llu %lld %lld\n", k, (long long)content[k], (long long)handed[k], (long long)done_t[k],
                plan_log[k][0], plan_log[k][1], plan_log[k][2], (unsigned long long)due_log[k], (long long)f60_log[k][0], (long long)f60_log[k][1]);
-    printf("E stall_us %llu qpeak %d over %u regime %d busy %u c236 %u c236_in %u gov %u reg_changes %u sub %u tight %u lost %u miss %u section_us %u copies %u twice %u orphan %u fault %u again %u keep %u lag %u known %u on %u gen10 %u pend_bad %u\n", (unsigned long long)(stall_ns / 1000), qpeak,
-           over_n, g_hfr_60_regime, busy_skips, c236_n, c236_in, gov_changes, reg_changes, g_last_sub_mult, @TIGHT@, lost_n, miss_n, (uint32_t)(sect_max / 1000), copies_n, twice_n, orphan_n, fault_n, again_n, keep_n, @F60_END@);
+    printf("E stall_us %llu qpeak %d over %u regime %d busy %u c236 %u c236_in %u gov %u reg_changes %u sub %u tight %u lost %u miss %u section_us %u copies %u twice %u orphan %u fault %u again %u dup %u given %u hook_us %u blank %u keep %u lag %u known %u on %u gen10 %u pend_bad %u\n", (unsigned long long)(stall_ns / 1000), qpeak,
+           over_n, g_hfr_60_regime, busy_skips, c236_n, c236_in, gov_changes, reg_changes, g_last_sub_mult, @TIGHT@, lost_n, miss_n, (uint32_t)(sect_max / 1000), copies_n, twice_n, orphan_n, fault_n, again_n, dup_n, given_n, (uint32_t)(hook_max / 1000), blank_n, keep_n, @F60_END@);
     return 0;
 }
 """
@@ -785,10 +811,10 @@ def source(root: pathlib.Path = ROOT) -> str:
     vo_canvas = between(m, "            if (g_canvas_mode) {\n                if (can_fg8 && want_fg) {",
                         "            } else if (can_fg8 && want_fg) {", vo)
     gnm_tail = between(m, "                uint64_t t_p0 = sceKernelGetProcessTime(), t_p1 = t_p0;",
-                       "                    if (a_n >= 60) {", fi).replace("return rc_hib;", "return;")
+                       "                    if (a_n >= 60) {", fi).replace("return rc_hib;", "{ game_rc = rc_hib; return; }")
     vo_tail = between(m, "                uint64_t vo_t_p0 = sceKernelGetProcessTime(), vo_t_p1 = vo_t_p0;",
                       "                if (g_vt_hooked && g_vt_n >= VT_N) vt_dump();\n                return vr1;", vo)
-    vo_tail = vo_tail.replace("return vr_hib;", "return;")
+    vo_tail = vo_tail.replace("return vr_hib;", "{ game_rc = vr_hib; return; }")
     tick = block(m, "    if (n > 2 && dt > 5.0 && dt < 200.0) {")
     classic_slots = between(m, "if (__atomic_load_n(&g_out_hz, __ATOMIC_RELAXED) >= 100 && !two_mids)", "\n\n", fi)
     tables = "".join(re.findall(r"^    static const uint32_t k_ft\w+\[2\] = .*?;\n", cl, re.M))
@@ -817,8 +843,12 @@ def source(root: pathlib.Path = ROOT) -> str:
         "@GNM_CANVAS@": gnm_canvas, "@GNM_CLASSIC_SLOTS@": classic_slots, "@GNM_TAIL@": gnm_tail,
         "@HITCH_FN@": func(cl, "static int cv_dt_step(") + "\n" + func(cl, "static int cv_hitch(") if "static int cv_hitch(" in cl else "",
         "@HITCH@": "int hitch = cv_hitch(dt_us);" if "static int cv_hitch(" in cl else between(cl, "int hitch = dt_us > 66667u", ";") + ";",
-        "@GUARD_DECL@": "static int flip_room(int32_t handle, int gen);" if "static int flip_room(int32_t handle, int gen);" in m else "",
-        "@GUARD@": "if (g_inject_on == 8 && !g_fg_submitting) flip_room((int32_t)h, 0);" if "static int flip_room(int32_t handle, int gen);" in m else "(void)h;",
+        "@OWED_GNM@": block(m, "    if (owed_again((int32_t)handle").replace("return rc;", "game_rc = rc; return;") if "static int owed_again(" in m else "",
+        "@OWED_VO@": block(m, "    if (owed_again(handle, index, arg").replace("return vr;", "game_rc = vr; return;") if "static int owed_again(" in m else "",
+        "@NATIVE_ROOM@": "if (can_fg8 && want_fg) pair_room(handle);" if "static int pair_room(" in m else "",
+        "@MID_LAST@": "if (r == 0) g_mid_last = 0;" if "static int g_mid_last;" in m else "", "@MID_WANT@": " && !g_mid_last" if m.count("if (osd_only || g_mid_last) want_fg = 0;") == 2 else "",
+        "@GUARD_DECL@": "static int flip_room(int32_t handle, int gen);" if "static uint64_t g_pair_t;" in m else "",
+        "@GUARD@": "if (!g_fg_submitting && sceKernelGetProcessTime() - g_pair_t < 100000ull) flip_room((int32_t)h, 1);" if "static uint64_t g_pair_t;" in m else "(void)h;",
         "@VO_CANVAS@": vo_canvas, "@VO_TAIL@": vo_tail, "@FIFO@": "6",
     }
     out = HARNESS
