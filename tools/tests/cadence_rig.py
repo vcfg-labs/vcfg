@@ -271,11 +271,13 @@ static int32_t sceVideoOutGetVblankStatus(int32_t h, VoVblankStatus *s)
 {
     (void)h; s->count = (uint64_t)vb_n; s->processTime = (uint64_t)(vb_at(vb_n) / 1000); return 0;
 }
+static int mute_at = -1;                     /* VideoOut gives no status in this frame */
 static int32_t read_flip_status(int32_t h, VoFlipStatus *s)
 {
     (void)h; memset(s, 0, sizeof(*s));
     s->count = (uint64_t)flip_count; s->processTime = (uint64_t)(flip_time / 1000);
     s->currentBuffer = on_screen; s->flipPendingNum = qn;
+    if (cur_frame == mute_at) return -1;
     return 0;
 }
 static uint32_t cc_pending_flips(void) { return g_cur_pending_flips; }
@@ -638,7 +640,7 @@ int main(int argc, char **argv)
     fg_on = (int)A("fg", 1);
     if (!fg_on) { g_cfg.framegen = 0; g_fg_off = 1; }
     int limit_from = (int)A("limit_from", 0);   /* the game's limiter begins at this frame */
-    early = (int)A("early", 0); drop = (int)A("drop", 0);
+    early = (int)A("early", 0); drop = (int)A("drop", 0); mute_at = (int)A("mute_at", -1);
     cv_gov_tier = (uint32_t)A("tier", 0);
     lite = A("lite", 0); net = (int)A("net", 0);
     if ((int)A("native60", 0)) { g_detected_60fps = 1; g_hfr_60_regime = hz >= 100; }   /* the frame-120 auto-detect */

@@ -150,6 +150,24 @@ class TestFree60(unittest.TestCase):
         t[5000] = (1e6, t[5000][1])
         self.assertEqual(min(x[0] for x in self.play(t, free60=1)["run"].free[5040:]), 1)
 
+    def test_a_hitch_costs_nothing(self) -> None:
+        """100 to 249 ms from frame to frame, the flip queue runs empty: the mode stays, and the frames behind it are shown as soon as the ones before."""
+        for lag in (0, 1, 2):
+            for ms in (100, 150, 200, 232):
+                for every in (0, 190):                                      # one alone, one every 5 s
+                    t, what = load(50, n=2400), f"clock n - {lag}, {ms} ms, every {every} frames"
+                    for k in range(700, 2300 if every else 701, every or 1):
+                        t[k] = ((ms - 6) * 1e3, t[k][1])                    # the hook and its pacer: 6 ms and up to a refresh more
+                    r = self.play(t, free60=1, clock_lag=lag)["run"]
+                    gap = max(b[1] - a[1] for a, b in zip(r.game[600:], r.game[601:]))
+                    self.assertTrue(ms * 1e3 <= gap <= 250000, (what, gap))
+                    self.assertTrue(all(x[0] for x in r.free[700:]), what)
+                    self.assertLess(max(x[1] for x in r.free[700:]), r.free[699][1] + 6000, what)
+                if ms < 232:                                                # and VideoOut says nothing just then: a new latency, not one across the hitch
+                    r = self.play(t[:701] + load(50, n=900), free60=1, clock_lag=lag, mute_at=700)["run"]
+                    self.assertTrue(all(x[0] for x in r.free[700:]), what)
+                    self.assertLess(max(x[1] for x in r.free[700:]), r.free[699][1] + 3 * r.vb_us, what)
+
     def test_films_and_loadings_cost_no_minutes(self) -> None:
         def without(parts):                                                 # seconds of play that are not on the free way
             t, light = [], []

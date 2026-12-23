@@ -23,6 +23,7 @@ typedef struct {
     int64_t lat;                     // a frame's time -> its refresh, us; 0 = start
     int64_t most[2];                 // the longest any frame needed, this span and the one before
     uint32_t span, m;                // frames in this span; generated frames in front of the last one
+    uint32_t over;                   // so many frames to come measure from before a hitch: no latency covers it, so they count for nothing
     uint32_t lag, known;             // see above; known: 1 measured, 2 the engine averages its clock: no beat helps
     float xy[3], yy[3], xx, last_m;  // the measurement for lag 0, 1, 2
     uint32_t last_seq;
@@ -56,6 +57,7 @@ static inline uint64_t f60_refresh(uint64_t vblank, uint32_t vb_us, uint64_t t)
 // One very slow frame (a load) counts for half a refresh only, a scene that has become slower gets there in a few frames.
 static inline void f60_need(Free60 *f, uint32_t n, uint64_t done, uint32_t vb_us)
 {
+    if (f->over) { f->over--; return; }
     uint64_t c = f60_start(f, n - 1u - f->lag), p = f60_start(f, n - 2u - f->lag);
     if (!f->lat || !done || !c || !p || done < c || c < p) return;
     int64_t need = (int64_t)(done - c) + F60_SPARE + (f->m || c - p > vb_us + vb_us / 4u ? vb_us : 0u);
@@ -79,6 +81,7 @@ static inline uint32_t f60_plan(Free60 *f, uint32_t n, const F60In *in)
     uint64_t r0 = f60_refresh(in->real, in->vb_us, at + in->ready[0]), r1 = f60_refresh(in->real, in->vb_us, at + in->ready[1]);
     e0 = (int64_t)((r0 > next ? r0 : next) - c);                    // on screen, from the frame's time on: alone
     e1 = (int64_t)((r1 > next ? r1 : next) - c) + vb;               // and behind a generated one
+    if (!f->lat && f->over) return f->m = 1u;
     if (!f->lat) f->lat = e1;
     int64_t d0 = e0 - f->lat, d1 = e1 - f->lat;
     return f->m = (d1 < 0 ? -d1 : d1) <= (d0 < 0 ? -d0 : d0);
@@ -128,6 +131,7 @@ static inline int f60_regime(Free60 *f, uint64_t now, uint32_t dt_us, uint32_t h
         if (f->known != 2u || f->back < 2u) f->next_us = 0;            // a clock that was found averaged twice is the engine's own
         return 0;
     }
+    if (gap > 4u * vb_us) f->over = f->lag + 2u;
     if (!f->on) {
         uint32_t own = dt_us > held_us ? dt_us - held_us : 0u;
         f->own_us = f->own_us ? (f->own_us * 7u + own) / 8u : own;
