@@ -57,6 +57,7 @@ typedef struct { uint32_t buttons; uint8_t lx, ly, rx, ry, l2, r2; uint64_t time
 #define STAGE(...) ((void)0)
 static uint64_t g_now = 5000000;
 static uint64_t g_combo_t, g_pad_last_ts, g_pad_rep_t, g_pad_swallow_until;
+static uint32_t g_pad_news; static int g_no_ts;   /* a pad without time stamps */
 static uint32_t g_pad_prev_nav, g_pad_last_raw, g_flips = 1000, g_vo_submit_flips, cv_last_used_c236;
 static int g_combo_fired, g_handle = 1, g_is_game_proc = 1, g_bench_enabled, g_safe, g_safe_done, g_hz_vo_mod;
 static volatile int g_cfg_save_req, g_slotplan, g_hz_priv_broken, g_hz_confirm_sec_shown, g_hz_mon_pend, g_hz_mon_cnt;
@@ -120,7 +121,7 @@ static void io(int ms)
 static uint32_t pad(uint32_t b)
 {
     PadDataRaw p; memset(&p, 0, sizeof(p));
-    p.buttons = b; p.lx = p.ly = p.rx = p.ry = 0x80; p.timestamp = ++g_now;
+    p.buttons = b; p.lx = p.ly = p.rx = p.ry = 0x80; p.timestamp = ++g_now; if (g_no_ts) p.timestamp = 0;
     pad_menu_real(&p, 1);
     return p.buttons;
 }

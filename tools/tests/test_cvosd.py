@@ -316,6 +316,7 @@ static char g_vov_title[48];
         fn_cv_splice_multi + "\n" + fn_cv_splice + "\n" + fn_cv_native + r"""
 
 static uint64_t g_combo_t = 0, g_pad_last_ts = 0, g_pad_rep_t = 0, g_pad_swallow_until = 0;
+static uint32_t g_pad_news;
 static uint32_t g_pad_prev_nav = 0, g_pad_last_raw = 0;
 static int g_combo_fired = 0;
 static volatile uint32_t g_pad_calls[4];

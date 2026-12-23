@@ -87,11 +87,12 @@ static void mr_go(uint64_t now)
 static void menu_restart_io(uint64_t now)
 {
     static int open, armed, row;
-    static uint64_t since, ts, read_at;
+    static uint32_t news;
+    static uint64_t since, read_at;
     if (!g_menu_open) { open = g_mr_hold = 0; return; }
     if (!open) { open = 1; armed = 0; since = 0; }
     if (!mr_first_program()) return;
-    if (ts != g_pad_last_ts) { ts = g_pad_last_ts; read_at = now; }
+    if (news != g_pad_news) { news = g_pad_news; read_at = now; }
     const uint32_t b = g_pad_last_raw & 0xFFFFu;
     const int asked = __atomic_load_n(&g_hz_confirm_until, __ATOMIC_ACQUIRE) != 0;   // cross answers for the new output rate
     if (b != PAD_CROSS || now - read_at > MR_PAD_US || g_menu_sel != row || asked) {

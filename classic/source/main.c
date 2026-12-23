@@ -15495,6 +15495,7 @@ static void remote_io_tick(uint64_t now) { shot_io_tick(now);   // IO thread, tw
 #define PAD_SQUARE   0x8000u
 
 static uint64_t g_combo_t = 0, g_pad_last_ts = 0, g_pad_rep_t = 0, g_pad_swallow_until = 0;
+static uint32_t g_pad_news;   // pad reads that were not the one before once more (menu_restart.h); a pad without time stamps: every read
 static uint32_t g_pad_prev_nav = 0, g_pad_last_raw = 0;
 static int g_combo_fired = 0;
 static volatile int g_in_pad_tid[HOOK_GUARD_SLOTS];
@@ -15570,6 +15571,7 @@ static void pad_menu_real(PadDataRaw *pkts, int count)
     }
     g_pad_last_ts = latest->timestamp;
     g_pad_last_raw = raw_btn;
+    g_pad_news++;
     { static uint32_t tile_prev; uint32_t te = raw_btn & ~tile_prev; tile_prev = raw_btn;
       if (!g_menu_open && (raw_btn & PAD_L3) && (te & (PAD_RIGHT | PAD_LEFT))) tile_hotkey((te & PAD_RIGHT) ? 1 : -1); }
 

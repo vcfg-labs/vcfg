@@ -118,6 +118,8 @@ int main(void)
 
     g_part = "6 the pad is not read any more";
     waiting(); hold(PAD_CROSS, 500); io(30000); CHECK(!g_calls && g_mr_hold == 1); hold(PAD_CROSS, 5000); CHECK(!g_calls); hold(0, 40); hold(PAD_CROSS, 2100); CHECK(g_calls == 1);
+    g_no_ts = 1; waiting(); CHECK(g_mr_hold == 1); hold(PAD_CROSS, 1000); CHECK(g_mr_hold == 2); hold(PAD_CROSS, 1100); CHECK(g_calls == 1); pad(0);   /* time stamps of 0: every read counts (review 4, 15) */
+    waiting(); hold(PAD_CROSS, 500); io(30000); CHECK(!g_calls && g_mr_hold == 1); pad(0); g_no_ts = 0;
 
     g_part = "7 the output rate";
     put_file("hz_confirmed.ini", 0);
