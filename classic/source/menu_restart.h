@@ -34,7 +34,7 @@ static int mr_first_program(void)
     lg("MENU RESTART: %s (%s)\n", g_mr_first ? "offered" : "not offered, the game is in another program than its first", pi.path);
     return g_mr_first;
 }
-static int mr_row_waits(void)   // the selected row wants a new start
+static int mr_row_waits(void)   // the selected row wants a new start: 1, and 2 when that is to try frame generation once more
 {
     int vis[OPT_ROW_N + 3];
     OptState s;
@@ -43,7 +43,7 @@ static int mr_row_waits(void)   // the selected row wants a new start
     int n = opt_menu_rows_cv(c.framegen, c.preset, c.fps_lock, g_canvas_mode, vis), sel = g_menu_sel;
     n = opt_menu_add_uncap(vis, opt_menu_add_render(vis, n, s.rm), s.uc);
     n = opt_menu_add_upscaler(vis, n, s.us);
-    return sel >= 0 && sel < n && opt_wants_restart(opt_row_stat(&s, vis[sel]));
+    return sel < 0 || sel >= n || !opt_wants_restart(opt_row_stat(&s, vis[sel])) ? 0 : vis[sel] == OPT_ROW_FG && s.fg_retry ? 2 : 1;
 }
 static void mr_say(const char *t)
 {
@@ -105,6 +105,8 @@ static void menu_restart_io(uint64_t now)
         if (mr_row_waits()) { since = now; g_mr_hold = 2; } else armed = 0;
     } else if (now - since >= MR_HOLD_US) {
         armed = 0; since = 0; g_mr_hold = 1;
-        if (mr_row_waits()) mr_go(now);
+        const int waits = mr_row_waits();
+        if (waits == 2) safe_state_write(1);   // display memory taken late, and one start that does not arrive ends it again
+        if (waits) mr_go(now);
     }
 }

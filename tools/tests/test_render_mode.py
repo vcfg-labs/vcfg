@@ -508,7 +508,7 @@ static void g_unreal(void)
     g_cfg.render_mode = 2; sec(30); CHECK(v[0] == 75.0f, "balanced"); g_cfg.render_mode = 3; sec(30); CHECK(v[0] == 67.0f, "performance");
     v[0] = 100.0f; sec(30); CHECK(v[0] == 67.0f, "held");
     g_cfg.render_mode = 0; sec(30); CHECK(v[0] == 90.0f && row_ok(0, ""), "off: the game's own value");
-    start(0); v = unreal(); for (int i = 0; i < 5; i++) sec(30); CHECK(v[0] == 90.0f && !g_modlists, "off from the start: not even searched");
+    start(0); v = unreal(); for (int i = 0; i < 5; i++) sec(30); CHECK(v[0] == 90.0f && !g_modlists && !rm_now(), "off from the start: not even searched");
     g_cfg.render_mode = 3; sec(30); sec(30); CHECK(v[0] == 67.0f && row(3) == OPT_RM_LIVE && !g_mprotect, "switched on in the running game");
     fs_put(LOG_DIR "/render_scale", "pct 50"); start(3); v = unreal(); sec(30); CHECK(v[0] == 50.0f && row(3) == OPT_RM_FILE, "the flag file wins: %.1f", v[0]);
 }
@@ -695,7 +695,7 @@ static void j_half(void)
         else { CHECK(reads() == 66.666664f && row_ok(4, trial), "67 percent after it: %s", fs_get(REC)); uplay(60, 0, 0); CHECK((now().ok & (1 << 3)) && row_ok(4, not), "works: %s", fs_get(REC)); start(3); CHECK(reads() == 66.666664f && !g_rm_trying, "Performance proven"); }
     }
     clean(); image(1, 0); name16(0x3000, "r.ScreenPercentage"); rip(0x1000, "488d3d", DATA + 0x200); rip(0x1007, "488d35", 0x3000);
-    start(4); float *v = unreal(); sec(30); CHECK(v[0] == 50.0f && row_ok(4, "it works: the game draws at 50 percent"), "the held variable: %.1f", v[0]);
+    start(4); float *v = unreal(); sec(30); CHECK(v[0] == 50.0f && rm_now() == 4 && row_ok(4, "it works: the game draws at 50 percent"), "the held variable: %.1f", v[0]);
     g_can = 0;
 }
 static float *keep(void)                              /* the code has asked for the variable once */
@@ -810,17 +810,17 @@ static void l_rate(void)
     for (int m = 1; m <= 4; m++) {   /* chosen before the start: the object is made while the game loads */
         rate_image(); start(m); CHECK(!touched() && g_rm.k == 0 && g_rm_trying && !g_ups_auto && g_rs.c[0].kind == RS_RATE && now().open == 0, "mode %d: on trial, nothing written: %s", m, fs_get(REC));
         for (int i = 0; i < 5; i++) sec(30);
-        CHECK(!touched(), "no object yet"); v = rate_object(1.0f); sec(30); CHECK(*v == rate[m] && !touched_code() && !places(), "mode %d: %.4f", m, *v);
+        CHECK(!touched(), "no object yet"); v = rate_object(1.0f); sec(30); CHECK(*v == rate[m] && !touched_code() && !places(), "mode %d: %.4f", m, *v); CHECK(rm_now() == m, "mode %d, on trial: upscale.h is told %d", m, rm_now());
         rate_play(60, v, 1); CHECK(row_ok(m, works[m]) && !g_rm_trying && now().ok >> m & 1, "mode %d: %s", m, fs_get(REC));
         start(m); CHECK(!g_rm_trying && g_rm.n == 1, "proven");
     }
-    rate_image(); start(0); v = rate_object(1.0f); for (int i = 0; i < 5; i++) sec(30); CHECK(*v == 1.0f && !g_modlists, "off: not even searched");
-    for (int m = 3; m >= 0; m--) { g_cfg.render_mode = m; sec(30); if (m < 3) CHECK(*v != rate[m] && row_ok(m, "changes in the running game"), "mode %d: said, not yet done", m); sec(30); CHECK(*v == rate[m] && now().open == (m ? 0 : -1), "live, mode %d: %.4f", m, *v); if (m) { rate_play(60, v, 1); CHECK(row_ok(m, works[m]), "works: %s", fs_get(REC)); } }
+    rate_image(); start(0); v = rate_object(1.0f); for (int i = 0; i < 5; i++) sec(30); CHECK(*v == 1.0f && !g_modlists && !rm_now(), "off: not even searched");
+    for (int m = 3; m >= 0; m--) { g_cfg.render_mode = m; sec(30); if (m < 3) CHECK(*v != rate[m] && row_ok(m, "changes in the running game"), "mode %d: said, not yet done", m); sec(30); CHECK(rm_now() == m, "live, mode %d: upscale.h is told %d", m, rm_now()); CHECK(*v == rate[m] && now().open == (m ? 0 : -1), "live, mode %d: %.4f", m, *v); if (m) { rate_play(60, v, 1); CHECK(row_ok(m, works[m]), "works: %s", fs_get(REC)); } }
     CHECK(!touched_code() && !places() && row_ok(0, ""), "off");
     g_cfg.render_mode = 3; sec(30); sec(30); *v = 0.9f; sec(30); CHECK(*v == 0.9f * 0.6667f, "the player's own setting counts: %.4f", *v); g_cfg.render_mode = 0; sec(30); sec(30); CHECK(*v == 0.9f, "and comes back: %.4f", *v);
     *v = 1.0f; g_cfg.render_mode = 2; sec(30); sec(30); fs_put(CRASH, "report"); start(2); CHECK(now().pick == 0 && g_rm.k == 0, "a proven one, one crash: %s", fs_get(REC));
     /* the targets do not follow: the game's own rate again */
-    rate_image(); start(3); v = rate_object(1.0f); rate_play(60, v, 0); CHECK(g_rm.result == 0 && *v == 0.6667f && row_ok(3, "no effect so far, play on or set Off") && !now().ntried, "no effect: %.3f %s", *v, fs_get(REC));
+    rate_image(); start(3); v = rate_object(1.0f); rate_play(60, v, 0); CHECK(!rm_now() && g_rm.result == 0 && *v == 0.6667f && row_ok(3, "no effect so far, play on or set Off") && !now().ntried, "no effect: %.3f %s", *v, fs_get(REC));
     for (int i = 0; i < 4; i++) { start(3); v = rate_object(1.0f); rate_play(45, v, 0); CHECK(*v == 0.6667f && g_rm.k == 0 && g_rm.result == 0, "closed in a menu with a scene in it: tried again, %s", fs_get(REC)); }
     rate_play(60, v, 1); CHECK(row_ok(3, works[3]) && (now().ok & 9) == 9, "the scene behind that menu: %s", fs_get(REC));
     /* something else behind the pointer */
@@ -980,7 +980,7 @@ static void l_rounding(void)
         rate_image(); start(m); volatile float *v = rate_object(1.0f); int writes = 0;
         for (int i = 0; i < 30; i++) { const float was = *v; sec(30); writes += *v != was; *v = own ? 1.0f : floorf(*v * 2.0f + 0.5f) * 0.5f; }
         CHECK(writes <= 4 && *v == 1.0f, "mode %d: left alone after %d writes, at %.2f", m, writes, *v);
-        sec(30); CHECK(*v == 1.0f, "and it stays");
+        sec(30); CHECK(*v == 1.0f && !rm_now(), "and it stays, nothing to sharpen: %d", rm_now());
         CHECK(row(m) == OPT_RM_BACK && row_ok(m, "the game changes it back, try another"), "mode %d: the row says so, %d", m, row(m));
         const float before = *v; sec(30); CHECK(*v == before && row(0) != OPT_RM_BACK, "nothing by itself");
         g_cfg.render_mode = 2; sec(30); sec(30); sec(30);   /* another choice: written again, and this time the game keeps it */

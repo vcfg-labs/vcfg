@@ -1181,6 +1181,8 @@ def run_c_tests() -> None:
         + "\n"
         + "static uint64_t sceKernelGetProcessTime(void) { return 0; }\n"
         + "static int g_canvas_mode;   /* classic */\n"
+        + "static int osd_alone(void) { return 0; }   /* MENU: frames are generated */\n"
+        + "static void *menu_memory(size_t sz, size_t al, long *phys) { (void)sz; (void)al; (void)phys; return NULL; }\n"
         + "static int canvas_release_blocked(void) { return 0; }\n"
         + "static void canvas_forget_pool(void) {}\n"
         + "static size_t neo_tiled_scan_bytes(void) { return 0; }   /* base PS4 */\n"

@@ -266,6 +266,7 @@ static int sceKernelDlsym(int mod, const char *sym, void **out) {
 }
 static uint32_t menu_combo_sanitize(uint32_t c) { return c ? c : 6u; }
 static int forcefg_player_lock(void) { return g_cfg.fps_lock; }
+static int adapt_fg_forced_off(void) { return 0; }
 static void cfg_reload_from_disk(int force) { (void)force; }
 static int hz_from_vo_code(uint64_t code) { return vo_hz_from_code(code); }
 static int hz_mods(int *vo, int *av) { if (vo) *vo = 10; if (av) *av = 20; return 1; }

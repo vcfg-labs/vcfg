@@ -68,6 +68,11 @@ static void menu_combo_name(uint32_t c, char *o, size_t n) { (void)c; snprintf(o
 static void tile_hotkey(int d) { (void)d; }
 static int cv_osd_pipeline_ok(void) { return g_overlay_ok; }
 static int cv_menu_can_open(int *w) { (void)w; return 1; }
+static int osd_alone(void) { return 0; }   /* MENU: frames are generated (the other starts: test_menu_always.py) */
+static volatile int g_fg_decided = 1;
+static volatile uint64_t g_menu_ask;
+static volatile int g_menu_seen;
+static void menu_none(void) {}
 static volatile int g_vov_state = 1, g_vov_req;
 static int g_us;   /* "Upscaler": hidden, as long as no picture is enlarged */
 static void opt_state_now(const fg_config_t *c, OptState *s) { memset(s, 0, sizeof(*s)); (void)c; s->rm = OPT_RM_OPEN; s->uc = OPT_UC_OPEN; s->us = g_us; }
@@ -370,19 +375,19 @@ static int part_g(void)
     CHECK(!g_cfg.render_mode && !g_cfg.uncap_auto && g_cfg.upscaler == 1 && !key("render_mode") && !key("uncap_auto") && key("upscaler") == 1);
     g_last_disk_hash = 0; cfg_reload_from_disk(1); CHECK(!g_cfg.render_mode && !g_cfg.uncap_auto && g_cfg.upscaler == 1);   /* the next start */
     put_file("config.ini", 0);
-    g_us = OPT_US_HIDDEN;
+    g_us = OPT_US_SCALE;   /* was "hidden": the row is in every menu now, so the lists below count it */
     g_part = "G";
-    for (int cv = 0; cv < 2; cv++) for (int down = 0; down < 12 + cv; down++) {
+    for (int cv = 0; cv < 2; cv++) for (int down = 0; down < 13 + cv; down++) {
         start(PROFILE); g_canvas_mode = cv;
         open_menu();
         for (int i = 0; i < down; i++) press(PAD_DOWN);
         int vis[OPT_ROW_N + 4], n = opt_menu_rows_cv(g_menu_edit.framegen, g_menu_edit.preset, g_menu_edit.fps_lock, cv, vis);
-        n = opt_menu_add_uncap(vis, opt_menu_add_render(vis, n, OPT_RM_OPEN), OPT_UC_OPEN);
+        n = opt_menu_add_upscaler(vis, opt_menu_add_uncap(vis, opt_menu_add_render(vis, n, OPT_RM_OPEN), OPT_UC_OPEN), g_us);
         const int row = vis[g_menu_sel];
         CHECK(down % n == g_menu_sel);
         press(PAD_SQUARE);
         n = opt_menu_rows_cv(g_menu_edit.framegen, g_menu_edit.preset, g_menu_edit.fps_lock, cv, vis);
-        n = opt_menu_add_uncap(vis, opt_menu_add_render(vis, n, OPT_RM_OPEN), OPT_UC_OPEN);
+        n = opt_menu_add_upscaler(vis, opt_menu_add_uncap(vis, opt_menu_add_render(vis, n, OPT_RM_OPEN), OPT_UC_OPEN), g_us);
         CHECK(g_menu_sel < n && vis[g_menu_sel] == row && !g_menu_edit.render_mode && !g_menu_edit.uncap_auto);
         press(PAD_CIRCLE);
     }

@@ -35,7 +35,7 @@ STUBS = r"""
 #define LOG_DIR "/data/bb_probe"
 typedef struct { int framegen, mode, overlay, overlay_only, target_hz; } fg_config_t;
 static char g_title_id[16] = "CUSA18723";
-static int g_adapt_early_crashes = 0;
+static int g_adapt_early_crashes = 0, g_boot_fg_off, g_ov_only;
 static fg_config_t g_file;   /* what config-<TITLE>.ini says */
 static void init_title_id(void) {}
 static void cfg_defaults(fg_config_t *c) { memset(c, 0, sizeof(*c)); c->framegen = 1; c->mode = 8; }
@@ -60,6 +60,12 @@ int main(void)
         g_file.framegen = fg; g_file.mode = 8; g_file.overlay = ov; g_file.overlay_only = ovo;
         g_adapt_early_crashes = ec;
         printf("fg=%d ov=%d ovo=%d ec=%d -> %d\n", fg, ov, ovo, ec, read_mode_raw());
+        if (fg || ec) continue;
+        /* MENU: asked again in the running game, after the menu has saved FG on and 120 Hz: the start stays what it was */
+        g_ov_only = read_mode_raw() == 8; g_boot_fg_off = 1;
+        g_file.framegen = 1; g_file.target_hz = 120;
+        printf("later fg=%d ov=%d ovo=%d ec=%d -> %d\n", fg, ov, ovo, ec, read_mode_raw());
+        g_boot_fg_off = g_ov_only = g_file.target_hz = 0;
     }
     return 0;
 }
@@ -88,6 +94,10 @@ class TestReadModeRaw(unittest.TestCase):
         for k in ("fg=1 ov=0 ovo=0 ec=0", "fg=1 ov=1 ovo=1 ec=0"):
             self.assertEqual(out[k], "8", k)
         self.assertEqual(out["fg=1 ov=1 ovo=1 ec=2"], "0")
+        later = [k for k in out if k.startswith("later")]
+        self.assertEqual(len(later), 4)
+        for k in later:
+            self.assertEqual(out[k], out[k[6:]], k)
 
 
 class TestSource(unittest.TestCase):

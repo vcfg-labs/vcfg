@@ -21,10 +21,12 @@ OPT = (SRC / "opt_status.h").read_text(encoding="utf-8")
 a = STUBS.index("static void opt_state_now(")
 STUBS = STUBS[:a] + r"""
 static int g_mr_hold, g_rm = OPT_RM_OPEN, g_uc = OPT_UC_OPEN, g_boot;       /* what the rows are; the mode of this start */
+static int g_retry;                                                          /* two starts did not arrive with frame generation */
 static void opt_state_now(const fg_config_t *c, OptState *s)
 {
     memset(s, 0, sizeof(*s));
     s->render_mode = c->render_mode; s->rm = g_rm; s->rm_boot = g_boot; s->uncap_auto = c->uncap_auto; s->uc = g_uc; s->hold = g_mr_hold;
+    s->framegen = c->framegen; s->fg_retry = g_retry; s->started = 1;
 }
 """ + STUBS[STUBS.index("\n", a) + 1:] + r"""
 typedef struct { int size; } OrbisKernelModuleInfo;
@@ -37,6 +39,8 @@ static FILE *g_log;
 static int g_wanted, g_wanted_at;                                             /* render_mode.h: told before the call; taken back after a refusal */
 static void rm_wanted(int on) { g_wanted = on; }
 static int g_calls, g_answer, g_drained, g_hz_at, g_saved_at;
+static int g_state = -1;                                                     /* the safe state written, and the restarts by then */
+static void safe_state_write(int st) { g_state = st * 10 + g_calls; }
 static int g_told;                                                           /* the trial of "Unlock FPS" knows that the player did it */
 static void ua_restarts(void) { g_told++; }
 typedef struct { uint32_t st_dev; } Ps4Stat;
@@ -134,6 +138,12 @@ int main(void)
     pad(0); io(1000); CHECK(g_out_hz == 120 && key("target_hz") == 120 && g_calls == 1);
     waiting(); g_answer = -1; hold(PAD_CROSS, 2100); CHECK(g_calls == 1 && !g_hz_apply_req); pad(0); open_menu(); go(OPT_ROW_RENDER); hold(PAD_CROSS, 2100); CHECK(g_calls == 2);
 
+    g_part = "8b frame generation is no longer tried";
+    begin(); g_retry = 1; CHECK(!g_menu_sel && g_menu_edit.framegen); io(40); hold(PAD_CROSS, 1000); CHECK(g_mr_hold == 2 && g_state == -1);   /* the first row */
+    hold(PAD_CROSS, 1100); CHECK(g_calls == 1 && g_state == 10); pad(0);                     /* one more start with the memory taken late, noted before it */
+    g_state = -1; waiting(); hold(PAD_CROSS, 2100); CHECK(g_calls == 1 && g_state == -1); pad(0);   /* asked for on another row: that is not touched */
+    g_retry = 0; begin(); hold(PAD_CROSS, 5000); CHECK(!g_calls && g_state == -1); pad(0);
+
     g_part = "9 cannot be saved";
     for (int how = 1; how <= 4; how++) {
         waiting(); g_fail = how; hold(PAD_CROSS, 2100);
@@ -193,7 +203,9 @@ M = [
     ("only where the path is told", '(!in || !strcmp(in, "/app0/eboot.bin"))', 'in && !strcmp(in, "/app0/eboot.bin")'),
     ("whatever the modules say", "rs_image(&mi) && ", ""),
     ("at once", "#define MR_HOLD_US 2000000ull", "#define MR_HOLD_US 200000ull"),
-    ("any row", "return sel >= 0 && sel < n && opt_wants_restart(opt_row_stat(&s, vis[sel]));", "return sel < n;"),
+    ("any row", "return sel < 0 || sel >= n || !opt_wants_restart(opt_row_stat(&s, vis[sel])) ? 0 : vis[sel] == OPT_ROW_FG && s.fg_retry ? 2 : 1;", "return sel < n;"),
+    ("one more try from any row", "vis[sel] == OPT_ROW_FG && s.fg_retry", "s.fg_retry"),
+    ("no more try", "        if (waits == 2) safe_state_write(1);", "        ;"),
     ("any second button", "if (b != PAD_CROSS ||", "if (!(b & PAD_CROSS) ||"),
     ("held since before", "armed = !(b & PAD_CROSS) && !asked;", "armed = !asked;"),
     ("another row", " || g_menu_sel != row ||", " ||"),

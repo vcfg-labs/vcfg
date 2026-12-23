@@ -126,7 +126,10 @@ size_t vn_format(char *out, size_t cap, uint32_t kind, uint32_t a, uint32_t b, c
     case VN_INERT_FORMAT:  snprintf(t, sizeof(t), "VCFG: FG off - unsupported frame format"); break;
     case VN_INERT_60:      snprintf(t, sizeof(t), "VCFG: FG off - already running at 60 fps"); break;
     case VN_INERT_RES:     snprintf(t, sizeof(t), "VCFG: FG off - unsupported resolution"); break;
-    case VN_INERT_OTHER:   snprintf(t, sizeof(t), "VCFG: FG off (%.40s)", s ? s : "?"); break;
+    case VN_INERT_OTHER:
+        if (s && !strncmp(s, "HOLD ", 5)) snprintf(t, sizeof(t), "VCFG: FG is off - hold %.40s for the menu", s + 5);
+        else snprintf(t, sizeof(t), "VCFG: FG off (%.40s)", s ? s : "?");
+        break;
     case VN_CACHE:         snprintf(t, sizeof(t), "VCFG: cached vectors - verifying..."); break;
     case VN_SEARCH:        snprintf(t, sizeof(t), "VCFG: searching for motion vectors..."); break;
     case VN_WALK_STUCK:    snprintf(t, sizeof(t), "VCFG: scanner budget tight - frame incomplete"); break;
@@ -220,6 +223,7 @@ size_t vn_format(char *out, size_t cap, uint32_t kind, uint32_t a, uint32_t b, c
     case VN_NP_OFF:        snprintf(t, sizeof(t), "VCFG: memory pool off - turn on GoldHEN BinLoader (port 9090)"); break;
     case VN_UPD:           snprintf(t, sizeof(t), "VCFG: update may be available (%s) - open the launcher", s && s[0] ? s : "new"); break;
     case VN_CAM_LOST:      snprintf(t, sizeof(t), "VCFG: camera motion off for this session - standard frames"); break;
+    case VN_NO_MENU:       snprintf(t, sizeof(t), "VCFG: no menu in this game (%.30s) - use the launcher", s ? s : "?"); break;
     case VN_LADDER_LATE60:
         if (a == 0u)
             snprintf(t, sizeof(t), "VCFG: 30 fps now - FG could not start (%s)", vn_reason_en(s));
@@ -252,7 +256,7 @@ static vn_queue_t g_vn;
 static volatile int g_vn_state = 0;   // 0 flag not read yet (events are queued), 1 on, 2 off (nothing queued / sent)
 
 static int vn_once(uint32_t k) { return k <= VN_INERT_OTHER || k == VN_SEARCH || k == VN_WALK_STUCK || k == VN_WALK_CHANGED ||
-                                        k == VN_CAM || k == VN_PRO || k == VN_LADDER_LATE60 || k == VN_NP_OFF || k == VN_UPD || k == VN_CAM_LOST || (k >= VN_NONE_TIME && k <= VN_NONE_CACHE) ||
+                                        k == VN_CAM || k == VN_PRO || k == VN_LADDER_LATE60 || k == VN_NP_OFF || k == VN_UPD || k == VN_CAM_LOST || k == VN_NO_MENU || (k >= VN_NONE_TIME && k <= VN_NONE_CACHE) ||
                                         (k >= VN_LADDER_CV_GAME && k <= VN_LADDER_SCAN_ONLY); }
 static uint64_t vn_gap(uint32_t k) { return k == VN_CAND ? VN_CAND_GAP_US : k == VN_LOST ? VN_LOST_GAP_US : 0; }
 

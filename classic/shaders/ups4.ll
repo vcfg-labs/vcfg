@@ -29,9 +29,10 @@
 ; levels is whole: rounding noise. 1 load + 8 gather4. One pixel in 256 is counted at 0xE0.
 ; Fifth path (0x70 is 4): the frame as it is.
 ;
-; Sixth path (0x70 is 3): the frame at its own size, sharper, for the display controller to enlarge (SHARED). 13 texels: the
-; centre, 4 beside it, 4 diagonal, 4 at distance two; the weights fitted through the controller's filter for a softness of .38
-; (DEV_UPS.md, A2). Green, red and blue follow it. Not further than a quarter of the range of the centre and the 4 beside it.
+; Sixth path (0x70 is 3 or 5): the frame at its own size, sharper: for the display controller to enlarge (3, SHARED), or a frame
+; the game has enlarged itself (5, SHARPEN). 13 texels: the centre, 4 beside it, 4 diagonal, 4 at distance two, the weights in the
+; table (DEV_UPS.md, A2; DEV_SHARP.md). Green, red and blue follow it. Not further than a quarter of the range of the centre and the
+; 4 beside it, and with 5 not further than 6 levels: the HUD is drawn at full size there and must not get halos. A pixel whose alpha is the one at 0x58 stays: it has been sharpened already, and the game has not drawn it anew.
 ; 1 load + 4 gather4.
 ; table:
 ;   +0x00 T#in (the frame to enlarge)      +0x20 T#out (the frame to show)
@@ -39,7 +40,10 @@
 ;   +0x50 f32x4 { 1 / in_w, 1 / in_h, c, cut }   cut: 0 = the first path; else added to 16 x the phase before it is cut off:
 ;                                                -0.01 where the step in / out is not exact in binary, +0.01 where it is
 ;   +0x60 S# bilinear, clamp to edge, normalised coordinates
-;   +0x70 u32 0 = the first path, 1 the third, 2 the fourth, 4 the fifth, 3 the sixth
+;   +0x70 u32 0 = the first path, 1 the third, 2 the fourth, 4 the fifth, 3 or 5 the sixth
+;   +0x58 sixth path: the alpha of a pixel that stays, 2 = there is no such pixel
+;   +0x74 f32x3 sixth path: the weight of one texel beside, diagonal, at two; the centre has the rest to 1
+;   +0x74 f32 fifth path: the alpha to write, 0 = 1 as all the others do
 ;   +0xA0 f32x16 third path: its numbers c, h, o1, o2 as { e0, e1, d0, d1 }, with t = f - 1/2:
 ;                the function at f and 1 - f = (e0 + e1 t^2) +- t (d0 + d1 t^2)
 ;   +0xA0 f32x6 fourth path: with p = x - m, the weights of m-+2 = (e0 + e1 p^2) +- p d, then the same of m-+1
@@ -238,7 +242,7 @@ own3:
   br i1 %is5, label %copy, label %own4
 
 own4:
-  %is6 = icmp eq i32 %third, 3
+  %is6 = icmp ne i32 %third, 0
   br i1 %is6, label %pre, label %keys
 
 copy:
@@ -246,6 +250,11 @@ copy:
   %k.r = extractelement <4 x float> %k.rgb, i32 0
   %k.g = extractelement <4 x float> %k.rgb, i32 1
   %k.b = extractelement <4 x float> %k.rgb, i32 2
+  %pa = getelementptr i8, ptr addrspace(4) %tbl, i64 116
+  %k.ai = load i32, ptr addrspace(4) %pa, align 4, !invariant.load !0
+  %k.a0 = bitcast i32 %k.ai to float
+  %k.no = icmp eq i32 %k.ai, 0
+  %k.al = select i1 %k.no, float 1.0, float %k.a0
   br label %write
 
 keys:
@@ -760,21 +769,32 @@ pre:
   %s.ir = extractelement <4 x float> %s.rgb, i32 0
   %s.ig = extractelement <4 x float> %s.rgb, i32 1
   %s.ib = extractelement <4 x float> %s.rgb, i32 2
-  %s.t17 = fmul float %s.ig, 0x3FF4240B80000000
+  %s.al = extractelement <4 x float> %s.rgb, i32 3
+  %ps1 = getelementptr i8, ptr addrspace(4) %tbl, i64 116
+  %s.w1 = load float, ptr addrspace(4) %ps1, align 4, !invariant.load !0
+  %ps2 = getelementptr i8, ptr addrspace(4) %tbl, i64 120
+  %s.w2 = load float, ptr addrspace(4) %ps2, align 4, !invariant.load !0
+  %ps3 = getelementptr i8, ptr addrspace(4) %tbl, i64 124
+  %s.w3 = load float, ptr addrspace(4) %ps3, align 4, !invariant.load !0
+  %s.w12 = fadd float %s.w1, %s.w2
+  %s.w123 = fadd float %s.w12, %s.w3
+  %s.w4 = fmul float %s.w123, 4.0
+  %s.w0 = fsub float 1.0, %s.w4
+  %s.t17 = fmul float %s.ig, %s.w0
   %s.t18 = fadd float %s.a0, %s.b3
   %s.t19 = fadd float %s.c2, %s.d1
   %s.t20 = fadd float %s.t18, %s.t19
-  %s.t21 = fmul float %s.t20, 0xBFB3A92A40000000
+  %s.t21 = fmul float %s.t20, %s.w1
   %s.t22 = fadd float %s.t21, %s.t17
   %s.t23 = fadd float %s.a1, %s.b0
   %s.t24 = fadd float %s.c3, %s.d2
   %s.t25 = fadd float %s.t23, %s.t24
-  %s.t26 = fmul float %s.t25, 0xBF75B573E0000000
+  %s.t26 = fmul float %s.t25, %s.w2
   %s.t27 = fadd float %s.t26, %s.t22
   %s.t28 = fadd float %s.a3, %s.b2
   %s.t29 = fadd float %s.c1, %s.d0
   %s.t30 = fadd float %s.t28, %s.t29
-  %s.t31 = fmul float %s.t30, 0x3F91D14E40000000
+  %s.t31 = fmul float %s.t30, %s.w3
   %s.t32 = fadd float %s.t31, %s.t27
   %s.t33 = call float @llvm.minnum.f32(float %s.a0, float %s.b3)
   %s.t34 = call float @llvm.minnum.f32(float %s.c2, float %s.d1)
@@ -785,27 +805,36 @@ pre:
   %s.t39 = call float @llvm.maxnum.f32(float %s.t37, float %s.t38)
   %s.t40 = call float @llvm.maxnum.f32(float %s.ig, float %s.t39)
   %s.t41 = fsub float %s.t40, %s.t36
-  %s.t42 = fmul float %s.t41, 0.25
+  %s.t42a = fmul float %s.t41, 0.25
+  %s.is5 = icmp eq i32 %third, 5
+  %s.cap = select i1 %s.is5, float 0x3F98181820000000, float 1.0
+  %s.t42 = call float @llvm.minnum.f32(float %s.t42a, float %s.cap)
   %s.t43 = fsub float %s.t36, %s.t42
   %s.t44 = call float @llvm.maxnum.f32(float %s.t32, float %s.t43)
   %s.t45 = fadd float %s.t40, %s.t42
   %s.t46 = call float @llvm.minnum.f32(float %s.t44, float %s.t45)
-  %s.t47 = fsub float %s.t46, %s.ig
+  %s.t48 = fsub float %s.t46, %s.ig
+  %s.ad = fsub float %s.al, %c
+  %s.a4 = call float @llvm.fabs.f32(float %s.ad)
+  %s.done = fcmp olt float %s.a4, 0x3F60624DE0000000
+  %s.t47 = select i1 %s.done, float 0.0, float %s.t48
+  %s.og = fadd float %s.ig, %s.t47
   %s.or = fadd float %s.ir, %s.t47
   %s.ob = fadd float %s.ib, %s.t47
   br label %write
 
 write:
   %r = phi float [ %or0, %keys ], [ %c.r0, %controller ], [ %p.r, %plus ], [ %q.r, %undone ], [ %k.r, %copy ], [ %s.or, %pre ]
-  %gg = phi float [ %g2, %keys ], [ %c.g0, %controller ], [ %p.t95, %plus ], [ %q.g, %undone ], [ %k.g, %copy ], [ %s.t46, %pre ]
+  %gg = phi float [ %g2, %keys ], [ %c.g0, %controller ], [ %p.t95, %plus ], [ %q.g, %undone ], [ %k.g, %copy ], [ %s.og, %pre ]
   %bl = phi float [ %ob0, %keys ], [ %c.b0, %controller ], [ %p.b, %plus ], [ %q.b, %undone ], [ %k.b, %copy ], [ %s.ob, %pre ]
+  %al = phi float [ 1.0, %keys ], [ 1.0, %controller ], [ 1.0, %plus ], [ 1.0, %undone ], [ %k.al, %copy ], [ 1.0, %pre ]
   %or = call float @sat(float %r)
   %og = call float @sat(float %gg)
   %ob = call float @sat(float %bl)
   %o0 = insertelement <4 x float> undef, float %or, i32 0
   %o1 = insertelement <4 x float> %o0, float %og, i32 1
   %o2 = insertelement <4 x float> %o1, float %ob, i32 2
-  %o3 = insertelement <4 x float> %o2, float 1.0, i32 3
+  %o3 = insertelement <4 x float> %o2, float %al, i32 3
   %pto = getelementptr i8, ptr addrspace(4) %tbl, i64 32
   %to = load <8 x i32>, ptr addrspace(4) %pto, align 32, !invariant.load !0
   call void @llvm.amdgcn.image.store.2d.v4f32.i32(<4 x float> %o3, i32 15, i32 %x, i32 %y, <8 x i32> %to, i32 0, i32 0)

@@ -41,6 +41,7 @@ enum {
     VN_NP_OFF,           // netpool: 127.0.0.1:9090 (GoldHEN BinLoader) refused the connect, no external pool this launch
     VN_UPD,              // updnotice.h: the update server lists a newer build (s = its version; a hint, unsigned here)
     VN_CAM_LOST,         // CAMPUB: the camera path's camera failed the pixel vote for the session (once): the 2.36 tier
+    VN_NO_MENU,          // the menu was asked for and cannot be drawn in this start (s = why, main.c menu_none)
     VN_KINDS
 };
 
