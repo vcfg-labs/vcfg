@@ -4817,6 +4817,7 @@ static struct {
     uint32_t size;                                // which file: 0 the first one, else the key of its scene (gvc_scene_key)
     uint32_t sp;                                  // 'scene': the key of a scaled scene the first file belongs to, 0 = none
     uint32_t last;                                // 'last' in the first file: the scene of the last session, 0 = only one
+    uint32_t held;                                // 1 = a confirmed target was not stored (gvc_hold): looked at again later
 } GC;
 static int gvc_has_v(void) { return GC.v.ok; }
 static int gvc_ban_set(uint64_t a, uint32_t ttl)
@@ -4867,8 +4868,30 @@ static void gvc_ban_sync_dead(void) {}
 #endif
 #ifdef SCENE_TOL   // records of two scene sizes, and no scan has told the size of this session yet
 static int gvc_scene_unknown(void) { return (GC.size || GC.last) && g_scene.kind == SCENE_NONE; }
+// No complete scan has told the scene size yet (menus): 1 = a stored target cannot be of the scene a target of w in pitch
+// belongs to (not the same size, not its half or double, not a part of the same allocation)
+static int gvc_other_size(uint32_t w, uint32_t pitch, uint32_t cw, uint32_t cpitch)
+{
+    if (g_scene.kind != SCENE_NONE || scene_near(w, cw)) return 0;
+    return w < cw ? pitch < cw && !scene_near(2u * w, cw) : cpitch < w && !scene_near(w, 2u * cw);
+}
+// ... beside the velocity target the scans found. A depth of the scan-out size read at a 1280x720 scene looks plausible
+// to the canvas: it was confirmed and the search ended with it (runs of a title at 2/3)
+static int gvc_odd(uint32_t w, uint32_t pitch) { return !V.seeded && V.w && gvc_other_size(V.w, V.d.pitch, w, pitch); }
+// 1 = a target the scans found and the canvas confirmed would overwrite the record of another scene size: not stored now
+static int gvc_hold(uint32_t w, uint32_t pitch, uint64_t addr)
+{
+    if (!(GC.v.ok && gvc_other_size(w, pitch, GC.v.w, GC.v.pitch)) && !(GC.z.ok && gvc_other_size(w, pitch, GC.z.w, GC.z.pitch)))
+        return 0;
+    GC.held = 1;
+    lg("gvcache: %010llx confirmed, but the record is of another scene size and no scan has told this one: not stored\n",
+       (unsigned long long)addr);
+    return 1;
+}
 #else
 static int gvc_scene_unknown(void) { return 0; }
+static int gvc_odd(uint32_t w, uint32_t pitch) { (void)w; (void)pitch; return 0; }
+static int gvc_hold(uint32_t w, uint32_t pitch, uint64_t addr) { (void)w; (void)pitch; (void)addr; return 0; }
 #endif
 #ifdef MVFG_BAN_N
 static void gvc_v_unseed(void) { __atomic_store_n(&V.id, 0, __ATOMIC_RELEASE); }
@@ -5379,17 +5402,21 @@ static void gvc_confirm(void)
                 lg("gvcache: seeded velocity target %010llx confirmed by the canvas\n", (unsigned long long)e.addr);
                 reset = 1;
             } else if (GC.v.ok && GC.v.addr == e.addr) reset = 1;   // the cached target found again and confirmed
-            if (GC.vfails) { GC.vfails = 0; dirty = 1; }
-            if (gvc_ban_del(e.addr)) dirty = 1;
-            gvw_note("CONFIRMED velocity %010llx%s%s%s, stored in gvcache\n", (unsigned long long)e.addr,
-                     e.dec ? " decode '" : "", e.dec ? e.dname : "", e.dec ? "'" : "");
+            int hold = !V.seeded && gvc_hold(e.w, e.pitch, e.addr);
+            if (GC.vfails && !hold) { GC.vfails = 0; dirty = 1; }
+            if (!hold && gvc_ban_del(e.addr)) dirty = 1;
+            gvw_note("CONFIRMED velocity %010llx%s%s%s, %s\n", (unsigned long long)e.addr, e.dec ? " decode '" : "",
+                     e.dec ? e.dname : "", e.dec ? "'" : "", hold ? "not stored (scene size not known)" : "stored in gvcache");
             if (g_mvsearch) g_sum_found_req = 1;   // the FOUND SUMMARY (gvs_tick)
             vn_event(VN_CONF, 0, 0);
-            if (!GC.v.ok || GC.v.addr != e.addr || GC.v.pitch != e.pitch || GC.v.alloch != e.alloch || GC.v.tile != e.tile ||
-                GC.v.dec != e.dec || (e.dec && memcmp(GC.v.dx, e.dx, sizeof(e.dx)) != 0)) // NOLINT(bugprone-suspicious-memory-comparison,cert-exp42-c,cert-flp37-c): false positive: bitwise float compare on purpose
-                dirty = 1;
-            GC.v = e;
-            GC.v_f0 = 1; gvc_v_confirmed();
+            gvc_v_confirmed();
+            if (!hold) {
+                if (!GC.v.ok || GC.v.addr != e.addr || GC.v.pitch != e.pitch || GC.v.alloch != e.alloch || GC.v.tile != e.tile ||
+                    GC.v.dec != e.dec || (e.dec && memcmp(GC.v.dx, e.dx, sizeof(e.dx)) != 0)) // NOLINT(bugprone-suspicious-memory-comparison,cert-exp42-c,cert-flp37-c): false positive: bitwise float compare on purpose
+                    dirty = 1;
+                GC.v = e;
+                GC.v_f0 = 1;
+            }
         }
     }
     if (g_zfg && Z.ok && !GC.zconf && zgood - GC.zgood0 >= GVC_CONFIRM) {
@@ -5399,7 +5426,7 @@ static void gvc_confirm(void)
         e.addr = Z.addr; e.fmt = Z.d.fmt; e.num = Z.d.num; e.w = Z.w; e.h = Z.h; e.pitch = Z.d.pitch;
         e.alloch = Z.d.alloc_h; e.tile = Z.d.tile; e.zrev = Z.zrev != 0;
         e.ok = gvc_ent_ok(&e, 1);
-        if (e.ok) {
+        if (e.ok && (Z.seeded || !gvc_hold(e.w, e.pitch, e.addr))) {
             GC.zfails = 0;   // depthfix: depth failures are counted apart ('fails' of older files is still reset here)
             if (Z.seeded) {
                 lg("gvcache: seeded depth target %010llx confirmed by the canvas\n", (unsigned long long)e.addr);
@@ -5411,7 +5438,7 @@ static void gvc_confirm(void)
             GC.z = e;
         }
     }
-    if (g_mvfg && GC.vconf && GC.v.ok && (!g_zfg || (GC.zconf && GC.z.ok)) && !(g_sum_said & 4)) {
+    if (g_mvfg && GC.vconf && (GC.v.ok || GC.held) && (!g_zfg || (GC.zconf && (GC.z.ok || GC.held))) && !(g_sum_said & 4)) {
         g_sum_found_req = 1;
         __atomic_or_fetch(&g_verdict_req, 1u, __ATOMIC_ACQ_REL);
     }
@@ -5433,16 +5460,6 @@ static int gvc_fits(uint32_t key)   // 1 = the loaded file is the one of that sc
     if (GC.z.ok) return GC.z.pitch == key || (scene_near(GC.z.w, g_scene.w) && scene_near(GC.z.h, g_scene.h));
     if (GC.v.ok) return scene_near(GC.v.w, g_scene.w) || scene_near(2u * GC.v.w, g_scene.w);
     return 1;
-}
-// No complete scan has told the scene size yet (menus), but one found a velocity target: 1 = a stored target of w in pitch
-// does not go with it (not the same size, not its half or double, not a part of the same allocation), so it is of
-// another scene size. A depth of the scan-out size read at a 1280x720 scene looks plausible to the canvas: it was
-// confirmed and the search ended with it (runs of a title at 2/3)
-static int gvc_odd(uint32_t w, uint32_t pitch)
-{
-    uint32_t vw = V.w;
-    if (g_scene.kind != SCENE_NONE || V.seeded || !vw || scene_near(vw, w)) return 0;
-    return vw < w ? V.d.pitch < w && !scene_near(2u * vw, w) : pitch < vw && !scene_near(vw, 2u * w);
 }
 static void gvc_drop_z(void)   // a seeded depth target of another scene size: nothing is counted, the scanner goes on
 {
@@ -5485,6 +5502,7 @@ static void gvc_scene(uint64_t now)
         int dirty = GC.sp != sp || (GC.last && GC.last != key);
         GC.sp = sp;
         if (GC.last) GC.last = key;
+        if (GC.held) { GC.held = 0; GC.vconf = GC.zconf = 0; }   // now the confirmed targets can be stored
         if (dirty && GC.file) gvc_store("scene size");
         return;
     }
@@ -5503,7 +5521,6 @@ static void gvc_load_first(void)   // the start of a session: the file of the sc
 }
 #else
 static void gvc_scene(uint64_t now) { (void)now; }
-static int gvc_odd(uint32_t w, uint32_t pitch) { (void)w; (void)pitch; return 0; }
 static void gvc_load_first(void) { gvc_load(); }
 #endif
 static void gvc_tick(uint64_t now)

@@ -429,6 +429,9 @@ static void part5(void)
         }
         for (int i = 0; i < 150; i++) idle();   // 15 s: past the pause of a seeded target that failed
         ASSERT(g_scene.kind == SCENE_NONE && V.ok && !V.seeded && V.w == 1280u && !Z.ok && !z_have());
+        goods();   // confirmed before a scan tells the size: used, but the other size's record is not overwritten
+        ASSERT(GC.vconf && GC.held && log_seen("no scan has told this one: not stored") && __atomic_load_n(&V.id, __ATOMIC_ACQUIRE));
+        ASSERT(has(GMAIN, "mv 08c2610000 ") && has(GMAIN, "z 08a2710000 "));
         gv_mvfg_invalid_gen(V.gen); idle(); idle();
         ASSERT(has(GMAIN, "mv 08c2610000 ") && has(GMAIN, "z 08a2710000 "));
         // the game itself: the size, the right depth
@@ -437,6 +440,24 @@ static void part5(void)
         ASSERT(g_scene.kind == SCENE_SCALED && Z.ok && Z.addr == 0x0b00000000ull && GC.size == 1280u);
         ASSERT(has(GMAIN, "mv 08c2610000 ") && has(GMAIN, "last 1280"));
     }
+    // the same before a scene of the scan-out size: once a scan tells it, a confirmed target of 1280x720 is stored as ever
+    memset(g_keep_p, 0, sizeof(g_keep_p));
+    start("CUSA00001\n");
+    feed("h-same-1920x1080"); goods();
+    restart("CUSA00001\n");
+    idle();
+    for (int i = 0; i < 2; i++) {
+        frame_new(200u, 40u);
+        row_t v = Row(0x0b08000000ull, 0, 5, 7, 1280u, 720u, 1280u, 768u, 150u, PM4RT_SAMPLED);
+        v.z = 0u;
+        one_row(&v, 240u);
+        scan_done();
+    }
+    goods();
+    ASSERT(GC.held && has(GMAIN, "mv 08c2610000 "));
+    feed("h-same-1920x1080"); idle(); idle();
+    ASSERT(g_scene.kind == SCENE_FULL && !GC.size && !GC.held && V.addr == 0x0b08000000ull);
+    ASSERT(has(GMAIN, "mv 0b08000000 ") && has(GMAIN, "z 08a2710000 ") && !has(GMAIN, "last "));
     // a title that always draws at 1600x900: one file, the first one, seeded at once; an older file without the line too
     memset(g_keep_p, 0, sizeof(g_keep_p));
     start("CUSA00001\n");
