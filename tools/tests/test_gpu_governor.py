@@ -812,14 +812,23 @@ int main(int argc, char **argv)
         cv_gov_tier = CV_GOV_LITE; cv_gov_probing = 1u; cv_gov_trial_from = CV_GOV_CHEAP;
         cv_gov_route(cv_gov_route_id);
         ASSERT(cv_gov_probing == 1u && cv_gov_tier == CV_GOV_LITE);
+        /* 23.12: a change is one that holds for a block of frames (each source has its own verdict, test_gov_route.py). The first
+           frame of the other source ended the probe here before, so a title that loses A's vectors now and then never got through one */
+        #define ROUTE_HOLDS() for (uint32_t r_ = cv_gov_route_id ^ 1u, k_ = 0u; k_ <= CV_GOV_WIN; ++k_) cv_gov_route(r_)
+        cv_gov_srcs[cv_gov_route_id ^ 1u].tier = CV_GOV_LITE;
         cv_gov_route(cv_gov_route_id ^ 1u);
+        ASSERT(cv_gov_probing == 1u && cv_gov_tier == CV_GOV_LITE);
+        cv_gov_route(cv_gov_route_id ^ 1u);
+        ROUTE_HOLDS();
         /* NOCHEAP (owner decision 2026-12-01): route 0 cannot hold tier 2 (CHEAP); falls back to tier 1 (LITE) */
         ASSERT(!cv_gov_probing && cv_gov_tier == CV_GOV_LITE);
-        cv_gov_route(cv_gov_route_id ^ 1u);
+        ROUTE_HOLDS();
+        ASSERT(cv_gov_tier == CV_GOV_CHEAP);     /* the tier below the probe, with the source it was found on */
         cv_gov_tier = CV_GOV_LITE; cv_gov_trial = 2u; cv_gov_trial_from = CV_GOV_FULL;
-        cv_gov_route(cv_gov_route_id ^ 1u);
+        ROUTE_HOLDS();
         ASSERT(!cv_gov_trial && cv_gov_tier == CV_GOV_LITE);
-        cv_gov_route(cv_gov_route_id ^ 1u);
+        ROUTE_HOLDS();
+        ASSERT(cv_gov_tier == CV_GOV_LITE);      /* the trial down stays on the cheaper tier */
     }
 
     /* 14. generation costs the game its period: 42 ms on FULL, 38 on LITE, 33.4 on CHEAP and without: one window
