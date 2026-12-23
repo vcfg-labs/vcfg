@@ -503,7 +503,13 @@ static void rs_io_tick(uint64_t now)
     }
     float want = pct ? (float)pct : own;
     rs_ue_hold(g_rs_ue_val, want);
-    if (told != pct + 1u) { told = pct + 1u; lg("RSCALE: r.ScreenPercentage held at %.1f\n", (double)want); }
+    if (told != pct + 1u) {
+        told = pct + 1u;
+        lg("RSCALE: r.ScreenPercentage held at %.1f\n", (double)want);
+#ifdef GV_HAS_SCENE_CHANGED
+        gv_scene_changed();
+#endif
+    }
 }
 // plugin_load, after the hooks: the flag file, else the config key render_mode
 static void rs_boot(void)

@@ -726,6 +726,9 @@ static int rm_change(int m)   // 0 = not possible
     memset(&g_rm.watch, 0, sizeof(g_rm.watch));
     if (k >= 0) lg("RENDER MODE: the running game reads %u%% now (%s, %s)\n", g_rm_pct[m], g_us_by == 1 ? "room" : g_us_by == 2 ? "pointer" : "rate", proven ? "proven" : "on trial");
     else lg("RENDER MODE: the running game reads its own value again\n");
+#ifdef GV_HAS_SCENE_CHANGED
+    gv_scene_changed();
+#endif
     return 1;
 }
 // Once a second. The first look after a write shows what the engine has made of ours, a rounded value for one: that is ours then. Taken for

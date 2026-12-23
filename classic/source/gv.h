@@ -194,6 +194,8 @@ int gv_has_target(uint32_t w, uint32_t h);
 // smoke) are in most frames of a full size scene
 uint32_t gv_scene_target(uint32_t *w, uint32_t *h);
 uint32_t gv_scene_wh(void);      // width << 16 | height of a scene the game enlarges to its scan-out itself, 0 = there is none (any thread)
+#define GV_HAS_SCENE_CHANGED 1
+void gv_scene_changed(void);   // the running game was told another render size: targets of the old one are not used any more (any thread)
 extern int gv_half_wide;
 // How many frames have been scanned that had a main target: a second look at the same scan is no second scan
 uint32_t gv_target_scans(void);
