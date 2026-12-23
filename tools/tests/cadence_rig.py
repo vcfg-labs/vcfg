@@ -347,7 +347,7 @@ static uint32_t slot_nm[4];
 static int last_canvas = -1, cur_cold;
 static uint32_t busy_skips, copies_n;
 static int64_t copy_ns;                      /* > 0: the canvas time of a hitch or cold pair (copies of the real frame); 0: hitches are not looked at */
-static uint32_t cv_last_dt;
+static uint32_t cv_last_dt, cv_dt_seen[2];
 @HITCH_FN@
 static void bind_texture(uint32_t *t, uint64_t a)
 {
@@ -444,10 +444,14 @@ static void push_front_job(int frame, int64_t ns)
     j->frame = frame; j->game_buf = -2; j->part = 3; j->game_ns = ns;
 }
 static int cur_kind;
-static uint32_t over_n, lost_n, miss_n;      /* flips into a full queue; the game's own among them (or its work); the vout wait for the canvas was too short */
+static uint32_t over_n, lost_n, miss_n;      /* flips into a full queue; frames of the game not shown though the hook said yes; the vout wait for the canvas was too short */
+static uint32_t twice_n, orphan_n;           /* the game's work sent a second time; flips of a frame whose work was refused */
+static int refused_f = -1, sent_f = -1, real_f = -1, game_rc;
 static int push_flip(int buf, int ready)     /* a full queue refuses it */
 {
-    if (qn >= @FIFO@) { over_n++; lost_n += !is_mid(buf); return -1; }
+    if (qn >= @FIFO@) { over_n++; return -1; }
+    orphan_n += refused_f == cur_frame;
+    if (!is_mid(buf)) real_f = cur_frame;
     Flip f; f.buf = buf; f.frame = cur_frame; f.ready = ready;
     f.kind = is_mid(buf) ? ++cur_kind : 0;
     f.t_q16 = is_mid(buf) && !cur_cold ? mid_phase(cur_slot, buf) : 65536u;
@@ -460,7 +464,12 @@ static int32_t gnm_submit_and_flip_raw(int wl, uint32_t w, uint32_t c, void **d,
 {
     (void)wl; (void)w; (void)c; (void)d; (void)s; (void)cc; (void)cs; (void)h; (void)m; (void)a;
     @GUARD@
-    if (first_flip) { push_job(cur_frame % nbuf_game); first_flip = 0; lost_n += qn >= @FIFO@ && is_mid((int)index); }
+    if (first_flip) {
+        first_flip = 0; refused_f = -1;
+        if (qn >= @FIFO@) { refused_f = cur_frame; over_n++; return -1; }
+        twice_n += sent_f == cur_frame; sent_f = cur_frame;
+        push_job(cur_frame % nbuf_game);
+    }
     return push_flip((int)index, gpu_done_frame >= cur_frame);
 }
 static int32_t vout_submit_dcb(uint32_t *m, uint32_t n) { (void)m; (void)n; push_job(cur_frame % nbuf_game); return 0; }
@@ -522,6 +531,7 @@ static void hook_gnm(uint32_t index, uint64_t raw_dt_us)
     int pace_pre = (g_cfg.pace_order == 1) ? 1 : (g_cfg.pace_order == 2) ? 0 : pacefix_pre_auto();
     @GNM_TAIL@
                 }
+    game_rc = rc;
 }
 
 static void hook_vout(uint32_t u_idx, uint64_t raw_dt_us)
@@ -542,14 +552,16 @@ static void hook_vout(uint32_t u_idx, uint64_t raw_dt_us)
     prev2 = prev; prev = u_idx;
     if (n == 0 && g_canvas_mode) {   /* the end of the hook: the game's own flip */
         g_vo_last_submit_enter_t = sceKernelGetProcessTime();
-        push_job((int)u_idx);
-        vo_submit_flip_raw(handle, index, mode, arg);
+        if (sent_f != cur_frame) push_job((int)u_idx);
+        sent_f = cur_frame;
+        game_rc = vo_submit_flip_raw(handle, index, mode, arg);
         @LOCK_VO@
         return;
     }
     static int vo_last_show = -1;
     int pace_pre = (g_cfg.pace_order == 1) ? 1 : (g_cfg.pace_order == 2) ? 0 : pacefix_pre_auto();
     @VO_TAIL@
+    game_rc = vr1;
 }
 
 /* ---- the game ---- */
@@ -631,7 +643,12 @@ int main(int argc, char **argv)
         tick_block((uint32_t)k + 1u);
         uint64_t raw = last_hook ? (uint64_t)(T - last_hook) / 1000ull : 33366ull;
         last_hook = T;
-        if (vout) hook_vout((uint32_t)(k % nbuf_game), raw); else hook_gnm((uint32_t)(k % nbuf_game), raw);
+        for (int again = 0; again < 3; again++) {    /* a game that sends the frame again when it is refused */
+            game_rc = 0;
+            if (vout) hook_vout((uint32_t)(k % nbuf_game), raw); else hook_gnm((uint32_t)(k % nbuf_game), raw);
+            if (!game_rc) break;
+        }
+        lost_n += real_f != k;
         @LOCK_HOLD@
         gov_changes += k && (gov_seen[0] != cv_gov_n_mids || gov_seen[1] != cv_gov_pair_slots);   /* cv_gov_sample: its windows start again */
         gov_seen[0] = cv_gov_n_mids; gov_seen[1] = cv_gov_pair_slots;
@@ -652,8 +669,8 @@ int main(int argc, char **argv)
     for (int k = 0; k < frames; k++)
         printf("G %d %lld %lld %lld %u %u %u %llu\n", k, (long long)content[k], (long long)handed[k], (long long)done_t[k],
                plan_log[k][0], plan_log[k][1], plan_log[k][2], (unsigned long long)due_log[k]);
-    printf("E stall_us %llu qpeak %d over %u regime %d busy %u c236 %u c236_in %u gov %u reg_changes %u sub %u tight %u lost %u miss %u section_us %u copies %u\n", (unsigned long long)(stall_ns / 1000), qpeak,
-           over_n, g_hfr_60_regime, busy_skips, c236_n, c236_in, gov_changes, reg_changes, g_last_sub_mult, @TIGHT@, lost_n, miss_n, (uint32_t)(sect_max / 1000), copies_n);
+    printf("E stall_us %llu qpeak %d over %u regime %d busy %u c236 %u c236_in %u gov %u reg_changes %u sub %u tight %u lost %u miss %u section_us %u copies %u twice %u orphan %u\n", (unsigned long long)(stall_ns / 1000), qpeak,
+           over_n, g_hfr_60_regime, busy_skips, c236_n, c236_in, gov_changes, reg_changes, g_last_sub_mult, @TIGHT@, lost_n, miss_n, (uint32_t)(sect_max / 1000), copies_n, twice_n, orphan_n);
     return 0;
 }
 """
@@ -733,7 +750,7 @@ def source(root: pathlib.Path = ROOT) -> str:
         "@LOCK_DEFAULT@": "60" if lock else "30",             # what a config without the key means in that tree
         "@TIGHT@": "g_lk.tight" if lock and "tight" in m else "0u",
         "@LOCK_HOLD@": "if (!vout) lock_hold(1, g_flips);" if lock else "", "@LOCK_VO@": "lock_hold(handle, vf);" if lock else "",
-        "@GNM_NATIVE@": "if (g_canvas_mode) {\n" + block(m, "                if (n == 0) {\n", fi).replace("return rc0;", "return;") + "\n    }",
+        "@GNM_NATIVE@": "if (g_canvas_mode) {\n" + block(m, "                if (n == 0) {\n", fi).replace("return rc0;", "{ game_rc = rc0; return; }") + "\n    }",
         "@GNM_CANVAS@": gnm_canvas, "@GNM_CLASSIC_SLOTS@": classic_slots, "@GNM_TAIL@": gnm_tail,
         "@HITCH_FN@": func(cl, "static int cv_dt_step(") + "\n" + func(cl, "static int cv_hitch(") if "static int cv_hitch(" in cl else "",
         "@HITCH@": "int hitch = cv_hitch(dt_us);" if "static int cv_hitch(" in cl else between(cl, "int hitch = dt_us > 66667u", ";") + ";",

@@ -561,6 +561,7 @@ static volatile uint64_t cv_lp_sub_t;
 static volatile uint32_t cv_lp_sub_seq, cv_lp_canvas_us;
 static volatile uint32_t cv_lp_frame_us;   /* ROOM60: the GPU time of the last finished canvas frame (0: not calibrated yet) */
 static volatile uint32_t cv_lp_fence_us;   /* and how long it waited for a buffer that was still on screen: not in cv_lp_frame_us */
+static uint32_t cv_dt_seen[2];   /* cv_hitch: the last two frames, copies too; cv_last_dt is 0 behind a copy */
 static uint32_t cv_last_dt, cv_pending_dt, cv_pending_load, cv_last_handle;
 static volatile int cv_gov_hz_flush;
 static volatile uint32_t cv_gov_vb_us = 16683u, cv_gov_n_mids = 1u, cv_gov_pair_slots = 2u, cv_last_used_c236 = 0u;
@@ -963,6 +964,11 @@ static uint32_t cv_gov_cheaper(uint32_t t)
     if (t < cheap) return t + 1u;
     if (t >= CV_GOV_OFF) return t;
     return (cv_gov_is60 || g_cv_lite >= 3) ? (uint32_t)CV_GOV_OFF : cheap;
+}
+static uint32_t cv_gov_busy_next(void)   /* GOVBUSY: for our frame still on the GPU at the next flip OFF is a tier in every title */
+{
+    uint32_t next = cv_gov_cheaper(cv_gov_tier);
+    return next == cv_gov_tier ? (uint32_t)CV_GOV_OFF : next;
 }
 /* the next dearer tier (a probe up): the inverse of cv_gov_cheaper */
 static uint32_t cv_gov_dearer(uint32_t t)
@@ -2221,6 +2227,7 @@ static void canvas_invalidate(void)
 #ifdef CV_OTABLE
     cv_own_enc_stale = cv_own_zev_stale = cv_own_pyr_seq = 0u;
 #endif
+    cv_dt_seen[0] = cv_dt_seen[1] = 0u;
     __atomic_store_n(&cv_need_cold, 1, __ATOMIC_RELEASE);
 }
 
@@ -3292,17 +3299,16 @@ static int g_load_gate = 0;
    frame. It has to differ from both of the last two: frames that come long and short in turn are a pace, no hitch. We make such a turn
    ourselves: a pair of copies costs the GPU 5..10 ms less, a game that waits for the GPU comes that much earlier with its next frame,
    the one behind that is late again and was the next hitch. Half of all pairs were copies until the scene changed (console 2026-12-23,
-   x4: frames of 24 and 43 ms, 45 copies of 90; x2 in many runs before) */
+   x4: frames of 24 and 43 ms, 45 copies of 90; x2 in many runs before). Such a turn stays under 50 ms: a longer frame is a stall each time */
 static int cv_dt_step(uint32_t dt_us, uint32_t from_us)
 {
     return (uint64_t)dt_us * 100u < (uint64_t)from_us * 67u || (uint64_t)dt_us * 100u > (uint64_t)from_us * 150u;
 }
 static int cv_hitch(uint32_t dt_us)
 {
-    static uint32_t seen[2];   /* the last two frames, copies too; cv_last_dt is 0 behind a copy */
-    uint32_t before = seen[0];
-    seen[0] = seen[1]; seen[1] = dt_us;
-    return dt_us > 66667u || (cv_last_dt && cv_dt_step(dt_us, cv_last_dt) && (!before || cv_dt_step(dt_us, before)));
+    uint32_t before = cv_dt_seen[0];
+    cv_dt_seen[0] = cv_dt_seen[1]; cv_dt_seen[1] = dt_us;
+    return dt_us > 66667u || (cv_last_dt && cv_dt_step(dt_us, cv_last_dt) && (dt_us > 50000u || !before || cv_dt_step(dt_us, before)));
 }
 static uint32_t canvas_build_locked(uint32_t **out, uint64_t B, const uint64_t *mid_addrs, uint32_t n_mids_out,
                                     uint32_t pitch, uint32_t tile, uint32_t slot, uint32_t seq, uint32_t dt_us,
@@ -3346,8 +3352,7 @@ static uint32_t canvas_build_locked(uint32_t **out, uint64_t B, const uint64_t *
            real frame (console 2026-11-27 CUSA10249: CHEAP, real_copies 89-90 of 90, gpu_busy_skips 45 of 90, 36 flips/s
            of which a third copies, no generated frame for the rest of the session). The late-frame rule never saw it:
            copy frames are not sampled. The probe up from OFF (15 s on time, doubling while it fails) tries again */
-        uint32_t busy_next = cv_gov_cheaper(cv_gov_tier);
-        if (busy_next == cv_gov_tier && cv_gov_tier < CV_GOV_OFF) busy_next = CV_GOV_OFF;
+        uint32_t busy_next = cv_gov_busy_next();
         /* GOVBUSY5/7: after a busy step the next one needs CV_GOV_BUSY_WINS completed windows of CV_WINDOW built frames
            on the new tier (after the guard) with skips >= a third of built frames, except on a probe up from OFF (its
            own frames failed at once) and the 60 fps / pc-lite step to OFF (as before). Do not grow cv_gov_busy while
@@ -3361,8 +3366,11 @@ static uint32_t canvas_build_locked(uint32_t **out, uint64_t B, const uint64_t *
         }
         if (cv_gov_busy >= 8u && busy_next != cv_gov_tier && busy_ok && busy_counts) {
             uint32_t prev = cv_gov_tier;
-            if (cv_gov_src_n) cv_gov_src_swap();   /* too dear on the source of these frames: its verdict steps, not the other one's */
-            (void)cv_gov_down(cv_gov_tier > busy_next ? cv_gov_tier : busy_next, sceKernelGetProcessTime());
+            if (cv_gov_src_n) {   /* too dear on the source of these frames: its verdict steps, not the other one's, and one tier from its own */
+                cv_gov_src_swap();
+                busy_next = cv_gov_tier > prev ? cv_gov_tier : cv_gov_busy_next();
+            }
+            (void)cv_gov_down(busy_next, sceKernelGetProcessTime());
             if (cv_gov_tier != CV_GOV_OFF) { cv_gov_busy_guard = CV_GOV_BUSY_GUARD; cv_gov_busy_stepped = 1u; }
             cv_gov_c236_track(prev);
             if (cv_gov_tier == CV_GOV_OFF) {

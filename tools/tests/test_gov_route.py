@@ -120,6 +120,18 @@ MAIN = r"""
     printf("busy on the own flow, vectors back: tier %u, route %u\n", cv_gov_tier, cv_gov_route_id);
     ASSERT(cv_gov_route_id == 1u && cv_gov_tier == CV_GOV_FULL);
 
+    /* the vectors on LITE, the own flow never judged: its first frames are too dear on LITE too. One step from its own tier, not off at once */
+    canvas_forget_pool(); arm_std_mv();
+    for (int i = 0; i < 4; i++) run_one(33367u, 5300u, 8000u, 0.f);
+    (void)cv_gov_down(CV_GOV_LITE, sim_now); log_clear();
+    V.ok = 0;
+    for (int i = 0; i < 4; i++) run_one(33367u, 5300u, 8000u, 0.f);
+    ASSERT(cv_gov_route_id == 0u && cv_gov_tier == CV_GOV_LITE);
+    for (int i = 0; i < 6 && !seen("gpu_busy_skips"); i++) gb_frame(1, 33367u);
+    printf("busy on LITE of the vectors: tier %u\n", cv_gov_tier);
+    ASSERT(seen("4 gpu_busy_skips: tier 1 -> 1") && cv_gov_tier == CV_GOV_LITE);
+    gb_done(); V.ok = 1;
+
     /* FG off for the session: found on the own flow. Then the game has motion vectors, not confirmed yet: the probe comes up, they are
        confirmed in its frames, and their own passes run */
     canvas_forget_pool(); arm_std_mv(); V.ok = 0; gs_mv_m = 0.f; cv_gov_reset();
