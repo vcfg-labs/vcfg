@@ -535,7 +535,7 @@ static int ua_held(int lim)
     if (player_lock() < FPS_LOCK_MAX && player_lock() * 10 <= UA_FREE - 300 + lim) return 2;
     if (g_lock_late) return 1;   // lock60_sync
     const int pairs = __atomic_load_n(&g_st_fg_on, __ATOMIC_RELAXED) || __atomic_load_n(&g_lk.tight, __ATOMIC_RELAXED);
-    const uint32_t n = !pairs ? (own > 0 ? (uint32_t)own + 1u : 1u) : slotplan_on() ? slotplan_n_min() : em;
+    const uint32_t n = !pairs ? (own > 0 ? (uint32_t)own + 1u : 1u) : slotplan_on() ? slotplan_n_min() : cv_fill60 ? 1u : em;   // FREE60: every refresh is the game's if it wants it
     return hz >= 36u * n ? 0 : pairs ? 1 : 3;
 }
 // io thread: while something is open, frames are counted for it (gvlook.h): the search for vectors ends when it has them, often in a

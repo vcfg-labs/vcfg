@@ -620,6 +620,14 @@ static int cv_c236_moving(uint32_t slot)
     return mv;
 }
 
+/* FREE60: the dominant motion as a number that grows with it (.02 = the picture moves, as the net's luminance distance) */
+static float cv_c236_moved(uint32_t slot)
+{
+    const volatile int32_t *st = (const volatile int32_t *)(g_gpu + SLOT0 + slot * SLOT_SZ + STATS_OFF);
+    int32_t x = st[1] < 0 ? -st[1] : st[1], y = st[2] < 0 ? -st[2] : st[2];
+    return st[0] == -1 ? 0.f : (float)(x > y ? x : y) * .01f;
+}
+
 /* the 2.36 passes of build_dcb_flow8 into the canvas DCB (stamps ts[k + 1] after pass k, ts[CV_COUNT + 1] after the
    wait, as the canvas order loop). fresh: a tier entry, the field history is cleared first. NULL: WaitFlipDone refused
    (status in *wait_status). x2 only (n_mids_out clamped to 1u): x3/x4 use L3 neural canvas so warp8 stays +-16 px safe. */
@@ -871,7 +879,7 @@ static uint32_t *cv_c236_emit_multi(uint32_t *p, uint64_t ts, uint64_t B, uint64
     C236_STAMP(9u);
     if (trp) { C236_SET_ABS(wk + CV_C236_TR8_AT, TR8_RSRC1, TR8_RSRC2); C236_DISPATCH(120u, 68u); PASS_BARRIER(); }   /* W16 */
     C236_STAMP(10u);
-    for (uint32_t m = 0u; m < n_mids_out; ++m) {   /* all mids off screen before gpu timestamp span starts */
+    for (uint32_t m = 0u; m < n_mids_out && !cv_keep_only; ++m) {   /* all mids off screen before gpu timestamp span starts */
         int32_t status = insert_wait_flip_done(p, 7, handle, mid_indices[m]);
         if (status != 0) { *wait_status = status; return NULL; }
         p += 7;
@@ -879,6 +887,7 @@ static uint32_t *cv_c236_emit_multi(uint32_t *p, uint64_t ts, uint64_t B, uint64
     p = canvas_stamp(p, ts + (CV_COUNT + 1u) * 8u, 1, 0);
     if (flags & 1u) { *p++ = PKT3(0x58, 6, 0); *p++ = 0x80C40000; *p++ = 1; *p++ = 0; *p++ = 0; *p++ = 0; *p++ = 0x0A; }
     SET_PASS(g_sh8_off[4], PHASE8_RSRC1, PHASE8_RSRC2); C236_DISPATCH(1, 1);       PASS_BARRIER(); C236_STAMP(11u);
+    if (!cv_keep_only) {   /* FREE60: nothing writes the generated frame */
     if (zc8on) C236_SET_ABS(wk + CV_C236_W8Z_AT, WARP8Z_RSRC1, WARP8Z_RSRC2);   /* ZCAM: warp8t + the bits zc8 reads */
     else if (trp) C236_SET_ABS(wk + CV_C236_W8T_AT, WARP8T_RSRC1, WARP8T_RSRC2);   /* warp8t: the arbiter's merge */
     else SET_PASS(g_sh8_off[5], WARP8_RSRC1, WARP8_RSRC2);
@@ -890,7 +899,8 @@ static uint32_t *cv_c236_emit_multi(uint32_t *p, uint64_t ts, uint64_t B, uint64
         p = canvas_stamp(p, ts + (CV_C236_ZST + 5u) * 8u, 1, 0);
     }
     if (rcas) { SET_PASS(g_sh8_off[14], RCAS8_RSRC1, RCAS8_RSRC2); C236_DISPATCH(D.wx, D.wy); PASS_BARRIER(); }
-    if (zc8on) cv_c236_zcp = 3u;
+    } else { C236_STAMP(12u); }
+    if (zc8on && !cv_keep_only) cv_c236_zcp = 3u;
     C236_STAMP(13u);
 #undef C236_SET_ABS
 #undef C236_STAMP
