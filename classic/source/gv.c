@@ -520,6 +520,27 @@ typedef struct { uint64_t base; pm4_desc_t d, cap; uint32_t w, h, ord, draws, zd
                  uint32_t wdraws, late, fdraws, fscan, wscan, taa; } mv_cand_t;   // real CB writes seen (0 = writer unknown, T#-only);
                                                                 // sampled late; most draws of a scan frame that saw it
 static mv_cand_t g_mvc[MV_NC]; static int g_mvc_n = 0;       // IO thread
+// the size the game draws its scene at (scene.h), next to the scan-out size g_dw x g_dh. IO thread: scene_note (a
+// complete game scan). SCENE_NONE = not known yet: everything works as at the scan-out size
+#include "scene.h"
+static scene_t g_scene, g_scene_next;
+static volatile uint32_t g_scene_wh = 0;   // width << 16 | height of a scaled scene, 0 = the scan-out size (any thread)
+static int scene_scaled(void) { return __atomic_load_n(&g_scene_wh, __ATOMIC_ACQUIRE) != 0u; }
+// the size the game's depth and velocity targets are measured against
+static void scene_size(uint32_t *w, uint32_t *h)
+{
+    uint32_t s = __atomic_load_n(&g_scene_wh, __ATOMIC_ACQUIRE);
+    *w = s ? s >> 16 : g_dw; *h = s ? s & 0xFFFFu : g_dh;
+}
+// a depth size the canvas scales: about 16:9, 1280x720 .. 3840x2160. A smaller one only when it is the scene of the
+// game: next to a full-size scene it is a helper target of a half-resolution pass
+static int z_size_usable(uint32_t w, uint32_t h)
+{
+    uint64_t a = (uint64_t)w * 9u, b = (uint64_t)h * 16u;
+    uint32_t s = __atomic_load_n(&g_scene_wh, __ATOMIC_ACQUIRE);
+    if (w > 3840u || h > 2160u || (a >= b ? a - b : b - a) * 10u > b) return 0;
+    return (w >= 1280u && h >= 720u) || (s && scene_near(w, s >> 16) && scene_near(h, s & 0xFFFFu));
+}
 // TAA resolve pass detector (taa_scan, before mv_score): see there
 #define GV_TAA_SKIP_SCANS 24u
 // taa2: boost ON by default (no gv_taa file, or a file without 'off'); 'off' token = shadow only; 'skip' opt-in
@@ -2064,7 +2085,7 @@ static void frame_begin(void)
     // ended (g_mv_done) or in the cam-only scans
     R.pf.taa_on = R.mode == PM4_FULL && g_probe && (g_mvfg || g_gvwide) && !g_cam_only_scan && !g_scan_only &&
                   !__atomic_load_n(&g_mv_done, __ATOMIC_RELAXED) && !__atomic_load_n(&g_search_locked, __ATOMIC_RELAXED);
-    R.pf.taa_sw = g_dw; R.pf.taa_sh = g_dh;
+    scene_size(&R.pf.taa_sw, &R.pf.taa_sh);
     if (g_camcb) gvcam_frame_begin();
     pm4_frame_begin(&R.pf);
     R.m0_calls = g_mc_calls; R.m0_q = g_mq; R.m0_gap = g_mq_gap; R.m0_us = g_mq_us;
@@ -3122,21 +3143,26 @@ static void taa_scan(pm4_frame_t *f)
 
 static int mv_score(const mv_cand_t *c)
 {
+    uint32_t sw, sh;
+    scene_size(&sw, &sh);
     int s = c->d.num == 7 ? 30 : c->d.num == 1 ? 20 : c->d.num == 0 ? 15 : 0;
     if (c->flags & PM4RT_SAMPLED) s += 20;
     if (c->zdraws) s += 20;
     if (c->draws >= 64u) s += 20;
-    if (c->w >= g_dw && c->h >= g_dh) s += 10;
+    if (c->w >= sw && c->h >= sh) s += 10;
     if (c->flags & PM4RT_ALIASED) s -= 30;
-    for (int i = 0; i < g_mv_npin; i++) if (g_mv_pin[i] == c->base && !g_mv_pin_hint) s += 1000 - 100 * i;
+    if (!scene_scaled())   // a pin is the address at the scan-out size; at another size other memory holds the target
+        for (int i = 0; i < g_mv_npin; i++) if (g_mv_pin[i] == c->base && !g_mv_pin_hint) s += 1000 - 100 * i;
     if (g_taa_boost && c->taa == 2u) s += 900;   // taa2: the geometry velocity the TAA velocity is made from
     else if (g_taa_boost && c->taa) s += g_taa_src ? 800 : 900;   // read by the TAA resolve pass (below an exact pin)
     return s;
 }
 
-// mv mode: remember every 2-channel 16-bit target of at least half the display size seen by this scan
+// mv mode: remember every 2-channel 16-bit target of at least half the scene size seen by this scan
 static void mv_collect(const pm4_frame_t *f)
 {
+    uint32_t sw, sh;
+    scene_size(&sw, &sh);
     int full_scan = !f->abort && f->draws >= GVW_GAME_DRAWS
 #ifdef GVO_SNAP
                     && g_scan_rs.result <= 1
@@ -3177,7 +3203,7 @@ static void mv_collect(const pm4_frame_t *f)
         if (r->d.fmt != 5u &&
             !((r->d.fmt == 11u && r->d.num == 7u) && g_taa_vel && r->base == g_taa_vel) &&
             !(r->d.fmt == 12u && (r->d.num == 7u || r->d.num == 1u || r->d.num == 0u) && g_taa_vel && r->base == g_taa_vel)) continue;
-        if (r->w < g_dw / 2u || r->h < g_dh / 2u) continue;
+        if (r->w < sw / 2u || r->h < sh / 2u) continue;
         int j = -1;
         for (int k = 0; k < g_mvc_n; k++) if (g_mvc[k].base == r->base) { j = k; break; }
         int fresh = j < 0;
@@ -3414,6 +3440,8 @@ static int mvw_all_banned_retry_tick(void)
 // 1 = a wide target is cached (V.wide), 0 = none (FG without game vectors)
 static int mvfg_pick_wide(uint64_t now)
 {
+    uint32_t sw, sh;   // the gate's bounds follow the scene; the decodes give display px
+    scene_size(&sw, &sh);
     if (!g_mvw_gaveup) g_mvw_retry_pend = 0;
     (void)mvw_all_banned_retry_tick();
     uint64_t nreq = __atomic_exchange_n(&g_mvw_next_req, 0ull, __ATOMIC_ACQ_REL);
@@ -3432,10 +3460,10 @@ static int mvfg_pick_wide(uint64_t now)
         uint32_t banned = 0, paused = 0, small = 0, dead = 0;
         for (int k = 0; k < g_mvc_n; k++) {
             const mv_cand_t *c = &g_mvc[k];
-            int r = g_gvwide_ext ? gvw_eligible_ext(c->d.depth, c->d.fmt, c->d.num, c->w, c->h, c->flags, c->score, g_dw, g_dh, (int)c->taa)
-                                 : gvw_eligible(c->d.depth, c->d.fmt, c->d.num, c->w, c->h, c->flags, c->score, g_dw, g_dh);
+            int r = g_gvwide_ext ? gvw_eligible_ext(c->d.depth, c->d.fmt, c->d.num, c->w, c->h, c->flags, c->score, sw, sh, (int)c->taa)
+                                 : gvw_eligible(c->d.depth, c->d.fmt, c->d.num, c->w, c->h, c->flags, c->score, sw, sh);
             // writer unknown (T#-only): display size, sampled late (gvw_unknown_ok); the canvas check judges it
-            if (r == GVW_OK && !c->wdraws && !(g_taa_boost && c->taa)) r = gvw_unknown_ok(c->d.fmt, c->d.num, c->w, c->h, c->flags, (int)c->late, g_dw, g_dh);
+            if (r == GVW_OK && !c->wdraws && !(g_taa_boost && c->taa)) r = gvw_unknown_ok(c->d.fmt, c->d.num, c->w, c->h, c->flags, (int)c->late, sw, sh);
             if (r != GVW_OK) continue;
             if (c->fdraws < GVW_GAME_DRAWS) { small++; continue; }   // seen only in small frames (menu / loading)
             if (mvw_dead(c->base)) { dead++; continue; }             // all its decodes failed (or pre-banned in gvcache)
@@ -3482,7 +3510,7 @@ static int mvfg_pick_wide(uint64_t now)
         if (b < 0) {
             g_mvfg_only_banned = banned > 0;
             lg("GVW no gv_wide target either (16_16 UNORM / SNORM / FLOAT, %u..%ux%u..%u, score >= %d; %u banned, %u seen "
-               "only in frames of < %u draws)\n", g_dw / 2u, 2u * g_dw, g_dh / 2u, 2u * g_dh, GVW_MIN_SCORE, banned, small,
+               "only in frames of < %u draws)\n", sw / 2u, 2u * sw, sh / 2u, 2u * sh, GVW_MIN_SCORE, banned, small,
                GVW_GAME_DRAWS);
             return 0;
         }
@@ -3516,9 +3544,9 @@ static int mvfg_pick_wide(uint64_t now)
             for (int k = 0; k < g_mvc_n && !other; k++) {
                 const mv_cand_t *o = &g_mvc[k];
                 if (o->base == c->base || mvw_dead(o->base)) continue;
-                int r = g_gvwide_ext ? gvw_eligible_ext(o->d.depth, o->d.fmt, o->d.num, o->w, o->h, o->flags, o->score, g_dw, g_dh, (int)o->taa)
-                                     : gvw_eligible(o->d.depth, o->d.fmt, o->d.num, o->w, o->h, o->flags, o->score, g_dw, g_dh);
-                if (r == GVW_OK && !o->wdraws && !(g_taa_boost && o->taa)) r = gvw_unknown_ok(o->d.fmt, o->d.num, o->w, o->h, o->flags, (int)o->late, g_dw, g_dh);
+                int r = g_gvwide_ext ? gvw_eligible_ext(o->d.depth, o->d.fmt, o->d.num, o->w, o->h, o->flags, o->score, sw, sh, (int)o->taa)
+                                     : gvw_eligible(o->d.depth, o->d.fmt, o->d.num, o->w, o->h, o->flags, o->score, sw, sh);
+                if (r == GVW_OK && !o->wdraws && !(g_taa_boost && o->taa)) r = gvw_unknown_ok(o->d.fmt, o->d.num, o->w, o->h, o->flags, (int)o->late, sw, sh);
                 int unk_ok = o->wdraws || o->base == g_mvw_unk_addr || g_mvw_unk_n < GVW_UNK_MAX || (g_taa_boost && o->taa);
                 other = r == GVW_OK && o->fdraws >= GVW_GAME_DRAWS && unk_ok;
             }
@@ -3585,12 +3613,14 @@ static int mvfg_pick_wide(uint64_t now)
 // 1 = another candidate could take the trial now (eligible, seen in game frames, not dead, not banned for real)
 static int mvw_other(uint64_t base, uint64_t now)
 {
+    uint32_t sw, sh;
+    scene_size(&sw, &sh);
     for (int k = 0; k < g_mvc_n; k++) {
         const mv_cand_t *o = &g_mvc[k];
         if (o->base == base || mvw_dead(o->base) || mvw_banned(o->base, now) == 1) continue;
-        int r = g_gvwide_ext ? gvw_eligible_ext(o->d.depth, o->d.fmt, o->d.num, o->w, o->h, o->flags, o->score, g_dw, g_dh, (int)o->taa)
-                             : gvw_eligible(o->d.depth, o->d.fmt, o->d.num, o->w, o->h, o->flags, o->score, g_dw, g_dh);
-        if (r == GVW_OK && !o->wdraws && !(g_taa_boost && o->taa)) r = gvw_unknown_ok(o->d.fmt, o->d.num, o->w, o->h, o->flags, (int)o->late, g_dw, g_dh);
+        int r = g_gvwide_ext ? gvw_eligible_ext(o->d.depth, o->d.fmt, o->d.num, o->w, o->h, o->flags, o->score, sw, sh, (int)o->taa)
+                             : gvw_eligible(o->d.depth, o->d.fmt, o->d.num, o->w, o->h, o->flags, o->score, sw, sh);
+        if (r == GVW_OK && !o->wdraws && !(g_taa_boost && o->taa)) r = gvw_unknown_ok(o->d.fmt, o->d.num, o->w, o->h, o->flags, (int)o->late, sw, sh);
         int unk_ok = o->wdraws || o->base == g_mvw_unk_addr ||
                      ((g_mvw_unk_n < GVW_UNK_MAX || (g_taa_boost && o->taa)) && now >= g_mvw_unk_next);
         if (r == GVW_OK && o->fdraws >= GVW_GAME_DRAWS && unk_ok) return 1;
@@ -3707,10 +3737,7 @@ static void mvw_scan_log(const pm4_frame_t *f)
         if (f->rt[i].d.depth && (bz < 0 || f->rt[i].zdraws > f->rt[bz].zdraws)) bz = (int)i;
     if (bz >= 0) {
         const pm4_rt_t *z = &f->rt[bz];
-        uint64_t za = (uint64_t)z->w * 9u, zb = (uint64_t)z->h * 16u;
-        int ok = z->w >= 1280u && z->w <= 3840u && z->h >= 720u && z->h <= 2160u &&
-                 (za >= zb ? za - zb : zb - za) * 10u <= zb &&
-                 (z->d.fmt >= 1u && z->d.fmt <= 3u) && !(z->flags & PM4RT_MSAA);
+        int ok = z_size_usable(z->w, z->h) && (z->d.fmt >= 1u && z->d.fmt <= 3u) && !(z->flags & PM4RT_MSAA);
         lg("GVW scan %u: %u vector-like targets; depth %010llx %s %ux%u zdraws %u: %s\n", P.scans, n,
            (unsigned long long)z->base, pm4_fmt_name(1, z->d.fmt), z->w, z->h, z->zdraws,
            ok ? "the canvas can read it (mv mode possible)" : "NOT ~16:9 960..3840 Z32F/Z24/Z16: no mv mode with this depth");
@@ -3940,7 +3967,8 @@ static void mvfg_pick(void)
     // gv_wide without a measured decode for this title: every candidate (also a standard >= 90 one) goes through the
     // decode hypotheses and the zero-vector test of the wide gate; the standard gate would assume display px and keep
     // a target in other units forever as 'no evidence' (mv_13323 5.2 / 5.4 B)
-    if (g_gvwide_fg && !mv_profile_known()) {
+    // a measured decode belongs to the scan-out size: at a scaled scene too the canvas check finds the units
+    if (g_gvwide_fg && (!mv_profile_known() || scene_scaled())) {
         if (!g_mvw_route_said) {
             g_mvw_route_said = 1;
             lg("GVM title %s has no measured velocity decode: candidates go through the gv_wide decode hypotheses\n", g_title);
@@ -4089,6 +4117,58 @@ static void scan_small_note(uint32_t draws, int miss)
 }
 static int z_drs_usable_wh(uint32_t w, uint32_t h, uint32_t fmt);
 static void gvz_check_identity(const pm4_frame_t *f, int complete_game_scan);
+// a pinned title starts to search during the session: the wide gate (0 = its code slot was not staged) and the
+// resumable search walk. The caller rates the candidates again
+static int pin_to_search(void)
+{
+    int wcode = __atomic_load_n(&g_gvwide_code_ok, __ATOMIC_ACQUIRE) != 0;
+    if (wcode) {
+        memset(&g_gvwc, 0, sizeof(g_gvwc));
+        mvw_profile_load();
+        g_gvwide = 1;
+        g_gvwide_fg = 1;
+    }
+    while (__atomic_exchange_n(&g_lock, 1u, __ATOMIC_ACQUIRE)) {}
+    g_mvsearch = 1;
+    if (g_scan_state == 1) { pm4_resume_abort(&R.rs); g_scan_state = 0; }
+    pm4_resume_policy(&R.rs, PM4_RS_PIECES_MAX, GVS_SEARCH_GAP);
+    __atomic_store_n(&g_lock, 0u, __ATOMIC_RELEASE);
+    return wcode;
+}
+// scene.h: the scene size of this scan, before the velocity and depth targets are chosen. Only a complete game scan says
+// it. A pinned title has its pin and the standard gate (exactly the scan-out size) for that size alone: at another
+// scene size it searches like every other title, and the pin counts again when the scene is back at the scan-out size
+static void scene_note(const pm4_frame_t *f)
+{
+    scene_t now;
+    if (f->abort || g_scan_rs.result > 1 || f->draws < GVW_GAME_DRAWS) return;
+    scene_read(f, g_dw, g_dh, &now);
+    int first = g_scene.kind == SCENE_NONE, changed = scene_step(&g_scene, &g_scene_next, &now);
+    const scene_t *s = &g_scene;
+    __atomic_store_n(&g_scene_wh, s->kind == SCENE_SCALED ? s->w << 16 | s->h : 0u, __ATOMIC_RELEASE);
+    if (!changed) return;
+    if (!first || s->kind != SCENE_FULL)
+        lg("GV SCENE %ux%u in %ux%u, scan-out %ux%u: %s (scan %u, draws: depth %u, colour %u)\n", s->w, s->h, s->pitch,
+           s->alloc_h, g_dw, g_dh, s->kind == SCENE_FULL ? "the scan-out size" :
+           s->kind == SCENE_PART ? "part of full-size targets (DRS)" :
+           s->kind == SCENE_SCALED ? "scaled, targets are searched at this size" :
+           s->kind == SCENE_HALFW ? "half width (checkerboard), not supported: treated as the scan-out size" :
+           "outside 1/2 .. 2 x the scan-out, not supported: treated as the scan-out size", P.scans, s->zn, s->cn);
+    if (!first) {   // the targets of the old size are gone: their candidates, failures and bans mean nothing now
+        g_mvc_n = 0;
+        memset(g_mvban, 0, sizeof(g_mvban));
+        memset(g_mvw, 0, sizeof(g_mvw));
+        g_mvw_ndead = 0; g_mvw_dead_gvc = 0; g_mvw_gaveup = 0; g_mvw_retry_pend = 0; g_mvw_retry_done = 0;
+        g_mvw_unk_n = 0; g_mvw_unk_addr = 0; g_mvw_unk_next = 0;
+#if GV_FIT
+        memset(g_gvf_ord, 0, sizeof(g_gvf_ord));
+        g_gvf_addr = 0;
+#endif
+    }
+    if (s->kind == SCENE_SCALED && g_mvfg && !g_gvwide_fg && !g_gvwc.diag && !g_mv_done)
+        lg("GVM the scene is not at the scan-out size: the mv= pin does not apply, %s\n", pin_to_search()
+           ? "gv_wide searches the velocity target" : "but the gmv_splat_w code slot is not staged: no velocity target");
+}
 static void probe_scan(void)
 {
     late_report();
@@ -4175,6 +4255,7 @@ static void probe_scan(void)
            "partial result, stuck-cursor piece budget %u ms\n", P.scans, wms, nms);
         gvw_note("SCAN walk stuck at %u ms per piece (call-anchored): partial result, stuck-cursor %u ms\n", wms, nms);
     }
+    scene_note(f);
     taa_scan(f);
     GE.taa_vel = g_taa_vel; GE.taa_hist = g_taa_hist; GE.taa_depth = g_taa_depth;   // EVPACK-b: this scan's pick for gvp_scan
     if (!g_mv_done && (g_mv || g_mvfg || g_gvwide)) mv_collect(f);
@@ -4219,7 +4300,7 @@ static void probe_scan(void)
     }
     if (!g_mv_done && g_mvfg) {
         mvfg_pick();
-        if (g_mv_npin > 0 && !g_mv_pin_hint) {
+        if (g_mv_npin > 0 && !g_mv_pin_hint && !scene_scaled()) {
             int pin_seen = 0;
             for (int p = 0; p < g_mv_npin && !pin_seen; p++)
                 for (int k = 0; k < g_mvc_n; k++)
@@ -4230,24 +4311,14 @@ static void probe_scan(void)
                 if (!f->abort && g_scan_rs.result <= 1 && f->draws >= GVW_GAME_DRAWS && !pin_seen && !g_gvwide_fg &&
                     g_pin_absent_scans >= GVS_PIN_ABSENT_MAX) {
                     uint64_t p0 = g_mv_pin[0];
-                    int wcode = __atomic_load_n(&g_gvwide_code_ok, __ATOMIC_ACQUIRE) != 0;
                     g_mv_npin = 0; g_mv_pin_hint = 0; g_pin_absent_scans = 0;
-                    if (wcode) {
+                    if (pin_to_search()) {
                         lg("GVM mv= pin %010llx absent in complete game scan %u (%u draws, %d 16_16 cands): falling back to gv_wide\n",
                            (unsigned long long)p0, P.scans, f->draws, g_mvc_n);
-                        memset(&g_gvwc, 0, sizeof(g_gvwc));
-                        mvw_profile_load();
-                        g_gvwide = 1;
-                        g_gvwide_fg = 1;
                     } else {
                         lg("GVM mv= pin %010llx absent in complete game scan %u (%u draws, %d 16_16 cands): gmv_splat_w code slot not staged, falling back to standard search without gv_wide\n",
                            (unsigned long long)p0, P.scans, f->draws, g_mvc_n);
                     }
-                    while (__atomic_exchange_n(&g_lock, 1u, __ATOMIC_ACQUIRE)) {}
-                    g_mvsearch = 1;
-                    if (g_scan_state == 1) { pm4_resume_abort(&R.rs); g_scan_state = 0; }
-                    pm4_resume_policy(&R.rs, PM4_RS_PIECES_MAX, GVS_SEARCH_GAP);
-                    __atomic_store_n(&g_lock, 0u, __ATOMIC_RELEASE);
                     for (int k = 0; k < g_mvc_n; k++) g_mvc[k].score = mv_score(&g_mvc[k]);
                     if (g_gvwide) mvw_scan_log(f);
     if (g_gv_neo > 0) gv_prodiag_scan_log(f);
@@ -4534,9 +4605,7 @@ static int z_have(void)
 {
     if (!__atomic_load_n(&Z.ok, __ATOMIC_RELAXED)) return 0;
     if (!g_zfg) return 1;
-    uint64_t a = (uint64_t)Z.w * 9u, b = (uint64_t)Z.h * 16u;
-    return Z.w >= 1280u && Z.w <= 3840u && Z.h >= 720u && Z.h <= 2160u &&
-           (a >= b ? a - b : b - a) * 10u <= b && (Z.d.fmt >= 1u && Z.d.fmt <= 3u);
+    return z_size_usable(Z.w, Z.h) && (Z.d.fmt >= 1u && Z.d.fmt <= 3u);
 }
 static uint64_t probe_pause_us(int want)
 {
@@ -5425,16 +5494,16 @@ static int z_rev_of(const pm4_rt_t *z)
 // of another size is no depth for the frame generator: beta14 CUSA13323 took the 960x540 depth a half-resolution pass
 // reads next to the velocity target ('depth choice: this depth first'), the scanner counted both targets as found and
 // slept for ZFG_REFRESH_US, and the checks of the velocity target stood idle for 121 s (MV_GATE z_size).
-static int z_usable_1080(const pm4_rt_t *z)
+// first choice: 1920x1080, or the size of a scaled scene
+static int z_usable_first(const pm4_rt_t *z)
 {
-    return !(z->flags & PM4RT_MSAA) && z->w == 1920u && z->h == 1080u && (z->d.fmt >= 1u && z->d.fmt <= 3u);
+    uint32_t sw = 1920u, sh = 1080u;
+    if (scene_scaled()) scene_size(&sw, &sh);
+    return !(z->flags & PM4RT_MSAA) && z->w == sw && z->h == sh && (z->d.fmt >= 1u && z->d.fmt <= 3u);
 }
 static int z_drs_usable_wh(uint32_t w, uint32_t h, uint32_t fmt)
 {
-    if (fmt < 1u || fmt > 3u) return 0;
-    if (w < 1280u || w > 3840u || h < 720u || h > 2160u) return 0;
-    uint64_t a = (uint64_t)w * 9u, b = (uint64_t)h * 16u;
-    return (a >= b ? a - b : b - a) * 10u <= b;
+    return fmt >= 1u && fmt <= 3u && z_size_usable(w, h);
 }
 static int z_usable(const pm4_rt_t *z)
 {
@@ -5512,7 +5581,7 @@ static void gvz_check_identity(const pm4_frame_t *f, int complete_game_scan)
         lg("GVZ depth target %010llx lost identity (%s): rescan (lost %u)\n", (unsigned long long)Z.addr, why, lost);
     }
 }
-// usable_only: 1 = 1920x1080 first, 2 = any ~16:9 960..3840x540..2160 Z32F/Z24/Z16 target the canvas can scale
+// usable_only: 1 = 1920x1080 or the scaled scene first, 2 = any ~16:9 960..3840x540..2160 Z32F/Z24/Z16 target the canvas can scale
 static int z_pick_pass(const pm4_frame_t *f, int use_rej, int usable_only)
 {
     int bz = -1, bd = -1, bt = -1, bg = -1;
@@ -5520,7 +5589,7 @@ static int z_pick_pass(const pm4_frame_t *f, int use_rej, int usable_only)
     for (uint32_t i = 0; i < f->nrt; i++) {
         const pm4_rt_t *z = &f->rt[i];
         if (!z->d.depth) continue;
-        if (usable_only == 1 && !(z_usable_1080(z) && z_evidence(z))) continue;
+        if (usable_only == 1 && !(z_usable_first(z) && z_evidence(z))) continue;
         if (usable_only == 2 && !(z_usable(z) && z_evidence(z))) continue;
         if (use_rej && z_rej_match(z->base, z->d.fmt, z->w, z->h, z_rev_of(z))) continue;
         if (z->score >= 50 && (bz < 0 || z->score > f->rt[bz].score)) bz = (int)i;
@@ -5538,7 +5607,7 @@ static int z_pick_pass(const pm4_frame_t *f, int use_rej, int usable_only)
 }
 static int z_pick(const pm4_frame_t *f)
 {
-    // zuse: prefer 1920x1080 geometry depth first when present (e.g. CUSA13323 full depth over 960x540 half depth),
+    // zuse: prefer 1920x1080 (or the scaled scene's) geometry depth first when present (e.g. CUSA13323 full depth over 960x540 half depth),
     // then any ~16:9 960..3840x540..2160 Z32F/Z24/Z16 geometry depth (900p / 720p / DRS / Pro >1080p)!
     if (g_zfg) {
         int u1 = z_pick_pass(f, 1, 1);
@@ -6103,7 +6172,11 @@ int gv_zfg_target(uint32_t t[8], uint64_t *addr, uint32_t *bytes, int *zrev, uin
     if (__atomic_load_n(&Z.gen, __ATOMIC_ACQUIRE) != g0 ||
         __atomic_load_n(&Z.drs_seq, __ATOMIC_ACQUIRE) != d0) return 0;
     uint64_t za = (uint64_t)w * 9u, zb = (uint64_t)h * 16u;
-    if (w < 1280u || w > 3840u || h < 720u || h > 2160u || (za >= zb ? za - zb : zb - za) * 10u > zb ||
+    int small = w < 1280u || h < 720u;
+#ifdef SCENE_TOL
+    if (small) small = !z_size_usable(w, h);   // a smaller one only as the scene itself (scene.h)
+#endif
+    if (small || w > 3840u || h > 2160u || (za >= zb ? za - zb : zb - za) * 10u > zb ||
         (d.fmt < 1u || d.fmt > 3u)) return 0;    // ~16:9 1280..3840x720..2160 Z32F / Z24 / Z16 (depth_near scales texels)
     uint64_t size = (uint64_t)d.pitch * d.alloc_h * (d.fmt == 1u ? 2u : 4u);
     if (!size || size > 0x4000000u) return 0;
@@ -6544,8 +6617,10 @@ static void gvs_tick(uint64_t now)
 static int mvw_target(uint32_t t[8], uint64_t *addr, uint32_t *bytes, uint32_t *gen, float *scale, pm4_desc_t d,
                       uint64_t a, uint32_t w, uint32_t h, uint32_t g0, const gvw_dec_t *dec)
 {
-    int tok = g_gvwide_ext ? gvw_target_ok_ext(d.depth, d.fmt, d.num, w, h, d.pitch, d.alloc_h, g_dw, g_dh)
-                           : gvw_target_ok(d.depth, d.fmt, d.num, w, h, d.pitch, d.alloc_h, g_dw, g_dh);
+    uint32_t sw, sh;
+    scene_size(&sw, &sh);
+    int tok = g_gvwide_ext ? gvw_target_ok_ext(d.depth, d.fmt, d.num, w, h, d.pitch, d.alloc_h, sw, sh)
+                           : gvw_target_ok(d.depth, d.fmt, d.num, w, h, d.pitch, d.alloc_h, sw, sh);
     if (!tok) return 0;
     uint32_t bpp = g_gvwide_ext ? gvw_bpp_ext(d.fmt, d.num) : gvw_bpp(d.fmt, d.num);
     uint64_t size = (uint64_t)d.pitch * d.alloc_h * bpp;   // mv32 / rgba16: 8 bytes for 32_32 or 16_16_16_16
@@ -6782,6 +6857,7 @@ static void gv_probe_reset_locked(void)
     S.st = ST_OFF;
     memset(&R, 0, sizeof(R));
     g_mvc_n = 0;
+    memset(&g_scene, 0, sizeof(g_scene)); memset(&g_scene_next, 0, sizeof(g_scene_next)); g_scene_wh = 0;
     g_sum_n = 0; memset(g_sum, 0, sizeof(g_sum));
     g_sum_cmax = 0; g_sum_said = 0; g_sum_found_req = 0;
     g_verdict_req = 0; g_zero_cand_scans = 0; g_zero_cand_gp = 0; g_zero_slow = 0; g_zero_slow_z = 0; g_gvc_game_n = 0;
