@@ -1,9 +1,9 @@
 // menu_restart.h - the game starts itself again from the menu (part of main.c, io thread).
 //
-// Some rows only take effect at a start of the game (opt_wants_restart: their text says so). Holding cross alone on such a row
-// for MR_HOLD_US saves the menu and asks the system to run the game's own program again. Nothing else ever does that: no timer,
-// no other button, no row that does not ask for it. Letting go in time, another button, another row or a pad nobody reads any
-// more ends the hold.
+// Some rows only take effect at a start of the game (opt_wants_restart: their text says so). Cross on such a row applies what is
+// chosen, as on every row, and asks on the bottom line of the menu, because what the player has not saved in the game is lost. Cross once
+// more within MR_ASK_US saves the menu and asks the system to run the game's own program again. Nothing else ever does that: no timer, no
+// other button, no row that does not ask for it. Any other button takes the question back, circle does only that (main.c pad_menu_real).
 //
 // The call: sceSystemServiceLoadExec(path, argv) replaces the running program by another one of the same title, which is how
 // games of several programs change between them. A game starts with /app0/eboot.bin, and argv may be NULL. Seen on a base
@@ -16,8 +16,6 @@
 // wrote counts when the folder is given back. A mounted folder is on another device than the root, whether an empty one stays
 // behind or not (from the names and from how a file system works; not seen on a console yet). A save that is only read keeps the
 // player waiting as well. Not covered: the small save memory that a game hands to the system without a folder.
-#define MR_HOLD_US 2000000ull
-#define MR_PAD_US 250000ull
 int32_t sceSystemServiceLoadExec(const char *path, char *const argv[]);
 
 static int g_mr_first = -1;       // the running program is the game's first: not asked yet, no, yes
@@ -34,7 +32,7 @@ static int mr_first_program(void)
     lg("MENU RESTART: %s (%s)\n", g_mr_first ? "offered" : "not offered, the game is in another program than its first", pi.path);
     return g_mr_first;
 }
-static int mr_row_waits(void)   // the selected row wants a new start: 1, and 2 when that is to try frame generation once more
+static int mr_row_waits(void)   // the selected row wants a new start: 1, and 2 when that is to try frame generation once more; -1 = known in a moment
 {
     int vis[OPT_ROW_N + 3];
     OptState s;
@@ -43,7 +41,9 @@ static int mr_row_waits(void)   // the selected row wants a new start: 1, and 2 
     int n = opt_menu_rows_cv(c.framegen, c.preset, c.fps_lock, g_canvas_mode, vis), sel = g_menu_sel;
     n = opt_menu_add_uncap(vis, opt_menu_add_render(vis, n, s.rm), s.uc);
     n = opt_menu_add_upscaler(vis, n, s.us);
-    return sel < 0 || sel >= n || !opt_wants_restart(opt_row_stat(&s, vis[sel])) ? 0 : vis[sel] == OPT_ROW_FG && s.fg_retry ? 2 : 1;
+    if (sel < 0 || sel >= n) return 0;
+    if (vis[sel] == OPT_ROW_RENDER && s.rm == OPT_RM_LOOK) return -1;
+    return !opt_wants_restart(opt_row_stat(&s, vis[sel])) ? 0 : vis[sel] == OPT_ROW_FG && s.fg_retry ? 2 : 1;
 }
 static void mr_say(const char *t)
 {
@@ -86,27 +86,18 @@ static void mr_go(uint64_t now)
 // io thread, behind menu_save_io
 static void menu_restart_io(uint64_t now)
 {
-    static int open, armed, row;
-    static uint32_t news;
-    static uint64_t since, read_at;
-    if (!g_menu_open) { open = g_mr_hold = 0; return; }
-    if (!open) { open = 1; armed = 0; since = 0; }
-    if (!mr_first_program()) return;
-    if (news != g_pad_news) { news = g_pad_news; read_at = now; }
-    const uint32_t b = g_pad_last_raw & 0xFFFFu;
-    const int asked = __atomic_load_n(&g_hz_confirm_until, __ATOMIC_ACQUIRE) != 0;   // cross answers for the new output rate
-    if (b != PAD_CROSS || now - read_at > MR_PAD_US || g_menu_sel != row || asked) {
-        armed = !(b & PAD_CROSS) && !asked;   // a hold begins with a press on the row
-        since = 0; row = g_menu_sel; g_mr_hold = 1;
+    g_mr_can = g_menu_open && mr_first_program();
+    if (!g_mr_can || __atomic_load_n(&g_hz_confirm_until, __ATOMIC_ACQUIRE)) {   // cross answers for the new output rate
+        __atomic_store_n(&g_mr_until, 0, __ATOMIC_RELEASE);
+        g_mr_press = 0;
         return;
     }
-    if (!armed) return;
-    if (!since) {
-        if (mr_row_waits()) { since = now; g_mr_hold = 2; } else armed = 0;
-    } else if (now - since >= MR_HOLD_US) {
-        armed = 0; since = 0; g_mr_hold = 1;
-        const int waits = mr_row_waits();
-        if (waits == 2) safe_state_write(1);   // display memory taken late, and one start that does not arrive ends it again
-        if (waits) mr_go(now);
-    }
+    const int press = __atomic_exchange_n(&g_mr_press, 0, __ATOMIC_ACQ_REL);
+    if (!press) return;
+    const int waits = mr_row_waits();
+    __atomic_store_n(&g_mr_until, press == 1 && waits > 0 ? now + MR_ASK_US : 0, __ATOMIC_RELEASE);
+    if (waits < 0) g_mr_press = press;
+    if (press != 2 || waits <= 0) return;
+    if (waits == 2) safe_state_write(1);   // display memory taken late, and one start that does not arrive ends it again
+    mr_go(now);
 }

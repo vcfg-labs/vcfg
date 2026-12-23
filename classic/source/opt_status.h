@@ -74,7 +74,9 @@ enum { OPT_RM_HIDDEN,   // a PS4 Pro, or tried without a result and switched off
        OPT_RM_STEP, OPT_RM_NOHALF,     // Ultra Performance: this start ran at 1280x720 and the next one can go to half / half is not possible
        OPT_RM_SOON,     // chosen in the running game, which takes it without a new start in a moment
        OPT_RM_UNSEEN,   // the game's code has the size, but no scene of that size has been seen: this start goes on looking
-       OPT_RM_BACK };   // the game puts its own render rate back each time, so nothing is written any more: until another choice
+       OPT_RM_BACK,     // the game puts its own render rate back each time, so nothing is written any more: until another choice
+       OPT_RM_LOOK,     // picked in the menu, and nobody has looked yet whether the running game takes it
+       OPT_RM_PICK };   // picked in the menu, not in force yet: cross gives it to the running game
 // "Render scale" goes in front of the last row (Opacity).
 static inline int opt_menu_add_render(int *ids, int n, int rm)
 {
@@ -186,7 +188,7 @@ typedef struct {
         uncap_auto,      // "Unlock FPS" as set
         uc, uc_boot,     // OPT_UC_*; what this start was made with
         upscaler, us,    // "Upscaler" as set: 1 Sharp, 0 Soft; OPT_US_*
-        hold;            // menu_restart.h: 0 no restart from the menu, 1 there is one, 2 its button is held
+        ask;             // menu_restart.h: 0 no restart from the menu, 1 there is one, 2 its question is on the bottom line
     char rm_text[40];    // Render scale in a game that is not 1920x1080 (PS4 Pro): what the row says with the real sizes, "" = the words below
 } OptState;
 #define FG_MULT_AUTO 5   // as main.c: auto_mult.h chooses (with the flag file: the slot planner, per frame)
@@ -463,6 +465,8 @@ static inline OptStat opt_render(const OptState *s)
     if (s->rm == OPT_RM_LIVE) return m ? opt_stat(OPT_ACTIVE, pct[m]) : opt_stat(OPT_OFF, "");
     if (s->rm == OPT_RM_WAIT) return m ? opt_stat(OPT_READY, "switched on, waiting for the game") : opt_stat(OPT_OFF, "");
     if (s->rm == OPT_RM_SOON) return opt_stat(OPT_READY, "changes in the running game");
+    if (s->rm == OPT_RM_LOOK) return opt_stat(OPT_READY, "one moment, looking at the game");
+    if (s->rm == OPT_RM_PICK) return opt_stat(OPT_READY, m ? "press x to use it now" : "press x to switch it off now");
     if (m && s->rm == OPT_RM_NONE) return opt_stat(OPT_INERT, "does not work in this game, set Off");
     if (m != s->rm_boot) return opt_stat(OPT_READY, m ? s->rm_text[0] ? s->rm_text : "restart the game to use it" : "restart the game to switch it off");
     if (!m) return opt_stat(OPT_OFF, "");
@@ -535,13 +539,15 @@ static inline int opt_wants_restart(OptStat t)
     }
     return 0;
 }
-// The footer (35 characters are drawn), and the header line while the button is held.
+// The footer (35 characters are drawn), and the header line while the restart is asked about.
 #define OPT_HINTS "\xe2\x86\x95 \xe2\x86\x90 \xe2\x86\x92  \xc3\x97 APPLY  \xe2\x96\xa1 RESET  \xe2\x97\x8b SAVE"   // closing saves; so does triangle
-#define OPT_HOLD_WARNING "unsaved progress will be lost"
-static inline const char *opt_hints(int hold, OptStat sel)
+#define OPT_HINTS_RESTART "\xe2\x86\x95 \xe2\x86\x90 \xe2\x86\x92  \xc3\x97 RESTART THE GAME  \xe2\x97\x8b SAVE"
+#define OPT_HINTS_ASK "\xc3\x97 RESTART, UNSAVED LOST   \xe2\x97\x8b LATER"
+#define OPT_ASK "restart now? unsaved progress is lost"
+static inline const char *opt_hints(int ask, OptStat sel)
 {
-    if (!hold || !opt_wants_restart(sel)) return OPT_HINTS;
-    return hold == 1 ? "HOLD \xc3\x97 2 S: RESTART, UNSAVED LOST" : "KEEP HOLDING \xc3\x97, OR LET GO TO CANCEL";
+    if (!ask || !opt_wants_restart(sel)) return OPT_HINTS;
+    return ask == 1 ? OPT_HINTS_RESTART : OPT_HINTS_ASK;
 }
 static inline const char *opt_fg_ver_name(int v) { return v == 1 ? "l3" : v == 2 ? "2.37" : "auto"; }
 

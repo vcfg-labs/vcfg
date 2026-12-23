@@ -154,7 +154,8 @@ static char g_said[8192];
 #define lg(...) SAY(__VA_ARGS__)
 
 static char g_title_id[16] = "TITLE00001";
-static struct { int render_mode, uncap_auto, fps_lock; } g_cfg;
+static struct { int render_mode, uncap_auto, fps_lock; } g_cfg, g_menu_edit;
+static volatile int g_menu_open;
 static volatile int g_is_neo = 0;
 static int g_bench_enabled = 0, g_adapt_early_crashes, g_adapt_oom_fg_off;
 static uint32_t g_flips, g_vo_submit_flips;

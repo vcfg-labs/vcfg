@@ -57,7 +57,7 @@ typedef struct { uint32_t buttons; uint8_t lx, ly, rx, ry, l2, r2; uint64_t time
 #define STAGE(...) ((void)0)
 static uint64_t g_now = 5000000;
 static uint64_t g_combo_t, g_pad_last_ts, g_pad_rep_t, g_pad_swallow_until;
-static uint32_t g_pad_news; static int g_no_ts;   /* a pad without time stamps */
+static int g_no_ts;   /* a pad without time stamps */
 static uint32_t g_pad_prev_nav, g_pad_last_raw, g_flips = 1000, g_vo_submit_flips, cv_last_used_c236;
 static int g_combo_fired, g_handle = 1, g_is_game_proc = 1, g_bench_enabled, g_safe, g_safe_done, g_hz_vo_mod;
 static volatile int g_cfg_save_req, g_slotplan, g_hz_priv_broken, g_hz_confirm_sec_shown, g_hz_mon_pend, g_hz_mon_cnt;
@@ -76,6 +76,8 @@ static volatile int g_menu_seen;
 static void menu_none(void) {}
 static int fg_next_start(void) { return 0; }
 static volatile int g_vov_state = 1, g_vov_req;
+static int g_live;   /* the running game takes a size of "Render scale" at once */
+static int rm_waits(int want);
 static int g_us;   /* "Upscaler": hidden, as long as no picture is enlarged */
 static void opt_state_now(const fg_config_t *c, OptState *s) { memset(s, 0, sizeof(*s)); (void)c; s->rm = OPT_RM_OPEN; s->uc = OPT_UC_OPEN; s->us = g_us; }
 /* the disk */
@@ -116,6 +118,7 @@ static int hz_apply_mode(unsigned code, int ask)
 PROGRAM = r"""
 #define CHECK(c) do { if (!(c)) { printf("FAIL %s line %d: %s\n", g_part, __LINE__, #c); return 1; } } while (0)
 static const char *g_part = "";
+static int rm_waits(int want) { return g_live && want != g_cfg.render_mode; }
 static void io(int ms)
 {
     for (; ms > 0; ms -= 10) {   /* the order of main.c io_thread, checked below */
@@ -166,7 +169,7 @@ static int key(const char *k)      /* the value in the title's file, -1: no such
 #define PROFILE "[bb_probe]\nframegen=1\nmode=8\nfps_lock=0\noverlay=2\nmenu_opacity=80\ntarget_hz=60\nfg_mult=2\n"
 static void start(const char *profile)      /* a start of the game */
 {
-    if (g_menu_open) pad(PAD_CIRCLE);
+    for (int i = 0; g_menu_open && i < 3; i++) { pad(PAD_CIRCLE); pad(0); }   /* the first one may only take back a question */
     pad(0); g_fail = 0; io(100); g_now += 20000000ull; io(100);
     snprintf(g_title_id, sizeof(g_title_id), "TITLE00001");
     put_file("config-TITLE00001.ini", profile);
@@ -396,7 +399,23 @@ static int part_g(void)
     g_canvas_mode = 0;
     return 0;
 }
-int main(void) { return part_a() || part_b() || part_c() || part_d() || part_e() || part_f() || part_g(); }
+static int part_h(void)
+{
+    /* "Render scale" where the running game takes it: Left / Right pick, cross gives it to the game, and so does the closing. Before
+       2026-12-23 every step on the way was given to the game */
+    g_part = "H"; g_live = 1;
+    start(PROFILE); open_menu(); go(OPT_ROW_RENDER); press(PAD_RIGHT); press(PAD_RIGHT); CHECK(g_menu_edit.render_mode == 2 && !g_cfg.render_mode);
+    io(9000); CHECK(!g_saves && !g_cfg.render_mode && g_menu_edit.render_mode == 2);
+    go(OPT_ROW_COUNTER); press(PAD_RIGHT); CHECK(g_cfg.overlay == 3 && !g_cfg.render_mode);  /* another row does not take it along */
+    io(4000); CHECK(g_saves == 1 && key("overlay") == 3 && !key("render_mode") && !g_cfg.render_mode && g_menu_edit.render_mode == 2);
+    go(OPT_ROW_RENDER); press(PAD_CROSS); CHECK(g_cfg.render_mode == 2 && g_menu_open); io(4000); CHECK(g_saves == 2 && key("render_mode") == 2);
+    press(PAD_RIGHT); CHECK(g_cfg.render_mode == 2); press(PAD_CIRCLE); io(1000); CHECK(g_cfg.render_mode == 3 && g_saves == 3 && key("render_mode") == 3);
+    open_menu(); go(OPT_ROW_RENDER); press(PAD_RIGHT); press(PAD_LEFT); press(PAD_CIRCLE); io(1000); CHECK(g_cfg.render_mode == 3 && g_saves == 3);
+    open_menu(); go(OPT_ROW_RENDER); press(PAD_LEFT); press(PAD_TRIANGLE); io(100); CHECK(g_cfg.render_mode == 2 && g_saves == 4 && key("render_mode") == 2);
+    g_live = 0;
+    return 0;
+}
+int main(void) { return part_h() || part_a() || part_b() || part_c() || part_d() || part_e() || part_f() || part_g(); }
 """
 
 
@@ -405,7 +424,7 @@ def program(main: str, folder: str) -> str:
     cfg_t = cfg_t[:cfg_t.index("} fg_config_t;") + len("} fg_config_t;")]
     defs = [next(ln for ln in main.splitlines() if ln.startswith(p)) for p in (
         "static int g_reg_deferred = 0", "static int g_af_adapt_overridden = 0", "static uint32_t g_last_disk_hash = 0",
-        "#define MENU_SAVE_IDLE_US ")]
+        "#define MENU_SAVE_IDLE_US ", "#define MR_ASK_US ", "#define MR_SEEN_US ", "static volatile int g_mr_can, g_mr_press;", "static volatile uint64_t g_mr_until;")]
     head = SAVE[:SAVE.index("static void menu_defaults(void)")]
     for stub in ("static int hz_is_confirmed(uint32_t crc, int hz) { (void)crc; return hz <= 60; }\n",
                  "static void hz_flush_confirm_save_io(void) {}\n", "static uint64_t sceKernelGetProcessTime(void) { return 0; }\n"):
@@ -456,6 +475,9 @@ M = [
     ("the player's Off is not", "if (!e.framegen && !was.framegen && cfg_file_framegen())", "if (!e.framegen)"),
     ("On stays after a failed write", "{ g_last_disk_hash = h; g_cfg.framegen = e.framegen; }", "g_last_disk_hash = h;"),
     ("a game at 60 is off for good", "    c.framegen = g_known_game;\n", ""),
+    ("every step goes to the game", "slim.render_mode = g_cfg.render_mode; }", "}"),
+    ("3 s without a press give it to the game", "    if (open && rm_waits(e.render_mode)) e.render_mode = g_cfg.render_mode;\n", ""),
+    ("the size is not written", "        g_cfg.render_mode = e.render_mode;\n", ""),
     ("an unknown game is switched on", "    (void)parse_ini_file(path, &c, &h);\n    return c.framegen;", "    return 1;"),
 ]
 

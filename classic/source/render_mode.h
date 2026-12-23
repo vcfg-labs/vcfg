@@ -787,6 +787,7 @@ static void rm_wanted(int on)
 }
 // Does the running game take the mode m, another one than now? For its own value that has to be known.
 static int g_rm_stay = -1;   // a mode it did not get: the record could not be written
+static volatile int g_rm_busy;   // rm_live is looking at the game: until then the menu cannot tell
 static int rm_can(int m)
 {
     return g_us_by && m != g_rm.want && m != g_rm_stay && (g_us_by == 3 || g_us_game || (m && rm_next(&g_rs, g_rm.r, m) >= 0));
@@ -800,8 +801,9 @@ static int rm_live(void)
     const int m = g_cfg.render_mode, was = last;
     last = m;
     if (g_rs_file || !rm_ready()) return 0;
-    if (!g_rs_ue_done && m > 0) {   // off at the start: nothing was searched
+    if (!g_rs_ue_done && (m > 0 || (g_menu_open && g_menu_edit.render_mode > 0))) {   // off at the start: nothing was searched before a size was picked
         static OrbisKernelModuleInfo mi;
+        g_rm_busy = 1;
         g_rs_ue_done = 1;
         if (rs_image(&mi)) rs_ue_boot(&mi);
         if (g_rs_ue.n) us_scan(&mi);
@@ -810,6 +812,7 @@ static int rm_live(void)
             g_rm.r = rm_take(g_rm.rec, &g_rm.n, rm_hash(&g_rs, (uintptr_t)mi.segmentInfo[0].address));
             snprintf(g_rm.r->app, sizeof(g_rm.r->app), "%.7s", gv_appver());
         }
+        g_rm_busy = 0;
     }
     if (!g_rm.r || !rm_is_reader(&g_rs)) return 0;
     if (!g_us_game && g_us_by != 3) g_us_game = us_game(&g_us, g_us_own, vcfg_va_readable);
@@ -852,6 +855,8 @@ static int rm_row(int want, int *boot)
     *boot = want || g_rm.k >= 0 ? g_rm.want : 0;   // off, and nothing was changed: no new start needed
     if (g_rs_file) return OPT_RM_FILE;
     if (g_is_neo > 0 && !g_rm_sized && want) { *boot = want; return OPT_RM_TRY; }   // the size is being noted
+    if (want && (!g_rs_ue_done || g_rm_busy) && g_menu_open) return OPT_RM_LOOK;   // rm_live, within a second
+    if (want != g_cfg.render_mode && (rm_can(want) || (g_rs_ue.n && !g_rs_ue_read))) return OPT_RM_PICK;
     if (rm_can(want)) return OPT_RM_SOON;
     if (g_us_by == 3 && want && g_rm.k >= 0 && g_rr.over > 2u) return OPT_RM_BACK;
     if (g_rs_ue.n && !g_rs_ue_read) return g_rs_ue_val ? OPT_RM_LIVE : OPT_RM_WAIT;
@@ -862,4 +867,13 @@ static int rm_row(int want, int *boot)
     for (int i = 0; i < g_rm.n && !want; i++)
         if (g_rm.rec[i].none && g_rm.rec[i].app[0] && !strcmp(g_rm.rec[i].app, gv_appver())) return OPT_RM_HIDDEN;
     return OPT_RM_OPEN;
+}
+// A size picked in the open menu is not in force before cross or the closing of the menu (main.c cfg_apply_live). 1 = the running game would
+// take it at once, or nobody has looked yet.
+static int rm_waits(int want)
+{
+    int boot;
+    if (want == g_cfg.render_mode) return 0;
+    const int rm = rm_row(want, &boot);
+    return rm == OPT_RM_PICK || rm == OPT_RM_LOOK;
 }

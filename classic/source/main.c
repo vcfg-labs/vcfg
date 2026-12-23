@@ -2503,8 +2503,8 @@ static void osd_build_slot(uint8_t *osd_mem, uint32_t *xy_out, uint32_t *wh_out,
             char d[48];
             if (i == m.sel && opt_row_detail(d, sizeof(d), vis[i], t)) vov_cpy(m.status, d, sizeof(m.status));
         }
-        if (os.hold == 2 && opt_wants_restart(cur)) vov_cpy(m.status, OPT_HOLD_WARNING, sizeof(m.status));
-        vov_cpy(m.hints, opt_hints(os.hold, cur), sizeof(m.hints));
+        if (os.ask == 2 && opt_wants_restart(cur)) vov_cpy(m.status, OPT_ASK, sizeof(m.status));
+        vov_cpy(m.hints, opt_hints(os.ask, cur), sizeof(m.hints));
     }
     if (!vov_menu(&m, &g_vov_pal, &g_vov_pix, &w, &h)) return;
     *xy_out = (g_bh >= 360u && g_bh < 800u) ? (32u | (2u << 12) | (32u << 16)) : (64u | (64u << 16));
@@ -3926,7 +3926,7 @@ static void cfg_apply_live(const fg_config_t *c_in, const char *reason)
     }
     if (g_is_neo > 0 && __atomic_load_n(&g_pro_try_tripped, __ATOMIC_ACQUIRE)) slim.framegen = 0;   // PROPATH: Pro classic too
     adapt_audio_fix_latch(&slim);
-    if (reason == NULL) slim.target_hz = g_cfg.target_hz;
+    if (reason == NULL) { slim.target_hz = g_cfg.target_hz; slim.render_mode = g_cfg.render_mode; }   // Left / Right only pick these two, cross applies them
     if (slim.target_hz != 100 && slim.target_hz != 120) slim.target_hz = 60;
     if (slim.fg_mult < 2 || slim.fg_mult > 5) slim.fg_mult = 2;
     int prev_hz = g_cfg.target_hz, prev_mult = g_cfg.fg_mult;
@@ -9200,10 +9200,15 @@ static void hz_io_tick(uint64_t now)
 }
 
 static int rm_row(int want, int *boot);   // render_mode.h
+static int rm_waits(int want);
 static void rm_words(char *out, size_t cap, int want, int boot);
 static int ua_row(int want, int *boot);   // uncap_auto.h
 static int ups_row(int want, int boot, int rm);   // upscale.h
-static int g_mr_hold;   // menu_restart.h, for the menu: 0 no restart offered, 1 offered, 2 its button is held
+// menu_restart.h: a restart can be offered; cross was pressed in the menu (1), or in answer to the question (2); the question is on the bottom line until
+#define MR_ASK_US 8000000ull
+#define MR_SEEN_US 300000ull   // a press sooner after the question than this is no answer: nobody has read it
+static volatile int g_mr_can, g_mr_press;
+static volatile uint64_t g_mr_until;
 // Option status (opt_status.h) from the settings c and the state the flip hooks copied (g_st_*) or keep anyway.
 static void opt_state_now(const fg_config_t *c, OptState *s)
 {
@@ -9254,7 +9259,7 @@ static void opt_state_now(const fg_config_t *c, OptState *s)
     s->uc = ua_row(c->uncap_auto, &s->uc_boot);
     s->upscaler = c->upscaler;
     s->us = ups_row(c->render_mode, s->rm_boot, s->rm);
-    s->hold = g_mr_hold;
+    s->ask = !g_mr_can ? 0 : __atomic_load_n(&g_mr_until, __ATOMIC_ACQUIRE) > sceKernelGetProcessTime() ? 2 : 1;
     s->out_hz = __atomic_load_n(&g_out_hz, __ATOMIC_ACQUIRE);
     s->eff_mult = (int)fg_eff_mult_now();
     if (g_canvas_mode) {
@@ -9494,7 +9499,8 @@ static int cfg_file_framegen(void)
 // The menu saves itself (io thread): what the player changed is written as triangle writes it when the menu closes, or
 // when the open menu has not been touched for 3 s (a game can be ended with the menu open). Triangle writes at once.
 // While a new output rate waits for its 15 s answer nothing is written: the answer asks for the save, and only a rate
-// that was kept is in it. A rate that was picked but not applied is applied when the menu closes, with that question.
+// that was kept is in it. A rate that was picked but not applied is applied when the menu closes, with that question. A size of
+// "Render scale" that the running game would take at once waits for cross or the closing too; any other one is for the next start.
 #define MENU_SAVE_IDLE_US 3000000ull
 static int menu_save_io(uint64_t now)   // 1: the file is behind the menu
 {
@@ -9519,10 +9525,12 @@ static int menu_save_io(uint64_t now)   // 1: the file is behind the menu
     fg_config_t e = g_menu_edit;
     const int pick = e.target_hz == 100 || e.target_hz == 120 ? e.target_hz : 60, hz = g_cfg.target_hz;
     e.target_hz = hz > 60 && hz != __atomic_load_n(&g_out_hz, __ATOMIC_ACQUIRE) ? was.target_hz : hz;   // only a rate the display runs is a change
+    if (open && rm_waits(e.render_mode)) e.render_mode = g_cfg.render_mode;
     if (memcmp(&e, &last, sizeof(e)) != 0) { last = e; t_last = now; }
     const int req = __atomic_exchange_n(&g_cfg_save_req, 0, __ATOMIC_ACQ_REL);
     if (req || (memcmp(&e, &was, sizeof(e)) != 0 && (!open || (!owed && now - t_last >= MENU_SAVE_IDLE_US)))) {
         cfg_apply_live(&e, NULL);
+        g_cfg.render_mode = e.render_mode;
         if (!e.framegen && !was.framegen && cfg_file_framegen()) g_cfg.framegen = 1;   // for the file only: g_fg_off stays, the reload decides again
         const uint32_t h = g_last_disk_hash;
         g_last_disk_hash = 0;
@@ -9786,7 +9794,7 @@ static void lpk_io(uint64_t now);           // live_poke.h
 static void rs_io_tick(uint64_t now);   // render_scale.h
 static uint32_t rm_looking(void);       // render_mode.h
 static uint32_t ua_looking(uint32_t rm);   // uncap_auto.h
-static void menu_restart_io(uint64_t now);   // menu_restart.h
+static void menu_restart_io(uint64_t now);
 static void uc_io_tick(uint64_t now);   // uncap.h
 static void neo_io_tick(uint64_t now);  // neomap.h
 static void ua_io_tick(uint64_t now);   // uncap_auto.h
@@ -9826,7 +9834,7 @@ static void *io_thread(void *arg)
         hz_flush_confirm_save_io();
         hz_io_tick(sceKernelGetProcessTime());
         menu_save_io(sceKernelGetProcessTime());   // after hz_io_tick: a new output rate is asked about before anything is written
-        menu_restart_io(sceKernelGetProcessTime());   // menu_restart.h: cross held on a row that wants a new start
+        menu_restart_io(sceKernelGetProcessTime());   // menu_restart.h: cross on a row that wants a new start
         opt_status_tick(sceKernelGetProcessTime());
         vs_io_tick(sceKernelGetProcessTime(), ses_collect);   // session summary: at once, then every 30 s
         REM_IO_TICK(sceKernelGetProcessTime());   // dev builds only: LOG_DIR/remote.txt (rec / stop / play / quit)
@@ -15800,7 +15808,6 @@ static void remote_io_tick(uint64_t now) { shot_io_tick(now);   // IO thread, tw
 #define PAD_SQUARE   0x8000u
 
 static uint64_t g_combo_t = 0, g_pad_last_ts = 0, g_pad_rep_t = 0, g_pad_swallow_until = 0;
-static uint32_t g_pad_news;   // pad reads that were not the one before once more (menu_restart.h); a pad without time stamps: every read
 static uint32_t g_pad_prev_nav = 0, g_pad_last_raw = 0;
 static int g_combo_fired = 0;
 static volatile int g_in_pad_tid[HOOK_GUARD_SLOTS];
@@ -15890,7 +15897,6 @@ static void pad_menu_real(PadDataRaw *pkts, int count)
     }
     g_pad_last_ts = latest->timestamp;
     g_pad_last_raw = raw_btn;
-    g_pad_news++;
     { static uint32_t tile_prev; uint32_t te = raw_btn & ~tile_prev; tile_prev = raw_btn;
       if (!g_menu_open && (raw_btn & PAD_L3) && (te & (PAD_RIGHT | PAD_LEFT))) tile_hotkey((te & PAD_RIGHT) ? 1 : -1); }
 
@@ -15979,6 +15985,15 @@ static void pad_menu_real(PadDataRaw *pkts, int count)
     }
     g_pad_prev_nav = nav_btn;
 
+    // menu_restart.h: the next press of cross answers its question, any other button takes it back, and circle does nothing else then
+    const uint64_t ask = __atomic_load_n(&g_mr_until, __ATOMIC_ACQUIRE);
+    const int asked = ask > now && __atomic_load_n(&g_hz_confirm_until, __ATOMIC_ACQUIRE) <= now, other = (edge & 0xFFFFu & ~PAD_CROSS) != 0;
+    if (other) {
+        g_mr_press = 0;
+        __atomic_store_n(&g_mr_until, 0, __ATOMIC_RELEASE);
+        if (asked && (edge & PAD_CIRCLE)) return;
+    }
+
     if ((edge & PAD_CIRCLE) && __atomic_load_n(&g_hz_confirm_until, __ATOMIC_ACQUIRE) > now) {
         hz_confirm_cancel_pad(now);
         return;
@@ -16043,10 +16058,13 @@ static void pad_menu_real(PadDataRaw *pkts, int count)
         if (__atomic_load_n(&g_hz_confirm_until, __ATOMIC_ACQUIRE) > now &&
             g_menu_edit.target_hz == __atomic_load_n(&g_out_hz, __ATOMIC_ACQUIRE)) {
             hz_confirm_accept(now);
+        } else if (asked && !other) {
+            if (ask - now <= MR_ASK_US - MR_SEEN_US) __atomic_store_n(&g_mr_press, 2, __ATOMIC_RELEASE);
         } else {
             cfg_apply_live(&g_menu_edit, "menu-apply");
             g_menu_edit.fps_lock = forcefg_player_lock();   // FORCEFG: the player's lock, never the forced 30
             snprintf(g_osd_toast, sizeof(g_osd_toast), "APPLIED");
+            if (!other) __atomic_store_n(&g_mr_press, 1, __ATOMIC_RELEASE);
         }
     }
     if (edge & PAD_SQUARE) {

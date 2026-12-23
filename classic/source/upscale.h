@@ -869,7 +869,7 @@ static int ups_row(int want, int boot, int rm)
         if (rm == OPT_RM_FILE || g_shp.pct >= 0) return OPT_US_FILE;
         if (!rm_now()) {
             if (rm == OPT_RM_NONE || rm == OPT_RM_NOSIZE || rm == OPT_RM_HIDDEN || rm == OPT_RM_BACK) return OPT_US_NOSCALE;
-            return !want ? OPT_US_SCALE : want != boot && rm != OPT_RM_SOON ? OPT_US_RESTART : OPT_US_WAIT;
+            return !want ? OPT_US_SCALE : want != boot && rm != OPT_RM_SOON && rm != OPT_RM_LOOK && rm != OPT_RM_PICK ? OPT_US_RESTART : OPT_US_WAIT;
         }
         if (g_is_neo > 0) return OPT_US_PRO;
         if (gv_own_read()) return OPT_US_NONE;

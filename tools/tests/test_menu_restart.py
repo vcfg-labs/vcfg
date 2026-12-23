@@ -2,10 +2,12 @@
 """menu_restart.h: the game starts itself again from the menu, and only when the player asks for it.
 
 The console of test_menu_close_save.py (a folder, a clock, a display, pad packets) with menu_restart_io behind menu_save_io,
-as in io_thread. Cross held alone for two seconds on a row that wants a new start: saved, the display back at 60 Hz, the log
-written, then one call of the system with the game's first program. No call: in another program of the game, on any other row,
-with any other button, let go in time, with a second button, held since another row, when the game stops reading the pad, while the
-output rate is asked about, when the settings cannot be written, while a save of the game is open. A refusal is said and the game goes on. Broken copies fail.
+as in io_thread. Cross on a row that wants a new start applies what is chosen and asks on the bottom line; cross once more within 8 s:
+saved, the display back at 60 Hz, the log written, then one call of the system with the game's first program. No call: in another
+program of the game, on any other row, with any other button, when circle, another row, another value or 8 s took the question back,
+when the button is only held, while the output rate is asked about, when the settings cannot be written, while a save of the game is
+open. A refusal is said and the game goes on. Broken copies fail.
+(Until 2026-12-23 cross was held for two seconds instead; the owner wants a click, so the parts 2, 3 and 6 test another rule than before.)
 """
 import pathlib
 import re
@@ -20,12 +22,16 @@ OPT = (SRC / "opt_status.h").read_text(encoding="utf-8")
 
 a = STUBS.index("static void opt_state_now(")
 STUBS = STUBS[:a] + r"""
-static int g_mr_hold, g_rm = OPT_RM_OPEN, g_uc = OPT_UC_OPEN, g_boot;       /* what the rows are; the mode of this start */
+static int g_rm = OPT_RM_OPEN, g_uc = OPT_UC_OPEN, g_boot;                   /* what the rows are; the mode of this start */
+static int g_look;                                                           /* nobody has looked yet whether the running game takes a size */
+static volatile int g_mr_can, g_mr_press;                                    /* as main.c, further down */
+static volatile uint64_t g_mr_until;
+#define ASK (!g_mr_can ? 0 : g_mr_until > g_now ? 2 : 1)
 static int g_retry;                                                          /* two starts did not arrive with frame generation */
 static void opt_state_now(const fg_config_t *c, OptState *s)
 {
     memset(s, 0, sizeof(*s));
-    s->render_mode = c->render_mode; s->rm = g_rm; s->rm_boot = g_boot; s->uncap_auto = c->uncap_auto; s->uc = g_uc; s->hold = g_mr_hold;
+    s->render_mode = c->render_mode; s->rm = g_look && c->render_mode ? OPT_RM_LOOK : g_rm; s->rm_boot = g_boot; s->uncap_auto = c->uncap_auto; s->uc = g_uc; s->ask = ASK;
     s->framegen = c->framegen; s->fg_retry = g_retry; s->started = 1;
 }
 """ + STUBS[STUBS.index("\n", a) + 1:] + r"""
@@ -66,12 +72,13 @@ PROGRAM = PROGRAM[:PROGRAM.index("static int part_a(void)")].replace("        me
 static void hold(uint32_t b, int ms) { for (; ms > 0; ms -= 20) { pad(b); io(20); } }
 static void begin(void)
 {
-    g_rm = OPT_RM_OPEN; g_uc = OPT_UC_OPEN; g_boot = 0; g_answer = 0;
+    g_rm = OPT_RM_OPEN; g_uc = OPT_UC_OPEN; g_boot = 0; g_answer = 0; g_look = 0;
     start(PROFILE);
     g_calls = g_drained = g_hz_at = g_saved_at = g_told = g_wanted = g_wanted_at = 0; g_mounts = g_dirs = g_mount_late = 0; g_root = 1;
     open_menu();
 }
 static void waiting(void) { begin(); go(OPT_ROW_RENDER); press(PAD_RIGHT); }   /* "restart the game" is on the row */
+static void twice(void) { press(PAD_CROSS); io(300); press(PAD_CROSS); }
 int main(void)
 {
     g_part = "1 the program";
@@ -80,88 +87,105 @@ int main(void)
         { "/app0/second.bin", 0, 0 }, { 0, 0, 0 }, { "/app0/second.bin", 1, 0 }, { "/app0/multi/eboot.bin", 1, 0 }, { "/app0/eboot.bin2", 1, 0 } };
     for (int i = 9; i >= 0; i--) {
         g_path = prog[i].path; g_module = prog[i].module; g_mr_first = -1;
-        waiting(); CHECK(g_mr_hold == prog[i].yes);
-        hold(PAD_CROSS, 10000); if (g_calls != prog[i].yes) printf("program %d\n", i);
-        CHECK(g_calls == prog[i].yes && (prog[i].yes || (!g_mr_hold && g_menu_open))); pad(0);
+        waiting(); CHECK(ASK == prog[i].yes);
+        twice(); if (g_calls != prog[i].yes) printf("program %d\n", i);
+        CHECK(g_calls == prog[i].yes && (prog[i].yes || (!ASK && g_menu_open && g_cfg.render_mode == 1)));
+        for (int k = 0; k < 9 && !prog[i].yes; k++) twice();
+        CHECK(g_calls == prog[i].yes);
     }
 
-    g_part = "2 the hold";
-    waiting(); CHECK(g_mr_hold == 1 && !g_saves);
-    hold(PAD_CROSS, 1000); CHECK(g_mr_hold == 2 && !g_calls);
-    hold(PAD_CROSS, 900); CHECK(!g_calls && g_menu_open);
-    hold(PAD_CROSS, 200); CHECK(g_wanted_at && g_wanted && g_calls == 1 && g_saved_at == 11 && g_hz_at == 60 && !g_menu_open && !strcmp(g_osd_toast, "RESTARTING THE GAME") && g_osd_toast_until > g_now);
-    hold(PAD_CROSS, 20000); io(20000); CHECK(g_calls == 1 && !g_menu_open);
+    g_part = "2 the question";
+    waiting(); CHECK(ASK == 1 && !g_saves && !g_cfg.render_mode);                         /* picked, nothing else */
+    press(PAD_CROSS); CHECK(ASK == 2 && !g_calls && g_menu_open && g_cfg.render_mode == 1);
+    io(7000); CHECK(ASK == 2 && !g_calls && g_menu_open);
+    press(PAD_CROSS); CHECK(g_wanted_at && g_wanted && g_calls == 1 && g_saved_at == 11 && g_hz_at == 60 && !g_menu_open && !strcmp(g_osd_toast, "RESTARTING THE GAME") && g_osd_toast_until > g_now);
+    twice(); io(20000); CHECK(g_calls == 1 && !g_menu_open);
 
-    g_part = "3 let go, a second button, another row";
-    waiting();
-    for (int i = 0; i < 5; i++) { hold(PAD_CROSS, 1900); hold(0, 40); } CHECK(!g_calls && g_menu_open && g_mr_hold == 1);
-    hold(PAD_CROSS, 1500); hold(PAD_CROSS | PAD_L3, 100); hold(PAD_CROSS, 5000); CHECK(!g_calls);
-    hold(0, 100); hold(PAD_CROSS, 1500); hold(PAD_CROSS | PAD_DOWN, 100); hold(PAD_CROSS, 5000); hold(PAD_CROSS | PAD_UP, 100); hold(PAD_CROSS, 5000); CHECK(!g_calls);
-    hold(0, 100); hold(PAD_CROSS, 2100); CHECK(g_calls == 1);
-    waiting(); g_menu_sel++; hold(PAD_CROSS, 100); g_menu_sel--; hold(PAD_CROSS, 5000); CHECK(!g_calls);   /* pressed on another one */
-    waiting(); go(OPT_ROW_UNCAP); press(PAD_RIGHT); go(OPT_ROW_RENDER); hold(PAD_CROSS, 1500); g_menu_sel++; hold(PAD_CROSS, 1500); CHECK(!g_calls); hold(0, 40); hold(PAD_CROSS, 2100); CHECK(g_calls == 1);
+    g_part = "3 taken back";
+    waiting(); press(PAD_CROSS); io(8000); CHECK(ASK == 1 && !g_calls); press(PAD_CROSS); CHECK(ASK == 2 && !g_calls); press(PAD_CIRCLE); CHECK(ASK == 1 && g_menu_open && !g_calls);
+    press(PAD_CROSS); CHECK(ASK == 2 && !g_calls); io(300); press(PAD_CROSS); CHECK(g_calls == 1);                 /* asked anew each time */
+    static const uint32_t back[] = { PAD_UP, PAD_DOWN, PAD_LEFT, PAD_RIGHT, PAD_TRIANGLE, PAD_SQUARE, PAD_L3, PAD_R3, 0x100, 0x200, 0x400, 0x800 };
+    for (int i = 0; i < 12; i++) {
+        waiting(); press(PAD_RIGHT); press(PAD_CROSS); CHECK(ASK == 2); io(300); press(back[i]); CHECK(ASK == 1 && g_menu_open);
+        press(PAD_CROSS); CHECK(!g_calls);                                                  /* a first press again, or on another row */
+        waiting(); press(PAD_CROSS); io(300); press(PAD_CROSS | back[i]); CHECK(!g_calls);  /* two at once are no answer */
+    }
+    waiting(); press(PAD_CROSS); press(PAD_CIRCLE); CHECK(g_menu_open); press(PAD_CIRCLE); io(1000); CHECK(!g_menu_open && !g_calls && key("render_mode") == 1);
+    open_menu(); go(OPT_ROW_RENDER); CHECK(ASK == 1); press(PAD_CROSS); CHECK(ASK == 2 && !g_calls);
+    press(PAD_OPTIONS); io(500); CHECK(!g_menu_open); open_menu(); go(OPT_ROW_RENDER); CHECK(ASK == 1); press(PAD_CROSS); CHECK(!g_calls);
+    waiting(); go(OPT_ROW_UNCAP); press(PAD_RIGHT); go(OPT_ROW_RENDER); pad(PAD_CROSS); pad(PAD_CROSS | PAD_DOWN); io(50); pad(0); io(50); CHECK(ASK == 1); press(PAD_CROSS); CHECK(!g_calls);   /* gone before the io thread saw the press */
+
+    g_part = "3b a button that bounces, a button that is held";
+    waiting(); pad(PAD_CROSS); io(20); pad(0); io(20); pad(PAD_CROSS); io(100); CHECK(ASK == 2 && !g_calls); pad(0); io(20); pad(PAD_CROSS); io(20); CHECK(!g_calls); pad(0); io(300); press(PAD_CROSS); CHECK(g_calls == 1);
+    waiting(); hold(PAD_CROSS, 7000); CHECK(ASK == 2 && !g_calls); hold(PAD_CROSS, 20000); CHECK(ASK == 1 && !g_calls); pad(0);
 
     g_part = "4 the other buttons";
     static const uint32_t other[] = { PAD_L3, PAD_R3, PAD_UP, PAD_DOWN, PAD_LEFT, PAD_RIGHT, PAD_TRIANGLE, PAD_SQUARE, PAD_OPTIONS, PAD_CIRCLE, 0x100, 0x200, 0x400, 0x800, 0x100000, 0 };
-    for (int i = 0; i < 16; i++) { waiting(); hold(other[i], 9000); CHECK(!g_calls); pad(0); }
-    waiting(); hold(PAD_CROSS | 0x100000, 2100); CHECK(g_calls == 1);                    /* a finger on the touch pad is no button */
+    for (int i = 0; i < 16; i++) { waiting(); press(other[i]); io(300); press(other[i]); hold(other[i], 9000); CHECK(!g_calls); pad(0); }
+    waiting(); press(PAD_CROSS | 0x100000); io(300); press(PAD_CROSS | 0x100000); CHECK(g_calls == 1);                    /* a finger on the touch pad is no button */
 
     g_part = "5 the other rows";
     for (int row = 0; row <= OPT_ROW_UNCAP; row++) {
-        begin(); go(row); g_boot = 0; hold(PAD_CROSS, 6000); CHECK(!g_calls); pad(0);     /* nothing changed: nothing waits */
+        begin(); go(row); g_boot = 0; twice(); twice(); CHECK(!g_calls && ASK == 1);         /* nothing changed: nothing waits */
     }
     static const struct { int rm, boot, uc, row, yes; } t[] = {
         { OPT_RM_TRY, 1, OPT_UC_OPEN, OPT_ROW_RENDER, 0 }, { OPT_RM_ON, 1, OPT_UC_OPEN, OPT_ROW_RENDER, 0 }, { OPT_RM_NEXT, 1, OPT_UC_OPEN, OPT_ROW_RENDER, 1 },
         { OPT_RM_NONE, 1, OPT_UC_OPEN, OPT_ROW_RENDER, 0 }, { OPT_RM_ON, 3, OPT_UC_OPEN, OPT_ROW_RENDER, 1 }, { OPT_RM_LIVE, 1, OPT_UC_OPEN, OPT_ROW_RENDER, 0 },
-        { OPT_RM_FILE, 3, OPT_UC_OPEN, OPT_ROW_RENDER, 0 }, { OPT_RM_NEXT, 1, OPT_UC_OPEN, OPT_ROW_OPACITY, 0 }, { OPT_RM_TRY, 1, OPT_UC_ON, OPT_ROW_UNCAP, 1 } };
-    for (int i = 0; i < 9; i++) {
+        { OPT_RM_FILE, 3, OPT_UC_OPEN, OPT_ROW_RENDER, 0 }, { OPT_RM_NEXT, 1, OPT_UC_OPEN, OPT_ROW_OPACITY, 0 }, { OPT_RM_TRY, 1, OPT_UC_ON, OPT_ROW_UNCAP, 1 },
+        { OPT_RM_SOON, 3, OPT_UC_OPEN, OPT_ROW_RENDER, 0 }, { OPT_RM_PICK, 3, OPT_UC_OPEN, OPT_ROW_RENDER, 0 } };                                            /* one press, no question */
+    for (int i = 0; i < 11; i++) {
         waiting(); g_rm = t[i].rm; g_boot = t[i].boot; g_uc = t[i].uc;
         go(t[i].row); if (t[i].row == OPT_ROW_UNCAP) press(PAD_RIGHT);
-        hold(PAD_CROSS, 2200); if (g_calls != t[i].yes) printf("case %d\n", i); CHECK(g_calls == t[i].yes); pad(0);
+        twice(); if (g_calls != t[i].yes) printf("case %d\n", i); CHECK(g_calls == t[i].yes && g_cfg.render_mode == 1);
     }
 
-    g_part = "6 the pad is not read any more";
-    waiting(); hold(PAD_CROSS, 500); io(30000); CHECK(!g_calls && g_mr_hold == 1); hold(PAD_CROSS, 5000); CHECK(!g_calls); hold(0, 40); hold(PAD_CROSS, 2100); CHECK(g_calls == 1);
-    g_no_ts = 1; waiting(); CHECK(g_mr_hold == 1); hold(PAD_CROSS, 1000); CHECK(g_mr_hold == 2); hold(PAD_CROSS, 1100); CHECK(g_calls == 1); pad(0);   /* time stamps of 0: every read counts (review 4, 15) */
-    waiting(); hold(PAD_CROSS, 500); io(30000); CHECK(!g_calls && g_mr_hold == 1); pad(0); g_no_ts = 0;
+    g_part = "6 not known yet, a pad without time stamps, a pad nobody reads";
+    waiting(); g_look = 1; press(PAD_CROSS); io(900); CHECK(ASK == 1 && !g_calls); g_look = 0; io(20); CHECK(ASK == 2); io(300); press(PAD_CROSS); CHECK(g_calls == 1);
+    waiting(); g_look = 1; press(PAD_CROSS); io(100); g_look = 0; g_rm = OPT_RM_SOON; io(100); CHECK(ASK == 1); press(PAD_CROSS); io(300); press(PAD_CROSS); CHECK(!g_calls);   /* it takes it in the game */
+    waiting(); g_look = 1; press(PAD_CROSS); io(100); press(PAD_UP); g_look = 0; io(500); press(PAD_DOWN); CHECK(ASK == 1 && !g_calls);
+    g_no_ts = 1; waiting(); twice(); CHECK(g_calls == 1); g_no_ts = 0;                       /* time stamps of 0 (review 4, 15) */
+    waiting(); pad(PAD_CROSS); io(30000); CHECK(!g_calls && ASK == 1); pad(0); pad(PAD_CROSS); io(100); CHECK(!g_calls && ASK == 2); pad(0);
 
     g_part = "7 the output rate";
     put_file("hz_confirmed.ini", 0);
     waiting(); go(OPT_ROW_HZ); press(PAD_LEFT); press(PAD_CROSS); CHECK(g_out_hz == 120 && g_hz_confirm_until);
-    go(OPT_ROW_RENDER); hold(PAD_CROSS, 5000); CHECK(!g_calls && !g_hz_confirm_until && g_out_hz == 120); hold(0, 40);   /* that press was the answer */
-    const int rev = g_reverts; hold(PAD_CROSS, 2100); CHECK(g_calls == 1 && g_hz_at == 60 && g_reverts == rev + 1 && key("target_hz") == 120 && key("render_mode") == 1);
-    pad(0); io(5000); CHECK(g_out_hz == 60);                                               /* and it stays at 60 while the game ends */
+    go(OPT_ROW_RENDER); press(PAD_CROSS); CHECK(!g_calls && ASK == 1 && !g_hz_confirm_until && g_out_hz == 120); io(300);   /* that press was the answer */
+    const int rev = g_reverts; twice(); CHECK(g_calls == 1 && g_hz_at == 60 && g_reverts == rev + 1 && key("target_hz") == 120 && key("render_mode") == 1);
+    io(5000); CHECK(g_out_hz == 60);                                                       /* and it stays at 60 while the game ends */
+    put_file("hz_confirmed.ini", 0);
+    waiting(); go(OPT_ROW_HZ); press(PAD_LEFT); go(OPT_ROW_RENDER); press(PAD_CROSS); CHECK(g_out_hz == 120 && g_hz_confirm_until && ASK == 1);              /* picked with it: one question at a time */
+    press(PAD_CROSS); CHECK(!g_calls && !g_hz_confirm_until && ASK == 1); twice(); CHECK(g_calls == 1);
 
     g_part = "8 refused";
     waiting(); go(OPT_ROW_HZ); press(PAD_LEFT); press(PAD_CROSS); go(OPT_ROW_RENDER); CHECK(g_out_hz == 120);
-    g_answer = -1; hold(PAD_CROSS, 2100); CHECK(g_wanted_at && !g_wanted && g_calls == 1 && !g_menu_open && !strncmp(g_osd_toast, "RESTART REFUSED", 15) && strlen(g_osd_toast) < 39);
-    pad(0); io(1000); CHECK(g_out_hz == 120 && key("target_hz") == 120 && g_calls == 1);
-    waiting(); g_answer = -1; hold(PAD_CROSS, 2100); CHECK(g_calls == 1 && !g_hz_apply_req); pad(0); open_menu(); go(OPT_ROW_RENDER); hold(PAD_CROSS, 2100); CHECK(g_calls == 2);
+    g_answer = -1; twice(); CHECK(g_wanted_at && !g_wanted && g_calls == 1 && !g_menu_open && !strncmp(g_osd_toast, "RESTART REFUSED", 15) && strlen(g_osd_toast) < 39);
+    io(1000); CHECK(g_out_hz == 120 && key("target_hz") == 120 && g_calls == 1);
+    waiting(); g_answer = -1; twice(); CHECK(g_calls == 1 && !g_hz_apply_req); open_menu(); go(OPT_ROW_RENDER); twice(); CHECK(g_calls == 2);
 
     g_part = "8b frame generation is no longer tried";
-    begin(); g_retry = 1; CHECK(!g_menu_sel && g_menu_edit.framegen); io(40); hold(PAD_CROSS, 1000); CHECK(g_mr_hold == 2 && g_state == -1);   /* the first row */
-    hold(PAD_CROSS, 1100); CHECK(g_calls == 1 && g_state == 10); pad(0);                     /* one more start with the memory taken late, noted before it */
-    g_state = -1; waiting(); hold(PAD_CROSS, 2100); CHECK(g_calls == 1 && g_state == -1); pad(0);   /* asked for on another row: that is not touched */
-    g_retry = 0; begin(); hold(PAD_CROSS, 5000); CHECK(!g_calls && g_state == -1); pad(0);
+    begin(); g_retry = 1; CHECK(!g_menu_sel && g_menu_edit.framegen); press(PAD_CROSS); io(300); CHECK(ASK == 2 && g_state == -1);   /* the first row */
+    press(PAD_CROSS); CHECK(g_calls == 1 && g_state == 10);                                  /* one more start with the memory taken late, noted before it */
+    g_state = -1; waiting(); twice(); CHECK(g_calls == 1 && g_state == -1);                  /* asked for on another row: that is not touched */
+    g_retry = 0; begin(); twice(); CHECK(!g_calls && g_state == -1);
 
     g_part = "9 cannot be saved";
     for (int how = 1; how <= 4; how++) {
-        waiting(); g_fail = how; hold(PAD_CROSS, 2100);
-        CHECK(!g_wanted && !g_calls && !g_menu_open && !strncmp(g_osd_toast, "NOT SAVED", 9) && key("render_mode") == -1); g_fail = 0; pad(0);
+        waiting(); g_fail = how; twice();
+        CHECK(!g_wanted && !g_calls && !g_menu_open && !strncmp(g_osd_toast, "NOT SAVED", 9) && key("render_mode") == -1); g_fail = 0;
     }
 
     g_part = "9b a save is open";
     for (int i = 0; i < 17; i += i ? 1 : 15) {
-        waiting(); g_mounts = 1u << i; hold(PAD_CROSS, 2100); if (i == 16) { CHECK(g_calls == 1); pad(0); continue; }
-        CHECK(!g_calls && !g_told && !g_menu_open && !strcmp(g_osd_toast, "SAVING, WAIT") && g_osd_toast_until > g_now && key("render_mode") == 1); hold(PAD_CROSS, 9000); CHECK(!g_calls); pad(0);
-        g_mounts = 0; io(5000); CHECK(!g_calls); open_menu(); go(OPT_ROW_RENDER); hold(PAD_CROSS, 2100); CHECK(g_calls == 1 && g_told == 1 && !strcmp(g_osd_toast, "RESTARTING THE GAME")); pad(0);
+        waiting(); g_mounts = 1u << i; twice(); if (i == 16) { CHECK(g_calls == 1); continue; }
+        CHECK(!g_calls && !g_told && !g_menu_open && !strcmp(g_osd_toast, "SAVING, WAIT") && g_osd_toast_until > g_now && key("render_mode") == 1); twice(); CHECK(!g_calls);
+        g_mounts = 0; io(5000); CHECK(!g_calls); open_menu(); go(OPT_ROW_RENDER); twice(); CHECK(g_calls == 1 && g_told == 1 && !strcmp(g_osd_toast, "RESTARTING THE GAME"));
     }
-    waiting(); g_dirs = 0xFFFFu; hold(PAD_CROSS, 2100); CHECK(g_calls == 1); pad(0);                          /* the folders stay behind, empty */
-    waiting(); g_dirs = 0xFFFFu; g_mounts = 4u; hold(PAD_CROSS, 2100); CHECK(!g_calls); pad(0);
-    waiting(); g_root = 0; hold(PAD_CROSS, 2100); CHECK(g_calls == 1); pad(0); waiting(); g_root = 0; g_mounts = 1u; hold(PAD_CROSS, 2100); CHECK(!g_calls); pad(0);
+    waiting(); g_dirs = 0xFFFFu; twice(); CHECK(g_calls == 1);                              /* the folders stay behind, empty */
+    waiting(); g_dirs = 0xFFFFu; g_mounts = 4u; twice(); CHECK(!g_calls);
+    waiting(); g_root = 0; twice(); CHECK(g_calls == 1); waiting(); g_root = 0; g_mounts = 1u; twice(); CHECK(!g_calls);
     waiting(); go(OPT_ROW_HZ); press(PAD_LEFT); press(PAD_CROSS); go(OPT_ROW_RENDER); CHECK(g_out_hz == 120);
-    const int before = g_reverts; g_mounts = 1u; hold(PAD_CROSS, 2100); CHECK(!g_calls && g_reverts == before && g_out_hz == 120); pad(0);     /* the display is left alone */
-    g_mounts = 0; g_mount_late = 1u; open_menu(); go(OPT_ROW_RENDER); hold(PAD_CROSS, 2100); CHECK(!g_calls && g_reverts == before + 1 && !strcmp(g_osd_toast, "SAVING, WAIT")); pad(0); io(1000); CHECK(g_out_hz == 120);   /* it began while the display changed */
+    const int before = g_reverts; g_mounts = 1u; twice(); CHECK(!g_calls && g_reverts == before && g_out_hz == 120);     /* the display is left alone */
+    g_mounts = 0; g_mount_late = 1u; open_menu(); go(OPT_ROW_RENDER); twice(); CHECK(!g_calls && g_reverts == before + 1 && !strcmp(g_osd_toast, "SAVING, WAIT")); io(1000); CHECK(g_out_hz == 120);   /* it began while the display changed */
 
     g_part = "10 the texts";
     const char *h[] = { opt_hints(0, opt_stat(OPT_READY, "please restart it")), opt_hints(1, opt_stat(OPT_READY, "")), opt_hints(1, opt_stat(OPT_READY, "please restart")), opt_hints(2, opt_stat(OPT_READY, "restart")), opt_hints(2, opt_stat(OPT_READY, 0)) };
@@ -170,12 +194,12 @@ int main(void)
         CHECK(n <= 35 && strlen(h[i]) < 48);
         CHECK((h[i] == h[0]) == (i == 0 || i == 1 || i == 4));
     }
-    CHECK(strstr(h[2], "HOLD") && strstr(h[2], "2 S: RESTART, UNSAVED LOST") && strstr(h[3], "LET GO TO CANCEL") && strlen(OPT_HOLD_WARNING) <= 38 && strstr(OPT_HOLD_WARNING, "unsaved progress will be lost"));
+    CHECK(strstr(h[2], "RESTART THE GAME") && strstr(h[2], "SAVE") && strstr(h[3], "RESTART, UNSAVED LOST") && strstr(h[3], "LATER") && strlen(OPT_ASK) <= 38 && strstr(OPT_ASK, "unsaved progress is lost") && !strstr(h[2], "HOLD") && !strstr(h[3], "HOLD"));
     CHECK(!opt_wants_restart(opt_stat(OPT_READY, "restar")) && !opt_wants_restart(opt_stat(OPT_READY, "")) && opt_wants_restart(opt_stat(OPT_LIMITED, "1 mid buf: save, restart")));
     /* a new start is asked for exactly where one changes something, and every other text of the two rows says something else */
-    for (int st = OPT_RM_HIDDEN; st <= OPT_RM_NOHALF; st++) for (int m = 0; m < 5; m++) for (int b = 0; b < 5; b++) {
+    for (int st = OPT_RM_HIDDEN; st <= OPT_RM_PICK; st++) for (int m = 0; m < 5; m++) for (int b = 0; b < 5; b++) {   /* to the end of the list: it stopped at NOHALF before */
         OptState o; memset(&o, 0, sizeof(o)); o.render_mode = m; o.rm = st; o.rm_boot = b;
-        const int live = st == OPT_RM_HIDDEN || st == OPT_RM_FILE || st == OPT_RM_LIVE || st == OPT_RM_WAIT || (m && st == OPT_RM_NONE);
+        const int live = st == OPT_RM_HIDDEN || st == OPT_RM_FILE || st == OPT_RM_LIVE || st == OPT_RM_WAIT || st == OPT_RM_SOON || st == OPT_RM_LOOK || st == OPT_RM_PICK || (m && st == OPT_RM_NONE);
         const int want = !live && (m != b || (m && (st == OPT_RM_NEXT || st == OPT_RM_OPEN || st == OPT_RM_STEP)));
         if (opt_wants_restart(opt_render(&o)) != want) { printf("render %d %d %d: %s\n", st, m, b, opt_render(&o).why); return 1; }
         CHECK(!m || st == OPT_RM_HIDDEN || opt_render(&o).why[0]);
@@ -198,19 +222,18 @@ WHOLE = {"@RESTART@": RESTART.replace("#pragma once\n", "")}
 extract_function = lambda src, sig: WHOLE[sig] if sig in WHOLE else _fn(src, sig)   # noqa: E731
 
 M = [
-    ("in every program", "    if (!mr_first_program()) return;\n", ""),
+    ("in every program", "g_menu_open && mr_first_program();", "g_menu_open;"),
     ("whatever the path says", '(!in || !strcmp(in, "/app0/eboot.bin"))', "1"),
     ("only where the path is told", '(!in || !strcmp(in, "/app0/eboot.bin"))', 'in && !strcmp(in, "/app0/eboot.bin")'),
     ("whatever the modules say", "rs_image(&mi) && ", ""),
-    ("at once", "#define MR_HOLD_US 2000000ull", "#define MR_HOLD_US 200000ull"),
-    ("any row", "return sel < 0 || sel >= n || !opt_wants_restart(opt_row_stat(&s, vis[sel])) ? 0 : vis[sel] == OPT_ROW_FG && s.fg_retry ? 2 : 1;", "return sel < n;"),
+    ("without a question", "press == 1 && waits > 0 ? now + MR_ASK_US : 0", "0"),
+    ("at the first press", "if (press != 2 || waits <= 0) return;", "if (waits <= 0) return;"),
+    ("any row", "return !opt_wants_restart(opt_row_stat(&s, vis[sel])) ? 0 : vis[sel] == OPT_ROW_FG && s.fg_retry ? 2 : 1;", "return 1;"),
     ("one more try from any row", "vis[sel] == OPT_ROW_FG && s.fg_retry", "s.fg_retry"),
-    ("no more try", "        if (waits == 2) safe_state_write(1);", "        ;"),
-    ("any second button", "if (b != PAD_CROSS ||", "if (!(b & PAD_CROSS) ||"),
-    ("held since before", "armed = !(b & PAD_CROSS) && !asked;", "armed = !asked;"),
-    ("another row", " || g_menu_sel != row ||", " ||"),
-    ("a pad nobody reads", "now - read_at > MR_PAD_US", "0"),
-    ("the answer to the rate", "(b & PAD_CROSS) && !asked;", "(b & PAD_CROSS);"),
+    ("no more try", "    if (waits == 2) safe_state_write(1);", "    ;"),
+    ("asks before it is known", "    if (vis[sel] == OPT_ROW_RENDER && s.rm == OPT_RM_LOOK) return -1;\n", ""),
+    ("forgets the press meanwhile", "    if (waits < 0) g_mr_press = press;\n", ""),
+    ("two questions at once", "if (!g_mr_can || __atomic_load_n(&g_hz_confirm_until, __ATOMIC_ACQUIRE)) {", "if (!g_mr_can) {"),
     ("not saved", "    __atomic_store_n(&g_cfg_save_req, 1, __ATOMIC_RELEASE);\n    if (menu_save_io(now)) {", "    if (0) {"),
     ("a failed save", "if (menu_save_io(now)) {", "if (menu_save_io(now), 0) {"),
     ("the display stays", "if (hz > 60) hz_revert();", ""),
@@ -227,6 +250,14 @@ M = [
     ("a refusal", "if (r < 0) rm_wanted(0);", ""),
     ("60 Hz after a refusal", "r < 0 && hz > 60, __ATOMIC_RELEASE", "0, __ATOMIC_RELEASE"),
 ]
+P = [   # main.c pad_menu_real, menu_save_io, cfg_apply_live
+    ("circle closes the menu", "        if (asked && (edge & PAD_CIRCLE)) return;\n", ""),
+    ("no button takes it back", "        __atomic_store_n(&g_mr_until, 0, __ATOMIC_RELEASE);\n        if (asked", "        if (asked"),
+    ("two buttons are an answer", "} else if (asked && !other) {", "} else if (asked) {"),
+    ("a press on the way to another row", "    if (other) {\n        g_mr_press = 0;\n", "    if (other) {\n"),
+    ("a bounce is an answer", "if (ask - now <= MR_ASK_US - MR_SEEN_US) __atomic", "__atomic"),
+    ("Left / Right give the size to the game", " slim.render_mode = g_cfg.render_mode; }", " }"),
+]
 fail = False
 rc, out = run("restart", MAIN)
 if rc:
@@ -241,7 +272,14 @@ elif len(sys.argv) == 1:
         if rc != 1:
             print(f"FAIL: the broken copy \"{name}\" gives {rc}\n{out[-600:]}")
             fail = True
-    print(f"{len(M)} broken copies")
+    WHOLE["@RESTART@"] = keep
+    for name, a, b in P:
+        assert MAIN.count(a) == 1, (name, MAIN.count(a))
+        rc, out = run("p_" + re.sub(r"\W", "_", name), MAIN.replace(a, b))
+        if rc != 1:
+            print(f"FAIL: the broken copy \"{name}\" gives {rc}\n{out[-600:]}")
+            fail = True
+    print(f"{len(M) + len(P)} broken copies")
 
 code = {p.name: re.sub(r"//.*", "", p.read_text(encoding="utf-8", errors="replace")) for p in SRC.glob("*.[ch]")}
 calls = {n: len(re.findall(r"(?<!int32_t )sceSystemServiceLoadExec\(", s)) for n, s in code.items()}
@@ -253,8 +291,8 @@ for ok, what in (
     ('sceSystemServiceLoadExec("exit", NULL);' in MAIN and 'sceSystemServiceLoadExec("exit"' not in dev, "the other one is the dev remote's quit"),
     (sum(s.count("mr_go(") for s in code.values()) == 2 and sum(s.count("menu_restart_io(") for s in code.values()) == 3, "one way in"),
     (0 < thread.index("menu_save_io(") < thread.index("menu_restart_io("), "io_thread: behind the save"),
-    ("if (os.hold == 2 && opt_wants_restart(cur)) vov_cpy(m.status, OPT_HOLD_WARNING" in osd and "vov_cpy(m.hints, opt_hints(os.hold, cur)" in osd, "the menu says it"),
-    ("s->hold = g_mr_hold;" in MAIN, "the menu's state"),
+    ("if (os.ask == 2 && opt_wants_restart(cur)) vov_cpy(m.status, OPT_ASK" in osd and "vov_cpy(m.hints, opt_hints(os.ask, cur)" in osd, "the menu says it"),
+    ("s->ask = !g_mr_can ? 0 : __atomic_load_n(&g_mr_until, __ATOMIC_ACQUIRE) > sceKernelGetProcessTime() ? 2 : 1;" in MAIN, "the menu's state"),
     (not re.search(r"CUSA\d", RESTART), "no title in the code"),
 ):
     if not ok:
