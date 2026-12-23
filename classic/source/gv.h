@@ -57,7 +57,7 @@ int  gv_zfg_depthless_ok(void);
 void gv_zfg_invalid(uint32_t gen);
 #define GV_HAS_ZNOISE 1
 void gv_zfg_noise(uint32_t gen);   // its words are no depth: gv_zfg_target hands out a flat depth for them, the vectors run on
-int  gv_zfg_flat(void);            // the T# handed out last: 0 = the words of the target, 1 = flat, 2 = the words for one frame, to look:
+int  gv_zfg_flat(void);            // the T# handed out last: 0 = the words of the target, 1 = flat, 2 = flat, and look at the words (canvas_look):
 void gv_zfg_looked(uint32_t gen, int depth);   // the answer of the canvas to 2 (1 = they are depth again)
 #define GV_HAS_ZSTALE 1
 void gv_zfg_stale(uint32_t gen, int on);   // DEPTHFIX-b: a proven depth implausible for 90 frames

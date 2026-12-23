@@ -1685,6 +1685,7 @@ static void cv_gov_sample(uint64_t now, uint32_t dt_us, uint32_t gpu_us, uint32_
    canvas_harvest (cv_zok_seq) for the same target generation. Otherwise both passes exit at once. */
 static uint32_t cv_zpar, cv_zpend_read, cv_zpend_slot, cv_zpend_gen, cv_zok_seq, cv_zok_gen, cv_zbad;
 static int cv_zpend_flat;
+#define CV_DEPTH_OTHER(slot) ((slot) == CV_DEPTH_B_OFFSET ? CV_DEPTH_A_OFFSET : CV_DEPTH_B_OFFSET)
 static uint32_t cv_zn_read, cv_zn_used, cv_zn_bad, cv_zlogged;
 static uint64_t cv_zaddr_log;
 
@@ -2950,15 +2951,15 @@ static void canvas_harvest(void)
     }
 #if CV_DEPTH_FG
     if (cv_zpend_read) {
-        int zpl = canvas_depth_plausible(cv_ptr(cv_zpend_slot));
+        int zpl = -1;   /* a flat depth: good for the next frame, no vote for the target */
+        if (!cv_zpend_flat) zpl = canvas_depth_plausible(cv_ptr(cv_zpend_slot));
 #ifdef GV_HAS_ZNOISE
-        if (cv_zpend_flat == 2) { gv_zfg_looked(cv_zpend_gen, zpl > 0); zpl = -1; }   /* a look: this frame is no depth for the next one */
-        else if (cv_zpend_flat) zpl = 1;
-        else if (cv_znoise_step(zpl, cv_zpend_gen)) gv_zfg_noise(cv_zpend_gen);
+        if (cv_zpend_flat == 2) gv_zfg_looked(cv_zpend_gen, canvas_depth_plausible(cv_ptr(CV_DEPTH_OTHER(cv_zpend_slot))) > 0);
+        if (!cv_zpend_flat && cv_znoise_step(zpl, cv_zpend_gen)) gv_zfg_noise(cv_zpend_gen);
 #endif
-        if (zpl > 0) {
+        if (zpl > 0 || cv_zpend_flat) {
             cv_zok_seq = cv_pending_seq; cv_zok_gen = cv_zpend_gen;
-            gv_zfg_good();   /* gvcache: confirmation */
+            if (zpl > 0) gv_zfg_good();   /* gvcache: confirmation */
         } else {
             cv_zn_bad++;
         }
@@ -3382,6 +3383,35 @@ static int cv_hitch(uint32_t dt_us)
     return dt_us > 66667u || (cv_last_dt && cv_dt_step(dt_us, cv_last_dt) && (dt_us > 50000u || !before || cv_dt_step(dt_us, before)));
 }
 
+#if CV_DEPTH_FG && defined(GV_HAS_ZNOISE)
+/* ZNOISE, a look (gv_zfg_flat 2): after the last pass of the frame depth_near runs once more, on the real words of the target. Nobody
+   else sees them: it has a table of its own, a window of the canvas table with the depth T#, the two flags and the output (its base is
+   moved back, so the shader finds the window at the usual offsets), and it writes into A's depth, which no pass needs any more and
+   the next frame overwrites. canvas_harvest counts there */
+#define CV_LOOK_TAB CV_DCB_END                                      /* free up to 0x7400 (main.c, canvas osd tables) */
+#define CV_LOOK_AT (CV_BUFFER_BASE + CV_DEPTH_A_INDEX * 16u)        /* depth_a, depth_b, zflags, ztex, gtable flags */
+#define CV_LOOK_BYTES (CV_GTABLE + 16u - CV_LOOK_AT)
+_Static_assert(CV_LOOK_AT < CV_ZFLAGS && CV_ZFLAGS < CV_ZTEX && CV_ZTEX < CV_GTABLE && CV_LOOK_TAB + CV_LOOK_BYTES <= 0x7400u &&
+               CV_DEPTH_B_INDEX == CV_DEPTH_A_INDEX + 1u, "table window of a look");
+static uint32_t *canvas_look(uint32_t *p, uint8_t *page, const uint32_t *t, uint32_t zslot, uint64_t gb)
+{
+    uint32_t *w = (uint32_t *)(page + CV_LOOK_TAB), z = 0u;
+    uint64_t base = (uint64_t)(uintptr_t)w - CV_LOOK_AT, table = (uint64_t)(uintptr_t)t;
+    while (z < CV_COUNT && strcmp(cv_pass[z].name, "depth_near") != 0) z++;
+    if (z == CV_COUNT) return p;
+    memcpy(w, t + CV_LOOK_AT / 4u, CV_LOOK_BYTES);
+    make_v(w + 4, cv_addr(CV_DEPTH_OTHER(zslot)), CV_DEPTH_BYTES);
+    w[(CV_ZTEX - CV_LOOK_AT) / 4u + 3u] = (t[CV_ZTEX / 4u + 3u] & ~7u) | 4u;   /* DST_SEL_X = the texel */
+    w[(CV_GTABLE - CV_LOOK_AT) / 4u] = 0u;                          /* no F1q index */
+    *p++ = PKT3(0x76, 3, 1); *p++ = 0x240; *p++ = (uint32_t)base; *p++ = (uint32_t)(base >> 32);
+    SET_PASS(cv_pass[z].offset, cv_pass[z].r1, cv_pass[z].r2);
+    *p++ = PKT3(0x15, 4, 1); *p++ = cv_pass[z].gx; *p++ = cv_pass[z].gy; *p++ = 1; *p++ = 1;
+    PASS_BARRIER();
+    *p++ = PKT3(0x76, 3, 1); *p++ = 0x240; *p++ = (uint32_t)table; *p++ = (uint32_t)(table >> 32);
+    return p;
+}
+#endif
+
 #if CV_MV_FG && CV_PC && defined(CV_FLOW_T_PASS)
 /* x3 / x4 in the net order, in place of pc_out: pc_still once, then pc_out_t for the first and the last generated frame
    (ft_ctrl[0 / 1] and the T#s mid0 / mid1, as flow_t + gather_t have them) and for the middle one of x4 (ft_ctrl[2], pc_out's T#) */
@@ -3603,7 +3633,6 @@ static uint32_t canvas_build_locked(uint32_t **out, uint64_t B, const uint64_t *
         zuse = !cold && !c2prev && cv_zok_seq && cv_zok_seq + 1u == seq && cv_zok_gen == zgen;
 #ifdef GV_HAS_ZNOISE
         zflat = gv_zfg_flat();
-        if (zflat == 2) zuse = 0;
 #endif
         make_v(t + CV_BUFFER_BASE / 4u + CV_DEPTH_B_INDEX * 4u, cv_addr(zslot), CV_DEPTH_BYTES);
         make_v(t + CV_BUFFER_BASE / 4u + CV_DEPTH_A_INDEX * 4u,
@@ -4664,6 +4693,9 @@ static uint32_t canvas_build_locked(uint32_t **out, uint64_t B, const uint64_t *
 #endif
         p = canvas_stamp(p, ts + (k + 1u) * 8u, 1, 0);
     }
+#if CV_DEPTH_FG && defined(GV_HAS_ZNOISE)
+    if (zread && zflat == 2) p = canvas_look(p, page, t, zslot, gb);
+#endif
 #if CV_C236
     if (c236_exc) p = cv_c236_keep_emit(p, B, history, mid, pitch, tile, dfmt, slot, seq, mid_index, &c236_par);
 #endif
