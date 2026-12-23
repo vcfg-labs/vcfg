@@ -66,7 +66,8 @@ enum { OPT_RM_HIDDEN,   // a PS4 Pro, or tried without a result and switched off
        OPT_RM_NOSIZE,   // not at this size
        OPT_RM_NONE,     // everything tried
        OPT_RM_WAIT, OPT_RM_LIVE,   // Unreal Engine 4: its variable not found yet / held
-       OPT_RM_FILE };   // the test file LOG_DIR/render_scale decides
+       OPT_RM_FILE,     // the test file LOG_DIR/render_scale decides
+       OPT_RM_STEP, OPT_RM_NOHALF };   // Ultra Performance: this start ran at 1280x720 and the next one can go to half / half is not possible
 // "Render scale" goes in front of the last row (Opacity).
 static inline int opt_menu_add_render(int *ids, int n, int rm)
 {
@@ -134,7 +135,7 @@ typedef struct {
         cv_gv_state,     // Canvas GV state: 0 none/not found, 1 searching, 2 verifying, 3 locked, 4 camera vectors
         c236_oom,        // 1: 2.36 tier FlexibleMemory alloc failed (menu shows 2.37 unavailable -> l3)
         slotplan,        // the slot planner's flag file: 0 absent, else the largest multiplier it allows
-        render_mode,     // "Render scale" as set: 0 off, 1..3
+        render_mode,     // "Render scale" as set: 0 off, 1..4
         rm, rm_boot,     // OPT_RM_*; the mode this start was made with
         uncap_auto,      // "Unlock FPS" as set
         uc, uc_boot,     // OPT_UC_*; what this start was made with
@@ -379,12 +380,14 @@ static inline OptStat opt_mult(const OptState *s)
 // The next two say whether the row works in this game and what the player can do next, without the row's name in front of it
 // (opt_row_detail). A text with "restart" in it is what menu_restart.h goes by.
 // Render scale: a change needs a new start, except in Unreal Engine 4.
-static inline const char *opt_render_name(int m) { return m == 1 ? "Quality" : m == 2 ? "Balanced" : m == 3 ? "Performance" : "Off"; }
+static inline const char *opt_render_name(int m) { return m == 1 ? "Quality" : m == 2 ? "Balanced" : m == 3 ? "Performance" : m == 4 ? "Ultra Perf." : "Off"; }
 static inline OptStat opt_render(const OptState *s)
 {
-    static const char *const size[4] = { "", "it works: the game draws 1600x900", "it works: the game draws 1440x810", "it works: the game draws 1280x720" },
-                      *const pct[4] = { "", "it works: the game draws at 83 percent", "it works: the game draws at 75 percent", "it works: the game draws at 67 percent" };
-    int m = s->render_mode & 3;
+    static const char *const size[5] = { "", "it works: the game draws 1600x900", "it works: the game draws 1440x810", "it works: the game draws 1280x720",
+                                         "it works: the game draws 960x540" },
+                      *const pct[5] = { "", "it works: the game draws at 83 percent", "it works: the game draws at 75 percent", "it works: the game draws at 67 percent",
+                                        "it works: the game draws at 50 percent" };
+    int m = s->render_mode >= 0 && s->render_mode <= 4 ? s->render_mode : 0;
     if (s->rm == OPT_RM_HIDDEN) return opt_stat(OPT_OFF, "");
     if (s->rm == OPT_RM_FILE) return opt_stat(OPT_INERT, "set by a test file, not by this row");
     if (s->rm == OPT_RM_LIVE) return m ? opt_stat(OPT_ACTIVE, pct[m]) : opt_stat(OPT_OFF, "");
@@ -398,6 +401,8 @@ static inline OptStat opt_render(const OptState *s)
     case OPT_RM_NOSIZE: return opt_stat(OPT_INERT, "not at this size, choose another one");
     case OPT_RM_NOMEM: return opt_stat(OPT_LIMITED, "works, but no memory for a sharp image");
     case OPT_RM_ON: return opt_stat(OPT_ACTIVE, size[m]);
+    case OPT_RM_STEP: return opt_stat(OPT_READY, "1280x720 works, restart for 960x540");
+    case OPT_RM_NOHALF: return opt_stat(OPT_LIMITED, "960x540 not possible, draws 1280x720");
     default: return opt_stat(OPT_READY, "restart the game to use it");
     }
 }
@@ -551,7 +556,7 @@ static inline size_t opt_format(char *out, size_t cap, const OptState *s)
         if (s->fg_mult == FG_MULT_AUTO) snprintf(v, sizeof(v), "auto"); else snprintf(v, sizeof(v), "x%d", s->fg_mult);
         OPT_TOK(out, cap, &pos, "fg_mult", v, opt_mult(s), 0);
     }
-    if (s->render_mode && s->rm != OPT_RM_HIDDEN) OPT_TOK(out, cap, &pos, "render_mode", opt_render_name(s->render_mode), opt_render(s), 0);
+    if (s->render_mode && s->rm != OPT_RM_HIDDEN) OPT_TOK(out, cap, &pos, "render_mode", s->render_mode == 4 ? "ultra" : opt_render_name(s->render_mode), opt_render(s), 0);
     if (s->uncap_auto && s->uc != OPT_UC_HIDDEN) OPT_TOK(out, cap, &pos, "uncap_auto", "on", opt_uncap(s), 0);
     if (s->present_copy || s->pcopy_on)
         OPT_TOK(out, cap, &pos, "present_copy", s->present_copy == 1 ? "on" : s->present_copy == 2 ? "off" : "auto",

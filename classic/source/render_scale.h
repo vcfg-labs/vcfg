@@ -370,7 +370,7 @@ static volatile float *g_rs_ue_val;    // the variable, once the game has made i
 static int g_rs_ue_read;               // this start goes by the code that reads the variable (rm_reader): nothing is held
 static int g_rs_file;                  // LOG_DIR/render_scale was there at the start: it wins over the config key render_mode
 static int g_rs_fd = -1;
-static const uint8_t k_rm_pct[4] = { 0, 83, 75, 67 };   // r.ScreenPercentage for the config key render_mode (render_mode.h)
+static const uint8_t k_rm_pct[5] = { 0, 83, 75, 67, 50 };   // r.ScreenPercentage for the config key render_mode (render_mode.h)
 static void rm_choose(uintptr_t base);
 static int rm_reader(const OrbisKernelModuleInfo *mi);
 static void rm_not_written(void);
@@ -441,7 +441,7 @@ static void rs_io_tick(uint64_t now)
     if (g_rs_ue_read) return;
     if (g_rs_file ? g_rs_cmd.mode != 4 : g_rs_cmd.mode != 0 || g_is_neo > 0) return;   // no Unreal 4 start
     RsCmd c;
-    uint32_t pct = g_rs_file ? (rs_flag(&c) && c.mode == 4 ? c.pct : 0u) : k_rm_pct[g_cfg.render_mode & 3];
+    uint32_t pct = g_rs_file ? (rs_flag(&c) && c.mode == 4 ? c.pct : 0u) : k_rm_pct[g_cfg.render_mode];
     if (!g_rs_ue_done && pct) {   // switched on in the running game
         static OrbisKernelModuleInfo mi;
         g_rs_ue_done = 1;
@@ -478,7 +478,7 @@ static void rs_boot(void)
         g_rs_cmd.mode = 0;
         g_rs_ue_read = rm_reader(&mi);
         if (g_rs_fd >= 0) { sceKernelClose(g_rs_fd); g_rs_fd = -1; }
-        if (!g_rs_ue_read) STAGE("RENDER MODE: Unreal 4, r.ScreenPercentage %u from the running game", k_rm_pct[g_cfg.render_mode & 3]);
+        if (!g_rs_ue_read) STAGE("RENDER MODE: Unreal 4, r.ScreenPercentage %u from the running game", k_rm_pct[g_cfg.render_mode]);
         return;
     }
     for (uint32_t s = 0; g_rs_cmd.mode < 4 && s < mi.segmentCount && s < 4u; s++) {

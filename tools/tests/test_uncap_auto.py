@@ -154,11 +154,12 @@ static volatile int g_is_neo = 0;
 static int g_bench_enabled = 0, g_adapt_early_crashes, g_adapt_oom_fg_off;
 static uint32_t g_flips, g_vo_submit_flips;
 static volatile int g_rm_trying, g_ua_trying;
-static struct { int state; uint32_t own_w, own_h; } g_ups;
+static struct { int state, half; uint32_t own_w, own_h; } g_ups;
 static char g_app[8] = "01.00";
 static const char *gv_appver(void) { return g_app; }
 static uint32_t g_tw, g_th, g_td;
 static uint32_t gv_main_target(uint32_t *w, uint32_t *h) { *w = g_tw; *h = g_th; return g_td; }
+static uint32_t gv_scene_target(uint32_t *w, uint32_t *h) { *w = g_tw; *h = g_th; return g_td; }
 static int gv_has_target(uint32_t w, uint32_t h) { return g_tw + 16u - w <= 32u && g_th + 16u - h <= 32u; }   /* one target a frame here */
 static uint32_t gv_target_scans(void) { static uint32_t n; return g_td ? ++n : n; }   /* a new scan every time it is asked */
 static void classic_memo_path(char *p, size_t cap) { snprintf(p, cap, LOG_DIR "/classic-%s.auto", g_title_id); }

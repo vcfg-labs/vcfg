@@ -4,7 +4,7 @@
 The case it was made for: the vectors come from the cache, the search for them ends in the menu, the last frame it scanned has
 2 draws, and no frame of the scene is scanned after that. Without looks there is no verdict in ten minutes; with them it is there
 seconds after the scene, whatever the search does. Then: menus alone decide nothing, "no effect" wants more frames than "works",
-no look after the verdict or in a proven start, lists that are filled after their submit, lists that are gone, more lists than
+no look after the verdict or in a proven start, the depth tested draws (is the scene 960x540, or only a helper target of it), lists that are filled after their submit, lists that are gone, more lists than
 fit, a frame cut short, PM4_SIZES against the full walk. Broken copies have to fail.
 """
 import pathlib
@@ -151,13 +151,32 @@ static void b_rest(void)
             pm4_frame_begin(&f[k]); pm4_call_begin(&f[k]); pm4_walk_entry(&f[k], cmd[0], ncmd, 0); main_target_note(&f[k]);
             r[k][0] = g_main_w; r[k][1] = g_main_h; r[k][2] = g_main_draws; r[k][3] = g_main_nsizes;
         }
-        CHECK(!memcmp(r[0], r[1], 16) && r[0][2] == 500 && r[0][0] == k_rm_w[m], "mode %d: %ux%u %u %u / %ux%u %u %u", m, r[0][0], r[0][1], r[0][2], r[0][3], r[1][0], r[1][1], r[1][2], r[1][3]);
+        CHECK(!memcmp(r[0], r[1], 16) && r[0][2] == 500 && r[0][0] == k_rm_w[m] && !g_main_zdraws, "mode %d: %ux%u %u %u / %ux%u %u %u", m, r[0][0], r[0][1], r[0][2], r[0][3], r[1][0], r[1][1], r[1][2], r[1][3]);
+    }
+}
+/* the depth tested draws are counted in both walks: a scene of 960x540 or 1920x1080, and a helper target of the other size with more draws */
+static void depth(uint32_t w, uint32_t h, int on) { ctx(0x010, on ? 3u : 0u); ctx(0x012, on ? 0x1540000u : 0u); ctx(0x014, on ? 0x1540000u : 0u); ctx(0x016, (w / 8u - 1u) | (h + 7u) / 8u - 1u << 11); ctx(0x200, on ? 0x66u : 0u); }
+static void c_depth(void)
+{
+    static pm4_frame_t f[2];
+    for (int half = 0; half < 2; half++) {
+        const uint32_t w = half ? 960 : 1920, h = half ? 540 : 1080, ow = 2880 - w, oh = 1620 - h; uint32_t r[2][4];
+        cur = cmd[0]; ncmd = 0;
+        bind(0x1500000000ull, 2048, 2048); depth(2048, 2048, 1); draws(500); bind(0x1520000000ull, w, h); depth(w, h, 1); draws(200);
+        bind(0x1530000000ull, ow, oh); depth(ow, oh, 1); draws(30); depth(ow, oh, 0); draws(300);
+        for (int k = 0; k < 2; k++) {
+            f[k].mode = k ? PM4_SIZES : PM4_FULL; f[k].readable = look_readable; f[k].max_dwords = 1u << 24;
+            pm4_frame_begin(&f[k]); pm4_call_begin(&f[k]); pm4_walk_entry(&f[k], cmd[0], ncmd, 0); main_target_note(&f[k]);
+            r[k][3] = g_main_w; r[k][2] = gv_scene_target(&r[k][0], &r[k][1]);
+        }
+        CHECK(!memcmp(r[0], r[1], 16) && r[0][3] == ow && r[0][0] == w && r[0][1] / 8 == h / 8 && r[0][2] == 200, "scene %ux%u: %ux%u with %u depth tested draws, main %u / %ux%u %u %u", w, h, r[0][0], r[0][1], r[0][2], r[0][3], r[1][0], r[1][1], r[1][2], r[1][3]);
+        CHECK(rm_scene_half(r[1][0], r[1][1], r[1][2]) == half, "the rule");
     }
 }
 int main(int argc, char **argv)
 {
     g_talk = argc > 1; (void)argv;
-    a_case(); b_rest();
+    a_case(); b_rest(); c_depth();
     printf("%d failures\n", bad);
     return bad != 0;
 }
@@ -193,6 +212,7 @@ for name, a, b in (
     ("proven", " || (rm_proven(g_rm.r, g_rm.k, g_rm.mode) && (g_rm.r->ok & 1))) return 0;", ") return 0;"),
     ("too_seldom", "#define RM_LOOK_US 3000000u", "#define RM_LOOK_US 30000000u"),
     ("no_scans", "#define RM_NO_SCANS 3u", "#define RM_NO_SCANS 1u"),
+    ("depth", "if (r && zon) { r->zdraws++; r->wzdraws++; }", "if (r) { r->zdraws++; r->wzdraws++; }"),
     ("sizes", "if (r) { r->draws++; r->wdraws++; rt_area(r, &t[i]); }", "if (r) { r->draws++; r->w = t[i].d.pitch; r->h = t[i].w; }"),
 ):
     hit = [s.count(a) for s in (LOOK, SCAN, RMODE)]

@@ -22,6 +22,10 @@ G. Unreal 4, the order of the three ways: the code that reads the percentage whe
    costs that size only, a scene that stays at 1080p costs all, a page that does not open costs nothing; a menu whose
    1920x1080 target has the most draws does not count against it; the variable is not held on top of it.
 H. sizes, the texts of the row, where it is in the menu.
+J. Ultra Performance (960x540): a place that sizes the scan-out is never asked for it before a start at 1280x720 has seen that it
+   can be shown; the row says what comes next; a death, no effect, a refusal at half cost half only and the larger sizes stay
+   proven; Unreal's reader goes there at once; a 1080p scene with helper targets of 960x540 is no success; the modes 1..3 leave
+   the same record as before.
 I. the scan-out stays 1920x1080 and the scene alone gets the size: that works too. Only a frame of the scene decides (a menu
    does not, however long), in two scans that agree; a target that has the size by chance below a 1080p scene does not
    count; a game that is never scanned, or never shows a scene, does not hold up the search.
@@ -142,13 +146,15 @@ static struct { int render_mode; } g_cfg;
 static int g_is_neo = 0, g_bench_enabled = 0, g_adapt_early_crashes, g_adapt_oom_fg_off;
 static uint32_t g_flips, g_vo_submit_flips;
 static volatile int g_rm_trying;
-static struct { int state; uint32_t own_w, own_h; } g_ups;
+static struct { int state, half; uint32_t own_w, own_h; } g_ups;
+static int g_can;                       /* what ups_front_register finds out: a set below 1280x720 can be shown */
 static char g_app[8] = "01.00";
 static const char *gv_appver(void) { return g_app; }
 static uint32_t g_tw, g_th, g_td;
 static uint32_t g_scene_w, g_scene_h;   /* another target of the same frame */
 #define PM4RT_TSONLY 0x1000u
-typedef struct { uint32_t w, h, draws, flags; } pm4_rt_t;
+typedef struct { uint32_t w, h, draws, flags, zdraws; } pm4_rt_t;
+static uint32_t g_tz, g_sz;             /* depth tested draws of the two */
 typedef struct { pm4_rt_t rt[64]; uint32_t nrt, draws; } pm4_frame_t;
 @TARGET@
 static int g_every = 1;                 /* seconds from scan to scan */
@@ -159,8 +165,8 @@ static void scan_frame(void)            /* a shadow map, the target with the mos
     static int s;
     if (!g_tw || g_noscan || ++s % g_every) return;
     f.nrt = 4; f.draws = g_td;
-    f.rt[0] = (pm4_rt_t){ 2048, 2048, 900, 0 }; f.rt[1] = (pm4_rt_t){ g_tw, g_th, 30, 0 };
-    f.rt[2] = (pm4_rt_t){ g_scene_w, g_scene_h, g_scene_w ? 10 : 0, 0 }; f.rt[3] = (pm4_rt_t){ 1280, 720, 40, PM4RT_TSONLY };
+    f.rt[0] = (pm4_rt_t){ 2048, 2048, 900, 0, 900 }; f.rt[1] = (pm4_rt_t){ g_tw, g_th, 30, 0, g_tz };
+    f.rt[2] = (pm4_rt_t){ g_scene_w, g_scene_h, g_scene_w ? 10 : 0, 0, g_sz }; f.rt[3] = (pm4_rt_t){ 1280, 720, 40, PM4RT_TSONLY };
     main_target_note(&f);
 }
 static void classic_memo_path(char *p, size_t cap) { snprintf(p, cap, LOG_DIR "/classic-%s.auto", g_title_id); }
@@ -202,7 +208,7 @@ static void start(int mode)                           /* plugin_load */
     memset(&g_rs, 0, sizeof(g_rs)); memset(&g_rs_cmd, 0, sizeof(g_rs_cmd)); memset(&g_rs_ue, 0, sizeof(g_rs_ue));
     g_rs_ue_done = 0; g_rs_ue_val = 0; g_rs_ue_read = 0; g_scene_w = g_scene_h = 0; g_rs_file = 0; g_rs_fd = -1;
     memset(&g_rm, 0, sizeof(g_rm)); g_rm.k = g_rm.result = g_rm.last = -1;
-    memset(&g_ups, 0, sizeof(g_ups)); memset(&g_bx, 0, sizeof(g_bx));
+    memset(&g_ups, 0, sizeof(g_ups)); memset(&g_bx, 0, sizeof(g_bx)); g_ups.half = g_can;
     g_rm_trying = g_ups_auto = 0; g_flips = g_vo_submit_flips = 0; g_tw = g_th = g_td = 0; g_main_w = g_main_h = g_main_draws = g_main_nsizes = g_main_scans = 0;
     g_writes = g_mprotect = g_modlists = 0; g_order[0] = 0;
     g_cfg.render_mode = mode;
@@ -366,7 +372,7 @@ static void e_record(void)
         snprintf(t, sizeof(t), "%s%s", good, good); size_t n = strlen(t);
         for (int j = 0; j <= rand() % 4; j++) t[(size_t)rand() % n] = (char)(1 + rand() % 255);
         RmRec r[RM_LINES]; int m = rm_read(t, g_title_id, r);
-        for (int j = 0; j < m; j++) CHECK(r[j].pick >= -1 && r[j].pick < RS_MAX && r[j].open < RS_MAX && r[j].mode >= 0 && r[j].mode <= 3 && r[j].ntried <= RM_TRIED, "damaged copy %d", i);
+        for (int j = 0; j < m; j++) CHECK(r[j].pick >= -1 && r[j].pick < RS_MAX && r[j].open < RS_MAX && r[j].mode >= 0 && r[j].mode <= 4 && r[j].ntried <= RM_TRIED, "damaged copy %d", i);
         if (i < 2000) { fs_put(REC, t); start(3); CHECK(!touched() || g_rm.k >= 0, "damaged copy %d", i); }
     }
     snprintf(g_title_id, sizeof(g_title_id), "TITLE00002"); snprintf(t, sizeof(t), LOG_DIR "/rmode-%s.txt", g_title_id);
@@ -384,8 +390,8 @@ static void e_record(void)
     clean(); g_readonly = 1; start(3); CHECK(!touched() && !g_ups_auto && !g_rm_trying, "a record that cannot be written");
     /* the longest record fits */
     RmRec r[RM_LINES]; memset(r, 0, sizeof(r));
-    for (int i = 0; i < RM_LINES; i++) { r[i].list = 0xFFFFFFFFu; snprintf(r[i].app, 8, "99.999"); r[i].none = 1; r[i].pick = r[i].open = 359; r[i].ok = 15; r[i].mode = 3; r[i].again = 99; r[i].crash = 9007199254740991LL;
-        for (int j = 0; j < RM_TRIED; j++) { r[i].tried[j].k = (uint16_t)(344 + j); r[i].tried[j].why = 15; } r[i].ntried = RM_TRIED; }
+    for (int i = 0; i < RM_LINES; i++) { r[i].list = 0xFFFFFFFFu; snprintf(r[i].app, 8, "99.999"); r[i].none = 1; r[i].pick = r[i].open = 359; r[i].ok = 63; r[i].mode = 4; r[i].again = 99; r[i].crash = 9007199254740991LL;
+        for (int j = 0; j < RM_TRIED; j++) { r[i].tried[j].k = (uint16_t)(344 + j); r[i].tried[j].why = 31; } r[i].ntried = RM_TRIED; }
     CHECK(rm_write(t, RM_TEXT, "TITLE00001", r, RM_LINES) > 0, "the longest record");
     RmRec q[RM_LINES]; CHECK(rm_read(t, "TITLE00001", q) == RM_LINES && !memcmp(&q[3], &r[3], sizeof(r[0])), "and comes back the same");
 }
@@ -551,16 +557,79 @@ static void i_scene(void)
     /* a crash on trial is still a death */
     s_start(3); k = g_rm.k; frames(60, 1920, 1080, 0, 0, 40); fs_put(CRASH, "report"); start(3); CHECK(g_rm.k != k && rm_why(&g_rm.rec[0], k) == 1 << 3, "died in the menu: %s", fs_get(REC));
 }
+/* a record as the modes 1..3 leave it */
+static int plain(void) { RmRec r = now(); int ok = !(r.ok & 48); for (int i = 0; i < r.ntried; i++) ok &= r.tried[i].why < 16; return ok; }
+static void j_half(void)
+{
+    static const char *step = "1280x720 works, restart for 960x540", *not = "960x540 not possible, draws 1280x720", *works = "it works: the game draws 960x540", *trial = "testing, play on for about a minute";
+    RmRec r;
+#define AT(w, h) (size_at(VAR, 0) == (w) && size_at(VAR, 1) == (h))
+    for (int m = 1; m <= 3; m++) { clean(); image(1, 0); game(VAR, 0, 0, 0); g_can = 1; start(m); play(100); start(m); play(100); CHECK(plain() && g_rm.want == m, "mode %d leaves no trace of half: %s", m, fs_get(REC)); }
+    /* nothing known: 1280x720 first, then half, then proven */
+    clean(); start(4); CHECK(AT(1280, 720) && g_rm_trying && row_ok(4, trial) && row_ok(3, "restart the game to use it"), "the first start: %s", fs_get(REC));
+    play(60); r = now(); CHECK(r.pick == VAR && r.ok == (RM_ROOM | 1 << 3 | 1) && r.mode == 3 && row_ok(4, step), "it can be shown: %s", fs_get(REC));
+    start(4); CHECK(AT(960, 540) && g_rm_trying && g_ups_auto && now().mode == 4 && row_ok(4, trial), "the second start: %s", fs_get(REC));
+    CHECK(play(60) && now().ok == (RM_ROOM | 1 << 4 | 1 << 3 | 1) && row_ok(4, works), "works: %s", fs_get(REC));
+    start(4); CHECK(AT(960, 540) && !g_rm_trying && row_ok(4, works), "proven"); play(60);
+    g_round = 8; start(4); play(60); CHECK(g_ups.own_h == 544 && now().pick == VAR, "a game that rounds 540 up to 544"); g_round = 1;
+    CHECK(rm_effect(4, 960, 544, 0, 0, 0) && !rm_effect(4, 1280, 720, 0, 0, 0), "the size");
+    start(3); CHECK(AT(1280, 720) && !g_rm_trying, "and back to Performance"); play(60); start(0); CHECK(!touched() && row(0) == OPT_RM_OPEN, "off");
+    /* the memory is not there: half is never asked for, start after start */
+    clean(); g_can = 0; for (int i = 0; i < 4; i++) { start(4); CHECK(AT(1280, 720), "start %d", i); play(60); CHECK(row_ok(4, not) && plain(), "start %d: %s", i, fs_get(REC)); }
+    CHECK(!opt_wants_restart((OptStat){ 0, not }) && opt_wants_restart((OptStat){ 0, step }), "only one of the two asks for a restart");
+    /* it was there once and is not any more: this start dies, the next one is at 1280x720 for good */
+    clean(); g_can = 1; start(3); play(60); CHECK(plain(), "Performance first");
+    start(4); CHECK(AT(1280, 720) && !g_rm_trying && row_ok(4, trial), "a proven size, nothing known about half: %s", fs_get(REC)); play(60); CHECK(row_ok(4, step), "now known");
+    start(4); CHECK(AT(960, 540), "half"); crashes = 1 << VAR; CHECK(!play(60), "dies"); crashes = 0;
+    start(4); CHECK(AT(1280, 720) && !g_rm_trying && rm_why(g_rm.r, VAR) == 1 << 4 && row_ok(4, not), "after a death at half: %s", fs_get(REC)); play(60);
+    CHECK(row_ok(4, not) && now().pick == VAR && (now().ok & (1 << 3)), "Performance stays proven: %s", fs_get(REC));
+    start(4); CHECK(AT(1280, 720), "not again"); play(60);
+    for (int m = 3; m >= 1; m--) { start(m); CHECK(size_at(VAR, 0) == k_rm_w[m], "mode %d is not touched by it", m); play(60); CHECK(now().ok >> m & 1, "mode %d", m); }
+    /* hangs without a frame, and three starts closed early */
+    clean(); start(4); play(60); start(4); CHECK(AT(960, 540), "half"); hangs = 1 << VAR; play(20); hangs = 0; start(4); CHECK(AT(1280, 720) && row_ok(4, not), "no frame: %s", fs_get(REC));
+    clean(); start(4); play(60); for (int i = 0; i < 3; i++) { start(4); CHECK(AT(960, 540), "closed early, start %d", i); play(12); } start(4); CHECK(AT(1280, 720) && now().pick == VAR, "three times without a verdict: %s", fs_get(REC));
+    /* it dies at 1280x720: the next place, never half */
+    clean(); crashes = 1 << VAR; start(4); CHECK(!play(60), "dies"); start(4); CHECK(g_rm.k == MOVABS && size_at(MOVABS, 0) == 1280 && rm_why(g_rm.r, VAR) == 1 << 3, "the search goes on at 1280x720: %s", fs_get(REC)); crashes = 0;
+    /* nothing works at all */
+    clean(); game(99, 0, 0, 0); int n = 0; for (int i = 0; i < 12; i++) { start(4); n += touched(); g_ups.own_w = 1920; g_ups.own_h = 1080; g_tw = 1920; g_th = 1080; g_td = 900; for (int s = 0; s < 60; s++) sec(30); }
+    CHECK(n == RM_MAX_TRIES && row_ok(4, "does not work in this game, set Off"), "%d starts, %s", n, fs_get(REC));
+    /* the scene alone: frames of a 1080p scene have helper targets of the size, one of them with the most draws */
+    for (int k = 0; k < 4; k++) {
+        s_start(4); frames(60, 1280, 720, 1920, 1080, 900); CHECK(row_ok(4, step), "the scene alone can always be shown, also without memory: %s", fs_get(REC));
+        start(4); g_ups.own_w = 1920; g_ups.own_h = 1080; CHECK(g_rm.mode == 4 && g_rm_trying, "half");
+        g_tz = k == 0 ? 60 : k == 1 ? 300 : 0; g_sz = k == 0 ? 400 : k == 1 ? 63 : 0;
+        if (k == 2) frames(200, 960, 540, 0, 0, 900);       /* no depth tested draws at all: says nothing */
+        else if (k == 3) { g_tz = 64; frames(60, 976, 556, 1920, 1080, 128); }
+        else frames(60, 960, 540, 1920, 1080, 900);
+        g_tz = g_sz = 0;
+        if (k == 0) { CHECK(!g_rm.result && now().pick >= 0 && now().ok == (RM_ROOM | 1 << 3 | 1) && row_ok(4, "no effect yet, restart to try again"), "helper targets are no success: %s", fs_get(REC)); start(4); CHECK(g_rm.mode == 3 && !g_rm_trying && row_ok(4, not), "back at 1280x720: %s", fs_get(REC)); }
+        else if (k == 2) CHECK(g_rm.result < 0, "no scene, no verdict");
+        else CHECK(g_rm.result == 1 && (now().ok & 1 << 4) && row_ok(4, works), "the scene has the size (%d): %s", k, fs_get(REC));
+    }
+    CHECK(rm_scene_half(960, 540, 63) == -1 && rm_scene_half(1920, 1080, 64) == 0 && rm_scene_half(977, 540, 900) == 0 && rm_scene_half(943, 540, 900) == 0 && rm_scene_half(960, 557, 900) == 0 && rm_scene_half(944, 524, 64) == 1, "the rule");
+    /* Unreal: at once */
+    for (int k = 0; k < 3; k++) {
+        reader_image(); g_can = 0; start(4); CHECK(reads() == 50.0f && !g_ups_auto && row_ok(4, trial), "50 percent: %.1f", reads());
+        if (k == 2) { CHECK(!uplay(60, 1 << 4, 0), "dies"); }
+        else { g_sz = 500; g_tz = 40; uplay(60, 0, k); CHECK(g_rm.result == !k && row_ok(4, k ? "no effect yet, restart to try again" : works), "k %d: %s", k, fs_get(REC)); }
+        g_sz = g_tz = 0; start(4);
+        if (!k) CHECK(reads() == 50.0f && !g_rm_trying, "proven");
+        else { CHECK(reads() == 66.666664f && row_ok(4, trial), "67 percent after it: %s", fs_get(REC)); uplay(60, 0, 0); CHECK((now().ok & (1 << 3)) && row_ok(4, not), "works: %s", fs_get(REC)); start(3); CHECK(reads() == 66.666664f && !g_rm_trying, "Performance proven"); }
+    }
+    clean(); image(1, 0); name16(0x3000, "r.ScreenPercentage"); rip(0x1000, "488d3d", DATA + 0x200); rip(0x1007, "488d35", 0x3000);
+    start(4); float *v = unreal(); sec(30); CHECK(v[0] == 50.0f && row_ok(4, "it works: the game draws at 50 percent"), "the held variable: %.1f", v[0]);
+    g_can = 0;
+}
 static void h_menu(void)
 {
-    static const char *name[4] = { "Off", "Quality", "Balanced", "Performance" };
-    for (int m = 1; m <= 3; m++) {
+    static const char *name[5] = { "Off", "Quality", "Balanced", "Performance", "Ultra Perf." };
+    for (int m = 1; m <= 4; m++) {
         CHECK(k_rm_w[m] * 9 == k_rm_h[m] * 16, "mode %d is 16:9 to the pixel", m);
         uint32_t pitch = (k_rm_w[m] + 127u) & ~127u, rows = (k_rm_h[m] + 63u) & ~63u;
         CHECK(ups_size_ok(k_rm_w[m], k_rm_h[m], pitch) && pitch * rows < 1920u * 1088u, "mode %d: %ux%u for the upscaler and in the game's 1080p memory", m, pitch, rows);
         CHECK(m == 1 || k_rm_w[m] < k_rm_w[m - 1], "smaller step by step");
     }
-    for (int rm = OPT_RM_HIDDEN; rm <= OPT_RM_FILE; rm++) for (int m = 0; m < 4; m++) for (int b = 0; b < 4; b++) {
+    for (int rm = OPT_RM_HIDDEN; rm <= OPT_RM_NOHALF; rm++) for (int m = 0; m < 5; m++) for (int b = 0; b < 5; b++) {
         OptState s; memset(&s, 0, sizeof(s)); s.render_mode = m; s.rm = rm; s.rm_boot = b;
         char t[64]; opt_row_detail(t, sizeof(t), OPT_ROW_RENDER, opt_row_stat(&s, OPT_ROW_RENDER));
         CHECK(strlen(t) <= 38, "\"%s\"", t);
@@ -576,7 +645,7 @@ static void h_menu(void)
 int main(int argc, char **argv)
 {
     g_talk = argc > 1; (void)argv;
-    a_off(); b_search(); c_proven(); d_closed(); e_record(); f_flags(); g_unreal(); g_reader(); i_scene(); h_menu();
+    a_off(); b_search(); c_proven(); d_closed(); e_record(); f_flags(); g_unreal(); g_reader(); i_scene(); j_half(); h_menu();
     printf("%d failures\n", bad);
     return bad != 0;
 }
@@ -614,6 +683,14 @@ for name, a, b in (
     ("scene_scans", "(!alone || draws < 128u || scans != g_rm.from)", "1"),
     ("scene_noscan", "if (good < 0 && !draws && flips >= 4u * RM_FLIPS) good = 0;", ""),
     ("reader_upscaler", "    if (rm_is_reader(&g_rs)) {\n        STAGE", "    g_ups_auto = 1;\n    if (rm_is_reader(&g_rs)) {\n        STAGE"),
+    ("half_first", "(rm_is_reader(l) || (r->pick >= 0 && (r->ok & RM_ROOM)))", "1"),
+    ("half_room", "g_ups.own_w == UPS_OUT_W || g_ups.half ? RM_ROOM : 0", "RM_ROOM"),
+    ("half_helper", "good = rm_scene_half(w, h, z);", "(void)z;"),
+    ("half_few", "if (zdraws < RM_ZDRAWS) return -1;", ""),
+    ("half_costs", "rm_mark(r, k, mode == RM_HALF ? RM_HALF : 0);", "rm_mark(r, k, 0);"),
+    ("half_loses", "if (mode == RM_HALF) r->ok &= ~(1 << RM_HALF);\n        else if", "if"),
+    ("half_next", "const int next = g_rm.mode == RM_HALF ? RM_HALF - 1 : g_rm.mode;", "const int next = g_rm.mode;"),
+    ("half_trace", "if (g_rm.want == RM_HALF && g_rm.mode != RM_HALF &&", "if (g_rm.mode != RM_HALF &&"),
     ("verdict", "return draws < 128u || (t_w <= so_w + 16u && t_h <= so_h + 16u);", "return 1;"),
 ):
     assert RMODE.count(a) == 1, name
@@ -627,11 +704,11 @@ load = MAIN[MAIN.index("load_early_adapt_cfg();"):]
 order = [load.index(x) for x in ("rm_last_start();", "beta_exp_heal();", "safe_marker(0)", "rs_boot();")]
 for ok, what in (
     (order == sorted(order), "plugin_load: the last start is settled before the self-healers, the image changed after them"),
-    ('strcmp(key, "render_mode") == 0) c->render_mode = (val >= 1 && val <= 3) ? val : 0;' in MAIN, "the config key"),
+    ('strcmp(key, "render_mode") == 0) c->render_mode = (val >= 1 && val <= 4) ? val : 0;' in MAIN, "the config key"),
     ("g_cfg.render_mode   = c.render_mode;" in MAIN, "the early config"),
     (re.search(r"c->render_mode\s+= 0;", MAIN), "off by default"),
     ('if (c.render_mode) fprintf(f, "render_mode = %d\\n", c.render_mode);' in MAIN, "the menu's save"),
-    ("case OPT_ROW_RENDER: c->render_mode = (c->render_mode + (dir > 0 ? 1 : 3)) & 3; break;" in MAIN, "left / right"),
+    ("case OPT_ROW_RENDER: c->render_mode = (c->render_mode + (dir > 0 ? 1 : 4)) % 5; break;" in MAIN, "left / right"),
     (MAIN.count("opt_menu_add_render(vis, nvis, os.rm)") == 3, "the row is drawn and counted the same way"),
     ("if (g_rs_cmd.mode == 2) attr = rs_scanout_note(attr, &rs_attr);" in MAIN, "1440x810 is a size of a tag start too: only that start may change it"),
     ("} else if (RM_TRYING) {" in read("debug_hooks.h"), "a crash on trial adapts nothing"),

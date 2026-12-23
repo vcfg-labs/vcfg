@@ -15,6 +15,8 @@ console calls.
      its place in the pool of the console logs, against the motion pairs
   H. sizes VideoOut refuses: the rows a game rounds up are left out on the screen and in the pass; any other size goes to the
      screen as 1280x720 with a second pass; the game sees no error it would not get anyway; off = one call as before
+     below 1280x720 no size VideoOut takes fits into the game's buffers: ours of 1280x720, when the memory is there; g_ups.half
+     says it in a start at a larger size
   I. VOPROBE (dev): every size once, the game's sets untouched, nothing left registered or allocated
 """
 import json
@@ -105,7 +107,7 @@ static void io(int file, const char *t) { f_file = file; strcpy(f_text, t); f_no
 static int f_skip = -1;   /* a slot the GPU never runs */
 static void finish(void) { for (uint32_t s = 0; s < UPS_SLOTS; s++) { if ((int)s == f_skip) continue; uint64_t *t = (uint64_t *)(g_ups.ctl + UPS_SLOTS_OFF + s * UPS_SLOT_BYTES + 0x80); if (!t[3]) { t[0] = 1000; t[1] = 1500; t[2] = t[3] = 1; } } }
 /* VideoOut of the console logs: 16:9 only, not under 1280x720; f_min = the only size it takes; pitches */
-static int f_only, f_pitch;
+static int f_only, f_pitch; static size_t f_left;   /* DirectMemory free in a SHARED start */
 static int32_t rule(int32_t start, void *const *ad, int32_t n, const VoAttr *a) {
     if (a->width * 9u != a->height * 16u || a->width < 1280u) return (int32_t)0x80290005;
     if (f_only && a->width != 1280u) return (int32_t)0x80290005;
@@ -231,7 +233,7 @@ int main(int argc, char **argv)
         ck(ups_rows(1440, 812) == 810 && ups_rows(1440, 816) == 810 && ups_rows(1600, 904) == 900 && ups_rows(1408, 800) == 792, "rows: what a game rounds up is left out");
         ck(ups_rows(1280, 720) == 720 && ups_rows(1440, 810) == 810 && ups_rows(1440, 808) == 808 && ups_rows(1280, 736) == 736 && ups_rows(1366, 768) == 768 && ups_rows(1280, 800) == 800, "rows: 16:9, fewer rows, 16 rows more, other shapes stay");
 #define SZ(w_, h_, p_) (VoAttr){ 0x80000000u, 0, 0, (w_), (h_), (p_), 0, 0, 0 }
-#define START(A, sh) (memset(&g_ups, 0, sizeof(g_ups)), g_ups.c100 = 80, f_file = 1, strcpy(f_text, "80"), g_safe = 1, f_flex = 0x10000000u, f_free = (sh) ? 0 : 0x40000000u, f_reg = 0, \
+#define START(A, sh) (memset(&g_ups, 0, sizeof(g_ups)), g_ups.c100 = 80, f_file = 1, strcpy(f_text, "80"), g_safe = 1, f_flex = 0x10000000u, f_free = (sh) ? f_left : 0x40000000u, f_reg = 0, \
         g_ups_pool_va = 0, ad = gad, at = &(A), ups_front_register(7, 0, &ad, 2, &at), g_buf[0] = (uintptr_t)ad[0], g_buf[1] = (uintptr_t)ad[1])
 #define TAB(o) ((const uint32_t *)(g_ups.ctl + UPS_SLOTS_OFF + (g_ups.seq % UPS_SLOTS) * UPS_SLOT_BYTES + (o)))
 #define SEES(t, a, w, h, p, b, ow, oh, op) ((t)[0] == (uint32_t)((uintptr_t)(a) >> 8) && ((t)[2] & 0x3FFF) == (w) - 1 && ((t)[2] >> 14 & 0x3FFF) == (h) - 1 && ((t)[4] >> 13 & 0x3FFF) == (p) - 1 \
@@ -273,6 +275,22 @@ int main(int argc, char **argv)
         ck(vo_register_raw(7, 0, gad, 2, &b812) == (int32_t)0x80290005 && f_reg == 1, "off: one call, VideoOut's answer");
         g_ups_auto = 1; f_reg = 0; ck(vo_register_raw(7, 0, gad, 2, &b812) == 1 && f_reg == 2 && f_reg_ad[1] == gad[1] && f_reg_attr.height == 810 && f_reg_attr.pitchInPixel == 1536, "render mode without room for our buffers: the game's set without the 2 rows");
         f_reg = 0; ck(vo_register_raw(7, 0, gad, 2, &q900) == 1 && f_reg == 1 && vo_register_raw(7, 0, gad, 2, &odd) < 0 && f_reg == 2, "and no second call where there is nothing to leave out");
+        /* half the size: no size VideoOut takes fits into the game's buffers */
+        VoAttr h540 = SZ(960, 540, 1024), h544 = SZ(960, 544, 1024); const size_t need = 2 * (size_t)UPS_SMALL_BYTES + UPS_KEEP_SMALL;
+        f_rule = rule; START(h540, 0); ck(!g_ups.shared && g_ups.half == 1 && vo_register_raw(7, 0, ad, 2, at) == 1 && f_reg == 1 && f_reg_attr.width == 1920, "960x540, registered as ours: VideoOut never sees it");
+        for (int k = 0; k < 3; k++) {
+            f_left = k == 2 ? 0x1800000 : need; START(*(k == 1 ? &h544 : &h540), 1); const int half = g_ups.half; int al = f_alloc; rc = vo_register_raw(7, 0, ad, 2, at);
+            uint8_t *own = g_ups.flow[0]; e = !(half == 1 && g_ups.shared && rc == 1 && f_reg == 2 && f_alloc == al + 1 && f_free == f_left - 2 * (size_t)UPS_SMALL_BYTES && f_reg_ad[0] == own && f_reg_ad[1] == own + UPS_SMALL_BYTES
+                && own != gad[0] && !((uintptr_t)own & 0xFFFF) && f_reg_attr.width == 1280 && f_reg_attr.height == 720 && f_reg_attr.pitchInPixel == 1280 && f_reg_attr.format == h540.format);
+            finish(); n = 2; e |= ups_front_take(&L, 7, &n, D, S, C, CS, 1) != 1 || !SEES(TAB(0), gad[1], 960, 540, 1024, g_ups.fdst[1], 1920, 1080, 1920) || !SEES(TAB(UPS_SLOT_T2), g_ups.fdst[1], 1920, 1080, 1920, own + UPS_SMALL_BYTES, 1280, 720, 1280);
+            ck(!e, k == 0 ? "shared, 960x540: buffers of ours of 1280x720 go to VideoOut, every pass ends in the one of its index" : k == 1 ? "the same for 960x544, 540 rows of it" : "the same with the memory CUSA13801 has left");
+            /* the game registers again: the same buffers; then a size that fits into its own */
+            ad = gad; at = &h540; al = f_alloc; ups_front_register(7, 0, &ad, 2, &at); g_buf[0] = (uintptr_t)ad[0]; ck(vo_register_raw(7, 0, ad, 2, at) == 1 && f_alloc == al && f_reg_ad[0] == own && g_ups.half == 1, "a second registration takes no more memory");
+            f_only = 1; ad = gad; at = &b810; ups_front_register(7, 0, &ad, 2, &at); vo_register_raw(7, 0, ad, 2, at); finish(); n = 2; ups_front_take(&L, 7, &n, D, S, C, CS, 1); f_only = 0;
+            ck(f_reg_ad[1] == gad[1] && f_reg_attr.pitchInPixel == 1536 && SEES(TAB(UPS_SLOT_T2), g_ups.fdst[1], 1920, 1080, 1920, gad[1], 1280, 720, 1536), "and a refused larger set is shown in the game's buffers again");
+        }
+        f_left = need - 1; START(h540, 1); { int al = f_alloc; ck(!g_ups.half && vo_register_raw(7, 0, ad, 2, at) == (int32_t)0x80290005 && f_reg == 1 && f_alloc == al, "shared, 960x540, one byte short: nothing taken, VideoOut's answer"); }
+        START(p720, 1); ck(!g_ups.half, "1280x720 with that memory: half is not possible"); f_left = need; START(p720, 1); ck(g_ups.half == 1 && vo_register_raw(7, 0, ad, 2, at) == 1 && f_reg == 1 && !g_ups.flow[0], "with a byte more it is, and nothing is taken for it"); f_left = 0;
         f_rule = NULL; return bad; }
     if (mode == 7) {   /* I: the probe */
         static uint8_t gb[3][64]; void *const gad[3] = { gb[0], gb[1], gb[2] }; VoAttr full1080 = { 0x80000000u, 0, 0, 1920, 1080, 1920, 0, 0, 0 }, small720 = { 0x80000000u, 0, 0, 1280, 720, 1280, 0, 0, 0 };
