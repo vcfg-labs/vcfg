@@ -324,13 +324,13 @@ static uint32_t neo_clue(uintptr_t at, uintptr_t lo, uintptr_t hi, const GiImp *
 }
 static uint32_t neo_bar(uintptr_t at, uintptr_t lo, uintptr_t hi, const GiImp *im)   // why the place is not to be tried, 0 = nothing seen
 {
-    static const uint16_t big[3][2] = { { 3840, 2160 }, { 3200, 1800 }, { 2560, 1440 } };
+    static const uint16_t big[4][2] = { { 3840, 2160 }, { 3200, 1800 }, { 2560, 1440 }, { 1920, 2160 } };   // the last: 3840x2160 by halves (checkerboard)
     uintptr_t from, to;
     uint32_t bar = 0;
     neo_func(at, lo, hi, &from, &to);
     for (; from + 8u <= to; from++) {
         const uint32_t v = rs_u32((const uint8_t *)from);
-        for (int i = 0; i < 3; i++) for (uintptr_t h = from; v == big[i][0] && h + 4u <= to && h < from + 32u; h++) if (rs_u32((const uint8_t *)h) == big[i][1]) bar |= NEO_SIZE;
+        for (int i = 0; i < 4; i++) for (uintptr_t h = from; v == big[i][0] && h + 4u <= to && h < from + 32u; h++) if (rs_u32((const uint8_t *)h) == big[i][1]) bar |= NEO_SIZE;
         if (neo_import((const uint8_t *)from, lo, hi, im) >= NEO_I_VIDEO) bar |= NEO_VIDEO;
     }
     return bar;   // the width with its height behind it: one of them alone is an offset as well

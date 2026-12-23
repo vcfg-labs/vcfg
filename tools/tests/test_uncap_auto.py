@@ -181,6 +181,7 @@ static volatile int g_out_hz = 120, g_st_fg_on = 1, g_hw_flip_rate_applied = 0;
 static uint32_t g_em = 2;
 static int g_planner;
 #define VCFG_EFF_MULT_NOW() g_em
+#define FPS_LOCK_MAX 60
 static int player_lock(void) { return g_cfg.fps_lock > 0 ? g_cfg.fps_lock : 60; }
 static int slotplan_on(void) { return g_planner != 0; }
 static uint32_t slotplan_n_min(void) { return (uint32_t)g_planner; }
@@ -466,11 +467,13 @@ static void c_first(void)
         if (how == 8) g_lock_late = 1;
         if (how == 9) g_cfg.fps_lock = 35;
         for (int i = 0; i < 60; i++) sec(30);
-        CHECK(how == 9 ? now().ref == 300 : !g_writes && row_ok(1, how == 2 || how == 3 ? "set the FPS lock above 30" : "set 120 Hz and x2"), "held by the plugin, %d: %s", how, fs_get(REC));
+        CHECK(how == 9 ? now().ref == 300 : !g_writes && row_ok(1, how == 2 || how == 3 ? "set the FPS lock to 60" : how == 5 ? "set the output to 120 Hz" : "set 120 Hz and x2"), "held by the plugin, %d: %s", how, fs_get(REC));
         plugin(); secs(25, 30); CHECK(now().ref == 300, "free again, %d", how);
     }
     static const struct { int hz, em, fg, rate; } ok[] = { { 120, 2, 1, 0 }, { 120, 3, 1, 0 }, { 100, 2, 1, 0 }, { 60, 2, 0, 0 }, { 60, 4, 0, -1 }, { 120, 2, 0, 1 }, { 120, 2, 0, 2 } };
-    for (size_t i = 0; i < sizeof(ok) / sizeof(ok[0]); i++) { plugin(); g_out_hz = ok[i].hz; g_em = (uint32_t)ok[i].em; g_st_fg_on = ok[i].fg; g_hw_flip_rate_applied = ok[i].rate; CHECK(!ua_held(), "not held, %d", (int)i); }
+    for (size_t i = 0; i < sizeof(ok) / sizeof(ok[0]); i++) { plugin(); g_out_hz = ok[i].hz; g_em = (uint32_t)ok[i].em; g_st_fg_on = ok[i].fg; g_hw_flip_rate_applied = ok[i].rate; CHECK(!ua_held(300), "not held, %d", (int)i); }
+    static const int lk[][3] = { { 30, 300, 2 }, { 33, 300, 2 }, { 35, 300, 0 }, { 40, 400, 2 }, { 43, 400, 2 }, { 45, 400, 0 }, { 60, 569, 0 }, { 59, 569, 2 } };
+    for (int i = 0; i < 8; i++) { plugin(); g_cfg.fps_lock = lk[i][0]; CHECK(ua_held(lk[i][1]) == lk[i][2], "lock %d, limit %d", lk[i][0], lk[i][1]); }
     /* nothing to try: known at once, without a single start */
     clean(0, 0); start(); CHECK(now().none == 1 && !touched() && row_ok(1, "does not work in this game, set Off"), "no candidate: %s", fs_get(REC));
     start(); play(60); CHECK(!g_modlists && !g_writes && row_ok(1, "does not work in this game, set Off"), "and not scanned again");
@@ -642,7 +645,7 @@ static void g_others(void)
     clean(3, 1); reference(); start2(1, 3); CHECK(g_rm_trying && !told() && g_ua.st == OPT_UC_WAIT && row_ok(1, "waits for the Render scale test"), "measured already: it waits"); play(60);
     start2(1, 3); CHECK(told() == 1 && g_ups_auto && g_ua_trying, "both"); play(60); CHECK(now().pick == 0, "%s", fs_get(REC));
     start2(1, 0); play(60); CHECK(now().pick == 0, "without the render size the scan-out is not larger than the game's own: %s", fs_get(REC));
-    start2(1, 1); CHECK(g_rm_trying && !told() && g_ua.st == OPT_UC_WAIT, "another size on trial: the proven answer waits too"); play(60); start2(1, 1); CHECK(told() == 1 && !g_rm_trying, "and is back");
+    start2(1, 1); CHECK(g_rm_trying && !told() && g_ua.st == OPT_UC_WAIT, "another size on trial: the proven answer waits too"); play(60); CHECK(!g_rm_trying && row_ok(1, "restart the game to use it"), "proven, and not in force here"); start2(1, 1); CHECK(told() == 1 && !g_rm_trying, "and is back");
     clean(3, 1); start2(1, 3); play(60); start2(1, 3); play(14); g_tw = 1920; g_th = 1080; secs(30, 60); CHECK(!(now().why[0] & UA_SIZE), "a scene at the game's own size is not the Pro's");
     /* a death on trial does not cost the proven render size anything */
     clean(3, 4); G.crash = 3; start2(1, 3); play(60);
@@ -695,6 +698,7 @@ static void gsec(void)
     const double most = Q.limited > 1 ? 100000.0 / Q.limited : 333.3;                  /* 330 = 33.0 */
     if (Q.limited && t < most) t = most;
     if (Q.engine && engine_fps() > 0.0 && t < 10000.0 / engine_fps()) t = 10000.0 / engine_fps();
+    if (player_lock() < 60 && t < 10000.0 / player_lock()) t = 10000.0 / player_lock();
     if (on && Q.rate) t = 100000.0 / Q.rate;                                          /* as it was on the console */
     Q.off += !on;
     for (int i = 0; i < 100; i++) {
@@ -897,6 +901,30 @@ static void j_engine(void)
     /* a render size on trial goes first, and in the same start the engine's limit follows */
     egame(3, 2, 33.0f); estart(1, 3); CHECK(g_rm_trying && row_ok(1, "waits for the Render scale test"), "waits"); int s = 0; while (g_rm_trying && s++ < 100) { eplay(1); CHECK(own_now(), "not before its verdict"); } eplay(60); CHECK(s < 60 && free_now() && now().pick == UA_ENGINE && g_rm.result == 1, "both in one start, %d s: %s%s", s, fs_get(REC), fs_get(RREC)); printf("  Render scale and the engine's limit: both proven in the first start\n");
     estart(1, 3); eplay(3); CHECK(free_now() && g_ups_auto && !g_rm_trying && !g_ua_trying, "both from then on");
+    /* the size is changed in the running game while the engine's limit is on trial: one at a time, and only the size is blamed */
+    for (int dies = 0; dies < 2; dies++) {
+        egame(3, 2, 33.0f); estart(1, 0); eplay(33); CHECK(free_now() && g_ua_trying, "on trial"); g_rm_trying = 1; eplay(2); CHECK(own_now() && !g_ua_trying && now().open == -1 && row_ok(1, "waits for the Render scale test"), "the size first: %s", fs_get(REC)); eplay(100); CHECK(own_now(), "as long as it takes");
+        if (dies) { fs_put(CRASH, "a"); estart(1, 0); CHECK(!now().why[UA_ENGINE], "not its fault: %s", fs_get(REC)); }
+        g_rm_trying = 0; eplay(50); CHECK(free_now() && now().pick == UA_ENGINE, "then it goes on: %s", fs_get(REC));
+    }
+    /* a lock at the engine's limit: nothing can be seen, so nothing is said */
+    egame(3, 2, 40.0f); g_cfg.fps_lock = 40; estart(1, 0); g_cfg.fps_lock = 40; eplay(400); CHECK(!now().why[UA_ENGINE] && now().pick == -1 && g_ua_trying && !Q.pauses && row_ok(1, "set the FPS lock to 60"), "40 and 40: %s", fs_get(REC)); g_cfg.fps_lock = 60; eplay(25); CHECK(now().pick == UA_ENGINE, "and without the lock: %s", fs_get(REC));
+    egame(3, 2, 0.0f); gpu(120, 0); estart(1, 0); g_cfg.fps_lock = 40; eplay(400); CHECK(own_now() && !now().ref && !Q.pauses, "40 is the lock's: %s", fs_get(REC));
+    /* the same with a place: it cannot be taken back, so its mark goes until the size has its verdict, and its seconds do not count */
+    for (int dies = 0; dies < 2; dies++) {
+        clean(3, 1); memset(&Q, 0, sizeof(Q)); gpu(170, 20); Q.limited = 1; gstart(0); gsecs(80); Q.limited = 0; gstart(0); CHECK(told() == 1 && g_ua_trying && now().open == 0, "a place on trial"); gsecs(16); g_rm_trying = 1; gsecs(100);
+        CHECK(now().open == -1 && now().pick == -1 && !now().why[0] && told() == 1, "the size first: %s", fs_get(REC));
+        if (dies) { fs_put(CRASH, "a"); start(); CHECK(!now().why[0] && !now().again && told() == 1, "not its fault: %s", fs_get(REC)); continue; }
+        g_rm_trying = 0; gsecs(3); CHECK(now().open == 0, "marked again: %s", fs_get(REC)); gsecs(15); CHECK(now().pick == 0, "and judged: %s", fs_get(REC));
+    }
+    /* the player starts the game again in front of the first frame: no death. Behind frames that have stopped it stays one */
+    for (int how = 0; how < 3; how++) {
+        clean(3, 1); reference(); start(); CHECK(told() == 1 && now().open == 0 && now().seen == 0, "on trial, no frame yet: %s", fs_get(REC)); const int w = g_writes;
+        if (how == 0) { ua_restarts(); CHECK(g_writes == w + 1 && now().seen == 1, "told: %s", fs_get(REC)); ua_restarts(); CHECK(g_writes == w + 1, "once"); }
+        if (how == 2) { g_ua.r->seen = 2; ua_save(); ua_restarts(); }
+        start(); CHECK(how ? now().why[0] == UA_DIED && told() == 2 : !now().why[0] && now().again == 1 && told() == 1, "how %d: %s", how, fs_get(REC));
+    }
+    clean(3, 1); start(); ua_restarts(); start2(0, 0); ua_restarts(); CHECK(!g_writes, "nothing on trial: %s", fs_get(REC));
     /* the size is not decided yet, and the rate has told already: the record is written once, not every second */
     egame(3, 2, 0.0f); Q.smooth = 330; estart(1, 3); CHECK(g_rm_trying, "a size on trial"); g_tw = 1919; g_td = 100; eplay(5); g_td = 900; int before = -1;
     for (int i = 0; i < 120; i++) { g_rm_trying = 1; eplay(1); if (now().ref && before < 0) before = g_writes; } CHECK(before > 0 && g_writes <= before + 1 && own_now() && now().ref > UA_HIGH, "%d writes, then %d: %s", before, g_writes, fs_get(REC));
@@ -909,6 +937,16 @@ static void j_engine(void)
         over = !went; g_cut = 0; const UaRec r = now(); CHECK(r.pick == UA_ENGINE || (went && (r.why[UA_ENGINE] & UA_DIED)), "the power went at write %d: %s", cut, fs_get(REC));
     }
     CHECK(cuts > 5, "%d writes", cuts);
+}
+static void k_sizes(void)   /* a function that names a picture for a Pro; two numbers of 1080p are none */
+{
+    static const struct { uint32_t w, h, bar; } t[] = { { 3840, 2160, NEO_SIZE }, { 1920, 2160, NEO_SIZE }, { 1920, 1080, 0 }, { 1080, 2160, 0 } };
+    static _Alignas(16) uint8_t f[512]; static const GiImp none[NEO_IMPS];
+    for (int i = 0; i < 4; i++) {
+        memset(f, 0x90, sizeof(f)); memcpy(f + 64, "\x55\x48\x89\xE5", 4); memcpy(f + 256, "\x55\x48\x89\xE5", 4);
+        f[96] = 0xB8; memcpy(f + 97, &t[i].w, 4); f[101] = 0xB9; memcpy(f + 102, &t[i].h, 4);
+        CHECK(neo_bar((uintptr_t)f + 128, (uintptr_t)f, (uintptr_t)f + sizeof(f), none) == t[i].bar, "%u x %u", t[i].w, t[i].h);
+    }
 }
 static void h_menu(void)
 {
@@ -931,7 +969,7 @@ int main(int argc, char **argv)
     g_talk = argc > 1 && argv[1][0] == 'v';
     g_img = VirtualAlloc(0, IEND + 0x10000, 0x3000, 4);
     srand(1);
-    a_rule(); b_off(); c_first(); d_table(); e_record(); f_power(); g_others(); i_full(); j_engine(); h_menu();
+    a_rule(); b_off(); c_first(); d_table(); e_record(); f_power(); g_others(); i_full(); j_engine(); k_sizes(); h_menu();
     printf("%d failures\n", bad);
     return bad != 0;
 }
@@ -1000,10 +1038,18 @@ M = (
     ("held_forgiven", "u", "(out || (proven && r->seen != 3))", "(out || proven)"),
     ("held_unseen", "u", "shown = v == UA_NO ? 3 : 1,", "shown = 1,"),
     ("held_at_once", "u", "if (v != UA_SIZE && g_ua.proven) {", "if (0) {"),
-    ("held", "u", "    return hz < 36u * n;", "    return 0;"),
+    ("held", "u", "return hz >= 36u * n ? 0 : pairs ? 1 : 3;", "return 0;"),
     ("tight", "u", " || __atomic_load_n(&g_lk.tight, __ATOMIC_RELAXED)", ""),
-    ("the lock", "u", "if (player_lock() <= 30) return 2;", ""),
-    ("the lock's text", "u", "if (player_lock() <= 30) return 2;", "if (player_lock() <= 30) return 1;"),
+    ("the lock", "u", "if (player_lock() < FPS_LOCK_MAX && player_lock() * 10 <= UA_FREE - 300 + lim) return 2;", ""),
+    ("the lock at 30 only", "u", "player_lock() * 10 <= UA_FREE - 300 + lim)", "player_lock() <= 30)"),
+    ("the default lock", "u", "if (player_lock() < FPS_LOCK_MAX && player_lock()", "if (player_lock()"),
+    ("the lock is a limit", "u", "blind || g_ua.rate.rate + 15u >= 10u * (uint32_t)player_lock())", "blind)"),
+    ("two at once", "u", "if (k >= 0 && g_ua_trying && (g_rm_trying != 0) == (r->open == k)) {", "if (0) {"),
+    ("two at once count", "u", " || (k >= 0 && g_rm_trying);", ";"),
+    ("waits for ever", "u", "if (g_ua.st == OPT_UC_WAIT && !g_rm_trying && !now) {", "if (0) {"),
+    ("x2 without generation", "u", "return hz >= 36u * n ? 0 : pairs ? 1 : 3;", "return hz < 36u * n;"),
+    ("the player's restart", "u", "    g_ua.r->seen = 1;\n    ua_save();\n}\nstatic int ua_row", "}\nstatic int ua_row"),
+    ("the lock's text", "u", "<= UA_FREE - 300 + lim) return 2;", "<= UA_FREE - 300 + lim) return 1;"),
     ("blame", "u", "{ rm_blame(); g_rm_excused = 1; }", "g_rm_excused = 1;"),
     ("excuse", "r", "if (g_rm_excused && proven) { crash = 0; r->seen = 1; }", ""),
     ("render_first", "u", "if (g_rm_trying && r->ref) {", "if (0) {"),
@@ -1044,7 +1090,7 @@ M = (
     ("engine_not_given_back", "u", "    g_uc_cmd.on = 0;\n", ""),
     ("engine_row_off", "u", "    if (engine && !g_cfg.uncap_auto) {", "    if (0) {"),
     ("engine_mark_stays", "u", "    r->open = g_ua.k = -1;", "    g_ua.k = -1;"),
-    ("engine_at_30", "u", "lim = engine && own ? own : 300;", "lim = 300;"),
+    ("engine_at_30", "u", "lim = engine && own ? own : 300,", "lim = 300,"),
     ("engine_without_limit", "u", "    if (engine) g_uc_cmd.on = own > 0;\n", ""),
     ("engine_or_something_else", "u", "const int other = open &&", "const int other = 0 &&"),
     ("engine_asked_again", "u", "        g_ua.asked = 1;\n", ""),
