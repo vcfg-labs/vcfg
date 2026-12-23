@@ -3288,6 +3288,22 @@ static void canvas_harvest(void)
 // loading-screen gate (#81, gv.h gv_loading_now): 1 = armed for this title (plugin_load: load_gate_mode, flag file
 // /data/bb_probe/load_gate; default the CUSA18723 family only, "0" off, "all" every title)
 static int g_load_gate = 0;
+/* A hitch: the frame took much longer or shorter than the ones before it (a stall, another rate). Its pair is made of copies of the real
+   frame. It has to differ from both of the last two: frames that come long and short in turn are a pace, no hitch. We make such a turn
+   ourselves: a pair of copies costs the GPU 5..10 ms less, a game that waits for the GPU comes that much earlier with its next frame,
+   the one behind that is late again and was the next hitch. Half of all pairs were copies until the scene changed (console 2026-12-23,
+   x4: frames of 24 and 43 ms, 45 copies of 90; x2 in many runs before) */
+static int cv_dt_step(uint32_t dt_us, uint32_t from_us)
+{
+    return (uint64_t)dt_us * 100u < (uint64_t)from_us * 67u || (uint64_t)dt_us * 100u > (uint64_t)from_us * 150u;
+}
+static int cv_hitch(uint32_t dt_us)
+{
+    static uint32_t seen[2];   /* the last two frames, copies too; cv_last_dt is 0 behind a copy */
+    uint32_t before = seen[0];
+    seen[0] = seen[1]; seen[1] = dt_us;
+    return dt_us > 66667u || (cv_last_dt && cv_dt_step(dt_us, cv_last_dt) && (!before || cv_dt_step(dt_us, before)));
+}
 static uint32_t canvas_build_locked(uint32_t **out, uint64_t B, const uint64_t *mid_addrs, uint32_t n_mids_out,
                                     uint32_t pitch, uint32_t tile, uint32_t slot, uint32_t seq, uint32_t dt_us,
                                     uint32_t route, int32_t handle, const uint32_t *mid_indices, const uint32_t *tail)
@@ -3402,9 +3418,7 @@ static uint32_t canvas_build_locked(uint32_t **out, uint64_t B, const uint64_t *
     int cold = __atomic_exchange_n(&cv_need_cold, 0, __ATOMIC_ACQ_REL) || cv_last_seq + 1u != seq ||
                cv_last_route != route || cv_last_handle != (uint32_t)handle || cv_last_dfmt != dfmt ||
                (ringm && ring_a < 0);
-    int hitch = dt_us > 66667u || (cv_last_dt &&
-                 ((uint64_t)dt_us * 100u < (uint64_t)cv_last_dt * 67u ||
-                  (uint64_t)dt_us * 100u > (uint64_t)cv_last_dt * 150u));
+    int hitch = cv_hitch(dt_us);
     int load = g_load_gate && gv_loading_now();   /* a loading screen: every frame is a hitch copy (flicker, #81) */
     {
         static int s_load_prev;

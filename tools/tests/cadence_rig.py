@@ -96,7 +96,7 @@ typedef struct { int frame, game_buf, nm, mids[3], stage, part; int64_t game_ns,
 #define JMAX 64
 static Job jq[JMAX];
 static int jr, jw;
-static int64_t gpu_done_frame = -1;
+static int64_t gpu_done_frame = -1, front_done = -1;
 static int64_t done_t[1 << 16];
 static uint64_t stall_ns;                    /* our WaitFlipDone held the ring */
 static volatile uint32_t cv_lp_frame_us, cv_lp_fence_us;   /* canvas_harvest: the last finished canvas frame */
@@ -132,7 +132,8 @@ static void gpu_step(int64_t dt)
             int64_t u = j->left < dt ? j->left : dt;
             j->left -= u; dt -= u;
             if (j->left > 0) return;
-            if (j->part == 1) { jr++; continue; }
+            if (j->part == 3) front_done = j->frame;
+            if (j->part == 1 || j->part == 3) { jr++; continue; }
             for (int i = 0; i < qn; i++) if (q[i].frame == j->frame) q[i].ready = 1;
             gpu_done_frame = j->frame;
             done_t[j->frame & 0xFFFF] = T;
@@ -344,7 +345,10 @@ static int g_cv_720;
 static uint64_t bound[4][CV_SLOT_BYTES / 4];   /* the address a T# of the slot's table points at */
 static uint32_t slot_nm[4];
 static int last_canvas = -1, cur_cold;
-static uint32_t busy_skips;
+static uint32_t busy_skips, copies_n;
+static int64_t copy_ns;                      /* > 0: the canvas time of a hitch or cold pair (copies of the real frame); 0: hitches are not looked at */
+static uint32_t cv_last_dt;
+@HITCH_FN@
 static void bind_texture(uint32_t *t, uint64_t a)
 {
     uint32_t off = (uint32_t)((uint8_t *)t - cv_ctl), s = off / CV_SLOT_BYTES;
@@ -392,6 +396,11 @@ static uint32_t canvas_build_multi(uint32_t **out, uint64_t B, const uint64_t *m
        generated frames are copies of the new real one) */
     if (last_canvas >= 0 && gpu_done_frame < last_canvas) { busy_skips++; return 0u; }
     cur_cold = last_canvas != cur_frame - 1;
+    if (copy_ns) {
+        @HITCH@
+        cv_last_dt = dt_us;
+        if (hitch || cur_cold) { cur_cold = 1; copies_n++; cv_last_dt = 0; }   /* canvas_harvest: a copy forgets it, before the next build */
+    }
     last_canvas = cur_frame;
     slot_nm[slot] = n_mids_out;
     cv_pend_c236 = use_c236 && n_mids_out == 1u && !cv_plan_multi;
@@ -418,6 +427,7 @@ static void push_job(int game_buf)   /* cur_nm 0: a native frame */
     for (int i = 0; i < cur_nm; i++) j->mids[i] = cur_mid_buf[i];
     j->game_ns = cur_game_ns; j->canvas_ns = (int64_t)(cost_ns[cur_nm] * (lite > 0 && cv_gov_tier ? lite : 1.0));
     j->write_ns = write_ns[cur_nm] && write_ns[cur_nm] < j->canvas_ns ? write_ns[cur_nm] : j->canvas_ns;
+    if (copy_ns && cur_nm && cur_cold) j->canvas_ns = j->write_ns = copy_ns;
     if (early) { j->part = 2; j->game_ns = 0; }
 }
 static void push_game_job(int game_buf)
@@ -425,6 +435,13 @@ static void push_game_job(int game_buf)
     Job *j = &jq[jw++ % JMAX];
     memset(j, 0, sizeof(*j));
     j->frame = cur_frame; j->game_buf = game_buf; j->part = 1; j->game_ns = cur_game_ns;
+}
+/* GPU work a game sends at the start of its frame (shadows, depth): behind the pair before in the ring, and the frame after waits for it */
+static void push_front_job(int frame, int64_t ns)
+{
+    Job *j = &jq[jw++ % JMAX];
+    memset(j, 0, sizeof(*j));
+    j->frame = frame; j->game_buf = -2; j->part = 3; j->game_ns = ns;
 }
 static int cur_kind;
 static uint32_t over_n, lost_n, miss_n;      /* flips into a full queue; the game's own among them (or its work); the vout wait for the canvas was too short */
@@ -567,6 +584,7 @@ int main(int argc, char **argv)
     for (int i = 0; i < 16; i++) g_buf[i] = 0x100000ull * (uint64_t)(i + 1);
     @SETUP@
     use_c236 = (uint32_t)A("c236", 0);
+    const int64_t front_ns = (int64_t)(A("front", 0) * 1000); copy_ns = (int64_t)(A("copy", 0) * 1000);
     no_vec = (int)A("no_vec", (double)use_c236);
     rate_works = (int)A("rate_works", 0);
     fg_on = (int)A("fg", 1);
@@ -592,6 +610,10 @@ int main(int argc, char **argv)
         if (lim && k >= limit_from) { if (T < grid + lim) advance_to(grid + lim); grid = (T - (grid + lim) < 1000000) ? grid + lim : T; }
         for (int64_t t0 = T; k - inflight >= 0 && gpu_done_frame < k - inflight; advance_to(T + STEP_NS))   /* frames in flight */
             if (T - t0 > 1000000000 + (still_t1 - still_t0)) { printf("ERR the GPU hangs at frame %d\n", k); return 5; }
+        if (front_ns) {
+            while (front_done < k - 1) advance_to(T + STEP_NS);
+            push_front_job(k, front_ns);
+        }
         content[k] = T;
         advance_to(T + (int64_t)(cpu_us[k] * 1000));
         if (g_rel_t) {   /* flip_inner_ex: the game's own time release -> hand-over */
@@ -630,8 +652,8 @@ int main(int argc, char **argv)
     for (int k = 0; k < frames; k++)
         printf("G %d %lld %lld %lld %u %u %u %llu\n", k, (long long)content[k], (long long)handed[k], (long long)done_t[k],
                plan_log[k][0], plan_log[k][1], plan_log[k][2], (unsigned long long)due_log[k]);
-    printf("E stall_us %llu qpeak %d over %u regime %d busy %u c236 %u c236_in %u gov %u reg_changes %u sub %u tight %u lost %u miss %u section_us %u\n", (unsigned long long)(stall_ns / 1000), qpeak,
-           over_n, g_hfr_60_regime, busy_skips, c236_n, c236_in, gov_changes, reg_changes, g_last_sub_mult, @TIGHT@, lost_n, miss_n, (uint32_t)(sect_max / 1000));
+    printf("E stall_us %llu qpeak %d over %u regime %d busy %u c236 %u c236_in %u gov %u reg_changes %u sub %u tight %u lost %u miss %u section_us %u copies %u\n", (unsigned long long)(stall_ns / 1000), qpeak,
+           over_n, g_hfr_60_regime, busy_skips, c236_n, c236_in, gov_changes, reg_changes, g_last_sub_mult, @TIGHT@, lost_n, miss_n, (uint32_t)(sect_max / 1000), copies_n);
     return 0;
 }
 """
@@ -713,6 +735,8 @@ def source(root: pathlib.Path = ROOT) -> str:
         "@LOCK_HOLD@": "if (!vout) lock_hold(1, g_flips);" if lock else "", "@LOCK_VO@": "lock_hold(handle, vf);" if lock else "",
         "@GNM_NATIVE@": "if (g_canvas_mode) {\n" + block(m, "                if (n == 0) {\n", fi).replace("return rc0;", "return;") + "\n    }",
         "@GNM_CANVAS@": gnm_canvas, "@GNM_CLASSIC_SLOTS@": classic_slots, "@GNM_TAIL@": gnm_tail,
+        "@HITCH_FN@": func(cl, "static int cv_dt_step(") + "\n" + func(cl, "static int cv_hitch(") if "static int cv_hitch(" in cl else "",
+        "@HITCH@": "int hitch = cv_hitch(dt_us);" if "static int cv_hitch(" in cl else between(cl, "int hitch = dt_us > 66667u", ";") + ";",
         "@GUARD_DECL@": "static int flip_room(int32_t handle, int gen);" if "static int flip_room(int32_t handle, int gen);" in m else "",
         "@GUARD@": "if (g_inject_on == 8 && !g_fg_submitting) flip_room((int32_t)h, 0);" if "static int flip_room(int32_t handle, int gen);" in m else "(void)h;",
         "@VO_CANVAS@": vo_canvas, "@VO_TAIL@": vo_tail, "@FIFO@": "6",
