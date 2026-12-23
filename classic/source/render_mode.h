@@ -412,17 +412,22 @@ static void rm_choose(uintptr_t base)
     g_rs_cmd.mode = 3; g_rs_cmd.nset = 1; g_rs_cmd.set[0] = (uint16_t)k; g_rs_cmd.w = k_rm_w[m]; g_rs_cmd.h = k_rm_h[m];
     STAGE("RENDER MODE: %ux%u with candidate %d of %u (%s)", k_rm_w[m], k_rm_h[m], k, g_rs.n, proven ? "proven" : "on trial");
 }
+static int rm_reader_list(void)   // the readers as a list of one candidate, 0 = none
+{
+    if (!g_us.n || !g_us.room || g_us.dropped) return 0;
+    memset(&g_rs, 0, sizeof(g_rs));
+    g_rs.n = 1;
+    g_rs.c[0].w = g_us.at[0]; g_rs.c[0].h = g_us.room; g_rs.c[0].h_val = g_us.n; g_rs.c[0].kind = RS_READER;
+    return 1;
+}
 // rs_boot, Unreal 4. 1 = the record has decided: the code reads this mode's percentage now, or the game stays as it is.
 static int rm_reader(const OrbisKernelModuleInfo *mi)
 {
     us_scan(mi);
-    if (!g_us.n || !g_us.room || g_us.dropped) return 0;
     const uintptr_t base = (uintptr_t)mi->segmentInfo[0].address;
-    memset(&g_rs, 0, sizeof(g_rs));
-    g_rs.n = 1;
-    g_rs.c[0].w = g_us.at[0]; g_rs.c[0].h = g_us.room; g_rs.c[0].h_val = g_us.n; g_rs.c[0].kind = RS_READER;
+    if (!rm_reader_list()) return 0;
     rm_choose(base);
-    if (g_rm.k < 0 || us_write(&g_us, k_rm_pct[g_rm.mode], mi->segmentInfo[0].prot)) return 1;
+    if (g_rm.k < 0 || us_write(&g_us, k_rm_pct[g_rm.mode], g_us_prot)) { g_us_by = g_rm.k >= 0; return 1; }
     STAGE("RENDER MODE: the code that reads r.ScreenPercentage cannot be changed");
     g_rm.r->open = -1;   // no fault of the size
     rm_save();
@@ -500,6 +505,70 @@ static void rm_io(void)
         lg("RENDER MODE: switched off -> classic-%s.auto (written at %ux%u) deleted\n", g_title_id, g_ups.own_w, g_ups.own_h);
     }
 }
+// The running game gets the mode m, 0 = its own value. The mark is on the disk first, as at a start: a death costs this mode only.
+static int rm_change(int m)   // 0 = not possible
+{
+    RmRec *r = g_rm.r;
+    const int want = m;
+    if (m == RM_HALF && !rm_half(&g_rs, r)) m = RM_HALF - 1;
+    const int k = m ? rm_next(&g_rs, r, m) : -1, proven = rm_proven(r, k, m);
+    if (k >= 0) rm_begin(r, k, m, rm_crash_sig());
+    else { r->open = -1; r->again = 0; }
+    const int saved = rm_save();
+    if (!saved) r->open = -1;
+    if (!saved && k >= 0) {
+        STAGE("RENDER MODE: " LOG_DIR "/rmode-%s.txt cannot be written, so the game stays as it is", g_title_id);
+        return 0;
+    }
+    if (k >= 0) {
+        const float p = us_float(k_rm_pct[m]);
+        if (!us_two(g_us_by == 1 ? g_us.room : (uintptr_t)g_us_own, p, p, g_us_by == 1 ? g_us_prot : 2)) { r->open = -1; rm_save(); return 0; }
+        if (g_us_by == 2) us_point(&g_us, g_us_own);
+    } else if (g_us_by == 2) us_point(&g_us, g_us_game);   // by 1: rm_live copies the game's value
+    g_rm.want = want; g_rm.mode = m; g_rm.k = k;
+    g_rm.st = k >= 0 ? proven ? OPT_RM_ON : OPT_RM_TRY : want ? rm_over(&g_rs, r) : 0;
+    g_rm_trying = k >= 0 && !proven;
+    g_rm.result = g_rm.last = -1; g_rm.same = g_rm.sure = 0;
+    memset(&g_rm.watch, 0, sizeof(g_rm.watch));
+    if (k >= 0) lg("RENDER MODE: the running game reads %u%% now (%s, %s)\n", k_rm_pct[m], g_us_by == 1 ? "room" : "pointer", proven ? "proven" : "on trial");
+    else lg("RENDER MODE: the running game reads its own value again\n");
+    return 1;
+}
+// Does the running game take the mode m, another one than now? For its own value that has to be known.
+static int g_rm_stay = -1;   // a mode it did not get: the record could not be written
+static int rm_can(int m)
+{
+    return g_us_by && m != g_rm.want && m != g_rm_stay && (g_us_game || (m && rm_next(&g_rs, g_rm.r, m) >= 0));
+}
+// io thread, once a second: the row was changed in the running game. Unreal 4 with readers of r.ScreenPercentage takes it at once;
+// 0 = this game does not (every other one is changed before it runs, so at the next start; Unreal without readers: rs_io_tick).
+static int rm_live(void)
+{
+    static int last = -1;
+    const int m = g_cfg.render_mode, was = last;
+    last = m;
+    if (g_rs_file || g_is_neo > 0) return 0;
+    if (!g_rs_ue_done && m > 0) {   // off at the start: nothing was searched
+        static OrbisKernelModuleInfo mi;
+        g_rs_ue_done = 1;
+        if (rs_image(&mi)) rs_ue_boot(&mi);
+        if (g_rs_ue.n) us_scan(&mi);
+        if (g_rs_ue.n && rm_reader_list()) {
+            g_rm.r = rm_take(g_rm.rec, &g_rm.n, rm_hash(&g_rs, (uintptr_t)mi.segmentInfo[0].address));
+            snprintf(g_rm.r->app, sizeof(g_rm.r->app), "%.7s", gv_appver());
+        }
+    }
+    if (!g_rm.r || !rm_is_reader(&g_rs)) return 0;
+    if (!g_us_game) g_us_game = us_game(&g_us, g_us_own, vcfg_va_readable);
+    if (!g_us_by) {
+        if (!g_us_game || g_rs_ue_val) return 0;   // the code has not asked for the value yet, or the variable is held already
+        g_us_by = 2; g_rs_ue_read = 1;
+    }
+    if (m != was) g_rm_stay = -1;   // the row may be on its way to another mode
+    else if (rm_can(m) && !rm_change(m)) g_rm_stay = m;
+    if (g_us_by == 1 && g_rm.k < 0 && g_us_game) us_two(g_us.room, g_us_game[0], g_us_game[1], g_us_prot);   // off: what the game's settings say
+    return 1;
+}
 // io thread: a start on trial has frames walked for it (gvlook.h), one every RM_LOOK_US, until the scene has decided. The search
 // for vectors alone does not do: it ends when it has them, often in front of the first frame of the scene, and is off without
 // frame generation. "Works" ends it; after "no effect" it goes on, ten times as seldom: that may have been a busy menu.
@@ -514,6 +583,7 @@ static int rm_row(int want, int *boot)
     *boot = want || g_rm.k >= 0 ? g_rm.want : 0;   // off, and nothing was changed: no new start needed
     if (g_is_neo > 0) return OPT_RM_HIDDEN;   // the upscaler is for the base console
     if (g_rs_file) return OPT_RM_FILE;
+    if (rm_can(want)) return OPT_RM_SOON;
     if (g_rs_ue.n && !g_rs_ue_read) return g_rs_ue_val ? OPT_RM_LIVE : OPT_RM_WAIT;
     if (g_rm.st == OPT_RM_ON && g_rm.want != g_rm.mode)
         return rm_half(&g_rs, g_rm.r) ? OPT_RM_STEP : g_rm.room || rm_next(&g_rs, g_rm.r, RM_HALF) < 0 ? OPT_RM_NOHALF : OPT_RM_TRY;

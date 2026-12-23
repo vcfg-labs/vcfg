@@ -375,6 +375,7 @@ static void rm_choose(uintptr_t base);
 static int rm_reader(const OrbisKernelModuleInfo *mi);
 static void rm_not_written(void);
 static void rm_io(void);
+static int rm_live(void);
 static void rs_log(const char *fmt, ...) __attribute__((format(printf, 1, 2)));
 static void rs_log(const char *fmt, ...)
 {
@@ -438,7 +439,7 @@ static void rs_io_tick(uint64_t now)
     if (now < next) return;
     next = now + 1000000ull;
     rm_io();
-    if (g_rs_ue_read) return;
+    if (rm_live() || g_rs_ue_read) return;
     if (g_rs_file ? g_rs_cmd.mode != 4 : g_rs_cmd.mode != 0 || g_is_neo > 0) return;   // no Unreal 4 start
     RsCmd c;
     uint32_t pct = g_rs_file ? (rs_flag(&c) && c.mode == 4 ? c.pct : 0u) : k_rm_pct[g_cfg.render_mode];

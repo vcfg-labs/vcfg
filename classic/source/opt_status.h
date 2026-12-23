@@ -67,7 +67,8 @@ enum { OPT_RM_HIDDEN,   // a PS4 Pro, or tried without a result and switched off
        OPT_RM_NONE,     // everything tried
        OPT_RM_WAIT, OPT_RM_LIVE,   // Unreal Engine 4: its variable not found yet / held
        OPT_RM_FILE,     // the test file LOG_DIR/render_scale decides
-       OPT_RM_STEP, OPT_RM_NOHALF };   // Ultra Performance: this start ran at 1280x720 and the next one can go to half / half is not possible
+       OPT_RM_STEP, OPT_RM_NOHALF,     // Ultra Performance: this start ran at 1280x720 and the next one can go to half / half is not possible
+       OPT_RM_SOON };   // chosen in the running game, which takes it without a new start in a moment
 // "Render scale" goes in front of the last row (Opacity).
 static inline int opt_menu_add_render(int *ids, int n, int rm)
 {
@@ -392,6 +393,7 @@ static inline OptStat opt_render(const OptState *s)
     if (s->rm == OPT_RM_FILE) return opt_stat(OPT_INERT, "set by a test file, not by this row");
     if (s->rm == OPT_RM_LIVE) return m ? opt_stat(OPT_ACTIVE, pct[m]) : opt_stat(OPT_OFF, "");
     if (s->rm == OPT_RM_WAIT) return m ? opt_stat(OPT_READY, "switched on, waiting for the game") : opt_stat(OPT_OFF, "");
+    if (s->rm == OPT_RM_SOON) return opt_stat(OPT_READY, "changes in the running game");
     if (m && s->rm == OPT_RM_NONE) return opt_stat(OPT_INERT, "does not work in this game, set Off");
     if (m != s->rm_boot) return opt_stat(OPT_READY, m ? "restart the game to use it" : "restart the game to switch it off");
     if (!m) return opt_stat(OPT_OFF, "");

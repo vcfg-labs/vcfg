@@ -26,6 +26,9 @@ J. Ultra Performance (960x540): a place that sizes the scan-out is never asked f
    can be shown; the row says what comes next; a death, no effect, a refusal at half cost half only and the larger sizes stay
    proven; Unreal's reader goes there at once; a 1080p scene with helper targets of 960x540 is no success; the modes 1..3 leave
    the same record as before.
+K. Unreal in the running game: another mode, or off, acts within two seconds, the mark first and only the mode the row stays at;
+   a start with the row off gets it through the pointer, its code untouched, and off gives every byte back; a death costs the mode
+   it had then; without the pointer, or with something else behind it, as before; every other game says "restart".
 I. the scan-out stays 1920x1080 and the scene alone gets the size: that works too. Only a frame of the scene decides (a menu
    does not, however long), in two scans that agree; a target that has the size by chance below a 1080p scene does not
    count; a game that is never scanned, or never shows a scene, does not hold up the search.
@@ -212,6 +215,7 @@ static void start(int mode)                           /* plugin_load */
     g_rm_trying = g_ups_auto = 0; g_flips = g_vo_submit_flips = 0; g_tw = g_th = g_td = 0; g_main_w = g_main_h = g_main_draws = g_main_nsizes = g_main_scans = 0;
     g_writes = g_mprotect = g_modlists = 0; g_order[0] = 0;
     g_cfg.render_mode = mode;
+    g_us_by = 0; g_us_game = 0; g_rm_stay = -1; memset((void *)g_us_own, 0, sizeof(g_us_own)); memset(&g_us, 0, sizeof(g_us)); 
     rm_last_start();
     rs_boot();
     us_boot();
@@ -480,7 +484,7 @@ static void g_reader(void)
         CHECK(now().pick == 0 && (now().ok & (1 << m | 1)) == (1 << m | 1) && !g_rm_trying && row_ok(m, size[m]), "mode %d: %s", m, fs_get(REC));
     }
     start(3); CHECK(reads() == pct[3] && !g_rm_trying && row_ok(3, "it works: the game draws 1280x720") && g_rm.n == 1, "proven: %s", fs_get(REC));
-    CHECK(row_ok(1, "restart the game to use it") && row_ok(0, "restart the game to switch it off"), "another size, or off: at the next start");
+    CHECK(row_ok(1, "changes in the running game") && row_ok(0, "restart the game to switch it off"), "another size: now; off: the game's own value is not known yet");
     start(0); CHECK(!touched() && row(0) == OPT_RM_OPEN, "off");
 
     /* it dies at 1280x720: that size is out, for the variable too; the larger ones are tried */
@@ -620,6 +624,87 @@ static void j_half(void)
     start(4); float *v = unreal(); sec(30); CHECK(v[0] == 50.0f && row_ok(4, "it works: the game draws at 50 percent"), "the held variable: %.1f", v[0]);
     g_can = 0;
 }
+static float *keep(void)                              /* the code has asked for the variable once */
+{
+    float *v = unreal(); uintptr_t p = (uintptr_t)v; memcpy(g_img + DATA + 0x300, &p, 8); return v;
+}
+static float code_reads(void)                         /* the game's own load, patched or not */
+{
+    float v[2]; uintptr_t p;
+    if (g_img[SITE + 1] == 0x8D) return reads();
+    memcpy(&p, g_img + DATA + 0x300, 8); memcpy(v, (void *)p, 8); CHECK(v[0] == v[1], "both threads read the same");
+    return v[0];
+}
+static int follow(int s, int deadly)                  /* the scene follows the code */
+{
+    for (int i = 0; i < s; i++) {
+        const float q = code_reads();
+        g_ups.own_w = 1920; g_ups.own_h = 1080; g_tw = 1920; g_th = 1080; g_td = 900; g_scene_w = (uint32_t)(19.2f * q + 0.5f); g_scene_h = (uint32_t)(10.8f * q + 0.5f);
+        g_sz = 500; g_tz = 40;
+        if (q != 90.0f && (deadly >> g_rm.mode & 1)) { fs_put(CRASH, "report"); g_sz = g_tz = 0; return 0; }
+        sec(30);
+    }
+    g_sz = g_tz = 0;
+    return 1;
+}
+static void k_live(void)
+{
+    static const float pct[5] = { 90.0f, 83.33333f, 75.0f, 66.666664f, 50.0f };
+    static const char *soon = "changes in the running game", *trial = "testing, play on for about a minute", *works[5] = { "", "it works: the game draws 1600x900", "it works: the game draws 1440x810", "it works: the game draws 1280x720", "it works: the game draws 960x540" };
+    static uint8_t img[sizeof(g_img)];
+    float *v;
+    for (int from = 0; from <= 3; from += 3) {        /* a start with the row off; a start whose code was changed */
+        reader_image(); start(from); v = keep(); memcpy(img, g_img, sizeof(img)); follow(60, 0); CHECK(code_reads() == pct[from], "before: %.1f", code_reads());
+        for (int m = 4; m >= 1; m--) {
+            g_cfg.render_mode = m; if (m == g_rm.want) continue;
+            if (g_us_by) CHECK(row_ok(m, soon), "mode %d: said at once", m);
+            g_order[0] = 0; sec(30); CHECK(code_reads() != pct[m] && row_ok(m, soon), "mode %d: not before the row has stayed there", m);
+            sec(30); CHECK(code_reads() == pct[m] && g_rm_trying == (m != from) && row_ok(m, m != from ? trial : works[m]) && now().mode == m && now().open == 0, "from %d, mode %d: %.1f %s", from, m, code_reads(), fs_get(REC));
+            CHECK(g_us_by == (from ? 1 : 2) && (from ? strstr(g_order, "MI") && !strstr(g_order, "IM") : !g_mprotect && !touched_code()), "the mark first: %s", g_order);
+            CHECK(v[0] == 90.0f && v[1] == 90.0f && !places() && !g_ups_auto, "the variable is the game's");
+            follow(60, 0); CHECK(!g_rm_trying && row_ok(m, works[m]) && now().ok >> m & 1, "mode %d: %s", m, fs_get(REC));
+        }
+        g_cfg.render_mode = 2; sec(30); sec(30); CHECK(code_reads() == pct[2] && !g_rm_trying && row_ok(2, works[2]), "a proven one: at once");
+        g_cfg.render_mode = 3; sec(30); g_cfg.render_mode = 4; sec(30); g_cfg.render_mode = 1; sec(30); CHECK(code_reads() == pct[2], "on the way to another mode"); sec(30); CHECK(code_reads() == pct[1], "there");
+        g_cfg.render_mode = 0; CHECK(row_ok(0, soon), "off, too"); sec(30); sec(30); CHECK(code_reads() == 90.0f && now().open == -1 && row_ok(0, "") && !g_rm_trying && row(0) == OPT_RM_OPEN, "off: %.1f %s", code_reads(), fs_get(REC));
+        if (!from) CHECK(!memcmp(img, g_img, sizeof(img)), "off: every byte is back");
+        v[0] = v[1] = 80.0f; sec(30); CHECK(code_reads() == 80.0f, "off: the game's settings count again"); v[0] = v[1] = 90.0f; sec(30);
+        fs_put(CRASH, "later"); start(1); CHECK(reads() == pct[1] && !g_rm_trying && now().ntried == 0, "a crash with the row off costs nothing: %s", fs_get(REC));
+        CHECK(g_rm.n == 1, "one record for both ways");
+    }
+    /* a death: the mode it had then */
+    for (int from = 0; from <= 3; from += 3) {
+        reader_image(); start(3); keep(); follow(60, 0); start(from); keep(); follow(10, 0); g_cfg.render_mode = 4; CHECK(!follow(60, 1 << 4), "dies at half");
+        start(4); CHECK(reads() == pct[3] && rm_why(g_rm.r, 0) == 1 << 4 && !g_rm_trying && row_ok(4, "960x540 not possible, draws 1280x720"), "half only: %s", fs_get(REC));
+        keep(); follow(5, 0); g_cfg.render_mode = 0; sec(30); sec(30); g_cfg.render_mode = 4; sec(30); sec(30); CHECK(code_reads() == pct[3] && row_ok(4, "960x540 not possible, draws 1280x720"), "nor in the running game: %.1f", code_reads());
+    }
+    reader_image(); for (int m = 1; m <= 4; m++) { start(m); uplay(60, 30, 0); }
+    start(0); keep(); g_cfg.render_mode = 2; follow(5, 0); CHECK(code_reads() == 90.0f && !touched_code() && row_ok(2, "does not work in this game, set Off"), "dead at every size");
+    /* closed soon after the change, before a verdict: no death */
+    reader_image(); start(3); keep(); follow(60, 0); g_cfg.render_mode = 2; sec(30); sec(30); follow(3, 0); CHECK(g_rm_trying && now().seen == 1, "frames after the change: %s", fs_get(REC));
+    start(2); CHECK(reads() == pct[2] && g_rm_trying && now().ntried == 0, "closed early: once more: %s", fs_get(REC));
+    /* no effect */
+    reader_image(); start(0); keep(); g_cfg.render_mode = 3; sec(30); sec(30); g_sz = 500; g_ups.own_w = 1920; g_ups.own_h = 1080; frames(60, 1920, 1080, 1920, 1080, 900); g_sz = 0; CHECK(g_rm.result == 0 && row_ok(3, "does not work in this game, set Off"), "no effect: %s", fs_get(REC));
+    /* the pointer is not there yet, or leads to something else: nothing of the game is changed but the variable, as before */
+    for (int k = 0; k < 4; k++) {
+        reader_image(); start(0); v = unreal();
+        uintptr_t p = k == 1 ? (uintptr_t)(g_img + HEAP + 0x108) : k == 2 ? 1u : k == 3 ? (uintptr_t)-64 : 0; memcpy(g_img + DATA + 0x300, &p, 8);
+        g_cfg.render_mode = 3; sec(30); sec(30); uintptr_t q; memcpy(&q, g_img + DATA + 0x300, 8);
+        CHECK(q == p && !touched_code() && v[0] == 67.0f && row(3) == OPT_RM_LIVE && !fs_find(REC), "k %d: held: %.1f", k, v[0]);
+        q = (uintptr_t)v; memcpy(g_img + DATA + 0x300, &q, 8); for (int i = 0; i < 5; i++) sec(30); CHECK(g_us_by == 0 && v[0] == 67.0f, "k %d: and it stays with that", k);
+        g_cfg.render_mode = 0; sec(30); CHECK(v[0] == 90.0f, "off");
+    }
+    /* no record */
+    reader_image(); start(0); keep(); g_readonly = 1; g_cfg.render_mode = 3; for (int i = 0; i < 5; i++) sec(30); CHECK(code_reads() == 90.0f && !touched_code() && row_ok(3, "restart the game to use it"), "no record, no change"); g_readonly = 0;
+    g_cfg.render_mode = 2; sec(30); sec(30); CHECK(code_reads() == pct[2], "later it can be written");
+    /* the page closed after the start */
+    reader_image(); start(3); keep(); follow(60, 0); g_refuse = 1; g_cfg.render_mode = 2; sec(30); sec(30); CHECK(reads() == pct[3] && now().open == -1 && row_ok(2, "restart the game to use it"), "a closed page: %s", fs_get(REC)); g_refuse = 0;
+    /* a PS4 Pro, a flag file, another engine */
+    reader_image(); start(0); keep(); g_is_neo = 1; g_cfg.render_mode = 3; sec(30); sec(30); CHECK(code_reads() == 90.0f && !g_modlists, "not on a Pro"); g_is_neo = 0;
+    clean(); image(1, 0); game(VAR, 0, 0, 0); start(0); memcpy(img, g_img, sizeof(img)); g_cfg.render_mode = 3; for (int i = 0; i < 5; i++) sec(30);
+    CHECK(!memcmp(img, g_img, sizeof(img)) && !g_mprotect && !g_writes && row_ok(3, "restart the game to use it"), "another engine: at the next start");
+    start(3); play(60); g_cfg.render_mode = 1; sec(30); sec(30); CHECK(size_at(VAR, 0) == 1280 && row_ok(1, "restart the game to use it"), "and from a mode to another one");
+}
 static void h_menu(void)
 {
     static const char *name[5] = { "Off", "Quality", "Balanced", "Performance", "Ultra Perf." };
@@ -645,7 +730,7 @@ static void h_menu(void)
 int main(int argc, char **argv)
 {
     g_talk = argc > 1; (void)argv;
-    a_off(); b_search(); c_proven(); d_closed(); e_record(); f_flags(); g_unreal(); g_reader(); i_scene(); j_half(); h_menu();
+    a_off(); b_search(); c_proven(); d_closed(); e_record(); f_flags(); g_unreal(); g_reader(); i_scene(); j_half(); k_live(); h_menu();
     printf("%d failures\n", bad);
     return bad != 0;
 }
@@ -683,6 +768,11 @@ for name, a, b in (
     ("scene_scans", "(!alone || draws < 128u || scans != g_rm.from)", "1"),
     ("scene_noscan", "if (good < 0 && !draws && flips >= 4u * RM_FLIPS) good = 0;", ""),
     ("reader_upscaler", "    if (rm_is_reader(&g_rs)) {\n        STAGE", "    g_ups_auto = 1;\n    if (rm_is_reader(&g_rs)) {\n        STAGE"),
+    ("live_way", "if (m != was) g_rm_stay = -1;", "if (0) g_rm_stay = -1;"),
+    ("live_mark", "if (k >= 0) rm_begin(r, k, m, rm_crash_sig());\n    else {", "if (k < 0) {"),
+    ("live_back", "} else if (g_us_by == 2) us_point(&g_us, g_us_game);", "}"),
+    ("live_own", "if (g_us_by == 1 && g_rm.k < 0 && g_us_game) us_two(", "if (0) us_two("),
+    ("live_new", "g_rm.result = g_rm.last = -1; g_rm.same = g_rm.sure = 0;", ""),
     ("half_first", "(rm_is_reader(l) || (r->pick >= 0 && (r->ok & RM_ROOM)))", "1"),
     ("half_room", "g_ups.own_w == UPS_OUT_W || g_ups.half ? RM_ROOM : 0", "RM_ROOM"),
     ("half_helper", "good = rm_scene_half(w, h, z);", "(void)z;"),
