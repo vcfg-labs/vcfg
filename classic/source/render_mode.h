@@ -196,7 +196,7 @@ static void rm_mark(RmRec *r, int k, int bit)
 }
 // A candidate that died at 1280x720 is out for every size; one that died at a larger size only for that size. The code that
 // reads Unreal's render scale is known to be the right place: there it was the size.
-static int rm_is_reader(const RsList *l) { return l->n && l->c[0].kind == RS_READER; }
+static int rm_is_reader(const RsList *l) { return l->n && l->c[0].kind >= RS_READER; }   // or another engine's rate
 static int rm_out(const RsList *l, int why, int mode) { return (why & (1 | (rm_is_reader(l) ? 0 : 1 << 3) | 1 << mode)) != 0; }
 static int rm_proven(const RmRec *r, int k, int mode) { return k >= 0 && k == r->pick && (r->ok >> mode & 1); }
 // Ranking. In every game measured the pair in writable data was the right one when there was one; then the 8-byte immediate
@@ -405,7 +405,7 @@ static void rm_choose(uintptr_t base)
     g_rm.st = proven ? OPT_RM_ON : OPT_RM_TRY;
     g_rm_trying = !proven;
     if (rm_is_reader(&g_rs)) {
-        STAGE("RENDER MODE: %u%% where the game reads r.ScreenPercentage (%s)", k_rm_pct[m], proven ? "proven" : "on trial");
+        STAGE("RENDER MODE: %u%% where the game reads its %s (%s)", k_rm_pct[m], g_rs.c[0].kind == RS_RATE ? "render rate" : "r.ScreenPercentage", proven ? "proven" : "on trial");
         return;
     }
     g_ups_auto = 1;
@@ -433,6 +433,22 @@ static int rm_reader(const OrbisKernelModuleInfo *mi)
     rm_save();
     g_rm.k = -1; g_rm.st = 0; g_rm_trying = 0;
     return 0;
+}
+static int rm_rate_list(const OrbisKernelModuleInfo *mi)
+{
+    if (!rr_scan(mi)) return 0;
+    memset(&g_rs, 0, sizeof(g_rs));
+    g_rs.n = 1;
+    g_rs.c[0].w = g_rr.ptr; g_rs.c[0].h = g_rr.ptr + g_rr.field; g_rs.c[0].kind = RS_RATE;
+    return 1;
+}
+// rs_boot, not Unreal: 1 = the game asks for a rate. The object with it is made later: rm_live writes it.
+static int rm_rate(const OrbisKernelModuleInfo *mi)
+{
+    if (!rm_rate_list(mi)) return 0;
+    rm_choose((uintptr_t)mi->segmentInfo[0].address);
+    g_us_by = 3;
+    return 1;
 }
 static void rm_result(int good, int seen)
 {
@@ -520,7 +536,7 @@ static int rm_change(int m)   // 0 = not possible
         STAGE("RENDER MODE: " LOG_DIR "/rmode-%s.txt cannot be written, so the game stays as it is", g_title_id);
         return 0;
     }
-    if (k >= 0) {
+    if (g_us_by != 3 && k >= 0) {   // 3: rm_live writes it
         const float p = us_float(k_rm_pct[m]);
         if (!us_two(g_us_by == 1 ? g_us.room : (uintptr_t)g_us_own, p, p, g_us_by == 1 ? g_us_prot : 2)) { r->open = -1; rm_save(); return 0; }
         if (g_us_by == 2) us_point(&g_us, g_us_own);
@@ -530,17 +546,29 @@ static int rm_change(int m)   // 0 = not possible
     g_rm_trying = k >= 0 && !proven;
     g_rm.result = g_rm.last = -1; g_rm.same = g_rm.sure = 0;
     memset(&g_rm.watch, 0, sizeof(g_rm.watch));
-    if (k >= 0) lg("RENDER MODE: the running game reads %u%% now (%s, %s)\n", k_rm_pct[m], g_us_by == 1 ? "room" : "pointer", proven ? "proven" : "on trial");
+    if (k >= 0) lg("RENDER MODE: the running game reads %u%% now (%s, %s)\n", k_rm_pct[m], g_us_by == 1 ? "room" : g_us_by == 2 ? "pointer" : "rate", proven ? "proven" : "on trial");
     else lg("RENDER MODE: the running game reads its own value again\n");
+    return 1;
+}
+// Once a second. A value that is not the last one written is the game's: the player has been in its settings.
+static int rr_hold(float share)   // 1 = the float is there
+{
+    volatile float *v = rr_value(&g_rr, vcfg_va_readable);
+    if (!v) return 0;
+    if (*v != g_rr_put) g_rr_own = *v;
+    const float put = g_rr_own * share < g_rr.lo ? g_rr.lo : g_rr_own * share;
+    if (*v != put) { *v = put; lg("RENDER MODE: the game's render rate %.3f -> %.3f\n", (double)g_rr_own, (double)put); }
+    g_rr_put = put;
     return 1;
 }
 // Does the running game take the mode m, another one than now? For its own value that has to be known.
 static int g_rm_stay = -1;   // a mode it did not get: the record could not be written
 static int rm_can(int m)
 {
-    return g_us_by && m != g_rm.want && m != g_rm_stay && (g_us_game || (m && rm_next(&g_rs, g_rm.r, m) >= 0));
+    return g_us_by && m != g_rm.want && m != g_rm_stay && (g_us_by == 3 || g_us_game || (m && rm_next(&g_rs, g_rm.r, m) >= 0));
 }
-// io thread, once a second: the row was changed in the running game. Unreal 4 with readers of r.ScreenPercentage takes it at once;
+// io thread, once a second: the row was changed in the running game. Unreal 4 with readers of r.ScreenPercentage takes it at once,
+// and so does the engine that asks for a rate;
 // 0 = this game does not (every other one is changed before it runs, so at the next start; Unreal without readers: rs_io_tick).
 static int rm_live(void)
 {
@@ -553,13 +581,14 @@ static int rm_live(void)
         g_rs_ue_done = 1;
         if (rs_image(&mi)) rs_ue_boot(&mi);
         if (g_rs_ue.n) us_scan(&mi);
-        if (g_rs_ue.n && rm_reader_list()) {
+        else if (mi.segmentCount && rm_rate_list(&mi)) g_us_by = 3;
+        if (g_us_by == 3 || (g_rs_ue.n && rm_reader_list())) {
             g_rm.r = rm_take(g_rm.rec, &g_rm.n, rm_hash(&g_rs, (uintptr_t)mi.segmentInfo[0].address));
             snprintf(g_rm.r->app, sizeof(g_rm.r->app), "%.7s", gv_appver());
         }
     }
     if (!g_rm.r || !rm_is_reader(&g_rs)) return 0;
-    if (!g_us_game) g_us_game = us_game(&g_us, g_us_own, vcfg_va_readable);
+    if (!g_us_game && g_us_by != 3) g_us_game = us_game(&g_us, g_us_own, vcfg_va_readable);
     if (!g_us_by) {
         if (!g_us_game || g_rs_ue_val) return 0;   // the code has not asked for the value yet, or the variable is held already
         g_us_by = 2; g_rs_ue_read = 1;
@@ -567,6 +596,7 @@ static int rm_live(void)
     if (m != was) g_rm_stay = -1;   // the row may be on its way to another mode
     else if (rm_can(m) && !rm_change(m)) g_rm_stay = m;
     if (g_us_by == 1 && g_rm.k < 0 && g_us_game) us_two(g_us.room, g_us_game[0], g_us_game[1], g_us_prot);   // off: what the game's settings say
+    if (g_us_by == 3) rr_hold(g_rm.k >= 0 && g_rm.result ? rr_share(k_rm_pct[g_rm.mode]) : 1.0f);   // no effect: its own value again
     return 1;
 }
 // io thread: a start on trial has frames walked for it (gvlook.h), one every RM_LOOK_US, until the scene has decided. The search
