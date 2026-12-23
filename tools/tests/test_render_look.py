@@ -171,7 +171,9 @@ static void b_rest(void)
     g_cost = 0; picture(cmd[0], 1280, 720, 0, 0, 1); for (int i = 0; i < 3000; i++) { many[i] = i == 7 ? (void *)0x200000 : cmd[0]; sizes[i] = ncmd * 4u; }
     g_look.st = LOOK_ASKED; gv_look_flip(0); gv_look_submit(3000, many, sizes); gv_look_submit(1, 0, 0); for (int i = 0; i < 2000; i++) gv_look_submit(1, many, sizes);
     gv_look_flip(0); CHECK(g_look.st == LOOK_SHUT, "state %d", g_look.st); g_main_draws = 0; gv_look_submit(1, many, sizes); gv_look_submit(0, 0, 0); CHECK(g_look.st == LOOK_SHUT && !g_main_draws, "the game's own thread does not walk");
-    gv_look_io(1, 0); CHECK(g_look.st == LOOK_IDLE && g_look.f.draws == GV_LOOK_N - 1 && g_look.lost == 1 && g_main_draws == GV_LOOK_N - 1, "the io thread does: %u draws, %u lost", g_look.f.draws, g_look.lost);
+    gv_look_io(1, 0); CHECK(g_look.st == LOOK_IDLE && g_look.f.draws == GV_LOOK_N - 1 && g_look.lost == 1 && !g_main_draws, "the io thread does: %u draws, %u lost", g_look.f.draws, g_look.lost);
+    /* was taken with a list gone; that list may have been the scene's, so another frame answers (none of 567 looks on the console lost one) */
+    many[7] = cmd[0]; g_look.st = LOOK_ASKED; gv_look_flip(0); gv_look_submit(20, many, sizes); gv_look_flip(0); gv_look_io(1, 0); CHECK(g_main_draws == 20 && !g_look.lost, "a frame with all its lists: %u", g_main_draws);
     /* the io thread comes after another flip: the game may be writing the lists anew. Another frame, no walk */
     g_look.st = LOOK_ASKED; gv_look_flip(0); gv_look_submit(1, many, sizes); gv_look_flip(0); gv_look_flip(0); g_main_draws = 0; gv_look_io(1, 0); CHECK(g_look.st == LOOK_ASKED && !g_main_draws, "too late: %d", g_look.st);
     /* the game goes on while it walks: one more frame does not change the sizes, two may have written over the lists */
@@ -255,6 +257,26 @@ static void c_own(void)
     }
     g_feed = 0; g_nown = 0; g_cost = 0; g_own_read = 0; g_own_looks = 0;
 }
+/* one sighting: the second look comes soon, and neither a late look nor a cut one takes it away */
+static int next_look(void) { const int n = g_walks; int s = 0; while (g_walks == n && s < 200) { frames(1, 1280, 720, 1920, 1080, 900); s++; } return s; }
+static void c_second(void)
+{
+    for (int k = 0; k < 5; k++) {
+        begin(0); g_search = 0; g_rm.k = -1; g_own_read = 0; g_look.st = LOOK_IDLE; g_walks = 0; g_look.hits = 0; memset(&g_look.f, 0, sizeof(g_look.f));
+        for (int i = 0; i < 3; i++) g_own[i] = 0x1600000000ull + i * 0x800000ull;
+        g_nown = 3; g_own_looks = GV_OWN_LOOKS; g_feed = 1; next_look();
+        if (k == 4) {   /* seen in every second look: no proof, and there is an end */
+            for (int i = 0; i < 60 && g_own_looks; i++) { g_feed = 1 + (i & 1); next_look(); }
+            CHECK(!g_own_read && !g_own_looks, "now and then: read %u, %u left", g_own_read, g_own_looks); continue;
+        }
+        g_own_looks = 3; g_feed = 2; next_look(); CHECK(!g_own_read && g_own_looks && g_look.hits == 1, "%d: seen in the last look: %u left", k, g_own_looks);
+        if (k == 1 || k == 3) { g_go_on = 1; const int s = next_look(); CHECK(!g_go_on && s <= 4 && g_own_looks && !g_own_read, "%d: a late look after %d s: %u left", k, s, g_own_looks); }
+        if (k == 2) { g_feed = 1; g_cost = 4500; next_look(); g_cost = 0; g_feed = 2; CHECK(g_look.f.abort && g_look.hits == 1, "cut short, says nothing: %u", g_look.hits); }
+        if (k == 3) { for (int i = 0; i < 30 && g_own_looks; i++) { g_go_on = 1; next_look(); } g_go_on = 0; CHECK(!g_own_read && !g_own_looks, "always late: there is an end, %u left", g_own_looks); continue; }
+        const int s = next_look(); CHECK(g_own_read && s <= 4, "%d: seen again after %d s: %u", k, s, g_own_read);
+    }
+    g_feed = 0; g_nown = 0; g_own_read = 0; g_own_looks = 0;
+}
 static int g_steps, g_half;               /* g_half: one has written a part of its lists: that frame is not walked */
 static void others(void)
 {
@@ -284,7 +306,7 @@ static void d_threads(void)
 int main(int argc, char **argv)
 {
     g_talk = argc > 1; (void)argv;
-    a_case(); b_rest(); c_other(); c_depth(); c_own(); d_threads();
+    a_case(); b_rest(); c_other(); c_depth(); c_own(); c_second(); d_threads();
     printf("%d failures\n", bad);
     return bad != 0;
 }
@@ -314,7 +336,7 @@ rc, out = run("t", LOOK, SCAN, RMODE)
 print(out)
 fail = rc != 0
 for name, a, b in (
-    ("half", "if (!f->abort && age < 2u) main_target_note(f);", "if (age < 2u) { main_target_note(f); if (f->abort && g_look.cut < 2u) g_look.cut++; }"),
+    ("half", "if (full && age < 2u) main_target_note(f);", "if (age < 2u) { main_target_note(f); if (f->abort && g_look.cut < 2u) g_look.cut++; }"),
     ("no_more_time", "GV_LOOK_US << g_look.cut", "GV_LOOK_US"),
     ("too_early", "int st = LOOK_SHUT;", "int st = LOOK_OPEN;"),
     ("too_late", " && !__atomic_load_n(&g_look.age, __ATOMIC_ACQUIRE);", ";"),
@@ -323,10 +345,14 @@ for name, a, b in (
     ("own_shown", "(f->own_drawn ? f->own_seen : f->own_read) & ~me)", "(f->own_drawn ? f->own_seen : f->own_read))"),
     ("own_late", "cost = age || f->draws < 64u ? 1u : 3u", "cost = f->draws < 64u ? 1u : 3u"),
     ("own_once", "if (g_look.hits >= 2u)", "if (g_look.hits >= 1u)"),
-    ("own_old_hit", "if (left == GV_OWN_LOOKS) g_look.hits = 0u;", ""),
+    ("own_old_hit", "g_look.hits = g_look.more = 0u;", "g_look.more = 0u;"),
     ("own_next_frame", "!(f->own_drawn & ~me) && ", ""),
     ("own_compute", "(f->own_drawn ? f->own_seen : f->own_read) & ~me", "f->own_seen & ~me"),
-    ("own_last", "left - cost : read,", "left - cost : 0u,"),
+    ("own_last", "if (read && next < 6u && !g_look.more)", "if (0)"),
+    ("own_last_no_end", "next < 6u && !g_look.more", "next < 6u"),
+    ("own_second_late", "g_look.hits ? 3000000u : ", ""),
+    ("own_cut_says_no", "if (!age && (read || full))", "if (!age)"),
+    ("list_gone", "!f->abort && !g_look.lost;", "!f->abort;"),
     ("too_many", "i < count && at < GV_LOOK_N", "i < count && at < 8u"),
     ("empty_flip", "st == LOOK_OPEN && __atomic_load_n(&g_look.n, __ATOMIC_ACQUIRE)", "st == LOOK_OPEN"),
     ("does_not_wait", "whole = !__atomic_load_n(&g_look.busy, __ATOMIC_SEQ_CST)", "whole = 1"),
