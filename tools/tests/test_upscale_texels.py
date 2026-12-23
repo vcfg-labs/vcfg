@@ -122,9 +122,9 @@ stat = {k: int(re.search(r";\s*%s:\s*(\d+)" % k, asm)[1]) for k in ("NumVgprs", 
 check(stat["NumVgprs"] <= 64 and stat["TotalNumSgprs"] <= 96 and stat["ScratchSize"] == 0 and stat["LDSByteSize"] == 0, f"gfx700 limits: {stat}")
 n, block = [0, 0, 0], "main"
 for ln in asm.splitlines():
-    if (m := re.match(r"\.LBB\d+_\d+:\s+; %(\w+)", ln)):
+    if (m := re.match(r"(?:\.LBB\d+_\d+:|; %bb\.\d+:)\s+; %(\w+)", ln)):
         block = m[1]
-    if block in ("main", "own", "plus", "write"):
+    if block in ("main", "entry", "own", "plus", "write"):
         for k, p in enumerate((r"\s+v_", r"\s+image_(?:sample|gather)", r"\s+image_store")):
             n[k] += bool(re.match(p, ln))
 # 1152 lanes at 800 MHz: 921.6 instructions of a lane per ns
