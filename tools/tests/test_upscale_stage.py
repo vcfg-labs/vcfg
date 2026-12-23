@@ -283,7 +283,7 @@ int main(int argc, char **argv)
             uint8_t *own = g_ups.flow[0]; e = !(half == 1 && g_ups.shared && rc == 1 && f_reg == 2 && f_alloc == al + 1 && f_free == f_left - 2 * (size_t)UPS_SMALL_BYTES && f_reg_ad[0] == own && f_reg_ad[1] == own + UPS_SMALL_BYTES
                 && own != gad[0] && !((uintptr_t)own & 0xFFFF) && f_reg_attr.width == 1280 && f_reg_attr.height == 720 && f_reg_attr.pitchInPixel == 1280 && f_reg_attr.format == h540.format);
             finish(); n = 2; e |= ups_front_take(&L, 7, &n, D, S, C, CS, 1) != 1 || !SEES(TAB(0), gad[1], 960, 540, 1024, g_ups.fdst[1], 1920, 1080, 1920) || !SEES(TAB(UPS_SLOT_T2), g_ups.fdst[1], 1920, 1080, 1920, own + UPS_SMALL_BYTES, 1280, 720, 1280);
-            ck(!e, k == 0 ? "shared, 960x540: buffers of ours of 1280x720 go to VideoOut, every pass ends in the one of its index" : k == 1 ? "the same for 960x544, 540 rows of it" : "the same with the memory CUSA13801 has left");
+            ck(!e, k == 0 ? "shared, 960x540: buffers of ours of 1280x720 go to VideoOut, every pass ends in the one of its index" : k == 1 ? "the same for 960x544, 540 rows of it" : "the same with 24 MB left, as in a title measured");
             /* the game registers again: the same buffers; then a size that fits into its own */
             ad = gad; at = &h540; al = f_alloc; ups_front_register(7, 0, &ad, 2, &at); g_buf[0] = (uintptr_t)ad[0]; ck(vo_register_raw(7, 0, ad, 2, at) == 1 && f_alloc == al && f_reg_ad[0] == own && g_ups.half == 1, "a second registration takes no more memory");
             f_only = 1; ad = gad; at = &b810; ups_front_register(7, 0, &ad, 2, &at); vo_register_raw(7, 0, ad, 2, at); finish(); n = 2; ups_front_take(&L, 7, &n, D, S, C, CS, 1); f_only = 0;
