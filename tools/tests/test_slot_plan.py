@@ -151,7 +151,7 @@ class TestSlotPlan(unittest.TestCase):
             own = 1e6 * (N - 10 - 1 - FIRST) / sum(max(c, 16683.3) for c, _ in tr[FIRST + 1:N - 10])
             self.assertGreaterEqual(measure(self.exe, tr, **AUTO)["fps"], 0.985 * own, name)
         # a game that asked VideoOut for 30 fps, or the player's 30 lock, keeps that cap: x4
-        for kw in (dict(game_rate=1), dict(auto=0)):
+        for kw in (dict(game_rate=1), dict(fps_lock=30)):
             m = measure(self.exe, [(10000.0, 6000.0)] * N, **AUTO, **kw)
             self.assertAlmostEqual(m["fps"], 29.97, delta=0.05)
             self.assertEqual(set(m["m"]), {3})
@@ -181,9 +181,9 @@ class TestSlotPlan(unittest.TestCase):
             return [(max(300.0, r.gauss(cpu, jc)), max(500.0, r.gauss(gpu, jg))) for _ in range(n)]
         own = dict(nmid=4, c1=5200, c2=6000, c3=6700, early=1)
         for gpu, jg in ((18000, 500), (18000, 3000), (22000, 1500), (22000, 3000)):
-            for name, cpu, jc, kw in (("30 lock", 600, 100, dict(auto=0)), ("30 lock", 12000, 1000, dict(auto=0)),
+            for name, cpu, jc, kw in (("30 lock", 600, 100, dict(fps_lock=30)), ("30 lock", 12000, 1000, dict(fps_lock=30)),
                                       ("own limiter", 5000, 800, dict(limit_us=33333.3)), ("own limiter", 16500, 1500, dict(limit_us=33333.3)),
-                                      ("2 buffers", 600, 100, dict(auto=0, nbuf=2))):
+                                      ("2 buffers", 600, 100, dict(fps_lock=30, nbuf=2))):
                 if name == "2 buffers" and jg > 1500:
                     continue        # its GPU work starts when the last picture leaves: 22 + 7 +- 3 ms do not fit 33 every time
                 with self.subTest(game=name, cpu=cpu, gpu=gpu, jitter=jg):

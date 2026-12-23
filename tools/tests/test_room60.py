@@ -221,8 +221,9 @@ def wiring() -> None:
     i = m.index("rm_push(&cv_room")
     blk = m[m.rindex("if (cv_gov_hfr60_on && rm_pm", 0, i):i]
     assert m.count("rm_push(") == 1 and "g_lp.pg < g_lp.pe" in blk and "&cv_gov_own60" in blk
-    locks = [ln for ln in re.sub(r"\n +!cv_gov", " !cv_gov", m).split("\n") if "pace_hz(30);" in ln and "pace_30(void)" not in ln]
-    assert len(locks) == 2 and all(re.search(r"want_fg (?:&& !sp_on )?&& !cv_gov_lock_free\(\)\) pace_hz\(30\);", ln) for ln in locks), locks
+    locks = [ln for ln in re.sub(r"\n +!cv_gov", " !cv_gov", m).split("\n") if "g_lk.want = fg_eff_mult_now();" in ln]   # LOCK60: held by lock_hold
+    assert len(locks) == 2 and all(re.search(r"want_fg (?:&& !sp_on )?&& !cv_gov_lock_free\(\)\) g_lk\.want", ln) for ln in locks), locks
+    assert not [ln for ln in m.split("\n") if "pace_hz(30);" in ln and "pace_30(void)" not in ln]
     free = m[m.index("static uint32_t s_free_fast;"):m.index("s_hfr60.regime = 1;")]
     assert "cv_gov_lock_free() && m3 < 25800u" in free and "g_game_flip_rate < 1" in free and "s_free_fast >= 48u" in free
     call = m.rindex("lp_on_mid(&g_lp, fs.processTime);", 0, i)

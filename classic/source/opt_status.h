@@ -81,7 +81,8 @@ static inline int opt_menu_add_render(int *ids, int n, int rm)
 enum { OPT_UC_HIDDEN,   // a PS4 Pro, or known to be of no use and switched off
        OPT_UC_OPEN,     // not looked at yet
        OPT_UC_REF,      // this start measures what the game does by itself
-       OPT_UC_HELD,     // ... and cannot: this plugin holds the game at 30 (60 Hz output, x4, an FPS lock)
+       OPT_UC_HELD,     // ... and cannot: the pairs hold the game at 30 (60 Hz output, x4)
+       OPT_UC_LOCK,     // ... and cannot: the player's FPS lock does
        OPT_UC_TRY,      // this start tries a place in the game that nobody has proven yet
        OPT_UC_NEXT,     // the next start tries (another) one
        OPT_UC_ON,       // the limit is off
@@ -126,7 +127,9 @@ typedef struct {
         real_aa, gv_active, hud_rect, pcopy_on, mid_lru, buf2_boot,
         fast_pace,       // LOG_DIR/fastpace_<TITLE> read at start (FG Fast 3rd-slot cut and phases)
         canvas_mode,     // canvas engine active: 2.36-only rows (mode/sharp/aa/b30/shq) are inert
-        forced60,        // force_fg overrode a native-60 decision this boot (main.c g_forcefg_seen)
+        native60,        // a native 60 fps game that gets no generated frames (main.c native60_blocks_fg)
+        forced60,        // force_fg or a lock below 60 overrode a native-60 decision this boot (main.c g_forcefg_seen)
+        lock_late,       // the lock holds a native 60 game at 30 until frame generation starts late (main.c lock60_sync)
         active_ver,      // 1 = L3 neural canvas, 2 = 2.37 motion-compensated tier / classic
         out_hz,          // live HDMI output rate: 60, 100 or 120 (0 -> 60 in host tests)
         eff_mult,        // effective generated multiplier: 2, 3 or 4
@@ -161,15 +164,16 @@ static inline OptStat opt_stat(int st, const char *why) { OptStat s; s.st = st; 
 // Frame generation itself.
 static inline OptStat opt_fg(const OptState *s)
 {
-    int hfr_ok = (s->out_hz >= 100 && s->fps_lock != 60);
+    int hfr_ok = s->out_hz >= 100;
     if (!s->framegen) return opt_stat(OPT_OFF, (s->detected_60fps && !hfr_ok) ? "60 fps game" : "");
+    if (s->lock_late) return opt_stat(OPT_READY, "starts in about 10 seconds");
     if (s->fg_why[0]) return opt_stat(OPT_INERT, s->fg_why);
     if (s->crisis_native) return opt_stat(OPT_OFF, "native: memory crisis");
-    if (s->detected_60fps && s->fps_lock != 30 && !hfr_ok) return opt_stat(OPT_INERT, "60 fps game");
+    if (s->native60) return opt_stat(OPT_INERT, "60 fps game");
     if (!s->started) return opt_stat(OPT_READY, "starting");
     if (!s->fg_path) return opt_stat(OPT_READY, "waiting for buffers");
-    if (s->detected_60fps && hfr_ok) return opt_stat(OPT_ACTIVE, s->out_hz >= 120 ? "60 -> 120 fps" : "50 -> 100 fps");
-    return opt_stat(OPT_ACTIVE, s->forced60 ? "forced on 60 fps game" : "");
+    if (s->detected_60fps && hfr_ok && s->fps_lock >= FPS_LOCK_MAX) return opt_stat(OPT_ACTIVE, s->out_hz >= 120 ? "60 -> 120 fps" : "50 -> 100 fps");
+    return opt_stat(OPT_ACTIVE, !s->forced60 ? "" : s->force_fg ? "forced on 60 fps game" : "60 fps game held for pairs");
 }
 static inline int opt_fg_running(const OptState *s) { return opt_fg(s).st == OPT_ACTIVE; }
 
@@ -258,10 +262,9 @@ static inline OptStat opt_aa(const OptState *s)
 }
 static inline OptStat opt_gv(const OptState *s)
 {
-    int hfr_ok = (s->out_hz >= 100 && s->fps_lock != 60);
     if (!s->game_vectors) return opt_stat(OPT_OFF, "");
     if (!s->framegen) return opt_stat(OPT_INERT, "fg off");
-    if (s->detected_60fps && s->fps_lock != 30 && !hfr_ok) return opt_stat(OPT_INERT, "60 fps game");
+    if (s->native60) return opt_stat(OPT_INERT, "60 fps game");
     OptStat f = opt_fg(s);
     if (f.st != OPT_ACTIVE) return opt_stat(f.st == OPT_READY ? OPT_READY : OPT_INERT, f.st == OPT_READY ? "fg starting" : "fg inert");
     if (s->canvas_mode) {
@@ -291,18 +294,19 @@ static inline OptStat opt_force(const OptState *s)
     if (f.st != OPT_ACTIVE) return opt_stat(f.st == OPT_READY ? OPT_READY : OPT_INERT, f.st == OPT_READY ? "fg starting" : "fg inert");
     return opt_stat(OPT_ACTIVE, s->forced60 ? "60 fps game: fg forced" : "fg forced");
 }
+// FPS lock: the most frames the game makes itself. While frames are generated the display can ask for fewer (output rate /
+// multiplier), and the row says the number that counts.
 static inline OptStat opt_lock(const OptState *s)
 {
-    int fg = opt_fg_running(s);
-    switch (s->fps_lock) {
-    case 20: return opt_stat(OPT_ACTIVE, "pace 20");
-    case 30: if (s->detected_60fps && fg) return opt_stat(OPT_ACTIVE, "fg on 60 fps game");
-             return fg ? opt_stat(OPT_ACTIVE, "") : opt_stat(OPT_INERT, "fg not running");
-    case 60: if (s->detected_60fps && s->out_hz < 100) return opt_stat(OPT_ACTIVE, "keeps fg off");
-             if (s->out_hz >= 100 && fg) return opt_stat(OPT_ACTIVE, s->out_hz >= 120 ? "pace 60 -> 120" : "pace 60 -> 100");
-             return fg ? opt_stat(OPT_INERT, "fg pairs pace") : opt_stat(OPT_ACTIVE, "pace 60");
-    default: return opt_stat(OPT_OFF, "");
-    }
+    static const char *const now[3][3] = { { "30 now: 60 Hz with x2" },   // no x3 / x4 there
+                                           { "50 now: 100 Hz with x2", "33 now: 100 Hz with x3", "25 now: 100 Hz with x4" },
+                                           { "60 now: 120 Hz with x2", "40 now: 120 Hz with x3", "30 now: 120 Hz with x4" } };
+    static const uint32_t hz[3] = { 60u, 100u, 120u };
+    int o = s->out_hz >= 120 ? 2 : s->out_hz >= 100, m = !o || s->eff_mult < 2 ? 2 : s->eff_mult > 4 ? 4 : s->eff_mult;
+    if (s->slotplan && s->fg_mult == FG_MULT_AUTO) m = 2;   // the planner takes fewer generated frames for a faster game
+    if (s->lock_late) return opt_stat(OPT_READY, "30 now, until FG starts");
+    if (opt_fg_running(s) && (int)fps_own_max(hz[o], (uint32_t)m, 0) < s->fps_lock) return opt_stat(OPT_LIMITED, now[o][m - 2]);
+    return s->fps_lock < FPS_LOCK_MAX ? opt_stat(OPT_ACTIVE, "limits the game's own frames") : opt_stat(OPT_OFF, "");
 }
 
 // FG version (0 = Auto, 1 = L3 neural canvas, 2 = 2.37 motion-search tier / classic).
@@ -420,7 +424,8 @@ static inline OptStat opt_uncap(const OptState *s)
     if (!on) return opt_stat(OPT_OFF, "");
     switch (s->uc) {
     case OPT_UC_REF: return opt_stat(OPT_READY, "measuring the game, play on a minute");
-    case OPT_UC_HELD: return opt_stat(OPT_LIMITED, "set 120 Hz, x2 and FPS lock Auto");
+    case OPT_UC_HELD: return opt_stat(OPT_LIMITED, "set 120 Hz and x2");
+    case OPT_UC_LOCK: return opt_stat(OPT_LIMITED, "set the FPS lock above 30");
     case OPT_UC_TRY: return opt_stat(OPT_READY, "testing, play on for about a minute");
     case OPT_UC_NEXT: return opt_stat(OPT_READY, "restart the game for the next test");
     case OPT_UC_WAIT: return opt_stat(OPT_READY, "waits for the Render scale test");
@@ -547,7 +552,7 @@ static inline size_t opt_format(char *out, size_t cap, const OptState *s)
     snprintf(v, sizeof(v), "%d", s->hud_protect);
     OPT_TOK(out, cap, &pos, "hud_protect", v, opt_hud(s), 0);
     snprintf(v, sizeof(v), "%d", s->fps_lock);
-    OPT_TOK(out, cap, &pos, "fps_lock", s->fps_lock ? v : "auto", opt_lock(s), -1);
+    OPT_TOK(out, cap, &pos, "fps_lock", v, opt_lock(s), -1);
     if (s->force_fg) OPT_TOK(out, cap, &pos, "force_fg", "on", opt_force(s), 0);
     if (s->fg_ver) OPT_TOK(out, cap, &pos, "fg_ver", opt_fg_ver_name(s->fg_ver), opt_fg_ver(s), 0);
     if (s->target_hz > 60 || s->out_hz > 60) {

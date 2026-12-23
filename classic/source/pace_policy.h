@@ -46,6 +46,75 @@ static inline uint32_t vb_per_frame(uint32_t hz, uint32_t period_q8)
     return n ? n : 1u;
 }
 
+// ---- the player's FPS lock ----
+// "The game makes at most this many frames of its own": 20..60 in steps of 5, 60 is the default. Generated frames do not
+// count, no value turns frame generation off, none makes a game faster.
+#define FPS_LOCK_MIN  20
+#define FPS_LOCK_MAX  60
+#define FPS_LOCK_STEP 5
+// The menu row: the next step to the left or right, the ends stay.
+static inline int fps_lock_next(int v, int dir)
+{
+    v = dir > 0 ? v / FPS_LOCK_STEP * FPS_LOCK_STEP + FPS_LOCK_STEP : (v - 1) / FPS_LOCK_STEP * FPS_LOCK_STEP;
+    return v < FPS_LOCK_MIN ? FPS_LOCK_MIN : v > FPS_LOCK_MAX ? FPS_LOCK_MAX : v;
+}
+// The most frames per second the game itself can make: the lock, and with frame generation what leaves room for the
+// generated frames on the display (output rate / multiplier; mult 1 = no generation).
+static inline uint32_t fps_own_max(uint32_t out_hz, uint32_t mult, int lock)
+{
+    uint32_t fit = out_hz / (mult ? mult : 1u);
+    return lock > 0 && (uint32_t)lock < fit ? (uint32_t)lock : fit;
+}
+// One frame under the lock: when the game is let go, in ticks of now (0: at once). period is counted in measured refreshes
+// (out_hz / lock of them, a fraction for most values), so the average does not run away from the display. A frame that is
+// late by up to half a period does not move the grid, so the next one makes up for it; a slower game starts it again and
+// is never held. A game with a limiter of its own at the same rate (33.333 ms against 33.367) keeps its own pace: a hold that
+// short gives way by 1/512 of a period.
+static inline uint64_t fps_lock_period(uint64_t freq, uint32_t period_q8, uint32_t out_hz, uint32_t lock)
+{
+    return freq * (uint64_t)out_hz * (uint64_t)period_q8 / (256000000ull * lock);
+}
+static inline uint64_t fps_lock_due(uint64_t *next, uint64_t now, uint64_t period)
+{
+    uint64_t due = *next;
+    if (!due || now > due + period / 2u || due > now + 2u * period) { *next = now + period; return 0ull; }
+    if (due > now && due - now < period / 16u) {
+        uint64_t slew = period / 512u;
+        due = due - now > slew ? due - slew : now;
+    }
+    *next = due + period;
+    return due > now ? due : 0ull;
+}
+// A lock of whole refreshes (per of them, e.g. 30 at 60 Hz) has one place on the display's grid for good. When that place
+// makes the frames ready right at a vblank they come up a refresh early and late in turn. flip_us = VideoOut's last flip:
+// 1 = move the grid by a quarter refresh, after a few flips off the beat. A game that is uneven at all four places is
+// left alone for a while.
+typedef struct { uint64_t flip_us; uint32_t odd, moves, calm; } FpsLockPlace;
+static inline int fps_lock_move(FpsLockPlace *p, uint64_t flip_us, uint32_t vb_us, uint32_t per)
+{
+    uint32_t d = flip_us > p->flip_us ? (uint32_t)((flip_us - p->flip_us + vb_us / 2u) / vb_us) : 0u;
+    p->flip_us = flip_us;
+    if (d % per == 0u) {
+        if (p->odd) p->odd--;
+        if (++p->calm >= 600u) p->moves = p->calm = 0u;
+        return 0;
+    }
+    p->odd += 4u;
+    if (p->odd < 16u || p->moves >= 4u) return 0;
+    p->odd = p->calm = 0u;
+    p->moves++;
+    return 1;
+}
+
+// With generated frames the time from the submit to the finished pair is known (ready_us, smoothed): the place where a pair is
+// ready in the middle between two vblanks bears the most unevenness of the game. How far to move the grid for the next
+// frame, in us, a sixteenth of the way.
+static inline int32_t fps_lock_steer(uint64_t ready_at_us, uint64_t vblank_us, uint32_t vb_us)
+{
+    int64_t d = (int64_t)(ready_at_us - vblank_us) % (int64_t)vb_us;
+    if (d < 0) d += vb_us;
+    return ((int32_t)(vb_us / 2u) - (int32_t)d) / 16;
+}
 
 // ---- shallow flip queue ----
 // With frame generation the game is handed back while up to 3-4 flips are pending (WAIT_EXIT: 3 raw at exit). When its
@@ -108,14 +177,6 @@ static inline uint32_t ft_format(char *out, size_t cap, const uint32_t (*rec)[3]
     out[pos++] = '\n';
     out[pos] = 0;
     return done;
-}
-
-// ---- 60 fps detection ----
-// A game detected at 60 fps in the warm-up that later drops to the 30 fps class gets frame generation back on its own.
-// An explicit fps_lock = 60 is the player's choice of a free-running game without frame generation: it is kept.
-static inline int fg_auto_reenable_allowed(int fps_lock)
-{
-    return fps_lock != 60;
 }
 
 // ---- below-30 regime: 3-slot pairs (strategy a') ----

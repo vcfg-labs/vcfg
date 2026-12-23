@@ -181,7 +181,7 @@ static int part_a(void)
         CHECK(!g_saves && key("render_mode") == -1);
         if (k < 3) press(how[k]); else { g_overlay_ok = 0; press(PAD_UP); }
         CHECK(!g_menu_open && g_saves == 1);
-        CHECK(key("render_mode") == 3 && key("uncap_auto") == 1 && key("framegen") == 1 && key("overlay") == 2 && key("fps_lock") == 0);
+        CHECK(key("render_mode") == 3 && key("uncap_auto") == 1 && key("framegen") == 1 && key("overlay") == 2 && key("fps_lock") == 60 && key("lock_rule") == 1);
         CHECK(!strncmp(g_osd_toast, "SAVED CONFIG-", 13) && g_osd_toast_until > g_now);
         g_overlay_ok = 1; io(9000);
         CHECK(g_saves == 1);

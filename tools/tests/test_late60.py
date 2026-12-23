@@ -14,7 +14,7 @@ Verifies late canvas ladder activation on sustained 60->30 fps drop (/data/bb_pr
 4. Late canvas failure (CANVAS LOWMEM without pool, CANVAS HDR PQ): skips Step 4 (never writes
    classic-<CUSA>.auto except for LOWMEM, BETAFIX4 A), returns to Step 5 native + scan-only with 0 DM bytes.
 5. Guards: bb_io g_io_gate trylock exclusion, single-shot re-entrancy guard across 30->60->30 menu trips
-   (zero UnregisterBuffers / second RegisterBuffers), fps_lock=60 honored, and classic boot (CUSA10249
+   (zero UnregisterBuffers / second RegisterBuffers), the late start with fps_lock=60 (the default), and classic boot (CUSA10249
    cv_classic_title / classic-<CUSA>.auto, g_mbuf_state==1) 100% untouched.
 6. Real gv.c gv_scan_only_stop(): resets active (1) and finished (2, g_scan_done=1) scan-only states under
    g_lock and restores gv_probe_load(alloc) for both unlisted and searched titles.
@@ -178,7 +178,7 @@ def build_common_harness(root: pathlib.Path) -> tuple[str, dict[str, bool]]:
     gnm_second = between(main_c, "                if (second_flip) {",
                          "                if (!pace_pre) {")
     vout_second = between(main_c, "                if (second_flip) {\n                    if (hold_mid_us > 0)",
-                          "                if (!pace_pre) {\n                    if (g_cfg.fps_lock == 20) pace_hz(20);")
+                          "                if (!pace_pre) {\n                    if (sp_on) slotplan_pace();")
     has_gnm_fg_call = "late60_note_good_fg_frame();" in gnm_second
     has_vout_fg_call = "late60_note_good_fg_frame();" in vout_second
     has_atomic_req = "__atomic_exchange_n(&g_late60_req," in late60_fn
@@ -454,6 +454,8 @@ static uint64_t g_freq = 1000000ull, g_t0 = 0;
 {AC.fn(main_c, "static int classic_memo_res_stale(")}
 {AC.fn((root / "classic" / "source" / "debug_hooks.h").read_text(encoding="utf-8"), "static inline int __attribute__((unused)) cv_classic_title(void)")}
 static int fg_forced(void) {{ return 0; }}           // FORCEFG (force_fg = 0): test_forcefg
+static int lock_keeps60(uint32_t b) {{ return 0; }}
+static void lock60_sync(void) {{}}
 static void forcefg_fg60_seen(int base, uint32_t sm, uint32_t raw, double rfps, uint32_t n) {{}}
 static int np_loader_gone(void) {{ return 0; }}
 static int crash_rotate_stale(void) {{ return 1; }}
@@ -801,7 +803,7 @@ static void reset_session(const char *title, uint32_t fmt, uint32_t dfmt, size_t
     g_ladder_memo_boot = 0; g_ladder_wrote_memo = 0; g_ladder_memo_line[0] = 0;
     g_auto_np_tried = 0; g_auto_np_waiting = 0;
     g_ladder_notified = 0; g_ladder_inert_ik = -1;
-    g_ladder_native60 = 0; g_ladder_60to30_logged = 0;
+    g_ladder_native60 = 0; g_ladder_60to30_logged = 0; g_auto_route = 1;
     g_late60_flag = 0; g_late60_done = 0; g_late60_req = 0; g_late60_active = 0; g_io_gate = 0;
     g_cv_lite = 0; g_cv_720 = 0; g_cv_np = 0; g_np_work = 0; g_np_deferred = 0;
     g_np_hold_t0 = 0; g_np_hold_over = 0;
@@ -1025,7 +1027,7 @@ int main(void) {
     ASSERT(vfs_find(LOG_DIR "/classic-CUSA09171.auto") == NULL);
     ASSERT(strstr(g_logbuf, "LADDER step 5 (scan_only)") != NULL);
 
-    /* 7. fps_lock=60 honored & classic boot (CUSA10249, g_mbuf_state==1) 100% untouched */
+    /* 7. LOCK60: fps_lock=60, the default, gets the late start as every lock & classic boot (CUSA10249, g_mbuf_state==1) 100% untouched */
     vfs_clear();
     vfs_set(LATE60_FILE, "1");
     vfs_set(LOG_DIR "/config.ini", "fps_lock=60\\n");
@@ -1033,8 +1035,9 @@ int main(void) {
     g_flips = 100; sim_tick_win(100, 600u, 1u);
     g_flips = 120; sim_gnm_flip_hook(1u);
     sim_sustained_30_wins(&g_flips, 300u, 1u, 16);
+    ASSERT(g_late60_req == 1);
     sim_gnm_flip_hook(1u);
-    ASSERT(g_late60_req == 0 && g_inject_on == 0 && g_reg_calls == 0);
+    ASSERT(g_inject_on == 8 && g_reg_calls == 1);
 
     /* Classic boot (CUSA10249 without netpool: g_ladder_classic_boot=1, g_canvas_mode=0, g_mbuf_state=1) */
     vfs_clear();

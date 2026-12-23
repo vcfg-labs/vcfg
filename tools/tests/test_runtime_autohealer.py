@@ -574,13 +574,13 @@ int main(void) {{
     reset_runtime_state("CUSA13323");
     load_early_adapt_cfg();
     if (g_cfg.present_copy != 2 || g_cfg.two_buffer != 0 || g_cfg.shave_mode != 2 ||
-        g_cfg.reg_mode != 2 || g_cfg.pace_order != 3 || g_cfg.fps_lock != 30 ||
+        g_cfg.reg_mode != 2 || g_cfg.pace_order != 3 || g_cfg.fps_lock != 60 ||
         read_two_buffer_raw() != 0 || read_present_copy_raw() != 2) return 50;
 
     reset_runtime_state("CUSA11456");
     load_early_adapt_cfg();
     if (g_cfg.present_copy != 2 || g_cfg.two_buffer != 0 || g_cfg.shave_mode != 2 ||
-        g_cfg.reg_mode != 2 || g_cfg.pace_order != 3 || g_cfg.fps_lock != 30 ||
+        g_cfg.reg_mode != 2 || g_cfg.pace_order != 3 || g_cfg.fps_lock != 60 ||
         read_two_buffer_raw() != 0 || read_present_copy_raw() != 2) return 51;
 
     // load_adapt_ini must NOT set two_buffer=1 when c->present_copy == 2:

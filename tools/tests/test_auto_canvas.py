@@ -1049,7 +1049,7 @@ static void reset_launch_ex(size_t dm_sz, size_t pre_occ, const char *tid, int n
     set_tid(tid);
     g_is_neo = (dm_sz > 0x140000000ULL) ? 1 : 0;
     g_cfg.framegen = 1;
-    g_cfg.fps_lock = 30;
+    g_cfg.fps_lock = 60;
     if (strcmp(tid, "CUSA10249") == 0) g_cfg.audio_fix = 1;
     else if (vcfg_in_family(tid, "CUSA04529") && !g_is_neo) g_cfg.audio_fix = 1;
     if (vcfg_in_family(tid, "CUSA11456")) {{
@@ -1086,7 +1086,7 @@ static void reset_launch_ex(size_t dm_sz, size_t pre_occ, const char *tid, int n
     g_ladder_canvas_boot = 0; g_ladder_classic_boot = 0; g_ladder_memo_boot = 0; g_ladder_wrote_memo = 0;
     g_ladder_memo_line[0] = 0;
     g_auto_np_tried = 0; g_auto_np_waiting = 0; g_ladder_notified = 0; g_ladder_inert_ik = -1;
-    g_ladder_native60 = 0; g_ladder_60to30_logged = 0;
+    g_ladder_native60 = 0; g_ladder_60to30_logged = 0; g_auto_route = 1;
     g_cv_fail_tag[0] = 0; g_cv_fail_need = 0; g_cv_fail_free = 0; g_cv_fail_short = 0; g_cv_short_10th_mb = 0;
     g_sim_s14_decides = 0; g_sim_gv_loads = 0;
     g_sim_scan_only_starts = 0; g_sim_io_starts = 0;

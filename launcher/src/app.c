@@ -100,8 +100,8 @@ static const char *post_name(int v)
 }
 static const char *fps_lock_name(int v)
 {
-    static const char *n[4] = { "30 FPS", "20 FPS", "60 FPS", "UNLOCKED" };
-    return (v >= 0 && v <= 3) ? n[v] : n[0];
+    static const char *n[9] = { "60 FPS", "20 FPS", "25 FPS", "30 FPS", "35 FPS", "40 FPS", "45 FPS", "50 FPS", "55 FPS" };   // k_dev_locks
+    return (v >= 0 && v <= 8) ? n[v] : n[0];
 }
 static const char *tile_mode_name(int v)
 {
@@ -817,9 +817,9 @@ static const char *dev_row_guide_full(int row, const char **short1, const char *
         if (short2) *short2 = "Flickering HUD or missing OSD -> MID ONLY / MID+REAL.";
         return "POST TARGET: RCAS & OSD target. Flickering HUD or hidden OSD -> MID ONLY or MID + REAL.";
     case 6:
-        if (short1) *short1 = "Internal frame rate cap before Frame Generation.";
-        if (short2) *short2 = "30 FPS = smooth 60 FG. 20 FPS = heavy Pro/4K modes.";
-        return "FPS LOCK: Caps game FPS. 30 FPS gives steady 60 Hz; 20 FPS helps heavy scenes.";
+        if (short1) *short1 = "The most frames the game makes itself. Default: 60.";
+        if (short2) *short2 = "FG works with every value, its frames come on top.";
+        return "FPS LOCK: The most frames the game makes itself. FG works with every value. Default: 60.";
     default:
         if (short1) *short1 = "Overrides GPU macro-tile swizzle index for scanout.";
         if (short2) *short2 = "Garbled/scrambled image -> try IDX 10 or IDX 14/13.";
@@ -829,7 +829,7 @@ static const char *dev_row_guide_full(int row, const char **short1, const char *
 
 static void format_recipe(const DevCfg *d, char *rc_line)
 {
-    static const char *lk_s[4] = { "30", "20", "60", "A" };
+    static const char *lk_s[9] = { "60", "20", "25", "30", "35", "40", "45", "50", "55" };
     static const char *ti_s[7] = { "A", "10", "14", "13", "9", "12", "11" };
     char nb[12];
     rc_line[0] = 0;
@@ -837,7 +837,7 @@ static void format_recipe(const DevCfg *d, char *rc_line)
     cat(rc_line, "-R"); itoa_(d->reg_mode, nb); cat(rc_line, nb);
     cat(rc_line, "-P"); itoa_(d->pace_order, nb); cat(rc_line, nb);
     cat(rc_line, "-T"); itoa_(d->post_mid, nb); cat(rc_line, nb);
-    cat(rc_line, "-F"); cat(rc_line, lk_s[d->fps_lock >= 0 && d->fps_lock < 4 ? d->fps_lock : 0]);
+    cat(rc_line, "-F"); cat(rc_line, lk_s[d->fps_lock >= 0 && d->fps_lock < 9 ? d->fps_lock : 0]);
     cat(rc_line, "-TL"); cat(rc_line, ti_s[d->tile_mode >= 0 && d->tile_mode < 7 ? d->tile_mode : 0]);
 }
 
@@ -1314,7 +1314,7 @@ int app_input(App *a, uint32_t b)
             else if (a->row == 3) step(&d->reg_mode, dir, 0, 2, 1);
             else if (a->row == 4) step(&d->pace_order, dir, 0, 3, 1);
             else if (a->row == 5) step(&d->post_mid, dir, 0, 3, 1);
-            else if (a->row == 6) step(&d->fps_lock, dir, 0, 3, 1);
+            else if (a->row == 6) step(&d->fps_lock, dir, 0, 8, 1);
             else if (a->row == 7) step(&d->tile_mode, dir, 0, 6, 1);
             a->dirty = 1; a->status[0] = 0; cat(a->status, "CUSTOM OVERRIDE (AUTO-SAVES; CROSS SAVES NOW)");
         }

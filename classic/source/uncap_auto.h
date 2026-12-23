@@ -260,6 +260,7 @@ static struct {
     int proven;          // it was proven in an earlier start
     int st;              // OPT_UC_*, 0 = nothing decided
     int hold;            // seconds in a row the plugin itself has held the game
+    int lock;            // ... by the player's FPS lock
     uint32_t cands;
     UaCand cand[UA_CANDS];
     uint8_t of[2 * NEO_MAX];
@@ -372,17 +373,17 @@ static void ua_boot(void)   // plugin_load, after rs_boot, uc_boot and neo_boot
     g_ua_trying = !g_ua.proven;
     g_ua.st = g_ua_trying ? OPT_UC_TRY : OPT_UC_ON;
 }
-// Is the rate this plugin's doing? The player's lock, the 30 of a pair at 60 Hz or at x4, a flip rate of the game that VideoOut
-// still gets. n = the refreshes a frame of the game takes at least.
+// Is the rate this plugin's doing? The player's FPS lock at 30 or lower (2), or (1) the 30 of a pair at 60 Hz or at x4, which
+// lock_hold keeps for frames without a pair too (tight), a flip rate of the game that VideoOut still gets. n = the refreshes a
+// frame of the game takes at least.
 static int ua_held(void)
 {
-    static uint64_t pace;
-    const uint64_t p = g_pace_next;
-    const int paced = p != pace && g_cfg.fps_lock != 60, own = __atomic_load_n(&g_hw_flip_rate_applied, __ATOMIC_RELAXED);
+    const int own = __atomic_load_n(&g_hw_flip_rate_applied, __ATOMIC_RELAXED);
     const uint32_t hz = (uint32_t)__atomic_load_n(&g_out_hz, __ATOMIC_RELAXED), em = VCFG_EFF_MULT_NOW();
-    pace = p;
-    if (paced || g_cfg.fps_lock == 20 || player_lock30()) return 1;
-    const uint32_t n = !__atomic_load_n(&g_st_fg_on, __ATOMIC_RELAXED) ? (own > 0 ? (uint32_t)own + 1u : 1u) : slotplan_on() ? slotplan_n_min() : em;
+    if (player_lock() <= 30) return 2;
+    if (g_lock_late) return 1;   // lock60_sync
+    const int pairs = __atomic_load_n(&g_st_fg_on, __ATOMIC_RELAXED) || __atomic_load_n(&g_lk.tight, __ATOMIC_RELAXED);
+    const uint32_t n = !pairs ? (own > 0 ? (uint32_t)own + 1u : 1u) : slotplan_on() ? slotplan_n_min() : em;
     return hz < 36u * n;
 }
 static void ua_io_tick(uint64_t now)   // io thread, once a second
@@ -397,6 +398,7 @@ static void ua_io_tick(uint64_t now)   // io thread, once a second
     const uint32_t draws = flips >= UA_SHOWN ? gv_main_target(&w, &h) : 0u;   // 0 = nobody has counted them
     const int blind = held || g_ua.rate.flips < UA_SHOWN || !g_ups.own_w || (draws && draws < UA_SCENE);   // the whole second
     g_ua.hold = held ? g_ua.hold + 1 : 0;
+    g_ua.lock = held == 2;
     ua_second(&g_ua.rate, flips, now, blind);
     if (k < 0) {   // the start without a change
         const int small = g_rm.k >= 0;   // render_mode.h has made a scan-out of 1920x1080 smaller
@@ -433,7 +435,7 @@ static int ua_row(int want, int *boot)   // the menu: what the row says. *boot =
 {
     *boot = want || g_ua.k >= 0 ? g_ua.want : 0;   // off, and nothing was changed: no new start needed
     if (g_is_neo > 0) return OPT_UC_HIDDEN;
-    if (g_ua.st) return g_ua.hold >= 5 && (g_ua.st == OPT_UC_REF || g_ua.st == OPT_UC_TRY) ? OPT_UC_HELD : g_ua.st;
+    if (g_ua.st) return g_ua.hold >= 5 && (g_ua.st == OPT_UC_REF || g_ua.st == OPT_UC_TRY) ? (g_ua.lock ? OPT_UC_LOCK : OPT_UC_HELD) : g_ua.st;
     const UaRec *r = want ? 0 : ua_version();
     return r && r->none ? OPT_UC_HIDDEN : OPT_UC_OPEN;
 }

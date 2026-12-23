@@ -355,7 +355,7 @@ static int g_detected_60fps, g_known_game = 1, g_menu_open, g_fg_off, g_inject_o
 static uint32_t g_last_disk_hash, g_bw = 1920, g_bh = 1080, handle = 0;
 static char g_inert_reason[32], g_title_id[16] = "CUSA00001";
 static volatile int g_out_hz = 60, g_hz_last_err, g_fg60_hold;     /* the 60 Hz output: no 60 -> 120 exception */
-static int g_auto_route, g_cls_auto, g_fg60_left, g_ov_only, g_is_neo, g_fmt_supported = 1;
+static int g_auto_route = 1, g_cls_auto, g_fg60_left, g_ov_only, g_is_neo, g_fmt_supported = 1;
 static int g_late60_30_wins, g_ladder_native60, g_ladder_60to30_logged, g_late60_flag, g_game_flip_rate;
 static volatile int g_late60_active, g_late60_done, g_late60_req, g_mem_hibernating;
 static int g_late60_wait_logged;
@@ -368,6 +368,7 @@ static struct { uint32_t rate_changes; } g_vs;
 static int late60_can_start(void) { return 0; }
 static int late60_alloc_quiet_now(void) { return 1; }
 static int fg_forced(void) { return 0; }                          /* force_fg = 0 */
+static int lock_keeps60(uint32_t bit) { (void)bit; return g_cfg.fps_lock > 0 && g_cfg.fps_lock < 60; }
 static void forcefg_note(uint32_t bit, const char *what, double rfps, uint32_t n) { (void)bit; (void)what; (void)rfps; (void)n; }
 #define STAGE(...) ((void)0)
 __NATIVE60_CODE__
@@ -410,12 +411,13 @@ class TestFpsLock60(unittest.TestCase):
                .replace("__NATIVE60_CODE__", NATIVE60_CODE).replace("__LATE60_MIN__", LATE60_MIN))
         cls.r = rows(compile_and_run(src))
 
-    def test_fps_lock_60_is_kept_after_the_drop(self) -> None:
-        self.assertEqual(self.r["lock60"], "before 0 after 0 framegen 1 detected 1 inert set")
+    def test_fps_lock_60_gets_fg_after_the_drop(self) -> None:
+        """LOCK60: 60 is the default and says nothing about frame generation"""
+        self.assertEqual(self.r["lock60"], "before 0 after 1 framegen 1 detected 0 inert clear")
+        self.assertEqual(self.r["lock0"], self.r["lock60"])
 
-    def test_other_values_keep_todays_behaviour(self) -> None:
-        self.assertEqual(self.r["lock0"], "before 0 after 1 framegen 1 detected 0 inert clear")
-        self.assertEqual(self.r["lock20"], "before 0 after 1 framegen 1 detected 0 inert clear")
+    def test_a_lock_below_60_has_fg_before_the_drop(self) -> None:
+        self.assertEqual(self.r["lock20"], "before 1 after 1 framegen 1 detected 0 inert clear")
         self.assertEqual(self.r["lock30"], "before 1 after 1 framegen 1 detected 0 inert clear")
 
     def test_t4_sibling_test_modules_importable_under_python_I(self) -> None:
