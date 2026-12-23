@@ -260,6 +260,19 @@ def clang(args):
     subprocess.run([CLANG, f'--target={TRIPLE}', '-O2', *isa, *pic,
                     '-fno-builtin', '-ffp-contract=off', '-Wno-override-module', *args], check=True, capture_output=True, text=True)
 
+def depth_tsharp(table, at, tid, w=1920, h=1080):
+    """the game's depth T# of a stand: depth_near and pcnet scale by the size in dword 2. Left 0 every cell reads texel (0, 0), and a
+    whole stand ran without depth unseen (2026-12-21 .. 24)"""
+    table[at // 4] = tid
+    table[at // 4 + 2] = (h - 1) << 14 | (w - 1)
+
+def depth_arrived(pool, offset, z):
+    """after depth_near: its 480x270 FP16 cells must not be constant when the depth it read is not"""
+    import numpy as np
+    near = pool[offset:offset + 480 * 270 * 2].view('<f2')
+    z = np.asarray(z)
+    assert z.min() == z.max() or near.min() != near.max(), f'depth_near wrote {near[0]} everywhere: the shaders got no depth'
+
 def build_dll(ir_dir, names, out, linker, jobs=2):
     """Lower each named kernel, compile and link them with rt.c into out/kernels.dll (.so on POSIX)."""
     out.mkdir(parents=True, exist_ok=True)

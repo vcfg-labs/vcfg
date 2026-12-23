@@ -631,6 +631,26 @@ static int v_stale_now(void);
 static int g_mvfg = 0;
 static uint64_t g_zsw_addr = 0; static uint32_t g_zsw_n = 0, g_zsw_gen = 0;
 #define ZREJ_N 4
+// ZNOISE: depth surfaces whose words are no depth (gv_zfg_noise). No search and no seed takes them again in this session, so no user of
+// the depth sees them; unlike g_zrej the list is never forgiven. A full list drops its oldest entry
+#define ZNOISE_N 8
+static uint64_t g_znoise[ZNOISE_N];
+static uint32_t g_znoise_n = 0;
+#define ZNOISE_SCANS 3u              // complete game scans without another depth before the refused one comes back: without a depth target
+static uint32_t g_znoise_miss = 0;   // the title would lose its vectors. The canvas then runs them with one flat depth (gv_zfg_noisy)
+static int g_znoise_rev = 0;         // the Z direction of the refused one: that of the game's copies of it
+static int z_noise(uint64_t a)
+{
+    for (int i = 0; i < ZNOISE_N; i++) if (a && __atomic_load_n(&g_znoise[i], __ATOMIC_ACQUIRE) == a) return 1;
+    return 0;
+}
+static void z_noise_add(uint64_t a, int rev)
+{
+    g_znoise_rev = rev;
+    if (!a || z_noise(a)) return;
+    __atomic_store_n(&g_znoise[g_znoise_n % ZNOISE_N], a, __ATOMIC_RELEASE);
+    g_znoise_n++;
+}
 static struct { uint64_t addr; uint32_t fmt, w, h; int zrev; } g_zrej[ZREJ_N];
 static uint32_t g_zrej_next = 0;
 static int z_rej_match(uint64_t a, uint32_t fmt, uint32_t w, uint32_t h, int zrev)
@@ -680,6 +700,7 @@ static int v_stale_now(void)
 #define GVC_REQ_V_GIVEUP    16   // every decode of the velocity target failed this session (gvwalk round 2)
 #define GVC_REQ_V_BAN       32   // a gv_wide candidate failed all its decodes on real motion: store in gvcache ban list
 #define GVC_REQ_V_BAN_CLEAR 64   // every candidate was banned: clear gvcache bans and search again
+#define GVC_REQ_Z_NOISE    256   // the depth is refused (gv_zfg_noise): its entry goes at once, the next confirmed one takes the place
 #define GVC_REQ_V_DROP     128   // a session-confirmed wide decode was revoked: clear GC.v so gvc_tick does not re-seed it
 static volatile uint32_t g_gvc_req = 0, g_gvc_vgood = 0, g_gvc_vbad = 0, g_gvc_zgood = 0;
 static volatile uint64_t g_tr_hist = 0;   // recent informative checks (bit 0 = latest: 1 good, 0 bad)
@@ -3092,6 +3113,7 @@ static const char *mv_decode(uint32_t num)
 // decides); with the token 'skip' a title with no TAA pass in GV_TAA_SKIP_SCANS complete game scans (and no vectors
 // found / cached) ends the vector search at once and goes to the camera / depth path (gvs_tick, as a give-up).
 static int z_evidence(const pm4_rt_t *z);
+static int z_read_copy(const pm4_rt_t *z);
 static int z_rev_of(const pm4_rt_t *z);
 static int z_pick(const pm4_frame_t *f);
 static uint32_t z_tested(const pm4_rt_t *z);
@@ -4873,7 +4895,8 @@ static void gvc_fs_unlink(const char *path) { sceKernelUnlink(path); }
 #define GVC_UNREAD_MAX 30u
 #define GVC_UNCOUNTED_MAX 3u
 typedef struct { int ok; uint64_t addr; uint32_t fmt, num, w, h, pitch, alloch, tile; int score, zrev; char src[8];
-                 int dec; float dx[4]; char dname[12]; } gvc_ent_t;   // dec: a gv_wide decode (flow = a * raw + b)
+                 int dec; float dx[4]; char dname[12];   // dec: a gv_wide decode (flow = a * raw + b)
+                 uint64_t not_a; } gvc_ent_t;            // depth: the address refused before this one was taken (z_noise)
 static struct {
     int init, file;                               // init: the file was read; file: it holds this title + version
     char path[80];
@@ -5070,6 +5093,7 @@ static void gvc_ent_parse(const char *line, int depth, gvc_ent_t *e)
     e->addr = a; e->fmt = (uint32_t)fmt; e->num = (uint32_t)num; e->w = (uint32_t)w; e->h = (uint32_t)h;
     e->pitch = (uint32_t)pitch; e->alloch = (uint32_t)ah; e->tile = (uint32_t)tile; e->score = (int)score;
     e->zrev = zrev != 0;
+    if (!depth || !gvc_kv(line, "not", 1, &e->not_a) || e->not_a == a) e->not_a = 0u;
     for (const char *s = line; *s && *s != '\n'; s++)
         if (*s == ' ' && !strncmp(s + 1, "src ", 4)) { gvc_word(s + 1, "src", e->src, sizeof(e->src)); break; }
     int bad_dec = 0;
@@ -5130,6 +5154,7 @@ static int gvc_format(char *o, size_t n, const char *title, const char *ver, con
     if (z->ok && k > 0 && (size_t)k < n)
         k += snprintf(o + k, n - (size_t)k, "z %010llx fmt %u num %u w %u h %u pitch %u alloch %u tile %u zrev %d\n",
                       (unsigned long long)z->addr, z->fmt, z->num, z->w, z->h, z->pitch, z->alloch, z->tile, z->zrev);
+    if (z->ok && z->not_a && k > 0 && (size_t)k < n) k += snprintf(o + k - 1, n - (size_t)k + 1u, " not %010llx\n", (unsigned long long)z->not_a) - 1;
     return k > 0 && (size_t)k < n;
 }
 static void gvc_store(const char *why)
@@ -5433,6 +5458,7 @@ static void gvc_seed_z(void)
 #ifdef PD_SLOTS
     uint32_t zg = z_write_begin();
     Z.d = d; Z.addr = GC.z.addr; Z.w = GC.z.w; Z.h = GC.z.h; Z.zrev = GC.z.zrev; Z.seeded = 1; Z.id_miss = 0u;
+    if (GC.z.not_a) z_noise_add(GC.z.not_a, GC.z.zrev);
     Z.drs_w = 0u; Z.drs_h = 0u; Z.drs_n = 0u;
     Z.mem_addr = 0; Z.mem_frames = 0; Z.mem_good = 0;
     __atomic_store_n(&Z.id, !GC.fails && !GC.zfails, __ATOMIC_RELEASE);
@@ -5441,6 +5467,7 @@ static void gvc_seed_z(void)
 #else
     __atomic_add_fetch(&Z.gen, 1u, __ATOMIC_ACQ_REL);
     Z.d = d; Z.addr = GC.z.addr; Z.w = GC.z.w; Z.h = GC.z.h; Z.zrev = GC.z.zrev; Z.seeded = 1; Z.id_miss = 0u;
+    if (GC.z.not_a) z_noise_add(GC.z.not_a, GC.z.zrev);
     Z.drs_w = 0u; Z.drs_h = 0u; Z.drs_n = 0u;
     __atomic_store_n(&Z.id, !GC.fails && !GC.zfails, __ATOMIC_RELEASE);
     __atomic_store_n(&Z.ok, 1, __ATOMIC_RELEASE);
@@ -5513,7 +5540,8 @@ static void gvc_confirm(void)
         memset(&e, 0, sizeof(e));
         e.addr = Z.addr; e.fmt = Z.d.fmt; e.num = Z.d.num; e.w = Z.w; e.h = Z.h; e.pitch = Z.d.pitch;
         e.alloch = Z.d.alloc_h; e.tile = Z.d.tile; e.zrev = Z.zrev != 0;
-        e.ok = gvc_ent_ok(&e, 1);
+        e.not_a = g_znoise_n ? g_znoise[(g_znoise_n - 1u) % ZNOISE_N] : 0u;
+        e.ok = gvc_ent_ok(&e, 1) && !z_noise(Z.addr);   // a refused one is looked at again in the next session
         if (e.ok && (Z.seeded || !gvc_hold(e.w, e.pitch, e.addr))) {
             GC.zfails = 0;   // depthfix: depth failures are counted apart ('fails' of older files is still reset here)
             if (Z.seeded) {
@@ -5521,12 +5549,12 @@ static void gvc_confirm(void)
                 if (!GC.v.ok) reset = 1;   // depthfix/gvtrust: valid depth must not clear velocity's failure count
             } else if (GC.z.ok && GC.z.addr == e.addr && !GC.v.ok) reset = 1;   // NP11: depth-only cache file
             if (!GC.z.ok || GC.z.addr != e.addr || GC.z.fmt != e.fmt || GC.z.pitch != e.pitch || GC.z.alloch != e.alloch ||
-                GC.z.tile != e.tile || GC.z.zrev != e.zrev)
+                GC.z.tile != e.tile || GC.z.zrev != e.zrev || GC.z.not_a != e.not_a)
                 dirty = 1;
             GC.z = e;
         }
     }
-    if (g_mvfg && GC.vconf && (GC.v.ok || GC.held) && (!g_zfg || (GC.zconf && (GC.z.ok || GC.held))) && !(g_sum_said & 4)) {
+    if (g_mvfg && GC.vconf && (GC.v.ok || GC.held) && (!g_zfg || (GC.zconf && (GC.z.ok || GC.held || z_noise(Z.addr)))) && !(g_sum_said & 4)) {
         g_sum_found_req = 1;
         __atomic_or_fetch(&g_verdict_req, 1u, __ATOMIC_ACQ_REL);
     }
@@ -5625,6 +5653,11 @@ static void gvc_tick(uint64_t now)
     uint32_t req = __atomic_exchange_n(&g_gvc_req, 0u, __ATOMIC_ACQ_REL);
     if (req & GVC_REQ_V_FAILED) gvc_failed(now, 0);
     if (req & GVC_REQ_Z_FAILED) gvc_failed(now, 1);
+    if ((req & GVC_REQ_Z_NOISE) && GC.z.ok && z_noise(GC.z.addr)) {
+        memset(&GC.z, 0, sizeof(GC.z)); GC.zfails = 0;
+        if (GC.file && !GC.v.ok && !GC.vfails && !GC.nban && !(g_camcb && g_gvc_cam[0])) { gvc_fs_unlink(GC.path); GC.file = 0; }
+        else if (GC.file) gvc_store("its depth target holds no depth");
+    }
     if ((req & GVC_REQ_V_DROP) && GC.v.ok && !gvc_odd(GC.v.w, GC.v.pitch)) {
         memset(&GC.v, 0, sizeof(GC.v)); GC.vconf = 0; GC.v_f0 = 0;
         if (GC.file) gvc_store("revoked decode");
@@ -5659,7 +5692,7 @@ static void gvc_tick(uint64_t now)
     if (g_scene_moved || g_scene_ask) return;   // the record may be the one of the old size
 #endif
     if (g_mvfg && !gvc_mv_done() && GC.v.ok && !V.ok && now >= GC.v_retry && GC.v_unread < GVC_UNREAD_MAX) gvc_seed_v();
-    if (g_zfg && GC.z.ok && !Z.ok && now >= GC.z_retry && GC.z_unread < GVC_UNREAD_MAX &&
+    if (g_zfg && GC.z.ok && !z_noise(GC.z.addr) && !Z.ok && now >= GC.z_retry && GC.z_unread < GVC_UNREAD_MAX &&
         !(Z.drs_n && GC.z.addr == Z.addr) && !gvc_odd(GC.z.w, GC.z.pitch)) gvc_seed_z();   // not the old size of a depth dropped because its size changes
 }
 // ---- gvcache end
@@ -5673,7 +5706,14 @@ static uint32_t z_tested(const pm4_rt_t *z)
     if ((z->flags & PM4RT_TSONLY) && !z->wdraws && !z->wzdraws && !(z->flags & PM4RT_ZCOPY)) return 0u;
     return z->zfunc[1] + z->zfunc[3] + z->zfunc[4] + z->zfunc[6];
 }
-static int z_evidence(const pm4_rt_t *z) { return z_tested(z) > 0u || (z->flags & PM4RT_ZCOPY) != 0; }
+// ZNOISE: the copy a game makes of its depth for its later passes is known from its T# only, its draws and its Z direction are the
+// placeholders of pm4scan.c. After the surface that is drawn was refused, being read by several passes of the frame is evidence enough
+static int z_read_copy(const pm4_rt_t *z)
+{
+    return g_znoise_n && (z->flags & PM4RT_TSONLY) && !z->wdraws && !z->wzdraws && (z->flags & PM4RT_SAMPLED) && z->d.tile < 8u &&
+           z->samp_ps + z->samp_cs >= 2u;
+}
+static int z_evidence(const pm4_rt_t *z) { return z_tested(z) > 0u || (z->flags & PM4RT_ZCOPY) != 0 || z_read_copy(z); }
 // Read-only reversed-Z lookup (never mutates ZR), used by gvz_check_identity to avoid double-counting before z_pick.
 static int z_rev_peek(const pm4_rt_t *z)
 {
@@ -5701,6 +5741,7 @@ static int z_rev_peek(const pm4_rt_t *z)
 // without z-tested draws keeps what is known (ZR, the current target, the scanner cache, gvcache), else normal
 static int z_rev_of(const pm4_rt_t *z)
 {
+    if (z_read_copy(z)) return g_znoise_rev;
     uint64_t a = z->base;
     int k = -1;
     for (int i = 0; i < ZR_N; i++) if (ZR[i].addr == a) k = i;
@@ -5812,18 +5853,20 @@ static void gvz_check_identity(const pm4_frame_t *f, int complete_game_scan)
         lg("GVZ depth target %010llx lost identity (%s): rescan (lost %u)\n", (unsigned long long)Z.addr, why, lost);
     }
 }
-// usable_only: 1 = 1920x1080 or the scaled scene first, 2 = any ~16:9 960..3840x540..2160 Z32F/Z24/Z16 target the canvas can scale
+// usable_only: 3 = one that was refused as no depth (z_noise), 1 = 1920x1080 or the scaled scene first, 2 = any ~16:9 960..3840x540..2160 Z32F/Z24/Z16 target the canvas can scale
 static int z_pick_pass(const pm4_frame_t *f, int use_rej, int usable_only)
 {
     int bz = -1, bd = -1, bt = -1, bg = -1;
     uint32_t bg_zt = 0;
     for (uint32_t i = 0; i < f->nrt; i++) {
         const pm4_rt_t *z = &f->rt[i];
-        if (!z->d.depth) continue;
+        if (!z->d.depth || (z_noise(z->base) && usable_only != 3)) continue;
+        if (usable_only == 3 && !(z_noise(z->base) && (z_usable_first(z) || z_usable(z)) && z_evidence(z))) continue;
         if (usable_only == 1 && !(z_usable_first(z) && z_evidence(z))) continue;
         if (usable_only == 2 && !(z_usable(z) && z_evidence(z))) continue;
         if (use_rej && z_rej_match(z->base, z->d.fmt, z->w, z->h, z_rev_of(z))) continue;
-        if (z->score >= 50 && (bz < 0 || z->score > f->rt[bz].score)) bz = (int)i;
+        if (z->score >= 50 && (bz < 0 || z->score > f->rt[bz].score || (z->score == f->rt[bz].score && z_read_copy(z) && z_read_copy(&f->rt[bz]) &&
+                                                                        z->samp_ps + z->samp_cs > f->rt[bz].samp_ps + f->rt[bz].samp_cs))) bz = (int)i;
         if (z->w >= 640u && (bd < 0 || z->zdraws > f->rt[bd].zdraws)) bd = (int)i;
         if (g_taa_boost && g_taa_depth && z->base == g_taa_depth && z->w >= 640u && !(z->flags & PM4RT_MSAA)) bt = (int)i;
         if (z->w >= 640u && z->h >= 360u && g_dw && g_dh && !(z->flags & PM4RT_MSAA)) {
@@ -5845,6 +5888,12 @@ static int z_pick(const pm4_frame_t *f)
         if (u1 >= 0) return u1;
         int u2 = z_pick_pass(f, 1, 2);
         if (u2 >= 0) return u2;
+        if (g_znoise_n && !f->abort && f->draws >= GVW_GAME_DRAWS && ++g_znoise_miss >= ZNOISE_SCANS) {
+            int u3 = z_pick_pass(f, 0, 3);
+            if (u3 >= 0 && !Z.ok) lg("GVZ depth target %010llx taken back: no other depth in %u complete scans; the vectors run with a flat "
+                                     "depth\n", (unsigned long long)f->rt[u3].base, g_znoise_miss);
+            if (u3 >= 0) return u3;
+        }
     }
     int r = z_pick_pass(f, 1, 0);
     if (r >= 0) return r;
@@ -6454,6 +6503,31 @@ void gv_zfg_invalid(uint32_t gen)
     if (seeded) __atomic_or_fetch(&g_gvc_req, GVC_REQ_Z_FAILED, __ATOMIC_ACQ_REL);   // gvcache: a failure of the entry
     lg("GVZ depth invalid in the canvas: target dropped, rescan (lost %u)\n", lost);
 }
+// ZNOISE: the canvas: the words of the target of generation gen are no depth (canvas_live.h canvas_depth_plausible -1 for 30 frames).
+// Unlike gv_zfg_invalid it does not matter whether the target is proven, seeded or identified: it is refused by its address
+void gv_zfg_noise(uint32_t gen)
+{
+    if (!g_zfg) return;
+    uint32_t g = gen;
+    if ((g & 1u) || !__atomic_load_n(&Z.ok, __ATOMIC_ACQUIRE) || z_noise(Z.addr)) return;
+    if (!__atomic_compare_exchange_n(&Z.gen, &g, g + 1u, 0, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) return;
+    if (!__atomic_exchange_n(&Z.ok, 0, __ATOMIC_ACQ_REL)) { z_write_end(g + 1u); return; }
+    uint64_t a = Z.addr;
+    uint32_t w = Z.w, h = Z.h;
+    g_znoise_miss = 0u;
+    z_noise_add(a, Z.zrev);
+    __atomic_store_n(&Z.id, 0, __ATOMIC_RELEASE);
+    Z.seeded = 0; Z.drs_w = 0u; Z.drs_h = 0u; Z.drs_n = 0u;
+    if (ZP.addr == a) ZP.ok = 0;
+    uint32_t lost = __atomic_add_fetch(&Z.lost, 1u, __ATOMIC_RELAXED);
+    __atomic_store_n(&Z.want_scan, 1, __ATOMIC_RELEASE);
+    z_write_end(g + 1u);
+    __atomic_or_fetch(&g_gvc_req, GVC_REQ_Z_NOISE, __ATOMIC_ACQ_REL);
+    lg("GVZ depth target %010llx %ux%u refused: its words are no depth (compressed and never expanded, or written over). Another one is "
+       "searched, this one is not taken again (lost %u)\n", (unsigned long long)a, w, h, lost);
+}
+// 1: the target is known to hold no depth and was taken for want of another
+int gv_zfg_noisy(void) { return g_znoise_n && __atomic_load_n(&Z.ok, __ATOMIC_ACQUIRE) && z_noise(Z.addr); }
 // DEPTHFIX-b: the canvas / IO thread: the proven target of generation gen is implausible for CV_Z_STALE frames (on)
 // or plausible again for CV_Z_FRESH (off). Only the current generation counts (z_stale_now).
 void gv_zfg_stale(uint32_t gen, int on)
@@ -7093,6 +7167,7 @@ static void gv_probe_reset_locked(void)
         __atomic_store_n(&V.gen, vg + 1u, __ATOMIC_RELEASE);
     }
     memset(g_zrej, 0, sizeof(g_zrej)); g_zrej_next = 0;
+    memset(g_znoise, 0, sizeof(g_znoise)); g_znoise_n = 0; g_znoise_miss = 0;
     g_zst_on = g_vst_on = 0; g_zst_gen = g_vst_gen = 0;
     g_zsw_addr = 0; g_zsw_n = 0; g_zsw_gen = 0;
     memset(&P, 0, sizeof(P));

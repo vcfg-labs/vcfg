@@ -1668,10 +1668,24 @@ static float cv_half(uint16_t h)
    Sky-dominant scenes (e.g. hero large against open reversed-Z=0 sky) can miss an 8x8 grid (0..6 hits):
    when all 64 coarse samples are finite in [0, 1] but sparse, fall back to a 16x16 scan (nz >= 6, nd >= 3),
    which still rejects cleared / constant depth buffers (nd == 1) while keeping zero extra cost on normal frames. */
+/* 1 depth, 0 not now (cleared, constant), -1 no depth at all: more than 1/8 of the cells hold depth_near's mark (raw words outside
+   0..1). The 64 cells move over the whole picture from frame to frame. A game that only copies its depth for later passes leaves the
+   surface it drew into compressed; the pictures of 13 of 59 titles were made with such words for depth, and the check below saw
+   nothing wrong with them, they are 0..1 after the clamp (evidence packs, 2026-12-24) */
+#define CV_Z_NOISE_MIN 8u
 static int canvas_depth_plausible(const uint8_t *buf)
 {
     const uint16_t *z = (const uint16_t *)buf;
     uint32_t nz = 0, nd = 0;
+    static uint32_t turn;
+    uint32_t marks = 0u, ox = (turn * 23u) % 59u, oy = (turn * 13u) % 33u;
+    turn++;
+    for (uint32_t j = 0; j < 64u; ++j) {
+        const uint16_t *c = &z[(3u + oy + (j >> 3) * 33u) * 480u + 4u + ox + (j & 7u) * 59u];
+        cv_np_fresh(c, 2u);
+        marks += *c == 0x3C00u;
+    }
+    if (marks > CV_Z_NOISE_MIN) return -1;
     uint16_t seen[3] = {0, 0, 0};
     for (uint32_t j = 0; j < 64u; ++j) {
         uint32_t x = 7u + (j & 7u) * 59u, y = 5u + (j >> 3) * 33u;
@@ -1725,6 +1739,15 @@ static uint32_t cv_zcheck(int plausible, uint32_t gen)
     if (++cv_zbad < CV_Z_BAD_NEW) return 0;
     cv_zbad = 0;
     return CV_Z_BAD_NEW;
+}
+/* no depth at all (canvas_depth_plausible -1) for CV_Z_BAD_NEW frames without a plausible one between: the target is refused for the
+   session, a proven one too. A menu that clears its depth is not that */
+static int cv_znoise_step(int plausible, uint32_t gen)
+{
+    static uint32_t run, of = 0xffffffffu;
+    if (gen != of || plausible > 0) { of = gen; run = 0u; }
+    if (plausible < 0 && ++run >= CV_Z_BAD_NEW) { run = 0u; return 1; }
+    return 0;
 }
 /* DEPTHFIX-b: after cv_zcheck of the same frame. +1: the proven target is implausible for CV_Z_STALE frames in a row
    (gv_zfg_stale on: the search may rescan depth while LOCKED); -1: CV_Z_FRESH plausible in a row ended it; 0 nothing.
@@ -2894,6 +2917,11 @@ static void canvas_harvest(void)
 #if CV_DEPTH_FG
     if (cv_zpend_read) {
         int zpl = canvas_depth_plausible(cv_ptr(cv_zpend_slot));
+#ifdef GV_HAS_ZNOISE
+        if (cv_znoise_step(zpl, cv_zpend_gen)) gv_zfg_noise(cv_zpend_gen);
+        if (gv_zfg_noisy()) zpl = 1;
+#endif
+        zpl = zpl > 0;
         if (zpl) {
             cv_zok_seq = cv_pending_seq; cv_zok_gen = cv_zpend_gen;
             gv_zfg_good();   /* gvcache: confirmation */
@@ -3533,6 +3561,9 @@ static uint32_t canvas_build_locked(uint32_t **out, uint64_t B, const uint64_t *
         make_v(t + CV_BUFFER_BASE / 4u + CV_DEPTH_A_INDEX * 4u,
                cv_addr(cv_zpar ? CV_DEPTH_A_OFFSET : CV_DEPTH_B_OFFSET), CV_DEPTH_BYTES);
         zf[0] = 1u; zf[1] = cv_gov_tier ? 0u : zuse; zf[2] = (uint32_t)(zrev != 0);
+#ifdef GV_HAS_ZNOISE
+        zf[3] = (uint32_t)gv_zfg_noisy();
+#endif
 #if defined(GV_HAS_SCAN)
         if (!gv_zfg_mbs()) zf[1] = 0u;   /* gv_scan: depth_mbs exits (the net order's frame as without depth); the gmv
                                             passes still get zuse (gf[1]) for the check of the vectors */

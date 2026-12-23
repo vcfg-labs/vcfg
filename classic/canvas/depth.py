@@ -12,7 +12,8 @@ depth_mbs:  same-layer block search on the quarter grid, only in tiles with a de
             (<= NW0 * ours + NW1). Then one symmetric LK step per cell (3x3, layer weights, Cauchy). Writes
             corrected_flow and the zero candidate's cost channel 1 of the accepted cells only.
 Both passes exit at once when the runtime flags say depth is off: the generated frame is then the old one exactly.
-Flags (16 bytes at step['zflags']): x = depth read this frame, y = depth A and B valid (MBS may run), z = reverse Z.
+Flags (16 bytes at step['zflags']): x = depth read this frame, y = depth A and B valid (MBS may run), z = reverse Z,
+w = the target holds no depth (depth_near: flat).
 """
 from emit import f, QW, QH, QN, q_sample
 
@@ -64,13 +65,21 @@ def depth_near(k, s):
     k.e(f'  br i1 {on},label %zread,label %exit')
     k.e('zread:')
     t = k.desc(s['ztex'], 8)
-    vals = _zload4(k, t, x, y, 'zn')
+    # zflags.w: the words of the target are known to be no depth (gv_zfg_noisy): one flat depth instead
+    flat = k.compare('ne', k.v(f'extractelement <4 x i32> {k.desc(s["zflags"])},i32 3'), 0)
+    vals = [k.sel(flat, f(.5), v) for v in _zload4(k, t, x, y, 'zn')]
     mx, mn = vals[0], vals[0]
     for v in vals[1:]:
         mx = k.v(f'call float @llvm.maxnum.f32(float {mx},float {v})')
         mn = k.v(f'call float @llvm.minnum.f32(float {mn},float {v})')
     near = k.sel(k.compare('ne', rev, 0), mx, k.fs(f(1), mn))
-    near = k.clampf(near, 0, 1)     # NaN / garbage -> [0, 1]
+    # exactly 1 = no depth here: one of the 4 texels is outside 0..1 or no number (a compressed surface the game never expands, a
+    # target written over later in the frame). canvas_depth_plausible counts them. Real depth stays below 1 (FP16 1 - 2^-11)
+    good = None
+    for v in vals:
+        g = k.op('and', k.compare('oge', v, f(0), 'float'), k.compare('ole', v, f(1), 'float'), 'i1')
+        good = g if good is None else k.op('and', good, g, 'i1')
+    near = k.sel(good, k.clampf(near, 0, 1 - 2 ** -11), f(1))
     k.store('depth_b', i, near)
     if s.get('zidx'):
         # speed3: the F1q index of these 4 texels for gmv_splat(_w) / pc_vcopy (zidx, f1q_sample 'load'), only in mv
