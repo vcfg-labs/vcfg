@@ -5853,6 +5853,14 @@ static void gvz_check_identity(const pm4_frame_t *f, int complete_game_scan)
         lg("GVZ depth target %010llx lost identity (%s): rescan (lost %u)\n", (unsigned long long)Z.addr, why, lost);
     }
 }
+// ZNOISE: a copy has the size of the refused surface in the same frame. With a moving resolution a full-size surface next to it may hold
+// the scene in a corner: that is no depth of the picture
+static int z_copy_size(const pm4_frame_t *f, const pm4_rt_t *z)
+{
+    for (uint32_t i = 0; i < f->nrt; i++)
+        if (f->rt[i].d.depth && z_noise(f->rt[i].base) && scene_near(f->rt[i].w, z->w) && scene_near(f->rt[i].h, z->h)) return 1;
+    return 0;
+}
 // usable_only: 3 = one that was refused as no depth (z_noise), 1 = 1920x1080 or the scaled scene first, 2 = any ~16:9 960..3840x540..2160 Z32F/Z24/Z16 target the canvas can scale
 static int z_pick_pass(const pm4_frame_t *f, int use_rej, int usable_only)
 {
@@ -5865,6 +5873,7 @@ static int z_pick_pass(const pm4_frame_t *f, int use_rej, int usable_only)
         if (usable_only == 1 && !(z_usable_first(z) && z_evidence(z))) continue;
         if (usable_only == 2 && !(z_usable(z) && z_evidence(z))) continue;
         if (use_rej && z_rej_match(z->base, z->d.fmt, z->w, z->h, z_rev_of(z))) continue;
+        if (z_read_copy(z) && !z_noise(z->base) && !z_copy_size(f, z)) continue;
         if (z->score >= 50 && (bz < 0 || z->score > f->rt[bz].score || (z->score == f->rt[bz].score && z_read_copy(z) && z_read_copy(&f->rt[bz]) &&
                                                                         z->samp_ps + z->samp_cs > f->rt[bz].samp_ps + f->rt[bz].samp_cs))) bz = (int)i;
         if (z->w >= 640u && (bd < 0 || z->zdraws > f->rt[bd].zdraws)) bd = (int)i;

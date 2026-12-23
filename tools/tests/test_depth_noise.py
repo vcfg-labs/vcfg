@@ -7,7 +7,7 @@ A game may draw its depth compressed, copy it for its later passes and never exp
  2. canvas_depth_plausible / cv_znoise_step (canvas_live.h, compiled here): noise -1 wherever it lies, real depth 1, cleared depth 0; 30 frames
  3. the real gv.c on the target tables of two real frames whose first choice is such a surface: refused, proven or seeded, the clean one is
     found, the gvcache record is rewritten, an old record is cured, the next session starts with the clean one
- 4. a title with no other depth keeps its vectors: the refused one comes back after 3 complete scans, read as one flat depth
+ 4. a title with no other depth (a copy of another size is none) keeps its vectors: the refused one comes back after 3 complete scans, read as one flat depth
 """
 import ctypes
 import json
@@ -210,7 +210,12 @@ static void only_one(void)
     start("CUSA00001\n");
     for (int n = 0; n < 5; n++) {
         frame_new(t->draws, t->disp);
-        for (uint32_t i = 0; i < t->n; i++) if (!t->r[i].depth || t->r[i].base == 0x08f4310000ull) one_row(&t->r[i], t->draws + t->disp);
+        for (uint32_t i = 0; i < t->n; i++) {
+            row_t r = t->r[i];
+            if (r.base == 0x0933e90000ull) { r.w = 1600; r.h = 900; }   // a copy, but not of this scene's size
+            else if (r.depth && r.base != 0x08f4310000ull) continue;
+            one_row(&r, t->draws + t->disp);
+        }
         scan_done();
         if (n == 0) { ASSERT(Z.ok && Z.addr == 0x08f4310000ull && !gv_zfg_noisy()); goods(); noise(); ASSERT(!Z.ok); }
         else if (n < 3) ASSERT(!Z.ok);
