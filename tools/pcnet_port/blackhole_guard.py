@@ -184,7 +184,7 @@ def run_guard(gen, work):
         for j, n in enumerate(('GMV_KEY', 'GMV_VEC', 'GMV_MASK', 'GMV_STATS')):
             vsharp(gt + 64 + 16 * j, d[f'CV_{n}_OFFSET'], d[f'CV_{n}_BYTES'])
         table[(gt + 32) // 4] = TID['vel']
-        table[d['CV_ZTEX'] // 4] = TID['z']
+        cpuir.depth_tsharp(table, d['CV_ZTEX'], TID['z'])
         pt = d['CV_PTABLE']
         for j, (o, b) in enumerate(man['pc_buffers'].values()):
             vsharp(pt + 128 + 16 * j, o, b)
