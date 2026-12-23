@@ -1705,7 +1705,7 @@ static int __attribute__((unused)) fg_submit_try_enter(int needs_work, int hib_e
 
 static void __attribute__((unused)) fg_submit_leave(void)
 {
-    __atomic_sub_fetch(&g_fg_submitting, 1, __ATOMIC_RELEASE);
+    if (__atomic_sub_fetch(&g_fg_submitting, 1, __ATOMIC_RELEASE) == 0) g_hib_sub_vain = 0;   // the next submit is another one: waited for again
 }
 
 // Fast-path FG submit entry helper used by the rendering hook and unit-test harness:
@@ -12548,7 +12548,7 @@ static int32_t flip_inner_ex(int has_wl, uint32_t workload, uint32_t count, void
     if (on_sub_hibernation_gate(g_flips)) {
         fgs_note(FGW_HIBERNATION);
         hib_skip = 1;
-        if (!(g_canvas_mode && g_gpu_state == 1 && cv_osd_pipeline_ok() && cv_osd_want())) {
+        if (ups >= 0 && !(g_canvas_mode && g_gpu_state == 1 && cv_osd_pipeline_ok() && cv_osd_want())) {   // ups < 0: below, our pass still has to go out
             g_prev2_idx = g_prev_idx;
             g_prev_idx = index;
             uint64_t t_sub_hib = sceKernelGetProcessTime();
@@ -12826,6 +12826,7 @@ static int32_t flip_inner_ex(int has_wl, uint32_t workload, uint32_t count, void
                         uint32_t mids_i[3];
                         uint64_t mids_va[3];
                         uint32_t n_ring = g_nmid > 0 ? (uint32_t)g_nmid : 1u;
+                        if (nm_out > n_ring) nm_out = n_ring;   // buffers may have gone back to the game during the wait
                         for (uint32_t m = 0u; m < nm_out; ++m) {
                             mids_i[m] = (uint32_t)g_mbase + (sp_on ? slotplan_mid(m) : ((g_flips * nm_out + m) % n_ring));
                             mids_va[m] = g_buf[mids_i[m]];
@@ -12845,6 +12846,7 @@ static int32_t flip_inner_ex(int has_wl, uint32_t workload, uint32_t count, void
                         else
                             n = canvas_build(&mine, g_buf[index], mids_va[0], g_pitch, tidx,
                                              slot, g_flips, (uint32_t)raw_dt_us, 1u, (int32_t)handle, mid, tail64);
+                        for (uint32_t m = 0u; n && m < nm_out; ++m) if (g_buf[mids_i[m]] != mids_va[m]) { canvas_submit_error(0); n = 0u; }   // taken back (mids_live.h) before canvas_build held it
                         cvmap_note(1u, index, mid, tidx, slot, n);
                         if (n) {
                             cv_built = 1;
@@ -13726,7 +13728,7 @@ int32_t sceVideoOutSubmitFlip_hook(int32_t handle, int32_t index, uint32_t mode,
     if (on_sub_hibernation_gate(vf + g_flips)) {
         fgs_note(FGW_HIBERNATION);
         hib_skip = 1;
-        if (!(g_canvas_mode && g_gpu_state == 1 && cv_osd_pipeline_ok() && cv_osd_want())) {
+        if (ups >= 0 && !(g_canvas_mode && g_gpu_state == 1 && cv_osd_pipeline_ok() && cv_osd_want())) {   // ups < 0: below, our pass still has to go out
             g_prev2_idx = g_prev_idx;
             g_prev_idx = u_idx;
             uint64_t vo_t_hib = sceKernelGetProcessTime();
@@ -13790,6 +13792,7 @@ int32_t sceVideoOutSubmitFlip_hook(int32_t handle, int32_t index, uint32_t mode,
                     uint32_t mids_i[3];
                     uint64_t mids_va[3];
                     uint32_t n_ring = g_nmid > 0 ? (uint32_t)g_nmid : 1u;
+                    if (nm_out > n_ring) nm_out = n_ring;   // as the gnm path
                     for (uint32_t m = 0u; m < nm_out; ++m) {
                         mids_i[m] = (uint32_t)g_mbase + (sp_on ? slotplan_mid(m) : ((vf * nm_out + m) % n_ring));
                         mids_va[m] = g_buf[mids_i[m]];
@@ -13808,6 +13811,7 @@ int32_t sceVideoOutSubmitFlip_hook(int32_t handle, int32_t index, uint32_t mode,
                     else
                         n = canvas_build(&mine, g_buf[u_idx], mids_va[0], g_pitch, tidx,
                                          slot, vf, (uint32_t)raw_dt_us, 2u, handle, mid, k_nop64_pkt);
+                    for (uint32_t m = 0u; n && m < nm_out; ++m) if (g_buf[mids_i[m]] != mids_va[m]) { canvas_submit_error(0); n = 0u; }   // taken back (mids_live.h) before canvas_build held it
                     cvmap_note(2u, u_idx, mid, tidx, slot, n);
                     if (n) {
                         cv_built = 1;

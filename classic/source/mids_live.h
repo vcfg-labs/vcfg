@@ -22,6 +22,7 @@
 #define ML_HOOK_US 2000000ull        // a flip hook that ran while they left the range is long through
 #define ML_AGAIN_US 60000000ull      // the game took them back once: not again for this long; twice: not again this session
 #define ML_NO 5                      // g_ml_no: refused for good, or busy that often
+#define ML_WAITS 4                    // x 150 ms: longer than any screen stands still that will move again
 #define ML_WAIT 800                  // x 0.5 ms for the lock: longer than ml_give_back or clearing new memory holds it
 typedef struct { void *va; long phys; size_t sz; int n, idx, slot; int32_t handle; } MlBlock;   // slot -1: not with VideoOut
 enum { ML_STEADY,    // nothing under way: the blocks in use are registered and in the range
@@ -38,7 +39,7 @@ static volatile int g_ml_row;        // OPT_ML_* for the menu row
 static volatile int32_t g_ml_rc;     // what RegisterBuffers or UnregisterBuffers returned
 static uint32_t g_ml_back_at;        // dev flag mids_live: the flip at which they are given back
 static int g_ml_no, g_ml_backs;      // refusals of VideoOut; how often the game took the buffers back
-static int g_ml_waited;              // ML_OUT: a thread of the game waited in vain, the next ones only look
+static int g_ml_waited;              // ML_OUT: how often a request of the game waited in vain (ML_WAITS: the next ones only look)
 static int g_ml_f0_have;             // g_ml_f0: the flip queue when they had left the range
 static VoFlipStatus g_ml_f0;
 static uint64_t g_ml_back_t, g_ml_look_t;   // when the game took them back; ML_OUT: not looked at before
@@ -191,11 +192,11 @@ static void ml_give_back(const char *why)
         g_ml_step = ML_STEADY;
         took = 1;
     }
-    if (had && g_ml_step == ML_OUT && g_ml_waited) {
+    if (had && g_ml_step == ML_OUT && g_ml_waited >= ML_WAITS) {
         ml_put_away(1);
     } else if (had && valve_hibernate_and_drain_gpu()) {
         if (g_ml_step != ML_OUT) { ml_leave(0); took = 1; }
-        g_ml_waited = !ml_put_away(300);
+        if (!ml_put_away(300)) g_ml_waited++;
     }
     if (took) { g_ml_backs++; g_ml_back_t = sceKernelGetProcessTime(); }
     else if (had == g_ml_n) return;
@@ -229,11 +230,12 @@ static int ml_helps(long s, long e, size_t len, size_t align)
 // before the request), here or for another thread of the game that ran short at the same time.
 static int ml_game_short(uint32_t *seen, long s, long e, size_t len, size_t align)
 {
-    if (!ml_lock(ML_WAIT)) return 0;
-    if (ml_helps(s, e, len, align)) ml_give_back("the game needs memory");
-    int freed = g_ml_frees != *seen;
-    *seen = g_ml_frees;
-    ml_unlock();
+    int mine = ml_lock(ML_WAIT);
+    if (mine && ml_helps(s, e, len, align)) ml_give_back("the game needs memory");
+    uint32_t n = __atomic_load_n(&g_ml_frees, __ATOMIC_ACQUIRE);
+    int freed = n != *seen;
+    *seen = n;
+    if (mine) ml_unlock();
     return freed;
 }
 
@@ -309,10 +311,9 @@ static uint32_t ml_step_io(uint32_t flips, uint64_t now, int quiet)
     }
     MlBlock b = { NULL, 0, need, more, 0, -1, -1 };
     if (more >= least) {
-        g_dm_no_flex = 1;   // a scan-out is DirectMemory only
-        b.va = alloc_dm_range(0, (long)sceKernelGetDirectMemorySize(), need, 0x200000u, 3 /*WC_GARLIC*/, &b.phys);
-        g_dm_no_flex = 0;
-        if (b.va && b.phys < 0) ml_free(&b);   // the flip thread cleared g_dm_no_flex in between
+        // A scan-out is DirectMemory only. Not from 0: only the whole pool falls back to FlexibleMemory, and g_dm_no_flex, which
+        // forbids that, is one flag for all threads.
+        b.va = alloc_dm_range(0x200000L, (long)sceKernelGetDirectMemorySize(), need, 0x200000u, 3 /*WC_GARLIC*/, &b.phys);
     }
     if (told != want * 16 + more) {
         told = want * 16 + more;
