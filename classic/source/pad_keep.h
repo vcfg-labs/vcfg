@@ -218,7 +218,7 @@ static int padhook_may(void)
 {
     char p[64], t[64];
     if (mem_read_text(LOG_DIR "/pad_hook", t, sizeof(t)) && (t[0] == '0' || !strncmp(t, "off", 3))) {
-        lg("PADHOOK: left out, " LOG_DIR "/pad_hook says so\n");
+        STAGE("PADHOOK: left out, " LOG_DIR "/pad_hook says so");
         return 0;
     }
     snprintf(p, sizeof(p), LOG_DIR "/pad-%s.txt", g_title_id);
@@ -239,7 +239,7 @@ static void padhook_holds(void)   // the menu's thread
 }
 /* end pad note core */
 // plugin_load, right after the other hooks: the game has not started reading the pad yet, so no thread runs the first bytes of these
-// functions while they are rewritten
+// functions while they are rewritten. No lg() here: its file needs the C library, which is not ready yet (boot_stage.h)
 static void padhook_install(void)
 {
     if (!padhook_may()) return;
@@ -252,8 +252,8 @@ static void padhook_install(void)
                            0xC9u, &g_padimpl_r, g_padsave_r);
     g_padhook_s = ok_s; g_padhook_r = ok_r;
     if (ok_s || ok_r)
-        lg("PADHOOK: hooked%s%s%s%s%s%s: the game does not see what is pressed in the menu (\"0\" in " LOG_DIR "/pad_hook turns this off); "
-           "first bytes were ReadState %s Read %s\n",
+        STAGE("PADHOOK: hooked%s%s%s%s%s%s: presses in the menu are not the game's (\"0\" in pad_hook: off); "
+           "first bytes were ReadState %s Read %s",
            ok_s ? " scePadReadState (" : "", ok_s ? ws : "", ok_s ? ")" : "", ok_r ? " scePadRead (" : "", ok_r ? wr : "", ok_r ? ")" : "",
            hs, hr);
     if (!ok_s || !ok_r)
