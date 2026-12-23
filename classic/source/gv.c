@@ -2757,10 +2757,12 @@ static void write_scan_file(const pm4_frame_t *f, uint32_t n)
 static uint32_t g_main_w, g_main_h, g_main_draws;   // io thread only
 static uint32_t g_main_sizes[16], g_main_nsizes;    // width << 16 | height of every target of that shape in the same frame
 static uint32_t g_main_scans;                       // frames that had one
+static uint32_t g_frame_draws;                      // of the last frame, whether it had one or not
 static uint32_t g_main_zw, g_main_zh, g_main_zdraws;   // of those targets the one with the most depth tested draws
 static void main_target_note(const pm4_frame_t *f)
 {
     uint32_t most = 0, n = 0, mostz = 0;
+    g_frame_draws = f->draws;
     for (uint32_t i = 0; i < f->nrt; i++) {
         const pm4_rt_t *r = &f->rt[i];
         if ((r->flags & PM4RT_TSONLY) || !r->draws || r->w * 9u < r->h * 15u || r->w * 9u > r->h * 17u) continue;
@@ -2776,6 +2778,7 @@ static void main_target_note(const pm4_frame_t *f)
     if (most) { g_main_scans++; g_main_zdraws = mostz; }
 }
 uint32_t gv_target_scans(void) { return g_main_scans; }
+uint32_t gv_frame_draws(void) { return g_frame_draws; }
 uint32_t gv_main_target(uint32_t *w, uint32_t *h) { *w = g_main_w; *h = g_main_h; return g_main_draws; }
 uint32_t gv_scene_target(uint32_t *w, uint32_t *h) { *w = g_main_zw; *h = g_main_zh; return g_main_zdraws; }
 int gv_has_target(uint32_t w, uint32_t h)

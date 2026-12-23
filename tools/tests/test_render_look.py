@@ -159,6 +159,19 @@ static void b_rest(void)
         CHECK(!memcmp(r[0], r[1], 16) && r[0][2] == 500 && r[0][0] == k_rm_w[m] && !g_main_zdraws, "mode %d: %ux%u %u %u / %ux%u %u %u", m, r[0][0], r[0][1], r[0][2], r[0][3], r[1][0], r[1][1], r[1][2], r[1][3]);
     }
 }
+/* a frame without a target of the screen's shape: it has its draws, and does not answer for the main target */
+static void c_other(void)
+{
+    static pm4_frame_t f;
+    uint32_t w, h;
+    for (int i = 0; i < 2; i++) {
+        if (i) picture(cmd[0], 2048, 2048, 0, 0, 16); else picture(cmd[0], 1920, 1080, 0, 0, 500);
+        f.mode = PM4_SIZES; f.readable = look_readable; f.max_dwords = 1u << 24;
+        pm4_frame_begin(&f); pm4_call_begin(&f); pm4_walk_entry(&f, cmd[0], ncmd, 0);
+        const uint32_t was = gv_target_scans(); main_target_note(&f);
+        CHECK(gv_frame_draws() == (i ? 16 : 500) && gv_main_target(&w, &h) == 500 && w == 1920 && gv_target_scans() - was == !i, "frame %d: %u draws, main %ux%u %u", i, gv_frame_draws(), w, h, gv_main_target(&w, &h));
+    }
+}
 /* the depth tested draws are counted in both walks: a scene of 960x540 or 1920x1080, and a helper target of the other size with more draws */
 static void depth(uint32_t w, uint32_t h, int on) { ctx(0x010, on ? 3u : 0u); ctx(0x012, on ? 0x1540000u : 0u); ctx(0x014, on ? 0x1540000u : 0u); ctx(0x016, (w / 8u - 1u) | (h + 7u) / 8u - 1u << 11); ctx(0x200, on ? 0x66u : 0u); }
 static void c_depth(void)
@@ -206,7 +219,7 @@ static void d_threads(void)
 int main(int argc, char **argv)
 {
     g_talk = argc > 1; (void)argv;
-    a_case(); b_rest(); c_depth(); d_threads();
+    a_case(); b_rest(); c_other(); c_depth(); d_threads();
     printf("%d failures\n", bad);
     return bad != 0;
 }
@@ -268,7 +281,7 @@ for ok, what in (
     (all(("gv_look_submit(count, dcb, dcbSz);" in s) == h.startswith("sceGnm") and ("gv_look_flip();" in s) == ("Flip" in h) for h, s in hook.items()), "every submit, every flip"),
     (all("Flip" not in h or s.index("gv_look_submit(") < s.index("gv_look_flip(") < s.index("gv_rewrite(") for h, s in hook.items() if h.startswith("sceGnm")), "noted before the frame ends, and before anything changes the lists"),
     ("if (vcfg_in_submit_get()" in hook["sceVideoOutSubmitFlip_hook"].split("gv_look_flip")[0], "a flip nested in a submit counts once"),
-    ("gv_look_io(sceKernelGetProcessTime(), rm_looking());" in MAIN and "gv_look_" not in MAIN.replace("gv_look_io(", "").replace("gv_look_submit(count, dcb, dcbSz);", "").replace("gv_look_flip();", ""), "one place asks"),
+    ("gv_look_io(sceKernelGetProcessTime(), ua_looking(rm_looking()));" in MAIN and "gv_look_" not in MAIN.replace("gv_look_io(", "").replace("gv_look_submit(count, dcb, dcbSz);", "").replace("gv_look_flip();", ""), "one place asks"),
     # the search and its vectors: not a word about them, no lock
     (not re.search(r"\b(g_scan\w*|g_search\w*|g_live|g_probe|g_lock\w*|g_mcw|g_mcc|P|V|Z|S|R|gvc_\w+|gvs_\w+|mv_\w+|\w*[mM]utex\w*)\b", code), "the look knows nothing of the search"),
     (sorted(set(re.findall(r"\bg_\w+", code))) == ["g_look", "g_main_h", "g_main_w"], "its only globals"),

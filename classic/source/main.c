@@ -174,6 +174,8 @@ static inline int native60_blocks_fg(void)
 static volatile uint32_t g_vb_win_q8 = 0;   // refresh period measured over the last ~2 s of vblanks, Q24.8 us (0 = none yet)
 static volatile uint32_t g_osd_real_fps_x10 = 300, g_osd_out_fps_x10 = 600, g_osd_frame_ms_x10 = 333;
 static volatile uint32_t g_cur_pending_flips = 0, g_cur_gcq = 0;
+static volatile uint32_t g_vo_sub_w;     // submits of the game without a flip, below
+static volatile uint32_t g_sub_flip __attribute__((unused));   // g_vo_sub_w at the last flip that went with a submit: more by now = the next frame has begun (uncap_auto.h)
 // Latency of real frames: FIFO ring by submit sequence/flipArg (supports pending >= 8 without slot aliasing when pcopy=1 cycles 2 buffers).
 #define LAT_FIFO_N 32u
 typedef struct {
@@ -1105,7 +1107,7 @@ static int g_auto_route __attribute__((unused)) = 0;   /* BETAFIX5: fg_path AUTO
 static int g_cls_auto __attribute__((unused)) = 0;     /* BETAFIX5: classic 2.36 reached by AUTO (memo / classic list) */
 static int g_pro_auto __attribute__((unused)) = 0;     /* PROPATH: a Pro start under FG PATH AUTO (canvas first, classic 2.36 its fallback) */
 static int g_fg60_left __attribute__((unused)) = 0;   /* fg60 left FG for native 60: FG returns only after 8 s at 30 */
-static volatile int g_fg60_hold __attribute__((unused)) = 0;   /* fg60 HOLD: no generated frames, the game's own rate watched */
+static volatile int g_fg60_hold __attribute__((unused)) = 0;   /* fg60 HOLD: no generated frames, the game's own rate watched. Bit 1: a pause of uncap_auto.h */
 static volatile uint32_t g_io_gate __attribute__((unused)) = 0;
 static volatile int g_mem_hibernating;
 #ifndef LATE60_NOW_US
@@ -9578,6 +9580,7 @@ static void lpk_io(uint64_t now);           // live_poke.h
 #endif
 static void rs_io_tick(uint64_t now);   // render_scale.h
 static uint32_t rm_looking(void);       // render_mode.h
+static uint32_t ua_looking(uint32_t rm);   // uncap_auto.h
 static void menu_restart_io(uint64_t now);   // menu_restart.h
 static void uc_io_tick(uint64_t now);   // uncap.h
 static void neo_io_tick(uint64_t now);  // neomap.h
@@ -9629,7 +9632,7 @@ static void *io_thread(void *arg)
         lpk_io(sceKernelGetProcessTime());           // live_poke.h (dev): LOG_DIR/live_poke, once a second
 #endif
         ml_io_tick(sceKernelGetProcessTime());   // mids_live.h: the buffers x3 / x4 need, taken while the game runs
-        gv_look_io(sceKernelGetProcessTime(), rm_looking());   // gvlook.h: frames for the verdict of a render mode start
+        gv_look_io(sceKernelGetProcessTime(), ua_looking(rm_looking()));   // gvlook.h: frames for the verdict of a render mode or "Unlock FPS" start
         rs_io_tick(sceKernelGetProcessTime());   // render_scale.h, once a second: the verdict of a render mode start, Unreal 4's percentage
         uc_io_tick(sceKernelGetProcessTime());   // uncap.h: the game's own frame limit (flag LOG_DIR/uncap)
         neo_io_tick(sceKernelGetProcessTime());  // neomap.h: the places that ask "is this a Pro?" (flag LOG_DIR/neomap)
@@ -13450,12 +13453,14 @@ int32_t sceGnmSubmitAndFlipCommandBuffers_hook(uint32_t count, void *dcb[], uint
     if (gn) { count = gn; dcb = gd; dcbSz = gs; if (ccb) ccb = gc; if (ccbSz) ccbSz = gcs; }
     gv_frame_flip(index, g_pitch, tile_idx_now(), g_t_dfmt, cv_rate);
     DG_FLIP();
+    const uint32_t subs = __atomic_load_n(&g_vo_sub_w, __ATOMIC_ACQUIRE);
     vcfg_in_submit_inc();
     int32_t rc = flip_inner_ex(0, 0, count, dcb, dcbSz, ccb, ccbSz, handle, index, flipMode, flipArg);
     vcfg_in_submit_dec();
     gv_sub_scr_rel(ss);
     if (bf) STAGE("SubmitAndFlip #%u done = 0x%08x", bf, (unsigned)rc);
     gv_frame_end();
+    __atomic_store_n(&g_sub_flip, subs, __ATOMIC_RELEASE);
     lock_hold((int32_t)handle, g_flips);
     return rc;
 }
@@ -13591,12 +13596,14 @@ int32_t sceGnmSubmitAndFlipCommandBuffersForWorkload_hook(uint32_t workload, uin
     if (gn) { count = gn; dcb = gd; dcbSz = gs; if (ccb) ccb = gc; if (ccbSz) ccbSz = gcs; }
     gv_frame_flip(index, g_pitch, tile_idx_now(), g_t_dfmt, cv_rate);
     DG_FLIP();
+    const uint32_t subs = __atomic_load_n(&g_vo_sub_w, __ATOMIC_ACQUIRE);
     vcfg_in_submit_inc();
     int32_t rc = flip_inner_ex(1, workload, count, dcb, dcbSz, ccb, ccbSz, handle, index, flipMode, flipArg);
     vcfg_in_submit_dec();
     gv_sub_scr_rel(ss);
     if (bf) STAGE("SubmitAndFlipForWorkload #%u done = 0x%08x", bf, (unsigned)rc);
     gv_frame_end();
+    __atomic_store_n(&g_sub_flip, subs, __ATOMIC_RELEASE);
     lock_hold((int32_t)handle, g_flips);
     return rc;
 }
