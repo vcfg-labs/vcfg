@@ -176,9 +176,9 @@ def build_common_harness(root: pathlib.Path) -> tuple[str, dict[str, bool]]:
                   if has_fg_note else "static void late60_note_good_fg_frame(void) {}\n")
 
     gnm_second = between(main_c, "                if (second_flip) {",
-                         "                if (!pace_pre) {")
+                         "                if (fr >= 0 && cv_built) free60_pace(")   # FREE60: in front of the pacers
     vout_second = between(main_c, "                if (second_flip) {\n                    if (hold_mid_us > 0)",
-                          "                if (!pace_pre) {\n                    if (sp_on) slotplan_pace();")
+                          "                if (fr >= 0 && cv_built) free60_pace(")
     has_gnm_fg_call = "late60_note_good_fg_frame();" in gnm_second
     has_vout_fg_call = "late60_note_good_fg_frame();" in vout_second
     has_atomic_req = "__atomic_exchange_n(&g_late60_req," in late60_fn

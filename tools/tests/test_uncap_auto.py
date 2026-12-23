@@ -179,6 +179,7 @@ static struct { uint32_t tight; } g_lk;
 static volatile int g_lock_late;
 static volatile int g_out_hz = 120, g_st_fg_on = 1, g_hw_flip_rate_applied = 0;
 static uint32_t g_em = 2;
+static volatile uint32_t cv_fill60;   /* FREE60 (canvas_live.h) */
 static int g_planner;
 #define VCFG_EFF_MULT_NOW() g_em
 #define FPS_LOCK_MAX 60
@@ -473,6 +474,7 @@ static void c_first(void)
     static const struct { int hz, em, fg, rate; } ok[] = { { 120, 2, 1, 0 }, { 120, 3, 1, 0 }, { 100, 2, 1, 0 }, { 60, 2, 0, 0 }, { 60, 4, 0, -1 }, { 120, 2, 0, 1 }, { 120, 2, 0, 2 } };
     for (size_t i = 0; i < sizeof(ok) / sizeof(ok[0]); i++) { plugin(); g_out_hz = ok[i].hz; g_em = (uint32_t)ok[i].em; g_st_fg_on = ok[i].fg; g_hw_flip_rate_applied = ok[i].rate; CHECK(!ua_held(300), "not held, %d", (int)i); }
     static const int lk[][3] = { { 30, 300, 2 }, { 33, 300, 2 }, { 35, 300, 0 }, { 40, 400, 2 }, { 43, 400, 2 }, { 45, 400, 0 }, { 60, 569, 0 }, { 59, 569, 2 } };
+    plugin(); g_out_hz = 60; CHECK(ua_held(300) == 1, "pairs of 30 + 30"); cv_fill60 = 1; CHECK(!ua_held(300), "FREE60: 60 Hz, the game keeps its own rate"); cv_fill60 = 0;
     for (int i = 0; i < 8; i++) { plugin(); g_cfg.fps_lock = lk[i][0]; CHECK(ua_held(lk[i][1]) == lk[i][2], "lock %d, limit %d", lk[i][0], lk[i][1]); }
     /* nothing to try: known at once, without a single start */
     clean(0, 0); start(); CHECK(now().none == 1 && !touched() && row_ok(1, "does not work in this game, set Off"), "no candidate: %s", fs_get(REC));

@@ -59,7 +59,8 @@ static void ml_unlock(void) { __atomic_store_n(&g_ml_lock, 0, __ATOMIC_RELEASE);
 static int ml_want(void)
 {
     int ohz = __atomic_load_n(&g_out_hz, __ATOMIC_RELAXED), fm = g_cfg.fg_mult;
-    if (!g_canvas_mode || !g_cfg.framegen || g_fg_off || g_ov_only || ohz < 100) return 0;
+    if (!g_canvas_mode || !g_cfg.framegen || g_fg_off || g_ov_only || (ohz < 100 && !free60_want())) return 0;
+    if (ohz < 100) return 2;   // FREE60: a generated frame may be on screen while the next one is made
     if (fm == FG_MULT_AUTO && __atomic_load_n(&g_slotplan, __ATOMIC_RELAXED) && g_cfg.fps_lock != 20) return 3;
     if (cv_gov_nm_cap) return 0;
     if (fm == FG_MULT_AUTO) fm = (int)__atomic_load_n(&g_am_most, __ATOMIC_RELAXED);

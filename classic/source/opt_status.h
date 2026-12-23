@@ -178,6 +178,7 @@ typedef struct {
         gov_tier,        // cv_gov_tier: 0 the canvas runs its full tier, more = a cheaper one
         neo,             // a PS4 Pro
         slotplan,        // the slot planner's flag file: 0 absent, else the largest multiplier it allows
+        free60,          // 60 Hz: 1 the game may keep its own rate (free60.h), 2 and that is 60 now; f60_text says what is shown
         gov_off,         // the budget governor has switched generation off: a pair costs more than it shows here
         mult_cap,        // ... or lets x3 / x4 run as x2 (cv_gov_nm_cap)
         auto_want, room, // auto_mult.h: what Auto asks for, 2..4; the smaller multiplier the game has room for, 0 none
@@ -188,6 +189,7 @@ typedef struct {
         upscaler, us,    // "Upscaler" as set: 1 Sharp, 0 Soft; OPT_US_*
         hold;            // menu_restart.h: 0 no restart from the menu, 1 there is one, 2 its button is held
     char rm_text[40];    // Render scale in a game that is not 1920x1080 (PS4 Pro): what the row says with the real sizes, "" = the words below
+    char f60_text[40];   // Multiplier: the real and the generated frames that are shown now, "" = pairs of 30 + 30
 } OptState;
 #define FG_MULT_AUTO 5   // as main.c: auto_mult.h chooses (with the flag file: the slot planner, per frame)
 
@@ -220,10 +222,10 @@ static inline OptStat opt_fg(const OptState *s)
     if (s->crisis_native) return opt_stat(OPT_OFF, "native: memory crisis");
     if (s->native60) return opt_stat(OPT_INERT, "60 fps game: set 120 Hz");
     if (!s->started) return opt_stat(OPT_READY, "starting");
-    if (s->gov_off) return opt_stat(OPT_READY, "paused, the GPU is full here");
+    if (s->gov_off) return opt_stat(OPT_READY, s->free60 == 2 ? "not needed, the game makes 60" : "paused, the GPU is full here");
     if (!s->fg_path) return opt_stat(OPT_READY, "waiting for buffers");
     if (s->detected_60fps && hfr_ok && s->fps_lock >= FPS_LOCK_MAX) return opt_stat(OPT_ACTIVE, s->out_hz >= 120 ? "60 -> 120 fps" : "50 -> 100 fps");
-    return opt_stat(OPT_ACTIVE, !s->forced60 ? "" : s->force_fg ? "forced on 60 fps game" : "60 fps game held for pairs");
+    return opt_stat(OPT_ACTIVE, !s->forced60 || s->free60 ? "" : s->force_fg ? "forced on 60 fps game" : "60 fps game held for pairs");
 }
 static inline int opt_fg_running(const OptState *s) { return opt_fg(s).st == OPT_ACTIVE; }
 static inline const char *opt_fg_word(const OptState *s, OptStat fg) { return fg.st != OPT_READY ? "fg inert" : s->gov_off ? "fg paused" : "fg starting"; }   // for the rows that need it
@@ -360,7 +362,7 @@ static inline OptStat opt_lock(const OptState *s)
     int o = s->out_hz >= 120 ? 2 : s->out_hz >= 100, m = !o || s->eff_mult < 2 ? 2 : s->eff_mult > 4 ? 4 : s->eff_mult;
     if (s->slotplan && s->fg_mult == FG_MULT_AUTO) m = 2;   // the planner takes fewer generated frames for a faster game
     if (s->lock_late) return opt_stat(OPT_READY, "30 now, until FG starts");
-    if (opt_fg_running(s) && (int)fps_own_max(hz[o], (uint32_t)m, 0) < s->fps_lock) return opt_stat(OPT_LIMITED, now[o][m - 2]);
+    if (!s->free60 && opt_fg_running(s) && (int)fps_own_max(hz[o], (uint32_t)m, 0) < s->fps_lock) return opt_stat(OPT_LIMITED, now[o][m - 2]);
     if (s->fps_lock < FPS_LOCK_MAX) return opt_stat(OPT_ACTIVE, "limits the game's own frames");
     return o && !opt_fg_running(s) ? opt_stat(OPT_ACTIVE, "caps the game at 60") : opt_stat(OPT_OFF, "");   // the display would show more (main.c lock_hold)
 }
@@ -436,7 +438,7 @@ static inline OptStat opt_mult(const OptState *s)
     }
     if (m <= 2) {
         if (!opt_fg_running(s)) return opt_stat(OPT_OFF, "");
-        return opt_stat(OPT_ACTIVE, ohz < 100 ? "x2: up to 30 + 30 fps" : most[ohz >= 120][em > 4 ? 2 : em - 2]);
+        return opt_stat(OPT_ACTIVE, ohz < 100 ? (s->f60_text[0] ? s->f60_text : "x2: up to 30 + 30 fps") : most[ohz >= 120][em > 4 ? 2 : em - 2]);
     }
     if (!s->framegen) return opt_stat(OPT_INERT, "fg off");
     OptStat f = opt_fg(s);

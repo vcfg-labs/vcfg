@@ -55,6 +55,20 @@ int main(void)
         if (strcmp(d, "FG: paused, the GPU is full here") || strcmp(opt_mult(&s).why, "fg paused") || strcmp(opt_force(&s).why, "fg paused") || strcmp(opt_gv(&s).why, "fg paused")) { bad++; printf("paused: \"%s\"\n", d); }
         n++;
     }
+    {   /* FREE60: 60 Hz, the game keeps its own rate: the row says what is shown, the lock row does not say that anything holds it at 30 */
+        OptState s; memset(&s, 0, sizeof(s)); char d[96], e[96];
+        s.framegen = s.started = s.fg_path = s.mode8 = s.canvas_mode = 1; s.fg_mult = s.eff_mult = 2; s.nmid = 2; s.fps_lock = 60; s.out_hz = s.target_hz = 60;
+        int ok = !strcmp(opt_mult(&s).why, "x2: up to 30 + 30 fps") && !strcmp(opt_lock(&s).why, "30 now: 60 Hz with x2");
+        s.free60 = 1; ok = ok && !strcmp(opt_mult(&s).why, "x2: up to 30 + 30 fps") && opt_lock(&s).st == OPT_OFF;      /* it may, but the game makes no more than 30 */
+        strcpy(s.f60_text, "x2: 45 + 15 fps now");
+        opt_row_detail(d, sizeof(d), OPT_ROW_MULT, opt_mult(&s)); s.forced60 = 1; opt_row_detail(e, sizeof(e), OPT_ROW_FG, opt_fg(&s));
+        ok = ok && !strcmp(d, "x2: 45 + 15 fps now") && !strstr(e, "held");
+        s.fps_lock = 45; ok = ok && !strcmp(opt_lock(&s).why, "limits the game's own frames");
+        s.free60 = 2; s.gov_off = 1; opt_row_detail(e, sizeof(e), OPT_ROW_FG, opt_fg(&s)); ok = ok && !strcmp(e, "FG: not needed, the game makes 60") && strlen(e) <= 38;
+        strcpy(s.f60_text, "x2: 60 fps of the game, no gaps"); ok = ok && strlen(s.f60_text) <= 38 && opt_mult(&s).st == OPT_OFF;
+        if (!ok) { bad++; printf("FREE60 rows: \"%s\" \"%s\" \"%s\"\n", d, e, opt_lock(&s).why); }
+        n++;
+    }
     /* Auto: what runs, in the same words; fewer buffers than it wants are named like for a multiplier picked by hand */
     for (int h = 0; h < 3; h++) for (int want = 2; want <= 4; want++) for (int nmid = 1; nmid <= 3; nmid++) for (int ml = 0; ml <= OPT_ML_GAME; ml++) {
         int w = h == 1 && want == 4 ? 3 : want, em = !h ? 2 : w < nmid + 1 ? w : nmid + 1;

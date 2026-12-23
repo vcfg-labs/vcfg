@@ -99,8 +99,15 @@ int32_t sceVideoOutGetFlipStatus_hook(int32_t h, VoFlipStatus *s)
 #define VCFG_SUB_MULT_NOW() VCFG_EFF_MULT_NOW()
 #endif
 
+#ifndef VCFG_FREE60_PENDING
+#define VCFG_FREE60_PENDING(p, gen) (-1)
+#endif
             if (vq_active()) {   // one queue entry per real frame: our generated frame(s) are not the game's
-                if (strcmp(g_title_id, "CUSA00552") != 0) {
+                int32_t own = VCFG_FREE60_PENDING(s->flipPendingNum, on_our_buf);
+                if (own >= 0) {   // FREE60: not every frame has one
+                    s->flipPendingNum = own;
+                    if (s->gcQueueNum > own) s->gcQueueNum = own;
+                } else if (strcmp(g_title_id, "CUSA00552") != 0) {
                     uint32_t em_vq = VCFG_SUB_MULT_NOW();
                     if (em_vq >= 2u) {
                         int32_t div_vq = em_vq <= 4u ? (int32_t)em_vq : 4;

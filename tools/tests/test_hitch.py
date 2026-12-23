@@ -22,7 +22,7 @@ LIVE = rig.ROOT / "classic" / "source" / "canvas_live.h"
 RULE = r"""
 #include <stdint.h>
 #include <stdio.h>
-static uint32_t cv_last_dt, cv_dt_seen[2];
+static uint32_t cv_last_dt, cv_dt_seen[2], cv_fill60;
 @FNS@
 /* frames of these lengths (ms) one after the other; a bit for each that is a hitch. canvas_harvest: a copy forgets the length before it */
 static uint32_t run(const char *name, const uint32_t *ms, int n, uint32_t want)
@@ -47,6 +47,9 @@ int main(void)
     RUN("a stall, then the turn it starts", 1u, 52, 24, 43, 24, 43);
     RUN("two stalls with one frame between", 1u | 1u << 2, 55, 33, 55, 33, 33);
     RUN("a stall in a turn: two copies, no more", 1u << 4 | 1u << 6, 43, 24, 43, 24, 65, 24, 43, 24, 43, 24, 43, 24);
+    cv_fill60 = 1u;   /* FREE60: one and two refreshes in any order are its pairs, three are a slow frame */
+    RUN("45 fps on the beat", 0u, 17, 17, 33, 17, 17, 33, 33, 17);
+    RUN("and a stall", 1u << 2 | 1u << 5, 17, 50, 67, 33, 17, 90, 17);
     return (int)bad;
 }
 """

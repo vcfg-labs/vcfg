@@ -755,6 +755,12 @@ static uint64_t cv_gov_down_t, cv_gov_meas_t, cv_gov_ok_t, cv_gov_susp_t;
    release on the CPU, a cheaper tier cannot shorten that (console 2026-11-27 CUSA08519: OURS regime, pace 24 ms,
    29.0 fps on tier 0, 1 and 2 alike) */
 static volatile uint32_t cv_gov_hold_now;
+/* FREE60 (free60.h; main.c sets both before every build). cv_fill60: at 60 Hz the pairs are one or two refreshes long, as the game's
+   frames come, and only the long ones have a generated frame. cv_keep_only: this is a short one: the passes that hand something on to
+   the next frame run (history, features, vectors), the net and the passes that write a generated frame do not. */
+static volatile uint32_t cv_fill60;
+static uint32_t cv_keep_only;
+static uint32_t cv_moved_seq; static float cv_moved;   /* how much the picture of that frame differs from the one before (canvas_harvest) */
 static uint32_t cv_gov_holdr[CV_GOV_WIN], cv_gov_hblk[CV_GOV_LONG];
 /* PACEFIX: FG came back after a window without it (or a probe up from off): the first CV_GOV_SETTLE_US are not
    judged - without FG there is no pacing, the flip queue drains and the pacer re-locks into its regime */
@@ -813,6 +819,7 @@ enum { CV_GOV_ROOM_SKIP = 6u, CV_GOV_ROOM_DOWN_US = RM_FLIP_US + 200u, CV_GOV_RO
 static uint32_t cv_gov_free;
 static int cv_gov_shows(uint32_t with_us, uint32_t off_us, uint32_t mult, uint32_t vb_us)   /* a quarter more frames than without FG */
 {
+    if (cv_fill60) return off_us > vb_us + vb_us / 32u;   /* every refresh gets its picture: worth it unless the game alone does that */
     uint32_t shown = with_us / mult > vb_us ? with_us / mult : vb_us;
     return shown * 5u <= off_us * 4u;
 }
@@ -1302,7 +1309,7 @@ static void cv_gov_sample(uint64_t now, uint32_t dt_us, uint32_t gpu_us, uint32_
     uint32_t was60 = cv_gov_is60;
     uint32_t t60_us = CV_GOV_VB_US, t30_us = 2u * CV_GOV_VB_US;
     uint32_t mult = __atomic_load_n(&cv_gov_planned, __ATOMIC_RELAXED) ? 2u : nm_gov + 1u;   /* the planner takes x2 for a game this fast */
-    uint32_t goal_us = cv_gov_goal_us(vb_us, mult, lock);
+    uint32_t goal_us = cv_gov_goal_us(vb_us, cv_fill60 ? 1u : mult, lock);   /* FREE60: a real frame may take every refresh */
     if (vb_cls == 60u && nm_gov == 1u) {
         if (p25 < (CV_GOV_VB_US * 3u) / 2u) cv_gov_is60 = 1u;
         else if (cv_gov_tier >= (cv_gov_no_vec() ? CV_GOV_LITE : CV_GOV_CHEAP) && p25 >= (CV_GOV_VB_US * 7u) / 4u) cv_gov_is60 = 0u;
@@ -1327,7 +1334,7 @@ static void cv_gov_sample(uint64_t now, uint32_t dt_us, uint32_t gpu_us, uint32_
     /* PICKED: pairs of x3 / x4, or Auto's of x2: it takes more generated frames before it gives up on them */
     int picked = (nm_gov > 1u || cv_gov_more) && vb_cls > 60u && !__atomic_load_n(&cv_gov_planned, __ATOMIC_RELAXED);
     if (picked) { cv_gov_is60 = 0u; t30_us = goal_us; }   /* the goal is their rate, a 60 left over from x2 is no class here */
-    if (vb_cls == 60u) cv_gov_free = 0u;
+    if (vb_cls == 60u) cv_gov_free = cv_fill60;   /* FREE60: no rate to hold here either */
     if (cv_gov_own60_was || (cv_gov_free && !picked)) cv_gov_is60 = 1u;   /* HFR60T: known, not read from the period; GOVFREE: no class */
     if (cv_gov_is60 != was60 && cv_gov_meas && !cv_gov_dear && vb_cls > 60u) {
         /* WINEND: the frames of the window are all without FG, only what they are read against is another period now */
@@ -2969,6 +2976,14 @@ static void canvas_harvest(void)
 #if CV_C236
     if (cv_pend_c236) reason = cv_pend_c236 == 2u ? 1.f : 0.f;   /* the net did not run: its reset flag is from before */
 #endif
+#if CV_EDGE_HISTORY
+    cv_moved = reason != 0.f ? 0.f :   /* FREE60: by it the clock of the game is found (f60_motion) */
+#if CV_C236
+        cv_pend_c236 ? cv_c236_moved(cv_pending_slot) :
+#endif
+        *((const volatile float *)(g_work + CV_O(RESET)) + 2);
+    cv_moved_seq = cv_pending_seq;
+#endif
 #if CV_EDGE_HISTORY && defined(GV_HAS_NOTE_MOTION)
     /* observed motion for gv_wide's re-search: cut_pause's luminance distance of the net, or on a 2.36 frame its own
        statistics (dominant motion, foreground blocks; review canvas_live.h:2013) */
@@ -3360,6 +3375,7 @@ static int cv_hitch(uint32_t dt_us)
 {
     uint32_t before = cv_dt_seen[0];
     cv_dt_seen[0] = cv_dt_seen[1]; cv_dt_seen[1] = dt_us;
+    if (cv_fill60) return dt_us > 58000u;   /* one and two refreshes in any order are its rule */
     return dt_us > 66667u || (cv_last_dt && cv_dt_step(dt_us, cv_last_dt) && (dt_us > 50000u || !before || cv_dt_step(dt_us, before)));
 }
 
@@ -4135,6 +4151,7 @@ static uint32_t canvas_build_locked(uint32_t **out, uint64_t B, const uint64_t *
 #if CV_C236
         if (c236_shx) own_tier = 2u;   /* a shadow check on the 2.36 ladder: the cheapest own flow (its output is one frame) */
 #endif
+        if (cv_keep_only) own_tier = 2u;   /* the same: nothing of it is shown */
         if (!t[61]) {   /* warm frame: refresh stale history state in place without copy-B blinking */
             if (own_tier < 2u && cv_own_enc_stale) t[62] |= 1u;     /* CHEAP -> LITE/FULL: re-encode A in encode_0 */
             if (own_tier == 0u && cv_own_zev_stale) t[62] |= 2u;    /* LITE/CHEAP -> FULL: ignore stale zero_evidence4 */
@@ -4148,7 +4165,7 @@ static uint32_t canvas_build_locked(uint32_t **out, uint64_t B, const uint64_t *
         } else {
             memset(t + CV_OTABLE / 4u, 0, 128u);
         }
-        if (1u + own_tier != cv_own_logged) {
+        if (1u + own_tier != cv_own_logged && !cv_keep_only) {
             static const char *tnames[3] = { "FULL (RIFE 5-block + 2xLK + JBU)", "LITE (RIFE b0..1 + pyr_lk + 1xLK + gather_fast)",
                                              "CHEAP (pure pyr_lk + gather_fast)" };
             lg("CANVAS: own-flow synthesis tier %u: %s (shadow=%d, seq=%u)\n", own_tier, tnames[own_tier],
@@ -4261,7 +4278,7 @@ static uint32_t canvas_build_locked(uint32_t **out, uint64_t B, const uint64_t *
         shot_fi.flip_period_us = dt_us;
         shot_fi.route = route;
         shot_fi.out_pass = "unknown";
-        p = shot_emit_pre(p, shot_dcb_end, &shot_fi, &shot_entered);
+        if (!cv_keep_only) p = shot_emit_pre(p, shot_dcb_end, &shot_fi, &shot_entered);
         shot_active = shot_entered;
     }
 #endif
@@ -4512,6 +4529,11 @@ static uint32_t canvas_build_locked(uint32_t **out, uint64_t B, const uint64_t *
 #endif
     }
 #endif
+    uint32_t keep_to = wait;   /* cv_keep_only: from here to the pass that writes the generated frame nothing is dispatched */
+#if CV_MV_FG && CV_PC
+    if (order == cv_pc_order || order == cv_mv_order)   /* with game vectors: from the first pass that only one of the two has */
+        for (keep_to = 0u; keep_to < wait && cv_pc_order[keep_to] == cv_mv_order[keep_to]; ++keep_to) {}
+#endif
 #if CV_C236
     for (uint32_t k = 0; !c236 && k < count; ++k) {
 #else
@@ -4519,7 +4541,7 @@ static uint32_t canvas_build_locked(uint32_t **out, uint64_t B, const uint64_t *
 #endif
         uint32_t i = order ? order[k] : k;
         if (k == wait || (k == 0u && g_cv_fence0)) {   /* cv_fence0: also before the first pass (stamp rewritten at wait) */
-            uint32_t nw = (k == wait && n_mids_out > 1u) ? n_mids_out : 1u;
+            uint32_t nw = cv_keep_only ? 0u : (k == wait && n_mids_out > 1u) ? n_mids_out : 1u;
             for (uint32_t wi = 0u; wi < nw; ++wi) {
                 uint32_t wait_idx = (k == wait && n_mids_out > 1u) ? mid_indices[wi] : mid_index;
                 int32_t status = insert_wait_flip_done(p, 7, handle, wait_idx);
@@ -4535,6 +4557,7 @@ static uint32_t canvas_build_locked(uint32_t **out, uint64_t B, const uint64_t *
             }
             p = canvas_stamp(p, ts + (CV_COUNT + 1u) * 8u, 1, 0);
         }
+        if (cv_keep_only && k <= wait && k >= keep_to) { p = canvas_stamp(p, ts + (k + 1u) * 8u, 1, 0); continue; }
 #ifdef CV_FLOW_T_PASS
         if (k == wait && (n_mids_out == 2u || (net_t && n_mids_out == 3u))) {   /* x3 (30 -> 90 / 33 -> 100): emit t = 1/3 (mid0) and t = 2/3 (mid1) */
             if (net_t) p = canvas_net_phases(p, gb, n_mids_out);

@@ -358,7 +358,7 @@ M = [   # broken copies: (name, file, what, instead)
     ("frame 120 decides", "main.c", "g_game_flip_rate <= 0 && !lock_keeps60(1u)) {", "g_game_flip_rate <= 0) {"),
     ("the native 60 is not taken again", "main.c", "    if (was && !on && !fg_forced() && native60_take())", "    if (0)"),
     ("taken under force", "main.c", "    if (was && !on && !fg_forced() && native60_take())", "    if (was && !on && (g_forcefg_seen = g_forcefg_seen ? g_forcefg_seen : 1u, g_detected_60fps = 1))"),
-    ("blocks do not count", "main.c", "    if (player_lock() >= FPS_LOCK_MAX || !forcefg_free()) return 0;", "    if (player_lock() >= FPS_LOCK_MAX) return 0;"),
+    ("blocks do not count", "main.c", "    if ((player_lock() >= FPS_LOCK_MAX && !free60_want()) || !forcefg_free()) return 0;", "    if (player_lock() >= FPS_LOCK_MAX && !free60_want()) return 0;"),
     ("the off verdict comes and goes", "main.c", "    if (!g_cfg.force_fg && (plk <= 0 || plk >= FPS_LOCK_MAX))", "    if (!g_cfg.force_fg)"),
     ("an old 30 is a choice", "main.c", "(raw_lock == 30 && !lock_rule)", "0"),
     ("a new 30 is not", "main.c", "(raw_lock == 30 && !lock_rule)", "raw_lock == 30"),
@@ -370,7 +370,7 @@ M = [   # broken copies: (name, file, what, instead)
     ("120 Hz not yet confirmed", "main.c", ">= 100 && !__atomic_load_n(&g_hz_confirm_until, __ATOMIC_ACQUIRE);\n    fast", ">= 100;\n    fast"),
     ("in the middle of a load", "main.c", "fast = hz && quiet &&", "fast = hz &&"),
     ("the ends go round", "pace_policy.h", "    return v < FPS_LOCK_MIN ? FPS_LOCK_MIN : v > FPS_LOCK_MAX", "    return v < FPS_LOCK_MIN ? FPS_LOCK_MAX : v > FPS_LOCK_MAX"),
-    ("the row keeps quiet", "opt_status.h", "    if (opt_fg_running(s) && (int)fps_own_max(", "    if (0 && (int)fps_own_max("),
+    ("the row keeps quiet", "opt_status.h", "    if (!s->free60 && opt_fg_running(s) && (int)fps_own_max(", "    if (0 && (int)fps_own_max("),
 ]
 P = [   # of the pacing
     ("a refresh is 1/60 s", "pace_policy.h", "    return freq * (uint64_t)out_hz * (uint64_t)period_q8 / (256000000ull * lock);", "    return freq / lock;"),
