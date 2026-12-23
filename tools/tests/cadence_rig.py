@@ -262,6 +262,7 @@ static uint32_t cc_pending_flips(void) { return g_cur_pending_flips; }
 static int pace_timer_on(void) { return pace_timer_cfg; }
 static void pace_hz(uint32_t hz);
 static void pace_30(void) { pace_hz(30); }
+static uint64_t g_cc_off_rel;
 #define CV_GOV_FULL 0u
 static uint32_t cv_gov_tier;
 static volatile uint32_t cv_plan_multi;
@@ -437,6 +438,7 @@ static void hz_sync_flip_rate_hw(void) { hw_rate = hfr_desired_flip_rate(); }
 static void rig_canvas_done(uint64_t done_us) { (void)done_us; @CANVAS_DONE@ }
 @MAIN_EXTRA@
 
+static int fg_on = 1;                        /* 0: frame generation is off, the game's own frames only */
 static uint64_t tick_last;
 static void tick_block(uint32_t n)
 {
@@ -450,7 +452,7 @@ static void hook_gnm(uint32_t index, uint64_t raw_dt_us)
     uint64_t t_hook_in = sceKernelGetProcessTime();
     uint64_t dt_enter_us = g_last_submit_enter_t ? (t_hook_in - g_last_submit_enter_t) : 33366ull;
     static uint32_t prev = 0, prev2 = 0;
-    const int has_wl = 0, can_fg8 = 1, want_fg = 1, hib_skip = 0, dcb8 = 1; const uint32_t workload = 0, count = 1, handle = 1, flipMode = 1;
+    const int has_wl = 0, can_fg8 = 1, want_fg = fg_on, hib_skip = 0, dcb8 = 1; const uint32_t workload = 0, count = 1, handle = 1, flipMode = 1;
     const int64_t flipArg = 0; const uint32_t tail_dw = 64; const uint32_t *tail64 = k_nop64_pkt, *tail = k_nop64_pkt;
     void **dcb = NULL, **ccb = NULL, **d2 = NULL, **c2 = NULL; uint32_t *dcbSz = NULL, *ccbSz = NULL, *s2 = NULL, *cs2 = NULL;
     uint32_t *mine = dummy_dcb, *fb = dummy_dcb, *fb2 = dummy_dcb, *fb3 = dummy_dcb;
@@ -483,7 +485,7 @@ static void hook_vout(uint32_t u_idx, uint64_t raw_dt_us)
     uint64_t t_hook_in = sceKernelGetProcessTime();
     uint64_t dt_enter_us = g_vo_last_submit_enter_t ? (t_hook_in - g_vo_last_submit_enter_t) : 33366ull;
     static uint32_t prev = 0, prev2 = 0;
-    const int can_fg8 = 1, want_fg = 1, hib_skip = 0, dcb8 = 1; const int32_t handle = 1, index = (int32_t)u_idx; const uint32_t mode = 1;
+    const int can_fg8 = 1, want_fg = fg_on, hib_skip = 0, dcb8 = 1; const int32_t handle = 1, index = (int32_t)u_idx; const uint32_t mode = 1;
     const int64_t arg = 0;
     uint32_t vf = g_vo_submit_flips, slot = vf & 3u, n = 0, flip_idx = u_idx, show_idx = u_idx, mid2_flip_idx = 0, mid3_flip_idx = 0;
     uint32_t *mine = dummy_dcb;
@@ -498,6 +500,7 @@ static void hook_vout(uint32_t u_idx, uint64_t raw_dt_us)
         g_vo_last_submit_enter_t = sceKernelGetProcessTime();
         push_job((int)u_idx);
         vo_submit_flip_raw(handle, index, mode, arg);
+        @LOCK_VO@
         return;
     }
     static int vo_last_show = -1;
@@ -523,7 +526,7 @@ int main(int argc, char **argv)
     g_out_hz = hz; g_last_hz_x10 = hz == 120 ? 1199u : hz == 100 ? 1000u : 599u;
     g_pll_period_q8 = hz == 120 ? ((8341u << 8) | 171u) : hz == 100 ? (10000u << 8) : ((16683u << 8) | 85u);
     g_vb_win_q8 = (uint32_t)(vb_us * 256.0 + 0.5);
-    g_cfg.framegen = 1; g_cfg.fps_lock = (int)A("fps_lock", 30); g_cfg.fg_mult = (int)A("mult", 2); g_cfg.target_hz = hz;
+    g_cfg.framegen = 1; g_cfg.fps_lock = (int)A("fps_lock", @LOCK_DEFAULT@); g_cfg.fg_mult = (int)A("mult", 2); g_cfg.target_hz = hz;
     g_auto_route = (int)A("auto", 1);
     if ((int)A("force_fg", 0)) { g_ff.on = 1; g_ff.lock = g_cfg.fps_lock; g_ff.route = g_auto_route; g_cfg.fps_lock = 30; g_auto_route = 0; }
     g_nmid = (int)A("nmid", 1); g_canvas_mode = (int)A("canvas", 1);
@@ -537,6 +540,8 @@ int main(int argc, char **argv)
     use_c236 = (uint32_t)A("c236", 0);
     no_vec = (int)A("no_vec", (double)use_c236);
     rate_works = (int)A("rate_works", 0);
+    fg_on = (int)A("fg", 1);
+    if (!fg_on) { g_cfg.framegen = 0; g_fg_off = 1; }
     int limit_from = (int)A("limit_from", 0);   /* the game's limiter begins at this frame */
     early = (int)A("early", 0);
     cv_gov_tier = (uint32_t)A("tier", 0);
@@ -571,6 +576,7 @@ int main(int argc, char **argv)
         uint64_t raw = last_hook ? (uint64_t)(T - last_hook) / 1000ull : 33366ull;
         last_hook = T;
         if (vout) hook_vout((uint32_t)(k % nbuf_game), raw); else hook_gnm((uint32_t)(k % nbuf_game), raw);
+        @LOCK_HOLD@
         gov_changes += k && (gov_seen[0] != cv_gov_n_mids || gov_seen[1] != cv_gov_pair_slots);   /* cv_gov_sample: its windows start again */
         gov_seen[0] = cv_gov_n_mids; gov_seen[1] = cv_gov_pair_slots;
         reg_changes += k && reg_seen != g_hfr_60_regime; reg_seen = g_hfr_60_regime;
@@ -628,6 +634,11 @@ def source(root: pathlib.Path = ROOT) -> str:
         fns += [func(m, x) for x in ("static uint32_t slotplan_pair(", "static uint32_t slotplan_mid(",
                                      "static void slotplan_built(", "static void slotplan_pace(")]
     fns.append(func(m, "static int pacefix_pre_auto(void)\n{"))
+    lock = "static void lock_hold(int32_t handle, uint32_t flips)" in m      # LOCK60: the player's FPS lock, at the end of both hooks
+    if lock:
+        fns.append(func(m, "static int player_lock(void)"))
+        fns.insert(0, "static void lock_even(void);" if "static void lock_even(void)" in m else "")
+        fns.append(between(m, "// The player's FPS lock (pace_policy.h), at the end of both flip hooks", '#include "mids_live.h"'))
     fns.insert(0, between(m, "/* hfr60 regime core */", "/* end hfr60 regime core */"))
     gnm_canvas = between(m, "                if (g_canvas_mode) {\n                    if (can_fg8 && want_fg) {",
                          "                } else if (can_fg8 && want_fg) {", fi)
@@ -651,6 +662,8 @@ def source(root: pathlib.Path = ROOT) -> str:
         "@CANVAS_DONE@": "pll_canvas_done(done_us);" if canvas_pair else "", "@NATIVE_MID@": native, "@PHASE_CODE@": tables + phase,
         "@MAIN_FUNCS@": "\n".join(fns), "@MAIN_EXTRA@": "", "@TICK@": tick,
         "@SETUP@": 'g_slotplan = (int)A("slotplan", 0);' if canvas_pair and planner else "",
+        "@LOCK_DEFAULT@": "60" if lock else "30",             # what a config without the key means in that tree
+        "@LOCK_HOLD@": "if (!vout) lock_hold(1, g_flips);" if lock else "", "@LOCK_VO@": "lock_hold(handle, vf);" if lock else "",
         "@GNM_NATIVE@": "if (g_canvas_mode) {\n" + block(m, "                if (n == 0) {\n", fi).replace("return rc0;", "return;") + "\n    }",
         "@GNM_CANVAS@": gnm_canvas, "@GNM_CLASSIC_SLOTS@": classic_slots, "@GNM_TAIL@": gnm_tail,
         "@VO_CANVAS@": vo_canvas, "@VO_TAIL@": vo_tail, "@FIFO@": "6",

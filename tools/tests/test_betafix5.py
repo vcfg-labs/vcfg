@@ -91,7 +91,7 @@ int main(void)
     nw = 0; put(600, 300); o = run(w, nw, 1, 30, 0);
     ASSERT(o.probes == 0 && o.fg_frames == 600 && o.leave_t < 0);
     printf("5 a 30 fps classic title (never at 60): FG all the time\n");
-    /* P2 #21c: exhaustive 60 Hz equivalence against exact beta21 expression */
+    /* P2 #21c: exhaustive at 60 Hz */
     const int locks[4] = { 0, 20, 30, 60 };
     g_out_hz = 60; g_cfg.target_hz = 60; g_hz_last_err = 0;
     for (int d60 = 0; d60 <= 1; d60++)
@@ -99,10 +99,10 @@ int main(void)
             for (int ar = 0; ar <= 1; ar++) {
                 g_detected_60fps = d60; g_cfg.fps_lock = locks[li]; g_auto_route = ar;
                 int want_new = !native60_blocks_fg();
-                int want_b21 = (!d60 || (locks[li] == 30 && !ar));
-                ASSERT(want_new == want_b21);
+                int want = !d60 || !ar || (locks[li] > 0 && locks[li] < 60);   /* LOCK60: a path chosen by hand, or a lock below 60 */
+                ASSERT(want_new == want);
             }
-    printf("6 exhaustive 60 Hz equivalence (16 cases): identical to beta21\n");
+    printf("6 exhaustive at 60 Hz (16 cases): a native 60 gets no FG on the auto route with the lock at 60, only there\n");
     return 0;
 }
 """
@@ -131,7 +131,7 @@ def run() -> str:
 
 def static_checks() -> None:
     m = MAIN_C
-    assert m.count("(!native60_blocks_fg()) &&") == 2 and "return !(g_cfg.fps_lock == 30 && !g_auto_route);" in m, "both want_fg sites"
+    assert m.count("(!native60_blocks_fg()) &&") == 2 and "return g_auto_route && !(g_cfg.fps_lock > 0 && g_cfg.fps_lock < 60);" in m, "both want_fg sites"
     # P1 #12: restored exact ca09fce check (removed orig_auto_path bypass so built-in classic titles stay classic under AUTO)
     assert "g_auto_route = fp == FGP_AUTO && !g_cfg.manual_mode;" in m and "g_cls_auto = g_auto_route;" in m
     tick = m[m.index("static void tick(uint32_t n, uint32_t handle, uint32_t index, uint32_t mode)"):]
@@ -143,7 +143,7 @@ def static_checks() -> None:
     lad = lad[:lad.index("\n}\n")]
     i = lad.index('why = "classic boot saw ~60 fps -> native";')
     seg = lad[i:i + 600]
-    assert seg.index("if (g_cfg.fps_lock == 30 && !g_auto_route)") < seg.index("vn_event(VN_LADDER_NATIVE_60"), \
+    assert seg.index("if (!native60_blocks_fg())") < seg.index("vn_event(VN_LADDER_NATIVE_60"), \
         "the 'not needed' text only where FG really stays off"
     assert "if (c->framegen && g_detected_60fps && c->target_hz < 100 && __atomic_load_n(&g_out_hz, __ATOMIC_RELAXED) < 100)" in m and "g_auto_route = 0;   // BETAFIX5:" in m, "FG on at 60 from the game menu = the player's choice"
     print("6 main.c: both want_fg sites, AUTO route, no probe, fg60 canvas-only, the 8 s way back, the classic 60 text")

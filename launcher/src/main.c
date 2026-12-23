@@ -451,12 +451,23 @@ static size_t fg_path_append(char *buf, size_t cap, int v)
 }
 static int fg_path_next(int v) { return (v == 0) ? 1 : (v == 1) ? 2 : 0; }
 /* end pro try core */
-static const int k_dev_locks[4] = { 30, 20, 60, 0 };
+// FPS lock: the most frames the game makes itself (the plugin's pace_policy.h, the same steps and default). 60 comes first
+// (index 0 = default everywhere here), so the row counts up from 20 and goes round as the other rows do.
+#define DEV_LOCKS 9
+static const int k_dev_locks[DEV_LOCKS] = { 60, 20, 25, 30, 35, 40, 45, 50, 55 };
 static const int k_dev_tiles[7] = { -1, 10, 14, 13, 9, 12, 11 };
-static int lock_to_dev(int lk)
+// The lock a config file means (parse_ini_file_ex of the plugin): before the key lock_rule 0 was "unlocked" and 30 the default that
+// every saved file carried, chosen or not.
+static int lock_from_ini(const char *t)
 {
-    for (int i = 0; i < 4; i++) if (k_dev_locks[i] == lk) return i;
-    return 0;
+    int v = ini_int(t, "fps_lock", 60);
+    if (v <= 0 || v > 60 || (v == 30 && !ini_int(t, "lock_rule", 0))) return 60;
+    return v < 20 ? 20 : v;
+}
+static int lock_to_dev(int lk)   // a value between two steps: the next one
+{
+    int i = (lk + 4) / 5 - 3;
+    return i >= 1 && i < DEV_LOCKS ? i : 0;
 }
 static int tile_to_dev(int ti)
 {
@@ -1262,7 +1273,7 @@ static void refresh_dev_status(Game *g)
                      g->id);
             snprintf(d->step1, sizeof(d->step1), "1. Press R2 to sync the verified Advisor profile.");
             snprintf(d->step2, sizeof(d->step2), "2. Garbled blocks? Cycle Tile Mode (0x0D / 0x0E / LINEAR).");
-            snprintf(d->step3, sizeof(d->step3), "3. Uncapped 35-45 FPS? Set FPS Lock -> 30 FPS.");
+            snprintf(d->step3, sizeof(d->step3), "3. Uneven frame rate? Set FPS Lock to one the game holds.");
         }
     } else if (bb || tb) {
         // INERT only when a log really says so; a plain "no FG frames yet" boot is not an inert verdict
@@ -1285,7 +1296,7 @@ static void refresh_dev_status(Game *g)
             d->rec_reg_mode   = 1;
             d->rec_pace_order = 2;
             d->rec_post_mid   = 1;
-            d->rec_fps_lock   = 0;   // dev index 0 = 30 FPS (k_dev_locks)
+            d->rec_fps_lock   = lock_to_dev(30);
             d->rec_row        = 6;
             snprintf(d->diag_cause, sizeof(d->diag_cause), "UNLOCKED / 60 FPS NATIVE DETECTED");
             snprintf(d->diag_stage, sizeof(d->diag_stage), "60 HZ BYPASS (SET 100/120 HZ FOR 2X FG)");
@@ -1523,7 +1534,7 @@ static void load_settings(App *a)
                     int rm = ini_int(s, "reg_mode", 0);   if (rm > g->dev.reg_mode)   g->dev.reg_mode   = rm;
                     int po = ini_int(s, "pace_order", 0); if (po > 0) g->dev.pace_order = po;
                     if (pm > 0) g->dev.post_mid = pm;
-                    g->dev.fps_lock   = lock_to_dev(ini_int(s, "fps_lock", 30));
+                    g->dev.fps_lock   = lock_to_dev(lock_from_ini(s));
                     g->dev.tile_mode  = tile_to_dev(ini_int(s, "tile_idx", -1));
                 }
                 free(b);
@@ -1616,13 +1627,8 @@ static void save_settings(App *a)
             // file text is kept until the new text is built, and keep_keys_append carries each key that is on.
             size_t cn = 0;
             unsigned char *cb = read_all(path, &cn);
-            int lk = 30;
-            if (d->manual_mode) {
-                lk = k_dev_locks[d->fps_lock >= 0 && d->fps_lock < 4 ? d->fps_lock : 0];
-            } else if (cb) {
-                int old_lk = ini_int((const char *)cb, "fps_lock", -1);
-                if (old_lk == 0 || old_lk == 20 || old_lk == 30 || old_lk == 60) lk = old_lk;
-            }
+            int lk = d->manual_mode ? k_dev_locks[d->fps_lock >= 0 && d->fps_lock < DEV_LOCKS ? d->fps_lock : 0]
+                                    : lock_from_ini(cb ? (const char *)cb : "");   // set in the game's menu: kept
             if (cb && !d->manual_mode && pm == 0 && ini_int((const char *)cb, "post_mid", 0) == 3) {
                 pm = 3;
                 d->post_mid = 3;
@@ -1634,7 +1640,7 @@ static void save_settings(App *a)
             }
             snprintf(buf, sizeof(buf),
                      "framegen=%d\npreset=%d\nsharpness=%d\nenhance=%d\noverlay=%d\nmenu_opacity=%d\nmenu_combo=%u\n"
-                     "manual_mode=%d\ntwo_buffer=%d\npresent_copy=%d\nshave_mode=%d\nreg_mode=%d\npace_order=%d\npost_mid=%d\nfps_lock=%d\ntile_idx=%d\n"
+                     "manual_mode=%d\ntwo_buffer=%d\npresent_copy=%d\nshave_mode=%d\nreg_mode=%d\npace_order=%d\npost_mid=%d\nfps_lock=%d\nlock_rule=1\ntile_idx=%d\n"
                      "below30=%d\nshallow_queue=%d\nfg_ver=%d\ntarget_hz=%d\nfg_mult=%d\n",
                      s->fg, s->preset, s->sharp, s->enhance, s->overlay, op, combo,
                      d->manual_mode, bmode == BUF_2BUF, pcopy, sm, rm, po, pm, lk, ti, s->b30, s->shq,

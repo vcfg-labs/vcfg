@@ -73,7 +73,7 @@ class TestX2MidHold(unittest.TestCase):
         n = 1860
         r = random.Random(5)
         tr = [(r.gauss(9000, 600), r.gauss(8000, 600)) for _ in range(n)]
-        for kw in (dict(nmid=3), dict(nmid=1), dict(nmid=3, vout=1), dict(nmid=3, auto=0)):   # auto=0: the player's 30 lock
+        for kw in (dict(nmid=3), dict(nmid=1), dict(nmid=3, vout=1), dict(nmid=3, fps_lock=30)):   # the player's 30 lock
             with self.subTest(**kw):
                 run = rig.run(self.exe, 120, tr, mult=2, limit_us=33333.3, **kw)
                 s = [(k, vb) for f, k, vb, _ in run.shown if 150 <= f < n - 10]
@@ -101,7 +101,7 @@ class TestX2MidHold(unittest.TestCase):
         for tr, kw in ((trace(10000, 8000), {}), (trace(20000, 8000, 500, 500), {}), (trace(30300, 8000, 500, 500), {}),
                        (trace(10000, 8000), dict(vout=1))):
             with self.subTest(cpu=tr[0][0], **kw):
-                mid, real, r, m = self.holds(120, tr, mult=2, nmid=3, auto=0, **kw)
+                mid, real, r, m = self.holds(120, tr, mult=2, nmid=3, fps_lock=30, **kw)
                 self.assertEqual(set(mid), {2})
                 self.assertGreater(real.get(2, 0), 0.97 * sum(real.values()))   # 30.3 ms: now and then a pair of 3
                 self.assertAlmostEqual(m["fps"], 29.97, delta=0.1)
@@ -112,7 +112,7 @@ class TestX2MidHold(unittest.TestCase):
         for early in (0, 1):
             for cpu in (6000, 14000):
                 with self.subTest(early=early, cpu=cpu):
-                    kw = dict(mult=2, nmid=3, auto=0, limit_us=33333.3, early=early)
+                    kw = dict(mult=2, nmid=3, fps_lock=30, limit_us=33333.3, early=early)
                     steady = self.holds(120, trace(cpu, 5500, 200, 200), **kw)[3]["lat"]
                     mid, real, r, m = self.holds(120, trace(cpu, 5500, 200, 200), limit_from=100, **kw)
                     self.assertEqual(set(mid), {2})
@@ -137,7 +137,7 @@ class TestX2MidHold(unittest.TestCase):
                 self.assertGreater(real.get(2, 0), 0.95 * sum(real.values()))
                 self.assertLess(m["lat"], 37.0)
             with self.subTest(early=early, game="60 fps, the player's own 30 lock under force_fg"):
-                _, real, r, m = self.holds(120, trace(6000, 5500, 200, 200), mult=2, nmid=3, force_fg=1, auto=0,
+                _, real, r, m = self.holds(120, trace(6000, 5500, 200, 200), mult=2, nmid=3, force_fg=1, fps_lock=30,
                                            early=early)
                 self.assertGreater(real.get(2, 0), 0.97 * sum(real.values()))
                 self.assertAlmostEqual(m["fps"], 29.97, delta=0.1)

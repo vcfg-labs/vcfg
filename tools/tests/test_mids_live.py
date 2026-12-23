@@ -910,7 +910,8 @@ def main():
         + "#define CV_POOL_BYTES 0u\n#define CV_CTL_BYTES 0u\n#define CV_LIMIT (37u << 20)\n"
         + lv.LIVE_TENBIT + hooks + lv.HOOKS_VMAP + lv.MAIN_MID1080 + lv.MAIN_ALLOC_PART1 + lv.HOOKS_CORE + lv.HOOKS_VQUERY + lv.MAIN_ALLOC_PART2
         + P["safe"] + "static int g_t6_bit_override = -1;\n#define GNM_T6_ALT_TILE_MODE_NEO (1u << 9)\n" + P["lin"]
-        + "\n#undef snprintf\n#define snprintf _snprintf\n#define _INC_STDIO\n" + re.sub(r"#include [^\n]*\n|#pragma once\n", "", opt)
+        + "\n#undef snprintf\n#define snprintf _snprintf\n#define _INC_STDIO\n"
+        + PACE[PACE.index("// ---- the player's FPS lock ----"):PACE.index("// One frame under the lock")] + re.sub(r"#include [^\n]*\n|#pragma once\n", "", opt)
         + GLUE + P["lru"] + "static MidLru g_mid_lru;\n" + budget
         + "static volatile int g_slotplan; static volatile uint32_t g_sp_mult = 2u;\n"
         + fn(MAIN, "static int slotplan_on(void)\n{") + fn(MAIN, "static uint32_t fg_eff_mult_now(void)\n{")

@@ -40,10 +40,10 @@ class TestFlipQueueHold(unittest.TestCase):
         return r, rig.metrics(r, FIRST, N - 10)
 
     def test_a_game_faster_than_its_pairs_gets_only_pairs(self) -> None:
-        """30 lock: x2 / x3 / x4 hold it at 30 / 40 / 30 fps, every pair whole and on its phases."""
+        """Lock 30, 45, 30: x2 / x3 / x4 hold it at 30 / 40 / 30 fps, every pair whole and on its phases."""
         for name, tr in FAST.items():
             for mult, fps, pics, age in ((2, 30, 60, 90), (3, 40, 120, 80), (4, 30, 120, 80)):
-                r, m = self.go(tr, mult=mult, auto=0)
+                r, m = self.go(tr, mult=mult, fps_lock=45 if mult == 3 else 30)
                 what = f"{name} ms, x{mult}: {r.end} fps {m['fps']:.1f} age {m['lat']:.1f}"
                 self.assertEqual(r.end["busy"], 0, what)
                 self.assertAlmostEqual(m["fps"], fps * 0.999, delta=0.15, msg=what)

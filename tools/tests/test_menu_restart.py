@@ -3,8 +3,8 @@
 
 The console of test_menu_close_save.py (a folder, a clock, a display, pad packets) with menu_restart_io behind menu_save_io,
 as in io_thread. Cross held alone for two seconds on a row that wants a new start: saved, the display back at 60 Hz, the log
-written, then one call of the system with the game's own program. No call: without the flag file, on any other row, with any
-other button, let go in time, with a second button, held since another row, when the game stops reading the pad, while the
+written, then one call of the system with the game's first program. No call: in another program of the game, on any other row,
+with any other button, let go in time, with a second button, held since another row, when the game stops reading the pad, while the
 output rate is asked about, when the settings cannot be written. A refusal is said and the game goes on. Broken copies fail.
 """
 import pathlib
@@ -27,10 +27,12 @@ static void opt_state_now(const fg_config_t *c, OptState *s)
     s->render_mode = c->render_mode; s->rm = g_rm; s->rm_boot = g_boot; s->uncap_auto = c->uncap_auto; s->uc = g_uc; s->hold = g_mr_hold;
 }
 """ + STUBS[STUBS.index("\n", a) + 1:] + r"""
-typedef struct { long st_size; } Ps4Stat_t;
-#define Ps4Stat Ps4Stat_t
-static int t_stat(const char *p, Ps4Stat_t *st) { FILE *f = (fopen)(p, "rb"); (void)st; if (!f) return -1; (fclose)(f); return 0; }
-#define ps4_stat t_stat
+typedef struct { int size; } OrbisKernelModuleInfo;
+struct proc_info { char name[40], path[64]; };
+static const char *g_path = "/app0/eboot.bin";                               /* 0: the loader does not tell it */
+static int g_module = 1;                                                     /* an eboot.bin among the modules */
+static int rs_image(OrbisKernelModuleInfo *mi) { (void)mi; return g_module; }
+static int sys_sdk_proc_info(struct proc_info *pi) { if (!g_path) return -1; memcpy(pi->path, g_path, strlen(g_path) < 64 ? strlen(g_path) + 1 : 64); return 0; }
 static FILE *g_log;
 static int g_calls, g_answer, g_drained, g_hz_at, g_saved_at;
 static void lg_drain(void) { g_drained++; }
@@ -44,76 +46,81 @@ static int32_t sceSystemServiceLoadExec(const char *path, char *const argv[])
 """
 PROGRAM = PROGRAM[:PROGRAM.index("static int part_a(void)")].replace("        menu_save_io(g_now);\n", "        menu_save_io(g_now);\n        menu_restart_io(g_now);\n") + r"""
 static void hold(uint32_t b, int ms) { for (; ms > 0; ms -= 20) { pad(b); io(20); } }
-static void begin(int flag)
+static void begin(void)
 {
     g_rm = OPT_RM_OPEN; g_uc = OPT_UC_OPEN; g_boot = 0; g_answer = 0;
-    put_file("menu_restart", flag ? "" : 0);
     start(PROFILE);
     g_calls = g_drained = g_hz_at = g_saved_at = 0;
     open_menu();
 }
-static void waiting(int flag) { begin(flag); go(OPT_ROW_RENDER); press(PAD_RIGHT); }   /* "restart the game" is on the row */
+static void waiting(void) { begin(); go(OPT_ROW_RENDER); press(PAD_RIGHT); }   /* "restart the game" is on the row */
 int main(void)
 {
-    g_part = "1 the flag";
-    waiting(0); hold(PAD_CROSS, 10000); CHECK(!g_calls && !g_mr_hold && g_menu_open); pad(0);
-    put_file("menu_restart", ""); io(1000); hold(PAD_CROSS, 5000); CHECK(!g_calls); press(PAD_CIRCLE);
-    open_menu(); go(OPT_ROW_RENDER); CHECK(g_mr_hold == 1); hold(PAD_CROSS, 2100); CHECK(g_calls == 1);
+    g_part = "1 the program";
+    static const struct { const char *path; int module, yes; } prog[] = {
+        { "/app0/eboot.bin", 1, 1 }, { 0, 1, 1 }, { "", 1, 1 }, { "eboot.bin", 1, 1 }, { "/mnt/sandbox/TITLE00001_000/app0/eboot.bin", 1, 1 },
+        { "/app0/second.bin", 0, 0 }, { 0, 0, 0 }, { "/app0/second.bin", 1, 0 }, { "/app0/multi/eboot.bin", 1, 0 }, { "/app0/eboot.bin2", 1, 0 } };
+    for (int i = 9; i >= 0; i--) {
+        g_path = prog[i].path; g_module = prog[i].module; g_mr_first = -1;
+        waiting(); CHECK(g_mr_hold == prog[i].yes);
+        hold(PAD_CROSS, 10000); if (g_calls != prog[i].yes) printf("program %d\n", i);
+        CHECK(g_calls == prog[i].yes && (prog[i].yes || (!g_mr_hold && g_menu_open))); pad(0);
+    }
 
     g_part = "2 the hold";
-    waiting(1); CHECK(g_mr_hold == 1 && !g_saves);
+    waiting(); CHECK(g_mr_hold == 1 && !g_saves);
     hold(PAD_CROSS, 1000); CHECK(g_mr_hold == 2 && !g_calls);
     hold(PAD_CROSS, 900); CHECK(!g_calls && g_menu_open);
     hold(PAD_CROSS, 200); CHECK(g_calls == 1 && g_saved_at == 11 && g_hz_at == 60 && !g_menu_open && !strcmp(g_osd_toast, "RESTARTING THE GAME") && g_osd_toast_until > g_now);
     hold(PAD_CROSS, 20000); io(20000); CHECK(g_calls == 1 && !g_menu_open);
 
     g_part = "3 let go, a second button, another row";
-    waiting(1);
+    waiting();
     for (int i = 0; i < 5; i++) { hold(PAD_CROSS, 1900); hold(0, 40); } CHECK(!g_calls && g_menu_open && g_mr_hold == 1);
     hold(PAD_CROSS, 1500); hold(PAD_CROSS | PAD_L3, 100); hold(PAD_CROSS, 5000); CHECK(!g_calls);
     hold(0, 100); hold(PAD_CROSS, 1500); hold(PAD_CROSS | PAD_DOWN, 100); hold(PAD_CROSS, 5000); hold(PAD_CROSS | PAD_UP, 100); hold(PAD_CROSS, 5000); CHECK(!g_calls);
     hold(0, 100); hold(PAD_CROSS, 2100); CHECK(g_calls == 1);
-    waiting(1); g_menu_sel++; hold(PAD_CROSS, 100); g_menu_sel--; hold(PAD_CROSS, 5000); CHECK(!g_calls);   /* pressed on another one */
-    waiting(1); go(OPT_ROW_UNCAP); press(PAD_RIGHT); go(OPT_ROW_RENDER); hold(PAD_CROSS, 1500); g_menu_sel++; hold(PAD_CROSS, 1500); CHECK(!g_calls); hold(0, 40); hold(PAD_CROSS, 2100); CHECK(g_calls == 1);
+    waiting(); g_menu_sel++; hold(PAD_CROSS, 100); g_menu_sel--; hold(PAD_CROSS, 5000); CHECK(!g_calls);   /* pressed on another one */
+    waiting(); go(OPT_ROW_UNCAP); press(PAD_RIGHT); go(OPT_ROW_RENDER); hold(PAD_CROSS, 1500); g_menu_sel++; hold(PAD_CROSS, 1500); CHECK(!g_calls); hold(0, 40); hold(PAD_CROSS, 2100); CHECK(g_calls == 1);
 
     g_part = "4 the other buttons";
     static const uint32_t other[] = { PAD_L3, PAD_R3, PAD_UP, PAD_DOWN, PAD_LEFT, PAD_RIGHT, PAD_TRIANGLE, PAD_SQUARE, PAD_OPTIONS, PAD_CIRCLE, 0x100, 0x200, 0x400, 0x800, 0x100000, 0 };
-    for (int i = 0; i < 16; i++) { waiting(1); hold(other[i], 9000); CHECK(!g_calls); pad(0); }
-    waiting(1); hold(PAD_CROSS | 0x100000, 2100); CHECK(g_calls == 1);                    /* a finger on the touch pad is no button */
+    for (int i = 0; i < 16; i++) { waiting(); hold(other[i], 9000); CHECK(!g_calls); pad(0); }
+    waiting(); hold(PAD_CROSS | 0x100000, 2100); CHECK(g_calls == 1);                    /* a finger on the touch pad is no button */
 
     g_part = "5 the other rows";
     for (int row = 0; row <= OPT_ROW_UNCAP; row++) {
-        begin(1); go(row); g_boot = 0; hold(PAD_CROSS, 6000); CHECK(!g_calls); pad(0);     /* nothing changed: nothing waits */
+        begin(); go(row); g_boot = 0; hold(PAD_CROSS, 6000); CHECK(!g_calls); pad(0);     /* nothing changed: nothing waits */
     }
     static const struct { int rm, boot, uc, row, yes; } t[] = {
         { OPT_RM_TRY, 1, OPT_UC_OPEN, OPT_ROW_RENDER, 0 }, { OPT_RM_ON, 1, OPT_UC_OPEN, OPT_ROW_RENDER, 0 }, { OPT_RM_NEXT, 1, OPT_UC_OPEN, OPT_ROW_RENDER, 1 },
         { OPT_RM_NONE, 1, OPT_UC_OPEN, OPT_ROW_RENDER, 0 }, { OPT_RM_ON, 3, OPT_UC_OPEN, OPT_ROW_RENDER, 1 }, { OPT_RM_LIVE, 1, OPT_UC_OPEN, OPT_ROW_RENDER, 0 },
         { OPT_RM_FILE, 3, OPT_UC_OPEN, OPT_ROW_RENDER, 0 }, { OPT_RM_NEXT, 1, OPT_UC_OPEN, OPT_ROW_OPACITY, 0 }, { OPT_RM_TRY, 1, OPT_UC_ON, OPT_ROW_UNCAP, 1 } };
     for (int i = 0; i < 9; i++) {
-        waiting(1); g_rm = t[i].rm; g_boot = t[i].boot; g_uc = t[i].uc;
+        waiting(); g_rm = t[i].rm; g_boot = t[i].boot; g_uc = t[i].uc;
         go(t[i].row); if (t[i].row == OPT_ROW_UNCAP) press(PAD_RIGHT);
         hold(PAD_CROSS, 2200); if (g_calls != t[i].yes) printf("case %d\n", i); CHECK(g_calls == t[i].yes); pad(0);
     }
 
     g_part = "6 the pad is not read any more";
-    waiting(1); hold(PAD_CROSS, 500); io(30000); CHECK(!g_calls && g_mr_hold == 1); hold(PAD_CROSS, 5000); CHECK(!g_calls); hold(0, 40); hold(PAD_CROSS, 2100); CHECK(g_calls == 1);
+    waiting(); hold(PAD_CROSS, 500); io(30000); CHECK(!g_calls && g_mr_hold == 1); hold(PAD_CROSS, 5000); CHECK(!g_calls); hold(0, 40); hold(PAD_CROSS, 2100); CHECK(g_calls == 1);
 
     g_part = "7 the output rate";
     put_file("hz_confirmed.ini", 0);
-    waiting(1); go(OPT_ROW_HZ); press(PAD_LEFT); press(PAD_CROSS); CHECK(g_out_hz == 120 && g_hz_confirm_until);
+    waiting(); go(OPT_ROW_HZ); press(PAD_LEFT); press(PAD_CROSS); CHECK(g_out_hz == 120 && g_hz_confirm_until);
     go(OPT_ROW_RENDER); hold(PAD_CROSS, 5000); CHECK(!g_calls && !g_hz_confirm_until && g_out_hz == 120); hold(0, 40);   /* that press was the answer */
     const int rev = g_reverts; hold(PAD_CROSS, 2100); CHECK(g_calls == 1 && g_hz_at == 60 && g_reverts == rev + 1 && key("target_hz") == 120 && key("render_mode") == 1);
     pad(0); io(5000); CHECK(g_out_hz == 60);                                               /* and it stays at 60 while the game ends */
 
     g_part = "8 refused";
-    waiting(1); go(OPT_ROW_HZ); press(PAD_LEFT); press(PAD_CROSS); go(OPT_ROW_RENDER); CHECK(g_out_hz == 120);
+    waiting(); go(OPT_ROW_HZ); press(PAD_LEFT); press(PAD_CROSS); go(OPT_ROW_RENDER); CHECK(g_out_hz == 120);
     g_answer = -1; hold(PAD_CROSS, 2100); CHECK(g_calls == 1 && !g_menu_open && !strncmp(g_osd_toast, "RESTART REFUSED", 15) && strlen(g_osd_toast) < 39);
     pad(0); io(1000); CHECK(g_out_hz == 120 && key("target_hz") == 120 && g_calls == 1);
-    waiting(1); g_answer = -1; hold(PAD_CROSS, 2100); CHECK(g_calls == 1 && !g_hz_apply_req); pad(0); open_menu(); go(OPT_ROW_RENDER); hold(PAD_CROSS, 2100); CHECK(g_calls == 2);
+    waiting(); g_answer = -1; hold(PAD_CROSS, 2100); CHECK(g_calls == 1 && !g_hz_apply_req); pad(0); open_menu(); go(OPT_ROW_RENDER); hold(PAD_CROSS, 2100); CHECK(g_calls == 2);
 
     g_part = "9 cannot be saved";
     for (int how = 1; how <= 4; how++) {
-        waiting(1); g_fail = how; hold(PAD_CROSS, 2100);
+        waiting(); g_fail = how; hold(PAD_CROSS, 2100);
         CHECK(!g_calls && !g_menu_open && !strncmp(g_osd_toast, "NOT SAVED", 9) && key("render_mode") == -1); g_fail = 0; pad(0);
     }
 
@@ -124,7 +131,7 @@ int main(void)
         CHECK(n <= 35 && strlen(h[i]) < 48);
         CHECK((h[i] == h[0]) == (i == 0 || i == 1 || i == 4));
     }
-    CHECK(strstr(h[2], "HOLD") && strstr(h[2], "SAVE GAME FIRST") && strstr(h[3], "LET GO TO CANCEL") && strlen(OPT_HOLD_WARNING) <= 38 && strstr(OPT_HOLD_WARNING, "progress since last save"));
+    CHECK(strstr(h[2], "HOLD") && strstr(h[2], "2 S: RESTART, UNSAVED LOST") && strstr(h[3], "LET GO TO CANCEL") && strlen(OPT_HOLD_WARNING) <= 38 && strstr(OPT_HOLD_WARNING, "unsaved progress will be lost"));
     CHECK(!opt_wants_restart(opt_stat(OPT_READY, "restar")) && !opt_wants_restart(opt_stat(OPT_READY, "")) && opt_wants_restart(opt_stat(OPT_LIMITED, "1 mid buf: save, restart")));
     /* a new start is asked for exactly where one changes something, and every other text of the two rows says something else */
     for (int st = OPT_RM_HIDDEN; st <= OPT_RM_NOHALF; st++) for (int m = 0; m < 5; m++) for (int b = 0; b < 5; b++) {
@@ -152,7 +159,10 @@ WHOLE = {"@RESTART@": RESTART.replace("#pragma once\n", "")}
 extract_function = lambda src, sig: WHOLE[sig] if sig in WHOLE else _fn(src, sig)   # noqa: E731
 
 M = [
-    ("without the flag", 'on = ps4_stat(LOG_DIR "/menu_restart", &st) == 0;', "on = 1; (void)st;"),
+    ("in every program", "    if (!mr_first_program()) return;\n", ""),
+    ("whatever the path says", '(!in || !strcmp(in, "/app0/eboot.bin"))', "1"),
+    ("only where the path is told", '(!in || !strcmp(in, "/app0/eboot.bin"))', 'in && !strcmp(in, "/app0/eboot.bin")'),
+    ("whatever the modules say", "rs_image(&mi) && ", ""),
     ("at once", "#define MR_HOLD_US 2000000ull", "#define MR_HOLD_US 200000ull"),
     ("any row", "return sel >= 0 && sel < n && opt_wants_restart(opt_row_stat(&s, vis[sel]));", "return sel < n;"),
     ("any second button", "if (b != PAD_CROSS ||", "if (!(b & PAD_CROSS) ||"),

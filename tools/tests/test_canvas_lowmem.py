@@ -481,7 +481,7 @@ def check_sources() -> None:
     assert prof, "CUSA11456 family profile"
     body = re.sub(r"//[^\n]*", "", prof.group(1))
     for want in ("c->present_copy = 2;", "c->two_buffer = 0;", "c->shave_mode = 2;", "c->reg_mode = 2;",
-                 "c->pace_order = 3;", "c->fps_lock = 30;"):
+                 "c->pace_order = 3;"):
         assert want in body, f"2.36 profile of the CUSA11456 family lost: {want}"
     assert re.search(r'strcmp\(g_title_id, "CUSA13323"\) == 0 \|\| strcmp\(g_title_id, "CUSA11456"\) == 0\) &&', main_c), \
         "alloc_pbuf_history: no history buffer for CUSA13323 / CUSA11456 (2.36)"

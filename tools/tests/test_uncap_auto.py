@@ -166,12 +166,13 @@ static void classic_memo_path(char *p, size_t cap) { snprintf(p, cap, LOG_DIR "/
 static int classic_memo_read(char *out, size_t cap) { return 0; }
 static uint32_t boot_stage_flips(void) { return g_flips; }
 /* what the plugin itself does to the rate */
-static uint64_t g_pace_next;
+static struct { uint32_t tight; } g_lk;
+static volatile int g_lock_late;
 static volatile int g_out_hz = 120, g_st_fg_on = 1, g_hw_flip_rate_applied = 0;
 static uint32_t g_em = 2;
-static int g_lock30, g_planner;
+static int g_planner;
 #define VCFG_EFF_MULT_NOW() g_em
-static int player_lock30(void) { return g_lock30; }
+static int player_lock(void) { return g_cfg.fps_lock > 0 ? g_cfg.fps_lock : 60; }
 static int slotplan_on(void) { return g_planner != 0; }
 static uint32_t slotplan_n_min(void) { return (uint32_t)g_planner; }
 /* the system's functions */
@@ -379,7 +380,7 @@ static int play(int s)                        /* s seconds; 0 = it died */
     }
     return !(m & G.stop);
 }
-static void plugin(void) { g_out_hz = 120; g_st_fg_on = 1; g_hw_flip_rate_applied = 0; g_em = 2; g_lock30 = g_planner = 0; g_cfg.fps_lock = 0; }
+static void plugin(void) { g_out_hz = 120; g_st_fg_on = 1; g_hw_flip_rate_applied = 0; g_em = 2; g_planner = 0; g_lk.tight = 0; g_lock_late = 0; g_cfg.fps_lock = 60; }
 static void clean(int cands, int right)
 {
     memset(g_fs, 0, sizeof(g_fs)); memset(&G, 0, sizeof(G)); g_version = 0; snprintf(g_app, sizeof(g_app), "01.00");
@@ -441,17 +442,20 @@ static void c_first(void)
     for (int i = 0; i < 10; i++) { start(); G.fps0 = 24; play(300); CHECK(!touched() && !g_writes && row_ok(1, "measuring the game, play on a minute"), "a game that never holds 30 is not judged"); }
     clean(3, 1); start(); secs(100, 30); CHECK(!g_writes, "no scan-out seen: nothing to compare with later");
     /* the plugin's own doing */
-    for (int how = 0; how < 9; how++) {
+    for (int how = 0; how < 10; how++) {
         clean(3, 1); start(); play(4);
         if (how == 0) g_out_hz = 60;
         if (how == 1) g_em = 4;
-        if (how == 2) g_lock30 = 1;
+        if (how == 2) g_cfg.fps_lock = 30;
         if (how == 3) g_cfg.fps_lock = 20;
         if (how == 4) { g_out_hz = 100; g_em = 3; }
         if (how == 5) { g_out_hz = 60; g_st_fg_on = 0; g_hw_flip_rate_applied = 1; }
         if (how == 6) g_planner = 4;
-        for (int i = 0; i < 60; i++) { if (how >= 7) g_pace_next += 5; if (how == 8) g_cfg.fps_lock = 60; sec(30); }
-        CHECK(how == 8 ? now().ref == 300 : !g_writes && row_ok(1, "set 120 Hz, x2 and FPS lock Auto"), "held by the plugin, %d: %s", how, fs_get(REC));
+        if (how == 7) { g_out_hz = 60; g_st_fg_on = 0; g_lk.tight = 60; }   /* frames without a pair, held at the pairs' rate */
+        if (how == 8) g_lock_late = 1;
+        if (how == 9) g_cfg.fps_lock = 35;
+        for (int i = 0; i < 60; i++) sec(30);
+        CHECK(how == 9 ? now().ref == 300 : !g_writes && row_ok(1, how == 2 || how == 3 ? "set the FPS lock above 30" : "set 120 Hz and x2"), "held by the plugin, %d: %s", how, fs_get(REC));
         plugin(); secs(25, 30); CHECK(now().ref == 300, "free again, %d", how);
     }
     static const struct { int hz, em, fg, rate; } ok[] = { { 120, 2, 1, 0 }, { 120, 3, 1, 0 }, { 100, 2, 1, 0 }, { 60, 2, 0, 0 }, { 60, 4, 0, -1 }, { 120, 2, 0, 1 }, { 120, 2, 0, 2 } };
@@ -725,7 +729,9 @@ M = (
     ("held_unseen", "u", "shown = v == UA_NO ? 3 : 1;", "shown = 1;"),
     ("held_at_once", "u", "if (v != UA_SIZE && g_ua.proven) {", "if (0) {"),
     ("held", "u", "    return hz < 36u * n;", "    return 0;"),
-    ("paced", "u", "if (paced || ", "if ("),
+    ("tight", "u", " || __atomic_load_n(&g_lk.tight, __ATOMIC_RELAXED)", ""),
+    ("the lock", "u", "if (player_lock() <= 30) return 2;", ""),
+    ("the lock's text", "u", "if (player_lock() <= 30) return 2;", "if (player_lock() <= 30) return 1;"),
     ("blame", "u", "{ rm_blame(); g_rm_excused = 1; }", "g_rm_excused = 1;"),
     ("excuse", "r", "if (g_rm_excused && proven) { crash = 0; r->seen = 1; }", ""),
     ("render_first", "u", "if (g_rm_trying) {", "if (0) {"),

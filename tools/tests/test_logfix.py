@@ -252,7 +252,8 @@ static size_t dm_avail(size_t align) {{ (void)align; return 0x8000000u; }}
 static int32_t sceKernelAvailableFlexibleMemorySize(size_t *out) {{ *out = 0x4000000u; return 0; }}
 static int mbufs_ready(uint32_t h) {{ (void)h; return g_mbuf_state == 1; }}
 static int fg_res_supported(uint32_t w, uint32_t h) {{ return w == 1920u && h == 1080u; }}
-static int fg_auto_reenable_allowed(int lock) {{ return !lock; }}
+static int lock_keeps60(uint32_t b) {{ (void)b; return 0; }}
+static void lock60_sync(void) {{}}
 static void gv_set_letters(uint32_t l) {{ (void)l; }}
 static uint32_t g_gv_letters_base = 0;
 static void gv_start(int on) {{ if (on) sim_gv_starts++; }}
@@ -341,7 +342,7 @@ int main(void) {{
     sim_refuse_case = 0; logn = 0; logbuf[0] = 0;
     g_vout_fg_inited = 0; g_detected_60fps = 0; g_inert_reason[0] = 0;
     g_auto_canvas = 1; g_ladder_canvas_boot = 0; g_ladder_classic_boot = 1;
-    g_ladder_native60 = 0; g_ladder_60to30_logged = 0; g_ladder_notified = 0;
+    g_ladder_native60 = 0; g_ladder_60to30_logged = 0; g_ladder_notified = 0; g_auto_route = 1;
     g_canvas_mode = 0; g_mbuf_state = 1; g_inject_on = 8; g_known_game = 1;
     g_safe = 0; g_safe_done = 0; g_safe_active = 0;
     g_pre_mem = (void *)0x4000; g_pre_mem_phys = 0x4000; g_pre_size = 0x1800000; sim_dm_held = 0x1800000;

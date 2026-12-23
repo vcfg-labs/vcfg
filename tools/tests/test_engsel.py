@@ -585,7 +585,7 @@ static void fresh(const char *title, int neo, int pool_flag)
 static void ini(int fg_path, int fg_ver, int hz, int mult)
 {
     memset(&g_cfg, 0, sizeof(g_cfg));
-    g_cfg.fg_path = fg_path; g_cfg.fg_ver = fg_ver; g_cfg.target_hz = hz; g_cfg.fg_mult = mult; g_cfg.fps_lock = 30;
+    g_cfg.fg_path = fg_path; g_cfg.fg_ver = fg_ver; g_cfg.target_hz = hz; g_cfg.fg_mult = mult; g_cfg.fps_lock = 60;
 }
 static int fails;
 #define CHECK(c) do { if (!(c) && ++fails <= 12) { printf("D FAIL line %d: %s | title %s neo %d fg_path %d fg_ver %d hz %d x%d pool flag %d " \
@@ -700,7 +700,7 @@ static void classic_status(void)
     OptState s; char b[384 - 19 - 2];   /* what opt_log_line leaves of one log slot, before the cause */
     memset(&s, 0, sizeof(s));
     s.framegen = 1; s.fg_ver = 1; s.target_hz = s.out_hz = 120; s.fg_mult = 4; s.eff_mult = 2; s.nmid = 3; s.started = 1; s.fg_path = 1;
-    s.mode8 = 1; s.detected_60fps = 1; s.fps_lock = 30; s.hud_protect = 1; s.game_vectors = 1; s.active_ver = 2;   /* canvas_mode 0 */
+    s.mode8 = 1; s.detected_60fps = 1; s.fps_lock = 60; s.hud_protect = 1; s.game_vectors = 1; s.active_ver = 2;   /* canvas_mode 0 */
     opt_format(b, sizeof(b), &s);
     printf("D status: %s\n", b);
     if (!strstr(b, "fg_ver=l3(limited: classic path: 2.37)") || !strstr(b, "fg_mult=x4(limited: classic -> x2 max)") ||

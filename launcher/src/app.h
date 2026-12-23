@@ -24,7 +24,7 @@ typedef struct {
     int reg_mode;     // 0 AUTO (EXTEND+RELOC), 1 TOP GROUP (16-N), 2 DEFERRED (FRAME 120)
     int pace_order;   // 0 AUTO, 1 PRE-SUBMIT, 2 POST-SUBMIT, 3 TIMER (PAIR)
     int post_mid;     // 0 AUTO, 1 MID ONLY, 2 MID + REAL
-    int fps_lock;     // 0 = 30 FPS (default), 1 = 20 FPS, 2 = 60 FPS, 3 = UNLOCKED
+    int fps_lock;     // 0 = 60 FPS (default), 1 = 20 FPS, then steps of 5 up to 8 = 55 FPS (main.c k_dev_locks)
     int tile_mode;    // 0 = AUTO, 1..6 = IDX 10, 14, 13, 9, 12, 11
     int safe_state;   // safe-<TITLE>.state as it is now: 0 none, 1 DEFERRED (late start), 2 PASSIVE (FG paused)
     int has_adapt;    // 1 if adapt-<TITLE>.ini exists
