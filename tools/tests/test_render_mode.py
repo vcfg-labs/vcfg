@@ -921,7 +921,7 @@ static void l_scaler(void)
     g_uns_verdict = 2; ratio_play(5, 1); CHECK(now().foreign && strstr(fs_get(REC), " end scaler\n") && now().pick == 0 && (now().ok & 8), "another one: %s", fs_get(REC));
     g_uns_auto = g_uns_verdict = 0; start(3); CHECK(!g_uns_auto && ratio_now() == 2 && row(3) == OPT_RM_ON && now().foreign, "the next start draws small and leaves the picture alone: %s", fs_get(REC));
     { char *w = strstr(fs_get(REC), " scaler"); CHECK(w != NULL, "there"); if (w) memcpy(w, "       ", 7); } start(3); CHECK(g_uns_auto && !now().foreign && now().pick == 0, "the word taken out by hand: %s", fs_get(REC));
-    g_uns_auto = 0; reader_image(); start(3); play(60); start(3); CHECK(!g_uns_auto, "a percentage gives no 1280x720");
+    g_uns_auto = 0; reader_image(); start(3); unreal(); uplay(60, 0, 0); start(3); CHECK(!g_rm_trying && row(3) == OPT_RM_ON && !g_uns_auto, "a proven percentage gives no 1280x720");
     g_uns_auto = 0; g_uns_verdict = 0;
 }
 /* the file of the places: the next start knows them and does the same; anything that does not fit is searched anew */

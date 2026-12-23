@@ -492,6 +492,9 @@ def main():
     # the wiring in main.c: one call site, behind the integer test
     ok = MAIN_C.count("ups_front_take(") == 1 and "int ups = g_ups.fn ? ups_front_take(" in MAIN_C and MAIN_C.count("ups_front_register(") == 1 and MAIN_C.count("int ups = g_ups.fn ? ups_front_vout(") == 1
     print("ok  " if ok else "FAIL", "main.c: one call site for each entry, behind the flag")
+    row = MAIN_C.count("    g_cfg.upscaler      = c.upscaler;") == 1 and "    c->upscaler       = 1;" in MAIN_C   # plugin_load: Soft from the first frame on
+    print("ok  " if row else "FAIL", "main.c: the menu's key is known before the first frame, Sharp without one")
+    ok = ok and row
     # a missed pass: in both hooks the frame goes out alone before anything (canvas, 2.36, OSD) can read our buffer, and the
     # next frame has no partner; the driver's answer to every submit frees the slot of a refused pass
     miss = MAIN_C.count("if (ups < 0) {") == 2 and MAIN_C.count("ups_late(") == 1 and MAIN_C.count("if (r != 0) ups_refused(count, dcb);") == 1
