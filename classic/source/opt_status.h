@@ -550,6 +550,12 @@ static inline const char *opt_hints(int ask, OptStat sel)
     if (!ask || !opt_wants_restart(sel)) return OPT_HINTS;
     return ask == 1 ? OPT_HINTS_RESTART : OPT_HINTS_ASK;
 }
+// ... while a new output rate asks to be kept (hz: what the row Refresh rate says, out: what the display runs).
+static inline const char *opt_hints_hz(int hz, int out)
+{
+    if (hz != out) return "\xc3\x97 APPLY   \xe2\x97\x8b BACK TO 60 HZ";
+    return out == 100 ? "\xc3\x97 KEEP 100 HZ   \xe2\x97\x8b BACK TO 60 HZ" : "\xc3\x97 KEEP 120 HZ   \xe2\x97\x8b BACK TO 60 HZ";
+}
 static inline const char *opt_fg_ver_name(int v) { return v == 1 ? "l3" : v == 2 ? "2.37" : "auto"; }
 
 // Status of a menu row (OPT_OFF without a reason for rows that have no live state).
@@ -587,6 +593,22 @@ static inline const char *opt_word(OptStat t, int applied)
     return t.st == OPT_ACTIVE ? (applied ? "applied" : "active") : t.st == OPT_READY ? "ready" : t.st == OPT_INERT ? "inert"
          : t.st == OPT_LIMITED ? "limited" : "off";
 }
+// A refusal of frame generation in the player's words; the log keeps the plugin's own ("safe canvas lowmem"). Any other text as it is.
+static inline const char *opt_fg_plain(const char *why)
+{
+    static const char *const k[][2] = {
+        { "crisis", "the game took its memory back" }, { "strike", "failed before: RETRY in the app" }, { "given up", "failed before: RETRY in the app" }, { "conflict", "two VCFG plugins, keep one" },
+        { "88740000", "switch HDR off for this game" }, { "lowmem", "no free memory in this game" }, { "play mem", "no free memory in this game" },
+        { "work mem", "no free memory in this game" }, { "gpu mem", "no free memory in this game" }, { "budget", "no free memory in this game" },
+        { "pool", "no free memory in this game" }, { "no mbuf", "no free memory in this game" }, { "gpu busy", "the GPU is full in this game" },
+        { "fmt ", "not for this picture format" }, { "format", "not for this picture format" }, { "allocating", "the game was busy at the start" },
+        { "hibernating", "the game was busy at the start" }, { "canvas res", "not for this picture size" }, { "no gnm", "not possible in this game" }, { "no flip", "not possible in this game" },
+        { "indices", "not possible in this game" }, { "buffers", "not possible in this game" }, { "surface", "not possible in this game" },
+        { "register", "not possible in this game" }, { "safe mode", "not possible in this game" }, { "res ", "not for this picture size" } };
+    if (!strncmp(why, "waiting", 7)) return why;   // "waiting for buffers" is no refusal
+    for (unsigned i = 0; i < sizeof(k) / sizeof(k[0]); i++) if (strstr(why, k[i][0])) return k[i][1];
+    return !strncmp(why, "safe ", 5) ? why + 5 : why;
+}
 // Header line of the selected row ("BELOW 30: MEMORY TIGHT" once upper-cased by the overlay); 0 when the row has
 // nothing to say (off without a reason, no live state). The overlay shows 38 characters at most.
 static inline int opt_row_detail(char *out, size_t cap, int row, OptStat t)
@@ -603,7 +625,7 @@ static inline int opt_row_detail(char *out, size_t cap, int row, OptStat t)
     }
     if (row == OPT_ROW_MULT || row == OPT_ROW_RENDER || row == OPT_ROW_UNCAP || row == OPT_ROW_UPSCALER) return snprintf(out, cap, "%s", t.why) > 0;
     const char *nm = (row == OPT_ROW_MODE && (t.why[0] == 's' || t.why[0] == 'c')) ? "MODE" : names[row];
-    const char *why = t.why[0] ? t.why : opt_word(t, 0);
+    const char *why = row == OPT_ROW_FG && t.why[0] ? opt_fg_plain(t.why) : t.why[0] ? t.why : opt_word(t, 0);
     // the state word is on the row already: the header says the reason ("BELOW 30: MEMORY TIGHT"), or the word alone
     int k = snprintf(out, cap, "%s: %s", nm, why);
     return k > 0;

@@ -397,6 +397,7 @@ __CFG_T__
 static volatile fg_config_t g_cfg;
 static fg_config_t g_menu_edit;
 static volatile int g_menu_open, g_menu_sel;
+static volatile int g_menu_row = 0;
 static char g_title_id[16];
 static int g_is_neo, g_boot_preset, g_known_game = 1, g_canvas_mode, g_c236_file_present, g_c236_file_on, g_cv_c236, g_cv_c236_oom;
 static volatile int g_ov_only, g_boot_fg_off, cv_c236_user_off, g_hz_apply_req, g_cv_gv_on, g_cv_hud_on;   /* overlay_only (#41): main.c sets it in cfg_apply_live */
@@ -451,6 +452,7 @@ __FNS__
 static void menu_defaults(void)
 {
     uint32_t edge = PAD_SQUARE;
+    const uint64_t now = 0;
     int vis[4] = { 0 }, nvis = 1;
     struct { int rm, uc; } os;   /* the menu's rows are not this test's business */
 #define opt_state_now(c, s) ((s)->rm = (s)->uc = 0)

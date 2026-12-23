@@ -47,7 +47,7 @@ def build_run(src, extra_args=()):
 class TestMenuRows(unittest.TestCase):
     def test_rows_and_adjust(self) -> None:
         osd = function(MAIN, "osd_build_slot")
-        menu = osd[osd.index("m.sel = g_menu_sel;"):osd.index("vov_cpy(m.hints")]
+        menu = osd[osd.index("OptState os; opt_state_now(&c, &os);"):osd.rindex("vov_cpy(m.hints")]
         labels = re.findall(r'vov_row\(&m, "([^"]+)"', menu)
         self.assertEqual(labels[-3:], ["Below 30 FPS", "Low latency", "Opacity"])
         self.assertIn('if (VIS(OPT_ROW_B30)) vov_row(&m, "Below 30 FPS", VOV_TOGGLE, c.below30, 0, "");', menu)
@@ -71,7 +71,7 @@ class TestMenuRows(unittest.TestCase):
         self.assertEqual((n, shown), (15, 10))
         max_h = int(re.search(r"#define VOV_MAX_H\s+(\d+)u", vh).group(1))
         self.assertLessEqual(168 + shown * 40 + 56, max_h)
-        self.assertIn("int min_row = nrows > 12 ? 32 : 40;", vc)
+        self.assertIn("int min_row = nrows > 11 ? 32 : 40;", vc)   # 12 until the menu got one more line under its footer: 12 rows and the line have to fit
         self.assertIn("if (ROW < min_row)", vc)
 
 

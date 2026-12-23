@@ -38,16 +38,17 @@ static int mr_row_waits(void)   // the selected row wants a new start: 1, and 2 
     OptState s;
     fg_config_t c = g_menu_edit;
     opt_state_now(&c, &s);
-    int n = opt_menu_rows_cv(c.framegen, c.preset, c.fps_lock, g_canvas_mode, vis), sel = g_menu_sel;
+    int n = opt_menu_rows_cv(c.framegen, c.preset, c.fps_lock, g_canvas_mode, vis);
     n = opt_menu_add_uncap(vis, opt_menu_add_render(vis, n, s.rm), s.uc);
     n = opt_menu_add_upscaler(vis, n, s.us);
-    if (sel < 0 || sel >= n) return 0;
+    const int sel = opt_menu_index_of(vis, n, g_menu_row);
+    if (sel < 0) return 0;
     if (vis[sel] == OPT_ROW_RENDER && s.rm == OPT_RM_LOOK) return -1;
     return !opt_wants_restart(opt_row_stat(&s, vis[sel])) ? 0 : vis[sel] == OPT_ROW_FG && s.fg_retry ? 2 : 1;
 }
 static void mr_say(const char *t)
 {
-    g_menu_open = 0;            // a toast is not drawn over the open menu
+    g_menu_open = 0;
     snprintf(g_osd_toast, sizeof(g_osd_toast), "%s", t);
     g_osd_toast_until = sceKernelGetProcessTime() + 5000000ull;
 }

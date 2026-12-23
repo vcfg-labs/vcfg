@@ -115,6 +115,14 @@ int main(void)
     press(PAD_OPTIONS); io(500); CHECK(!g_menu_open); open_menu(); go(OPT_ROW_RENDER); CHECK(ASK == 1); press(PAD_CROSS); CHECK(!g_calls);
     waiting(); go(OPT_ROW_UNCAP); press(PAD_RIGHT); go(OPT_ROW_RENDER); pad(PAD_CROSS); pad(PAD_CROSS | PAD_DOWN); io(50); pad(0); io(50); CHECK(ASK == 1); press(PAD_CROSS); CHECK(!g_calls);   /* gone before the io thread saw the press */
 
+    waiting(); press(PAD_CROSS); io(300); press(PAD_SQUARE); CHECK(ASK == 1 && g_menu_edit.render_mode == 1); press(PAD_SQUARE); CHECK(!g_menu_edit.render_mode);     /* with the question on the line it only takes that back */
+
+    g_part = "3a rows that come and go by themselves";
+    waiting(); go(OPT_ROW_UNCAP); g_rm = OPT_RM_HIDDEN; g_menu_edit.render_mode = 0; press(PAD_RIGHT); CHECK(g_menu_edit.uncap_auto == 1 && g_menu_edit.upscaler == 1 && g_menu_row == OPT_ROW_UNCAP);   /* one in front of it has gone */
+    press(PAD_CROSS); CHECK(ASK == 2); io(300); press(PAD_CROSS); CHECK(g_calls == 1);
+    begin(); g_rm = OPT_RM_HIDDEN; go(OPT_ROW_OPACITY); g_rm = OPT_RM_OPEN; const int op = g_menu_edit.menu_opacity; press(PAD_LEFT); CHECK(g_menu_edit.menu_opacity == op - 5); g_uc = OPT_UC_HIDDEN; press(PAD_LEFT); CHECK(g_menu_edit.menu_opacity == op - 10);
+    begin(); go(OPT_ROW_RENDER); g_rm = OPT_RM_HIDDEN; press(PAD_DOWN); CHECK(g_menu_row != OPT_ROW_RENDER);                                                               /* it has gone itself */
+
     g_part = "3b a button that bounces, a button that is held";
     waiting(); pad(PAD_CROSS); io(20); pad(0); io(20); pad(PAD_CROSS); io(100); CHECK(ASK == 2 && !g_calls); pad(0); io(20); pad(PAD_CROSS); io(20); CHECK(!g_calls); pad(0); io(300); press(PAD_CROSS); CHECK(g_calls == 1);
     waiting(); hold(PAD_CROSS, 7000); CHECK(ASK == 2 && !g_calls); hold(PAD_CROSS, 20000); CHECK(ASK == 1 && !g_calls); pad(0);
@@ -251,7 +259,7 @@ M = [
     ("60 Hz after a refusal", "r < 0 && hz > 60, __ATOMIC_RELEASE", "0, __ATOMIC_RELEASE"),
 ]
 P = [   # main.c pad_menu_real, menu_save_io, cfg_apply_live
-    ("circle closes the menu", "        if (asked && (edge & PAD_CIRCLE)) return;\n", ""),
+    ("circle closes the menu", "        if (asked && (edge & (PAD_CIRCLE | PAD_SQUARE))) return;   // square would throw every setting away, and is not on the line then\n", ""),
     ("no button takes it back", "        __atomic_store_n(&g_mr_until, 0, __ATOMIC_RELEASE);\n        if (asked", "        if (asked"),
     ("two buttons are an answer", "} else if (asked && !other) {", "} else if (asked) {"),
     ("a press on the way to another row", "    if (other) {\n        g_mr_press = 0;\n", "    if (other) {\n"),
@@ -291,7 +299,7 @@ for ok, what in (
     ('sceSystemServiceLoadExec("exit", NULL);' in MAIN and 'sceSystemServiceLoadExec("exit"' not in dev, "the other one is the dev remote's quit"),
     (sum(s.count("mr_go(") for s in code.values()) == 2 and sum(s.count("menu_restart_io(") for s in code.values()) == 3, "one way in"),
     (0 < thread.index("menu_save_io(") < thread.index("menu_restart_io("), "io_thread: behind the save"),
-    ("if (os.ask == 2 && opt_wants_restart(cur)) vov_cpy(m.status, OPT_ASK" in osd and "vov_cpy(m.hints, opt_hints(os.ask, cur)" in osd, "the menu says it"),
+    ("if (os.ask == 2 && opt_wants_restart(cur)) vov_cpy(m.status, OPT_ASK" in osd and "opt_hints(os.ask, cur), sizeof(m.hints));" in osd, "the menu says it"),
     ("s->ask = !g_mr_can ? 0 : __atomic_load_n(&g_mr_until, __ATOMIC_ACQUIRE) > sceKernelGetProcessTime() ? 2 : 1;" in MAIN, "the menu's state"),
     (not re.search(r"CUSA\d", RESTART), "no title in the code"),
 ):

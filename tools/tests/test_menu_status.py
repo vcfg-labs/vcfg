@@ -288,7 +288,8 @@ class TestAvailability(unittest.TestCase):
 class TestMainMenu(unittest.TestCase):
     def test_rows_follow_opt_row_visible(self):
         osd = MAIN[MAIN.index("static void osd_build_slot("):]
-        osd = osd[:osd.index("vov_cpy(m.hints")]
+        osd = osd[:osd.index("\n}\n")]
+        osd = osd[:osd.rindex("vov_cpy(m.hints")]   # a message without the menu has a bottom line too
         rows = re.findall(r'^\s*(?:if \(VIS\((OPT_ROW_\w+)\)\) )?vov_row\(&m, "([^"]+)"', osd, re.M)
         ids = re.search(r"enum \{ (OPT_ROW_FG.*?) \};", OPT_H, re.S).group(1).replace("\n", " ").split(",")
         ids = [i.strip() for i in ids if i.strip() and i.strip() != "OPT_ROW_N"]

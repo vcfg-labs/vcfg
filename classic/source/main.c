@@ -118,9 +118,9 @@ static volatile int g_last_pace_pre = 1;
 static void pacefix_io(void);   // PACEFIX test switch (defined next to the pacers)
 static void ups_io(uint64_t now);   // UPSCALE switch and GPU time line (upscale.h)
 static volatile int g_pacefix;  // PACEFIX mode: 0 off, 1 post-submit vblank pacing, 2 + release one refresh earlier
-static volatile int g_menu_open = 0, g_menu_sel = 0, g_cfg_save_req = 0;
+static volatile int g_menu_open = 0, g_menu_sel = 0, g_menu_row = 0, g_cfg_save_req = 0;   // the row (OPT_ROW_*) is what is selected, g_menu_sel its place
 static volatile uint64_t g_osd_toast_until = 0;
-static char g_osd_toast[32] = "READY";
+static char g_osd_toast[40] = "READY";   // as VovMenu.status
 static char g_inert_reason[32] = "";
 static volatile int g_detected_60fps = 0;
 static volatile int g_fmt_supported = 1;
@@ -2404,7 +2404,8 @@ static void osd_build_slot(uint8_t *osd_mem, uint32_t *xy_out, uint32_t *wh_out,
         return;
     }
     uint64_t now = sceKernelGetProcessTime();
-    int ov = g_cfg.overlay, toast = !g_menu_open && now < g_osd_toast_until;
+    const int told = now < g_osd_toast_until;   // a message has its time, in the open menu too
+    int ov = g_cfg.overlay, toast = !g_menu_open && told;
     if (!g_menu_open && !toast && ov <= 0) return;
     if (g_canvas_mode) {
         // Canvas mode: never allocate overlay memory on the game's submit thread; io_thread handles g_vov_req.
@@ -2461,9 +2462,9 @@ static void osd_build_slot(uint8_t *osd_mem, uint32_t *xy_out, uint32_t *wh_out,
     m.out_fps_x10 = (!c.framegen || g_inert_reason[0]) ? rfps : ofps;
     if (toast) {
         vov_cpy(m.status, g_osd_toast, sizeof(m.status));
+        const int hz = __atomic_load_n(&g_out_hz, __ATOMIC_ACQUIRE);
+        if (__atomic_load_n(&g_hz_confirm_until, __ATOMIC_ACQUIRE) > now) vov_cpy(m.hints, opt_hints_hz(hz, hz), sizeof(m.hints));
     } else {
-        m.sel = g_menu_sel;   // index among the visible rows (opt_menu_rows)
-        if (g_inert_reason[0]) vov_cpy(m.status, g_inert_reason, sizeof(m.status));
         // A row whose setting cannot act under the other settings is hidden (opt_row_visible); a shown row that can be
         // inert gets its live state (ACTIVE / READY / INERT / LIMITED) and, when selected, its reason in the header line.
         OptState os; opt_state_now(&c, &os);
@@ -2473,7 +2474,8 @@ static void osd_build_slot(uint8_t *osd_mem, uint32_t *xy_out, uint32_t *wh_out,
 #ifdef OPT_ROW_UPSCALER
         nvis = opt_menu_add_upscaler(vis, nvis, os.us);
 #endif
-        if (m.sel >= nvis) m.sel = nvis ? nvis - 1 : 0;
+        m.sel = opt_menu_index_of(vis, nvis, g_menu_row);   // index among the visible rows (opt_menu_rows)
+        if (m.sel < 0) m.sel = g_menu_sel < nvis ? g_menu_sel : nvis - 1;
 #define VIS(r) (opt_menu_index_of(vis, nvis, (r)) >= 0)
         vov_row(&m, "Frame generation", VOV_TOGGLE, c.framegen, 0, "");
         if (VIS(OPT_ROW_FG_VER)) vov_row(&m, "FG version", VOV_TEXT, 0, 0, c.fg_ver == 1 ? "L3" : (c.fg_ver == 2 ? "2.37" : "Auto"));
@@ -2497,16 +2499,18 @@ static void osd_build_slot(uint8_t *osd_mem, uint32_t *xy_out, uint32_t *wh_out,
         if (VIS(OPT_ROW_UPSCALER)) vov_row(&m, OPT_UPSCALER_LABEL, VOV_TEXT, 0, 0, c.upscaler ? "Sharp" : "Soft");
         vov_row(&m, "Opacity", VOV_SEGMENTS, 0, c.menu_opacity, "");
 #undef VIS
-        OptStat cur = opt_stat(OPT_OFF, "");
+        OptStat cur = opt_stat(OPT_OFF, ""), fg = opt_fg(&os);
+        char d[48];
+        if ((fg.st == OPT_INERT || fg.st == OPT_LIMITED) && opt_row_detail(d, sizeof(d), OPT_ROW_FG, fg)) vov_cpy(m.status, d, sizeof(m.status));   // for a row that has nothing to say itself
         for (int i = 0; i < m.nrows && i < nvis; i++) {
             OptStat t = opt_row_stat(&os, vis[i]);
             if (i == m.sel) cur = t;
             m.rows[i].tag = t.st;   // OPT_ACTIVE / READY / INERT / LIMITED == VOV_TAG_ACTIVE / READY / INERT / LIMITED
-            char d[48];
             if (i == m.sel && opt_row_detail(d, sizeof(d), vis[i], t)) vov_cpy(m.status, d, sizeof(m.status));
         }
+        if (told) vov_cpy(m.status, g_osd_toast, sizeof(m.status));
         if (os.ask == 2 && opt_wants_restart(cur)) vov_cpy(m.status, OPT_ASK, sizeof(m.status));
-        vov_cpy(m.hints, opt_hints(os.ask, cur), sizeof(m.hints));
+        vov_cpy(m.hints, os.hz_confirm_s > 0 ? opt_hints_hz(os.target_hz, os.out_hz) : opt_hints(os.ask, cur), sizeof(m.hints));   // cross and circle answer that question on every row
         if (!g_pad_game_t) vov_cpy(m.note, OPT_NOTE_PAD, sizeof(m.note));
     }
     if (!vov_menu(&m, &g_vov_pal, &g_vov_pix, &w, &h)) return;
@@ -9016,7 +9020,7 @@ static int hz_apply_mode(unsigned target_code, int require_confirm)
         if (r == 0 || cur_hz > 60 || cur_hz < 0) hz_revert();
         else { hz_sync_timing_for_out(60); hz_sync_flip_rate_hw(); hz_live_marker_clear(); }
         snprintf(g_osd_toast, sizeof(g_osd_toast), "ERR: %dHZ REFUSED", want_hz);
-        g_osd_toast_until = sceKernelGetProcessTime() + 3000000ull;
+        g_osd_toast_until = sceKernelGetProcessTime() + 5000000ull;
         return -1;
     }
     hz_sync_timing_for_out(cur_hz);
@@ -9264,6 +9268,10 @@ static void opt_state_now(const fg_config_t *c, OptState *s)
     s->uc = ua_row(c->uncap_auto, &s->uc_boot);
     s->upscaler = c->upscaler;
     s->us = ups_row(c->render_mode, s->rm_boot, s->rm);
+    static volatile int rm_there, uc_there;   // a row of no use goes with the next menu, not from under the cursor at "Off"
+    if (!g_menu_open) rm_there = uc_there = 0;
+    if (s->rm != OPT_RM_HIDDEN) rm_there = 1; else if (rm_there) s->rm = OPT_RM_OPEN;
+    if (s->uc != OPT_UC_HIDDEN) uc_there = 1; else if (uc_there) s->uc = OPT_UC_OPEN;
     s->ask = !g_mr_can ? 0 : __atomic_load_n(&g_mr_until, __ATOMIC_ACQUIRE) > sceKernelGetProcessTime() ? 2 : 1;
     s->out_hz = __atomic_load_n(&g_out_hz, __ATOMIC_ACQUIRE);
     s->eff_mult = (int)fg_eff_mult_now();
@@ -9541,6 +9549,7 @@ static int menu_save_io(uint64_t now)   // 1: the file is behind the menu
         g_last_disk_hash = 0;
         cfg_save_game_ini();
         owed = !g_last_disk_hash;            // a written file was read back
+        if (open && !req && !owed) g_osd_toast_until = 0;   // by itself: the line stays the row's
         if (owed) { g_last_disk_hash = h; g_cfg.framegen = e.framegen; }
         else { was = e; was.target_hz = g_cfg.target_hz; }
     }
@@ -15945,7 +15954,8 @@ static void pad_menu_real(const PadDataRaw *latest)
                 g_menu_edit.fps_lock = forcefg_player_lock();   // FORCEFG: the player's lock, never the forced 30
                 if (g_reg_deferred) { g_menu_edit.reg_mode = g_user_reg_mode; g_menu_edit.shave_mode = g_user_shave_mode; }
                 g_menu_sel = 0;
-                snprintf(g_osd_toast, sizeof(g_osd_toast), "MENU OPEN");
+                g_menu_row = OPT_ROW_FG;
+                g_osd_toast_until = 0;
                 g_menu_seen = open_said = 0;
                 open_at = g_flips + g_vo_submit_flips;
                 __atomic_store_n(&g_menu_open, 1, __ATOMIC_RELEASE);   // last: from here on the flip thread draws it
@@ -15976,6 +15986,7 @@ static void pad_menu_real(const PadDataRaw *latest)
         g_pad_rep_t = now + 120000ull;
     }
     g_pad_prev_nav = nav_btn;
+    if (!open_said) return;   // no frame has shown it yet: nobody chooses anything there, and the game still has its pad
 
     // menu_restart.h: the next press of cross answers its question, any other button takes it back, and circle does nothing else then
     const uint64_t ask = __atomic_load_n(&g_mr_until, __ATOMIC_ACQUIRE);
@@ -15983,7 +15994,7 @@ static void pad_menu_real(const PadDataRaw *latest)
     if (other) {
         g_mr_press = 0;
         __atomic_store_n(&g_mr_until, 0, __ATOMIC_RELEASE);
-        if (asked && (edge & PAD_CIRCLE)) return;
+        if (asked && (edge & (PAD_CIRCLE | PAD_SQUARE))) return;   // square would throw every setting away, and is not on the line then
     }
 
     if ((edge & PAD_CIRCLE) && __atomic_load_n(&g_hz_confirm_until, __ATOMIC_ACQUIRE) > now) {
@@ -16007,7 +16018,7 @@ static void pad_menu_real(const PadDataRaw *latest)
                 snprintf(g_osd_toast, sizeof(g_osd_toast), "FG:OFF %dHZ", ohz_t > 0 ? ohz_t : 60);
             }
         }
-        g_osd_toast_until = now + 1500000ull;
+        g_osd_toast_until = now + 2500000ull;
         lg("menu closed (reads of the game through the pad hook so far: state %u read %u)\n", g_pad_calls[0], g_pad_calls[1]);
         return;
     }
@@ -16020,9 +16031,11 @@ static void pad_menu_real(const PadDataRaw *latest)
 #ifdef OPT_ROW_UPSCALER
     nvis = opt_menu_add_upscaler(vis, nvis, os.us);
 #endif
+    { const int at = opt_menu_index_of(vis, nvis, g_menu_row); if (at >= 0) g_menu_sel = at; }   // rows in front of it may have come or gone by themselves
     if (g_menu_sel >= nvis) g_menu_sel = nvis ? nvis - 1 : 0;
     if (edge & PAD_UP)   g_menu_sel = (g_menu_sel + nvis - 1) % nvis; // NOLINT(clang-analyzer-core.DivideZero): false positive: opt_menu_rows always lists the 6 rows that are visible in every mode, so nvis >= 6
     if (edge & PAD_DOWN) g_menu_sel = (g_menu_sel + 1) % nvis; // NOLINT(clang-analyzer-core.DivideZero): false positive: opt_menu_rows always lists the 6 rows that are visible in every mode, so nvis >= 6
+    g_menu_row = vis[g_menu_sel];
     if (edge & (PAD_LEFT | PAD_RIGHT)) {
         int dir = (edge & PAD_RIGHT) ? 1 : -1;
         int row = vis[g_menu_sel];
@@ -16037,12 +16050,10 @@ static void pad_menu_real(const PadDataRaw *latest)
 #endif
         int at = opt_menu_index_of(vis, nvis, row);
         if (at >= 0) g_menu_sel = at; else if (g_menu_sel >= nvis) g_menu_sel = nvis - 1;
-        if (row == OPT_ROW_HZ) {
-            snprintf(g_osd_toast, sizeof(g_osd_toast), "[X] APPLY / [/\\] SAVE %dHZ", g_menu_edit.target_hz);
-        } else {
+        g_menu_row = vis[g_menu_sel];
+        if (row != OPT_ROW_HZ) {
             cfg_apply_live(&g_menu_edit, NULL);
             g_menu_edit.fps_lock = forcefg_player_lock();   // FORCEFG: the player's lock, never the forced 30
-            snprintf(g_osd_toast, sizeof(g_osd_toast), "LIVE ([/\\] SAVE)");
         }
     }
     if (edge & PAD_CROSS) {
@@ -16054,7 +16065,6 @@ static void pad_menu_real(const PadDataRaw *latest)
         } else {
             cfg_apply_live(&g_menu_edit, "menu-apply");
             g_menu_edit.fps_lock = forcefg_player_lock();   // FORCEFG: the player's lock, never the forced 30
-            snprintf(g_osd_toast, sizeof(g_osd_toast), "APPLIED");
             if (!other) __atomic_store_n(&g_mr_press, 1, __ATOMIC_RELEASE);
         }
     }
@@ -16079,7 +16089,9 @@ static void pad_menu_real(const PadDataRaw *latest)
 #endif
         const int at = opt_menu_index_of(vis, nvis, row);
         if (at >= 0) g_menu_sel = at; else if (g_menu_sel >= nvis) g_menu_sel = nvis - 1;
+        g_menu_row = vis[g_menu_sel];
         snprintf(g_osd_toast, sizeof(g_osd_toast), "DEFAULTS LOADED");
+        g_osd_toast_until = now + 2500000ull;
     }
     if (edge & PAD_TRIANGLE) {
         if (__atomic_load_n(&g_hz_confirm_until, __ATOMIC_ACQUIRE) > now &&
@@ -16089,6 +16101,7 @@ static void pad_menu_real(const PadDataRaw *latest)
         g_menu_edit.fps_lock = forcefg_player_lock();   // FORCEFG: the player's lock, never the forced 30
         __atomic_store_n(&g_cfg_save_req, 1, __ATOMIC_RELEASE);
         snprintf(g_osd_toast, sizeof(g_osd_toast), "SAVING INI...");
+        g_osd_toast_until = now + 2500000ull;
     }
 }
 

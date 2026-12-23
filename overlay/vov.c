@@ -248,6 +248,20 @@ static void upper(char *d, const char *s, size_t cap)
     d[i] = 0;
 }
 
+// Drops words from the end until s is w wide, and what then stands there alone ("-", ":").
+static void fit_words(char *s, int w)
+{
+    size_t n = slen(s);
+    while (n && text_w(&vov_mono20, s, 1) > w) {
+        size_t k = n;
+        while (k && s[k - 1] != ' ') k--;
+        if (!k) k = n;   // one long word: a letter less
+        s[--k] = 0;
+        while (k && (s[k - 1] == ' ' || s[k - 1] == '-' || s[k - 1] == ':' || s[k - 1] == ',')) s[--k] = 0;
+        n = k;
+    }
+}
+
 // Left edge of a row's value (pill, squares or right-aligned text), as drawn by vov_menu.
 static int row_value_x(const VovRow *r, int W, int PAD)
 {
@@ -260,11 +274,11 @@ static int row_value_x(const VovRow *r, int W, int PAD)
 int vov_menu(const VovMenu *m, const uint8_t **pal, const uint8_t **pix, unsigned *w, unsigned *h)
 {
     if (!g_mem) return 0;
-    const int W = (int)VOV_W, PAD = 24, HEAD = m->status[0] ? 168 : 152, FOOT = m->note[0] ? 84 : 56;
+    const int W = (int)VOV_W, PAD = 24, HEAD = m->status[0] || m->nrows ? 168 : 152 /* the rows of a menu stay where they are, whatever its line says */, FOOT = m->note[0] ? 84 : 56;
     int total = m->nrows > 16 ? 16 : m->nrows;
     int nrows = total, ROW = 58;
     if (nrows && HEAD + nrows * ROW + FOOT > (int)g_max_h) {   // 11+ rows, or small overlay memory: shorter rows
-        int min_row = nrows > 12 ? 32 : 40;
+        int min_row = nrows > 11 ? 32 : 40;
         ROW = ((int)g_max_h - HEAD - FOOT) / nrows;
         if (ROW < min_row) { ROW = min_row; nrows = ((int)g_max_h - HEAD - FOOT) / ROW; }
     }
@@ -287,13 +301,16 @@ int vov_menu(const VovMenu *m, const uint8_t **pal, const uint8_t **pix, unsigne
         rect(&c, 0, 0, W, HEAD, C_YELLOW);
         char line[64], t[44];
         upper(t, m->title[0] ? m->title : "GAME", sizeof(t));
-        int x = text(&c, &vov_mono20, PAD, 40, "VCFG · ", C_INK, C_YELLOW, 1, 0);
+        const int room = W - 2 * PAD - 70, lead = text_w(&vov_mono20, "VCFG · ", 1) + 1;
+        int x = PAD;
+        if (lead + text_w(&vov_mono20, t, 1) <= room) x = text(&c, &vov_mono20, PAD, 40, "VCFG · ", C_INK, C_YELLOW, 1, 0);
+        else fit_words(t, room);   // the game's name alone, as many words of it as there is room for
         text(&c, &vov_mono20, x, 40, t, C_INK, C_YELLOW, 1, W - PAD - 70);
         mark(&c, W - PAD - 56, 22, 14);
         fmt_x10(line, (m->out_fps_x10 + 5) / 10 * 10, 0);
         x = text(&c, &vov_big84, PAD - 4, 134, line, C_INK, C_YELLOW, -2, 0);
         char from[24] = "FROM "; fmt_x10(from + 5, (m->game_fps_x10 + 5) / 10 * 10, 0);
-        text(&c, &vov_mono20, x + 12, 130, from, C_INK, C_YELLOW, 1, 0);
+        if (key.out_fps_x10 != key.game_fps_x10) text(&c, &vov_mono20, x + 12, 130, from, C_INK, C_YELLOW, 1, 0);   // nothing is generated: one number
         if (m->status[0]) { upper(t, m->status, sizeof(t)); text(&c, &vov_mono20, PAD, 158, t, C_INK, C_YELLOW, 0, W - PAD); }
         for (int i = 0; i < nrows; i++) {
             int ri = first + i;

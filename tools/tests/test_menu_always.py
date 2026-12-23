@@ -418,9 +418,9 @@ static int run(const Start *s)
         CK(g_menu_va && g_back == bitmaps);                 /* it is shown */
         frames(4, 0); frames(2, PAD_CIRCLE);
         *g_osd_done = g_osd_done_seq;
-        for (int i = 0; i < 60; i++) { flip(i & 1); if (g_out_n) *g_osd_done = g_osd_done_seq; }
-        CK(g_menu_va);                                      /* the toast is 1.5 s old at most: 5 s are not over */
-        frames(160, 0);
+        for (int i = 0; i < 90; i++) { flip(i & 1); if (g_out_n) *g_osd_done = g_osd_done_seq; }
+        CK(g_menu_va);                                      /* the toast was there 2.5 s (1.5 until 2026-12-24: too short to read): 5 s are not over */
+        frames(200, 0);
         CK(!g_menu_va && g_back == 2u * bitmaps);
         frames(130, PAD_L3 | PAD_R3);
         CK(g_menu_open);

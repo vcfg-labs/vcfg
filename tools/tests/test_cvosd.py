@@ -257,6 +257,7 @@ static int g_shot_sup = 0;
 static int shot_osd_suppress(uint32_t seq) { (void)seq; return g_shot_sup; }
 
 static volatile int g_menu_open = 0, g_menu_sel = 0, g_cfg_save_req = 0;
+static volatile int g_menu_row = 0;
 static volatile uint64_t g_osd_toast_until = 0;
 static char g_osd_toast[48];
 static char g_inert_reason[48];
