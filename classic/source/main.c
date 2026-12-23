@@ -11077,7 +11077,8 @@ static void lock60_sync(void)
         lg("FPS LOCK: %d on a native 60 fps game -> FrameGen on, pairs of %u + %u fps\n", player_lock(), fps_own_max(60u, 2u, player_lock()), fps_own_max(60u, 2u, player_lock()));
     }
     uint32_t lf = g_cv_scanout_fmt ? g_cv_scanout_fmt : g_attr.format;
-    int late = on && g_detected_60fps && g_inject_on == 0 && g_ladder_native60 && !hfr_allows_60fps_fg() && late60_can_start() &&
+    // not "on": the reason frame 120 leaves in this state begins with INERT as well, and is no safety block
+    int late = player_lock() < FPS_LOCK_MAX && g_cfg.framegen && !g_fg_off && g_detected_60fps && g_inject_on == 0 && g_ladder_native60 && !hfr_allows_60fps_fg() && late60_can_start() &&
                late60_gate(g_late60_flag, late60_scope_ok(g_is_neo > 0, g_bw, g_bh, g_fmt_supported, g_t_dfmt, lf));
     __atomic_store_n(&g_lock_late, !late ? 0 : g_lock_late < LOCK_LATE_WINS ? g_lock_late + 1 : LOCK_LATE_WINS, __ATOMIC_RELEASE);
 }

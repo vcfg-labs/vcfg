@@ -96,9 +96,10 @@ int main(void)
     put(60, 1); frame120(30.0, 100); set(45); set(60); ASSERT(wants() && !g_detected_60fps);
     printf("4 live: the pairs begin and end with the lock; safety blocks win\n");
     /* live, the memory was given back at frame 120: held at 30 for the late start, for a while */
-    put(60, 1); frame120(59.9, 100); g_inject_on = 0; g_mbuf_state = 0; g_ladder_native60 = 1; g_t_late_ok = 1; lock60_sync(); ASSERT(!g_lock_late);
+    put(60, 1); frame120(59.9, 100); g_inject_on = 0; g_mbuf_state = 0; g_ladder_native60 = 1; g_t_late_ok = 1; strcpy(g_inert_reason, "INERT: SAFE 60FPS NATIVE"); lock60_sync(); ASSERT(!g_lock_late);   /* the reason as safe_refuse writes it */
     set(50); ASSERT(g_lock_late == 1 && g_detected_60fps); for (int i = 0; i < 80; i++) lock60_sync(); ASSERT(g_lock_late == LOCK_LATE_WINS);
-    set(60); ASSERT(!g_lock_late); set(50); ASSERT(g_lock_late == 1); g_t_late_ok = 0; lock60_sync(); ASSERT(!g_lock_late);
+    set(60); ASSERT(!g_lock_late && g_detected_60fps); set(50); ASSERT(g_lock_late == 1); g_cfg.framegen = 0; lock60_sync(); ASSERT(!g_lock_late); g_cfg.framegen = 1; lock60_sync(); ASSERT(g_lock_late == 1);
+    g_ladder_native60 = 0; lock60_sync(); ASSERT(!g_lock_late); g_ladder_native60 = 1; lock60_sync(); ASSERT(g_lock_late == 1); g_t_late_ok = 0; lock60_sync(); ASSERT(!g_lock_late);
     printf("5 live without the canvas: 30 until the late start has come, 30 s at most\n");
     /* Force FG over a lock, and off again */
     put(45, 1); g_cfg.force_fg = 1; forcefg_sync(); lock60_sync(); ASSERT(g_ff.on && player_lock() == 45 && g_cfg.fps_lock == 30); frame120(59.9, 100); ASSERT(wants());
@@ -305,6 +306,7 @@ M = [   # broken copies: (name, file, what, instead)
     ("the off verdict comes and goes", "main.c", "    if (!g_cfg.force_fg && (plk <= 0 || plk >= FPS_LOCK_MAX))", "    if (!g_cfg.force_fg)"),
     ("an old 30 is a choice", "main.c", "(raw_lock == 30 && !lock_rule)", "0"),
     ("a new 30 is not", "main.c", "(raw_lock == 30 && !lock_rule)", "raw_lock == 30"),
+    ("the refusal is a safety block", "main.c", "int late = player_lock() < FPS_LOCK_MAX && g_cfg.framegen && !g_fg_off &&", "int late = on &&"),
     ("held for ever", "main.c", "g_lock_late < LOCK_LATE_WINS ? g_lock_late + 1 : LOCK_LATE_WINS", "1"),
     ("the ends go round", "pace_policy.h", "    return v < FPS_LOCK_MIN ? FPS_LOCK_MIN : v > FPS_LOCK_MAX", "    return v < FPS_LOCK_MIN ? FPS_LOCK_MAX : v > FPS_LOCK_MAX"),
     ("the row keeps quiet", "opt_status.h", "    if (opt_fg_running(s) && (int)fps_own_max(", "    if (0 && (int)fps_own_max("),
