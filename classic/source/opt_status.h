@@ -74,7 +74,9 @@ enum { OPT_RM_HIDDEN,   // a PS4 Pro, or tried without a result and switched off
        OPT_RM_STEP, OPT_RM_NOHALF,     // Ultra Performance: this start ran at 1280x720 and the next one can go to half / half is not possible
        OPT_RM_SOON,     // chosen in the running game, which takes it without a new start in a moment
        OPT_RM_UNSEEN,   // the game's code has the size, but no scene of that size has been seen: this start goes on looking
-       OPT_RM_BACK };   // the game puts its own render rate back each time, so nothing is written any more: until another choice
+       OPT_RM_BACK,     // the game puts its own render rate back each time, so nothing is written any more: until another choice
+       OPT_RM_LOOK,     // picked in the menu, and nobody has looked yet whether the running game takes it
+       OPT_RM_PICK };   // picked in the menu, not in force yet: cross gives it to the running game
 // "Render scale" goes in front of the last row (Opacity).
 static inline int opt_menu_add_render(int *ids, int n, int rm)
 {
@@ -187,7 +189,7 @@ typedef struct {
         uncap_auto,      // "Unlock FPS" as set
         uc, uc_boot,     // OPT_UC_*; what this start was made with
         upscaler, us,    // "Upscaler" as set: 1 Sharp, 0 Soft; OPT_US_*
-        hold;            // menu_restart.h: 0 no restart from the menu, 1 there is one, 2 its button is held
+        ask;             // menu_restart.h: 0 no restart from the menu, 1 there is one, 2 its question is on the bottom line
     char rm_text[40];    // Render scale in a game that is not 1920x1080 (PS4 Pro): what the row says with the real sizes, "" = the words below
     char f60_text[40];   // Multiplier: the real and the generated frames that are shown now, "" = pairs of 30 + 30
 } OptState;
@@ -466,6 +468,8 @@ static inline OptStat opt_render(const OptState *s)
     if (s->rm == OPT_RM_LIVE) return m ? opt_stat(OPT_ACTIVE, pct[m]) : opt_stat(OPT_OFF, "");
     if (s->rm == OPT_RM_WAIT) return m ? opt_stat(OPT_READY, "switched on, waiting for the game") : opt_stat(OPT_OFF, "");
     if (s->rm == OPT_RM_SOON) return opt_stat(OPT_READY, "changes in the running game");
+    if (s->rm == OPT_RM_LOOK) return opt_stat(OPT_READY, "one moment, looking at the game");
+    if (s->rm == OPT_RM_PICK) return opt_stat(OPT_READY, m ? "press x to use it now" : "press x to switch it off now");
     if (m && s->rm == OPT_RM_NONE) return opt_stat(OPT_INERT, "does not work in this game, set Off");
     if (m != s->rm_boot) return opt_stat(OPT_READY, m ? s->rm_text[0] ? s->rm_text : "restart the game to use it" : "restart the game to switch it off");
     if (!m) return opt_stat(OPT_OFF, "");
@@ -538,21 +542,32 @@ static inline int opt_wants_restart(OptStat t)
     }
     return 0;
 }
-// The footer (35 characters are drawn), and the header line while the button is held.
+// The footer (35 characters are drawn), and the header line while the restart is asked about.
 #define OPT_HINTS "\xe2\x86\x95 \xe2\x86\x90 \xe2\x86\x92  \xc3\x97 APPLY  \xe2\x96\xa1 RESET  \xe2\x97\x8b SAVE"   // closing saves; so does triangle
-#define OPT_HOLD_WARNING "unsaved progress will be lost"
-static inline const char *opt_hints(int hold, OptStat sel)
+#define OPT_HINTS_RESTART "\xe2\x86\x95 \xe2\x86\x90 \xe2\x86\x92  \xc3\x97 RESTART THE GAME  \xe2\x97\x8b SAVE"
+#define OPT_HINTS_ASK "\xc3\x97 RESTART, UNSAVED LOST   \xe2\x97\x8b LATER"
+#define OPT_ASK "restart now? unsaved progress is lost"
+#define OPT_NOTE_PAD "The game sees these buttons too"   // pad_keep.h has no hook in this game
+static inline const char *opt_hints(int ask, OptStat sel)
 {
-    if (!hold || !opt_wants_restart(sel)) return OPT_HINTS;
-    return hold == 1 ? "HOLD \xc3\x97 2 S: RESTART, UNSAVED LOST" : "KEEP HOLDING \xc3\x97, OR LET GO TO CANCEL";
+    if (!ask || !opt_wants_restart(sel)) return OPT_HINTS;
+    return ask == 1 ? OPT_HINTS_RESTART : OPT_HINTS_ASK;
+}
+// ... while a new output rate asks to be kept (hz: what the row Refresh rate says, out: what the display runs).
+static inline const char *opt_hints_hz(int hz, int out)
+{
+    if (hz != out) return "\xc3\x97 APPLY   \xe2\x97\x8b BACK TO 60 HZ";
+    return out == 100 ? "\xc3\x97 KEEP 100 HZ   \xe2\x97\x8b BACK TO 60 HZ" : "\xc3\x97 KEEP 120 HZ   \xe2\x97\x8b BACK TO 60 HZ";
 }
 static inline const char *opt_fg_ver_name(int v) { return v == 1 ? "l3" : v == 2 ? "2.37" : "auto"; }
 
 // Status of a menu row (OPT_OFF without a reason for rows that have no live state).
 static inline OptStat opt_row_stat(const OptState *s, int row)
 {
-    if (s->framegen && s->fg_next && row != OPT_ROW_FG && !opt_row_visible(row, 0, 0, 0) && opt_row_visible(row, 1, 0, 0))
-        return opt_stat(OPT_READY, "after the restart");   // the rows that come with frame generation
+    if (s->framegen && s->fg_next && row != OPT_ROW_FG && !opt_row_visible(row, 0, 0, 0) && opt_row_visible(row, 1, 0, 0)) {   // the rows that come with frame generation
+        const int off = row == OPT_ROW_FORCE ? !s->force_fg : row == OPT_ROW_GV ? !s->game_vectors : row == OPT_ROW_HUD && s->hud_protect <= 0;
+        return off ? opt_stat(OPT_OFF, "") : opt_stat(OPT_READY, "after the restart");
+    }
     switch (row) {
     case OPT_ROW_FG: return opt_fg(s);
     case OPT_ROW_FG_VER: return opt_fg_ver(s);
@@ -583,6 +598,22 @@ static inline const char *opt_word(OptStat t, int applied)
     return t.st == OPT_ACTIVE ? (applied ? "applied" : "active") : t.st == OPT_READY ? "ready" : t.st == OPT_INERT ? "inert"
          : t.st == OPT_LIMITED ? "limited" : "off";
 }
+// A refusal of frame generation in the player's words; the log keeps the plugin's own ("safe canvas lowmem"). Any other text as it is.
+static inline const char *opt_fg_plain(const char *why)
+{
+    static const char *const k[][2] = {
+        { "crisis", "the game took its memory back" }, { "strike", "failed before: RETRY in the app" }, { "given up", "failed before: RETRY in the app" }, { "conflict", "two VCFG plugins, keep one" },
+        { "88740000", "switch HDR off for this game" }, { "lowmem", "no free memory in this game" }, { "play mem", "no free memory in this game" },
+        { "work mem", "no free memory in this game" }, { "gpu mem", "no free memory in this game" }, { "budget", "no free memory in this game" },
+        { "pool", "no free memory in this game" }, { "no mbuf", "no free memory in this game" }, { "gpu busy", "the GPU is full in this game" },
+        { "fmt ", "not for this picture format" }, { "format", "not for this picture format" }, { "allocating", "the game was busy at the start" },
+        { "hibernating", "the game was busy at the start" }, { "canvas res", "not for this picture size" }, { "no gnm", "not possible in this game" }, { "no flip", "not possible in this game" },
+        { "indices", "not possible in this game" }, { "buffers", "not possible in this game" }, { "surface", "not possible in this game" },
+        { "register", "not possible in this game" }, { "safe mode", "not possible in this game" }, { "res ", "not for this picture size" } };
+    if (strstr(why, "waiting") == why) return why;   // "waiting for buffers" is no refusal
+    for (unsigned i = 0; i < sizeof(k) / sizeof(k[0]); i++) if (strstr(why, k[i][0])) return k[i][1];
+    return strstr(why, "safe ") == why ? why + 5 : why;
+}
 // Header line of the selected row ("BELOW 30: MEMORY TIGHT" once upper-cased by the overlay); 0 when the row has
 // nothing to say (off without a reason, no live state). The overlay shows 38 characters at most.
 static inline int opt_row_detail(char *out, size_t cap, int row, OptStat t)
@@ -599,7 +630,7 @@ static inline int opt_row_detail(char *out, size_t cap, int row, OptStat t)
     }
     if (row == OPT_ROW_MULT || row == OPT_ROW_RENDER || row == OPT_ROW_UNCAP || row == OPT_ROW_UPSCALER) return snprintf(out, cap, "%s", t.why) > 0;
     const char *nm = (row == OPT_ROW_MODE && (t.why[0] == 's' || t.why[0] == 'c')) ? "MODE" : names[row];
-    const char *why = t.why[0] ? t.why : opt_word(t, 0);
+    const char *why = row == OPT_ROW_FG && t.why[0] ? opt_fg_plain(t.why) : t.why[0] ? t.why : opt_word(t, 0);
     // the state word is on the row already: the header says the reason ("BELOW 30: MEMORY TIGHT"), or the word alone
     int k = snprintf(out, cap, "%s: %s", nm, why);
     return k > 0;

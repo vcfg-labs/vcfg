@@ -51,7 +51,6 @@ int gv_search_locked(void);
 #define LOG_DIR "/data/bb_probe"
 #define LOG_PATH LOG_DIR "/probe.log"
 #define INJECT 1
-#define FG8_PAD 0   /* inline hooks on libScePad stay OFF (crash at ~frame 27-30); GOT patch + poll thread used */
 #define INJECT_AFTER_FLIPS 120
 #define MENU_NROWS 15
 
@@ -119,9 +118,9 @@ static volatile int g_last_pace_pre = 1;
 static void pacefix_io(void);   // PACEFIX test switch (defined next to the pacers)
 static void ups_io(uint64_t now);   // UPSCALE switch and GPU time line (upscale.h)
 static volatile int g_pacefix;  // PACEFIX mode: 0 off, 1 post-submit vblank pacing, 2 + release one refresh earlier
-static volatile int g_menu_open = 0, g_menu_sel = 0, g_cfg_save_req = 0;
+static volatile int g_menu_open = 0, g_menu_sel = 0, g_menu_row = 0, g_cfg_save_req = 0;   // the row (OPT_ROW_*) is what is selected, g_menu_sel its place
 static volatile uint64_t g_osd_toast_until = 0;
-static char g_osd_toast[32] = "READY";
+static char g_osd_toast[40] = "READY";   // as VovMenu.status
 static char g_inert_reason[32] = "";
 static volatile int g_detected_60fps = 0;
 static volatile int g_fmt_supported = 1;
@@ -635,6 +634,9 @@ static int g_boot_fg_off = 0;              // the file said framegen = 0 when th
 static volatile int g_fg_decided = 0;      // frame 120 has decided (vout_fg_ctx_init)
 static volatile uint64_t g_menu_ask = 0;   // the menu's buttons are held: until this time what draws it is made ready
 static volatile int g_menu_seen = 0;       // the open menu went into a list (osd_build_slot)
+static volatile uint32_t g_menu_drawn = 0; // ... the last time at this flip of the game
+static volatile uint32_t g_menu_shows = 0; // how often it came on the screen (pad_keep.h)
+static volatile uint64_t g_pad_game_t = 0; // pad_keep.h: the game's last read of the pad that came through our hook. 0 = none: it sees what is pressed in the menu
 static void *menu_memory(size_t sz, size_t align, long *phys);
 static void *g_menu_va = NULL;             // the bitmaps menu_memory gave, until menu_rest gives them back
 static long g_menu_phys = 0;
@@ -2409,7 +2411,8 @@ static void osd_build_slot(uint8_t *osd_mem, uint32_t *xy_out, uint32_t *wh_out,
         return;
     }
     uint64_t now = sceKernelGetProcessTime();
-    int ov = g_cfg.overlay, toast = !g_menu_open && now < g_osd_toast_until;
+    const int told = now < g_osd_toast_until;   // a message has its time, in the open menu too
+    int ov = g_cfg.overlay, toast = !g_menu_open && told;
     if (!g_menu_open && !toast && ov <= 0) return;
     if (g_canvas_mode) {
         // Canvas mode: never allocate overlay memory on the game's submit thread; io_thread handles g_vov_req.
@@ -2466,9 +2469,9 @@ static void osd_build_slot(uint8_t *osd_mem, uint32_t *xy_out, uint32_t *wh_out,
     m.out_fps_x10 = (!c.framegen || g_inert_reason[0]) ? rfps : ofps;
     if (toast) {
         vov_cpy(m.status, g_osd_toast, sizeof(m.status));
+        const int hz = __atomic_load_n(&g_out_hz, __ATOMIC_ACQUIRE);
+        if (__atomic_load_n(&g_hz_confirm_until, __ATOMIC_ACQUIRE) > now) vov_cpy(m.hints, opt_hints_hz(hz, hz), sizeof(m.hints));
     } else {
-        m.sel = g_menu_sel;   // index among the visible rows (opt_menu_rows)
-        if (g_inert_reason[0]) vov_cpy(m.status, g_inert_reason, sizeof(m.status));
         // A row whose setting cannot act under the other settings is hidden (opt_row_visible); a shown row that can be
         // inert gets its live state (ACTIVE / READY / INERT / LIMITED) and, when selected, its reason in the header line.
         OptState os; opt_state_now(&c, &os);
@@ -2478,7 +2481,8 @@ static void osd_build_slot(uint8_t *osd_mem, uint32_t *xy_out, uint32_t *wh_out,
 #ifdef OPT_ROW_UPSCALER
         nvis = opt_menu_add_upscaler(vis, nvis, os.us);
 #endif
-        if (m.sel >= nvis) m.sel = nvis ? nvis - 1 : 0;
+        m.sel = opt_menu_index_of(vis, nvis, g_menu_row);   // index among the visible rows (opt_menu_rows)
+        if (m.sel < 0) m.sel = g_menu_sel < nvis ? g_menu_sel : nvis - 1;
 #define VIS(r) (opt_menu_index_of(vis, nvis, (r)) >= 0)
         vov_row(&m, "Frame generation", VOV_TOGGLE, c.framegen, 0, "");
         if (VIS(OPT_ROW_FG_VER)) vov_row(&m, "FG version", VOV_TEXT, 0, 0, c.fg_ver == 1 ? "L3" : (c.fg_ver == 2 ? "2.37" : "Auto"));
@@ -2502,21 +2506,24 @@ static void osd_build_slot(uint8_t *osd_mem, uint32_t *xy_out, uint32_t *wh_out,
         if (VIS(OPT_ROW_UPSCALER)) vov_row(&m, OPT_UPSCALER_LABEL, VOV_TEXT, 0, 0, c.upscaler ? "Sharp" : "Soft");
         vov_row(&m, "Opacity", VOV_SEGMENTS, 0, c.menu_opacity, "");
 #undef VIS
-        OptStat cur = opt_stat(OPT_OFF, "");
+        OptStat cur = opt_stat(OPT_OFF, ""), fg = opt_fg(&os);
+        char d[48];
+        if ((fg.st == OPT_INERT || fg.st == OPT_LIMITED) && opt_row_detail(d, sizeof(d), OPT_ROW_FG, fg)) vov_cpy(m.status, d, sizeof(m.status));   // for a row that has nothing to say itself
         for (int i = 0; i < m.nrows && i < nvis; i++) {
             OptStat t = opt_row_stat(&os, vis[i]);
             if (i == m.sel) cur = t;
             m.rows[i].tag = t.st;   // OPT_ACTIVE / READY / INERT / LIMITED == VOV_TAG_ACTIVE / READY / INERT / LIMITED
-            char d[48];
             if (i == m.sel && opt_row_detail(d, sizeof(d), vis[i], t)) vov_cpy(m.status, d, sizeof(m.status));
         }
-        if (os.hold == 2 && opt_wants_restart(cur)) vov_cpy(m.status, OPT_HOLD_WARNING, sizeof(m.status));
-        vov_cpy(m.hints, opt_hints(os.hold, cur), sizeof(m.hints));
+        if (told) vov_cpy(m.status, g_osd_toast, sizeof(m.status));
+        if (os.ask == 2 && opt_wants_restart(cur)) vov_cpy(m.status, OPT_ASK, sizeof(m.status));
+        vov_cpy(m.hints, os.hz_confirm_s > 0 ? opt_hints_hz(os.target_hz, os.out_hz) : opt_hints(os.ask, cur), sizeof(m.hints));   // cross and circle answer that question on every row
+        if (!g_pad_game_t) vov_cpy(m.note, OPT_NOTE_PAD, sizeof(m.note));
     }
     if (!vov_menu(&m, &g_vov_pal, &g_vov_pix, &w, &h)) return;
     *xy_out = (g_bh >= 360u && g_bh < 800u) ? (32u | (2u << 12) | (32u << 16)) : (64u | (64u << 16));
     *wh_out = vov_wh(w, h, alpha, out_flags);
-    if (!toast) g_menu_seen = 1;
+    if (!toast) { g_menu_drawn = g_flips + g_vo_submit_flips; g_menu_seen = 1; }
 }
 
 // SHARED (upscale.h): the screen shows the game's own smaller buffer, w wide. The panel is placed for g_bw, so it goes down with it:
@@ -3936,7 +3943,7 @@ static void cfg_apply_live(const fg_config_t *c_in, const char *reason)
     }
     if (g_is_neo > 0 && __atomic_load_n(&g_pro_try_tripped, __ATOMIC_ACQUIRE)) slim.framegen = 0;   // PROPATH: Pro classic too
     adapt_audio_fix_latch(&slim);
-    if (reason == NULL) slim.target_hz = g_cfg.target_hz;
+    if (reason == NULL) { slim.target_hz = g_cfg.target_hz; slim.render_mode = g_cfg.render_mode; }   // Left / Right only pick these two, cross applies them
     if (slim.target_hz != 100 && slim.target_hz != 120) slim.target_hz = 60;
     if (slim.fg_mult < 2 || slim.fg_mult > 5) slim.fg_mult = 2;
     int prev_hz = g_cfg.target_hz, prev_mult = g_cfg.fg_mult;
@@ -4159,6 +4166,8 @@ static void check_title_version_upgrade(void)
     snprintf(p, sizeof(p), LOG_DIR "/late60-%s.strike", g_title_id);   // late60 crash guard: a new version retries
     sceKernelUnlink(p);
     snprintf(p, sizeof(p), LOG_DIR "/camvec-%s.strike", g_title_id);   // CAMPUB crash guard: a new version retries
+    sceKernelUnlink(p);
+    snprintf(p, sizeof(p), LOG_DIR "/pad-%s.txt", g_title_id);   // pad_keep.h: a new version tries the hook again
     sceKernelUnlink(p);
     snprintf(p, sizeof(p), LOG_DIR "/memstrike-%s.ini", g_title_id);   // beta21 memory item strikes: a new version retries
     sceKernelUnlink(p);
@@ -9285,10 +9294,15 @@ static void hz_io_tick(uint64_t now)
 }
 
 static int rm_row(int want, int *boot);   // render_mode.h
+static int rm_waits(int want);
 static void rm_words(char *out, size_t cap, int want, int boot);
 static int ua_row(int want, int *boot);   // uncap_auto.h
 static int ups_row(int want, int boot, int rm);   // upscale.h
-static int g_mr_hold;   // menu_restart.h, for the menu: 0 no restart offered, 1 offered, 2 its button is held
+// menu_restart.h: a restart can be offered; cross was pressed in the menu (1), or in answer to the question (2); the question is on the bottom line until
+#define MR_ASK_US 8000000ull
+#define MR_READ_US 300000ull   // a press sooner after the question than this is no answer: nobody has read it
+static volatile int g_mr_can, g_mr_press;
+static volatile uint64_t g_mr_until;
 // Option status (opt_status.h) from the settings c and the state the flip hooks copied (g_st_*) or keep anyway.
 static void opt_state_now(const fg_config_t *c, OptState *s)
 {
@@ -9339,7 +9353,11 @@ static void opt_state_now(const fg_config_t *c, OptState *s)
     s->uc = ua_row(c->uncap_auto, &s->uc_boot);
     s->upscaler = c->upscaler;
     s->us = ups_row(c->render_mode, s->rm_boot, s->rm);
-    s->hold = g_mr_hold;
+    static volatile int rm_there, uc_there;   // a row of no use goes with the next menu, not from under the cursor at "Off"
+    if (!g_menu_open) rm_there = uc_there = 0;
+    if (s->rm != OPT_RM_HIDDEN) rm_there = 1; else if (rm_there) s->rm = OPT_RM_OPEN;
+    if (s->uc != OPT_UC_HIDDEN) uc_there = 1; else if (uc_there) s->uc = OPT_UC_OPEN;
+    s->ask = !g_mr_can ? 0 : __atomic_load_n(&g_mr_until, __ATOMIC_ACQUIRE) > sceKernelGetProcessTime() ? 2 : 1;
     s->out_hz = __atomic_load_n(&g_out_hz, __ATOMIC_ACQUIRE);
     s->eff_mult = (int)fg_eff_mult_now();
     uint32_t fr = __atomic_load_n(&g_f60_real_x10, __ATOMIC_RELAXED), fg = __atomic_load_n(&g_f60_gen_x10, __ATOMIC_RELAXED);
@@ -9583,7 +9601,8 @@ static int cfg_file_framegen(void)
 // The menu saves itself (io thread): what the player changed is written as triangle writes it when the menu closes, or
 // when the open menu has not been touched for 3 s (a game can be ended with the menu open). Triangle writes at once.
 // While a new output rate waits for its 15 s answer nothing is written: the answer asks for the save, and only a rate
-// that was kept is in it. A rate that was picked but not applied is applied when the menu closes, with that question.
+// that was kept is in it. A rate that was picked but not applied is applied when the menu closes, with that question. A size of
+// "Render scale" that the running game would take at once waits for cross or the closing too; any other one is for the next start.
 #define MENU_SAVE_IDLE_US 3000000ull
 static int menu_save_io(uint64_t now)   // 1: the file is behind the menu
 {
@@ -9608,15 +9627,18 @@ static int menu_save_io(uint64_t now)   // 1: the file is behind the menu
     fg_config_t e = g_menu_edit;
     const int pick = e.target_hz == 100 || e.target_hz == 120 ? e.target_hz : 60, hz = g_cfg.target_hz;
     e.target_hz = hz > 60 && hz != __atomic_load_n(&g_out_hz, __ATOMIC_ACQUIRE) ? was.target_hz : hz;   // only a rate the display runs is a change
+    if (open && rm_waits(e.render_mode)) e.render_mode = g_cfg.render_mode;
     if (memcmp(&e, &last, sizeof(e)) != 0) { last = e; t_last = now; }
     const int req = __atomic_exchange_n(&g_cfg_save_req, 0, __ATOMIC_ACQ_REL);
     if (req || (memcmp(&e, &was, sizeof(e)) != 0 && (!open || (!owed && now - t_last >= MENU_SAVE_IDLE_US)))) {
         cfg_apply_live(&e, NULL);
+        g_cfg.render_mode = e.render_mode;
         if (!e.framegen && !was.framegen && cfg_file_framegen()) g_cfg.framegen = 1;   // for the file only: g_fg_off stays, the reload decides again
         const uint32_t h = g_last_disk_hash;
         g_last_disk_hash = 0;
         cfg_save_game_ini();
         owed = !g_last_disk_hash;            // a written file was read back
+        if (open && !req && !owed) g_osd_toast_until = 0;   // by itself: the line stays the row's
         if (owed) { g_last_disk_hash = h; g_cfg.framegen = e.framegen; }
         else { was = e; was.target_hz = g_cfg.target_hz; }
     }
@@ -9875,7 +9897,7 @@ static void lpk_io(uint64_t now);           // live_poke.h
 static void rs_io_tick(uint64_t now);   // render_scale.h
 static uint32_t rm_looking(void);       // render_mode.h
 static uint32_t ua_looking(uint32_t rm);   // uncap_auto.h
-static void menu_restart_io(uint64_t now);   // menu_restart.h
+static void menu_restart_io(uint64_t now);
 static void uc_io_tick(uint64_t now);   // uncap.h
 static void neo_io_tick(uint64_t now);  // neomap.h
 static void ua_io_tick(uint64_t now);   // uncap_auto.h
@@ -9915,7 +9937,7 @@ static void *io_thread(void *arg)
         hz_flush_confirm_save_io();
         hz_io_tick(sceKernelGetProcessTime());
         menu_save_io(sceKernelGetProcessTime());   // after hz_io_tick: a new output rate is asked about before anything is written
-        menu_restart_io(sceKernelGetProcessTime());   // menu_restart.h: cross held on a row that wants a new start
+        menu_restart_io(sceKernelGetProcessTime());   // menu_restart.h: cross on a row that wants a new start
         opt_status_tick(sceKernelGetProcessTime());
         vs_io_tick(sceKernelGetProcessTime(), ses_collect);   // session summary: at once, then every 30 s
         REM_IO_TICK(sceKernelGetProcessTime());   // dev builds only: LOG_DIR/remote.txt (rec / stop / play / quit)
@@ -16017,6 +16039,8 @@ static void remote_io_tick(uint64_t now) { shot_io_tick(now);   // IO thread, tw
 #define PAD_L3       0x0002u
 #define PAD_R3       0x0004u
 #define PAD_OPTIONS  0x0008u
+#define PAD_L2       0x0100u
+#define PAD_R2       0x0200u
 #define PAD_UP       0x0010u
 #define PAD_RIGHT    0x0020u
 #define PAD_DOWN     0x0040u
@@ -16026,22 +16050,14 @@ static void remote_io_tick(uint64_t now) { shot_io_tick(now);   // IO thread, tw
 #define PAD_CROSS    0x4000u
 #define PAD_SQUARE   0x8000u
 
-static uint64_t g_combo_t = 0, g_pad_last_ts = 0, g_pad_rep_t = 0, g_pad_swallow_until = 0;
-static uint32_t g_pad_news;   // pad reads that were not the one before once more (menu_restart.h); a pad without time stamps: every read
+static uint64_t g_combo_t = 0, g_pad_last_ts = 0, g_pad_rep_t = 0;
+static volatile uint64_t g_pad_answer_until = 0;   // pad_keep.h: cross or circle has answered for a new output rate just now
+static volatile uint64_t g_pad_menu_t = 0;         // the menu's own last read of the pad, on this thread
+static volatile int g_pad_menu_tid = -1;
 static uint32_t g_pad_prev_nav = 0, g_pad_last_raw = 0;
 static int g_combo_fired = 0;
 static volatile int g_in_pad_tid[HOOK_GUARD_SLOTS];
-static volatile uint32_t g_pad_calls[4];
-
-static void pad_swallow(PadDataRaw *pkts, int count)
-{
-    for (int i = 0; i < count; i++) {
-        pkts[i].buttons = 0;
-        pkts[i].lx = 0x80; pkts[i].ly = 0x80;
-        pkts[i].rx = 0x80; pkts[i].ry = 0x80;
-        pkts[i].l2 = 0;    pkts[i].r2 = 0;
-    }
-}
+static volatile uint32_t g_pad_calls[2];   // the game's reads that came through pad_keep.h: state, read
 
 static void menu_adjust_row(fg_config_t *c, int row, int dir)
 {
@@ -16101,23 +16117,36 @@ static void menu_none(void)
     vn_event_s(VN_NO_MENU, why);
 }
 
-static void pad_menu_real(PadDataRaw *pkts, int count)
+// The menu's thread: one read of the pad. What the game gets of it: pad_keep.h.
+static void pad_menu_real(const PadDataRaw *latest)
 {
     static uint32_t open_at;   // frames when the menu was opened
     static int open_said;      // it is on the screen, and the log says so
-    if (!pkts || count < 1) return;
-    PadDataRaw *latest = &pkts[count - 1];
     uint32_t raw_btn = latest->buttons;
     const uint32_t combo = menu_combo_sanitize(g_cfg.menu_combo);   // buttons held together (table only, default L3+R3)
     uint64_t now = sceKernelGetProcessTime();
 
-    if (latest->timestamp && latest->timestamp == g_pad_last_ts && raw_btn == g_pad_last_raw) {
-        if (g_menu_open || now < g_pad_swallow_until) pad_swallow(pkts, count);
-        return;
+    if (g_menu_open) {
+        const uint32_t flips = g_flips + g_vo_submit_flips;
+        if (!cv_osd_pipeline_ok() || __atomic_load_n(&g_vov_state, __ATOMIC_ACQUIRE) != 1) {
+            g_menu_open = 0;
+            return;
+        }
+        if (!open_said && g_menu_seen) {
+            char cname[32]; menu_combo_name(combo, cname, sizeof(cname));
+            open_said = 1;
+            __atomic_add_fetch(&g_menu_shows, 1u, __ATOMIC_ACQ_REL);
+            lg("menu opened (%s held %d ms)\n", cname, g_cfg.menu_hold_ms);
+        }
+        if ((int32_t)(flips - (g_menu_seen ? g_menu_drawn : open_at)) > 60) {   // the game goes on without it: its pad back
+            g_menu_open = 0;
+            if (open_said) lg("menu closed: 60 frames went without it\n"); else menu_none();
+            return;
+        }
     }
+    if (latest->timestamp && latest->timestamp == g_pad_last_ts && raw_btn == g_pad_last_raw) return;
     g_pad_last_ts = latest->timestamp;
     g_pad_last_raw = raw_btn;
-    g_pad_news++;
     { static uint32_t tile_prev; uint32_t te = raw_btn & ~tile_prev; tile_prev = raw_btn;
       if (!g_menu_open && (raw_btn & PAD_L3) && (te & (PAD_RIGHT | PAD_LEFT))) tile_hotkey((te & PAD_RIGHT) ? 1 : -1); }
 
@@ -16128,13 +16157,8 @@ static void pad_menu_real(PadDataRaw *pkts, int count)
         if (__atomic_load_n(&g_hz_confirm_until, __ATOMIC_ACQUIRE) > now && (hz_edge & (PAD_CROSS | PAD_CIRCLE))) {
             if (hz_edge & PAD_CROSS) hz_confirm_accept(now);
             else hz_confirm_cancel_pad(now);
-            g_pad_swallow_until = now + 300000ull;
-            pad_swallow(pkts, count);
+            g_pad_answer_until = now + 300000ull;
             return;
-        }
-        if (now < g_pad_swallow_until) {
-            if ((raw_btn & 0xFFFFu) == 0) g_pad_swallow_until = 0;
-            else { pad_swallow(pkts, count); return; }
         }
         // Open the menu only when pass 15, display format, and overlay memory can actually draw it.
         if ((raw_btn & combo) == combo) {
@@ -16157,13 +16181,13 @@ static void pad_menu_real(PadDataRaw *pkts, int count)
                 g_menu_edit.fps_lock = forcefg_player_lock();   // FORCEFG: the player's lock, never the forced 30
                 if (g_reg_deferred) { g_menu_edit.reg_mode = g_user_reg_mode; g_menu_edit.shave_mode = g_user_shave_mode; }
                 g_menu_sel = 0;
-                snprintf(g_osd_toast, sizeof(g_osd_toast), "MENU OPEN");
+                g_menu_row = OPT_ROW_FG;
+                g_osd_toast_until = 0;
                 g_menu_seen = open_said = 0;
                 open_at = g_flips + g_vo_submit_flips;
                 __atomic_store_n(&g_menu_open, 1, __ATOMIC_RELEASE);   // last: from here on the flip thread draws it
                 g_pad_prev_nav = raw_btn;
                 g_pad_rep_t = now;
-                pad_swallow(pkts, count);
             }
         } else {
             g_combo_t = 0;
@@ -16171,22 +16195,6 @@ static void pad_menu_real(PadDataRaw *pkts, int count)
         }
         return;
     }
-
-    if (!cv_osd_pipeline_ok() || __atomic_load_n(&g_vov_state, __ATOMIC_ACQUIRE) != 1) {
-        g_menu_open = 0;
-        return;
-    }
-    if (!open_said && g_menu_seen) {
-        char cname[32]; menu_combo_name(combo, cname, sizeof(cname));
-        open_said = 1;
-        lg("menu opened (%s held %d ms)\n", cname, g_cfg.menu_hold_ms);
-    } else if (!open_said && g_flips + g_vo_submit_flips - open_at > 60u) {   // the game goes on without it: its pad back
-        g_menu_open = 0;
-        menu_none();
-        return;
-    }
-
-    pad_swallow(pkts, count);
 
     if ((raw_btn & combo) != combo) g_combo_fired = 0;
 
@@ -16205,6 +16213,16 @@ static void pad_menu_real(PadDataRaw *pkts, int count)
         g_pad_rep_t = now + 120000ull;
     }
     g_pad_prev_nav = nav_btn;
+    if (!open_said) return;   // no frame has shown it yet: nobody chooses anything there, and the game still has its pad
+
+    // menu_restart.h: the next press of cross answers its question, any other button takes it back, and circle does nothing else then
+    const uint64_t ask = __atomic_load_n(&g_mr_until, __ATOMIC_ACQUIRE);
+    const int asked = ask > now && __atomic_load_n(&g_hz_confirm_until, __ATOMIC_ACQUIRE) <= now, other = (edge & 0xFFFFu & ~PAD_CROSS) != 0;
+    if (other) {
+        g_mr_press = 0;
+        __atomic_store_n(&g_mr_until, 0, __ATOMIC_RELEASE);
+        if (asked && (edge & (PAD_CIRCLE | PAD_SQUARE))) return;   // square would throw every setting away, and is not on the line then
+    }
 
     if ((edge & PAD_CIRCLE) && __atomic_load_n(&g_hz_confirm_until, __ATOMIC_ACQUIRE) > now) {
         hz_confirm_cancel_pad(now);
@@ -16215,7 +16233,6 @@ static void pad_menu_real(PadDataRaw *pkts, int count)
         g_menu_open = 0;
         g_combo_fired = 1;
         g_combo_t = now;
-        g_pad_swallow_until = now + 300000ull;
         {
             int ohz_t = __atomic_load_n(&g_out_hz, __ATOMIC_RELAXED);
             if (g_cfg.framegen && osd_alone()) {   // MENU: switched on, and not in this start
@@ -16228,8 +16245,8 @@ static void pad_menu_real(PadDataRaw *pkts, int count)
                 snprintf(g_osd_toast, sizeof(g_osd_toast), "FG:OFF %dHZ", ohz_t > 0 ? ohz_t : 60);
             }
         }
-        g_osd_toast_until = now + 1500000ull;
-        lg("menu closed (pad wrapper calls: state %u read %u stateExt %u readExt %u)\n", g_pad_calls[0], g_pad_calls[1], g_pad_calls[2], g_pad_calls[3]);
+        g_osd_toast_until = now + 2500000ull;
+        lg("menu closed (reads of the game through the pad hook so far: state %u read %u)\n", g_pad_calls[0], g_pad_calls[1]);
         return;
     }
     // g_menu_sel walks the visible rows only (opt_menu_rows: of the MENU_NROWS rows, those that apply to the current
@@ -16241,9 +16258,11 @@ static void pad_menu_real(PadDataRaw *pkts, int count)
 #ifdef OPT_ROW_UPSCALER
     nvis = opt_menu_add_upscaler(vis, nvis, os.us);
 #endif
+    { const int at = opt_menu_index_of(vis, nvis, g_menu_row); if (at >= 0) g_menu_sel = at; }   // rows in front of it may have come or gone by themselves
     if (g_menu_sel >= nvis) g_menu_sel = nvis ? nvis - 1 : 0;
     if (edge & PAD_UP)   g_menu_sel = (g_menu_sel + nvis - 1) % nvis; // NOLINT(clang-analyzer-core.DivideZero): false positive: opt_menu_rows always lists the 6 rows that are visible in every mode, so nvis >= 6
     if (edge & PAD_DOWN) g_menu_sel = (g_menu_sel + 1) % nvis; // NOLINT(clang-analyzer-core.DivideZero): false positive: opt_menu_rows always lists the 6 rows that are visible in every mode, so nvis >= 6
+    g_menu_row = vis[g_menu_sel];
     if (edge & (PAD_LEFT | PAD_RIGHT)) {
         int dir = (edge & PAD_RIGHT) ? 1 : -1;
         int row = vis[g_menu_sel];
@@ -16258,22 +16277,22 @@ static void pad_menu_real(PadDataRaw *pkts, int count)
 #endif
         int at = opt_menu_index_of(vis, nvis, row);
         if (at >= 0) g_menu_sel = at; else if (g_menu_sel >= nvis) g_menu_sel = nvis - 1;
-        if (row == OPT_ROW_HZ) {
-            snprintf(g_osd_toast, sizeof(g_osd_toast), "[X] APPLY / [/\\] SAVE %dHZ", g_menu_edit.target_hz);
-        } else {
+        g_menu_row = vis[g_menu_sel];
+        if (row != OPT_ROW_HZ) {
             cfg_apply_live(&g_menu_edit, NULL);
             g_menu_edit.fps_lock = forcefg_player_lock();   // FORCEFG: the player's lock, never the forced 30
-            snprintf(g_osd_toast, sizeof(g_osd_toast), "LIVE ([/\\] SAVE)");
         }
     }
     if (edge & PAD_CROSS) {
         if (__atomic_load_n(&g_hz_confirm_until, __ATOMIC_ACQUIRE) > now &&
             g_menu_edit.target_hz == __atomic_load_n(&g_out_hz, __ATOMIC_ACQUIRE)) {
             hz_confirm_accept(now);
+        } else if (asked && !other) {
+            if (ask - now <= MR_ASK_US - MR_READ_US) __atomic_store_n(&g_mr_press, 2, __ATOMIC_RELEASE);
         } else {
             cfg_apply_live(&g_menu_edit, vis[g_menu_sel] == OPT_ROW_HZ ? "menu-rate" : "menu-apply");
             g_menu_edit.fps_lock = forcefg_player_lock();   // FORCEFG: the player's lock, never the forced 30
-            snprintf(g_osd_toast, sizeof(g_osd_toast), "APPLIED");
+            if (!other) __atomic_store_n(&g_mr_press, 1, __ATOMIC_RELEASE);
         }
     }
     if (edge & PAD_SQUARE) {
@@ -16297,7 +16316,9 @@ static void pad_menu_real(PadDataRaw *pkts, int count)
 #endif
         const int at = opt_menu_index_of(vis, nvis, row);
         if (at >= 0) g_menu_sel = at; else if (g_menu_sel >= nvis) g_menu_sel = nvis - 1;
+        g_menu_row = vis[g_menu_sel];
         snprintf(g_osd_toast, sizeof(g_osd_toast), "DEFAULTS LOADED");
+        g_osd_toast_until = now + 2500000ull;
     }
     if (edge & PAD_TRIANGLE) {
         if (__atomic_load_n(&g_hz_confirm_until, __ATOMIC_ACQUIRE) > now &&
@@ -16307,204 +16328,14 @@ static void pad_menu_real(PadDataRaw *pkts, int count)
         g_menu_edit.fps_lock = forcefg_player_lock();   // FORCEFG: the player's lock, never the forced 30
         __atomic_store_n(&g_cfg_save_req, 1, __ATOMIC_RELEASE);
         snprintf(g_osd_toast, sizeof(g_osd_toast), "SAVING INI...");
+        g_osd_toast_until = now + 2500000ull;
     }
 }
 
 #include "menu_restart.h"
 
-// A pad read of the game. Dev builds: the real pad is recorded before the plugin's menu looks at it, and a replayed
-// route replaces it after: the menu always works from the real pad, never from a route.
-static void pad_menu_step(int32_t handle, PadDataRaw *pkts, int count)
-{
-    if (!pkts || count < 1) return;
-    REM_REC(handle, pkts, count);
-    pad_menu_real(pkts, count);
-    REM_PLAY(handle, pkts, count);
-    REM_AUTO(pkts, count);
-}
-
-int32_t scePadReadState_hook(int32_t handle, void *data)
-{
-    int slot = tid_guard_enter(g_in_pad_tid, scePthreadGetthreadid());
-    if (slot == -1) return HOOK_CONTINUE(scePadReadState, int32_t (*)(int32_t, void *), handle, data);
-    int32_t r = HOOK_CONTINUE(scePadReadState, int32_t (*)(int32_t, void *), handle, data);
-    if (r == 0 && data) pad_menu_step(handle, (PadDataRaw *)data, 1);
-    tid_guard_leave(g_in_pad_tid, slot);
-    return r;
-}
-
-int32_t scePadRead_hook(int32_t handle, void *data, int32_t num)
-{
-    int slot = tid_guard_enter(g_in_pad_tid, scePthreadGetthreadid());
-    if (slot == -1) return HOOK_CONTINUE(scePadRead, int32_t (*)(int32_t, void *, int32_t), handle, data, num);
-    int32_t r = HOOK_CONTINUE(scePadRead, int32_t (*)(int32_t, void *, int32_t), handle, data, num);
-    if (r > 0 && data) pad_menu_step(handle, (PadDataRaw *)data, r > 64 ? 64 : r);
-    tid_guard_leave(g_in_pad_tid, slot);
-    return r;
-}
-
+#include "pad_keep.h"
 #if VCFG_DEV_REMOTE
-// ---- pad hook for automated runs: DEV BUILDS ONLY, and only when LOG_DIR/pad_hook exists when the game starts ----
-// Without it a route never reaches a game (the plugin only polls the pad for its menu). The old inline pad hook
-// (FG8_PAD, before this repository) crashed at ~frame 27-30; it went through the SDK's Detour, which copies the first
-// instructions of the function into its stub with a plain memcpy, so a RIP-relative operand or a relative jump among
-// them points elsewhere when run from the stub. Here a function is hooked only when every instruction the stub will
-// run from its new address means the same thing there; otherwise it is refused and its first bytes are logged.
-// Delete LOG_DIR/pad_hook to get out of a crash loop: the next start of the game installs nothing.
-/* padhook core */
-// The whole instructions covering the first `need` bytes of a function: 0 when each of them does the same thing at
-// any address (decoded, no RIP-relative operand, no relative or indirect jump or call, no return, trap or syscall),
-// with *len = the bytes covered; else the reason (1 not decoded, 2 relative jump/call, 3 RIP-relative operand,
-// 4 return/trap/syscall, 5 indirect jump/call) and *at = the offset of that instruction.
-static int padhook_prologue_bad(const uint8_t *p, size_t need, size_t *len, size_t *at)
-{
-    size_t off = 0;
-    *len = 0;
-    while (off < need) {
-        hde64s hs;
-        memset(&hs, 0, sizeof(hs));
-        unsigned n = hde64_disasm(p + off, &hs);
-        uint8_t op = hs.opcode, op2 = hs.opcode2;
-        *at = off;
-        if (!n || (hs.flags & F_ERROR)) return 1;
-        if ((hs.flags & F_RELATIVE) || op == 0xE8 || op == 0xE9 || op == 0xEB || (op >= 0x70 && op <= 0x7F) ||
-            (op >= 0xE0 && op <= 0xE3) || (op == 0x0F && op2 >= 0x80 && op2 <= 0x8F)) return 2;
-        if ((hs.flags & F_MODRM) && hs.modrm_mod == 0 && hs.modrm_rm == 5) return 3;
-        if (op == 0xC3 || op == 0xC2 || op == 0xCB || op == 0xCA || (op >= 0xCC && op <= 0xCF) || op == 0xF4 ||
-            (op == 0x0F && (op2 == 0x05 || op2 == 0x07 || op2 == 0x0B || op2 == 0x34 || op2 == 0x35))) return 4;
-        if (op == 0xFF && hs.modrm_reg >= 2 && hs.modrm_reg <= 5) return 5;
-        off += n;
-    }
-    *len = off;
-    return 0;
-}
-// On the owner's firmware (seen on the console 2026-11-18, first bytes logged by the refusal) the two read functions
-// are 16-byte thunks: 'xor edx,edx ; jmp impl' (ReadState: 31 d2 e9 rel32) and 'xor ecx,ecx ; jmp impl' (Read:
-// 31 c9 e9 rel32), then nine nops; the Ext twins load 1 instead of 0 and jump to the same implementation. That is
-// why an unrelocated copy of these bytes crashed. Such a thunk needs no trampoline at all: the hook calls the
-// implementation itself with the flag the thunk would have set. 1 when p is exactly that thunk, with *disp = the
-// distance from p to the implementation.
-static int padhook_thunk(const uint8_t *p, uint8_t xor_modrm, int64_t *disp)
-{
-    if (p[0] != 0x31u || p[1] != xor_modrm || p[2] != 0xE9u) return 0;
-    for (int i = 7; i < 16; i++) if (p[i] != 0x90u) return 0;
-    int32_t rel = (int32_t)((uint32_t)p[3] | ((uint32_t)p[4] << 8) | ((uint32_t)p[5] << 16) | ((uint32_t)p[6] << 24));
-    *disp = 7 + (int64_t)rel;
-    return *disp != 0;
-}
-// The plugin's own poll gives way while the game's reads come through the hook (one source for the menu and the
-// route), unless a recording that took the poll as its source is running.
-static int padhook_poll_yields(int on, uint64_t now, uint64_t last_hook, int rec_from_poll)
-{
-    if (!on || rec_from_poll || !last_hook) return 0;
-    return now < last_hook || now - last_hook < 1000000u;
-}
-/* end padhook core */
-static volatile int g_padhook_on;               // at least one pad read function is hooked
-static int g_padhook_s, g_padhook_r;            // which ones: they are unhooked when the plugin is unloaded
-typedef int32_t (*PadImplState)(int32_t, void *, int32_t);            // the thunk's target: (handle, data, ext flag)
-typedef int32_t (*PadImplRead)(int32_t, void *, int32_t, int32_t);    // (handle, data, count, ext flag)
-static uintptr_t g_padimpl_s, g_padimpl_r;      // set when the function was a thunk: called directly, no trampoline
-static uint8_t g_padsave_s[16], g_padsave_r[16];   // the thunk's bytes, put back at unload
-static volatile int g_padhook_poll_tid = -1;    // the plugin's poll thread: its own reads pass through untouched
-static volatile uint64_t g_padhook_last;        // process time of the last game read that went through a hook
-
-// One game read is processed once: the thread marks itself before the library runs, so a read made inside it (the
-// library calling its other entry) and the plugin's own poll go straight through.
-static int padhook_enter(void)
-{
-    int tid = scePthreadGetthreadid();
-    if (tid == __atomic_load_n(&g_padhook_poll_tid, __ATOMIC_ACQUIRE)) return -1;
-    return tid_guard_enter(g_in_pad_tid, tid);
-}
-static int32_t padhook_read_state(int32_t handle, void *data)
-{
-    int slot = padhook_enter();
-    int32_t r = g_padimpl_s ? ((PadImplState)g_padimpl_s)(handle, data, 0)
-                            : HOOK_CONTINUE(scePadReadState, int32_t (*)(int32_t, void *), handle, data);
-    if (slot >= 0) {
-        if (r == 0 && data) {
-            g_pad_calls[0]++;
-            __atomic_store_n(&g_padhook_last, sceKernelGetProcessTime(), __ATOMIC_RELEASE);
-            pad_menu_step(handle, (PadDataRaw *)data, 1);
-        }
-        tid_guard_leave(g_in_pad_tid, slot);
-    }
-    return r;
-}
-static int32_t padhook_read(int32_t handle, void *data, int32_t num)
-{
-    int slot = padhook_enter();
-    int32_t r = g_padimpl_r ? ((PadImplRead)g_padimpl_r)(handle, data, num, 0)
-                            : HOOK_CONTINUE(scePadRead, int32_t (*)(int32_t, void *, int32_t), handle, data, num);
-    if (slot >= 0) {
-        if (r > 0 && data) {
-            g_pad_calls[1]++;
-            __atomic_store_n(&g_padhook_last, sceKernelGetProcessTime(), __ATOMIC_RELEASE);
-            pad_menu_step(handle, (PadDataRaw *)data, r > 64 ? 64 : r);
-        }
-        tid_guard_leave(g_in_pad_tid, slot);
-    }
-    return r;
-}
-static void padhook_hex(uintptr_t fn, char *s, size_t n)   // the first 16 bytes of a function, for the log
-{
-    if (!fn) { snprintf(s, n, "(none)"); return; }
-    const uint8_t *b = (const uint8_t *)fn;
-    size_t o = 0;
-    for (int i = 0; i < 16 && o + 3 <= n; i++) o += (size_t)snprintf(s + o, n - o, "%02x", b[i]);
-}
-// 1 hooked, 0 refused (why says the reason, or the size of the copied prologue)
-static int padhook_try(Detour *d, uintptr_t fn, void *hk, const char *name, char *why, size_t whyn,
-                       uint8_t xor_modrm, uintptr_t *impl, uint8_t *save)
-{
-    int64_t disp = 0;
-    if (fn && padhook_thunk((const uint8_t *)fn, xor_modrm, &disp)) {
-        // the whole 16-byte thunk becomes a jump to the hook; the hook calls the implementation itself
-        if (sceKernelMprotect((void *)fn, 16, VM_PROT_ALL) != 0) { snprintf(why, whyn, "the thunk cannot be made writable"); return 0; }
-        memcpy(save, (const void *)fn, 16);
-        *impl = (uintptr_t)((int64_t)fn + disp);
-        vcfg_write_pi14_jump((void *)fn, (uint64_t)(uintptr_t)hk, 16);
-        snprintf(why, whyn, "thunk, implementation at %+lld, no trampoline", (long long)disp);
-        return 1;
-    }
-    static const char *reason[6] = { "", "an instruction not decoded", "a relative jump or call", "a RIP-relative operand",
-                                     "a return, trap or syscall", "an indirect jump or call" };
-    size_t len = 0, at = 0;
-    if (!fn) { snprintf(why, whyn, "not resolved"); return 0; }
-    int bad = padhook_prologue_bad((const uint8_t *)fn, 14, &len, &at);
-    if (bad) { snprintf(why, whyn, "%s at +%u", reason[bad], (unsigned)at); return 0; }
-    if (!vcfg_hook_install(d, (uint64_t)fn, hk, name)) { snprintf(why, whyn, "install failed"); return 0; }
-    snprintf(why, whyn, "%u bytes copied, %s", (unsigned)len, *(const uint8_t *)fn == 0x48u ? "pi14" : "x32");
-    return 1;
-}
-// plugin_load, right after the other hooks: the game has not started reading the pad yet, so no thread runs the
-// first bytes of these functions while they are rewritten
-static void padhook_install(void)
-{
-    Ps4Stat st;
-    if (ps4_stat(LOG_DIR "/pad_hook", &st) != 0) return;   // off: this dev build behaves as without this code
-    uintptr_t fs = (uintptr_t)scePadReadState, fr = (uintptr_t)scePadRead;
-    char hs[36], hr[36], hse[36], hre[36], ws[64], wr[64];
-    padhook_hex(fs, hs, sizeof(hs)); padhook_hex(fr, hr, sizeof(hr));
-    padhook_hex((uintptr_t)scePadReadStateExt, hse, sizeof(hse)); padhook_hex((uintptr_t)scePadReadExt, hre, sizeof(hre));
-    int ok_s = padhook_try(&Detour_scePadReadState, fs, (void *)&padhook_read_state, "scePadReadState", ws, sizeof(ws),
-                           0xD2u, &g_padimpl_s, g_padsave_s);
-    int ok_r = padhook_try(&Detour_scePadRead, fr, (void *)&padhook_read, "scePadRead", wr, sizeof(wr),
-                           0xC9u, &g_padimpl_r, g_padsave_r);
-    g_padhook_s = ok_s; g_padhook_r = ok_r;
-    if (ok_s || ok_r) {
-        __atomic_store_n(&g_padhook_on, 1, __ATOMIC_RELEASE);
-        lg("PADHOOK: hooked%s%s%s%s%s%s: the game's pad reads pass through the plugin (delete " LOG_DIR "/pad_hook to turn off); "
-           "first bytes were ReadState %s Read %s\n",
-           ok_s ? " scePadReadState (" : "", ok_s ? ws : "", ok_s ? ")" : "", ok_r ? " scePadRead (" : "", ok_r ? wr : "", ok_r ? ")" : "",
-           hs, hr);
-    }
-    if (!ok_s || !ok_r)
-        lg("PADHOOK: REFUSED%s%s%s%s%s%s; first bytes: ReadState %s Read %s ReadStateExt %s ReadExt %s\n",
-           ok_s ? "" : " scePadReadState (", ok_s ? "" : ws, ok_s ? "" : ")", ok_r ? "" : " scePadRead (", ok_r ? "" : wr,
-           ok_r ? "" : ")", hs, hr, hse, hre);
-}
 #include "avtrace_voev.h"   // VOEV dev telemetry: needs padhook_prologue_bad / padhook_hex above
 #include "waitmap.h"        // WAITMAP dev census: what the game waits for between two flips (flag LOG_DIR/waitmap)
 #include "poke.h"           // POKE dev only: a few bytes of the game's image (flag LOG_DIR/poke)
@@ -16512,117 +16343,18 @@ static void padhook_install(void)
 #include "ups_report.h"     // UPSREP dev experiment: a smaller display reported to the game (same helpers)
 #endif
 
-typedef int32_t (*pad_state_fn)(int32_t, void *);
-typedef int32_t (*pad_read_fn)(int32_t, void *, int32_t);
-static pad_state_fn g_orig_pad_state = 0;
-static pad_read_fn g_orig_pad_read = 0;
-static volatile int g_pad_got_patched = 0;
-static pad_state_fn g_orig_pad_state_ext = 0;
-static pad_read_fn g_orig_pad_read_ext = 0;
-static int32_t got_pad_state_wrap(int32_t handle, void *data)
-{
-    g_pad_calls[0]++;
-    int32_t r = g_orig_pad_state(handle, data);
-    if (r == 0 && data) pad_menu_step(handle, (PadDataRaw *)data, 1);
-    return r;
-}
-static int32_t got_pad_read_wrap(int32_t handle, void *data, int32_t num)
-{
-    g_pad_calls[1]++;
-    int32_t r = g_orig_pad_read(handle, data, num);
-    if (r > 0 && data) pad_menu_step(handle, (PadDataRaw *)data, r > 64 ? 64 : r);
-    return r;
-}
-static int32_t got_pad_state_ext_wrap(int32_t handle, void *data)
-{
-    g_pad_calls[2]++;
-    int32_t r = g_orig_pad_state_ext(handle, data);
-    if (r == 0 && data) pad_menu_step(handle, (PadDataRaw *)data, 1);
-    return r;
-}
-static int32_t got_pad_read_ext_wrap(int32_t handle, void *data, int32_t num)
-{
-    g_pad_calls[3]++;
-    int32_t r = g_orig_pad_read_ext(handle, data, num);
-    if (r > 0 && data) pad_menu_step(handle, (PadDataRaw *)data, r > 64 ? 64 : r);
-    return r;
-}
-static int pad_got_patch(void)
-{
-    uintptr_t a1 = (uintptr_t)scePadReadState, a2 = (uintptr_t)scePadRead;
-    if (!a1 || !a2) return 0;
-    g_orig_pad_state = (pad_state_fn)a1;
-    g_orig_pad_read = (pad_read_fn)a2;
-    uintptr_t a3 = (uintptr_t)scePadReadStateExt, a4 = (uintptr_t)scePadReadExt;
-    g_orig_pad_state_ext = (pad_state_fn)a3;
-    g_orig_pad_read_ext = (pad_read_fn)a4;
-    uintptr_t self_addr = (uintptr_t)&g_orig_pad_state;
-    uint32_t mods[256];
-    size_t nmods = 0;
-    if (sceKernelGetModuleList(mods, 256, &nmods) != 0 || nmods > 256) { lg("pad got: module list failed\n"); return 0; }
-    int patched = 0;
-    for (size_t mi = 0; mi < nmods; mi++) {
-        OrbisKernelModuleInfo info;
-        memset(&info, 0, sizeof(info));
-        info.size = sizeof(info);
-        if (sceKernelGetModuleInfo(mods[mi], &info) != 0) continue;
-        if (strstr(info.name, "bb_probe") || strstr(info.name, "libScePad") || strstr(info.name, "GoldHEN")) continue;
-        int own = 0;
-        for (uint32_t si = 0; si < info.segmentCount && si < 4; si++) {
-            uintptr_t sb = (uintptr_t)info.segmentInfo[si].address;
-            if (self_addr >= sb && self_addr - sb < info.segmentInfo[si].size) own = 1;
-        }
-        if (own) continue; // our own GOT/data: patching it makes the wrappers call themselves
-        for (uint32_t si = 0; si < info.segmentCount && si < 4; si++) {
-            // 1.4: Scan any RW segment (including RWX segments used by engine JIT/GOT tables), up to 64 MB
-            if ((info.segmentInfo[si].prot & 3) != 3) continue;
-            uintptr_t base = (uintptr_t)info.segmentInfo[si].address;
-            size_t len = info.segmentInfo[si].size;
-            if (len > 0x4000000u) len = 0x4000000u;
-            len &= ~(size_t)7;
-            for (size_t off = 0; off < len; off += 0x10000u) {
-                size_t chunk = len - off < 0x10000u ? len - off : 0x10000u;
-                if (!dcb_mem_ok(base + off, chunk)) continue;
-                volatile uintptr_t *w = (volatile uintptr_t *)(base + off);
-                for (size_t k = 0; k < chunk / 8; k++) {
-                    uintptr_t v = w[k];
-                    if (v == a1) { w[k] = (uintptr_t)got_pad_state_wrap; patched++; lg("pad got: %s +0x%llx scePadReadState\n", info.name, (unsigned long long)(off + k * 8)); }
-                    else if (a3 && v == a3) { w[k] = (uintptr_t)got_pad_state_ext_wrap; patched++; lg("pad got: %s scePadReadStateExt\n", info.name); }
-                    else if (a4 && v == a4) { w[k] = (uintptr_t)got_pad_read_ext_wrap; patched++; lg("pad got: %s scePadReadExt\n", info.name); }
-                    else if (v == a2) { w[k] = (uintptr_t)got_pad_read_wrap; patched++; lg("pad got: %s +0x%llx scePadRead\n", info.name, (unsigned long long)(off + k * 8)); }
-                }
-            }
-        }
-    }
-    return patched;
-}
-
 static void *pad_poll_thread(void *arg)
 {
     (void)arg;
-    int32_t uid = -1, handle = -1, errs = 0, got_tries = 0;
-    uint64_t next_got_try = 0;
+    int32_t uid = -1, handle = -1, errs = 0;
     uint32_t cpu_n = 0;
-#if VCFG_DEV_REMOTE
-    __atomic_store_n(&g_padhook_poll_tid, scePthreadGetthreadid(), __ATOMIC_RELEASE);   // its reads are not the game's
-#endif
+    __atomic_store_n(&g_pad_menu_tid, scePthreadGetthreadid(), __ATOMIC_RELEASE);   // its reads are not the game's
     for (;;) {
         sceKernelUsleep(16000);
         g_cc_pad_wakes++;
         if (g_log && (++cpu_n & 63u) == 0) __atomic_store_n(&g_cc_pad_cpu_us, cc_cpu_us(CC_CLK_THREAD), __ATOMIC_RELEASE);
         if (g_flips < INJECT_AFTER_FLIPS + 60 && g_vo_submit_flips < INJECT_AFTER_FLIPS + 60) continue;
-        uint64_t now = sceKernelGetProcessTime();
-        // 1.4: Retry GOT patching up to 12 times (every 5 s) in case the game resolves lazy PLT slots after splash screens
-        // VCFG: GOT pad patching is off for every title: it crashed CUSA00207 and is the main suspect for a reported
-        // CUSA00411 crash at load, and it patched nothing on CUSA08519 (the menu works by polling there).
-        int got_ok = 0;
-        if (!g_pad_got_patched && got_ok && got_tries < 12 && now >= next_got_try) {
-            got_tries++;
-            next_got_try = now + 5000000ull;
-            int np = pad_got_patch();
-            if (got_tries == 1 || np > 0) lg("pad got (try %d): %d slot(s) patched\n", got_tries, np);
-            if (np > 0) { g_pad_got_patched = 1; return NULL; }
-        }
+        padhook_holds();
         if (handle < 0) {
             if (uid < 0 && sceUserServiceGetInitialUser(&uid) != 0) { uid = -1; sceKernelUsleep(1000000); continue; }
             handle = scePadGetHandle(uid, 0, 0);
@@ -16630,17 +16362,20 @@ static void *pad_poll_thread(void *arg)
             lg("pad poll: handle %d\n", (int)handle);   // never the user number (private)
             errs = 0;
         }
-#if VCFG_DEV_REMOTE
-        // pad hook on and the game reading through it: the hook already gives the menu and the route every read
-        if (padhook_poll_yields(__atomic_load_n(&g_padhook_on, __ATOMIC_ACQUIRE), now, __atomic_load_n(&g_padhook_last, __ATOMIC_ACQUIRE),
-                                __atomic_load_n(&g_rem_mode, __ATOMIC_SEQ_CST) == 1u &&
-                                __atomic_load_n(&g_rem_handle, __ATOMIC_ACQUIRE) == REM_POLL)) continue;
-#endif
         PadDataRaw st;
         memset(&st, 0, sizeof(st));
         int32_t r = scePadReadState(handle, (void *)&st);
-        if (r == 0) { errs = 0; REM_REC(REM_POLL, &st, 1); pad_menu_real(&st, 1); }
-        else if (++errs > 60) { lg("pad poll: read error 0x%08x, re-acquiring handle\n", (unsigned)r); handle = -1; sceKernelUsleep(1000000); }
+        if (r == 0) {
+            errs = 0;
+            REM_REC(REM_POLL, &st, 1);
+            __atomic_store_n(&g_pad_menu_t, sceKernelGetProcessTime(), __ATOMIC_RELEASE);
+            pad_menu_real(&st);
+        } else if (++errs > 60) {
+            lg("pad poll: read error 0x%08x, re-acquiring handle\n", (unsigned)r);
+            g_menu_open = 0;   // nobody can work it
+            handle = -1;
+            sceKernelUsleep(1000000);
+        }
     }
     return NULL;
 }
@@ -17531,8 +17266,8 @@ s32 attr_public __attribute__((force_align_arg_pointer)) plugin_load(s32 argc, c
     uc_boot();   // LOG_DIR/uncap only (uncap.h)
     neo_boot();  // LOG_DIR/neomap or LOG_DIR/uncap "neo <k>" only (neomap.h)
     ua_boot();   // uncap_auto = 1 only (uncap_auto.h): after the three above, it leaves the start to them
+    padhook_install();   // pad_keep.h: next to the other hooks, before the game reads the pad
 #if VCFG_DEV_REMOTE
-    padhook_install();   // dev build with LOG_DIR/pad_hook only: next to the other hooks, before the game reads the pad
     voev_install();      // dev build with LOG_DIR/voev or LOG_DIR/voev_<CUSA> only: the game's video-out events (avtrace_voev.h)
     pk_boot();           // dev build with LOG_DIR/poke only: a few bytes of the game's image (poke.h)
     wm_install();        // dev build with LOG_DIR/waitmap only: the waits of the game's threads (waitmap.h)
@@ -17575,10 +17310,8 @@ s32 attr_public __attribute__((force_align_arg_pointer)) plugin_unload(s32 argc,
     UNHOOK(sceVideoOutRegisterBuffers);
     UNHOOK(sceVideoOutSetFlipRate);
     UNHOOK(sceVideoOutSubmitFlip);
+    padhook_remove();
 #if VCFG_DEV_REMOTE
-    // the pad library must not keep a jump into a plugin that is going away
-    if (g_padhook_s) { if (g_padimpl_s) memcpy((void *)(uintptr_t)scePadReadState, g_padsave_s, 16); else UNHOOK(scePadReadState); g_padhook_s = 0; }
-    if (g_padhook_r) { if (g_padimpl_r) memcpy((void *)(uintptr_t)scePadRead, g_padsave_r, 16); else UNHOOK(scePadRead); g_padhook_r = 0; }
     voev_remove();
     __atomic_store_n(&g_wm_on, 0, __ATOMIC_RELEASE);   // waitmap.h: its hooks stay and pass through
     upsrep_remove();

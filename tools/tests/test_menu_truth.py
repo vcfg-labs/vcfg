@@ -41,6 +41,12 @@ CASES = [
     ("s.fg_ver = 2; s.c236_st = 1; s.eff_mult = 4; s.out_hz = 120;", "FG_VER", "LIMITED", "x3/x4 -> l3"),
     ("s.fg_ver = 2; s.c236_st = 0;", "FG_VER", "LIMITED", "layout -> l3"),   # the ring, pc-lite, canvas_720
     ("s.fg_ver = 1; s.neo = 1;", "FG_VER", "ACTIVE", "l3 neural"),
+    # frame generation comes with the next start: a switch that is off will not be at work there either
+    ("s.fg_next = 1; s.force_fg = 0;", "FORCE", "OFF", ""),
+    ("s.fg_next = 1; s.force_fg = 1;", "FORCE", "READY", "after the restart"),
+    ("s.fg_next = 1; s.game_vectors = 0;", "GV", "OFF", ""),
+    ("s.fg_next = 1; s.hud_protect = 0;", "HUD", "OFF", ""),
+    ("s.fg_next = 1; s.fg_mult = 2;", "MULT", "READY", "after the restart"),
     # Render scale: nothing says that it works, or that it never will, while the start is still looking or the game undoes it
     ("s.render_mode = 3; s.rm_boot = 3; s.rm = OPT_RM_ON;", "RENDER", "ACTIVE", "it works: the game draws 1280x720"),
     ("s.render_mode = 3; s.rm_boot = 3; s.rm = OPT_RM_BACK;", "RENDER", "INERT", "the game changes it back, try another"),

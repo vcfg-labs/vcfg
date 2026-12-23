@@ -31,6 +31,7 @@ typedef struct {
     int nrows, sel;
     VovRow rows[16];
     char status[40];      // small line under the big number (inert reason, toast); may be empty
+    char note[40];        // one more line under the footer; may be empty
     char hints[48];       // footer, e.g. "↕ ← →   × APPLY   ○ CLOSE"
 } VovMenu;
 

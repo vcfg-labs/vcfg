@@ -288,7 +288,8 @@ class TestAvailability(unittest.TestCase):
 class TestMainMenu(unittest.TestCase):
     def test_rows_follow_opt_row_visible(self):
         osd = MAIN[MAIN.index("static void osd_build_slot("):]
-        osd = osd[:osd.index("vov_cpy(m.hints")]
+        osd = osd[:osd.index("\n}\n")]
+        osd = osd[:osd.rindex("vov_cpy(m.hints")]   # a message without the menu has a bottom line too
         rows = re.findall(r'^\s*(?:if \(VIS\((OPT_ROW_\w+)\)\) )?vov_row\(&m, "([^"]+)"', osd, re.M)
         ids = re.search(r"enum \{ (OPT_ROW_FG.*?) \};", OPT_H, re.S).group(1).replace("\n", " ").split(",")
         ids = [i.strip() for i in ids if i.strip() and i.strip() != "OPT_ROW_N"]
@@ -302,7 +303,7 @@ class TestMainMenu(unittest.TestCase):
         vh = (ROOT / "overlay" / "vov.h").read_text(encoding="utf-8")
         self.assertIn("enum { VOV_TAG_NONE, VOV_TAG_ACTIVE, VOV_TAG_READY, VOV_TAG_INERT, VOV_TAG_LIMITED };", vh)
         self.assertIn("enum { OPT_OFF, OPT_ACTIVE, OPT_READY, OPT_INERT, OPT_LIMITED };", OPT_H)
-        pad = MAIN[MAIN.index("static void pad_menu_real("):MAIN.index("int32_t scePadReadState_hook(")]
+        pad = MAIN[MAIN.index("static void pad_menu_real("):MAIN.index('#include "menu_restart.h"')]
         self.assertIn("int row = vis[g_menu_sel];", pad)
         self.assertIn("menu_adjust_row(&g_menu_edit, row, dir);", pad)
         self.assertNotIn("% MENU_NROWS", pad)

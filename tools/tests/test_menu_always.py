@@ -246,7 +246,8 @@ static uint32_t pad(uint32_t buttons)
     memset(&p, 0, sizeof(p));
     p.buttons = buttons; p.lx = p.ly = p.rx = p.ry = 0x80;
     p.timestamp = g_now_us;
-    if (g_threads[T_PAD] || VCFG_DEV_REMOTE) pad_menu_real(&p, 1);   /* a dev build has the pad hook */
+    if (g_threads[T_PAD]) { g_pad_menu_t = g_now_us; pad_menu_real(&p); }   /* the menu's thread; until 2026-12-24 a dev build had the menu on the game's reads */
+    pad_keep(1, &p, 1, g_now_us);                                          /* the game's read */
     return p.buttons;
 }
 static void frames(int n, uint32_t buttons) { while (n--) { flip((uint32_t)n & 1u); pad(buttons); } }
@@ -417,9 +418,9 @@ static int run(const Start *s)
         CK(g_menu_va && g_back == bitmaps);                 /* it is shown */
         frames(4, 0); frames(2, PAD_CIRCLE);
         *g_osd_done = g_osd_done_seq;
-        for (int i = 0; i < 60; i++) { flip(i & 1); if (g_out_n) *g_osd_done = g_osd_done_seq; }
-        CK(g_menu_va);                                      /* the toast is 1.5 s old at most: 5 s are not over */
-        frames(160, 0);
+        for (int i = 0; i < 90; i++) { flip(i & 1); if (g_out_n) *g_osd_done = g_osd_done_seq; }
+        CK(g_menu_va);                                      /* the toast was there 2.5 s (1.5 until 2026-12-24: too short to read): 5 s are not over */
+        frames(200, 0);
         CK(!g_menu_va && g_back == 2u * bitmaps);
         frames(130, PAD_L3 | PAD_R3);
         CK(g_menu_open);

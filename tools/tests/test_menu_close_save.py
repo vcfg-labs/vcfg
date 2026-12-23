@@ -36,7 +36,7 @@ FNS = (
     "static int hz_is_confirmed(", "static void hz_confirm_save(", "static int hz_try_left(", "static void hz_try_over(", "static void hz_flush_confirm_save_io(",
     "static void hz_confirm_accept(", "static void hz_confirm_cancel_pad(", "static void hz_confirm_timeout_io(",
     "static void hz_io_tick(uint64_t now)", "static void cfg_save_game_ini(void)", "static int cfg_file_framegen(void)",
-    "static int menu_save_io(uint64_t now)", "static void pad_swallow(", "static void menu_adjust_row(", "static void pad_menu_real(")
+    "static int menu_save_io(uint64_t now)", "static void menu_adjust_row(", "static void pad_menu_real(")
 
 STUBS = r"""
 #include <stdlib.h>
@@ -56,8 +56,10 @@ typedef struct { uint32_t buttons; uint8_t lx, ly, rx, ry, l2, r2; uint64_t time
 #define INJECT_AFTER_FLIPS 120
 #define STAGE(...) ((void)0)
 static uint64_t g_now = 5000000;
-static uint64_t g_combo_t, g_pad_last_ts, g_pad_rep_t, g_pad_swallow_until;
-static uint32_t g_pad_news; static int g_no_ts;   /* a pad without time stamps */
+static uint64_t g_combo_t, g_pad_last_ts, g_pad_rep_t;
+static volatile uint64_t g_pad_answer_until, g_pad_menu_t;
+static volatile uint32_t g_menu_drawn, g_menu_shows;
+static int g_no_ts;   /* a pad without time stamps */
 #define HZ_ASKED 4
 #define HZ_NOT_HERE 2
 #define HZ_TRY_US 10000000ull
@@ -65,7 +67,7 @@ static int g_hz_has_saved; static uint64_t g_hz_try_t; static uint32_t g_hz_try_
 static uint32_t g_pad_prev_nav, g_pad_last_raw, g_flips = 1000, g_vo_submit_flips, cv_last_used_c236;
 static int g_combo_fired, g_handle = 1, g_is_game_proc = 1, g_bench_enabled, g_safe, g_safe_done, g_hz_vo_mod;
 static volatile int g_cfg_save_req, g_slotplan, g_hz_priv_broken, g_hz_confirm_sec_shown, g_hz_mon_pend, g_hz_mon_cnt;
-static volatile uint32_t g_pad_calls[4];
+static volatile uint32_t g_pad_calls[2];
 static int g_overlay_ok = 1, g_refuse, g_modes, g_reverts, g_no_edid;   /* the display refuses 100 / 120 Hz; mode switches; it does not tell what it is */
 static uint64_t sceKernelGetProcessTime(void) { return g_now; }
 static void menu_combo_name(uint32_t c, char *o, size_t n) { (void)c; snprintf(o, n, "L3+R3"); }
@@ -80,6 +82,8 @@ static volatile int g_menu_seen;
 static void menu_none(void) {}
 static int fg_next_start(void) { return 0; }
 static volatile int g_vov_state = 1, g_vov_req;
+static int g_live;   /* the running game takes a size of "Render scale" at once */
+static int rm_waits(int want);
 static int g_us;   /* "Upscaler": hidden, as long as no picture is enlarged */
 static void opt_state_now(const fg_config_t *c, OptState *s) { memset(s, 0, sizeof(*s)); (void)c; s->rm = OPT_RM_OPEN; s->uc = OPT_UC_OPEN; s->us = g_us; }
 /* the disk */
@@ -120,6 +124,7 @@ static int hz_apply_mode(unsigned code, int ask)
 PROGRAM = r"""
 #define CHECK(c) do { if (!(c)) { printf("FAIL %s line %d: %s\n", g_part, __LINE__, #c); return 1; } } while (0)
 static const char *g_part = "";
+static int rm_waits(int want) { return g_live && want != g_cfg.render_mode; }
 static void io(int ms)
 {
     for (; ms > 0; ms -= 10) {   /* the order of main.c io_thread, checked below */
@@ -133,21 +138,12 @@ static uint32_t pad(uint32_t b)
 {
     PadDataRaw p; memset(&p, 0, sizeof(p));
     p.buttons = b; p.lx = p.ly = p.rx = p.ry = 0x80; p.timestamp = ++g_now; if (g_no_ts) p.timestamp = 0;
-    pad_menu_real(&p, 1);
+    g_pad_menu_t = g_now; pad_menu_real(&p);
     return p.buttons;
 }
 static void press(uint32_t b) { pad(b); io(60); pad(b); io(40); pad(0); io(100); }
-static void open_menu(void) { pad(COMBO); for (int i = 0; i < 32; i++) { io(100); pad(COMBO); } pad(0); io(300); }
-static void go(int row)
-{
-    for (int i = 0; i < 20; i++) {
-        int vis[OPT_ROW_N + 4], n = opt_menu_rows_cv(g_menu_edit.framegen, g_menu_edit.preset, g_menu_edit.fps_lock, 1, vis);
-        n = opt_menu_add_uncap(vis, opt_menu_add_render(vis, n, OPT_RM_OPEN), OPT_UC_OPEN);
-        n = opt_menu_add_upscaler(vis, n, g_us);
-        if (vis[g_menu_sel] == row) return;
-        press(PAD_DOWN);
-    }
-}
+static void open_menu(void) { pad(COMBO); for (int i = 0; i < 32; i++) { io(100); pad(COMBO); } g_menu_seen = 1; g_menu_drawn = g_flips; pad(0); io(300); }   /* and a frame shows it */
+static void go(int row) { for (int i = 0; i < 20 && g_menu_row != row; i++) press(PAD_DOWN); }
 static void put_file(const char *name, const char *text)
 {
     char p[128]; snprintf(p, sizeof(p), LOG_DIR "/%s", name);
@@ -170,7 +166,7 @@ static int key(const char *k)      /* the value in the title's file, -1: no such
 #define PROFILE "[bb_probe]\nframegen=1\nmode=8\nfps_lock=0\noverlay=2\nmenu_opacity=80\ntarget_hz=60\nfg_mult=2\n"
 static void start(const char *profile)      /* a start of the game */
 {
-    if (g_menu_open) pad(PAD_CIRCLE);
+    for (int i = 0; g_menu_open && i < 3; i++) { pad(PAD_CIRCLE); pad(0); }   /* the first one may only take back a question */
     pad(0); g_fail = 0; io(100); g_now += 20000000ull; io(100);
     snprintf(g_title_id, sizeof(g_title_id), "TITLE00001");
     put_file("config-TITLE00001.ini", profile);
@@ -406,7 +402,41 @@ static int part_g(void)
     g_canvas_mode = 0;
     return 0;
 }
-int main(void) { return part_a() || part_b() || part_c() || part_d() || part_e() || part_f() || part_g(); }
+static int part_h(void)
+{
+    /* "Render scale" where the running game takes it: Left / Right pick, cross gives it to the game, and so does the closing. Before
+       2026-12-23 every step on the way was given to the game */
+    g_part = "H"; g_live = 1;
+    start(PROFILE); open_menu(); go(OPT_ROW_RENDER); press(PAD_RIGHT); press(PAD_RIGHT); CHECK(g_menu_edit.render_mode == 2 && !g_cfg.render_mode);
+    io(9000); CHECK(!g_saves && !g_cfg.render_mode && g_menu_edit.render_mode == 2);
+    go(OPT_ROW_COUNTER); press(PAD_RIGHT); CHECK(g_cfg.overlay == 3 && !g_cfg.render_mode);  /* another row does not take it along */
+    io(4000); CHECK(g_saves == 1 && key("overlay") == 3 && !key("render_mode") && !g_cfg.render_mode && g_menu_edit.render_mode == 2);
+    go(OPT_ROW_RENDER); press(PAD_CROSS); CHECK(g_cfg.render_mode == 2 && g_menu_open); io(4000); CHECK(g_saves == 2 && key("render_mode") == 2);
+    press(PAD_RIGHT); CHECK(g_cfg.render_mode == 2); press(PAD_CIRCLE); io(1000); CHECK(g_cfg.render_mode == 3 && g_saves == 3 && key("render_mode") == 3);
+    open_menu(); go(OPT_ROW_RENDER); press(PAD_RIGHT); press(PAD_LEFT); press(PAD_CIRCLE); io(1000); CHECK(g_cfg.render_mode == 3 && g_saves == 3);
+    open_menu(); go(OPT_ROW_RENDER); press(PAD_LEFT); press(PAD_TRIANGLE); io(100); CHECK(g_cfg.render_mode == 2 && g_saves == 4 && key("render_mode") == 2);
+    g_live = 0;
+    return 0;
+}
+static int part_i(void)
+{
+    /* messages: each has its time, in the open menu too (main.c osd_build_slot), and what the menu does by itself is not said over the row's own line */
+    g_part = "I0"; start(PROFILE); pad(COMBO); for (int i = 0; i < 32; i++) { io(100); pad(COMBO); } pad(0); CHECK(g_menu_open && !g_menu_seen);       /* no frame has shown it yet */
+    press(PAD_RIGHT); press(PAD_CROSS); press(PAD_SQUARE); press(PAD_DOWN); CHECK(g_menu_open && g_menu_edit.framegen == g_cfg.framegen && g_cfg.framegen && !g_menu_sel);
+    pad(PAD_RIGHT); g_menu_seen = 1; g_menu_drawn = g_flips; pad(PAD_RIGHT); CHECK(g_cfg.framegen); pad(0); press(PAD_RIGHT); CHECK(!g_cfg.framegen);          /* held since before: no press either */
+    #define LEFT ((long long)g_osd_toast_until - (long long)g_now)
+    g_part = "I";
+    start(PROFILE); g_osd_toast_until = g_now + 60000000ull; open_menu(); CHECK(LEFT <= 0);                   /* an old one does not go on in the menu */
+    go(OPT_ROW_COUNTER); press(PAD_RIGHT); CHECK(LEFT <= 0); press(PAD_CROSS); CHECK(LEFT <= 0);
+    io(4000); CHECK(g_saves == 1 && LEFT <= 0);                                                               /* saved by itself */
+    press(PAD_TRIANGLE); CHECK(g_saves == 2 && !strncmp(g_osd_toast, "SAVED", 5) && LEFT > 2000000 && LEFT <= 2500000);
+    io(3000); press(PAD_SQUARE); CHECK(!strcmp(g_osd_toast, "DEFAULTS LOADED") && LEFT > 2000000 && LEFT <= 2500000);
+    go(OPT_ROW_COUNTER); press(PAD_RIGHT); g_fail = 1; io(4000); CHECK(g_saves == 3 && !strncmp(g_osd_toast, "NOT SAVED", 9) && LEFT > 2000000); g_fail = 0;      /* that is said */
+    press(PAD_CIRCLE); CHECK(!g_menu_open && LEFT > 2000000);
+    start(PROFILE); open_menu(); press(PAD_CIRCLE); CHECK(!g_menu_open && !strncmp(g_osd_toast, "FG:", 3) && LEFT > 2000000 && LEFT <= 2500000);
+    return 0;
+}
+int main(void) { return part_i() || part_h() || part_a() || part_b() || part_c() || part_d() || part_e() || part_f() || part_g(); }
 """
 
 
@@ -415,7 +445,7 @@ def program(main: str, folder: str) -> str:
     cfg_t = cfg_t[:cfg_t.index("} fg_config_t;") + len("} fg_config_t;")]
     defs = [next(ln for ln in main.splitlines() if ln.startswith(p)) for p in (
         "static int g_reg_deferred = 0", "static int g_af_adapt_overridden = 0", "static uint32_t g_last_disk_hash = 0",
-        "#define MENU_SAVE_IDLE_US ")]
+        "#define MENU_SAVE_IDLE_US ", "#define MR_ASK_US ", "#define MR_READ_US ", "static volatile int g_mr_can, g_mr_press;", "static volatile uint64_t g_mr_until;")]
     head = SAVE[:SAVE.index("static void menu_defaults(void)")]
     for stub in ("static int hz_is_confirmed(uint32_t crc, int hz) { (void)crc; return hz <= 60; }\n",
                  "static void hz_flush_confirm_save_io(void) {}\n", "static uint64_t sceKernelGetProcessTime(void) { return 0; }\n"):
@@ -470,6 +500,12 @@ M = [
     ("the player's Off is not", "if (!e.framegen && !was.framegen && cfg_file_framegen())", "if (!e.framegen)"),
     ("On stays after a failed write", "{ g_last_disk_hash = h; g_cfg.framegen = e.framegen; }", "g_last_disk_hash = h;"),
     ("a game at 60 is off for good", "    c.framegen = g_known_game;\n", ""),
+    ("chosen in a menu nobody sees", "    if (!open_said) return;   // no frame", "    // no frame"),
+    ("said without being asked", "        if (open && !req && !owed) g_osd_toast_until = 0;   // by itself: the line stays the row's\n", ""),
+    ("an old message in the menu", "                g_osd_toast_until = 0;\n", ""),
+    ("every step goes to the game", "slim.render_mode = g_cfg.render_mode; }", "}"),
+    ("3 s without a press give it to the game", "    if (open && rm_waits(e.render_mode)) e.render_mode = g_cfg.render_mode;\n", ""),
+    ("the size is not written", "        g_cfg.render_mode = e.render_mode;\n", ""),
     ("an unknown game is switched on", "    (void)parse_ini_file(path, &c, &h);\n    return c.framegen;", "    return 1;"),
 ]
 

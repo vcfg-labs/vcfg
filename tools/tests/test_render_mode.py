@@ -157,7 +157,8 @@ static int g_talk;
 #define lg(...) do { if (g_talk) printf(__VA_ARGS__); } while (0)
 
 static char g_title_id[16] = "TITLE00001";
-static struct { int render_mode; } g_cfg;
+static struct { int render_mode; } g_cfg, g_menu_edit;
+static volatile int g_menu_open;
 static int g_is_neo = 0, g_bench_enabled = 0, g_adapt_early_crashes, g_adapt_oom_fg_off;
 static uint32_t g_flips, g_vo_submit_flips;
 static volatile int g_rm_trying;
@@ -557,7 +558,8 @@ static void g_reader(void)
         CHECK(now().pick == 0 && (now().ok & (1 << m | 1)) == (1 << m | 1) && !g_rm_trying && row_ok(m, size[m]), "mode %d: %s", m, fs_get(REC));
     }
     start(3); CHECK(reads() == pct[3] && !g_rm_trying && row_ok(3, "it works: the game draws 1280x720") && g_rm.n == 1, "proven: %s", fs_get(REC));
-    CHECK(row_ok(1, "changes in the running game") && row_ok(0, "restart the game to switch it off"), "another size: now; off: the game's own value is not known yet");
+    CHECK(row_ok(1, "press x to use it now") && row_ok(0, "restart the game to switch it off"), "another size: now; off: the game's own value is not known yet");
+    g_cfg.render_mode = 1; CHECK(row_ok(1, "changes in the running game"), "with cross; until 2026-12-23 it changed as soon as it was picked"); g_cfg.render_mode = 3;
     start(0); CHECK(!touched() && row(0) == OPT_RM_OPEN, "off");
 
     /* it dies at 1280x720: that size is out, for the variable too; the larger ones are tried */
@@ -801,6 +803,34 @@ static void rate_play(int s, volatile float *v, int follows)
         g_sz = 500; g_tz = 40; sec(30);
     }
     g_sz = g_tz = 0;
+}
+/* the open menu: Left / Right only pick a size. The first pick has the running game looked at, cross (g_cfg) gives it the size */
+static void l_menu(void)
+{
+    static const char *look = "one moment, looking at the game", *pick = "press x to use it now", *off = "press x to switch it off now", *soon = "changes in the running game";
+    static uint8_t img[sizeof(g_img)];
+    for (int k = 0; k < 4; k++) {   /* Unreal by its code, by its variable, a render rate, any other engine */
+        volatile float *v = 0;
+        if (k == 0) { reader_image(); start(0); keep(); }
+        else if (k == 1) { reader_image(); start(0); v = unreal(); uintptr_t p = 0; memcpy(g_img + DATA + 0x300, &p, 8); }
+        else if (k == 2) { rate_image(); start(0); v = rate_object(1.0f); }
+        else { clean(); image(1, 0); game(VAR, 0, 0, 0); start(0); }
+        for (int i = 0; i < 5; i++) sec(30);
+        g_menu_open = 1; g_menu_edit.render_mode = 0; sec(30); CHECK(!g_modlists && row_ok(0, "") && !rm_waits(0), "engine %d: an open menu alone looks at nothing", k);
+        memcpy(img, g_img, sizeof(img));
+        g_menu_edit.render_mode = 3; CHECK(row_ok(3, look) && rm_waits(3), "engine %d: picked", k);
+        for (int i = 0; i < 9; i++) sec(30);
+        CHECK(!memcmp(img, g_img, sizeof(img)) && !g_mprotect && !rm_now(), "engine %d: nothing is changed by a pick", k);
+        if (k == 3) { CHECK(row_ok(3, "restart the game to use it") && !rm_waits(3), "any other engine: the next start"); g_menu_open = 0; continue; }
+        CHECK(row_ok(3, pick) && rm_waits(3) && row_ok(0, "") && !rm_waits(0), "engine %d: the running game would take it", k);
+        g_cfg.render_mode = 3; CHECK(!rm_waits(3), "in force"); if (k != 1) CHECK(row_ok(3, soon), "engine %d: said at once", k);
+        sec(30); sec(30); CHECK(k == 0 ? code_reads() > 66.0f && code_reads() < 67.0f : k == 1 ? *v == 67.0f : *v == 0.6667f, "engine %d: cross gives it to the game", k);
+        g_menu_edit.render_mode = 1; CHECK(row_ok(1, pick) && rm_waits(1), "engine %d: another one", k); for (int i = 0; i < 5; i++) sec(30);
+        CHECK(k == 0 ? code_reads() < 67.0f : k == 1 ? *v == 67.0f : *v == 0.6667f, "engine %d: it keeps the first one", k);
+        g_menu_edit.render_mode = 0; CHECK(row_ok(0, off) && rm_waits(0), "engine %d: off is picked too", k); sec(30); sec(30); CHECK(rm_now() == 3, "engine %d: still on", k);
+        g_cfg.render_mode = 0; sec(30); sec(30); CHECK(k == 0 ? code_reads() == 90.0f : k == 1 ? *v == 90.0f : *v == 1.0f, "engine %d: off", k); CHECK(row_ok(0, "") && !rm_waits(0), "engine %d", k);
+        g_menu_open = 0;
+    }
 }
 static void l_rate(void)
 {
@@ -1147,7 +1177,7 @@ static void h_menu(void)
 int main(int argc, char **argv)
 {
     g_talk = argc > 1; (void)argv;
-    a_off(); b_search(); c_proven(); c_other_sizes(); c_menu(); c_memo(); d_closed(); e_record(); f_flags(); g_unreal(); g_reader(); i_scene(); j_half(); k_live(); l_rate(); l_ratio(); l_scaler(); l_places(); l_rounding(); l_menus(); l_wanted(); l_file(); m_shares(); n_pro(); h_menu();
+    a_off(); b_search(); c_proven(); c_other_sizes(); c_menu(); c_memo(); d_closed(); e_record(); f_flags(); g_unreal(); g_reader(); i_scene(); j_half(); k_live(); l_rate(); l_menu(); l_ratio(); l_scaler(); l_places(); l_rounding(); l_menus(); l_wanted(); l_file(); m_shares(); n_pro(); h_menu();
     printf("%d failures\n", bad);
     return bad != 0;
 }
@@ -1206,6 +1236,10 @@ for name, a, b in (
     ("rate_over", "if (g_rr.over > 2u) {", "if (0) {"),
     ("rate_again", "if (g_rr.over >= 3u) { g_rr.over = g_rr.fresh = 0; g_rr_put = 0.0f; }", ""),
     ("rate_mute", "g_rm.k >= 0 && g_rr.over > 2u) return OPT_RM_BACK;", "0) return OPT_RM_BACK;"),
+    ("menu_look", " || (g_menu_open && g_menu_edit.render_mode > 0)", ""),
+    ("menu_said", "    if (want && (!g_rs_ue_done || g_rm_busy) && g_menu_open) return OPT_RM_LOOK;   // rm_live, within a second\n", ""),
+    ("menu_pick_live", "    if (want != g_cfg.render_mode && (rm_can(want) || (g_rs_ue.n && !g_rs_ue_read))) return OPT_RM_PICK;\n", ""),
+    ("menu_pick_var", "(rm_can(want) || (g_rs_ue.n && !g_rs_ue_read))) return OPT_RM_PICK;", "rm_can(want)) return OPT_RM_PICK;"),
     ("rate_first", "if (now < g_rr.first) *v = g_rr.first;", ""),
     ("unseen", "const int unseen = !good && rm_is_reader(&g_rs) && g_rm.mode != RM_HALF;", "const int unseen = 0;"),
     ("flat_menu", "!g_rm.sure && !rm_firm(g_rm.r, g_rm.k, g_rm.mode)) return OPT_RM_TRY;", "0) return OPT_RM_TRY;"),

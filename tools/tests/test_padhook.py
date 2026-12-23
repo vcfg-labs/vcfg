@@ -1,10 +1,10 @@
 #!/usr/bin/env python3
-"""The dev-only pad hook (classic/source/main.c, 'padhook core', VCFG_DEV_REMOTE builds) on the host.
+"""How the two read functions of libScePad are hooked (classic/source/pad_keep.h, 'padhook core') on the host.
 
- 0. source guards: everything named padhook / pad_hook lies inside '#if VCFG_DEV_REMOTE' (a public build has none of
-    it); the install looks for LOG_DIR/pad_hook before it touches anything and runs after the other hooks; a function
-    is hooked only after padhook_prologue_bad said 0; the hooks never call a twin (Ext) function; the poll thread
-    asks padhook_poll_yields before it reads.
+ 0. source guards: in every build since 2026-12-24 (before, only the test builds had it: the game saw what was pressed in the menu, so
+    the guard that kept it out of a public build is gone); placed right behind the other hooks, before the game reads its pad; a function
+    is hooked only after padhook_prologue_bad said 0; the hooks never call a twin (Ext) function; the menu's own thread says who it is.
+    What the game gets of a read: test_menu_pad.py.
  1. prologue check, with the GoldHEN SDK's own disassembler (HDE64.c): ordinary prologues (frame set-up, register
     saves, the stack guard read through fs:) are accepted, with whole instructions covering at least 14 bytes;
     a relative jump or call, a RIP-relative operand, a return / trap / ud2, an indirect jump or call (another
@@ -12,8 +12,9 @@
  2. whatever the check accepts, the installer's own pi14 test (vcfg_can_patch_pi14, plugin_common.h) accepts too,
     with the same size: an accepted function is always hooked by the 14-byte absolute jump, and its stub is a
     plain copy of position-independent instructions.
- 3. the poll gives way only while the hook is on and a game read came through it less than 1 s ago, and never
-    while a recording that chose the poll as its source is running.
+ 3. padhook_try: the 16-byte thunk becomes a jump to the hook, its target is called with no copy of anything, its bytes are kept for
+    the unload; a function that is refused, or whose page does not open, is not touched. (The rule by which the menu's thread gave way
+    to the game's reads was tested here: it is gone, the menu always reads for itself.)
 """
 import json
 import os
@@ -32,35 +33,35 @@ src = (ROOT / "classic" / "source" / "main.c").read_text(encoding="utf-8")
 common = (ROOT / "classic" / "source" / "plugin_common.h").read_text(encoding="utf-8")
 
 # 0. source guards
+keep = (ROOT / "classic" / "source" / "pad_keep.h").read_text(encoding="utf-8")
 stack = []   # per open #if: True when this branch is inside '#if VCFG_DEV_REMOTE'
+seen = 0
 for no, line in enumerate(src.splitlines(), 1):
     s = line.strip()
     if s.startswith("#if"):
-        stack.append(s == "#if VCFG_DEV_REMOTE")
-    elif s.startswith("#el"):
-        stack[-1] = False
+        stack.append("VCFG_DEV_REMOTE" in s)
     elif s.startswith("#endif"):
         stack.pop()
-    elif ("padhook" in line or "/pad_hook" in line) and not any(stack):
-        raise AssertionError(f"main.c:{no} uses the pad hook outside '#if VCFG_DEV_REMOTE': {s}")
-assert not stack
-inst = src[src.index("static void padhook_install(void)"):]
-inst = inst[:inst.index("\n}\n")]
-assert inst.index('ps4_stat(LOG_DIR "/pad_hook"') < inst.index("padhook_try(")
+    elif s.startswith(("padhook_install();", "padhook_remove();", "padhook_holds();", '#include "pad_keep.h"')):
+        assert not any(stack), f"main.c:{no} is not in the public build: {s}"
+        seen += 1
+assert not stack and seen == 4, seen
+assert "#if" not in keep
 assert src.index('STAGE("hooks installed");') < src.index("    padhook_install();")
-tri = src[src.index("static int padhook_try("):]
+tri = keep[keep.index("static int padhook_try("):]
 tri = tri[:tri.index("\n}\n")]
 assert tri.index("padhook_prologue_bad(") < tri.index("vcfg_hook_install(")
 for name in ("padhook_read_state", "padhook_read"):
-    body = src[src.index(f"static int32_t {name}("):]
+    body = keep[keep.index(f"static int32_t {name}("):]
     body = body[:body.index("\n}\n")]
-    assert "Ext" not in body and body.count("pad_menu_step(") == 1 and "slot >= 0" in body
+    assert "Ext" not in body and body.count("pad_game_read(") == 1 and "slot >= 0" in body
 poll = src[src.index("static void *pad_poll_thread(void *arg)"):]
 poll = poll[:poll.index("\n}\n")]
-assert poll.index("padhook_poll_yields(") < poll.index("REM_REC(REM_POLL")
-assert "g_padhook_poll_tid, scePthreadGetthreadid()" in poll
+assert "g_pad_menu_tid, scePthreadGetthreadid()" in poll
 
-block = src[src.index("/* padhook core */"):src.index("/* end padhook core */")]
+block = keep[keep.index("/* padhook core */"):keep.index("/* end padhook core */")]
+tryfn = keep[keep.index("// 1 hooked, 0 refused"):keep.index("/* pad note core")]
+jump = common[common.index("static inline void vcfg_write_pi14_jump"):common.index("static inline void *vcfg_hook_install(")]
 l2 = common[common.index("static inline int vcfg_is_l2_thunk"):common.index("static inline void vcfg_build_stub")]
 pi14 = l2 + common[common.index("static inline int vcfg_can_patch_pi14"):common.index("static inline void vcfg_write_pi14_jump")]
 
@@ -71,7 +72,13 @@ C = r'''
 #include <stdlib.h>
 #include "HDE64.h"
 #define ASSERT(x) do { if (!(x)) { printf("ASSERT FAILED line %d: %s\n", __LINE__, #x); exit(1); } } while (0)
-''' + block + pi14 + r'''
+''' + block + pi14 + jump + r"""
+typedef struct { int n; } Detour;
+#define VM_PROT_ALL 7
+static int g_closed, g_opened, g_installs;
+static int sceKernelMprotect(void *p, size_t n, int prot) { g_opened++; return g_closed ? -1 : 0; }
+static void *vcfg_hook_install(Detour *d, uint64_t fn, void *hk, const char *name) { g_installs++; return hk; }
+""" + tryfn + r'''
 /* a vector is 'bytes' followed by int3 padding, so a check that runs past it stops on a trap */
 static int check(const char *hex, size_t *len, size_t *at)
 {
@@ -116,13 +123,6 @@ int main(void)
     ASSERT(check("06 909090909090909090909090909090", &len, &at) == 1 && at == 0);       /* invalid in 64-bit */
     { int r = check("c5f877 909090909090909090909090", &len, &at); ASSERT(r != 0);        /* VEX: never accepted */
       printf("  VEX vzeroupper -> reason %d at +%u\n", r, (unsigned)at); }
-    /* 3. the poll gives way */
-    ASSERT(!padhook_poll_yields(0, 5000000u, 4900000u, 0));          /* hook off */
-    ASSERT(!padhook_poll_yields(1, 5000000u, 0u, 0));                /* no game read through the hook yet */
-    ASSERT(padhook_poll_yields(1, 5000000u, 4500000u, 0));           /* a game read 0.5 s ago */
-    ASSERT(!padhook_poll_yields(1, 5000000u, 3500000u, 0));          /* 1.5 s ago: the game stopped reading */
-    ASSERT(!padhook_poll_yields(1, 5000000u, 4999000u, 1));          /* a recording takes the poll as its source */
-    ASSERT(padhook_poll_yields(1, 5000000u, 5000100u, 0));           /* the read is newer than the poll's clock */
     /* the thunks seen on the owner's console 2026-11-18 (bytes from the PADHOOK: REFUSED line) */
     {
         static const uint8_t rs[16] = { 0x31,0xd2,0xe9,0x49,0xec,0xff,0xff,0x90,0x90,0x90,0x90,0x90,0x90,0x90,0x90,0x90 };
@@ -139,7 +139,25 @@ int main(void)
         memcpy(x, rs, 16); x[3] = 0xf9; x[4] = x[5] = x[6] = 0xff;   /* a jump to itself: distance 0 */
         if (padhook_thunk(x, 0xD2, &d)) { printf("FAILED thunk: zero distance\n"); return 1; }
     }
-    printf("test_padhook: source guards, prologue check (accepts %d, refuses 17), same as the pi14 installer, poll yields: OK\n", 3);
+    /* 3. padhook_try */
+    {
+        static const uint8_t thunk[16] = { 0x31,0xd2,0xe9,0x49,0xec,0xff,0xff,0x90,0x90,0x90,0x90,0x90,0x90,0x90,0x90,0x90 };
+        static const uint8_t plain[16] = { 0x55,0x48,0x89,0xe5,0x41,0x57,0x41,0x56,0x53,0x48,0x83,0xec,0x18,0x48,0x89,0xfb };
+        static const uint8_t other[16] = { 0xff,0x25,0x00,0x00,0x00,0x00,0x11,0x22,0x33,0x44,0x55,0x66,0x77,0x88,0x90,0x90 };   /* another plugin was there first */
+        uint8_t f[32], save[16]; char why[64]; uintptr_t impl = 0, hk = 0x1122334455667788ull; Detour d;
+        memcpy(f, thunk, 16);
+        ASSERT(padhook_try(&d, (uintptr_t)f, (void *)hk, "f", why, sizeof(why), 0xD2, &impl, save) == 1 && !g_installs);
+        ASSERT(impl == (uintptr_t)f + 7 - 0x13b7 && !memcmp(save, thunk, 16));
+        ASSERT(f[0] == 0x48 && f[1] == 0xB8 && !memcmp(f + 2, &hk, 8) && f[10] == 0xFF && f[11] == 0xE0 && f[15] == 0x90);
+        memcpy(f, thunk, 16); impl = 0; g_closed = 1;
+        ASSERT(!padhook_try(&d, (uintptr_t)f, (void *)hk, "f", why, sizeof(why), 0xD2, &impl, save) && !impl && !memcmp(f, thunk, 16)); g_closed = 0;
+        g_opened = 0; memcpy(f, other, 16);
+        ASSERT(!padhook_try(&d, (uintptr_t)f, (void *)hk, "f", why, sizeof(why), 0xD2, &impl, save) && !impl && !memcmp(f, other, 16) && !g_opened && !g_installs);
+        ASSERT(!padhook_try(&d, 0, (void *)hk, "f", why, sizeof(why), 0xD2, &impl, save) && !impl && !g_opened);
+        memcpy(f, plain, 16);
+        ASSERT(padhook_try(&d, (uintptr_t)f, (void *)hk, "f", why, sizeof(why), 0xD2, &impl, save) == 1 && !impl && g_installs == 1);
+    }
+    printf("test_padhook: source guards, prologue check (accepts %d, refuses 17), same as the pi14 installer, padhook_try: OK\n", 3);
     return 0;
 }
 '''
