@@ -38,6 +38,7 @@ for a, b in (("t.f[22] = c;", "t.f[22] = c; t.i[28] = atoi(argv[8]); for (int k 
     src = src.replace(a, b)
 exec(compile(src, "test_upscale_filter.py", "exec"))
 OUT = OUT.parent / "sharpen"
+COUNTED = []
 PATH, W, UNIT, SAID = 5, [0, 0, 0], 255.0, ""
 head = (HERE.parents[1] / "classic" / "source" / "upscale.h").read_text(encoding="utf-8")
 m = re.search(r"static const float w\[4\]\[3\] = \{(.*?)\};", head)
@@ -122,6 +123,7 @@ def in_place(img, bits, alpha=None, w=(0, 0, 0), path=13):
     if path == 13:
         assert int(said) == blocks[::4, ::4].sum(), said
     got, a = go(img, 0, alpha, path=12, w=(mark, 0, 0))
+    COUNTED.append(int(said))
     return np.round(got.astype(np.float64) * step) / step, np.round(a * q) / q, blocks
 
 
@@ -158,13 +160,19 @@ flat = np.full((1080, 1920, 3), [0.25, 0.5, 0.75])
 flat = np.round(flat * 255) / 255
 got, a, blocks = in_place(flat, 8, w=SETS[3])
 check(not blocks.any() and (got == flat).all() and (a == 1).all(), "a flat picture: nothing is written")
+# changes larger than a byte holds in half levels: held at the end of the byte, not wrapped round
+wild = np.round(np.repeat(rng.integers(0, 2, (1080, 1920, 1)) * 0.5 + rng.random((1080, 1920, 1)) * 0.5, 3, 2) * 1023) / 1023
+d = (formula(wild, SETS[3])[0] - wild)[..., 1]
+got = in_place(wild, 2, w=SETS[3])[0]
+want = np.clip(wild + np.clip(d, -127 / 511.5, 127 / 511.5)[..., None], 0, 1)
+check(np.abs(d).max() > 140 / 511.5 and np.abs(got - want).max() < 1.01 / 255, f"changes of up to {np.abs(d).max() * 255:.0f} levels: held at {127 / 511.5 * 255:.0f}")
 # SHARED: 1280x720 in place, without the limit of 6 levels, and nothing is counted outside its table
 low = down(full, 1280, 720)
 OW, OH = 1280, 720
 pre = (-0.0768, -0.0053, 0.0174)
 want = go(low, 2.0, path=3, w=pre)[0]
 got, a, blocks = in_place(low, 8, w=pre, path=11)
-check(np.abs(got - want)[..., 1].max() < 1.51 / 255 and SAID == "0" and blocks.any(), f"1280x720 in SHARED: the same as written whole ({np.abs(got - want)[..., 1].max() * 255:.2f} levels at most)")
+check(np.abs(got - want)[..., 1].max() < 1.51 / 255 and COUNTED[-1] == 0 and blocks.any(), f"1280x720 in SHARED: the same as written whole ({np.abs(got - want)[..., 1].max() * 255:.2f} levels at most)")
 OW, OH = 1920, 1080
 check((go(game, 0, path=4)[1] == 1).all() and (go(game, 0.8, path=0)[1] == 1).all(), "the other paths write 1")
 sys.exit("FAILED: %d" % len(fails) if fails else print("PASS"))
