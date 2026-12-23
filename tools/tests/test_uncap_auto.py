@@ -15,6 +15,8 @@ E. the record: every cut, damaged copies, another title, an update of the game, 
 F. the power goes at every single write, before it and in the middle of it: the game is never changed without the mark on
    the disk, and the search ends at the same place.
 G. a flag file, the census, a render size on trial or proven; the self-healers are not told about a start on trial.
+J. the engine's own limit (Unreal Engine 4): on trial and proven in the running game, switched on and off there, together with
+   the places and with a render size; no effect, another limit, deaths, a cut of the power: never held without the mark.
 I. a full GPU, which holds a free game at an even 30 as well: three runs of the console, second by second, and a model of a
    game by what its frames cost. The pauses without generated frames: what they say, how many there are, what ends them.
    The shortest way for "Render scale" and "Unlock FPS" together. Frames are counted while something is open.
@@ -360,6 +362,7 @@ static void reset(void)
     memset(&g_ua, 0, sizeof(g_ua)); g_ua.k = -1; g_rm_excused = 0;
     g_rm_trying = g_ua_trying = g_ups_auto = 0; g_flips = g_vo_submit_flips = 0; g_tw = g_th = g_td = 0; g_said[0] = 0;
     g_cur_gcq = g_vo_sub_w = g_sub_flip = 0; g_fg60_hold = 0; g_plain = -1;
+    memset(g_uc, 0, sizeof(g_uc)); memset(&g_uc_cmd, 0, sizeof(g_uc_cmd)); g_uc_state = g_uc_auto = 0; g_uc_until = 0;
     g_opens = g_writes = g_pages = g_modlists = 0;
 }
 static void boot_only(void) { reset(); memset(g_fs, 0, sizeof(g_fs)); g_cfg.uncap_auto = 1; ua_boot(); }
@@ -372,7 +375,7 @@ static void start2(int on, int mode)          /* plugin_load */
     CHECK(!g_unmarked, "changed without a mark on the disk: %s", fs_get(REC)); g_unmarked = 0;
 }
 static void start(void) { start2(1, 0); }
-static void sec(int fps) { g_now += 1000000; g_flips += (uint32_t)fps; rs_io_tick(g_now); neo_io_tick(g_now); ua_io_tick(g_now); }
+static void sec(int fps) { g_now += 1000000; g_flips += (uint32_t)fps; rs_io_tick(g_now); uc_io_tick(g_now); neo_io_tick(g_now); ua_io_tick(g_now); }
 static void secs(int n, int fps) { for (int i = 0; i < n && !g_dead; i++) sec(fps); }
 static uint32_t size_at(int h) { uint32_t v; memcpy(&v, g_img + 0x902 + 4 * h, 4); return v; }
 static int play(int s)                        /* s seconds; 0 = it died */
@@ -583,7 +586,7 @@ static void e_record(void)
         snprintf(t, sizeof(t), "%s%s", good, good); size_t n = strlen(t);
         for (int j = 0; j <= rand() % 4; j++) t[(size_t)rand() % n] = (char)(1 + rand() % 255);
         UaRec r[UA_LINES]; int m = ua_read(t, g_title_id, r);
-        for (int j = 0; j < m; j++) CHECK(r[j].pick >= -1 && r[j].pick < UA_CANDS && r[j].open >= -1 && r[j].open < UA_CANDS && r[j].ref >= 0 && r[j].ref <= UA_HIGH && (!r[j].ref || (r[j].w > 0 && r[j].h > 0)) && r[j].seen <= 4 && r[j].sure <= 1 && r[j].fast <= 1 && r[j].why[0] <= UA_WHY, "damaged copy %d", i);
+        for (int j = 0; j < m; j++) CHECK(r[j].pick >= -1 && r[j].pick < UA_ALL && r[j].open >= -1 && r[j].open < UA_ALL && r[j].ref >= 0 && r[j].ref <= UA_MOST && (!r[j].ref || (r[j].w > 0 && r[j].h > 0)) && r[j].seen <= 4 && r[j].sure <= 1 && r[j].fast <= 1 && r[j].why[0] <= UA_WHY, "damaged copy %d", i);
         if (i < 600) { fs_put(REC, t); start(); CHECK(!touched() || g_ua.k >= 0, "damaged copy %d", i); }
     }
     snprintf(g_title_id, sizeof(g_title_id), "TITLE00002"); snprintf(t, sizeof(t), LOG_DIR "/uncap-%s.txt", g_title_id);
@@ -597,7 +600,7 @@ static void e_record(void)
     clean(3, 1); for (int i = 0; i < 9; i++) { game_image(3); g_clean[g_f[1].q[0] + 9] = (uint8_t)(0x91 + i); reference(); CHECK(g_ua.n <= UA_LINES && now().ref == 300, "%d lines", g_ua.n); }
     clean(3, 1); reference(); g_readonly = 1; start(); CHECK(!touched() && !g_ua_trying && row_ok(1, "restart the game for the next test"), "a record that cannot be written: nothing is changed"); play(60);
     UaRec r[UA_LINES], q[UA_LINES]; memset(r, 0, sizeof(r));
-    for (int i = 0; i < UA_LINES; i++) { r[i].list = 0xFFFFFFFFu; snprintf(r[i].app, 8, "99.999"); r[i].none = r[i].fast = 1; r[i].ref = UA_HIGH; r[i].w = r[i].h = 9999; r[i].pick = r[i].open = 2; r[i].seen = 4; r[i].sure = 1; r[i].again = 99; r[i].crash = 9007199254740991LL; r[i].why[0] = r[i].why[1] = r[i].why[2] = 15; }
+    for (int i = 0; i < UA_LINES; i++) { r[i].list = 0xFFFFFFFFu; snprintf(r[i].app, 8, "99.999"); r[i].none = r[i].fast = 1; r[i].ref = UA_HIGH; r[i].w = r[i].h = 9999; r[i].pick = r[i].open = 2; r[i].seen = 4; r[i].sure = 1; r[i].again = 99; r[i].crash = 9007199254740991LL; r[i].why[0] = r[i].why[1] = r[i].why[2] = r[i].why[3] = 15; }
     CHECK(ua_write(t, UA_TEXT, "TITLE00001", r, UA_LINES) > 0 && ua_read(t, "TITLE00001", q) == UA_LINES && !memcmp(q, r, sizeof(r)), "the longest record comes back the same");
 }
 static void f_power(void)
@@ -652,7 +655,35 @@ static void g_others(void)
 /* ---- a full GPU ----
    A second of a game by what its frames cost, ms / 10. With generated frames a pair takes whole refreshes; without them the game
    takes what it needs: at most 60, or 30 when it is still limited, or whole refreshes too (grid). */
-static struct { int gpu, canvas, limited, grid, vo, busy, rate, pauses, off; } Q;
+static struct { int gpu, canvas, limited, grid, vo, busy, rate, pauses, off, engine, smooth; } Q;
+/* the engine's variables: their names in the read-only segment, the code that registers them in front of the end of the text,
+   the objects in the writable segment, made by the start-up code before the first frame */
+enum { E_CODE = TLEN - 0x400, E_NAME = SLOTS + 0x800, E_OBJ = DATA + 0x1800, E_VAR = DATA + 0x1900, E_HELP = SLOTS + 0xA00 };
+static void name16(uint8_t *p, const char *s) { do { *p++ = (uint8_t)*s; *p++ = 0; } while (*s++); }
+static void engine_image(int vars)                    /* bit 0: rhi.SyncInterval, bit 1: t.MaxFPS */
+{
+    memset(g_clean + E_CODE, 0x90, 0x300);
+    for (int i = 0; i < 2; i++) {
+        if (!(vars >> i & 1)) continue;
+        const int c = E_CODE + 0x100 * i, n = E_NAME + 0x80 * i, o = E_OBJ + 0x40 * i;
+        name16(g_clean + n, k_uc_name[i]); name16(g_clean + E_HELP + 0x100 * i, k_uc_help[i]);
+        put(c, "488d3d00000000488d3500000000e800000000"); int32_t d = o - (c + 7); memcpy(g_clean + c + 3, &d, 4); d = n - (c + 14); memcpy(g_clean + c + 10, &d, 4);
+    }
+}
+static void engine_set(int i, uint32_t v) { memcpy(g_img + E_VAR + 0x100 * i + 0x48, &v, 4); memcpy(g_img + E_VAR + 0x100 * i + 0x4C, &v, 4); }
+static uint32_t engine_get(int i) { uint32_t v[2]; memcpy(v, g_img + E_VAR + 0x100 * i + 0x48, 8); return v[0] == v[1] ? v[0] : 0xFFFFFFFFu; }
+static void engine_made(int i, uint32_t v)            /* the start-up code has run */
+{
+    uintptr_t p = (uintptr_t)(g_img + E_HELP + 0x100 * i); memcpy(g_img + E_VAR + 0x100 * i + 8, &p, 8);
+    p = (uintptr_t)(g_img + E_VAR + 0x100 * i); memcpy(g_img + E_OBJ + 0x40 * i + 8, &p, 8); p += 0x48; memcpy(g_img + E_OBJ + 0x40 * i + 16, &p, 8);
+    engine_set(i, v);
+}
+static double engine_fps(void)                        /* what the engine does with them; 0 = no limit */
+{
+    const double a = Q.engine & 2 ? uc_f(engine_get(1)) : 0.0, b = Q.engine & 1 && engine_get(0) > 1u ? 60.0 / engine_get(0) : 0.0;
+    const double c = Q.engine & 2 && a <= 0.0 ? Q.smooth / 10.0 : a;                    /* smoothing: a bound without a name, t.MaxFPS goes before it */
+    return c > 0.0 && (b <= 0.0 || c < b) ? c : b;
+}
 static double g_acc;
 static void gsec(void)
 {
@@ -661,14 +692,16 @@ static void gsec(void)
     double t = work < 166.8 ? 166.8 : work;
     if (on && t < 2 * vb) t = 2 * vb;
     if (on || Q.grid) { int n = 1; while (n * vb < t - 0.2) n++; t = n * vb; }
-    if (Q.limited && t < 333.3) t = 333.3;
+    const double most = Q.limited > 1 ? 100000.0 / Q.limited : 333.3;                  /* 330 = 33.0 */
+    if (Q.limited && t < most) t = most;
+    if (Q.engine && engine_fps() > 0.0 && t < 10000.0 / engine_fps()) t = 10000.0 / engine_fps();
     if (on && Q.rate) t = 100000.0 / Q.rate;                                          /* as it was on the console */
     Q.off += !on;
     for (int i = 0; i < 100; i++) {
         g_now += 10000; g_acc += 100;
         while (g_acc >= t) { g_acc -= t; if (Q.vo) g_vo_submit_flips++; else g_flips++; }
         g_cur_gcq = !Q.vo && g_acc < work; g_vo_sub_w = g_sub_flip + (uint32_t)Q.busy;
-        const int was = g_fg60_hold; ua_io_tick(g_now); Q.pauses += !was && g_fg60_hold;
+        const int was = g_fg60_hold; uc_io_tick(g_now); ua_io_tick(g_now); Q.pauses += !was && g_fg60_hold;
     }
     rs_io_tick(g_now); neo_io_tick(g_now);
 }
@@ -692,9 +725,9 @@ static int trace(const Tr *t, int n, int until)      /* plays it; the second in 
 #define TRACE(t, u) trace(t, (int)(sizeof(t) / sizeof(t[0])), u)
 static void i_full(void)
 {
-    /* the three runs. A game that a full GPU holds at 30 is taken for a limited one: tried for nothing, no more */
-    clean(3, 1); memset(&Q, 0, sizeof(Q)); gpu(270, 59); gstart(0); int at = TRACE(k_ref, 0);
-    CHECK(at > 80 && at < 95 && now().ref == 300 && !now().fast && !Q.off, "the first run, %d s: %s", at, fs_get(REC));
+    /* the three runs. In the first the game limits itself, its menu stands at 30 as well */
+    clean(3, 1); memset(&Q, 0, sizeof(Q)); gpu(270, 59); Q.limited = 1; gstart(0); int at = TRACE(k_ref, 0);
+    CHECK(at > 80 && at < 95 && now().ref == 300 && !now().fast && Q.pauses == 1 && Q.off == 3, "the first run, %d s: %s", at, fs_get(REC)); Q.limited = 0;
     char first[UA_TEXT]; snprintf(first, sizeof(first), "%s", fs_get(REC));
     gstart(0); CHECK(told() == 1, "tried"); at = TRACE(k_try, 1);
     CHECK(at > 69 && at <= 69 + 26 && now().pick == 0 && now().sure && !now().why[0] && Q.pauses == 1 && Q.off == 3, "the second run: %d s, %d pauses: %s\n%s", at, Q.pauses, fs_get(REC), g_said);
@@ -702,6 +735,9 @@ static void i_full(void)
     gsecs(20); g_ua.rate.cap = 0; CHECK(row_ok(1, "it works: the limit is now 60 fps"), "the row at another rate");
     for (int i = 0; i < 3; i++) { gstart(0); gsecs(600); CHECK(told() == 1 && !Q.off && now().pick == 0 && now().sure, "known for good: %d pauses", Q.pauses); }
     fs_put(REC, first); gstart(0); at = TRACE(k_720, 1); CHECK(at > 0 && now().pick == 0 && !Q.off, "the run in 720p: %d s, without a pause: %s", at, fs_get(REC));
+    /* a game without a limit that stands at 30 with generated frames only: never tried, so nothing is said to work */
+    clean(3, 1); gpu(270, 59); for (int i = 0; i < 3; i++) { gstart(0); gsecs(1200); CHECK(!touched() && !now().ref && !g_ua_trying && row_ok(1, "measuring the game, play on a minute") && !g_fg60_hold && Q.pauses >= 4 && Q.pauses <= 6, "no limit, start %d, %d pauses: %s", i, Q.pauses, fs_get(REC)); }
+    Q.limited = 1; gsecs(620); CHECK(now().ref == 300, "and a limit after that is seen: %s", fs_get(REC)); Q.limited = 0;
     /* the GPU is full without generated frames as well: nothing is said, however long and in however many starts, and few pauses */
     clean(3, 1); gpu(320, 10); gstart(0); gsecs(80); CHECK(now().ref == 300, "%s", fs_get(REC));
     for (int i = 0; i < 6; i++) {
@@ -737,7 +773,7 @@ static void i_full(void)
     for (int i = 0; i < 2; i++) { gstart(0); gsecs(40); fs_put(CRASH, i ? "b" : "a"); } gstart(0); CHECK(told() == 2 && now().why[0] == UA_DIED && !now().sure, "%s", fs_get(REC)); gsecs(60); CHECK(Q.pauses == 1 && now().pick == 1 && now().sure, "%s", fs_get(REC));
     /* the bit belongs to others too: cleared by them, set by them; and a pause that a film ends says nothing. It leaves nothing behind */
     for (int how = 0; how < 3; how++) {
-        clean(3, 1); memset(&Q, 0, sizeof(Q)); gpu(270, 59); gstart(0); gsecs(80); gstart(0); int s = 0; while (!g_fg60_hold && s++ < 100) gsec();
+        clean(3, 1); memset(&Q, 0, sizeof(Q)); gpu(270, 59); Q.limited = 1; gstart(0); gsecs(80); Q.limited = 0; gstart(0); int s = 0; while (!g_fg60_hold && s++ < 100) gsec();
         CHECK(g_fg60_hold == UA_PAUSE && s > 30 && s < 60, "a pause after %d s", s); gsec();
         if (how == 0) g_fg60_hold = 0;
         if (how == 1) g_fg60_hold = 1;
@@ -764,6 +800,116 @@ static void i_full(void)
     clean(3, 1); gstart(0); g_td = 0; secs(120 + 18, 30); CHECK(!g_writes, "3600 frames"); secs(1, 30); CHECK(now().ref == 300, "then 20 s: %s", fs_get(REC));
     gstart(0); g_td = 0; secs(60 + 178, 60); CHECK(now().pick == -1, "179 s: %s", fs_get(REC)); sec(60); CHECK(now().pick == 0, "180 s: %s", fs_get(REC));
 }
+/* ---- the engine's own limit ---- */
+static uint32_t g_was[2];
+static void egame(int cands, int vars, float fps)      /* t.MaxFPS = fps, and a game that would make 48 */
+{
+    clean(cands, 0); memset(&Q, 0, sizeof(Q)); gpu(208, 0); Q.engine = vars; engine_image(vars); g_was[1] = uc_bits(fps); g_was[0] = 1;
+}
+static int own_now(void) { return (!(Q.engine & 1) || engine_get(0) == g_was[0]) && (!(Q.engine & 2) || engine_get(1) == g_was[1]); }
+static void eplay(int s)                               /* and nothing is ever held before the mark of the candidate is on the disk */
+{
+    while (s-- > 0 && !g_dead) {
+        gsec();
+        if (!own_now()) { UaRec r[UA_LINES]; static char t[2048]; F *f = fs_find(REC); if (f) { memcpy(t, f->disk, sizeof(t)); t[f->dn] = 0; } CHECK(f && ua_read(t, g_title_id, r) > 0 && r[0].open == UA_ENGINE, "held without the mark"); }
+    }
+}
+static void estart(int on, int mode)
+{
+    start2(on, mode); g_ups.own_w = size_at(0); g_ups.own_h = size_at(1); g_tw = g_ups.own_w; g_th = g_ups.own_h; g_td = 900; Q.pauses = Q.off = 0; g_acc = 0; plugin();
+    for (int i = 0; i < 2; i++) if (Q.engine >> i & 1) engine_made(i, g_was[i]);
+}
+static int free_now(void) { return engine_get(1) == uc_bits(120.0f); }
+static void s_until_pause(void) { for (int i = 0; i < 100 && !g_fg60_hold; i++) eplay(1); }
+static void j_engine(void)
+{
+    static const char *const MEASURE = "measuring the game, play on a minute", *const TRY = "testing, play on for about a minute", *const WORKS = "it works: the limit is now 60 fps", *const NEXT = "restart the game for the next test";
+    /* on from the start, with and without places beside it: on trial at frame 900, proven in the same start, held from the first second of the next one */
+    for (int cands = 0; cands < 4; cands += 3) {
+        egame(cands, 2, 33.0f); estart(1, 0); CHECK(!touched() && row_ok(1, MEASURE), "nothing yet\n%s", g_said); eplay(26); CHECK(own_now() && !g_writes, "%u frames", g_flips);
+        eplay(5); CHECK(free_now() && g_ua_trying && now().open == UA_ENGINE && row_ok(1, TRY), "on trial: %s", fs_get(REC)); eplay(14);
+        CHECK(now().pick == UA_ENGINE && now().seen == 1 && !g_ua_trying && row_ok(1, WORKS) && !Q.pauses, "proven, %u frames: %s\n%s", g_flips, fs_get(REC), g_said); CHECK(!told(), "and no place is touched");
+        for (int i = 0; i < 3; i++) { estart(1, 0); CHECK(row_ok(1, WORKS), "the row"); eplay(2); CHECK(free_now() && !g_ua_trying, "held at once"); eplay(100); CHECK(now().pick == UA_ENGINE && !told() && !g_neo.n, "without the search for the places"); }
+        /* off and on in the running game, without a new start */
+        g_cfg.uncap_auto = 0; CHECK(row_ok(0, ""), "off: no new start"); eplay(3); CHECK(own_now() && now().open == -1 && now().pick == UA_ENGINE && row_ok(0, ""), "its own value is back: %s", fs_get(REC));
+        const int w = g_writes; eplay(60); CHECK(own_now() && g_writes == w, "and stays"); g_cfg.uncap_auto = 1; eplay(3); CHECK(free_now() && now().open == UA_ENGINE && row_ok(1, WORKS), "on again: %s", fs_get(REC));
+        estart(0, 0); g_writes = 0; eplay(100); CHECK(own_now() && !g_writes && !g_modlists && row_ok(0, ""), "off at the start");
+    }
+    /* switched on in the running game, in the first start as well; once looked for */
+    egame(3, 2, 33.0f); estart(0, 0); eplay(60); CHECK(!g_modlists && !g_writes, "off"); g_cfg.uncap_auto = 1; eplay(4); CHECK(free_now() && row_ok(1, TRY) && g_modlists == 1, "on trial at once: %s\n%s", fs_get(REC), g_said); eplay(15); CHECK(now().pick == UA_ENGINE && row_ok(1, WORKS), "proven: %s", fs_get(REC));
+    egame(3, 0, 0.0f); Q.limited = 1; estart(0, 0); eplay(60); g_cfg.uncap_auto = 1; eplay(60); CHECK(g_modlists == 1 && !g_writes && !touched() && row_ok(1, "restart the game to use it"), "another engine: at the next start"); estart(1, 0); CHECK(row_ok(1, MEASURE) && g_ua.cands == 3, "as before");
+    eplay(60); CHECK(now().ref == 300 && now().why[UA_ENGINE] == UA_NO && row_ok(1, NEXT), "%s", fs_get(REC)); estart(0, 0); eplay(60); g_cfg.uncap_auto = 1; eplay(60); CHECK(!touched() && row_ok(1, "restart the game to use it"), "known: at the next start");
+    egame(3, 2, 33.0f); g_is_neo = 1; estart(0, 0); eplay(60); g_cfg.uncap_auto = 1; eplay(60); CHECK(own_now() && !g_modlists, "PS4 Pro"); g_is_neo = 0;
+    egame(3, 2, 33.0f); fs_put(FLAG, "neo v1"); estart(0, 0); eplay(40); g_cfg.uncap_auto = 1; eplay(60); CHECK(own_now() && row_ok(1, "set by a test file, not by this row"), "a flag file"); 
+    /* the interval, both, and what is no limit. A game that changes its mind */
+    egame(3, 1, 0.0f); g_was[0] = 2; estart(1, 0); eplay(60); CHECK(engine_get(0) == 1 && now().pick == UA_ENGINE, "the interval: %s", fs_get(REC));
+    egame(3, 3, 30.0f); g_was[0] = 3; estart(1, 0); eplay(80); CHECK(engine_get(0) == 1 && free_now() && now().pick == UA_ENGINE, "both: %s", fs_get(REC));
+    egame(3, 2, 33.0f); estart(1, 0); eplay(50); CHECK(now().pick == UA_ENGINE, "33"); g_was[1] = uc_bits(0.0f); engine_set(1, g_was[1]); eplay(3); CHECK(own_now(), "no limit of its own: left alone"); g_was[1] = uc_bits(45.0f); engine_set(1, g_was[1]); eplay(3); CHECK(free_now(), "45: held");
+    /* the engine does not limit it, something else does: known with the reference, no start is lost */
+    static const float none[] = { 60.0f, 120.0f, 58.0f };
+    for (int i = 0; i < 3; i++) {
+        egame(3, 2, none[i]); Q.limited = 1; estart(1, 0); eplay(60); CHECK(own_now() && now().ref == 300 && now().why[UA_ENGINE] == UA_NO && row_ok(1, NEXT), "%.0f: %s", none[i], fs_get(REC));
+        estart(1, 0); CHECK(told() == 1, "then the places"); eplay(40); CHECK(own_now(), "alone"); }
+    egame(0, 2, 60.0f); Q.limited = 1; estart(1, 0); eplay(60); CHECK(now().none && row_ok(1, "does not work in this game, set Off"), "and no places: %s", fs_get(REC));
+    egame(3, 2, 0.0f); for (int i = 0; i < 3; i++) { estart(1, 0); eplay(100); CHECK(own_now() && now().fast && !now().ref && row_ok(1, "no 30 fps limit seen, nothing to do"), "a free game: %s", fs_get(REC)); }
+    /* t.MaxFPS at 0, and the bound without a name holds the game: the rate tells, in the first start and without a new one */
+    egame(3, 2, 0.0f); Q.smooth = 330; estart(1, 0); eplay(28 + 14); CHECK(own_now() && !Q.pauses && !now().ref && row_ok(1, MEASURE), "it has to stand for 15 s: %s", fs_get(REC)); eplay(8); CHECK(now().ref >= 325 && now().ref <= 335 && now().w == 1920 && Q.pauses == 1 && free_now() && g_ua_trying && now().open == UA_ENGINE && !g_fg60_hold && row_ok(1, TRY), "on trial: %s\n%s", fs_get(REC), g_said);
+    eplay(12); CHECK(now().pick == UA_ENGINE && row_ok(1, WORKS) && !told(), "proven: %s", fs_get(REC)); for (int i = 0; i < 2; i++) { estart(1, 0); eplay(2); CHECK(free_now(), "held at once"); eplay(100); CHECK(now().pick == UA_ENGINE && !Q.pauses && row_ok(1, WORKS), "and good: %s", fs_get(REC)); }
+    g_cfg.uncap_auto = 0; eplay(3); CHECK(own_now() && row_ok(0, ""), "off: 0 again"); g_cfg.uncap_auto = 1; eplay(3); CHECK(free_now(), "on again");
+    /* as the console showed it: 60 for the first 750 frames, then 33 */
+    egame(3, 2, 0.0f); gpu(160, 20); estart(1, 0); int at = 0; while (at < 200 && now().pick < 0) { if (g_flips >= 750) Q.smooth = 330; eplay(1); at++; } CHECK(at < 60 && !now().fast, "%d s: %s\n%s", at, fs_get(REC), g_said); printf("  60, then 33 by a bound without a name: proven after %d s, %d pause\n", at, Q.pauses);
+    /* switched on in the running game */
+    egame(3, 2, 0.0f); Q.smooth = 330; estart(0, 0); eplay(60); CHECK(!Q.pauses && !g_modlists, "off"); g_cfg.uncap_auto = 1; eplay(40); CHECK(free_now() && now().pick == UA_ENGINE && row_ok(1, WORKS), "proven: %s", fs_get(REC));
+    /* a rate that stands, but not by a limit: pairs on a full GPU, a full GPU without pairs, nobody sees the GPU, a rate that does not stand */
+    egame(3, 2, 0.0f); gpu(190, 50); estart(1, 0); eplay(300); CHECK(own_now() && !now().ref && Q.pauses >= 2 && Q.pauses <= 5 && !g_fg60_hold, "pairs at 40, %d pauses: %s", Q.pauses, fs_get(REC));
+    egame(3, 2, 0.0f); gpu(120, 100); estart(1, 0); eplay(300); CHECK(own_now() && !now().ref && Q.pauses >= 2 && Q.pauses <= 5, "pairs at 40, 60 without them: %s", fs_get(REC));
+    egame(3, 2, 0.0f); gpu(262, 59); estart(1, 0); eplay(300); CHECK(own_now() && !now().ref && !now().none && Q.pauses >= 3 && Q.pauses <= 5, "pairs at 30: %s", fs_get(REC));
+    egame(3, 2, 0.0f); gpu(262, 0); estart(1, 0); g_st_fg_on = 0; eplay(300); CHECK(own_now() && !now().ref, "a full GPU: %s", fs_get(REC));
+    egame(3, 2, 0.0f); Q.smooth = 330; Q.vo = 1; estart(1, 0); eplay(300); CHECK(own_now() && !now().ref, "through VideoOut: %s", fs_get(REC));
+    egame(3, 2, 0.0f); gpu(150, 0); estart(1, 0); for (int i = 0; i < 300; i++) { Q.limited = i % 10 < 5 ? 380 : 430; eplay(1); } CHECK(own_now() && !now().ref && !Q.pauses, "38 and 43 by turns: %s", fs_get(REC));
+    egame(3, 2, 0.0f); gpu(120, 0); estart(1, 0); eplay(200); CHECK(own_now() && now().fast && !Q.pauses, "60 by itself: %s", fs_get(REC));
+    /* 33 by something else: tried, given back after 60 s, and the places have nothing to say about 33. The same at 30: then the places */
+    egame(3, 2, 0.0f); Q.limited = 330; gpu(150, 0); estart(1, 0); eplay(50); CHECK(free_now() && g_ua_trying, "tried: %s", fs_get(REC)); eplay(70); CHECK(own_now() && now().why[UA_ENGINE] == UA_NO && !now().ref && !now().none && now().open == -1 && !g_fg60_hold && row_ok(1, MEASURE), "no effect: %s\n%s", fs_get(REC), g_said); eplay(200); CHECK(own_now() && !now().ref, "never again: %s", fs_get(REC));
+    egame(3, 2, 0.0f); Q.limited = 1; gpu(150, 0); estart(1, 0); eplay(55); CHECK(free_now() && now().ref == 300 && g_ua_trying && row_ok(1, TRY), "30: tried: %s", fs_get(REC)); eplay(65); CHECK(own_now() && now().why[UA_ENGINE] == UA_NO && now().ref == 300 && row_ok(1, NEXT), "30: no effect: %s", fs_get(REC)); estart(1, 0); CHECK(told() == 1, "then the places"); eplay(40); CHECK(own_now(), "alone");
+    /* it dies of it: out, and 33 is no reference for the places */
+    egame(3, 2, 0.0f); Q.smooth = 330; estart(1, 0); eplay(52); CHECK(free_now() && now().ref > UA_HIGH, "held"); if (now().pick < 0) { fs_put(CRASH, "a"); estart(1, 0); CHECK(now().why[UA_ENGINE] == UA_DIED && !now().ref && !told() && row_ok(1, MEASURE), "died: %s", fs_get(REC)); eplay(60); CHECK(own_now(), "out"); } else CHECK(0, "too late to die");
+    /* the row goes off, or the game sets the variable, in the middle of the pause: generation goes on */
+    egame(3, 2, 0.0f); Q.smooth = 330; estart(1, 0); s_until_pause(); CHECK(g_fg60_hold == UA_PAUSE, "a pause"); g_cfg.uncap_auto = 0; eplay(2); CHECK(!g_fg60_hold, "off: %d", g_fg60_hold); const int pp = Q.pauses; eplay(200); CHECK(Q.pauses == pp && own_now(), "and no more of them");
+    egame(3, 2, 0.0f); Q.smooth = 330; estart(1, 0); s_until_pause(); g_was[1] = uc_bits(33.0f); engine_set(1, g_was[1]); eplay(2); CHECK(!g_fg60_hold && free_now(), "set to 33: %d", g_fg60_hold); eplay(14); CHECK(now().pick == UA_ENGINE, "%s", fs_get(REC));
+    /* a second limit behind it: no effect after 60 s, its own value at once, the reference in the same start, then the places */
+    egame(3, 2, 30.0f); Q.limited = 1; estart(1, 0); eplay(30 + 60); CHECK(free_now() && !now().why[UA_ENGINE], "not before 60 s: %s", fs_get(REC)); eplay(5); CHECK(own_now() && now().why[UA_ENGINE] == UA_NO && now().open == -1 && !g_ua_trying && !g_fg60_hold && row_ok(1, MEASURE), "no effect: %s\n%s", fs_get(REC), g_said);
+    eplay(25); CHECK(now().ref == 300 && row_ok(1, NEXT), "and the reference: %s", fs_get(REC)); estart(1, 0); CHECK(told() == 1, "%s", fs_get(REC)); eplay(60); CHECK(own_now(), "the places alone");
+    egame(0, 2, 30.0f); Q.limited = 1; estart(1, 0); eplay(200); CHECK(own_now() && now().none && row_ok(1, "does not work in this game, set Off"), "no places: %s", fs_get(REC));
+    egame(3, 2, 33.0f); Q.limited = 1; estart(1, 0); eplay(110); CHECK(own_now() && now().why[UA_ENGINE] == UA_NO, "33 by the engine, 30 by something else: %s", fs_get(REC));
+    /* the GPU holds the free game at 30: a pause shows it */
+    egame(3, 2, 33.0f); gpu(262, 59); estart(1, 0); eplay(60); CHECK(Q.pauses == 1 && now().pick == UA_ENGINE && now().sure, "a full GPU: %s", fs_get(REC));
+    /* the game dies: on trial it is out, and nobody else is blamed; proven once is forgiven, twice in a row is not */
+    egame(3, 2, 33.0f); estart(1, 0); healers_armed(); eplay(34); CHECK(free_now(), "held"); fs_put(CRASH, "a"); estart(1, 0); CHECK(now().why[UA_ENGINE] == UA_DIED && !told() && g_ua.st == OPT_UC_REF, "died: %s", fs_get(REC)); self_healers("death on trial", 0); eplay(100); CHECK(own_now() && now().why[UA_ENGINE] == UA_DIED, "out: %s", fs_get(REC));
+    egame(0, 2, 33.0f); estart(1, 0); eplay(60); fs_put(CRASH, "a"); estart(1, 0); eplay(60); CHECK(free_now() && now().pick == UA_ENGINE, "once: %s", fs_get(REC)); estart(1, 0); eplay(9); fs_put(CRASH, "b"); estart(1, 0); eplay(9); fs_put(CRASH, "c"); estart(1, 0); eplay(60); CHECK(own_now() && now().pick == -1 && now().why[UA_ENGINE] == UA_DIED && now().none, "twice: %s", fs_get(REC));
+    /* dying after it was switched off is not its doing */
+    egame(3, 2, 33.0f); estart(1, 0); eplay(34); g_cfg.uncap_auto = 0; eplay(3); fs_put(CRASH, "a"); estart(1, 0); CHECK(!now().why[UA_ENGINE] || !now().list, "%s", fs_get(REC)); eplay(60); CHECK(now().pick == UA_ENGINE, "%s", fs_get(REC));
+    /* closed early, however often: it is tried again */
+    egame(3, 2, 33.0f); for (int i = 0; i < 8; i++) { estart(1, 0); eplay(34); CHECK(free_now() && now().open == UA_ENGINE && !now().again && now().pick == -1 && !told(), "start %d: %s", i, fs_get(REC)); } eplay(20); CHECK(now().pick == UA_ENGINE, "%s", fs_get(REC));
+    /* a variable the game does not obey: at 33 as before, and at 45 */
+    for (int f = 33; f <= 45; f += 12) { egame(3, 2, (float)f); Q.limited = 10 * f; gpu(120, 0); estart(1, 0); eplay(900 / f + 59); CHECK(free_now() && !now().why[UA_ENGINE] && now().pick == -1, "%d, 59 s: %s", f, fs_get(REC)); eplay(8); CHECK(own_now() && now().why[UA_ENGINE] == UA_NO, "%d: %s\n%s", f, fs_get(REC), g_said); }
+    /* a record that cannot be written: nothing is held */
+    egame(3, 2, 33.0f); estart(1, 0); g_readonly = 1; eplay(100); CHECK(own_now() && !g_ua_trying && row_ok(1, NEXT), "no record, no change"); g_readonly = 0;
+    /* a render size on trial goes first, and in the same start the engine's limit follows */
+    egame(3, 2, 33.0f); estart(1, 3); CHECK(g_rm_trying && row_ok(1, "waits for the Render scale test"), "waits"); int s = 0; while (g_rm_trying && s++ < 100) { eplay(1); CHECK(own_now(), "not before its verdict"); } eplay(60); CHECK(s < 60 && free_now() && now().pick == UA_ENGINE && g_rm.result == 1, "both in one start, %d s: %s%s", s, fs_get(REC), fs_get(RREC)); printf("  Render scale and the engine's limit: both proven in the first start\n");
+    estart(1, 3); eplay(3); CHECK(free_now() && g_ups_auto && !g_rm_trying && !g_ua_trying, "both from then on");
+    /* the size is not decided yet, and the rate has told already: the record is written once, not every second */
+    egame(3, 2, 0.0f); Q.smooth = 330; estart(1, 3); CHECK(g_rm_trying, "a size on trial"); g_tw = 1919; g_td = 100; eplay(5); g_td = 900; int before = -1;
+    for (int i = 0; i < 120; i++) { g_rm_trying = 1; eplay(1); if (now().ref && before < 0) before = g_writes; } CHECK(before > 0 && g_writes <= before + 1 && own_now() && now().ref > UA_HIGH, "%d writes, then %d: %s", before, g_writes, fs_get(REC));
+    g_rm_trying = 0; eplay(14); CHECK(free_now() && now().pick == UA_ENGINE, "and then it is tried: %s", fs_get(REC));
+    /* the power goes at every write, with a value and with a bound */
+    int cuts = 0;
+    for (int cut = 1, over = 0; !over && bad < 10; cut++) {
+        egame(1, 2, cut & 1 ? 33.0f : 0.0f); Q.smooth = 330; g_ops = 0; g_cut = cut; int went = 0;
+        for (int i = 0; i < 6; i++) { estart(1, 0); eplay(60); if (g_dead) { power(); went = 1; cuts++; UaRec x[UA_LINES]; const char *r = fs_get(REC); CHECK(!*r || ua_read(r, g_title_id, x) == 1, "cut %d: %s", cut, r); } }
+        over = !went; g_cut = 0; const UaRec r = now(); CHECK(r.pick == UA_ENGINE || (went && (r.why[UA_ENGINE] & UA_DIED)), "the power went at write %d: %s", cut, fs_get(REC));
+    }
+    CHECK(cuts > 5, "%d writes", cuts);
+}
 static void h_menu(void)
 {
     for (int uc = OPT_UC_HIDDEN; uc <= OPT_UC_FILE; uc++) for (int m = 0; m < 2; m++) for (int b = 0; b < 2; b++) {
@@ -785,7 +931,7 @@ int main(int argc, char **argv)
     g_talk = argc > 1 && argv[1][0] == 'v';
     g_img = VirtualAlloc(0, IEND + 0x10000, 0x3000, 4);
     srand(1);
-    a_rule(); b_off(); c_first(); d_table(); e_record(); f_power(); g_others(); i_full(); h_menu();
+    a_rule(); b_off(); c_first(); d_table(); e_record(); f_power(); g_others(); i_full(); j_engine(); h_menu();
     printf("%d failures\n", bad);
     return bad != 0;
 }
@@ -820,7 +966,7 @@ M = (
     ("question", "u", "        if (s->fn > 1u || !neo_answer(s, b)) continue;                     //", "        if (!neo_answer(s, b)) continue; //"),
     ("order", "u", "for (; k > 0 && c[k - 1u].rank > rank; k--)", "for (; 0; k--)"),
     ("twice", "u", "if (k < n && c[k].rank <= rank) continue;", ""),
-    ("no_mark", "u", "    if (!ua_save()) { r->open = -1;", "    if (!ua_save() && 0) { r->open = -1;"),
+    ("no_mark", "u", "    if (ua_save()) return 1;", "    if (ua_save() || 1) return 1;"),
     ("late_mark", "u", "r->open = k; r->seen = 0; r->crash = rm_crash_sig();", "r->seen = 0; r->crash = rm_crash_sig();"),
     ("fsync", "u", "const int kept = sceKernelFsync(fd) >= 0;", "const int kept = 1;"),
     ("in_place", "u", 'snprintf(tmp, sizeof(tmp), "%s.tmp", p);', 'snprintf(tmp, sizeof(tmp), "%s", p);'),
@@ -841,16 +987,16 @@ M = (
     ("size_last", "u", "if (r->why[k] & UA_SIZE) return;", ""),
     ("top", "u", "UA_TOP = 303", "UA_TOP = 304"),
     ("top_low", "u", "UA_TOP = 303", "UA_TOP = 302"),
-    ("scene", "u", "|| (draws ? draws < UA_SCENE : flips < 4u * UA_SHOWN);", "|| (!draws && flips < 4u * UA_SHOWN);"),
+    ("scene", "u", "|| (draws ? draws < UA_SCENE : flips < 4u * UA_SHOWN) ||", "|| (!draws && flips < 4u * UA_SHOWN) ||"),
     ("scene_128", "u", "#define UA_SCENE 128u", "#define UA_SCENE 127u"),
-    ("nobody_counts", "u", "|| (draws ? draws < UA_SCENE : flips < 4u * UA_SHOWN);", "|| draws < UA_SCENE;"),
-    ("not_counted_yet", "u", "|| (draws ? draws < UA_SCENE : flips < 4u * UA_SHOWN);", "|| (draws && draws < UA_SCENE);"),
+    ("nobody_counts", "u", "|| (draws ? draws < UA_SCENE : flips < 4u * UA_SHOWN) ||", "|| draws < UA_SCENE ||"),
+    ("not_counted_yet", "u", "|| (draws ? draws < UA_SCENE : flips < 4u * UA_SHOWN) ||", "|| (draws && draws < UA_SCENE) ||"),
     ("weight", "u", "UA_WEIGHT = 3", "UA_WEIGHT = 2"),
     ("fast_known", "u", "held = easy && no < UA_SAME_S ? UA_SAME_S : no;", "held = no;"),
     ("menu_wins", "u", "s->above >= UA_FREE_S && s->above >= UA_WEIGHT * held", "s->above >= UA_FREE_S"),
     ("not_sticky", "u", "    if (fast) r->fast = 1;", "    if (fast) { r->fast = 1; r->ref = 0; }"),
     ("fast_is_final", "u", "        if (!was->none) g_ua.r = was;\n", ""),
-    ("scan_again", "u", "(was->none || (was->fast && !was->ref))", "was->none"),
+    ("scan_again", "u", "(was->none || (was->fast && !was->ref && was->why[UA_ENGINE]))", "was->none"),
     ("held_forgiven", "u", "(out || (proven && r->seen != 3))", "(out || proven)"),
     ("held_unseen", "u", "shown = v == UA_NO ? 3 : 1,", "shown = 1,"),
     ("held_at_once", "u", "if (v != UA_SIZE && g_ua.proven) {", "if (0) {"),
@@ -862,24 +1008,50 @@ M = (
     ("excuse", "r", "if (g_rm_excused && proven) { crash = 0; r->seen = 1; }", ""),
     ("render_first", "u", "if (g_rm_trying && r->ref) {", "if (0) {"),
     ("render_only", "u", "if (g_rm_trying && r->ref) {", "if (g_rm_trying) {"),
-    ("no_pause", "u", "l->run = want && !l->wait && s->cap >= UA_LOOK_S;", "l->run = 0;"),
-    ("pause_at_once", "u", "&& s->cap >= UA_LOOK_S;", ";"),
+    ("no_pause", "u", "l->run = want && ready && !l->wait;", "l->run = 0;"),
+    ("pause_at_once", "u", "l->run = want && ready && !l->wait;", "l->run = want && !l->wait;"),
     ("pause_for_ever", "u", "    if (!l->run && paused) __atomic_fetch_and(", "    if (0) __atomic_fetch_and("),
-    ("pause_clears_all", "u", "__atomic_fetch_and(&g_fg60_hold, ~UA_PAUSE,", "__atomic_fetch_and(&g_fg60_hold, 0,"),
+    ("pause_clears_all", "u", "if (!l->run && paused) __atomic_fetch_and(&g_fg60_hold, ~UA_PAUSE,", "if (!l->run && paused) __atomic_fetch_and(&g_fg60_hold, 0,"),
     ("as_often", "u", ": l->gap < UA_GAP_MAX ? 2 * l->gap : l->gap;", ": l->gap;"),
-    ("known_again", "u", " && !r->sure, hz)", ", hz)"),
-    ("known_for_the_next", "u", "    if (proven) r->pick = -1;\n    r->sure = 0;\n", "    if (proven) r->pick = -1;\n"),
-    ("room", "u", " && all && hz && idle * 100u >= all * (3000u / hz + 5u) ? -1 : 0;", " ? -1 : 0;"),
-    ("more_room", "u", "(3000u / hz + 5u)", "(3000u / hz + 20u)"),
-    ("less_room", "u", "(3000u / hz + 5u)", "(3000u / hz - 7u)"),
+    ("known_again", "u", " && !r->sure, g_ua.rate.cap >= UA_LOOK_S, lim)", ", g_ua.rate.cap >= UA_LOOK_S, lim)"),
+    ("known_for_the_next", "u", "static void ua_out(UaRec *r, int k, int why)\n{\n    r->sure = 0;\n", "static void ua_out(UaRec *r, int k, int why)\n{\n"),
+    ("room", "u", " && all && hz && idle * 100u >= all * (rate * 10u / hz + 5u) ? -1 : 0;", " ? -1 : 0;"),
+    ("more_room", "u", "(rate * 10u / hz + 5u)", "(rate * 10u / hz + 20u)"),
+    ("less_room", "u", "(rate * 10u / hz + 5u)", "(rate * 10u / hz - 7u)"),
     ("held_without_a_pause", "u", "const int no = score < 0 ? s->held : 0,", "const int no = s->held,"),
     ("one_pause_is_enough", "u", "return score > easy ||", "return score > 0 ||"),
-    ("full_counts", "u", "    if (!*died && r->seen == 4) return UA_AGAIN;\n", ""),
+    ("full_counts", "u", "(r->seen == 4 || (k == UA_ENGINE && !proven))", "(k == UA_ENGINE && !proven)"),
     ("one_round", "u", "late <= UA_SHORT; late += UA_SHORT", "late < UA_SHORT; late += UA_SHORT"),
     ("round_kept", "u", "if (r->why[i] == UA_SHORT) r->why[i] = 0;", ";"),
     ("queue_not_seen", "u", "    if (l->run > 1 && g_vo_submit_flips != vo) l->idle = l->all = 0;", "    ;"),
     ("queue_open", "u", " && __atomic_load_n(&g_sub_flip, __ATOMIC_ACQUIRE) == __atomic_load_n(&g_vo_sub_w, __ATOMIC_ACQUIRE);", ";"),
     ("another_frames_draws", "u", "? gv_frame_draws() : 0u;", "? drawn : 0u;"),
+    ("saved_every_second", "u", "&& !other && !stood) return;", "&& !other && r->ref <= UA_HIGH) return;"),
+    ("pause_in_the_mean", "u", "(paused ? (uint32_t)lim : s->rate)", "s->rate"),
+    ("full_gpu_is_a_limit", "u", " && paused <= UA_FREE, fast", ", fast"),
+    ("bound_not_seen", "u", "own = real ? real : ua_engine_bound() ? r->ref : 0,", "own = real,"),
+    ("bound_without_pause", "u", "stood = over && at > UA_HIGH && l->all && l->idle * 10u >= l->all && l->rate + 15u >= at && l->rate <= at + 15u;", "stood = at > UA_HIGH && g_ua.even.n >= UA_LOOK_S && !r->ref;"),
+    ("bound_full_gpu", "u", " && l->idle * 10u >= l->all && l->rate + 15u >= at", " && l->rate + 15u >= at"),
+    ("bound_free", "u", " && l->rate <= at + 15u;", ";"),
+    ("bound_any_rate", "u", "    if (!e->n || rate + UA_EVEN < e->hi || rate > e->lo + UA_EVEN)", "    if (!e->n)"),
+    ("bound_ref_stays", "u", "    if (k == UA_ENGINE && r->ref > UA_HIGH) r->ref = r->w = r->h = 0;", ""),
+    ("pause_left_on", "u", "    if (g_ua.look.run) __atomic_fetch_and(&g_fg60_hold, ~UA_PAUSE, __ATOMIC_ACQ_REL);\n    memset", "    memset"),
+    ("pause_row_off", "u", "!r->ref && g_cfg.uncap_auto, (at", "!r->ref, (at"),
+    ("engine_no_mark", "u", "    if (!ua_mark(r, UA_ENGINE)) {", "    if (0) {"),
+    ("engine_early", "u", "(flips >= UA_SHOWN || r->pick == UA_ENGINE)", "1"),
+    ("engine_late", "u", "(flips >= UA_SHOWN || r->pick == UA_ENGINE)", "flips >= UA_SHOWN"),
+    ("engine_and_size", "u", "&& own && g_cfg.uncap_auto && !g_rm_trying &&", "&& own && g_cfg.uncap_auto &&"),
+    ("engine_not_given_back", "u", "    g_uc_cmd.on = 0;\n", ""),
+    ("engine_row_off", "u", "    if (engine && !g_cfg.uncap_auto) {", "    if (0) {"),
+    ("engine_mark_stays", "u", "    r->open = g_ua.k = -1;", "    g_ua.k = -1;"),
+    ("engine_at_30", "u", "lim = engine && own ? own : 300;", "lim = 300;"),
+    ("engine_without_limit", "u", "    if (engine) g_uc_cmd.on = own > 0;\n", ""),
+    ("engine_or_something_else", "u", "const int other = open &&", "const int other = 0 &&"),
+    ("engine_asked_again", "u", "        g_ua.asked = 1;\n", ""),
+    ("engine_closed_early", "u", "(r->seen == 4 || (k == UA_ENGINE && !proven))", "(r->seen == 4)"),
+    ("engine_needs_a_start", "u", "    *boot = live ? want :", "    *boot ="),
+    ("engine_out", "u", "    if (engine && r->why[k]) {", "    if (0) {"),
+    ("engine_57", "u", "uc_f(own) * 10.0f < UA_MOST ?", "uc_f(own) * 10.0f < UA_MOST + 20 ?"),
     ("no_frames", "u", "return rm && rm < us ? rm : us;", "return rm;"),
     ("hand", "u", 'if (g_neo_census || ps4_stat(LOG_DIR "/uncap", &st) == 0) {', "if (0) {"),
     ("pro", "u", "if (!g_ua.want || g_is_neo > 0) return;", "if (!g_ua.want) return;"),

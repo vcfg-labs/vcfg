@@ -1,6 +1,7 @@
 // UNCAP (feat120 CAP, experiment): take away the frame limit a game puts on itself. The game's clock is never touched: it
 // goes on measuring true time. Off by default.
-// Switch: LOG_DIR/uncap, one line, read in plugin_load and then once a second. No file: nothing is read, scanned or written.
+// Switch: LOG_DIR/uncap, one line, read in plugin_load and then once a second. No file: nothing is read, scanned or written,
+// unless the menu row "Unlock FPS" uses the two variables below (uncap_auto.h).
 //   ue4         Unreal Engine 4: hold rhi.SyncInterval at 1 where the game wants more (2 = every second refresh = 30 fps),
 //               and t.MaxFPS at 60 where the game wants less
 //   ue4 <fps>   the same, with the engine's own limiter (t.MaxFPS) at 30..120: "ue4 45" is an even 45 for x2 = 90
@@ -118,6 +119,8 @@ static void uc_parse(const char *s, UcCmd *c)
 static UcVar g_uc[UC_VARS];
 static UcCmd g_uc_cmd;
 static int g_uc_state;   // 0 no flag at the start, 1 looking for the variables, 2 done looking
+static int g_uc_auto;    // uncap_auto.h gives the word, not the flag file
+static uint64_t g_uc_until;   // looking until then
 static void uc_flag(UcCmd *c)
 {
     static char t[32];   // plugin_load first, then the io thread only
@@ -129,7 +132,29 @@ static void uc_flag(UcCmd *c)
     t[n > 0 ? n : 0] = 0;
     uc_parse(t, c);
 }
-// plugin_load, after the hooks: the names, the code that uses them, the writable addresses near it
+static int uc_scan(const OrbisKernelModuleInfo *mi)   // the names, the code that uses them, the writable addresses near it. 1 = there is something to look for
+{
+    const uint8_t *text = (const uint8_t *)mi->segmentInfo[0].address;
+    size_t tlen = 0;
+    uintptr_t wlo = 0, whi = 0;
+    memset(g_uc, 0, sizeof(g_uc));
+    g_uc_state = 0; g_uc_until = 0;
+    for (uint32_t s = 0; s < mi->segmentCount && s < 4u; s++) {
+        const uint8_t *lo = (const uint8_t *)mi->segmentInfo[s].address;
+        size_t len = rs_readable((uintptr_t)lo, mi->segmentInfo[s].size, vcfg_va_readable);
+        if (s == 0) tlen = len;
+        if (len <= 256u) continue;
+        if (mi->segmentInfo[s].prot & 2) { wlo = (uintptr_t)lo; whi = wlo + len; }
+        else uc_names(g_uc, lo, lo + len);
+    }
+    for (int i = 0; i < UC_VARS; i++) {
+        if (g_uc[i].u.names && whi) rs_ue_uses(&g_uc[i].u, text, text + tlen, wlo, whi);
+        if (g_uc[i].u.names || !g_uc_auto) STAGE("UNCAP: %s: %u names, %u uses, %u addresses near them", k_uc_name[i], g_uc[i].u.names, g_uc[i].u.uses, g_uc[i].u.n);
+        if (g_uc[i].u.n) g_uc_state = 1;
+    }
+    return g_uc_state;
+}
+// plugin_load, after the hooks
 static void uc_boot(void)
 {
     static OrbisKernelModule list[256];
@@ -142,7 +167,7 @@ static void uc_boot(void)
     if (g_uc_vbl_on || g_uc_slp_on) { g_uc_state = 2; STAGE("UNCAP: %s, works with " LOG_DIR "/waitmap only", g_uc_vbl_on ? "vblank" : "sleep"); return; }
 #endif
     if (!g_uc_cmd.on) return;
-    size_t nm = 0, tlen = 0;
+    size_t nm = 0;
     int found = 0;
     uint64_t t0 = sceKernelGetProcessTime();
     if (sceKernelGetModuleList(list, 256, &nm) != 0) nm = 0;
@@ -152,21 +177,7 @@ static void uc_boot(void)
         found = sceKernelGetModuleInfo(list[i], &mi) == 0 && !strcmp(mi.name, "eboot.bin");
     }
     if (!found) { STAGE("UNCAP: no eboot.bin among %u modules, nothing done", (unsigned)nm); return; }
-    const uint8_t *text = (const uint8_t *)mi.segmentInfo[0].address;
-    uintptr_t wlo = 0, whi = 0;
-    for (uint32_t s = 0; s < mi.segmentCount && s < 4u; s++) {
-        const uint8_t *lo = (const uint8_t *)mi.segmentInfo[s].address;
-        size_t len = rs_readable((uintptr_t)lo, mi.segmentInfo[s].size, vcfg_va_readable);
-        if (s == 0) tlen = len;
-        if (len <= 256u) continue;
-        if (mi.segmentInfo[s].prot & 2) { wlo = (uintptr_t)lo; whi = wlo + len; }
-        else uc_names(g_uc, lo, lo + len);
-    }
-    for (int i = 0; i < UC_VARS; i++) {
-        if (g_uc[i].u.names && whi) rs_ue_uses(&g_uc[i].u, text, text + tlen, wlo, whi);
-        STAGE("UNCAP: %s: %u names, %u uses, %u addresses near them", k_uc_name[i], g_uc[i].u.names, g_uc[i].u.uses, g_uc[i].u.n);
-        if (g_uc[i].u.n) g_uc_state = 1;
-    }
+    uc_scan(&mi);
     STAGE("UNCAP: searched in %u us%s", (unsigned)(sceKernelGetProcessTime() - t0), g_uc_state ? "" : ": not an Unreal 4 image, nothing will be held");
 }
 static void uc_say(int i, const UcVar *v)
@@ -180,19 +191,21 @@ static void uc_say(int i, const UcVar *v)
 // io thread, every pass: the held values; once a second the flag again and the variables the game has not made yet
 static void uc_io_tick(uint64_t now)
 {
-    static uint64_t next, give_up;
+    static uint64_t next;
     if (!g_uc_state) return;
     if (now >= next) {
         next = now + 1000000ull;
-        uc_flag(&g_uc_cmd);
-        if (!give_up) give_up = now + 120000000ull;
+        if (!g_uc_auto) uc_flag(&g_uc_cmd);
+        if (!g_uc_until) g_uc_until = now + 120000000ull;
         for (int i = 0; g_uc_state == 1 && i < UC_VARS; i++) {
             UcVar *v = &g_uc[i];
             if (v->val || !v->u.n || !(v->val = uc_find(v, i, vcfg_va_readable))) continue;
             for (int k = 0; k < 2; k++) v->own[k] = v->put[k] = v->val[k];
             uc_say(i, v);   // the game's own values, before anything is written
         }
-        if (g_uc_state == 1 && ((g_uc[0].val && g_uc[1].val) || now > give_up)) {
+        int left = 0;
+        for (int i = 0; i < UC_VARS; i++) left += g_uc[i].u.n && !g_uc[i].val;
+        if (g_uc_state == 1 && (!left || now > g_uc_until)) {
             g_uc_state = 2;
             for (int i = 0; i < UC_VARS; i++) if (!g_uc[i].val) lg("UNCAP: %s not found, nothing held for it\n", k_uc_name[i]);
         }
