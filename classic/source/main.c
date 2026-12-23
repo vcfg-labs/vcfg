@@ -8487,6 +8487,10 @@ static void hz_sync_fg_ver(void)
 static int g_hz_need_full_jb = 0;
 static volatile int g_hz_priv_lock = 0;
 static volatile int g_hz_priv_broken = 0;
+// Which run of the console this is: the upper half of an address in the kernel's own memory. The kernel puts that memory somewhere else at
+// every start and leaves it there, whatever the clock does and also while the console rests: in the kernel logs of three weeks one value per
+// start, nine different ones, and every address of a start within 1.5 GB behind it. 0: not known.
+static unsigned g_hz_kern = 0;
 
 static void hz_live_marker_clear(void)
 {
@@ -8558,6 +8562,8 @@ static int hz_priv_enter(struct jailbreak_backup *jb_orig, int full_fs)
         __atomic_store_n(&g_hz_priv_lock, 0, __ATOMIC_RELEASE);
         return 0;
     }
+    const uint64_t dir = (uint64_t)(uintptr_t)jb_orig->fd_rdir;   // the process's root folder, a node in that memory
+    if (dir >> 48 == 0xFFFFu && dir >> 32 != 0xFFFFFFFFu) g_hz_kern = (unsigned)(dir >> 32);
     struct jailbreak_backup jb_set;
     memset(&jb_set, 0, sizeof(jb_set));
     if (full_fs) {
@@ -8832,23 +8838,12 @@ static void hz_confirm_save(uint32_t crc, int hz)
 // display refused, and 2 - 3 s later everything stood still until the console was restarted. The mark is on the disk before the
 // display is asked and goes after HZ_TRY_US with frames, whatever the answer was.
 // A game that is closed or ends by itself in that time says nothing about the rate: the console went on. So a mark counts only when the
-// console itself was started again since. The start that finds such a one stays at 60 Hz and the next one asks again; after the second
-// time in a row only the player does, in the menu.
+// console itself was started again since (g_hz_kern; not known: it was not). The start that finds such a one stays at 60 Hz and the next
+// one asks again; after the second time in a row only the player does, in the menu.
 #define HZ_TRY_US 10000000ull
-#define HZ_BOOT_S 60             // two readings of hz_boot closer than this are one run of the console
-typedef struct { unsigned crc; int hz; long long boot; int open, hung; } HzTry;   // open: not outlived; hung: so often in a row
+typedef struct { unsigned crc; int hz; unsigned kern; int open, hung; } HzTry;   // open: not outlived; hung: so often in a row
 static uint64_t g_hz_try_t;      // when it was asked, 0: no mark of this start
 static uint32_t g_hz_try_f;
-static long long hz_boot(void)   // the time of day at which the console was started
-{
-    struct timespec up;
-    OrbisKernelTimeval tv;
-    memset(&up, 0, sizeof(up));
-    memset(&tv, 0, sizeof(tv));
-    (void)((int32_t (*)(int32_t, struct timespec *))(void *)sceKernelClockGettime)(4 /*FreeBSD CLOCK_MONOTONIC*/, &up);
-    sceKernelGettimeofday(&tv);
-    return (long long)tv.tv_sec - (long long)up.tv_sec;
-}
 static int hz_try_read(HzTry *t, uint32_t crc, int hz)   // 1: there is one for this display and rate
 {
     char b[96];
@@ -8857,12 +8852,12 @@ static int hz_try_read(HzTry *t, uint32_t crc, int hz)   // 1: there is one for 
     const long n = (long)sceKernelRead(fd, b, sizeof(b) - 1u);
     sceKernelClose(fd);
     b[n > 0 ? n : 0] = 0;
-    return sscanf(b, "%x:%d boot %lld open %d hung %d", &t->crc, &t->hz, &t->boot, &t->open, &t->hung) == 5 && t->crc == crc && t->hz == hz;
+    return sscanf(b, "%x:%d kernel %x open %d hung %d", &t->crc, &t->hz, &t->kern, &t->open, &t->hung) == 5 && t->crc == crc && t->hz == hz;
 }
 static int hz_try_write(const HzTry *t)
 {
     char b[96];
-    const int n = snprintf(b, sizeof(b), "%08x:%d boot %lld open %d hung %d\n", t->crc, t->hz, t->boot, t->open, t->hung);
+    const int n = snprintf(b, sizeof(b), "%08x:%d kernel %08x open %d hung %d\n", t->crc, t->hz, t->kern, t->open, t->hung);
     const int fd = sceKernelOpen(LOG_DIR "/hz_try", 0x601 /*O_WRONLY|O_CREAT|O_TRUNC*/, 0666);
     if (fd < 0) return 0;
     sceKernelWrite(fd, b, (size_t)n);
@@ -8874,7 +8869,7 @@ static void hz_try_mark(uint32_t crc, int hz)
 {
     HzTry t;
     if (!hz_try_read(&t, crc, hz)) t.hung = 0;
-    t.crc = crc; t.hz = hz; t.boot = hz_boot(); t.open = 1;
+    t.crc = crc; t.hz = hz; t.kern = g_hz_kern; t.open = 1;
     if (!hz_try_write(&t)) return;
     g_hz_try_t = sceKernelGetProcessTime();
     g_hz_try_f = g_flips + g_vo_submit_flips;
@@ -8883,18 +8878,21 @@ static int hz_try_hung(uint32_t crc, int hz)   // 0: ask. 1: the console did not
 {
     HzTry t;
     if (!hz_try_read(&t, crc, hz)) return 0;
-    const long long d = hz_boot() - t.boot;
-    if (!t.open || (d < HZ_BOOT_S && d > -HZ_BOOT_S)) return t.hung > 1 ? 2 : 0;
+    if (!t.open || !t.kern || !g_hz_kern || t.kern == g_hz_kern) return t.hung > 1 ? 2 : 0;
     t.open = 0;
     t.hung++;
     hz_try_write(&t);
     return t.hung > 1 ? 2 : 1;
 }
-static void hz_try_over(uint64_t now)
+static void hz_try_clear(void)   // also when the rate was taken back in the game, with circle or by the end of the 15 s: the console is alive
 {
-    if (!g_hz_try_t || now - g_hz_try_t < HZ_TRY_US || g_flips + g_vo_submit_flips - g_hz_try_f < 60u) return;
+    if (!g_hz_try_t) return;
     sceKernelUnlink(LOG_DIR "/hz_try");
     g_hz_try_t = 0;
+}
+static void hz_try_over(uint64_t now)
+{
+    if (now - g_hz_try_t >= HZ_TRY_US && g_flips + g_vo_submit_flips - g_hz_try_f >= 60u) hz_try_clear();
 }
 
 static void hz_flush_confirm_save_io(void)
@@ -9055,7 +9053,7 @@ static int hz_apply_mode(unsigned target_code, int require_confirm)
     g_hz_confirm_sec_shown = -1;
     __atomic_store_n(&g_hz_last_err, 0, __ATOMIC_RELEASE);
     if (target_code == 3u) {
-        if (__atomic_load_n(&g_out_hz, __ATOMIC_ACQUIRE) != 60) hz_revert();
+        if (__atomic_load_n(&g_out_hz, __ATOMIC_ACQUIRE) != 60) { hz_revert(); hz_try_clear(); }
         else { hz_sync_timing_for_out(60); hz_sync_flip_rate_hw(); }
         return 0;
     }
@@ -9089,7 +9087,7 @@ static int hz_apply_mode(unsigned target_code, int require_confirm)
     m.refresh_rate = target_code;
     m.resolution = 11u;
     m.reserved[0] = 0;
-    STAGE("hz apply: asking for code %u, edid %08x, now %dHz enc %u range %u color %u depth %u res %llu", target_code, (unsigned)__atomic_load_n(&g_edid_crc, __ATOMIC_ACQUIRE),
+    STAGE("hz apply: asking for code %u, edid %08x, kernel %08x, now %dHz enc %u range %u color %u depth %u res %llu", target_code, (unsigned)__atomic_load_n(&g_edid_crc, __ATOMIC_ACQUIRE), g_hz_kern,
           hz_query_active(vo), g_hz_saved_cur.encoding, g_hz_saved_cur.range, g_hz_saved_cur.colorimetry, g_hz_saved_cur.depth, (unsigned long long)g_hz_saved_cur.resolution);
     hz_try_mark(__atomic_load_n(&g_edid_crc, __ATOMIC_ACQUIRE), hz_from_vo_code(target_code));   // before the display is asked
     struct jailbreak_backup jb;
@@ -9185,6 +9183,7 @@ static void hz_confirm_timeout_io(uint64_t now)
     g_cfg.target_hz = 60;
     g_menu_edit.target_hz = 60;
     hz_revert();
+    hz_try_clear();
     __atomic_store_n(&g_cfg_save_req, 1, __ATOMIC_RELEASE);
     snprintf(g_osd_toast, sizeof(g_osd_toast), "REVERTED TO 60 HZ");
     g_osd_toast_until = now + 2500000ull;

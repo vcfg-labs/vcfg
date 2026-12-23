@@ -65,6 +65,7 @@ static int g_no_ts;   /* a pad without time stamps */
 static int g_hz_has_saved;
 static int hz_try_hung(uint32_t crc, int hz) { (void)crc; (void)hz; return 0; }   /* the mark of a console that stood still: test_hz_safety.py */
 static void hz_try_over(uint64_t now) { (void)now; }
+static void hz_try_clear(void) {}
 static void hz_init_edid(void);
 static uint32_t g_pad_prev_nav, g_pad_last_raw, g_flips = 1000, g_vo_submit_flips, cv_last_used_c236;
 static int g_combo_fired, g_handle = 1, g_is_game_proc = 1, g_bench_enabled, g_safe, g_safe_done, g_hz_vo_mod;
