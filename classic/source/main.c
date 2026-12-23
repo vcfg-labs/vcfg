@@ -8298,6 +8298,8 @@ static void lock_even(void)
     if (own < e && at + e + e / 8u < g_lk.next) cc_wait_until(at + e);
 }
 
+static int shp_give_back(long s, long e, size_t len);   // upscale.h: 8 MB of ours that a refused request of the game gets first
+#define SHP_GIVE_BACK shp_give_back
 #include "mids_live.h"   // MIDS LIVE: the buffers x3 / x4 need, taken while the game runs
 
 // x2 of a 30 fps game at 120 Hz: a pair is 4 refreshes long and its generated frame stays on screen for 2 of them. This
@@ -9106,7 +9108,7 @@ static void hz_io_tick(uint64_t now)
 static int rm_row(int want, int *boot);   // render_mode.h
 static void rm_words(char *out, size_t cap, int want, int boot);
 static int ua_row(int want, int *boot);   // uncap_auto.h
-static int ups_row(void);   // upscale.h
+static int ups_row(int want, int boot, int rm);   // upscale.h
 static int g_mr_hold;   // menu_restart.h, for the menu: 0 no restart offered, 1 offered, 2 its button is held
 // Option status (opt_status.h) from the settings c and the state the flip hooks copied (g_st_*) or keep anyway.
 static void opt_state_now(const fg_config_t *c, OptState *s)
@@ -9154,7 +9156,7 @@ static void opt_state_now(const fg_config_t *c, OptState *s)
     s->uncap_auto = c->uncap_auto;
     s->uc = ua_row(c->uncap_auto, &s->uc_boot);
     s->upscaler = c->upscaler;
-    s->us = ups_row();
+    s->us = ups_row(c->render_mode, s->rm_boot, s->rm);
     s->hold = g_mr_hold;
     s->out_hz = __atomic_load_n(&g_out_hz, __ATOMIC_ACQUIRE);
     s->eff_mult = (int)fg_eff_mult_now();
@@ -12648,7 +12650,8 @@ static int32_t flip_inner_ex(int has_wl, uint32_t workload, uint32_t count, void
     }
 #endif
     UpsList upf;
-    int ups = g_ups.fn ? ups_front_take(&upf, (int32_t)handle, &count, dcb, dcbSz, ccb, ccbSz, index) : 0;   // UPSCALE, front order
+    int ups = g_ups.fn ? ups_front_take(&upf, (int32_t)handle, &count, dcb, dcbSz, ccb, ccbSz, index)   // UPSCALE, front order
+                       : shp_take(&upf, (int32_t)handle, &count, dcb, dcbSz, ccb, ccbSz, index);   // SHARPEN
     if (ups > 0) {
         dcb = upf.d; dcbSz = upf.s;
         if (ccb) ccb = upf.c;
@@ -13846,7 +13849,7 @@ int32_t sceVideoOutSubmitFlip_hook(int32_t handle, int32_t index, uint32_t mode,
         if (g_vt_hooked && g_vt_n >= VT_N) vt_dump();
         return vr;
     }
-    int ups = g_ups.fn ? ups_front_vout(handle, (uint32_t)index) : 0;   // UPSCALE, front order
+    int ups = g_ups.fn ? ups_front_vout(handle, (uint32_t)index) : shp_vout(handle, (uint32_t)index);   // UPSCALE, front order; SHARPEN
     gv_look_flip();
     gv_note_submit(4, 0, NULL);
 

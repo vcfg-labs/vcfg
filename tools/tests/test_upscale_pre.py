@@ -16,7 +16,7 @@ import numpy as np
 HERE = pathlib.Path(__file__).resolve().parent
 text = (HERE / "test_upscale_filter.py").read_text(encoding="utf-8")
 src = text[:text.index("\nhost_build()\n")]
-for a, b in (("t.f[22] = c;", "t.f[22] = c; t.i[28] = 3;"),):
+for a, b in (("t.f[22] = c;", "t.f[22] = 2; t.i[28] = 3; t.f[29] = -0.0768f; t.f[30] = -0.0053f; t.f[31] = 0.0174f;"),):
     assert src.count(a) == 1, a
     src = src.replace(a, b)
 exec(compile(src, "test_upscale_filter.py", "exec"))

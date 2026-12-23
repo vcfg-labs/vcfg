@@ -25,8 +25,19 @@
 // what does not come from the scaler (HUD, menus) stays as it is, pixel by pixel. On when the menu's render mode makes this start
 // draw at 1280x720 (g_uns_auto, render_mode.h). LOG_DIR/unscale wins over that and over the row "Upscaler"; neither when the game
 // registers its buffers = nothing. "0" = our buffers get the game's frame as it is, so it can be switched on in play. Another
-// number 71 .. 97 = the softness undone, as above, else 89. Only while the scan says the scene is 1280x720 (scene.h), and it
-// rests 10 s when most pixels with an edge are not the scaler's. Needs the DirectMemory; not on a Pro.
+// number 71 .. 97 = the softness undone, as above, else 89. Not while the scan says the scene has another size (scene.h; without
+// frame generation or game vectors nobody scans, and the shader's own check does), and it rests 10 s when most pixels with an edge
+// are not the scaler's. Needs the DirectMemory; not on a Pro.
+//
+// SHARPEN: every other game that draws less for the menu's render mode and enlarges its picture itself, in a way nobody can undo
+// (temporal, interlaced). Its finished frame is sharpened (ups4.ll, sixth path) as far as the mode has made it soft, into 8 MB of
+// ours, and copied back into the game's buffer before the flip. So nothing is registered, it can start and stop in play, real and
+// generated frames both come from the sharp one, and with "Soft" nothing runs. What has been sharpened carries a mark in its
+// alpha, which no screen shows: a game that shows a buffer again without drawing it anew (a pause, a loading picture) does not get
+// it sharper each time. A title that reads its last picture again is left alone (gv_own_read, as with "pre").
+// The 8 MB: DirectMemory as soon as 64 MB stay free besides, once the generator has its buffers; they go back when the game is
+// refused memory (shp_give_back). Else 8 MB of the netpool, if the start had a render mode. LOG_DIR/sharpen: "0" = off, another
+// number = percent of the usual strength; wins over the row.
 //
 // Memory, at the game's registration, once: 8 MB per buffer of the game, DirectMemory when 64 MB stay free for the game, else
 // (SHARED) FlexibleMemory when 16 MB stay free; + 64 KB FlexibleMemory. The GPU is several times slower on FlexibleMemory (the
@@ -73,6 +84,7 @@ static uint32_t ups_buf_bytes(void) { return g_is_neo > 0 ? UPS_BUF_NEO : UPS_BU
 #define UPS_PRE_ROW 1
 static int g_uns_auto;               // render_mode.h: this start draws a scene of 1280x720 and the scan-out may stay 1920x1080
 static volatile int g_uns_verdict;   // for its record: 1 = the game enlarges it in the known way, 2 = in another one
+static int rm_now(void);             // render_mode.h: the mode the game draws at now, 0 = its own size
 
 typedef struct { int on; uint32_t c100; } UpsCfg;
 
@@ -238,6 +250,16 @@ static uint32_t ups_build(uint32_t *p0, uint64_t ctl, uint32_t slot, uint32_t se
 #undef UPS_ACQ
     return (uint32_t)(p - p0);
 }
+// SHARPEN: the weights of the sixth path (beside, diagonal, at two) for the modes 1600x900, 1440x810, 1280x720 and 960x540, at pct
+// percent. Fitted on finished 1080p frames of 12 games made smaller, soft as a temporal scaler leaves them, and enlarged again, with
+// grain drawn at full size over them that has to stay as it is (DEV_SHARP.md).
+static void shp_weights(uint32_t *t, int mode, uint32_t pct)
+{
+    static const float w[4][3] = { { 0.0115f, -0.0530f, -0.0489f }, { 0.0379f, -0.0636f, -0.0778f }, { 0.0898f, -0.0609f, -0.1328f }, { 0.1123f, -0.0762f, -0.1660f } };
+    float *f = (float *)(void *)t;
+    t[28] = 5u;
+    for (int i = 0; i < 3; i++) f[29 + i] = w[mode - 1][i] * (float)pct / 100.0f;
+}
 /* end upscale core */
 
 static struct {
@@ -262,6 +284,7 @@ static struct {
     void *flow[UPS_FRONT_MAX];         // ours of UPS_SMALL_BYTES, made when VideoOut has refused a set below that size
     int half;                          // a start with a set below 1280x720 can show a picture, too (0 = not known, or no memory)
     uint32_t own_w, own_h;             // size of the game's own set, taken or not
+    int no;                            // OPT_US_*: why it was not taken, 0 = nothing was asked of us
     uint32_t fn, fmax;                 // buffers in use now (0 = the set on the screen is not ours) and allocated
     int shared;                        // FRONT: ours are not on the screen, the game's are
     int pooled;                        // SHARED: every index stands for the one buffer in the netpool
@@ -275,9 +298,29 @@ static struct {
     volatile uint32_t line_ready; float line_avg, line_max; uint32_t line_n;
 } g_ups = { .c100 = 80u };
 
+// SHARPEN, the set of the game on the screen
+#define SHP_BYTES 0x800000u
+#define SHP_DM 0x6000000u               // DirectMemory with less than this free before the generator: three of its frames, ours, 64 MB
+#define SHP_FLIPS 600u                 // no DirectMemory before: the generator comes first (frame 120, or a little later)
+static struct {
+    uint64_t src[16];                  // the game's buffers of 1920x1080 by index, 0 = not one we can work on
+    int32_t handle;
+    VoAttr a;
+    uint8_t *va; long phys;            // DirectMemory of ours, NULL = none
+    uint64_t at; int mode;             // flip thread: the memory and the mode of this pass
+    volatile int in;                   // a flip hook is about to use the memory
+    int backs;                         // the game needed it back: not again in this start
+    volatile uint32_t done;            // the flip of the last pass, 0 = none
+    int own;                           // the scanner watches the set (gv_set_own)
+    int asked;                         // a render mode at the start: 1 = the netpool is asked for its 8 MB if need be, 2 = decided
+    volatile int pct;                  // the flag file: -1 = none, 0 = off, else percent
+    uint32_t last;                     // the flip of the last look for memory
+} g_shp = { .pct = -1 };
+
 #ifndef UPS_HOST_TEST
 static uint8_t *ups_control(void)
 {
+    if (g_ups.ctl) return g_ups.ctl;   // SHARPEN had it first
     uint8_t *ctl = (uint8_t *)alloc_flex_gpu(UPS_CTL_BYTES, 0x10000u);
     if (ctl) memcpy(ctl + UPS_CODE_OFF, ups4_code, UPS4_NWORDS * 4u);
     return ctl;
@@ -362,8 +405,12 @@ static int ups_own(void) { return !g_ups.shared && !g_ups.undo && (g_ups.file ? 
 static int uns_soft(void) { return g_ups.undo_soft >= 0 ? g_ups.undo_soft : g_uns_auto && g_cfg.upscaler ? 89 : 0; }
 static int uns_now(void)
 {
-    return uns_soft() && !g_ups.undo_rest && gv_scene_wh() == (1280u << 16 | 720u) && (g_uns_verdict != 2 || g_ups.undo_soft > 0);
+    const uint32_t wh = gv_scene_wh();   // 0 = nobody has looked, or the scene is at full size: the shader's own check says it then
+    return uns_soft() && !g_ups.undo_rest && (!wh || wh == (1280u << 16 | 720u)) && (g_uns_verdict != 2 || g_ups.undo_soft > 0);
 }
+// SHARPEN: for which mode the frame is made sharper now, 0 = not at all.
+static int shp_mode(void) { return g_shp.pct >= 0 ? g_shp.pct ? rm_now() : 0 : g_cfg.upscaler ? rm_now() : 0; }
+static uint32_t shp_pct(void) { return g_shp.pct > 0 ? (uint32_t)g_shp.pct : 100u; }
 // The pass of the game's buffer idx into ours, written into the slot. `wait` = 7 dwords before the dispatch. Returns dwords.
 static uint32_t ups_pass(uint32_t **q, uint32_t slot, uint32_t seq, uint32_t idx, const uint32_t wait[7])
 {
@@ -374,8 +421,9 @@ static uint32_t ups_pass(uint32_t **q, uint32_t slot, uint32_t seq, uint32_t idx
     ups_fill_table((uint32_t *)(void *)sb, src, a->width, a->height, a->pitchInPixel, (uint64_t)(uintptr_t)g_ups.fdst[idx],
                    UPS_OUT_W, UPS_OUT_H, UPS_OUT_W, tile_idx_now(), g_ups.c100, ups_as_vout());
     if (g_ups.undo) {
-        int on = uns_now();
+        int on = uns_now(), m = !on && g_uns_verdict == 2 && g_ups.undo_soft < 0 ? shp_mode() : 0;   // another scaler than the known one
         ((uint32_t *)(void *)sb)[28] = on ? 2u : 4u;
+        if (m) { ((float *)(void *)sb)[22] = 2.0f; shp_weights((uint32_t *)(void *)sb, m, shp_pct()); }
         if (on) uns_numbers((float *)(void *)(sb + UPS_SLOT_KERNEL), (uint32_t)uns_soft());
         ((volatile uint64_t *)(void *)(sb + UPS_SLOT_COUNT))[0] = 0;
     }
@@ -386,9 +434,10 @@ static uint32_t ups_pass(uint32_t **q, uint32_t slot, uint32_t seq, uint32_t idx
     if (pre) {   // the game's picture sharpened into ours, copied back, then our pass from there
         uint64_t mid = (uint64_t)(uintptr_t)g_ups.fdst[idx];
         uint32_t *t2 = (uint32_t *)(void *)(sb + UPS_SLOT_T2), *t3 = (uint32_t *)(void *)(sb + UPS_SLOT_T3);
-        ups_fill_table(t2, src, a->width, a->height, a->pitchInPixel, mid, a->width, a->height, a->pitchInPixel, tile_idx_now(), 80u, 0);
+        ups_fill_table(t2, src, a->width, a->height, a->pitchInPixel, mid, a->width, a->height, a->pitchInPixel, tile_idx_now(), 200u, 0);
         ups_fill_table(t3, mid, a->width, a->height, a->pitchInPixel, src, a->width, a->height, a->pitchInPixel, tile_idx_now(), 80u, 0);
         t2[28] = 3u; t3[28] = 4u;
+        ((float *)(void *)t2)[29] = -0.0768f; ((float *)(void *)t2)[30] = -0.0053f; ((float *)(void *)t2)[31] = 0.0174f;
     }
     if (g_ups.small)
         ups_fill_table((uint32_t *)(void *)(sb + UPS_SLOT_T2), (uint64_t)(uintptr_t)g_ups.fdst[idx], UPS_OUT_W, UPS_OUT_H, UPS_OUT_W,
@@ -396,6 +445,24 @@ static uint32_t ups_pass(uint32_t **q, uint32_t slot, uint32_t seq, uint32_t idx
     for (int i = 0; i < 4; i++) ((volatile uint64_t *)(void *)(sb + 0x80u))[i] = 0;
     *q = (uint32_t *)(void *)(sb + UPS_SLOT_DCB);
     return ups_build(*q, (uint64_t)(uintptr_t)g_ups.ctl, slot, seq, src, a->pitchInPixel * rows * 4u, wait, pre ? prerun : run, pre ? 3u : g_ups.small ? 2u : 1u);
+}
+// SHARPEN: the game's buffer idx into the 8 MB at mem, sharper, and back with the mark.
+static uint32_t shp_pass(uint32_t **q, uint32_t slot, uint32_t seq, uint32_t idx, const uint32_t wait[7])
+{
+    static const UpsRun run[2] = { { 0u, UPS_OUT_W / 8u, UPS_OUT_H / 8u }, { UPS_SLOT_T2, UPS_OUT_W / 8u, UPS_OUT_H / 8u } };
+    uint8_t *sb = g_ups.ctl + UPS_SLOTS_OFF + slot * UPS_SLOT_BYTES;
+    uint32_t *t = (uint32_t *)(void *)sb, *t2 = (uint32_t *)(void *)(sb + UPS_SLOT_T2);
+    const VoAttr *a = &g_shp.a;
+    const uint64_t src = g_shp.src[idx], mem = g_shp.at;
+    const float mark = g_t_dfmt == 9u ? 1.0f / 3.0f : 254.0f / 255.0f;   // two bits of alpha there, eight here
+    ups_fill_table(t, src, UPS_OUT_W, UPS_OUT_H, a->pitchInPixel, mem, UPS_OUT_W, UPS_OUT_H, UPS_OUT_W, tile_idx_now(), 0u, 0);
+    ups_fill_table(t2, mem, UPS_OUT_W, UPS_OUT_H, UPS_OUT_W, src, UPS_OUT_W, UPS_OUT_H, a->pitchInPixel, tile_idx_now(), 0u, 0);
+    ((float *)(void *)t)[22] = mark;
+    shp_weights(t, g_shp.mode, shp_pct());
+    t2[28] = 4u; ((float *)(void *)t2)[29] = mark;
+    for (int i = 0; i < 4; i++) ((volatile uint64_t *)(void *)(sb + 0x80u))[i] = 0;
+    *q = (uint32_t *)(void *)(sb + UPS_SLOT_DCB);
+    return ups_build(*q, (uint64_t)(uintptr_t)g_ups.ctl, slot, seq, src, a->pitchInPixel * (a->tilingMode == 0 ? 1088u : UPS_OUT_H) * 4u, wait, run, 2u);
 }
 // The submit list with our pass between the game's rendering and its flip tail: L = the game's buffers, the last one without
 // its tail, then ours (pass + tail). 0 = the list stays as it is.
@@ -410,7 +477,7 @@ static int ups_insert(UpsList *L, uint32_t *count, void **dcb, uint32_t *dcbSz, 
     if (!ups_slot_free(slot)) return 0;
     uint32_t wait[7], *q;
     if (insert_wait_flip_done(wait, 7, handle, idx) != 0) return 0;
-    uint32_t m = ups_pass(&q, slot, seq, idx, wait);
+    uint32_t m = g_ups.fn ? ups_pass(&q, slot, seq, idx, wait) : shp_pass(&q, slot, seq, idx, wait);
     memcpy(q + m, ld + (nd - tail), tail * 4u);
     for (uint32_t i = 0; i < n; i++) { L->d[i] = dcb[i]; L->s[i] = dcbSz[i]; L->c[i] = ccb ? ccb[i] : NULL; L->cs[i] = ccbSz ? ccbSz[i] : 0u; }
     uint32_t e = n;
@@ -466,7 +533,7 @@ static volatile uint64_t *ups_send(uint32_t idx)
     static const uint32_t none[7] = { PKT3(0x10, 6, 0) };
     uint32_t seq = g_ups.seq + 1u ? g_ups.seq + 1u : 1u, slot = seq % UPS_SLOTS, *q, z = 0;
     if (!ups_slot_free(slot)) return NULL;
-    uint32_t m = ups_pass(&q, slot, seq, idx, none) * 4u;
+    uint32_t m = (g_ups.fn ? ups_pass(&q, slot, seq, idx, none) : shp_pass(&q, slot, seq, idx, none)) * 4u;
     void *d = q, *c = NULL;
     vcfg_in_submit_inc();
     int32_t rc = HOOK_CONTINUE(sceGnmSubmitCommandBuffers, int32_t (*)(uint32_t, void **, uint32_t *, void **, uint32_t *), 1u, &d, &m, &c, &z);
@@ -495,6 +562,86 @@ static int ups_front_vout(int32_t handle, uint32_t idx)
     if (ts && (uint32_t)ts[3] != 0u) return 0;
     g_ups.missed++;
     return -1;
+}
+// The 8 MB of the netpool, while the canvas runs from there with its own history (as ups_place). 0 = not there.
+static uint64_t shp_pool(void)
+{
+    return g_canvas_mode && g_cv_np == NP_ALL && !g_cv_lite ? __atomic_load_n(&g_ups_pool_va, __ATOMIC_ACQUIRE) : 0u;
+}
+// The 8 MB to work in, 0 = none now. Flip thread.
+static uint64_t shp_room(uint32_t flips)
+{
+    uint8_t *va = __atomic_load_n(&g_shp.va, __ATOMIC_SEQ_CST);
+    if (va) return (uint64_t)(uintptr_t)va;
+    const uint64_t np = shp_pool();
+    if (np) return np;
+    if (g_shp.backs || flips < SHP_FLIPS || flips - g_shp.last < 64u) return 0;
+    g_shp.last = flips;
+    long phys = 0;
+    if (dm_avail(0x200000u) < (size_t)SHP_BYTES + UPS_KEEP_FREE || !(va = (uint8_t *)ups_direct(SHP_BYTES, &phys))) return 0;
+    g_shp.phys = phys;
+    __atomic_store_n(&g_shp.va, va, __ATOMIC_SEQ_CST);
+    lg("SHARPEN: 8 MB of DirectMemory at flip %u, 0x%zx left free\n", flips, dm_avail(0x200000u));
+    return (uint64_t)(uintptr_t)va;
+}
+static int shp_can(int32_t handle, uint32_t idx)
+{
+    if (g_shp.asked == 1 && g_flips + g_vo_submit_flips >= INJECT_AFTER_FLIPS - 20u) {   // just before the canvas divides the pool
+        g_shp.asked = 2;
+        if (dm_avail(0x200000u) < SHP_DM && !g_cv_c236) g_ups_pool_want = 1;   // the 2.36 tier comes first there
+    }
+    if (!(g_shp.mode = shp_mode()) || idx >= 16u || !g_shp.src[idx] || handle != g_shp.handle || g_is_neo > 0) return 0;
+    if (!g_shp.own) { g_shp.own = 1; gv_set_own((void *const *)(void *)g_shp.src, 4u); }
+    if (!g_ups.ctl) g_ups.ctl = ups_control();
+    return g_ups.ctl && !gv_own_read();
+}
+// Top of flip_inner_ex, as ups_front_take: 1 = the caller goes on with L, 0 = the frame goes out as the game made it.
+static int shp_take(UpsList *L, int32_t handle, uint32_t *count, void **dcb, uint32_t *dcbSz, void **ccb, uint32_t *ccbSz, uint32_t idx)
+{
+    if (!shp_can(handle, idx) || !*count || *count > GV_MAXE - 2u) return 0;
+    const uint32_t flips = g_flips + g_vo_submit_flips;
+    int r = 0;
+    __atomic_store_n(&g_shp.in, 1, __ATOMIC_SEQ_CST);
+    if ((g_shp.at = shp_room(flips)) != 0) r = ups_insert(L, count, dcb, dcbSz, ccb, ccbSz, handle, idx);
+    __atomic_store_n(&g_shp.in, 0, __ATOMIC_SEQ_CST);
+    if (r) g_shp.done = flips;
+    return r;
+}
+// A game that flips with sceVideoOutSubmitFlip, as ups_front_vout.
+static int shp_vout(int32_t handle, uint32_t idx)
+{
+    if (!shp_can(handle, idx)) return 0;
+    const uint32_t flips = g_flips + g_vo_submit_flips;
+    volatile uint64_t *ts = NULL;
+    __atomic_store_n(&g_shp.in, 1, __ATOMIC_SEQ_CST);
+    if ((g_shp.at = shp_room(flips)) != 0) ts = ups_send(idx);
+    __atomic_store_n(&g_shp.in, 0, __ATOMIC_SEQ_CST);
+    for (uint64_t t0 = sceKernelGetProcessTime(); ts && (uint32_t)ts[3] == 0u && sceKernelGetProcessTime() - t0 < 40000u;) sceKernelUsleep(100);
+    if (ts) g_shp.done = flips;
+    return 0;
+}
+// The game was refused DirectMemory (debug_hooks.h), any thread: 1 = ours is back, ask again. No new pass gets it from here on;
+// the ones under way have to be through. A GPU that does not get there in 100 ms: ours stays, nothing is freed under it. Not for a
+// request that would not fit with it either (a block has a free piece on both sides; the added mids can go after it).
+static int shp_give_back(long s, long e, size_t len)
+{
+    if (!g_shp.va || g_shp.phys >= e || g_shp.phys + (long)SHP_BYTES <= s || 2u * dm_avail_range(s, e, 0x4000u, NULL) + SHP_BYTES + ml_bytes() < len) return 0;
+    uint8_t *va = __atomic_exchange_n(&g_shp.va, NULL, __ATOMIC_SEQ_CST);
+    if (!va) return 0;
+    g_shp.backs = 1;
+    for (const uint64_t t0 = sceKernelGetProcessTime();;) {
+        int busy = __atomic_load_n(&g_shp.in, __ATOMIC_SEQ_CST);
+        for (uint32_t s = 0; s < UPS_SLOTS; s++) busy |= g_ups.busy[s] && !((volatile uint64_t *)(void *)(g_ups.ctl + UPS_SLOTS_OFF + s * UPS_SLOT_BYTES + 0x80u))[3];
+        if (!busy) break;
+        if (sceKernelGetProcessTime() - t0 > 100000u) { __atomic_store_n(&g_shp.va, va, __ATOMIC_SEQ_CST); return 0; }
+        sceKernelUsleep(200);
+    }
+    own_alloc_inc();
+    sceKernelMunmap(va, SHP_BYTES);
+    sceKernelReleaseDirectMemory(g_shp.phys, SHP_BYTES);
+    own_alloc_dec();
+    STAGE("SHARPEN: the game needs memory: our 8 MB are free again, no sharper picture in this start unless the netpool has room");
+    return 1;
 }
 static int g_ups_auto = 0;   // render_mode.h changed the game's size at this start
 static int32_t vo_register_try(int32_t handle, int32_t start, void *const *addresses, int32_t num, const VoAttr *attr)
@@ -575,19 +722,37 @@ static int uns_flag(void)
     t[n > 0 ? n : 0] = 0;
     return uns_parse(t);
 }
+// SHARPEN. The game registers buffers: which of them are ours to work on. A new primary set (start 0) replaces all.
+static void shp_note(int32_t handle, int32_t start, void *const *ad, int32_t num, const VoAttr *a)
+{
+    if (!start) memset(g_shp.src, 0, sizeof(g_shp.src));
+    if (!a || !ad || start < 0 || num < 0 || start + num > 16) return;
+    const int ok = a->width == UPS_OUT_W && a->height == UPS_OUT_H && a->pitchInPixel >= UPS_OUT_W && a->pitchInPixel <= 4096u &&
+                   ((a->format >> 24) == 0x80u || a->format == 0x88000000u) &&
+                   (!start || (a->pitchInPixel == g_shp.a.pitchInPixel && a->tilingMode == g_shp.a.tilingMode && a->format == g_shp.a.format));
+    if (!start) { g_shp.handle = handle; g_shp.a = *a; }
+    for (int32_t i = 0; i < num; i++) g_shp.src[start + i] = ok ? (uint64_t)(uintptr_t)ad[i] : 0u;
+    if (!start && ok) {
+        g_shp.own = 0;
+        if (!g_shp.asked) g_shp.asked = g_cfg.render_mode > 0 && ups_pool_flag();
+    }
+}
 // FRONT, first thing in the RegisterBuffers hook: the game's low-resolution set 0..num-1 is registered as ours. The caller
 // goes on with the replaced addresses and attributes, so the rest of the plugin records a 1080p scan-out.
 static void ups_front_register(int32_t handle, int32_t start, void *const **addresses, int32_t num, const VoAttr **attr)
 {
     const VoAttr *a = *attr;
     static VoAttr at;
+    shp_note(handle, start, *addresses, num, a);
     if (start != 0 || !a || !*addresses) return;
     g_ups.own_w = a->width; g_ups.own_h = a->height;
     if (g_ups.state == 1) g_ups.fn = 0;            // a new primary set: ours only if it is taken below
     if (g_ups.state < 0) return;
+    g_ups.no = g_shp.src[0] ? 0 : g_is_neo > 0 && a->width > UPS_OUT_W ? OPT_US_PRO : OPT_US_NONE;   // 1920x1080: SHARPEN is left
     const int undo = a->width == UPS_OUT_W && a->height == UPS_OUT_H && a->pitchInPixel <= 4096u;   // UNSCALE
     if ((!undo && !ups_size_ok(a->width, a->height, a->pitchInPixel)) || num < 2 || (uint32_t)num > UPS_FRONT_MAX) return;
     if ((a->format >> 24) != 0x80u && a->format != 0x88000000u) return;
+    g_ups.no = 0;
     if (g_ups.state == 1 && undo != g_ups.undo) return;
     if (undo && g_ups.state == 0) {
         const int soft = uns_flag();
@@ -597,6 +762,7 @@ static void ups_front_register(int32_t handle, int32_t start, void *const **addr
         long phys = 0;
         uint8_t *ctl = NULL, *m = g_is_neo > 0 || av < need + UPS_KEEP_FREE ? NULL : (uint8_t *)ups_memory((uint32_t)num, &phys, &ctl);
         if (!m) {   // state stays 0: nothing here is short for the render mode (render_mode.h)
+            if (g_is_neo > 0) g_ups.no = OPT_US_PRO;   // else SHARPEN, which needs less
             STAGE("UNSCALE: off for this start (console neo=%d, 0x%zx needed; DirectMemory 0x%zx free, 0x%x stay the game's)", g_is_neo, need, av, UPS_KEEP_FREE);
             return;
         }
@@ -624,7 +790,7 @@ static void ups_front_register(int32_t handle, int32_t start, void *const **addr
         if (!m) {
             STAGE("UPSCALE front: off for this start (console neo=%d, 0x%zx needed; DirectMemory 0x%zx free, 0x%x stay the game's; Flexible 0x%zx "
                   "free, 0x%x stay)", g_is_neo, need, av, UPS_KEEP_FREE, fa, UPS_KEEP_FLEX);
-            g_ups.state = -1;
+            g_ups.state = -1; g_ups.no = OPT_US_NOMEM;
             return;
         }
         g_ups.half = !g_ups.shared || av >= (size_t)num * UPS_SMALL_BYTES + UPS_KEEP_SMALL;
@@ -650,19 +816,32 @@ static void ups_front_register(int32_t handle, int32_t start, void *const **addr
     *attr = &at;
 }
 #ifdef OPT_ROW_UPSCALER   // a host harness without opt_status.h has no menu
-// The state of the menu row "Upscaler".
-static int ups_row(void)
+// The state of the menu row "Upscaler". Of "Render scale": the mode in the menu, the one of this start, its state.
+static int ups_row(int want, int boot, int rm)
 {
-    if (!g_ups.fn) return OPT_US_HIDDEN;
+    const uint32_t flips = g_flips + g_vo_submit_flips;
+    if (!g_ups.fn) {
+        if (g_ups.no) return g_ups.no;
+        if (rm == OPT_RM_FILE || g_shp.pct >= 0) return OPT_US_FILE;
+        if (!rm_now()) {
+            if (rm == OPT_RM_NONE || rm == OPT_RM_NOSIZE || rm == OPT_RM_HIDDEN) return OPT_US_NOSCALE;
+            return !want ? OPT_US_SCALE : want != boot && rm != OPT_RM_SOON ? OPT_US_RESTART : OPT_US_WAIT;
+        }
+        if (g_is_neo > 0) return OPT_US_PRO;
+        if (gv_own_read()) return OPT_US_NONE;
+        if (!g_cfg.upscaler || (g_shp.done && flips - g_shp.done < 120u)) return OPT_US_ON;
+        if (flips < SHP_FLIPS + 1200u) return OPT_US_CHECK;
+        return shp_pool() || g_shp.va ? OPT_US_CHECK : !g_cfg.framegen ? OPT_US_FG : g_shp.asked ? OPT_US_NOMEM : OPT_US_RESTART;   // the pool comes with the canvas
+    }
     if (g_ups.undo)
-        return g_ups.undo_soft >= 0 ? OPT_US_FILE : g_uns_verdict == 2 ? OPT_US_NONE : g_ups.undo_said == 2 ? OPT_US_REST : g_ups.undo_said ? OPT_US_ON : OPT_US_CHECK;
+        return g_ups.undo_soft >= 0 ? OPT_US_FILE : g_uns_verdict == 2 ? OPT_US_ON : g_ups.undo_said == 2 ? OPT_US_REST : g_ups.undo_said ? OPT_US_ON : OPT_US_CHECK;
     if (g_ups.file) return OPT_US_FILE;
     if (!g_ups.shared) return OPT_US_ON;
     if (!UPS_PRE_ROW) return OPT_US_LATER;
     if (g_ups.fgame.width != 1280u || g_ups.fgame.height != 720u) return OPT_US_SIZE;
     if (gv_own_read()) return OPT_US_NONE;
     if (g_ups.pooled) return OPT_US_ON;
-    return !g_cfg.framegen ? OPT_US_FG : g_ups_pool_va || g_flips < 1200u ? OPT_US_CHECK : OPT_US_NONE;   // the pool comes with the canvas
+    return !g_cfg.framegen ? OPT_US_FG : flips < 1200u || (g_ups_pool_va && g_canvas_mode && !g_cv_lite) ? OPT_US_CHECK : OPT_US_NONE;   // the pool comes with the canvas
 }
 #endif
 // io thread, every 2 s: the switch of UNSCALE, and whether most of what it sees comes from the game's scaler at all.
@@ -691,6 +870,15 @@ static void uns_io(void)
         lg("UNSCALE: %u%% of the pixels with an edge are left as the game made them: %s\n", dl / (de / 100u), r ? "resting, a new look every 12 s" : "at work");
     if (r >= 0) g_ups.undo_said = r + 1;
 }
+static void shp_flag(char *t)   // LOG_DIR/sharpen
+{
+    int fd = sceKernelOpen(LOG_DIR "/sharpen", 0, 0), v = -1;
+    long n = fd < 0 ? 0 : (long)sceKernelRead(fd, t, 7u);
+    if (fd >= 0) sceKernelClose(fd);
+    for (long i = 0; i < n && t[i] >= '0' && t[i] <= '9'; i++) v = (v < 0 ? 0 : v * 10) + (t[i] - '0');
+    if (v > 200) v = 200;
+    if (v != g_shp.pct) { g_shp.pct = v; lg("SHARPEN: flag %d\n", v); }
+}
 // io thread, every 2 s: the switch; and the line with the GPU time of the last 240 passes
 static void ups_io(uint64_t now)
 {
@@ -698,22 +886,23 @@ static void ups_io(uint64_t now)
     static UpsCfg last = { -1, 0 };
     if (__atomic_load_n(&g_ups.line_ready, __ATOMIC_ACQUIRE)) {
         lg("UPSCALE front: GPU %.3f ms avg %.3f max per pass (%u passes, %ux%u -> 1080p, c %u/100%s) | upscaled %u, without a flip tail %u, flips without our pass %u | our picture in %s\n",
-           (double)g_ups.line_avg, (double)g_ups.line_max, g_ups.line_n, g_ups.fgame.width, g_ups.fgame.height,
-           g_ups.c100, ups_pre_now() ? ", sharpened first, then as the display controller" : ups_as_vout() ? ", as the display controller" : ups_own() ? ", 20 texels" : !g_ups.undo ? "" : uns_now() ? ", the game's scaler undone" : ", the frame as it is", g_ups.shown, g_ups.no_tail, g_ups.missed, !g_ups.shared ? "DirectMemory" : g_ups.pooled ? "the netpool" : "FlexibleMemory");
+           (double)g_ups.line_avg, (double)g_ups.line_max, g_ups.line_n, g_ups.fn ? g_ups.fgame.width : UPS_OUT_W, g_ups.fn ? g_ups.fgame.height : UPS_OUT_H,
+           g_ups.c100, !g_ups.fn ? ", sharpened in the game's buffer" : ups_pre_now() ? ", sharpened first, then as the display controller" : ups_as_vout() ? ", as the display controller" : ups_own() ? ", 20 texels" : !g_ups.undo ? "" : uns_now() ? ", the game's scaler undone" : ", the frame as it is", g_ups.shown, g_ups.no_tail, g_ups.missed, !g_ups.fn ? g_shp.va ? "8 MB of DirectMemory" : "8 MB of the netpool" : !g_ups.shared ? "DirectMemory" : g_ups.pooled ? "the netpool" : "FlexibleMemory");
         __atomic_store_n(&g_ups.line_ready, 0u, __ATOMIC_RELEASE);
     }
     if (now < next) return;
     next = now + 2000000ull;
     uns_io();
     char t[48];
+    shp_flag(t);
     const char *s = ups_flag(t, sizeof(t));
     UpsCfg c = ups_parse(s);
     int old = c.on && ups_word(s, "old"), pre = c.on && ups_word(s, "pre");
     static int said;
     g_ups.file = s == t;
-    if (pre && g_ups.shared && gv_own_read() && !said) {
+    if (((pre && g_ups.shared) || (!g_ups.fn && g_shp.own)) && gv_own_read() && !said) {
         said = 1;
-        lg("UPSCALE: the title reads its last picture again: it is not sharpened first (pre)\n");
+        lg("UPSCALE: the title reads its last picture again: it is not sharpened (pre, SHARPEN)\n");
     }
     if (c.on == last.on && c.c100 == last.c100 && old == g_ups.old && pre == g_ups.pre) return;
     if (c.on || last.on > 0) lg("UPSCALE: flag %s: c %u/100%s%s\n", c.on ? "on" : "off", c.c100, old ? ", old" : "", pre ? ", pre" : "");

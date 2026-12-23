@@ -350,19 +350,19 @@ static int part_g(void)
     press(PAD_CIRCLE); io(4000); CHECK(g_saves == 1 && !g_menu_open && key("upscaler") == 0 && g_cfg.upscaler == 0);
     g_last_disk_hash = 0; g_cfg.upscaler = 1; cfg_reload_from_disk(1); CHECK(g_cfg.upscaler == 0);
     open_menu(); go(OPT_ROW_UPSCALER); press(PAD_RIGHT); press(PAD_CIRCLE); io(4000); CHECK(key("upscaler") == -1 && g_cfg.upscaler == 1);
-    g_us = OPT_US_HIDDEN;
+    g_us = OPT_US_SCALE;   /* was "hidden": the row is in every menu now, so the lists below count it */
     g_part = "G";
-    for (int cv = 0; cv < 2; cv++) for (int down = 0; down < 12 + cv; down++) {
+    for (int cv = 0; cv < 2; cv++) for (int down = 0; down < 13 + cv; down++) {
         start(PROFILE); g_canvas_mode = cv;
         open_menu();
         for (int i = 0; i < down; i++) press(PAD_DOWN);
         int vis[OPT_ROW_N + 4], n = opt_menu_rows_cv(g_menu_edit.framegen, g_menu_edit.preset, g_menu_edit.fps_lock, cv, vis);
-        n = opt_menu_add_uncap(vis, opt_menu_add_render(vis, n, OPT_RM_OPEN), OPT_UC_OPEN);
+        n = opt_menu_add_upscaler(vis, opt_menu_add_uncap(vis, opt_menu_add_render(vis, n, OPT_RM_OPEN), OPT_UC_OPEN), g_us);
         const int row = vis[g_menu_sel];
         CHECK(down % n == g_menu_sel);
         press(PAD_SQUARE);
         n = opt_menu_rows_cv(g_menu_edit.framegen, g_menu_edit.preset, g_menu_edit.fps_lock, cv, vis);
-        n = opt_menu_add_uncap(vis, opt_menu_add_render(vis, n, OPT_RM_OPEN), OPT_UC_OPEN);
+        n = opt_menu_add_upscaler(vis, opt_menu_add_uncap(vis, opt_menu_add_render(vis, n, OPT_RM_OPEN), OPT_UC_OPEN), g_us);
         CHECK(g_menu_sel < n && vis[g_menu_sel] == row && !g_menu_edit.render_mode && !g_menu_edit.uncap_auto);
         press(PAD_CIRCLE);
     }

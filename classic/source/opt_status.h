@@ -29,7 +29,7 @@ enum { OPT_ROW_FG, OPT_ROW_FG_VER, OPT_ROW_HZ, OPT_ROW_MULT, OPT_ROW_MODE, OPT_R
 // "Unlock FPS": the same, on a base console only (opt_menu_add_uncap)
 #define OPT_ROW_UNCAP (OPT_ROW_RENDER + 1)
 #define OPT_UNCAP_LABEL "Unlock FPS"
-// "Upscaler": the same, only while a smaller picture is enlarged (opt_menu_add_upscaler)
+// "Upscaler": in every game (opt_menu_add_upscaler)
 #define OPT_ROW_UPSCALER (OPT_ROW_UNCAP + 1)
 #define OPT_UPSCALER_LABEL "Upscaler"
 
@@ -104,8 +104,8 @@ static inline int opt_menu_add_uncap(int *ids, int n, int uc)
     ids[n - 1] = OPT_ROW_UNCAP;
     return n + 1;
 }
-// The state of "Upscaler" (upscale.h ups_row). 0 = the row is not shown.
-enum { OPT_US_HIDDEN,   // no picture is enlarged by us, or by the game where we could do it
+// The state of "Upscaler" (upscale.h ups_row). The row is there in every game: where it cannot act it says why.
+enum { OPT_US_SCALE,    // "Render scale" is off: the game draws every pixel
        OPT_US_ON,       // it can act on this picture
        OPT_US_CHECK,    // the game enlarges its picture itself: not looked at yet
        OPT_US_REST,     // ... and what it shows now is not enlarged (a menu)
@@ -113,11 +113,17 @@ enum { OPT_US_HIDDEN,   // no picture is enlarged by us, or by the game where we
        OPT_US_SIZE,     // ... and this is not 1280x720
        OPT_US_FG,       // ... and the memory for it comes with frame generation
        OPT_US_NONE,     // not possible in this game
+       OPT_US_RESTART,  // "Render scale" was chosen after the start
+       OPT_US_WAIT,     // ... and is on trial, or takes hold in a moment
+       OPT_US_NOSCALE,  // ... and does not work in this game
+       OPT_US_NOMEM,    // no memory for buffers of ours
+       OPT_US_PRO,      // a PS4 Pro that puts out more than 1080p
        OPT_US_FILE };   // a test file (LOG_DIR/upscale, unscale) decides
 // "Upscaler" goes in front of the last row (Opacity) too, behind the two above.
 static inline int opt_menu_add_upscaler(int *ids, int n, int us)
 {
-    if (us == OPT_US_HIDDEN || n < 1 || n >= OPT_ROW_N) return n;
+    (void)us;
+    if (n < 1 || n >= OPT_ROW_N) return n;
     ids[n] = ids[n - 1];
     ids[n - 1] = OPT_ROW_UPSCALER;
     return n + 1;
@@ -472,8 +478,14 @@ static inline OptStat opt_uncap(const OptState *s)
 static inline OptStat opt_upscaler(const OptState *s)
 {
     if (s->us == OPT_US_FILE) return opt_stat(OPT_INERT, "set by a test file, not by this row");
-    if (s->us == OPT_US_HIDDEN || !s->upscaler) return opt_stat(OPT_OFF, "");
+    if (!s->upscaler) return opt_stat(OPT_OFF, "the picture without extra detail");
     switch (s->us) {
+    case OPT_US_SCALE: return opt_stat(OPT_READY, "choose a Render scale first");
+    case OPT_US_RESTART: return opt_stat(OPT_READY, "restart the game to use it");
+    case OPT_US_WAIT: return opt_stat(OPT_READY, "waits for the Render scale test");
+    case OPT_US_NOSCALE: return opt_stat(OPT_INERT, "no Render scale in this game");
+    case OPT_US_NOMEM: return opt_stat(OPT_INERT, "no free memory in this game");
+    case OPT_US_PRO: return opt_stat(OPT_INERT, "does nothing on a PS4 Pro");
     case OPT_US_ON: return opt_stat(OPT_ACTIVE, "it works: more detail in the picture");
     case OPT_US_CHECK: return opt_stat(OPT_READY, "checking the picture of the game");
     case OPT_US_REST: return opt_stat(OPT_READY, "nothing to do for this picture");
@@ -618,7 +630,7 @@ static inline size_t opt_format(char *out, size_t cap, const OptState *s)
     }
     if (s->render_mode && s->rm != OPT_RM_HIDDEN) OPT_TOK(out, cap, &pos, "render_mode", s->render_mode == 4 ? "ultra" : opt_render_name(s->render_mode), opt_render(s), 0);
     if (s->uncap_auto && s->uc != OPT_UC_HIDDEN) OPT_TOK(out, cap, &pos, "uncap_auto", "on", opt_uncap(s), 0);
-    if (s->us != OPT_US_HIDDEN) OPT_TOK(out, cap, &pos, "upscaler", s->upscaler ? "sharp" : "soft", opt_upscaler(s), 0);
+    if (s->us != OPT_US_SCALE) OPT_TOK(out, cap, &pos, "upscaler", s->upscaler ? "sharp" : "soft", opt_upscaler(s), 0);
     if (s->present_copy || s->pcopy_on)
         OPT_TOK(out, cap, &pos, "present_copy", s->present_copy == 1 ? "on" : s->present_copy == 2 ? "off" : "auto",
                 opt_stat(OPT_OFF, s->pcopy_on ? "running" : "not running"), 0);

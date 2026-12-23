@@ -226,10 +226,14 @@ static int ml_helps(long s, long e, size_t len, size_t align)
     return (size_t)pieces * dm_avail_range(s, e, 0x4000u, NULL) + bytes + flex >= len;
 }
 
+#ifndef SHP_GIVE_BACK
+#define SHP_GIVE_BACK(s, e, len) 0   // a host harness without upscale.h
+#endif
 // The kernel refused a DirectMemory request of the game. 1: ask it again, memory of ours was freed since *seen (g_ml_frees
 // before the request), here or for another thread of the game that ran short at the same time.
 static int ml_game_short(uint32_t *seen, long s, long e, size_t len, size_t align)
 {
+    if (SHP_GIVE_BACK(s, e, len)) return 1;   // the sharper picture goes before the generated frames
     int mine = ml_lock(ML_WAIT);
     if (mine && ml_helps(s, e, len, align)) ml_give_back("the game needs memory");
     uint32_t n = __atomic_load_n(&g_ml_frees, __ATOMIC_ACQUIRE);
