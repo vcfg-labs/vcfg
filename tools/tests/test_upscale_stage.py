@@ -67,8 +67,10 @@ static int32_t sceKernelReleaseDirectMemory(long p, size_t n) { f_alloc--; retur
 static int32_t sceKernelMunmap(void *m, size_t n) { return 0; }
 static void *alloc_flex_gpu(size_t n, size_t a) { void *m = calloc(1, n + a); return (void *)(((uintptr_t)m + a - 1) & ~(uintptr_t)(a - 1)); }
 static uint64_t sceKernelGetProcessTime(void) { return f_now; }
-static int sceKernelOpen(const char *p, int f, int m) { return f_file ? 5 : -1; }
-static long sceKernelRead(int fd, void *b, size_t n) { size_t l = strlen(f_text); memcpy(b, f_text, l); return (long)l; }
+static const char *f_uns; static uint32_t f_scene;   /* UNSCALE: the text of its flag, NULL = no file; the scene the scan sees */
+static uint32_t gv_scene_wh(void) { return f_scene; }
+static int sceKernelOpen(const char *p, int f, int m) { if (strstr(p, "/unscale")) return f_uns ? 6 : -1; return f_file ? 5 : -1; }
+static long sceKernelRead(int fd, void *b, size_t n) { if (fd == 6) { memcpy(b, f_uns, strlen(f_uns)); return (long)strlen(f_uns); } size_t l = strlen(f_text); memcpy(b, f_text, l); return (long)l; }
 static void sceKernelClose(int fd) { }
 static int dcb_mem_ok(uintptr_t a, size_t n) { return 1; }
 static uint32_t tile_idx_now(void) { return g_attr.tilingMode == 0 ? 10u : 8u; }
@@ -307,6 +309,36 @@ int main(int argc, char **argv)
         f_left = need - 1; START(h540, 1); { int al = f_alloc; ck(!g_ups.half && vo_register_raw(7, 0, ad, 2, at) == (int32_t)0x80290005 && f_reg == 1 && f_alloc == al, "shared, 960x540, one byte short: nothing taken, VideoOut's answer"); }
         START(p720, 1); ck(!g_ups.half, "1280x720 with that memory: half is not possible"); f_left = need; START(p720, 1); ck(g_ups.half == 1 && vo_register_raw(7, 0, ad, 2, at) == 1 && f_reg == 1 && !g_ups.flow[0], "with a byte more it is, and nothing is taken for it"); f_left = 0;
         f_rule = NULL; return bad; }
+    if (mode == 8) {   /* J: UNSCALE, a game of 1920x1080 that enlarges its scene itself */
+        static uint8_t gb[2][64]; void *const gad[2] = { gb[0], gb[1] }; void *const *ad; const VoAttr *at; UpsList L; uint32_t n; float k[6];
+        VoAttr full = SZ(1920, 1080, 1920), low = SZ(1280, 720, 1280);
+#define REGU(A) (ad = gad, at = &(A), ups_front_register(7, 0, &ad, 2, &at), ad == gad && at == &(A) && g_ups.fn == 0)
+#define TAKEU(i) (finish(), n = 2, ups_front_take(&L, 7, &n, D, S, C, CS, (i)))
+#define PATH() (TAB(0)[28])
+#define COUNTED(e_, l_) do { finish(); ((uint32_t *)TAB(0xE0))[0] = (e_); ((uint32_t *)TAB(0xE0))[1] = (l_); } while (0)
+        g_attr.width = 1920; g_attr.height = 1080; f_free = 0x40000000u; f_flex = 0x10000000u; g_safe = 1; f_file = 0;
+        ck(REGU(full) && !f_alloc && !g_stage && g_ups.state == 0, "unscale, no flag file: the game's own buffers, no memory, no line");
+        f_uns = "1"; f_free = 0x4000000u + 2 * 0x800000u - 1; ck(REGU(full) && !f_alloc && g_ups.state == 0 && !g_ups.shared, "unscale, DirectMemory short: untouched, never FlexibleMemory, no refusal the render mode would read");
+        f_free = 0x40000000u; g_is_neo = 1; ck(REGU(full) && !f_alloc && g_ups.state == 0, "unscale, a Pro: untouched"); g_is_neo = 0;
+        ck(!REGU(full) && f_alloc == 1 && g_ups.fn == 2 && g_ups.undo && !g_ups.shared && at->width == 1920 && at->height == 1080 && at->pitchInPixel == 1920 && ad[0] == g_ups.fdst[0], "unscale: two 1080p buffers of ours are registered instead");
+        g_buf[0] = (uintptr_t)ad[0]; g_buf[1] = (uintptr_t)ad[1]; void *o1 = ad[1]; f_scene = 0;
+        ck(TAKEU(1) == 1 && PATH() == 4 && SEES(TAB(0), gad[1], 1920, 1080, 1920, o1, 1920, 1080, 1920), "no scene of 1280x720: the frame as it is, the game's buffer 1 into ours");
+        { uint32_t m = L.s[2] / 4 - 64, disp = 0; const uint32_t *q = L.d[2]; for (uint32_t i = 0; i < m; i += ((q[i] >> 16) & 0x3FFF) + 2) disp += ((q[i] >> 8) & 0xFF) == 0x15; ck(disp == 1, "one dispatch"); }
+        f_scene = 1600u << 16 | 900u; ck(TAKEU(0) == 1 && PATH() == 4, "a scene of 1600x900: the frame as it is");
+        f_scene = 1280u << 16 | 720u; uns_numbers(k, 89); ck(TAKEU(0) == 1 && PATH() == 2 && CUT(0) == 0.f && !memcmp(TAB(0xA0), k, sizeof(k)), "a scene of 1280x720: the scaler undone, the numbers of .47 in the slot");
+        g_ups.old = 1; ck(TAKEU(1) == 1 && PATH() == 2, "the word \"old\" of the other flag changes nothing here"); g_ups.old = 0;
+        f_uns = "0"; io(0, ""); ck(TAKEU(0) == 1 && PATH() == 4, "in play: 0 = the frame as it is");
+        f_uns = "80\n"; io(0, ""); uns_numbers(k, 80); ck(TAKEU(1) == 1 && PATH() == 2 && !memcmp(TAB(0xA0), k, sizeof(k)), "in play: 80 = on with .38");
+        { uint32_t e0 = g_ups.undo_edges, l0 = g_ups.undo_left; for (int i = 0; i < 16; i++) { TAKEU(i & 1); COUNTED(700, 20); } int z = 1;
+          for (int i = 0; i < 16; i++) { TAKEU(i & 1); z &= TAB(0xE0)[0] == 0 && TAB(0xE0)[1] == 0; } ck(g_ups.undo_edges - e0 == 16 * 700 && g_ups.undo_left - l0 == 16 * 20 && z, "the counters of every pass are added once and start at 0"); }
+        io(0, ""); ck(!g_ups.undo_rest && TAKEU(0) == 1 && PATH() == 2, "3 % left as they are: at work");
+        for (int i = 0; i < 16; i++) { TAKEU(i & 1); COUNTED(700, 600); } for (int i = 0; i < 16; i++) TAKEU(i & 1);
+        io(0, ""); ck(g_ups.undo_rest == 5 && TAKEU(0) == 1 && PATH() == 4, "most left as they are (a menu, a scene at full size): resting, the frame as it is");
+        int looks = 0; while (g_ups.undo_rest && looks < 20) { io(0, ""); looks++; } ck(looks == 5 && TAKEU(1) == 1 && PATH() == 2, "10 s later another try");
+        f_uns = NULL; io(0, ""); ck(TAKEU(0) == 1 && PATH() == 4, "in play: the file taken away: the frame as it is, our buffers stay");
+        ck(REGU(low), "the game goes to 1280x720: its own buffers, this memory is not for that");
+        f_uns = "1"; ck(!REGU(full) && f_alloc == 1 && g_ups.fn == 2, "back at 1080p: the same memory");
+        return bad; }
     if (mode == 7) {   /* I: the probe */
         static uint8_t gb[3][64]; void *const gad[3] = { gb[0], gb[1], gb[2] }; VoAttr full1080 = { 0x80000000u, 0, 0, 1920, 1080, 1920, 0, 0, 0 }, small720 = { 0x80000000u, 0, 0, 1280, 720, 1280, 0, 0, 0 };
         static VopSize l[VOP_MAX]; int nl = vop_list(l), dup = 0, has = 0; static const uint16_t must[8][2] = { { 1344, 756 }, { 1408, 792 }, { 1440, 810 }, { 1472, 828 }, { 1536, 864 }, { 1600, 900 }, { 1664, 936 }, { 1792, 1008 } };
@@ -391,7 +423,7 @@ def main():
     if r.returncode:
         sys.exit("compile failed\n" + r.stderr[-4000:])
     fails = 0
-    for mode in "0124567":
+    for mode in "01245678":
         r = subprocess.run([str(LLVM / "lli.exe"), "--dlopen=msvcrt.dll", str(OUT / "t.bc"), mode], capture_output=True, text=True)
         print(r.stdout, end="")
         if r.returncode:

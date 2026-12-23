@@ -52,6 +52,7 @@ void c_sample(float u, float v, float *o) {
 void c_gather(int ch, float u, float v, float *o) {      /* the order the hardware returns: lb, rb, rt, lt */
     int c = ch == 1 ? 0 : ch == 2 ? 1 : 2, x = (int)floorf(u * W - 0.5f), y = (int)floorf(v * H - 0.5f);
     o[0] = tx(x, y + 1, c); o[1] = tx(x + 1, y + 1, c); o[2] = tx(x + 1, y, c); o[3] = tx(x, y, c); }
+void c_load(int x, int y, float *o) { for (int c = 0; c < 3; c++) o[c] = tx(x, y, c); o[3] = 1; }
 void c_store(int x, int y, float r, float g, float b) {
     if (x >= OW || y >= OH) return; float *p = out + (y * OW + x) * 3; p[0] = r; p[1] = g; p[2] = b; }
 void ups_main(void *tbl, int gx, int gy, int tid);
@@ -70,6 +71,7 @@ SHIM = r"""
 declare void @c_sample(float, float, ptr)
 declare void @c_gather(i32, float, float, ptr)
 declare void @c_store(i32, i32, float, float, float)
+declare void @c_load(i32, i32, ptr)
 define internal <3 x float> @h_sample(float %u, float %v) alwaysinline {
   %p = alloca [4 x float], align 16
   call void @c_sample(float %u, float %v, ptr %p)
@@ -79,6 +81,12 @@ define internal <3 x float> @h_sample(float %u, float %v) alwaysinline {
 define internal <4 x float> @h_gather(i32 %m, float %u, float %v) alwaysinline {
   %p = alloca [4 x float], align 16
   call void @c_gather(i32 %m, float %u, float %v, ptr %p)
+  %r = load <4 x float>, ptr %p, align 16
+  ret <4 x float> %r
+}
+define internal <4 x float> @h_load(i32 %x, i32 %y) alwaysinline {
+  %p = alloca [4 x float], align 16
+  call void @c_load(i32 %x, i32 %y, ptr %p)
   %r = load <4 x float>, ptr %p, align 16
   ret <4 x float> %r
 }
@@ -107,6 +115,7 @@ def host_build():
     for pat, new in (
             (r"@llvm\.amdgcn\.image\.sample\.lz\.2d\.v3f32\.f32\(i32 7, (float [^,]+), (float [^,]+), <8 x i32> [^,]+, <4 x i32> [^,]+, i1 false, i32 0, i32 0\)", r"@h_sample(\1, \2)"),
             (r"@llvm\.amdgcn\.image\.gather4\.lz\.2d\.v4f32\.f32\((i32 [0-9]+), (float [^,]+), (float [^,]+), <8 x i32> [^,]+, <4 x i32> [^,]+, i1 false, i32 0, i32 0\)", r"@h_gather(\1, \2, \3)"),
+            (r"@llvm\.amdgcn\.image\.load\.2d\.v4f32\.i32\(i32 15, (i32 [^,]+), (i32 [^,]+), <8 x i32> [^,]+, i32 0, i32 0\)", r"@h_load(\1, \2)"),
             (r"@llvm\.amdgcn\.image\.store\.2d\.v4f32\.i32\((<4 x float> [^,]+), i32 15, (i32 [^,]+), (i32 [^,]+), <8 x i32> [^,]+, i32 0, i32 0\)", r"@h_store(\1, \2, \3)")):
         ir, k = re.subn(pat, new, ir)
         n += k
@@ -115,7 +124,7 @@ def host_build():
     ir = ir.replace('target triple = "amdgcn--"', 'target triple = "x86_64-pc-windows-msvc"')
     ir = ir.replace("define amdgpu_cs void @main(ptr addrspace(4) inreg %tbl, i32 inreg %gx, i32 inreg %gy, i32 %tid)",
                     "define void @ups_main(ptr %tbl, i32 %gx, i32 %gy, i32 %tid)")
-    ir = ir.replace("ptr addrspace(4)", "ptr").replace(", !invariant.load !0", "")
+    ir = ir.replace("ptr addrspace(4)", "ptr").replace("ptr addrspace(1)", "ptr").replace(", !invariant.load !0", "")
     ir = ir.replace('"amdgpu-flat-work-group-size"="64,64" ', "")
     (OUT / "ups.ll").write_text(ir + SHIM, encoding="utf-8")
     (OUT / "h.c").write_text(HARNESS, encoding="utf-8")

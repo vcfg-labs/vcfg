@@ -19,14 +19,26 @@
 ; outer quad, o1(f) texel -1, o1(1-f) texel 2, o2(f) texel -2, o2(1-f) texel 3, each function a cubic of f. Middle quad c(y) c(x),
 ; above and below o(y) h(x), at the sides h(y) o(x). What the 20 leave to 1 is the weight of the bilinear green, so the sum is 1
 ; at every phase. Held inside the range of the four nearest texels widened by a quarter on both sides. 6 fetches.
+;
+; Fourth path (0x70 is 2): the frame is 1920x1080, but the game made it from a scene of 1280x720 with a bilinear scaler. Then every
+; small pixel comes back exactly from two neighbours an axis (1.25 and -0.25), and undoing the scaler and enlarging with 4 fitted
+; taps an axis (DEV_SR.md sections 10 and 11) are one filter on the frame. Around the middle pixel m of every three (x mod 3 = 1)
+; all three outputs read the pixels m-2, m-1, m+1, m+2. The middle row and column are not read by the filter: a bilinear scaler
+; leaves .625 (a + b) - .125 (c + d) there, so they say whether these pixels come from it. Where one is off by 2.5 levels the change
+; fades, at 5 the pixel stays as the game made it (HUD, a menu, a scene at full size). A change under 1 level is dropped, one of 3
+; levels is whole: rounding noise. 1 load + 8 gather4. One pixel in 256 is counted at 0xE0.
+; Fifth path (0x70 is 4): the frame as it is.
 ; table:
 ;   +0x00 T#in (the frame to enlarge)      +0x20 T#out (the frame to show)
 ;   +0x40 f32x4 { 1 / out_w, 1 / out_h, in_w, in_h }
 ;   +0x50 f32x4 { 1 / in_w, 1 / in_h, c, cut }   cut: 0 = the first path; else added to 16 x the phase before it is cut off:
 ;                                                -0.01 where the step in / out is not exact in binary, +0.01 where it is
 ;   +0x60 S# bilinear, clamp to edge, normalised coordinates
-;   +0x70 u32 not 0 = the third path         +0xA0 f32x16 its numbers: c, h, o1, o2 as { e0, e1, d0, d1 }, with t = f - 1/2:
-;                                                the function at f and 1 - f = (e0 + e1 t^2) +- t (d0 + d1 t^2)
+;   +0x70 u32 0 = the first path, 1 the third, 2 the fourth, 4 the fifth
+;   +0xA0 f32x16 third path: its numbers c, h, o1, o2 as { e0, e1, d0, d1 }, with t = f - 1/2:
+;                the function at f and 1 - f = (e0 + e1 t^2) +- t (d0 + d1 t^2)
+;   +0xA0 f32x6 fourth path: with p = x - m, the weights of m-+2 = (e0 + e1 p^2) +- p d, then the same of m-+1
+;   +0xE0 u32x2 fourth path, written: pixels counted that have an edge near them, and those of them left as they are
 ; Dispatch: ceil(out_w / 8) x ceil(out_h / 8) groups of 8x8 (a store outside T#out is dropped by the hardware).
 target triple = "amdgcn--"
 declare <3 x float> @llvm.amdgcn.image.sample.lz.2d.v3f32.f32(i32 immarg, float, float, <8 x i32>, <4 x i32>, i1 immarg, i32 immarg, i32 immarg)
@@ -35,6 +47,8 @@ declare void @llvm.amdgcn.image.store.2d.v4f32.i32(<4 x float>, i32 immarg, i32,
 declare float @llvm.floor.f32(float)
 declare float @llvm.maxnum.f32(float, float)
 declare float @llvm.minnum.f32(float, float)
+declare <4 x float> @llvm.amdgcn.image.load.2d.v4f32.i32(i32 immarg, i32, i32, <8 x i32>, i32 immarg, i32 immarg)
+declare float @llvm.fabs.f32(float)
 
 ; the four weights of the Keys cubic (a = -c) at fraction f, for the texels -1, 0, 1, 2; their sum is exactly 1
 define internal <4 x float> @cubic(float %f, float %c) alwaysinline {
@@ -148,6 +162,18 @@ define internal <2 x float> @pair(<16 x float> %k, i32 %i, float %t, float %t2) 
   ret <2 x float> %r1
 }
 
+; fourth path: what a bilinear scaler leaves in the middle of c a . b d, against the pixel m there
+define internal float @off(float %c, float %a, float %b, float %d, float %m) alwaysinline {
+  %ab = fadd float %a, %b
+  %cd = fadd float %c, %d
+  %x = fmul float %ab, 6.250000e-01
+  %y = fmul float %cd, 1.250000e-01
+  %p = fsub float %x, %y
+  %e = fsub float %p, %m
+  %r = call float @llvm.fabs.f32(float %e)
+  ret float %r
+}
+
 define internal float @sat(float %x) alwaysinline {
   %a = call float @llvm.maxnum.f32(float %x, float 0.0)
   %b = call float @llvm.minnum.f32(float %a, float 1.0)
@@ -195,8 +221,23 @@ entry:
 own:
   %p7 = getelementptr i8, ptr addrspace(4) %tbl, i64 112
   %third = load i32, ptr addrspace(4) %p7, align 4, !invariant.load !0
-  %is3 = icmp ne i32 %third, 0
-  br i1 %is3, label %plus, label %keys
+  %is3 = icmp eq i32 %third, 1
+  br i1 %is3, label %plus, label %own2
+
+own2:
+  %is4 = icmp eq i32 %third, 2
+  br i1 %is4, label %undo, label %own3
+
+own3:
+  %is5 = icmp eq i32 %third, 4
+  br i1 %is5, label %copy, label %keys
+
+copy:
+  %k.rgb = call <4 x float> @llvm.amdgcn.image.load.2d.v4f32.i32(i32 15, i32 %x, i32 %y, <8 x i32> %ti, i32 0, i32 0)
+  %k.r = extractelement <4 x float> %k.rgb, i32 0
+  %k.g = extractelement <4 x float> %k.rgb, i32 1
+  %k.b = extractelement <4 x float> %k.rgb, i32 2
+  br label %write
 
 keys:
   %fx0 = call float @llvm.floor.f32(float %px)
@@ -470,10 +511,208 @@ plus:
   %p.b = fadd float %p.bb, %p.t96
   br label %write
 
+undo:
+  %pq = getelementptr i8, ptr addrspace(4) %tbl, i64 160
+  %nq = load <8 x float>, ptr addrspace(4) %pq, align 16, !invariant.load !0
+  %q.n0 = extractelement <8 x float> %nq, i32 0
+  %q.n1 = extractelement <8 x float> %nq, i32 1
+  %q.n2 = extractelement <8 x float> %nq, i32 2
+  %q.n3 = extractelement <8 x float> %nq, i32 3
+  %q.n4 = extractelement <8 x float> %nq, i32 4
+  %q.n5 = extractelement <8 x float> %nq, i32 5
+  ; x: the middle pixel of the three, the place in them (-1, 0, 1) and the weights
+  %q.t1 = fmul float %xh, 0x3FD5555560000000
+  %q.t2 = call float @llvm.floor.f32(float %q.t1)
+  %q.t3 = fmul float %q.t2, 3.0
+  %q.t4 = fadd float %q.t3, 1.0
+  %q.t5 = fsub float %xf, %q.t4
+  %q.t6 = fmul float %q.t5, %q.t5
+  %q.t7 = fmul float %q.n1, %q.t6
+  %q.t8 = fadd float %q.t7, %q.n0
+  %q.t9 = fmul float %q.t5, %q.n2
+  %q.t10 = fadd float %q.t8, %q.t9
+  %q.t11 = fsub float %q.t8, %q.t9
+  %q.t12 = fmul float %q.n4, %q.t6
+  %q.t13 = fadd float %q.t12, %q.n3
+  %q.t14 = fmul float %q.t5, %q.n5
+  %q.t15 = fadd float %q.t13, %q.t14
+  %q.t16 = fsub float %q.t13, %q.t14
+  %q.t17 = fadd float %q.t4, -1.0
+  %q.t18 = fmul float %q.t17, %riw
+  %q.t19 = fadd float %q.t4, 1.0
+  %q.t20 = fmul float %q.t19, %riw
+  %q.t21 = fadd float %q.t4, 2.0
+  %q.t22 = fmul float %q.t21, %riw
+  ; y: the middle pixel of the three, the place in them (-1, 0, 1) and the weights
+  %q.t23 = fmul float %yh, 0x3FD5555560000000
+  %q.t24 = call float @llvm.floor.f32(float %q.t23)
+  %q.t25 = fmul float %q.t24, 3.0
+  %q.t26 = fadd float %q.t25, 1.0
+  %q.t27 = fsub float %yf, %q.t26
+  %q.t28 = fmul float %q.t27, %q.t27
+  %q.t29 = fmul float %q.n1, %q.t28
+  %q.t30 = fadd float %q.t29, %q.n0
+  %q.t31 = fmul float %q.t27, %q.n2
+  %q.t32 = fadd float %q.t30, %q.t31
+  %q.t33 = fsub float %q.t30, %q.t31
+  %q.t34 = fmul float %q.n4, %q.t28
+  %q.t35 = fadd float %q.t34, %q.n3
+  %q.t36 = fmul float %q.t27, %q.n5
+  %q.t37 = fadd float %q.t35, %q.t36
+  %q.t38 = fsub float %q.t35, %q.t36
+  %q.t39 = fadd float %q.t26, -1.0
+  %q.t40 = fmul float %q.t39, %rih
+  %q.t41 = fadd float %q.t26, 1.0
+  %q.t42 = fmul float %q.t41, %rih
+  %q.t43 = fadd float %q.t26, 2.0
+  %q.t44 = fmul float %q.t43, %rih
+  ; four quads round the middle row and column, two on each of these; at the common corner of the four texels
+  %q.lt = call <4 x float> @llvm.amdgcn.image.gather4.lz.2d.v4f32.f32(i32 2, float %q.t18, float %q.t40, <8 x i32> %ti, <4 x i32> %sm, i1 false, i32 0, i32 0)
+  %q.lt0 = extractelement <4 x float> %q.lt, i32 0
+  %q.lt1 = extractelement <4 x float> %q.lt, i32 1
+  %q.lt2 = extractelement <4 x float> %q.lt, i32 2
+  %q.lt3 = extractelement <4 x float> %q.lt, i32 3
+  %q.rt = call <4 x float> @llvm.amdgcn.image.gather4.lz.2d.v4f32.f32(i32 2, float %q.t22, float %q.t40, <8 x i32> %ti, <4 x i32> %sm, i1 false, i32 0, i32 0)
+  %q.rt0 = extractelement <4 x float> %q.rt, i32 0
+  %q.rt1 = extractelement <4 x float> %q.rt, i32 1
+  %q.rt2 = extractelement <4 x float> %q.rt, i32 2
+  %q.rt3 = extractelement <4 x float> %q.rt, i32 3
+  %q.lb = call <4 x float> @llvm.amdgcn.image.gather4.lz.2d.v4f32.f32(i32 2, float %q.t18, float %q.t44, <8 x i32> %ti, <4 x i32> %sm, i1 false, i32 0, i32 0)
+  %q.lb0 = extractelement <4 x float> %q.lb, i32 0
+  %q.lb1 = extractelement <4 x float> %q.lb, i32 1
+  %q.lb2 = extractelement <4 x float> %q.lb, i32 2
+  %q.lb3 = extractelement <4 x float> %q.lb, i32 3
+  %q.rb = call <4 x float> @llvm.amdgcn.image.gather4.lz.2d.v4f32.f32(i32 2, float %q.t22, float %q.t44, <8 x i32> %ti, <4 x i32> %sm, i1 false, i32 0, i32 0)
+  %q.rb0 = extractelement <4 x float> %q.rb, i32 0
+  %q.rb1 = extractelement <4 x float> %q.rb, i32 1
+  %q.rb2 = extractelement <4 x float> %q.rb, i32 2
+  %q.rb3 = extractelement <4 x float> %q.rb, i32 3
+  %q.ct = call <4 x float> @llvm.amdgcn.image.gather4.lz.2d.v4f32.f32(i32 2, float %q.t20, float %q.t40, <8 x i32> %ti, <4 x i32> %sm, i1 false, i32 0, i32 0)
+  %q.ct0 = extractelement <4 x float> %q.ct, i32 0
+  %q.ct3 = extractelement <4 x float> %q.ct, i32 3
+  %q.cb = call <4 x float> @llvm.amdgcn.image.gather4.lz.2d.v4f32.f32(i32 2, float %q.t20, float %q.t44, <8 x i32> %ti, <4 x i32> %sm, i1 false, i32 0, i32 0)
+  %q.cb0 = extractelement <4 x float> %q.cb, i32 0
+  %q.cb3 = extractelement <4 x float> %q.cb, i32 3
+  %q.lm = call <4 x float> @llvm.amdgcn.image.gather4.lz.2d.v4f32.f32(i32 2, float %q.t18, float %q.t42, <8 x i32> %ti, <4 x i32> %sm, i1 false, i32 0, i32 0)
+  %q.lm2 = extractelement <4 x float> %q.lm, i32 2
+  %q.lm3 = extractelement <4 x float> %q.lm, i32 3
+  %q.rm = call <4 x float> @llvm.amdgcn.image.gather4.lz.2d.v4f32.f32(i32 2, float %q.t22, float %q.t42, <8 x i32> %ti, <4 x i32> %sm, i1 false, i32 0, i32 0)
+  %q.rm2 = extractelement <4 x float> %q.rm, i32 2
+  %q.rm3 = extractelement <4 x float> %q.rm, i32 3
+  %q.rgb = call <4 x float> @llvm.amdgcn.image.load.2d.v4f32.i32(i32 15, i32 %x, i32 %y, <8 x i32> %ti, i32 0, i32 0)
+  %q.ir = extractelement <4 x float> %q.rgb, i32 0
+  %q.ig = extractelement <4 x float> %q.rgb, i32 1
+  %q.ib = extractelement <4 x float> %q.rgb, i32 2
+  ; the filter
+  %q.t45 = fmul float %q.t10, %q.lt3
+  %q.t46 = fmul float %q.t15, %q.lt2
+  %q.t47 = fadd float %q.t46, %q.t45
+  %q.t48 = fmul float %q.t16, %q.rt3
+  %q.t49 = fadd float %q.t48, %q.t47
+  %q.t50 = fmul float %q.t11, %q.rt2
+  %q.t51 = fadd float %q.t50, %q.t49
+  %q.t52 = fmul float %q.t32, %q.t51
+  %q.t53 = fmul float %q.t10, %q.lt0
+  %q.t54 = fmul float %q.t15, %q.lt1
+  %q.t55 = fadd float %q.t54, %q.t53
+  %q.t56 = fmul float %q.t16, %q.rt0
+  %q.t57 = fadd float %q.t56, %q.t55
+  %q.t58 = fmul float %q.t11, %q.rt1
+  %q.t59 = fadd float %q.t58, %q.t57
+  %q.t60 = fmul float %q.t37, %q.t59
+  %q.t61 = fadd float %q.t60, %q.t52
+  %q.t62 = fmul float %q.t10, %q.lb3
+  %q.t63 = fmul float %q.t15, %q.lb2
+  %q.t64 = fadd float %q.t63, %q.t62
+  %q.t65 = fmul float %q.t16, %q.rb3
+  %q.t66 = fadd float %q.t65, %q.t64
+  %q.t67 = fmul float %q.t11, %q.rb2
+  %q.t68 = fadd float %q.t67, %q.t66
+  %q.t69 = fmul float %q.t38, %q.t68
+  %q.t70 = fadd float %q.t69, %q.t61
+  %q.t71 = fmul float %q.t10, %q.lb0
+  %q.t72 = fmul float %q.t15, %q.lb1
+  %q.t73 = fadd float %q.t72, %q.t71
+  %q.t74 = fmul float %q.t16, %q.rb0
+  %q.t75 = fadd float %q.t74, %q.t73
+  %q.t76 = fmul float %q.t11, %q.rb1
+  %q.t77 = fadd float %q.t76, %q.t75
+  %q.t78 = fmul float %q.t33, %q.t77
+  %q.t79 = fadd float %q.t78, %q.t70
+  ; not further than half the range of the four pixels round the middle
+  %q.t80 = call float @llvm.minnum.f32(float %q.lt1, float %q.lb2)
+  %q.t81 = call float @llvm.minnum.f32(float %q.rt0, float %q.rb3)
+  %q.t82 = call float @llvm.minnum.f32(float %q.t80, float %q.t81)
+  %q.t83 = call float @llvm.maxnum.f32(float %q.lt1, float %q.lb2)
+  %q.t84 = call float @llvm.maxnum.f32(float %q.rt0, float %q.rb3)
+  %q.t85 = call float @llvm.maxnum.f32(float %q.t83, float %q.t84)
+  %q.t86 = fsub float %q.t85, %q.t82
+  %q.t87 = fmul float %q.t86, 0.5
+  %q.t88 = fsub float %q.t82, %q.t87
+  %q.t89 = call float @llvm.maxnum.f32(float %q.t79, float %q.t88)
+  %q.t90 = fadd float %q.t85, %q.t87
+  %q.t91 = call float @llvm.minnum.f32(float %q.t89, float %q.t90)
+  ; the check: the middle column in four rows, the middle row in four columns
+  %q.t92 = call float @off(float %q.lt3, float %q.lt2, float %q.rt3, float %q.rt2, float %q.ct3)
+  %q.t93 = call float @off(float %q.lt3, float %q.lt0, float %q.lb3, float %q.lb0, float %q.lm3)
+  %q.t94 = call float @llvm.maxnum.f32(float %q.t92, float %q.t93)
+  %q.t95 = call float @off(float %q.lt0, float %q.lt1, float %q.rt0, float %q.rt1, float %q.ct0)
+  %q.t96 = call float @llvm.maxnum.f32(float %q.t94, float %q.t95)
+  %q.t97 = call float @off(float %q.lt2, float %q.lt1, float %q.lb2, float %q.lb1, float %q.lm2)
+  %q.t98 = call float @llvm.maxnum.f32(float %q.t96, float %q.t97)
+  %q.t99 = call float @off(float %q.lb3, float %q.lb2, float %q.rb3, float %q.rb2, float %q.cb3)
+  %q.t100 = call float @llvm.maxnum.f32(float %q.t98, float %q.t99)
+  %q.t101 = call float @off(float %q.rt3, float %q.rt0, float %q.rb3, float %q.rb0, float %q.rm3)
+  %q.t102 = call float @llvm.maxnum.f32(float %q.t100, float %q.t101)
+  %q.t103 = call float @off(float %q.lb0, float %q.lb1, float %q.rb0, float %q.rb1, float %q.cb0)
+  %q.t104 = call float @llvm.maxnum.f32(float %q.t102, float %q.t103)
+  %q.t105 = call float @off(float %q.rt2, float %q.rt1, float %q.rb2, float %q.rb1, float %q.rm2)
+  %q.t106 = call float @llvm.maxnum.f32(float %q.t104, float %q.t105)
+  ; 1 up to an error of 2.5 levels, 0 from 5 on
+  %q.t107 = fmul float %q.t106, 102.0
+  %q.t108 = fsub float 2.0, %q.t107
+  %q.t109 = call float @sat(float %q.t108)
+  ; nothing up to a change of 1 level, all from 3 on
+  %q.t110 = fsub float %q.t91, %q.ig
+  %q.t111 = call float @llvm.fabs.f32(float %q.t110)
+  %q.t112 = fmul float %q.t111, 127.5
+  %q.t113 = fsub float %q.t112, 0.5
+  %q.t114 = call float @sat(float %q.t113)
+  %q.t115 = fmul float %q.t110, %q.t114
+  %q.t116 = fmul float %q.t115, %q.t109
+  %q.r = fadd float %q.ir, %q.t116
+  %q.g = fadd float %q.ig, %q.t116
+  %q.b = fadd float %q.ib, %q.t116
+  ; one pixel of every fourth group is counted: has it an edge near it (over 6 levels), and is it left as it is
+  %q.gi = or i32 %gx, %gy
+  %q.g1 = and i32 %q.gi, 1
+  %q.g2 = or i32 %q.g1, %tid
+  %q.pick = icmp eq i32 %q.g2, 0
+  %q.edge = fcmp ogt float %q.t86, 0x3F9A1A1A20000000
+  %q.cnt = and i1 %q.pick, %q.edge
+  br i1 %q.cnt, label %count, label %undone
+
+count:
+  %q.ci = ptrtoint ptr addrspace(4) %tbl to i64
+  %q.c0 = add i64 %q.ci, 224
+  %q.p0 = inttoptr i64 %q.c0 to ptr addrspace(1)
+  %q.a0 = atomicrmw add ptr addrspace(1) %q.p0, i32 1 monotonic
+  %q.no = fcmp ole float %q.t109, 0.0
+  br i1 %q.no, label %count2, label %undone
+
+count2:
+  %q.c1 = add i64 %q.ci, 228
+  %q.p1 = inttoptr i64 %q.c1 to ptr addrspace(1)
+  %q.a1 = atomicrmw add ptr addrspace(1) %q.p1, i32 1 monotonic
+  br label %undone
+
+undone:
+  br label %write
+
 write:
-  %r = phi float [ %or0, %keys ], [ %c.r0, %controller ], [ %p.r, %plus ]
-  %gg = phi float [ %g2, %keys ], [ %c.g0, %controller ], [ %p.t95, %plus ]
-  %bl = phi float [ %ob0, %keys ], [ %c.b0, %controller ], [ %p.b, %plus ]
+  %r = phi float [ %or0, %keys ], [ %c.r0, %controller ], [ %p.r, %plus ], [ %q.r, %undone ], [ %k.r, %copy ]
+  %gg = phi float [ %g2, %keys ], [ %c.g0, %controller ], [ %p.t95, %plus ], [ %q.g, %undone ], [ %k.g, %copy ]
+  %bl = phi float [ %ob0, %keys ], [ %c.b0, %controller ], [ %p.b, %plus ], [ %q.b, %undone ], [ %k.b, %copy ]
   %or = call float @sat(float %r)
   %og = call float @sat(float %gg)
   %ob = call float @sat(float %bl)

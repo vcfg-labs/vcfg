@@ -525,6 +525,7 @@ static mv_cand_t g_mvc[MV_NC]; static int g_mvc_n = 0;       // IO thread
 #include "scene.h"
 static scene_t g_scene, g_scene_next;
 static volatile uint32_t g_scene_wh = 0;   // width << 16 | height of a scaled scene, 0 = the scan-out size (any thread)
+uint32_t gv_scene_wh(void) { return __atomic_load_n(&g_scene_wh, __ATOMIC_ACQUIRE); }
 static int scene_scaled(void) { return __atomic_load_n(&g_scene_wh, __ATOMIC_ACQUIRE) != 0u; }
 // the size the game's depth and velocity targets are measured against
 static void scene_size(uint32_t *w, uint32_t *h)
