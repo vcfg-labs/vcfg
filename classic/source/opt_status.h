@@ -607,9 +607,9 @@ static inline const char *opt_fg_plain(const char *why)
         { "hibernating", "the game was busy at the start" }, { "canvas res", "not for this picture size" }, { "no gnm", "not possible in this game" }, { "no flip", "not possible in this game" },
         { "indices", "not possible in this game" }, { "buffers", "not possible in this game" }, { "surface", "not possible in this game" },
         { "register", "not possible in this game" }, { "safe mode", "not possible in this game" }, { "res ", "not for this picture size" } };
-    if (!strncmp(why, "waiting", 7)) return why;   // "waiting for buffers" is no refusal
+    if (strstr(why, "waiting") == why) return why;   // "waiting for buffers" is no refusal
     for (unsigned i = 0; i < sizeof(k) / sizeof(k[0]); i++) if (strstr(why, k[i][0])) return k[i][1];
-    return !strncmp(why, "safe ", 5) ? why + 5 : why;
+    return strstr(why, "safe ") == why ? why + 5 : why;
 }
 // Header line of the selected row ("BELOW 30: MEMORY TIGHT" once upper-cased by the overlay); 0 when the row has
 // nothing to say (off without a reason, no live state). The overlay shows 38 characters at most.
