@@ -5,9 +5,10 @@ A game may draw its depth compressed, copy it for its later passes and never exp
 0xdb6db6db, 0xaaaaaaaa, 0x77777777 ... After a clamp to 0..1 they pass for depth, and a figure before a turning world is drawn twice.
  1. depth_near (the real shader, tools/canvas_equiv): exactly 1 for a cell with such a word, a NaN or an infinity; real depth as before, below 1
  2. canvas_depth_plausible / cv_znoise_step (canvas_live.h, compiled here): noise -1 wherever it lies, real depth 1, cleared depth 0; 30 frames
- 3. the real gv.c on the target tables of two real frames whose first choice is such a surface: refused, proven or seeded, the clean one is
-    found, the gvcache record is rewritten, an old record is cured, the next session starts with the clean one
- 4. a title with no other depth (a copy of another size is none) keeps its vectors: the refused one comes back after 3 complete scans, read as one flat depth
+ 3. the real gv.c on the target tables of two real frames whose first choice is such a surface: it stays, handed out flat, until the game's
+    readable copy is found; an old record is cured, the next session starts with the copy
+ 4. nothing lasts: a good target whose memory held something else comes back with a look, a stored copy that is gone does not take the
+    vectors with it, a moving resolution does not drop the copy
 """
 import ctypes
 import json
@@ -68,12 +69,14 @@ ctypes.c_uint64.in_dll(lib, "g_pool_bytes").value = pool.size
 tab = np.ctypeslib.as_array((ctypes.c_uint32 * 1024).in_dll(lib, "g_table"))
 
 
-def near(z, rev, flat=0):
+def near(z, rev, flat=False):
     tab[:] = 0
     at = (BUFFER_BASE + 16 * names.index("depth_b")) // 4
     tab[at:at + 4] = [0, 0, 480 * 270 * 2, 0x27FAC]
-    tab[P["CV_ZFLAGS"] // 4:P["CV_ZFLAGS"] // 4 + 4] = [1, 0, rev, flat]
+    tab[P["CV_ZFLAGS"] // 4:P["CV_ZFLAGS"] // 4 + 4] = [1, 0, rev, 0]
     cpuir.depth_tsharp(tab, P["CV_ZTEX"], 1)
+    if flat:
+        tab[P["CV_ZTEX"] // 4 + 3] = 9 << 28 | 0xFA8 | (0 if rev else 1)       # as gv_zfg_target hands it out
     z4 = np.zeros((1080, 1920, 4), np.float32)
     z4[..., 0] = z
     lib.rt_set_texture(1, z4.ctypes.data, 1920, 1080, 1920, 1)
@@ -102,7 +105,7 @@ check(((got == 1) == marks).all() and marks.sum() >= 14, f"one word of noise, a 
 one = np.ones((1080, 1920), np.float32)
 check(near(one, 1).max() < 1 and near(one * 0, 0).max() < 1, "a real depth of exactly 1 is not the mark")
 
-check((near(bad, 1, 1) == .5).all() and (near(bad, 0, 1) == .5).all(), "a target known to hold no depth (zflags.w): one flat depth")
+check((near(bad, 1, True) == 0).all() and (near(bad, 0, True) == 0).all(), "a flat T# (DST_SEL_X a constant): the far plane, whatever the words are")
 
 # ---- 2: the check of the canvas
 src = (ROOT / "classic" / "source" / "canvas_live.h").read_text(encoding="utf-8")
@@ -117,8 +120,30 @@ def cut(sig):
 #include <stdio.h>
 #include <string.h>
 #define cv_np_fresh(p, n) ((void)(p))
-""" + "\n".join(re.findall(r"#define CV_Z_(?:BAD_NEW|NOISE_MIN)[^\n]*", src)) + "\n" + cut("static float cv_half(") + cut("static int canvas_depth_plausible(")
-                        + cut("static int cv_znoise_step(") + r"""
+""" + "\n".join(re.findall(r"#define CV_Z_(?:BAD_NEW|NOISE_MIN|PROVEN|STALE|FRESH) [^\n]*", src)) + "\n" + cut("static float cv_half(") + cut("static int canvas_depth_plausible(")
+                        + cut("static int cv_znoise_step(") + """
+static uint32_t cv_zgood_gen, cv_zbad_gen = 0xffffffffu, cv_zbad, cv_zstale, cv_zfresh, cv_zstale_gen = 0xffffffffu;
+static uint32_t cv_zpend_read, cv_zpend_slot, cv_zpend_gen = 2u, cv_zok_seq, cv_zok_gen, cv_zn_bad, cv_pending_seq;
+static int cv_zpend_flat, n_noise, n_good, n_stale, n_drop, n_look, look_says;
+static uint8_t *g_zb;
+#define GV_HAS_ZNOISE 1
+#define GV_HAS_ZSTALE 1
+#define cv_ptr(x) (g_zb)
+#define lg(...) ((void)0)
+static void gv_zfg_noise(uint32_t g) { n_noise++; }
+static void gv_zfg_looked(uint32_t g, int d) { n_look++; look_says = d; }
+static void gv_zfg_good(void) { n_good++; }
+static void gv_zfg_stale(uint32_t g, int on) { n_stale++; }
+static void gv_zfg_invalid(uint32_t g) { n_drop++; }
+""" + cut("static uint32_t cv_zcheck(") + cut("static int cv_zstale_step(") + "static void harvest(void)\n{\n"
+                        + src[src.index("    if (cv_zpend_read) {\n        int zpl"):src.index("\n    }\n", src.index("    if (cv_zpend_read) {\n        int zpl")) + 7] + "}\n" + r"""
+// one canvas frame with this depth in the buffer: 1 = the next frame may use it
+static int shown(const uint16_t *z, int flat)
+{
+    g_zb = (uint8_t *)z; cv_zpend_read = 1u; cv_zpend_flat = flat; cv_pending_seq++;
+    harvest();
+    return cv_zok_seq == cv_pending_seq;
+}
 int main(int argc, char **argv)
 {
     static uint16_t z[270 * 480];
@@ -128,11 +153,23 @@ int main(int argc, char **argv)
         for (int i = 1; i <= 120; i++) { int p = canvas_depth_plausible((const uint8_t *)z); n[p + 1]++; if (cv_znoise_step(p, 2u * k) && !at) at = i; }
         printf("%d %d %d %d\n", n[0], n[1], n[2], at);
     }
-    // a run is over with one plausible frame, a frame of cleared depth does not end it, another target starts at 0
+    // a run is over with one plausible frame and with one of cleared depth, another target starts at 0
     int r = 0; for (int i = 0; i < 29; i++) r |= cv_znoise_step(-1, 900u);
     r |= cv_znoise_step(1, 900u); for (int i = 0; i < 29; i++) r |= cv_znoise_step(-1, 900u);
     r |= cv_znoise_step(0, 900u); int s = cv_znoise_step(-1, 900u); for (int i = 0; i < 29; i++) r |= cv_znoise_step(-1, 902u);
-    printf("%d %d\n", r, s); return 0;
+    printf("%d %d\n", r, s);
+    // the harvest of the canvas: real depth of file 3, noise of file 0
+    static uint16_t good[270 * 480], bad[270 * 480], flat[270 * 480];
+    FILE *f = fopen(argv[1], "rb"); fread(bad, 2, 270 * 480, f); fclose(f); f = fopen(argv[4], "rb"); fread(good, 2, 270 * 480, f); fclose(f);
+    int bad_used = 0, flat_used = 0, ok = 0;
+    for (int i = 0; i < 40; i++) ok += shown(good, 0);
+    for (int i = 0; i < 300; i++) bad_used += shown(bad, 0);       // gv answers late: nothing is dropped, no frame uses it
+    int asked = n_noise, g0 = n_good;
+    for (int i = 0; i < 40; i++) flat_used += shown(flat, 1);      // one value everywhere is a depth here
+    int l0 = shown(bad, 2), s0 = look_says, l1 = shown(good, 2), s1 = look_says;
+    cv_zpend_gen = 4u; for (int i = 0; i < 100; i++) bad_used += shown(bad, 0);      // a target of this moment: not dropped either
+    printf("%d %d %d %d %d %d %d | %d %d %d %d %d\n", ok, bad_used, asked, flat_used, n_good - g0, n_drop, n_stale, l0, s0, l1, s1, n_look);
+    return 0;
 }
 """, encoding="utf-8")
 
@@ -148,7 +185,7 @@ def cells(share, area=None):
     return z
 
 
-CASES = [("noise on 84 % of the cells", cells(.84), -1), ("noise on 25 %", cells(.25), -1), ("a compressed right half", cells(1., np.s_[:, 240:]), -1),
+CASES = [("noise on 84 % of the cells", cells(.84), -1), ("a compressed right two thirds", cells(1., np.s_[:, 160:]), -1), ("noise on 21 %", cells(.21), 1),
          ("real depth", cells(0), 1), ("4 % of stale cells", cells(.04), 1), ("cleared depth", np.zeros((270, 480), np.float16), 0)]
 for i, c in enumerate(CASES):
     c[1].astype("<f2").tofile(OUT / f"z{i}.bin")
@@ -156,90 +193,137 @@ _, cc, lli = T.SM.find_toolchain()
 subprocess.run([cc, "--target=x86_64-pc-windows-msvc", "-O1", "-w", "-emit-llvm", "-c", str(OUT / "c.c"), "-o", str(OUT / "c.bc")], check=True)
 said = subprocess.run([lli, "--dlopen=msvcrt.dll", str(OUT / "c.bc"), *[str(OUT / f"z{i}.bin") for i in range(len(CASES))]], capture_output=True,
                       text=True, check=True).stdout.splitlines()
+check(said.pop() == "40 0 10 40 40 0 0 | 0 0 0 1 2", "the canvas: noise is never used and drops nothing, flat depth is used, the frame of a look is not, its answer goes to gv")
+build = src[src.index("zflat = gv_zfg_flat();"):]
+check(re.match(r"zflat = gv_zfg_flat\(\);\s*if \(zflat == 2\) zuse = 0;", build) and re.search(r"z1080 &&\s*!zflat\)", build) and "(!z1080 || zflat) ego_why" in build,
+      "a look runs without depth, no camera vectors (cam_mv, egomo) from a flat depth")
 for (what, _, want), l in zip(CASES, said):
     n = [int(v) for v in l.split()]
     if want == -1:
         check(n[0] >= 110 and 0 < n[3] <= 40, f"{what}: no depth in {n[0]} of 120 frames, refused at frame {n[3]}")
     else:
         check(n[want + 1] == 120 and not n[3], f"{what}: {n[want + 1]} of 120 frames as before, never refused")
-check(said[-1] == "0 1", "the run of 30: ended by one plausible frame, not by cleared ones, counted per target")
+check(said[-1] == "0 0", "the run of 30: ended by one plausible frame or one of cleared depth, counted per target")
 
 # ---- 3, 4: gv.c
 body = T.MAIN[T.MAIN.index("#define GMAIN GV_DIR"):T.MAIN.index("static void bads(void)")] + r"""
-#define REC "gvcache 2\ntitle CUSA00001\nver 01.00\nfails 0\nz %010llx fmt 3 num 7 w 1920 h 1080 pitch 2048 alloch 1152 tile %d zrev 1\n"
+#define K "k-same-1920x1080"
+#define A 0x08f4310000ull   // drawn, its words are noise
+#define B 0x0933e90000ull   // the copy the game reads
 static int has(const char *t) { const char *f = fs_get(GMAIN); return f && strstr(f, t) != NULL; }
-static void noise(void) { gv_zfg_noise(Z.gen); g_now += 100000u; gv_io_tick(); }
+static const char *hex(uint64_t a) { static char b[4][16]; static int n; char *o = b[n = (n + 1) & 3]; snprintf(o, 16, "%010llx", (unsigned long long)a); return o; }
+static void record(uint64_t z, uint64_t not_a, int tile)
+{
+    char r[256], q[32] = "";
+    if (not_a) snprintf(q, sizeof(q), " not %s", hex(not_a));
+    snprintf(r, sizeof(r), "gvcache 2\ntitle CUSA00001\nver 01.00\nfails 0\nz %s fmt 3 num 7 w 1920 h 1080 pitch 2048 alloch 1152 tile %d zrev 1%s\n", hex(z), tile, q);
+    start("CUSA00001\n"); fs_set(GMAIN, r); restart("CUSA00001\n"); idle();
+}
+// one canvas frame: -1 no depth target (no vectors), 0 the words, 1 flat, 2 a look
+static int frame(void)
+{
+    uint32_t t[8], bytes, gen; uint64_t a; int rev;
+    if (!gv_zfg_target(t, &a, &bytes, &rev, &gen)) return -1;
+    ASSERT((t[3] & 7u) == (gv_zfg_flat() == 1 ? (rev ? 0u : 1u) : 4u) && (t[3] >> 3) == ((5u | 6u << 3 | 7u << 6) | (Z.d.tile << 17) | (9u << 25)));
+    return gv_zfg_flat();
+}
+// frames until the look comes; depth: what the look sees
+static int until_look(int depth) { for (int i = 1; i < 2000; i++) if (frame() == 2) { gv_zfg_looked(Z.gen, depth); return i; } return 0; }
+// the frame of table t; keep: this depth and no other; size of A and B
+static int g_normal;   // the game draws with normal Z
+static void scan(const char *t, uint64_t keep, uint32_t w, uint32_t h)
+{
+    const tab_t *q = tab(t);
+    frame_new(q->draws, q->disp);
+    for (uint32_t k = 0; k < q->n; k++) {
+        row_t r = q->r[k];
+        if (keep && r.depth && r.base != keep) continue;
+        if (w && (r.base == A || r.base == B)) { r.w = (uint16_t)w; r.h = (uint16_t)h; }
+        one_row(&r, q->draws + q->disp);
+        pm4_rt_t *z = &g_scan.rt[g_scan.nrt - 1u];
+        if (g_normal && r.base == A) { z->zfunc[3] = z->zfunc[6]; z->zfunc[6] = 0u; }
+    }
+    scan_done();
+}
+
 static void title(const char *t, uint64_t bad, uint64_t good, int tile)
 {
-    char rec[256], g[16], b[16]; uint32_t w, h;
-    snprintf(g, sizeof(g), "%010llx", (unsigned long long)good); snprintf(b, sizeof(b), "%010llx", (unsigned long long)bad);
-    // an old record holds the bad one, the canvas found it plausible for a long time
-    start("CUSA00001\n");
-    snprintf(rec, sizeof(rec), REC, (unsigned long long)bad, tile); fs_set(GMAIN, rec);
-    restart("CUSA00001\n"); idle();
-    ASSERT(Z.ok && Z.seeded && Z.addr == bad);
+    record(bad, 0, tile);
+    ASSERT(Z.ok && Z.seeded && Z.addr == bad && frame() == 0);
     goods(); goods();
-    ASSERT(ZP.ok && ZP.addr == bad && has(b));
-    noise();
-    ASSERT(!Z.ok && !canvas_z(&w, &h) && !ZP.ok && !has(b) && log_seen("refused: its words are no depth"));
-    // the search takes the clean one, and the bad one never again, whatever the frames say
-    feed(t);
-    ASSERT(Z.ok && Z.addr == good && !gv_zfg_noisy() && canvas_z(&w, &h) && w == 1920u && h == 1080u);
-    for (int i = 0; i < 6; i++) { feed(t); ASSERT(Z.addr == good); }
+    uint32_t g = Z.gen;
+    gv_zfg_noise(Z.gen);
+    ASSERT(Z.ok && Z.addr == bad && Z.gen == g && frame() == 1 && log_seen("its words are no depth") && has(hex(bad)));   // nothing dropped
+    feed(t); ASSERT(Z.addr == bad && frame() == 2); gv_zfg_looked(Z.gen, 0);      // a copy is there: look, then a second scan
+    ASSERT(frame() == 1);
+    feed(t); ASSERT(Z.ok && Z.addr == good && frame() == 0);
+    for (int i = 0; i < 6; i++) { feed(t); ASSERT(Z.addr == good && frame() == 0); }
     goods();
-    char line[24]; snprintf(line, sizeof(line), "not %s", b);
-    ASSERT(has(g) && has(line) && !gv_zfg_noisy() && Z.zrev == 1);
-    for (int i = 0; i < 12; i++) {                              // nor in frames that do not show the clean one, in a row or not
-        const tab_t *q = tab(t);
-        frame_new(q->draws, q->disp);
-        for (uint32_t k = 0; k < q->n; k++) if (!q->r[k].depth || q->r[k].base == bad) one_row(&q->r[k], q->draws + q->disp);
-        scan_done(); ASSERT(!Z.ok || Z.addr != bad);
-        if (i == 5) feed(t);
-    }
-    feed(t); feed(t); ASSERT(Z.ok && Z.addr == good);
-    gv_zfg_invalid(Z.gen); g_now += 100000u; gv_io_tick();      // even when the clean one is lost for a while (menu)
-    for (int i = 0; i < 6; i++) { feed(t); ASSERT(!Z.ok || Z.addr != bad); }
-    // the next session starts with it
+    char line[24]; snprintf(line, sizeof(line), "not %s", hex(bad));
+    ASSERT(has(hex(good)) && has(line) && Z.zrev == 1);
+    for (int i = 0; i < 12; i++) { scan(t, bad, 0, 0); ASSERT(Z.ok && (Z.addr == good ? frame() == 0 : frame() > 0)); }   // the copy is not in the frame: flat, no gap
+    feed(t); if (frame() == 2) gv_zfg_looked(Z.gen, 0);
+    feed(t); ASSERT(Z.addr == good && frame() == 0);
     restart("CUSA00001\n"); idle();
-    ASSERT(Z.ok && Z.seeded && Z.addr == good && !gv_zfg_noisy());
-    for (int i = 0; i < 6; i++) { feed(t); ASSERT(Z.ok && Z.addr == good); }
-    // no record at all: the scan prefers the bad one or the clean one; refused at once in the first case
-    start("CUSA00001\n");
-    feed(t);
-    int first = Z.addr == bad;
-    if (first) { noise(); feed(t); }
-    ASSERT(Z.ok && Z.addr == good);
-    printf("ok   %s: %s refused, %s taken and stored; without a record the scan %s\n", t, b, g, first ? "chose the bad one first" : "finds the clean one itself");
-}
-static void only_one(void)
-{
-    uint32_t w, h;
-    const tab_t *t = tab("k-same-1920x1080");
-    start("CUSA00001\n");
-    for (int n = 0; n < 5; n++) {
-        frame_new(t->draws, t->disp);
-        for (uint32_t i = 0; i < t->n; i++) {
-            row_t r = t->r[i];
-            if (r.base == 0x0933e90000ull) { r.w = 1600; r.h = 900; }   // a copy, but not of this scene's size
-            one_row(&r, t->draws + t->disp);
-        }
-        scan_done();
-        if (n == 0) { ASSERT(Z.ok && Z.addr == 0x08f4310000ull && !gv_zfg_noisy()); goods(); noise(); ASSERT(!canvas_z(&w, &h)); }
-        else if (n < 3) ASSERT(!canvas_z(&w, &h));
-        else { ASSERT(Z.ok && Z.addr == 0x08f4310000ull && gv_zfg_noisy() && canvas_z(&w, &h)); noise(); ASSERT(Z.ok); }
-    }
-    goods();
-    ASSERT(Z.ok && ZP.ok && !has("08f4310000"));                 // proven by its flat frames, but not in the record
-    restart("CUSA00001\n"); idle();
-    ASSERT(!Z.ok && !gv_zfg_noisy());
-    printf("ok   no other depth: the refused one is back after 3 complete scans, for this session only\n");
+    ASSERT(Z.ok && Z.seeded && Z.addr == good && frame() == 0);
+    for (int i = 0; i < 6; i++) { feed(t); ASSERT(Z.addr == good && frame() == 0); }
+    printf("ok   %s: %s flat at once, %s taken after a look and a second scan, stored, first in the next session\n", t, hex(bad), hex(good));
 }
 int main(int argc, char **argv)
 {
     snprintf(g_bb_dir, sizeof(g_bb_dir), "%s", argv[1]);
-    title("k-same-1920x1080", 0x08f4310000ull, 0x0933e90000ull, 0);
+    title(K, A, B, 0);
     title("i-same-1920x1080", 0x0843970000ull, 0x08430f0000ull, 2);
-    only_one();
+
+    // a good target whose memory held something else (loading, a film, a menu): back with the first look, the copy is not taken
+    record(A, 0, 0); goods(); goods(); ASSERT(ZP.ok);
+    gv_zfg_noise(Z.gen); ASSERT(frame() == 1);
+    int n = until_look(0) + 1, m = until_look(0);                  // still the menu
+    ASSERT(n == 60 && m == 120);
+    feed(K); ASSERT(Z.addr == A && frame() == 2);
+    uint32_t g = Z.gen;
+    gv_zfg_looked(Z.gen, 1); ASSERT(Z.ok && Z.addr == A && Z.gen == g + 2u && frame() == 0);
+    for (int i = 0; i < 4; i++) { feed(K); ASSERT(Z.addr == A && frame() == 0); }
+    goods(); ASSERT(has(hex(A)) && !has("not "));
+    gv_zfg_noise(Z.gen); for (int i = 0; i < 20; i++) ASSERT(until_look(0) <= 120);    // a long menu: the way back never gets longer
+    ASSERT(until_look(1) == 120 && frame() == 0);
+    record(A, 0, 0); ASSERT(!ZP.ok); gv_zfg_noise(Z.gen);        // never seen with depth: rarer looks, but they do not end
+    for (int i = 0; i < 20; i++) n = until_look(0);
+    ASSERT(n == 960 && until_look(1) == 960 && frame() == 0);
+    printf("ok   a good target after a film or a menu: a look every 120 frames, its words again with the first that finds depth (never proven: every 960)\n");
+
+    // the record names a copy that is gone (its memory too, or only out of the frames), and A as the one without depth
+    record(0x2043970000ull, A, 0); ASSERT(Z.seeded && frame() == -1);
+    g_now += 100000u; gv_io_tick(); ASSERT(!Z.ok);
+    scan(K, A, 0, 0); ASSERT(Z.ok && Z.addr == A && frame() == 1);
+    ASSERT(until_look(1) && frame() == 0 && Z.addr == A);
+    record(0x0944440000ull, A, 0); ASSERT(Z.seeded && frame() == 0);
+    scan(K, A, 0, 0); scan(K, A, 0, 0); ASSERT(Z.ok && Z.addr == A && frame() == 1);
+    printf("ok   the stored copy is gone: the drawn target at the first scan, flat, and its words when a look finds depth\n");
+
+    // no copy of the size of the scene: flat, the vectors never lose their target; a half-size one is not taken
+    start("CUSA00001\n"); feed(K); ASSERT(Z.addr == A); gv_zfg_noise(Z.gen);
+    for (int i = 0; i < 12; i++) {
+        const tab_t *q = tab(K);
+        frame_new(q->draws, q->disp);
+        for (uint32_t k = 0; k < q->n; k++) { row_t r = q->r[k]; if (r.base == B) { r.w = 1600; r.h = 900; } one_row(&r, q->draws + q->disp); }
+        scan_done(); ASSERT(Z.ok && Z.addr == A && frame() == 1);
+    }
+    goods(); ASSERT(!has(hex(A)));
+    printf("ok   no copy of the same size: flat, and the target stays\n");
+
+    // a moving resolution on the copy: resized in place like a drawn target, never dropped
+    for (g_normal = 0; g_normal < 2; g_normal++) {
+    memset(ZR, 0, sizeof(ZR)); start("CUSA00001\n"); scan(K, 0, 0, 0); gv_zfg_noise(Z.gen); scan(K, 0, 0, 0); gv_zfg_looked(Z.gen, 0); scan(K, 0, 0, 0);
+    ASSERT(Z.addr == B && Z.zrev == !g_normal);
+    g = Z.gen;
+    for (int i = 0; i < 6; i++) {
+        uint32_t w = i & 1 ? 1920u : 1600u, h = i & 1 ? 1080u : 900u;
+        for (int k = 0; k < 3; k++) { scan(K, 0, w, h); ASSERT(Z.ok && Z.addr == B && Z.gen == g && frame() == 0); }
+        ASSERT(Z.w == w && Z.h == h);
+    }
+    }
+    printf("ok   a moving resolution, reversed and normal Z: 6 steps in place, nothing dropped\n");
     printf("gv.c done\n");
     return 0;
 }

@@ -460,6 +460,7 @@ static uint32_t g_dw = 1920, g_dh = 1080;
 static struct {{ volatile uint32_t gen; int ok, zrev, seeded, mem_good; uint64_t addr, mem_addr; uint32_t w, h, mem_frames; volatile uint32_t drs_seq; pm4_desc_t d; }} Z;
 static struct {{ volatile uint32_t gen; int ok, wide, seeded; uint64_t addr; uint32_t w, h; pm4_desc_t d; }} V;
 static int mem_ok_canvas(uintptr_t a, size_t n, int prot) {{ (void)a; (void)n; (void)prot; return 1; }}
+static void z_flat(uint32_t *t, uint64_t a, int rev) {{ (void)t; (void)a; (void)rev; }}
 static int mk_t_target(uint32_t t[8], uint64_t a, const pm4_desc_t *d, uint32_t w, uint32_t h) {{
     (void)a; (void)d; (void)w; (void)h;
     for (int i = 0; i < 8; i++) t[i] = 0x55000000u + (uint32_t)i;

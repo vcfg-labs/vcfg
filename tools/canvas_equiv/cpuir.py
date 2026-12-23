@@ -151,7 +151,17 @@ define internal <4 x float> @w.image.load.2d.v4f32.i32(i32 %m,i32 %x,i32 %y,<8 x
   %id = extractelement <8 x i32> %t,i32 0
   call void @rt_img_load(i32 %m,i32 %x,i32 %y,i32 %id,ptr %p)
   %r = load <4 x float>,ptr %p,align 16
-  ret <4 x float> %r
+  %w3 = extractelement <8 x i32> %t,i32 3        ; DST_SEL_X 0 / 1 of a real descriptor (type 9, 2D): x is that constant
+  %ty = lshr i32 %w3,28
+  %is2d = icmp eq i32 %ty,9
+  %sel = and i32 %w3,7
+  %lo = icmp ult i32 %sel,2
+  %const = and i1 %is2d,%lo
+  %cf = uitofp i32 %sel to float
+  %x0 = extractelement <4 x float> %r,i32 0
+  %x1 = select i1 %const,float %cf,float %x0
+  %r1 = insertelement <4 x float> %r,float %x1,i32 0
+  ret <4 x float> %r1
 }
 define internal <4 x float> @w.image.sample.lz.2d.v4f32.f32(i32 %m,float %u,float %v,<8 x i32> %t,<4 x i32> %s,i1 %w,i32 %a,i32 %b) #9 {
   %p = alloca <4 x float>,align 16
