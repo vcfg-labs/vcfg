@@ -46,7 +46,7 @@ def macro(name: str) -> str:
 def flip_hook() -> str:
     """The lines of flip_inner_ex that decide about the overlay, in their order, around stand-ins for the rest."""
     f = fn(M, "static int32_t flip_inner_ex(")
-    only = re.search(r"^ *const int osd_only = .*$", f, re.M)[0]
+    only = re.search(r"^ *menu_rest\(\);\n *const int osd_only = .*$", f, re.M)[0]
     gate = re.search(r"^ *if \(\(g_inject_on \|\| osd_only\) && .*\{$", f, re.M)[0]
     step = re.search(r"^ *if \(!hib_skip && dcb_valid\) gpu_init_step\(handle\);$", f, re.M)[0]
     dcb8 = re.search(r"^ *int dcb8 = .*$\n *uint32_t \*mine = .*$", f, re.M)[0]
@@ -111,7 +111,11 @@ STUBS_A = r"""
 #define g_nbuf g_nbuf_vo      /* vov.c has one of its own */
 #define LADDER_CALL(x) x
 #define LADDER_IO_START() io_start()
-static uint32_t g_gpu_sz = GPU_SZ_BASE, g_xcam_off, g_hud_file_packed;
+static uint32_t g_gpu_sz = GPU_SZ_BASE, g_xcam_off, g_hud_file_packed, g_sh8_end;
+static size_t g_back;                     /* bytes given back */
+static void free_dm_block(void **va, long *phys, size_t *sz, const char *tag) { (void)tag; g_back += *va ? *sz : 0u; *va = NULL; *phys = 0; *sz = 0; }
+static void gpu_init_gv(uint8_t *addr);
+static void gpu_init_work(void);
 static void *g_pre_gpu, *g_pre_work, *g_pre_mem;
 static long g_pre_gpu_phys = -1, g_pre_work_phys, g_pre_mem_phys;
 static size_t g_pre_work_sz, g_pre_size;
@@ -228,6 +232,14 @@ static Drawn drawn(void)
         }
     return d;
 }
+static int find_pass(uint32_t code)
+{
+    const uint64_t pg = (uint64_t)(uintptr_t)(g_gpu + code);
+    int n = 0;
+    for (uint32_t i = 0; i + 4u <= g_out_n; i++)
+        n += g_out[i] == PKT3(0x76, 3, 1) && g_out[i + 1] == 0x20Cu && g_out[i + 2] == (uint32_t)(pg >> 8) && g_out[i + 3] == (uint32_t)(pg >> 40);
+    return n;
+}
 static uint32_t pad(uint32_t buttons)
 {
     PadDataRaw p;
@@ -283,6 +295,7 @@ static int run(const Start *s)
     int bad = 0;
     uint8_t *shown[2] = { (uint8_t *)(uintptr_t)0x300000000ull, (uint8_t *)(uintptr_t)0x301000000ull };
     cfg_defaults(&g_file); cfg_defaults(&g_cfg);
+    g_file.sharpness = 40; g_file.upscale = 1;              /* an old file: no picture option of old may run beside the overlay */
     g_file.framegen = s->fg; g_file.target_hz = s->hz; g_file.overlay = s->overlay; g_file.overlay_only = s->only; g_file.fps_lock = 60;
     g_blind = s->none && *s->none == 'i';
     g_adapt_early_crashes = s->ec; g_detected_60fps = s->det60; g_refuse = s->refuse; g_out_hz = 60;
@@ -334,6 +347,7 @@ static int run(const Start *s)
         Drawn d = drawn();
         if (!fg) {
             CK(g_out_n > 64u);
+            CK(find_pass(g_sh8_off[15]) == 1 && find_pass(g_sh8_off[14]) == 0);     /* osd8 and nothing else */
             CK(d.va == (s->shared ? (uint64_t)(uintptr_t)shown[1] : g_buf[1]));
             CK(d.w == (!s->shared ? s->w : s->small ? 1280u : 1600u));
             CK((d.xy >> 12 & 15u) == (!s->shared ? 0u : s->small ? 2u : 1u));
@@ -380,15 +394,46 @@ static int run(const Start *s)
     }
     /* 5. closed again: the game's own lists */
     if (s->menu && !fg && !s->overlay) {
-        frames(4, 0); frames(2, PAD_CIRCLE); frames(80, 0);
-        CK(!g_menu_open && g_out_n == 0u);
+        const size_t bitmaps = g_menu_sz, taken = g_taken;
+        uint8_t *block = g_gpu;
+        g_cfg.framegen = 1; g_fg_off = 0;
+        frames(4, 0); frames(2, PAD_CIRCLE);
+        CK(!g_menu_open && !strcmp(g_osd_toast, s->restart == 1 ? "FG: WITH THE NEXT START" : "FG: NOT RUNNING"));   /* not a rate it does not run at */
+        frames(80, 0);
+        CK(g_out_n == 0u);
+        /* nothing shown any more: the bitmaps are the game's again, but not while the GPU may read them, and not at once */
+        frames(300, 0);
+        CK(bitmaps && g_menu_va && g_back == 0u);           /* 10 s, and the last list is not through */
+        *g_osd_done = g_osd_done_seq;
+        flip(0);
+        CK(!g_menu_va && g_back == bitmaps && g_vov_state == 0 && g_gpu == block && g_gpu_state == 1);
+        frames(9, PAD_L3 | PAD_R3); frames(9, 0);           /* a short press takes nothing, also with the block there */
+        CK(!g_menu_va && g_taken == taken && g_back == bitmaps);
+        frames(130, PAD_L3 | PAD_R3);                       /* and the menu comes back */
+        flip(1);
+        CK(g_menu_open && g_out_n > 64u && g_taken == taken + bitmaps && g_menu_sz == bitmaps && g_gpu == block);
+        *g_osd_done = g_osd_done_seq;
+        flip(0); flip(1);
+        CK(g_menu_va && g_back == bitmaps);                 /* it is shown */
+        frames(4, 0); frames(2, PAD_CIRCLE);
+        *g_osd_done = g_osd_done_seq;
+        for (int i = 0; i < 60; i++) { flip(i & 1); if (g_out_n) *g_osd_done = g_osd_done_seq; }
+        CK(g_menu_va);                                      /* the toast is 1.5 s old at most: 5 s are not over */
+        frames(160, 0);
+        CK(!g_menu_va && g_back == 2u * bitmaps);
+        frames(130, PAD_L3 | PAD_R3);
+        CK(g_menu_open);
     }
     /* 6. frame generation starts after the menu (the late start of a native 60 game): the same block, now with its work memory */
     if (s->det60 && on && s->menu) {
         uint8_t *was = g_gpu;
+        g_gpu[g_sh8_off[15]] ^= 0xFFu; g_gpu[0x5000] ^= 0xFFu;   /* a shader the GPU may be running is not written again */
+        const uint8_t osd0 = g_gpu[g_sh8_off[15]], luma0 = g_gpu[0x5000];
         g_inject_on = 8; g_mbuf_state = 1; g_pre_work = g_dm_arena; g_refuse = NULL;
         flip(0);
         CK(g_gpu == was && g_gpu_state == 1 && g_work == g_dm_arena && !g_gpu_menu && g_gv_shaders == 1);
+        CK(g_gpu[g_sh8_off[15]] == osd0 && g_gpu[0x5000] == luma0);
+        CK(g_sh8_off[10] >= g_sh8_end && !memcmp(g_gpu + g_sh8_off[10], gv8_code, sizeof(gv8_code)));
         int g = g_generated;
         flip(1);
         CK(g_generated == g + 1);
@@ -420,7 +465,8 @@ def program(case: int, dev: int) -> str:
     h = re.sub(r"^#define SET_PASS.*?(?<!\\)\n", lambda m: m[0] + macro("TS_EOP"), h, flags=re.M | re.S, count=1)
     h = re.sub(r"^#define (OSD8|RCAS8)_RSRC\d .*\n", "", h, flags=re.M)
     h = h.replace('#include "vov.c"', '#define _CRT_SECURE_NO_WARNINGS\n#include "vov.c"\n#include "shaders.h"')
-    draw = "\n".join(fn(M, s) for s in ("static void gpu_init(void)", "static void calc_rcas_params(", "static uint32_t build_dcb_post8("))
+    draw = "\n".join(fn(M, s) for s in ("static void gpu_init(void)", "static void gpu_init_gv(uint8_t *addr)\n{", "static void gpu_init_work(void)\n{",
+                                          "static void menu_rest(void)", "static void calc_rcas_params(", "static uint32_t build_dcb_post8("))
     draw = between("static const uint32_t cs_code[] = {", "\n\n") + "\nstatic void pb_eff(int l, int s, int e, int *so, int *eo) { (void)l; *so = s; *eo = e; }\nstatic int g_pb_level;\n" \
            "static uint32_t g_pro_wd_last_seq, g_pro_wd_last_slot, g_pro_wd_pend_seq, g_pro_wd_pend_slot;\n" + draw
     step = fn(M, "static void gpu_init_step(uint32_t handle)")
@@ -456,11 +502,17 @@ def main() -> int:
     assert "s->fg_next = fg_next_start() ? adapt_fg_forced_off() ? g_early_final ? 3 : 2 : 1 : 0;" in now and "s->fg_retry = g_safe_never && !g_boot_fg_off;" in now
     # the crash guard's framegen = 0 and mode = 0 are not saved as the player's: mode 0 would switch everything off for good
     assert 'fprintf(f, "mode = %d\\n", adapt_fg_forced_off() ? 8 : c.mode);' in fn(M, "static void cfg_save_game_ini(void)\n{")
+    # what another thread goes by is written last: the block of the GPU, the open menu
+    g, p = fn(M, "static void gpu_init(void)"), fn(M, "static void pad_menu_real(")
+    assert g.index("__atomic_store_n(&g_gpu_state, 1, __ATOMIC_RELEASE);") > max(g.rindex("g_sh8_off["), g.rindex("g_sh8_ok"), g.rindex("g_gpu = "))
+    assert "__atomic_load_n(&g_gpu_state, __ATOMIC_ACQUIRE) == 1" in fn(M, "static int cv_osd_pipeline_ok(void)")
+    at = p.index("__atomic_store_n(&g_menu_open, 1, __ATOMIC_RELEASE);")
+    assert p.count("g_menu_open = 1;") == 0 and at > max(p.index("g_menu_seen = open_said = 0;"), p.index("open_at = g_flips"), p.index("g_menu_edit = g_cfg;"))
     # both flip hooks tell the splice what the real frame is before they call it
     assert len(re.findall(r"osd_real_set\([^;]*;\n *n = \(nm_out == 1u\) \? cv_osd_splice_canvas_dcb\(", M)) == 2
     # the other flip hook has the same lines
     v = fn(M, "int32_t sceVideoOutSubmitFlip_hook(")
-    for s in ("const int osd_only = g_inject_on == 0 && osd_alone() && cv_osd_want();", "if ((g_inject_on || osd_only) && ",
+    for s in ("menu_rest();", "const int osd_only = g_inject_on == 0 && osd_alone() && cv_osd_want();", "if ((g_inject_on || osd_only) && ",
               "if (!hib_skip) gpu_init_step((uint32_t)handle);", "int dcb8 = (g_inject_on == 8 || osd_only) && ",
               "if (osd_only) want_fg = 0;", "if (!cv_built && cv_osd_pipeline_ok()) {",
               "} else if (!g_canvas_mode && (g_inject_on == 8 || osd_only) && g_sh8_ok && osd_fits()) {"):

@@ -243,6 +243,8 @@ static int g_notices; static const char *g_notice = "";
 static void vn_event_s(uint32_t k, const char *s) { if (k == VN_NO_MENU) { g_notices++; g_notice = s; } }
 typedef struct { uint64_t va; uint32_t w, h, pitch; } OsdPic;
 static OsdPic g_osd_real;   /* SHARED: the real frame on the screen (2h) */
+static volatile uint32_t *g_osd_done; static uint32_t g_osd_done_seq;      /* MENU: when the last list is through, and the bitmaps of such a start */
+static void *g_menu_va; static long g_menu_phys; static size_t g_menu_sz;
 static int g_sh8_ok = 1;
 static uint32_t g_sh8_off[17];
 static volatile int g_fmt_supported = 1;
