@@ -838,6 +838,7 @@ static void ratio_image(void)
     clean(); image(1, 0); game(VAR, 0, 0, 0); ratio_list(OVER, "123457911115372"); ratio_list(UNDER, "234568911112424");
     ratio_site(PASS, "8b833c010000"); ratio_site(MAKER, "8b803c010000"); ratio_site(PASS2, "8b833c010000");
     rip2(BOOT, "8b15", COPY); put(BOOT + 6, "be01000000" "bf01000000" "ffca" "83fa0e" "7717" "4863d2"); rip(BOOT + 26, "488d35", OVER); rip(BOOT + 33, "488d3d", UNDER);
+    put(BOOT + 40, "8b3496" "8b3c97" "0fafc6" "0fafce" "4c8da424f0020000" "c5fc57c0" "488db424e0020000" "4531ed" "99" "f7ff"); rip2(BOOT + 78, "8905", COPY + 12); put(BOOT + 84, "89c8" "99" "f7ff");   /* width and height */
     put(PUT, "418b84243c010000"); rip2(PUT + 8, "8905", COPY); put(PUT + 14, "418b8424d4010000");
 }
 static int ratio_now(void)   /* what the game computes with: 0 = its own size, -1 = the two disagree */
@@ -876,7 +877,7 @@ static void l_ratio(void)
     ratio_image(); start(3); ratio_play(10, 1); fs_put(CRASH, "report"); start(3); CHECK(!touched() && row_ok(3, "not at this size, choose another one"), "one death: %s", fs_get(REC)); start(1); CHECK(ratio_now() == 5, "another size");
     for (int k = 1; k <= 2; k++) { ratio_image(); g_refuse_from = k; start(3); g_refuse_from = 0; CHECK(ratio_now() == 0 && !places() && g_rm.k < 0 && now().open == -1 && !now().ntried && !g_rm_trying, "page %d does not open: all or nothing, %s", k, fs_get(REC)); start(3); CHECK(ratio_now() == 2, "the next start tries again"); }
     /* something is missing, there twice, or used by others as well: the 1920x1080 places as before */
-    for (int k = 0; k < 15; k++) {
+    for (int k = 0; k < 16; k++) {
         ratio_image();
         if (k == 0) ratio_list(OVER, "123497911115372"); else if (k == 1) ratio_site(PASS, "8b8340010000"); else if (k == 2) { rip2(PASS2, "8b05", COPY); }
         else if (k == 3) rip2(0x2C00, "8b0d", COPY); else if (k == 4) put(PUT + 0x30, "ebd6"); else if (k == 5) put(PUT + 14, "89c1909090909090");
@@ -885,12 +886,50 @@ static void l_ratio(void)
         else if (k == 10) put(PUT, "418b842440010000"); else if (k == 11) { put(0x2C00, "0f8400000000"); int32_t d = PUT + 8 - 0x2C06; memcpy(g_clean + 0x2C02, &d, 4); }
         else if (k == 12) { rip(PASS2 + 25, "488d0d", OVER + 0x100); rip(PASS2 + 32, "488d15", UNDER + 0x100); memcpy(g_clean + OVER + 0x100, g_clean + OVER, 0x80); }
         else if (k == 13) put(BOOT + 26, "90909090909090");
+        else if (k == 14) { put(MAKER + 25, "90909090909090"); put(PASS2 + 25, "90909090909090"); put(PASS + 55, "89c8" "99" "f7fe"); }   /* one place with two divisions is one place */
         else { put(0x2C00, "c705"); int32_t d = COPY - 0x2C0A; memcpy(g_clean + 0x2C02, &d, 4); }
         start(3); CHECK(g_rm.k == VAR && size_at(VAR, 0) == 1280 && !memcmp(g_img + PUT, g_clean + PUT, 14) && !memcmp(g_img + BOOT, g_clean + BOOT, 6), "k %d: not this engine", k);
     }
     /* the other order of the two lists, ja and jae, and a lea of another list in the game */
     ratio_image(); for (int i = 0; i < 3; i++) { size_t at = i == 0 ? PASS : i == 1 ? MAKER : PASS2; rip(at + 25, "488d0d", UNDER); rip(at + 32, "488d15", OVER); }
     ratio_site(0x2D00, "8b833c010000"); rip(0x2D00 + 25, "488d0d", 0x3600); rip(0x2D00 + 32, "488d15", 0x3640); start(3); CHECK(ratio_now() == 2, "the other order: %d", ratio_now());
+}
+/* the file of the places: the next start knows them and does the same; anything that does not fit is searched anew */
+#define PLACES LOG_DIR "/rplace-TITLE00001.bin"
+static void places_image(int k) { if (k == 0) { clean(); image(1, 0); game(VAR, 0, 0, 0); } else if (k == 1) rate_image(); else if (k == 2) ratio_image(); else reader_image(); }
+static void l_places(void)
+{
+    static const int kind[4] = { RS_DATA, RS_RATE, RS_RATIO, RS_READER };
+    static uint8_t first[sizeof(g_img)];
+    static F file;
+    for (int k = 0; k < 4; k++) {
+        places_image(k); start(3); memcpy(first, g_img, sizeof(first));
+        const RsList was = g_rs; const uint32_t list = now().list; const int st = g_rm.st, at = g_rm.k;
+        CHECK(!g_rp_kind && fs_find(PLACES), "kind %d: searched, written", k);
+        for (int i = 0; i < 2; i++) { sceKernelUnlink(REC); start(3); CHECK(g_rp_kind == kind[k] && !memcmp(first, g_img, sizeof(first)) && !memcmp(&was, &g_rs, sizeof(was)) && now().list == list && g_rm.n == 1 && g_rm.k == at && g_rm.st == st, "kind %d: known, the same start", k); }
+        file = *fs_find(PLACES);
+        /* every byte and every length */
+        for (long i = 0; i < file.n; i++) for (int cut = 0; cut < 2; cut++) {
+            F *f = fs_find(PLACES); memcpy(f->data, file.data, sizeof(file.data)); f->n = cut ? i : file.n; if (!cut) f->data[i] ^= 0x10;
+            sceKernelUnlink(REC); start(3); CHECK(!g_rp_kind && !memcmp(first, g_img, sizeof(first)), "kind %d: byte %ld, cut %d", k, i, cut);
+            if (bad > 5) return;
+        }
+        /* another version of the game */
+        g_clean[0x700] ^= 1; start(3); CHECK(!g_rp_kind, "kind %d: other code", k); start(3); CHECK(g_rp_kind == kind[k], "known again");
+        /* the hash of a large image does not see every byte: the ones at the places are looked at */
+        if (k == 0 || k == 2) {
+            const size_t place = k ? PUT + 15 : 0x20C;
+            g_clean[place] ^= 1; start(3); const uint32_t id = g_rp_id;
+            g_clean[place] ^= 1; start(3); CHECK(!g_rp_kind, "back"); g_clean[place] ^= 1;
+            memcpy(&g_rp, fs_find(PLACES)->data, (size_t)fs_find(PLACES)->n); g_rp.id = id; g_rp.sum = rp_sum(); memcpy(fs_find(PLACES)->data, &g_rp, g_rp.size);
+            start(3); CHECK(!g_rp_kind, "kind %d: another byte at a place", k); g_clean[place] ^= 1;
+        }
+        /* no disk; the flag file neither reads nor writes it */
+        sceKernelUnlink(PLACES); sceKernelUnlink(REC); fs_put(LOG_DIR "/render_scale", "scan"); start(3); CHECK(!g_rp_kind && !fs_find(PLACES), "kind %d: the flag file", k); sceKernelUnlink(LOG_DIR "/render_scale");
+        g_readonly = 1; start(3); CHECK(!g_rp_kind && !fs_find(PLACES), "no disk"); g_readonly = 0;
+    }
+    /* chosen in the running game: known there as well */
+    reader_image(); start(3); sceKernelUnlink(REC); start(0); CHECK(!g_rs_ue_done, "off: nothing is read"); keep(); g_cfg.render_mode = 3; sec(30); sec(30); CHECK(g_rp_kind == RS_READER && g_us.n && g_us_by == 2 && code_reads() == 66.666664f, "live: known, %d %.1f", g_us_by, code_reads());
 }
 static void m_shares(void)
 {
@@ -1007,7 +1046,7 @@ static void h_menu(void)
 int main(int argc, char **argv)
 {
     g_talk = argc > 1; (void)argv;
-    a_off(); b_search(); c_proven(); c_other_sizes(); c_menu(); c_memo(); d_closed(); e_record(); f_flags(); g_unreal(); g_reader(); i_scene(); j_half(); k_live(); l_rate(); l_ratio(); m_shares(); n_pro(); h_menu();
+    a_off(); b_search(); c_proven(); c_other_sizes(); c_menu(); c_memo(); d_closed(); e_record(); f_flags(); g_unreal(); g_reader(); i_scene(); j_half(); k_live(); l_rate(); l_ratio(); l_places(); m_shares(); n_pro(); h_menu();
     printf("%d failures\n", bad);
     return bad != 0;
 }
@@ -1086,9 +1125,16 @@ for name, a, b in (   # the search for the list of ratios
     ("ratio_field", "if (r->n && r->field != field) break;", ""),
     ("ratio_uses", "r->uses == 2u &&", ""),
     ("ratio_writer", "return r->puts &&", "return"),
-    ("ratio_jump", "if (t > r->put && t < r->put + r->len &&", "if (0 &&"),
+    ("ratio_jump", "(p[-2] == 0x0Fu && (p[-1] & 0xF0u) == 0x80u)", "0"),
+    ("ratio_short", "(p[0] == 0xEBu || (p[0] & 0xF0u) == 0x70u)", "(0)"),
     ("ratio_needed", " || next[0] != 0x8Bu || (next[1] >> 3 & 7u) != e || next[1] >> 6 == 3u) continue;", ") continue;"),
     ("ratio_one", "if (r->over && (r->over != over || r->under != under)) { r->other++; return; }", ""),
+    ("places_id", "g_rp.id != g_rp_id ||", ""),
+    ("places_sum", "g_rp.sum != rp_sum() ||", ""),
+    ("places_bytes", "rp_all((uintptr_t)text, 1) != g_rp.bytes)", "!rp_all((uintptr_t)text, 1))"),
+    ("places_base", "    (void)rp_all(0u - (uintptr_t)g_rp_text, 0);\n", ""),
+    ("places_flag", "if (g_rs_file || g_rp_kind || !g_rp_text) return;", "if (g_rp_kind || !g_rp_text) return;"),
+    ("ratio_twice", "|| (uintptr_t)a == r->last", ""),
     ("ratio_all", " && sceKernelMprotect((void *)r->boot, 6, VM_PROT_ALL) == 0);", ");"),
     ("ratio_turned", "        const uintptr_t t = over; over = under; under = t;\n", ""),
 ):

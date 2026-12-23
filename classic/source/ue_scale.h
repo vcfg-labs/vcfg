@@ -93,25 +93,22 @@ static void us_find(UsRead *r, const RsUe *u, const uint8_t *lo, const uint8_t *
         if (use >= lo && use < hi) r->keep[i] = us_keep(use, wlo, whi, readable);
         any |= r->keep[i] != 0;
     }
-    for (uint32_t rex = 0x48u; any && rex <= 0x4Cu; rex += 4u) {
-        const uint8_t *a = lo;
-        while (a < hi) {
-            uint32_t m = 0;
-            a = rs_step(a, hi, rex, 0x8Bu, &m);
-            if (!m) break;
-            for (int k = 0; k < 16; k++) {
-                const uint8_t *q = a + k;
-                const uintptr_t t = m >> k & 1u ? rs_rip(q) : 0u;
-                uint32_t i = 0;
-                if (t < wlo || t >= whi) continue;
-                while (i < RS_UE_USES && r->keep[i] != t) i++;
-                const uintptr_t load = i < RS_UE_USES ? us_reader(q) : 0u;
-                if (!load) continue;
-                if (r->n >= US_MAX) { r->dropped++; continue; }
-                r->by[r->n] = (uint8_t)i; r->at[r->n] = (uintptr_t)q; r->load[r->n++] = load;
-            }
-            a += 16;
+    uint32_t done = 0;
+    for (uint32_t j = 0; any && j < RS_UE_USES; j++) {
+        const uintptr_t near = r->keep[j] - (1u << (RS_NEAR - 1u));
+        if (!r->keep[j] || (done >> j & 1u)) continue;
+        for (const uint8_t *d32 = lo + 3; (d32 = rs_ref(d32, hi, near, RS_NEAR)) != 0; d32++) {
+            const uint8_t *q = d32 - 3;
+            const uintptr_t t = q[1] == 0x8Bu ? rs_rip(q) : 0u;
+            uint32_t i = 0;
+            if (t < wlo || t >= whi) continue;
+            while (i < RS_UE_USES && (r->keep[i] != t || (done >> i & 1u))) i++;
+            const uintptr_t load = i < RS_UE_USES ? us_reader(q) : 0u;
+            if (!load) continue;
+            if (r->n >= US_MAX) { r->dropped++; continue; }
+            r->by[r->n] = (uint8_t)i; r->at[r->n] = (uintptr_t)q; r->load[r->n++] = load;
         }
+        for (uint32_t i = 0; i < RS_UE_USES; i++) if (r->keep[i] && r->keep[i] - near < (1u << RS_NEAR)) done |= 1u << i;
     }
     if (r->n) r->room = us_room((const uint8_t *)r->load[0], hi);
 }
@@ -178,7 +175,7 @@ static int us_two(uintptr_t at, float a, float b, int prot)   // at: on the 8 by
 //   vmaxss x, x, [lowest]; vminss x, x, [highest]; vucomiss last, x; ...; vmovss [view + b], x      (a change makes the targets anew)
 // All of this shape has to be there, with limits that make sense for a rate, and every place that has it has to name the same
 // pointer and field: then the float is written while the game runs, and neither its code nor a size in it is touched.
-typedef struct { uintptr_t ptr; uint32_t field, n, other; float lo, hi; } RrRate;
+typedef struct { uintptr_t ptr, at; uint32_t field, n, other; float lo, hi; } RrRate;   // at: the first place
 static uint32_t rr_mem(const uint8_t *m)   // bytes of a ModR/M with a memory operand and what belongs to it, 0 = a register
 {
     const uint32_t mod = m[0] >> 6, rm = m[0] & 7u;
@@ -220,40 +217,11 @@ static void rr_site(RrRate *r, const uint8_t *p, uintptr_t wlo, uintptr_t whi, i
         const uintptr_t t = q[1] == 0x8Bu ? rs_rip(q) : 0u;
         if (t < wlo || t >= whi || (t & 7u) || us_reg(q) != obj) continue;
         if ((field & 3u) || field >= 0x10000u || (r->n && (r->ptr != t || r->field != field))) { r->other++; return; }
+        if (!r->n) r->at = (uintptr_t)load;
         r->ptr = t; r->field = field; r->lo = lo; r->hi = hi; r->n++;
         return;
     }
     r->other++;
-}
-// The next byte pair of an instruction with [rip + d32]: its opcode (5F: vmaxss x, x) and a ModR/M of 05, 0D .. 3D. As rs_step, the
-// register left open.
-static const uint8_t *rr_step(const uint8_t *a, const uint8_t *end, uint32_t opcode, uint32_t *mask)
-{
-    const uint64_t op = 0x0101010101010101ull * opcode, rm = 0x0505050505050505ull, not_reg = 0xC7C7C7C7C7C7C7C7ull;
-    uint32_t m = 0;
-    __asm__ volatile(
-        "movq %3, %%xmm4\n\tpunpcklqdq %%xmm4, %%xmm4\n\tmovq %4, %%xmm5\n\tpunpcklqdq %%xmm5, %%xmm5\n\t"
-        "movq %5, %%xmm6\n\tpunpcklqdq %%xmm6, %%xmm6\n\t"
-        "1: cmpq %2, %0\n\tjae 2f\n\t"
-        "movdqu (%0), %%xmm0\n\tmovdqu 1(%0), %%xmm1\n\tpand %%xmm6, %%xmm1\n\t"
-        "pcmpeqb %%xmm4, %%xmm0\n\tpcmpeqb %%xmm5, %%xmm1\n\tpand %%xmm1, %%xmm0\n\t"
-        "pmovmskb %%xmm0, %1\n\taddq $16, %0\n\ttestl %1, %1\n\tjz 1b\n\tsubq $16, %0\n\t"
-        "2:"
-        : "+r"(a), "+r"(m) : "r"(end), "r"(op), "r"(rm), "r"(not_reg) : "xmm0", "xmm1", "xmm4", "xmm5", "xmm6", "cc", "memory");
-    *mask = m;
-    return a;
-}
-static int rr_find(RrRate *r, const uint8_t *lo, const uint8_t *hi, uintptr_t wlo, uintptr_t whi, int (*readable)(uintptr_t va, size_t len))   // 1 = found
-{
-    memset(r, 0, sizeof(*r));
-    if (hi - lo < 1024) return 0;
-    for (const uint8_t *a = lo + 256, *end = hi - 256; a < end; a += 16) {
-        uint32_t m = 0;
-        a = rr_step(a, end, 0x5Fu, &m);
-        if (!m) break;
-        for (int k = 0; k < 16; k++) if (m >> k & 1u) rr_site(r, a + k - 2, wlo, whi, readable);
-    }
-    return r->n && !r->other;
 }
 static volatile float *rr_value(const RrRate *r, int (*readable)(uintptr_t va, size_t len))   // 0 = the object is not made yet, or this is no rate
 {
@@ -271,7 +239,7 @@ static float rr_share(int mode) { return mode == 1 ? 0.8334f : mode == 2 ? 0.75f
 // are made once, so this is for the next start. Everything of it has to be there, and once: every place with this list names the same
 // field or is the one start-up, the copy has no other user, nothing jumps between the two instructions or needs e after them, and the
 // list has 5/6, 3/4, 2/3 and 1/2.
-typedef struct { uintptr_t over, under, copy, boot, put; uint32_t field, n, boots, puts, uses, other, len; uint8_t num[5]; } RqRatio;
+typedef struct { uintptr_t over, under, copy, boot, put, last; uint32_t field, n, boots, puts, uses, other, len; uint8_t num[5]; } RqRatio;
 static int rq_lea(const uint8_t *p) { return (p[0] & 0xFBu) == 0x48u && p[1] == 0x8Du && (p[2] & 0xC7u) == 0x05u; }
 static int rq_list(const int32_t *over, const int32_t *under, uint32_t count, uint8_t *num)   // num[mode] = its number in the list
 {
@@ -330,11 +298,22 @@ static void rq_site(RqRatio *r, const uint8_t *p, uintptr_t wlo, uintptr_t whi, 
     }
     r->other++;
 }
+// p: a cdq, in front of the division by under[e]. It is rarer than the leas, which stand before it.
+static void rq_div(RqRatio *r, const uint8_t *p, uintptr_t wlo, uintptr_t whi, int (*readable)(uintptr_t va, size_t len))
+{
+    const uint8_t *i = p + 1 + (p[1] == 0x41u), *b = 0, *a = 0;
+    if (i[0] != 0xF7u || i[1] < 0xF8u) return;   // idiv e
+    for (int d = 7; d <= 56 && !b; d++) if (rq_lea(p - d)) b = p - d;
+    for (int d = 7; d <= 16 && b && !a; d++) if (rq_lea(b - d)) a = b - d;
+    if (!a || (uintptr_t)a == r->last) return;   // width and height: two divisions behind the same two leas
+    r->last = (uintptr_t)a;
+    rq_site(r, a, wlo, whi, readable);
+}
 // The copy's users in [lo, hi), and the place that writes it.
 static void rq_uses(RqRatio *r, const uint8_t *lo, const uint8_t *hi)
 {
-    for (const uint8_t *p = lo + 16; p < hi - 32; p++) {
-        const uint32_t left = (uint32_t)(r->copy - (uintptr_t)p - 4u) - rs_u32(p);   // bytes of the instruction behind its d32
+    for (const uint8_t *p = lo + 16; (p = rs_ref(p, hi - 32, r->copy - 4u, 3u)) != 0; p++) {   // up to 4 bytes behind the d32: a number
+        const uint32_t left = (uint32_t)(r->copy - (uintptr_t)p - 4u) - rs_u32(p);
         if (left > 4u || (p[-1] & 0xC7u) != 0x05u) continue;
         r->uses++;
         const uint32_t e = p[-1] >> 3 & 7u;
@@ -345,26 +324,63 @@ static void rq_uses(RqRatio *r, const uint8_t *lo, const uint8_t *hi)
         if (d < 6u || next[0] != 0x8Bu || (next[1] >> 3 & 7u) != e || next[1] >> 6 == 3u) continue;
         r->put = (uintptr_t)p - 2u - d; r->len = d + 6u; r->puts++;
     }
-    for (const uint8_t *p = lo + 16; r->put && p < hi - 32; p++) {   // jumps between the two
-        uintptr_t t = 0;
-        if (p[0] == 0xE9u || (p[-1] == 0x0Fu && (p[0] & 0xF0u) == 0x80u)) t = (uintptr_t)p + 5u + (uintptr_t)(intptr_t)(int32_t)rs_u32(p + 1);
-        else if (p[0] == 0xEBu || (p[0] & 0xF0u) == 0x70u) t = (uintptr_t)p + 2u + (uintptr_t)(intptr_t)(int8_t)p[1];
-        if (t > r->put && t < r->put + r->len && ((uintptr_t)p < r->put || (uintptr_t)p >= r->put + r->len)) r->other++;
+    if (r->put && (r->put - (uintptr_t)lo < 256u || (uintptr_t)hi - r->put < 256u)) r->puts = 0;   // no room to look around it
+    if (!r->puts) return;
+    const uintptr_t in = r->put, out = in + r->len;   // nobody jumps between the two: 32 bits from anywhere, 8 bits from close by
+    for (const uint8_t *p = lo + 16; (p = rs_ref(p, hi - 32, in, 4u)) != 0; p++) {
+        const uintptr_t t = (uintptr_t)p + 4u + (uintptr_t)(intptr_t)(int32_t)rs_u32(p);
+        if ((p[-1] == 0xE9u || (p[-2] == 0x0Fu && (p[-1] & 0xF0u) == 0x80u)) && t > in && t < out && ((uintptr_t)p <= in || (uintptr_t)p > out)) r->other++;
+    }
+    for (const uint8_t *p = (const uint8_t *)in - 130; p < (const uint8_t *)out + 128; p++) {
+        const uintptr_t t = (uintptr_t)p + 2u + (uintptr_t)(intptr_t)(int8_t)p[1];
+        if ((p[0] == 0xEBu || (p[0] & 0xF0u) == 0x70u) && t > in && t < out && ((uintptr_t)p < in || (uintptr_t)p >= out)) r->other++;
     }
 }
-static int rq_find(RqRatio *r, const uint8_t *lo, const uint8_t *hi, uintptr_t wlo, uintptr_t whi, int (*readable)(uintptr_t va, size_t len))   // 1 = found
+static int rq_found(RqRatio *r, const uint8_t *lo, const uint8_t *hi)   // after rx_find
 {
-    memset(r, 0, sizeof(*r));
-    if (hi - lo < 1024) return 0;
-    for (const uint8_t *a = lo + 256, *end = hi - 256; a < end; a += 16) {
-        uint32_t m = 0;
-        a = rr_step(a, end, 0x8Du, &m);
-        if (!m) break;
-        for (int k = 0; k < 16; k++) if (m >> k & 1u) rq_site(r, a + k - 1, wlo, whi, readable);
-    }
     if (r->n < 2u || !r->boots || r->other) return 0;   // the second look is for this engine only
     rq_uses(r, lo, hi);
     return r->puts && r->uses == 2u && !r->other;   // the start-up and the writer, nobody else
+}
+// ONE LOOK over the code for all of it: the name of Unreal's variable (00 2E, as rs_ue_name), vmaxss x, x, [rip + d32] of the rate (5F and
+// a ModR/M of 05, 0D .. 3D), and the division behind the list of ratios (99 F7 or 99 41). The first 16-byte step that has one of them.
+static const uint8_t *rx_step(const uint8_t *a, const uint8_t *end, uint32_t *mask)
+{
+#define RX(b) { 0x0101010101010101ull * (b), 0x0101010101010101ull * (b) }
+    static const _Alignas(16) uint64_t c[7][2] = { RX(0x2Eu), RX(0x5Fu), RX(0xC7u), RX(0x05u), RX(0x99u), RX(0xF7u), RX(0x41u) };
+#undef RX
+    uint32_t m = 0;
+    __asm__ volatile(
+        "movdqa (%3), %%xmm6\n\tmovdqa 16(%3), %%xmm7\n\tmovdqa 32(%3), %%xmm8\n\tmovdqa 48(%3), %%xmm9\n\t"
+        "movdqa 64(%3), %%xmm10\n\tmovdqa 80(%3), %%xmm11\n\tmovdqa 96(%3), %%xmm12\n\tpxor %%xmm5, %%xmm5\n\t"
+        "1: cmpq %2, %0\n\tjae 2f\n\t"
+        "movdqu (%0), %%xmm0\n\tmovdqu 1(%0), %%xmm1\n\t"
+        "movdqa %%xmm0, %%xmm2\n\tpcmpeqb %%xmm5, %%xmm2\n\tmovdqa %%xmm1, %%xmm3\n\tpcmpeqb %%xmm6, %%xmm3\n\tpand %%xmm3, %%xmm2\n\t"
+        "movdqa %%xmm0, %%xmm3\n\tpcmpeqb %%xmm7, %%xmm3\n\tmovdqa %%xmm1, %%xmm4\n\tpand %%xmm8, %%xmm4\n\tpcmpeqb %%xmm9, %%xmm4\n\tpand %%xmm4, %%xmm3\n\tpor %%xmm3, %%xmm2\n\t"
+        "pcmpeqb %%xmm10, %%xmm0\n\tmovdqa %%xmm1, %%xmm3\n\tpcmpeqb %%xmm11, %%xmm1\n\tpcmpeqb %%xmm12, %%xmm3\n\tpor %%xmm3, %%xmm1\n\tpand %%xmm1, %%xmm0\n\tpor %%xmm0, %%xmm2\n\t"
+        "pmovmskb %%xmm2, %1\n\taddq $16, %0\n\ttestl %1, %1\n\tjz 1b\n\tsubq $16, %0\n\t"
+        "2:"
+        : "+r"(a), "+r"(m) : "r"(end), "r"(c)
+        : "xmm0", "xmm1", "xmm2", "xmm3", "xmm4", "xmm5", "xmm6", "xmm7", "xmm8", "xmm9", "xmm10", "xmm11", "xmm12", "cc", "memory");
+    *mask = m;
+    return a;
+}
+static void rx_find(RsUe *u, RrRate *r, RqRatio *q, const uint8_t *lo, const uint8_t *hi, uintptr_t wlo, uintptr_t whi, int (*readable)(uintptr_t va, size_t len))
+{
+    memset(r, 0, sizeof(*r)); memset(q, 0, sizeof(*q));
+    if (hi - lo < 1024) return;
+    for (const uint8_t *a = lo + 256, *end = hi - 256; a < end; a += 16) {   // what a look around a hit may read
+        uint32_t m = 0;
+        a = rx_step(a, end, &m);
+        if (!m) break;
+        for (int k = 0; k < 16; k++) {
+            const uint8_t *p = a + k;
+            if (!(m >> k & 1u)) continue;
+            if (p[0] == 0x5Fu) rr_site(r, p - 2, wlo, whi, readable);
+            else if (p[0] == 0x99u) rq_div(q, p, wlo, whi, readable);
+            else rs_ue_at(u, p - 1);
+        }
+    }
 }
 static int rq_write(const RqRatio *r, int mode, int prot)   // both places or none: both pages are open before the first byte changes
 {
@@ -392,29 +408,110 @@ static _Alignas(16) volatile float g_us_own[8];     // 2: what the code reads
 static const volatile float *g_us_game;      // the game's own two floats, 0 = not seen
 static RrRate g_rr;                          // g_us_by 3: the other engine's rate
 static float g_rr_own, g_rr_put;             // the game's own rate; what was written last
-static int rr_scan(const OrbisKernelModuleInfo *mi)
+static RqRatio g_rq;
+static void rx_look(const uint8_t *lo, const uint8_t *hi, uintptr_t wlo, uintptr_t whi) { rx_find(&g_rs_ue, &g_rr, &g_rq, lo, hi, wlo, whi, vcfg_va_readable); }
+
+// THE PLACES an earlier start has found: LOG_DIR/rplace-<TITLE>.bin. A look over the code of a large game is a tenth of a second and more,
+// and the player waits for it. The file counts for the same code (a hash over 256 KB spread over it), found by the same build of the
+// plugin, and only while the 16 bytes at every place in the code are the ones found. Anything else: searched anew, written anew.
+#ifndef VCFG_GIT_SHA
+#define VCFG_GIT_SHA none
+#endif
+#define RP_TEXT_(x) #x
+#define RP_TEXT(x) RP_TEXT_(x)
+static struct {
+    uint32_t size, sum, id, bytes;   // of the file; of everything behind sum; the code; the bytes at the places
+    int kind;                        // RS_READER, RS_RATE, RS_RATIO, or RS_DATA: none of them, the sizes of the code follow
+    RsUe ue; UsRead us; RrRate rr; RqRatio rq;
+    uint32_t n, dropped;
+    RsCand c[RS_MAX];
+} g_rp;
+static uint32_t g_rp_id;
+static const uint8_t *g_rp_text;
+static size_t g_rp_len;
+static uint32_t rp_code(const uint8_t *text, size_t len)
 {
-    const uint64_t t0 = sceKernelGetProcessTime();
-    const uint8_t *text = (const uint8_t *)mi->segmentInfo[0].address;
-    uintptr_t wlo = 0, whi = 0;
-    for (uint32_t s = 1; s < mi->segmentCount && s < 4u; s++)
-        if (mi->segmentInfo[s].prot & 2) { wlo = (uintptr_t)mi->segmentInfo[s].address; whi = wlo + mi->segmentInfo[s].size; }
-    const int ok = rr_find(&g_rr, text, text + rs_readable((uintptr_t)text, mi->segmentInfo[0].size, vcfg_va_readable), wlo, whi, vcfg_va_readable);
-    rs_log("render rate: %u places, %u others, field 0x%x, %u us\n", g_rr.n, g_rr.other, g_rr.field, (unsigned)(sceKernelGetProcessTime() - t0));
+    const size_t step = len > 0x40000u ? len / 0x2000u & ~(size_t)15 : 32u;
+    uint64_t h = len, v;
+    for (size_t off = 0; off + 32u <= len; off += step)
+        for (uint32_t i = 0; i < 32u; i += 8u) { memcpy(&v, text + off + i, 8); h = (h ^ v) * 0x100000001B3ull; h ^= h >> 32; }
+    return (uint32_t)h;
+}
+static void rp_place(uintptr_t *p, uintptr_t by, uint32_t *bytes)
+{
+    if (!*p) return;
+    *p += by;
+    if (bytes && *p - (uintptr_t)g_rp_text < g_rp_len && *p - (uintptr_t)g_rp_text + 16u <= g_rp_len) *bytes = fnv1a_bytes(*bytes, (const void *)*p, 16);
+}
+static uint32_t rp_all(uintptr_t by, int bytes)   // moves every address in g_rp; the hash over the bytes there
+{
+    uint32_t h = 2166136261u, *b = bytes ? &h : 0;
+    for (uint32_t i = 0; i < RS_UE_NAMES; i++) rp_place(&g_rp.ue.name[i], by, b);
+    for (uint32_t i = 0; i < RS_UE_MAX; i++) rp_place(&g_rp.ue.at[i], by, b);
+    for (uint32_t i = 0; i < RS_UE_USES; i++) { rp_place(&g_rp.ue.use[i], by, b); rp_place(&g_rp.us.keep[i], by, b); }
+    for (uint32_t i = 0; i < US_MAX; i++) { rp_place(&g_rp.us.at[i], by, b); rp_place(&g_rp.us.load[i], by, b); }
+    uintptr_t *const one[8] = { &g_rp.us.room, &g_rp.rr.ptr, &g_rp.rr.at, &g_rp.rq.over, &g_rp.rq.under, &g_rp.rq.copy, &g_rp.rq.boot, &g_rp.rq.put };
+    for (uint32_t i = 0; i < 8u; i++) rp_place(one[i], by, b);
+    for (uint32_t i = 0; i < g_rp.n; i++) { rp_place(&g_rp.c[i].w, by, b); rp_place(&g_rp.c[i].h, by, b); }
+    return h;
+}
+static uint32_t rp_sum(void) { return fnv1a_bytes(2166136261u, &g_rp.id, g_rp.size - offsetof(__typeof__(g_rp), id)); }
+static void rp_path(char *p, size_t cap) { snprintf(p, cap, LOG_DIR "/rplace-%s.bin", g_title_id); }
+// Right after the constants outside the code were read: a name there is part of the id. The kind, 0 = nothing that can be used.
+static int rp_load(const uint8_t *text, size_t len)
+{
+    static const char build[] = RP_TEXT(VCFG_GIT_SHA);
+    char p[64];
+    g_rp_text = text; g_rp_len = len;
+    g_rp_id = fnv1a_bytes(rp_code(text, len), build, sizeof(build));
+    g_rp_id = fnv1a_bytes(g_rp_id, g_rs_full, sizeof(g_rs_full));
+    for (uint32_t i = 0; i < g_rs_ue.names; i++) { const uintptr_t at = g_rs_ue.name[i] - (uintptr_t)text; g_rp_id = fnv1a_bytes(g_rp_id, &at, sizeof(at)); }
+    rp_path(p, sizeof(p));
+    const int fd = sceKernelOpen(p, 0, 0);
+    if (fd < 0) return 0;
+    const long n = (long)sceKernelRead(fd, &g_rp, sizeof(g_rp));
+    sceKernelClose(fd);
+    if (n < (long)offsetof(__typeof__(g_rp), c) || g_rp.n > RS_MAX || g_rp.size != (uint32_t)n || g_rp.size != offsetof(__typeof__(g_rp), c) + g_rp.n * sizeof(RsCand) ||
+        g_rp.id != g_rp_id || g_rp.sum != rp_sum() || rp_all((uintptr_t)text, 1) != g_rp.bytes) return 0;
+    g_rs_ue = g_rp.ue; g_us = g_rp.us; g_rr = g_rp.rr; g_rq = g_rp.rq;
+    memcpy(g_rs.c, g_rp.c, g_rp.n * sizeof(RsCand)); g_rs.n = g_rp.n; g_rs.dropped = g_rp.dropped;
+    return g_rp.kind;
+}
+static void rp_save(int kind)
+{
+    char p[64];
+    if (g_rs_file || g_rp_kind || !g_rp_text) return;
+    memset(&g_rp, 0, sizeof(g_rp));
+    g_rp.kind = kind; g_rp.id = g_rp_id;
+    g_rp.ue = g_rs_ue; g_rp.us = g_us; g_rp.rr = g_rr; g_rp.rq = g_rq; g_rp.rq.last = 0;
+    if (kind == RS_DATA) { memcpy(g_rp.c, g_rs.c, g_rs.n * sizeof(RsCand)); g_rp.n = g_rs.n; g_rp.dropped = g_rs.dropped; }
+    g_rp.bytes = rp_all(0, 1);
+    (void)rp_all(0u - (uintptr_t)g_rp_text, 0);
+    g_rp.size = (uint32_t)(offsetof(__typeof__(g_rp), c) + g_rp.n * sizeof(RsCand));
+    g_rp.sum = rp_sum();
+    rp_path(p, sizeof(p));
+    const int fd = sceKernelOpen(p, 0x601, 0666);
+    if (fd < 0) return;
+    sceKernelWrite(fd, &g_rp, g_rp.size);   // cut short: the sum tells
+    sceKernelClose(fd);
+}
+static int rr_scan(void)   // rs_ue_boot has looked
+{
+    if (g_rp_kind) return g_rp_kind == RS_RATE;
+    const int ok = g_rr.n && !g_rr.other;
+    rs_log("render rate: %u places, %u others, field 0x%x\n", g_rr.n, g_rr.other, g_rr.field);
+    if (ok) rp_save(RS_RATE);
     return ok;
 }
-static RqRatio g_rq;
-static int rq_scan(const OrbisKernelModuleInfo *mi)
+static int rq_scan(void)
 {
     const uint64_t t0 = sceKernelGetProcessTime();
-    const uint8_t *text = (const uint8_t *)mi->segmentInfo[0].address;
-    uintptr_t wlo = 0, whi = 0;
-    for (uint32_t s = 1; s < mi->segmentCount && s < 4u; s++)
-        if (mi->segmentInfo[s].prot & 2) { wlo = (uintptr_t)mi->segmentInfo[s].address; whi = wlo + mi->segmentInfo[s].size; }
-    const int ok = rq_find(&g_rq, text, text + rs_readable((uintptr_t)text, mi->segmentInfo[0].size, vcfg_va_readable), wlo, whi, vcfg_va_readable);
+    if (g_rp_kind) return g_rp_kind == RS_RATIO;
+    const int ok = rq_found(&g_rq, g_rp_text, g_rp_text + g_rp_len);
     rs_log("list of ratios: %u places, %u start-up, %u others, field 0x%x, %u writers, %u uses of the copy, put 0x%08llx boot 0x%08llx, %u us\n", g_rq.n, g_rq.boots, g_rq.other,
-           g_rq.field, g_rq.puts, g_rq.uses, (unsigned long long)(g_rq.put ? g_rq.put - (uintptr_t)text + 0x400000u : 0u),
-           (unsigned long long)(g_rq.boot ? g_rq.boot - (uintptr_t)text + 0x400000u : 0u), (unsigned)(sceKernelGetProcessTime() - t0));
+           g_rq.field, g_rq.puts, g_rq.uses, (unsigned long long)(g_rq.put ? g_rq.put - (uintptr_t)g_rp_text + 0x400000u : 0u),
+           (unsigned long long)(g_rq.boot ? g_rq.boot - (uintptr_t)g_rp_text + 0x400000u : 0u), (unsigned)(sceKernelGetProcessTime() - t0));
+    if (ok) rp_save(RS_RATIO);
     return ok;
 }
 static void us_bytes(uintptr_t at, uintptr_t end)   // up to 32 bytes of code as text: a reader of another shape can be read from a log
@@ -434,6 +531,7 @@ static void us_scan(const OrbisKernelModuleInfo *mi)
     g_us_prot = mi->segmentInfo[0].prot;
     for (uint32_t s = 1; s < mi->segmentCount && s < 4u; s++)
         if (mi->segmentInfo[s].prot & 2) { wlo = (uintptr_t)mi->segmentInfo[s].address; whi = wlo + mi->segmentInfo[s].size; }
+    if (g_rp_kind == RS_READER) return;   // known
     memset(&g_us, 0, sizeof(g_us));
     us_find(&g_us, &g_rs_ue, text, hi, wlo, whi, vcfg_va_readable);
     for (uint32_t i = 0; i < g_rs_ue.uses && i < RS_UE_USES; i++) {
@@ -446,6 +544,7 @@ static void us_scan(const OrbisKernelModuleInfo *mi)
     }
     rs_log("room 0x%08llx, %u readers, %u dropped, %u us\n", (unsigned long long)(g_us.room ? g_us.room - (uintptr_t)text + 0x400000u : 0u), g_us.n, g_us.dropped,
            (unsigned)(sceKernelGetProcessTime() - t0));
+    rp_save(RS_READER);
 }
 // plugin_load, right after rs_boot: the command "ue".
 static void us_boot(void)
