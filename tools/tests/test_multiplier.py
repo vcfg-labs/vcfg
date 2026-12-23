@@ -58,14 +58,38 @@ int main(void)
         if (em > 2 && (!h || !cv || em - 1 > nmid || (h == 1 && em == 4))) continue;     /* never runs */
         OptState s; memset(&s, 0, sizeof(s));
         s.framegen = s.started = s.fg_path = s.mode8 = 1; s.fps_lock = 60; s.canvas_mode = cv; s.out_hz = s.target_hz = hz[h];
-        s.fg_mult = m; s.eff_mult = em; s.nmid = nmid; s.ml = ml; s.detected_60fps = fast && h;
+        s.fg_mult = m; s.eff_mult = em; s.nmid = nmid; s.ml = ml; s.room = fast && em > 2 ? 2 : 0;
         OptStat t = opt_mult(&s); char d[96], run[4]; snprintf(run, sizeof(run), "x%d", em);
         opt_row_detail(d, sizeof(d), OPT_ROW_MULT, t);
         int says = strstr(d, run) || (em == 3 && strstr(d, h == 2 ? "40 + 80" : "33 + 67")) || (em == 4 && strstr(d, "30 + 90"));
         int ok = strlen(d) <= 38 && says && (em == m) == (t.st == OPT_ACTIVE);
+        if (h && cv && em == 2 && m > 2) {   /* the governor's x2: not a word about memory or a restart (the buffers have gone back meanwhile) */
+            char e[96]; s.mult_cap = 1; opt_row_detail(e, sizeof(e), OPT_ROW_MULT, opt_mult(&s)); s.mult_cap = 0;
+            ok = ok && !strncmp(e, "x2 runs, ", 9) && strstr(e, "too much for the GPU") && strlen(e) <= 38;
+        }
         if (em == m && fast && h && m > 2) ok = ok && strstr(d, h == 2 ? "x2 can give 60 + 60" : "x2 can give 50 + 50");
+        if (em == 4) { s.room = 3; opt_row_detail(d, sizeof(d), OPT_ROW_MULT, opt_mult(&s)); ok = ok && !strcmp(d, "30 + 90 now, x3 can give 40 + 80"); }
         n++;
         if (!ok && bad++ < 9) printf("%d Hz x%d runs x%d, %d buffers, ml %d, fast %d, canvas %d: %d \"%s\"\n", hz[h], m, em, nmid, ml, fast, cv, t.st, d);
+    }
+    {   /* the governor has switched generation off: said by the row "Frame generation" and by the rows that depend on it */
+        OptState s; memset(&s, 0, sizeof(s)); char d[96];
+        s.framegen = s.started = s.mode8 = s.canvas_mode = s.gov_off = s.force_fg = s.game_vectors = 1; s.fg_mult = 4; s.eff_mult = 4; s.nmid = 3; s.out_hz = s.target_hz = 120;
+        opt_row_detail(d, sizeof(d), OPT_ROW_FG, opt_fg(&s));
+        if (strcmp(d, "FG: paused, the GPU is full here") || strcmp(opt_mult(&s).why, "fg paused") || strcmp(opt_force(&s).why, "fg paused") || strcmp(opt_gv(&s).why, "fg paused")) { bad++; printf("paused: \"%s\"\n", d); }
+        n++;
+    }
+    /* Auto: what runs, in the same words; fewer buffers than it wants are named like for a multiplier picked by hand */
+    for (int h = 0; h < 3; h++) for (int want = 2; want <= 4; want++) for (int nmid = 1; nmid <= 3; nmid++) for (int ml = 0; ml <= OPT_ML_GAME; ml++) {
+        int w = h == 1 && want == 4 ? 3 : want, em = !h ? 2 : w < nmid + 1 ? w : nmid + 1;
+        OptState s; memset(&s, 0, sizeof(s));
+        s.framegen = s.started = s.fg_path = s.mode8 = s.canvas_mode = 1; s.fps_lock = 60; s.out_hz = s.target_hz = hz[h];
+        s.fg_mult = FG_MULT_AUTO; s.auto_want = w; s.eff_mult = em; s.nmid = nmid; s.ml = ml;
+        OptStat t = opt_mult(&s); char d[96], run[4]; snprintf(run, sizeof(run), "x%d", em);
+        opt_row_detail(d, sizeof(d), OPT_ROW_MULT, t);
+        int ok = strlen(d) <= 38 && strstr(d, run) && (h && em == w) == (t.st == OPT_ACTIVE) && (h && em == w) == !strncmp(d, "Auto: ", 6);
+        n++;
+        if (!ok && bad++ < 9) printf("Auto at %d Hz wants x%d, runs x%d, %d buffers, ml %d: %d \"%s\"\n", hz[h], w, em, nmid, ml, t.st, d);
     }
     printf("%d rows, %d wrong\n", n, bad);
     return bad || n < 300;
@@ -87,6 +111,14 @@ class TestMultiplier(unittest.TestCase):
                     self.assertAlmostEqual(m["fps"], own, delta=0.3, msg=what)
                     self.assertGreater(m["pics"], hz * 0.99, what)
                     self.assertEqual(r.game[-1][3], mult, what)
+
+    def test_force_fg_leaves_the_multiplier_alone(self) -> None:
+        exe = rig.build()
+        for hz, mult, own in ((120, 2, 59.94), (120, 3, 39.96), (100, 2, 50.0), (100, 3, 33.3)):   # 100 Hz x2 ran as x3: Force FG's own lock of 30
+            r = rig.run(exe, hz, [(6000, 4000)] * 700, mult=mult, nmid=3, c1=5500, c2=6500, c3=7500, force_fg=1, native60=1, fps_lock=60, limit_us=16683.3)
+            m = rig.metrics(r, 300, 690)
+            self.assertEqual(r.game[-1][3], mult, (hz, mult))
+            self.assertAlmostEqual(m["fps"], own, delta=0.3, msg=f"{hz} Hz x{mult}: {m}")
 
     def test_x3_of_a_45_fps_game(self) -> None:
         exe = rig.build()

@@ -121,11 +121,12 @@ MAIN = r"""
     ASSERT(cv_gov_tier == CV_GOV_OFF && !cv_gov_off_us);
     SCENE(18900u, 17600u, 17500u, 12600u); PLAY(40); PLAY(60);
     ASSERT(cv_gov_tier != CV_GOV_OFF && off_us * 20u < all_us);
-    /* x3 at 29 fps on every tier against 79: off, but not for the session: back in the light scene */
+    /* x3 at 29 fps on every tier against 79 alone. It was "off" until the scene got lighter; x3 was picked (by the player, or by Auto when x2 did
+       not do), so it runs, and the cheaper tier is asked again now and then */
     FRESH(8342u, 2u);
     cv_gov_hfr60_on = 0;
     SCENE(34500u, 34400u, 34300u, 12600u); PLAY(30);
-    ASSERT(line_has("in its own window without FG", "every tier costs the game's frame rate: off, tier 3") && !cv_gov_off_all);
+    ASSERT(cv_gov_tier != CV_GOV_OFF && off_us == 0 && !cv_gov_off_all && seen("tier 1 is tried"));
     SCENE(25026u, 25026u, 25026u, 12600u); PLAY(90); PLAY(20);
     ASSERT(cv_gov_tier != CV_GOV_OFF && off_us == 0);
     cv_gov_hfr60_on = 1;
@@ -164,9 +165,22 @@ MAIN = r"""
         if (c > 3u) ft[3] = 20200u;                       /* a game that is faster without FG */
         PLAY(300);
         printf("x%u too dear on every tier: off %.2f of %.0f s, tier %u, %u windows\n", nm + 1u, off_us / 1e6, all_us / 1e6, cv_gov_tier, cv_gov_meas_n);
-        ASSERT(cv_gov_tier != CV_GOV_OFF && !cv_gov_off_all && !cv_gov_is60 && off_us * 40u < all_us && !seen("(off)"));
-        ASSERT(line_has("measured tier 0", "tier 1"));   /* the cheaper tier was asked */
+        ASSERT(cv_gov_tier != CV_GOV_OFF && !cv_gov_off_all && !cv_gov_is60 && !seen("(off)"));
+        ASSERT(off_us == 0 && !seen("window without FG") && line_has("its pairs are made for", "tier 1 is tried"));
+        /* a scene in which tier 1 is enough, then a light one: tier 1 within 5 s, on time from there, and back to tier 0 */
+        uint32_t g = (nm + 1u) * 8342u;
+        cv_gov_reset(); log_clear(); SCENE(g, g, g, 33366u); PLAY(3);
+        SCENE(g + 3000u, g, g, 33366u); PLAY(7);
+        ASSERT(cv_gov_tier == CV_GOV_LITE && off_us == 0 && line_has("trial of tier 1", ": fits, tier 1"));
+        SCENE(g, g, g, 33366u); PLAY(40); ASSERT(cv_gov_tier == CV_GOV_FULL && off_us == 0);
+        /* multiplier Auto can still take a larger one: that is its answer, the tier stays */
+        cv_gov_more = 1u; log_clear(); SCENE(g + 6000u, g + 6000u, g + 6000u, 33366u); PLAY(60);
+        ASSERT(cv_gov_tier == CV_GOV_FULL && off_us == 0 && !seen("tier 1"));
+        cv_gov_more = 0u; PLAY(10); ASSERT(seen("tier 1 is tried"));
     }
+    /* a lock slower than the pairs is their rate: x3 under a lock of 30 is on time at 33.4 ms, late at 37 */
+    FRESH(8342u, 2u); cv_gov_lock_fps = 31u; SCENE(32260u, 32260u, 32260u, 32260u); PLAY(40); ASSERT(cv_gov_tier == CV_GOV_FULL && !seen("tier 1"));
+    SCENE(36000u, 32300u, 32300u, 32260u); PLAY(8); ASSERT(cv_gov_tier == CV_GOV_LITE);
     cv_gov_hfr60_on = 1;
 
     /* WINEND: 39 fps with FG, 31 without (the game's own limiter): the window ends with its numbers, FG stays, no more windows */

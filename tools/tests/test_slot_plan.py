@@ -76,13 +76,13 @@ class TestSlotPlan(unittest.TestCase):
         cls.exe = rig.build()
 
     def test_off_is_todays_cadence(self) -> None:
-        """The flag file alone (a fixed multiplier) and Auto alone (no file) change nothing: flip for flip."""
+        """The flag file alone (a fixed multiplier) changes nothing: flip for flip. (Auto without the file was x2; it is
+        auto_mult.h now, test_auto_mult.py.)"""
         for name, hz, load, kw in pinned.SCENES:
             tr = [load] * 400
             today = rig.run(self.exe, hz, tr, **kw)
             self.assertEqual(today.shown, rig.run(self.exe, hz, tr, **dict(kw, slotplan=4)).shown, name + ", flag file only")
             x2 = rig.run(self.exe, hz, tr, **dict(kw, mult=2))
-            self.assertEqual(x2.shown, rig.run(self.exe, hz, tr, **dict(kw, mult=5)).shown, name + ", Auto without the file")
             if kw["nmid"] < 3 or hz < 100 or not kw.get("canvas", 1):   # the planner cannot run there: Auto stays x2
                 self.assertEqual(x2.shown, rig.run(self.exe, hz, tr, **dict(kw, mult=5, slotplan=4)).shown, name + ", Auto")
 

@@ -58,11 +58,12 @@ static void ml_unlock(void) { __atomic_store_n(&g_ml_lock, 0, __ATOMIC_RELEASE);
 static int ml_want(void)
 {
     int ohz = __atomic_load_n(&g_out_hz, __ATOMIC_RELAXED), fm = g_cfg.fg_mult;
-    if (!g_canvas_mode || !g_cfg.framegen || g_fg_off || g_ov_only || g_cfg.fps_lock == 20 || ohz < 100) return 0;
-    if (fm == FG_MULT_AUTO && __atomic_load_n(&g_slotplan, __ATOMIC_RELAXED)) return 3;
+    if (!g_canvas_mode || !g_cfg.framegen || g_fg_off || g_ov_only || ohz < 100) return 0;
+    if (fm == FG_MULT_AUTO && __atomic_load_n(&g_slotplan, __ATOMIC_RELAXED) && g_cfg.fps_lock != 20) return 3;
     if (cv_gov_nm_cap) return 0;
+    if (fm == FG_MULT_AUTO) fm = (int)__atomic_load_n(&g_am_most, __ATOMIC_RELAXED);
     if (ohz >= 120 && fm == 4) return 3;
-    return fm == 3 || fm == 4 || (ohz < 120 && g_cfg.fps_lock == 30 && !g_auto_route) ? 2 : 0;
+    return fm == 3 || fm == 4 || (ohz < 120 && player_lock() == 30 && !g_auto_route) ? 2 : 0;
 }
 
 // The first index the game does not use; ours must stay above it.
@@ -296,7 +297,8 @@ static uint32_t ml_step_io(uint32_t flips, uint64_t now, int quiet)
         return 100000u;
     }
     // slot -1: ours are in the game's own group, only a start can add to it; fewer mids than buffers: present copy
-    if (g_ml_no >= ML_NO || g_ext_attr_slot < 0 || g_ext_nm != g_nmid) { g_ml_row = OPT_ML_RESTART; return 100000u; }
+    // a start that was made for as many already: the next one gets no more
+    if (g_ml_no >= ML_NO || g_ext_attr_slot < 0 || g_ext_nm != g_nmid) { g_ml_row = g_mids_asked >= want ? OPT_ML_NONE : OPT_ML_RESTART; return 100000u; }
     if (g_ml_backs > 1 || (g_ml_backs && now - g_ml_back_t < ML_AGAIN_US)) { g_ml_row = OPT_ML_GAME; return 100000u; }
     if (g_ml_step != ML_STEADY || __atomic_load_n(&g_mem_hibernating, __ATOMIC_ACQUIRE) || now - want_t < ML_STAND_US) {
         g_ml_row = OPT_ML_WAIT;
@@ -304,7 +306,7 @@ static uint32_t ml_step_io(uint32_t flips, uint64_t now, int quiet)
     }
     if (g_ml_n >= ML_BLOCKS) { g_ml_row = OPT_ML_RESTART; return 100000u; }
     size_t avail = dm_avail(0x200000u), margin = quiet ? 0u : ML_MARGIN, need = 0;
-    int least = g_cfg.fg_mult == FG_MULT_AUTO ? more : 1;   // Auto runs with all three or not at all
+    int least = g_cfg.fg_mult == FG_MULT_AUTO && __atomic_load_n(&g_slotplan, __ATOMIC_RELAXED) ? more : 1;   // the slot planner runs with all three or not at all
     for (; more >= least; more--) {
         need = (g_ext_one * (size_t)more + 0x1FFFFFu) & ~(size_t)0x1FFFFFu;
         if (more <= ML_BLOCKS && ml_idx_free(more) && avail >= need + margin) break;

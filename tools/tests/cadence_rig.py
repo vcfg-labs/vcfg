@@ -139,7 +139,7 @@ static void gpu_step(int64_t dt)
 }
 
 /* ---- state of main.c the extracted code reads ---- */
-static struct { int framegen, fps_lock, fg_mult, target_hz, pace_order, dbg_rec_shift, present_copy, preset; } g_cfg;
+static struct { int framegen, fps_lock, fg_mult, target_hz, pace_order, dbg_rec_shift, present_copy, preset, render_mode; } g_cfg;
 static uint64_t g_freq = 1000000000ull;
 static volatile int g_out_hz = 60;
 static struct { int on, lock, route; } g_ff;   /* Force FG: the lock is set for it, the player's own values are kept here */
@@ -274,7 +274,8 @@ static uint64_t g_cc_off_rel;
 #define CV_GOV_FULL 0u
 #define CV_GOV_CHEAP 2u
 static volatile uint32_t cv_gov_more;        /* multiplier Auto to the governor */
-static uint32_t cv_gov_tier;
+static uint32_t cv_gov_tier; static int cv_need_cold;
+static void cv_gov_reset(void) { cv_gov_tier = 0u; }
 static volatile uint32_t cv_plan_multi;
 static int no_vec;                           /* 1: a title without game vectors */
 static int cv_gov_no_vec(void) { return no_vec; }
@@ -649,6 +650,7 @@ def source(root: pathlib.Path = ROOT) -> str:
         fns += [func(m, x) for x in ("static uint32_t slotplan_pair(", "static uint32_t slotplan_mid(",
                                      "static void slotplan_built(", "static void slotplan_pace(")]
     fns.append(func(m, "static int pacefix_pre_auto(void)\n{"))
+    fns.insert(0, "static int player_lock(void);")
     lock = "static void lock_hold(int32_t handle, uint32_t flips)" in m      # LOCK60: the player's FPS lock, at the end of both hooks
     if lock:
         fns.append(func(m, "static int player_lock(void)"))

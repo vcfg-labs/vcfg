@@ -150,6 +150,7 @@ static volatile int g_hz_in_priv = 0, g_hz_confirm_save_req = 0;
 static volatile uint32_t g_edid_crc = 0, g_eff_mult = 2u, g_last_sub_mult = 1u;
 static volatile uint32_t g_last_pace_us = 0u, g_unpaced_frame_us = 33366u;
 static volatile int g_hfr_60_regime = 0;
+static int g_mids_asked = 0;   // generated-frame buffers the settings of this start asked for
 static volatile uint32_t g_hfr_60_probe = 0u;
 static volatile int32_t g_hw_flip_rate_applied = -1;
 static volatile uint64_t g_hz_confirm_until = 0;
@@ -788,6 +789,7 @@ static int g_cv_fence0 __attribute__((unused));
 #include "two_buffer_test.h"
 #include "pace_policy.h"
 #include "slot_plan.h"
+#include "auto_mult.h"
 #include "opt_status.h"
 #include "prodiag.h"
 int32_t sceVideoOutGetResolutionStatus(int32_t handle, VoResStatus *status);
@@ -2310,7 +2312,7 @@ static void osd_build_slot(uint8_t *osd_mem, uint32_t *xy_out, uint32_t *wh_out,
         VovCounter k = { ofps, (__atomic_load_n(&g_last_gpu_ms_x100, __ATOMIC_ACQUIRE) + 5u) / 10u, (ov & 1) == 0, {0} };
         if (k.detailed) {
             int ohz = __atomic_load_n(&g_out_hz, __ATOMIC_ACQUIRE);
-            if (!g_cfg.framegen || g_inert_reason[0]) {
+            if (!g_cfg.framegen || g_inert_reason[0] || !__atomic_load_n(&g_st_fg_on, __ATOMIC_RELAXED)) {   // also when nothing is generated now: paused by the governor, a menu
                 if (ohz > 60) snprintf(k.badge, sizeof(k.badge), "%dHZ", ohz);
             } else {
                 int av = !g_canvas_mode ? 2
@@ -7205,6 +7207,7 @@ static void safe_try_activate(uint32_t handle)
     int avail_idx = free_end - free_base;
     int user_hfr_mids = (g_cfg.target_hz >= 120 || g_cfg.fg_mult == 4) ? 3 :
                         ((g_cfg.target_hz >= 100 || g_cfg.fg_mult == 3) ? 2 : 1);
+    g_mids_asked = user_hfr_mids;
     int want = g_canvas_mode ? 1 : (want_pcopy ? (hi_res ? 4 : 6) : (stream_3buf ? 1 : (hi_res ? 2 : 3)));
     if (g_canvas_mode && !(g_cv_720 && g_np_slim) && user_hfr_mids >= 2)
         want = (user_hfr_mids >= 3) ? 4 : 3;
@@ -8129,11 +8132,14 @@ static uint32_t slotplan_n_min(void)
     uint32_t n = (uint32_t)__atomic_load_n(&g_out_hz, __ATOMIC_RELAXED) / fps;
     return n < 2u ? 2u : n;
 }
+static AutoMult g_am;                             // multiplier Auto (auto_mult.h), and what the game has room for: game thread
+static volatile uint32_t g_am_most = 2u;         // the largest multiplier Auto has wanted: the buffers mids_live.h gets for it
 static uint32_t fg_eff_mult_now(void)
 {
     int ohz = __atomic_load_n(&g_out_hz, __ATOMIC_RELAXED);
     int fm = g_cfg.fg_mult;
-    if (fm < 2 || fm == FG_MULT_AUTO) fm = 2;
+    if (fm == FG_MULT_AUTO) fm = (int)__atomic_load_n(&g_am.mult, __ATOMIC_RELAXED);
+    if (fm < 2) fm = 2;
     if (fm > 4) fm = 4;
     if (!g_cfg.framegen || g_fg_off || !g_canvas_mode || ohz < 100 || g_nmid < 2) {
         __atomic_store_n(&g_eff_mult, 2u, __ATOMIC_RELAXED);
@@ -8150,7 +8156,7 @@ static uint32_t fg_eff_mult_now(void)
         if (fm >= 4 && g_canvas_mode && g_nmid >= 3) em = 4u;
         else if (fm >= 3 && g_nmid >= 2) em = 3u;
     } else {
-        if ((fm >= 3 || (g_cfg.fps_lock == 30 && !g_auto_route)) && g_nmid >= 2) em = 3u;
+        if ((fm >= 3 || (player_lock() == 30 && !g_auto_route)) && g_nmid >= 2) em = 3u;   // Force FG's own 30 is no lock of the player
     }
     if (em > 2u && cv_gov_nm_cap) em = 2u;   // MULTCAP: the governor found every tier too dear at x3 / x4
     __atomic_store_n(&g_eff_mult, em, __ATOMIC_RELAXED);
@@ -9064,6 +9070,9 @@ static void opt_state_now(const fg_config_t *c, OptState *s)
     s->target_hz = (c->target_hz == 100 || c->target_hz == 120) ? c->target_hz : 60;
     s->fg_mult = (c->fg_mult >= 3 && c->fg_mult <= FG_MULT_AUTO) ? c->fg_mult : 2;
     s->slotplan = __atomic_load_n(&g_slotplan, __ATOMIC_RELAXED);
+    s->gov_off = g_canvas_mode && cv_gov_tier > CV_GOV_CHEAP && !cv_gov_meas;
+    s->mult_cap = cv_gov_nm_cap != 0u;
+    s->auto_want = (int)__atomic_load_n(&g_am.mult, __ATOMIC_RELAXED); s->room = (int)__atomic_load_n(&g_am.room, __ATOMIC_RELAXED);
     s->render_mode = c->render_mode;
     s->rm = rm_row(c->render_mode, &s->rm_boot);
     rm_words(s->rm_text, sizeof(s->rm_text), c->render_mode, s->rm_boot);
@@ -10619,6 +10628,36 @@ static uint32_t pll_adaptive_hold_us(int32_t handle, uint64_t now_us, uint64_t d
     }
     if (hold_us < req_hold_us) g_pll_shortened++;
     return hold_us;
+}
+
+// Multiplier Auto: one real frame, right before its pair is built (both hooks). x3 / x4 picked by hand: only the room is kept, for the menu.
+static void auto_mult_frame(uint32_t dt_us)
+{
+    static int set_was;
+    static uint64_t last;
+    int ohz = __atomic_load_n(&g_out_hz, __ATOMIC_RELAXED), on = g_cfg.fg_mult == FG_MULT_AUTO;
+    int set = g_cfg.render_mode + 8 * g_cfg.fps_lock + 1024 * g_cfg.fg_mult + 8192 * ohz;
+    AutoIn in;
+    in.now_us = sceKernelGetProcessTime();
+    if (set != set_was || in.now_us - last > 2000000ull) {   // a setting that counts here, or FG was off: what was learnt is about another picture
+        g_am.fails = 0u; g_am.t = g_am.up_t = 0ull;
+        if (last && (cv_gov_tier > CV_GOV_CHEAP || cv_gov_nm_cap)) { cv_gov_reset(); __atomic_store_n(&cv_need_cold, 1, __ATOMIC_RELEASE); }
+        set_was = set;
+    }
+    last = in.now_us;
+    if (ohz < 100 || slotplan_on() || cv_gov_tier > CV_GOV_CHEAP) { cv_gov_more = 0u; return; }   // tier OFF: these frames have no pairs
+    in.run = fg_eff_mult_now(); in.max = ohz >= 120 ? 4u : 3u;
+    in.dt_us = dt_us; in.vb_us = vblank_period_us();
+    in.gpu_us = __atomic_load_n(&g_cv_ready_us[(in.run - 1u) & 3u], __ATOMIC_RELAXED); in.wait_us = __atomic_load_n(&cv_lp_fence_us, __ATOMIC_RELAXED);
+    in.own_us = g_cpu_ema_us;
+    in.canvas_us = __atomic_load_n(&cv_lp_frame_us, __ATOMIC_RELAXED);
+    in.least = ((uint32_t)ohz + (uint32_t)player_lock() - 1u) / (uint32_t)player_lock();
+    uint32_t was = g_am.mult;
+    if (auto_mult_step(&g_am, &in, !on) && on)
+        lg("multiplier Auto: x%u -> x%u\n", was, g_am.mult);
+    if (on && g_am.mult > g_am_most) g_am_most = g_am.mult;
+    if (on && g_am.mult == 2u) __atomic_store_n(&g_hfr_60_regime, 1, __ATOMIC_RELEASE);   // it takes x2 for pairs of 2 refreshes only
+    cv_gov_more = on && in.run < in.max && in.run < (uint32_t)g_nmid + 1u;
 }
 
 // The plan of the pair that is built now: how many generated frames (1..3).
@@ -12875,6 +12914,7 @@ static int32_t flip_inner_ex(int has_wl, uint32_t workload, uint32_t count, void
                 if (g_canvas_mode) {
                     if (can_fg8 && want_fg) {
                         on_flip_2buf_track(index);
+                        auto_mult_frame((uint32_t)raw_dt_us);
                         uint32_t em = fg_eff_mult_now();
                         uint32_t nm_out = (em >= 2u && em <= 4u) ? (em - 1u) : 1u;
                         if ((int)nm_out > g_nmid) nm_out = g_nmid > 0 ? (uint32_t)g_nmid : 1u;
@@ -13847,6 +13887,7 @@ int32_t sceVideoOutSubmitFlip_hook(int32_t handle, int32_t index, uint32_t mode,
             if (g_canvas_mode) {
                 if (can_fg8 && want_fg) {
                     on_flip_2buf_track(u_idx);
+                    auto_mult_frame((uint32_t)raw_dt_us);
                     uint32_t em = fg_eff_mult_now();
                     uint32_t nm_out = (em >= 2u && em <= 4u) ? (em - 1u) : 1u;
                     if ((int)nm_out > g_nmid) nm_out = g_nmid > 0 ? (uint32_t)g_nmid : 1u;
@@ -15515,9 +15556,9 @@ static void menu_adjust_row(fg_config_t *c, int row, int dir)
     }
     case OPT_ROW_MULT: {
         static const int mls[4] = { 2, 3, 4, FG_MULT_AUTO };
-        int idx = 0, nml = __atomic_load_n(&g_slotplan, __ATOMIC_RELAXED) ? 4 : 3;   // Auto: only with the flag file
-        for (int i = 0; i < nml; i++) if (mls[i] == c->fg_mult) idx = i;
-        idx = (idx + (dir > 0 ? 1 : nml - 1)) % nml;
+        int idx = 0;
+        for (int i = 0; i < 4; i++) if (mls[i] == c->fg_mult) idx = i;
+        idx = (idx + (dir > 0 ? 1 : 3)) % 4;
         c->fg_mult = mls[idx];
         break;
     }
