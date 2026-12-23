@@ -136,9 +136,11 @@ class TestAutoMult(unittest.TestCase):
 
     def test_limits_of_the_game_and_the_player(self) -> None:
         for limit, want in ((60, 2), (50, 3), (45, 3), (40, 3), (30, 4)):
-            p = Play(self.exe, lambda t: 6.0, 150, limit=1e6 / limit)
+            p = Play(self.exe, lambda t: 6.0, 200, limit=1e6 / limit)
             self.assertEqual(p.mult[-1], want, f"limiter {limit}: {p.text}")
             self.calm(p, f"limiter {limit}")
+            if limit in (30, 40):                             # one try is enough to know a limiter at the pair's own rate
+                self.assertLessEqual(len(p.steps), 3, f"limiter {limit}: {p.text}")
         for lock, want in ((60, 2), (55, 3), (45, 3), (40, 3), (35, 4), (30, 4)):
             p = Play(self.exe, lambda t: 6.0, 60, fps_lock=lock)
             self.assertEqual((p.mult[-1], len(p.steps)), (want, int(want > 2)), f"lock {lock}: {p.text}")

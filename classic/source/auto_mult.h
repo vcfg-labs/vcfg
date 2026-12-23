@@ -7,7 +7,8 @@
 //  * To a smaller one by what is measured while the pairs hold the game: the time its frame needs without our waits, less the canvas time of the
 //    generated frames that would go. Six looks with room for it, then it is tried. The measure can be wrong (a limiter in the game that the
 //    pairs hide, GPU work that began before the flip), so the try is watched, and one that does not last a minute makes the next pause
-//    longer: 1, 2, 4, 8 minutes. The miss is remembered: a scene that is lighter by at least as much ends the pause after a minute.
+//    longer: 1, 2, 4, 8 minutes. 8 at once when the game made no more frames than before: it has a limiter there. The miss is remembered:
+//    a scene that is lighter by at least as much ends the pause after a minute.
 // For x3 / x4 picked by hand it only watches: "room" is the smaller multiplier the game has room for, for the menu.
 #pragma once
 #include <stdint.h>
@@ -24,6 +25,7 @@ typedef struct {
     uint32_t late, calm, room;   // looks in a row over the pair's length / with room; that multiplier once there were AM_CALM, else 0
     uint32_t fails;              // smaller multipliers in a row that did not last
     uint32_t est_us, lim_us;     // time per frame expected when the last one was tried; at most this ends the pause early
+    uint32_t from_us;            // the pair's length before that try
     uint64_t t, up_t;            // the last change; the last change to a smaller one, 0 = it has lasted
 } AutoMult;
 typedef struct {
@@ -64,7 +66,8 @@ static inline int auto_mult_step(AutoMult *a, const AutoIn *in, int picked)
             if ((int32_t)base + (full ? one * (AM_COST[k] - AM_COST[run]) : 0) <= k * (int32_t)(in->vb_us + in->vb_us / 48u)) break;
         if (a->up_t) {
             a->lim_us = a->est_us + pair > per + pair / 48u ? a->est_us + pair - per - pair / 48u : 0u;
-            if (a->fails < 4u) a->fails++;
+            if (per + per / 32u >= a->from_us) a->fails = 4u;
+            else if (a->fails < 4u) a->fails++;
             a->up_t = 0ull;
         }
         am_go(a, (uint32_t)k, in->now_us);
@@ -86,6 +89,7 @@ static inline int auto_mult_step(AutoMult *a, const AutoIn *in, int picked)
     if (picked) return 0;
     if (since < am_pause_us(a) && !(a->fails && since >= AM_TRY_US && est <= (int32_t)a->lim_us)) return 0;
     a->est_us = est > 0 ? (uint32_t)est : 0u;
+    a->from_us = pair;
     am_go(a, (uint32_t)k, in->now_us);
     a->up_t = in->now_us;
     return 1;
