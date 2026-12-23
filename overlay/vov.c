@@ -260,7 +260,7 @@ static int row_value_x(const VovRow *r, int W, int PAD)
 int vov_menu(const VovMenu *m, const uint8_t **pal, const uint8_t **pix, unsigned *w, unsigned *h)
 {
     if (!g_mem) return 0;
-    const int W = (int)VOV_W, PAD = 24, HEAD = m->status[0] ? 168 : 152, FOOT = 56;
+    const int W = (int)VOV_W, PAD = 24, HEAD = m->status[0] ? 168 : 152, FOOT = m->note[0] ? 84 : 56;
     int total = m->nrows > 16 ? 16 : m->nrows;
     int nrows = total, ROW = 58;
     if (nrows && HEAD + nrows * ROW + FOOT > (int)g_max_h) {   // 11+ rows, or small overlay memory: shorter rows
@@ -336,6 +336,7 @@ int vov_menu(const VovMenu *m, const uint8_t **pal, const uint8_t **pix, unsigne
         int fy = HEAD + nrows * ROW;
         rect(&c, 0, fy, W, (int)H - fy, C_INK);
         text(&c, &vov_mono20, PAD, fy + 35, m->hints, C_CREAM, C_INK, 1, W - PAD);
+        if (m->note[0]) { upper(t, m->note, sizeof(t)); text(&c, &vov_mono20, PAD, fy + 67, t, C_YELLOW, C_INK, 0, W - PAD); }
         if ((int)H > bottom) rect(&c, 0, bottom, W, (int)H - bottom, C_INK);
         round_corners(&c, 0, 0, W, (int)H, 12);
         vov_commit(&c, buf);

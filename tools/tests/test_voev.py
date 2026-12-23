@@ -55,7 +55,7 @@ class VoevSource(unittest.TestCase):
     def test_main_wiring(self):
         m = self.main
         self.assertEqual(m.count('#include "avtrace_voev.h"'), 1)
-        self.assertLess(m.index("static void padhook_install(void)"), m.index('#include "avtrace_voev.h"'))
+        self.assertLess(m.index('#include "pad_keep.h"'), m.index('#include "avtrace_voev.h"'))
         load = m[m.index("plugin_load(s32 argc"):]
         self.assertLess(load.index("    padhook_install();"), load.index("    voev_install();"))
         unload = body(m, "plugin_unload(s32 argc")

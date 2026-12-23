@@ -36,7 +36,7 @@ FNS = (
     "static int hz_is_confirmed(", "static void hz_confirm_save(", "static void hz_flush_confirm_save_io(",
     "static void hz_confirm_accept(", "static void hz_confirm_cancel_pad(", "static void hz_confirm_timeout_io(",
     "static void hz_io_tick(uint64_t now)", "static void cfg_save_game_ini(void)", "static int cfg_file_framegen(void)",
-    "static int menu_save_io(uint64_t now)", "static void pad_swallow(", "static void menu_adjust_row(", "static void pad_menu_real(")
+    "static int menu_save_io(uint64_t now)", "static void menu_adjust_row(", "static void pad_menu_real(")
 
 STUBS = r"""
 #include <stdlib.h>
@@ -56,12 +56,14 @@ typedef struct { uint32_t buttons; uint8_t lx, ly, rx, ry, l2, r2; uint64_t time
 #define INJECT_AFTER_FLIPS 120
 #define STAGE(...) ((void)0)
 static uint64_t g_now = 5000000;
-static uint64_t g_combo_t, g_pad_last_ts, g_pad_rep_t, g_pad_swallow_until;
+static uint64_t g_combo_t, g_pad_last_ts, g_pad_rep_t;
+static volatile uint64_t g_pad_answer_until, g_pad_menu_t;
+static volatile uint32_t g_menu_drawn, g_menu_shows;
 static int g_no_ts;   /* a pad without time stamps */
 static uint32_t g_pad_prev_nav, g_pad_last_raw, g_flips = 1000, g_vo_submit_flips, cv_last_used_c236;
 static int g_combo_fired, g_handle = 1, g_is_game_proc = 1, g_bench_enabled, g_safe, g_safe_done, g_hz_vo_mod;
 static volatile int g_cfg_save_req, g_slotplan, g_hz_priv_broken, g_hz_confirm_sec_shown, g_hz_mon_pend, g_hz_mon_cnt;
-static volatile uint32_t g_pad_calls[4];
+static volatile uint32_t g_pad_calls[2];
 static int g_overlay_ok = 1, g_refuse, g_modes, g_reverts, g_no_edid;   /* the display refuses 100 / 120 Hz; mode switches; it does not tell what it is */
 static uint64_t sceKernelGetProcessTime(void) { return g_now; }
 static void menu_combo_name(uint32_t c, char *o, size_t n) { (void)c; snprintf(o, n, "L3+R3"); }
@@ -132,7 +134,7 @@ static uint32_t pad(uint32_t b)
 {
     PadDataRaw p; memset(&p, 0, sizeof(p));
     p.buttons = b; p.lx = p.ly = p.rx = p.ry = 0x80; p.timestamp = ++g_now; if (g_no_ts) p.timestamp = 0;
-    pad_menu_real(&p, 1);
+    g_pad_menu_t = g_now; pad_menu_real(&p);
     return p.buttons;
 }
 static void press(uint32_t b) { pad(b); io(60); pad(b); io(40); pad(0); io(100); }

@@ -246,7 +246,8 @@ static uint32_t pad(uint32_t buttons)
     memset(&p, 0, sizeof(p));
     p.buttons = buttons; p.lx = p.ly = p.rx = p.ry = 0x80;
     p.timestamp = g_now_us;
-    if (g_threads[T_PAD] || VCFG_DEV_REMOTE) pad_menu_real(&p, 1);   /* a dev build has the pad hook */
+    if (g_threads[T_PAD]) { g_pad_menu_t = g_now_us; pad_menu_real(&p); }   /* the menu's thread; until 2026-12-24 a dev build had the menu on the game's reads */
+    pad_keep(1, &p, 1, g_now_us);                                          /* the game's read */
     return p.buttons;
 }
 static void frames(int n, uint32_t buttons) { while (n--) { flip((uint32_t)n & 1u); pad(buttons); } }

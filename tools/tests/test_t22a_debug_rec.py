@@ -119,7 +119,8 @@ class TestT22aDebugRec(unittest.TestCase):
 {re.search(r'typedef struct [{].*?[}] fg_config_t;', self.main_c, re.S)[0]}
 
 static fg_config_t g_cfg, g_menu_edit;
-static int g_menu_open = 0, g_menu_sel = 0, g_menu_seen = 0;
+static int g_menu_open = 0, g_menu_sel = 0, g_menu_seen = 0; static uint32_t g_flips, g_vo_submit_flips;
+static uint32_t g_menu_drawn; static uint64_t g_pad_game_t;
 static volatile uint32_t *g_osd_done; static uint32_t g_osd_done_seq;
 static uint64_t g_osd_toast_until = 0;
 static char g_osd_toast[64];

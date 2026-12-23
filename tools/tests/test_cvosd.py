@@ -109,7 +109,8 @@ def build_runtime_harness() -> str:
     fn_cv_splice = extract_func(MAIN_C, "static uint32_t cv_osd_splice_canvas_dcb(")
     fn_cv_native = extract_func(MAIN_C, "static uint32_t build_dcb_canvas_osd(")
     fn_cfg_slim = extract_func(MAIN_C, "static void cfg_slim(fg_config_t *c)")
-    fn_pad_swallow = extract_func(MAIN_C, "static void pad_swallow(")
+    keep = (SRC / "pad_keep.h").read_text(encoding="utf-8")
+    fn_pad_keep = keep[keep.index("#define PAD_ALIVE_US"):keep.index("/* end pad keep core */")]
     fn_menu_adj = extract_func(MAIN_C, "static void menu_adjust_row(")
     fn_pad_real = extract_func(MAIN_C, "static void menu_none(void)") + "\n" + extract_func(MAIN_C, "static void pad_menu_real(")
 
@@ -237,6 +238,8 @@ static int g_mbuf_state = 1, g_boot_fg_off = 0;   /* frames are generated: osd_a
 static volatile int g_fg_decided = 1;
 static volatile uint64_t g_menu_ask = 0;
 static volatile int g_menu_seen = 0;
+static volatile uint32_t g_menu_drawn = 0, g_menu_shows = 0;
+static volatile uint64_t g_pad_game_t = 1;
 static uint32_t g_vo_submit_flips = 0;
 enum { VN_NO_MENU = 30 };
 static int g_notices; static const char *g_notice = "";
@@ -341,16 +344,19 @@ static char g_vov_title[48];
         fn_overlay_label + "\n" + fn_vov_row + "\n" + fn_osd_build + "\n" + fn_cv_emit_one + "\n" + \
         fn_cv_splice_multi + "\n" + fn_cv_splice + "\n" + fn_cv_native + r"""
 
-static uint64_t g_combo_t = 0, g_pad_last_ts = 0, g_pad_rep_t = 0, g_pad_swallow_until = 0;
+static uint64_t g_combo_t = 0, g_pad_last_ts = 0, g_pad_rep_t = 0;
+static volatile uint64_t g_pad_answer_until = 0, g_pad_menu_t = 0;
+#define PAD_L2 0x0100u
+#define PAD_R2 0x0200u
 #define MR_ASK_US 8000000ull   /* menu_restart.h: test_menu_restart.py */
 #define MR_SEEN_US 300000ull
 static volatile int g_mr_can, g_mr_press;
 static volatile uint64_t g_mr_until;
 static uint32_t g_pad_prev_nav = 0, g_pad_last_raw = 0;
 static int g_combo_fired = 0;
-static volatile uint32_t g_pad_calls[4];
+static volatile uint32_t g_pad_calls[2];
 
-""" + fn_pad_swallow + "\n" + fn_menu_adj + "\n" + fn_pad_real + r"""
+""" + fn_pad_keep + "\n" + fn_menu_adj + "\n" + fn_pad_real + r"""
 
 #define CHECK(cond) do { if (!(cond)) { fprintf(stderr, "FAIL line %d: %s\n", __LINE__, #cond); return 1; } } while (0)
 
@@ -389,7 +395,7 @@ static int find_shader_pass(const uint32_t *dcb, uint32_t n, uint64_t pgm_addr, 
 static void reset_pad_state(void)
 {
     g_menu_open = 0; g_menu_sel = 0; g_combo_t = 0; g_combo_fired = 0;
-    g_pad_last_ts = 0; g_pad_last_raw = 0; g_pad_prev_nav = 0; g_pad_swallow_until = 0;
+    g_pad_last_ts = 0; g_pad_last_raw = 0; g_pad_prev_nav = 0;
     g_vov_state = 0; g_vov_req = 0; g_flex_calls = 0; g_dm_calls = 0;
     g_flex_fail = 0; g_dm_fail = 0; g_log_n = 0; g_log_buf[0] = 0;
     g_now_us = 1000000ull;
@@ -402,10 +408,10 @@ static void hold_combo(uint32_t hold_ms)
     pkt.buttons = PAD_L3 | PAD_R3;
     pkt.lx = pkt.ly = pkt.rx = pkt.ry = 0x80;
     pkt.timestamp = g_now_us;
-    pad_menu_real(&pkt, 1);
+    pad_menu_real(&pkt);
     g_now_us += (uint64_t)hold_ms * 1000ull + 50000ull;
     pkt.timestamp = g_now_us;
-    pad_menu_real(&pkt, 1);
+    pad_menu_real(&pkt);
 }
 
 int main(void)
@@ -501,14 +507,15 @@ int main(void)
     {
         PadDataRaw pkt; memset(&pkt, 0, sizeof(pkt));
         pkt.buttons = PAD_L3 | PAD_R3; pkt.lx = pkt.ly = pkt.rx = pkt.ry = 0x80; pkt.timestamp = g_now_us;
-        pad_menu_real(&pkt, 1);
+        pad_menu_real(&pkt);
         CHECK(g_vov_req == 1);        /* signaled io_thread at start of hold */
         CHECK(g_menu_open == 0);
         g_now_us += 3100000ull;
         pkt.timestamp = g_now_us;
-        pad_menu_real(&pkt, 1);
+        pad_menu_real(&pkt);
         CHECK(g_menu_open == 1);
-        CHECK(pkt.buttons == 0);      /* pad swallowed once open */
+        g_menu_seen = 1; g_pad_menu_t = g_now_us; pad_keep(1, &pkt, 1, g_now_us);
+        CHECK(pkt.buttons == 0);      /* what the game gets, once it is on the screen (pad_keep.h; the menu's own read is not the game's any more) */
         CHECK(g_dm_calls == 0);       /* 0 DirectMemory bytes in canvas mode */
         CHECK(g_flex_calls == 1);
     }
@@ -517,8 +524,9 @@ int main(void)
     {
         PadDataRaw pkt; memset(&pkt, 0, sizeof(pkt));
         pkt.buttons = PAD_CROSS; pkt.lx = pkt.ly = pkt.rx = pkt.ry = 0x80; pkt.timestamp = ++g_now_us;
-        pad_menu_real(&pkt, 1);
+        pad_menu_real(&pkt);
         CHECK(g_menu_open == 0);
+        { PadDataRaw q = pkt; q.buttons = 0; pad_keep(1, &q, 1, g_now_us); pad_keep(1, &pkt, 1, g_now_us); }
         CHECK(pkt.buttons == PAD_CROSS); /* not swallowed! */
     }
     g_fmt_supported = 1;

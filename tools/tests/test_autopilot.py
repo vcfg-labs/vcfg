@@ -179,7 +179,8 @@ def test_autopilot_only_in_dev_builds():
         [(2, "ap_step();"), (6, "ap_x;")], "the checker itself"
     rel = re.search(r"#define REM_PLAY\(handle, pkts, count\) remote_play.*?\n#else\n(.*?)#endif", MAIN, re.S)
     assert rel and "#define REM_AUTO(pkts, count) ((void)(pkts))\n" in rel.group(1), "release REM_AUTO is a no-op"
-    step = MAIN[MAIN.index("static void pad_menu_step("):]
+    keep = (ROOT / "classic" / "source" / "pad_keep.h").read_text(encoding="utf-8")   # the game's reads went through main.c pad_menu_step before
+    step = keep[keep.index("static void pad_game_read("):]
     step = step[:step.index("\n}\n")]
     assert step.index("REM_PLAY(handle, pkts, count);") < step.index("REM_AUTO(pkts, count);"), "after a replay, real pad otherwise"
 

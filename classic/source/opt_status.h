@@ -544,6 +544,7 @@ static inline int opt_wants_restart(OptStat t)
 #define OPT_HINTS_RESTART "\xe2\x86\x95 \xe2\x86\x90 \xe2\x86\x92  \xc3\x97 RESTART THE GAME  \xe2\x97\x8b SAVE"
 #define OPT_HINTS_ASK "\xc3\x97 RESTART, UNSAVED LOST   \xe2\x97\x8b LATER"
 #define OPT_ASK "restart now? unsaved progress is lost"
+#define OPT_NOTE_PAD "The game sees these buttons too"   // pad_keep.h has no hook in this game
 static inline const char *opt_hints(int ask, OptStat sel)
 {
     if (!ask || !opt_wants_restart(sel)) return OPT_HINTS;

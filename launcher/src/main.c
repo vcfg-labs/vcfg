@@ -885,13 +885,13 @@ static int game_fail_memo(const char *id)
     free(b);
     return bad;
 }
-// The game's menu has given up on "Render scale" or "Unlock FPS" here (rmode-, uncap-<TITLE>.txt, "none 1"): not a failure of the
+// The game's menu has given up on "Render scale", "Unlock FPS" or keeping its buttons from the game (rmode-, uncap-, pad-<TITLE>.txt, "none 1"): not a failure of the
 // game, but RETRY can make it look again.
 static int menu_row_gave_up(const char *id)
 {
-    static const char *const k_note[] = { "rmode", "uncap" };
+    static const char *const k_note[] = { "rmode", "uncap", "pad" };
     int none = 0;
-    for (int i = 0; i < 2 && !none; i++) {
+    for (int i = 0; i < 3 && !none; i++) {
         char path[112]; size_t n = 0;
         snprintf(path, sizeof(path), CFGDIR "/%s-%s.txt", k_note[i], id);
         unsigned char *b = read_all(path, &n);
@@ -1730,7 +1730,7 @@ static void do_retry_game(App *a)
     static const char *const k_gone[] = {
         "safe-%s.state", "safe-%s.boot", "regdefer-%s", "adapt-%s.ini", "state-%s.ini", "classic-%s.auto",
         "late60-%s.strike", "camvec-%s.strike", "pro_try-%s.strike", "pro_cls-%s.strike", "netpool-%s.nopool",
-        "netpool_scan-%s.refused", "scanout-%s.miss", "early-%s.strike", "rmode-%s.txt", "uncap-%s.txt" };
+        "netpool_scan-%s.refused", "scanout-%s.miss", "early-%s.strike", "rmode-%s.txt", "uncap-%s.txt", "pad-%s.txt" };
     Game *g = &a->games[a->sel];
     char path[128], fmt[64], prev[128];
     int left = 0;

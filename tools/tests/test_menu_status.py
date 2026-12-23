@@ -302,7 +302,7 @@ class TestMainMenu(unittest.TestCase):
         vh = (ROOT / "overlay" / "vov.h").read_text(encoding="utf-8")
         self.assertIn("enum { VOV_TAG_NONE, VOV_TAG_ACTIVE, VOV_TAG_READY, VOV_TAG_INERT, VOV_TAG_LIMITED };", vh)
         self.assertIn("enum { OPT_OFF, OPT_ACTIVE, OPT_READY, OPT_INERT, OPT_LIMITED };", OPT_H)
-        pad = MAIN[MAIN.index("static void pad_menu_real("):MAIN.index("int32_t scePadReadState_hook(")]
+        pad = MAIN[MAIN.index("static void pad_menu_real("):MAIN.index('#include "menu_restart.h"')]
         self.assertIn("int row = vis[g_menu_sel];", pad)
         self.assertIn("menu_adjust_row(&g_menu_edit, row, dir);", pad)
         self.assertNotIn("% MENU_NROWS", pad)
