@@ -110,7 +110,7 @@ def host_build():
             (r"@llvm\.amdgcn\.image\.store\.2d\.v4f32\.i32\((<4 x float> [^,]+), i32 15, (i32 [^,]+), (i32 [^,]+), <8 x i32> [^,]+, i32 0, i32 0\)", r"@h_store(\1, \2, \3)")):
         ir, k = re.subn(pat, new, ir)
         n += k
-    check(n == 11, f"shader has 1 bilinear read and 4 gather4 or 5 bilinear reads, and 1 store ({n} image calls)")
+    check("amdgcn.image" not in re.sub(r"(?m)^declare.*$", "", ir), f"every image call of the shader runs on the host ({n} calls)")
     ir = "\n".join(ln for ln in ir.splitlines() if not (ln.startswith("declare ") and "amdgcn" in ln))
     ir = ir.replace('target triple = "amdgcn--"', 'target triple = "x86_64-pc-windows-msvc"')
     ir = ir.replace("define amdgpu_cs void @main(ptr addrspace(4) inreg %tbl, i32 inreg %gx, i32 inreg %gy, i32 %tid)",
