@@ -132,6 +132,22 @@ int main(void)
     put(60, 1); g_cfg.force_fg = 1; forcefg_sync(); lock60_sync(); frame120(59.9, 100); ASSERT(wants() && player_lock() == 60);
     set(40); ASSERT(wants() && player_lock() == 40); set(60); lock60_sync(); ASSERT(wants());            /* forced: the lock going back takes nothing */
     g_cfg.force_fg = 0; forcefg_sync(); ASSERT(!wants());
+    /* switched on when the native 60 has been taken with the canvas set up (fg60's LEAVE): the pairs run, and nothing says "native 60" any more */
+    put(60, 1); frame120(59.9, 100); g_fg60_left = 1; ASSERT(!wants() && g_inert_reason[0]);
+    g_cfg.force_fg = 1; forcefg_sync(); lock60_sync(); ASSERT(wants() && !g_detected_60fps && !g_inert_reason[0] && !g_fg60_left && g_forcefg_seen);
+    for (int i = 0; i < 9; i++) { frame120(30.0, 400 + i); lock60_sync(); } ASSERT(wants());
+    g_cfg.force_fg = 0; forcefg_sync(); lock60_sync(); ASSERT(!wants() && g_detected_60fps && g_fg60_left == 1 && !strcmp(g_inert_reason, "60FPS NATIVE (FG OFF)"));
+    put(60, 1); frame120(59.9, 100); strcpy(g_inert_reason, "INERT: SAFE CANVAS LOWMEM"); g_cfg.force_fg = 1; forcefg_sync(); lock60_sync(); ASSERT(!g_ff.on && g_detected_60fps && !strcmp(g_inert_reason, "INERT: SAFE CANVAS LOWMEM"));   /* a safety block wins */
+    /* the governor's OFF under a lock below 60: a new choice in either row starts again, everything else does not */
+    for (int c = 0; c < 4; c++) {
+        put(45, 1); g_cfg.force_fg = c < 3; forcefg_sync(); frame120(59.9, 100); cv_gov_off_all = 1u; frame120(59.9, 130); lock60_sync(); cv_gov_off_all = 0u;
+        ASSERT(g_ff.gov_end); set(45); ASSERT(g_ff.gov_end && !g_ff.on);                          /* the same again, as a reload of the file */
+        fg_config_t e = menu_open();
+        if (c < 2) { menu_row(&e, OPT_ROW_FORCE); lock60_sync(); ASSERT(!g_ff.gov_end); }
+        if (c == 1) menu_row(&e, OPT_ROW_FORCE);
+        if (c > 1) menu_row(&e, OPT_ROW_LOCK);
+        lock60_sync(); ASSERT(!g_ff.gov_end && wants() && g_ff.on == (c == 1 || c == 2) && player_lock() == (c > 1 ? 50 : 45));
+    }
     printf("6 Force FG: keeps the pairs whatever the lock does, the player's lock counts\n");
     /* 120 Hz: a native 60 keeps its frames, nothing is taken for inert */
     put(45, 1); g_out_hz = g_cfg.target_hz = 120; frame120(59.9, 100); lock60_sync(); ASSERT(wants() && !g_detected_60fps);
@@ -334,7 +350,10 @@ def pacing(exe: pathlib.Path, full: bool = True) -> list:
 
 M = [   # broken copies: (name, file, what, instead)
     ("a lock does not keep fg", "main.c", "    return g_auto_route && !(g_cfg.fps_lock > 0 && g_cfg.fps_lock < 60);", "    return g_auto_route;"),
-    ("nor in the running game", "main.c", "    if (on && g_detected_60fps && g_inject_on == 8 &&", "    if (0 && g_inject_on == 8 &&"),
+    ("nor in the running game", "main.c", "    if ((on || fg_forced()) && g_detected_60fps && g_inject_on == 8 &&", "    if (0 && g_inject_on == 8 &&"),
+    ("forced, and still called a native 60", "main.c", "    if ((on || fg_forced()) && g_detected_60fps && g_inject_on == 8 &&", "    if (on && g_detected_60fps && g_inject_on == 8 &&"),
+    ("off for the session whatever is chosen", "main.c", "    if (ask != g_ff.ask) {", "    if (0) {"),
+    ("the off verdict ends by itself", "main.c", "    if (ask != g_ff.ask) {", "    if (1) {"),
     ("frame 120 decides", "main.c", "g_game_flip_rate <= 0 && !lock_keeps60(1u)) {", "g_game_flip_rate <= 0) {"),
     ("the native 60 is not taken again", "main.c", "    if (was && !on && !fg_forced() && native60_take())", "    if (0)"),
     ("taken under force", "main.c", "    if (was && !on && !fg_forced() && native60_take())", "    if (was && !on && (g_forcefg_seen = g_forcefg_seen ? g_forcefg_seen : 1u, g_detected_60fps = 1))"),

@@ -1061,8 +1061,9 @@ static int __attribute__((unused)) forcefg_blocked(int fg_off, int mbuf_state, i
     return fg_off || mbuf_state < 0 || inert || gov_off_all;   /* inert: g_inert_reason starts with "INERT" */
 }
 /* on: the force is applied; lock / route: the player's fps_lock and auto route under it; applied: the lock it set;
-   gov_end: the governor's OFF verdict ended the force, latched until force_fg is turned off (fg_forced, forcefg_sync) */
-typedef struct { int on, lock, route, applied, gov_end; } forcefg_t;
+   gov_end: the governor's OFF verdict ended the force, latched until the player asks again (fg_forced, forcefg_sync);
+   ask: what the player asks for, his lock and force_fg */
+typedef struct { int on, lock, route, applied, gov_end, ask; } forcefg_t;
 /* want: force_fg, FG on, no block. plock / proute: the player's lock / auto route just taken from a config (or the FG
    path), -1 when the caller has none. Returns 1 when the force started, 2 when it ended (the player's lock and route
    given back), 0 otherwise. A given plock is the player's even when it is the forced 30 (a 30 set by hand survives
@@ -2616,8 +2617,8 @@ static forcefg_t g_ff;
 static char g_ff_spin;
 /* The governor's OFF verdict (cv_gov_off_all) is cleared by canvas_live.h when the game's own rate class changes
    (cv_gov_is60 flips), so on a forced native 60 game it would come and go: 30+FG, native 60, 30+FG. gov_end latches
-   it for the session instead: once seen with force_fg on, the force stays off until force_fg is turned off (the menu
-   row, a config without it) or the plugin is loaded again. The verdict itself is canvas_live.h's, unchanged. */
+   it for the session instead: once seen with force_fg on (or a lock below 60), the force stays off until one of the two
+   is changed (the menu rows, a config) or the plugin is loaded again. The verdict itself is canvas_live.h's, unchanged. */
 static int forcefg_free(void)
 {
     int fg_off = g_fg_off || !g_cfg.framegen || (g_is_neo > 0 && __atomic_load_n(&g_pro_try_tripped, __ATOMIC_ACQUIRE));
@@ -2670,6 +2671,8 @@ static forcefg_ev_t forcefg_sync_do(int plock, int proute, int wait)
     while (__atomic_test_and_set(&g_ff_spin, __ATOMIC_ACQUIRE))
         if (!wait) return e;
     int plk = plock >= 0 ? plock : g_ff.on ? g_ff.lock : g_cfg.fps_lock;
+    const int ask = 2 * plk + (g_cfg.force_fg != 0);
+    if (ask != g_ff.ask) { g_ff.ask = ask; __atomic_store_n(&g_ff.gov_end, 0, __ATOMIC_RELEASE); }   // a new choice starts again
     if (!g_cfg.force_fg && (plk <= 0 || plk >= FPS_LOCK_MAX)) __atomic_store_n(&g_ff.gov_end, 0, __ATOMIC_RELEASE);
     else if (cv_gov_off_all) __atomic_store_n(&g_ff.gov_end, 1, __ATOMIC_RELEASE);
     e.r = forcefg_sync_core(&g_ff, fg_forced(), plock, proute, &g_cfg.fps_lock, &g_auto_route);
@@ -11076,7 +11079,7 @@ static int late60_can_start(void)
 }
 // FPS LOCK, tick, every 0.5 s window: the lock has gone under 60 or back while the game runs.
 //  * under 60 on a game that was taken for a native 60: with the canvas (or the classic engine) still set up its pairs start
-//    at once. Without (frame 120 gave the memory back) they come with the late start, which needs 8 s at 12..40 fps: the
+//    at once (Force FG switched on there: the same). Without (frame 120 gave the memory back) they come with the late start, which needs 8 s at 12..40 fps: the
 //    game is held at 30 for it (g_lock_late), for LOCK_LATE_WINS windows at most. When the late start was waiting for the
 //    game to stop allocating, once more after it has.
 //  * back to 60, or a safety block: the native 60 is taken again.
@@ -11088,12 +11091,12 @@ static void lock60_sync(void)
     int on = lock_keeps60(0u);
     if (was && !on && !fg_forced() && native60_take()) lg("FPS LOCK: %d: the native 60 fps are taken again -> FrameGen off\n", player_lock());
     was = on;
-    if (on && g_detected_60fps && g_inject_on == 8 && g_mbuf_state == 1 && !hfr_allows_60fps_fg()) {
+    if ((on || fg_forced()) && g_detected_60fps && g_inject_on == 8 && g_mbuf_state == 1 && !hfr_allows_60fps_fg()) {
         g_detected_60fps = 0;
         g_fg60_left = 0;
         if (strncmp(g_inert_reason, "60FPS NATIVE", 12) == 0) g_inert_reason[0] = 0;
-        (void)lock_keeps60(4u);
-        lg("FPS LOCK: %d on a native 60 fps game -> FrameGen on, pairs of %u + %u fps\n", player_lock(), fps_own_max(60u, 2u, player_lock()), fps_own_max(60u, 2u, player_lock()));
+        __atomic_fetch_or(&g_forcefg_seen, 4u, __ATOMIC_ACQ_REL);
+        lg("FPS LOCK: %d%s on a native 60 fps game -> FrameGen on, pairs of %u + %u fps\n", player_lock(), on ? "" : " and Force FG", fps_own_max(60u, 2u, player_lock()), fps_own_max(60u, 2u, player_lock()));
     }
     uint32_t lf = g_cv_scanout_fmt ? g_cv_scanout_fmt : g_attr.format;
     // not "on": the reason frame 120 leaves in this state begins with INERT as well, and is no safety block
