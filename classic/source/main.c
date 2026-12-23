@@ -98,7 +98,7 @@ typedef struct {
     int target_hz;       // HDMI output refresh rate applied in game: 60 (default), 100, 120 Hz
     int fg_mult;         // Frame generation multiplier: 2 (x2 default), 3 (x3: 30->90/100), 4 (x4: 30->120), 5 (FG_MULT_AUTO, opt_status.h)
     int cv_gv;           // Canvas game vectors toggle: 1 = on (default), 0 = off (separate from Classic game_vectors)
-    int render_mode;     // "Render scale": 0 = off (default), 1 = 1600x900, 2 = 1440x810, 3 = 1280x720 (render_mode.h), read at start
+    int render_mode;     // "Render scale": 0 = off (default), 1 = 1600x900, 2 = 1440x810, 3 = 1280x720, 4 = 960x540 (render_mode.h), read at start
     int uncap_auto;      // "Unlock FPS": 1 = find out whether the game's own limit at 30 can be lifted (uncap_auto.h), read at start
 } fg_config_t;
 
@@ -3485,7 +3485,7 @@ static int parse_ini_file_ex(const char *path, fg_config_t *c, uint32_t *hash_io
                 else if (strcmp(key, "target_hz") == 0) c->target_hz = (val == 100 || val == 120) ? val : 60;
                 else if (strcmp(key, "fg_mult") == 0) c->fg_mult = (val >= 3 && val <= 5) ? val : 2;   // 5 = Auto
                 else if (strcmp(key, "cv_gv") == 0) c->cv_gv = (val != 0);
-                else if (strcmp(key, "render_mode") == 0) c->render_mode = (val >= 1 && val <= 3) ? val : 0;
+                else if (strcmp(key, "render_mode") == 0) c->render_mode = (val >= 1 && val <= 4) ? val : 0;
                 else if (strcmp(key, "uncap_auto") == 0) c->uncap_auto = (val != 0);
                 else if (strcmp(key, "dbg_mark_gen") == 0) c->dbg_mark_gen = (val != 0);
                 else if (strcmp(key, "dbg_rec_shift") == 0) c->dbg_rec_shift = (val != 0);
@@ -15386,7 +15386,7 @@ static void menu_adjust_row(fg_config_t *c, int row, int dir)
         break;
     case OPT_ROW_B30: c->below30 = !c->below30; break;
     case OPT_ROW_SHQ: c->shallow_queue = !c->shallow_queue; break;
-    case OPT_ROW_RENDER: c->render_mode = (c->render_mode + (dir > 0 ? 1 : 3)) & 3; break;
+    case OPT_ROW_RENDER: c->render_mode = (c->render_mode + (dir > 0 ? 1 : 4)) % 5; break;
     case OPT_ROW_UNCAP: c->uncap_auto = !c->uncap_auto; break;
     case OPT_ROW_OPACITY: c->menu_opacity += dir * 5; if (c->menu_opacity < 20) c->menu_opacity = 20; if (c->menu_opacity > 100) c->menu_opacity = 100; break;
     default: break;

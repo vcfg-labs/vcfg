@@ -23,6 +23,11 @@
 // pass 1.6 .. 2.2 ms instead of 0.24, the canvas passes that read our picture 2.6 .. 3.1 times), so SHARED uses one buffer in
 // the netpool while the canvas runs from there with its own history (ups_place; console 2026-12-22 CUSA13801 at 1280x720:
 // 39 + 38 frames before, 43 + 42 with it). LOG_DIR/ups_pool = "0": off.
+//
+// SHARED below 1280x720: VideoOut refuses every such size (VOPROBE, 2026-12-22) and the game's buffers are too small to pass for a
+// larger one. It then gets buffers of ours of 1280x720, 3.75 MB of DirectMemory each, and the second pass goes there. Without the
+// memory the refusal reaches the game, which dies of it: g_ups.half says beforehand, in a start at a larger size, whether there is
+// enough (render_mode.h).
 #pragma once
 
 #define UPS_OUT_W 1920u
@@ -36,6 +41,8 @@
 #define UPS_SLOT_DCB 0x100u
 #define UPS_SLOT_T2 0x780u              // table of the second pass (SHARED, a size VideoOut refuses)
 #define UPS_DCB_DW ((UPS_SLOT_T2 - UPS_SLOT_DCB) / 4u)
+#define UPS_SMALL_BYTES 0x3C0000u      // 1280 x 768 x 4, both tilings: a buffer of ours that VideoOut shows
+#define UPS_KEEP_SMALL 0xA00000u       // ... DirectMemory left besides them: 8 MB for the generated frame, 2 MB for the game
 #define UPS_CODE_OFF 0x0u
 #define UPS_SLOTS_OFF 0x2000u
 #define UPS_CTL_BYTES 0x10000u
@@ -95,7 +102,7 @@ static void ups_fill_table(uint32_t *t, uint64_t src, uint32_t w, uint32_t h, ui
 }
 // Our pass: wait for the game's rendering, wait until the buffer of this index has left the screen, enlarge, write back.
 // The same packets as build_dcb_post8 (main.c). `wait` = what sceGnmInsertWaitFlipDone wrote (7 dwords). small: then the second
-// pass, our picture into the game's buffer at UPS_SMALL_W x UPS_SMALL_H. Returns dwords.
+// pass, our picture at UPS_SMALL_W x UPS_SMALL_H into the buffer VideoOut shows. Returns dwords.
 #define UPS_SMALL_W 1280u
 #define UPS_SMALL_H 720u
 static uint32_t ups_build(uint32_t *p0, uint64_t ctl, uint32_t slot, uint32_t seq, uint64_t src, uint32_t src_bytes,
@@ -151,7 +158,10 @@ static struct {
     uint8_t *mem, *ctl;
     long phys;
     VoAttr fgame;                      // FRONT: the attributes the game registered, without the rows ups_rows leaves out
-    uint32_t small;                    // SHARED: VideoOut shows UPS_SMALL_W x H at this pitch in the game's buffers, 0 = as fgame
+    uint32_t small;                    // SHARED: VideoOut shows UPS_SMALL_W x H at this pitch in the buffers `show`, 0 = the game's as fgame
+    void **show;                       // fsrc, or flow when the game's are too small for that
+    void *flow[UPS_FRONT_MAX];         // ours of UPS_SMALL_BYTES, made when VideoOut has refused a set below that size
+    int half;                          // a start with a set below 1280x720 can show a picture, too (0 = not known, or no memory)
     uint32_t own_w, own_h;             // size of the game's own set, taken or not
     uint32_t fn, fmax;                 // buffers in use now (0 = the set on the screen is not ours) and allocated
     int shared;                        // FRONT: ours are not on the screen, the game's are
@@ -180,10 +190,10 @@ static void ups_memory_back(void *m, long phys, uint32_t n)
     sceKernelReleaseDirectMemory(phys, (size_t)n * UPS_BUF_BYTES);
     own_alloc_dec();
 }
-// n buffers of 8 MB in the game's DirectMemory and the control block with the shader. NULL = nothing is kept.
-static void *ups_memory(uint32_t n, long *phys_out, uint8_t **ctl_out)
+// DirectMemory the display can show, from the top of the game's range. NULL = nothing is kept.
+static void *ups_direct(size_t need, long *phys_out)
 {
-    size_t need = (size_t)n * UPS_BUF_BYTES, range = sceKernelGetDirectMemorySize();
+    size_t range = sceKernelGetDirectMemorySize();
     long top = (long)(range & ~(size_t)0x1FFFFFu), phys = 0;
     void *m = NULL;
     own_alloc_inc();
@@ -194,11 +204,16 @@ static void *ups_memory(uint32_t n, long *phys_out, uint8_t **ctl_out)
         if (r != 0 || !m) { sceKernelReleaseDirectMemory(phys, need); m = NULL; }
     }
     own_alloc_dec();
-    uint8_t *ctl = m ? ups_control() : NULL;
-    if (m && !ctl) { ups_memory_back(m, phys, n); m = NULL; }
-    if (!m) return NULL;
-    memset(m, 0, need);
-    *phys_out = phys; *ctl_out = ctl;
+    if (m) memset(m, 0, need);
+    *phys_out = phys;
+    return m;
+}
+// n buffers of 8 MB in the game's DirectMemory and the control block with the shader. NULL = nothing is kept.
+static void *ups_memory(uint32_t n, long *phys, uint8_t **ctl)
+{
+    void *m = ups_direct((size_t)n * UPS_BUF_BYTES, phys);
+    *ctl = m ? ups_control() : NULL;
+    if (m && !*ctl) { ups_memory_back(m, *phys, n); m = NULL; }
     return m;
 }
 // The GPU time of a finished pass, before its slot is written again. 0 = the pass has not finished: the slot is not free.
@@ -236,8 +251,8 @@ static uint32_t ups_pass(uint32_t **q, uint32_t slot, uint32_t seq, uint32_t idx
     ups_fill_table((uint32_t *)(void *)sb, src, a->width, a->height, a->pitchInPixel, (uint64_t)(uintptr_t)g_ups.fdst[idx],
                    UPS_OUT_W, UPS_OUT_H, UPS_OUT_W, tile_idx_now(), g_ups.c100);
     if (g_ups.small)
-        ups_fill_table((uint32_t *)(void *)(sb + UPS_SLOT_T2), (uint64_t)(uintptr_t)g_ups.fdst[idx], UPS_OUT_W, UPS_OUT_H, UPS_OUT_W, src,
-                       UPS_SMALL_W, UPS_SMALL_H, g_ups.small, tile_idx_now(), 50u);
+        ups_fill_table((uint32_t *)(void *)(sb + UPS_SLOT_T2), (uint64_t)(uintptr_t)g_ups.fdst[idx], UPS_OUT_W, UPS_OUT_H, UPS_OUT_W,
+                       (uint64_t)(uintptr_t)g_ups.show[idx], UPS_SMALL_W, UPS_SMALL_H, g_ups.small, tile_idx_now(), 50u);
     for (int i = 0; i < 4; i++) ((volatile uint64_t *)(void *)(sb + 0x80u))[i] = 0;
     *q = (uint32_t *)(void *)(sb + UPS_SLOT_DCB);
     return ups_build(*q, (uint64_t)(uintptr_t)g_ups.ctl, slot, seq, src, a->pitchInPixel * rows * 4u, wait, g_ups.small != 0u);
@@ -342,10 +357,19 @@ static int32_t vo_register_try(int32_t handle, int32_t start, void *const *addre
     return HOOK_CONTINUE(sceVideoOutRegisterBuffers, int32_t (*)(int32_t, int32_t, void *const *, int32_t, const VoAttr *),
                          handle, start, addresses, num, attr);
 }
+static int ups_low(void)   // the buffers of 1280x720, once; 0 = no memory
+{
+    long phys = 0;
+    uint8_t *m = g_ups.flow[0];
+    if (!m && dm_avail(0x200000u) >= (size_t)g_ups.fmax * UPS_SMALL_BYTES + UPS_KEEP_SMALL) m = ups_direct((size_t)g_ups.fmax * UPS_SMALL_BYTES, &phys);
+    for (uint32_t i = 0; m && i < g_ups.fmax; i++) g_ups.flow[i] = m + (size_t)i * UPS_SMALL_BYTES;
+    return m != NULL;
+}
 // The registration of the game's hook ends here. SHARED: the game's set goes to VideoOut, without the rows ups_rows leaves out.
 // Without us the game would be at 1080p, so a size VideoOut refuses must not reach it as an error (it closes the display and
 // dies): then the set is registered as 1280x720, which VideoOut takes, inside the same memory, at the game's pitch or at 1280, and
-// every pass of ours ends with our picture made smaller into it. A set that is not ours to stand in for: only without the rows.
+// every pass of ours ends with our picture made smaller into it. A set too small for that: in buffers of ours (ups_low). A set that
+// is not ours to stand in for: only without the rows.
 static int32_t vo_register_raw(int32_t handle, int32_t start, void *const *addresses, int32_t num, const VoAttr *attr)
 {
     int ours = 0;
@@ -360,7 +384,12 @@ static int32_t vo_register_raw(int32_t handle, int32_t start, void *const *addre
     VoAttr a = *attr;
     a.height = ups_rows(a.width, a.height);
     int more = a.height != attr->height;
-    if (ours) { more = a.width > UPS_SMALL_W && a.height > UPS_SMALL_H ? 2 : 0; a.width = UPS_SMALL_W; a.height = UPS_SMALL_H; }
+    if (ours) {
+        more = a.width > UPS_SMALL_W && a.height > UPS_SMALL_H ? 2 : a.width < UPS_SMALL_W && ups_low() ? 1 : 0;
+        g_ups.show = more == 1 ? g_ups.flow : g_ups.fsrc;
+        addresses = g_ups.show + start;
+        a.width = UPS_SMALL_W; a.height = UPS_SMALL_H;
+    }
     for (; more; more--) {
         if (ours && more == 1) a.pitchInPixel = UPS_SMALL_W;
         int32_t q = vo_register_try(handle, start, addresses, num, &a);
@@ -424,6 +453,7 @@ static void ups_front_register(int32_t handle, int32_t start, void *const **addr
             g_ups.state = -1;
             return;
         }
+        g_ups.half = !g_ups.shared || av >= (size_t)num * UPS_SMALL_BYTES + UPS_KEEP_SMALL;
         g_ups.mem = (uint8_t *)m; g_ups.phys = phys; g_ups.ctl = ctl; g_ups.fmax = (uint32_t)num; g_ups.c100 = c.c100;
         __atomic_store_n(&g_ups.state, 1, __ATOMIC_RELEASE);
     }

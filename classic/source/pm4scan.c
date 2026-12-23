@@ -1436,6 +1436,7 @@ static void on_draw(pm4_frame_t *f)
         for (int i = 0; i < n; i++) {
             pm4_rt_t *r = find_rt(f, &t[i], 1);
             if (r) { r->draws++; r->wdraws++; rt_area(r, &t[i]); }
+            if (r && zon) { r->zdraws++; r->wzdraws++; }
         }
         return;
     }

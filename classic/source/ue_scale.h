@@ -1,5 +1,5 @@
 // UE SCALE (feat120 CAP, experiment): Unreal Engine 4, the place where the game's code READS r.ScreenPercentage.
-// The menu's "Render scale" uses it at 83 / 75 / 67 (rm_reader in render_mode.h). For tests: the command "ue [p]" of the flag
+// The menu's "Render scale" uses it at 83 / 75 / 67 / 50 (rm_reader in render_mode.h). For tests: the command "ue [p]" of the flag
 // file LOG_DIR/render_scale (render_scale.h), read once in plugin_load.
 //   ue        look only: what was found goes into LOG_DIR/rscale-<TITLE>.txt, nothing is written
 //   ue 67     from the first frame on that code reads 67 (25..100), whatever the game's settings put into the variable later

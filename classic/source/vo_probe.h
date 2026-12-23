@@ -80,6 +80,6 @@ static void vop_note(int32_t handle, void *const *addresses, int32_t num, const 
     int apart = g_ups.shared && g_ups.fn;
     if (apart) a = g_ups.fgame;
     if (apart && g_ups.small) { a.width = UPS_SMALL_W; a.height = UPS_SMALL_H; a.pitchInPixel = g_ups.small; }
-    vop_run(handle, num, apart ? g_ups.fsrc[0] : addresses[0], &a);
+    vop_run(handle, num, apart ? (g_ups.small ? g_ups.show[0] : g_ups.fsrc[0]) : addresses[0], &a);
 }
 #endif
