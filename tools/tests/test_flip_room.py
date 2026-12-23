@@ -145,6 +145,22 @@ class TestFlipRoom(unittest.TestCase):
                 refused += r.end["over"] > 0
         self.assertGreater(refused, 4)
 
+    def test_generation_goes_off_in_play(self) -> None:
+        """The game's first flips alone come while the queue is still full of the last pairs: for 0.1 s they wait, 30 ms at most, and are not refused."""
+        exe = rig.build()
+        for vout, ahead in ((0, 1), (0, 3), (1, 2)):
+            for mult in (2, 3, 4):
+                for gpu in (4.0, 12.0):
+                    for at in (100, 107, 114):
+                        rnd = random.Random(at)
+                        tr = [(1e3 * max(.1, rnd.gauss(.5, .1)), 1e3 * rnd.gauss(gpu, .4)) for _ in range(150)]
+                        kw = dict(mult=mult, nmid=3, c1=5150, c2=7600, c3=9430, w1=900, w2=3000, w3=5600, vout=vout, early=vout, inflight=ahead, nbuf=4, fg_until=at)
+                        e = rig.run(exe, 120, tr, **kw).end
+                        self.assertEqual((e["over"], e["lost"], e["given"]), (0, 0, 0), f"{kw}: {e}")
+        for vout in (0, 1):     # off, and the display stands still from there on: 30 ms at a time, and only for 0.1 s
+            r, what = self.run_pause(exe, vout, 4, 12e6, 1000, 3, fg_until=150, tries=100000)
+            self.assertLess(r.end["hook_us"], 45000, what)
+
     def test_generation_off_nothing_waits(self) -> None:
         exe = rig.build()
         for vout in (0, 1):
@@ -179,7 +195,7 @@ class TestFlipRoom(unittest.TestCase):
     def test_every_flip_of_the_hooks_goes_through_it(self) -> None:
         m = (SRC / "main.c").read_text(encoding="utf-8")
         for name in ("static int32_t vo_submit_flip_raw(int32_t handle, int32_t index", "static int32_t gnm_submit_and_flip_raw(int has_wl"):
-            self.assertNotIn("flip_room(", rig.func(m, name))      # native frames: VideoOut's own answer
+            self.assertEqual(re.findall(r"flip_room\([^;]*;", rig.func(m, name)), ["flip_room(%shandle, 1);" % ("(int32_t)" if "gnm" in name else "")])
         gnm = m[m.index("static int32_t flip_inner_ex(int has_wl"):m.index("int32_t sceVideoOutSubmitFlip_hook(")]
         vo = m[m.index("int32_t sceVideoOutSubmitFlip_hook("):]
         for hook, own in ((gnm, "show_idx = index;"), (vo, "show_idx = u_idx;")):

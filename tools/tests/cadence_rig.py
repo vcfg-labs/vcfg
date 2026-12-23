@@ -497,7 +497,7 @@ static int push_flip(int buf, int ready)     /* a full queue refuses it */
     return 0;
 }
 @GUARD_DECL@
-static int g_mid_last;
+static int g_mid_last; static uint64_t g_pair_t;
 static int32_t gnm_submit_and_flip_raw(int wl, uint32_t w, uint32_t c, void **d, uint32_t *s, void **cc, uint32_t *cs, uint32_t h, uint32_t index, uint32_t m, int64_t a)
 {
     (void)wl; (void)w; (void)c; (void)d; (void)s; (void)cc; (void)cs; (void)h; (void)m; (void)a;
@@ -845,8 +845,8 @@ def source(root: pathlib.Path = ROOT) -> str:
         "@OWED_VO@": block(m, "    if (owed_again(handle, index, arg").replace("return vr;", "game_rc = vr; return;") if "static int owed_again(" in m else "",
         "@NATIVE_ROOM@": "if (can_fg8 && want_fg) pair_room(handle);" if "static int pair_room(" in m else "",
         "@MID_LAST@": "if (r == 0) g_mid_last = 0;" if "static int g_mid_last;" in m else "", "@MID_WANT@": " && !g_mid_last" if m.count("if (osd_only || g_mid_last) want_fg = 0;") == 2 else "",
-        "@GUARD_DECL@": "static int flip_room(int32_t handle, int gen);" if "static int flip_room(int32_t handle, int gen);" in m else "",
-        "@GUARD@": "if (g_inject_on == 8 && !g_fg_submitting) flip_room((int32_t)h, 0);" if "static int flip_room(int32_t handle, int gen);" in m else "(void)h;",
+        "@GUARD_DECL@": "static int flip_room(int32_t handle, int gen);" if "static uint64_t g_pair_t;" in m else "",
+        "@GUARD@": "if (!g_fg_submitting && sceKernelGetProcessTime() - g_pair_t < 100000ull) flip_room((int32_t)h, 1);" if "static uint64_t g_pair_t;" in m else "(void)h;",
         "@VO_CANVAS@": vo_canvas, "@VO_TAIL@": vo_tail, "@FIFO@": "6",
     }
     out = HARNESS

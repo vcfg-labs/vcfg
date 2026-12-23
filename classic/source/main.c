@@ -456,8 +456,14 @@ static void rs_hook_end(rs_hook_t *h)
 // 1: a generated frame is the last picture in the queue, the flip of the game's frame behind it was refused (owe_flip). It stays on the screen
 // until another flip comes, and a new pair's GPU work would wait for its buffer: for ever. So no pair before a frame of the game is in.
 static int g_mid_last;
+// When the last pair went out. Generation goes off (the menu, the memory gate) and the queue is still full of ours for some refreshes: the game
+// would get refusals that it never sees without us. So for 0.1 s its flips wait like a generated frame, 30 ms at most.
+static uint64_t g_pair_t;
+static volatile int g_fg_submitting;
+static int flip_room(int32_t handle, int gen);
 static int32_t vo_submit_flip_raw(int32_t handle, int32_t index, uint32_t mode, int64_t arg)
 {
+    if (!g_fg_submitting && sceKernelGetProcessTime() - g_pair_t < 100000ull) flip_room(handle, 1);
     uint64_t t0 = sceKernelGetProcessTimeCounter();
     g_raw_enter_t = t0;
     int32_t r = HOOK_CONTINUE(sceVideoOutSubmitFlip, int32_t (*)(int32_t, int32_t, uint32_t, int64_t), handle, index, mode, arg);
@@ -13155,6 +13161,7 @@ static void osd_real_set(int32_t handle, uint32_t idx)   // in front of cv_osd_s
 static int32_t gnm_submit_and_flip_raw(int has_wl, uint32_t workload, uint32_t count, void *dcb[], uint32_t *dcbSz,
                                        void *ccb[], uint32_t *ccbSz, uint32_t handle, uint32_t index, uint32_t flipMode, int64_t flipArg)
 {
+    if (!g_fg_submitting && sceKernelGetProcessTime() - g_pair_t < 100000ull) flip_room((int32_t)handle, 1);
     uint64_t t0 = sceKernelGetProcessTimeCounter();
     g_raw_enter_t = t0;
     int32_t r = gnm_sf_raw_call(has_wl, workload, count, dcb, dcbSz, ccb, ccbSz, handle, index, flipMode, flipArg);
@@ -14046,6 +14053,7 @@ static int32_t flip_inner_ex(int has_wl, uint32_t workload, uint32_t count, void
                     if (r2 != 0) { owe_flip((int32_t)handle, (int32_t)index, flipArg, own_n, own_d, own_s, fb, tail, tail_dw); rc = r2; }
                 }
                 fg_submit_leave();
+                if (second_flip) g_pair_t = sceKernelGetProcessTime();
                 if (fr >= 0 && cv_built) free60_pace(fifo_wait_us);
                 else if (!pace_pre) {
                     if (sp_on) slotplan_pace();
@@ -14797,6 +14805,7 @@ int32_t sceVideoOutSubmitFlip_hook(int32_t handle, int32_t index, uint32_t mode,
                     vr1 = vr2;   // the game asked for this flip, not for the generated one
                 }
                 fg_submit_leave();
+                if (second_flip) g_pair_t = sceKernelGetProcessTime();
                 gv_frame_end();
                 if (fr >= 0 && cv_built) free60_pace(fifo_wait_us);
                 else if (!pace_pre) {
