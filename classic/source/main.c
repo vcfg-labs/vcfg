@@ -2346,6 +2346,14 @@ static void menu_rest(void)
     __atomic_store_n(&g_vov_state, 0, __ATOMIC_RELEASE);
     lg("overlay: not shown for 5 s, its bitmaps are the game's again\n");
 }
+// The part of a range the game releases that lies in front of the bitmaps, when they are DirectMemory (menu_memory): the rest is not
+// the game's (mids_live.h ml_not_ours).
+static size_t menu_not_ours(long start, size_t len)
+{
+    const long at = g_menu_va ? g_menu_phys : -1L;
+    if (at <= 0 || start >= at + (long)g_menu_sz || start + (long)len <= at) return len;
+    return at > start ? (size_t)(at - start) : 0u;
+}
 
 static int cv_menu_can_open(int *waiting_out)
 {
@@ -8382,12 +8390,6 @@ static void lock_even(void)
 static int shp_give_back(long s, long e, size_t len);   // upscale.h: 8 MB of ours that a refused request of the game gets first
 #define SHP_GIVE_BACK shp_give_back
 static size_t ups_not_ours(long start, size_t len);   // upscale.h: its DirectMemory is not the game's to release
-static size_t menu_not_ours(long start, size_t len)   // MENU: nor are the bitmaps, when they are DirectMemory (menu_memory)
-{
-    const long at = g_menu_va ? g_menu_phys : -1L;
-    if (at <= 0 || start >= at + (long)g_menu_sz || start + (long)len <= at) return len;
-    return at > start ? (size_t)(at - start) : 0u;
-}
 #define UPS_NOT_OURS(start, len) menu_not_ours(start, ups_not_ours(start, len))
 #include "mids_live.h"   // MIDS LIVE: the buffers x3 / x4 need, taken while the game runs
 
