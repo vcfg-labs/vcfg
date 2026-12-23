@@ -96,7 +96,7 @@ class MainCallSites(unittest.TestCase):
         # 11: the definition, the vblank re-flip, the pass-through, two hibernation-style early returns (the gate, and
         # beta21 #38: fg_submit_try_enter refused while the valve owns g_work), a missed upscale, the injected real / mid2 / mid3 / shown
         # flips and the plain flip
-        self.assertEqual(len(re.findall(r"vo_submit_flip_raw\(", self.src)), 11)
+        self.assertEqual(len(re.findall(r"vo_submit_flip_raw\(", self.src)), 12)   # 12: the game's own flip repeated (flip_place)
 
     def test_nested_pass_through_not_double_counted(self):
         # Inside a gnm hook the raw time is already counted there: the nested VideoOut flip must not go

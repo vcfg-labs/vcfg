@@ -86,7 +86,7 @@ static Flip q[QMAX];
 static int qn, qpeak;
 static int on_screen = -1;
 static int64_t last_flip_vb = -100, flip_count, flip_time;
-static int64_t still_t0 = -1, still_t1;      /* the display stands still from .. to: nothing leaves the queue */
+static int64_t still_t0 = -1, still_t1, still_gap;      /* the display stands still from .. to: nothing leaves the queue */
 static int64_t hz2_t = -1;                   /* 120 -> 60 Hz from here on; the plugin notes it 300 ms later */
 static volatile int g_fg_submitting, g_mem_hibernating;
 static int64_t sect, sect_max;               /* the longest stay in the submit section: the memory valve gives up after 80 ms */
@@ -251,7 +251,9 @@ static void advance_to(int64_t t)
         if (T >= v) {
             vb_n++;
             if (hz2_t >= 0 && T >= hz2_t && vb_ns_num < 12000000000ll) { vb_ns_num = 16683333333ll; vb_phase = T - vb_n * vb_ns_num / 1000; }
-            if (qn && q[0].ready && !(T >= still_t0 && T < still_t1) && vb_n - last_flip_vb >= (rate_works ? hw_rate : 0) + 1) {
+            int still = T >= still_t0 && T < still_t1;
+            if (still && still_gap && T >= still_t0 + still_gap) { still = 0; still_gap = 0; }      /* one flip gets through */
+            if (qn && q[0].ready && !still && vb_n - last_flip_vb >= (rate_works ? hw_rate : 0) + 1) {
                 int again = nshown && on_screen == q[0].buf && shown[nshown - 1].frame == q[0].frame;   /* the same picture: it stays */
                 on_screen = q[0].buf; last_flip_vb = vb_n; flip_count++; flip_time = T;
                 if (!again && nshown < (1 << 17)) { shown[nshown].frame = q[0].frame; shown[nshown].kind = q[0].kind;
@@ -300,7 +302,8 @@ static void fg_submit_leave(void) { g_fg_submitting--; }
 static void pyr_cache_invalidate(void) {}
 static void lat_fifo_push(uint32_t b, int64_t a, uint64_t t, uint64_t s, uint64_t p) { (void)b; (void)a; (void)t; (void)s; (void)p; }
 static void rec_shift_note_event(const char *w) { (void)w; }
-static void canvas_submit_error(int32_t rc) { (void)rc; }
+static uint32_t fault_n;                     /* errors the canvas was told of: FG off for the session in the end */
+static void canvas_submit_error(int32_t rc) { fault_n += rc != 0; }
 static void late60_note_good_fg_frame(void) {}
 static void camvec_note_good_fg_frame(void) {}
 static void pro_cv_note_good_fg_frame(void) {}
@@ -344,7 +347,8 @@ static uint8_t *cv_ctl = cv_ctl_mem;
 static int g_cv_720;
 static uint64_t bound[4][CV_SLOT_BYTES / 4];   /* the address a T# of the slot's table points at */
 static uint32_t slot_nm[4];
-static int last_canvas = -1, cur_cold;
+static int last_canvas = -1, cur_cold, mid_f = -1;
+static uint32_t again_n;                     /* a pair made for a frame whose generated frame is out already */
 static uint32_t busy_skips, copies_n;
 static int64_t copy_ns;                      /* > 0: the canvas time of a hitch or cold pair (copies of the real frame); 0: hitches are not looked at */
 static uint32_t cv_last_dt, cv_dt_seen[2];
@@ -397,6 +401,7 @@ static uint32_t canvas_build_multi(uint32_t **out, uint64_t B, const uint64_t *m
        generated frames are copies of the new real one) */
     if (last_canvas >= 0 && gpu_done_frame < last_canvas) { busy_skips++; return 0u; }
     cur_cold = last_canvas != cur_frame - 1;
+    again_n += mid_f == cur_frame;
     if (copy_ns) {
         @HITCH@
         cv_last_dt = dt_us;
@@ -452,7 +457,7 @@ static int push_flip(int buf, int ready)     /* a full queue refuses it */
 {
     if (qn >= @FIFO@) { over_n++; return -1; }
     orphan_n += refused_f == cur_frame;
-    if (!is_mid(buf)) real_f = cur_frame;
+    if (!is_mid(buf)) real_f = cur_frame; else mid_f = cur_frame;
     Flip f; f.buf = buf; f.frame = cur_frame; f.ready = ready;
     f.kind = is_mid(buf) ? ++cur_kind : 0;
     f.t_q16 = is_mid(buf) && !cur_cold ? mid_phase(cur_slot, buf) : 65536u;
@@ -589,6 +594,7 @@ int main(int argc, char **argv)
     g_nmid = (int)A("nmid", 1); g_canvas_mode = (int)A("canvas", 1);
     g_game_flip_rate = (int)A("game_rate", 0); pace_timer_cfg = (int)A("timer", 0); g_cfg.pace_order = (int)A("pace_order", 0);
     nbuf_game = g_ngame = (int)A("nbuf", 3);
+    if (nbuf_game > g_mbase) g_mbase = nbuf_game;   /* ours lie behind the game's */
     int inflight = (int)A("inflight", 2);
     int64_t lim = (int64_t)(A("limit_us", 0) * 1000);
     cost_ns[1] = (int64_t)(A("c1", 5200) * 1000); cost_ns[2] = (int64_t)(A("c2", 4000) * 1000); cost_ns[3] = (int64_t)(A("c3", 8300) * 1000);
@@ -635,7 +641,7 @@ int main(int argc, char **argv)
             g_cpu_ema_us = g_cpu_ema_us ? (g_cpu_ema_us * 7u + (uint32_t)us) / 8u : (uint32_t)us;
         }
         handed[k] = T;
-        if (k == still_at) { still_t0 = T + (int64_t)(A("still_off", 0) * 1000); still_t1 = still_t0 + (int64_t)(A("still_us", 0) * 1000); }
+        if (k == still_at) { still_t0 = T + (int64_t)(A("still_off", 0) * 1000); still_t1 = still_t0 + (int64_t)(A("still_us", 0) * 1000); still_gap = (int64_t)(A("still_gap", 0) * 1000); }
         if (k == hz2_at) hz2_t = T;
         if (k == fg_until) fg_on = 0;            /* generation goes off, the output and the lock stay */
         cur_frame = k; cur_game_ns = (int64_t)(gpu_us[k] * 1000);
@@ -670,8 +676,8 @@ int main(int argc, char **argv)
     for (int k = 0; k < frames; k++)
         printf("G %d %lld %lld %lld %u %u %u %llu\n", k, (long long)content[k], (long long)handed[k], (long long)done_t[k],
                plan_log[k][0], plan_log[k][1], plan_log[k][2], (unsigned long long)due_log[k]);
-    printf("E stall_us %llu qpeak %d over %u regime %d busy %u c236 %u c236_in %u gov %u reg_changes %u sub %u tight %u lost %u miss %u section_us %u copies %u twice %u orphan %u\n", (unsigned long long)(stall_ns / 1000), qpeak,
-           over_n, g_hfr_60_regime, busy_skips, c236_n, c236_in, gov_changes, reg_changes, g_last_sub_mult, @TIGHT@, lost_n, miss_n, (uint32_t)(sect_max / 1000), copies_n, twice_n, orphan_n);
+    printf("E stall_us %llu qpeak %d over %u regime %d busy %u c236 %u c236_in %u gov %u reg_changes %u sub %u tight %u lost %u miss %u section_us %u copies %u twice %u orphan %u fault %u again %u\n", (unsigned long long)(stall_ns / 1000), qpeak,
+           over_n, g_hfr_60_regime, busy_skips, c236_n, c236_in, gov_changes, reg_changes, g_last_sub_mult, @TIGHT@, lost_n, miss_n, (uint32_t)(sect_max / 1000), copies_n, twice_n, orphan_n, fault_n, again_n);
     return 0;
 }
 """

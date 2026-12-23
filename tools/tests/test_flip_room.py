@@ -111,9 +111,21 @@ class TestFlipRoom(unittest.TestCase):
                                 inflight=max(ahead, 1 + vout), nbuf=4 if ahead > 2 else 3, **kw)
                     e = r.end
                     self.assertEqual((e["lost"], e["twice"], e["orphan"]), (0, 0, 0), f"x{mult}, vout {vout}, {kw}: {e}")
+                    self.assertEqual(e["fault"], 0, f"the canvas is told of an error of its own, x{mult}, vout {vout}, {kw}: {e}")
                     self.assertEqual(len({f for f, kind, _, _ in r.shown if kind == 0 and f < 390}), 390, f"x{mult}, vout {vout}, {kw}")
                     refused += e["over"]
         self.assertGreater(refused, 6)      # the cases are what they say
+        # VideoOut's own flips, 5 and 6 buffers of the game: one flip gets through, so the pair is sent and its second flip refused. An error would have
+        # the game flip again, and the pair made a second time
+        refused = 0
+        for mult, nmid, nbuf in ((2, 4, 5), (2, 4, 6), (3, 4, 5)):
+            tr = [(1e3 * max(.1, rnd.gauss(.5, .1)), 1e3 * rnd.gauss(8.0, .3)) for _ in range(400)]
+            for off, gap in ((1000, 60000), (5000, 150000), (9000, 400000)):
+                kw = dict(mult=mult, nmid=nmid, nbuf=nbuf, still_at=300, still_us=8000000, still_off=off, still_gap=gap)
+                e = rig.run(exe, 120, tr, c1=4000, c2=5000, c3=9000, w1=900, w2=2000, w3=4500, vout=1, early=1, inflight=4, **kw).end
+                self.assertEqual((e["lost"], e["again"]), (0, 0), f"{kw}: {e}")
+                refused += e["over"]
+        self.assertGreater(refused, 4)
 
     def test_x4_on_videoouts_own_flips(self) -> None:
         exe = rig.build()
@@ -148,6 +160,9 @@ class TestFlipRoom(unittest.TestCase):
             self.assertLess(hook.index("flip_room("), hook.index("if (!fg_submit_try_enter(can_fg8, hib_skip))"))   # outside the section
             self.assertEqual(len(re.findall(r"flip_place\((?:\(int32_t\))?handle, 1\)", hook)), 2)
             self.assertIn("if (%s != 0) %sthird_flip = fourth_flip = mid_again = 0;" % (("rc", "second_flip = ") if hook is gnm else ("vr1", "")), hook)
+            if hook is gnm:                      # the repeat keeps what late_tail put in front of the flip packet
+                self.assertIn("{ show_idx = index; d3[0] = fb; s3[0] = tail_dw * 4u; }\n", hook)
+                self.assertIn("uint32_t *fp = (uint32_t *)d3[0] + s3[0] / 4u - tail_dw;", hook)
             self.assertEqual("vr1 = vr2;" in hook, hook is vo)      # on VideoOut's own flips the result is that of the game's flip
             self.assertIn(own, hook[hook.index("flip_place(", hook.index("if (fourth_flip && flip_place(") + 40):][:200])
 

@@ -13584,7 +13584,7 @@ static int32_t flip_inner_ex(int has_wl, uint32_t workload, uint32_t count, void
                     }
                     t_p1 = sceKernelGetProcessTime();
                 }
-                flip_room((int32_t)handle, 0);   // hfr_fifo_wait gives up on a display that stands still; the first flip carries the game's work
+                int room = flip_room((int32_t)handle, 0);   // hfr_fifo_wait gives up on a display that stands still; the first flip carries the game's work
                 if (!fg_submit_try_enter(can_fg8, hib_skip)) {
                     if (fss >= 0) __atomic_store_n(&s_flip_scr[fss].busy, 0, __ATOMIC_RELEASE);
                     if (cv_built) canvas_submit_error(0);   // never sent
@@ -13636,7 +13636,7 @@ static int32_t flip_inner_ex(int has_wl, uint32_t workload, uint32_t count, void
                     pll_canvas_pair((int32_t)handle, sceKernelGetProcessTime(), dt_enter_us, slot, g_flips, fourth_flip ? 3u : (third_flip ? 2u : 1u));
                 int32_t rc = gnm_submit_and_flip_raw(has_wl, workload, ncount, d2, s2, ccb ? c2 : ccb, ccbSz ? cs2 : ccbSz, handle, flip_idx, flipMode, flipArg);
                 if (fss >= 0) __atomic_store_n(&s_flip_scr[fss].busy, 0, __ATOMIC_RELEASE);
-                if (cv_built && rc != 0) canvas_submit_error(rc);
+                if (cv_built && rc != 0) canvas_submit_error(room ? rc : 0);   // a full queue: the pair was never sent, no fault of the canvas
                 if (rc != 0) second_flip = third_flip = fourth_flip = mid_again = 0;   // the game's work was not taken: nothing to show, the game gets the error
                 uint64_t t_s1e = sceKernelGetProcessTime(), t_hold = t_s1e, t_s2e = t_s1e;
                 if ((third_flip || mid_again) && flip_place((int32_t)handle, 1)) {
@@ -13679,9 +13679,9 @@ static int32_t flip_inner_ex(int has_wl, uint32_t workload, uint32_t count, void
                     lat_fifo_push(show_idx, real_arg, t_hook_in, t_hold, pace_sleep_us);
                     int32_t r2 = gnm_submit_and_flip_raw(has_wl, workload, 1, d3, s3, NULL, NULL, handle, show_idx, flipMode, real_arg);
                     if (r2 != 0) {   // the game's work is with the GPU: an error would have the game send it again. Only this flip is repeated, once
-                        if (!flip_place((int32_t)handle, 0)) show_idx = index;
-                        d3[0] = fb; s3[0] = tail_dw * 4u;
-                        for (uint32_t i = 0; i < tail_dw; i++) fb[i] = tail[i];
+                        if (!flip_place((int32_t)handle, 0)) { show_idx = index; d3[0] = fb; s3[0] = tail_dw * 4u; }
+                        uint32_t *fp = (uint32_t *)d3[0] + s3[0] / 4u - tail_dw;   // the flip packet, behind late_tail's DCB2 if there is one
+                        for (uint32_t i = 0; i < tail_dw; i++) fp[i] = tail[i];
                         int32_t r1 = r2; static int said;
                         r2 = gnm_submit_and_flip_raw(has_wl, workload, 1, d3, s3, NULL, NULL, handle, show_idx, flipMode, real_arg);
                         if (said < 8 && ++said) lg("PACE: the flip of the game's frame was refused 0x%08x, repeated: 0x%08x%s\n", (unsigned)r1, (unsigned)r2, r2 ? ", the frame is not shown" : "");
@@ -14422,6 +14422,10 @@ int32_t sceVideoOutSubmitFlip_hook(int32_t handle, int32_t index, uint32_t mode,
                     }
                     if (vr2 != 0)
                         vr2 = vo_submit_flip_raw(handle, (int32_t)show_idx, mode, arg);
+                    if (vr2 != 0) {   // as the gnm path: an error would have the game flip again and us make the pair again
+                        if (!flip_place(handle, 0)) show_idx = u_idx;
+                        vr2 = vo_submit_flip_raw(handle, (int32_t)show_idx, mode, arg);
+                    }
                     if (s_rc == 0 && vr1 == 0 && vr2 == 0) late60_note_good_fg_frame();
                     if (s_rc == 0 && vr1 == 0 && vr2 == 0) camvec_note_good_fg_frame();
                     if (g_is_neo > 0 && s_rc == 0 && vr1 == 0 && vr2 == 0) pro_cv_note_good_fg_frame();
