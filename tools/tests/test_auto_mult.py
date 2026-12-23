@@ -37,6 +37,8 @@ static void lg(const char *f, ...) { (void)f; }
 static struct { int fg_mult, render_mode, fps_lock; } g_cfg = { 4, 0, 60 };
 static int g_out_hz = 120, plan, g_nmid = 3, g_hfr_60_regime, cv_need_cold, resets; static uint64_t now = 5000000;
 static uint32_t cv_gov_meas_backoff, c236; static uint32_t cv_gov_c236_route(void) { return c236; }
+static int net; static int cv_gov_net_lost(void) { return net; }
+static uint32_t g_flips, g_vo_submit_flips;
 static uint32_t cv_gov_tier, cv_gov_nm_cap, cv_gov_more, g_cv_ready_us[4], cv_lp_fence_us, cv_lp_frame_us = 9000, g_cpu_ema_us = 9000, g_am_most = 2;
 static AutoMult g_am;
 static int slotplan_on(void) { return plan; }
@@ -51,14 +53,20 @@ static uint32_t fg_eff_mult_now(void)
 }
 @FN@
 #define CHECK(c) do { if (!(c)) { printf("line %d: %s (x%u)\n", __LINE__, #c, g_am.mult); return 1; } } while (0)
-static void run(int n, uint32_t dt) { while (n--) { now += dt; auto_mult_frame(dt); } }
+static void run(int n, uint32_t dt) { while (n--) { now += dt; g_flips++; auto_mult_frame(dt); } }
 int main(void)
 {
     run(50, 33400); cv_gov_tier = 3; run(50, 33400); CHECK(!resets && cv_gov_tier == 3);       /* a verdict stands while nothing changes */
     now += 3000000; run(1, 33400); CHECK(resets == 1 && cv_gov_tier == 0 && cv_need_cold);     /* FG off and on */
     cv_gov_tier = 3; run(5, 33400); g_cfg.render_mode = 3; run(1, 33400); CHECK(resets == 2);  /* another render size */
     cv_gov_nm_cap = 1; run(5, 33400); g_cfg.fg_mult = 3; run(1, 33400); CHECK(resets == 3 && !cv_gov_nm_cap);   /* another multiplier */
-    now += 3000000; run(5, 33400); CHECK(resets == 3);                                         /* nothing to forget */
+    /* on the full tier too, since 23.12: its pause and what it has found are about the picture before. No copy frame for it */
+    cv_need_cold = 0; now += 3000000; run(5, 33400); CHECK(resets == 4 && !cv_need_cold);
+    g_flips += 20; run(5, 33400); CHECK(resets == 5);                                          /* FG off for less than two seconds */
+    cv_gov_tier = 1; g_cfg.fps_lock = 40; run(1, 33400); CHECK(resets == 6 && cv_gov_tier == 0 && cv_need_cold); g_cfg.fps_lock = 60; run(1, 33400);
+    cv_gov_tier = 1; g_nmid = 2; run(1, 33400); CHECK(resets == 7 && cv_gov_tier == 1);        /* x3 picked and running: nothing has changed */
+    g_nmid = 1; run(1, 33400); CHECK(resets == 8 && cv_gov_tier == 0); g_nmid = 3; run(1, 33400);   /* fewer buffers: another multiplier runs */
+    g_am = (AutoMult){ 0 };
     CHECK(!cv_gov_more && g_am_most == 2);
     g_cfg.fg_mult = FG_MULT_AUTO; g_am.mult = 0; run(80, 22000); CHECK(g_am.mult == 3 && g_am_most == 3 && cv_gov_more);
     g_nmid = 2; run(1, 25000); CHECK(!cv_gov_more);                                            /* no buffer for more: the governor's turn */
@@ -79,8 +87,9 @@ int main(void)
     X2(); run(400, 18200); CHECK(g_am.mult == 3 && cv_gov_more == 1);
     X2(); cv_gov_meas_backoff = 1; run(90, 18200); CHECK(g_am.mult == 3);                      /* the governor waits after a try: x3 at once */
     X2(); c236 = 1; run(90, 18200); CHECK(g_am.mult == 3); c236 = 0;
+    X2(); net = 1; run(90, 18200); CHECK(g_am.mult == 3); net = 0;                             /* the cheaper tier has no net, x3 has */
     X2(); g_cv_ready_us[1] = 22000; run(70, 22000); CHECK(g_am.mult == 3);
-    X2(); int r0 = resets; cv_gov_tier = 1; run(90, 18200); CHECK(g_am.mult == 3 && resets == r0 + 1 && cv_gov_tier == 0);   /* x3 is judged from the top */
+    X2(); run(1, 16700); int r0 = resets; cv_gov_tier = 1; run(90, 18200); CHECK(g_am.mult == 3 && resets > r0 && cv_gov_tier == 0);   /* x3 is judged from the top */
     /* a lock under the 60 fps class: x4 from the first frame, and the 60 -> 120 state is left alone */
     X2(); g_hfr_60_regime = 0; g_cfg.fps_lock = 30; run(1, 16700); CHECK(g_am.mult == 4 && !g_hfr_60_regime); g_cfg.fps_lock = 60;
     g_am.mult = 2; g_hfr_60_regime = 0; run(1, 16700); CHECK(g_hfr_60_regime == 1);   /* Auto's x2 are pairs of two refreshes */
@@ -158,6 +167,10 @@ class TestAutoMult(unittest.TestCase):
                 self.assertEqual(p.mult[-1], want, f"{gpu} ms, vout {vout}: {p.text}")
                 self.assertGreater(p.pics, 117.0, f"{gpu} ms, vout {vout}: {p.text}")
                 self.assertAlmostEqual(p.fps, 119.88 / want, delta=1.7, msg=f"{gpu} ms, vout {vout}: {p.text}")   # the probes of tier 0
+
+        # with the game's vectors only the full tier has the net: x3 with it comes before x2 without
+        p = Play(self.exe, lambda t: 10.5, 30, lite=0.5, net=1)
+        self.assertEqual((p.mult[-1], len(p.steps)), (3, 1), p.text)
 
     def test_no_pacer_in_front_of_the_submit(self) -> None:
         """pace_order 2, copies for 2-buffer games: the flip queue holds the game and no pacer notes when it was let go. The game's own time stood

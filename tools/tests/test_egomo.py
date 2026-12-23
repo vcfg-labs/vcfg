@@ -1834,10 +1834,13 @@ int main(void)
     log_clear();
     sim_dt_us = 35100u; sim_ego_ticks = 55000u;
     { int k = 0; while (cv_gov_trial) { ASSERT(++k <= 96); frame(1, 0.f, "gov_trial_cheap"); } }
-    ASSERT(cv_gov_tier == CV_GOV_CHEAP && cv_gov_bound == 2u && !cv_gov_meas && seen("staying on the cheapest tier"));
+    /* 23.12, the owner's order: these vectors have the net on FULL, so faster is not enough for a tier without it, the pairs have to be on
+       time (test_gov_picture.py). Until then CHEAP stayed here, at 35.1 ms against 33.3 */
+    ASSERT(cv_gov_tier == CV_GOV_FULL && cv_gov_bound == 1u && !cv_gov_meas && seen("the net is a better picture than tier 2"));
     log_clear();
     frames(48, 1, "gov_ours_quiet");
-    ASSERT(cv_gov_tier == CV_GOV_CHEAP && cv_gov_bound == 2u && !seen("one window without FG"));
+    ASSERT(cv_gov_tier == CV_GOV_FULL && cv_gov_bound == 1u && !seen("one window without FG"));
+    (void)cv_gov_down(CV_GOV_CHEAP, sim_now); cv_gov_bound = 0u;   /* a scene where CHEAP was on time */
 
     /* Recovery to 30 fps: on time for 15 s (a long window first) -> probe 2 -> 1; the probe 36.8 ms against 33.3 on
        CHEAP is our cost at its first block -> back, the pause doubles to 30 s; then 1 and 0 smoothly */

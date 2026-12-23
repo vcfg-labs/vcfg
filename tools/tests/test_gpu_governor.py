@@ -464,6 +464,7 @@ int main(int argc, char **argv)
     canvas_forget_pool();
     arm_std_mv();
     (void)cv_gov_down(CV_GOV_CHEAP, sim_now);
+    cv_gov_busy_t = sim_now;   /* gpu_busy, as said above: for a minute. Any other tier without the net goes back to FULL when it is late (test_gov_picture.py) */
     log_clear();
     gov_cost(42000u, 42000u, 42000u, 41800u);
     gs_clear();
@@ -524,6 +525,8 @@ int main(int argc, char **argv)
            LITE, still 3 ms over OFF -> stays on tier 2 ("staying on the cheapest tier"). */
     {
         int gt_ok = 1;
+        uint32_t gt_flags = cv_gmv_flags;
+        cv_gmv_flags &= ~16u; cv_gov_net = 0u;   /* a vector title without the net. With it a tier below FULL has to be on time, faster is not enough (test_gov_picture.py) */
         /* (a) 00207b L1391..1878 replay on 1-step-to-CHEAP ladder (1 -> 2) */
         canvas_forget_pool();
         arm_std_mv();   /* the vector route: after NOCHEAP only it has the 1 -> 2 step */
@@ -614,6 +617,7 @@ int main(int argc, char **argv)
             gt_ok = 0;
 
         ASSERT(gt_ok);
+        cv_gmv_flags = gt_flags;
     }
 
     /* 10. review 4: the game late on its own (36 ms) and generation adds 9 ms (45 ms) on every tier: our cost by the
@@ -870,9 +874,11 @@ int main(int argc, char **argv)
     /* 15b. review 5 / RR S2 (restored with the new rule's numbers): our cost moved FULL -> CHEAP (42 ms on FULL, 40 on
        LITE, on time on CHEAP and without FG); then the game is late on its own for 10 minutes (42 ms on every tier,
        41.8 without FG). CHEAP must not stay: the "game's own load" verdict probes the tiers above, they cost the player
-       nothing more, back on FULL within the first two minutes; windows without FG stay rare */
+       nothing more, back on FULL within the first two minutes; windows without FG stay rare. A vector title without the net:
+       with it FULL comes back at once (test_gov_picture.py) */
     canvas_forget_pool();
     arm_std_mv();
+    uint32_t flags15 = cv_gmv_flags; cv_gmv_flags &= ~16u; cv_gov_net = 0u;
     gov_cost(42000u, 40000u, 33367u, 33367u);
     gs_clear();
     { int k = 0; while (cv_gov_tier != CV_GOV_CHEAP) { ASSERT(++k <= 2000); run_cost(); } }
@@ -889,6 +895,7 @@ int main(int argc, char **argv)
         ASSERT(full_at && full_at <= 120000000ull && cv_gov_tier == CV_GOV_FULL && gs_meas <= 6u);
         ASSERT(seen("the game's own load (probe one tier up after the pause)") && seen("probe tier 1 -> 0"));
     }
+    cv_gmv_flags = flags15;
     /* 15c. RR2: the block counter must not freeze the long window in a long session (it saturated at 0xffff, ~14.5 h
        at 30 fps, and the ring then kept 3 stale blocks): 35.5 ms frames (2.1 ms over, felt only with all 4 blocks) are
        measured after the counter went past 0xffff */

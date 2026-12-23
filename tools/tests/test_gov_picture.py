@@ -1,0 +1,107 @@
+#!/usr/bin/env python3
+"""NETPICTURE (classic/source/canvas_live.h): the net's picture goes before two frames per second.
+
+On the game's vectors only tier FULL has the net. Console 2026-12-23, 1080p, 120 Hz x4: 26.4 fps on FULL, 28.1 on tier 1, 29.9 asked for. Tier 1
+was "measurably faster" and stayed for 37 s, with doubles in every turn. The real cv_gov_sample runs closed loop with frame times per tier.
+ - a tier without the net stays only when the pairs are on time with it
+ - no new try before the scene is lighter than where such a tier was late as well
+ - on time without the net, then late: the net comes back at once, not after a probe
+ - without the net, or on the own flow, as before: faster is kept
+"""
+import os
+import pathlib
+import subprocess
+import sys
+
+HERE = pathlib.Path(__file__).resolve().parent
+os.environ.setdefault("VCFG_TEST_OUT", str(HERE.parents[1] / "build" / "tests" / "gov_picture"))
+sys.path.insert(0, str(HERE))
+import test_gpu_governor as T  # noqa: E402
+
+HELP = r"""
+static uint32_t ft[4]; static uint64_t at[4]; static uint32_t rnd = 1u;
+static void scene(uint32_t f, uint32_t l, uint32_t c, uint32_t o) { ft[0] = f; ft[1] = l; ft[2] = c; ft[3] = o; }
+static void play(uint32_t s)                 /* s seconds; at[]: the time on each tier */
+{
+    uint64_t end = sim_now + s * 1000000ull;
+    memset(at, 0, sizeof(at));
+    while (sim_now < end) {
+        uint32_t t = cv_gov_tier, d = ft[t] + ((rnd = rnd * 1103515245u + 12345u) >> 16 & 0x7fffu) % 3000u - 1500u;
+        sim_now += d; at[t] += d;
+        cv_gov_sample(sim_now, d, 9400u, 10u);
+    }
+}
+static void fresh(uint32_t nm, uint32_t route, uint32_t net)
+{
+    canvas_forget_pool(); arm_ownflow(); cv_gov_reset(); cv_gov_route_id = route; cv_gov_net = net; cv_gov_vb_us = 8342u;
+    cv_gov_n_mids = nm; cv_gov_pair_slots = nm + 1u; cv_gov_lock_fps = 0u; cv_gov_hold_now = 0u; log_clear();
+}
+"""
+MAIN = r"""
+    #define OFF_NET() (at[1] + at[2])
+    /* the owner's scene: 5 s of trials, then the net for good */
+    fresh(3u, 1u, 90u);
+    scene(37900u, 35600u, 35500u, 33367u); play(20);
+    printf("26.4 / 28.1 / 28.2 fps: tier %u, %.1f s without the net\n%s", cv_gov_tier, OFF_NET() / 1e6, logbuf);
+    ASSERT(cv_gov_tier == CV_GOV_FULL && OFF_NET() > 0 && OFF_NET() < 7000000ull && at[3] == 0 && seen("the net is a better picture"));
+    play(900); ASSERT(OFF_NET() == 0);                              /* as heavy as it was: not tried again */
+    /* the scene gets lighter: tried again, LITE is on time and stays, the probe finds FULL still too dear */
+    scene(35600u, 33367u, 33367u, 33367u); play(300);
+    printf("28.1 fps, on time on LITE: tier %u\n", cv_gov_tier);
+    ASSERT(at[1] > 100000000ull && at[3] == 0);
+    /* heavier again, late on LITE as well: the net is back within a long window, and stays */
+    while (cv_gov_tier != CV_GOV_LITE || cv_gov_probing || cv_gov_trial) play(1);
+    log_clear(); scene(39000u, 36800u, 36700u, 33367u); play(5);
+    ASSERT(cv_gov_tier == CV_GOV_FULL && seen("late, and without the net"));
+    play(600); ASSERT(OFF_NET() == 0);
+    /* each tier is faster than the one before, none is on time: the net */
+    fresh(3u, 1u, 90u);
+    scene(37900u, 35900u, 34950u, 33367u); play(12); ASSERT(cv_gov_tier == CV_GOV_FULL && at[2] > 0);
+    /* only CHEAP is on time: kept */
+    fresh(3u, 1u, 90u);
+    scene(37900u, 35600u, 33367u, 33367u); play(12); ASSERT(cv_gov_tier == CV_GOV_CHEAP);
+    /* x2 picked by hand, 60 fps without FG: the same rule in the way over a window without FG */
+    fresh(1u, 1u, 90u);
+    scene(16700u, 16700u, 16700u, 16683u); play(10);
+    scene(20500u, 18900u, 16700u, 16683u); play(15); ASSERT(cv_gov_tier == CV_GOV_CHEAP);
+    /* a title without the net, and the own flow: faster is kept, as before */
+    for (uint32_t route = 0u; route < 2u; route++) {
+        fresh(3u, route, route ? 0u : 90u);
+        scene(37900u, 35600u, 35500u, 33367u); play(10); ASSERT(cv_gov_tier == CV_GOV_LITE);
+    }
+    /* a setting has changed (main.c auto_mult_frame): judged anew, tried anew */
+    fresh(3u, 1u, 90u);
+    scene(37900u, 35600u, 35500u, 33367u); play(20); ASSERT(cv_gov_net_late > 0);
+    cv_gov_reset(); ASSERT(cv_gov_tier == CV_GOV_FULL && !cv_gov_net_late && !cv_gov_meas_backoff);
+    /* the full tier could not even finish before the game's next flip: the usual pause for a probe, not back at once */
+    canvas_forget_pool(); arm_std_mv(); log_clear();
+    for (int i = 0; i < 6 && cv_gov_tier == CV_GOV_FULL; i++) gb_frame(1, 33367u);
+    ASSERT(cv_gov_tier == CV_GOV_LITE && seen("4 gpu_busy_skips") && cv_gov_net_lost());
+    gb_done(); scene(37900u, 36800u, 36700u, 36600u); play(12); ASSERT(at[0] == 0);
+    play(60); ASSERT(cv_gov_tier == CV_GOV_FULL);
+    /* the build says which titles have the net, on every tier */
+    canvas_forget_pool(); arm_std_mv(); ASSERT(cv_gov_net == 90u && cv_gov_net_lost());
+    (void)cv_gov_down(CV_GOV_LITE, sim_now); cv_gov_net = 0u; for (int i = 0; i < 4; i++) run_one(33367u, 5300u, 8000u, 0.f);
+    ASSERT(cv_gov_tier == CV_GOV_LITE && cv_gov_net == 90u);
+    V.ok = 0; for (int i = 0; i < 4; i++) run_one(33367u, 5300u, 8000u, 0.f); ASSERT(!cv_gov_net_lost());
+    printf("test_gov_picture: PASS\n");
+    return 0;
+}
+"""
+
+
+def main() -> None:
+    a = T.C_BODY.index("int main(int argc, char **argv)")
+    b = T.C_BODY.index("    /* Optional CLI replay mode")
+    assert a < b
+    T.C_BODY = T.C_BODY[:a] + HELP + T.C_BODY[a:b] + MAIN
+    bc = T.build_bin()
+    r = subprocess.run([str(T.LLVM / "lli.exe"), "--dlopen=msvcrt.dll", str(bc)], capture_output=True, text=True, timeout=300)
+    print(r.stdout[-6000:])
+    if r.returncode:
+        print(r.stderr[-1500:])
+        raise SystemExit(1)
+
+
+if __name__ == "__main__":
+    main()

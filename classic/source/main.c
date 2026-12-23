@@ -10854,16 +10854,22 @@ static uint32_t pll_adaptive_hold_us(int32_t handle, uint64_t now_us, uint64_t d
 static void auto_mult_frame(uint32_t dt_us)
 {
     static int set_was;
+    static uint32_t run_was, flip_was;
     static uint64_t last;
     int ohz = __atomic_load_n(&g_out_hz, __ATOMIC_RELAXED), on = g_cfg.fg_mult == FG_MULT_AUTO;
     int set = g_cfg.render_mode + 8 * g_cfg.fps_lock + 1024 * g_cfg.fg_mult + 8192 * ohz;
     AutoIn in;
     in.now_us = sceKernelGetProcessTime();
-    if (set != set_was || in.now_us - last > 2000000ull) {   // a setting that counts here, or FG was off: what was learnt is about another picture
-        g_am.fails = 0u; g_am.t = g_am.up_t = 0ull;
-        if (last && (cv_gov_tier > CV_GOV_CHEAP || cv_gov_nm_cap)) { cv_gov_reset(); __atomic_store_n(&cv_need_cold, 1, __ATOMIC_RELEASE); }
-        set_was = set;
+    // A setting that counts here, or FG was off: what was learnt is about another picture. The governor starts again on its full tier, also when the
+    // memory for more generated frames has come
+    uint32_t flips = g_flips + g_vo_submit_flips, run = slotplan_on() ? 0u : fg_eff_mult_now();
+    int anew = set != set_was || in.now_us - last > 2000000ull || flips - flip_was > 8u;
+    if (anew) { g_am.fails = 0u; g_am.t = g_am.up_t = 0ull; }
+    if (last && (anew || (run != run_was && !cv_gov_nm_cap))) {
+        if (cv_gov_tier != CV_GOV_FULL || cv_gov_nm_cap) __atomic_store_n(&cv_need_cold, 1, __ATOMIC_RELEASE);
+        cv_gov_reset();
     }
+    set_was = set; run_was = run; flip_was = flips;
     last = in.now_us;
     if (ohz < 100 || slotplan_on() || cv_gov_tier > CV_GOV_CHEAP) { cv_gov_more = 0u; return; }   // tier OFF: these frames have no pairs
     in.run = fg_eff_mult_now(); in.max = ohz >= 120 ? 4u : 3u;
@@ -10872,8 +10878,9 @@ static void auto_mult_frame(uint32_t dt_us)
     in.own_us = g_cpu_ema_us;
     in.canvas_us = __atomic_load_n(&cv_lp_frame_us, __ATOMIC_RELAXED);
     // x2: the measured passes of LITE take half of those of FULL (3.5 against 6.9 ms); at x3 / x4 most of the time is the same passes per frame.
-    // The 2.36 tier is as cheap as LITE. backoff: it was tried, or the game is late by itself, and the governor waits
-    in.tier_us = in.run == 2u && cv_gov_tier == CV_GOV_FULL && !cv_gov_meas_backoff && !cv_gov_c236_route() ? in.canvas_us / 2u : 0u;
+    // The 2.36 tier is as cheap as LITE, and with the game's vectors LITE has no net: more generated frames keep it. backoff: it was tried, or
+    // the game is late by itself, and the governor waits
+    in.tier_us = in.run == 2u && cv_gov_tier == CV_GOV_FULL && !cv_gov_meas_backoff && !cv_gov_c236_route() && !cv_gov_net_lost() ? in.canvas_us / 2u : 0u;
     in.least = ((uint32_t)ohz + (uint32_t)player_lock() - 1u) / (uint32_t)player_lock();
     uint32_t was = g_am.mult;
     if (auto_mult_step(&g_am, &in, !on) && on) {
