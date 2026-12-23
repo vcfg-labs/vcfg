@@ -36,12 +36,13 @@ static int mr_first_program(void)
 }
 static int mr_row_waits(void)   // the selected row wants a new start
 {
-    int vis[OPT_ROW_N + 2];
+    int vis[OPT_ROW_N + 3];
     OptState s;
     fg_config_t c = g_menu_edit;
     opt_state_now(&c, &s);
     int n = opt_menu_rows_cv(c.framegen, c.preset, c.fps_lock, g_canvas_mode, vis), sel = g_menu_sel;
     n = opt_menu_add_uncap(vis, opt_menu_add_render(vis, n, s.rm), s.uc);
+    n = opt_menu_add_upscaler(vis, n, s.us);
     return sel >= 0 && sel < n && opt_wants_restart(opt_row_stat(&s, vis[sel]));
 }
 static void mr_say(const char *t)

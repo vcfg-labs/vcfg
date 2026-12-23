@@ -21,7 +21,8 @@
 //
 // UNSCALE: a game that puts out 1920x1080 but draws its scene at 1280x720 and enlarges it itself, with a bilinear scaler. Our
 // buffers take the place of the game's here as well, and the pass undoes that scaler and enlarges better (ups4.ll, fourth path);
-// what does not come from the scaler (HUD, menus) stays as it is, pixel by pixel. Switch: LOG_DIR/unscale. No file when the game
+// what does not come from the scaler (HUD, menus) stays as it is, pixel by pixel. On when the menu's render mode makes this start
+// draw at 1280x720 (g_uns_auto, render_mode.h). LOG_DIR/unscale wins over that and over the row "Upscaler"; neither when the game
 // registers its buffers = nothing. "0" = our buffers get the game's frame as it is, so it can be switched on in play. Another
 // number 71 .. 97 = the softness undone, as above, else 89. Only while the scan says the scene is 1280x720 (scene.h), and it
 // rests 10 s when most pixels with an edge are not the scaler's. Needs the DirectMemory; not on a Pro.
@@ -64,6 +65,12 @@ _Static_assert(UPS_SLOTS_OFF + UPS_SLOTS * UPS_SLOT_BYTES <= UPS_CTL_BYTES, "the
 _Static_assert(UPS_HEAD_DW + 128u <= UPS_DCB_DW, "our pass + the longest flip tail fit a slot");
 
 static uint32_t ups_buf_bytes(void) { return g_is_neo > 0 ? UPS_BUF_NEO : UPS_BUF_BYTES; }
+
+// The menu row "Upscaler" (config key upscaler, 1 = Sharp): the third path of ups4.ll or the first, UNSCALE or the frame as it is. It
+// acts at once. The flag files win over it. In SHARED it does nothing until the console has shown that "pre" works: then this is 1.
+#define UPS_PRE_ROW 0
+static int g_uns_auto;               // render_mode.h: this start draws a scene of 1280x720 and the scan-out may stay 1920x1080
+static volatile int g_uns_verdict;   // for its record: 1 = the game enlarges it in the known way, 2 = in another one
 
 typedef struct { int on; uint32_t c100; } UpsCfg;
 
@@ -233,11 +240,13 @@ static uint32_t ups_build(uint32_t *p0, uint64_t ctl, uint32_t slot, uint32_t se
 
 static struct {
     volatile uint32_t c100;
+    volatile int file;                 // LOG_DIR/upscale is there: it decides, not the menu row
     volatile int pre;                  // the word "pre": SHARED, the game's own picture is sharpened before the display takes it
     int late;                          // this pass goes out behind the flip: the game's buffer is on the screen
     volatile int old;                  // the word "old" in the flag file: the first path of ups4.ll everywhere, to compare
     int undo;                          // UNSCALE: the game's buffers are 1920x1080 themselves, this memory is for that
-    volatile int undo_soft;            // its flag: 0 = the frame as it is, else the softness
+    volatile int undo_soft;            // its flag file: -1 = none, 0 = the frame as it is, else the softness
+    volatile int undo_said;            // the last look at the counters: 0 none yet, 1 at work, 2 not the scaler's picture
     volatile int undo_rest;            // looks of the io thread it still rests, most of the picture is not the scaler's
     volatile uint32_t undo_edges, undo_left;   // pixels counted by the shader, all passes (they wrap)
     int state;                         // 0 not set up, 1 ready, -1 refused for the session
@@ -343,12 +352,16 @@ static int ups_as_vout(void) { return g_ups.shared && !g_ups.small && g_ups.c100
 // times slower); not when the title reads an older picture out of these buffers: it would be sharpened again and again.
 static int ups_pre_now(void)
 {
-    return g_ups.pre && ups_as_vout() && g_ups.pooled && !g_ups.late && g_ups.fgame.width == 1280u && g_ups.fgame.height == 720u && !gv_own_read();
+    return (g_ups.file ? g_ups.pre : UPS_PRE_ROW && g_cfg.upscaler) && ups_as_vout() && g_ups.pooled && !g_ups.late && g_ups.fgame.width == 1280u && g_ups.fgame.height == 720u && !gv_own_read();
 }
 // Buffers of ours on the screen: real and generated frames both come from this pass, so it can be a better one (third path).
-static int ups_own(void) { return !g_ups.shared && !g_ups.old && !g_ups.undo; }
+static int ups_own(void) { return !g_ups.shared && !g_ups.undo && (g_ups.file ? !g_ups.old : g_cfg.upscaler != 0); }
 // UNSCALE: this frame's scene is 1280x720, enlarged by the game.
-static int uns_now(void) { return g_ups.undo_soft && !g_ups.undo_rest && gv_scene_wh() == (1280u << 16 | 720u); }
+static int uns_soft(void) { return g_ups.undo_soft >= 0 ? g_ups.undo_soft : g_uns_auto && g_cfg.upscaler ? 89 : 0; }
+static int uns_now(void)
+{
+    return uns_soft() && !g_ups.undo_rest && gv_scene_wh() == (1280u << 16 | 720u) && (g_uns_verdict != 2 || g_ups.undo_soft > 0);
+}
 // The pass of the game's buffer idx into ours, written into the slot. `wait` = 7 dwords before the dispatch. Returns dwords.
 static uint32_t ups_pass(uint32_t **q, uint32_t slot, uint32_t seq, uint32_t idx, const uint32_t wait[7])
 {
@@ -361,7 +374,7 @@ static uint32_t ups_pass(uint32_t **q, uint32_t slot, uint32_t seq, uint32_t idx
     if (g_ups.undo) {
         int on = uns_now();
         ((uint32_t *)(void *)sb)[28] = on ? 2u : 4u;
-        if (on) uns_numbers((float *)(void *)(sb + UPS_SLOT_KERNEL), (uint32_t)g_ups.undo_soft);
+        if (on) uns_numbers((float *)(void *)(sb + UPS_SLOT_KERNEL), (uint32_t)uns_soft());
         ((volatile uint64_t *)(void *)(sb + UPS_SLOT_COUNT))[0] = 0;
     }
     if (ups_own()) { ((uint32_t *)(void *)sb)[28] = 1u; ups_kernel((float *)(void *)(sb + UPS_SLOT_KERNEL), g_ups.c100); }
@@ -576,7 +589,7 @@ static void ups_front_register(int32_t handle, int32_t start, void *const **addr
     if (g_ups.state == 1 && undo != g_ups.undo) return;
     if (undo && g_ups.state == 0) {
         const int soft = uns_flag();
-        if (soft < 0) return;
+        if (soft < 0 && !g_uns_auto) return;
         (void)tile_idx_now();
         size_t need = (size_t)num * ups_buf_bytes(), av = dm_avail(0x200000u);
         long phys = 0;
@@ -613,7 +626,7 @@ static void ups_front_register(int32_t handle, int32_t start, void *const **addr
             return;
         }
         g_ups.half = !g_ups.shared || av >= (size_t)num * UPS_SMALL_BYTES + UPS_KEEP_SMALL;
-        g_ups.mem = (uint8_t *)m; g_ups.phys = phys; g_ups.ctl = ctl; g_ups.fmax = (uint32_t)num; g_ups.c100 = c.c100; g_ups.old = ups_word(s, "old"); g_ups.pre = ups_word(s, "pre");
+        g_ups.mem = (uint8_t *)m; g_ups.phys = phys; g_ups.ctl = ctl; g_ups.fmax = (uint32_t)num; g_ups.c100 = c.c100; g_ups.old = ups_word(s, "old"); g_ups.pre = ups_word(s, "pre"); g_ups.file = s == t;
         __atomic_store_n(&g_ups.state, 1, __ATOMIC_RELEASE);
     }
     if ((uint32_t)num > g_ups.fmax) return;
@@ -634,26 +647,43 @@ static void ups_front_register(int32_t handle, int32_t start, void *const **addr
     *addresses = g_ups.fdst;
     *attr = &at;
 }
+#ifdef OPT_ROW_UPSCALER   // a host harness without opt_status.h has no menu
+// The state of the menu row "Upscaler".
+static int ups_row(void)
+{
+    if (!g_ups.fn) return OPT_US_HIDDEN;
+    if (g_ups.undo)
+        return g_ups.undo_soft >= 0 ? OPT_US_FILE : g_uns_verdict == 2 ? OPT_US_NONE : g_ups.undo_said == 2 ? OPT_US_REST : g_ups.undo_said ? OPT_US_ON : OPT_US_CHECK;
+    if (g_ups.file) return OPT_US_FILE;
+    if (!g_ups.shared) return OPT_US_ON;
+    return !UPS_PRE_ROW ? OPT_US_LATER : gv_own_read() || g_ups.small || g_ups.fgame.width != 1280u ? OPT_US_NONE : g_ups.pooled ? OPT_US_ON : OPT_US_REST;
+}
+#endif
 // io thread, every 2 s: the switch of UNSCALE, and whether most of what it sees comes from the game's scaler at all.
 static void uns_io(void)
 {
-    static uint32_t edges, left;
-    static int said;
+    static uint32_t edges, left, other, foreign;
+    static int was = -1;
     if (!g_ups.undo) return;
-    int soft = uns_flag();
-    if (soft < 0) soft = 0;
-    if (soft != g_ups.undo_soft) {
-        g_ups.undo_soft = soft; g_ups.undo_rest = 0; said = 0;
-        lg("UNSCALE: %s, softness %d/100\n", soft ? "on" : "off", soft);
+    g_ups.undo_soft = uns_flag();
+    const int soft = uns_soft();
+    if (soft != was) {
+        was = soft; g_ups.undo_rest = 0; g_ups.undo_said = 0;
+        lg("UNSCALE: %s, softness %d/100 (%s)\n", soft ? "on" : "off", soft, g_ups.undo_soft >= 0 ? "flag file" : "menu row");
     }
+    // for the record of the render mode: two minutes of a scene, but none of 1280x720 or never the known scaler
+    const uint32_t wh = gv_scene_wh();
+    if (!g_uns_verdict && wh && wh != (1280u << 16 | 720u) && ++other >= 60u) g_uns_verdict = 2;
     uint32_t e = g_ups.undo_edges, l = g_ups.undo_left, de = e - edges, dl = l - left;
     edges = e; left = l;
     if (g_ups.undo_rest) { g_ups.undo_rest--; return; }
     int r = uns_foreign(de, dl);
     if (r > 0) g_ups.undo_rest = 5;
-    if (r >= 0 && said != r + 1)
+    if (!r) g_uns_verdict = 1;
+    if (r > 0 && !g_uns_verdict && ++foreign >= 10u) g_uns_verdict = 2;
+    if (r >= 0 && g_ups.undo_said != r + 1)
         lg("UNSCALE: %u%% of the pixels with an edge are left as the game made them: %s\n", dl / (de / 100u), r ? "resting, a new look every 12 s" : "at work");
-    if (r >= 0) said = r + 1;
+    if (r >= 0) g_ups.undo_said = r + 1;
 }
 // io thread, every 2 s: the switch; and the line with the GPU time of the last 240 passes
 static void ups_io(uint64_t now)
@@ -674,6 +704,7 @@ static void ups_io(uint64_t now)
     UpsCfg c = ups_parse(s);
     int old = c.on && ups_word(s, "old"), pre = c.on && ups_word(s, "pre");
     static int said;
+    g_ups.file = s == t;
     if (pre && g_ups.shared && gv_own_read() && !said) {
         said = 1;
         lg("UPSCALE: the title reads its last picture again: it is not sharpened first (pre)\n");

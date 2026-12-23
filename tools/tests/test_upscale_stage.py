@@ -44,6 +44,8 @@ PRE = r"""
 #include <stdlib.h>
 #include <string.h>
 #include "shaders.h"
+#include "opt_status.h"
+static struct { int upscaler; } g_cfg = { 1 };
 #define PKT3(op, nbody, st) (0xC0000000u | (((uint32_t)(nbody) - 1u) << 16) | ((uint32_t)(op) << 8) | ((uint32_t)(st) << 1))
 #define LOG_DIR "/x"
 #define GV_MAXE 24
@@ -365,6 +367,38 @@ int main(int argc, char **argv)
         START(q900, 1); io(1, "80 pre"); vo_register_raw(7, 0, ad, 2, at); g_ups_pool_va = (uintptr_t)pool; ck(TAKEU(0) == 1 && g_ups.pooled && ONE(g), "a game of 1600x900: not sharpened, the weights are for 1280x720");
         f_nown = 0; START(p720, 0); io(1, "80 pre"); ck(!g_ups.shared && !f_nown && TAKEU(0) == 1 && RUNS(g) == 1 && K20(0) == 1, "buffers of our own on the screen: the word changes nothing");
         return bad; }
+    if (mode == 10) {   /* L: the menu row "Upscaler" */
+        static uint8_t gb[2][64]; void *const gad[2] = { gb[0], gb[1] }; void *const *ad; const VoAttr *at; UpsList L; uint32_t n; float k[6];
+        VoAttr full = SZ(1920, 1080, 1920), p720 = SZ(1280, 720, 1280);
+#define ROWS(us_, st_, w_) ({ OptState o_; memset(&o_, 0, sizeof(o_)); o_.upscaler = g_cfg.upscaler; o_.us = ups_row(); OptStat t_ = opt_row_stat(&o_, OPT_ROW_UPSCALER); o_.us == (us_) && t_.st == (st_) && !strcmp(t_.why, (w_)); })
+#define WORKS "it works: more detail in the picture"
+#define LOOK(e_, l_) do { for (int i_ = 0; i_ < 16; i_++) { TAKEU(i_ & 1); COUNTED(700, (l_)); } for (int i_ = 0; i_ < 16; i_++) TAKEU(i_ & 1); io(0, ""); } while (0)
+        f_uns = NULL; f_file = 0; g_is_neo = 0; f_rule = NULL; g_safe = 1; f_free = 0x40000000u; f_flex = 0x10000000u;
+        for (int s = 0; s <= OPT_US_FILE; s++) for (int u = 0; u < 2; u++) { OptState o; memset(&o, 0, sizeof(o)); o.us = s; o.upscaler = u; char d[80]; OptStat t = opt_row_stat(&o, OPT_ROW_UPSCALER); int shown = opt_row_detail(d, sizeof(d), OPT_ROW_UPSCALER, t), v[OPT_ROW_N] = { 1, 2 };
+            if ((shown && strlen(d) > 38) || opt_wants_restart(t) || (u && s && !shown) || opt_menu_add_upscaler(v, 2, s) != (s ? 3 : 2) || (s && (v[1] != OPT_ROW_UPSCALER || v[2] != 2))) bad++; }
+        ck(!bad, "its words fit the line and ask for no new start; it stands in front of the last row");
+        ck(ROWS(OPT_US_HIDDEN, OPT_OFF, ""), "nothing is enlarged: no row");
+        ck(REGU(full) && !f_alloc, "a game of 1080p with the render mode off: untouched");
+        g_uns_auto = 1; ck(!REGU(full) && f_alloc == 1 && g_ups.undo && ROWS(OPT_US_CHECK, OPT_READY, "checking the picture of the game"), "the render mode makes the scene smaller: our buffers, no flag file needed");
+        g_buf[0] = (uintptr_t)ad[0]; g_buf[1] = (uintptr_t)ad[1]; f_scene = 1280u << 16 | 720u; uns_numbers(k, 89);
+        ck(TAKEU(0) == 1 && PATH() == 2 && !memcmp(TAB(0xA0), k, sizeof(k)), "Sharp: the scaler undone");
+        g_cfg.upscaler = 0; ck(TAKEU(1) == 1 && PATH() == 4 && ROWS(OPT_US_CHECK, OPT_OFF, ""), "Soft: the frame as it is, from the next frame on"); g_cfg.upscaler = 1; ck(TAKEU(1) == 1 && PATH() == 2, "Sharp again");
+        io(0, ""); LOOK(700, 20); ck(g_uns_verdict == 1 && ROWS(OPT_US_ON, OPT_ACTIVE, WORKS), "the picture is the scaler's: it works");
+        LOOK(700, 650); ck(TAKEU(0) == 1 && PATH() == 4 && g_uns_verdict == 1 && ROWS(OPT_US_REST, OPT_READY, "nothing to do for this picture"), "a menu: at rest, and no verdict against the game");
+        f_uns = "0"; io(0, ""); ck(TAKEU(0) == 1 && PATH() == 4 && ROWS(OPT_US_FILE, OPT_INERT, "set by a test file, not by this row"), "the flag file wins over Sharp"); f_uns = "80"; g_cfg.upscaler = 0; io(0, ""); ck(TAKEU(0) == 1 && PATH() == 2, "and over Soft");
+        f_uns = NULL; g_cfg.upscaler = 1; io(0, ""); ck(TAKEU(0) == 1 && PATH() == 2, "without it the row again");
+        g_uns_verdict = 0; int looks = 0; while (!g_uns_verdict && looks < 40) { LOOK(700, 650); while (g_ups.undo_rest) io(0, ""); looks++; }
+        ck(looks == 10 && g_uns_verdict == 2 && TAKEU(0) == 1 && PATH() == 4 && ROWS(OPT_US_NONE, OPT_INERT, "not possible in this game"), "never the known scaler in ten looks: not possible, for the record of the render mode");
+        g_uns_verdict = 0; f_scene = 1600u << 16 | 900u; int i = 0; for (; !g_uns_verdict && i < 200; i++) io(0, ""); ck(i == 60 && g_uns_verdict == 2, "two minutes of a scene of another size: the same");
+        g_uns_auto = 0; g_uns_verdict = 0; f_rule = none;
+        START(p720, 0); g_ups_auto = 1; io(0, "");
+        ck(TAKEU(0) == 1 && K20(0) == 1 && ROWS(OPT_US_ON, OPT_ACTIVE, WORKS), "buffers of our own, Sharp: 20 texels");
+        g_cfg.upscaler = 0; ck(TAKEU(1) == 1 && !K20(0) && CUT(0) == 0.f && ((const float *)TAB(0))[22] == 0.8f && ROWS(OPT_US_ON, OPT_OFF, ""), "Soft: the filter before, from the next frame on");
+        io(1, "80"); ck(TAKEU(0) == 1 && K20(0) == 1 && ROWS(OPT_US_FILE, OPT_INERT, "set by a test file, not by this row"), "the flag file wins"); g_cfg.upscaler = 1; io(1, "80 old"); ck(TAKEU(0) == 1 && !K20(0), "both ways");
+        f_file = 0; START(p720, 1); f_file = 0; io(0, ""); g_ups_pool_va = (uintptr_t)gb; g_canvas_mode = 1; g_cv_np = NP_ALL; f_rule = NULL; vo_register_raw(7, 0, ad, 2, at);
+        uint32_t g[4][3]; int same = 1; for (int u = 1; u >= 0; u--) { g_cfg.upscaler = u; same &= TAKEU(u) == 1 && ONE(g); }
+        g_cfg.upscaler = 1; ck(same && ROWS(OPT_US_LATER, OPT_INERT, "does nothing in this game yet"), "shared: as the display controller either way, and the row says so"); g_ups_auto = 0;
+        return bad; }
     if (mode == 7) {   /* I: the probe */
         static uint8_t gb[3][64]; void *const gad[3] = { gb[0], gb[1], gb[2] }; VoAttr full1080 = { 0x80000000u, 0, 0, 1920, 1080, 1920, 0, 0, 0 }, small720 = { 0x80000000u, 0, 0, 1280, 720, 1280, 0, 0, 0 };
         static VopSize l[VOP_MAX]; int nl = vop_list(l), dup = 0, has = 0; static const uint16_t must[8][2] = { { 1344, 756 }, { 1408, 792 }, { 1440, 810 }, { 1472, 828 }, { 1536, 864 }, { 1600, 900 }, { 1664, 936 }, { 1792, 1008 } };
@@ -449,7 +483,7 @@ def main():
     if r.returncode:
         sys.exit("compile failed\n" + r.stderr[-4000:])
     fails = 0
-    for mode in "012456789":
+    for mode in ("0", "1", "2", "4", "5", "6", "7", "8", "9", "10"):
         r = subprocess.run([str(LLVM / "lli.exe"), "--dlopen=msvcrt.dll", str(OUT / "t.bc"), mode], capture_output=True, text=True)
         print(r.stdout, end="")
         if r.returncode:
