@@ -505,7 +505,17 @@ def hud236(k, s, x, y, d, mov):
     cd2 = k.op('add', k.op('mul', cdx, cdx), k.op('mul', cdy, cdy))
     cin = k.compare('ule', cd2, k.op('mul', hx1, hx1))
     inside = k.v(f'select i1 {k.compare("eq", hy1, 0)},i1 {cin},i1 {inr}')
-    rect = [k.sel(inside, q, m) for q, m in zip(sc, out)]
+    if s.get('_hudsoft') is not None:
+        # gather_t: the still picture is the nearer real frame, and it fades out over the last px inside the shape. The shape is
+        # a little larger than the overlay, and a hard edge between the still and the moved picture was a second rim
+        near_a, fade = s['_hudsoft']
+        ex, ey = k.cf(k.op('sub', x, hx0)), k.cf(k.op('sub', y, hy0))
+        dc = k.fs(k.cf(hx1), k.fn('sqrt', k.fa(k.fm(ex, ex), k.fm(ey, ey))))
+        dr = _min(k, _min(k, ex, k.cf(k.op('sub', hx1, x))), _min(k, ey, k.cf(k.op('sub', hy1, y))))
+        w = _sat(k, k.fm(k.sel(k.compare('eq', hy1, 0), dc, dr), f(1 / fade)))
+        rect = [k.lerp(m, k.sel(near_a, p, q), w) for p, q, m in zip(sp, sc, out)]
+    else:
+        rect = [k.sel(inside, q, m) for q, m in zip(sc, out)]
     k.e('  br label %hud_rect_done')
     k.e('hud_rect_done:')
     return [k.v(f'phi float [{m},%hud236_done],[{r},%hud_rect]') for m, r in zip(out, rect)]
