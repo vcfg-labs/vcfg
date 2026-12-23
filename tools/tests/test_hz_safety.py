@@ -498,8 +498,21 @@ static int case_core(void) {
         ASSERT(strstr(hbuf, "cafebabe:120") != NULL);
         ASSERT(fopen(LOG_DIR "/hz_confirmed.ini.tmp", "rb") == NULL);
     }
-    /* 12b. When EDID crc is 0, target_hz must still clamp to 60 */
-    g_edid_crc = 0u; g_hz_confirm_save_req = 0; g_cfg.target_hz = 120;
+    /* 12b. EDID crc 0: a rate the display does not run is not saved. Until review 4 (12 b) one that it runs and the player has
+       just kept was clamped as well, and the reload of the file took 120 Hz away again right after "120 HZ CONFIRMED". It is
+       safe to save: with crc 0 hz_is_confirmed says no at the next start, so that one asks again and falls back after 15 s */
+    g_edid_crc = 0u; g_hz_confirm_save_req = 0; g_cfg.target_hz = 120; g_out_hz = 120;
+    cfg_save_game_ini();
+    {
+        FILE *cf = fopen(LOG_DIR "/config-CUSA00001.ini", "rb");
+        ASSERT(cf != NULL);
+        char ibuf[2048];
+        size_t got = fread(ibuf, 1, sizeof(ibuf) - 1, cf);
+        fclose(cf);
+        ibuf[got] = 0;
+        ASSERT(strstr(ibuf, "target_hz = 120") != NULL && !hz_is_confirmed(0u, 120));
+    }
+    g_out_hz = 60;
     cfg_save_game_ini();
     {
         FILE *cf = fopen(LOG_DIR "/config-CUSA00001.ini", "rb");
@@ -511,7 +524,7 @@ static int case_core(void) {
         ASSERT(strstr(ibuf, "target_hz = 60") != NULL);
     }
     /* 12c. When confirmation timer is still active, target_hz must still clamp to 60 */
-    g_edid_crc = 0xCAFEBABEu; g_hz_confirm_until = 9999999ull; g_cfg.target_hz = 120;
+    g_edid_crc = 0xCAFEBABEu; g_hz_confirm_until = 9999999ull; g_cfg.target_hz = 120; g_out_hz = 120;
     cfg_save_game_ini();
     {
         FILE *cf = fopen(LOG_DIR "/config-CUSA00001.ini", "rb");

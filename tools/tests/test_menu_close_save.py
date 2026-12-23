@@ -61,7 +61,7 @@ static uint32_t g_pad_prev_nav, g_pad_last_raw, g_flips = 1000, g_vo_submit_flip
 static int g_combo_fired, g_handle = 1, g_is_game_proc = 1, g_bench_enabled, g_safe, g_safe_done, g_hz_vo_mod;
 static volatile int g_cfg_save_req, g_slotplan, g_hz_priv_broken, g_hz_confirm_sec_shown, g_hz_mon_pend, g_hz_mon_cnt;
 static volatile uint32_t g_pad_calls[4];
-static int g_overlay_ok = 1, g_refuse, g_modes, g_reverts;   /* the display refuses 100 / 120 Hz; mode switches */
+static int g_overlay_ok = 1, g_refuse, g_modes, g_reverts, g_no_edid;   /* the display refuses 100 / 120 Hz; mode switches; it does not tell what it is */
 static uint64_t sceKernelGetProcessTime(void) { return g_now; }
 static void menu_combo_name(uint32_t c, char *o, size_t n) { (void)c; snprintf(o, n, "L3+R3"); }
 static void tile_hotkey(int d) { (void)d; }
@@ -90,14 +90,14 @@ static long sceKernelWrite(int fd, const void *b, size_t n) { return (long)_writ
 static void hz_live_marker_clear(void) {}
 static int hz_vo_mod_only(void) { return 0; }
 static int hz_query_active(int v) { (void)v; return g_out_hz; }
-static void hz_init_edid(void) { g_edid_crc = 0xCAFEBABEu; }
+static void hz_init_edid(void) { g_edid_crc = g_no_edid ? 0u : 0xCAFEBABEu; }
 static void hz_revert(void) { g_out_hz = 60; g_reverts++; }
 static void hz_sync_fg_ver(void) {}
 static void hz_sync_flip_rate_hw(void) {}
 static void hz_monitor_step(int hz) { (void)hz; }
 static int hz_apply_mode(unsigned code, int ask)
 {
-    g_modes++;
+    g_modes++; g_hz_last_err = 0;
     if (code != 3u && g_refuse) { g_hz_last_err = 1; snprintf(g_osd_toast, sizeof(g_osd_toast), "ERR: REFUSED"); return -1; }
     g_out_hz = code == 13u ? 120 : code == 12u ? 100 : 60;
     if (ask) g_hz_confirm_until = g_now + 15000000ull;
@@ -281,6 +281,23 @@ static int part_d(void)
     start(PROFILE); g_refuse = 1;
     open_menu(); go(OPT_ROW_HZ); press(PAD_LEFT); go(OPT_ROW_RENDER); press(PAD_RIGHT); press(PAD_CIRCLE); io(9000);
     CHECK(g_modes == 1 && key("target_hz") == 60 && key("render_mode") == 1 && g_saves == 1 && !strcmp(g_osd_toast, "ERR: REFUSED"));
+    /* refused, and then other rows are changed: the display is left alone. X on the rate asks it once more */
+    start(PROFILE); g_refuse = 1; g_canvas_mode = 1;
+    open_menu(); go(OPT_ROW_HZ); press(PAD_LEFT); press(PAD_CROSS); CHECK(g_modes == 1 && g_hz_last_err && g_out_hz == 60);
+    go(OPT_ROW_MULT); press(PAD_RIGHT); go(OPT_ROW_FG); press(PAD_RIGHT); press(PAD_RIGHT); CHECK(g_modes == 1 && g_hz_last_err);
+    go(OPT_ROW_HZ); press(PAD_CROSS); CHECK(g_modes == 2 && g_hz_last_err); g_refuse = 0; press(PAD_CROSS); CHECK(g_modes == 3 && g_out_hz == 120 && !g_hz_last_err);
+    press(PAD_CIRCLE); press(PAD_CIRCLE);
+    /* a display that does not tell what it is: kept with X it stays and is saved; the next start asks again, and nobody answers */
+    for (int how = 0; how < 3; how++) {
+        put_file("hz_confirmed.ini", 0); g_no_edid = 1; start(PROFILE);
+        open_menu(); go(OPT_ROW_HZ); press(PAD_LEFT); if (how == 1) press(PAD_CROSS); if (how == 2) press(PAD_TRIANGLE); if (how < 2) press(PAD_OPTIONS);
+        CHECK(g_out_hz == 120 && g_hz_confirm_until && key("target_hz") == 60);
+        press(PAD_CROSS); io(20000); CHECK(g_out_hz == 120 && !g_hz_confirm_until && key("target_hz") == 120 && g_cfg.target_hz == 120 && g_modes == 1);
+        if (!g_menu_open) open_menu(); go(OPT_ROW_COUNTER); press(PAD_RIGHT); press(PAD_CIRCLE); io(9000); CHECK(key("overlay") == 3 && key("target_hz") == 120 && g_out_hz == 120 && g_modes == 1);
+        g_out_hz = 60; g_edid_crc = 0; g_last_disk_hash = 0; cfg_reload_from_disk(1); io(1000);          /* the next start */
+        CHECK(g_out_hz == 120 && g_hz_confirm_until); io(20000); CHECK(g_out_hz == 60 && key("target_hz") == 60);
+        g_no_edid = 0;
+    }
     return 0;
 }
 static int part_e(void)
@@ -412,6 +429,8 @@ M = [
     ("does not wait for the answer", "    if (__atomic_load_n(&g_hz_confirm_until, __ATOMIC_ACQUIRE)) return 1;\n    fg_config_t e", "    fg_config_t e"),
     ("the picked rate is dropped", "if (pick != g_cfg.target_hz) {", "if (0) {"),
     ("a refused rate counts", "hz > 60 && hz != __atomic_load_n(&g_out_hz, __ATOMIC_ACQUIRE) ? was.target_hz : hz;", "hz;"),
+    ("asked for with every row", "((req & 2) || !__atomic_load_n(&g_hz_last_err, __ATOMIC_ACQUIRE))", "1"),
+    ("an unknown display loses the rate", "(save_hz != __atomic_load_n(&g_out_hz, __ATOMIC_ACQUIRE) &&", "(1 &&"),
     ("a failed write is taken for done", "owed = !g_last_disk_hash;", "owed = 0;"),
     ("a failed write is forgotten", "        if (!owed) was = g_cfg; ", "        was = g_cfg; "),
     ("tries on and on", "(!owed && now - t_last", "(now - t_last"),

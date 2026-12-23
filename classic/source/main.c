@@ -3804,7 +3804,7 @@ static void cfg_apply_live(const fg_config_t *c_in, const char *reason)
     }
     // Deferred HDMI mode switch: apply only on explicit reason (init, hot-reload, menu-apply/defaults/save), never on Left/Right preview.
     if (reason != NULL || prev_mult != g_cfg.fg_mult || prev_fg_off != g_fg_off) {
-        if (reason != NULL || prev_hz == g_cfg.target_hz) __atomic_store_n(&g_hz_apply_req, 1, __ATOMIC_RELEASE);
+        if (reason != NULL || prev_hz == g_cfg.target_hz) __atomic_fetch_or(&g_hz_apply_req, reason != NULL ? 2 : 1, __ATOMIC_ACQ_REL);   // 2: the rate itself was asked for
     }
     g_opt_fast = (c->preset == 1) ? 1 : 0;
     if (c->preset == 1) { g_opt_nostr = 0; g_opt_sharp = 0; }      // Fast 60 Hz pulldown keeps straddle guard active
@@ -8961,16 +8961,18 @@ static void hz_io_tick(uint64_t now)
     }
     hz_flush_confirm_save_io();
 
-    if (__atomic_exchange_n(&g_hz_apply_req, 0, __ATOMIC_ACQ_REL)) {
+    const int req = __atomic_exchange_n(&g_hz_apply_req, 0, __ATOMIC_ACQ_REL);
+    if (req) {
         int thz = (g_cfg.target_hz == 100 || g_cfg.target_hz == 120) ? g_cfg.target_hz : 60;
         int ohz = __atomic_load_n(&g_out_hz, __ATOMIC_ACQUIRE);
-        if (thz != ohz) {
+        // a rate the display has just refused is not tried again (seconds without a picture) because another row was changed
+        if (thz != ohz && ((req & 2) || !__atomic_load_n(&g_hz_last_err, __ATOMIC_ACQUIRE))) {
             if (thz > 60) hz_init_edid();
             int conf = (thz <= 60) || hz_is_confirmed(__atomic_load_n(&g_edid_crc, __ATOMIC_ACQUIRE), thz);
             unsigned code = (thz == 120) ? 13u : (thz == 100) ? 12u : 3u;
             (void)hz_apply_mode(code, !conf);
         } else {
-            __atomic_store_n(&g_hz_last_err, 0, __ATOMIC_RELEASE);
+            if (thz == ohz) __atomic_store_n(&g_hz_last_err, 0, __ATOMIC_RELEASE);
             hz_sync_fg_ver();
             hz_sync_flip_rate_hw();
         }
@@ -9095,7 +9097,7 @@ static void opt_state_now(const fg_config_t *c, OptState *s)
     s->c236_st = __atomic_load_n(&g_cv_c236, __ATOMIC_ACQUIRE);
     s->gov_tier = g_canvas_mode ? (int)cv_gov_tier : 0;
     s->neo = g_is_neo > 0;
-    s->hz_pending = __atomic_load_n(&g_hz_apply_req, __ATOMIC_ACQUIRE) || (g_menu_open && s->target_hz != ((g_cfg.target_hz == 100 || g_cfg.target_hz == 120) ? g_cfg.target_hz : 60));
+    s->hz_pending = (__atomic_load_n(&g_hz_apply_req, __ATOMIC_ACQUIRE) && s->target_hz != s->out_hz) || (g_menu_open && s->target_hz != ((g_cfg.target_hz == 100 || g_cfg.target_hz == 120) ? g_cfg.target_hz : 60));
     s->hz_err = __atomic_load_n(&g_hz_last_err, __ATOMIC_ACQUIRE);
     {
         uint64_t now_u = sceKernelGetProcessTime(), cu = __atomic_load_n(&g_hz_confirm_until, __ATOMIC_ACQUIRE);
@@ -9257,9 +9259,12 @@ static void cfg_save_game_ini(void)
     if (c.pro_try) fprintf(f, "pro_try = 1\n");                      // launcher 06 BETA keys: kept by a menu save
     if (c.fg_path) fprintf(f, "fg_path = %d\n", c.fg_path);
     fprintf(f, "fg_ver = %d\n", c.fg_ver);
+    // 100 / 120 Hz only when it is known to work: the display runs it and no question is open (it was kept with X, or needed none),
+    // or it was kept on this display before. Where the display does not tell what it is (EDID crc 0) every start asks again.
     int save_hz = (c.target_hz == 100 || c.target_hz == 120) ? c.target_hz : 60;
     if (save_hz > 60 && (__atomic_load_n(&g_hz_confirm_until, __ATOMIC_ACQUIRE) != 0ull ||
-                         !hz_is_confirmed(__atomic_load_n(&g_edid_crc, __ATOMIC_ACQUIRE), save_hz)))
+                         (save_hz != __atomic_load_n(&g_out_hz, __ATOMIC_ACQUIRE) &&
+                          !hz_is_confirmed(__atomic_load_n(&g_edid_crc, __ATOMIC_ACQUIRE), save_hz))))
         save_hz = 60;
     fprintf(f, "target_hz = %d\n", save_hz);
     fprintf(f, "fg_mult = %d\n", (c.fg_mult >= 3 && c.fg_mult <= 5) ? c.fg_mult : 2);

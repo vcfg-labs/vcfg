@@ -3,6 +3,7 @@
 something else. Every case is a state as main.c opt_state_now fills it, the row, and the state and words it has to show.
 The same cases against broken copies of the header have to fail."""
 import pathlib
+import re
 import shutil
 import subprocess
 import sys
@@ -11,6 +12,7 @@ import tempfile
 ROOT = pathlib.Path(__file__).resolve().parents[2]
 SRC = ROOT / "classic" / "source"
 OPT = (SRC / "opt_status.h").read_text(encoding="utf-8")
+MAIN = (SRC / "main.c").read_text(encoding="utf-8").replace("\r\n", "\n")
 CLANG = shutil.which("clang-22") or shutil.which("clang")
 
 # frame generation runs in the canvas on its own flow, everything else at its default
@@ -46,7 +48,14 @@ CASES = [
     ("s.render_mode = 3; s.rm_boot = 3; s.rm = OPT_RM_NONE;", "RENDER", "INERT", "does not work in this game, set Off"),
     ("s.render_mode = 2; s.rm_boot = 3; s.rm = OPT_RM_UNSEEN;", "RENDER", "READY", "restart the game to use it"),   # not live there
     ("s.render_mode = 0; s.rm_boot = 0; s.rm = OPT_RM_BACK;", "RENDER", "OFF", ""),
+    # Output: "press x" only while the display runs another rate (the line of main.c)
+    ("s.target_hz = 120; s.out_hz = 120; g_hz_apply_req = 1; PENDING", "HZ", "ACTIVE", "120 hz rgb 24b"),
+    ("s.target_hz = 120; s.out_hz = 60; g_hz_apply_req = 1; PENDING", "HZ", "READY", "press x to switch"),
+    ("s.target_hz = 120; s.out_hz = 120; g_menu_open = 1; g_cfg.target_hz = 60; PENDING", "HZ", "READY", "press x to switch"),
+    ("s.target_hz = 60; s.out_hz = 60; g_hz_apply_req = 1; PENDING", "HZ", "OFF", ""),
+    ("s.target_hz = 120; s.out_hz = 60; s.hz_err = 1; PENDING", "HZ", "INERT", "display unsupported"),
 ]
+PENDING = re.search(r"    (s->hz_pending = .*;)\n", MAIN)[1]
 BROKEN = [
     ("HUD protection says it works on the own flow", "if (s->canvas_mode && s->active_ver != 2 && s->cv_gv_state < 3)", "if (0)"),
     ("2.37 blames the layout for the vectors", 'if (s->cv_gv_state >= 2) return opt_stat(OPT_LIMITED, "game vectors', 'if (0) return opt_stat(OPT_LIMITED, "game vectors'),
@@ -56,10 +65,14 @@ BROKEN = [
 
 
 def run(header: str) -> list[str]:
-    body = "".join(f"    {{ OptState s; memset(&s, 0, sizeof(s)); {BASE} {c} say(&s, OPT_ROW_{row}); }}\n" for c, row, _, _ in CASES)
+    body = "".join(f"    {{ OptState s; memset(&s, 0, sizeof(s)); {BASE} g_menu_open = g_hz_apply_req = 0; g_cfg.target_hz = 120; {c} say(&s, OPT_ROW_{row}); }}\n"
+                   for c, row, _, _ in CASES)
     code = r"""
 #include <string.h>
 #include "opt_status.h"
+static int g_hz_apply_req, g_menu_open;
+static struct { int target_hz; } g_cfg;
+#define PENDING """ + PENDING.replace("s->", "s.") + r"""
 static void say(const OptState *s, int row)
 {
     static const char *const st[] = { "OFF", "ACTIVE", "READY", "INERT", "LIMITED" };
