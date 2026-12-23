@@ -423,6 +423,20 @@ static int run(const Start *s)
         CK(!g_menu_va && g_back == 2u * bitmaps);
         frames(130, PAD_L3 | PAD_R3);
         CK(g_menu_open);
+        /* the game releases a wide range: what is ours in it is not its own. FlexibleMemory has no address there */
+        const int dm = g_menu_phys > 0;
+        const long at = 0x10000, end = at + (long)g_menu_sz;
+        CK(g_menu_va && dm == (g_flex_av < 0x200000u));
+        CK(menu_not_ours(0, 0x1000000u) == (dm ? (size_t)at : 0x1000000u) && menu_not_ours(at + 0x4000, 0x4000u) == (dm ? 0u : 0x4000u));
+        CK(menu_not_ours(0, (size_t)at) == (size_t)at && menu_not_ours(end, 0x4000u) == 0x4000u);
+        if (!s->det60) {                                    /* a list with it that was never sent: not waited for for ever */
+            frames(4, 0); frames(2, PAD_CIRCLE); frames(60, 0);
+            *g_osd_done = g_osd_done_seq ^ 1u;
+            frames(600, 0);
+            CK(g_menu_va);
+            frames(400, 0);
+            CK(!g_menu_va && menu_not_ours(0, 0x1000000u) == 0x1000000u);
+        }
     }
     /* 6. frame generation starts after the menu (the late start of a native 60 game): the same block, now with its work memory */
     if (s->det60 && on && s->menu) {
@@ -437,6 +451,16 @@ static int run(const Start *s)
         int g = g_generated;
         flip(1);
         CK(g_generated == g + 1);
+        /* and ends again (the game takes the display memory back) right after a menu: the generated frames' lists had the bitmaps, so the
+           5 s count from there, not from the last list without generation */
+        frames(200, 0); frames(2, PAD_CIRCLE);
+        CK(!g_menu_open && g_menu_va);
+        g_osd_toast_until = 0; g_mbuf_state = -1;
+        if (g_osd_done) *g_osd_done = g_osd_done_seq;
+        flip(0);
+        CK(osd_alone() && g_menu_va);
+        frames(140, 0); CK(g_menu_va);
+        frames(20, 0); CK(!g_menu_va);
     }
     if (!bad) printf("ok   %-32s menu %s, FG on: %s, taken for it 0x%zx (%s)\n", s->name, s->menu ? "shown" : "not possible",
                      s->restart ? "restart" : fg ? "runs" : opt_fg(&o).why, g_taken, g_dm_calls ? "DirectMemory" : g_flex_calls ? "FlexibleMemory" : "nothing");
@@ -466,7 +490,7 @@ def program(case: int, dev: int) -> str:
     h = re.sub(r"^#define (OSD8|RCAS8)_RSRC\d .*\n", "", h, flags=re.M)
     h = h.replace('#include "vov.c"', '#define _CRT_SECURE_NO_WARNINGS\n#include "vov.c"\n#include "shaders.h"')
     draw = "\n".join(fn(M, s) for s in ("static void gpu_init(void)", "static void gpu_init_gv(uint8_t *addr)\n{", "static void gpu_init_work(void)\n{",
-                                          "static void menu_rest(void)", "static void calc_rcas_params(", "static uint32_t build_dcb_post8("))
+                                          "static void menu_rest(void)", "static size_t menu_not_ours(long start, size_t len)", "static void calc_rcas_params(", "static uint32_t build_dcb_post8("))
     draw = between("static const uint32_t cs_code[] = {", "\n\n") + "\nstatic void pb_eff(int l, int s, int e, int *so, int *eo) { (void)l; *so = s; *eo = e; }\nstatic int g_pb_level;\n" \
            "static uint32_t g_pro_wd_last_seq, g_pro_wd_last_slot, g_pro_wd_pend_seq, g_pro_wd_pend_slot;\n" + draw
     step = fn(M, "static void gpu_init_step(uint32_t handle)")
@@ -508,6 +532,8 @@ def main() -> int:
     assert "__atomic_load_n(&g_gpu_state, __ATOMIC_ACQUIRE) == 1" in fn(M, "static int cv_osd_pipeline_ok(void)")
     at = p.index("__atomic_store_n(&g_menu_open, 1, __ATOMIC_RELEASE);")
     assert p.count("g_menu_open = 1;") == 0 and at > max(p.index("g_menu_seen = open_said = 0;"), p.index("open_at = g_flips"), p.index("g_menu_edit = g_cfg;"))
+    # the release hook asks for the bitmaps too (mids_live.h ml_not_ours)
+    assert "#define UPS_NOT_OURS(start, len) menu_not_ours(start, ups_not_ours(start, len))\n#include \"mids_live.h\"" in M
     # both flip hooks tell the splice what the real frame is before they call it
     assert len(re.findall(r"osd_real_set\([^;]*;\n *n = \(nm_out == 1u\) \? cv_osd_splice_canvas_dcb\(", M)) == 2
     # the other flip hook has the same lines
