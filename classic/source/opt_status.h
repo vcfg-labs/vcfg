@@ -116,7 +116,6 @@ enum { OPT_US_SCALE,    // "Render scale" is off: the game draws every pixel
        OPT_US_RESTART,  // "Render scale" was chosen after the start
        OPT_US_WAIT,     // ... and is on trial, or takes hold in a moment
        OPT_US_NOSCALE,  // ... and does not work in this game
-       OPT_US_GAME,     // ... and the game enlarges its smaller scene itself
        OPT_US_NOMEM,    // no memory for buffers of ours
        OPT_US_PRO,      // a PS4 Pro that puts out more than 1080p
        OPT_US_FILE };   // a test file (LOG_DIR/upscale, unscale) decides
@@ -479,7 +478,6 @@ static inline OptStat opt_upscaler(const OptState *s)
     case OPT_US_RESTART: return opt_stat(OPT_READY, "restart the game to use it");
     case OPT_US_WAIT: return opt_stat(OPT_READY, "waits for the Render scale test");
     case OPT_US_NOSCALE: return opt_stat(OPT_INERT, "no Render scale in this game");
-    case OPT_US_GAME: return opt_stat(OPT_INERT, "the game enlarges the picture itself");
     case OPT_US_NOMEM: return opt_stat(OPT_INERT, "no free memory in this game");
     case OPT_US_PRO: return opt_stat(OPT_INERT, "does nothing on a PS4 Pro");
     case OPT_US_ON: return opt_stat(OPT_ACTIVE, "it works: more detail in the picture");

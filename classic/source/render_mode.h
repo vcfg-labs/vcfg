@@ -652,7 +652,7 @@ static void rm_io(void)
     if (g_uns_auto && g_uns_verdict == 2 && !r->foreign) {
         r->foreign = 1;
         rm_save();
-        lg("RENDER MODE: the way this game enlarges its scene cannot be undone: the next starts leave its picture alone\n");
+        lg("RENDER MODE: the way this game enlarges its scene cannot be undone: the next starts only sharpen its picture\n");
     }
     if (g_is_neo > 0 && g_rm.result < 0 && g_ups.own_w && !rm_so_fits(g_rm.mode, g_ups.own_w, g_ups.own_h)) {   // another video setting: the note is old
         char p[64];
@@ -830,6 +830,13 @@ static uint32_t rm_looking(void)
     if (g_is_neo > 0 && !g_rm_sized && g_cfg.render_mode > 0 && !g_rs_file) return g_flips + g_vo_submit_flips < RM_FLIPS ? 0 : RM_LOOK_US;
     if (g_rm.k < 0 || g_flips + g_vo_submit_flips < RM_FLIPS || (rm_proven(g_rm.r, g_rm.k, g_rm.mode) && (g_rm.r->ok & 1))) return 0;
     return g_rm.sure ? 10u * RM_LOOK_US : RM_LOOK_US;
+}
+// upscale.h: the mode the running game draws at, 0 = its own size. Also on trial; not after "no effect", and not in an engine that
+// took its own rate back. Any thread.
+static int rm_now(void)
+{
+    if (g_rm.k < 0) return g_rs_ue_val && !g_rs_ue_read && !g_rs_file ? g_cfg.render_mode : 0;   // Unreal, the variable held
+    return g_rm.result == 0 || (g_us_by == 3 && g_rr.over > 2u) ? 0 : g_rm.mode;
 }
 // The words with the sizes for a game that is not 1920x1080 (opt_status.h rm_text).
 static void rm_words(char *out, size_t cap, int want, int boot)

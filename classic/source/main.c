@@ -633,6 +633,7 @@ static long g_cv_hist_phys;
 static size_t g_cv_hist_sz;
 static uint64_t g_cv_np_scan;   /* poolbig: our scanout in the pool (NP_FIT_SCAN), 0 = not */
 static int g_np_mem;             /* poolbig: the registered scanout is g_cv_np_scan (never ours to unmap or release) */
+#define UPS_POOL_DM 0x6000000u    /* three generated frames, SHARPEN and the 64 MB it leaves the game */
 static int g_ups_pool_want;      /* UPSCALE front, SHARED (upscale.h): our buffers are in FlexibleMemory (off: flag ups_pool = 0) */
 static uint64_t g_ups_pool_va;   /* 8 MB of the pool for it, 0 = none; once per launch */
 #endif
@@ -1330,6 +1331,8 @@ static inline void late60_note_game_alloc(void)
 #undef LATE60_NOTE_GAME_ALLOC
 #define LATE60_NOTE_GAME_ALLOC() late60_note_game_alloc()
 
+static int shp_give_back(void);   // upscale.h: 8 MB of ours that a refused request of the game gets back
+#define GAME_SHORT_MORE() shp_give_back()
 #include "debug_hooks.h"
 #include "updnotice.h"   // once-a-day "VCFG update may be available" hint (io_thread only; after debug_hooks.h: ph_syscall6)
 #include "mem_fit.h"     // beta21 fit margins for new plugin allocations after boot (MemAvail, mem_avail_now)
@@ -6053,7 +6056,8 @@ static int canvas_np_choose(size_t one)
             g_cv_np = pl->mask;
             if (form == NP_FIT_HIST) g_cv_lite = 1;
             __atomic_store_n(&g_np.claimed, 1, __ATOMIC_RELEASE);
-            if (g_ups_pool_want && !g_ups_pool_va && form == NP_FIT_ALL) {
+            // 2: SHARPEN (upscale.h) takes DirectMemory when there is enough, and the 2.36 tier comes first in the pool
+            if (g_ups_pool_want && !g_ups_pool_va && form == NP_FIT_ALL && (g_ups_pool_want == 1 || (in.dm_big < UPS_POOL_DM && !g_cv_c236))) {
                 uint64_t uv = np_ups_place(pl, va, size, 0x800000u);
                 __atomic_store_n(&g_ups_pool_va, uv, __ATOMIC_RELEASE);
                 np_logf("NETPOOL UPSCALE front: 8 MB of the pool for its output: %s (va 0x%llx, groups end +0x%llx of 0x%llx)", uv ? "taken" : "no room",
@@ -12531,7 +12535,8 @@ static int32_t flip_inner_ex(int has_wl, uint32_t workload, uint32_t count, void
     }
 #endif
     UpsList upf;
-    int ups = g_ups.fn ? ups_front_take(&upf, (int32_t)handle, &count, dcb, dcbSz, ccb, ccbSz, index) : 0;   // UPSCALE, front order
+    int ups = g_ups.fn ? ups_front_take(&upf, (int32_t)handle, &count, dcb, dcbSz, ccb, ccbSz, index)   // UPSCALE, front order
+                       : shp_take(&upf, (int32_t)handle, &count, dcb, dcbSz, ccb, ccbSz, index);   // SHARPEN
     if (ups > 0) {
         dcb = upf.d; dcbSz = upf.s;
         if (ccb) ccb = upf.c;
@@ -13724,7 +13729,7 @@ int32_t sceVideoOutSubmitFlip_hook(int32_t handle, int32_t index, uint32_t mode,
         if (g_vt_hooked && g_vt_n >= VT_N) vt_dump();
         return vr;
     }
-    int ups = g_ups.fn ? ups_front_vout(handle, (uint32_t)index) : 0;   // UPSCALE, front order
+    int ups = g_ups.fn ? ups_front_vout(handle, (uint32_t)index) : shp_vout(handle, (uint32_t)index);   // UPSCALE, front order; SHARPEN
     gv_look_flip();
     gv_note_submit(4, 0, NULL);
 

@@ -45,7 +45,7 @@ PRE = r"""
 #include <string.h>
 #include "shaders.h"
 #include "opt_status.h"
-static struct { int upscaler, framegen; } g_cfg = { 1, 1 };
+static struct { int upscaler, framegen, render_mode; } g_cfg = { 1, 1, 0 };
 #define PKT3(op, nbody, st) (0xC0000000u | (((uint32_t)(nbody) - 1u) << 16) | ((uint32_t)(op) << 8) | ((uint32_t)(st) << 1))
 #define LOG_DIR "/x"
 #define GV_MAXE 24
@@ -74,8 +74,10 @@ static uint32_t gv_scene_wh(void) { return f_scene; }
 static void *f_own[4]; static uint32_t f_nown; static int f_own_read;   /* the game's buffers the scanner watches; it saw a title read an older picture */
 static void gv_set_own(void *const *b, uint32_t n) { f_nown = n; for (uint32_t i = 0; i < n && i < 4; i++) f_own[i] = b[i]; }
 static int gv_own_read(void) { return f_own_read; }
-static int sceKernelOpen(const char *p, int f, int m) { if (strstr(p, "/unscale")) return f_uns ? 6 : -1; return f_file ? 5 : -1; }
-static long sceKernelRead(int fd, void *b, size_t n) { if (fd == 6) { memcpy(b, f_uns, strlen(f_uns)); return (long)strlen(f_uns); } size_t l = strlen(f_text); memcpy(b, f_text, l); return (long)l; }
+static uint32_t g_vo_submit_flips; static int f_mode; static int rm_now(void) { return f_mode; }   /* the render mode the game draws at now */
+static const char *f_shp;
+static int sceKernelOpen(const char *p, int f, int m) { if (strstr(p, "/unscale")) return f_uns ? 6 : -1; if (strstr(p, "/sharpen")) return f_shp ? 7 : -1; return f_file ? 5 : -1; }
+static long sceKernelRead(int fd, void *b, size_t n) { if (fd == 6) { memcpy(b, f_uns, strlen(f_uns)); return (long)strlen(f_uns); } if (fd == 7) { memcpy(b, f_shp, strlen(f_shp)); return (long)strlen(f_shp); } size_t l = strlen(f_text); memcpy(b, f_text, l); return (long)l; }
 static void sceKernelClose(int fd) { }
 static int dcb_mem_ok(uintptr_t a, size_t n) { return 1; }
 static uint32_t tile_idx_now(void) { return g_attr.tilingMode == 0 ? 10u : 8u; }
@@ -327,7 +329,11 @@ int main(int argc, char **argv)
         f_free = 0x40000000u; g_is_neo = 1; ck(REGU(full) && !f_alloc && g_ups.state == 0, "unscale, a Pro: untouched"); g_is_neo = 0;
         ck(!REGU(full) && f_alloc == 1 && g_ups.fn == 2 && g_ups.undo && !g_ups.shared && at->width == 1920 && at->height == 1080 && at->pitchInPixel == 1920 && ad[0] == g_ups.fdst[0], "unscale: two 1080p buffers of ours are registered instead");
         g_buf[0] = (uintptr_t)ad[0]; g_buf[1] = (uintptr_t)ad[1]; void *o1 = ad[1]; f_scene = 0;
-        ck(TAKEU(1) == 1 && PATH() == 4 && SEES(TAB(0), gad[1], 1920, 1080, 1920, o1, 1920, 1080, 1920), "no scene of 1280x720: the frame as it is, the game's buffer 1 into ours");
+        /* was: nothing until the scan has said 1280x720. Without frame generation, or with the game vectors off, no scan ever does, and
+           the filter never ran in a whole session (console 23.12); the shader refuses what is not the scaler's pixel by pixel anyway */
+        ck(TAKEU(1) == 1 && PATH() == 2, "nobody has scanned the scene: the scaler undone, the shader's own check says what is not its picture");
+        f_scene = 1920u << 16 | 1080u;
+        ck(TAKEU(1) == 1 && PATH() == 4 && SEES(TAB(0), gad[1], 1920, 1080, 1920, o1, 1920, 1080, 1920), "another scene than 1280x720: the frame as it is, the game's buffer 1 into ours");
         { uint32_t m = L.s[2] / 4 - 64, disp = 0; const uint32_t *q = L.d[2]; for (uint32_t i = 0; i < m; i += ((q[i] >> 16) & 0x3FFF) + 2) disp += ((q[i] >> 8) & 0xFF) == 0x15; ck(disp == 1, "one dispatch"); }
         f_scene = 1600u << 16 | 900u; ck(TAKEU(0) == 1 && PATH() == 4, "a scene of 1600x900: the frame as it is");
         f_scene = 1280u << 16 | 720u; uns_numbers(k, 89); ck(TAKEU(0) == 1 && PATH() == 2 && CUT(0) == 0.f && !memcmp(TAB(0xA0), k, sizeof(k)), "a scene of 1280x720: the scaler undone, the numbers of .47 in the slot");
@@ -369,7 +375,7 @@ int main(int argc, char **argv)
         return bad; }
     if (mode == 10) {   /* L: the menu row "Upscaler" */
         static uint8_t gb[2][64]; void *const gad[2] = { gb[0], gb[1] }; void *const *ad; const VoAttr *at; UpsList L; uint32_t n; float k[6];
-        VoAttr full = SZ(1920, 1080, 1920), p720 = SZ(1280, 720, 1280);
+        VoAttr full = SZ(1920, 1080, 1920), p720 = SZ(1280, 720, 1280); uint32_t gg[4][3];
 #define ROWS(us_, st_, w_) ({ OptState o_; memset(&o_, 0, sizeof(o_)); o_.upscaler = g_cfg.upscaler; o_.us = ups_row(f_want, f_boot, f_rm); OptStat t_ = opt_row_stat(&o_, OPT_ROW_UPSCALER); o_.us == (us_) && t_.st == (st_) && !strcmp(t_.why, (w_)); })
 #define WORKS "it works: more detail in the picture"
 #define SOFT "the picture without extra detail"   /* was "": the row says what it does in every state (23.12) */
@@ -387,12 +393,10 @@ int main(int argc, char **argv)
         g_cfg.upscaler = 0; ck(ROWS(OPT_US_RESTART, OPT_OFF, SOFT), "  ... not for Soft"); g_cfg.upscaler = 1;
         RM(2, 2, OPT_RM_TRY); ck(ROWS(OPT_US_WAIT, OPT_READY, "waits for the Render scale test"), "it is on trial"); RM(2, 0, OPT_RM_SOON); ck(ROWS(OPT_US_WAIT, OPT_READY, "waits for the Render scale test"), "it takes hold in the running game in a moment");
         RM(2, 2, OPT_RM_NONE); ck(ROWS(OPT_US_NOSCALE, OPT_INERT, "no Render scale in this game"), "it does not work here"); RM(0, 0, OPT_RM_HIDDEN); ck(ROWS(OPT_US_NOSCALE, OPT_INERT, "no Render scale in this game"), "known from an earlier start");
-        RM(2, 2, OPT_RM_ON); ck(ROWS(OPT_US_GAME, OPT_INERT, "the game enlarges the picture itself"), "it works, and the game's set is still 1080p"); RM(2, 2, OPT_RM_LIVE); ck(ROWS(OPT_US_GAME, OPT_INERT, "the game enlarges the picture itself"), "the same, live");
         RM(3, 3, OPT_RM_FILE); ck(ROWS(OPT_US_FILE, OPT_INERT, "set by a test file, not by this row"), "a test file has the scale");
         { VoAttr k4 = SZ(3840, 2160, 3840); RM(2, 2, OPT_RM_ON); g_is_neo = 1; ck(REGU(k4) && ROWS(OPT_US_PRO, OPT_INERT, "does nothing on a PS4 Pro"), "a PS4 Pro that puts out 4K"); g_is_neo = 0;
           VoAttr pq = SZ(1920, 1080, 1920); pq.format = 0x88740000u; ck(REGU(pq) && ROWS(OPT_US_NONE, OPT_INERT, "not possible in this game"), "a set of a kind it cannot take");
-          g_uns_auto = 1; f_free = UPS_KEEP_FREE + 0xFFFFFFu; ck(REGU(full) && !g_ups.state && ROWS(OPT_US_NOMEM, OPT_INERT, "no free memory in this game"), "two buffers and 64 MB for the game do not fit: it says so");
-          f_free = UPS_KEEP_FREE + 0x1000000u; g_uns_auto = 0; ck(REGU(full) && !f_alloc && ROWS(OPT_US_GAME, OPT_INERT, "the game enlarges the picture itself"), "a new set: judged anew"); f_free = 0x40000000u; }
+          RM(0, 0, OPT_RM_OPEN); ck(REGU(full) && !f_alloc && ROWS(OPT_US_SCALE, OPT_READY, "choose a Render scale first"), "a new set: judged anew"); }
         RM(0, 0, OPT_RM_OPEN);
         ck(REGU(full) && !f_alloc, "a game of 1080p with the render mode off: untouched");
         g_uns_auto = 1; ck(!REGU(full) && f_alloc == 1 && g_ups.undo && ROWS(OPT_US_CHECK, OPT_READY, "checking the picture of the game"), "the render mode makes the scene smaller: our buffers, no flag file needed");
@@ -404,7 +408,9 @@ int main(int argc, char **argv)
         f_uns = "0"; io(0, ""); ck(TAKEU(0) == 1 && PATH() == 4 && ROWS(OPT_US_FILE, OPT_INERT, "set by a test file, not by this row"), "the flag file wins over Sharp"); f_uns = "80"; g_cfg.upscaler = 0; io(0, ""); ck(TAKEU(0) == 1 && PATH() == 2, "and over Soft");
         f_uns = NULL; g_cfg.upscaler = 1; io(0, ""); ck(TAKEU(0) == 1 && PATH() == 2, "without it the row again");
         g_uns_verdict = 0; int looks = 0; while (!g_uns_verdict && looks < 40) { LOOK(700, 650); while (g_ups.undo_rest) io(0, ""); looks++; }
-        ck(looks == 10 && g_uns_verdict == 2 && TAKEU(0) == 1 && PATH() == 4 && ROWS(OPT_US_NONE, OPT_INERT, "not possible in this game"), "never the known scaler in ten looks: not possible, for the record of the render mode");
+        f_mode = 3;   /* was "not possible in this game": SHARPEN does what can be done there */
+        ck(looks == 10 && g_uns_verdict == 2 && TAKEU(0) == 1 && PATH() == 5 && ((const float *)TAB(0))[22] == 2.f && RUNS(gg) == 1 && ROWS(OPT_US_ON, OPT_ACTIVE, WORKS), "never the known scaler in ten looks: sharpened instead on its way into our buffer");
+        g_cfg.upscaler = 0; ck(TAKEU(0) == 1 && PATH() == 4, "  ... Soft: as it is"); g_cfg.upscaler = 1; f_mode = 0;
         g_uns_verdict = 0; f_scene = 1600u << 16 | 900u; int i = 0; for (; !g_uns_verdict && i < 200; i++) io(0, ""); ck(i == 60 && g_uns_verdict == 2, "two minutes of a scene of another size: the same");
         g_uns_auto = 0; g_uns_verdict = 0; f_rule = none;
         START(p720, 0); g_ups_auto = 1; io(0, "");
@@ -418,11 +424,53 @@ int main(int argc, char **argv)
         g_cfg.upscaler = 0; ck(TAKEU(0) == 1 && ONE(g) && ROWS(OPT_US_ON, OPT_OFF, SOFT), "shared, Soft: as the display controller, from the next frame on"); g_cfg.upscaler = 1;
         f_own_read = 1; ck(TAKEU(1) == 1 && ONE(g) && ROWS(OPT_US_NONE, OPT_INERT, "not possible in this game"), "a title that reads its last picture again: not sharpened, and the row says so"); f_own_read = 0;
         g_canvas_mode = 0; ck(TAKEU(1) == 1 && ONE(g), "no pool: as the display controller"); g_cfg.framegen = 0; ck(ROWS(OPT_US_FG, OPT_READY, "needs frame generation switched on"), "  ... frame generation is off"); g_cfg.framegen = 1;
-        g_ups_pool_va = 0; g_flips = 5000; ck(ROWS(OPT_US_NONE, OPT_INERT, "not possible in this game"), "  ... it is on, but the pool had no room"); g_flips = 0; g_canvas_mode = 1;
+        g_flips = 5000; ck(ROWS(OPT_US_NONE, OPT_INERT, "not possible in this game"), "  ... it is on, and the canvas has not taken the pool for good"); g_canvas_mode = 1; g_cv_lite = 1; ck(ROWS(OPT_US_NONE, OPT_INERT, "not possible in this game"), "  ... the same for the small canvas"); g_cv_lite = 0; ck(ROWS(OPT_US_CHECK, OPT_READY, "checking the picture of the game"), "  ... with the whole canvas the next frame has it");
+        g_ups_pool_va = 0; g_canvas_mode = 0; ck(ROWS(OPT_US_NONE, OPT_INERT, "not possible in this game"), "  ... it is on, but the pool had no room"); g_flips = 0; g_vo_submit_flips = 5000; ck(ROWS(OPT_US_NONE, OPT_INERT, "not possible in this game"), "  ... also in a game that flips with sceVideoOutSubmitFlip"); g_vo_submit_flips = 0; g_canvas_mode = 1;
         io(1, "80"); ck(TAKEU(0) == 1 && ONE(g) && ROWS(OPT_US_FILE, OPT_INERT, "set by a test file, not by this row"), "the flag file without \"pre\" wins over Sharp");
         VoAttr s900 = SZ(1600, 900, 1664); f_rule = none; START(s900, 1); f_file = 0; f_rule = NULL; vo_register_raw(7, 0, ad, 2, at); io(0, ""); g_ups_pool_va = (uintptr_t)gb;
         ck(TAKEU(0) == 1 && ONE(g) && ROWS(OPT_US_SIZE, OPT_INERT, "only if the game draws 1280x720"), "shared, 1600x900: as the display controller, and the row says why"); g_ups_auto = 0;
         return bad; }
+    if (mode == 11) {   /* M: SHARPEN, a game that enlarges its picture itself in a way nobody can undo */
+        static uint8_t gb[3][64], pool[64]; void *const gad[3] = { gb[0], gb[1], gb[2] }; void *const *ad; const VoAttr *at; UpsList L; uint32_t n, g[4][3];
+        VoAttr full = SZ(1920, 1080, 1920), wide = SZ(1920, 1080, 2048), ten = SZ(1920, 1080, 1920), p720 = SZ(1280, 720, 1280); ten.format = 0x88000000u;
+        int f_want = 2, f_boot = 2, f_rm = OPT_RM_ON; f_uns = NULL; f_shp = NULL; f_file = 0; g_is_neo = 0; g_safe = 1; f_flex = 0x10000000u; f_free = 0x40000000u; g_ups_pool_va = 0; g_ups_pool_want = 0;
+#define REGS(A) (ad = gad, at = &(A), ups_front_register(7, 0, &ad, 3, &at), ad == gad && at == &(A) && g_ups.fn == 0)
+#define TAKES(i) (finish2(), g_flips++, n = 2, shp_take(&L, 7, &n, D, S, C, CS, (i)))
+#define finish2() ((void)(g_ups.ctl ? (finish(), 0) : 0))
+#define MARK(o) (((const float *)TAB(o))[29])
+        ck(REGS(full) && !f_alloc && !TAKES(0) && n == 2 && !f_alloc && !g_ups.ctl && !g_shp.own && ROWS(OPT_US_WAIT, OPT_READY, "waits for the Render scale test"), "the game draws its own size: nothing is taken, no pass, the scanner is not told");
+        RM(0, 0, OPT_RM_OPEN); ck(ROWS(OPT_US_SCALE, OPT_READY, "choose a Render scale first"), "  ... the row"); RM(2, 2, OPT_RM_ON);
+        f_mode = 2; g_flips = 200; ck(!TAKES(1) && !f_alloc && ROWS(OPT_US_CHECK, OPT_READY, "checking the picture of the game"), "a mode is chosen in the running game: the generator takes its memory first");
+        g_flips = SHP_FLIPS; size_t f0 = f_free; ck(TAKES(1) == 1 && f_alloc == 1 && f0 - f_free == 0x800000u && ROWS(OPT_US_ON, OPT_ACTIVE, WORKS), "then 8 MB, and it works without a new start");
+        ck(n == 3 && L.d[1] == game && L.s[1] == 160 && RUNS(g) == 2 && g[0][0] == 0 && g[0][1] == 240 && g[0][2] == 135 && g[1][0] == UPS_SLOT_T2 && g[1][1] == 240 && g[1][2] == 135, "two passes between the game's rendering and its flip tail, the tail stays the last");
+        ck(TAB(0)[28] == 5 && TAB(UPS_SLOT_T2)[28] == 4 && SEES(TAB(0), gad[1], 1920, 1080, 1920, g_shp.va, 1920, 1080, 1920) && SEES(TAB(UPS_SLOT_T2), g_shp.va, 1920, 1080, 1920, gad[1], 1920, 1080, 1920), "  the game's picture, sharper, into ours, and back into the buffer the game flips");
+        ck(((const float *)TAB(0))[22] == 254.f / 255 && MARK(UPS_SLOT_T2) == 254.f / 255 && CUT(0) == 0.f, "  what it writes carries the mark the next pass looks for");
+        { uint32_t a[32], b[32]; int d = 0; for (int m = 1; m <= 4; m++) { f_mode = m; TAKES(0); shp_weights(a, m, 100); d |= memcmp(TAB(0x74), a + 29, 12) != 0; shp_weights(b, m, 50); for (int i = 29; i < 32; i++) d |= ((float *)b)[i] != ((float *)a)[i] * .5f;
+              const float *w = (const float *)a + 29; float mid = 1 - 4 * (w[0] + w[1] + w[2]); static float last = 1; d |= !(mid > last && mid < 1.7f); last = mid; } ck(!d, "stronger for a smaller scene; the weights of each mode in the table, the flag's percent scales them"); f_mode = 2; }
+        f_shp = "0"; io(0, ""); ck(!TAKES(0) && ROWS(OPT_US_FILE, OPT_INERT, "set by a test file, not by this row"), "the flag file: 0 = off"); f_shp = "150\n"; io(0, ""); { uint32_t a[32]; shp_weights(a, 2, 150); ck(TAKES(0) == 1 && !memcmp(TAB(0x74), a + 29, 12), "  ... 150 percent"); } f_shp = NULL; io(0, "");
+        g_cfg.upscaler = 0; ck(!TAKES(0) && n == 2 && ROWS(OPT_US_ON, OPT_OFF, SOFT), "Soft: no pass at all, from the next frame on"); g_cfg.upscaler = 1; ck(TAKES(0) == 1, "Sharp again");
+        f_own_read = 1; ck(!TAKES(0) && f_nown == 4 && f_own[1] == gad[1] && ROWS(OPT_US_NONE, OPT_INERT, "not possible in this game"), "a title that reads its last picture again: left alone, and the row says so"); f_own_read = 0;
+        ck(!shp_take(&L, 8, &n, D, S, C, CS, 0) && !TAKES(3) && !TAKES(77), "another VideoOut handle, an index that is not the game's: untouched");
+        mkgame(40, 0); ck(!TAKES(0) && n == 2, "no flip tail: the frame goes out as the game made it"); mkgame(40, 64);
+        f_skip = (g_ups.seq + 1) % UPS_SLOTS; int went = 0, not = 0; for (int i = 0; i < 40; i++) TAKES(i % 3) ? went++ : not++; ck(went == 16 && not == 24, "a pass the GPU never finishes: its slot is not written again, the frames go out as they are"); f_skip = -1; ck(TAKES(0) == 1, "  ... until it does");
+        /* the 8 MB go back */
+        TAKES(0); f_skip = g_ups.seq % UPS_SLOTS; uint64_t t0 = f_now; uint8_t *va = g_shp.va; ck(!shp_give_back() && f_now - t0 < 110000u && g_shp.va == va && f_alloc == 1, "the game is refused memory while the GPU is still at it: 100 ms, then ours stays, nothing is freed under a pass"); f_skip = -1;
+        g_shp.in = 1; ck(!shp_give_back() && g_shp.va == va, "  ... or a flip hook"); g_shp.in = 0;
+        finish(); ck(shp_give_back() == 1 && !f_alloc && !g_shp.va && !shp_give_back(), "the passes are through: it goes back, once");
+        f_free = 0x40000000u; for (int i = 0; i < 200; i++) went = TAKES(0); ck(!went && !f_alloc, "and is not taken again in this start"); g_flips += 5000;
+        ck(ROWS(OPT_US_RESTART, OPT_READY, "restart the game to use it"), "  the netpool was not asked at this start: a new start does that"); g_shp.asked = 1; ck(ROWS(OPT_US_NOMEM, OPT_INERT, "no free memory in this game"), "  it was: no memory"); g_cfg.framegen = 0; ck(ROWS(OPT_US_FG, OPT_READY, "needs frame generation switched on"), "  the pool comes with frame generation"); g_cfg.framegen = 1;
+        g_ups_pool_va = (uintptr_t)pool; g_canvas_mode = 1; g_cv_np = NP_ALL; ck(TAKES(2) == 1 && SEES(TAB(0), gad[2], 1920, 1080, 1920, pool, 1920, 1080, 1920) && ROWS(OPT_US_ON, OPT_ACTIVE, WORKS), "8 MB of the netpool do as well"); g_cv_lite = 1; ck(!TAKES(2), "  only with the whole canvas in it"); g_cv_lite = 0; g_ups_pool_va = 0;
+        /* memory is short from the start */
+        memset(&g_shp, 0, sizeof(g_shp)); g_shp.pct = -1; g_ups_pool_want = 0; f_free = 0x800000u + UPS_KEEP_FREE - 1; g_cfg.render_mode = 2; REGS(full); ck(g_ups_pool_want == 2 && g_shp.asked, "a start with a render mode asks the netpool, should the DirectMemory be short"); g_flips = 5000; f_alloc = 0; TAKES(0); ck(!TAKES(0) && !f_alloc, "one byte short of 8 MB and 64 for the game: nothing is taken"); f_free++; g_flips += 64; ck(TAKES(0) == 1 && f_alloc == 1, "  with it: taken");
+        g_cfg.render_mode = 0; g_ups_pool_want = 0; REGS(full); ck(!g_ups_pool_want && !g_shp.asked, "a start without a mode does not ask"); f_mode = 2;
+        /* sets of the game */
+        g_t_dfmt = 9; REGS(ten); ck(TAKES(1) == 1 && MARK(UPS_SLOT_T2) == 1.f / 3 && ((const float *)TAB(0))[22] == 1.f / 3 && (TAB(0)[1] >> 20 & 0x3F) == 9, "2_10_10_10: a mark two bits of alpha can hold"); g_t_dfmt = 10;
+        REGS(wide); ck(TAKES(1) == 1 && SEES(TAB(0), gad[1], 1920, 1080, 2048, g_shp.va, 1920, 1080, 1920) && SEES(TAB(UPS_SLOT_T2), g_shp.va, 1920, 1080, 1920, gad[1], 1920, 1080, 2048), "a wider pitch of the game's: ours keeps its own");
+        { void *const more[1] = { pool }; void *const *a2 = more; const VoAttr *t2 = &wide; ups_front_register(7, 3, &a2, 1, &t2); ck(TAKES(3) == 1 && TAKES(0) == 1, "a buffer registered later belongs to the set"); t2 = &full; ups_front_register(7, 3, &a2, 1, &t2); ck(!TAKES(3) && TAKES(0) == 1, "  of another kind: not"); }
+        VoAttr k4 = SZ(3840, 2160, 3840), pq = SZ(1920, 1080, 1920); pq.format = 0x88740000u; REGS(k4); ck(!TAKES(0), "4K: untouched"); REGS(pq); ck(!TAKES(0), "HDR: untouched"); REGS(full); g_is_neo = 1; ck(!TAKES(0) && ROWS(OPT_US_PRO, OPT_INERT, "does nothing on a PS4 Pro"), "a Pro: untouched, and the row says so"); g_is_neo = 0; ad = gad; at = &full; { void *const six[6] = { gb[0], gb[1], gb[2], pool, pool + 1, pool + 2 }; ad = six; ups_front_register(7, 0, &ad, 6, &at); ck(TAKES(5) == 1 && ROWS(OPT_US_ON, OPT_ACTIVE, WORKS), "six buffers: all of them"); }
+        /* sceVideoOutSubmitFlip */
+        finish(); { uint32_t s0 = g_ups.seq, al = f_alone; f_done = (volatile uint64_t *)TAB(0x98); f_insub = 0; uint32_t sl = (g_ups.seq + 1) % UPS_SLOTS; f_done = (volatile uint64_t *)(g_ups.ctl + UPS_SLOTS_OFF + sl * UPS_SLOT_BYTES + 0x98); ck(!shp_vout(7, 1) && g_ups.seq == s0 + 1 && f_alone == al + 1 && TAB(0)[28] == 5, "a game that flips with sceVideoOutSubmitFlip: the passes are sent alone and waited for"); f_done = NULL; }
+        f_uns = "1"; f_free = 0x40000000u; ad = gad; at = &full; ups_front_register(7, 0, &ad, 3, &at); ck(g_ups.fn == 3 && g_ups.undo, "UNSCALE has the set: its own buffers"); return bad; }
     if (mode == 7) {   /* I: the probe */
         static uint8_t gb[3][64]; void *const gad[3] = { gb[0], gb[1], gb[2] }; VoAttr full1080 = { 0x80000000u, 0, 0, 1920, 1080, 1920, 0, 0, 0 }, small720 = { 0x80000000u, 0, 0, 1280, 720, 1280, 0, 0, 0 };
         static VopSize l[VOP_MAX]; int nl = vop_list(l), dup = 0, has = 0; static const uint16_t must[8][2] = { { 1344, 756 }, { 1408, 792 }, { 1440, 810 }, { 1472, 828 }, { 1536, 864 }, { 1600, 900 }, { 1664, 936 }, { 1792, 1008 } };
@@ -507,14 +555,14 @@ def main():
     if r.returncode:
         sys.exit("compile failed\n" + r.stderr[-4000:])
     fails = 0
-    for mode in ("0", "1", "2", "4", "5", "6", "7", "8", "9", "10"):
+    for mode in ("0", "1", "2", "4", "5", "6", "7", "8", "9", "10", "11"):
         r = subprocess.run([str(LLVM / "lli.exe"), "--dlopen=msvcrt.dll", str(OUT / "t.bc"), mode], capture_output=True, text=True)
         print(r.stdout, end="")
         if r.returncode:
             print(f"mode {mode}: exit {r.returncode} {r.stderr[-500:]}")
             fails += 1
     # the wiring in main.c: one call site, behind the integer test
-    ok = MAIN_C.count("ups_front_take(") == 1 and "int ups = g_ups.fn ? ups_front_take(" in MAIN_C and MAIN_C.count("ups_front_register(") == 1 and MAIN_C.count("int ups = g_ups.fn ? ups_front_vout(") == 1
+    ok = MAIN_C.count("ups_front_take(") == 1 and "int ups = g_ups.fn ? ups_front_take(" in MAIN_C and MAIN_C.count("ups_front_register(") == 1 and MAIN_C.count("int ups = g_ups.fn ? ups_front_vout(") == 1 and MAIN_C.count("shp_take(") == 1 and MAIN_C.count(": shp_vout(") == 1
     print("ok  " if ok else "FAIL", "main.c: one call site for each entry, behind the flag")
     row = MAIN_C.count("    g_cfg.upscaler      = c.upscaler;") == 1 and "    c->upscaler       = 1;" in MAIN_C   # plugin_load: Soft from the first frame on
     print("ok  " if row else "FAIL", "main.c: the menu's key is known before the first frame, Sharp without one")

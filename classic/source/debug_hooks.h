@@ -115,6 +115,9 @@ static inline void game_oom_stamp(uint64_t len, int desc_probe)
 #ifndef PH_CALL
 #define PH_CALL(x) do { } while (0)   // physhm_probe.h not included (host replay harness)
 #endif   // PH_CALL
+#ifndef GAME_SHORT_MORE
+#define GAME_SHORT_MORE() 0   // host harnesses without upscale.h
+#endif
 #ifdef VCFG_MIDS_LIVE   // mids_live.h: the buffers added for x3 / x4 while the game ran
 static volatile uint32_t g_ml_frees;   // how often memory of theirs was freed
 static int ml_game_short(uint32_t *seen, long s, long e, size_t len, size_t align);
@@ -1976,7 +1979,7 @@ int32_t sceKernelAllocateDirectMemory_hook(long s, long e, size_t len, size_t al
         int work_hibernated_here = 0;   // step 2/4 freed the work block for this request (step 4b)
         // The buffers added for x3 / x4 while the game ran (mids_live.h) go back before anything else is given up, when they
         // can be enough. Asked again also when another thread of the game got them back since our request.
-        while (!boot_phase && (uint32_t)r == 0x80020023u && ml_game_short(&ml_seen, s, e, len, eff_align))
+        while (!boot_phase && (uint32_t)r == 0x80020023u && (ml_game_short(&ml_seen, s, e, len, eff_align) || GAME_SHORT_MORE()))
             r = HOOK_CONTINUE(sceKernelAllocateDirectMemory, int32_t (*)(long, long, size_t, size_t, int, long *),
                               s, e, len, align, type, phys);
         if (pre_gpu_phase && g_dump_mem) {
