@@ -178,7 +178,7 @@ def main() -> None:
         print(r.stderr[-1500:])
         raise SystemExit(1)
     src = (T.ROOT / "classic" / "source" / "main.c").read_text(encoding="utf-8")
-    assert src.count("cv_gov_lock_fps = g_cfg.fps_lock > 30 && g_cfg.fps_lock < 60 ? (uint32_t)g_cfg.fps_lock : 0u;") == 1
+    assert src.count("cv_gov_lock_fps = player_lock() < FPS_LOCK_MAX ? (uint32_t)player_lock() : 0u;") == 1
 
 
 if __name__ == "__main__":
