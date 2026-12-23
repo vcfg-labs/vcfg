@@ -1182,6 +1182,7 @@ def run_c_tests() -> None:
         + "static uint64_t sceKernelGetProcessTime(void) { return 0; }\n"
         + "static int g_canvas_mode;   /* classic */\n"
         + "static int osd_alone(void) { return 0; }   /* MENU: frames are generated */\n"
+        + "static void *g_menu_va; static long g_menu_phys; static size_t g_menu_sz;\n"
         + "static void *menu_memory(size_t sz, size_t al, long *phys) { (void)sz; (void)al; (void)phys; return NULL; }\n"
         + "static int canvas_release_blocked(void) { return 0; }\n"
         + "static void canvas_forget_pool(void) {}\n"

@@ -628,6 +628,14 @@ static volatile int g_fg_decided = 0;      // frame 120 has decided (vout_fg_ctx
 static volatile uint64_t g_menu_ask = 0;   // the menu's buttons are held: until this time what draws it is made ready
 static volatile int g_menu_seen = 0;       // the open menu went into a list (osd_build_slot)
 static void *menu_memory(size_t sz, size_t align, long *phys);
+static void *g_menu_va = NULL;             // the bitmaps menu_memory gave, until menu_rest gives them back
+static long g_menu_phys = 0;
+static size_t g_menu_sz = 0;
+static volatile uint32_t *g_osd_done = NULL;   // flip thread: the last list of ours with the overlay alone is through when
+static uint32_t g_osd_done_seq = 0;            // ... *g_osd_done is this
+static uint32_t g_sh8_end = 0;             // gpu_init: where the velocity shaders go
+static void gpu_init_gv(uint8_t *addr);
+static void gpu_init_work(void);
 
 static void *g_pre_gpu = NULL, *g_pre_work = NULL;
 // netpool (netpool.h, canvas_live.h): canvas groups that live in the external physhm pool. g_np_work: g_pre_work is the
@@ -1841,14 +1849,21 @@ static int crisis_release_mid_reserve(void)
 static void gpu_init(void)
 {
     const int alone = g_mbuf_state != 1 && !g_bench_enabled;   // MENU: for the overlay, nothing is generated
-    const int again = g_gpu_menu;                              // ... which has its block already, and frame generation starts now
+    if (g_gpu_menu) {   // ... which has its block, and frame generation starts now. The GPU may be drawing from it: only what is new
+        g_gpu_menu = 0;
+        gpu_init_gv((uint8_t *)g_pre_gpu);
+        gpu_init_work();
+        pyr_cache_invalidate();
+        lg("gpu_init: the block of the menu at %p goes on, work %p\n", g_pre_gpu, (void *)g_work);
+        return;
+    }
     if (alone && !g_pre_gpu) {
         g_pre_gpu = menu_memory(GPU_SZ_BASE, GPU_SZ_BASE, &g_pre_gpu_phys);
         if (!g_pre_gpu) return;   // still untried: the next frame that wants it asks again
         g_gpu_sz = GPU_SZ_BASE;
     }
-    STAGE("gpu_init enter pre_gpu=%p pre_work=%p%s", g_pre_gpu, g_pre_work, alone ? " (for the menu)" : again ? " (the menu has it)" : "");
-    if (!again) g_gpu_state = -1;
+    STAGE("gpu_init enter pre_gpu=%p pre_work=%p%s", g_pre_gpu, g_pre_work, alone ? " (for the menu)" : "");
+    g_gpu_state = -1;
     {
         char hpath[96] = LOG_DIR "/hud";
         if (g_title_id[0] && strcmp(g_title_id, "UNKNOWN") != 0)
@@ -1894,7 +1909,7 @@ static void gpu_init(void)
         }
     }
     if (!addr) { STAGE("gpu_init FAILED: no GPU memory (0x%zx) -> native", (size_t)g_gpu_sz); return; }
-    if (!again) memset(addr, 0, g_gpu_sz);   // else the GPU may still draw the menu from it: the same shaders go to the same places
+    memset(addr, 0, g_gpu_sz);
     memcpy(addr, cs_code, sizeof(cs_code));
     memcpy((uint8_t *)addr + 0x100, ghost_code, sizeof(ghost_code));
     memcpy((uint8_t *)addr + 0x400, rect_code, sizeof(rect_code));
@@ -1934,51 +1949,63 @@ static void gpu_init(void)
             else { memcpy((uint8_t *)addr + off, pack16_code, sizeof(pack16_code)); g_bench_pack_off = off; }
         }
 #endif
-        if (g_sh8_ok && gv_armed() && g_gpu_sz == GPU_SZ && !alone) {
-            int vok = 1;
-            for (int i = 10; i < 14; i++) {
-                if (off + nw[i] * 4 > DCB8_OFF) { vok = 0; break; }
-                memcpy((uint8_t *)addr + off, code[i], nw[i] * 4);
-                g_sh8_off[i] = off;
-                off = (off + nw[i] * 4 + 0xFFu) & ~0xFFu;
+        g_sh8_end = off;
+    }
+    if (!alone) { gpu_init_gv((uint8_t *)addr); gpu_init_work(); }
+    g_gpu_menu = alone;
+    g_mon = (volatile uint32_t *)((uint8_t *)addr + MON_OFF);
+    g_gpu = (uint8_t *)addr;
+    __atomic_store_n(&g_done, (volatile uint32_t *)((uint8_t *)addr + SLOT0 + 0x900), __ATOMIC_RELEASE);
+    __atomic_store_n(&g_gpu_state, 1, __ATOMIC_RELEASE);   // the pad and the io thread go by it (cv_osd_pipeline_ok)
+    pyr_cache_invalidate();
+    STAGE("gpu_init ok at %p work %p", addr, (void *)g_work);
+    lg("gpu_init: ok at %p (%s), work %p\n", addr, alone ? "for the menu" : g_pre_gpu ? "early" : "late", (void *)g_work);
+}
+// The velocity shaders, behind the ones gpu_init has put there.
+static void gpu_init_gv(uint8_t *addr)
+{
+    const uint32_t *code[4] = { gv8_code, gvc8_code, warp8g_code, gvz8_code };
+    const uint32_t nw[4] = { GV8_NWORDS, GVC8_NWORDS, WARP8G_NWORDS, GVZ8_NWORDS };
+    uint32_t off = g_sh8_end;
+    if (!g_sh8_ok || !gv_armed() || g_gpu_sz != GPU_SZ) return;
+    int vok = 1;
+    for (int i = 10; i < 14; i++) {
+        if (off + nw[i - 10] * 4 > DCB8_OFF) { vok = 0; break; }
+        memcpy(addr + off, code[i - 10], nw[i - 10] * 4);
+        g_sh8_off[i] = off;
+        off = (off + nw[i - 10] * 4 + 0xFFu) & ~0xFFu;
+    }
+    lg("gpu_init: velocity shaders %s, end 0x%x (limit 0x%x)\n", vok ? "ok" : "DO NOT FIT: velocity off", off, DCB8_OFF);
+    if (vok) {
+        gv_rsrc_gv8[0] = GV8_RSRC1; gv_rsrc_gv8[1] = GV8_RSRC2;
+        gv_rsrc_gvc8[0] = GVC8_RSRC1; gv_rsrc_gvc8[1] = GVC8_RSRC2;
+        gv_rsrc_warp8g[0] = WARP8G_RSRC1; gv_rsrc_warp8g[1] = WARP8G_RSRC2;
+        gv_set_shaders(addr, g_sh8_off[10], g_sh8_off[11], g_sh8_off[12], g_sh8_off[13]);
+        gv_pairs_set_pcopy(g_sh8_off[16], PCOPY8_RSRC1, PCOPY8_RSRC2);   // motion pairs, pairs_full
+        if (gv_cam_mv_on()) {   // camnet: xcam8 after the velocity shaders, only with /data/bb_probe/cam_mv
+            if (off + XCAM8_NWORDS * 4 <= DCB8_OFF) {
+                memcpy(addr + off, xcam8_code, XCAM8_NWORDS * 4);
+                g_xcam_off = off;
+                off = (off + XCAM8_NWORDS * 4 + 0xFFu) & ~0xFFu;
             }
-            lg("gpu_init: velocity shaders %s, end 0x%x (limit 0x%x)\n", vok ? "ok" : "DO NOT FIT: velocity off", off, DCB8_OFF);
-            if (vok) {
-                gv_rsrc_gv8[0] = GV8_RSRC1; gv_rsrc_gv8[1] = GV8_RSRC2;
-                gv_rsrc_gvc8[0] = GVC8_RSRC1; gv_rsrc_gvc8[1] = GVC8_RSRC2;
-                gv_rsrc_warp8g[0] = WARP8G_RSRC1; gv_rsrc_warp8g[1] = WARP8G_RSRC2;
-                gv_set_shaders((uint8_t *)addr, g_sh8_off[10], g_sh8_off[11], g_sh8_off[12], g_sh8_off[13]);
-                gv_pairs_set_pcopy(g_sh8_off[16], PCOPY8_RSRC1, PCOPY8_RSRC2);   // motion pairs, pairs_full
-                if (gv_cam_mv_on()) {   // camnet: xcam8 after the velocity shaders, only with /data/bb_probe/cam_mv
-                    if (off + XCAM8_NWORDS * 4 <= DCB8_OFF) {
-                        memcpy((uint8_t *)addr + off, xcam8_code, XCAM8_NWORDS * 4);
-                        g_xcam_off = off;
-                        off = (off + XCAM8_NWORDS * 4 + 0xFFu) & ~0xFFu;
-                    }
-                    lg("gpu_init: cam_mv shader %s, end 0x%x (limit 0x%x)\n", g_xcam_off ? "ok" : "DOES NOT FIT: cam_mv off",
-                       off, DCB8_OFF);
-                }
-            }
+            lg("gpu_init: cam_mv shader %s, end 0x%x (limit 0x%x)\n", g_xcam_off ? "ok" : "DOES NOT FIT: cam_mv off",
+               off, DCB8_OFF);
         }
     }
+}
+// The work memory of the generated frames.
+static void gpu_init_work(void)
+{
     if (g_pre_work) {
         g_work = (uint8_t *)g_pre_work;
-    } else if (!g_canvas_mode && !alone) {
+    } else if (!g_canvas_mode) {
         size_t wsz = (g_inject_on == 8) ? WORK_SZ_8 : WORK_SZ;
         g_pre_work = alloc_work_early(wsz, 3);
         g_work_garlic = (g_pre_work != NULL && g_pre_work_phys >= 0);
         if (!g_pre_work) g_pre_work = alloc_work_early(wsz, 0);
         g_work = (uint8_t *)g_pre_work;
     }
-    if (!g_work && !alone) lg("gpu_init: work memory unavailable, mode 6 disabled\n");
-    g_gpu_menu = alone;
-    g_mon = (volatile uint32_t *)((uint8_t *)addr + MON_OFF);
-    g_gpu = (uint8_t *)addr;
-    __atomic_store_n(&g_done, (volatile uint32_t *)((uint8_t *)addr + SLOT0 + 0x900), __ATOMIC_RELEASE);
-    g_gpu_state = 1;
-    pyr_cache_invalidate();
-    STAGE("gpu_init ok at %p work %p", addr, (void *)g_work);
-    lg("gpu_init: ok at %p (%s), work %p\n", addr, alone ? "for the menu" : g_pre_gpu ? "early" : "late", (void *)g_work);
+    if (!g_work) lg("gpu_init: work memory unavailable, mode 6 disabled\n");
 }
 // MENU: memory for the overlay of a start that generates nothing, while the game runs. FlexibleMemory, else DirectMemory, and
 // only where the game keeps some of it. NULL = nothing was taken.
@@ -2217,9 +2244,9 @@ static int vov_ready(void)
     const int alone = osd_alone();   // MENU: two bitmaps or one, and when the game cannot spare that, the same question again later
     void *mem = no_flex || alone ? NULL : alloc_flex_gpu(vsz, 0x10000);
     if (alone) {
-        long phys;
-        mem = menu_memory(vsz = dbl_full_vsz, 0x10000, &phys);
-        if (!mem) mem = menu_memory(vsz = min_full_vsz, 0x10000, &phys);
+        mem = menu_memory(vsz = dbl_full_vsz, 0x10000, &g_menu_phys);
+        if (!mem) mem = menu_memory(vsz = min_full_vsz, 0x10000, &g_menu_phys);
+        g_menu_va = mem; g_menu_sz = mem ? vsz : 0u;
         no_flex = 1;
     }
     if (!mem && !no_flex && !g_mem_tight) { vsz = dbl_full_vsz; mem = alloc_flex_gpu(vsz, 0x10000); }
@@ -2293,8 +2320,27 @@ static int osd_fits(void)   // a picture the overlay can be drawn on
 }
 static int cv_osd_pipeline_ok(void)
 {
-    return (g_inject_on == 8 || osd_alone()) && g_gpu_state == 1 && g_sh8_ok && g_sh8_off[15] != 0 && osd_fits() &&
+    return (g_inject_on == 8 || osd_alone()) && __atomic_load_n(&g_gpu_state, __ATOMIC_ACQUIRE) == 1 && g_sh8_ok && g_sh8_off[15] != 0 && osd_fits() &&
            !g_bench_enabled && !g_bench_offscreen;   // NOLINT(misc-redundant-expression): both are 0 macros outside bench builds
+}
+
+// MENU: both flip hooks, in front of everything of ours. A start that generates nothing holds the bitmaps only while it shows them:
+// nothing drawn for 5 s and the GPU through with the last list that had them, and the game has that memory again. On the flip thread,
+// which is the one that builds those lists; the next menu takes them anew (vov_ready). The game is not asked whether it is short:
+// it takes FlexibleMemory without a hook of ours.
+static void menu_rest(void)
+{
+    static uint64_t used;
+    uint64_t now;
+    if (!g_menu_va || !osd_alone()) return;
+    now = sceKernelGetProcessTime();
+    if (cv_osd_want()) { used = now; return; }
+    if (now - used < 5000000ull || (g_osd_done && *g_osd_done != g_osd_done_seq)) return;
+    int ready = 1;
+    if (!__atomic_compare_exchange_n(&g_vov_state, &ready, 2, 0, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) return;
+    free_dm_block(&g_menu_va, &g_menu_phys, &g_menu_sz, "menu bitmaps");
+    __atomic_store_n(&g_vov_state, 0, __ATOMIC_RELEASE);
+    lg("overlay: not shown for 5 s, its bitmaps are the game's again\n");
 }
 
 static int cv_menu_can_open(int *waiting_out)
@@ -2547,6 +2593,7 @@ static uint32_t build_dcb_post8(uint32_t *p0, uint64_t C, uint32_t w, uint32_t h
     calc_rcas_params(2u /*cur only*/, &rcas_con_bits, &rcas_flags);
     if (g_sh8_off[15]) osd_build_slot(slotb + OSD_SLOT_OFF, &osd_xy, &osd_wh, 2u /*cur only*/);
     if (!rcas_flags && !osd_wh) return 0; // nothing to draw -> zero-touch native pass-through!
+    g_osd_done = (volatile uint32_t *)(uintptr_t)lbl; g_osd_done_seq = seq;
     osd_xy = osd_xy_fit(osd_xy, w);
 
     fill_table8_wh(tb, C, C, C, w, h, pitch, tidx, seq & 1u, 0, 0, g_work, g_mon, NULL);
@@ -2970,6 +3017,7 @@ static uint32_t build_dcb_canvas_osd(uint32_t **out_mine, uint64_t C, uint32_t w
     uint64_t lbl = (uint64_t)(uintptr_t)(slotb + CV_OSD_LBL_OFF);
     uint64_t lbl2 = lbl + 8u;
     uint32_t tag = seq ? seq : 1u;
+    g_osd_done = (volatile uint32_t *)(uintptr_t)lbl; g_osd_done_seq = tag;
     *(volatile uint64_t *)(slotb + CV_OSD_LBL_OFF) = 0;
     *(volatile uint64_t *)(slotb + CV_OSD_LBL_OFF + 8u) = 0;
 
@@ -12821,6 +12869,7 @@ static int32_t flip_inner_ex(int has_wl, uint32_t workload, uint32_t count, void
         return rc_ups;
     }
 
+    menu_rest();
     const int osd_only = g_inject_on == 0 && osd_alone() && cv_osd_want();   // MENU: the overlay on the game's frame, nothing else
     if ((g_inject_on || osd_only) && g_flips >= INJECT_AFTER_FLIPS && count >= 1 && count <= (GV_MAXE - 1u) && dcb && dcbSz && index < (uint32_t)g_nbuf) {
         int dcb_valid = 1;
@@ -14019,6 +14068,7 @@ int32_t sceVideoOutSubmitFlip_hook(int32_t handle, int32_t index, uint32_t mode,
         return vr_ups;
     }
 
+    menu_rest();
     const int osd_only = g_inject_on == 0 && osd_alone() && cv_osd_want();   // MENU: as in flip_inner_ex
     if ((g_inject_on || osd_only) && (vf >= INJECT_AFTER_FLIPS || g_flips >= INJECT_AFTER_FLIPS || g_vout_fg_inited) && u_idx < (uint32_t)g_nbuf) {
         if (!hib_skip) gpu_init_step((uint32_t)handle);
@@ -15797,11 +15847,11 @@ static void pad_menu_real(PadDataRaw *pkts, int count)
         }
         // Open the menu only when pass 15, display format, and overlay memory can actually draw it.
         if ((raw_btn & combo) == combo) {
-            if (g_canvas_mode && cv_osd_pipeline_ok() && __atomic_load_n(&g_vov_state, __ATOMIC_ACQUIRE) == 0)
-                __atomic_store_n(&g_vov_req, 1, __ATOMIC_RELEASE);
             uint64_t hold_us = (uint64_t)(g_cfg.menu_hold_ms >= 500 ? g_cfg.menu_hold_ms : 3000) * 1000ull;
             if (!g_combo_t) g_combo_t = now;
             if (!g_combo_fired && osd_alone() && now - g_combo_t >= 400000ull) g_menu_ask = now + 500000ull;   // held, not a press meant for the game
+            if (g_canvas_mode && (!osd_alone() || now < g_menu_ask) && cv_osd_pipeline_ok() && __atomic_load_n(&g_vov_state, __ATOMIC_ACQUIRE) == 0)
+                __atomic_store_n(&g_vov_req, 1, __ATOMIC_RELEASE);
             if (!g_combo_fired && now > g_combo_t && now - g_combo_t >= hold_us) {
                 int waiting = 0;
                 if (!cv_menu_can_open(&waiting)) {
@@ -15817,12 +15867,12 @@ static void pad_menu_real(PadDataRaw *pkts, int count)
                 if (g_reg_deferred) { g_menu_edit.reg_mode = g_user_reg_mode; g_menu_edit.shave_mode = g_user_shave_mode; }
                 g_menu_sel = 0;
                 snprintf(g_osd_toast, sizeof(g_osd_toast), "MENU OPEN");
-                g_menu_open = 1;
+                g_menu_seen = open_said = 0;
+                open_at = g_flips + g_vo_submit_flips;
+                __atomic_store_n(&g_menu_open, 1, __ATOMIC_RELEASE);   // last: from here on the flip thread draws it
                 g_pad_prev_nav = raw_btn;
                 g_pad_rep_t = now;
                 pad_swallow(pkts, count);
-                g_menu_seen = open_said = 0;
-                open_at = g_flips + g_vo_submit_flips;
             }
         } else {
             g_combo_t = 0;
@@ -15877,7 +15927,9 @@ static void pad_menu_real(PadDataRaw *pkts, int count)
         g_pad_swallow_until = now + 300000ull;
         {
             int ohz_t = __atomic_load_n(&g_out_hz, __ATOMIC_RELAXED);
-            if (g_cfg.framegen) {
+            if (g_cfg.framegen && osd_alone()) {   // MENU: switched on, and not in this start
+                snprintf(g_osd_toast, sizeof(g_osd_toast), fg_next_start() ? "FG: WITH THE NEXT START" : "FG: NOT RUNNING");
+            } else if (g_cfg.framegen) {
                 int av_t = !g_canvas_mode ? 2 : (__atomic_load_n(&cv_last_used_c236, __ATOMIC_RELAXED) ? 2 : 1);
                 snprintf(g_osd_toast, sizeof(g_osd_toast), "FG:%s X%u %dHZ",
                          av_t == 1 ? "L3" : "2.37", (unsigned)fg_eff_mult_now(), ohz_t > 0 ? ohz_t : 60);

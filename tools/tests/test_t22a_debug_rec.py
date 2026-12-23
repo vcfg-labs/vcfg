@@ -120,6 +120,7 @@ class TestT22aDebugRec(unittest.TestCase):
 
 static fg_config_t g_cfg, g_menu_edit;
 static int g_menu_open = 0, g_menu_sel = 0, g_menu_seen = 0;
+static volatile uint32_t *g_osd_done; static uint32_t g_osd_done_seq;
 static uint64_t g_osd_toast_until = 0;
 static char g_osd_toast[64];
 static char g_inert_reason[48];
