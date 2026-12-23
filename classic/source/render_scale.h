@@ -20,7 +20,8 @@ enum { RS_DATA = 1,   // two neighbouring int32, 4-byte aligned, outside an inst
        RS_IMM,        // two immediates of mov instructions
        RS_QUAD,       // two neighbouring int64
        RS_READER,     // not a size: the code that reads Unreal 4's render scale (ue_scale.h), alone in its list
-       RS_RATE };     // the same for the float of another engine (ue_scale.h, rr_)
+       RS_RATE,       // the same for the float of another engine (ue_scale.h, rr_)
+       RS_RATIO };    // the same for the number in a list of ratios (ue_scale.h, rq_)
 typedef struct {
     uintptr_t w, h;     // addresses of the two values
     uint8_t kind, seg;
@@ -35,8 +36,8 @@ static uint16_t g_rs_full[2][2] = { { 1920, 1080 }, { 0, 0 } };
 static int g_rs_cur;   // the one of this pass
 static const char *rs_kind_name(int k)
 {
-    static const char *n[7] = { "?", "data", "movabs", "imm", "quad", "reader", "rate" };
-    return n[k >= 1 && k <= 6 ? k : 0];
+    static const char *n[8] = { "?", "data", "movabs", "imm", "quad", "reader", "rate", "ratio" };
+    return n[k >= 1 && k <= 7 ? k : 0];
 }
 static uint32_t rs_u32(const uint8_t *p) { uint32_t v; memcpy(&v, p, 4); return v; }
 
@@ -385,6 +386,7 @@ static int rm_live(void);
 static int rm_ready(void);
 static int rm_known(void);
 static int rm_rate(const OrbisKernelModuleInfo *mi);
+static int rm_ratio(const OrbisKernelModuleInfo *mi);
 static void rs_log(const char *fmt, ...) __attribute__((format(printf, 1, 2)));
 static void rs_log(const char *fmt, ...)
 {
@@ -491,7 +493,7 @@ static void rs_boot(void)
         if (!g_rs_ue_read) STAGE("RENDER MODE: Unreal 4, r.ScreenPercentage %u from the running game", g_rm_pct[g_cfg.render_mode]);
         return;
     }
-    if (!g_rs_file && rm_rate(&mi)) {   // another engine that asks for its rate: no size in the game is touched
+    if (!g_rs_file && (rm_rate(&mi) || rm_ratio(&mi))) {   // another engine that asks for its rate or ratio: no size in the game is touched
         g_rs_cmd.mode = 0;
         if (g_rs_fd >= 0) { sceKernelClose(g_rs_fd); g_rs_fd = -1; }
         return;

@@ -225,10 +225,11 @@ static void rr_site(RrRate *r, const uint8_t *p, uintptr_t wlo, uintptr_t whi, i
     }
     r->other++;
 }
-// The next vmaxss x, x, [rip + d32] byte pair: 5F and a ModR/M of 05, 0D .. 3D. As rs_step, the register left open.
-static const uint8_t *rr_step(const uint8_t *a, const uint8_t *end, uint32_t *mask)
+// The next byte pair of an instruction with [rip + d32]: its opcode (5F: vmaxss x, x) and a ModR/M of 05, 0D .. 3D. As rs_step, the
+// register left open.
+static const uint8_t *rr_step(const uint8_t *a, const uint8_t *end, uint32_t opcode, uint32_t *mask)
 {
-    const uint64_t op = 0x5F5F5F5F5F5F5F5Full, rm = 0x0505050505050505ull, not_reg = 0xC7C7C7C7C7C7C7C7ull;
+    const uint64_t op = 0x0101010101010101ull * opcode, rm = 0x0505050505050505ull, not_reg = 0xC7C7C7C7C7C7C7C7ull;
     uint32_t m = 0;
     __asm__ volatile(
         "movq %3, %%xmm4\n\tpunpcklqdq %%xmm4, %%xmm4\n\tmovq %4, %%xmm5\n\tpunpcklqdq %%xmm5, %%xmm5\n\t"
@@ -248,7 +249,7 @@ static int rr_find(RrRate *r, const uint8_t *lo, const uint8_t *hi, uintptr_t wl
     if (hi - lo < 1024) return 0;
     for (const uint8_t *a = lo + 256, *end = hi - 256; a < end; a += 16) {
         uint32_t m = 0;
-        a = rr_step(a, end, &m);
+        a = rr_step(a, end, 0x5Fu, &m);
         if (!m) break;
         for (int k = 0; k < 16; k++) if (m >> k & 1u) rr_site(r, a + k - 2, wlo, whi, readable);
     }
@@ -262,6 +263,125 @@ static volatile float *rr_value(const RrRate *r, int (*readable)(uintptr_t va, s
     return *v >= 0.25f && *v <= 2.0f && *v >= r->lo && *v <= r->hi ? v : 0;
 }
 static float rr_share(int mode) { return mode == 1 ? 0.8334f : mode == 2 ? 0.75f : mode == 3 ? 0.6667f : mode == 4 ? 0.5f : 1.0f; }   // of the game's own rate; a hair above: this engine rounds down
+// A THIRD ENGINE has a list of ratios, in every pass that works at the size of the scene and where the targets are made:
+//   mov e, [obj + field]; ...; dec e; ...; cmp e, count; jae one; ...; lea a, [over]; ...; lea b, [under]; ...    size * over[e] / under[e]
+// The start-up has the number from a copy instead, mov e, [copy], and one place writes that, where the settings are applied:
+//   mov e, [obj + field]; mov [copy], e
+// There the number asked for goes into the object, mov dword [obj + field], number, and the start-up gets it as a constant. The targets
+// are made once, so this is for the next start. Everything of it has to be there, and once: every place with this list names the same
+// field or is the one start-up, the copy has no other user, nothing jumps between the two instructions or needs e after them, and the
+// list has 5/6, 3/4, 2/3 and 1/2.
+typedef struct { uintptr_t over, under, copy, boot, put; uint32_t field, n, boots, puts, uses, other, len; uint8_t num[5]; } RqRatio;
+static int rq_lea(const uint8_t *p) { return (p[0] & 0xFBu) == 0x48u && p[1] == 0x8Du && (p[2] & 0xC7u) == 0x05u; }
+static int rq_list(const int32_t *over, const int32_t *under, uint32_t count, uint8_t *num)   // num[mode] = its number in the list
+{
+    static const uint8_t want[5][2] = { { 0, 0 }, { 5, 6 }, { 3, 4 }, { 2, 3 }, { 1, 2 } };
+    for (int m = 1; m <= 4; m++) {
+        uint32_t i = 0;
+        while (i < count && !(over[i] == want[m][0] && under[i] == want[m][1])) i++;
+        if (i == count) return 0;
+        num[m] = (uint8_t)(i + 1u);
+    }
+    return 1;
+}
+// mov e, [any + d32] at p: its length, 0 = something else. e below 8.
+static uint32_t rq_load(const uint8_t *p, uint32_t e, uint32_t *field)
+{
+    const uint32_t rex = p[0] == 0x41u, sib = (p[rex + 1u] & 7u) == 4u;
+    if (p[rex] != 0x8Bu || p[rex + 1u] >> 6 != 2u || (p[rex + 1u] >> 3 & 7u) != e || (sib && p[rex + 2u] != 0x24u)) return 0;
+    *field = rs_u32(p + rex + 2u + sib);
+    return rex + sib + 6u;
+}
+// p: a lea with [rip + d32]. At least 256 bytes on both sides can be read.
+static void rq_site(RqRatio *r, const uint8_t *p, uintptr_t wlo, uintptr_t whi, int (*readable)(uintptr_t va, size_t len))
+{
+    const uint8_t *q = p + 7, *c = 0, *dec = 0;
+    if (!rq_lea(p)) return;
+    while (q <= p + 16 && !rq_lea(q)) q++;
+    if (q > p + 16) return;
+    uintptr_t over = rs_rip(p), under = rs_rip(q);
+    const uintptr_t far = over < under ? under - over : over - under;
+    if (far < 16u || far > 256u || (over & 3u) || (far & 3u)) return;
+    for (int d = 5; d <= 16 && !c; d++) if (p[-d] == 0x83u && p[1 - d] >> 3 == 0x1Fu && (p[3 - d] | 4) == 0x77) c = p - d;   // cmp e, count; jae / ja
+    if (!c || c[2] > 64u) return;
+    const uint32_t e = c[1] & 7u, count = c[2];   // ja: one more, not needed
+    if (!readable(over, 4u * count) || !readable(under, 4u * count)) return;
+    if (!rq_list((const int32_t *)over, (const int32_t *)under, count, r->num)) {
+        if (!rq_list((const int32_t *)under, (const int32_t *)over, count, r->num)) return;
+        const uintptr_t t = over; over = under; under = t;
+    }
+    // this is the list: from here on a place that does not fit is one too many
+    if (r->over && (r->over != over || r->under != under)) { r->other++; return; }
+    r->over = over; r->under = under;
+    for (int d = 2; d <= 16 && !dec; d++) if (c[-d] == 0xFFu && c[1 - d] == (0xC8u | e)) dec = c - d;
+    for (int d = 6; dec && d <= 48; d++) {
+        const uint8_t *m = dec - d;
+        uint32_t field;
+        if (m[0] == 0x8Bu && m[1] == (0x05u | e << 3)) {
+            const uintptr_t t = (uintptr_t)m + 6u + (uintptr_t)(intptr_t)(int32_t)rs_u32(m + 2);
+            if (t < wlo || t >= whi || (t & 3u) || (m[-1] & 0xF0u) == 0x40u) continue;
+            r->copy = t; r->boot = (uintptr_t)m; r->boots++;
+            return;
+        }
+        if (!rq_load(m, e, &field) || (field & 3u) || field >= 0x10000u) continue;
+        if (r->n && r->field != field) break;
+        r->field = field; r->n++;
+        return;
+    }
+    r->other++;
+}
+// The copy's users in [lo, hi), and the place that writes it.
+static void rq_uses(RqRatio *r, const uint8_t *lo, const uint8_t *hi)
+{
+    for (const uint8_t *p = lo + 16; p < hi - 32; p++) {
+        const uint32_t left = (uint32_t)(r->copy - (uintptr_t)p - 4u) - rs_u32(p);   // bytes of the instruction behind its d32
+        if (left > 4u || (p[-1] & 0xC7u) != 0x05u) continue;
+        r->uses++;
+        const uint32_t e = p[-1] >> 3 & 7u;
+        uint32_t field, d = 8;   // the longest: an instruction may begin with 41
+        if (left || p[-2] != 0x89u) continue;
+        while (d >= 6u && (rq_load(p - 2 - d, e, &field) != d || field != r->field)) d--;
+        const uint8_t *next = p + 4 + ((p[4] & 0xFEu) == 0x40u);
+        if (d < 6u || next[0] != 0x8Bu || (next[1] >> 3 & 7u) != e || next[1] >> 6 == 3u) continue;
+        r->put = (uintptr_t)p - 2u - d; r->len = d + 6u; r->puts++;
+    }
+    for (const uint8_t *p = lo + 16; r->put && p < hi - 32; p++) {   // jumps between the two
+        uintptr_t t = 0;
+        if (p[0] == 0xE9u || (p[-1] == 0x0Fu && (p[0] & 0xF0u) == 0x80u)) t = (uintptr_t)p + 5u + (uintptr_t)(intptr_t)(int32_t)rs_u32(p + 1);
+        else if (p[0] == 0xEBu || (p[0] & 0xF0u) == 0x70u) t = (uintptr_t)p + 2u + (uintptr_t)(intptr_t)(int8_t)p[1];
+        if (t > r->put && t < r->put + r->len && ((uintptr_t)p < r->put || (uintptr_t)p >= r->put + r->len)) r->other++;
+    }
+}
+static int rq_find(RqRatio *r, const uint8_t *lo, const uint8_t *hi, uintptr_t wlo, uintptr_t whi, int (*readable)(uintptr_t va, size_t len))   // 1 = found
+{
+    memset(r, 0, sizeof(*r));
+    if (hi - lo < 1024) return 0;
+    for (const uint8_t *a = lo + 256, *end = hi - 256; a < end; a += 16) {
+        uint32_t m = 0;
+        a = rr_step(a, end, 0x8Du, &m);
+        if (!m) break;
+        for (int k = 0; k < 16; k++) if (m >> k & 1u) rq_site(r, a + k - 1, wlo, whi, readable);
+    }
+    if (r->n < 2u || !r->boots || r->other) return 0;   // the second look is for this engine only
+    rq_uses(r, lo, hi);
+    return r->puts && r->uses == 2u && !r->other;   // the start-up and the writer, nobody else
+}
+static int rq_write(const RqRatio *r, int mode, int prot)   // both places or none: both pages are open before the first byte changes
+{
+    uint8_t b[16] = { 0 }, c[6] = { 0 };
+    const uint8_t *p = (const uint8_t *)r->put;
+    const uint32_t rex = p[0] == 0x41u, head = r->len - 6u;
+    memcpy(b, p, head);
+    b[rex] = 0xC7u; b[rex + 1u] &= 0xC7u;       // mov e, [obj + field] -> mov dword [obj + field], number
+    b[head] = r->num[mode];
+    b[head + 4u] = 0x66u; b[head + 5u] = 0x90u;
+    c[0] = (uint8_t)(0xB8u | (((const uint8_t *)r->boot)[1] >> 3 & 7u));   // mov e, [copy] -> mov e, number
+    c[1] = r->num[mode]; c[5] = 0x90u;
+    int ok = (prot & 2) || (sceKernelMprotect((void *)r->put, r->len, VM_PROT_ALL) == 0 && sceKernelMprotect((void *)r->boot, 6, VM_PROT_ALL) == 0);
+    if (ok) ok = us_put(r->put, b, r->len, 2) && us_put(r->boot, c, 6, 2);
+    if (!(prot & 2)) { sceKernelMprotect((void *)r->put, r->len, prot); sceKernelMprotect((void *)r->boot, 6, prot); }   // code does not stay writable
+    return ok;
+}
 /* end ue scale core */
 
 static const uint8_t *g_us_base;
@@ -281,6 +401,20 @@ static int rr_scan(const OrbisKernelModuleInfo *mi)
         if (mi->segmentInfo[s].prot & 2) { wlo = (uintptr_t)mi->segmentInfo[s].address; whi = wlo + mi->segmentInfo[s].size; }
     const int ok = rr_find(&g_rr, text, text + rs_readable((uintptr_t)text, mi->segmentInfo[0].size, vcfg_va_readable), wlo, whi, vcfg_va_readable);
     rs_log("render rate: %u places, %u others, field 0x%x, %u us\n", g_rr.n, g_rr.other, g_rr.field, (unsigned)(sceKernelGetProcessTime() - t0));
+    return ok;
+}
+static RqRatio g_rq;
+static int rq_scan(const OrbisKernelModuleInfo *mi)
+{
+    const uint64_t t0 = sceKernelGetProcessTime();
+    const uint8_t *text = (const uint8_t *)mi->segmentInfo[0].address;
+    uintptr_t wlo = 0, whi = 0;
+    for (uint32_t s = 1; s < mi->segmentCount && s < 4u; s++)
+        if (mi->segmentInfo[s].prot & 2) { wlo = (uintptr_t)mi->segmentInfo[s].address; whi = wlo + mi->segmentInfo[s].size; }
+    const int ok = rq_find(&g_rq, text, text + rs_readable((uintptr_t)text, mi->segmentInfo[0].size, vcfg_va_readable), wlo, whi, vcfg_va_readable);
+    rs_log("list of ratios: %u places, %u start-up, %u others, field 0x%x, %u writers, %u uses of the copy, put 0x%08llx boot 0x%08llx, %u us\n", g_rq.n, g_rq.boots, g_rq.other,
+           g_rq.field, g_rq.puts, g_rq.uses, (unsigned long long)(g_rq.put ? g_rq.put - (uintptr_t)text + 0x400000u : 0u),
+           (unsigned long long)(g_rq.boot ? g_rq.boot - (uintptr_t)text + 0x400000u : 0u), (unsigned)(sceKernelGetProcessTime() - t0));
     return ok;
 }
 static void us_bytes(uintptr_t at, uintptr_t end)   // up to 32 bytes of code as text: a reader of another shape can be read from a log
