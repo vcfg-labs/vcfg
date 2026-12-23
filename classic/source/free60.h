@@ -15,6 +15,7 @@
 #define F60_RING    16u
 #define F60_SPARE   2000        // us the slowest frame is finished before its refresh
 #define F60_SPAN    64u         // frames; the slowest of the last one to two spans counts
+#define F60_GAP     250000u     // us between two frames: the game has stood still, or was away; f60_need takes a shorter hitch
 #define F60_MOVES   .02f        // change of the picture (canvas_live.h, luminance distance) that says the camera moves
 enum { F60_OFF = 0, F60_BEAT = 1, F60_LOOSE = 2 };   // the switch: 2 = the start of the game's frames is never moved
 typedef struct {
@@ -23,11 +24,12 @@ typedef struct {
     int64_t most[2];                 // the longest any frame needed, this span and the one before
     uint32_t span, m;                // frames in this span; generated frames in front of the last one
     uint32_t lag, known;             // see above; known: 1 measured, 2 the engine averages its clock: no beat helps
-    float xy[3], yy[3], last_m;      // the measurement for lag 0, 1, 2
+    float xy[3], yy[3], xx, last_m;  // the measurement for lag 0, 1, 2
     uint32_t last_seq;
     int on;                          // the free way runs
-    uint32_t own_us, per_us, row, back;   // the game's own time per frame while it is held; its time per frame on the free way
-    uint64_t next_us, on_us;         // not entered before; entered at
+    uint32_t own_us, per_us, row;    // the game's own time per frame while it is held; its time per frame on the free way
+    uint32_t good, back;             // frames that were faster than the pairs of today since it was entered; tries in vain in a row
+    uint64_t next_us, seen_us;       // not entered before; the last frame
 } Free60;
 typedef struct {
     uint64_t now, real, done;        // now; the refresh that shows the frame before, and when the GPU was through with it (0 = not known)
@@ -40,6 +42,7 @@ static inline void f60_fresh(Free60 *f) { f->lat = 0; for (int i = 0; i < 2; i++
 static inline void f60_again(Free60 *f)
 {
     for (int h = 0; h < 3; h++) f->xy[h] = f->yy[h] = 0.f;
+    f->xx = 0.f;
     f->known = f->back = 0u; f->next_us = 0;
     f60_fresh(f);
 }
@@ -68,8 +71,8 @@ static inline uint32_t f60_plan(Free60 *f, uint32_t n, const F60In *in)
     f60_need(f, n, in->done, in->vb_us);
     uint64_t c = f60_start(f, n - f->lag);
     int64_t vb = in->vb_us, e0, e1;
-    if (!c || !in->real || c > in->now || (int64_t)(in->real - in->now) > 8 * vb || (int64_t)(in->now - in->real) > 8 * vb) {
-        f60_fresh(f);                                                // a gap: a new start
+    if (!c || !in->real || c > in->now || (int64_t)(in->real - in->now) > 8 * vb || (int64_t)(in->now - in->real) > (int64_t)F60_GAP) {
+        f60_fresh(f);                                                // no time to go by
         return f->m = 1u;
     }
     uint64_t next = in->real + in->vb_us, at = in->now - in->vb_us / 4u;   // ready is an average: a refresh is given up only when it is missed by more
@@ -102,13 +105,15 @@ static inline int f60_motion(Free60 *f, uint32_t n, float m)
         float a = (float)(s0 - s1), c = (float)(s1 - s2), y = (a - c) / (a + c);
         f->xy[h] += x * y - f->xy[h] / 256.f; f->yy[h] += y * y - f->yy[h] / 256.f;
     }
+    f->xx += x * x - f->xx / 256.f;
     for (uint32_t h = 0; h < 3u; h++) {
         if (f->yy[h] < 2.f) return 0;                                  // about 20 changes between one and two refreshes
         float s = f->xy[h] / f->yy[h];
         if (s > best) { best = s; b = h; }
     }
     uint32_t was_lag = f->lag, was = f->known;
-    if (best < .2f) { if (f->yy[0] > 6.f) f->known = 2u; }
+    if (best < .2f) { if (f->yy[0] > 6.f && f->xx < f->yy[0]) f->known = 2u; }   // an even change over uneven intervals
+    else if (f->xy[b] * f->xy[b] < 2.f * f->xx) return 0;              // by chance: cuts and flashes, a film
     else if (b == f->lag || best > f->xy[f->lag] / f->yy[f->lag] + .3f) { f->lag = b; f->known = 1u; }
     if (f->lag != was_lag) f60_fresh(f);
     return f->lag != was_lag || f->known != was;                         // something to say in the log
@@ -116,22 +121,30 @@ static inline int f60_motion(Free60 *f, uint32_t n, float m)
 // Once per real frame: dt since the frame before, held: how long the plugin held the game in it. Returns 1 while the game runs free.
 static inline int f60_regime(Free60 *f, uint64_t now, uint32_t dt_us, uint32_t held_us, uint32_t vb_us)
 {
-    if (dt_us > 100000u) return f->on;                                 // loading, a menu of the console
+    uint64_t gap = now - f->seen_us;
+    f->seen_us = now;
+    if (gap > F60_GAP) {   // a pause, a loading, the menu of the console: as the first start. By the time it runs again every start[] is a new one
+        f->on = 0; f->own_us = f->row = 0u;
+        if (f->known != 2u || f->back < 2u) f->next_us = 0;            // a clock that was found averaged twice is the engine's own
+        return 0;
+    }
     if (!f->on) {
         uint32_t own = dt_us > held_us ? dt_us - held_us : 0u;
         f->own_us = f->own_us ? (f->own_us * 7u + own) / 8u : own;
         f->row = f->own_us + vb_us / 8u < 2u * vb_us ? f->row + 1u : 0u;    // 2 ms of room under the pairs of today
         if (f->row < 24u || now < f->next_us) return 0;
-        if (f->known == 2u) f60_again(f);                              // measured again
-        f->on = 1; f->on_us = now; f->per_us = f->row = 0u;
+        if (f->known == 2u) { uint32_t b = f->back; f60_again(f); f->back = b; }   // measured again
+        f->on = 1; f->per_us = f->row = f->good = 0u;
         f60_fresh(f);
         return 1;
     }
     f->per_us = f->per_us ? (f->per_us * 15u + dt_us) / 16u : dt_us;
     f->row = f->per_us > 2u * vb_us - vb_us / 10u || f->known == 2u ? f->row + 1u : 0u;   // under 31.5 fps: nothing won
+    f->good += !f->row && f->good < 2u * 60u;
     if (f->row < 60u) return 1;
-    f->back = now - f->on_us > 60000000ull && f->known != 2u ? 0u : f->back < 5u ? f->back + 1u : 5u;
-    f->next_us = now + (f->known == 2u ? 600000000ull : 10000000ull << f->back);
+    if (f->known == 2u) f->next_us = now + (30000000ull << (f->back < 4u ? ++f->back : 4u));   // 1 .. 8 minutes
+    else if (f->good == 2u * 60u) { f->back = 0u; f->next_us = 0; }     // it had worked: another scene now, a film, a loading
+    else f->next_us = now + (10000000ull << (f->back = f->back ? 2u : 1u));   // tried in vain: 20 s, 40 s
     f->on = 0; f->own_us = f->row = 0u;
     return 0;
 }
