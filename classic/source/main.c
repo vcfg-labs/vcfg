@@ -9012,6 +9012,7 @@ static void hz_io_tick(uint64_t now)
 }
 
 static int rm_row(int want, int *boot);   // render_mode.h
+static void rm_words(char *out, size_t cap, int want, int boot);
 static int ua_row(int want, int *boot);   // uncap_auto.h
 static int g_mr_hold;   // menu_restart.h, for the menu: 0 no restart offered, 1 offered, 2 its button is held
 // Option status (opt_status.h) from the settings c and the state the flip hooks copied (g_st_*) or keep anyway.
@@ -9054,6 +9055,7 @@ static void opt_state_now(const fg_config_t *c, OptState *s)
     s->slotplan = __atomic_load_n(&g_slotplan, __ATOMIC_RELAXED);
     s->render_mode = c->render_mode;
     s->rm = rm_row(c->render_mode, &s->rm_boot);
+    rm_words(s->rm_text, sizeof(s->rm_text), c->render_mode, s->rm_boot);
     s->uncap_auto = c->uncap_auto;
     s->uc = ua_row(c->uncap_auto, &s->uc_boot);
     s->hold = g_mr_hold;
@@ -16178,6 +16180,7 @@ s32 attr_public __attribute__((force_align_arg_pointer)) plugin_load(s32 argc, c
     g_is_neo = sceKernelIsNeoMode() ? 1 : 0;
     g_t_is_neo = (uint32_t)g_is_neo;
     check_title_version_upgrade();
+    gv_half_wide = g_is_neo;              // render_mode.h: checkerboard scenes
     crash_old_snapshot();
     load_early_adapt_cfg();
     if (vcfg_in_family(g_title_id, "CUSA11456")) reg_defer_marker(0, 0, 0);   // once per boot; written again only on a deferral

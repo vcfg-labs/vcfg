@@ -33,6 +33,7 @@
 #define UPS_OUT_W 1920u
 #define UPS_OUT_H 1080u
 #define UPS_BUF_BYTES 0x800000u        // 1920 x 1088 x 4 rounded up to the 64 KB grid, both tilings
+#define UPS_BUF_NEO 0x900000u          // the same on a PS4 Pro: tiled surfaces there are padded to 2048 x 1152
 #define UPS_KEEP_FREE 0x4000000u       // DirectMemory left to the game
 #define UPS_KEEP_FLEX (16u << 20)      // SHARED: FlexibleMemory left to the game
 #define UPS_FRONT_MAX 4u               // the most game buffers FRONT stands in for (4 x 8 MB)
@@ -50,6 +51,8 @@
 _Static_assert(UPS4_NWORDS * 4u <= UPS_SLOTS_OFF, "ups4 fits in front of the slots");
 _Static_assert(UPS_SLOTS_OFF + UPS_SLOTS * UPS_SLOT_BYTES <= UPS_CTL_BYTES, "the slots fit the control block");
 _Static_assert(UPS_HEAD_DW + 128u <= UPS_DCB_DW, "our pass + the longest flip tail fit a slot");
+
+static uint32_t ups_buf_bytes(void) { return g_is_neo > 0 ? UPS_BUF_NEO : UPS_BUF_BYTES; }
 
 typedef struct { int on; uint32_t c100; } UpsCfg;
 
@@ -186,8 +189,8 @@ static uint8_t *ups_control(void)
 static void ups_memory_back(void *m, long phys, uint32_t n)
 {
     own_alloc_inc();
-    sceKernelMunmap(m, (size_t)n * UPS_BUF_BYTES);
-    sceKernelReleaseDirectMemory(phys, (size_t)n * UPS_BUF_BYTES);
+    sceKernelMunmap(m, (size_t)n * ups_buf_bytes());
+    sceKernelReleaseDirectMemory(phys, (size_t)n * ups_buf_bytes());
     own_alloc_dec();
 }
 // DirectMemory the display can show, from the top of the game's range. NULL = nothing is kept.
@@ -211,7 +214,7 @@ static void *ups_direct(size_t need, long *phys_out)
 // n buffers of 8 MB in the game's DirectMemory and the control block with the shader. NULL = nothing is kept.
 static void *ups_memory(uint32_t n, long *phys, uint8_t **ctl)
 {
-    void *m = ups_direct((size_t)n * UPS_BUF_BYTES, phys);
+    void *m = ups_direct((size_t)n * ups_buf_bytes(), phys);
     *ctl = m ? ups_control() : NULL;
     if (m && !*ctl) { ups_memory_back(m, *phys, n); m = NULL; }
     return m;
@@ -301,7 +304,7 @@ static void ups_place(void)
     int in = g_canvas_mode && g_cv_np == NP_ALL && !g_cv_lite;
     if (in == g_ups.pooled && g_buf[0] == (uint64_t)(uintptr_t)g_ups.fdst[0]) return;
     for (uint32_t i = 0; i < g_ups.fn; i++) {
-        g_ups.fdst[i] = in ? (uint8_t *)(uintptr_t)np : g_ups.mem + (size_t)i * UPS_BUF_BYTES;
+        g_ups.fdst[i] = in ? (uint8_t *)(uintptr_t)np : g_ups.mem + (size_t)i * ups_buf_bytes();
         g_buf[i] = (uint64_t)(uintptr_t)g_ups.fdst[i];
     }
     if (!in) g_prev2_idx = g_prev_idx = 0xFFFFFFFFu;
@@ -437,10 +440,11 @@ static void ups_front_register(int32_t handle, int32_t start, void *const **addr
         UpsCfg c = ups_parse(ups_flag(t, sizeof(t)));
         if (!c.on) return;
         (void)tile_idx_now();                      // learns the console kind on first use
-        size_t need = (size_t)num * UPS_BUF_BYTES, av = dm_avail(0x200000u);
+        size_t need = (size_t)num * ups_buf_bytes(), av = dm_avail(0x200000u);
         long phys = 0;
         uint8_t *ctl = NULL;
-        void *m = g_is_neo > 0 || av < need + UPS_KEEP_FREE ? NULL : ups_memory((uint32_t)num, &phys, &ctl);
+        // a Pro: only for a size the menu's row has chosen. Above 1080p VideoOut enlarges the game's own set there; ours is for the net
+        void *m = (g_is_neo > 0 && !g_ups_auto) || av < need + UPS_KEEP_FREE ? NULL : ups_memory((uint32_t)num, &phys, &ctl);
         size_t fa = 0;
         if (!m && g_is_neo <= 0 && g_safe) {
             if (((int32_t (*)(size_t *))(void *)sceKernelAvailableFlexibleMemorySize)(&fa) == 0 && fa >= need + UPS_KEEP_FLEX) ctl = ups_control();
@@ -459,7 +463,7 @@ static void ups_front_register(int32_t handle, int32_t start, void *const **addr
     }
     if ((uint32_t)num > g_ups.fmax) return;
     g_ups.pooled = 0;                              // the next flip decides again (ups_place)
-    for (int32_t i = 0; i < num; i++) { g_ups.fsrc[i] = (*addresses)[i]; g_ups.fdst[i] = g_ups.mem + (size_t)i * UPS_BUF_BYTES; }
+    for (int32_t i = 0; i < num; i++) { g_ups.fsrc[i] = (*addresses)[i]; g_ups.fdst[i] = g_ups.mem + (size_t)i * ups_buf_bytes(); }
     g_ups.fgame = *a;
     g_ups.fgame.height = ups_rows(a->width, a->height);
     g_ups.small = 0u;

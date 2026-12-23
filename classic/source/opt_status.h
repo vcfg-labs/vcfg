@@ -144,6 +144,7 @@ typedef struct {
         uncap_auto,      // "Unlock FPS" as set
         uc, uc_boot,     // OPT_UC_*; what this start was made with
         hold;            // menu_restart.h: 0 no restart from the menu, 1 there is one, 2 its button is held
+    char rm_text[40];    // Render scale in a game that is not 1920x1080 (PS4 Pro): what the row says with the real sizes, "" = the words below
 } OptState;
 #define FG_MULT_AUTO 5   // as main.c: the slot planner chooses the multiplier per frame
 
@@ -399,14 +400,14 @@ static inline OptStat opt_render(const OptState *s)
     if (s->rm == OPT_RM_WAIT) return m ? opt_stat(OPT_READY, "switched on, waiting for the game") : opt_stat(OPT_OFF, "");
     if (s->rm == OPT_RM_SOON) return opt_stat(OPT_READY, "changes in the running game");
     if (m && s->rm == OPT_RM_NONE) return opt_stat(OPT_INERT, "does not work in this game, set Off");
-    if (m != s->rm_boot) return opt_stat(OPT_READY, m ? "restart the game to use it" : "restart the game to switch it off");
+    if (m != s->rm_boot) return opt_stat(OPT_READY, m ? s->rm_text[0] ? s->rm_text : "restart the game to use it" : "restart the game to switch it off");
     if (!m) return opt_stat(OPT_OFF, "");
     switch (s->rm) {
     case OPT_RM_TRY: return opt_stat(OPT_READY, "testing, play on for about a minute");
     case OPT_RM_NEXT: return opt_stat(OPT_LIMITED, "no effect yet, restart to try again");
     case OPT_RM_NOSIZE: return opt_stat(OPT_INERT, "not at this size, choose another one");
     case OPT_RM_NOMEM: return opt_stat(OPT_LIMITED, "works, but no memory for a sharp image");
-    case OPT_RM_ON: return opt_stat(OPT_ACTIVE, size[m]);
+    case OPT_RM_ON: return opt_stat(OPT_ACTIVE, s->rm_text[0] ? s->rm_text : size[m]);
     case OPT_RM_STEP: return opt_stat(OPT_READY, "1280x720 works, restart for 960x540");
     case OPT_RM_NOHALF: return opt_stat(OPT_LIMITED, "960x540 not possible, draws 1280x720");
     default: return opt_stat(OPT_READY, "restart the game to use it");
