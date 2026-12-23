@@ -761,6 +761,8 @@ B22_NEW_DEFS = {
 }
 # word hashes of the shaders changed since 36c863fa: 2.37-beta22, head 3b6beaa + review round 4; a mismatch = regenerated
 # or edited shader: update the pin together with the reason
+# renewed for the specks in moving branches: the still-overlay rule (gmv flags bit 8) acts only where still_history4 proves
+# a still overlay. The 8 forms of pc_out / gmv_gather / c2_out, screen_gather and tr_gather_fast (+ _720), zero_q, tr_mix_mask
 B22_CHANGED_SHADERS = {
     "block0_down0": "98d915691397", "block1_down0": "eea61093fcc4", "block1_down1": "08be4514d2eb",
     "block1_head": "57c1b1b9a31a", "block1_res0": "25737bf73af3", "block1_res1": "70304b394c7d",
@@ -772,14 +774,14 @@ B22_CHANGED_SHADERS = {
     "block2_res6": "0456c7e55bf5", "block2_res7": "f3c250174fc9", "block3_down1": "cf34b59b7ee7",
     "block3_res0": "b7b19438bf85", "block3_res1": "0a56d9d0d43e", "block3_res2": "cae106839a9f",
     "block3_res3": "39783ffcd4d8", "block3_res4": "87449f008c87", "block3_res5": "a2c2a24ba98b",
-    "block3_res6": "883717a19301", "block3_res7": "9480f4dacc4d", "c2_out": "17ecce70823a",
-    "c2_out_720": "847aee057798", "depth_near": "00dbbc9b8d85", "gmv_gather": "ae430b5382cc",
-    "gmv_gather_720": "e5eff9c47bca", "gmv_resolve": "53a2ce8b9dd5", "gmv_splat": "f4e9063af35d",
+    "block3_res6": "883717a19301", "block3_res7": "9480f4dacc4d", "c2_out": "bca849e4b154",
+    "c2_out_720": "12de10c3c6a0", "depth_near": "00dbbc9b8d85", "gmv_gather": "0d035dcbfe9d",
+    "gmv_gather_720": "41c93c9b93fa", "gmv_resolve": "53a2ce8b9dd5", "gmv_splat": "f4e9063af35d",
     "gmv_splat_w": "c8a14c9c0081", "hud_anchor": "708abc945646", "pc_cell": "4b88e96f4c01", "pc_feat": "8cd6c8795c71",
-    "pc_feat_y": "fc47e693937e", "pc_out": "0340877d1534", "pc_out_720": "7293cc4a0d1f",
-    "pc_out_720_y": "3652ae9b7261", "pc_out_y": "821bc268cd86", "screen_gather": "4b2b651adede",
-    "screen_gather_720": "879981235a95", "tr_gather_fast": "673c11fa9270", "tr_gather_fast_720": "d45fff2bef94",
-    "tr_mix_mask": "2d60893bd236", "zero_q": "9199dc91b6a4",
+    "pc_feat_y": "fc47e693937e", "pc_out": "0de1e10c8dd3", "pc_out_720": "1d30523281fd",
+    "pc_out_720_y": "da1766fa84bf", "pc_out_y": "a9ce82156dea", "screen_gather": "55e605908397",
+    "screen_gather_720": "c1b19a63f2d4", "tr_gather_fast": "90f6b0deb7ad", "tr_gather_fast_720": "6a54e95c08c2",
+    "tr_mix_mask": "4cce7d2127c3", "zero_q": "802bd74a048c",
 }
 B22_CHANGED_DEFS = {
     "CV_720_COUNT", "CV_CODE_ALL_BYTES", "CV_CODE_HY_BYTES", "CV_COUNT", "CV_DEPTH_A_OFFSET",

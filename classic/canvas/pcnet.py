@@ -1483,7 +1483,7 @@ def pc_out(k, s):
                 wn[n] = kept
             tot = k.fs(tot, rem)
         tot = _hud_drop(k, s, pts, names, wn, tot)
-    from emit import subfix_source_drop, subfix_dest_core, _sf_mad3, _sf_max
+    from emit import subfix_source_drop, subfix_dest_core, subfix_still, _sf_mad3, _sf_max
     g2_sf = k.v(f'extractelement <4 x i32> {k.desc(s["gtable"] + 128)},i32 0')
     subfix = k.compare('ne', k.op('and', g2_sf, 256), 0)
     b1x, b1y = g['b1']
@@ -1495,10 +1495,15 @@ def pc_out(k, s):
     sf_in_lbl = f'hj{k.blocks}' if HUDFIX else 'infer'
     k.e(f'  br i1 {sf_active},label %sf_pc,label %sf_pc_done')
     k.e('sf_pc:')
+    # a source is dropped only where the history of its cell proves a still overlay
+    cell_at = lambda qx, qy: (k.op('lshr', _near(k, qx, FW), 2), k.op('lshr', _near(k, qy, FH), 2))  # noqa: E731
+    shA = k.fm(shA, subfix_still(k, *cell_at(b1x, b1y), gone=True))
+    shB = k.fm(shB, subfix_still(k, *cell_at(q1x, q1y)))
     c_a1 = _rgb(k, 'a', b1x, b1y)
     c_b1 = _rgb(k, 'b', q1x, q1y)
     dab_pc = _sf_mad3(k, c_a1, c_b1)
-    run_sfc = k.compare('ogt', dab_pc, f(.025), 'float')
+    run_sfc = k.op('and', k.compare('ogt', dab_pc, f(.025), 'float'),
+                   k.compare('ogt', _sf_max(k, shA, shB), f(0), 'float'), 'i1')
     k.e(f'  br i1 {run_sfc},label %sf_pc_conf,label %sf_pc_done')
     k.e('sf_pc_conf:')
     au_pc = k.fm(k.fa(b1x, f(.5)), f(1 / FW))
@@ -1585,6 +1590,7 @@ def pc_out(k, s):
     bv_d = k.fm(k.fa(q1y, f(.5)), f(1 / FH))
     rgb_d, d_lbl = subfix_dest_core(k, s, u, v, k.channel(cf, 0), k.channel(cf, 1), au_d, av_d, bu_d, bv_d,
                                     rgb, d0_st['v'], b0['c'], sf_mov, 'sf_pc_dest', '_pc', has_box4=False,
+                                    still=lambda: subfix_still(k, k.op('lshr', x, 2), k.op('lshr', y, 2)),
                                     rgb_fn=lambda side, su, sv: _rgb_uv(k, side, su, sv))
     k.e('  br label %sf_pc_dest_done')
     k.e('sf_pc_dest_done:')

@@ -1337,11 +1337,14 @@ def zero_q(k,s):
         k.e('zq_sf:')
         mask_q=k.channel(k.tex('edge_guide',x,y,mask=7),2)
         d_q=[k.channel(field,c) for c in range(4)]
-        da_q,db_q,nt_q=subfix_quarter_eval(k,s,x,y,d_q,mask_q,k.fs(f(1),mask_q),flow_mode='corrected',hist_ch2=True)
+        da_q,db_q,nt_q,ga,gb=subfix_quarter_eval(k,s,x,y,d_q,mask_q,k.fs(f(1),mask_q),flow_mode='corrected',hist_ch2=True)
         sd_q=k.fs(da_q,db_q)
         sd_i=k.fn('floor',k.fa(k.fa(k.fm(k.clampf(sd_q,-1,1),f(15)),f(15)),f(.5)))
         nt_i=k.fn('floor',k.fa(k.fm(k.clampf(nt_q,0,1),f(15)),f(.5)))
+        # + 512 / 1024: a still overlay at the source of A / B (integers up to 2047 are exact in FP16)
         packed=k.fa(k.fm(nt_i,f(32)),sd_i)
+        packed=k.fa(packed,k.sel(k.compare('ogt',ga,f(.5),'float'),f(512),f(0)))
+        packed=k.fa(packed,k.sel(k.compare('ogt',gb,f(.5),'float'),f(1024),f(0)))
         k.store('edge_guide4',k.op('add',k.op('shl',pos,2),3),packed)
 
 def cell_pick(k,x,y,u,v,cell,d,mask,label):
@@ -1411,7 +1414,22 @@ def _sf_mad3(k,p,q):
     d=[k.fn('fabs',k.fs(a,b)) for a,b in zip(p,q)]
     return k.fm(k.fa(k.fa(d[0],d[1]),d[2]),f(1/3))
 
-def subfix_source_drop(k,s,cf0,cf1,au,av,bu,bv,ac,bc,dab,shA,shB,w_a,w_b,*,has_hist=True,has_box4=True,has_onesided_gate=True,rgb_fn=None):
+def subfix_still(k,cx,cy,gone=False):
+    """0..1: quarter cell (cx, cy) shows a real still overlay, proven by still_history4 (hud_anchor: + up to .5 per frame
+    pair in which the cell agrees between A and B, 0 at the first one that does not; -1 = a still, textured cell that
+    changed now, counted with gone). subfix needs it: one pixel that agrees between A and B is no proof. In moving
+    branches dark falls on dark and sky on sky everywhere, and each such pixel became a speck of the unmoved frame."""
+    h=k.read('still_history4',k.op('add',k.op('mul',cy,QW),cx))
+    if gone:h=k.fn('fabs',h)
+    return k.clampf(k.fm(k.fs(h,f(.35)),f(4)),0,1)
+
+def subfix_still_uv(k,u,v,gone=False):
+    """subfix_still of the cell under texture coordinate (u, v)"""
+    cx=k.cast('fptosi',k.clampf(k.fm(u,f(QW)),0,QW-1),'float','i32')
+    cy=k.cast('fptosi',k.clampf(k.fm(v,f(QH)),0,QH-1),'float','i32')
+    return subfix_still(k,cx,cy,gone)
+
+def subfix_source_drop(k,s,cf0,cf1,au,av,bu,bv,ac,bc,dab,shA,shB,w_a,w_b,*,has_hist=True,has_box4=True,has_onesided_gate=True,rgb_fn=None,bar=None):
     """Generalized static-overlay source tap drop (bit 8 subfix) composed with 981c248 periodic-plank safety gates.
     Caller must be inside a conflict-gated branch (moving & dab > 0.025).
     has_box4=False avoids aliased a4/b4 in pc_out & c2_out (overwritten by h1/lg0/lg1) via 2-tap +-2px low-pass.
@@ -1505,8 +1523,14 @@ def subfix_source_drop(k,s,cf0,cf1,au,av,bu,bv,ac,bc,dab,shA,shB,w_a,w_b,*,has_h
         conf_981=k.clampf(k.fm(k.fs(dab,f(.045)),f(1/.045)),0,1)
         ca_1s=ca_eg if has_box4 else hf_a
         cb_1s=cb_eg if has_box4 else hf_b
-        d1a=k.fm(k.fm(conf_981,k.clampf(k.fm(k.fs(f(.035),sa_px),f(1/.020)),0,1)),k.fm(ca_1s,shA))
-        d1b=k.fm(k.fm(conf_981,k.clampf(k.fm(k.fs(f(.035),sb_px),f(1/.020)),0,1)),k.fm(cb_1s,shB))
+        # bar: the motion ramps without the still history. The 981c248 bar then also judges two-sided warps, as the
+        # bit-7 rule does with bit 8 off: a source with no proven still overlay keeps that protection
+        mA,mB=bar if bar is not None else (shA,shB)
+        d1a=k.fm(k.fm(conf_981,k.clampf(k.fm(k.fs(f(.035),sa_px),f(1/.020)),0,1)),k.fm(ca_1s,mA))
+        d1b=k.fm(k.fm(conf_981,k.clampf(k.fm(k.fs(f(.035),sb_px),f(1/.020)),0,1)),k.fm(cb_1s,mB))
+        if bar is not None:
+            da_2s=_sf_max(k,da_2s,k.fm(d1a,k.fs(f(1),d1b)))
+            db_2s=_sf_max(k,db_2s,k.fm(d1b,k.fs(f(1),d1a)))
         def _hud_hist(su,sv):
             h=k.tex('hud',su,sv,True,7)
             hv=_sf_max(k,k.channel(h,1),k.channel(h,2))
@@ -1523,7 +1547,8 @@ def subfix_quarter_eval(k,s,x,y,q,w_a,w_b,*,flow_mode='corrected',hist_ch2=True)
     """Quarter-resolution (480x270) SUB2 precomputation for zero_q -> screen_gather and tr_mix_mask -> tr_gather_fast.
     Offloads heavy flow-continuity (smooth_flow / not_thin), still_history4 pop-up appear/disappear, and smooth-plate
     source-drop logic to 1/16th pixels so 1080p output passes keep auto's wave occupancy (5w / 9w).
-    Returns (da_q, db_q, nt_q) where nt_q = not_thin * sf_mov in [0, 1]."""
+    Returns (da_q, db_q, nt_q, ga, gb): nt_q = not_thin * sf_mov * still(own cell) in [0, 1], ga / gb = still(cell of
+    qA / qB), which the 1080p passes need for their own drops."""
     u=k.fm(k.fa(k.cf(x),f(.5)),f(1/QW))
     v=k.fm(k.fa(k.cf(y),f(.5)),f(1/QH))
     au=k.fa(u,k.fm(q[0],f(1/QW)))
@@ -1533,6 +1558,8 @@ def subfix_quarter_eval(k,s,x,y,q,w_a,w_b,*,flow_mode='corrected',hist_ch2=True)
     shA=k.clampf(k.fm(k.fs(k.fm(_sf_max(k,k.fn('fabs',q[0]),k.fn('fabs',q[1])),f(4)),f(2)),f(.5)),0,1)
     shB=k.clampf(k.fm(k.fs(k.fm(_sf_max(k,k.fn('fabs',q[2]),k.fn('fabs',q[3])),f(4)),f(2)),f(.5)),0,1)
     sf_mov=_sf_max(k,shA,shB)
+    ga,gb=subfix_still_uv(k,au,av,True),subfix_still_uv(k,bu,bv)
+    shA,shB=k.fm(shA,ga),k.fm(shB,gb)
     a4_qa=k.tex('a4',au,av,True,7)
     b4_qb=k.tex('b4',bu,bv,True,7)
     b4_qa=k.tex('b4',au,av,True,7)
@@ -1613,7 +1640,7 @@ def subfix_quarter_eval(k,s,x,y,q,w_a,w_b,*,flow_mode='corrected',hist_ch2=True)
         return k.clampf(k.fm(k.fs(hv,f(.05)),f(1/.15)),0,1)
     pa_s=k.sel(two_w,f(1),_hud_h(au,av))
     pb_s=k.sel(two_w,f(1),_hud_h(bu,bv))
-    return k.fm(da_e,pa_s),k.fm(db_e,pb_s),k.fm(not_thin,sf_mov)
+    return k.fm(da_e,pa_s),k.fm(db_e,pb_s),k.fm(k.fm(not_thin,sf_mov),subfix_still(k,x,y)),ga,gb
 
 def subfix_lean_source_drop(k,au,av,bu,bv,ac,bc,dab,shA,shB,w_a,w_b):
     """Ultra-lean full-res thin-glyph / sharp-edge source drop using ONLY already-loaded T# a & T# b (0 extra SGPRs).
@@ -1729,11 +1756,12 @@ def subfix_lean_dest_core(k,x,y,rgb,nt_q,label_in,tag=''):
     out=[k.v(f'phi float [{rgb[c]},%{label_in}],[{locked[c]},%sf_lcore{tag}]') for c in range(3)]
     return out,f'sf_lcore_done{tag}'
 
-def subfix_dest_core(k,s,u,v,cf0,cf1,au,av,bu,bv,rgb,d0,b0,moving,label_in,tag='',*,has_box4=True,rgb_fn=None,a0=None):
+def subfix_dest_core(k,s,u,v,cf0,cf1,au,av,bu,bv,rgb,d0,b0,moving,label_in,tag='',*,has_box4=True,rgb_fn=None,a0=None,still=None):
     """Generalized destination steady core lock (bit 8 subfix), guarded by high-frequency local contrast
     (hf_p), min(df_a,df_b) flow continuity (0 thin-pole FG holes), and opposite-slope symmetric-crossing
     rejection (da_y*db_y >= -1e-4 & da_x*db_x >= -1e-4) so moving periodic planks never crack.
-    has_box4=False avoids aliased b4 in pc_out & c2_out via 2-tap +-2px low-pass of b."""
+    has_box4=False avoids aliased b4 in pc_out & c2_out via 2-tap +-2px low-pass of b.
+    still(): subfix_still of the cell of p."""
     dm=_sf_mad3(k,b0,rgb)
     run_c=k.op('and',k.compare('olt',d0,f(.045),'float'),k.compare('ogt',dm,f(.028),'float'),'i1')
     k.e(f'  br i1 {run_c},label %sf_core{tag},label %sf_core_done{tag}')
@@ -1775,6 +1803,7 @@ def subfix_dest_core(k,s,u,v,cf0,cf1,au,av,bu,bv,rgb,d0,b0,moving,label_in,tag='
     spd=_sf_max(k,k.fm(_sf_max(k,k.fn('fabs',cf0),k.fn('fabs',cf1)),f(8)),f(1))
     not_thin=k.clampf(k.fm(k.fs(_sf_max(k,f(12),k.fm(spd,f(.35))),_sf_min(k,df_a,df_b)),
                            k.fn('amdgcn.rcp',_sf_max(k,f(6),k.fm(spd,f(.15))))),0,1)
+    if still is not None:moving=k.fm(moving,still())
     w_core=k.fm(k.fm(k.fm(core_s,core_m),k.fm(hf_p,same_sl)),k.fm(moving,not_thin))
     locked=[k.lerp(rgb[c],b0[c],w_core) for c in range(3)]
     k.e(f'  br label %sf_core_done{tag}')
@@ -2002,17 +2031,22 @@ def gather(k,s,post=None):
             k.e(f'  br i1 {run_sf},label %sf_conf,label %sf_conf_alt')
             k.e('sf_conf:')
             if gfix is not None:
+                still_a=k.fm(shA,subfix_still_uv(k,au,av,True))
+                still_b=k.fm(shB,subfix_still_uv(k,bu,bv))
                 # gmv_gather: full SUB2 source drop + 981c248 (R1) mutual exclusion & (R2) one-sided protect4 gate
-                da_s,db_s,_=subfix_source_drop(k,s,d[0],d[1],au,av,bu,bv,ac,bc,dab,shA,shB,w_a,w_b,has_hist=True)
+                da_s,db_s,_=subfix_source_drop(k,s,d[0],d[1],au,av,bu,bv,ac,bc,dab,still_a,still_b,w_a,w_b,has_hist=True,
+                                                bar=(shA,shB))
             else:
                 # screen_gather (FULL): quarter-res zero_q precompute in edge_guide4.w + ultra-lean full-res thin-glyph
                 # drop (keeps <=48V / 5 waves occupancy, matching auto).
                 p_eg=k.channel(k.tex('edge_guide',k.op('lshr',x,2),k.op('lshr',y,2),mask=15),3)
-                nt_i=k.fn('floor',k.fm(p_eg,f(1/32)))
-                sd_q=k.fm(k.fs(k.fs(p_eg,k.fm(nt_i,f(32))),f(15)),f(1/15))
+                pi=k.cast('fptosi',p_eg,'float','i32')
+                sd_q=k.fm(k.cf(k.op('sub',k.op('and',pi,31),15)),f(1/15))
                 da_q=_sf_max(k,sd_q,f(0))
                 db_q=_sf_max(k,k.fs(f(0),sd_q),f(0))
                 da_f,db_f=subfix_lean_source_drop(k,au,av,bu,bv,ac,bc,dab,shA,shB,w_a,w_b)
+                da_f=k.sel(k.compare('ne',k.op('and',pi,512),0),da_f,f(0))
+                db_f=k.sel(k.compare('ne',k.op('and',pi,1024),0),db_f,f(0))
                 da_m=_sf_max(k,da_q,da_f)
                 db_m=_sf_max(k,db_q,db_f)
                 da_s=k.fm(da_m,k.fs(f(1),db_m))
@@ -2125,7 +2159,8 @@ def gather(k,s,post=None):
             a0c=[k.channel(a0_v,c) for c in range(3)]
             b0c=[k.channel(b0_v,c) for c in range(3)]
             d0_p=_sf_mad3(k,a0c,b0c)
-            o_sf,o_lbl=subfix_dest_core(k,s,u,v,d[0],d[1],au,av,bu,bv,o,d0_p,b0c,sf_mov,'sf_dest_pre',a0=a0c)
+            o_sf,o_lbl=subfix_dest_core(k,s,u,v,d[0],d[1],au,av,bu,bv,o,d0_p,b0c,sf_mov,'sf_dest_pre',a0=a0c,
+                                        still=lambda:subfix_still(k,k.op('lshr',x,2),k.op('lshr',y,2)))
             k.e('  br label %sf_dest_done')
             k.e('sf_dest_done:')
             o=[k.v(f'phi float [{o[c]},%render],[{o_sf[c]},%{o_lbl}]') for c in range(3)]
@@ -2134,7 +2169,7 @@ def gather(k,s,post=None):
             k.e(f'  br i1 {subfix},label %sf_dest_chk,label %sf_dest_done')
             k.e('sf_dest_chk:')
             p_eg_d=k.channel(k.tex('edge_guide',k.op('lshr',x,2),k.op('lshr',y,2),mask=15),3)
-            nt_d=k.fm(k.fn('floor',k.fm(p_eg_d,f(1/32))),f(1/15))
+            nt_d=k.fm(k.cf(k.op('and',k.op('lshr',k.cast('fptosi',p_eg_d,'float','i32'),5),15)),f(1/15))
             k.e(f'  br i1 {k.compare("ogt",nt_d,f(0),"float")},label %sf_dest_pre,label %sf_dest_done')
             k.e('sf_dest_pre:')
             o_sf,o_lbl=subfix_lean_dest_core(k,x,y,o,nt_d,'sf_dest_pre')
@@ -2303,7 +2338,7 @@ def flow_t(k,s):
         k.e(f'  br i1 {want_eg},label %ft_eg_ld,label %ft_eg_done')
         k.e('ft_eg_ld:')
         p_eg=k.channel(k.tex('edge_guide',qx,qy,mask=15),3)
-        nt_eg=k.clampf(k.fm(k.fn('floor',k.fm(p_eg,f(1/32))),f(1/15)),0,1)
+        nt_eg=k.fm(k.cf(k.op('and',k.op('lshr',k.cast('fptosi',p_eg,'float','i32'),5),15)),f(1/15))
         nt_u8_v=k.clip(k.cast('fptosi',k.fa(k.fm(nt_eg,f(255)),f(.5)),'float','i32'),0,255)
         k.e('  br label %ft_eg_done')
         k.e('ft_eg_done:')
@@ -2533,6 +2568,8 @@ def gather_t(k,s):
                  k.op('and',k.compare('ogt',_sf_max(k,shA_t,shB_t),f(0),'float'),k.compare('ogt',dab_t,f(.025),'float'),'i1'),'i1')
     k.e(f'  br i1 {run_sft},label %ft_sfc,label %ft_sfc_done')
     k.e('ft_sfc:')
+    shA_t=k.fm(shA_t,subfix_still_uv(k,au,av,True))
+    shB_t=k.fm(shB_t,subfix_still_uv(k,bu,bv))
     da_ft,db_ft=subfix_lean_source_drop(k,au,av,bu,bv,ac_t,bc_t,dab_t,shA_t,shB_t,w_a,w_b)
     wa_sf=k.fm(w_a,k.fs(f(1),da_ft))
     wb_sf=k.fm(w_b,k.fs(f(1),db_ft))
