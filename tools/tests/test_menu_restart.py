@@ -371,7 +371,7 @@ M = [
     ("an empty folder", " || (known && st.st_dev == root.st_dev)) continue;", ") continue;"),
     ("no root, no save", "(known && st.st_dev == root.st_dev)", "(!known || st.st_dev == root.st_dev)"),
     ("taken for a death", "    ua_restarts();\n", ""),
-    ("nothing is said, the menu stays", '    mr_say("RESTARTING THE GAME");\n', ""),
+    ("nothing is said, the menu stays", '    snprintf(g_osd_toast, sizeof(g_osd_toast), "RESTARTING THE GAME");   // not mr_say: the menu does not close in between\n', ""),
     ("a refusal is not said", '    else mr_say(saving ? "SAVING, WAIT" : "RESTART REFUSED: CLOSE + START GAME");\n', "    else g_menu_open = 0;\n"),
     ("120 Hz in the game that ends", "r < 0 && hz > 60 ? HZ_ASKED : 0", "hz > 60 ? HZ_ASKED : 0"),
     ("a start that died", "    rm_wanted(1);", "    ;"),
@@ -433,6 +433,7 @@ for ok, what in (
     ("s->ask = !g_mr_can ? 0 : __atomic_load_n(&g_mr_until, __ATOMIC_ACQUIRE) > sceKernelGetProcessTime() ? 2 : 1;" in MAIN, "the menu's state"),
     (not re.search(r"CUSA\d", RESTART), "no title in the code"),
     (re.match(r"static void lock_hold\([^)]*\)\s*\{\s*mr_flip_wait\(\);", _fn(MAIN, "static void lock_hold(")) is not None, "the game's thread waits at the end of every flip hook, before the lock"),
+    (not re.search(r"mr_say\(|g_menu_open = 0", RESTART[RESTART.index('lg("MENU RESTART: the player asked'):RESTART.index("&g_menu_open, 2,")]), "from the menu to the message without a moment in which it is closed"),
     ("toast = g_menu_open != 1 && told;" in osd, "the message in place of the menu"),
     ("sceKernelGetProcessTime() < until" in _fn(MAIN, "static void mr_flip_wait(void)"), "and not for ever"),
 ):

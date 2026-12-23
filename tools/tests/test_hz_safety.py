@@ -98,7 +98,6 @@ TEST_C = r'''
 #include <stdarg.h>
 #include <fcntl.h>
 #include <io.h>
-#include <time.h>
 #include "vo_mode_hfr.h"
 
 #define ASSERT(c) do { if (!(c)) { printf("FAIL line %d: %s\n", __LINE__, #c); return 1; } } while (0)
@@ -109,7 +108,9 @@ struct jailbreak_backup {
     uint64_t cr_paid;
     uint64_t cr_caps[2];
     int tag;
+    void *fd_rdir;
 };
+static uint64_t g_mock_root = 0xffffa5cc0429eee8ull;   /* the kernel's node of the game's root folder (addresses as the kernel logs show them) */
 
 typedef int32_t (*AvsInitFn)(void);
 typedef int32_t (*AvsGetEdidFn)(uint8_t *);
@@ -121,6 +122,7 @@ static volatile int g_hz_priv_lock = 0;
 static volatile int g_hz_priv_broken = 0;
 static volatile int g_hz_in_priv = 0;
 static int g_hz_need_full_jb = 0;
+static unsigned g_hz_kern = 0;
 static int g_hz_has_saved = 0;
 static VoModeHfr g_hz_saved_cur;
 static int g_jb_rc = 0;
@@ -246,11 +248,6 @@ static int32_t mock_cfg_mode(int32_t h, uint32_t o, const VoModeHfr *m, const vo
 static void sceKernelUsleep(unsigned us) { (void)us; }
 static uint64_t g_mock_now = 1000000ull;
 static uint64_t sceKernelGetProcessTime(void) { return g_mock_now; }
-/* the console's clocks: what time it is, and since when it runs (hz_boot) */
-typedef struct { long tv_sec, tv_usec; } OrbisKernelTimeval;
-static long long g_mock_booted = 1000;
-static int32_t sceKernelClockGettime(int32_t id, struct timespec *t) { t->tv_sec = id == 4 ? (time_t)(g_mock_now / 1000000ull) : 0; t->tv_nsec = 0; return 0; }
-static int32_t sceKernelGettimeofday(OrbisKernelTimeval *tv) { tv->tv_sec = (long)(g_mock_booted + (long long)(g_mock_now / 1000000ull)); return 0; }
 static int sceKernelMkdir(const char *p, int m) { (void)p; (void)m; return 0; }
 static int win_rename(const char *src, const char *dst) {
     remove(dst);
@@ -321,6 +318,7 @@ static int sys_sdk_jailbreak(struct jailbreak_backup *b) {
     b->cr_caps[0] = 0;
     b->cr_caps[1] = 0;
     b->tag = 42;
+    b->fd_rdir = (void *)(uintptr_t)g_mock_root;
     return 0;
 }
 static int sys_sdk_unjailbreak(struct jailbreak_backup *b) {
@@ -1016,7 +1014,7 @@ static int case_a_start_asks_only_what_it_knows(void) {
     /* the game was closed then, or ended by itself: the console went on, so the rate is asked for again at every start */
     for (int i = 0; i < 5; i++) { fresh(); g_mock_now += 3000000ull; TICK(); ASSERT(!strcmp(g_mock_chg3_flags, "0") && g_out_hz == 120 && !g_hz_last_err && file_exists(LOG_DIR "/hz_try")); }
     /* the console stood still and was started again: one start at 60 Hz, said; the one after it asks */
-#define REBOOT() (g_mock_booted += 900)
+#define REBOOT() (g_mock_root = ((0xffff0000ull | ((g_mock_root >> 32) * 40503u + 1u & 0x7fffu)) << 32) + 0x5f8a5638u)
     REBOOT(); fresh(); TICK(); ASSERT(!g_mock_chg3_flags[0] && g_hz_last_err == HZ_NOT_HERE && !strcmp(g_osd_toast, "120 HZ FAILED: 60 HZ THIS TIME"));
     g_hz_apply_req = 1; TICK(); ASSERT(!g_mock_chg3_flags[0]);                            /* not in the same start */
     fresh(); TICK(); ASSERT(!strcmp(g_mock_chg3_flags, "0") && g_out_hz == 120);
@@ -1030,7 +1028,18 @@ static int case_a_start_asks_only_what_it_knows(void) {
     fresh(); TICK(); ASSERT(!g_mock_chg3_flags[0]);                                       /* closed too early to tell: it stays at that */
     fresh(); g_hz_apply_req = HZ_ASKED; TICK(); g_mock_now += 11000000ull; g_flips += 60; TICK(); ASSERT(!file_exists(LOG_DIR "/hz_try"));
     fresh(); TICK(); ASSERT(g_out_hz == 120);                                             /* outlived: as before */
-    g_mock_booted += 20; fresh(); TICK(); ASSERT(g_out_hz == 120); g_mock_booted -= 45; fresh(); TICK(); ASSERT(g_out_hz == 120);   /* the clock was set right a little */
+    g_mock_root = (g_mock_root >> 32 << 32) + 0x0429eee8u; fresh(); TICK(); ASSERT(g_out_hz == 120);          /* another node of the same kernel, whatever the clock says or how long it rested */
+    /* nobody can tell which run of the console it is: closed, so it is asked for; what is known of before still counts */
+    static const uint64_t dark[] = { 0, 0xffffffff82201f00ull, 0x0000000812340000ull };
+    for (int i = 0; i < 3; i++) { const uint64_t keep = g_mock_root; g_hz_kern = 0; g_mock_root = dark[i]; fresh(); TICK(); ASSERT(g_out_hz == 120 && !g_hz_last_err && !g_hz_kern); g_mock_root = keep; REBOOT(); fresh(); TICK(); ASSERT(g_out_hz == 120); }
+    g_hz_kern = 0; g_mock_root = 0; fresh(); TICK(); ASSERT(g_out_hz == 120); g_mock_root = 0xffffa5cc0429eee8ull;
+    /* taken back in the game, with circle or by the end of the 15 s: the console is alive, so nothing is left */
+    for (int how = 0; how < 2; how++) {
+        fresh(); g_hz_apply_req = HZ_ASKED; g_mock_edid_serial = 5; TICK(); ASSERT(g_out_hz == 120 && g_hz_confirm_until && file_exists(LOG_DIR "/hz_try"));
+        g_mock_now += 3000000ull; if (how) hz_confirm_timeout_io(g_mock_now); else { g_hz_confirm_until = 0; g_cfg.target_hz = 60; g_hz_apply_req = 1; TICK(); }
+        ASSERT(g_out_hz == 60 && !file_exists(LOG_DIR "/hz_try") && !g_hz_try_t);
+    }
+    fresh(); TICK(); ASSERT(file_exists(LOG_DIR "/hz_try"));
     REBOOT(); fresh(); g_mock_edid_serial = 7; TICK(); ASSERT(!strcmp(g_mock_chg3_flags, "0") && g_out_hz == 120);   /* another display has nothing to do with it */
     { FILE *f = fopen(LOG_DIR "/hz_try", "wb"); fprintf(f, "%08x:120\n", (unsigned)crc); fclose(f); } fresh(); TICK(); ASSERT(g_out_hz == 120);   /* the mark of the build before */
     g_mock_now += 11000000ull; g_flips += 60; TICK(); ASSERT(!file_exists(LOG_DIR "/hz_try"));

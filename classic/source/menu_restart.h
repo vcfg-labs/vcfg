@@ -127,7 +127,7 @@ static void mr_go(uint64_t now)
     if (mr_saving()) { mr_say("SAVING, WAIT"); return; }
     const int hz = __atomic_load_n(&g_out_hz, __ATOMIC_ACQUIRE);
     lg("MENU RESTART: the player asked for it, starting /app0/eboot.bin again\n");
-    mr_say("RESTARTING THE GAME");
+    snprintf(g_osd_toast, sizeof(g_osd_toast), "RESTARTING THE GAME");   // not mr_say: the menu does not close in between
     g_osd_toast_until = sceKernelGetProcessTime() + 3u * MR_WAIT_US;   // the last thing on the screen
     __atomic_store_n(&g_menu_open, 2, __ATOMIC_RELEASE);
     rm_wanted(1);   // render_mode.h: not a start that died
