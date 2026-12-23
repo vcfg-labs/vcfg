@@ -773,7 +773,7 @@ for ok, what in (
     (re.search(r"c->uncap_auto\s+= 0;", MAIN), "off by default"),
     ('if (c.uncap_auto) fprintf(f, "uncap_auto = 1\\n");' in MAIN, "the menu's save"),
     ("case OPT_ROW_UNCAP: c->uncap_auto = !c->uncap_auto; break;" in MAIN, "left / right"),
-    (len(re.findall(r"nvis = opt_menu_add_render\(vis, nvis, os\.rm\);\n +nvis = opt_menu_add_uncap\(vis, nvis, os\.uc\);", MAIN)) == 3, "the row is drawn and counted the same way"),
+    (len(re.findall(r"nvis = opt_menu_add_render\(vis, nvis, os\.rm\);\n +nvis = opt_menu_add_uncap\(vis, nvis, os\.uc\);", MAIN)) == MAIN.count("nvis = opt_menu_rows_cv(") == 4, "the row is drawn and counted the same way"),
     (MAIN.index("vov_row(&m, OPT_RENDER_LABEL") < MAIN.index("vov_row(&m, OPT_UNCAP_LABEL") < MAIN.index('vov_row(&m, "Opacity"'), "drawn where it is counted"),
     (hooks.index("} else if (RM_TRYING) {") < hooks.index("} else if (UA_TRYING) {") < hooks.index('} else if (strncmp(g_title_id, "CUSA", 4) == 0) {', hooks.index("} else if (RM_TRYING) {")), "a crash on trial adapts nothing"),
     ("#define UA_TRYING g_ua_trying" in MAIN, "the crash handler sees the flag"),

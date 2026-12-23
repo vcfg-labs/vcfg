@@ -15633,8 +15633,13 @@ static void pad_menu_real(PadDataRaw *pkts, int count)
         beta_ini_commit(&g_menu_edit);   // BETADEF: as before, the menu defaults also reset post_budget / late_tail / fade_hi
         cfg_apply_live(&g_menu_edit, "menu-defaults");
         g_menu_edit.fps_lock = forcefg_player_lock();   // FORCEFG: the player's lock, never the forced 30
+        const int row = vis[g_menu_sel];
         nvis = opt_menu_rows_cv(g_menu_edit.framegen, g_menu_edit.preset, g_menu_edit.fps_lock, g_canvas_mode, vis);
-        if (g_menu_sel >= nvis) g_menu_sel = nvis - 1;
+        opt_state_now(&g_menu_edit, &os);
+        nvis = opt_menu_add_render(vis, nvis, os.rm);
+        nvis = opt_menu_add_uncap(vis, nvis, os.uc);
+        const int at = opt_menu_index_of(vis, nvis, row);
+        if (at >= 0) g_menu_sel = at; else if (g_menu_sel >= nvis) g_menu_sel = nvis - 1;
         snprintf(g_osd_toast, sizeof(g_osd_toast), "DEFAULTS LOADED");
     }
     if (edge & PAD_TRIANGLE) {
