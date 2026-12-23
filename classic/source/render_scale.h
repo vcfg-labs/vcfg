@@ -20,7 +20,8 @@ enum { RS_DATA = 1,   // two neighbouring int32, 4-byte aligned, outside an inst
        RS_IMM,        // two immediates of mov instructions
        RS_QUAD,       // two neighbouring int64
        RS_READER,     // not a size: the code that reads Unreal 4's render scale (ue_scale.h), alone in its list
-       RS_RATE };     // the same for the float of another engine (ue_scale.h, rr_)
+       RS_RATE,       // the same for the float of another engine (ue_scale.h, rr_)
+       RS_RATIO };    // the same for the number in a list of ratios (ue_scale.h, rq_)
 typedef struct {
     uintptr_t w, h;     // addresses of the two values
     uint8_t kind, seg;
@@ -35,8 +36,8 @@ static uint16_t g_rs_full[2][2] = { { 1920, 1080 }, { 0, 0 } };
 static int g_rs_cur;   // the one of this pass
 static const char *rs_kind_name(int k)
 {
-    static const char *n[7] = { "?", "data", "movabs", "imm", "quad", "reader", "rate" };
-    return n[k >= 1 && k <= 6 ? k : 0];
+    static const char *n[8] = { "?", "data", "movabs", "imm", "quad", "reader", "rate", "ratio" };
+    return n[k >= 1 && k <= 7 ? k : 0];
 }
 static uint32_t rs_u32(const uint8_t *p) { uint32_t v; memcpy(&v, p, 4); return v; }
 
@@ -247,22 +248,49 @@ static int rs_is16(const uint8_t *p, const char *s, size_t n)   // the n charact
     while (i < n && p[2 * i] == (uint8_t)s[i] && p[2 * i + 1] == 0u) i++;
     return i == n;
 }
-static void rs_ue_name(RsUe *u, const uint8_t *lo, const uint8_t *hi)   // more than 256 bytes
+static void rs_ue_at(RsUe *u, const uint8_t *p)
 {
     static const char name[] = "r.ScreenPercentage";   // UTF-16 in the game, with its end
-    const uint8_t *a = lo + 1, *end = hi - 2 * sizeof(name) - 16;   // + 1: a hit is the second byte of the name
+    if (u->names < RS_UE_NAMES && rs_is16(p, name, sizeof(name))) u->name[u->names++] = (uintptr_t)p;
+}
+static void rs_ue_name(RsUe *u, const uint8_t *lo, const uint8_t *hi)   // more than 256 bytes
+{
+    const uint8_t *a = lo + 1, *end = hi - 2 * 19 - 16;   // + 1: a hit is the second byte of the name, which has 19 characters
     while (a < end) {
         uint32_t m = 0;
         a = rs_step(a, end, 0x00u, 0x2Eu, &m);   // the high byte of 'r' and the '.': rarer than a letter and its 0
         if (!m) break;
-        for (int k = 0; k < 16; k++) {
-            if (!(m >> k & 1u)) continue;
-            const uint8_t *p = a + k - 1;
-            if (u->names < RS_UE_NAMES && rs_is16(p, name, sizeof(name))) u->name[u->names++] = (uintptr_t)p;
-        }
+        for (int k = 0; k < 16; k++) if (m >> k & 1u) rs_ue_at(u, a + k - 1);
         a += 16;
     }
 }
+// Who names an address? The next d32 in [a, end) that is the last part of its instruction and leads into [t, t + 2^bits); 0 = none.
+// It reads up to 19 bytes past end. By itself such a d32 is rare in the code, the moves and leas around it are not.
+static const uint8_t *rs_ref(const uint8_t *a, const uint8_t *end, uintptr_t t, uint32_t bits)
+{
+    static const _Alignas(16) uint32_t step[2][4] = { { 0, 4, 8, 12 }, { 12, 12, 12, 12 } };
+    while (a < end) {
+        uint32_t m = 0;
+        __asm__ volatile(
+            "movd %3, %%xmm4\n\tpshufd $0, %%xmm4, %%xmm4\n\tpaddd (%5), %%xmm4\n\tmovdqa 16(%5), %%xmm3\n\t"
+            "movd %4, %%xmm6\n\tpcmpeqd %%xmm5, %%xmm5\n\tpxor %%xmm7, %%xmm7\n\t"
+            "1: cmpq %2, %0\n\tjae 2f\n\t"
+            "movdqu (%0), %%xmm1\n\tpaddd %%xmm4, %%xmm1\n\tpsrld %%xmm6, %%xmm1\n\tpcmpeqd %%xmm7, %%xmm1\n\tpsubd %%xmm5, %%xmm4\n\t"
+            "movdqu 1(%0), %%xmm0\n\tpaddd %%xmm4, %%xmm0\n\tpsrld %%xmm6, %%xmm0\n\tpcmpeqd %%xmm7, %%xmm0\n\tpor %%xmm0, %%xmm1\n\tpsubd %%xmm5, %%xmm4\n\t"
+            "movdqu 2(%0), %%xmm0\n\tpaddd %%xmm4, %%xmm0\n\tpsrld %%xmm6, %%xmm0\n\tpcmpeqd %%xmm7, %%xmm0\n\tpor %%xmm0, %%xmm1\n\tpsubd %%xmm5, %%xmm4\n\t"
+            "movdqu 3(%0), %%xmm0\n\tpaddd %%xmm4, %%xmm0\n\tpsrld %%xmm6, %%xmm0\n\tpcmpeqd %%xmm7, %%xmm0\n\tpor %%xmm0, %%xmm1\n\tpsubd %%xmm5, %%xmm4\n\t"
+            "paddd %%xmm3, %%xmm4\n\t"
+            "pmovmskb %%xmm1, %1\n\taddq $16, %0\n\ttestl %1, %1\n\tjz 1b\n\tsubq $16, %0\n\t"
+            "2:"
+            : "+r"(a), "+r"(m) : "r"(end), "r"((uint32_t)((uintptr_t)a + 4u - t)), "r"(bits), "r"(step)
+            : "xmm0", "xmm1", "xmm3", "xmm4", "xmm5", "xmm6", "xmm7", "cc", "memory");
+        if (!m) return 0;
+        for (int k = 0; k < 16 && a + k < end; k++) if (!(((uint32_t)((uintptr_t)a + 4u - t) + (uint32_t)k + rs_u32(a + k)) >> bits)) return a + k;
+        a += 16;
+    }
+    return 0;
+}
+#define RS_NEAR 16u   // bits: one look finds the users of everything this close together
 // The address a "lea / mov r64, [rip + d32]" or "mov [rip + d32], r64" at p names, 0 = none.
 static uintptr_t rs_rip(const uint8_t *p)
 {
@@ -279,28 +307,25 @@ static void rs_ue_near(RsUe *u, const uint8_t *q, uintptr_t wlo, uintptr_t whi)
 // Every use of the name in the code [lo, hi); [wlo, whi) = the writable segment.
 static void rs_ue_uses(RsUe *u, const uint8_t *lo, const uint8_t *hi, uintptr_t wlo, uintptr_t whi)
 {
-    for (uint32_t rex = 0x48u; rex <= 0x4Cu; rex += 4u) {
-        const uint8_t *a = lo, *end = hi - lo > 64 ? hi - 32 : lo;
-        while (a < end) {
-            uint32_t m = 0;
-            a = rs_step(a, end, rex, 0x8Du, &m);
-            if (!m) break;
-            for (int k = 0; k < 16; k++) {
-                const uint8_t *p = a + k;
-                if (!(m >> k & 1u)) continue;
-                uintptr_t t = rs_rip(p);
-                uint32_t i = 0;
-                while (i < u->names && u->name[i] != t) i++;
-                if (i == u->names) continue;
-                if (u->uses < RS_UE_USES) u->use[u->uses] = (uintptr_t)p;
-                u->uses++;
-                for (int d = 4; d <= 160; d++) {
-                    if (p + d + 7 <= hi) rs_ue_near(u, p + d, wlo, whi);
-                    if (d <= 96 && p - d >= lo) rs_ue_near(u, p - d, wlo, whi);
-                }
+    const uint8_t *end = hi - lo > 64 ? hi - 32 : lo;
+    uint32_t done = 0;
+    for (uint32_t j = 0; j < u->names; j++) {
+        const uintptr_t t = u->name[j] - (1u << (RS_NEAR - 1u));
+        if (done >> j & 1u) continue;
+        for (const uint8_t *d32 = lo + 3; (d32 = rs_ref(d32, end, t, RS_NEAR)) != 0; d32++) {
+            const uint8_t *p = d32 - 3;
+            const uintptr_t to = p[1] == 0x8Du ? rs_rip(p) : 0u;
+            uint32_t i = 0;
+            while (i < u->names && (u->name[i] != to || (done >> i & 1u))) i++;
+            if (i == u->names) continue;
+            if (u->uses < RS_UE_USES) u->use[u->uses] = (uintptr_t)p;
+            u->uses++;
+            for (int d = 4; d <= 160; d++) {
+                if (p + d + 7 <= hi) rs_ue_near(u, p + d, wlo, whi);
+                if (d <= 96 && p - d >= lo) rs_ue_near(u, p - d, wlo, whi);
             }
-            a += 16;
         }
+        for (uint32_t i = 0; i < u->names; i++) if (u->name[i] - t < (1u << RS_NEAR)) done |= 1u << i;
     }
 }
 // Does the variable [var, val) point to the help text of r.ScreenPercentage? The same words in every version seen.
@@ -385,6 +410,11 @@ static int rm_live(void);
 static int rm_ready(void);
 static int rm_known(void);
 static int rm_rate(const OrbisKernelModuleInfo *mi);
+static int rm_ratio(const OrbisKernelModuleInfo *mi);
+static void rx_look(const uint8_t *lo, const uint8_t *hi, uintptr_t wlo, uintptr_t whi);   // ue_scale.h: one look for the code of every engine
+static int rp_load(const uint8_t *text, size_t len);
+static void rp_save(int kind);
+static int g_rp_kind;                  // what an earlier start has found in this executable (rp_load), 0 = searched anew
 static void rs_log(const char *fmt, ...) __attribute__((format(printf, 1, 2)));
 static void rs_log(const char *fmt, ...)
 {
@@ -406,25 +436,32 @@ static int rs_flag(RsCmd *c)   // 0 = no flag file
     rs_parse(t, c);
     return 1;
 }
-// The Unreal 4 part of the start: the name, its uses, the writable addresses near them.
+// The first look of the start: the name in the constants, and the code of every engine; of Unreal 4 also the uses of the name and the
+// writable addresses near them. What an earlier start has found in this executable is taken from its file instead.
 static void rs_ue_boot(const OrbisKernelModuleInfo *mi)
 {
     uint64_t t0 = sceKernelGetProcessTime();
     const uint8_t *text = (const uint8_t *)mi->segmentInfo[0].address;
-    uintptr_t wlo = 0, whi = 0;
-    size_t tlen = 0;
+    const size_t tlen = rs_readable((uintptr_t)text, mi->segmentInfo[0].size, vcfg_va_readable);
+    uintptr_t wlo = 0, whi = 0, wend = 0;
     g_rs_ue_done = 1;
-    for (uint32_t s = 0; s < mi->segmentCount && s < 4u; s++) {
+    for (uint32_t s = 1; s < mi->segmentCount && s < 4u; s++) {
         const uint8_t *lo = (const uint8_t *)mi->segmentInfo[s].address;
         size_t len = rs_readable((uintptr_t)lo, mi->segmentInfo[s].size, vcfg_va_readable);
-        if (s == 0) tlen = len;
         if (len <= 256u) continue;
-        if (mi->segmentInfo[s].prot & 2) { wlo = (uintptr_t)lo; whi = wlo + len; }
+        if (mi->segmentInfo[s].prot & 2) { wlo = (uintptr_t)lo; whi = wlo + len; wend = wlo + mi->segmentInfo[s].size; }
         else rs_ue_name(&g_rs_ue, lo, lo + len);
     }
+    g_rp_kind = g_rs_file ? 0 : rp_load(text, tlen);
+    if (g_rp_kind) {
+        rs_log("known places: kind %d, %u us\n", g_rp_kind, (unsigned)(sceKernelGetProcessTime() - t0));
+        return;
+    }
+    rx_look(text, text + tlen, wlo, wend);
+    const uint64_t t1 = sceKernelGetProcessTime();
     if (g_rs_ue.names && whi) rs_ue_uses(&g_rs_ue, text, text + tlen, wlo, whi);
-    rs_log("unreal 4: %u names, %u uses, %u addresses near them, %u us\n", g_rs_ue.names, g_rs_ue.uses, g_rs_ue.n,
-           (unsigned)(sceKernelGetProcessTime() - t0));
+    rs_log("one look %u us; unreal 4: %u names, %u uses, %u addresses near them, %u us\n", (unsigned)(t1 - t0), g_rs_ue.names, g_rs_ue.uses, g_rs_ue.n,
+           (unsigned)(sceKernelGetProcessTime() - t1));
 }
 static int rs_image(OrbisKernelModuleInfo *mi)   // the game's own module
 {
@@ -491,7 +528,7 @@ static void rs_boot(void)
         if (!g_rs_ue_read) STAGE("RENDER MODE: Unreal 4, r.ScreenPercentage %u from the running game", g_rm_pct[g_cfg.render_mode]);
         return;
     }
-    if (!g_rs_file && rm_rate(&mi)) {   // another engine that asks for its rate: no size in the game is touched
+    if (!g_rs_file && (rm_rate(&mi) || rm_ratio(&mi))) {   // another engine that asks for its rate or ratio: no size in the game is touched
         g_rs_cmd.mode = 0;
         if (g_rs_fd >= 0) { sceKernelClose(g_rs_fd); g_rs_fd = -1; }
         return;
@@ -502,6 +539,7 @@ static void rs_boot(void)
         int prot = mi.segmentInfo[s].prot;
         uint32_t was = g_rs.n;
         uint64_t t1 = sceKernelGetProcessTime();
+        if (s == 0 && g_rp_kind == RS_DATA) continue;   // the code: rp_load has the list. The small segments are read again
         for (g_rs_cur = 0; g_rs_cur < 2 && g_rs_full[g_rs_cur][0]; g_rs_cur++) {
         size_t can = rs_readable((uintptr_t)lo, len, vcfg_va_readable);
         if (can > 64u) done = rs_segment(&g_rs, lo, can, prot, (int)s);
@@ -510,6 +548,7 @@ static void rs_boot(void)
         rs_log("segment %u +0x%llx size 0x%llx prot %d scanned 0x%llx in %u us, %u candidates\n", s,
                (unsigned long long)((uintptr_t)lo - base), (unsigned long long)len, prot, (unsigned long long)done,
                (unsigned)(sceKernelGetProcessTime() - t1), g_rs.n - was);
+        if (s == 0) rp_save(RS_DATA);
     }
     if (!g_rs_file) rm_choose(base);
     uint32_t written = 0, refused = 0;

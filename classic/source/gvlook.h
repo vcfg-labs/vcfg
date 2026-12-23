@@ -15,6 +15,7 @@ static struct {
     volatile uint32_t n;
     const uint32_t *volatile p[GV_LOOK_N];
     uint32_t bytes[GV_LOOK_N];
+    volatile uint32_t busy;      // threads that are writing their lists down
     uint32_t lost, cut;
     mcache_t mc;                  // what the kernel said about an address, for one walk
     pm4_frame_t f;
@@ -40,15 +41,19 @@ static void look_walk(void)
 void gv_look_submit(uint32_t count, void *const *dcb, const uint32_t *bytes)
 {
     int st = __atomic_load_n(&g_look.st, __ATOMIC_ACQUIRE);
-    if (st == LOOK_SHUT && __atomic_compare_exchange_n(&g_look.st, &st, LOOK_WALK, 0, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
-        look_walk();
-        __atomic_store_n(&g_look.st, LOOK_DONE, __ATOMIC_RELEASE);
+    if (st == LOOK_SHUT && __atomic_compare_exchange_n(&g_look.st, &st, LOOK_WALK, 0, __ATOMIC_SEQ_CST, __ATOMIC_ACQUIRE)) {
+        // a thread still at it: its frame is over, so another frame. It opens when that thread is through (gv_look_flip)
+        const int whole = !__atomic_load_n(&g_look.busy, __ATOMIC_SEQ_CST);
+        if (whole) look_walk();
+        __atomic_store_n(&g_look.st, whole ? LOOK_DONE : LOOK_ASKED, __ATOMIC_RELEASE);
     } else if (st == LOOK_OPEN && dcb && bytes) {
+        __atomic_fetch_add(&g_look.busy, 1u, __ATOMIC_SEQ_CST);
         uint32_t at = __atomic_fetch_add(&g_look.n, count, __ATOMIC_ACQ_REL);
         for (uint32_t i = 0; i < count && at < GV_LOOK_N; i++, at++) {
             g_look.bytes[at] = bytes[i];
             __atomic_store_n(&g_look.p[at], (const uint32_t *)dcb[i], __ATOMIC_RELEASE);
         }
+        __atomic_fetch_sub(&g_look.busy, 1u, __ATOMIC_SEQ_CST);
     }
 }
 // every flip of the game; one that comes with command buffers: after gv_look_submit
@@ -56,6 +61,7 @@ void gv_look_flip(void)
 {
     int st = __atomic_load_n(&g_look.st, __ATOMIC_ACQUIRE);
     if (st == LOOK_ASKED) {
+        if (__atomic_load_n(&g_look.busy, __ATOMIC_SEQ_CST)) return;   // the next flip
         g_look.n = 0;
         __atomic_store_n(&g_look.st, LOOK_OPEN, __ATOMIC_RELEASE);
     } else if (st == LOOK_OPEN && __atomic_load_n(&g_look.n, __ATOMIC_ACQUIRE)) __atomic_store_n(&g_look.st, LOOK_SHUT, __ATOMIC_RELEASE);

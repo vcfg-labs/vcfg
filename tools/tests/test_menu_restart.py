@@ -5,7 +5,7 @@ The console of test_menu_close_save.py (a folder, a clock, a display, pad packet
 as in io_thread. Cross held alone for two seconds on a row that wants a new start: saved, the display back at 60 Hz, the log
 written, then one call of the system with the game's first program. No call: in another program of the game, on any other row,
 with any other button, let go in time, with a second button, held since another row, when the game stops reading the pad, while the
-output rate is asked about, when the settings cannot be written. A refusal is said and the game goes on. Broken copies fail.
+output rate is asked about, when the settings cannot be written, while a save of the game is open. A refusal is said and the game goes on. Broken copies fail.
 """
 import pathlib
 import re
@@ -35,7 +35,19 @@ static int rs_image(OrbisKernelModuleInfo *mi) { (void)mi; return g_module; }
 static int sys_sdk_proc_info(struct proc_info *pi) { if (!g_path) return -1; memcpy(pi->path, g_path, strlen(g_path) < 64 ? strlen(g_path) + 1 : 64); return 0; }
 static FILE *g_log;
 static int g_calls, g_answer, g_drained, g_hz_at, g_saved_at;
-static void lg_drain(void) { g_drained++; }
+static int g_told;                                                           /* the trial of "Unlock FPS" knows that the player did it */
+static void ua_restarts(void) { g_told++; }
+typedef struct { uint32_t st_dev; } Ps4Stat;
+static uint32_t g_mounts, g_dirs, g_mount_late; static int g_root = 1;       /* /savedata0..: mounted, an empty folder; mounted while the log is written; "/" can be asked */
+static int ps4_stat(const char *p, Ps4Stat *st)
+{
+    if (!strcmp(p, "/")) { st->st_dev = 7; return g_root ? 0 : -1; }
+    const int i = strncmp(p, "/savedata", 9) ? 99 : atoi(p + 9);
+    if (i > 31 || !((g_mounts | g_dirs) >> i & 1u)) return -1;
+    st->st_dev = g_mounts >> i & 1u ? 100u + (uint32_t)i : 7u;
+    return 0;
+}
+static void lg_drain(void) { g_drained++; g_mounts |= g_mount_late; }
 static int key(const char *k);
 static int32_t sceSystemServiceLoadExec(const char *path, char *const argv[])
 {
@@ -50,7 +62,7 @@ static void begin(void)
 {
     g_rm = OPT_RM_OPEN; g_uc = OPT_UC_OPEN; g_boot = 0; g_answer = 0;
     start(PROFILE);
-    g_calls = g_drained = g_hz_at = g_saved_at = 0;
+    g_calls = g_drained = g_hz_at = g_saved_at = g_told = 0; g_mounts = g_dirs = g_mount_late = 0; g_root = 1;
     open_menu();
 }
 static void waiting(void) { begin(); go(OPT_ROW_RENDER); press(PAD_RIGHT); }   /* "restart the game" is on the row */
@@ -124,6 +136,19 @@ int main(void)
         CHECK(!g_calls && !g_menu_open && !strncmp(g_osd_toast, "NOT SAVED", 9) && key("render_mode") == -1); g_fail = 0; pad(0);
     }
 
+    g_part = "9b a save is open";
+    for (int i = 0; i < 17; i += i ? 1 : 15) {
+        waiting(); g_mounts = 1u << i; hold(PAD_CROSS, 2100); if (i == 16) { CHECK(g_calls == 1); pad(0); continue; }
+        CHECK(!g_calls && !g_told && !g_menu_open && !strcmp(g_osd_toast, "SAVING, WAIT") && g_osd_toast_until > g_now && key("render_mode") == 1); hold(PAD_CROSS, 9000); CHECK(!g_calls); pad(0);
+        g_mounts = 0; io(5000); CHECK(!g_calls); open_menu(); go(OPT_ROW_RENDER); hold(PAD_CROSS, 2100); CHECK(g_calls == 1 && g_told == 1 && !strcmp(g_osd_toast, "RESTARTING THE GAME")); pad(0);
+    }
+    waiting(); g_dirs = 0xFFFFu; hold(PAD_CROSS, 2100); CHECK(g_calls == 1); pad(0);                          /* the folders stay behind, empty */
+    waiting(); g_dirs = 0xFFFFu; g_mounts = 4u; hold(PAD_CROSS, 2100); CHECK(!g_calls); pad(0);
+    waiting(); g_root = 0; hold(PAD_CROSS, 2100); CHECK(g_calls == 1); pad(0); waiting(); g_root = 0; g_mounts = 1u; hold(PAD_CROSS, 2100); CHECK(!g_calls); pad(0);
+    waiting(); go(OPT_ROW_HZ); press(PAD_LEFT); press(PAD_CROSS); go(OPT_ROW_RENDER); CHECK(g_out_hz == 120);
+    const int before = g_reverts; g_mounts = 1u; hold(PAD_CROSS, 2100); CHECK(!g_calls && g_reverts == before && g_out_hz == 120); pad(0);     /* the display is left alone */
+    g_mounts = 0; g_mount_late = 1u; open_menu(); go(OPT_ROW_RENDER); hold(PAD_CROSS, 2100); CHECK(!g_calls && g_reverts == before + 1 && !strcmp(g_osd_toast, "SAVING, WAIT")); pad(0); io(1000); CHECK(g_out_hz == 120);   /* it began while the display changed */
+
     g_part = "10 the texts";
     const char *h[] = { opt_hints(0, opt_stat(OPT_READY, "please restart it")), opt_hints(1, opt_stat(OPT_READY, "")), opt_hints(1, opt_stat(OPT_READY, "please restart")), opt_hints(2, opt_stat(OPT_READY, "restart")), opt_hints(2, opt_stat(OPT_READY, 0)) };
     for (int i = 0; i < 5; i++) {
@@ -174,7 +199,13 @@ M = [
     ("a failed save", "if (menu_save_io(now)) {", "if (menu_save_io(now), 0) {"),
     ("the display stays", "if (hz > 60) hz_revert();", ""),
     ("the log is lost", "    lg_drain();\n", ""),
-    ("nothing is said, the menu stays", '    mr_say(r < 0 ? "RESTART REFUSED: CLOSE + START GAME" : "RESTARTING THE GAME");\n', ""),
+    ("in the middle of a save", '    if (mr_saving()) { mr_say("SAVING, WAIT"); return; }\n', ""),
+    ("a save that begins", "const int saving = mr_saving();", "const int saving = 0;"),
+    ("the first folder only", "for (int i = 0; i < 16; i++) {", "for (int i = 0; i < 1; i++) {"),
+    ("an empty folder", " || (known && st.st_dev == root.st_dev)) continue;", ") continue;"),
+    ("no root, no save", "(known && st.st_dev == root.st_dev)", "(!known || st.st_dev == root.st_dev)"),
+    ("taken for a death", "    ua_restarts();\n", ""),
+    ("nothing is said, the menu stays", '    mr_say(saving ? "SAVING, WAIT" : r < 0 ? "RESTART REFUSED: CLOSE + START GAME" : "RESTARTING THE GAME");\n', ""),
     ("120 Hz in the game that ends", "r < 0 && hz > 60, __ATOMIC_RELEASE", "hz > 60, __ATOMIC_RELEASE"),
     ("60 Hz after a refusal", "r < 0 && hz > 60, __ATOMIC_RELEASE", "0, __ATOMIC_RELEASE"),
 ]

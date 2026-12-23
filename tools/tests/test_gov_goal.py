@@ -6,6 +6,7 @@ The real cv_gov_sample runs closed loop: every tier has a frame time, the tier t
  - a tier that holds the goal is kept, FG is off for the one window only; what misses the goal still steps down a tier
  - a game that holds the output rate by itself, or is slower than the goal, is judged as before
  - a window without FG comes to its result when the game is slow without FG, or says why not
+ - the player changes the lock: judged anew at once, whatever was known
 """
 import os
 import pathlib
@@ -136,6 +137,21 @@ MAIN = r"""
     ASSERT(cv_gov_tier == CV_GOV_FULL && off_us == 0 && !seen("window without FG"));
     SCENE(27000u, 25050u, 25000u, 25000u); PLAY(30);
     ASSERT(cv_gov_tier == CV_GOV_LITE && seen("fits, tier 1"));
+
+    /* the lock in the running game, 60 -> 40 -> 60: tier 0 makes 54, tier 1 makes 60. The right tier again within seconds */
+    FRESH(8342u, 1u);
+    #define AT60 do { cv_gov_lock_fps = 0u; cv_gov_pair_slots = 2u; SCENE(18500u, 16700u, 16700u, 16500u); } while (0)
+    #define AT40 do { cv_gov_lock_fps = 40u; cv_gov_pair_slots = 3u; SCENE(25000u, 25000u, 25000u, 25000u); } while (0)
+    AT60; PLAY(20); ASSERT(cv_gov_tier == CV_GOV_LITE);
+    for (uint32_t i = 0; i < 4u; i++) {
+        AT40; log_clear(); PLAY(25 + i * 20); ASSERT(cv_gov_tier == CV_GOV_FULL && off_us == 0 && seen("the player's lock is 40 fps now"));
+        AT60; log_clear(); PLAY(8); printf("the lock from 40 to 60: tier %u after 8 s, off %.2f s\n", cv_gov_tier, off_us / 1e6);
+        ASSERT(cv_gov_tier == CV_GOV_LITE && off_us < 1000000ull && seen("the player's lock is 60 fps now"));
+        log_clear(); PLAY(5 + i * 30); ASSERT(!seen("the player's lock"));
+    }
+    /* off for the session at one lock is not off at another one */
+    FRESH(8342u, 1u); cv_gov_off_all = 1u; cv_gov_tier = CV_GOV_OFF; cv_gov_lock_fps = 30u; SCENE(33366u, 33366u, 33366u, 33366u); PLAY(20);
+    ASSERT(cv_gov_tier == CV_GOV_FULL && !cv_gov_off_all);
 
     /* WINEND: 39 fps with FG, 31 without (the game's own limiter): the window ends with its numbers, FG stays, no more windows */
     FRESH(8342u, 1u);

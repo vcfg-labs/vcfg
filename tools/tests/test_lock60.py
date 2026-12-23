@@ -37,7 +37,12 @@ static int late60_can_start(void) { return g_t_late_ok; }
 static int late60_scope_ok(int a, uint32_t b, uint32_t c, int d, uint32_t e, uint32_t f) { return 1; }
 static int late60_gate(int a, int b) { return b; }
 #define LOCK_LATE_WINS 60
-static volatile int g_lock_late;
+static volatile int g_lock_late, g_late60_done, g_late60_req, g_mem_hibernating, g_t_quiet = 1;
+static volatile uint32_t g_osd_real_fps_x10;
+static volatile uint64_t g_hz_confirm_until;
+#define LATE60_MIN_30_WINS 16
+#define STAGE(...) ((void)0)
+static int late60_alloc_quiet_now(void) { return g_t_quiet; }
 """
 TEST = r"""
 static int wants(void)          /* the flip hook generates */
@@ -96,10 +101,30 @@ int main(void)
     put(60, 1); frame120(30.0, 100); set(45); set(60); ASSERT(wants() && !g_detected_60fps);
     printf("4 live: the pairs begin and end with the lock; safety blocks win\n");
     /* live, the memory was given back at frame 120: held at 30 for the late start, for a while */
-    put(60, 1); frame120(59.9, 100); g_inject_on = 0; g_mbuf_state = 0; g_ladder_native60 = 1; g_t_late_ok = 1; lock60_sync(); ASSERT(!g_lock_late);
+    put(60, 1); frame120(59.9, 100); g_inject_on = 0; g_mbuf_state = 0; g_ladder_native60 = 1; g_t_late_ok = 1; strcpy(g_inert_reason, "INERT: SAFE 60FPS NATIVE"); lock60_sync(); ASSERT(!g_lock_late);   /* the reason as safe_refuse writes it */
     set(50); ASSERT(g_lock_late == 1 && g_detected_60fps); for (int i = 0; i < 80; i++) lock60_sync(); ASSERT(g_lock_late == LOCK_LATE_WINS);
-    set(60); ASSERT(!g_lock_late); set(50); ASSERT(g_lock_late == 1); g_t_late_ok = 0; lock60_sync(); ASSERT(!g_lock_late);
+    set(60); ASSERT(!g_lock_late && g_detected_60fps); set(50); ASSERT(g_lock_late == 1); g_cfg.framegen = 0; lock60_sync(); ASSERT(!g_lock_late); g_cfg.framegen = 1; lock60_sync(); ASSERT(g_lock_late == 1);
+    g_ladder_native60 = 0; lock60_sync(); ASSERT(!g_lock_late); g_ladder_native60 = 1; lock60_sync(); ASSERT(g_lock_late == 1); g_t_late_ok = 0; lock60_sync(); ASSERT(!g_lock_late);
     printf("5 live without the canvas: 30 until the late start has come, 30 s at most\n");
+    /* the late start waited for a game that would not stop allocating: once more when it has stopped, but only then */
+    put(60, 1); frame120(59.9, 100); g_inject_on = 0; g_mbuf_state = 0; g_ladder_native60 = 1; g_t_late_ok = 1; strcpy(g_inert_reason, "INERT: SAFE 60FPS NATIVE");
+    g_t_quiet = 0; set(45); for (int i = 0; i < 200; i++) lock60_sync(); ASSERT(g_lock_late == LOCK_LATE_WINS); g_t_quiet = 1; lock60_sync(); ASSERT(g_lock_late == 1);
+    for (int i = 0; i < 200; i++) lock60_sync(); ASSERT(g_lock_late == LOCK_LATE_WINS); g_t_quiet = 0; lock60_sync(); g_t_quiet = 1; lock60_sync(); ASSERT(g_lock_late == LOCK_LATE_WINS);
+    /* it comes, and the lock goes back to 60: the native 60 as well. Not when the start has failed */
+    #define COME() (g_inject_on = 8, g_mbuf_state = 1, g_detected_60fps = 0, g_ladder_native60 = 0, g_t_late_ok = 0, g_inert_reason[0] = 0, g_forcefg_seen = 0)
+    COME(); lock60_sync(); lock60_sync(); ASSERT(wants() && !g_lock_late && !g_detected_60fps); for (int i = 0; i < 9; i++) { frame120(30.0, 900 + i); lock60_sync(); } ASSERT(wants());
+    set(60); ASSERT(!wants() && g_detected_60fps && g_fg60_left == 1); set(45); ASSERT(wants()); set(60); ASSERT(!wants());
+    /* the output goes to 120 Hz under a native 60 that was refused: a late start after 8 quiet seconds at 60, nothing is held */
+    for (int c = 0; c < 6; c++) {
+        put(c == 5 ? 45 : 60, 1); frame120(59.9, 100); g_inject_on = 0; g_mbuf_state = 0; g_detected_60fps = 1; g_ladder_native60 = c != 1; g_t_late_ok = 1; g_late60_done = g_late60_req = 0; strcpy(g_inert_reason, "INERT: SAFE 60FPS NATIVE");
+        g_osd_real_fps_x10 = 599; for (int i = 0; i < 99; i++) lock60_sync(); ASSERT(!g_late60_req);                   /* at 60 Hz: never */
+        g_out_hz = g_cfg.target_hz = 120; g_hz_confirm_until = c == 2; g_t_quiet = c != 3; if (c == 4) g_osd_real_fps_x10 = 300;
+        for (int i = 0; i < 15; i++) lock60_sync(); ASSERT(!g_late60_req && !g_lock_late); for (int i = 0; i < 9; i++) lock60_sync(); ASSERT(g_late60_req == (c == 0 || c == 5) && g_late60_done == g_late60_req && !g_lock_late);
+        g_hz_confirm_until = 0; g_t_quiet = 1; if (!g_late60_req) continue;
+        g_late60_req = 0; for (int i = 0; i < 99; i++) lock60_sync(); ASSERT(!g_late60_req);                            /* once */
+        COME(); lock60_sync(); ASSERT(wants()); g_out_hz = g_cfg.target_hz = 60; lock60_sync(); ASSERT(wants() == (c == 5)); set(60); ASSERT(!wants() && g_detected_60fps);
+    }
+    printf("5b the late start: again after the game has gone quiet, the way back to 60, the output at 120 Hz\n");
     /* Force FG over a lock, and off again */
     put(45, 1); g_cfg.force_fg = 1; forcefg_sync(); lock60_sync(); ASSERT(g_ff.on && player_lock() == 45 && g_cfg.fps_lock == 30); frame120(59.9, 100); ASSERT(wants());
     g_cfg.force_fg = 0; forcefg_sync(); lock60_sync(); ASSERT(!g_ff.on && g_cfg.fps_lock == 45 && g_auto_route == 1 && wants() && !g_detected_60fps);
@@ -287,6 +312,18 @@ def pacing(exe: pathlib.Path, full: bool = True) -> list:
     # a slow frame now and then: the next ones make up for it
     r, fps = go(120, [(30000.0 if i % 4 == 0 else 16000.0, 5000.0) for i in range(N)], fps_lock=40, fg=0)
     check(abs(fps - 39.96) < 0.1, f"a frame of 30 ms in four: {fps:.2f}")
+    # a load, or the console asleep: nothing of it stays. The next frames are as early on the screen as those before it
+    for lock in (45, 30):
+        tr = load(6000, 5000, 400, 400)
+        tr[300] = (2000000.0, tr[300][1])
+        r = rig.run(exe, 120, tr, mult=2, nmid=4, c3=6650, fps_lock=lock)
+        lat = [rig.metrics(r, i, i + 60)["lat"] for i in (150, 220, *range(306, 640, 60))]
+        check(max(lat) - min(lat) < 3.0, f"behind a freeze, lock {lock}: latency {lat}")
+    # the hold for frames without a pair ends with the pairs
+    r = rig.run(exe, 60, load(4000, 3000, 400, 400), mult=2, nmid=4, c3=6650, fps_lock=60)
+    check(r.end["tight"] > 0 and r.end["busy"] < 10, f"a fast game at 60 Hz x2: {r.end}")
+    r = rig.run(exe, 60, load(4000, 3000, 400, 400), mult=2, nmid=4, c3=6650, fps_lock=60, fg_until=300)
+    check(r.end["tight"] == 0, f"generation off for {N - 300} frames: {r.end}")
     # a game with a limiter of its own beside the lock keeps its own pace: the lock gives way
     rnd = random.Random(5)
     r = rig.run(exe, 120, [(rnd.gauss(9000, 600), rnd.gauss(8000, 600)) for _ in range(1860)], mult=2, nmid=3, fps_lock=30, limit_us=33333.3)
@@ -305,7 +342,13 @@ M = [   # broken copies: (name, file, what, instead)
     ("the off verdict comes and goes", "main.c", "    if (!g_cfg.force_fg && (plk <= 0 || plk >= FPS_LOCK_MAX))", "    if (!g_cfg.force_fg)"),
     ("an old 30 is a choice", "main.c", "(raw_lock == 30 && !lock_rule)", "0"),
     ("a new 30 is not", "main.c", "(raw_lock == 30 && !lock_rule)", "raw_lock == 30"),
-    ("held for ever", "main.c", "g_lock_late < LOCK_LATE_WINS ? g_lock_late + 1 : LOCK_LATE_WINS", "1"),
+    ("the refusal is a safety block", "main.c", "int late = can && player_lock() < FPS_LOCK_MAX &&", "int late = can && on &&"),
+    ("held for ever", "main.c", "g_lock_late < LOCK_LATE_WINS ? g_lock_late + 1 : busy && quiet ? 1 : LOCK_LATE_WINS", "1"),
+    ("never again", "main.c", ": busy && quiet ? 1 : LOCK_LATE_WINS", ": LOCK_LATE_WINS"),
+    ("again and again", "main.c", ": busy && quiet ? 1 :", ": quiet ? 1 :"),
+    ("no way back", "main.c", "else if (started && g_inject_on == 8", "else if (0 && g_inject_on == 8"),
+    ("120 Hz not yet confirmed", "main.c", ">= 100 && !__atomic_load_n(&g_hz_confirm_until, __ATOMIC_ACQUIRE);\n    fast", ">= 100;\n    fast"),
+    ("in the middle of a load", "main.c", "fast = hz && quiet &&", "fast = hz &&"),
     ("the ends go round", "pace_policy.h", "    return v < FPS_LOCK_MIN ? FPS_LOCK_MIN : v > FPS_LOCK_MAX", "    return v < FPS_LOCK_MIN ? FPS_LOCK_MAX : v > FPS_LOCK_MAX"),
     ("the row keeps quiet", "opt_status.h", "    if (opt_fg_running(s) && (int)fps_own_max(", "    if (0 && (int)fps_own_max("),
 ]
@@ -313,7 +356,10 @@ P = [   # of the pacing
     ("a refresh is 1/60 s", "pace_policy.h", "    return freq * (uint64_t)out_hz * (uint64_t)period_q8 / (256000000ull * lock);", "    return freq / lock;"),
     ("every frame starts a new grid", "pace_policy.h", "    if (!due || now > due + period / 2u || due > now + 2u * period)", "    if (!due || now > due || due > now + 2u * period)"),
     ("the lock counts only without pairs", "main.c", "fits = lock * n >= ohz;", "fits = lock * n >= ohz || paired;"),
-    ("frames without a pair", "main.c", "    if (g_lk.want && !paired) g_lk.tight = 60u;\n", ""),
+    ("for one second only", "main.c", "    if (fits && held > q8 >> 9) g_lk.tight = 60u;\n", ""),
+    ("for ever", "main.c", "    else if (n == 1u && g_lk.tight) g_lk.tight--;   // no pairs are asked for: over after 60 frames\n", ""),
+    ("a freeze is learnt", "main.c", "    if (own > g_lk.next - at) return;", ""),
+    ("frames without a pair", "main.c", "    if (g_lk.want && !paired) g_lk.tight = 60u;\n", "    if (0) g_lk.tight = 60u;\n"),
     ("no place on the grid", "main.c", "        if (ready) g_lk.next +=", "        if (0) g_lk.next +="),
     ("an uneven game shows it", "main.c", "    if (own < e && at + e + e / 8u < g_lk.next) cc_wait_until(at + e);\n", ""),
     ("nothing gives way", "pace_policy.h", "    if (due > now && due - now < period / 16u) {", "    if (0) {"),
@@ -360,12 +406,43 @@ def broken_pacing(m) -> str:
         return "" if pacing(rig.build(pathlib.Path(td))) else f"the broken copy \"{name}\" passes"
 
 
+def reload(name: str, main_c: str) -> list:
+    """the config file is read again in every start that frame 120 has seen, with generation or without; before that it is not"""
+    a = main_c.index("        if (cfg_due && g_inject_on == 8 && !g_bench_enabled) {\n")
+    body = main_c[a:main_c.index("        if (g_dump_frame && ", a)]
+    rc, out = clang(name, r"""
+#include <stdio.h>
+#include <stdint.h>
+static int g_inject_on, g_bench_enabled, saves, reads;
+static uint32_t g_last_disk_hash;
+static void save_adapt_ini(void) { saves++; }
+static void cfg_reload_from_disk(int force) { reads += force ? 100 : 1; }
+int main(void)
+{
+    int bad = 0;
+    for (int i = 0; i < 24; i++) {
+        const int cfg_due = i & 1, mode = i / 8 == 0 ? 0 : i / 8 == 1 ? 8 : 3;
+        g_last_disk_hash = i & 2 ? 0x8123u : 0; g_bench_enabled = i >> 2 & 1; g_inject_on = mode; saves = reads = 0;
+""" + body + r"""
+        const int on = cfg_due && !g_bench_enabled;
+        if (saves != (on && mode == 8) || reads != (on && (mode == 8 || g_last_disk_hash))) bad = printf("reload: mode %d, due %d, read before %d, bench %d: %d reads, %d saves\\n", mode, cfg_due, !!g_last_disk_hash, g_bench_enabled, reads, saves);
+    }
+    return bad != 0;
+}
+""", [])
+    return [] if rc == 0 else [out or f"reload: exit {rc}"]
+
+
 def main() -> None:
     rc, out = run_rules("rules", rules(MAIN), {})
     print(out, end="")
     fails = [] if rc == 0 else [f"rules: exit {rc}"]
     launcher()
-    fails += places()
+    fails += places() + reload("reload", MAIN)
+    for i, (a, b) in enumerate((("g_inject_on != 8 && g_last_disk_hash &&", "0 &&"), ("g_inject_on != 8 && g_last_disk_hash &&", "g_inject_on != 8 &&"), ("g_inject_on != 8 && g_last_disk_hash &&", "g_last_disk_hash &&"))):
+        assert MAIN.count(a) == 1, a
+        if not reload(f"reload{i}", MAIN.replace(a, b)):
+            fails.append(f"the broken copy {b!r} passes")
     exe = rig.build(ROOT)
     fails += pacing(exe)
     if not fails:

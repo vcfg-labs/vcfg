@@ -10,6 +10,7 @@ C. an open menu nobody touches for 3 s writes too: a game can be ended with the 
 D. the output rate: picked, applied, waiting, kept, taken back, run out, refused; from closing, cross and triangle.
 E. a write that fails at any of its steps says so, leaves the old file alone and is made up for by the next closing.
 F. "Frame gen" that the plugin switched off by itself does not get into the file; what the player set does.
+G. square loads the defaults and leaves the cursor on its row, whichever it is.
 Then the same program with broken copies of main.c has to fail.
 """
 import concurrent.futures
@@ -334,7 +335,27 @@ static int part_f(void)
     g_known_game = 1;
     return 0;
 }
-int main(void) { return part_a() || part_b() || part_c() || part_d() || part_e() || part_f(); }
+static int part_g(void)
+{
+    g_part = "G";
+    for (int cv = 0; cv < 2; cv++) for (int down = 0; down < 12 + cv; down++) {
+        start(PROFILE); g_canvas_mode = cv;
+        open_menu();
+        for (int i = 0; i < down; i++) press(PAD_DOWN);
+        int vis[OPT_ROW_N + 4], n = opt_menu_rows_cv(g_menu_edit.framegen, g_menu_edit.preset, g_menu_edit.fps_lock, cv, vis);
+        n = opt_menu_add_uncap(vis, opt_menu_add_render(vis, n, OPT_RM_OPEN), OPT_UC_OPEN);
+        const int row = vis[g_menu_sel];
+        CHECK(down % n == g_menu_sel);
+        press(PAD_SQUARE);
+        n = opt_menu_rows_cv(g_menu_edit.framegen, g_menu_edit.preset, g_menu_edit.fps_lock, cv, vis);
+        n = opt_menu_add_uncap(vis, opt_menu_add_render(vis, n, OPT_RM_OPEN), OPT_UC_OPEN);
+        CHECK(g_menu_sel < n && vis[g_menu_sel] == row && !g_menu_edit.render_mode && !g_menu_edit.uncap_auto);
+        press(PAD_CIRCLE);
+    }
+    g_canvas_mode = 0;
+    return 0;
+}
+int main(void) { return part_a() || part_b() || part_c() || part_d() || part_e() || part_f() || part_g(); }
 """
 
 

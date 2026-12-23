@@ -143,7 +143,7 @@ int main(int argc, char **argv)
     if (mode == 1) {   /* B */
         UpsCfg c = ups_parse(NULL); ck(!c.on, "no file = off"); c = ups_parse("0\n"); ck(!c.on, "\"0\" = off");
         c = ups_parse(""); ck(c.on && c.c100 == 80, "an empty file = on with the default"); c = ups_parse(" 50\n"); ck(c.on && c.c100 == 50, "\"50\"");
-        c = ups_parse("80 3 1 1"); ck(c.on && c.c100 == 80, "the text of earlier builds"); c = ups_parse("9999999999"); ck(c.on && c.c100 == 80, "an unusable number = the default");
+        c = ups_parse("80 3 1 1"); ck(c.on && c.c100 == 80 && !ups_old("80 3 1 1") && !ups_old("") && !ups_old(NULL), "the text of earlier builds"); c = ups_parse("65 old\n"); ck(c.on && c.c100 == 65 && ups_old("65 old\n"), "\"65 old\""); c = ups_parse("old"); ck(c.on && c.c100 == 80 && ups_old("old"), "\"old\" alone"); c = ups_parse("9999999999"); ck(c.on && c.c100 == 80, "an unusable number = the default");
         ck(ups_size_ok(1280, 720, 1280) && ups_size_ok(1600, 900, 1664) && !ups_size_ok(1920, 1080, 1920) && !ups_size_ok(1920, 800, 1920) && !ups_size_ok(320, 180, 320), "sizes");
         int e = 0;
         for (uint32_t t = 16; t <= 128; t += 8) { mkgame(20, t); if (ups_tail_dw(game, 20 + t) != t) e++; } mkgame(40, 0); if (ups_tail_dw(game, 40)) e++;
@@ -205,6 +205,7 @@ int main(int argc, char **argv)
             if (t[0] != (uint32_t)((uintptr_t)gad[idx] >> 8) || (t[2] & 0x3FFF) != 1279 || t[8] != (uint32_t)((uintptr_t)ad[idx] >> 8) || (t[10] & 0x3FFF) != 1919) e++; }
         ck(!e && f_reg == 0 && f_alloc == 1, "front: 300 flips: game's buffer i -> our buffer i, wait for index i, the game's tail last, no registration of our own");
         UpsList L; uint32_t n = 2; ck(!ups_front_take(&L, 8, &n, D, S, C, CS, 0) && !ups_front_take(&L, 7, &n, D, S, C, CS, 2) && n == 2, "front: another handle or index: untouched");
+        io(1, "50 old"); ck(g_ups.c100 == 50 && g_ups.old && !ups_own(), "front: \"old\" in play"); g_ups_auto = 1; io(0, "old"); ck(g_ups.c100 == 80 && !g_ups.old && ups_own(), "front: without the file never old"); g_ups_auto = 0;
         io(1, "50"); ck(g_ups.c100 == 50, "front: live sharpness");
         { uint32_t s0 = g_ups.seq, sl; finish(); sl = (s0 + 1) % UPS_SLOTS; uint8_t *sb = g_ups.ctl + UPS_SLOTS_OFF + sl * UPS_SLOT_BYTES; f_done = (volatile uint64_t *)(void *)(sb + 0x98); uint64_t t0 = f_now;
           int r1 = ups_front_vout(7, 1); const uint32_t *t = (const uint32_t *)sb; int lone = f_alone == 1 && g_ups.seq == s0 + 1 && f_now - t0 == 100 && t[0] == (uint32_t)((uintptr_t)gad[1] >> 8) && t[8] == (uint32_t)((uintptr_t)ad[1] >> 8);
@@ -243,24 +244,34 @@ int main(int argc, char **argv)
 #define SEES(t, a, w, h, p, b, ow, oh, op) ((t)[0] == (uint32_t)((uintptr_t)(a) >> 8) && ((t)[2] & 0x3FFF) == (w) - 1 && ((t)[2] >> 14 & 0x3FFF) == (h) - 1 && ((t)[4] >> 13 & 0x3FFF) == (p) - 1 \
         && (t)[8] == (uint32_t)((uintptr_t)(b) >> 8) && ((t)[10] & 0x3FFF) == (ow) - 1 && ((t)[10] >> 14 & 0x3FFF) == (oh) - 1 && ((t)[12] >> 13 & 0x3FFF) == (op) - 1 \
         && ((const float *)(t))[16] == 1.f / (ow) && ((const float *)(t))[17] == 1.f / (oh) && ((const float *)(t))[18] == (float)(w) && ((const float *)(t))[19] == (float)(h) && ((const float *)(t))[21] == 1.f / (h))
+#define CUT(o) (((const float *)TAB(o))[23])            /* not 0: the picture of the display controller (second path of ups4.ll) */
+#define K20(o) (TAB(o)[28])                             /* not 0: the 20 texels (third path), numbers at 0xA0 */
+        { float a[16], b[16], c[16]; int d = 0; ups_kernel(a, 80); ups_kernel(b, 10); ups_kernel(c, 71); for (int i = 0; i < 16; i++) d |= b[i] != c[i] && __builtin_fabsf(b[i] - c[i]) > 0.02f; ck(!d && __builtin_fabsf(a[0] - 0.4578f) < 1e-4f && __builtin_fabsf(a[15] - 0.415f) < 1e-4f, "numbers: 80 = the fit at .38; below 71 the softness stays at .29");
+          ups_kernel(b, 150); ups_kernel(c, 97); ck(!memcmp(b, c, sizeof(b)) && __builtin_fabsf(b[0] - 0.62734f) < 1e-4f, "numbers: above 97 they stay at .55"); }
         VoAttr b812 = SZ(1440, 812, 1536), b810 = SZ(1440, 810, 1536), q900 = SZ(1600, 900, 1664), p720 = SZ(1280, 720, 1280), odd = SZ(1440, 808, 1536);
         f_rule = rule;
         START(b812, 1); int32_t rc = vo_register_raw(7, 0, ad, 2, at);
         ck(g_ups.shared && rc == 1 && f_reg == 1 && f_reg_ad[0] == gad[0] && f_reg_ad[1] == gad[1] && f_reg_attr.width == 1440 && f_reg_attr.height == 810 && f_reg_attr.pitchInPixel == 1536 && !g_ups.small,
            "shared, 1440x812 (the title of the crash): VideoOut gets the game's buffers as 1440x810, no refused call");
         finish(); n = 2; ck(ups_front_take(&L, 7, &n, D, S, C, CS, 1) == 1 && SEES(TAB(0), gad[1], 1440, 810, 1536, ad[1], 1920, 1080, 1920), "shared, 1440x812: our pass reads the same 810 rows, so real and generated frames cover the same rectangle");
+        ck(CUT(0) == 0.01f && !K20(0), "shared: our picture is made like the display controller's; 3/4 is exact in binary");
+        g_ups.c100 = 79; finish(); n = 2; ck(ups_front_take(&L, 7, &n, D, S, C, CS, 0) == 1 && CUT(0) == 0.f && !K20(0), "shared: another sharpness than 80 is the old filter");
+        g_ups.c100 = 80; g_ups.old = 1; finish(); n = 2; ck(ups_front_take(&L, 7, &n, D, S, C, CS, 0) == 1 && CUT(0) == 0.f && !K20(0), "shared: \"old\" is the old filter too");
         ck(g_og2 == 0, "shared: no one group with buffers VideoOut does not know"); g_og2 = -1;
         START(b812, 0); rc = vo_register_raw(7, 0, ad, 2, at); finish(); n = 2;
         ck(!g_ups.shared && rc == 1 && f_reg == 1 && f_reg_attr.width == 1920 && g_og2 == -1 && ups_front_take(&L, 7, &n, D, S, C, CS, 0) == 1 && SEES(TAB(0), gad[0], 1440, 810, 1536, ad[0], 1920, 1080, 1920), "registered, 1440x812: 1080p to VideoOut, the empty rows are not enlarged");
+        { float k[16]; ups_kernel(k, 80); ck(CUT(0) == 0.f && K20(0) == 1 && !memcmp(TAB(0xA0), k, sizeof(k)), "registered: real and generated frames both come from ups4: 20 texels, their numbers in the slot");
+          g_ups.c100 = 89; finish(); n = 2; ups_front_take(&L, 7, &n, D, S, C, CS, 0); ups_kernel(k, 89); ck(K20(0) == 1 && !memcmp(TAB(0xA0), k, sizeof(k)), "registered: the number in the flag file moves them");
+          g_ups.old = 1; finish(); n = 2; ups_front_take(&L, 7, &n, D, S, C, CS, 0); ck(!K20(0) && CUT(0) == 0.f && ((const float *)TAB(0))[22] == 0.89f, "registered: \"old\" is the old filter at that sharpness"); }
         START(q900, 1); rc = vo_register_raw(7, 0, ad, 2, at); ck(rc == 1 && f_reg == 1 && !memcmp(&f_reg_attr, &q900, sizeof(q900)) && !g_ups.small, "shared, 1600x900: as before, the game's own attributes, one call");
-        { finish(); n = 2; ups_front_take(&L, 7, &n, D, S, C, CS, 0); uint32_t m = L.s[2] / 4 - 64, disp = 0; const uint32_t *q = L.d[2]; for (uint32_t i = 0; i < m; i += ((q[i] >> 16) & 0x3FFF) + 2) disp += ((q[i] >> 8) & 0xFF) == 0x15; ck(disp == 1, "shared, 1600x900: one dispatch"); }
+        { finish(); n = 2; ups_front_take(&L, 7, &n, D, S, C, CS, 0); uint32_t m = L.s[2] / 4 - 64, disp = 0; const uint32_t *q = L.d[2]; for (uint32_t i = 0; i < m; i += ((q[i] >> 16) & 0x3FFF) + 2) disp += ((q[i] >> 8) & 0xFF) == 0x15; ck(disp == 1 && CUT(0) == -0.01f, "shared, 1600x900: one dispatch; 5/6 falls short of its phases"); }
         for (int k = 0; k < 4; k++) {   /* a size VideoOut does not take at all; k 1: nor another pitch; k 2: rows it was given wrongly; k 3: our picture in the pool */
             VoAttr *A = k == 2 ? &odd : &b810; uint32_t want = k == 1 ? 1280 : 1536; static uint8_t pool[64];
             f_only = 1; f_pitch = k == 1 ? 1280 : 0; START(*A, 1); rc = vo_register_raw(7, 0, ad, 2, at);
             e = !(rc == 1 && f_reg == (k == 1 ? 3 : 2) && f_reg_ad[0] == gad[0] && f_reg_ad[1] == gad[1] && f_reg_attr.width == 1280 && f_reg_attr.height == 720 && f_reg_attr.pitchInPixel == want && g_ups.small == want);
             void *ours = g_ups.fdst[1]; if (k == 3) { g_canvas_mode = 1; g_cv_np = NP_ALL; g_ups_pool_va = (uintptr_t)pool; ours = pool; }
             finish(); n = 2; e |= ups_front_take(&L, 7, &n, D, S, C, CS, 1) != 1; g_canvas_mode = 0; g_cv_np = 0;
-            e |= !SEES(TAB(0), gad[1], 1440, A->height, 1536, ours, 1920, 1080, 1920) || !SEES(TAB(UPS_SLOT_T2), ours, 1920, 1080, 1920, gad[1], 1280, 720, want);
+            e |= !SEES(TAB(0), gad[1], 1440, A->height, 1536, ours, 1920, 1080, 1920) || !SEES(TAB(UPS_SLOT_T2), ours, 1920, 1080, 1920, gad[1], 1280, 720, want) || CUT(0) != 0.f || CUT(UPS_SLOT_T2) != 0.f || K20(0) || K20(UPS_SLOT_T2);
             const uint32_t *q = L.d[2]; uint32_t m = L.s[2] / 4 - 64, i = 0, disp = 0, order = 1, ud = 0, flush = 0, stamp = 0, tab2 = (uint32_t)(uintptr_t)TAB(UPS_SLOT_T2);
             while (i < m) { uint32_t op = (q[i] >> 8) & 0xFF, len = ((q[i] >> 16) & 0x3FFF) + 2;
                 if (op == 0x76 && q[i + 1] == 0x240) { ud++; if (ud == 2 && (q[i + 2] != tab2 || !flush)) order = 0; }
