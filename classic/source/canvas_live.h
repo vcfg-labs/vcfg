@@ -825,7 +825,7 @@ static int cv_gov_worth(uint32_t with_us, uint32_t off_us, uint32_t mult, uint32
    79.4 without, FG off for 16 s in every scene of that kind). Not when the pairs do not show a quarter more frames than the
    game alone: 60 fps at 60 Hz, 100 at 120 Hz. */
 static volatile uint32_t cv_gov_lock_fps;   /* main.c: the player's lock, 20..59 fps the pairs are paced to; 0: none */
-static volatile uint32_t cv_gov_more;       /* main.c: multiplier Auto can still take a larger one: its answer to a late game, not a cheaper tier */
+static volatile uint32_t cv_gov_more;       /* main.c: multiplier Auto can still take a larger one: its answer to a late game (1), or a cheaper tier first (2) */
 static uint32_t cv_gov_goal_us(uint32_t vb_us, uint32_t mult, uint32_t lock_fps)
 {
     uint32_t pair = vb_us * mult, lock = lock_fps ? 1000000u / lock_fps : 0u;
@@ -1308,7 +1308,8 @@ static void cv_gov_sample(uint64_t now, uint32_t dt_us, uint32_t gpu_us, uint32_
     /* WINEND: a slow game in its window without FG is an answer, not a change of the class: the end of the window reads it
        (GOVFREE). In one title every window ended here without a word: 39 fps with FG, 31 without (console 2026-12-22) */
     if (cv_gov_meas && was60 && vb_cls > 60u && goal_us <= t60_us) cv_gov_is60 = 1u;
-    int picked = nm_gov > 1u && vb_cls > 60u && !__atomic_load_n(&cv_gov_planned, __ATOMIC_RELAXED);   /* PICKED: pairs of x3 / x4 */
+    /* PICKED: pairs of x3 / x4, or Auto's of x2: it takes more generated frames before it gives up on them */
+    int picked = (nm_gov > 1u || cv_gov_more) && vb_cls > 60u && !__atomic_load_n(&cv_gov_planned, __ATOMIC_RELAXED);
     if (picked) { cv_gov_is60 = 0u; t30_us = goal_us; }   /* the goal is their rate, a 60 left over from x2 is no class here */
     if (vb_cls == 60u) cv_gov_free = 0u;
     if (cv_gov_own60_was || (cv_gov_free && !picked)) cv_gov_is60 = 1u;   /* HFR60T: known, not read from the period; GOVFREE: no class */
@@ -1580,7 +1581,7 @@ static void cv_gov_sample(uint64_t now, uint32_t dt_us, uint32_t gpu_us, uint32_
     for (uint32_t i = 0; i < CV_GOV_LONG; ++i) if (cv_gov_slk[i] > slk_max) slk_max = cv_gov_slk[i];
     if (late && cv_gov_tier != CV_GOV_OFF && slk_max < 5000u) {
         if (cv_gov_bound != 1u) cv_gov_ok_t = 0ull;
-        if (cv_gov_more) return;
+        if (cv_gov_more == 1u) return;
         cv_gov_susp_t = now;
         uint64_t pause = cv_gov_meas_backoff ? CV_GOV_HOLD_US << (cv_gov_meas_backoff - 1u) : CV_GOV_MEAS_GAP_US;
         int go = since >= (cv_gov_gap_us ? cv_gov_gap_us : CV_GOV_MEAS_GAP_US) &&

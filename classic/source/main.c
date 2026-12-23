@@ -10804,13 +10804,18 @@ static void auto_mult_frame(uint32_t dt_us)
     in.gpu_us = __atomic_load_n(&g_cv_ready_us[(in.run - 1u) & 3u], __ATOMIC_RELAXED); in.wait_us = __atomic_load_n(&cv_lp_fence_us, __ATOMIC_RELAXED);
     in.own_us = g_cpu_ema_us;
     in.canvas_us = __atomic_load_n(&cv_lp_frame_us, __ATOMIC_RELAXED);
+    // x2: the measured passes of LITE take half of those of FULL (3.5 against 6.9 ms); at x3 / x4 most of the time is the same passes per frame.
+    // The 2.36 tier is as cheap as LITE. bound 1: it was tried, or the game is late by itself
+    in.tier_us = in.run == 2u && cv_gov_tier == CV_GOV_FULL && cv_gov_bound != 1u && !cv_gov_c236_route() ? in.canvas_us / 2u : 0u;
     in.least = ((uint32_t)ohz + (uint32_t)player_lock() - 1u) / (uint32_t)player_lock();
     uint32_t was = g_am.mult;
-    if (auto_mult_step(&g_am, &in, !on) && on)
+    if (auto_mult_step(&g_am, &in, !on) && on) {
         lg("multiplier Auto: x%u -> x%u\n", was, g_am.mult);
+        if (cv_gov_tier != CV_GOV_FULL) { cv_gov_reset(); __atomic_store_n(&cv_need_cold, 1, __ATOMIC_RELEASE); }   // a verdict on another length of the pairs
+    }
     if (on && g_am.mult > g_am_most) g_am_most = g_am.mult;
     if (on && g_am.mult == 2u) __atomic_store_n(&g_hfr_60_regime, 1, __ATOMIC_RELEASE);   // it takes x2 for pairs of 2 refreshes only
-    cv_gov_more = on && in.run < in.max && in.run < (uint32_t)g_nmid + 1u;
+    cv_gov_more = on && in.run < in.max && in.run < (uint32_t)g_nmid + 1u ? (g_am.ask ? 2u : 1u) : 0u;
 }
 
 // The plan of the pair that is built now: how many generated frames (1..3).
@@ -13613,7 +13618,7 @@ static int32_t flip_inner_ex(int has_wl, uint32_t workload, uint32_t count, void
                 fg_submit_leave();
                 if (!pace_pre) {
                     if (sp_on) slotplan_pace();
-                    else if (g_inject_on == 8 && second_flip && fifo_wait_us) g_pair_next = 0ull;   // the queue held the game: the timer starts again
+                    else if (g_inject_on == 8 && second_flip && fifo_wait_us) { g_pair_next = 0ull; g_rel_t = t_s2e; }   // the queue held the game: the timer starts again, no pacer notes the release
                     else if (g_inject_on == 8 && second_flip && (pace_timer_on() || hfr_out)) pace_pair_ex((int32_t)handle, dt_enter_us, 0, hfr_out ? g_pair_slots : b30_pace_nvb(g_pair_slots));
                     else if (g_inject_on >= 7 && second_flip) {
                         int shown = (int)show_idx, pp1 = show_idx != index ? last_show : pace_p1;
@@ -14349,7 +14354,7 @@ int32_t sceVideoOutSubmitFlip_hook(int32_t handle, int32_t index, uint32_t mode,
                 gv_frame_end();
                 if (!pace_pre) {
                     if (sp_on) slotplan_pace();
-                    else if (g_inject_on == 8 && second_flip && fifo_wait_us) g_pair_next = 0ull;   // the queue held the game: the timer starts again
+                    else if (g_inject_on == 8 && second_flip && fifo_wait_us) { g_pair_next = 0ull; g_rel_t = sceKernelGetProcessTime(); }   // as the gnm path
                     else if (g_inject_on == 8 && second_flip && (pace_timer_on() || vo_hfr)) pace_pair_ex(handle, dt_enter_us, 0, vo_hfr ? g_pair_slots : 2u);
                     else if (g_inject_on >= 7 && second_flip) {
                         int shown = (int)show_idx, pp1 = show_idx != u_idx ? vo_last_show : pace_p1;

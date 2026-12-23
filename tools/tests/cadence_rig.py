@@ -282,7 +282,9 @@ static uint64_t g_cc_off_rel;
 #define CV_GOV_FULL 0u
 #define CV_GOV_CHEAP 2u
 static volatile uint32_t cv_gov_more;        /* multiplier Auto to the governor */
-static uint32_t cv_gov_tier; static int cv_need_cold;
+static uint32_t cv_gov_tier, cv_gov_bound = 1u; static int cv_need_cold;   /* bound 1: no cheaper tier to try; "lite" below has one */
+static double lite;                          /* > 0: LITE costs this part of the canvas, and a small governor takes it when it is asked to */
+static int cv_gov_c236_route(void) { return 0; }
 static void cv_gov_reset(void) { cv_gov_tier = 0u; }
 static volatile uint32_t cv_plan_multi;
 static int no_vec;                           /* 1: a title without game vectors */
@@ -414,7 +416,7 @@ static void push_job(int game_buf)   /* cur_nm 0: a native frame */
     memset(j, 0, sizeof(*j));
     j->frame = cur_frame; j->game_buf = game_buf; j->nm = cur_nm;
     for (int i = 0; i < cur_nm; i++) j->mids[i] = cur_mid_buf[i];
-    j->game_ns = cur_game_ns; j->canvas_ns = cost_ns[cur_nm];
+    j->game_ns = cur_game_ns; j->canvas_ns = (int64_t)(cost_ns[cur_nm] * (lite > 0 && cv_gov_tier ? lite : 1.0));
     j->write_ns = write_ns[cur_nm] && write_ns[cur_nm] < j->canvas_ns ? write_ns[cur_nm] : j->canvas_ns;
     if (early) { j->part = 2; j->game_ns = 0; }
 }
@@ -572,6 +574,7 @@ int main(int argc, char **argv)
     int limit_from = (int)A("limit_from", 0);   /* the game's limiter begins at this frame */
     early = (int)A("early", 0);
     cv_gov_tier = (uint32_t)A("tier", 0);
+    lite = A("lite", 0);
     if ((int)A("native60", 0)) { g_detected_60fps = 1; g_hfr_60_regime = hz >= 100; }   /* the frame-120 auto-detect */
     hz_sync_flip_rate_hw();
     static double cpu_us[1 << 16], gpu_us[1 << 16];
@@ -612,6 +615,13 @@ int main(int argc, char **argv)
         gov_seen[0] = cv_gov_n_mids; gov_seen[1] = cv_gov_pair_slots;
         reg_changes += k && reg_seen != g_hfr_60_regime; reg_seen = g_hfr_60_regime;
         plan_log[k][0] = g_eff_mult; plan_log[k][1] = g_pair_slots; plan_log[k][2] = (uint32_t)hw_rate;
+        if (lite > 0) {
+            static uint32_t asked; static int64_t up;
+            cv_gov_bound = 0u;
+            asked = cv_gov_more == 2u && !cv_gov_tier ? asked + 1u : 0u;
+            if (asked >= 96u) { cv_gov_tier = 1u; up = T; }
+            else if (cv_gov_tier && T - up > 15000000000ll) { up = T; cv_gov_tier = 0u; }   /* the probe */
+        }
         due_log[k] = cur_nm ? cv_rm_due[cur_mid_buf[0] & 31] : 0;
     }
     advance_to(T + 200000000);
