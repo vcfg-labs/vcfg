@@ -109,7 +109,9 @@ enum { OPT_US_HIDDEN,   // no picture is enlarged by us, or by the game where we
        OPT_US_ON,       // it can act on this picture
        OPT_US_CHECK,    // the game enlarges its picture itself: not looked at yet
        OPT_US_REST,     // ... and what it shows now is not enlarged (a menu)
-       OPT_US_LATER,    // the display enlarges the game's own picture: "Sharp" does not act there yet
+       OPT_US_LATER,    // the display enlarges the game's own picture: "Sharp" does not act there (UPS_PRE_ROW 0)
+       OPT_US_SIZE,     // ... and this is not 1280x720
+       OPT_US_FG,       // ... and the memory for it comes with frame generation
        OPT_US_NONE,     // not possible in this game
        OPT_US_FILE };   // a test file (LOG_DIR/upscale, unscale) decides
 // "Upscaler" goes in front of the last row (Opacity) too, behind the two above.
@@ -470,6 +472,8 @@ static inline OptStat opt_upscaler(const OptState *s)
     case OPT_US_CHECK: return opt_stat(OPT_READY, "checking the picture of the game");
     case OPT_US_REST: return opt_stat(OPT_READY, "nothing to do for this picture");
     case OPT_US_LATER: return opt_stat(OPT_INERT, "does nothing in this game yet");
+    case OPT_US_SIZE: return opt_stat(OPT_INERT, "only if the game draws 1280x720");
+    case OPT_US_FG: return opt_stat(OPT_READY, "needs frame generation switched on");
     default: return opt_stat(OPT_INERT, "not possible in this game");
     }
 }

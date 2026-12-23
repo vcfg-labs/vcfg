@@ -45,7 +45,7 @@ PRE = r"""
 #include <string.h>
 #include "shaders.h"
 #include "opt_status.h"
-static struct { int upscaler; } g_cfg = { 1 };
+static struct { int upscaler, framegen; } g_cfg = { 1, 1 };
 #define PKT3(op, nbody, st) (0xC0000000u | (((uint32_t)(nbody) - 1u) << 16) | ((uint32_t)(op) << 8) | ((uint32_t)(st) << 1))
 #define LOG_DIR "/x"
 #define GV_MAXE 24
@@ -396,8 +396,16 @@ int main(int argc, char **argv)
         g_cfg.upscaler = 0; ck(TAKEU(1) == 1 && !K20(0) && CUT(0) == 0.f && ((const float *)TAB(0))[22] == 0.8f && ROWS(OPT_US_ON, OPT_OFF, ""), "Soft: the filter before, from the next frame on");
         io(1, "80"); ck(TAKEU(0) == 1 && K20(0) == 1 && ROWS(OPT_US_FILE, OPT_INERT, "set by a test file, not by this row"), "the flag file wins"); g_cfg.upscaler = 1; io(1, "80 old"); ck(TAKEU(0) == 1 && !K20(0), "both ways");
         f_file = 0; START(p720, 1); f_file = 0; io(0, ""); g_ups_pool_va = (uintptr_t)gb; g_canvas_mode = 1; g_cv_np = NP_ALL; f_rule = NULL; vo_register_raw(7, 0, ad, 2, at);
-        uint32_t g[4][3]; int same = 1; for (int u = 1; u >= 0; u--) { g_cfg.upscaler = u; same &= TAKEU(u) == 1 && ONE(g); }
-        g_cfg.upscaler = 1; ck(same && ROWS(OPT_US_LATER, OPT_INERT, "does nothing in this game yet"), "shared: as the display controller either way, and the row says so"); g_ups_auto = 0;
+        uint32_t g[4][3]; f_own_read = 0;
+        ck(ROWS(OPT_US_CHECK, OPT_READY, "checking the picture of the game"), "shared, before the canvas has the pool");
+        ck(TAKEU(1) == 1 && RUNS(g) == 3 && ROWS(OPT_US_ON, OPT_ACTIVE, WORKS), "shared, Sharp: the game's picture sharpened first, no flag file needed");
+        g_cfg.upscaler = 0; ck(TAKEU(0) == 1 && ONE(g) && ROWS(OPT_US_ON, OPT_OFF, ""), "shared, Soft: as the display controller, from the next frame on"); g_cfg.upscaler = 1;
+        f_own_read = 1; ck(TAKEU(1) == 1 && ONE(g) && ROWS(OPT_US_NONE, OPT_INERT, "not possible in this game"), "a title that reads its last picture again: not sharpened, and the row says so"); f_own_read = 0;
+        g_canvas_mode = 0; ck(TAKEU(1) == 1 && ONE(g), "no pool: as the display controller"); g_cfg.framegen = 0; ck(ROWS(OPT_US_FG, OPT_READY, "needs frame generation switched on"), "  ... frame generation is off"); g_cfg.framegen = 1;
+        g_ups_pool_va = 0; g_flips = 5000; ck(ROWS(OPT_US_NONE, OPT_INERT, "not possible in this game"), "  ... it is on, but the pool had no room"); g_flips = 0; g_canvas_mode = 1;
+        io(1, "80"); ck(TAKEU(0) == 1 && ONE(g) && ROWS(OPT_US_FILE, OPT_INERT, "set by a test file, not by this row"), "the flag file without \"pre\" wins over Sharp");
+        VoAttr s900 = SZ(1600, 900, 1664); f_rule = none; START(s900, 1); f_file = 0; f_rule = NULL; vo_register_raw(7, 0, ad, 2, at); io(0, ""); g_ups_pool_va = (uintptr_t)gb;
+        ck(TAKEU(0) == 1 && ONE(g) && ROWS(OPT_US_SIZE, OPT_INERT, "only if the game draws 1280x720"), "shared, 1600x900: as the display controller, and the row says why"); g_ups_auto = 0;
         return bad; }
     if (mode == 7) {   /* I: the probe */
         static uint8_t gb[3][64]; void *const gad[3] = { gb[0], gb[1], gb[2] }; VoAttr full1080 = { 0x80000000u, 0, 0, 1920, 1080, 1920, 0, 0, 0 }, small720 = { 0x80000000u, 0, 0, 1280, 720, 1280, 0, 0, 0 };

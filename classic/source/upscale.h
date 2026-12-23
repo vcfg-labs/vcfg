@@ -67,8 +67,9 @@ _Static_assert(UPS_HEAD_DW + 128u <= UPS_DCB_DW, "our pass + the longest flip ta
 static uint32_t ups_buf_bytes(void) { return g_is_neo > 0 ? UPS_BUF_NEO : UPS_BUF_BYTES; }
 
 // The menu row "Upscaler" (config key upscaler, 1 = Sharp): the third path of ups4.ll or the first, UNSCALE or the frame as it is. It
-// acts at once. The flag files win over it. In SHARED it does nothing until the console has shown that "pre" works: then this is 1.
-#define UPS_PRE_ROW 0
+// acts at once. The flag files win over it. In SHARED Sharp is "pre" (console 2026-12-23: 0.43 ms instead of 0.24, the detail of a still
+// scene stays the same for 45 s, so nothing adds up). 0 = the row does nothing there.
+#define UPS_PRE_ROW 1
 static int g_uns_auto;               // render_mode.h: this start draws a scene of 1280x720 and the scan-out may stay 1920x1080
 static volatile int g_uns_verdict;   // for its record: 1 = the game enlarges it in the known way, 2 = in another one
 
@@ -656,7 +657,11 @@ static int ups_row(void)
         return g_ups.undo_soft >= 0 ? OPT_US_FILE : g_uns_verdict == 2 ? OPT_US_NONE : g_ups.undo_said == 2 ? OPT_US_REST : g_ups.undo_said ? OPT_US_ON : OPT_US_CHECK;
     if (g_ups.file) return OPT_US_FILE;
     if (!g_ups.shared) return OPT_US_ON;
-    return !UPS_PRE_ROW ? OPT_US_LATER : gv_own_read() || g_ups.small || g_ups.fgame.width != 1280u ? OPT_US_NONE : g_ups.pooled ? OPT_US_ON : OPT_US_REST;
+    if (!UPS_PRE_ROW) return OPT_US_LATER;
+    if (g_ups.fgame.width != 1280u || g_ups.fgame.height != 720u) return OPT_US_SIZE;
+    if (gv_own_read()) return OPT_US_NONE;
+    if (g_ups.pooled) return OPT_US_ON;
+    return !g_cfg.framegen ? OPT_US_FG : g_ups_pool_va || g_flips < 1200u ? OPT_US_CHECK : OPT_US_NONE;   // the pool comes with the canvas
 }
 #endif
 // io thread, every 2 s: the switch of UNSCALE, and whether most of what it sees comes from the game's scaler at all.
