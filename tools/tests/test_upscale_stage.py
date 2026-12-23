@@ -62,6 +62,7 @@ static size_t f_free = 0x40000000u; static int f_alloc, f_reg, f_reg_start, f_re
 static VoAttr f_reg_attr; static uint64_t f_now;
 static size_t sceKernelGetDirectMemorySize(void) { return 0x128000000ull; }
 static size_t dm_avail(size_t a) { return f_free; }
+static size_t dm_avail_range(long s, long e, size_t a, long *at) { return f_free; } static size_t ml_bytes(void) { return 0; }
 static void own_alloc_inc(void) {} static void own_alloc_dec(void) {}
 static int32_t sceKernelAllocateDirectMemory(long s, long e, size_t n, size_t a, int t, long *p) { f_alloc++; f_free -= n; *p = 0x100000000l; return 0; }
 static int32_t sceKernelMapDirectMemory(void **m, size_t n, int pr, int fl, long p, size_t a) { *m = calloc(1, n + 0x200000); *m = (void *)(((uintptr_t)*m + 0x1FFFFF) & ~(uintptr_t)0x1FFFFF); return 0; }
@@ -95,7 +96,7 @@ static void sceKernelUsleep(uint32_t us) { f_now += us; if (f_done) *f_done = 1;
 #define f_sceVideoOutGetFlipStatus f_status
 static int32_t sceVideoOutGetFlipStatus(int32_t h, VoFlipStatus *s) { return f_status(h, s); }
 static int g_status_hooked = 1;
-static int g_canvas_mode, g_cv_lite, g_ups_pool_want; static uint32_t g_cv_np, g_prev_idx, g_prev2_idx; static uint64_t g_ups_pool_va; static int g_og2 = -1;
+static int g_canvas_mode, g_cv_lite, g_ups_pool_want, g_cv_c236; static uint32_t g_cv_np, g_prev_idx, g_prev2_idx; static uint64_t g_ups_pool_va; static int g_og2 = -1;
 static int f_unreg, f_unreg_rc, f_dm_n; static uint8_t f_dm[64]; static int32_t (*f_unrule)(int32_t slot);
 static int32_t sceVideoOutUnregisterBuffers(int32_t h, int32_t slot) { f_unreg++; return f_unrule ? f_unrule(slot) : f_unreg_rc; }
 static void *alloc_dm_range(long s, long e, size_t n, size_t a, int t, long *p) { if (f_free < n || t != 3) return NULL; f_dm_n++; f_free -= n; *p = 0x100000; return f_dm; }
@@ -454,15 +455,16 @@ int main(int argc, char **argv)
         mkgame(40, 0); ck(!TAKES(0) && n == 2, "no flip tail: the frame goes out as the game made it"); mkgame(40, 64);
         f_skip = (g_ups.seq + 1) % UPS_SLOTS; int went = 0, not = 0; for (int i = 0; i < 40; i++) TAKES(i % 3) ? went++ : not++; ck(went == 16 && not == 24, "a pass the GPU never finishes: its slot is not written again, the frames go out as they are"); f_skip = -1; ck(TAKES(0) == 1, "  ... until it does");
         /* the 8 MB go back */
-        TAKES(0); f_skip = g_ups.seq % UPS_SLOTS; uint64_t t0 = f_now; uint8_t *va = g_shp.va; ck(!shp_give_back() && f_now - t0 < 110000u && g_shp.va == va && f_alloc == 1, "the game is refused memory while the GPU is still at it: 100 ms, then ours stays, nothing is freed under a pass"); f_skip = -1;
-        g_shp.in = 1; ck(!shp_give_back() && g_shp.va == va, "  ... or a flip hook"); g_shp.in = 0;
-        finish(); ck(shp_give_back() == 1 && !f_alloc && !g_shp.va && !shp_give_back(), "the passes are through: it goes back, once");
+        TAKES(0); f_skip = g_ups.seq % UPS_SLOTS; uint64_t t0 = f_now; uint8_t *va = g_shp.va; ck(!shp_give_back(0, 0x128000000l, 0x1000000u) && f_now - t0 < 110000u && g_shp.va == va && f_alloc == 1, "the game is refused memory while the GPU is still at it: 100 ms, then ours stays, nothing is freed under a pass"); f_skip = -1;
+        g_shp.in = 1; ck(!shp_give_back(0, 0x128000000l, 0x1000000u) && g_shp.va == va, "  ... or a flip hook"); g_shp.in = 0;
+        finish(); f_free = 0x400000u; ck(!shp_give_back(0, 0x128000000l, 0x1000001u) && !shp_give_back(0x1000000l, 0x2000000l, 0x100000u) && g_shp.va == va, "a request that would not fit with it either, or another range: it stays"); ck(shp_give_back(0, 0x128000000l, 0x1000000u) == 1 && !f_alloc && !g_shp.va && !shp_give_back(0, 0x128000000l, 0x1000000u), "the passes are through: it goes back, once");
         f_free = 0x40000000u; for (int i = 0; i < 200; i++) went = TAKES(0); ck(!went && !f_alloc, "and is not taken again in this start"); g_flips += 5000;
         ck(ROWS(OPT_US_RESTART, OPT_READY, "restart the game to use it"), "  the netpool was not asked at this start: a new start does that"); g_shp.asked = 1; ck(ROWS(OPT_US_NOMEM, OPT_INERT, "no free memory in this game"), "  it was: no memory"); g_cfg.framegen = 0; ck(ROWS(OPT_US_FG, OPT_READY, "needs frame generation switched on"), "  the pool comes with frame generation"); g_cfg.framegen = 1;
         g_ups_pool_va = (uintptr_t)pool; g_canvas_mode = 1; g_cv_np = NP_ALL; ck(TAKES(2) == 1 && SEES(TAB(0), gad[2], 1920, 1080, 1920, pool, 1920, 1080, 1920) && ROWS(OPT_US_ON, OPT_ACTIVE, WORKS), "8 MB of the netpool do as well"); g_cv_lite = 1; ck(!TAKES(2), "  only with the whole canvas in it"); g_cv_lite = 0; g_ups_pool_va = 0;
         /* memory is short from the start */
-        memset(&g_shp, 0, sizeof(g_shp)); g_shp.pct = -1; g_ups_pool_want = 0; f_free = 0x800000u + UPS_KEEP_FREE - 1; g_cfg.render_mode = 2; REGS(full); ck(g_ups_pool_want == 2 && g_shp.asked, "a start with a render mode asks the netpool, should the DirectMemory be short"); g_flips = 5000; f_alloc = 0; TAKES(0); ck(!TAKES(0) && !f_alloc, "one byte short of 8 MB and 64 for the game: nothing is taken"); f_free++; g_flips += 64; ck(TAKES(0) == 1 && f_alloc == 1, "  with it: taken");
-        g_cfg.render_mode = 0; g_ups_pool_want = 0; REGS(full); ck(!g_ups_pool_want && !g_shp.asked, "a start without a mode does not ask"); f_mode = 2;
+        memset(&g_shp, 0, sizeof(g_shp)); g_shp.pct = -1; g_ups_pool_want = 0; f_free = 0x800000u + UPS_KEEP_FREE - 1; g_cfg.render_mode = 2; g_flips = 0; REGS(full); TAKES(0); ck(g_shp.asked == 1 && !g_ups_pool_want, "a start with a render mode"); g_flips = 100; TAKES(0); ck(g_shp.asked == 2 && g_ups_pool_want == 1, "  ... asks the netpool before the canvas divides it, the DirectMemory is short");
+        g_ups_pool_want = 0; g_shp.asked = 1; g_cv_c236 = 1; TAKES(0); ck(g_shp.asked == 2 && !g_ups_pool_want, "  ... not when the 2.36 tier needs that room"); g_cv_c236 = 0; g_shp.asked = 1; { size_t was = f_free; f_free = SHP_DM; TAKES(0); f_free = was; } ck(g_shp.asked == 2 && !g_ups_pool_want, "  ... nor with enough DirectMemory for the generator and this"); g_flips = 5000; f_alloc = 0; TAKES(0); ck(!TAKES(0) && !f_alloc, "one byte short of 8 MB and 64 for the game: nothing is taken"); f_free++; g_flips += 64; ck(TAKES(0) == 1 && f_alloc == 1, "  with it: taken");
+        g_cfg.render_mode = 0; g_shp.asked = 0; REGS(full); TAKES(0); ck(!g_ups_pool_want && !g_shp.asked, "a start without a mode does not ask"); f_mode = 2;
         /* sets of the game */
         g_t_dfmt = 9; REGS(ten); ck(TAKES(1) == 1 && MARK(UPS_SLOT_T2) == 1.f / 3 && ((const float *)TAB(0))[22] == 1.f / 3 && (TAB(0)[1] >> 20 & 0x3F) == 9, "2_10_10_10: a mark two bits of alpha can hold"); g_t_dfmt = 10;
         REGS(wide); ck(TAKES(1) == 1 && SEES(TAB(0), gad[1], 1920, 1080, 2048, g_shp.va, 1920, 1080, 1920) && SEES(TAB(UPS_SLOT_T2), g_shp.va, 1920, 1080, 1920, gad[1], 1920, 1080, 2048), "a wider pitch of the game's: ours keeps its own");
@@ -562,7 +564,7 @@ def main():
             print(f"mode {mode}: exit {r.returncode} {r.stderr[-500:]}")
             fails += 1
     # the wiring in main.c: one call site, behind the integer test
-    ok = MAIN_C.count("ups_front_take(") == 1 and "int ups = g_ups.fn ? ups_front_take(" in MAIN_C and MAIN_C.count("ups_front_register(") == 1 and MAIN_C.count("int ups = g_ups.fn ? ups_front_vout(") == 1 and MAIN_C.count("shp_take(") == 1 and MAIN_C.count(": shp_vout(") == 1
+    ok = MAIN_C.count("ups_front_take(") == 1 and "int ups = g_ups.fn ? ups_front_take(" in MAIN_C and MAIN_C.count("ups_front_register(") == 1 and MAIN_C.count("int ups = g_ups.fn ? ups_front_vout(") == 1 and MAIN_C.count("shp_take(") == 1 and MAIN_C.count(": shp_vout(") == 1 and MAIN_C.count("#define SHP_GIVE_BACK shp_give_back\n#include \"mids_live.h\"") == 1
     print("ok  " if ok else "FAIL", "main.c: one call site for each entry, behind the flag")
     row = MAIN_C.count("    g_cfg.upscaler      = c.upscaler;") == 1 and "    c->upscaler       = 1;" in MAIN_C   # plugin_load: Soft from the first frame on
     print("ok  " if row else "FAIL", "main.c: the menu's key is known before the first frame, Sharp without one")

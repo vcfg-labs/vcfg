@@ -633,7 +633,6 @@ static long g_cv_hist_phys;
 static size_t g_cv_hist_sz;
 static uint64_t g_cv_np_scan;   /* poolbig: our scanout in the pool (NP_FIT_SCAN), 0 = not */
 static int g_np_mem;             /* poolbig: the registered scanout is g_cv_np_scan (never ours to unmap or release) */
-#define UPS_POOL_DM 0x6000000u    /* three generated frames, SHARPEN and the 64 MB it leaves the game */
 static int g_ups_pool_want;      /* UPSCALE front, SHARED (upscale.h): our buffers are in FlexibleMemory (off: flag ups_pool = 0) */
 static uint64_t g_ups_pool_va;   /* 8 MB of the pool for it, 0 = none; once per launch */
 #endif
@@ -1331,8 +1330,6 @@ static inline void late60_note_game_alloc(void)
 #undef LATE60_NOTE_GAME_ALLOC
 #define LATE60_NOTE_GAME_ALLOC() late60_note_game_alloc()
 
-static int shp_give_back(void);   // upscale.h: 8 MB of ours that a refused request of the game gets back
-#define GAME_SHORT_MORE() shp_give_back()
 #include "debug_hooks.h"
 #include "updnotice.h"   // once-a-day "VCFG update may be available" hint (io_thread only; after debug_hooks.h: ph_syscall6)
 #include "mem_fit.h"     // beta21 fit margins for new plugin allocations after boot (MemAvail, mem_avail_now)
@@ -6056,8 +6053,7 @@ static int canvas_np_choose(size_t one)
             g_cv_np = pl->mask;
             if (form == NP_FIT_HIST) g_cv_lite = 1;
             __atomic_store_n(&g_np.claimed, 1, __ATOMIC_RELEASE);
-            // 2: SHARPEN (upscale.h) takes DirectMemory when there is enough, and the 2.36 tier comes first in the pool
-            if (g_ups_pool_want && !g_ups_pool_va && form == NP_FIT_ALL && (g_ups_pool_want == 1 || (in.dm_big < UPS_POOL_DM && !g_cv_c236))) {
+            if (g_ups_pool_want && !g_ups_pool_va && form == NP_FIT_ALL) {
                 uint64_t uv = np_ups_place(pl, va, size, 0x800000u);
                 __atomic_store_n(&g_ups_pool_va, uv, __ATOMIC_RELEASE);
                 np_logf("NETPOOL UPSCALE front: 8 MB of the pool for its output: %s (va 0x%llx, groups end +0x%llx of 0x%llx)", uv ? "taken" : "no room",
@@ -8222,6 +8218,8 @@ static void lock_even(void)
     if (own < e && at + e + e / 8u < g_lk.next) cc_wait_until(at + e);
 }
 
+static int shp_give_back(long s, long e, size_t len);   // upscale.h: 8 MB of ours that a refused request of the game gets first
+#define SHP_GIVE_BACK shp_give_back
 #include "mids_live.h"   // MIDS LIVE: the buffers x3 / x4 need, taken while the game runs
 
 // x2 of a 30 fps game at 120 Hz: a pair is 4 refreshes long and its generated frame stays on screen for 2 of them. This

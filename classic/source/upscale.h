@@ -299,6 +299,7 @@ static struct {
 
 // SHARPEN, the set of the game on the screen
 #define SHP_BYTES 0x800000u
+#define SHP_DM 0x6000000u               // DirectMemory with less than this free before the generator: three of its frames, ours, 64 MB
 #define SHP_FLIPS 600u                 // no DirectMemory before: the generator comes first (frame 120, or a little later)
 static struct {
     uint64_t src[16];                  // the game's buffers of 1920x1080 by index, 0 = not one we can work on
@@ -310,7 +311,7 @@ static struct {
     int backs;                         // the game needed it back: not again in this start
     volatile uint32_t done;            // the flip of the last pass, 0 = none
     int own;                           // the scanner watches the set (gv_set_own)
-    int asked;                         // the netpool was asked for its 8 MB (a render mode at the start)
+    int asked;                         // a render mode at the start: 1 = the netpool is asked for its 8 MB if need be, 2 = decided
     volatile int pct;                  // the flag file: -1 = none, 0 = off, else percent
     uint32_t last;                     // the flip of the last look for memory
 } g_shp = { .pct = -1 };
@@ -579,6 +580,10 @@ static uint64_t shp_room(uint32_t flips)
 }
 static int shp_can(int32_t handle, uint32_t idx)
 {
+    if (g_shp.asked == 1 && g_flips + g_vo_submit_flips >= INJECT_AFTER_FLIPS - 20u) {   // just before the canvas divides the pool
+        g_shp.asked = 2;
+        if (dm_avail(0x200000u) < SHP_DM && !g_cv_c236) g_ups_pool_want = 1;   // the 2.36 tier comes first there
+    }
     if (!(g_shp.mode = shp_mode()) || idx >= 16u || !g_shp.src[idx] || handle != g_shp.handle || g_is_neo > 0) return 0;
     if (!g_shp.own) { g_shp.own = 1; gv_set_own((void *const *)(void *)g_shp.src, 4u); }
     if (!g_ups.ctl) g_ups.ctl = ups_control();
@@ -610,13 +615,15 @@ static int shp_vout(int32_t handle, uint32_t idx)
     return 0;
 }
 // The game was refused DirectMemory (debug_hooks.h), any thread: 1 = ours is back, ask again. No new pass gets it from here on;
-// the ones under way have to be through. A GPU that does not get there in 100 ms: ours stays, nothing is freed under it.
-static int shp_give_back(void)
+// the ones under way have to be through. A GPU that does not get there in 100 ms: ours stays, nothing is freed under it. Not for a
+// request that would not fit with it either (a block has a free piece on both sides; the added mids can go after it).
+static int shp_give_back(long s, long e, size_t len)
 {
+    if (!g_shp.va || g_shp.phys >= e || g_shp.phys + (long)SHP_BYTES <= s || 2u * dm_avail_range(s, e, 0x4000u, NULL) + SHP_BYTES + ml_bytes() < len) return 0;
     uint8_t *va = __atomic_exchange_n(&g_shp.va, NULL, __ATOMIC_SEQ_CST);
     if (!va) return 0;
     g_shp.backs = 1;
-    for (uint64_t t0 = sceKernelGetProcessTime();;) {
+    for (const uint64_t t0 = sceKernelGetProcessTime();;) {
         int busy = __atomic_load_n(&g_shp.in, __ATOMIC_SEQ_CST);
         for (uint32_t s = 0; s < UPS_SLOTS; s++) busy |= g_ups.busy[s] && !((volatile uint64_t *)(void *)(g_ups.ctl + UPS_SLOTS_OFF + s * UPS_SLOT_BYTES + 0x80u))[3];
         if (!busy) break;
@@ -721,8 +728,7 @@ static void shp_note(int32_t handle, int32_t start, void *const *ad, int32_t num
     for (int32_t i = 0; i < num; i++) g_shp.src[start + i] = ok ? (uint64_t)(uintptr_t)ad[i] : 0u;
     if (!start && ok) {
         g_shp.own = 0;
-        if (g_cfg.render_mode > 0 && !g_ups_pool_want && ups_pool_flag()) g_ups_pool_want = 2;   // 2 = only when the DirectMemory is short
-        g_shp.asked = g_ups_pool_want == 2;
+        if (!g_shp.asked) g_shp.asked = g_cfg.render_mode > 0 && ups_pool_flag();
     }
 }
 // FRONT, first thing in the RegisterBuffers hook: the game's low-resolution set 0..num-1 is registered as ours. The caller
@@ -796,7 +802,6 @@ static void ups_front_register(int32_t handle, int32_t start, void *const **addr
     g_ups.handle = handle;
     g_ups.fn = (uint32_t)num;
     if (g_ups.shared) gv_set_own(g_ups.fsrc, (uint32_t)num);
-    else if (g_ups_pool_want == 2) g_ups_pool_want = 0;
     STAGE("UPSCALE front: the game's %d buffers %ux%u pitch %u are %s ours of %ux%u (%p, 0x%zx DirectMemory left free), c %u/100", num,
           a->width, a->height, a->pitchInPixel, g_ups.shared ? "SHARED with" : "registered as", UPS_OUT_W, UPS_OUT_H, (void *)g_ups.mem, dm_avail(0x200000u), g_ups.c100);
     if (g_ups.fgame.height != a->height)
