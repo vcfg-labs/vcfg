@@ -96,13 +96,14 @@ def run_c(name: str, code: str) -> str:
 
 def build_runtime_harness() -> str:
     cfg_struct = MAIN_C[MAIN_C.index("typedef struct {\n    int framegen;"):MAIN_C.index("} fg_config_t;") + len("} fg_config_t;")]
-    fn_vov_ready = extract_func(MAIN_C, "static int vov_ready(void)")
+    fn_vov_ready = "\n".join(extract_func(MAIN_C, f) for f in (
+        "static int osd_alone(void)", "static int fg_next_start(void)", "static void *menu_memory(size_t sz, size_t align, long *phys)\n{", "static int vov_ready(void)"))
     fn_overlay_label = extract_func(MAIN_C, "static const char *overlay_label(int ov)")
     fn_vov_row = extract_func(MAIN_C, "static void vov_row(VovMenu *m,")
     fn_cv_osd_want = extract_func(MAIN_C, "static int cv_osd_want(void)")
-    fn_cv_osd_pipe = extract_func(MAIN_C, "static int cv_osd_pipeline_ok(void)")
+    fn_cv_osd_pipe = extract_func(MAIN_C, "static int osd_fits(void)") + "\n" + extract_func(MAIN_C, "static int cv_osd_pipeline_ok(void)")
     fn_cv_menu_open = extract_func(MAIN_C, "static int cv_menu_can_open(int *waiting_out)")
-    fn_osd_build = extract_func(MAIN_C, "static void osd_build_slot(")
+    fn_osd_build = extract_func(MAIN_C, "static void osd_build_slot(") + "\n" + extract_func(MAIN_C, "static uint32_t osd_xy_fit(")
     fn_cv_emit_one = extract_func(MAIN_C, "static uint32_t *cv_osd_emit_one(")
     fn_cv_splice_multi = extract_func(MAIN_C, "static uint32_t cv_osd_splice_canvas_dcb_multi(")
     fn_cv_splice = extract_func(MAIN_C, "static uint32_t cv_osd_splice_canvas_dcb(")
@@ -150,6 +151,7 @@ static uint32_t g_hud_packed = 0;
 #include "vov_glue.h"
 #include "fg8_table.h"
 #include "opt_status.h"
+#include "mem_fit.h"
 
 """ + cfg_struct + r"""
 
@@ -201,6 +203,17 @@ static void *alloc_dm(size_t sz, size_t align, int type)
 static size_t g_dm_av = 0x1000000u;
 static size_t dm_avail(size_t align) { (void)align; return g_dm_av; }
 static int is_cusa06782(void) { return 0; }
+/* MENU (main.c menu_memory): what the game leaves; flex: how much FlexibleMemory is free */
+static size_t g_flex_av = 0x4000000u;
+static int32_t sceKernelAvailableFlexibleMemorySize(size_t *out) { *out = g_flex_av; return 0; }
+static size_t sceKernelGetDirectMemorySize(void) { return 0x128000000ull; }
+static void *alloc_dm_range(long s, long e, size_t sz, size_t align, int type, long *phys)
+{
+    (void)s; (void)e;
+    void *m = alloc_dm(sz, align, type);
+    if (m) *phys = 0x10000;
+    return m;
+}
 
 static char g_log_buf[4096];
 static int g_log_n = 0;
@@ -220,6 +233,9 @@ static int g_valve_flex_work = 0;   /* main.c: work block from FlexibleMemory af
 static int g_canvas_mode = 1;
 static int g_inject_on = 8;
 static int g_gpu_state = 1;
+static int g_mbuf_state = 1, g_boot_fg_off = 0;   /* frames are generated: osd_alone() is 0 (the other starts: test_menu_always.py) */
+static volatile int g_fg_decided = 1;
+static volatile uint64_t g_menu_ask = 0;
 static int g_sh8_ok = 1;
 static uint32_t g_sh8_off[17];
 static volatile int g_fmt_supported = 1;
@@ -397,7 +413,7 @@ int main(void)
     CHECK(g_menu_open == 0 && g_flex_calls == 0 && g_dm_calls == 0);
     g_sh8_off[15] = 0xB000u;
 
-    /* 1b: gpu_state == 0 (before frame 120 or safe_refuse) -> must NOT open */
+    /* 1b: gpu_state == 0 with the generated frame's buffers there -> must NOT open (a start without them: test_menu_always.py) */
     reset_pad_state();
     g_gpu_state = 0;
     hold_combo(3000);

@@ -637,6 +637,7 @@ static void gv_set_display(const uint64_t *b, int n, uint32_t w, uint32_t h) {{ 
 static void gv_start(int on) {{ if (on) g_sim_gv_starts++; }}
 static void io_start(void) {{ g_sim_io_starts++; }}
 static void mon_start(void) {{ g_sim_mon_starts++; io_start(); }}
+static void menu_start(void) {{}}   /* MENU: the pad and the io thread of every start (test_menu_always.py) */
 #define LADDER_IO_START() io_start()
 #define LADDER_CALL(x) x
 

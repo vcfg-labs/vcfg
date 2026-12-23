@@ -100,6 +100,7 @@ class TestT22aDebugRec(unittest.TestCase):
                 "mid1080_scale",
                 "mid1080_mask",
                 "osd_build_slot",
+                "osd_xy_fit",
                 "calc_rcas_params",
                 "real_aa_on",
                 "rcas_static_flag",

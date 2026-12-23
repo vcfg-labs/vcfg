@@ -22,7 +22,7 @@ OOM_STATE = "".join(ac.define_line(HOOKS_H, n) for n in
 # the adapt keys and beta defaults the ini reader and writer use
 ADAPT_STATE = "".join(
     re.search(rf"^static [^\n]*\b{n}\b[^\n]*;[^\n]*\n", MAIN_C, re.M)[0] for n in
-    ("g_adapt_oom_fg_off", "g_adapt_oom_safe_prev", "g_safe_st_boot", "g_beta_ini_set", "g_ov_only")) + ac.define_line(MAIN_C, "ADAPT_OOM_FG_OFF_KEYS")
+    ("g_adapt_oom_fg_off", "g_adapt_oom_safe_prev", "g_safe_st_boot", "g_beta_ini_set", "g_ov_only", "g_boot_fg_off")) + ac.define_line(MAIN_C, "ADAPT_OOM_FG_OFF_KEYS")
 
 # force_fg stays off in these harnesses: its sync has nothing to do then (test_forcefg.py covers it)
 FORCEFG_STUB = "static void forcefg_sync_boot(int plock, int proute) { (void)plock; (void)proute; }\n"

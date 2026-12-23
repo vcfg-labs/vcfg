@@ -259,6 +259,7 @@ static uint32_t g_gv_letters_base = 0;
 static void gv_start(int on) {{ if (on) sim_gv_starts++; }}
 static void gv_set_display(const uint64_t *b, int n, uint32_t w, uint32_t h) {{ (void)b; (void)n; (void)w; (void)h; }}
 static void mon_start(void) {{ sim_mon_starts++; io_start(); }}
+static void menu_start(void) {{}}   /* MENU: the pad and the io thread of every start (test_menu_always.py) */
 static int sceKernelOpen(const char *p, int f, int m) {{ (void)p; (void)f; (void)m; return -1; }}
 static long sceKernelRead(int fd, void *b, size_t n) {{ (void)fd; (void)b; (void)n; return -1; }}
 static int sceKernelClose(int fd) {{ (void)fd; return 0; }}

@@ -618,6 +618,15 @@ static int g_canvas_mode = 0;
 static int canvas_release_blocked(void);
 static void canvas_forget_pool(void);
 static int g_gpu_state = 0; // 0 untried, 1 ok, -1 failed
+// MENU: every start shows the menu, the counter and the toasts, also one that generates nothing: switched off in the file, a
+// native 60 title, every refusal of frame 120. Such a start (osd_alone) takes nothing in advance. The GPU block comes with the
+// first frame that has something to draw (gpu_init_step), the bitmaps with the menu itself (vov_ready), both from what the game
+// can spare (menu_memory), and a frame with nothing to draw goes out as the game made it.
+static int g_gpu_menu = 0;                 // the GPU block was taken for the overlay alone: no work memory yet
+static int g_boot_fg_off = 0;              // the file said framegen = 0 when the game started: nothing was set up for it
+static volatile int g_fg_decided = 0;      // frame 120 has decided (vout_fg_ctx_init)
+static volatile uint64_t g_menu_ask = 0;   // the menu's buttons are held: until this time what draws it is made ready
+static void *menu_memory(size_t sz, size_t align, long *phys);
 
 static void *g_pre_gpu = NULL, *g_pre_work = NULL;
 // netpool (netpool.h, canvas_live.h): canvas groups that live in the external physhm pool. g_np_work: g_pre_work is the
@@ -1828,8 +1837,15 @@ static int crisis_release_mid_reserve(void)
 
 static void gpu_init(void)
 {
-    STAGE("gpu_init enter pre_gpu=%p pre_work=%p", g_pre_gpu, g_pre_work);
-    g_gpu_state = -1;
+    const int alone = g_mbuf_state != 1 && !g_bench_enabled;   // MENU: for the overlay, nothing is generated
+    const int again = g_gpu_menu;                              // ... which has its block already, and frame generation starts now
+    if (alone && !g_pre_gpu) {
+        g_pre_gpu = menu_memory(GPU_SZ_BASE, GPU_SZ_BASE, &g_pre_gpu_phys);
+        if (!g_pre_gpu) return;   // still untried: the next frame that wants it asks again
+        g_gpu_sz = GPU_SZ_BASE;
+    }
+    STAGE("gpu_init enter pre_gpu=%p pre_work=%p%s", g_pre_gpu, g_pre_work, alone ? " (for the menu)" : again ? " (the menu has it)" : "");
+    if (!again) g_gpu_state = -1;
     {
         char hpath[96] = LOG_DIR "/hud";
         if (g_title_id[0] && strcmp(g_title_id, "UNKNOWN") != 0)
@@ -1875,7 +1891,7 @@ static void gpu_init(void)
         }
     }
     if (!addr) { STAGE("gpu_init FAILED: no GPU memory (0x%zx) -> native", (size_t)g_gpu_sz); return; }
-    memset(addr, 0, g_gpu_sz);
+    if (!again) memset(addr, 0, g_gpu_sz);   // else the GPU may still draw the menu from it: the same shaders go to the same places
     memcpy(addr, cs_code, sizeof(cs_code));
     memcpy((uint8_t *)addr + 0x100, ghost_code, sizeof(ghost_code));
     memcpy((uint8_t *)addr + 0x400, rect_code, sizeof(rect_code));
@@ -1915,7 +1931,7 @@ static void gpu_init(void)
             else { memcpy((uint8_t *)addr + off, pack16_code, sizeof(pack16_code)); g_bench_pack_off = off; }
         }
 #endif
-        if (g_sh8_ok && gv_armed() && g_gpu_sz == GPU_SZ) {
+        if (g_sh8_ok && gv_armed() && g_gpu_sz == GPU_SZ && !alone) {
             int vok = 1;
             for (int i = 10; i < 14; i++) {
                 if (off + nw[i] * 4 > DCB8_OFF) { vok = 0; break; }
@@ -1944,21 +1960,34 @@ static void gpu_init(void)
     }
     if (g_pre_work) {
         g_work = (uint8_t *)g_pre_work;
-    } else if (!g_canvas_mode) {
+    } else if (!g_canvas_mode && !alone) {
         size_t wsz = (g_inject_on == 8) ? WORK_SZ_8 : WORK_SZ;
         g_pre_work = alloc_work_early(wsz, 3);
         g_work_garlic = (g_pre_work != NULL && g_pre_work_phys >= 0);
         if (!g_pre_work) g_pre_work = alloc_work_early(wsz, 0);
         g_work = (uint8_t *)g_pre_work;
     }
-    if (!g_work) lg("gpu_init: work memory unavailable, mode 6 disabled\n");
+    if (!g_work && !alone) lg("gpu_init: work memory unavailable, mode 6 disabled\n");
+    g_gpu_menu = alone;
     g_mon = (volatile uint32_t *)((uint8_t *)addr + MON_OFF);
     g_gpu = (uint8_t *)addr;
     __atomic_store_n(&g_done, (volatile uint32_t *)((uint8_t *)addr + SLOT0 + 0x900), __ATOMIC_RELEASE);
     g_gpu_state = 1;
     pyr_cache_invalidate();
     STAGE("gpu_init ok at %p work %p", addr, (void *)g_work);
-    lg("gpu_init: ok at %p (%s), work %p\n", addr, g_pre_gpu ? "early" : "late", (void *)g_work);
+    lg("gpu_init: ok at %p (%s), work %p\n", addr, alone ? "for the menu" : g_pre_gpu ? "early" : "late", (void *)g_work);
+}
+// MENU: memory for the overlay of a start that generates nothing, while the game runs. FlexibleMemory, else DirectMemory, and
+// only where the game keeps some of it. NULL = nothing was taken.
+static void *menu_memory(size_t sz, size_t align, long *phys)
+{
+    size_t fa = 0;
+    *phys = -1L;
+    if (((int32_t (*)(size_t *))(void *)sceKernelAvailableFlexibleMemorySize)(&fa) == 0 && fa >= sz + MF_FLEX_MARGIN) {
+        void *m = alloc_flex_gpu(sz, align);
+        if (m) return m;
+    }
+    return dm_avail(0x10000u) >= sz + 0x800000u ? alloc_dm_range(0, (long)sceKernelGetDirectMemorySize(), sz, align, 0 /*WB_ONION*/, phys) : NULL;
 }
 
 #define PKT3(op, nbody, st) (0xC0000000u | (((uint32_t)(nbody) - 1u) << 16) | ((uint32_t)(op) << 8) | ((uint32_t)(st) << 1))
@@ -2151,6 +2180,14 @@ static uint32_t build_dcb_flow(uint32_t *p0, uint64_t P, uint64_t C, uint64_t M,
 
 // VCFG overlay (overlay/vov.c): menu panel and corner FPS counter in the launcher design.
 // osd8 composites the bitmap; fill_table8_ext points V#palette / V#pixels at g_vov_pal / g_vov_pix.
+static int osd_alone(void)   // MENU: nothing is generated in this start, or nothing yet; false before frame 120 has decided
+{
+    return __atomic_load_n(&g_fg_decided, __ATOMIC_ACQUIRE) && (g_inject_on == 0 || g_inject_on == 8) && g_mbuf_state != 1 && !g_bench_enabled;
+}
+static int fg_next_start(void)   // MENU: started without frame generation: switched on in the menu, it comes with the next start
+{
+    return g_boot_fg_off && osd_alone();
+}
 static volatile int g_vov_state;   // 0 not tried, 2 allocating, 1 ready, -1 no memory
 static volatile int g_vov_req;     // canvas mode: submit/pad thread asks io_thread to run vov_ready() off the submit path
 static const uint8_t *g_vov_pal, *g_vov_pix;
@@ -2170,11 +2207,19 @@ static int vov_ready(void)
     // The work block took FlexibleMemory without headroom after the memory valve (g_valve_flex_work): what is left
     // is the game's. The overlay then comes from DirectMemory or not at all.
     int no_flex = g_valve_flex_work != 0;
-    void *mem = no_flex ? NULL : alloc_flex_gpu(vsz, 0x10000);
+    const int alone = osd_alone();   // MENU: two bitmaps or one, and when the game cannot spare that, the same question again later
+    void *mem = no_flex || alone ? NULL : alloc_flex_gpu(vsz, 0x10000);
+    if (alone) {
+        long phys;
+        mem = menu_memory(vsz = dbl_full_vsz, 0x10000, &phys);
+        if (!mem) mem = menu_memory(vsz = min_full_vsz, 0x10000, &phys);
+        no_flex = 1;
+    }
     if (!mem && !no_flex && !g_mem_tight) { vsz = dbl_full_vsz; mem = alloc_flex_gpu(vsz, 0x10000); }
     if (!mem && !no_flex) { vsz = min_full_vsz; mem = alloc_flex_gpu(vsz, 0x10000); }
     // Canvas mode keeps DirectMemory under the hard CV_LIMIT budget: never take DirectMemory for the overlay there.
     int dm_try = !is_cusa06782() && !g_canvas_mode;
+    if (alone) dm_try = 0;
     size_t dm_cap = (size_t)-1;
     if (dm_try && no_flex) {
         // Retried while the flag is set (the menu waits), and every failed alloc_dm writes klog + STAGE: one round per
@@ -2231,21 +2276,27 @@ static int cv_osd_want(void)
 {
     if (g_menu_open || g_cfg.overlay > 0) return 1;
     if (g_cfg.dbg_mark_gen && !g_fg_off) return 1;
-    uint64_t until = g_osd_toast_until;
-    return until && sceKernelGetProcessTime() < until;
+    uint64_t until = g_osd_toast_until, now = sceKernelGetProcessTime();
+    return now < until || now < g_menu_ask;
 }
 
+static int osd_fits(void)   // a picture the overlay can be drawn on
+{
+    return g_fmt_supported && g_bw >= 640u && g_bh >= 360u && g_bw <= 3840u && g_bh <= 2160u;
+}
 static int cv_osd_pipeline_ok(void)
 {
-    return g_inject_on == 8 && g_gpu_state == 1 && g_sh8_ok && g_sh8_off[15] != 0 &&
-           g_fmt_supported && g_bw >= 640u && g_bh >= 360u && g_bw <= 3840u && g_bh <= 2160u &&
+    return (g_inject_on == 8 || osd_alone()) && g_gpu_state == 1 && g_sh8_ok && g_sh8_off[15] != 0 && osd_fits() &&
            !g_bench_enabled && !g_bench_offscreen;   // NOLINT(misc-redundant-expression): both are 0 macros outside bench builds
 }
 
 static int cv_menu_can_open(int *waiting_out)
 {
     if (waiting_out) *waiting_out = 0;
-    if (!cv_osd_pipeline_ok()) return 0;
+    if (!cv_osd_pipeline_ok()) {   // MENU: before frame 120, or the GPU block comes with one of the next frames (gpu_init_step)
+        if (waiting_out) *waiting_out = !g_fg_decided || (osd_alone() && osd_fits() && g_gpu_state == 0);
+        return 0;
+    }
     int vs = __atomic_load_n(&g_vov_state, __ATOMIC_ACQUIRE);
     if (vs == 1) return 1;
     if (vs < 0) return 0;
@@ -2394,6 +2445,16 @@ static void osd_build_slot(uint8_t *osd_mem, uint32_t *xy_out, uint32_t *wh_out,
     *wh_out = vov_wh(w, h, alpha, out_flags);
 }
 
+// SHARED (upscale.h): the screen shows the game's own smaller buffer, w wide. The panel is placed for g_bw, so it goes down with it:
+// osd8 takes (4 + s) / 4 of its pixels per pixel of the picture.
+static uint32_t osd_xy_fit(uint32_t xy, uint32_t w)
+{
+    if (!w || w >= g_bw) return xy;
+    uint32_t s = (4u * g_bw + w - 1u) / w - 4u;
+    if (s > 15u) s = 15u;
+    return ((xy & 0xFFFu) * w / g_bw & ~1u) | s << 12 | ((xy >> 16 & 0xFFFu) * w / g_bw & ~1u) << 16;
+}
+
 static void calc_rcas_params(uint32_t target_mask, uint32_t *con_bits_out, uint32_t *flags_out)
 {
     uint32_t rcas_con_bits = 0, rcas_flags = 0;
@@ -2478,6 +2539,7 @@ static uint32_t build_dcb_post8(uint32_t *p0, uint64_t C, uint32_t w, uint32_t h
     calc_rcas_params(2u /*cur only*/, &rcas_con_bits, &rcas_flags);
     if (g_sh8_off[15]) osd_build_slot(slotb + OSD_SLOT_OFF, &osd_xy, &osd_wh, 2u /*cur only*/);
     if (!rcas_flags && !osd_wh) return 0; // nothing to draw -> zero-touch native pass-through!
+    osd_xy = osd_xy_fit(osd_xy, w);
 
     fill_table8_wh(tb, C, C, C, w, h, pitch, tidx, seq & 1u, 0, 0, g_work, g_mon, NULL);
     fill_table8_ext(tb, g_gpu, slotb, rcas_con_bits, rcas_flags, osd_xy, osd_wh);
@@ -2620,7 +2682,7 @@ static char g_ff_spin;
    row, a config without it) or the plugin is loaded again. The verdict itself is canvas_live.h's, unchanged. */
 static int forcefg_free(void)
 {
-    int fg_off = g_fg_off || !g_cfg.framegen || (g_is_neo > 0 && __atomic_load_n(&g_pro_try_tripped, __ATOMIC_ACQUIRE));
+    int fg_off = g_fg_off || !g_cfg.framegen || fg_next_start() || (g_is_neo > 0 && __atomic_load_n(&g_pro_try_tripped, __ATOMIC_ACQUIRE));
     int gov_off = cv_gov_off_all != 0u || __atomic_load_n(&g_ff.gov_end, __ATOMIC_ACQUIRE);
     return !forcefg_blocked(fg_off, g_mbuf_state, strncmp(g_inert_reason, "INERT", 5) == 0, gov_off);
 }
@@ -2880,6 +2942,7 @@ static uint32_t build_dcb_canvas_osd(uint32_t **out_mine, uint64_t C, uint32_t w
     uint32_t osd_xy = 0, osd_wh = 0;
     osd_build_slot(slotb + OSD_SLOT_OFF, &osd_xy, &osd_wh, 2u /*cur only*/);
     if (!osd_wh) return 0;
+    osd_xy = osd_xy_fit(osd_xy, w);
 
     uint32_t *p0 = (uint32_t *)(g_gpu + DCB8_OFF + osd_slot * DCB8_SZ);
     uint32_t *tb = (uint32_t *)(slotb + SLOT_TB2_OFF);
@@ -4102,6 +4165,7 @@ static void load_early_adapt_cfg(void)
     g_boot_preset      = 0;   // SLIM (cfg_slim): Quality only; an old 'preset = 1' no longer makes shave14 keep 16 MiB (second review, B)
     g_ov_only          = c.overlay_only && !c.framegen && c.overlay > 0;
     if (!c.framegen && c.target_hz > 60) g_ov_only = 1;
+    g_boot_fg_off      = !c.framegen;
     g_fg_off           = !c.framegen;
     forcefg_sync_boot(c.fps_lock, -1);
 }
@@ -9043,6 +9107,7 @@ static void opt_state_now(const fg_config_t *c, OptState *s)
     opt_norm_reason(s->fg_why, sizeof(s->fg_why), why);
     s->detected_60fps = g_detected_60fps;
     s->native60 = native60_blocks_fg();
+    s->fg_next = fg_next_start();
     s->lock_late = g_lock_late > 0 && g_lock_late < LOCK_LATE_WINS;
     s->force_fg = c->force_fg;
     s->forced60 = __atomic_load_n(&g_forcefg_seen, __ATOMIC_RELAXED) != 0;   // FORCEFG: a native-60 decision overridden
@@ -9403,7 +9468,6 @@ static volatile uint32_t g_ap_fg_on;   // autopilot: FGSTATE on in the last wind
 // ahead, 1 = FG live (the same expression gv_start / ladder_finish_frame120 take as fg_live, and no inert reason),
 // 0 = not live (scan-only, FG off by the governor / a watchdog / the 60 fps gate, or an inert reason). The IO thread
 // hands it to vnotify before each send, so a vector-search message is never shown for a launch that does not run FG.
-static volatile int g_fg_decided = 0;
 static int fg_live_now(void)
 {
     if (g_fg_off || gv_scan_only_on() || native60_blocks_fg()) return __atomic_load_n(&g_fg_decided, __ATOMIC_ACQUIRE) ? 0 : -1;
@@ -9659,7 +9723,7 @@ static void *io_thread(void *arg)
         wm_tick(sceKernelGetProcessTime());
 #endif
         PH_CALL(ph_io_tick());   // physhm probe (stage A): once, off unless /data/bb_probe/physhm_probe lists the title
-        SF_CALL(sf_io_tick());   // sysflex probe (beta21 1a): once per boot at g_flips >= 150, mem_on(MEM_SYSFLEX_PROBE)
+        if (!fg_next_start()) SF_CALL(sf_io_tick());   // sysflex probe (beta21 1a): once per boot at g_flips >= 150, mem_on(MEM_SYSFLEX_PROBE)
         pool_io_tick(sceKernelGetProcessTime());   // [pool] memory state line (pool_log)
 #ifdef VCFG_NETPOOL
         np_loader_notice();
@@ -10299,6 +10363,18 @@ static void mon_start(void)
     int r = scePthreadCreate(&th, NULL, mon_thread, NULL, "bb_mon");
     g_mon_on = (r == 0);
     lg("cadence monitor thread: 0x%08x\n", (unsigned)r);
+}
+
+// MENU: the end of frame 120, whatever it decided. The pad is read and the io thread saves the menu, sets the output rate and
+// starts the game again; with frame generation both run already (mon_start). A start with it switched off in the file sets
+// nothing up while the game runs, so its io thread looks in 100 instead of 500 times a second and copies nothing of the game.
+static void menu_start(void)
+{
+    io_start();
+    pad_poll_start();
+    if (!fg_next_start()) return;
+    g_cc_iolazy = 1;
+    __atomic_store_n(&g_prof_fg_none, 1, __ATOMIC_RELEASE);
 }
 
 #define PLL_LEAD_US  2200u
@@ -12348,6 +12424,7 @@ static void vout_fg_ctx_init(uint32_t handle, int from_vout)
     if (g_is_neo > 0) prodiag_log_frame120(handle);
     if (from_vout) g_vout_fg_inited = 1;
     __atomic_store_n(&g_fg_decided, 1, __ATOMIC_RELEASE);   // fg_live_now: the frame-120 decision is taken
+    menu_start();
     save_adapt_ini();
     if (g_late60_flag) __atomic_sub_fetch(&g_late60_in_own, 1, __ATOMIC_ACQ_REL);
 }
@@ -12503,6 +12580,24 @@ static uint32_t fgs_canvas_why_now(void)
 }
 
 #include "upscale.h"   // UPSCALE: a scan-out below 1080p shown through our own 1080p buffers (flag LOG_DIR/upscale)
+// Both flip hooks, in front of our part of a frame: the GPU block when it is first needed, by a generated frame or (MENU) by the
+// overlay alone, and the work memory when generation starts after that.
+static void gpu_init_step(uint32_t handle)
+{
+    if (g_gpu_state == 0 ? mbufs_ready(handle) || (osd_alone() && osd_fits() && cv_osd_want()) : g_gpu_menu && mbufs_ready(handle)) gpu_init();
+}
+// What the screen shows under a buffer index when nothing is generated: the buffer the plugin knows, or in SHARED the smaller one.
+typedef struct { uint64_t va; uint32_t w, h, pitch; } OsdPic;
+static OsdPic osd_picture(int32_t handle, uint32_t idx)
+{
+    OsdPic p = { g_buf[idx], g_bw, g_bh, g_pitch };
+    if (!g_ups.shared || handle != g_ups.handle || idx >= g_ups.fn) return p;
+    p.va = (uint64_t)(uintptr_t)(g_ups.small ? g_ups.show[idx] : g_ups.fsrc[idx]);
+    p.w = g_ups.small ? UPS_SMALL_W : g_ups.fgame.width;
+    p.h = g_ups.small ? UPS_SMALL_H : g_ups.fgame.height;
+    p.pitch = g_ups.small ? g_ups.small : g_ups.fgame.pitchInPixel;
+    return p;
+}
 #if VCFG_DEV_REMOTE
 #include "ups_meter.h"   // UPSMETER dev: GPU time of the game's own frame (flag LOG_DIR/ups_meter)
 #else
@@ -12615,7 +12710,8 @@ static int32_t flip_inner_ex(int has_wl, uint32_t workload, uint32_t count, void
         return rc_ups;
     }
 
-    if (g_inject_on && g_flips >= INJECT_AFTER_FLIPS && count >= 1 && count <= (GV_MAXE - 1u) && dcb && dcbSz && index < (uint32_t)g_nbuf) {
+    const int osd_only = g_inject_on == 0 && osd_alone() && cv_osd_want();   // MENU: the overlay on the game's frame, nothing else
+    if ((g_inject_on || osd_only) && g_flips >= INJECT_AFTER_FLIPS && count >= 1 && count <= (GV_MAXE - 1u) && dcb && dcbSz && index < (uint32_t)g_nbuf) {
         int dcb_valid = 1;
         for (uint32_t i = 0; i < count; i++) {
             if (!dcb[i] || !dcbSz[i] || (dcbSz[i] & 3u) || dcbSz[i] > (16u << 20) || !dcb_mem_ok((uintptr_t)dcb[i], dcbSz[i])) {
@@ -12628,7 +12724,7 @@ static int32_t flip_inner_ex(int has_wl, uint32_t workload, uint32_t count, void
                 break;
             }
         }
-        if (!hib_skip && dcb_valid && g_gpu_state == 0 && (mbufs_ready(handle) || (g_ov_only && g_safe_active))) gpu_init();
+        if (!hib_skip && dcb_valid) gpu_init_step(handle);
         if (cusa04529_audio_title() && (g_flips == INJECT_AFTER_FLIPS || g_flips == 600u))
             a10249_log_budget(g_flips == INJECT_AFTER_FLIPS ? "f:120" : "f:600");
         if (dcb_valid && g_gpu_state == 1) {
@@ -12662,7 +12758,7 @@ static int32_t flip_inner_ex(int has_wl, uint32_t workload, uint32_t count, void
                 static const uint32_t k_nop64_pkt[64] = { 0 };
                 const uint32_t *tail64 = (tail_dw >= 64u) ? tail : k_nop64_pkt;
                 uint32_t slot = g_flips & 3;
-                int dcb8 = g_inject_on == 8 && g_gpu_sz == GPU_SZ;
+                int dcb8 = (g_inject_on == 8 || osd_only) && g_gpu_sz == GPU_SZ;
                 uint32_t *mine = (uint32_t *)(g_gpu + (dcb8 ? DCB8_OFF + slot * DCB8_SZ : SLOT0 + slot * SLOT_SZ));
                 volatile uint32_t *scr = (volatile uint32_t *)(g_gpu + SLOT0 + slot * SLOT_SZ + 0xA00);
                 if (g_pend_seq && g_flips - g_pend_seq >= 4) {
@@ -12852,6 +12948,7 @@ static int32_t flip_inner_ex(int has_wl, uint32_t workload, uint32_t count, void
                               (!native60_blocks_fg()) &&
                               !(g_detected_60fps && __atomic_load_n(&g_out_hz, __ATOMIC_RELAXED) < 100 && hfr_allows_60fps_fg()) &&
                               !__atomic_load_n(&g_fg60_hold, __ATOMIC_ACQUIRE);   // fg60: watching the game's own rate
+                if (osd_only) want_fg = 0;   // no pair is missing: nothing holds the game for one
 
                 g_st_fg_frames++; if (!g_canvas_mode && can_fg8 && want_fg) { g_st_fg_hits++; __atomic_store_n(&g_st_fg_path, 1, __ATOMIC_RELAXED); }   // status copy
                 __atomic_fetch_add(&g_pb_real, 1u, __ATOMIC_RELAXED); if (!g_canvas_mode && can_fg8 && want_fg) __atomic_fetch_add(&g_pb_gen, 1u, __ATOMIC_RELAXED);
@@ -12913,8 +13010,9 @@ static int32_t flip_inner_ex(int has_wl, uint32_t workload, uint32_t count, void
                         }
                     }
                     if (!cv_built && cv_osd_pipeline_ok()) {
-                        uint32_t px = g_pitch * ((g_bh + 15u) & ~15u);
-                        n = build_dcb_canvas_osd(&mine, g_buf[index], g_bw, g_bh, g_pitch, tile_idx_now(), px * 4u, slot, g_flips, tail64);
+                        OsdPic o = osd_picture((int32_t)handle, index);
+                        uint32_t px = o.pitch * ((o.h + 15u) & ~15u);
+                        n = build_dcb_canvas_osd(&mine, o.va, o.w, o.h, o.pitch, tile_idx_now(), px * 4u, slot, g_flips, tail64);
                     }
                 } else if (can_fg8 && want_fg) {
                     g_inert_reason[0] = 0;
@@ -13101,11 +13199,12 @@ static int32_t flip_inner_ex(int has_wl, uint32_t workload, uint32_t count, void
                         prodiag_wd_note_submit(g_buf[mi1], slot, g_flips, g_mid1080 ? g_ext_one : (size_t)px * 4u);
                     flip_idx = mi1;
                     second_flip = 1;
-                } else if (!g_canvas_mode && g_inject_on == 8 && g_sh8_ok && g_fmt_supported && g_bw >= 640 && g_bh >= 360 && g_bw <= 3840 && g_bh <= 2160) {
+                } else if (!g_canvas_mode && (g_inject_on == 8 || osd_only) && g_sh8_ok && osd_fits()) {
                     // 1.4: Native / Post-only path (FG off in menu, or 60fps game): draw OSD menu/overlay + RCAS/Enhance on cur.
-                    uint32_t px = g_pitch * ((g_bh + 15u) & ~15u);
+                    OsdPic o = osd_picture((int32_t)handle, index);
+                    uint32_t px = o.pitch * ((o.h + 15u) & ~15u);
                     uint32_t tidx = tile_idx_now();
-                    n = build_dcb_post8(mine, g_buf[index], g_bw, g_bh, g_pitch, tidx, px * 4, slot, g_flips, tail64);
+                    n = build_dcb_post8(mine, o.va, o.w, o.h, o.pitch, tidx, px * 4, slot, g_flips, tail64);
                 } else if ((g_inject_on == 4 || g_inject_on == 6 || g_inject_on == 7) && g_prev_idx < game_idx_end() && mbufs_ready(handle)) {
                     uint32_t px = g_pitch * ((g_bh + 15u) & ~15u);
                     uint32_t mi = (uint32_t)g_mbase + (g_flips % (uint32_t)g_nmid);
@@ -13805,11 +13904,12 @@ int32_t sceVideoOutSubmitFlip_hook(int32_t handle, int32_t index, uint32_t mode,
         return vr_ups;
     }
 
-    if (g_inject_on && (vf >= INJECT_AFTER_FLIPS || g_flips >= INJECT_AFTER_FLIPS || g_vout_fg_inited) && u_idx < (uint32_t)g_nbuf) {
-        if (!hib_skip && g_gpu_state == 0 && (mbufs_ready((uint32_t)handle) || (g_ov_only && g_safe_active))) gpu_init();
+    const int osd_only = g_inject_on == 0 && osd_alone() && cv_osd_want();   // MENU: as in flip_inner_ex
+    if ((g_inject_on || osd_only) && (vf >= INJECT_AFTER_FLIPS || g_flips >= INJECT_AFTER_FLIPS || g_vout_fg_inited) && u_idx < (uint32_t)g_nbuf) {
+        if (!hib_skip) gpu_init_step((uint32_t)handle);
         if (g_gpu_state == 1) {
             uint32_t slot = vf & 3u;
-            int dcb8 = g_inject_on == 8 && g_gpu_sz == GPU_SZ;
+            int dcb8 = (g_inject_on == 8 || osd_only) && g_gpu_sz == GPU_SZ;
             uint32_t *mine = (uint32_t *)(g_gpu + (dcb8 ? DCB8_OFF + slot * DCB8_SZ : SLOT0 + slot * SLOT_SZ));
             uint32_t n = 0;
             uint32_t flip_idx = u_idx, show_idx = u_idx;
@@ -13826,6 +13926,7 @@ int32_t sceVideoOutSubmitFlip_hook(int32_t handle, int32_t index, uint32_t mode,
                           (!native60_blocks_fg()) &&
                           !(g_detected_60fps && __atomic_load_n(&g_out_hz, __ATOMIC_RELAXED) < 100 && hfr_allows_60fps_fg()) &&
                           !__atomic_load_n(&g_fg60_hold, __ATOMIC_ACQUIRE);   // fg60: watching the game's own rate
+            if (osd_only) want_fg = 0;   // as in flip_inner_ex
             g_st_fg_frames++; if (!g_canvas_mode && can_fg8 && want_fg) { g_st_fg_hits++; __atomic_store_n(&g_st_fg_path, 2, __ATOMIC_RELAXED); }   // status copy
             __atomic_fetch_add(&g_pb_real, 1u, __ATOMIC_RELAXED); if (!g_canvas_mode && can_fg8 && want_fg) __atomic_fetch_add(&g_pb_gen, 1u, __ATOMIC_RELAXED);
             fgs_note(can_fg8 && want_fg ? FGW_NONE : hib_skip ? FGW_HIBERNATION : fgs_gate_why_now());
@@ -13881,8 +13982,9 @@ int32_t sceVideoOutSubmitFlip_hook(int32_t handle, int32_t index, uint32_t mode,
                     }
                 }
                 if (!cv_built && cv_osd_pipeline_ok()) {
-                    uint32_t px = g_pitch * ((g_bh + 15u) & ~15u);
-                    n = build_dcb_canvas_osd(&mine, g_buf[u_idx], g_bw, g_bh, g_pitch, tile_idx_now(), px * 4u, slot, vf, k_nop64_pkt);
+                    OsdPic o = osd_picture(handle, u_idx);
+                    uint32_t px = o.pitch * ((o.h + 15u) & ~15u);
+                    n = build_dcb_canvas_osd(&mine, o.va, o.w, o.h, o.pitch, tile_idx_now(), px * 4u, slot, vf, k_nop64_pkt);
                 }
             } else if (can_fg8 && want_fg) {
                 g_inert_reason[0] = 0;
@@ -13956,10 +14058,11 @@ int32_t sceVideoOutSubmitFlip_hook(int32_t handle, int32_t index, uint32_t mode,
                     prodiag_wd_note_submit(g_buf[mi1], slot, vf, g_mid1080 ? g_ext_one : (size_t)px * 4u);
                 flip_idx = mi1;
                 second_flip = 1;
-            } else if (!g_canvas_mode && g_inject_on == 8 && g_sh8_ok && g_fmt_supported && g_bw >= 640 && g_bh >= 360 && g_bw <= 3840 && g_bh <= 2160) {
-                uint32_t px = g_pitch * ((g_bh + 15u) & ~15u);
+            } else if (!g_canvas_mode && (g_inject_on == 8 || osd_only) && g_sh8_ok && osd_fits()) {
+                OsdPic o = osd_picture(handle, u_idx);
+                uint32_t px = o.pitch * ((o.h + 15u) & ~15u);
                 uint32_t tidx = tile_idx_now();
-                n = build_dcb_post8(mine, g_buf[u_idx], g_bw, g_bh, g_pitch, tidx, px * 4u, slot, vf, k_nop64_pkt);
+                n = build_dcb_post8(mine, o.va, o.w, o.h, o.pitch, tidx, px * 4u, slot, vf, k_nop64_pkt);
             } else {
                 pyr_cache_invalidate();
             }
@@ -15557,19 +15660,22 @@ static void pad_menu_real(PadDataRaw *pkts, int count)
             if ((raw_btn & 0xFFFFu) == 0) g_pad_swallow_until = 0;
             else { pad_swallow(pkts, count); return; }
         }
-        // Canvas mode: open the menu only when pass 15, display format, and overlay memory can actually draw it.
-        if ((raw_btn & combo) == combo && (!g_canvas_mode || cv_osd_pipeline_ok())) {
-            if (g_canvas_mode && __atomic_load_n(&g_vov_state, __ATOMIC_ACQUIRE) == 0)
+        // Open the menu only when pass 15, display format, and overlay memory can actually draw it.
+        if ((raw_btn & combo) == combo) {
+            if (g_canvas_mode && cv_osd_pipeline_ok() && __atomic_load_n(&g_vov_state, __ATOMIC_ACQUIRE) == 0)
                 __atomic_store_n(&g_vov_req, 1, __ATOMIC_RELEASE);
             uint64_t hold_us = (uint64_t)(g_cfg.menu_hold_ms >= 500 ? g_cfg.menu_hold_ms : 3000) * 1000ull;
             if (!g_combo_t) g_combo_t = now;
-            else if (!g_combo_fired && now > g_combo_t && now - g_combo_t >= hold_us) {
-                if (g_canvas_mode) {
-                    int waiting = 0;
-                    if (!cv_menu_can_open(&waiting)) {
-                        if (!waiting) g_combo_fired = 1;
-                        return;
+            if (!g_combo_fired && osd_alone() && now - g_combo_t >= 400000ull) g_menu_ask = now + 500000ull;   // held, not a press meant for the game
+            if (!g_combo_fired && now > g_combo_t && now - g_combo_t >= hold_us) {
+                int waiting = 0;
+                if (!cv_menu_can_open(&waiting)) {
+                    if (!waiting || (g_fg_decided && now - g_combo_t >= hold_us + 1000000ull)) {
+                        static int said;
+                        g_combo_fired = 1;
+                        if (!said) { said = 1; lg("menu: cannot be drawn in this start\n"); }
                     }
+                    return;
                 }
                 g_combo_fired = 1;
                 g_menu_edit = g_cfg;
@@ -15591,7 +15697,7 @@ static void pad_menu_real(PadDataRaw *pkts, int count)
         return;
     }
 
-    if (g_canvas_mode && (!cv_osd_pipeline_ok() || __atomic_load_n(&g_vov_state, __ATOMIC_ACQUIRE) != 1)) {
+    if (!cv_osd_pipeline_ok() || __atomic_load_n(&g_vov_state, __ATOMIC_ACQUIRE) != 1) {
         g_menu_open = 0;
         return;
     }

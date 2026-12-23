@@ -152,6 +152,7 @@ typedef struct {
         fast_pace,       // LOG_DIR/fastpace_<TITLE> read at start (FG Fast 3rd-slot cut and phases)
         canvas_mode,     // canvas engine active: 2.36-only rows (mode/sharp/aa/b30/shq) are inert
         native60,        // a native 60 fps game that gets no generated frames (main.c native60_blocks_fg)
+        fg_next,         // the game was started with frame generation off: it comes with the next start (main.c fg_next_start)
         forced60,        // force_fg or a lock below 60 overrode a native-60 decision this boot (main.c g_forcefg_seen)
         lock_late,       // the lock holds a native 60 game at 30 until frame generation starts late (main.c lock60_sync)
         active_ver,      // 1 = L3 neural canvas, 2 = 2.37 motion-compensated tier / classic
@@ -192,6 +193,7 @@ static inline OptStat opt_fg(const OptState *s)
 {
     int hfr_ok = s->out_hz >= 100;
     if (!s->framegen) return opt_stat(OPT_OFF, (s->detected_60fps && !hfr_ok) ? "60 fps game" : "");
+    if (s->fg_next) return opt_stat(OPT_READY, "restart the game to use it");
     if (s->lock_late) return opt_stat(OPT_READY, "starts in about 10 seconds");
     if (s->fg_why[0]) return opt_stat(OPT_INERT, s->fg_why);
     if (s->crisis_native) return opt_stat(OPT_OFF, "native: memory crisis");
@@ -501,6 +503,8 @@ static inline const char *opt_fg_ver_name(int v) { return v == 1 ? "l3" : v == 2
 // Status of a menu row (OPT_OFF without a reason for rows that have no live state).
 static inline OptStat opt_row_stat(const OptState *s, int row)
 {
+    if (s->framegen && s->fg_next && row != OPT_ROW_FG && !opt_row_visible(row, 0, 0, 0) && opt_row_visible(row, 1, 0, 0))
+        return opt_stat(OPT_READY, "after the restart");   // the rows that come with frame generation
     switch (row) {
     case OPT_ROW_FG: return opt_fg(s);
     case OPT_ROW_FG_VER: return opt_fg_ver(s);

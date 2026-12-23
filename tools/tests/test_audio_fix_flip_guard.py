@@ -42,7 +42,7 @@ typedef struct { int audio_fix, present_copy, two_buffer, shave_mode, reg_mode, 
 static char g_title_id[16];
 static int g_is_neo;
 static fg_config_t g_cfg;
-static volatile int g_ov_only;   /* overlay_only (#41): main.c sets it in cfg_apply_live */
+static volatile int g_ov_only, g_boot_fg_off;   /* overlay_only (#41): main.c sets it in cfg_apply_live */
 static void set_title(const char *t) { snprintf(g_title_id, sizeof(g_title_id), "%s", t); }
 """
 
@@ -288,7 +288,7 @@ __CFG_T__
 static volatile fg_config_t g_cfg;
 static char g_title_id[16];
 static int g_is_neo, g_boot_preset, g_canvas_mode, g_c236_file_present, g_c236_file_on, g_cv_c236, g_cv_c236_oom;
-static volatile int g_ov_only, cv_c236_user_off, g_hz_apply_req, g_cv_gv_on, g_cv_hud_on;   /* overlay_only (#41): main.c sets it in cfg_apply_live */
+static volatile int g_ov_only, g_boot_fg_off, cv_c236_user_off, g_hz_apply_req, g_cv_gv_on, g_cv_hud_on;   /* overlay_only (#41): main.c sets it in cfg_apply_live */
 static uint32_t fg_eff_mult_now(void) { return 2u; }
 static volatile int g_adapt_audio_fix_off, g_adapt_shave2_failed, g_pro_try, g_pro_try_tripped, g_fg_off, g_detected_60fps;
 static volatile int g_out_hz = 60, g_hz_last_err, g_auto_route;
@@ -399,7 +399,7 @@ static fg_config_t g_menu_edit;
 static volatile int g_menu_open, g_menu_sel;
 static char g_title_id[16];
 static int g_is_neo, g_boot_preset, g_known_game = 1, g_canvas_mode, g_c236_file_present, g_c236_file_on, g_cv_c236, g_cv_c236_oom;
-static volatile int g_ov_only, cv_c236_user_off, g_hz_apply_req, g_cv_gv_on, g_cv_hud_on;   /* overlay_only (#41): main.c sets it in cfg_apply_live */
+static volatile int g_ov_only, g_boot_fg_off, cv_c236_user_off, g_hz_apply_req, g_cv_gv_on, g_cv_hud_on;   /* overlay_only (#41): main.c sets it in cfg_apply_live */
 static uint32_t fg_eff_mult_now(void) { return 2u; }
 static int g_beta_ini_set;   /* main.c BETADEF: release build, beta_default() is 0 */
 static int beta_default(const char *name) { (void)name; return 0; }
