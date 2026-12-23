@@ -11,6 +11,11 @@
 // game, and what was chosen in the menu is in force.
 // A game that is in a second program of its own (another file, or an eboot.bin in a folder below /app0) does not get the
 // offer: what that program was told at its start is not known here, and neither is what the first one does without it.
+//
+// Not while a save is open: the game writes into a folder that the system mounts for it, /savedata0 to /savedata15, and what it
+// wrote counts when the folder is given back. A mounted folder is on another device than the root, whether an empty one stays
+// behind or not (from the names and from how a file system works; not seen on a console yet). A save that is only read keeps the
+// player waiting as well. Not covered: the small save memory that a game hands to the system without a folder.
 #define MR_HOLD_US 2000000ull
 #define MR_PAD_US 250000ull
 int32_t sceSystemServiceLoadExec(const char *path, char *const argv[]);
@@ -45,19 +50,35 @@ static void mr_say(const char *t)
     snprintf(g_osd_toast, sizeof(g_osd_toast), "%s", t);
     g_osd_toast_until = sceKernelGetProcessTime() + 5000000ull;
 }
+static int mr_saving(void)   // 1 = a save is open
+{
+    char p[16];
+    Ps4Stat root, st;
+    const int known = ps4_stat("/", &root) == 0;
+    for (int i = 0; i < 16; i++) {
+        snprintf(p, sizeof(p), "/savedata%d", i);
+        if (ps4_stat(p, &st) != 0 || (known && st.st_dev == root.st_dev)) continue;
+        lg("MENU RESTART: %s is open, the game may be saving: not now\n", p);
+        return 1;
+    }
+    return 0;
+}
 static void mr_go(uint64_t now)
 {
     __atomic_store_n(&g_cfg_save_req, 1, __ATOMIC_RELEASE);
     if (menu_save_io(now)) { g_menu_open = 0; lg("MENU RESTART: the settings could not be saved, nothing done\n"); return; }   // the toast is there
+    if (mr_saving()) { mr_say("SAVING, WAIT"); return; }
     const int hz = __atomic_load_n(&g_out_hz, __ATOMIC_ACQUIRE);
     lg("MENU RESTART: the player asked for it, starting /app0/eboot.bin again\n");
     if (hz > 60) hz_revert();
     lg_drain();
     if (g_log) fflush(g_log);
-    const int32_t r = sceSystemServiceLoadExec("/app0/eboot.bin", NULL);
-    lg("MENU RESTART: the system answered 0x%08x\n", (unsigned)r);
+    ua_restarts();
+    const int saving = mr_saving();   // again, right in front of it: the display has taken its time
+    const int32_t r = saving ? -1 : sceSystemServiceLoadExec("/app0/eboot.bin", NULL);
+    if (!saving) lg("MENU RESTART: the system answered 0x%08x\n", (unsigned)r);
     __atomic_store_n(&g_hz_apply_req, r < 0 && hz > 60, __ATOMIC_RELEASE);   // the save asked for the rate again: not in a game that is ending
-    mr_say(r < 0 ? "RESTART REFUSED: CLOSE + START GAME" : "RESTARTING THE GAME");
+    mr_say(saving ? "SAVING, WAIT" : r < 0 ? "RESTART REFUSED: CLOSE + START GAME" : "RESTARTING THE GAME");
 }
 // io thread, behind menu_save_io
 static void menu_restart_io(uint64_t now)
