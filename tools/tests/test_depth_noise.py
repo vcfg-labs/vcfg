@@ -189,6 +189,14 @@ static void title(const char *t, uint64_t bad, uint64_t good, int tile)
     goods();
     char line[24]; snprintf(line, sizeof(line), "not %s", b);
     ASSERT(has(g) && has(line) && !gv_zfg_noisy() && Z.zrev == 1);
+    for (int i = 0; i < 12; i++) {                              // nor in frames that do not show the clean one, in a row or not
+        const tab_t *q = tab(t);
+        frame_new(q->draws, q->disp);
+        for (uint32_t k = 0; k < q->n; k++) if (!q->r[k].depth || q->r[k].base == bad) one_row(&q->r[k], q->draws + q->disp);
+        scan_done(); ASSERT(!Z.ok || Z.addr != bad);
+        if (i == 5) feed(t);
+    }
+    feed(t); feed(t); ASSERT(Z.ok && Z.addr == good);
     gv_zfg_invalid(Z.gen); g_now += 100000u; gv_io_tick();      // even when the clean one is lost for a while (menu)
     for (int i = 0; i < 6; i++) { feed(t); ASSERT(!Z.ok || Z.addr != bad); }
     // the next session starts with it
@@ -213,12 +221,11 @@ static void only_one(void)
         for (uint32_t i = 0; i < t->n; i++) {
             row_t r = t->r[i];
             if (r.base == 0x0933e90000ull) { r.w = 1600; r.h = 900; }   // a copy, but not of this scene's size
-            else if (r.depth && r.base != 0x08f4310000ull) continue;
             one_row(&r, t->draws + t->disp);
         }
         scan_done();
-        if (n == 0) { ASSERT(Z.ok && Z.addr == 0x08f4310000ull && !gv_zfg_noisy()); goods(); noise(); ASSERT(!Z.ok); }
-        else if (n < 3) ASSERT(!Z.ok);
+        if (n == 0) { ASSERT(Z.ok && Z.addr == 0x08f4310000ull && !gv_zfg_noisy()); goods(); noise(); ASSERT(!canvas_z(&w, &h)); }
+        else if (n < 3) ASSERT(!canvas_z(&w, &h));
         else { ASSERT(Z.ok && Z.addr == 0x08f4310000ull && gv_zfg_noisy() && canvas_z(&w, &h)); noise(); ASSERT(Z.ok); }
     }
     goods();
