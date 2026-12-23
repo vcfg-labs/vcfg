@@ -82,7 +82,7 @@ static uint32_t ups_tail_dw(const uint32_t *dw, uint32_t nd)
     return 0u;
 }
 static void ups_fill_table(uint32_t *t, uint64_t src, uint32_t w, uint32_t h, uint32_t pitch, uint64_t dst, uint32_t ow, uint32_t oh,
-                           uint32_t opitch, uint32_t tidx, uint32_t c100)
+                           uint32_t opitch, uint32_t tidx, uint32_t c100, int as_vout)
 {
     float *f = (float *)(void *)t;
     for (int i = 0; i < 32; i++) t[i] = 0u;
@@ -90,6 +90,7 @@ static void ups_fill_table(uint32_t *t, uint64_t src, uint32_t w, uint32_t h, ui
     make_t(t + 8, dst, ow, oh, opitch, tidx);
     f[16] = 1.0f / (float)ow; f[17] = 1.0f / (float)oh; f[18] = (float)w; f[19] = (float)h;
     f[20] = 1.0f / (float)w; f[21] = 1.0f / (float)h; f[22] = (float)c100 / 100.0f;
+    f[23] = !as_vout ? 0.0f : ((uint64_t)w << 20) % ow == 0u ? 0.01f : -0.01f;   // ups4.ll, second path: is the step w / ow exact in binary
     t[24] = 2u | (2u << 3) | (2u << 6);                   // S#: clamp to edge, normalised, bilinear, no mips
     t[26] = (1u << 20) | (1u << 22);
 }
@@ -226,6 +227,10 @@ static int ups_slot_free(uint32_t slot)
     return 1;
 }
 typedef struct { void *d[GV_MAXE + 1]; uint32_t s[GV_MAXE + 1]; void *c[GV_MAXE + 1]; uint32_t cs[GV_MAXE + 1]; } UpsList;
+// SHARED: the display controller enlarges the real frames, our picture is only what the generated ones are made of, and both are
+// on the screen in turn: ours is made to look like the controller's (second path of ups4.ll). Not when the controller shows our
+// own picture made smaller, and any other sharpness than 80 in the flag file gives the first path (to compare).
+static int ups_as_vout(void) { return g_ups.shared && !g_ups.small && g_ups.c100 == 80u; }
 // The pass of the game's buffer idx into ours, written into the slot. `wait` = 7 dwords before the dispatch. Returns dwords.
 static uint32_t ups_pass(uint32_t **q, uint32_t slot, uint32_t seq, uint32_t idx, const uint32_t wait[7])
 {
@@ -234,10 +239,10 @@ static uint32_t ups_pass(uint32_t **q, uint32_t slot, uint32_t seq, uint32_t idx
     uint64_t src = (uint64_t)(uintptr_t)g_ups.fsrc[idx];
     uint32_t rows = a->tilingMode == 0 ? (a->height + 63u) & ~63u : a->height;
     ups_fill_table((uint32_t *)(void *)sb, src, a->width, a->height, a->pitchInPixel, (uint64_t)(uintptr_t)g_ups.fdst[idx],
-                   UPS_OUT_W, UPS_OUT_H, UPS_OUT_W, tile_idx_now(), g_ups.c100);
+                   UPS_OUT_W, UPS_OUT_H, UPS_OUT_W, tile_idx_now(), g_ups.c100, ups_as_vout());
     if (g_ups.small)
         ups_fill_table((uint32_t *)(void *)(sb + UPS_SLOT_T2), (uint64_t)(uintptr_t)g_ups.fdst[idx], UPS_OUT_W, UPS_OUT_H, UPS_OUT_W, src,
-                       UPS_SMALL_W, UPS_SMALL_H, g_ups.small, tile_idx_now(), 50u);
+                       UPS_SMALL_W, UPS_SMALL_H, g_ups.small, tile_idx_now(), 50u, 0);
     for (int i = 0; i < 4; i++) ((volatile uint64_t *)(void *)(sb + 0x80u))[i] = 0;
     *q = (uint32_t *)(void *)(sb + UPS_SLOT_DCB);
     return ups_build(*q, (uint64_t)(uintptr_t)g_ups.ctl, slot, seq, src, a->pitchInPixel * rows * 4u, wait, g_ups.small != 0u);
@@ -450,9 +455,9 @@ static void ups_io(uint64_t now)
     static uint64_t next;
     static UpsCfg last = { -1, 0 };
     if (__atomic_load_n(&g_ups.line_ready, __ATOMIC_ACQUIRE)) {
-        lg("UPSCALE front: GPU %.3f ms avg %.3f max per pass (%u passes, %ux%u -> 1080p, c %u/100) | upscaled %u, without a flip tail %u, flips without our pass %u | our picture in %s\n",
+        lg("UPSCALE front: GPU %.3f ms avg %.3f max per pass (%u passes, %ux%u -> 1080p, c %u/100%s) | upscaled %u, without a flip tail %u, flips without our pass %u | our picture in %s\n",
            (double)g_ups.line_avg, (double)g_ups.line_max, g_ups.line_n, g_ups.fgame.width, g_ups.fgame.height,
-           g_ups.c100, g_ups.shown, g_ups.no_tail, g_ups.missed, !g_ups.shared ? "DirectMemory" : g_ups.pooled ? "the netpool" : "FlexibleMemory");
+           g_ups.c100, ups_as_vout() ? ", as the display controller" : "", g_ups.shown, g_ups.no_tail, g_ups.missed, !g_ups.shared ? "DirectMemory" : g_ups.pooled ? "the netpool" : "FlexibleMemory");
         __atomic_store_n(&g_ups.line_ready, 0u, __ATOMIC_RELEASE);
     }
     if (now < next) return;
