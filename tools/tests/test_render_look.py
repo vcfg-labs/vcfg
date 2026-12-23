@@ -41,16 +41,22 @@ static void picture(uint32_t *to, uint32_t w, uint32_t h, uint32_t ow, uint32_t 
     if (shadow) { bind(0x1500000000ull, 2048, 2048); draws(shadow); }
     bind(0x1520000000ull, w, h); draws(n - shadow - (ow ? 1 : 0));
     if (ow) { bind(0x1530000000ull, ow, oh); draws(1); }
-    if (g_feed) {   /* the last pass: into the buffer the game shows, reading the scene or, 2, also its last picture, through a table */
-        static uint32_t tab[2][64];
+    if (g_feed) {   /* the last pass: into the buffer the game shows, reading the scene and this buffer itself or, 2, the last picture, through a table */
+        static uint32_t tab[2][128];   /* 128: what a walk reads of a table */
         uint32_t *t = tab[to == cmd[1]];
-        const uint64_t a[2] = { 0x1520000000ull, g_feed == 2 ? 0x1600800000ull : 0x1530000000ull };
+        const uint64_t a[2] = { 0x1520000000ull, g_feed == 2 ? 0x1600800000ull : 0x1600000000ull };
         for (int i = 0; i < 2; i++) { const uint32_t v[8] = { (uint32_t)(a[i] >> 8), 10u << 20, 1919u | 1079u << 14, 4u | 5u << 3 | 6u << 6 | 7u << 9 | 14u << 20 | 9u << 28, 1919u << 13 }; memcpy(t + 8 * i, v, 32); }
         if (g_feed >= 3) {   /* 3: a compute shader writes the buffer the game shows (a descriptor does not say so); 4: and reads the last one */
-            const uint64_t own = 0x1600000000ull; const uint32_t k = g_feed == 3 ? 0 : 1;
+            const uint64_t own = 0x1600000000ull; const uint32_t k = g_feed == 4;
             t[0] = (uint32_t)(own >> 8); if (k) t[8] = (uint32_t)(0x1600800000ull >> 8);
             cur[ncmd++] = PKT3(0x76, 2) | 2u; cur[ncmd++] = 0x240; cur[ncmd++] = (uint32_t)(uintptr_t)t; cur[ncmd++] = (uint32_t)((uint64_t)(uintptr_t)t >> 32);
             cur[ncmd++] = PKT3(0x15, 3); cur[ncmd++] = 240; cur[ncmd++] = 135; cur[ncmd++] = 1; cur[ncmd++] = 1;
+            if (g_feed < 5) return;
+            /* 5: a pass reads the last one; 6: the frame is drawn, and behind it in the same list lies the next one: drawn into another buffer, which a pass then reads back */
+            static uint32_t back[2][128]; uint32_t *b = back[to == cmd[1]];
+            memcpy(b, t + 8, 32); b[0] = (uint32_t)(0x1600800000ull >> 8);
+            if (g_feed == 6) { bind(0x1600000000ull, 1920, 1080); draws(1); bind(0x1600800000ull, 1920, 1080); draws(1); }
+            bind(0x1540000000ull, 960, 540); cur[ncmd++] = PKT3(0x76, 2); cur[ncmd++] = 0x0C; cur[ncmd++] = (uint32_t)(uintptr_t)b; cur[ncmd++] = (uint32_t)((uint64_t)(uintptr_t)b >> 32); draws(1);
             return;
         }
         bind(0x1600000000ull, 1920, 1080);
@@ -222,20 +228,29 @@ static void c_own(void)
 {
     static void *buf[3] = { (void *)0x1600000000ull, (void *)0x1600800000ull, (void *)0x1601000000ull };
     /* 0 it does not; 1 it does; 2 it does from the third minute on; 3 a slow game: every walk is cut short; 4 menus alone; 5 a compute shader
-       writes the frame; 6 and reads the last one; 7 it does, but the game went on during the walk: what was read may be the next frame but one */
-    for (int k = 0; k < 8; k++) {
-        begin(0); g_search = 0; g_rm.k = -1; g_nown = 0; g_own_read = 0; g_feed = 1; g_look.st = LOOK_IDLE; g_walks = 0;
+       writes the frame; 6 and binds another buffer: the last picture, or the next frame already (was "read again"; nobody can tell); 7 the frame is
+       written that way and a pass reads the last one; 8 the lists hold the next frame already; 9 once only; 10 it does, but the game went on during
+       every walk; 11 during the first ten */
+    static const int feed[12] = { 1, 2, 1, 1, 1, 3, 4, 5, 6, 2, 2, 2 };
+    for (int k = 0; k < 12; k++) {
+        const int yes = k == 1 || k == 7;
+        begin(0); g_search = 0; g_rm.k = -1; g_nown = 0; g_own_read = 0; g_feed = 1; g_look.st = LOOK_IDLE; g_walks = 0; g_look.hits = k == 9 ? 1 : k == 10 ? 2 : 0; memset(&g_look.f, 0, sizeof(g_look.f));   /* left over from another set of buffers */
         frames(30, 1280, 720, 1920, 1080, 900); CHECK(!g_walks, "nobody asks: %d looks", g_walks);
         for (int i = 0; i < 3; i++) g_own[i] = (uint64_t)(uintptr_t)buf[i];
-        g_nown = 3; g_own_looks = GV_OWN_LOOKS; g_feed = k == 1 || k == 7 ? 2 : k == 5 ? 3 : k == 6 ? 4 : 1; g_cost = k == 3 ? 4500 : 0;
-        if (k == 7) { for (int i = 0; i < 400; i++) { g_go_on = 1; frames(1, 1280, 720, 1920, 1080, 900); } g_go_on = 0; CHECK(!g_own_read && !g_own_looks, "too late says neither yes nor no, and there is an end: read %u, %u left", g_own_read, g_own_looks); continue; }
-        frames(8, 1280, 720, 0, 0, 10); CHECK(k == 1 || k == 6 || (g_own_looks < GV_OWN_LOOKS && g_own_looks >= GV_OWN_LOOKS - 3), "%d: a menu of ten draws counts little: %u left", k, g_own_looks);
+        g_nown = 3; g_own_looks = GV_OWN_LOOKS; g_feed = feed[k]; g_cost = k == 3 ? 4500 : 0;
+        if (k >= 10) {
+            for (int i = 0; i < (k == 10 ? 2000 : 400) && (k == 10 || g_walks < 10); i++) { g_go_on = 1; frames(1, 1280, 720, 1920, 1080, 900); } g_go_on = 0;
+            if (k == 10) { CHECK(!g_own_read && !g_own_looks && g_walks == 18, "too late says neither yes nor no, and there is an end: read %u, %u left, %d walks", g_own_read, g_own_looks, g_walks); continue; }
+            CHECK(!g_own_read && g_own_looks == 8, "ten times too late: %u left", g_own_looks); frames(400, 1280, 720, 1920, 1080, 900); CHECK(g_own_read, "then in time: seen"); continue;
+        }
+        if (k == 9) { for (int i = 0; i < 20 && g_own_looks == GV_OWN_LOOKS; i++) frames(1, 1280, 720, 1920, 1080, 900); g_feed = 1; }
+        frames(8, 1280, 720, 0, 0, 10); CHECK(yes || k == 9 || (g_own_looks < GV_OWN_LOOKS && g_own_looks >= GV_OWN_LOOKS - 3), "%d: a menu of ten draws counts little: %u left", k, g_own_looks);
         if (k == 4) { frames(1200, 1280, 720, 0, 0, 10); CHECK(!g_own_read && !g_own_looks && g_walks == 18, "menus alone: there is an end, %u left, %d looks", g_own_looks, g_walks); }
         frames(100, 1280, 720, 1920, 1080, 900); if (k == 2) g_feed = 2;
-        frames(300, 1280, 720, 1920, 1080, 900);
-        if (k == 1 || k == 6) CHECK(g_own_read && g_own_looks >= GV_OWN_LOOKS - 3, "%d: seen at the first look: read %u, %u left", k, g_own_read, g_own_looks);
-        if (k == 0 || k == 3 || k == 5) CHECK(!g_own_read && !g_own_looks && g_walks <= 12, "%d: six looks and no more: read %u, %u left, %d walks", k, g_own_read, g_own_looks, g_walks);
-        if (k == 2) CHECK(g_own_read, "a later scene: seen at the last look");
+        frames(400, 1280, 720, 1920, 1080, 900);
+        if (yes) CHECK(g_own_read && g_own_looks >= GV_OWN_LOOKS - 6, "%d: seen at the second look: read %u, %u left", k, g_own_read, g_own_looks);
+        else if (k == 2) CHECK(g_own_read, "a later scene: seen at the last look and at one more");
+        else if (k != 4) CHECK(!g_own_read && !g_own_looks && g_walks <= 12, "%d: six looks and no more: read %u, %u left, %d walks", k, g_own_read, g_own_looks, g_walks);
         const int n = g_walks; frames(300, 1280, 720, 1920, 1080, 900); CHECK(g_walks == n, "%d: then it is quiet: %d", k, g_walks - n);
     }
     g_feed = 0; g_nown = 0; g_cost = 0; g_own_read = 0; g_own_looks = 0;
@@ -304,8 +319,14 @@ for name, a, b in (
     ("too_early", "int st = LOOK_SHUT;", "int st = LOOK_OPEN;"),
     ("too_late", " && !__atomic_load_n(&g_look.age, __ATOMIC_ACQUIRE);", ";"),
     ("over_written", "const uint32_t age = __atomic_load_n(&g_look.age, __ATOMIC_ACQUIRE);", "const uint32_t age = 0;"),
-    ("own_no_end", "cost = f->draws >= 64u ? 3u : 1u", "cost = f->draws >= 64u ? 3u : 0u"),
-    ("own_shown", "(f->own_seen & ~(1u << g_look.shown))", "f->own_seen"),
+    ("own_no_end", "cost = age || f->draws < 64u ? 1u : 3u", "cost = age || f->draws < 64u ? 0u : 3u"),
+    ("own_shown", "(f->own_drawn ? f->own_seen : f->own_read) & ~me)", "(f->own_drawn ? f->own_seen : f->own_read))"),
+    ("own_late", "cost = age || f->draws < 64u ? 1u : 3u", "cost = f->draws < 64u ? 1u : 3u"),
+    ("own_once", "if (g_look.hits >= 2u)", "if (g_look.hits >= 1u)"),
+    ("own_old_hit", "if (left == GV_OWN_LOOKS) g_look.hits = 0u;", ""),
+    ("own_next_frame", "!(f->own_drawn & ~me) && ", ""),
+    ("own_compute", "(f->own_drawn ? f->own_seen : f->own_read) & ~me", "f->own_seen & ~me"),
+    ("own_last", "left - cost : read,", "left - cost : 0u,"),
     ("too_many", "i < count && at < GV_LOOK_N", "i < count && at < 8u"),
     ("empty_flip", "st == LOOK_OPEN && __atomic_load_n(&g_look.n, __ATOMIC_ACQUIRE)", "st == LOOK_OPEN"),
     ("does_not_wait", "whole = !__atomic_load_n(&g_look.busy, __ATOMIC_SEQ_CST)", "whole = 1"),
