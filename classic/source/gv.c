@@ -4782,6 +4782,12 @@ static void gvc_fs_unlink(const char *path) { sceKernelUnlink(path); }
 // deleted and the scanner works as without it). Regional families never share a file (one per CUSA, title and version
 // compared exactly: addresses differ between executables). No file = as before, plus the file is written once the
 // scanner's target is confirmed. mv= pins of mv_fg are untouched (scan score only).
+// A record belongs to the scene size it was made at (scene.h): at another size the game's targets lie at other addresses,
+// a record of the scan-out size would fail the canvas check at 1280x720 and be deleted, and the other way round. The
+// first record of a title is in gvcache-<CUSA>.txt as before, for any scene size. Once a scan tells that the scene is
+// another one, that file is left alone (nothing is counted against it) and the record of this scene is in
+// gvcache-<CUSA>-<pitch>.txt (the pitch of the scene's depth target: it stays when the size inside it moves; '-full' for
+// the scan-out size). The first file then says in 'last' which one the last session used: that one is seeded next time.
 #define GVC_CONFIRM    30u
 #define GVC_FAIL_MAX   2u
 #define GVC_BAN_TTL    3u
@@ -4808,6 +4814,9 @@ static struct {
     uint64_t ban[8];                              // candidate addresses whose decodes all failed on real motion
     uint32_t ban_ttl[8];                          // remaining sessions before ban expires (1..GVC_BAN_TTL)
     uint32_t nban;
+    uint32_t size;                                // which file: 0 the first one, else the key of its scene (gvc_scene_key)
+    uint32_t sp;                                  // 'scene': the key of a scaled scene the first file belongs to, 0 = none
+    uint32_t last;                                // 'last' in the first file: the scene of the last session, 0 = only one
 } GC;
 static int gvc_has_v(void) { return GC.v.ok; }
 static int gvc_ban_set(uint64_t a, uint32_t ttl)
@@ -4855,6 +4864,11 @@ static void gvc_ban_sync_dead(void)
 }
 #else
 static void gvc_ban_sync_dead(void) {}
+#endif
+#ifdef SCENE_TOL   // records of two scene sizes, and no scan has told the size of this session yet
+static int gvc_scene_unknown(void) { return (GC.size || GC.last) && g_scene.kind == SCENE_NONE; }
+#else
+static int gvc_scene_unknown(void) { return 0; }
 #endif
 #ifdef MVFG_BAN_N
 static void gvc_v_unseed(void) { __atomic_store_n(&V.id, 0, __ATOMIC_RELEASE); }
@@ -4915,15 +4929,18 @@ static int gvc_ent_ok(const gvc_ent_t *e, int depth)
     if (!depth && e->dec) {
         for (int i = 0; i < 4; i++) if (!(e->dx[i] == e->dx[i]) || e->dx[i] > 1e6f || e->dx[i] < -1e6f) return 0;
         if (e->dx[0] == 0.f || e->dx[1] == 0.f) return 0;
-        int ok = g_gvwide_ext ? gvw_target_ok_ext(0, e->fmt, e->num, e->w, e->h, e->pitch, e->alloch, 1920u, 1080u)
-                              : gvw_target_ok(0, e->fmt, e->num, e->w, e->h, e->pitch, e->alloch, 1920u, 1080u);
+        int ok = 0;   // the second pair of bounds: a scaled scene with a half-size velocity target (640x360 at 1280x720)
+        for (uint32_t k = 1u; k <= 2u && !ok; k++)
+            ok = g_gvwide_ext ? gvw_target_ok_ext(0, e->fmt, e->num, e->w, e->h, e->pitch, e->alloch, 1920u / k, 1080u / k)
+                              : gvw_target_ok(0, e->fmt, e->num, e->w, e->h, e->pitch, e->alloch, 1920u / k, 1080u / k);
         if (!ok) return 0;
         return e->tile <= 31u && e->addr && !(e->addr & 0xFFu) && e->addr < (1ull << 44);
     }
     if (depth) {
         if (e->fmt < 1u || e->fmt > 3u) return 0;
+        // 960x540: stored only when it was the scene (z_size_usable), read only then too
         uint64_t a = (uint64_t)e->w * 9u, b = (uint64_t)e->h * 16u;
-        if (e->w < 1280u || e->w > 3840u || e->h < 720u || e->h > 2160u || (a >= b ? a - b : b - a) * 10u > b) return 0;
+        if (e->w < 960u || e->w > 3840u || e->h < 540u || e->h > 2160u || (a >= b ? a - b : b - a) * 10u > b) return 0;
     } else if (e->fmt != 5u || e->num != 7u || e->w != 1920u || e->h != 1080u) {
         return 0;
     }
@@ -5016,7 +5033,7 @@ static int gvc_format(char *o, size_t n, const char *title, const char *ver, con
 }
 static void gvc_store(const char *why)
 {
-    char text[640];
+    char text[768];
     if (!GC.v.ok && !GC.z.ok && !GC.vfails && !GC.nban && !(g_camcb && g_gvc_cam[0])) return;
     int ok = gvc_format(text, sizeof(text), g_title, g_appver, &GC.v, &GC.z, GC.fails);
     size_t k = strlen(text);
@@ -5033,6 +5050,10 @@ static void gvc_store(const char *why)
         ok = snprintf(text + k, sizeof(text) - k, "ban %010llx %u\n", (unsigned long long)GC.ban[i], ttl) < (int)(sizeof(text) - k);
         k = strlen(text);
     }
+    if (ok && !GC.size && GC.sp) ok = snprintf(text + k, sizeof(text) - k, "scene %u\n", GC.sp) < (int)(sizeof(text) - k);
+    k = strlen(text);
+    if (ok && !GC.size && GC.last) ok = snprintf(text + k, sizeof(text) - k, "last %u\n", GC.last) < (int)(sizeof(text) - k);
+    k = strlen(text);
     if (ok && g_camcb && g_gvc_cam[0]) ok = snprintf(text + k, sizeof(text) - k, "%s\n", g_gvc_cam) < (int)(sizeof(text) - k);
     if (!ok || !gvc_fs_write(GC.path, text)) {
         lg("gvcache store FAILED %s (%s)\n", GC.path, why);
@@ -5054,12 +5075,14 @@ static void gvc_drop(const char *why)
 }
 static void gvc_load(void)
 {
-    char text[640];
-    snprintf(GC.path, sizeof(GC.path), GV_DIR "/gvcache-%s.txt", g_title);
+    char text[768];
+    if (!GC.size) snprintf(GC.path, sizeof(GC.path), GV_DIR "/gvcache-%s.txt", g_title);
+    else if (GC.size == 1u) snprintf(GC.path, sizeof(GC.path), GV_DIR "/gvcache-%s-full.txt", g_title);
+    else snprintf(GC.path, sizeof(GC.path), GV_DIR "/gvcache-%s-%u.txt", g_title, GC.size);
     int n = gvc_fs_read(GC.path, text, (int)sizeof(text));
     if (n < 0) { lg("gvcache: no %s yet (a target the canvas confirms is stored there)\n", GC.path); return; }
     const char *why = "";
-    uint64_t vf = 0, vft = 0;
+    uint64_t vf = 0, vft = 0, sp = 0, last = 0;
     int ban_seen = 0, ban_aged = 0, vft_seen = 0;
     GC.nban = 0; GC.vfttl = 0;
     if (g_camcb) g_gvc_cam[0] = 0;
@@ -5067,6 +5090,8 @@ static void gvc_load(void)
         uint64_t ba = 0;
         if (!strncmp(l, "vfails ", 7)) gvc_kv(l, "vfails", 0, &vf);
         else if (!strncmp(l, "vfttl ", 6) && gvc_kv(l, "vfttl", 0, &vft)) vft_seen = 1;
+        else if (!strncmp(l, "scene ", 6)) gvc_kv(l, "scene", 0, &sp);
+        else if (!strncmp(l, "last ", 5)) gvc_kv(l, "last", 0, &last);
         else if (!strncmp(l, "ban ", 4) && gvc_kv(l, "ban", 1, &ba)) {
             const char *q = l + 4;
             uint32_t ttl = GVC_BAN_TTL;
@@ -5100,6 +5125,7 @@ static void gvc_load(void)
         return;
     }
     GC.file = 1;
+    if (!GC.size) { GC.sp = sp > 16384u ? 0u : (uint32_t)sp; GC.last = last > 16384u ? 0u : (uint32_t)last; }
     GC.v_f0 = GC.v.ok && GC.fails == 0;
     if (GC.v.ok && gvc_ban_del(GC.v.addr)) ban_aged = 1;
     if (g_mvfg) gvc_ban_sync_dead();
@@ -5152,6 +5178,14 @@ static void gvc_failed(uint64_t now, int depth)
                         : __atomic_load_n(&g_gvc_vgood, __ATOMIC_ACQUIRE) - GC.vgood0;
     uint32_t game = __atomic_load_n(&g_gvc_game_n, __ATOMIC_ACQUIRE) - (depth ? GC.zgame0 : GC.vgame0);
     uint32_t *unc = depth ? &GC.z_unc : &GC.v_unc;
+    if (gvc_scene_unknown()) {   // it may be the record of the other size
+        if (++*unc >= GVC_UNCOUNTED_MAX) *(depth ? &GC.z_unread : &GC.v_unread) = GVC_UNREAD_MAX;   // the scanner decides
+        if (depth) GC.z_retry = now + GVC_RETRY_US;
+        else GC.v_retry = now + GVC_RETRY_US;
+        lg("gvcache: seeded %s target failed the canvas check before the scene size is known: not counted (%u of %u)\n",
+           depth ? "depth" : "velocity", *unc, GVC_UNCOUNTED_MAX);
+        return;
+    }
     // depthfix: for depth without the cap (wave5 CUSA08519: 120 s of loading, the 4th and 5th menu failures were
     // counted and deleted the file at 108 s). A depth failure cannot drop the velocity entry any more, and a wrong
     // seeded depth does not keep the scanner from replacing it with a target seen in a game frame.
@@ -5384,6 +5418,94 @@ static void gvc_confirm(void)
     if (reset && GC.fails) { GC.fails = 0; dirty = 1; }
     if (dirty) gvc_store("confirmed by the canvas");
 }
+#ifdef SCENE_TOL
+// the scene the targets of this session belong to: 1 = the scan-out size, else the pitch of a scaled scene's depth
+// target, 0 = not known (or not supported: treated as before)
+static uint32_t gvc_scene_key(void)
+{
+    return g_scene.kind == SCENE_FULL || g_scene.kind == SCENE_PART ? 1u : g_scene.kind == SCENE_SCALED ? g_scene.pitch : 0u;
+}
+static int gvc_fits(uint32_t key)   // 1 = the loaded file is the one of that scene
+{
+    if (GC.size) return GC.size == key;
+    if (key == 1u || GC.sp) return GC.sp == (key == 1u ? 0u : key);
+    // no 'scene' line (an older file, or confirmed before a complete scan): the sizes of its targets tell
+    if (GC.z.ok) return GC.z.pitch == key || (scene_near(GC.z.w, g_scene.w) && scene_near(GC.z.h, g_scene.h));
+    if (GC.v.ok) return scene_near(GC.v.w, g_scene.w) || scene_near(2u * GC.v.w, g_scene.w);
+    return 1;
+}
+// No complete scan has told the scene size yet (menus), but one found a velocity target: 1 = a stored target of w in pitch
+// does not go with it (not the same size, not its half or double, not a part of the same allocation), so it is of
+// another scene size. A depth of the scan-out size read at a 1280x720 scene looks plausible to the canvas: it was
+// confirmed and the search ended with it (runs of a title at 2/3)
+static int gvc_odd(uint32_t w, uint32_t pitch)
+{
+    uint32_t vw = V.w;
+    if (g_scene.kind != SCENE_NONE || V.seeded || !vw || scene_near(vw, w)) return 0;
+    return vw < w ? V.d.pitch < w && !scene_near(2u * vw, w) : pitch < vw && !scene_near(vw, 2u * w);
+}
+static void gvc_drop_z(void)   // a seeded depth target of another scene size: nothing is counted, the scanner goes on
+{
+    if (!__atomic_load_n(&Z.ok, __ATOMIC_ACQUIRE) || !Z.seeded) return;
+    uint32_t zg = z_write_begin();
+    __atomic_store_n(&Z.ok, 0, __ATOMIC_RELEASE); Z.seeded = 0;
+    __atomic_store_n(&Z.id, 0, __ATOMIC_RELEASE);
+    __atomic_store_n(&Z.want_scan, 1, __ATOMIC_RELEASE);
+    z_write_end(zg);
+}
+// another file: seeded targets of the old one are dropped, nothing is counted; everything as at the start of a session
+static void gvc_open(uint32_t size)
+{
+    if (__atomic_load_n(&V.ok, __ATOMIC_ACQUIRE) && V.seeded) {
+        __atomic_add_fetch(&V.gen, 1u, __ATOMIC_ACQ_REL);
+        __atomic_store_n(&V.ok, 0, __ATOMIC_RELEASE); V.seeded = 0; V.want_scan = 1;
+        gvc_v_unseed();
+        __atomic_add_fetch(&V.gen, 1u, __ATOMIC_ACQ_REL);
+    }
+    gvc_drop_z();
+    memset(&GC, 0, sizeof(GC));
+    GC.init = 1; GC.size = size;
+    __atomic_store_n(&g_gvc_req, 0u, __ATOMIC_RELEASE);   // they were about the old file's targets
+    g_mvw_ndead = 0; g_mvw_dead_gvc = 0; g_mvw_gaveup = 0;
+    gvc_load();
+}
+static void gvc_scene(uint64_t now)
+{
+    uint32_t key = gvc_scene_key();
+    if (!key) {
+        if (Z.seeded && gvc_odd(Z.w, Z.d.pitch)) gvc_drop_z();
+        // a title with records of two sizes and both targets seeded: the scans go on until one tells the size
+        if (gvc_scene_unknown() && V.ok && Z.ok && now - P.t_scan > GVS_SEARCH_EMPTY_MAX) P.t_scan = 0;
+        return;
+    }
+    if (GC.size && GC.size == key) return;
+    if (GC.size) gvc_open(0u);   // the scene changed again: the first file may be the one
+    if (gvc_fits(key)) {
+        uint32_t sp = key == 1u ? 0u : key;
+        int dirty = GC.sp != sp || (GC.last && GC.last != key);
+        GC.sp = sp;
+        if (GC.last) GC.last = key;
+        if (dirty && GC.file) gvc_store("scene size");
+        return;
+    }
+    lg("gvcache: %s belongs to another scene size: kept, not used for %ux%u\n", GC.path, g_scene.w, g_scene.h);
+    GC.last = key;
+    if (GC.file) gvc_store("another scene size this session");
+    gvc_open(key);
+}
+static void gvc_load_first(void)   // the start of a session: the file of the scene size the last one had
+{
+    gvc_load();
+    uint32_t last = GC.last;
+    if (!last || last == (GC.sp ? GC.sp : 1u)) return;
+    gvc_open(last);
+    if (!GC.file) gvc_open(0u);
+}
+#else
+static void gvc_scene(uint64_t now) { (void)now; }
+static int gvc_odd(uint32_t w, uint32_t pitch) { (void)w; (void)pitch; return 0; }
+static void gvc_load_first(void) { gvc_load(); }
+#endif
 static void gvc_tick(uint64_t now)
 {
     if (g_scan_only || (!g_zfg && !g_mvfg && !g_camcb) || !g_appver[0]) return;
@@ -5392,12 +5514,13 @@ static void gvc_tick(uint64_t now)
 #ifdef MVW_DEAD_N
         g_mvw_retry_pend = 0; g_mvw_retry_done = 0; g_mvw_dead_gvc = 0;
 #endif
-        gvc_load();
+        gvc_load_first();
     }
+    gvc_scene(now);
     uint32_t req = __atomic_exchange_n(&g_gvc_req, 0u, __ATOMIC_ACQ_REL);
     if (req & GVC_REQ_V_FAILED) gvc_failed(now, 0);
     if (req & GVC_REQ_Z_FAILED) gvc_failed(now, 1);
-    if ((req & GVC_REQ_V_DROP) && GC.v.ok) {
+    if ((req & GVC_REQ_V_DROP) && GC.v.ok && !gvc_odd(GC.v.w, GC.v.pitch)) {
         memset(&GC.v, 0, sizeof(GC.v)); GC.vconf = 0; GC.v_f0 = 0;
         if (GC.file) gvc_store("revoked decode");
     }
@@ -5429,7 +5552,7 @@ static void gvc_tick(uint64_t now)
     if (g_probe_idle || !GC.file || g_scan_done) return;   // gv_scan gave up: no target any more this session
     if (g_mvfg && !gvc_mv_done() && GC.v.ok && !V.ok && now >= GC.v_retry && GC.v_unread < GVC_UNREAD_MAX) gvc_seed_v();
     if (g_zfg && GC.z.ok && !Z.ok && now >= GC.z_retry && GC.z_unread < GVC_UNREAD_MAX &&
-        !(Z.drs_n && GC.z.addr == Z.addr)) gvc_seed_z();   // not the old size of a depth dropped because its size changes
+        !(Z.drs_n && GC.z.addr == Z.addr) && !gvc_odd(GC.z.w, GC.z.pitch)) gvc_seed_z();   // not the old size of a depth dropped because its size changes
 }
 // ---- gvcache end
 

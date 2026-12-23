@@ -235,7 +235,8 @@ def main():
     caches, traces = {}, defaultdict(dict)
     for p in sorted(root.rglob("gvw-CUSA*.txt"), key=lambda q: (".old." not in q.name, str(q))):   # .old first
         parse_gvw(p, sessions)
-    for p in root.rglob("gvcache-CUSA*.txt"):
+    # gvcache-<CUSA>-<pitch>.txt is the record of another scene size: the first file of the title comes last and stays
+    for p in sorted(root.rglob("gvcache-CUSA*.txt"), key=lambda q: "-" not in q.stem[8:]):
         m = re.search(r"(CUSA\d{5})", p.name)
         caches[m.group(1)] = parse_gvcache(p)
     for p in list(root.rglob("trace-CUSA*.txt")) + list(root.rglob("boot-CUSA*.txt")):

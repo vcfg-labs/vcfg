@@ -9,7 +9,8 @@ without titles) as finished scans:
      velocity px, and its depth target of the same size; back at 1920x1080 the pin counts again;
   3. a 1920x1080 scene: the log of every decision is the one of the commit before this feature, byte for byte;
   4. made tables: scan-outs of 3840x2160 and 2560x1440, checkerboard (half width) refused, a half-size scene taken only
-     when no larger scene target is drawn, 960x540 helper targets next to a 1920x1080 scene change nothing.
+     when no larger scene target is drawn, 960x540 helper targets next to a 1920x1080 scene change nothing;
+  5. gvcache: a record belongs to the scene size it was made at; the records of both sizes live side by side.
 """
 import json
 import os
@@ -204,6 +205,16 @@ static void part2(void)
     ASSERT(NEAR(d[0], 1.f) && NEAR(d[1], 1.f) && canvas_z(&w, &h) && w == 1920u && h == 1080u);
     printf("  back at 1920x1080 after two scans: the pinned target %010llx, %.3f %.3f\n", (unsigned long long)V.addr,
            (double)d[0], (double)d[1]);
+    // a search that waits for its retry (every candidate failed at one size) starts again at once at another size
+    start("CUSA00001\n");
+    feed("h-same-1920x1080");
+    gv_mvfg_invalid_gen(V.gen); g_mvw_gaveup = 1; g_mvw_retry_pend = 1;
+    feed("h-same-1920x1080");
+    ASSERT(!V.ok);
+    feed("h-scaled-1280x720");
+    ASSERT(!V.ok);
+    feed("h-scaled-1280x720");
+    ASSERT(V.ok && V.addr == 0x08bdc30000ull);
     // without the code slot of the wide pass: said once, no wide target
     start(PIN);
     gv_wide_code_ready(0);
@@ -220,6 +231,19 @@ static void part2(void)
         ASSERT(canvas_z(&w, &h) && w == t[i].w && h == t[i].h);
     }
     printf("  a UNORM velocity (UV units) keeps its decode at both sizes: display px do not depend on the scene\n");
+    // px units per scene size, the full-size velocity target and one of half the scene per side
+    static const uint32_t s[][4] = { { 1600u, 900u, 1792u, 1024u }, { 1440u, 810u, 1536u, 896u }, { 1280u, 720u, 1280u, 768u } };
+    for (int i = 0; i < 6; i++) {
+        const uint32_t *q = s[i / 2], half = 1u + ((uint32_t)i & 1u);
+        start("CUSA00001\n");
+        frame_new(600u, 40u);
+        scene_rows(0x0a00000000ull, q[0], q[1], q[2], q[3], 300u);
+        if (half == 2u) { pm4_rt_t *r = &g_scan.rt[2]; r->w = q[0] / 2u; r->h = q[1] / 2u; }
+        scan_done();
+        ASSERT(canvas_v(&w, &h, d) && w == q[0] / half && h == q[1] / half && canvas_z(&w, &h) && w == q[0]);
+        ASSERT(NEAR(d[0], 1920.f / (float)(q[0] / half)) && NEAR(d[1], 1080.f / (float)(q[1] / half)));
+    }
+    printf("  px units at 1600x900, 1440x810 and 1280x720: 1.2, 1.333, 1.5 display px; twice that for a half-size target\n");
 }
 
 static void part4(void)
@@ -305,10 +329,136 @@ static void part4b(void)
     printf("  960x540 helper targets next to a 1920x1080 scene: the full-size targets as today, pinned or not\n");
 }
 
+#define GMAIN GV_DIR "/gvcache-CUSA00001.txt"
+#define GSIZE GV_DIR "/gvcache-CUSA00001-1280.txt"
+static void restart(const char *mvfg)   // the next session: the gvcache files stay
+{
+    int n = 0;
+    memset(g_keep_p, 0, sizeof(g_keep_p));
+    for (int i = 0; i < 16 && n < 4; i++)
+        if (g_fs[i].used && strstr(g_fs[i].path, "gvcache-")) {
+            strcpy(g_keep_p[n], g_fs[i].path); strcpy(g_keep_t[n++], g_fs[i].text);
+        }
+    start(mvfg);
+    memset(g_keep_p, 0, sizeof(g_keep_p));
+}
+static void idle(void) { g_now += 100000u; gv_io_tick(); g_scan_state = 0; }
+static void goods(void)   // the canvas checks and the plausible depth frames that confirm the targets
+{
+    idle();
+    for (int i = 0; i < 45; i++) { gv_mvfg_good(); gv_zfg_good(); }
+    g_now += 100000u; gv_io_tick();
+}
+static void bads(void)    // the canvas finds the seeded targets wrong
+{
+    gv_zfg_invalid(Z.gen); gv_mvfg_invalid_gen(V.gen);
+    g_now += 100000u; gv_io_tick();
+}
+static const char *text_of(const char *path)   // without the CR of a text file written on a PC
+{
+    static char b[4][1024]; static int n;
+    char *o = b[n = (n + 1) & 3], *q = o;
+    for (const char *s = fs_get(path); s && *s; s++) if (*s != '\r') *q++ = *s;
+    *q = 0;
+    return o;
+}
+static int has(const char *path, const char *s) { return strstr(text_of(path), s) != NULL; }
+static void part5(void)
+{
+    static char full[1024], small[1024];
+    for (int pin = 1; pin >= 0; pin--) {
+        const char *list = pin ? PIN : "CUSA00001\n";
+        // session 1 at 1920x1080: the file as before this feature
+        memset(g_keep_p, 0, sizeof(g_keep_p));
+        start(list);
+        feed("h-same-1920x1080"); goods();
+        ASSERT(has(GMAIN, "mv 08c2610000 ") && !has(GMAIN, "scene ") && !has(GMAIN, "last ") && !fs_get(GSIZE));
+        snprintf(full, sizeof(full), "%s", text_of(GMAIN));
+        // session 2 at 1280x720: seeded from it; the canvas fails the targets, nothing is counted, the file is kept
+        restart(list);
+        idle();
+        ASSERT(V.seeded && V.addr == 0x08c2610000ull && Z.seeded);
+        bads(); bads();
+        feed("h-scaled-1280x720");
+        idle();
+        ASSERT(log_seen("belongs to another scene size: kept, not used for 1280x720") && GC.size == 1280u && !GC.fails);
+        ASSERT(V.ok && !V.seeded && V.addr == 0x08bdc30000ull && Z.ok && Z.w == 1280u);
+        goods();
+        ASSERT(has(GSIZE, "mv 08bdc30000 fmt 5 num 7 w 1280 h 720 ") && has(GSIZE, " dec 1.5:1.5:0:0 dn px*s"));
+        ASSERT(!strncmp(text_of(GMAIN), full, strlen(full)) && !strcmp(text_of(GMAIN) + strlen(full), "last 1280\n"));
+        snprintf(small, sizeof(small), "%s", text_of(GSIZE));
+        // session 3 at 1280x720: its own record from the start (a pinned title: the depth; the first scan has the rest)
+        restart(list);
+        idle();
+        ASSERT(Z.seeded && Z.addr == 0x08a1630000ull && (pin || (V.seeded && V.addr == 0x08bdc30000ull && V.dec.ax == 1.5f)));
+        feed("h-scaled-1280x720"); goods();
+        ASSERT(V.addr == 0x08bdc30000ull && !strcmp(text_of(GSIZE), small) && has(GMAIN, "last 1280") && has(GMAIN, "fails 0"));
+        // session 4 at 1920x1080 again: the small record fails before the size is known (not counted), then the first file
+        restart(list);
+        idle(); bads();
+        ASSERT(log_seen("before the scene size is known: not counted"));
+        feed("h-same-1920x1080"); idle(); feed("h-same-1920x1080"); goods();
+        ASSERT(GC.size == 0u && V.ok && V.addr == 0x08c2610000ull && Z.w == 1920u);
+        ASSERT(!strncmp(text_of(GMAIN), full, strlen(full)) && !strcmp(text_of(GMAIN) + strlen(full), "last 1\n"));
+        ASSERT(!strcmp(text_of(GSIZE), small));
+        // session 5 at 1920x1080: the first file at once
+        restart(list);
+        idle();
+        ASSERT(V.seeded && V.addr == 0x08c2610000ull && Z.seeded && GC.size == 0u);
+    }
+    // a menu at 1280x720 whose scans do not tell the size (no scene in them), but show the velocity target: the stored
+    // depth of the scan-out size is not seeded beside it, and a failed decode of it does not cost the stored velocity
+    for (int sized = 0; sized < 2; sized++) {
+        memset(g_keep_p, 0, sizeof(g_keep_p));
+        start("CUSA00001\n");
+        feed("h-same-1920x1080"); goods();
+        restart("CUSA00001\n");
+        if (sized) fs_set(GMAIN, strcat(strcpy(small, text_of(GMAIN)), "last 1\n"));
+        idle();
+        ASSERT(V.seeded && Z.seeded && Z.w == 1920u);
+        if (sized) {   // records of two sizes: the scans go on although both targets are seeded
+            P.t_scan = g_now; g_now += 4100000u; idle();
+            ASSERT(!P.t_scan || P.t_scan == g_now);
+        }
+        for (int i = 0; i < 2; i++) {
+            frame_new(200u, 40u);
+            row_t v = Row(0x0b08000000ull, 0, 5, 7, 1280u, 720u, 1280u, 768u, 150u, PM4RT_SAMPLED);
+            v.z = 0u;
+            one_row(&v, 240u);
+            scan_done();
+        }
+        for (int i = 0; i < 150; i++) idle();   // 15 s: past the pause of a seeded target that failed
+        ASSERT(g_scene.kind == SCENE_NONE && V.ok && !V.seeded && V.w == 1280u && !Z.ok && !z_have());
+        gv_mvfg_invalid_gen(V.gen); idle(); idle();
+        ASSERT(has(GMAIN, "mv 08c2610000 ") && has(GMAIN, "z 08a2710000 "));
+        // the game itself: the size, the right depth
+        frame_new(600u, 40u); scene_rows(0x0b00000000ull, 1280u, 720u, 1280u, 768u, 300u); scan_done();
+        idle();
+        ASSERT(g_scene.kind == SCENE_SCALED && Z.ok && Z.addr == 0x0b00000000ull && GC.size == 1280u);
+        ASSERT(has(GMAIN, "mv 08c2610000 ") && has(GMAIN, "last 1280"));
+    }
+    // a title that always draws at 1600x900: one file, the first one, seeded at once; an older file without the line too
+    memset(g_keep_p, 0, sizeof(g_keep_p));
+    start("CUSA00001\n");
+    feed("j-scaled-1600x900"); goods();
+    ASSERT(has(GMAIN, "z ") && has(GMAIN, "scene 1792\n") && !has(GMAIN, "last "));
+    char old[1024];
+    snprintf(old, sizeof(old), "%s", text_of(GMAIN));
+    *strstr(old, "scene 1792") = 0;
+    fs_set(GMAIN, old);
+    restart("CUSA00001\n");
+    idle();
+    ASSERT(Z.seeded && Z.w == 1600u);
+    feed("j-scaled-1600x900"); idle();
+    ASSERT(GC.size == 0u && Z.ok && Z.w == 1600u && has(GMAIN, "scene 1792\n") && !log_seen("another scene size"));
+    printf("5 gvcache: records of 1920x1080 and 1280x720 live side by side over 5 sessions, no failure counted; a title "
+           "that always draws at 1600x900 keeps its one file\n");
+}
+
 int main(int argc, char **argv)
 {
     snprintf(g_bb_dir, sizeof(g_bb_dir), "%s", argv[1]);
-    part1(); part2(); part4(); part4b();
+    part1(); part2(); part4(); part4b(); part5();
     printf("all checks passed\n");
     return 0;
 }
