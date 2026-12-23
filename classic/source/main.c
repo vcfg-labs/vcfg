@@ -8340,8 +8340,17 @@ static struct { uint64_t next, at, even; uint32_t pair, want, tight; FpsLockPlac
 #define LOCK_LATE_WINS 60
 static volatile int g_lock_late;   // windows of 0.5 s the late start has been waited for (lock60_sync), 0: not waited
 static uint32_t pll_ready_us(uint32_t m);
+// The program is about to be replaced (menu_restart.h): the game's thread stays behind the flip it has just handed over, so the
+// flips run out and the GPU comes to rest. The time is an end of its own, whatever becomes of the io thread.
+static volatile uint64_t g_mr_hold_until;   // 0: nobody waits
+static void mr_flip_wait(void)
+{
+    uint64_t until;
+    while ((until = __atomic_load_n(&g_mr_hold_until, __ATOMIC_ACQUIRE)) != 0ull && sceKernelGetProcessTime() < until) sceKernelUsleep(1000);
+}
 static void lock_hold(int32_t handle, uint32_t flips)
 {
+    mr_flip_wait();
     uint32_t n = g_lk.pair ? g_lk.pair : g_lk.want ? g_lk.want : 1u, lock = (uint32_t)player_lock();
     int late = __atomic_load_n(&g_lock_late, __ATOMIC_ACQUIRE);
     if (late > 0 && late < LOCK_LATE_WINS && lock > 30u) lock = 30u;
