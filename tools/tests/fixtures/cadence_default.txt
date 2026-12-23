@@ -31,8 +31,8 @@
   120 x  N=4 | mid1 @1 t=0.2500 due=0.2500 | mid2 @2 t=0.5000 due=0.5000 | mid3 @3 t=0.7500 due=0.7500 | real @4
 [120 Hz x4, VideoOut path, game limits itself to 30] multiplier x4, pair 4, flip rate 0, game 30.0 fps, pictures 119.9/s, error rms 0.00 ms, queue peak 4
   120 x  N=4 | mid1 @1 t=0.2500 due=0.2500 | mid2 @2 t=0.5000 due=0.5000 | mid3 @3 t=0.7500 due=0.7500 | real @4
-[120 Hz x4, 41.3 ms game] multiplier x4, pair 4, flip rate 0, game 24.2 fps, pictures 96.9/s, error rms 2.90 ms, queue peak 5
-  114 x  N=5 | mid1 @2 t=0.4000 due=0.4000 | mid2 @3 t=0.5000 due=0.6000 | mid3 @4 t=0.8000 due=0.8000 | real @5
+[120 Hz x4, 41.3 ms game] multiplier x4, pair 4, flip rate 0, game 24.2 fps, pictures 96.9/s, error rms 2.32 ms, queue peak 5
+  114 x  N=5 | mid1 @2 t=0.4000 due=0.4000 | mid2 @3 t=0.6000 due=0.6000 | mid3 @4 t=0.8000 due=0.8000 | real @5
     6 x  N=4 | mid1 @1 t=0.2500 due=0.2500 | mid2 @2 t=0.5000 due=0.5000 | mid3 @3 t=0.7500 due=0.7500 | real @4
 [60 -> 120, native 60 game] multiplier x2, pair 2, flip rate 0, game 59.9 fps, pictures 119.9/s, error rms 0.01 ms, queue peak 3
   120 x  N=2 | mid1 @1 t=0.5000 due=0.5000 | real @2

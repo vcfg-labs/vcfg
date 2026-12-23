@@ -965,7 +965,7 @@ def main():
               "extern unsigned long strtoul(const char *, char **, int);\n#define ASSERT(cond)")
         + "static int g_canvas_mode = 1, g_is_neo;\nstatic unsigned g_t_dfmt = 10;\n"
         + "static int g_valve_flex_work;\n"
-        + "#define CV_C2 0\nstatic int cv_busy, cv_need_cold; static uint32_t cv_pending_seq; static volatile uint32_t *cv_label;\n"
+        + "#define CV_C2 0\nstatic int cv_busy, cv_need_cold; static uint32_t cv_pending_seq, cv_dt_seen[2]; static volatile uint32_t *cv_label;\n"
         + fn(LIVE, "static int canvas_release_blocked(void)\n{")
         + re.sub(r"#ifdef CV_OTABLE.*?#endif\n", "", re.sub(r"#if CV_C2.*?#endif\n", "", fn(LIVE, "static void canvas_invalidate(void)\n{"), flags=re.S), flags=re.S)
         + "#define CV_RETRY_MAX 3u\nstatic int cv_fault; static uint32_t cv_retries; static uint64_t cv_fault_t;\n"
