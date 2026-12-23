@@ -324,13 +324,16 @@ static void rq_uses(RqRatio *r, const uint8_t *lo, const uint8_t *hi)
         if (d < 6u || next[0] != 0x8Bu || (next[1] >> 3 & 7u) != e || next[1] >> 6 == 3u) continue;
         r->put = (uintptr_t)p - 2u - d; r->len = d + 6u; r->puts++;
     }
-    if (!r->put) return;
-    const uint8_t *put = (const uint8_t *)r->put, *from = put - lo > 0x8010 ? put - 0x8000 : lo + 16, *to = hi - put > 0x8020 ? put + 0x8000 : hi - 32;
-    for (const uint8_t *p = from; p < to; p++) {   // jumps between the two, from the same function
-        uintptr_t t = 0;
-        if (p[0] == 0xE9u || (p[-1] == 0x0Fu && (p[0] & 0xF0u) == 0x80u)) t = (uintptr_t)p + 5u + (uintptr_t)(intptr_t)(int32_t)rs_u32(p + 1);
-        else if (p[0] == 0xEBu || (p[0] & 0xF0u) == 0x70u) t = (uintptr_t)p + 2u + (uintptr_t)(intptr_t)(int8_t)p[1];
-        if (t > r->put && t < r->put + r->len && ((uintptr_t)p < r->put || (uintptr_t)p >= r->put + r->len)) r->other++;
+    if (r->put && (r->put - (uintptr_t)lo < 256u || (uintptr_t)hi - r->put < 256u)) r->puts = 0;   // no room to look around it
+    if (!r->puts) return;
+    const uintptr_t in = r->put, out = in + r->len;   // nobody jumps between the two: 32 bits from anywhere, 8 bits from close by
+    for (const uint8_t *p = lo + 16; (p = rs_ref(p, hi - 32, in, 4u)) != 0; p++) {
+        const uintptr_t t = (uintptr_t)p + 4u + (uintptr_t)(intptr_t)(int32_t)rs_u32(p);
+        if ((p[-1] == 0xE9u || (p[-2] == 0x0Fu && (p[-1] & 0xF0u) == 0x80u)) && t > in && t < out && ((uintptr_t)p <= in || (uintptr_t)p > out)) r->other++;
+    }
+    for (const uint8_t *p = (const uint8_t *)in - 130; p < (const uint8_t *)out + 128; p++) {
+        const uintptr_t t = (uintptr_t)p + 2u + (uintptr_t)(intptr_t)(int8_t)p[1];
+        if ((p[0] == 0xEBu || (p[0] & 0xF0u) == 0x70u) && t > in && t < out && ((uintptr_t)p < in || (uintptr_t)p >= out)) r->other++;
     }
 }
 static int rq_found(RqRatio *r, const uint8_t *lo, const uint8_t *hi)   // after rx_find
