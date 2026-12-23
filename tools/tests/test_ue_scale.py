@@ -158,6 +158,17 @@ int main(void)
         noise(); name16(n, NAME);                                                                    /* the register is loaded again */
         e = lookup(c, n, keep); at[0] = e; e = rip(e, FORM[f].mov, keep); e = rip(e, FORM[f].mov, keep + 0x40); e = put(put(e, FORM[f].gap), FORM[f].load); room(e + 40);
         scan(); CHECK(R.n == 0u, "register loaded again %d", k); untouched("register loaded again", k);
+        noise(); name16(n, NAME);                                                                    /* a call between: rax is its answer */
+        e = lookup(c, n, keep); e = rip(e, "488b05", keep); e = put(e, "e800000000" "c5fa1000"); room(e + 40);
+        scan(); CHECK(R.n == 0u && !R.dropped, "the answer of a call %d: %u %u", k, R.n, R.dropped); untouched("the answer of a call", k);
+        for (int w = 0; w < 5; w++) {   /* more than the address of the value: nobody is changed, the good reader neither */
+            noise(); name16(n, NAME);
+            e = lookup(c, n, keep); e = reader(e, f, keep); e = rip(e + 0x80, w == 1 || w == 2 ? "488b1d" : "488b05", keep);
+            if (w == 0) { e = put(e, "4885c0" "7513"); e = rip(e, "488d35", n); e = put(e, "e800000000"); e = rip(e, "488905", keep); }   /* made when it is asked for the first time */
+            else e = put(e, w == 1 ? "4889df" "e800000000" : w == 2 ? "488b03" "ff5010" : w == 3 ? "0f8400010000" : "7403" "4889f8");      /* handed on; its first field; a way out; one of two */
+            e = put(e, w == 1 || w == 2 ? "c5fa1003" : "c5fa1000"); room(e + 40);
+            scan(); CHECK(R.n == 1u && R.dropped == 1u, "doubt %d %d: %u %u", w, k, R.n, R.dropped); untouched("doubt", k * 5 + w);
+        }
         noise(); name16(n, NAME);                                                                    /* too far */
         e = lookup(c, n, keep); e = rip(e, FORM[f].mov, keep); memset(img + e, 0x90, 80); e = put(e + 80, FORM[f].load); room(e + 40);
         scan(); CHECK(R.n == 0u, "too far %d", k); untouched("too far", k);
@@ -191,6 +202,18 @@ int main(void)
         scan(); shut = (uintptr_t)(img + at[1] + 2);
         CHECK(R.n == 2u && us_write(&R, 75u, 5) == 0u && !memcmp(img + at[0], was + at[0], 7) && !memcmp(img + at[1], was + at[1], 7), "the second of two closed %d: %u", k, R.n);
         shut = 0;
+    }
+    /* one instruction: length, flow, the registers it names and changes (bit 0 = rax); compared with llvm-objdump over 6.8 million of 9 games */
+    static const struct { const char *hex; uint32_t len; int flow; uint32_t uses, sets; } INS[] = {
+        { "488b0512345678", 7, 0, 0, 1 }, { "4c8b7b10", 4, 0, 8, 0x8000 }, { "428b448308", 5, 0, 0x100 | 8, 1 }, { "41807c245c00", 6, 0, 0x1000, 0 }, { "b101", 2, 0, 0, 2 }, { "750e", 2, 2, 0, 0 },
+        { "0f94c1", 3, 0, 0, 2 }, { "20ca", 2, 0, 6, 4 }, { "410fb68d71120000", 8, 0, 0x2000, 2 }, { "41c6857012000001", 8, 0, 0x2000, 0 }, { "c5fa1080cc110000", 8, 0, 1, 0 }, { "c4c17a59442440", 7, 0, 0x1000, 0 },
+        { "c5fa5f05e7a69401", 8, 0, 0, 0 }, { "c5f82ec8", 4, 0, 0, 0 }, { "e811223344", 5, 1, 0, 0xFC7 }, { "ff9088000000", 6, 1, 1, 0xFC7 }, { "e911223344", 5, 3, 0, 0 }, { "0f8411223344", 6, 2, 0, 0 }, { "c3", 1, 4, 0, 0 },
+        { "0f0b", 2, 4, 0, 0 }, { "ffe0", 2, 4, 1, 0 }, { "55", 1, 0, 0x20, 0 }, { "415f", 2, 0, 0, 0x8000 }, { "48b81122334455667788", 10, 0, 0, 1 }, { "49c7c400000000", 7, 0, 0, 0x1000 }, { "66c7033412", 5, 0, 8, 0 },
+        { "4869c0e8030000", 7, 0, 1, 1 }, { "f7fe", 2, 0, 0x45, 5 }, { "99", 1, 0, 1, 4 }, { "48f7d8", 3, 0, 1, 1 }, { "a900010000", 5, 0, 1, 0 }, { "f3480f2ac1", 5, 0, 2, 0 }, { "c4e1fb2cc0", 5, 0, 0, 1 }, { "c5f97ec1", 4, 0, 0, 2 },
+        { "c4e37914c103", 6, 0, 0, 2 }, { "0f1f840000000000", 8, 0, 1, 0 }, { "f3aa", 2, 0, 0xC7, 0xC7 }, { "4887c8", 3, 0, 3, 3 }, { "c5f877", 3, 0, 0, 0 }, { "d6", 0, 0, 0, 0 }, { "0f05", 0, 0, 0, 0 } };
+    for (size_t i = 0; i < sizeof(INS) / sizeof(INS[0]); i++) {
+        RsIns o; memset(img, 0x24, 32); put(0, INS[i].hex); const uint32_t len = rs_ins(img, &o);
+        CHECK(len == INS[i].len && (!len || (o.flow == INS[i].flow && o.uses == INS[i].uses && o.sets == INS[i].sets)), "%s: %u flow %d uses %x sets %x", INS[i].hex, len, o.flow, o.uses, o.sets);
     }
     /* E */
     RsCmd c;
