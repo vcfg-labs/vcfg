@@ -98,6 +98,7 @@ TEST_C = r'''
 #include <stdarg.h>
 #include <fcntl.h>
 #include <io.h>
+#include <time.h>
 #include "vo_mode_hfr.h"
 
 #define ASSERT(c) do { if (!(c)) { printf("FAIL line %d: %s\n", __LINE__, #c); return 1; } } while (0)
@@ -223,10 +224,12 @@ static int32_t mock_get_edid(uint8_t *e) {
     if (g_mock_edid_rc == 0) { e[0x7e] = 1; e[12] = g_mock_edid_serial; e[0x80] = 2; }
     return g_mock_edid_rc;
 }
+static int g_mock_synced, g_mock_chg3_synced;   /* marks on the disk, and how many when the display was asked first */
 static int32_t mock_chg3(uint64_t bus, const void *a, const uint32_t *b, const VoModeHfr *m,
                          const uint32_t *c, const void *d, uint64_t flags) {
     (void)bus; (void)a; (void)b; (void)c; (void)d;
     size_t nf = strlen(g_mock_chg3_flags);
+    if (!nf) g_mock_chg3_synced = g_mock_synced;
     if (nf < 60) { g_mock_chg3_flags[nf] = m && m->refresh_rate == 0xffffffffffffffffull ? 'a' : flags == 0x8000u ? '8' : flags ? '?' : '0'; g_mock_chg3_flags[nf + 1] = 0; }
     if (flags != 0 || (m && m->refresh_rate != 0xffffffffffffffffull)) {
         if (!g_mock_chg3_calls++) g_mock_edid_at_chg3 = g_mock_edid_calls;
@@ -243,6 +246,11 @@ static int32_t mock_cfg_mode(int32_t h, uint32_t o, const VoModeHfr *m, const vo
 static void sceKernelUsleep(unsigned us) { (void)us; }
 static uint64_t g_mock_now = 1000000ull;
 static uint64_t sceKernelGetProcessTime(void) { return g_mock_now; }
+/* the console's clocks: what time it is, and since when it runs (hz_boot) */
+typedef struct { long tv_sec, tv_usec; } OrbisKernelTimeval;
+static long long g_mock_booted = 1000;
+static int32_t sceKernelClockGettime(int32_t id, struct timespec *t) { t->tv_sec = id == 4 ? (time_t)(g_mock_now / 1000000ull) : 0; t->tv_nsec = 0; return 0; }
+static int32_t sceKernelGettimeofday(OrbisKernelTimeval *tv) { tv->tv_sec = (long)(g_mock_booted + (long long)(g_mock_now / 1000000ull)); return 0; }
 static int sceKernelMkdir(const char *p, int m) { (void)p; (void)m; return 0; }
 static int win_rename(const char *src, const char *dst) {
     remove(dst);
@@ -255,6 +263,8 @@ static int sceKernelOpen(const char *p, int flags, int mode) {
 }
 static long sceKernelRead(int fd, void *b, size_t n) { return (long)_read(fd, b, (unsigned)n); }
 static long sceKernelWrite(int fd, const void *b, size_t n) { return (long)_write(fd, b, (unsigned)n); }
+static int g_mock_synced = 0, g_mock_chg3_synced = -1;
+static int sceKernelFsync(int fd) { (void)fd; g_mock_synced++; return 0; }
 static int sceKernelClose(int fd) { return _close(fd); }
 static int sceKernelUnlink(const char *p) { return remove(p); }
 static int sceKernelLoadStartModule(const char *p, size_t a, const void *b, uint32_t f, void *o, int *r) {
@@ -524,8 +534,19 @@ static int case_core(void) {
         ibuf[got] = 0;
         ASSERT(strstr(ibuf, "target_hz = 120") != NULL && !hz_is_confirmed(0u, 120));
     }
-    g_out_hz = 60;
+    /* refused there. With nothing refused the start still waits for the display's name (round 2), and until then the file keeps the rate:
+       a start asks no display it does not know, so the 120 in the file cannot take the picture away */
+    g_out_hz = 60; g_hz_last_err = 0;
     cfg_save_game_ini();
+    {
+        char ibuf[2048] = { 0 };
+        FILE *cf = fopen(LOG_DIR "/config-CUSA00001.ini", "rb");
+        ASSERT(cf != NULL); (void)fread(ibuf, 1, sizeof(ibuf) - 1, cf); fclose(cf);
+        ASSERT(strstr(ibuf, "target_hz = 120") != NULL);
+    }
+    g_hz_last_err = 1;
+    cfg_save_game_ini();
+    g_hz_last_err = 0;
     {
         FILE *cf = fopen(LOG_DIR "/config-CUSA00001.ini", "rb");
         ASSERT(cf != NULL);
@@ -991,12 +1012,27 @@ static int case_a_start_asks_only_what_it_knows(void) {
     g_mock_now += 200000ull; TICK(); ASSERT(!file_exists(LOG_DIR "/hz_try") && !g_hz_try_t);   /* outlived */
     fresh(); TICK(); ASSERT(!strcmp(g_mock_chg3_flags, "0") && g_out_hz == 120 && !g_hz_confirm_until);       /* known: at once, no question */
     g_mock_now += 60000000ull; TICK(); ASSERT(file_exists(LOG_DIR "/hz_try"));            /* a minute, but no frames */
-    /* that was the end of the game: the next start stays at 60 and says so, for this display */
-    fresh(); TICK(); ASSERT(!g_mock_chg3_flags[0] && g_hz_last_err == HZ_NOT_HERE && !strcmp(g_osd_toast, "120 HZ FAILED BEFORE: SEE MENU") && strlen(g_osd_toast) < 32);
-    fresh(); TICK(); ASSERT(!g_mock_chg3_flags[0] && file_exists(LOG_DIR "/hz_try"));     /* and the one after it */
-    fresh(); g_mock_edid_serial = 7; hz_init_edid(); hz_confirm_save(g_edid_crc, 120); TICK(); ASSERT(!strcmp(g_mock_chg3_flags, "0") && g_out_hz == 120);   /* not for another one */
-    hz_try_over(0, 1); ASSERT(!file_exists(LOG_DIR "/hz_try"));                           /* a restart from the menu */
-    hz_try_mark(crc, 120); fresh(); g_hz_apply_req = HZ_ASKED; TICK(); ASSERT(!strcmp(g_mock_chg3_flags, "0") && g_out_hz == 120);   /* the player may try */
+    ASSERT(g_mock_synced && g_mock_chg3_synced == g_mock_synced);                         /* the mark was on the disk before the display was asked */
+    /* the game was closed then, or ended by itself: the console went on, so the rate is asked for again at every start */
+    for (int i = 0; i < 5; i++) { fresh(); g_mock_now += 3000000ull; TICK(); ASSERT(!strcmp(g_mock_chg3_flags, "0") && g_out_hz == 120 && !g_hz_last_err && file_exists(LOG_DIR "/hz_try")); }
+    /* the console stood still and was started again: one start at 60 Hz, said; the one after it asks */
+#define REBOOT() (g_mock_booted += 900)
+    REBOOT(); fresh(); TICK(); ASSERT(!g_mock_chg3_flags[0] && g_hz_last_err == HZ_NOT_HERE && !strcmp(g_osd_toast, "120 HZ FAILED: 60 HZ THIS TIME"));
+    g_hz_apply_req = 1; TICK(); ASSERT(!g_mock_chg3_flags[0]);                            /* not in the same start */
+    fresh(); TICK(); ASSERT(!strcmp(g_mock_chg3_flags, "0") && g_out_hz == 120);
+    for (int i = 0; i < 3; i++) { fresh(); TICK(); ASSERT(g_out_hz == 120); }             /* closed early once more: still no second time */
+    g_mock_now += 11000000ull; g_flips += 60; TICK(); ASSERT(!file_exists(LOG_DIR "/hz_try"));   /* outlived: the account is clear */
+    fresh(); TICK(); REBOOT(); fresh(); TICK(); ASSERT(!g_mock_chg3_flags[0] && !strcmp(g_osd_toast, "120 HZ FAILED: 60 HZ THIS TIME"));
+    fresh(); g_mock_edid_serial = 7; hz_init_edid(); hz_confirm_save(g_edid_crc, 120); g_hz_apply_req = 0;   /* (known below) */
+    fresh(); TICK(); ASSERT(g_out_hz == 120); REBOOT();                                   /* and it stood still again: twice in a row */
+    for (int i = 0; i < 4; i++) { fresh(); TICK(); ASSERT(!g_mock_chg3_flags[0] && !strcmp(g_osd_toast, "120 HZ FAILED TWICE: SEE MENU") && strlen(g_osd_toast) < 32); if (i & 1) REBOOT(); }
+    fresh(); g_hz_apply_req = HZ_ASKED; TICK(); ASSERT(!strcmp(g_mock_chg3_flags, "0") && g_out_hz == 120);   /* the player may try */
+    fresh(); TICK(); ASSERT(!g_mock_chg3_flags[0]);                                       /* closed too early to tell: it stays at that */
+    fresh(); g_hz_apply_req = HZ_ASKED; TICK(); g_mock_now += 11000000ull; g_flips += 60; TICK(); ASSERT(!file_exists(LOG_DIR "/hz_try"));
+    fresh(); TICK(); ASSERT(g_out_hz == 120);                                             /* outlived: as before */
+    g_mock_booted += 20; fresh(); TICK(); ASSERT(g_out_hz == 120); g_mock_booted -= 45; fresh(); TICK(); ASSERT(g_out_hz == 120);   /* the clock was set right a little */
+    REBOOT(); fresh(); g_mock_edid_serial = 7; TICK(); ASSERT(!strcmp(g_mock_chg3_flags, "0") && g_out_hz == 120);   /* another display has nothing to do with it */
+    { FILE *f = fopen(LOG_DIR "/hz_try", "wb"); fprintf(f, "%08x:120\n", (unsigned)crc); fclose(f); } fresh(); TICK(); ASSERT(g_out_hz == 120);   /* the mark of the build before */
     g_mock_now += 11000000ull; g_flips += 60; TICK(); ASSERT(!file_exists(LOG_DIR "/hz_try"));
     /* the display was changed while the game ran: it is the one of now that counts */
     fresh(); TICK(); ASSERT(g_out_hz == 120); g_cfg.target_hz = 60; g_hz_apply_req = 1; TICK(); ASSERT(g_out_hz == 60);
@@ -1006,8 +1042,28 @@ static int case_a_start_asks_only_what_it_knows(void) {
     for (int i = 0; i < 40; i++) { TICK(); g_mock_now += 100000ull; } ASSERT(!g_mock_chg3_flags[0] && g_hz_apply_req && !g_hz_last_err && g_mock_edid_calls <= 10);   /* 4 s, two reads each */
     g_mock_edid_rc = 0; g_mock_now += 1000000ull; TICK(); ASSERT(g_out_hz == 120 && !g_hz_confirm_until && !g_hz_apply_req);
     sceKernelUnlink(LOG_DIR "/hz_try"); fresh(); g_mock_edid_rc = -1;
-    for (int i = 0; i < 200; i++) { TICK(); g_mock_now += 100000ull; } ASSERT(!g_mock_chg3_flags[0] && !g_hz_apply_req && g_hz_last_err == HZ_NOT_HERE && !strcmp(g_osd_toast, "UNKNOWN DISPLAY: NOT 120 HZ") && strlen(g_osd_toast) < 32);
+    for (int i = 0; i < 200; i++) { TICK(); g_mock_now += 100000ull; } ASSERT(!g_mock_chg3_flags[0] && g_hz_last_err == HZ_NOT_HERE && !strcmp(g_osd_toast, "UNKNOWN DISPLAY: NOT 120 HZ") && strlen(g_osd_toast) < 32);
+    /* the cable is put in, or the television switched on, minutes later: it is still looked for, seldom, and not for ever */
+    g_osd_toast[0] = 0; g_mock_edid_calls = 0;
+    for (int i = 0; i < 180; i++) { TICK(); g_mock_now += 1000000ull; } ASSERT(!g_mock_chg3_flags[0] && !g_osd_toast[0] && g_mock_edid_calls >= 10 && g_mock_edid_calls <= 14);
+    g_mock_edid_rc = 0; for (int i = 0; i < 31; i++) { TICK(); g_mock_now += 1000000ull; } ASSERT(g_out_hz == 120 && !g_hz_confirm_until && !g_hz_last_err && !g_hz_apply_req);
+    sceKernelUnlink(LOG_DIR "/hz_try"); fresh(); g_mock_edid_rc = -1;
+    for (int i = 0; i < 900; i++) { TICK(); g_mock_now += 1000000ull; } ASSERT(!g_hz_apply_req && g_hz_last_err == HZ_NOT_HERE && !g_mock_chg3_flags[0]); g_mock_edid_calls = 0;
+    g_hz_apply_req = 1; TICK(); ASSERT(!g_mock_edid_calls);
     g_mock_edid_rc = 0; g_hz_has_saved = 0;
+    /* the player does not wait for the next look, and what he then says counts at once */
+    sceKernelUnlink(LOG_DIR "/hz_try"); fresh(); g_mock_edid_rc = -1; for (int i = 0; i < 13; i++) { TICK(); g_mock_now += 1000000ull; } ASSERT(g_hz_last_err == HZ_NOT_HERE && g_hz_apply_req);
+    g_hz_apply_req |= HZ_ASKED; TICK(); ASSERT(g_out_hz == 120 && g_hz_confirm_until); g_cfg.target_hz = 60; g_hz_apply_req = 1; TICK(); ASSERT(g_out_hz == 60);
+    g_mock_edid_rc = 0; g_hz_has_saved = 0; g_hz_confirm_until = 0;
+    /* kept by hand while the display had no name yet (seen on a console: confirm=1 edid=00000000): noted when it has one, so the next start knows it */
+    sceKernelUnlink(LOG_DIR "/hz_try"); sceKernelUnlink(LOG_DIR "/hz_confirmed.ini"); fresh(); g_mock_edid_rc = -1; g_hz_apply_req = HZ_ASKED; TICK();
+    ASSERT(g_out_hz == 120 && g_hz_confirm_until && !g_edid_crc); hz_confirm_accept(g_mock_now); TICK(); ASSERT(!hz_is_confirmed(crc, 120));
+    for (int i = 0; i < 5; i++) { g_mock_now += 1000000ull; TICK(); } g_mock_edid_calls = 0; TICK(); ASSERT(!g_mock_edid_calls && g_hz_confirm_save_req == 120);   /* once a second */
+    g_mock_edid_rc = 0; g_mock_now += 1000000ull; TICK(); ASSERT(hz_is_confirmed(crc, 120) && !g_hz_confirm_save_req && g_out_hz == 120);
+    fresh(); TICK(); ASSERT(g_out_hz == 120 && !g_hz_confirm_until);
+    sceKernelUnlink(LOG_DIR "/hz_confirmed.ini"); fresh(); g_mock_edid_rc = -1; g_hz_apply_req = HZ_ASKED; TICK(); hz_confirm_accept(g_mock_now);
+    for (int i = 0; i < 100; i++) { g_mock_now += 1000000ull; TICK(); } ASSERT(!g_hz_confirm_save_req);                  /* it never says: not for ever */
+    g_mock_edid_rc = 0; hz_confirm_save(crc, 120); g_hz_has_saved = 0;
     /* nothing can be read from the output: nothing is asked, not even the EDID, until it can */
     sceKernelUnlink(LOG_DIR "/hz_try"); fresh(); g_mock_query_hz = -1; g_mock_getcur_calls = 0;
     for (int i = 0; i < 100; i++) { g_mock_now += 100000ull; TICK(); }
@@ -1016,7 +1072,7 @@ static int case_a_start_asks_only_what_it_knows(void) {
     /* back to 60 is always asked for */
     g_cfg.target_hz = 60; g_mock_query_hz = -1; g_hz_apply_req = 1; g_mock_chg3_flags[0] = 0; TICK(); ASSERT(g_mock_chg3_flags[0] == '8');
     /* refused: other rows and hot reloads leave the display alone, the player may ask again */
-    hz_try_over(0, 1); fresh(); g_mock_follow = 0; g_mock_chg3_rc = (int32_t)0x809a000b; TICK(); ASSERT(!strcmp(g_mock_chg3_flags, "0") && g_hz_last_err == 1);
+    sceKernelUnlink(LOG_DIR "/hz_try"); fresh(); g_mock_follow = 0; g_mock_chg3_rc = (int32_t)0x809a000b; TICK(); ASSERT(!strcmp(g_mock_chg3_flags, "0") && g_hz_last_err == 1);
     for (int i = 0; i < 5; i++) { g_hz_apply_req = 1; TICK(); } ASSERT(!strcmp(g_mock_chg3_flags, "0"));
     g_hz_apply_req = HZ_ASKED; TICK(); ASSERT(!strcmp(g_mock_chg3_flags, "00"));
     sceKernelUnlink(LOG_DIR "/hz_try"); g_hz_try_t = 0; g_mock_chg3_rc = 0; g_mock_query_hz = 60; g_out_hz = 60; g_cfg.target_hz = 60;

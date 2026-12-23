@@ -11,6 +11,8 @@ open. A refusal is said and the game goes on. Broken copies fail.
 Before the call everything is at rest (mr_rest): the message has been on three frames, nothing is generated, the display has read 60 Hz for
 two seconds without a break, the game's thread stands behind its last flip and the flips are through. A display that does not come back: no
 call, the game goes on. No step waits for ever, whatever does not answer.
+Until the program ends no button works the menu or reaches the game (the real pad_keep.h), and what is said when it does not end is still
+there when the picture is back.
 """
 import pathlib
 import re
@@ -22,6 +24,9 @@ exec(compile(CS[:CS.index("\nM = [")].replace("__file__", repr(str(HERE / "test_
 SRC = ROOT / "classic" / "source"
 RESTART = (SRC / "menu_restart.h").read_text(encoding="utf-8")
 OPT = (SRC / "opt_status.h").read_text(encoding="utf-8")
+KEEP = (SRC / "pad_keep.h").read_text(encoding="utf-8")
+CORE = KEEP[KEEP.index("#define PAD_ALIVE_US"):KEEP.index("/* end pad keep core */")]
+POLL = re.search(r"^ *(if \(.*\) )?pad_menu_real\(&st\);", MAIN, re.M)[0].strip()   # what the menu's thread does with a read
 
 a = STUBS.index("static void opt_state_now(")
 STUBS = STUBS[:a] + r"""
@@ -69,15 +74,31 @@ static volatile uint64_t g_mr_hold_until;
 static int g_inject_on, g_mbuf_state, g_valve, g_gpu_busy, g_no_flips, g_stuck_flip, g_status_rc;   /* the two last: a flip that is never shown; the status cannot be read */
 static uint64_t g_flip_t, g_held_t, g_hz_ok_t, g_hz_bad_t, g_out_t, g_gpu_t; static int g_pending, g_hz_bad = -1;   /* the display reads g_hz_bad until g_hz_ok_t, and for 100 ms at g_hz_bad_t */
 static uint64_t g_seen_t, g_shown; static int g_call_pend, g_call_shown, g_call_valve; static uint64_t g_call_still, g_call_held;
+/* the player goes on pressing while the program is about to end: the menu's thread and the game both read it */
+#define PAD_L2 0x0100u
+#define PAD_R2 0x0200u
+static void pad_keep(int32_t handle, PadDataRaw *p, int n, uint64_t now);
+static void pad_menu_real(const PadDataRaw *latest);
+static uint32_t g_thumb, g_leaked, g_reads, g_worked;
+static void thumb(void)
+{
+    PadDataRaw st; memset(&st, 0, sizeof(st));
+    st.buttons = g_thumb; st.lx = st.ly = st.rx = st.ry = 0x80; st.timestamp = g_now;
+    const int was = g_menu_open;
+    g_pad_menu_t = g_now; """ + POLL + r"""
+    g_worked += g_menu_open != was;
+    pad_keep(7, &st, 1, g_now); g_reads++; g_leaked |= st.buttons;
+}
 static void sceKernelUsleep(unsigned us)
 {
+    for (unsigned left = us; g_thumb && left > 16000u; left -= 16000u) { g_now += 16000u; us -= 16000u; thumb(); }
     g_now += us;
     if (g_now < g_mr_hold_until) { if (!g_held_t) g_held_t = g_now; } else g_held_t = 0;
     while (g_now - g_flip_t >= 33000u) {
         g_flip_t += 33000u;
         if (g_flip_t + 1000000u < g_now) g_flip_t = g_now;
         if (g_pending > g_stuck_flip) g_pending--;
-        if (!g_held_t && !g_no_flips) { g_flips++; if (g_pending < 2) g_pending++; if (!strcmp(g_osd_toast, "RESTARTING THE GAME") && !g_menu_open) g_shown++; }
+        if (!g_held_t && !g_no_flips) { g_flips++; if (g_pending < 2) g_pending++; if (!strcmp(g_osd_toast, "RESTARTING THE GAME") && g_menu_open != 1 && g_now < g_osd_toast_until) g_shown++; }
     }
 }
 static int read_flip_status(int h, VoFlipStatus *fs) { (void)h; if (g_status_rc) return g_status_rc; fs->flipPendingNum = g_pending; fs->gcQueueNum = g_pending ? 1 : 0; return 0; }
@@ -106,6 +127,10 @@ static int hz_query_active(int v)
 }
 static void hz_revert(void) { sceKernelUsleep(2500000); g_out_hz = 60; g_reverts++; g_out_t = g_now; g_mounts |= g_mount_late; }
 """
+a = "    g_out_hz = code == 13u ? 120 : code == 12u ? 100 : 60;\n"
+assert STUBS.count(a) == 1 and PROGRAM.count("pad_menu_real(&p);") == 1
+STUBS = STUBS.replace(a, a + '    snprintf(g_osd_toast, sizeof(g_osd_toast), "HDMI OUTPUT: %d HZ", g_out_hz);\n')
+PROGRAM = PROGRAM.replace("pad_menu_real(&p);", POLL.replace("&st", "&p"))
 PROGRAM = PROGRAM[:PROGRAM.index("static int part_a(void)")].replace("        menu_save_io(g_now);\n", "        menu_save_io(g_now);\n        menu_restart_io(g_now);\n") + r"""
 static void hold(uint32_t b, int ms) { for (; ms > 0; ms -= 20) { pad(b); io(20); } }
 static void begin(void)
@@ -137,7 +162,7 @@ int main(void)
     waiting(); CHECK(ASK == 1 && !g_saves && !g_cfg.render_mode);                         /* picked, nothing else */
     press(PAD_CROSS); CHECK(ASK == 2 && !g_calls && g_menu_open && g_cfg.render_mode == 1);
     io(7000); CHECK(ASK == 2 && !g_calls && g_menu_open);
-    press(PAD_CROSS); CHECK(g_wanted_at && g_wanted && g_calls == 1 && g_saved_at == 11 && g_hz_at == 60 && !g_menu_open && !strcmp(g_osd_toast, "RESTARTING THE GAME") && g_osd_toast_until > g_now);
+    press(PAD_CROSS); CHECK(g_wanted_at && g_wanted && g_calls == 1 && g_saved_at == 11 && g_hz_at == 60 && g_menu_open == 2 && !strcmp(g_osd_toast, "RESTARTING THE GAME") && g_osd_toast_until > g_now);   /* 2: the message, no menu */
     twice(); io(20000); CHECK(g_calls == 1 && !g_menu_open);
 
     g_part = "3 taken back";
@@ -254,6 +279,23 @@ int main(void)
     waiting(); g_answer = -1; twice(); CHECK(g_calls == 1 && !g_mr_hold_until); { uint32_t f = g_flips; sceKernelUsleep(200000); CHECK(g_flips > f); }
     waiting(); g_mount_at_rest = 1; twice(); CHECK(!g_calls && !g_mr_hold_until && !strcmp(g_osd_toast, "SAVING, WAIT")); g_mount_at_rest = 0;
 
+    g_part = "9d until the program ends";
+    static const uint32_t thumbs[] = { PAD_CROSS, PAD_CIRCLE, PAD_OPTIONS, PAD_L3 | PAD_R3, PAD_UP };
+    for (int i = 0; i < 5; i++) {
+        AT120(); press(PAD_CROSS); io(300); g_thumb = thumbs[i]; g_leaked = g_reads = g_worked = 0; press(PAD_CROSS);
+        CHECK(g_calls == 1 && g_menu_open == 2 && g_reads > 200 && !g_leaked && !g_worked && !strcmp(g_osd_toast, "RESTARTING THE GAME") && g_osd_toast_until > g_now);   /* 4 s and more */
+        for (int k = 0; k < 1030; k++) { io(10); thumb(); if (g_menu_open == 2) CHECK(!g_leaked); }
+        CHECK(g_menu_open == (i == 3)); g_menu_open = 0; g_thumb = 0; thumb(); thumb(); g_thumb = PAD_SQUARE; g_leaked = 0; thumb(); CHECK(g_leaked == PAD_SQUARE); g_thumb = 0;   /* the system never ended it: the game has its pad again, and the two sticks open the menu */
+    }
+    AT120(); g_answer = -1; g_thumb = PAD_CROSS; g_leaked = 0; twice(); CHECK(g_calls == 1 && !g_menu_open && g_out_hz == 120 && !strncmp(g_osd_toast, "RESTART REFUSED", 15) && !g_leaked); g_thumb = 0;   /* the picture is back, and the reason is on it */
+    AT120(); g_mount_late = 1u; twice(); CHECK(!g_calls && !g_menu_open && g_out_hz == 120 && !strcmp(g_osd_toast, "SAVING, WAIT") && g_osd_toast_until > g_now + 4000000ull); io(3000); CHECK(!strcmp(g_osd_toast, "SAVING, WAIT"));
+    put_file("hz_confirmed.ini", 0); g_no_edid = 1; g_answer = 0; waiting(); go(OPT_ROW_HZ); press(PAD_LEFT); press(PAD_CROSS); press(PAD_CROSS); go(OPT_ROW_RENDER); CHECK(g_out_hz == 120 && !g_hz_confirm_until);
+    g_answer = -1; press(PAD_CROSS); io(300); pad(PAD_CROSS); io(60); pad(0); CHECK(g_calls == 1 && !g_menu_open && g_out_hz == 120 && g_hz_confirm_until && strncmp(g_osd_toast, "RESTART", 7)); io(100); press(PAD_CROSS); CHECK(!g_hz_confirm_until); g_no_edid = 0;   /* a rate that is asked about again: that question stands */
+
+    g_part = "9e a size that is only picked goes with a restart from another row";
+    begin(); g_live = 1; go(OPT_ROW_RENDER); press(PAD_RIGHT); CHECK(rm_waits(g_menu_edit.render_mode) && !g_cfg.render_mode); go(OPT_ROW_UNCAP); press(PAD_RIGHT); io(5000); CHECK(!g_cfg.render_mode && key("render_mode") < 1);
+    twice(); CHECK(g_calls == 1 && key("render_mode") == 1 && key("uncap_auto") == 1); g_live = 0;
+
     g_part = "10 the texts";
     const char *h[] = { opt_hints(0, opt_stat(OPT_READY, "please restart it")), opt_hints(1, opt_stat(OPT_READY, "")), opt_hints(1, opt_stat(OPT_READY, "please restart")), opt_hints(2, opt_stat(OPT_READY, "restart")), opt_hints(2, opt_stat(OPT_READY, 0)) };
     for (int i = 0; i < 5; i++) {
@@ -288,9 +330,9 @@ int main(void)
     return 0;
 }
 """
-FNS = FNS + ("@RESTART@",)
+FNS = FNS + ("@RESTART@", "@KEEP@")
 _fn = extract_function
-WHOLE = {"@RESTART@": RESTART.replace("#pragma once\n", "")}
+WHOLE = {"@RESTART@": RESTART.replace("#pragma once\n", ""), "@KEEP@": CORE}
 extract_function = lambda src, sig: WHOLE[sig] if sig in WHOLE else _fn(src, sig)   # noqa: E731
 
 M = [
@@ -330,10 +372,15 @@ M = [
     ("no root, no save", "(known && st.st_dev == root.st_dev)", "(!known || st.st_dev == root.st_dev)"),
     ("taken for a death", "    ua_restarts();\n", ""),
     ("nothing is said, the menu stays", '    mr_say("RESTARTING THE GAME");\n', ""),
-    ("a refusal is not said", '    mr_say(saving ? "SAVING, WAIT" : "RESTART REFUSED: CLOSE + START GAME");\n', ""),
+    ("a refusal is not said", '    else mr_say(saving ? "SAVING, WAIT" : "RESTART REFUSED: CLOSE + START GAME");\n', "    else g_menu_open = 0;\n"),
     ("120 Hz in the game that ends", "r < 0 && hz > 60 ? HZ_ASKED : 0", "hz > 60 ? HZ_ASKED : 0"),
     ("a start that died", "    rm_wanted(1);", "    ;"),
     ("a refusal", "    rm_wanted(0);\n", ""),
+    ("the menu can be opened meanwhile", "    __atomic_store_n(&g_menu_open, 2, __ATOMIC_RELEASE);\n", ""),
+    ("the pad is gone for good", "if (now >= __atomic_load_n(&g_mr_hold_until, __ATOMIC_ACQUIRE)) g_menu_open = 0;", ";"),
+    ("the pad is back before the end", "if (now >= __atomic_load_n(&g_mr_hold_until, __ATOMIC_ACQUIRE)) g_menu_open = 0;", "g_menu_open = 0;"),
+    ("the reason under the change of the rate", "    if (hz > 60) hz_io_tick(sceKernelGetProcessTime());", "    ;"),
+    ("the reason over the question", "if (__atomic_load_n(&g_hz_confirm_until, __ATOMIC_ACQUIRE)) g_menu_open = 0;", "if (0) ;"),
     ("60 Hz after a refusal", "r < 0 && hz > 60 ? HZ_ASKED : 0", "0"),
 ]
 P = [   # main.c pad_menu_real, menu_save_io, cfg_apply_live
@@ -342,6 +389,7 @@ P = [   # main.c pad_menu_real, menu_save_io, cfg_apply_live
     ("two buttons are an answer", "} else if (asked && !other) {", "} else if (asked) {"),
     ("a press on the way to another row", "    if (other) {\n        g_mr_press = 0;\n", "    if (other) {\n"),
     ("a bounce is an answer", "if (ask - now <= MR_ASK_US - MR_READ_US) __atomic", "__atomic"),
+    ("the buttons work while the program ends", "if (g_menu_open != 2) pad_menu_real(&st);", "pad_menu_real(&st);"),
     ("Left / Right give the size to the game", " slim.render_mode = g_cfg.render_mode; }", " }"),
 ]
 fail = False
@@ -361,7 +409,11 @@ elif len(sys.argv) == 1:
     WHOLE["@RESTART@"] = keep
     for name, a, b in P:
         assert MAIN.count(a) == 1, (name, MAIN.count(a))
+        whole = STUBS, PROGRAM
+        if POLL in a:
+            STUBS, PROGRAM = STUBS.replace(POLL, b), PROGRAM.replace(POLL.replace("&st", "&p"), b.replace("&st", "&p"))
         rc, out = run("p_" + re.sub(r"\W", "_", name), MAIN.replace(a, b))
+        STUBS, PROGRAM = whole
         if rc != 1:
             print(f"FAIL: the broken copy \"{name}\" gives {rc}\n{out[-600:]}")
             fail = True
@@ -381,6 +433,7 @@ for ok, what in (
     ("s->ask = !g_mr_can ? 0 : __atomic_load_n(&g_mr_until, __ATOMIC_ACQUIRE) > sceKernelGetProcessTime() ? 2 : 1;" in MAIN, "the menu's state"),
     (not re.search(r"CUSA\d", RESTART), "no title in the code"),
     (re.match(r"static void lock_hold\([^)]*\)\s*\{\s*mr_flip_wait\(\);", _fn(MAIN, "static void lock_hold(")) is not None, "the game's thread waits at the end of every flip hook, before the lock"),
+    ("toast = g_menu_open != 1 && told;" in osd, "the message in place of the menu"),
     ("sceKernelGetProcessTime() < until" in _fn(MAIN, "static void mr_flip_wait(void)"), "and not for ever"),
 ):
     if not ok:

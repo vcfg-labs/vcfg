@@ -855,7 +855,7 @@ static int rm_row(int want, int *boot)
     *boot = want || g_rm.k >= 0 ? g_rm.want : 0;   // off, and nothing was changed: no new start needed
     if (g_rs_file) return OPT_RM_FILE;
     if (g_is_neo > 0 && !g_rm_sized && want) { *boot = want; return OPT_RM_TRY; }   // the size is being noted
-    if (want && (!g_rs_ue_done || g_rm_busy) && g_menu_open) return OPT_RM_LOOK;   // rm_live, within a second
+    if (want && rm_ready() && (!g_rs_ue_done || g_rm_busy) && g_menu_open) return OPT_RM_LOOK;   // rm_live, within a second; a Pro start that has just noted the size does not look
     if (want != g_cfg.render_mode && (rm_can(want) || (g_rs_ue.n && !g_rs_ue_read))) return OPT_RM_PICK;
     if (rm_can(want)) return OPT_RM_SOON;
     if (g_us_by == 3 && want && g_rm.k >= 0 && g_rr.over > 2u) return OPT_RM_BACK;

@@ -161,6 +161,7 @@ static int part_hand(void)
     S.ask = 2; draw(); CK(has("RESTART NOW? UNSAVED PROGRESS IS LOST")); S.ask = 1; g_osd_toast_until = 1000; draw(); CK(has("RESTART THE GAME TO USE IT"));
     g_menu_open = 0; message("120HZ: [X] KEEP / [O] 60HZ (15S)", 1001); g_hz_confirm_until = 5000; g_out_hz = 120; draw(); CK(has("120HZ: [X] KEEP / [O] 60HZ (15S)") && has("\xc3\x97 KEEP 120 HZ   \xe2\x97\x8b BACK TO 60 HZ") && row_y("Opacity") < 0);
     g_hz_confirm_until = 0; message("RESTART REFUSED: CLOSE + START GAME", 1001); draw(); CK(has("RESTART REFUSED: CLOSE + START GAME") && !has(OPT_HINTS)); g_osd_toast_until = 1000; draw(); CK(!nR);
+    g_menu_open = 2; message("RESTARTING THE GAME", 1001); draw(); CK(has("RESTARTING THE GAME") && !has(OPT_HINTS) && row_y("Opacity") < 0); g_menu_open = 0;   /* the program is about to end: the message in place of the menu */
     g_part = "2 one number"; base(); rows(OPT_ROW_LOCK); draw(); CK(has("120") && has("FROM 40")); g_osd_out_fps_x10 = g_osd_real_fps_x10 = 299; draw(); CK(has("30") && !has("FROM 30"));
     g_part = "2 the name";
     static const char *const nm[][2] = { { "Example Game", "EXAMPLE GAME" }, { "The Longest Road: Part Two - Complete Edition", "THE LONGEST ROAD: PART TWO" }, { "A Name With Just About Thirty Ch", "A NAME WITH JUST ABOUT THIRTY" }, { "Incomprehensibilitiesincomprehensibilities", "INCOMPREHENSIBILITIESINCOMPREH" } };
@@ -214,6 +215,7 @@ M = [   # (name, file, old, new)
     ("messages of 31 characters", "m", "static char g_osd_toast[40]", "static char g_osd_toast[32]"),
     ("the place instead of the row", "m", "        m.sel = opt_menu_index_of(vis, nvis, g_menu_row);", "        m.sel = g_menu_sel;"),
     ("cross and circle say something else", "m", "os.hz_confirm_s > 0 ? opt_hints_hz(os.target_hz, os.out_hz) : opt_hints(os.ask, cur)", "opt_hints(os.ask, cur)"),
+    ("the menu stays while the program ends", "m", "toast = g_menu_open != 1 && told;", "toast = !g_menu_open && told;"),
     ("no message in the menu", "m", "        if (told) vov_cpy(m.status, g_osd_toast, sizeof(m.status));\n", ""),
     ("the question behind a message", "m", "        if (os.ask == 2 && opt_wants_restart(cur)) vov_cpy(m.status, OPT_ASK, sizeof(m.status));\n", ""),
     ("no answers under the message", "m", "g_hz_confirm_until, __ATOMIC_ACQUIRE) > now) vov_cpy(m.hints,", "g_hz_confirm_until, __ATOMIC_ACQUIRE) > now + 9999999u) vov_cpy(m.hints,"),
@@ -243,7 +245,7 @@ if __name__ == "__main__":
                 print(f"FAIL: the broken copy \"{name}\" gives {rc}\n{out[-600:]}")
                 fail = True
         print(f"{len(M)} broken copies")
-    said = re.findall(r'snprintf\(g_osd_toast, sizeof\(g_osd_toast\), (?:[^";]*\? )?"((?:[^"\\]|\\.)*)"', MAIN) + re.findall(r'mr_say\((.*)\);', (SRC / "menu_restart.h").read_text(encoding="utf-8"))
+    said = re.findall(r'snprintf\(g_osd_toast, sizeof\(g_osd_toast\), ([^;]*)\);', MAIN) + re.findall(r'mr_say\((.*)\);', (SRC / "menu_restart.h").read_text(encoding="utf-8"))
     if len(said) < 12:
         print("FAIL: the messages are not found", said)
         fail = True
