@@ -1348,7 +1348,10 @@ int app_input(App *a, uint32_t b)
             if (!g->dev.manual_mode) return ACT_RESET_DEV;
         }
         else if (a->tab == TAB_DEFAULTS && a->row == 10) a->dark_theme = !a->dark_theme;
-        else if (!(a->row == 0 && a->tab == TAB_GAMES && fg_locked(a->games[a->sel].testing))) change(s, a->row, dir);
+        else if (!(a->row == 0 && a->tab == TAB_GAMES && fg_locked(a->games[a->sel].testing))) {
+            change(s, a->row, dir);
+            if (a->row == 0 && a->tab == TAB_GAMES) a->games[a->sel].menu_off = 0;   // the player's own word here
+        }
         a->dirty = 1;
     }
     if (a->tab == TAB_GAMES && (b & PAD_TRIANGLE)) {

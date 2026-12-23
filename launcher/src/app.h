@@ -83,6 +83,7 @@ typedef struct {
     const uint8_t *icon; int iw, ih;           // RGBA8, may be 0
     Settings s;
     DevCfg dev;
+    int menu_off;                              // FG is off because the game's own menu says so: the plugin stays mapped for that menu
 } Game;
 
 // The engine a game runs with: when manual_mode is 0, AUTO = the table entry.

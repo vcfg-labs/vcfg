@@ -144,6 +144,7 @@ class Game(ctypes.Structure):
         ("ih", ctypes.c_int),
         ("s", Settings),
         ("dev", DevCfg),
+        ("menu_off", ctypes.c_int),
     ]
 
 

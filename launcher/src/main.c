@@ -167,7 +167,11 @@ static int hz_sanitize(int h) { return (h == 100 || h == 120) ? h : 60; }
 static int mult_sanitize(int m) { return (m >= 3 && m <= MULT_AUTO) ? m : 2; }
 static int fg_ver_sanitize(int v) { return (v == 1 || v == 2) ? v : 0; }
 static int ov_only(const App *a, const Game *g) { return a->overlay_only && g && !g->testing && !g->s.fg && g->s.overlay > 0; }
-static int hz_only(const Game *g) { return g && !g->testing && !testing_blocks(g->testing) && !g->s.fg && hz_sanitize(g->s.target_hz) > 60; }
+// The same without the counter: the output rate, or FG switched off in the game's own menu (config-<TITLE>.ini as the plugin saves it,
+// MENU_SAVED, or menu_off=1 once the app has rewritten it). Without the plugin that menu would be gone, and with it the way back.
+// Switched off here, in the app, the game is taken out of plugins.ini as ever.
+#define MENU_SAVED "(saved from L3+R3 menu)"
+static int hz_only(const Game *g) { return g && !g->testing && !testing_blocks(g->testing) && !g->s.fg && (hz_sanitize(g->s.target_hz) > 60 || g->menu_off); }
 static const char *ov_prx(const Game *g) { return prx_of(game_engine(g) == ENGINE_NEW ? ENGINE_CLASSIC : game_engine(g)); }
 
 static FILE *g_log;
@@ -1500,7 +1504,7 @@ static void load_settings(App *a)
     }
     free(bf);
     for (int i = 0; i < a->ngames; i++) {
-        Game *g = &a->games[i]; g->s = a->defaults; if (testing_blocks(g->testing)) g->s.fg = 0; if (!g->s.fg) g->s.target_hz = 60;
+        Game *g = &a->games[i]; g->menu_off = 0; g->s = a->defaults; if (testing_blocks(g->testing)) g->s.fg = 0; if (!g->s.fg) g->s.target_hz = 60;
         memset(&g->dev, 0, sizeof(g->dev));
         if (g->eng_sel != SEL_AUTO || g->buf_sel != BUF_AUTO) g->dev.manual_mode = 1;
         int shave2_failed = 0;
@@ -1538,6 +1542,7 @@ static void load_settings(App *a)
                 g->s = (Settings){ ini_int(s, "framegen", a->defaults.fg), ini_int(s, "preset", 0), ini_int(s, "sharpness", 40), ini_int(s, "enhance", 1), ini_int(s, "overlay", 0),
                                    ini_int(s, "below30", 0) != 0, ini_int(s, "shallow_queue", 0) != 0,
                                    fg_ver_sanitize(ini_int(s, "fg_ver", a->defaults.fg_ver)), hz_sanitize(ini_int(s, "target_hz", a->defaults.target_hz)), mult_sanitize(ini_int(s, "fg_mult", a->defaults.fg_mult)) };   // absent = plugin default
+                g->menu_off = !ini_int(s, "framegen", 1) && (strstr(s, MENU_SAVED) || ini_int(s, "menu_off", 0));
                 int mm = ini_int(s, "manual_mode", 0);
                 int pm = ini_int(s, "post_mid", 0);
                 if (pm == 3) g->dev.post_mid = 3;
@@ -1666,6 +1671,7 @@ static void save_settings(App *a)
             keep_osd_keys_append(buf, sizeof(buf), (const char *)cb);
             free(cb);
             if (ov_only(a, g)) { size_t bl = strlen(buf); snprintf(buf + bl, sizeof(buf) - bl, "overlay_only=1\n"); }
+            if (!s->fg && g->menu_off) { size_t bl = strlen(buf); snprintf(buf + bl, sizeof(buf) - bl, "menu_off=1\n"); }   // for the app's next start; the plugin does not read it
             write_all(path, buf, strlen(buf));
             snprintf(path, sizeof(path), CFGDIR "/tile_%s", g->id);
             if (ti >= 0) { char tb[16]; snprintf(tb, sizeof(tb), "%d\n", ti); write_all(path, tb, strlen(tb)); }

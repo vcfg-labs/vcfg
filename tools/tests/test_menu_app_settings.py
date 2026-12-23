@@ -182,6 +182,9 @@ int main(void) {
     printf("pipeline %d act %d\n", a->games[0].dev.manual_mode, act);
     a->tab = TAB_DEFAULTS; a->row = 10; a->dark_theme = 1; app_input(a, PAD_RIGHT);
     printf("theme %d\n", a->dark_theme);
+    a->tab = TAB_GAMES; a->detail = 1; a->row = 4; a->games[0].s.fg = 0; a->games[0].menu_off = 1;
+    app_input(a, PAD_RIGHT); printf("menu_off %d", a->games[0].menu_off);     // another row
+    a->row = 0; app_input(a, PAD_RIGHT); app_input(a, PAD_LEFT); printf(" %d fg %d\n", a->games[0].menu_off, a->games[0].s.fg);
     return 0;
 }
 """
