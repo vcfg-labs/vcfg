@@ -1,18 +1,34 @@
 // menu_restart.h - the game starts itself again from the menu (part of main.c, io thread).
 //
-// Some rows only take effect at a start of the game (opt_wants_restart: their text says so). With the flag file
-// LOG_DIR/menu_restart, looked for each time the menu opens, holding cross alone on such a row for MR_HOLD_US saves the menu
-// and asks the system to run the game's own program again. Nothing else ever does that: no timer, no other button, no row that
-// does not ask for it. Letting go in time, another button, another row or a pad nobody reads any more ends the hold.
+// Some rows only take effect at a start of the game (opt_wants_restart: their text says so). Holding cross alone on such a row
+// for MR_HOLD_US saves the menu and asks the system to run the game's own program again. Nothing else ever does that: no timer,
+// no other button, no row that does not ask for it. Letting go in time, another button, another row or a pad nobody reads any
+// more ends the hold.
 //
 // The call: sceSystemServiceLoadExec(path, argv) replaces the running program by another one of the same title, which is how
-// games of several programs change between them. A game's own program is /app0/eboot.bin, and argv may be NULL: a published
-// PS4 homebrew restarts itself with exactly this call. The new process has the title's id, so the plugin loader has to treat it
-// as a start of the game; that has to be seen on a console before the flag file goes.
+// games of several programs change between them. A game starts with /app0/eboot.bin, and argv may be NULL. Seen on a base
+// console (2026-12-23): about 40 s later the title is back, the plugin loader has treated the new process as a start of the
+// game, and what was chosen in the menu is in force.
+// A game that is in a second program of its own (another file, or an eboot.bin in a folder below /app0) does not get the
+// offer: what that program was told at its start is not known here, and neither is what the first one does without it.
 #define MR_HOLD_US 2000000ull
 #define MR_PAD_US 250000ull
 int32_t sceSystemServiceLoadExec(const char *path, char *const argv[]);
 
+static int g_mr_first = -1;       // the running program is the game's first: not asked yet, no, yes
+static int mr_first_program(void)
+{
+    if (g_mr_first >= 0) return g_mr_first;
+    OrbisKernelModuleInfo mi;
+    struct proc_info pi;
+    memset(&pi, 0, sizeof(pi));
+    if (sys_sdk_proc_info(&pi) != 0) pi.path[0] = 0;
+    pi.path[sizeof(pi.path) - 1] = 0;
+    const char *in = strstr(pi.path, "/app0/");
+    g_mr_first = rs_image(&mi) && (!in || !strcmp(in, "/app0/eboot.bin"));   // the path counts only where it is told
+    lg("MENU RESTART: %s (%s)\n", g_mr_first ? "offered" : "not offered, the game is in another program than its first", pi.path);
+    return g_mr_first;
+}
 static int mr_row_waits(void)   // the selected row wants a new start
 {
     int vis[OPT_ROW_N + 2];
@@ -46,15 +62,11 @@ static void mr_go(uint64_t now)
 // io thread, behind menu_save_io
 static void menu_restart_io(uint64_t now)
 {
-    static int open, on, armed, row;
+    static int open, armed, row;
     static uint64_t since, ts, read_at;
     if (!g_menu_open) { open = g_mr_hold = 0; return; }
-    if (!open) {
-        Ps4Stat st;
-        open = 1; armed = 0; since = 0;
-        on = ps4_stat(LOG_DIR "/menu_restart", &st) == 0;
-    }
-    if (!on) return;
+    if (!open) { open = 1; armed = 0; since = 0; }
+    if (!mr_first_program()) return;
     if (ts != g_pad_last_ts) { ts = g_pad_last_ts; read_at = now; }
     const uint32_t b = g_pad_last_raw & 0xFFFFu;
     const int asked = __atomic_load_n(&g_hz_confirm_until, __ATOMIC_ACQUIRE) != 0;   // cross answers for the new output rate

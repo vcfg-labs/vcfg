@@ -441,11 +441,11 @@ static inline int opt_wants_restart(OptStat t)
 }
 // The footer (35 characters are drawn), and the header line while the button is held.
 #define OPT_HINTS "\xe2\x86\x95 \xe2\x86\x90 \xe2\x86\x92  \xc3\x97 APPLY  \xe2\x96\xa1 RESET  \xe2\x97\x8b SAVE"   // closing saves; so does triangle
-#define OPT_HOLD_WARNING "progress since last save will be lost"
+#define OPT_HOLD_WARNING "unsaved progress will be lost"
 static inline const char *opt_hints(int hold, OptStat sel)
 {
     if (!hold || !opt_wants_restart(sel)) return OPT_HINTS;
-    return hold == 1 ? "HOLD \xc3\x97 TO RESTART: SAVE GAME FIRST" : "KEEP HOLDING \xc3\x97, OR LET GO TO CANCEL";
+    return hold == 1 ? "HOLD \xc3\x97 2 S: RESTART, UNSAVED LOST" : "KEEP HOLDING \xc3\x97, OR LET GO TO CANCEL";
 }
 static inline const char *opt_fg_ver_name(int v) { return v == 1 ? "l3" : v == 2 ? "2.37" : "auto"; }
 

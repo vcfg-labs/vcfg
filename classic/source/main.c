@@ -9531,7 +9531,7 @@ static void *io_thread(void *arg)
         hz_flush_confirm_save_io();
         hz_io_tick(sceKernelGetProcessTime());
         menu_save_io(sceKernelGetProcessTime());   // after hz_io_tick: a new output rate is asked about before anything is written
-        menu_restart_io(sceKernelGetProcessTime());   // menu_restart.h: cross held on a row that wants a new start (flag LOG_DIR/menu_restart)
+        menu_restart_io(sceKernelGetProcessTime());   // menu_restart.h: cross held on a row that wants a new start
         opt_status_tick(sceKernelGetProcessTime());
         vs_io_tick(sceKernelGetProcessTime(), ses_collect);   // session summary: at once, then every 30 s
         REM_IO_TICK(sceKernelGetProcessTime());   // dev builds only: LOG_DIR/remote.txt (rec / stop / play / quit)
