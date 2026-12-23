@@ -10492,6 +10492,19 @@ static uint64_t slotplan_room_until(uint64_t now_us, uint32_t vb_us, uint32_t fl
     if (left > (int64_t)vb_us) { g_sp_room.len = 0u; return now_us + (uint64_t)left; }
     return sp_room_step(&g_sp_room, now_us, flips > SP_FIFO) ? now_us + 3u * vb_us : 0ull;
 }
+// An x4 pair has 4 flips for the 6 places of VideoOut's queue. Waiting for all 4 places before the submit left 3 refreshes, 25 ms, for
+// the GPU work of a pair that is shown for 33 (a game that sends all its work with the flip: 24 + 72, the GPU idle for 11 ms of every
+// pair). So the pair is sent when its first two flips have a place, and the last two go when the pair before has moved on, here.
+static void flip_place(int32_t handle)
+{
+    static int full;                       // no place came the last time: the display stands still, only looked at until it moves
+    VoFlipStatus fs;
+    for (uint64_t t0 = sceKernelGetProcessTime();;) {
+        if (read_flip_status(handle, &fs) != 0 || fs.flipPendingNum < (int32_t)SP_FIFO) { full = 0; return; }
+        if (full || sceKernelGetProcessTime() - t0 > 30000ull) { full = 1; return; }   // twice: less than the memory valve waits for this hook
+        sceKernelUsleep(200);
+    }
+}
 static uint32_t hfr_fifo_wait(int32_t handle, uint32_t n_gen, int planned)
 {
     static int stuck;                      // the queue or the canvas stood still: no more waiting until it moves again
@@ -10525,7 +10538,7 @@ static uint32_t hfr_fifo_wait(int32_t handle, uint32_t n_gen, int planned)
         if (!g_canvas_mode || !canvas_release_blocked()) {
             uint64_t real = pll_queued_real_us(handle, vb_us, &pend);
             if (!real) pend = cc_pending_flips();
-            if (pend + flips + 1u <= SP_FIFO && (!real || pend <= lim || now + need >= real + vb_us)) {
+            if (pend + (n_gen >= 3u ? 2u : flips + 1u) <= SP_FIFO && (!real || pend <= lim || now + need >= real + vb_us)) {
                 if (now + ready + vb_us >= due + X2_EDGE_US && (now >= room_us || pend + want <= SP_FIFO)) { stuck = 0; break; }
                 if (!held) held = now;
             }
@@ -13335,12 +13348,14 @@ static int32_t flip_inner_ex(int has_wl, uint32_t workload, uint32_t count, void
                     gnm_submit_and_flip_raw(has_wl, workload, 1, dm2, sm2, NULL, NULL, handle, mid2_flip_idx, flipMode, flipArg);
                 }
                 if (fourth_flip) {
+                    flip_place((int32_t)handle);
                     void *dm3[1] = { fb3 };
                     uint32_t sm3[1] = { tail_dw * 4u };
                     gnm_submit_and_flip_raw(has_wl, workload, 1, dm3, sm3, NULL, NULL, handle, mid3_flip_idx, flipMode, flipArg);
                 }
                 if (second_flip) {
                     if (hold_mid_us > 0) sceKernelUsleep(hold_mid_us);
+                    if (fourth_flip) flip_place((int32_t)handle);
                     t_hold = sceKernelGetProcessTime();
                     void *d3[1] = { fb };
                     uint32_t s3[1] = { tail_dw * 4u };
@@ -14071,10 +14086,12 @@ int32_t sceVideoOutSubmitFlip_hook(int32_t handle, int32_t index, uint32_t mode,
                     vo_submit_flip_raw(handle, (int32_t)mid2_flip_idx, mode, arg);
                 }
                 if (fourth_flip) {
+                    flip_place(handle);
                     vo_submit_flip_raw(handle, (int32_t)mid3_flip_idx, mode, arg);
                 }
                 if (second_flip) {
                     if (hold_mid_us > 0) sceKernelUsleep(hold_mid_us);
+                    if (fourth_flip) flip_place(handle);
                     uint64_t vo_t_hold = sceKernelGetProcessTime();
                     uint64_t vo_pace_us = (pace_pre ? (vo_t_p1 - vo_t_p0) : 0ull) + (vo_t_hold - vo_t_s1e);
                     lat_fifo_push(show_idx, arg, t_hook_in, vo_t_hold, vo_pace_us);

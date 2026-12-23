@@ -4632,7 +4632,9 @@ static void canvas_submit_error(int32_t status)
 static int canvas_wait_screen(uint32_t slot, uint32_t seq)
 {
     volatile uint32_t *label = (volatile uint32_t *)(g_gpu + SLOT0 + slot * SLOT_SZ + 0x900u);
-    uint64_t deadline = sceKernelGetProcessTime() + 16683u;
+    /* VideoOut's own flips (no flip packet the GPU waits for): one refresh of 60 Hz. At 100 / 120 Hz x3 and x4 are made for games that take longer
+       than that: one refresh there was a real frame alone every time the game's GPU work and the canvas passed 16.7 ms together */
+    uint64_t deadline = sceKernelGetProcessTime() + (__atomic_load_n(&cv_gov_vb_us, __ATOMIC_RELAXED) < 12500u ? 33366u : 16683u);
     while (*label != seq && sceKernelGetProcessTime() < deadline) sceKernelUsleep(50);
     if (*label == seq) return 1;
     canvas_invalidate();

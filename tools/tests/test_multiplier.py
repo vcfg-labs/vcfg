@@ -4,10 +4,14 @@
 1. The real pacing code on the virtual console (cadence_rig.py): x3 and x4 in a game that makes 60 fps by itself, at its
    start and after a stretch at 60 (the 60 -> 120 regime): 40 + 80 and 30 + 90 at 120 Hz, 33 + 67 at 100 Hz, x2 is still
    60 + 60. A game of 45 fps gets 40 + 80 with x3.
-2. The menu row, every combination: whenever a smaller multiplier runs than the one picked it is not "active" and the text
+2. x4 in a game that sends all its GPU work with the flip (numbers of a console log: 19.6 ms of the game, 11.1 of the canvas, 5.6 of
+   them writing): 30 + 90. All four flips waited for a place before the submit: 24 + 72, the GPU idle a quarter of the time. The
+   wait for a place ends by itself when the display stands still. The same game on VideoOut's own flips.
+3. The menu row, every combination: whenever a smaller multiplier runs than the one picked it is not "active" and the text
    says what runs; a text fits the 38 characters of the header line.
 """
 import pathlib
+import random
 import subprocess
 import sys
 import tempfile
@@ -17,6 +21,30 @@ sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
 import cadence_rig as rig   # noqa: E402
 
 SRC = rig.ROOT / "classic" / "source"
+PLACE = r"""
+#include <stdint.h>
+#include <stdio.h>
+#include <string.h>
+#define SP_FIFO 6u
+typedef struct { int32_t flipPendingNum; } VoFlipStatus;
+static uint64_t now; static int pend = 6, rc; static uint64_t moves_at = ~0ull;
+static uint64_t sceKernelGetProcessTime(void) { return now; }
+static void sceKernelUsleep(uint32_t us) { now += us + 20; }
+static int32_t read_flip_status(int32_t h, VoFlipStatus *s) { (void)h; s->flipPendingNum = now >= moves_at ? 5 : pend; return rc; }
+@FN@
+#define CHECK(c) do { if (!(c)) { printf("FAIL line %d: %s (%llu us)\n", __LINE__, #c, (unsigned long long)now); return 1; } } while (0)
+int main(void)
+{
+    pend = 5; flip_place(1); CHECK(now == 0);                             /* there is a place */
+    pend = 6; moves_at = 8000; flip_place(1); CHECK(now >= 8000 && now < 8300);
+    moves_at = ~0ull; now = 0; flip_place(1); flip_place(1); CHECK(now >= 30000 && now < 31000);   /* it stands still: once, then no more */
+    for (int i = 0; i < 100; i++) flip_place(1);
+    CHECK(now < 31000);
+    moves_at = 0; flip_place(1); moves_at = now + 5000; flip_place(1); CHECK(now >= 35000 && now < 36300);   /* it moves again: waited for again */
+    moves_at = ~0ull; rc = -1; uint64_t t = now; flip_place(1); CHECK(now == t);   /* VideoOut does not say */
+    return 0;
+}
+"""
 ROWS = r"""
 #include <stdio.h>
 #include <string.h>
@@ -66,6 +94,29 @@ class TestMultiplier(unittest.TestCase):
         m = rig.metrics(r, 400, 890)
         self.assertAlmostEqual(m["fps"], 39.96, delta=0.3, msg=str(m))
         self.assertGreater(m["pics"], 119.0, str(m))
+
+    def test_x4_when_all_gpu_work_comes_with_the_flip(self) -> None:
+        exe, rnd = rig.build(), random.Random(7)
+        for vout in (0, 1):
+            for gpu in (8.0, 13.0, 15.5, 19.6, 21.0):
+                tr = [(1e3 * max(.1, rnd.gauss(.5, .1)), 1e3 * rnd.gauss(gpu, .4)) for _ in range(900)]
+                r = rig.run(exe, 120, tr, mult=4, nmid=3, c1=6870, c2=9000, c3=11100, w1=900, w2=3000, w3=5600, vout=vout,
+                            early=vout, inflight=1 + vout)
+                m = rig.metrics(r, 300, 890)
+                what = f"game GPU {gpu} ms, vout {vout}: {m} {r.end}"
+                self.assertGreater(m["fps"], 29.5, what)
+                self.assertGreater(m["pics"], 118.0, what)
+                self.assertLess(m["lat"], 64.0, what)
+                self.assertEqual(r.end["over"], 0, what)
+
+    def test_the_wait_for_a_place_ends(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            c, exe = pathlib.Path(td) / "place.c", pathlib.Path(td) / "place.exe"
+            main = (SRC / "main.c").read_text(encoding="utf-8")
+            c.write_text(PLACE.replace("@FN@", rig.func(main, "static void flip_place(int32_t handle)\n{")), encoding="utf-8")
+            subprocess.run(["clang", "-O1", "-Wall", "-Werror", str(c), "-o", str(exe)], check=True)
+            p = subprocess.run([str(exe)], capture_output=True, text=True)
+            self.assertEqual(p.returncode, 0, p.stdout)
 
     def test_the_row_says_what_runs(self) -> None:
         with tempfile.TemporaryDirectory() as td:
