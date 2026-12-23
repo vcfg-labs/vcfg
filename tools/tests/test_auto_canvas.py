@@ -217,7 +217,7 @@ def build_ladder_harness(tmpdir: pathlib.Path) -> str:
         "g_pro_cv_src", "g_pro_cv_struck", "g_pro_strike_why", "g_pro_cv_active", "g_pro_cv_good", "g_pro_cv_cleared",
         "g_pro_gate_code", "g_pro_gate_said", "g_ladder_tag_last", "g_prof_fg_none", "g_tile_override", "g_tile_sweep",
         "g_st_fg_on", "g_post_budget", "g_fade_hi", "g_beta_ini_set", "g_ss_prev_took", "g_ss_prev_boot_sec", "g_ss_miss_new",
-        "g_ss_load_measured", "g_ss_load_free_2m", "g_hfr_60_regime", "g_mids_asked", "g_hfr_60_probe")
+        "g_ss_load_measured", "g_ss_load_free_2m", "g_hfr_60_regime", "g_hfr_60_probe")
     pro_state = between(main_c, "static volatile int g_pro_try __attribute__", '#include "post_budget.h"')
     small_fns = (fn(main_c, "static inline int hfr_allows_60fps_fg(void)") + "static int g_auto_route;\n" +
                  fn(main_c, "static inline int native60_blocks_fg(void)") + fn(main_c, "static uint32_t tile_idx_now(void)") +

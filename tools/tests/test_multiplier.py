@@ -110,7 +110,7 @@ class TestMultiplier(unittest.TestCase):
                     what = f"{hz} Hz x{mult} vout {vout} start60 {start60}: {m}"
                     self.assertAlmostEqual(m["fps"], own, delta=0.3, msg=what)
                     self.assertGreater(m["pics"], hz * 0.99, what)
-                    self.assertEqual(r.game[-1][3], mult, what)
+                    self.assertEqual((r.game[-1][3], r.end["regime"]), (mult, int(mult == 2)), what)   # the 60 -> 120 state is x2's
 
     def test_force_fg_leaves_the_multiplier_alone(self) -> None:
         exe = rig.build()

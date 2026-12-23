@@ -38,6 +38,7 @@ static volatile int g_ml_lock;       // the flip thread never waits for it
 static volatile int g_ml_row;        // OPT_ML_* for the menu row
 static volatile int32_t g_ml_rc;     // what RegisterBuffers or UnregisterBuffers returned
 static uint32_t g_ml_back_at;        // dev flag mids_live: the flip at which they are given back
+static int g_ml_asked;               // buffers the settings of this start asked for (safe_try_activate), 0: not started
 static int g_ml_no, g_ml_backs;      // refusals of VideoOut; how often the game took the buffers back
 static int g_ml_waited;              // ML_OUT: how often a request of the game waited in vain (ML_WAITS: the next ones only look)
 static int g_ml_f0_have;             // g_ml_f0: the flip queue when they had left the range
@@ -298,7 +299,7 @@ static uint32_t ml_step_io(uint32_t flips, uint64_t now, int quiet)
     }
     // slot -1: ours are in the game's own group, only a start can add to it; fewer mids than buffers: present copy
     // a start that was made for as many already: the next one gets no more
-    if (g_ml_no >= ML_NO || g_ext_attr_slot < 0 || g_ext_nm != g_nmid) { g_ml_row = g_mids_asked >= want ? OPT_ML_NONE : OPT_ML_RESTART; return 100000u; }
+    if (g_ml_no >= ML_NO || g_ext_attr_slot < 0 || g_ext_nm != g_nmid) { g_ml_row = g_ml_asked >= want ? OPT_ML_NONE : OPT_ML_RESTART; return 100000u; }
     if (g_ml_backs > 1 || (g_ml_backs && now - g_ml_back_t < ML_AGAIN_US)) { g_ml_row = OPT_ML_GAME; return 100000u; }
     if (g_ml_step != ML_STEADY || __atomic_load_n(&g_mem_hibernating, __ATOMIC_ACQUIRE) || now - want_t < ML_STAND_US) {
         g_ml_row = OPT_ML_WAIT;
@@ -340,6 +341,7 @@ static void ml_io_tick(uint64_t now)
     uint32_t flips = g_flips + g_vo_submit_flips;
     uint32_t a = __atomic_load_n(&g_dbg_allocs, __ATOMIC_RELAXED) + __atomic_load_n(&g_dbg_releases, __ATOMIC_RELAXED);
     if (a != asked || !quiet_t) { asked = a; quiet_t = now; }
+    if (!g_ml_asked && g_safe_active) g_ml_asked = g_cfg.target_hz >= 120 || g_cfg.fg_mult == 4 ? 3 : g_cfg.target_hz >= 100 || g_cfg.fg_mult == 3 ? 2 : 1;
     if (g_ml_back_at && flips >= g_ml_back_at) { g_ml_back_at = 0; ml_make_room("dev flag"); }
     if (!ml_lock(1)) return;
     next = now + ml_step_io(flips, now, now - quiet_t >= ML_QUIET_US);

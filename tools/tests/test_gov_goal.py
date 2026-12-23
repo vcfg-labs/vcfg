@@ -165,7 +165,7 @@ MAIN = r"""
         if (c > 3u) ft[3] = 20200u;                       /* a game that is faster without FG */
         PLAY(300);
         printf("x%u too dear on every tier: off %.2f of %.0f s, tier %u, %u windows\n", nm + 1u, off_us / 1e6, all_us / 1e6, cv_gov_tier, cv_gov_meas_n);
-        ASSERT(cv_gov_tier != CV_GOV_OFF && !cv_gov_off_all && !cv_gov_is60 && !seen("(off)"));
+        ASSERT(cv_gov_tier != CV_GOV_OFF && !cv_gov_off_all && !cv_gov_is60 && !seen("(off)") && !seen("made for 59."));
         ASSERT(off_us == 0 && !seen("window without FG") && line_has("its pairs are made for", "tier 1 is tried"));
         /* a scene in which tier 1 is enough, then a light one: tier 1 within 5 s, on time from there, and back to tier 0 */
         uint32_t g = (nm + 1u) * 8342u;

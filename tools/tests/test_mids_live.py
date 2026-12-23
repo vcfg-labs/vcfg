@@ -212,7 +212,7 @@ static void start(int nm, size_t one, size_t free_mb)
     sim_reset_vo();
     g_sim_usleep_cb = NULL;
     memset(&g_ml, 0, sizeof(g_ml)); memset((void *)g_buf, 0, sizeof(g_buf)); memset(g_scan_lin_add, 0, sizeof(g_scan_lin_add));
-    g_ml_n = g_ml_step = g_ml_lock = g_ml_row = g_ml_no = g_ml_backs = g_ml_add = 0; g_ml_at = g_ml_back_at = 0; g_ml_back_t = g_ml_look_t = 0; g_ml_waited = g_ml_f0_have = 0;
+    g_ml_asked = 1; g_ml_n = g_ml_step = g_ml_lock = g_ml_row = g_ml_no = g_ml_backs = g_ml_add = 0; g_ml_at = g_ml_back_at = 0; g_ml_back_t = g_ml_look_t = 0; g_ml_waited = g_ml_f0_have = 0;
     g_canvas_mode = 1; g_cfg.framegen = 1; g_cfg.fg_mult = 2; g_cfg.fps_lock = 0; g_fg_off = 0; g_out_hz = 60; g_slotplan = 0;
     g_hfr_60_regime = 0; cv_gov_nm_cap = 0; g_mid_lru.n = 0; g_mem_hibernating = 0; g_fg_submitting = 0; g_hib_sub_vain = 0;
     g_handle = 1; g_ngame = 3; g_game_idx_hi = 3; g_og2_active = 0; g_safe_active = 1; g_gpu_state = 1; g_scan_lin = 0; g_scan_lin_lo = g_scan_lin_hi = 0;
@@ -434,7 +434,7 @@ static void test_refused(void)
     ASSERT(g_nmid == 1 && vo_regs == 0 && g_buf[14] == 0xB00000000ull);
     start(1, ONE, 64); g_ext_attr_slot = -1; g_out_hz = 120; g_cfg.fg_mult = 3; play(3);
     ASSERT(g_nmid == 1 && vo_regs == 0 && g_ml_row == OPT_ML_RESTART);
-    g_mids_asked = 3; play(1); ASSERT(g_ml_row == OPT_ML_NONE); g_mids_asked = 0;   /* this start was made for them: a restart gets no more, the row must not ask for one */
+    g_ml_asked = 3; play(1); ASSERT(g_ml_row == OPT_ML_NONE);   /* this start was made for them: a restart gets no more, the row must not ask for one */
     start(4, ONE, 64); g_out_hz = 120; g_cfg.fg_mult = 4;
     ASSERT(play(3) == 3 && vo_regs == 0 && g_ml_row == OPT_ML_NONE);
 }
@@ -963,7 +963,7 @@ def main():
         "#define memcpy __builtin_memcpy\n"
         + sub(harness(), "#define ASSERT(cond)", hdr + "extern char *strstr(const char *, const char *);\nextern size_t strlen(const char *);\n"
               "extern unsigned long strtoul(const char *, char **, int);\n#define ASSERT(cond)")
-        + "static int g_canvas_mode = 1, g_is_neo, g_mids_asked;\nstatic unsigned g_t_dfmt = 10;\n"
+        + "static int g_canvas_mode = 1, g_is_neo;\nstatic unsigned g_t_dfmt = 10;\n"
         + "static int g_valve_flex_work;\n"
         + "#define CV_C2 0\nstatic int cv_busy, cv_need_cold; static uint32_t cv_pending_seq; static volatile uint32_t *cv_label;\n"
         + fn(LIVE, "static int canvas_release_blocked(void)\n{")

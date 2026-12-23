@@ -150,7 +150,6 @@ static volatile int g_hz_in_priv = 0, g_hz_confirm_save_req = 0;
 static volatile uint32_t g_edid_crc = 0, g_eff_mult = 2u, g_last_sub_mult = 1u;
 static volatile uint32_t g_last_pace_us = 0u, g_unpaced_frame_us = 33366u;
 static volatile int g_hfr_60_regime = 0;
-static int g_mids_asked = 0;   // generated-frame buffers the settings of this start asked for
 static volatile uint32_t g_hfr_60_probe = 0u;
 static volatile int32_t g_hw_flip_rate_applied = -1;
 static volatile uint64_t g_hz_confirm_until = 0;
@@ -7207,7 +7206,6 @@ static void safe_try_activate(uint32_t handle)
     int avail_idx = free_end - free_base;
     int user_hfr_mids = (g_cfg.target_hz >= 120 || g_cfg.fg_mult == 4) ? 3 :
                         ((g_cfg.target_hz >= 100 || g_cfg.fg_mult == 3) ? 2 : 1);
-    g_mids_asked = user_hfr_mids;
     int want = g_canvas_mode ? 1 : (want_pcopy ? (hi_res ? 4 : 6) : (stream_3buf ? 1 : (hi_res ? 2 : 3)));
     if (g_canvas_mode && !(g_cv_720 && g_np_slim) && user_hfr_mids >= 2)
         want = (user_hfr_mids >= 3) ? 4 : 3;
