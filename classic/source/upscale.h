@@ -13,8 +13,9 @@
 // (vo_register_raw), so a real frame is enlarged by the display controller and a generated one comes from the canvas. Only for
 // the canvas (g_safe): 2.36 registers its buffers in one group with the game's. The overlay is not on real frames.
 //
-// Switch: LOG_DIR/upscale, absent or "0" = nothing below runs beyond integer tests per flip. Text: the sharpness of the cubic
-// times 100 (10 .. 150, default 80; 50 = Catmull-Rom); anything behind the first number is ignored. The switch is read when the
+// Switch: LOG_DIR/upscale, absent or "0" = nothing below runs beyond integer tests per flip. Text: a number and perhaps the word
+// "old". The number (10 .. 150, default 80) is how much softness of the game's picture is undone (ups_kernel; useful 71 .. 97),
+// with "old", and in SHARED unless it is 80, the sharpness of the cubic times 100 (50 = Catmull-Rom). The switch is read when the
 // game registers its buffers, the sharpness again every 2 s on the io thread. Without the file it is on when the menu's render
 // mode has made the game's scan-out smaller (g_ups_auto, render_mode.h).
 //
@@ -38,7 +39,8 @@
 #define UPS_KEEP_FLEX (16u << 20)      // SHARED: FlexibleMemory left to the game
 #define UPS_FRONT_MAX 4u               // the most game buffers FRONT stands in for (4 x 8 MB)
 #define UPS_SLOTS 16u                  // command buffers in flight: up to 4 flips per frame, 4 frames
-#define UPS_SLOT_BYTES 0x800u          // table 0x00..0x7F, stamps 0x80..0x9F, command buffer 0x100..
+#define UPS_SLOT_BYTES 0x800u          // table 0x00..0x7F, stamps 0x80..0x9F, numbers 0xA0..0xDF, command buffer 0x100..
+#define UPS_SLOT_KERNEL 0xA0u           // 16 floats: ups_kernel
 #define UPS_SLOT_DCB 0x100u
 #define UPS_SLOT_T2 0x780u              // table of the second pass (SHARED, a size VideoOut refuses)
 #define UPS_DCB_DW ((UPS_SLOT_T2 - UPS_SLOT_DCB) / 4u)
@@ -54,13 +56,14 @@ _Static_assert(UPS_HEAD_DW + 128u <= UPS_DCB_DW, "our pass + the longest flip ta
 
 static uint32_t ups_buf_bytes(void) { return g_is_neo > 0 ? UPS_BUF_NEO : UPS_BUF_BYTES; }
 
-typedef struct { int on; uint32_t c100; } UpsCfg;
+typedef struct { int on; uint32_t c100; int old; } UpsCfg;
 
 // The flag's text; NULL or an unusable text = off / the defaults. "0" alone is off, as with the other flags.
 static UpsCfg ups_parse(const char *s)
 {
-    UpsCfg c = { 0, 80u };
+    UpsCfg c = { 0, 80u, 0 };
     if (!s) return c;
+    for (const char *o = s; *o; o++) if (o[0] == 'o' && o[1] == 'l' && o[2] == 'd') c.old = 1;
     uint32_t v = 0, seen = 0;
     while (*s == ' ' || *s == '\t' || *s == '\r' || *s == '\n') s++;
     while (*s >= '0' && *s <= '9') { if (v < 100000u) v = v * 10u + (uint32_t)(*s - '0'); s++; seen = 1; }
@@ -103,6 +106,24 @@ static void ups_fill_table(uint32_t *t, uint64_t src, uint32_t w, uint32_t h, ui
     f[23] = !as_vout ? 0.0f : ((uint64_t)w << 20) % ow == 0u ? 0.01f : -0.01f;   // ups4.ll, second path: is the step w / ow exact in binary
     t[24] = 2u | (2u << 3) | (2u << 6);                   // S#: clamp to edge, normalised, bilinear, no mips
     t[26] = (1u << 20) | (1u << 22);
+}
+// The 16 numbers of the third path of ups4.ll for a picture of softness c100: 80 = .38 of a texel of its own size (the default),
+// one step = .01, from 71 (.29, as crisp as a box of one texel) to 97 (.55). Fitted at .289, .38, .467 and .55 (DEV_SR.md section
+// 10), straight lines between them. c, h, o1, o2, each as { e0, e1, d0, d1 }.
+static void ups_kernel(float *k, uint32_t c100)
+{
+    static const float at[4] = { 0.289f, 0.38f, 0.467f, 0.55f };
+    static const float fit[4][16] = {
+        { 0.34898f, -0.19345f, -1.40531f, 3.57206f, 0.50771f, -0.07679f, -1.27009f, 1.52620f, -0.15576f, 0.51252f, 0.34285f, -1.37212f, 0.03038f, -0.07861f, -0.07249f, 0.26462f },
+        { 0.45780f, -0.36080f, -1.67975f, 3.97568f, 0.48357f, -0.14644f, -1.37956f, 2.35036f, -0.19926f, 0.63474f, 0.47987f, -1.84608f, 0.04419f, -0.12544f, -0.11262f, 0.41500f },
+        { 0.54940f, -0.48374f, -1.94362f, 4.34003f, 0.49436f, -0.19817f, -1.50879f, 2.81129f, -0.23491f, 0.72826f, 0.60378f, -2.21411f, 0.05689f, -0.17104f, -0.14980f, 0.53994f },
+        { 0.62734f, -0.56908f, -2.19218f, 4.64372f, 0.52648f, -0.24300f, -1.65391f, 3.07628f, -0.26161f, 0.79068f, 0.70506f, -2.45528f, 0.06707f, -0.20825f, -0.17874f, 0.61900f }
+    };
+    float s = ((float)c100 - 42.0f) / 100.0f;
+    s = s < at[0] ? at[0] : s > at[3] ? at[3] : s;
+    int i = s <= at[1] ? 0 : s <= at[2] ? 1 : 2;
+    float w = (s - at[i]) / (at[i + 1] - at[i]);
+    for (int j = 0; j < 16; j++) k[j] = fit[i][j] + (fit[i + 1][j] - fit[i][j]) * w;
 }
 // Our pass: wait for the game's rendering, wait until the buffer of this index has left the screen, enlarge, write back.
 // The same packets as build_dcb_post8 (main.c). `wait` = what sceGnmInsertWaitFlipDone wrote (7 dwords). small: then the second
@@ -156,6 +177,7 @@ static uint32_t ups_build(uint32_t *p0, uint64_t ctl, uint32_t slot, uint32_t se
 
 static struct {
     volatile uint32_t c100;
+    volatile int old;                  // the word "old" in the flag file: the first path of ups4.ll everywhere, to compare
     int state;                         // 0 not set up, 1 ready, -1 refused for the session
     uint32_t seq;                      // pass number (never 0)
     int32_t handle;
@@ -248,7 +270,9 @@ typedef struct { void *d[GV_MAXE + 1]; uint32_t s[GV_MAXE + 1]; void *c[GV_MAXE 
 // SHARED: the display controller enlarges the real frames, our picture is only what the generated ones are made of, and both are
 // on the screen in turn: ours is made to look like the controller's (second path of ups4.ll). Not when the controller shows our
 // own picture made smaller, and any other sharpness than 80 in the flag file gives the first path (to compare).
-static int ups_as_vout(void) { return g_ups.shared && !g_ups.small && g_ups.c100 == 80u; }
+static int ups_as_vout(void) { return g_ups.shared && !g_ups.small && g_ups.c100 == 80u && !g_ups.old; }
+// Buffers of ours on the screen: real and generated frames both come from this pass, so it can be a better one (third path).
+static int ups_own(void) { return !g_ups.shared && !g_ups.old; }
 // The pass of the game's buffer idx into ours, written into the slot. `wait` = 7 dwords before the dispatch. Returns dwords.
 static uint32_t ups_pass(uint32_t **q, uint32_t slot, uint32_t seq, uint32_t idx, const uint32_t wait[7])
 {
@@ -258,6 +282,7 @@ static uint32_t ups_pass(uint32_t **q, uint32_t slot, uint32_t seq, uint32_t idx
     uint32_t rows = a->tilingMode == 0 ? (a->height + 63u) & ~63u : a->height;
     ups_fill_table((uint32_t *)(void *)sb, src, a->width, a->height, a->pitchInPixel, (uint64_t)(uintptr_t)g_ups.fdst[idx],
                    UPS_OUT_W, UPS_OUT_H, UPS_OUT_W, tile_idx_now(), g_ups.c100, ups_as_vout());
+    if (ups_own()) { ((uint32_t *)(void *)sb)[28] = 1u; ups_kernel((float *)(void *)(sb + UPS_SLOT_KERNEL), g_ups.c100); }
     if (g_ups.small)
         ups_fill_table((uint32_t *)(void *)(sb + UPS_SLOT_T2), (uint64_t)(uintptr_t)g_ups.fdst[idx], UPS_OUT_W, UPS_OUT_H, UPS_OUT_W,
                        (uint64_t)(uintptr_t)g_ups.show[idx], UPS_SMALL_W, UPS_SMALL_H, g_ups.small, tile_idx_now(), 50u, 0);
@@ -463,7 +488,7 @@ static void ups_front_register(int32_t handle, int32_t start, void *const **addr
             return;
         }
         g_ups.half = !g_ups.shared || av >= (size_t)num * UPS_SMALL_BYTES + UPS_KEEP_SMALL;
-        g_ups.mem = (uint8_t *)m; g_ups.phys = phys; g_ups.ctl = ctl; g_ups.fmax = (uint32_t)num; g_ups.c100 = c.c100;
+        g_ups.mem = (uint8_t *)m; g_ups.phys = phys; g_ups.ctl = ctl; g_ups.fmax = (uint32_t)num; g_ups.c100 = c.c100; g_ups.old = c.old;
         __atomic_store_n(&g_ups.state, 1, __ATOMIC_RELEASE);
     }
     if ((uint32_t)num > g_ups.fmax) return;
@@ -487,20 +512,20 @@ static void ups_front_register(int32_t handle, int32_t start, void *const **addr
 static void ups_io(uint64_t now)
 {
     static uint64_t next;
-    static UpsCfg last = { -1, 0 };
+    static UpsCfg last = { -1, 0, 0 };
     if (__atomic_load_n(&g_ups.line_ready, __ATOMIC_ACQUIRE)) {
         lg("UPSCALE front: GPU %.3f ms avg %.3f max per pass (%u passes, %ux%u -> 1080p, c %u/100%s) | upscaled %u, without a flip tail %u, flips without our pass %u | our picture in %s\n",
            (double)g_ups.line_avg, (double)g_ups.line_max, g_ups.line_n, g_ups.fgame.width, g_ups.fgame.height,
-           g_ups.c100, ups_as_vout() ? ", as the display controller" : "", g_ups.shown, g_ups.no_tail, g_ups.missed, !g_ups.shared ? "DirectMemory" : g_ups.pooled ? "the netpool" : "FlexibleMemory");
+           g_ups.c100, ups_as_vout() ? ", as the display controller" : ups_own() ? ", 20 texels" : "", g_ups.shown, g_ups.no_tail, g_ups.missed, !g_ups.shared ? "DirectMemory" : g_ups.pooled ? "the netpool" : "FlexibleMemory");
         __atomic_store_n(&g_ups.line_ready, 0u, __ATOMIC_RELEASE);
     }
     if (now < next) return;
     next = now + 2000000ull;
     char t[48];
     UpsCfg c = ups_parse(ups_flag(t, sizeof(t)));
-    if (c.on == last.on && c.c100 == last.c100) return;
-    if (c.on || last.on > 0) lg("UPSCALE: flag %s: c %u/100\n", c.on ? "on" : "off", c.c100);
+    if (c.on == last.on && c.c100 == last.c100 && c.old == last.old) return;
+    if (c.on || last.on > 0) lg("UPSCALE: flag %s: c %u/100%s\n", c.on ? "on" : "off", c.c100, c.old ? ", old" : "");
     last = c;
-    g_ups.c100 = c.c100;
+    g_ups.c100 = c.c100; g_ups.old = c.old;
 }
 #endif

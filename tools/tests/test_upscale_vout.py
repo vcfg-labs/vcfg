@@ -107,5 +107,5 @@ for ln in asm.splitlines():
         n[block, k] = n.get((block, k), 0) + bool(re.match(p, ln))
 path = {b: [n["main", k] + n[b, k] + n["write", k] for k in ("v", "read", "store")] for b in ("keys", "controller")}
 check(path["controller"][1:] == [5, 1] and path["keys"][1:] == [5, 1] and path["controller"][0] <= path["keys"][0], f"cost of each path (vector instructions, reads, writes): {path}")
-check(asm.count("s_cbranch_scc") == 1, "one scalar branch for the whole dispatch")
+check(asm.count("s_cbranch_scc") == 2 and "s_cbranch_vcc" not in asm, "two scalar branches pick the path for the whole dispatch")
 sys.exit("FAILED: %d" % len(fails) if fails else print("PASS"))
