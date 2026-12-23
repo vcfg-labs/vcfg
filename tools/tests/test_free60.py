@@ -130,6 +130,63 @@ class TestFree60(unittest.TestCase):
         self.assertLess(b["step"], a["step"]); self.assertGreater(b["fps"], a["fps"])
         self.assertLess(b["lat"], a["lat"] + 25)                            # a spike every second is covered half, nothing piles up
 
+    def test_a_gap_is_a_new_start(self) -> None:
+        """A pause, a loading, the menu of the console: the game makes no frame, and the first ones behind it are heavy."""
+        g = 700
+        for lag in (0, 1, 2):
+            for gap in (.15, .3, 1, 10, 300):
+                t, what = load(50, n=1400), f"clock n - {lag}, {gap} s"
+                t[g], t[g + 1], t[g + 2] = (gap * 1e6, t[g][1]), (60e3, 25e3), (60e3, 25e3)
+                r = self.play(t, first=1000, free60=1, clock_lag=lag)["run"]
+                off = [k - g for k in range(g + 1, len(t)) if not r.free[k][0]]
+                self.assertTrue(24 <= len(off) <= 40 if gap > .25 else not off, what)   # the 24 frames of any start, from the first light one on
+                self.assertLessEqual(max([0] + off), 40, what)
+                self.assertLess(max(x[1] for x in r.free[g:]), max(x[1] for x in r.free[g - 100:g]) + 2 * r.vb_us, what)   # nothing measured across it
+                m = rig.metrics(r, g + 60, len(t) - 5)
+                self.assertGreater(m["fps"], 38, what)
+                self.assertGreater(m["pics"], 59.5, what)
+                self.assertLess(m["step"], 1.0, what)
+        t = load(36, n=5000) + load(50, n=500)                              # tried in vain in a heavy scene: that counts no more either
+        t[5000] = (1e6, t[5000][1])
+        self.assertEqual(min(x[0] for x in self.play(t, free60=1)["run"].free[5040:]), 1)
+
+    def test_films_and_loadings_cost_no_minutes(self) -> None:
+        def without(parts):                                                 # seconds of play that are not on the free way
+            t, light = [], []
+            for sec, cpu, own, is_play in parts:
+                n = int(sec * 1000 / max(cpu, 1000 / own + 3, 16.7))
+                t, light = t + load(own, cpu, n, len(t) + 1), light + [is_play] * n
+            r = self.play(t, free60=1, clock_lag=1)["run"]
+            return sum((r.game[k + 1][1] - r.game[k][1]) / 1e6 for k in range(len(t) - 1) if light[k] and not r.free[k][0])
+
+        game, film, loading, heavy = (8, 10, 50, 1), (20, 33.3, 200, 0), (4, 48, 200, 0), (150, 10, 36, 0)
+        self.assertLess(without([game] + [film, game] * 3), 1.5 * 4)
+        self.assertLess(without([game] + [loading, game] * 5), 1.5 * 6)
+        self.assertLess(without([game, heavy, (60, 10, 50, 1)]), 45)         # tried in vain there: again every 40 s, no longer
+        for lag in (0, 1, 2):                                               # cuts and flashes say nothing about the clock
+            for own in (45, 50, 55):
+                r = self.play(load(own, n=3600), first=3100, free60=1, clock_lag=lag, film_at=600, film_to=3000)
+                self.assertEqual((r["end"]["known"], r["end"]["lag"], min(x[0] for x in r["run"].free[600:])), (1, lag, 1), (lag, own))
+                self.assertLess(r["step"], 1.0)
+        for gaps, on in ((1, 1), (3, 0)):                                   # one averaged clock may be a film's: asked again behind a gap. Twice is the engine
+            t = load(50, n=500 + 400 * gaps)
+            for k in range(400, 400 * gaps + 1, 400):
+                t[k] = (1e6, t[k][1])
+            r = self.play(t, free60=1, clock_mean=4)["run"]
+            self.assertEqual(max(x[0] for x in r.free[400 * gaps + 1:]), on, gaps)
+
+    def test_only_frames_that_are_shown_are_counted(self) -> None:
+        """The menu's number and the game's view of the queue: no generated frame while the governor makes none, none that was refused."""
+        for own in (45, 58):
+            m = self.play(load(own), first=750, free60=1, off_from=700)
+            self.assertEqual((m["gen"], m["end"]["gen10"], m["end"]["on"]), (0, 0, 1))
+            self.assertGreater(m["real"], own - 1)                           # and nothing holds the game
+        for drop in (0, 50, 7):
+            m = self.play(load(250, cpu=5), vout=1, early=0, fps_lock=45, free60=1, drop=drop)
+            self.assertEqual((m["end"]["on"], m["end"]["pend_bad"]), (1, 0), drop)
+            self.assertAlmostEqual(m["end"]["gen10"] / 10, m["gen"], delta=1)
+            self.assertEqual(self.play(load(45), free60=1, drop=drop)["end"]["pend_bad"], 0, drop)
+
     def test_the_other_flip_path(self) -> None:
         """VideoOut's own flips: the hook waits there until the generated frame is finished, so a light game under a lock."""
         m = self.play(load(250, cpu=5), vout=1, early=0, free60=1, fps_lock=45)
@@ -164,7 +221,7 @@ class TestFree60(unittest.TestCase):
     def test_the_games_view_of_the_queue(self) -> None:
         """two_buffer_test.h: of the waiting flips the game is shown its own, however the generated ones lie between them."""
         m = rig._read(SRC / "main.c")
-        sent = re.search(r"    if \(gen\) (__atomic_store_n\(&g_f60_kinds, [^;]*;)", m)[1]
+        sent = re.search(r"\n    (__atomic_store_n\(&g_f60_kinds, g_f60_kinds << 1 \| 2u, [^;]*;)", m)[1]
         noted = re.search(r"\n    (__atomic_store_n\(&g_f60_kinds, g_f60_kinds << 1, [^;]*;)", m)[1]
         code = """#include <stdint.h>
 #include <stdio.h>
@@ -198,6 +255,9 @@ int main(void)
         self.assertEqual(len(re.findall(r"fr = free60_frame\(", m)), 2)     # both hooks
         self.assertEqual(len(re.findall(r"if \(fr >= 0 && cv_built\) free60_pace\(fifo_wait_us\);", m)), 2)
         self.assertEqual(len(re.findall(r"if \(fr >= 0 && cv_built\) free60_sent\(second_flip\);", m)), 2)
+        hook = m[m.index("static int32_t flip_inner_ex("):]                 # the other wait for the queue stays out: it would come behind the plan
+        self.assertRegex(hook[:hook.index("int shq_on = shq_step(")], r"\n +if \(fr >= 0\) shq_ok = 0;")
+        self.assertEqual(len(re.findall(r"if \(fr > 0 && cv_built && second_flip(?: && vr1 == 0)?\) free60_shown\(\);", m)), 2)   # what was refused is none
         self.assertEqual(len(re.findall(r"^    free60_start\((?:g_flips|vf)\);", m, re.M)), 2)
 
 

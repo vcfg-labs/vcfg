@@ -10968,6 +10968,7 @@ static uint32_t pll_adaptive_hold_us(int32_t handle, uint64_t now_us, uint64_t d
 static Free60 g_f60 = { .lag = 1u };                       // the thread that flips. Until it is measured: a game with a render thread
 static uint32_t g_f60_seq;                                 // the last frame that came to free60_frame
 static uint64_t g_f60_lock;                                // the player's lock under it (fps_lock_due)
+static uint32_t g_f60_gens;                                // generated frames sent
 static volatile uint32_t g_f60_kinds;                      // the last flips, newest in bit 0: 1 = a generated frame
 static int32_t free60_pending(int32_t p, int gen_shown)    // two_buffer_test.h: how many of p waiting flips are the game's; -1: pairs of today
 {
@@ -10988,7 +10989,7 @@ static void free60_start(uint32_t seq)                     // both hooks, before
 static int free60_frame(int32_t handle, uint32_t seq, uint32_t dt_us, uint32_t *waited)
 {
     static int stuck, sw_was;                              // the canvas or the queue stood still: no more waiting until it moves again
-    static struct { uint64_t t; uint32_t n, m; int64_t lat; } w;   // since the last log line
+    static struct { uint64_t t; uint32_t n, gens; int64_t lat; } w;   // since the last log line; gens: g_f60_gens at its start
     const int sw = __atomic_load_n(&g_free60, __ATOMIC_RELAXED);
     uint32_t vb_us = vblank_period_us(), pend = 0u, r0, r1;
     uint64_t t0 = sceKernelGetProcessTime();
@@ -11023,26 +11024,31 @@ static int free60_frame(int32_t handle, uint32_t seq, uint32_t dt_us, uint32_t *
     cv_fill60 = 1u; cv_keep_only = !m;
     __atomic_store_n(&g_f60_kinds, g_f60_kinds << 1, __ATOMIC_RELAXED);
     *waited = (uint32_t)(in.now - t0) + 1u;                // never 0: the pair timer stays out
-    if (!w.n) w.t = t0;
-    w.n++; w.m += m; w.lat += g_f60.lat;
+    if (!w.n) { w.t = t0; w.gens = g_f60_gens; w.lat = 0; }
+    w.n++; w.lat += g_f60.lat;
     if (w.n > 1u && t0 - w.t >= 2000000ull) {
-        uint32_t ms = (uint32_t)((t0 - w.t) / 1000u);
-        __atomic_store_n(&g_f60_gen_x10, (w.m * 10000u + ms / 2u) / ms, __ATOMIC_RELAXED);
+        uint32_t ms = (uint32_t)((t0 - w.t) / 1000u), gens = g_f60_gens - w.gens;
+        __atomic_store_n(&g_f60_gen_x10, (gens * 10000u + ms / 2u) / ms, __ATOMIC_RELAXED);
         __atomic_store_n(&g_f60_real_x10, ((w.n - 1u) * 10000u + ms / 2u) / ms, __ATOMIC_RELAXED);
         lgd("FREE60: %u real + %u generated in %u ms | a frame's time to its refresh %.1f ms | clock n - %u%s, fit %.2f %.2f %.2f of %.1f | ready %.1f / %.1f ms | pending %u\n",
-            w.n, w.m, ms, (double)w.lat / w.n / 1000.0, g_f60.lag, g_f60.known == 1u ? "" : g_f60.known ? " averaged" : " (not measured yet)",
+            w.n, gens, ms, (double)w.lat / w.n / 1000.0, g_f60.lag, g_f60.known == 1u ? "" : g_f60.known ? " averaged" : " (not measured yet)",
             g_f60.yy[0] > 0.f ? (double)(g_f60.xy[0] / g_f60.yy[0]) : 0.0, g_f60.yy[1] > 0.f ? (double)(g_f60.xy[1] / g_f60.yy[1]) : 0.0,
             g_f60.yy[2] > 0.f ? (double)(g_f60.xy[2] / g_f60.yy[2]) : 0.0, (double)g_f60.yy[0], in.ready[0] / 1000.0, in.ready[1] / 1000.0, pend);
-        w.n = 0u; w.m = 0u; w.lat = 0;
+        w.n = 0u;
     }
     return (int)m;
 }
 // The canvas of this frame, right before its submit: the monitor thread measures the time to the finished one from here (pll_canvas_done).
 static void free60_sent(int gen)
 {
-    if (gen) __atomic_store_n(&g_f60_kinds, g_f60_kinds << 1 | 2u, __ATOMIC_RELAXED);   // it goes in front of the flip free60_frame has noted
     __atomic_store_n(&g_cv_pair_m, gen != 0, __ATOMIC_RELAXED);
     __atomic_store_n(&g_cv_pair_sub_us, sceKernelGetProcessTime(), __ATOMIC_RELEASE);
+}
+// The generated frame of this pair waits for its refresh.
+static void free60_shown(void)
+{
+    g_f60_gens++;
+    __atomic_store_n(&g_f60_kinds, g_f60_kinds << 1 | 2u, __ATOMIC_RELAXED);   // it goes in front of the flip free60_frame has noted
 }
 // After the last flip: the game's next frame begins on the display's beat, no earlier than the player's lock lets it.
 static void free60_pace(uint32_t waited)
@@ -13784,6 +13790,7 @@ static int32_t flip_inner_ex(int has_wl, uint32_t workload, uint32_t count, void
                 int want_shq = g_cfg.shallow_queue || g_cfg.preset == 1;
                 int shq_ok = g_inject_on == 8 && second_flip && !third_flip && !g_fast_pace && !tb_fast && g_cfg.fps_lock != 20 && pace_timer_on();
                 if (!want_shq || g_b30.on) shq_ok = 0;   // player setting or Fast mode; never in the below-30 regime (resets the dwell)
+                if (fr >= 0) shq_ok = 0;   // FREE60: the plan is made, no wait may come behind it
                 int shq_on = shq_step(&s_shq, shq_ok ? g_cpu_ema_us : 0u);
                 __atomic_store_n(&g_st_shq_on, shq_on, __ATOMIC_RELAXED);              // status copies (opt_status.h)
                 __atomic_store_n(&g_st_pace_timer, pace_timer_on(), __ATOMIC_RELAXED);
@@ -13881,6 +13888,7 @@ static int32_t flip_inner_ex(int has_wl, uint32_t workload, uint32_t count, void
                 if (fss >= 0) __atomic_store_n(&s_flip_scr[fss].busy, 0, __ATOMIC_RELEASE);
                 if (cv_built && rc != 0) canvas_submit_error(room ? rc : 0);   // a full queue: the pair was never sent, no fault of the canvas
                 if (rc != 0) second_flip = third_flip = fourth_flip = mid_again = 0;   // the game's work was not taken: nothing to show, the game gets the error
+                if (fr > 0 && cv_built && second_flip) free60_shown();
                 uint64_t t_s1e = sceKernelGetProcessTime(), t_hold = t_s1e, t_s2e = t_s1e;
                 if ((third_flip || mid_again) && flip_place((int32_t)handle, 1)) {
                     void *dm2[1] = { fb2 };
@@ -14639,6 +14647,7 @@ int32_t sceVideoOutSubmitFlip_hook(int32_t handle, int32_t index, uint32_t mode,
                 }
                 if (!gpu_flip) vr1 = vo_submit_flip_raw(handle, (int32_t)flip_idx, mode, arg);
                 if (vr1 != 0) third_flip = fourth_flip = mid_again = 0;   // refused: no more of ours, the game's own flip is still to come
+                if (fr > 0 && cv_built && second_flip && vr1 == 0) free60_shown();
                 uint64_t vo_t_s1e = sceKernelGetProcessTime();
                 if ((third_flip || mid_again) && !flip_place(handle, 1)) {
                     // no place: it is dropped
