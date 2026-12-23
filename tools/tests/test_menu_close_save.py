@@ -41,7 +41,7 @@ FNS = (
 STUBS = r"""
 #include <stdlib.h>
 #include "opt_status.h"
-typedef struct { uint32_t buttons; uint8_t lx, ly, rx, ry, l2, r2; uint64_t timestamp; } PadDataRaw;
+typedef struct { uint32_t buttons; uint8_t lx, ly, rx, ry, l2, r2, connected; uint64_t timestamp; } PadDataRaw;
 #define PAD_L3       0x0002u
 #define PAD_R3       0x0004u
 #define PAD_OPTIONS  0x0008u
@@ -58,7 +58,7 @@ typedef struct { uint32_t buttons; uint8_t lx, ly, rx, ry, l2, r2; uint64_t time
 static uint64_t g_now = 5000000;
 static uint64_t g_combo_t, g_pad_last_ts, g_pad_rep_t;
 static volatile uint64_t g_pad_answer_until, g_pad_menu_t;
-static volatile uint32_t g_menu_drawn, g_menu_shows;
+static volatile uint32_t g_menu_drawn, g_menu_shows; static volatile uint64_t g_pad_game_t;
 static int g_no_ts;   /* a pad without time stamps */
 #define HZ_ASKED 4
 #define HZ_NOT_HERE 2

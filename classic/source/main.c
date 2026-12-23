@@ -636,7 +636,7 @@ static volatile uint64_t g_menu_ask = 0;   // the menu's buttons are held: until
 static volatile int g_menu_seen = 0;       // the open menu went into a list (osd_build_slot)
 static volatile uint32_t g_menu_drawn = 0; // ... the last time at this flip of the game
 static volatile uint32_t g_menu_shows = 0; // how often it came on the screen (pad_keep.h)
-static volatile uint64_t g_pad_game_t = 0; // pad_keep.h: the game's last read of the pad that came through our hook. 0 = none: it sees what is pressed in the menu
+static volatile uint64_t g_pad_game_t = 0; // pad_keep.h: the game's last read of the menu's pad that came through our hooks. 0 = none: it sees what is pressed in the menu
 static void *menu_memory(size_t sz, size_t align, long *phys);
 static void *g_menu_va = NULL;             // the bitmaps menu_memory gave, until menu_rest gives them back
 static long g_menu_phys = 0;
@@ -15297,7 +15297,8 @@ typedef struct {
     uint8_t  rx, ry;
     uint8_t  l2, r2;
     uint16_t pad0;
-    uint8_t  motion_touch_rest[0x44];
+    uint8_t  motion_touch[0x40];
+    uint8_t  connected, rest[3];
     uint64_t timestamp;
     uint8_t  tail[0x20];
 } __attribute__((packed)) PadDataRaw;
@@ -16054,6 +16055,7 @@ static uint64_t g_combo_t = 0, g_pad_last_ts = 0, g_pad_rep_t = 0;
 static volatile uint64_t g_pad_answer_until = 0;   // pad_keep.h: cross or circle has answered for a new output rate just now
 static volatile uint64_t g_pad_menu_t = 0;         // the menu's own last read of the pad, on this thread
 static volatile int g_pad_menu_tid = -1;
+static volatile int32_t g_pad_menu_h = -1;         // the pad it reads: the game's own handle of the first player's
 static uint32_t g_pad_prev_nav = 0, g_pad_last_raw = 0;
 static int g_combo_fired = 0;
 static volatile int g_in_pad_tid[HOOK_GUARD_SLOTS];
@@ -16125,9 +16127,17 @@ static void pad_menu_real(const PadDataRaw *latest)
     uint32_t raw_btn = latest->buttons;
     const uint32_t combo = menu_combo_sanitize(g_cfg.menu_combo);   // buttons held together (table only, default L3+R3)
     uint64_t now = sceKernelGetProcessTime();
+    static int there;          // the pad has said that it is connected since the menu was opened
 
-    if (g_menu_open) {
+    if (!g_menu_open) there = 0;
+    else {
         const uint32_t flips = g_flips + g_vo_submit_flips;
+        if (latest->connected) there = 1;
+        else if (there) {   // switched off, or its battery is empty: nobody can close it
+            g_menu_open = 0;
+            lg("menu closed: its pad is gone\n");
+            return;
+        }
         if (!cv_osd_pipeline_ok() || __atomic_load_n(&g_vov_state, __ATOMIC_ACQUIRE) != 1) {
             g_menu_open = 0;
             return;
@@ -16246,7 +16256,7 @@ static void pad_menu_real(const PadDataRaw *latest)
             }
         }
         g_osd_toast_until = now + 2500000ull;
-        lg("menu closed (reads of the game through the pad hook so far: state %u read %u)\n", g_pad_calls[0], g_pad_calls[1]);
+        lg("menu closed (reads of the game through the pad hook so far: state %u read %u, this pad %s)\n", g_pad_calls[0], g_pad_calls[1], g_pad_game_t ? "among them" : "never");
         return;
     }
     // g_menu_sel walks the visible rows only (opt_menu_rows: of the MENU_NROWS rows, those that apply to the current
@@ -16360,6 +16370,7 @@ static void *pad_poll_thread(void *arg)
             handle = scePadGetHandle(uid, 0, 0);
             if (handle < 0) { sceKernelUsleep(1000000); continue; }
             lg("pad poll: handle %d\n", (int)handle);   // never the user number (private)
+            __atomic_store_n(&g_pad_menu_h, handle, __ATOMIC_RELEASE);
             errs = 0;
         }
         PadDataRaw st;
@@ -16373,7 +16384,7 @@ static void *pad_poll_thread(void *arg)
         } else if (++errs > 60) {
             lg("pad poll: read error 0x%08x, re-acquiring handle\n", (unsigned)r);
             g_menu_open = 0;   // nobody can work it
-            handle = -1;
+            handle = g_pad_menu_h = -1;
             sceKernelUsleep(1000000);
         }
     }

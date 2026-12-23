@@ -272,6 +272,11 @@ int main(void)
         CHECK(!m || st == OPT_RM_HIDDEN || opt_render(&o).why[0]);
         CHECK((opt_render(&o).st == OPT_ACTIVE) == !!strstr(opt_render(&o).why, "it works"));
     }
+    for (int nx = 1; nx <= 3; nx++) for (int d60 = 0; d60 < 2; d60++) for (int hz = 60; hz <= 120; hz += 60) for (int out = 60; out <= 120; out += 60) for (int row = 0; row <= OPT_ROW_LOCK + 1; row++) {
+        OptState o; memset(&o, 0, sizeof(o)); o.framegen = 1; o.fg_next = nx; o.detected_60fps = d60; o.target_hz = hz; o.out_hz = out; o.fps_lock = 60; o.game_vectors = o.hud_protect = o.force_fg = 1; o.fg_mult = 3;
+        const int own = opt_wants_restart(opt_row_stat(&o, OPT_ROW_FG));
+        CHECK(own == (nx == 1 && !(d60 && hz == 60 && out == 60)) && (!opt_wants_restart(opt_row_stat(&o, row)) || own)); if (row == OPT_ROW_MULT) CHECK(opt_wants_restart(opt_row_stat(&o, row)) == own);
+    }
     for (int st = OPT_UC_HIDDEN; st <= OPT_UC_FILE; st++) for (int m = 0; m < 2; m++) for (int b = 0; b < 2; b++) {
         OptState o; memset(&o, 0, sizeof(o)); o.uncap_auto = m; o.uc = st; o.uc_boot = b;
         const int live = st == OPT_UC_HIDDEN || st == OPT_UC_FILE || (m && (st == OPT_UC_NONE || st == OPT_UC_FREE));

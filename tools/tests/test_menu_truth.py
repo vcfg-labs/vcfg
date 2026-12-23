@@ -47,6 +47,10 @@ CASES = [
     ("s.fg_next = 1; s.game_vectors = 0;", "GV", "OFF", ""),
     ("s.fg_next = 1; s.hud_protect = 0;", "HUD", "OFF", ""),
     ("s.fg_next = 1; s.fg_mult = 2;", "MULT", "READY", "after the restart"),
+    # ... and a restart that would not bring it is not offered (review 9A, 4: the rows asked for one again and again)
+    ("s.fg_next = 2; s.fg_mult = 2;", "MULT", "READY", "fg comes later"), ("s.fg_next = 2;", "FG_VER", "READY", "fg comes later"), ("s.fg_next = 2; s.game_vectors = 1;", "GV", "READY", "fg comes later"),
+    ("s.fg_next = 3; s.fg_mult = 2;", "MULT", "INERT", "fg inert"), ("s.fg_next = 3; s.hud_protect = 1;", "HUD", "INERT", "fg inert"), ("s.fg_next = 3; s.force_fg = 0;", "FORCE", "OFF", ""),
+    ("s.fg_next = 1; s.detected_60fps = 1; s.target_hz = 60; s.fg_mult = 2;", "MULT", "INERT", "fg inert"), ("s.fg_next = 1; s.detected_60fps = 1; s.target_hz = 120; s.fg_mult = 2;", "MULT", "READY", "after the restart"),
     # Render scale: nothing says that it works, or that it never will, while the start is still looking or the game undoes it
     ("s.render_mode = 3; s.rm_boot = 3; s.rm = OPT_RM_ON;", "RENDER", "ACTIVE", "it works: the game draws 1280x720"),
     ("s.render_mode = 3; s.rm_boot = 3; s.rm = OPT_RM_BACK;", "RENDER", "INERT", "the game changes it back, try another"),
@@ -70,11 +74,15 @@ CASES = [
     ("s.target_hz = 120; s.out_hz = 60; g_hz_apply_req = 1; PENDING", "HZ", "READY", "press x to switch"),
     ("s.target_hz = 120; s.out_hz = 120; g_menu_open = 1; g_cfg.target_hz = 60; PENDING", "HZ", "READY", "press x to switch"),
     ("s.target_hz = 60; s.out_hz = 60; g_hz_apply_req = 1; PENDING", "HZ", "OFF", ""),
+    ("s.target_hz = 60; s.out_hz = 60; g_menu_open = 1; g_cfg.target_hz = 120; PENDING", "HZ", "OFF", ""),   # 120 was saved and a start did not ask for it: the display runs 60 already (review 9A, answer 5)
+    ("s.target_hz = 60; s.out_hz = 120; g_menu_open = 1; g_cfg.target_hz = 120; PENDING", "HZ", "READY", "press x to switch"),
     ("s.target_hz = 120; s.out_hz = 60; s.hz_err = 1; PENDING", "HZ", "INERT", "display refused, x asks again"),   # was "display unsupported": seen on one that had run 120 Hz minutes before
     ("s.target_hz = 120; s.out_hz = 60; s.hz_err = 2; PENDING", "HZ", "READY", "not set at start, x tries it"),
 ]
 PENDING = re.search(r"    (s->hz_pending = .*;)\n", MAIN)[1]
 BROKEN = [
+    ("a restart that brings nothing", "return f.st != OPT_READY ? opt_stat(OPT_INERT, \"fg inert\") : opt_stat(OPT_READY, opt_wants_restart(f) ? \"after the restart\" : \"fg comes later\");", "(void)f; return opt_stat(OPT_READY, \"after the restart\");"),
+    ("a switch from 60 to 60", "if (s->hz_pending && (thz > 60 || ohz > 60))", "if (s->hz_pending)"),
     ("HUD protection says it works on the own flow", "if (s->canvas_mode && s->active_ver != 2 && s->cv_gv_state < 3)", "if (0)"),
     ("2.37 blames the layout for the vectors", 'if (s->cv_gv_state >= 2) return opt_stat(OPT_LIMITED, "game vectors', 'if (0) return opt_stat(OPT_LIMITED, "game vectors'),
     ("the FPS lock keeps quiet", "    case OPT_ROW_LOCK: return opt_lock(s);\n", ""),

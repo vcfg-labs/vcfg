@@ -12,8 +12,8 @@
 // On the game's thread there is nothing but pad_keep: the work of the menu stays on the menu's own thread. While the menu is on the
 // screen the game reads a pad that nobody touches. Buttons that are down when it closes stay hidden until they are let go, one by one;
 // every other one is the game's at once. The same for cross and circle that answer the question about a new output rate behind a closed
-// menu. Nothing is hidden without a menu on the screen (pad_menu_real closes a menu that no frame carries), nor when the menu's own
-// thread has not read the pad for PAD_ALIVE_US.
+// menu. Nothing is hidden without a menu on the screen (pad_menu_real closes a menu that no frame carries, or whose pad is gone), nor when
+// the menu's own thread has not read the pad for PAD_ALIVE_US, nor of any pad but the one the menu is worked with.
 //
 // A start that ends before the game has read its pad through the hook for PAD_HOLDS_US counts against it, and the note is on the disk
 // first: after PAD_TRIES of them in a row the hook is left out of this game, until a new version of the plugin or RETRY in the app.
@@ -23,21 +23,15 @@
 #define PAD_TRIES 2
 
 /* pad keep core (pure: tools/tests/test_menu_pad.py) */
-typedef struct { volatile int32_t used, handle; uint32_t shows, down, held; int menu; } PadKeep;
-static PadKeep g_pad_keep[8];
-static PadKeep *pad_keep_of(int32_t handle)
-{
-    for (int i = 0; i < 8; i++) if (__atomic_load_n(&g_pad_keep[i].used, __ATOMIC_ACQUIRE) == 2 && g_pad_keep[i].handle == handle) return &g_pad_keep[i];
-    for (int i = 0; i < 8; i++) {
-        int32_t none = 0;
-        if (!__atomic_compare_exchange_n(&g_pad_keep[i].used, &none, 1, 0, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) continue;
-        g_pad_keep[i].handle = handle;
-        g_pad_keep[i].shows = g_menu_shows;
-        __atomic_store_n(&g_pad_keep[i].used, 2, __ATOMIC_RELEASE);
-        return &g_pad_keep[i];
-    }
-    return NULL;
-}
+// Only for the pad the menu is worked with (pad_game_read): another player keeps his. All that is remembered of it is one word that changes in one piece, for
+// a game may read its pad on two threads: bits 0 to 23 the buttons that are hidden until they are let go, 24 to 47 what was down at the last read,
+// 48 to 61 g_menu_shows then, 62 the menu was there, 63 there has been a read. Nobody waits here: a thread of the game that waited for
+// another one might stand still for good. A word that will not change in four tries: the buttons go to the game.
+#define PK_BTN 0xFFFFFFull
+#define PK_SHOWS (0x3FFFull << 48)
+#define PK_MENU (1ull << 62)
+#define PK_READ (1ull << 63)
+static volatile uint64_t g_pad_word;
 static void pad_neutral(PadDataRaw *p, int n)   // connected, and nobody touches it; the system's own mark for "not for the game" stays
 {
     for (int i = 0; i < n; i++) {
@@ -46,29 +40,34 @@ static void pad_neutral(PadDataRaw *p, int n)   // connected, and nobody touches
         p[i].l2 = p[i].r2 = 0;
     }
 }
-static void pad_keep(int32_t handle, PadDataRaw *p, int n, uint64_t now)
+static uint64_t pad_hide(uint64_t was, PadDataRaw *p, int n, uint32_t ask, int put)   // the word after these states; put: they are changed too
 {
-    PadKeep *k = pad_keep_of(handle);
+    uint32_t held = (uint32_t)(was & PK_BTN), down = (uint32_t)(was >> 24 & PK_BTN);
+    for (int i = 0; i < n; i++) {
+        const uint32_t b = p[i].buttons & (uint32_t)PK_BTN;
+        held = (held | (b & ~down & ask)) & b;
+        down = b;
+        if (!put) continue;
+        p[i].buttons &= ~held;
+        if (held & PAD_L2) p[i].l2 = 0;
+        if (held & PAD_R2) p[i].r2 = 0;
+    }
+    return (uint64_t)down << 24 | held;
+}
+static void pad_keep(PadDataRaw *p, int n, uint64_t now)
+{
     const int menu = g_menu_open && g_menu_seen && (int64_t)(now - __atomic_load_n(&g_pad_menu_t, __ATOMIC_ACQUIRE)) < (int64_t)PAD_ALIVE_US;   // it may be newer than now
-    const uint32_t shows = __atomic_load_n(&g_menu_shows, __ATOMIC_ACQUIRE);
-    if (!k) { if (menu) pad_neutral(p, n); return; }   // a ninth pad
-    if (menu || k->menu || k->shows != shows) {   // it is there, or it was since the last read: what is down now was meant for the menu
-        k->menu = menu;
-        k->shows = shows;
-        k->down = p[n - 1].buttons & 0x7FFFFFFFu;
-        k->held = k->down;
-        pad_neutral(p, n);
+    const uint64_t shows = (uint64_t)__atomic_load_n(&g_menu_shows, __ATOMIC_ACQUIRE) << 48 & PK_SHOWS;
+    const uint32_t ask = __atomic_load_n(&g_hz_confirm_until, __ATOMIC_ACQUIRE) > now || g_pad_answer_until > now ? PAD_CROSS | PAD_CIRCLE : 0u;
+    for (int tries = 0; tries < 4; tries++) {
+        uint64_t was = __atomic_load_n(&g_pad_word, __ATOMIC_ACQUIRE);
+        const int turn = menu || (was & PK_MENU) || ((was & PK_READ) && ((was ^ shows) & PK_SHOWS));   // it is there, or it was since the last read: what is down now was meant for the menu
+        const uint64_t b = p[n - 1].buttons & PK_BTN, is = PK_READ | (menu ? PK_MENU : 0u) | shows | (turn ? b << 24 | b : pad_hide(was, p, n, ask, 0));
+        if (!__atomic_compare_exchange_n(&g_pad_word, &was, is, 0, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) continue;
+        if (turn) pad_neutral(p, n); else (void)pad_hide(was, p, n, ask, 1);
         return;
     }
-    const uint32_t ask = __atomic_load_n(&g_hz_confirm_until, __ATOMIC_ACQUIRE) > now || g_pad_answer_until > now ? PAD_CROSS | PAD_CIRCLE : 0u;
-    for (int i = 0; i < n; i++) {
-        const uint32_t b = p[i].buttons & 0x7FFFFFFFu;
-        k->held = (k->held | (b & ~k->down & ask)) & b;
-        k->down = b;
-        p[i].buttons &= ~k->held;
-        if (k->held & PAD_L2) p[i].l2 = 0;
-        if (k->held & PAD_R2) p[i].r2 = 0;
-    }
+    if (menu) pad_neutral(p, n);
 }
 /* end pad keep core */
 
@@ -119,17 +118,20 @@ typedef int32_t (*PadImplState)(int32_t, void *, int32_t);            // the thu
 typedef int32_t (*PadImplRead)(int32_t, void *, int32_t, int32_t);    // (handle, data, count, ext flag)
 static uintptr_t g_padimpl_s, g_padimpl_r;      // set when the function was a thunk: called directly, no trampoline
 static uint8_t g_padsave_s[16], g_padsave_r[16];   // the thunk's bytes, put back at unload
-static volatile uint64_t g_pad_game_first;      // the first read of the game that came through a hook
+static volatile uint64_t g_pad_read_first, g_pad_read_t;   // the first and the last read of the game that came through a hook, of any pad
 
 // A read of the game. Test builds: the real pad is recorded before anything is taken out of it, and a replayed route replaces it after:
 // the menu always works from the real pad, never from a route.
 static void pad_game_read(int32_t handle, PadDataRaw *pkts, int count)
 {
     const uint64_t now = sceKernelGetProcessTime();
-    if (!g_pad_game_first) g_pad_game_first = now;
-    __atomic_store_n(&g_pad_game_t, now, __ATOMIC_RELEASE);
+    if (!g_pad_read_first) g_pad_read_first = now;
+    __atomic_store_n(&g_pad_read_t, now, __ATOMIC_RELEASE);
     REM_REC(handle, pkts, count);
-    pad_keep(handle, pkts, count, now);
+    if (g_padhook_s && g_padhook_r && handle == g_pad_menu_h) {
+        __atomic_store_n(&g_pad_game_t, now, __ATOMIC_RELEASE);
+        pad_keep(pkts, count, now);
+    } else if (now - g_pad_game_t > 2000000ull && now > g_pad_game_t) g_pad_game_t = 0;   // it has gone over to another handle: the menu says so again
     REM_PLAY(handle, pkts, count);
     REM_AUTO(pkts, count);
 }
@@ -232,34 +234,47 @@ static int padhook_may(void)
 }
 static void padhook_holds(void)   // the menu's thread
 {
-    const uint64_t last = __atomic_load_n(&g_pad_game_t, __ATOMIC_ACQUIRE);
-    if (g_pad_tries < 0 || !last || last - g_pad_game_first < PAD_HOLDS_US) return;
+    const uint64_t last = __atomic_load_n(&g_pad_read_t, __ATOMIC_ACQUIRE);
+    if (g_pad_tries < 0 || !last || last - g_pad_read_first < PAD_HOLDS_US) return;
     g_pad_tries = -1;
     pad_note(-1);
 }
 /* end pad note core */
+// Can this function be taken? Nothing is written: its first bytes can be read, are of a form padhook_try knows, and their page opens.
+static int padhook_fit(uintptr_t fn, uint8_t xor_modrm, char *hex, char *why, size_t whyn)
+{
+    int64_t disp = 0;
+    size_t len = 0, at = 0;
+    snprintf(why, whyn, "not resolved or not readable");
+    if (!fn || !vcfg_va_readable(fn, 32)) return 0;
+    padhook_hex(fn, hex, 36);
+    const int bad = padhook_thunk((const uint8_t *)fn, xor_modrm, &disp) ? 0 : padhook_prologue_bad((const uint8_t *)fn, 14, &len, &at);
+    snprintf(why, whyn, bad ? "not a form that can be taken, reason %d at +%u" : "fits", bad, (unsigned)at);
+    if (bad) return 0;
+    if (sceKernelMprotect((void *)fn, 32, VM_PROT_ALL) == 0) return 1;
+    snprintf(why, whyn, "its page cannot be made writable");
+    return 0;
+}
 // plugin_load, right after the other hooks: the game has not started reading the pad yet, so no thread runs the first bytes of these
 // functions while they are rewritten. No lg() here: its file needs the C library, which is not ready yet (boot_stage.h)
 static void padhook_install(void)
 {
-    if (!padhook_may()) return;
     uintptr_t fs = (uintptr_t)scePadReadState, fr = (uintptr_t)scePadRead;
-    char hs[36], hr[36], ws[64], wr[64];
-    padhook_hex(fs, hs, sizeof(hs)); padhook_hex(fr, hr, sizeof(hr));
-    int ok_s = padhook_try(&Detour_scePadReadState, fs, (void *)&padhook_read_state, "scePadReadState", ws, sizeof(ws),
-                           0xD2u, &g_padimpl_s, g_padsave_s);
-    int ok_r = padhook_try(&Detour_scePadRead, fr, (void *)&padhook_read, "scePadRead", wr, sizeof(wr),
-                           0xC9u, &g_padimpl_r, g_padsave_r);
-    g_padhook_s = ok_s; g_padhook_r = ok_r;
-    if (ok_s || ok_r)
-        STAGE("PADHOOK: hooked%s%s%s%s%s%s: presses in the menu are not the game's (\"0\" in pad_hook: off); "
-           "first bytes were ReadState %s Read %s",
-           ok_s ? " scePadReadState (" : "", ok_s ? ws : "", ok_s ? ")" : "", ok_r ? " scePadRead (" : "", ok_r ? wr : "", ok_r ? ")" : "",
-           hs, hr);
-    if (!ok_s || !ok_r)
-        STAGE("PADHOOK: REFUSED%s%s%s%s%s%s; first bytes: ReadState %s Read %s",
-           ok_s ? "" : " scePadReadState (", ok_s ? "" : ws, ok_s ? "" : ")", ok_r ? "" : " scePadRead (", ok_r ? "" : wr,
-           ok_r ? "" : ")", hs, hr);   // in the start's own file too: how the library begins on a firmware not seen yet
+    char hs[36] = "(none)", hr[36] = "(none)", ws[64], wr[64];
+    // both or none: with one of them a game that uses the other sees half of what is pressed, and the menu could not tell
+    const int fit = padhook_fit(fs, 0xD2u, hs, ws, sizeof(ws)) & padhook_fit(fr, 0xC9u, hr, wr, sizeof(wr));
+    if (!fit) {   // nothing was touched, so it is no start that counts. In the start's own file: how the library begins on a firmware not seen yet
+        STAGE("PADHOOK: REFUSED scePadReadState (%s) scePadRead (%s); first bytes: ReadState %s Read %s", ws, wr, hs, hr);
+        return;
+    }
+    if (!padhook_may()) return;
+    g_padhook_s = padhook_try(&Detour_scePadReadState, fs, (void *)&padhook_read_state, "scePadReadState", ws, sizeof(ws), 0xD2u, &g_padimpl_s, g_padsave_s);
+    if (g_padhook_s) g_padhook_r = padhook_try(&Detour_scePadRead, fr, (void *)&padhook_read, "scePadRead", wr, sizeof(wr), 0xC9u, &g_padimpl_r, g_padsave_r);
+    else if (g_pad_tries > 0) pad_note(g_pad_tries - 1);
+    if (g_padhook_s && g_padhook_r)
+        STAGE("PADHOOK: hooked scePadReadState (%s) scePadRead (%s): presses in the menu are not the game's (\"0\" in pad_hook: off); "
+           "first bytes were ReadState %s Read %s", ws, wr, hs, hr);
+    else STAGE("PADHOOK: REFUSED%s scePadReadState (%s) scePadRead (%s)", g_padhook_s ? " in half" : "", ws, g_padhook_s ? wr : "not tried");
 }
 static void padhook_remove(void)   // plugin_unload: the pad library must not keep a jump into a plugin that is going away
 {
