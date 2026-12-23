@@ -282,7 +282,7 @@ def pacing(exe: pathlib.Path, full: bool = True) -> list:
                 for lock in range(60, 15, -5):
                     kw = dict(fps_lock=lock, vout=vout, **(dict(mult=mult) if mult else dict(fg=0)))
                     r, fps = go(hz, fast, **kw)
-                    m = 2 if mult == 3 and lock >= 50 else mult or 1     # the 60 -> 120 regime takes x2 for a 60 fps game
+                    m = mult or 1                                        # x3 stays x3 in a 60 fps game too (it was x2 there: the player's choice counts)
                     top = min(lock, hz / m)
                     if lock == 60:
                         free = fps

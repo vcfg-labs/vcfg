@@ -149,6 +149,7 @@ static char g_title_id[16] = "CUSA00411";
    overlay asked for by request), 2bc964e (1080p mid on a Pro), d612c59 (Pro watchdog) */
 static volatile int g_out_hz = 60;
 static uint32_t fg_eff_mult_now(void) {{ return 2; }}
+static volatile int g_st_fg_on = 1;                  /* main.c: frames are being generated */
 static int g_is_neo = 0, g_vov_req = 0, g_vov_state = 0, g_cv_c236 = 0, cv_c236_user_off = 0;
 static uint32_t cv_last_seq = 0, cv_last_used_c236 = 0;
 static int g_mid1080 = 0;

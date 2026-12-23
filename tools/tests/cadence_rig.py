@@ -88,13 +88,14 @@ static int on_screen = -1;
 static int64_t last_flip_vb = -100, flip_count, flip_time;
 
 /* ---- GPU: one ring ---- */
-typedef struct { int frame, game_buf, nm, mids[3], stage, part; int64_t game_ns, canvas_ns, left; } Job;
+typedef struct { int frame, game_buf, nm, mids[3], stage, part; int64_t game_ns, canvas_ns, write_ns, left, stall; } Job;   /* write_ns: the passes that write the generated frames, the last ones */
 #define JMAX 64
 static Job jq[JMAX];
 static int jr, jw;
 static int64_t gpu_done_frame = -1;
 static int64_t done_t[1 << 16];
 static uint64_t stall_ns;                    /* our WaitFlipDone held the ring */
+static volatile uint32_t cv_lp_frame_us, cv_lp_fence_us;   /* canvas_harvest: the last finished canvas frame */
 
 static int buf_busy(int b, int frame)         /* WaitFlipDone in frame's DCB: only flips queued before it count */
 {
@@ -111,11 +112,17 @@ static void gpu_step(int64_t dt)
             int64_t u = j->left < dt ? j->left : dt;
             j->left -= u; dt -= u;
             if (j->left > 0) return;
+            j->stage = 4; j->left = j->canvas_ns - j->write_ns;
+        }
+        if (j->stage == 4) {                     /* the passes before them wait for no buffer */
+            int64_t u = j->left < dt ? j->left : dt;
+            j->left -= u; dt -= u;
+            if (j->left > 0) return;
             j->stage = 2;
         }
         if (j->stage == 2) {
-            for (int i = 0; i < j->nm; i++) if (buf_busy(j->mids[i], j->frame)) { stall_ns += (uint64_t)dt; return; }
-            j->stage = 3; j->left = j->canvas_ns;
+            for (int i = 0; i < j->nm; i++) if (buf_busy(j->mids[i], j->frame)) { stall_ns += (uint64_t)dt; j->stall += dt; return; }
+            j->stage = 3; j->left = j->write_ns;
         }
         if (j->stage == 3) {
             int64_t u = j->left < dt ? j->left : dt;
@@ -125,13 +132,14 @@ static void gpu_step(int64_t dt)
             for (int i = 0; i < qn; i++) if (q[i].frame == j->frame) q[i].ready = 1;
             gpu_done_frame = j->frame;
             done_t[j->frame & 0xFFFF] = T;
+            if (j->nm) { cv_lp_frame_us = (uint32_t)(j->canvas_ns / 1000); cv_lp_fence_us = (uint32_t)(j->stall / 1000); }
             jr++;
         }
     }
 }
 
 /* ---- state of main.c the extracted code reads ---- */
-static struct { int framegen, fps_lock, fg_mult, target_hz, pace_order, dbg_rec_shift, present_copy, preset; } g_cfg;
+static struct { int framegen, fps_lock, fg_mult, target_hz, pace_order, dbg_rec_shift, present_copy, preset, render_mode; } g_cfg;
 static uint64_t g_freq = 1000000000ull;
 static volatile int g_out_hz = 60;
 static struct { int on, lock, route; } g_ff;   /* Force FG: the lock is set for it, the player's own values are kept here */
@@ -189,7 +197,7 @@ static uint8_t *g_gpu = (uint8_t *)gpu_mem;
 
 /* ---- the game that runs now ---- */
 static int cur_frame, cur_nm, first_flip, cur_mid_buf[3];
-static int64_t cur_game_ns, cost_ns[4];
+static int64_t cur_game_ns, cost_ns[4], write_ns[4];
 static int nbuf_game = 3;
 
 static uint64_t sceKernelGetProcessTime(void) { return (uint64_t)(T / 1000); }
@@ -264,7 +272,10 @@ static void pace_hz(uint32_t hz);
 static void pace_30(void) { pace_hz(30); }
 static uint64_t g_cc_off_rel;
 #define CV_GOV_FULL 0u
-static uint32_t cv_gov_tier;
+#define CV_GOV_CHEAP 2u
+static volatile uint32_t cv_gov_more;        /* multiplier Auto to the governor */
+static uint32_t cv_gov_tier; static int cv_need_cold;
+static void cv_gov_reset(void) { cv_gov_tier = 0u; }
 static volatile uint32_t cv_plan_multi;
 static int no_vec;                           /* 1: a title without game vectors */
 static int cv_gov_no_vec(void) { return no_vec; }
@@ -396,6 +407,7 @@ static void push_job(int game_buf)   /* cur_nm 0: a native frame */
     j->frame = cur_frame; j->game_buf = game_buf; j->nm = cur_nm;
     for (int i = 0; i < cur_nm; i++) j->mids[i] = cur_mid_buf[i];
     j->game_ns = cur_game_ns; j->canvas_ns = cost_ns[cur_nm];
+    j->write_ns = write_ns[cur_nm] && write_ns[cur_nm] < j->canvas_ns ? write_ns[cur_nm] : j->canvas_ns;
     if (early) { j->part = 2; j->game_ns = 0; }
 }
 static void push_game_job(int game_buf)
@@ -429,7 +441,7 @@ static int32_t vo_submit_flip_raw(int32_t h, int32_t index, uint32_t mode, int64
 static int canvas_wait_screen(uint32_t slot, uint32_t seq)
 {
     (void)slot; (void)seq;
-    int64_t end = T + 16683000;
+    int64_t end = T + @WAIT_SCREEN@;
     while (gpu_done_frame < cur_frame && T < end) sceKernelUsleep(50);
     return gpu_done_frame >= cur_frame;
 }
@@ -538,6 +550,8 @@ int main(int argc, char **argv)
     int inflight = (int)A("inflight", 2);
     int64_t lim = (int64_t)(A("limit_us", 0) * 1000);
     cost_ns[1] = (int64_t)(A("c1", 5200) * 1000); cost_ns[2] = (int64_t)(A("c2", 4000) * 1000); cost_ns[3] = (int64_t)(A("c3", 8300) * 1000);
+    /* w1..w3: how much of c1..c3 waits for the buffers; 0 = all of it */
+    write_ns[1] = (int64_t)(A("w1", 0) * 1000); write_ns[2] = (int64_t)(A("w2", 0) * 1000); write_ns[3] = (int64_t)(A("w3", 0) * 1000);
     for (int i = 0; i < 16; i++) g_buf[i] = 0x100000ull * (uint64_t)(i + 1);
     @SETUP@
     use_c236 = (uint32_t)A("c236", 0);
@@ -639,11 +653,14 @@ def source(root: pathlib.Path = ROOT) -> str:
         fns += [func(m, x) for x in ("static uint32_t slotplan_pair(", "static uint32_t slotplan_mid(",
                                      "static void slotplan_built(", "static void slotplan_pace(")]
     fns.append(func(m, "static int pacefix_pre_auto(void)\n{"))
+    fns.insert(0, "static int player_lock(void);")
     lock = "static void lock_hold(int32_t handle, uint32_t flips)" in m      # LOCK60: the player's FPS lock, at the end of both hooks
     if lock:
         fns.append(func(m, "static int player_lock(void)"))
         fns.insert(0, "static void lock_even(void);" if "static void lock_even(void)" in m else "")
         fns.append(between(m, "// The player's FPS lock (pace_policy.h), at the end of both flip hooks", '#include "mids_live.h"'))
+    if "static void auto_mult_frame(" in m:                                 # multiplier Auto
+        fns.append(func(m, "static void auto_mult_frame("))
     fns.insert(0, between(m, "/* hfr60 regime core */", "/* end hfr60 regime core */"))
     gnm_canvas = between(m, "                if (g_canvas_mode) {\n                    if (can_fg8 && want_fg) {",
                          "                } else if (can_fg8 && want_fg) {", fi)
@@ -659,8 +676,10 @@ def source(root: pathlib.Path = ROOT) -> str:
     tables = "".join(re.findall(r"^    static const uint32_t k_ft\w+\[2\] = .*?;\n", cl, re.M))
     phase = between(cl, "        uint32_t ft_fl = (ft_mode << 16)", "#endif", cl.index("#ifdef CV_FT_CTRL\n        uint32_t ft_fl"))
     native = between(cl, "canvas_scene_texture(t + 16, n_mids_out == 3u", ";") + ";"
+    am = '#include "auto_mult.h"\n' if (s / "auto_mult.h").exists() else ""
     rep = {
-        "@INCLUDES@": f'#include "slot_plan.h"\n#define FG_MULT_AUTO {_defs(_read(s / "opt_status.h"), "FG_MULT_AUTO")}' if (s / "slot_plan.h").exists() else "",
+        "@INCLUDES@": f'#include "slot_plan.h"\n{am}#define FG_MULT_AUTO {_defs(_read(s / "opt_status.h"), "FG_MULT_AUTO")}' if (s / "slot_plan.h").exists() else "",
+        "@WAIT_SCREEN@": "(g_out_hz >= 100 ? 33366000 : 16683000)" if "< 12500u ? 33366u : 16683u" in cl else "16683000",
         "@PLL_LEAD@": _defs(m, "PLL_LEAD_US"), "@PLL_LATCH@": _defs(m, "PLL_LATCH_US"),
         "@FT_CTRL@": _defs(plan, "CV_FT_CTRL"), "@FT_MID0@": _defs(plan, "CV_FT_MID0"), "@FT_MID1@": _defs(plan, "CV_FT_MID1"),
         "@PHASE_FUNCS@": func(cl, "static void canvas_set_phases(") if canvas_pair else "",

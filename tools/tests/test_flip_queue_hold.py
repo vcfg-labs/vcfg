@@ -52,12 +52,13 @@ class TestFlipQueueHold(unittest.TestCase):
                 self.assertLess(m["lat"], age, what)
 
     def test_the_60_regime_still_starts(self) -> None:
-        """x2 / x3 without the 30 lock: the wait counts as a hold, so a game that can do 60 goes 60 -> 120."""
+        """x2 without the 30 lock: the wait counts as a hold, so a game that can do 60 goes 60 -> 120. x3 went there as well; it
+        is the player's choice now and stays 40 + 80 (test_multiplier.py)."""
         for name, tr in {**FAST, "own 60 fps limiter": load(16700, 3000)}.items():
-            for mult in (2, 3):
+            for mult, fps in ((2, 59.94), (3, 39.96)):
                 r, m = self.go(tr, mult=mult)
-                self.assertEqual((r.end["regime"], r.end["busy"]), (1, 0), (name, mult))
-                self.assertAlmostEqual(m["fps"], 59.94, delta=0.15, msg=(name, mult))
+                self.assertEqual((r.end["regime"], r.end["busy"]), (int(mult == 2), 0), (name, mult))
+                self.assertAlmostEqual(m["fps"], fps, delta=0.15, msg=(name, mult))
 
     def test_never_more_than_six_flips(self) -> None:
         for hz in (100, 120):

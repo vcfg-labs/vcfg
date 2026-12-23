@@ -212,7 +212,7 @@ static void start(int nm, size_t one, size_t free_mb)
     sim_reset_vo();
     g_sim_usleep_cb = NULL;
     memset(&g_ml, 0, sizeof(g_ml)); memset((void *)g_buf, 0, sizeof(g_buf)); memset(g_scan_lin_add, 0, sizeof(g_scan_lin_add));
-    g_ml_n = g_ml_step = g_ml_lock = g_ml_row = g_ml_no = g_ml_backs = g_ml_add = 0; g_ml_at = g_ml_back_at = 0; g_ml_back_t = g_ml_look_t = 0; g_ml_waited = g_ml_f0_have = 0;
+    g_ml_asked = 1; g_ml_n = g_ml_step = g_ml_lock = g_ml_row = g_ml_no = g_ml_backs = g_ml_add = 0; g_ml_at = g_ml_back_at = 0; g_ml_back_t = g_ml_look_t = 0; g_ml_waited = g_ml_f0_have = 0;
     g_canvas_mode = 1; g_cfg.framegen = 1; g_cfg.fg_mult = 2; g_cfg.fps_lock = 0; g_fg_off = 0; g_out_hz = 60; g_slotplan = 0;
     g_hfr_60_regime = 0; cv_gov_nm_cap = 0; g_mid_lru.n = 0; g_mem_hibernating = 0; g_fg_submitting = 0; g_hib_sub_vain = 0;
     g_handle = 1; g_ngame = 3; g_game_idx_hi = 3; g_og2_active = 0; g_safe_active = 1; g_gpu_state = 1; g_scan_lin = 0; g_scan_lin_lo = g_scan_lin_hi = 0;
@@ -390,6 +390,13 @@ static void test_memory(void)
     start(1, ONE, 8);
     g_out_hz = 120; g_cfg.fg_mult = FG_MULT_AUTO; g_slotplan = 4;
     ASSERT(play(40) == 1 && g_nmid == 1 && g_ml_row == OPT_ML_NOMEM && dm_free() == 8u << 20);
+    /* without the planner Auto asks for buffers when it wants more than x2, and runs with the one there is room for */
+    start(1, ONE, 8);
+    g_out_hz = 120; g_cfg.fg_mult = FG_MULT_AUTO; g_am.mult = g_am_most = 2u;
+    ASSERT(play(5) == 1 && g_ml_row == OPT_ML_NONE && dm_free() == 8u << 20);
+    g_am.mult = g_am_most = 4u;
+    ASSERT(play(40) == 2 && g_nmid == 2 && g_ml_row == OPT_ML_NOMEM);
+    ok();
     /* the allocation itself fails although the size looked free */
     start(1, ONE, 64);
     play(1); g_out_hz = 120; g_cfg.fg_mult = 3; g_sim_alloc_fail = 1; g_sim_flex_avail = 64u << 20;   /* a scan-out never goes to FlexibleMemory */
@@ -427,6 +434,7 @@ static void test_refused(void)
     ASSERT(g_nmid == 1 && vo_regs == 0 && g_buf[14] == 0xB00000000ull);
     start(1, ONE, 64); g_ext_attr_slot = -1; g_out_hz = 120; g_cfg.fg_mult = 3; play(3);
     ASSERT(g_nmid == 1 && vo_regs == 0 && g_ml_row == OPT_ML_RESTART);
+    g_ml_asked = 3; play(1); ASSERT(g_ml_row == OPT_ML_NONE);   /* this start was made for them: a restart gets no more, the row must not ask for one */
     start(4, ONE, 64); g_out_hz = 120; g_cfg.fg_mult = 4;
     ASSERT(play(3) == 3 && vo_regs == 0 && g_ml_row == OPT_ML_NONE);
 }
@@ -643,10 +651,10 @@ static void test_want(void)
         g_cfg.fps_lock = lock[b % 4]; b /= 4;
         g_canvas_mode = b & 1; g_cfg.framegen = b >> 1 & 1; g_fg_off = b >> 2 & 1; g_slotplan = b >> 3 & 1 ? 4 : 0;
         g_hfr_60_regime = b >> 4 & 1; cv_gov_nm_cap = b >> 5 & 1; g_auto_route = b >> 6 & 1;
+        g_am.mult = g_am_most = 2u + (uint32_t)n % 3u;                /* multiplier Auto without the planner: what it wants */
         int w = ml_want(), used;
         g_nmid = 3;
         used = slotplan_on() ? 3 : (int)fg_eff_mult_now() - 1;
-        if (g_cfg.fps_lock == 20 && used > 1) continue;              /* 20 fps lock: x3 by the letter, not worth memory */
         ASSERT((w ? w : 1) == used);
         if (w) { g_nmid = w; ASSERT((slotplan_on() ? 3 : (int)fg_eff_mult_now() - 1) == w); }
         n++;
@@ -665,11 +673,11 @@ static void test_row(void)
             for (s.ml = 0; s.ml <= OPT_ML_GAME; s.ml++) {
                 s.fg_mult = M[m]; s.eff_mult = s.nmid == 2 && m == 1 ? 3 : 2;
                 OptStat o = opt_mult(&s);
-                ASSERT(strlen(o.why) > 4 && strlen(o.why) <= 26);
+                ASSERT(strlen(o.why) > 4 && strlen(o.why) <= 38);      /* was 26: the row's name no longer stands in front (opt_row_detail) */
                 const char *run = s.eff_mult == 3 ? "x3" : "x2";
                 if (s.ml == OPT_ML_WAIT) ASSERT(o.st == OPT_READY);
                 else ASSERT(o.st == OPT_LIMITED);
-                if (s.ml == OPT_ML_NOMEM || s.ml == OPT_ML_GAME) ASSERT(strstr(o.why, run));
+                ASSERT(!strncmp(o.why, run, 2));                       /* every one of them says what runs */
                 if (s.ml == OPT_ML_RESTART) ASSERT(strstr(o.why, "restart"));
             }
     s.fg_mult = 4; s.nmid = 3; s.eff_mult = 4; s.ml = 0;
@@ -972,6 +980,8 @@ def main():
         + PACE[PACE.index("// ---- the player's FPS lock ----"):PACE.index("// One frame under the lock")] + re.sub(r"#include [^\n]*\n|#pragma once\n", "", opt)
         + GLUE + P["lru"] + "static MidLru g_mid_lru;\n" + budget
         + "static volatile int g_slotplan; static volatile uint32_t g_sp_mult = 2u;\n"
+        + re.sub(r"#include [^\n]*\n|#pragma once\n", "", (SRC / "auto_mult.h").read_text(encoding="utf-8")) + "static AutoMult g_am; static volatile uint32_t g_am_most = 2u;\n"
+        + "static int player_lock(void) { return g_cfg.fps_lock > 0 ? g_cfg.fps_lock : 60; }\n"
         + fn(MAIN, "static int slotplan_on(void)\n{") + fn(MAIN, "static uint32_t fg_eff_mult_now(void)\n{")
         + fn(MAIN, "static uint32_t slotplan_mid(uint32_t j)\n{") + fn(MAIN, "static void slotplan_built(const uint32_t *mids_i, uint32_t n)\n{")
         + "static const char *f_text;\n#define LOG_DIR \"/x\"\n"
