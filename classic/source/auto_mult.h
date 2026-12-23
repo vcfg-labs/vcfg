@@ -89,7 +89,7 @@ static inline int auto_mult_step(AutoMult *a, const AutoIn *in, int picked)
         int32_t less = one * (AM_COST[run] - AM_COST[k]) + wait, o = (int32_t)own - (full ? less : 0);
         est = (int32_t)gpu - less;
         if (o > est) est = o;
-        if (est <= k * (int32_t)(in->vb_us - in->vb_us / 48u)) break;
+        if (est <= k * (int32_t)(in->vb_us - in->vb_us / 48u) || k == (int32_t)run) break;
     }
     if (k >= end) { if (a->calm) a->calm--; if (!a->calm) a->room = 0u; return 0; }
     if (a->calm < AM_CALM) a->calm++;
@@ -100,6 +100,6 @@ static inline int auto_mult_step(AutoMult *a, const AutoIn *in, int picked)
     a->est_us = est > 0 ? (uint32_t)est : 0u;
     a->from_us = pair;
     am_go(a, (uint32_t)k, in->now_us);
-    a->up_t = in->now_us;
+    if (k < (int32_t)run) a->up_t = in->now_us;                          // k == run: nothing changes on screen, no try
     return 1;
 }

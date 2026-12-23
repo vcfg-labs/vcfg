@@ -99,9 +99,40 @@ MAIN = r"""
     one(1u); ASSERT(cv_gov_tier == CV_GOV_CHEAP);
     src = 0u; play(2, 0); ASSERT(cv_gov_tier == CV_GOV_FULL && !(tiers >> CV_GOV_OFF & 1u));
     src = 1u; play(2, 0); ASSERT(cv_gov_tier == CV_GOV_CHEAP);
-    /* a step down while frames without vectors run under the vectors' verdict: never CHEAP without them */
-    one(0u); (void)cv_gov_down(CV_GOV_LITE, sim_now); one(1u); (void)cv_gov_down(CV_GOV_CHEAP, sim_now); one(0u);
-    ASSERT(cv_gov_tier == CV_GOV_LITE);
+    /* a step down on the vectors, then a frame without them: never CHEAP there */
+    (void)cv_gov_down(CV_GOV_CHEAP, sim_now); one(0u); ASSERT(cv_gov_tier == CV_GOV_LITE); one(1u); ASSERT(cv_gov_tier == CV_GOV_CHEAP);
+
+    /* the real build: vectors on FULL, a few frames of the own flow come too late for the game's next flip and step the own flow down.
+       The vectors stay on FULL */
+    canvas_forget_pool(); arm_std_mv();
+    for (int i = 0; i < 4; i++) run_one(33367u, 5300u, 8000u, 0.f);
+    ASSERT(cv_gov_tier == CV_GOV_FULL && cv_gov_route_id == 1u);
+    V.ok = 0;
+    for (int i = 0; i < 4; i++) run_one(33367u, 5300u, 8000u, 0.f);
+    ASSERT(cv_gov_route_id == 0u && cv_gov_tier == CV_GOV_FULL);
+    for (int i = 0; i < 6 && cv_gov_tier == CV_GOV_FULL; i++) gb_frame(1, 33367u);
+    ASSERT(cv_gov_tier == CV_GOV_LITE && seen("4 gpu_busy_skips: tier 0 -> 1"));
+    gb_done();
+    for (int i = 0; i < 40; i++) run_one(33367u, 5300u, 8000u, 0.f);
+    ASSERT(cv_gov_route_id == 0u && cv_gov_tier == CV_GOV_LITE);     /* the step is the own flow's, also when it stays */
+    V.ok = 1;
+    for (int i = 0; i < 40; i++) run_one(33367u, 5300u, 8000u, 0.f);
+    printf("busy on the own flow, vectors back: tier %u, route %u\n", cv_gov_tier, cv_gov_route_id);
+    ASSERT(cv_gov_route_id == 1u && cv_gov_tier == CV_GOV_FULL);
+
+    /* FG off for the session: found on the own flow. Then the game has motion vectors, not confirmed yet: the probe comes up, they are
+       confirmed in its frames, and their own passes run */
+    canvas_forget_pool(); arm_std_mv(); V.ok = 0; gs_mv_m = 0.f; cv_gov_reset();
+    gov_cost(50000u, 50000u, 50000u, 33670u);
+    for (int i = 0; !cv_gov_off_all; i++) { ASSERT(i < 2000); run_cost(); }
+    for (int i = 0; i < 2000; i++) run_cost();
+    ASSERT(cv_gov_off_all && cv_gov_tier == CV_GOV_OFF);
+    log_clear();
+    V.ok = 1; V.seeded = 1; __atomic_add_fetch(&V.gen, 2u, __ATOMIC_ACQ_REL); gs_mv_m = 0.5f;
+    gov_cost(33670u, 33670u, 33670u, 33670u);
+    for (int i = 0; i < 1500; i++) run_cost();
+    printf("vectors while off for the session: tier %u, route %u, trusted %d\n", cv_gov_tier, cv_gov_route_id, gv_mvfg_trusted(V.gen));
+    ASSERT(seen("the game has motion vectors now") && !cv_gov_off_all && gv_mvfg_trusted(V.gen) && cv_gov_route_id == 1u && cv_gov_tier == CV_GOV_FULL);
     printf("test_gov_route: PASS\n");
     return 0;
 }

@@ -36,7 +36,7 @@ FRAME = r"""
 static void lg(const char *f, ...) { (void)f; }
 static struct { int fg_mult, render_mode, fps_lock; } g_cfg = { 4, 0, 60 };
 static int g_out_hz = 120, plan, g_nmid = 3, g_hfr_60_regime, cv_need_cold, resets; static uint64_t now = 5000000;
-static uint32_t cv_gov_bound, c236; static uint32_t cv_gov_c236_route(void) { return c236; }
+static uint32_t cv_gov_meas_backoff, c236; static uint32_t cv_gov_c236_route(void) { return c236; }
 static uint32_t cv_gov_tier, cv_gov_nm_cap, cv_gov_more, g_cv_ready_us[4], cv_lp_fence_us, cv_lp_frame_us = 9000, g_cpu_ema_us = 9000, g_am_most = 2;
 static AutoMult g_am;
 static int slotplan_on(void) { return plan; }
@@ -67,13 +67,17 @@ int main(void)
     /* 120 -> 100 Hz: there is no x4, and nobody says that its memory is missing */
     g_out_hz = 100; run(1, 40000); CHECK(g_am.mult == 3 && !cv_gov_more); g_out_hz = 120;
     /* a scene for x4 with buffers for x2 only, then a light one: x2 is all it wants */
-    g_nmid = 1; g_am.mult = 2; run(100, 40000); CHECK(g_am.mult == 4); run(300, 40000); CHECK(g_am.mult == 4); g_cv_ready_us[1] = 14000; run(900, 16700); CHECK(g_am.mult == 2); g_nmid = 3;
+    g_nmid = 1; g_am.mult = 2; run(100, 40000); CHECK(g_am.mult == 4); run(300, 40000); CHECK(g_am.mult == 4); g_cv_ready_us[1] = 14000; run(900, 16700); CHECK(g_am.mult == 2);
+    /* the same when x2 has no time to spare, 17.2 ms of 16.7: it holds, so nothing is missing. And that is no try of a smaller one */
+    g_am.mult = 2; run(100, 40000); CHECK(g_am.mult == 4); g_cv_ready_us[1] = 17200; run(900, 17200); CHECK(g_am.mult == 2 && !g_am.up_t);
+    g_nmid = 2; g_am.mult = 3; run(100, 40000); CHECK(g_am.mult == 4); g_cv_ready_us[2] = 24700; run(700, 25026); CHECK(g_am.mult == 3 && !g_am.up_t);
+    run(60, 40000); CHECK(g_am.mult == 4 && !g_am.fails); g_cv_ready_us[2] = 0; g_nmid = 3;
     /* 55 fps at x2: the cheaper tier is asked for, for 5 s; not when it was tried, is no cheaper, or could not do it */
-    #define X2() do { g_am = (AutoMult){ 0 }; g_am.mult = 2; cv_gov_tier = cv_gov_bound = 0; cv_lp_frame_us = 7000; g_cv_ready_us[1] = 18100; } while (0)
+    #define X2() do { g_am = (AutoMult){ 0 }; g_am.mult = 2; cv_gov_tier = cv_gov_meas_backoff = 0; cv_lp_frame_us = 7000; g_cv_ready_us[1] = 18100; } while (0)
     X2(); run(70, 18200); CHECK(g_am.mult == 2 && cv_gov_more == 2);
     cv_gov_tier = 1; run(40, 16700); CHECK(g_am.mult == 2 && cv_gov_more == 1);                /* it holds 60 now */
     X2(); run(400, 18200); CHECK(g_am.mult == 3 && cv_gov_more == 1);
-    X2(); cv_gov_bound = 1; run(90, 18200); CHECK(g_am.mult == 3);
+    X2(); cv_gov_meas_backoff = 1; run(90, 18200); CHECK(g_am.mult == 3);                      /* the governor waits after a try: x3 at once */
     X2(); c236 = 1; run(90, 18200); CHECK(g_am.mult == 3); c236 = 0;
     X2(); g_cv_ready_us[1] = 22000; run(70, 22000); CHECK(g_am.mult == 3);
     X2(); int r0 = resets; cv_gov_tier = 1; run(90, 18200); CHECK(g_am.mult == 3 && resets == r0 + 1 && cv_gov_tier == 0);   /* x3 is judged from the top */
