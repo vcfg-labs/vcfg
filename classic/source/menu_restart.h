@@ -21,6 +21,8 @@
 // on the screen, nothing more is generated and the GPU is done with ours, the display is back at 60 Hz and has stayed there, and the
 // game's thread waits behind its last flip until that is shown. The buffers stay registered: the kernel takes them back with the
 // process, as whenever a game is closed. A display that does not come back to 60 Hz: no restart, the game goes on.
+// All that time (4 to 6 s at 120 Hz) g_menu_open is 2: the message is there in place of the menu, no button works anything, and the game
+// goes on getting a pad that nobody touches (pad_keep.h).
 #define MR_SEEN_US 300000ull      // the message: three frames of the game, or this long
 #define MR_GPU_US 200000ull       // the last generated frame on the GPU
 #define MR_STILL_US 2000000ull    // 60 Hz read without a break for this long: the link and its copy protection were seen to settle 0.2 s before the call
@@ -126,7 +128,8 @@ static void mr_go(uint64_t now)
     const int hz = __atomic_load_n(&g_out_hz, __ATOMIC_ACQUIRE);
     lg("MENU RESTART: the player asked for it, starting /app0/eboot.bin again\n");
     mr_say("RESTARTING THE GAME");
-    g_osd_toast_until = sceKernelGetProcessTime() + 2u * MR_WAIT_US;   // the last thing on the screen
+    g_osd_toast_until = sceKernelGetProcessTime() + 3u * MR_WAIT_US;   // the last thing on the screen
+    __atomic_store_n(&g_menu_open, 2, __ATOMIC_RELEASE);
     rm_wanted(1);   // render_mode.h: not a start that died
     const int rest = mr_rest(hz);
     const int saving = rest && mr_saving();   // again: this has taken its time
@@ -143,11 +146,17 @@ static void mr_go(uint64_t now)
     if (r >= 0) return;   // the game's thread goes on waiting, MR_WAIT_US at most: this program ends here
     __atomic_store_n(&g_mr_hold_until, 0ull, __ATOMIC_RELEASE);
     rm_wanted(0);
-    mr_say(saving ? "SAVING, WAIT" : "RESTART REFUSED: CLOSE + START GAME");
+    if (hz > 60) hz_io_tick(sceKernelGetProcessTime());   // first the picture: the change takes 2 s, and its own message would take the place of this one
+    if (__atomic_load_n(&g_hz_confirm_until, __ATOMIC_ACQUIRE)) g_menu_open = 0;   // it asks
+    else mr_say(saving ? "SAVING, WAIT" : "RESTART REFUSED: CLOSE + START GAME");
 }
 // io thread, behind menu_save_io
 static void menu_restart_io(uint64_t now)
 {
+    if (g_menu_open == 2) {   // the system took the call: this program ends here. Has it not by then, the game goes on
+        if (now >= __atomic_load_n(&g_mr_hold_until, __ATOMIC_ACQUIRE)) g_menu_open = 0;
+        return;
+    }
     g_mr_can = g_menu_open && mr_first_program();
     if (!g_mr_can || __atomic_load_n(&g_hz_confirm_until, __ATOMIC_ACQUIRE)) {   // cross answers for the new output rate
         __atomic_store_n(&g_mr_until, 0, __ATOMIC_RELEASE);

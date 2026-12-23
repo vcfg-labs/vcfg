@@ -2412,7 +2412,7 @@ static void osd_build_slot(uint8_t *osd_mem, uint32_t *xy_out, uint32_t *wh_out,
     }
     uint64_t now = sceKernelGetProcessTime();
     const int told = now < g_osd_toast_until;   // a message has its time, in the open menu too
-    int ov = g_cfg.overlay, toast = !g_menu_open && told;
+    int ov = g_cfg.overlay, toast = g_menu_open != 1 && told;   // 2: menu_restart.h, the message in place of the menu
     if (!g_menu_open && !toast && ov <= 0) return;
     if (g_canvas_mode) {
         // Canvas mode: never allocate overlay memory on the game's submit thread; io_thread handles g_vov_req.
@@ -16423,7 +16423,7 @@ static void *pad_poll_thread(void *arg)
             errs = 0;
             REM_REC(REM_POLL, &st, 1);
             __atomic_store_n(&g_pad_menu_t, sceKernelGetProcessTime(), __ATOMIC_RELEASE);
-            pad_menu_real(&st);
+            if (g_menu_open != 2) pad_menu_real(&st);   // 2: the game is being started again (menu_restart.h), no button works anything
         } else if (++errs > 60) {
             lg("pad poll: read error 0x%08x, re-acquiring handle\n", (unsigned)r);
             g_menu_open = 0;   // nobody can work it
