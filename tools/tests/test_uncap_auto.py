@@ -827,10 +827,11 @@ static int free_now(void) { return engine_get(1) == uc_bits(120.0f); }
 static void s_until_pause(void) { for (int i = 0; i < 100 && !g_fg60_hold; i++) eplay(1); }
 static void j_engine(void)
 {
-    static const char *const MEASURE = "measuring the game, play on a minute", *const TRY = "testing, play on for about a minute", *const WORKS = "it works: the limit is now 60 fps", *const NEXT = "restart the game for the next test";
+    static const char *const MEASURE = "measuring the game, play on a minute", *const SEEK = "searching the limit, up to 2 minutes", *const TRY = "testing, play on for about a minute", *const WORKS = "it works: the limit is now 60 fps", *const NEXT = "restart the game for the next test";
     /* on from the start, with and without places beside it: on trial at frame 900, proven in the same start, held from the first second of the next one */
     for (int cands = 0; cands < 4; cands += 3) {
-        egame(cands, 2, 33.0f); estart(1, 0); CHECK(!touched() && row_ok(1, MEASURE), "nothing yet\n%s", g_said); eplay(26); CHECK(own_now() && !g_writes, "%u frames", g_flips);
+        egame(cands, 2, 33.0f); estart(1, 0); /* until the engine's variables are found, 120 s at most: "a minute" was not true there (review 4, 15) */
+        CHECK(!touched() && row_ok(1, SEEK), "nothing yet\n%s", g_said); eplay(26); CHECK(own_now() && !g_writes, "%u frames", g_flips);
         eplay(5); CHECK(free_now() && g_ua_trying && now().open == UA_ENGINE && row_ok(1, TRY), "on trial: %s", fs_get(REC)); eplay(14);
         CHECK(now().pick == UA_ENGINE && now().seen == 1 && !g_ua_trying && row_ok(1, WORKS) && !Q.pauses, "proven, %u frames: %s\n%s", g_flips, fs_get(REC), g_said); CHECK(!told(), "and no place is touched");
         for (int i = 0; i < 3; i++) { estart(1, 0); CHECK(row_ok(1, WORKS), "the row"); eplay(2); CHECK(free_now() && !g_ua_trying, "held at once"); eplay(100); CHECK(now().pick == UA_ENGINE && !told() && !g_neo.n, "without the search for the places"); }

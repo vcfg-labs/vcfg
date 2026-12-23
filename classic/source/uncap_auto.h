@@ -669,6 +669,7 @@ static int ua_row(int want, int *boot)   // the menu: what the row says. *boot =
         const UaRec *v = ua_version();
         return v && v->pick >= 0 ? OPT_UC_OPEN : OPT_UC_NEXT;
     }
+    if (g_ua.st == OPT_UC_REF && g_ua.hold < 5 && g_ua.engine && g_uc_state == 1) return OPT_UC_SEEK;
     if (g_ua.st) return g_ua.hold >= 5 && (g_ua.st == OPT_UC_REF || g_ua.st == OPT_UC_TRY) ? (g_ua.held == 2 ? OPT_UC_LOCK : g_ua.held == 3 ? OPT_UC_HZ : OPT_UC_HELD) : g_ua.st;
     const UaRec *r = want ? 0 : ua_version();
     return r && r->none ? OPT_UC_HIDDEN : OPT_UC_OPEN;

@@ -160,7 +160,8 @@ int main(void)
         OptState s; fg_on(&s); s.framegen = fg; s.out_hz = hz[h]; s.eff_mult = m; s.fps_lock = lock; s.canvas_mode = 1;
         OptStat t = opt_lock(&s); int own = (int)fps_own_max((uint32_t)hz[h], fg ? (uint32_t)m : 1u, lock), says = atoi(t.why);
         ASSERT(own == (hz[h] / (fg ? m : 1) < lock ? hz[h] / (fg ? m : 1) : lock));
-        ASSERT(own < lock ? t.st == OPT_LIMITED && says == own : says == 0 && t.st == (lock < 60 ? OPT_ACTIVE : OPT_OFF));
+        /* 60 with generation off at 100 / 120 Hz: a faster game is held at 60 (lock_hold), so it is no longer "off" (review 4, 15) */
+        ASSERT(own < lock ? t.st == OPT_LIMITED && says == own : says == 0 && t.st == (lock < 60 || (!fg && h) ? OPT_ACTIVE : OPT_OFF));
         char d[64]; if (own < lock) { snprintf(d, sizeof(d), "%d now: %d Hz with x%d", own, hz[h], m); ASSERT(!strcmp(d, t.why)); }
         if (opt_row_detail(d, sizeof(d), OPT_ROW_LOCK, t)) ASSERT(strlen(d) <= 38);
     }

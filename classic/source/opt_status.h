@@ -97,7 +97,8 @@ enum { OPT_UC_HIDDEN,   // a PS4 Pro, or known to be of no use and switched off
        OPT_UC_FREE,     // the game runs above 30 by itself and was never held there so far
        OPT_UC_NONE,     // everything tried, or nothing to try
        OPT_UC_WAIT,     // this start tries a render size
-       OPT_UC_FILE };   // a test file (LOG_DIR/uncap, neomap) decides
+       OPT_UC_FILE,     // a test file (LOG_DIR/uncap, neomap) decides
+       OPT_UC_SEEK };   // as OPT_UC_REF, and the engine's variables are not found yet (uncap.h looks for them for 120 s)
 // "Unlock FPS" goes in front of the last row (Opacity) too, behind "Render scale".
 static inline int opt_menu_add_uncap(int *ids, int n, int uc)
 {
@@ -341,7 +342,8 @@ static inline OptStat opt_lock(const OptState *s)
     if (s->slotplan && s->fg_mult == FG_MULT_AUTO) m = 2;   // the planner takes fewer generated frames for a faster game
     if (s->lock_late) return opt_stat(OPT_READY, "30 now, until FG starts");
     if (opt_fg_running(s) && (int)fps_own_max(hz[o], (uint32_t)m, 0) < s->fps_lock) return opt_stat(OPT_LIMITED, now[o][m - 2]);
-    return s->fps_lock < FPS_LOCK_MAX ? opt_stat(OPT_ACTIVE, "limits the game's own frames") : opt_stat(OPT_OFF, "");
+    if (s->fps_lock < FPS_LOCK_MAX) return opt_stat(OPT_ACTIVE, "limits the game's own frames");
+    return o && !opt_fg_running(s) ? opt_stat(OPT_ACTIVE, "caps the game at 60") : opt_stat(OPT_OFF, "");   // the display would show more (main.c lock_hold)
 }
 
 // FG version (0 = Auto, 1 = L3 neural canvas, 2 = 2.37 motion-search tier / classic).
@@ -466,6 +468,7 @@ static inline OptStat opt_uncap(const OptState *s)
     if (!on) return opt_stat(OPT_OFF, "");
     switch (s->uc) {
     case OPT_UC_REF: return opt_stat(OPT_READY, "measuring the game, play on a minute");
+    case OPT_UC_SEEK: return opt_stat(OPT_READY, "searching the limit, up to 2 minutes");
     case OPT_UC_HELD: return opt_stat(OPT_LIMITED, "set 120 Hz and x2");
     case OPT_UC_LOCK: return opt_stat(OPT_LIMITED, "set the FPS lock to 60");
     case OPT_UC_HZ: return opt_stat(OPT_LIMITED, "set the output to 120 Hz");
@@ -529,6 +532,7 @@ static inline OptStat opt_row_stat(const OptState *s, int row)
     case OPT_ROW_HUD: return opt_hud(s);
     case OPT_ROW_B30: return opt_b30(s);
     case OPT_ROW_SHQ: return opt_shq(s);
+    case OPT_ROW_LOCK: return opt_lock(s);
     case OPT_ROW_FORCE: return opt_force(s);
     case OPT_ROW_RENDER: return opt_render(s);
     case OPT_ROW_UNCAP: return opt_uncap(s);

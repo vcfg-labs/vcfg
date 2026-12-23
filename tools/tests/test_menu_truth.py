@@ -48,6 +48,11 @@ CASES = [
     ("s.render_mode = 3; s.rm_boot = 3; s.rm = OPT_RM_NONE;", "RENDER", "INERT", "does not work in this game, set Off"),
     ("s.render_mode = 2; s.rm_boot = 3; s.rm = OPT_RM_UNSEEN;", "RENDER", "READY", "restart the game to use it"),   # not live there
     ("s.render_mode = 0; s.rm_boot = 0; s.rm = OPT_RM_BACK;", "RENDER", "OFF", ""),
+    # FPS lock at its default: a cap where the display could show more and no pairs are made
+    ("s.framegen = 0; s.out_hz = 120;", "LOCK", "ACTIVE", "caps the game at 60"),
+    ("s.framegen = 0; s.out_hz = 60;", "LOCK", "OFF", ""),
+    ("s.out_hz = 120;", "LOCK", "OFF", ""),
+    ("s.uncap_auto = s.uc_boot = 1; s.uc = OPT_UC_SEEK;", "UNCAP", "READY", "searching the limit, up to 2 minutes"),
     # Output: "press x" only while the display runs another rate (the line of main.c)
     ("s.target_hz = 120; s.out_hz = 120; g_hz_apply_req = 1; PENDING", "HZ", "ACTIVE", "120 hz rgb 24b"),
     ("s.target_hz = 120; s.out_hz = 60; g_hz_apply_req = 1; PENDING", "HZ", "READY", "press x to switch"),
@@ -59,6 +64,7 @@ PENDING = re.search(r"    (s->hz_pending = .*;)\n", MAIN)[1]
 BROKEN = [
     ("HUD protection says it works on the own flow", "if (s->canvas_mode && s->active_ver != 2 && s->cv_gv_state < 3)", "if (0)"),
     ("2.37 blames the layout for the vectors", 'if (s->cv_gv_state >= 2) return opt_stat(OPT_LIMITED, "game vectors', 'if (0) return opt_stat(OPT_LIMITED, "game vectors'),
+    ("the FPS lock keeps quiet", "    case OPT_ROW_LOCK: return opt_lock(s);\n", ""),
     ("2.37 blames the layout for a Pro", "if (s->neo)", "if (0)"),
     ("2.37 blames the layout for the budget", "if (s->gov_tier > 0)", "if (0)"),
 ]
