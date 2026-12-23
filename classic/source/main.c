@@ -8830,40 +8830,84 @@ static void hz_confirm_save(uint32_t crc, int hz)
 
 // LOG_DIR/hz_try: the display was asked for this rate and the game has not outlived it yet. Seen on a console (2026-12-23): the
 // display refused, and 2 - 3 s later everything stood still until the console was restarted. The mark is on the disk before the
-// display is asked and goes after HZ_TRY_US with frames, whatever the answer was. A start that finds it stays at 60 Hz.
+// display is asked and goes after HZ_TRY_US with frames, whatever the answer was.
+// A game that is closed or ends by itself in that time says nothing about the rate: the console went on. So a mark counts only when the
+// console itself was started again since. The start that finds such a one stays at 60 Hz and the next one asks again; after the second
+// time in a row only the player does, in the menu.
 #define HZ_TRY_US 10000000ull
+#define HZ_BOOT_S 60             // two readings of hz_boot closer than this are one run of the console
+typedef struct { unsigned crc; int hz; long long boot; int open, hung; } HzTry;   // open: not outlived; hung: so often in a row
 static uint64_t g_hz_try_t;      // when it was asked, 0: no mark of this start
 static uint32_t g_hz_try_f;
-static void hz_try_mark(uint32_t crc, int hz)
+static long long hz_boot(void)   // the time of day at which the console was started
 {
-    char b[32];
-    const int n = snprintf(b, sizeof(b), "%08x:%d\n", (unsigned)crc, hz), fd = sceKernelOpen(LOG_DIR "/hz_try", 0x601 /*O_WRONLY|O_CREAT|O_TRUNC*/, 0666);
-    if (fd < 0) return;
-    sceKernelWrite(fd, b, (size_t)n);
-    sceKernelClose(fd);
-    g_hz_try_t = sceKernelGetProcessTime();
-    g_hz_try_f = g_flips + g_vo_submit_flips;
+    struct timespec up;
+    OrbisKernelTimeval tv;
+    memset(&up, 0, sizeof(up));
+    memset(&tv, 0, sizeof(tv));
+    (void)((int32_t (*)(int32_t, struct timespec *))(void *)sceKernelClockGettime)(4 /*FreeBSD CLOCK_MONOTONIC*/, &up);
+    sceKernelGettimeofday(&tv);
+    return (long long)tv.tv_sec - (long long)up.tv_sec;
 }
-static int hz_try_left(uint32_t crc, int hz)   // 1: a start before this one did not outlive the rate on this display
+static int hz_try_read(HzTry *t, uint32_t crc, int hz)   // 1: there is one for this display and rate
 {
-    char b[32], tag[32];
+    char b[96];
     const int fd = sceKernelOpen(LOG_DIR "/hz_try", 0, 0);
     if (fd < 0) return 0;
     const long n = (long)sceKernelRead(fd, b, sizeof(b) - 1u);
     sceKernelClose(fd);
     b[n > 0 ? n : 0] = 0;
-    snprintf(tag, sizeof(tag), "%08x:%d", (unsigned)crc, hz);
-    return strstr(b, tag) != NULL;
+    return sscanf(b, "%x:%d boot %lld open %d hung %d", &t->crc, &t->hz, &t->boot, &t->open, &t->hung) == 5 && t->crc == crc && t->hz == hz;
 }
-static void hz_try_over(uint64_t now, int ends)   // ends: the player ends this program (menu_restart.h)
+static int hz_try_write(const HzTry *t)
 {
-    if (!g_hz_try_t || (!ends && (now - g_hz_try_t < HZ_TRY_US || g_flips + g_vo_submit_flips - g_hz_try_f < 60u))) return;
+    char b[96];
+    const int n = snprintf(b, sizeof(b), "%08x:%d boot %lld open %d hung %d\n", t->crc, t->hz, t->boot, t->open, t->hung);
+    const int fd = sceKernelOpen(LOG_DIR "/hz_try", 0x601 /*O_WRONLY|O_CREAT|O_TRUNC*/, 0666);
+    if (fd < 0) return 0;
+    sceKernelWrite(fd, b, (size_t)n);
+    sceKernelFsync(fd);   // what it is about ends with the power switch: the mark has to be there after it
+    sceKernelClose(fd);
+    return 1;
+}
+static void hz_try_mark(uint32_t crc, int hz)
+{
+    HzTry t;
+    if (!hz_try_read(&t, crc, hz)) t.hung = 0;
+    t.crc = crc; t.hz = hz; t.boot = hz_boot(); t.open = 1;
+    if (!hz_try_write(&t)) return;
+    g_hz_try_t = sceKernelGetProcessTime();
+    g_hz_try_f = g_flips + g_vo_submit_flips;
+}
+static int hz_try_hung(uint32_t crc, int hz)   // 0: ask. 1: the console did not outlive the last time, not in this start. 2: twice, the player asks
+{
+    HzTry t;
+    if (!hz_try_read(&t, crc, hz)) return 0;
+    const long long d = hz_boot() - t.boot;
+    if (!t.open || (d < HZ_BOOT_S && d > -HZ_BOOT_S)) return t.hung > 1 ? 2 : 0;
+    t.open = 0;
+    t.hung++;
+    hz_try_write(&t);
+    return t.hung > 1 ? 2 : 1;
+}
+static void hz_try_over(uint64_t now)
+{
+    if (!g_hz_try_t || now - g_hz_try_t < HZ_TRY_US || g_flips + g_vo_submit_flips - g_hz_try_f < 60u) return;
     sceKernelUnlink(LOG_DIR "/hz_try");
     g_hz_try_t = 0;
 }
 
 static void hz_flush_confirm_save_io(void)
 {
+    const int hz = __atomic_load_n(&g_hz_confirm_save_req, __ATOMIC_ACQUIRE);
+    if (hz > 60 && !__atomic_load_n(&g_edid_crc, __ATOMIC_ACQUIRE)) {   // the player has kept it, and the display has not told its name yet: it is noted when it does
+        static uint64_t look;
+        static int looks;
+        const uint64_t now = sceKernelGetProcessTime();
+        if (now < look) return;
+        look = now + 1000000ull;
+        if (looks < 30) { looks++; hz_init_edid(); if (!__atomic_load_n(&g_edid_crc, __ATOMIC_ACQUIRE)) return; }
+    }
     int csave = __atomic_exchange_n(&g_hz_confirm_save_req, 0, __ATOMIC_ACQ_REL);
     if (csave > 60) hz_confirm_save(__atomic_load_n(&g_edid_crc, __ATOMIC_ACQUIRE), csave);
 }
@@ -9211,10 +9255,11 @@ static void hz_io_tick(uint64_t now)
     }
     hz_flush_confirm_save_io();
 
-    hz_try_over(now, 0);
-    static uint64_t s_hz_look;
-    static int s_hz_dumb;   // looks at a display that did not tell what it is: one was seen to do so at a start and to answer later
-    const int req = now < s_hz_look ? 0 : __atomic_exchange_n(&g_hz_apply_req, 0, __ATOMIC_ACQ_REL);
+    hz_try_over(now);
+    static uint64_t s_hz_look, s_hz_name;   // the next look at an output that cannot be read; at a display without a name (the player does not wait for that one)
+    static int s_hz_dumb;   // looks at a display that did not tell what it is (seen at a start, it answered later; or the cable is out): 10 in 10 s, 20 more in 10 minutes
+    const int asks = __atomic_load_n(&g_hz_apply_req, __ATOMIC_ACQUIRE) & HZ_ASKED;
+    const int req = now < s_hz_look || (s_hz_dumb && !asks && now < s_hz_name) ? 0 : __atomic_exchange_n(&g_hz_apply_req, 0, __ATOMIC_ACQ_REL);
     if (req) {
         int thz = (g_cfg.target_hz == 100 || g_cfg.target_hz == 120) ? g_cfg.target_hz : 60;
         int ohz = __atomic_load_n(&g_out_hz, __ATOMIC_ACQUIRE);
@@ -9224,24 +9269,31 @@ static void hz_io_tick(uint64_t now)
         } else if (thz != ohz && hz_query_active(hz_vo_mod_only()) <= 0) {
             s_hz_look = now + 500000ull;   // the output cannot be read: no display, or it is changing. Nothing is asked until it can
             __atomic_fetch_or(&g_hz_apply_req, req, __ATOMIC_ACQ_REL);
-        } else if (thz != ohz && ((req & HZ_ASKED) || !__atomic_load_n(&g_hz_last_err, __ATOMIC_ACQUIRE))) {
+        } else if (thz != ohz && ((req & HZ_ASKED) || s_hz_dumb || !__atomic_load_n(&g_hz_last_err, __ATOMIC_ACQUIRE))) {
             if (ohz <= 60) { g_hz_has_saved = 0; __atomic_store_n(&g_edid_crc, 0u, __ATOMIC_RELEASE); }   // the display of now: it may be another one than at the last change
             hz_init_edid();
             const uint32_t crc = __atomic_load_n(&g_edid_crc, __ATOMIC_ACQUIRE);
-            const int conf = hz_is_confirmed(crc, thz), dead = !(req & HZ_ASKED) && hz_try_left(crc, thz);
-            if ((req & HZ_ASKED) || (conf && !dead)) (void)hz_apply_mode(thz == 120 ? 13u : 12u, !conf);
-            else if (!crc && s_hz_dumb < 10) {
-                s_hz_dumb++;
-                s_hz_look = now + 1000000ull;
-                __atomic_fetch_or(&g_hz_apply_req, req, __ATOMIC_ACQ_REL);
-            } else {   // a start changes the rate only on a display it was kept on, and not where the last time was the end of the game
-                __atomic_store_n(&g_hz_last_err, HZ_NOT_HERE, __ATOMIC_RELEASE);
-                snprintf(g_osd_toast, sizeof(g_osd_toast), dead ? "%d HZ FAILED BEFORE: SEE MENU" : crc ? "NEW DISPLAY: NOT %d HZ YET" : "UNKNOWN DISPLAY: NOT %d HZ", thz);
-                g_osd_toast_until = sceKernelGetProcessTime() + 8000000ull;
-                lg("hz start: %d Hz is not asked for, %s (edid=%08x)\n", thz, dead ? "the last start that did was not outlived" : "it was never kept on this display", (unsigned)crc);
+            const int asked = (req & HZ_ASKED) != 0, conf = hz_is_confirmed(crc, thz), hung = asked || !conf ? 0 : hz_try_hung(crc, thz);
+            if (asked || (conf && !hung)) {
+                s_hz_dumb = 0;
+                (void)hz_apply_mode(thz == 120 ? 13u : 12u, !conf);
+            } else {   // a start changes the rate only on a display it was kept on, and not right after a console that stood still
+                s_hz_dumb = crc || s_hz_dumb >= 29 ? 0 : s_hz_dumb + 1;
+                if (s_hz_dumb) {
+                    s_hz_name = now + (s_hz_dumb < 10 ? 1000000ull : 30000000ull);
+                    __atomic_fetch_or(&g_hz_apply_req, req, __ATOMIC_ACQ_REL);
+                }
+                if (crc || s_hz_dumb == 10) {
+                    __atomic_store_n(&g_hz_last_err, HZ_NOT_HERE, __ATOMIC_RELEASE);
+                    snprintf(g_osd_toast, sizeof(g_osd_toast), hung == 1 ? "%d HZ FAILED: 60 HZ THIS TIME" : hung ? "%d HZ FAILED TWICE: SEE MENU" :
+                             crc ? "NEW DISPLAY: NOT %d HZ YET" : "UNKNOWN DISPLAY: NOT %d HZ", thz);
+                    g_osd_toast_until = sceKernelGetProcessTime() + 8000000ull;
+                    lg("hz start: %d Hz is not asked for, %s (edid=%08x)\n", thz, hung == 1 ? "the console did not outlive the last time: the next start asks again" :
+                       hung ? "the console did not outlive it twice in a row" : "it was never kept on this display", (unsigned)crc);
+                }
             }
         } else {
-            if (thz == ohz) __atomic_store_n(&g_hz_last_err, 0, __ATOMIC_RELEASE);
+            if (thz == ohz) { s_hz_dumb = 0; __atomic_store_n(&g_hz_last_err, 0, __ATOMIC_RELEASE); }
             hz_sync_fg_ver();
             hz_sync_flip_rate_hw();
         }
@@ -9548,9 +9600,11 @@ static void cfg_save_game_ini(void)
     // 100 / 120 Hz only when it is known to work: the display runs it and no question is open (it was kept with X, or needed none),
     // or it was kept on this display before. Where the display does not tell what it is (EDID crc 0) every start stays at 60 and the row asks.
     // A start that did not ask this display (2 = HZ_NOT_HERE) has learned nothing about the rate: what the file says stays.
+    // The same while it still waits for the display's name (EDID crc 0, nothing refused).
     int save_hz = (c.target_hz == 100 || c.target_hz == 120) ? c.target_hz : 60;
     if (save_hz > 60 && __atomic_load_n(&g_hz_last_err, __ATOMIC_ACQUIRE) != 2 && (__atomic_load_n(&g_hz_confirm_until, __ATOMIC_ACQUIRE) != 0ull ||
                          (save_hz != __atomic_load_n(&g_out_hz, __ATOMIC_ACQUIRE) &&
+                          (__atomic_load_n(&g_edid_crc, __ATOMIC_ACQUIRE) || __atomic_load_n(&g_hz_last_err, __ATOMIC_ACQUIRE)) &&
                           !hz_is_confirmed(__atomic_load_n(&g_edid_crc, __ATOMIC_ACQUIRE), save_hz))))
         save_hz = 60;
     fprintf(f, "target_hz = %d\n", save_hz);

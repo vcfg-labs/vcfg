@@ -33,7 +33,7 @@ FNS = (
     "static int parse_ini_file_ex(", "static int parse_ini_file(", "static int load_adapt_ini(", "static void apply_adapt_ini(",
     "static void beta_ini_commit(const fg_config_t *c)", "static void cfg_slim(fg_config_t *c)",
     "static void adapt_audio_fix_latch(fg_config_t *c)", "static void cfg_apply_live(", "static void cfg_reload_from_disk(int force)",
-    "static int hz_is_confirmed(", "static void hz_confirm_save(", "static int hz_try_left(", "static void hz_try_over(", "static void hz_flush_confirm_save_io(",
+    "static int hz_is_confirmed(", "static void hz_confirm_save(", "static void hz_flush_confirm_save_io(",
     "static void hz_confirm_accept(", "static void hz_confirm_cancel_pad(", "static void hz_confirm_timeout_io(",
     "static void hz_io_tick(uint64_t now)", "static void cfg_save_game_ini(void)", "static int cfg_file_framegen(void)",
     "static int menu_save_io(uint64_t now)", "static void menu_adjust_row(", "static void pad_menu_real(")
@@ -62,8 +62,10 @@ static volatile uint32_t g_menu_drawn, g_menu_shows;
 static int g_no_ts;   /* a pad without time stamps */
 #define HZ_ASKED 4
 #define HZ_NOT_HERE 2
-#define HZ_TRY_US 10000000ull
-static int g_hz_has_saved; static uint64_t g_hz_try_t; static uint32_t g_hz_try_f;
+static int g_hz_has_saved;
+static int hz_try_hung(uint32_t crc, int hz) { (void)crc; (void)hz; return 0; }   /* the mark of a console that stood still: test_hz_safety.py */
+static void hz_try_over(uint64_t now) { (void)now; }
+static void hz_init_edid(void);
 static uint32_t g_pad_prev_nav, g_pad_last_raw, g_flips = 1000, g_vo_submit_flips, cv_last_used_c236;
 static int g_combo_fired, g_handle = 1, g_is_game_proc = 1, g_bench_enabled, g_safe, g_safe_done, g_hz_vo_mod;
 static volatile int g_cfg_save_req, g_slotplan, g_hz_priv_broken, g_hz_confirm_sec_shown, g_hz_mon_pend, g_hz_mon_cnt;
@@ -312,6 +314,9 @@ static int part_d(void)
         open_menu(); go(OPT_ROW_HZ); press(PAD_CROSS); CHECK(g_modes == 2 && g_out_hz == 120 && g_hz_confirm_until); io(20000); CHECK(g_out_hz == 60); press(PAD_CIRCLE); io(1000); CHECK(key("target_hz") == 60);
         g_no_edid = 0;
     }
+    /* another row is saved while a start still looks for the display's name: the rate stays in the file */
+    g_no_edid = 1; start("[bb_probe]\nframegen=1\nmode=8\nfps_lock=0\noverlay=2\nmenu_opacity=80\ntarget_hz=120\nfg_mult=2\n"); g_last_disk_hash = 0; cfg_reload_from_disk(1); io(1000);
+    open_menu(); go(OPT_ROW_COUNTER); press(PAD_RIGHT); press(PAD_CIRCLE); io(200); CHECK(!g_hz_last_err && g_out_hz == 60 && key("overlay") == 3 && key("target_hz") == 120); g_no_edid = 0;
     return 0;
 }
 static int part_e(void)
@@ -484,12 +489,13 @@ M = [
     ("does not wait for the answer", "    if (__atomic_load_n(&g_hz_confirm_until, __ATOMIC_ACQUIRE)) return 1;\n    fg_config_t e", "    fg_config_t e"),
     ("the picked rate is dropped", "if (pick != g_cfg.target_hz) {", "if (0) {"),
     ("a refused rate counts", "hz > 60 && hz != __atomic_load_n(&g_out_hz, __ATOMIC_ACQUIRE) ? was.target_hz : hz;", "hz;"),
-    ("asked for with every row", "((req & HZ_ASKED) || !__atomic_load_n(&g_hz_last_err, __ATOMIC_ACQUIRE))", "1"),
-    ("a start asks a display nobody knows", "if ((req & HZ_ASKED) || (conf && !dead))", "if (1)"),
+    ("asked for with every row", "((req & HZ_ASKED) || s_hz_dumb || !__atomic_load_n(&g_hz_last_err, __ATOMIC_ACQUIRE))", "1"),
+    ("a start asks a display nobody knows", "if (asked || (conf && !hung))", "if (1)"),
     ("a display that was not asked loses the rate", "&& __atomic_load_n(&g_hz_last_err, __ATOMIC_ACQUIRE) != 2", ""),
     ("X on another row asks", 'vis[g_menu_sel] == OPT_ROW_HZ ? "menu-rate" : "menu-apply"', '"menu-rate"'),
     ("X on the rate does not", 'vis[g_menu_sel] == OPT_ROW_HZ ? "menu-rate" : "menu-apply"', '"menu-apply"'),
-    ("an unknown display loses the rate", "(save_hz != __atomic_load_n(&g_out_hz, __ATOMIC_ACQUIRE) &&", "(1 &&"),
+    ("an unknown display loses the rate", "(save_hz != __atomic_load_n(&g_out_hz, __ATOMIC_ACQUIRE) &&\n                          (__atomic_load_n(&g_edid_crc, __ATOMIC_ACQUIRE) || __atomic_load_n(&g_hz_last_err, __ATOMIC_ACQUIRE)) &&", "(1 &&"),
+    ("so does a start that still looks for its name", "(__atomic_load_n(&g_edid_crc, __ATOMIC_ACQUIRE) || __atomic_load_n(&g_hz_last_err, __ATOMIC_ACQUIRE)) &&", "1 &&"),
     ("a failed write is taken for done", "owed = !g_last_disk_hash;", "owed = 0;"),
     ("a failed write is forgotten", "        if (!owed) was = g_cfg; ", "        was = g_cfg; "),
     ("tries on and on", "(!owed && now - t_last", "(now - t_last"),

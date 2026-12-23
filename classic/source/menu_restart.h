@@ -133,7 +133,6 @@ static void mr_go(uint64_t now)
     int32_t r = -1;
     if (rest && !saving) {
         ua_restarts();
-        hz_try_over(0, 1);
         STAGE("MENU RESTART: starting /app0/eboot.bin");
         lg_drain();
         if (g_log) fflush(g_log);
