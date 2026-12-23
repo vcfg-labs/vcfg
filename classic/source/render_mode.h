@@ -612,7 +612,6 @@ static void rm_memo(void)
 static void rm_io(void)
 {
     RmRec *r = g_rm.r;
-    if (g_is_neo > 0) gv_half_wide = 1;
     if (g_is_neo > 0 && !g_rm_sized && g_cfg.render_mode > 0 && !g_rs_file) rm_size_note();
     if (g_rm.k < 0) { rm_memo(); return; }
     if (g_is_neo > 0 && g_rm.result < 0 && g_ups.own_w && !rm_so_fits(g_rm.mode, g_ups.own_w, g_ups.own_h)) {   // another video setting: the note is old

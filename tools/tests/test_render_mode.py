@@ -221,7 +221,7 @@ static void start(int mode)                           /* plugin_load */
     memset(&g_ups, 0, sizeof(g_ups)); memset(&g_bx, 0, sizeof(g_bx)); g_ups.half = g_can;
     g_rm_trying = g_ups_auto = 0; g_flips = g_vo_submit_flips = 0; g_tw = g_th = g_td = 0; g_main_w = g_main_h = g_main_draws = g_main_nsizes = g_main_scans = 0;
     g_writes = g_mprotect = g_modlists = 0; g_order[0] = 0;
-    g_cfg.render_mode = mode;
+    g_cfg.render_mode = mode; gv_half_wide = g_is_neo;
     { static const RmFull b = { 1920, 1080, 1920, 1080 }; rm_sizes(&b); g_rs_full[0][0] = 1920; g_rs_full[0][1] = 1080; g_rs_full[1][0] = g_rs_full[1][1] = 0; g_rm_sized = 0; }
     memset(&g_rr, 0, sizeof(g_rr)); g_rr_own = g_rr_put = 0; g_us_by = 0; g_us_game = 0; g_rm_stay = -1; memset((void *)g_us_own, 0, sizeof(g_us_own)); memset(&g_us, 0, sizeof(g_us)); 
     rm_last_start();
@@ -897,7 +897,7 @@ static void n_pro(void)
     pro_clean(); image(1, 0); put_pair(DATA + 0x40, 3840, 2160); fs_put(SIZE, "3840x2160 1920x2160 end\n"); start(3); CHECK(size_at(VAR, 0) == 2560 && size_at(VAR, 1) == 1440, "the scan-out's pair");
     pro_frames(60, 2560, 1440, 1280, 1440); CHECK(now().ok >> 3 & 1, "checkerboard follows: %s", fs_get(REC));
     /* no effect, and a death */
-    start(2); pro_frames(60, 3840, 2160, 1920, 2160); CHECK(g_rm.result == 0 && now().pick == -1, "no effect: %s", fs_get(REC));
+    start(2); pro_frames(60, 3840, 2160, 1920, 2160); CHECK(g_rm.result == 0 && now().pick >= 0 && !(now().ok & 1 << 2) && (now().ok & 1 << 3) && !now().none, "no effect: %s", fs_get(REC));
     pro_clean(); image(1, 0); put_pair(DATA + 0x40, 3840, 2160); fs_put(SIZE, "3840x2160 3840x2160 end\n"); start(3); fs_put(CRASH, "report"); start(3); CHECK(!touched() || g_rm.k != VAR, "a death: one start: %s", fs_get(REC));
     /* the console puts out 1080p now */
     pro_clean(); image(1, 0); put_pair(DATA + 0x60, 3840, 2160); fs_put(SIZE, "3840x2160 3840x2160 end\n"); start(3); CHECK(touched(), "4K is looked for");
@@ -1023,6 +1023,7 @@ for ok, what in (
     (order == sorted(order), "plugin_load: the last start is settled before the self-healers, the image changed after them"),
     ('strcmp(key, "render_mode") == 0) c->render_mode = (val >= 1 && val <= 4) ? val : 0;' in MAIN, "the config key"),
     ("g_cfg.render_mode   = c.render_mode;" in MAIN, "the early config"),
+    (0 < MAIN.find("\n    gv_half_wide = g_is_neo;") < MAIN.index("\n    rs_boot();"), "a Pro counts checkerboard targets"),
     (re.search(r"c->render_mode\s+= 0;", MAIN), "off by default"),
     ('if (c.render_mode) fprintf(f, "render_mode = %d\\n", c.render_mode);' in MAIN, "the menu's save"),
     ("case OPT_ROW_RENDER: c->render_mode = (c->render_mode + (dir > 0 ? 1 : 4)) % 5; break;" in MAIN, "left / right"),
