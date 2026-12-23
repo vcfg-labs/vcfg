@@ -229,6 +229,7 @@ static int g_ov_only = 0;
 static int native60_blocks_fg(void) {{ return 0; }}
 static void prodiag_log_frame120(uint32_t h) {{ (void)h; }}
 static int g_fg_decided = 0;
+static void menu_start(void) {{}}   /* MENU: the pad and the io thread of every start (test_menu_always.py) */
 static uint64_t g_pyr_last_cur_base = 0;
 static uint32_t g_pyr_last_w = 0, g_pyr_last_h = 0, g_pyr_parity = 0;
 static inline void pyr_cache_invalidate(void) {{ g_pyr_last_cur_base = 0; g_pyr_last_w = 0; g_pyr_last_h = 0; }}

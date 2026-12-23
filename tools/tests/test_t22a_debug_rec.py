@@ -100,6 +100,7 @@ class TestT22aDebugRec(unittest.TestCase):
                 "mid1080_scale",
                 "mid1080_mask",
                 "osd_build_slot",
+                "osd_xy_fit",
                 "calc_rcas_params",
                 "real_aa_on",
                 "rcas_static_flag",
@@ -118,7 +119,7 @@ class TestT22aDebugRec(unittest.TestCase):
 {re.search(r'typedef struct [{].*?[}] fg_config_t;', self.main_c, re.S)[0]}
 
 static fg_config_t g_cfg, g_menu_edit;
-static int g_menu_open = 0, g_menu_sel = 0;
+static int g_menu_open = 0, g_menu_sel = 0, g_menu_seen = 0;
 static uint64_t g_osd_toast_until = 0;
 static char g_osd_toast[64];
 static char g_inert_reason[48];

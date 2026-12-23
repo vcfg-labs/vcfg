@@ -105,6 +105,7 @@ static int sceKernelClose(int fd) { (void)fd; return 0; }
 @FORCEFG@
 static forcefg_t g_ff;
 static char g_ff_spin;
+static int fg_next_start(void) { return 0; }   /* MENU: not a start with FG off in the file */
 @F60DECL@
 @FFRT@
 /* tick's 0.5 s window: forcefg_sync, then the frame-120 auto-detect block of tick (main.c text) */

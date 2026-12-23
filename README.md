@@ -73,7 +73,7 @@ regenerates `classic/source/shaders.h` on every build.
    `/data/GoldHEN/plugins/`, backs up `plugins.ini` and maps eligible games (your other plugins are kept).
 3. Pick a game (cross toggles FG, triangle opens its settings, square launches it). Other games appear as
    EXPERIMENTAL and are off until you switch them on.
-4. Start the game, wait ~20 s, hold **L3+R3 for 3 s** for the in-game menu (the buttons can be changed in the app: OVERLAY tab, "Menu hotkey"; takes effect at the next game start). What you change is saved for that game when you close the menu, or 3 s after the last change; triangle saves at once.
+4. Start the game, wait ~20 s, hold **L3+R3 for 3 s** for the in-game menu (the buttons can be changed in the app: OVERLAY tab, "Menu hotkey"; takes effect at the next game start). What you change is saved for that game when you close the menu, or 3 s after the last change; triangle saves at once. The menu is there with FG off too: switched on again, FG comes with the next start of the game, which the menu offers.
    Rows that cannot act under the other settings are hidden (Below 30 FPS needs Quality or Sharp, in the app too). An
    option that can be inert shows what it does now (ACTIVE, READY, INERT or LIMITED) and the header gives the reason of
    the selected row; `probe.log` gets an `options effective:` line at start, at each change and when a state changes.
@@ -100,8 +100,8 @@ regenerates `classic/source/shaders.h` on every build.
    `vcfg_launcher.ini`, default 0). With `OVERLAY ONLY`, a game whose FG is off and whose overlay is on keeps the
    classic plugin mapped (also for new-engine games); the app writes `overlay_only = 1` to
    `/data/bb_probe/config-<TITLE>.ini`. The plugin then sets up no frame generation: no FG buffers, no early memory
-   reserve, no flip-rate change, and FG cannot be turned on from the in-game menu. It only draws the counter
-   (a GPU block of ~128 KB, a work block of ~1.6 MB and the overlay bitmap). `probe.log` gets an `overlay_only:` line
+   reserve, no flip-rate change. It only draws the counter and the menu (~0.9 MB). FG switched on in the in-game menu
+   comes with the next start of the game; the menu offers that restart (hold Cross). `probe.log` gets an `overlay_only:` line
    at start. The game card shows `OVERLAY ONLY`.
 
 **Disable / clean reset:** in **04 PLUGIN**, Square (**TURN OFF**) and R2 twice (**WIPE ALL**) both remove

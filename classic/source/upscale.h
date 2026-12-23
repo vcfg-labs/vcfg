@@ -11,7 +11,8 @@
 // SHARED: a game that leaves no 8 MB of DirectMemory per buffer. Our 1080p buffers then live in FlexibleMemory, which cannot be
 // scanned out: the plugin works on them, but VideoOut keeps the game's own low-resolution buffers under the same indices
 // (vo_register_raw), so a real frame is enlarged by the display controller and a generated one comes from the canvas. Only for
-// the canvas (g_safe): 2.36 registers its buffers in one group with the game's. The overlay is not on real frames.
+// the canvas (g_safe): 2.36 registers its buffers in one group with the game's. On real frames the overlay goes on the game's own
+// buffer, behind our pass (main.c osd_picture).
 //
 // Switch: LOG_DIR/upscale, absent or "0" = nothing below runs beyond integer tests per flip. Text: a number and perhaps the word
 // "old" or "pre". The number (10 .. 150, default 80) is how much softness of the game's picture is undone (ups_kernel; useful 71 .. 97),
