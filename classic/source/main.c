@@ -10699,7 +10699,7 @@ static uint64_t slotplan_room_until(uint64_t now_us, uint32_t vb_us, uint32_t fl
 // VideoOut takes SP_FIFO flips and refuses the next one. A frame of the game refused there is lost, and the game waits for it. With
 // generated frames in the queue it can be full when the game flips: the display stands still for a moment (another output mode, a long
 // GPU frame). So the game's own flip waits for a place, as the game would wait for its flips on such a display; after 5 s it goes out
-// all the same and VideoOut's refusal goes back to the game. A generated frame waits 30 ms and is dropped then. Returns 1 when there is
+// all the same. Refused, it is repeated once when the game's work went to the GPU before it, else the game gets the error. A generated frame waits 30 ms and is dropped then. Returns 1 when there is
 // a place. The time is counted in sleeps: a console that slept in between is no wait. Other displays than ours have none of our frames.
 static int flip_full(int32_t handle)
 {
@@ -13637,6 +13637,7 @@ static int32_t flip_inner_ex(int has_wl, uint32_t workload, uint32_t count, void
                 int32_t rc = gnm_submit_and_flip_raw(has_wl, workload, ncount, d2, s2, ccb ? c2 : ccb, ccbSz ? cs2 : ccbSz, handle, flip_idx, flipMode, flipArg);
                 if (fss >= 0) __atomic_store_n(&s_flip_scr[fss].busy, 0, __ATOMIC_RELEASE);
                 if (cv_built && rc != 0) canvas_submit_error(rc);
+                if (rc != 0) second_flip = third_flip = fourth_flip = mid_again = 0;   // the game's work was not taken: nothing to show, the game gets the error
                 uint64_t t_s1e = sceKernelGetProcessTime(), t_hold = t_s1e, t_s2e = t_s1e;
                 if ((third_flip || mid_again) && flip_place((int32_t)handle, 1)) {
                     void *dm2[1] = { fb2 };
@@ -13677,12 +13678,19 @@ static int32_t flip_inner_ex(int has_wl, uint32_t workload, uint32_t count, void
                     uint64_t pace_sleep_us = (pace_pre ? (t_p1 - t_p0) : 0ull) + (t_hold - t_s1e);
                     lat_fifo_push(show_idx, real_arg, t_hook_in, t_hold, pace_sleep_us);
                     int32_t r2 = gnm_submit_and_flip_raw(has_wl, workload, 1, d3, s3, NULL, NULL, handle, show_idx, flipMode, real_arg);
+                    if (r2 != 0) {   // the game's work is with the GPU: an error would have the game send it again. Only this flip is repeated, once
+                        if (!flip_place((int32_t)handle, 0)) show_idx = index;
+                        d3[0] = fb; s3[0] = tail_dw * 4u;
+                        for (uint32_t i = 0; i < tail_dw; i++) fb[i] = tail[i];
+                        int32_t r1 = r2; static int said;
+                        r2 = gnm_submit_and_flip_raw(has_wl, workload, 1, d3, s3, NULL, NULL, handle, show_idx, flipMode, real_arg);
+                        if (said < 8 && ++said) lg("PACE: the flip of the game's frame was refused 0x%08x, repeated: 0x%08x%s\n", (unsigned)r1, (unsigned)r2, r2 ? ", the frame is not shown" : "");
+                    }
                     t_s2e = sceKernelGetProcessTime();
                     if (rc == 0 && r2 == 0) late60_note_good_fg_frame();
                     if (rc == 0 && r2 == 0) camvec_note_good_fg_frame();
                     if (g_is_neo > 0 && rc == 0 && r2 == 0) pro_cv_note_good_fg_frame();
                     if (g_flips < INJECT_AFTER_FLIPS + 12) lg("mode4 #%u: gnm flip(mid idx %u)=0x%08x, gnm flip(cur idx %u)=0x%08x\n", g_flips, flip_idx, (unsigned)rc, index, (unsigned)r2);
-                    if (rc == 0) rc = r2;   // refused: the game's own flip, the game has to know
                 }
                 fg_submit_leave();
                 if (!pace_pre) {
@@ -14382,6 +14390,7 @@ int32_t sceVideoOutSubmitFlip_hook(int32_t handle, int32_t index, uint32_t mode,
                     lat_fifo_push(flip_idx, arg, t_hook_in, vo_t_s1, pace_pre ? (vo_t_p1 - vo_t_p0) : 0ull);
                 }
                 if (!gpu_flip) vr1 = vo_submit_flip_raw(handle, (int32_t)flip_idx, mode, arg);
+                if (vr1 != 0) third_flip = fourth_flip = mid_again = 0;   // refused: no more of ours, the game's own flip is still to come
                 uint64_t vo_t_s1e = sceKernelGetProcessTime();
                 if ((third_flip || mid_again) && !flip_place(handle, 1)) {
                     // no place: it is dropped

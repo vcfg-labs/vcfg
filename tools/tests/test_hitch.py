@@ -22,7 +22,7 @@ LIVE = rig.ROOT / "classic" / "source" / "canvas_live.h"
 RULE = r"""
 #include <stdint.h>
 #include <stdio.h>
-static uint32_t cv_last_dt;
+static uint32_t cv_last_dt, cv_dt_seen[2];
 @FNS@
 /* frames of these lengths (ms) one after the other; a bit for each that is a hitch. canvas_harvest: a copy forgets the length before it */
 static uint32_t run(const char *name, const uint32_t *ms, int n, uint32_t want)
@@ -45,6 +45,7 @@ int main(void)
     RUN("long and short in turn", 0u, 43, 24, 43, 24, 43, 24, 43);
     RUN("45 fps on a 60 Hz grid", 1u, 16, 33, 16, 33, 16, 33);
     RUN("a stall, then the turn it starts", 1u, 52, 24, 43, 24, 43);
+    RUN("two stalls with one frame between", 1u | 1u << 2, 55, 33, 55, 33, 33);
     RUN("a stall in a turn: two copies, no more", 1u << 4 | 1u << 6, 43, 24, 43, 24, 65, 24, 43, 24, 43, 24, 43, 24);
     return (int)bad;
 }
@@ -76,6 +77,7 @@ class TestHitch(unittest.TestCase):
             subprocess.run(["clang", "-O1", "-Wall", "-Werror", str(c), "-o", str(exe)], check=True)
             p = subprocess.run([str(exe)], capture_output=True, text=True)
             self.assertEqual(p.returncode, 0, p.stdout)
+        self.assertIn("cv_dt_seen[0] = cv_dt_seen[1] = 0u;", rig.func(src, "static void canvas_invalidate(void)\n{"))
 
 
 if __name__ == "__main__":
