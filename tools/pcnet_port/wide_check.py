@@ -93,7 +93,7 @@ class Kernels:
             pf[2:4] = [int(sx.view(np.uint32)), int(sy.view(np.uint32))]
         t[pt // 4:pt // 4 + 4] = pf
         t[d['CV_ZFLAGS'] // 4:d['CV_ZFLAGS'] // 4 + 4] = [1, 1, 1, 0]
-        t[d['CV_ZTEX'] // 4] = TID['z']
+        cpuir.depth_tsharp(t, d['CV_ZTEX'], TID['z'])
         for j, (o, b) in enumerate(self.man['pc_buffers'].values()):
             self.vsharp(pt + 128 + 16 * j, o, b)
         if 'CV_PC_WB' in d:
@@ -152,6 +152,7 @@ class Kernels:
         self.vsharp(BUFFER_BASE + 16 * ib, ob, sb)
         self.tex('z', sc['zB'], 1)
         self.run('depth_near')
+        cpuir.depth_arrived(self.pool, ob, sc['zB'][..., 0])
         self.view(pc['vprev'][0], '<f2', QH * QW * 2)[:] = sc['vAq'].ravel()
         out = {}
         vo = self.d['CV_GMV_VEC_OFFSET']

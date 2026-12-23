@@ -1694,8 +1694,8 @@ static float cv_half(uint16_t h)
    which still rejects cleared / constant depth buffers (nd == 1) while keeping zero extra cost on normal frames. */
 /* 1 depth, 0 not now (cleared, constant), -1 no depth at all: more than 1/8 of the cells hold depth_near's mark (raw words outside
    0..1). The 64 cells move over the whole picture from frame to frame. A game that only copies its depth for later passes leaves the
-   surface it drew into compressed; the pictures of 13 of 59 titles were made with such words for depth, and the check below saw
-   nothing wrong with them, they are 0..1 after the clamp (evidence packs, 2026-12-24) */
+   surface it drew into compressed: 11 of 54 titles gave the canvas such words for depth, and the check below saw nothing wrong with
+   them, they are 0..1 after the clamp (evidence packs, 2026-12-24) */
 #define CV_Z_NOISE_MIN 8u
 static int canvas_depth_plausible(const uint8_t *buf)
 {

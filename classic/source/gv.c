@@ -636,7 +636,7 @@ static uint64_t g_zsw_addr = 0; static uint32_t g_zsw_n = 0, g_zsw_gen = 0;
 #define ZNOISE_N 8
 static uint64_t g_znoise[ZNOISE_N];
 static uint32_t g_znoise_n = 0;
-#define ZNOISE_SCANS 3u              // complete game scans without another depth before the refused one comes back: without a depth target
+#define ZNOISE_SCANS 3u              // complete game scans in a row without another depth before the refused one comes back: without a depth target
 static uint32_t g_znoise_miss = 0;   // the title would lose its vectors. The canvas then runs them with one flat depth (gv_zfg_noisy)
 static int g_znoise_rev = 0;         // the Z direction of the refused one: that of the game's copies of it
 static int z_noise(uint64_t a)
@@ -5853,6 +5853,14 @@ static void gvz_check_identity(const pm4_frame_t *f, int complete_game_scan)
         lg("GVZ depth target %010llx lost identity (%s): rescan (lost %u)\n", (unsigned long long)Z.addr, why, lost);
     }
 }
+// ZNOISE: a copy has the size of the refused surface in the same frame. With a moving resolution a full-size surface next to it may hold
+// the scene in a corner: that is no depth of the picture
+static int z_copy_size(const pm4_frame_t *f, const pm4_rt_t *z)
+{
+    for (uint32_t i = 0; i < f->nrt; i++)
+        if (f->rt[i].d.depth && z_noise(f->rt[i].base) && scene_near(f->rt[i].w, z->w) && scene_near(f->rt[i].h, z->h)) return 1;
+    return 0;
+}
 // usable_only: 3 = one that was refused as no depth (z_noise), 1 = 1920x1080 or the scaled scene first, 2 = any ~16:9 960..3840x540..2160 Z32F/Z24/Z16 target the canvas can scale
 static int z_pick_pass(const pm4_frame_t *f, int use_rej, int usable_only)
 {
@@ -5865,6 +5873,7 @@ static int z_pick_pass(const pm4_frame_t *f, int use_rej, int usable_only)
         if (usable_only == 1 && !(z_usable_first(z) && z_evidence(z))) continue;
         if (usable_only == 2 && !(z_usable(z) && z_evidence(z))) continue;
         if (use_rej && z_rej_match(z->base, z->d.fmt, z->w, z->h, z_rev_of(z))) continue;
+        if (z_read_copy(z) && !z_noise(z->base) && !z_copy_size(f, z)) continue;
         if (z->score >= 50 && (bz < 0 || z->score > f->rt[bz].score || (z->score == f->rt[bz].score && z_read_copy(z) && z_read_copy(&f->rt[bz]) &&
                                                                         z->samp_ps + z->samp_cs > f->rt[bz].samp_ps + f->rt[bz].samp_cs))) bz = (int)i;
         if (z->w >= 640u && (bd < 0 || z->zdraws > f->rt[bd].zdraws)) bd = (int)i;
@@ -5885,15 +5894,16 @@ static int z_pick(const pm4_frame_t *f)
     // then any ~16:9 960..3840x540..2160 Z32F/Z24/Z16 geometry depth (900p / 720p / DRS / Pro >1080p)!
     if (g_zfg) {
         int u1 = z_pick_pass(f, 1, 1);
-        if (u1 >= 0) return u1;
-        int u2 = z_pick_pass(f, 1, 2);
-        if (u2 >= 0) return u2;
-        if (g_znoise_n && !f->abort && f->draws >= GVW_GAME_DRAWS && ++g_znoise_miss >= ZNOISE_SCANS) {
+        if (u1 < 0) u1 = z_pick_pass(f, 1, 2);
+        if (u1 >= 0) { g_znoise_miss = 0u; return u1; }
+        // never while gvcache knows a good one: a menu or a cut scene may not show it
+        if (g_znoise_n && !GC.z.ok && !f->abort && f->draws >= GVW_GAME_DRAWS && ++g_znoise_miss >= ZNOISE_SCANS) {
             int u3 = z_pick_pass(f, 0, 3);
             if (u3 >= 0 && !Z.ok) lg("GVZ depth target %010llx taken back: no other depth in %u complete scans; the vectors run with a flat "
                                      "depth\n", (unsigned long long)f->rt[u3].base, g_znoise_miss);
             if (u3 >= 0) return u3;
         }
+        if (g_znoise_n) return -1;   // one the canvas cannot read would end the search, and the vectors with it
     }
     int r = z_pick_pass(f, 1, 0);
     if (r >= 0) return r;
