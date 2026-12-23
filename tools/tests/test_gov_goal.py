@@ -178,6 +178,17 @@ MAIN = r"""
         ASSERT(cv_gov_tier == CV_GOV_FULL && off_us == 0 && !seen("tier 1"));
         cv_gov_more = 0u; PLAY(10); ASSERT(seen("tier 1 is tried"));
     }
+    /* Auto's x2 at 55 fps: it says whether the cheaper tier comes first. Then that one is tried at once, without a window without FG */
+    FRESH(8342u, 1u); cv_gov_more = 1u;
+    SCENE(16700u, 16700u, 16700u, 16683u); PLAY(10); SCENE(18200u, 16700u, 16700u, 16683u); PLAY(10);
+    ASSERT(cv_gov_tier == CV_GOV_FULL && off_us == 0 && !seen("tier 1"));
+    cv_gov_more = 2u; PLAY(5); cv_gov_more = 1u;
+    ASSERT(cv_gov_tier == CV_GOV_LITE && off_us == 0 && line_has("trial of tier 1", ": fits, tier 1"));
+    PLAY(60); ASSERT(off_us == 0 && all_us && seen("probe of tier 0"));                    /* on time: only the probes */
+    FRESH(8342u, 1u); cv_gov_more = 1u;
+    SCENE(16700u, 16700u, 16700u, 16683u); PLAY(10); SCENE(18200u, 18100u, 18100u, 18100u); cv_gov_more = 2u; PLAY(6);
+    ASSERT(cv_gov_tier == CV_GOV_FULL && cv_gov_bound == 1u && off_us == 0);               /* the game's own load: Auto's turn */
+    cv_gov_more = 0u;
     /* a lock slower than the pairs is their rate: x3 under a lock of 30 is on time at 33.4 ms, late at 37 */
     FRESH(8342u, 2u); cv_gov_lock_fps = 31u; SCENE(32260u, 32260u, 32260u, 32260u); PLAY(40); ASSERT(cv_gov_tier == CV_GOV_FULL && !seen("tier 1"));
     SCENE(36000u, 32300u, 32300u, 32260u); PLAY(8); ASSERT(cv_gov_tier == CV_GOV_LITE);

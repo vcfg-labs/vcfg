@@ -825,7 +825,7 @@ static int cv_gov_worth(uint32_t with_us, uint32_t off_us, uint32_t mult, uint32
    79.4 without, FG off for 16 s in every scene of that kind). Not when the pairs do not show a quarter more frames than the
    game alone: 60 fps at 60 Hz, 100 at 120 Hz. */
 static volatile uint32_t cv_gov_lock_fps;   /* main.c: the player's lock, 20..59 fps the pairs are paced to; 0: none */
-static volatile uint32_t cv_gov_more;       /* main.c: multiplier Auto can still take a larger one: its answer to a late game, not a cheaper tier */
+static volatile uint32_t cv_gov_more;       /* main.c: multiplier Auto can still take a larger one: its answer to a late game (1), or a cheaper tier first (2) */
 static uint32_t cv_gov_goal_us(uint32_t vb_us, uint32_t mult, uint32_t lock_fps)
 {
     uint32_t pair = vb_us * mult, lock = lock_fps ? 1000000u / lock_fps : 0u;
@@ -870,7 +870,7 @@ typedef struct { uint32_t tier, bound, backoff, meas_backoff, kept_up, ceil, gap
 #define CV_GOV_SRC_NEW { .tier = CV_GOV_FULL, .kept_up = 4u, .ceil = 4u, .gap_tier = 4u }
 static cv_gov_src_t cv_gov_srcs[2] = { CV_GOV_SRC_NEW, CV_GOV_SRC_NEW };
 static uint32_t cv_gov_src_n;      /* frames of the other source in a row, the verdict is not theirs yet; 0: it is */
-static uint32_t cv_gov_src_tier, cv_gov_src_rule;   /* meanwhile: the verdict's tier, and the one the rules made of it */
+static uint32_t cv_gov_src_tier;   /* meanwhile: the verdict's tier, cv_gov_tier is what the rules make of it */
 static void cv_gov_reset(void)
 {
     cv_gov_srcs[0] = cv_gov_srcs[1] = (cv_gov_src_t)CV_GOV_SRC_NEW; cv_gov_src_n = 0u;
@@ -989,7 +989,7 @@ static void cv_gov_src_swap(void)
 {
     cv_gov_src_t *was = &cv_gov_srcs[cv_gov_route_id ^ 1u], *own = &cv_gov_srcs[cv_gov_route_id];
     uint32_t t0 = cv_gov_tier;
-    if (t0 == cv_gov_src_rule) cv_gov_tier = cv_gov_src_tier;
+    cv_gov_tier = cv_gov_src_tier;
     cv_gov_give_up("the motion source changed");
     if (cv_gov_probing) cv_gov_tier = cv_gov_trial_from;
     cv_gov_probing = cv_gov_src_n = 0u;
@@ -1020,15 +1020,15 @@ static void cv_gov_route(uint32_t r)
     if (cv_gov_own60_was) return;
     if (cv_gov_src_n) {   /* back before the other one had held */
         cv_gov_src_n = 0u;
-        if (cv_gov_tier == cv_gov_src_rule) cv_gov_tier = cv_gov_src_tier;
-        cv_gov_tier = cv_gov_rule_tier();   /* a step down meanwhile */
+        cv_gov_tier = cv_gov_src_tier;
+        cv_gov_tier = cv_gov_rule_tier();
         return;
     }
     cv_gov_src_n = 1u;
     cv_gov_src_tier = cv_gov_tier;
     /* C236T2 / NOCHEAP: frames without confirmed vectors never run on CHEAP (tier 2): back to the 2.36 tier if a
        vector-route step was never measured on the 2.36 tier, else tier 1 (LITE). */
-    cv_gov_src_rule = cv_gov_tier = cv_gov_rule_tier();
+    cv_gov_tier = cv_gov_rule_tier();
     if (cv_gov_tier == CV_GOV_FULL && cv_gov_src_tier != CV_GOV_FULL)
         lg("CANVAS: budget governor: no game vectors: back to the 2.36 tier (tier %u was decided on the vector route, "
            "never measured on the 2.36 tier)\n", cv_gov_src_tier);
@@ -1308,7 +1308,8 @@ static void cv_gov_sample(uint64_t now, uint32_t dt_us, uint32_t gpu_us, uint32_
     /* WINEND: a slow game in its window without FG is an answer, not a change of the class: the end of the window reads it
        (GOVFREE). In one title every window ended here without a word: 39 fps with FG, 31 without (console 2026-12-22) */
     if (cv_gov_meas && was60 && vb_cls > 60u && goal_us <= t60_us) cv_gov_is60 = 1u;
-    int picked = nm_gov > 1u && vb_cls > 60u && !__atomic_load_n(&cv_gov_planned, __ATOMIC_RELAXED);   /* PICKED: pairs of x3 / x4 */
+    /* PICKED: pairs of x3 / x4, or Auto's of x2: it takes more generated frames before it gives up on them */
+    int picked = (nm_gov > 1u || cv_gov_more) && vb_cls > 60u && !__atomic_load_n(&cv_gov_planned, __ATOMIC_RELAXED);
     if (picked) { cv_gov_is60 = 0u; t30_us = goal_us; }   /* the goal is their rate, a 60 left over from x2 is no class here */
     if (vb_cls == 60u) cv_gov_free = 0u;
     if (cv_gov_own60_was || (cv_gov_free && !picked)) cv_gov_is60 = 1u;   /* HFR60T: known, not read from the period; GOVFREE: no class */
@@ -1580,7 +1581,7 @@ static void cv_gov_sample(uint64_t now, uint32_t dt_us, uint32_t gpu_us, uint32_
     for (uint32_t i = 0; i < CV_GOV_LONG; ++i) if (cv_gov_slk[i] > slk_max) slk_max = cv_gov_slk[i];
     if (late && cv_gov_tier != CV_GOV_OFF && slk_max < 5000u) {
         if (cv_gov_bound != 1u) cv_gov_ok_t = 0ull;
-        if (cv_gov_more) return;
+        if (cv_gov_more == 1u) return;
         cv_gov_susp_t = now;
         uint64_t pause = cv_gov_meas_backoff ? CV_GOV_HOLD_US << (cv_gov_meas_backoff - 1u) : CV_GOV_MEAS_GAP_US;
         int go = since >= (cv_gov_gap_us ? cv_gov_gap_us : CV_GOV_MEAS_GAP_US) &&
@@ -3287,6 +3288,23 @@ static void canvas_harvest(void)
 // loading-screen gate (#81, gv.h gv_loading_now): 1 = armed for this title (plugin_load: load_gate_mode, flag file
 // /data/bb_probe/load_gate; default the CUSA18723 family only, "0" off, "all" every title)
 static int g_load_gate = 0;
+/* A hitch: the frame took much longer or shorter than the ones before it (a stall, another rate). Its pair is made of copies of the real
+   frame. It has to differ from both of the last two: frames that come long and short in turn are a pace, no hitch. We make such a turn
+   ourselves: a pair of copies costs the GPU 5..10 ms less, a game that waits for the GPU comes that much earlier with its next frame,
+   the one behind that is late again and was the next hitch. Half of all pairs were copies until the scene changed (console 2026-12-23,
+   x4: frames of 24 and 43 ms, 45 copies of 90; x2 in many runs before) */
+static int cv_dt_step(uint32_t dt_us, uint32_t from_us)
+{
+    return (uint64_t)dt_us * 100u < (uint64_t)from_us * 67u || (uint64_t)dt_us * 100u > (uint64_t)from_us * 150u;
+}
+static int cv_hitch(uint32_t dt_us)
+{
+    static uint32_t seen[2];   /* the last two frames, copies too; cv_last_dt is 0 behind a copy */
+    uint32_t before = seen[0];
+    seen[0] = seen[1]; seen[1] = dt_us;
+    return dt_us > 66667u || (cv_last_dt && cv_dt_step(dt_us, cv_last_dt) && (!before || cv_dt_step(dt_us, before)));
+}
+
 #if CV_MV_FG && CV_PC && defined(CV_FLOW_T_PASS)
 /* x3 / x4 in the net order, at the place of pc_out or right after it: pc_still once, then pc_out_t for the first and the last
    generated frame (ft_ctrl[0 / 1] and the T#s mid0 / mid1, as flow_t + gather_t have them) */
@@ -3364,7 +3382,9 @@ static uint32_t canvas_build_locked(uint32_t **out, uint64_t B, const uint64_t *
             if (busy_ok) cv_gov_busy += 2u;   /* GOVBUSY5/7: not during the guard or before the new tier's windows */
         }
         if (cv_gov_busy >= 8u && busy_next != cv_gov_tier && busy_ok && busy_counts) {
-            uint32_t prev = cv_gov_down(busy_next, sceKernelGetProcessTime());
+            uint32_t prev = cv_gov_tier;
+            if (cv_gov_src_n) cv_gov_src_swap();   /* too dear on the source of these frames: its verdict steps, not the other one's */
+            (void)cv_gov_down(cv_gov_tier > busy_next ? cv_gov_tier : busy_next, sceKernelGetProcessTime());
             if (cv_gov_tier != CV_GOV_OFF) { cv_gov_busy_guard = CV_GOV_BUSY_GUARD; cv_gov_busy_stepped = 1u; }
             cv_gov_c236_track(prev);
             if (cv_gov_tier == CV_GOV_OFF) {
@@ -3385,6 +3405,17 @@ static uint32_t canvas_build_locked(uint32_t **out, uint64_t B, const uint64_t *
     cv_busy_run = 0; if (cv_gov_busy) cv_gov_busy--;
     if (dt_us > 66667u) cv_win_stall++;   /* GOVBUSY4: a stalled game frame of this window (loading) */
     if (cv_gov_tier == CV_GOV_OFF) {
+#if CV_MV_FG
+        /* "off for the session" was found on the own flow when there were no vectors to wait for. Now there are some: their passes
+           were never judged, and only generated frames can confirm them. So the probes up run again */
+        if (cv_gov_off_all && cv_gov_no_vec() && seq % 64u == 0u && __atomic_load_n(&g_cv_gv_on, __ATOMIC_ACQUIRE)) {
+            uint32_t vt[8], vbytes, vgen; uint64_t va; float vscale;
+            if (gv_mvfg_target(vt, &va, &vbytes, &vgen, &vscale)) {
+                cv_gov_off_all = 0u; cv_gov_clear_win();
+                lg("CANVAS: budget governor: the game has motion vectors now: FG is no longer off for the session\n");
+            }
+        }
+#endif
         cv_gov_sample(sceKernelGetProcessTime(), dt_us, 0u, 0u);
         cv_gov_c236_track(CV_GOV_OFF);   /* the end of a measurement window */
         if (cv_gov_tier == CV_GOV_OFF) { cv_last_dt = dt_us; return 0; }
@@ -3409,9 +3440,7 @@ static uint32_t canvas_build_locked(uint32_t **out, uint64_t B, const uint64_t *
     int cold = __atomic_exchange_n(&cv_need_cold, 0, __ATOMIC_ACQ_REL) || cv_last_seq + 1u != seq ||
                cv_last_route != route || cv_last_handle != (uint32_t)handle || cv_last_dfmt != dfmt ||
                (ringm && ring_a < 0);
-    int hitch = dt_us > 66667u || (cv_last_dt &&
-                 ((uint64_t)dt_us * 100u < (uint64_t)cv_last_dt * 67u ||
-                  (uint64_t)dt_us * 100u > (uint64_t)cv_last_dt * 150u));
+    int hitch = cv_hitch(dt_us);
     int load = g_load_gate && gv_loading_now();   /* a loading screen: every frame is a hitch copy (flicker, #81) */
     {
         static int s_load_prev;

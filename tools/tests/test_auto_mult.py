@@ -31,10 +31,12 @@ FRAME = r"""
 #include <stdio.h>
 #include "auto_mult.h"
 #define FG_MULT_AUTO 5
+#define CV_GOV_FULL 0u
 #define CV_GOV_CHEAP 2u
 static void lg(const char *f, ...) { (void)f; }
 static struct { int fg_mult, render_mode, fps_lock; } g_cfg = { 4, 0, 60 };
 static int g_out_hz = 120, plan, g_nmid = 3, g_hfr_60_regime, cv_need_cold, resets; static uint64_t now = 5000000;
+static uint32_t cv_gov_meas_backoff, c236; static uint32_t cv_gov_c236_route(void) { return c236; }
 static uint32_t cv_gov_tier, cv_gov_nm_cap, cv_gov_more, g_cv_ready_us[4], cv_lp_fence_us, cv_lp_frame_us = 9000, g_cpu_ema_us = 9000, g_am_most = 2;
 static AutoMult g_am;
 static int slotplan_on(void) { return plan; }
@@ -62,7 +64,26 @@ int main(void)
     g_nmid = 2; run(1, 25000); CHECK(!cv_gov_more);                                            /* no buffer for more: the governor's turn */
     g_nmid = 3; run(200, 40000); CHECK(g_am.mult == 4 && !cv_gov_more && g_am_most == 4);
     g_out_hz = 60; run(5, 33400); CHECK(!cv_gov_more);
-    g_out_hz = 120; g_am.mult = 2; g_hfr_60_regime = 0; run(1, 16700); CHECK(g_hfr_60_regime == 1);   /* Auto's x2 are pairs of two refreshes */
+    /* 120 -> 100 Hz: there is no x4, and nobody says that its memory is missing */
+    g_out_hz = 100; run(1, 40000); CHECK(g_am.mult == 3 && !cv_gov_more); g_out_hz = 120;
+    /* a scene for x4 with buffers for x2 only, then a light one: x2 is all it wants */
+    g_nmid = 1; g_am.mult = 2; run(100, 40000); CHECK(g_am.mult == 4); run(300, 40000); CHECK(g_am.mult == 4); g_cv_ready_us[1] = 14000; run(900, 16700); CHECK(g_am.mult == 2);
+    /* the same when x2 has no time to spare, 17.2 ms of 16.7: it holds, so nothing is missing. And that is no try of a smaller one */
+    g_am.mult = 2; run(100, 40000); CHECK(g_am.mult == 4); g_cv_ready_us[1] = 17200; run(900, 17200); CHECK(g_am.mult == 2 && !g_am.up_t);
+    g_nmid = 2; g_am.mult = 3; run(100, 40000); CHECK(g_am.mult == 4); g_cv_ready_us[2] = 24700; run(700, 25026); CHECK(g_am.mult == 3 && !g_am.up_t);
+    run(60, 40000); CHECK(g_am.mult == 4 && !g_am.fails); g_cv_ready_us[2] = 0; g_nmid = 3;
+    /* 55 fps at x2: the cheaper tier is asked for, for 5 s; not when it was tried, is no cheaper, or could not do it */
+    #define X2() do { g_am = (AutoMult){ 0 }; g_am.mult = 2; cv_gov_tier = cv_gov_meas_backoff = 0; cv_lp_frame_us = 7000; g_cv_ready_us[1] = 18100; } while (0)
+    X2(); run(70, 18200); CHECK(g_am.mult == 2 && cv_gov_more == 2);
+    cv_gov_tier = 1; run(40, 16700); CHECK(g_am.mult == 2 && cv_gov_more == 1);                /* it holds 60 now */
+    X2(); run(400, 18200); CHECK(g_am.mult == 3 && cv_gov_more == 1);
+    X2(); cv_gov_meas_backoff = 1; run(90, 18200); CHECK(g_am.mult == 3);                      /* the governor waits after a try: x3 at once */
+    X2(); c236 = 1; run(90, 18200); CHECK(g_am.mult == 3); c236 = 0;
+    X2(); g_cv_ready_us[1] = 22000; run(70, 22000); CHECK(g_am.mult == 3);
+    X2(); int r0 = resets; cv_gov_tier = 1; run(90, 18200); CHECK(g_am.mult == 3 && resets == r0 + 1 && cv_gov_tier == 0);   /* x3 is judged from the top */
+    /* a lock under the 60 fps class: x4 from the first frame, and the 60 -> 120 state is left alone */
+    X2(); g_hfr_60_regime = 0; g_cfg.fps_lock = 30; run(1, 16700); CHECK(g_am.mult == 4 && !g_hfr_60_regime); g_cfg.fps_lock = 60;
+    g_am.mult = 2; g_hfr_60_regime = 0; run(1, 16700); CHECK(g_hfr_60_regime == 1);   /* Auto's x2 are pairs of two refreshes */
     return 0;
 }
 """
@@ -129,6 +150,23 @@ class TestAutoMult(unittest.TestCase):
             self.assertLessEqual(len(p.steps), 9, name + ": " + p.text)
             self.calm(p, name, 113.0 if name.startswith("30") else 117.0)
 
+    def test_a_cheaper_tier_before_x3(self) -> None:
+        """A game x2 just misses 60 with: the governor's cheaper tier (here: half the canvas time) makes 60 + 60, x3 would be 40 + 80."""
+        for vout in (0, 1):
+            for gpu, want in ((8.0, 2), (10.5, 2), (12.0, 2), (14.5, 3)):
+                p = Play(self.exe, lambda t, g=gpu: g, 60, lite=0.5, vout=vout)
+                self.assertEqual(p.mult[-1], want, f"{gpu} ms, vout {vout}: {p.text}")
+                self.assertGreater(p.pics, 117.0, f"{gpu} ms, vout {vout}: {p.text}")
+                self.assertAlmostEqual(p.fps, 119.88 / want, delta=1.7, msg=f"{gpu} ms, vout {vout}: {p.text}")   # the probes of tier 0
+
+    def test_no_pacer_in_front_of_the_submit(self) -> None:
+        """pace_order 2, copies for 2-buffer games: the flip queue holds the game and no pacer notes when it was let go. The game's own time stood
+        still at that of the heaviest scene, and Auto never came down again."""
+        for vout in (0, 1):
+            for heavy, light in ((18.0, 5.0), (21.0, 6.0)):
+                p = Play(self.exe, lambda t, h=heavy, g=light: h if t < 15 else g, 60, pace_order=2, vout=vout)
+                self.assertEqual(p.mult[-1], 2, f"{heavy} -> {light} ms, vout {vout}: {p.text}")
+
     def test_a_lighter_scene_is_found(self) -> None:
         p = Play(self.exe, lambda t: at(40) if t < 40 else 5.0, 80)
         self.assertEqual(p.mult[-1], 2, p.text)
@@ -143,7 +181,7 @@ class TestAutoMult(unittest.TestCase):
                 self.assertLessEqual(len(p.steps), 3, f"limiter {limit}: {p.text}")
         for lock, want in ((60, 2), (55, 3), (45, 3), (40, 3), (35, 4), (30, 4)):
             p = Play(self.exe, lambda t: 6.0, 60, fps_lock=lock)
-            self.assertEqual((p.mult[-1], len(p.steps)), (want, int(want > 2)), f"lock {lock}: {p.text}")
+            self.assertEqual((p.mult[-1], len(p.steps)), (want, 0), f"lock {lock}: {p.text}")   # known from the first frame (it was one step, after 1.2 s)
             self.assertGreater(p.pics, 118.4, f"lock {lock}: {p.text}")
         for gpu, want in ((8, 2), (15, 3), (20, 3)):
             p = Play(self.exe, lambda t, g=gpu: g, 40, hz=100)

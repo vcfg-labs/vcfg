@@ -109,5 +109,6 @@ for ln in asm.splitlines():
         n[block, k] = n.get((block, k), 0) + bool(re.match(p, ln))
 path = {b: [n["main", k] + n[b, k] + n["write", k] for k in ("v", "read", "store")] for b in ("keys", "controller")}
 check(path["controller"][1:] == [5, 1] and path["keys"][1:] == [5, 1] and path["controller"][0] <= path["keys"][0], f"cost of each path (vector instructions, reads, writes): {path}")
-check(narrow <= {"undo", "count", "count2"}, f"the path is picked for the whole dispatch, only the counters of UNSCALE take single pixels ({sorted(narrow)})")
+# keep3: the first pixel of a block writes the one byte that stands for the block (in place)
+check(narrow <= {"undo", "count", "count2", "keep3"}, f"the path is picked for the whole dispatch, only the counters of UNSCALE and the byte of a block take single pixels ({sorted(narrow)})")
 sys.exit("FAILED: %d" % len(fails) if fails else print("PASS"))

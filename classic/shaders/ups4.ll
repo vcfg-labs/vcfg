@@ -34,19 +34,28 @@
 ; table (DEV_UPS.md, A2; DEV_SHARP.md). Green, red and blue follow it. Not further than a quarter of the range of the centre and the
 ; 4 beside it, and with 5 not further than 6 levels: the HUD is drawn at full size there and must not get halos. A pixel whose alpha is the one at 0x58 stays: it has been sharpened already, and the game has not drawn it anew.
 ; 1 load + 4 gather4.
+;
+; In place (8 more in 0x70: 11 and 13 the sixth path, 12 the way back): the result has to end up in the picture that was read, and
+; the neighbours still need the old one. Written and read back whole, that is 33 MB of traffic at 1080p (console 2026-12-23: 0.70 ms
+; in a title whose memory is busy). So the sixth path writes the changes of green only, one signed byte a pixel, 64 in a row for a
+; block of 8x8 pixels, and nothing for a block without any; a change of less than one step (a level of 255, half of one in 2_10_10_10) counts as none. The way back
+; visits every block, leaves at once where nothing changed, and adds the changes elsewhere: 1 load, 1 store.
 ; table:
 ;   +0x00 T#in (the frame to enlarge)      +0x20 T#out (the frame to show)
 ;   +0x40 f32x4 { 1 / out_w, 1 / out_h, in_w, in_h }
 ;   +0x50 f32x4 { 1 / in_w, 1 / in_h, c, cut }   cut: 0 = the first path; else added to 16 x the phase before it is cut off:
 ;                                                -0.01 where the step in / out is not exact in binary, +0.01 where it is
 ;   +0x60 S# bilinear, clamp to edge, normalised coordinates
-;   +0x70 u32 0 = the first path, 1 the third, 2 the fourth, 4 the fifth, 3 or 5 the sixth
+;   +0x70 u32 0 = the first path, 1 the third, 2 the fourth, 4 the fifth, 3 or 5 the sixth; 11, 13, 12: in place
+;   +0x40 f32x2 in place: steps of a change per 1.0, and the reciprocal; +0x48 u64: the changes, and 240 x 135 x 64 behind them a byte
+;         for every block: is there any
 ;   +0x58 sixth path: the alpha of a pixel that stays, 2 = there is no such pixel
 ;   +0x74 f32x3 sixth path: the weight of one texel beside, diagonal, at two; the centre has the rest to 1
-;   +0x74 f32 fifth path: the alpha to write, 0 = 1 as all the others do
+;   +0x74 f32 fifth path and the way back: the alpha to write, 0 = 1 as all the others do
 ;   +0xA0 f32x16 third path: its numbers c, h, o1, o2 as { e0, e1, d0, d1 }, with t = f - 1/2:
 ;                the function at f and 1 - f = (e0 + e1 t^2) +- t (d0 + d1 t^2)
 ;   +0xA0 f32x6 fourth path: with p = x - m, the weights of m-+2 = (e0 + e1 p^2) +- p d, then the same of m-+1
+;   +0xE0 u32 path 13, written: of one block in sixteen, how many have a change
 ;   +0xE0 u32x2 fourth path, written: pixels counted that have an edge near them, and those of them left as they are
 ; Dispatch: ceil(out_w / 8) x ceil(out_h / 8) groups of 8x8 (a store outside T#out is dropped by the hardware).
 target triple = "amdgcn--"
@@ -58,6 +67,9 @@ declare float @llvm.maxnum.f32(float, float)
 declare float @llvm.minnum.f32(float, float)
 declare <4 x float> @llvm.amdgcn.image.load.2d.v4f32.i32(i32 immarg, i32, i32, <8 x i32>, i32 immarg, i32 immarg)
 declare float @llvm.fabs.f32(float)
+declare float @llvm.rint.f32(float)
+declare i64 @llvm.amdgcn.ballot.i64(i1)
+declare i32 @llvm.amdgcn.readfirstlane.i32(i32)
 
 ; the four weights of the Keys cubic (a = -c) at fraction f, for the texels -1, 0, 1, 2; their sum is exactly 1
 define internal <4 x float> @cubic(float %f, float %c) alwaysinline {
@@ -189,6 +201,25 @@ define internal float @sat(float %x) alwaysinline {
   ret float %b
 }
 
+; in place: where the changes of a block lie, and its byte
+define internal { ptr addrspace(1), ptr addrspace(1) } @block(ptr addrspace(4) %tbl, i32 %gx, i32 %gy) alwaysinline {
+  %p = getelementptr i8, ptr addrspace(4) %tbl, i64 72
+  %a = load i64, ptr addrspace(4) %p, align 8, !invariant.load !0
+  %r = mul i32 %gy, 240
+  %n = add i32 %r, %gx
+  %b = shl i32 %n, 6
+  %bo = zext i32 %b to i64
+  %no = zext i32 %n to i64
+  %d = add i64 %a, %bo
+  %f0 = add i64 %a, %no
+  %f1 = add i64 %f0, 2073600
+  %dp = inttoptr i64 %d to ptr addrspace(1)
+  %fp = inttoptr i64 %f1 to ptr addrspace(1)
+  %r0 = insertvalue { ptr addrspace(1), ptr addrspace(1) } undef, ptr addrspace(1) %dp, 0
+  %r1 = insertvalue { ptr addrspace(1), ptr addrspace(1) } %r0, ptr addrspace(1) %fp, 1
+  ret { ptr addrspace(1), ptr addrspace(1) } %r1
+}
+
 define amdgpu_cs void @main(ptr addrspace(4) inreg %tbl, i32 inreg %gx, i32 inreg %gy, i32 %tid) #0 {
 entry:
   %lx = and i32 %tid, 7
@@ -239,7 +270,11 @@ own2:
 
 own3:
   %is5 = icmp eq i32 %third, 4
-  br i1 %is5, label %copy, label %own4
+  br i1 %is5, label %copy, label %own5
+
+own5:
+  %is7 = icmp eq i32 %third, 12
+  br i1 %is7, label %back, label %own4
 
 own4:
   %is6 = icmp ne i32 %third, 0
@@ -255,6 +290,34 @@ copy:
   %k.a0 = bitcast i32 %k.ai to float
   %k.no = icmp eq i32 %k.ai, 0
   %k.al = select i1 %k.no, float 1.0, float %k.a0
+  br label %write
+
+back:
+  %b.g = call { ptr addrspace(1), ptr addrspace(1) } @block(ptr addrspace(4) %tbl, i32 %gx, i32 %gy)
+  %b.d = extractvalue { ptr addrspace(1), ptr addrspace(1) } %b.g, 0
+  %b.f = extractvalue { ptr addrspace(1), ptr addrspace(1) } %b.g, 1
+  %b.f8 = load volatile i8, ptr addrspace(1) %b.f, align 1
+  %b.fi = zext i8 %b.f8 to i32
+  %b.fu = call i32 @llvm.amdgcn.readfirstlane.i32(i32 %b.fi)
+  %b.none = icmp eq i32 %b.fu, 0
+  br i1 %b.none, label %end, label %back2
+
+back2:
+  %b.i = zext i32 %tid to i64
+  %b.p = getelementptr i8, ptr addrspace(1) %b.d, i64 %b.i
+  %b.c = load volatile i8, ptr addrspace(1) %b.p, align 1
+  %b.ci = sext i8 %b.c to i32
+  %b.cf = sitofp i32 %b.ci to float
+  %b.ch = fmul float %b.cf, %roh
+  %b.rgb = call <4 x float> @llvm.amdgcn.image.load.2d.v4f32.i32(i32 15, i32 %x, i32 %y, <8 x i32> %ti, i32 0, i32 0)
+  %b.r0 = extractelement <4 x float> %b.rgb, i32 0
+  %b.g0 = extractelement <4 x float> %b.rgb, i32 1
+  %b.b0 = extractelement <4 x float> %b.rgb, i32 2
+  %b.r = fadd float %b.r0, %b.ch
+  %b.gr = fadd float %b.g0, %b.ch
+  %b.b = fadd float %b.b0, %b.ch
+  %pb = getelementptr i8, ptr addrspace(4) %tbl, i64 116
+  %b.al = load float, ptr addrspace(4) %pb, align 4, !invariant.load !0
   br label %write
 
 keys:
@@ -806,7 +869,8 @@ pre:
   %s.t40 = call float @llvm.maxnum.f32(float %s.ig, float %s.t39)
   %s.t41 = fsub float %s.t40, %s.t36
   %s.t42a = fmul float %s.t41, 0.25
-  %s.is5 = icmp eq i32 %third, 5
+  %s.id = and i32 %third, 7
+  %s.is5 = icmp eq i32 %s.id, 5
   %s.cap = select i1 %s.is5, float 0x3F98181820000000, float 1.0
   %s.t42 = call float @llvm.minnum.f32(float %s.t42a, float %s.cap)
   %s.t43 = fsub float %s.t36, %s.t42
@@ -821,13 +885,60 @@ pre:
   %s.og = fadd float %s.ig, %s.t47
   %s.or = fadd float %s.ir, %s.t47
   %s.ob = fadd float %s.ib, %s.t47
-  br label %write
+  %s.thru = icmp ugt i32 %third, 7
+  br i1 %s.thru, label %keep, label %write
+
+keep:
+  %h.w = fmul float %s.t47, %row
+  %h.a = call float @llvm.fabs.f32(float %h.w)
+  %h.no = fcmp olt float %h.a, 0x3FEFFF2E40000000
+  %h.s = select i1 %h.no, float 0.0, float %h.w
+  %h.r = call float @llvm.rint.f32(float %h.s)
+  %h.lo = call float @llvm.maxnum.f32(float %h.r, float -127.0)
+  %h.hi = call float @llvm.minnum.f32(float %h.lo, float 127.0)
+  %h.i = fptosi float %h.hi to i32
+  %h.yes = icmp ne i32 %h.i, 0
+  %h.m = call i64 @llvm.amdgcn.ballot.i64(i1 %h.yes)
+  %h.any = icmp ne i64 %h.m, 0
+  %h.g = call { ptr addrspace(1), ptr addrspace(1) } @block(ptr addrspace(4) %tbl, i32 %gx, i32 %gy)
+  %h.d = extractvalue { ptr addrspace(1), ptr addrspace(1) } %h.g, 0
+  %h.f = extractvalue { ptr addrspace(1), ptr addrspace(1) } %h.g, 1
+  br i1 %h.any, label %keep2, label %keep3
+
+keep2:
+  %h.c = trunc i32 %h.i to i8
+  %h.t = zext i32 %tid to i64
+  %h.p = getelementptr i8, ptr addrspace(1) %h.d, i64 %h.t
+  store i8 %h.c, ptr addrspace(1) %h.p, align 1
+  br label %keep3
+
+keep3:
+  %h.one = icmp eq i32 %tid, 0
+  br i1 %h.one, label %keep4, label %end
+
+keep4:
+  %h.b = zext i1 %h.any to i8
+  store i8 %h.b, ptr addrspace(1) %h.f, align 1
+  %h.gi = or i32 %gx, %gy
+  %h.g3 = and i32 %h.gi, 3
+  %h.g0 = icmp eq i32 %h.g3, 0
+  %h.13 = icmp eq i32 %third, 13
+  %h.n0 = and i1 %h.g0, %h.13
+  %h.n1 = and i1 %h.n0, %h.any
+  br i1 %h.n1, label %keep5, label %end
+
+keep5:
+  %h.ci = ptrtoint ptr addrspace(4) %tbl to i64
+  %h.c0 = add i64 %h.ci, 224
+  %h.q = inttoptr i64 %h.c0 to ptr addrspace(1)
+  %h.old = atomicrmw add ptr addrspace(1) %h.q, i32 1 monotonic
+  br label %end
 
 write:
-  %r = phi float [ %or0, %keys ], [ %c.r0, %controller ], [ %p.r, %plus ], [ %q.r, %undone ], [ %k.r, %copy ], [ %s.or, %pre ]
-  %gg = phi float [ %g2, %keys ], [ %c.g0, %controller ], [ %p.t95, %plus ], [ %q.g, %undone ], [ %k.g, %copy ], [ %s.og, %pre ]
-  %bl = phi float [ %ob0, %keys ], [ %c.b0, %controller ], [ %p.b, %plus ], [ %q.b, %undone ], [ %k.b, %copy ], [ %s.ob, %pre ]
-  %al = phi float [ 1.0, %keys ], [ 1.0, %controller ], [ 1.0, %plus ], [ 1.0, %undone ], [ %k.al, %copy ], [ 1.0, %pre ]
+  %r = phi float [ %or0, %keys ], [ %c.r0, %controller ], [ %p.r, %plus ], [ %q.r, %undone ], [ %k.r, %copy ], [ %s.or, %pre ], [ %b.r, %back2 ]
+  %gg = phi float [ %g2, %keys ], [ %c.g0, %controller ], [ %p.t95, %plus ], [ %q.g, %undone ], [ %k.g, %copy ], [ %s.og, %pre ], [ %b.gr, %back2 ]
+  %bl = phi float [ %ob0, %keys ], [ %c.b0, %controller ], [ %p.b, %plus ], [ %q.b, %undone ], [ %k.b, %copy ], [ %s.ob, %pre ], [ %b.b, %back2 ]
+  %al = phi float [ 1.0, %keys ], [ 1.0, %controller ], [ 1.0, %plus ], [ 1.0, %undone ], [ %k.al, %copy ], [ 1.0, %pre ], [ %b.al, %back2 ]
   %or = call float @sat(float %r)
   %og = call float @sat(float %gg)
   %ob = call float @sat(float %bl)
@@ -838,6 +949,9 @@ write:
   %pto = getelementptr i8, ptr addrspace(4) %tbl, i64 32
   %to = load <8 x i32>, ptr addrspace(4) %pto, align 32, !invariant.load !0
   call void @llvm.amdgcn.image.store.2d.v4f32.i32(<4 x float> %o3, i32 15, i32 %x, i32 %y, <8 x i32> %to, i32 0, i32 0)
+  br label %end
+
+end:
   ret void
 }
 

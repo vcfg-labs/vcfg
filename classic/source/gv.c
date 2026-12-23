@@ -526,8 +526,8 @@ static mv_cand_t g_mvc[MV_NC]; static int g_mvc_n = 0;       // IO thread
 static scene_t g_scene, g_scene_next;
 static volatile uint32_t g_scene_wh = 0;   // width << 16 | height of a scaled scene, 0 = the scan-out size (any thread)
 static uint64_t g_own[16];
-static volatile uint32_t g_nown, g_own_read, g_own_looks;   // the last: how many frames of the scene are still to be looked at for that (gvlook.h)
-#define GV_OWN_LOOKS 6u   // 3, 6, 12, 24, 48 and 96 seconds apart
+static volatile uint32_t g_nown, g_own_read, g_own_looks;   // the last: how much is still to be looked at for that (gvlook.h)
+#define GV_OWN_LOOKS 18u   // a frame of the scene counts as three
 void gv_set_own(void *const *bufs, uint32_t n)
 {
     __atomic_store_n(&g_nown, 0u, __ATOMIC_RELEASE);
@@ -4333,7 +4333,7 @@ static void probe_scan(void)
         gvw_note("SCAN walk stuck at %u ms per piece (call-anchored): partial result, stuck-cursor %u ms\n", wms, nms);
     }
     scene_note(f);
-    if (f->own_read) __atomic_store_n(&g_own_read, 1u, __ATOMIC_RELEASE);
+    if (pm4_own_old(f)) __atomic_store_n(&g_own_read, 1u, __ATOMIC_RELEASE);
     taa_scan(f);
     GE.taa_vel = g_taa_vel; GE.taa_hist = g_taa_hist; GE.taa_depth = g_taa_depth;   // EVPACK-b: this scan's pick for gvp_scan
     if (!g_mv_done && (g_mv || g_mvfg || g_gvwide)) mv_collect(f);

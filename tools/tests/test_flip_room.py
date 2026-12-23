@@ -7,12 +7,14 @@ two flips, the third gave up after 30 ms and the game's own flip went into the f
 1. The real hooks on the virtual console (cadence_rig.py, its queue refuses the 7th flip): the display stands still for 200 ms or 1.5 s
    in a pair, or changes from 120 to 60 Hz there, x2 / x3 / x4, both kinds of flip. Every frame of the game is shown, none is refused,
    the pace of the pairs is back behind it, and the submit section is never held for longer than the valve waits (80 ms).
-2. The memory valve comes while a flip waits for its place: it gets the memory at once, the rest of the pair shows no buffer of ours.
+2. The memory valve comes while a flip waits for its place: it gets the memory at once, the rest of the pair shows no buffer of ours,
+   whether it has to wait for a place or not. A display that never moves again holds the game for 5 s, then VideoOut's refusal goes to it.
 3. VideoOut's own flips at x4: the hook waits for the finished canvas frame, so the places come first; the canvas waited for its
    buffers in that time, and with 14 ms of canvas work every second pair or all of them were one real frame alone.
 """
 import pathlib
 import random
+import re
 import subprocess
 import sys
 import tempfile
@@ -32,12 +34,12 @@ VALVE = r"""
 typedef struct { int32_t flipPendingNum; } VoFlipStatus;
 static char said[256];
 static volatile int g_fg_submitting, g_mem_hibernating;
+static int32_t g_handle = 1;
 static int g_hib_sub_vain, g_gpu_state = 1;
 static uint32_t g_flips = 500, g_vo_submit_flips, g_hibernated_at_flip, g_hibernated_releases_base, g_dbg_releases, g_gpu_drain_waits;
 static void *g_work = &g_work;
 static uint32_t done = 7; static volatile uint32_t *g_done = &done; static uint32_t g_last_seq = 7;
 static uint64_t now, moves_at = ~0ull, valve_at = ~0ull, valve_us; static int pend = 6, rc, valve_ok = -1, in_valve;
-static uint64_t sceKernelGetProcessTime(void) { return now; }
 static int valve_hibernate_and_drain_gpu(void);
 static void sceKernelUsleep(uint32_t us)      /* the game's other thread runs while this one sleeps */
 {
@@ -54,17 +56,20 @@ static int32_t read_flip_status(int32_t h, VoFlipStatus *s) { (void)h; s->flipPe
 int main(void)
 {
     CHECK(fg_submit_try_enter(1, 0) && g_fg_submitting == 1);
-    pend = 5; CHECK(flip_place(1, MID_PLACE_US) && flip_place(1, 0u) && now == 0);          /* there is a place */
-    pend = 6; moves_at = 8000; CHECK(flip_place(1, MID_PLACE_US) && now >= 8000 && now < 8300);
-    moves_at = ~0ull; now = 0; CHECK(!flip_place(1, MID_PLACE_US) && now >= 30000 && now < 31000);   /* a generated frame is dropped */
-    moves_at = now + 200000; CHECK(flip_place(1, 0u) && now >= moves_at && now < moves_at + 300);    /* the game's own waits */
-    CHECK(strstr(said, "the flip queue was full for 200 ms"));
-    moves_at = ~0ull; rc = -1; uint64_t t = now; CHECK(flip_place(1, 0u) && now == t); rc = 0;       /* VideoOut does not say */
+    pend = 5; CHECK(flip_place(1, 1) && flip_place(1, 0) && now == 0);                     /* there is a place */
+    pend = 6; moves_at = 8000; CHECK(flip_place(1, 1) && now >= 8000 && now < 8300);
+    moves_at = ~0ull; now = 0; CHECK(!flip_place(1, 1) && now >= 30000 && now < 34000);              /* a generated frame is dropped */
+    moves_at = now + 200000; CHECK(flip_place(1, 0) && now >= moves_at && now < moves_at + 300);     /* the game's own waits */
+    CHECK(strstr(said, "the flip queue was full for 18") && !strstr(said, "in vain"));               /* in sleeps: 200 us are 220 here */
+    moves_at = ~0ull; rc = -1; uint64_t t = now; CHECK(flip_place(1, 0) && now == t); rc = 0;        /* VideoOut does not say */
+    CHECK(flip_place(2, 0) && flip_room(2, 0) && now == t);                                          /* another display: not our frames */
+    CHECK(!flip_place(1, 0) && now - t >= 5000000 && now - t < 5600000 && strstr(said, "in vain"));  /* it stands still for good */
     CHECK(g_fg_submitting == 1);
     /* the valve comes 5 ms into the wait of a generated frame, of the game's own: not held up, and told apart */
-    for (uint32_t max = 0u; max <= MID_PLACE_US; max += MID_PLACE_US) {
+    for (int gen = 0; gen < 2; gen++) {
         g_mem_hibernating = 0; valve_ok = -1; valve_at = now + 5000; moves_at = now + 20000;
-        CHECK(!flip_place(1, max));
+        CHECK(!flip_place(1, gen));
+        CHECK(!flip_place(1, 1) && !flip_place(1, 0));                                               /* the next flips of the pair find a place at once */
         CHECK(valve_ok == 1 && valve_us < 1000 && g_mem_hibernating && now >= moves_at && g_fg_submitting == 1 && !g_hib_sub_vain);
     }
     fg_submit_leave();
@@ -120,12 +125,13 @@ class TestFlipRoom(unittest.TestCase):
     def test_every_flip_of_the_hooks_goes_through_it(self) -> None:
         m = (SRC / "main.c").read_text(encoding="utf-8")
         for name in ("static int32_t vo_submit_flip_raw(int32_t handle, int32_t index", "static int32_t gnm_submit_and_flip_raw(int has_wl"):
-            self.assertIn("if (g_inject_on == 8) flip_room(", rig.func(m, name))
+            self.assertIn("if (g_inject_on == 8 && !g_fg_submitting) flip_room(", rig.func(m, name))
         gnm = m[m.index("static int32_t flip_inner_ex(int has_wl"):m.index("int32_t sceVideoOutSubmitFlip_hook(")]
         vo = m[m.index("int32_t sceVideoOutSubmitFlip_hook("):]
         for hook, own in ((gnm, "show_idx = index;"), (vo, "show_idx = u_idx;")):
             self.assertLess(hook.index("flip_room("), hook.index("if (!fg_submit_try_enter(can_fg8, hib_skip))"))   # outside the section
-            self.assertEqual(hook.count("MID_PLACE_US)"), 2)
+            self.assertEqual(len(re.findall(r"flip_place\((?:\(int32_t\))?handle, 1\)", hook)), 2)
+            self.assertIn("rc = r2;" if hook is gnm else "vr1 = vr2;", hook)      # what the hook returns is about the game's own flip
             self.assertIn(own, hook[hook.index("flip_place(", hook.index("if (fourth_flip && flip_place(") + 40):][:200])
 
 
