@@ -1749,7 +1749,10 @@ def pc_out_t(k, s):
     k.ft_step = True
     scale = _setup(k, s, vel=True)
     k.decls = k.decls + ''.join(l_ + '\n' for l_ in FT_DECLS.splitlines() if l_ and l_ not in k.decls)
-    _, x, y = k.init(FW, FH)
+    # 8x8 pixels per wave, the layout of the textures (as gather_t): a wave reads a quarter of the cache lines of a 64x1 one
+    k.gx, k.gy = (FW // 8) * (FH // 8), 1
+    x = k.op('add', k.op('shl', k.op('urem', '%gx', FW // 8), 3), k.op('and', '%tid', 7))
+    y = k.op('add', k.op('shl', k.op('udiv', '%gx', FW // 8), 3), k.op('lshr', '%tid', 3))
     t, _, _, _ = _ft_flags(k, s)
     t1 = k.fs(f(1), t)
     near_a = k.compare('olt', t, f(.5), 'float')
@@ -1798,8 +1801,10 @@ def pc_out_t(k, s):
     sh_a, sh_b = shift(g['b1']), shift(g['q1'])
     o_a = _ldf(k, still_d, cell(_near(k, g['b1'][0], FW), _near(k, g['b1'][1], FH)))
     o_b = _ldf(k, still_d, cell(*g['n1']))
+    o_a1 = _ldf(k, still_d, cell(_near(k, g['a1'][0], FW), _near(k, g['a1'][1], FH)))      # by A's own vector, another place in a turn
     own = k.sel(on, k.fm(_ldf(k, still_d, cell(x, y)), _mx(k, sh_a, sh_b)), f(0))
-    side = dict(a=k.fm(t1, k.fs(f(1), k.sel(on, k.fm(o_a, sh_a), f(0)))), b=k.fm(t, k.fs(f(1), k.sel(on, k.fm(o_b, sh_b), f(0)))))
+    side = dict(a=k.fm(t1, k.fs(f(1), k.sel(on, k.fm(o_a, sh_a), f(0)))), b=k.fm(t, k.fs(f(1), k.sel(on, k.fm(o_b, sh_b), f(0)))),
+                a1=k.fm(t1, k.fs(f(1), k.sel(on, k.fm(o_a1, shift(g['a1'])), f(0)))))
     tot = None
     acc = [None] * 3
     real = {}
@@ -1810,7 +1815,7 @@ def pc_out_t(k, s):
             w = k.fm(wn[n], t1 if n == 'A0' else t)
         else:
             c = _rgb(k, fetch.get(n, 'a'), *pts[n])
-            w = k.fm(k.fm(wn[n], keep[n]), side[_side(n)])
+            w = k.fm(k.fm(wn[n], keep[n]), side['a1' if n in ('WA1', 'SAA') else _side(n)])
         tot = w if tot is None else k.fa(tot, w)
         for j in range(3):
             v = k.fm(w, c[j])

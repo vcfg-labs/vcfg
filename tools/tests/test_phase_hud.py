@@ -68,9 +68,10 @@ def vsharp(at, off, size):
     T[at // 4:at // 4 + 4] = [off, 0, size, 0x27FAC]
 
 
-def frames(A, B, v, hud=0, flags=413, ts=(1 / 3, 2 / 3), net=None):
+def frames(A, B, v, hud=0, flags=413, ts=(1 / 3, 2 / 3), net=None, va=None):
     """gather order: middle -> A = v / 2 (display px), both sources seen; -> the generated frames, float RGB
-    net: (270, 480, 12) logits -> the same frames by pc_still + pc_out_t"""
+    net: (270, 480, 12) logits -> the same frames by pc_still + pc_out_t; va: A's own vector, if it is not v"""
+    va = va or v
     keep = []
 
     def tex(i, a, kind):
@@ -116,8 +117,8 @@ def frames(A, B, v, hud=0, flags=413, ts=(1 / 3, 2 / 3), net=None):
         T[(D["CV_GTABLE"] + 32) // 4] = 13
         tex(13, vel, 1)
         off = bufs["vprev"][0]                   # A's own vectors: the same motion
-        pool[off:off + QH * QW * 4] = np.tile(np.array(v, np.float16), QH * QW).view(np.uint8)
-        flow[..., 2], flow[..., 3] = -v[0] / 8, -v[1] / 8
+        pool[off:off + QH * QW * 4] = np.tile(np.array(va, np.float16), QH * QW).view(np.uint8)
+        flow[..., 2], flow[..., 3] = -va[0] / 8, -va[1] / 8
     for j in range(len(ts)):
         T[1023] = j                              # %ft_step (cpuir.lower)
         for n in PASSES if net is None else NET[j > 0:]:
@@ -237,6 +238,23 @@ for t, m in zip((1 / 3, 2 / 3), g):
     e = np.abs(m - world(V * t)).mean(-1)
     a = np.abs(m - col).mean(-1)[on].mean() * 255, (e[one] > .1).mean() * 100, e[inner & ~any_].mean() * 255
     check(a[0] < 12 and a[1] < 12 and a[2] < 1.5, f"net, t {t:.2f}: overlay {a[0]:.1f} levels off, copy on {a[1]:.1f} % beside it, picture {a[2]:.2f} off")
+# the flat red inside an icon: no contrast in the middle of it
+xx, yy = np.meshgrid(np.arange(FW), np.arange(FH))
+rad = np.hypot(xx - 900, yy - 700)
+RED = np.float32((.72, .03, .03))
+icon = lambda I: np.select([(rad < 13)[..., None], (rad < 15)[..., None], (rad < 19)[..., None]], [RED, np.float32((.05,) * 3), np.float32((.95,) * 3)], I)
+for how, net in (("gather", None), ("net", logits(WAB1=0., WB1=0.))):
+    for t, m in zip((1 / 3, 2 / 3), frames(icon(world(0)), icon(world(V)), (-V, 0), net=net)):
+        hollow = (np.abs(m - RED).mean(-1)[rad < 12] > .15).mean() * 100
+        stray = ((m[..., 0] - m[..., 1:].max(-1) > .3) & (rad > 20)).sum()
+        check(hollow < 2 and stray < 20, f"{how}, t {t:.2f}: the red of an icon hollow on {hollow:.1f} %, {stray} red px beside it")
+# the camera speeds up: A's own vector (24 px) puts WA1 on the overlay where the pair's vector (48 px) does not
+g = frames(A, B, (-V, 0), net=logits(WA1=0., WB1=-3.), va=(-V / 2, 0))
+for t, m in zip((1 / 3, 2 / 3), g):
+    lands = np.roll(on, round(V / 2 * t), 1) & ~halo(t)[1]
+    lands[900:] = False
+    c = np.abs(m - np.roll(col, round(V / 2 * t), 1)).mean(-1)[lands]
+    check((c < .1).mean() < .15, f"net, t {t:.2f}: a copy of the overlay by A's own vector on {(c < .1).mean() * 100:.1f} % of its place")
 g = frames(np.full_like(A, .2), np.full_like(A, .8), (-V, 0), net=logits(WAB1=0., WB1=0.))
 check(abs(g[0][500, 900, 0] - .4) < .01 and abs(g[1][500, 900, 0] - .6) < .01, "net: where the sides differ the nearer real frame weighs 2 : 1")
 # the net trusts A in the columns left of x = 960 at t = 1/2, B right of them: that border moves with the picture

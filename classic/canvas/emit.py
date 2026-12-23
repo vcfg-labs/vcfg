@@ -2304,7 +2304,10 @@ def still_overlay(k,qx,qy,ax,ay):
     corr=k.fm(k.fs(ab,k.fm(ma,mb)),k.fn('amdgcn.rcp',k.fn('sqrt',_sf_max(k,k.fm(va,vb),f(1e-9)))))
     std=k.fn('sqrt',_sf_max(k,_sf_min(k,va,vb),f(0)))
     ramp=lambda v,lo,w:k.clampf(k.fm(k.fs(v,lo),f(1/w)),0,1)
-    return k.fm(k.fm(ramp(corr,f(.5),.25),ramp(std,f(.03),.03)),ramp(moved,k.fa(k.fm(still,f(1.1)),f(.01)),.02))
+    shape=k.fm(ramp(corr,f(.5),.25),ramp(std,f(.03),.03))
+    # no contrast inside a flat overlay (the red of an icon): there A and B must be equal and far from what the vector finds
+    shape=_sf_max(k,shape,k.fm(ramp(k.fs(f(.008),still),f(0),.004),ramp(moved,f(.07),.03)))
+    return k.fm(shape,ramp(moved,k.fa(k.fm(still,f(1.1)),f(.01)),.02))
 
 def flow_t(k,s):
     """Arbitrary-phase synthesis pass 1 (480x270): pre-normalize quarter-cell (m0, z0, nt_eg, sign flags) into the
