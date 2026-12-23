@@ -620,8 +620,8 @@ static void rm_result(int good, int seen)
     g_rm_trying = good && !rm_firm(r, g_rm.k, g_rm.mode);
     snprintf(r->app, sizeof(r->app), "%.7s", gv_appver());
     const int next = g_rm.mode == RM_HALF ? RM_HALF - 1 : g_rm.mode;   // after half the next start goes back to 1280x720
-    g_rm.st = good ? OPT_RM_ON : unseen ? OPT_RM_NONE : rm_next(&g_rs, r, next) >= 0 ? OPT_RM_NEXT : rm_over(&g_rs, r);
-    r->none = g_rm.st == OPT_RM_NONE && !unseen;
+    g_rm.st = good ? OPT_RM_ON : unseen ? OPT_RM_UNSEEN : rm_next(&g_rs, r, next) >= 0 ? OPT_RM_NEXT : rm_over(&g_rs, r);
+    r->none = g_rm.st == OPT_RM_NONE;
     rm_save();
 }
 // rs_boot: the bytes were not the ones the scan had seen, or their page did not open. The game is as it was.
@@ -732,6 +732,7 @@ static int rm_change(int m)   // 0 = not possible
         if (!us_two(g_us_by == 1 ? g_us.room : (uintptr_t)g_us_own, p, p, g_us_by == 1 ? g_us_prot : 2)) { r->open = -1; rm_save(); return 0; }
         if (g_us_by == 2) us_point(&g_us, g_us_own);
     } else if (g_us_by == 2) us_point(&g_us, g_us_game);   // by 1: rm_live copies the game's value
+    if (g_rr.over >= 3u) { g_rr.over = g_rr.fresh = 0; g_rr_put = 0.0f; }   // rr_hold had given up: the player asks again, nothing of ours is there
     g_rm.want = want; g_rm.mode = m; g_rm.k = k;
     g_rm.st = k >= 0 ? proven ? OPT_RM_ON : OPT_RM_TRY : want ? rm_over(&g_rs, r) : 0;
     g_rm_trying = k >= 0 && !proven;
@@ -746,7 +747,7 @@ static int rm_change(int m)   // 0 = not possible
 }
 // Once a second. The first look after a write shows what the engine has made of ours, a rounded value for one: that is ours then. Taken for
 // the player's it would be made smaller again and again. Any other value is the game's: the player has been in its settings. An engine
-// that puts something else there three times in a row does not want ours: it has its own rate back for the rest of this start.
+// that puts something else there three times in a row does not want ours: it has its own rate back until the player chooses again.
 static int rr_hold(float share)   // 1 = the float is there, and ours to write
 {
     volatile float *v = rr_value(&g_rr, vcfg_va_readable);
@@ -845,6 +846,7 @@ static int rm_row(int want, int *boot)
     if (g_rs_file) return OPT_RM_FILE;
     if (g_is_neo > 0 && !g_rm_sized && want) { *boot = want; return OPT_RM_TRY; }   // the size is being noted
     if (rm_can(want)) return OPT_RM_SOON;
+    if (g_us_by == 3 && want && g_rm.k >= 0 && g_rr.over > 2u) return OPT_RM_BACK;
     if (g_rs_ue.n && !g_rs_ue_read) return g_rs_ue_val ? OPT_RM_LIVE : OPT_RM_WAIT;
     if (g_rm.st == OPT_RM_ON && g_rm.want != g_rm.mode)
         return rm_half(&g_rs, g_rm.r) ? OPT_RM_STEP : g_rm.room || rm_next(&g_rs, g_rm.r, RM_HALF) < 0 ? OPT_RM_NOHALF : OPT_RM_TRY;

@@ -39,6 +39,13 @@ CASES = [
     ("s.fg_ver = 2; s.c236_st = 1; s.eff_mult = 4; s.out_hz = 120;", "FG_VER", "LIMITED", "x3/x4 -> l3"),
     ("s.fg_ver = 2; s.c236_st = 0;", "FG_VER", "LIMITED", "layout -> l3"),   # the ring, pc-lite, canvas_720
     ("s.fg_ver = 1; s.neo = 1;", "FG_VER", "ACTIVE", "l3 neural"),
+    # Render scale: nothing says that it works, or that it never will, while the start is still looking or the game undoes it
+    ("s.render_mode = 3; s.rm_boot = 3; s.rm = OPT_RM_ON;", "RENDER", "ACTIVE", "it works: the game draws 1280x720"),
+    ("s.render_mode = 3; s.rm_boot = 3; s.rm = OPT_RM_BACK;", "RENDER", "INERT", "the game changes it back, try another"),
+    ("s.render_mode = 3; s.rm_boot = 3; s.rm = OPT_RM_UNSEEN;", "RENDER", "LIMITED", "no effect so far, play on or set Off"),
+    ("s.render_mode = 3; s.rm_boot = 3; s.rm = OPT_RM_NONE;", "RENDER", "INERT", "does not work in this game, set Off"),
+    ("s.render_mode = 2; s.rm_boot = 3; s.rm = OPT_RM_UNSEEN;", "RENDER", "READY", "restart the game to use it"),   # not live there
+    ("s.render_mode = 0; s.rm_boot = 0; s.rm = OPT_RM_BACK;", "RENDER", "OFF", ""),
 ]
 BROKEN = [
     ("HUD protection says it works on the own flow", "if (s->canvas_mode && s->active_ver != 2 && s->cv_gv_state < 3)", "if (0)"),

@@ -574,7 +574,7 @@ static void g_reader(void)
 
     /* the scene stays at 1080p */
     reader_image(); start(3); uplay(60, 0, 1);
-    CHECK(now().pick == -1 && row_ok(3, "does not work in this game, set Off"), "no effect: %s", fs_get(REC));
+    CHECK(now().pick == -1 && row_ok(3, "no effect so far, play on or set Off"), "no effect: %s", fs_get(REC));
     CHECK(!now().ntried && !now().none, "it may have been a menu: nothing is held against it: %s", fs_get(REC));
     start(3); CHECK(reads() == pct[3] && g_rm_trying, "tried again");
     /* the page does not open: the variable is held as before, and nothing is held against the size */
@@ -758,7 +758,7 @@ static void k_live(void)
     reader_image(); start(3); keep(); follow(60, 0); g_cfg.render_mode = 2; sec(30); sec(30); follow(3, 0); CHECK(g_rm_trying && now().seen == 1, "frames after the change: %s", fs_get(REC));
     start(2); CHECK(reads() == pct[2] && g_rm_trying && now().ntried == 0, "closed early: once more: %s", fs_get(REC));
     /* no effect */
-    reader_image(); start(0); keep(); g_cfg.render_mode = 3; sec(30); sec(30); g_sz = 500; g_ups.own_w = 1920; g_ups.own_h = 1080; frames(60, 1920, 1080, 1920, 1080, 900); g_sz = 0; CHECK(g_rm.result == 0 && row_ok(3, "does not work in this game, set Off"), "no effect: %s", fs_get(REC));
+    reader_image(); start(0); keep(); g_cfg.render_mode = 3; sec(30); sec(30); g_sz = 500; g_ups.own_w = 1920; g_ups.own_h = 1080; frames(60, 1920, 1080, 1920, 1080, 900); g_sz = 0; CHECK(g_rm.result == 0 && row_ok(3, "no effect so far, play on or set Off"), "no effect: %s", fs_get(REC));
     /* the pointer is not there yet, or leads to something else: nothing of the game is changed but the variable, as before */
     for (int k = 0; k < 4; k++) {
         reader_image(); start(0); v = unreal();
@@ -820,7 +820,7 @@ static void l_rate(void)
     g_cfg.render_mode = 3; sec(30); sec(30); *v = 0.9f; sec(30); CHECK(*v == 0.9f * 0.6667f, "the player's own setting counts: %.4f", *v); g_cfg.render_mode = 0; sec(30); sec(30); CHECK(*v == 0.9f, "and comes back: %.4f", *v);
     *v = 1.0f; g_cfg.render_mode = 2; sec(30); sec(30); fs_put(CRASH, "report"); start(2); CHECK(now().pick == 0 && g_rm.k == 0, "a proven one, one crash: %s", fs_get(REC));
     /* the targets do not follow: the game's own rate again */
-    rate_image(); start(3); v = rate_object(1.0f); rate_play(60, v, 0); CHECK(g_rm.result == 0 && *v == 0.6667f && row_ok(3, "does not work in this game, set Off") && !now().ntried, "no effect: %.3f %s", *v, fs_get(REC));
+    rate_image(); start(3); v = rate_object(1.0f); rate_play(60, v, 0); CHECK(g_rm.result == 0 && *v == 0.6667f && row_ok(3, "no effect so far, play on or set Off") && !now().ntried, "no effect: %.3f %s", *v, fs_get(REC));
     for (int i = 0; i < 4; i++) { start(3); v = rate_object(1.0f); rate_play(45, v, 0); CHECK(*v == 0.6667f && g_rm.k == 0 && g_rm.result == 0, "closed in a menu with a scene in it: tried again, %s", fs_get(REC)); }
     rate_play(60, v, 1); CHECK(row_ok(3, works[3]) && (now().ok & 9) == 9, "the scene behind that menu: %s", fs_get(REC));
     /* something else behind the pointer */
@@ -885,7 +885,7 @@ static void l_ratio(void)
     }
     ratio_image(); start(0); ratio_play(5, 1); g_cfg.render_mode = 3; for (int i = 0; i < 5; i++) sec(30); CHECK(!touched() && row_ok(3, "restart the game to use it"), "chosen in the game: the next start");
     /* no effect, a death, a page that does not open: the first one or the second one */
-    ratio_image(); start(3); ratio_play(60, 0); CHECK(g_rm.result == 0 && row_ok(3, "does not work in this game, set Off"), "no effect: %s", fs_get(REC)); start(3); CHECK(ratio_now() == 2 && !now().ntried, "tried again");
+    ratio_image(); start(3); ratio_play(60, 0); CHECK(g_rm.result == 0 && row_ok(3, "no effect so far, play on or set Off"), "no effect: %s", fs_get(REC)); start(3); CHECK(ratio_now() == 2 && !now().ntried, "tried again");
     ratio_image(); start(3); ratio_play(10, 1); fs_put(CRASH, "report"); start(3); CHECK(!touched() && row_ok(3, "not at this size, choose another one"), "one death: %s", fs_get(REC)); start(1); CHECK(ratio_now() == 5, "another size");
     for (int k = 1; k <= 2; k++) { ratio_image(); g_refuse_from = k; start(3); g_refuse_from = 0; CHECK(ratio_now() == 0 && !places() && g_rm.k < 0 && now().open == -1 && !now().ntried && !g_rm_trying, "page %d does not open: all or nothing, %s", k, fs_get(REC)); start(3); CHECK(ratio_now() == 2, "the next start tries again"); }
     /* something is missing, there twice, or used by others as well: the 1920x1080 places as before */
@@ -981,12 +981,19 @@ static void l_rounding(void)
         for (int i = 0; i < 30; i++) { const float was = *v; sec(30); writes += *v != was; *v = own ? 1.0f : floorf(*v * 2.0f + 0.5f) * 0.5f; }
         CHECK(writes <= 4 && *v == 1.0f, "mode %d: left alone after %d writes, at %.2f", m, writes, *v);
         sec(30); CHECK(*v == 1.0f, "and it stays");
+        CHECK(row(m) == OPT_RM_BACK && row_ok(m, "the game changes it back, try another"), "mode %d: the row says so, %d", m, row(m));
+        const float before = *v; sec(30); CHECK(*v == before && row(0) != OPT_RM_BACK, "nothing by itself");
+        g_cfg.render_mode = 2; sec(30); sec(30); sec(30);   /* another choice: written again, and this time the game keeps it */
+        CHECK(fabsf(*v - 0.75f) < 0.001f && row(2) != OPT_RM_BACK && g_rr_own == 1.0f, "mode %d: another choice starts again: %.3f, row %d", m, *v, row(2));
+        for (int i = 0; i < 9; i++) { sec(30); *v = 1.0f; } CHECK(row(2) == OPT_RM_BACK && *v == 1.0f, "and ends again");
+        g_cfg.render_mode = 0; sec(30); sec(30); CHECK(*v == 1.0f && row(0) == OPT_RM_OPEN, "off: %d", row(0));
     }
 }
 /* a flat menu, a menu with a scene in it, the scene: what the row says, and what is kept */
 static void l_menus(void)
 {
-    static const char *yes = "it works: the game draws 1280x720", *no = "does not work in this game, set Off", *test = "testing, play on for about a minute";
+    /* review 4 (11 b): the size is in the game's code all the same and the start goes on looking, so no "does not work" */
+    static const char *yes = "it works: the game draws 1280x720", *no = "no effect so far, play on or set Off", *test = "testing, play on for about a minute";
     for (int e = 0; e < 3; e++) {
         if (e == 0) reader_image(); else if (e == 1) rate_image(); else ratio_image();
         for (int i = 0; i < 4; i++) {
@@ -1197,6 +1204,8 @@ for name, a, b in (
     ("rate_near", "off < (g_rr.fresh ? 0.101f : 0.03f)", "off == 0.0f"),
     ("rate_fresh", "(g_rr.fresh ? 0.101f : 0.03f)", "0.03f"),
     ("rate_over", "if (g_rr.over > 2u) {", "if (0) {"),
+    ("rate_again", "if (g_rr.over >= 3u) { g_rr.over = g_rr.fresh = 0; g_rr_put = 0.0f; }", ""),
+    ("rate_mute", "g_rm.k >= 0 && g_rr.over > 2u) return OPT_RM_BACK;", "0) return OPT_RM_BACK;"),
     ("rate_first", "if (now < g_rr.first) *v = g_rr.first;", ""),
     ("unseen", "const int unseen = !good && rm_is_reader(&g_rs) && g_rm.mode != RM_HALF;", "const int unseen = 0;"),
     ("flat_menu", "!g_rm.sure && !rm_firm(g_rm.r, g_rm.k, g_rm.mode)) return OPT_RM_TRY;", "0) return OPT_RM_TRY;"),

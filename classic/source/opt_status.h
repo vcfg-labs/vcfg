@@ -71,7 +71,9 @@ enum { OPT_RM_HIDDEN,   // a PS4 Pro, or tried without a result and switched off
        OPT_RM_WAIT, OPT_RM_LIVE,   // Unreal Engine 4: its variable not found yet / held
        OPT_RM_FILE,     // the test file LOG_DIR/render_scale decides
        OPT_RM_STEP, OPT_RM_NOHALF,     // Ultra Performance: this start ran at 1280x720 and the next one can go to half / half is not possible
-       OPT_RM_SOON };   // chosen in the running game, which takes it without a new start in a moment
+       OPT_RM_SOON,     // chosen in the running game, which takes it without a new start in a moment
+       OPT_RM_UNSEEN,   // the game's code has the size, but no scene of that size has been seen: this start goes on looking
+       OPT_RM_BACK };   // the game puts its own render rate back each time, so nothing is written any more: until another choice
 // "Render scale" goes in front of the last row (Opacity).
 static inline int opt_menu_add_render(int *ids, int n, int rm)
 {
@@ -446,6 +448,8 @@ static inline OptStat opt_render(const OptState *s)
     case OPT_RM_NOMEM: return opt_stat(OPT_LIMITED, "works, but no memory for a sharp image");
     case OPT_RM_ON: return opt_stat(OPT_ACTIVE, s->rm_text[0] ? s->rm_text : size[m]);
     case OPT_RM_STEP: return opt_stat(OPT_READY, "1280x720 works, restart for 960x540");
+    case OPT_RM_UNSEEN: return opt_stat(OPT_LIMITED, "no effect so far, play on or set Off");
+    case OPT_RM_BACK: return opt_stat(OPT_INERT, "the game changes it back, try another");
     case OPT_RM_NOHALF: return opt_stat(OPT_LIMITED, "960x540 not possible, draws 1280x720");
     default: return opt_stat(OPT_READY, "restart the game to use it");
     }
