@@ -563,7 +563,7 @@ static int rm_reader(const OrbisKernelModuleInfo *mi)
 }
 static int rm_rate_list(const OrbisKernelModuleInfo *mi)
 {
-    if (!rr_scan(mi)) return 0;
+    if (!rr_scan()) return 0;
     memset(&g_rs, 0, sizeof(g_rs));
     g_rs.n = 1;
     g_rs.c[0].w = g_rr.ptr; g_rs.c[0].h = g_rr.ptr + g_rr.field; g_rs.c[0].kind = RS_RATE;
@@ -580,7 +580,7 @@ static int rm_rate(const OrbisKernelModuleInfo *mi)
 // rs_boot, neither of the two: 1 = the game has a list of ratios. Its code gets the number before it runs, so there is nothing live.
 static int rm_ratio(const OrbisKernelModuleInfo *mi)
 {
-    if (!rq_scan(mi)) return 0;
+    if (!rq_scan()) return 0;
     memset(&g_rs, 0, sizeof(g_rs));
     g_rs.n = 1;
     g_rs.c[0].w = g_rq.put; g_rs.c[0].h = g_rq.boot; g_rs.c[0].kind = RS_RATIO;
