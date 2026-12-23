@@ -77,7 +77,7 @@ static uint64_t g_seen_t, g_shown; static int g_call_pend, g_call_shown, g_call_
 /* the player goes on pressing while the program is about to end: the menu's thread and the game both read it */
 #define PAD_L2 0x0100u
 #define PAD_R2 0x0200u
-static void pad_keep(int32_t handle, PadDataRaw *p, int n, uint64_t now);
+static void pad_keep(PadDataRaw *p, int n, uint64_t now);
 static void pad_menu_real(const PadDataRaw *latest);
 static uint32_t g_thumb, g_leaked, g_reads, g_worked;
 static void thumb(void)
@@ -87,7 +87,7 @@ static void thumb(void)
     const int was = g_menu_open;
     g_pad_menu_t = g_now; """ + POLL + r"""
     g_worked += g_menu_open != was;
-    pad_keep(7, &st, 1, g_now); g_reads++; g_leaked |= st.buttons;
+    pad_keep(&st, 1, g_now); g_reads++; g_leaked |= st.buttons;
 }
 static void sceKernelUsleep(unsigned us)
 {
