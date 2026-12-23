@@ -64,6 +64,23 @@ MAIN = r"""
     fresh(1u, 1u, 90u);
     scene(16700u, 16700u, 16700u, 16683u); play(10);
     scene(20500u, 18900u, 16700u, 16683u); play(15); ASSERT(cv_gov_tier == CV_GOV_CHEAP);
+    /* 60 Hz, a game that makes 27.8 fps without FG: LITE costs it nothing, but the pairs are not on time with it. Late all the same, so with the net */
+    fresh(1u, 1u, 90u); cv_gov_vb_us = 16683u;
+    scene(40500u, 36500u, 36400u, 36000u); play(20);
+    printf("late without FG too: tier %u, %.1f s without the net\n", cv_gov_tier, OFF_NET() / 1e6);
+    ASSERT(cv_gov_tier == CV_GOV_FULL && OFF_NET() < 4500000ull);
+    play(600); ASSERT(OFF_NET() == 0);
+    /* half an hour that goes to and fro between a heavy scene and lighter ones, none of them on time without the net: tried a few times, not every
+       one, two or four minutes */
+    fresh(3u, 1u, 90u);
+    uint64_t lost = 0; uint32_t tries = 0;
+    for (uint32_t i = 0; i < 40u; i++) {
+        static const uint32_t less[4] = { 0u, 1600u, 600u, 2300u };
+        uint32_t d = less[i % 4u];
+        scene(39500u - d, 37600u - d, 37500u - d, 33367u); log_clear(); play(45); lost += OFF_NET(); tries += OFF_NET() > 0;
+    }
+    printf("30 minutes of changing scenes: %.0f s without the net, %u tries\n", lost / 1e6, tries);
+    ASSERT(tries <= 3u && lost < 20000000ull);
     /* a title without the net, and the own flow: faster is kept, as before */
     for (uint32_t route = 0u; route < 2u; route++) {
         fresh(3u, route, route ? 0u : 90u);
@@ -79,6 +96,11 @@ MAIN = r"""
     ASSERT(cv_gov_tier == CV_GOV_LITE && seen("4 gpu_busy_skips") && cv_gov_net_lost());
     gb_done(); scene(37900u, 36800u, 36700u, 36600u); play(12); ASSERT(at[0] == 0);
     play(60); ASSERT(cv_gov_tier == CV_GOV_FULL);
+    /* the same while Auto keeps the governor from trying anything: 15 s, the pause of every probe */
+    canvas_forget_pool(); arm_std_mv();
+    for (int i = 0; i < 6 && cv_gov_tier == CV_GOV_FULL; i++) gb_frame(1, 33367u);
+    gb_done(); cv_gov_more = 1u; play(12); ASSERT(at[0] == 0 && cv_gov_tier == CV_GOV_LITE);
+    play(8); ASSERT(cv_gov_tier == CV_GOV_FULL && at[1] < 7000000ull); cv_gov_more = 0u;
     /* the build says which titles have the net, on every tier */
     canvas_forget_pool(); arm_std_mv(); ASSERT(cv_gov_net == 90u && cv_gov_net_lost());
     (void)cv_gov_down(CV_GOV_LITE, sim_now); cv_gov_net = 0u; for (int i = 0; i < 4; i++) run_one(33367u, 5300u, 8000u, 0.f);

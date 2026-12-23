@@ -916,7 +916,7 @@ def check_static_invariants() -> None:
     # Both submit paths must splice canvas OSD and build native canvas OSD, and guard canvas_submit_error / wait_screen by cv_built
     assert MAIN_C.count("cv_osd_splice_canvas_dcb(") >= 3, "expected def + 2 submit call sites for cv_osd_splice_canvas_dcb"
     assert MAIN_C.count("build_dcb_canvas_osd(") >= 3, "expected def + 2 submit call sites for build_dcb_canvas_osd"
-    assert "if (cv_built && rc != 0) canvas_submit_error(room ? rc : 0);" in MAIN_C   # 0 since 23.12: refused by a full flip queue, never sent
+    assert "if (cv_built && rc != 0) canvas_submit_error(rc == (int32_t)0x80290012 ? 0 : rc);" in MAIN_C   # 0 since 23.12: refused by a full flip queue, never sent
     assert "if (cv_built && s_rc != 0) canvas_submit_error(s_rc);" in MAIN_C
     assert "if (cv_built && second_flip && (s_rc != 0 || !canvas_wait_screen(slot, vf)))" in MAIN_C   # FREE60: a frame without a generated one waits for nothing
     assert "if (!g_canvas_mode || cv_built)" in MAIN_C

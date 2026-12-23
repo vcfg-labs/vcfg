@@ -879,7 +879,8 @@ typedef struct { uint32_t tier, bound, backoff, meas_backoff, kept_up, ceil, gap
 static cv_gov_src_t cv_gov_srcs[2] = { CV_GOV_SRC_NEW, CV_GOV_SRC_NEW };
 static uint64_t cv_gov_busy_t;     /* the last step down for a frame of ours that was still on the GPU at the next flip */
 static uint32_t cv_gov_net;        /* NETPICTURE (cv_gov_net_lost): vector frames until "this title has the net" is forgotten; canvas_build */
-static int32_t cv_gov_net_late;    /* how late FULL is where a tier without the net was late as well (us), 0: none was. Tried again in a lighter scene only */
+static int32_t cv_gov_net_late;    /* how late FULL is where a tier without the net was late as well (us), 0: none was, -1: its next late window tells.
+                                      Tried again in a lighter scene only, so a few times at most until the game is on time or a setting changes */
 static uint32_t cv_gov_src_n;      /* frames of the other source in a row, the verdict is not theirs yet; 0: it is */
 static uint32_t cv_gov_src_tier;   /* meanwhile: the verdict's tier, cv_gov_tier is what the rules make of it */
 static void cv_gov_reset(void)
@@ -1534,9 +1535,9 @@ static void cv_gov_sample(uint64_t now, uint32_t dt_us, uint32_t gpu_us, uint32_
         /* GOVTRIAL: a trial of a cheaper tier (kind 2) keeps that tier only when it fits (harm < felt) or is
            measurably faster than the tier it came from (gain >= felt and >= 2 SE); if the trial did not help, go back
            to cv_gov_trial_from at once and treat the load as not ours for this episode. Without the net faster is not
-           enough (NETPICTURE): it fits or the net comes back */
+           enough (NETPICTURE): it is on time or the net comes back, also in a game that is late without FG */
         int net = kind == 2u && cv_gov_net_lost(), keep = helped && !net;
-        int fits = kind == 2u && !ours && (harm < felt || keep);
+        int fits = kind == 2u && !ours && ((harm < felt && !(net && late)) || keep);
         int all_dear = kind == 2u && ours && next == t && !helped && harm > 4 * felt && !cv_gov_vpend;
         int revert = kind == 2u && !fits && !(ours && next != t) && !(ours && keep) && !all_dear;
         if (ours && (next == CV_GOV_OFF || (next == t && (kind == 3u || keep)))) {
@@ -1556,7 +1557,7 @@ static void cv_gov_sample(uint64_t now, uint32_t dt_us, uint32_t gpu_us, uint32_
         } else if (revert) {
             cv_gov_tier = cv_gov_trial_from; cv_gov_bound = 1u;
             cv_gov_verdict = ex > cv_gov_from_ex ? ex : cv_gov_from_ex;
-            if (net) cv_gov_net_late = cv_gov_verdict;
+            if (net) cv_gov_net_late = -1;
             if (cv_gov_meas_backoff < 3u) cv_gov_meas_backoff++;
             cv_gov_down_t = now; cv_gov_busy_clear();
         } else if (ours || kind == 3u) {   /* a verdict that changes nothing: the next measurement waits longer */
@@ -1606,10 +1607,10 @@ static void cv_gov_sample(uint64_t now, uint32_t dt_us, uint32_t gpu_us, uint32_
        cannot charge its lateness to generation */
     uint32_t slk_max = 0u;
     for (uint32_t i = 0; i < CV_GOV_LONG; ++i) if (cv_gov_slk[i] > slk_max) slk_max = cv_gov_slk[i];
-    if (late && cv_gov_tier != CV_GOV_OFF && cv_gov_tier != CV_GOV_FULL && now - cv_gov_busy_t >= CV_GOV_HOLD_US && cv_gov_net_lost()) {
+    if (late && cv_gov_tier != CV_GOV_OFF && cv_gov_tier != CV_GOV_FULL && now - cv_gov_busy_t >= CV_GOV_PROBE_US && cv_gov_net_lost()) {
         lg("CANVAS: budget governor: %u.%u fps on tier %u: late, and without the net: back to it, tier 0\n", fps / 10u, fps % 10u, cv_gov_tier);
         (void)cv_gov_down(CV_GOV_FULL, now);
-        cv_gov_bound = 1u; cv_gov_verdict = cv_gov_net_late = ex; cv_gov_meas_t = now;
+        cv_gov_bound = 1u; cv_gov_verdict = ex; cv_gov_net_late = -1; cv_gov_meas_t = now;
         if (cv_gov_meas_backoff < 3u) cv_gov_meas_backoff++;
         return;
     }
@@ -1617,8 +1618,8 @@ static void cv_gov_sample(uint64_t now, uint32_t dt_us, uint32_t gpu_us, uint32_
         if (cv_gov_bound != 1u) cv_gov_ok_t = 0ull;
         if (cv_gov_more == 1u) return;
         cv_gov_susp_t = now;
+        if (cv_gov_net_late < 0 && cv_gov_tier == CV_GOV_FULL) cv_gov_net_late = ex;
         int same = cv_gov_net_late && cv_gov_net_lost() && ex + felt > cv_gov_net_late;   /* no tier without the net was on time in such a scene */
-        if (same && ex > cv_gov_net_late) cv_gov_net_late = ex;
         uint64_t pause = cv_gov_meas_backoff ? CV_GOV_HOLD_US << (cv_gov_meas_backoff - 1u) : CV_GOV_MEAS_GAP_US;
         int go = since >= (cv_gov_gap_us ? cv_gov_gap_us : CV_GOV_MEAS_GAP_US) &&
                  (since >= pause || (cv_gov_meas_backoff && ex >= cv_gov_verdict + felt)) && !same;

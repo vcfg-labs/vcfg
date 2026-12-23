@@ -10812,9 +10812,10 @@ static uint64_t slotplan_room_until(uint64_t now_us, uint32_t vb_us, uint32_t fl
 }
 // VideoOut takes SP_FIFO flips and refuses the next one. A frame of the game refused there is lost, and the game waits for it. With
 // generated frames in the queue it can be full when the game flips: the display stands still for a moment (another output mode, a long
-// GPU frame). So the game's own flip waits for a place, as the game would wait for its flips on such a display; after 5 s it goes out
-// all the same. Refused, it is repeated once when the game's work went to the GPU before it, else the game gets the error. A generated frame waits 30 ms and is dropped then. Returns 1 when there is
-// a place. The time is counted in sleeps: a console that slept in between is no wait. Other displays than ours have none of our frames.
+// GPU frame, the console's menu). So the game's own flip waits for a place for as long as VideoOut says that there is none, as the game would
+// wait for its flips on such a display: whatever stays on the screen then is a real frame, and generation goes on behind it. Refused all the
+// same, it is repeated once when the game's work went to the GPU before it, else the game gets the error. A generated frame waits 30 ms and
+// is dropped then. Returns 1 when there is a place. Other displays than ours have none of our frames.
 static int flip_full(int32_t handle)
 {
     VoFlipStatus fs;
@@ -10822,13 +10823,14 @@ static int flip_full(int32_t handle)
 }
 static int flip_room(int32_t handle, int gen)   // 0: the game's own flip
 {
-    uint32_t n = 0u, max = gen ? 150u : 25000u;
+    uint32_t n = 0u;
     for (; flip_full(handle); n++) {
-        if (n >= max) break;
+        if (gen && n >= 150u) return 0;
+        if (n == 5000u) lg("PACE: the display has stood still for a second, the game's frame waits for its place\n");
         sceKernelUsleep(200);
     }
-    if (n >= 500u) lg("PACE: the flip queue was full for %u ms or more, the game's frame waited for its place%s\n", n / 5u, n < max ? "" : " in vain");
-    return n < max;
+    if (n >= 500u) lg("PACE: the flip queue was full for %u ms or more, the game's frame waited for its place\n", n / 5u);
+    return 1;
 }
 // A pair's flips behind the first one. An x4 pair has 4 for the 6 places. Waiting for all 4 before the submit left 3 refreshes, 25 ms,
 // for the GPU work of a pair that is shown for 33 (a game that sends all its work with the flip: 24 + 72, the GPU idle for 11 ms of
@@ -13826,7 +13828,7 @@ static int32_t flip_inner_ex(int has_wl, uint32_t workload, uint32_t count, void
                     }
                     t_p1 = sceKernelGetProcessTime();
                 }
-                int room = flip_room((int32_t)handle, 0);   // hfr_fifo_wait gives up on a display that stands still; the first flip carries the game's work
+                flip_room((int32_t)handle, 0);   // hfr_fifo_wait gives up on a display that stands still; the first flip carries the game's work
                 if (!fg_submit_try_enter(can_fg8, hib_skip)) {
                     if (fss >= 0) __atomic_store_n(&s_flip_scr[fss].busy, 0, __ATOMIC_RELEASE);
                     if (cv_built) canvas_submit_error(0);   // never sent
@@ -13879,7 +13881,7 @@ static int32_t flip_inner_ex(int has_wl, uint32_t workload, uint32_t count, void
                 if (fr >= 0 && cv_built) free60_sent(second_flip);
                 int32_t rc = gnm_submit_and_flip_raw(has_wl, workload, ncount, d2, s2, ccb ? c2 : ccb, ccbSz ? cs2 : ccbSz, handle, flip_idx, flipMode, flipArg);
                 if (fss >= 0) __atomic_store_n(&s_flip_scr[fss].busy, 0, __ATOMIC_RELEASE);
-                if (cv_built && rc != 0) canvas_submit_error(room ? rc : 0);   // a full queue: the pair was never sent, no fault of the canvas
+                if (cv_built && rc != 0) canvas_submit_error(rc == (int32_t)0x80290012 ? 0 : rc);   // flip queue full: the pair was never sent, no fault of the canvas
                 if (rc != 0) second_flip = third_flip = fourth_flip = mid_again = 0;   // the game's work was not taken: nothing to show, the game gets the error
                 uint64_t t_s1e = sceKernelGetProcessTime(), t_hold = t_s1e, t_s2e = t_s1e;
                 if ((third_flip || mid_again) && flip_place((int32_t)handle, 1)) {

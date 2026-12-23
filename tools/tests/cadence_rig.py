@@ -471,7 +471,7 @@ static uint32_t twice_n, orphan_n;           /* the game's work sent a second ti
 static int refused_f = -1, sent_f = -1, real_f = -1, game_rc;
 static int push_flip(int buf, int ready)     /* a full queue refuses it */
 {
-    if (qn >= @FIFO@) { over_n++; return -1; }
+    if (qn >= @FIFO@) { over_n++; return (int32_t)0x80290012; }      /* what VideoOut says then */
     orphan_n += refused_f == cur_frame;
     if (!is_mid(buf)) real_f = cur_frame; else mid_f = cur_frame;
     Flip f; f.buf = buf; f.frame = cur_frame; f.ready = ready;
@@ -488,7 +488,7 @@ static int32_t gnm_submit_and_flip_raw(int wl, uint32_t w, uint32_t c, void **d,
     @GUARD@
     if (first_flip) {
         first_flip = 0; refused_f = -1;
-        if (qn >= @FIFO@) { refused_f = cur_frame; over_n++; return -1; }
+        if (qn >= @FIFO@) { refused_f = cur_frame; over_n++; return (int32_t)0x80290012; }
         twice_n += sent_f == cur_frame; sent_f = cur_frame;
         push_job(cur_frame % nbuf_game);
     }
@@ -694,7 +694,7 @@ int main(int argc, char **argv)
         }
         due_log[k] = cur_nm ? cv_rm_due[cur_mid_buf[0] & 31] : 0;
     }
-    advance_to(T + 200000000);
+    advance_to((T > still_t1 ? T : still_t1) + 200000000);
     for (int i = 0; i < nshown; i++)
         printf("S %d %d %lld %u\n", shown[i].frame, shown[i].kind, (long long)shown[i].vb, shown[i].t_q16);
     for (int k = 0; k < frames; k++)
