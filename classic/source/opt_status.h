@@ -115,7 +115,6 @@ enum { OPT_US_SCALE,    // "Render scale" is off: the game draws every pixel
        OPT_US_REST,     // ... and what it shows now is not enlarged (a menu)
        OPT_US_LATER,    // the display enlarges the game's own picture: "Sharp" does not act there (UPS_PRE_ROW 0)
        OPT_US_SIZE,     // ... and this is not 1280x720
-       OPT_US_FG,       // ... and the memory for it comes with frame generation
        OPT_US_NONE,     // not possible in this game
        OPT_US_RESTART,  // "Render scale" was chosen after the start
        OPT_US_WAIT,     // ... and is on trial, or takes hold in a moment
@@ -522,7 +521,6 @@ static inline OptStat opt_upscaler(const OptState *s)
     case OPT_US_REST: return opt_stat(OPT_READY, "nothing to do for this picture");
     case OPT_US_LATER: return opt_stat(OPT_INERT, "does nothing in this game yet");
     case OPT_US_SIZE: return opt_stat(OPT_INERT, "only if the game draws 1280x720");
-    case OPT_US_FG: return opt_stat(OPT_READY, "needs frame generation switched on");
     default: return opt_stat(OPT_INERT, "not possible in this game");
     }
 }

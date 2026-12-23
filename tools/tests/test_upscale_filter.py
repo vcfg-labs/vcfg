@@ -56,6 +56,9 @@ void c_load(int x, int y, float *o) { for (int c = 0; c < 3; c++) o[c] = tx(x, y
 void c_store(int x, int y, float r, float g, float b) {
     if (x >= OW || y >= OH) return; float *p = out + (y * OW + x) * 3; p[0] = r; p[1] = g; p[2] = b; }
 void ups_main(void *tbl, int gx, int gy, int tid);
+/* what all 64 pixels of a block say together: a first run of the block only collects it (paths 11 and 13) */
+static int bt, bphase; static unsigned long long bm;
+long long c_ballot(int b) { if (bphase) return bm; bm |= (unsigned long long)(b & 1) << bt; return 0; }
 int main(int argc, char **argv) {
     W = atoi(argv[2]); H = atoi(argv[3]); float c = (float)atof(argv[4]); OW = atoi(argv[6]); OH = atoi(argv[7]);
     in = malloc((size_t)W * H * 12); out = calloc((size_t)OW * OH * 3, 4);
@@ -64,7 +67,7 @@ int main(int argc, char **argv) {
     t.f[16] = 1.0f / OW; t.f[17] = 1.0f / OH; t.f[18] = (float)W; t.f[19] = (float)H;
     t.f[20] = 1.0f / W; t.f[21] = 1.0f / H; t.f[22] = c;
     for (int gy = 0; gy < (OH + 7) / 8; gy++) for (int gx = 0; gx < (OW + 7) / 8; gx++)
-        for (int tid = 0; tid < 64; tid++) ups_main(&t, gx, gy, tid);
+        for (bphase = t.i[28] != 11 && t.i[28] != 13, bm = 0; bphase < 2; bphase++) for (bt = 0; bt < 64; bt++) ups_main(&t, gx, gy, bt);
     f = fopen(argv[5], "wb"); fwrite(out, 12, (size_t)OW * OH, f); fclose(f); return 0; }
 """
 SHIM = r"""
@@ -72,6 +75,15 @@ declare void @c_sample(float, float, ptr)
 declare void @c_gather(i32, float, float, ptr)
 declare void @c_store(i32, i32, float, float, float)
 declare void @c_load(i32, i32, ptr)
+declare i64 @c_ballot(i32)
+define internal i64 @h_ballot(i1 %b) alwaysinline {
+  %i = zext i1 %b to i32
+  %r = call i64 @c_ballot(i32 %i)
+  ret i64 %r
+}
+define internal i32 @h_first(i32 %v) alwaysinline {
+  ret i32 %v
+}
 define internal <3 x float> @h_sample(float %u, float %v) alwaysinline {
   %p = alloca [4 x float], align 16
   call void @c_sample(float %u, float %v, ptr %p)
@@ -119,6 +131,7 @@ def host_build():
             (r"@llvm\.amdgcn\.image\.store\.2d\.v4f32\.i32\((<4 x float> [^,]+), i32 15, (i32 [^,]+), (i32 [^,]+), <8 x i32> [^,]+, i32 0, i32 0\)", r"@h_store(\1, \2, \3)")):
         ir, k = re.subn(pat, new, ir)
         n += k
+    ir = ir.replace("call i64 @llvm.amdgcn.ballot.i64(", "call i64 @h_ballot(").replace("call i32 @llvm.amdgcn.readfirstlane.i32(", "call i32 @h_first(")
     check("amdgcn.image" not in re.sub(r"(?m)^declare.*$", "", ir), f"every image call of the shader runs on the host ({n} calls)")
     ir = "\n".join(ln for ln in ir.splitlines() if not (ln.startswith("declare ") and "amdgcn" in ln))
     ir = ir.replace('target triple = "amdgcn--"', 'target triple = "x86_64-pc-windows-msvc"')
