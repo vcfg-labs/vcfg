@@ -1062,7 +1062,7 @@ static int __attribute__((unused)) forcefg_blocked(int fg_off, int mbuf_state, i
 }
 /* on: the force is applied; lock / route: the player's fps_lock and auto route under it; applied: the lock it set;
    gov_end: the governor's OFF verdict ended the force, latched until the player asks again (fg_forced, forcefg_sync);
-   ask: what the player asks for, his lock and force_fg */
+   ask: the lock and force_fg the player asks for */
 typedef struct { int on, lock, route, applied, gov_end, ask; } forcefg_t;
 /* want: force_fg, FG on, no block. plock / proute: the player's lock / auto route just taken from a config (or the FG
    path), -1 when the caller has none. Returns 1 when the force started, 2 when it ended (the player's lock and route
