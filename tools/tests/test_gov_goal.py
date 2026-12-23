@@ -1,0 +1,185 @@
+#!/usr/bin/env python3
+"""GOVGOAL / WINEND: the budget governor (classic/source/canvas_live.h) of a game that is faster than its pairs.
+
+The real cv_gov_sample runs closed loop: every tier has a frame time, the tier the governor picks decides the next one.
+ - without FG a game counts only up to the goal: output rate / multiplier, or a slower lock (cv_gov_goal_us)
+ - a tier that holds the goal is kept, FG is off for the one window only; what misses the goal still steps down a tier
+ - a game that holds the output rate by itself, or is slower than the goal, is judged as before
+ - a window without FG comes to its result when the game is slow without FG, or says why not
+"""
+import os
+import pathlib
+import subprocess
+import sys
+
+HERE = pathlib.Path(__file__).resolve().parent
+os.environ.setdefault("VCFG_TEST_OUT", str(HERE.parents[1] / "build" / "tests" / "gov_goal"))
+sys.path.insert(0, str(HERE))
+import test_gpu_governor as T  # noqa: E402
+
+HELP = r"""
+static int line_has(const char *a, const char *b)       /* a log line with a, and b behind it */
+{
+    const char *p = strstr(logbuf, a);
+    if (!p) return 0;
+    const char *q = strstr(p, b), *e = strchr(p, '\n');
+    return q && (!e || q < e);
+}
+"""
+MAIN = r"""
+    static uint32_t rnd = 1u;
+    #define RND(n) ((rnd = rnd * 1103515245u + 12345u) >> 16 & 0x7fffu) % (n)
+    /* one scene: hz as the refresh, x(nm + 1), the frame times on tiers 0..2 and without FG */
+    #define SCENE(f, l, c, o) do { ft[0] = (f); ft[1] = (l); ft[2] = (c); ft[3] = (o); } while (0)
+    static uint32_t ft[4], jit = 250u; static uint64_t off_us, all_us; static uint32_t seen_t;
+    #define PLAY(s) do { uint64_t e_ = sim_now + (uint64_t)(s) * 1000000ull; off_us = all_us = 0; seen_t = 0; \
+        while (sim_now < e_) { uint32_t k_ = cv_gov_tier, d_ = ft[k_] + RND(2u * jit) - jit; seen_t |= 1u << k_; \
+            sim_now += d_; all_us += d_; if (k_ == CV_GOV_OFF) off_us += d_; cv_gov_sample(sim_now, d_, 5000u, 10u); } } while (0)
+    #define FRESH(vb, nm) do { canvas_forget_pool(); arm_ownflow(); cv_gov_reset(); cv_gov_route_id = 0u; cv_gov_vb_us = (vb); \
+        cv_gov_n_mids = (nm); cv_gov_pair_slots = (nm) + 1u; cv_gov_lock_fps = 0u; cv_gov_hold_now = 0u; log_clear(); } while (0)
+
+    /* the goal */
+    ASSERT(cv_gov_goal_us(8342u, 2u, 0u) == 16684u && cv_gov_goal_us(8342u, 3u, 0u) == 25026u && cv_gov_goal_us(8342u, 4u, 0u) == 33368u);
+    ASSERT(cv_gov_goal_us(10000u, 2u, 0u) == 20000u && cv_gov_goal_us(16683u, 2u, 0u) == 33366u);
+    ASSERT(cv_gov_goal_us(8342u, 2u, 40u) == 25000u && cv_gov_goal_us(8342u, 3u, 45u) == 25026u && cv_gov_goal_us(16683u, 2u, 45u) == 33366u);
+    ASSERT(cv_gov_over_goal(12600u, 16684u, 2u) && !cv_gov_over_goal(16684u, 16684u, 2u) && !cv_gov_over_goal(16500u, 16684u, 2u));
+    ASSERT(!cv_gov_over_goal(10000u, 16684u, 2u));       /* 100 fps alone: 120 shown is no quarter more */
+    ASSERT(!cv_gov_over_goal(16683u, 33366u, 2u) && cv_gov_over_goal(22000u, 33366u, 2u));   /* 60 and 45 fps at 60 Hz */
+
+    /* 120 Hz x2, 79 fps without FG: tier 0 makes 53, tier 1 holds 60. Off for one window only, tier 1 is kept at once */
+    FRESH(8342u, 1u);
+    SCENE(16700u, 16700u, 16700u, 12600u); PLAY(20);
+    ASSERT(cv_gov_tier == CV_GOV_FULL && off_us == 0 && !seen("window without FG"));
+    SCENE(18900u, 16750u, 16700u, 12600u); PLAY(14);
+    printf("over the goal: off %.2f s, tier %u\n%s", off_us / 1e6, cv_gov_tier, logbuf);
+    ASSERT(cv_gov_tier == CV_GOV_LITE && off_us < 800000ull && seen("fps without FG count as 59.9") && !seen("(off)"));
+    ASSERT(line_has("trial of tier 1: 59.", "(0 of 48 shown twice)") && line_has("trial of tier 1", ": fits, tier 1"));
+    ASSERT(line_has("measured tier 0", "FG costs 2"));   /* 53 against 60, not the 56 of the window that still held the light scene */
+    log_clear(); PLAY(300);
+    ASSERT(off_us == 0 && !seen("one window without FG"));       /* on time on tier 1: no more windows, tier 0 only as a probe */
+    ASSERT(seen("probe of tier 0") && seen("our cost, back, tier 1"));
+    /* no tier quite holds 60 (57 on tier 1): still twice 57 shown against 79 */
+    FRESH(8342u, 1u);
+    SCENE(16700u, 16700u, 16700u, 12600u); PLAY(10);
+    SCENE(18900u, 17600u, 17500u, 12600u); PLAY(300);
+    printf("tier 1 at 57: off %.2f of %.0f s, tier %u\n", off_us / 1e6, all_us / 1e6, cv_gov_tier);
+    ASSERT(cv_gov_tier != CV_GOV_OFF && off_us * 50u < all_us && !seen("(off)"));
+    ASSERT(line_has("measured tier 1", "kept, the pairs show a quarter more frames than the game alone"));
+    /* 57 on tier 0 and 59 on tier 1: 59 is the goal within the noise, so tier 1 stays though it is hardly faster */
+    FRESH(8342u, 1u);
+    SCENE(16700u, 16700u, 16700u, 12600u); PLAY(10);
+    SCENE(17500u, 17000u, 16900u, 12600u); PLAY(12);
+    ASSERT(cv_gov_tier == CV_GOV_LITE && line_has("trial of tier 1", ": fits, tier 1"));
+    FRESH(8342u, 1u);
+    SCENE(16700u, 16700u, 16700u, 12600u); PLAY(10);
+    SCENE(17600u, 17550u, 17500u, 12600u); PLAY(300);
+    ASSERT(cv_gov_tier != CV_GOV_OFF && off_us * 50u < all_us);
+
+    /* x3 (goal 40) and x4 (goal 30) */
+    for (uint32_t nm = 2u; nm <= 3u; nm++) {
+        uint32_t g = (nm + 1u) * 8342u;
+        FRESH(8342u, nm);
+        SCENE(g, g, g, 12600u); PLAY(60);
+        ASSERT(cv_gov_tier == CV_GOV_FULL && off_us == 0);
+        SCENE(g + 3500u, g + 50u, g, 12600u); PLAY(60);
+        printf("x%u: off %.2f s, tier %u, %u windows\n", nm + 1u, off_us / 1e6, cv_gov_tier, cv_gov_meas_n);
+        ASSERT(cv_gov_tier == CV_GOV_LITE && off_us < 1700000ull && !cv_gov_off_all);
+    }
+    /* a class left over from a start without FG: one window, then the pairs are what is held */
+    FRESH(8342u, 2u);
+    cv_gov_is60 = 1u;
+    SCENE(25026u, 25026u, 25026u, 12600u); PLAY(120);
+    printf("x3 after a fast start: off %.2f s, tier %u\n", off_us / 1e6, cv_gov_tier);
+    ASSERT(cv_gov_tier == CV_GOV_FULL && off_us < 1700000ull && !cv_gov_is60);
+
+    /* 60 Hz x2: 45 fps without FG count as 30, so 30 + 30 stays; a game that makes 60 there does not: off, as before */
+    FRESH(16683u, 1u);
+    SCENE(33366u, 33366u, 33366u, 22200u); PLAY(120);
+    ASSERT(cv_gov_tier == CV_GOV_FULL && off_us < 1700000ull);
+    FRESH(16683u, 1u);
+    SCENE(20500u, 19500u, 19200u, 16683u); jit = 100u; PLAY(120); jit = 250u;
+    ASSERT(cv_gov_tier == CV_GOV_OFF && !cv_gov_off_us);
+    /* 105 fps without FG at 120 Hz: the pairs show hardly more: off, as before */
+    FRESH(8342u, 1u);
+    SCENE(18900u, 17900u, 17500u, 9500u); PLAY(60);
+    ASSERT(cv_gov_tier == CV_GOV_OFF && !cv_gov_off_us);
+    /* a real loss on every tier: 38 fps with FG against 79: 76 shown, off */
+    FRESH(8342u, 1u);
+    SCENE(16700u, 16700u, 16700u, 12600u); PLAY(10);
+    SCENE(27000u, 26500u, 26300u, 12600u); PLAY(120);
+    printf("a real loss: off %.1f of %.0f s\n", off_us / 1e6, all_us / 1e6);
+    ASSERT((seen_t >> CV_GOV_OFF & 1u) && off_us * 3u > all_us);
+
+    /* a lighter scene, 57 on tier 1: the probe stays though it is not quite on time */
+    SCENE(18900u, 17600u, 17500u, 12600u); PLAY(150); PLAY(60);
+    ASSERT(cv_gov_tier != CV_GOV_OFF && off_us * 20u < all_us);
+    /* off since a scene of 60 fps without FG and 45 with it, then a light one: the probe reads the rate of now */
+    FRESH(8342u, 1u);
+    SCENE(16700u, 16700u, 16700u, 16700u); PLAY(10);
+    SCENE(22300u, 21600u, 21600u, 16700u); PLAY(30);
+    ASSERT(cv_gov_tier == CV_GOV_OFF && !cv_gov_off_us);
+    SCENE(18900u, 17600u, 17500u, 12600u); PLAY(40); PLAY(60);
+    ASSERT(cv_gov_tier != CV_GOV_OFF && off_us * 20u < all_us);
+    /* x3 at 29 fps on every tier against 79: off, but not for the session: back in the light scene */
+    FRESH(8342u, 2u);
+    cv_gov_hfr60_on = 0;
+    SCENE(34500u, 34400u, 34300u, 12600u); PLAY(30);
+    ASSERT(line_has("in its own window without FG", "every tier costs the game's frame rate: off, tier 3") && !cv_gov_off_all);
+    SCENE(25026u, 25026u, 25026u, 12600u); PLAY(90); PLAY(20);
+    ASSERT(cv_gov_tier != CV_GOV_OFF && off_us == 0);
+    cv_gov_hfr60_on = 1;
+
+    /* a lock of 40 fps is the goal of x2 at 120 Hz: 40 + 40 is on time, 37 is late */
+    FRESH(8342u, 1u);
+    cv_gov_lock_fps = 40u;
+    SCENE(25000u, 25000u, 25000u, 25000u); PLAY(60);
+    ASSERT(cv_gov_tier == CV_GOV_FULL && off_us == 0 && !seen("window without FG"));
+    SCENE(27000u, 25050u, 25000u, 25000u); PLAY(30);
+    ASSERT(cv_gov_tier == CV_GOV_LITE && seen("fits, tier 1"));
+
+    /* WINEND: 39 fps with FG, 31 without (the game's own limiter): the window ends with its numbers, FG stays, no more windows */
+    FRESH(8342u, 1u);
+    SCENE(16700u, 16700u, 16700u, 16700u); PLAY(10);
+    SCENE(25400u, 25400u, 25400u, 32400u); PLAY(300);
+    printf("slow without FG: off %.2f s, tier %u, %u windows\n", off_us / 1e6, cv_gov_tier, cv_gov_meas_n);
+    ASSERT(seen("without FG 48 frames: 30.") && seen("measured tier 0") && cv_gov_tier == CV_GOV_FULL);
+    ASSERT(cv_gov_free && off_us < 1700000ull && !seen("given up"));
+    /* 30 fps with FG in the 30 fps class, 60 without: read as a game of 60, in the same window */
+    FRESH(8342u, 1u);
+    SCENE(35500u, 35500u, 35500u, 16700u); PLAY(9);
+    ASSERT(seen("without FG 48 frames: ") && line_has("measured tier 0", "FG costs 18") && seen("(one tier down") && !seen("given up") && cv_gov_is60);
+    /* what does end a window says so */
+    FRESH(8342u, 1u);
+    SCENE(16700u, 16700u, 16700u, 16700u); PLAY(10);
+    SCENE(19000u, 19000u, 19000u, 16700u); while (!cv_gov_meas) PLAY(1);
+    cv_gov_n_mids = 2u; PLAY(1);
+    ASSERT(!cv_gov_meas && seen("given up: other output rate, multiplier or pair length (the last 24 frames, without FG: "));
+    log_clear(); cv_gov_reset();
+    ASSERT(!seen("given up"));                           /* nothing was running */
+    FRESH(16683u, 1u);
+    SCENE(36500u, 36500u, 36500u, 16683u); while (!cv_gov_meas) PLAY(1);
+    PLAY(1);
+    ASSERT(!cv_gov_meas && seen("given up: the game's own rate changed (the last 24 frames, without FG: "));
+    printf("test_gov_goal: PASS\n");
+    return 0;
+}
+"""
+
+
+def main() -> None:
+    a = T.C_BODY.index("int main(int argc, char **argv)")
+    b = T.C_BODY.index("    /* Optional CLI replay mode")
+    T.C_BODY = T.C_BODY[:a] + HELP + T.C_BODY[a:b] + MAIN
+    assert a < b
+    bc = T.build_bin()
+    r = subprocess.run([str(T.LLVM / "lli.exe"), "--dlopen=msvcrt.dll", str(bc)], capture_output=True, text=True, timeout=300)
+    print(r.stdout[-6000:])
+    if r.returncode:
+        print(r.stderr[-1500:])
+        raise SystemExit(1)
+    src = (T.ROOT / "classic" / "source" / "main.c").read_text(encoding="utf-8")
+    assert src.count("cv_gov_lock_fps = g_cfg.fps_lock > 30 && g_cfg.fps_lock < 60 ? (uint32_t)g_cfg.fps_lock : 0u;") == 1
+
+
+if __name__ == "__main__":
+    main()

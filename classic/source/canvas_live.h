@@ -814,6 +814,22 @@ static int cv_gov_worth(uint32_t with_us, uint32_t off_us, uint32_t mult, uint32
     uint32_t shown = with_us / mult > vb_us ? with_us / mult : vb_us;
     return (with_us <= CV_GOV_FLOOR_US || with_us * 12u <= off_us * 13u) && shown * 5u <= off_us * 4u;   /* or slow by itself */
 }
+/* GOVGOAL: what a pair of real and generated frames can show at most: one real frame per mult refreshes, or the player's lock
+   when that is slower (us). A game that makes more than that without FG loses nothing to a tier that holds the goal: its
+   rate without FG counts only up to it (console 2026-12-23, 120 Hz x2: 59.6 fps with FG were "our cost" against
+   79.4 without, FG off for 16 s in every scene of that kind). Not when the pairs do not show a quarter more frames than the
+   game alone: 60 fps at 60 Hz, 100 at 120 Hz. */
+static volatile uint32_t cv_gov_lock_fps;   /* main.c: the player's lock, 20..59 fps the pairs are paced to; 0: none */
+static uint32_t cv_gov_goal_us(uint32_t vb_us, uint32_t mult, uint32_t lock_fps)
+{
+    uint32_t pair = vb_us * mult, lock = lock_fps ? 1000000u / lock_fps : 0u;
+    return lock > pair ? lock : pair;
+}
+static int cv_gov_over_goal(uint32_t off_us, uint32_t goal_us, uint32_t mult)
+{
+    return off_us + goal_us / (2u * CV_GOV_FELT_DIV) < goal_us && off_us * 4u * mult >= goal_us * 5u;
+}
+static uint32_t cv_gov_off_us;   /* the real period without FG of the running trial or probe when it is over the goal, else 0 */
 static uint32_t cv_gov_med24(const uint32_t *in, uint32_t *p25_out)
 {
     uint32_t s[CV_GOV_WIN];
@@ -830,8 +846,19 @@ static void cv_gov_clear_win(void)
 {
     cv_gov_n = cv_gov_pos = cv_gov_hold = cv_gov_busy = cv_gov_nblk = 0u; cv_gov_ok_t = 0ull;
 }
+/* a window without FG, or the fresh window of its tier behind it, that comes to no result says so */
+static void cv_gov_give_up(const char *why)
+{
+    if (!cv_gov_meas && cv_gov_trial != 3u) return;
+    uint32_t us = 0u;
+    for (uint32_t i = 0; i < cv_gov_n; ++i) us += cv_gov_dt[i];
+    us = us ? 10000000u * cv_gov_n / us : 0u;
+    lg("CANVAS: budget governor: the measurement without FG is given up: %s (the last %u frames, %s FG: %u.%u fps)\n", why,
+       cv_gov_n, cv_gov_meas ? "without" : "with", us / 10u, us % 10u);
+}
 static void cv_gov_reset(void)
 {
+    cv_gov_give_up("the governor starts again");
     if (cv_gov_own60_was) {   /* HFR60T: the end of the regime, or a reset inside it (canvas set up again): the tier of this
                                  phase is kept, not the one of an older phase (review of the lead, 22.12) */
         cv_gov_own60_tier = cv_gov_meas ? cv_gov_meas_tier : cv_gov_probing ? cv_gov_trial_from : cv_gov_tier;
@@ -942,6 +969,7 @@ static void cv_gov_route(uint32_t r)
         lg("CANVAS: budget governor: the motion source changed: FG is no longer off for the session\n");
     }
     if (cv_gov_trial || cv_gov_probing) {
+        cv_gov_give_up("the motion source changed");
         if (cv_gov_probing) cv_gov_tier = cv_gov_trial_from;
         cv_gov_trial = cv_gov_probing = 0u; cv_gov_clear_win();
     }
@@ -999,6 +1027,18 @@ static uint32_t cv_gov_fps10(int32_t ex, uint32_t t_nat)
 {
     int64_t p = (int64_t)t_nat + ex;
     return p > 0 ? (uint32_t)(10000000ll / p) : 0u;
+}
+/* the same of the window without FG, before the goal cut it */
+static uint32_t cv_gov_off10(uint32_t t_nat)
+{
+    return cv_gov_off_us ? 10000000u / cv_gov_off_us : cv_gov_fps10(cv_gov_off_ex, t_nat);
+}
+/* GOVGOAL: the excess of a window without FG as it counts; cv_gov_off_us as it was */
+static int32_t cv_gov_goal_cut(int32_t ex, uint32_t t_nat, uint32_t goal_us, uint32_t mult)
+{
+    int32_t own = (int32_t)t_nat + ex;
+    cv_gov_off_us = own > 0 && cv_gov_over_goal((uint32_t)own, goal_us, mult) ? (uint32_t)own : 0u;
+    return cv_gov_off_us ? (int32_t)goal_us - (int32_t)t_nat : ex;
 }
 /* HFR60T: canvas_build_locked, before the tier of this frame is read */
 static void cv_gov_own60_step(uint64_t now)
@@ -1177,6 +1217,7 @@ static void cv_gov_sample(uint64_t now, uint32_t dt_us, uint32_t gpu_us, uint32_
     if (cv_gov_free && vb_cls > 60u) cv_gov_last_ps = ps_gov;   /* GOVFREE: judged without the slots of a pair, which follow its rate */
     if (vb_cls != cv_gov_last_vb_us || nm_gov != cv_gov_last_nm || ps_gov != cv_gov_last_ps) {
         cv_gov_last_vb_us = vb_cls; cv_gov_last_nm = nm_gov; cv_gov_last_ps = ps_gov;
+        cv_gov_give_up("other output rate, multiplier or pair length");
         if (cv_gov_meas) {
             cv_gov_meas = 0u; cv_gov_tier = cv_gov_meas_tier;
             __atomic_store_n(&cv_need_cold, 1, __ATOMIC_RELEASE);
@@ -1188,6 +1229,8 @@ static void cv_gov_sample(uint64_t now, uint32_t dt_us, uint32_t gpu_us, uint32_
     }
     uint32_t was60 = cv_gov_is60;
     uint32_t t60_us = CV_GOV_VB_US, t30_us = 2u * CV_GOV_VB_US;
+    uint32_t mult = __atomic_load_n(&cv_gov_planned, __ATOMIC_RELAXED) ? 2u : nm_gov + 1u;   /* the planner takes x2 for a game this fast */
+    uint32_t lock = __atomic_load_n(&cv_gov_lock_fps, __ATOMIC_RELAXED), goal_us = cv_gov_goal_us(vb_us, mult, lock);
     if (vb_cls == 60u && nm_gov == 1u) {
         if (p25 < (CV_GOV_VB_US * 3u) / 2u) cv_gov_is60 = 1u;
         else if (cv_gov_tier >= (cv_gov_no_vec() ? CV_GOV_LITE : CV_GOV_CHEAP) && p25 >= (CV_GOV_VB_US * 7u) / 4u) cv_gov_is60 = 0u;
@@ -1195,16 +1238,30 @@ static void cv_gov_sample(uint64_t now, uint32_t dt_us, uint32_t gpu_us, uint32_
         t60_us = (vb_us >= 12000u) ? vb_us : (2u * vb_us);
         t30_us = (ps_gov > 2u) ? (ps_gov * vb_us) : ((nm_gov > 1u && vb_us < 12000u) ? (3u * vb_us) : (2u * t60_us));
         if (t30_us <= t60_us) t30_us = 2u * t60_us;
+        if (goal_us > vb_us * mult) { t60_us = goal_us; t30_us = 2u * goal_us; }   /* the lock is the rate to hold */
         uint32_t hi_thr = t60_us + (t30_us - t60_us) / 2u;
         uint32_t lo_thr = t60_us + ((t30_us - t60_us) * 3u) / 4u;
         if (p25 < hi_thr) cv_gov_is60 = 1u;
         else if (cv_gov_tier >= (cv_gov_no_vec() ? CV_GOV_LITE : CV_GOV_CHEAP) && p25 >= lo_thr) cv_gov_is60 = 0u;
     }
+    if (cv_gov_tier == CV_GOV_OFF && goal_us > t60_us) {   /* x3, x4, 60 Hz: over the goal is no change to the 60 fps class */
+        uint32_t s24 = 0u;
+        for (uint32_t i = 0; i < CV_GOV_WIN; ++i) s24 += cv_gov_dt[i];
+        if (cv_gov_over_goal(s24 / CV_GOV_WIN, goal_us, mult)) cv_gov_is60 = 0u;
+    }
+    /* WINEND: a slow game in its window without FG is an answer, not a change of the class: the end of the window reads it
+       (GOVFREE). In one title every window ended here without a word: 39 fps with FG, 31 without (console 2026-12-22) */
+    if (cv_gov_meas && was60 && vb_cls > 60u && goal_us <= t60_us) cv_gov_is60 = 1u;
     if (vb_cls == 60u) cv_gov_free = 0u;
     if (cv_gov_own60_was || cv_gov_free) cv_gov_is60 = 1u;   /* HFR60T: known, not read from the period; GOVFREE: no class */
-    if (cv_gov_is60 != was60) {   /* the game's own rate changed: frames of the old rate do not count */
+    if (cv_gov_is60 != was60 && cv_gov_meas && !cv_gov_dear && vb_cls > 60u) {
+        /* WINEND: the frames of the window are all without FG, only what they are read against is another period now */
+        uint32_t t_new = cv_gov_is60 ? t60_us : t30_us;
+        cv_gov_before += (int32_t)cv_gov_meas_tnat - (int32_t)t_new; cv_gov_meas_tnat = t_new; cv_gov_bound = 0u;
+    } else if (cv_gov_is60 != was60) {   /* the game's own rate changed: frames of the old rate do not count */
         /* a measurement, trial or probe across the change would compare periods of two different rates: it is
            cancelled, the tier it started from works again and the windows are collected anew (review) */
+        cv_gov_give_up("the game's own rate changed");
         if (cv_gov_meas) {
             cv_gov_meas = 0u; cv_gov_tier = cv_gov_meas_tier;
             __atomic_store_n(&cv_need_cold, 1, __ATOMIC_RELEASE);
@@ -1251,6 +1308,10 @@ static void cv_gov_sample(uint64_t now, uint32_t dt_us, uint32_t gpu_us, uint32_
             lg("CANVAS: budget governor: %u.%u fps without FG: the game does not hold 60 by itself, from here the shown frames count\n",
                f / 10u, f % 10u);
         }
+        cv_gov_off_ex = cv_gov_goal_cut(cv_gov_off_ex, mt, goal_us, mult);
+        if (cv_gov_off_us)
+            lg("CANVAS: budget governor: %u.%u fps without FG count as %u.%u: more real frames than that no pair can show\n",
+               cv_gov_off10(mt) / 10u, cv_gov_off10(mt) % 10u, 10000000u / goal_us / 10u, 10000000u / goal_us % 10u);
         if (cv_gov_dear) {
             cv_gov_gap_us = 0ull; cv_gov_gap_tier = 4u;
             uint32_t t = cv_gov_meas_tier, f = cv_gov_fps10(cv_gov_dear_ex, mt);
@@ -1261,7 +1322,7 @@ static void cv_gov_sample(uint64_t now, uint32_t dt_us, uint32_t gpu_us, uint32_
             if (cap) {   /* MULTCAP: x2 on the full tier before nothing at all */
                 cv_gov_tier = CV_GOV_FULL; cv_gov_bound = 0u; cv_gov_meas_backoff = 0u;
                 __atomic_store_n(&cv_need_cold, 1, __ATOMIC_RELEASE);
-            } else if (all) { cv_gov_tier = CV_GOV_OFF; cv_gov_off_all = 1u; cv_gov_bound = 2u; }
+            } else if (all) { cv_gov_tier = CV_GOV_OFF; cv_gov_off_all = !cv_gov_off_us; cv_gov_bound = 2u; }   /* over the goal: probed again */
             else {
                 cv_gov_tier = cv_gov_trial_from; cv_gov_bound = 1u;
                 cv_gov_verdict = cv_gov_dear_ex > cv_gov_from_ex ? cv_gov_dear_ex : cv_gov_from_ex;
@@ -1270,9 +1331,10 @@ static void cv_gov_sample(uint64_t now, uint32_t dt_us, uint32_t gpu_us, uint32_
             }
             lg("CANVAS: budget governor: trial of tier %u: %u.%u fps with FG, %u.%u fps in its own window without FG: FG "
                "costs %d us, %d us faster than tier %u (felt from %d us): %s, tier %u\n", t, f / 10u, f % 10u,
-               cv_gov_fps10(cv_gov_off_ex, mt) / 10u, cv_gov_fps10(cv_gov_off_ex, mt) % 10u, harm,
+               cv_gov_off10(mt) / 10u, cv_gov_off10(mt) % 10u, harm,
                cv_gov_dear_gain, cv_gov_trial_from, felt,
                cap ? "every tier costs the game's frame rate at this multiplier: x2" :
+               all && cv_gov_off_us ? "every tier costs the game's frame rate: off" :
                all ? "every tier costs the game's frame rate: FG off for the session (until the canvas is set up again)"
                    : "not confirmed (the game got slower by itself), back", cv_gov_tier);
             return;
@@ -1290,7 +1352,7 @@ static void cv_gov_sample(uint64_t now, uint32_t dt_us, uint32_t gpu_us, uint32_
         __atomic_store_n(&cv_need_cold, 1, __ATOMIC_RELEASE);
         lg("CANVAS: budget governor: without FG %u frames: %u.%u fps (%u shown twice), with FG on tier %u before: %u.%u "
            "fps: back on tier %u for its own fresh window\n", CV_GOV_OFFW * CV_GOV_WIN,
-           cv_gov_fps10(cv_gov_off_ex, mt) / 10u, cv_gov_fps10(cv_gov_off_ex, mt) % 10u, cv_gov_dbl_n(CV_GOV_OFFW),
+           cv_gov_off10(mt) / 10u, cv_gov_off10(mt) % 10u, cv_gov_dbl_n(CV_GOV_OFFW),
            cv_gov_meas_tier, cv_gov_fps10(cv_gov_before, mt) / 10u, cv_gov_fps10(cv_gov_before, mt) % 10u,
            cv_gov_tier);
         return;
@@ -1313,13 +1375,15 @@ static void cv_gov_sample(uint64_t now, uint32_t dt_us, uint32_t gpu_us, uint32_
                fps / 10u, fps % 10u, cv_gov_tier);
             if (!cv_gov_is60) { cv_gov_is60 = 1u; cv_gov_bound = 0u; cv_gov_clear_win(); return; }
         }
-        if (cv_gov_free) { cv_gov_off_ex = ex; cv_gov_off_v = vm; }
+        if (cv_gov_free) { cv_gov_off_ex = ex; cv_gov_off_v = vm; cv_gov_off_us = 0u; }
     }
     int freed = cv_gov_free && cv_gov_is60;   /* GOVFREE: against the last window without FG */
-    int late = freed ? !cv_gov_worth((uint32_t)((int32_t)t_nat + ex), (uint32_t)((int32_t)t_nat + cv_gov_off_ex), nm_gov + 1u, vb_us) : ex >= felt;
+    uint32_t off_own = cv_gov_off_us ? cv_gov_off_us : (uint32_t)((int32_t)t_nat + cv_gov_off_ex);
+    int late = freed ? !cv_gov_worth((uint32_t)((int32_t)t_nat + ex), off_own, nm_gov + 1u, vb_us) : ex >= felt;
     if (cv_gov_probing) {   /* the probe against the tier below it: back as soon as the harm is significant */
         uint32_t up = cv_gov_tier;
-        int back = late && cv_gov_harm(ex - cv_gov_base, felt, vm, cv_gov_base_v);
+        int back = late && cv_gov_harm(ex - cv_gov_base, felt, vm, cv_gov_base_v) &&
+                   !(cv_gov_trial_from == CV_GOV_OFF && cv_gov_off_us && cv_gov_worth((uint32_t)((int32_t)t_nat + ex), cv_gov_off_us, mult, vb_us));
         if (!back && nb < CV_GOV_LONG) return;
         cv_gov_probing = 0u;
         if (back) { cv_gov_tier = cv_gov_trial_from; if (cv_gov_backoff < 4u) cv_gov_backoff++; cv_gov_kept_up = 4u; }
@@ -1340,15 +1404,20 @@ static void cv_gov_sample(uint64_t now, uint32_t dt_us, uint32_t gpu_us, uint32_
         /* our cost is taken from 2 blocks on once it is significant there; a verdict that it fits needs the long
            window */
         uint32_t t = cv_gov_tier, kind = cv_gov_trial, next = cv_gov_cheaper(t);
-        int use_before = kind == 3u && cv_gov_before < ex;
+        int use_before = kind == 3u && cv_gov_before < ex && !cv_gov_off_us;   /* over the goal without FG: what is late is ours */
         int32_t with = use_before ? cv_gov_before : ex, harm = with - cv_gov_off_ex;
         uint64_t with_v = use_before ? cv_gov_before_v : vm;
         int ours = cv_gov_harm(harm, felt, vm, cv_gov_off_v) &&
-                   !(freed && cv_gov_worth((uint32_t)((int32_t)t_nat + with), (uint32_t)((int32_t)t_nat + cv_gov_off_ex), nm_gov + 1u, vb_us));
+                   !(freed && cv_gov_worth((uint32_t)((int32_t)t_nat + with), off_own, nm_gov + 1u, vb_us));
         int32_t gain = kind == 2u ? cv_gov_from_ex - ex : 0;
         int helped = kind == 2u && cv_gov_harm(gain, felt, cv_gov_from_v, vm);
         int wait_gain = kind == 2u && next == t && gain >= felt && !helped;
-        if (nb < CV_GOV_LONG && (!(ours && nb >= CV_GOV_OFFW) || wait_gain)) return;
+        /* GOVGOAL: the cheaper tier holds the goal and no frame is shown twice: kept at once. And no OFF while the pairs still
+           show a quarter more frames than the game alone: only the step to a cheaper tier is judged against the goal */
+        int held = kind == 2u && cv_gov_off_us && ex < felt / 2 && !nd && nb >= CV_GOV_OFFW;
+        int pays = cv_gov_off_us && cv_gov_worth((uint32_t)((int32_t)t_nat + with), cv_gov_off_us, mult, vb_us);
+        if (pays && (next == CV_GOV_OFF || next == t)) ours = 0;
+        if (nb < CV_GOV_LONG && !held && (!(ours && nb >= CV_GOV_OFFW) || wait_gain)) return;
         cv_gov_trial = 0u;
         /* PACEFIX: the period stretched while our pacer held the game half of it in the hook: the game waited for us
            on the CPU, not for our GPU work - a pacing cost. Logged, no step (a trial down goes back up: the cheaper
@@ -1369,7 +1438,7 @@ static void cv_gov_sample(uint64_t now, uint32_t dt_us, uint32_t gpu_us, uint32_
             lg("CANVAS: budget governor: %s tier %u: %u.%u fps with FG, %u.%u fps without FG: the period is %d us longer "
                "while our pacer holds the game %u us per frame: pacing cost, not GPU (a cheaper tier cannot shorten it): "
                "no step, tier %u\n", kind == 3u ? "measured" : "trial of", t, fps / 10u, fps % 10u,
-               cv_gov_fps10(cv_gov_off_ex, t_nat) / 10u, cv_gov_fps10(cv_gov_off_ex, t_nat) % 10u, harm, hold_w,
+               cv_gov_off10(t_nat) / 10u, cv_gov_off10(t_nat) % 10u, harm, hold_w,
                cv_gov_tier);
             return;
         }
@@ -1418,20 +1487,20 @@ static void cv_gov_sample(uint64_t now, uint32_t dt_us, uint32_t gpu_us, uint32_
             lg("CANVAS: budget governor: trial of tier %u: %u.%u fps (%u of %u shown twice) with FG, %u.%u fps without "
                "FG: FG costs %d us, %d us faster than tier %u (felt from %d us): every tier seems to cost the "
                "game's frame rate: one window without FG of its own to confirm\n", t, fps / 10u, fps % 10u, nd,
-               nb * CV_GOV_WIN, cv_gov_fps10(cv_gov_off_ex, t_nat) / 10u, cv_gov_fps10(cv_gov_off_ex, t_nat) % 10u,
+               nb * CV_GOV_WIN, cv_gov_off10(t_nat) / 10u, cv_gov_off10(t_nat) % 10u,
                harm, gain, cv_gov_trial_from, felt);
         else if (revert)
             lg("CANVAS: budget governor: trial of tier %u: %u.%u fps (%u of %u shown twice) with FG, %u.%u fps without "
                "FG: FG costs %d us, %d us faster than tier %u (felt from %d us, noise %u us): no faster than tier %u, "
                "back, tier %u\n", t, fps / 10u, fps % 10u, nd, nb * CV_GOV_WIN,
-               cv_gov_fps10(cv_gov_off_ex, t_nat) / 10u, cv_gov_fps10(cv_gov_off_ex, t_nat) % 10u, harm, gain,
+               cv_gov_off10(t_nat) / 10u, cv_gov_off10(t_nat) % 10u, harm, gain,
                cv_gov_trial_from, felt, cv_gov_isqrt(4u * (cv_gov_from_v + vm)), cv_gov_trial_from, cv_gov_tier);
         else
             lg("CANVAS: budget governor: %s tier %u: %u.%u fps (%u of %u shown twice) with FG, %u.%u fps without FG: FG costs "
                "%d us of the period (felt from %d us, noise %u us): %s, tier %u\n", kind == 3u ? "measured" : "trial of", t,
-               fps / 10u, fps % 10u, nd, nb * CV_GOV_WIN, cv_gov_fps10(cv_gov_off_ex, t_nat) / 10u,
-               cv_gov_fps10(cv_gov_off_ex, t_nat) % 10u, harm, felt, cv_gov_isqrt(4u * (vm + cv_gov_off_v)),
-               fits ? "fits" : !ours ? (cv_gov_dearer(t) != t
+               fps / 10u, fps % 10u, nd, nb * CV_GOV_WIN, cv_gov_off10(t_nat) / 10u,
+               cv_gov_off10(t_nat) % 10u, harm, felt, cv_gov_isqrt(4u * (vm + cv_gov_off_v)),
+               fits ? "fits" : pays && !ours && harm >= felt ? "kept, the pairs show a quarter more frames than the game alone" : !ours ? (cv_gov_dearer(t) != t
                         ? "the game's own load (probe one tier up after the pause)" : "the game's own load (no step)") :
                cv_gov_trial ? "our cost (one tier down, judged by its first long window)" :
                cv_gov_tier == CV_GOV_OFF ? "our cost (off)" : "our cost (staying on the cheapest tier)", cv_gov_tier);
@@ -1482,6 +1551,7 @@ static void cv_gov_sample(uint64_t now, uint32_t dt_us, uint32_t gpu_us, uint32_
             uint32_t prev = cv_gov_tier;
             cv_gov_tier = cv_gov_dearer(prev); if (cv_gov_bound == 2u) cv_gov_bound = 0u;
             cv_gov_probing = 1u; cv_gov_trial_from = prev; cv_gov_base = ex; cv_gov_base_v = vm;
+            if (prev == CV_GOV_OFF) (void)cv_gov_goal_cut(ex, t_nat, goal_us, mult);   /* cv_gov_off_us for the end of the probe */
             cv_gov_down_t = now; cv_gov_clear_win(); cv_gov_busy_clear();
             __atomic_store_n(&cv_lp_canvas_us, 0u, __ATOMIC_RELAXED);   /* probe up: the old tier's cost no longer applies */
             cv_gov_depth_win = cv_gov_depth_cwin = 0u;   /* GOVDEPTH2: the old tier's skips */
