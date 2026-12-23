@@ -350,7 +350,7 @@ static volatile uint64_t g_pad_answer_until = 0, g_pad_menu_t = 0;
 #define PAD_L2 0x0100u
 #define PAD_R2 0x0200u
 #define MR_ASK_US 8000000ull   /* menu_restart.h: test_menu_restart.py */
-#define MR_SEEN_US 300000ull
+#define MR_READ_US 300000ull
 static volatile int g_mr_can, g_mr_press;
 static volatile uint64_t g_mr_until;
 static uint32_t g_pad_prev_nav = 0, g_pad_last_raw = 0;

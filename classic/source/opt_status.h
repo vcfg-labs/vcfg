@@ -561,8 +561,10 @@ static inline const char *opt_fg_ver_name(int v) { return v == 1 ? "l3" : v == 2
 // Status of a menu row (OPT_OFF without a reason for rows that have no live state).
 static inline OptStat opt_row_stat(const OptState *s, int row)
 {
-    if (s->framegen && s->fg_next && row != OPT_ROW_FG && !opt_row_visible(row, 0, 0, 0) && opt_row_visible(row, 1, 0, 0))
-        return opt_stat(OPT_READY, "after the restart");   // the rows that come with frame generation
+    if (s->framegen && s->fg_next && row != OPT_ROW_FG && !opt_row_visible(row, 0, 0, 0) && opt_row_visible(row, 1, 0, 0)) {   // the rows that come with frame generation
+        const int off = row == OPT_ROW_FORCE ? !s->force_fg : row == OPT_ROW_GV ? !s->game_vectors : row == OPT_ROW_HUD && s->hud_protect <= 0;
+        return off ? opt_stat(OPT_OFF, "") : opt_stat(OPT_READY, "after the restart");
+    }
     switch (row) {
     case OPT_ROW_FG: return opt_fg(s);
     case OPT_ROW_FG_VER: return opt_fg_ver(s);

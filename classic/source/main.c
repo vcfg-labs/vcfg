@@ -4153,9 +4153,9 @@ static void check_title_version_upgrade(void)
     sceKernelUnlink(p);
     snprintf(p, sizeof(p), LOG_DIR "/late60-%s.strike", g_title_id);   // late60 crash guard: a new version retries
     sceKernelUnlink(p);
-    snprintf(p, sizeof(p), LOG_DIR "/pad-%s.txt", g_title_id);   // pad_keep.h: a new version tries the hook again
-    sceKernelUnlink(p);
     snprintf(p, sizeof(p), LOG_DIR "/camvec-%s.strike", g_title_id);   // CAMPUB crash guard: a new version retries
+    sceKernelUnlink(p);
+    snprintf(p, sizeof(p), LOG_DIR "/pad-%s.txt", g_title_id);   // pad_keep.h: a new version tries the hook again
     sceKernelUnlink(p);
     snprintf(p, sizeof(p), LOG_DIR "/memstrike-%s.ini", g_title_id);   // beta21 memory item strikes: a new version retries
     sceKernelUnlink(p);
@@ -9215,7 +9215,7 @@ static int ua_row(int want, int *boot);   // uncap_auto.h
 static int ups_row(int want, int boot, int rm);   // upscale.h
 // menu_restart.h: a restart can be offered; cross was pressed in the menu (1), or in answer to the question (2); the question is on the bottom line until
 #define MR_ASK_US 8000000ull
-#define MR_SEEN_US 300000ull   // a press sooner after the question than this is no answer: nobody has read it
+#define MR_READ_US 300000ull   // a press sooner after the question than this is no answer: nobody has read it
 static volatile int g_mr_can, g_mr_press;
 static volatile uint64_t g_mr_until;
 // Option status (opt_status.h) from the settings c and the state the flip hooks copied (g_st_*) or keep anyway.
@@ -16061,7 +16061,7 @@ static void pad_menu_real(const PadDataRaw *latest)
             g_menu_edit.target_hz == __atomic_load_n(&g_out_hz, __ATOMIC_ACQUIRE)) {
             hz_confirm_accept(now);
         } else if (asked && !other) {
-            if (ask - now <= MR_ASK_US - MR_SEEN_US) __atomic_store_n(&g_mr_press, 2, __ATOMIC_RELEASE);
+            if (ask - now <= MR_ASK_US - MR_READ_US) __atomic_store_n(&g_mr_press, 2, __ATOMIC_RELEASE);
         } else {
             cfg_apply_live(&g_menu_edit, "menu-apply");
             g_menu_edit.fps_lock = forcefg_player_lock();   // FORCEFG: the player's lock, never the forced 30

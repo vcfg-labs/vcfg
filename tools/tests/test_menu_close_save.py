@@ -435,7 +435,7 @@ def program(main: str, folder: str) -> str:
     cfg_t = cfg_t[:cfg_t.index("} fg_config_t;") + len("} fg_config_t;")]
     defs = [next(ln for ln in main.splitlines() if ln.startswith(p)) for p in (
         "static int g_reg_deferred = 0", "static int g_af_adapt_overridden = 0", "static uint32_t g_last_disk_hash = 0",
-        "#define MENU_SAVE_IDLE_US ", "#define MR_ASK_US ", "#define MR_SEEN_US ", "static volatile int g_mr_can, g_mr_press;", "static volatile uint64_t g_mr_until;")]
+        "#define MENU_SAVE_IDLE_US ", "#define MR_ASK_US ", "#define MR_READ_US ", "static volatile int g_mr_can, g_mr_press;", "static volatile uint64_t g_mr_until;")]
     head = SAVE[:SAVE.index("static void menu_defaults(void)")]
     for stub in ("static int hz_is_confirmed(uint32_t crc, int hz) { (void)crc; return hz <= 60; }\n",
                  "static void hz_flush_confirm_save_io(void) {}\n", "static uint64_t sceKernelGetProcessTime(void) { return 0; }\n"):

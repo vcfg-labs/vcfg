@@ -263,7 +263,7 @@ P = [   # main.c pad_menu_real, menu_save_io, cfg_apply_live
     ("no button takes it back", "        __atomic_store_n(&g_mr_until, 0, __ATOMIC_RELEASE);\n        if (asked", "        if (asked"),
     ("two buttons are an answer", "} else if (asked && !other) {", "} else if (asked) {"),
     ("a press on the way to another row", "    if (other) {\n        g_mr_press = 0;\n", "    if (other) {\n"),
-    ("a bounce is an answer", "if (ask - now <= MR_ASK_US - MR_SEEN_US) __atomic", "__atomic"),
+    ("a bounce is an answer", "if (ask - now <= MR_ASK_US - MR_READ_US) __atomic", "__atomic"),
     ("Left / Right give the size to the game", " slim.render_mode = g_cfg.render_mode; }", " }"),
 ]
 fail = False
