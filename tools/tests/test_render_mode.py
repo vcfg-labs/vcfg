@@ -26,6 +26,9 @@ J. Ultra Performance (960x540): a place that sizes the scan-out is never asked f
    can be shown; the row says what comes next; a death, no effect, a refusal at half cost half only and the larger sizes stay
    proven; Unreal's reader goes there at once; a 1080p scene with helper targets of 960x540 is no success; the modes 1..3 leave
    the same record as before.
+N. a PS4 Pro: a start with a mode chosen and no size noted changes nothing and notes scan-out and scene; the next one looks for that
+   pair, the scene's before the scan-out's; another scan-out than noted: no verdict, noted anew; a game of 1920x1080 as on the base
+   console; a death costs one start; on the base console the file is never read or written.
 M. the sizes as shares of the game's own full size: 1920x1080 gives the table the base console has, number for number; every other
    pair is 16:9 to the pixel, never above the share by more than half a step, and the row says the real pair.
 L. another engine: its render rate is found by the shape of the code around it, all of it; written while the game runs, never a size
@@ -219,6 +222,7 @@ static void start(int mode)                           /* plugin_load */
     g_rm_trying = g_ups_auto = 0; g_flips = g_vo_submit_flips = 0; g_tw = g_th = g_td = 0; g_main_w = g_main_h = g_main_draws = g_main_nsizes = g_main_scans = 0;
     g_writes = g_mprotect = g_modlists = 0; g_order[0] = 0;
     g_cfg.render_mode = mode;
+    { static const RmFull b = { 1920, 1080, 1920, 1080 }; rm_sizes(&b); g_rs_full[0][0] = 1920; g_rs_full[0][1] = 1080; g_rs_full[1][0] = g_rs_full[1][1] = 0; g_rm_sized = 0; }
     memset(&g_rr, 0, sizeof(g_rr)); g_rr_own = g_rr_put = 0; g_us_by = 0; g_us_game = 0; g_rm_stay = -1; memset((void *)g_us_own, 0, sizeof(g_us_own)); memset(&g_us, 0, sizeof(g_us)); 
     rm_last_start();
     rs_boot();
@@ -243,7 +247,7 @@ static void game(int r, int c, int h, int s) { right = r; crashes = c; hangs = h
 static void clean(void) { memset(g_fs, 0, sizeof(g_fs)); snprintf(g_app, sizeof(g_app), "01.00"); g_is_neo = 0; g_readonly = g_refuse = 0; }
 static RmRec now(void) { static RmRec r[RM_LINES]; memset(r, 0, sizeof(r)); int n = rm_read(fs_get(REC), g_title_id, r); CHECK(n >= 1, "no record: %s", fs_get(REC)); return r[0]; }
 static int row(int want) { int b; return rm_row(want, &b); }
-static int row_ok(int want, const char *why) { OptState s; memset(&s, 0, sizeof(s)); s.render_mode = want; s.rm = rm_row(want, &s.rm_boot); return !strcmp(opt_render(&s).why, why); }
+static int row_ok(int want, const char *why) { OptState s; memset(&s, 0, sizeof(s)); s.render_mode = want; s.rm = rm_row(want, &s.rm_boot); rm_words(s.rm_text, sizeof(s.rm_text), want, s.rm_boot); return !strcmp(opt_render(&s).why, why); }
 
 static void a_off(void)
 {
@@ -256,7 +260,7 @@ static void a_off(void)
     start(0); play(60);
     CHECK(!g_writes, "off, second start: %d writes", g_writes);
     clean(); g_is_neo = 1; start(3); play(60);
-    CHECK(!g_writes && !touched() && !g_modlists && row(3) == OPT_RM_HIDDEN && row(0) == OPT_RM_HIDDEN, "PS4 Pro");
+    CHECK(!g_writes && !touched() && !g_modlists && row(3) == OPT_RM_TRY && row(0) == OPT_RM_OPEN, "PS4 Pro: nothing before the size is known");
 }
 static void b_search(void)
 {
@@ -796,6 +800,64 @@ static void m_shares(void)
     }
     CHECK(!memcmp(g_rm_w + 1, (uint16_t[]){ 1600, 1440, 1280, 960 }, 8) && !memcmp(g_rm_h + 1, (uint16_t[]){ 900, 810, 720, 540 }, 8) && !memcmp(g_rm_pct, pct, 5), "1920x1080 worked out is the table");
 }
+#define SIZE LOG_DIR "/rmsize-TITLE00001.txt"
+static void pro_frames(int s, uint32_t so_w, uint32_t so_h, uint32_t w, uint32_t h)
+{
+    const int same = w == so_w && h == so_h;
+    for (int i = 0; i < s; i++) { g_ups.own_w = so_w; g_ups.own_h = so_h; g_tw = w; g_th = h; g_td = 900; g_tz = 700; g_scene_w = same ? 0 : so_w; g_scene_h = same ? 0 : so_h; g_sz = same ? 0 : 4; sec(30); }
+    g_tz = g_sz = 0;
+}
+static void put_pair(size_t at, uint32_t w, uint32_t h) { memcpy(g_clean + at, &w, 4); memcpy(g_clean + at + 4, &h, 4); }
+static void pro_clean(void) { clean(); g_is_neo = 1; }
+static void n_pro(void)
+{
+    static const char *trial = "testing, play on for about a minute";
+    static const struct { RmFull f; const char *file; int pairs; uint16_t s[5][2], so[5][2]; const char *on, *next; } c[] = {
+        { { 3840, 2160, 3840, 2160 }, "3840x2160 3840x2160 end\n", 0, { { 0 }, { 3200, 1800 }, { 2880, 1620 }, { 2560, 1440 }, { 1920, 1080 } }, { { 0 }, { 3200, 1800 }, { 2880, 1620 }, { 2560, 1440 }, { 1920, 1080 } }, "it works: 2560x1440 -> 4K", "restart for 2560x1440 -> 4K" },
+        { { 2560, 1440, 2560, 1440 }, "2560x1440 2560x1440 end\n", 0, { { 0 }, { 2144, 1206 }, { 1920, 1080 }, { 1696, 954 }, { 1280, 720 } }, { { 0 }, { 2144, 1206 }, { 1920, 1080 }, { 1696, 954 }, { 1280, 720 } }, "it works: 1696x954 -> 2560x1440", "restart for 1696x954 -> 2560x1440" },
+        { { 3840, 2160, 2560, 1440 }, "3840x2160 2560x1440 end\n", 1, { { 0 }, { 2144, 1206 }, { 1920, 1080 }, { 1696, 954 }, { 1280, 720 } }, { { 0 }, { 3840, 2160 }, { 3840, 2160 }, { 3840, 2160 }, { 3840, 2160 } }, "it works: 1696x954 -> 4K", "restart for 1696x954 -> 4K" },
+        { { 3840, 2160, 1920, 2160 }, "3840x2160 1920x2160 end\n", 1, { { 0 }, { 1600, 1800 }, { 1440, 1620 }, { 1280, 1440 }, { 960, 1080 } }, { { 0 }, { 3840, 2160 }, { 3840, 2160 }, { 3840, 2160 }, { 3840, 2160 } }, "it works: 1280x1440 -> 4K", "restart for 1280x1440 -> 4K" } };
+    for (uint32_t i = 0; i < sizeof(c) / sizeof(c[0]); i++) {
+        const RmFull *f = &c[i].f;
+        for (int m = 1; m <= 4; m++) {
+            pro_clean(); image(1, 0); put_pair(DATA + 0x40, f->w, f->h); if (c[i].pairs) put_pair(DATA + 0x60, f->so_w, f->so_h);
+            start(m); CHECK(!touched() && g_rm.k < 0 && !fs_find(REC) && row_ok(m, trial), "case %u, the first start changes nothing", i);
+            pro_frames(60, f->so_w, f->so_h, f->w, f->h);
+            CHECK(!strcmp(fs_get(SIZE), c[i].file) && !touched() && (m != 3 || row_ok(3, c[i].next)), "case %u: noted: %s", i, fs_get(SIZE));
+            start(m); CHECK(size_at(VAR, 0) == c[i].s[m][0] && size_at(VAR, 1) == c[i].s[m][1] && g_rm_trying && g_rm.mode == m && row_ok(m, trial), "case %u, mode %d: %ux%u", i, m, size_at(VAR, 0), size_at(VAR, 1));
+            CHECK(!changed(MEM) && !changed(MOVABS) && !changed(REGS) && !memcmp(g_img + DATA + 0x60, g_clean + DATA + 0x60, 8), "case %u: the base console's places and the scan-out's stay", i);
+            pro_frames(60, c[i].so[m][0], c[i].so[m][1], c[i].s[m][0], c[i].s[m][1]);
+            CHECK(!g_rm_trying && now().ok >> m & 1 && (m != 3 || row_ok(3, c[i].on)), "case %u, mode %d works: %s", i, m, fs_get(REC));
+            start(m); CHECK(!g_rm_trying && size_at(VAR, 0) == c[i].s[m][0], "proven"); start(0); CHECK(!touched() && row(0) == OPT_RM_OPEN, "off");
+        }
+    }
+    /* the scene's pair first, also where the scan-out's looks more like the right place */
+    pro_clean(); image(1, 0); put_pair(DATA + 0x40, 3840, 2160); put_pair(0x202, 2560, 1440); fs_put(SIZE, "3840x2160 2560x1440 end\n"); start(3); CHECK(size_at(MOVABS, 0) == 1696 && size_at(VAR, 0) == 3840, "the scene's pair first: %u %u", size_at(MOVABS, 0), size_at(VAR, 0));
+    /* the scene has no pair of its own: the scan-out's is changed, and the scene follows it */
+    pro_clean(); image(1, 0); put_pair(DATA + 0x40, 3840, 2160); fs_put(SIZE, "3840x2160 1920x2160 end\n"); start(3); CHECK(size_at(VAR, 0) == 2560 && size_at(VAR, 1) == 1440, "the scan-out's pair");
+    pro_frames(60, 2560, 1440, 1280, 1440); CHECK(now().ok >> 3 & 1, "checkerboard follows: %s", fs_get(REC));
+    /* no effect, and a death */
+    start(2); pro_frames(60, 3840, 2160, 1920, 2160); CHECK(g_rm.result == 0 && now().pick == -1, "no effect: %s", fs_get(REC));
+    pro_clean(); image(1, 0); put_pair(DATA + 0x40, 3840, 2160); fs_put(SIZE, "3840x2160 3840x2160 end\n"); start(3); fs_put(CRASH, "report"); start(3); CHECK(!touched() || g_rm.k != VAR, "a death: one start: %s", fs_get(REC));
+    /* the console puts out 1080p now */
+    pro_clean(); image(1, 0); put_pair(DATA + 0x60, 3840, 2160); fs_put(SIZE, "3840x2160 3840x2160 end\n"); start(3); CHECK(touched(), "4K is looked for");
+    pro_frames(10, 1920, 1080, 1920, 1080); CHECK(!fs_find(SIZE) && now().open == -1 && now().ntried == 0 && !g_rm_trying, "another scan-out: no verdict: %s", fs_get(REC));
+    start(3); CHECK(!touched(), "noted anew"); pro_frames(60, 1920, 1080, 1920, 1080); CHECK(!strcmp(fs_get(SIZE), "1920x1080 1920x1080 end\n"), "%s", fs_get(SIZE));
+    /* and then it is a game of the base console */
+    for (int m = 1; m <= 3; m++) { start(m); CHECK(g_rm.k == VAR && size_at(VAR, 0) == g_rm_w[m] && row_ok(m, trial), "1920x1080 on a Pro, mode %d", m); play(60); CHECK(now().ok >> m & 1, "works"); }
+    /* nothing to see: loading pictures, a menu; the largest scene of several */
+    pro_clean(); start(3); for (int i = 0; i < 30; i++) { g_ups.own_w = 3840; g_ups.own_h = 2160; g_tw = 3840; g_th = 2160; g_td = 40; g_scene_w = g_scene_h = 0; sec(30); } CHECK(!fs_find(SIZE) && row_ok(3, trial), "no scene yet");
+    for (int i = 0; i < 40; i++) pro_frames(1, 3840, 2160, i % 3 ? 2304 : 2816, i % 3 ? 1296 : 1584); CHECK(!strcmp(fs_get(SIZE), "3840x2160 2816x1584 end\n"), "%s", fs_get(SIZE));
+    /* a file that is not whole */
+    for (int k = 0; k < 5; k++) { static const char *torn[5] = { "", "3840x2160 3840x2160", "3840x2160 end\n", "99999x2160 3840x2160 end\n", "100x100 100x100 end\n" }; fs_put(SIZE, torn[k]); start(3); CHECK(!touched(), "k %d", k); }
+    /* the row off: nothing is looked at */
+    pro_clean(); start(0); pro_frames(60, 3840, 2160, 3840, 2160); CHECK(!g_writes && !g_modlists && !rm_looking(), "off on a Pro");
+    g_cfg.render_mode = 3; CHECK(row_ok(3, trial) && rm_looking(), "chosen in the running game"); pro_frames(60, 3840, 2160, 3840, 2160); CHECK(row_ok(3, "restart for 2560x1440 -> 4K") && fs_find(SIZE) && !rm_looking(), "one start is saved");
+    /* Unreal: the percentage counts from the scan-out */
+    reader_image(); g_is_neo = 1; fs_put(SIZE, "3840x2160 2560x1440 end\n"); start(2); CHECK(reads() == 50.0f, "75 percent of a scene that is at 67: %.1f", reads());
+    g_is_neo = 0;
+    clean(); image(1, 0); fs_put(SIZE, "3840x2160 3840x2160 end\n"); start(3); play(60); CHECK(size_at(VAR, 0) == 1280 && !strcmp(fs_get(SIZE), "3840x2160 3840x2160 end\n") && row_ok(3, "it works: the game draws 1280x720"), "the base console does not read it");
+}
 static void h_menu(void)
 {
     static const char *name[5] = { "Off", "Quality", "Balanced", "Performance", "Ultra Perf." };
@@ -821,7 +883,7 @@ static void h_menu(void)
 int main(int argc, char **argv)
 {
     g_talk = argc > 1; (void)argv;
-    a_off(); b_search(); c_proven(); d_closed(); e_record(); f_flags(); g_unreal(); g_reader(); i_scene(); j_half(); k_live(); l_rate(); m_shares(); h_menu();
+    a_off(); b_search(); c_proven(); d_closed(); e_record(); f_flags(); g_unreal(); g_reader(); i_scene(); j_half(); k_live(); l_rate(); m_shares(); n_pro(); h_menu();
     printf("%d failures\n", bad);
     return bad != 0;
 }
@@ -866,6 +928,8 @@ for name, a, b in (
     ("live_new", "g_rm.result = g_rm.last = -1; g_rm.same = g_rm.sure = 0;", ""),
     ("rate_back", "g_rm.k >= 0 && g_rm.result ? rr_share", "g_rm.k >= 0 ? rr_share"),
     ("share_near", "(2u * full_h * num[mode] + d - 1u) / (2u * d) * 18u", "full_h * num[mode] / den[mode]"),
+    ("pro_order", "if (c->full) return 6;", ""),
+    ("pro_most", "if (s_w * s_h > l->w * l->h)", "if (1)"),
     ("half_first", "(rm_is_reader(l) || (r->pick >= 0 && (r->ok & RM_ROOM)))", "1"),
     ("half_room", "g_ups.own_w == UPS_OUT_W || g_ups.half ? RM_ROOM : 0", "RM_ROOM"),
     ("half_helper", "good = rm_scene_half(w, h, z);", "(void)z;"),

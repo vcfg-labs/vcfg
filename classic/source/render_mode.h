@@ -238,7 +238,8 @@ static int rm_proven(const RmRec *r, int k, int mode) { return k >= 0 && k == r-
 // and the two immediates of a call's arguments (registers, close together); immediates stored into memory fill tables.
 static int rm_rank(const RsCand *c)
 {
-    if (c->h_val != 1080u) return 5;                                       // 1088: a film's height
+    if (c->full) return 6;                                                 // a Pro: the scan-out, when the scene has a size of its own
+    if (c->h_val != g_rs_full[c->full][1]) return 5;                       // 1088: a film's height
     if (c->kind == RS_DATA || c->kind == RS_QUAD) return c->prot & 2 ? 0 : 4;
     if (c->kind == RS_MOVABS) return 1;
     const uint8_t w = ((const uint8_t *)c->w)[-1], h = ((const uint8_t *)c->h)[-1];   // the byte in front of an immediate
@@ -264,6 +265,7 @@ static int rm_next(const RsList *l, const RmRec *r, int mode)
 // May this start ask for half the size? Unreal's reader at once: the scan-out stays. See the top.
 static int rm_half(const RsList *l, const RmRec *r)
 {
+    if (g_rm_full.so_w >= 2560u) return rm_next(l, r, RM_HALF) >= 0;   // a Pro: half of that is a size VideoOut takes
     return rm_next(l, r, RM_HALF) >= 0 && (rm_is_reader(l) || (r->pick >= 0 && (r->ok & RM_ROOM)));
 }
 static void rm_begin(RmRec *r, int k, int mode, long long crash)   // the mark, before anything is changed
@@ -289,7 +291,9 @@ static int rm_settle(RmRec *r, int crash, int *died)
 // so = the game's own scan-out; t = its main target in a frame of that many draws (0 = no scan of a frame yet)
 static int rm_effect(int mode, uint32_t so_w, uint32_t so_h, uint32_t t_w, uint32_t t_h, uint32_t draws)
 {
-    if (so_w - g_rm_w[mode] > 15u || so_h - g_rm_h[mode] > 15u) return 0;   // some games round the size up (810 -> 812 rows)
+    uint32_t w, h;
+    rm_share(mode, g_rm_full.so_w, g_rm_full.so_h, &w, &h);
+    if (so_w - w > 15u || so_h - h > 15u) return 0;   // some games round the size up (810 -> 812 rows)
     return draws < 128u || (t_w <= so_w + 16u && t_h <= so_h + 16u);
 }
 // The scan-out is 1920x1080 as ever: the scene alone may have shrunk. Only a frame of the scene can tell, -1 = none seen yet.
@@ -327,6 +331,44 @@ static int rm_over(const RsList *l, const RmRec *r)
 {
     for (int m = 1; m <= 3; m++) if (rm_next(l, r, m) >= 0) return OPT_RM_NOSIZE;
     return OPT_RM_NONE;
+}
+// A PS4 PRO. Its games put out 4K, 1800p, 1440p or 1080p, some by the console's video setting, and many draw a smaller or a half as
+// wide scene behind it. So a start with a mode chosen and nothing known changes nothing: it notes the scan-out and the scene
+// (LOG_DIR/rmsize-<TITLE>.txt), and the next start shares that. The scene is the target with the most depth tested draws, the largest
+// one of RM_LEARN frames, since some games make it smaller when they are late. How the cases are told apart:
+//   the scene as large as the scan-out                    one full size, as on the base console
+//   smaller, or larger, or half as wide (checkerboard)    the shares count from the scene; its pair is looked for first, then the scan-out's
+#define RM_LEARN 5u
+static int rm_size_read(const char *s, RmFull *f)   // "3840x2160 1920x2160 end"
+{
+    uint32_t v[4];
+    for (int i = 0; i < 4; i++) {
+        if (!(s = rs_num(s, &v[i])) || v[i] < 640u >> (i & 1) || v[i] > 4096u || (!(i & 1) && *s++ != 'x')) return 0;
+    }
+    if (strncmp(s, " end", 4)) return 0;
+    *f = (RmFull){ (uint16_t)v[0], (uint16_t)v[1], (uint16_t)v[2], (uint16_t)v[3] };
+    return 1;
+}
+typedef struct { uint32_t n, scan, so_w, so_h, w, h; } RmLearn;
+// One look a second: so = the registered scan-out, s = the scene of the last walked frame. 1 = *f is known.
+static int rm_learn(RmLearn *l, uint32_t so_w, uint32_t so_h, uint32_t s_w, uint32_t s_h, uint32_t zdraws, uint32_t scan, RmFull *f)
+{
+    if (!so_w || so_w != l->so_w || so_h != l->so_h) { memset(l, 0, sizeof(*l)); l->so_w = so_w; l->so_h = so_h; l->scan = scan; return 0; }
+    if (scan == l->scan || zdraws < RM_ZDRAWS || s_w < 640u || s_h < 360u) return 0;
+    l->scan = scan;
+    if (s_w * s_h > l->w * l->h) { l->w = s_w; l->h = s_h; }
+    if (++l->n < RM_LEARN) return 0;
+    const int same = l->w + 16u - so_w <= 32u && l->h + 16u - so_h <= 32u;   // the viewport of some games is a few lines off
+    *f = (RmFull){ (uint16_t)so_w, (uint16_t)so_h, (uint16_t)(same ? so_w : l->w), (uint16_t)(same ? so_h : l->h) };
+    return 1;
+}
+// Is this scan-out one the start can have: the game's own, or the one a changed place asks for?
+static int rm_so_fits(int mode, uint32_t so_w, uint32_t so_h)
+{
+    uint32_t w, h;
+    if (so_w == g_rm_full.so_w && so_h - g_rm_full.so_h < 16u) return 1;
+    rm_share(mode, g_rm_full.so_w, g_rm_full.so_h, &w, &h);
+    return so_w - w <= 15u && so_h - h <= 15u;
 }
 /* end rmode core */
 
@@ -389,6 +431,38 @@ static void rm_blame(void)
     if (n > 0) sceKernelWrite(fd, t, (size_t)n < sizeof(t) ? (size_t)n : sizeof(t) - 1u);
     sceKernelClose(fd);
 }
+static int g_rm_sized;   // a Pro: the size is known (rm_known), or was noted in this start
+static int rm_ready(void) { return g_is_neo <= 0 || g_rm_sized == 1; }
+static void rm_size_path(char *p, size_t cap) { snprintf(p, cap, LOG_DIR "/rmsize-%s.txt", g_title_id); }
+static int rm_known(void)   // rs_boot on a Pro: the size an earlier start has noted
+{
+    static char p[64], t[64];
+    RmFull f;
+    rm_size_path(p, sizeof(p));
+    if (!mem_read_text(p, t, sizeof(t)) || !rm_size_read(t, &f)) { STAGE("RENDER MODE: PS4 Pro, the game's size is not known yet: this start notes it"); return 0; }
+    rm_sizes(&f);
+    const int same = f.w == f.so_w && f.h == f.so_h;
+    g_rs_full[0][0] = f.w; g_rs_full[0][1] = f.h;
+    g_rs_full[1][0] = same ? 0 : f.so_w; g_rs_full[1][1] = same ? 0 : f.so_h;
+    g_rm_sized = 1;
+    STAGE("RENDER MODE: PS4 Pro, scan-out %ux%u, scene %ux%u", f.so_w, f.so_h, f.w, f.h);
+    return 1;
+}
+static void rm_size_note(void)   // io thread, once a second, a Pro start that knows no size and has a mode chosen
+{
+    static RmLearn l;
+    char p[64], t[48];
+    uint32_t w = 0, h = 0;
+    const uint32_t z = gv_scene_target(&w, &h);
+    RmFull f;
+    if (!rm_learn(&l, g_ups.own_w, g_ups.own_h, w, h, z, gv_target_scans(), &f)) return;
+    rm_size_path(p, sizeof(p));
+    const int n = snprintf(t, sizeof(t), "%ux%u %ux%u end\n", f.so_w, f.so_h, f.w, f.h), fd = sceKernelOpen(p, 0x601, 0666);
+    if (fd >= 0) { sceKernelWrite(fd, t, (size_t)n); sceKernelClose(fd); }
+    rm_sizes(&f);   // for the words of the row
+    g_rm_sized = 2;
+    lg("RENDER MODE: PS4 Pro, scan-out %ux%u, scene %ux%u: noted, the next start uses it\n", f.so_w, f.so_h, f.w, f.h);
+}
 static int g_rm_excused;   // uncap_auto.h, just before: the last start died of a change on trial there, so a proven size is not blamed
 // plugin_load, before the first self-healer reads its marks. No record: one refused open.
 static void rm_last_start(void)
@@ -444,8 +518,9 @@ static void rm_choose(uintptr_t base)
         return;
     }
     g_ups_auto = 1;
-    g_rs_cmd.mode = 3; g_rs_cmd.nset = 1; g_rs_cmd.set[0] = (uint16_t)k; g_rs_cmd.w = g_rm_w[m]; g_rs_cmd.h = g_rm_h[m];
-    STAGE("RENDER MODE: %ux%u with candidate %d of %u (%s)", g_rm_w[m], g_rm_h[m], k, g_rs.n, proven ? "proven" : "on trial");
+    g_rs_cmd.mode = 3; g_rs_cmd.nset = 1; g_rs_cmd.set[0] = (uint16_t)k;
+    rm_share(m, g_rs_full[g_rs.c[k].full][0], g_rs_full[g_rs.c[k].full][1], &g_rs_cmd.w, &g_rs_cmd.h);
+    STAGE("RENDER MODE: %ux%u with candidate %d of %u (%s)", g_rs_cmd.w, g_rs_cmd.h, k, g_rs.n, proven ? "proven" : "on trial");
 }
 static int rm_reader_list(void)   // the readers as a list of one candidate, 0 = none
 {
@@ -508,7 +583,18 @@ static void rm_not_written(void)
 static void rm_io(void)
 {
     RmRec *r = g_rm.r;
+    if (g_is_neo > 0) gv_half_wide = 1;
+    if (g_is_neo > 0 && !g_rm_sized && g_cfg.render_mode > 0 && !g_rs_file) rm_size_note();
     if (g_rm.k < 0) return;
+    if (g_is_neo > 0 && g_rm.result < 0 && g_ups.own_w && !rm_so_fits(g_rm.mode, g_ups.own_w, g_ups.own_h)) {   // another video setting: the note is old
+        char p[64];
+        rm_size_path(p, sizeof(p));
+        sceKernelUnlink(p);
+        lg("RENDER MODE: PS4 Pro, the game puts out %ux%u now, not %ux%u: the next start notes it anew\n", g_ups.own_w, g_ups.own_h, g_rm_full.so_w, g_rm_full.so_h);
+        if (r->open >= 0) { r->open = -1; r->again = 0; rm_save(); }
+        g_rm.k = -1; g_rm.st = 0; g_rm.want = 0; g_rm_trying = 0;
+        return;
+    }
     uint32_t flips = g_flips + g_vo_submit_flips;
     if (flips < INJECT_AFTER_FLIPS) return;
     if (r->open >= 0 && g_rm.result < 0) {
@@ -521,7 +607,7 @@ static void rm_io(void)
     // the main target of a loading picture or a menu may come first: the verdict can change until a proven one saw the scene's
     if (flips >= RM_FLIPS && g_ups.own_w && !(rm_proven(r, g_rm.k, g_rm.mode) && (r->ok & 1))) {
         uint32_t w = 0, h = 0, draws = gv_main_target(&w, &h), scans = gv_target_scans();
-        const int has = gv_has_target(g_rm_w[g_rm.mode], g_rm_h[g_rm.mode]), alone = g_ups.own_w == 1920u && g_ups.own_h - 1080u < 16u;
+        const int has = gv_has_target(g_rm_w[g_rm.mode], g_rm_h[g_rm.mode]), alone = g_ups.own_w == g_rm_full.so_w && g_ups.own_h - g_rm_full.so_h < 16u;
         int good = rm_is_reader(&g_rs) ? draws < 128u || has
                  : alone ? rm_scene(g_rm.mode, w, h, draws, has) : rm_effect(g_rm.mode, g_ups.own_w, g_ups.own_h, w, h, draws);
         if (g_rm.mode == RM_HALF && alone) { const uint32_t z = gv_scene_target(&w, &h); good = rm_scene_half(w, h, z); }
@@ -610,7 +696,7 @@ static int rm_live(void)
     static int last = -1;
     const int m = g_cfg.render_mode, was = last;
     last = m;
-    if (g_rs_file || g_is_neo > 0) return 0;
+    if (g_rs_file || !rm_ready()) return 0;
     if (!g_rs_ue_done && m > 0) {   // off at the start: nothing was searched
         static OrbisKernelModuleInfo mi;
         g_rs_ue_done = 1;
@@ -631,7 +717,7 @@ static int rm_live(void)
     if (m != was) g_rm_stay = -1;   // the row may be on its way to another mode
     else if (rm_can(m) && !rm_change(m)) g_rm_stay = m;
     if (g_us_by == 1 && g_rm.k < 0 && g_us_game) us_two(g_us.room, g_us_game[0], g_us_game[1], g_us_prot);   // off: what the game's settings say
-    if (g_us_by == 3) rr_hold(g_rm.k >= 0 && g_rm.result ? rr_share(g_rm_pct[g_rm.mode]) : 1.0f);   // no effect: its own value again
+    if (g_us_by == 3) rr_hold(g_rm.k >= 0 && g_rm.result ? rr_share(g_rm.mode) : 1.0f);   // no effect: its own value again
     return 1;
 }
 // io thread: a start on trial has frames walked for it (gvlook.h), one every RM_LOOK_US, until the scene has decided. The search
@@ -639,6 +725,7 @@ static int rm_live(void)
 // frame generation. "Works" ends it; after "no effect" it goes on, ten times as seldom: that may have been a busy menu.
 static uint32_t rm_looking(void)
 {
+    if (g_is_neo > 0 && !g_rm_sized && g_cfg.render_mode > 0 && !g_rs_file) return g_flips + g_vo_submit_flips < RM_FLIPS ? 0 : RM_LOOK_US;
     if (g_rm.k < 0 || g_flips + g_vo_submit_flips < RM_FLIPS || (rm_proven(g_rm.r, g_rm.k, g_rm.mode) && (g_rm.r->ok & 1))) return 0;
     return g_rm.sure ? 10u * RM_LOOK_US : RM_LOOK_US;
 }
@@ -653,8 +740,8 @@ static void rm_words(char *out, size_t cap, int want, int boot)
 static int rm_row(int want, int *boot)
 {
     *boot = want || g_rm.k >= 0 ? g_rm.want : 0;   // off, and nothing was changed: no new start needed
-    if (g_is_neo > 0) return OPT_RM_HIDDEN;   // the upscaler is for the base console
     if (g_rs_file) return OPT_RM_FILE;
+    if (g_is_neo > 0 && !g_rm_sized && want) { *boot = want; return OPT_RM_TRY; }   // the size is being noted
     if (rm_can(want)) return OPT_RM_SOON;
     if (g_rs_ue.n && !g_rs_ue_read) return g_rs_ue_val ? OPT_RM_LIVE : OPT_RM_WAIT;
     if (g_rm.st == OPT_RM_ON && g_rm.want != g_rm.mode)

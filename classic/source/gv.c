@@ -2737,12 +2737,14 @@ static uint32_t g_main_w, g_main_h, g_main_draws;   // io thread only
 static uint32_t g_main_sizes[16], g_main_nsizes;    // width << 16 | height of every target of that shape in the same frame
 static uint32_t g_main_scans;                       // frames that had one
 static uint32_t g_main_zw, g_main_zh, g_main_zdraws;   // of those targets the one with the most depth tested draws
+int gv_half_wide;                                       // a PS4 Pro (render_mode.h): a target half as wide counts too, checkerboard
 static void main_target_note(const pm4_frame_t *f)
 {
     uint32_t most = 0, n = 0, mostz = 0;
     for (uint32_t i = 0; i < f->nrt; i++) {
         const pm4_rt_t *r = &f->rt[i];
-        if ((r->flags & PM4RT_TSONLY) || !r->draws || r->w * 9u < r->h * 15u || r->w * 9u > r->h * 17u) continue;
+        const uint32_t w = gv_half_wide && r->w < r->h ? 2u * r->w : r->w;
+        if ((r->flags & PM4RT_TSONLY) || !r->draws || w * 9u < r->h * 15u || w * 9u > r->h * 17u) continue;
         const uint32_t size = r->w << 16 | r->h;
         uint32_t j = 0;
         while (j < n && g_main_sizes[j] != size) j++;

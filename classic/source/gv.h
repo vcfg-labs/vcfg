@@ -192,6 +192,7 @@ int gv_has_target(uint32_t w, uint32_t h);
 // The target of that frame with the most depth tested draws, and how many: the 3D scene. Helper targets of half the size (ambient light, bloom,
 // smoke) are in most frames of a full size scene
 uint32_t gv_scene_target(uint32_t *w, uint32_t *h);
+extern int gv_half_wide;
 // How many frames have been scanned that had a main target: a second look at the same scan is no second scan
 uint32_t gv_target_scans(void);
 // gvlook.h: such a frame on request, also when the search for vectors has stopped. Every submit; every flip; the io thread (every: microseconds

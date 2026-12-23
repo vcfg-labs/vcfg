@@ -26,9 +26,13 @@ typedef struct {
     uint8_t kind, seg;
     uint8_t prot;       // the rights of its segment. Not writable (code, constants, relocated data): a write opens the page
     uint16_t h_val;     // 1080 or 1088 (the height rounded up to whole tiles)
+    uint8_t full;       // which size of g_rs_full it holds
 } RsCand;
 typedef struct { RsCand c[RS_MAX]; uint32_t n, dropped; } RsList;
 
+// The full size looked for. A PS4 Pro: the game's scene, and its scan-out when that is another size (rm_known in render_mode.h).
+static uint16_t g_rs_full[2][2] = { { 1920, 1080 }, { 0, 0 } };
+static int g_rs_cur;   // the one of this pass
 static const char *rs_kind_name(int k)
 {
     static const char *n[7] = { "?", "data", "movabs", "imm", "quad", "reader", "rate" };
@@ -78,12 +82,12 @@ static int rs_mov_imm(const uint8_t *p, const uint8_t *lo)
     }
     return 0;
 }
-static int rs_is_h(uint32_t v) { return v == 1080u || v == 1088u; }
+static int rs_is_h(uint32_t v) { const uint32_t h = g_rs_full[g_rs_cur][1]; return v == h || v == ((h + 15u) & ~15u); }
 static void rs_add(RsList *l, const uint8_t *w, const uint8_t *h, int kind, int seg, uint32_t hv)
 {
     if (l->n >= RS_MAX) { l->dropped++; return; }
     RsCand *c = &l->c[l->n++];
-    c->w = (uintptr_t)w; c->h = (uintptr_t)h; c->kind = (uint8_t)kind; c->seg = (uint8_t)seg; c->h_val = (uint16_t)hv;
+    c->w = (uintptr_t)w; c->h = (uintptr_t)h; c->kind = (uint8_t)kind; c->seg = (uint8_t)seg; c->h_val = (uint16_t)hv; c->full = (uint8_t)g_rs_cur;
 }
 // Two widths near one height ("width, height, pitch" of a call): the nearer one is the pair, the first one of equals.
 static void rs_add_imm(RsList *l, const uint8_t *w, const uint8_t *h, int seg, uint32_t hv)
@@ -141,17 +145,18 @@ static const uint8_t *rs_step(const uint8_t *a, const uint8_t *end, uint32_t b0,
 static void rs_scan(RsList *l, const uint8_t *a, size_t n, const uint8_t *lo, const uint8_t *hi, int text, int seg)
 {
     const uint8_t *end = a + n, *fast = hi - lo > 32 ? hi - 32 : lo;
+    const uint32_t full = g_rs_full[g_rs_cur][0];
     if (end > hi - 4) end = hi - 4;
     if (fast > end) fast = end;
     while (a < fast) {
         uint32_t m = 0;
-        a = rs_step(a, fast, 0x80u, 0x07u, &m);
+        a = rs_step(a, fast, full & 255u, full >> 8, &m);
         if (!m) break;
         for (int k = 0; k < 16; k++)
-            if ((m >> k & 1u) && a + k < end && rs_u32(a + k) == 1920u) rs_look(l, a + k, lo, hi, text, seg);
+            if ((m >> k & 1u) && a + k < end && rs_u32(a + k) == full) rs_look(l, a + k, lo, hi, text, seg);
         a += 16;
     }
-    for (; a < end; a++) if (rs_u32(a) == 1920u) rs_look(l, a, lo, hi, text, seg);   // the last bytes one by one
+    for (; a < end; a++) if (rs_u32(a) == full) rs_look(l, a, lo, hi, text, seg);   // the last bytes one by one
 }
 // One segment of the game's image. A writable one ends in .bss: reading an untouched page there would take memory for
 // it, so the scan stops after 1 MB of zeros.
@@ -207,7 +212,7 @@ static int rs_untag(uint32_t w, uint32_t h)
 }
 static int rs_still(const RsCand *c)   // the original bytes are still there
 {
-    return rs_u32((const uint8_t *)c->w) == 1920u && rs_u32((const uint8_t *)c->h) == c->h_val;
+    return rs_u32((const uint8_t *)c->w) == g_rs_full[c->full][0] && rs_u32((const uint8_t *)c->h) == c->h_val;
 }
 static int rs_write(const RsCand *c, uint32_t w, uint32_t h)
 {
@@ -377,6 +382,8 @@ static int rm_reader(const OrbisKernelModuleInfo *mi);
 static void rm_not_written(void);
 static void rm_io(void);
 static int rm_live(void);
+static int rm_ready(void);
+static int rm_known(void);
 static int rm_rate(const OrbisKernelModuleInfo *mi);
 static void rs_log(const char *fmt, ...) __attribute__((format(printf, 1, 2)));
 static void rs_log(const char *fmt, ...)
@@ -442,7 +449,7 @@ static void rs_io_tick(uint64_t now)
     next = now + 1000000ull;
     rm_io();
     if (rm_live() || g_rs_ue_read) return;
-    if (g_rs_file ? g_rs_cmd.mode != 4 : g_rs_cmd.mode != 0 || g_is_neo > 0) return;   // no Unreal 4 start
+    if (g_rs_file ? g_rs_cmd.mode != 4 : g_rs_cmd.mode != 0 || !rm_ready()) return;   // no Unreal 4 start
     RsCmd c;
     uint32_t pct = g_rs_file ? (rs_flag(&c) && c.mode == 4 ? c.pct : 0u) : g_rm_pct[g_cfg.render_mode];
     if (!g_rs_ue_done && pct) {   // switched on in the running game
@@ -467,7 +474,7 @@ static void rs_boot(void)
     static char t[96];
     static OrbisKernelModuleInfo mi;
     g_rs_file = rs_flag(&g_rs_cmd);
-    if (!g_rs_file && (g_cfg.render_mode <= 0 || g_is_neo > 0)) return;
+    if (!g_rs_file && (g_cfg.render_mode <= 0 || (g_is_neo > 0 && !rm_known()))) return;
     if (g_rs_file && !g_rs_cmd.mode) { STAGE("RSCALE: " LOG_DIR "/render_scale not understood, nothing done"); return; }
     if (!rs_image(&mi)) { STAGE("RSCALE: no eboot.bin among the modules, nothing done"); return; }
     if (!g_rs_file) g_rs_cmd.mode = 1;   // the menu's mode: look first, rm_choose decides
@@ -495,8 +502,11 @@ static void rs_boot(void)
         int prot = mi.segmentInfo[s].prot;
         uint32_t was = g_rs.n;
         uint64_t t1 = sceKernelGetProcessTime();
+        for (g_rs_cur = 0; g_rs_cur < 2 && g_rs_full[g_rs_cur][0]; g_rs_cur++) {
         size_t can = rs_readable((uintptr_t)lo, len, vcfg_va_readable);
         if (can > 64u) done = rs_segment(&g_rs, lo, can, prot, (int)s);
+        }
+        g_rs_cur = 0;
         rs_log("segment %u +0x%llx size 0x%llx prot %d scanned 0x%llx in %u us, %u candidates\n", s,
                (unsigned long long)((uintptr_t)lo - base), (unsigned long long)len, prot, (unsigned long long)done,
                (unsigned)(sceKernelGetProcessTime() - t1), g_rs.n - was);
@@ -511,7 +521,7 @@ static void rs_boot(void)
             if (g_rs_cmd.set[j] == k) { w = g_rs_cmd.w; h = g_rs_cmd.h; }
         // the address as patch files write it: image base 0x400000
         rs_log("%3u %-6s seg %u w 0x%08llx h %+d %ux%u", k, rs_kind_name(c->kind), c->seg,
-               (unsigned long long)(c->w - base + 0x400000u), (int)((intptr_t)c->h - (intptr_t)c->w), 1920u, c->h_val);
+               (unsigned long long)(c->w - base + 0x400000u), (int)((intptr_t)c->h - (intptr_t)c->w), g_rs_full[c->full][0], c->h_val);
         const uint8_t *p = (const uint8_t *)c->w - 12;
         if ((uintptr_t)p >= base) rs_log(" | %02x%02x%02x%02x %02x%02x%02x%02x %02x%02x%02x%02x", p[0], p[1], p[2], p[3], p[4], p[5], p[6], p[7], p[8], p[9], p[10], p[11]);
         if (w) {

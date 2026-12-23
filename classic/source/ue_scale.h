@@ -261,7 +261,7 @@ static volatile float *rr_value(const RrRate *r, int (*readable)(uintptr_t va, s
     volatile float *v = (volatile float *)(o + r->field);
     return *v >= 0.25f && *v <= 2.0f && *v >= r->lo && *v <= r->hi ? v : 0;
 }
-static float rr_share(uint32_t pct) { return pct == 67u ? 0.6667f : pct == 83u ? 0.8334f : (float)pct / 100.0f; }   // a hair above: this engine rounds down
+static float rr_share(int mode) { return mode == 1 ? 0.8334f : mode == 2 ? 0.75f : mode == 3 ? 0.6667f : mode == 4 ? 0.5f : 1.0f; }   // of the game's own rate; a hair above: this engine rounds down
 /* end ue scale core */
 
 static const uint8_t *g_us_base;
