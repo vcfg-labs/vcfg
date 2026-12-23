@@ -143,7 +143,7 @@ int main(int argc, char **argv)
     if (mode == 1) {   /* B */
         UpsCfg c = ups_parse(NULL); ck(!c.on, "no file = off"); c = ups_parse("0\n"); ck(!c.on, "\"0\" = off");
         c = ups_parse(""); ck(c.on && c.c100 == 80, "an empty file = on with the default"); c = ups_parse(" 50\n"); ck(c.on && c.c100 == 50, "\"50\"");
-        c = ups_parse("80 3 1 1"); ck(c.on && c.c100 == 80 && !c.old, "the text of earlier builds"); c = ups_parse("65 old\n"); ck(c.on && c.c100 == 65 && c.old, "\"65 old\""); c = ups_parse("old"); ck(c.on && c.c100 == 80 && c.old, "\"old\" alone"); c = ups_parse("9999999999"); ck(c.on && c.c100 == 80, "an unusable number = the default");
+        c = ups_parse("80 3 1 1"); ck(c.on && c.c100 == 80 && !ups_old("80 3 1 1") && !ups_old("") && !ups_old(NULL), "the text of earlier builds"); c = ups_parse("65 old\n"); ck(c.on && c.c100 == 65 && ups_old("65 old\n"), "\"65 old\""); c = ups_parse("old"); ck(c.on && c.c100 == 80 && ups_old("old"), "\"old\" alone"); c = ups_parse("9999999999"); ck(c.on && c.c100 == 80, "an unusable number = the default");
         ck(ups_size_ok(1280, 720, 1280) && ups_size_ok(1600, 900, 1664) && !ups_size_ok(1920, 1080, 1920) && !ups_size_ok(1920, 800, 1920) && !ups_size_ok(320, 180, 320), "sizes");
         int e = 0;
         for (uint32_t t = 16; t <= 128; t += 8) { mkgame(20, t); if (ups_tail_dw(game, 20 + t) != t) e++; } mkgame(40, 0); if (ups_tail_dw(game, 40)) e++;
@@ -205,6 +205,7 @@ int main(int argc, char **argv)
             if (t[0] != (uint32_t)((uintptr_t)gad[idx] >> 8) || (t[2] & 0x3FFF) != 1279 || t[8] != (uint32_t)((uintptr_t)ad[idx] >> 8) || (t[10] & 0x3FFF) != 1919) e++; }
         ck(!e && f_reg == 0 && f_alloc == 1, "front: 300 flips: game's buffer i -> our buffer i, wait for index i, the game's tail last, no registration of our own");
         UpsList L; uint32_t n = 2; ck(!ups_front_take(&L, 8, &n, D, S, C, CS, 0) && !ups_front_take(&L, 7, &n, D, S, C, CS, 2) && n == 2, "front: another handle or index: untouched");
+        io(1, "50 old"); ck(g_ups.c100 == 50 && g_ups.old && !ups_own(), "front: \"old\" in play"); g_ups_auto = 1; io(0, "old"); ck(g_ups.c100 == 80 && !g_ups.old && ups_own(), "front: without the file never old"); g_ups_auto = 0;
         io(1, "50"); ck(g_ups.c100 == 50, "front: live sharpness");
         { uint32_t s0 = g_ups.seq, sl; finish(); sl = (s0 + 1) % UPS_SLOTS; uint8_t *sb = g_ups.ctl + UPS_SLOTS_OFF + sl * UPS_SLOT_BYTES; f_done = (volatile uint64_t *)(void *)(sb + 0x98); uint64_t t0 = f_now;
           int r1 = ups_front_vout(7, 1); const uint32_t *t = (const uint32_t *)sb; int lone = f_alone == 1 && g_ups.seq == s0 + 1 && f_now - t0 == 100 && t[0] == (uint32_t)((uintptr_t)gad[1] >> 8) && t[8] == (uint32_t)((uintptr_t)ad[1] >> 8);

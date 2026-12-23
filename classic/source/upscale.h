@@ -56,14 +56,13 @@ _Static_assert(UPS_HEAD_DW + 128u <= UPS_DCB_DW, "our pass + the longest flip ta
 
 static uint32_t ups_buf_bytes(void) { return g_is_neo > 0 ? UPS_BUF_NEO : UPS_BUF_BYTES; }
 
-typedef struct { int on; uint32_t c100; int old; } UpsCfg;
+typedef struct { int on; uint32_t c100; } UpsCfg;
 
 // The flag's text; NULL or an unusable text = off / the defaults. "0" alone is off, as with the other flags.
 static UpsCfg ups_parse(const char *s)
 {
-    UpsCfg c = { 0, 80u, 0 };
+    UpsCfg c = { 0, 80u };
     if (!s) return c;
-    for (const char *o = s; *o; o++) if (o[0] == 'o' && o[1] == 'l' && o[2] == 'd') c.old = 1;
     uint32_t v = 0, seen = 0;
     while (*s == ' ' || *s == '\t' || *s == '\r' || *s == '\n') s++;
     while (*s >= '0' && *s <= '9') { if (v < 100000u) v = v * 10u + (uint32_t)(*s - '0'); s++; seen = 1; }
@@ -76,6 +75,12 @@ static UpsCfg ups_parse(const char *s)
 static int ups_size_ok(uint32_t w, uint32_t h, uint32_t pitch)
 {
     return w >= 640u && h >= 360u && w < UPS_OUT_W && h < UPS_OUT_H && pitch >= w && pitch <= 4096u;
+}
+// The word "old" anywhere in the flag's text.
+static int ups_old(const char *s)
+{
+    for (; s && *s; s++) if (s[0] == 'o' && s[1] == 'l' && s[2] == 'd') return 1;
+    return 0;
 }
 // A game may round the rows it is given (810 -> 812). VideoOut takes 16:9 only, and the rows below may be empty: up to 15 of
 // them are left out, on the screen and in our pass alike, so that real and generated frames show the same rectangle.
@@ -467,7 +472,8 @@ static void ups_front_register(int32_t handle, int32_t start, void *const **addr
     if ((a->format >> 24) != 0x80u && a->format != 0x88000000u) return;
     if (g_ups.state == 0) {
         char t[48];
-        UpsCfg c = ups_parse(ups_flag(t, sizeof(t)));
+        const char *s = ups_flag(t, sizeof(t));
+        UpsCfg c = ups_parse(s);
         if (!c.on) return;
         (void)tile_idx_now();                      // learns the console kind on first use
         size_t need = (size_t)num * ups_buf_bytes(), av = dm_avail(0x200000u);
@@ -488,7 +494,7 @@ static void ups_front_register(int32_t handle, int32_t start, void *const **addr
             return;
         }
         g_ups.half = !g_ups.shared || av >= (size_t)num * UPS_SMALL_BYTES + UPS_KEEP_SMALL;
-        g_ups.mem = (uint8_t *)m; g_ups.phys = phys; g_ups.ctl = ctl; g_ups.fmax = (uint32_t)num; g_ups.c100 = c.c100; g_ups.old = c.old;
+        g_ups.mem = (uint8_t *)m; g_ups.phys = phys; g_ups.ctl = ctl; g_ups.fmax = (uint32_t)num; g_ups.c100 = c.c100; g_ups.old = ups_old(s);
         __atomic_store_n(&g_ups.state, 1, __ATOMIC_RELEASE);
     }
     if ((uint32_t)num > g_ups.fmax) return;
@@ -512,7 +518,7 @@ static void ups_front_register(int32_t handle, int32_t start, void *const **addr
 static void ups_io(uint64_t now)
 {
     static uint64_t next;
-    static UpsCfg last = { -1, 0, 0 };
+    static UpsCfg last = { -1, 0 };
     if (__atomic_load_n(&g_ups.line_ready, __ATOMIC_ACQUIRE)) {
         lg("UPSCALE front: GPU %.3f ms avg %.3f max per pass (%u passes, %ux%u -> 1080p, c %u/100%s) | upscaled %u, without a flip tail %u, flips without our pass %u | our picture in %s\n",
            (double)g_ups.line_avg, (double)g_ups.line_max, g_ups.line_n, g_ups.fgame.width, g_ups.fgame.height,
@@ -522,10 +528,12 @@ static void ups_io(uint64_t now)
     if (now < next) return;
     next = now + 2000000ull;
     char t[48];
-    UpsCfg c = ups_parse(ups_flag(t, sizeof(t)));
-    if (c.on == last.on && c.c100 == last.c100 && c.old == last.old) return;
-    if (c.on || last.on > 0) lg("UPSCALE: flag %s: c %u/100%s\n", c.on ? "on" : "off", c.c100, c.old ? ", old" : "");
+    const char *s = ups_flag(t, sizeof(t));
+    UpsCfg c = ups_parse(s);
+    int old = c.on && ups_old(s);
+    if (c.on == last.on && c.c100 == last.c100 && old == g_ups.old) return;
+    if (c.on || last.on > 0) lg("UPSCALE: flag %s: c %u/100%s\n", c.on ? "on" : "off", c.c100, old ? ", old" : "");
     last = c;
-    g_ups.c100 = c.c100; g_ups.old = c.old;
+    g_ups.c100 = c.c100; g_ups.old = old;
 }
 #endif
