@@ -69,6 +69,9 @@ static void *alloc_flex_gpu(size_t n, size_t a) { void *m = calloc(1, n + a); re
 static uint64_t sceKernelGetProcessTime(void) { return f_now; }
 static const char *f_uns; static uint32_t f_scene;   /* UNSCALE: the text of its flag, NULL = no file; the scene the scan sees */
 static uint32_t gv_scene_wh(void) { return f_scene; }
+static void *f_own[4]; static uint32_t f_nown; static int f_own_read;   /* the game's buffers the scanner watches; it saw a title read an older picture */
+static void gv_set_own(void *const *b, uint32_t n) { f_nown = n; for (uint32_t i = 0; i < n && i < 4; i++) f_own[i] = b[i]; }
+static int gv_own_read(void) { return f_own_read; }
 static int sceKernelOpen(const char *p, int f, int m) { if (strstr(p, "/unscale")) return f_uns ? 6 : -1; return f_file ? 5 : -1; }
 static long sceKernelRead(int fd, void *b, size_t n) { if (fd == 6) { memcpy(b, f_uns, strlen(f_uns)); return (long)strlen(f_uns); } size_t l = strlen(f_text); memcpy(b, f_text, l); return (long)l; }
 static void sceKernelClose(int fd) { }
@@ -145,7 +148,7 @@ int main(int argc, char **argv)
     if (mode == 1) {   /* B */
         UpsCfg c = ups_parse(NULL); ck(!c.on, "no file = off"); c = ups_parse("0\n"); ck(!c.on, "\"0\" = off");
         c = ups_parse(""); ck(c.on && c.c100 == 80, "an empty file = on with the default"); c = ups_parse(" 50\n"); ck(c.on && c.c100 == 50, "\"50\"");
-        c = ups_parse("80 3 1 1"); ck(c.on && c.c100 == 80 && !ups_old("80 3 1 1") && !ups_old("") && !ups_old(NULL), "the text of earlier builds"); c = ups_parse("65 old\n"); ck(c.on && c.c100 == 65 && ups_old("65 old\n"), "\"65 old\""); c = ups_parse("old"); ck(c.on && c.c100 == 80 && ups_old("old"), "\"old\" alone"); c = ups_parse("9999999999"); ck(c.on && c.c100 == 80, "an unusable number = the default");
+        c = ups_parse("80 3 1 1"); ck(c.on && c.c100 == 80 && !ups_word("80 3 1 1", "old") && !ups_word("", "old") && !ups_word(NULL, "old"), "the text of earlier builds"); c = ups_parse("65 old\n"); ck(c.on && c.c100 == 65 && ups_word("65 old\n", "old"), "\"65 old\""); c = ups_parse("old"); ck(c.on && c.c100 == 80 && ups_word("old", "old"), "\"old\" alone"); c = ups_parse("9999999999"); ck(c.on && c.c100 == 80, "an unusable number = the default");
         ck(ups_size_ok(1280, 720, 1280) && ups_size_ok(1600, 900, 1664) && !ups_size_ok(1920, 1080, 1920) && !ups_size_ok(1920, 800, 1920) && !ups_size_ok(320, 180, 320), "sizes");
         int e = 0;
         for (uint32_t t = 16; t <= 128; t += 8) { mkgame(20, t); if (ups_tail_dw(game, 20 + t) != t) e++; } mkgame(40, 0); if (ups_tail_dw(game, 40)) e++;
@@ -339,6 +342,29 @@ int main(int argc, char **argv)
         ck(REGU(low), "the game goes to 1280x720: its own buffers, this memory is not for that");
         f_uns = "1"; ck(!REGU(full) && f_alloc == 1 && g_ups.fn == 2, "back at 1080p: the same memory");
         return bad; }
+    if (mode == 9) {   /* K: "pre", the game's picture sharpened before the display controller takes it */
+        static uint8_t gb[2][64], pool[64]; void *const gad[2] = { gb[0], gb[1] }; void *const *ad; const VoAttr *at; UpsList L; uint32_t n;
+        VoAttr p720 = SZ(1280, 720, 1280), q900 = SZ(1600, 900, 1664);
+#define RUNS(g_) ({ const uint32_t *q_ = L.d[2]; uint32_t m_ = L.s[2] / 4 - 64, i_ = 0, k_ = 0, ud_ = 0; for (; i_ < m_; i_ += ((q_[i_] >> 16) & 0x3FFF) + 2) { uint32_t op_ = (q_[i_] >> 8) & 0xFF; \
+            if (op_ == 0x76 && q_[i_ + 1] == 0x240) ud_ = q_[i_ + 2] - (uint32_t)(uintptr_t)TAB(0); if (op_ == 0x15 && k_ < 4) { g_[k_][0] = ud_; g_[k_][1] = q_[i_ + 1]; g_[k_][2] = q_[i_ + 2]; k_++; } } i_ == m_ && m_ <= UPS_HEAD_DW ? k_ : 99u; })
+#define ONE(g_) (RUNS(g_) == 1 && g_[0][0] == 0 && CUT(0) == -0.01f)
+        uint32_t g[4][3]; f_uns = NULL; g_is_neo = 0; f_rule = none; f_own_read = 0;
+        START(p720, 1); ck(g_ups.shared && f_nown == 2 && f_own[0] == gad[0] && f_own[1] == gad[1], "shared: the scanner is told the game's own buffers");
+        f_rule = NULL; vo_register_raw(7, 0, ad, 2, at); g_ups_pool_va = (uintptr_t)pool; g_canvas_mode = 1; g_cv_np = NP_ALL;
+        ck(TAKEU(1) == 1 && ONE(g), "without the word: one pass, as the display controller");
+        io(1, "80 pre"); ck(TAKEU(1) == 1 && g_ups.pooled && RUNS(g) == 3, "\"80 pre\", our picture in the netpool: three passes");
+        ck(g[0][0] == UPS_SLOT_T2 && g[0][1] == 160 && g[0][2] == 90 && TAB(UPS_SLOT_T2)[28] == 3 && SEES(TAB(UPS_SLOT_T2), gad[1], 1280, 720, 1280, pool, 1280, 720, 1280), "  the game's picture, sharpened, into the memory of ours");
+        ck(g[1][0] == UPS_SLOT_T3 && g[1][1] == 160 && g[1][2] == 90 && TAB(UPS_SLOT_T3)[28] == 4 && SEES(TAB(UPS_SLOT_T3), pool, 1280, 720, 1280, gad[1], 1280, 720, 1280), "  back into the game's buffer as it is");
+        ck(g[2][0] == 0 && g[2][1] == 240 && g[2][2] == 135 && CUT(0) == -0.01f && !TAB(0)[28] && SEES(TAB(0), gad[1], 1280, 720, 1280, pool, 1920, 1080, 1920), "  ours from there, as the display controller");
+        finish(); uint32_t s0 = g_ups.seq; ups_late(0); ck(g_ups.seq == s0 + 1 && !TAB(UPS_SLOT_T2)[28] | (TAB(UPS_SLOT_T2)[0] != (uint32_t)((uintptr_t)gad[0] >> 8)) && f_alone_n / 4 < 120, "a pass behind the flip leaves the buffer on the screen alone");
+        f_own_read = 1; io(1, "80 pre"); ck(TAKEU(0) == 1 && ONE(g), "the title reads its last picture again: not sharpened"); f_own_read = 0;
+        io(1, "79 pre"); ck(TAKEU(0) == 1 && RUNS(g) == 1 && CUT(0) == 0.f, "another sharpness: the old filter alone");
+        io(1, "80 old pre"); ck(TAKEU(0) == 1 && RUNS(g) == 1 && CUT(0) == 0.f, "with \"old\": the old filter alone");
+        io(1, "80 pre"); g_canvas_mode = 0; ck(TAKEU(0) == 1 && !g_ups.pooled && ONE(g), "our picture in FlexibleMemory: not sharpened"); g_canvas_mode = 1;
+        ck(TAKEU(0) == 1 && RUNS(g) == 3, "back in the netpool: sharpened again"); io(1, "80"); ck(TAKEU(0) == 1 && ONE(g), "in play: the word taken away");
+        START(q900, 1); io(1, "80 pre"); vo_register_raw(7, 0, ad, 2, at); g_ups_pool_va = (uintptr_t)pool; ck(TAKEU(0) == 1 && g_ups.pooled && ONE(g), "a game of 1600x900: not sharpened, the weights are for 1280x720");
+        f_nown = 0; START(p720, 0); io(1, "80 pre"); ck(!g_ups.shared && !f_nown && TAKEU(0) == 1 && RUNS(g) == 1 && K20(0) == 1, "buffers of our own on the screen: the word changes nothing");
+        return bad; }
     if (mode == 7) {   /* I: the probe */
         static uint8_t gb[3][64]; void *const gad[3] = { gb[0], gb[1], gb[2] }; VoAttr full1080 = { 0x80000000u, 0, 0, 1920, 1080, 1920, 0, 0, 0 }, small720 = { 0x80000000u, 0, 0, 1280, 720, 1280, 0, 0, 0 };
         static VopSize l[VOP_MAX]; int nl = vop_list(l), dup = 0, has = 0; static const uint16_t must[8][2] = { { 1344, 756 }, { 1408, 792 }, { 1440, 810 }, { 1472, 828 }, { 1536, 864 }, { 1600, 900 }, { 1664, 936 }, { 1792, 1008 } };
@@ -423,7 +449,7 @@ def main():
     if r.returncode:
         sys.exit("compile failed\n" + r.stderr[-4000:])
     fails = 0
-    for mode in "01245678":
+    for mode in "012456789":
         r = subprocess.run([str(LLVM / "lli.exe"), "--dlopen=msvcrt.dll", str(OUT / "t.bc"), mode], capture_output=True, text=True)
         print(r.stdout, end="")
         if r.returncode:

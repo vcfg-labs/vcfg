@@ -28,13 +28,18 @@
 ; fades, at 5 the pixel stays as the game made it (HUD, a menu, a scene at full size). A change under 1 level is dropped, one of 3
 ; levels is whole: rounding noise. 1 load + 8 gather4. One pixel in 256 is counted at 0xE0.
 ; Fifth path (0x70 is 4): the frame as it is.
+;
+; Sixth path (0x70 is 3): the frame at its own size, sharper, for the display controller to enlarge (SHARED). 13 texels: the
+; centre, 4 beside it, 4 diagonal, 4 at distance two; the weights fitted through the controller's filter for a softness of .38
+; (DEV_UPS.md, A2). Green, red and blue follow it. Not further than a quarter of the range of the centre and the 4 beside it.
+; 1 load + 4 gather4.
 ; table:
 ;   +0x00 T#in (the frame to enlarge)      +0x20 T#out (the frame to show)
 ;   +0x40 f32x4 { 1 / out_w, 1 / out_h, in_w, in_h }
 ;   +0x50 f32x4 { 1 / in_w, 1 / in_h, c, cut }   cut: 0 = the first path; else added to 16 x the phase before it is cut off:
 ;                                                -0.01 where the step in / out is not exact in binary, +0.01 where it is
 ;   +0x60 S# bilinear, clamp to edge, normalised coordinates
-;   +0x70 u32 0 = the first path, 1 the third, 2 the fourth, 4 the fifth
+;   +0x70 u32 0 = the first path, 1 the third, 2 the fourth, 4 the fifth, 3 the sixth
 ;   +0xA0 f32x16 third path: its numbers c, h, o1, o2 as { e0, e1, d0, d1 }, with t = f - 1/2:
 ;                the function at f and 1 - f = (e0 + e1 t^2) +- t (d0 + d1 t^2)
 ;   +0xA0 f32x6 fourth path: with p = x - m, the weights of m-+2 = (e0 + e1 p^2) +- p d, then the same of m-+1
@@ -230,7 +235,11 @@ own2:
 
 own3:
   %is5 = icmp eq i32 %third, 4
-  br i1 %is5, label %copy, label %keys
+  br i1 %is5, label %copy, label %own4
+
+own4:
+  %is6 = icmp eq i32 %third, 3
+  br i1 %is6, label %pre, label %keys
 
 copy:
   %k.rgb = call <4 x float> @llvm.amdgcn.image.load.2d.v4f32.i32(i32 15, i32 %x, i32 %y, <8 x i32> %ti, i32 0, i32 0)
@@ -709,10 +718,87 @@ count2:
 undone:
   br label %write
 
+pre:
+  %s.t1 = fadd float %xf, -1.0
+  %s.t2 = fmul float %s.t1, %riw
+  %s.t3 = fadd float %xf, 0.0
+  %s.t4 = fmul float %s.t3, %riw
+  %s.t5 = fadd float %xf, 1.0
+  %s.t6 = fmul float %s.t5, %riw
+  %s.t7 = fadd float %xf, 2.0
+  %s.t8 = fmul float %s.t7, %riw
+  %s.t9 = fadd float %yf, -1.0
+  %s.t10 = fmul float %s.t9, %rih
+  %s.t11 = fadd float %yf, 0.0
+  %s.t12 = fmul float %s.t11, %rih
+  %s.t13 = fadd float %yf, 1.0
+  %s.t14 = fmul float %s.t13, %rih
+  %s.t15 = fadd float %yf, 2.0
+  %s.t16 = fmul float %s.t15, %rih
+  ; four quads turned round the centre, each read at the common corner of its texels
+  %s.a = call <4 x float> @llvm.amdgcn.image.gather4.lz.2d.v4f32.f32(i32 2, float %s.t6, float %s.t10, <8 x i32> %ti, <4 x i32> %sm, i1 false, i32 0, i32 0)
+  %s.a0 = extractelement <4 x float> %s.a, i32 0
+  %s.a1 = extractelement <4 x float> %s.a, i32 1
+  %s.a2 = extractelement <4 x float> %s.a, i32 2
+  %s.a3 = extractelement <4 x float> %s.a, i32 3
+  %s.b = call <4 x float> @llvm.amdgcn.image.gather4.lz.2d.v4f32.f32(i32 2, float %s.t8, float %s.t14, <8 x i32> %ti, <4 x i32> %sm, i1 false, i32 0, i32 0)
+  %s.b0 = extractelement <4 x float> %s.b, i32 0
+  %s.b1 = extractelement <4 x float> %s.b, i32 1
+  %s.b2 = extractelement <4 x float> %s.b, i32 2
+  %s.b3 = extractelement <4 x float> %s.b, i32 3
+  %s.c = call <4 x float> @llvm.amdgcn.image.gather4.lz.2d.v4f32.f32(i32 2, float %s.t4, float %s.t16, <8 x i32> %ti, <4 x i32> %sm, i1 false, i32 0, i32 0)
+  %s.c0 = extractelement <4 x float> %s.c, i32 0
+  %s.c1 = extractelement <4 x float> %s.c, i32 1
+  %s.c2 = extractelement <4 x float> %s.c, i32 2
+  %s.c3 = extractelement <4 x float> %s.c, i32 3
+  %s.d = call <4 x float> @llvm.amdgcn.image.gather4.lz.2d.v4f32.f32(i32 2, float %s.t2, float %s.t12, <8 x i32> %ti, <4 x i32> %sm, i1 false, i32 0, i32 0)
+  %s.d0 = extractelement <4 x float> %s.d, i32 0
+  %s.d1 = extractelement <4 x float> %s.d, i32 1
+  %s.d2 = extractelement <4 x float> %s.d, i32 2
+  %s.d3 = extractelement <4 x float> %s.d, i32 3
+  %s.rgb = call <4 x float> @llvm.amdgcn.image.load.2d.v4f32.i32(i32 15, i32 %x, i32 %y, <8 x i32> %ti, i32 0, i32 0)
+  %s.ir = extractelement <4 x float> %s.rgb, i32 0
+  %s.ig = extractelement <4 x float> %s.rgb, i32 1
+  %s.ib = extractelement <4 x float> %s.rgb, i32 2
+  %s.t17 = fmul float %s.ig, 0x3FF4240B80000000
+  %s.t18 = fadd float %s.a0, %s.b3
+  %s.t19 = fadd float %s.c2, %s.d1
+  %s.t20 = fadd float %s.t18, %s.t19
+  %s.t21 = fmul float %s.t20, 0xBFB3A92A40000000
+  %s.t22 = fadd float %s.t21, %s.t17
+  %s.t23 = fadd float %s.a1, %s.b0
+  %s.t24 = fadd float %s.c3, %s.d2
+  %s.t25 = fadd float %s.t23, %s.t24
+  %s.t26 = fmul float %s.t25, 0xBF75B573E0000000
+  %s.t27 = fadd float %s.t26, %s.t22
+  %s.t28 = fadd float %s.a3, %s.b2
+  %s.t29 = fadd float %s.c1, %s.d0
+  %s.t30 = fadd float %s.t28, %s.t29
+  %s.t31 = fmul float %s.t30, 0x3F91D14E40000000
+  %s.t32 = fadd float %s.t31, %s.t27
+  %s.t33 = call float @llvm.minnum.f32(float %s.a0, float %s.b3)
+  %s.t34 = call float @llvm.minnum.f32(float %s.c2, float %s.d1)
+  %s.t35 = call float @llvm.minnum.f32(float %s.t33, float %s.t34)
+  %s.t36 = call float @llvm.minnum.f32(float %s.ig, float %s.t35)
+  %s.t37 = call float @llvm.maxnum.f32(float %s.a0, float %s.b3)
+  %s.t38 = call float @llvm.maxnum.f32(float %s.c2, float %s.d1)
+  %s.t39 = call float @llvm.maxnum.f32(float %s.t37, float %s.t38)
+  %s.t40 = call float @llvm.maxnum.f32(float %s.ig, float %s.t39)
+  %s.t41 = fsub float %s.t40, %s.t36
+  %s.t42 = fmul float %s.t41, 0.25
+  %s.t43 = fsub float %s.t36, %s.t42
+  %s.t44 = call float @llvm.maxnum.f32(float %s.t32, float %s.t43)
+  %s.t45 = fadd float %s.t40, %s.t42
+  %s.t46 = call float @llvm.minnum.f32(float %s.t44, float %s.t45)
+  %s.t47 = fsub float %s.t46, %s.ig
+  %s.or = fadd float %s.ir, %s.t47
+  %s.ob = fadd float %s.ib, %s.t47
+  br label %write
+
 write:
-  %r = phi float [ %or0, %keys ], [ %c.r0, %controller ], [ %p.r, %plus ], [ %q.r, %undone ], [ %k.r, %copy ]
-  %gg = phi float [ %g2, %keys ], [ %c.g0, %controller ], [ %p.t95, %plus ], [ %q.g, %undone ], [ %k.g, %copy ]
-  %bl = phi float [ %ob0, %keys ], [ %c.b0, %controller ], [ %p.b, %plus ], [ %q.b, %undone ], [ %k.b, %copy ]
+  %r = phi float [ %or0, %keys ], [ %c.r0, %controller ], [ %p.r, %plus ], [ %q.r, %undone ], [ %k.r, %copy ], [ %s.or, %pre ]
+  %gg = phi float [ %g2, %keys ], [ %c.g0, %controller ], [ %p.t95, %plus ], [ %q.g, %undone ], [ %k.g, %copy ], [ %s.t46, %pre ]
+  %bl = phi float [ %ob0, %keys ], [ %c.b0, %controller ], [ %p.b, %plus ], [ %q.b, %undone ], [ %k.b, %copy ], [ %s.ob, %pre ]
   %or = call float @sat(float %r)
   %og = call float @sat(float %gg)
   %ob = call float @sat(float %bl)

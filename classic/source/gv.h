@@ -193,6 +193,10 @@ int gv_has_target(uint32_t w, uint32_t h);
 // The target of that frame with the most depth tested draws, and how many: the 3D scene. Helper targets of half the size (ambient light, bloom,
 // smoke) are in most frames of a full size scene
 uint32_t gv_scene_target(uint32_t *w, uint32_t *h);
+// The game's own scan-out buffers while VideoOut or the canvas works on ours (up to 4), and whether a scanned frame has read an older
+// picture out of one of them. Set from the RegisterBuffers hook
+void gv_set_own(void *const *bufs, uint32_t n);
+int gv_own_read(void);
 uint32_t gv_scene_wh(void);      // width << 16 | height of a scene the game enlarges to its scan-out itself, 0 = there is none (any thread)
 #define GV_HAS_SCENE_CHANGED 1
 void gv_scene_changed(void);   // the running game was told another render size: targets of the old one are not used any more (any thread)
