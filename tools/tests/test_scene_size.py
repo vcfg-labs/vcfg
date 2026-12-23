@@ -458,6 +458,31 @@ static void part5(void)
     feed("h-same-1920x1080"); idle(); idle();
     ASSERT(g_scene.kind == SCENE_FULL && !GC.size && !GC.held && V.addr == 0x0b08000000ull);
     ASSERT(has(GMAIN, "mv 0b08000000 ") && has(GMAIN, "z 08a2710000 ") && !has(GMAIN, "last "));
+    // a pinned title: the record of the smaller scene is seeded at once too, the one of the pin stays as the standard gate reads it
+    memset(g_keep_p, 0, sizeof(g_keep_p));
+    start(PIN);
+    feed("h-same-1920x1080"); goods();
+    restart(PIN);
+    feed("h-scaled-1280x720"); goods();
+    restart(PIN);
+    idle();
+    ASSERT(g_scene.kind == SCENE_NONE && V.seeded && V.wide && V.addr == 0x08bdc30000ull && NEAR(V.dec.ax, 1.5f));
+    feed("h-scaled-1280x720"); idle();
+    ASSERT(V.ok && V.addr == 0x08bdc30000ull && Z.w == 1280u);
+    restart(PIN);
+    idle(); feed("h-same-1920x1080"); idle();
+    ASSERT(g_scene.kind == SCENE_FULL && V.seeded && !V.wide && V.addr == 0x08c2610000ull && Z.w == 1920u);
+    // its first session was at the smaller scene: the pin's target, found by the wide gate that is open then, is stored so
+    // that the standard gate of the next session can seed it
+    memset(g_keep_p, 0, sizeof(g_keep_p));
+    start(PIN);
+    feed("h-scaled-1280x720"); goods();
+    restart(PIN);
+    idle(); feed("h-same-1920x1080"); idle(); feed("h-same-1920x1080"); goods();
+    ASSERT(V.ok && V.wide && !V.seeded && V.addr == 0x08c2610000ull && GC.size == 1u && GC.vconf && has(GMAIN, "last 1\n"));
+    restart(PIN);
+    idle();
+    ASSERT(!g_gvwide_fg && V.seeded && !V.wide && V.addr == 0x08c2610000ull && GC.size == 1u);
     // a title that always draws at 1600x900: one file, the first one, seeded at once; an older file without the line too
     memset(g_keep_p, 0, sizeof(g_keep_p));
     start("CUSA00001\n");
