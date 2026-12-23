@@ -12,7 +12,10 @@
 // answers that as well, but only while it scans: not without frame generation or game vectors, not once it is locked. So six
 // frames of the scene are looked at here in any case, 3, 6, 12, 24, 48 and 96 seconds apart: what the passes over the whole screen
 // and the compute shaders bind (own[], pm4scan.c on_draw). A buffer of the game's that is bound and is not the one this frame is
-// shown in holds an older picture. (The one it is shown in is what a compute shader writes, or a pass reads back.)
+// shown in holds an older picture. (The one it is shown in is what a compute shader writes, or a pass reads back.) But the game may
+// write its next frame into the same lists and tables before its next flip: then the other buffer is that frame's own. So nothing
+// counts when another buffer is drawn into as well, when the shown one is missing, or, in a game that draws into none, when only compute
+// shaders bind the other one; and it takes two such frames one after the other.
 #pragma once
 #define GV_LOOK_N  1024u          // lists of a frame; the rest is left out
 #define GV_LOOK_US 12000u         // the walk stops there (io thread). Half a frame says nothing about the scene: the next look gets twice the time
@@ -24,7 +27,7 @@ static struct {
     const uint32_t *volatile p[GV_LOOK_N];
     uint32_t bytes[GV_LOOK_N];
     volatile uint32_t busy;      // threads that are writing their lists down
-    uint32_t lost, cut;
+    uint32_t lost, cut, hits;     // hits: frames in a row that read an older picture
     mcache_t mc, fresh;           // what the kernel said about an address: for one walk, for one question
     pm4_frame_t f;
 } g_look;
@@ -98,11 +101,13 @@ void gv_look_io(uint64_t now, uint32_t every)
     if (__atomic_load_n(&g_look.st, __ATOMIC_ACQUIRE) == LOOK_DONE) {
         const pm4_frame_t *f = &g_look.f;
         const uint32_t age = __atomic_load_n(&g_look.age, __ATOMIC_ACQUIRE);   // over 0: the end of the walk may have read the next frame but one
-        if (f->nown) {   // half a frame can say yes, not no. Every look counts, a scene as three, so there is an end in a slow game and in a menu, too
-            const int read = !age && g_look.shown < f->nown && (f->own_seen & ~(1u << g_look.shown)) != 0u;
-            const uint32_t left = g_own_looks, cost = f->draws >= 64u ? 3u : 1u;
-            if (read) __atomic_store_n(&g_own_read, 1u, __ATOMIC_RELEASE);
-            __atomic_store_n(&g_own_looks, left > cost ? left - cost : 0u, __ATOMIC_RELEASE);
+        if (f->nown) {   // every look counts, a whole one of the scene as three, a menu or one that came too late as one: there is always an end
+            const uint32_t me = g_look.shown < f->nown ? 1u << g_look.shown : 0u, left = g_own_looks, cost = age || f->draws < 64u ? 1u : 3u;
+            const int read = !age && !(f->own_drawn & ~me) && ((f->own_drawn | f->own_cs) & me) && ((f->own_drawn ? f->own_seen : f->own_read) & ~me);
+            if (left == GV_OWN_LOOKS) g_look.hits = 0u;   // a new set of buffers
+            if (!age) g_look.hits = read ? g_look.hits + 1u : 0u;
+            if (g_look.hits >= 2u) __atomic_store_n(&g_own_read, 1u, __ATOMIC_RELEASE);
+            __atomic_store_n(&g_own_looks, left > cost ? left - cost : read, __ATOMIC_RELEASE);   // the last one saw something: one more
             lg("LOOK own: the game's last picture is %s (%u draws, %u dispatches, %u tables, walk %u us%s%s)\n", read ? "read again" : "not read", f->draws, f->dispatches,
                f->tables_read, f->us, f->abort ? ", cut short" : "", age ? ", too late" : "");
         }
