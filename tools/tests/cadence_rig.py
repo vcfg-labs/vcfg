@@ -288,6 +288,8 @@ static volatile uint32_t cv_gov_more;        /* multiplier Auto to the governor 
 static uint32_t cv_gov_tier, cv_gov_meas_backoff = 1u; static int cv_need_cold;   /* backoff: no cheaper tier to try; "lite" below has one */
 static double lite;                          /* > 0: LITE costs this part of the canvas, and a small governor takes it when it is asked to */
 static int cv_gov_c236_route(void) { return 0; }
+static int net;                              /* 1: the net makes the pairs on tier FULL (the game's vectors), Auto asks for no cheaper tier */
+static int cv_gov_net_lost(void) { return net; }
 static void cv_gov_reset(void) { cv_gov_tier = 0u; }
 static volatile uint32_t cv_plan_multi;
 static int no_vec;                           /* 1: a title without game vectors */
@@ -611,7 +613,7 @@ int main(int argc, char **argv)
     int limit_from = (int)A("limit_from", 0);   /* the game's limiter begins at this frame */
     early = (int)A("early", 0);
     cv_gov_tier = (uint32_t)A("tier", 0);
-    lite = A("lite", 0);
+    lite = A("lite", 0); net = (int)A("net", 0);
     if ((int)A("native60", 0)) { g_detected_60fps = 1; g_hfr_60_regime = hz >= 100; }   /* the frame-120 auto-detect */
     hz_sync_flip_rate_hw();
     static double cpu_us[1 << 16], gpu_us[1 << 16];
