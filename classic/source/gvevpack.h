@@ -160,7 +160,9 @@ static void evp_snapshot(const char *tag, uint64_t now)
     }
     if (g_gvc_cam[0]) { snprintf(t, sizeof(t), "SNAP cam cache: %s", g_gvc_cam); g_evo->text(t); }
     char p[96];
-    snprintf(p, sizeof(p), GV_DIR "/gvcache-%s.txt", g_title); evp_file_lines("gvcache", p);
+    if (GC.path[0]) snprintf(p, sizeof(p), "%s", GC.path);   // the file of this scene size
+    else snprintf(p, sizeof(p), GV_DIR "/gvcache-%s.txt", g_title);
+    evp_file_lines("gvcache", p);
     static const char *memo[] = { "classic-%s.auto", "scanout-%s.early", "netpool-%s.nopool", "late60-%s.strike" };
     char ml[200]; size_t mo = 0; ml[0] = 0;
     for (size_t i = 0; i < sizeof(memo) / sizeof(memo[0]); i++) {
