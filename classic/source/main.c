@@ -9594,6 +9594,7 @@ static void *io_thread(void *arg)
         // C236T2: the canvas pool came back after a hibernation: the 2.36 tier's work again (the netpool block, or
         // FlexibleMemory), here and not on the submit path
         if (g_canvas_mode) cv_gov_pin_io();   // test switch /data/bb_probe/govpin (the governor held on tier 0)
+        cv_gov_lock_fps = g_cfg.fps_lock > 30 && g_cfg.fps_lock < 60 ? (uint32_t)g_cfg.fps_lock : 0u;   // GOVGOAL: the rate the pairs are paced to
         pacefix_io();                         // test switch /data/bb_probe/pacefix (post-submit vblank pacing)
         slotplan_io();                        // switch /data/bb_probe/slotplan (the slot planner, multiplier Auto)
         ups_io(sceKernelGetProcessTime());    // switch /data/bb_probe/upscale (upscale.h)
