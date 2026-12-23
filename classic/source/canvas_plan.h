@@ -54,7 +54,7 @@ static const uint8_t cv_mv_order[] = { 0, 1, 2, 3, 4, 84, 89, 90, 91, 92, 93, 10
 #define CV_PC_WB 3264u
 #define CV_PC_WB_BYTES 8448u
 #define CV_PC_WB_VQ_OFFSET 4827648u
-#define CV_PC_WB_PCL_OFFSET 352768u
+#define CV_PC_WB_PCL_OFFSET 350464u
 #define CV_PC_VPREV_OFFSET 9316352u
 #define CV_PC_CELLSTAT_OFFSET 3113472u
 #define CV_PC_NBR_OFFSET 5187072u
@@ -315,70 +315,70 @@ static const struct { const char *name; const uint32_t *code; uint32_t bytes, r1
     { "lk_mix", cv_lk_mix, 1024u, 0x002c0205u, 0x00000184u, 2025u, 1u, 147456u },
     { "depth_near", cv_depth_near, 768u, 0x002c0102u, 0x00000184u, 2025u, 1u, 148480u },
     { "depth_mbs", cv_depth_mbs, 16128u, 0x002c020du, 0x00148184u, 30u, 17u, 149248u },
-    { "zero_q", cv_zero_q, 3584u, 0x002c01cau, 0x00060184u, 60u, 34u, 165376u },
-    { "screen_gather", cv_screen_gather, 3072u, 0x002c0249u, 0x00000184u, 32400u, 1u, 168960u },
-    { "retain_b", cv_retain_b, 256u, 0x002c0081u, 0x00000184u, 32400u, 1u, 172032u },
-    { "gmv_clear", cv_gmv_clear, 256u, 0x002c0080u, 0x00000184u, 2025u, 1u, 172288u },
-    { "gmv_splat", cv_gmv_splat, 1024u, 0x002c0102u, 0x00000184u, 2025u, 1u, 172544u },
-    { "gmv_resolve", cv_gmv_resolve, 5120u, 0x002c0209u, 0x00000184u, 2025u, 1u, 173568u },
-    { "gmv_post", cv_gmv_post, 256u, 0x002c0080u, 0x00000184u, 2025u, 1u, 178688u },
-    { "gmv_gather", cv_gmv_gather, 6912u, 0x002c030fu, 0x00000184u, 32400u, 1u, 178944u },
-    { "pc_cell", cv_pc_cell, 2048u, 0x002c0105u, 0x00010184u, 8100u, 1u, 185856u },
-    { "pc_splat", cv_pc_splat, 768u, 0x002c00c1u, 0x00000184u, 2025u, 1u, 187904u },
-    { "pc_resolve", cv_pc_resolve, 2560u, 0x002c0104u, 0x00000184u, 2025u, 1u, 188672u },
-    { "pc_nbr", cv_pc_nbr, 2816u, 0x002c0085u, 0x00000184u, 2025u, 1u, 191232u },
-    { "pc_feat", cv_pc_feat, 11008u, 0x002c02cfu, 0x00038184u, 8100u, 1u, 194048u },
-    { "pc_l1", cv_pc_l1, 2048u, 0x002c0186u, 0x00000184u, 2025u, 1u, 205056u },
-    { "pc_pool", cv_pc_pool, 1024u, 0x002c0084u, 0x00000184u, 507u, 1u, 207104u },
-    { "pc_d1", cv_pc_d1, 2304u, 0x002c0187u, 0x00000184u, 507u, 1u, 208128u },
-    { "pc_d2", cv_pc_d2, 3072u, 0x002c01c9u, 0x00000184u, 507u, 1u, 210432u },
-    { "pc_d3", cv_pc_d3, 4352u, 0x002c01c8u, 0x00000184u, 507u, 1u, 213504u },
-    { "pc_l5a", cv_pc_l5a, 1536u, 0x002c0087u, 0x00000184u, 2025u, 1u, 217856u },
-    { "pc_l5", cv_pc_l5, 3072u, 0x002c0186u, 0x00000184u, 2025u, 1u, 219392u },
-    { "pc_out", cv_pc_out, 5632u, 0x002c024eu, 0x00000184u, 32400u, 1u, 222464u },
-    { "pc_vcopy", cv_pc_vcopy, 768u, 0x002c0101u, 0x00000184u, 2025u, 1u, 228096u },
-    { "c2_tp_cost", cv_c2_tp_cost, 768u, 0x002c0143u, 0x00000184u, 2025u, 1u, 228864u },
-    { "c2_tp_pick", cv_c2_tp_pick, 2048u, 0x002c0104u, 0x00030184u, 60u, 34u, 229632u },
-    { "c2_anchor", cv_c2_anchor, 2560u, 0x002c00c7u, 0x00000184u, 2025u, 1u, 231680u },
-    { "c2_splat", cv_c2_splat, 1024u, 0x002c0141u, 0x00000184u, 2025u, 1u, 234240u },
-    { "c2_resolve", cv_c2_resolve, 1792u, 0x002c0103u, 0x00000184u, 2025u, 1u, 235264u },
-    { "c2_feat", cv_c2_feat, 10496u, 0x002c01ceu, 0x00028184u, 8100u, 1u, 237056u },
-    { "c2_vb", cv_c2_vb, 1536u, 0x002c00c4u, 0x00000184u, 2025u, 1u, 247552u },
-    { "c2_cf", cv_c2_cf, 512u, 0x002c0081u, 0x00000184u, 2025u, 1u, 249088u },
-    { "c2_out", cv_c2_out, 7680u, 0x002c02cfu, 0x00000184u, 32400u, 1u, 249600u },
-    { "tr_pyr_feat", cv_tr_pyr_feat, 1024u, 0x002c0145u, 0x00000184u, 674u, 1u, 257280u },
-    { "tr_seed30", cv_tr_seed30, 1280u, 0x002c0106u, 0x00000184u, 8u, 1u, 258304u },
-    { "tr_seed60", cv_tr_seed60, 512u, 0x002c00c1u, 0x00000184u, 32u, 1u, 259584u },
-    { "tr_lk_pyr", cv_tr_lk_pyr, 2048u, 0x002c0146u, 0x00038184u, 30u, 17u, 260096u },
-    { "tr_copy_pyr", cv_tr_copy_pyr, 256u, 0x002c0080u, 0x00000184u, 1013u, 1u, 262144u },
-    { "tr_box_pyr", cv_tr_box_pyr, 1280u, 0x002c0103u, 0x00000184u, 507u, 1u, 262400u },
-    { "tr_up_pyr", cv_tr_up_pyr, 1024u, 0x002c00c3u, 0x00000184u, 507u, 1u, 263680u },
-    { "tr_adv_lvl", cv_tr_adv_lvl, 256u, 0x002c0080u, 0x00000184u, 1u, 1u, 264704u },
-    { "tr_up240_q", cv_tr_up240_q, 1280u, 0x002c0084u, 0x00000184u, 2025u, 1u, 264960u },
-    { "tr_lite_base", cv_tr_lite_base, 768u, 0x002c0104u, 0x00000184u, 2025u, 1u, 266240u },
-    { "tr_pair_cost", cv_tr_pair_cost, 768u, 0x002c0103u, 0x00000184u, 2025u, 1u, 267008u },
-    { "tr_mix_mask", cv_tr_mix_mask, 2560u, 0x002c0249u, 0x00000184u, 2025u, 1u, 267776u },
-    { "tr_gather_fast", cv_tr_gather_fast, 2048u, 0x002c0186u, 0x00000184u, 32400u, 1u, 270336u },
-    { "flow_t", cv_flow_t, 2048u, 0x002c0205u, 0x00000186u, 2025u, 1u, 272384u },
-    { "gather_t", cv_gather_t, 5120u, 0x002c028bu, 0x00000186u, 32400u, 1u, 274432u },
-    { "flow_t_clear", cv_flow_t_clear, 256u, 0x002c0041u, 0x00000184u, 507u, 1u, 279552u },
+    { "zero_q", cv_zero_q, 3840u, 0x002c01cau, 0x00060184u, 60u, 34u, 165376u },
+    { "screen_gather", cv_screen_gather, 3072u, 0x002c0249u, 0x00000184u, 32400u, 1u, 169216u },
+    { "retain_b", cv_retain_b, 256u, 0x002c0081u, 0x00000184u, 32400u, 1u, 172288u },
+    { "gmv_clear", cv_gmv_clear, 256u, 0x002c0080u, 0x00000184u, 2025u, 1u, 172544u },
+    { "gmv_splat", cv_gmv_splat, 1024u, 0x002c0102u, 0x00000184u, 2025u, 1u, 172800u },
+    { "gmv_resolve", cv_gmv_resolve, 5120u, 0x002c0209u, 0x00000184u, 2025u, 1u, 173824u },
+    { "gmv_post", cv_gmv_post, 256u, 0x002c0080u, 0x00000184u, 2025u, 1u, 178944u },
+    { "gmv_gather", cv_gmv_gather, 7168u, 0x002c030fu, 0x00000184u, 32400u, 1u, 179200u },
+    { "pc_cell", cv_pc_cell, 2048u, 0x002c0105u, 0x00010184u, 8100u, 1u, 186368u },
+    { "pc_splat", cv_pc_splat, 768u, 0x002c00c1u, 0x00000184u, 2025u, 1u, 188416u },
+    { "pc_resolve", cv_pc_resolve, 2560u, 0x002c0104u, 0x00000184u, 2025u, 1u, 189184u },
+    { "pc_nbr", cv_pc_nbr, 2816u, 0x002c0085u, 0x00000184u, 2025u, 1u, 191744u },
+    { "pc_feat", cv_pc_feat, 11008u, 0x002c02cfu, 0x00038184u, 8100u, 1u, 194560u },
+    { "pc_l1", cv_pc_l1, 2048u, 0x002c0186u, 0x00000184u, 2025u, 1u, 205568u },
+    { "pc_pool", cv_pc_pool, 1024u, 0x002c0084u, 0x00000184u, 507u, 1u, 207616u },
+    { "pc_d1", cv_pc_d1, 2304u, 0x002c0187u, 0x00000184u, 507u, 1u, 208640u },
+    { "pc_d2", cv_pc_d2, 3072u, 0x002c01c9u, 0x00000184u, 507u, 1u, 210944u },
+    { "pc_d3", cv_pc_d3, 4352u, 0x002c01c8u, 0x00000184u, 507u, 1u, 214016u },
+    { "pc_l5a", cv_pc_l5a, 1536u, 0x002c0087u, 0x00000184u, 2025u, 1u, 218368u },
+    { "pc_l5", cv_pc_l5, 3072u, 0x002c0186u, 0x00000184u, 2025u, 1u, 219904u },
+    { "pc_out", cv_pc_out, 5632u, 0x002c024eu, 0x00000184u, 32400u, 1u, 222976u },
+    { "pc_vcopy", cv_pc_vcopy, 768u, 0x002c0101u, 0x00000184u, 2025u, 1u, 228608u },
+    { "c2_tp_cost", cv_c2_tp_cost, 768u, 0x002c0143u, 0x00000184u, 2025u, 1u, 229376u },
+    { "c2_tp_pick", cv_c2_tp_pick, 2048u, 0x002c0104u, 0x00030184u, 60u, 34u, 230144u },
+    { "c2_anchor", cv_c2_anchor, 2560u, 0x002c00c7u, 0x00000184u, 2025u, 1u, 232192u },
+    { "c2_splat", cv_c2_splat, 1024u, 0x002c0141u, 0x00000184u, 2025u, 1u, 234752u },
+    { "c2_resolve", cv_c2_resolve, 1792u, 0x002c0103u, 0x00000184u, 2025u, 1u, 235776u },
+    { "c2_feat", cv_c2_feat, 10496u, 0x002c01ceu, 0x00028184u, 8100u, 1u, 237568u },
+    { "c2_vb", cv_c2_vb, 1536u, 0x002c00c4u, 0x00000184u, 2025u, 1u, 248064u },
+    { "c2_cf", cv_c2_cf, 512u, 0x002c0081u, 0x00000184u, 2025u, 1u, 249600u },
+    { "c2_out", cv_c2_out, 5632u, 0x002c02cfu, 0x00000184u, 32400u, 1u, 250112u },
+    { "tr_pyr_feat", cv_tr_pyr_feat, 1024u, 0x002c0145u, 0x00000184u, 674u, 1u, 255744u },
+    { "tr_seed30", cv_tr_seed30, 1280u, 0x002c0106u, 0x00000184u, 8u, 1u, 256768u },
+    { "tr_seed60", cv_tr_seed60, 512u, 0x002c00c1u, 0x00000184u, 32u, 1u, 258048u },
+    { "tr_lk_pyr", cv_tr_lk_pyr, 2048u, 0x002c0146u, 0x00038184u, 30u, 17u, 258560u },
+    { "tr_copy_pyr", cv_tr_copy_pyr, 256u, 0x002c0080u, 0x00000184u, 1013u, 1u, 260608u },
+    { "tr_box_pyr", cv_tr_box_pyr, 1280u, 0x002c0103u, 0x00000184u, 507u, 1u, 260864u },
+    { "tr_up_pyr", cv_tr_up_pyr, 1024u, 0x002c00c3u, 0x00000184u, 507u, 1u, 262144u },
+    { "tr_adv_lvl", cv_tr_adv_lvl, 256u, 0x002c0080u, 0x00000184u, 1u, 1u, 263168u },
+    { "tr_up240_q", cv_tr_up240_q, 1280u, 0x002c0084u, 0x00000184u, 2025u, 1u, 263424u },
+    { "tr_lite_base", cv_tr_lite_base, 768u, 0x002c0104u, 0x00000184u, 2025u, 1u, 264704u },
+    { "tr_pair_cost", cv_tr_pair_cost, 768u, 0x002c0103u, 0x00000184u, 2025u, 1u, 265472u },
+    { "tr_mix_mask", cv_tr_mix_mask, 2816u, 0x002c0249u, 0x00000184u, 2025u, 1u, 266240u },
+    { "tr_gather_fast", cv_tr_gather_fast, 2048u, 0x002c0186u, 0x00000184u, 32400u, 1u, 269056u },
+    { "flow_t", cv_flow_t, 2048u, 0x002c0205u, 0x00000186u, 2025u, 1u, 271104u },
+    { "gather_t", cv_gather_t, 5376u, 0x002c028bu, 0x00000186u, 32400u, 1u, 273152u },
+    { "flow_t_clear", cv_flow_t_clear, 256u, 0x002c0041u, 0x00000184u, 507u, 1u, 278528u },
 };
 #define CV_RETAIN_PASS 88u
 #define CV_720_COUNT 6u
-#define CV_CODE_ALL_BYTES 312832u
+#define CV_CODE_ALL_BYTES 310272u
 static const uint8_t cv_720_of[] = { 87, 93, 106, 116, 129, 131 };
 static const struct { const char *name; const uint32_t *code; uint32_t bytes, r1, r2, gx, gy, offset; } cv_pass720[] = {
-    { "screen_gather_720", cv_screen_gather_720, 3328u, 0x002c0249u, 0x00000184u, 32400u, 1u, 280832u },
-    { "gmv_gather_720", cv_gmv_gather_720, 7168u, 0x002c030fu, 0x00000184u, 32400u, 1u, 284160u },
-    { "pc_out_720", cv_pc_out_720, 5888u, 0x002c024eu, 0x00000184u, 32400u, 1u, 291328u },
-    { "c2_out_720", cv_c2_out_720, 7936u, 0x002c02cfu, 0x00000184u, 32400u, 1u, 297216u },
-    { "tr_gather_fast_720", cv_tr_gather_fast_720, 2304u, 0x002c0186u, 0x00000184u, 32400u, 1u, 305152u },
-    { "gather_t_720", cv_gather_t_720, 5376u, 0x002c028bu, 0x00000186u, 32400u, 1u, 307456u },
+    { "screen_gather_720", cv_screen_gather_720, 3328u, 0x002c0249u, 0x00000184u, 32400u, 1u, 279808u },
+    { "gmv_gather_720", cv_gmv_gather_720, 7424u, 0x002c030fu, 0x00000184u, 32400u, 1u, 283136u },
+    { "pc_out_720", cv_pc_out_720, 5888u, 0x002c024eu, 0x00000184u, 32400u, 1u, 290560u },
+    { "c2_out_720", cv_c2_out_720, 5888u, 0x002c02cfu, 0x00000184u, 32400u, 1u, 296448u },
+    { "tr_gather_fast_720", cv_tr_gather_fast_720, 2304u, 0x002c0186u, 0x00000184u, 32400u, 1u, 302336u },
+    { "gather_t_720", cv_gather_t_720, 5632u, 0x002c028bu, 0x00000186u, 32400u, 1u, 304640u },
 };
 #define CV_GWIDE 2896u
 #define CV_W_COUNT 1u
 static const struct { const char *name; const uint32_t *code; uint32_t bytes, r1, r2, gx, gy, offset, of; } cv_passw[] = {
-    { "gmv_splat_w", cv_gmv_splat_w, 1024u, 0x002c0102u, 0x00000184u, 2025u, 1u, 279808u, 90u },
+    { "gmv_splat_w", cv_gmv_splat_w, 1024u, 0x002c0102u, 0x00000184u, 2025u, 1u, 278784u, 90u },
 };
 #define CV_PCL_SCRATCH_BYTES 9371648u
 #define CV_PCL_RESET_OFFSET 0u
@@ -553,16 +553,16 @@ static const struct { uint32_t offset, bytes; } cv_buffer_pcl[] = {
 };
 static const uint32_t cv_pc_buf_pcl[][2] = { { 3328u, 518400u }, { 1040384u, 2073600u }, { 3113984u, 1036800u }, { 8297984u, 1036800u }, { 6224384u, 2073600u }, { 1040384u, 3110400u }, { 7261184u, 777600u }, { 6224384u, 1036800u }, { 7261184u, 1036800u }, { 6224384u, 777600u }, { 6224384u, 1036800u }, { 7261184u, 1036800u }, { 8297984u, 1036800u }, { 9334784u, 32400u } };
 #define CV_HY_COUNT 8u
-#define CV_CODE_HY_BYTES 48384u
+#define CV_CODE_HY_BYTES 48640u
 static const struct { const char *name; const uint32_t *code; uint32_t bytes, r1, r2, gx, gy, offset, of, m720; } cv_passy[] = {
-    { "box8_y", cv_box8_y, 2304u, 0x002c0148u, 0x00030184u, 60u, 135u, 312832u, 0u, 0u },
-    { "retain_b_y", cv_retain_b_y, 512u, 0x002c00c2u, 0x00000184u, 32400u, 1u, 315136u, 88u, 0u },
-    { "pc_feat_y", cv_pc_feat_y, 11264u, 0x002c030fu, 0x00038184u, 8100u, 1u, 315648u, 98u, 0u },
-    { "pc_out_y", cv_pc_out_y, 6144u, 0x002c028du, 0x00000184u, 32400u, 1u, 326912u, 106u, 0u },
-    { "pc_out_720_y", cv_pc_out_720_y, 6400u, 0x002c028du, 0x00000184u, 32400u, 1u, 333056u, 106u, 1u },
-    { "flow_t_y", cv_flow_t_y, 2048u, 0x002c01c5u, 0x00000186u, 2025u, 1u, 339456u, 130u, 0u },
-    { "gather_t_y", cv_gather_t_y, 5632u, 0x002c02cau, 0x00000186u, 32400u, 1u, 341504u, 131u, 0u },
-    { "gather_t_720_y", cv_gather_t_720_y, 5632u, 0x002c02cau, 0x00000186u, 32400u, 1u, 347136u, 131u, 1u },
+    { "box8_y", cv_box8_y, 2304u, 0x002c0148u, 0x00030184u, 60u, 135u, 310272u, 0u, 0u },
+    { "retain_b_y", cv_retain_b_y, 512u, 0x002c00c2u, 0x00000184u, 32400u, 1u, 312576u, 88u, 0u },
+    { "pc_feat_y", cv_pc_feat_y, 11264u, 0x002c030fu, 0x00038184u, 8100u, 1u, 313088u, 98u, 0u },
+    { "pc_out_y", cv_pc_out_y, 6144u, 0x002c028du, 0x00000184u, 32400u, 1u, 324352u, 106u, 0u },
+    { "pc_out_720_y", cv_pc_out_720_y, 6400u, 0x002c028du, 0x00000184u, 32400u, 1u, 330496u, 106u, 1u },
+    { "flow_t_y", cv_flow_t_y, 2048u, 0x002c01c5u, 0x00000186u, 2025u, 1u, 336896u, 130u, 0u },
+    { "gather_t_y", cv_gather_t_y, 5632u, 0x002c02cbu, 0x00000186u, 32400u, 1u, 338944u, 131u, 0u },
+    { "gather_t_720_y", cv_gather_t_720_y, 5888u, 0x002c02cbu, 0x00000186u, 32400u, 1u, 344576u, 131u, 1u },
 };
 #define CV_C2 1u
 #define CV_CTABLE 3280u

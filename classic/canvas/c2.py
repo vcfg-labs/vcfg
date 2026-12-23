@@ -915,9 +915,8 @@ def c2_out(k, s):
     for wk, n in zip(w, PC.CAND12):
         wn[n] = wk if n not in wn else k.fa(wn[n], wk)
 
-    from emit import subfix_source_drop, subfix_dest_core, _sf_mad3, _sf_max, _sf_min
-    g2_sf = k.v(f'extractelement <4 x i32> {k.desc(s["gtable"] + 128)},i32 0')
-    subfix = k.compare('ne', k.op('and', g2_sf, 256), 0)
+    # no subfix (gmv flags bit 8) here: this order has no still_history4 (its bytes hold qfp_bx), and without a history
+    # the rule makes white and black specks in moving branches (emit.subfix_still)
     a0 = _c2_rgb_at(k, 'a', x, y)
     b0 = _c2_rgb_at(k, 'b', x, y)
     base_acc = [k.fa(k.fm(wn['A0'], a0[j]), k.fm(wn['B0'], b0[j])) for j in range(3)]
@@ -941,52 +940,6 @@ def c2_out(k, s):
                    SB=(k.fs(X, k.fm(k.channel(cfh, 0), f(4))), k.fs(Y, k.fm(k.channel(cfh, 1), f(4)))),
                    SAA=(k.fs(X, k.fm(k.channel(cfh, 2), f(4))), k.fs(Y, k.fm(k.channel(cfh, 3), f(4)))))
         tot = PC._hud_drop(k, s, pts, [n for n in PC.STREAM if n in pts], wn, tot)
-    shA_c = k.clampf(k.fm(k.fs(_sf_max(k, k.fn('fabs', k.fs(b1[0], X)), k.fn('fabs', k.fs(b1[1], Y))), f(2)), f(.5)), 0, 1)
-    shB_c = k.clampf(k.fm(k.fs(_sf_max(k, k.fn('fabs', k.fs(q1x, X)), k.fn('fabs', k.fs(q1y, Y))), f(2)), f(.5)), 0, 1)
-    sf_mov_c = _sf_max(k, shA_c, shB_c)
-    wa_sc = wn['WAB1']
-    for n_a in ('WAB2', 'WA1', 'SA', 'SAA'):
-        wa_sc = k.fa(wa_sc, wn[n_a])
-    wb_sc = k.fa(k.fa(wn['WB1'], wn['WB2']), wn['SB'])
-    two_wc = k.compare('ogt', _sf_min(k, wa_sc, wb_sc), k.fm(k.fa(wa_sc, wb_sc), f(.05)), 'float')
-    sf_act_c = k.op('and', subfix, k.op('and', two_wc, k.compare('ogt', sf_mov_c, f(0), 'float'), 'i1'), 'i1')
-    sf_in_c = f'hj{k.blocks}' if PC.HUDFIX else 'infer'
-    k.e(f'  br i1 {sf_act_c},label %sf_c2,label %sf_c2_done')
-    k.e('sf_c2:')
-    ca_c = _c2_rgb_bil(k, 'a', b1[0], b1[1])
-    cb_c = _c2_rgb_bil(k, 'b', q1x, q1y)
-    dab_c = _sf_mad3(k, ca_c, cb_c)
-    run_c2s = k.compare('ogt', dab_c, f(.025), 'float')
-    k.e(f'  br i1 {run_c2s},label %sf_c2_conf,label %sf_c2_done')
-    k.e('sf_c2_conf:')
-    au_c = k.fm(k.fa(b1[0], f(.5)), f(1 / FW))
-    av_c = k.fm(k.fa(b1[1], f(.5)), f(1 / FH))
-    bu_c = k.fm(k.fa(q1x, f(.5)), f(1 / FW))
-    bv_c = k.fm(k.fa(q1y, f(.5)), f(1 / FH))
-    da_c, db_c, _ = subfix_source_drop(k, s, f(0), f(0), au_c, av_c, bu_c, bv_c,
-                                       ca_c, cb_c, dab_c, shA_c, shB_c, f(.5), f(.5),
-                                       has_hist=False, has_box4=False, has_onesided_gate=False)
-    fl_wab_c = k.fm(f(.05), k.fm(db_c, k.fs(f(1), da_c)))
-    fl_wb_c = k.fm(f(.05), k.fm(da_c, k.fs(f(1), db_c)))
-    warped_c = [n for n in PC.STREAM if n not in ('A0', 'B0')]
-    wn_c = {}
-    rem_c = None
-    for n_k in warped_c:
-        dr_k = db_c if n_k in PC.B_SIDE else da_c
-        kept_k = k.fm(wn[n_k], k.fs(f(1), dr_k))
-        if n_k == 'WAB1':
-            kept_k = _sf_max(k, kept_k, fl_wab_c)
-        elif n_k == 'WB1':
-            kept_k = _sf_max(k, kept_k, fl_wb_c)
-        dk = k.fs(wn[n_k], kept_k)
-        rem_c = dk if rem_c is None else k.fa(rem_c, dk)
-        wn_c[n_k] = kept_k
-    tot_c = k.fs(tot, rem_c)
-    k.e('  br label %sf_c2_done')
-    k.e('sf_c2_done:')
-    for n_k in warped_c:
-        wn[n_k] = k.v(f'phi float [{wn[n_k]},%{sf_in_c}],[{wn[n_k]},%sf_c2],[{wn_c[n_k]},%sf_c2_conf]')
-    tot = k.v(f'phi float [{tot},%{sf_in_c}],[{tot},%sf_c2],[{tot_c},%sf_c2_conf]')
     k.e(f'  br i1 {bic},label %bic_path,label %bil_path')
 
     k.e('bil_path:')
@@ -1045,26 +998,6 @@ def c2_out(k, s):
     k.e('  br label %out_store')
     k.e('out_store:')
     rgb = [k.v(f'phi float [{b_raw[j]},%use_b_raw],[{blended[j]},%use_blend]') for j in range(3)]
-    g2_sf2 = k.v(f'extractelement <4 x i32> {k.desc(s["gtable"] + 128)},i32 0')
-    run_c2d = k.op('and', k.compare('ne', k.op('and', g2_sf2, 256), 0), k.op('xor', use_b, 'true', 'i1'), 'i1')
-    k.e(f'  br i1 {run_c2d},label %sf_c2_dpre,label %sf_c2_ddone')
-    k.e('sf_c2_dpre:')
-    ud = k.fm(k.fa(k.cf(x), f(.5)), f(1 / FW))
-    vd = k.fm(k.fa(k.cf(y), f(.5)), f(1 / FH))
-    cfd = PC._img_sample(k, k.desc(TEXTURES['corrected'], 8), ud, vd)
-    cf0d, cf1d = k.channel(cfd, 0), k.channel(cfd, 1)
-    mov_d = k.clampf(k.fm(k.fs(k.fm(_sf_max(k, k.fn('fabs', cf0d), k.fn('fabs', cf1d)), f(4)), f(2)), f(.5)), 0, 1)
-    a0d = _c2_rgb_at(k, 'a', x, y)
-    b0d = _c2_rgb_at(k, 'b', x, y)
-    d0d = _sf_mad3(k, a0d, b0d)
-    aud = k.fa(ud, k.fm(cf0d, f(1 / QW)))
-    avd = k.fa(vd, k.fm(cf1d, f(1 / QH)))
-    bud = k.fs(ud, k.fm(cf0d, f(1 / QW)))
-    bvd = k.fs(vd, k.fm(cf1d, f(1 / QH)))
-    rgb_d, dlbl = subfix_dest_core(k, s, ud, vd, cf0d, cf1d, aud, avd, bud, bvd, rgb, d0d, b0d, mov_d, 'sf_c2_dpre', '_c2', has_box4=False, a0=a0d)
-    k.e('  br label %sf_c2_ddone')
-    k.e('sf_c2_ddone:')
-    rgb = [k.v(f'phi float [{rgb[j]},%out_store],[{rgb_d[j]},%{dlbl}]') for j in range(3)]
     k.tstore('mid', x, y, k.vec(rgb + [f(1)]))
 
 
