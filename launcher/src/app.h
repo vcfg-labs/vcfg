@@ -14,7 +14,8 @@ enum { TAB_GAMES, TAB_DEFAULTS, TAB_OVERLAY, TAB_INSTALL, TAB_DEV, TAB_BETA, TAB
 enum { DIAG_NONE, DIAG_OK, DIAG_OOM_BOOT, DIAG_REG_CONFLICT, DIAG_2BUF_NEEDED, DIAG_FLIP_STALL, DIAG_BOOT_EARLY, DIAG_INERT, DIAG_GPU_HEADROOM };
 
 // preset 0 quality 1 fast; overlay 0..8; b30 / shq = classic engine below30 / shallow_queue (0 / 1);
-// fg_ver 0 AUTO / 1 L3 / 2 2.37; target_hz 60 / 100 / 120 (applied in game only); fg_mult 2 / 3 / 4
+// fg_ver 0 AUTO / 1 L3 / 2 2.37; target_hz 60 / 100 / 120 (applied in game only); fg_mult 2 / 3 / 4, 5 AUTO (the plugin's FG_MULT_AUTO)
+#define MULT_AUTO 5
 typedef struct { int fg, preset, sharp, enhance, overlay, b30, shq, fg_ver, target_hz, fg_mult; } Settings;
 #define SETTINGS_DEFAULT ((Settings){ 1, 0, 40, 1, 0, 0, 0, 0, 60, 2 })
 

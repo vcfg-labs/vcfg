@@ -47,12 +47,12 @@ static const char *mode_name(int p) { return p == 1 ? "FAST" : p == 2 ? "SHARP" 
 static const char *aa_name(int e) { return e == 2 ? "STRONG" : e == 1 ? "LIGHT" : "OFF"; }
 static const char *fg_ver_name(int v) { return v == 1 ? "L3" : v == 2 ? "2.37" : "AUTO"; }
 static const char *hz_name(int h) { return h == 120 ? "120 HZ" : h == 100 ? "100 HZ" : "60 HZ"; }
-static const char *mult_name(int m) { return m == 4 ? "X4" : m == 3 ? "X3" : "X2"; }
+static const char *mult_name(int m) { return m == MULT_AUTO ? "AUTO" : m == 4 ? "X4" : m == 3 ? "X3" : "X2"; }
 static const char *target_fps_str(const Settings *s, int fg_on)
 {
     int hz = (s->target_hz == 100 || s->target_hz == 120) ? s->target_hz : 60;
     if (!fg_on) return "30";
-    int m = (s->fg_mult >= 3 && s->fg_mult <= 4) ? s->fg_mult : 2;
+    int m = s->fg_mult == MULT_AUTO ? 4 : (s->fg_mult >= 3 && s->fg_mult <= 4) ? s->fg_mult : 2;   // AUTO: up to the output rate
     if (hz < 100) return "60";
     if (hz == 100) return m >= 3 ? "100" : "60";
     return m == 4 ? "120" : (m == 3 ? "90" : "60");
@@ -1188,9 +1188,9 @@ static void change(Settings *s, int row, int dir)
         break;
     }
     case 9: {
-        static const int mls[3] = { 2, 3, 4 };
-        int i = (s->fg_mult == 4) ? 2 : (s->fg_mult == 3 ? 1 : 0);
-        s->fg_mult = mls[(i + (dir > 0 ? 1 : 2)) % 3];
+        // X2, X3, X4 round. AUTO comes from the game's menu (it needs a file of the plugin): kept, but not offered here
+        int m = s->fg_mult == MULT_AUTO ? (dir > 0 ? 4 : 5) : s->fg_mult >= 3 && s->fg_mult <= 4 ? s->fg_mult : 2;
+        s->fg_mult = dir > 0 ? (m == 4 ? 2 : m + 1) : (m == 2 ? 4 : m - 1);
         break;
     }
     }

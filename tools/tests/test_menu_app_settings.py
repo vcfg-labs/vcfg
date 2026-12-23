@@ -201,6 +201,28 @@ int main(void) {
         self.assertIn("pipeline 1 act 0", out)
         self.assertIn("theme 0", out)
 
+    def test_multiplier_auto_survives_the_app(self) -> None:
+        # Auto (5) is chosen in the game's menu. The app read it as X2, and the next save of anything wrote that (review 4, 14 c)
+        app_c = (ROOT / "launcher" / "src" / "app.c").read_text(encoding="utf-8")
+        app_h = (ROOT / "launcher" / "src" / "app.h").read_text(encoding="utf-8")
+        settings = app_h[app_h.index("#define MULT_AUTO 5"):app_h.index("#define SETTINGS_DEFAULT")]
+        line = lambda text, head: text[text.index(head):text.index("\n", text.index(head))]   # noqa: E731
+        r = build_run("#include <stdio.h>\n#include <string.h>\n" + settings
+                      + "\n".join([line(APP_MAIN, "static int mult_sanitize("), line(app_c, "static const char *mult_name("), function(app_c, "target_fps_str"),
+                                   line(app_c, "static void step("), function(app_c, "change")]) + r"""
+int main(void) {
+    Settings s; memset(&s, 0, sizeof(s));
+    for (int m = 0; m < 8; m++) printf("%d", mult_sanitize(m));
+    for (int d = 1; d >= -1; d -= 2) for (int m = 2; m <= 5; m++) { s.fg_mult = m; change(&s, 9, d); printf(" %d>%d", m, s.fg_mult); }
+    s.fg_mult = 5; s.target_hz = 120; printf("\n%s %s", mult_name(5), target_fps_str(&s, 1));
+    s.target_hz = 100; printf(" %s", target_fps_str(&s, 1)); s.target_hz = 60; printf(" %s\n", target_fps_str(&s, 1));
+    return 0;
+}
+""")
+        self.assertEqual(r.stdout.split("\n")[:2], ["22234522 2>3 3>4 4>2 5>2 2>4 3>2 4>3 5>4", "AUTO 120 100 60"])
+        opt = (ROOT / "classic" / "source" / "opt_status.h").read_text(encoding="utf-8")
+        self.assertIn("#define FG_MULT_AUTO 5 ", opt)   # the same number in the plugin
+
     def test_old_ini_loads_the_defaults_and_both_files_carry_the_keys(self) -> None:
         ini_int = function(APP_MAIN, "ini_int")
         r = build_run("#include <stdio.h>\n#include <stdlib.h>\n#include <string.h>\n" + ini_int + r"""

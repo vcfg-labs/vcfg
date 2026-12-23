@@ -164,7 +164,7 @@ static const Game *find_game(const App *a, const char *id)
 // Overlay only (issue #41, 03 OVERLAY "With FG off"): a game with FG off and its overlay on stays mapped, to the classic
 // engine (the new engine has no such mode), and its config-<TITLE>.ini says overlay_only=1: no FG set-up, the counter only.
 static int hz_sanitize(int h) { return (h == 100 || h == 120) ? h : 60; }
-static int mult_sanitize(int m) { return (m >= 3 && m <= 4) ? m : 2; }
+static int mult_sanitize(int m) { return (m >= 3 && m <= MULT_AUTO) ? m : 2; }
 static int fg_ver_sanitize(int v) { return (v == 1 || v == 2) ? v : 0; }
 static int ov_only(const App *a, const Game *g) { return a->overlay_only && g && !g->testing && !g->s.fg && g->s.overlay > 0; }
 static int hz_only(const Game *g) { return g && !g->testing && !testing_blocks(g->testing) && !g->s.fg && hz_sanitize(g->s.target_hz) > 60; }
@@ -861,7 +861,7 @@ static long file_mtime(const char *p) { struct stat st; return stat(p, &st) == 0
 // adapt file that switched FG off after failed starts.
 static int game_fail_memo(const char *id)
 {
-    static const char *const k_strike[] = { "late60", "camvec", "pro_try", "pro_cls" };
+    static const char *const k_strike[] = { "early", "late60", "camvec", "pro_try", "pro_cls" };
     char path[112];
     for (size_t i = 0; i < sizeof(k_strike) / sizeof(k_strike[0]); i++) {
         snprintf(path, sizeof(path), CFGDIR "/%s-%s.strike", k_strike[i], id);
@@ -880,6 +880,21 @@ static int game_fail_memo(const char *id)
     bad = b && ini_int((const char *)b, "framegen", 1) == 0;
     free(b);
     return bad;
+}
+// The game's menu has given up on "Render scale" or "Unlock FPS" here (rmode-, uncap-<TITLE>.txt, "none 1"): not a failure of the
+// game, but RETRY can make it look again.
+static int menu_row_gave_up(const char *id)
+{
+    static const char *const k_note[] = { "rmode", "uncap" };
+    int none = 0;
+    for (int i = 0; i < 2 && !none; i++) {
+        char path[112]; size_t n = 0;
+        snprintf(path, sizeof(path), CFGDIR "/%s-%s.txt", k_note[i], id);
+        unsigned char *b = read_all(path, &n);
+        none = b && strstr((const char *)b, " none 1 ") != NULL;
+        free(b);
+    }
+    return none;
 }
 static void refresh_dev_status(Game *g)
 {
@@ -1352,7 +1367,7 @@ static void refresh_dev_status(Game *g)
         DevVerdict v = dev_verdict(&vi);
         d->has_crash = v.crash_live;
         d->dv_state = v.state;
-        d->can_retry = v.can_retry;
+        d->can_retry = v.can_retry || menu_row_gave_up(g->id);
         if (v.state == DV_NEWVER) {
             char old[64];
             snprintf(old, sizeof(old), "%s", d->diag_cause);
@@ -1709,7 +1724,7 @@ static void do_retry_game(App *a)
     static const char *const k_gone[] = {
         "safe-%s.state", "safe-%s.boot", "regdefer-%s", "adapt-%s.ini", "state-%s.ini", "classic-%s.auto",
         "late60-%s.strike", "camvec-%s.strike", "pro_try-%s.strike", "pro_cls-%s.strike", "netpool-%s.nopool",
-        "netpool_scan-%s.refused", "scanout-%s.miss" };
+        "netpool_scan-%s.refused", "scanout-%s.miss", "early-%s.strike", "rmode-%s.txt", "uncap-%s.txt" };
     Game *g = &a->games[a->sel];
     char path[128], fmt[64], prev[128];
     int left = 0;

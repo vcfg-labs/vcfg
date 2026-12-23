@@ -157,7 +157,13 @@ static char g_status[160];
 static void addlog(App *a, const char *m) { (void)a; (void)m; }
 static int file_exists(const char *p) { FILE *f = fopen(p, "rb"); if (f) fclose(f); return f != NULL; }
 static void refresh_dev_status(Game *g) { (void)g; g_refreshed++; }
+static unsigned char *read_all(const char *p, size_t *n)
+{
+    FILE *f = fopen(p, "rb"); if (!f) return NULL;
+    unsigned char *b = calloc(1, 4096); *n = fread(b, 1, 4095, f); fclose(f); return b;
+}
 @BODY@
+@X int gave_up(const char *id) { return menu_row_gave_up(id); }
 @X void run_retry(const char *id, int *turned_off, int *refreshed)
 {
     App a; memset(&a, 0, sizeof(a)); g_refreshed = 0;
@@ -178,9 +184,11 @@ class TestRetryAction(unittest.TestCase):
         m = re.search(r"static void do_retry_game\(App \*a\)\n\{.*?\n\}\n", src, re.S)
         assert m, "do_retry_game not found"
         cls.body = m.group(0)
+        gave = re.search(r"static int menu_row_gave_up\(const char \*id\)\n\{.*?\n\}\n", src, re.S)
+        assert gave, "menu_row_gave_up not found"
         cls.tmp = pathlib.Path(tempfile.mkdtemp())
         cls.cfg = cls.tmp / "cfg"
-        code = RETRY_STUBS.replace("@BODY@", cls.body)
+        code = RETRY_STUBS.replace("@BODY@", gave.group(0) + cls.body)
         # CFGDIR relative to the current directory: do_retry_game formats it into char fmt[64], enough for the console's
         # path, too short for a Windows temporary directory
         cls.cwd = os.getcwd()
@@ -211,7 +219,7 @@ class TestRetryAction(unittest.TestCase):
         gone = ["safe-<id>.state", "safe-<id>.boot", "regdefer-<id>", "adapt-<id>.ini", "state-<id>.ini",
                 "classic-<id>.auto", "late60-<id>.strike", "camvec-<id>.strike", "pro_try-<id>.strike",
                 "pro_cls-<id>.strike", "netpool-<id>.nopool", "netpool_scan-<id>.refused",
-                "scanout-<id>.miss"]
+                "scanout-<id>.miss", "early-<id>.strike", "rmode-<id>.txt", "uncap-<id>.txt"]
         kept = ["config-<id>.ini", "tile_<id>", "boot-<id>.txt", "trace-<id>.txt", "vcfg_ver_<id>",
                 "scanout-<id>.early", "vcfg_launcher.ini", "config-CUSA00001.ini", "safe-CUSA00001.state"]
         self.put(*gone, *kept, "crash-<id>.txt")
@@ -220,6 +228,21 @@ class TestRetryAction(unittest.TestCase):
             self.assertFalse((self.cfg / n.replace("<id>", self.ID)).exists(), n)
         for n in kept:
             self.assertTrue((self.cfg / n.replace("<id>", self.ID)).exists(), n)
+
+    def test_a_menu_row_that_gave_up_can_be_retried(self) -> None:
+        # rmode- / uncap-<TITLE>.txt with "none 1": the rows were hidden until the file was deleted by hand (review 4, 11 c)
+        line = "title %s app 01.24 list 1234 none %d fast 0 end\n"
+        for name in ("rmode", "uncap"):
+            f = self.cfg / f"{name}-{self.ID}.txt"
+            self.assertEqual(self.lib.gave_up(self.ID.encode()), 0)
+            f.write_text(line % (self.ID, 0))
+            self.assertEqual(self.lib.gave_up(self.ID.encode()), 0)
+            f.write_text(line % (self.ID, 1))
+            self.assertEqual(self.lib.gave_up(self.ID.encode()), 1)
+            self.run_retry()
+            self.assertFalse(f.exists())
+        main_c = (SRC / "main.c").read_text(encoding="utf-8")
+        self.assertIn("d->can_retry = v.can_retry || menu_row_gave_up(g->id);", main_c)
 
     def test_crash_file_is_renamed_not_deleted(self) -> None:
         (self.cfg / f"crash-{self.ID}.txt").write_text("new crash\n")
