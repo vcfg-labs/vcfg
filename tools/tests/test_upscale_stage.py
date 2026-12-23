@@ -370,19 +370,35 @@ int main(int argc, char **argv)
     if (mode == 10) {   /* L: the menu row "Upscaler" */
         static uint8_t gb[2][64]; void *const gad[2] = { gb[0], gb[1] }; void *const *ad; const VoAttr *at; UpsList L; uint32_t n; float k[6];
         VoAttr full = SZ(1920, 1080, 1920), p720 = SZ(1280, 720, 1280);
-#define ROWS(us_, st_, w_) ({ OptState o_; memset(&o_, 0, sizeof(o_)); o_.upscaler = g_cfg.upscaler; o_.us = ups_row(); OptStat t_ = opt_row_stat(&o_, OPT_ROW_UPSCALER); o_.us == (us_) && t_.st == (st_) && !strcmp(t_.why, (w_)); })
+#define ROWS(us_, st_, w_) ({ OptState o_; memset(&o_, 0, sizeof(o_)); o_.upscaler = g_cfg.upscaler; o_.us = ups_row(f_want, f_boot, f_rm); OptStat t_ = opt_row_stat(&o_, OPT_ROW_UPSCALER); o_.us == (us_) && t_.st == (st_) && !strcmp(t_.why, (w_)); })
 #define WORKS "it works: more detail in the picture"
+#define SOFT "the picture without extra detail"   /* was "": the row says what it does in every state (23.12) */
+        int f_want = 0, f_boot = 0, f_rm = OPT_RM_OPEN;
 #define LOOK(e_, l_) do { for (int i_ = 0; i_ < 16; i_++) { TAKEU(i_ & 1); COUNTED(700, (l_)); } for (int i_ = 0; i_ < 16; i_++) TAKEU(i_ & 1); io(0, ""); } while (0)
         f_uns = NULL; f_file = 0; g_is_neo = 0; f_rule = NULL; g_safe = 1; f_free = 0x40000000u; f_flex = 0x10000000u;
         for (int s = 0; s <= OPT_US_FILE; s++) for (int u = 0; u < 2; u++) { OptState o; memset(&o, 0, sizeof(o)); o.us = s; o.upscaler = u; char d[80]; OptStat t = opt_row_stat(&o, OPT_ROW_UPSCALER); int shown = opt_row_detail(d, sizeof(d), OPT_ROW_UPSCALER, t), v[OPT_ROW_N] = { 1, 2 };
-            if ((shown && strlen(d) > 38) || opt_wants_restart(t) || (u && s && !shown) || opt_menu_add_upscaler(v, 2, s) != (s ? 3 : 2) || (s && (v[1] != OPT_ROW_UPSCALER || v[2] != 2))) bad++; }
-        ck(!bad, "its words fit the line and ask for no new start; it stands in front of the last row");
-        ck(ROWS(OPT_US_HIDDEN, OPT_OFF, ""), "nothing is enlarged: no row");
+            if (!shown || strlen(d) > 38 || opt_wants_restart(t) != (u && s == OPT_US_RESTART) || opt_menu_add_upscaler(v, 2, s) != 3 || v[1] != OPT_ROW_UPSCALER || v[2] != 2) bad++; }
+        /* was: hidden while nothing is enlarged. The players looked for the row and did not find it, so it is there in every state */
+        ck(!bad, "it is there in every state with words that fit the line, in front of the last row; a new start is asked for only where that helps");
+        /* the game's set is not ours: every state of "Render scale" gives a reason */
+#define RM(w_, b_, r_) (f_want = (w_), f_boot = (b_), f_rm = (r_))
+        ck(ROWS(OPT_US_SCALE, OPT_READY, "choose a Render scale first"), "Render scale off");
+        RM(2, 0, OPT_RM_OPEN); ck(ROWS(OPT_US_RESTART, OPT_READY, "restart the game to use it"), "Render scale chosen after the start: a new start is offered here, too");
+        g_cfg.upscaler = 0; ck(ROWS(OPT_US_RESTART, OPT_OFF, SOFT), "  ... not for Soft"); g_cfg.upscaler = 1;
+        RM(2, 2, OPT_RM_TRY); ck(ROWS(OPT_US_WAIT, OPT_READY, "waits for the Render scale test"), "it is on trial"); RM(2, 0, OPT_RM_SOON); ck(ROWS(OPT_US_WAIT, OPT_READY, "waits for the Render scale test"), "it takes hold in the running game in a moment");
+        RM(2, 2, OPT_RM_NONE); ck(ROWS(OPT_US_NOSCALE, OPT_INERT, "no Render scale in this game"), "it does not work here"); RM(0, 0, OPT_RM_HIDDEN); ck(ROWS(OPT_US_NOSCALE, OPT_INERT, "no Render scale in this game"), "known from an earlier start");
+        RM(2, 2, OPT_RM_ON); ck(ROWS(OPT_US_GAME, OPT_INERT, "the game enlarges the picture itself"), "it works, and the game's set is still 1080p"); RM(2, 2, OPT_RM_LIVE); ck(ROWS(OPT_US_GAME, OPT_INERT, "the game enlarges the picture itself"), "the same, live");
+        RM(3, 3, OPT_RM_FILE); ck(ROWS(OPT_US_FILE, OPT_INERT, "set by a test file, not by this row"), "a test file has the scale");
+        { VoAttr k4 = SZ(3840, 2160, 3840); RM(2, 2, OPT_RM_ON); g_is_neo = 1; ck(REGU(k4) && ROWS(OPT_US_PRO, OPT_INERT, "does nothing on a PS4 Pro"), "a PS4 Pro that puts out 4K"); g_is_neo = 0;
+          VoAttr pq = SZ(1920, 1080, 1920); pq.format = 0x88740000u; ck(REGU(pq) && ROWS(OPT_US_NONE, OPT_INERT, "not possible in this game"), "a set of a kind it cannot take");
+          g_uns_auto = 1; f_free = UPS_KEEP_FREE + 0xFFFFFFu; ck(REGU(full) && !g_ups.state && ROWS(OPT_US_NOMEM, OPT_INERT, "no free memory in this game"), "two buffers and 64 MB for the game do not fit: it says so");
+          f_free = UPS_KEEP_FREE + 0x1000000u; g_uns_auto = 0; ck(REGU(full) && !f_alloc && ROWS(OPT_US_GAME, OPT_INERT, "the game enlarges the picture itself"), "a new set: judged anew"); f_free = 0x40000000u; }
+        RM(0, 0, OPT_RM_OPEN);
         ck(REGU(full) && !f_alloc, "a game of 1080p with the render mode off: untouched");
         g_uns_auto = 1; ck(!REGU(full) && f_alloc == 1 && g_ups.undo && ROWS(OPT_US_CHECK, OPT_READY, "checking the picture of the game"), "the render mode makes the scene smaller: our buffers, no flag file needed");
         g_buf[0] = (uintptr_t)ad[0]; g_buf[1] = (uintptr_t)ad[1]; f_scene = 1280u << 16 | 720u; uns_numbers(k, 89);
         ck(TAKEU(0) == 1 && PATH() == 2 && !memcmp(TAB(0xA0), k, sizeof(k)), "Sharp: the scaler undone");
-        g_cfg.upscaler = 0; ck(TAKEU(1) == 1 && PATH() == 4 && ROWS(OPT_US_CHECK, OPT_OFF, ""), "Soft: the frame as it is, from the next frame on"); g_cfg.upscaler = 1; ck(TAKEU(1) == 1 && PATH() == 2, "Sharp again");
+        g_cfg.upscaler = 0; ck(TAKEU(1) == 1 && PATH() == 4 && ROWS(OPT_US_CHECK, OPT_OFF, SOFT), "Soft: the frame as it is, from the next frame on"); g_cfg.upscaler = 1; ck(TAKEU(1) == 1 && PATH() == 2, "Sharp again");
         io(0, ""); LOOK(700, 20); ck(g_uns_verdict == 1 && ROWS(OPT_US_ON, OPT_ACTIVE, WORKS), "the picture is the scaler's: it works");
         LOOK(700, 650); ck(TAKEU(0) == 1 && PATH() == 4 && g_uns_verdict == 1 && ROWS(OPT_US_REST, OPT_READY, "nothing to do for this picture"), "a menu: at rest, and no verdict against the game");
         f_uns = "0"; io(0, ""); ck(TAKEU(0) == 1 && PATH() == 4 && ROWS(OPT_US_FILE, OPT_INERT, "set by a test file, not by this row"), "the flag file wins over Sharp"); f_uns = "80"; g_cfg.upscaler = 0; io(0, ""); ck(TAKEU(0) == 1 && PATH() == 2, "and over Soft");
@@ -393,13 +409,13 @@ int main(int argc, char **argv)
         g_uns_auto = 0; g_uns_verdict = 0; f_rule = none;
         START(p720, 0); g_ups_auto = 1; io(0, "");
         ck(TAKEU(0) == 1 && K20(0) == 1 && ROWS(OPT_US_ON, OPT_ACTIVE, WORKS), "buffers of our own, Sharp: 20 texels");
-        g_cfg.upscaler = 0; ck(TAKEU(1) == 1 && !K20(0) && CUT(0) == 0.f && ((const float *)TAB(0))[22] == 0.8f && ROWS(OPT_US_ON, OPT_OFF, ""), "Soft: the filter before, from the next frame on");
+        g_cfg.upscaler = 0; ck(TAKEU(1) == 1 && !K20(0) && CUT(0) == 0.f && ((const float *)TAB(0))[22] == 0.8f && ROWS(OPT_US_ON, OPT_OFF, SOFT), "Soft: the filter before, from the next frame on");
         io(1, "80"); ck(TAKEU(0) == 1 && K20(0) == 1 && ROWS(OPT_US_FILE, OPT_INERT, "set by a test file, not by this row"), "the flag file wins"); g_cfg.upscaler = 1; io(1, "80 old"); ck(TAKEU(0) == 1 && !K20(0), "both ways");
         f_file = 0; START(p720, 1); f_file = 0; io(0, ""); g_ups_pool_va = (uintptr_t)gb; g_canvas_mode = 1; g_cv_np = NP_ALL; f_rule = NULL; vo_register_raw(7, 0, ad, 2, at);
         uint32_t g[4][3]; f_own_read = 0;
         ck(ROWS(OPT_US_CHECK, OPT_READY, "checking the picture of the game"), "shared, before the canvas has the pool");
         ck(TAKEU(1) == 1 && RUNS(g) == 3 && ROWS(OPT_US_ON, OPT_ACTIVE, WORKS), "shared, Sharp: the game's picture sharpened first, no flag file needed");
-        g_cfg.upscaler = 0; ck(TAKEU(0) == 1 && ONE(g) && ROWS(OPT_US_ON, OPT_OFF, ""), "shared, Soft: as the display controller, from the next frame on"); g_cfg.upscaler = 1;
+        g_cfg.upscaler = 0; ck(TAKEU(0) == 1 && ONE(g) && ROWS(OPT_US_ON, OPT_OFF, SOFT), "shared, Soft: as the display controller, from the next frame on"); g_cfg.upscaler = 1;
         f_own_read = 1; ck(TAKEU(1) == 1 && ONE(g) && ROWS(OPT_US_NONE, OPT_INERT, "not possible in this game"), "a title that reads its last picture again: not sharpened, and the row says so"); f_own_read = 0;
         g_canvas_mode = 0; ck(TAKEU(1) == 1 && ONE(g), "no pool: as the display controller"); g_cfg.framegen = 0; ck(ROWS(OPT_US_FG, OPT_READY, "needs frame generation switched on"), "  ... frame generation is off"); g_cfg.framegen = 1;
         g_ups_pool_va = 0; g_flips = 5000; ck(ROWS(OPT_US_NONE, OPT_INERT, "not possible in this game"), "  ... it is on, but the pool had no room"); g_flips = 0; g_canvas_mode = 1;

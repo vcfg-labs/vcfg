@@ -9026,7 +9026,7 @@ static void hz_io_tick(uint64_t now)
 static int rm_row(int want, int *boot);   // render_mode.h
 static void rm_words(char *out, size_t cap, int want, int boot);
 static int ua_row(int want, int *boot);   // uncap_auto.h
-static int ups_row(void);   // upscale.h
+static int ups_row(int want, int boot, int rm);   // upscale.h
 static int g_mr_hold;   // menu_restart.h, for the menu: 0 no restart offered, 1 offered, 2 its button is held
 // Option status (opt_status.h) from the settings c and the state the flip hooks copied (g_st_*) or keep anyway.
 static void opt_state_now(const fg_config_t *c, OptState *s)
@@ -9072,7 +9072,7 @@ static void opt_state_now(const fg_config_t *c, OptState *s)
     s->uncap_auto = c->uncap_auto;
     s->uc = ua_row(c->uncap_auto, &s->uc_boot);
     s->upscaler = c->upscaler;
-    s->us = ups_row();
+    s->us = ups_row(c->render_mode, s->rm_boot, s->rm);
     s->hold = g_mr_hold;
     s->out_hz = __atomic_load_n(&g_out_hz, __ATOMIC_ACQUIRE);
     s->eff_mult = (int)fg_eff_mult_now();

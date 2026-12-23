@@ -261,6 +261,7 @@ static struct {
     void *flow[UPS_FRONT_MAX];         // ours of UPS_SMALL_BYTES, made when VideoOut has refused a set below that size
     int half;                          // a start with a set below 1280x720 can show a picture, too (0 = not known, or no memory)
     uint32_t own_w, own_h;             // size of the game's own set, taken or not
+    int no;                            // OPT_US_*: why it was not taken, 0 = nothing was asked of us
     uint32_t fn, fmax;                 // buffers in use now (0 = the set on the screen is not ours) and allocated
     int shared;                        // FRONT: ours are not on the screen, the game's are
     int pooled;                        // SHARED: every index stands for the one buffer in the netpool
@@ -584,9 +585,11 @@ static void ups_front_register(int32_t handle, int32_t start, void *const **addr
     g_ups.own_w = a->width; g_ups.own_h = a->height;
     if (g_ups.state == 1) g_ups.fn = 0;            // a new primary set: ours only if it is taken below
     if (g_ups.state < 0) return;
+    g_ups.no = g_is_neo > 0 && a->width > UPS_OUT_W ? OPT_US_PRO : OPT_US_NONE;
     const int undo = a->width == UPS_OUT_W && a->height == UPS_OUT_H && a->pitchInPixel <= 4096u;   // UNSCALE
     if ((!undo && !ups_size_ok(a->width, a->height, a->pitchInPixel)) || num < 2 || (uint32_t)num > UPS_FRONT_MAX) return;
     if ((a->format >> 24) != 0x80u && a->format != 0x88000000u) return;
+    g_ups.no = 0;
     if (g_ups.state == 1 && undo != g_ups.undo) return;
     if (undo && g_ups.state == 0) {
         const int soft = uns_flag();
@@ -596,6 +599,7 @@ static void ups_front_register(int32_t handle, int32_t start, void *const **addr
         long phys = 0;
         uint8_t *ctl = NULL, *m = g_is_neo > 0 || av < need + UPS_KEEP_FREE ? NULL : (uint8_t *)ups_memory((uint32_t)num, &phys, &ctl);
         if (!m) {   // state stays 0: nothing here is short for the render mode (render_mode.h)
+            g_ups.no = g_is_neo > 0 ? OPT_US_PRO : OPT_US_NOMEM;
             STAGE("UNSCALE: off for this start (console neo=%d, 0x%zx needed; DirectMemory 0x%zx free, 0x%x stay the game's)", g_is_neo, need, av, UPS_KEEP_FREE);
             return;
         }
@@ -623,7 +627,7 @@ static void ups_front_register(int32_t handle, int32_t start, void *const **addr
         if (!m) {
             STAGE("UPSCALE front: off for this start (console neo=%d, 0x%zx needed; DirectMemory 0x%zx free, 0x%x stay the game's; Flexible 0x%zx "
                   "free, 0x%x stay)", g_is_neo, need, av, UPS_KEEP_FREE, fa, UPS_KEEP_FLEX);
-            g_ups.state = -1;
+            g_ups.state = -1; g_ups.no = OPT_US_NOMEM;
             return;
         }
         g_ups.half = !g_ups.shared || av >= (size_t)num * UPS_SMALL_BYTES + UPS_KEEP_SMALL;
@@ -649,10 +653,17 @@ static void ups_front_register(int32_t handle, int32_t start, void *const **addr
     *attr = &at;
 }
 #ifdef OPT_ROW_UPSCALER   // a host harness without opt_status.h has no menu
-// The state of the menu row "Upscaler".
-static int ups_row(void)
+// The state of the menu row "Upscaler". Of "Render scale": the mode in the menu, the one of this start, its state.
+static int ups_row(int want, int boot, int rm)
 {
-    if (!g_ups.fn) return OPT_US_HIDDEN;
+    if (!g_ups.fn) {
+        if (g_ups.no) return g_ups.no;
+        if (rm == OPT_RM_FILE) return OPT_US_FILE;
+        if (rm == OPT_RM_NONE || rm == OPT_RM_NOSIZE || rm == OPT_RM_HIDDEN) return OPT_US_NOSCALE;
+        if (!want) return OPT_US_SCALE;
+        if (want != boot && rm != OPT_RM_SOON) return OPT_US_RESTART;
+        return rm == OPT_RM_ON || rm == OPT_RM_LIVE || rm == OPT_RM_NOHALF || rm == OPT_RM_STEP ? OPT_US_GAME : OPT_US_WAIT;
+    }
     if (g_ups.undo)
         return g_ups.undo_soft >= 0 ? OPT_US_FILE : g_uns_verdict == 2 ? OPT_US_NONE : g_ups.undo_said == 2 ? OPT_US_REST : g_ups.undo_said ? OPT_US_ON : OPT_US_CHECK;
     if (g_ups.file) return OPT_US_FILE;
