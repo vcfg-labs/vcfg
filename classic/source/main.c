@@ -8928,6 +8928,7 @@ static void hz_io_tick(uint64_t now)
 }
 
 static int rm_row(int want, int *boot);   // render_mode.h
+static void rm_words(char *out, size_t cap, int want, int boot);
 static int ua_row(int want, int *boot);   // uncap_auto.h
 static int g_mr_hold;   // menu_restart.h, for the menu: 0 no restart offered, 1 offered, 2 its button is held
 // Option status (opt_status.h) from the settings c and the state the flip hooks copied (g_st_*) or keep anyway.
