@@ -340,7 +340,7 @@ static struct {
     int proven;          // it was proven in an earlier start
     int st;              // OPT_UC_*, 0 = nothing decided
     int hold;            // seconds in a row the plugin itself has held the game
-    int lock;            // ... by the player's FPS lock
+    int held;            // ... by what (ua_held)
     uint32_t cands;
     UaCand cand[UA_CANDS];
     uint8_t of[2 * NEO_MAX];
@@ -525,18 +525,18 @@ static void ua_boot(void)   // plugin_load, after rs_boot, uc_boot and neo_boot
     if (!g_ua.want || g_is_neo > 0) return;
     ua_open(0);
 }
-// Is the rate this plugin's doing? The player's FPS lock at 30 or lower (2), or (1) the 30 of a pair at 60 Hz or at x4, which
+// Is the rate this plugin's doing? The player's FPS lock, not above what counts as free (2), or (1) the 30 of a pair at 60 Hz or at x4, which
 // lock_hold keeps for frames without a pair too (tight), a flip rate of the game that VideoOut still gets. n = the refreshes a
-// frame of the game takes at least.
-static int ua_held(void)
+// frame of the game takes at least. 3 = as 1, and generation is off: a flip rate of the game, x2 has no part in it.
+static int ua_held(int lim)
 {
     const int own = __atomic_load_n(&g_hw_flip_rate_applied, __ATOMIC_RELAXED);
     const uint32_t hz = (uint32_t)__atomic_load_n(&g_out_hz, __ATOMIC_RELAXED), em = VCFG_EFF_MULT_NOW();
-    if (player_lock() <= 30) return 2;
+    if (player_lock() < FPS_LOCK_MAX && player_lock() * 10 <= UA_FREE - 300 + lim) return 2;
     if (g_lock_late) return 1;   // lock60_sync
     const int pairs = __atomic_load_n(&g_st_fg_on, __ATOMIC_RELAXED) || __atomic_load_n(&g_lk.tight, __ATOMIC_RELAXED);
     const uint32_t n = !pairs ? (own > 0 ? (uint32_t)own + 1u : 1u) : slotplan_on() ? slotplan_n_min() : em;
-    return hz < 36u * n;
+    return hz >= 36u * n ? 0 : pairs ? 1 : 3;
 }
 // io thread: while something is open, frames are counted for it (gvlook.h): the search for vectors ends when it has them, often in a
 // menu. rm = what render_mode.h asks for, us between two frames, 0 = nothing
@@ -589,12 +589,17 @@ static void ua_io_tick(uint64_t now)   // io thread, once a second; in a pause e
     if (g_ua.k < 0 && own && g_cfg.uncap_auto && !g_rm_trying && ua_next(r, g_ua.cands, 1) == UA_ENGINE && (flips >= UA_SHOWN || r->pick == UA_ENGINE)) { ua_engine_start(r, own); return; }
     if (engine) g_uc_cmd.on = own > 0;
     if (g_ua.st == OPT_UC_WAIT && !g_rm_trying) g_ua.st = OPT_UC_REF;
-    const int held = ua_held(), k = g_ua.k, lim = engine && own ? own : 300;
+    const int k = g_ua.k, lim = engine && own ? own : 300, held = ua_held(lim);
+    if (k >= 0 && g_ua_trying && (g_rm_trying != 0) == (r->open == k)) {   // the player has changed the render size: one trial at a time
+        if (engine) { ua_engine_end(r); g_ua.st = OPT_UC_WAIT; return; }
+        r->open = g_rm_trying ? -1 : k;   // a crash is the later change's fault
+        ua_save();
+    }
     uint32_t w = 0, h = 0;
     const uint32_t drawn = gv_main_target(&w, &h), draws = flips >= UA_SHOWN ? gv_frame_draws() : 0u;   // 0 = nobody has counted them
-    const int blind = held || g_ua.rate.flips < UA_SHOWN || !g_ups.own_w || (draws ? draws < UA_SCENE : flips < 4u * UA_SHOWN) || (engine && !own);   // the whole second
+    const int blind = held || g_ua.rate.flips < UA_SHOWN || !g_ups.own_w || (draws ? draws < UA_SCENE : flips < 4u * UA_SHOWN) || (engine && !own) || (k >= 0 && g_rm_trying);   // the whole second
     g_ua.hold = held ? g_ua.hold + 1 : 0;
-    g_ua.lock = held == 2;
+    g_ua.held = held;
     ua_second(&g_ua.rate, flips, now, blind, g_ua.look.run > 0, lim);
     if (k < 0) {   // the start without a change
         if (r->none) return;
@@ -603,7 +608,7 @@ static void ua_io_tick(uint64_t now)   // io thread, once a second; in a pause e
         const int other = open && !ua_engine_bound() && g_uc_state == 2 && g_ua.rate.cap >= UA_REF_S;   // at 30, and the engine does not limit it
         const UaLook *l = &g_ua.look;
         if (!l->run) {
-            const int at = open && ua_engine_bound() ? ua_even(&g_ua.even, g_ua.rate.rate, blind) : 0;
+            const int at = open && ua_engine_bound() ? ua_even(&g_ua.even, g_ua.rate.rate, blind || g_ua.rate.rate + 15u >= 10u * (uint32_t)player_lock()) : 0;
             g_ua.stands = at ? at : 300;
         }
         const uint32_t at = (uint32_t)g_ua.stands;
@@ -647,6 +652,12 @@ static void ua_io_tick(uint64_t now)   // io thread, once a second; in a pause e
        v == UA_GOOD ? "works, used from now on" : v == UA_NO ? "no effect" : "a larger picture, not used again");
     if (engine && r->why[k]) { ua_engine_end(r); if (g_ua.st == OPT_UC_NEXT && !r->ref) g_ua.st = OPT_UC_REF; }   // the places want to know what it holds by itself
 }
+static void ua_restarts(void)   // menu_restart.h: the player ends this start, whatever the mark has seen of it
+{
+    if (!g_ua.r || g_ua.r->open < 0 || g_ua.r->seen) return;
+    g_ua.r->seen = 1;
+    ua_save();
+}
 static int ua_row(int want, int *boot)   // the menu: what the row says. *boot = the key this start was made with
 {
     const UaRec *now = g_ua.r;
@@ -654,7 +665,11 @@ static int ua_row(int want, int *boot)   // the menu: what the row says. *boot =
     *boot = live ? want : want || g_ua.k >= 0 ? g_ua.want : 0;   // off, and nothing was changed: no new start needed
     if (g_is_neo > 0) return OPT_UC_HIDDEN;
     if (g_ua.full && g_ua.rate.cap && (g_ua.st == OPT_UC_TRY || g_ua.st == OPT_UC_ON)) return g_ua.st == OPT_UC_ON ? OPT_UC_ON_FULL : OPT_UC_FULL;
-    if (g_ua.st) return g_ua.hold >= 5 && (g_ua.st == OPT_UC_REF || g_ua.st == OPT_UC_TRY) ? (g_ua.lock ? OPT_UC_LOCK : OPT_UC_HELD) : g_ua.st;
+    if (g_ua.st == OPT_UC_WAIT && !g_rm_trying && !now) {   // the size has its verdict, and this start has changed nothing here
+        const UaRec *v = ua_version();
+        return v && v->pick >= 0 ? OPT_UC_OPEN : OPT_UC_NEXT;
+    }
+    if (g_ua.st) return g_ua.hold >= 5 && (g_ua.st == OPT_UC_REF || g_ua.st == OPT_UC_TRY) ? (g_ua.held == 2 ? OPT_UC_LOCK : g_ua.held == 3 ? OPT_UC_HZ : OPT_UC_HELD) : g_ua.st;
     const UaRec *r = want ? 0 : ua_version();
     return r && r->none ? OPT_UC_HIDDEN : OPT_UC_OPEN;
 }

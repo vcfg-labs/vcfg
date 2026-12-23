@@ -85,6 +85,7 @@ enum { OPT_UC_HIDDEN,   // a PS4 Pro, or known to be of no use and switched off
        OPT_UC_LOCK,     // ... and cannot: the player's FPS lock does
        OPT_UC_TRY,      // this start tries a place in the game that nobody has proven yet
        OPT_UC_NEXT,     // the next start tries (another) one
+       OPT_UC_HZ,       // ... and cannot: the output at 60 Hz with a flip rate of the game's own does, generation is off
        OPT_UC_FULL,     // ... and the game is at 30 now because the GPU is full
        OPT_UC_ON,       // the limit is off
        OPT_UC_ON_FULL,  // ... and the game is at 30 all the same: the GPU is full
@@ -428,7 +429,8 @@ static inline OptStat opt_uncap(const OptState *s)
     switch (s->uc) {
     case OPT_UC_REF: return opt_stat(OPT_READY, "measuring the game, play on a minute");
     case OPT_UC_HELD: return opt_stat(OPT_LIMITED, "set 120 Hz and x2");
-    case OPT_UC_LOCK: return opt_stat(OPT_LIMITED, "set the FPS lock above 30");
+    case OPT_UC_LOCK: return opt_stat(OPT_LIMITED, "set the FPS lock to 60");
+    case OPT_UC_HZ: return opt_stat(OPT_LIMITED, "set the output to 120 Hz");
     case OPT_UC_TRY: return opt_stat(OPT_READY, "testing, play on for about a minute");
     case OPT_UC_NEXT: return opt_stat(OPT_READY, "restart the game for the next test");
     case OPT_UC_WAIT: return opt_stat(OPT_READY, "waits for the Render scale test");
