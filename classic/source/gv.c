@@ -633,7 +633,7 @@ static uint64_t g_zsw_addr = 0; static uint32_t g_zsw_n = 0, g_zsw_gen = 0;
 #define ZREJ_N 4
 // ZNOISE: the depth surface whose words are no depth now (gv_zfg_noise): compressed and never expanded, or its memory holds something else for
 // a while (loading, a film, a menu). Nothing is dropped for it: the target keeps its place and the vectors run on, z_flat hands it out
-// FLAT, every reader gets the far plane. Two ways out: a look, one frame with the real words now and then (gv_zfg_looked), and a readable
+// FLAT, every reader gets the far plane. Two ways out: a look, a pass that reads the real words now and then (gv_zfg_looked), and a readable
 // copy that two complete scans prefer (z_read_copy); then this remembers the surface it is the copy of
 #define ZLOOK_FIRST 60u              // frames before the first look; twice as many after each one in vain, up to g_zlook_max times: 16 times as
 static uint32_t g_zlook_max = 4u;    // many, only 2 times for a target that has held real depth (that is a film or a menu, and it ends)
@@ -641,7 +641,7 @@ static uint64_t g_znoise = 0;
 static int g_znoise_rev = 0;         // its Z direction, that of its copies
 static uint32_t g_zlook_fr = 0, g_zlook_n = 0;   // submit thread: frames since the last look, looks in vain
 static volatile int g_zlook_now = 0; // a scan prefers a copy: look before the second one
-static int g_zflat = 0;              // what gv_zfg_target handed out last: 0 the words, 1 flat, 2 a look
+static int g_zflat = 0;              // what gv_zfg_target handed out last: 0 the words, 1 flat, 2 flat, and a look is due
 static int z_noise(uint64_t a) { return a && __atomic_load_n(&g_znoise, __ATOMIC_ACQUIRE) == a; }
 static void z_noise_set(uint64_t a, int rev)
 {
@@ -654,7 +654,7 @@ static void z_flat(uint32_t *t, uint64_t a, int rev)
     g_zflat = 0;
     if (!z_noise(a)) return;
     g_zflat = ++g_zlook_fr >= ZLOOK_FIRST << (g_zlook_n < g_zlook_max ? g_zlook_n : g_zlook_max) || g_zlook_now ? 2 : 1;
-    if (g_zflat == 1) t[3] = (t[3] & ~7u) | (rev ? 0u : 1u);   // DST_SEL_X = a constant
+    t[3] = (t[3] & ~7u) | (rev ? 0u : 1u);   // DST_SEL_X = a constant
 }
 static struct { uint64_t addr; uint32_t fmt, w, h; int zrev; } g_zrej[ZREJ_N];
 static uint32_t g_zrej_next = 0;
@@ -4369,7 +4369,7 @@ static void probe_scan(void)
         if (g_mvc_n == 0 && g_sum_cmax == 0 && !V.ok && !gvc_has_v()) {
             if (++g_zero_cand_scans == 3u && !(g_sum_said & 11))
                 __atomic_or_fetch(&g_verdict_req, 2u, __ATOMIC_ACQ_REL);
-            int gp_ok = !g_zfg || (ZP.ok && __atomic_load_n(&Z.ok, __ATOMIC_ACQUIRE) && ZP.addr == Z.addr && !z_stale_now());
+            int gp_ok = !g_zfg || (__atomic_load_n(&Z.ok, __ATOMIC_ACQUIRE) && ((ZP.ok && ZP.addr == Z.addr) || z_noise(Z.addr)) && !z_stale_now());
             if (gp_ok) {
                 if (++g_zero_cand_gp >= 3u && !__atomic_load_n(&g_search_slow, __ATOMIC_RELAXED))
                     __atomic_or_fetch(&g_verdict_req, 8u, __ATOMIC_ACQ_REL);
@@ -5561,7 +5561,7 @@ static void gvc_confirm(void)
             GC.z = e;
         }
     }
-    if (g_mvfg && GC.vconf && (GC.v.ok || GC.held) && (!g_zfg || (GC.zconf && (GC.z.ok || GC.held || z_noise(Z.addr)))) && !(g_sum_said & 4)) {
+    if (g_mvfg && GC.vconf && (GC.v.ok || GC.held) && (!g_zfg || z_noise(Z.addr) || (GC.zconf && (GC.z.ok || GC.held))) && !(g_sum_said & 4)) {
         g_sum_found_req = 1;
         __atomic_or_fetch(&g_verdict_req, 1u, __ATOMIC_ACQ_REL);
     }
@@ -6530,7 +6530,7 @@ void gv_zfg_noise(uint32_t gen)
     lg("GVZ depth target %010llx: its words are no depth (compressed and never expanded, or its memory holds something else now): flat until "
        "a look finds depth or a readable copy is found\n", (unsigned long long)a);
 }
-// what gv_zfg_target handed out last: 0 the words of the target, 1 flat, 2 the words for one frame, to look (gv_zfg_looked answers)
+// what gv_zfg_target handed out last: 0 the words of the target, 1 flat, 2 flat, and the canvas looks at the words (gv_zfg_looked answers)
 int gv_zfg_flat(void) { return g_zflat; }
 void gv_zfg_looked(uint32_t gen, int depth)
 {
@@ -6545,7 +6545,7 @@ void gv_zfg_looked(uint32_t gen, int depth)
     if (!__atomic_compare_exchange_n(&Z.gen, &g, g + 1u, 0, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) return;
     uint64_t a = Z.addr;
     z_noise_set(0u, 0);
-    __atomic_store_n(&Z.id, 0, __ATOMIC_RELEASE);   // the flat frames proved nothing: a new generation
+    __atomic_store_n(&Z.id, 0, __ATOMIC_RELEASE);   // one look is no proof: a new generation
     if (ZP.addr == a) ZP.ok = 0;
     z_write_end(g + 1u);
     lg("GVZ depth target %010llx holds depth again\n", (unsigned long long)a);

@@ -1178,6 +1178,7 @@ static void gvs_cands(void) {{}}
 static void gvs_slow_tick(uint64_t n) {{ (void)n; }}
 static void pm4_resume_abort(pm4_resume_t *r) {{ memset(r, 0, sizeof(*r)); }}
 static void pm4_resume_policy(pm4_resume_t *r, uint32_t p, uint32_t g) {{ r->max_pieces = p; r->gap = g; }}
+static int z_noise(uint64_t a) {{ (void)a; return 0; }}
 static uint32_t z_write_begin(void) {{ return ++Z.gen; }}
 static void z_write_end(uint32_t g) {{ Z.gen = g + 1u; }}
 static void step_scan(pm4_frame_t *f)
@@ -1570,6 +1571,7 @@ static void gvs_cands(void) {{}}
 static void gvs_slow_tick(uint64_t n) {{ (void)n; }}
 static void pm4_resume_abort(pm4_resume_t *r) {{ memset(r, 0, sizeof(*r)); }}
 static void pm4_resume_policy(pm4_resume_t *r, uint32_t p, uint32_t g) {{ r->max_pieces = p; r->gap = g; }}
+static int z_noise(uint64_t a) {{ (void)a; return 0; }}
 static uint32_t z_write_begin(void) {{ return ++Z.gen; }}
 static void z_write_end(uint32_t g) {{ Z.gen = g + 1u; }}
 {note_fn}
