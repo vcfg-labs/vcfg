@@ -146,7 +146,8 @@ int main(void)
     no_room = 0; start(); cv_gov_own60 = 0u; play30(35000u, 90 * S);   /* 24 fps by itself: x4 costs it one refresh more, x2 fits and is not charged */
     ASSERT(cv_gov_nm_cap == 1u && cv_gov_tier == CV_GOV_FULL && !cv_gov_off_all && in_tier[3] < 8 * S);
     start(); cv_gov_own60 = 0u; cv_gov_hfr60_on = 0; play30(24000u, 90 * S);
-    ASSERT(cv_gov_nm_cap == 0u && cv_gov_off_all && cv_gov_tier == CV_GOV_OFF);   /* without the flag: as it was */
+    /* without the flag no x2 for it. It was "FG off for the session" here: 24 + 72 shown against 30, and the player asked for x4 */
+    ASSERT(cv_gov_nm_cap == 0u && !cv_gov_off_all && cv_gov_tier != CV_GOV_OFF && in_tier[3] < 6 * S);
     /* FREE30: the 30 fps lock goes only with a verdict "off" of the 30 fps class, with the flag */
     for (int i = 0; i < 16; i++) {
         cv_gov_hfr60_on = i & 1; cv_gov_own60_was = (uint32_t)(i >> 1) & 1u; cv_gov_meas = (uint32_t)(i >> 2) & 1u;

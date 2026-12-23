@@ -665,11 +665,11 @@ static void test_row(void)
             for (s.ml = 0; s.ml <= OPT_ML_GAME; s.ml++) {
                 s.fg_mult = M[m]; s.eff_mult = s.nmid == 2 && m == 1 ? 3 : 2;
                 OptStat o = opt_mult(&s);
-                ASSERT(strlen(o.why) > 4 && strlen(o.why) <= 26);
+                ASSERT(strlen(o.why) > 4 && strlen(o.why) <= 38);      /* was 26: the row's name no longer stands in front (opt_row_detail) */
                 const char *run = s.eff_mult == 3 ? "x3" : "x2";
                 if (s.ml == OPT_ML_WAIT) ASSERT(o.st == OPT_READY);
                 else ASSERT(o.st == OPT_LIMITED);
-                if (s.ml == OPT_ML_NOMEM || s.ml == OPT_ML_GAME) ASSERT(strstr(o.why, run));
+                ASSERT(!strncmp(o.why, run, 2));                       /* every one of them says what runs */
                 if (s.ml == OPT_ML_RESTART) ASSERT(strstr(o.why, "restart"));
             }
     s.fg_mult = 4; s.nmid = 3; s.eff_mult = 4; s.ml = 0;

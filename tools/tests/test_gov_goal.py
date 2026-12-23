@@ -153,6 +153,22 @@ MAIN = r"""
     FRESH(8342u, 1u); cv_gov_off_all = 1u; cv_gov_tier = CV_GOV_OFF; cv_gov_lock_fps = 30u; SCENE(33366u, 33366u, 33366u, 33366u); PLAY(20);
     ASSERT(cv_gov_tier == CV_GOV_FULL && !cv_gov_off_all);
 
+    /* PICKED: x4 at 24 + 72 against 30 without FG (console 2026-12-22 / 23), no tier makes 30: tried, then kept for good, from the start and
+       after a stretch of 60 + 60 with x2 */
+    for (uint32_t c = 0; c < 6u; c++) {
+        uint32_t nm = c & 1u ? 2u : 3u;
+        cv_gov_hfr60_on = 0;                              /* as in the builds that go out */
+        FRESH(8342u, nm);
+        if (c == 2u || c == 3u) { cv_gov_n_mids = 1u; cv_gov_pair_slots = 2u; SCENE(16700u, 16700u, 16700u, 16700u); PLAY(10); ASSERT(cv_gov_is60); cv_gov_n_mids = nm; cv_gov_pair_slots = nm + 1u; }
+        if (nm == 3u) SCENE(42900u, 41700u, 41000u, 33000u); else SCENE(33400u, 32500u, 32000u, 25200u);
+        if (c > 3u) ft[3] = 20200u;                       /* a game that is faster without FG */
+        PLAY(300);
+        printf("x%u too dear on every tier: off %.2f of %.0f s, tier %u, %u windows\n", nm + 1u, off_us / 1e6, all_us / 1e6, cv_gov_tier, cv_gov_meas_n);
+        ASSERT(cv_gov_tier != CV_GOV_OFF && !cv_gov_off_all && !cv_gov_is60 && off_us * 40u < all_us && !seen("(off)"));
+        ASSERT(line_has("measured tier 0", "tier 1"));   /* the cheaper tier was asked */
+    }
+    cv_gov_hfr60_on = 1;
+
     /* WINEND: 39 fps with FG, 31 without (the game's own limiter): the window ends with its numbers, FG stays, no more windows */
     FRESH(8342u, 1u);
     SCENE(16700u, 16700u, 16700u, 16700u); PLAY(10);

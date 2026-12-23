@@ -8144,11 +8144,9 @@ static uint32_t fg_eff_mult_now(void)
         __atomic_store_n(&g_eff_mult, sm, __ATOMIC_RELAXED);
         return sm;
     }
+    // The player's x3 / x4 counts in a game that could make 60 as well: 40 + 80, 30 + 90 (the row says what x2 gives there).
     uint32_t em = 2u;
-    if (ohz >= 100 && (__atomic_load_n(&g_hfr_60_regime, __ATOMIC_RELAXED) ||
-                       __atomic_load_n(&g_hfr_60_probe, __ATOMIC_RELAXED) > 0u)) {
-        em = 2u;   // 60 -> 120 or 50 -> 100 (or probe): never throttle a native-60 game down with x3/x4
-    } else if (ohz >= 120) {
+    if (ohz >= 120) {
         if (fm >= 4 && g_canvas_mode && g_nmid >= 3) em = 4u;
         else if (fm >= 3 && g_nmid >= 2) em = 3u;
     } else {
@@ -11214,7 +11212,8 @@ static void tick(uint32_t n, uint32_t handle, uint32_t index, uint32_t mode)
             int prev_reg = s_hfr60.regime;
             s_hfr60.regime = __atomic_load_n(&g_hfr_60_regime, __ATOMIC_RELAXED);
             s_hfr60.probe_rem = __atomic_load_n(&g_hfr_60_probe, __ATOMIC_RELAXED);
-            int low = player_lock() < 50 || (g_cfg.fps_lock == 30 && !g_auto_route);   // a lock (or Force FG's) under the 60 fps class
+            // a lock (or Force FG's) under the 60 fps class, or pairs of x3 / x4, which hold the game under it: the regime is x2's
+            int low = player_lock() < 50 || (g_cfg.fps_lock == 30 && !g_auto_route) || (!slotplan_on() && fg_eff_mult_now() > 2u);
             hfr60_regime_step(&s_hfr60, ohz_t, !g_fg_off && g_cfg.framegen, low,
                               g_game_flip_rate, slotplan_on() ? 2u : __atomic_load_n(&g_pair_slots, __ATOMIC_RELAXED),   // the planner never holds the game: a long frame is its own
                               dtu, m3, hold_u);

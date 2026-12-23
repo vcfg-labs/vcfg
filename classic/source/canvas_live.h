@@ -809,10 +809,14 @@ enum { CV_GOV_ROOM_SKIP = 6u, CV_GOV_ROOM_DOWN_US = RM_FLIP_US + 200u, CV_GOV_RO
    the game, and FG never came back; then a change of the pair's slots did the same to the first probe: back after 38 s). */
 #define CV_GOV_FLOOR_US 34757u   /* 30 fps and the felt margin: below it the game feels slow and the net sees large steps */
 static uint32_t cv_gov_free;
-static int cv_gov_worth(uint32_t with_us, uint32_t off_us, uint32_t mult, uint32_t vb_us)
+static int cv_gov_shows(uint32_t with_us, uint32_t off_us, uint32_t mult, uint32_t vb_us)   /* a quarter more frames than without FG */
 {
     uint32_t shown = with_us / mult > vb_us ? with_us / mult : vb_us;
-    return (with_us <= CV_GOV_FLOOR_US || with_us * 12u <= off_us * 13u) && shown * 5u <= off_us * 4u;   /* or slow by itself */
+    return shown * 5u <= off_us * 4u;
+}
+static int cv_gov_worth(uint32_t with_us, uint32_t off_us, uint32_t mult, uint32_t vb_us)
+{
+    return (with_us <= CV_GOV_FLOOR_US || with_us * 12u <= off_us * 13u) && cv_gov_shows(with_us, off_us, mult, vb_us);   /* or slow by itself */
 }
 /* GOVGOAL: what a pair of real and generated frames can show at most: one real frame per mult refreshes, or the player's lock
    when that is slower (us). A game that makes more than that without FG loses nothing to a tier that holds the goal: its
@@ -1261,6 +1265,8 @@ static void cv_gov_sample(uint64_t now, uint32_t dt_us, uint32_t gpu_us, uint32_
     /* WINEND: a slow game in its window without FG is an answer, not a change of the class: the end of the window reads it
        (GOVFREE). In one title every window ended here without a word: 39 fps with FG, 31 without (console 2026-12-22) */
     if (cv_gov_meas && was60 && vb_cls > 60u && goal_us <= t60_us) cv_gov_is60 = 1u;
+    int picked = nm_gov > 1u && vb_cls > 60u && !__atomic_load_n(&cv_gov_planned, __ATOMIC_RELAXED);   /* PICKED: pairs of x3 / x4 */
+    if (picked) cv_gov_is60 = 0u;   /* longer than two refreshes: the goal is their rate, a 60 left over from x2 is no class here */
     if (vb_cls == 60u) cv_gov_free = 0u;
     if (cv_gov_own60_was || cv_gov_free) cv_gov_is60 = 1u;   /* HFR60T: known, not read from the period; GOVFREE: no class */
     if (cv_gov_is60 != was60 && cv_gov_meas && !cv_gov_dear && vb_cls > 60u) {
@@ -1424,7 +1430,10 @@ static void cv_gov_sample(uint64_t now, uint32_t dt_us, uint32_t gpu_us, uint32_
         /* GOVGOAL: the cheaper tier holds the goal and no frame is shown twice: kept at once. And no OFF while the pairs still
            show a quarter more frames than the game alone: only the step to a cheaper tier is judged against the goal */
         int held = kind == 2u && cv_gov_off_us && ex < felt / 2 && !nd && nb >= CV_GOV_OFFW;
-        int pays = cv_gov_off_us && cv_gov_worth((uint32_t)((int32_t)t_nat + with), cv_gov_off_us, mult, vb_us);
+        /* PICKED: the player asked for x3 / x4. A cheaper tier is tried, but the last step is not "off" while the pairs show more
+           (console 2026-12-22: 23 + 69 against 30, tier 1 no help, and FG was off for the session). MULTCAP has x2 for it */
+        int pays = picked && !cv_gov_hfr60_on ? cv_gov_shows((uint32_t)((int32_t)t_nat + with), off_own, mult, vb_us) :
+                   cv_gov_off_us && cv_gov_worth((uint32_t)((int32_t)t_nat + with), cv_gov_off_us, mult, vb_us);
         if (pays && (next == CV_GOV_OFF || next == t)) ours = 0;
         if (nb < CV_GOV_LONG && !held && (!(ours && nb >= CV_GOV_OFFW) || wait_gain)) return;
         cv_gov_trial = 0u;

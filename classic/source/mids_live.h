@@ -60,7 +60,7 @@ static int ml_want(void)
     int ohz = __atomic_load_n(&g_out_hz, __ATOMIC_RELAXED), fm = g_cfg.fg_mult;
     if (!g_canvas_mode || !g_cfg.framegen || g_fg_off || g_ov_only || g_cfg.fps_lock == 20 || ohz < 100) return 0;
     if (fm == FG_MULT_AUTO && __atomic_load_n(&g_slotplan, __ATOMIC_RELAXED)) return 3;
-    if (__atomic_load_n(&g_hfr_60_regime, __ATOMIC_RELAXED) || cv_gov_nm_cap) return 0;
+    if (cv_gov_nm_cap) return 0;
     if (ohz >= 120 && fm == 4) return 3;
     return fm == 3 || fm == 4 || (ohz < 120 && g_cfg.fps_lock == 30 && !g_auto_route) ? 2 : 0;
 }
