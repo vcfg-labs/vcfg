@@ -94,6 +94,7 @@ class TestPluginIni(unittest.TestCase):
 """ + combo + fam + opt + r"""
 // state the cut functions read since: 5043112 (target_hz, multiplier), 4b03191 (force_fg), 7457555 (beta_default), b7de9ad
 static int g_auto_route, g_canvas_mode, g_slotplan, g_adapt_oom_fg_off, g_adapt_oom_safe_prev, g_out_hz = 60;
+static int menu_gv_canvas(void) { return g_canvas_mode; }   /* not a start with FG off in the file */
 static int g_user_reg_mode, g_user_shave_mode, g_reg_deferred, g_beta_ini_set;
 static uint32_t g_edid_crc; static uint64_t g_hz_confirm_until;
 static int beta_default(const char *n) { (void)n; return 0; }
@@ -200,9 +201,31 @@ int main(void) {
         self.assertIn("last 4 wrap 10 now 4", out)
         self.assertIn("pipeline 1 act 0", out)
         self.assertIn("theme 0", out)
+        self.assertIn("menu_off 1 0 fg 0", out)   # Off chosen in the app takes the game out of plugins.ini, as ever
+
+    def test_a_game_switched_off_in_its_own_menu_stays_mapped(self) -> None:
+        # the in-game Off wrote framegen = 0, and the app then took the plugin out of plugins.ini: no menu any more, no way back
+        line = lambda text, head: text[text.index(head):text.index("\n", text.index(head))]   # noqa: E731
+        rule = re.search(r"g->menu_off = (!ini_int.*);", APP_MAIN)[1]
+        r = build_run('#include "app.h"\n#include <stdio.h>\n#include <stdlib.h>\n#include <string.h>\n' + function(APP_MAIN, "ini_int")
+                      + "\n".join(["", line(APP_MAIN, "static int hz_sanitize("), line(APP_MAIN, '#define MENU_SAVED "'), line(APP_MAIN, "static int hz_only("), ""]) + r"""
+int main(void) {
+    static const char *f[] = { "framegen = 0\n; per-game profile for X (saved from L3+R3 menu)\n", "framegen=0\nmenu_off=1\n", "framegen=0\n", "framegen = 1\n; per-game profile for X (saved from L3+R3 menu)\n", "overlay=1\n" };
+    for (int i = 0; i < 5; i++) {
+        Game g; memset(&g, 0, sizeof(g)); const char *s = f[i];
+        g.s.fg = ini_int(s, "framegen", 1); g.s.target_hz = 60; g.menu_off = @RULE@;
+        printf("%d%d", g.menu_off, hz_only(&g)); g.testing = TESTING_UNSTABLE; printf("%d ", hz_only(&g));
+    }
+    return 0;
+}
+""".replace("@RULE@", rule), ("-I", str(ROOT / "launcher" / "src"), "-I", str(ROOT / "overlay")))
+        self.assertEqual(r.stdout, "110 110 000 000 000 ")
+        self.assertIn('(saved from L3+R3 menu)\\n", g_title_id);', MAIN)   # what the plugin writes into the file
+        self.assertEqual(APP_MAIN.count("hz_only(g)) ? ov_prx(g)"), 3)       # every list of build_map asks it
+        self.assertIn('if (!s->fg && g->menu_off) {', function(APP_MAIN, "save_settings"))
 
     def test_multiplier_auto_survives_the_app(self) -> None:
-        # Auto (5) is chosen in the game's menu. The app read it as X2, and the next save of anything wrote that (review 4, 14 c)
+        # Auto (5): the app read it as X2, and the next save of anything wrote that (review 4, 14 c)
         app_c = (ROOT / "launcher" / "src" / "app.c").read_text(encoding="utf-8")
         app_h = (ROOT / "launcher" / "src" / "app.h").read_text(encoding="utf-8")
         settings = app_h[app_h.index("#define MULT_AUTO 5"):app_h.index("#define SETTINGS_DEFAULT")]
@@ -219,7 +242,7 @@ int main(void) {
     return 0;
 }
 """)
-        self.assertEqual(r.stdout.split("\n")[:2], ["22234522 2>3 3>4 4>2 5>2 2>4 3>2 4>3 5>4", "AUTO 120 100 60"])
+        self.assertEqual(r.stdout.split("\n")[:2], ["22234522 2>3 3>4 4>5 5>2 2>5 3>2 4>3 5>4", "AUTO 120 100 60"])
         opt = (ROOT / "classic" / "source" / "opt_status.h").read_text(encoding="utf-8")
         self.assertIn("#define FG_MULT_AUTO 5 ", opt)   # the same number in the plugin
 

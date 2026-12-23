@@ -48,6 +48,12 @@ CASES = [
     ("s.render_mode = 3; s.rm_boot = 3; s.rm = OPT_RM_NONE;", "RENDER", "INERT", "does not work in this game, set Off"),
     ("s.render_mode = 2; s.rm_boot = 3; s.rm = OPT_RM_UNSEEN;", "RENDER", "READY", "restart the game to use it"),   # not live there
     ("s.render_mode = 0; s.rm_boot = 0; s.rm = OPT_RM_BACK;", "RENDER", "OFF", ""),
+    # a native 60 fps game at 60 Hz: what to do, not the plugin's own reason ("SAFE 60FPS NATIVE")
+    ('opt_norm_reason(s.fg_why, sizeof(s.fg_why), "INERT: SAFE 60FPS NATIVE");', "FG", "INERT", "60 fps game: set 120 Hz"),
+    ('opt_norm_reason(s.fg_why, sizeof(s.fg_why), "60FPS NATIVE (FG OFF)");', "FG", "INERT", "60 fps game: set 120 Hz"),
+    ('opt_norm_reason(s.fg_why, sizeof(s.fg_why), "INERT: SAFE 60FPS NATIVE"); s.out_hz = 120;', "FG", "INERT", "60 fps game"),
+    ('opt_norm_reason(s.fg_why, sizeof(s.fg_why), "INERT: RES 1280x720");', "FG", "INERT", "res 1280x720"),
+    ("s.native60 = 1; s.fg_path = 0;", "FG", "INERT", "60 fps game: set 120 Hz"),
     # FPS lock at its default: a cap where the display could show more and no pairs are made
     ("s.framegen = 0; s.out_hz = 120;", "LOCK", "ACTIVE", "caps the game at 60"),
     ("s.framegen = 0; s.out_hz = 60;", "LOCK", "OFF", ""),

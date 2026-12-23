@@ -97,7 +97,7 @@ def run_c(name: str, code: str) -> str:
 def build_runtime_harness() -> str:
     cfg_struct = MAIN_C[MAIN_C.index("typedef struct {\n    int framegen;"):MAIN_C.index("} fg_config_t;") + len("} fg_config_t;")]
     fn_vov_ready = "\n".join(extract_func(MAIN_C, f) for f in (
-        "static int osd_alone(void)", "static int fg_next_start(void)", "static void *menu_memory(size_t sz, size_t align, long *phys)\n{", "static int vov_ready(void)"))
+        "static int osd_alone(void)", "static int fg_next_start(void)", "static int menu_gv_canvas(void)", "static void *menu_memory(size_t sz, size_t align, long *phys)\n{", "static int vov_ready(void)"))
     fn_overlay_label = extract_func(MAIN_C, "static const char *overlay_label(int ov)")
     fn_vov_row = extract_func(MAIN_C, "static void vov_row(VovMenu *m,")
     fn_cv_osd_want = extract_func(MAIN_C, "static int cv_osd_want(void)")

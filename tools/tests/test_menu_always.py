@@ -363,6 +363,12 @@ static int run(const Start *s)
     CK(opt_wants_restart(opt_row_stat(&o, OPT_ROW_MULT)) == (s->restart == 1));
     if (s->restart) CK(!strcmp(opt_fg(&o).why, s->restart == 1 ? "restart the game to use it" : "failed twice, restart to try again"));
     CK(g_prof_fg_none == (s->restart == 1) && g_cc_iolazy == (s->restart == 1));
+    {   /* "Game vectors": the canvas setting also in a start without FG, the next one begins with the canvas (console: Off with cv_gv = 1) */
+        fg_config_t x = g_cfg;
+        menu_adjust_row(&x, OPT_ROW_GV, 1);
+        const int canvas = g_canvas_mode || fg_next_start();
+        CK((x.cv_gv != g_cfg.cv_gv) == canvas && (x.game_vectors != g_cfg.game_vectors) == !canvas);
+    }
     if (s->restart == 1) {                                  /* switched on and saved, 120 Hz too: until that restart the game keeps its own pace */
         const int was = read_mode_raw();
         CK(was == (g_ov_only ? 8 : 0));

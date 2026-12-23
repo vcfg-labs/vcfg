@@ -464,7 +464,7 @@ static const char *settings_row_guide(int row, int game)
     case 6: return "LOW LATENCY: a shorter frame queue while the game has spare time.";
     case 7: return "FG VERSION: AUTO (L3 neural canvas), L3 (sharp neural canvas) or 2.37 (lightweight x2 tier; x3/x4 use L3 on canvas).";
     case 8: return "REFRESH RATE: 60, 100 or 120 Hz HDMI output. Applied in game only (15 s auto-revert if unsupported).";
-    case 9: return "MULTIPLIER: X2 (60), X3 (90/100) or X4 (120 FPS). X3/X4: L3 canvas only (classic caps at X2).";
+    case 9: return "MULTIPLIER: X2 (60), X3 (90/100), X4 (120 FPS) or AUTO. X3/X4: L3 canvas only (classic caps at X2).";
     default: return game ? "PIPELINE CONTROL: AUTO, or your CUSTOM 05 DEV profile (Triangle opens it)." : "THEME: dark or light app theme.";
     }
 }
@@ -1188,9 +1188,8 @@ static void change(Settings *s, int row, int dir)
         break;
     }
     case 9: {
-        // X2, X3, X4 round. AUTO comes from the game's menu (it needs a file of the plugin): kept, but not offered here
-        int m = s->fg_mult == MULT_AUTO ? (dir > 0 ? 4 : 5) : s->fg_mult >= 3 && s->fg_mult <= 4 ? s->fg_mult : 2;
-        s->fg_mult = dir > 0 ? (m == 4 ? 2 : m + 1) : (m == 2 ? 4 : m - 1);
+        int m = s->fg_mult >= 3 && s->fg_mult <= MULT_AUTO ? s->fg_mult : 2;   // X2, X3, X4, AUTO, as the in-game menu
+        s->fg_mult = dir > 0 ? (m == MULT_AUTO ? 2 : m + 1) : (m == 2 ? MULT_AUTO : m - 1);
         break;
     }
     }

@@ -2191,6 +2191,10 @@ static int fg_next_start(void)   // MENU: started without frame generation: swit
 {
     return g_boot_fg_off && osd_alone();
 }
+static int menu_gv_canvas(void)   // the row "Game vectors" is the canvas setting; in a start without FG that of the next start, which begins with the canvas
+{
+    return g_canvas_mode || fg_next_start();
+}
 static volatile int g_vov_state;   // 0 not tried, 2 allocating, 1 ready, -1 no memory
 static volatile int g_vov_req;     // canvas mode: submit/pad thread asks io_thread to run vov_ready() off the submit path
 static const uint8_t *g_vov_pal, *g_vov_pix;
@@ -2420,7 +2424,7 @@ static void osd_build_slot(uint8_t *osd_mem, uint32_t *xy_out, uint32_t *wh_out,
         if (VIS(OPT_ROW_SHARP)) vov_row(&m, "Sharpness", VOV_SEGMENTS, 0, c.sharpness, "");
         if (VIS(OPT_ROW_AA)) vov_row(&m, "Anti-aliasing", VOV_TEXT, 0, 0, c.upscale <= 0 ? "Off" : (c.upscale == 1 ? "Light" : "Strong"));
         vov_row(&m, "FPS counter", VOV_TEXT, 0, 0, overlay_label(c.overlay));
-        if (VIS(OPT_ROW_GV)) vov_row(&m, "Game vectors", VOV_TOGGLE, g_canvas_mode ? c.cv_gv : c.game_vectors, 0, "");
+        if (VIS(OPT_ROW_GV)) vov_row(&m, "Game vectors", VOV_TOGGLE, menu_gv_canvas() ? c.cv_gv : c.game_vectors, 0, "");
         if (VIS(OPT_ROW_HUD)) vov_row(&m, "HUD protection", VOV_TOGGLE, c.hud_protect > 0, 0, "");
         char lock[16]; snprintf(lock, sizeof(lock), "%d", c.fps_lock);
         vov_row(&m, "FPS lock", VOV_TEXT, 0, 0, lock);
@@ -9142,7 +9146,7 @@ static void opt_state_now(const fg_config_t *c, OptState *s)
 {
     memset(s, 0, sizeof(*s));
     s->framegen = c->framegen; s->preset = c->preset; s->sharpness = c->sharpness; s->upscale = c->upscale;
-    s->hud_protect = c->hud_protect; s->game_vectors = g_canvas_mode ? c->cv_gv : c->game_vectors; s->fps_lock = c->fps_lock; s->below30 = c->below30;
+    s->hud_protect = c->hud_protect; s->game_vectors = menu_gv_canvas() ? c->cv_gv : c->game_vectors; s->fps_lock = c->fps_lock; s->below30 = c->below30;
     s->shallow_queue = c->shallow_queue; s->post_mid = g_cfg.post_mid; s->present_copy = g_cfg.present_copy;
     s->started = g_flips >= INJECT_AFTER_FLIPS || g_vo_submit_flips >= INJECT_AFTER_FLIPS;
     s->crisis_native = __atomic_load_n(&g_crisis_release_done, __ATOMIC_ACQUIRE) && g_mbuf_state < 0 && g_work == NULL;
@@ -15728,7 +15732,7 @@ static void menu_adjust_row(fg_config_t *c, int row, int dir)
     case OPT_ROW_SHARP: c->sharpness += dir * 5; if (c->sharpness < 0) c->sharpness = 0; if (c->sharpness > 100) c->sharpness = 100; break;
     case OPT_ROW_AA: c->upscale = (c->upscale + (dir > 0 ? 1 : 2)) % 3; break;
     case OPT_ROW_COUNTER: c->overlay = (c->overlay + (dir > 0 ? 1 : 8)) % 9; break;
-    case OPT_ROW_GV: if (g_canvas_mode) c->cv_gv = !c->cv_gv; else c->game_vectors = !c->game_vectors; break;
+    case OPT_ROW_GV: if (menu_gv_canvas()) c->cv_gv = !c->cv_gv; else c->game_vectors = !c->game_vectors; break;
     case OPT_ROW_HUD: c->hud_protect = !(c->hud_protect > 0); break;
     case OPT_ROW_LOCK: c->fps_lock = fps_lock_next(c->fps_lock, dir); break;
     case OPT_ROW_FORCE:   // FORCEFG: FG on a native 60 fps game, paced to 30 (the player's lock path: forcefg_sync in

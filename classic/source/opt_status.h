@@ -19,6 +19,7 @@
 #pragma once
 #include <stdint.h>
 #include <stdio.h>
+#include <string.h>
 #include "pace_policy.h"
 
 enum { OPT_ROW_FG, OPT_ROW_FG_VER, OPT_ROW_HZ, OPT_ROW_MULT, OPT_ROW_MODE, OPT_ROW_SHARP, OPT_ROW_AA, OPT_ROW_COUNTER,
@@ -215,9 +216,10 @@ static inline OptStat opt_fg(const OptState *s)
     if (s->fg_next) return opt_stat(OPT_READY, s->fg_next == 2 ? "crashed before, play on a minute" : "restart the game to use it");
     if (s->fg_retry) return opt_stat(OPT_LIMITED, "failed twice, restart to try again");
     if (s->lock_late) return opt_stat(OPT_READY, "starts in about 10 seconds");
+    if (strstr(s->fg_why, "60fps native")) return opt_stat(OPT_INERT, hfr_ok ? "60 fps game" : "60 fps game: set 120 Hz");   // refused at frame 120, or taken later
     if (s->fg_why[0]) return opt_stat(OPT_INERT, s->fg_why);
     if (s->crisis_native) return opt_stat(OPT_OFF, "native: memory crisis");
-    if (s->native60) return opt_stat(OPT_INERT, "60 fps game");
+    if (s->native60) return opt_stat(OPT_INERT, "60 fps game: set 120 Hz");
     if (!s->started) return opt_stat(OPT_READY, "starting");
     if (s->gov_off) return opt_stat(OPT_READY, "paused, the GPU is full here");
     if (!s->fg_path) return opt_stat(OPT_READY, "waiting for buffers");

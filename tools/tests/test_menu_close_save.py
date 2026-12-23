@@ -67,6 +67,7 @@ static uint64_t sceKernelGetProcessTime(void) { return g_now; }
 static void menu_combo_name(uint32_t c, char *o, size_t n) { (void)c; snprintf(o, n, "L3+R3"); }
 static void tile_hotkey(int d) { (void)d; }
 static int cv_osd_pipeline_ok(void) { return g_overlay_ok; }
+static int menu_gv_canvas(void) { return g_canvas_mode; }   /* not a start with FG off in the file */
 static int cv_menu_can_open(int *w) { (void)w; return 1; }
 static int osd_alone(void) { return 0; }   /* MENU: frames are generated (the other starts: test_menu_always.py) */
 static volatile int g_fg_decided = 1;
