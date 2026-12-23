@@ -1107,7 +1107,7 @@ static int g_auto_route __attribute__((unused)) = 0;   /* BETAFIX5: fg_path AUTO
 static int g_cls_auto __attribute__((unused)) = 0;     /* BETAFIX5: classic 2.36 reached by AUTO (memo / classic list) */
 static int g_pro_auto __attribute__((unused)) = 0;     /* PROPATH: a Pro start under FG PATH AUTO (canvas first, classic 2.36 its fallback) */
 static int g_fg60_left __attribute__((unused)) = 0;   /* fg60 left FG for native 60: FG returns only after 8 s at 30 */
-static volatile int g_fg60_hold __attribute__((unused)) = 0;   /* fg60 HOLD: no generated frames, the game's own rate watched. Bit 1: a pause of uncap_auto.h */
+static volatile int g_fg60_hold __attribute__((unused)) = 0;   /* fg60 HOLD: no generated frames, the game's own rate watched. Bit 0: fg60, bit 1: a pause of uncap_auto.h; each changes only its own */
 static volatile uint32_t g_io_gate __attribute__((unused)) = 0;
 static volatile int g_mem_hibernating;
 #ifndef LATE60_NOW_US
@@ -2648,7 +2648,7 @@ static int native60_take(void)
     if (seen & 4u) {   // fg60's LEAVE state: FG comes back after >= 8 s at 12..40 fps, as fg60 would have left
         g_fg60_left = 1;
         g_late60_30_wins = 0;
-        __atomic_store_n(&g_fg60_hold, 0, __ATOMIC_RELEASE);
+        __atomic_fetch_and(&g_fg60_hold, ~1, __ATOMIC_ACQ_REL);
     }
     return 1;
 }
@@ -8170,6 +8170,7 @@ static void lock_hold(int32_t handle, uint32_t flips)
     uint32_t ohz = (uint32_t)__atomic_load_n(&g_out_hz, __ATOMIC_RELAXED), q8 = refresh_period_q8();
     int paired = g_lk.pair != 0u, fits = lock * n >= ohz;   // fits: the pair itself takes as long as the lock asks for
     if (g_lk.want && !paired) g_lk.tight = 60u;
+    else if (n == 1u && g_lk.tight) g_lk.tight--;   // no pairs are asked for: over after 60 frames
     g_lk.pair = g_lk.want = 0u;
     g_lk.at = 0ull;
     if (!g_freq || flips <= INJECT_AFTER_FLIPS || (fits && (n == 1u || !g_lk.tight))) { g_lk.next = 0ull; return; }
@@ -8204,6 +8205,7 @@ static void lock_even(void)
 {
     uint64_t now = sceKernelGetProcessTimeCounter(), at = g_lk.at, own = now - at, e = g_lk.even;
     if (!at || now < at || !g_freq) return;
+    if (own > g_lk.next - at) return;   // longer than the lock's own period (a load, the console's sleep): nothing to wait for, and nothing to learn
     g_lk.even = !e ? own : own > e ? e + (own - e) / 4u : e - (e - own) / 64u;
     if (own < e && at + e + e / 8u < g_lk.next) cc_wait_until(at + e);
 }
@@ -8469,7 +8471,7 @@ static void hz_sync_timing_for_out(int hz)
         __atomic_store_n(&cv_need_cold, 1, __ATOMIC_RELEASE);
     }
     if (hz >= 100 && g_detected_60fps) {
-        __atomic_store_n(&g_fg60_hold, 0, __ATOMIC_RELEASE);
+        __atomic_fetch_and(&g_fg60_hold, ~1, __ATOMIC_ACQ_REL);
         __atomic_store_n(&g_hfr_60_regime, 1, __ATOMIC_RELEASE);
         if (strncmp(g_inert_reason, "60FPS NATIVE", 12) == 0) g_inert_reason[0] = 0;
         uint32_t gl = g_gv_letters_base;
@@ -11061,11 +11063,14 @@ static int late60_can_start(void)
 // FPS LOCK, tick, every 0.5 s window: the lock has gone under 60 or back while the game runs.
 //  * under 60 on a game that was taken for a native 60: with the canvas (or the classic engine) still set up its pairs start
 //    at once. Without (frame 120 gave the memory back) they come with the late start, which needs 8 s at 12..40 fps: the
-//    game is held at 30 for it (g_lock_late), for LOCK_LATE_WINS windows at most.
+//    game is held at 30 for it (g_lock_late), for LOCK_LATE_WINS windows at most. When the late start was waiting for the
+//    game to stop allocating, once more after it has.
 //  * back to 60, or a safety block: the native 60 is taken again.
+// And the output has gone to 100 / 120 Hz: a native 60 game that frame 120 refused gets its pairs too. Nothing is held for
+// that, the late start comes after the same 8 s, at 60 fps.
 static void lock60_sync(void)
 {
-    static int was;
+    static int was, started, busy, fast;   // started: a late start was asked for here
     int on = lock_keeps60(0u);
     if (was && !on && !fg_forced() && native60_take()) lg("FPS LOCK: %d: the native 60 fps are taken again -> FrameGen off\n", player_lock());
     was = on;
@@ -11078,9 +11083,29 @@ static void lock60_sync(void)
     }
     uint32_t lf = g_cv_scanout_fmt ? g_cv_scanout_fmt : g_attr.format;
     // not "on": the reason frame 120 leaves in this state begins with INERT as well, and is no safety block
-    int late = player_lock() < FPS_LOCK_MAX && g_cfg.framegen && !g_fg_off && g_detected_60fps && g_inject_on == 0 && g_ladder_native60 && !hfr_allows_60fps_fg() && late60_can_start() &&
-               late60_gate(g_late60_flag, late60_scope_ok(g_is_neo > 0, g_bw, g_bh, g_fmt_supported, g_t_dfmt, lf));
-    __atomic_store_n(&g_lock_late, !late ? 0 : g_lock_late < LOCK_LATE_WINS ? g_lock_late + 1 : LOCK_LATE_WINS, __ATOMIC_RELEASE);
+    int can = g_cfg.framegen && !g_fg_off && g_detected_60fps && g_inject_on == 0 && g_ladder_native60 && late60_can_start() &&
+              late60_gate(g_late60_flag, late60_scope_ok(g_is_neo > 0, g_bw, g_bh, g_fmt_supported, g_t_dfmt, lf));
+    int late = can && player_lock() < FPS_LOCK_MAX && !hfr_allows_60fps_fg();
+    int quiet = late60_alloc_quiet_now() && !__atomic_load_n(&g_mem_hibernating, __ATOMIC_ACQUIRE);
+    int wins = !late ? 0 : g_lock_late < LOCK_LATE_WINS ? g_lock_late + 1 : busy && quiet ? 1 : LOCK_LATE_WINS;
+    if (wins < LOCK_LATE_WINS || !late) busy = !quiet;
+    __atomic_store_n(&g_lock_late, wins, __ATOMIC_RELEASE);
+    uint32_t own = __atomic_load_n(&g_osd_real_fps_x10, __ATOMIC_ACQUIRE);
+    int hz = can && __atomic_load_n(&g_out_hz, __ATOMIC_RELAXED) >= 100 && !__atomic_load_n(&g_hz_confirm_until, __ATOMIC_ACQUIRE);
+    fast = hz && quiet && own >= 480u && own <= 750u ? fast + 1 : 0;
+    if (fast >= LATE60_MIN_30_WINS && __atomic_exchange_n(&g_late60_done, 1, __ATOMIC_ACQ_REL) == 0) {
+        __atomic_store_n(&g_late60_req, 1, __ATOMIC_RELEASE);
+        lg("LADDER: native 60 (%u.%u fps) and the output is at %d Hz now -> starting late canvas ladder\n", own / 10u, own % 10u, __atomic_load_n(&g_out_hz, __ATOMIC_RELAXED));
+        STAGE("LADDER: native 60 and the output is at %d Hz now -> starting late canvas ladder", __atomic_load_n(&g_out_hz, __ATOMIC_RELAXED));
+    }
+    if (late || hz) started = 1;
+    else if (started && g_inject_on == 8 && g_mbuf_state == 1) {   // and has come: it is a native 60 game all the same, for the way back to 60 or to 60 Hz
+        started = 0;
+        if (!lock_keeps60(4u)) {
+            __atomic_fetch_or(&g_forcefg_seen, 4u, __ATOMIC_ACQ_REL);
+            (void)native60_take();
+        }
+    }
 }
 // Post-process budget, once per STAT window (post_budget.h). The detector runs while frames are generated (mode 8,
 // more than half of the last 0.25 s) with the menu closed, never in canvas mode (its GPU governor owns the post);
@@ -11235,17 +11260,17 @@ static void tick(uint32_t n, uint32_t handle, uint32_t index, uint32_t mode)
             setup = forcefg_fg60_setup(setup, forced);   // FORCEFG: no HOLD, no LEAVE
             int fa = fg60_step(&f60, setup, sm_rfps, cur_rfps);   // START on the smoothed rate, KEEP on the raw one
             if (fa == FG60_HOLD && f60.wins == 1) {
-                __atomic_store_n(&g_fg60_hold, 1, __ATOMIC_RELEASE);
+                __atomic_fetch_or(&g_fg60_hold, 1, __ATOMIC_ACQ_REL);
                 lg("fg60: game delivers %.1f fps of its own with FG set up (flip %u) -> FG held off, watching 5 s\n", rfps, n);
             } else if (fa == FG60_RESUME) {
-                __atomic_store_n(&g_fg60_hold, 0, __ATOMIC_RELEASE);   // the canvas sees the seq gap: its next frame is cold
+                __atomic_fetch_and(&g_fg60_hold, ~1, __ATOMIC_ACQ_REL);   // the canvas sees the seq gap: its next frame is cold
                 lg("fg60: game at %.1f fps (< 53) -> FG on again (flip %u)\n", rfps, n);
             } else if (fa == FG60_LEAVE) {
                 g_detected_60fps = 1;   // the native-60 state: want_fg 0, the canvas stays resident for the way back
                 snprintf(g_inert_reason, sizeof(g_inert_reason), "60FPS NATIVE (FG OFF)");
                 g_fg60_left = 1;
                 g_late60_30_wins = 0;
-                __atomic_store_n(&g_fg60_hold, 0, __ATOMIC_RELEASE);
+                __atomic_fetch_and(&g_fg60_hold, ~1, __ATOMIC_ACQ_REL);
                 lg("fg60: game held >= 53 fps for 5 s with FG set up -> native 60 (FG off); FG comes back after >= 8 s at 12..40 fps\n");
                 STAGE("fg60: native 60 after FG set-up at flip %u (%.1f fps)", n, rfps);
                 vn_event(VN_LADDER_NATIVE_60, 1u, 0);

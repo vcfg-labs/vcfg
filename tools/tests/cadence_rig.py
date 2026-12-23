@@ -556,6 +556,7 @@ int main(int argc, char **argv)
     int64_t grid = 0, last_hook = 0;
     uint32_t gov_seen[2] = { 0u, 0u }, gov_changes = 0u, reg_changes = 0u;
     int reg_seen = 0;
+    const int fg_until = (int)A("fg_until", -1);
     T = 1000000;
     for (int k = 0; k < frames; k++) {
         if (lim && k >= limit_from) { if (T < grid + lim) advance_to(grid + lim); grid = (T - (grid + lim) < 1000000) ? grid + lim : T; }
@@ -569,6 +570,7 @@ int main(int argc, char **argv)
             g_cpu_ema_us = g_cpu_ema_us ? (g_cpu_ema_us * 7u + (uint32_t)us) / 8u : (uint32_t)us;
         }
         handed[k] = T;
+        if (k == fg_until) fg_on = 0;            /* generation goes off, the output and the lock stay */
         cur_frame = k; cur_game_ns = (int64_t)(gpu_us[k] * 1000);
         if (early) push_game_job(k % nbuf_game);
         if (vout) g_vo_submit_flips++; else g_flips++;
@@ -589,8 +591,8 @@ int main(int argc, char **argv)
     for (int k = 0; k < frames; k++)
         printf("G %d %lld %lld %lld %u %u %u %llu\n", k, (long long)content[k], (long long)handed[k], (long long)done_t[k],
                plan_log[k][0], plan_log[k][1], plan_log[k][2], (unsigned long long)due_log[k]);
-    printf("E stall_us %llu qpeak %d over %u regime %d busy %u c236 %u c236_in %u gov %u reg_changes %u sub %u\n", (unsigned long long)(stall_ns / 1000), qpeak,
-           over_n, g_hfr_60_regime, busy_skips, c236_n, c236_in, gov_changes, reg_changes, g_last_sub_mult);
+    printf("E stall_us %llu qpeak %d over %u regime %d busy %u c236 %u c236_in %u gov %u reg_changes %u sub %u tight %u\n", (unsigned long long)(stall_ns / 1000), qpeak,
+           over_n, g_hfr_60_regime, busy_skips, c236_n, c236_in, gov_changes, reg_changes, g_last_sub_mult, @TIGHT@);
     return 0;
 }
 """
@@ -663,6 +665,7 @@ def source(root: pathlib.Path = ROOT) -> str:
         "@MAIN_FUNCS@": "\n".join(fns), "@MAIN_EXTRA@": "", "@TICK@": tick,
         "@SETUP@": 'g_slotplan = (int)A("slotplan", 0);' if canvas_pair and planner else "",
         "@LOCK_DEFAULT@": "60" if lock else "30",             # what a config without the key means in that tree
+        "@TIGHT@": "g_lk.tight" if lock and "tight" in m else "0u",
         "@LOCK_HOLD@": "if (!vout) lock_hold(1, g_flips);" if lock else "", "@LOCK_VO@": "lock_hold(handle, vf);" if lock else "",
         "@GNM_NATIVE@": "if (g_canvas_mode) {\n" + block(m, "                if (n == 0) {\n", fi).replace("return rc0;", "return;") + "\n    }",
         "@GNM_CANVAS@": gnm_canvas, "@GNM_CLASSIC_SLOTS@": classic_slots, "@GNM_TAIL@": gnm_tail,
