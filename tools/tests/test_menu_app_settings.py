@@ -96,7 +96,7 @@ class TestPluginIni(unittest.TestCase):
 static int g_auto_route, g_canvas_mode, g_slotplan, g_adapt_oom_fg_off, g_adapt_oom_safe_prev, g_out_hz = 60;
 static int menu_gv_canvas(void) { return g_canvas_mode; }   /* not a start with FG off in the file */
 static int g_user_reg_mode, g_user_shave_mode, g_reg_deferred, g_beta_ini_set;
-static uint32_t g_edid_crc; static uint64_t g_hz_confirm_until;
+static uint32_t g_edid_crc; static uint64_t g_hz_confirm_until; static int g_hz_last_err;
 static int beta_default(const char *n) { (void)n; return 0; }
 static int hz_is_confirmed(uint32_t crc, int hz) { (void)hz; (void)crc; return 1; }
 static void hz_flush_confirm_save_io(void) {}

@@ -64,7 +64,8 @@ CASES = [
     ("s.target_hz = 120; s.out_hz = 60; g_hz_apply_req = 1; PENDING", "HZ", "READY", "press x to switch"),
     ("s.target_hz = 120; s.out_hz = 120; g_menu_open = 1; g_cfg.target_hz = 60; PENDING", "HZ", "READY", "press x to switch"),
     ("s.target_hz = 60; s.out_hz = 60; g_hz_apply_req = 1; PENDING", "HZ", "OFF", ""),
-    ("s.target_hz = 120; s.out_hz = 60; s.hz_err = 1; PENDING", "HZ", "INERT", "display unsupported"),
+    ("s.target_hz = 120; s.out_hz = 60; s.hz_err = 1; PENDING", "HZ", "INERT", "display refused, x asks again"),   # was "display unsupported": seen on one that had run 120 Hz minutes before
+    ("s.target_hz = 120; s.out_hz = 60; s.hz_err = 2; PENDING", "HZ", "READY", "not set at start, x tries it"),
 ]
 PENDING = re.search(r"    (s->hz_pending = .*;)\n", MAIN)[1]
 BROKEN = [

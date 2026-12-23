@@ -24,7 +24,7 @@
 #define MR_HOLD_US 2000000ull
 #define MR_SEEN_US 300000ull      // the message: three frames of the game, or this long
 #define MR_GPU_US 200000ull       // the last generated frame on the GPU
-#define MR_STILL_US 2000000ull    // 60 Hz read without a break for this long: a display needs a moment for a new picture
+#define MR_STILL_US 2000000ull    // 60 Hz read without a break for this long: the link and its copy protection were seen to settle 0.2 s before the call
 #define MR_STILL_MAX_US 6000000ull
 #define MR_IDLE_US 500000ull      // the last flips
 #define MR_WAIT_US 10000000ull    // the game's thread waits no longer than this, also when the system never ends the program
@@ -132,13 +132,14 @@ static void mr_go(uint64_t now)
     int32_t r = -1;
     if (rest && !saving) {
         ua_restarts();
+        hz_try_over(0, 1);
         STAGE("MENU RESTART: starting /app0/eboot.bin");
         lg_drain();
         if (g_log) fflush(g_log);
         r = sceSystemServiceLoadExec("/app0/eboot.bin", NULL);
         lg("MENU RESTART: the system answered 0x%08x\n", (unsigned)r);
     }
-    __atomic_store_n(&g_hz_apply_req, r < 0 && hz > 60, __ATOMIC_RELEASE);   // the save asked for the rate again: not in a game that is ending
+    __atomic_store_n(&g_hz_apply_req, r < 0 && hz > 60 ? HZ_ASKED : 0, __ATOMIC_RELEASE);   // the save asked for the rate again: not in a game that is ending
     if (r >= 0) return;   // the game's thread goes on waiting, MR_WAIT_US at most: this program ends here
     __atomic_store_n(&g_mr_hold_until, 0ull, __ATOMIC_RELEASE);
     rm_wanted(0);

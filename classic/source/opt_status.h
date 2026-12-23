@@ -170,7 +170,7 @@ typedef struct {
         out_hz,          // live HDMI output rate: 60, 100 or 120 (0 -> 60 in host tests)
         eff_mult,        // effective generated multiplier: 2, 3 or 4
         hz_pending,      // menu edit differs from live HDMI rate (waiting for X APPLY)
-        hz_err,          // display rejected the requested 100/120 Hz mode
+        hz_err,          // 1: the display refused the 100/120 Hz mode, 2: this start did not ask it (another display, or the last time failed)
         hz_confirm_s,    // seconds left in 15s HDMI confirmation window (0 = confirmed / 60 Hz)
         cv_gv_state,     // Canvas GV state: 0 none/not found, 1 searching, 2 verifying, 3 locked, 4 camera vectors
         c236_oom,        // 1: 2.36 tier FlexibleMemory alloc failed (menu shows 2.37 unavailable -> l3)
@@ -397,7 +397,8 @@ static inline OptStat opt_hz(const OptState *s)
     if (s->hz_confirm_s > 0) return opt_stat(OPT_READY, "x keep / o 60 hz");
     if (s->hz_pending) return opt_stat(OPT_READY, "press x to switch");
     if (thz <= 60) return opt_stat(OPT_OFF, ohz > 60 ? "press x for 60 hz" : "");
-    if (s->hz_err) return opt_stat(OPT_INERT, "display unsupported");
+    if (s->hz_err == 2) return opt_stat(OPT_READY, "not set at start, x tries it");
+    if (s->hz_err) return opt_stat(OPT_INERT, "display refused, x asks again");
     if (!s->started) return opt_stat(OPT_READY, "applies in game");
     if (ohz == thz) return opt_stat(OPT_ACTIVE, ohz == 120 ? "120 hz rgb 24b" : "100 hz rgb 24b");
     return opt_stat(OPT_READY, "press x to switch");

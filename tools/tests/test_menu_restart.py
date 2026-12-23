@@ -295,10 +295,10 @@ M = [
     ("taken for a death", "    ua_restarts();\n", ""),
     ("nothing is said, the menu stays", '    mr_say("RESTARTING THE GAME");\n', ""),
     ("a refusal is not said", '    mr_say(saving ? "SAVING, WAIT" : "RESTART REFUSED: CLOSE + START GAME");\n', ""),
-    ("120 Hz in the game that ends", "r < 0 && hz > 60, __ATOMIC_RELEASE", "hz > 60, __ATOMIC_RELEASE"),
+    ("120 Hz in the game that ends", "r < 0 && hz > 60 ? HZ_ASKED : 0", "hz > 60 ? HZ_ASKED : 0"),
     ("a start that died", "    rm_wanted(1);", "    ;"),
     ("a refusal", "    rm_wanted(0);\n", ""),
-    ("60 Hz after a refusal", "r < 0 && hz > 60, __ATOMIC_RELEASE", "0, __ATOMIC_RELEASE"),
+    ("60 Hz after a refusal", "r < 0 && hz > 60 ? HZ_ASKED : 0", "0"),
 ]
 fail = False
 rc, out = run("restart", MAIN)
