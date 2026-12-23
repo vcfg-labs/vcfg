@@ -19,7 +19,8 @@ enum { RS_DATA = 1,   // two neighbouring int32, 4-byte aligned, outside an inst
        RS_MOVABS,     // the same 8 bytes as the immediate of mov r64, imm64
        RS_IMM,        // two immediates of mov instructions
        RS_QUAD,       // two neighbouring int64
-       RS_READER };   // not a size: the code that reads Unreal 4's render scale (ue_scale.h), alone in its list
+       RS_READER,     // not a size: the code that reads Unreal 4's render scale (ue_scale.h), alone in its list
+       RS_RATE };     // the same for the float of another engine (ue_scale.h, rr_)
 typedef struct {
     uintptr_t w, h;     // addresses of the two values
     uint8_t kind, seg;
@@ -30,8 +31,8 @@ typedef struct { RsCand c[RS_MAX]; uint32_t n, dropped; } RsList;
 
 static const char *rs_kind_name(int k)
 {
-    static const char *n[6] = { "?", "data", "movabs", "imm", "quad", "reader" };
-    return n[k >= 1 && k <= 5 ? k : 0];
+    static const char *n[7] = { "?", "data", "movabs", "imm", "quad", "reader", "rate" };
+    return n[k >= 1 && k <= 6 ? k : 0];
 }
 static uint32_t rs_u32(const uint8_t *p) { uint32_t v; memcpy(&v, p, 4); return v; }
 
@@ -376,6 +377,7 @@ static int rm_reader(const OrbisKernelModuleInfo *mi);
 static void rm_not_written(void);
 static void rm_io(void);
 static int rm_live(void);
+static int rm_rate(const OrbisKernelModuleInfo *mi);
 static void rs_log(const char *fmt, ...) __attribute__((format(printf, 1, 2)));
 static void rs_log(const char *fmt, ...)
 {
@@ -480,6 +482,11 @@ static void rs_boot(void)
         g_rs_ue_read = rm_reader(&mi);
         if (g_rs_fd >= 0) { sceKernelClose(g_rs_fd); g_rs_fd = -1; }
         if (!g_rs_ue_read) STAGE("RENDER MODE: Unreal 4, r.ScreenPercentage %u from the running game", k_rm_pct[g_cfg.render_mode]);
+        return;
+    }
+    if (!g_rs_file && rm_rate(&mi)) {   // another engine that asks for its rate: no size in the game is touched
+        g_rs_cmd.mode = 0;
+        if (g_rs_fd >= 0) { sceKernelClose(g_rs_fd); g_rs_fd = -1; }
         return;
     }
     for (uint32_t s = 0; g_rs_cmd.mode < 4 && s < mi.segmentCount && s < 4u; s++) {

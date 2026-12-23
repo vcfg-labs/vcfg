@@ -173,14 +173,116 @@ static int us_two(uintptr_t at, float a, float b, int prot)   // at: on the 8 by
     if (!(prot & 2)) sceKernelMprotect((void *)at, 8, prot);
     return 1;
 }
+// ANOTHER ENGINE keeps the rate of its render size as one float in a settings object and asks for it for every view:
+//   mov obj, [ptr]; ...; vmovss x, [obj + field]; ...; vmulss x, x, [view + a]
+//   vmaxss x, x, [lowest]; vminss x, x, [highest]; vucomiss last, x; ...; vmovss [view + b], x      (a change makes the targets anew)
+// All of this shape has to be there, with limits that make sense for a rate, and every place that has it has to name the same
+// pointer and field: then the float is written while the game runs, and neither its code nor a size in it is touched.
+typedef struct { uintptr_t ptr; uint32_t field, n, other; float lo, hi; } RrRate;
+static uint32_t rr_mem(const uint8_t *m)   // bytes of a ModR/M with a memory operand and what belongs to it, 0 = a register
+{
+    const uint32_t mod = m[0] >> 6, rm = m[0] & 7u;
+    if (mod == 3u) return 0;
+    return 1u + (rm == 4u) + (mod == 1u ? 1u : mod == 2u || rm == 5u ? 4u : 0u);
+}
+static const uint8_t *rr_vex(const uint8_t *p, uint32_t vv, uint32_t op, uint32_t reg)   // "op reg, ..": its ModR/M, 0 = another instruction. vv: W, vvvv, L, pp
+{
+    const uint8_t *m = p[0] == 0xC5u && p[1] == (0x80u | vv) ? p + 2 : p[0] == 0xC4u && (p[1] & 0x9Fu) == 0x81u && p[2] == vv ? p + 3 : 0;
+    return m && m[0] == op && (m[1] >> 3 & 7u) == reg ? m + 1 : 0;
+}
+static uint32_t rr_const(const uint8_t *p, int (*readable)(uintptr_t va, size_t len))   // the float that "op x, x, [rip + d32]" at p names
+{
+    const uintptr_t t = (uintptr_t)p + 8u + (uintptr_t)(intptr_t)(int32_t)rs_u32(p + 4);
+    return readable(t, 4) ? rs_u32((const uint8_t *)t) : 0u;
+}
+// p: a vmaxss with a constant. At least 256 bytes on both sides can be read.
+static void rr_site(RrRate *r, const uint8_t *p, uintptr_t wlo, uintptr_t whi, int (*readable)(uintptr_t va, size_t len))
+{
+    const uint32_t x = p[3] >> 3 & 7u, same = (15u - x) << 3 | 2u;   // x, x, ..: vvvv is x
+    if (p[0] != 0xC5u || p[1] != (0x80u | same) || p[8] != 0xC5u || p[9] != p[1] || p[10] != 0x5Du || p[11] != p[3]) return;
+    float lo, hi;
+    uint32_t v = rr_const(p, readable);
+    memcpy(&lo, &v, 4);
+    v = rr_const(p + 8, readable);
+    memcpy(&hi, &v, 4);
+    if (!(lo >= 0.05f && lo < 1.0f && hi >= 1.0f && hi <= 8.0f)) return;
+    if (p[16] != 0xC5u || p[17] != 0xF8u || p[18] != 0x2Eu || p[19] < 0xC0u || ((p[19] & 7u) != x && (p[19] >> 3 & 7u) != x)) return;
+    const uint8_t *m = 0, *mul = 0, *load = 0;
+    for (int d = 20; d < 44 && !m; d++) if ((m = rr_vex(p + d, 0x7Au, 0x11u, x)) != 0 && !rr_mem(m)) m = 0;
+    if (!m) return;
+    for (int d = 5; d <= 11 && !mul; d++) if ((m = rr_vex(p - d, same, 0x59u, x)) != 0 && rr_mem(m) && m + rr_mem(m) == p) mul = p - d;
+    if (!mul) return;
+    for (int d = 8; d <= 40 && !load; d++) if ((m = rr_vex(mul - d, 0x7Au, 0x10u, x)) != 0 && m[0] >> 6 == 2u && (m[0] & 7u) != 4u) load = mul - d;
+    if (!load) return;
+    const uint32_t obj = (m[0] & 7u) | (load[0] == 0xC4u && !(load[1] & 0x20u) ? 8u : 0u), field = rs_u32(m + 1);
+    for (int d = 7; d <= 160; d++) {
+        const uint8_t *q = load - d;
+        const uintptr_t t = q[1] == 0x8Bu ? rs_rip(q) : 0u;
+        if (t < wlo || t >= whi || (t & 7u) || us_reg(q) != obj) continue;
+        if ((field & 3u) || field >= 0x10000u || (r->n && (r->ptr != t || r->field != field))) { r->other++; return; }
+        r->ptr = t; r->field = field; r->lo = lo; r->hi = hi; r->n++;
+        return;
+    }
+    r->other++;
+}
+// The next vmaxss x, x, [rip + d32] byte pair: 5F and a ModR/M of 05, 0D .. 3D. As rs_step, the register left open.
+static const uint8_t *rr_step(const uint8_t *a, const uint8_t *end, uint32_t *mask)
+{
+    const uint64_t op = 0x5F5F5F5F5F5F5F5Full, rm = 0x0505050505050505ull, not_reg = 0xC7C7C7C7C7C7C7C7ull;
+    uint32_t m = 0;
+    __asm__ volatile(
+        "movq %3, %%xmm4\n\tpunpcklqdq %%xmm4, %%xmm4\n\tmovq %4, %%xmm5\n\tpunpcklqdq %%xmm5, %%xmm5\n\t"
+        "movq %5, %%xmm6\n\tpunpcklqdq %%xmm6, %%xmm6\n\t"
+        "1: cmpq %2, %0\n\tjae 2f\n\t"
+        "movdqu (%0), %%xmm0\n\tmovdqu 1(%0), %%xmm1\n\tpand %%xmm6, %%xmm1\n\t"
+        "pcmpeqb %%xmm4, %%xmm0\n\tpcmpeqb %%xmm5, %%xmm1\n\tpand %%xmm1, %%xmm0\n\t"
+        "pmovmskb %%xmm0, %1\n\taddq $16, %0\n\ttestl %1, %1\n\tjz 1b\n\tsubq $16, %0\n\t"
+        "2:"
+        : "+r"(a), "+r"(m) : "r"(end), "r"(op), "r"(rm), "r"(not_reg) : "xmm0", "xmm1", "xmm4", "xmm5", "xmm6", "cc", "memory");
+    *mask = m;
+    return a;
+}
+static int rr_find(RrRate *r, const uint8_t *lo, const uint8_t *hi, uintptr_t wlo, uintptr_t whi, int (*readable)(uintptr_t va, size_t len))   // 1 = found
+{
+    memset(r, 0, sizeof(*r));
+    if (hi - lo < 1024) return 0;
+    for (const uint8_t *a = lo + 256, *end = hi - 256; a < end; a += 16) {
+        uint32_t m = 0;
+        a = rr_step(a, end, &m);
+        if (!m) break;
+        for (int k = 0; k < 16; k++) if (m >> k & 1u) rr_site(r, a + k - 2, wlo, whi, readable);
+    }
+    return r->n && !r->other;
+}
+static volatile float *rr_value(const RrRate *r, int (*readable)(uintptr_t va, size_t len))   // 0 = the object is not made yet, or this is no rate
+{
+    const uintptr_t o = readable(r->ptr, 8) ? __atomic_load_n((const uintptr_t *)r->ptr, __ATOMIC_ACQUIRE) : 0u;
+    if (!o || (o & 7u) || !readable(o + r->field, 4)) return 0;
+    volatile float *v = (volatile float *)(o + r->field);
+    return *v >= 0.25f && *v <= 2.0f && *v >= r->lo && *v <= r->hi ? v : 0;
+}
+static float rr_share(uint32_t pct) { return pct == 67u ? 0.6667f : pct == 83u ? 0.8334f : (float)pct / 100.0f; }   // a hair above: this engine rounds down
 /* end ue scale core */
 
 static const uint8_t *g_us_base;
 static UsRead g_us;
 static int g_us_prot;                        // the rights of the code
-static int g_us_by;                          // how this start changes the value: 0 not yet, 1 the room, 2 the pointers
+static int g_us_by;                          // how this start changes the value: 0 not yet, 1 the room, 2 the pointers, 3 another engine's rate
 static _Alignas(16) volatile float g_us_own[8];     // 2: what the code reads
 static const volatile float *g_us_game;      // the game's own two floats, 0 = not seen
+static RrRate g_rr;                          // g_us_by 3: the other engine's rate
+static float g_rr_own, g_rr_put;             // the game's own rate; what was written last
+static int rr_scan(const OrbisKernelModuleInfo *mi)
+{
+    const uint64_t t0 = sceKernelGetProcessTime();
+    const uint8_t *text = (const uint8_t *)mi->segmentInfo[0].address;
+    uintptr_t wlo = 0, whi = 0;
+    for (uint32_t s = 1; s < mi->segmentCount && s < 4u; s++)
+        if (mi->segmentInfo[s].prot & 2) { wlo = (uintptr_t)mi->segmentInfo[s].address; whi = wlo + mi->segmentInfo[s].size; }
+    const int ok = rr_find(&g_rr, text, text + rs_readable((uintptr_t)text, mi->segmentInfo[0].size, vcfg_va_readable), wlo, whi, vcfg_va_readable);
+    rs_log("render rate: %u places, %u others, field 0x%x, %u us\n", g_rr.n, g_rr.other, g_rr.field, (unsigned)(sceKernelGetProcessTime() - t0));
+    return ok;
+}
 static void us_bytes(uintptr_t at, uintptr_t end)   // up to 32 bytes of code as text: a reader of another shape can be read from a log
 {
     static char t[72];

@@ -26,6 +26,8 @@ J. Ultra Performance (960x540): a place that sizes the scan-out is never asked f
    can be shown; the row says what comes next; a death, no effect, a refusal at half cost half only and the larger sizes stay
    proven; Unreal's reader goes there at once; a 1080p scene with helper targets of 960x540 is no success; the modes 1..3 leave
    the same record as before.
+L. another engine: its render rate is found by the shape of the code around it, all of it; written while the game runs, never a size
+   or its code; the game's own rate comes back with off, after "no effect", and when the player changes it; a half shape is nothing.
 K. Unreal in the running game: another mode, or off, acts within two seconds, the mark first and only the mode the row stays at;
    a start with the row off gets it through the pointer, its code untouched, and off gives every byte back; a death costs the mode
    it had then; without the pointer, or with something else behind it, as before; every other game says "restart".
@@ -215,7 +217,7 @@ static void start(int mode)                           /* plugin_load */
     g_rm_trying = g_ups_auto = 0; g_flips = g_vo_submit_flips = 0; g_tw = g_th = g_td = 0; g_main_w = g_main_h = g_main_draws = g_main_nsizes = g_main_scans = 0;
     g_writes = g_mprotect = g_modlists = 0; g_order[0] = 0;
     g_cfg.render_mode = mode;
-    g_us_by = 0; g_us_game = 0; g_rm_stay = -1; memset((void *)g_us_own, 0, sizeof(g_us_own)); memset(&g_us, 0, sizeof(g_us)); 
+    memset(&g_rr, 0, sizeof(g_rr)); g_rr_own = g_rr_put = 0; g_us_by = 0; g_us_game = 0; g_rm_stay = -1; memset((void *)g_us_own, 0, sizeof(g_us_own)); memset(&g_us, 0, sizeof(g_us)); 
     rm_last_start();
     rs_boot();
     us_boot();
@@ -705,6 +707,61 @@ static void k_live(void)
     CHECK(!memcmp(img, g_img, sizeof(img)) && !g_mprotect && !g_writes && row_ok(3, "restart the game to use it"), "another engine: at the next start");
     start(3); play(60); g_cfg.render_mode = 1; sec(30); sec(30); CHECK(size_at(VAR, 0) == 1280 && row_ok(1, "restart the game to use it"), "and from a mode to another one");
 }
+/* mov rax, [ptr]; vmovss xmm0, [rax + 0x11cc]; vmovss xmm1, [r12 + 0x44]; vmulss xmm0, xmm0, [r12 + 0x40]; vmaxss; vminss; compare; store */
+enum { PTR = DATA + 0x400, OBJ = HEAP + 0x4000 };
+static void rate_site(size_t at, size_t ptr, const char *field)
+{
+    rip(at, "488b05", ptr); put(at + 60, "c5fa1080"); put(at + 64, field); put(at + 68, "c4c17a104c2444" "c4c17a59442440");
+    rip(at + 83, "fa5f05", 0x3400); rip(at + 91, "fa5d05", 0x3404); put(at + 82, "c5"); put(at + 90, "c5");
+    put(at + 98, "c5f82ec8" "7502" "7b34" "c4c17a11442444");
+}
+static void rate_image(void)
+{
+    clean(); image(1, 0); game(VAR, 0, 0, 0); put(0x3400, "cdcccc3d" "00008040");
+    rate_site(0x2400, PTR, "cc110000"); rate_site(0x2600, PTR, "cc110000");
+}
+static volatile float *rate_object(float v) { uintptr_t p = (uintptr_t)(g_img + OBJ); memcpy(g_img + PTR, &p, 8); memcpy(g_img + OBJ + 0x11cc, &v, 4); return (volatile float *)(g_img + OBJ + 0x11cc); }
+static void rate_play(int s, volatile float *v, int follows)
+{
+    for (int i = 0; i < s; i++) {
+        const float q = follows ? *v : 1.0f;
+        g_ups.own_w = 1920; g_ups.own_h = 1080; g_tw = 1920; g_th = 1080; g_td = 900; g_scene_w = (uint32_t)(1920 * q); g_scene_h = (uint32_t)(1080 * q);
+        g_sz = 500; g_tz = 40; sec(30);
+    }
+    g_sz = g_tz = 0;
+}
+static void l_rate(void)
+{
+    static const float rate[5] = { 1.0f, 0.8334f, 0.75f, 0.6667f, 0.5f };
+    static const char *works[5] = { "", "it works: the game draws 1600x900", "it works: the game draws 1440x810", "it works: the game draws 1280x720", "it works: the game draws 960x540" };
+    volatile float *v;
+    for (int m = 1; m <= 4; m++) {   /* chosen before the start: the object is made while the game loads */
+        rate_image(); start(m); CHECK(!touched() && g_rm.k == 0 && g_rm_trying && !g_ups_auto && g_rs.c[0].kind == RS_RATE && now().open == 0, "mode %d: on trial, nothing written: %s", m, fs_get(REC));
+        for (int i = 0; i < 5; i++) sec(30);
+        CHECK(!touched(), "no object yet"); v = rate_object(1.0f); sec(30); CHECK(*v == rate[m] && !touched_code() && !places(), "mode %d: %.4f", m, *v);
+        rate_play(60, v, 1); CHECK(row_ok(m, works[m]) && !g_rm_trying && now().ok >> m & 1, "mode %d: %s", m, fs_get(REC));
+        start(m); CHECK(!g_rm_trying && g_rm.n == 1, "proven");
+    }
+    rate_image(); start(0); v = rate_object(1.0f); for (int i = 0; i < 5; i++) sec(30); CHECK(*v == 1.0f && !g_modlists, "off: not even searched");
+    for (int m = 3; m >= 0; m--) { g_cfg.render_mode = m; sec(30); if (m < 3) CHECK(*v != rate[m] && row_ok(m, "changes in the running game"), "mode %d: said, not yet done", m); sec(30); CHECK(*v == rate[m] && now().open == (m ? 0 : -1), "live, mode %d: %.4f", m, *v); if (m) { rate_play(60, v, 1); CHECK(row_ok(m, works[m]), "works: %s", fs_get(REC)); } }
+    CHECK(!touched_code() && !places() && row_ok(0, ""), "off");
+    g_cfg.render_mode = 3; sec(30); sec(30); *v = 0.9f; sec(30); CHECK(*v == 0.9f * 0.6667f, "the player's own setting counts: %.4f", *v); g_cfg.render_mode = 0; sec(30); sec(30); CHECK(*v == 0.9f, "and comes back: %.4f", *v);
+    *v = 1.0f; g_cfg.render_mode = 2; sec(30); sec(30); fs_put(CRASH, "report"); start(2); CHECK(now().pick == 0 && g_rm.k == 0, "a proven one, one crash: %s", fs_get(REC));
+    /* the targets do not follow: the game's own rate again */
+    rate_image(); start(3); v = rate_object(1.0f); rate_play(60, v, 0); CHECK(g_rm.result == 0 && *v == 1.0f && row_ok(3, "does not work in this game, set Off"), "no effect: %.3f %s", *v, fs_get(REC));
+    start(3); v = rate_object(1.0f); sec(30); sec(30); CHECK(*v == 1.0f && g_rm.k < 0, "not again");
+    /* something else behind the pointer */
+    for (int k = 0; k < 3; k++) { rate_image(); start(3); v = rate_object(k == 0 ? 0.0f : k == 1 ? 100.0f : -1.0f); float w = *v; for (int i = 0; i < 5; i++) sec(30); CHECK(*v == w, "k %d: no rate, not written", k); }
+    /* a part of the shape is missing, or the places disagree: the 1920x1080 places as before */
+    for (int k = 0; k < 9; k++) {
+        rate_image();
+        if (k == 0) put(0x3400, "0000003f" "0000803e"); else if (k == 1) { put(0x2400 + 98, "90909090"); put(0x2600 + 98, "90909090"); }
+        else if (k == 2) { put(0x2400 + 106, "90909090909090"); put(0x2600 + 106, "90909090909090"); } else if (k == 3) { put(0x2400 + 75, "90909090909090"); put(0x2600 + 75, "90909090909090"); }
+        else if (k == 4) put(0x2600 + 64, "d0110000"); else if (k == 5) rip(0x2600, "488b05", PTR + 8); else if (k == 6) rip(0x2600, "488b0d", PTR);
+        else if (k == 7) { put(0x2400 + 60, "90909090"); put(0x2600 + 60, "90909090"); } else { rip(0x2400 + 91, "fa5f05", 0x3404); rip(0x2600 + 91, "fa5f05", 0x3404); put(0x2400 + 90, "c5"); put(0x2600 + 90, "c5"); }
+        start(3); CHECK(g_rm.k == VAR && size_at(VAR, 0) == 1280 && g_us_by == 0, "k %d: not a rate", k);
+    }
+}
 static void h_menu(void)
 {
     static const char *name[5] = { "Off", "Quality", "Balanced", "Performance", "Ultra Perf." };
@@ -730,7 +787,7 @@ static void h_menu(void)
 int main(int argc, char **argv)
 {
     g_talk = argc > 1; (void)argv;
-    a_off(); b_search(); c_proven(); d_closed(); e_record(); f_flags(); g_unreal(); g_reader(); i_scene(); j_half(); k_live(); h_menu();
+    a_off(); b_search(); c_proven(); d_closed(); e_record(); f_flags(); g_unreal(); g_reader(); i_scene(); j_half(); k_live(); l_rate(); h_menu();
     printf("%d failures\n", bad);
     return bad != 0;
 }
@@ -773,6 +830,7 @@ for name, a, b in (
     ("live_back", "} else if (g_us_by == 2) us_point(&g_us, g_us_game);", "}"),
     ("live_own", "if (g_us_by == 1 && g_rm.k < 0 && g_us_game) us_two(", "if (0) us_two("),
     ("live_new", "g_rm.result = g_rm.last = -1; g_rm.same = g_rm.sure = 0;", ""),
+    ("rate_back", "g_rm.k >= 0 && g_rm.result ? rr_share", "g_rm.k >= 0 ? rr_share"),
     ("half_first", "(rm_is_reader(l) || (r->pick >= 0 && (r->ok & RM_ROOM)))", "1"),
     ("half_room", "g_ups.own_w == UPS_OUT_W || g_ups.half ? RM_ROOM : 0", "RM_ROOM"),
     ("half_helper", "good = rm_scene_half(w, h, z);", "(void)z;"),
