@@ -464,7 +464,7 @@ int main(int argc, char **argv)
     canvas_forget_pool();
     arm_std_mv();
     (void)cv_gov_down(CV_GOV_CHEAP, sim_now);
-    cv_gov_busy_t = sim_now;   /* gpu_busy, as said above: for a minute. Any other tier without the net goes back to FULL when it is late (test_gov_picture.py) */
+    uint32_t flags8 = cv_gmv_flags; cv_gmv_flags &= ~16u; cv_gov_net = 0u;   /* a vector title without the net. With it FULL is back after 15 s (test_gov_picture.py) */
     log_clear();
     gov_cost(42000u, 42000u, 42000u, 41800u);
     gs_clear();
@@ -478,6 +478,7 @@ int main(int argc, char **argv)
     ASSERT(cv_gov_tier == CV_GOV_LITE && seen("kept"));
     { int k = 0; while (cv_gov_tier != CV_GOV_FULL) { ASSERT(++k <= 30 * 30); run_cost(); } }
     ASSERT(gs_meas == 1u);
+    cv_gmv_flags = flags8;
     canvas_forget_pool();
     arm_std_mv();
     (void)cv_gov_down(CV_GOV_CHEAP, sim_now);

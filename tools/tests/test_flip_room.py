@@ -8,7 +8,8 @@ two flips, the third gave up after 30 ms and the game's own flip went into the f
    in a pair, or changes from 120 to 60 Hz there, x2 / x3 / x4, both kinds of flip. Every frame of the game is shown, none is refused,
    the pace of the pairs is back behind it, and the submit section is never held for longer than the valve waits (80 ms).
 2. The memory valve comes while a flip waits for its place: it gets the memory at once, the rest of the pair shows no buffer of ours,
-   whether it has to wait for a place or not. A display that never moves again holds the game for 5 s, then VideoOut's refusal goes to it.
+   whether it has to wait for a place or not.
+   The console's menu or another television for 12 or 40 s: the game's frame waits, is shown, and pairs go on; the last picture is a real one.
 3. VideoOut's own flips at x4: the hook waits for the finished canvas frame, so the places come first; the canvas waited for its
    buffers in that time, and with 14 ms of canvas work every second pair or all of them were one real frame alone.
 """
@@ -60,10 +61,11 @@ int main(void)
     pend = 6; moves_at = 8000; CHECK(flip_place(1, 1) && now >= 8000 && now < 8300);
     moves_at = ~0ull; now = 0; CHECK(!flip_place(1, 1) && now >= 30000 && now < 34000);              /* a generated frame is dropped */
     moves_at = now + 200000; CHECK(flip_place(1, 0) && now >= moves_at && now < moves_at + 300);     /* the game's own waits */
-    CHECK(strstr(said, "the flip queue was full for 18") && !strstr(said, "in vain"));               /* in sleeps: 200 us are 220 here */
+    CHECK(strstr(said, "the flip queue was full for 18") );               /* in sleeps: 200 us are 220 here */
     moves_at = ~0ull; rc = -1; uint64_t t = now; CHECK(flip_place(1, 0) && now == t); rc = 0;        /* VideoOut does not say */
     CHECK(flip_place(2, 0) && flip_room(2, 0) && now == t);                                          /* another display: not our frames */
-    CHECK(!flip_place(1, 0) && now - t >= 5000000 && now - t < 5600000 && strstr(said, "in vain"));  /* it stands still for good */
+    moves_at = now + 60000000; CHECK(flip_place(1, 0) && now >= moves_at && now < moves_at + 300);   /* a minute in the console's menu */
+    moves_at = ~0ull;
     CHECK(g_fg_submitting == 1);
     /* the valve comes 5 ms into the wait of a generated frame, of the game's own: not held up, and told apart */
     for (int gen = 0; gen < 2; gen++) {
@@ -99,9 +101,34 @@ class TestFlipRoom(unittest.TestCase):
                     if what:
                         self.assertAlmostEqual(rig.metrics(r, 330, 690)["fps"], fps, delta=0.5, msg=name)
 
-    def test_a_display_that_stands_still_for_longer_than_the_wait(self) -> None:
-        """Refused first submit: the pair ends there and the game sends its frame again. Refused flip behind it: only that flip is repeated."""
-        exe, rnd, refused = rig.build(), random.Random(7), 0
+    def test_a_long_pause_of_the_display(self) -> None:
+        exe, rnd = rig.build(), random.Random(7)
+        for vout in (0, 1):
+            for mult, fps in ((2, 51.5), (3, 39.96), (4, 29.97)):
+                tr = [(1e3 * max(.1, rnd.gauss(.5, .1)), 1e3 * rnd.gauss(12.0, .4)) for _ in range(400)]
+                for still, off, ahead, at in ((12e6, 3000, 1, 200), (12e6, 14000, 3, 200), (40e6, 22000, 3, 200), (12e6, 3000, 1, 399), (12e6, 9000, 3, 399), (40e6, 16000, 3, 399)):
+                    kw = dict(still_at=at, still_us=still, still_off=off)
+                    ahead = 2 if vout else ahead      # on VideoOut's own flips a game flips what the GPU has finished
+                    r = rig.run(exe, 120, tr, mult=mult, nmid=3, c1=6870, c2=9000, c3=11100, w1=900, w2=3000, w3=5600, vout=vout, early=vout,
+                                inflight=ahead, nbuf=4 if ahead > 2 else 3, **kw)
+                    e, what = r.end, f"x{mult}, vout {vout}, {kw}, {ahead} ahead: {r.end}"
+                    self.assertEqual((e["over"], e["lost"], e["twice"], e["orphan"], e["again"], e["fault"]), (0, 0, 0, 0, 0, 0), what)
+                    self.assertEqual(len({f for f, kind, _, _ in r.shown if kind == 0}), 400, what)
+                    self.assertEqual(r.shown[-1][:2], (399, 0), "the picture that stays is the game's last frame, " + what)
+                    if at < 300:
+                        self.assertGreater(rig.metrics(r, 260, 390)["fps"], fps - 0.6, what)
+
+    def test_a_refusal_all_the_same(self) -> None:
+        """What VideoOut takes is its own word, so the ways behind a refusal stay; here they are reached by a wait cut to 5 s. Refused first submit: the
+        pair ends there and the game sends its frame again. Refused flip behind it: only that flip is repeated."""
+        read, cut = rig._read, "if (n >= (gen ? 150u : 25000u)) return 0;"
+        rig._read = lambda p: read(p).replace("if (gen && n >= 150u) return 0;", cut)
+        try:
+            self.assertIn(cut, rig.source())
+            exe = rig.build()
+        finally:
+            rig._read = read
+        rnd, refused = random.Random(7), 0
         for vout in (0, 1):
             for mult in (2, 3, 4):
                 tr = [(1e3 * max(.1, rnd.gauss(.5, .1)), 1e3 * rnd.gauss(12.0, .4)) for _ in range(400)]
