@@ -93,6 +93,7 @@ typedef struct {
     int open, mode, seen, again;                  // start in progress: candidate (-1 none), mode, 0 no frame yet / 1 frames /
                                                   // 2 they have stopped; starts in a row that ended without a verdict
     long long crash;                              // signature of the crash report when the mark was set
+    int foreign;                                  // UNSCALE cannot undo the scaler of this game
     int ntried;
     struct { uint16_t k, why; } tried[RM_TRIED];
 } RmRec;
@@ -143,6 +144,8 @@ static int rm_tried_read(const char *s, RmRec *r)
     return 1;
 }
 // One line at *s into r, *s behind it. 0 = not usable: damaged, another title's, or empty.
+// Behind "end", where older versions do not read: "scaler" = the game enlarges the smaller scene itself, but not in the way UNSCALE
+// (upscale.h) can undo, so the next starts leave it alone.
 static int rm_read_line(const char **s, const char *title, RmRec *r)
 {
     char k[12], v[160];
@@ -172,6 +175,8 @@ static int rm_read_line(const char **s, const char *title, RmRec *r)
         } else if (!strcmp(k, "tried")) good = rm_tried_read(v, r);
         else good = 0;
     }
+    while (**s == ' ') (*s)++;
+    r->foreign = end && !strncmp(*s, "scaler", 6);
     while (**s && **s != '\n') (*s)++;
     if (**s) (*s)++;
     return good && (named ? end && r->list : r->pick >= 0);
@@ -191,7 +196,7 @@ static int rm_write(char *out, size_t cap, const char *title, const RmRec *rec, 
                                title, r->list, r->app[0] ? r->app : "-", r->none, r->pick, r->ok, r->open, r->mode, r->seen, r->again, r->crash);
         for (int j = 0; j < r->ntried && at < cap; j++)
             at += (size_t)snprintf(out + at, cap - at, "%s%u:%u", j ? "," : "", r->tried[j].k, r->tried[j].why);
-        if (at < cap) at += (size_t)snprintf(out + at, cap - at, "%s end\n", r->ntried ? "" : "-");
+        if (at < cap) at += (size_t)snprintf(out + at, cap - at, "%s end%s\n", r->ntried ? "" : "-", r->foreign ? " scaler" : "");
     }
     return at < cap ? (int)at : 0;
 }
@@ -413,6 +418,8 @@ static struct {
     int memo;        // rm_memo has looked
 } g_rm = { .k = -1, .result = -1, .last = -1 };
 
+static int g_uns_auto;               // upscale.h: this start draws a scene of 1280x720 and the scan-out may stay 1920x1080
+static volatile int g_uns_verdict;   // ... what it has seen: 1 = the game enlarges it in the known way, 2 = in another one
 static int rm_save(void)   // 1 = on the disk
 {
     static char p[64], tmp[72], t[RM_TEXT];
@@ -540,6 +547,7 @@ static void rm_choose(uintptr_t base)
     g_rm.k = k;
     g_rm.st = proven ? OPT_RM_ON : OPT_RM_TRY;
     g_rm_trying = !proven;
+    g_uns_auto = proven && m == 3 && g_is_neo <= 0 && !r->foreign && (!rm_is_reader(&g_rs) || g_rs.c[0].kind == RS_RATIO);   // a percentage gives no 1280x720
     if (rm_is_reader(&g_rs)) {
         STAGE("RENDER MODE: %u%% where the game reads its %s (%s)", g_rm_pct[m], g_rs.c[0].kind == RS_RATE ? "render rate" : g_rs.c[0].kind == RS_RATIO ? "number in the list of ratios" : "r.ScreenPercentage", proven ? "proven" : "on trial");
         return;
@@ -641,6 +649,11 @@ static void rm_io(void)
     RmRec *r = g_rm.r;
     if (g_is_neo > 0 && !g_rm_sized && g_cfg.render_mode > 0 && !g_rs_file) rm_size_note();
     if (g_rm.k < 0) { rm_memo(); return; }
+    if (g_uns_auto && g_uns_verdict == 2 && !r->foreign) {
+        r->foreign = 1;
+        rm_save();
+        lg("RENDER MODE: the way this game enlarges its scene cannot be undone: the next starts leave its picture alone\n");
+    }
     if (g_is_neo > 0 && g_rm.result < 0 && g_ups.own_w && !rm_so_fits(g_rm.mode, g_ups.own_w, g_ups.own_h)) {   // another video setting: the note is old
         char p[64];
         rm_size_path(p, sizeof(p));

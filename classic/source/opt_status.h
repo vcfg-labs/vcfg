@@ -29,6 +29,9 @@ enum { OPT_ROW_FG, OPT_ROW_FG_VER, OPT_ROW_HZ, OPT_ROW_MULT, OPT_ROW_MODE, OPT_R
 // "Unlock FPS": the same, on a base console only (opt_menu_add_uncap)
 #define OPT_ROW_UNCAP (OPT_ROW_RENDER + 1)
 #define OPT_UNCAP_LABEL "Unlock FPS"
+// "Upscaler": the same, only while a smaller picture is enlarged (opt_menu_add_upscaler)
+#define OPT_ROW_UPSCALER (OPT_ROW_UNCAP + 1)
+#define OPT_UPSCALER_LABEL "Upscaler"
 
 static inline int opt_row_visible(int row, int framegen, int preset, int fps_lock)
 {
@@ -101,6 +104,24 @@ static inline int opt_menu_add_uncap(int *ids, int n, int uc)
     ids[n - 1] = OPT_ROW_UNCAP;
     return n + 1;
 }
+// The state of "Upscaler" (upscale.h ups_row). 0 = the row is not shown.
+enum { OPT_US_HIDDEN,   // no picture is enlarged by us, or by the game where we could do it
+       OPT_US_ON,       // it can act on this picture
+       OPT_US_CHECK,    // the game enlarges its picture itself: not looked at yet
+       OPT_US_REST,     // ... and what it shows now is not enlarged (a menu)
+       OPT_US_LATER,    // the display enlarges the game's own picture: "Sharp" does not act there (UPS_PRE_ROW 0)
+       OPT_US_SIZE,     // ... and this is not 1280x720
+       OPT_US_FG,       // ... and the memory for it comes with frame generation
+       OPT_US_NONE,     // not possible in this game
+       OPT_US_FILE };   // a test file (LOG_DIR/upscale, unscale) decides
+// "Upscaler" goes in front of the last row (Opacity) too, behind the two above.
+static inline int opt_menu_add_upscaler(int *ids, int n, int us)
+{
+    if (us == OPT_US_HIDDEN || n < 1 || n >= OPT_ROW_N) return n;
+    ids[n] = ids[n - 1];
+    ids[n - 1] = OPT_ROW_UPSCALER;
+    return n + 1;
+}
 // Position of row in ids (the menu index), -1 when hidden.
 static inline int opt_menu_index_of(const int *ids, int n, int row)
 {
@@ -146,6 +167,7 @@ typedef struct {
         rm, rm_boot,     // OPT_RM_*; the mode this start was made with
         uncap_auto,      // "Unlock FPS" as set
         uc, uc_boot,     // OPT_UC_*; what this start was made with
+        upscaler, us,    // "Upscaler" as set: 1 Sharp, 0 Soft; OPT_US_*
         hold;            // menu_restart.h: 0 no restart from the menu, 1 there is one, 2 its button is held
     char rm_text[40];    // Render scale in a game that is not 1920x1080 (PS4 Pro): what the row says with the real sizes, "" = the words below
 } OptState;
@@ -440,6 +462,21 @@ static inline OptStat opt_uncap(const OptState *s)
     default: return opt_stat(OPT_READY, "restart the game to use it");
     }
 }
+// Upscaler: acts in the running game. Soft is the picture without it.
+static inline OptStat opt_upscaler(const OptState *s)
+{
+    if (s->us == OPT_US_FILE) return opt_stat(OPT_INERT, "set by a test file, not by this row");
+    if (s->us == OPT_US_HIDDEN || !s->upscaler) return opt_stat(OPT_OFF, "");
+    switch (s->us) {
+    case OPT_US_ON: return opt_stat(OPT_ACTIVE, "it works: more detail in the picture");
+    case OPT_US_CHECK: return opt_stat(OPT_READY, "checking the picture of the game");
+    case OPT_US_REST: return opt_stat(OPT_READY, "nothing to do for this picture");
+    case OPT_US_LATER: return opt_stat(OPT_INERT, "does nothing in this game yet");
+    case OPT_US_SIZE: return opt_stat(OPT_INERT, "only if the game draws 1280x720");
+    case OPT_US_FG: return opt_stat(OPT_READY, "needs frame generation switched on");
+    default: return opt_stat(OPT_INERT, "not possible in this game");
+    }
+}
 // A row whose text asks for a new start of the game: menu_restart.h offers one there.
 static inline int opt_wants_restart(OptStat t)
 {
@@ -479,6 +516,7 @@ static inline OptStat opt_row_stat(const OptState *s, int row)
     case OPT_ROW_FORCE: return opt_force(s);
     case OPT_ROW_RENDER: return opt_render(s);
     case OPT_ROW_UNCAP: return opt_uncap(s);
+    case OPT_ROW_UPSCALER: return opt_upscaler(s);
     default: return opt_stat(OPT_OFF, "");
     }
 }
@@ -501,12 +539,12 @@ static inline int opt_row_detail(char *out, size_t cap, int row, OptStat t)
                                                   "LOW LATENCY", "OPACITY" };
     if (!cap) return 0;
     out[0] = 0;
-    if (row < 0 || row > OPT_ROW_UNCAP || (t.st == OPT_OFF && !t.why[0])) return 0;
+    if (row < 0 || row > OPT_ROW_UPSCALER || (t.st == OPT_OFF && !t.why[0])) return 0;
     if (row == OPT_ROW_MODE && t.st == OPT_ACTIVE && t.why[0] == 'u') {
         int k = snprintf(out, cap, "Lower input lag, holds 60 below 30 FPS");
         return k > 0;
     }
-    if (row == OPT_ROW_RENDER || row == OPT_ROW_UNCAP) return snprintf(out, cap, "%s", t.why) > 0;
+    if (row == OPT_ROW_RENDER || row == OPT_ROW_UNCAP || row == OPT_ROW_UPSCALER) return snprintf(out, cap, "%s", t.why) > 0;
     const char *nm = (row == OPT_ROW_MODE && (t.why[0] == 's' || t.why[0] == 'c')) ? "MODE" : names[row];
     const char *why = t.why[0] ? t.why : opt_word(t, 0);
     // the state word is on the row already: the header says the reason ("BELOW 30: MEMORY TIGHT"), or the word alone
@@ -572,6 +610,7 @@ static inline size_t opt_format(char *out, size_t cap, const OptState *s)
     }
     if (s->render_mode && s->rm != OPT_RM_HIDDEN) OPT_TOK(out, cap, &pos, "render_mode", s->render_mode == 4 ? "ultra" : opt_render_name(s->render_mode), opt_render(s), 0);
     if (s->uncap_auto && s->uc != OPT_UC_HIDDEN) OPT_TOK(out, cap, &pos, "uncap_auto", "on", opt_uncap(s), 0);
+    if (s->us != OPT_US_HIDDEN) OPT_TOK(out, cap, &pos, "upscaler", s->upscaler ? "sharp" : "soft", opt_upscaler(s), 0);
     if (s->present_copy || s->pcopy_on)
         OPT_TOK(out, cap, &pos, "present_copy", s->present_copy == 1 ? "on" : s->present_copy == 2 ? "off" : "auto",
                 opt_stat(OPT_OFF, s->pcopy_on ? "running" : "not running"), 0);
@@ -600,7 +639,7 @@ static inline size_t opt_changes(char *out, size_t cap, const OptState *a, const
         { "framegen", opt_fg }, { "fg_ver", opt_fg_ver }, { "target_hz", opt_hz }, { "fg_mult", opt_mult },
         { "preset", opt_mode }, { "below30", opt_b30 }, { "shallow_queue", opt_shq }, { "sharpness", opt_sharp },
         { "enhance", opt_aa }, { "game_vectors", opt_gv }, { "hud_protect", opt_hud }, { "fps_lock", opt_lock },
-        { "force_fg", opt_force }, { "render_mode", opt_render }, { "uncap_auto", opt_uncap } };
+        { "force_fg", opt_force }, { "render_mode", opt_render }, { "uncap_auto", opt_uncap }, { "upscaler", opt_upscaler } };
     for (size_t i = 0; i < sizeof(k) / sizeof(k[0]); i++) {
         OptStat x = k[i].f(a), y = k[i].f(b);
         if (x.st == y.st) continue;

@@ -121,6 +121,7 @@ void pm4_frame_begin(pm4_frame_t *f)
     f->us = 0; f->abort = 0; f->abort_at_dw = 0;
     f->badpkt = f->bad_hdr = f->bad_at_dw = 0;
     f->nrt = 0; f->nmark = 0; f->cur_mark = 0;
+    f->own_drawn = f->own_read = 0;
     memset(&f->trk, 0, sizeof(f->trk));
     f->trk.lw_entry = -1; f->trk.al_entry = -1;
     f->last_set = 0; f->pending_tsharp = 0;
@@ -669,6 +670,7 @@ static void tsharp_match(pm4_frame_t *f, const uint32_t *t, int cs)
     uint64_t base = ((uint64_t)t[0] << 8) | ((uint64_t)(t[1] & 0x3Fu) << 40);
     if (base < 0x100000ull || base >= (1ull << 44) || ((t[1] >> 8) & 0xFFFu) != 0u) return;
     if (f->taa_in) taa_note(f, t, base);
+    for (uint32_t i = 0; i < f->nown; i++) if (f->own[i] == base) f->own_read |= (1u << i) & ~f->own_drawn;
     if (!f->pro_disp.seen_t && f->ndisplay > 0u) {
         for (uint32_t di = 0; di < f->ndisplay; di++) {
             if (f->display[di] == base) {
@@ -1482,6 +1484,7 @@ static void on_draw(pm4_frame_t *f)
                 }
                 r->clear_word[0] = t[i].clr[0]; r->clear_word[1] = t[i].clr[1];
                 r->flags &= ~PM4RT_ALIASED;      // written again: the alias (if any) was before this epoch
+                for (uint32_t k = 0; k < f->nown; k++) if (f->own[k] == t[i].base && !t[i].d.depth) f->own_drawn |= 1u << k;
                 if ((r->flags & PM4RT_DISPLAY) && !t[i].d.depth && !f->pro_disp.seen_cb) {
                     f->pro_disp.seen_cb   = 1u;
                     f->pro_disp.cb_fmt    = t[i].d.fmt;
@@ -2207,6 +2210,7 @@ void pm4_merge(pm4_frame_t *cur, const pm4_frame_t *acc)
     cur->mem_calls += acc->mem_calls; cur->mem_q += acc->mem_q; cur->mem_gap += acc->mem_gap; cur->mem_us += acc->mem_us;
     for (uint32_t i = 0; i < acc->ncscopy; i++)
         cscopy_add(cur, acc->cscopy[i].a, acc->cscopy[i].b, acc->cscopy[i].bytes);
+    cur->own_read = acc->own_read | (cur->own_read & ~acc->own_drawn); cur->own_drawn |= acc->own_drawn;   // acc is the earlier part
     if (!cur->pro_disp.seen_cb && acc->pro_disp.seen_cb) {
         cur->pro_disp.seen_cb   = 1u;
         cur->pro_disp.cb_fmt    = acc->pro_disp.cb_fmt;
@@ -2372,6 +2376,7 @@ void pm4_merge_add(pm4_frame_t *cur, const pm4_frame_t *acc)
     }
     for (uint32_t i = 0; i < acc->ncscopy; i++)
         cscopy_add(cur, acc->cscopy[i].a, acc->cscopy[i].b, acc->cscopy[i].bytes);
+    cur->own_read = acc->own_read | (cur->own_read & ~acc->own_drawn); cur->own_drawn |= acc->own_drawn;   // acc is the earlier part
     if (!cur->pro_disp.seen_cb && acc->pro_disp.seen_cb) {
         cur->pro_disp.seen_cb   = 1u;
         cur->pro_disp.cb_fmt    = acc->pro_disp.cb_fmt;

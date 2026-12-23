@@ -99,6 +99,7 @@ typedef struct {
     int fg_mult;         // Frame generation multiplier: 2 (x2 default), 3 (x3: 30->90/100), 4 (x4: 30->120), 5 (FG_MULT_AUTO, opt_status.h)
     int cv_gv;           // Canvas game vectors toggle: 1 = on (default), 0 = off (separate from Classic game_vectors)
     int render_mode;     // "Render scale": 0 = off (default), 1 = 1600x900, 2 = 1440x810, 3 = 1280x720, 4 = 960x540 (render_mode.h), read at start
+    int upscaler;        // "Upscaler": 1 = Sharp (default), 0 = Soft (upscale.h), acts in the running game
     int uncap_auto;      // "Unlock FPS": 1 = find out whether the game's own limit at 30 can be lifted (uncap_auto.h), read at start
 } fg_config_t;
 
@@ -2350,6 +2351,9 @@ static void osd_build_slot(uint8_t *osd_mem, uint32_t *xy_out, uint32_t *wh_out,
         int vis[OPT_ROW_N], nvis = opt_menu_rows_cv(c.framegen, c.preset, c.fps_lock, g_canvas_mode, vis);
         nvis = opt_menu_add_render(vis, nvis, os.rm);
         nvis = opt_menu_add_uncap(vis, nvis, os.uc);
+#ifdef OPT_ROW_UPSCALER
+        nvis = opt_menu_add_upscaler(vis, nvis, os.us);
+#endif
         if (m.sel >= nvis) m.sel = nvis ? nvis - 1 : 0;
 #define VIS(r) (opt_menu_index_of(vis, nvis, (r)) >= 0)
         vov_row(&m, "Frame generation", VOV_TOGGLE, c.framegen, 0, "");
@@ -2371,6 +2375,7 @@ static void osd_build_slot(uint8_t *osd_mem, uint32_t *xy_out, uint32_t *wh_out,
         if (VIS(OPT_ROW_SHQ)) vov_row(&m, "Low latency", VOV_TOGGLE, c.shallow_queue, 0, "");
         if (VIS(OPT_ROW_RENDER)) vov_row(&m, OPT_RENDER_LABEL, VOV_TEXT, 0, 0, opt_render_name(c.render_mode));
         if (VIS(OPT_ROW_UNCAP)) vov_row(&m, OPT_UNCAP_LABEL, VOV_TOGGLE, c.uncap_auto, 0, "");
+        if (VIS(OPT_ROW_UPSCALER)) vov_row(&m, OPT_UPSCALER_LABEL, VOV_TEXT, 0, 0, c.upscaler ? "Sharp" : "Soft");
         vov_row(&m, "Opacity", VOV_SEGMENTS, 0, c.menu_opacity, "");
 #undef VIS
         OptStat cur = opt_stat(OPT_OFF, "");
@@ -3431,6 +3436,7 @@ static void cfg_defaults(fg_config_t *c)
     c->cv_gv          = 1;
     c->render_mode    = 0;
     c->uncap_auto     = 0;
+    c->upscaler       = 1;
     cfg_apply_title_defaults(c);
 }
 
@@ -3513,6 +3519,7 @@ static int parse_ini_file_ex(const char *path, fg_config_t *c, uint32_t *hash_io
                 else if (strcmp(key, "cv_gv") == 0) c->cv_gv = (val != 0);
                 else if (strcmp(key, "render_mode") == 0) c->render_mode = (val >= 1 && val <= 4) ? val : 0;
                 else if (strcmp(key, "uncap_auto") == 0) c->uncap_auto = (val != 0);
+                else if (strcmp(key, "upscaler") == 0) c->upscaler = (val != 0);
                 else if (strcmp(key, "dbg_mark_gen") == 0) c->dbg_mark_gen = (val != 0);
                 else if (strcmp(key, "dbg_rec_shift") == 0) c->dbg_rec_shift = (val != 0);
                 else if (strcmp(key, "menu_hold_ms") == 0) c->menu_hold_ms = val < 500 ? 500 : (val > 10000 ? 10000 : val);
@@ -4090,6 +4097,7 @@ static void load_early_adapt_cfg(void)
     g_cfg.fg_mult       = c.fg_mult;
     g_cfg.render_mode   = c.render_mode;
     g_cfg.uncap_auto    = c.uncap_auto;
+    g_cfg.upscaler      = c.upscaler;
     g_cfg.overlay_only  = c.overlay_only;
     g_boot_preset      = 0;   // SLIM (cfg_slim): Quality only; an old 'preset = 1' no longer makes shave14 keep 16 MiB (second review, B)
     g_ov_only          = c.overlay_only && !c.framegen && c.overlay > 0;
@@ -9018,6 +9026,7 @@ static void hz_io_tick(uint64_t now)
 static int rm_row(int want, int *boot);   // render_mode.h
 static void rm_words(char *out, size_t cap, int want, int boot);
 static int ua_row(int want, int *boot);   // uncap_auto.h
+static int ups_row(void);   // upscale.h
 static int g_mr_hold;   // menu_restart.h, for the menu: 0 no restart offered, 1 offered, 2 its button is held
 // Option status (opt_status.h) from the settings c and the state the flip hooks copied (g_st_*) or keep anyway.
 static void opt_state_now(const fg_config_t *c, OptState *s)
@@ -9062,6 +9071,8 @@ static void opt_state_now(const fg_config_t *c, OptState *s)
     rm_words(s->rm_text, sizeof(s->rm_text), c->render_mode, s->rm_boot);
     s->uncap_auto = c->uncap_auto;
     s->uc = ua_row(c->uncap_auto, &s->uc_boot);
+    s->upscaler = c->upscaler;
+    s->us = ups_row();
     s->hold = g_mr_hold;
     s->out_hz = __atomic_load_n(&g_out_hz, __ATOMIC_ACQUIRE);
     s->eff_mult = (int)fg_eff_mult_now();
@@ -9256,6 +9267,9 @@ static void cfg_save_game_ini(void)
 #endif
 #ifdef OPT_ROW_UNCAP
     if (c.uncap_auto) fprintf(f, "uncap_auto = 1\n");
+#endif
+#ifdef OPT_ROW_UPSCALER
+    if (!c.upscaler) fprintf(f, "upscaler = 0\n");
 #endif
     if (c.overlay_only) fprintf(f, "overlay_only = 1\n");             // issue #41: kept by a menu save
     if (c.audio_fix_ini) fprintf(f, "audio_fix = %d\n", c.audio_fix);   // the user's audio_fix: a menu save must not drop it (the adapt latch would turn it off)
@@ -15505,6 +15519,7 @@ static void menu_adjust_row(fg_config_t *c, int row, int dir)
     case OPT_ROW_SHQ: c->shallow_queue = !c->shallow_queue; break;
     case OPT_ROW_RENDER: c->render_mode = (c->render_mode + (dir > 0 ? 1 : 4)) % 5; break;
     case OPT_ROW_UNCAP: c->uncap_auto = !c->uncap_auto; break;
+    case OPT_ROW_UPSCALER: c->upscaler = !c->upscaler; break;
     case OPT_ROW_OPACITY: c->menu_opacity += dir * 5; if (c->menu_opacity < 20) c->menu_opacity = 20; if (c->menu_opacity > 100) c->menu_opacity = 100; break;
     default: break;
     }
@@ -15631,6 +15646,9 @@ static void pad_menu_real(PadDataRaw *pkts, int count)
     OptState os; opt_state_now(&g_menu_edit, &os);   // "Render scale" is there or not, as osd_build_slot shows it
     nvis = opt_menu_add_render(vis, nvis, os.rm);
     nvis = opt_menu_add_uncap(vis, nvis, os.uc);
+#ifdef OPT_ROW_UPSCALER
+    nvis = opt_menu_add_upscaler(vis, nvis, os.us);
+#endif
     if (g_menu_sel >= nvis) g_menu_sel = nvis ? nvis - 1 : 0;
     if (edge & PAD_UP)   g_menu_sel = (g_menu_sel + nvis - 1) % nvis; // NOLINT(clang-analyzer-core.DivideZero): false positive: opt_menu_rows always lists the 6 rows that are visible in every mode, so nvis >= 6
     if (edge & PAD_DOWN) g_menu_sel = (g_menu_sel + 1) % nvis; // NOLINT(clang-analyzer-core.DivideZero): false positive: opt_menu_rows always lists the 6 rows that are visible in every mode, so nvis >= 6
@@ -15643,6 +15661,9 @@ static void pad_menu_real(PadDataRaw *pkts, int count)
         opt_state_now(&g_menu_edit, &os);
         nvis = opt_menu_add_render(vis, nvis, os.rm);
         nvis = opt_menu_add_uncap(vis, nvis, os.uc);
+#ifdef OPT_ROW_UPSCALER
+        nvis = opt_menu_add_upscaler(vis, nvis, os.us);
+#endif
         int at = opt_menu_index_of(vis, nvis, row);
         if (at >= 0) g_menu_sel = at; else if (g_menu_sel >= nvis) g_menu_sel = nvis - 1;
         if (row == OPT_ROW_HZ) {
@@ -15679,6 +15700,9 @@ static void pad_menu_real(PadDataRaw *pkts, int count)
         opt_state_now(&g_menu_edit, &os);
         nvis = opt_menu_add_render(vis, nvis, os.rm);
         nvis = opt_menu_add_uncap(vis, nvis, os.uc);
+#ifdef OPT_ROW_UPSCALER
+        nvis = opt_menu_add_upscaler(vis, nvis, os.us);
+#endif
         const int at = opt_menu_index_of(vis, nvis, row);
         if (at >= 0) g_menu_sel = at; else if (g_menu_sel >= nvis) g_menu_sel = nvis - 1;
         snprintf(g_osd_toast, sizeof(g_osd_toast), "DEFAULTS LOADED");

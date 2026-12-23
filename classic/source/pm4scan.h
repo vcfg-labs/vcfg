@@ -240,6 +240,7 @@ typedef struct {
     uint32_t budget_us;         // walk time per frame (all calls), then abort
     uint32_t max_dwords;        // total dwords per frame
     uint64_t display[8]; uint32_t ndisplay;  // display buffer addresses (excluded from candidates)
+    uint64_t own[4]; uint32_t nown;          // the game's own scan-out buffers behind ours (upscale.h, SHARED): is one read from again?
     pm4_desc_t trk_desc; uint32_t trk_ordinal; int trk_on, cam_on, watch_only, watch_done;   // tracked target + cam_cb gates
     // ---- register shadow (current state while walking). Kept across frames: the hardware keeps register state
     // between submits too, and a game may bind a target once and draw into it in the next frame's first call ----
@@ -355,6 +356,7 @@ typedef struct {
     uint32_t ntaa_src, taa_tbl_miss; uint64_t taa_src[4][2];
     pm4_taa_tex_t taa_ev[PM4_TAA_EVT];
     pm4_taa_t taa[PM4_MAX_TAA];
+    uint32_t own_drawn, own_read;   // bit i: the frame drew into own[i]; bound it as a texture before that, i.e. an older picture
     pm4_pro_disp_t pro_disp;    // read-only snapshot of game CB/T# targeting PM4RT_DISPLAY (logged on Pro only)
 } pm4_frame_t;
 

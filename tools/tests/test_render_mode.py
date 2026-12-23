@@ -910,6 +910,20 @@ static void l_ratio(void)
     ratio_image(); for (int i = 0; i < 3; i++) { size_t at = i == 0 ? PASS : i == 1 ? MAKER : PASS2; rip(at + 25, "488d0d", UNDER); rip(at + 32, "488d15", OVER); }
     ratio_site(0x2D00, "8b833c010000"); rip(0x2D00 + 25, "488d0d", 0x3600); rip(0x2D00 + 32, "488d15", 0x3640); start(3); CHECK(ratio_now() == 2, "the other order: %d", ratio_now());
 }
+/* UNSCALE: a start that draws at 1280x720 for certain tells upscale.h; a scaler it cannot undo is remembered behind "end" */
+static void l_scaler(void)
+{
+    g_uns_auto = 0; g_uns_verdict = 0;
+    ratio_image(); start(3); CHECK(!g_uns_auto && !now().foreign, "on trial: not yet"); ratio_play(60, 1);
+    for (int m = 1; m <= 4; m++) { start(m); CHECK(g_uns_auto == (m == 3), "mode %d: %d, %s", m, g_uns_auto, fs_get(REC)); if (m != 3) { ratio_image(); start(3); ratio_play(60, 1); } g_uns_auto = 0; }
+    g_uns_auto = 0; start(3); CHECK(g_uns_auto && strstr(fs_get(REC), " end\n"), "proven: %s", fs_get(REC));
+    g_uns_verdict = 1; ratio_play(5, 1); CHECK(!now().foreign, "the known scaler");
+    g_uns_verdict = 2; ratio_play(5, 1); CHECK(now().foreign && strstr(fs_get(REC), " end scaler\n") && now().pick == 0 && (now().ok & 8), "another one: %s", fs_get(REC));
+    g_uns_auto = g_uns_verdict = 0; start(3); CHECK(!g_uns_auto && ratio_now() == 2 && row(3) == OPT_RM_ON && now().foreign, "the next start draws small and leaves the picture alone: %s", fs_get(REC));
+    { char *w = strstr(fs_get(REC), " scaler"); CHECK(w != NULL, "there"); if (w) memcpy(w, "       ", 7); } start(3); CHECK(g_uns_auto && !now().foreign && now().pick == 0, "the word taken out by hand: %s", fs_get(REC));
+    g_uns_auto = 0; reader_image(); start(3); unreal(); uplay(60, 0, 0); start(3); CHECK(!g_rm_trying && row(3) == OPT_RM_ON && !g_uns_auto, "a proven percentage gives no 1280x720");
+    g_uns_auto = 0; g_uns_verdict = 0;
+}
 /* the file of the places: the next start knows them and does the same; anything that does not fit is searched anew */
 #define PLACES LOG_DIR "/rplace-TITLE00001.bin"
 static void places_image(int k) { if (k == 0) { clean(); image(1, 0); game(VAR, 0, 0, 0); } else if (k == 1) rate_image(); else if (k == 2) ratio_image(); else reader_image(); }
@@ -1126,7 +1140,7 @@ static void h_menu(void)
 int main(int argc, char **argv)
 {
     g_talk = argc > 1; (void)argv;
-    a_off(); b_search(); c_proven(); c_other_sizes(); c_menu(); c_memo(); d_closed(); e_record(); f_flags(); g_unreal(); g_reader(); i_scene(); j_half(); k_live(); l_rate(); l_ratio(); l_places(); l_rounding(); l_menus(); l_wanted(); l_file(); m_shares(); n_pro(); h_menu();
+    a_off(); b_search(); c_proven(); c_other_sizes(); c_menu(); c_memo(); d_closed(); e_record(); f_flags(); g_unreal(); g_reader(); i_scene(); j_half(); k_live(); l_rate(); l_ratio(); l_scaler(); l_places(); l_rounding(); l_menus(); l_wanted(); l_file(); m_shares(); n_pro(); h_menu();
     printf("%d failures\n", bad);
     return bad != 0;
 }

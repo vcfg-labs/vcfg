@@ -99,13 +99,15 @@ e = np.abs(shader(flat, 0.8) - flat[0, 0]).max()
 check(e < 1e-6, f"a flat picture stays flat ({e:.1e})")
 
 asm = run([cfg["llc_gfx700"], "-mcpu=gfx700", "-O2", "-filetype=asm", LL, "-o", "-"])
-n, block = {}, "main"
+n, block, narrow = {}, "main", set()
 for ln in asm.splitlines():
     if (m := re.match(r"(?:\.LBB\d+_\d+:|; %bb\.\d+:)\s+; %(\w+)", ln)):
         block = m[1]
+    if "saveexec" in ln:                              # some pixels of the wave only
+        narrow.add(block)
     for k, p in (("v", r"\s+v_"), ("read", r"\s+image_(?:sample|gather)"), ("store", r"\s+image_store")):
         n[block, k] = n.get((block, k), 0) + bool(re.match(p, ln))
 path = {b: [n["main", k] + n[b, k] + n["write", k] for k in ("v", "read", "store")] for b in ("keys", "controller")}
 check(path["controller"][1:] == [5, 1] and path["keys"][1:] == [5, 1] and path["controller"][0] <= path["keys"][0], f"cost of each path (vector instructions, reads, writes): {path}")
-check("s_cbranch_vcc" not in asm, "scalar branches pick the path for the whole dispatch")
+check(narrow <= {"undo", "count", "count2"}, f"the path is picked for the whole dispatch, only the counters of UNSCALE take single pixels ({sorted(narrow)})")
 sys.exit("FAILED: %d" % len(fails) if fails else print("PASS"))

@@ -525,6 +525,16 @@ static mv_cand_t g_mvc[MV_NC]; static int g_mvc_n = 0;       // IO thread
 #include "scene.h"
 static scene_t g_scene, g_scene_next;
 static volatile uint32_t g_scene_wh = 0;   // width << 16 | height of a scaled scene, 0 = the scan-out size (any thread)
+static uint64_t g_own[4];
+static volatile uint32_t g_nown, g_own_read;
+void gv_set_own(void *const *bufs, uint32_t n)
+{
+    __atomic_store_n(&g_nown, 0u, __ATOMIC_RELEASE);
+    __atomic_store_n(&g_own_read, 0u, __ATOMIC_RELEASE);
+    for (uint32_t i = 0; i < n && i < 4u; i++) g_own[i] = (uint64_t)(uintptr_t)bufs[i];
+    __atomic_store_n(&g_nown, n > 4u ? 4u : n, __ATOMIC_RELEASE);
+}
+int gv_own_read(void) { return __atomic_load_n(&g_own_read, __ATOMIC_ACQUIRE) != 0u; }
 uint32_t gv_scene_wh(void) { return __atomic_load_n(&g_scene_wh, __ATOMIC_ACQUIRE); }
 // gv_scene_changed: the game was told another size (render_mode.h, any thread). The canvas gets no target from that moment on;
 // SCENE_MOVE_US later, when no frame of the old size is under way, the IO thread drops them and the search starts anew
@@ -2028,6 +2038,8 @@ static void frame_begin(void)
     if (track && g_probe && g_mv && MVD.n > 0) { R.pf.trk_desc = MVD.c[0].d; R.pf.trk_ordinal = MVD.c[0].ord; }
     R.pf.ndisplay = (uint32_t)g_ndisp;
     for (int i = 0; i < g_ndisp; i++) R.pf.display[i] = g_disp[i];
+    R.pf.nown = __atomic_load_n(&g_nown, __ATOMIC_ACQUIRE);
+    for (uint32_t i = 0; i < R.pf.nown; i++) R.pf.own[i] = g_own[i];
     // Allow 10 ms budget on the first 8 tracking frames of a candidate so large-DCB games (e.g. CUSA08519: 118k dwords)
     // can lock in the O(1) fast-track (R.addr_same >= 8) instead of aborting at 1.5 ms on every frame.
     uint32_t trk_budget = (track && R.addr_same < 8u && R.walk_n < 12u) ? 10000u : 1500u;
@@ -4319,6 +4331,7 @@ static void probe_scan(void)
         gvw_note("SCAN walk stuck at %u ms per piece (call-anchored): partial result, stuck-cursor %u ms\n", wms, nms);
     }
     scene_note(f);
+    if (f->own_read) __atomic_store_n(&g_own_read, 1u, __ATOMIC_RELEASE);
     taa_scan(f);
     GE.taa_vel = g_taa_vel; GE.taa_hist = g_taa_hist; GE.taa_depth = g_taa_depth;   // EVPACK-b: this scan's pick for gvp_scan
     if (!g_mv_done && (g_mv || g_mvfg || g_gvwide)) mv_collect(f);

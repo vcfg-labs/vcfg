@@ -68,7 +68,8 @@ static void tile_hotkey(int d) { (void)d; }
 static int cv_osd_pipeline_ok(void) { return g_overlay_ok; }
 static int cv_menu_can_open(int *w) { (void)w; return 1; }
 static volatile int g_vov_state = 1, g_vov_req;
-static void opt_state_now(const fg_config_t *c, OptState *s) { memset(s, 0, sizeof(*s)); (void)c; s->rm = OPT_RM_OPEN; s->uc = OPT_UC_OPEN; }
+static int g_us;   /* "Upscaler": hidden, as long as no picture is enlarged */
+static void opt_state_now(const fg_config_t *c, OptState *s) { memset(s, 0, sizeof(*s)); (void)c; s->rm = OPT_RM_OPEN; s->uc = OPT_UC_OPEN; s->us = g_us; }
 /* the disk */
 static int g_saves, g_fail;                                  /* writes of the profile; which step of one fails */
 static FILE *t_fopen(const char *p, const char *m)
@@ -130,6 +131,7 @@ static void go(int row)
     for (int i = 0; i < 20; i++) {
         int vis[OPT_ROW_N + 4], n = opt_menu_rows_cv(g_menu_edit.framegen, g_menu_edit.preset, g_menu_edit.fps_lock, 1, vis);
         n = opt_menu_add_uncap(vis, opt_menu_add_render(vis, n, OPT_RM_OPEN), OPT_UC_OPEN);
+        n = opt_menu_add_upscaler(vis, n, g_us);
         if (vis[g_menu_sel] == row) return;
         press(PAD_DOWN);
     }
@@ -337,6 +339,13 @@ static int part_f(void)
 }
 static int part_g(void)
 {
+    g_part = "U";   /* the row "Upscaler": Sharp unless told otherwise, saved only then, at work without a new start */
+    start(PROFILE); CHECK(g_cfg.upscaler == 1 && key("upscaler") == -1);
+    g_us = OPT_US_ON; open_menu(); go(OPT_ROW_UPSCALER); CHECK(g_menu_edit.upscaler == 1); press(PAD_RIGHT); CHECK(!g_menu_edit.upscaler); press(PAD_LEFT); CHECK(g_menu_edit.upscaler == 1); press(PAD_LEFT);
+    press(PAD_CIRCLE); io(4000); CHECK(g_saves == 1 && !g_menu_open && key("upscaler") == 0 && g_cfg.upscaler == 0);
+    g_last_disk_hash = 0; g_cfg.upscaler = 1; cfg_reload_from_disk(1); CHECK(g_cfg.upscaler == 0);
+    open_menu(); go(OPT_ROW_UPSCALER); press(PAD_RIGHT); press(PAD_CIRCLE); io(4000); CHECK(key("upscaler") == -1 && g_cfg.upscaler == 1);
+    g_us = OPT_US_HIDDEN;
     g_part = "G";
     for (int cv = 0; cv < 2; cv++) for (int down = 0; down < 12 + cv; down++) {
         start(PROFILE); g_canvas_mode = cv;
