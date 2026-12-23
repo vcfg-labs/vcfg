@@ -8968,6 +8968,7 @@ static void opt_state_now(const fg_config_t *c, OptState *s)
     s->slotplan = __atomic_load_n(&g_slotplan, __ATOMIC_RELAXED);
     s->render_mode = c->render_mode;
     s->rm = rm_row(c->render_mode, &s->rm_boot);
+    rm_words(s->rm_text, sizeof(s->rm_text), c->render_mode, s->rm_boot);
     s->uncap_auto = c->uncap_auto;
     s->uc = ua_row(c->uncap_auto, &s->uc_boot);
     s->hold = g_mr_hold;

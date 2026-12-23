@@ -26,6 +26,8 @@ J. Ultra Performance (960x540): a place that sizes the scan-out is never asked f
    can be shown; the row says what comes next; a death, no effect, a refusal at half cost half only and the larger sizes stay
    proven; Unreal's reader goes there at once; a 1080p scene with helper targets of 960x540 is no success; the modes 1..3 leave
    the same record as before.
+M. the sizes as shares of the game's own full size: 1920x1080 gives the table the base console has, number for number; every other
+   pair is 16:9 to the pixel, never above the share by more than half a step, and the row says the real pair.
 L. another engine: its render rate is found by the shape of the code around it, all of it; written while the game runs, never a size
    or its code; the game's own rate comes back with off, after "no effect", and when the player changes it; a half shape is nothing.
 K. Unreal in the running game: another mode, or off, acts within two seconds, the mark first and only the mode the row stays at;
@@ -332,7 +334,7 @@ static void c_proven(void)
     CHECK(now().pick == VAR, "an odd menu later changes nothing: %s", fs_get(REC));
     /* the other sizes: the same place, on trial once */
     for (int m = 1; m <= 2; m++) {
-        start(m); CHECK(g_rm.k == VAR && g_rm_trying && size_at(VAR, 0) == k_rm_w[m] && size_at(VAR, 1) == k_rm_h[m], "mode %d", m);
+        start(m); CHECK(g_rm.k == VAR && g_rm_trying && size_at(VAR, 0) == g_rm_w[m] && size_at(VAR, 1) == g_rm_h[m], "mode %d", m);
         CHECK(play(60) && now().ok == ((1 << 3 | 1) | (m == 2 ? 6 : 2)), "mode %d: %s", m, fs_get(REC));
     }
     /* a game that rounds its rows up (1440x810 -> 1440x812, console 2026-12-22) has the size asked for */
@@ -535,7 +537,7 @@ static void i_scene(void)
         s_start(m); int k = g_rm.k;
         frames(300, 1920, 1080, 0, 0, 40);
         CHECK(g_rm_trying && g_rm.result < 0 && now().open == k && !now().ntried && row_ok(m, "testing, play on for about a minute"), "mode %d, menu: %s", m, fs_get(REC));
-        frames(20, k_rm_w[m], k_rm_h[m], 1920, 1080, 900);
+        frames(20, g_rm_w[m], g_rm_h[m], 1920, 1080, 900);
         CHECK(!g_rm_trying && now().pick == k && (now().ok & (1 << m | 1)) == (1 << m | 1) && row_ok(m, size[m]), "mode %d, scene: %s", m, fs_get(REC));
         frames(60, 1920, 1080, 0, 0, 40); frames(60, 1920, 1080, 0, 0, 900);
         CHECK(now().pick == k && row_ok(m, size[m]), "mode %d: a proven one stays: %s", m, fs_get(REC));
@@ -590,7 +592,7 @@ static void j_half(void)
     start(4); CHECK(AT(1280, 720) && !g_rm_trying && rm_why(g_rm.r, VAR) == 1 << 4 && row_ok(4, not), "after a death at half: %s", fs_get(REC)); play(60);
     CHECK(row_ok(4, not) && now().pick == VAR && (now().ok & (1 << 3)), "Performance stays proven: %s", fs_get(REC));
     start(4); CHECK(AT(1280, 720), "not again"); play(60);
-    for (int m = 3; m >= 1; m--) { start(m); CHECK(size_at(VAR, 0) == k_rm_w[m], "mode %d is not touched by it", m); play(60); CHECK(now().ok >> m & 1, "mode %d", m); }
+    for (int m = 3; m >= 1; m--) { start(m); CHECK(size_at(VAR, 0) == g_rm_w[m], "mode %d is not touched by it", m); play(60); CHECK(now().ok >> m & 1, "mode %d", m); }
     /* hangs without a frame, and three starts closed early */
     clean(); start(4); play(60); start(4); CHECK(AT(960, 540), "half"); hangs = 1 << VAR; play(20); hangs = 0; start(4); CHECK(AT(1280, 720) && row_ok(4, not), "no frame: %s", fs_get(REC));
     clean(); start(4); play(60); for (int i = 0; i < 3; i++) { start(4); CHECK(AT(960, 540), "closed early, start %d", i); play(12); } start(4); CHECK(AT(1280, 720) && now().pick == VAR, "three times without a verdict: %s", fs_get(REC));
@@ -762,14 +764,46 @@ static void l_rate(void)
         start(3); CHECK(g_rm.k == VAR && size_at(VAR, 0) == 1280 && g_us_by == 0, "k %d: not a rate", k);
     }
 }
+static void m_shares(void)
+{
+    static const uint16_t base[5][2] = { { 0, 0 }, { 1600, 900 }, { 1440, 810 }, { 1280, 720 }, { 960, 540 } }; static const uint8_t pct[5] = { 0, 83, 75, 67, 50 };
+    static const struct { RmFull f; uint16_t s[4][2]; const char *row; } c[] = {
+        { { 3840, 2160, 3840, 2160 }, { { 3200, 1800 }, { 2880, 1620 }, { 2560, 1440 }, { 1920, 1080 } }, "2560x1440 -> 4K" },
+        { { 2560, 1440, 2560, 1440 }, { { 2144, 1206 }, { 1920, 1080 }, { 1696, 954 }, { 1280, 720 } }, "1696x954 -> 2560x1440" },
+        { { 3200, 1800, 3200, 1800 }, { { 2656, 1494 }, { 2400, 1350 }, { 2144, 1206 }, { 1600, 900 } }, "2144x1206 -> 3200x1800" },
+        { { 2880, 1620, 2880, 1620 }, { { 2400, 1350 }, { 2144, 1206 }, { 1920, 1080 }, { 1440, 810 } }, "1920x1080 -> 2880x1620" },
+        { { 3360, 1890, 3360, 1890 }, { { 2784, 1566 }, { 2528, 1422 }, { 2240, 1260 }, { 1664, 936 } }, "2240x1260 -> 3360x1890" },
+        { { 3840, 2160, 2560, 1440 }, { { 2144, 1206 }, { 1920, 1080 }, { 1696, 954 }, { 1280, 720 } }, "1696x954 -> 4K" },        /* the game scales up itself */
+        { { 3840, 2160, 1920, 2160 }, { { 1600, 1800 }, { 1440, 1620 }, { 1280, 1440 }, { 960, 1080 } }, "1280x1440 -> 4K" },        /* checkerboard */
+        { { 3200, 1800, 1600, 1800 }, { { 1328, 1494 }, { 1200, 1350 }, { 1072, 1206 }, { 800, 900 } }, "1072x1206 -> 3200x1800" },
+        { { 1920, 1080, 1920, 1080 }, { { 1600, 900 }, { 1440, 810 }, { 1280, 720 }, { 960, 540 } }, "" } };
+    static const uint8_t num[5] = { 0, 5, 3, 2, 1 }, den[5] = { 1, 6, 4, 3, 2 };
+    char t[40];
+    for (int m = 0; m <= 4; m++) CHECK(g_rm_w[m] == base[m][0] && g_rm_h[m] == base[m][1] && g_rm_pct[m] == pct[m], "the table before anything has asked, mode %d", m);
+    for (uint32_t i = 0; i < sizeof(c) / sizeof(c[0]); i++) {
+        rm_sizes(&c[i].f); const int wide = c[i].f.w * 9u == c[i].f.h * 16u;
+        for (int m = 1; m <= 4; m++) {
+            const uint32_t w = g_rm_w[m], h = g_rm_h[m]; const float share = (float)c[i].f.h * num[m] / den[m];
+            CHECK(w == c[i].s[m - 1][0] && h == c[i].s[m - 1][1], "%ux%u, mode %d: %ux%u", c[i].f.w, c[i].f.h, m, w, h);
+            CHECK(w % 8u == 0 && h % 18u == 0 && h - share <= 9.0f && share - h <= 9.0f && w < c[i].f.w && h < c[i].f.h && (!wide || w * 9u == h * 16u) && (m == 1 || h < g_rm_h[m - 1]), "%ux%u, mode %d: on the grid", c[i].f.w, c[i].f.h, m);
+            CHECK(c[i].f.h == c[i].f.so_h ? g_rm_pct[m] == pct[m] : g_rm_pct[m] < pct[m], "%u%%", g_rm_pct[m]);
+            for (int boot = 0; boot <= 4; boot++) { rm_words(t, sizeof(t), m, boot); CHECK(strlen(t) <= 38 && !!t[0] == !!c[i].row[0], "\"%s\"", t); }
+        }
+        rm_pair(t, sizeof(t), 3); CHECK(!strcmp(t, c[i].row), "%s", t);
+        rm_words(t, sizeof(t), 3, 3); CHECK(!c[i].row[0] || (!strncmp(t, "it works: ", 10) && !strcmp(t + 10, c[i].row)), "%s", t);
+        rm_words(t, sizeof(t), 3, 0); CHECK(!c[i].row[0] || !strncmp(t, "restart for ", 12), "%s", t);
+        rm_words(t, sizeof(t), 0, 3); CHECK(!t[0], "off has no words");
+    }
+    CHECK(!memcmp(g_rm_w + 1, (uint16_t[]){ 1600, 1440, 1280, 960 }, 8) && !memcmp(g_rm_h + 1, (uint16_t[]){ 900, 810, 720, 540 }, 8) && !memcmp(g_rm_pct, pct, 5), "1920x1080 worked out is the table");
+}
 static void h_menu(void)
 {
     static const char *name[5] = { "Off", "Quality", "Balanced", "Performance", "Ultra Perf." };
     for (int m = 1; m <= 4; m++) {
-        CHECK(k_rm_w[m] * 9 == k_rm_h[m] * 16, "mode %d is 16:9 to the pixel", m);
-        uint32_t pitch = (k_rm_w[m] + 127u) & ~127u, rows = (k_rm_h[m] + 63u) & ~63u;
-        CHECK(ups_size_ok(k_rm_w[m], k_rm_h[m], pitch) && pitch * rows < 1920u * 1088u, "mode %d: %ux%u for the upscaler and in the game's 1080p memory", m, pitch, rows);
-        CHECK(m == 1 || k_rm_w[m] < k_rm_w[m - 1], "smaller step by step");
+        CHECK(g_rm_w[m] * 9 == g_rm_h[m] * 16, "mode %d is 16:9 to the pixel", m);
+        uint32_t pitch = (g_rm_w[m] + 127u) & ~127u, rows = (g_rm_h[m] + 63u) & ~63u;
+        CHECK(ups_size_ok(g_rm_w[m], g_rm_h[m], pitch) && pitch * rows < 1920u * 1088u, "mode %d: %ux%u for the upscaler and in the game's 1080p memory", m, pitch, rows);
+        CHECK(m == 1 || g_rm_w[m] < g_rm_w[m - 1], "smaller step by step");
     }
     for (int rm = OPT_RM_HIDDEN; rm <= OPT_RM_NOHALF; rm++) for (int m = 0; m < 5; m++) for (int b = 0; b < 5; b++) {
         OptState s; memset(&s, 0, sizeof(s)); s.render_mode = m; s.rm = rm; s.rm_boot = b;
@@ -787,7 +821,7 @@ static void h_menu(void)
 int main(int argc, char **argv)
 {
     g_talk = argc > 1; (void)argv;
-    a_off(); b_search(); c_proven(); d_closed(); e_record(); f_flags(); g_unreal(); g_reader(); i_scene(); j_half(); k_live(); l_rate(); h_menu();
+    a_off(); b_search(); c_proven(); d_closed(); e_record(); f_flags(); g_unreal(); g_reader(); i_scene(); j_half(); k_live(); l_rate(); m_shares(); h_menu();
     printf("%d failures\n", bad);
     return bad != 0;
 }
@@ -818,8 +852,8 @@ for name, a, b in (
     ("blame", "if (died && !proven) rm_blame();", ""),
     ("reader_last", "    rm_choose(base);\n    if (g_rm.k < 0 ||", "    return 0;\n    if (g_rm.k < 0 ||"),
     ("reader_size", "(rm_is_reader(l) ? 0 : 1 << 3)", "1 << 3"),
-    ("reader_menu", "rm_is_reader(&g_rs) ? draws < 128u || has", "rm_is_reader(&g_rs) ? rm_effect(g_rm.mode, k_rm_w[g_rm.mode], k_rm_h[g_rm.mode], w, h, draws)"),
-    ("scene_chance", "return has && t_w <= k_rm_w[mode] + 16u && t_h <= k_rm_h[mode] + 16u;", "return has;"),
+    ("reader_menu", "rm_is_reader(&g_rs) ? draws < 128u || has", "rm_is_reader(&g_rs) ? rm_effect(g_rm.mode, g_rm_w[g_rm.mode], g_rm_h[g_rm.mode], w, h, draws)"),
+    ("scene_chance", "return has && t_w <= g_rm_w[mode] + 16u && t_h <= g_rm_h[mode] + 16u;", "return has;"),
     ("scene_size", "return has && t_w", "return t_w"),
     ("scene_menu", "if (draws < 128u) return -1;", "if (draws < 128u) return 0;"),
     ("scene_scans", "(!alone || draws < 128u || scans != g_rm.from)", "1"),
@@ -831,6 +865,7 @@ for name, a, b in (
     ("live_own", "if (g_us_by == 1 && g_rm.k < 0 && g_us_game) us_two(", "if (0) us_two("),
     ("live_new", "g_rm.result = g_rm.last = -1; g_rm.same = g_rm.sure = 0;", ""),
     ("rate_back", "g_rm.k >= 0 && g_rm.result ? rr_share", "g_rm.k >= 0 ? rr_share"),
+    ("share_near", "(2u * full_h * num[mode] + d - 1u) / (2u * d) * 18u", "full_h * num[mode] / den[mode]"),
     ("half_first", "(rm_is_reader(l) || (r->pick >= 0 && (r->ok & RM_ROOM)))", "1"),
     ("half_room", "g_ups.own_w == UPS_OUT_W || g_ups.half ? RM_ROOM : 0", "RM_ROOM"),
     ("half_helper", "good = rm_scene_half(w, h, z);", "(void)z;"),

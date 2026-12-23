@@ -105,10 +105,10 @@ static void a_case(void)
         if (m == 3) printf("  no effect: %d s of the scene", s);
         int n = g_walks; frames(60, 1920, 1080, 0, 0, 900); CHECK(g_walks - n <= 3, "%d looks in the minute after that", g_walks - n);
         /* it was a busy menu: the scene still has its say */
-        s = until_works(180, k_rm_w[m], k_rm_h[m]); CHECK(s > 0 && s <= 90 && now().pick >= 0 && !now().tried[0].why, "mode %d, works after all: %d s, %s", m, s, fs_get(REC));
-        n = g_walks; frames(120, k_rm_w[m], k_rm_h[m], 1920, 1080, 900); CHECK(g_walks <= n + 1 && !rm_looking(), "%d looks after works", g_walks - n);
+        s = until_works(180, g_rm_w[m], g_rm_h[m]); CHECK(s > 0 && s <= 90 && now().pick >= 0 && !now().tried[0].why, "mode %d, works after all: %d s, %s", m, s, fs_get(REC));
+        n = g_walks; frames(120, g_rm_w[m], g_rm_h[m], 1920, 1080, 900); CHECK(g_walks <= n + 1 && !rm_looking(), "%d looks after works", g_walks - n);
         begin(m); frames(120, 1920, 1080, 0, 0, 2);
-        s = until(60, k_rm_w[m], k_rm_h[m], 1920, 1080, 900);
+        s = until(60, g_rm_w[m], g_rm_h[m], 1920, 1080, 900);
         CHECK(s > 0 && s <= 12 && g_rm.result == 1 && now().pick >= 0, "mode %d, works after %d s", m, s);
         if (m == 3) printf(", works: %d s\n", s);
     }
@@ -145,13 +145,13 @@ static void b_rest(void)
     static pm4_frame_t f[2];
     for (int m = 1; m <= 3; m++) for (int o = 0; o < 2; o++) {
         uint32_t r[2][4];
-        picture(cmd[0], k_rm_w[m], k_rm_h[m], o ? 1920 : 0, 1080, 500);
+        picture(cmd[0], g_rm_w[m], g_rm_h[m], o ? 1920 : 0, 1080, 500);
         for (int k = 0; k < 2; k++) {
             f[k].mode = k ? PM4_SIZES : PM4_FULL; f[k].readable = look_readable; f[k].max_dwords = 1u << 24;
             pm4_frame_begin(&f[k]); pm4_call_begin(&f[k]); pm4_walk_entry(&f[k], cmd[0], ncmd, 0); main_target_note(&f[k]);
             r[k][0] = g_main_w; r[k][1] = g_main_h; r[k][2] = g_main_draws; r[k][3] = g_main_nsizes;
         }
-        CHECK(!memcmp(r[0], r[1], 16) && r[0][2] == 500 && r[0][0] == k_rm_w[m] && !g_main_zdraws, "mode %d: %ux%u %u %u / %ux%u %u %u", m, r[0][0], r[0][1], r[0][2], r[0][3], r[1][0], r[1][1], r[1][2], r[1][3]);
+        CHECK(!memcmp(r[0], r[1], 16) && r[0][2] == 500 && r[0][0] == g_rm_w[m] && !g_main_zdraws, "mode %d: %ux%u %u %u / %ux%u %u %u", m, r[0][0], r[0][1], r[0][2], r[0][3], r[1][0], r[1][1], r[1][2], r[1][3]);
     }
 }
 /* the depth tested draws are counted in both walks: a scene of 960x540 or 1920x1080, and a helper target of the other size with more draws */
