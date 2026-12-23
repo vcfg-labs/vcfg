@@ -566,7 +566,7 @@ static volatile uint32_t cv_gov_vb_us = 16683u, cv_gov_n_mids = 1u, cv_gov_pair_
 /* slot planner: 1 = this pair of one generated frame may be followed by longer ones. The 2.36 tier makes pairs of one
    only, and every entry starts cold (a repeat of P): it runs where all pairs are of one, never in turn with the net */
 static volatile uint32_t cv_plan_multi = 0u;
-static uint32_t cv_gov_last_vb_us = 60u, cv_gov_last_nm = 1u, cv_gov_last_ps = 2u, cv_gov_meas_tnat = 0u, cv_gov_cur_tnat = 0u;
+static uint32_t cv_gov_last_vb_us = 60u, cv_gov_last_nm = 1u, cv_gov_last_ps = 2u, cv_gov_meas_tnat = 0u, cv_gov_cur_tnat = 0u, cv_gov_last_lock = 0u;
 static uint32_t cv_pending_mid;
 static uint32_t cv_last_dfmt = 10u;   // data format of the last built frame: the history holds that format
 static int cv_busy, cv_fault, cv_reported_mid, cv_need_cold = 1;   /* cv_fault: 1 native for the session, 2 submit
@@ -1198,6 +1198,15 @@ static void cv_gov_sample(uint64_t now, uint32_t dt_us, uint32_t gpu_us, uint32_
         cv_gov_clear_win();
         return;
     }
+    uint32_t lock = __atomic_load_n(&cv_gov_lock_fps, __ATOMIC_RELAXED);
+    if (lock != cv_gov_last_lock) {   /* the player has changed the lock: every verdict was about another rate to hold (console
+                                         2026-12-23: from 40 back to 60 at 120 Hz, tier 0 at 54 + 54 for a minute, tier 1 makes 60 + 60) */
+        cv_gov_last_lock = lock;
+        cv_gov_reset();
+        __atomic_store_n(&cv_need_cold, 1, __ATOMIC_RELEASE);
+        lg("CANVAS: budget governor: the player's lock is %u fps now: judged anew from tier 0\n", lock ? lock : 60u);
+        return;
+    }
     if (dt_us < 4000u || dt_us > 100000u) return;
     cv_gov_dt[cv_gov_pos] = dt_us; cv_gov_gpu[cv_gov_pos] = gpu_us; cv_gov_slack[cv_gov_pos] = slack_us;
     cv_gov_holdr[cv_gov_pos] = cv_gov_tier == CV_GOV_OFF ? 0u : __atomic_load_n(&cv_gov_hold_now, __ATOMIC_RELAXED);
@@ -1230,7 +1239,7 @@ static void cv_gov_sample(uint64_t now, uint32_t dt_us, uint32_t gpu_us, uint32_
     uint32_t was60 = cv_gov_is60;
     uint32_t t60_us = CV_GOV_VB_US, t30_us = 2u * CV_GOV_VB_US;
     uint32_t mult = __atomic_load_n(&cv_gov_planned, __ATOMIC_RELAXED) ? 2u : nm_gov + 1u;   /* the planner takes x2 for a game this fast */
-    uint32_t lock = __atomic_load_n(&cv_gov_lock_fps, __ATOMIC_RELAXED), goal_us = cv_gov_goal_us(vb_us, mult, lock);
+    uint32_t goal_us = cv_gov_goal_us(vb_us, mult, lock);
     if (vb_cls == 60u && nm_gov == 1u) {
         if (p25 < (CV_GOV_VB_US * 3u) / 2u) cv_gov_is60 = 1u;
         else if (cv_gov_tier >= (cv_gov_no_vec() ? CV_GOV_LITE : CV_GOV_CHEAP) && p25 >= (CV_GOV_VB_US * 7u) / 4u) cv_gov_is60 = 0u;

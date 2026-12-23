@@ -9838,6 +9838,8 @@ static void *io_thread(void *arg)
             save_adapt_ini();
             cfg_reload_from_disk(0);
         }
+        // a start without FG (a native 60 title at 60 Hz) keeps the lock, the counter and the menu: its file counts too, once frame 120 has read it
+        if (cfg_due && g_inject_on != 8 && g_last_disk_hash && !g_bench_enabled) cfg_reload_from_disk(0);
         if (g_dump_frame && g_dump_frame != 0xFFFFFFFFu && g_dump_mem && g_flips > g_dump_frame + 2 &&
             (uint32_t)*(volatile uint64_t *)(g_gpu + DUMP_DONE_OFF) != g_dump_frame && g_flips <= g_dump_frame + 120) {
         } else if (g_dump_frame && g_dump_frame != 0xFFFFFFFFu && g_dump_mem && g_flips > g_dump_frame + 120) {
