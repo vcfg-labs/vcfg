@@ -9,18 +9,32 @@
 // The first start changes nothing and only looks. Limited = 28.5..31.5 for 20 s in a row and in no 10 s above 30.3: a limit is
 // never passed upwards, a slow GPU is not that even. That stays, whatever else the game shows. Above 33.5 for 10 s is only noted
 // ("fast"): half of the titles that hold 30 have a faster menu (32 of 61 in the logs of the testers), so it ends nothing. The
-// next starts look on, without the search for places, until the game does hold 30.
+// next starts look on, without the search for places, until the game does hold 30. (A full GPU can hold a game at an even 30 as
+// well: such a game is tried for nothing.) A start on trial for render_mode.h may be this first one, it changes nothing.
 // Then one candidate a start. The mark ("open") is on the disk before the first byte changes. Looked at once a second:
 //   a scan-out larger than in the first start, or a main target larger than both    out ("size")
 //   it ended with a crash report, without a frame or after the frames had stopped   out ("died"); the second one ends the search
 //   above 33.5 for 10 s                     good: used from now on, until two starts in a row are bad (died, or held at 30)
-//   held at 30 for 60 s in a row            no effect, out. It outweighs a fast menu: good takes three seconds above 33.5 for each
-//                                           second held, and a game that was fast by itself counts as held for 60 s already
+//   a pause (below) says free               good, for a game that was fast by itself two of them. Never asked again
+//   held at 30 for 60 s in a row, and the   no effect, out. It outweighs a fast menu: good takes three seconds above 33.5 for each
+//   last pause says held                    second held, and a game that was fast by itself counts as held for 60 s already
 //   slower                                  the GPU or the CPU is the limit: says nothing
-//   the game is closed before any of this   says nothing; three times in a row: the next candidate
+//   the game is closed before any of this   says nothing; three times in a row: the next candidate, and after the last one the
+//                                           first again. A start in which the GPU was full does not count
 // The answer stays in force until the game ends, so the verdict can still change in the same start, both ways.
-// Seconds count from frame UA_SHOWN on, while nothing of this plugin holds the game near 30 (ua_held), and not in a frame known
-// to have no scene (fewer than UA_SCENE draws: a film, a loading picture, a flat menu).
+//
+// The pause. With generated frames a full GPU holds a free game at 30 too: at 120 Hz a pair takes whole refreshes, and four of
+// them are 30.0, even and never passed (console 2026-12-23: 27 ms of the game and 6 of the canvas). So after 15 s in a row
+// at 30 the generation pauses for 3 s, less than once a minute, and the last two of them are measured:
+//   above 33.5                                                       free
+//   at 30, and the GPU had nothing to do for more than one refresh   held: the game had room to be faster
+//   else                                                             nothing, and the next pause comes after twice the time. The GPU
+//                           is full, or the game waits for the refresh after its work, which looks like 30 as well. Or the flips
+//                           do not go through the GPU's queue, so that its end is not seen
+//
+// Seconds count from frame UA_SHOWN on, while nothing of this plugin holds the game near 30 (ua_held), and not in a frame
+// without a scene (fewer than UA_SCENE draws: a film, a loading picture, a flat menu). The draws come from gvlook.h; where no
+// frame of the game can ever be counted, the first 3600 frames say nothing, and later the game is taken for one with a fast menu.
 //
 // NOT SEEN: the game's own speed. A game that moves on by a fixed step a frame runs too fast without its limit, and the rate
 // looks good. Only the player can tell; the row switches it off.
@@ -29,8 +43,8 @@
 //
 // LOG_DIR/uncap-<TITLE>.txt, one line per executable (hash of all the places and of the bytes around the candidates), the
 // newest first. A game update is another hash and starts over:
-//   title <id> app 01.24 list <hash> none 0 fast 0 ref 300 1920x1080 pick -1 open 0 seen 1 again 0 crash 0 tried 0:1,1:2 end
-// fast = it was above 33.5 by itself; ref = the rate it held by itself in tenths (0 = none yet) and its scan-out; tried = candidate:why (UA_NO ...).
+//   title <id> app 01.24 list <hash> none 0 fast 0 ref 300 1920x1080 pick -1 open 0 seen 1 sure 0 again 0 crash 0 tried 0:1,1:2 end
+// sure = a pause has shown pick to be right; fast = it was above 33.5 by itself; ref = the rate it held by itself in tenths (0 = none yet) and its scan-out; tried = candidate:why (UA_NO ...).
 // A line without its "end" or with a value that is no number is dropped. Deleting the file starts over.
 #pragma once
 /* uncap auto core (pure: tools/tests/test_uncap_auto.py compiles it on the PC, behind the cores of neomap.h and render_mode.h) */
@@ -44,6 +58,7 @@
 #define UA_SCENE 128u          // draws
 enum { UA_LOW = 285, UA_TOP = 303, UA_HIGH = 315, UA_FREE = 335 };   // tenths of a frame per second; UA_TOP: the mean of UA_BLOCK_S
 enum { UA_BLOCK_S = 10, UA_REF_S = 20, UA_FREE_S = 10, UA_SAME_S = 60, UA_WEIGHT = 3 };   // seconds in a row; seconds above for one held
+enum { UA_LOOK_S = 15, UA_GAP_S = 75, UA_GAP_MAX = 600 };   // seconds at 30 before a pause, between two (room for UA_SAME_S)
 enum { UA_NO = 1, UA_DIED = 2, UA_SIZE = 4, UA_SHORT = 8, UA_WHY = 15, UA_GOOD = 16 };   // why a candidate is out; the verdict good
 typedef struct { uintptr_t from; uint32_t rank; } UaCand;      // a function, by its first byte
 typedef struct {
@@ -53,12 +68,15 @@ typedef struct {
     int fast;                      // 1 = without a change it was above UA_FREE as well
     int ref, w, h;                 // without a change: the rate it held, its scan-out
     int pick, open;                // proven candidate, candidate of the start in progress; -1 = none
-    int seen, again;               // 0 no frame yet, 1 frames, 2 they have stopped, 3 a proven one was held at 30; bad or early starts in a row
+    int seen, sure, again;         // 0 no frame yet, 1 frames, 2 they have stopped, 3 a proven one was held at 30, 4 the GPU was full; -; bad or early starts in a row
     long long crash;               // signature of the crash report when the mark was set
     uint8_t why[UA_CANDS];         // 0 = not out
 } UaRec;
 // The last second; seconds in a row at 30 and above; the mean rate of the last UA_BLOCK_S at 30; all seconds held (in rows of UA_SAME_S) and above
 typedef struct { uint32_t flips, rate, sum; uint64_t t; int cap, fast, mean, held, above; } UaRate;
+// The pause: its second (0 = none), seconds until the next one, the time between two; what the pauses in a row have said (free > 0);
+// samples of the GPU, those with nothing to do; the rate of the last one
+typedef struct { int run, wait, gap, score; uint32_t flips, all, idle, rate; uint64_t t; } UaLook;
 
 static const NeoSite *ua_place(const NeoMap *calls, const NeoMap *readers, uint32_t i) { return i < calls->n ? &calls->s[i] : &readers->s[i - calls->n]; }
 // The candidates, best first, into c; of[i] = 1 + the candidate place i belongs to, 0 = none.
@@ -140,7 +158,8 @@ static int ua_read_line(const char **s, const char *title, UaRec *r)   // one li
             good = good && x && rm_int(v, 0, 9999, &r->w) && rm_int(x + 1, 0, 9999, &r->h) && (!r->ref || (r->w && r->h));
         } else if (!strcmp(k, "pick")) good = rm_int(v, -1, UA_CANDS - 1, &r->pick);
         else if (!strcmp(k, "open")) good = rm_int(v, -1, UA_CANDS - 1, &r->open);
-        else if (!strcmp(k, "seen")) good = rm_int(v, 0, 3, &r->seen);
+        else if (!strcmp(k, "seen")) good = rm_int(v, 0, 4, &r->seen);
+        else if (!strcmp(k, "sure")) good = rm_int(v, 0, 1, &r->sure);
         else if (!strcmp(k, "again")) good = rm_int(v, 0, 99, &r->again);
         else if (!strcmp(k, "crash")) {
             for (const char *p = v; *p && good; p++) { good = *p >= '0' && *p <= '9' && p - v < 18; r->crash = r->crash * 10 + (*p - '0'); }
@@ -163,8 +182,8 @@ static int ua_write(char *out, size_t cap, const char *title, const UaRec *rec, 
     for (int i = 0; i < n && at < cap; i++) {
         const UaRec *r = &rec[i];
         int any = 0;
-        at += (size_t)snprintf(out + at, cap - at, "title %s app %s list %08x none %d fast %d ref %d %dx%d pick %d open %d seen %d again %d crash %lld tried ", title,
-                               r->app[0] ? r->app : "-", r->list, r->none, r->fast, r->ref, r->w, r->h, r->pick, r->open, r->seen, r->again, r->crash);
+        at += (size_t)snprintf(out + at, cap - at, "title %s app %s list %08x none %d fast %d ref %d %dx%d pick %d open %d seen %d sure %d again %d crash %lld tried ", title,
+                               r->app[0] ? r->app : "-", r->list, r->none, r->fast, r->ref, r->w, r->h, r->pick, r->open, r->seen, r->sure, r->again, r->crash);
         for (int k = 0; k < UA_CANDS && at < cap; k++)
             if (r->why[k]) at += (size_t)snprintf(out + at, cap - at, "%s%d:%u", any++ ? "," : "", k, r->why[k]);
         if (at < cap) at += (size_t)snprintf(out + at, cap - at, "%s end\n", any ? "" : "-");
@@ -193,7 +212,8 @@ static int ua_next(const UaRec *r, uint32_t n)   // the candidate of a start, ou
     int dead = 0;
     if (r->pick >= 0) return (uint32_t)r->pick < n ? r->pick : -1;
     for (int k = 0; k < UA_CANDS; k++) dead += (r->why[k] & UA_DIED) != 0;
-    for (uint32_t k = 0; k < n && dead < UA_MAX_DEAD; k++) if (!r->why[k]) return (int)k;
+    for (int late = 0; late <= UA_SHORT; late += UA_SHORT)   // those that were never judged come again behind the others
+        for (uint32_t k = 0; k < n && dead < UA_MAX_DEAD; k++) if (r->why[k] == late) return (int)k;
     return -1;
 }
 // The mark of the start before this one. crash = there is a crash report the mark does not know.
@@ -204,10 +224,12 @@ static int ua_settle(UaRec *r, int crash, int *died)
     *died = k >= 0 && (crash || r->seen == 0 || r->seen == 2);
     if (k < 0) return 0;
     r->open = -1;
-    if (!*died && (out || (proven && r->seen == 1))) { r->again = 0; return UA_CLOSED; }
+    if (!*died && (out || (proven && r->seen != 3))) { r->again = 0; return UA_CLOSED; }
+    if (!*died && r->seen == 4) return UA_AGAIN;
     if (!out && ++r->again < (proven ? 2 : *died ? 1 : UA_MAX_SHORT)) return UA_AGAIN;
     r->again = 0;
     if (proven) r->pick = -1;
+    r->sure = 0;
     r->why[k] |= *died ? UA_DIED : proven ? UA_NO : UA_SHORT;
     return UA_REFUSED;
 }
@@ -234,19 +256,45 @@ static int ua_alone(UaRec *r, const UaRate *s, int w, int h)   // a start withou
     if (fast) r->fast = 1;
     return limited || fast;
 }
-// A start with a candidate. so = the game's own scan-out (0 = not registered yet), t = its main target in a frame of that many draws
-static int ua_verdict(const UaRec *r, const UaRate *s, uint32_t so_w, uint32_t so_h, uint32_t t_w, uint32_t t_h, uint32_t draws)
+// What a pause says: 1 free, -1 held, 0 nothing. all = 0: nobody knows what the GPU did
+static int ua_look_says(uint32_t rate, uint32_t idle, uint32_t all, uint32_t hz)
+{
+    if (rate > UA_FREE) return 1;
+    return rate >= UA_LOW && rate <= UA_HIGH && all && hz && idle * 100u >= all * (3000u / hz + 5u) ? -1 : 0;   // a frame at 30 is hz / 30 refreshes
+}
+static int ua_look_second(UaLook *l, const UaRate *s, int want, uint32_t hz)   // one second more. 1 = a pause has ended
+{
+    if (!l->run) {
+        if (l->wait) l->wait--;
+        l->run = want && !l->wait && s->cap >= UA_LOOK_S;
+        return 0;
+    }
+    if (!want) { l->run = 0; l->wait = UA_GAP_S; return 0; }
+    if (++l->run == 2) { l->flips = s->flips; l->t = s->t; l->idle = l->all = 0; }   // the first second: the last pairs leave the screen
+    if (l->run < 4) return 0;
+    l->run = 0;
+    l->rate = s->t > l->t ? (uint32_t)((uint64_t)(s->flips - l->flips) * 10000000ull / (s->t - l->t)) : 0u;
+    const int says = ua_look_says(l->rate, l->idle, l->all, hz);
+    l->gap = says || !l->gap ? UA_GAP_S : l->gap < UA_GAP_MAX ? 2 * l->gap : l->gap;
+    l->wait = l->gap;
+    if (says) l->score = says > 0 ? (l->score > 0 ? l->score : 0) + 1 : (l->score < 0 ? l->score : 0) + says;
+    return 1;
+}
+// A start with a candidate. easy = it could have been this fast without a change: it was once, or nobody knows whether there is a
+// scene. so = the game's own scan-out (0 = not registered yet), t = its main target in a frame of that many draws
+static int ua_verdict(const UaRec *r, const UaRate *s, int score, int easy, uint32_t so_w, uint32_t so_h, uint32_t t_w, uint32_t t_h, uint32_t draws)
 {
     const uint32_t w = (uint32_t)r->w > so_w ? (uint32_t)r->w : so_w, h = (uint32_t)r->h > so_h ? (uint32_t)r->h : so_h;   // the scan-out is smaller with render_mode
     if (so_w > (uint32_t)r->w + 15u || so_h > (uint32_t)r->h + 15u || (draws >= 128u && (t_w > w + 16u || t_h > h + 16u))) return UA_SIZE;
-    const int held = r->fast && s->held < UA_SAME_S ? UA_SAME_S : s->held;
-    return s->above >= UA_FREE_S && s->above >= UA_WEIGHT * held ? UA_GOOD : s->held ? UA_NO : 0;
+    const int no = score < 0 ? s->held : 0, held = easy && no < UA_SAME_S ? UA_SAME_S : no;
+    return score > easy || (s->above >= UA_FREE_S && s->above >= UA_WEIGHT * held) ? UA_GOOD : no ? UA_NO : 0;
 }
 static void ua_judge(UaRec *r, int k, int v)   // the mark stays: what the game dies of later in this start is the change as well
 {
     r->again = 0;
     if (v == UA_GOOD) { r->pick = k; r->why[k] = 0; return; }
     if (r->pick == k) r->pick = -1;
+    r->sure = 0;
     r->why[k] |= (uint8_t)v;
 }
 /* end uncap auto core */
@@ -265,6 +313,8 @@ static struct {
     UaCand cand[UA_CANDS];
     uint8_t of[2 * NEO_MAX];
     UaRate rate;
+    UaLook look;
+    int full;            // the last pause: at 30 with generated frames the GPU is full
     BetaWatch watch;
 } g_ua = { .k = -1 };
 
@@ -294,7 +344,7 @@ static void ua_last_start(void)
         int died;
         const int s = ua_settle(r, crash, &died);
         if (!s) continue;
-        STAGE("UNCAP AUTO: the last start with candidate %d (%s): %s%s -> %s", k, proven ? "proven" : "on trial", seen == 0 ? "no frame shown" : seen == 1 ? "frames shown" : seen == 2 ? "frames had stopped" : "held at 30",
+        STAGE("UNCAP AUTO: the last start with candidate %d (%s): %s%s -> %s", k, proven ? "proven" : "on trial", seen == 0 ? "no frame shown" : seen == 1 ? "frames shown" : seen == 2 ? "frames had stopped" : seen == 3 ? "held at 30" : "the GPU was full",
               crash ? ", crash report" : "", s == UA_CLOSED ? "nothing against it" : s == UA_AGAIN ? "one more try" : "not used again");
         if (died && !proven) { rm_blame(); g_rm_excused = 1; }   // neither frame generation nor a proven render size
         ua_save();
@@ -340,7 +390,6 @@ static void ua_boot(void)   // plugin_load, after rs_boot, uc_boot and neo_boot
     g_ua.want = g_cfg.uncap_auto;
     if (!g_ua.want || g_is_neo > 0) return;
     if (g_neo_census || ps4_stat(LOG_DIR "/uncap", &st) == 0) { g_ua.st = OPT_UC_FILE; STAGE("UNCAP AUTO: a flag file (uncap, neomap) decides, nothing done"); return; }
-    if (g_rm_trying) { g_ua.st = OPT_UC_WAIT; STAGE("UNCAP AUTO: this start tries a render size, nothing else"); return; }
     UaRec *was = ua_version();
     if (was && (was->none || (was->fast && !was->ref))) {   // without the search for the places
         g_ua.st = was->none ? OPT_UC_NONE : OPT_UC_FREE;
@@ -363,7 +412,10 @@ static void ua_boot(void)   // plugin_load, after rs_boot, uc_boot and neo_boot
           g_neo.n + g_neo_v.n, g_ua.cands, r->ref / 10, r->ref % 10, r->w, r->h, k, r->pick, (unsigned)(sceKernelGetProcessTime() - t0));
     r->none = k < 0;
     if (r->none) { g_ua.st = OPT_UC_NONE; ua_save(); return; }
+    if (g_rm_trying) STAGE("UNCAP AUTO: this start tries a render size and changes nothing else%s", r->ref ? "" : ", but it is measured");
+    if (g_rm_trying && r->ref) { g_ua.st = OPT_UC_WAIT; return; }
     if (!r->ref) { g_ua.st = r->fast ? OPT_UC_FREE : OPT_UC_REF; g_ua.r = r; return; }
+    if (r->why[k]) for (int i = 0; i < UA_CANDS; i++) if (r->why[i] == UA_SHORT) r->why[i] = 0;   // another round
     r->open = k; r->seen = 0; r->crash = rm_crash_sig();
     if (!ua_save()) { r->open = -1; g_ua.st = OPT_UC_NEXT; STAGE("UNCAP AUTO: " LOG_DIR "/uncap-%s.txt cannot be written, so the game stays as it is", g_title_id); return; }
     g_ua.r = r;
@@ -386,17 +438,33 @@ static int ua_held(void)
     const uint32_t n = !pairs ? (own > 0 ? (uint32_t)own + 1u : 1u) : slotplan_on() ? slotplan_n_min() : em;
     return hz < 36u * n;
 }
-static void ua_io_tick(uint64_t now)   // io thread, once a second
+// io thread: while something is open, frames are counted for it (gvlook.h): the search for vectors ends when it has them, often in a
+// menu. rm = what render_mode.h asks for, us between two frames, 0 = nothing
+static uint32_t ua_looking(uint32_t rm)
+{
+    const UaRec *r = g_ua.r;
+    if (!r || g_flips + g_vo_submit_flips < UA_SHOWN || r->sure) return rm;
+    const uint32_t us = (g_ua.k < 0 ? r->ref || r->fast : r->why[g_ua.k] || !g_ua_trying) ? 10u * RM_LOOK_US : RM_LOOK_US;
+    return rm && rm < us ? rm : us;
+}
+#define UA_PAUSE 2   // bit of g_fg60_hold: as fg60, no generated frames while the game's own rate is watched
+static void ua_io_tick(uint64_t now)   // io thread, once a second; in a pause every call takes a sample of the GPU
 {
     static uint64_t next;
+    static uint32_t vo;
     UaRec *r = g_ua.r;
-    if (!r || now < next) return;
+    if (!r) return;
+    if (g_ua.look.run > 1) {
+        g_ua.look.all++;
+        g_ua.look.idle += !__atomic_load_n(&g_cur_gcq, __ATOMIC_ACQUIRE) && __atomic_load_n(&g_sub_flip, __ATOMIC_ACQUIRE) == __atomic_load_n(&g_vo_sub_w, __ATOMIC_ACQUIRE);
+    }
+    if (now < next) return;
     next = now + 1000000ull;
     const uint32_t flips = g_flips + g_vo_submit_flips;
     const int held = ua_held(), k = g_ua.k;
     uint32_t w = 0, h = 0;
-    const uint32_t draws = flips >= UA_SHOWN ? gv_main_target(&w, &h) : 0u;   // 0 = nobody has counted them
-    const int blind = held || g_ua.rate.flips < UA_SHOWN || !g_ups.own_w || (draws && draws < UA_SCENE);   // the whole second
+    const uint32_t drawn = gv_main_target(&w, &h), draws = flips >= UA_SHOWN ? gv_frame_draws() : 0u;   // 0 = nobody has counted them
+    const int blind = held || g_ua.rate.flips < UA_SHOWN || !g_ups.own_w || (draws ? draws < UA_SCENE : flips < 4u * UA_SHOWN);   // the whole second
     g_ua.hold = held ? g_ua.hold + 1 : 0;
     g_ua.lock = held == 2;
     ua_second(&g_ua.rate, flips, now, blind);
@@ -415,16 +483,32 @@ static void ua_io_tick(uint64_t now)   // io thread, once a second
         else if (!was || s == 0) r->seen = 1;
         if (r->seen != was) ua_save();
     }
+    UaLook *l = &g_ua.look;
+    const uint32_t hz = (uint32_t)__atomic_load_n(&g_out_hz, __ATOMIC_RELAXED);
+    const int paused = l->run > 0, easy = r->fast || !draws;
+    if (l->run > 1 && g_vo_submit_flips != vo) l->idle = l->all = 0;   // flips that do not go through the GPU's queue: its end is not seen
+    if (ua_look_second(l, &g_ua.rate, !blind && !r->why[k] && !r->sure, hz)) {
+        const int says = ua_look_says(l->rate, l->idle, l->all, hz);
+        g_ua.full = says > 0 || (!says && l->all && l->rate >= UA_LOW);
+        if (!says && l->all && l->idle * 10u < l->all && r->seen == 1 && !g_ua.proven && r->pick != k) { r->seen = 4; ua_save(); }
+        lg("UNCAP AUTO: a pause without generated frames: %u.%u fps, the GPU had nothing to do for %d %% -> %s (%d in a row)\n", l->rate / 10u, l->rate % 10u, l->all ? (int)(l->idle * 100u / l->all) : -1,
+           says > 0 ? "free, with generated frames the GPU is full" : says ? "held at 30" : "says nothing", l->score);
+    }
+    if (l->run == 2) vo = g_vo_submit_flips;
+    if (l->run && !paused) __atomic_fetch_or(&g_fg60_hold, UA_PAUSE, __ATOMIC_ACQ_REL);
+    if (!l->run && paused) __atomic_fetch_and(&g_fg60_hold, ~UA_PAUSE, __ATOMIC_ACQ_REL);
     if (r->why[k] & UA_SIZE) return;
-    const int v = ua_verdict(r, &g_ua.rate, g_ups.own_w, g_ups.own_h, w, h, draws), shown = v == UA_NO ? 3 : 1;
+    const int v = ua_verdict(r, &g_ua.rate, l->score, easy, g_ups.own_w, g_ups.own_h, w, h, draws ? drawn : 0u), shown = v == UA_NO ? 3 : 1,
+              sure = r->sure || (v == UA_GOOD && l->score > easy);
     if (!v) return;
     if (v != UA_SIZE && g_ua.proven) {   // one start held at 30 can be a long film: the next one decides (ua_settle)
-        if (r->seen == shown || r->seen == 2) return;
-        r->seen = shown;
+        if ((r->seen == shown && r->sure == sure) || r->seen == 2) return;
+        r->seen = shown; r->sure = sure;
         g_ua.st = v == UA_NO ? OPT_UC_TRY : OPT_UC_ON;
         ua_save();
     } else {
-        if (v == UA_GOOD ? r->pick == k : (r->why[k] & v) != 0) return;
+        if (v == UA_GOOD ? r->pick == k && r->sure == sure : (r->why[k] & v) != 0) return;
+        r->sure = sure;
         ua_result(v);
     }
     lg("UNCAP AUTO: candidate %d of %u%s at frame %u: %u.%u fps, %d s above 33.5, %d s held at 30, scan-out %ux%u, main target %ux%u (%u draws) -> %s\n", k, g_ua.cands, g_ua.proven ? " (proven)" : "",
@@ -435,6 +519,7 @@ static int ua_row(int want, int *boot)   // the menu: what the row says. *boot =
 {
     *boot = want || g_ua.k >= 0 ? g_ua.want : 0;   // off, and nothing was changed: no new start needed
     if (g_is_neo > 0) return OPT_UC_HIDDEN;
+    if (g_ua.full && g_ua.rate.cap && (g_ua.st == OPT_UC_TRY || g_ua.st == OPT_UC_ON)) return g_ua.st == OPT_UC_ON ? OPT_UC_ON_FULL : OPT_UC_FULL;
     if (g_ua.st) return g_ua.hold >= 5 && (g_ua.st == OPT_UC_REF || g_ua.st == OPT_UC_TRY) ? (g_ua.lock ? OPT_UC_LOCK : OPT_UC_HELD) : g_ua.st;
     const UaRec *r = want ? 0 : ua_version();
     return r && r->none ? OPT_UC_HIDDEN : OPT_UC_OPEN;

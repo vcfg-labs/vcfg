@@ -85,7 +85,9 @@ enum { OPT_UC_HIDDEN,   // a PS4 Pro, or known to be of no use and switched off
        OPT_UC_LOCK,     // ... and cannot: the player's FPS lock does
        OPT_UC_TRY,      // this start tries a place in the game that nobody has proven yet
        OPT_UC_NEXT,     // the next start tries (another) one
+       OPT_UC_FULL,     // ... and the game is at 30 now because the GPU is full
        OPT_UC_ON,       // the limit is off
+       OPT_UC_ON_FULL,  // ... and the game is at 30 all the same: the GPU is full
        OPT_UC_FREE,     // the game runs above 30 by itself and was never held there so far
        OPT_UC_NONE,     // everything tried, or nothing to try
        OPT_UC_WAIT,     // this start tries a render size
@@ -430,7 +432,9 @@ static inline OptStat opt_uncap(const OptState *s)
     case OPT_UC_TRY: return opt_stat(OPT_READY, "testing, play on for about a minute");
     case OPT_UC_NEXT: return opt_stat(OPT_READY, "restart the game for the next test");
     case OPT_UC_WAIT: return opt_stat(OPT_READY, "waits for the Render scale test");
+    case OPT_UC_FULL: return opt_stat(OPT_READY, "GPU is full: try a lower Render scale");
     case OPT_UC_ON: return opt_stat(OPT_ACTIVE, "it works: the limit is now 60 fps");
+    case OPT_UC_ON_FULL: return opt_stat(OPT_LIMITED, "limit is off, but now the GPU is full");
     default: return opt_stat(OPT_READY, "restart the game to use it");
     }
 }

@@ -187,6 +187,7 @@ void gv_io_tick(void);
 const char *gv_appver(void);
 // The game's main render target in the last scanned frame that had one: its size, and as result that frame's draws (0 = none yet)
 uint32_t gv_main_target(uint32_t *w, uint32_t *h);
+uint32_t gv_frame_draws(void);   // draws of the last frame that was walked, also of one without a target of the screen's shape. 0 = none yet
 // Did that frame draw into any target of this size (16 pixels more or less)?
 int gv_has_target(uint32_t w, uint32_t h);
 // The target of that frame with the most depth tested draws, and how many: the 3D scene. Helper targets of half the size (ambient light, bloom,

@@ -360,12 +360,43 @@ def broken_pacing(m) -> str:
         return "" if pacing(rig.build(pathlib.Path(td))) else f"the broken copy \"{name}\" passes"
 
 
+def reload(name: str, main_c: str) -> list:
+    """the config file is read again in every start that frame 120 has seen, with generation or without; before that it is not"""
+    a = main_c.index("        if (cfg_due && g_inject_on == 8 && !g_bench_enabled) {\n")
+    body = main_c[a:main_c.index("        if (g_dump_frame && ", a)]
+    rc, out = clang(name, r"""
+#include <stdio.h>
+#include <stdint.h>
+static int g_inject_on, g_bench_enabled, saves, reads;
+static uint32_t g_last_disk_hash;
+static void save_adapt_ini(void) { saves++; }
+static void cfg_reload_from_disk(int force) { reads += force ? 100 : 1; }
+int main(void)
+{
+    int bad = 0;
+    for (int i = 0; i < 24; i++) {
+        const int cfg_due = i & 1, mode = i / 8 == 0 ? 0 : i / 8 == 1 ? 8 : 3;
+        g_last_disk_hash = i & 2 ? 0x8123u : 0; g_bench_enabled = i >> 2 & 1; g_inject_on = mode; saves = reads = 0;
+""" + body + r"""
+        const int on = cfg_due && !g_bench_enabled;
+        if (saves != (on && mode == 8) || reads != (on && (mode == 8 || g_last_disk_hash))) bad = printf("reload: mode %d, due %d, read before %d, bench %d: %d reads, %d saves\\n", mode, cfg_due, !!g_last_disk_hash, g_bench_enabled, reads, saves);
+    }
+    return bad != 0;
+}
+""", [])
+    return [] if rc == 0 else [out or f"reload: exit {rc}"]
+
+
 def main() -> None:
     rc, out = run_rules("rules", rules(MAIN), {})
     print(out, end="")
     fails = [] if rc == 0 else [f"rules: exit {rc}"]
     launcher()
-    fails += places()
+    fails += places() + reload("reload", MAIN)
+    for i, (a, b) in enumerate((("g_inject_on != 8 && g_last_disk_hash &&", "0 &&"), ("g_inject_on != 8 && g_last_disk_hash &&", "g_inject_on != 8 &&"), ("g_inject_on != 8 && g_last_disk_hash &&", "g_last_disk_hash &&"))):
+        assert MAIN.count(a) == 1, a
+        if not reload(f"reload{i}", MAIN.replace(a, b)):
+            fails.append(f"the broken copy {b!r} passes")
     exe = rig.build(ROOT)
     fails += pacing(exe)
     if not fails:

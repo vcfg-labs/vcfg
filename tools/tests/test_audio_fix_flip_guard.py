@@ -451,7 +451,12 @@ __FNS__
 static void menu_defaults(void)
 {
     uint32_t edge = PAD_SQUARE;
-    int vis[4], nvis = 1;
+    int vis[4] = { 0 }, nvis = 1;
+    struct { int rm, uc; } os;   /* the menu's rows are not this test's business */
+#define opt_state_now(c, s) ((s)->rm = (s)->uc = 0)
+#define opt_menu_add_render(v, n, st) (n)
+#define opt_menu_add_uncap(v, n, st) (n)
+#define opt_menu_index_of(v, n, r) 0
 __SQUARE__
 }
 

@@ -1110,7 +1110,7 @@ for ok, what in (
     (re.search(r"c->render_mode\s+= 0;", MAIN), "off by default"),
     ('if (c.render_mode) fprintf(f, "render_mode = %d\\n", c.render_mode);' in MAIN, "the menu's save"),
     ("case OPT_ROW_RENDER: c->render_mode = (c->render_mode + (dir > 0 ? 1 : 4)) % 5; break;" in MAIN, "left / right"),
-    (MAIN.count("opt_menu_add_render(vis, nvis, os.rm)") == 3, "the row is drawn and counted the same way"),
+    (MAIN.count("opt_menu_add_render(vis, nvis, os.rm)") == MAIN.count("nvis = opt_menu_rows_cv(") == 4, "the row is drawn and counted the same way"),
     ("if (g_rs_cmd.mode == 2) attr = rs_scanout_note(attr, &rs_attr);" in MAIN, "1440x810 is a size of a tag start too: only that start may change it"),
     ("} else if (RM_TRYING) {" in read("debug_hooks.h"), "a crash on trial adapts nothing"),
     ('"render_mode"' in (ROOT / "launcher/src/main.c").read_text(encoding="utf-8", errors="replace"), "the app keeps the key"),
