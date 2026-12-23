@@ -14,6 +14,8 @@
 // Every start settles the mark of the one before. That start died when it left a crash report, or before the verdict
 // showed no frame or had stopped showing them. The candidate is then not used again at that size (a proven one: after the
 // second time in a row) and this start goes on with the next one. A game the player closed early costs nothing.
+// A menu alone proves less than the scene: until that was seen at this size the start stays on trial, also for the crash
+// handler. And a place that has worked at one size is the right place: what goes wrong at another size costs that size only.
 // Half the size (mode 4) is different in two ways. VideoOut refuses every scan-out below 1280x720, and a game that gets this error
 // dies: a place that sizes the scan-out is asked for 960x540 only after a start at 1280x720 has seen that a picture can be shown
 // (RM_ROOM, ups_front_register); until then, and where it cannot, the game runs at 1280x720. And a 1080p scene has helper targets
@@ -23,7 +25,7 @@
 //
 // LOG_DIR/rmode-<TITLE>.txt, one line per executable of the title (the hash of its candidate list), the newest first:
 //   title <id> list <hash> app 01.06 none 0 pick 3 ok 8 open -1 mode 3 seen 0 again 0 crash 0 tried 0:1,2:8 end
-// tried = candidate:why, bit 0 = no effect, bit 1..4 = died at mode 1..4 (4: or no effect there). ok = the modes the pick is proven
+// tried = candidate:why, bit 0 = no effect, bit 1..4 = died at mode 1..4 (or no effect there: 4, and a place the scene has proven). ok = the modes the pick is proven
 // at, the same bits; bit 0 = its main target was seen too, so nothing takes the verdict back any more; bit 5 = RM_ROOM. A game update is another list, so it starts over; the old line stays for a way back. A line without its "end" or
 // with a value that is no number is damaged and dropped. A line written by hand needs the number of the candidate only
 // ("pick 3", numbers in rscale-<TITLE>.txt) and wins once. Deleting the file starts over.
@@ -234,6 +236,7 @@ static void rm_mark(RmRec *r, int k, int bit)
 static int rm_is_reader(const RsList *l) { return l->n && l->c[0].kind >= RS_READER; }   // or another engine's rate
 static int rm_out(const RsList *l, int why, int mode) { return (why & (1 | (rm_is_reader(l) ? 0 : 1 << 3) | 1 << mode)) != 0; }
 static int rm_proven(const RmRec *r, int k, int mode) { return k >= 0 && k == r->pick && (r->ok >> mode & 1); }
+static int rm_firm(const RmRec *r, int k, int mode) { return rm_proven(r, k, mode) && (r->ok & 1); }   // in the scene, not in a menu alone
 // Ranking. In every game measured the pair in writable data was the right one when there was one; then the 8-byte immediate
 // and the two immediates of a call's arguments (registers, close together); immediates stored into memory fill tables.
 static int rm_rank(const RsCand *c)
@@ -248,7 +251,11 @@ static int rm_rank(const RsCand *c)
 // The candidate for a start at this mode, -1 = none.
 static int rm_next(const RsList *l, const RmRec *r, int mode)
 {
-    if (r->pick >= 0) return (uint32_t)r->pick < l->n && !rm_out(l, rm_why(r, r->pick), mode) ? r->pick : -1;
+    if (r->pick >= 0) {
+        int why = rm_why(r, r->pick);
+        if ((r->ok & 0x1E) && mode < 3) why &= ~(1 << 3);   // it has worked at a size: what died at 1280x720 was that size
+        return (uint32_t)r->pick < l->n && !rm_out(l, why, mode) ? r->pick : -1;
+    }
     int out = 0, dead = 0, best = -1, rank = 99;
     for (int i = 0; i < r->ntried; i++) {
         if (!rm_out(l, r->tried[i].why, mode)) continue;
@@ -283,9 +290,14 @@ static int rm_settle(RmRec *r, int crash, int *died)
     r->open = -1;
     if (!*died && proven) { r->again = 0; return RM_CLOSED; }
     // not proven: three starts in a row that show frames and end before the verdict are no accident either
-    if (++r->again < (proven ? 2 : *died ? 1 : 3)) return RM_AGAIN;
+    const int firm = rm_firm(r, k, r->mode);
+    if (++r->again < (firm ? 2 : *died ? 1 : 3)) return RM_AGAIN;
     r->again = 0;
     rm_mark(r, k, r->mode);
+    if (proven && !firm) {   // only a menu was seen: nothing is left of that, and the other places get their turn
+        r->ok &= ~(1 << r->mode);
+        if (!(r->ok & 0x1E)) { r->pick = -1; r->ok = 0; }
+    }
     return RM_REFUSED;
 }
 // so = the game's own scan-out; t = its main target in a frame of that many draws (0 = no scan of a frame yet)
@@ -314,11 +326,14 @@ static void rm_verdict(RmRec *r, int k, int mode, int good, int seen)   // seen 
 {
     if (!good) {
         r->open = -1; r->again = 0;
+        if (mode != RM_HALF && r->pick == k && (r->ok & 1) && (r->ok & 0x1E & ~(1 << mode))) { r->ok &= ~(1 << mode); rm_mark(r, k, mode); return; }
         if (mode == RM_HALF) r->ok &= ~(1 << RM_HALF);
         else if (r->pick == k) { r->pick = -1; r->ok = 0; }
         rm_mark(r, k, mode == RM_HALF ? RM_HALF : 0);
         return;
     }
+    // the scene has proven this place at another size, and at this one there was a menu only: not in the record yet
+    if (!seen && r->pick == k && (r->ok & 1) && !rm_proven(r, k, mode)) { r->again = 0; return; }
     if (r->pick != k) { r->pick = k; r->ok = 0; }
     if (!(r->ok >> mode & 1)) r->again = 0;
     r->ok |= 1 << mode | (seen != 0);
@@ -385,6 +400,7 @@ static struct {
     uint32_t from;   // the scan they began with
     int sure;        // the verdict has seen the scene
     BetaWatch watch;
+    int memo;        // rm_memo has looked
 } g_rm = { .k = -1, .result = -1, .last = -1 };
 
 static int rm_save(void)   // 1 = on the disk
@@ -476,6 +492,7 @@ static void rm_last_start(void)
         RmRec *r = &g_rm.rec[i];
         int k = r->open, proven = rm_proven(r, k, r->mode), seen = r->seen, crash = sig && sig != r->crash, died;
         if (g_rm_excused && proven) { crash = 0; r->seen = 1; }
+        proven = rm_firm(r, k, r->mode);
         int s = rm_settle(r, crash, &died);
         if (!s) continue;
         STAGE("RENDER MODE: the last start at %ux%u with candidate %d (%s): %s%s -> %s", g_rm_w[r->mode], g_rm_h[r->mode], k,
@@ -564,8 +581,8 @@ static void rm_result(int good, int seen)
 {
     RmRec *r = g_rm.r;
     g_rm.result = good;
-    g_rm_trying = 0;
     rm_verdict(r, g_rm.k, g_rm.mode, good, seen);
+    g_rm_trying = good && !rm_firm(r, g_rm.k, g_rm.mode);
     snprintf(r->app, sizeof(r->app), "%.7s", gv_appver());
     const int next = g_rm.mode == RM_HALF ? RM_HALF - 1 : g_rm.mode;   // after half the next start goes back to 1280x720
     g_rm.st = good ? OPT_RM_ON : rm_next(&g_rs, r, next) >= 0 ? OPT_RM_NEXT : rm_over(&g_rs, r);
@@ -579,13 +596,25 @@ static void rm_not_written(void)
     g_rm.k = -1;
     g_ups_auto = 0;
 }
+// A start at a smaller scan-out without memory for the 1080p buffers left classic-<TITLE>.auto (see the end of rm_io), and that
+// start is over. The game is at 1920x1080 again, so the canvas gets it back from the next start on. A Pro: classic_memo_res_check.
+static void rm_memo(void)
+{
+    char line[160], p[96];
+    if (g_rm.memo || !g_rm.n || g_flips + g_vo_submit_flips < INJECT_AFTER_FLIPS || g_ups.own_w != UPS_OUT_W || g_ups.own_h != UPS_OUT_H) return;
+    g_rm.memo = 1;
+    if (!classic_memo_read(line, sizeof(line)) || strncmp(line, "CANVAS RES", 10) || strstr(line, " 1920x1080 ")) return;
+    classic_memo_path(p, sizeof(p));
+    sceKernelUnlink(p);
+    lg("RENDER MODE: the game draws 1920x1080 again -> classic-%s.auto (%s) deleted\n", g_title_id, line);
+}
 // io thread, once a second
 static void rm_io(void)
 {
     RmRec *r = g_rm.r;
     if (g_is_neo > 0) gv_half_wide = 1;
     if (g_is_neo > 0 && !g_rm_sized && g_cfg.render_mode > 0 && !g_rs_file) rm_size_note();
-    if (g_rm.k < 0) return;
+    if (g_rm.k < 0) { rm_memo(); return; }
     if (g_is_neo > 0 && g_rm.result < 0 && g_ups.own_w && !rm_so_fits(g_rm.mode, g_ups.own_w, g_ups.own_h)) {   // another video setting: the note is old
         char p[64];
         rm_size_path(p, sizeof(p));
@@ -596,8 +625,10 @@ static void rm_io(void)
         return;
     }
     uint32_t flips = g_flips + g_vo_submit_flips;
+    const int firm = rm_firm(r, g_rm.k, g_rm.mode);
+    if (r->open >= 0) g_rm_trying = !firm;   // whose fault a crash is. plugin_load has asked it already (uncap_auto.h), for a menu's verdict: no trial
     if (flips < INJECT_AFTER_FLIPS) return;
-    if (r->open >= 0 && g_rm.result < 0) {
+    if (r->open >= 0 && (g_rm.result < 0 || !firm)) {   // a hang leaves no crash report
         int was = r->seen, s = beta_watch_tick(&g_rm.watch, flips);
         if (s == 1) r->seen = 2;
         else if (!was || s == 0) r->seen = 1;

@@ -351,11 +351,71 @@ static void c_proven(void)
     crashes = 0; start(3); CHECK(changed(VAR), "after one crash"); play(60); CHECK(now().again == 1, "still counted: a later crash would be the second");
     start(3); CHECK(now().again == 0 && changed(VAR), "a good start forgets it");
     crashes = 1 << VAR; play(60); start(3); CHECK(changed(VAR), "one"); play(60);
-    start(3); CHECK(!touched() && !g_ups_auto && row_ok(3, "does not work in this game, set Off"), "two in a row: %s", fs_get(REC));
+    start(3); CHECK(!touched() && !g_ups_auto && row_ok(3, "not at this size, choose another one"), "two in a row: %s", fs_get(REC));
+    start(1); CHECK(changed(VAR) && !g_rm_trying && !now().none, "1600x900 was proven and stays: %s", fs_get(REC));
     /* the same late in the game, after the verdict; it dies at the largest size only */
     clean(); game(VAR, 0, 0, 0); start(1); play(200); fs_put(CRASH, "late"); start(1); CHECK(changed(VAR), "one late crash"); play(200); fs_put(CRASH, "late again");
     start(1); CHECK(!touched() && row_ok(1, "not at this size, choose another one") && row_ok(3, "restart the game to use it"), "1600x900 only: %s", fs_get(REC));
     start(3); CHECK(changed(VAR) && play(60) && row(3) == OPT_RM_ON, "1280x720 still works");
+}
+static int blamed(void) { BetaExpState b; beta_exp_parse(fs_get(LOG_DIR "/betaexp-TITLE00001.ini"), &b); return b.exp != 0; }   /* frame generation */
+static void judged(void) { g_bx.exp = g_bx.run = 1; beta_exp_write(); }
+#define MEMO LOG_DIR "/classic-TITLE00001.auto"
+static void c_other_sizes(void)
+{
+    /* one size is proven in the scene, another one dies at once or has no effect: that costs the other one only */
+    for (int how = 0; how < 3; how++) for (int m = 1; m <= 2; m++) {
+        clean(); image(1, 0); game(VAR, 0, 0, 0); start(m); play(60); CHECK(now().ok == (1 << m | 1), "%s", fs_get(REC));
+        start(3); CHECK(changed(VAR) && g_rm_trying, "1280x720 on trial");
+        if (how == 0) crashes = 1 << VAR; else if (how == 1) hangs = 1 << VAR; else scene1080 = 1;
+        play(60); crashes = hangs = scene1080 = 0;
+        start(3); CHECK(!touched() && row_ok(3, "not at this size, choose another one") && !now().none, "how %d: 1280x720 is out: %s", how, fs_get(REC));
+        start(4); CHECK(!touched(), "and half with it");
+        start(3 - m); CHECK(changed(VAR) && g_rm_trying, "how %d: the size between may be tried", how); play(2 * 60);
+        start(m); CHECK(changed(VAR) && !g_rm_trying && row(m) == OPT_RM_ON, "how %d: mode %d stays proven: %s", how, m, fs_get(REC)); play(60);
+    }
+    /* a place that never worked: out for every size, as before */
+    clean(); image(1, 0); game(REGS, 1 << VAR, 0, 0); start(3); play(60); start(1); CHECK(!changed(VAR) && touched(), "never proven");
+}
+static void c_menu(void)
+{
+    /* the verdict of a menu, then the scene hangs or crashes, in the same start or in the next one */
+    for (int how = 0; how < 2; how++) for (int next = 0; next < 2; next++) {
+        clean(); image(1, 0); game(VAR, 0, 0, 0); start(3); play(40);
+        CHECK(g_rm.result == 1 && now().ok == 1 << 3 && g_rm_trying, "a menu: works for now, still on trial: %s", fs_get(REC));
+        if (next) { start(3); CHECK(!g_rm_trying && row(3) == OPT_RM_ON, "for the start the size works"); play(3); CHECK(g_rm_trying, "from its first seconds on"); play(40); CHECK(g_rm_trying, "a crash would be its fault"); }
+        judged();
+        if (how) fs_put(CRASH, "in the scene"); else for (int i = 0; i < 15; i++) sec(0);
+        CHECK(now().seen == (how ? 1 : 2), "how %d: %s", how, fs_get(REC));
+        start(3); CHECK(!changed(VAR) && touched() && rm_why(g_rm.r, VAR) == 1 << 3 && now().pick == -1, "how %d, next %d: the next place: %s", how, next, fs_get(REC));
+        CHECK(!blamed(), "not the fault of frame generation");
+    }
+    /* frames that stop and go on are no hang; the scene ends the trial and the watch */
+    clean(); image(1, 0); game(VAR, 0, 0, 0); start(3); play(40); for (int i = 0; i < 15; i++) sec(0); CHECK(now().seen == 2, "a long loading"); sec(30); CHECK(now().seen == 1, "goes on");
+    play(60); CHECK(!g_rm_trying && (now().ok & 1), "the scene: %s", fs_get(REC)); judged(); for (int i = 0; i < 15; i++) sec(0); CHECK(now().seen == 1, "from here on a crash report counts");
+    fs_put(CRASH, "later"); start(3); CHECK(changed(VAR) && blamed(), "one is forgiven and is judged by the others too");
+    /* the place is proven at 1600x900, at 1280x720 there are menus only: nothing is held against it, nothing is proven */
+    clean(); start(1); play(60);
+    for (int i = 0; i < 5; i++) { start(3); CHECK(changed(VAR) && g_rm_trying, "menu %d", i); play(40); CHECK(now().ok == (1 << 1 | 1) && now().again == 0 && g_rm_trying && row_ok(3, "it works: the game draws 1280x720"), "menu %d: %s", i, fs_get(REC)); }
+    fs_put(CRASH, "in the scene"); start(3); CHECK(!touched() && row(3) == OPT_RM_NOSIZE, "one death"); start(1); CHECK(changed(VAR) && !g_rm_trying, "1600x900 stays");
+    start(2); play(100); CHECK(now().ok == (1 << 2 | 1 << 1 | 1), "the scene proves the next one: %s", fs_get(REC));
+}
+static void c_memo(void)
+{
+    /* the canvas refused 1280x720 and wrote its memo; the start after that is at 1920x1080 */
+    for (int how = 0; how < 2; how++) {
+        clean(); image(1, 0); game(VAR, 0, 0, 0); start(3); play(60); fs_put(MEMO, "CANVAS RES need=0x0 fmt=0x80000000 1280x720 neo=0");
+        start(3); play(60); CHECK(fs_find(MEMO) != 0, "kept while the size is on");
+        if (how) { crashes = 1 << VAR; play(10); start(3); play(10); crashes = 0; }
+        start(how ? 3 : 0); CHECK(!touched(), "how %d: the game's own size", how); sec(30); g_ups.own_w = 1920; g_ups.own_h = 1080; for (int i = 0; i < 9; i++) sec(30);
+        CHECK(!fs_find(MEMO), "how %d: the memo goes", how);
+    }
+    static const char *const other[3] = { "CANVAS LOWMEM need=0x0 1280x720 neo=0", "CANVAS RES need=0x0 fmt=0x80000000 1920x1080 neo=0", "CANVAS RES need=0x0 fmt=0x80000000 1280x720 neo=0" };
+    for (int i = 0; i < 3; i++) {
+        if (i == 2) clean();   /* a game the row was never used in */
+        fs_put(MEMO, other[i]); start(0); g_ups.own_w = 1920; g_ups.own_h = 1080; for (int s = 0; s < 9; s++) sec(30); CHECK(fs_find(MEMO) != 0, "memo %d stays", i);
+    }
+    clean(); start(3); play(60); fs_put(MEMO, other[2]); start(0); g_ups.own_w = 1280; g_ups.own_h = 720; for (int s = 0; s < 9; s++) sec(30); CHECK(fs_find(MEMO) != 0, "the game itself is at 1280x720");
 }
 static void d_closed(void)
 {
@@ -883,7 +943,7 @@ static void h_menu(void)
 int main(int argc, char **argv)
 {
     g_talk = argc > 1; (void)argv;
-    a_off(); b_search(); c_proven(); d_closed(); e_record(); f_flags(); g_unreal(); g_reader(); i_scene(); j_half(); k_live(); l_rate(); m_shares(); n_pro(); h_menu();
+    a_off(); b_search(); c_proven(); c_other_sizes(); c_menu(); c_memo(); d_closed(); e_record(); f_flags(); g_unreal(); g_reader(); i_scene(); j_half(); k_live(); l_rate(); m_shares(); n_pro(); h_menu();
     printf("%d failures\n", bad);
     return bad != 0;
 }
@@ -921,6 +981,16 @@ for name, a, b in (
     ("scene_scans", "(!alone || draws < 128u || scans != g_rm.from)", "1"),
     ("scene_noscan", "if (good < 0 && !draws && flips >= 4u * RM_FLIPS) good = 0;", ""),
     ("reader_upscaler", "    if (rm_is_reader(&g_rs)) {\n        STAGE", "    g_ups_auto = 1;\n    if (rm_is_reader(&g_rs)) {\n        STAGE"),
+    ("other_dead", "if ((r->ok & 0x1E) && mode < 3) why &= ~(1 << 3);", ""),
+    ("other_none", "if (mode != RM_HALF && r->pick == k && (r->ok & 1) &&", "if (0 &&"),
+    ("menu_watch", "(g_rm.result < 0 || !firm)", "(g_rm.result < 0)"),
+    ("menu_fault", "if (r->open >= 0) g_rm_trying = !firm;", ""),
+    ("menu_two", "(firm ? 2 : *died ? 1 : 3)", "(proven ? 2 : *died ? 1 : 3)"),
+    ("menu_pick", "if (!(r->ok & 0x1E)) { r->pick = -1; r->ok = 0; }", ""),
+    ("menu_blame", "        proven = rm_firm(r, k, r->mode);\n", ""),
+    ("menu_size", "if (!seen && r->pick == k && (r->ok & 1) && !rm_proven(r, k, mode)) { r->again = 0; return; }", ""),
+    ("memo", "if (g_rm.k < 0) { rm_memo(); return; }", "if (g_rm.k < 0) return;"),
+    ("memo_mine", "g_rm.memo || !g_rm.n ||", "g_rm.memo ||"),
     ("live_way", "if (m != was) g_rm_stay = -1;", "if (0) g_rm_stay = -1;"),
     ("live_mark", "if (k >= 0) rm_begin(r, k, m, rm_crash_sig());\n    else {", "if (k < 0) {"),
     ("live_back", "} else if (g_us_by == 2) us_point(&g_us, g_us_game);", "}"),
