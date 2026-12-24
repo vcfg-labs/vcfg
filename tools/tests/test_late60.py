@@ -136,7 +136,7 @@ def build_common_harness(root: pathlib.Path) -> tuple[str, dict[str, bool]]:
     small_fns = (AC.fn(main_c, "static inline int hfr_allows_60fps_fg(void)") + "static int g_auto_route;\n" +
                  AC.fn(main_c, "static inline int native60_blocks_fg(void)") + AC.fn(main_c, "static uint32_t tile_idx_now(void)") +
                  between(main_c, "static int g_mid1080_on = 1;", "// generated frames can be written: the game still scans out") +
-                 AC.fn(main_c, "static int32_t hfr_desired_flip_rate(void)"))
+                 AC.fn(main_c, "static int uncap_flip(void)") + "\n" + AC.fn(main_c, "static int32_t hfr_desired_flip_rate(void)"))
     beta_flags = (between(main_c, "#ifndef VCFG_IS_BETA", "#endif") + "#endif\n" + between(main_c, "static const char *const k_beta_on[] = {", "/* beta heal core */") +
                   between(main_c, "/* mem gate core */", "/* end mem gate core */") +
                   between(main_c, "static int g_mem_flag[MEM_N];", "// small text file -> t"))

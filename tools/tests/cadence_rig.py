@@ -144,7 +144,7 @@ static void gpu_step(int64_t dt)
 }
 
 /* ---- state of main.c the extracted code reads ---- */
-static struct { int framegen, fps_lock, fg_mult, target_hz, pace_order, dbg_rec_shift, present_copy, preset, render_mode; } g_cfg;
+static struct { int framegen, uncap_auto, fps_lock, fg_mult, target_hz, pace_order, dbg_rec_shift, present_copy, preset, render_mode; } g_cfg;
 static uint64_t g_freq = 1000000000ull;
 static volatile int g_out_hz = 60;
 static struct { int on, lock, route; } g_ff;   /* Force FG: the lock is set for it, the player's own values are kept here */
@@ -783,7 +783,7 @@ def source(root: pathlib.Path = ROOT) -> str:
     f60 = "static int free60_frame(" in m                                   # FREE60
     qd = "static int queue_drain(" in m                                      # QUEUE DRAIN
     names = ["static uint32_t refresh_period_q8(void)\n{", "static uint32_t fg_eff_mult_now(void)\n{",
-             "static int32_t hfr_desired_flip_rate(void)\n{", "static uint32_t hfr_pair_nvb(uint32_t em)\n{",
+             "static int uncap_flip(void)", "static int32_t hfr_desired_flip_rate(void)\n{", "static uint32_t hfr_pair_nvb(uint32_t em)\n{",
              "static void vblank_pll_update(uint64_t vb_cnt, uint64_t vb_time_us)\n{",
              "static uint32_t vblank_period_us(void)\n{", "static uint32_t vblank_to_next_edge_us(",
              "static uint32_t pll_predict_t_interp_q16(", "static void pll_commit_frame_vblank(",

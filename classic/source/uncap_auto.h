@@ -566,8 +566,37 @@ static int ua_pause(int want, int ready, int lim)   // once a second. 1 = a paus
     if (!l->run && paused) __atomic_fetch_and(&g_fg60_hold, ~UA_PAUSE, __ATOMIC_ACQ_REL);
     return over;
 }
+// The other kind of limit: the game asks VideoOut for 30 pictures a second (main.c uncap_flip). Nothing is searched or tried for it, it
+// is lifted while the row is on. Here: the row was switched in the running game, and the game's own frames, per second x 10.
+static uint32_t g_ua_flips10;
+static void ua_flip_tick(uint64_t now)
+{
+    static uint64_t next, t0;
+    static uint32_t n0;
+    static int was = -1;
+    if (now < next) return;
+    next = now + 1000000ull;
+    const int on = g_cfg.uncap_auto != 0;
+    if (was >= 0 && on != was) hz_sync_flip_rate_hw();
+    was = on;
+    const uint32_t n = g_flips + g_vo_submit_flips;
+    if (now - t0 < 3000000ull) return;
+    if (t0) g_ua_flips10 = (uint32_t)((uint64_t)(n - n0) * 10000000ull / (now - t0));
+    t0 = now; n0 = n;
+}
+static int ua_flip_row(int want)   // -1: the rest of this file knows more
+{
+    if (g_game_flip_rate < 1 || g_ua.k >= 0) return -1;
+    const int alone = g_is_neo > 0 || g_ua.st == OPT_UC_NONE || g_ua.st == OPT_UC_FREE;   // no other limit is looked for
+    if (!want) return alone ? OPT_UC_OPEN : -1;
+    if (g_ua_flips10 > UA_FREE) return OPT_UC_ON;
+    if (!alone) return -1;
+    const int held = ua_held(300);
+    return held == 2 ? OPT_UC_LOCK : held == 1 ? OPT_UC_HELD : OPT_UC_STAY;
+}
 static void ua_io_tick(uint64_t now)   // io thread, once a second; in a pause every call takes a sample of the GPU
 {
+    ua_flip_tick(now);
     static uint64_t next;
     UaRec *r = g_ua.r;
     if (!r && (g_ua.want || g_ua.asked || !g_cfg.uncap_auto || g_is_neo > 0)) return;
@@ -661,6 +690,8 @@ static void ua_restarts(void)   // menu_restart.h: the player ends this start, w
 static int ua_row(int want, int *boot)   // the menu: what the row says. *boot = the key this start was made with
 {
     const UaRec *now = g_ua.r;
+    const int flip = ua_flip_row(want);
+    if (flip >= 0) { *boot = want; return flip; }
     const int live = now && g_ua.want && g_ua.engine && (g_ua.k == UA_ENGINE || (g_ua.k < 0 && ua_next(now, g_ua.cands, 1) == UA_ENGINE));   // acts in the running game, both ways
     *boot = live ? want : want || g_ua.k >= 0 ? g_ua.want : 0;   // off, and nothing was changed: no new start needed
     if (g_is_neo > 0) return OPT_UC_HIDDEN;

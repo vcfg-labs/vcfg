@@ -576,6 +576,7 @@ static int slotplan_on(void) {{ return 0; }}
 {small_fns}
 static int g_fg_off;
 static uint32_t fg_eff_mult_now(void) {{ return 2u; }}
+{fn(main_c, "static int uncap_flip(void)")}
 {fn(main_c, "static int32_t hfr_desired_flip_rate(void)")}
 static int32_t raw_sceVideoOutSubmitFlip(int32_t h, int32_t idx, uint32_t mode, int64_t arg);
 static int32_t vo_submit_flip_raw(int32_t h, int32_t idx, uint32_t mode, int64_t arg) {{ return raw_sceVideoOutSubmitFlip(h, idx, mode, arg); }}

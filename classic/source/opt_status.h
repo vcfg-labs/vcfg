@@ -101,7 +101,8 @@ enum { OPT_UC_HIDDEN,   // a PS4 Pro, or known to be of no use and switched off
        OPT_UC_NONE,     // everything tried, or nothing to try
        OPT_UC_WAIT,     // this start tries a render size
        OPT_UC_FILE,     // a test file (LOG_DIR/uncap, neomap) decides
-       OPT_UC_SEEK };   // as OPT_UC_REF, and the engine's variables are not found yet (uncap.h looks for them for 120 s)
+       OPT_UC_SEEK,     // as OPT_UC_REF, and the engine's variables are not found yet (uncap.h looks for them for 120 s)
+       OPT_UC_STAY };   // the flip rate the game asked VideoOut for is lifted, and it stays at 30 all the same
 // "Unlock FPS" goes in front of the last row (Opacity) too, behind "Render scale".
 static inline int opt_menu_add_uncap(int *ids, int n, int uc)
 {
@@ -488,7 +489,7 @@ static inline OptStat opt_render(const OptState *s)
     default: return opt_stat(OPT_READY, "restart the game to use it");
     }
 }
-// Unlock FPS: always a new start.
+// Unlock FPS: a new start, but for an engine's variable and the flip rate (uncap_auto.h ua_row gives uc_boot).
 static inline OptStat opt_uncap(const OptState *s)
 {
     int on = s->uncap_auto != 0;
@@ -510,6 +511,7 @@ static inline OptStat opt_uncap(const OptState *s)
     case OPT_UC_FULL: return opt_stat(OPT_READY, "GPU is full: try a lower Render scale");
     case OPT_UC_ON: return opt_stat(OPT_ACTIVE, "it works: the limit is now 60 fps");
     case OPT_UC_ON_FULL: return opt_stat(OPT_LIMITED, "limit is off, but now the GPU is full");
+    case OPT_UC_STAY: return opt_stat(OPT_LIMITED, "limit is off, the game stays at 30");
     default: return opt_stat(OPT_READY, "restart the game to use it");
     }
 }

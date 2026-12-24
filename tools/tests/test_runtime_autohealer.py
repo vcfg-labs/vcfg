@@ -171,6 +171,7 @@ static uint64_t us = 0;
 {ac.decls(text, "g_classic_lean", "g_mid1080", "g_hw_flip_rate_applied")}
 static uint64_t g_scan_lin_lo = 0, g_scan_lin_hi = 0;
 static int g_t_is_neo = 0;
+static int uncap_flip(void) {{ return 0; }}
 static int32_t hfr_desired_flip_rate(void) {{ return 0; }}   /* 60 Hz output */
 static size_t neo_tiled_scan_bytes(void) {{ return 0; }}
 static int boot_rotate_prev(const char *a, const char *b) {{ (void)a; (void)b; return 0; }}   /* test_crash_rotate */

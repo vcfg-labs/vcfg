@@ -93,7 +93,7 @@ static void flip(uint32_t index)
 
 
 FRAME120 = "\n".join(fn(M, s) for s in (
-    "static int read_mode_raw(void)", "static int32_t hfr_desired_flip_rate(void)\n{", "static void io_start(void)", "static void mon_start(void)", "static void menu_start(void)",
+    "static int read_mode_raw(void)", "static int uncap_flip(void)", "static int32_t hfr_desired_flip_rate(void)\n{", "static void io_start(void)", "static void mon_start(void)", "static void menu_start(void)",
     "static void ladder_enter_scan_only(void)", "static void ladder_safe_refuse_scan_only(void)",
     "static void vout_fg_ctx_init(uint32_t handle, int from_vout)"))
 PAD_START = fn(M, "static void pad_poll_start(void)\n{")

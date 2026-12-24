@@ -179,6 +179,9 @@ static uint32_t boot_stage_flips(void) { return g_flips; }
 static struct { uint32_t tight; } g_lk;
 static volatile int g_lock_late;
 static volatile int g_out_hz = 120, g_st_fg_on = 1, g_hw_flip_rate_applied = 0;
+static int32_t g_game_flip_rate = -1;   /* what the game asked VideoOut for */
+static int g_syncs;
+static void hz_sync_flip_rate_hw(void) { g_syncs++; }
 static uint32_t g_em = 2;
 static volatile uint32_t cv_fill60;   /* FREE60 (canvas_live.h) */
 static int g_planner;
@@ -398,7 +401,7 @@ static void plugin(void) { g_out_hz = 120; g_st_fg_on = 1; g_hw_flip_rate_applie
 static void clean(int cands, int right)
 {
     memset(g_fs, 0, sizeof(g_fs)); memset(&G, 0, sizeof(G)); g_version = 0; snprintf(g_app, sizeof(g_app), "01.00");
-    g_is_neo = 0; g_readonly = g_refuse = g_cut = g_dead = g_ops = g_half = 0; plugin();
+    g_is_neo = 0; g_game_flip_rate = -1; g_readonly = g_refuse = g_cut = g_dead = g_ops = g_half = 0; plugin();
     G.fps0 = 30; G.fps1 = 60; G.right = right; G.draws = 900;
     game_image(cands);
 }
@@ -968,12 +971,39 @@ static void h_menu(void)
     }
     printf("  memory: %u bytes of state, %u a record line, %u the record's buffers\n", (unsigned)sizeof(g_ua), (unsigned)sizeof(UaRec), 2u * UA_TEXT);
 }
+/* a game that asks VideoOut itself for 30: lifted while the row is on, without a search, a trial or a new start (main.c uncap_flip) */
+static void l_flip(void)
+{
+    static const char ON[] = "it works: the limit is now 60 fps", STAY[] = "limit is off, the game stays at 30";
+    for (int neo = 0; neo < 2; neo++) {
+        clean(0, 0); g_is_neo = neo; g_game_flip_rate = 1; g_out_hz = 60; g_st_fg_on = 0;      /* generation off, 60 Hz */
+        start(); secs(12, 30); CHECK(row_ok(1, STAY), "neo %d: held by something else", neo);
+        secs(12, 34); CHECK(row_ok(1, ON), "neo %d: 34 fps", neo); secs(12, 48); CHECK(row_ok(1, ON) && !touched() && !g_ua_trying, "neo %d: 48 fps", neo);
+        secs(12, 33); CHECK(row_ok(1, STAY), "neo %d: 33 fps is no proof", neo);
+        g_st_fg_on = 1; CHECK(row_ok(1, "set 120 Hz and x2"), "neo %d: pairs of 30 + 30", neo);
+        g_out_hz = 120; CHECK(row_ok(1, STAY), "neo %d: x2 at 120 Hz does not hold it", neo);
+        g_cfg.fps_lock = 30; CHECK(row_ok(1, "set the FPS lock to 60"), "neo %d: the player's lock", neo); plugin();
+        /* switched in the running game: VideoOut hears of it within a second, both ways, and the row asks for no new start */
+        const int was = g_syncs; secs(5, 30); CHECK(g_syncs == was, "nothing changed");
+        g_cfg.uncap_auto = 0; secs(2, 30); CHECK(g_syncs == was + 1 && row(0) == OPT_UC_OPEN && row_ok(0, ""), "neo %d: off", neo);
+        g_cfg.uncap_auto = 1; secs(2, 30); CHECK(g_syncs == was + 2, "neo %d: on again", neo); secs(9, 45); CHECK(row_ok(1, ON), "neo %d: at once", neo);
+        g_game_flip_rate = 0; CHECK(neo ? row(1) == OPT_UC_HIDDEN : row_ok(1, "does not work in this game, set Off"), "neo %d: a game that asks for every refresh", neo);
+    }
+    /* started with the row off: it is there to be switched on, a PS4 Pro too, and then it acts at once */
+    for (int neo = 0; neo < 2; neo++) {
+        clean(0, 0); g_is_neo = neo; g_game_flip_rate = 1; g_out_hz = 60; g_st_fg_on = 0; start2(0, 0); secs(20, 30); CHECK(row(0) == OPT_UC_OPEN, "neo %d: the row", neo);
+        g_cfg.uncap_auto = 1; secs(9, 46); CHECK(row_ok(1, ON), "neo %d: live", neo);
+    }
+    /* places to search as well: that goes on as before, and "it works" is only said above 33.5 */
+    clean(3, 1); g_game_flip_rate = 1; start(); secs(9, 30); CHECK(row_ok(1, "measuring the game, play on a minute"), "the search"); play(60); start(); CHECK(told() == 1, "and its trial"); play(60); CHECK(now().pick == 0 && row_ok(1, ON), "%s", fs_get(REC));
+}
+
 int main(int argc, char **argv)
 {
     g_talk = argc > 1 && argv[1][0] == 'v';
     g_img = VirtualAlloc(0, IEND + 0x10000, 0x3000, 4);
     srand(1);
-    a_rule(); b_off(); c_first(); d_table(); e_record(); f_power(); g_others(); i_full(); j_engine(); k_sizes(); h_menu();
+    a_rule(); b_off(); c_first(); d_table(); e_record(); f_power(); g_others(); i_full(); j_engine(); k_sizes(); h_menu(); l_flip();
     printf("%d failures\n", bad);
     return bad != 0;
 }
@@ -1103,6 +1133,9 @@ M = (
     ("engine_out", "u", "    if (engine && r->why[k]) {", "    if (0) {"),
     ("engine_57", "u", "uc_f(own) * 10.0f < UA_MOST ?", "uc_f(own) * 10.0f < UA_MOST + 20 ?"),
     ("no_frames", "u", "return rm && rm < us ? rm : us;", "return rm;"),
+    ("flip_live", "u", "if (was >= 0 && on != was) hz_sync_flip_rate_hw();", ";"),
+    ("flip_proof", "u", "if (g_ua_flips10 > UA_FREE) return OPT_UC_ON;", "return OPT_UC_ON;"),
+    ("flip_over_trial", "u", "if (g_game_flip_rate < 1 || g_ua.k >= 0) return -1;", "if (g_game_flip_rate < 1) return -1;"),
     ("hand", "u", 'if (g_neo_census || ps4_stat(LOG_DIR "/uncap", &st) == 0) {', "if (0) {"),
     ("pro", "u", "if (!g_ua.want || g_is_neo > 0) return;", "if (!g_ua.want) return;"),
     ("off", "u", "if (!g_ua.want || g_is_neo > 0) return;", "if (g_is_neo > 0) return;"),

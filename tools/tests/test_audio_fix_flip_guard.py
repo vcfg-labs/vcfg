@@ -176,6 +176,7 @@ FLIP = PRELUDE + r"""
 static int g_dbg_hooks, g_bench_enabled, g_safe, g_safe_active, g_mode_raw = 8;
 static int32_t g_game_flip_rate = -1;
 static volatile int32_t g_hw_flip_rate_applied = -1;
+static int uncap_flip(void) { return 0; }
 static int32_t hfr_desired_flip_rate(void) { return 0; }
 static int kcalls, klast_rate, lg_bad;
 static uint16_t k_stub_code = 0x25ff;

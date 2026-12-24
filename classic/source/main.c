@@ -8639,10 +8639,16 @@ static uint32_t hfr_mid_refreshes(void)
     return hfr_x2_wide() && !g_x2_once ? 2u : 1u;
 }
 
+// "Unlock FPS" for a game that asks VideoOut itself for 30 pictures a second (SetFlipRate 1; 2 = 20): VideoOut hears 0 instead, also
+// without generated frames, and at once in the running game (hz_sync_flip_rate_hw). With them it always does.
+static int uncap_flip(void)
+{
+    return g_cfg.uncap_auto && g_game_flip_rate >= 1;
+}
 static int32_t hfr_desired_flip_rate(void)
 {
     if (!g_cfg.framegen || g_fg_off || g_ov_only || g_boot_fg_off)
-        return (g_game_flip_rate >= 0 && g_game_flip_rate <= 2) ? g_game_flip_rate : 0;
+        return !uncap_flip() && g_game_flip_rate >= 0 && g_game_flip_rate <= 2 ? g_game_flip_rate : 0;
     return 0;   // every flip one refresh: what stays longer is flipped again (hfr_mid_refreshes) or has no successor yet
 }
 
@@ -9100,11 +9106,13 @@ static void hz_flush_confirm_save_io(void)
 
 static void hz_sync_flip_rate_hw(void)
 {
-    if (!g_hooks_installed || g_handle < 0 || g_bench_enabled || g_ov_only || (g_safe && !g_safe_active)) return;
+    if (!g_hooks_installed || g_handle < 0 || g_bench_enabled) return;
+    const int ours = !g_ov_only && (!g_safe || g_safe_active);   // else only "Unlock FPS" changes the game's rate
+    if (!ours && g_game_flip_rate < 1) return;
     if (!Detour_sceVideoOutSetFlipRate.StubPtr ||
         *(const uint16_t *)(uintptr_t)Detour_sceVideoOutSetFlipRate.StubPtr == 0x0000u)
         return;
-    int32_t want_r = hfr_desired_flip_rate();
+    int32_t want_r = ours ? hfr_desired_flip_rate() : uncap_flip() ? 0 : g_game_flip_rate;
     if (__atomic_load_n(&g_hw_flip_rate_applied, __ATOMIC_RELAXED) == want_r) return;
     __atomic_store_n(&g_hw_flip_rate_applied, want_r, __ATOMIC_RELEASE);
     int32_t rr = HOOK_CONTINUE(sceVideoOutSetFlipRate, int32_t (*)(int32_t, int32_t), g_handle, want_r);
@@ -16889,6 +16897,8 @@ int32_t sceVideoOutSetFlipRate_hook(int32_t handle, int32_t rate)
     }
     g_game_flip_rate = rate;   // safe mode: the game's own rate stays until the late set-up succeeded
     if (want4 && !g_ov_only && (!g_safe || g_safe_active)) rate = hfr_desired_flip_rate();   // overlay_only: no pacing, the game's rate
+    else if (uncap_flip()) rate = 0;
+    if (sfr_log && uncap_flip()) STAGE("SetFlipRate: Unlock FPS is on, VideoOut gets %d", rate);
     if (!Detour_sceVideoOutSetFlipRate.StubPtr ||
         *(const uint16_t *)(uintptr_t)Detour_sceVideoOutSetFlipRate.StubPtr == 0x0000u) {
         return 0;
