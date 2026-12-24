@@ -848,7 +848,7 @@ def part_e() -> None:
     i0 = gv_src.index("#define GVC_CONFIRM")
     i1 = gv_src.index("// ---- gvcache end", i0)
     gvc_slice = gv_src[i0:i1]
-    noise_slice = gv_src[gv_src.index("#define ZLOOK_FIRST"):gv_src.index("static struct { uint64_t addr; uint32_t fmt, w, h; int zrev; } g_zrej")]
+    noise_slice = gv_src[gv_src.index("#define ZLOOK_N"):gv_src.index("static struct { uint64_t addr; uint32_t fmt, w, h; int zrev; } g_zrej")]
     contended_plan_fn = (
         cut_fn(gvcam_src, "static void gvcam_plan_read(")
         .replace("gvcam_plan_read(", "gvcam_plan_read_contended(")
