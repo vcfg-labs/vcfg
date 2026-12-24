@@ -77,6 +77,7 @@ static inline int sf_ok_pass(const char *t, size_t *budget)
 #ifndef MP_HOST_ONLY
 #ifdef VCFG_NETPOOL
 // ---- PS4 side: the sysflex source of the canvas pool (netpool consumer, in-process, no creator) ----
+#include "sf_fast.h"   // flag file sysflex_fast: the same pool in memory the GPU reaches at full speed
 #define SFP_BYTES 0x2000000ull   /* the physhm creator's size: the same canvas groups, poolbig never */
 
 static struct {
@@ -118,7 +119,9 @@ static int sfp_open(char *fail, size_t fail_n)
     int64_t f0 = o->flex_av(), d0 = o->dm_av();
     void *va = NULL;
     mem_arm(MEM_SYSFLEX);
-    rc = sf_map_gpu(o, &va, SFP_BYTES, hint, &via, &rc2);
+    int fast = sff_pool(&va, SFP_BYTES, hint);   // -1: off, or no way worked
+    const int paid = fast == SFF_OWN;            // out of the title's FlexibleMemory, on purpose
+    rc = fast >= 0 ? 0 : sf_map_gpu(o, &va, SFP_BYTES, hint, &via, &rc2);
     if (rc || !va) {
         mem_disarm(MEM_SYSFLEX);
         snprintf(fail, fail_n, "map rc=0x%08x/0x%08x", (unsigned)rc, (unsigned)rc2);
@@ -126,7 +129,7 @@ static int sfp_open(char *fail, size_t fail_n)
     }
     int64_t f1 = o->flex_av(), d1 = o->dm_av();
     uint64_t g = (uint64_t)(uintptr_t)va;
-    const char *bad = (f0 >= 0 && f1 >= 0 && f0 - f1 >= (int64_t)(SFP_BYTES / 2u)) ||
+    const char *bad = (!paid && f0 >= 0 && f1 >= 0 && f0 - f1 >= (int64_t)(SFP_BYTES / 2u)) ||
                       (d0 >= 0 && d1 >= 0 && d0 - d1 >= (int64_t)(SFP_BYTES / 2u)) ? "the game pays" :
                       ((g & (NP_MIN_ALIGN - 1u)) || ((g + SFP_BYTES - 1u) >> 48)) ? "va off the GPU grid" : NULL;
     if (!bad) np_plan_at(&n->plan, g, SFP_BYTES, n->grp);
@@ -139,7 +142,7 @@ static int sfp_open(char *fail, size_t fail_n)
                  (long long)d0, (long long)d1);
         return 0;
     }
-    g_sf_kb = (int)(SFP_BYTES >> 10);   // held until the game exits (never freed in the session)
+    g_sf_kb = paid ? 0 : (int)(SFP_BYTES >> 10);   // held until the game exits (never freed in the session)
     n->vg = va;
     n->size = SFP_BYTES;
     /* CPU-written groups: written once here, before any frame uses the pool. The netpool consumers also CPU-read the
@@ -154,7 +157,7 @@ static int sfp_open(char *fail, size_t fail_n)
     }
     n->phase = NP_P_END;
     np_logf("sysflex: canvas pool 0x%llx -> %p (prot 0x33 %s, hint 0x%llx, groups 0x%02x, used %zuK of %zuK)",
-            (unsigned long long)SFP_BYTES, va, via == 1 ? "direct" : "by mprotect", (unsigned long long)hint,
+            (unsigned long long)SFP_BYTES, va, fast >= 0 ? sff_name(fast) : via == 1 ? "direct" : "by mprotect", (unsigned long long)hint,
             n->plan.mask, (size_t)(SFP_BYTES >> 10), g_sfp.budget >> 10);
     snprintf(g_mem_plan_str, sizeof(g_mem_plan_str), "sysflex");
     np_logf("MEMPLAN canvas where=sysflex why=dm short, sysflex PASS need=0x%llx sysflex=%zuK",
