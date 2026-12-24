@@ -31,16 +31,20 @@ C = r"""
 static int g_cv_720, g_ss_held, g_ss_enabled, g_canvas_mode, g_ss_memo_boot, g_ss_scan_short, g_ss_load_measured, writes; static volatile int g_is_neo;
 static size_t g_ss_load_free_2m; static uint32_t g_flips = 120; static const char *g_title_id = "T";
 static size_t dm_avail(size_t a) { return a; }
+static int lost, drops, marks; static int ss_lost_read(void) { return lost; }
+static void ss_lost_write(const char *w) { (void)w; marks++; }
+static void ss_memo_drop(void) { drops++; }
 static void ss_memo_write(const char *l) { writes += l[0] == '7'; }
 #define STAGE(...) do { char s_[400]; snprintf(s_, sizeof(s_), __VA_ARGS__); } while (0)
 @ENUM@
 @CODE@
 int main(int argc, char **argv)
 {
-    int v[9]; if (argc != 10) return 2; for (int i = 0; i < 9; i++) v[i] = atoi(argv[i + 1]);
+    int v[10]; if (argc != 11) return 2; for (int i = 0; i < 10; i++) v[i] = atoi(argv[i + 1]);
+    lost = v[9];
     g_cv_720 = v[0]; g_ss_held = v[1]; g_ss_enabled = v[2]; g_canvas_mode = v[3]; g_ss_memo_boot = v[4]; g_ss_scan_short = v[5]; g_is_neo = v[6];
     g_ss_load_measured = v[7]; g_ss_load_free_2m = v[8] ? 0x800000u : 0x7f0000u;
-    ss_on_720(); printf("%d", writes); return 0;
+    ss_on_720(); printf("%d%d%d", writes, drops, marks); return 0;
 }
 """
 
@@ -57,10 +61,12 @@ def main() -> int:
     # reserve could be taken in plugin_load (or that was not measured)
     base = (1, 0, 1, 1, 0, 1, 0)
     cases = [base] + [tuple(1 - b if i == k else b for i, b in enumerate(base)) for k in range(7)]
-    for v, meas, room in itertools.product(cases, (0, 1), (0, 1)):
-        got = subprocess.run([str(exe), *map(str, (*v, meas, room))], capture_output=True, text=True).stdout
-        want = int(v == base and (not meas or room))
-        assert got == str(want), (v, meas, room, got)
+    for v, meas, room, lost in itertools.product(cases, (0, 1), (0, 1), (0, 1)):
+        got = subprocess.run([str(exe), *map(str, (*v, meas, room, lost))], capture_output=True, text=True).stdout
+        want = int(v == base and (not meas or room) and not lost)
+        # the memo was there, the reserve is not, the 720p frame runs: the memo goes and the version is marked (review 14, 2)
+        gone = int(v[0] and not v[1] and v[2] and v[4])
+        assert got == f"{want}{gone}{gone}", (v, meas, room, lost, got)
         seen += want
     assert seen == 3
     ctx = M[M.index("static void vout_fg_ctx_init(uint32_t handle, int from_vout)\n{"):]

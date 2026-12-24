@@ -540,8 +540,10 @@ static void np_tick(const PhOps *o, const NpX *x, uint64_t now)
         int ready = k >= 11;
         for (int i = 0; ready && i < 11; i++) ready = rb[i] == head[i];
         if (!ready) {
-            if (now - n->t_wait >= NP_READY_US)
+            if (now - n->t_wait >= NP_READY_US) {
+                o->write_text(NP_DIR "/physhm-d.done", "too late\n");   /* one that is only slow would hold 32 MB for ten minutes */
                 np_end(o, "NP-NO-CREATOR", "no ready file from the creator; nothing was taken");
+            }
             return;
         }
         if (k >= (int)sizeof(rb)) k = (int)sizeof(rb) - 1;

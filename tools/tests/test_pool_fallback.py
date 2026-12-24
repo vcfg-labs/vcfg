@@ -101,7 +101,7 @@ static int mem_on(int i) { return i == MEM_SYSFLEX ? sysflex_on : res_plan_on; }
 static void mem_arm(int i) { (void)i; }
 static int mem_planner_on(void) { return planner; }
 static void mem_plan_note(const char *w, const char *y, size_t n) { (void)w; (void)y; (void)n; }
-static struct { int src, own, physhm_after; } g_sfp;
+static struct { int src, own, physhm_after, tried; } g_sfp;
 static int slow_v; static uint32_t g_mem_struck;
 static int sfp_slow_asked(void) { return slow_v; }
 static int low_v; static int own_marked(void) { return low_v; }
@@ -159,7 +159,7 @@ static void start_state(int fb, int pool)
     static const World z = { 0 };
     World w = z; w.pool = 32 * MB; w.va_low = 0x8000; w.ready_delay = 300000; w.send_fail = pool == 1;
     reset(w);
-    g_np_fb = fb; g_np_retry = 0; g_memo_retry = 0; g_sfp.src = 0; g_np_thread_fn = np_thread; g_np_started = 1;
+    g_np_fb = fb; g_np_retry = 0; g_memo_retry = 0; g_sfp.src = g_sfp.own = g_sfp.tried = 0; g_np_thread_fn = np_thread; g_np_started = 1;
     g_auto_np_tried = g_auto_np_waiting = 0; g_cv_720 = 0; g_cv_np = 0; g_ss_scan_short = 0; g_np_deferred = 0; sfp_ran = 0;
     __atomic_store_n(&g_ph_d_noconn, 0, __ATOMIC_RELEASE);
     if (!pool) { np_reset_state(); g_np_started = 0; for (int g = 0; g < NP_NG; g++) g_np.grp[g] = GRP[g]; }
@@ -255,6 +255,18 @@ int main(void)
         planner = 0; ASSERT(decide(&c, 1, &pb) == R_1080 && g_sfp.own); planner = 1;   /* a release build */
         ASSERT(decide(&c, 0, &pb) != R_1080 && !sfp_ran);                              /* switched off */
         c.pool = 2; ASSERT(decide(&c, 1, &pb) == R_1080 && !sfp_ran && !g_sfp.src);    /* the creator is there */
+    }
+    for (int k = 0; k < 4; k++) {   /* review 14, 3: not armed (no list), the creator's .bin on the disk, BinLoader off. 1 no room, 2 the map refused, 3 the flag off */
+        start_state(k != 3, 0); W.send_fail = 1; sfp_works = k != 2;
+        dm2m = dm64 = 0x840000; flexav = k == 1 ? 20 * MB : 200 * MB;
+        ASSERT(!g_np.on && mem_pool_step2() && g_np.on && !g_sfp.src && !sfp_ran);   /* the creator is sent from here */
+        run_until(T + 7000000);
+        ASSERT(np_lost() && !canvas_np_choose(0x800000u));
+        int again = mem_pool_step2();
+        ASSERT(again == (k == 0 || k == 2) && sfp_ran == again);
+        if (!k) ASSERT(g_sfp.own && st() == NP_READY && canvas_np_choose(0x800000u) && !g_cv_720);
+        ASSERT(!mem_pool_step2() && sfp_ran == again);   /* once */
+        sfp_works = 1;
     }
     printf("B own pool, the rule: OK\n");
     slow_v = 1;

@@ -4942,6 +4942,26 @@ static void ss_memo_drop(void)
     ss_memo_path(p, sizeof(p));
     sceKernelUnlink(p);
 }
+// scanout-<title>.lost: a start with the reserve crashed, or was refused, or the title pushed the reserve out again. No second memo in this
+// version (busy_memo.h, mark_holds): the reserve would be taken in vain at every start, and with the launcher's NEW, which reads no classic
+// memo, a start that dies with it would come back every second time.
+static void ss_lost_path(char *p, size_t n) { snprintf(p, n, LOG_DIR "/scanout-%s.lost", g_title_id); }
+static int ss_lost_read(void)
+{
+    char p[64], t[96];
+    ss_lost_path(p, sizeof(p));
+    return flag_fd_text(sceKernelOpen(p, 0, 0), t, sizeof(t)) && mark_holds(t, VCFG_TRACE_VERSION);
+}
+static void ss_lost_write(const char *why)
+{
+    char p[64], t[96];
+    ss_lost_path(p, sizeof(p));
+    int n = snprintf(t, sizeof(t), "%s v=%s\n", why, VCFG_TRACE_VERSION);
+    int fd = sceKernelOpen(p, 0x601, 0666);
+    if (fd < 0) return;
+    sceKernelWrite(fd, t, (size_t)n);
+    sceKernelClose(fd);
+}
 /* scanout-<title>.miss (ss_boot_demote): left by the first silent end of a reserved start; removed when a later start
    (any, not only a reserved one; not the start that wrote it) reaches frame 120, at SS_DROP and when the demotion is
    written */
@@ -4998,6 +5018,11 @@ static int ss_on_refuse(const char *why)
     g_ss_refused = 0;
     int lowmem = why && strstr(why, "LOWMEM") != NULL;
     int st = ss_refuse_step(g_ss_enabled, g_canvas_mode, g_ss_memo_boot, g_ss_scan_short, lowmem);
+    if (st == SS_WRITE_EARLY && ss_lost_read()) {
+        STAGE("scanout_share: frame %u refused %s only for the scanout, but a start with the reserve already failed in this version ("
+              LOG_DIR "/scanout-%s.lost) -> no second try", g_flips, why, g_title_id);
+        return g_ss_refused;
+    }
     if (st == SS_WRITE_EARLY && ss_early_hopeless(g_ss_load_measured, g_ss_load_free_2m)) {
         STAGE("scanout_share: frame %u refused %s only for the scanout, but free DirectMemory at plugin_load was 2M 0x%zx "
               "< the 0x%x reserve -> no " LOG_DIR "/scanout-%s.early (the reserve cannot be taken), classic memo / .nopool "
@@ -5006,6 +5031,7 @@ static int ss_on_refuse(const char *why)
     }
     if (st == SS_DROP) {
         ss_memo_drop();
+        ss_lost_write("refused with the reserve");
         ss_miss_drop();   // decided at frame 120: no silent end of this reserved start to count
         STAGE("scanout_share: the reserved start was refused at frame %u (%s, reserve %s) -> " LOG_DIR "/scanout-%s.early "
               "deleted, classic memo / .nopool as before", g_flips, why ? why : "?",
@@ -5029,7 +5055,14 @@ static int ss_on_refuse(const char *why)
    nothing was learned from it and the title stayed at 720p for good: the same memo, and the next start has the reserve. */
 static void ss_on_720(void)
 {
-    if (!g_cv_720 || g_ss_held || ss_refuse_step(g_ss_enabled, g_canvas_mode, g_ss_memo_boot, g_ss_scan_short, 1) != SS_WRITE_EARLY ||
+    if (g_cv_720 && !g_ss_held && g_ss_enabled && g_ss_memo_boot) {   // the reserve was not taken, or the title has pushed it out
+        ss_memo_drop();
+        ss_lost_write("the title took the reserve back");
+        STAGE("scanout_share: frame %u: the reserve is gone and the 720p frame runs -> " LOG_DIR "/scanout-%s.early deleted, no second try in "
+              "this version", g_flips, g_title_id);
+        return;
+    }
+    if (!g_cv_720 || g_ss_held || ss_lost_read() || ss_refuse_step(g_ss_enabled, g_canvas_mode, g_ss_memo_boot, g_ss_scan_short, 1) != SS_WRITE_EARLY ||
         g_is_neo > 0 || ss_early_hopeless(g_ss_load_measured, g_ss_load_free_2m)) return;
     char line[128];
     snprintf(line, sizeof(line), "720p frame: the 1080p scanout did not fit (free 64K 0x%zx 2M 0x%zx)\n", dm_avail(0x10000u), dm_avail(0x200000u));
@@ -6859,7 +6892,9 @@ static int mem_pool_step2(void)
     // pool_fallback: the kit's flag file arms the pool for every title, so g_np.on alone says nothing about a pool being
     // there. Without BinLoader (38 of 98 tester starts) the armed service has failed by now: the in-process pool is next
     int lost = g_np_fb && np_lost();
-    if (!g_auto_canvas || (g_np.on && !lost) || g_auto_np_tried) return 0;
+    // A creator that was only sent from here (np_auto_step2_defer: no list, its .bin on the disk, BinLoader off) ends in lost, too: one more
+    // pass for a pool of this process, and only one
+    if (!g_auto_canvas || (g_np.on && !lost) || g_sfp.tried || (g_auto_np_tried && !lost)) return 0;
     int nopool = np_strike_read();
     MpIn in;
     memset(&in, 0, sizeof(in));
@@ -6881,7 +6916,7 @@ static int mem_pool_step2(void)
         mem_plan_note("physhm", o.why, in.need);
         return 1;
     }
-    g_sfp.src = 1;
+    g_sfp.src = g_sfp.tried = 1;
     g_sfp.own = o.where == MP_OWN;
     g_sfp.physhm_after = in.physhm;
     g_np_thread_fn = sfp_thread;   // g_mem_plan_str = "sysflex" only once sfp_open has the pool
@@ -10116,7 +10151,9 @@ static void *io_thread(void *arg)
                                 "%s 0x%llx bytes (without the scanout: from +0x%llx); grids that do not fit go to "
                                 "FlexibleMemory or stay off, as on a title without a pool", (unsigned long long)from,
                                 ok ? "tail" : "NO tail,", (unsigned long long)(ok ? tsz : 0u), (unsigned long long)npl->used);
-                    if (ok) gv_pairs_set_pool((void *)(uintptr_t)tva, tsz);
+                    // not of an own pool (sysflex.h own_quiet): the pairs write from the title's own submits, which nothing of ours can
+                    // wait for, and that memory may go back to the title; their grids go where a title without a pool has them
+                    if (ok && !(g_sfp.src && g_sfp.own)) gv_pairs_set_pool((void *)(uintptr_t)tva, tsz);
                 }
             }
 #endif
@@ -17035,6 +17072,7 @@ s32 attr_public __attribute__((force_align_arg_pointer)) plugin_load(s32 argc, c
                       g_title_id, g_title_id, g_title_id, g_title_id);
             } else if (st == SS_DROP_CLASSIC) {
                 ss_memo_drop();
+                ss_lost_write("a start with the reserve did not reach frame 120");
                 ss_miss_drop();
                 snprintf(g_cv_fail_tag, sizeof(g_cv_fail_tag), "SCANOUT_SHARE BOOT FAIL");
                 classic_memo_write(g_cv_fail_tag, 0);

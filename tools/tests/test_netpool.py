@@ -471,8 +471,9 @@ int main(void)
     {   /* pool absent: the send fails (9090 closed) or the creator never answers */
         World w = ok; w.send_fail = 1; reset(w); run_until(8000000);
         ASSERT(st() == NP_FAILED && n_send == 1 && n_open == 0); ASSERT(has_line("AUTOSTART SEND FAILED"));
-        w = ok; w.ready_delay = 0; reset(w); run_until(8000000);
-        ASSERT(st() == NP_FAILED && n_send == 1 && n_open == 0);
+        w = ok; w.ready_delay = 0; reset(w); run_until(5000000); ASSERT(st() == NP_PENDING && !done_written);
+        run_until(8000000);
+        ASSERT(st() == NP_FAILED && n_send == 1 && n_open == 0 && done_written == 1);   /* a creator that is only slow leaves (review 14, 4) */
     }
     {   /* late arrival inside the hold: the frame-120 set-up waits, then gets the pool */
         World w = ok; w.ready_delay = 3000000; reset(w);

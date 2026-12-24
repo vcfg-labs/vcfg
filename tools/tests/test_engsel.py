@@ -533,6 +533,7 @@ static int ss_prev_crash_read(void) { return 0; }
 static int ss_miss_read(void) { return 0; }
 static int ss_boot_demote(int c, int m) { (void)c; (void)m; return 0; }
 static void ss_memo_drop(void) {}
+static void ss_lost_write(const char *why) { (void)why; }
 static void ss_miss_write(void) {}
 static void ss_miss_drop(void) {}
 static void forcefg_sync_boot(int a, int b) { (void)a; (void)b; }

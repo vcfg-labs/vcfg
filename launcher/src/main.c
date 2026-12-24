@@ -1730,7 +1730,7 @@ static void do_retry_game(App *a)
     static const char *const k_gone[] = {
         "safe-%s.state", "safe-%s.boot", "regdefer-%s", "adapt-%s.ini", "state-%s.ini", "classic-%s.auto",
         "late60-%s.strike", "camvec-%s.strike", "pro_try-%s.strike", "pro_cls-%s.strike", "netpool-%s.nopool",
-        "netpool_scan-%s.refused", "scanout-%s.miss", "early-%s.strike", "rmode-%s.txt", "uncap-%s.txt", "pad-%s.txt" };
+        "netpool_scan-%s.refused", "scanout-%s.miss", "scanout-%s.lost", "ownpool-%s.low", "early-%s.strike", "rmode-%s.txt", "uncap-%s.txt", "pad-%s.txt" };
     Game *g = &a->games[a->sel];
     char path[128], fmt[64], prev[128];
     int left = 0;

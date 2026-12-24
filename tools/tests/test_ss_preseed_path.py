@@ -24,6 +24,7 @@ OUT = ROOT / "build" / "tests" / "ss_preseed_path"
 LLVM = pathlib.Path(json.loads((ROOT / "config.json").read_text(encoding="utf-8"))["llvm_bin"])
 MAIN = (SRC / "main.c").read_text(encoding="utf-8").replace("\r\n", "\n")
 HOOKS = (SRC / "debug_hooks.h").read_text(encoding="utf-8").replace("\r\n", "\n")
+BUSY = (SRC / "busy_memo.h").read_text(encoding="utf-8")
 
 
 def cut(text, a, b):
@@ -55,8 +56,8 @@ static void STAGE(const char *f, ...)
     vsnprintf(logbuf + n, sizeof(logbuf) - n, f, ap);
     va_end(ap);
 }
-/* the files: one byte of content is enough, mtime = the clock at the write */
-static struct { char path[64]; char c; int64_t t; int used; } vf[16];
+/* the files: their text, mtime = the clock at the write */
+static struct { char path[64]; char c, s[96]; int64_t t; int used; } vf[16];
 static int64_t now;
 static int deny_stamp;
 typedef struct { struct { int64_t tv_sec, tv_nsec; } st_mtim; } Ps4Stat;
@@ -68,11 +69,11 @@ static int sceKernelOpen(const char *p, int fl, int mode)
     if (!fl) return i;
     if (deny_stamp && strstr(p, ".seeded")) return -1;
     for (int k = 0; i < 0 && k < 16; k++) if (!vf[k].used) i = k;
-    vf[i].used = 1; vf[i].c = 0; vf[i].t = ++now; snprintf(vf[i].path, sizeof(vf[i].path), "%s", p);
+    vf[i].used = 1; vf[i].c = 0; memset(vf[i].s, 0, sizeof(vf[i].s)); vf[i].t = ++now; snprintf(vf[i].path, sizeof(vf[i].path), "%s", p);
     return i;
 }
-static long sceKernelWrite(int fd, const void *b, size_t n) { if (n && !vf[fd].c) vf[fd].c = *(const char *)b; return (long)n; }
-static long sceKernelRead(int fd, void *b, size_t n) { if (!n || !vf[fd].c) return 0; *(char *)b = vf[fd].c; return 1; }
+static long sceKernelWrite(int fd, const void *b, size_t n) { if (n && !vf[fd].c) { vf[fd].c = *(const char *)b; memcpy(vf[fd].s, b, n < 95u ? n : 95u); } return (long)n; }
+static long sceKernelRead(int fd, void *b, size_t n) { size_t k = strlen(vf[fd].s); if (!n || !vf[fd].c) return 0; if (k > n) k = n; memcpy(b, vf[fd].s, k); return (long)k; }
 static int sceKernelClose(int fd) { (void)fd; return 0; }
 static int sceKernelUnlink(const char *p) { int i = vf_find(p); if (i < 0) return -1; vf[i].used = 0; return 0; }
 static int ps4_stat(const char *p, Ps4Stat *st) { int i = vf_find(p); if (i < 0) return -1; st->st_mtim.tv_sec = vf[i].t; return 0; }
@@ -88,6 +89,11 @@ static size_t g_ss_load_free_2m;
 static void *g_pre_mem;
 static char g_cv_fail_tag[64];
 static int flag_on = 1, seen_fp, reserve_ok = 1;
+static const char *ver = "2.37";
+#define VCFG_TRACE_VERSION ver
+#define SS_RESERVE 0x800000u
+static int g_cv_720, g_ss_scan_short; static uint32_t g_flips = 120;
+static size_t dm_avail(size_t a) { (void)a; return 0x800000u; }
 static int ss_flag_read(void) { return flag_on; }
 static int ss_load_measured(int32_t rc) { return rc == 0; }
 static size_t sceKernelGetDirectMemorySize(void) { return 0x100000000ull; }
@@ -104,6 +110,7 @@ static int has(const char *fmt) { char p[64]; snprintf(p, sizeof(p), fmt, g_titl
 #define EARLY has(LOG_DIR "/scanout-%s.early")
 #define STAMP has(LOG_DIR "/scanout-%s.seeded")
 #define MISS has(LOG_DIR "/scanout-%s.miss")
+#define LOST has(LOG_DIR "/scanout-%s.lost")
 #define AUTOMEMO has(LOG_DIR "/classic-%s.auto")
 #define NOPOOL has(LOG_DIR "/netpool-%s.nopool")
 #define CHECK(c) do { if (!(c)) { fails++; printf("FAIL line %d: %s: title %s neo %d fg_path %d early %d stamp %d miss %d auto %d " \
@@ -215,8 +222,42 @@ static void memo_step(const char *title)
     start(FGP_NEW, OK);
     CHECK(!EARLY && !MISS && AUTOMEMO && NOPOOL);
 }
+/* review 14, 2: a first start that ran with the 720p frame asks for the reserve once in a version. frame120(kept): the canvas runs, at 1080p
+   when the reserve is still there, else at 720p; kept = the title did not push the reserve out */
+static void frame120(int kept)
+{
+    if (!kept) g_ss_held = 0;
+    g_cv_720 = !g_ss_held; g_ss_scan_short = !g_ss_held;
+    ss_on_720();
+}
+static void one_try(const char *title, int path)
+{
+    /* asked for, taken, kept: stays so */
+    fresh(title, 0, 0);
+    start(path, OK); CHECK(!EARLY && !g_ss_held); frame120(1); CHECK(EARLY && !LOST);
+    for (int i = 0; i < 3; i++) { start(path, OK); CHECK(g_ss_held); frame120(1); CHECK(EARLY && !LOST && !g_cv_720); }
+    /* the title pushes it out: the memo goes, and no start takes it again; another version may */
+    start(path, OK); CHECK(g_ss_held); frame120(0); CHECK(!EARLY && LOST);
+    for (int i = 0; i < 3; i++) { start(path, OK); CHECK(!g_ss_held); frame120(1); CHECK(!EARLY && LOST && g_cv_720); }
+    ver = "2.38"; start(path, OK); frame120(1); CHECK(EARLY); ver = "2.37";
+    /* the start with it crashes: with NEW, which reads no classic memo, it came back every second time */
+    fresh(title, 0, 0);
+    start(path, OK); frame120(1); CHECK(EARLY);
+    start(path, CRASH); CHECK(g_ss_held);
+    int crashes = 0;
+    for (int i = 0; i < 6; i++) { start(path, OK); crashes += g_ss_held; if (!g_safe_never && g_canvas_mode) frame120(1); }
+    CHECK(!crashes && LOST && !EARLY);
+    /* a silent end may be the player leaving: one more, then the same */
+    fresh(title, 0, 0);
+    start(path, OK); frame120(1);
+    int taken = 0;
+    for (int i = 0; i < 8; i++) { start(path, SILENT); taken += g_ss_held; safe_state_write(0); start(path, OK); taken += g_ss_held; if (!g_safe_never && g_canvas_mode) frame120(1); }
+    CHECK(taken <= 4 && !EARLY);
+}
 int main(void)
 {
+    one_try("CUSA08519", FGP_NEW);
+    one_try("CUSA08519", FGP_AUTO);
     static const char *const fam[] = { "CUSA18723", "CUSA18742", "CUSA28863" };
     for (unsigned i = 0; i < sizeof(fam) / sizeof(fam[0]); i++) { preseed(fam[i], FGP_NEW); preseed(fam[i], FGP_AUTO); memo_step(fam[i]); }
     memo_step("CUSA08519");   /* the memo step is for every title, the preseed is not */
@@ -244,8 +285,10 @@ def main():
     src = (PRELUDE + cut(MAIN, "static int ss_want(", "#define SS_MEMO_STEPS") + cut(MAIN, "enum { SS_NONE = 0,", "/* frame-120 refusal:")
            + cut(MAIN, "static int ss_boot_demote(", "\n") + "\n" + '#define ISSUE81_FAMILY "CUSA18723"\n'
            + func(HOOKS, "static inline int __attribute__((unused)) cv_pro_classic_pin_title(void)")
+           + BUSY[BUSY.index("/* mark core"):BUSY.index("/* end mark core */")] + func(MAIN, "static int flag_fd_text(int fd, char *t, size_t cap)")
+           + cut(MAIN, "static int ss_refuse_step(", "\n}\n") + "\n}\n" + cut(MAIN, "static int ss_early_hopeless(", "\n") + "\n"
            + cut(MAIN, "static void ss_memo_path(", "/* safe_refuse / ladder_memo_classic_step4, once per launch")
-           + cut(MAIN, "static void safe_path(", "\n// adapt ini line l sets key")
+           + cut(MAIN, "static void safe_path(", "\n// adapt ini line l sets key") + func(MAIN, "static void ss_on_720(void)")
            + "static void boot(int m)\n{\n        const int m_cfg = m;\n        {\n" + marker + "        }\n        " + block
            + "        seen_fp = fp;\n        if (g_is_neo > 0) g_ss_memo_boot = 0;\n"
            + "        g_canvas_mode = m == 8 && fp != FGP_CLASSIC;\n" + reserve + "}\n" + TAIL)
