@@ -120,6 +120,8 @@ def main() -> int:
     assert "__atomic_load_n(&cv_fault, __ATOMIC_ACQUIRE) != 1 &&" in M[M.rindex("if (g_canvas_mode", 0, c):c]
     # who writes to the pool from the title's own submits never gets the tail of an own one (review 14, 1)
     assert M.count("gv_pairs_set_pool((void *)") == 1 and "if (ok && !(g_sfp.src && g_sfp.own)) gv_pairs_set_pool(" in M
+    # nor the upscaler, whose picture is in every real frame: with it the pool could never go back (own_give_back); its own buffers are in FlexibleMemory too
+    assert M.count("np_ups_place(pl,") == 1 and "form == NP_FIT_ALL && !(g_sfp.src && g_sfp.own))" in M[:M.index("np_ups_place(pl,")][-260:]
     print("test_own_watch: OK")
     return 0
 

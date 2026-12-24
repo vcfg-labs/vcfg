@@ -6353,7 +6353,7 @@ static int canvas_np_choose(size_t one)
             g_cv_np = pl->mask;
             if (form == NP_FIT_HIST) g_cv_lite = 1;
             __atomic_store_n(&g_np.claimed, 1, __ATOMIC_RELEASE);
-            if (g_ups_pool_want && !g_ups_pool_va && form == NP_FIT_ALL) {
+            if (g_ups_pool_want && !g_ups_pool_va && form == NP_FIT_ALL && !(g_sfp.src && g_sfp.own)) {   // an own pool must be able to go back (own_give_back)
                 uint64_t uv = np_ups_place(pl, va, size, 0x800000u);
                 __atomic_store_n(&g_ups_pool_va, uv, __ATOMIC_RELEASE);
                 np_logf("NETPOOL UPSCALE front: 8 MB of the pool for its output: %s (va 0x%llx, groups end +0x%llx of 0x%llx)", uv ? "taken" : "no room",
