@@ -126,6 +126,17 @@ static inline int ml_game_short(uint32_t *seen, long s, long e, size_t len, size
 static inline size_t ml_not_ours(long start, size_t len) { (void)start; return len; }
 static inline void ml_closed(int32_t handle) { (void)handle; }
 #endif
+#ifdef VCFG_DM_LESS   // dm_less.h: the title is told of less DirectMemory than there is, the difference is ours
+static long dml_end(long e);
+static int dml_refused(long s, long *e, size_t len, size_t align, int *own);
+static void dml_note(long e, size_t len, int type, int32_t r);
+static void dml_remove(void);
+#else                 // host harnesses without dm_less.h
+static inline long dml_end(long e) { return e; }
+static inline int dml_refused(long s, long *e, size_t len, size_t align, int *own) { (void)s; (void)e; (void)len; (void)align; (void)own; return 0; }
+static inline void dml_note(long e, size_t len, int type, int32_t r) { (void)e; (void)len; (void)type; (void)r; }
+static inline void __attribute__((unused)) dml_remove(void) { }
+#endif
 #ifndef LATE60_NOTE_GAME_ALLOC
 #define LATE60_NOTE_GAME_ALLOC() do { } while (0)   // host replay harnesses without late60 state
 #endif
@@ -1568,6 +1579,7 @@ static void claim_late_pre_mem_8mb(long s, long e)
 
 int32_t sceKernelAvailableDirectMemorySize_hook(off_t s, off_t e, size_t align, off_t *startOut, size_t *sizeOut)
 {
+    if (!own_alloc_now()) e = (off_t)dml_end((long)e);
     int32_t r = HOOK_CONTINUE(sceKernelAvailableDirectMemorySize,
                               int32_t (*)(off_t, off_t, size_t, off_t *, size_t *),
                               s, e, align, startOut, sizeOut);
@@ -1896,6 +1908,8 @@ int32_t sceKernelAllocateDirectMemory_hook(long s, long e, size_t len, size_t al
 {
     if (!own_alloc_now()) flush_map_run();
     size_t eff_align = align ? align : 0x4000u;
+    const long e_asked = e;
+    if (!own_alloc_now()) e = dml_end(e);
 
     // In shave_mode=2 (LATE ALLOC), if this allocation would leave < 8 MB of 2MB-aligned DirectMemory in the pool,
     // claim our 8 MB g_pre_mem at the top of the free range first so Arena Shaving preserves 1 mid buffer.
@@ -1963,6 +1977,10 @@ int32_t sceKernelAllocateDirectMemory_hook(long s, long e, size_t len, size_t al
     uint32_t ml_seen = __atomic_load_n(&g_ml_frees, __ATOMIC_ACQUIRE);
     int32_t r = HOOK_CONTINUE(sceKernelAllocateDirectMemory, int32_t (*)(long, long, size_t, size_t, int, long *),
                               s, e, len, align, type, phys);
+    int dml_own = 0;   // dm_less: this request fails without our block as well
+    if (!own_alloc_now() && (uint32_t)r == 0x80020023u && dml_refused(s, &e, len, eff_align, &dml_own))
+        r = HOOK_CONTINUE(sceKernelAllocateDirectMemory, int32_t (*)(long, long, size_t, size_t, int, long *),
+                          s, e, len, align, type, phys);
     int c01967_cache_probe = (!own_alloc_now() && (uint32_t)r == 0x80020023u && c01967_cache_probe_req(len, align, type));
     if (c01967_cache_probe) {
         uint32_t n = __atomic_add_fetch(&g_c01967_cache_skips, 1u, __ATOMIC_RELAXED);
@@ -1970,7 +1988,7 @@ int32_t sceKernelAllocateDirectMemory_hook(long s, long e, size_t len, size_t al
             STAGE("memory valve: CUSA01967 cache-probe pass-through #%u (len=0x%zx align=0x%zx flips=%u), work and "
                   "display reserve kept", n, len, align, g_flips);
     }
-    if (!own_alloc_now() && !g_safe_never && !c01967_cache_probe && (uint32_t)r == 0x80020023u && e > s && (size_t)(e - s) >= len) {
+    if (!own_alloc_now() && !g_safe_never && !c01967_cache_probe && !dml_own && (uint32_t)r == 0x80020023u && e > s && (size_t)(e - s) >= len) {
         int boot_phase = (g_flips == 0 && g_gpu_state == 0);
         int pre_gpu_phase = (g_gpu_state == 0);
         int work_hibernated_here = 0;   // step 2/4 freed the work block for this request (step 4b)
@@ -2139,6 +2157,7 @@ int32_t sceKernelAllocateDirectMemory_hook(long s, long e, size_t len, size_t al
     void *caller = __builtin_return_address(0);   // once: both branches below use it
     if (!own_alloc_now()) {
         LATE60_NOTE_GAME_ALLOC();
+        dml_note(e_asked, len, type, r);
         if (r != 0 && !c01967_cache_probe) __atomic_add_fetch(&g_dbg_alloc_fail, 1u, __ATOMIC_RELAXED);
         uint32_t acnt = __atomic_add_fetch(&g_dbg_allocs, 1u, __ATOMIC_RELAXED);
         api_ring_push("AllocDM(len=0x%zx al=0x%zx ty=%d) = 0x%08x phys=0x%lx c=%p",
@@ -3142,6 +3161,7 @@ static void debug_hooks_remove(void)
 {
     if (g_vquery_hooked) { Detour_RestoreFunction(&Detour_sceKernelVirtualQuery); g_vquery_hooked = 0; }
     mp_remove();
+    dml_remove();
     if (g_main_dm_hooked) { Detour_RestoreFunction(&Detour_sceKernelAllocateMainDirectMemory); g_main_dm_hooked = 0; }
     if (g_map2_dm_hooked) { Detour_RestoreFunction(&Detour_sceKernelMapDirectMemory2); g_map2_dm_hooked = 0; }
     if (g_rel_dm_hooked) { Detour_RestoreFunction(&Detour_sceKernelReleaseDirectMemory); g_rel_dm_hooked = 0; }

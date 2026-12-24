@@ -32,6 +32,7 @@ static volatile int g_opt_nocf = 0;  // inject letter k: confidence fallback off
 #include "fg8_table.h"
 #include "fg_res.h"
 #include "gv.h"
+#define VCFG_DM_LESS 1     // debug_hooks.h: dm_less.h, the title is told of less DirectMemory than there is
 #define VCFG_MIDS_LIVE 1   // debug_hooks.h: a failed allocation of the game first takes back what mids_live.h added
 static int g_ml_add;         // how many of g_nmid were added while the game runs (mids_live.h), outside g_pre_mem
 static uint32_t g_ml_at;     // dev flag mids_live: the flip at which they are asked for
@@ -2885,6 +2886,7 @@ static void forcefg_fg60_seen(int base, uint32_t sm_rfps, uint32_t raw_rfps, dou
 #include "loop_probe.h"   // LOOP line: which wait sets the game's period (monitor thread only)
 #include "fgpath.h"      // ENGSEL: the launcher's FG path choice (plugin_load)
 #include "busy_memo.h"   // GOVBUSY3: the canvas cannot generate -> classic 2.36 from the next start (IO thread)
+#include "dm_less.h"     // the title is told of less DirectMemory than there is (flag file dm_less, off without it)
 static lp_t g_lp;
 #include "netpool.h"   // the canvas out of the external physhm pool, off unless /data/bb_probe/netpool lists the title
 // C236T2: the 2.36 tier's set-up, off the submit path (review c236tier.h:83): the io thread, when a frame could have run on
@@ -12909,6 +12911,9 @@ static void vout_fg_ctx_init(uint32_t handle, int from_vout)
               from_vout ? "VideoOutSubmitFlip" : "SubmitAndFlip",
               crash_rot == 0 ? "rotated to .prev" : crash_rot > 0 ? "absent (.prev kept)" : "rotate FAILED");
     }
+#ifdef VCFG_DM_LESS
+    dml_frame120();
+#endif
     if (g_is_neo > 0) classic_memo_res_check();
     if (g_ngame < 2 && g_game_idx_hi >= 2 && g_game_idx_hi <= 8) g_ngame = g_game_idx_hi;
     if (g_safe && g_safe_never) { g_safe_done = 1; snprintf(g_inert_reason, sizeof(g_inert_reason), "INERT: SAFE GIVEN UP"); }
@@ -17230,6 +17235,7 @@ s32 attr_public __attribute__((force_align_arg_pointer)) plugin_load(s32 argc, c
             STAGE("dev override: late_alloc active (shave_mode=%d reg_mode=%d) -> skipping all early DirectMemory allocations in plugin_load",
                   g_cfg.shave_mode, g_cfg.reg_mode);
         }
+        if (!g_bench_enabled) dml_start(m == 8 && g_canvas_mode && !g_safe_never);   // before the reserve below: it takes none then
         {
             int ss_flag = (m == 8 && !g_bench_enabled && g_canvas_mode && g_ss_memo_boot) ? g_ss_enabled : 0;
             int ss_np = 1;   // the memo is the pool's evidence (it may be armed only at frame 120, auto step 2)
