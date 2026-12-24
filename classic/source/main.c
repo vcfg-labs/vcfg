@@ -11725,6 +11725,12 @@ static void pace_vblank_ex(int prev2_real, int prev_real, int cur_real, int32_t 
         if (!g_cfg.dbg_rec_shift && el >= max_wait_us && cc_pending_flips() <= 1u) {
             if (!hfr_vb || max_wait_us >= 60000ull) {
                 g_pace_off = (int64_t)*cnt - ((int64_t)g_dbl_frames - step);
+                // The full wait with an empty queue: the missing real frame was dropped or not counted and never comes.
+                // The count follows it, so the shortfall is not taken for an early release below (pace_offset_too_low).
+                if (!hfr_vb && pace_pre && g_pace_off < 0 && max_wait_us >= 60000ull && cc_pending_flips() == 0u) {
+                    g_dbl_frames += (uint64_t)g_pace_off;
+                    g_pace_off = 0;
+                }
                 if (hfr_vb) {
                     g_pace_timeouts++;
                     do_rec_shift = 0;
@@ -11753,6 +11759,11 @@ static void pace_vblank_ex(int prev2_real, int prev_real, int cur_real, int32_t 
             }
         } else if (g_pace_off >= 0) {
             s_pre_recover_run = 0;
+        }
+        static PaceDeep s_deep;
+        if (!hfr_vb && pace_pre && !pace_pcopy() && pace_offset_too_low(g_pace_off, pend_enter, &s_deep)) {
+            g_pace_off++;
+            g_pace_fix++;
         }
     }
     if (do_rec_shift) {
