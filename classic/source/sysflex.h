@@ -1,7 +1,12 @@
 // sysflex.h: beta21 items 1b / 1c / 4 (BETA21_MEMORY_DESIGN 0.3) for the canvas: where the FG work buffers go when
 // game DirectMemory is short at the frame-120 canvas decision.
-// Order: game DirectMemory -> system flexible memory (sysflex.ok says PASS with gpu=0) -> the external physhm pool ->
-// a lower generated-frame tier (res_plan: 720p, the only lower tier with a canvas layout) -> the refusal as before.
+// Order: game DirectMemory -> the external physhm pool (the creator's) -> a physhm pool of the title's own process, when its
+// FlexibleMemory has the room (own_room) -> system flexible memory, only when asked for by name -> a lower generated-frame tier
+// (res_plan: 720p, the only lower tier with a canvas layout) -> the refusal as before.
+// Measured on the console, 2026-12-24: retain_b 0.18 ms on the own pool, 0.20 on the creator's, 1.6 on system flexible memory
+// (mapped coherent; the system refuses to change its type). A pair took 17 ms there instead of 5 to 9: more than half of the
+// 33 ms of a 30 fps title, which such a title does not have to spare. So that memory carries the net only with the word "slow"
+// in LOG_DIR/sysflex; without a fast pool the title gets what it got before (720p in its own memory, or classic).
 // A scanout (VideoOut display buffer) is never placed in a pool: DirectMemory or a lower tier only (VideoOut refuses
 // pool memory as a display buffer, 0x80290013 on the console).
 // The core above "end mem place core" is pure and host-tested (tools/tests/test_sysflex_pool.py, MP_HOST_ONLY).
@@ -11,7 +16,7 @@
 #include <string.h>
 #include "mem_fit.h"
 
-enum { MP_DM = 1, MP_SYSFLEX, MP_PHYSHM, MP_TIER, MP_REFUSE };
+enum { MP_DM = 1, MP_SYSFLEX, MP_PHYSHM, MP_OWN, MP_TIER, MP_REFUSE };
 
 typedef struct {
     int scanout;      /* a VideoOut display buffer */
@@ -23,7 +28,15 @@ typedef struct {
     int tier_fits;    /* the lower tier (720p) fits in game DirectMemory */
     size_t need;      /* bytes for the pool */
     MemAvail avail;   /* .sysflex: the budget left */
+    int own_on;       /* the own pool is allowed (pool_fallback, no .nopool, not struck) */
+    int slow_ok;      /* LOG_DIR/sysflex says "slow" */
 } MpIn;
+
+/* own pool: FlexibleMemory that stays free for the title. From frame 120 on titles took up to 131 MB more, those with less than
+   100 MB up to 49 MB. 215 of 393 starts (107 titles) have 32 + 48 MB at frame 120, and none of them would have run out later; with
+   24 MB to spare one would have, with 32 none, for three titles more (tester logs, sessions up to 3 h) */
+#define MP_OWN_SPARE 0x3000000ull
+static inline int own_room(int64_t flex, uint64_t need) { return flex >= 0 && (uint64_t)flex >= need + MP_OWN_SPARE; }
 
 typedef struct { int where; const char *why; } MpOut;
 
@@ -32,14 +45,13 @@ static inline MpOut mp_place(const MpIn *in)
     MpOut o = { MP_REFUSE, "none fits" };
     if (in->dm_fits) { o.where = MP_DM; o.why = "dm fits"; return o; }
     if (!in->scanout) {
-        if (in->sf_on && in->sf_pass && mf_fit_sys(&in->avail, in->need)) {
-            o.where = MP_SYSFLEX; o.why = "dm short, sysflex PASS";
+        if (in->physhm) { o.where = MP_PHYSHM; o.why = "dm short, the creator's pool"; return o; }
+        if (in->own_on && own_room(in->avail.flex, in->need)) {
+            o.where = MP_OWN; o.why = "dm short, no creator, room in FlexibleMemory";
             return o;
         }
-        if (in->physhm) {
-            o.where = MP_PHYSHM;
-            o.why = !in->sf_on ? "dm short, sysflex off" : !in->sf_pass ? "dm short, sysflex not PASS" :
-                                                          "dm short, sysflex budget short";
+        if (in->slow_ok && in->sf_on && in->sf_pass && mf_fit_sys(&in->avail, in->need)) {
+            o.where = MP_SYSFLEX; o.why = "dm short, sysflex PASS";
             return o;
         }
     }
@@ -50,7 +62,7 @@ static inline MpOut mp_place(const MpIn *in)
 
 static inline const char *mp_name(int where)
 {
-    return where == MP_DM ? "dm" : where == MP_SYSFLEX ? "sysflex" : where == MP_PHYSHM ? "physhm" :
+    return where == MP_DM ? "dm" : where == MP_SYSFLEX ? "sysflex" : where == MP_PHYSHM ? "physhm" : where == MP_OWN ? "own" :
            where == MP_TIER ? "720p" : "none";
 }
 
@@ -81,7 +93,8 @@ static inline int sf_ok_pass(const char *t, size_t *budget)
 #define SFP_BYTES 0x2000000ull   /* the physhm creator's size: the same canvas groups, poolbig never */
 
 static struct {
-    int src;              /* 1: this launch's g_np pool is sysflex (cleared when sfp_open fails) */
+    int src;              /* 1: this launch's g_np pool is made in this process (cleared when sfp_open fails) */
+    int own;              /* 1: of physhm, paid by the title's FlexibleMemory; 0: of system flexible memory */
     int physhm_after;     /* the physhm pool is the fallback when the sysflex map fails */
     int ok_read;          /* sysflex.ok read once */
     int pass;
@@ -99,6 +112,12 @@ static int sfp_ok_read(void)
     }
     return g_sfp.pass;
 }
+/* LOG_DIR/sysflex holds the word "slow": the net may run in memory the GPU reaches slowly (tests; three times the GPU time) */
+static int sfp_slow_asked(void)
+{
+    char t[32];
+    return ph_ps4_read_text(LOG_DIR "/sysflex", t, (int)sizeof(t)) > 0 && strstr(t, "slow") != NULL;
+}
 static size_t sfp_avail(void)
 {
     size_t held = g_sf_kb > 0 ? (size_t)g_sf_kb << 10 : 0u;
@@ -112,16 +131,27 @@ static int sfp_open(char *fail, size_t fail_n)
     Np *n = &g_np;
     const SfOps *o = &g_sf_ops;
     int rc = 0, via = 0, rc2 = 0;
-    if (!g_sf_map_fn && !o->resolve(&rc)) { snprintf(fail, fail_n, "resolve rc=0x%08x", (unsigned)rc); return 0; }
+    if (!g_sfp.own && !g_sf_map_fn && !o->resolve(&rc)) { snprintf(fail, fail_n, "resolve rc=0x%08x", (unsigned)rc); return 0; }
     uint64_t top = sf_gpu_top(o);
     uint64_t hint = top ? ((top + SF_FAR + 0x1FFFFFull) & ~0x1FFFFFull) : 0;
     if (hint && hint + 0x10000000ull >= (1ull << 47)) hint = 0;
     int64_t f0 = o->flex_av(), d0 = o->dm_av();
     void *va = NULL;
     mem_arm(MEM_SYSFLEX);
-    int fast = sff_pool(&va, SFP_BYTES, hint);   // -1: off, or no way worked
+    int fast, seen = 0;
+    if (g_sfp.own) {   // the room was seen at the decision; sff_get asks again
+        rc = sff_get(&g_sff_ops, SFF_OWN, &va, SFP_BYTES, 0, &seen);
+        fast = SFF_OWN;
+        if (!rc && !seen) {   // another type than the creator's: not known to be fast
+            o->unmap(va, SFP_BYTES);
+            va = NULL;
+            rc = -4;
+        }
+    } else {
+        fast = sff_pool(&va, SFP_BYTES, hint);   // -1: off, or no way worked
+        rc = fast >= 0 ? 0 : sf_map_gpu(o, &va, SFP_BYTES, hint, &via, &rc2);
+    }
     const int paid = fast == SFF_OWN;            // out of the title's FlexibleMemory, on purpose
-    rc = fast >= 0 ? 0 : sf_map_gpu(o, &va, SFP_BYTES, hint, &via, &rc2);
     if (rc || !va) {
         mem_disarm(MEM_SYSFLEX);
         snprintf(fail, fail_n, "map rc=0x%08x/0x%08x", (unsigned)rc, (unsigned)rc2);
@@ -159,7 +189,11 @@ static int sfp_open(char *fail, size_t fail_n)
     np_logf("sysflex: canvas pool 0x%llx -> %p (prot 0x33 %s, hint 0x%llx, groups 0x%02x, used %zuK of %zuK)",
             (unsigned long long)SFP_BYTES, va, fast >= 0 ? sff_name(fast) : via == 1 ? "direct" : "by mprotect", (unsigned long long)hint,
             n->plan.mask, (size_t)(SFP_BYTES >> 10), g_sfp.budget >> 10);
-    snprintf(g_mem_plan_str, sizeof(g_mem_plan_str), "sysflex");
+    snprintf(g_mem_plan_str, sizeof(g_mem_plan_str), "%s", paid ? "own" : "sysflex");
+    if (paid)
+        np_logf("MEMPLAN canvas where=own why=dm short, no creator need=0x%llx FlexibleMemory of the title %lldK -> %lldK",
+                (unsigned long long)SFP_BYTES, (long long)(f0 >> 10), (long long)(f1 >> 10));
+    else
     np_logf("MEMPLAN canvas where=sysflex why=dm short, sysflex PASS need=0x%llx sysflex=%zuK",
             (unsigned long long)SFP_BYTES, sfp_avail() >> 10);
     __atomic_store_n(&n->st, NP_READY, __ATOMIC_RELEASE);
@@ -174,11 +208,11 @@ static void *sfp_thread(void *arg)
     g_sfp.src = 0;   // no sysflex pool in this launch: poolbig and the plan strings as for physhm
     if (g_sfp.physhm_after) {   // the proven pool: the bb_np thread goes on as the physhm service
         snprintf(g_mem_plan_str, sizeof(g_mem_plan_str), "physhm");
-        np_logf("MEMPLAN canvas where=physhm why=sysflex refused: %s", fail);
+        np_logf("MEMPLAN canvas where=physhm why=%s refused: %s", g_sfp.own ? "own" : "sysflex", fail);
         return np_thread(arg);
     }
     snprintf(g_mem_plan_str, sizeof(g_mem_plan_str), "none");
-    np_logf("MEMPLAN canvas where=none why=sysflex refused: %s, no physhm pool", fail);
+    np_logf("MEMPLAN canvas where=none why=%s refused: %s, no physhm pool", g_sfp.own ? "own" : "sysflex", fail);
     g_np.phase = NP_P_END;
     __atomic_store_n(&g_np.st, NP_FAILED, __ATOMIC_RELEASE);
     return NULL;

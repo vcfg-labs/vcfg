@@ -101,7 +101,9 @@ static int mem_on(int i) { return i == MEM_SYSFLEX ? sysflex_on : res_plan_on; }
 static void mem_arm(int i) { (void)i; }
 static int mem_planner_on(void) { return planner; }
 static void mem_plan_note(const char *w, const char *y, size_t n) { (void)w; (void)y; (void)n; }
-static struct { int src, physhm_after; } g_sfp;
+static struct { int src, own, physhm_after; } g_sfp;
+static int slow_v; static uint32_t g_mem_struck;
+static int sfp_slow_asked(void) { return slow_v; }
 static int sfp_ok_read(void) { return sf_pass_v; }
 static size_t sfp_avail(void) { return (size_t)96 << 20; }
 /* one-directory file system: the memo, the strike and "the creator is installed" */
@@ -211,6 +213,7 @@ int main(void)
     printf("A service: OK\n");
 
     /* B: the refused starts of the packs */
+    slow_v = 1;   /* the slow pool may carry the net ("slow" in LOG_DIR/sysflex): what the flag did until 2026-12-24 */
     int n[2][4] = { { 0 } }, big[2] = { 0, 0 };
     const int N = (int)(sizeof(k_case) / sizeof(k_case[0]));
     for (int fb = 0; fb < 2; fb++)
@@ -222,13 +225,37 @@ int main(void)
     ASSERT(n[1][R_1080] == 3 && n[1][R_720] == 12 && big[1] == 0);
     /* sysflex.ok not PASS, the item off, a strike on the disk, the map refused: as before the flag */
     for (int k = 0; k < 4; k++) {
-        int pb = 0; Case c = k_case[6];
+        int pb = 0; Case c = k_case[6]; c.flex = 20 * MB;   /* no room for an own pool: the slow one is asked for */
         sf_pass_v = k != 0; sysflex_on = k != 1; fs_nopool = k == 2; sfp_works = k != 3;
         ASSERT(decide(&c, 1, &pb) == R_REFUSED && !sfp_ran == (k != 3));
         if (k == 3) ASSERT(np_loader_gone());   /* the player is told about BinLoader after all */
     }
     sf_pass_v = sysflex_on = sfp_works = 1; fs_nopool = 0;
     printf("B refusals of the in-process pool: OK\n");
+    /* the rule since then: without the word only a fast pool. The creator's, or one the title's FlexibleMemory has 32 + 48 MB for */
+    slow_v = 0;
+    int o[4] = { 0 }, own = 0, room = 0;
+    for (int i = 0; i < N; i++) {
+        int pb = 0, r = decide(&k_case[i], 1, &pb); o[r]++;
+        int fits = k_case[i].pool == 1 && k_case[i].flex >= 80 * MB; room += fits;   /* 0 not armed: the creator is sent now; 2 it is there */
+        ASSERT(!pb && sfp_ran == fits && (!sfp_ran || g_sfp.own)); own += sfp_ran;
+    }
+    printf("B own pool: %d refused starts -> 1080p %d, 720p frame %d, reserve %d, refused %d; an own pool taken %d times (room %d)\n", N, o[R_1080], o[R_720],
+           o[R_RESERVE], o[R_REFUSED], own, room);
+    ASSERT(own == room);
+    {   /* no creator, 8.25 MB of its own DirectMemory: the room decides, to the byte; a strike, a mark and a refused map end it */
+        Case c = { 1, 0x840000, 0x840000, 80 * MB }; int pb = 0;
+        ASSERT(decide(&c, 1, &pb) == R_1080 && g_sfp.own && sfp_ran == 1);
+        c.flex--; ASSERT(decide(&c, 1, &pb) != R_1080 && !sfp_ran); c.flex++;
+        g_mem_struck = 1u << MEM_SYSFLEX; ASSERT(decide(&c, 1, &pb) != R_1080 && !sfp_ran); g_mem_struck = 0;
+        fs_nopool = 1; ASSERT(decide(&c, 1, &pb) != R_1080 && !sfp_ran); fs_nopool = 0;
+        sfp_works = 0; ASSERT(decide(&c, 1, &pb) != R_1080 && sfp_ran == 1); sfp_works = 1;
+        planner = 0; ASSERT(decide(&c, 1, &pb) == R_1080 && g_sfp.own); planner = 1;   /* a release build */
+        ASSERT(decide(&c, 0, &pb) != R_1080 && !sfp_ran);                              /* switched off */
+        c.pool = 2; ASSERT(decide(&c, 1, &pb) == R_1080 && !sfp_ran && !g_sfp.src);    /* the creator is there */
+    }
+    printf("B own pool, the rule: OK\n");
+    slow_v = 1;
 
     /* C: the memo */
     snprintf(g_cv_fail_tag, sizeof(g_cv_fail_tag), "CANVAS LOWMEM");
@@ -331,7 +358,9 @@ int main(void)
 def main() -> None:
     # order in plugin_load and at frame 120
     load = MAIN_C[MAIN_C.index("plugin_load(s32 argc"):]
-    assert load.index('beta_default("pool_fallback")') < load.index("classic_memo_retry_check();") < load.index("classic_memo_read(0, 0)"), \
+    # on in every build since 2026-12-24 (the pool of the title's own process is as fast as the creator's); "0" = off
+    assert "g_np_fb = beta_flag_eff(has ? t : NULL, 1, 1);" in load
+    assert load.index('LOG_DIR "/pool_fallback", 0, 0') < load.index("classic_memo_retry_check();") < load.index("classic_memo_read(0, 0)"), \
         "the flag, then the retry decision, then every reader of the memo"
     act = MAIN_C[MAIN_C.index("static void safe_try_activate(uint32_t handle)\n{"):]
     assert act.index("g_safe_active = 1;\n    if (g_canvas_mode && g_ss_memo_boot)") < act.index("if (g_canvas_mode) classic_memo_retry_done();"), \

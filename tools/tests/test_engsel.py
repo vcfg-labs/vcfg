@@ -549,6 +549,7 @@ static int g_np_fb, g_np_retry, sf_pass, g_safe_active;
 enum { MEM_SYSFLEX = 1 };
 static int mem_on(int i) { return i == MEM_SYSFLEX; }
 static int sfp_ok_read(void) { return sf_pass; }
+static int sfp_slow_asked(void) { return 1; }   /* "slow" in LOG_DIR/sysflex: the retry of a memo without a pool needs it */
 static int sceKernelUnlink(const char *p) { int i = vf_find(p); if (i < 0) return -1; vf[i].used = 0; return 0; }
 static uint32_t g_flips;
 '''
