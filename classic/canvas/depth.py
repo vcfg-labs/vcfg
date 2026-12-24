@@ -199,15 +199,15 @@ def depth_mbs(k, s):
         alx, aly = k.op('sub', rlx, hx), k.op('sub', rly, hy)
         blx, bly = k.op('add', rlx, hx), k.op('add', rly, hy)
         zac, zbc = lds_at(ZA, alx, aly), lds_at(ZB, blx, bly)
-        sad, n = f(0), f(0)
-        for dy in range(-r, r + 1):
-            for dx in range(-r, r + 1):
-                ax_, ay_ = k.op('add', alx, dx), k.op('add', aly, dy)
-                bx_, by_ = k.op('add', blx, dx), k.op('add', bly, dy)
-                w = k.op('and', same(lds_at(ZA, ax_, ay_), zac), same(lds_at(ZB, bx_, by_), zbc), 'i1')
-                d = k.fn('fabs', k.fs(lds_at(GA, ax_, ay_), lds_at(GB, bx_, by_)))
-                sad = k.fa(sad, k.sel(w, d, f(0)))
-                n = k.fa(n, k.sel(w, f(1), f(0)))
+        k.blocks = getattr(k, 'blocks', 0) + 1
+        def tap(j, a):
+            dx, dy = k.op('sub', k.op('urem', j, 2 * r + 1), r), k.op('sub', k.op('udiv', j, 2 * r + 1), r)
+            ax_, ay_ = k.op('add', alx, dx), k.op('add', aly, dy)
+            bx_, by_ = k.op('add', blx, dx), k.op('add', bly, dy)
+            w = k.op('and', same(lds_at(ZA, ax_, ay_), zac), same(lds_at(ZB, bx_, by_), zbc), 'i1')
+            d = k.fn('fabs', k.fs(lds_at(GA, ax_, ay_), lds_at(GB, bx_, by_)))
+            return [k.fa(a[0], k.sel(w, d, f(0))), k.fa(a[1], k.sel(w, f(1), f(0)))]
+        sad, n = k.accumulate(f'win{k.blocks}', (2 * r + 1) ** 2, [f(0), f(0)], tap)
         mz = k.v(f'call float @llvm.maxnum.f32(float {zac},float {zbc})')
         agree = k.compare('ole', k.fn('fabs', k.fs(zac, zbc)), k.fa(k.fm(mz, f(.25)), f(1e-6)), 'float')
         ok = k.op('and', k.compare('oge', n, f(3), 'float'), agree, 'i1')
@@ -282,10 +282,11 @@ def depth_mbs(k, s):
     k.e('accept:')
 
     # 5. one symmetric LK step per cell of the block (3x3, layer weights, Cauchy), then store
-    for cell in range(B * B):
-        cx = k.op('add', cx0, cell % B)
-        cy = k.op('add', cy0, cell // B)
-        tag = f'cell{cell}'
+    def refine_cell(cell, acc):
+        k.blocks = getattr(k, 'blocks', 0) + 1
+        cx = k.op('add', cx0, k.op('and', cell, 1))
+        cy = k.op('add', cy0, k.op('lshr', cell, 1))
+        tag = 'cell'
         ins = k.op('and', k.compare('ult', cx, QW), k.compare('ult', cy, QH), 'i1')
         k.e(f'  br i1 {ins},label %{tag},label %after_{tag}')
         k.e(f'{tag}:')
@@ -332,6 +333,8 @@ def depth_mbs(k, s):
         k.store('zero_cost4', k.op('add', pos, QN), k.fm(k.fa(k.fa(dd[0], dd[1]), dd[2]), f(1 / 3)))
         k.e(f'  br label %after_{tag}')
         k.e(f'after_{tag}:')
+        return acc
+    k.accumulate('cells', B * B, [], refine_cell)
 
 
 def f1q_sample(k, s, i, x, y, mode='compute'):

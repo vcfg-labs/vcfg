@@ -658,14 +658,14 @@ def build(args):
         ctable=pcwb+16
         otable=ctable+16*len(C2.C2_VBUF_SPEC)
         fttable=(otable+16*(1+len(TR.TR_VBUF_SPEC))+31)&~31
-        layer=fttable+96   # after +0 V# ft_va, +16 ft_ctrl[4], +32 T# mid0, +64 T# mid1: pc_layer {strength, the gaps of digit 1 and 2, 0}
-        table=layer+16
+        layer=fttable+96   # after +0 V# ft_va, +16 ft_ctrl[4], +32 T# mid0, +64 T# mid1: pc_layer {strength, the gaps of digit 1 and 2, the strength at x3 / x4}
+        table=layer+80     # + T# of the penalties at t (pc_t_lay), T# of the splat vectors at t (pc_t_res)
         for s in steps:
             if s['kind'].startswith('pc_'):
                 # F4: the passes that read the game vector decode a gv_wide target themselves (pcnet._vel, ptable flags.z)
                 s.update(gtable=gtable,ptable=ptable,ztex=ztex,zflags=zflags,gwide=gtable+144,pcwb=pcwb,layer=layer)
                 if s['kind'] in PC.PHASE_PASSES:
-                    s.update(fttable=fttable)
+                    s.update(fttable=fttable,pens=layer+16,corrt=layer+48)
             if s['kind'].startswith('c2_'):
                 s.update(gtable=gtable,ptable=ptable,pcwb=pcwb,ctable=ctable)
             if s['kind'].startswith('tr_'):
@@ -674,9 +674,9 @@ def build(args):
                 s.update(fttable=fttable)
             if s['kind'] in ('flow_t','gather_t'):
                 s.update(fttable=fttable,gtable=gtable,mvflags=gtable+128,subflags=gtable+128,zflags=zflags)
-            if s['kind']=='pc_vcopy':
+            if s['kind'] in ('pc_vcopy','pc_t_prep'):
                 s['f1q']=True
-            if s['kind'] in ('pc_vcopy','gmv_splat','depth_near'):
+            if s['kind'] in ('pc_vcopy','pc_t_prep','gmv_splat','depth_near'):
                 # speed3: the F1q index buffer (depth_near stores in mv frames, gmv_splat(_w) / pc_vcopy load;
                 # depth.f1q_sample)
                 s['zidx']=ptable+128+16*[n for n,_,_ in PC.PC_BUFFERS].index('zidx')
@@ -861,8 +861,8 @@ def build(args):
         # pc_still writes its map into h1's bytes after pc_l5: nothing pc_out_t or a later pass reads may lie there
         porder=pc_order(steps)
         after=next(k for k,i in enumerate(porder) if steps[i]['name']=='pc_l5')
-        so,sb=pcb['h1'][0],270*480*4
-        assert sb<=pcb['h1'][1]
+        so,sb=pcb['h1']          # the passes of the layers at t (pc_t_*) take the rest of it
+        assert sb==PC.T_PEN+270*480*8 and buffers['corrected_flow'].size==PC.C_RNG+270*480*4
         for nm,(first,last) in _uses(steps,porder,all_uses).items():
             if nm=='h1' or nm not in main_reg or (last<=after and not (nm in buffers and buffers[nm].first==0 and buffers[nm].last>=base_count(steps))):
                 continue
@@ -999,7 +999,7 @@ def build(args):
                f'#define CV_FLOW_T_PASS {next(i for i,s in enumerate(steps) if s["kind"]=="flow_t")}u',
                f'#define CV_GATHER_T_PASS {next(i for i,s in enumerate(steps) if s["kind"]=="gather_t")}u',
                f'#define CV_FLOW_T_CLEAR_PASS {next(i for i,s in enumerate(steps) if s["kind"]=="flow_t_clear")}u',
-               f'#define CV_PC_STILL_PASS {next(i for i,s in enumerate(steps) if s["kind"]=="pc_still")}u',
+               *(f'#define CV_{n.upper()}_PASS {next(i for i,s in enumerate(steps) if s["kind"]==n)}u' for n in PC.PHASE_PASSES if n!='pc_out_t'),
                f'#define CV_PC_OUT_T_PASS {next(i for i,s in enumerate(steps) if s["kind"]=="pc_out_t")}u']
     if args.pcnet and PC.PCFEAT_OPTS.get('wg4'):
         pfi=next(i for i,s in enumerate(steps) if s['name']=='pc_feat')

@@ -756,12 +756,14 @@ B22_HFR_NEW_SHADERS = {
     "flow_t_clear",
     "pc_still", "pc_out_t", "pc_out_t_720",   # the net's frame at 1/3, 2/3, 1/4, 3/4
     "pc_range", "pc_layer",                   # a source may only show the layer that belongs to the place
+    "pc_t_prep", "pc_t_splat", "pc_t_res", "pc_t_lay",     # the same at t = 1/3, 2/3, 1/4, 3/4
 }
 B22_NEW_DEFS = {
     "CV_LOWBIT", "CV_INT8W", "CV_FT_VBUF", "CV_FT_CTRL", "CV_FT_MID0", "CV_FT_MID1",
     "CV_FLOW_T_PASS", "CV_GATHER_T_PASS", "CV_FLOW_T_CLEAR_PASS", "CV_FT_KEY_BYTES", "CV_FT_BUF_BYTES",
     "CV_PC_STILL_PASS", "CV_PC_OUT_T_PASS",
-    "CV_LAYER",     # pc_layer's parameters, the last 16 bytes of the table
+    "CV_LAYER",     # pc_layer's parameters and the two T#s of the layers at t, the last 80 bytes of the table
+    "CV_PC_T_PREP_PASS", "CV_PC_T_SPLAT_PASS", "CV_PC_T_RES_PASS", "CV_PC_T_LAY_PASS",
 }
 # word hashes of the shaders changed since 36c863fa: 2.37-beta22, head 3b6beaa + review round 4; a mismatch = regenerated
 # or edited shader: update the pin together with the reason
@@ -769,6 +771,7 @@ B22_NEW_DEFS = {
 # a still overlay. The 8 forms of pc_out / gmv_gather / c2_out, screen_gather and tr_gather_fast (+ _720), zero_q, tr_mix_mask
 # depth_near renewed: a cell with a word outside 0..1 is marked with 1
 # pc_l5 added: the logits minus the penalties of pc_layer (strength 0: the same bits, test_net_layer)
+# gmv_resolve renewed, pc_resolve and depth_mbs added: their unrolled searches are loops now, 11 KB less code, the same bits
 B22_CHANGED_SHADERS = {
     "block0_down0": "98d915691397", "block1_down0": "eea61093fcc4", "block1_down1": "08be4514d2eb",
     "block1_head": "57c1b1b9a31a", "block1_res0": "25737bf73af3", "block1_res1": "70304b394c7d",
@@ -781,10 +784,11 @@ B22_CHANGED_SHADERS = {
     "block3_res0": "b7b19438bf85", "block3_res1": "0a56d9d0d43e", "block3_res2": "cae106839a9f",
     "block3_res3": "39783ffcd4d8", "block3_res4": "87449f008c87", "block3_res5": "a2c2a24ba98b",
     "block3_res6": "883717a19301", "block3_res7": "9480f4dacc4d", "c2_out": "bca849e4b154",
-    "c2_out_720": "12de10c3c6a0", "depth_near": "c59a0a52866a", "gmv_gather": "0d035dcbfe9d",
-    "gmv_gather_720": "41c93c9b93fa", "gmv_resolve": "53a2ce8b9dd5", "gmv_splat": "f4e9063af35d",
+    "c2_out_720": "12de10c3c6a0", "depth_mbs": "7b25dce2b79d", "depth_near": "c59a0a52866a", "gmv_gather": "0d035dcbfe9d",
+    "gmv_gather_720": "41c93c9b93fa", "gmv_resolve": "278370b2f7b9", "gmv_splat": "f4e9063af35d",
     "gmv_splat_w": "c8a14c9c0081", "hud_anchor": "708abc945646", "pc_cell": "4b88e96f4c01", "pc_feat": "8cd6c8795c71",
-    "pc_feat_y": "fc47e693937e", "pc_l5": "791931d738db", "pc_out": "0de1e10c8dd3", "pc_out_720": "1d30523281fd",
+    "pc_feat_y": "fc47e693937e", "pc_l5": "791931d738db", "pc_resolve": "4f54262db030",
+    "pc_out": "0de1e10c8dd3", "pc_out_720": "1d30523281fd",
     "pc_out_720_y": "da1766fa84bf", "pc_out_y": "a9ce82156dea", "screen_gather": "55e605908397",
     "screen_gather_720": "c1b19a63f2d4", "tr_gather_fast": "90f6b0deb7ad", "tr_gather_fast_720": "6a54e95c08c2",
     "tr_mix_mask": "4cce7d2127c3", "zero_q": "802bd74a048c",

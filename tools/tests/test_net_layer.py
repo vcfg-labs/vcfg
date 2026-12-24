@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""A source of the net may only show the layer that belongs to the place (pc_range, pc_layer, pc_l5; the real passes on the CPU).
+"""A source of the net may only show the layer that belongs to the place (pc_range, pc_layer, pc_l5; pc_t_*; the real passes on the CPU).
 
 Made scenes on the quarter grid, 0 = the source stays, 2 = it is out:
  1. a beam close to the camera flies past a figure: at the beam only sources that show the beam, beside it the figure from A, where B
@@ -11,7 +11,9 @@ Made scenes on the quarter grid, 0 = the source stays, 2 = it is out:
     shows it, not from him in the other one
  6. pc_l5: the logits minus strength x (0, 1/4, 1), bit for bit the old ones with strength 0 whatever the penalties are; they lie in the
     bytes of A's depth: no pass after pc_layer reads that any more
- 7. the switch /data/bb_probe/net_layer: default, off, nonsense
+ 7. x3 / x4 (pc_t_*): the same scenes at t = 1/4 and 3/4, one after the other: the beam and the figure are where they are at that t, with
+    their own vectors
+ 8. the switch /data/bb_probe/net_layer: default, off, one number for both, nonsense
 """
 import ctypes
 import json
@@ -58,10 +60,12 @@ base = BUFFER_BASE + 16 * len(names)
 GT, PT = (base + 31) & ~31, ((base + 31) & ~31) + 192
 WB, LAYER = PT + 128 + 16 * len(PC.PC_BUFFERS), PT + 128 + 16 * len(PC.PC_BUFFERS) + 16
 (OUT / "ir").mkdir(parents=True, exist_ok=True)
-RUN = ("pc_range", "pc_layer", "pc_l5")
+FTT = LAYER + 80
+RUN = ("pc_range", "pc_layer", "pc_l5", "pc_t_prep", "pc_t_splat", "pc_t_res", "pc_t_lay")
 for n in RUN:
     ir = IR(buffers, {k: i for i, k in enumerate(names)})
-    st = dict(next(s for s in steps if s["name"] == n), gtable=GT, ptable=PT, pcwb=WB, layer=LAYER, zflags=GT + 160, ztex=GT + 160)
+    st = dict(next(s for s in steps if s["name"] == n), gtable=GT, ptable=PT, pcwb=WB, layer=LAYER, zflags=GT + 160, ztex=GT + 160, fttable=FTT,
+              gwide=GT + 144, f1q=n == "pc_t_prep", zidx=PT + 128 + 16 * [q[0] for q in PC.PC_BUFFERS].index("zidx"))
     PC.EMITTERS[n](ir, st)
     (OUT / "ir" / f"{n}.ll").write_text(ir.finish())
 lib = ctypes.CDLL(str(cpuir.build_dll(OUT / "ir", list(RUN), OUT / "dll", linker(OUT))))
@@ -87,14 +91,14 @@ def mem(name, dt, *shape):
     return pool[off:off + int(np.prod(shape)) * np.dtype(dt).itemsize].view(dt).reshape(shape)
 
 
-def table(strength):
+def table(strength, at_t=0.):
     T[:] = 0
     for i, (n, b) in enumerate(buffers.items()):
         vs(BUFFER_BASE + 16 * i, b.offset, int(np.prod(b.shape)) * b.itemsize)
     for j, (n, _, _) in enumerate(PC.PC_BUFFERS):
         vs(PT + 128 + 16 * j, *pcb[n])
     vs(WB, AT_WB, PC.PC_WB_BYTES)
-    T[LAYER // 4:LAYER // 4 + 4] = [np.float32(strength).view(np.uint32), 1280, 1792, 0]      # as canvas_live.h: a gap of 1, over 1
+    T[LAYER // 4:LAYER // 4 + 4] = [np.float32(strength).view(np.uint32), 1280, 1792, np.float32(at_t).view(np.uint32)]      # as canvas_live.h: a gap of 1, over 1
     T[GT // 4:GT // 4 + 3] = [1, 1, np.float32(1).view(np.uint32)]
     T[TEXTURES["corrected"] // 4] = 3
 
@@ -226,28 +230,78 @@ check(np.abs(got - want).max() < .02 and ref.std() > .1, "pc_l5: every logit min
 
 order = [steps[i]["name"] for i in B.pc_order(steps)]
 later, slot = [], BUFFER_BASE + 16 * names.index("depth_a")
-for n in order[order.index("pc_layer") + 1:] + list(PC.PHASE_PASSES):
+for n in order[order.index("pc_layer") + 1:]:
     if n in PC.EMITTERS:
         ir = IR(buffers, {k: i for i, k in enumerate(names)})
-        PC.EMITTERS[n](ir, dict(next(q for q in steps if q["name"] == n), gtable=GT, ptable=PT, pcwb=WB, layer=LAYER, zflags=GT + 160, ztex=GT + 160, ftt=GT, fttable=GT))
+        PC.EMITTERS[n](ir, dict(next(q for q in steps if q["name"] == n), gtable=GT, ptable=PT, pcwb=WB, layer=LAYER, zflags=GT + 160, ztex=GT + 160, fttable=FTT, pens=LAYER + 16, corrt=LAYER + 48))
         later += [n] * bool(re.search(rf"\b{slot}\b", ir.finish()))
 check(later == ["pc_l5"], f"after pc_layer A's depth is read by pc_l5 alone, as penalties: {later}")
 
-# 7: the switch
+# 7: the layers of another t. Everything stands at (its columns in B) + (1 - t) x its vector
+CH = {n: j for j, ns in enumerate(PC.T_CAND) for n in ns}
+
+
+def at_t(S, ts, strength=12.):
+    """-> per t: {source: 0 .. 255}, the splat vectors (B's, A's: quarter cells, halves)"""
+    A, Bz, va, vb = S
+    pool[:PZ] = 0
+    table(0., strength)
+    mem("vprev", "<f2", QH, QW, 2)[..., 0] = va * 4
+    mem("depth_a", "<f2", QH, QW)[:] = A
+    mem("depth_b", "<f2", QH, QW)[:] = Bz
+    vel = np.zeros((4 * QH, 4 * QW, 4), np.float32)
+    vel[..., 0] = np.repeat(np.repeat(vb * 4, 4, 0), 4, 1)
+    lib.rt_set_texture(4, vel.ctypes.data, 4 * QW, 4 * QH, 4 * QW, 1)
+    T[(GT + 32) // 4] = 4
+    T[(FTT + 16) // 4:(FTT + 16) // 4 + len(ts)] = [int(t * 65536) for t in ts]
+    mem("h1", "<u4", 6 * QH * QW)[:] = 0xffffffff             # what the net left there
+    run("pc_t_prep")
+    out = []
+    for j, t in enumerate(ts):
+        T[1023] = j
+        for n in ("pc_t_splat", "pc_t_res", "pc_t_lay"):
+            run(n)
+        pen = mem("h1", "u1", 24 * QH * QW)[PC.T_PEN:].reshape(QH, 2, QW, 4).copy()
+        out.append(({n: pen[:, c // 4, :, c % 4].astype(int) for n, c in CH.items()}, mem("corrected_flow", "<f2", QH, QW, 8)[:QH // 2].reshape(-1)[:4 * QH * QW].reshape(QH, QW, 4).copy()))
+    T[1023] = 0
+    return out
+
+
+S = scene((far, 30, None), (man, 0, (200, 280)), (beam, 100, (200, 260)))
+(p1, v1), (p3, v3) = at_t(S, (.25, .75))
+no = lambda p, cols, src: all((p[n][IN][:, cols] == 0).all() for n in src)      # noqa: E731
+al = lambda p, cols, src: all((p[n][IN][:, cols] == 255).all() for n in src)    # noqa: E731
+check(no(p1, np.s_[280:330], ("SA", "SB")) and (v1[IN][:, 280:330, 0] == 50).all() and no(p3, np.s_[230:280], ("SA", "SB")) and (v3[IN][:, 230:280, 0] == 50).all(),
+      "t = 1/4 and 3/4: the beam is where it is then, found by its own splat")
+check(al(p3, np.s_[235:275], ("A0",)) and al(p1, np.s_[282:296], ("A0", "B0")), "and what stands behind it is out")
+check(no(p3, np.s_[206:220], ("SAA", "A0", "WA1")) and al(p3, np.s_[206:220], ("B0",)), "t = 3/4: the figure beside it from A, not the beam from B")
+(q, v), = at_t(S, (.75,))
+check(all(np.array_equal(q[n], p3[n]) for n in q) and np.array_equal(v, v3), "what the picture before left in the keys changes nothing")
+S = scene((0., 60, None), (man, 0, (200, 280)))              # uncovered at t = 1/4: 185..200
+(p, _), = at_t(S, (.25,))
+check(al(p, np.s_[190:196], ("SA", "WAB1")) and no(p, np.s_[190:196], ("SB", "B0")), "t = 1/4: the sky he uncovers comes from B, no second figure")
+A, Bz, va, vb = scene((0., 3, None))
+for k, z in ((3, A), (0, Bz)):
+    z[:, [c for c in range(QW) if (c - k) % 7 == 0]] = .02
+check(all((q[IN][:, 30:440] == 0).all() for p, _ in at_t((A, Bz, va, vb), (1 / 3, 2 / 3)) for q in p.values()), "twigs in front of the sky at t = 1/3 and 2/3: nothing is said")
+at_t(S, (.25,), 0.)
+check((mem("h1", "<u4", 6 * QH * QW) == 0xffffffff).all() and not mem("corrected_flow", "<f4", QH, QW, 4).any(), "strength 0 at x3 / x4: the four passes write nothing")
+
+# 8: the switch
 src = (ROOT / "classic" / "source" / "canvas_live.h").read_text(encoding="utf-8")
 i = src.index("static volatile uint32_t cv_layer_x10")
 (OUT / "sw.c").write_text("#include <stdio.h>\n#include <stdint.h>\n#include <string.h>\nstatic const char *F;\n#define fopen(p, m) (F ? (fopen)(F, m) : 0)\nstatic void lg(const char *f, ...) { (void)f; }\n"
                           + src[i:src.index("\n}\n", i) + 3]
                           + "int main(int c, char **v) { for (int k = 0; k < c; k++) { F = k ? v[k] : 0; cv_layer_io(); uint32_t x = cv_layer_x10; "
-                          "printf(\"%u %u %u\\n\", x & 1023u, x >> 10 & 1023u, x >> 20); } return 0; }\n", encoding="utf-8")
+                          "printf(\"%u %u %u %u\\n\", x & 1023u, x >> 10 & 1023u, x >> 20, cv_layer_t_x10); } return 0; }\n", encoding="utf-8")
 _, cc, lli = SM.find_toolchain()
 subprocess.run([cc, "--target=x86_64-pc-windows-msvc", "-O1", "-w", "-emit-llvm", "-c", str(OUT / "sw.c"), "-o", str(OUT / "sw.bc")], check=True)
 files = []
-for k, t in enumerate(("0\n", "6\n", "8 1.5 2\n", "abc", "-3", "12 99 0", "")):
+for k, t in enumerate(("0\n", "6\n", "8 1.5 2\n", "abc", "-3", "12 99 0", "", "12 1 1 0")):
     (OUT / f"sw{k}.txt").write_text(t)
     files.append(str(OUT / f"sw{k}.txt"))
 said = [tuple(map(int, q.split())) for q in subprocess.run([lli, "--dlopen=msvcrt.dll", str(OUT / "sw.bc"), *files], capture_output=True, text=True, check=True).stdout.splitlines()]
-DEF = (120, 10, 10)
-check(said == [DEF, (0, 10, 10), (60, 10, 10), (80, 15, 20), DEF, DEF, DEF, DEF], f"the file net_layer: none, 0, 6, 8 1.5 2, nonsense: {said}")
+DEF = (120, 10, 10, 120)
+check(said == [DEF, (0, 10, 10, 0), (60, 10, 10, 60), (80, 15, 20, 80), DEF, DEF, DEF, DEF, (120, 10, 10, 0)], f"the file net_layer: none, 0, 6, 8 1.5 2, nonsense, 12 1 1 0: {said}")
 print("FAILED" if fails else "all ok", fails)
 sys.exit(bool(fails))

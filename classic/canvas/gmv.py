@@ -182,6 +182,32 @@ def gmv_splat_w(k, s):
             k.e(f'after_{tag}:')
 
 
+def ring_fill(k, i, x, y, load):
+    """disocclusion: the farthest (smallest) key on rings 1..RINGS around a cell without one, 8 directions; nothing near: the cell itself.
+    In the block %fill, leaves in %ringed"""
+    k.e('  br label %ring')
+    k.e('ring:')
+    k.e('  %ring_i = phi i32 [1,%fill],[%ring_n,%ring]')
+    at = len(k.code)
+    k.e('  %ring_b = phi i32 [-1,%fill],[@,%ring]')
+    best = '%ring_b'
+    for sy in (-1, 0, 1):
+        for sx in (-1, 0, 1):
+            if sx == 0 and sy == 0:
+                continue
+            xx = x if sx == 0 else k.op('add' if sx > 0 else 'sub', x, '%ring_i')
+            yy = y if sy == 0 else k.op('add' if sy > 0 else 'sub', y, '%ring_i')
+            inside = k.op('and', k.compare('ult', xx, QW), k.compare('ult', yy, QH), 'i1')
+            n = load(k.op('add', k.op('mul', k.clip(yy, 0, QH - 1), QW), k.clip(xx, 0, QW - 1)))
+            n = k.sel(k.op('and', inside, k.compare('ne', n, 0), 'i1'), n, '-1', 'i32')
+            best = k.v(f'call i32 @llvm.umin.i32(i32 {best},i32 {n})')
+    k.code[at] = k.code[at].replace('@', best)
+    k.e('  %ring_n = add i32 %ring_i,1')
+    k.e(f'  br i1 {k.compare("ule", "%ring_n", RINGS)},label %ring,label %ringed')
+    k.e('ringed:')
+    return k.sel(k.compare('ne', best, '-1'), best, i, 'i32')
+
+
 def gmv_resolve(k, s):
     on, zuse, _, b = _setup(k, s)
     i, x, y = _start(k, on)
@@ -192,27 +218,13 @@ def gmv_resolve(k, s):
     hole = k.compare('eq', key, 0)
     k.e(f'  br i1 {hole},label %fill,label %have')
     k.e('fill:')
-    # disocclusion: the farthest (smallest non-zero) key on rings 1..RINGS, 8 directions
-    best = '-1'
-    for r in range(1, RINGS + 1):
-        for dy in (-r, 0, r):
-            for dx in (-r, 0, r):
-                if dx == 0 and dy == 0:
-                    continue
-                xx, yy = k.op('add', x, dx), k.op('add', y, dy)
-                inside = k.op('and', k.compare('ult', xx, QW), k.compare('ult', yy, QH), 'i1')
-                p = k.op('add', k.op('mul', k.clip(yy, 0, QH - 1), QW), k.clip(xx, 0, QW - 1))
-                n = _ld(k, kd, p)
-                n = k.sel(k.op('and', inside, k.compare('ne', n, 0), 'i1'), n, '-1', 'i32')
-                best = k.v(f'call i32 @llvm.umin.i32(i32 {best},i32 {n})')
-    found = k.compare('ne', best, '-1')
-    fkey = k.sel(found, best, i, 'i32')                           # nothing near: the cell's own vector
+    fkey = ring_fill(k, i, x, y, lambda p: _ld(k, kd, p))
     k.e('  br label %have_join')
     k.e('have:')
     k.e('  br label %have_join')
     k.e('have_join:')
-    wkey = k.v(f'phi i32 [{fkey},%fill],[{key},%have]')
-    is_hole = k.v('phi i1 [true,%fill],[false,%have]')
+    wkey = k.v(f'phi i32 [{fkey},%ringed],[{key},%have]')
+    is_hole = k.v('phi i1 [true,%ringed],[false,%have]')
     src = k.v(f'call i32 @llvm.umin.i32(i32 {k.op("and", wkey, (1 << KEY_SHIFT) - 1)},i32 {QN - 1})')
     dx0 = _ldf(k, b['gmv_vec'], k.op('shl', src, 1))
     dy0 = _ldf(k, b['gmv_vec'], k.op('add', k.op('shl', src, 1), 1))
