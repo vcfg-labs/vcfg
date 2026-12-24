@@ -311,18 +311,14 @@ static int pcl_checks(uint32_t *tail, uint64_t b, uint64_t mid) {
     d=0; n=canvas_build(&d,b,mid,1920,8,3,205,33333,1,1,15,tail);
     CHECK(n);
     finish(205,3.f);
-    /* x3: the net, but not the layer rule: pc_layer judges t = 1/2 (test_net_layer) */
-    { uint64_t m2[2]={mid,mid}; uint32_t mi[2]={15u,15u};
-      d=0; n=canvas_build_multi(&d,b,m2,2u,1920,8,0,206,33333,1,1,mi,tail); t=(uint32_t *)ctl;
-      CHECK(n && t[CV_PTABLE/4u]==1 && !t[CV_LAYER/4u]); finish(206,0.f); }
     /* ring (4): A = the game's previous buffer, no retain_b, no Y variants */
     g_cv_720=0; g_cv_lite=4; g_pre_work_sz=CV_PCL_POOL_RING; g_ngame=3; g_buf[1]=0x127000000ull; g_buf[2]=b;
     static const uint32_t r3[6]={0,1,2,0,1,2};
     ring(r3,6);
-    d=0; n=canvas_build(&d,b,mid,1920,8,0,207,33333,1,1,15,tail);
+    d=0; n=canvas_build(&d,b,mid,1920,8,0,206,33333,1,1,15,tail);
     t=(uint32_t *)ctl;
     CHECK(n && count_dispatch(d,n,&fc)==CV_PC_COUNT-1u && fc==code+cv_pass[0].offset && ((t[1]>>20)&63u)==10u);
-    finish(207,0.f);
+    finish(206,0.f);
     g_cv_720=0; g_cv_lite=0; g_cv_flex=0; g_ngame=2; g_pre_work_sz=CV_POOL_BYTES; cv_initialized_pool=0; zfg_mode=0; mvfg_mode=0;
     return 0;
 }
@@ -377,6 +373,35 @@ static int keep_checks(uint32_t *tail, uint64_t b, uint64_t mid) {
         cv_last_dt=0; fail_wait=0;
     }
     g_cv_lite=0; g_pre_work_sz=CV_POOL_BYTES; cv_initialized_pool=0; zfg_mode=mvfg_mode=0; cv_need_cold=1;
+    return 0;
+}
+/* the net at x2, x3, x4 in the full layout: x2 has the layers of t = 1/2 (pc_layer), x3 and x4 those of every t (pc_t_*), as far as the switch says */
+static int layer_checks(uint32_t *tail, uint64_t b, uint64_t mid) {
+    const uint32_t on[6]={0,1,2,3,2,1}, idx[3]={15u,15u,15u};  /* generated frames: cold, x2, x3, x4, x3 with its own switch at 0, x2 with its own at 0 */
+    const uint64_t mids[3]={mid,mid,mid};
+    float f=12.f; uint32_t s12, seq=700u, *d=0; memcpy(&s12,&f,4);
+    fail_wait=0; cv_fault=0; cv_pending_seq=0; zfg_mode=mvfg_mode=1; flags_have=0; flags_n=3; g_cv_lite=0; g_cv_flex=0; g_cv_720=0; g_ngame=2;
+    g_pre_work_sz=CV_POOL_BYTES; cv_initialized_pool=0; cv_last_dt=0; simulated_us+=3000000u; canvas_flags_io();
+    for (int i=0;i<6;i++,seq++) {
+        uint32_t m=on[i]?on[i]:1u, l=i<4?s12:0u; if (i==4) cv_layer_t_x10=0; if (i==5) { cv_layer_x10=10u<<10|10u<<20; cv_layer_t_x10=120u; }
+        uint32_t n=canvas_build_multi(&d,b,mids,m,1920,8,seq&3u,seq,33333,1,1,idx,tail), *t=(uint32_t *)(ctl+(seq&3u)*CV_SLOT_BYTES);
+        CHECK(n && t[CV_PTABLE/4u]==(i!=0));
+        CHECK(t[CV_LAYER/4u]==(i && m==1u ? l : 0u) && t[CV_LAYER/4u+3u]==(m>1u ? l : 0u));
+        if (i) CHECK(t[CV_LAYER/4u+1u]==1280u && t[CV_LAYER/4u+2u]==1792u);
+        CHECK(dispatches(d,n,CV_PC_OUT_T_PASS)==(m>1u));
+        const uint32_t ps[4]={CV_PC_T_PREP_PASS,CV_PC_T_SPLAT_PASS,CV_PC_T_RES_PASS,CV_PC_T_LAY_PASS};
+        for (int j=0;j<4;j++) CHECK(dispatches(d,n,ps[j])==(m>1u && l));
+        if (m>1u) {
+            uint32_t c[2]={0,0}; uint64_t a=0; for (uint32_t k=0;pass_code_at(d,n,k,&a);k++) for (int j=0;j<2;j++) c[j]+=a==cv_addr(CV_CODE_OFFSET)+cv_pass[ps[2*j]].offset;
+            CHECK(c[0]==(l?1u:0u) && c[1]==(l?m:0u));          /* once per pair, once per picture */
+            CHECK(t[CV_LAYER/4u+4u]==(uint32_t)((cv_addr(CV_PC_H1_OFFSET)+16u*480u*270u)>>8) && t[CV_LAYER/4u+12u]==(uint32_t)(cv_addr(CV_CORRECTED_FLOW_OFFSET)>>8));
+        }
+        zfg_mode=mvfg_mode=1;
+        { uint16_t *zz=(uint16_t *)cv_ptr(cv_zpend_slot); for (unsigned j=0;j<480u*270u;j++) zz[j]=(uint16_t)(0x2000u+(j%977u)); }
+        finish(seq,i?0.f:3.f);
+    }
+    cv_layer_x10=120u|10u<<10|10u<<20; cv_layer_t_x10=120u;
+    zfg_mode=mvfg_mode=0; cv_initialized_pool=0; cv_need_cold=1; cv_last_dt=0;
     return 0;
 }
 int main(void) {
@@ -670,6 +695,8 @@ int main(void) {
         int r=pcl_checks(tail,b,mid);
         if (r) return r;
         r=keep_checks(tail,b,mid);
+        if (r) return r;
+        r=layer_checks(tail,b,mid);
         if (r) return r;
         printf("canvas pc-lite runtime: compact net-order pool, Y + CoCg history variants, cold set-up frame, no frame without vectors, ring, 720p\n");
     }

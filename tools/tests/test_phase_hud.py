@@ -28,6 +28,7 @@ sys.path[:0] = [str(ROOT / "tools" / "canvas_equiv"), str(ROOT / "classic" / "ca
 import cpuir                                    # noqa: E402
 from equiv import linker                        # noqa: E402
 from emit import BUFFER_BASE, TEXTURES          # noqa: E402
+import pcnet as PC                              # noqa: E402
 
 FH, FW, QH, QW = 1080, 1920, 270, 480
 PASSES = ("flow_t_clear", "flow_t", "gather_t")
@@ -68,9 +69,10 @@ def vsharp(at, off, size):
     T[at // 4:at // 4 + 4] = [off, 0, size, 0x27FAC]
 
 
-def frames(A, B, v, hud=0, flags=413, ts=(1 / 3, 2 / 3), net=None, va=None):
+def frames(A, B, v, hud=0, flags=413, ts=(1 / 3, 2 / 3), net=None, va=None, layers=None):
     """gather order: middle -> A = v / 2 (display px), both sources seen; -> the generated frames, float RGB
-    net: (270, 480, 12) logits -> the same frames by pc_still + pc_out_t; va: A's own vector, if it is not v"""
+    net: (270, 480, 12) logits -> the same frames by pc_still + pc_out_t; va: A's own vector, if it is not v
+    layers: (sources that may not show what they show, the splat vector) as pc_t_lay and pc_t_res leave them for every t"""
     va = va or v
     keep = []
 
@@ -119,6 +121,21 @@ def frames(A, B, v, hud=0, flags=413, ts=(1 / 3, 2 / 3), net=None, va=None):
         off = bufs["vprev"][0]                   # A's own vectors: the same motion
         pool[off:off + QH * QW * 4] = np.tile(np.array(va, np.float16), QH * QW).view(np.uint8)
         flow[..., 2], flow[..., 3] = -va[0] / 8, -va[1] / 8
+    if layers is not None:
+        out_, vec = layers
+        at, lay = bufs["h1"][0] + PC.T_PEN, D["CV_LAYER"] // 4
+        px = np.zeros((QH, 2, QW, 4), np.uint8)
+        for c, ns in enumerate(PC.T_CAND):
+            if set(ns) & set(out_):
+                px[:, c // 4, :, c % 4] = 255
+        pool[at:at + px.size] = px.ravel()
+        vq = np.zeros((QH, QW, 4), np.float16)
+        vq[..., 0], vq[..., 1], vq[..., 2], vq[..., 3] = vec[0] / 8, vec[1] / 8, -vec[0] / 8, -vec[1] / 8
+        keep.append(vq)
+        T[lay:lay + 4] = [0, 1280, 1792, np.float32(12).view(np.uint32)]
+        lib.rt_set_texture(15, pool.ctypes.data + at, 2 * QW, QH, 2 * QW, 4)
+        lib.rt_set_texture(16, vq.ctypes.data, QW, QH, QW, 2)
+        T[lay + 4], T[lay + 12] = 15, 16
     for j in range(len(ts)):
         T[1023] = j                              # %ft_step (cpuir.lower)
         for n in PASSES if net is None else NET[j > 0:]:
@@ -271,6 +288,17 @@ off = [np.abs(m - world(V * t)).mean(-1)[inner & ~halo(t)[1]].mean() * 255 for t
 hud = [np.abs(m - col).mean(-1)[on].mean() * 255 for m in g]
 check(max(off) < 1.5 and max(hud) < 12 and min(hud[:2]) - .5 < hud[2] < max(hud[:2]) + .5, f"net, x4: the middle one between the others, picture {off[0]:.2f} {off[2]:.2f} {off[1]:.2f} off, overlay {hud[0]:.1f} {hud[2]:.1f} {hud[1]:.1f}")
 
+# the layers of t itself (pc_t_*, test_net_layer): a source that may not show what it shows there is out; SA, SB go by the splat vectors of t
+def off_by(want, layers):
+    return [np.abs(m - world(V * t))[60:-60, 200:-200].mean() * 255 for t, m in zip((1 / 3, 2 / 3), frames(world(0), world(V), (-V, 0), net=logits(**want), layers=layers))]
+
+
+some = dict(A0=0., B0=0., WAB1=0., WB1=0.)
+a, b, c = off_by(some, None), off_by(some, ((), (-V, 0))), off_by(some, (("A0", "B0"), (-V, 0)))
+check(min(a) > 3 and np.abs(np.subtract(a, b)).max() < .01 and max(c) < 1.5, f"net, the layers of t: without a word against A0, B0 {max(b):.2f} levels off as before, with one {max(c):.2f}")
+a, b = off_by(dict(SA=0., SB=0.), ((), (-V, 0))), off_by(dict(SA=0., SB=0.), ((), (-V / 2, 0)))
+check(max(a) < 1.5 and min(b) > 3, f"net, the layers of t: SA, SB by the vector of the splat at t, {max(a):.2f} levels off, by a wrong one {min(b):.2f}")
+
 src = (ROOT / "classic" / "source" / "canvas_live.h").read_text(encoding="utf-8")
 fn = re.search(r"static uint32_t \*canvas_net_phases\(.*?\n\}\n", src, re.S)[0]
 (OUT / "n.c").write_text("""#include <stdint.h>
@@ -289,9 +317,10 @@ static const char *name(uint32_t off)
 """ + fn + r"""
 int main(void)
 {
-    uint32_t b[256];
-    for (g_cv_720 = 0; g_cv_720 < 2; g_cv_720++) {
-        uint32_t *e = canvas_net_phases(b, 0, 2u + (uint32_t)g_cv_720);
+    uint32_t b[1024];
+    for (int i = 0; i < 3; i++) {   /* x3; x4 at 720p; x3 with the layers of every t */
+        g_cv_720 = i == 1;
+        uint32_t *e = canvas_net_phases(b, 0, 2u + (uint32_t)g_cv_720, i == 2);
         for (uint32_t *p = b; p < e; p += ((*p >> 16) & 0x3FFFu) + 1u) printf("%x:%u ", (*p >> 8) & 255u, (*p >> 8 & 255u) == 0x76u ? p[2] : p[1]);
         printf("\n");
     }
@@ -301,7 +330,8 @@ int main(void)
 llvm = pathlib.Path(json.loads((ROOT / "config.json").read_text())["llvm_bin"])
 subprocess.run([str(llvm / "clang.exe"), "--target=x86_64-pc-windows-msvc", "-O1", "-w", "-I", str(gen), "-emit-llvm", "-c", str(OUT / "n.c"), "-o", str(OUT / "n.bc")], check=True)
 said = subprocess.run([str(llvm / "lli.exe"), "--dlopen=msvcrt.dll", str(OUT / "n.bc")], capture_output=True, text=True, check=True).stdout.splitlines()
-want = ["pc_still | pc_out_t | | 15:2025 76:0 15:32400 76:1 15:32400", "pc_still | pc_out_t_720 | | | 15:2025 76:0 15:32400 76:1 15:32400 76:2 15:32400"]
+want = ["pc_still | pc_out_t | | 15:2025 76:0 15:32400 76:1 15:32400", "pc_still | pc_out_t_720 | | | 15:2025 76:0 15:32400 76:1 15:32400 76:2 15:32400",
+        "pc_still | pc_t_prep | " + "pc_t_splat | pc_t_res | pc_t_lay | pc_out_t | " * 2 + "15:2025 15:2025 76:0 15:2025 15:2025 15:2025 76:0 15:32400 76:1 15:2025 15:2025 15:2025 76:1 15:32400"]
 check([x_.strip() for x_ in said] == want, f"packets of the net's way: {said}")
 
 print("FAILED" if fails else "all ok", fails)

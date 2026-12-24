@@ -2176,25 +2176,30 @@ static uint32_t cv_pcw_logged = 0xffffffffu, cv_pcw_glogged;
 
 #ifdef CV_LAYER
 /* pc_layer (a source may only show the layer that belongs to the place): strength in log2 units of a source's weight, the gap in depth
-   (log2) it starts at, and over how much more it reaches the strength. /data/bb_probe/net_layer "<strength> [<gap> [<width>]]" is read every
-   2 s; 0 = off, the picture without it bit for bit */
+   (log2) it starts at, and over how much more it reaches the strength. /data/bb_probe/net_layer "<strength> [<gap> [<width> [<strength at x3
+   and x4>]]]" is read every 2 s; 0 = off, the picture without it bit for bit. One number is for both */
 static volatile uint32_t cv_layer_x10 = 120u | 10u << 10 | 10u << 20;     /* tenths */
+static volatile uint32_t cv_layer_t_x10 = 120u;                           /* pc_t_*: the layers of every t itself */
 static void cv_layer_io(void)
 {
     static uint32_t said;
-    float a = 12.f, g = 1.f, w = 1.f;
+    float a = 12.f, g = 1.f, w = 1.f, at = 12.f;
     FILE *f = fopen("/data/bb_probe/net_layer", "r");
     if (f) {
-        if (fscanf(f, "%f %f %f", &a, &g, &w) < 1 || !(a >= 0.f && a <= 30.f)) a = 12.f;
+        int got = fscanf(f, "%f %f %f %f", &a, &g, &w, &at);
+        if (got < 1 || !(a >= 0.f && a <= 30.f)) a = 12.f;
+        if (got < 4 || !(at >= 0.f && at <= 30.f)) at = a;
         if (!(g >= 0.f && g <= 10.f)) g = 1.f;
         if (!(w >= .1f && w <= 10.f)) w = 1.f;
         fclose(f);
     }
     uint32_t v = (uint32_t)(a * 10.f + .5f) | (uint32_t)(g * 10.f + .5f) << 10 | (uint32_t)(w * 10.f + .5f) << 20;
+    uint32_t vt = (uint32_t)(at * 10.f + .5f);
     __atomic_store_n(&cv_layer_x10, v, __ATOMIC_RELEASE);
-    if (v != said) lg("CANVAS: net layer rule (net_layer): strength %.1f, from a gap of %.1f, over %.1f%s\n", (double)a, (double)g, (double)w,
-                      v & 1023u ? "" : ": off");
-    said = v;
+    __atomic_store_n(&cv_layer_t_x10, vt, __ATOMIC_RELEASE);
+    if ((v ^ vt << 22) != said) lg("CANVAS: net layer rule (net_layer): strength %.1f at x2, %.1f at x3 / x4 (0 = off), from a gap of %.1f, over %.1f\n",
+                                   (double)a, (double)at, (double)g, (double)w);
+    said = v ^ vt << 22;
 }
 #endif
 
@@ -3544,16 +3549,25 @@ static uint32_t *canvas_look(uint32_t *p, uint8_t *page, const uint32_t *t, uint
 #if CV_MV_FG && CV_PC && defined(CV_FLOW_T_PASS)
 /* x3 / x4 in the net order, in place of pc_out: pc_still once, then pc_out_t for the first and the last generated frame
    (ft_ctrl[0 / 1] and the T#s mid0 / mid1, as flow_t + gather_t have them) and for the middle one of x4 (ft_ctrl[2], pc_out's T#) */
-static uint32_t *canvas_net_phases(uint32_t *p, uint64_t gb, uint32_t n_mids)
+static uint32_t *canvas_net_phases(uint32_t *p, uint64_t gb, uint32_t n_mids, int layers)
 {
+#define CV_RUN_PASS(i) do { SET_PASS(cv_pass[i].offset, cv_pass[i].r1, cv_pass[i].r2); \
+    *p++ = PKT3(0x15, 4, 1); *p++ = cv_pass[i].gx; *p++ = cv_pass[i].gy; *p++ = 1; *p++ = 1; PASS_BARRIER(); } while (0)
     uint32_t v = CV_720_COUNT;
     if (g_cv_720) for (v = 0u; v < CV_720_COUNT && cv_720_of[v] != CV_PC_OUT_T_PASS; ++v) {}
-    SET_PASS(cv_pass[CV_PC_STILL_PASS].offset, cv_pass[CV_PC_STILL_PASS].r1, cv_pass[CV_PC_STILL_PASS].r2);
-    *p++ = PKT3(0x15, 4, 1); *p++ = cv_pass[CV_PC_STILL_PASS].gx; *p++ = cv_pass[CV_PC_STILL_PASS].gy; *p++ = 1; *p++ = 1;
-    PASS_BARRIER();
-    if (v < CV_720_COUNT) SET_PASS(cv_pass720[v].offset, cv_pass720[v].r1, cv_pass720[v].r2);
-    else SET_PASS(cv_pass[CV_PC_OUT_T_PASS].offset, cv_pass[CV_PC_OUT_T_PASS].r1, cv_pass[CV_PC_OUT_T_PASS].r2);
+    CV_RUN_PASS(CV_PC_STILL_PASS);
+    if (layers) CV_RUN_PASS(CV_PC_T_PREP_PASS);
     for (uint32_t m = 0u; m < n_mids; ++m) {
+        if (layers) {   /* who lands where at this t, with which vector, and what every source may show there */
+            *p++ = PKT3(0x76, 2, 1); *p++ = 0x242; *p++ = m;
+            CV_RUN_PASS(CV_PC_T_SPLAT_PASS);
+            CV_RUN_PASS(CV_PC_T_RES_PASS);
+            CV_RUN_PASS(CV_PC_T_LAY_PASS);
+        }
+        if (!m || layers) {
+            if (v < CV_720_COUNT) SET_PASS(cv_pass720[v].offset, cv_pass720[v].r1, cv_pass720[v].r2);
+            else SET_PASS(cv_pass[CV_PC_OUT_T_PASS].offset, cv_pass[CV_PC_OUT_T_PASS].r1, cv_pass[CV_PC_OUT_T_PASS].r2);
+        }
         *p++ = PKT3(0x76, 2, 1); *p++ = 0x242; *p++ = m;
         *p++ = PKT3(0x15, 4, 1); *p++ = cv_pass[CV_PC_OUT_T_PASS].gx; *p++ = cv_pass[CV_PC_OUT_T_PASS].gy; *p++ = 1; *p++ = 1;
         PASS_BARRIER();
@@ -4043,12 +4057,13 @@ static uint32_t canvas_build_locked(uint32_t **out, uint64_t B, const uint64_t *
             uint32_t *pf = t + CV_PTABLE / 4u;
             pf[0] = pcmode; pf[1] = (fl >> 5) & 3u; pf[2] = pf[3] = 0;
 #ifdef CV_LAYER
-            if (pcmode && n_mids_out == 1u) {   /* the layers are those of t = 1/2. pc_out_t reads the same logits for another t, where another
-                                                   surface may be seen: with them it drew hard dashes along edges instead of a soft ghost */
+            if (pcmode) {
                 uint32_t lx = __atomic_load_n(&cv_layer_x10, __ATOMIC_ACQUIRE);
                 uint32_t gap = lx >> 10 & 1023u, wid = lx >> 20;
-                float amt = (float)(lx & 1023u) * .1f;
-                memcpy(t + CV_LAYER / 4u, &amt, 4);
+                float amt = (float)(n_mids_out == 1u ? lx & 1023u : __atomic_load_n(&cv_layer_t_x10, __ATOMIC_ACQUIRE)) * .1f;
+                /* x2: pc_layer, the layers of t = 1/2, taken off the logits. x3 / x4: at another t another surface may be seen, so pc_t_*
+                   judge every t itself and pc_out_t takes the penalties off (canvas_net_phases) */
+                memcpy(t + CV_LAYER / 4u + (n_mids_out == 1u ? 0u : 3u), &amt, 4);
                 t[CV_LAYER / 4u + 1u] = (4u * gap + wid) * 1024u / 40u;        /* a quarter of the strength from here on, */
                 t[CV_LAYER / 4u + 2u] = (4u * gap + 3u * wid) * 1024u / 40u;   /* all of it from here on (log2 x 1024) */
             }
@@ -4064,6 +4079,11 @@ static uint32_t canvas_build_locked(uint32_t **out, uint64_t B, const uint64_t *
             canvas_float_texture(t + (CV_PTABLE + 32u) / 4u, pool + CV_O(PC_LG0), 480u, 270u, 480u, 12u);
             canvas_float_texture(t + (CV_PTABLE + 64u) / 4u, pool + CV_O(PC_LG1), 480u, 270u, 480u, 12u);
             canvas_float_texture(t + (CV_PTABLE + 96u) / 4u, pool + CV_O(PC_LG2), 480u, 270u, 480u, 12u);
+#ifdef CV_LAYER
+            /* pc_out_t: the penalties of its own t (pc_t_lay, two RGBA8 pictures side by side) and the splat vectors (pc_t_res) */
+            canvas_unorm_texture(t + CV_LAYER / 4u + 4u, pool + CV_O(PC_H1) + 16u * 480u * 270u, 960u, 270u, 960u, 10u);
+            canvas_float_texture(t + CV_LAYER / 4u + 12u, pool + CV_O(CORRECTED_FLOW), 480u, 270u, 480u, 12u);
+#endif
             for (uint32_t j = 0; j < CV_PC_NBUF; ++j) {
                 const uint32_t *pb = g_cv_lite >= 3 ? cv_pc_buf_pcl[j] : cv_pc_buf[j];
                 make_v(t + (CV_PTABLE + 128u) / 4u + j * 4u, pool + pb[0], pb[1]);
@@ -4739,7 +4759,7 @@ static uint32_t canvas_build_locked(uint32_t **out, uint64_t B, const uint64_t *
         if (cv_keep_only && k <= wait && k >= keep_to) { p = canvas_stamp(p, ts + (k + 1u) * 8u, 1, 0); continue; }
 #ifdef CV_FLOW_T_PASS
         if (k == wait && (n_mids_out == 2u || (net_t && n_mids_out == 3u))) {   /* x3 (30 -> 90 / 33 -> 100): emit t = 1/3 (mid0) and t = 2/3 (mid1) */
-            if (net_t) p = canvas_net_phases(p, gb, n_mids_out);
+            if (net_t) p = canvas_net_phases(p, gb, n_mids_out, t[CV_LAYER / 4u + 3u] != 0u);
             for (uint32_t m = net_t ? 2u : 0u; m < 2u; ++m) {
 #ifdef CV_FLOW_T_CLEAR_PASS
                 SET_PASS(cv_pass[CV_FLOW_T_CLEAR_PASS].offset, cv_pass[CV_FLOW_T_CLEAR_PASS].r1, cv_pass[CV_FLOW_T_CLEAR_PASS].r2);
