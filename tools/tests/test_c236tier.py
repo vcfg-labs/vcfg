@@ -1179,6 +1179,10 @@ static void test_nocheap_c236(void)
     ASSERT(cv_gov_tier == CV_GOV_FULL && cv_pend_c236 != 0u && seen("own-flow LITE") &&
            (seen("probe tier 1 -> 0") || seen("no faster than tier 0")));   /* GOVTRIAL: a trial that buys nothing goes back at once */
 
+    /* NETPICTURE: FULL is the 2.36 tier here, faster on LITE stays enough; its passes are for x2, at x3 / x4 FULL is the own flow */
+    ASSERT(cv_gov_c236_route() && !cv_gov_pic_lost());
+    cv_gov_n_mids = 2u; ASSERT(cv_gov_pic_lost()); cv_gov_n_mids = 1u;
+
     /* (b) GPU-busy burst on C236 title -> 0 -> 1 (own-flow LITE), never 2, never OFF, recovers 1 -> 0 (C236) */
     arm_ownflow();
     while (cv_samples != 0u) run_one(33367u, 3000u, 6000u, 0.f);
