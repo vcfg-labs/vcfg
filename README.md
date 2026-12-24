@@ -104,7 +104,7 @@ regenerates `classic/source/shaders.h` on every build.
    comes with the next start of the game; the menu offers that restart (Cross, and Cross again). `probe.log` gets an `overlay_only:` line
    at start. The game card shows `OVERLAY ONLY`.
 
-**Disable / clean reset:** in **04 PLUGIN**, Square (**TURN OFF**) and R2 twice (**WIPE ALL**) both remove
+**Disable / clean reset:** in **04 PLUGIN**, Square twice (**TURN OFF**) and R2 twice (**WIPE ALL**) both remove
 VCFG plugin files, VCFG `plugins.ini` entries/backups, and VCFG settings, adaptation and profiles. They keep logs in
 `/data/bb_probe/` and leave third-party plugins alone. A red **VCFG IS TURNED OFF** banner remains until you press
 Cross (**INSTALL**) in **04 PLUGIN**. Fully restart the game after changing plugin state. Save a report before cleaning

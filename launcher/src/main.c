@@ -190,21 +190,44 @@ static unsigned char *read_all(const char *path, size_t *n)
     if (got != (size_t)len) { free(b); return NULL; }
     b[len] = 0; *n = (size_t)len; return b;
 }
-static int write_all(const char *path, const void *d, size_t n)
+#ifdef _WIN32   // the PC tests
+#define vcfg_sync(f) _commit(_fileno(f))
+#else
+#define vcfg_sync(f) fsync(fileno(f))
+#endif
+static int write_raw(const char *path, const void *d, size_t n)
 {
     FILE *f = fopen(path, "wb");
     if (!f) { remove(path); f = fopen(path, "wb"); }
     if (!f) return -1;
-    size_t w = fwrite(d, 1, n, f); int c = fclose(f); return (w == n && !c) ? 0 : -1;
+    size_t w = fwrite(d, 1, n, f);
+    int bad = fflush(f) != 0 || (vcfg_sync(f) != 0 && errno != EINVAL);
+    int c = fclose(f); return (w == n && !bad && !c) ? 0 : -1;
+}
+static int replace_with(const char *tmp, const char *path)   // the old file stays unless the new one takes its place
+{
+    if (!rename(tmp, path)) return 0;
+    if ((errno == EEXIST || errno == EACCES) && !remove(path) && !rename(tmp, path)) return 0;
+    remove(tmp); return -1;
+}
+static int g_write_failed;   // save_settings: say so instead of "SAVED"
+// Never leaves a half-written file (full drive, power cut): a temporary file, synced, then renamed. Unchanged = untouched.
+static int write_all(const char *path, const void *d, size_t n)
+{
+    size_t m = 0; unsigned char *old = read_all(path, &m); int same = old && m == n && !memcmp(old, d, n); free(old);
+    if (same) return 0;
+    char tmp[256]; snprintf(tmp, sizeof(tmp), "%s.vcfg_tmp", path);
+    if (write_raw(tmp, d, n)) { remove(tmp); g_write_failed = 1; return -1; }
+    if (replace_with(tmp, path)) { g_write_failed = 1; return -1; }
+    return 0;
 }
 static int write_verified(const char *path, const void *d, size_t n)
 {
     char tmp[256]; snprintf(tmp, sizeof(tmp), "%s.vcfg_tmp", path);
-    if (write_all(tmp, d, n)) return -1;
+    if (write_raw(tmp, d, n)) { remove(tmp); return -1; }
     size_t m = 0; unsigned char *b = read_all(tmp, &m); int ok = b && m == n && !memcmp(b, d, n); free(b);
     if (!ok) { remove(tmp); return -1; }
-    if (rename(tmp, path)) { remove(path); if (rename(tmp, path)) { remove(tmp); return -1; } }
-    return 0;
+    return replace_with(tmp, path);
 }
 
 // ---- game metadata from the console (title from param.sfo, icon0.png) ----
@@ -426,6 +449,71 @@ static size_t keep_osd_keys_append(char *buf, size_t cap, const char *old)
     }
     return n;
 }
+/* keep rest core */
+// Every other key of the old file (mode, upscale_factor, a row a newer plugin added, ...) is carried as written: the app
+// rewrites only what it has a row for. Not carried: what the app leaves out on purpose (overlay_only, menu_off) and
+// upscale, the plugin's second name for enhance.
+static int ini_line_key(const char *p, const char *e, char *key, size_t cap, const char **val)
+{
+    while (p < e && (*p == ' ' || *p == '\t')) p++;
+    if (p >= e || *p == ';' || *p == '#' || *p == '[') return 0;
+    size_t k = 0;
+    while (p < e && *p != '=' && *p != ' ' && *p != '\t' && k + 1 < cap) key[k++] = *p++;
+    key[k] = 0;
+    while (p < e && (*p == ' ' || *p == '\t')) p++;
+    if (!k || p >= e || *p != '=') return 0;
+    p++;
+    while (p < e && (*p == ' ' || *p == '\t')) p++;
+    *val = p;
+    return 1;
+}
+static int ini_has_key(const char *text, size_t n, const char *key)
+{
+    char k[32]; const char *v;
+    for (const char *p = text, *end = text + n; p < end; ) {
+        const char *e = p; while (e < end && *e != '\r' && *e != '\n') e++;
+        if (ini_line_key(p, e, k, sizeof(k), &v) && !strcmp(k, key)) return 1;
+        p = e < end ? e + 1 : end;
+    }
+    return 0;
+}
+static size_t keep_rest_append(char *buf, size_t cap, const char *old)
+{
+    size_t n = strlen(buf);
+    const size_t n0 = n;
+    if (!old) return n;
+    for (const char *p = old; *p; ) {
+        const char *e = p; while (*e && *e != '\r' && *e != '\n') e++;
+        char k[32]; const char *v;
+        if (ini_line_key(p, e, k, sizeof(k), &v) && strcmp(k, "overlay_only") && strcmp(k, "menu_off") && strcmp(k, "upscale") &&
+            !ini_has_key(buf, n0, k)) {
+            const char *ve = e; while (ve > v && (ve[-1] == ' ' || ve[-1] == '\t')) ve--;
+            size_t need = strlen(k) + (size_t)(ve - v) + 2u;
+            if (n + need < cap) n += (size_t)snprintf(buf + n, cap - n, "%s=%.*s\n", k, (int)(ve - v), v);
+        }
+        p = *e ? e + 1 : e;
+    }
+    return n;
+}
+// The app's two profile resets (05 DEV AUTO, the advisor's AUTO profile) take only the pipeline keys out of
+// config-<TITLE>.ini; everything set in the game's menu stays.
+static size_t drop_pipeline_keys(char *text)
+{
+    static const char *const k_pipe[] = { "manual_mode", "two_buffer", "present_copy", "shave_mode", "reg_mode", "pace_order", "post_mid", "tile_idx", "mode" };
+    char *w = text;
+    for (char *p = text; *p; ) {
+        char *e = p; while (*e && *e != '\n') e++;
+        if (*e) e++;
+        char k[32]; const char *v; int drop = 0;
+        if (ini_line_key(p, e, k, sizeof(k), &v))
+            for (size_t i = 0; i < sizeof(k_pipe) / sizeof(k_pipe[0]); i++) if (!strcmp(k, k_pipe[i])) drop = 1;
+        if (!drop) { memmove(w, p, (size_t)(e - p)); w += e - p; }
+        p = e;
+    }
+    *w = 0;
+    return (size_t)(w - text);
+}
+/* end keep rest core */
 /* pro try core */
 // PROTRY (2026-11-27), PROPATH (2026-11-29): the old 06 BETA L2 Pro switch is gone; pro_try is still carried (pro_try=0/1,
 // absent = 0) in vcfg_launcher.ini and every config-<CUSA>.ini, harmless: the plugin ignores it since PROPATH (FG PATH
@@ -1556,6 +1644,7 @@ static void load_settings(App *a)
                 int mm = ini_int(s, "manual_mode", 0);
                 int pm = ini_int(s, "post_mid", 0);
                 if (pm == 3) g->dev.post_mid = 3;
+                g->dev.fps_lock   = lock_to_dev(lock_from_ini(s));   // also in AUTO: the game's menu sets it, a later dev row must not reset it
                 if (mm > 0) g->dev.manual_mode = 1;
                 if (g->dev.manual_mode) {
                     int sm = ini_int(s, "shave_mode", 0);
@@ -1564,7 +1653,6 @@ static void load_settings(App *a)
                     int rm = ini_int(s, "reg_mode", 0);   if (rm > g->dev.reg_mode)   g->dev.reg_mode   = rm;
                     int po = ini_int(s, "pace_order", 0); if (po > 0) g->dev.pace_order = po;
                     if (pm > 0) g->dev.post_mid = pm;
-                    g->dev.fps_lock   = lock_to_dev(lock_from_ini(s));
                     g->dev.tile_mode  = tile_to_dev(ini_int(s, "tile_idx", -1));
                 }
                 free(b);
@@ -1598,6 +1686,7 @@ static void save_settings(App *a)
         return;
     }
     sceKernelMkdir(CFGDIR, 0777);
+    g_write_failed = 0;
     const unsigned combo = menu_combo_sanitize(a->menu_combo);   // validated mask, written to every file the plugins read
     snprintf(buf, sizeof(buf),
              "fg=%d\npreset=%d\nsharp=%d\nenhance=%d\noverlay=%d\nbelow30=%d\nshallow_queue=%d\n"
@@ -1679,6 +1768,8 @@ static void save_settings(App *a)
             fg_path_append(buf, sizeof(buf), a->fg_path);   // ENGSEL: and fg_path
             keep_keys_append(buf, sizeof(buf), (const char *)cb);
             keep_osd_keys_append(buf, sizeof(buf), (const char *)cb);
+            keep_rest_append(buf, sizeof(buf), (const char *)cb);
+            const int turned_on = s->fg && cb && !ini_int((const char *)cb, "framegen", 1);
             free(cb);
             if (ov_only(a, g)) { size_t bl = strlen(buf); snprintf(buf + bl, sizeof(buf) - bl, "overlay_only=1\n"); }
             if (!s->fg && g->menu_off) { size_t bl = strlen(buf); snprintf(buf + bl, sizeof(buf) - bl, "menu_off=1\n"); }   // for the app's next start; the plugin does not read it
@@ -1686,18 +1777,35 @@ static void save_settings(App *a)
             snprintf(path, sizeof(path), CFGDIR "/tile_%s", g->id);
             if (ti >= 0) { char tb[16]; snprintf(tb, sizeof(tb), "%d\n", ti); write_all(path, tb, strlen(tb)); }
             else remove(path);
-            if (s->fg) {
+            // Safe mode is forgotten only for the game the player has just switched on (R3, R2 and 05 DEV AUTO remove it
+            // themselves): a save writes every game, and an unrelated one must not undo another game's safe mode.
+            if (turned_on) {
                 snprintf(path, sizeof(path), CFGDIR "/safe-%s.state", g->id); remove(path);
                 snprintf(path, sizeof(path), CFGDIR "/safe-%s.boot", g->id); remove(path);
                 refresh_dev_status(g);
             }
         }
     }
+    if (g_write_failed) {
+        snprintf(a->status, sizeof(a->status), "NOT SAVED: CANNOT WRITE THE FILES (IS THE DRIVE FULL?)");
+        vlog("settings NOT saved: write failed\n");
+        return;
+    }
     a->opacity_dirty = 0;
     vlog("settings saved\n");
 }
 static void addlog(App *a, const char *msg);
 static void remap_if_changed(App *a);
+static void reset_pipeline_keys(const char *id)
+{
+    char path[96]; size_t n = 0;
+    snprintf(path, sizeof(path), CFGDIR "/config-%s.ini", id);
+    unsigned char *b = read_all(path, &n);
+    if (!b) return;
+    size_t m = drop_pipeline_keys((char *)b);
+    write_all(path, b, m);
+    free(b);
+}
 static void do_reset_dev(App *a)
 {
     if (!a->ngames) return;
@@ -1714,7 +1822,7 @@ static void do_reset_dev(App *a)
     g->s.b30   = 0;
     g->s.shq   = 0;
     memset(&g->dev, 0, sizeof(g->dev));
-    snprintf(path, sizeof(path), CFGDIR "/config-%s.ini", g->id); remove(path);
+    reset_pipeline_keys(g->id);
     snprintf(path, sizeof(path), CFGDIR "/safe-%s.state", g->id); remove(path);
     snprintf(path, sizeof(path), CFGDIR "/safe-%s.boot", g->id);  remove(path);
     snprintf(path, sizeof(path), CFGDIR "/adapt-%s.ini", g->id);  remove(path);
@@ -1797,9 +1905,7 @@ static void do_apply_advice(App *a)
     g->s.fg  = 1;
     g->s.b30 = 0;
     g->s.shq = 0;
-    if (!d->manual_mode && d->post_mid == 0) {
-        snprintf(path, sizeof(path), CFGDIR "/config-%s.ini", g->id); remove(path);
-    }
+    if (!d->manual_mode && d->post_mid == 0) reset_pipeline_keys(g->id);
     if (focus_row >= 1 && focus_row <= 7) a->row = focus_row;
     snprintf(path, sizeof(path), CFGDIR "/safe-%s.state", g->id); remove(path);
     snprintf(path, sizeof(path), CFGDIR "/safe-%s.boot", g->id);  remove(path);
@@ -1985,7 +2091,7 @@ static void emit_new(Out *w, int t)
     char m[64]; snprintf(m, sizeof(m), "MAPPED %s", g_map[t].prx); ini_ev(g_map[t].id, m, NULL);
 }
 // mine: the section's lines of ours as read, each after a '\n' ("\nline\nline\n"), to keep them or see what changed
-typedef struct { char hdr[512]; char body[8192]; size_t bn; char mine[1024]; size_t mn; int mine_cut, have, cur, is_def, had_ours; } Section;
+typedef struct { char hdr[512]; char body[8192]; size_t bn; char mine[1024]; size_t mn; int mine_cut, have, cur, is_def, had_ours, cut; } Section;
 static void sec_mine(Section *s, const char *line)
 {
     size_t l = strlen(line);
@@ -2005,6 +2111,7 @@ static int hdr_id(const char *hdr, char id[12])
 static void sec_add(Section *s, const char *line)
 {
     size_t l = strlen(line); if (s->bn + l + 1 < sizeof(s->body)) { memcpy(s->body + s->bn, line, l); s->bn += l; s->body[s->bn++] = '\n'; }
+    else s->cut = 1;   // a line that does not fit fails the whole rewrite: another plugin's line is never dropped
 }
 // Writes the buffered section: header + kept foreign lines (+ our line for enabled CUSAxxxxx); drops empty VCFG sections and stale [default].
 static void sec_flush(Out *w, Section *s, int install, int *done)
@@ -2042,20 +2149,23 @@ static char *ini_update(const char *old, int install, size_t *outn)
     size_t cap = strlen(old) + (size_t)MAPMAX * 96 + 65536;
     Out w = { malloc(cap), 0, cap, 0 }; if (!w.o) return NULL;
     static Section sec; memset(&sec, 0, sizeof(sec)); sec.cur = -1;
-    static int done[MAPMAX]; memset(done, 0, sizeof(done)); int defaults_seen = 0; char line[512];
+    static int done[MAPMAX]; memset(done, 0, sizeof(done)); char line[512];
     g_ini_evn = 0; g_ini_ev[0] = 0; g_ini_ev_cut = 0;
     for (const char *p = old; *p; ) {
-        size_t L = strcspn(p, "\r\n"); if (L >= sizeof(line)) L = sizeof(line) - 1;
+        size_t L = strcspn(p, "\r\n");
+        if (L >= sizeof(line)) {   // a comment may lose its tail, a line that means something may not
+            const char *q = p; while (*q == ' ' || *q == '\t') q++;
+            if (*q != ';' && *q != '#') w.bad = 1;
+            L = sizeof(line) - 1;
+        }
         memcpy(line, p, L); line[L] = 0; p += strcspn(p, "\r\n"); while (*p == '\r' || *p == '\n') p++;
         char *s = line; while (*s == ' ' || *s == '\t') s++;
         if (!*s) continue;
         if (*s == '[') {
             sec_flush(&w, &sec, install, done);
+            // Titles with no section yet go to the end of the file (below), never in front of [default]: a title may have
+            // its own section further down, and a second one of the same name would split its plugins.
             int is_def = !strncmp(s, "[default]", 9);
-            if (install && is_def && !defaults_seen) {
-                defaults_seen = 1;
-                for (int t = 0; t < g_nmap; t++) if (!done[t]) { emit_new(&w, t); done[t] = 1; }
-            }
             snprintf(sec.hdr, sizeof(sec.hdr), "%s", line); sec.have = 1; sec.cur = is_def ? -1 : map_of(s); sec.is_def = is_def;
             continue;
         }
@@ -2067,7 +2177,7 @@ static char *ini_update(const char *old, int install, size_t *outn)
     if (install) {
         for (int t = 0; t < g_nmap; t++) if (!done[t]) emit_new(&w, t);
     }
-    if (w.bad) { free(w.o); return NULL; }
+    if (w.bad || sec.cut) { free(w.o); return NULL; }
     w.o[w.n] = 0; *outn = w.n; return w.o;
 }
 static void addlog(App *a, const char *msg)
@@ -2280,7 +2390,10 @@ static void dm_diag_flags(void)
 static int do_ini(App *a, int install)
 {
     size_t n = 0; unsigned char *ini = read_all(INI, &n);
-    if (!ini) { ini = (unsigned char *)strdup(""); n = 0; }
+    // Only a plugins.ini that is PROVEN absent may be written from nothing: one that is there and cannot be read (mode,
+    // I/O error, no memory) holds the user's other plugins and has no backup yet.
+    if (!ini && path_state(INI) == 0) { ini = (unsigned char *)strdup(""); n = 0; if (!ini) return -1; }
+    else if (!ini) { addlog(a, "CANNOT READ PLUGINS.INI - NOTHING CHANGED"); return -1; }
     else { char bk[128]; snprintf(bk, sizeof(bk), INI ".vcfg_backup_%lld", (long long)time(NULL)); if (write_all(bk, ini, n)) { free(ini); addlog(a, "CANNOT BACK UP PLUGINS.INI"); return -1; } }
     build_map(a);
 #ifdef VCFG_DM_DIAG
@@ -2716,10 +2829,7 @@ typedef void (*net_prog_fn)(void *ud, size_t sent, size_t total);
 #ifndef VCFG_NET_SYS_OVERRIDES
 static uint64_t net_now_ms(void)
 {
-    struct timeval tv;
-    if (gettimeofday(&tv, NULL) == 0)
-        return (uint64_t)tv.tv_sec * 1000ULL + (uint64_t)(tv.tv_usec / 1000);
-    return (uint64_t)time(NULL) * 1000ULL;
+    return sceKernelGetProcessTime() / 1000ULL;   // monotonic: the wall clock jumps when the console sets its time
 }
 
 static int net_socket_tcp(void)
@@ -2993,6 +3103,7 @@ static void crash_plugin_version(const unsigned char *b, size_t n, char *out, si
 }
 // ---- end resilient HTTP uploader ----
 
+#define CRASH_BUDGET_MS 8000   // all crash reports of one call, every wait included
 static void check_auto_send_crashes(App *a)
 {
     if (!a->net_telemetry || !a->telemetry_host[0]) return;
@@ -3005,6 +3116,7 @@ static void check_auto_send_crashes(App *a)
 
     int sent_any = 0;
     char last_id[16] = "", last_tid[16] = "";
+    g_net_cap_ms = net_now_ms() + CRASH_BUDGET_MS;   // a stalled server holds the start-up (and the menu) no longer
     for (int i = 0; i < a->ngames; i++) {
         Game *g = &a->games[i];
         char cp[96]; snprintf(cp, sizeof(cp), CFGDIR "/crash-%s.txt", g->id);
@@ -3067,6 +3179,7 @@ static void check_auto_send_crashes(App *a)
             break; // VPS unreachable right now, stop trying remaining files
         }
     }
+    g_net_cap_ms = 0;
     if (sent_any > 0) {
         write_all(CFGDIR "/sent_crashes.ini", sent_buf, strlen(sent_buf));
         char msg[96];
@@ -4030,6 +4143,8 @@ static void do_beta_send(App *a, Canvas *c, uint32_t *back)
 static int g_vo = -1; static void *g_fb[2]; static OrbisKernelEqueue g_q; static int g_cur;
 static int video_init(void)
 {
+    static int ready;
+    if (ready) return 0;
     g_vo = sceVideoOutOpen(0xff, 0, 0, NULL); if (g_vo < 0) { vlog("VideoOutOpen 0x%08x\n", g_vo); return -1; }
     size_t sz = 0x800000; off_t phys;
     for (int i = 0; i < 2; i++) {
@@ -4042,6 +4157,7 @@ static int video_init(void)
     if (sceVideoOutRegisterBuffers(g_vo, 0, g_fb, 2, &attr) < 0) return -4;
     sceKernelCreateEqueue(&g_q, "vcfg_flip"); sceVideoOutAddFlipEvent(g_q, g_vo, NULL);
     sceVideoOutSetFlipRate(g_vo, 0);
+    ready = 1;
     return 0;
 }
 static void present(const uint32_t *px)
@@ -4058,6 +4174,16 @@ static uint8_t *font_file(const char *name)
     uint8_t *b = read_all(p, &n); if (!b) vlog("font missing %s\n", p); return b;
 }
 static int g_uid = 0;
+static void startup_splash(Fonts *f)
+{
+    uint32_t *px = malloc((size_t)W * H * 4);
+    if (!px) return;
+    Canvas c = { px, W, H, W };
+    fill_rect(&c, 0, 0, W, H, 0xFF101010u);
+    draw_text(&c, &f->title, 96, H / 2, "VCFG is starting: games, plugins, network...", 0xFFE8E8E8u, 0);
+    present(px);
+    free(px);
+}
 static void quit(void)
 {
     if (g_log) { fclose(g_log); g_log = NULL; }
@@ -4074,7 +4200,7 @@ static void do_launch_game(App *a, Canvas *c, uint32_t *back)
     }
     save_settings(a);
     remap_if_changed(a);
-    snprintf(a->status, sizeof(a->status), "SAVED. LAUNCHING %s...", g->id);
+    snprintf(a->status, sizeof(a->status), "%s. LAUNCHING %s...", g_write_failed ? "SETTINGS NOT SAVED" : "SAVED", g->id);
     app_draw(c, a);
     present(back);
 
@@ -4629,6 +4755,8 @@ int main(void)
     struct jailbreak_backup jb; memset(&jb, 0, sizeof(jb));
     int jrc = sys_sdk_jailbreak(&jb);           // fonts are loaded already: /app0 is not reachable while jailbroken
     vlog("jailbreak rc=%d\n", jrc);
+    // The scan, an install and the start-up network calls take seconds: the screen says so instead of staying black.
+    if (!video_init()) startup_splash(&fonts);
     launcher_recover_hz_live();
     get_anon_console_id(a->console_id, sizeof(a->console_id));
     for (char *p = a->console_id; *p; p++) if (*p >= 'a' && *p <= 'f') *p = (char)(*p - 32);
@@ -4800,7 +4928,7 @@ int main(void)
             else if (act == ACT_SAVE_EXIT) {
                 if (!is_off()) { save_settings(a); remap_if_changed(a); }
                 a->dirty = 0; dirty_since = 0;
-                snprintf(a->status, sizeof(a->status), "SAVED. START A GAME, HOLD THE MENU HOTKEY FOR 3 S.");
+                if (!g_write_failed) snprintf(a->status, sizeof(a->status), "SAVED. START A GAME, HOLD THE MENU HOTKEY FOR 3 S.");
                 app_draw(&c, a); present(back); sceKernelUsleep(900000); quit();
             }
         }
