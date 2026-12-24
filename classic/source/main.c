@@ -12725,6 +12725,16 @@ static void prodiag_wd_note_submit(uint64_t mid_va, uint32_t slot, uint32_t seq,
     g_pro_wd_last_bytes  = surf_bytes;
     g_pro_wd_last_t      = sceKernelGetProcessTime();
 }
+// A 2.36 pair of either hook, when it is known whether the GPU got it. The watchdog waits only for one that was sent: a pair
+// without a place in the flip queue, or behind the memory valve, never writes its label, and a pause of generation right after
+// it looked like a hung GPU (a strike for good). Such a pair has cleared the label of its place, so an older one there is let go.
+static void prodiag_wd_pair(int sent, uint64_t mid_va, uint32_t slot, uint32_t seq, size_t surf_bytes)
+{
+    if (g_is_neo > 0 && mid_va) {   // 0: no pair of 2.36, or no watchdog
+        if (sent) prodiag_wd_note_submit(mid_va, slot, seq, surf_bytes);
+        else pro_wd_pend_drop(slot);
+    }
+}
 
 static size_t ladder_ours_dm(void)
 {
@@ -13649,6 +13659,7 @@ static int32_t flip_inner_ex(int has_wl, uint32_t workload, uint32_t count, void
 
                 g_lt_n[slot & 3u] = 0;   // late_tail.h: a DCB2 exists only when build_dcb_flow8 makes one for this frame
                 int cv_built = 0, sp_on = 0, fr = -1;   // fr: FREE60, generated frames in front of this one (free60_frame)
+                uint64_t wd_mid = 0ull; size_t wd_bytes = 0;   // prodiag_wd_pair
                 uint32_t fifo_wait_us = 0u;   // hfr_fifo_wait of this frame
                 if (g_is_neo > 0 && __atomic_load_n(&g_pro_try_active, __ATOMIC_ACQUIRE)) prodiag_wd_poll(g_flips);
                 int can_fg8 = (!hib_skip && g_inject_on == 8 && g_work && g_sh8_ok && g_fmt_supported &&
@@ -13907,8 +13918,10 @@ static int32_t flip_inner_ex(int has_wl, uint32_t workload, uint32_t count, void
                                         tidx, px * 4, slot, g_flips, tail64, (int32_t)handle, mi1, mi2,
                                         t1_q16, t2_q16, two_mids, force_repeat, pcopy ? g_buf[ci] : 0ull, ci);
                     g_lt_req = 0;
-                    if (g_is_neo > 0 && __atomic_load_n(&g_pro_try_active, __ATOMIC_ACQUIRE) && n > 0)
-                        prodiag_wd_note_submit(g_buf[mi1], slot, g_flips, g_mid1080 ? g_ext_one : (size_t)px * 4u);
+                    if (g_is_neo > 0 && __atomic_load_n(&g_pro_try_active, __ATOMIC_ACQUIRE) && n > 0) {
+                        wd_mid = g_buf[mi1];
+                        wd_bytes = g_mid1080 ? g_ext_one : (size_t)px * 4u;
+                    }
                     flip_idx = mi1;
                     second_flip = 1;
                 } else if (!g_canvas_mode && (g_inject_on == 8 || osd_only) && g_sh8_ok && osd_fits()) {
@@ -14095,6 +14108,7 @@ static int32_t flip_inner_ex(int has_wl, uint32_t workload, uint32_t count, void
                     if (fss >= 0) __atomic_store_n(&s_flip_scr[fss].busy, 0, __ATOMIC_RELEASE);
                     if (cv_built) canvas_submit_error(0);   // never sent
                     else canvas_osd_unsent();
+                    prodiag_wd_pair(0, wd_mid, slot, 0u, wd_bytes);
                     pyr_cache_invalidate();
                     uint64_t t_sub_hib = sceKernelGetProcessTime();
                     g_last_submit_enter_t = t_sub_hib;
@@ -14146,6 +14160,7 @@ static int32_t flip_inner_ex(int has_wl, uint32_t workload, uint32_t count, void
                 if (fss >= 0) __atomic_store_n(&s_flip_scr[fss].busy, 0, __ATOMIC_RELEASE);
                 if (cv_built && rc != 0) canvas_submit_error(rc == (int32_t)0x80290012 ? 0 : rc);   // flip queue full: the pair was never sent, no fault of the canvas
                 if (!cv_built && rc == (int32_t)0x80290012) canvas_osd_unsent();
+                prodiag_wd_pair(rc == 0, wd_mid, slot, g_flips, wd_bytes);
                 if (rc != 0) second_flip = third_flip = fourth_flip = mid_again = 0;   // the game's work was not taken: nothing to show, the game gets the error
                 if (fr > 0 && cv_built && second_flip) free60_shown();
                 uint64_t t_s1e = sceKernelGetProcessTime(), t_hold = t_s1e, t_s2e = t_s1e;
@@ -14651,6 +14666,7 @@ int32_t sceVideoOutSubmitFlip_hook(int32_t handle, int32_t index, uint32_t mode,
             int second_flip = 0, third_flip = 0, fourth_flip = 0;
             uint32_t hold_mid_us = 0;
             int cv_built = 0, sp_on = 0, fr = -1;   // fr: as in the other hook
+            uint64_t wd_mid = 0ull; size_t wd_bytes = 0;
             uint32_t fifo_wait_us = 0u;   // hfr_fifo_wait of this frame
 
             if (g_is_neo > 0 && __atomic_load_n(&g_pro_try_active, __ATOMIC_ACQUIRE)) prodiag_wd_poll(vf);
@@ -14792,8 +14808,10 @@ int32_t sceVideoOutSubmitFlip_hook(int32_t handle, int32_t index, uint32_t mode,
                 n = build_dcb_flow8(mine, g_buf[g_prev_idx], g_buf[u_idx], g_buf[mi1], g_buf[mi2], g_pitch,
                                     tidx, px * 4u, slot, vf, k_nop64_pkt, handle, mi1, mi2,
                                     t1_q16, t2_q16, two_mids, force_repeat, pcopy ? g_buf[ci] : 0ull, ci);
-                if (g_is_neo > 0 && __atomic_load_n(&g_pro_try_active, __ATOMIC_ACQUIRE) && n > 0)
-                    prodiag_wd_note_submit(g_buf[mi1], slot, vf, g_mid1080 ? g_ext_one : (size_t)px * 4u);
+                if (g_is_neo > 0 && __atomic_load_n(&g_pro_try_active, __ATOMIC_ACQUIRE) && n > 0) {
+                    wd_mid = g_buf[mi1];
+                    wd_bytes = g_mid1080 ? g_ext_one : (size_t)px * 4u;
+                }
                 flip_idx = mi1;
                 second_flip = 1;
             } else if (!g_canvas_mode && (g_inject_on == 8 || osd_only) && g_sh8_ok && osd_fits()) {
@@ -14845,6 +14863,7 @@ int32_t sceVideoOutSubmitFlip_hook(int32_t handle, int32_t index, uint32_t mode,
                 if ((fg_now && !pair_room(handle)) || !fg_submit_try_enter(can_fg8, hib_skip)) {   // as the gnm path
                     if (cv_built) canvas_submit_error(0);   // never sent
                     else canvas_osd_unsent();
+                    prodiag_wd_pair(0, wd_mid, slot, 0u, wd_bytes);
                     pyr_cache_invalidate();
                     uint64_t vo_t_hib = sceKernelGetProcessTime();
                     g_vo_last_submit_enter_t = vo_t_hib;
@@ -14890,6 +14909,7 @@ int32_t sceVideoOutSubmitFlip_hook(int32_t handle, int32_t index, uint32_t mode,
                 if (fr >= 0 && cv_built) free60_sent(second_flip);
                 if (!gpu_flip) s_rc = vout_submit_dcb(mine, n);
                 if (cv_built && s_rc != 0) canvas_submit_error(s_rc);
+                prodiag_wd_pair(s_rc == 0, wd_mid, slot, vf, wd_bytes);
                 if (cv_built && second_flip && (s_rc != 0 || !canvas_wait_screen(slot, vf))) {
                     flip_idx = u_idx;
                     second_flip = 0;
