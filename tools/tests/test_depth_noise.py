@@ -6,7 +6,7 @@ A game may draw its depth compressed, copy it for its later passes and never exp
  1. depth_near (the real shader, tools/canvas_equiv): exactly 1 for a cell with such a word, a NaN or an infinity; real depth as before, below 1
  2. canvas_depth_plausible / cv_znoise_step (canvas_live.h, compiled here): noise wherever it lies, on the average of some frames; 15 of them in a row
  3. the real gv.c on the target tables of two real frames whose first choice is such a surface: it stays, handed out flat, until the game's
-    readable copy is found, by a scan that was cut off too, and a look at its words says that it is depth; an old record is cured
+    readable copy is found, by a scan that was cut off too, and its words are those of the first one where that is readable; an old record is cured
  4. nothing lasts: a good target whose memory held something else comes back with a look, a stored copy that is gone does not take the
     vectors with it, a moving resolution does not drop the copy
 """
@@ -64,7 +64,7 @@ k32 = ctypes.windll.kernel32
 lib.rt_fiber_api(*[ctypes.cast(getattr(k32, n), ctypes.c_void_p) for n in ("ConvertThreadToFiber", "ConvertFiberToThread", "CreateFiber", "SwitchToFiber", "DeleteFiber")])
 lib.rt_run.argtypes = [ctypes.c_void_p, ctypes.c_uint32, ctypes.c_uint32, ctypes.c_int]
 lib.rt_set_texture.argtypes = [ctypes.c_uint32, ctypes.c_void_p] + [ctypes.c_uint32] * 4
-pool = np.zeros(1 << 20, np.uint8)
+pool = np.zeros(480 * 270 * 11, np.uint8)
 ctypes.c_void_p.in_dll(lib, "g_pool").value = pool.ctypes.data
 ctypes.c_uint64.in_dll(lib, "g_pool_bytes").value = pool.size
 tab = np.ctypeslib.as_array((ctypes.c_uint32 * 1024).in_dll(lib, "g_table"))
@@ -129,22 +129,24 @@ static int cv_zpend_flat, cv_zpend_look, n_noise, n_good, n_stale, n_drop, n_loo
 #define CV_DEPTH_A_OFFSET 1u
 #define CV_DEPTH_B_OFFSET 2u
 #define CV_DEPTH_OTHER(slot) ((slot) == CV_DEPTH_B_OFFSET ? CV_DEPTH_A_OFFSET : CV_DEPTH_B_OFFSET)
-static uint8_t *g_zb[3];      // by slot
+static uint8_t *g_zb[3], *g_work;      // by slot; what a look made of a copy
+#define CV_O(n) 0
 #define GV_HAS_ZNOISE 1
 #define GV_HAS_ZSTALE 1
 #define cv_ptr(x) (g_zb[x])
 #define lg(...) ((void)0)
 static void gv_zfg_noise(uint32_t g) { n_noise++; }
-static void gv_zfg_looked(int d, uint32_t m) { n_look++; look_says = d && !m; }
+static uint32_t look_real, look_equal, look_drawn;
+static void gv_zfg_looked(int d, uint32_t m, uint32_t dm, uint32_t re, uint32_t eq) { n_look++; look_says = d && !m; look_drawn = dm; look_real = re; look_equal = eq; }
 static void gv_zfg_good(void) { n_good++; }
 static void gv_zfg_stale(uint32_t g, int on) { n_stale++; }
 static void gv_zfg_invalid(uint32_t g) { n_drop++; }
-""" + cut("static uint32_t cv_zcheck(") + cut("static int cv_zstale_step(") + "static void harvest(void)\n{\n"
+""" + cut("static void cv_depth_same(") + cut("static uint32_t cv_zcheck(") + cut("static int cv_zstale_step(") + "static void harvest(void)\n{\n"
                         + src[src.index("    if (cv_zpend_read) {\n        int zpl"):src.index("\n    }\n", src.index("    if (cv_zpend_read) {\n        int zpl")) + 7] + "}\n" + r"""
 // one canvas frame with this depth in its buffer, and in the other one what a look wrote: 1 = the next frame may use the first
 static int shown(const uint16_t *z, int flat, const uint16_t *look)
 {
-    cv_zpend_look = flat == 2; flat = flat != 0;
+    cv_zpend_look = flat >= 2 ? flat - 1 : flat < 0; flat = flat > 0;     // flat 2: a look at the drawn one, 3: and at a copy; -1: a copy in use, a look
     cv_zpend_slot = 1u + (cv_pending_seq & 1u);
     g_zb[cv_zpend_slot] = (uint8_t *)z; g_zb[3u - cv_zpend_slot] = (uint8_t *)look; cv_zpend_read = 1u; cv_zpend_flat = flat; cv_pending_seq++;
     harvest();
@@ -178,6 +180,12 @@ int main(int argc, char **argv)
     int proof = n_good - g0;
     cv_zpend_gen = 4u; for (int i = 0; i < 100; i++) bad_used += shown(bad, 0, good);      // a target of this moment: not dropped either
     for (int i = 0; i < 200; i++) shown(flat, 1, bad);
+    // the fingerprint: file 0 = noise on 84 % of file 3's cells. Against the copy, another surface, the copy in use
+    static uint16_t foreign[270 * 480]; for (int i = 0; i < 270 * 480; i++) foreign[i] = good[i] ? good[i] + 9u : 0u;
+    g_work = (uint8_t *)good; shown(flat, 3, bad); printf("%d %u %u | ", look_says, look_real, look_equal);
+    g_work = (uint8_t *)foreign; shown(flat, 3, bad); printf("%d %u %u | ", look_says, look_real, look_equal);
+    shown(good, -1, bad); printf("%d %u %u | ", look_says, look_real, look_equal);
+    shown(foreign, -1, bad); printf("%d %u %u\n", look_says, look_real, look_equal);
     printf("%d %d %d %d %d %d %d %d | %d %d %d %d %d\n", ok, bad_used, asked, flat_used, proof, (int)cv_zgood_gen, n_drop, n_stale, l0, s0, l1, s1, n_look);
     return 0;
 }
@@ -204,8 +212,11 @@ _, cc, lli = T.SM.find_toolchain()
 subprocess.run([cc, "--target=x86_64-pc-windows-msvc", "-O1", "-w", "-emit-llvm", "-c", str(OUT / "c.c"), "-o", str(OUT / "c.bc")], check=True)
 said = subprocess.run([lli, "--dlopen=msvcrt.dll", str(OUT / "c.bc"), *[str(OUT / f"z{i}.bin") for i in range(len(CASES))]], capture_output=True,
                       text=True, check=True).stdout.splitlines()
-check(said.pop() == "40 4 19 200 0 2 0 0 | 1 0 1 1 2",
+check(said.pop() == "40 4 19 200 0 2 0 0 | 1 0 1 1 6",
       "the canvas: of two noise targets the first two frames are used and drops nothing; flat depth is used, in the frame of a look too, and proves nothing; the answer of a look goes to gv")
+fp = [[int(v) for v in q.split()] for q in said.pop().split("|")]
+check(all(100 < q[1] < 250 for q in fp) and [q[0] for q in fp] == [1, 1, 0, 0] and fp[0][1] == fp[0][2] and fp[2][1] == fp[2][2] and fp[1][2] == fp[3][2] == 0,
+      f"the fingerprint: {fp[0][1]} of 1024 cells of the noise readable; a copy holds the same words in {fp[0][2]}, another surface in {fp[1][2]}, looked at or in use")
 build = src[src.index("zflat = gv_zfg_flat();"):]
 check(re.search(r"z1080 &&\s*!zflat\)", build) and "(!z1080 || zflat) ego_why" in build and "zflat == 2) zuse" not in build,
       "no camera vectors (cam_mv, egomo) from a flat depth, the net does not pause for a look")
@@ -238,24 +249,28 @@ static void make_v(uint32_t *v, uint64_t a, uint32_t n) { v[0] = (uint32_t)a; v[
 int main(int argc, char **argv)
 {
     static _Alignas(256) uint32_t page[0x2000], dcb[256];
-    static const uint32_t look[8] = { 2u, 0, (1079u << 14) | 1919u, 9u << 28 | 0xFACu, 0, 0, 0, 0 };   // another surface, normal Z
+    static uint32_t look[2][8] = { { 2u, 0, (1079u << 14) | 1919u, 9u << 28 | 0xFACu }, { 3u, 0, (1079u << 14) | 1919u, 9u << 28 | 0xFACu } };   // the surface gv names and a copy, normal Z
     uint32_t slot = argv[1][0] == 'b' ? CV_DEPTH_B_OFFSET : CV_DEPTH_A_OFFSET;
     FILE *f = fopen(argv[2], "rb"); fread(page, 4, 1024, f); fclose(f);
-    uint32_t n = (uint32_t)(canvas_look(dcb, (uint8_t *)page, page, look, 0, slot, 0) - dcb);
-    uint64_t base = dcb[2] | (uint64_t)dcb[3] << 32, back = dcb[n - 2] | (uint64_t)dcb[n - 1] << 32;
-    printf("%d %d %d %d", dcb[1] == 0x240 && base + CV_LOOK_AT == (uint64_t)(uintptr_t)page + CV_LOOK_TAB, back == (uint64_t)(uintptr_t)page, (int)CV_LOOK_AT, (int)CV_LOOK_BYTES);
-    for (uint32_t i = 0; i < CV_LOOK_BYTES / 4u; i++) printf(" %u", page[(CV_LOOK_TAB) / 4u + i]);
+    uint32_t n = (uint32_t)(canvas_look(dcb, (uint8_t *)page, page, look, 2, 0, slot, 4u * CV_DEPTH_BYTES, 0) - dcb);
+    uint64_t base = dcb[10] | (uint64_t)dcb[11] << 32, back = dcb[n - 2] | (uint64_t)dcb[n - 1] << 32;
+    printf("%d %d %d %d", dcb[9] == 0x240 && base + CV_LOOK_AT == (uint64_t)(uintptr_t)page + CV_LOOK_TAB, back == (uint64_t)(uintptr_t)page, (int)CV_LOOK_AT, (int)CV_LOOK_BYTES);
+    for (uint32_t j = 0; j < 2; j++) for (uint32_t i = 0; i < CV_LOOK_BYTES / 4u; i++) printf(" %u", page[(CV_LOOK_TAB + 0x80u * j) / 4u + i]);
     return 0;
 }
 """, encoding="utf-8")
 subprocess.run([cc, "--target=x86_64-pc-windows-msvc", "-O1", "-w", "-emit-llvm", "-c", str(OUT / "l.c"), "-o", str(OUT / "l.bc")], check=True)
 for name, mine, other in (("a", 0, 480 * 270 * 2), ("b", 480 * 270 * 2, 0)):         # the slot of this frame's depth, the other one
+    ref2 = near(1 - real, 0)
     ref = near(1 - bad, 0)                                # what depth_near makes of the words of the other surface
     z4 = np.zeros((1080, 1920, 4), np.float32)
     z4[..., 0] = bad
     lib.rt_set_texture(1, z4.ctypes.data, 1920, 1080, 1920, 1)
     zb = 1 - z4
     lib.rt_set_texture(2, zb.ctypes.data, 1920, 1080, 1920, 1)
+    zc = np.zeros_like(z4)
+    zc[..., 0] = 1 - real
+    lib.rt_set_texture(3, zc.ctypes.data, 1920, 1080, 1920, 1)
     tab[:] = 0
     for n, o in (("depth_b", mine), ("depth_a", other)):
         at = (BUFFER_BASE + 16 * names.index(n)) // 4
@@ -271,18 +286,22 @@ for name, mine, other in (("a", 0, 480 * 270 * 2), ("b", 480 * 270 * 2, 0)):    
     flat = pool[mine:mine + 480 * 270 * 2].view("<f2").copy()
     tab.tofile(OUT / "tab.bin")
     v = [int(x) for x in subprocess.run([lli, "--dlopen=msvcrt.dll", str(OUT / "l.bc"), name, str(OUT / "tab.bin")], capture_output=True, text=True, check=True).stdout.split()]
-    tab[:] = 0xFFFFFFFF                                   # outside of the window there is nothing for the shader
-    tab[v[2] // 4:(v[2] + v[3]) // 4] = v[4:]
-    tab[ZIDX // 4:ZIDX // 4 + 4] = zidx                   # it would find this one
     ran = (pool[480 * 270 * 4:480 * 270 * 5] != 0x55).any()    # the picture did write its index
     pool[480 * 270 * 4:] = 0x55
     keep = pool.copy()
-    assert lib.rt_run(ctypes.cast(lib.k_depth_near, ctypes.c_void_p), 2025, 1, 1) == 0
+    for j in (0, 1):
+        tab[:] = 0xFFFFFFFF                               # outside of the window there is nothing for the shader
+        n = v[3] // 4
+        tab[v[2] // 4:v[2] // 4 + n] = v[4 + j * n:4 + (j + 1) * n]
+        tab[ZIDX // 4:ZIDX // 4 + 4] = [480 * 270 * 6, 0, 480 * 270, 0x27FAC]                # it would find this one
+        assert lib.rt_run(ctypes.cast(lib.k_depth_near, ctypes.c_void_p), 2025, 1, 1) == 0
     look = pool[other:other + 480 * 270 * 2].view("<f2").reshape(270, 480)
+    at = 4 * 480 * 270 * 2
+    copy = pool[at:at + 480 * 270 * 2].view("<f2").reshape(270, 480)
     rest = np.ones(pool.size, bool)
-    rest[other:other + 480 * 270 * 2] = False
-    check(v[0] and v[1] and ran and (flat == 0).all() and np.array_equal(look, ref) and (look == 1).any() and np.array_equal(pool[rest], keep[rest]),
-          f"a look, this frame's depth in slot {name}: the picture has the flat depth, the pass of the look the real words of the surface gv named, in the other slot and nowhere else")
+    rest[other:other + 480 * 270 * 2] = rest[at:at + 480 * 270 * 2] = False
+    check(v[0] and v[1] and ran and (flat == 0).all() and np.array_equal(look, ref) and np.array_equal(copy, ref2) and (look == 1).any() and np.array_equal(pool[rest], keep[rest]),
+          f"a look, this frame's depth in slot {name}: the picture has the flat depth, the pass of the look the real words of the surface gv named in the other slot, of the copy in dead bytes, and nothing anywhere else")
 
 # ---- 3, 4: gv.c
 body = T.MAIN[T.MAIN.index("#define GMAIN GV_DIR"):T.MAIN.index("static void bads(void)")] + r"""
@@ -301,18 +320,25 @@ static void record(uint64_t z, uint64_t not_a, int tile)
 static uint64_t g_clean[3];   // the surfaces that hold depth now, all others hold noise
 static int clean(uint64_t a) { return a == g_clean[0] || a == g_clean[1] || a == g_clean[2]; }
 static int g_looks;
+static uint64_t g_copy;       // the surface that holds the words of A where A is readable
+static int g_unread;          // A is not readable anywhere: its memory holds something else
 // one canvas frame: -1 no depth target (no vectors), 0 the words, 1 flat. The canvas tells noise after 18 frames
 static int frame(void)
 {
     static uint32_t of, run;
-    uint32_t t[8], l[8], bytes, gen; uint64_t a; int rev, lrev;
+    uint32_t t[8], l[2][8], bytes, gen; uint64_t a; int rev, lrev, n;
     if (!gv_zfg_target(t, &a, &bytes, &rev, &gen)) return -1;
     int flat = gv_zfg_flat();
     ASSERT((t[3] & 7u) == (flat ? (rev ? 0u : 1u) : 4u) && (t[3] >> 3) == ((5u | 6u << 3 | 7u << 6) | (Z.d.tile << 17) | (9u << 25)));
-    if (gv_zfg_look(l, &lrev)) {
-        uint64_t la = ((uint64_t)(l[1] & 0x3Fu) << 40) | (uint64_t)l[0] << 8;
-        ASSERT((l[3] & 7u) == 4u && (l[2] & 0x3FFFu) == Z.w - 1u && lrev == Z.zrev);
-        g_looks++; gv_zfg_looked(1, clean(la) ? 0u : 50u);
+    if ((n = gv_zfg_look(l, &lrev)) != 0) {
+        uint64_t la[2];
+        for (int j = 0; j < n; j++) {
+            la[j] = ((uint64_t)(l[j][1] & 0x3Fu) << 40) | (uint64_t)l[j][0] << 8;
+            ASSERT((l[j][3] & 7u) == 4u && (l[j][2] & 0x3FFFu) == Z.w - 1u && lrev == Z.zrev);
+        }
+        ASSERT(la[0] == g_znoise && (n == 1 || la[1] != la[0]));
+        uint32_t real = clean(la[0]) ? 900u : g_unread ? 0u : 50u, equal = (n == 2 ? la[1] : a) == g_copy ? real / 2u : 0u;
+        g_looks++; gv_zfg_looked(1, clean(la[n - 1]) ? 0u : 50u, clean(la[0]) ? 0u : 50u, flat && n == 1 ? 0u : real, flat && n == 1 ? 0u : equal);
     }
     if (gen != of || clean(a)) { of = gen; run = 0; }
     if (!flat && clean(a)) gv_zfg_good();
@@ -347,11 +373,11 @@ static void scan(const char *t, uint64_t keep, uint32_t w, uint32_t h)
     if (g_part) { g_scan.abort = 1; g_scan_rs.result = 3; }
     scan_done();
 }
-static void clean_are(uint64_t a, uint64_t b) { g_clean[0] = a; g_clean[1] = b; }
+static void clean_are(uint64_t a, uint64_t b) { g_clean[0] = a; g_clean[1] = b; g_unread = 0; }
 
 static void title(const char *t, uint64_t bad, uint64_t good, int tile)
 {
-    int at[2];
+    int at[2]; g_copy = good;
     for (int late = 0; late < 2; late++) {   // the copy seen before the noise is known, or after; only by walks that were cut off
         clean_are(good, 0);
         record(bad, 0, tile); g_part = 1;
@@ -361,15 +387,16 @@ static void title(const char *t, uint64_t bad, uint64_t good, int tile)
         ASSERT(!play(17, 0) && Z.addr == bad && Z.gen == g && log_seen("its words are no depth") && frame() == 1 && has(hex(bad)));   // nothing dropped
         if (late) { ASSERT(!play(200, good)); scan(t, 0, 0, 0); ASSERT(Z.addr == bad && frame() == 1); }
         at[late] = play(200, good);
-        ASSERT(at[late] && at[late] <= 12 && log_seen("a look found depth in its words"));
+        ASSERT(at[late] && at[late] <= 12 && log_seen("the words of the noise target where it is readable"));
         g_part = 0;
     }
-    ASSERT(!play(120, 0)); goods();
+    ASSERT(!play(500, 0) && !has(hex(good)));                      // written down only after it has stayed
+    ASSERT(!play(300, 0));
     char line[24]; snprintf(line, sizeof(line), "not %s", hex(bad));
     ASSERT(has(hex(good)) && has(line) && Z.zrev == 1 && Z.addr == good && !gv_zfg_flat());
     for (int i = 0; i < 6; i++) { feed(t); ASSERT(Z.addr == good && frame() == 0); }
     for (int i = 0; i < 12; i++) { scan(t, bad, 0, 0); ASSERT(!play(20, 0)); }      // the copy is not in the frame: flat, no gap
-    feed(t); ASSERT(play(400, good));
+    feed(t); feed(t); ASSERT(play(400, good));
     restart("CUSA00001\n"); idle();
     ASSERT(Z.ok && Z.seeded && Z.addr == good && frame() == 0);
     for (int i = 0; i < 6; i++) { feed(t); ASSERT(Z.addr == good && !play(300, 0) && !gv_zfg_flat()); }
@@ -383,21 +410,34 @@ int main(int argc, char **argv)
     title("i-same-1920x1080", 0x0843970000ull, 0x08430f0000ull, 2);
 
     // a copy without depth: never the target, looked at on, and taken when it holds depth
-    clean_are(0, 0); start("CUSA00001\n"); feed(K); ASSERT(Z.addr == A);
+    clean_are(0, 0); g_copy = B; start("CUSA00001\n"); feed(K); ASSERT(Z.addr == A);
     for (int i = 0; i < 20; i++) { ASSERT(!play(300, 0) && Z.addr == A && (i == 0 || gv_zfg_flat())); feed(K); }
     g_looks = 0; ASSERT(!play(1200, 0) && g_looks == 10);
     clean_are(B, 0); int late = play(2000, B); ASSERT(late && late <= 2 * 120 + 12);
     printf("ok   a copy without depth is never the target; %d frames after it holds depth it is\n", late);
 
-    // a good target whose memory held something else for a while (loading, a film, a menu): no copy known, then one
-    clean_are(A, 0); start("CUSA00001\n"); scan(K, A, 0, 0); ASSERT(!play(120, 0) && Z.addr == A && ZP.ok);
-    clean_are(0, 0); ASSERT(!play(3000, 0) && gv_zfg_flat());
-    clean_are(A, 0); int back = play(400, A); ASSERT(back && back <= 132 && Z.addr == A);
-    feed(K); clean_are(B, 0); ASSERT(play(60, B));                 // the copy stands in
+    // plausible depth of another view, or of an old frame: never the target. The copy in use stops to be one: back to flat
+    clean_are(B, 0); g_copy = 0; start("CUSA00001\n"); feed(K); g_looks = 0;
+    for (int i = 0; i < 10; i++) { ASSERT(!play(300, 0) && Z.addr == A); feed(K); }
+    ASSERT(g_looks > 20 && gv_zfg_flat());
+    log_clear(); g_copy = B; ASSERT(play(400, B)); g_copy = 0; ASSERT(!play(3 * 120 - 6, 0) && Z.addr == B && !play(140, 0) && Z.addr == A && gv_zfg_flat() == 1);
+    ASSERT(log_seen("holds other words") && !play(1500, 0) && Z.addr == A);
+    // a surface that only an old scan has shown is forgotten, whatever it holds
+    g_copy = B; clean_are(A, B); start("CUSA00001\n"); feed(K); ASSERT(Z.addr == A && !play(60, 0));
+    for (int i = 0; i < 3; i++) scan(K, A, 0, 0);
+    clean_are(B, 0); ASSERT(!play(1500, 0) && Z.addr == A && gv_zfg_flat()); feed(K); ASSERT(play(60, B));
+    printf("ok   another view or an old frame is never the target, a copy that stops to be one goes, one that only old scans show is forgotten\n");
+
+    // a good target whose memory holds something else for a while (loading, a film, a menu): no copy takes its place, it comes back
+    g_copy = B; clean_are(A, B); start("CUSA00001\n"); feed(K); ASSERT(!play(120, 0) && Z.addr == A && ZP.ok);
+    clean_are(B, 0); g_unread = 1; ASSERT(!play(3000, 0) && Z.addr == A && gv_zfg_flat());
+    clean_are(A, B); int back = play(400, A); ASSERT(back && back <= 2 * 120 + 12 && Z.addr == A);
+    // compressed for a while: the copy stands in, the drawn one is back when it is clean for long; then it has to be good much longer
+    clean_are(B, 0); ASSERT(play(60, B));
     clean_are(A, B); int home = play(4000, A); ASSERT(home >= 8 * 120 - 120 && home <= 9 * 120 + 12);
     ASSERT(!play(120, 0)); goods(); ASSERT(has(hex(A)) && !has("not "));
-    clean_are(B, 0); ASSERT(play(60, B)); clean_are(A, B); ASSERT(!play(9000, A) && Z.addr == B);   // it failed again: it has to be good much longer
-    printf("ok   a good target after a film or a menu: back after %d frames; with a copy that one stands in at once, the drawn one is back after %d good frames\n", back, home);
+    clean_are(B, 0); ASSERT(play(60, B)); clean_are(A, B); ASSERT(!play(9000, A) && Z.addr == B);
+    printf("ok   a good target after a film or a menu: back after %d frames, no copy in between; after a while of compression after %d good ones\n", back, home);
 
     // the record names a copy that is gone (its memory too, or only out of the frames), and A as the one without depth
     clean_are(0, 0); record(0x2043970000ull, A, 0); ASSERT(Z.seeded && frame() == -1);
@@ -409,7 +449,7 @@ int main(int argc, char **argv)
     printf("ok   the stored copy is gone: the drawn target at the first scan, flat, and its words when a look finds depth\n");
 
     // no copy of the size of the scene: flat, the vectors never lose their target; the other size is not even looked at
-    clean_are(B, 0); start("CUSA00001\n"); feed(K); ASSERT(Z.addr == A);
+    clean_are(B, 0); g_copy = B; start("CUSA00001\n"); feed(K); ASSERT(Z.addr == A);
     memset(g_zlook, 0, sizeof(g_zlook));
     for (int i = 0; i < 12; i++) {
         const tab_t *q = tab(K);

@@ -634,27 +634,33 @@ static uint64_t g_zsw_addr = 0; static uint32_t g_zsw_n = 0, g_zsw_gen = 0;
 // ZNOISE: the depth surface whose words are no depth now (gv_zfg_noise): compressed and never expanded, or its memory holds something else for
 // a while (loading, a film, a menu). Nothing is dropped for it: the target keeps its place and the vectors run on, z_flat hands it out
 // FLAT, every reader gets the far plane. The way out is a LOOK: a pass of the canvas that reads the real words of a surface and nothing of
-// the picture (gv_zfg_look / gv_zfg_looked). Looked at are this surface and the readable copies the scans have noted, partial scans too. The
-// first one with depth becomes the target (z_adopt). While a copy is the target the drawn surface is looked at still: clean for long = back
+// the picture (gv_zfg_look / gv_zfg_looked). Looked at are this surface and the copies the scans have noted, partial scans too. Plausible depth
+// is not enough for a copy, it may be another view or an old frame: it has to hold the same words as this surface in the same frame, in the
+// cells where this one is readable (5 to 15 % of a compressed surface; packs of three titles: a copy 44 to 66 % of them, the copy one frame
+// later 0 to 4 %, another surface none). Such a one is the target from then on (z_adopt), and held against this one still
 #define ZLOOK_N 4
 #define ZLOOK_FAST 30u               // frames between two looks, for the first 16; then, and while a copy is the target:
 #define ZLOOK_SLOW 120u
 static uint64_t g_znoise = 0;
 static int g_znoise_rev = 0;         // its Z direction, that of its copies
-typedef struct { uint64_t addr; pm4_desc_t d; uint32_t w, h, n; int zrev; } zlook_t;   // n: how many passes read a copy
+typedef struct { uint64_t addr; pm4_desc_t d; uint32_t w, h, n, scan; int zrev; } zlook_t;   // a copy: how many passes read it, seen in which scan
 static zlook_t g_zlook[ZLOOK_N];     // [0] the drawn surface (g_znoise), then its copies. IO thread; addr 0 = being written / none
+static uint32_t g_zlook_scan = 0;    // scans that showed the drawn surface: a copy not seen in the last ZLOOK_AGE of them is gone
+#define ZLOOK_AGE 2u
 static volatile uint32_t g_zlook_new = 0;     // copies not looked at yet (bits)
-static uint32_t g_zlook_fr = 0, g_zlook_n = 0, g_zlook_good = 0;   // submit thread: frames since the last look, looks, good ones in a row
+static uint32_t g_zlook_fr = 0, g_zlook_n = 0, g_zlook_good = 0, g_zlook_bad = 0;   // submit thread: frames since the last look, looks, good /
+                                                                                    // failed ones in a row while a copy is the target
 static uint32_t g_zback = 0;         // how often the drawn surface took the place of its copy again
 static int g_zlook_i = 0;            // the look under way: which one, its address
 static uint64_t g_zlook_a = 0;
 static volatile uint64_t g_zadopt = 0;        // a look found depth here
+static volatile int g_zdrop = 0;              // or: the copy in use is none, back to the drawn surface as it is (flat)
 static int g_zflat = 0;              // gv_zfg_target handed out a flat depth
 static int z_noise(uint64_t a) { return a && __atomic_load_n(&g_znoise, __ATOMIC_ACQUIRE) == a; }
 static void z_noise_set(uint64_t a, int rev)
 {
     if (z_noise(a)) return;
-    g_znoise_rev = rev; g_zlook_n = g_zlook_good = 0u;
+    g_znoise_rev = rev; g_zlook_n = g_zlook_good = g_zlook_bad = 0u;
     __atomic_or_fetch(&g_zlook_new, (1u << ZLOOK_N) - 2u, __ATOMIC_ACQ_REL);   // the copies that are known: at once
     __atomic_store_n(&g_znoise, a, __ATOMIC_RELEASE);
 }
@@ -667,6 +673,7 @@ static void z_look_put(int k, uint64_t a, const pm4_desc_t *d, uint32_t w, uint3
 {
     zlook_t *l = &g_zlook[k];
     if (l->addr != a || l->n < n) l->n = n;
+    l->scan = g_zlook_scan;
     if (l->addr == a && l->w == w && l->h == h && l->d.pitch == d->pitch && l->d.tile == d->tile && l->zrev == rev) return;
     __atomic_store_n(&l->addr, 0u, __ATOMIC_RELEASE);
     l->d = *d; l->w = w; l->h = h; l->zrev = rev;
@@ -3134,7 +3141,6 @@ static const char *mv_decode(uint32_t num)
 // decides); with the token 'skip' a title with no TAA pass in GV_TAA_SKIP_SCANS complete game scans (and no vectors
 // found / cached) ends the vector search at once and goes to the camera / depth path (gvs_tick, as a give-up).
 static int z_evidence(const pm4_rt_t *z);
-static int z_read_copy(const pm4_rt_t *z);
 static void z_look_scan(const pm4_frame_t *f);
 static int z_rev_of(const pm4_rt_t *z);
 static int z_pick(const pm4_frame_t *f);
@@ -4543,8 +4549,7 @@ static void probe_scan(void)
             for (uint32_t i = 0; i < f->nrt; i++)
                 cur_here |= f->rt[i].d.depth && f->rt[i].base == Z.addr && z_tested(&f->rt[i]) > 0u;
             if (cur_here) Z.id_miss = 0u;
-            if (z_noise(Z.addr) && z_read_copy(z)) zkeep = "a readable copy: a look at its words decides (z_adopt)";
-            else if (!zfull) zkeep = "seen in a partial or small scan";
+            if (!zfull) zkeep = "seen in a partial or small scan";
             else if (cur_use && !new_use) { g_zsw_addr = 0; g_zsw_n = 0; zkeep = "not 1920x1080 (the canvas cannot read it)"; }
             else if (cur_here || (ZP.ok && ZP.addr == Z.addr)) {
                 if (g_zsw_addr != z->base || g_zsw_gen != zg_cur) { g_zsw_addr = z->base; g_zsw_gen = zg_cur; g_zsw_n = 1u; }
@@ -5560,7 +5565,8 @@ static void gvc_confirm(void)
             }
         }
     }
-    if (g_zfg && Z.ok && !GC.zconf && zgood - GC.zgood0 >= GVC_CONFIRM) {
+    // ZNOISE: a copy is written down after it has stayed (10 to 20 s of play, five looks), a drawn target as before
+    if (g_zfg && Z.ok && !GC.zconf && zgood - GC.zgood0 >= (g_znoise && !z_noise(Z.addr) ? 600u : GVC_CONFIRM)) {
         GC.zconf = 1;
         gvc_ent_t e;
         memset(&e, 0, sizeof(e));
@@ -5728,14 +5734,13 @@ static uint32_t z_tested(const pm4_rt_t *z)
     return z->zfunc[1] + z->zfunc[3] + z->zfunc[4] + z->zfunc[6];
 }
 // ZNOISE: the copy a game makes of its depth for its later passes is known from its T# only, its draws and its Z direction are the
-// placeholders of pm4scan.c. While the surface that is drawn holds no depth, being read by several passes of the frame is evidence enough
+// placeholders of pm4scan.c. Read by several passes of the frame it is worth a look
 static int z_tsharp_only(const pm4_rt_t *z)
 {
     return (z->flags & (PM4RT_TSONLY | PM4RT_SAMPLED | PM4RT_ZCOPY)) == (PM4RT_TSONLY | PM4RT_SAMPLED) && !z->wdraws && !z->wzdraws && z->d.tile < 8u;
 }
 static int z_read_by_two(const pm4_rt_t *z) { return z_tsharp_only(z) && z->samp_ps + z->samp_cs >= 2u; }
-static int z_read_copy(const pm4_rt_t *z) { return g_znoise && z_read_by_two(z); }
-static int z_evidence(const pm4_rt_t *z) { return z_tested(z) > 0u || (z->flags & PM4RT_ZCOPY) != 0 || z_read_copy(z); }
+static int z_evidence(const pm4_rt_t *z) { return z_tested(z) > 0u || (z->flags & PM4RT_ZCOPY) != 0 || (z_tsharp_only(z) && Z.ok && Z.addr == z->base); }
 // Read-only reversed-Z lookup (never mutates ZR), used by gvz_check_identity to avoid double-counting before z_pick.
 static int z_rev_peek(const pm4_rt_t *z)
 {
@@ -5764,7 +5769,7 @@ static int z_rev_peek(const pm4_rt_t *z)
 // without z-tested draws keeps what is known (ZR, the current target, the scanner cache, gvcache), else normal
 static int z_rev_of(const pm4_rt_t *z)
 {
-    if (z_read_copy(z)) return g_znoise_rev;
+    if (z_tsharp_only(z) && Z.ok && Z.addr == z->base) return Z.zrev;   // ZNOISE: a copy in use
     uint64_t a = z->base;
     int k = -1;
     for (int i = 0; i < ZR_N; i++) if (ZR[i].addr == a) k = i;
@@ -5876,18 +5881,14 @@ static void gvz_check_identity(const pm4_frame_t *f, int complete_game_scan)
         lg("GVZ depth target %010llx lost identity (%s): rescan (lost %u)\n", (unsigned long long)Z.addr, why, lost);
     }
 }
-// ZNOISE: a copy has the size of the surface without depth, and that one is drawn, in the same frame. With a moving resolution a full-size
-// surface next to it may hold the scene in a corner: that is no depth of the picture
-static int z_copy_size(const pm4_frame_t *f, const pm4_rt_t *z)
-{
-    for (uint32_t i = 0; i < f->nrt; i++)
-        if (f->rt[i].d.depth && z_noise(f->rt[i].base) && z_tested(&f->rt[i]) > 0u && scene_near(f->rt[i].w, z->w) && scene_near(f->rt[i].h, z->h)) return 1;
-    return 0;
-}
 // ZNOISE: every scan, a partial one too, notes the copies (the three that most passes read) before anybody asks for them, and where the drawn
-// surface is while a copy is the target
+// surface is while a copy is the target. One that the last scans did not show next to the drawn surface is forgotten
 static void z_look_scan(const pm4_frame_t *f)
 {
+    for (uint32_t i = 0; g_zfg && i < f->nrt; i++) {
+        const pm4_rt_t *z = &f->rt[i];
+        if (z->d.depth && z_tested(z) > 0u && (z->base == g_znoise || (!g_znoise && Z.ok && z->base == Z.addr))) { g_zlook_scan++; break; }
+    }
     for (uint32_t i = 0; g_zfg && i < f->nrt; i++) {
         const pm4_rt_t *z = &f->rt[i];
         if (!z->d.depth || !z_usable(z)) continue;
@@ -5904,12 +5905,14 @@ static void z_look_scan(const pm4_frame_t *f)
         if (!k && (!g_zlook[low].addr || g_zlook[low].n < n)) k = low;
         if (k) z_look_put(k, z->base, &d, z->w, z->h, 0, n);
     }
+    for (int j = 1; j < ZLOOK_N; j++)
+        if (g_zlook[j].addr != Z.addr && g_zlook_scan - g_zlook[j].scan > ZLOOK_AGE) __atomic_store_n(&g_zlook[j].addr, 0u, __ATOMIC_RELEASE);
 }
-// IO tick: a look found depth: that surface is the target from now on
+// IO tick: a look found depth, or found that the copy in use is none: that surface is the target from now on
 static void z_adopt(void)
 {
     int ok = __atomic_load_n(&Z.ok, __ATOMIC_ACQUIRE), k = 0;
-    if (ok && z_noise(Z.addr)) z_look_put(0, Z.addr, &Z.d, Z.w, Z.h, Z.zrev, 0u);
+    if (ok && (!g_znoise || z_noise(Z.addr))) z_look_put(0, Z.addr, &Z.d, Z.w, Z.h, Z.zrev, 0u);
     uint64_t a = __atomic_exchange_n(&g_zadopt, 0u, __ATOMIC_ACQ_REL);
     while (k < ZLOOK_N && g_zlook[k].addr != a) k++;
     if (!a || !ok || k == ZLOOK_N) return;
@@ -5924,12 +5927,15 @@ static void z_adopt(void)
     __atomic_store_n(&Z.id, 0, __ATOMIC_RELEASE);   // one look is no proof: a new generation
     z_write_end(zg);
     if (ZP.addr == a) ZP.ok = 0;
-    if (z_noise(a)) { z_noise_set(0u, 0); g_zback += !same; }
+    if (z_noise(a) && !g_zdrop) { z_noise_set(0u, 0); g_zback += !same; }
+    g_zdrop = 0;
     g_zsw_addr = 0; g_zsw_n = 0; g_zsw_gen = 0;
     __atomic_store_n(&g_zst_on, 0, __ATOMIC_RELEASE);
     __atomic_store_n(&Z.want_scan, 0, __ATOMIC_RELEASE);
-    lg("GVZ depth target %010llx %ux%u: a look found depth in its words: %s\n", (unsigned long long)a, l.w, l.h,
-       same ? "no flat depth any more" : k ? "the game's readable copy is the target" : "the drawn surface is the target again");
+    lg("GVZ depth target %010llx %ux%u: %s\n", (unsigned long long)a, l.w, l.h,
+       same ? "a look found depth in its words: no flat depth any more"
+            : k ? "the words of the noise target where it is readable: the game's readable copy is the target"
+                : z_noise(a) ? "back to it, flat: what was taken for its copy holds other words" : "clean for long: the drawn surface is the target again");
 }
 // usable_only: 3 = one without depth now (z_noise), 1 = 1920x1080 or the scaled scene first, 2 = any ~16:9 960..3840x540..2160 Z32F/Z24/Z16 target the canvas can scale
 static int z_pick_pass(const pm4_frame_t *f, int use_rej, int usable_only)
@@ -5943,9 +5949,7 @@ static int z_pick_pass(const pm4_frame_t *f, int use_rej, int usable_only)
         if (usable_only == 1 && !(z_usable_first(z) && z_evidence(z))) continue;
         if (usable_only == 2 && !(z_usable(z) && z_evidence(z))) continue;
         if (use_rej && z_rej_match(z->base, z->d.fmt, z->w, z->h, z_rev_of(z))) continue;
-        if (z_read_copy(z) && !z_noise(z->base) && !z_copy_size(f, z)) continue;
-        if (z->score >= 50 && (bz < 0 || z->score > f->rt[bz].score || (z->score == f->rt[bz].score && z_read_copy(z) && z_read_copy(&f->rt[bz]) &&
-                                                                        z->samp_ps + z->samp_cs > f->rt[bz].samp_ps + f->rt[bz].samp_cs))) bz = (int)i;
+        if (z->score >= 50 && (bz < 0 || z->score > f->rt[bz].score)) bz = (int)i;
         if (z->w >= 640u && (bd < 0 || z->zdraws > f->rt[bd].zdraws)) bd = (int)i;
         if (g_taa_boost && g_taa_depth && z->base == g_taa_depth && z->w >= 640u && !(z->flags & PM4RT_MSAA)) bt = (int)i;
         if (z->w >= 640u && z->h >= 360u && g_dw && g_dh && !(z->flags & PM4RT_MSAA)) {
@@ -5963,6 +5967,8 @@ static int z_pick(const pm4_frame_t *f)
     // zuse: prefer 1920x1080 (or the scaled scene's) geometry depth first when present (e.g. CUSA13323 full depth over 960x540 half depth),
     // then any ~16:9 960..3840x540..2160 Z32F/Z24/Z16 geometry depth (900p / 720p / DRS / Pro >1080p)!
     if (g_zfg) {
+        for (uint32_t i = 0; g_znoise && Z.ok && !z_noise(Z.addr) && i < f->nrt; i++)   // ZNOISE: a copy in use, as long as it is there
+            if (f->rt[i].d.depth && f->rt[i].base == Z.addr) return (int)i;
         int u1 = z_pick_pass(f, 1, 1);
         if (u1 < 0) u1 = z_pick_pass(f, 1, 2);
         if (u1 >= 0) return u1;
@@ -6598,15 +6604,31 @@ void gv_zfg_noise(uint32_t gen)
        "a look finds depth (readable copies known: %d)\n", (unsigned long long)a, !!g_zlook[1].addr + !!g_zlook[2].addr + !!g_zlook[3].addr);
 }
 int gv_zfg_flat(void) { return g_zflat; }
-// submit thread, once per canvas frame after gv_zfg_target: 1 = look at the surface of this T# in this frame (its real words)
-int gv_zfg_look(uint32_t t[8], int *zrev)
+static int z_look_tsharp(uint32_t *t, int i, uint64_t *addr)
+{
+    uint64_t a = __atomic_load_n(&g_zlook[i].addr, __ATOMIC_ACQUIRE);
+    zlook_t l = g_zlook[i];
+    __atomic_thread_fence(__ATOMIC_ACQUIRE);
+    if (!a || __atomic_load_n(&g_zlook[i].addr, __ATOMIC_ACQUIRE) != a) return 0;
+    if (i && (z_noise(a) || !scene_near(l.w, g_zlook[0].w) || !scene_near(l.h, g_zlook[0].h))) return 0;   // a copy has the size of the drawn one
+    uint64_t size = (uint64_t)l.d.pitch * l.d.alloc_h * (l.d.fmt == 1u ? 2u : 4u);
+    l.d.depth = 1;
+    if (!size || size > 0x4000000u || !mem_ok_canvas((uintptr_t)a, (size_t)size, PROT_GPU_READ) || !mk_t_target(t, a, &l.d, l.w, l.h)) return 0;
+    *addr = a;
+    return 1;
+}
+// submit thread, once per canvas frame after gv_zfg_target: the surfaces to look at in this frame (their real words): 0 none, 1 the drawn one,
+// 2 the drawn one and a copy
+int gv_zfg_look(uint32_t t[2][8], int *zrev)
 {
     int flat = g_zflat, i = 0;
-    if (!__atomic_load_n(&g_znoise, __ATOMIC_ACQUIRE)) return 0;
+    uint64_t drawn = __atomic_load_n(&g_znoise, __ATOMIC_ACQUIRE);
+    if (!drawn || __atomic_load_n(&g_zlook[0].addr, __ATOMIC_ACQUIRE) != drawn) return 0;   // where it is comes with the next IO tick / scan
     uint32_t fresh = flat ? __atomic_load_n(&g_zlook_new, __ATOMIC_ACQUIRE) : 0u;
     if (++g_zlook_fr < (flat && g_zlook_n < 16u ? ZLOOK_FAST : ZLOOK_SLOW) && !fresh) return 0;
     if (fresh) {
-        while (!(fresh >> i & 1u)) i++;
+        for (int k = 1; k < ZLOOK_N; k++)              // the one that most passes read first
+            if ((fresh >> k & 1u) && (!i || g_zlook[k].n > g_zlook[i].n)) i = k;
         __atomic_and_fetch(&g_zlook_new, ~(1u << i), __ATOMIC_ACQ_REL);
     } else {
         g_zlook_fr = 0u;
@@ -6616,34 +6638,34 @@ int gv_zfg_look(uint32_t t[8], int *zrev)
         }
         g_zlook_i = i;
     }
-    uint64_t a = __atomic_load_n(&g_zlook[i].addr, __ATOMIC_ACQUIRE);
-    zlook_t l = g_zlook[i];
-    __atomic_thread_fence(__ATOMIC_ACQUIRE);
-    if (!a || __atomic_load_n(&g_zlook[i].addr, __ATOMIC_ACQUIRE) != a) return 0;
-    if (i && (z_noise(a) || !scene_near(l.w, Z.w) || !scene_near(l.h, Z.h))) return 0;   // a copy has the size of the scene now
-    uint64_t size = (uint64_t)l.d.pitch * l.d.alloc_h * (l.d.fmt == 1u ? 2u : 4u);
-    l.d.depth = 1;
-    if (!size || size > 0x4000000u || !mem_ok_canvas((uintptr_t)a, (size_t)size, PROT_GPU_READ) || !mk_t_target(t, a, &l.d, l.w, l.h)) return 0;
-    *zrev = i ? g_znoise_rev : l.zrev;
-    g_zlook_a = a;
-    return 1;
+    uint64_t a0 = 0, a = 0;
+    if (!z_look_tsharp(t[0], 0, &a0) || (i && !z_look_tsharp(t[1], i, &a))) return 0;
+    *zrev = g_zlook[0].zrev;
+    g_zlook_a = i ? a : a0;
+    return i ? 2 : 1;
 }
-// the answer of the canvas: depth = plausible depth, marks = how many of its 64 cells hold a word that is none
-void gv_zfg_looked(int depth, uint32_t marks)
+// the answer of the canvas about the surface in question (the copy, or the drawn one alone): plausible depth, how many of its 64 cells hold a
+// word that is none (drawn_marks: of the drawn one; when that holds depth itself it comes before every copy). And the drawn one against the
+// copy (looked at, or in use): cells it is readable in, and those with the same words
+void gv_zfg_looked(int depth, uint32_t marks, uint32_t drawn_marks, uint32_t real, uint32_t equal)
 {
     uint64_t a = g_zlook_a;
+    int match = equal >= 6u && equal * 6u >= real, other = real >= 36u && equal * 12u < real;
     g_zlook_a = 0u;
     if (!a) return;
     g_zlook_n++;
     if (z_noise(Z.addr)) {
-        if (depth && marks <= 8u) __atomic_store_n(&g_zadopt, a, __ATOMIC_RELEASE);
+        if (depth && marks <= 8u && (a == Z.addr || match)) __atomic_store_n(&g_zadopt, drawn_marks <= 8u ? Z.addr : a, __ATOMIC_RELEASE);
         else if (a == Z.addr && (g_zlook_n < 8u || !(g_zlook_n & 15u))) z_copy_scan(__atomic_load_n(&Z.gen, __ATOMIC_ACQUIRE));
         return;
     }
-    // a copy is the target: the drawn surface again when its words are clean for long, and much longer after it has failed once
+    // a copy is the target. Three looks in a row with other words: it is none (any more). The drawn surface again when it is clean for long, and
+    // much longer after that has failed once
+    g_zlook_bad = other ? g_zlook_bad + 1u : 0u;
     g_zlook_good = depth && marks <= 2u ? g_zlook_good + 1u : 0u;
-    if (g_zlook_good < 8u << (g_zback < 4u ? g_zback * 4u : 16u)) return;
-    g_zlook_good = 0u;
+    if (g_zlook_bad >= 3u) g_zdrop = 1;
+    else if (g_zlook_good < 8u << (g_zback < 4u ? g_zback * 4u : 16u)) return;
+    g_zlook_good = g_zlook_bad = 0u;
     __atomic_store_n(&g_zadopt, a, __ATOMIC_RELEASE);
 }
 // DEPTHFIX-b: the canvas / IO thread: the proven target of generation gen is implausible for CV_Z_STALE frames (on)
@@ -7285,7 +7307,7 @@ static void gv_probe_reset_locked(void)
         __atomic_store_n(&V.gen, vg + 1u, __ATOMIC_RELEASE);
     }
     memset(g_zrej, 0, sizeof(g_zrej)); g_zrej_next = 0;
-    g_znoise = g_zadopt = g_zlook_a = 0; g_zlook_fr = g_zlook_n = g_zlook_good = g_zlook_new = g_zback = 0; g_zflat = g_zlook_i = 0;
+    g_znoise = g_zadopt = g_zlook_a = 0; g_zlook_fr = g_zlook_n = g_zlook_good = g_zlook_new = g_zback = g_zlook_bad = g_zlook_scan = 0; g_zflat = g_zlook_i = g_zdrop = 0;
     memset(g_zlook, 0, sizeof(g_zlook));
     g_zst_on = g_vst_on = 0; g_zst_gen = g_vst_gen = 0;
     g_zsw_addr = 0; g_zsw_n = 0; g_zsw_gen = 0;
