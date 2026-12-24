@@ -3002,10 +3002,9 @@ static uint32_t cv_osd_splice_canvas_dcb_multi(uint32_t *mine, uint32_t n, uint6
     uint32_t cols = osd_wh & 0xFFu, rows = (osd_wh >> 8) & 0xFFu;
     uint8_t *cpage = cv_ctl + slot * CV_SLOT_BYTES;
     uint32_t *p = mine + base;
-    if (!g_cv_720 && n_mids_out == 1u) {
-        uint32_t *tb = (uint32_t *)(cpage + 0x7400u);
-        p = cv_osd_emit_one(p, tb, B, mid, 1920u, 1080u, pitch, tile, dfmt, slotb, osd_xy, osd_wh, cols * 2u, rows * 2u);
-    } else if (!g_cv_720) {
+    // one pass per picture: osd8 takes what is behind the half-transparent panel from T#cur. One pass for both put B behind the panel of
+    // the generated frame too: inside it the scene moved at half the rate
+    if (!g_cv_720) {
         uint32_t flags = osd_wh >> 24;
         if (flags & 2u) {
             uint32_t *tb_b = (uint32_t *)(cpage + 0x7400u);
@@ -3040,7 +3039,7 @@ static uint32_t cv_osd_splice_canvas_dcb_multi(uint32_t *mine, uint32_t n, uint6
         }
     }
     if (g_osd_real.va && !((osd_wh >> 24) & OSD_FLAG_DBG_MARK)) {   // the table that no pass above has used
-        uint32_t *tbr = (uint32_t *)(cpage + (!g_cv_720 && n_mids_out == 1u ? 0x7640u : 0x7400u));
+        uint32_t *tbr = (uint32_t *)(cpage + 0x7400u);
         p = cv_osd_emit_one(p, tbr, g_osd_real.va, g_osd_real.va, g_osd_real.w, g_osd_real.h, g_osd_real.pitch, tile, dfmt, slotb,
                             osd_xy_fit(osd_xy, g_osd_real.w), (osd_wh & 0x00FFFFFFu) | (2u << 24), cols * 2u, rows * 2u);
     }
