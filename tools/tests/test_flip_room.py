@@ -11,6 +11,8 @@ two flips, the third gave up after 30 ms and the game's own flip went into the f
    whether it has to wait for a place or not.
    The console's menu, another television, a display that never moves again: with generation on the game's thread stays 10 s at most, once, then
    VideoOut's own refusal goes to it at once. Its frame is shown once when it sends it again, pairs go on by themselves. Off: no wait at all.
+   A display that moves is none of these: behind a short stop the queue stays full for minutes (the pairs come as fast as they are shown), every
+   pair waits a little, and after 20 s the waits together were 10 s: a frame without its pair, and "stood still" in the log.
 3. VideoOut's own flips at x4: the hook waits for the finished canvas frame, so the places come first; the canvas waited for its
    buffers in that time, and with 14 ms of canvas work every second pair or all of them were one real frame alone.
 """
@@ -33,7 +35,7 @@ VALVE = r"""
 #define SP_FIFO 6u
 #define lg(...) (void)snprintf(line, sizeof(line), __VA_ARGS__)
 #define STAGE(...) ((void)0)
-typedef struct { int32_t flipPendingNum; } VoFlipStatus;
+typedef struct { uint64_t count; int32_t flipPendingNum; } VoFlipStatus;
 static char line[256];
 static volatile int g_fg_submitting, g_mem_hibernating;
 static int32_t g_handle = 1;
@@ -41,7 +43,7 @@ static int g_mid_last, g_hib_sub_vain, g_gpu_state = 1;
 static uint32_t g_flips = 500, g_vo_submit_flips, g_hibernated_at_flip, g_hibernated_releases_base, g_dbg_releases, g_gpu_drain_waits;
 static void *g_work = &g_work;
 static uint32_t done = 7; static volatile uint32_t *g_done = &done; static uint32_t g_last_seq = 7;
-static uint64_t now, moves_at = ~0ull, valve_at = ~0ull, valve_us; static int pend = 6, rc, valve_ok = -1, in_valve;
+static uint64_t now, beat, moves_at = ~0ull, valve_at = ~0ull, valve_us; static int pend = 6, taken, rc, valve_ok = -1, in_valve;
 static int valve_hibernate_and_drain_gpu(void);
 static void sceKernelUsleep(uint32_t us)      /* the game's other thread runs while this one sleeps */
 {
@@ -52,7 +54,13 @@ static void sceKernelUsleep(uint32_t us)      /* the game's other thread runs wh
     valve_ok = valve_hibernate_and_drain_gpu(); valve_us = now - t;
     in_valve = 0;
 }
-static int32_t read_flip_status(int32_t h, VoFlipStatus *s) { (void)h; s->flipPendingNum = now >= moves_at ? 5 : pend; return rc; }
+static int32_t read_flip_status(int32_t h, VoFlipStatus *s) 
+{
+    (void)h;
+    s->count = beat ? now / beat : now >= moves_at;           /* beat: a flip is shown every so often, and the next frame has its place soon */
+    s->flipPendingNum = now >= moves_at ? 5 : beat ? (now % beat < 400 && !taken ? 5 : 6) : pend;
+    return rc;
+}
 static void pyr_cache_invalidate(void) {}
 static int dcb_mem_ok(uintptr_t a, size_t n) { return a && n; }
 @FNS@
@@ -71,6 +79,13 @@ int main(void)
     CHECK(strstr(line, "about 10 s")); t = now; CHECK(!pair_room(1) && !flip_place(1, 0) && now == t);
     moves_at = now; CHECK(pair_room(1) && now == t); moves_at = now + 3000000; CHECK(flip_place(1, 0) && now >= moves_at);   /* it moves: as before */
     moves_at = ~0ull; g_place_n = 0;
+    /* 60 Hz, the queue full at every pair for five minutes: each waits for its refresh, none is refused; then it stands still: ten seconds */
+    line[0] = 0;
+    for (beat = 16683, t = now; now - t < 300000000; now += 1500) CHECK(pair_room(1) && flip_place(1, 1) && flip_place(1, 0));
+    CHECK(!line[0]);
+    taken = 1; moves_at = now + 20000000; CHECK(flip_place(1, 0) && now >= moves_at); taken = 0; moves_at = ~0ull;   /* another thread of the game is faster */
+    beat = 0; t = now;
+    CHECK(!pair_room(1) && now - t > 9000000 && now - t < 11000000); g_place_n = 0;
     CHECK(g_fg_submitting == 1);
     /* the valve comes 5 ms into the wait of a generated frame, of the game's own: not held up, and told apart */
     for (int gen = 0; gen < 2; gen++) {
@@ -144,6 +159,18 @@ class TestFlipRoom(unittest.TestCase):
                 r, what = self.run_pause(exe, 1, mult, 16e6, off, 1, nmid=4, nbuf=nbuf, inflight=4, still_gap=gap, c1=4000, c2=5000, w2=2000)
                 refused += r.end["over"] > 0
         self.assertGreater(refused, 4)
+
+    def test_a_queue_that_stays_full(self) -> None:
+        """A game faster than its pairs, buffers enough, five minutes behind a short stop: no refusal, no frame without its pair."""
+        exe = rig.build()
+        for hz, vout, still, gpu, c1 in ((100, 1, 120000, 12.0, 5000), (100, 1, 300000, 3.0, 3000), (120, 1, 120000, 8.0, 3000), (100, 0, 300000, 8.0, 3000),
+                                         (60, 0, 300000, 3.0, 3000), (60, 0, 1000000, 8.0, 3000), (60, 1, 300000, 8.0, 3000)):
+            n, rnd = 150 * hz, random.Random(5)
+            tr = [(1e3 * max(.1, rnd.gauss(.5, .1)), 1e3 * rnd.gauss(gpu, .3)) for _ in range(n)]
+            r = rig.run(exe, hz, tr, mult=2, nmid=3, c1=c1, w1=900, vout=vout, early=vout, nbuf=6, inflight=5, still_at=100, still_us=still)
+            paired, what = {f for f, k, _, _ in r.shown if k}, f"{hz} Hz, vout {vout}, still {still}, game {gpu}: {r.end}"
+            self.assertEqual((r.end["qpeak"], r.end["over"], r.end["given"], r.end["lost"]), (6, 0, 0, 0), what)
+            self.assertEqual([f for f in range(150, n - 10) if f not in paired], [], what)
 
     def test_generation_goes_off_in_play(self) -> None:
         """The game's first flips alone come while the queue is still full of the last pairs: for 0.1 s they wait, 30 ms at most, and are not refused."""
