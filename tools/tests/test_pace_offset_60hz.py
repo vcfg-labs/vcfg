@@ -97,6 +97,11 @@ static int calls(PaceDeep *d, int64_t off, uint32_t pend, int max)
     for (int i = 1; i <= max; i++) if (pace_offset_too_low(off, pend, d)) return i;
     return 0;
 }
+static int mixed(PaceDeep *d, int every)
+{
+    for (int i = 1; i <= 5000; i++) if (pace_offset_too_low(-1, i % every ? 2 : 3, d)) return i;
+    return 0;
+}
 int main(void)
 {
     PaceDeep d = {0};
@@ -110,7 +115,9 @@ int main(void)
     calls(&d, 0, 2, 1920);
     printf("%d ", calls(&d, -1, 2, 5000));                        /* held long enough: forgotten */
     calls(&d, -1, 2, 50); calls(&d, -1, 1, 1);
-    printf("%d\n", calls(&d, -1, 2, 5000));                       /* one shallow call starts the count again */
+    printf("%d ", calls(&d, -1, 2, 5000));                        /* one shallow call starts the count again */
+    PaceDeep e = {0};
+    printf("%d %d\n", mixed(&e, 20), mixed(&e, 5));               /* now and then three (CUSA11560); every fifth call */
     return 0;
 }
 """
@@ -165,7 +172,7 @@ class TestPaceOffset60Hz(unittest.TestCase):
 
     def test_decision(self) -> None:
         out = subprocess.run([str(compile_c(UNIT))], check=True, capture_output=True, text=True).stdout.split()
-        self.assertEqual(out, ["0", "0", "0", "0", "60", "120", "240", "1920", "60", "120"])
+        self.assertEqual(out, ["0", "0", "0", "0", "60", "120", "240", "1920", "60", "120", "75", "0"])
 
 
 if __name__ == "__main__":
