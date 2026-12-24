@@ -270,7 +270,7 @@ int main(void) {
         self.assertEqual(save.count('below30=%d\\nshallow_queue=%d\\n'), 2)   # launcher ini + config-<TITLE>.ini
         self.assertIn("a->defaults.b30, a->defaults.shq,", save)
         self.assertIn("lk, ti, s->b30, s->shq,", save)
-        self.assertIn("#define SETTINGS_DEFAULT ((Settings){ 1, 0, 40, 1, 0, 0, 0, 0, 60, 2 })", (ROOT / "launcher" / "src" / "app.h").read_text())
+        self.assertIn("#define SETTINGS_DEFAULT ((Settings){ 1, 0, 40, 1, 0, 0, 0, 1, 60, 2 })", (ROOT / "launcher" / "src" / "app.h").read_text())
 
 
 if __name__ == "__main__":

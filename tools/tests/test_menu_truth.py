@@ -41,6 +41,9 @@ CASES = [
     ("s.fg_ver = 2; s.c236_st = 1; s.eff_mult = 4; s.out_hz = 120;", "FG_VER", "LIMITED", "x3/x4 -> l3"),
     ("s.fg_ver = 2; s.c236_st = 0;", "FG_VER", "LIMITED", "layout -> l3"),   # the ring, pc-lite, canvas_720
     ("s.fg_ver = 1; s.neo = 1;", "FG_VER", "ACTIVE", "l3 neural"),
+    ("s.fg_ver = 0;", "FG_VER", "ACTIVE", "l3 neural"),   # the former Auto: the same as L3
+    ("s.fg_ver = 1; s.canvas_mode = 0;", "FG_VER", "LIMITED", "l3 cannot run here -> 2.37"),
+    ("s.fg_ver = 2; s.canvas_mode = 0;", "FG_VER", "ACTIVE", "2.37"),
     # frame generation comes with the next start: a switch that is off will not be at work there either
     ("s.fg_next = 1; s.force_fg = 0;", "FORCE", "OFF", ""),
     ("s.fg_next = 1; s.force_fg = 1;", "FORCE", "READY", "after the restart"),

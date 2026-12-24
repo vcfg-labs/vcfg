@@ -89,7 +89,6 @@
    a shadow check of unconfirmed vectors or egomo) warm: the history is B of the last 2.36 frame, the net's encode of A
    and zero_evidence4 are refreshed in place (cv_own_enc_stale / cv_own_zev_stale -> t[62]), so the shadow judges. */
 #include "egomo.h"   /* ego_fx_fy_from_hfov (ZCAM) */
-#define CV_C236_FILE "/data/bb_probe/c236tier"
 #define CV_C236_WORK_BYTES 0x583000u
 #define CV_C236_W16 W8_END       /* 120x68 float: tr8's arbiter map, read by warp8t (32,640 bytes) */
 #define CV_C236_TR8_AT 0x194000u /* tr8 code (256-byte aligned, after W16) */
@@ -290,28 +289,6 @@ static int cv_c236_word(const char *s, uint32_t n, const char *w)
     uint32_t i = 0;
     for (; i < n && w[i]; i++) if ((s[i] | 0x20) != w[i]) return 0;
     return i == n && !w[i];
-}
-/* the override file's text (NULL: no file) -> is the tier on for this title */
-static int __attribute__((unused)) cv_c236_on(const char *text, const char *title)
-{
-    if (!text) return 1;
-    int first = 1, list = 0;
-    for (const char *s = text; *s;) {
-        while (*s && !cv_c236_tok(*s)) s++;
-        const char *e = s;
-        while (*e && cv_c236_tok(*e)) e++;
-        uint32_t n = (uint32_t)(e - s);
-        if (!n) break;
-        if (first && ((n == 1u && s[0] == '0') || cv_c236_word(s, n, "off"))) return 0;
-        first = 0;
-        if ((n == 1u && (s[0] == '1' || s[0] == '*')) || cv_c236_word(s, n, "all") || cv_c236_word(s, n, "on")) return 1;
-        if (n == 9u && s[0] == 'C' && s[1] == 'U' && s[2] == 'S' && s[3] == 'A') {
-            list = 1;
-            if (cv_title_token(s, n, title)) return 1;
-        }
-        s = e;
-    }
-    return !list;   /* a list without this title: off; an empty file or other words: the default */
 }
 
 /* /data/bb_probe/c236tr's text (NULL: no file) -> the mode: first word "0" / "off" = 0 (old 2.36), "trp" = 1 (trp only),

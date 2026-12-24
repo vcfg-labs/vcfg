@@ -165,7 +165,7 @@ static const Game *find_game(const App *a, const char *id)
 // engine (the new engine has no such mode), and its config-<TITLE>.ini says overlay_only=1: no FG set-up, the counter only.
 static int hz_sanitize(int h) { return (h == 100 || h == 120) ? h : 60; }
 static int mult_sanitize(int m) { return (m >= 3 && m <= MULT_AUTO) ? m : 2; }
-static int fg_ver_sanitize(int v) { return (v == 1 || v == 2) ? v : 0; }
+static int fg_ver_sanitize(int v) { return v == 2 ? 2 : 1; }
 static int ov_only(const App *a, const Game *g) { return a->overlay_only && g && !g->testing && !g->s.fg && g->s.overlay > 0; }
 // The same without the counter: the output rate, or FG switched off in the game's own menu (config-<TITLE>.ini as the plugin saves it,
 // MENU_SAVED, or menu_off=1 once the app has rewritten it). Without the plugin that menu would be gone, and with it the way back.

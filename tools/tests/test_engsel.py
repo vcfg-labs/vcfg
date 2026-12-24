@@ -707,7 +707,7 @@ static void classic_status(void)
     s.mode8 = 1; s.detected_60fps = 1; s.fps_lock = 60; s.hud_protect = 1; s.game_vectors = 1; s.active_ver = 2;   /* canvas_mode 0 */
     opt_format(b, sizeof(b), &s);
     printf("D status: %s\n", b);
-    if (!strstr(b, "fg_ver=l3(limited: classic path: 2.37)") || !strstr(b, "fg_mult=x4(limited: classic -> x2 max)") ||
+    if (!strstr(b, "fg_ver=l3(limited: l3 cannot run here -> 2.37)") || !strstr(b, "fg_mult=x4(limited: classic -> x2 max)") ||
         !strstr(b, "target_hz=120(active: 120 hz rgb 24b)") || !strstr(b, "framegen=on(active: 60 -> 120 fps)")) { fails++; printf("D FAIL status\n"); }
 }
 '''

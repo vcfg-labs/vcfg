@@ -369,20 +369,16 @@ static inline OptStat opt_lock(const OptState *s)
     return o && !opt_fg_running(s) ? opt_stat(OPT_ACTIVE, "caps the game at 60") : opt_stat(OPT_OFF, "");   // the display would show more (main.c lock_hold)
 }
 
-// FG version (0 = Auto, 1 = L3 neural canvas, 2 = 2.37 motion-search tier / classic).
+// FG version (1 = L3 neural canvas, the default; 2 = 2.37 motion-search tier / classic).
 static inline OptStat opt_fg_ver(const OptState *s)
 {
     if (!s->framegen) return opt_stat(OPT_INERT, "fg off");
     OptStat f = opt_fg(s);
-    if (f.st != OPT_ACTIVE) {
-        if (s->fg_ver <= 0) return opt_stat(OPT_OFF, "");
-        return opt_stat(f.st == OPT_READY ? OPT_READY : OPT_INERT, opt_fg_word(s, f));
-    }
+    if (f.st != OPT_ACTIVE) return opt_stat(f.st == OPT_READY ? OPT_READY : OPT_INERT, opt_fg_word(s, f));
     if (!s->canvas_mode)
-        return s->fg_ver == 1 ? opt_stat(OPT_LIMITED, "classic path: 2.37") : opt_stat(OPT_ACTIVE, s->fg_ver == 0 ? "auto -> 2.37" : "2.37");
+        return s->fg_ver == 2 ? opt_stat(OPT_ACTIVE, "2.37") : opt_stat(OPT_LIMITED, "l3 cannot run here -> 2.37");
     int av = s->active_ver == 2 ? 2 : 1;
-    if (s->fg_ver == 0) return opt_stat(OPT_ACTIVE, av == 1 ? "auto -> l3" : "auto -> 2.37");
-    if (s->fg_ver == 1) return av == 1 ? opt_stat(OPT_ACTIVE, "l3 neural") : opt_stat(OPT_LIMITED, "governor -> 2.37");
+    if (s->fg_ver != 2) return av == 1 ? opt_stat(OPT_ACTIVE, "l3 neural") : opt_stat(OPT_LIMITED, "governor -> 2.37");
     if (av == 2) return opt_stat(OPT_ACTIVE, "2.37 fast");
     if (s->eff_mult >= 3) return opt_stat(OPT_LIMITED, "x3/x4 -> l3");
     // 2.37 was chosen and the frame came from L3: the first condition of the tier (canvas_live.h c236_ladder) that does not hold
@@ -559,7 +555,7 @@ static inline const char *opt_hints_hz(int hz, int out)
     if (hz != out) return "\xc3\x97 APPLY   \xe2\x97\x8b BACK TO 60 HZ";
     return out == 100 ? "\xc3\x97 KEEP 100 HZ   \xe2\x97\x8b BACK TO 60 HZ" : "\xc3\x97 KEEP 120 HZ   \xe2\x97\x8b BACK TO 60 HZ";
 }
-static inline const char *opt_fg_ver_name(int v) { return v == 1 ? "l3" : v == 2 ? "2.37" : "auto"; }
+static inline const char *opt_fg_ver_name(int v) { return v == 2 ? "2.37" : "l3"; }
 
 // Status of a menu row (OPT_OFF without a reason for rows that have no live state).
 static inline OptStat opt_row_stat(const OptState *s, int row)
@@ -689,7 +685,7 @@ static inline size_t opt_format(char *out, size_t cap, const OptState *s)
     snprintf(v, sizeof(v), "%d", s->fps_lock);
     OPT_TOK(out, cap, &pos, "fps_lock", v, opt_lock(s), -1);
     if (s->force_fg) OPT_TOK(out, cap, &pos, "force_fg", "on", opt_force(s), 0);
-    if (s->fg_ver) OPT_TOK(out, cap, &pos, "fg_ver", opt_fg_ver_name(s->fg_ver), opt_fg_ver(s), 0);
+    if (s->fg_ver == 2 || (s->framegen && !s->canvas_mode)) OPT_TOK(out, cap, &pos, "fg_ver", opt_fg_ver_name(s->fg_ver), opt_fg_ver(s), 0);
     if (s->target_hz > 60 || s->out_hz > 60) {
         snprintf(v, sizeof(v), "%d", s->target_hz > 0 ? s->target_hz : 60);
         OPT_TOK(out, cap, &pos, "target_hz", v, opt_hz(s), 0);

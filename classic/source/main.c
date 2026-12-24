@@ -94,7 +94,7 @@ typedef struct {
     // g_post_budget / g_late_tail / g_fade_hi / g_beta_ini_set only through beta_ini_commit, once after the parse
     int beta_ini_set;    // the k_beta_ini keys a config file set (post_budget 1, late_tail 2, fade_hi 4)
     int post_budget, late_tail, fade_hi;
-    int fg_ver;          // 0 = Auto (L3 unless override file), 1 = L3 neural canvas, 2 = 2.37 fast tier / classic
+    int fg_ver;          // 1 = L3 neural canvas (default; 0 of older files, 'Auto', is the same), 2 = 2.37 fast tier / classic
     int target_hz;       // HDMI output refresh rate applied in game: 60 (default), 100, 120 Hz
     int fg_mult;         // Frame generation multiplier: 2 (x2 default), 3 (x3: 30->90/100), 4 (x4: 30->120), 5 (FG_MULT_AUTO, opt_status.h)
     int cv_gv;           // Canvas game vectors toggle: 1 = on (default), 0 = off (separate from Classic game_vectors)
@@ -145,7 +145,7 @@ static void gv_sub_scr_rel(int slot)
 {
     if (slot >= 0 && slot < 8) __atomic_store_n(&g_sub_scr[slot].busy, 0, __ATOMIC_RELEASE);
 }
-static volatile int g_out_hz = 60, g_hz_last_err = 0, g_hz_apply_req = 0, g_c236_file_present = 0, g_c236_file_on = 0;
+static volatile int g_out_hz = 60, g_hz_last_err = 0, g_hz_apply_req = 0;
 #define HZ_ASKED 4      // g_hz_apply_req: the player asks for the output rate in the menu; without it: a start, or another setting
 #define HZ_NOT_HERE 2   // g_hz_last_err: a start did not ask this display for the rate (1: it refused)
 static volatile int g_hz_in_priv = 0, g_hz_confirm_save_req = 0;
@@ -2508,7 +2508,7 @@ static void osd_build_slot(uint8_t *osd_mem, uint32_t *xy_out, uint32_t *wh_out,
         if (m.sel < 0) m.sel = g_menu_sel < nvis ? g_menu_sel : nvis - 1;
 #define VIS(r) (opt_menu_index_of(vis, nvis, (r)) >= 0)
         vov_row(&m, "Frame generation", VOV_TOGGLE, c.framegen, 0, "");
-        if (VIS(OPT_ROW_FG_VER)) vov_row(&m, "FG version", VOV_TEXT, 0, 0, c.fg_ver == 1 ? "L3" : (c.fg_ver == 2 ? "2.37" : "Auto"));
+        if (VIS(OPT_ROW_FG_VER)) vov_row(&m, "FG version", VOV_TEXT, 0, 0, c.fg_ver == 2 ? "2.37" : "L3");
         char hzb[16]; snprintf(hzb, sizeof(hzb), "%d Hz", c.target_hz >= 100 ? c.target_hz : 60);
         vov_row(&m, "Refresh rate", VOV_TEXT, 0, 0, hzb);
         char mlb[8]; snprintf(mlb, sizeof(mlb), c.fg_mult == FG_MULT_AUTO ? "Auto" : "x%d", c.fg_mult >= 3 ? c.fg_mult : 2);
@@ -3616,7 +3616,7 @@ static void cfg_defaults(fg_config_t *c)
     c->force_fg       = 0;
     c->audio_fix_ini  = 0;
     c->overlay_only   = 0;
-    c->fg_ver         = 0;
+    c->fg_ver         = 1;
     c->target_hz      = 60;
     c->fg_mult        = 2;
     c->cv_gv          = 1;
@@ -3699,7 +3699,7 @@ static int parse_ini_file_ex(const char *path, fg_config_t *c, uint32_t *hash_io
                 else if (strcmp(key, "shallow_queue") == 0) c->shallow_queue = (val != 0);
                 else if (strcmp(key, "pro_try") == 0) c->pro_try = (val != 0);
                 else if (strcmp(key, "fg_path") == 0) c->fg_path = (val == 1 || val == 2) ? val : 0;
-                else if (strcmp(key, "fg_ver") == 0) c->fg_ver = (val == 1 || val == 2) ? val : 0;
+                else if (strcmp(key, "fg_ver") == 0) c->fg_ver = val == 2 ? 2 : 1;
                 else if (strcmp(key, "target_hz") == 0) c->target_hz = (val == 100 || val == 120) ? val : 60;
                 else if (strcmp(key, "fg_mult") == 0) c->fg_mult = (val >= 3 && val <= 5) ? val : 2;   // 5 = Auto
                 else if (strcmp(key, "cv_gv") == 0) c->cv_gv = (val != 0);
@@ -3977,7 +3977,7 @@ static void cfg_apply_live(const fg_config_t *c_in, const char *reason)
     g_fg_off = !c->framegen;
     forcefg_sync_ex(c->fps_lock, -1, 1);   // FORCEFG: the player's 30 lock after the safety lines; the player's lock back when it ends
     if (g_canvas_mode) {
-        int want_l3 = (c->fg_ver == 1) ? 1 : (c->fg_ver == 2) ? 0 : !(g_c236_file_present && g_c236_file_on);
+        int want_l3 = c->fg_ver != 2;
         __atomic_store_n(&cv_c236_user_off, want_l3 ? 1 : 0, __ATOMIC_RELEASE);
         if (!want_l3 && g_is_neo <= 0) {
             int exp0 = 0;
@@ -8584,8 +8584,7 @@ static uint32_t hfr_pair_nvb(uint32_t em)
 static void hz_sync_fg_ver(void)
 {
     if (!g_canvas_mode) return;
-    int fv = g_cfg.fg_ver;
-    int want_l3 = (fv == 1) ? 1 : (fv == 2) ? 0 : !(g_c236_file_present && g_c236_file_on);
+    int want_l3 = g_cfg.fg_ver != 2;
     __atomic_store_n(&cv_c236_user_off, want_l3 ? 1 : 0, __ATOMIC_RELEASE);
     if (!want_l3 && g_is_neo <= 0) {
         int exp0 = 0;
@@ -16319,7 +16318,7 @@ static void menu_adjust_row(fg_config_t *c, int row, int dir)
             g_auto_route = 0;   // BETAFIX5: FG on a 60 fps game at 60 Hz, asked in game
         }
         break;
-    case OPT_ROW_FG_VER: c->fg_ver = (c->fg_ver + (dir > 0 ? 1 : 2)) % 3; break;
+    case OPT_ROW_FG_VER: c->fg_ver = c->fg_ver == 2 ? 1 : 2; break;
     case OPT_ROW_HZ: {
         static const int hzs[3] = { 60, 100, 120 };
         int idx = 0;
@@ -17327,27 +17326,14 @@ s32 attr_public __attribute__((force_align_arg_pointer)) plugin_load(s32 argc, c
         }
         g_cv_c236 = 0;
         if (m == 8 && !g_bench_enabled && g_is_neo <= 0) {
-            // C236T2 (c236tier.h): default is L3 neural canvas unless fg_ver=2 or override file CV_C236_FILE
-            // enables the 2.36 tier (x2 only; x3/x4 always use L3 neural canvas). Read once here (raw kernel IO, as
-            // canvas_10bit). Memory is taken on the io thread when a frame asks for it (cv_c236_ask), never here.
-            static char ct[256];
-            ct[0] = 0;
-            int cfd = sceKernelOpen(CV_C236_FILE, 0, 0);
-            if (cfd >= 0) {
-                long cn = (long)sceKernelRead(cfd, ct, sizeof(ct) - 1u);
-                sceKernelClose(cfd);
-                if (cn < 0) cn = 0;
-                ct[cn] = 0;
-            }
-            g_c236_file_on = (cfd >= 0) ? (cv_c236_on(ct, g_title_id) ? 1 : 0) : 0;
-            g_c236_file_present = (cfd >= 0);
-            int want_l3 = (g_cfg.fg_ver == 1) ? 1 : (g_cfg.fg_ver == 2) ? 0 : !(g_c236_file_present && g_c236_file_on);
+            // C236T2 (c236tier.h): L3 neural canvas for everybody, the 2.36 tier only for the player who picks FG version 2.37
+            // (x2 only; x3 / x4 always run L3). Memory is taken on the io thread when a frame asks for it (cv_c236_ask), never here.
+            int want_l3 = g_cfg.fg_ver != 2;
             __atomic_store_n(&cv_c236_user_off, want_l3 ? 1 : 0, __ATOMIC_RELEASE);
             g_cv_c236 = want_l3 ? 0 : 1;
-            STAGE("c236tier: %s %s (%s, fg_ver=%d)", g_title_id,
+            STAGE("c236tier: %s %s (fg_ver=%d)", g_title_id,
                   g_cv_c236 ? "on (x2 only): no-vector x2 canvas frames run the classic 2.36 passes; x3/x4 run L3"
-                            : "off (lazy): canvas frames without game vectors run L3 neural canvas",
-                  cfd >= 0 ? "override file " CV_C236_FILE : "default L3, no override file", g_cfg.fg_ver);
+                            : "off: canvas frames without game vectors run L3 neural canvas", g_cfg.fg_ver);
         }
         if (g_canvas_mode) {
             g_safe = 1;

@@ -45,7 +45,7 @@ static int starts_(const char *s, const char *p) { while (*p) { if (*s++ != *p++
 
 static const char *mode_name(int p) { return p == 1 ? "FAST" : p == 2 ? "SHARP" : "QUALITY"; }   // preset 0 / 1 / 2, as the plugin
 static const char *aa_name(int e) { return e == 2 ? "STRONG" : e == 1 ? "LIGHT" : "OFF"; }
-static const char *fg_ver_name(int v) { return v == 1 ? "L3" : v == 2 ? "2.37" : "AUTO"; }
+static const char *fg_ver_name(int v) { return v == 2 ? "2.37" : "L3"; }
 static const char *hz_name(int h) { return h == 120 ? "120 HZ" : h == 100 ? "100 HZ" : "60 HZ"; }
 static const char *mult_name(int m) { return m == MULT_AUTO ? "AUTO" : m == 4 ? "X4" : m == 3 ? "X3" : "X2"; }
 static const char *target_fps_str(const Settings *s, int fg_on)
@@ -1180,7 +1180,7 @@ static void change(Settings *s, int row, int dir)
     case 4: step(&s->overlay, dir, 0, 8, 1); break;
     case 5: s->b30 = !s->b30; break;
     case 6: s->shq = !s->shq; break;
-    case 7: s->fg_ver = (s->fg_ver + (dir > 0 ? 1 : 2)) % 3; break;
+    case 7: s->fg_ver = s->fg_ver == 2 ? 1 : 2; break;
     case 8: {
         static const int hzs[3] = { 60, 100, 120 };
         int i = (s->target_hz == 120) ? 2 : (s->target_hz == 100 ? 1 : 0);
