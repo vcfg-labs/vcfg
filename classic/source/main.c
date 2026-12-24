@@ -15166,6 +15166,12 @@ int32_t sceVideoOutRegisterBuffers_hook(int32_t handle, int32_t startIndex, void
             seen_dfmt = dfmt;
             g_t_dfmt = dfmt;
         }
+        // The game registers its first group again with another format after frame 120 (HDR switched on; CUSA24705 at flip 127): the
+        // display reads our late group as it was registered, so it is registered again too, below, in its own size and tiling
+        if (startIndex == 0 && dfmt && g_safe_active && g_mbuf_state == 1 && g_ext_nm >= 1 && g_ext_attr_slot > 0 && attr->format != g_ext_attr.format) {
+            g_ext_attr.format = attr->format;
+            need_rereg_ext_fmt = 1;
+        }
         vov_set_hdr(attr->format == 0x88740000u);   // HDR10 (BT.2020 PQ): overlay palette re-encoded, passes unchanged
         g_cv_scanout_fmt = attr->format;   // canvas_10bit: only 0x88000000 (never PQ or another 0x88 format)
         lg("  attr: fmt=0x%x (supported=%d) tiling=%u aspect=%u %ux%u pitch=%u option=%u\n",
@@ -15580,8 +15586,12 @@ int32_t sceVideoOutRegisterBuffers_hook(int32_t handle, int32_t startIndex, void
         }
         if (g_mid1080) { g_ext_attr = *attr; scan_lin_attr(&g_ext_attr); }   // mid1080: the new format, 1920x1080 kept
         int32_t r_ext = HOOK_CONTINUE(sceVideoOutRegisterBuffers, int32_t (*)(int32_t, int32_t, void *const *, int32_t, const VoAttr *),
-                                      handle, g_mbase, g_ext_va, g_ext_nm, g_mid1080 ? &g_ext_attr : attr);
+                                      handle, g_mbase, g_ext_va, g_ext_nm, &g_ext_attr);
         if (r_ext >= 0) g_ext_attr_slot = r_ext;
+        else {   // still on the screen, or VideoOut does not take it: no generated frames, their buffers would be read in the old format
+            g_mbuf_state = -1; g_mid1080 = 0;
+            g_scan_lin_lo = 0; g_scan_lin_hi = 0;
+        }
         if (g_fmt_supported && fg_res_supported(g_bw, g_bh) &&
             strncmp(g_inert_reason, "INERT: HDR/FMT", 14) == 0) {
             g_inert_reason[0] = 0;

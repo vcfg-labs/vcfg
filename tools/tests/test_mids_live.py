@@ -595,6 +595,17 @@ static void test_registers_again(void)
     ASSERT(sceVideoOutUnregisterBuffers(1, 0) == 0 && sceVideoOutRegisterBuffers_hook(1, 0, was, 3, &at1080) == 0 && g_nmid == 3);
     ASSERT(sceVideoOutRegisterBuffers_hook(1, 3, g, 2, &hdr) >= 0);
     ASSERT(g_nmid == 1 && g_ml_n == 0 && vo_va[15] == g_buf[15] && vo_s[vo_of[15]].at.format == 0x88000000u);
+    /* HDR switched on in the game: its first group comes again in the other format. Ours follow it, the added ones go; back again too */
+    start(1, ONE, 64);
+    play(1); g_out_hz = 120; g_cfg.fg_mult = 4; ASSERT(play(1) == 3 && g_ml_n == 1);
+    for (int i = 0; i < 3; i++) was[i] = (void *)(uintptr_t)game_va[i];
+    for (int k = 0; k < 2; k++) {
+        const VoAttr *to = k ? &at1080 : &hdr;
+        world(100000); vo_cur = -1;
+        ASSERT(sceVideoOutUnregisterBuffers(1, 0) == 0 && sceVideoOutRegisterBuffers_hook(1, 0, was, 3, to) == 0);
+        ASSERT(g_mbuf_state == 1 && g_nmid == 1 && g_ml_n == 0 && vo_va[15] == g_buf[15] && vo_s[vo_of[15]].at.format == to->format && g_ext_attr.format == to->format);
+        ASSERT(vo_s[vo_of[15]].at.width == 1920u && vo_s[vo_of[15]].n == 1);
+    }
     /* memory taken and not registered yet when the game takes those indices: never registered over them */
     start(1, ONE, 64);
     play(1); g_out_hz = 120; g_cfg.fg_mult = 4;

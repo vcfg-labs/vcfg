@@ -198,10 +198,10 @@ check(MAIN_C.count("g_mid1080 ? g_ext_one : (size_t)px * 4u") == 2, "B: the watc
 check(MAIN_C.index("g_ext_one = one;") > MAIN_C.index("nm = 1; one = one8; g_mid1080 = 1;"), "B: g_ext_one is the mid's stride")
 check(re.search(r"g_ext_attr = \*attr;[^\n]*\n(?:[^\n]*\n){0,6}?\s*g_mid1080 = 0;", MAIN_C) is not None, "B: RegisterBuffers-time mids reset g_mid1080")
 check("if (g_mid1080) { g_ext_attr = *attr; scan_lin_attr(&g_ext_attr); }" in MAIN_C and
-      "g_mbase, g_ext_va, g_ext_nm, g_mid1080 ? &g_ext_attr : attr);" in MAIN_C, "B: the format re-register: new format, 1080p kept")
+      "g_mbase, g_ext_va, g_ext_nm, &g_ext_attr);" in MAIN_C, "B: the format re-register: new format, 1080p kept")
 check("g_mid1080 = 0;" in func(MAIN_C, "static void safe_refuse(const char *why)"), "B: every refusal (NO WORK MEM / GPU MEM / INDICES) clears g_mid1080")
 check(len(re.findall(r"\n\s*g_mbuf_state = -1;\n", MAIN_C)) == 3 and
-      MAIN_C.count("g_mbuf_state = -1; g_mid1080 = 0;") == 7 and "{ g_mbuf_state = -1; g_mid1080 = 0; }" in MAIN_C,
+      MAIN_C.count("g_mbuf_state = -1; g_mid1080 = 0;") == 8 and "{ g_mbuf_state = -1; g_mid1080 = 0; }" in MAIN_C,
       "B: g_mid1080 cleared where g_mbuf_state goes -1 (2 others follow the RegisterBuffers-time reset, 1 the crisis release)")
 # #38 crisis release: release_early_mem() clears g_mid1080 (its mbuf_state == 1 branch) before the bare -1
 check(re.search(r"release_early_mem\(\);[^\n]*\n\s*(?:g_own_alloc--|own_alloc_dec\(\));\n\s*g_mbuf_state = -1;\n", MAIN_C) is not None,
