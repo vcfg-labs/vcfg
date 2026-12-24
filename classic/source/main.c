@@ -643,6 +643,8 @@ static int g_boot_fg_off = 0;              // 1 = the file said framegen = 0 whe
 // start, and with it all that hangs on it (output rate, multiplier). g_boot_fg_off is 2 while it is being set up, 3 from then on.
 static int warm_may(const fg_config_t *c);
 static int mlr_on(void);
+static int mlr_read(const char *p, char *t, size_t n);
+static size_t mlr_ups_bytes(void);
 static volatile int g_fg_decided = 0;      // frame 120 has decided (vout_fg_ctx_init)
 static volatile uint64_t g_menu_ask = 0;   // the menu's buttons are held: until this time what draws it is made ready
 static volatile int g_menu_seen = 0;       // the open menu went into a list (osd_build_slot)
@@ -5156,25 +5158,47 @@ static void ss_take_reserve(void)
 
 // X3 RESERVE (flag file LOG_DIR/x3_reserve with "0": off): behind the 8 MB above, and only with it, for 120 Hz with x3 (one more
 // buffer) or x4 (two). In such a title no DirectMemory is left when mids_live.h looks for it.
-// The game's arena is cut by as much, and the end of it lies in FlexibleMemory then. A game needs that later too: CUSA18723 takes about
-// 10 MB of it until frame 120 and 31 to load a save, and with x4 and Render scale (3 pictures of 8 MB for the upscaler) the save did not
-// load, the game said so. A save that cannot be written would be worse. So 52 MB stay, or fewer buffers are asked for.
-#define MLR_FLEX_LEFT 0x3400000u
+// The game's arena is cut by as much, and the end of it lies in FlexibleMemory then. A game needs that later too: CUSA18723 maps 31 MB
+// of it to load a save, and with x4 and Render scale (3 pictures of 8 MB for the upscaler) the save did not load, the game said so. A
+// save that cannot be written would be worse. How much there is shows only at frame 120: in plugin_load the game has not taken its own
+// yet (372 MB free, 74 at frame 120). So a start writes that down (mlr_note, without what is ours: the same 74 MB in three kinds of
+// start), and the next one takes the reserve only if MLR_FLEX_LEFT stays then.
+#define MLR_FLEX_LEFT 0x2800000u
+static void mlr_path(char *p, size_t n) { snprintf(p, n, LOG_DIR "/flex120-%s", g_title_id); }
 static int mlr_count(int more, size_t flex, int scaled)   // how many of them; scaled: Render scale is on
 {
     const size_t taken = SS_RESERVE + (scaled ? 3u * SS_RESERVE : 0u) + MLR_FLEX_LEFT;
     while (more > 0 && flex < taken + (size_t)more * SS_RESERVE) more--;
     return more;
 }
+static void mlr_note(void)   // frame 120, the display reserve is held
+{
+    char p[96], t[24], was[24];
+    size_t flex = 0;
+    if (!g_ss_held || ((int32_t (*)(size_t *))(void *)sceKernelAvailableFlexibleMemorySize)(&flex) != 0) return;
+    const unsigned mb = (unsigned)((flex + total_shaved_bytes() + mlr_ups_bytes()) >> 20);
+    snprintf(t, sizeof(t), "%u MB\n", mb);
+    mlr_path(p, sizeof(p));
+    if (mlr_read(p, was, sizeof(was)) && !strcmp(was, t)) return;
+    const int fd = sceKernelOpen(p, 0x601 /*O_WRONLY|O_CREAT|O_TRUNC*/, 0666);
+    if (fd < 0) return;
+    sceKernelWrite(fd, t, strlen(t));
+    sceKernelClose(fd);
+    STAGE("X3 RESERVE: %u MB of FlexibleMemory at frame 120 without what is ours, noted for the next start", mb);
+}
 static void mlr_take(void)
 {
+    char p[96], t[24];
     size_t flex = 0;
     int more = g_cfg.fg_mult == 3 ? 1 : g_cfg.fg_mult == 4 ? 2 : 0;
     if (!g_ss_held || !more || g_cfg.target_hz < 120 || !g_cfg.framegen || !mlr_on()) return;
     const int asked = more;
-    if (((int32_t (*)(size_t *))(void *)sceKernelAvailableFlexibleMemorySize)(&flex) != 0) flex = 0;
+    mlr_path(p, sizeof(p));
+    if (mlr_read(p, t, sizeof(t))) for (const char *c = t; *c >= '0' && *c <= '9'; c++) flex = flex * 10u + (size_t)(*c - '0');
+    flex <<= 20;
     more = mlr_count(more, flex, g_cfg.render_mode != 0);
-    STAGE("X3 RESERVE: %d of %d buffer(s): 0x%zx of FlexibleMemory is there, 0x%x has to stay for the game%s", more, asked, flex, MLR_FLEX_LEFT, g_cfg.render_mode ? ", 0x1800000 for the upscaler" : "");
+    STAGE("X3 RESERVE: %d of %d buffer(s): 0x%zx of FlexibleMemory at frame 120%s, 0x%x has to stay for the game%s", more, asked, flex, flex ? "" : " (not known yet, the next start knows)",
+          MLR_FLEX_LEFT, g_cfg.render_mode ? ", 0x1800000 for the upscaler" : "");
     if (!more) return;
     const size_t sz = (size_t)more * SS_RESERVE;
     long phys = 0;
@@ -5367,6 +5391,7 @@ static void warm_tick(uint64_t now)   // io thread: once a second until the proo
     sceKernelClose(fd);
 }
 /* end warm off core */
+static int mlr_read(const char *p, char *t, size_t n) { return mem_read_text(p, t, n); }
 static int mlr_on(void)
 {
     char t[8];
@@ -13358,6 +13383,7 @@ static void vout_fg_ctx_init(uint32_t handle, int from_vout)
     lg("tile index: override %d, sweep %d (sweep default off; L3 + D-pad Left/Right changes the index in game)\n", (int)g_tile_override, (int)g_tile_sweep);
 #ifdef VCFG_DM_LESS   // the test harnesses of this function have no scanout_share
     if (g_safe_active) ss_on_720();
+    mlr_note();
 #endif
     if (g_inject_on >= 6 && mbufs_ready(handle)) mon_start();
 #if VCFG_DEV_REMOTE
@@ -13531,6 +13557,7 @@ static uint32_t fgs_canvas_why_now(void)
 }
 
 #include "upscale.h"   // UPSCALE: a scan-out below 1080p shown through our own 1080p buffers (flag LOG_DIR/upscale)
+static size_t mlr_ups_bytes(void) { return g_ups.shared ? 3u * SS_RESERVE : 0u; }   // X3 RESERVE: its pictures lie in FlexibleMemory
 // Both flip hooks, in front of our part of a frame: the GPU block when it is first needed, by a generated frame or (MENU) by the
 // overlay alone, and the work memory when generation starts after that.
 // Slot `slot` is built again (its labels are cleared): a frame of four or more flips ago that still stands as the last one

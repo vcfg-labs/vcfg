@@ -963,6 +963,8 @@ static int32_t sceKernelAvailableDirectMemorySize(off_t s, off_t e, size_t a, of
 {alloc_part2}
 {alloc_mbufs_fn}
 static int mlr_on(void) {{ return 0; }}   /* X3 RESERVE: test_x3_reserve.py */
+static int mlr_read(const char *p, char *t, size_t n) {{ (void)p; (void)t; (void)n; return 0; }}
+static size_t mlr_ups_bytes(void) {{ return 0; }}
 {ss_fn}
 {mem_gate}
 {fn(main_c, "static int classic_memo_res_stale(")}
