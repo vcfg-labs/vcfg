@@ -75,6 +75,8 @@ static void flip(uint32_t index)
             int cv_built = 0, can_fg8 = g_mbuf_state == 1 && g_work != NULL, want_fg = 1;
 {want}
             if (g_canvas_mode) {{
+                if (g_co_tag[g_co_last] && cv_osd_want())   /* the GPU is through with the last overlay list when the next one is built */
+                    *(volatile uint32_t *)(g_gpu + SLOT0 + g_co_last * SLOT_SZ + CV_OSD_LBL_OFF) = g_co_tag[g_co_last];
                 if (can_fg8 && want_fg) g_generated++;
                 {canvas}
             }} else if (can_fg8 && want_fg) {{ g_generated++;
@@ -492,7 +494,8 @@ def program(case: int, dev: int) -> str:
     h = re.sub(r"^#define (OSD8|RCAS8)_RSRC\d .*\n", "", h, flags=re.M)
     h = h.replace('#include "vov.c"', '#define _CRT_SECURE_NO_WARNINGS\n#include "vov.c"\n#include "shaders.h"')
     draw = "\n".join(fn(M, s) for s in ("static void gpu_init(void)", "static void gpu_init_gv(uint8_t *addr)\n{", "static void gpu_init_work(void)\n{",
-                                          "static void menu_rest(void)", "static size_t menu_not_ours(long start, size_t len)", "static void calc_rcas_params(", "static uint32_t build_dcb_post8("))
+                                          "static void menu_rest(void)", "static size_t menu_not_ours(long start, size_t len)", "static void calc_rcas_params(", "static uint32_t pic_flush_bytes(uint32_t pitch, uint32_t h, uint32_t tidx)",
+                                          "static uint32_t build_dcb_post8("))
     draw = between("static const uint32_t cs_code[] = {", "\n\n") + "\nstatic void pb_eff(int l, int s, int e, int *so, int *eo) { (void)l; *so = s; *eo = e; }\nstatic int g_pb_level;\n" \
            "static uint32_t g_pro_wd_last_seq, g_pro_wd_last_slot, g_pro_wd_pend_seq, g_pro_wd_pend_slot;\n" + draw
     step = fn(M, "static void gpu_init_step(uint32_t handle)")
