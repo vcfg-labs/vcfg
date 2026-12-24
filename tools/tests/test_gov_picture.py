@@ -11,6 +11,8 @@ The real cv_gov_sample runs closed loop with frame times per tier; the console's
  - on the line FULL stays: a change in 30 s at the most, a minute behind a kept probe unless the scene gets heavier
  - ALONE (review 16): what the game makes without FG is known as long as its scene lasts, not for the rest of the session
  - OFFLINE (review 16): the rule chooses between FULL and LITE. FG goes off only for a LITE that is later than felt beyond the noise
+ - OWN30 (the owner, 2026-12-24): where the rate to hold is over 30 FG goes off only when the game's own frames with it are at 30, whatever the
+   way into OFF. It was: later than 1/24, 57.5 fps of 60
  - OFFUP (review 17): from OFF the governor asks again after its pause, in every class, and seldom when the answer stays no
 """
 import os
@@ -24,7 +26,7 @@ sys.path.insert(0, str(HERE))
 import test_gpu_governor as T  # noqa: E402
 
 HELP = r"""
-static uint32_t ft[4], gp = 9400u, less = 2400u; static uint64_t at[4]; static uint32_t rnd = 1u;   /* the canvas on FULL, what LITE takes less */
+static uint32_t ft[4], gp = 9400u, less = 2400u; static uint64_t at[4]; static uint32_t rnd = 1u, follow, slow_n, fast_n;   /* the canvas on FULL, what LITE takes less */
 static void scene(uint32_t f, uint32_t l, uint32_t c, uint32_t o) { ft[0] = f; ft[1] = l; ft[2] = c; ft[3] = o; }
 static void play(uint32_t s)                 /* s seconds; at[]: the time on each tier */
 {
@@ -33,6 +35,10 @@ static void play(uint32_t s)                 /* s seconds; at[]: the time on eac
     while (sim_now < end) {
         uint32_t t = cv_gov_tier, d = ft[t] + ((rnd = rnd * 1103515245u + 12345u) >> 16 & 0x7fffu) % 3000u - 1500u;
         sim_now += d; at[t] += d;
+        if (follow) {   /* main.c: 16 frames over 26.5 ms end the pairs of 2 refreshes, 8 under 21.5 bring them back */
+            slow_n = d > 26500u ? slow_n + 1u : 0u; fast_n = d < 21500u ? fast_n + 1u : 0u;
+            if (slow_n >= 16u) cv_gov_pair_slots = 4u; else if (fast_n >= 8u) cv_gov_pair_slots = 2u;
+        }
         cv_gov_sample(sim_now, d, t ? gp - less : gp, 10u);
     }
 }
@@ -70,8 +76,46 @@ MAIN = r"""
         else ASSERT(cv_gov_tier == CV_GOV_FULL && first < 3.5 && LIGHT() < 11000000ull && at[3] < 6000000ull);   /* ALONE: a window every five minutes (was: 5 s, and one for ever) */
         cv_gov_more = 0u;
     }
-    /* OFF stays as it is: in the 60 fps class it is the step behind a lighter tier that costs the game its rate too */
-    fresh(1u, 0u, 0u); scene(24000u, 22500u, 0u, 16683u); play(12); ASSERT(cv_gov_tier == CV_GOV_OFF);
+    /* OWN30: the game's own frames with FG on either tier, 10 min each, both sources, and pairs whose length follows the rate. It was OFF for 24.0 / 22.5
+       ms, 42 and 44 fps: that is FULL now, by the owner's word */
+    static const struct { const char *name; uint32_t lock, goal, alone; } g30[8] = { { "60 -> 120", 0u, 16700u, 16700u }, { "60 -> 120, 79 alone", 0u, 16700u, 12600u },
+        { "lock 55", 55u, 18182u, 18182u }, { "lock 45", 45u, 22222u, 22222u }, { "lock 35", 35u, 28571u, 28571u }, { "no limit, 42 alone", 0u, 23800u, 23800u },
+        { "no limit, 50 alone", 0u, 20000u, 20000u }, { "60 -> 120, Auto at x2", 0u, 16700u, 16700u } };
+    static const uint32_t fps30[9] = { 58u, 56u, 52u, 45u, 40u, 35u, 31u, 30u, 27u };
+    for (uint32_t k = 0; k < 8u; k++) for (uint32_t i = 0; i < 9u; i++) for (uint32_t v = 0; v < 4u; v++) {
+        uint32_t own = 1000000u / fps30[i], lite = v & 2u ? own - own / 33u : own;   /* LITE 3 % faster, or no faster */
+        if (own <= g30[k].goal) continue;
+        fresh(1u, v & 1u, 90u); cv_gov_pair_slots = 2u; cv_gov_lock_fps = g30[k].lock; rnd = 1u + v; follow = v >> 1; cv_gov_more = k == 7u ? 2u : 0u;
+        if (fps30[i] == 30u) lite = own;
+        scene(g30[k].goal, g30[k].goal, 0u, g30[k].alone); play(10); log_clear(); scene(own, lite, 0u, g30[k].alone); play(120);
+        uint32_t t1 = cv_gov_probing ? cv_gov_trial_from : cv_gov_tier; uint64_t o1 = at[3]; play(600);
+        uint32_t t2 = cv_gov_probing ? cv_gov_trial_from : cv_gov_tier;
+        if (!v || (t2 == CV_GOV_OFF) != (fps30[i] <= 30u)) printf("OWN30 %-20s %u fps with FG: tier %u after 2 minutes, then %u, no FG %.1f %% of 10 min\n", g30[k].name, fps30[i], t1, t2, at[3] / 6e6);
+        if (fps30[i] > 30u) ASSERT(t2 != CV_GOV_OFF && o1 < 4000000ull && at[3] < 8000000ull && !seen("(off)"));
+        else ASSERT(t1 == CV_GOV_OFF && t2 == CV_GOV_OFF && at[3] > 540000000ull);
+        follow = 0u; cv_gov_lock_fps = 0u; cv_gov_more = 0u;
+    }
+    /* OWN30: not for two bad blocks. The trial of LITE begins with 48 frames at 29 fps and goes on at 36: 32 over the long window, FG stays */
+    fresh(1u, 1u, 90u); cv_gov_pair_slots = 2u; scene(16700u, 16700u, 0u, 16700u); play(10); scene(34500u, 34500u, 0u, 16700u);
+    while (cv_gov_trial != 2u) { sim_now += ft[cv_gov_tier]; cv_gov_sample(sim_now, ft[cv_gov_tier], gp, 10u); }
+    for (int i = 0; i < 96; i++) { uint32_t d = i < 48 ? 34500u : 27700u; sim_now += d; cv_gov_sample(sim_now, d, gp - less, 10u); ASSERT(cv_gov_tier != CV_GOV_OFF); }
+    /* the gap: off at 29.4, not back for 32 fps, back for 34 and it stays */
+    fresh(1u, 1u, 90u); cv_gov_pair_slots = 2u; scene(16700u, 16700u, 0u, 16700u); play(10); scene(34000u, 34000u, 0u, 16700u); play(100);
+    ASSERT(cv_gov_tier == CV_GOV_OFF || cv_gov_trial_from == CV_GOV_OFF);
+    scene(31250u, 31250u, 0u, 16700u); play(600); ASSERT(at[3] > 540000000ull);
+    scene(29412u, 29412u, 0u, 16700u); play(300); play(600); ASSERT(at[3] < 8000000ull && cv_gov_tier != CV_GOV_OFF);
+    /* OWN30 behind busy skips, the real canvas_build: at 60 fps every second frame finds ours still on the GPU. The cheapest tier, never OFF, one line in the
+       log. The same at 29.9 fps of a game that made 60 is off */
+    canvas_forget_pool(); arm_std_mv(); cv_gov_vb_us = 8342u; cv_gov_n_mids = 1u; cv_gov_pair_slots = 2u; cv_gov_lock_fps = 0u; cv_gov_hold_now = 0u; log_clear();
+    for (int i = 0; i < 300; i++) gb_frame(0, 16683u);
+    ASSERT(cv_gov_is60 && cv_gov_tier == CV_GOV_FULL);
+    uint32_t b30 = cv_gov_busy_off_n;
+    for (int i = 0; i < 6000; i++) { gb_frame(i & 1, 16683u); ASSERT(cv_gov_tier != CV_GOV_OFF || cv_gov_meas); }
+    printf("OWN30 busy at 60 fps: tier %u, busy OFFs %u\n", cv_gov_tier, cv_gov_busy_off_n - b30);
+    ASSERT(cv_gov_tier == CV_GOV_LITE && cv_gov_busy_off_n == b30 && seen("over 30: FG stays on"));
+    for (int i = 0; i < 1500 && cv_gov_tier != CV_GOV_OFF; i++) gb_frame(i & 1, 33400u);
+    ASSERT(cv_gov_tier == CV_GOV_OFF && cv_gov_off30 == 1u && cv_gov_is60);
+    gb_done();
     /* OFFLINE: LITE on the line of what is felt, 4 % late, and FULL 8 to 20 %. One of the answers there was "off", and the rule asks more often than the
        governor before it: a fifth to a third of the time without FG. 60 -> 120, a lock of 45 and one of 55 */
     for (uint32_t i = 0; i < 36u; i++) {
@@ -81,11 +125,12 @@ MAIN = r"""
         scene(g, g, g, g); play(10); scene(g * f / 100u, g * 104u / 100u, 0u, g); play(600);
         ASSERT(cv_gov_is60 && cv_gov_tier != CV_GOV_OFF && at[3] < 6000000ull);
     }
-    /* decided 2026-12-24 with the numbers of review 16: 55.5 against 60 at 60 -> 120, 27 against 29 with an open frame rate, 41.5 against 45 under a
-       lock of 45: less than a tenth, FULL */
+    /* decided 2026-12-24 with the numbers of review 16: 55.5 against 60 at 60 -> 120, 41.5 against 45 under a lock of 45: less than a tenth, FULL.
+       27 against 29 with an open frame rate was FULL as well; OWN30: 29 on the cheapest tier is at 30, off (32 against 34: FULL) */
     fresh(1u, 0u, 0u); cv_gov_pair_slots = 2u; scene(16700u, 16700u, 0u, 16700u); play(10); scene(18020u, 16700u, 0u, 16700u); play(300); ASSERT(cv_gov_tier == CV_GOV_FULL && at[3] < 4000000ull);
     fresh(1u, 0u, 0u); cv_gov_pair_slots = 2u; scene(23800u, 23800u, 0u, 23800u); play(20); scene(37000u, 34480u, 0u, 23800u); play(300);
-    printf("open frame rate, 27 and 29 of 42: free %u, tier %u, no FG %.1f s\n", cv_gov_free, cv_gov_tier, at[3] / 1e6); ASSERT(cv_gov_free && cv_gov_tier == CV_GOV_FULL && at[3] < 4000000ull);
+    printf("open frame rate, 27 and 29 of 42: free %u, tier %u, no FG %.1f s\n", cv_gov_free, cv_gov_tier, at[3] / 1e6); ASSERT(cv_gov_free && at[3] > 250000000ull);
+    fresh(1u, 0u, 0u); cv_gov_pair_slots = 2u; scene(23800u, 23800u, 0u, 23800u); play(20); scene(31250u, 29412u, 0u, 23800u); play(300); ASSERT(cv_gov_free && cv_gov_tier == CV_GOV_FULL && at[3] < 4000000ull);
     fresh(1u, 0u, 0u); cv_gov_pair_slots = 2u; cv_gov_lock_fps = 45u; scene(22222u, 22222u, 0u, 22222u); play(10); scene(24096u, 22222u, 0u, 22222u); play(300);
     ASSERT(cv_gov_tier == CV_GOV_FULL && at[3] < 4000000ull);
     /* 80 trials of a tier that buys 14 %, the frames 1.5 ms to and fro: none ends early, none is given back */
@@ -145,24 +190,24 @@ MAIN = r"""
     for (uint32_t i = 0; i < 8u; i++) {
         uint32_t k = i / 2u, bad = i & 1u, g = u[k].goal, o = u[k].own, tries = 0;
         fresh(u[k].nm, i & 1u, 90u); cv_gov_vb_us = u[k].vb; cv_gov_pair_slots = u[k].slots; cv_gov_lock_fps = u[k].lock;
-        scene(g, g, g, g); play(10); scene(g * 5u / 4u, g * 6u / 5u, 0u, g);
-        if (u[k].busy) { (void)cv_gov_down(CV_GOV_OFF, sim_now); cv_gov_bound = 2u; } else play(20);
+        scene(g, g, g, g); play(10); scene(u[k].busy ? g * 5u / 4u : 34000u, u[k].busy ? g * 6u / 5u : 34000u, 0u, g);   /* OWN30: 29.4 fps, it was 48 and 50 of 60 */
+        if (u[k].busy) { (void)cv_gov_down(CV_GOV_OFF, sim_now); cv_gov_bound = 2u; } else for (uint32_t s = 0; cv_gov_tier != CV_GOV_OFF || cv_gov_meas; s++) { play(1); if (s >= 200u) printf("%.2500s", logbuf); ASSERT(s < 200u); }
         ASSERT(cv_gov_tier == CV_GOV_OFF && cv_gov_bound == 2u);
         if (!bad) {
             scene(o + 50u, o + 50u, 0u, o); play(60);
             printf("OFFUP %-22s tier %u after a minute\n", u[k].name, cv_gov_tier); ASSERT(cv_gov_tier != CV_GOV_OFF);
             play(600); ASSERT(cv_gov_tier != CV_GOV_OFF && at[3] < 6000000ull);
         } else {
-            scene(o * 5u / 4u, o * 6u / 5u, 0u, o); play(600);
+            scene(u[k].busy ? o * 5u / 4u : 34500u, u[k].busy ? o * 6u / 5u : 34500u, 0u, o); play(600);
             for (uint32_t s = 0; s < 1200u; s++) { log_clear(); play(1); tries += seen("probe tier 3 -> ") != 0; }
             printf("OFFUP %-22s tier %u, %u tries in 20 minutes of a heavy scene\n", u[k].name, cv_gov_tier, tries);
-            ASSERT(tries <= 10u && (tries || cv_gov_tier != CV_GOV_OFF));   /* or FG is on: 48 + 48 against 58 (GOVFREE) */
+            ASSERT(tries && tries <= 16u);                /* GOVFREE asks every 80 s */
         }
     }
     /* every tier too dear at x2 of a game of 30: off, for that scene and not for the session */
     for (uint32_t i = 0; i < 2u; i++) {
         fresh(1u, i, 90u); cv_gov_pair_slots = 4u; scene(33400u, 33400u, 33400u, 33367u); play(10); log_clear();
-        scene(47600u, 45500u, 45500u, 33367u); while (!cv_gov_off_all) { play(1); ASSERT(!seen("not confirmed")); }
+        scene(47600u, 47000u, 47000u, 33367u); for (uint32_t s = 0; !cv_gov_off_all; s++) { play(1); ASSERT(s < 300u && !seen("not confirmed")); }
         play(100); ASSERT(cv_gov_tier == CV_GOV_OFF && at[3] >= 99000000ull);
         uint32_t tries = 0; for (uint32_t s = 0; s < 1200u; s++) { log_clear(); play(1); tries += seen("probe tier 3 -> ") != 0; }
         printf("every tier too dear: %u tries in 20 minutes\n", tries); ASSERT(tries >= 3u && tries <= 6u);

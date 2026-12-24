@@ -59,10 +59,10 @@ int main(void)
     ASSERT(in_tier[0] >= 119 * S && cv_gov_is60 == 0u);
 
     printf("2 flag on, no tier fits:\n");
-    hz120(1, 25300u, 25020u, 25010u, 16683u); play(8 * S);
+    hz120(1, 34000u, 33600u, 33400u, 16683u); play(20 * S);   /* OWN30 (the owner, 2026-12-24): off with the game's own frames at 30, not at 40 as it was */
     ASSERT(cv_gov_tier == CV_GOV_OFF && in_tier[0] < 40000u);   /* the first frame of the session is built before its regime is known */
     play(112 * S);
-    ASSERT(slow_us < 8 * S && in_tier[0] == 0u && in_tier[1] == 0u && cv_gov_is60 == 1u);   /* the probes ask the cheapest tier */
+    ASSERT(slow_us < 14 * S && in_tier[0] == 0u && in_tier[1] == 0u && cv_gov_is60 == 1u);   /* the probes ask the cheapest tier */
 
     printf("2 flag on, only CHEAP fits:\n");
     hz120(1, 25300u, 25020u, 16683u, 16683u); play(120 * S);
@@ -76,30 +76,30 @@ int main(void)
     ASSERT(cv_gov_tier == CV_GOV_FULL && slow_us == 0u);
 
     printf("4 off at 60, a 30 fps phase, 60 again:\n");
-    hz120(1, 25300u, 25020u, 25010u, 16683u); play(10 * S);
+    hz120(1, 34000u, 33600u, 33400u, 16683u); play(20 * S);
     ASSERT(cv_gov_tier == CV_GOV_OFF);
     cv_gov_own60 = 0u; cv_gov_n_mids = 3u; cv_gov_pair_slots = 4u; gov_cost(33367u, 33367u, 33367u, 33367u);   /* 30 -> 120 */
     play(20 * S);
     ASSERT(in_tier[0] > 19 * S && cv_gov_is60 == 0u);
     cv_gov_own60 = 1u; cv_gov_n_mids = 1u; cv_gov_pair_slots = 2u; gov_cost(25300u, 25020u, 25010u, 16683u);
     play(10 * S);
-    ASSERT(in_tier[3] > 9 * S && slow_us < S / 10);
+    ASSERT(cv_gov_tier == CV_GOV_CHEAP && in_tier[3] < S);    /* OWN30: OFF is not remembered (it was), and 40 + 40 stays */
 
     printf("7 a reset inside the regime (canvas set up again):\n");
-    hz120(1, 25300u, 25020u, 25010u, 16683u); play(10 * S);
+    hz120(1, 34000u, 33600u, 33400u, 16683u); play(20 * S);
     ASSERT(cv_gov_tier == CV_GOV_OFF);                        /* the older phase ends on OFF */
     cv_gov_own60 = 0u; gov_cost(33367u, 33367u, 33367u, 33367u); play(5 * S);
     cv_gov_own60 = 1u; gov_cost(25300u, 25020u, 16683u, 16683u); play(130 * S);
     ASSERT(cv_gov_tier == CV_GOV_CHEAP);                      /* lighter now: the probe brought it back */
     cv_gov_reset(); play(S);
     ASSERT(cv_gov_tier == CV_GOV_CHEAP && in_tier[3] == 0u);  /* this phase's tier, not the older OFF */
-    gov_cost(25300u, 25020u, 25010u, 16683u); play(40 * S);
+    gov_cost(34000u, 33600u, 33400u, 16683u); play(40 * S);
     ASSERT(cv_gov_tier == CV_GOV_OFF);
     cv_gov_reset(); play(S);
-    ASSERT(cv_gov_tier == CV_GOV_OFF && cv_gov_own60_was == 1u);
-    gov_cost(25300u, 25020u, 16683u, 16683u); play(250 * S);  /* OFF kept over the reset: the way back up still works */
+    ASSERT(cv_gov_tier == CV_GOV_CHEAP && cv_gov_own60_was == 1u);   /* OWN30: asked again, OFF is not kept over the reset (it was) */
+    gov_cost(25300u, 25020u, 16683u, 16683u); play(250 * S);
     ASSERT(cv_gov_tier == CV_GOV_CHEAP && in_tier[2] > 5 * S);
-    gov_cost(25300u, 25020u, 25010u, 16683u); play(40 * S);
+    gov_cost(34000u, 33600u, 33400u, 16683u); play(40 * S);
     ASSERT(cv_gov_tier == CV_GOV_OFF);
     cv_gov_own60 = 0u; gov_cost(33367u, 33367u, 33367u, 33367u); play(61 * S);
     cv_gov_own60 = 1u; gov_cost(25300u, 25020u, 16683u, 16683u); play(2 * S);

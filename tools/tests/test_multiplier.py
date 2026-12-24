@@ -53,6 +53,8 @@ int main(void)
         s.framegen = s.started = s.mode8 = s.canvas_mode = s.gov_off = s.force_fg = s.game_vectors = 1; s.fg_mult = 4; s.eff_mult = 4; s.nmid = 3; s.out_hz = s.target_hz = 120;
         opt_row_detail(d, sizeof(d), OPT_ROW_FG, opt_fg(&s));
         if (strcmp(d, "FG: paused, the GPU is full here") || strcmp(opt_mult(&s).why, "fg paused") || strcmp(opt_force(&s).why, "fg paused") || strcmp(opt_gv(&s).why, "fg paused")) { bad++; printf("paused: \"%s\"\n", d); }
+        s.gov_off = 2; opt_row_detail(d, sizeof(d), OPT_ROW_FG, opt_fg(&s));   /* OWN30 */
+        if (strcmp(d, "FG: paused, own fps were at 30") || strcmp(opt_mult(&s).why, "fg paused")) { bad++; printf("paused at 30: \"%s\"\n", d); }
         n++;
     }
     {   /* FREE60: 60 Hz, the game keeps its own rate: the row says what is shown, the lock row does not say that anything holds it at 30 */
