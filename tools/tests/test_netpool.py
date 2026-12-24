@@ -474,6 +474,19 @@ int main(void)
         w = ok; w.ready_delay = 0; reset(w); run_until(5000000); ASSERT(st() == NP_PENDING && !done_written);
         run_until(8000000);
         ASSERT(st() == NP_FAILED && n_send == 1 && n_open == 0 && done_written == 1);   /* a creator that is only slow leaves (review 14, 4) */
+        /* one that starts only after that deletes the word: said again once its ready file is there, once (review 15, 14-4) */
+        for (; T < 40000000; T += 200000) np_late(&OPS, T);
+        ASSERT(done_written == 1 && g_np_late);
+        W.ready_delay = 39000000 + 1000000; int c = n_calls;
+        for (; T < 39000000 + 1000000 + t_sent + 2500000; T += 200000) np_late(&OPS, T);
+        ASSERT(done_written == 2 && !g_np_late && has_line("told to leave") && n_calls - c <= 6);
+        c = n_calls; for (; T < 90000000; T += 200000) np_late(&OPS, T); ASSERT(n_calls == c && st() == NP_FAILED && n_open == 0);
+        /* none ever comes: looked for as long as one could still be sent up, then no more; and a start with a pool never looks */
+        w = ok; w.ready_delay = 0; reset(w); run_until(100000000); ASSERT(g_np_late && done_written == 1);
+        for (; T < 1200000000ull; T += 500000) np_late(&OPS, T);
+        c = n_calls; for (; T < 1210000000ull; T += 500000) np_late(&OPS, T); ASSERT(n_calls == c && !g_np_late && done_written == 1);
+        reset(ok); run_until(8000000); ASSERT(st() == NP_READY && !g_np_late && done_written == 0 && np_there());
+        g_np.plan.mask &= ~1u; ASSERT(!np_there());   /* a smaller pool is not the whole one */
     }
     {   /* late arrival inside the hold: the frame-120 set-up waits, then gets the pool */
         World w = ok; w.ready_delay = 3000000; reset(w);

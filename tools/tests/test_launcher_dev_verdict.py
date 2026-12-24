@@ -241,6 +241,14 @@ class TestRetryAction(unittest.TestCase):
             self.assertEqual(self.lib.gave_up(self.ID.encode()), 1)
             self.run_retry()
             self.assertFalse(f.exists())
+        # the 1080p generated frame and the pool of the game's own: no text, the file alone says so (review 15, 3)
+        for name in ("scanout-<id>.lost", "ownpool-<id>.low"):
+            self.assertEqual(self.lib.gave_up(self.ID.encode()), 0)
+            self.put(name)
+            self.assertEqual(self.lib.gave_up(self.ID.encode()), 1)
+            self.assertEqual(self.lib.gave_up(b"CUSA00001"), 0)
+            self.run_retry()
+        self.assertEqual(self.lib.gave_up(self.ID.encode()), 0)
         main_c = (SRC / "main.c").read_text(encoding="utf-8")
         self.assertIn("d->can_retry = v.can_retry || menu_row_gave_up(g->id);", main_c)
 

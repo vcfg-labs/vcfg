@@ -885,10 +885,15 @@ static int game_fail_memo(const char *id)
     free(b);
     return bad;
 }
-// The game's menu has given up on "Render scale", "Unlock FPS" or keeping its buttons from the game (rmode-, uncap-, pad-<TITLE>.txt, "none 1"): not a failure of the
-// game, but RETRY can make it look again.
+// The plugin has given up on something in a game that runs: "Render scale", "Unlock FPS" or keeping the menu's buttons from the game (rmode-, uncap-, pad-<TITLE>.txt,
+// "none 1"), the 1080p generated frame (scanout-<TITLE>.lost), memory of the game's own for it (ownpool-<TITLE>.low). Not a failure of the game, but RETRY can make it look again.
 static int menu_row_gave_up(const char *id)
 {
+    char mark[112];
+    snprintf(mark, sizeof(mark), CFGDIR "/scanout-%s.lost", id);
+    if (file_exists(mark)) return 1;
+    snprintf(mark, sizeof(mark), CFGDIR "/ownpool-%s.low", id);
+    if (file_exists(mark)) return 1;
     static const char *const k_note[] = { "rmode", "uncap", "pad" };
     int none = 0;
     for (int i = 0; i < 3 && !none; i++) {
