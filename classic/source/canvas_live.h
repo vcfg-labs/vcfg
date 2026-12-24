@@ -975,7 +975,10 @@ static void cv_gov_reset(void)
     cv_gov_before = cv_gov_off_ex = cv_gov_base = cv_gov_verdict = cv_gov_from_ex = 0;
     cv_gov_before_v = cv_gov_off_v = cv_gov_base_v = cv_gov_from_v = 0u; cv_gov_susp_t = 0ull; cv_gov_settle_t = 0ull;
     cv_gov_c236_dear = 0u; cv_gov_off_all = cv_gov_dear = 0u; cv_gov_free = 0u;
-    cv_gov_busy_clear(); cv_gov_gen_t = 0ull;   /* GOVBUSY5 */
+    cv_gov_busy_clear();
+    /* GOVBUSY5: generation goes on (or starts again) here, on the full tier. With 0 the minute it had held was forgotten: a busy OFF, half
+       an hour of generation, a menu or a loading screen, and the next busy OFF counted as the second in a row (classic for the next starts) */
+    if (!cv_gov_gen_t) cv_gov_gen_t = sceKernelGetProcessTime();
     cv_gov_own60_was = 0u;   /* HFR60T: entered again on the next build */
 }
 /* the mean excess of the period over the game's own period t_nat in the last nb blocks (us; negative: faster) and

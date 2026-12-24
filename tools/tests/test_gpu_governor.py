@@ -1017,6 +1017,21 @@ int main(int argc, char **argv)
             printf("govbusy5 m: episode %d: chain count %u, tier %u\n", ep, cv_gov_busy_off_n, cv_gov_tier);
         }
         ASSERT(cv_gov_busy_off_n <= 1u && cv_gov_tier != CV_GOV_OFF);
+        /* the same with a menu / a loading screen (cv_gov_reset) in front of the next burst: after the minute it held, and on OFF itself */
+        for (int c = 0; c < 2; c++) {
+            uint32_t before = cv_gov_busy_off_n;
+            for (int k = 0; k < 20000 && cv_gov_busy_off_n == before; k++) gb_frame(k & 1, 33367u);
+            ASSERT(cv_gov_tier == CV_GOV_OFF);
+            if (c) cv_gov_reset();
+            uint64_t t1 = sim_now;
+            while (sim_now - t1 < 300000000ull) gb_frame(0, 33367u);
+            if (!c) cv_gov_reset();
+            before = cv_gov_busy_off_n;
+            for (int k = 0; k < 20000 && cv_gov_busy_off_n == before; k++) gb_frame(k & 1, 33367u);
+            printf("govbusy5 n: 5 minutes of generation, a reset %s: chain count %u\n", c ? "before them" : "after them", cv_gov_busy_off_n);
+            ASSERT(cv_gov_busy_off_n == 1u);
+            for (t1 = sim_now; sim_now - t1 < 300000000ull;) gb_frame(0, 33367u);
+        }
     }
 
     /* GOVDEPTH (stability 2026-12-10, console CUSA04865: the game keeps 2 frames in flight, gpu_busy_skips 89 of 90 with
@@ -1025,6 +1040,7 @@ int main(int argc, char **argv)
     {
         canvas_forget_pool();
         arm_std_mv();
+        cv_gov_busy_off_n = 0u;   /* the 180 s of generation below end the chain of the blocks above (since cv_gov_reset keeps the minute): count from 0 */
         uint32_t off0 = cv_gov_busy_off_n;
         __atomic_store_n(&cv_gov_depth_on, 1, __ATOMIC_RELEASE);
         uint64_t ts = sim_now;
@@ -1320,6 +1336,7 @@ int main(int argc, char **argv)
         /* (g2) copies-only on: after the first OFF the probe up comes (late or not), the copies again -> 2nd OFF */
         canvas_forget_pool();
         arm_std_mv();
+        cv_gov_busy_off_n = 0u;   /* as in a new session: the first OFF comes after more than a minute here and ends the chain of the blocks above */
         uint32_t off0 = cv_gov_busy_off_n;
         for (int i = 0; i < 40 * 90 && cv_gov_busy_off_n - off0 < 2u; i++) run_one(36000u, 3000u, 10u, 3.f);
         for (int i = 0; i < 200 * 90 && cv_gov_busy_off_n - off0 < 2u; i++) run_one(36000u, 3000u, 10u, 3.f);
@@ -1564,7 +1581,7 @@ int main(int argc, char **argv)
         arm_ownflow();
         while (cv_samples != 0u) gb_frame(0, 33367u);
         log_clear();
-        off0 = cv_gov_busy_off_n;
+        off0 = cv_gov_busy_off_n = 0u;   /* a new session, as above */
         seen_t = 0u;
         uint32_t probes = 0u, probe_to = 99u, built_in_win = 0u;
         uint64_t ts = sim_now, t_off1 = 0ull, t_probe = 0ull, t_off2 = 0ull;
