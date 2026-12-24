@@ -965,6 +965,7 @@ static int32_t sceKernelAvailableDirectMemorySize(off_t s, off_t e, size_t a, of
 {safe_refuse_fn}
 
 static int canvas_ctl_alloc(void) {{
+    if (!cv_ctl && cv_ctl_flex_fn && (cv_ctl = (uint8_t *)cv_ctl_flex_fn(CV_CTL_BYTES, 0x10000u)) != NULL) cv_ctl_phys = -1L;   // canvas_ctl_flex
     if (!cv_ctl) {{
         g_dm_no_flex = 1;
         cv_ctl = (uint8_t *)alloc_dm_range(0, (long)sceKernelGetDirectMemorySize(), CV_CTL_BYTES, 0x10000u, 0, &cv_ctl_phys);
@@ -1460,6 +1461,23 @@ int main(int argc, char **argv) {{
         ASSERT(strstr(g_lg_history, "LADDER step 4 (classic_236):") != NULL);
         ASSERT(g_vn_sent_n == 1 && strstr(g_vn_sent[0], "classic 2.36 active") != NULL);
 
+        // 2e-x (scan_exact, on without a file, 2026-12-24): exactly 8 MB free and the 32 MB pool: the scanout takes them, the
+        // canvas runs on launch 1 at 1080p, control + base in FlexibleMemory, no memo, no .nopool, no .early
+        vfs_clear();
+        reset_launch(0x120000000ULL, 0ULL, "CUSA07820", 1);
+        g_own_alloc++;
+        ASSERT(raw_sceKernelAllocateDirectMemory(0, 0x120000000LL, 0x120000000ULL - 0x800000ULL, 0x200000u, 3, &gp) == 0);
+        g_own_alloc--;
+        g_sim_dm[0].ours = 0;
+        passes = run_frame120_flow();
+        ASSERT(passes == 2 && g_safe_active == 1 && g_scan_ex == 1 && g_np_mem == 0 && g_cv_np == 0x1fu && g_cv_720 == 0);
+        ASSERT(g_pre_mem != NULL && g_pre_size == 0x800000u && ladder_ours_dm() == 0x800000u && sim_ours_in_kernel() == 0x800000u);
+        ASSERT(vfs_get("/data/bb_probe/netpool-CUSA07820.nopool") == NULL && vfs_get("/data/bb_probe/classic-CUSA07820.auto") == NULL &&
+               vfs_get("/data/bb_probe/scanout-CUSA07820.early") == NULL && g_sim_scan_only_starts == 0);
+        canvas_close();
+        // From here to the end of step 2 the 8 MB stand for "does not fit" (12 MB were asked for): the switch is off
+        g_scan_exact = 0; g_scan_ex = 0; cv_ctl_flex_fn = NULL;
+
         // 2e-p (poolbig): 8 MB free (< 12 MB scanout margin) with the 32 MB pool: np_fit NONE -> NP_FIT_SCAN, the scanout
         // goes into the pool, the canvas runs on Launch 1 (game DirectMemory: control + base only), no memo, no .nopool
         vfs_clear();
@@ -1541,6 +1559,7 @@ int main(int argc, char **argv) {{
         ASSERT(g_safe_active == 0 && g_pre_mem == NULL && g_ss_held == 0);
         ASSERT(vfs_get("/data/bb_probe/scanout-CUSA07820.early") == NULL);
         ASSERT(vfs_get("/data/bb_probe/netpool-CUSA07820.nopool") != NULL && vfs_get("/data/bb_probe/classic-CUSA07820.auto") != NULL);
+        g_scan_exact = 1;
         printf("STEP2 OK: LOWMEM -> auto netpool, F1 forced pool on CUSA13323, .nopool + classic-.auto persistence\\n");
     }}
 

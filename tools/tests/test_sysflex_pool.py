@@ -171,7 +171,8 @@ def main():
     sf_h = (SRC / "sysflex.h").read_text()
     check("o->unmap(va, SFP_BYTES)" in sf_h and sf_h.find("o->unmap") < sf_h.find("NP_READY, __ATOMIC_RELEASE"),
           "sysflex pool unmapped only before NP_READY (the GPU never saw it); held for the session after")
-    check("g_sf_kb = (int)(SFP_BYTES >> 10);" in sf_h, "g_sf_kb set while the pool is held")
+    # sf_fast.h (2026-12-24): a pool the title's own FlexibleMemory paid for (way "own") is not system memory
+    check("g_sf_kb = paid ? 0 : (int)(SFP_BYTES >> 10);" in sf_h, "g_sf_kb set while the pool is held")
     th = sf_h[sf_h.find("static void *sfp_thread(void *arg)"):]
     check(0 < th.find("g_sfp.src = 0;") < th.find("return np_thread(arg);"),
           "sysflex refused: src cleared, then the physhm service on the same thread")

@@ -32,6 +32,7 @@ static volatile int g_opt_nocf = 0;  // inject letter k: confidence fallback off
 #include "fg8_table.h"
 #include "fg_res.h"
 #include "gv.h"
+#define VCFG_DM_LESS 1     // debug_hooks.h: dm_less.h, the title is told of less DirectMemory than there is
 #define VCFG_MIDS_LIVE 1   // debug_hooks.h: a failed allocation of the game first takes back what mids_live.h added
 static int g_ml_add;         // how many of g_nmid were added while the game runs (mids_live.h), outside g_pre_mem
 static uint32_t g_ml_at;     // dev flag mids_live: the flip at which they are asked for
@@ -1441,6 +1442,14 @@ static int g_dm_no_flex = 0;
 // counts them in game DirectMemory when FlexibleMemory holds them; 3. the np720 scanout goes on the 64 KB grid instead
 // of 2 MB (VideoOut 64 KB alignment unproven: logged). 0: every rule as before.
 static int g_np_slim = 0;
+// scan_exact (on; "0" in LOG_DIR/scan_exact = off): a scanout that fits beside the pool only to the byte. The hook on
+// AvailableDirectMemorySize lets a title leave exactly 8 MB for it, and then the fit asked for 8.25 (np_slim) or 12: 17 of 107
+// refused starts in the testers' boot logs stood there, or had their 8 MB on the 64 KB grid only (2026-12-24). So when nothing else
+// fits: no margin, the 64 KB grid (VideoOut takes such addresses from the titles), control + base in FlexibleMemory when it holds
+// them. The title keeps nothing free behind it, as in every reserved start (scanout_share); of 51 titles with less than 32 MB one
+// took DirectMemory later, 1.8 MB ([pool] lines, up to five hours). One buffer: x2.
+static int g_scan_exact __attribute__((unused)) = 1;
+static int g_scan_ex __attribute__((unused)) = 0;   // canvas_np_choose: this start takes its scanout that way
 #define NP_SLIM_MARGIN 0x40000u
 // the netpool canvas layout is active (g_cv_np, set by canvas_np_choose) AND the flag: only then the small margin
 // (a title without the pool keeps the 4 MB beside its scanout)
@@ -2885,6 +2894,7 @@ static void forcefg_fg60_seen(int base, uint32_t sm_rfps, uint32_t raw_rfps, dou
 #include "loop_probe.h"   // LOOP line: which wait sets the game's period (monitor thread only)
 #include "fgpath.h"      // ENGSEL: the launcher's FG path choice (plugin_load)
 #include "busy_memo.h"   // GOVBUSY3: the canvas cannot generate -> classic 2.36 from the next start (IO thread)
+#include "dm_less.h"     // the title is told of less DirectMemory than there is (flag file dm_less, off without it)
 static lp_t g_lp;
 #include "netpool.h"   // the canvas out of the external physhm pool, off unless /data/bb_probe/netpool lists the title
 // C236T2: the 2.36 tier's set-up, off the submit path (review c236tier.h:83): the io thread, when a frame could have run on
@@ -6157,6 +6167,7 @@ static int canvas_np_choose(size_t one)
         in.lite_flex = CV_LITE_FLEX_BYTES;
         in.flex_margin = CV_LITE_FLEX_MARGIN;
         in.have_reserve = g_pre_mem && g_pre_size >= one;
+        in.exact = 0;
         in.margin = g_np_slim ? NP_SLIM_MARGIN : 0u;   // np_slim: NP_SLIM_MARGIN beside the scanout (0: the 4 MB)
         g_np_slim_own_flex = np_slim_own_in_flex(in.flex);
         if (g_np_slim_own_flex) {
@@ -6174,6 +6185,19 @@ static int canvas_np_choose(size_t one)
                     (unsigned long long)in.scan);
         form = np_fit(pl, &in);
         g_ss_scan_short = form == NP_FIT_NONE && !in.have_reserve && pl->mask == NP_ALL;
+        if (form == NP_FIT_NONE && g_scan_exact && !in.have_reserve && one != CV_720_SURFACE) {
+            NpFitIn x = in;
+            const int own_flex = in.flex >= (uint64_t)(CV_CTL_BYTES + GPU_SZ_BASE) + CV_LITE_FLEX_MARGIN;   // np_slim's test, also without np_slim
+            if (own_flex && x.own) { x.lite_flex += x.own; x.own = 0; }
+            x.scan = ((uint64_t)one + 0xFFFFu) & ~(uint64_t)0xFFFFu;
+            x.dm_big = in.dm_64k;
+            x.exact = 1;
+            form = np_fit(pl, &x);
+            g_scan_ex = form != NP_FIT_NONE;
+            if (g_scan_ex && own_flex) { g_np_slim_own_flex = 1; cv_ctl_flex_fn = np_slim_ctl_flex; }
+            np_logf("NETPOOL scan_exact at frame %u: scanout 0x%llx + own 0x%llx on the 64 KB grid, largest free block 0x%llx -> %s", g_flips,
+                    (unsigned long long)x.scan, (unsigned long long)x.own, (unsigned long long)x.dm_big, g_scan_ex ? "fits" : "does not fit");
+        }
         // poolbig: the scanout into the pool too (np_fit_scan); never into a sysflex pool (beta21)
         // pool_fallback: not at all. VideoOut takes DirectMemory only (0x80290013: refused in 33 tester logs, accepted in
         // none); the try ended the launch as LOWMEM although the 720p rung below may fit
@@ -7489,7 +7513,7 @@ static void safe_try_activate(uint32_t handle)
         // np_slim puts control + base into FlexibleMemory first (np_slim_ctl_flex, the same test): not DirectMemory then
         int own_flex = 0;
 #ifdef VCFG_NETPOOL
-        own_flex = g_np_slim && g_cv_np && g_np_slim_own_flex;
+        own_flex = (g_np_slim || g_scan_ex) && g_cv_np && g_np_slim_own_flex;
 #endif
         if (!g_pre_gpu && !own_flex) cv_pool_extra += GPU_SZ;
         if (!cv_ctl && !own_flex) cv_pool_extra += CV_CTL_BYTES;
@@ -7520,6 +7544,19 @@ static void safe_try_activate(uint32_t handle)
         lg("SCANOUT: early reserve 0x%zx < scanout 0x%zx: released\n", g_pre_size, one);
         STAGE("SCANOUT: early reserve 0x%zx < scanout 0x%zx: released", g_pre_size, one);
         release_early_mem();
+    }
+    if (!m && g_scan_ex && !g_pre_mem) {   // scan_exact: one buffer, the block canvas_np_choose has just measured
+        long ph = 0;
+        size_t need = (one + 0xFFFFu) & ~(size_t)0xFFFFu;
+        g_dm_no_flex = 1;   // a scanout is DirectMemory only
+        m = (uint8_t *)alloc_dm_range(0, (long)sceKernelGetDirectMemorySize(), need, 0x10000u, 3 /*WC_GARLIC*/, &ph);
+        g_dm_no_flex = 0;
+        if (m) {
+            memset(m, 0, need);
+            g_pre_mem = m; g_pre_size = need; g_pre_mem_phys = ph;
+            nm = 1;
+        }
+        STAGE("scan_exact: scanout 0x%zx on the 64 KB grid -> %p phys 0x%lx; free now 64K 0x%zx", need, (void *)m, m ? ph : 0L, dm_avail(0x10000u));
     }
     for (int n = want; !m && n >= 1; n = (n == 6 ? 4 : n - 1)) {   // 6, 4, 3, 2, 1
         size_t need = (one * (size_t)n + mb_al - 1u) & ~(mb_al - 1u);
@@ -7604,7 +7641,7 @@ static void safe_try_activate(uint32_t handle)
     scan_tail_arm(m, nm, one);   // scan_tail: before the canvas pool is sized
 #endif
     g_gpu_sz = gv_armed() ? GPU_SZ : GPU_SZ_BASE;
-    if (!g_pre_gpu && (stream_3buf || (g_np_slim && g_cv_np && g_np_slim_own_flex))) {   // np_slim: the base block in FlexibleMemory first
+    if (!g_pre_gpu && (stream_3buf || ((g_np_slim || g_scan_ex) && g_cv_np && g_np_slim_own_flex))) {   // np_slim: the base block in FlexibleMemory first
         g_pre_gpu = alloc_flex_gpu(g_gpu_sz, g_gpu_sz);
         g_pre_gpu_phys = -1;
     }
@@ -9951,6 +9988,7 @@ static uint32_t ua_looking(uint32_t rm);   // uncap_auto.h
 static void menu_restart_io(uint64_t now);
 static void uc_io_tick(uint64_t now);   // uncap.h
 static void neo_io_tick(uint64_t now);  // neomap.h
+static void mpp_io_tick(uint64_t now);   // mempool_probe.h, further down
 static void ua_io_tick(uint64_t now);   // uncap_auto.h
 static void neo_flip(void);
 #if VCFG_DEV_REMOTE
@@ -10003,6 +10041,7 @@ static void *io_thread(void *arg)
         rs_io_tick(sceKernelGetProcessTime());   // render_scale.h, once a second: the verdict of a render mode start, Unreal 4's percentage
         uc_io_tick(sceKernelGetProcessTime());   // uncap.h: the game's own frame limit (flag LOG_DIR/uncap)
         neo_io_tick(sceKernelGetProcessTime());  // neomap.h: the places that ask "is this a Pro?" (flag LOG_DIR/neomap)
+        mpp_io_tick(sceKernelGetProcessTime());  // mempool_probe.h: the counts of the game's memory pool (flag LOG_DIR/mempool_probe)
         ua_io_tick(sceKernelGetProcessTime());   // uncap_auto.h, once a second: the game's own rate, the verdict of a start that lifts its limit
 #if VCFG_DEV_REMOTE
         wm_tick(sceKernelGetProcessTime());
@@ -12912,6 +12951,9 @@ static void vout_fg_ctx_init(uint32_t handle, int from_vout)
               from_vout ? "VideoOutSubmitFlip" : "SubmitAndFlip",
               crash_rot == 0 ? "rotated to .prev" : crash_rot > 0 ? "absent (.prev kept)" : "rotate FAILED");
     }
+#ifdef VCFG_DM_LESS
+    dml_frame120();
+#endif
     if (g_is_neo > 0) classic_memo_res_check();
     if (g_ngame < 2 && g_game_idx_hi >= 2 && g_game_idx_hi <= 8) g_ngame = g_game_idx_hi;
     if (g_safe && g_safe_never) { g_safe_done = 1; snprintf(g_inert_reason, sizeof(g_inert_reason), "INERT: SAFE GIVEN UP"); }
@@ -14908,6 +14950,7 @@ static void upsrep_note(const char *where);   // ups_report.h (dev): how often t
 #include "uncap.h"          // UNCAP: the frame limit a game puts on itself (flag LOG_DIR/uncap, off by default)
 #include "game_imports.h"   // the game's own calls of a system function, found in its image
 #include "neomap.h"         // NEOMAP: where the game asks "is this a Pro?", and a yes at one place (flags LOG_DIR/neomap, LOG_DIR/uncap "neo <k>")
+#include "mempool_probe.h"  // MEMPOOL: does the game keep its memory in a kernel memory pool, and how much of it is unused (flag LOG_DIR/mempool_probe)
 #include "uncap_auto.h"     // UNCAP AUTO: the menu row "Unlock FPS" on top of it (config key uncap_auto, off by default)
 
 int32_t sceVideoOutRegisterBuffers_hook(int32_t handle, int32_t startIndex, void *const *addresses, int32_t bufferNum, const VoAttr *attr)
@@ -16737,6 +16780,14 @@ s32 attr_public __attribute__((force_align_arg_pointer)) plugin_load(s32 argc, c
     // HFR60T (canvas_live.h): LOG_DIR/hfr60_tier, no file or "0" = off
     cv_gov_hfr60_on = beta_flag_fd(sceKernelOpen(LOG_DIR "/hfr60_tier", 0, 0), "hfr60_tier", 1);
     if (cv_gov_hfr60_on) STAGE("hfr60_tier: ON");
+#ifdef VCFG_NETPOOL
+    {
+        char t[8];
+        int has = flag_fd_text(sceKernelOpen(LOG_DIR "/scan_exact", 0, 0), t, sizeof(t));
+        g_scan_exact = beta_flag_eff(has ? t : NULL, 1, 1);
+        if (!g_scan_exact) STAGE("scan_exact: OFF (" LOG_DIR "/scan_exact)");
+    }
+#endif
     g_free60 = free60_read();
     if (g_free60) STAGE("free60: %d", g_free60);
 #ifdef LOG_DIR
@@ -17233,6 +17284,7 @@ s32 attr_public __attribute__((force_align_arg_pointer)) plugin_load(s32 argc, c
             STAGE("dev override: late_alloc active (shave_mode=%d reg_mode=%d) -> skipping all early DirectMemory allocations in plugin_load",
                   g_cfg.shave_mode, g_cfg.reg_mode);
         }
+        if (!g_bench_enabled) dml_start(m == 8 && g_canvas_mode && !g_safe_never);   // before the reserve below: it takes none then
         {
             int ss_flag = (m == 8 && !g_bench_enabled && g_canvas_mode && g_ss_memo_boot) ? g_ss_enabled : 0;
             int ss_np = 1;   // the memo is the pool's evidence (it may be armed only at frame 120, auto step 2)
@@ -17394,6 +17446,7 @@ s32 attr_public __attribute__((force_align_arg_pointer)) plugin_load(s32 argc, c
     us_boot();   // LOG_DIR/render_scale "ue" only: Unreal 4, the code that reads the render scale (ue_scale.h)
     uc_boot();   // LOG_DIR/uncap only (uncap.h)
     neo_boot();  // LOG_DIR/neomap or LOG_DIR/uncap "neo <k>" only (neomap.h)
+    if (!g_bench_enabled) mpp_boot();   // LOG_DIR/mempool_probe only, read only (mempool_probe.h)
     ua_boot();   // uncap_auto = 1 only (uncap_auto.h): after the three above, it leaves the start to them
     padhook_install();   // pad_keep.h: next to the other hooks, before the game reads the pad
 #if VCFG_DEV_REMOTE

@@ -130,6 +130,7 @@ typedef struct {
     uint64_t flex_margin;   /* FlexibleMemory left to the game */
     int have_reserve;       /* the late display reserve already holds the scanout */
     uint64_t margin;        /* np_slim (main.c): the margin beside a fresh scanout; 0 = the 4 MB */
+    int exact;              /* scan_exact (main.c): no margin at all, the scanout may take the last free block */
 } NpFitIn;
 enum { NP_FIT_NONE = 0, NP_FIT_ALL, NP_FIT_NOHIST, NP_FIT_HIST };
 
@@ -138,6 +139,7 @@ static int np_dm_fits(const NpFitIn *in, uint64_t rest)
 {
     rest += in->own;
     if (in->have_reserve) return in->dm_64k >= rest;
+    if (in->exact) return in->dm_big >= in->scan + rest;
     return in->dm_big >= in->scan + (in->margin ? in->margin : 0x400000u) && in->dm_big >= in->scan + rest;
 }
 

@@ -78,9 +78,10 @@ static char g_title_id[16] = "CUSA00001", g_cv_fail_tag[64], g_mem_plan_str[24];
 static size_t g_cv_fail_need, g_cv_fail_free, g_cv_fail_short;
 static uint32_t g_cv_short_10th_mb, g_flips = 120, g_bw = 1920, g_bh = 1080;
 static volatile int g_is_neo;
-static int g_auto_canvas = 1, g_canvas_mode = 1, g_safe_done, g_auto_np_tried, g_auto_np_waiting, g_np_slim = 1, g_np_slim_own_flex,
+static int g_auto_canvas = 1, g_canvas_mode = 1, g_safe_done, g_auto_np_tried, g_auto_np_waiting, g_np_slim = 1, g_np_slim_own_flex, g_scan_exact = 0 /* its own suite: test_scan_exact */, g_scan_ex,
            g_ss_scan_short, g_cv_720, g_safe_active, planner = 1, sysflex_on = 1, res_plan_on = 1, sf_pass_v = 1, scan_refused_v, stages;
 static void *g_pre_mem; static size_t g_pre_size;
+static void *np_slim_ctl_flex(size_t a, size_t b) { (void)a; (void)b; return 0; } static void *(*cv_ctl_flex_fn)(size_t, size_t);
 static uint64_t g_cv_np_scan;
 static int g_ups_pool_want; static uint64_t g_ups_pool_va;   // UPSCALE front, SHARED: test_upscale_stage.py part G
 static uint64_t np_ups_place(const NpPlan *pl, uint64_t va, uint64_t size, uint64_t bytes) { (void)pl; (void)va; (void)size; (void)bytes; return 0; }

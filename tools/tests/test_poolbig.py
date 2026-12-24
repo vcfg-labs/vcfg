@@ -206,7 +206,10 @@ def static_checks():
     # control + base in FlexibleMemory) and sysflex (bff7c49: the thread function) changed it on purpose. What poolbig
     # needs of it: the plan and the three forms are BASE's, np_dm_fits is BASE's while np_slim gives no margin
     base_h = show(BASE, "classic/source/netpool.h")
-    now_h = tn.NP_H.replace("(in->margin ? in->margin : 0x400000u)", "0x400000u")
+    # scan_exact (2026-12-24): one more way to fit, asked only by canvas_np_choose with in.exact set (test_scan_exact.py)
+    exact = "    if (in->exact) return in->dm_big >= in->scan + rest;\n"
+    assert tn.NP_H.count(exact) == 1
+    now_h = tn.NP_H.replace("(in->margin ? in->margin : 0x400000u)", "0x400000u").replace(exact, "")
     for a in ("static void np_plan(", "static void np_plan_at(", "static int np_dm_fits(", "static int np_fit("):
         assert tn.between(now_h, a, "\n}\n") == tn.between(base_h, a, "\n}\n"), a + " differs from " + BASE
     choose = tn.between(m, "static int canvas_np_choose(size_t one)", "// Once per launch, after the activation")

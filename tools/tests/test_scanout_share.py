@@ -288,7 +288,10 @@ def static_checks():
     off = now
     for new, old in (("(!g_pre_mem || g_ss_held) && g_cfg.shave_mode != 1", "!g_pre_mem && g_cfg.shave_mode != 1"),
                      ("CV_BOOT_RESERVE - ((g_ss_held && g_pre_mem) ? g_pre_size : 0u);", "CV_BOOT_RESERVE;"),
-                     ("                // scanout_share: the scanout part of the budget is already held (g_pre_mem), only the rest is reported\n", "")):
+                     ("                // scanout_share: the scanout part of the budget is already held (g_pre_mem), only the rest is reported\n", ""),
+                     # dm_less.h (2026-12-24): the end the title was told stands for the true one after the way back; without
+                     # the flag dml_end returns what it gets (test_dm_less.py)
+                     ("    if (!own_alloc_now()) e = (off_t)dml_end((long)e);\n", "")):
         assert off.count(new) == 1, new
         off = off.replace(new, old)
     off = off.replace("if (!own_alloc_now())", "if (!g_own_alloc)").replace("if (!own_alloc_now() &&", "if (!g_own_alloc &&")
