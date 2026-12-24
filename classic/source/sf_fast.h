@@ -234,6 +234,40 @@ static void sff_ps4_log(const char *line) { np_logf("%s", line); }
 static const SffOps g_sff_ops = { sf_ps4_map, ph_ps4_unmap, sff_ps4_type_prot, sff_ps4_batch_type, sff_ps4_own, sff_ps4_vq, ph_ps4_flex,
                                   ph_ps4_cache_flush, sff_ps4_log };
 
+// Memory of the title exchanged for the system's at the same address: 0 = done. What still points there finds memory, not a hole, and the
+// title has its FlexibleMemory back. MAP_FIXED takes the old mapping away before it knows whether there is new memory (debug_hooks.h,
+// map_flex_aligned), so the same length is mapped and unmapped elsewhere first, and nobody may be using va.
+static int sff_swap(void *va, uint64_t len, uint64_t hint)
+{
+    void *a = NULL;
+    int rc = sf_ps4_map(&a, len, 0x33, hint);
+    if (rc || !a) return rc ? rc : -1;
+    ph_ps4_unmap(a, len);
+    a = va;
+    rc = g_sf_map_fn(&a, (size_t)len, 0x33, 0x10 /*MAP_FIXED*/, SF_NAME);
+    if (rc == 0 && a != va) { ph_ps4_unmap(a, len); rc = -2; }
+    return rc;
+}
+// Once behind an own pool, on 1 MB that nothing knows: does that work here, and does the title get its memory back? 1 = yes.
+static int sff_swap_works(uint64_t hint)
+{
+    void *p = NULL;
+    int seen = 0, rc = 0;
+    if ((!g_sf_map_fn && !sf_ps4_resolve(&rc)) || sff_get(&g_sff_ops, SFF_OWN, &p, SFF_PIECE, hint, &seen) != 0) {
+        np_logf("own pool: whether it can go back is not known (0x%08x)", (unsigned)rc);
+        return 0;
+    }
+    int64_t f0 = ph_ps4_flex();
+    rc = sff_swap(p, SFF_PIECE, hint);
+    int64_t f1 = ph_ps4_flex();
+    int look = sff_look(&g_sff_ops, p, SFF_PIECE, 0, "exchanged");
+    int ok = rc == 0 && look > 0 && f1 - f0 >= (int64_t)(SFF_PIECE / 2u);
+    np_logf("own pool: a piece exchanged at its address: 0x%08x, FlexibleMemory of the title %lld -> %lld KB: %s", (unsigned)rc,
+            (long long)(f0 >> 10), (long long)(f1 >> 10), ok ? "the pool can go back" : look < 0 ? "a HOLE is left, the pool stays" : "the pool stays");
+    ph_ps4_unmap(p, SFF_PIECE);
+    return ok;
+}
+
 // The way that gave the pool, or -1 (also without the flag file): the caller maps it as before. sf_ps4_resolve has run.
 static int sff_pool(void **va, uint64_t len, uint64_t hint)
 {

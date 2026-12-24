@@ -184,7 +184,8 @@ def main():
     th = sf_h[sf_h.find("static void *sfp_thread(void *arg)"):]
     check(0 < th.find("g_sfp.src = 0;") < th.find("return np_thread(arg);"),
           "sysflex refused: src cleared, then the physhm service on the same thread")
-    op = sf_h[sf_h.find("static int sfp_open("):sf_h.find("static void *sfp_thread(")]
+    op = sf_h[sf_h.find("static int sfp_open("):]
+    op = op[:op.find("\n}\n")]   # the function alone: own_watch and own_give_back stand behind it now
     check(op.find('"sysflex");') > op.rfind("return 0;"), "sfp_open: plan string sysflex only after every failure exit")
     check("in-process pool (no creator)" in np_h and "if (g_np_thread_fn != np_thread)" in np_h,
           "np_start log names no creator for the sysflex pool")

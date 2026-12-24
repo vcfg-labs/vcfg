@@ -1442,7 +1442,7 @@ static int g_dm_no_flex = 0;
 // counts them in game DirectMemory when FlexibleMemory holds them; 3. the np720 scanout goes on the 64 KB grid instead
 // of 2 MB (VideoOut 64 KB alignment unproven: logged). 0: every rule as before.
 static int g_np_slim = 0;
-// scan_exact (on; "0" in LOG_DIR/scan_exact = off): a scanout that fits beside the pool only to the byte. The hook on
+// scan_exact (LOG_DIR/scan_exact "1"; no file or "0" = off): a scanout that fits beside the pool only to the byte. The hook on
 // AvailableDirectMemorySize lets a title leave exactly 8 MB for it, and then the fit asked for 8.25 (np_slim) or 12: 17 of 107
 // refused starts in the testers' boot logs stood there, or had their 8 MB on the 64 KB grid only (2026-12-24). So when nothing else
 // fits: no margin, the 64 KB grid (VideoOut takes such addresses from the titles), control + base in FlexibleMemory when it holds
@@ -1451,8 +1451,11 @@ static int g_np_slim = 0;
 // Control + base are 256 KB: 4 MB of FlexibleMemory beside them are enough, not the 8 MB of the weights' block. Titles with 4.25 to
 // 8.25 MB at frame 120 took at most 2 MB more later and never went below 3 (22 starts, 10 titles, up to 3789 s). One of them stood
 // with exactly 8.0 MB of DirectMemory and missed by these 256 KB (console, 2026-12-24).
+// Off by default: a title that asks for DirectMemory later gets a refusal where it had 8 MB, and in canvas mode nothing gives the scanout
+// back (crisis_release_mid_reserve). Without it a first start has the 720p frame or none, and the next one the reserve (scanout_share),
+// which the title knows from its own start on.
 #define SCAN_EXACT_FLEX 0x400000u
-static int g_scan_exact __attribute__((unused)) = 1;
+static int g_scan_exact __attribute__((unused)) = 0;
 static int g_scan_ex __attribute__((unused)) = 0;   // canvas_np_choose: this start takes its scanout that way
 #define NP_SLIM_MARGIN 0x40000u
 // the netpool canvas layout is active (g_cv_np, set by canvas_np_choose) AND the flag: only then the small margin
@@ -5022,6 +5025,18 @@ static int ss_on_refuse(const char *why)
     }
     return g_ss_refused;
 }
+/* The canvas runs, but with the 1280x720 generated frame, because only the 1080p one did not fit beside the pool. That is no refusal, so
+   nothing was learned from it and the title stayed at 720p for good: the same memo, and the next start has the reserve. */
+static void ss_on_720(void)
+{
+    if (!g_cv_720 || g_ss_held || ss_refuse_step(g_ss_enabled, g_canvas_mode, g_ss_memo_boot, g_ss_scan_short, 1) != SS_WRITE_EARLY ||
+        g_is_neo > 0 || ss_early_hopeless(g_ss_load_measured, g_ss_load_free_2m)) return;
+    char line[128];
+    snprintf(line, sizeof(line), "720p frame: the 1080p scanout did not fit (free 64K 0x%zx 2M 0x%zx)\n", dm_avail(0x10000u), dm_avail(0x200000u));
+    ss_memo_write(line);
+    STAGE("scanout_share: frame %u: the canvas runs with the 720p frame -> wrote " LOG_DIR "/scanout-%s.early: the next start takes the "
+          "8 MB display reserve in plugin_load and gets the 1080p one", g_flips, g_title_id);
+}
 static void ss_take_reserve(void)
 {
     size_t dm_sz = sceKernelGetDirectMemorySize();
@@ -6854,13 +6869,13 @@ static int mem_pool_step2(void)
     in.avail.sysflex = sfp_avail();
     in.avail.flex = np_flex_avail();
     in.physhm = !lost && !nopool && np_pool_present();
-    in.own_on = g_np_fb && !nopool && !((g_mem_struck >> MEM_SYSFLEX) & 1u);
+    in.own_on = g_np_fb && !nopool && !((g_mem_struck >> MEM_SYSFLEX) & 1u) && !own_marked();
     in.slow_ok = in.sf_on && sfp_slow_asked();
     MpOut o = mp_place(&in);
     if (g_np_fb && o.where != MP_OWN && o.where != MP_PHYSHM && !nopool)
         STAGE("safe mode frame %u: no fast pool for %s: the creator did not come, FlexibleMemory %zu MB of the %u + %u MB an own pool needs%s",
               g_flips, g_title_id, (size_t)in.avail.flex >> 20, (unsigned)(SFP_BYTES >> 20), (unsigned)(MP_OWN_SPARE >> 20),
-              in.own_on ? "" : " (own pool struck by a crash)");
+              in.own_on ? "" : " (not again: an earlier start crashed or ran low with it)");
     if (o.where != MP_SYSFLEX && o.where != MP_OWN) {   // the physhm pool or none: HEAD's step 2 with its STAGE lines
         if (!np_auto_step2_defer()) return 0;
         mem_plan_note("physhm", o.why, in.need);
@@ -7568,6 +7583,7 @@ static void safe_try_activate(uint32_t handle)
             memset(m, 0, need);
             g_pre_mem = m; g_pre_size = need; g_pre_mem_phys = ph;
             nm = 1;
+            g_mem_tight = 1;   // the overlay then takes its small bitmaps, not all of them, out of the FlexibleMemory that is left
         }
         STAGE("scan_exact: scanout 0x%zx on the 64 KB grid -> %p phys 0x%lx; free now 64K 0x%zx", need, (void *)m, m ? ph : 0L, dm_avail(0x10000u));
     }
@@ -10057,6 +10073,9 @@ static void *io_thread(void *arg)
         rs_io_tick(sceKernelGetProcessTime());   // render_scale.h, once a second: the verdict of a render mode start, Unreal 4's percentage
         uc_io_tick(sceKernelGetProcessTime());   // uncap.h: the game's own frame limit (flag LOG_DIR/uncap)
         neo_io_tick(sceKernelGetProcessTime());  // neomap.h: the places that ask "is this a Pro?" (flag LOG_DIR/neomap)
+#ifdef VCFG_NETPOOL
+        own_watch(sceKernelGetProcessTime());    // sysflex.h: what an own pool leaves the game
+#endif
         mpp_io_tick(sceKernelGetProcessTime());  // mempool_probe.h: the counts of the game's memory pool (flag LOG_DIR/mempool_probe)
         ua_io_tick(sceKernelGetProcessTime());   // uncap_auto.h, once a second: the game's own rate, the verdict of a start that lifts its limit
 #if VCFG_DEV_REMOTE
@@ -13016,6 +13035,9 @@ static void vout_fg_ctx_init(uint32_t handle, int from_vout)
        (unsigned)g_attr.tilingMode, (unsigned)(g_attr.tilingMode == 0 ? 10u : 8u), (unsigned)VOV_NBUF);
     tile_load();
     lg("tile index: override %d, sweep %d (sweep default off; L3 + D-pad Left/Right changes the index in game)\n", (int)g_tile_override, (int)g_tile_sweep);
+#ifdef VCFG_DM_LESS   // the test harnesses of this function have no scanout_share
+    if (g_safe_active) ss_on_720();
+#endif
     if (g_inject_on >= 6 && mbufs_ready(handle)) mon_start();
 #if VCFG_DEV_REMOTE
     io_start();   // dev: remote.txt is polled on the io thread even when injection is off
@@ -16800,8 +16822,8 @@ s32 attr_public __attribute__((force_align_arg_pointer)) plugin_load(s32 argc, c
     {
         char t[8];
         int has = flag_fd_text(sceKernelOpen(LOG_DIR "/scan_exact", 0, 0), t, sizeof(t));
-        g_scan_exact = beta_flag_eff(has ? t : NULL, 1, 1);
-        if (!g_scan_exact) STAGE("scan_exact: OFF (" LOG_DIR "/scan_exact)");
+        g_scan_exact = beta_flag_eff(has ? t : NULL, 0, 1);
+        if (g_scan_exact) STAGE("scan_exact: ON (" LOG_DIR "/scan_exact)");
     }
 #endif
     g_free60 = free60_read();

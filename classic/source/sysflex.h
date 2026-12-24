@@ -37,6 +37,10 @@ typedef struct {
    24 MB to spare one would have, with 32 none, for three titles more (tester logs, sessions up to 3 h) */
 #define MP_OWN_SPARE 0x3000000ull
 static inline int own_room(int64_t flex, uint64_t need) { return flex >= 0 && (uint64_t)flex >= need + MP_OWN_SPARE; }
+/* own pool held: the title runs out. The pool goes back and this start is native from then on; the next ones do without it (own_watch).
+   None of the 215 starts above would have come under 24 MB */
+#define MP_OWN_LOW 0x1000000ull
+static inline int own_low(int64_t flex) { return flex >= 0 && (uint64_t)flex < MP_OWN_LOW; }
 
 typedef struct { int where; const char *why; } MpOut;
 
@@ -95,6 +99,7 @@ static inline int sf_ok_pass(const char *t, size_t *budget)
 static struct {
     int src;              /* 1: this launch's g_np pool is made in this process (cleared when sfp_open fails) */
     int own;              /* 1: of physhm, paid by the title's FlexibleMemory; 0: of system flexible memory */
+    int can_back;         /* own: its memory can be exchanged for the system's at the same address (sff_swap_works) */
     int physhm_after;     /* the physhm pool is the fallback when the sysflex map fails */
     int ok_read;          /* sysflex.ok read once */
     int pass;
@@ -197,7 +202,67 @@ static int sfp_open(char *fail, size_t fail_n)
     np_logf("MEMPLAN canvas where=sysflex why=dm short, sysflex PASS need=0x%llx sysflex=%zuK",
             (unsigned long long)SFP_BYTES, sfp_avail() >> 10);
     __atomic_store_n(&n->st, NP_READY, __ATOMIC_RELEASE);
+    if (paid) g_sfp.can_back = sff_swap_works(hint);
     return 1;
+}
+
+static void own_mark_path(char *p, size_t n) { snprintf(p, n, LOG_DIR "/ownpool-%s.low", g_title_id); }
+static int own_marked(void)   // an earlier start ran low; holds for the version that wrote it (busy_memo.h, mark_holds)
+{
+    char p[80], t[96];
+    own_mark_path(p, sizeof(p));
+    return ph_ps4_read_text(p, t, (int)sizeof(t)) > 0 && mark_holds(t, VCFG_TRACE_VERSION);
+}
+// The title's memory goes back, step by step (io thread, own_watch): 0 = go on next time, 1 = over. First the canvas stops for the session
+// (cv_fault 1, as after a frame the GPU never finished); when nothing of ours is on the GPU any more, a second later, the memory is
+// exchanged. The addresses stay valid for whatever still reads them.
+static int own_give_back(uint64_t now)
+{
+    static uint64_t stopped;
+    Np *n = &g_np;
+    if (!g_sfp.can_back || g_ups_pool_va) {   // the upscaler's picture lies in the pool: every real frame uses it
+        STAGE("own pool: it cannot go back (%s)", g_sfp.can_back ? "the upscaler uses it" : "no exchange on this system");
+        return 1;
+    }
+    if (!stopped) {
+        stopped = now;
+        __atomic_store_n(&cv_fault, 1, __ATOMIC_RELEASE);
+        STAGE("own pool: frame generation stops for this session, the title gets its %u MB back", (unsigned)(SFP_BYTES >> 20));
+        return 0;
+    }
+    if (now - stopped < 1000000ull || canvas_release_blocked() || __atomic_load_n(&g_fg_submitting, __ATOMIC_SEQ_CST)) return 0;
+    int64_t f0 = ph_ps4_flex();
+    int rc = sff_swap(n->vg, SFP_BYTES, 0);
+    int64_t f1 = ph_ps4_flex();
+    if (rc == 0) {
+        g_sfp.own = 0;
+        g_sf_kb = (int)(SFP_BYTES >> 10);
+    }
+    STAGE("own pool: exchanged 0x%08x, FlexibleMemory of the title %lld -> %lld KB", (unsigned)rc, (long long)(f0 >> 10), (long long)(f1 >> 10));
+    return 1;
+}
+// io thread, twice a second while an own pool is held: the least FlexibleMemory the title has left beside it.
+static void own_watch(uint64_t now)
+{
+    static uint64_t next;
+    static int64_t least = INT64_MAX;
+    static int low;   // 1 = it goes back, 2 = that is over
+    if (!g_sfp.src || !g_sfp.own || now < next || __atomic_load_n(&g_np.st, __ATOMIC_ACQUIRE) != NP_READY) return;
+    next = now + 500000ull;
+    if (low == 1 && own_give_back(now)) low = 2;
+    int64_t f = ph_ps4_flex();
+    if (f < 0 || f >= least) return;
+    if (least == INT64_MAX || f / 0x800000 != least / 0x800000)
+        np_logf("own pool: the title has %lld MB of FlexibleMemory left, the least so far (frame %u)", (long long)(f >> 20), g_flips);
+    least = f;
+    if (low || !own_low(f)) return;
+    char p[80], t[96];
+    own_mark_path(p, sizeof(p));
+    snprintf(t, sizeof(t), "own pool: %lld KB of FlexibleMemory left at frame %u v=%s\n", (long long)(f >> 10), g_flips, VCFG_TRACE_VERSION);
+    low = 1;
+    int rc = ph_ps4_write_text(p, t);
+    STAGE("own pool: %s has only %lld KB of FlexibleMemory left at frame %u -> no own pool from the next start on%s", g_title_id,
+          (long long)(f >> 10), g_flips, rc ? " (the mark could not be written)" : "");
 }
 
 static void *sfp_thread(void *arg)
