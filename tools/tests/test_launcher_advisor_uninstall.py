@@ -412,6 +412,13 @@ static FILE *test_fopen(const char *path, const char *mode)
     return fopen(mpath, mode);
 }}
 
+// path_state (is a file there, or proven absent) must look at the sandbox too
+static int test_stat(const char *path, struct stat *sb)
+{{
+    char buf[1024];
+    return stat(test_map_path(path, buf, sizeof(buf)), sb);
+}}
+
 static int test_remove(const char *path)
 {{
     if (path && strncmp(path, "/data/", 6) != 0 && strncmp(path, "/app0/", 6) != 0) {{
@@ -588,6 +595,7 @@ static void present(const uint32_t *px)
 }}
 
 #define fopen test_fopen
+#define stat(path, sb) test_stat(path, sb)
 #define remove test_remove
 #define rmdir test_rmdir
 #define rename test_rename
@@ -1685,6 +1693,17 @@ def test_save_keeps_safe_mode_of_games_not_switched_on(h: LauncherHarness) -> No
         assert not state.exists(), "OFF -> ON must forget safe mode"
 
 
+def test_unreadable_plugins_ini_is_not_replaced(h: LauncherHarness) -> None:
+    """A plugins.ini that is there but cannot be read (here: larger than read_all takes) is left alone."""
+    with Sandbox(h) as sb:
+        sb.select_game("CUSA91234", experimental=True)
+        ini = sb.goldhen / "plugins.ini"
+        with open(ini, "wb") as f:
+            f.write(b"[default]\n/data/GoldHEN/plugins/game_patch.prx\n")
+            f.truncate(49 << 20)
+        assert h.lib.harness_do_ini(ctypes.byref(sb.app), 1) != 0
+        assert ini.stat().st_size == 49 << 20, "the unreadable plugins.ini was replaced"
+
 def test_reset_and_advice_clear_b30_shq_and_auto_preserves_post_mid_3(h: LauncherHarness) -> None:
     """Task T5.3 (Risk 2):
     - do_reset_dev and do_apply_advice must reset below30 (b30) and shallow_queue (shq).
@@ -2389,6 +2408,7 @@ def main() -> int:
         test_do_apply_advice_removes_adapt_ini_on_manual_mode(h)
         test_app_keeps_the_games_menu_settings(h)
         test_save_keeps_safe_mode_of_games_not_switched_on(h)
+        test_unreadable_plugins_ini_is_not_replaced(h)
         test_inert_checked_before_safe_state_and_safe_no_work_mem(h)
         test_no_false_is_2b_log_on_3buf_games_with_splash_num2(h)
         test_advisor_ui_labels_for_zero_shave_and_reg_mode(h)

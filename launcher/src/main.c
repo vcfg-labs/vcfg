@@ -2357,7 +2357,10 @@ static void dm_diag_flags(void)
 static int do_ini(App *a, int install)
 {
     size_t n = 0; unsigned char *ini = read_all(INI, &n);
-    if (!ini) { ini = (unsigned char *)strdup(""); n = 0; }
+    // Only a plugins.ini that is PROVEN absent may be written from nothing: one that is there and cannot be read (mode,
+    // I/O error, no memory) holds the user's other plugins and has no backup yet.
+    if (!ini && path_state(INI) == 0) { ini = (unsigned char *)strdup(""); n = 0; if (!ini) return -1; }
+    else if (!ini) { addlog(a, "CANNOT READ PLUGINS.INI - NOTHING CHANGED"); return -1; }
     else { char bk[128]; snprintf(bk, sizeof(bk), INI ".vcfg_backup_%lld", (long long)time(NULL)); if (write_all(bk, ini, n)) { free(ini); addlog(a, "CANNOT BACK UP PLUGINS.INI"); return -1; } }
     build_map(a);
 #ifdef VCFG_DM_DIAG
