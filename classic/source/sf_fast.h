@@ -321,6 +321,12 @@ static int sff_spare_make(void)   // 1 = the pool can go back
     return ok;
 }
 
+static void sff_spare_close(void)   // views that are there keep its memory
+{
+    if (g_sff_spare >= 0) ph_ps4_close(g_sff_spare);
+    g_sff_spare = -1;
+}
+
 // The way that gave the pool, or -1 (also without the flag file): the caller maps it as before. sf_ps4_resolve has run.
 static int sff_pool(void **va, uint64_t len, uint64_t hint)
 {

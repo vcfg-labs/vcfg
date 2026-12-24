@@ -247,9 +247,17 @@ static int own_give_back(uint64_t now)
     int rc = sff_lay(&g_sff_ops, g_sff_spare, n->vg, SFP_BYTES, &at);
     if (rc && ++tries < 10) return 0;
     if (rc == 0) g_sfp.back = 1;
+    sff_spare_close();
     STAGE("own pool: %s at 0x%llx of 0x%llx (0x%08x), FlexibleMemory of the title %lld -> %lld KB", rc ? "refused, it stays, frame generation stays off"
           : "its memory went back", (unsigned long long)at, (unsigned long long)SFP_BYTES, (unsigned)rc, (long long)(f0 >> 10), (long long)(ph_ps4_flex() >> 10));
     return 1;
+}
+// io thread, right before the program is replaced by its next start (menu_restart.h): no fd of ours goes along. The pool cannot go back after that,
+// which matters only when the system refuses the start.
+static void own_restarts(void)
+{
+    g_sfp.can_back = 0;
+    sff_spare_close();
 }
 // io thread, twice a second while an own pool is held: the least FlexibleMemory the title has left beside it.
 static void own_watch(uint64_t now)

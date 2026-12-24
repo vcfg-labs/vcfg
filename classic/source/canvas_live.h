@@ -2598,8 +2598,9 @@ static void canvas_retry_check(void)
     if (sceKernelGetProcessTime() - cv_fault_t < (2000000ull << cv_retries)) return;
     uint32_t ps = cv_pending_seq;
     if (!ps || (cv_label && *cv_label == ps)) {
+        int two = 2;
+        if (!__atomic_compare_exchange_n(&cv_fault, &two, 0, 0, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) return;   // 1 meanwhile: an own pool is going back
         cv_retries++;
-        __atomic_store_n(&cv_fault, 0, __ATOMIC_RELEASE);
         canvas_invalidate();
         lg("CANVAS: retry %u/%u after the submit failure (the failed canvas frame finished on the GPU)\n", cv_retries,
            CV_RETRY_MAX);
@@ -5037,7 +5038,7 @@ static void canvas_submit_error(int32_t status)
         lg("CANVAS: submit failed 0x%08x, native until a retry in %u s (if the canvas frame finishes on the GPU)\n",
            (unsigned)status, (unsigned)(2u << cv_retries));
         cv_fault_t = sceKernelGetProcessTime();
-        __atomic_store_n(&cv_fault, 2, __ATOMIC_RELEASE);
+        __atomic_compare_exchange_n(&cv_fault, &fcur, 2, 0, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE);   // a 1 that came meanwhile stays
     } else {
         lg("CANVAS: submit failed 0x%08x, native only\n", (unsigned)status);
         lg("CANVAS: no retry after the submit failure (%u retries used): native only for this session\n", cv_retries);

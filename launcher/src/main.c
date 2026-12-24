@@ -861,6 +861,16 @@ static void crash_plugin_version(const unsigned char *b, size_t n, char *out, si
 // Installed plugin version ("" = unknown). Set at startup and by the update check; not the launcher version.
 static char g_plugin_ver[32];
 static long file_mtime(const char *p) { struct stat st; return stat(p, &st) == 0 ? (long)st.st_mtime : 0; }
+// adapt-<TITLE>.ini holds what the plugin has learned about a game, and it helps the game, unless it is this: FG off after failed starts.
+static int adapt_gave_up(const char *id)
+{
+    char path[112]; size_t n = 0;
+    snprintf(path, sizeof(path), CFGDIR "/adapt-%s.ini", id);
+    unsigned char *b = read_all(path, &n);
+    int bad = b && (ini_int((const char *)b, "framegen", 1) == 0 || ini_int((const char *)b, "oom_fg_off", 0) > 0);
+    free(b);
+    return bad;
+}
 // A failure memo the plugin keeps for a game: strikes, a no-pool mark, a state file that still says "failed", or an
 // adapt file that switched FG off after failed starts.
 static int game_fail_memo(const char *id)
@@ -878,12 +888,18 @@ static int game_fail_memo(const char *id)
     unsigned char *b = read_all(path, &n);
     int bad = b && (ini_int((const char *)b, "boot_pending", 0) > 0 || ini_int((const char *)b, "fail_count", 0) > 0);
     free(b);
-    if (bad) return 1;
-    snprintf(path, sizeof(path), CFGDIR "/adapt-%s.ini", id);
-    b = read_all(path, &n);
-    bad = b && ini_int((const char *)b, "framegen", 1) == 0;
+    return bad || adapt_gave_up(id);
+}
+// rmode-, uncap-, pad-<TITLE>.txt: what the plugin has found for this game, or, with "none 1", that it has given up.
+static const char *const k_note[] = { "rmode", "uncap", "pad" };
+static int note_gave_up(const char *note, const char *id)
+{
+    char path[112]; size_t n = 0;
+    snprintf(path, sizeof(path), CFGDIR "/%s-%s.txt", note, id);
+    unsigned char *b = read_all(path, &n);
+    int none = b && strstr((const char *)b, " none 1 ") != NULL;
     free(b);
-    return bad;
+    return none;
 }
 // The plugin has given up on something in a game that runs: "Render scale", "Unlock FPS" or keeping the menu's buttons from the game (rmode-, uncap-, pad-<TITLE>.txt,
 // "none 1"), the 1080p generated frame (scanout-<TITLE>.lost), memory of the game's own for it (ownpool-<TITLE>.low). Not a failure of the game, but RETRY can make it look again.
@@ -894,16 +910,8 @@ static int menu_row_gave_up(const char *id)
     if (file_exists(mark)) return 1;
     snprintf(mark, sizeof(mark), CFGDIR "/ownpool-%s.low", id);
     if (file_exists(mark)) return 1;
-    static const char *const k_note[] = { "rmode", "uncap", "pad" };
-    int none = 0;
-    for (int i = 0; i < 3 && !none; i++) {
-        char path[112]; size_t n = 0;
-        snprintf(path, sizeof(path), CFGDIR "/%s-%s.txt", k_note[i], id);
-        unsigned char *b = read_all(path, &n);
-        none = b && strstr((const char *)b, " none 1 ") != NULL;
-        free(b);
-    }
-    return none;
+    for (int i = 0; i < 3; i++) if (note_gave_up(k_note[i], id)) return 1;
+    return 0;
 }
 static void refresh_dev_status(Game *g)
 {
@@ -1722,7 +1730,8 @@ static void do_reset_dev(App *a)
     snprintf(a->status, sizeof(a->status), "AUTO (ALGORITHM) RESTORED FOR %s", g->id);
     addlog(a, a->status);
 }
-// R3: forget the plugin's failure notes of the selected game so it tries again. Settings (config-, tile_) stay.
+// R3: forget the plugin's failure notes of the selected game so it tries again. Settings (config-, tile_) stay. So does what the plugin has
+// found and what works (Render scale, Unlock FPS, the healed start), unless the last start crashed or ended too early: then it may be the reason.
 static void do_retry_game(App *a)
 {
     if (!a->ngames) return;
@@ -1733,15 +1742,22 @@ static void do_retry_game(App *a)
         return;
     }
     static const char *const k_gone[] = {
-        "safe-%s.state", "safe-%s.boot", "regdefer-%s", "adapt-%s.ini", "state-%s.ini", "classic-%s.auto",
+        "safe-%s.state", "safe-%s.boot", "regdefer-%s", "state-%s.ini", "classic-%s.auto",
         "late60-%s.strike", "camvec-%s.strike", "pro_try-%s.strike", "pro_cls-%s.strike", "netpool-%s.nopool",
-        "netpool_scan-%s.refused", "scanout-%s.miss", "scanout-%s.lost", "ownpool-%s.low", "early-%s.strike", "rmode-%s.txt", "uncap-%s.txt", "pad-%s.txt" };
+        "netpool_scan-%s.refused", "scanout-%s.miss", "scanout-%s.lost", "ownpool-%s.low", "early-%s.strike" };
     Game *g = &a->games[a->sel];
     char path[128], fmt[64], prev[128];
+    const int died = g->dev.has_crash || g->dev.safe_state >= 2;
     int left = 0;
     for (size_t i = 0; i < sizeof(k_gone) / sizeof(k_gone[0]); i++) {
         snprintf(fmt, sizeof(fmt), CFGDIR "/%s", k_gone[i]);
         snprintf(path, sizeof(path), fmt, g->id);
+        if (file_exists(path) && remove(path) != 0) left++;
+    }
+    for (int i = 0; i < 4; i++) {
+        if (i < 3) snprintf(path, sizeof(path), CFGDIR "/%s-%s.txt", k_note[i], g->id);
+        else snprintf(path, sizeof(path), CFGDIR "/adapt-%s.ini", g->id);
+        if (!died && !(i < 3 ? note_gave_up(k_note[i], g->id) : adapt_gave_up(g->id))) continue;
         if (file_exists(path) && remove(path) != 0) left++;
     }
     snprintf(path, sizeof(path), CFGDIR "/crash-%s.txt", g->id);
