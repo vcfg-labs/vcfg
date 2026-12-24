@@ -233,6 +233,17 @@ int main(void)
     kernel_block(0x136200000L, 0x600000);
     ASSERT(g_stage_alias == 1 && g_shaves[0].orig_len == 0x15200000);
 
+    /* 2d2. another thread's scan claims the slot this thread has just added: the record goes to the next slot and
+       the other thread's claim stays. */
+    reset("CUSA00000", 0);
+    {
+        uint32_t at = g_flex_vmap_n;
+        g_flex_vmap[at].va_start = 0x700000000UL;
+        record_flex_vmap_ex((void *)0x900000000UL, 0x100000, 0x200000000L, 3, 0, 0, 0, 0);
+        ASSERT(g_flex_vmap[at].va_start == 0x700000000UL && g_flex_vmap[at].va_end == 0);
+        ASSERT(flex_find(0x900000000UL, 0x900100000UL) == (int)at + 1 && g_flex_vmap_n == at + 2);
+    }
+
     /* 2e. the shaved arena was already mapped with its tail on FlexibleMemory when a kernel block lands in the tail:
        the flex VA over the cut part stays mapped (the game's arena uses it) but leaves the phys keying. A release /
        tail-sub of the game's real block never unmaps it; the arena's full release (Case A) unmaps all of it. */

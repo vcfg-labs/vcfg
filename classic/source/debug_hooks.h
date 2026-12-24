@@ -397,10 +397,15 @@ static void record_flex_vmap_ex(void *va, size_t len, long phys, int prot, int t
             return;
         }
     }
-    if (n >= FLEX_VMAP_MAX) return;
-    uint32_t idx = __atomic_fetch_add(&g_flex_vmap_n, 1u, __ATOMIC_ACQ_REL);
+    uint32_t idx;
+    uintptr_t none;
+    do {   // a new slot is claimed like a free one: another thread's scan above may already see it
+        if (__atomic_load_n(&g_flex_vmap_n, __ATOMIC_ACQUIRE) >= FLEX_VMAP_MAX) return;
+        idx = __atomic_fetch_add(&g_flex_vmap_n, 1u, __ATOMIC_ACQ_REL);
+        none = 0;
+    } while (idx < FLEX_VMAP_MAX &&
+             !__atomic_compare_exchange_n(&g_flex_vmap[idx].va_start, &none, vs, 0, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE));
     if (idx < FLEX_VMAP_MAX) {
-        g_flex_vmap[idx].va_start = vs;
         g_flex_vmap[idx].va_end = ve;
         g_flex_vmap[idx].phys_start = phys;
         g_flex_vmap[idx].prot = prot;
