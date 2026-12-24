@@ -1442,6 +1442,14 @@ static int g_dm_no_flex = 0;
 // counts them in game DirectMemory when FlexibleMemory holds them; 3. the np720 scanout goes on the 64 KB grid instead
 // of 2 MB (VideoOut 64 KB alignment unproven: logged). 0: every rule as before.
 static int g_np_slim = 0;
+// scan_exact (on; "0" in LOG_DIR/scan_exact = off): a scanout that fits beside the pool only to the byte. The hook on
+// AvailableDirectMemorySize lets a title leave exactly 8 MB for it, and then the fit asked for 8.25 (np_slim) or 12: 17 of 107
+// refused starts in the testers' boot logs stood there, or had their 8 MB on the 64 KB grid only (2026-12-24). So when nothing else
+// fits: no margin, the 64 KB grid (VideoOut takes such addresses from the titles), control + base in FlexibleMemory when it holds
+// them. The title keeps nothing free behind it, as in every reserved start (scanout_share); of 51 titles with less than 32 MB one
+// took DirectMemory later, 1.8 MB ([pool] lines, up to five hours). One buffer: x2.
+static int g_scan_exact __attribute__((unused)) = 1;
+static int g_scan_ex __attribute__((unused)) = 0;   // canvas_np_choose: this start takes its scanout that way
 #define NP_SLIM_MARGIN 0x40000u
 // the netpool canvas layout is active (g_cv_np, set by canvas_np_choose) AND the flag: only then the small margin
 // (a title without the pool keeps the 4 MB beside its scanout)
@@ -6159,6 +6167,7 @@ static int canvas_np_choose(size_t one)
         in.lite_flex = CV_LITE_FLEX_BYTES;
         in.flex_margin = CV_LITE_FLEX_MARGIN;
         in.have_reserve = g_pre_mem && g_pre_size >= one;
+        in.exact = 0;
         in.margin = g_np_slim ? NP_SLIM_MARGIN : 0u;   // np_slim: NP_SLIM_MARGIN beside the scanout (0: the 4 MB)
         g_np_slim_own_flex = np_slim_own_in_flex(in.flex);
         if (g_np_slim_own_flex) {
@@ -6176,6 +6185,19 @@ static int canvas_np_choose(size_t one)
                     (unsigned long long)in.scan);
         form = np_fit(pl, &in);
         g_ss_scan_short = form == NP_FIT_NONE && !in.have_reserve && pl->mask == NP_ALL;
+        if (form == NP_FIT_NONE && g_scan_exact && !in.have_reserve && one != CV_720_SURFACE) {
+            NpFitIn x = in;
+            const int own_flex = in.flex >= (uint64_t)(CV_CTL_BYTES + GPU_SZ_BASE) + CV_LITE_FLEX_MARGIN;   // np_slim's test, also without np_slim
+            if (own_flex && x.own) { x.lite_flex += x.own; x.own = 0; }
+            x.scan = ((uint64_t)one + 0xFFFFu) & ~(uint64_t)0xFFFFu;
+            x.dm_big = in.dm_64k;
+            x.exact = 1;
+            form = np_fit(pl, &x);
+            g_scan_ex = form != NP_FIT_NONE;
+            if (g_scan_ex && own_flex) { g_np_slim_own_flex = 1; cv_ctl_flex_fn = np_slim_ctl_flex; }
+            np_logf("NETPOOL scan_exact at frame %u: scanout 0x%llx + own 0x%llx on the 64 KB grid, largest free block 0x%llx -> %s", g_flips,
+                    (unsigned long long)x.scan, (unsigned long long)x.own, (unsigned long long)x.dm_big, g_scan_ex ? "fits" : "does not fit");
+        }
         // poolbig: the scanout into the pool too (np_fit_scan); never into a sysflex pool (beta21)
         // pool_fallback: not at all. VideoOut takes DirectMemory only (0x80290013: refused in 33 tester logs, accepted in
         // none); the try ended the launch as LOWMEM although the 720p rung below may fit
@@ -7491,7 +7513,7 @@ static void safe_try_activate(uint32_t handle)
         // np_slim puts control + base into FlexibleMemory first (np_slim_ctl_flex, the same test): not DirectMemory then
         int own_flex = 0;
 #ifdef VCFG_NETPOOL
-        own_flex = g_np_slim && g_cv_np && g_np_slim_own_flex;
+        own_flex = (g_np_slim || g_scan_ex) && g_cv_np && g_np_slim_own_flex;
 #endif
         if (!g_pre_gpu && !own_flex) cv_pool_extra += GPU_SZ;
         if (!cv_ctl && !own_flex) cv_pool_extra += CV_CTL_BYTES;
@@ -7522,6 +7544,19 @@ static void safe_try_activate(uint32_t handle)
         lg("SCANOUT: early reserve 0x%zx < scanout 0x%zx: released\n", g_pre_size, one);
         STAGE("SCANOUT: early reserve 0x%zx < scanout 0x%zx: released", g_pre_size, one);
         release_early_mem();
+    }
+    if (!m && g_scan_ex && !g_pre_mem) {   // scan_exact: one buffer, the block canvas_np_choose has just measured
+        long ph = 0;
+        size_t need = (one + 0xFFFFu) & ~(size_t)0xFFFFu;
+        g_dm_no_flex = 1;   // a scanout is DirectMemory only
+        m = (uint8_t *)alloc_dm_range(0, (long)sceKernelGetDirectMemorySize(), need, 0x10000u, 3 /*WC_GARLIC*/, &ph);
+        g_dm_no_flex = 0;
+        if (m) {
+            memset(m, 0, need);
+            g_pre_mem = m; g_pre_size = need; g_pre_mem_phys = ph;
+            nm = 1;
+        }
+        STAGE("scan_exact: scanout 0x%zx on the 64 KB grid -> %p phys 0x%lx; free now 64K 0x%zx", need, (void *)m, m ? ph : 0L, dm_avail(0x10000u));
     }
     for (int n = want; !m && n >= 1; n = (n == 6 ? 4 : n - 1)) {   // 6, 4, 3, 2, 1
         size_t need = (one * (size_t)n + mb_al - 1u) & ~(mb_al - 1u);
@@ -7606,7 +7641,7 @@ static void safe_try_activate(uint32_t handle)
     scan_tail_arm(m, nm, one);   // scan_tail: before the canvas pool is sized
 #endif
     g_gpu_sz = gv_armed() ? GPU_SZ : GPU_SZ_BASE;
-    if (!g_pre_gpu && (stream_3buf || (g_np_slim && g_cv_np && g_np_slim_own_flex))) {   // np_slim: the base block in FlexibleMemory first
+    if (!g_pre_gpu && (stream_3buf || ((g_np_slim || g_scan_ex) && g_cv_np && g_np_slim_own_flex))) {   // np_slim: the base block in FlexibleMemory first
         g_pre_gpu = alloc_flex_gpu(g_gpu_sz, g_gpu_sz);
         g_pre_gpu_phys = -1;
     }
@@ -16745,6 +16780,14 @@ s32 attr_public __attribute__((force_align_arg_pointer)) plugin_load(s32 argc, c
     // HFR60T (canvas_live.h): LOG_DIR/hfr60_tier, no file or "0" = off
     cv_gov_hfr60_on = beta_flag_fd(sceKernelOpen(LOG_DIR "/hfr60_tier", 0, 0), "hfr60_tier", 1);
     if (cv_gov_hfr60_on) STAGE("hfr60_tier: ON");
+#ifdef VCFG_NETPOOL
+    {
+        char t[8];
+        int has = flag_fd_text(sceKernelOpen(LOG_DIR "/scan_exact", 0, 0), t, sizeof(t));
+        g_scan_exact = beta_flag_eff(has ? t : NULL, 1, 1);
+        if (!g_scan_exact) STAGE("scan_exact: OFF (" LOG_DIR "/scan_exact)");
+    }
+#endif
     g_free60 = free60_read();
     if (g_free60) STAGE("free60: %d", g_free60);
 #ifdef LOG_DIR

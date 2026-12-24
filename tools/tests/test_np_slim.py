@@ -78,7 +78,8 @@ class TestNpSlim(unittest.TestCase):
 
     def test_own_in_flex(self) -> None:
         act = between(self.main, "static void safe_try_activate(uint32_t handle)", "static uint64_t g_pace_next = 0;")
-        self.assertIn("if (!g_pre_gpu && (stream_3buf || (g_np_slim && g_cv_np && g_np_slim_own_flex))) {", act)
+        # scan_exact (2026-12-24) puts control + base there too, also without np_slim: g_scan_ex is set by canvas_np_choose only
+        self.assertIn("if (!g_pre_gpu && (stream_3buf || ((g_np_slim || g_scan_ex) && g_cv_np && g_np_slim_own_flex))) {", act)
         flex = between(self.live, "static void canvas_ctl_flex(void)\n{", "\n}\n")
         self.assertIn("static void *(*cv_ctl_flex_fn)(size_t sz, size_t align) = 0;", self.live)
         self.assertIn("if (cv_ctl || !cv_ctl_flex_fn) return;", flex)
