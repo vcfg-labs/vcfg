@@ -1745,6 +1745,7 @@ static void save_settings(App *a)
             keep_keys_append(buf, sizeof(buf), (const char *)cb);
             keep_osd_keys_append(buf, sizeof(buf), (const char *)cb);
             keep_rest_append(buf, sizeof(buf), (const char *)cb);
+            const int turned_on = s->fg && cb && !ini_int((const char *)cb, "framegen", 1);
             free(cb);
             if (ov_only(a, g)) { size_t bl = strlen(buf); snprintf(buf + bl, sizeof(buf) - bl, "overlay_only=1\n"); }
             if (!s->fg && g->menu_off) { size_t bl = strlen(buf); snprintf(buf + bl, sizeof(buf) - bl, "menu_off=1\n"); }   // for the app's next start; the plugin does not read it
@@ -1752,7 +1753,9 @@ static void save_settings(App *a)
             snprintf(path, sizeof(path), CFGDIR "/tile_%s", g->id);
             if (ti >= 0) { char tb[16]; snprintf(tb, sizeof(tb), "%d\n", ti); write_all(path, tb, strlen(tb)); }
             else remove(path);
-            if (s->fg) {
+            // Safe mode is forgotten only for the game the player has just switched on (R3, R2 and 05 DEV AUTO remove it
+            // themselves): a save writes every game, and an unrelated one must not undo another game's safe mode.
+            if (turned_on) {
                 snprintf(path, sizeof(path), CFGDIR "/safe-%s.state", g->id); remove(path);
                 snprintf(path, sizeof(path), CFGDIR "/safe-%s.boot", g->id); remove(path);
                 refresh_dev_status(g);

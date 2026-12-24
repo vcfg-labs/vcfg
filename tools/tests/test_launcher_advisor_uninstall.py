@@ -1667,6 +1667,24 @@ def test_app_keeps_the_games_menu_settings(h: LauncherHarness) -> None:
         assert "fps_lock=40" in cfg.read_text(encoding="utf-8").splitlines(), cfg.read_text(encoding="utf-8")
 
 
+def test_save_keeps_safe_mode_of_games_not_switched_on(h: LauncherHarness) -> None:
+    with Sandbox(h) as sb:
+        g = sb.select_game("CUSA06548", experimental=False)
+        state = sb.cfgdir / "safe-CUSA06548.state"
+        sb.write_cfg("config-CUSA06548.ini", "framegen=1\n")
+        sb.write_cfg("safe-CUSA06548.state", "2\n")
+        h.lib.harness_load_settings(ctypes.byref(sb.app))
+        h.lib.harness_save_settings(ctypes.byref(sb.app))
+        assert state.exists(), "a plain save removed the game's safe mode"
+        sb.write_cfg("config-CUSA06548.ini", "framegen=0\n")
+        h.lib.harness_load_settings(ctypes.byref(sb.app))
+        h.lib.harness_save_settings(ctypes.byref(sb.app))
+        assert state.exists(), "a game that stays off lost its safe mode"
+        g.s.fg = 1
+        h.lib.harness_save_settings(ctypes.byref(sb.app))
+        assert not state.exists(), "OFF -> ON must forget safe mode"
+
+
 def test_reset_and_advice_clear_b30_shq_and_auto_preserves_post_mid_3(h: LauncherHarness) -> None:
     """Task T5.3 (Risk 2):
     - do_reset_dev and do_apply_advice must reset below30 (b30) and shallow_queue (shq).
@@ -2370,6 +2388,7 @@ def main() -> int:
         test_alloc_dm_retry_recovered_is_not_oom(h)
         test_do_apply_advice_removes_adapt_ini_on_manual_mode(h)
         test_app_keeps_the_games_menu_settings(h)
+        test_save_keeps_safe_mode_of_games_not_switched_on(h)
         test_inert_checked_before_safe_state_and_safe_no_work_mem(h)
         test_no_false_is_2b_log_on_3buf_games_with_splash_num2(h)
         test_advisor_ui_labels_for_zero_shave_and_reg_mode(h)
