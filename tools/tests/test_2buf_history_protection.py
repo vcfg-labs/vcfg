@@ -735,6 +735,13 @@ static void test_suite1_auto_2buf_detection(void)
     memset(&st, 0, sizeof(st));
     ASSERT(sceVideoOutGetFlipStatus_hook(g_handle, &st) == 0);
     ASSERT(st.currentBuffer == 2);
+    // the game flips in a group behind its first one (registered 0..1, then 2..3 and 4..5): the index of that group, not 0
+    g_ngame = 2; g_game_idx_hi = 6; g_prev_idx = 4;
+    g_mock_flip_status.currentBuffer = 15;
+    memset(&st, 0, sizeof(st));
+    ASSERT(sceVideoOutGetFlipStatus_hook(g_handle, &st) == 0);
+    ASSERT(st.currentBuffer == 4);
+    g_ngame = 3; g_game_idx_hi = 2; g_prev_idx = 2;
     memcpy(g_title_id, "CUSA05571", 10);
 }}
 

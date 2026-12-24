@@ -122,7 +122,8 @@ int32_t sceVideoOutGetFlipStatus_hook(int32_t h, VoFlipStatus *s)
                 __atomic_add_fetch(&g_tb_virt_calls, 1u, __ATOMIC_RELAXED);
             }
             if (!g_fg_off && on_our_buf) {
-                s->currentBuffer = (g_prev_idx < (uint32_t)g_ngame) ? (int32_t)g_prev_idx : 0;
+                // g_game_idx_hi: the game may flip in a group behind its first one (0..1, then 2..3, 4..5; g_ngame stays 2)
+                s->currentBuffer = (g_prev_idx < (uint32_t)(g_game_idx_hi > g_ngame ? g_game_idx_hi : g_ngame)) ? (int32_t)g_prev_idx : 0;
             }
             __atomic_store_n(&g_tb_last_vp, s->flipPendingNum, __ATOMIC_RELAXED);
             __atomic_store_n(&g_tb_last_vg, s->gcQueueNum, __ATOMIC_RELAXED);
