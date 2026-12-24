@@ -176,6 +176,8 @@ static void neo_readers(NeoMap *m, uintptr_t var, int fn, int yes, int via, cons
         else if (rip && imm == 1u && op[0] == 0xF6u && !ext) neo_add(m, first, (uintptr_t)op, fn, (p[4] & 1u) ? NEO_VTEST : NEO_VREF, yes, via);
         else if (rip && ((imm == 1u && op[0] == 0xC6u) || (imm == 4u && op[0] == 0xC7u) || (imm == 0u && (op[0] == 0x88u || op[0] == 0x89u)) ||
                          (imm == 0u && op[-1] == 0x0Fu && (op[0] & 0xF0u) == 0x90u))) ++*writers;
+        else if (rip && imm == 0u && ((op[-1] == 0x0Fu && op[0] == 0xB6u && (op[-2] == 0x48u || op[-2] == 0x4Cu || op[-2] == 0x66u)) || (op[0] == 0x8Bu && (op[-1] == 0x66u || op[-1] == 0x0Fu))))
+            neo_add(m, first, (uintptr_t)op, fn, NEO_VREF, yes, via);   // 64 or 16 bits, or a jump: the prefix would stay in front of the answer and make another instruction of it
         else if (rip && imm == 0u && op[-1] == 0x0Fu && op[0] == 0xB6u) neo_add(m, first, (uintptr_t)op - 1u - (op[-2] == 0x44u), fn, NEO_VLOAD, yes, via);
         else if (rip && imm == 0u && op[0] == 0x8Bu && (op[-1] & 0xF8u) != 0x48u) neo_add(m, first, (uintptr_t)op - (op[-1] == 0x44u), fn, NEO_VLOAD, yes, via);
         else if (rip && imm == 0u && op[0] == 0x8Au && (op[-1] & 0xF0u) != 0x40u) neo_add(m, first, (uintptr_t)op, fn, NEO_VLOAD, yes, via);
