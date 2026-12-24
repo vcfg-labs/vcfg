@@ -246,8 +246,10 @@ static int g_sim_fail_top_group = 0;
 static uint16_t g_sfr_stub[1] = {{ 0x25FFu }};   /* the hook refuses an empty stub */
 static struct {{ void *StubPtr; }} Detour_sceVideoOutSetFlipRate = {{ g_sfr_stub }};
 
+static int g_sim_unreg_refused = 0;   // slots 1..3 are on the screen
 static int32_t sceVideoOutUnregisterBuffers(int32_t handle, int32_t attrIdx) {{
     (void)handle;
+    if (g_sim_unreg_refused && attrIdx > 0) return (int32_t)0x80290009u;
     if (attrIdx >= 0 && attrIdx < 4) {{
         g_sim_slot_used[attrIdx] = 0;
         g_sim_slot_nbuf[attrIdx] = 0;
@@ -687,6 +689,27 @@ int main(void) {{
     g_pre_size = 0x800000u;
     if (sceVideoOutRegisterBuffers_hook(1, 0, b2, 2, &attr1080) != 0) return 88;
     if (g_mbuf_state != 1 || g_mbase != 2 || g_nbuf != 3) return 89;
+
+    // 16a3: every attribute slot is taken and VideoOut lets none go: 0x80290010 for our group. By the game's own groups: no
+    //       buffer of ours is there, FG has none. By our own group of the call before: it is still registered and good.
+    for (int ours = 0; ours < 2; ours++) {{
+        reset_runtime_state("CUSA10249");
+        g_is_neo = 1;
+        load_early_adapt_cfg();
+        memset(g_sim_slot_used, 0, sizeof(g_sim_slot_used));
+        memset(g_sim_slot_nbuf, 0, sizeof(g_sim_slot_nbuf));
+        g_pre_mem = ours ? g_fake_pre_mem : g_fake_pre_mem + 0x10000;
+        g_pre_size = 0x800000u;
+        if (ours && (sceVideoOutRegisterBuffers_hook(1, 0, b2, 2, &attr1080) != 0 || g_mbuf_state != 1 || g_mbase != 15)) return 97;
+        for (int sl = 1; sl < 4; sl++) g_sim_slot_used[sl] = 1;
+        g_sim_slot_used[0] = 0;
+        g_sim_unreg_refused = 1;
+        int32_t rs = sceVideoOutRegisterBuffers_hook(1, 0, b2, 2, &attr1080);
+        g_sim_unreg_refused = 0;
+        if (rs != 0) return 98;
+        if (g_mbuf_state != (ours ? 1 : -1)) return 99;
+    }}
+    g_is_neo = 0;
 
     // 16b: Even in reg_mode=0 (non-CUSA10249), if a first RegisterBuffers(start=0, num=2) extended slot 0 to 3 buffers
     //      and a second RegisterBuffers(start=0, num=3) fails to extend to 4 (0x80290013), fallback must UnregisterBuffers(0)

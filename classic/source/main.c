@@ -15493,7 +15493,13 @@ int32_t sceVideoOutRegisterBuffers_hook(int32_t handle, int32_t startIndex, void
                            nm, one, base, (unsigned)r0, (unsigned)r1);
                         STAGE("RegisterBuffers done (reg_mode=1 separate group at %d, %d x 0x%zx): game=0x%08x, ours=0x%08x",
                               base, nm, one, (unsigned)r0, (unsigned)r1);
-                        if (r0 >= 0 && (r1 >= 0 || r1 == (int32_t)0x80290010)) {
+                        // "occupied" is a success only where the group that sits there is ours from an earlier call and could not be
+                        // unregistered (it is on the screen); else the slots are the game's and our index shows nothing
+                        static int s_top_base = -1;
+                        static void *s_top_va;
+                        if (r0 >= 0 && (r1 >= 0 || (r1 == (int32_t)0x80290010 && s_top_base == base && s_top_va == ext[g_ngame]))) {
+                            s_top_base = base;
+                            s_top_va = ext[g_ngame];
                             if (r1 >= 0) g_ext_attr_slot = r1;
                             g_mbase = base;
                             for (int i = 0; i < nm; i++) g_buf[base + i] = (uint64_t)(uintptr_t)ext[g_ngame + i];
