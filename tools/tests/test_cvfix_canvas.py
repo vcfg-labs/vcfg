@@ -6,7 +6,8 @@ test_canvas_runtime.py (same stubs, the log is recorded) and checks:
  1. scanout format / size / pitch change after activation (HDR on, other mode): the canvas keeps returning 0 as before,
     one log line per episode, again at most every 30 s while it lasts, and one line when the canvas runs again;
  2. frames skipped because the previous canvas frame is still on the GPU are counted in the PASSES line
-    (gpu_busy_skips); a canvas frame that does not finish for 90 frames is logged once;
+    (gpu_busy_skips); a canvas frame that does not finish for 90 frames is logged once, and given up when the queue
+    of GPU flips has drained since (the GPU is past it);
  3. a submit failure no longer stops the canvas for good when it is safe to retry: the failed frame finished on the
     GPU (its label arrived), after a pause (2, 4, 8 s), at most 3 times per session; a failed frame that never finishes,
     or a 4th failure, stops it for the session with one log line.
@@ -128,6 +129,23 @@ int main(void) {
     for (int i = 0; i < 120; i++) { CHECK(!build(1920)); seq++; }
     CHECK(lg_count("still on the GPU") == 1u);
     fin(stuck);
+    CHECK(frame_ok());
+
+    /* 2b. a canvas frame that never finishes: given up only once the queue of GPU flips drained twice after frame 90 */
+    CHECK(build(1920)); seq++;
+    cv_gcq_drains += 5u;                                      /* drains before frame 90 prove nothing */
+    for (int i = 0; i < 300; i++) { CHECK(!build(1920)); seq++; }
+    CHECK(cv_pending_seq && lg_count("given up") == 0u);      /* no drain seen: native, as before */
+    cv_gcq_drains++; CHECK(!build(1920)); seq++; CHECK(cv_pending_seq);
+    cv_gcq_drains++; CHECK(!build(1920)); seq++;
+    CHECK(!cv_pending_seq && cv_need_cold && lg_count("given up") == 1u);
+    CHECK(frame_ok());
+    CHECK(frame_ok());
+    /* the label came, the timestamps did not (another writer): the same way out */
+    CHECK(build(1920)); *cv_label = cv_pending_seq; seq++;
+    for (int i = 0; i < 90; i++) { CHECK(!build(1920)); seq++; }
+    cv_gcq_drains += 2u; CHECK(!build(1920)); seq++;
+    CHECK(!cv_pending_seq && lg_count("given up") == 2u);
     CHECK(frame_ok());
 
     /* 3a. submit failure, the failed frame never finishes: native for the session */

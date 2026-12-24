@@ -580,6 +580,11 @@ static int cv_busy, cv_fault, cv_reported_mid, cv_need_cold = 1;   /* cv_fault: 
 #define CV_RETRY_MAX 3u
 static uint32_t cv_stop_why, cv_stop_n, cv_stop_seq, cv_busy_skips, cv_busy_run, cv_retries;
 static uint64_t cv_stop_t, cv_fault_t;
+/* main.c's cadence monitor counts how often the queue of GPU flips ran empty. The ring is in order: an empty queue seen
+   after the canvas frame was sent means the GPU is past it, whatever its label says */
+static volatile uint32_t cv_gcq_drains;
+#define CV_STUCK_FRAMES 90u
+static uint32_t cv_stuck_drains, cv_stuck_n;
 static uint64_t cv_cpu, cv_first_cpu, cv_first_gpu, cv_last_gpu, cv_last_cpu;
 static uint64_t cv_pass_ticks[CV_COUNT], cv_fence_ticks;
 static uint32_t cv_samples, cv_copies, cv_rate;
@@ -3565,12 +3570,12 @@ static void canvas_harvest(void)
     sg_ticks += (double)cv_pass_ticks[cv_lite_order[CV_LITE_WAIT]];
 #endif
     lg("PASSES ms: mode %s canvas %.3f fence %.3f screen_gather %.3f retain_b %.3f frames %u real_copies %u pool %s gpu_busy_skips %u"
-       " | gov tier %u is60 %u free %u bound %u seen %u blocks %u\n",
+       " | gov tier %u is60 %u free %u bound %u seen %u blocks %u | stuck frames %u\n",
        canvas_mode_name(), total, (double)cv_fence_ticks / scale, sg_ticks / scale,
        (double)cv_pass_ticks[CV_RETAIN_PASS] / scale, cv_samples, cv_copies,
        g_cv_lite == 0 ? "full" : g_cv_lite == 1 ? "lite history (weights+code in flex)" :
        g_cv_lite == 2 ? "lite ring (weights+code in flex)" : g_cv_lite == 3 ? "pc-lite Y + CoCg history (DirectMemory)" :
-       "pc-lite ring (DirectMemory)", cv_busy_skips, cv_gov_tier, cv_gov_is60, cv_gov_free, cv_gov_bound, cv_gov_calls, cv_gov_nblk);
+       "pc-lite ring (DirectMemory)", cv_busy_skips, cv_gov_tier, cv_gov_is60, cv_gov_free, cv_gov_bound, cv_gov_calls, cv_gov_nblk, cv_stuck_n);
     cv_gov_calls = 0u;
 #if CV_MV_FG
     if (cv_mvn_used || cv_mvn_bad || cv_mvn_sure)
@@ -3751,6 +3756,33 @@ static uint32_t *canvas_net_phases(uint32_t *p, uint64_t gb, uint32_t n_mids, in
 }
 #endif
 
+static void canvas_submit_error(int32_t status);
+
+/* The canvas frame has been pending for CV_STUCK_FRAMES game frames or more. canvas_harvest waits for its label and its
+   timestamps; when they never come (console 2026-12-24, CUSA00512: native for the rest of the session, the game's own
+   flips went on) the pair is given up, but only once the GPU is provably past it. Two drains: the first may be a status
+   the monitor read just before the count was noted. Without GPU flips (VideoOut) there is no such proof: native, as before */
+static void canvas_stuck_check(void)
+{
+    uint32_t drains = __atomic_load_n(&cv_gcq_drains, __ATOMIC_ACQUIRE);
+    if (cv_busy_run == CV_STUCK_FRAMES) {
+        cv_stuck_drains = drains;
+        cv_stuck_n++;
+        volatile uint64_t *t = (volatile uint64_t *)(cv_ctl + cv_pending_slot * CV_SLOT_BYTES + CV_STAMPS);
+        lg("CANVAS: canvas frame seq %u still on the GPU after %u frames: native frames until it finishes (slot %u label %u "
+           "stamp first %llu last %llu of %u, wait pass %u, tier %u, %s, control block in %s)\n", cv_pending_seq, cv_busy_run,
+           cv_pending_slot, cv_label ? *cv_label : 0u, (unsigned long long)t[0], (unsigned long long)t[cv_pend_count],
+           cv_pend_count, cv_pend_wait, cv_gov_tier, cv_last_used_c236 ? "2.36 passes" : "net passes",
+           cv_ctl_phys < 0 ? "FlexibleMemory" : "DirectMemory");
+        return;
+    }
+    if (drains - cv_stuck_drains < 2u) return;
+    lg("CANVAS: canvas frame seq %u given up after %u frames, the GPU is past it (label %u): FG goes on, stuck frames %u\n",
+       cv_pending_seq, cv_busy_run, cv_label ? *cv_label : 0u, cv_stuck_n);
+    cv_busy_run = 0;
+    canvas_submit_error(0);
+}
+
 static uint32_t canvas_build_locked(uint32_t **out, uint64_t B, const uint64_t *mid_addrs, uint32_t n_mids_out,
                                     uint32_t pitch, uint32_t tile, uint32_t slot, uint32_t seq, uint32_t dt_us,
                                     uint32_t route, int32_t handle, const uint32_t *mid_indices, const uint32_t *tail)
@@ -3831,9 +3863,7 @@ static uint32_t canvas_build_locked(uint32_t **out, uint64_t B, const uint64_t *
                                            "probe up after the pause)" : "");
             cv_gov_busy = 0u;   /* the cheaper tier gets its own evidence */
         }
-        if (++cv_busy_run == 90u)
-            lg("CANVAS: canvas frame seq %u still on the GPU after %u frames: native frames until it finishes\n",
-               cv_pending_seq, cv_busy_run);
+        if (++cv_busy_run >= CV_STUCK_FRAMES) canvas_stuck_check();
         return 0;
     }
     cv_busy_run = 0; if (cv_gov_busy) cv_gov_busy--;
