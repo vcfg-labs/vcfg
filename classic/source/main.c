@@ -5156,10 +5156,26 @@ static void ss_take_reserve(void)
 
 // X3 RESERVE (flag file LOG_DIR/x3_reserve, off without it): behind the 8 MB above, and only with it, for 120 Hz with x3 (one more
 // buffer) or x4 (two). In such a title no DirectMemory is left when mids_live.h looks for it.
+// The game's arena is cut by as much, and the end of it lies in FlexibleMemory then. A game needs that later too: CUSA18723 maps 28 MB
+// of it to load a save, and with x4 and Render scale (3 pictures of 8 MB for the upscaler) it could not and said so. So what stays has
+// to be enough for that, or fewer buffers are asked for.
+#define MLR_FLEX_LEFT 0x2400000u
+static int mlr_count(int more, size_t flex, int scaled)   // how many of them; scaled: Render scale is on
+{
+    const size_t taken = SS_RESERVE + (scaled ? 3u * SS_RESERVE : 0u) + MLR_FLEX_LEFT;
+    while (more > 0 && flex < taken + (size_t)more * SS_RESERVE) more--;
+    return more;
+}
 static void mlr_take(void)
 {
-    const int more = g_cfg.fg_mult == 3 ? 1 : g_cfg.fg_mult == 4 ? 2 : 0;
+    size_t flex = 0;
+    int more = g_cfg.fg_mult == 3 ? 1 : g_cfg.fg_mult == 4 ? 2 : 0;
     if (!g_ss_held || !more || g_cfg.target_hz < 120 || !g_cfg.framegen || !mlr_on()) return;
+    const int asked = more;
+    if (((int32_t (*)(size_t *))(void *)sceKernelAvailableFlexibleMemorySize)(&flex) != 0) flex = 0;
+    more = mlr_count(more, flex, g_cfg.render_mode != 0);
+    if (more < asked) STAGE("X3 RESERVE: %d of %d buffer(s): 0x%zx of FlexibleMemory is there, 0x%x stays for the game", more, asked, flex, MLR_FLEX_LEFT);
+    if (!more) return;
     const size_t sz = (size_t)more * SS_RESERVE;
     long phys = 0;
     void *addr = NULL;
