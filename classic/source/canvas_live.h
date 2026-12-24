@@ -999,6 +999,14 @@ static int cv_gov_known_no(uint64_t now, int32_t ex, uint32_t t_nat, int32_t mos
     if (s > (uint32_t)(most > 0 ? most : 0)) s = (uint32_t)(most > 0 ? most : 0);
     return cv_gov_tenth() && (int64_t)s * (CV_GOV_BUYS + 1) < (int64_t)t_nat + ex;
 }
+/* ALONE: how late the game is without FG (us), as long as that is known: the verdict of that window stands, the game is as late as it was at
+   the verdict (within felt), five minutes at most. 0: not known. The number itself stays behind for the log and for GOVFREE. It was believed
+   for the rest of the session (review 16: 24 fps in one scene, and a later one sat at 25 fps where the lighter tier makes 29.4) */
+static int32_t cv_gov_alone(uint64_t now, int32_t ex, int32_t felt)
+{
+    int32_t d = ex - cv_gov_verdict;
+    return cv_gov_bound == 1u && d < felt && -d < felt && now - cv_gov_meas_t < CV_GOV_GAP_MAX_US && cv_gov_off_ex > 0 ? cv_gov_off_ex : 0;
+}
 /* the next cheaper tier this mode has, or the same tier when there is none: pc-lite has full and off only, the others
    0 -> 1 -> off, and off is a tier for the late-frame rule only at 60 fps / pc-lite. ONETIER: tier 2 is the own flow's CHEAP
    (ROOM60 only). On the game's vectors it runs the passes of tier 1 (canvas_build: gov_gather, F1q on both): a second trial of
@@ -1541,6 +1549,10 @@ static void cv_gov_sample(uint64_t now, uint32_t dt_us, uint32_t gpu_us, uint32_
         int pays = picked && !cv_gov_hfr60_on ? cv_gov_shows((uint32_t)((int32_t)t_nat + with), off_own, mult, vb_us) :
                    cv_gov_off_us && cv_gov_worth((uint32_t)((int32_t)t_nat + with), cv_gov_off_us, mult, vb_us);
         if (pays && (next == CV_GOV_OFF || next == t)) ours = 0;
+        /* OFFLINE: FG goes off for a tier that is later than felt beyond the noise, not for one on that line. TENTH sends the governor back to FULL,
+           so it asks more often than before, and on the line one of the answers was "off" (review 16) */
+        int line = ours && next == CV_GOV_OFF && cv_gov_tenth() && !cv_gov_harm(harm - felt, 1, vm, cv_gov_off_v);
+        if (line) ours = 0;
         /* TENTH: a clear no ends the trial from the first block on, all else takes the long window. Where OFF is the next step, or every tier may
            be too dear, our cost goes on as before */
         if (buys > 0 && next == t) ours = 0;
@@ -1642,7 +1654,7 @@ static void cv_gov_sample(uint64_t now, uint32_t dt_us, uint32_t gpu_us, uint32_
                "%d us of the period (felt from %d us, noise %u us): %s, tier %u\n", kind == 3u ? "measured" : "trial of", t,
                fps / 10u, fps % 10u, nd, nb * CV_GOV_WIN, cv_gov_off10(t_nat) / 10u,
                cv_gov_off10(t_nat) % 10u, cv_gov_off_goal ? "are its pairs made for" : "without FG", harm, felt, cv_gov_isqrt(4u * (vm + cv_gov_off_v)),
-               fits ? "fits" : known ? "our cost, and one tier down buys less than a tenth more frames (no step)" : pays && !ours && harm >= felt ? "kept, the pairs show a quarter more frames than the game alone" : !ours ? (cv_gov_dearer(t) != t
+               fits ? "fits" : line ? "on the line of what is felt: no reason for FG off" : known ? "our cost, and one tier down buys less than a tenth more frames (no step)" : pays && !ours && harm >= felt ? "kept, the pairs show a quarter more frames than the game alone" : !ours ? (cv_gov_dearer(t) != t
                         ? "the game's own load (probe one tier up after the pause)" : "the game's own load (no step)") :
                cv_gov_trial ? "our cost (one tier down, judged by its first long window)" :
                cv_gov_tier == CV_GOV_OFF ? "our cost (off)" : "our cost (staying on the cheapest tier)", cv_gov_tier);
@@ -1671,9 +1683,10 @@ static void cv_gov_sample(uint64_t now, uint32_t dt_us, uint32_t gpu_us, uint32_
         /* KNOWN: nothing to ask for. Also a game that is late by less than a tenth: the lighter tier can only bring it back on time, or to what
            the game makes alone. The first window without FG stays: it tells that rate (a game of 60 with FG at 28 is 6 % late, in the wrong
            class) */
-        int asked = (picked && !cv_gov_hfr60_on) || cv_gov_meas_t, cheap = ex - cv_gov_off_ex <= 4 * felt;   /* cheap: by the last window without FG, 0: none */
+        int32_t alone = cv_gov_alone(now, ex, felt);
+        int asked = (picked && !cv_gov_hfr60_on) || cv_gov_meas_t, cheap = ex - alone <= 4 * felt;
         int sane = picked && !cv_gov_hfr60_on ? cv_gov_shows((uint32_t)((int32_t)t_nat + ex), t_nat, mult, vb_us) : cheap;   /* else every tier may be too dear */
-        if (go && asked && sane && cv_gov_tier == CV_GOV_FULL && !cv_gov_is60 && cv_gov_known_no(now, ex, t_nat, cv_gov_off_ex > 0 ? ex - cv_gov_off_ex : ex, gpu_med)) {
+        if (go && asked && sane && cv_gov_tier == CV_GOV_FULL && !cv_gov_is60 && cv_gov_known_no(now, ex, t_nat, ex - alone, gpu_med)) {
             if (!cv_gov_said) lg("CANVAS: budget governor: %u.%u fps on tier 0 at x%u (gpu %u us), its pairs are made for %u.%u: tier 1 would buy less than a tenth "
                "more frames, not tried\n", fps / 10u, fps % 10u, nm_gov + 1u, gpu_med, 10000000u / t_nat / 10u, 10000000u / t_nat % 10u);
             cv_gov_said = 1u;
