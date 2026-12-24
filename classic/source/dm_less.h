@@ -5,8 +5,11 @@
 // makes them that much smaller itself: nothing of it is cut, moved or backed by slower memory.
 // The way back: a request that fails although it would fit without our block gets the block back and is asked again with the
 // true end inside the same call, and every later request with the smaller end gets the true one. The title never sees a
-// refusal that is ours. One case is left: blocks it put at the smaller end stand between our block and the rest, so that a size
-// that did not follow fits neither way. Then the memory valve has its turn, as in every reserved start (scanout_share).
+// refusal that is ours.
+// What this cannot heal: a title that knows the sizes there are and stops on another one. One of the first three titles tried did
+// (console, 2026-12-24: its own assertion, 55 ms after the start, before any request). So this is a probe for a title somebody
+// watches, not a setting. And: blocks the title put at the smaller end stand between our block and the rest, so that a size that
+// did not follow fits neither way; then the memory valve has its turn, as in every reserved start (scanout_share).
 // Off unless /data/bb_probe/dm_less says how much ("8", "16", "24", "32" MB; "0" = off). A canvas start only. A start that
 // does not reach frame 120 keeps it off for the title until the next plugin version (dm_less-<title>.try).
 // Included by main.c after debug_hooks.h, whose hooks ask dml_end, dml_refused and dml_note.
@@ -61,6 +64,7 @@ static size_t dml_size_hook(void)
     if (__atomic_fetch_add(&g_dml.asked, 1u, __ATOMIC_ACQ_REL) == 0u) {
         g_dml.t_ask = sceKernelGetProcessTime();
         g_dml.who = (void *)c;
+        STAGE("DM_LESS: the title asks for the size (caller=%p) and is told 0x%lx", (void *)c, g_dml.lo);   // a title that stops here says so
     }
     return (size_t)g_dml.lo;
 }
@@ -204,6 +208,8 @@ static void dml_start(int canvas)
           g_dml.lo, g_dml.real, g_dml.lo, g_dml.hi, va, dm_avail(0x10000u), dm_avail(0x200000u));
 }
 
+// The boot file holds 600 lines, and a title with many small requests fills it before frame 120: the lines go to the log as well.
+#define DML_SAY(...) do { STAGE(__VA_ARGS__); lg(__VA_ARGS__); lg("\n"); } while (0)
 // Frame 120, before the canvas decides: what became of it.
 static void dml_frame120(void)
 {
@@ -214,12 +220,12 @@ static void dml_frame120(void)
     sceKernelUnlink(p);
     int held = !g_dml.back && g_pre_mem && g_pre_mem_phys == g_dml.lo;
     size_t f = dm_avail(0x200000u), with = held ? (size_t)dml_gap() + g_dml.r : 0u;
-    STAGE("DM_LESS frame %u: told 0x%lx of 0x%zx (%zu MB less), asked %u times (first at %llu ms, caller=%p); our block %s; free "
+    DML_SAY("DM_LESS frame %u: told 0x%lx of 0x%zx (%zu MB less), asked %u times (first at %llu ms, caller=%p); our block %s; free "
           "64K 0x%zx 2M 0x%zx, without our block 2M 0x%zx", g_flips, g_dml.lo, g_dml.real, g_dml.r >> 20, g_dml.asked,
           (unsigned long long)(g_dml.t_ask / 1000u), g_dml.who,
           held ? "is still ours" : g_dml.by_valve ? "went to the memory valve" : g_dml.back ? "was given back" : "is gone",
           dm_avail(0x10000u), f, with > f ? with : f);
-    STAGE("DM_LESS frame %u: %u requests: %u up to the told end, %u up to the true end, %u refused; %u the title's own refusals, %u left "
+    DML_SAY("DM_LESS frame %u: %u requests: %u up to the told end, %u up to the true end, %u refused; %u the title's own refusals, %u left "
           "to the memory valve", g_flips, g_dml.allocs, g_dml.at_told, g_dml.at_true, g_dml.refused, g_dml.own, g_dml.stuck);
     uint32_t n = g_dml.n < DML_LIST ? g_dml.n : DML_LIST;
     for (uint32_t i = 0; i < n; ) {
@@ -227,7 +233,7 @@ static void dml_frame120(void)
         for (uint32_t k = 0; k < 14u && i < n; k++, i++)
             at += (size_t)snprintf(b + at, sizeof(b) - at, " %zx/%d%s%s", g_dml.l[i].len, g_dml.l[i].type,
                                    g_dml.l[i].e == g_dml.lo || g_dml.l[i].e == g_dml.lo - 1L ? "" : "~", g_dml.l[i].ok ? "" : "!");
-        STAGE("DM_LESS asked (len/type, ~ = another end, ! = refused):%s%s", b, i == n && g_dml.n > n ? " .." : "");
+        DML_SAY("DM_LESS asked (len/type, ~ = another end, ! = refused):%s%s", b, i == n && g_dml.n > n ? " .." : "");
     }
 }
 

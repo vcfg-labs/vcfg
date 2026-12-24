@@ -45,6 +45,7 @@ typedef long long off64; typedef struct { int x; } Detour;
 #define INJECT_AFTER_FLIPS 120
 static char g_log[1 << 16]; static size_t g_logn;
 #define STAGE(...) do { if (g_logn < sizeof(g_log) - 600) { g_logn += (size_t)snprintf(g_log + g_logn, 500, __VA_ARGS__); g_log[g_logn++] = '\n'; g_log[g_logn] = 0; } } while (0)
+#define lg(...) do { } while (0)
 /* the kernel: blocks sorted by address */
 #define NB 4096
 typedef struct { long s, e; int t, own; } Blk;
