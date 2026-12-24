@@ -1638,6 +1638,7 @@ static size_t dm_avail_range(long s, long e, size_t align, off_t *start_out) {{
     return dm_avail(align);
 }}
 static void claim_late_pre_mem_8mb(long s, long e) {{ (void)s; (void)e; }}
+static int reserve8_no_use(size_t dm_sz) {{ (void)dm_sz; return 0; }}
 static int yield_early_dm_in_range(long s, long e, size_t a) {{ (void)s; (void)e; (void)a; return 0; }}
 static int relocate_early_mem_outside(long s, long e) {{ (void)s; (void)e; return 0; }}
 static void shrink_early_mem_to(size_t keep) {{ (void)keep; }}
