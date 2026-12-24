@@ -157,8 +157,7 @@ static void ml_flip(int32_t handle)
 static int ml_off_screen(void)
 {
     VoFlipStatus fs;
-    volatile uint32_t *done = (volatile uint32_t *)__atomic_load_n(&g_done, __ATOMIC_ACQUIRE);
-    if ((done && *done != __atomic_load_n(&g_last_seq, __ATOMIC_ACQUIRE)) || canvas_release_blocked()) return 0;
+    if (!fg_gpu_done() || canvas_release_blocked()) return 0;
     if (g_ml[0].slot < 0) return 1;   // the game closed VideoOut
     if (read_flip_status(g_ml[0].handle, &fs) != 0) return 0;
     if (!g_ml_f0_have) { g_ml_f0 = fs; g_ml_f0_have = 1; }
@@ -197,7 +196,7 @@ static void ml_give_back(const char *why)
     }
     if (had && g_ml_step == ML_OUT && g_ml_waited >= ML_WAITS) {
         ml_put_away(1);
-    } else if (had && valve_hibernate_and_drain_gpu()) {
+    } else if (had && valve_gate_submits()) {   // ml_put_away waits for the GPU itself, and io goes on when it is stuck
         if (g_ml_step != ML_OUT) { ml_leave(0); took = 1; }
         if (!ml_put_away(300)) g_ml_waited++;
     }

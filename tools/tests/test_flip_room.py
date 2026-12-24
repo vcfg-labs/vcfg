@@ -42,7 +42,7 @@ static int32_t g_handle = 1;
 static int g_mid_last, g_hib_sub_vain, g_gpu_state = 1;
 static uint32_t g_flips = 500, g_vo_submit_flips, g_hibernated_at_flip, g_hibernated_releases_base, g_dbg_releases, g_gpu_drain_waits;
 static void *g_work = &g_work;
-static uint32_t done = 7; static volatile uint32_t *g_done = &done; static uint32_t g_last_seq = 7;
+static uint32_t done = 7; static volatile uint32_t *g_done = &done, *g_lt_done; static uint32_t g_last_seq = 7, g_lt_last_seq; static int g_hib_gpu_vain;
 static uint64_t now, beat, moves_at = ~0ull, valve_at = ~0ull, valve_us; static int pend = 6, taken, rc, valve_ok = -1, in_valve;
 static int valve_hibernate_and_drain_gpu(void);
 static void sceKernelUsleep(uint32_t us)      /* the game's other thread runs while this one sleeps */
@@ -211,7 +211,7 @@ class TestFlipRoom(unittest.TestCase):
         fns = "\n".join([rig.func(m, "static int __attribute__((unused)) fg_submit_try_enter("),
                          rig.func(m, "static void __attribute__((unused)) fg_submit_leave(void)"),
                          rig.between(m, "#define PLACE_SLEEPS", "// vout: VideoOut's own flips."),
-                         rig.func(d, "static int valve_hibernate_and_drain_gpu(void)")])
+                         rig.between(d, "static int fg_gpu_done(void)", "// The history buffer is read and written by every classic FG frame")])
         with tempfile.TemporaryDirectory() as td:
             c, exe = pathlib.Path(td) / "valve.c", pathlib.Path(td) / "valve.exe"
             c.write_text(VALVE.replace("@FNS@", fns), encoding="utf-8")

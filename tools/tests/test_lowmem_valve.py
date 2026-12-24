@@ -726,6 +726,9 @@ static void reset_shave_state(void)
     g_hibernated_releases_base = 0;
     g_done = NULL;
     g_last_seq = 0;
+    g_lt_done = NULL;
+    g_lt_last_seq = 0;
+    g_hib_gpu_vain = 0;
     g_work = NULL;
     g_shave_last_probe_s = -1;
     g_shave_last_probe_e = -1;
@@ -2198,6 +2201,82 @@ static void test_valve_submitter_timeout_frees_nothing(void)
     g_mem_hibernating = 0;
 }
 
+// GPU use after free in classic FG: nothing a sent command buffer reads or writes may be unmapped before its label.
+static volatile uint32_t g_sim_gpu_l1 = 0, g_sim_gpu_l2 = 0;
+static uint32_t g_sim_gpu_ticks = 0, g_sim_gpu_done_at = 0;   // done_at 0: the GPU never finishes
+static int g_sim_pbuf_seen_busy = 0;                          // g_pbuf was still mapped at every poll while the GPU ran
+static void sim_gpu_usleep_cb(uint32_t usec)
+{
+    (void)usec;
+    g_sim_gpu_ticks++;
+    if (g_pbuf) g_sim_pbuf_seen_busy++;
+    if (g_sim_gpu_done_at && g_sim_gpu_ticks == g_sim_gpu_done_at) { g_sim_gpu_l1 = g_last_seq; g_sim_gpu_l2 = g_lt_last_seq; }
+}
+static void sim_gpu_frame(uint32_t l1, uint32_t l2, uint32_t done_at)
+{
+    sim_reset(0x40000000u);
+    g_flips = 400;
+    g_gpu_state = 1;
+    g_mem_hibernating = 0; g_fg_submitting = 0; g_hib_sub_vain = 0;
+    g_sim_gpu_l1 = l1; g_done = &g_sim_gpu_l1; g_last_seq = 400u;
+    g_sim_gpu_l2 = l2; g_lt_done = &g_sim_gpu_l2; g_lt_last_seq = 400u;
+    g_sim_gpu_ticks = 0; g_sim_gpu_done_at = done_at; g_sim_pbuf_seen_busy = 0;
+    g_sim_usleep_cb = sim_gpu_usleep_cb;
+}
+static void test_valve_waits_for_the_gpu(void)
+{
+    // 1. DCB1 is through, DCB2 (late tail: it writes g_pbuf) is not: the valve waits for DCB2.
+    sim_gpu_frame(400u, 396u, 7u);
+    ASSERT(valve_hibernate_and_drain_gpu() == 1);
+    ASSERT(g_sim_gpu_ticks == 7u);
+    // 2. A 40 ms frame (longer than the old 25 ms): waited for to its end.
+    sim_gpu_frame(399u, 400u, 80u);
+    ASSERT(valve_hibernate_and_drain_gpu() == 1);
+    ASSERT(g_sim_gpu_ticks == 80u);
+    // 3. The GPU never finishes: nothing is freed, the next call does not wait again, and once the label is there it frees.
+    void *const work = (void *)(uintptr_t)0x330080000000ULL;
+    sim_gpu_frame(399u, 400u, 0u);
+    g_pre_work = work; g_pre_work_phys = 0x1000000L; g_pre_work_sz = 0x800000u;
+    ASSERT(hibernate_work_dm(0, 0x40000000L, 0x10000u) == 0);
+    ASSERT(g_pre_work == work && g_pre_work_phys == 0x1000000L);
+    uint32_t waited = g_sim_gpu_ticks;
+    ASSERT(waited == 400u);
+    ASSERT(valve_hibernate_and_drain_gpu() == 0 && g_sim_gpu_ticks == waited);
+    g_sim_gpu_l1 = 400u;
+    ASSERT(valve_hibernate_and_drain_gpu() == 1 && g_hib_gpu_vain == 0);
+    g_pre_work = NULL; g_pre_work_phys = -1L; g_pre_work_sz = 0;
+    // 4. A game tail that needs the FlexibleMemory of g_pbuf: gated and drained first, and g_pbuf stays when the GPU is stuck.
+    for (int stuck = 0; stuck < 2; stuck++) {
+        void *want = (void *)(uintptr_t)0x340000000000ULL;
+        sim_gpu_frame(400u, 396u, stuck ? 0u : 9u);
+        g_mem_hibernating = 0;
+        g_sim_flex_avail = 0x1900000u;
+        ASSERT(alloc_pbuf_history(0x7F8000u) != NULL);
+        void *pb = g_pbuf;
+        g_sim_flex_avail = 0x10000u;
+        int32_t rf = map_shaved_flex_tail(want, 0x200000u, 0x30000000L, 3, 0, 0, 0, 0);
+        ASSERT(g_mem_hibernating == 1);   // no new frame may take g_pbuf meanwhile
+        if (stuck) {
+            ASSERT(rf != 0 && g_pbuf == pb);
+        } else {
+            ASSERT(rf == 0 && g_pbuf == NULL);
+            ASSERT(g_sim_gpu_ticks == 9u && g_sim_pbuf_seen_busy == 9);
+        }
+        g_sim_gpu_l2 = 400u;
+        release_pbuf();
+    }
+    // 5. Before FG runs (g_gpu_state 0) the tail takes it at once and nothing is gated.
+    sim_gpu_frame(400u, 396u, 0u);
+    g_gpu_state = 0;
+    g_sim_flex_avail = 0x1900000u;
+    ASSERT(alloc_pbuf_history(0x7F8000u) != NULL);
+    g_sim_flex_avail = 0x10000u;
+    ASSERT(map_shaved_flex_tail((void *)(uintptr_t)0x340000000000ULL, 0x200000u, 0x30000000L, 3, 0, 0, 0, 0) == 0);
+    ASSERT(g_pbuf == NULL && g_mem_hibernating == 0 && g_sim_gpu_ticks == 0u);
+    g_sim_usleep_cb = NULL;
+    g_mem_hibernating = 0; g_flips = 0; g_done = NULL; g_lt_done = NULL;
+}
+
 static void drain_dm_to_empty(void)
 {
     long p = 0;
@@ -2553,9 +2632,10 @@ int main(void)
     test_crisis_release_guards();
     test_fg_submit_hibernation_race();
     test_valve_submitter_timeout_frees_nothing();
+    test_valve_waits_for_the_gpu();
     test_cusa01967_cache_probe_passthrough();
     test_own_alloc_multithread_and_shave_tail();
-    printf("lowmem valve & alloc_flex_gpu unit tests: all 11 suites passed\n");
+    printf("lowmem valve & alloc_flex_gpu unit tests: all 12 suites passed\n");
     return 0;
 }
 """

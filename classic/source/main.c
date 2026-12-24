@@ -1762,6 +1762,14 @@ static int __attribute__((unused)) fg_submit_try_enter(int needs_work, int hib_e
     return 1;
 }
 
+// A submit that was refused: the last frame on the GPU is the one before it (label and number), else the valve would wait
+// for a label nobody writes. done / seq: g_done and g_last_seq as they were before this frame.
+static void __attribute__((unused)) fg_sent_undo(volatile uint32_t *done, uint32_t seq)
+{
+    __atomic_store_n(&g_done, done, __ATOMIC_RELEASE);
+    __atomic_store_n(&g_last_seq, seq, __ATOMIC_RELEASE);
+}
+
 static void __attribute__((unused)) fg_submit_leave(void)
 {
     if (__atomic_sub_fetch(&g_fg_submitting, 1, __ATOMIC_RELEASE) == 0) g_hib_sub_vain = 0;   // the next submit is another one: waited for again
@@ -5157,7 +5165,7 @@ static void on_register_buffers_2buf(int count, size_t surf_sz)
     } else {
         g_runtime_2buf = 0;
         g_vq_on = 0;
-        if (g_pbuf) release_pbuf();
+        if (g_pbuf && fg_gpu_drain()) release_pbuf();
     }
 }
 
@@ -13256,6 +13264,15 @@ static uint32_t fgs_canvas_why_now(void)
 #include "upscale.h"   // UPSCALE: a scan-out below 1080p shown through our own 1080p buffers (flag LOG_DIR/upscale)
 // Both flip hooks, in front of our part of a frame: the GPU block when it is first needed, by a generated frame or (MENU) by the
 // overlay alone, and the work memory when generation starts after that.
+// Slot `slot` is built again (its labels are cleared): a frame of four or more flips ago that still stands as the last one
+// sent is through, and the valve must not wait for its cleared label.
+static void fg_slot_reused(uint32_t slot)
+{
+    uint8_t *slotb = g_gpu + SLOT0 + slot * SLOT_SZ;
+    if (g_done == (volatile uint32_t *)(slotb + 0x900)) __atomic_store_n(&g_done, NULL, __ATOMIC_RELEASE);
+    if (g_lt_done == (volatile uint32_t *)(slotb + LT_LBL_OFF)) __atomic_store_n(&g_lt_done, NULL, __ATOMIC_RELEASE);
+}
+
 static void gpu_init_step(uint32_t handle)
 {
     if (g_gpu_state == 0 ? mbufs_ready(handle) || (osd_alone() && osd_fits() && cv_osd_want()) : g_gpu_menu && mbufs_ready(handle)) gpu_init();
@@ -13449,6 +13466,7 @@ static int32_t flip_inner_ex(int has_wl, uint32_t workload, uint32_t count, void
                 static const uint32_t k_nop64_pkt[64] = { 0 };
                 const uint32_t *tail64 = (tail_dw >= 64u) ? tail : k_nop64_pkt;
                 uint32_t slot = g_flips & 3;
+                fg_slot_reused(slot);
                 int dcb8 = (g_inject_on == 8 || osd_only) && g_gpu_sz == GPU_SZ;
                 uint32_t *mine = (uint32_t *)(g_gpu + (dcb8 ? DCB8_OFF + slot * DCB8_SZ : SLOT0 + slot * SLOT_SZ));
                 volatile uint32_t *scr = (volatile uint32_t *)(g_gpu + SLOT0 + slot * SLOT_SZ + 0xA00);
@@ -14108,6 +14126,8 @@ static int32_t flip_inner_ex(int has_wl, uint32_t workload, uint32_t count, void
                     __atomic_store_n(&g_ft_slot[show_idx], fw + 1u, __ATOMIC_RELEASE);
                     __atomic_store_n(&g_ft_w, fw + 1u, __ATOMIC_RELEASE);
                 }
+                volatile uint32_t *const done_was = g_done;   // back to these when the submit is refused: its label is never written
+                const uint32_t seq_was = g_last_seq;
                 if (!g_canvas_mode || cv_built) {
                     __atomic_store_n(&g_done, (volatile uint32_t *)(g_gpu + SLOT0 + slot * SLOT_SZ + 0x900), __ATOMIC_RELEASE);
                     __atomic_store_n(&g_last_seq, g_flips, __ATOMIC_RELEASE);
@@ -14127,6 +14147,7 @@ static int32_t flip_inner_ex(int has_wl, uint32_t workload, uint32_t count, void
                 if (fss >= 0) __atomic_store_n(&s_flip_scr[fss].busy, 0, __ATOMIC_RELEASE);
                 if (cv_built && rc != 0) canvas_submit_error(rc == (int32_t)0x80290012 ? 0 : rc);   // flip queue full: the pair was never sent, no fault of the canvas
                 if (rc != 0) second_flip = third_flip = fourth_flip = mid_again = 0;   // the game's work was not taken: nothing to show, the game gets the error
+                if (rc != 0) fg_sent_undo(done_was, seq_was);
                 if (fr > 0 && cv_built && second_flip) free60_shown();
                 uint64_t t_s1e = sceKernelGetProcessTime(), t_hold = t_s1e, t_s2e = t_s1e;
                 if ((third_flip || mid_again) && flip_place((int32_t)handle, 1)) {
@@ -14147,11 +14168,13 @@ static int32_t flip_inner_ex(int has_wl, uint32_t workload, uint32_t count, void
                     void *d3[1] = { fb };
                     uint32_t s3[1] = { tail_dw * 4u };
                     uint32_t lt_n = dcb8 && ours ? g_lt_n[slot & 3u] : 0u;
+                    int lt_sent = 0;
                     if (lt_n && lt_n + tail_dw <= DCB8_SZ / 4u - LT_DCB2_DW) {   // late_tail.h: DCB2 + the game's flip packet
                         uint32_t *q = mine + LT_DCB2_DW;
                         for (uint32_t i = 0; i < tail_dw; i++) q[lt_n + i] = tail[i];
                         d3[0] = q;
                         s3[0] = (lt_n + tail_dw) * 4u;
+                        lt_sent = 1;
                     } else if (lt_n) {   // build_dcb_flow8 sizes DCB2 with g_lt_tail_dw, so this cannot happen; never silent
                         static int lt_warned = 0;
                         if (!lt_warned) { lt_warned = 1; lg("ERROR: late tail DCB2 %u + flip %u dwords do not fit, history copy lost\n", lt_n, tail_dw); }
@@ -14168,6 +14191,10 @@ static int32_t flip_inner_ex(int has_wl, uint32_t workload, uint32_t count, void
                     uint64_t pace_sleep_us = (pace_pre ? (t_p1 - t_p0) : 0ull) + (t_hold - t_s1e);
                     lat_fifo_push(show_idx, real_arg, t_hook_in, t_hold, pace_sleep_us);
                     int32_t r2 = gnm_submit_and_flip_raw(has_wl, workload, 1, d3, s3, NULL, NULL, handle, show_idx, flipMode, real_arg);
+                    if (lt_sent && r2 == 0) {   // the valve waits for this label too (fg_gpu_done); still inside the submit section
+                        __atomic_store_n(&g_lt_last_seq, g_flips, __ATOMIC_RELEASE);
+                        __atomic_store_n(&g_lt_done, (volatile uint32_t *)(g_gpu + SLOT0 + slot * SLOT_SZ + LT_LBL_OFF), __ATOMIC_RELEASE);
+                    }
                     t_s2e = sceKernelGetProcessTime();
                     if (rc == 0 && r2 == 0) late60_note_good_fg_frame();
                     if (rc == 0 && r2 == 0) camvec_note_good_fg_frame();
@@ -14623,6 +14650,7 @@ int32_t sceVideoOutSubmitFlip_hook(int32_t handle, int32_t index, uint32_t mode,
         if (!hib_skip) gpu_init_step((uint32_t)handle);
         if (g_gpu_state == 1) {
             uint32_t slot = vf & 3u;
+            fg_slot_reused(slot);
             int dcb8 = (g_inject_on == 8 || osd_only) && g_gpu_sz == GPU_SZ;
             uint32_t *mine = (uint32_t *)(g_gpu + (dcb8 ? DCB8_OFF + slot * DCB8_SZ : SLOT0 + slot * SLOT_SZ));
             uint32_t n = 0;
@@ -14846,6 +14874,8 @@ int32_t sceVideoOutSubmitFlip_hook(int32_t handle, int32_t index, uint32_t mode,
                     if (!(g_canvas_mode && vo_hfr)) pll_commit_frame_vblank(handle, vo_t_s1, hold_mid_us);   // else pll_canvas_pair, below
                 }
                 g_vo_last_submit_enter_t = vo_t_s1;
+                volatile uint32_t *const done_was = g_done;
+                const uint32_t seq_was = g_last_seq;
                 if (!g_canvas_mode || cv_built) {
                     __atomic_store_n(&g_done, (volatile uint32_t *)(g_gpu + SLOT0 + slot * SLOT_SZ + 0x900), __ATOMIC_RELEASE);
                     __atomic_store_n(&g_last_seq, vf, __ATOMIC_RELEASE);
@@ -14868,6 +14898,7 @@ int32_t sceVideoOutSubmitFlip_hook(int32_t handle, int32_t index, uint32_t mode,
                     pll_canvas_pair(handle, sceKernelGetProcessTime(), dt_enter_us, slot, vf, fourth_flip ? 3u : (third_flip ? 2u : 1u));
                 if (fr >= 0 && cv_built) free60_sent(second_flip);
                 if (!gpu_flip) s_rc = vout_submit_dcb(mine, n);
+                if (s_rc != 0) fg_sent_undo(done_was, seq_was);
                 if (cv_built && s_rc != 0) canvas_submit_error(s_rc);
                 if (cv_built && second_flip && (s_rc != 0 || !canvas_wait_screen(slot, vf))) {
                     flip_idx = u_idx;

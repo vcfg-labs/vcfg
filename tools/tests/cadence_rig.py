@@ -184,7 +184,9 @@ static uint8_t g_slot_three[4];
 static void *g_log; static uint32_t g_ft[FT_N][3], g_ft_w, g_ft_slot[16];
 static uint32_t *g_mon;
 static uint64_t g_last_submit_enter_t, g_vo_last_submit_enter_t, g_injects;
-static volatile uint32_t *g_done; static uint32_t g_last_seq;
+static volatile uint32_t *g_done, *g_lt_done; static uint32_t g_last_seq, g_lt_last_seq;
+static void fg_sent_undo(volatile uint32_t *done, uint32_t seq) { g_done = done; g_last_seq = seq; }
+static void fg_slot_reused(uint32_t slot) { (void)slot; }
 static uint32_t g_lt_n[4];
 #define VCFG_2BUF_TEST 0
 #define INJECT_AFTER_FLIPS 0u
@@ -194,6 +196,7 @@ static uint32_t g_lt_n[4];
 #define SLOT_FB2_OFF 0x280u
 #define DCB8_SZ 0x1000u
 #define LT_DCB2_DW 0x200u
+#define LT_LBL_OFF 0x9D8u
 static uint32_t gpu_mem[0x8000 / 4];
 static uint8_t *g_gpu = (uint8_t *)gpu_mem;
 #define CC_MON_POLL_US 500u

@@ -247,10 +247,13 @@ static uint32_t g_hibernated_releases_base = 0;
 static int g_hib_cv_vain = 0;   // this hibernation already waited in vain for a canvas frame (hibernate_work_dm)
 static volatile uint32_t *g_done = NULL;
 static volatile uint32_t g_last_seq = 0;
+static volatile uint32_t *g_lt_done = NULL;     // late_tail.h: the label of the last DCB2 sent (it writes g_pbuf after DCB1 is done)
+static volatile uint32_t g_lt_last_seq = 0;
 static volatile uint32_t g_gpu_drain_waits = 0;
 // Render threads inside the FG submit critical section (fg_submit_try_enter .. fg_submit_leave in main.c).
 static volatile int g_fg_submitting = 0;
 static int g_hib_sub_vain = 0;   // the last valve wait for g_fg_submitting timed out; cleared once it reads 0 again
+static int g_hib_gpu_vain = 0;   // the same for the wait for the GPU; cleared once the labels are written
 
 // ---- audio_fix deferred tail & helper state (the Variant C deferred tail is CUSA10249 only; see handle_game_map_inner) ----
 static int g_c10249_tail_pending = 0;
@@ -1172,10 +1175,11 @@ int32_t sceVideoOutOpen_hook(int32_t u, int32_t bus, int32_t idx, const void *p)
     STAGE("game VideoOutOpen(user=%d bus=%d index=%d param=%p) = %d", u, bus, idx, p, r);
     return r;
 }
+static int fg_gpu_drain(void);
 int32_t sceVideoOutClose_hook(int32_t h)
 {
     flush_map_run();
-    release_pbuf();
+    if (g_pbuf && fg_gpu_drain()) release_pbuf();
     STAGE("game VideoOutClose(handle=%d)", h);
     int32_t r = HOOK_CONTINUE(sceVideoOutClose, int32_t (*)(int32_t), h);
     if (r == 0) ml_closed(h);
@@ -1187,15 +1191,45 @@ int32_t sceVideoOutClose_hook(int32_t h)
 static int try_recover_hibernated_work(void);
 static int crisis_release_mid_reserve(void);
 
-// Atomically gate FG submission (g_mem_hibernating = 1) and wait up to 25 ms (50 x 500 us) for any
-// in-flight FG command buffer (*g_done != g_last_seq) to finish writing g_work / g_mid before
-// releasing physical DirectMemory at runtime (g_flips > 0).
-// Returns 1 when the caller may free: no FG submitter is in flight any more. Returns 0 when one still is after the
-// 80 ms wait: it may still build a command buffer that reads g_work / g_pre_mem, so every caller frees nothing
+// 1 when the GPU is through with every FG command buffer sent: DCB1 of the last frame and the last DCB2 (late_tail.h).
+static int fg_gpu_done(void)
+{
+    volatile uint32_t *d1 = (volatile uint32_t *)__atomic_load_n(&g_done, __ATOMIC_ACQUIRE);
+    volatile uint32_t *d2 = (volatile uint32_t *)__atomic_load_n(&g_lt_done, __ATOMIC_ACQUIRE);
+    return (!d1 || *d1 == __atomic_load_n(&g_last_seq, __ATOMIC_ACQUIRE)) &&
+           (!d2 || *d2 == __atomic_load_n(&g_lt_last_seq, __ATOMIC_ACQUIRE));
+}
+
+// Wait up to 200 ms for that: a frame of a 20 fps game takes 50 ms of the GPU and a second one may be queued before it.
+// Returns 0 when it is still busy: nothing it reads or writes may be unmapped. The next calls do not wait again until
+// the labels are written (g_hib_gpu_vain).
+#define FG_DRAIN_POLLS 400
+static int fg_gpu_drain(void)
+{
+    for (int i = 0; !fg_gpu_done(); i++) {
+        if (g_hib_gpu_vain) return 0;
+        if (i >= FG_DRAIN_POLLS) {
+            g_hib_gpu_vain = 1;
+            STAGE("memory valve: FG command buffer %u still on the GPU after 200 ms -> nothing released", g_last_seq);
+            return 0;
+        }
+        __atomic_add_fetch(&g_gpu_drain_waits, 1u, __ATOMIC_RELAXED);
+        sceKernelUsleep(500);
+    }
+    g_hib_gpu_vain = 0;
+    return 1;
+}
+
+// Atomically gate FG submission (g_mem_hibernating = 1) and wait for any in-flight FG command buffer (fg_gpu_drain) to
+// finish writing g_work / g_mid / g_pbuf before releasing memory at runtime (g_flips > 0). valve_gate_submits is its first
+// half, without the GPU.
+// Returns 1 when the caller may free: no FG submitter is in flight any more and the GPU is through. Returns 0 when a
+// submitter still is after the 80 ms wait (it may still build a command buffer that reads g_work / g_pre_mem) or when
+// the GPU still runs one, so every caller frees nothing
 // (the memory stays ours, FG stays gated; try_recover_hibernated_work_at lifts the gate as usual). After one timeout
 // the next calls do not wait again until the submitter has left (g_hib_sub_vain): a stuck submitter must not stall
 // every allocation of the game by 80 ms.
-static int valve_hibernate_and_drain_gpu(void)
+static int valve_gate_submits(void)
 {
     uint32_t tot_flips = g_flips + g_vo_submit_flips;
     __atomic_store_n(&g_hibernated_at_flip, tot_flips ? tot_flips : 1u, __ATOMIC_RELEASE);
@@ -1216,15 +1250,19 @@ static int valve_hibernate_and_drain_gpu(void)
         return 0;
     }
     g_hib_sub_vain = 0;
-    if (tot_flips > 0 || g_gpu_state > 0) {
-        for (int wait_i = 0; wait_i < 50; wait_i++) {
-            volatile uint32_t *done_ptr = (volatile uint32_t *)__atomic_load_n(&g_done, __ATOMIC_ACQUIRE);
-            uint32_t target_seq = __atomic_load_n(&g_last_seq, __ATOMIC_ACQUIRE);
-            if (!done_ptr || *done_ptr == target_seq) break;
-            __atomic_add_fetch(&g_gpu_drain_waits, 1u, __ATOMIC_RELAXED);
-            sceKernelUsleep(500);
-        }
-    }
+    return 1;
+}
+static int valve_hibernate_and_drain_gpu(void)
+{
+    return valve_gate_submits() && ((g_flips + g_vo_submit_flips == 0 && g_gpu_state <= 0) || fg_gpu_drain());
+}
+
+// The history buffer is read and written by every classic FG frame of a 2-buffer game: once FG runs, its memory goes to
+// a game tail only behind the gate. Returns 0 when it stays ours.
+static int valve_release_pbuf(void)
+{
+    if (g_gpu_state > 0 && !valve_hibernate_and_drain_gpu()) return 0;
+    release_pbuf();
     return 1;
 }
 
@@ -1726,7 +1764,7 @@ static int32_t shave_game_alloc(long s, long e, size_t len, size_t align, int ty
         if (fq == 0 && already_shaved + (len - shave_av) > max_total_shave &&
             flex_av < (len - shave_av) + 0x400000u && g_pbuf && g_pbuf_phys < 0 &&
             flex_av + g_pbuf_sz >= (len - shave_av) + 0x400000u) {
-            release_pbuf();
+            valve_release_pbuf();
             fq = ((int32_t (*)(size_t *))(void *)sceKernelAvailableFlexibleMemorySize)(&flex_av);
         }
         if (fq == 0 && flex_av >= (len - shave_av) + 0x400000u && max_total_shave < 0x4000000u) {
@@ -1746,7 +1784,7 @@ static int32_t shave_game_alloc(long s, long e, size_t len, size_t align, int ty
         size_t flex_av = 0;
         int fq = ((int32_t (*)(size_t *))(void *)sceKernelAvailableFlexibleMemorySize)(&flex_av);
         if (fq == 0 && flex_av < need_tail && g_pbuf && g_pbuf_phys < 0 && flex_av + g_pbuf_sz >= need_tail) {
-            release_pbuf();
+            valve_release_pbuf();
             fq = ((int32_t (*)(size_t *))(void *)sceKernelAvailableFlexibleMemorySize)(&flex_av);
         }
         // Which shave below runs (real part + tail, or the tail-only chunk), decided before the FlexibleMemory work
@@ -2010,7 +2048,7 @@ int32_t sceKernelAllocateDirectMemory_hook(long s, long e, size_t len, size_t al
         // EXCEPT when the game requests >= 2 MB alignment and g_pre_work/g_pre_gpu sit completely inside the sub-2MB
         // region [0, g_low_sub2mb_end) (where a 2MB-aligned allocation can never be placed by the kernel anyway).
         // When g_flips > 0 (!boot_phase), atomically gate on_sub (g_mem_hibernating = 1) and drain any in-flight GPU
-        // command buffer (*g_done == g_last_seq, up to 25 ms) before releasing g_work_phys.
+        // command buffer (fg_gpu_drain) before releasing g_work_phys.
         if (pre_gpu_phase && (uint32_t)r == 0x80020023u &&
             ((g_pre_work && g_pre_work_phys > 0) || (g_pre_gpu && g_pre_gpu_phys > 0) || (g_pbuf && g_pbuf_phys > 0))) {
             if (yield_early_dm_in_range(s, e, eff_align)) {
@@ -2316,8 +2354,7 @@ static int32_t map_shaved_flex_tail(void *want_va, size_t tail_part, long shave_
 {
     own_alloc_inc();
     int32_t rf = map_flex_at_va(want_va, tail_part, prot);
-    if (rf != 0 && g_pbuf) {
-        release_pbuf();
+    if (rf != 0 && g_pbuf && valve_release_pbuf()) {
         rf = map_flex_at_va(want_va, tail_part, prot);
     }
     own_alloc_dec();
