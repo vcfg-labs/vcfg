@@ -13,7 +13,9 @@ Made scenes on the quarter grid, 0 = the source stays, 2 = it is out:
     bytes of A's depth: no pass after pc_layer reads that any more
  7. x3 / x4 (pc_t_*): the same scenes at t = 1/4 and 3/4, one after the other: the beam and the figure are where they are at that t, with
     their own vectors
- 8. the switch /data/bb_probe/net_layer: default, off, one number for both, nonsense
+ 8. the gather one tier down (gmv_resolve, gflags.y bit 1): what only A shows has the vector of what stands beside it, not of the figure
+    before it; what nobody shows comes from the frame that shows the farther thing
+ 9. the switch /data/bb_probe/net_layer: default, off, one number for both, nonsense
 """
 import ctypes
 import json
@@ -29,6 +31,7 @@ ROOT = HERE.parents[1]
 sys.path[:0] = [str(HERE), str(HERE.parent / "canvas_equiv"), str(ROOT / "classic" / "canvas")]
 import cpuir                                    # noqa: E402
 import graph as G                               # noqa: E402
+import gmv as GM                                # noqa: E402
 import pcnet as PC                              # noqa: E402
 import build as B                               # noqa: E402
 from emit import BUFFER_BASE, IR, TEXTURES      # noqa: E402
@@ -61,12 +64,12 @@ GT, PT = (base + 31) & ~31, ((base + 31) & ~31) + 192
 WB, LAYER = PT + 128 + 16 * len(PC.PC_BUFFERS), PT + 128 + 16 * len(PC.PC_BUFFERS) + 16
 (OUT / "ir").mkdir(parents=True, exist_ok=True)
 FTT = LAYER + 80
-RUN = ("pc_range", "pc_layer", "pc_l5", "pc_t_prep", "pc_t_splat", "pc_t_res", "pc_t_lay")
+RUN = ("pc_range", "pc_layer", "pc_l5", "pc_t_prep", "pc_t_splat", "pc_t_res", "pc_t_lay", "gmv_clear", "gmv_splat", "gmv_resolve")
 for n in RUN:
     ir = IR(buffers, {k: i for i, k in enumerate(names)})
     st = dict(next(s for s in steps if s["name"] == n), gtable=GT, ptable=PT, pcwb=WB, layer=LAYER, zflags=GT + 160, ztex=GT + 160, fttable=FTT,
-              gwide=GT + 144, f1q=n == "pc_t_prep", zidx=PT + 128 + 16 * [q[0] for q in PC.PC_BUFFERS].index("zidx"))
-    PC.EMITTERS[n](ir, st)
+              gwide=GT + 144, f1q=n in ("pc_t_prep", "gmv_splat"), zidx=PT + 128 + 16 * [q[0] for q in PC.PC_BUFFERS].index("zidx"))
+    {**PC.EMITTERS, **GM.EMITTERS}[n](ir, st)
     (OUT / "ir" / f"{n}.ll").write_text(ir.finish())
 lib = ctypes.CDLL(str(cpuir.build_dll(OUT / "ir", list(RUN), OUT / "dll", linker(OUT))))
 k32 = ctypes.windll.kernel32
@@ -287,7 +290,46 @@ check(all((q[IN][:, 30:440] == 0).all() for p, _ in at_t((A, Bz, va, vb), (1 / 3
 at_t(S, (.25,), 0.)
 check((mem("h1", "<u4", 6 * QH * QW) == 0xffffffff).all() and not mem("corrected_flow", "<f4", QH, QW, 4).any(), "strength 0 at x3 / x4: the four passes write nothing")
 
-# 8: the switch
+# 8: the gather of tier 1
+def middle(S, side):
+    """-> (270, 480): x of the vector to A (quarter cells), the weight of A"""
+    A, Bz, va, vb = S
+    pool[:PZ] = 0
+    table(0.)
+    for q in TEXTURES.values():
+        T[q // 4] = 5
+    lib.rt_set_texture(5, grey.ctypes.data, 4 * QW, 4 * QH, 4 * QW, 1)
+    T[TEXTURES["corrected"] // 4] = 3
+    lib.rt_set_texture(3, grey.ctypes.data, QW, QH, QW, 1)
+    mem("depth_a", "<f2", QH, QW)[:] = A
+    mem("depth_b", "<f2", QH, QW)[:] = Bz
+    vel = np.zeros((4 * QH, 4 * QW, 4), np.float32)
+    vel[..., 0] = np.repeat(np.repeat(vb * 4, 4, 0), 4, 1)
+    lib.rt_set_texture(4, vel.ctypes.data, 4 * QW, 4 * QH, 4 * QW, 1)
+    T[(GT + 32) // 4] = 4
+    T[GT // 4 + 1] = 3 if side else 1
+    T[(GT + 128) // 4:(GT + 128) // 4 + 4] = [413, 0, 1, 0]
+    T[(GT + 160) // 4:(GT + 160) // 4 + 4] = [1, 1, 1, 0]
+    for j, n in enumerate(("gmv_key", "gmv_vec", "gmv_mask", "gmv_stats")):
+        vs(GT + 64 + 16 * j, *gmv[n])
+    for n in ("gmv_clear", "gmv_splat", "gmv_resolve"):
+        run(n)
+    o, z = gmv["gmv_mask"]
+    return mem("corrected_flow", "<f4", QH, QW, 4)[..., 0].copy(), pool[o:o + 4 * QH * QW].view("<f4").reshape(QH, QW).copy()
+
+
+grey = np.full((4 * QH, 4 * QW, 4), .5, np.float32)
+S = scene((far, 20, None), (man, -20, (200, 280)))       # t = 1/2: he at 190..270, only A shows 270..290, B shows him still up to 280
+(x0, m0), (x1, m1) = middle(S, False), middle(S, True)
+hid = np.s_[30:240, 272:288]
+check((x1[hid] == 10).all() and (m1[hid] == 1).all(), "tier 1: what only A shows, 80 px of it, has the background's vector")
+check((x0[30:240, 272:278] == -10).all(), "as it was: beside the figure it had the figure's own")
+S = scene((far, 60, None), (.02, 16, (176, 212)), (man, 0, (240, 320)))      # nobody lands in 220..240: by the fence's vector A shows the figure from 232 on, B the fence
+(x0, m0), (x1, m1) = middle(S, False), middle(S, True)
+hid = np.s_[30:240, 233:236]
+check((m0[hid] == 1).all() and (m1[hid] == 0).all(), "tier 1: hidden in both frames: from the one that shows the farther thing")
+
+# 9: the switch
 src = (ROOT / "classic" / "source" / "canvas_live.h").read_text(encoding="utf-8")
 i = src.index("static volatile uint32_t cv_layer_x10")
 (OUT / "sw.c").write_text("#include <stdio.h>\n#include <stdint.h>\n#include <string.h>\nstatic const char *F;\n#define fopen(p, m) (F ? (fopen)(F, m) : 0)\nstatic void lg(const char *f, ...) { (void)f; }\n"

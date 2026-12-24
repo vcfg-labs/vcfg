@@ -182,28 +182,37 @@ def gmv_splat_w(k, s):
             k.e(f'after_{tag}:')
 
 
-def ring_fill(k, i, x, y, load):
+def far_side(k, s):
+    """gflags.y bit 1: the gather makes the picture (canvas_live.h): how far it looks for the vector of what only A shows"""
+    return k.compare('ne', k.op('and', k.v(f'extractelement <4 x i32> {k.desc(s["gtable"])},i32 1'), 2), 0)
+
+
+def ring_fill(k, i, x, y, load, wide=None):
     """disocclusion: the farthest (smallest) key on rings 1..RINGS around a cell without one, 8 directions; nothing near: the cell itself.
-    In the block %fill, leaves in %ringed"""
+    In the block %fill, leaves in %ringed. wide: (on, key and ring -> score): rings 1, 2, 3, 4, 6, 8, 12, 16, 24, the smallest score"""
     k.e('  br label %ring')
     k.e('ring:')
     k.e('  %ring_i = phi i32 [1,%fill],[%ring_n,%ring]')
     at = len(k.code)
     k.e('  %ring_b = phi i32 [-1,%fill],[@,%ring]')
-    best = '%ring_b'
+    best, rad, last = '%ring_b', '%ring_i', RINGS
+    if wide:
+        odd = k.sel(k.compare('eq', k.op('and', rad, 1), 1), 3, 4, 'i32')
+        rad = k.sel(k.compare('ult', rad, 3), rad, k.op('shl', odd, k.op('lshr', k.op('sub', rad, 3), 1)), 'i32')
+        last = k.sel(wide[0], 9, RINGS, 'i32')
     for sy in (-1, 0, 1):
         for sx in (-1, 0, 1):
             if sx == 0 and sy == 0:
                 continue
-            xx = x if sx == 0 else k.op('add' if sx > 0 else 'sub', x, '%ring_i')
-            yy = y if sy == 0 else k.op('add' if sy > 0 else 'sub', y, '%ring_i')
+            xx = x if sx == 0 else k.op('add' if sx > 0 else 'sub', x, rad)
+            yy = y if sy == 0 else k.op('add' if sy > 0 else 'sub', y, rad)
             inside = k.op('and', k.compare('ult', xx, QW), k.compare('ult', yy, QH), 'i1')
             n = load(k.op('add', k.op('mul', k.clip(yy, 0, QH - 1), QW), k.clip(xx, 0, QW - 1)))
-            n = k.sel(k.op('and', inside, k.compare('ne', n, 0), 'i1'), n, '-1', 'i32')
+            n = k.sel(k.op('and', inside, k.compare('ne', n, 0), 'i1'), wide[1](n, rad) if wide else n, '-1', 'i32')
             best = k.v(f'call i32 @llvm.umin.i32(i32 {best},i32 {n})')
     k.code[at] = k.code[at].replace('@', best)
     k.e('  %ring_n = add i32 %ring_i,1')
-    k.e(f'  br i1 {k.compare("ule", "%ring_n", RINGS)},label %ring,label %ringed')
+    k.e(f'  br i1 {k.compare("ule", "%ring_n", last)},label %ring,label %ringed')
     k.e('ringed:')
     return k.sel(k.compare('ne', best, '-1'), best, i, 'i32')
 
@@ -213,12 +222,21 @@ def gmv_resolve(k, s):
     i, x, y = _start(k, on)
     g2 = k.desc(s['gtable'] + 128)
     gfix = k.compare('ne', k.op('and', k.v(f'extractelement <4 x i32> {g2},i32 0'), 128), 0)
+    on2 = far_side(k, s)
     kd = b['gmv_key']
     key = _ld(k, kd, i)
     hole = k.compare('eq', key, 0)
     k.e(f'  br i1 {hole},label %fill,label %have')
     k.e('fill:')
-    fkey = ring_fill(k, i, x, y, lambda p: _ld(k, kd, p))
+    # What only A shows, because something stands before it in B, is found by no cell of B, and the hole is as wide as that thing has
+    # moved: past RINGS the cell's own vector is mostly that of the thing. What stands beside the hole moves with it: for the gather's
+    # picture the farthest cell in a wider circle, where every cell of distance costs 1/16 of an octave of depth
+    def score(n, rad):
+        c = k.v(f'call i32 @llvm.umin.i32(i32 {k.op("and", n, (1 << KEY_SHIFT) - 1)},i32 {QN - 1})')
+        z = k.v(f'call i16 @llvm.amdgcn.raw.buffer.load.i16(<4 x i32> {k.vd("depth_b")},i32 {k.op("shl", c, 1)},i32 0,i32 0)')
+        z = k.v(f'call i32 @llvm.umin.i32(i32 {k.op("add", k.cast("zext", z, "i16", "i32"), k.op("shl", rad, 6))},i32 16382)')
+        return k.sel(on2, k.op('or', k.op('shl', z, KEY_SHIFT), c), n, 'i32')
+    fkey = ring_fill(k, i, x, y, lambda p: _ld(k, kd, p), (on2, score))
     k.e('  br label %have_join')
     k.e('have:')
     k.e('  br label %have_join')
@@ -316,7 +334,10 @@ def gmv_resolve(k, s):
     near_b = zany_nearer('depth_b', jbx, jby)
     occl_a = k.op('and', k.op('and', near_a, zuse_on, 'i1'), not_hole, 'i1')
     occl_b = k.op('and', k.op('and', near_b, zuse_on, 'i1'), not_hole, 'i1')
-    m_gf = k.sel(is_hole, f(1), f(.5))
+    # a hole: A, but (far_side) B where A shows the nearer thing: the farther one is what is uncovered
+    zb_at = k.read('depth_b', k.op('add', k.op('mul', jby, QW), jbx))
+    a_near = k.op('and', on2, k.compare('ogt', za, k.fa(k.fm(zb_at, f(1 + ZTOL)), f(1e-4)), 'float'), 'i1')
+    m_gf = k.sel(is_hole, k.sel(a_near, f(0), f(1)), f(.5))
     m_gf = k.sel(occl_b, f(1), m_gf)
     m_gf = k.sel(occl_a, f(0), m_gf)
     k.e('  br label %occl_done')

@@ -2497,8 +2497,8 @@ def gather_t(k,s):
     m_hole=k.sel(use_a_cp,f(1),f(0))
     kd=k.desc(s['fttable'])
 
-    def tap_body(it,acc):
-        sx,sy=k.op('and',it,1),k.op('lshr',it,1)
+    def tap(it):
+        sx,sy=k.op('and',it,1),k.op('and',k.op('lshr',it,1),1)
         px=k.clip(k.op('add',ix,sx),0,QW-1)
         py=k.clip(k.op('add',iy,sy),0,QH-1)
         wx=k.sel(k.compare('eq',sx,0),k.fs(f(1),fx),fx)
@@ -2529,11 +2529,63 @@ def gather_t(k,s):
         num=k.fm(omt,sm0)
         den=_sf_max(k,k.fa(num,k.fm(tf,k.fs(f(1),sm0))),f(1e-5))
         mt=k.sel(has_k,k.fm(num,k.fn('amdgcn.rcp',den)),m_hole)
-        return [k.fa(acc[0],k.fm(wb,sd0)),k.fa(acc[1],k.fm(wb,sd1)),
-                k.fa(acc[2],k.fm(wb,sd2)),k.fa(acc[3],k.fm(wb,sd3)),
-                k.fa(acc[4],k.fm(wb,mt)),k.fa(acc[5],k.fm(wb,sz0))]
+        return [sd0,sd1,sd2,sd3,mt,sz0],wb
 
-    d0,d1,d2,d3,mt,zt=k.accumulate('ft_taps',4,[f(0)]*6,tap_body)
+    # The four cells around the pixel. Rounds 0 .. 3: their mean. Where their vectors differ by more than a display px a mean belongs to
+    # neither layer (it drew the outline of a figure again beside it): then rounds 4 .. 7 (gflags.y bit 1) take the colours by every cell's
+    # own vector and mix those: by nearness, and by how well the two frames agree (what only one of them shows has a fixed cost).
+    # The guards below go by the vector of the heaviest cell. The two halves share the state: 0 .. 3 sum of the vectors | the heaviest
+    # cell's, 4 sum of the weight of A | the heaviest weight, 5 sum of zt, 6 .. 9 range of the vectors | A's colours and weight, 10 .. 13 B's
+    pick=k.op('and',is_gv,k.compare('ne',k.op('and',k.v(f'extractelement <4 x i32> {k.desc(s["gtable"])},i32 1'),2),0),'i1')
+    ini=[f(0)]*6+[f(1e9),f(-1e9),f(1e9),f(-1e9)]+[f(0)]*4
+    k.e('  br label %tl_pre')
+    k.e('tl_pre:')
+    k.e('  br label %tl')
+    k.e('tl:')
+    k.e('  %tl_i = phi i32 [0,%tl_pre],[%tl_n,%tl_latch]')
+    st=[f'%tl_s{j}' for j in range(len(ini))]
+    for j,v0 in enumerate(ini):
+        k.e(f'  %tl_s{j} = phi float [{v0},%tl_pre],[%tl_o{j},%tl_latch]')
+    q,wb=tap('%tl_i')
+    k.e(f'  br i1 {k.compare("ult","%tl_i",4)},label %tl_mean,label %tl_pick')
+    k.e('tl_mean:')
+    mean=[k.fa(a,k.fm(wb,b)) for a,b in zip(st,q)]
+    span=[_sf_min(k,st[6],q[0]),_sf_max(k,st[7],q[0]),_sf_min(k,st[8],q[1]),_sf_max(k,st[9],q[1])]
+    k.e('  br label %tl_latch')
+    k.e('tl_pick:')
+    pa,pb=k.fm(tf,f(2)),k.fm(omt,f(2))
+    su,sv=k.fm(k.fa(k.cf(x),f(.5)),f(1/FULL_W)),k.fm(k.fa(k.cf(y),f(.5)),f(1/FULL_H))
+    ca=k.tex('a',k.fa(su,k.fm(k.fm(pa,q[0]),f(1/QW))),k.fa(sv,k.fm(k.fm(pa,q[1]),f(1/QH))),True,7)
+    cb=k.tex('b',k.fa(su,k.fm(k.fm(pb,q[2]),f(1/QW))),k.fa(sv,k.fm(k.fm(pb,q[3]),f(1/QH))),True,7)
+    both=k.op('and',k.compare('ogt',q[4],f(.02),'float'),k.compare('olt',q[4],f(.98),'float'),'i1')
+    cost=k.sel(both,_sf_mad3(k,[k.channel(ca,c) for c in range(3)],[k.channel(cb,c) for c in range(3)]),f(.03))
+    w=k.fm(k.fa(wb,f(1/64)),k.fn('exp2',k.fm(cost,f(-40))))
+    first=k.compare('eq','%tl_i',4)
+    o=[k.sel(first,f(0),v0) if j!=5 else v0 for j,v0 in enumerate(st[:10])]+st[10:]
+    heavy=k.compare('ogt',w,o[4],'float')
+    wa_i,wb_i=k.fm(w,q[4]),k.fm(w,k.fs(f(1),q[4]))
+    best=[k.sel(heavy,n,p) for n,p in zip(q[:4]+[w],o[:5])]+[o[5]]
+    best+=[k.fa(o[6+c],k.fm(wa_i,k.channel(ca,c))) for c in range(3)]+[k.fa(o[9],wa_i)]
+    best+=[k.fa(o[10+c],k.fm(wb_i,k.channel(cb,c))) for c in range(3)]+[k.fa(o[13],wb_i)]
+    k.e('  br label %tl_latch')
+    k.e('tl_latch:')
+    new=mean+span+st[10:],best
+    for j,(u0,u1) in enumerate(zip(*new)):
+        k.e(f'  %tl_o{j} = phi float [{u0},%tl_mean],[{u1},%tl_pick]')
+    k.e('  %tl_n = add i32 %tl_i,1')
+    split=k.compare('ogt',_sf_max(k,k.fs('%tl_o7','%tl_o6'),k.fs('%tl_o9','%tl_o8')),f(.25),'float')
+    # after round 3 only the split ones go on, to the end
+    more=k.sel(k.compare('eq','%tl_n',4),k.op('and',split,pick,'i1'),k.compare('ult','%tl_n',8),'i1')
+    k.e(f'  br i1 {more},label %tl,label %ft_taps_done')
+    k.e('ft_taps_done:')
+    split=k.compare('eq','%tl_n',8)
+    sum_a,sum_b=_sf_max(k,'%tl_o9',f(1e-6)),_sf_max(k,'%tl_o13',f(1e-6))
+    d0,d1,d2,d3=[f'%tl_o{j}' for j in range(4)]
+    mt=k.sel(split,k.fm(sum_a,k.fn('amdgcn.rcp',k.fa(sum_a,sum_b))),'%tl_o4')
+    mix_a=[k.fm(f'%tl_o{6+c}',k.fn('amdgcn.rcp',sum_a)) for c in range(3)]
+    mix_b=[k.fm(f'%tl_o{10+c}',k.fn('amdgcn.rcp',sum_b)) for c in range(3)]
+    has_a,has_b=(k.op('and',split,k.compare('ogt',v0,f(1e-4),'float'),'i1') for v0 in (sum_a,sum_b))
+    zt='%tl_o5'
     s_a,s_b=k.fm(tf,f(2)),k.fm(omt,f(2))
     oax,oay=k.fm(s_a,d0),k.fm(s_a,d1)
     obx,oby=k.fm(s_b,d2),k.fm(s_b,d3)
@@ -2609,8 +2661,9 @@ def gather_t(k,s):
     eb_h=k.v(f'phi float [{eb_f},%ft_hq],[{houts["ft_hc"][1]},%ft_hc],[{houts["ft_hr"][1]},%ft_hr]')
     a_col=k.tex('a',au,av,True,7)
     b_col=k.tex('b',bu,bv,True,7)
-    ac_t=[k.channel(a_col,c) for c in range(3)]
-    bc_t=[k.channel(b_col,c) for c in range(3)]
+    # a side that no cell has a word for keeps the sample of the heaviest cell
+    ac_t=[k.sel(has_a,mix_a[c],k.channel(a_col,c)) for c in range(3)]
+    bc_t=[k.sel(has_b,mix_b[c],k.channel(b_col,c)) for c in range(3)]
     dab_t=_sf_mad3(k,ac_t,bc_t)
     shA_t=k.clampf(k.fm(k.fs(k.fm(_sf_max(k,k.fn('fabs',oax),k.fn('fabs',oay)),f(4)),f(2)),f(.5)),0,1)
     shB_t=k.clampf(k.fm(k.fs(k.fm(_sf_max(k,k.fn('fabs',obx),k.fn('fabs',oby)),f(4)),f(2)),f(.5)),0,1)

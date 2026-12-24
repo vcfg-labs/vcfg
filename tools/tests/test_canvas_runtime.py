@@ -387,7 +387,7 @@ static int layer_checks(uint32_t *tail, uint64_t b, uint64_t mid) {
         uint32_t n=canvas_build_multi(&d,b,mids,m,1920,8,seq&3u,seq,33333,1,1,idx,tail), *t=(uint32_t *)(ctl+(seq&3u)*CV_SLOT_BYTES);
         CHECK(n && t[CV_PTABLE/4u]==(i!=0));
         CHECK(t[CV_LAYER/4u]==(i && m==1u ? l : 0u) && t[CV_LAYER/4u+3u]==(m>1u ? l : 0u));
-        if (i) CHECK(t[CV_LAYER/4u+1u]==1280u && t[CV_LAYER/4u+2u]==1792u);
+        if (i) CHECK(t[CV_LAYER/4u+1u]==1280u && t[CV_LAYER/4u+2u]==1792u && t[CV_GTABLE/4u+1u]==1u);   /* A's side of the gather: not here */
         CHECK(dispatches(d,n,CV_PC_OUT_T_PASS)==(m>1u));
         const uint32_t ps[4]={CV_PC_T_PREP_PASS,CV_PC_T_SPLAT_PASS,CV_PC_T_RES_PASS,CV_PC_T_LAY_PASS};
         for (int j=0;j<4;j++) CHECK(dispatches(d,n,ps[j])==(m>1u && l));
@@ -401,6 +401,15 @@ static int layer_checks(uint32_t *tail, uint64_t b, uint64_t mid) {
         finish(seq,i?0.f:3.f);
     }
     cv_layer_x10=120u|10u<<10|10u<<20; cv_layer_t_x10=120u;
+    /* one tier down the gather makes the picture: gflags.y bit 1, A's side too, by the same switch; never in the net's order */
+    for (int i=0;i<3;i++,seq++) {
+        cv_gov_tier=1; if (i==2) cv_layer_x10=10u<<10|10u<<20;
+        uint32_t m=i==1?2u:1u, n=canvas_build_multi(&d,b,mids,m,1920,8,seq&3u,seq,33333,1,1,idx,tail), *t=(uint32_t *)(ctl+(seq&3u)*CV_SLOT_BYTES);
+        CHECK(n && !t[CV_PTABLE/4u] && t[CV_GTABLE/4u+1u]==(i==2?1u:3u));
+        { uint16_t *zz=(uint16_t *)cv_ptr(cv_zpend_slot); for (unsigned j=0;j<480u*270u;j++) zz[j]=(uint16_t)(0x2000u+(j%977u)); }
+        zfg_mode=mvfg_mode=1; finish(seq,0.f);
+    }
+    cv_gov_tier=0; cv_layer_x10=120u|10u<<10|10u<<20;
     zfg_mode=mvfg_mode=0; cv_initialized_pool=0; cv_need_cold=1; cv_last_dt=0;
     return 0;
 }
