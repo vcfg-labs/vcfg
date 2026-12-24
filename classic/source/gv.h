@@ -104,6 +104,10 @@ void gv_mvfg_wide_note(uint32_t good, uint32_t neutral, uint32_t bad);
 #define GV_MV_QUIET_MAX 120u   // moving frames without one good check that fail an unconfirmed decode (~4 s of motion)
 #endif
 int  gv_mvfg_trusted(uint32_t gen);
+// 1 = an earlier start of this title version has confirmed target generation gen (canvas_live.h LEAD): seeded with no failure
+// on record, or found by the scans with the size, format and decode of the record (the address may move)
+#define GV_HAS_KNOWN 1
+int  gv_mvfg_known(uint32_t gen);
 #define GV_HAS_VSTALE 1
 void gv_mvfg_stale(uint32_t gen, int on);   // identified velocity on fallback for 90 frames -> allow background identity scan
 // gvfit (REPORT_GVCAL): the canvas hands each gmv_stats frame (blocks 0-2, gvfit.h) of an unconfirmed wide target in

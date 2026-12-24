@@ -740,6 +740,7 @@ static int v_stale_now(void)
 #define GVC_REQ_V_BAN_CLEAR 64   // every candidate was banned: clear gvcache bans and search again
 #define GVC_REQ_V_DROP     128   // a session-confirmed wide decode was revoked: clear GC.v so gvc_tick does not re-seed it
 static volatile uint32_t g_gvc_req = 0, g_gvc_vgood = 0, g_gvc_vbad = 0, g_gvc_zgood = 0;
+static volatile uint32_t g_gvc_known = 0xffffffffu;   // the target generation an earlier session has confirmed (gv_mvfg_known)
 static volatile uint64_t g_tr_hist = 0;   // recent informative checks (bit 0 = latest: 1 good, 0 bad)
 static volatile uint32_t g_tr_inf = 0;    // monotonic informative check count (good + bad)
 #define GV_TRUST_GOOD    30u              // good canvas checks before unconfirmed game vectors make the middle frame
@@ -4953,6 +4954,7 @@ static struct {
     uint32_t v_unc, z_unc;                        // failures not counted (outside the game) this session
     uint32_t zfails;                              // depthfix: seeded depth failures in a row (session; apart from fails)
     int v_f0;                                     // velocity came from gvcache with fails == 0 or was confirmed this session
+    int v_dec;                                    // the same, and stays when the seed only saw nothing at its address
     uint64_t ban[8];                              // candidate addresses whose decodes all failed on real motion
     uint32_t ban_ttl[8];                          // remaining sessions before ban expires (1..GVC_BAN_TTL)
     uint32_t nban;
@@ -5039,6 +5041,7 @@ static int gvc_hold(uint32_t w, uint32_t pitch, uint64_t addr) { (void)w; (void)
 static void gvc_v_unseed(void) { __atomic_store_n(&V.id, 0, __ATOMIC_RELEASE); }
 static void gvc_v_seeded_ok(int conf)
 {
+    if (conf) __atomic_store_n(&g_gvc_known, __atomic_load_n(&V.gen, __ATOMIC_ACQUIRE), __ATOMIC_RELEASE);
     V.seeded = conf ? 1 : 2;
     v_arm_state(conf, 0);
     if (__atomic_load_n(&g_mvban_req, __ATOMIC_ACQUIRE) == V.addr)
@@ -5238,7 +5241,7 @@ static void gvc_drop(const char *why)
     lg("gvcache dropped %s: %s; the scanner finds the targets as without the cache\n", GC.path, why);
     memset(&GC.v, 0, sizeof(GC.v)); memset(&GC.z, 0, sizeof(GC.z));
     if (g_camcb) g_gvc_cam[0] = 0;
-    GC.file = 0; GC.fails = 0; GC.v_f0 = 0; GC.nban = 0;
+    GC.file = 0; GC.fails = 0; GC.v_f0 = GC.v_dec = 0; GC.nban = 0;
 }
 static void gvc_load(void)
 {
@@ -5293,7 +5296,7 @@ static void gvc_load(void)
     }
     GC.file = 1;
     if (!GC.size) { GC.sp = sp > 16384u ? 0u : (uint32_t)sp; GC.last = last > 16384u ? 0u : (uint32_t)last; }
-    GC.v_f0 = GC.v.ok && GC.fails == 0;
+    GC.v_f0 = GC.v_dec = GC.v.ok && GC.fails == 0;
     if (GC.v.ok && gvc_ban_del(GC.v.addr)) ban_aged = 1;
     if (g_mvfg) gvc_ban_sync_dead();
     if (ban_seen && GC.vfails >= GVC_FAIL_MAX) {
@@ -5390,6 +5393,8 @@ static void gvc_failed(uint64_t now, int depth)
         return;
     }
     GC.fails++; GC.v_f0 = 0;
+    // the quiet rules of the canvas end with one failed check: more than that is a word about the decode, not the address
+    if (__atomic_load_n(&g_tr_inf, __ATOMIC_ACQUIRE) - GC.vinf0 > 1u) GC.v_dec = 0;
     if (GC.fails >= GVC_FAIL_MAX) {
         char why[96];
         snprintf(why, sizeof(why), "seeded targets failed the canvas check %u times in a row", GC.fails);
@@ -5527,7 +5532,14 @@ static void gvc_confirm(void)
     int dirty = 0, reset = 0;
     uint32_t vg = __atomic_load_n(&V.gen, __ATOMIC_ACQUIRE), zg = __atomic_load_n(&Z.gen, __ATOMIC_ACQUIRE);
     uint32_t vgood = __atomic_load_n(&g_gvc_vgood, __ATOMIC_ACQUIRE), zgood = __atomic_load_n(&g_gvc_zgood, __ATOMIC_ACQUIRE);
-    if (vg != GC.vgen) { GC.vgen = vg; GC.vgood0 = vgood; GC.vinf0 = __atomic_load_n(&g_tr_inf, __ATOMIC_ACQUIRE); GC.vconf = 0; }
+    if (vg != GC.vgen) {
+        GC.vgen = vg; GC.vgood0 = vgood; GC.vinf0 = __atomic_load_n(&g_tr_inf, __ATOMIC_ACQUIRE); GC.vconf = 0;
+        // found by the scans: the record's target at another address? (some titles place it anew at every start)
+        if (V.ok && !V.seeded && GC.v.ok && GC.v_dec && V.w == GC.v.w && V.h == GC.v.h && V.d.fmt == GC.v.fmt &&
+            V.d.num == GC.v.num && (V.wide != 0) == (GC.v.dec != 0) &&
+            (!V.wide || (V.dec.ax == GC.v.dx[0] && V.dec.ay == GC.v.dx[1] && V.dec.bx == GC.v.dx[2] && V.dec.by == GC.v.dx[3])))
+            __atomic_store_n(&g_gvc_known, vg, __ATOMIC_RELEASE);
+    }
     if (zg != GC.zgen) { GC.zgen = zg; GC.zgood0 = zgood; GC.zconf = 0; }
     if (g_mvfg && V.ok && (!V.wide || g_gvwide_fg) && !GC.vconf && gv_trust_window_ok(GC.vinf0, vgood - GC.vgood0)) {
         GC.vconf = 1;
@@ -5571,7 +5583,7 @@ static void gvc_confirm(void)
                     GC.v.dec != e.dec || (e.dec && memcmp(GC.v.dx, e.dx, sizeof(e.dx)) != 0)) // NOLINT(bugprone-suspicious-memory-comparison,cert-exp42-c,cert-flp37-c): false positive: bitwise float compare on purpose
                     dirty = 1;
                 GC.v = e;
-                GC.v_f0 = 1;
+                GC.v_f0 = GC.v_dec = 1;
             }
         }
     }
@@ -5696,7 +5708,7 @@ static void gvc_tick(uint64_t now)
     if (req & GVC_REQ_V_FAILED) gvc_failed(now, 0);
     if (req & GVC_REQ_Z_FAILED) gvc_failed(now, 1);
     if ((req & GVC_REQ_V_DROP) && GC.v.ok && !gvc_odd(GC.v.w, GC.v.pitch)) {
-        memset(&GC.v, 0, sizeof(GC.v)); GC.vconf = 0; GC.v_f0 = 0;
+        memset(&GC.v, 0, sizeof(GC.v)); GC.vconf = 0; GC.v_f0 = GC.v_dec = 0;
         if (GC.file) gvc_store("revoked decode");
     }
     if (req & GVC_REQ_V_UNREADABLE) gvc_unreadable(now, 0);
@@ -6696,6 +6708,7 @@ int gv_mvfg_on(void) { return g_mvfg; }
 // gvcache: one good canvas check of the velocity target / one plausible frame of the game depth (IO thread counts)
 // 1 / 2 = the current velocity target came from gvcache with fails 0 / > 0 (its failure is handled there)
 int gv_mvfg_seeded(void) { return g_mvfg && V.ok ? V.seeded : 0; }
+int gv_mvfg_known(uint32_t gen) { return g_mvfg && gen == __atomic_load_n(&g_gvc_known, __ATOMIC_ACQUIRE); }
 // gvwalk round 2 (gv.h GV_HAS_TRUST): may the target of generation gen make the middle frame? Submit thread.
 static uint32_t g_tr_gen = 0xffffffffu, g_tr_good0 = 0, g_tr_inf0 = 0; static int g_tr_ok = 0;
 int gv_mvfg_trusted(uint32_t gen)
