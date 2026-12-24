@@ -100,14 +100,17 @@ def part_c4() -> None:
     fn = m[m.index("static void np_loader_notice(void)"):]
     fn = fn[:fn.index("\n}\n")]
     assert "if (told || !np_loader_gone()) return;" in fn and "told = 1;" in fn
-    assert fn.count("lg(") == 1 and fn.count("vn_event(VN_NP_OFF, 0, 0);") == 1
+    assert fn.count("lg(") == 1 and fn.count("vn_event(VN_NP_OFF, fg_live_now() == 0 && strstr(g_cv_fail_tag, \"LOWMEM\") != NULL, 0);") == 1
+    assert "if (!__atomic_load_n(&g_fg_decided, __ATOMIC_ACQUIRE)) return;" in fn, "the text depends on the frame-120 verdict"
     pre = m[:m.index("static void np_loader_notice(void)")]
     assert pre.rstrip().endswith("#ifdef VCFG_NETPOOL") or pre[pre.rindex("#if"):].startswith("#ifdef VCFG_NETPOOL")
-    mm = re.search(r'case VN_NP_OFF:\s*snprintf\(t, sizeof\(t\), "([^"]+)"\)', vn)
-    assert mm, "VN_NP_OFF text"
-    t = mm.group(1)
-    assert t.startswith("VCFG: ") and len(t) <= 80 and all(ord(c) < 128 for c in t)
-    assert "pool off" in t and "BinLoader" in t and "9090" in t and "turn on" in t
+    mm = re.search(r'case VN_NP_OFF:[^\n]*\n\s*snprintf\(t, sizeof\(t\), a \? "([^"]+)"\s*: "([^"]+)"\)', vn)
+    assert mm, "VN_NP_OFF texts"
+    for t in mm.groups():
+        assert t.startswith("VCFG: ") and len(t) <= 120 and all(ord(c) < 128 for c in t), (len(t), t)
+        assert t.upper().startswith("VCFG: TURN ON BINLOADER"), "the action first"
+        assert "Settings > GoldHEN > Server Settings > BinLoader" in t
+    assert "restart the game" in mm.group(1) and "FG needs memory" in mm.group(1)
     assert "k == VN_NP_OFF" in vn, "once per session"
     code = re.sub(r"//[^\n]*", "", m)
     holds = re.findall(r"[^\n]*\bNP_HOLD\(\)[^\n]*", code)

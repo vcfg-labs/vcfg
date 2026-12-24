@@ -7224,6 +7224,9 @@ static int classic_memo_read(char *out, size_t cap)
 
 // The memo that plugin_load read, with another pool digit ('1': the retry is used up, '0': it is not). 1 = written
 static char g_memo_line[192];
+#ifdef VCFG_NETPOOL
+static int np_loader_gone(void);
+#endif
 static void classic_memo_write(const char *why, uint32_t fmt)
 {
     char p[96], line[192];
@@ -7232,8 +7235,15 @@ static void classic_memo_write(const char *why, uint32_t fmt)
     char wait[40] = "";
     unsigned wl = gbm_wait_first(why ? why : "CANVAS LOWMEM");
     if (g_memo_wait && wl) {   // memo_retry: a failed retry keeps the doubled pause of its own memo
+        unsigned left;
         if (g_memo_retry == 2) wl = gbm_num(g_memo_line, " next=", wl);
-        snprintf(wait, sizeof(wait), " left=%u next=%u", wl, wl);
+        left = wl;
+#ifdef VCFG_NETPOOL
+        // the player is told to turn the BinLoader on and to restart (np_loader_notice): the next start has to try the
+        // canvas, not classic. Once: a retry that is refused again keeps its pause
+        if (!g_memo_retry && np_loader_gone() && strstr(why ? why : "CANVAS LOWMEM", "LOWMEM")) left = 0u;
+#endif
+        snprintf(wait, sizeof(wait), " left=%u next=%u", left, wl);
     }
 #ifdef VCFG_NETPOOL
     if (g_np_fb) pool = g_memo_retry || __atomic_load_n(&g_np.st, __ATOMIC_ACQUIRE) == NP_READY ? " pool=1" : " pool=0";
@@ -10135,11 +10145,11 @@ static void np_loader_notice(void)
 {
     static int told = 0;
     if (told || !np_loader_gone()) return;
-    if (g_np_fb && !__atomic_load_n(&g_fg_decided, __ATOMIC_ACQUIRE)) return;   // the canvas may not need that pool
+    if (!__atomic_load_n(&g_fg_decided, __ATOMIC_ACQUIRE)) return;   // the canvas may not need that pool
     told = 1;
     lg("netpool: 127.0.0.1:%d (GoldHEN BinLoader) refused the connect -> no external memory pool in this launch; "
        "player told to turn the BinLoader on\n", PH_D_PORT);
-    vn_event(VN_NP_OFF, 0, 0);
+    vn_event(VN_NP_OFF, fg_live_now() == 0 && strstr(g_cv_fail_tag, "LOWMEM") != NULL, 0);   // 1 = no FG for want of memory
 }
 #endif
 
