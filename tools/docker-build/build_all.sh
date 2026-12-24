@@ -72,7 +72,7 @@ if [ "$BENCH" = 1 ]; then
   echo "bench: build/classic-bench/bench_shaders.h generated with $BLLC (see bench-shaders.txt)"
 fi
 # Build identity for the boot/trace "git=" field: the tree is copied without .git, so resolve it here on the host.
-GITSHA=$(git -C "$SRC" rev-parse --short=12 HEAD 2>/dev/null || true); GITSHA=${GITSHA:-unknown}
+GITSHA=$(git -C "$SRC" rev-parse --short=7 HEAD 2>/dev/null || true); GITSHA=${GITSHA:-unknown}
 if [ "$GITSHA" != unknown ] && [ -n "$(git -C "$SRC" status --porcelain 2>/dev/null)" ]; then GITSHA=$GITSHA-dirty; fi
 echo "build identity: git=$GITSHA"
 rm -f "$OUT/vcfg.prx" "$OUT/vcfg_classic.prx" "$OUT/vcfg_classic_bench.prx" "$OUT/vcfg_classic_dev.prx" "$OUT/VCFG_v$VER.pkg" "$OUT/VCFG_v$VER-dmdiag.pkg"
