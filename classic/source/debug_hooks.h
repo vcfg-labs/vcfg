@@ -592,6 +592,16 @@ static int crash_addr_readable(uintptr_t addr, size_t len)
     return (vq.unk04 & 1) != 0;
 }
 
+// A second fault while a report is written. Of the thread that writes it: the report's own, or hz_crash_revert's behind it. With SA_NODEFER
+// it came back to the same instruction for ever, a frozen picture instead of the end of the game: the system's own handler takes it.
+static volatile int g_crash_tid;
+static void crash_again(int sig)
+{
+    if (g_crash_tid != scePthreadGetthreadid()) return;
+    OrbisSigaction own;
+    memset(&own, 0, sizeof(own));
+    sigaction(sig, &own, NULL);
+}
 static void crash_sig_handler(int sig, void *info, void *uctx)
 {
     // crashfix: a SIGSEGV / SIGBUS inside an armed vcfg_probe_call guard on THIS thread (a plugin read of a game page
@@ -599,7 +609,8 @@ static void crash_sig_handler(int sig, void *info, void *uctx)
     // lives. Any other fault (unguarded, another thread, si_addr in the NULL page or in the plugin's own module) falls
     // through to the normal report below.
     vcfg_probe_recover(sig, info, uctx);
-    if (__atomic_exchange_n(&g_in_crash, 1, __ATOMIC_ACQ_REL) != 0) return;
+    if (__atomic_exchange_n(&g_in_crash, 1, __ATOMIC_ACQ_REL) != 0) { crash_again(sig); return; }
+    g_crash_tid = scePthreadGetthreadid();
     flush_map_run();
 
     char cpath[64], bpath[64], tname[64];
