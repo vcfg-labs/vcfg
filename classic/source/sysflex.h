@@ -99,6 +99,7 @@ static inline int sf_ok_pass(const char *t, size_t *budget)
 static struct {
     int src;              /* 1: this launch's g_np pool is made in this process (cleared when sfp_open fails) */
     int own;              /* 1: of physhm, paid by the title's FlexibleMemory; 0: of system flexible memory */
+    int tried;            /* a pool of this process was asked for in this launch */
     int can_back;         /* own: its memory can be exchanged for the system's at the same address (sff_swap_works) */
     int physhm_after;     /* the physhm pool is the fallback when the sysflex map fails */
     int ok_read;          /* sysflex.ok read once */
@@ -201,8 +202,8 @@ static int sfp_open(char *fail, size_t fail_n)
     else
     np_logf("MEMPLAN canvas where=sysflex why=dm short, sysflex PASS need=0x%llx sysflex=%zuK",
             (unsigned long long)SFP_BYTES, sfp_avail() >> 10);
+    if (paid) g_sfp.can_back = sff_swap_works(hint);   // before the pool is there for anybody: own_watch reads the answer
     __atomic_store_n(&n->st, NP_READY, __ATOMIC_RELEASE);
-    if (paid) g_sfp.can_back = sff_swap_works(hint);
     return 1;
 }
 
@@ -213,24 +214,37 @@ static int own_marked(void)   // an earlier start ran low; holds for the version
     own_mark_path(p, sizeof(p));
     return ph_ps4_read_text(p, t, (int)sizeof(t)) > 0 && mark_holds(t, VCFG_TRACE_VERSION);
 }
-// The title's memory goes back, step by step (io thread, own_watch): 0 = go on next time, 1 = over. First the canvas stops for the session
-// (cv_fault 1, as after a frame the GPU never finished); when nothing of ours is on the GPU any more, a second later, the memory is
-// exchanged. The addresses stay valid for whatever still reads them.
+// Does nothing of ours read or write the pool, on the CPU's way to the GPU or on the GPU? The one place that knows who uses an own pool: the
+// canvas with its 2.36 tier (their frames end with the canvas label), the submitters, and the upscaler's picture, which is in every real
+// frame. The motion pairs never get the tail of an own pool (main.c, gv_pairs_set_pool): they write from the title's own submits.
+static int own_quiet(void)
+{
+    return !canvas_release_blocked() && !__atomic_load_n(&g_fg_submitting, __ATOMIC_SEQ_CST) && !__atomic_load_n(&g_ups_pool_va, __ATOMIC_ACQUIRE);
+}
+// The title's memory goes back, step by step (io thread, own_watch): 0 = go on next time, 1 = over. First the 32 MB of the system are
+// taken and held, so that they are certain; only then the canvas stops for the session (cv_fault 1, as after a frame the GPU never
+// finished). A second later at the earliest, when the pool is quiet, its memory is exchanged. The addresses stay valid for whatever
+// still reads them.
 static int own_give_back(uint64_t now)
 {
     static uint64_t stopped;
+    static void *held;
     Np *n = &g_np;
-    if (!g_sfp.can_back || g_ups_pool_va) {   // the upscaler's picture lies in the pool: every real frame uses it
-        STAGE("own pool: it cannot go back (%s)", g_sfp.can_back ? "the upscaler uses it" : "no exchange on this system");
-        return 1;
-    }
     if (!stopped) {
+        if (!__atomic_load_n(&n->decided, __ATOMIC_ACQUIRE)) return 0;   // who gets a part of the pool is not settled yet
+        int rc = 0;
+        if (!g_sfp.can_back || g_ups_pool_va || (rc = sf_ps4_map(&held, SFP_BYTES, 0x33, 0)) != 0 || !held) {
+            STAGE("own pool: it cannot go back (%s 0x%08x), frame generation goes on", !g_sfp.can_back ? "no exchange on this system" : g_ups_pool_va
+                  ? "the upscaler uses it" : "the system has no 32 MB", (unsigned)rc);
+            return 1;
+        }
         stopped = now;
         __atomic_store_n(&cv_fault, 1, __ATOMIC_RELEASE);
         STAGE("own pool: frame generation stops for this session, the title gets its %u MB back", (unsigned)(SFP_BYTES >> 20));
         return 0;
     }
-    if (now - stopped < 1000000ull || canvas_release_blocked() || __atomic_load_n(&g_fg_submitting, __ATOMIC_SEQ_CST)) return 0;
+    if (now - stopped < 1000000ull || !own_quiet()) return 0;
+    ph_ps4_unmap(held, SFP_BYTES);
     int64_t f0 = ph_ps4_flex();
     int rc = sff_swap(n->vg, SFP_BYTES, 0);
     int64_t f1 = ph_ps4_flex();
@@ -249,20 +263,22 @@ static void own_watch(uint64_t now)
     static int low;   // 1 = it goes back, 2 = that is over
     if (!g_sfp.src || !g_sfp.own || now < next || __atomic_load_n(&g_np.st, __ATOMIC_ACQUIRE) != NP_READY) return;
     next = now + 500000ull;
-    if (low == 1 && own_give_back(now)) low = 2;
     int64_t f = ph_ps4_flex();
-    if (f < 0 || f >= least) return;
-    if (least == INT64_MAX || f / 0x800000 != least / 0x800000)
-        np_logf("own pool: the title has %lld MB of FlexibleMemory left, the least so far (frame %u)", (long long)(f >> 20), g_flips);
-    least = f;
-    if (low || !own_low(f)) return;
-    char p[80], t[96];
-    own_mark_path(p, sizeof(p));
-    snprintf(t, sizeof(t), "own pool: %lld KB of FlexibleMemory left at frame %u v=%s\n", (long long)(f >> 10), g_flips, VCFG_TRACE_VERSION);
-    low = 1;
-    int rc = ph_ps4_write_text(p, t);
-    STAGE("own pool: %s has only %lld KB of FlexibleMemory left at frame %u -> no own pool from the next start on%s", g_title_id,
-          (long long)(f >> 10), g_flips, rc ? " (the mark could not be written)" : "");
+    if (f >= 0 && f < least) {
+        if (least == INT64_MAX || f / 0x800000 != least / 0x800000)
+            np_logf("own pool: the title has %lld MB of FlexibleMemory left, the least so far (frame %u)", (long long)(f >> 20), g_flips);
+        least = f;
+        if (!low && own_low(f)) {
+            char p[80], t[96];
+            own_mark_path(p, sizeof(p));
+            snprintf(t, sizeof(t), "own pool: %lld KB of FlexibleMemory left at frame %u v=%s\n", (long long)(f >> 10), g_flips, VCFG_TRACE_VERSION);
+            low = 1;
+            int rc = ph_ps4_write_text(p, t);
+            STAGE("own pool: %s has only %lld KB of FlexibleMemory left at frame %u -> no own pool from the next start on%s", g_title_id,
+                  (long long)(f >> 10), g_flips, rc ? " (the mark could not be written)" : "");
+        }
+    }
+    if (low == 1 && own_give_back(now)) low = 2;
 }
 
 static void *sfp_thread(void *arg)
