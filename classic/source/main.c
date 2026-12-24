@@ -16269,7 +16269,7 @@ static void pad_menu_real(const PadDataRaw *latest)
             return;
         }
     }
-    if (latest->timestamp && latest->timestamp == g_pad_last_ts && raw_btn == g_pad_last_raw) return;
+    if (latest->timestamp && latest->timestamp == g_pad_last_ts && raw_btn == g_pad_last_raw && (g_menu_open || !g_combo_t)) return;   // nothing new; but a pad may send nothing while its buttons are held for the menu
     g_pad_last_ts = latest->timestamp;
     g_pad_last_raw = raw_btn;
     { static uint32_t tile_prev; uint32_t te = raw_btn & ~tile_prev; tile_prev = raw_btn;
