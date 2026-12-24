@@ -394,9 +394,11 @@ static int g_sim_checked_release_dm_calls = 0;
 static int g_sim_last_flex_flags = 0;
 static uintptr_t g_sim_fake_va_cursor = 0x330000000000ULL;
 
+static void (*g_sim_flex_q_cb)(void) __attribute__((unused)) = NULL;   // once, at the next query: another thread of the game
 static int g_sim_flex_q_zero_nowork = 0;   // 1: once g_pre_work is gone the next query reports 0 free (the game took it)
 static int32_t sceKernelAvailableFlexibleMemorySize(size_t *out)
 {
+    if (g_sim_flex_q_cb) { void (*cb)(void) = g_sim_flex_q_cb; g_sim_flex_q_cb = NULL; cb(); }
     if (g_sim_flex_q_zero_nowork && !g_pre_work) { g_sim_flex_q_zero_nowork = 0; if (out) *out = 0; return 0; }
     if (out) *out = g_sim_flex_avail;
     return 0;

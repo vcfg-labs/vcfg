@@ -7827,10 +7827,23 @@ static void safe_try_activate(uint32_t handle)
                    nm, one_aligned);
                 shrink_early_mem_to_ex(one_aligned, 0);
                 nm = 1;
-                g_dm_no_flex = 1;
-                g_pre_work = alloc_dm_range(0, (long)sceKernelGetDirectMemorySize(),
-                                           cv_pool_need(), 0x10000u, 3, &g_pre_work_phys);
-                g_dm_no_flex = 0;
+                m = (uint8_t *)g_pre_mem;    // the shrink maps what is left at a new address (NULL: it could not)
+#ifdef VCFG_SCAN_TAIL_STATE
+                scan_tail_arm(m, nm, one);   // the tail groups lay behind the buffers that are gone
+#endif
+#ifdef VCFG_NETPOOL
+                if (m && (g_cv_np & CV_NP_SCRATCH)) {   // the control block was short, not the pool
+                    g_pre_work = (void *)(uintptr_t)g_cv_np_base[0];
+                    g_pre_work_phys = -1L;
+                    g_np_work = 1;
+                } else
+#endif
+                if (m) {
+                    g_dm_no_flex = 1;
+                    g_pre_work = alloc_dm_range(0, (long)sceKernelGetDirectMemorySize(),
+                                               cv_pool_need(), 0x10000u, 3, &g_pre_work_phys);
+                    g_dm_no_flex = 0;
+                }
                 g_pre_work_sz = g_pre_work ? cv_pool_need() : 0u;
                 g_work_garlic = g_pre_work != NULL && g_pre_work_phys >= 0;
                 int lite_flex_r = g_cv_lite == 1 || g_cv_lite == 2;

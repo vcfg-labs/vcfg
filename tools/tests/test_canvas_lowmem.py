@@ -238,6 +238,33 @@ static void test_reserve_limits_05571(void)
     ASSERT(g_mem_tight == 0);
 }
 
+// 120 Hz output: four buffers out of the early reserve, the canvas fits beside them, and then a streaming thread of the
+// game takes a piece of that memory before the pool is allocated. The reserve shrinks to
+// one buffer, which moves to another address: VideoOut must get that one, not the address that was unmapped.
+static void thief(void) { long p; own_alloc_inc(); ASSERT(raw_sceKernelAllocateDirectMemory(0, 0x3E000000L, 0x400000u, 0x200000u, 3, &p) == 0); own_alloc_dec(); }
+static void test_multi_mid_shortfall(void)
+{
+    canvas_boot_reset(0x40000000u, "CUSA00411");
+    g_cfg.target_hz = 120;
+    long p = 0; void *va = NULL; long f = 0;
+    own_alloc_inc();
+    ASSERT(raw_sceKernelAllocateDirectMemory(0x3E000000L, 0x40000000L, 0x2000000u, 0x200000u, 3, &p) == 0);
+    own_alloc_dec();
+    va = (void *)(uintptr_t)0x7700000000ULL;
+    g_pre_mem = va; g_pre_mem_phys = p; g_pre_size = 0x2000000u;
+    size_t left = (CV_POOL_BYTES + CV_CTL_BYTES + GPU_SZ_BASE + 0x3FFFFFu) & ~(size_t)0x1FFFFFu;
+    own_alloc_inc();
+    ASSERT(raw_sceKernelAllocateDirectMemory(0, 0x3E000000L - (long)left, 0x3E000000u - left, 0x200000u, 3, &f) == 0);
+    own_alloc_dec();
+    g_sim_flex_q_cb = thief;
+    safe_try_activate(1u);
+    printf("CUSA00411 canvas at 120 Hz, 4 buffers, 0x%zx left: %s, reserve %p (0x%zx), our buffer 0x%llx\n", left,
+           g_safe_active ? "activated" : g_last_safe_refuse, g_pre_mem, g_pre_size, (unsigned long long)g_buf[g_mbase]);
+    g_cfg.target_hz = 0;
+    ASSERT(g_safe_active == 1 && g_nbuf - g_mbase == 1 && g_pre_work != NULL);
+    ASSERT(g_pre_mem != NULL && g_pre_mem != va && g_pre_size == 0x800000u && g_buf[g_mbase] == (uint64_t)(uintptr_t)g_pre_mem);
+}
+
 static void test_unchanged_elsewhere(void)
 {
     // 2a. another title in canvas mode: 8 MB reserve, tight, CANVAS LOWMEM (as before)
@@ -451,6 +478,7 @@ static void test_classic_titles(void)
 int main(void)
 {
     test_unchanged_elsewhere();
+    test_multi_mid_shortfall();
     test_reserve_05571();
     test_reserve_limits_05571();
     test_real_traces_canvas();
