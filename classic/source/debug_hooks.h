@@ -1437,8 +1437,8 @@ static size_t total_shaved_bytes(void)
 }
 
 // Tail bytes the game was given and has not mapped yet (they take FlexibleMemory only then): what later shaves must leave
-// free. CUSA24705 (2.37, f:2452): 35 shaves in a row, each looked only at the free amount of the moment, 29 tails found none
-// and the game died on one. audio_fix keeps such tails unmapped on purpose.
+// free. CUSA24705 (2.37, f:2452): 35 shaves in a row, each looked only at the free amount of the moment, 25 tails found none.
+// audio_fix keeps such tails unmapped on purpose.
 static size_t shave_tails_due(void)
 {
     if (cusa04529_audio_fix()) return 0;
@@ -3092,7 +3092,7 @@ static int32_t handle_game_batch_map(void *entries, int numEntries, int *numOut,
                 void *want_va = (uint8_t *)ent[i].start + real_part;
                 int32_t rf = map_shaved_flex_tail(want_va, tail_part, shave_cut, prot, se->type,
                                                   (uintptr_t)ent[i].start, (uintptr_t)ent[i].start + orig_len, dmStart);
-                if (rf != 0) {   // never a success with a hole in the arena (CUSA13323: SIGSEGV on its last page, 2.37)
+                if (rf != 0) {   // never a success with a hole in the arena (CUSA13323: SIGSEGV in it a millisecond later, 2.37)
                     own_alloc_inc();
                     sceKernelMunmap(ent[i].start, real_part);
                     own_alloc_dec();

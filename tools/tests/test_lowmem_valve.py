@@ -2233,7 +2233,7 @@ static void test_valve_submitter_timeout_frees_nothing(void)
 }
 
 // A shaved arena that the game maps through BatchMap when there is no FlexibleMemory for its tail (tester logs of
-// 19..22.12.2026: CUSA13323 at start, CUSA24705 at f:2452): 0 with a hole was the answer, and the game died in the hole.
+// 19..22.12.2026: CUSA13323 at start, CUSA24705 at f:2452): 0 with a hole was the answer; CUSA13323 died in the hole.
 static long shaved_64mb(void)
 {
     sim_reset(0x40000000u);
