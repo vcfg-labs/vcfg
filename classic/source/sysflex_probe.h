@@ -488,13 +488,13 @@ static int sf_ps4_gpu_run(uint32_t *dcb, uint32_t ndw, volatile uint32_t *label,
     do {
         mo = ph_c_moment(ph_ps4_flips, ph_ps4_in_hook, ph_ps4_now_us, ph_ps4_nap);
     } while (!mo.quiet && ++tries < 5);
+    __asm__ volatile("mfence" ::: "memory");
+    uint64_t t0 = sceKernelGetProcessTime();
+    int32_t rc = mo.quiet ? vout_submit_dcb(dcb, ndw) : 0;   // at once: the log line below takes longer than the quiet moment may last
     lg("SYSFLEX submit: %s after %d window(s), flips %u -> %u, %u busy poll(s)\n",
        mo.quiet ? "QUIET after a flip" : "no quiet moment, not submitted", tries + (mo.quiet ? 1 : 0), mo.f_from,
        mo.f_flip, mo.busy_seen);
     if (!mo.quiet) return 2;
-    __asm__ volatile("mfence" ::: "memory");
-    uint64_t t0 = sceKernelGetProcessTime();
-    int32_t rc = vout_submit_dcb(dcb, ndw);
     if (rc != 0) return (rc == 1 || rc == 2) ? -1 : (int)rc;
     uint64_t dl = t0 + (uint64_t)ms * 1000u;
     while (*label != seq && sceKernelGetProcessTime() < dl) sceKernelUsleep(500);
