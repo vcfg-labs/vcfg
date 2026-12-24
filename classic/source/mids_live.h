@@ -314,7 +314,7 @@ static uint32_t ml_step_io(uint32_t flips, uint64_t now, int quiet)
         return 100000u;
     }
     if (g_ml_n >= ML_BLOCKS) { g_ml_row = OPT_ML_RESTART; return 100000u; }
-    if (g_mlr_sz && g_ext_one && !(g_ext_one & 0x1FFFFFu)) {   // X3 RESERVE: taken before the game came, cleared then
+    if (g_mlr_sz && g_ext_one) {   // X3 RESERVE: taken before the game came, cleared then
         const int have = (int)(g_mlr_sz / g_ext_one), n = more < have ? more : have;
         const size_t sz = n >= 1 && ml_idx_free(n) ? __atomic_exchange_n(&g_mlr_sz, 0u, __ATOMIC_ACQ_REL) : 0u;
         if (sz) {
