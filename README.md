@@ -10,6 +10,22 @@ in-between image and presents it before the real frame: a 30 fps game is shown a
 **Status: experimental.** Compatibility depends on the CUSA ID, game update, console model and output mode.
 See [compatibility and known issues](docs/COMPATIBILITY.md) before enabling FG for a title.
 
+## New in 2.38-beta1 (test version)
+
+- **120 Hz output.** On a display that takes 1920x1080 at 120 Hz, VCFG shows a game of 30 to 60 fps with one, two or three generated frames per real one (x2, x3, x4, or Auto). 60 Hz works as before.
+- **A neural path (L3) is the standard** where it can run. Everywhere else the game runs the 2.37 engine by itself, and the menu says so.
+- **Render scale:** Quality, Balanced, Performance, Ultra Perf. The game draws a smaller picture and VCFG makes the full size, so the GPU has room for more real frames.
+- **Unlock FPS and FPS lock.** A game that limits itself to 30 can run free, with frame generation or without it. The lock goes in steps of 5.
+- **Generation stays on** while the game makes at least 25 real frames with it, unless the game alone would show more. Before, a few lost frames were enough to switch it off.
+- **Fewer restarts:** frame generation can be switched on from the menu in the running game once it has worked in that title.
+- A freeze is fixed: our menu input shared a CPU core with the game's own and could stop both.
+
+About 120 Hz: this is a PS4 on its normal system software, no Linux and no PS VR. Just HDMI into a monitor, and the game runs at 1080p 120 Hz. As far as we know, nobody has shown this before. The game still draws its own 30 to 60 frames, VCFG adds the rest. If you have seen it done earlier, tell us and we will correct this.
+
+Not finished: x3 and x4 do not fit into every title's memory; a new Render scale needs a restart in most games; in the first start of a title the first fast turn can show a double image; on a PS4 Pro 4K with the neural path is untested.
+
+Thanks to **pavivin** for the PS4 Pro tests and for the fixes in the frame queue, the 60 and 120 Hz pacing and the Linux build.
+
 ## New in v2.36
 
 - **Quality** keeps the existing quality path. **Fast** reduces the present queue and uses timer pacing for lower latency; **Sharp** applies stronger sharpening to the real frame before generation.
