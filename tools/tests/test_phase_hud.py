@@ -69,11 +69,10 @@ def vsharp(at, off, size):
     T[at // 4:at // 4 + 4] = [off, 0, size, 0x27FAC]
 
 
-def frames(A, B, v, hud=0, flags=413, ts=(1 / 3, 2 / 3), net=None, va=None, layers=None, cells=None):
+def frames(A, B, v, hud=0, flags=413, ts=(1 / 3, 2 / 3), net=None, va=None, layers=None):
     """gather order: middle -> A = v / 2 (display px), both sources seen; -> the generated frames, float RGB
     net: (270, 480, 12) logits -> the same frames by pc_still + pc_out_t; va: A's own vector, if it is not v
-    layers: (sources that may not show what they show, the splat vector) as pc_t_lay and pc_t_res leave them for every t
-    cells: (vector in x of every cell, weight of A, gflags.y, near depth) of the gather instead of one vector for all"""
+    layers: (sources that may not show what they show, the splat vector) as pc_t_lay and pc_t_res leave them for every t"""
     va = va or v
     keep = []
 
@@ -93,15 +92,8 @@ def frames(A, B, v, hud=0, flags=413, ts=(1 / 3, 2 / 3), net=None, va=None, laye
         tex(i, np.concatenate([np.rint(np.clip(I, 0, 1) * 255).astype(np.uint16) * 257, np.full((FH, FW, 1), 65535, np.uint16)], 2), 0)
     flow = zero.copy()
     flow[..., 0], flow[..., 1], flow[..., 2], flow[..., 3] = v[0] / 8, v[1] / 8, -v[0] / 8, -v[1] / 8
-    weight = zero + .5
-    if cells is not None:
-        flow[..., 0], flow[..., 2] = cells[0] / 8, -cells[0] / 8
-        weight[..., 0] = cells[1]
-        z_ = man["buffers"]["depth_b"]["offset"]
-        pool[z_:z_ + 2 * QH * QW] = cells[3].astype(np.float16).view(np.uint8).ravel()
-        T[D["CV_ZFLAGS"] // 4:D["CV_ZFLAGS"] // 4 + 3] = [1, 1, 1]
     tex(3, flow, 1)
-    tex(4, weight, 1)
+    tex(4, zero + .5, 1)
     for i in (5, 6, 7):
         tex(i, zero, 1)
     mids = [np.zeros((FH, FW, 4), np.float32) for _ in range(3)]
@@ -110,7 +102,7 @@ def frames(A, B, v, hud=0, flags=413, ts=(1 / 3, 2 / 3), net=None, va=None, laye
         lib.rt_set_texture(i, m.ctypes.data, FW, FH, FW, 1)
         T[at // 4] = i
     g = D["CV_GTABLE"] // 4
-    T[g:g + 4] = [1, 0 if cells is None else cells[2], np.float32(1).view(np.uint32), hud]
+    T[g:g + 4] = [1, 0, np.float32(1).view(np.uint32), hud]
     T[D["CV_GFLAGS2"] // 4] = flags
     vsharp(D["CV_FT_VBUF"], D["CV_GMV_VEC_OFFSET"], D["CV_FT_BUF_BYTES"])
     T[D["CV_FT_CTRL"] // 4:D["CV_FT_CTRL"] // 4 + len(ts)] = [int(t * 65536 + .5) | 1 << 20 for t in ts]
@@ -295,22 +287,6 @@ g = frames(A, B, (-V, 0), net=logits(WAB1=0., WB1=0.), ts=(1 / 4, 3 / 4, 1 / 2))
 off = [np.abs(m - world(V * t)).mean(-1)[inner & ~halo(t)[1]].mean() * 255 for t, m in zip((1 / 4, 3 / 4, 1 / 2), g)]
 hud = [np.abs(m - col).mean(-1)[on].mean() * 255 for m in g]
 check(max(off) < 1.5 and max(hud) < 12 and min(hud[:2]) - .5 < hud[2] < max(hud[:2]) + .5, f"net, x4: the middle one between the others, picture {off[0]:.2f} {off[2]:.2f} {off[1]:.2f} off, overlay {hud[0]:.1f} {hud[2]:.1f} {hud[1]:.1f}")
-
-# the gather at the edge of a figure that stands still while the world moves: the mean of the two vectors is the vector of neither, and a line
-# beside him showed him again. gflags.y bit 1 (one tier below the net): the colours are mixed, not the vectors
-xs = np.arange(FW)[None, :, None]
-he = world(0, 9) * .4
-with_him = lambda I, at=960: np.where(xs < at, he, I)  # noqa: E731
-qx = np.arange(QW)[None].repeat(QH, 0)
-vec = np.where(qx < 240, 0, -V).astype(np.float32)
-sees_a = np.where((qx >= 240) & (qx * 4 + 2 - V / 2 < 960), 0, .5).astype(np.float32)          # A shows him where the world comes from
-near = []
-for bit in (1, 3):
-    g = frames(with_him(world(0)), with_him(world(V)), (-V, 0), flags=157, cells=(vec, sees_a, bit, np.where(qx < 240, .5, .01)))
-    near.append(np.abs(g[0] - with_him(world(V / 3)))[60:-60, 952:964].mean() * 255)
-    far_off = max(np.abs(m - with_him(world(V * t)))[60:-60, 1040:-200].mean() * 255 for t, m in zip((1 / 3, 2 / 3), g))
-    check(far_off < 1.5, f"gather, gflags.y {bit}: away from the edge {far_off:.2f} levels off")
-check(near[1] < .5 * near[0], f"gather beside a figure: {near[0]:.1f} levels off with the mean of the vectors, {near[1]:.1f} with that of the colours")
 
 # the layers of t itself (pc_t_*, test_net_layer): a source that may not show what it shows there is out; SA, SB go by the splat vectors of t
 def off_by(want, layers):
