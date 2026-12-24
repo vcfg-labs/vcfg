@@ -845,22 +845,31 @@ static uint32_t cv_gov_nofg_mult(void)   /* the period at which pairs show as mu
 {
     return cv_gov_nofg_us && sceKernelGetProcessTime() - cv_gov_nofg_t < CV_GOV_HOLD_US ? cv_gov_nofg_us * (cv_gov_last_nm + 1u) : 0u;
 }
+/* ... and the 30 is for a game that makes clearly more by itself. One that makes 33 alone (CUSA18723, "Unlock FPS", 1920x1080, console 2026-12-24)
+   made 29.6 + 29.6 with FG and was switched off for it: 33 shown instead of 59. There FG may cost what it may cost a 30 fps game, 5.6 ms
+   (t / 6 at 30): off below 28 for a game at 33, at 30.5 as before from 37 fps alone on. Never below 25. The last window without FG, however old */
+static uint32_t cv_gov_line30(void)
+{
+    uint32_t l = cv_gov_nofg_us + 5556u;
+    return l > 40000u ? 40000u : l > CV_GOV_OWN30_US ? l : CV_GOV_OWN30_US;
+}
 static uint32_t cv_gov_own_line(void)
 {
-    uint32_t a = cv_gov_nofg_mult();
-    return a && a < CV_GOV_OWN30_US ? a : CV_GOV_OWN30_US;
+    uint32_t a = cv_gov_nofg_mult(), l = cv_gov_line30();
+    return a && a < l ? a : l;
 }
 /* the game's own frames with FG are so slow that OFF is right, beyond the noise: a CV_GOV_WHY_, 0: they are not */
 static uint32_t cv_gov_at_line(uint32_t own_us, uint64_t var)
 {
-    int64_t d = (int64_t)own_us - CV_GOV_OWN33_US, m = cv_gov_last_nm + 1u, e = (int64_t)own_us - cv_gov_nofg_mult();
-    if (own_us >= CV_GOV_OWN30_US && (uint64_t)(d * d) >= 4u * var) return CV_GOV_WHY_30;
+    int64_t d = (int64_t)own_us - (cv_gov_line30() - (CV_GOV_OWN30_US - CV_GOV_OWN33_US)), m = cv_gov_last_nm + 1u, e = (int64_t)own_us - cv_gov_nofg_mult();
+    if (own_us >= cv_gov_line30() && (uint64_t)(d * d) >= 4u * var) return CV_GOV_WHY_30;
     return cv_gov_nofg_mult() && e > 0 && (uint64_t)(e * e) >= 4u * (var + (uint64_t)(m * m) * cv_gov_nofg_v) ? CV_GOV_WHY_ALONE : 0u;
 }
 /* from OFF: slower than this and it stays off. 33 fps, or the same step over the rate at which the pairs show as much as the game alone */
 static uint32_t cv_gov_back_line(void)
 {
-    return cv_gov_own_line() / 13u * 12u;
+    uint32_t l = cv_gov_own_line();
+    return l > CV_GOV_OWN30_US ? l - l / 24u : l / 13u * 12u;   /* a game slow by itself: 29 of 33, or it would stay off for good */
 }
 /* the ways into OFF that are no window of the rules below (busy skips, ROOM60): the game's last frames on this tier, the skipped ones too */
 static uint32_t cv_gov_own_dt[CV_GOV_WIN * CV_GOV_LONG];
@@ -895,7 +904,7 @@ static int cv_gov_shows(uint32_t with_us, uint32_t off_us, uint32_t mult, uint32
 }
 static int cv_gov_worth(uint32_t with_us, uint32_t off_us, uint32_t mult, uint32_t vb_us)
 {
-    return (with_us <= (cv_gov_over30() ? CV_GOV_OWN30_US : CV_GOV_FLOOR_US) || with_us * 12u <= off_us * 13u) && cv_gov_shows(with_us, off_us, mult, vb_us);   /* or slow by itself */
+    return (with_us <= (cv_gov_over30() ? cv_gov_line30() : CV_GOV_FLOOR_US) || with_us * 12u <= off_us * 13u) && cv_gov_shows(with_us, off_us, mult, vb_us);   /* or slow by itself */
 }
 /* GOVGOAL: what a pair of real and generated frames can show at most: one real frame per mult refreshes, or the player's lock
    when that is slower (us). A game that makes more than that without FG loses nothing to a tier that holds the goal: its

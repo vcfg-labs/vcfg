@@ -79,19 +79,21 @@ MAIN = r"""
     }
     /* OWN30: the game's own frames with FG on either tier, 10 min each, both sources, and pairs whose length follows the rate. It was OFF for 24.0 / 22.5
        ms, 42 and 44 fps: that is FULL now, by the owner's word */
-    static const struct { const char *name; uint32_t lock, goal, alone; } g30[8] = { { "60 -> 120", 0u, 16700u, 16700u }, { "60 -> 120, 79 alone", 0u, 16700u, 12600u },
+    static const struct { const char *name; uint32_t lock, goal, alone; } g30[10] = { { "60 -> 120", 0u, 16700u, 16700u }, { "60 -> 120, 79 alone", 0u, 16700u, 12600u },
         { "lock 55", 55u, 18182u, 18182u }, { "lock 45", 45u, 22222u, 22222u }, { "lock 35", 35u, 28571u, 28571u }, { "no limit, 42 alone", 0u, 23800u, 23800u },
-        { "no limit, 50 alone", 0u, 20000u, 20000u }, { "60 -> 120, Auto at x2", 0u, 16700u, 16700u } };
+        { "no limit, 50 alone", 0u, 20000u, 20000u }, { "60 -> 120, Auto at x2", 0u, 16700u, 16700u }, { "no limit, 33 alone", 0u, 30303u, 30303u },
+        { "60 -> 120, 33 alone", 0u, 16700u, 30303u } };   /* CUSA18723 with its limit off, console 2026-12-24 */
     static const uint32_t fps30[9] = { 58u, 56u, 52u, 45u, 40u, 35u, 31u, 30u, 27u };
-    for (uint32_t k = 0; k < 8u; k++) for (uint32_t i = 0; i < 9u; i++) for (uint32_t v = 0; v < 4u; v++) {
+    for (uint32_t k = 0; k < 10u; k++) for (uint32_t i = 0; i < 9u; i++) for (uint32_t v = 0; v < 4u; v++) {
         uint32_t own = 1000000u / fps30[i], lite = v & 2u ? own - own / 33u : own;   /* LITE 3 % faster, or no faster */
         if (own <= g30[k].goal) continue;
         fresh(1u, v & 1u, 90u); cv_gov_pair_slots = 2u; cv_gov_lock_fps = g30[k].lock; rnd = 1u + v; follow = v >> 1; cv_gov_more = k == 7u ? 2u : 0u;
-        if (fps30[i] == 30u) lite = own;
+        if (fps30[i] == 30u || g30[k].alone == 30303u) lite = own;   /* 27 fps and 3 % is the line of a game at 33 itself: either answer is right there */
         scene(g30[k].goal, g30[k].goal, 0u, g30[k].alone); play(10); log_clear(); scene(own, lite, 0u, g30[k].alone); play(120);
         uint32_t t1 = cv_gov_probing ? cv_gov_trial_from : cv_gov_tier; uint64_t o1 = at[3]; play(600);
         uint32_t t2 = cv_gov_probing ? cv_gov_trial_from : cv_gov_tier;
-        int on = fps30[i] > 30u && own < 2u * g30[k].alone;                                       /* more shown than the game alone */
+        uint32_t line = g30[k].alone + 5556u > 32787u ? g30[k].alone + 5556u : 32787u;            /* 30.5, or 5.6 ms more than a game slow by itself takes alone */
+        int on = own < line && own < 2u * g30[k].alone;                                           /* more shown than the game alone */
         if (!v || (t2 == CV_GOV_OFF) == on) printf("OWN30 %-20s %u fps with FG: tier %u after 2 minutes, then %u, no FG %.1f %% of 10 min\n", g30[k].name, fps30[i], t1, t2, at[3] / 6e6);
         if (on) ASSERT(t2 != CV_GOV_OFF && o1 < 4000000ull && at[3] < 8000000ull && !seen("(off)"));
         else ASSERT(t1 == CV_GOV_OFF && t2 == CV_GOV_OFF && at[3] > 540000000ull);
@@ -108,6 +110,11 @@ MAIN = r"""
     /* an old number of a window without FG does not count: nothing is measured for this alone, the 30 decides */
     cv_gov_nofg_us = 12658u; cv_gov_nofg_t = sim_now - 61000000ull; ASSERT(cv_gov_own_line() == CV_GOV_OWN30_US);
     cv_gov_nofg_t = sim_now; ASSERT(cv_gov_own_line() == 25316u);
+    /* the line of a game that is slow by itself: 33 alone (CUSA18723 without its limit) stays at 29.6 + 29.6, from OFF it comes back at 29.6 too */
+    { static const uint32_t a[7][2] = { { 0u, 32787u }, { 16700u, 32787u }, { 27231u, 32787u }, { 27232u, 32788u }, { 30303u, 35859u }, { 34444u, 40000u }, { 50000u, 40000u } };
+      for (int i = 0; i < 7; i++) { cv_gov_nofg_us = a[i][0]; ASSERT(cv_gov_line30() == a[i][1]); }
+      cv_gov_nofg_us = 30303u; ASSERT(!cv_gov_at_line(33784u, 0u) && cv_gov_at_line(37037u, 0u) == CV_GOV_WHY_30 && cv_gov_back_line() > 33784u);
+      cv_gov_nofg_us = 16700u; ASSERT(cv_gov_at_line(33784u, 0u) && cv_gov_back_line() == 32787u / 13u * 12u); }
     /* OWN30: not for two bad blocks. The trial of LITE begins with 48 frames at 29 fps and goes on at 36: 32 over the long window, FG stays */
     fresh(1u, 1u, 90u); cv_gov_pair_slots = 2u; scene(16700u, 16700u, 0u, 16700u); play(10); scene(34500u, 34500u, 0u, 16700u);
     while (cv_gov_trial != 2u) { sim_now += ft[cv_gov_tier]; cv_gov_sample(sim_now, ft[cv_gov_tier], gp, 10u); }
