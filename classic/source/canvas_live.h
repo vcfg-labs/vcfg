@@ -580,11 +580,25 @@ static int cv_busy, cv_fault, cv_reported_mid, cv_need_cold = 1;   /* cv_fault: 
 #define CV_RETRY_MAX 3u
 static uint32_t cv_stop_why, cv_stop_n, cv_stop_seq, cv_busy_skips, cv_busy_run, cv_retries;
 static uint64_t cv_stop_t, cv_fault_t;
-/* main.c's cadence monitor counts how often the queue of GPU flips ran empty. The ring is in order: an empty queue seen
-   after the canvas frame was sent means the GPU is past it, whatever its label says */
-static volatile uint32_t cv_gcq_drains;
+/* How often it was seen that the GPU had got past everything sent before a moment: from that moment on, one flip more than
+   were on their way came on the screen, and none was a flip of the CPU (VideoOut). The ring is in order, so the GPU is past
+   what was sent before that flip, whatever its label says. Not "the queue of GPU flips is empty": with monev the monitor
+   looks at vblanks and flips only and misses that (CUSA13801, 2026-12-25: 2 s windows with 0 seen as the most queued) */
+static volatile uint32_t cv_gpu_passed;
+static inline void cv_passed_look(uint64_t shown, int32_t pending, uint32_t cpu_flips)   /* main.c mon_thread, every look */
+{
+    static uint64_t from, need;
+    static uint32_t cpu;
+    if (need && shown >= from && cpu_flips == cpu) {
+        if (shown < need) return;
+        __atomic_add_fetch(&cv_gpu_passed, 1u, __ATOMIC_RELEASE);
+    }
+    from = shown;
+    cpu = cpu_flips;
+    need = shown + (pending > 0 ? (uint32_t)pending : 0u) + 1u;
+}
 #define CV_STUCK_FRAMES 90u
-static uint32_t cv_stuck_drains, cv_stuck_n;
+static uint32_t cv_stuck_passed, cv_stuck_n;
 static uint64_t cv_cpu, cv_first_cpu, cv_first_gpu, cv_last_gpu, cv_last_cpu;
 static uint64_t cv_pass_ticks[CV_COUNT], cv_fence_ticks;
 static uint32_t cv_samples, cv_copies, cv_rate;
@@ -3760,13 +3774,13 @@ static void canvas_submit_error(int32_t status);
 
 /* The canvas frame has been pending for CV_STUCK_FRAMES game frames or more. canvas_harvest waits for its label and its
    timestamps; when they never come (console 2026-12-24, CUSA00512: native for the rest of the session, the game's own
-   flips went on) the pair is given up, but only once the GPU is provably past it. Two drains: the first may be a status
-   the monitor read just before the count was noted. Without GPU flips (VideoOut) there is no such proof: native, as before */
+   flips went on) the pair is given up, but only once the GPU is provably past it. Two passes: the first may have begun
+   before the count was noted. Without GPU flips (VideoOut) there is no such proof: native, as before */
 static void canvas_stuck_check(void)
 {
-    uint32_t drains = __atomic_load_n(&cv_gcq_drains, __ATOMIC_ACQUIRE);
+    uint32_t passed = __atomic_load_n(&cv_gpu_passed, __ATOMIC_ACQUIRE);
     if (cv_busy_run == CV_STUCK_FRAMES) {
-        cv_stuck_drains = drains;
+        cv_stuck_passed = passed;
         cv_stuck_n++;
         volatile uint64_t *t = (volatile uint64_t *)(cv_ctl + cv_pending_slot * CV_SLOT_BYTES + CV_STAMPS);
         lg("CANVAS: canvas frame seq %u still on the GPU after %u frames: native frames until it finishes (slot %u label %u "
@@ -3776,7 +3790,7 @@ static void canvas_stuck_check(void)
            cv_ctl_phys < 0 ? "FlexibleMemory" : "DirectMemory");
         return;
     }
-    if (drains - cv_stuck_drains < 2u) return;
+    if (passed - cv_stuck_passed < 2u) return;
     lg("CANVAS: canvas frame seq %u given up after %u frames, the GPU is past it (label %u): FG goes on, stuck frames %u\n",
        cv_pending_seq, cv_busy_run, cv_label ? *cv_label : 0u, cv_stuck_n);
     cv_busy_run = 0;
