@@ -348,6 +348,9 @@ static void reset_session(const char *ver, int pin_uv)
     g_mvinv_req = 0; g_mvinv_apply = 0;
     g_gvc_req = 0; g_gvc_vgood = 0; g_gvc_zgood = 0; g_gvc_game_n = 0; g_gvc_vscore = 0; g_gvc_vtok = 0;
     g_tr_gen = 0xffffffffu; g_tr_good0 = 0; g_tr_ok = 0; g_vn_trust_addr = 0;
+#ifdef GV_HAS_KNOWN
+    g_gvc_known = 0xffffffffu;
+#endif
     memset(vn_ev_n, 0, sizeof(vn_ev_n));
     strcpy(g_title, "CUSA13323"); strcpy(g_title_id, "CUSA13323"); strcpy(g_appver, ver);
     g_mvfg = 1; g_zfg = 1; g_gvwide = 1; g_gvwide_fg = 1; g_mvsearch = 1; g_probe_idle = 0; g_scan_done = 0;

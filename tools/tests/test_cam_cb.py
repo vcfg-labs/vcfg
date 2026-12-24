@@ -990,7 +990,7 @@ static char g_gvc_cam[160];
 #define GVC_REQ_Z_FAILED     8
 #define GVC_REQ_V_GIVEUP    16
 #define GVC_REQ_V_DROP      64
-static volatile uint32_t g_gvc_req = 0, g_gvc_vgood = 0, g_gvc_zgood = 0, g_gvc_game_n = 0;
+static volatile uint32_t g_gvc_req = 0, g_gvc_vgood = 0, g_gvc_zgood = 0, g_gvc_game_n = 0, g_gvc_known = 0xffffffffu;
 @NOISESLICE@
 static void *(*g_gv_alloc)(size_t, size_t, int) = NULL;
 static struct { uint32_t frames; pm4_frame_t pf; gv_cfg_t cfg; } R;

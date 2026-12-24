@@ -1941,7 +1941,7 @@ static uint32_t cv_mv_why;
    A's depth (zuse); otherwise this frame takes cv_mv_order (the gmv gather with the first three flags). */
 static uint32_t cv_pc_vseq, cv_pc_vgen, cv_pcn_used, cv_pcn_noa, cv_pc_logged = 2u;
 #endif
-static uint32_t cv_mvn_used, cv_mvn_good, cv_mvn_neutral, cv_mvn_bad;
+static uint32_t cv_mvn_used, cv_mvn_good, cv_mvn_neutral, cv_mvn_bad, cv_mvn_sure;
 static uint64_t cv_mv_addr_log;
 /* gvwalk round 2 (gv.h GV_HAS_TRUST): an unconfirmed velocity target runs in the shadow: the DCB is the net order
    (the middle frame from the own flow, as without vectors) and, after screen_gather and before retain_b, gmv_clear /
@@ -1977,6 +1977,40 @@ static inline uint32_t cv_mv_fb_step(uint32_t prev_bad_run, int r, uint32_t k, u
 static inline uint32_t cv_mv_fb_cut(uint32_t prev_bad_run, int cut)
 {
     return cut ? 0u : prev_bad_run;
+}
+/* LEAD: a target an earlier start of the title version has confirmed (gv_mvfg_known) makes the middle frame before its 30 good
+   checks, from the second sure one on: the first fast turn of a session was the own flow's until then (console 2026-12-24, helmet
+   and hero three times, 0.35 s before the trust; the checks need motion, so 30 s of standing still do not help). The first failed
+   check gives the frame back to the own flow, and each time it takes twice as many sure ones to return. So do three pairs in a row
+   that move without a word from the vectors (a buffer the game has stopped writing; right ones: 1 burst of 100). The trust itself,
+   the drop of a wrong target and its mark in gvcache stay as they are.
+   Sure: half of the difference is gone in 60 % of the moving cells. On 1749 recorded pairs, share of the ones with evidence: right
+   vectors 98 %, half as long 2 (the check at .75 passes 66), twice 4, another buffer 5, y mirrored 25, zero or negated 0 */
+#define CV_MV_SURE 2u
+static uint32_t cv_mv_lead, cv_mv_sure, cv_mv_mute, cv_mv_need = CV_MV_SURE;
+static int canvas_mv_sure(const float *st)   /* after a good canvas_mv_check */
+{
+    uint32_t n = 0, half = 0;
+    for (uint32_t j = 0; j < 64u; ++j) {
+        float m = st[4u * j + 3u], es = st[514] == 1.f ? st[512u + 4u * j + 1u] : st[4u * j + 1u];
+        if (st[4u * j + 2u] < .5f || m <= .25f || m >= .75f || es < .03f) continue;
+        n++; half += st[4u * j] < .5f * es;
+    }
+    return n >= 8u && half * 5u >= n * 3u;
+}
+static void cv_mv_lead_step(int r, int sure, int moving)
+{
+    cv_mv_mute = !r && moving ? cv_mv_mute + 1u : r ? 0u : cv_mv_mute;
+    if (r < 0 || cv_mv_mute >= CV_MV_FB_K) {
+        cv_mv_sure = 0u;
+        if (!cv_mv_lead) return;
+        cv_mv_lead = 0u; cv_mv_need *= 2u;
+        lg("CANVAS: game vectors of an earlier session %s: own flow again, %u sure checks to come back\n",
+           r < 0 ? "failed a check" : "are silent while the picture moves", cv_mv_need);
+    } else if (sure && ++cv_mv_sure >= cv_mv_need && !cv_mv_lead) {
+        cv_mv_lead = 1u;
+        lg("CANVAS: game vectors of an earlier session passed %u sure checks: they make the middle frame from now, before their 30\n", cv_mv_sure);
+    }
 }
 static uint8_t cv_sh_order[CV_BASE_COUNT + 8u];
 #ifdef CV_OTABLE
@@ -3220,6 +3254,8 @@ static void canvas_harvest(void)
         if (r > 0 && cv_mv_wpstrict) r = canvas_mv_check_k(mst, .5f);
 #endif
 #if CV_TRUST
+        int sure = r > 0 && canvas_mv_sure(mst);
+        cv_mvn_sure += (uint32_t)sure;
         if (cv_mv_pid || gv_mvfg_trusted(cv_mv_pgen)) {
             /* Identified target: photometric check decides ONLY for this frame (bad -> fallback next frame).
                Revoked only by identity in scanner or long-term statistical incompatibility (>= 360 checks, < 10% good). */
@@ -3258,6 +3294,9 @@ static void canvas_harvest(void)
 #endif
         {   /* CHECKING (pre-identification only): fast reject of wrong candidates / decodes */
             int silent = 0, srep = 0;   /* srep: this drop is a silent report, not a failed check */
+#if CV_TRUST && defined(GV_HAS_KNOWN)
+            if (cv_mv_pgen == cv_mv_fb_gen && gv_mvfg_known(cv_mv_pgen)) cv_mv_lead_step(r, sure, gv_mvfg_moving(mst));
+#endif
 #if CV_WIDE
 #if CV_TRUST && defined(GV_HAS_FIT)
             if (cv_mv_pgen != cv_mv_bgen) {
@@ -3295,7 +3334,7 @@ static void canvas_harvest(void)
 #endif
 #if CV_TRUST
             if (cv_mv_pgen != cv_mv_qgen) { cv_mv_qgen = cv_mv_pgen; cv_mv_quiet = 0; cv_mv_sgood = cv_mv_sbad = 0; }
-            if (cv_mv_spend && !silent) {
+            if (!silent) {   /* a LEAD's frames too, they are no shadow frames */
                 if (r > 0) cv_mv_sgood++;
                 else if (r < 0 && ++cv_mv_sbad >= 30u && cv_mv_sbad * 3u > cv_mv_sgood && cv_mv_bad < 14u)
                     cv_mv_bad = 14u;
@@ -3435,14 +3474,14 @@ static void canvas_harvest(void)
        "pc-lite ring (DirectMemory)", cv_busy_skips, cv_gov_tier, cv_gov_is60, cv_gov_free, cv_gov_bound, cv_gov_calls, cv_gov_nblk);
     cv_gov_calls = 0u;
 #if CV_MV_FG
-    if (cv_mvn_used || cv_mvn_bad)
-        lg("CANVAS: game vectors used %u frames (check good %u, no evidence %u, failed %u), own flow %u (of %u)\n",
-           cv_mvn_used, cv_mvn_good, cv_mvn_neutral, cv_mvn_bad, cv_samples - cv_mvn_used, cv_samples);
+    if (cv_mvn_used || cv_mvn_bad || cv_mvn_sure)
+        lg("CANVAS: game vectors used %u frames (check good %u, no evidence %u, failed %u), own flow %u (of %u), sure %u\n",
+           cv_mvn_used, cv_mvn_good, cv_mvn_neutral, cv_mvn_bad, cv_samples - cv_mvn_used, cv_samples, cv_mvn_sure);
 #if CV_TRUST
     if (cv_mvn_shadow) gv_mvfg_window(cv_mvn_shadow, cv_mvn_good, cv_mvn_neutral, cv_mvn_bad, cv_mv_quiet);
     cv_mvn_shadow = 0;
 #endif
-    cv_mvn_used = cv_mvn_good = cv_mvn_neutral = cv_mvn_bad = 0;
+    cv_mvn_used = cv_mvn_good = cv_mvn_neutral = cv_mvn_bad = cv_mvn_sure = 0;
 #if CV_PC
     if (cv_pcn_used || cv_pcn_noa)
         lg("CANVAS: pcnet vq made %u frames, gather %u frames for want of A's vectors / depth (of %u)\n",
@@ -3863,9 +3902,12 @@ static uint32_t canvas_build_locked(uint32_t **out, uint64_t B, const uint64_t *
         vtgt = 1;
         mvmode = 1;
 #if CV_TRUST
-        if (mgen != cv_mv_fb_gen) { cv_mv_fb_gen = mgen; cv_mv_fb = cv_mv_fb_run = cv_mv_id_good = cv_mv_id_bad = cv_mv_fb_bad = 0u; }
+        if (mgen != cv_mv_fb_gen) {
+            cv_mv_fb_gen = mgen; cv_mv_fb = cv_mv_fb_run = cv_mv_id_good = cv_mv_id_bad = cv_mv_fb_bad = 0u;
+            cv_mv_lead = cv_mv_sure = cv_mv_mute = 0u; cv_mv_need = CV_MV_SURE;
+        }
         v_id = gv_mvfg_trusted(mgen);
-        if (!v_id || cv_mv_fb) {   /* CHECKING, or IDENTIFIED per-frame fallback after a bad check */
+        if ((!v_id && !cv_mv_lead) || cv_mv_fb) {   /* CHECKING (without a LEAD), or IDENTIFIED per-frame fallback after a bad check */
             int sh_ok = g_cv_lite < 3 && (
 #if CV_C2
                 canvas_c2_active() ? cv_c2_shadow_build() :
