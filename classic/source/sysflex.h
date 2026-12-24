@@ -102,6 +102,7 @@ static struct {
     int tried;            /* a pool of this process was asked for in this launch */
     int can_back;         /* own: its memory can go back to the title while the addresses stay (sff_spare_make) */
     int back;             /* own: it went back; every address shows the spare piece from then on */
+    int unused;           /* own: frame generation was refused after the pool had been taken */
     int stop;             /* own: frame generation has stopped for that (cv_ended_why: the menu and the session say so) */
     int physhm_after;     /* the physhm pool is the fallback when the sysflex map fails */
     int ok_read;          /* sysflex.ok read once */
@@ -254,6 +255,14 @@ static int own_give_back(uint64_t now)
           : "its memory went back", (unsigned long long)at, (unsigned long long)SFP_BYTES, (unsigned)rc, (long long)(f0 >> 10), (long long)(ph_ps4_flex() >> 10));
     return 1;
 }
+// safe_refuse: the pool was taken from the title and then something else was missing (a display buffer, the control block, VideoOut said
+// no). Nothing of ours has used it or will: it goes back now, not when the title runs low.
+static void own_unused(void)
+{
+    if (!g_sfp.src || !g_sfp.own) return;
+    g_sfp.unused = 1;
+    __atomic_store_n(&g_np.decided, 1, __ATOMIC_RELEASE);
+}
 // io thread, right before the program is replaced by its next start (menu_restart.h): no fd of ours goes along. The pool cannot go back after that,
 // which matters only when the system refuses the start.
 static void own_restarts(void)
@@ -269,6 +278,10 @@ static void own_watch(uint64_t now)
     static int low;   // 1 = it goes back, 2 = that is over
     if (!g_sfp.src || !g_sfp.own || now < next || __atomic_load_n(&g_np.st, __ATOMIC_ACQUIRE) != NP_READY) return;
     next = now + 500000ull;
+    if (!low && g_sfp.unused) {
+        STAGE("own pool: frame generation was refused, nobody uses it");
+        low = 1;
+    }
     int64_t f = ph_ps4_flex();
 #if VCFG_DEV_REMOTE
     char w[8];   // dev builds: "1" in LOG_DIR/own_low_test = the title runs out now, so the whole give-back can be tried on any title

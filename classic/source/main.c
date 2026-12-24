@@ -5632,6 +5632,7 @@ static void safe_refuse(const char *why)
     release_early_gpu();
 #ifdef VCFG_NETPOOL
     canvas_np_drop();
+    own_unused();
     if (g_np.on) {
         np_logf("NETPOOL the frame-%u set-up refused frame generation (%s): no canvas in this launch", g_flips, why);
         if ((g_np.forced || g_auto_np_tried) && !__atomic_load_n(&g_late60_active, __ATOMIC_ACQUIRE) &&

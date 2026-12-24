@@ -566,6 +566,7 @@ static void ss_miss_drop(void) {{}}
 // beta21 placement: no sysflex pool on this console
 {AC.define_line((root / "classic" / "source" / "sysflex.h").read_text(encoding="utf-8"), "SFP_BYTES")}
 static struct {{ int src, own, physhm_after, tried; }} g_sfp;
+static void own_unused(void) {{}}
 static int sfp_slow_asked(void) {{ return 0; }}
 static int own_marked(void) {{ return 0; }}
 static size_t np_flex_avail(void) {{ return 0; }}

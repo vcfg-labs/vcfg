@@ -27,7 +27,7 @@ static const char *ver = "2.37";
 #define VCFG_TRACE_VERSION ver
 #define VCFG_NETPOOL
 enum { NP_PENDING, NP_READY };
-static struct { int src, own, can_back, back, stop; } g_sfp; static int g_canvas_mode = 1; static uint32_t g_flips = 500; static const char *g_title_id = "T";
+static struct { int src, own, can_back, back, stop, unused; } g_sfp; static int g_canvas_mode = 1; static uint32_t g_flips = 500; static const char *g_title_id = "T";
 typedef struct { void *vg; int st, decided; } Np;
 #define SFP_BYTES 0x2000000ull
 static int cv_fault, busy, submitting, swaps, swap_rc; static uint64_t g_ups_pool_va;
@@ -59,6 +59,15 @@ int main(int argc, char **argv)
         g_sfp.src = g_sfp.own = 1; g_np.st = NP_READY; g_np.decided = 1; g_sfp.can_back = 1; own_restarts(); own_restarts();
         for (int i = 0; i < 30; i++) { flex = 10 * MB - i; own_watch(t += s); }
         CHECK(closes == 1 && writes == 1 && !cv_fault && !swaps && !g_sfp.back); puts("ok"); return 0;
+    }
+    if (argc > 1 && argv[1][0] == '6') {   /* taken, and then frame generation was refused: the title has plenty and gets it back all the same, without a mark */
+        flex = 60 * MB; own_unused(); CHECK(!g_sfp.unused && !g_np.decided);   /* no own pool */
+        g_sfp.src = g_sfp.own = 1; g_sfp.can_back = 1; own_unused();
+        for (int i = 0; i < 5; i++) own_watch(t += s);
+        CHECK(!swaps);                                                          /* its thread is still at it */
+        g_np.st = NP_READY;
+        for (int i = 0; i < 9; i++) own_watch(t += s);
+        CHECK(swaps == 1 && g_sfp.back && closes == 1 && !writes && !own_marked() && flex == 92 * MB); puts("ok"); return 0;
     }
     if (argc > 1) {   /* what cannot go back stays, and the title is left alone: not on this system or the upscaler uses it: then the canvas is not stopped either; 2: always refused, 3: refused three times */
         int k = argv[1][0] - '0';
@@ -109,7 +118,7 @@ def main() -> int:
     subprocess.run(host_cc.cmd("-std=gnu11", "-O1", "-Wall", "-Wno-unused-but-set-variable", "-Wno-unused-but-set-global", "-Werror", str(c), "-o", str(exe)), check=True)
     r = subprocess.run([str(exe)], capture_output=True, text=True)
     assert r.returncode == 0, r.stdout
-    for k in "012345":
+    for k in "0123456":
         r = subprocess.run([str(exe), k], capture_output=True, text=True)
         assert r.returncode == 0, (k, r.stdout)
     assert "&& !own_marked();" in M and "own_watch(sceKernelGetProcessTime());" in M[M.index("static void *io_thread("):]
