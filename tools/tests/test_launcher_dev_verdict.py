@@ -149,7 +149,9 @@ RETRY_STUBS = r'''
 #include <stdio.h>
 #include <string.h>
 #include <stdlib.h>
-typedef struct { char id[12]; } Game;
+typedef struct { char id[12]; struct { int has_crash, safe_state; } dev; } Game;
+static int g_crash, g_safe;
+@X void after(int has_crash, int safe_state) { g_crash = has_crash; g_safe = safe_state; }
 typedef struct { int ngames, sel, turned_off; char status[160]; Game games[2]; } App;
 static int g_refreshed;
 static char g_status[160];
@@ -168,6 +170,7 @@ static unsigned char *read_all(const char *p, size_t *n)
 {
     App a; memset(&a, 0, sizeof(a)); g_refreshed = 0;
     a.ngames = 1; snprintf(a.games[0].id, sizeof(a.games[0].id), "%s", id);
+    a.games[0].dev.has_crash = g_crash; a.games[0].dev.safe_state = g_safe;
     do_retry_game(&a);
     snprintf(g_status, sizeof(g_status), "%s", a.status);
     *turned_off = a.turned_off; *refreshed = g_refreshed;
@@ -184,11 +187,15 @@ class TestRetryAction(unittest.TestCase):
         m = re.search(r"static void do_retry_game\(App \*a\)\n\{.*?\n\}\n", src, re.S)
         assert m, "do_retry_game not found"
         cls.body = m.group(0)
-        gave = re.search(r"static int menu_row_gave_up\(const char \*id\)\n\{.*?\n\}\n", src, re.S)
-        assert gave, "menu_row_gave_up not found"
+        parts = []
+        for head in (r"static int ini_int\(", r"static int adapt_gave_up\(const char \*id\)\n", r"static const char \*const k_note\[\]",
+                     r"static int note_gave_up\(const char \*note, const char \*id\)\n", r"static int menu_row_gave_up\(const char \*id\)\n"):
+            p = re.search(head + (r"[^\n]*\n" if "k_note" in head else r".*?\n\}\n"), src, re.S)
+            assert p, head + " not found"
+            parts.append(p.group(0))
         cls.tmp = pathlib.Path(tempfile.mkdtemp())
         cls.cfg = cls.tmp / "cfg"
-        code = RETRY_STUBS.replace("@BODY@", gave.group(0) + cls.body)
+        code = RETRY_STUBS.replace("@BODY@", "".join(parts) + cls.body)
         # CFGDIR relative to the current directory: do_retry_game formats it into char fmt[64], enough for the console's
         # path, too short for a Windows temporary directory
         cls.cwd = os.getcwd()
@@ -205,6 +212,7 @@ class TestRetryAction(unittest.TestCase):
     def setUp(self) -> None:
         shutil.rmtree(self.cfg, ignore_errors=True)
         self.cfg.mkdir()
+        self.lib.after(0, 0)
 
     def put(self, *names: str) -> None:
         for n in names:
@@ -223,6 +231,7 @@ class TestRetryAction(unittest.TestCase):
         kept = ["config-<id>.ini", "tile_<id>", "boot-<id>.txt", "trace-<id>.txt", "vcfg_ver_<id>",
                 "scanout-<id>.early", "vcfg_launcher.ini", "config-CUSA00001.ini", "safe-CUSA00001.state"]
         self.put(*gone, *kept, "crash-<id>.txt")
+        self.lib.after(1, 0)
         self.assertEqual(self.run_retry(), (0, 1))
         for n in gone:
             self.assertFalse((self.cfg / n.replace("<id>", self.ID)).exists(), n)
@@ -251,6 +260,29 @@ class TestRetryAction(unittest.TestCase):
         self.assertEqual(self.lib.gave_up(self.ID.encode()), 0)
         main_c = (SRC / "main.c").read_text(encoding="utf-8")
         self.assertIn("d->can_retry = v.can_retry || menu_row_gave_up(g->id);", main_c)
+
+    def test_what_works_stays(self) -> None:
+        # review 16, 3: RETRY was offered for .lost / .low and took the found Render scale and Unlock FPS with it
+        good = {"rmode": "title X list 1234 app 01.24 none 0 pick 3 ok 1 end\n", "uncap": "title X app 01.24 list 1234 none 0 fast 0 pick 1 sure 1 end\n",
+                "pad": "pad hook: tries 1 none 0 \n", "adapt": "adapt_ver = 234\nearly_crashes = 1\nshave2_failed = 1\n"}
+        bad = {"rmode": good["rmode"].replace("none 0", "none 1"), "uncap": good["uncap"].replace("none 0", "none 1"),
+               "pad": "pad hook: tries 4 none 1 \n", "adapt": "early_crashes = 2\nframegen = 0\n"}
+        path = {n: self.cfg / f"{n}-{self.ID}.{'ini' if n == 'adapt' else 'txt'}" for n in good}
+        for has_crash, safe_state in ((0, 0), (0, 1), (0, 2), (1, 0)):
+            died = has_crash or safe_state == 2   # 1 = a late start, no failure
+            for one in (None, *good):   # one of them has given up
+                for n, f in path.items():
+                    f.write_text(bad[n] if n == one else good[n])
+                self.put("scanout-<id>.lost", "ownpool-<id>.low", "netpool-<id>.nopool")
+                self.lib.after(has_crash, safe_state)
+                self.run_retry()
+                for n, f in path.items():
+                    self.assertEqual(f.exists(), not (died or n == one), (n, one, has_crash, safe_state))
+                self.assertEqual([p.name for p in self.cfg.iterdir() if p not in path.values()], [])
+        path["adapt"].write_text("oom_adapt = 1\noom_fg_off = 1\noom_safe_prev = 0\n")   # FG off after two crashes without memory
+        self.lib.after(0, 0)
+        self.run_retry()
+        self.assertFalse(path["adapt"].exists())
 
     def test_crash_file_is_renamed_not_deleted(self) -> None:
         (self.cfg / f"crash-{self.ID}.txt").write_text("new crash\n")

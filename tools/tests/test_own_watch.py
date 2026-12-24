@@ -45,6 +45,7 @@ static int sff_lay(const SffOps *o, int fd, void *va, uint64_t len, uint64_t *at
     if (swap_rc == 11 && *at != 0x300000) return 98;   /* goes on where it was */
     swaps++; *at = len; flex += (int64_t)len; return 0;
 }
+static int closes; static void sff_spare_close(void) { closes += g_sff_spare >= 0; g_sff_spare = -1; }
 #define STAGE(...) do { char s_[300]; snprintf(s_, sizeof(s_), __VA_ARGS__); stages++; } while (0)
 #define np_logf(...) do { char s_[300]; snprintf(s_, sizeof(s_), __VA_ARGS__); logs++; } while (0)
 #define MB (1ll << 20)
@@ -53,12 +54,17 @@ static int sff_lay(const SffOps *o, int fd, void *va, uint64_t len, uint64_t *at
 int main(int argc, char **argv)
 {
     uint64_t t = 0; const uint64_t s = 500000;
+    if (argc > 1 && argv[1][0] == '5') {   /* the next start was asked for and refused: no fd is left, so the pool stays and the title is left alone */
+        g_sfp.src = g_sfp.own = 1; g_np.st = NP_READY; g_np.decided = 1; g_sfp.can_back = 1; own_restarts(); own_restarts();
+        for (int i = 0; i < 30; i++) { flex = 10 * MB - i; own_watch(t += s); }
+        CHECK(closes == 1 && writes == 1 && !cv_fault && !swaps && !g_sfp.back); puts("ok"); return 0;
+    }
     if (argc > 1) {   /* what cannot go back stays, and the title is left alone: not on this system or the upscaler uses it: then the canvas is not stopped either; 2: always refused, 3: refused three times */
         int k = argv[1][0] - '0';
         g_sfp.src = g_sfp.own = 1; g_np.st = NP_READY; g_np.decided = 1; g_sfp.can_back = k != 0; g_ups_pool_va = k == 1; swap_rc = k == 2 ? 12 : k == 3 ? 11 : 0;
         if (k == 4) { flex = 10 * MB; own_watch(t += s); CHECK(writes == 1 && cv_fault == 1); puts("ok"); return 0; }   /* mark and stop in one look */
         for (int i = 0; i < 30; i++) { flex = 10 * MB - i; own_watch(t += s); }
-        CHECK(writes == 1 && cv_fault == (k >= 2) && swaps == (k == 3) && g_sfp.own && g_sfp.back == (k == 3) && refusals == (k == 2 ? 10 : k == 3 ? 3 : 0));
+        CHECK(writes == 1 && cv_fault == (k >= 2) && swaps == (k == 3) && g_sfp.own && g_sfp.back == (k == 3) && refusals == (k == 2 ? 10 : k == 3 ? 3 : 0) && closes == (k >= 2));   /* the spare's fd: closed when that is over */
         puts("ok"); return 0;
     }
     CHECK(own_room(80 * MB, 32 * MB) && !own_room(80 * MB - 1, 32 * MB) && !own_room(-1, 32 * MB) && own_low(0) && own_low(16 * MB - 1) && !own_low(16 * MB) && !own_low(-1));
@@ -75,7 +81,7 @@ int main(int argc, char **argv)
     flex = 14 * MB; own_watch(t += s); CHECK(writes == 1 && stages == 2 && cv_fault == 1 && !swaps);
     own_watch(t += s); CHECK(!swaps);                                                                       /* half a second */
     own_watch(t += s); CHECK(!swaps); submitting = 0; own_watch(t += s); CHECK(!swaps);                     /* still on the GPU */
-    busy = 0; own_watch(t += s); CHECK(swaps == 1 && flex == 46 * MB && g_sfp.own && g_sfp.back && stages == 3);
+    busy = 0; own_watch(t += s); CHECK(swaps == 1 && flex == 46 * MB && g_sfp.own && g_sfp.back && stages == 3 && closes == 1);
     for (int i = 0; i < 5; i++) { flex = 1 * MB; own_watch(t += s); } CHECK(swaps == 1 && writes == 1);     /* once */
     ver = "2.38"; CHECK(!own_marked()); ver = "2.37"; CHECK(own_marked());
     puts("ok");
@@ -99,13 +105,16 @@ def main() -> int:
     subprocess.run(host_cc.cmd("-std=gnu11", "-O1", "-Wall", "-Wno-unused-but-set-variable", "-Wno-unused-but-set-global", "-Werror", str(c), "-o", str(exe)), check=True)
     r = subprocess.run([str(exe)], capture_output=True, text=True)
     assert r.returncode == 0, r.stdout
-    for k in "01234":
+    for k in "012345":
         r = subprocess.run([str(exe), k], capture_output=True, text=True)
         assert r.returncode == 0, (k, r.stdout)
     assert "&& !own_marked();" in M and "own_watch(sceKernelGetProcessTime());" in M[M.index("static void *io_thread("):]
     # the spare piece is made, and the way proven on two others, before the pool is there for anybody (test_sf_fast has the way itself)
     assert H.index("if (paid) g_sfp.can_back = sff_spare_make();") < H.index("&n->st, NP_READY, __ATOMIC_RELEASE"), "known before the pool is there"
     assert "g_sfp.own && !g_sfp.back && g_np.vg) *flex += (size_t)SFP_BYTES" in M, "what went back is not counted as ours"
+    # no fd of the pool goes into the next start: closed after everything that can still say no, before the call
+    mr = (SRC / "menu_restart.h").read_text(encoding="utf-8")
+    assert mr.index("if (rest && !saving) {") < mr.index("own_restarts();") < mr.index('r = sceSystemServiceLoadExec("/app0/eboot.bin", NULL);')
     # the 2.36 tier's set-up writes into the pool from the io thread: not once the canvas has stopped for good
     c = M.index('canvas_c236_setup("a frame asks for it (io thread)")')
     assert "__atomic_load_n(&cv_fault, __ATOMIC_ACQUIRE) != 1 &&" in M[M.rindex("if (g_canvas_mode", 0, c):c]

@@ -46,6 +46,12 @@ static unsigned lg_count(const char *needle) {
     return n;
 }""")
 
+# another thread stops the canvas for good while the submit thread is on its way: in the log call, or in the clock
+TIME_STUB = "static uint64_t sceKernelGetProcessTime(void) { return simulated_us+=500u; }"
+assert PRE.count(TIME_STUB) == 1
+PRE = PRE.replace(TIME_STUB, "static int *stop_in_time, *stop_in_lg;\nstatic uint64_t sceKernelGetProcessTime(void) { if (stop_in_time) { *stop_in_time = 1; stop_in_time = 0; } return simulated_us+=500u; }")
+PRE = PRE.replace("static void lg(const char *msg,...) { if", "static int *stop_in_lg;\nstatic void lg(const char *msg,...) { if (stop_in_lg) { *stop_in_lg = 1; stop_in_lg = 0; } if")
+
 CHECKS = r"""
 #include "canvas_live.h"
 /* main.c's cv_pool_need (canvas lite), as in the checks of test_canvas_runtime.py */
@@ -121,6 +127,18 @@ int main(void) {
     CHECK(lg_count("no retry after the submit failure") == 1u && lg_count("CANVAS: retry") == 0u);
     fin(cv_pending_seq);                                      /* test only: start over */
     cv_fault = 0;
+    CHECK(frame_ok());
+
+    /* 3a'. stopped for good meanwhile (an own pool goes back, review 16): neither the retry nor a new failure takes that away */
+    cv_fault = 2; cv_fault_t = 0; cv_pending_seq = 0;
+    canvas_retry_check(); CHECK(cv_fault == 0 && cv_retries == 1u);
+    cv_fault = 2; cv_fault_t = 0; stop_in_time = &cv_fault;
+    canvas_retry_check(); CHECK(!stop_in_time && cv_fault == 1 && cv_retries == 1u);
+    cv_fault = 0; stop_in_lg = &cv_fault;
+    canvas_submit_error((int32_t)0x80020001); CHECK(!stop_in_lg && cv_fault == 1);
+    simulated_us += 100000000u; CHECK(!build(1920)); seq++; CHECK(cv_fault == 1);
+    cv_fault = 0; cv_retries = 0; lg_n = 0;                   /* test only: start over */
+    lg("CANVAS: no retry after the submit failure");          /* the one of 3a, counted below */
     CHECK(frame_ok());
 
     /* 3b. submit failure, the frame finished: retry after 2, 4, 8 s, at most 3 times */
