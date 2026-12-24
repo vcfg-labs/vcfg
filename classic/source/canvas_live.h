@@ -585,6 +585,8 @@ static uint64_t cv_stop_t, cv_fault_t;
 static volatile uint32_t cv_gcq_drains;
 #define CV_STUCK_FRAMES 90u
 static uint32_t cv_stuck_drains, cv_stuck_n;
+#define CV_LOST_MAX 8u
+static uint32_t cv_run_drains, cv_lost_n;   /* cv_run_drains: cv_gcq_drains at the first skip of this run */
 static uint64_t cv_cpu, cv_first_cpu, cv_first_gpu, cv_last_gpu, cv_last_cpu;
 static uint64_t cv_pass_ticks[CV_COUNT], cv_fence_ticks;
 static uint32_t cv_samples, cv_copies, cv_rate;
@@ -3780,7 +3782,12 @@ static void canvas_stuck_check(void)
     lg("CANVAS: canvas frame seq %u given up after %u frames, the GPU is past it (label %u): FG goes on, stuck frames %u\n",
        cv_pending_seq, cv_busy_run, cv_label ? *cv_label : 0u, cv_stuck_n);
     cv_busy_run = 0;
+    cv_gov_busy = 0u;   /* a lost frame says nothing about GPU load */
     canvas_submit_error(0);
+    if (++cv_lost_n == CV_LOST_MAX) {   /* it keeps happening: each time costs seconds of FG, so stop trying */
+        lg("CANVAS: %u canvas frames never reported back: native only for this session\n", cv_lost_n);
+        __atomic_store_n(&cv_fault, 1, __ATOMIC_RELEASE);
+    }
 }
 
 static uint32_t canvas_build_locked(uint32_t **out, uint64_t B, const uint64_t *mid_addrs, uint32_t n_mids_out,
@@ -3834,6 +3841,9 @@ static uint32_t canvas_build_locked(uint32_t **out, uint64_t B, const uint64_t *
         int busy_ok = !cv_gov_busy_stepped || cv_gov_probing || cv_gov_busy_wins >= CV_GOV_BUSY_WINS ||
                       (busy_next == CV_GOV_OFF && cv_gov_cheaper(cv_gov_tier) == CV_GOV_OFF);
         int busy_counts = cv_gov_depth_counts(dt_us);   /* GOVDEPTH: 1 without the flag */
+        uint32_t drains = __atomic_load_n(&cv_gcq_drains, __ATOMIC_ACQUIRE);
+        if (!cv_busy_run) cv_run_drains = drains;
+        if (drains - cv_run_drains >= 2u) busy_counts = 0;   /* the GPU is past our frame: it is lost, not slow */
         if (!cv_gov_busy_guard && busy_counts) {
             if (cv_gov_busy_stepped && !cv_gov_probing && cv_gov_tier < CV_GOV_OFF) cv_gov_busy_skips++;
             if (busy_ok) cv_gov_busy += 2u;   /* GOVBUSY5/7: not during the guard or before the new tier's windows */
