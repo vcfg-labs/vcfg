@@ -107,7 +107,8 @@ def build_runtime_harness() -> str:
     fn_cv_emit_one = extract_func(MAIN_C, "static uint32_t *cv_osd_emit_one(")
     fn_cv_splice_multi = extract_func(MAIN_C, "static uint32_t cv_osd_splice_canvas_dcb_multi(")
     fn_cv_splice = extract_func(MAIN_C, "static uint32_t cv_osd_splice_canvas_dcb(")
-    fn_cv_native = extract_func(MAIN_C, "static uint32_t build_dcb_canvas_osd(")
+    co = MAIN_C.index("static uint32_t g_co_tag[4]")   # its places
+    fn_cv_native = MAIN_C[co:MAIN_C.index("static uint32_t build_dcb_canvas_osd(", co)] + extract_func(MAIN_C, "static uint32_t build_dcb_canvas_osd(")
     fn_cfg_slim = extract_func(MAIN_C, "static void cfg_slim(fg_config_t *c)")
     keep = (SRC / "pad_keep.h").read_text(encoding="utf-8")
     fn_pad_keep = keep[keep.index("#define PAD_ALIVE_US"):keep.index("/* end pad keep core */")]
@@ -710,6 +711,34 @@ int main(void)
     CHECK(n_nat > 64u && out_m == (uint32_t *)(g_gpu + DCB8_OFF + slot * DCB8_SZ));
     CHECK(*(volatile uint64_t *)(slotb + 0x900u) == 0x123456789ABCDEF0ull);
     CHECK(memcmp(out_m + (n_nat - 64u), tail64, 64u * 4u) == 0);
+    /* 3d: FG switched off with the last canvas frame never harvested (its place stays taken for good), the GPU one frame
+       behind the game: no list, label or table of a frame the GPU still has to run is written again */
+    memset(g_co_tag, 0, sizeof(g_co_tag));
+    cv_pending_seq = 499u; cv_pending_slot = 499u & 3u;
+    {
+        uint32_t *prev_m = NULL, prev_n = 0u, prev_tag = 0u, prev_place = 0u;
+        static uint32_t prev_copy[1024];
+        for (uint32_t f = 500u; f < 540u; ++f) {
+            uint32_t nn = build_dcb_canvas_osd(&out_m, B_VA, 1920u, 1080u, 1920u, 10u, 1920u * 1088u * 4u, f & 3u, f, nop64);
+            CHECK(nn > 64u);
+            uint32_t place = (uint32_t)(((uint8_t *)out_m - (g_gpu + DCB8_OFF)) / DCB8_SZ);
+            CHECK(place != cv_pending_slot);
+            if (prev_m) {
+                CHECK(place != prev_place && memcmp(prev_m, prev_copy, prev_n * 4u) == 0);
+                *(volatile uint32_t *)(g_gpu + SLOT0 + prev_place * SLOT_SZ + CV_OSD_LBL_OFF) = prev_tag;   /* now the GPU is through with it */
+            }
+            prev_m = out_m; prev_n = nn; prev_tag = f; prev_place = place;
+            memcpy(prev_copy, out_m, nn * 4u);
+        }
+        /* the GPU stands: the three places fill, then the frame goes without the overlay; a list that was never sent frees its place */
+        cv_pending_slot = 0u; memset(g_co_tag, 0, sizeof(g_co_tag));
+        for (uint32_t f = 601u; f < 604u; ++f) CHECK(build_dcb_canvas_osd(&out_m, B_VA, 1920u, 1080u, 1920u, 10u, 1920u * 1088u * 4u, f & 3u, f, nop64) > 64u);
+        CHECK(build_dcb_canvas_osd(&out_m, B_VA, 1920u, 1080u, 1920u, 10u, 1920u * 1088u * 4u, 0u, 604u, nop64) == 0);
+        canvas_osd_unsent();
+        CHECK(build_dcb_canvas_osd(&out_m, B_VA, 1920u, 1080u, 1920u, 10u, 1920u * 1088u * 4u, 1u, 605u, nop64) > 64u);
+        CHECK(out_m == (uint32_t *)(g_gpu + DCB8_OFF + 3u * DCB8_SZ));
+        cv_pending_seq = 0u; memset(g_co_tag, 0, sizeof(g_co_tag));
+    }
     g_fg_off = 0;
     printf("3 native_canvas_osd: OK\n");
 

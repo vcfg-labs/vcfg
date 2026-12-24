@@ -3050,6 +3050,11 @@ static uint32_t cv_osd_splice_canvas_dcb(uint32_t *mine, uint32_t n, uint64_t B,
 // Dedicated overlay-only builder for non-canvas frames of a canvas-mode session (busy skip, stop, hibernation,
 // FG off, 60 fps native, fg60 hold). Unlike build_dcb_post8: never runs RCAS/AA, never uses g_work, never zeroes
 // slotb+0x900..0x9DF or STATS_OFF, uses canvas_scene_texture() for 8-bit/10-bit safety, and avoids cv_pending_slot.
+// A place whose last list the GPU has not finished is not written again. FG off leaves the last canvas frame pending for
+// good (only canvas_build harvests it), so its place is passed over on every 4th frame, and the next one came twice in a
+// row: the list, its label and its wait changed under the GPU. No free place: this frame goes without the overlay.
+static uint32_t g_co_tag[4], g_co_last;   // flip thread: the tag of the list built in each place last (0: none, or never sent)
+static void canvas_osd_unsent(void) { g_co_tag[g_co_last] = 0u; }   // its label will never come
 static uint32_t build_dcb_canvas_osd(uint32_t **out_mine, uint64_t C, uint32_t w, uint32_t h, uint32_t pitch,
                                      uint32_t tidx, uint32_t nbytes, uint32_t slot, uint32_t seq, const uint32_t *nop64)
 {
@@ -3058,8 +3063,12 @@ static uint32_t build_dcb_canvas_osd(uint32_t **out_mine, uint64_t C, uint32_t w
     uint32_t dfmt = __atomic_load_n(&g_t_dfmt, __ATOMIC_ACQUIRE);
     if (dfmt != 10u && dfmt != 9u) return 0;
 
-    uint32_t osd_slot = (__atomic_load_n(&cv_pending_seq, __ATOMIC_ACQUIRE) && slot == cv_pending_slot)
-                        ? ((slot + 1u) & 3u) : slot;
+    uint32_t osd_slot = slot, tried = 0u;
+    for (; tried < 4u; tried++, osd_slot = (osd_slot + 1u) & 3u) {
+        if (__atomic_load_n(&cv_pending_seq, __ATOMIC_ACQUIRE) && osd_slot == cv_pending_slot) continue;
+        if (!g_co_tag[osd_slot] || *(volatile uint32_t *)(g_gpu + SLOT0 + osd_slot * SLOT_SZ + CV_OSD_LBL_OFF) == g_co_tag[osd_slot]) break;
+    }
+    if (tried == 4u) return 0;
     uint8_t *slotb = g_gpu + SLOT0 + osd_slot * SLOT_SZ;
     uint32_t osd_xy = 0, osd_wh = 0;
     osd_build_slot(slotb + OSD_SLOT_OFF, &osd_xy, &osd_wh, 2u /*cur only*/);
@@ -3072,6 +3081,7 @@ static uint32_t build_dcb_canvas_osd(uint32_t **out_mine, uint64_t C, uint32_t w
     uint64_t lbl2 = lbl + 8u;
     uint32_t tag = seq ? seq : 1u;
     g_osd_done = (volatile uint32_t *)(uintptr_t)lbl; g_osd_done_seq = tag;
+    g_co_tag[osd_slot] = tag; g_co_last = osd_slot;
     *(volatile uint64_t *)(slotb + CV_OSD_LBL_OFF) = 0;
     *(volatile uint64_t *)(slotb + CV_OSD_LBL_OFF + 8u) = 0;
 
@@ -14076,6 +14086,7 @@ static int32_t flip_inner_ex(int has_wl, uint32_t workload, uint32_t count, void
                 if ((can_fg8 && want_fg && !pair_room((int32_t)handle)) || !fg_submit_try_enter(can_fg8, hib_skip)) {   // no place: the game's frame as it is
                     if (fss >= 0) __atomic_store_n(&s_flip_scr[fss].busy, 0, __ATOMIC_RELEASE);
                     if (cv_built) canvas_submit_error(0);   // never sent
+                    else canvas_osd_unsent();
                     pyr_cache_invalidate();
                     uint64_t t_sub_hib = sceKernelGetProcessTime();
                     g_last_submit_enter_t = t_sub_hib;
@@ -14126,6 +14137,7 @@ static int32_t flip_inner_ex(int has_wl, uint32_t workload, uint32_t count, void
                 int32_t rc = gnm_submit_and_flip_raw(has_wl, workload, ncount, d2, s2, ccb ? c2 : ccb, ccbSz ? cs2 : ccbSz, handle, flip_idx, flipMode, flipArg);
                 if (fss >= 0) __atomic_store_n(&s_flip_scr[fss].busy, 0, __ATOMIC_RELEASE);
                 if (cv_built && rc != 0) canvas_submit_error(rc == (int32_t)0x80290012 ? 0 : rc);   // flip queue full: the pair was never sent, no fault of the canvas
+                if (!cv_built && rc == (int32_t)0x80290012) canvas_osd_unsent();
                 if (rc != 0) second_flip = third_flip = fourth_flip = mid_again = 0;   // the game's work was not taken: nothing to show, the game gets the error
                 if (fr > 0 && cv_built && second_flip) free60_shown();
                 uint64_t t_s1e = sceKernelGetProcessTime(), t_hold = t_s1e, t_s2e = t_s1e;
@@ -14824,6 +14836,7 @@ int32_t sceVideoOutSubmitFlip_hook(int32_t handle, int32_t index, uint32_t mode,
                 }
                 if ((fg_now && !pair_room(handle)) || !fg_submit_try_enter(can_fg8, hib_skip)) {   // as the gnm path
                     if (cv_built) canvas_submit_error(0);   // never sent
+                    else canvas_osd_unsent();
                     pyr_cache_invalidate();
                     uint64_t vo_t_hib = sceKernelGetProcessTime();
                     g_vo_last_submit_enter_t = vo_t_hib;
