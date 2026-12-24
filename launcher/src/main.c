@@ -190,21 +190,44 @@ static unsigned char *read_all(const char *path, size_t *n)
     if (got != (size_t)len) { free(b); return NULL; }
     b[len] = 0; *n = (size_t)len; return b;
 }
-static int write_all(const char *path, const void *d, size_t n)
+#ifdef _WIN32   // the PC tests
+#define vcfg_sync(f) _commit(_fileno(f))
+#else
+#define vcfg_sync(f) fsync(fileno(f))
+#endif
+static int write_raw(const char *path, const void *d, size_t n)
 {
     FILE *f = fopen(path, "wb");
     if (!f) { remove(path); f = fopen(path, "wb"); }
     if (!f) return -1;
-    size_t w = fwrite(d, 1, n, f); int c = fclose(f); return (w == n && !c) ? 0 : -1;
+    size_t w = fwrite(d, 1, n, f);
+    int bad = fflush(f) != 0 || (vcfg_sync(f) != 0 && errno != EINVAL);
+    int c = fclose(f); return (w == n && !bad && !c) ? 0 : -1;
+}
+static int replace_with(const char *tmp, const char *path)   // the old file stays unless the new one takes its place
+{
+    if (!rename(tmp, path)) return 0;
+    if ((errno == EEXIST || errno == EACCES) && !remove(path) && !rename(tmp, path)) return 0;
+    remove(tmp); return -1;
+}
+static int g_write_failed;   // save_settings: say so instead of "SAVED"
+// Never leaves a half-written file (full drive, power cut): a temporary file, synced, then renamed. Unchanged = untouched.
+static int write_all(const char *path, const void *d, size_t n)
+{
+    size_t m = 0; unsigned char *old = read_all(path, &m); int same = old && m == n && !memcmp(old, d, n); free(old);
+    if (same) return 0;
+    char tmp[256]; snprintf(tmp, sizeof(tmp), "%s.vcfg_tmp", path);
+    if (write_raw(tmp, d, n)) { remove(tmp); g_write_failed = 1; return -1; }
+    if (replace_with(tmp, path)) { g_write_failed = 1; return -1; }
+    return 0;
 }
 static int write_verified(const char *path, const void *d, size_t n)
 {
     char tmp[256]; snprintf(tmp, sizeof(tmp), "%s.vcfg_tmp", path);
-    if (write_all(tmp, d, n)) return -1;
+    if (write_raw(tmp, d, n)) { remove(tmp); return -1; }
     size_t m = 0; unsigned char *b = read_all(tmp, &m); int ok = b && m == n && !memcmp(b, d, n); free(b);
     if (!ok) { remove(tmp); return -1; }
-    if (rename(tmp, path)) { remove(path); if (rename(tmp, path)) { remove(tmp); return -1; } }
-    return 0;
+    return replace_with(tmp, path);
 }
 
 // ---- game metadata from the console (title from param.sfo, icon0.png) ----
@@ -1663,6 +1686,7 @@ static void save_settings(App *a)
         return;
     }
     sceKernelMkdir(CFGDIR, 0777);
+    g_write_failed = 0;
     const unsigned combo = menu_combo_sanitize(a->menu_combo);   // validated mask, written to every file the plugins read
     snprintf(buf, sizeof(buf),
              "fg=%d\npreset=%d\nsharp=%d\nenhance=%d\noverlay=%d\nbelow30=%d\nshallow_queue=%d\n"
@@ -1761,6 +1785,11 @@ static void save_settings(App *a)
                 refresh_dev_status(g);
             }
         }
+    }
+    if (g_write_failed) {
+        snprintf(a->status, sizeof(a->status), "NOT SAVED: CANNOT WRITE THE FILES (IS THE DRIVE FULL?)");
+        vlog("settings NOT saved: write failed\n");
+        return;
     }
     a->opacity_dirty = 0;
     vlog("settings saved\n");
@@ -4158,7 +4187,7 @@ static void do_launch_game(App *a, Canvas *c, uint32_t *back)
     }
     save_settings(a);
     remap_if_changed(a);
-    snprintf(a->status, sizeof(a->status), "SAVED. LAUNCHING %s...", g->id);
+    snprintf(a->status, sizeof(a->status), "%s. LAUNCHING %s...", g_write_failed ? "SETTINGS NOT SAVED" : "SAVED", g->id);
     app_draw(c, a);
     present(back);
 
@@ -4884,7 +4913,7 @@ int main(void)
             else if (act == ACT_SAVE_EXIT) {
                 if (!is_off()) { save_settings(a); remap_if_changed(a); }
                 a->dirty = 0; dirty_since = 0;
-                snprintf(a->status, sizeof(a->status), "SAVED. START A GAME, HOLD THE MENU HOTKEY FOR 3 S.");
+                if (!g_write_failed) snprintf(a->status, sizeof(a->status), "SAVED. START A GAME, HOLD THE MENU HOTKEY FOR 3 S.");
                 app_draw(&c, a); present(back); sceKernelUsleep(900000); quit();
             }
         }

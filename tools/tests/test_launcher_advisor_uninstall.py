@@ -1733,6 +1733,21 @@ def test_square_on_plugin_tab_asks_twice(h: LauncherHarness) -> None:
         assert key(square) == ACT_NONE, "R2 then SQUARE must not confirm the removal"
 
 
+def test_failed_save_leaves_the_old_file(h: LauncherHarness) -> None:
+    """A write that cannot be finished (here: the temporary file cannot be made) leaves the old settings whole."""
+    with Sandbox(h) as sb:
+        sb.select_game("CUSA06548", experimental=False)
+        cfg = sb.cfgdir / "config-CUSA06548.ini"
+        sb.write_cfg("config-CUSA06548.ini", "framegen=1\nrender_mode=2\n")
+        h.lib.harness_load_settings(ctypes.byref(sb.app))
+        block = sb.cfgdir / "config-CUSA06548.ini.vcfg_tmp"
+        block.mkdir()
+        (block / "x").write_text("x")
+        h.lib.harness_save_settings(ctypes.byref(sb.app))
+        assert cfg.read_text(encoding="utf-8") == "framegen=1\nrender_mode=2\n", cfg.read_text(encoding="utf-8")
+        assert sb.app.status.startswith(b"NOT SAVED"), sb.app.status
+
+
 def test_reset_and_advice_clear_b30_shq_and_auto_preserves_post_mid_3(h: LauncherHarness) -> None:
     """Task T5.3 (Risk 2):
     - do_reset_dev and do_apply_advice must reset below30 (b30) and shallow_queue (shq).
@@ -2438,6 +2453,7 @@ def main() -> int:
         test_app_keeps_the_games_menu_settings(h)
         test_save_keeps_safe_mode_of_games_not_switched_on(h)
         test_square_on_plugin_tab_asks_twice(h)
+        test_failed_save_leaves_the_old_file(h)
         test_plugins_ini_foreign_sections_are_never_split_or_cut(h)
         test_unreadable_plugins_ini_is_not_replaced(h)
         test_inert_checked_before_safe_state_and_safe_no_work_mem(h)
