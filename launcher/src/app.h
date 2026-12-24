@@ -160,7 +160,7 @@ typedef struct {
     char status[128];
     char log[6][96]; int nlog;
     int dirty;
-    int clean_armed;                                     // Install tab: R2 pressed once, a second R2 deletes every VCFG file
+    int clean_armed;                                     // Install tab: 1 R2, 2 SQUARE pressed once; the same button again deletes VCFG's files
     int turned_off;                                      // 1 while /data/bb_probe/vcfg_off exists (VCFG disabled until Cross on 04 PLUGIN)
     int beta_state;                                      // 0 idle, 1 sent OK, -1 send error
     char beta_msg[96];                                   // last BETA: send logs status line

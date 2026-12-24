@@ -782,6 +782,7 @@ HARNESS_EXPORT int harness_add_game(App *a, const char *id, int experimental)
 }}
 
 HARNESS_EXPORT void harness_refresh_dev_status(Game *g) {{ refresh_dev_status(g); }}
+HARNESS_EXPORT int  harness_install_key(App *a, uint32_t b) {{ a->tab = TAB_INSTALL; return app_input(a, b); }}
 HARNESS_EXPORT void harness_load_settings(App *a) {{ load_settings(a); }}
 HARNESS_EXPORT void harness_save_settings(App *a) {{ save_settings(a); }}
 HARNESS_EXPORT void harness_do_apply_advice(App *a) {{ do_apply_advice(a); }}
@@ -1721,6 +1722,17 @@ def test_plugins_ini_foreign_sections_are_never_split_or_cut(h: LauncherHarness)
             raise AssertionError("a plugin line was dropped:\n" + o[-600:])
         assert "[CUSA91234]" in h.ini_update(sb.app, ";" + "c" * 600 + "\n", 1)
 
+def test_square_on_plugin_tab_asks_twice(h: LauncherHarness) -> None:
+    square, r2 = 0x8000, 0x0200
+    with Sandbox(h) as sb:
+        key = lambda b: h.lib.harness_install_key(ctypes.byref(sb.app), b)
+        assert key(square) == ACT_NONE
+        assert key(square) == ACT_REMOVE
+        assert key(square) == ACT_NONE   # armed again from nothing
+        assert key(r2) == ACT_NONE, "SQUARE then R2 must not confirm the wipe"
+        assert key(square) == ACT_NONE, "R2 then SQUARE must not confirm the removal"
+
+
 def test_reset_and_advice_clear_b30_shq_and_auto_preserves_post_mid_3(h: LauncherHarness) -> None:
     """Task T5.3 (Risk 2):
     - do_reset_dev and do_apply_advice must reset below30 (b30) and shallow_queue (shq).
@@ -2425,6 +2437,7 @@ def main() -> int:
         test_do_apply_advice_removes_adapt_ini_on_manual_mode(h)
         test_app_keeps_the_games_menu_settings(h)
         test_save_keeps_safe_mode_of_games_not_switched_on(h)
+        test_square_on_plugin_tab_asks_twice(h)
         test_plugins_ini_foreign_sections_are_never_split_or_cut(h)
         test_unreadable_plugins_ini_is_not_replaced(h)
         test_inert_checked_before_safe_state_and_safe_no_work_mem(h)
