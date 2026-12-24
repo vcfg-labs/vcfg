@@ -385,9 +385,12 @@ def c_format_len(fmt: str, values) -> int:
 class CallSites(unittest.TestCase):
     def test_each_cut_has_its_own_file(self):
         fn = extract_function(MAIN_C, "static void cc_read_cuts(void)")
-        for name, var in (("monev", "g_cc_monev"), ("iolazy", "g_cc_iolazy"), ("nospin", "g_cc_nospin"),
-                          ("quietlog", "g_cc_quiet")):
-            self.assertIn('%s = cc_file("%s")' % (var, name), fn)
+        for name, var, how in (("monev", "g_cc_monev", "cc_cut"), ("iolazy", "g_cc_iolazy", "cc_cut"), ("nospin", "g_cc_nospin", "cc_file"),
+                               ("quietlog", "g_cc_quiet", "cc_file")):
+            self.assertIn('%s = %s("%s")' % (var, how, name), fn)
+        cut = extract_function(MAIN_C, "static int cc_cut(")          # on without a file, off with "0" in it
+        self.assertIn("if (fd < 0) return 1;", cut)
+        self.assertIn("return c != '0';", cut)
         self.assertIn('snprintf(p, sizeof(p), LOG_DIR "/%s_%s", name, g_title_id)', extract_function(MAIN_C, "static int cc_file("))
         start = extract_function(MAIN_C, "static void io_start(void)")
         self.assertLess(start.index("cc_read_cuts();"), start.index("scePthreadCreate"))
