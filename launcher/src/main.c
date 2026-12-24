@@ -861,13 +861,21 @@ static void crash_plugin_version(const unsigned char *b, size_t n, char *out, si
 // Installed plugin version ("" = unknown). Set at startup and by the update check; not the launcher version.
 static char g_plugin_ver[32];
 static long file_mtime(const char *p) { struct stat st; return stat(p, &st) == 0 ? (long)st.st_mtime : 0; }
-// adapt-<TITLE>.ini holds what the plugin has learned about a game, and it helps the game, unless it is this: FG off after failed starts.
-static int adapt_gave_up(const char *id)
+// Files that hold what works in a game as well as what the plugin has given up there. 1 = given up; path = the file.
+//   rmode-, uncap-, pad-: "none 1". One line per version of the game, the running one first: what an older version did not take says nothing
+//   adapt-: what makes the game start, or FG off after failed starts;  memstrike-, betaexp-: parts of the plugin that are off after crashes
+static const char *const k_note[] = { "rmode-%s.txt", "uncap-%s.txt", "pad-%s.txt", "adapt-%s.ini", "memstrike-%s.ini", "betaexp-%s.ini" };
+enum { NOTE_ADAPT = 3, NOTE_N = 6 };
+static int note_gave_up(int i, const char *id, char *path, size_t cap)
 {
-    char path[112]; size_t n = 0;
-    snprintf(path, sizeof(path), CFGDIR "/adapt-%s.ini", id);
-    unsigned char *b = read_all(path, &n);
-    int bad = b && (ini_int((const char *)b, "framegen", 1) == 0 || ini_int((const char *)b, "oom_fg_off", 0) > 0);
+    char fmt[64]; size_t n = 0;
+    snprintf(fmt, sizeof(fmt), CFGDIR "/%s", k_note[i]);
+    snprintf(path, cap, fmt, id);
+    char *b = (char *)read_all(path, &n);
+    if (!b) return 0;
+    if (i < NOTE_ADAPT) b[strcspn(b, "\n")] = 0;
+    int bad = i < NOTE_ADAPT ? strstr(b, " none 1 ") != NULL : i == NOTE_ADAPT ? ini_int(b, "framegen", 1) == 0 || ini_int(b, "oom_fg_off", 0) > 0
+              : strstr(b, "_off = 1") != NULL || ini_int(b, "off", 0) > 0;
     free(b);
     return bad;
 }
@@ -888,21 +896,10 @@ static int game_fail_memo(const char *id)
     unsigned char *b = read_all(path, &n);
     int bad = b && (ini_int((const char *)b, "boot_pending", 0) > 0 || ini_int((const char *)b, "fail_count", 0) > 0);
     free(b);
-    return bad || adapt_gave_up(id);
-}
-// rmode-, uncap-, pad-<TITLE>.txt: what the plugin has found for this game, or, with "none 1", that it has given up.
-static const char *const k_note[] = { "rmode", "uncap", "pad" };
-static int note_gave_up(const char *note, const char *id)
-{
-    char path[112]; size_t n = 0;
-    snprintf(path, sizeof(path), CFGDIR "/%s-%s.txt", note, id);
-    unsigned char *b = read_all(path, &n);
-    int none = b && strstr((const char *)b, " none 1 ") != NULL;
-    free(b);
-    return none;
+    return bad || note_gave_up(NOTE_ADAPT, id, path, sizeof(path));
 }
 // The plugin has given up on something in a game that runs: "Render scale", "Unlock FPS" or keeping the menu's buttons from the game (rmode-, uncap-, pad-<TITLE>.txt,
-// "none 1"), the 1080p generated frame (scanout-<TITLE>.lost), memory of the game's own for it (ownpool-<TITLE>.low). Not a failure of the game, but RETRY can make it look again.
+// "none 1"), the 1080p generated frame (scanout-<TITLE>.lost), memory of the game's own for it (ownpool-<TITLE>.low), a part of itself that crashed (memstrike-, betaexp-<TITLE>.ini). Not a failure of the game, but RETRY can make it look again.
 static int menu_row_gave_up(const char *id)
 {
     char mark[112];
@@ -910,7 +907,7 @@ static int menu_row_gave_up(const char *id)
     if (file_exists(mark)) return 1;
     snprintf(mark, sizeof(mark), CFGDIR "/ownpool-%s.low", id);
     if (file_exists(mark)) return 1;
-    for (int i = 0; i < 3; i++) if (note_gave_up(k_note[i], id)) return 1;
+    for (int i = 0; i < NOTE_N; i++) if (note_gave_up(i, id, mark, sizeof(mark))) return 1;
     return 0;
 }
 static void refresh_dev_status(Game *g)
@@ -1754,12 +1751,8 @@ static void do_retry_game(App *a)
         snprintf(path, sizeof(path), fmt, g->id);
         if (file_exists(path) && remove(path) != 0) left++;
     }
-    for (int i = 0; i < 4; i++) {
-        if (i < 3) snprintf(path, sizeof(path), CFGDIR "/%s-%s.txt", k_note[i], g->id);
-        else snprintf(path, sizeof(path), CFGDIR "/adapt-%s.ini", g->id);
-        if (!died && !(i < 3 ? note_gave_up(k_note[i], g->id) : adapt_gave_up(g->id))) continue;
-        if (file_exists(path) && remove(path) != 0) left++;
-    }
+    for (int i = 0; i < NOTE_N; i++)
+        if ((note_gave_up(i, g->id, path, sizeof(path)) || died) && file_exists(path) && remove(path) != 0) left++;
     snprintf(path, sizeof(path), CFGDIR "/crash-%s.txt", g->id);
     snprintf(prev, sizeof(prev), CFGDIR "/crash-%s.prev.txt", g->id);
     if (file_exists(path)) { remove(prev); if (rename(path, prev) != 0) left++; }

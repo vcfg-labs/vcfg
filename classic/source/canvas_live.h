@@ -4463,7 +4463,8 @@ static uint32_t canvas_build_locked(uint32_t **out, uint64_t B, const uint64_t *
     p = canvas_stamp(p, label + 8u, 0, seq);
     *p++ = PKT3(0x3C, 6, 0); *p++ = 0x13u; *p++ = (uint32_t)(label + 8u);
     *p++ = (uint32_t)((label + 8u) >> 32); *p++ = seq; *p++ = 0xffffffffu; *p++ = 0x0au;
-    *p++ = PKT3(0x58, 6, 0); *p++ = 0x82003fc0u; *p++ = pitch * 1088u * 4u >> 8; *p++ = 0;
+    *p++ = PKT3(0x58, 6, 0); *p++ = 0x82003fc0u;   /* all of B: tiled on a Neo it covers more (main.c, neo_tiled_scan_bytes) */
+    *p++ = (g_t_is_neo > 0 && tile != 8u ? ((pitch + 255u) & ~255u) * 1152u : pitch * 1088u) * 4u >> 8; *p++ = 0;
     *p++ = (uint32_t)(B >> 8); *p++ = (uint32_t)(B >> 40); *p++ = 0x0au;
 #if CV_DEPTH_FG
     if (zread) {   /* the game's depth: flush the DB metadata (HTILE) and DB caches over the target (gv emit_capture) */

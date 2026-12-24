@@ -88,8 +88,10 @@ class TestDevVerdict(unittest.TestCase):
         self.assertEqual(self.v(has_crash=1, crash_t=200, proof_t=203).state, DV_CRASH)
 
     def test_memory_refusal_is_a_hint(self) -> None:
+        # can_retry was 1 until review 17: the diagnosis is read from the logs, which RETRY does not touch, so R3 said "cleared" and nothing went
         r = self.v(hint_diag=1)
-        self.assertEqual((r.crash_live, r.state, r.can_retry), (0, DV_HINT, 1))
+        self.assertEqual((r.crash_live, r.state, r.can_retry), (0, DV_HINT, 0))
+        self.assertEqual(self.v(hint_diag=1, fail_memo=1).can_retry, 1)
 
     def test_safe_state_one_and_two_are_hints(self) -> None:
         for s in (1, 2):
@@ -188,9 +190,9 @@ class TestRetryAction(unittest.TestCase):
         assert m, "do_retry_game not found"
         cls.body = m.group(0)
         parts = []
-        for head in (r"static int ini_int\(", r"static int adapt_gave_up\(const char \*id\)\n", r"static const char \*const k_note\[\]",
-                     r"static int note_gave_up\(const char \*note, const char \*id\)\n", r"static int menu_row_gave_up\(const char \*id\)\n"):
-            p = re.search(head + (r"[^\n]*\n" if "k_note" in head else r".*?\n\}\n"), src, re.S)
+        for head in (r"static int ini_int\(", r"static const char \*const k_note\[\]", r"enum \{ NOTE_ADAPT",
+                     r"static int note_gave_up\(int i, const char \*id, char \*path, size_t cap\)\n", r"static int menu_row_gave_up\(const char \*id\)\n"):
+            p = re.search(head + (r"[^\n]*\n" if "NOTE" in head.upper() and "gave" not in head else r".*?\n\}\n"), src, re.S)
             assert p, head + " not found"
             parts.append(p.group(0))
         cls.tmp = pathlib.Path(tempfile.mkdtemp())
@@ -264,10 +266,15 @@ class TestRetryAction(unittest.TestCase):
     def test_what_works_stays(self) -> None:
         # review 16, 3: RETRY was offered for .lost / .low and took the found Render scale and Unlock FPS with it
         good = {"rmode": "title X list 1234 app 01.24 none 0 pick 3 ok 1 end\n", "uncap": "title X app 01.24 list 1234 none 0 fast 0 pick 1 sure 1 end\n",
-                "pad": "pad hook: tries 1 none 0 \n", "adapt": "adapt_ver = 234\nearly_crashes = 1\nshave2_failed = 1\n"}
+                "pad": "pad hook: tries 1 none 0 \n", "adapt": "adapt_ver = 234\nearly_crashes = 1\nshave2_failed = 1\n",
+                "memstrike": "crash = 1766500000\n", "betaexp": "exp = 1\nrun = 1\nsteady = 1\nstall = 0\nearly = 0\noff = 0\ncrash = 0\nkeys = np_slim\n"}
         bad = {"rmode": good["rmode"].replace("none 0", "none 1"), "uncap": good["uncap"].replace("none 0", "none 1"),
-               "pad": "pad hook: tries 4 none 1 \n", "adapt": "early_crashes = 2\nframegen = 0\n"}
-        path = {n: self.cfg / f"{n}-{self.ID}.{'ini' if n == 'adapt' else 'txt'}" for n in good}
+               "pad": "pad hook: tries 4 none 1 \n", "adapt": "early_crashes = 2\nframegen = 0\n",
+               "memstrike": "crash = 1766500000\nsysflex_off = 1\n", "betaexp": good["betaexp"].replace("off = 0", "off = 1")}
+        # one line per version of the game, the running one first (review 17, 4): an older version that did not take it is no verdict
+        for n in ("rmode", "uncap"):
+            good[n], bad[n] = good[n] + bad[n].replace("1234", "9999"), bad[n] + good[n].replace("1234", "9999")
+        path = {n: self.cfg / f"{n}-{self.ID}.{'txt' if n in ('rmode', 'uncap', 'pad') else 'ini'}" for n in good}
         for has_crash, safe_state in ((0, 0), (0, 1), (0, 2), (1, 0)):
             died = has_crash or safe_state == 2   # 1 = a late start, no failure
             for one in (None, *good):   # one of them has given up
@@ -276,9 +283,15 @@ class TestRetryAction(unittest.TestCase):
                 self.put("scanout-<id>.lost", "ownpool-<id>.low", "netpool-<id>.nopool")
                 self.lib.after(has_crash, safe_state)
                 self.run_retry()
+                self.assertEqual(self.lib.gave_up(self.ID.encode()), 0)   # what is left does not offer the button
                 for n, f in path.items():
                     self.assertEqual(f.exists(), not (died or n == one), (n, one, has_crash, safe_state))
                 self.assertEqual([p.name for p in self.cfg.iterdir() if p not in path.values()], [])
+        for n in bad:   # a verdict offers it, alone
+            for f in self.cfg.iterdir():
+                f.unlink()
+            path[n].write_text(bad[n])
+            self.assertEqual(self.lib.gave_up(self.ID.encode()), 1, n)
         path["adapt"].write_text("oom_adapt = 1\noom_fg_off = 1\noom_safe_prev = 0\n")   # FG off after two crashes without memory
         self.lib.after(0, 0)
         self.run_retry()

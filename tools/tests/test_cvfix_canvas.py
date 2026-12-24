@@ -79,6 +79,22 @@ int main(void) {
     CHECK(frame_ok());
     CHECK(frame_ok());
 
+    /* 0. the flush over the game's frame before it is read: all rows of a tiled one on a Neo (review 17), else as it always was */
+    for (int k = 0; k < 4; k++) {
+        const uint32_t tile = k & 1 ? 10u : 8u, want = k == 3 ? 2048u * 1152u * 4u >> 8 : 1920u * 1088u * 4u >> 8;
+        uint32_t n, seen = 0;
+        g_t_is_neo = k >> 1; simulated_us += 33333u;
+        n = canvas_build(&dcb, B, MID, 1920, tile, seq % 4u, seq, 33333, 1, 1, 15, tail);
+        CHECK(n); fin(seq); seq++;
+        for (uint32_t i = 0; i + 6u < n && !seen; i++)
+            if (dcb[i] == PKT3(0x58, 6, 0) && dcb[i + 1u] == 0x82003fc0u && dcb[i + 4u] == (uint32_t)(B >> 8)) seen = dcb[i + 2u];
+        printf("Neo %d tile %u: 0x%x\n", k >> 1, tile, seen);
+        CHECK(seen == want);
+    }
+    g_t_is_neo = 0;
+    CHECK(frame_ok());
+    CHECK(frame_ok());
+
     /* 1. HDR switch after activation: dfmt 9 */
     g_t_dfmt = 9u;
     for (int i = 0; i < 10; i++) { CHECK(!build(1920)); seq++; }

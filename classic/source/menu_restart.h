@@ -30,6 +30,7 @@
 #define MR_IDLE_US 500000ull      // the last flips
 #define MR_WAIT_US 10000000ull    // the game's thread waits no longer than this, also when the system never ends the program
 int32_t sceSystemServiceLoadExec(const char *path, char *const argv[]);
+static void start_wanted(int on);   // start_wanted.h: not a start that died, for everything that would take it for one
 
 static int g_mr_first = -1;       // the running program is the game's first: not asked yet, no, yes
 static int mr_first_program(void)
@@ -130,12 +131,11 @@ static void mr_go(uint64_t now)
     snprintf(g_osd_toast, sizeof(g_osd_toast), "RESTARTING THE GAME");   // not mr_say: the menu does not close in between
     g_osd_toast_until = sceKernelGetProcessTime() + 3u * MR_WAIT_US;   // the last thing on the screen
     __atomic_store_n(&g_menu_open, 2, __ATOMIC_RELEASE);
-    rm_wanted(1);   // render_mode.h: not a start that died
+    start_wanted(1);
     const int rest = mr_rest(hz);
     const int saving = rest && mr_saving();   // again: this has taken its time
     int32_t r = -1;
     if (rest && !saving) {
-        ua_restarts();
 #ifdef VCFG_NETPOOL
         own_restarts();
 #endif
@@ -148,7 +148,7 @@ static void mr_go(uint64_t now)
     __atomic_store_n(&g_hz_apply_req, r < 0 && hz > 60 ? HZ_ASKED : 0, __ATOMIC_RELEASE);   // the save asked for the rate again: not in a game that is ending
     if (r >= 0) return;   // the game's thread goes on waiting, MR_WAIT_US at most: this program ends here
     __atomic_store_n(&g_mr_hold_until, 0ull, __ATOMIC_RELEASE);
-    rm_wanted(0);
+    start_wanted(0);
     if (hz > 60) hz_io_tick(sceKernelGetProcessTime());   // first the picture: the change takes 2 s, and its own message would take the place of this one
     if (__atomic_load_n(&g_hz_confirm_until, __ATOMIC_ACQUIRE)) g_menu_open = 0;   // it asks
     else mr_say(saving ? "SAVING, WAIT" : "RESTART REFUSED: CLOSE + START GAME");

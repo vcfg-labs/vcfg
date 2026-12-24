@@ -437,13 +437,19 @@ static void shp_in_place(uint32_t *t, uint32_t *t2, uint64_t mem)
     }
     t[28] |= 8u; t2[28] = 12u;
 }
+// The bytes of a picture of the game, for the flush before it is read. A tiled one covers more on a Neo (main.c, neo_tiled_scan_bytes): with
+// the size of a base console the last rows of tiles were left out, and an old one could be seen there.
+static uint32_t ups_bytes(const VoAttr *a, uint32_t h)
+{
+    if (a->tilingMode != 0) return a->pitchInPixel * h * 4u;
+    return g_t_is_neo > 0 ? ((a->pitchInPixel + 255u) & ~255u) * ((h + 127u) & ~127u) * 4u : a->pitchInPixel * ((h + 63u) & ~63u) * 4u;
+}
 // The pass of the game's buffer idx into ours, written into the slot. `wait` = 7 dwords before the dispatch. Returns dwords.
 static uint32_t ups_pass(uint32_t **q, uint32_t slot, uint32_t seq, uint32_t idx, const uint32_t wait[7])
 {
     uint8_t *sb = g_ups.ctl + UPS_SLOTS_OFF + slot * UPS_SLOT_BYTES;
     const VoAttr *a = &g_ups.fgame;
     uint64_t src = (uint64_t)(uintptr_t)g_ups.fsrc[idx];
-    uint32_t rows = a->tilingMode == 0 ? (a->height + 63u) & ~63u : a->height;
     ups_fill_table((uint32_t *)(void *)sb, src, a->width, a->height, a->pitchInPixel, (uint64_t)(uintptr_t)g_ups.fdst[idx],
                    UPS_OUT_W, UPS_OUT_H, UPS_OUT_W, tile_idx_now(), g_ups.c100, ups_as_vout());
     if (g_ups.undo) {
@@ -471,7 +477,7 @@ static uint32_t ups_pass(uint32_t **q, uint32_t slot, uint32_t seq, uint32_t idx
                        (uint64_t)(uintptr_t)g_ups.show[idx], UPS_SMALL_W, UPS_SMALL_H, g_ups.small, tile_idx_now(), 50u, 0);
     for (int i = 0; i < 4; i++) ((volatile uint64_t *)(void *)(sb + 0x80u))[i] = 0;
     *q = (uint32_t *)(void *)(sb + UPS_SLOT_DCB);
-    return ups_build(*q, (uint64_t)(uintptr_t)g_ups.ctl, slot, seq, src, a->pitchInPixel * rows * 4u, wait, pre ? prerun : run, pre ? g_ups.idle ? 2u : 3u : g_ups.small ? 2u : 1u);
+    return ups_build(*q, (uint64_t)(uintptr_t)g_ups.ctl, slot, seq, src, ups_bytes(a, a->height), wait, pre ? prerun : run, pre ? g_ups.idle ? 2u : 3u : g_ups.small ? 2u : 1u);
 }
 // SHARPEN: the game's buffer idx.
 static uint32_t shp_pass(uint32_t **q, uint32_t slot, uint32_t seq, uint32_t idx, const uint32_t wait[7])
@@ -488,7 +494,7 @@ static uint32_t shp_pass(uint32_t **q, uint32_t slot, uint32_t seq, uint32_t idx
     ((volatile uint64_t *)(void *)(sb + UPS_SLOT_COUNT))[0] = 0;
     for (int i = 0; i < 4; i++) ((volatile uint64_t *)(void *)(sb + 0x80u))[i] = 0;
     *q = (uint32_t *)(void *)(sb + UPS_SLOT_DCB);
-    return ups_build(*q, (uint64_t)(uintptr_t)g_ups.ctl, slot, seq, src, a->pitchInPixel * (a->tilingMode == 0 ? 1088u : UPS_OUT_H) * 4u, wait, run, 2u);
+    return ups_build(*q, (uint64_t)(uintptr_t)g_ups.ctl, slot, seq, src, ups_bytes(a, UPS_OUT_H), wait, run, 2u);
 }
 // The submit list with our pass between the game's rendering and its flip tail: L = the game's buffers, the last one without
 // its tail, then ours (pass + tail). 0 = the list stays as it is.
