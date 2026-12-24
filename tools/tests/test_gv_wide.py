@@ -772,6 +772,7 @@ B22_NEW_DEFS = {
 # depth_near renewed: a cell with a word outside 0..1 is marked with 1
 # pc_l5 added: the logits minus the penalties of pc_layer (strength 0: the same bits, test_net_layer)
 # gmv_resolve renewed, pc_resolve and depth_mbs added: their unrolled searches are loops now, 11 KB less code, the same bits
+# gmv_resolve renewed: gflags.y bit 1, the wider search for the gather's picture; without it the same bits
 B22_CHANGED_SHADERS = {
     "block0_down0": "98d915691397", "block1_down0": "eea61093fcc4", "block1_down1": "08be4514d2eb",
     "block1_head": "57c1b1b9a31a", "block1_res0": "25737bf73af3", "block1_res1": "70304b394c7d",
@@ -785,7 +786,7 @@ B22_CHANGED_SHADERS = {
     "block3_res3": "39783ffcd4d8", "block3_res4": "87449f008c87", "block3_res5": "a2c2a24ba98b",
     "block3_res6": "883717a19301", "block3_res7": "9480f4dacc4d", "c2_out": "bca849e4b154",
     "c2_out_720": "12de10c3c6a0", "depth_mbs": "7b25dce2b79d", "depth_near": "c59a0a52866a", "gmv_gather": "0d035dcbfe9d",
-    "gmv_gather_720": "41c93c9b93fa", "gmv_resolve": "278370b2f7b9", "gmv_splat": "f4e9063af35d",
+    "gmv_gather_720": "41c93c9b93fa", "gmv_resolve": "788588e1ac41", "gmv_splat": "f4e9063af35d",
     "gmv_splat_w": "c8a14c9c0081", "hud_anchor": "708abc945646", "pc_cell": "4b88e96f4c01", "pc_feat": "8cd6c8795c71",
     "pc_feat_y": "fc47e693937e", "pc_l5": "791931d738db", "pc_resolve": "4f54262db030",
     "pc_out": "0de1e10c8dd3", "pc_out_720": "1d30523281fd",

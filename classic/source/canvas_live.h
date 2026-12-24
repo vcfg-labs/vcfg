@@ -2185,7 +2185,8 @@ static uint32_t cv_pcw_logged = 0xffffffffu, cv_pcw_glogged;
 #ifdef CV_LAYER
 /* pc_layer (a source may only show the layer that belongs to the place): strength in log2 units of a source's weight, the gap in depth
    (log2) it starts at, and over how much more it reaches the strength. /data/bb_probe/net_layer "<strength> [<gap> [<width> [<strength at x3
-   and x4>]]]" is read every 2 s; 0 = off, the picture without it bit for bit. One number is for both */
+   and x4>]]]" is read every 2 s; 0 = off, the picture without it bit for bit. One number is for both. The gather on the game's vectors
+   has its part of it (gmv.a_side), on or off by the same numbers */
 static volatile uint32_t cv_layer_x10 = 120u | 10u << 10 | 10u << 20;     /* tenths */
 static volatile uint32_t cv_layer_t_x10 = 120u;                           /* pc_t_*: the layers of every t itself */
 static void cv_layer_io(void)
@@ -4064,10 +4065,13 @@ static uint32_t canvas_build_locked(uint32_t **out, uint64_t B, const uint64_t *
             uint32_t *pf = t + CV_PTABLE / 4u;
             pf[0] = pcmode; pf[1] = (fl >> 5) & 3u; pf[2] = pf[3] = 0;
 #ifdef CV_LAYER
+            uint32_t lx = __atomic_load_n(&cv_layer_x10, __ATOMIC_ACQUIRE);
+            uint32_t la = n_mids_out == 1u ? lx & 1023u : __atomic_load_n(&cv_layer_t_x10, __ATOMIC_ACQUIRE);
+            /* the gather on the game's vectors: what only A shows by A's own vectors, one cell's vector where the cells differ (gmv.a_side) */
+            if (!pcmode && !shadow && !wguard && vok && zuse && la) t[CV_GTABLE / 4u + 1u] |= 2u;
             if (pcmode) {
-                uint32_t lx = __atomic_load_n(&cv_layer_x10, __ATOMIC_ACQUIRE);
                 uint32_t gap = lx >> 10 & 1023u, wid = lx >> 20;
-                float amt = (float)(n_mids_out == 1u ? lx & 1023u : __atomic_load_n(&cv_layer_t_x10, __ATOMIC_ACQUIRE)) * .1f;
+                float amt = (float)la * .1f;
                 /* x2: pc_layer, the layers of t = 1/2, taken off the logits. x3 / x4: at another t another surface may be seen, so pc_t_*
                    judge every t itself and pc_out_t takes the penalties off (canvas_net_phases) */
                 memcpy(t + CV_LAYER / 4u + (n_mids_out == 1u ? 0u : 3u), &amt, 4);
