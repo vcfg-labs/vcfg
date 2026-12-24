@@ -540,6 +540,7 @@ static void reset_hibernation_test_state(void)
     g_shave_last_probe_e = -1;
     g_shave_last_probe_len = 0;
     g_flex_vmap_n = 0;
+    memset((void *)g_flex_vmap, 0, sizeof(g_flex_vmap));   // the plugin never lowers the count: a slot past it is empty
     memset(g_flex_gpu_slots, 0, sizeof(g_flex_gpu_slots));
 }
 

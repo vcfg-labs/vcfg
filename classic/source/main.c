@@ -13431,6 +13431,9 @@ static void vout_fg_ctx_init(uint32_t handle, int from_vout)
     if (g_boot_fg_off == 2) {   // WARM OFF: set up, or refused as it would have been. Off from here on, as from the menu
         g_boot_fg_off = 3;
         cfg_reload_from_disk(1);
+        // No generated frame comes now, so nothing would take the Pro strike of this start away: two starts with FG off would
+        // read as two crashes (PRO TRY STRIKE). The set-up went well, and a start with FG on writes its own.
+        if (__atomic_exchange_n(&g_pro_try_strike_armed, 0, __ATOMIC_ACQ_REL) == 1) pro_try_strike_clear();
         STAGE("warm off: frame generation is set up and switched off, the menu switches it on at once (%s)", g_inert_reason[0] ? g_inert_reason : "ready");
     }
     menu_start();

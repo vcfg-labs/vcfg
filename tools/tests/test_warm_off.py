@@ -99,5 +99,7 @@ assert 'g_boot_fg_off == 2 ? 0 : c.framegen);' in fn("static void cfg_save_game_
 ctx = fn("static void vout_fg_ctx_init(uint32_t handle, int from_vout)")
 i = ctx.index("if (g_boot_fg_off == 2) {")
 assert ctx.index("safe_try_activate(handle);") < ctx.index("__atomic_store_n(&g_fg_decided, 1") < i and "g_boot_fg_off = 3;\n        cfg_reload_from_disk(1);" in ctx[i:]
+off = ctx[i:ctx.index("\n    }\n", i)]
+assert re.search(r"if \(__atomic_exchange_n\(&g_pro_try_strike_armed, 0, \w+\) == 1\) pro_try_strike_clear\(\);", off), "FG off shows no frame that would clear it"
 assert not re.search(r"g_boot_fg_off\s*(\)|&&|\|\|)", re.sub(r"!c\.framegen && !g_boot_fg_off\)", "", M)), "every reader says which start it means"
 print("PASS test_warm_off")
