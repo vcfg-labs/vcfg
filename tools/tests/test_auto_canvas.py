@@ -936,6 +936,7 @@ static int np_hold_activation(void) {{
 {define_line((SRC / "sysflex.h").read_text(encoding="utf-8"), "SFP_BYTES")}
 static struct {{ int src, own, physhm_after; }} g_sfp;
 static int sfp_slow_asked(void) {{ return 0; }}
+static int own_marked(void) {{ return 0; }}
 static int sfp_ok_read(void) {{ return 0; }}
 static size_t sfp_avail(void) {{ return 0; }}
 static void *sfp_thread(void *arg) {{ return arg; }}

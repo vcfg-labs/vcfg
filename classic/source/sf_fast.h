@@ -234,6 +234,31 @@ static void sff_ps4_log(const char *line) { np_logf("%s", line); }
 static const SffOps g_sff_ops = { sf_ps4_map, ph_ps4_unmap, sff_ps4_type_prot, sff_ps4_batch_type, sff_ps4_own, sff_ps4_vq, ph_ps4_flex,
                                   ph_ps4_cache_flush, sff_ps4_log };
 
+#if defined(VCFG_DEV_REMOTE) && VCFG_DEV_REMOTE
+// Dev builds, once behind an own pool: can memory of the title be exchanged for the system's at the same address? That is what giving
+// the pool back while something still points into it would need. On a piece of 1 MB that nothing knows. MAP_FIXED takes the old mapping
+// away before it knows whether there is new memory (debug_hooks.h, map_flex_aligned), so the answer may be a hole.
+static void sff_swap_try(uint64_t hint)
+{
+    void *p = NULL, *a;
+    int seen = 0, rc = 0;
+    if ((!g_sf_map_fn && !sf_ps4_resolve(&rc)) || sff_get(&g_sff_ops, SFF_OWN, &p, SFF_PIECE, hint, &seen) != 0) {
+        np_logf("SF_FAST swap: not tried (0x%08x)", (unsigned)rc);
+        return;
+    }
+    int64_t f0 = ph_ps4_flex();
+    a = p;
+    rc = g_sf_map_fn(&a, SFF_PIECE, 0x33, 0x10 /*MAP_FIXED*/, SF_NAME);
+    int64_t f1 = ph_ps4_flex();
+    int look = sff_look(&g_sff_ops, p, SFF_PIECE, 0, "swap, the same address");
+    np_logf("SF_FAST swap: 0x%08x at %p (asked %p), FlexibleMemory of the title %lld -> %lld KB: %s", (unsigned)rc, a, p, (long long)(f0 >> 10),
+            (long long)(f1 >> 10), rc == 0 && a == p && look > 0 && f1 - f0 >= (int64_t)(SFF_PIECE / 2u) ? "WORKS, the title gets it back"
+            : look < 0 ? "a HOLE is left" : "does not give it back");
+    if (rc == 0 && a != p) ph_ps4_unmap(a, SFF_PIECE);
+    ph_ps4_unmap(p, SFF_PIECE);
+}
+#endif
+
 // The way that gave the pool, or -1 (also without the flag file): the caller maps it as before. sf_ps4_resolve has run.
 static int sff_pool(void **va, uint64_t len, uint64_t hint)
 {

@@ -6854,13 +6854,13 @@ static int mem_pool_step2(void)
     in.avail.sysflex = sfp_avail();
     in.avail.flex = np_flex_avail();
     in.physhm = !lost && !nopool && np_pool_present();
-    in.own_on = g_np_fb && !nopool && !((g_mem_struck >> MEM_SYSFLEX) & 1u);
+    in.own_on = g_np_fb && !nopool && !((g_mem_struck >> MEM_SYSFLEX) & 1u) && !own_marked();
     in.slow_ok = in.sf_on && sfp_slow_asked();
     MpOut o = mp_place(&in);
     if (g_np_fb && o.where != MP_OWN && o.where != MP_PHYSHM && !nopool)
         STAGE("safe mode frame %u: no fast pool for %s: the creator did not come, FlexibleMemory %zu MB of the %u + %u MB an own pool needs%s",
               g_flips, g_title_id, (size_t)in.avail.flex >> 20, (unsigned)(SFP_BYTES >> 20), (unsigned)(MP_OWN_SPARE >> 20),
-              in.own_on ? "" : " (own pool struck by a crash)");
+              in.own_on ? "" : " (not again: an earlier start crashed or ran low with it)");
     if (o.where != MP_SYSFLEX && o.where != MP_OWN) {   // the physhm pool or none: HEAD's step 2 with its STAGE lines
         if (!np_auto_step2_defer()) return 0;
         mem_plan_note("physhm", o.why, in.need);
@@ -10057,6 +10057,9 @@ static void *io_thread(void *arg)
         rs_io_tick(sceKernelGetProcessTime());   // render_scale.h, once a second: the verdict of a render mode start, Unreal 4's percentage
         uc_io_tick(sceKernelGetProcessTime());   // uncap.h: the game's own frame limit (flag LOG_DIR/uncap)
         neo_io_tick(sceKernelGetProcessTime());  // neomap.h: the places that ask "is this a Pro?" (flag LOG_DIR/neomap)
+#ifdef VCFG_NETPOOL
+        own_watch(sceKernelGetProcessTime());    // sysflex.h: what an own pool leaves the game
+#endif
         mpp_io_tick(sceKernelGetProcessTime());  // mempool_probe.h: the counts of the game's memory pool (flag LOG_DIR/mempool_probe)
         ua_io_tick(sceKernelGetProcessTime());   // uncap_auto.h, once a second: the game's own rate, the verdict of a start that lifts its limit
 #if VCFG_DEV_REMOTE

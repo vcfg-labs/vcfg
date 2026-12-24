@@ -104,6 +104,7 @@ static void mem_plan_note(const char *w, const char *y, size_t n) { (void)w; (vo
 static struct { int src, own, physhm_after; } g_sfp;
 static int slow_v; static uint32_t g_mem_struck;
 static int sfp_slow_asked(void) { return slow_v; }
+static int low_v; static int own_marked(void) { return low_v; }
 static int sfp_ok_read(void) { return sf_pass_v; }
 static size_t sfp_avail(void) { return (size_t)96 << 20; }
 /* one-directory file system: the memo, the strike and "the creator is installed" */
@@ -248,6 +249,7 @@ int main(void)
         ASSERT(decide(&c, 1, &pb) == R_1080 && g_sfp.own && sfp_ran == 1);
         c.flex--; ASSERT(decide(&c, 1, &pb) != R_1080 && !sfp_ran); c.flex++;
         g_mem_struck = 1u << MEM_SYSFLEX; ASSERT(decide(&c, 1, &pb) != R_1080 && !sfp_ran); g_mem_struck = 0;
+        low_v = 1; ASSERT(decide(&c, 1, &pb) != R_1080 && !sfp_ran); low_v = 0;                /* an earlier start ran low with it */
         fs_nopool = 1; ASSERT(decide(&c, 1, &pb) != R_1080 && !sfp_ran); fs_nopool = 0;
         sfp_works = 0; ASSERT(decide(&c, 1, &pb) != R_1080 && sfp_ran == 1); sfp_works = 1;
         planner = 0; ASSERT(decide(&c, 1, &pb) == R_1080 && g_sfp.own); planner = 1;   /* a release build */
