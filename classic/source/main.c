@@ -10027,10 +10027,10 @@ static void stall_step(stall_t *s, uint32_t cur_flips, const VoFlipStatus *fs, c
            win * 2u, g_flips, g_vo_submit_flips, fs->currentBuffer, fs->flipPendingNum, fs->gcQueueNum,
            dm2m, dm4k, g_dbg_allocs, g_dbg_alloc_fail, g_dbg_maps, g_dbg_releases, g_dbg_batch_maps,
            rw ? g_api_ring[(rw - 1u) % API_RING_N] : "none", where, sb);
-        STAGE("STALL SNAPSHOT (%us no flip at flips=%u vo=%u): curBuf=%d pend=%d gcq=%d dm_free_2m=0x%zx dm_free_4k=0x%zx allocs=%u(fail=%u) maps=%u rel=%u batch=%u last_api='%s' where=%s%s",
-              win * 2u, g_flips, g_vo_submit_flips, fs->currentBuffer, fs->flipPendingNum, fs->gcQueueNum,
+        STAGE("STALL SNAPSHOT (%us no flip at flips=%u vo=%u): curBuf=%d pend=%d gcq=%d where=%s%s dm_free_2m=0x%zx dm_free_4k=0x%zx allocs=%u(fail=%u) maps=%u rel=%u batch=%u last_api='%s'",   // where first: a long last_api cut it off
+              win * 2u, g_flips, g_vo_submit_flips, fs->currentBuffer, fs->flipPendingNum, fs->gcQueueNum, where, sb,
               dm2m, dm4k, g_dbg_allocs, g_dbg_alloc_fail, g_dbg_maps, g_dbg_releases, g_dbg_batch_maps,
-              rw ? g_api_ring[(rw - 1u) % API_RING_N] : "none", where, sb);
+              rw ? g_api_ring[(rw - 1u) % API_RING_N] : "none");
     } else if (ev == STALL_RECOVERED) {
         lg("STALL RECOVERED after %us (flips=%u)\n", win * 2u, cur_flips);
         STAGE("STALL RECOVERED after %us (flips=%u)", win * 2u, cur_flips);
