@@ -12955,6 +12955,15 @@ static void prodiag_wd_poll(uint32_t cur_flip)
             uint32_t sb = pro_wd_sample_src((const volatile uint8_t *)(g_work + W8_L3B), 240u * 135u);
             src_nz = sa < sb ? sa : sb;
             nz = pro_wd_sample_mid((const volatile uint32_t *)(uintptr_t)last_mid_va, last_bytes, g_t_dfmt);
+            if (!nz && pro_wd_input_lit(luma, src_nz)) {
+                static int s_confirm_logged;
+                nz = pro_wd_confirm_mid((const volatile uint32_t *)(uintptr_t)last_mid_va, last_bytes, g_t_dfmt);
+                if (nz && !s_confirm_logged) {
+                    s_confirm_logged = 1;
+                    STAGE("PRODIAG watchdog: 16 probes black but %u of %u lit at flip %u (luma=%u src=%u) -> frame is fine",
+                          (unsigned)nz, (unsigned)PRO_WD_CONFIRM_SAMPLES, cur_flip, luma, (unsigned)src_nz);
+                }
+            }
             ev = pro_wd_step(&g_pro_wd, 1, luma, src_nz, nz);
         } else {
             ev = pro_wd_late_good(&g_pro_wd);   // finished late: no sampling (mid/L3 moved on), credit a good frame

@@ -19,6 +19,8 @@
 #define PRO_WD_HANG_STALE     3u      // stale (>= PRO_WD_HANG_US) unwritten checks in a row -> trip gpu_timeout
 #define PRO_WD_GOOD_CLEAR     180u    // healthy non-black FG frames before clearing the pre-armed startup strike
 #define PRO_WD_SAMPLES        16u     // scattered pixel probes across our own mid buffer (64 bytes read)
+#define PRO_WD_CONFIRM_SAMPLES 256u   // second look before a frame counts as black: a logo or line art on black can miss all 16 probes
+#define PRO_WD_CONFIRM_NZ_MIN 8u      // of those, fewer non-zero ones is still black (our own FPS counter must not vouch for the frame)
 
 enum {
     PRO_WD_NONE         = 0,
@@ -255,20 +257,40 @@ static inline void pro_mem_forecast(size_t dm64, size_t dm2m, size_t flex, uint3
     }
 }
 
-static inline uint32_t pro_wd_sample_mid(const volatile uint32_t *base, size_t bytes, uint32_t dfmt)
+static inline uint32_t pro_wd_sample_step(const volatile uint32_t *base, size_t words, uint32_t dfmt, size_t step, uint32_t count)
 {
-    if (!base || bytes < 64u) return 0u;
-    size_t words = bytes >> 2;
-    size_t step = words / (PRO_WD_SAMPLES + 1u);
-    if (step == 0u) step = 1u;
     uint32_t mask = (dfmt == 9u) ? 0x3FFFFFFFu : 0x00FFFFFFu;
     uint32_t nz = 0u;
-    for (uint32_t i = 1u; i <= PRO_WD_SAMPLES; i++) {
+    for (uint32_t i = 1u; i <= count; i++) {
         size_t idx = (size_t)i * step;
         if (idx >= words) break;
         if ((base[idx] & mask) != 0u) nz++;
     }
     return nz;
+}
+
+static inline uint32_t pro_wd_sample_mid(const volatile uint32_t *base, size_t bytes, uint32_t dfmt)
+{
+    if (!base || bytes < 64u) return 0u;
+    size_t words = bytes >> 2;
+    size_t step = words / (PRO_WD_SAMPLES + 1u);
+    return pro_wd_sample_step(base, words, dfmt, step ? step : 1u, PRO_WD_SAMPLES);
+}
+
+static inline int pro_wd_input_lit(uint32_t input_luma, uint32_t src_nz)
+{
+    return input_luma >= PRO_WD_LUMA_MIN && src_nz >= PRO_WD_SRC_NZ_MIN;
+}
+
+// Lit input and 16 black probes: the denser look that decides. Returns 0 when the frame really is black.
+// The step is odd, so the probes do not stay in one column of a tile.
+static inline uint32_t pro_wd_confirm_mid(const volatile uint32_t *base, size_t bytes, uint32_t dfmt)
+{
+    if (!base || bytes < 64u) return 0u;
+    size_t words = bytes >> 2;
+    size_t step = (words / (PRO_WD_CONFIRM_SAMPLES + 1u)) | 1u;
+    uint32_t nz = pro_wd_sample_step(base, words, dfmt, step, PRO_WD_CONFIRM_SAMPLES);
+    return nz >= PRO_WD_CONFIRM_NZ_MIN ? nz : 0u;
 }
 
 // Same sparse positions in our own 8-bit L3 luma plane (g_work; never the game's buffers); returns the non-zero count.
@@ -333,7 +355,7 @@ static inline int pro_wd_step(ProWdState *w, int completed, uint32_t input_luma,
         }
         return PRO_WD_NONE;
     }
-    if (input_luma >= PRO_WD_LUMA_MIN && src_nz >= PRO_WD_SRC_NZ_MIN) {
+    if (pro_wd_input_lit(input_luma, src_nz)) {
         w->black_consec++;
         w->allzero_consec = 0u;
         uint32_t need = (w->ever_good || w->armed_cleared) ? PRO_WD_BLACK_CONSEC_GOOD : PRO_WD_BLACK_CONSEC;

@@ -132,6 +132,20 @@ int main(void) {
     buf[120] = 0xC0000400u;
     CHECK(pro_wd_sample_mid(buf, sizeof(buf), 9u) >= 1u);
 
+    // 4b. pro_wd_confirm_mid: a picture on black that all 16 probes miss (EA SPORTS UFC 3 splash, field trip at flip 331)
+    static uint32_t pic[1920 * 1088];
+    size_t pw = sizeof(pic) / 4u, ps = pw / (PRO_WD_SAMPLES + 1u);
+    for (size_t i = 0; i < pw; i++) pic[i] = 0xFF000000u;
+    CHECK(pro_wd_confirm_mid(pic, sizeof(pic), 10u) == 0u);   // really black stays black
+    for (size_t y = 40; y < 80; y++)                          // our own counter alone does not make it lit
+        for (size_t x = 40; x < 100; x++) pic[y * 1920u + x] = 0xFFFFC040u;
+    CHECK(pro_wd_confirm_mid(pic, sizeof(pic), 10u) == 0u);
+    for (size_t i = 0; i < pw; i++) if ((i / 7u) % 5u == 0u) pic[i] = 0xFF20C020u;   // one fifth lit
+    for (uint32_t k = 1; k <= PRO_WD_SAMPLES; k++) pic[k * ps] = 0xFF000000u;
+    CHECK(pro_wd_sample_mid(pic, sizeof(pic), 10u) == 0u);
+    CHECK(pro_wd_confirm_mid(pic, sizeof(pic), 10u) >= PRO_WD_CONFIRM_NZ_MIN);
+    CHECK(pro_wd_input_lit(1552153u, 8u) == 1 && pro_wd_input_lit(1552153u, 7u) == 0 && pro_wd_input_lit(139180u, 16u) == 0);
+
     // 5. pro_wd_step: black_frame trip
     ProWdState w;
     memset(&w, 0, sizeof(w));
