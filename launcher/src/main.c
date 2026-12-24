@@ -426,6 +426,71 @@ static size_t keep_osd_keys_append(char *buf, size_t cap, const char *old)
     }
     return n;
 }
+/* keep rest core */
+// Every other key of the old file (mode, upscale_factor, a row a newer plugin added, ...) is carried as written: the app
+// rewrites only what it has a row for. Not carried: what the app leaves out on purpose (overlay_only, menu_off) and
+// upscale, the plugin's second name for enhance.
+static int ini_line_key(const char *p, const char *e, char *key, size_t cap, const char **val)
+{
+    while (p < e && (*p == ' ' || *p == '\t')) p++;
+    if (p >= e || *p == ';' || *p == '#' || *p == '[') return 0;
+    size_t k = 0;
+    while (p < e && *p != '=' && *p != ' ' && *p != '\t' && k + 1 < cap) key[k++] = *p++;
+    key[k] = 0;
+    while (p < e && (*p == ' ' || *p == '\t')) p++;
+    if (!k || p >= e || *p != '=') return 0;
+    p++;
+    while (p < e && (*p == ' ' || *p == '\t')) p++;
+    *val = p;
+    return 1;
+}
+static int ini_has_key(const char *text, size_t n, const char *key)
+{
+    char k[32]; const char *v;
+    for (const char *p = text, *end = text + n; p < end; ) {
+        const char *e = p; while (e < end && *e != '\r' && *e != '\n') e++;
+        if (ini_line_key(p, e, k, sizeof(k), &v) && !strcmp(k, key)) return 1;
+        p = e < end ? e + 1 : end;
+    }
+    return 0;
+}
+static size_t keep_rest_append(char *buf, size_t cap, const char *old)
+{
+    size_t n = strlen(buf);
+    const size_t n0 = n;
+    if (!old) return n;
+    for (const char *p = old; *p; ) {
+        const char *e = p; while (*e && *e != '\r' && *e != '\n') e++;
+        char k[32]; const char *v;
+        if (ini_line_key(p, e, k, sizeof(k), &v) && strcmp(k, "overlay_only") && strcmp(k, "menu_off") && strcmp(k, "upscale") &&
+            !ini_has_key(buf, n0, k)) {
+            const char *ve = e; while (ve > v && (ve[-1] == ' ' || ve[-1] == '\t')) ve--;
+            size_t need = strlen(k) + (size_t)(ve - v) + 2u;
+            if (n + need < cap) n += (size_t)snprintf(buf + n, cap - n, "%s=%.*s\n", k, (int)(ve - v), v);
+        }
+        p = *e ? e + 1 : e;
+    }
+    return n;
+}
+// The app's two profile resets (05 DEV AUTO, the advisor's AUTO profile) take only the pipeline keys out of
+// config-<TITLE>.ini; everything set in the game's menu stays.
+static size_t drop_pipeline_keys(char *text)
+{
+    static const char *const k_pipe[] = { "manual_mode", "two_buffer", "present_copy", "shave_mode", "reg_mode", "pace_order", "post_mid", "tile_idx", "mode" };
+    char *w = text;
+    for (char *p = text; *p; ) {
+        char *e = p; while (*e && *e != '\n') e++;
+        if (*e) e++;
+        char k[32]; const char *v; int drop = 0;
+        if (ini_line_key(p, e, k, sizeof(k), &v))
+            for (size_t i = 0; i < sizeof(k_pipe) / sizeof(k_pipe[0]); i++) if (!strcmp(k, k_pipe[i])) drop = 1;
+        if (!drop) { memmove(w, p, (size_t)(e - p)); w += e - p; }
+        p = e;
+    }
+    *w = 0;
+    return (size_t)(w - text);
+}
+/* end keep rest core */
 /* pro try core */
 // PROTRY (2026-11-27), PROPATH (2026-11-29): the old 06 BETA L2 Pro switch is gone; pro_try is still carried (pro_try=0/1,
 // absent = 0) in vcfg_launcher.ini and every config-<CUSA>.ini, harmless: the plugin ignores it since PROPATH (FG PATH
@@ -1556,6 +1621,7 @@ static void load_settings(App *a)
                 int mm = ini_int(s, "manual_mode", 0);
                 int pm = ini_int(s, "post_mid", 0);
                 if (pm == 3) g->dev.post_mid = 3;
+                g->dev.fps_lock = lock_to_dev(lock_from_ini(s));   // also in AUTO: the game's menu sets it, a later dev row must not reset it
                 if (mm > 0) g->dev.manual_mode = 1;
                 if (g->dev.manual_mode) {
                     int sm = ini_int(s, "shave_mode", 0);
@@ -1564,7 +1630,6 @@ static void load_settings(App *a)
                     int rm = ini_int(s, "reg_mode", 0);   if (rm > g->dev.reg_mode)   g->dev.reg_mode   = rm;
                     int po = ini_int(s, "pace_order", 0); if (po > 0) g->dev.pace_order = po;
                     if (pm > 0) g->dev.post_mid = pm;
-                    g->dev.fps_lock   = lock_to_dev(lock_from_ini(s));
                     g->dev.tile_mode  = tile_to_dev(ini_int(s, "tile_idx", -1));
                 }
                 free(b);
@@ -1679,6 +1744,7 @@ static void save_settings(App *a)
             fg_path_append(buf, sizeof(buf), a->fg_path);   // ENGSEL: and fg_path
             keep_keys_append(buf, sizeof(buf), (const char *)cb);
             keep_osd_keys_append(buf, sizeof(buf), (const char *)cb);
+            keep_rest_append(buf, sizeof(buf), (const char *)cb);
             free(cb);
             if (ov_only(a, g)) { size_t bl = strlen(buf); snprintf(buf + bl, sizeof(buf) - bl, "overlay_only=1\n"); }
             if (!s->fg && g->menu_off) { size_t bl = strlen(buf); snprintf(buf + bl, sizeof(buf) - bl, "menu_off=1\n"); }   // for the app's next start; the plugin does not read it
@@ -1698,6 +1764,16 @@ static void save_settings(App *a)
 }
 static void addlog(App *a, const char *msg);
 static void remap_if_changed(App *a);
+static void reset_pipeline_keys(const char *id)
+{
+    char path[96]; size_t n = 0;
+    snprintf(path, sizeof(path), CFGDIR "/config-%s.ini", id);
+    unsigned char *b = read_all(path, &n);
+    if (!b) return;
+    size_t m = drop_pipeline_keys((char *)b);
+    write_all(path, b, m);
+    free(b);
+}
 static void do_reset_dev(App *a)
 {
     if (!a->ngames) return;
@@ -1714,7 +1790,7 @@ static void do_reset_dev(App *a)
     g->s.b30   = 0;
     g->s.shq   = 0;
     memset(&g->dev, 0, sizeof(g->dev));
-    snprintf(path, sizeof(path), CFGDIR "/config-%s.ini", g->id); remove(path);
+    reset_pipeline_keys(g->id);
     snprintf(path, sizeof(path), CFGDIR "/safe-%s.state", g->id); remove(path);
     snprintf(path, sizeof(path), CFGDIR "/safe-%s.boot", g->id);  remove(path);
     snprintf(path, sizeof(path), CFGDIR "/adapt-%s.ini", g->id);  remove(path);
@@ -1797,9 +1873,7 @@ static void do_apply_advice(App *a)
     g->s.fg  = 1;
     g->s.b30 = 0;
     g->s.shq = 0;
-    if (!d->manual_mode && d->post_mid == 0) {
-        snprintf(path, sizeof(path), CFGDIR "/config-%s.ini", g->id); remove(path);
-    }
+    if (!d->manual_mode && d->post_mid == 0) reset_pipeline_keys(g->id);
     if (focus_row >= 1 && focus_row <= 7) a->row = focus_row;
     snprintf(path, sizeof(path), CFGDIR "/safe-%s.state", g->id); remove(path);
     snprintf(path, sizeof(path), CFGDIR "/safe-%s.boot", g->id);  remove(path);

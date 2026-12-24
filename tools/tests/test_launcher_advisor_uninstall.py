@@ -1635,6 +1635,38 @@ def test_turned_off_banner_and_no_save_while_off(h: LauncherHarness) -> None:
         assert "VCFG IS TURNED OFF" not in drawn_after, f"Banner still shown after ACT_INSTALL:\n{drawn_after}"
 
 
+def test_app_keeps_the_games_menu_settings(h: LauncherHarness) -> None:
+    """A save, 05 DEV AUTO and the advisor keep what the game's menu (or a newer plugin) wrote to config-<TITLE>.ini."""
+    menu = (
+        "[bb_probe]\n; per-game profile for CUSA06548 (saved from L3+R3 menu)\n"
+        "framegen = 1\nmanual_mode = 0\nfps_lock = 40\nlock_rule = 1\nrender_mode = 2\nuncap_auto = 1\n"
+        "upscaler = 1\nforce_fg = 1\nhud_protect = 2\ncv_gv = 1\nmenu_opacity = 60\nupscale_factor = 75\n"
+        "new_row_of_a_later_plugin = 7\nupscale = 2\noverlay_only = 1\n"
+    )
+    kept = ("fps_lock=40", "render_mode=2", "uncap_auto=1", "upscaler=1", "force_fg=1", "hud_protect=2", "cv_gv=1",
+            "menu_opacity=60", "upscale_factor=75", "new_row_of_a_later_plugin=7")
+    with Sandbox(h) as sb:
+        g = sb.select_game("CUSA06548", experimental=False)
+        cfg = sb.cfgdir / "config-CUSA06548.ini"
+        for act in (h.lib.harness_save_settings, h.lib.harness_do_reset_dev):
+            sb.write_cfg("config-CUSA06548.ini", menu + "post_mid = 3\n")
+            h.lib.harness_load_settings(ctypes.byref(sb.app))
+            act(ctypes.byref(sb.app))
+            text = cfg.read_text(encoding="utf-8")
+            lines = text.splitlines()
+            for k in kept:
+                assert lines.count(k) == 1, (k, text)
+            assert not any(x.startswith(("upscale ", "upscale=", "overlay_only")) for x in lines), text
+        assert "post_mid=0" in lines, text   # reset: the pipeline keys are gone
+        # FPS lock set in the game, then another 05 DEV row turns the manual profile on: the lock stays
+        sb.write_cfg("config-CUSA06548.ini", menu)
+        h.lib.harness_load_settings(ctypes.byref(sb.app))
+        g.dev.manual_mode = 1
+        g.dev.shave_mode = 1
+        h.lib.harness_save_settings(ctypes.byref(sb.app))
+        assert "fps_lock=40" in cfg.read_text(encoding="utf-8").splitlines(), cfg.read_text(encoding="utf-8")
+
+
 def test_reset_and_advice_clear_b30_shq_and_auto_preserves_post_mid_3(h: LauncherHarness) -> None:
     """Task T5.3 (Risk 2):
     - do_reset_dev and do_apply_advice must reset below30 (b30) and shallow_queue (shq).
@@ -2337,6 +2369,7 @@ def main() -> int:
         test_has_shave_log_matches_real_boot_and_crash_strings(h)
         test_alloc_dm_retry_recovered_is_not_oom(h)
         test_do_apply_advice_removes_adapt_ini_on_manual_mode(h)
+        test_app_keeps_the_games_menu_settings(h)
         test_inert_checked_before_safe_state_and_safe_no_work_mem(h)
         test_no_false_is_2b_log_on_3buf_games_with_splash_num2(h)
         test_advisor_ui_labels_for_zero_shave_and_reg_mode(h)
