@@ -1442,7 +1442,7 @@ static int g_dm_no_flex = 0;
 // counts them in game DirectMemory when FlexibleMemory holds them; 3. the np720 scanout goes on the 64 KB grid instead
 // of 2 MB (VideoOut 64 KB alignment unproven: logged). 0: every rule as before.
 static int g_np_slim = 0;
-// scan_exact (on; "0" in LOG_DIR/scan_exact = off): a scanout that fits beside the pool only to the byte. The hook on
+// scan_exact (LOG_DIR/scan_exact "1"; no file or "0" = off): a scanout that fits beside the pool only to the byte. The hook on
 // AvailableDirectMemorySize lets a title leave exactly 8 MB for it, and then the fit asked for 8.25 (np_slim) or 12: 17 of 107
 // refused starts in the testers' boot logs stood there, or had their 8 MB on the 64 KB grid only (2026-12-24). So when nothing else
 // fits: no margin, the 64 KB grid (VideoOut takes such addresses from the titles), control + base in FlexibleMemory when it holds
@@ -1451,8 +1451,11 @@ static int g_np_slim = 0;
 // Control + base are 256 KB: 4 MB of FlexibleMemory beside them are enough, not the 8 MB of the weights' block. Titles with 4.25 to
 // 8.25 MB at frame 120 took at most 2 MB more later and never went below 3 (22 starts, 10 titles, up to 3789 s). One of them stood
 // with exactly 8.0 MB of DirectMemory and missed by these 256 KB (console, 2026-12-24).
+// Off by default: a title that asks for DirectMemory later gets a refusal where it had 8 MB, and in canvas mode nothing gives the scanout
+// back (crisis_release_mid_reserve). Without it a first start has the 720p frame or none, and the next one the reserve (scanout_share),
+// which the title knows from its own start on.
 #define SCAN_EXACT_FLEX 0x400000u
-static int g_scan_exact __attribute__((unused)) = 1;
+static int g_scan_exact __attribute__((unused)) = 0;
 static int g_scan_ex __attribute__((unused)) = 0;   // canvas_np_choose: this start takes its scanout that way
 #define NP_SLIM_MARGIN 0x40000u
 // the netpool canvas layout is active (g_cv_np, set by canvas_np_choose) AND the flag: only then the small margin
@@ -7580,6 +7583,7 @@ static void safe_try_activate(uint32_t handle)
             memset(m, 0, need);
             g_pre_mem = m; g_pre_size = need; g_pre_mem_phys = ph;
             nm = 1;
+            g_mem_tight = 1;   // the overlay then takes its small bitmaps, not all of them, out of the FlexibleMemory that is left
         }
         STAGE("scan_exact: scanout 0x%zx on the 64 KB grid -> %p phys 0x%lx; free now 64K 0x%zx", need, (void *)m, m ? ph : 0L, dm_avail(0x10000u));
     }
@@ -16818,8 +16822,8 @@ s32 attr_public __attribute__((force_align_arg_pointer)) plugin_load(s32 argc, c
     {
         char t[8];
         int has = flag_fd_text(sceKernelOpen(LOG_DIR "/scan_exact", 0, 0), t, sizeof(t));
-        g_scan_exact = beta_flag_eff(has ? t : NULL, 1, 1);
-        if (!g_scan_exact) STAGE("scan_exact: OFF (" LOG_DIR "/scan_exact)");
+        g_scan_exact = beta_flag_eff(has ? t : NULL, 0, 1);
+        if (g_scan_exact) STAGE("scan_exact: ON (" LOG_DIR "/scan_exact)");
     }
 #endif
     g_free60 = free60_read();

@@ -1463,8 +1463,9 @@ int main(int argc, char **argv) {{
         ASSERT(strstr(g_lg_history, "LADDER step 4 (classic_236):") != NULL);
         ASSERT(g_vn_sent_n == 1 && strstr(g_vn_sent[0], "classic 2.36 active") != NULL);
 
-        // 2e-x (scan_exact, on without a file, 2026-12-24): exactly 8 MB free and the 32 MB pool: the scanout takes them, the
+        // 2e-x (scan_exact, switched on, 2026-12-24): exactly 8 MB free and the 32 MB pool: the scanout takes them, the
         // canvas runs on launch 1 at 1080p, control + base in FlexibleMemory, no memo, no .nopool, no .early
+        g_scan_exact = 1;
         vfs_clear();
         reset_launch(0x120000000ULL, 0ULL, "CUSA07820", 1);
         g_own_alloc++;
@@ -1472,12 +1473,12 @@ int main(int argc, char **argv) {{
         g_own_alloc--;
         g_sim_dm[0].ours = 0;
         passes = run_frame120_flow();
-        ASSERT(passes == 2 && g_safe_active == 1 && g_scan_ex == 1 && g_np_mem == 0 && g_cv_np == 0x1fu && g_cv_720 == 0);
+        ASSERT(passes == 2 && g_safe_active == 1 && g_scan_ex == 1 && g_mem_tight == 1 && g_np_mem == 0 && g_cv_np == 0x1fu && g_cv_720 == 0);
         ASSERT(g_pre_mem != NULL && g_pre_size == 0x800000u && ladder_ours_dm() == 0x800000u && sim_ours_in_kernel() == 0x800000u);
         ASSERT(vfs_get("/data/bb_probe/netpool-CUSA07820.nopool") == NULL && vfs_get("/data/bb_probe/classic-CUSA07820.auto") == NULL &&
                vfs_get("/data/bb_probe/scanout-CUSA07820.early") == NULL && g_sim_scan_only_starts == 0);
         canvas_close();
-        // From here to the end of step 2 the 8 MB stand for "does not fit" (12 MB were asked for): the switch is off
+        // Off, as without a file: the 8 MB below stand for "does not fit" (12 MB were asked for)
         g_scan_exact = 0; g_scan_ex = 0; cv_ctl_flex_fn = NULL;
 
         // 2e-p (poolbig): 8 MB free (< 12 MB scanout margin) with the 32 MB pool: np_fit NONE -> NP_FIT_SCAN, the scanout
@@ -1561,7 +1562,6 @@ int main(int argc, char **argv) {{
         ASSERT(g_safe_active == 0 && g_pre_mem == NULL && g_ss_held == 0);
         ASSERT(vfs_get("/data/bb_probe/scanout-CUSA07820.early") == NULL);
         ASSERT(vfs_get("/data/bb_probe/netpool-CUSA07820.nopool") != NULL && vfs_get("/data/bb_probe/classic-CUSA07820.auto") != NULL);
-        g_scan_exact = 1;
         printf("STEP2 OK: LOWMEM -> auto netpool, F1 forced pool on CUSA13323, .nopool + classic-.auto persistence\\n");
     }}
 
@@ -1770,12 +1770,13 @@ int main(int argc, char **argv) {{
 
         // 5a-2x (scan_exact, 2026-12-24): the same launch: the 8 MB the title leaves hold the 1080p scanout, control + base go
         // to FlexibleMemory; no 720p frame, no memo of any kind
+        g_scan_exact = 1;
         vfs_clear();
         reset_launch(k_traces[t10249].dm, k_traces[t10249].low, "CUSA10249", 1);
         replay_trace_idx(t10249);
         g_attr.format = CV_10BIT_FORMAT; g_cv_scanout_fmt = CV_10BIT_FORMAT; g_t_dfmt = 9u;
         passes = run_frame120_flow();
-        ASSERT(g_safe_active == 1 && g_scan_ex == 1 && g_np_mem == 0 && g_cv_np == 0x1fu && g_cv_720 == 0 && g_mbuf_state == 1);
+        ASSERT(g_safe_active == 1 && g_scan_ex == 1 && g_mem_tight == 1 && g_np_mem == 0 && g_cv_np == 0x1fu && g_cv_720 == 0 && g_mbuf_state == 1);
         ASSERT(g_pre_mem != NULL && g_pre_size == 0x800000u && ladder_ours_dm() == 0x800000u && sim_ours_in_kernel() == 0x800000u);
         ASSERT(vfs_get("/data/bb_probe/netpool-CUSA10249.nopool") == NULL && vfs_get("/data/bb_probe/classic-CUSA10249.auto") == NULL &&
                vfs_get("/data/bb_probe/scanout-CUSA10249.early") == NULL && g_sim_scan_only_starts == 0);
@@ -1966,7 +1967,6 @@ int main(int argc, char **argv) {{
         run_frame120_flow_mode(0);
         ASSERT(g_inject_on == 0 && g_sim_scan_only_starts == 0 && g_vn_sent_n == 0);
 
-        g_scan_exact = 1;
         printf("STEP5_6 OK: CUSA10249 plugin_load classic + 60 fps native + mode 6 FG untouched + adapt-crash protected\\n");
     }}
 

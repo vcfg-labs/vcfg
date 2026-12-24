@@ -103,7 +103,9 @@ def main() -> int:
     head = ch[ch.index("NpFitIn in;"):ch.index("form = np_fit(pl, &in);")]
     assert "exact" in fields and not [f for f in fields if f"in.{f} =" not in head], [f for f in fields if f"in.{f} =" not in head]
     assert ch.index("g_ss_scan_short = form") < ch.index("g_scan_exact") < ch.index("np_fit_scan(") < ch.index("NETPOOL 720 rung"), "before the 720p frame"
-    assert "static int g_scan_exact __attribute__((unused)) = 1;" in MAIN and "beta_flag_eff(has ? t : NULL, 1, 1);" in MAIN, "on without a file"
+    rd = cut(MAIN, 'LOG_DIR "/scan_exact", 0, 0)', "}")
+    assert "static int g_scan_exact __attribute__((unused)) = 0;" in MAIN and "g_scan_exact = beta_flag_eff(has ? t : NULL, 0, 1);" in rd, "off without a file"
+    assert "g_mem_tight = 1;" in take, "the overlay takes less FlexibleMemory (vov_ready)"
     print("test_scan_exact: OK")
     return 0
 
