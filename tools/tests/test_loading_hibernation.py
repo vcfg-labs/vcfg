@@ -699,6 +699,9 @@ static void test_scenario_b_concurrent_render_and_loading_valve(void)
         g_sim_cv_blocked = cv;
         if (cv) { ASSERT(sceKernelAllocateDirectMemory(0, 0x10000000L, 0x1000000u, 0x200000u, 3, &step3_phys) == (int32_t)0x80020023u); ASSERT(g_pre_mem != NULL && g_ext_attr_slot == 1); }
     }
+    ASSERT(g_pre_mem_phys >= 0x1000000L);   // a range the reserve does not lie in: it could not help, FG stays
+    ASSERT(sceKernelAllocateDirectMemory(0, g_pre_mem_phys, 0x1000000u, 0x200000u, 3, &step3_phys) == (int32_t)0x80020023u);
+    ASSERT(g_pre_mem != NULL && g_ext_attr_slot == 1 && g_gpu_drain_waits == 0u);
     ASSERT(sceKernelAllocateDirectMemory(0, 0x10000000L, 0x1000000u, 0x200000u, 3, &step3_phys) == 0);
     ASSERT(g_gpu_drain_waits == 3u);
     ASSERT(g_sim_done_val_at_work_release == 6u);

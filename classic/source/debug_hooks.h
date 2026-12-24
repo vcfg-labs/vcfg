@@ -2213,8 +2213,10 @@ int32_t sceKernelAllocateDirectMemory_hook(long s, long e, size_t len, size_t al
         // mid reserve (g_mbuf_state == 1) is held every later step is gated off. Last resort: give the whole reserve
         // back for this session and retry once (crisis_release_mid_reserve; FG stays native).
         // shave_mode 1 / 3 (no game tails in FlexibleMemory: the reserve is all there is to give) come here at once, when
-        // it is enough. Step 5 did that for them without a look at the screen or an unregister.
+        // it is enough. Step 5 did that for them without a look at the screen or an unregister. For all: only when it lies where
+        // the game asks (CUSA08519 on a Pro, 2.37, f:3481: 32 MB given back that the request could not use, FG gone).
         if (!boot_phase && (uint32_t)r == 0x80020023u && g_mbuf_state == 1 && g_pre_mem &&
+            g_pre_mem_phys < e && g_pre_mem_phys + (long)g_pre_size > s &&
             (work_hibernated_here || (!g_pre_work && g_mem_hibernate_count > 0) ||
              ((g_cfg.shave_mode == 1 || g_cfg.shave_mode == 3) && dm_avail_range(s, e, eff_align, NULL) + g_pre_size >= len))) {
             if (crisis_release_mid_reserve())
