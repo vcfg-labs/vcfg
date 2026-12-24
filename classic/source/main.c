@@ -10781,6 +10781,7 @@ static void *mon_thread(void *arg)
                 pll_canvas_done(sceKernelGetProcessTime());
             }
         }
+        if (g_cur_gcq && fs.gcQueueNum <= 0) __atomic_add_fetch(&cv_gcq_drains, 1u, __ATOMIC_RELEASE);   // canvas_stuck_check
         __atomic_store_n(&g_cur_gcq, (uint32_t)(fs.gcQueueNum > 0 ? fs.gcQueueNum : 0), __ATOMIC_RELEASE);
         if (vs.processTime)
             qd_look(&g_qd, vs.count, vs.processTime, sceKernelGetProcessTime(), (refresh_period_q8() + 128u) >> 8,
