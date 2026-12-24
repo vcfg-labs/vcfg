@@ -33,6 +33,10 @@ def text(name: str) -> str:
 MAIN_C, NP_H, SF_H, BM_H = text("main.c"), text("netpool.h"), text("sysflex.h"), text("busy_memo.h")
 
 
+def between_marks():   # busy_memo.h mark_holds is above (the whole file is included or cut below), the file read is netpool.h's
+    return NP_H[NP_H.index("static int mark_on_disk("):NP_H.index("static void np_strike_path(")]
+
+
 def fn(src: str, name: str) -> str:
     m = re.search(r"^static [^\n;]*\b" + re.escape(name) + r"\([^;{]*\)\s*\{", src, re.M)
     assert m, f"no function {name}"
@@ -58,6 +62,8 @@ CASES = r"""
 STUBS = r"""
 #define LOG_DIR "/data/bb_probe"
 #define VCFG_NETPOOL 1
+#define VCFG_TRACE_VERSION "2.37"
+static int mark_holds(const char *content, const char *ver);   /* busy_memo.h, below */
 #define CV_C236 1
 #define CV_CTL_BYTES 0x20000u
 #define GPU_SZ_BASE 0x20000u
@@ -110,7 +116,10 @@ static int sceKernelOpen(const char *p, int fl, int mode)
     fs_which = w;
     return w;
 }
-static long sceKernelRead(int fd, void *b, size_t n) { size_t k = strlen(fs_memo); ASSERT(fd == 1); if (k > n) k = n; memcpy(b, fs_memo, k); return (long)k; }
+static long sceKernelRead(int fd, void *b, size_t n)
+{
+    if (fd == 2) { ASSERT(n > 16); memcpy(b, "CANVAS LOWMEM v=" VCFG_TRACE_VERSION, sizeof("CANVAS LOWMEM v=" VCFG_TRACE_VERSION)); return (long)sizeof("CANVAS LOWMEM v=" VCFG_TRACE_VERSION) - 1; }
+    size_t k = strlen(fs_memo); ASSERT(fd == 1); if (k > n) k = n; memcpy(b, fs_memo, k); return (long)k; }
 static long sceKernelWrite(int fd, const void *b, size_t n) { ASSERT(fd == 1); memcpy(fs_memo, b, n); fs_memo[n] = 0; return (long)n; }
 static int sceKernelClose(int fd) { (void)fd; return 0; }
 static int sceKernelUnlink(const char *p) { if (strstr(p, "/classic-")) fs_memo_on = 0; else if (strstr(p, ".nopool")) fs_nopool = 0; return 0; }
@@ -333,7 +342,7 @@ def main() -> None:
     world = NPT.TESTS[:NPT.TESTS.index("int main(void)\n{")]
     world = world.replace("CV_NP_STATE_HERE", NPT.CV_NP_STATE).replace("CV_ADDR_HERE", NPT.CV_ADDR)
     body = STUBS
-    body += "static int g_np_started, g_np_retry;\n" + fn(NP_H, "np_rearm") + fn(NP_H, "np_strike_path") + fn(NP_H, "np_strike_read")
+    body += "static int g_np_started, g_np_retry;\n" + fn(NP_H, "np_rearm") + between_marks() + fn(NP_H, "np_strike_path") + fn(NP_H, "np_strike_read")
     body += "static void np_start(void) { if (!g_np.on || g_np_started) return; g_np_started = 1; np_launch(); }\n"
     body += re.search(r"^#define SFP_BYTES .*$", SF_H, re.M)[0] + "\n"
     core = SF_H[SF_H.index("enum { MP_DM = 1"):SF_H.index("/* end mem place core */")]

@@ -160,7 +160,7 @@ def build_ladder_harness(tmpdir: pathlib.Path) -> str:
     fam_clean = fam_h.replace("#pragma once", "").replace("#include <string.h>", "")
     ph_core = between(ph_h, "/* physhm core */", "/* end physhm core */")
     np_core = between(np_h, "/* netpool core */", "/* end netpool core */")
-    np_strike = between(np_h, "static void np_strike_path(", "// plugin_load, before the canvas / classic choice:")
+    np_strike = between(np_h, "static int mark_on_disk(", "// plugin_load, before the canvas / classic choice:")
     np_inst = between(np_h, "static int np_install(int classic_title)", "static void *np_thread(")
     np_inst = np_inst.replace("static int done = 0, forced = 0;", "// resettable in host multi-launch tests")
     np_inst = np_inst.replace("if (done) return forced;\n    done = 1;", "if (g_np_inst_done) return g_np_inst_forced;\n    g_np_inst_done = 1;")
@@ -1477,7 +1477,7 @@ int main(int argc, char **argv) {{
         // before poolbig): even with 32 MB pool -> NP_FIT_NONE -> writes .nopool + classic-.auto,
         // Launch 1 refuses canvas (0 bytes DM, 0 safe_state_write, scan-only); Launch 2 starts classic from plugin_load!
         vfs_clear();
-        vfs_put("/data/bb_probe/netpool_scan.refused", "sim");
+        vfs_put("/data/bb_probe/netpool_scan.refused", "sim v=" VCFG_TRACE_VERSION);
         vfs_put("/data/bb_probe/scanout_share", "0");   // scanout_share off: the flow before SCANOUT-b (2e-s below: on)
         reset_launch(0x120000000ULL, 0ULL, "CUSA07820", 1);
         g_own_alloc++;
@@ -1501,7 +1501,7 @@ int main(int argc, char **argv) {{
         // display reserve in plugin_load before the game's memory, frame 120 fits with it (no pool scanout), memo kept;
         // Launch 3 is refused again -> memo deleted, .nopool + classic-.auto as before.
         vfs_clear();
-        vfs_put("/data/bb_probe/netpool_scan.refused", "sim");
+        vfs_put("/data/bb_probe/netpool_scan.refused", "sim v=" VCFG_TRACE_VERSION);
         reset_launch(0x120000000ULL, 0ULL, "CUSA07820", 1);
         ASSERT(g_ss_enabled == 1 && g_ss_memo_boot == 0 && g_canvas_mode == 1);
         g_own_alloc++;
@@ -1803,7 +1803,7 @@ int main(int argc, char **argv) {{
         // of .nopool + classic memo; the next launch takes the 8 MB reserve before the trace's arenas, frame 120 fits
         // with it (whole canvas in the pool, scanout = the reserve in game DirectMemory, no pool scanout), memo kept.
         vfs_clear();
-        vfs_put("/data/bb_probe/netpool_scan.refused", "sim");
+        vfs_put("/data/bb_probe/netpool_scan.refused", "sim v=" VCFG_TRACE_VERSION);
         reset_launch(k_traces[t10249].dm, k_traces[t10249].low, "CUSA10249", 1);
         ASSERT(g_canvas_mode == 1 && g_np.on == 1 && g_ss_enabled == 1 && g_ss_memo_boot == 0 && g_pre_mem == NULL);
         replay_trace_idx(t10249);
@@ -1837,7 +1837,7 @@ int main(int argc, char **argv) {{
         }}
 
         vfs_clear();
-        vfs_put("/data/bb_probe/netpool_scan.refused", "sim");
+        vfs_put("/data/bb_probe/netpool_scan.refused", "sim v=" VCFG_TRACE_VERSION);
         vfs_put("/data/bb_probe/scanout_share", "0");   // the flow before SCANOUT-b
         reset_launch(k_traces[t10249].dm, k_traces[t10249].low, "CUSA10249", 1);
         ASSERT(g_canvas_mode == 1 && g_np.on == 1 && g_np.forced == 1 && g_pre_mem == NULL);

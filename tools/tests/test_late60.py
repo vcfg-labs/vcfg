@@ -140,7 +140,7 @@ def build_common_harness(root: pathlib.Path) -> tuple[str, dict[str, bool]]:
     beta_flags = (between(main_c, "#ifndef VCFG_IS_BETA", "#endif") + "#endif\n" + between(main_c, "static const char *const k_beta_on[] = {", "/* beta heal core */") +
                   between(main_c, "/* mem gate core */", "/* end mem gate core */") +
                   between(main_c, "static int g_mem_flag[MEM_N];", "// small text file -> t"))
-    np_strike_slice = between(np_h, "static void np_strike_path(",
+    np_strike_slice = between(np_h, "static int mark_on_disk(",
                               "// plugin_load, before the canvas / classic choice:")
     np_step2_slice = between(main_c, "#ifdef VCFG_NETPOOL\nstatic int np_pool_present(void)",
                              "static void ladder_record_cv_shortfall(")
