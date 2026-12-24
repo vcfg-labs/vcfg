@@ -10,6 +10,7 @@ import pathlib
 import re
 import shutil
 import subprocess
+import sys
 import tempfile
 import unittest
 
@@ -122,8 +123,8 @@ def compile_c(src: str) -> pathlib.Path:
     td = pathlib.Path(tempfile.mkdtemp())
     (td / "t.c").write_text(src, encoding="utf-8")
     subprocess.run([cc, "-O1", "-Wall", "-Wno-unused-variable", "-Wno-unused-function", "-Wno-unused-parameter",
-                    "-I" + str(ROOT / "classic" / "source"), str(td / "t.c"), "-o", str(td / "t"), "-lm"], check=True)
-    return td / "t"
+                    "-I" + str(ROOT / "classic" / "source"), str(td / "t.c"), "-o", str(td / "t.exe"), *([] if sys.platform == "win32" else ["-lm"])], check=True)
+    return td / "t.exe"
 
 
 class TestPaceOffset60Hz(unittest.TestCase):
