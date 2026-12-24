@@ -55,6 +55,8 @@ int main(void)
         if (strcmp(d, "FG: paused, the GPU is full here") || strcmp(opt_mult(&s).why, "fg paused") || strcmp(opt_force(&s).why, "fg paused") || strcmp(opt_gv(&s).why, "fg paused")) { bad++; printf("paused: \"%s\"\n", d); }
         s.gov_off = 2; opt_row_detail(d, sizeof(d), OPT_ROW_FG, opt_fg(&s));   /* OWN30 */
         if (strcmp(d, "FG: paused, own fps were at 30") || strcmp(opt_mult(&s).why, "fg paused")) { bad++; printf("paused at 30: \"%s\"\n", d); }
+        s.gov_off = 3; opt_row_detail(d, sizeof(d), OPT_ROW_FG, opt_fg(&s)); if (strcmp(d, "FG: paused, no GPU time for a picture") || strlen(d) > 38) bad++;
+        s.gov_off = 4; opt_row_detail(d, sizeof(d), OPT_ROW_FG, opt_fg(&s)); if (strcmp(d, "FG: paused, the game alone shows more") || strlen(d) > 38) bad++;
         n++;
     }
     {   /* FREE60: 60 Hz, the game keeps its own rate: the row says what is shown, the lock row does not say that anything holds it at 30 */

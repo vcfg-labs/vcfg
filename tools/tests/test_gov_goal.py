@@ -121,15 +121,14 @@ MAIN = r"""
     SCENE(22222u, 22222u, 22222u, 22222u); PLAY(120);
     ASSERT(cv_gov_tier == CV_GOV_FULL && off_us < 1700000ull);
     cv_fill60 = 0u; jit = 250u;
-    /* 105 fps without FG at 120 Hz: the pairs show hardly more. It was off; OWN30 (the owner, 2026-12-24): off only with the game's own frames at 30 */
+    /* 105 fps without FG at 120 Hz: the pairs show hardly more. It was off; OWN30 (the owner, 2026-12-24): on while they show more, 112 here */
     FRESH(8342u, 1u);
     SCENE(18900u, 17900u, 17500u, 9500u); PLAY(60);
     ASSERT(cv_gov_tier != CV_GOV_OFF);
-    /* 38 fps with FG against 79: 76 shown, it was off (OWN30). 29.4 fps are */
+    /* a real loss on every tier: 38 fps with FG against 79: 76 shown, off */
     FRESH(8342u, 1u);
     SCENE(16700u, 16700u, 16700u, 12600u); PLAY(10);
-    SCENE(27000u, 26500u, 26300u, 12600u); PLAY(120); ASSERT(cv_gov_tier != CV_GOV_OFF && off_us * 20u < all_us);
-    SCENE(34500u, 34000u, 34000u, 12600u); PLAY(120);
+    SCENE(27000u, 26500u, 26300u, 12600u); PLAY(120);
     printf("a real loss: off %.1f of %.0f s\n", off_us / 1e6, all_us / 1e6);
     ASSERT((seen_t >> CV_GOV_OFF & 1u) && off_us * 3u > all_us);
 

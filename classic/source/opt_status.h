@@ -181,7 +181,7 @@ typedef struct {
         neo,             // a PS4 Pro
         slotplan,        // the slot planner's flag file: 0 absent, else the largest multiplier it allows
         free60,          // 60 Hz: 1 the game may keep its own rate (free60.h), 2 and that is 60 now; f60_text says what is shown
-        gov_off,         // the budget governor has switched generation off: 1 a pair costs more than it shows here, 2 the game's own frames were at 30 with FG
+        gov_off,         // the budget governor has switched generation off: 1 a pair costs more than it shows here, else 1 + CV_GOV_WHY_: 2 the game's own frames were at 30 with FG, 3 all pairs were copies, 4 the game alone shows more
         mult_cap,        // ... or lets x3 / x4 run as x2 (cv_gov_nm_cap)
         auto_want, room, // auto_mult.h: what Auto asks for, 2..4; the smaller multiplier the game has room for, 0 none
         render_mode,     // "Render scale" as set: 0 off, 1..4
@@ -224,7 +224,8 @@ static inline OptStat opt_fg(const OptState *s)
     if (s->crisis_native) return opt_stat(OPT_OFF, "native: memory crisis");
     if (s->native60) return opt_stat(OPT_INERT, "60 fps game: set 120 Hz");
     if (!s->started) return opt_stat(OPT_READY, "starting");
-    if (s->gov_off) return opt_stat(OPT_READY, s->free60 == 2 ? "not needed, the game makes 60" : s->gov_off == 2 ? "paused, own fps were at 30" : "paused, the GPU is full here");
+    if (s->gov_off) return opt_stat(OPT_READY, s->free60 == 2 ? "not needed, the game makes 60" : s->gov_off == 2 ? "paused, own fps were at 30" :
+                                               s->gov_off == 3 ? "paused, no GPU time for a picture" : s->gov_off == 4 ? "paused, the game alone shows more" : "paused, the GPU is full here");
     if (!s->fg_path) return opt_stat(OPT_READY, "waiting for buffers");
     if (s->detected_60fps && hfr_ok && s->fps_lock >= FPS_LOCK_MAX) return opt_stat(OPT_ACTIVE, s->out_hz >= 120 ? "60 -> 120 fps" : "50 -> 100 fps");
     return opt_stat(OPT_ACTIVE, !s->forced60 || s->free60 ? "" : s->force_fg ? "forced on 60 fps game" : "60 fps game held for pairs");
