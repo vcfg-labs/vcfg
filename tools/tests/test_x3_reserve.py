@@ -1,0 +1,76 @@
+#!/usr/bin/env python3
+"""X3 RESERVE: DirectMemory for the 2nd and 3rd generated frame, set aside before a title claims the whole pool.
+
+Runs mlr_take and mlr_free on a small model of the pool: when it is taken, how much and where, that it is given back once and
+whole, and that whoever is first (the game's allocation or mids_live.h) gets it, never both.
+"""
+import json, re, subprocess, tempfile
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parents[2]
+CLANG = str(Path(json.loads((ROOT / "config.json").read_text(encoding="utf-8"))["llvm_bin"]) / "clang.exe")
+rd = lambda n: (ROOT / "classic/source" / n).read_text(encoding="utf-8").replace("\r\n", "\n")
+MAIN, HOOKS, ML = rd("main.c"), rd("debug_hooks.h"), rd("mids_live.h")
+
+
+def fn(s, head):
+    at = s.index("\n" + head) + 1
+    return s[at:s.index("\n}\n", at) + 3]
+
+
+C = r"""
+#include <stdint.h>
+#include <stdio.h>
+#include <string.h>
+#include <stdlib.h>
+#define SS_RESERVE 0x800000u
+#define STAGE(...) ((void)0)
+static struct { int fg_mult, target_hz, framegen; } g_cfg;
+static int g_ss_held; static long g_pre_mem_phys; static int flag, own, refuse, nomap;
+static int mlr_on(void) { return flag; }
+static void own_alloc_inc(void) { own++; } static void own_alloc_dec(void) { own--; }
+static struct { long phys; size_t sz; void *va; int maps; } B; static int allocs, frees;
+static size_t dm_avail(size_t a) { (void)a; return 0; }
+static int sceKernelAllocateDirectMemory(long s, long e, size_t n, size_t al, int t, long *p) { if (refuse || own != 1 || t != 3 || al != 0x200000 || e - s < (long)n) return -1; *p = e - (long)n; B.phys = *p; B.sz = n; allocs++; return 0; }
+static int sceKernelMapDirectMemory(void **a, size_t n, int pr, int f, long p, size_t al) { (void)pr; (void)f; (void)al; if (nomap || p != B.phys || n != B.sz) return -1; *a = B.va = malloc(n); memset(*a, 7, n); B.maps = 1; return 0; }
+static int sceKernelMunmap(void *a, size_t n) { if (a != B.va || n != B.sz || !B.maps || own != 1) abort(); free(a); B.maps = 0; return 0; }
+static int sceKernelReleaseDirectMemory(long p, size_t n) { if (p != B.phys || n != B.sz || B.maps) abort(); frees++; return 0; }
+static void *g_mlr_va; static long g_mlr_phys; static volatile size_t g_mlr_sz;
+""" + fn(HOOKS, "static int __attribute__((unused)) mlr_free(const char *why)") + fn(MAIN, "static void mlr_take(void)") + r"""
+static int bad;
+#define CHECK(c, ...) do { if (!(c)) { bad++; printf("FAIL line %d: ", __LINE__); printf(__VA_ARGS__); printf("\n"); } } while (0)
+static void set(int m, int hz, int fg, int held, int fl) { g_cfg.fg_mult = m; g_cfg.target_hz = hz; g_cfg.framegen = fg; g_ss_held = held; flag = fl; g_pre_mem_phys = 0x127800000L; allocs = frees = refuse = nomap = 0; }
+int main(void)
+{
+    for (int m = 2; m <= 5; m++) for (int hz = 60; hz <= 120; hz += 20) for (int k = 0; k < 8; k++) {
+        set(m, hz, k & 1, k >> 1 & 1, k >> 2); mlr_take();
+        const size_t want = k == 7 && hz == 120 ? m == 3 ? 0x800000u : m == 4 ? 0x1000000u : 0u : 0u;
+        CHECK(g_mlr_sz == want && allocs == (want != 0) && !own, "x%d %d Hz, case %d: 0x%zx, not 0x%zx", m, hz, k, (size_t)g_mlr_sz, want);
+        if (want) {
+            int clean = 1; for (size_t i = 0; i < want; i += 4093) clean &= !((char *)g_mlr_va)[i];
+            CHECK(clean && g_mlr_phys + (long)want == g_pre_mem_phys, "black, right below the reserve of 8 MB");
+            CHECK(mlr_free("t") == 1 && frees == 1 && !g_mlr_sz && !own, "given back"); CHECK(!mlr_free("t") && frees == 1, "once");
+        }
+    }
+    set(4, 120, 1, 1, 1); refuse = 1; mlr_take(); CHECK(!g_mlr_sz && !frees && !own, "no memory: as without it");
+    set(4, 120, 1, 1, 1); nomap = 1; mlr_take(); CHECK(!g_mlr_sz && frees == 1 && !own, "not mapped: given back");
+    set(4, 120, 1, 1, 1); mlr_take(); const size_t sz = __atomic_exchange_n(&g_mlr_sz, 0u, __ATOMIC_ACQ_REL); CHECK(sz == 0x1000000u && !mlr_free("t") && !frees, "mids_live.h was first");
+    printf("%d wrong\n", bad);
+    return bad != 0;
+}
+"""
+with tempfile.TemporaryDirectory() as d:
+    f, exe = Path(d, "t.c"), Path(d, "t.exe")
+    f.write_text(C, encoding="utf-8")
+    subprocess.run([CLANG, "-O1", "-w", str(f), "-o", str(exe)], check=True)
+    r = subprocess.run([str(exe)], capture_output=True, text=True)
+print(r.stdout, end="")
+assert r.returncode == 0
+hook = HOOKS[HOOKS.index("int32_t sceKernelAllocateDirectMemory_hook(long s, long e"):]
+i = hook.index('mlr_free("the game needs it")')
+assert hook.index("r = shave_game_alloc(") < i < hook.index("// Step 5: Memory valve fallback"), "first the arena is cut, then ours goes, before the display reserve"
+assert ": 0x800000u) + g_mlr_sz;" in fn(HOOKS, "static int32_t shave_game_alloc("), "the arena may be cut by that much more"
+step = ML[ML.index("if (g_mlr_sz && g_ext_one"):]
+assert step.index("__atomic_exchange_n(&g_mlr_sz, 0u") < step.index("ML_TAKEN") < step.index("size_t avail = dm_avail("), "taken in one step, before the pool is asked"
+assert re.search(r"t\[0\] != '0'", fn(MAIN, "static int mlr_on(void)\n{")), "off without the file"
+print("PASS test_x3_reserve")

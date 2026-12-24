@@ -314,6 +314,18 @@ static uint32_t ml_step_io(uint32_t flips, uint64_t now, int quiet)
         return 100000u;
     }
     if (g_ml_n >= ML_BLOCKS) { g_ml_row = OPT_ML_RESTART; return 100000u; }
+    if (g_mlr_sz && g_ext_one && !(g_ext_one & 0x1FFFFFu)) {   // X3 RESERVE: taken before the game came, cleared then
+        const int have = (int)(g_mlr_sz / g_ext_one), n = more < have ? more : have;
+        const size_t sz = n >= 1 && ml_idx_free(n) ? __atomic_exchange_n(&g_mlr_sz, 0u, __ATOMIC_ACQ_REL) : 0u;
+        if (sz) {
+            const MlBlock r = { g_mlr_va, g_mlr_phys, sz, n, 0, -1, -1 };
+            STAGE("MIDS LIVE: %d generated-frame buffer(s) wanted at flip %u, %d there: %d from the X3 reserve of 0x%zx", want, flips, g_nmid, n, sz);
+            g_ml_row = OPT_ML_WAIT;
+            g_ml[g_ml_n] = r;
+            __atomic_store_n(&g_ml_step, ML_TAKEN, __ATOMIC_RELEASE);
+            return 100000u;
+        }
+    }
     size_t avail = dm_avail(0x200000u), margin = quiet ? 0u : ML_MARGIN, need = 0;
     int least = g_cfg.fg_mult == FG_MULT_AUTO && __atomic_load_n(&g_slotplan, __ATOMIC_RELAXED) ? more : 1;   // the slot planner runs with all three or not at all
     for (; more >= least; more--) {

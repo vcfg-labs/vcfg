@@ -1668,6 +1668,7 @@ static void forget_flex_vmaps(uintptr_t vs, uintptr_t ve) {{ (void)vs; (void)ve;
 static void record_flex_vmap_ex(void *v, size_t l, long p, int pr, int t, uintptr_t vs, uintptr_t ve, long ap) {{
     (void)v; (void)l; (void)p; (void)pr; (void)t; (void)vs; (void)ve; (void)ap;
 }}
+static int mlr_free(const char *why) {{ (void)why; return 0; }}   /* X3 RESERVE: none here */
 static int32_t shave_game_alloc(long s, long e, size_t len, size_t align, int type, long *phys, int bp, int dp) {{
     (void)s; (void)e; (void)len; (void)align; (void)type; (void)phys; (void)bp; (void)dp;
     return (int32_t)0x80020023u;

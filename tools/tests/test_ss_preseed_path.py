@@ -100,6 +100,7 @@ static int ss_load_measured(int32_t rc) { return rc == 0; }
 static size_t sceKernelGetDirectMemorySize(void) { return 0x100000000ull; }
 static int32_t dm_avail_query(long s, long e, size_t a, long *p, size_t *z) { (void)s; (void)e; (void)a; (void)p; *z = 0x1000000; return 0; }
 static void ss_take_reserve(void) { if (reserve_ok) g_ss_held = 1; }
+static void mlr_take(void) {}   /* X3 RESERVE: test_x3_reserve.py */
 #define SS_MEMO_STEPS 1
 static void put(const char *fmt) { char p[64]; snprintf(p, sizeof(p), fmt, g_title_id); sceKernelWrite(sceKernelOpen(p, 1, 0), "x", 1); }
 static void classic_memo_write(const char *t, int f) { (void)t; (void)f; put(LOG_DIR "/classic-%s.auto"); }

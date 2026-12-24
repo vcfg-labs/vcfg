@@ -642,6 +642,7 @@ static int g_boot_fg_off = 0;              // 1 = the file said framegen = 0 whe
 // were on, and switches it off at frame 120 the way the menu does in play. So "Frame generation" acts at once, both ways, in every
 // start, and with it all that hangs on it (output rate, multiplier). g_boot_fg_off is 2 while it is being set up, 3 from then on.
 static int warm_may(const fg_config_t *c);
+static int mlr_on(void);
 static volatile int g_fg_decided = 0;      // frame 120 has decided (vout_fg_ctx_init)
 static volatile uint64_t g_menu_ask = 0;   // the menu's buttons are held: until this time what draws it is made ready
 static volatile int g_menu_seen = 0;       // the open menu went into a list (osd_build_slot)
@@ -5153,6 +5154,30 @@ static void ss_take_reserve(void)
     }
 }
 
+// X3 RESERVE (flag file LOG_DIR/x3_reserve, off without it): behind the 8 MB above, and only with it, for 120 Hz with x3 (one more
+// buffer) or x4 (two). In such a title no DirectMemory is left when mids_live.h looks for it.
+static void mlr_take(void)
+{
+    const int more = g_cfg.fg_mult == 3 ? 1 : g_cfg.fg_mult == 4 ? 2 : 0;
+    if (!g_ss_held || !more || g_cfg.target_hz < 120 || !g_cfg.framegen || !mlr_on()) return;
+    const size_t sz = (size_t)more * SS_RESERVE;
+    long phys = 0;
+    void *addr = NULL;
+    own_alloc_inc();
+    int r = sceKernelAllocateDirectMemory(g_pre_mem_phys > (long)sz ? g_pre_mem_phys - (long)sz : 0, g_pre_mem_phys, sz, 0x200000, 3 /*WC_GARLIC*/, &phys);
+    if (r == 0) {
+        r = sceKernelMapDirectMemory(&addr, sz, 0x33, 0, phys, 0x200000);
+        if (r != 0 || !addr) sceKernelReleaseDirectMemory(phys, sz);
+    }
+    own_alloc_dec();
+    if (r == 0 && addr) {
+        memset(addr, 0, sz);
+        g_mlr_va = addr; g_mlr_phys = phys;
+        __atomic_store_n(&g_mlr_sz, sz, __ATOMIC_RELEASE);
+    }
+    STAGE("X3 RESERVE: 0x%zx for x%d: r=0x%08x phys=0x%lx; free DirectMemory after: 2M 0x%zx", sz, g_cfg.fg_mult, (unsigned)r, phys, dm_avail(0x200000u));
+}
+
 static int mbufs_ready(uint32_t handle)
 {
     (void)handle;
@@ -5326,6 +5351,11 @@ static void warm_tick(uint64_t now)   // io thread: once a second until the proo
     sceKernelClose(fd);
 }
 /* end warm off core */
+static int mlr_on(void)
+{
+    char t[8];
+    return mem_read_text(LOG_DIR "/x3_reserve", t, sizeof(t)) && t[0] != '0';
+}
 // STRIKE (design 0.4): a crash-<TITLE>.txt this file has not counted yet whose last crash block has a MEM: line with
 // armed items strikes one item (mem_strike_pick: the newest change first); a second crash strikes the next one. The
 // strike stays until the user deletes memstrike-<TITLE>.ini or the plugin version changes (check_title_version_upgrade).
@@ -17696,6 +17726,7 @@ s32 attr_public __attribute__((force_align_arg_pointer)) plugin_load(s32 argc, c
                       want ? "taking the 8 MB display reserve now" : "no early reserve");
                 g_ss_asked = want;
                 if (want) ss_take_reserve();
+                if (want) mlr_take();
                 if (g_ss_held) safe_marker(3);   // the next start counts a failure of this one against the reserve
             }
         }

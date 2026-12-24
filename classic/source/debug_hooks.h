@@ -1794,6 +1794,22 @@ static int shave_plugin_holds_dm_in(long s, long e)
 #undef SHV_IN
 }
 
+// X3 RESERVE (main.c mlr_take, mids_live.h): DirectMemory for the 2nd and 3rd generated frame, taken before a title that claims the
+// whole pool. Nothing is drawn into it until ml_step_io makes a block of it, so it can go back to the game at any time before.
+static void *g_mlr_va __attribute__((unused));
+static long g_mlr_phys __attribute__((unused));
+static volatile size_t g_mlr_sz;   // 0 = none: not taken, given back, or a block of mids_live.h by now
+static int __attribute__((unused)) mlr_free(const char *why)
+{
+    const size_t sz = __atomic_exchange_n(&g_mlr_sz, 0u, __ATOMIC_ACQ_REL);
+    if (!sz) return 0;
+    own_alloc_inc();
+    sceKernelMunmap(g_mlr_va, sz);
+    sceKernelReleaseDirectMemory(g_mlr_phys, sz);
+    own_alloc_dec();
+    STAGE("X3 RESERVE: 0x%zx at phys 0x%lx given back: %s", sz, g_mlr_phys, why);
+    return 1;
+}
 static int32_t shave_game_alloc(long s, long e, size_t len, size_t align, int type, long *phys, int boot_phase, int is_desc_probe)
 {
     size_t eff_align = align ? align : 0x4000u;
@@ -1824,7 +1840,7 @@ static int32_t shave_game_alloc(long s, long e, size_t len, size_t align, int ty
     size_t already_shaved = total_shaved_bytes();
     size_t max_total_shave = (len >= 0x40000000u || post_menu_world_arena)
                              ? 0x2400000u
-                             : (g_pre_size ? g_pre_size + 0x400000u : 0x800000u);
+                             : (g_pre_size ? g_pre_size + 0x400000u : 0x800000u) + g_mlr_sz;
     if (post_menu_world_arena && shave_av <= len && shave_av > 0x200000u &&
         (len - (shave_av - 0x200000u)) <= 0x2400000u) {
         reserve = 0x200000u;
@@ -2226,6 +2242,13 @@ int32_t sceKernelAllocateDirectMemory_hook(long s, long e, size_t len, size_t al
             if (crisis_release_mid_reserve())
                 r = HOOK_CONTINUE(sceKernelAllocateDirectMemory, int32_t (*)(long, long, size_t, size_t, int, long *),
                                   s, e, len, align, type, phys);
+        }
+        // X3 RESERVE: ours to lose. The arena could not be cut by that much: the game gets it before anything else of ours goes.
+        if ((uint32_t)r == 0x80020023u && mlr_free("the game needs it")) {
+            r = HOOK_CONTINUE(sceKernelAllocateDirectMemory, int32_t (*)(long, long, size_t, size_t, int, long *),
+                              s, e, len, align, type, phys);
+            if ((uint32_t)r == 0x80020023u)
+                r = shave_game_alloc(s, e, len, align, type, phys, boot_phase, is_desc_probe);
         }
         // Step 5: Memory valve fallback if the allocation still failed.
         if (pre_gpu_phase && (uint32_t)r == 0x80020023u && g_mbuf_state <= 0 && g_pre_mem && g_pre_size > 0x800000u) {
