@@ -789,7 +789,7 @@ def source(root: pathlib.Path = ROOT) -> str:
              "static uint32_t vblank_period_us(void)\n{", "static uint32_t vblank_to_next_edge_us(",
              "static uint32_t pll_predict_t_interp_q16(", "static void pll_commit_frame_vblank(",
              "static uint32_t pll_adaptive_hold_us(", "static int pace_pcopy(void)\n{", "static void pace_hz(uint32_t hz)\n{",
-             "static void pace_vblank_ex(", "static void pace_pair_ex(", "static uint32_t med3_u32("]
+             "static void pace_vblank_ex(", "static void pace_spare_sent(", "static void pace_pair_ex(", "static uint32_t med3_u32("]
     new = ["static uint64_t pll_first_mid_vb_us(", "static uint32_t pll_vb_p_to_m("]   # not in the trees before PRES-1
     names[names.index("static uint32_t pll_predict_t_interp_q16("):0] = [x for x in new if x in m]
     if "static uint32_t hfr_mid_refreshes(void)" in m:                     # PRES-5

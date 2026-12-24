@@ -475,7 +475,6 @@ static int32_t vo_submit_flip_raw(int32_t handle, int32_t index, uint32_t mode, 
 
 // q-cpucost cuts (cpu_cost.h), one opt-in file each, read once by cc_read_cuts when the io thread starts.
 static int g_cc_monev = 0, g_cc_iolazy = 0, g_cc_nospin = 0, g_cc_quiet = 0;
-static int g_pace_spare = 0;   // LOG_DIR/pace_spare_<TITLE>: a 2-buffer game that needs no overlap gives one queued real frame back (pace_resync.h PaceSpare)
 static int g_fast_pace = 0;   // FG Fast pacing (pace_policy.h fast_slots): opt-in file LOG_DIR/fastpace_<TITLE>
 static volatile uint32_t g_cc_lines = 0, g_cc_klog_bytes = 0;   // lines through klog and their bytes (CPU plugin line)
 
@@ -11721,17 +11720,12 @@ static void pace_vblank_ex(int prev2_real, int prev_real, int cur_real, int32_t 
     // Present copy (2-buffer games): release the game when the frame before the previous one is on screen, so its CPU
     // work overlaps the GPU of the previous frame (waiting for the previous one serialised them: 26 + 26 ms, 24 fps).
     int64_t step = pace_pcopy() ? 2 : 1;
-    int hfr_vb = (__atomic_load_n(&g_out_hz, __ATOMIC_RELAXED) >= 100);
-    int spare_ok = g_spare.lbl && step == 2 && cnt == &g_reals_shown && !pace_pre && !hfr_vb && !g_cfg.dbg_rec_shift;
-    uint32_t spare = spare_ok ? pace_spare_max(g_pace_off) : 0u;
-    if (g_spare.on < spare) spare = g_spare.on;
-    int64_t target = (int64_t)g_dbl_frames - step + g_pace_off + (int64_t)spare;
+    int64_t target = (int64_t)g_dbl_frames - step + g_pace_off;
     int64_t have = (int64_t)*cnt;
     if (have > target) {
         int64_t excess = have - ((int64_t)g_dbl_frames - step);
         if (pace_resync_adopt(step, &g_pace_gap_run)) g_pace_off = excess;
         g_pace_resync++;
-        g_spare.lbl = 0;
         g_rel_t = sceKernelGetProcessTime();
         return;
     }
@@ -11749,10 +11743,9 @@ static void pace_vblank_ex(int prev2_real, int prev_real, int cur_real, int32_t 
     if (!g_cfg.dbg_rec_shift && pace_pre && dt_enter_us > 0 && pend_enter <= 1u) {
         max_wait_us = pll_adaptive_hold_us(handle, t0, dt_enter_us, 60000u);
     }
-    pace_spare_look(&g_spare, 0u);
+    int hfr_vb = (__atomic_load_n(&g_out_hz, __ATOMIC_RELAXED) >= 100);
     while ((int64_t)*cnt < target) {
         uint64_t el = sceKernelGetProcessTime() - t0;
-        pace_spare_look(&g_spare, el);
         if (!g_cfg.dbg_rec_shift && el >= max_wait_us && cc_pending_flips() <= 1u) {
             if (!hfr_vb || max_wait_us >= 60000ull) {
                 g_pace_off = (int64_t)*cnt - ((int64_t)g_dbl_frames - step);
@@ -11797,10 +11790,6 @@ static void pace_vblank_ex(int prev2_real, int prev_real, int cur_real, int32_t 
             g_pace_fix++;
         }
     }
-    uint32_t spare_us = g_spare.cpu_us + g_spare.done_us;
-    if (pace_spare_step(&g_spare, spare_ok ? pace_spare_max(g_pace_off) : 0u, waited, vblank_period_us()))
-        lg("PACE SPARE: %u real frames fewer in the queue from flip %u on: release -> done %u us, offset %lld, taken back %u times\n", g_spare.on, g_flips,
-           spare_us, (long long)g_pace_off, g_spare.fails);
     if (do_rec_shift) {
         uint32_t vb_us = vblank_period_us();
         sceKernelUsleep(vb_us);
@@ -11825,10 +11814,9 @@ static void pace_vblank_ex(int prev2_real, int prev_real, int cur_real, int32_t 
     g_rel_t = sceKernelGetProcessTime();
 }
 // The pair just handed over, for pace_resync.h PaceSpare: its label says when the GPU is done with it.
-static void pace_spare_pair(uint32_t slot, uint32_t seq)
+static void pace_spare_sent(uint32_t slot, uint32_t seq)
 {
-    g_spare.lbl = g_pace_spare && g_gpu ? (volatile uint32_t *)(g_gpu + SLOT0 + slot * SLOT_SZ + 0x900u) : NULL;
-    g_spare.seq = seq;
+    if (g_pace_spare && g_gpu) pace_spare_pair(&g_spare, (volatile uint32_t *)(g_gpu + SLOT0 + slot * SLOT_SZ + 0x900u), seq, sceKernelGetProcessTime());
 }
 static void pace_vblank(int prev2_real, int prev_real, int cur_real)
 {
@@ -11863,7 +11851,8 @@ static void pace_pair_ex(int32_t handle, uint64_t dt_enter_us, int pace_pre, uin
            g_rec_shift_applied, g_rec_shift_reason ? g_rec_shift_reason : "init", g_flips);
     }
     uint64_t t_in = now;
-    if (now < g_pair_next) {
+    int waited = now < g_pair_next;
+    if (waited) {
         uint64_t us = (g_pair_next - now) * 1000000ull / g_freq;
         if (!g_cfg.dbg_rec_shift && pace_pre && dt_enter_us > 0) {
             uint32_t pll_us = pll_adaptive_hold_us(handle, sceKernelGetProcessTime(), dt_enter_us, (uint32_t)us);
@@ -11871,6 +11860,12 @@ static void pace_pair_ex(int32_t handle, uint64_t dt_enter_us, int pace_pre, uin
                 us = pll_us;
                 g_pair_next = now + (uint64_t)us * g_freq / 1000000ull;
             }
+        }
+        pace_spare_look(&g_spare, sceKernelGetProcessTime());
+        for (uint32_t el = 0u; g_spare.lbl && !g_spare.done_us && el + 1500u < us; ) {   // when is the GPU done with the pair just handed over?
+            sceKernelUsleep(500);
+            el = (uint32_t)((sceKernelGetProcessTimeCounter() - t_in) * 1000000ull / g_freq);
+            pace_spare_look(&g_spare, sceKernelGetProcessTime());
         }
         cc_wait_until(g_pair_next);
         now = sceKernelGetProcessTimeCounter();
@@ -11892,7 +11887,24 @@ static void pace_pair_ex(int32_t handle, uint64_t dt_enter_us, int pace_pre, uin
                        ? (pace_pcopy() ? 5u : (pace_pre ? 3u : 4u))
                        : (pace_pre ? (pace_pcopy() ? 3u : 2u) : (pace_pcopy() ? 5u : 4u));
     if (!pace_pre && hfr_p && nvb > 2u) { drain_thr += (nvb - 2u); if (drain_thr > 6u) drain_thr = 6u; }
-    if (cc_pending_flips() >= drain_thr) g_pair_next += g_freq / 500u;   // drain: +2 ms
+    uint32_t spare_was = g_spare.on;
+    if (pace_spare_step(&g_spare, g_pace_spare && !hfr_p && !pace_pre && nvb == 2u && pace_pcopy() && !g_cfg.dbg_rec_shift ? 2u : 0u, waited, vblank_period_us())) {
+        if (g_spare.on < spare_was) g_pair_next -= (spare_was - g_spare.on) * period / 2u;   // the queue gets its flips back: the next release comes earlier
+        lg("PACE SPARE: %u flips fewer in the queue from flip %u on: release -> done %u us, %d us before its refresh, taken back %u times\n", g_spare.on, g_flips,
+           g_spare.work, (int)g_spare.slack, g_spare.fails);
+    }
+    if (g_spare.n >= 300u) {
+        lg("PACE SPARE: %u pairs, every one done %d us or more before its refresh, the last %u us after its release, %u flips taken out of the queue\n", g_spare.n,
+           (int)g_spare.slack_min, g_spare.work, g_spare.on);
+        g_spare.n = 0u;
+    }
+    drain_thr -= g_spare.on;
+    uint32_t queued = cc_pending_flips();
+    if (queued >= drain_thr) g_pair_next += g_freq / 500u;   // drain: +2 ms
+    if (g_pace_spare) {
+        uint32_t vb = 16683u, edge = vblank_to_next_edge_us(handle, sceKernelGetProcessTime(), &vb);
+        g_spare.next_due = queued * vb + edge;
+    }
     g_rel_t = sceKernelGetProcessTime();
 }
 static void pace_pair(void) { pace_pair_ex(g_handle, 0ull, 0, 2u); }
@@ -13723,12 +13735,11 @@ static int32_t flip_inner_ex(int has_wl, uint32_t workload, uint32_t count, void
         if (us < 1000000) { g_cc_off_n++; g_cc_off_sum_us += (uint32_t)us; if (us > g_cc_off_max_us) g_cc_off_max_us = (uint32_t)us; }
     }
     free60_start(g_flips);
-    g_spare.cpu_us = 1000000u;   // pace_spare: not known
+    if (g_pace_spare) pace_spare_enter(&g_spare, t_hook_in, g_rel_t && t_hook_in - g_rel_t < 1000000u ? (uint32_t)(t_hook_in - g_rel_t) : 1000000u);
     if (g_rel_t) {
         uint64_t us = sceKernelGetProcessTime() - g_rel_t;
         ft_own_us = us;
         g_rel_t = 0;
-        if (us < 1000000u) g_spare.cpu_us = (uint32_t)us;
         if (us < 1000000) { g_cpu_n++; g_cpu_sum_us += (uint32_t)us; if (us > g_cpu_max_us) g_cpu_max_us = (uint32_t)us;
                             g_cpu_ema_us = g_cpu_ema_us ? (g_cpu_ema_us * 7u + (uint32_t)us) / 8u : (uint32_t)us; }
     }
@@ -14580,10 +14591,9 @@ static int32_t flip_inner_ex(int has_wl, uint32_t workload, uint32_t count, void
                 else if (!pace_pre) {
                     if (sp_on) slotplan_pace();
                     else if (g_inject_on == 8 && second_flip && fifo_wait_us) { g_pair_next = 0ull; g_rel_t = t_s2e; }   // the queue held the game: the timer starts again, no pacer notes the release
-                    else if (g_inject_on == 8 && second_flip && (pace_timer_on() || hfr_out)) pace_pair_ex((int32_t)handle, dt_enter_us, 0, hfr_out ? g_pair_slots : b30_pace_nvb(g_pair_slots));
+                    else if (g_inject_on == 8 && second_flip && (pace_timer_on() || hfr_out)) { pace_spare_sent(slot, g_flips); pace_pair_ex((int32_t)handle, dt_enter_us, 0, hfr_out ? g_pair_slots : b30_pace_nvb(g_pair_slots)); }
                     else if (g_inject_on >= 7 && second_flip) {
                         int shown = (int)show_idx, pp1 = show_idx != index ? last_show : pace_p1;
-                        pace_spare_pair(slot, g_flips);
                         pace_vblank_ex(show_idx != index ? -1 : pace_p2, pp1, shown, (int32_t)handle, dt_enter_us, 0);
                         last_show = shown;
                     }
@@ -14960,11 +14970,10 @@ int32_t sceVideoOutSubmitFlip_hook(int32_t handle, int32_t index, uint32_t mode,
         STAGE("VideoOutSubmitFlip #1: handle=%d index=%d mode=%u gnmSubmits=%u", handle, index, mode, sw);
     }
     free60_start(vf);
-    g_spare.cpu_us = 1000000u;
+    if (g_pace_spare) pace_spare_enter(&g_spare, t_hook_in, g_rel_t && t_hook_in - g_rel_t < 1000000u ? (uint32_t)(t_hook_in - g_rel_t) : 1000000u);
     if (g_rel_t) {
         uint64_t us = t_hook_in - g_rel_t;
         g_rel_t = 0;
-        if (us < 1000000u) g_spare.cpu_us = (uint32_t)us;
         if (us < 1000000) {
             g_cpu_n++; g_cpu_sum_us += (uint32_t)us; if (us > g_cpu_max_us) g_cpu_max_us = (uint32_t)us;
             g_cpu_ema_us = g_cpu_ema_us ? (g_cpu_ema_us * 7u + (uint32_t)us) / 8u : (uint32_t)us;
@@ -15353,10 +15362,9 @@ int32_t sceVideoOutSubmitFlip_hook(int32_t handle, int32_t index, uint32_t mode,
                 else if (!pace_pre) {
                     if (sp_on) slotplan_pace();
                     else if (g_inject_on == 8 && second_flip && fifo_wait_us) { g_pair_next = 0ull; g_rel_t = sceKernelGetProcessTime(); }   // as the gnm path
-                    else if (g_inject_on == 8 && second_flip && (pace_timer_on() || vo_hfr)) pace_pair_ex(handle, dt_enter_us, 0, vo_hfr ? g_pair_slots : 2u);
+                    else if (g_inject_on == 8 && second_flip && (pace_timer_on() || vo_hfr)) { pace_spare_sent(slot, vf); pace_pair_ex(handle, dt_enter_us, 0, vo_hfr ? g_pair_slots : 2u); }
                     else if (g_inject_on >= 7 && second_flip) {
                         int shown = (int)show_idx, pp1 = show_idx != u_idx ? vo_last_show : pace_p1;
-                        pace_spare_pair(slot, vf);
                         pace_vblank_ex(show_idx != u_idx ? -1 : pace_p2, pp1, shown, handle, dt_enter_us, 0);
                         vo_last_show = shown;
                     } else if (second_flip) {
