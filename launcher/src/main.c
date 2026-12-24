@@ -2829,10 +2829,7 @@ typedef void (*net_prog_fn)(void *ud, size_t sent, size_t total);
 #ifndef VCFG_NET_SYS_OVERRIDES
 static uint64_t net_now_ms(void)
 {
-    struct timeval tv;
-    if (gettimeofday(&tv, NULL) == 0)
-        return (uint64_t)tv.tv_sec * 1000ULL + (uint64_t)(tv.tv_usec / 1000);
-    return (uint64_t)time(NULL) * 1000ULL;
+    return sceKernelGetProcessTime() / 1000ULL;   // monotonic: the wall clock jumps when the console sets its time
 }
 
 static int net_socket_tcp(void)
@@ -3106,6 +3103,7 @@ static void crash_plugin_version(const unsigned char *b, size_t n, char *out, si
 }
 // ---- end resilient HTTP uploader ----
 
+#define CRASH_BUDGET_MS 8000   // all crash reports of one call, every wait included
 static void check_auto_send_crashes(App *a)
 {
     if (!a->net_telemetry || !a->telemetry_host[0]) return;
@@ -3118,6 +3116,7 @@ static void check_auto_send_crashes(App *a)
 
     int sent_any = 0;
     char last_id[16] = "", last_tid[16] = "";
+    g_net_cap_ms = net_now_ms() + CRASH_BUDGET_MS;   // a stalled server holds the start-up (and the menu) no longer
     for (int i = 0; i < a->ngames; i++) {
         Game *g = &a->games[i];
         char cp[96]; snprintf(cp, sizeof(cp), CFGDIR "/crash-%s.txt", g->id);
@@ -3180,6 +3179,7 @@ static void check_auto_send_crashes(App *a)
             break; // VPS unreachable right now, stop trying remaining files
         }
     }
+    g_net_cap_ms = 0;
     if (sent_any > 0) {
         write_all(CFGDIR "/sent_crashes.ini", sent_buf, strlen(sent_buf));
         char msg[96];
@@ -4143,6 +4143,8 @@ static void do_beta_send(App *a, Canvas *c, uint32_t *back)
 static int g_vo = -1; static void *g_fb[2]; static OrbisKernelEqueue g_q; static int g_cur;
 static int video_init(void)
 {
+    static int ready;
+    if (ready) return 0;
     g_vo = sceVideoOutOpen(0xff, 0, 0, NULL); if (g_vo < 0) { vlog("VideoOutOpen 0x%08x\n", g_vo); return -1; }
     size_t sz = 0x800000; off_t phys;
     for (int i = 0; i < 2; i++) {
@@ -4155,6 +4157,7 @@ static int video_init(void)
     if (sceVideoOutRegisterBuffers(g_vo, 0, g_fb, 2, &attr) < 0) return -4;
     sceKernelCreateEqueue(&g_q, "vcfg_flip"); sceVideoOutAddFlipEvent(g_q, g_vo, NULL);
     sceVideoOutSetFlipRate(g_vo, 0);
+    ready = 1;
     return 0;
 }
 static void present(const uint32_t *px)
@@ -4171,6 +4174,16 @@ static uint8_t *font_file(const char *name)
     uint8_t *b = read_all(p, &n); if (!b) vlog("font missing %s\n", p); return b;
 }
 static int g_uid = 0;
+static void startup_splash(Fonts *f)
+{
+    uint32_t *px = malloc((size_t)W * H * 4);
+    if (!px) return;
+    Canvas c = { px, W, H, W };
+    fill_rect(&c, 0, 0, W, H, 0xFF101010u);
+    draw_text(&c, &f->title, 96, H / 2, "VCFG is starting: games, plugins, network...", 0xFFE8E8E8u, 0);
+    present(px);
+    free(px);
+}
 static void quit(void)
 {
     if (g_log) { fclose(g_log); g_log = NULL; }
@@ -4742,6 +4755,8 @@ int main(void)
     struct jailbreak_backup jb; memset(&jb, 0, sizeof(jb));
     int jrc = sys_sdk_jailbreak(&jb);           // fonts are loaded already: /app0 is not reachable while jailbroken
     vlog("jailbreak rc=%d\n", jrc);
+    // The scan, an install and the start-up network calls take seconds: the screen says so instead of staying black.
+    if (!video_init()) startup_splash(&fonts);
     launcher_recover_hz_live();
     get_anon_console_id(a->console_id, sizeof(a->console_id));
     for (char *p = a->console_id; *p; p++) if (*p >= 'a' && *p <= 'f') *p = (char)(*p - 32);
