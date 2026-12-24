@@ -455,7 +455,8 @@ static int32_t neo_dlsym_hook(int32_t h, const char *name, void **p)   // census
 static unsigned long long neo_va(uintptr_t a) { return a - (uintptr_t)g_neo_mi.segmentInfo[0].address + 0x400000u; }   // as patch files write it
 static int neo_inside(uintptr_t va, size_t len)   // of the image
 {
-    for (uint32_t s = 0; s < g_neo_mi.segmentCount && s < 4u; s++) if (va - (uintptr_t)g_neo_mi.segmentInfo[s].address < g_neo_mi.segmentInfo[s].size - len) return 1;
+    for (uint32_t s = 0; s < g_neo_mi.segmentCount && s < 4u; s++)
+        if (g_neo_mi.segmentInfo[s].size > len && va - (uintptr_t)g_neo_mi.segmentInfo[s].address < g_neo_mi.segmentInfo[s].size - len) return 1;
     return 0;
 }
 static const NeoSite *neo_site(uint32_t i) { return i < g_neo.n ? &g_neo.s[i] : &g_neo_v.s[i - g_neo.n]; }   // number in g_neo_cnt

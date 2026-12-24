@@ -316,6 +316,10 @@ static void b_search(void)
     start(0); CHECK(row(0) == OPT_RM_HIDDEN && row(3) != OPT_RM_HIDDEN && !touched(), "and at the next start the row goes");
     snprintf(g_app, sizeof(g_app), "01.05"); start(0); CHECK(row(0) == OPT_RM_OPEN, "a game update: open again");
 
+    /* a size at the very start of a segment: the log shows the 12 bytes in front of a place, and in front of a segment may be nothing at all */
+    clean(); image(1, 0); put(DATA, "8007000038040000"); game(VAR, 0, 0, 0); start(3);
+    { char l[2][240]; for (int i = 0; i < 2; i++) { char w[32]; snprintf(w, sizeof(w), "w 0x%08x", 0x400000 + DATA + (i ? 0x40 : 0)); const char *a = strstr(fs_get(LOG_DIR "/rscale-TITLE00001.txt"), w); snprintf(l[i], sizeof(l[i]), "%.*s", a ? (int)strcspn(a, "\n") : 0, a ? a : ""); }
+      CHECK(strstr(l[0], "1920x1080") && !strstr(l[0], " | 0") && strstr(l[1], " | 0"), "the first place of the data: '%s', a later one: '%s'", l[0], l[1]); }
     /* nothing has an effect: at most RM_MAX_TRIES starts change the game */
     clean(); image(1, 1); game(MEM, 0, 0, 0); scene1080 = 1;
     int n = 0;

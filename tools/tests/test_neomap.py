@@ -389,6 +389,14 @@ int main(void)
     static uint8_t was[IEND];
     static const int asks[] = { F_PLAIN, F_NEG, F_SLOT, F_TAIL, F_WRAP, F_TURN, F_VIA_WRAP, F_VIA_TURN, F_VIA_TAIL, F_HAS, F_LEA };
     img = VirtualAlloc(0, IEND, 0x3000, 0x40);
+    {   /* a segment smaller than what is asked for holds nothing: until 24.12.2026 it held every address there is */
+        const OrbisKernelModuleInfo keep = g_neo_mi; const uintptr_t at = (uintptr_t)img;
+        for (uint32_t size = 0; size <= 5u; size++) {
+            memset(&g_neo_mi, 0, sizeof(g_neo_mi)); g_neo_mi.segmentCount = 1; g_neo_mi.segmentInfo[0].address = img; g_neo_mi.segmentInfo[0].size = size;
+            CHECK(!neo_inside(at + 0x100000u, 4) && !neo_inside(at - 8u, 4) && neo_inside(at, 4) == (size > 4u), "a segment of %u bytes", size);
+        }
+        g_neo_mi = keep;
+    }
     rels();
     for (int round = 0; round < 40 && bad < 6; round++) {
         /* no flag */
