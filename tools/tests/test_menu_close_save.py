@@ -428,10 +428,11 @@ static int part_g(void)
         start(k == 3 ? "[bb_probe]\nframegen=0\noverlay=2\noverlay_only=1\n" : PROFILE HIDDEN); g_known_game = k == 1;
         if (k == 1) g_detected_60fps = 1;
         g_last_disk_hash = 0; cfg_reload_from_disk(1); io(100); CHECK(g_cfg.framegen == (k != 3));
-        open_menu(); if (k == 2) { go(OPT_ROW_FG); press(PAD_RIGHT); }   /* the player's own Off stays, too */
+        fg_config_t def; cfg_defaults(&def); const int on = k < 2 || def.framegen;   /* on stays on; a switch that is off takes the default, whatever that is */
+        open_menu(); if (k == 2) { go(OPT_ROW_FG); press(PAD_RIGHT); }
         go(OPT_ROW_COUNTER); press(PAD_RIGHT); press(PAD_SQUARE);
-        CHECK(g_menu_edit.framegen == (k < 2) && g_cfg.framegen == (k < 2) && g_fg_off == (k >= 2) && !g_cfg.overlay);
-        press(PAD_CIRCLE); io(4000); CHECK(key("framegen") == (k < 2) && !key("overlay") && g_cfg.framegen == (k < 2));
+        CHECK(g_menu_edit.framegen == on && g_cfg.framegen == on && g_fg_off == !on && !g_cfg.overlay);
+        press(PAD_CIRCLE); io(4000); CHECK(key("framegen") == on && !key("overlay") && g_cfg.framegen == on);
         if (k == 3) { CHECK(key("overlay_only") == 1); continue; }
         CHECK(key("pro_try") == 1 && key("fg_path") == 2 && key("menu_hold_ms") == 1500 && key("manual_mode") == 1 && key("two_buffer") == 1);
         CHECK(key("shave_mode") == 1 && key("reg_mode") == 2 && key("pace_order") == 3 && key("post_mid") == 1);
