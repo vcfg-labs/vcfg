@@ -1,6 +1,6 @@
 // Camera constant-buffer (CB / SRT) observation, ViewProj detection, double-precision homography reprojection,
 // sparse-grid photometric trust evaluation, and gvcache 'cam' entry formatting/parsing.
-// Pure C (7-bit ASCII, no libm / stdlib / Orbis SDK dependencies; plugin builds without -O, see gvfit.c).
+// Pure C (7-bit ASCII, no libm / stdlib / Orbis SDK dependencies; built with -O2, see classic/build.ps1).
 // License: MIT / project own code.
 #include "camcb.h"
 #include <stdio.h>
