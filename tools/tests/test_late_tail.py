@@ -488,6 +488,12 @@ class TestLateTail(unittest.TestCase):
         self.assertIn("uint32_t *q = mine + LT_DCB2_DW;", sub)
         self.assertIn("q[lt_n + i] = tail[i];", sub)
         self.assertIn("s3[0] = (lt_n + tail_dw) * 4u;", sub)
+        # the memory valve drains by g_done: from the submit of DCB2 on it is DCB2's own label (the last thing the frame does), set
+        # before the submit section is left. With DCB1's the history could be unmapped under the copy that writes it
+        i_r2 = flip.index("int32_t r2 = gnm_submit_and_flip_raw(", i_d3)
+        done = flip[i_r2:flip.index("fg_submit_leave();", i_r2)]
+        self.assertRegex(done, r"if \(r2 == 0 && lt_n\)[^\n]*\n\s*__atomic_store_n\(&g_done, \(volatile uint32_t \*\)"
+                               r"\(g_gpu \+ SLOT0 \+ slot \* SLOT_SZ \+ LT_LBL_OFF\), __ATOMIC_RELEASE\);")
         # DCB2 is sized against the game's flip packet of this frame, so the submit check never drops the history copy
         self.assertLess(i_req, flip.index("g_lt_tail_dw = tail_dw;", i_req))
         self.assertLess(flip.index("g_lt_tail_dw = tail_dw;", i_req), i_call)

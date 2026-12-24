@@ -154,10 +154,11 @@ class TestNeoTiledScanout(unittest.TestCase):
         self.assertIn("if (g_scan_lin) return 0;", self.block("static int safe_one_group("))
         self.assertIn("g_scan_lin_lo = 0; g_scan_lin_hi = 0;", self.block("static inline void __attribute__((unused)) reset_mbuf_on_early_release(void)"))
         # every re-registration of ours with the game's new attributes keeps the linear tiling; the third one (a new
-        # pixel format on our own group) runs only for mid1080, whose group takes g_ext_attr instead of the game's attr
+        # pixel format on our own group) runs only for mid1080; the group itself always takes g_ext_attr (a linear group on a
+        # Neo was registered again with the game's tiled attr there)
         self.assertEqual(self.main.count("scan_lin_attr(&g_ext_attr);"), 3)
         self.assertEqual(self.main.count("if (g_mid1080) { g_ext_attr = *attr; scan_lin_attr(&g_ext_attr); }"), 1)
-        self.assertEqual(self.main.count("handle, g_mbase, g_ext_va, g_ext_nm, g_mid1080 ? &g_ext_attr : attr);"), 1)
+        self.assertEqual(self.main.count("handle, g_mbase, g_ext_va, g_ext_nm, &g_ext_attr);"), 1)
         self.assertIn("if (g_scan_lin && a) a->tilingMode = 1u;", self.block("static void scan_lin_attr(VoAttr *a)\n{"))
 
     def test_history_keeps_tiled_floor(self) -> None:

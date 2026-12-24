@@ -27,6 +27,7 @@ C = r"""
 #include <stdint.h>
 typedef struct { int tilingMode; uint32_t width, height, pitchInPixel; } VoAttr;
 static int g_t_is_neo;
+#define MAIN_C @MAIN@
 @FN@
 int main(void)
 {
@@ -39,6 +40,7 @@ int main(void)
         const uint32_t before = a.pitchInPixel * (linear ? a.height : (a.height + 63u) / 64u * 64u) * 4u;
         const uint32_t whole = (a.pitchInPixel + 255u) / 256u * 256u * ((a.height + 127u) / 128u * 128u) * 4u;
         const uint32_t want = neo > 0 && !linear ? whole : before, got = ups_bytes(&a, a.height);
+        if (MAIN_C && linear) continue;   /* main.c keeps its rows on 16 for a linear picture */
         if (got != want || (neo > 0 && !linear && got < before)) { bad++; printf("%ux%u neo %d linear %d: 0x%x, not 0x%x\\n", s[i][0], s[i][1], neo, linear, got, want); }
     }
     return bad != 0;
@@ -46,10 +48,10 @@ int main(void)
 """
 
 
-def run(f: str, *warn: str) -> subprocess.CompletedProcess:
+def run(f: str, *warn: str, main: int = 0) -> subprocess.CompletedProcess:
     OUT.mkdir(parents=True, exist_ok=True)
     c, exe = OUT / "t.c", OUT / "t.exe"
-    c.write_text(C.replace("@FN@", f), encoding="utf-8")
+    c.write_text(C.replace("@FN@", f).replace("@MAIN@", str(main)), encoding="utf-8")
     subprocess.run(host_cc.cmd("-std=gnu11", "-O1", *(warn or ("-Wall", "-Werror")), str(c), "-o", str(exe)), check=True)
     return subprocess.run([str(exe)], capture_output=True, text=True)
 
@@ -64,6 +66,15 @@ def main() -> int:
     assert "((g_pitch + 255u) & ~255u) * (size_t)((g_bh + 127u) & ~127u) * 4u" in neo, "the rule that was seen on a console"
     assert "src, ups_bytes(a, a->height), wait," in fn(UPS, "static uint32_t ups_pass(")
     assert "src, ups_bytes(a, UPS_OUT_H), wait," in fn(UPS, "static uint32_t shp_pass(")
+    # main.c, every pass of 2.36, the post pass and the overlay of a canvas session (review block 14, 2): the same rule
+    p = fn(MAIN, "static uint32_t pic_flush_bytes(uint32_t pitch, uint32_t h, uint32_t tidx)")
+    p += "static uint32_t ups_bytes(const VoAttr *a, uint32_t h) { return pic_flush_bytes(a->pitchInPixel, h, a->tilingMode ? 8u : 10u); }\n"
+    r = run(p.replace("return g_t_is_neo ?", "return g_t_is_neo > 0 ?"), main=1)   # -1 = not known yet: tile_idx_now has run before each call
+    assert r.returncode == 0, r.stdout
+    assert run(p.replace("+ 127u) & ~127u", "+ 15u) & ~15u"), "-w", main=1).returncode, "not caught"
+    calls = [ln for ln in MAIN.split("\n") if "build_dcb_post8(mine" in ln or "build_dcb_canvas_osd(&mine" in ln or ("tail64, (int32_t)handle, mi1" in ln) or
+             ("k_nop64_pkt, handle, mi1" in ln)]
+    assert len(calls) == 6 and all("tidx, pic_flush_bytes(" in ln for ln in calls), calls
     print("test_ups_neo_flush: OK")
     return 0
 

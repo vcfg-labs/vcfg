@@ -1010,6 +1010,21 @@ static void test_avail_hook_and_late_alloc_mode2(void)
     ASSERT(sceKernelAllocateDirectMemory(0x100000L, 0x40100000L, 0x40000000u, 0x100000u, 3, &p08_2) == 0);
     ASSERT(sceKernelAllocateDirectMemory(0x40100000L, 0x1275e0000L, 0xe74e0000u, 0x10000u, 3, &p08_3) == 0);
     ASSERT(p08_3 == 0x40100000L);
+
+    // PS4 Pro, a scanout above 1920x1080 (known from the start before, then registered): the game was told the whole pool and gets
+    // it, no 8 MB block that holds none of our buffers is taken and no arena is cut for it. The same at 1920x1080: as ever.
+    for (int k = 0; k < 3; k++) {
+        sim_reset(0x156a00000ULL);
+        reset_shave_state();
+        g_cfg.shave_mode = 2;
+        g_pro_res_gt1080 = k == 0; g_bw = k == 0 ? 0u : k == 1 ? 3840u : 1920u; g_bh = k == 0 ? 0u : k == 1 ? 2160u : 1080u;
+        long pr0 = 0, pr1 = 0;
+        ASSERT(sceKernelAllocateDirectMemory(0, 0x156a00000L, 0x100000000u, 0x200000u, 3, &pr0) == 0);
+        ASSERT(sceKernelAllocateDirectMemory(0, 0x156a00000L, 0x56a00000u, 0x200000u, 3, &pr1) == 0);
+        if (k < 2) ASSERT(g_pre_mem == NULL && g_shave_n == 0 && dm_avail(0x200000u) == 0);
+        else ASSERT(g_pre_mem != NULL && g_pre_size == 0x800000u && g_shave_n == 1);
+    }
+    g_pro_res_gt1080 = 0; g_bw = 1920u; g_bh = 1080u;
 }
 
 static void test_runtime_streaming_and_batchmap_guards(void)

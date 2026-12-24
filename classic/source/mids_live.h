@@ -250,7 +250,7 @@ static int ml_game_short(uint32_t *seen, long s, long e, size_t len, size_t alig
 static void ml_game_registers(int first, int num, const VoAttr *attr)
 {
     int n = g_ml_n;
-    if (n && (first + num > g_ml[n - 1].idx || (first > 0 && attr && attr->format != g_ext_attr.format)))
+    if (n && (first + num > g_ml[n - 1].idx || (attr && attr->format != g_ext_attr.format)))
         ml_make_room("the game registers its buffers");
 }
 

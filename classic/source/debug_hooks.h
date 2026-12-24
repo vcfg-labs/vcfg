@@ -592,6 +592,16 @@ static int crash_addr_readable(uintptr_t addr, size_t len)
     return (vq.unk04 & 1) != 0;
 }
 
+// A second fault while a report is written. Of the thread that writes it: the report's own, or hz_crash_revert's behind it. With SA_NODEFER
+// it came back to the same instruction for ever, a frozen picture instead of the end of the game: the system's own handler takes it.
+static volatile int g_crash_tid;
+static void crash_again(int sig)
+{
+    if (g_crash_tid != scePthreadGetthreadid()) return;
+    OrbisSigaction own;
+    memset(&own, 0, sizeof(own));
+    sigaction(sig, &own, NULL);
+}
 static void crash_sig_handler(int sig, void *info, void *uctx)
 {
     // crashfix: a SIGSEGV / SIGBUS inside an armed vcfg_probe_call guard on THIS thread (a plugin read of a game page
@@ -599,7 +609,8 @@ static void crash_sig_handler(int sig, void *info, void *uctx)
     // lives. Any other fault (unguarded, another thread, si_addr in the NULL page or in the plugin's own module) falls
     // through to the normal report below.
     vcfg_probe_recover(sig, info, uctx);
-    if (__atomic_exchange_n(&g_in_crash, 1, __ATOMIC_ACQ_REL) != 0) return;
+    if (__atomic_exchange_n(&g_in_crash, 1, __ATOMIC_ACQ_REL) != 0) { crash_again(sig); return; }
+    g_crash_tid = scePthreadGetthreadid();
     flush_map_run();
 
     char cpath[64], bpath[64], tname[64];
@@ -1544,6 +1555,12 @@ static int relocate_early_mem_outside(long avoid_s, long avoid_e)
 // + control + base with the activation margin). NULL or 0: the flat 8 MB (1 mid buffer), as before.
 static size_t (*g_avail_need_fn)(void);
 static int g_pro_res_gt1080;
+// PS4 Pro with a scanout above 1920x1080 (this one, or the start before): one tiled surface takes 0x2100000+, even the 1920x1080 mid
+// 0x900000. A flat 8 MB for "one mid buffer" holds neither, it is given back at frame 120 and the game's arena was cut for nothing.
+static int reserve8_no_use(size_t dm_sz)
+{
+    return dm_sz > 0x137200000ull && (g_bw > 1920u || g_bh > 1080u || (g_bw == 0u && g_pro_res_gt1080));
+}
 
 // In shave_mode=2 (LATE ALLOC), plugin_load skipped early DirectMemory allocations. Right when the game's allocations
 // are about to consume the final 8 MB of DirectMemory, claim 8 MB at the top of the remaining free range so our
@@ -1617,9 +1634,7 @@ int32_t sceKernelAvailableDirectMemorySize_hook(off_t s, off_t e, size_t align, 
             size_t out_lo = (s > 0) ? dm_avail_range(0, (long)s, 0x200000u, NULL) : 0;
             size_t out_hi = ((size_t)e < dm_sz) ? dm_avail_range((long)e, (long)dm_sz, 0x200000u, NULL) : 0;
             size_t need = g_avail_need_fn ? g_avail_need_fn() : 0u;
-            // On PS4 Pro 4K/hi-res scanouts (>1920x1080) without a canvas avail_need, one tiled surface is 0x2100000+,
-            // so a flat 8 MB cut cannot fit a mid buffer and only under-sizes the game's contiguous DM arena (report 94E35F).
-            if (!need && dm_sz > 0x137200000ull && (g_bw > 1920u || g_bh > 1080u || (g_bw == 0u && g_pro_res_gt1080))) return r;
+            if (!need && reserve8_no_use(dm_sz)) return r;   // and without a canvas avail_need: the whole pool (report 94E35F)
             size_t base = need ? need : 0x800000u;
             // avail_need: the rung needs ONE 2 MB-grid block (np_dm_fits), so the largest side counts, not the sum
             size_t outside = need ? (out_lo > out_hi ? out_lo : out_hi) : out_lo + out_hi;
@@ -1922,7 +1937,7 @@ int32_t sceKernelAllocateDirectMemory_hook(long s, long e, size_t len, size_t al
         size_t dm_sz = sceKernelGetDirectMemorySize();
         size_t pool_av2 = dm_avail_range(0, (long)dm_sz, 0x200000u, NULL);
         size_t rng_av = dm_avail_range(s, e, eff_align, NULL);
-        if (rng_av >= len && pool_av2 >= 0x800000u && pool_av2 < len + 0x800000u) {
+        if (rng_av >= len && pool_av2 >= 0x800000u && pool_av2 < len + 0x800000u && !reserve8_no_use(dm_sz)) {
             if ((s > 0 || (size_t)e < dm_sz) && rng_av < len + 0x800000u) {
                 if ((size_t)e < dm_sz) claim_late_pre_mem_8mb(e, (long)dm_sz);
                 if (!g_pre_mem && s > 0) claim_late_pre_mem_8mb(0, s);

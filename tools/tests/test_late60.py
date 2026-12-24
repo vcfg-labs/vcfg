@@ -424,6 +424,7 @@ static int g_mbase = 0, g_nmid = 0, g_pcopy_avail = 0, g_pcopy_k = 1;
 static int32_t g_ext_attr_slot = -1;
 static int g_ext_nm = 0;
 static size_t g_ext_one = 0;
+static uint32_t g_late_w, g_late_h, g_late_pitch;
 static void *g_ext_va[8];
 static VoAttr g_attr = {{ .width = 1920u, .height = 1080u, .pitchInPixel = 1920u, .format = 0x80000000u }}, g_ext_attr;
 static uint32_t g_osd_real_fps_x10 = 0, g_last_disk_hash = 0, g_dbg_alloc_fail = 0, g_dbg_allocs = 0;
@@ -1637,6 +1638,7 @@ static size_t dm_avail_range(long s, long e, size_t align, off_t *start_out) {{
     return dm_avail(align);
 }}
 static void claim_late_pre_mem_8mb(long s, long e) {{ (void)s; (void)e; }}
+static int reserve8_no_use(size_t dm_sz) {{ (void)dm_sz; return 0; }}
 static int yield_early_dm_in_range(long s, long e, size_t a) {{ (void)s; (void)e; (void)a; return 0; }}
 static int relocate_early_mem_outside(long s, long e) {{ (void)s; (void)e; return 0; }}
 static void shrink_early_mem_to(size_t keep) {{ (void)keep; }}
