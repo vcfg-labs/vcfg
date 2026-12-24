@@ -264,6 +264,10 @@ static void own_watch(uint64_t now)
     if (!g_sfp.src || !g_sfp.own || now < next || __atomic_load_n(&g_np.st, __ATOMIC_ACQUIRE) != NP_READY) return;
     next = now + 500000ull;
     int64_t f = ph_ps4_flex();
+#if VCFG_DEV_REMOTE
+    char w[8];   // dev builds: "1" in LOG_DIR/own_low_test = the title runs out now, so the whole give-back can be tried on any title
+    if (!low && flag_fd_text(sceKernelOpen(LOG_DIR "/own_low_test", 0, 0), w, sizeof(w)) && w[0] == '1') f = (int64_t)MP_OWN_LOW - 1;
+#endif
     if (f >= 0 && f < least) {
         if (least == INT64_MAX || f / 0x800000 != least / 0x800000)
             np_logf("own pool: the title has %lld MB of FlexibleMemory left, the least so far (frame %u)", (long long)(f >> 20), g_flips);
