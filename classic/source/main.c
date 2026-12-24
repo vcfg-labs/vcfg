@@ -1448,6 +1448,10 @@ static int g_np_slim = 0;
 // fits: no margin, the 64 KB grid (VideoOut takes such addresses from the titles), control + base in FlexibleMemory when it holds
 // them. The title keeps nothing free behind it, as in every reserved start (scanout_share); of 51 titles with less than 32 MB one
 // took DirectMemory later, 1.8 MB ([pool] lines, up to five hours). One buffer: x2.
+// Control + base are 256 KB: 4 MB of FlexibleMemory beside them are enough, not the 8 MB of the weights' block. Titles with 4.25 to
+// 8.25 MB at frame 120 took at most 2 MB more later and never went below 3 (22 starts, 10 titles, up to 3789 s). One of them stood
+// with exactly 8.0 MB of DirectMemory and missed by these 256 KB (console, 2026-12-24).
+#define SCAN_EXACT_FLEX 0x400000u
 static int g_scan_exact __attribute__((unused)) = 1;
 static int g_scan_ex __attribute__((unused)) = 0;   // canvas_np_choose: this start takes its scanout that way
 #define NP_SLIM_MARGIN 0x40000u
@@ -6187,7 +6191,7 @@ static int canvas_np_choose(size_t one)
         g_ss_scan_short = form == NP_FIT_NONE && !in.have_reserve && pl->mask == NP_ALL;
         if (form == NP_FIT_NONE && g_scan_exact && !in.have_reserve && one != CV_720_SURFACE) {
             NpFitIn x = in;
-            const int own_flex = in.flex >= (uint64_t)(CV_CTL_BYTES + GPU_SZ_BASE) + CV_LITE_FLEX_MARGIN;   // np_slim's test, also without np_slim
+            const int own_flex = in.flex >= (uint64_t)(CV_CTL_BYTES + GPU_SZ_BASE) + SCAN_EXACT_FLEX;   // also without np_slim
             if (own_flex && x.own) { x.lite_flex += x.own; x.own = 0; }
             x.scan = ((uint64_t)one + 0xFFFFu) & ~(uint64_t)0xFFFFu;
             x.dm_big = in.dm_64k;

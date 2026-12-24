@@ -360,7 +360,7 @@ def main() -> None:
     out = pathlib.Path(tempfile.mkdtemp(prefix="pool_fallback_"))
     src = out / "t.c"
     src.write_text(NPT.PRELUDE + NPT.PH_SHADER_H.replace("#pragma once", "") + NPT.PH_CORE + NPT.CV_DEFS + NPT.NP_CORE
-                   + world + m[0] + "\n" + body + MAIN.replace("CASES_HERE", CASES), encoding="utf-8")
+                   + world + m[0] + "\n" + re.search(r"^#define SCAN_EXACT_FLEX .*$", MAIN_C, re.M)[0] + "\n" + body + MAIN.replace("CASES_HERE", CASES), encoding="utf-8")
     llvm = pathlib.Path(json.loads((ROOT / "config.json").read_text(encoding="utf-8"))["llvm_bin"])
     bc = out / "t.bc"
     subprocess.run([str(llvm / "clang.exe"), "--target=x86_64-pc-windows-msvc", "-O0", "-w", "-fno-builtin", "-emit-llvm", "-c",

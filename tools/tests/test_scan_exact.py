@@ -32,7 +32,7 @@ BLOCK = cut(MAIN, "        if (form == NP_FIT_NONE && g_scan_exact &&", "       
 C = (
     "#include <stdio.h>\n#include <stdint.h>\n#include <stddef.h>\n"
     + define(LIVE, "CV_CTL_BYTES") + define(MAIN, "GPU_SZ_BASE") + define(MAIN, "NP_SLIM_MARGIN") + define(LIVE, "CV_720_SURFACE")
-    + define(MAIN, "CV_LITE_FLEX_MARGIN") + cut(NP, "#define NP_NG 5", "#define NP_ALIGN") + cut(NP, "typedef struct {\n    uint32_t mask;", "} NpPlan;") + "} NpPlan;\n"
+    + define(MAIN, "CV_LITE_FLEX_MARGIN") + define(MAIN, "SCAN_EXACT_FLEX") + cut(NP, "#define NP_NG 5", "#define NP_ALIGN") + cut(NP, "typedef struct {\n    uint32_t mask;", "} NpPlan;") + "} NpPlan;\n"
     + cut(NP, "typedef struct {\n    uint64_t scan;", "/* the rule of main.c canvas_dm_fits")
     + cut(NP, "static int np_dm_fits(", "\n}\n") + "\n}\n" + cut(NP, "static int np_fit(", "\n}\n") + "\n}\n"
     + r"""
@@ -64,12 +64,13 @@ int main(void)
     static const struct { uint64_t k64, m2, flex; int fits; } s[] = {
         { 0x800000, 0x800000, 132 * MB, 1 }, { 0x800000, 0x800000, 60 * MB, 1 }, { 0x800000, 0x7e0000, 13 * MB, 1 }, { 0x900000, 0x800000, 316 * MB, 1 },
         { 0x7e0000, 0x600000, 122 * MB, 0 }, { 0x7f0000, 0x600000, 122 * MB, 0 }, { 0x1f0000, 0, 4 * MB, 0 }, { 0, 0, 265 * MB, 0 },
-        { 0x800000, 0x800000, 8 * MB, 0 }, { 0x840000, 0x800000, 5 * MB, 1 } };   /* FlexibleMemory does not hold control + base: 0x40000 more */
+        { 0x800000, 0x800000, 5 * MB, 1 }, { 0x800000, 0x800000, 0x440000, 1 },   /* the title of the console run; the least that does */
+        { 0x800000, 0x800000, 0x43c000, 0 }, { 0x840000, 0x800000, 4 * MB, 1 } };   /* FlexibleMemory does not hold control + base: 0x40000 more */
     for (int slim = 0; slim < 2; slim++)
         for (unsigned i = 0; i < sizeof(s) / sizeof(s[0]); i++) {
             f = choose(one, s[i].k64, s[i].m2, s[i].flex, slim, 0, &old);
             if (f != (s[i].fits ? NP_FIT_ALL : NP_FIT_NONE) || old != NP_FIT_NONE || g_scan_ex != s[i].fits) { printf("start %u slim %d: form %d old %d\n", i, slim, f, old); return 1; }
-            if (s[i].fits) CHECK(g_np_slim_own_flex == (s[i].flex >= 0x840000u) && (!g_np_slim_own_flex || cv_ctl_flex_fn));
+            if (s[i].fits) CHECK(g_np_slim_own_flex == (s[i].flex >= 0x440000u) && (!g_np_slim_own_flex || cv_ctl_flex_fn));
         }
     /* where the old rule fits, the old way stays */
     for (int slim = 0; slim < 2; slim++) { f = choose(one, 64 * MB, 64 * MB, 100 * MB, slim, 0, &old); CHECK(f == NP_FIT_ALL && old == f && !g_scan_ex); }
