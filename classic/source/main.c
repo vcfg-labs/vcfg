@@ -4987,6 +4987,18 @@ static int ss_prev_crash_read(void)
     return ss_crash_is_fresh((int64_t)st.st_mtim.tv_sec, (int64_t)st.st_mtim.tv_nsec, g_ss_prev_boot_sec,
                              g_ss_prev_boot_nsec);
 }
+/* The canvas runs, but with the 1280x720 generated frame, because only the 1080p one did not fit beside the pool. That is no refusal, so
+   nothing was learned from it and the title stayed at 720p for good: the same memo, and the next start has the reserve. */
+static void ss_on_720(void)
+{
+    if (!g_cv_720 || g_ss_held || ss_refuse_step(g_ss_enabled, g_canvas_mode, g_ss_memo_boot, g_ss_scan_short, 1) != SS_WRITE_EARLY ||
+        g_is_neo > 0 || ss_early_hopeless(g_ss_load_measured, g_ss_load_free_2m)) return;
+    char line[128];
+    snprintf(line, sizeof(line), "720p frame: the 1080p scanout did not fit (free 64K 0x%zx 2M 0x%zx)\n", dm_avail(0x10000u), dm_avail(0x200000u));
+    ss_memo_write(line);
+    STAGE("scanout_share: frame %u: the canvas runs with the 720p frame -> wrote " LOG_DIR "/scanout-%s.early: the next start takes the "
+          "8 MB display reserve in plugin_load and gets the 1080p one", g_flips, g_title_id);
+}
 /* safe_refuse / ladder_memo_classic_step4, once per launch: 1 = scanout-<title>.early written (no classic memo, no
    .nopool for this refusal) */
 static int ss_on_refuse(const char *why)
@@ -13019,6 +13031,9 @@ static void vout_fg_ctx_init(uint32_t handle, int from_vout)
        (unsigned)g_attr.tilingMode, (unsigned)(g_attr.tilingMode == 0 ? 10u : 8u), (unsigned)VOV_NBUF);
     tile_load();
     lg("tile index: override %d, sweep %d (sweep default off; L3 + D-pad Left/Right changes the index in game)\n", (int)g_tile_override, (int)g_tile_sweep);
+#ifdef VCFG_DM_LESS   // the test harnesses of this function have no scanout_share
+    if (g_safe_active) ss_on_720();
+#endif
     if (g_inject_on >= 6 && mbufs_ready(handle)) mon_start();
 #if VCFG_DEV_REMOTE
     io_start();   // dev: remote.txt is polled on the io thread even when injection is off
