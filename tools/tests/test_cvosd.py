@@ -902,7 +902,7 @@ def check_warp_baseline() -> None:
     assert cur.keys() == was.keys()
     diff = {k for k in cur if cur[k] != was[k]}
     # #35 fade_hi: me1 and me1c read a new flag bit; with it off they keep the old thresholds
-    assert diff <= set(WARP_BLOCK_SHA) | {"me1", "me1c"}, f"shaders.h: other shaders changed vs b903226: {diff}"
+    assert diff <= set(WARP_BLOCK_SHA) | {"me1", "me1c", "osd8"}, f"shaders.h: other shaders changed vs b903226: {diff}"
     print("5a warp_baseline: OK")
 
 
@@ -968,7 +968,7 @@ def check_static_invariants() -> None:
         # the option sets it, so their output is b903226's by default
         # feat120 UPS: ups4.ll is a new shader of its own stage (flag upscale); no classic pass uses it
         assert set(d) <= {"classic/shaders/ups4.ll", "classic/shaders/warp8.ll", "classic/shaders/warp8g.ll", "classic/source/shaders.h",
-                          "classic/shaders/me1.ll", "classic/shaders/me1c.ll"}, \
+                          "classic/shaders/me1.ll", "classic/shaders/me1c.ll", "classic/shaders/osd8.ll"}, \
             f"unexpected shader diff vs b903226: {d}"
         check_warp_baseline()
     else:

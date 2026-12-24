@@ -2564,13 +2564,14 @@ static void osd_build_slot(uint8_t *osd_mem, uint32_t *xy_out, uint32_t *wh_out,
 }
 
 // SHARED (upscale.h): the screen shows the game's own smaller buffer, w wide. The panel is placed for g_bw, so it goes down with it:
-// osd8 takes (4 + s) / 4 of its pixels per pixel of the picture.
+// osd8 takes (60 + 15 s + t) / 60 of its pixels per pixel of the picture, exact for every Render scale. In quarters alone 1440 of 1920
+// got 2/3 instead of 3/4: the panel was 11 % smaller on every real frame than on the generated one next to it, and jumped.
 static uint32_t osd_xy_fit(uint32_t xy, uint32_t w)
 {
     if (!w || w >= g_bw) return xy;
-    uint32_t s = (4u * g_bw + w - 1u) / w - 4u;
-    if (s > 15u) s = 15u;
-    return ((xy & 0xFFFu) * w / g_bw & ~1u) | s << 12 | ((xy >> 16 & 0xFFFu) * w / g_bw & ~1u) << 16;
+    uint32_t n = (60u * g_bw + w - 1u) / w - 60u;
+    if (n > 15u * 15u + 14u) n = 15u * 15u + 14u;
+    return ((xy & 0xFFFu) * w / g_bw & ~1u) | n / 15u << 12 | ((xy >> 16 & 0xFFFu) * w / g_bw & ~1u) << 16 | n % 15u << 28;
 }
 
 static void calc_rcas_params(uint32_t target_mask, uint32_t *con_bits_out, uint32_t *flags_out)

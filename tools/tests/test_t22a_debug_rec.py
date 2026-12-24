@@ -235,7 +235,8 @@ static int sim_osd8(const uint32_t *tb, int *out_mid_px, int *out_cur_px) {{
     uint64_t pix_addr = (uint64_t)tb[132] | ((uint64_t)(tb[133] & 0xFFFFu) << 32);
     const uint32_t *pal = (const uint32_t *)(uintptr_t)pal_addr;
     const uint8_t *pix = (const uint8_t *)(uintptr_t)pix_addr;
-    uint32_t x0 = xy & 0xFFFFu, y0 = xy >> 16;
+    uint32_t x0 = xy & 0xFFFu, y0 = xy >> 16 & 0xFFFu;   /* unscaled here: s = t = 0 */
+    if ((xy >> 12 & 15u) || xy >> 28) return -3;
     uint32_t stride = cols * 16u;
 
     for (uint32_t gy = 0; gy < rows; gy++) {{

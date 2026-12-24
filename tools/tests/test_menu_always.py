@@ -355,7 +355,7 @@ static int run(const Start *s)
             CK(find_pass(g_sh8_off[15]) == 1 && find_pass(g_sh8_off[14]) == 0);     /* osd8 and nothing else */
             CK(d.va == (s->shared ? (uint64_t)(uintptr_t)shown[1] : g_buf[1]));
             CK(d.w == (!s->shared ? s->w : s->small ? 1280u : 1600u));
-            CK((d.xy >> 12 & 15u) == (!s->shared ? 0u : s->small ? 2u : 1u));
+            CK((d.xy >> 12 & 15u) == (s->shared && s->small ? 2u : 0u) && d.xy >> 28 == (s->shared && !s->small ? 12u : 0u));     /* 2/3; 5/6 */
             CK(g_work == NULL && g_work_taken == 0 && g_gv_shaders == 0);
             CK(g_taken == GPU_SZ_BASE + (size_t)((2u * VOV_BUF_SZ + 0xFFFFu) & ~0xFFFFu));
             CK((g_dm_calls == 0) == (s->flex >= g_taken + MF_FLEX_MARGIN));

@@ -91,7 +91,8 @@ import test_gpu_governor as GOV  # noqa: E402
 FLOW8_SHA_59459D3 = "5998f8d8b5744374f1402bbb742be95cbd658d58679d64d411b43c37518f491b"
 # c236fix: every shader array of shaders.h at 43b78d6 (the classic set), unchanged; only tr8 / warp8t are added.
 # beta21 #35: me1 gains the fade_hi branch (consts.flags bit 13, off unless the option sets it), so the pin moves.
-SHADERS_43B78D6_SHA = "eaea4c946af68ca22ad5c3c91019220c2dbd5ee1ea9be71f92751c024df2881c"
+# 24.12: osd8 takes its step in sixtieths (test_osd_fit), nothing else changed: the pin moves.
+SHADERS_43B78D6_SHA = "377ca1535af01e4c618ab60b566d1cb318f347880f0325fd21078950822f0a95"
 WORK = 0x583000   # CV_C236_WORK_BYTES: ..., the pm8 map, ORDGPU code (80 KB), fields, events / order map, 2 L3 + 2 L2 slots, A3 state
 
 C236_PRE = r"""
