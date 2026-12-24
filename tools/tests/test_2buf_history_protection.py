@@ -543,6 +543,7 @@ static volatile uint32_t g_vout_fg_inited = 0;
 static int snprintf(char *b, size_t n, const char *fmt, ...) {{ (void)n; if (b && fmt) b[0] = 'I'; return 1; }}
 static void cfg_reload_from_disk(int force) {{ (void)force; }}
 static void safe_marker(int v) {{ (void)v; }}
+static void safe_arrived(void) {{}}
 static int sceKernelUnlink(const char *p) {{ (void)p; return 0; }}
 static int sceKernelRename(const char *a, const char *b) {{ (void)a; (void)b; return 0; }}
 static void safe_try_activate(uint32_t h) {{ (void)h; }}

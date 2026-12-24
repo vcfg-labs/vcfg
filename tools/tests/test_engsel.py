@@ -765,6 +765,7 @@ static void release_early_gpu(void) {}
 static void canvas_np_drop(void) {}
 static void canvas_lite_drop(void) {}
 static void safe_state_write(int s) { (void)s; }
+static void own_unused(void) {}
 static void ladder_enter_scan_only(void) { g_inject_on = 0; }
 static int late60_can_start(void) { return g_late60_flag && g_canvas_mode; }
 static int late60_scope_ok(int neo, uint32_t w, uint32_t h, int f, uint32_t d, uint32_t s) { (void)neo; (void)w; (void)h; (void)f; (void)d; (void)s; return 1; }
