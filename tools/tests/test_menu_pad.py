@@ -215,7 +215,7 @@ static int by_hand(void)
     g_now += 1000000ull; one(2, 0); CHECK(g_pad_game_t); one(1, 0); g_now += 1500000ull; one(2, 0); CHECK(g_pad_game_t); g_now += 1000000ull; one(2, 0); CHECK(!g_pad_game_t); one(1, 0); CHECK(g_pad_game_t);     /* the game has opened the pad anew */
     g_part = "the system's own mark"; g_pad_menu_t = g_now; g_menu_open = 1; CHECK(one(1, 0x80000000u) == (0x80000000u | HID)); g_menu_open = 0; one(1, 0x80000000u); CHECK(one(1, 0x80000000u) == 0x80000000u);
 
-    g_part = "the note"; g_menu_seen = 0; put_file("pad_hook", 0); put_file("pad-TITLE00001.txt", 0);
+    g_part = "the note"; g_now = 5000000ull; g_menu_seen = 0; put_file("pad_hook", 0); put_file("pad-TITLE00001.txt", 0);
     char t[64];
 #define TEXT(x) (mem_read_text(LOG_DIR "/pad-TITLE00001.txt", t, sizeof(t)) && !strcmp(t, x))
 #define PLAYS(s) (g_pad_read_first = 0, g_pad_read_t = 0, padhook_holds(), g_pad_read_first = 1000000ull, g_pad_read_t = 1000000ull + (s) * 1000000ull, padhook_holds())
@@ -223,6 +223,10 @@ static int by_hand(void)
     CHECK(padhook_may() && g_pad_tries == 2 && TEXT("pad hook: tries 2 none 0 \n"));
     CHECK(!padhook_may() && TEXT("pad hook: tries 3 none 1 \n") && !padhook_may() && TEXT("pad hook: tries 3 none 1 \n"));      /* what the app looks for: " none 1 " */
     put_file("pad-TITLE00001.txt", 0); CHECK(padhook_may()); PLAYS(4ull); CHECK(padhook_may()); PLAYS(6ull); CHECK(g_pad_tries == -1 && TEXT("pad hook: tries -1 none 0 \n"));
+    g_part = "the game never read its pad"; put_file("pad-TITLE00001.txt", 0);      /* console 2026-12-24: 2.5 minutes on a dark screen, the hook had not run once */
+    for (int i = 0; i < 5; i++) { const uint64_t was = g_now; CHECK(padhook_may() && g_pad_tries == 1); g_pad_read_first = g_pad_read_t = 0; g_now = 59000000ull; padhook_holds(); CHECK(g_pad_tries == 1 && TEXT("pad hook: tries 1 none 0 \n"));
+        g_now = 61000000ull; padhook_holds(); CHECK(g_pad_tries == -1 && TEXT("pad hook: tries 0 none 0 \n")); g_now = was; }
+    put_file("pad-TITLE00001.txt", "pad hook: tries -1 none 0 \n");
     for (int i = 0; i < 9; i++) CHECK(padhook_may() && g_pad_tries == -1 && TEXT("pad hook: tries -1 none 0 \n"));               /* it has held once */
     put_file("pad_hook", "0"); CHECK(!padhook_may()); put_file("pad_hook", "off\n"); CHECK(!padhook_may()); put_file("pad_hook", ""); CHECK(padhook_may()); put_file("pad_hook", 0);
     put_file("pad-TITLE00001.txt", ""); CHECK(padhook_may() && g_pad_tries == 1); put_file("pad-TITLE00001.txt", "garbage tries x"); CHECK(padhook_may() && g_pad_tries == 1);
@@ -262,6 +266,7 @@ M = [   # (name, where, old, new)
     ("again and again", "@NOTE@", "if (tries < PAD_TRIES && pad_note(tries + 1))", "if (pad_note(tries))"),
     ("without a note", "@NOTE@", "tries < PAD_TRIES && pad_note(tries + 1)", "tries < PAD_TRIES && (pad_note(tries + 1), 1)"),
     ("held at once", "@NOTE@", "last - g_pad_read_first < PAD_HOLDS_US", "0"),
+    ("a start without a read counts", "@NOTE@", "        pad_note(g_pad_tries - 1);\n", ""),
     ("no way to leave it out", "@NOTE@", "(t[0] == '0' || !strncmp(t, \"off\", 3))", "0"),
     ("no frame carries it", "main", "(int32_t)(flips - (g_menu_seen ? g_menu_drawn : open_at)) > 60", "!g_menu_seen && (int32_t)(flips - open_at) > 60"),
     ("a pad that is switched off", "main", "        else if (there) {   // switched off", "        else if (0) {   // switched off"),

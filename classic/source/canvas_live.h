@@ -874,12 +874,12 @@ static void cv_gov_give_up(const char *why)
 }
 static volatile uint32_t cv_gov_nm_cap;   /* MULTCAP, below: 0: none, 1: x2 */
 /* what the governor found on each motion source (cv_gov_route); the running one is in the variables themselves */
-typedef struct { uint32_t tier, bound, backoff, meas_backoff, kept_up, ceil, gap_tier; int32_t verdict, ceil_off; uint64_t gap_us; } cv_gov_src_t;
+typedef struct { uint32_t tier, bound, backoff, meas_backoff, kept_up, ceil, gap_tier; int32_t verdict, ceil_off, net_late; uint64_t gap_us; } cv_gov_src_t;
 #define CV_GOV_SRC_NEW { .tier = CV_GOV_FULL, .kept_up = 4u, .ceil = 4u, .gap_tier = 4u }
 static cv_gov_src_t cv_gov_srcs[2] = { CV_GOV_SRC_NEW, CV_GOV_SRC_NEW };
 static uint64_t cv_gov_busy_t;     /* the last step down for a frame of ours that was still on the GPU at the next flip */
 static uint32_t cv_gov_net;        /* NETPICTURE (cv_gov_net_lost): vector frames until "this title has the net" is forgotten; canvas_build */
-static int32_t cv_gov_net_late;    /* how late FULL is where a tier without the net was late as well (us), 0: none was, -1: its next late window tells.
+static int32_t cv_gov_net_late;    /* how late FULL is where a tier with a poorer picture was late as well (us), 0: none was, -1: its next late window tells.
                                       Tried again in a lighter scene only, so a few times at most until the game is on time or a setting changes */
 static uint32_t cv_gov_src_n;      /* frames of the other source in a row, the verdict is not theirs yet; 0: it is */
 static uint32_t cv_gov_src_tier;   /* meanwhile: the verdict's tier, cv_gov_tier is what the rules make of it */
@@ -970,6 +970,14 @@ static int cv_gov_c236_route(void)
     return 0;
 #endif
 }
+/* NETPICTURE on the own flow: LITE doubles faces and hair in fast turns where FULL has a thin edge at most (console 2026-12-24, 1080p at 120 Hz x3:
+   33.5 fps on FULL, 36.7 on LITE, 39.9 asked for: kept). So the rule of the net is the rule of FULL. Not for the 60 fps class, whose
+   ladder ends in OFF, and not where FULL is the 2.36 tier (x2 only) */
+static int cv_gov_pic_lost(void)
+{
+    if (!cv_gov_no_vec()) return cv_gov_net_lost();
+    return !cv_gov_is60 && !cv_gov_own60_was && g_cv_lite < 3 && !(cv_gov_n_mids == 1u && cv_gov_c236_route());
+}
 /* the next cheaper tier this mode has, or the same tier when there is none: pc-lite has full and off only, route 0
    (no confirmed game vectors) has 0 -> 1 -> off, and off is a tier for the late-frame rule only at 60 fps / pc-lite */
 static uint32_t cv_gov_cheapest(void)
@@ -1018,10 +1026,10 @@ static void cv_gov_src_swap(void)
     if (cv_gov_probing) cv_gov_tier = cv_gov_trial_from;
     cv_gov_probing = cv_gov_src_n = 0u;
     *was = (cv_gov_src_t){ cv_gov_tier, cv_gov_bound, cv_gov_backoff, cv_gov_meas_backoff, cv_gov_kept_up, cv_gov_ceil, cv_gov_gap_tier,
-                           cv_gov_verdict, cv_gov_ceil_off, cv_gov_gap_us };
+                           cv_gov_verdict, cv_gov_ceil_off, cv_gov_net_late, cv_gov_gap_us };
     cv_gov_bound = own->bound; cv_gov_backoff = own->backoff; cv_gov_meas_backoff = own->meas_backoff; cv_gov_kept_up = own->kept_up;
     cv_gov_ceil = own->ceil; cv_gov_gap_tier = own->gap_tier; cv_gov_verdict = own->verdict; cv_gov_ceil_off = own->ceil_off;
-    cv_gov_gap_us = own->gap_us;
+    cv_gov_gap_us = own->gap_us; cv_gov_net_late = own->net_late;
     cv_gov_tier = own->tier;
     cv_gov_down(cv_gov_rule_tier(), sceKernelGetProcessTime());
     if (cv_gov_tier != t0)
@@ -1534,9 +1542,9 @@ static void cv_gov_sample(uint64_t now, uint32_t dt_us, uint32_t gpu_us, uint32_
         }
         /* GOVTRIAL: a trial of a cheaper tier (kind 2) keeps that tier only when it fits (harm < felt) or is
            measurably faster than the tier it came from (gain >= felt and >= 2 SE); if the trial did not help, go back
-           to cv_gov_trial_from at once and treat the load as not ours for this episode. Without the net faster is not
-           enough (NETPICTURE): it is on time or the net comes back, also in a game that is late without FG */
-        int net = kind == 2u && cv_gov_net_lost(), keep = helped && !net;
+           to cv_gov_trial_from at once and treat the load as not ours for this episode. With a poorer picture faster is not
+           enough (NETPICTURE): it is on time or FULL comes back, also in a game that is late without FG */
+        int net = kind == 2u && cv_gov_pic_lost(), keep = helped && !net;
         int fits = kind == 2u && !ours && ((harm < felt && !(net && late)) || keep);
         int all_dear = kind == 2u && ours && next == t && !helped && harm > 4 * felt && !cv_gov_vpend;
         int revert = kind == 2u && !fits && !(ours && next != t) && !(ours && keep) && !all_dear;
@@ -1584,7 +1592,8 @@ static void cv_gov_sample(uint64_t now, uint32_t dt_us, uint32_t gpu_us, uint32_
                "back, tier %u\n", t, fps / 10u, fps % 10u, nd, nb * CV_GOV_WIN,
                cv_gov_off10(t_nat) / 10u, cv_gov_off10(t_nat) % 10u, cv_gov_off_goal ? "are its pairs made for" : "without FG", harm, gain,
                cv_gov_trial_from, felt, cv_gov_isqrt(4u * (cv_gov_from_v + vm)),
-               net ? "still late, and the net is a better picture than" : "no faster than", net ? t : cv_gov_trial_from, cv_gov_tier);
+               !(net && helped) ? "no faster than" : cv_gov_no_vec() ? "still late, and the full own flow is a better picture than" :
+               "still late, and the net is a better picture than", net && helped ? t : cv_gov_trial_from, cv_gov_tier);
         else
             lg("CANVAS: budget governor: %s tier %u: %u.%u fps (%u of %u shown twice) with FG, %u.%u fps %s: FG costs "
                "%d us of the period (felt from %d us, noise %u us): %s, tier %u\n", kind == 3u ? "measured" : "trial of", t,
@@ -1607,8 +1616,9 @@ static void cv_gov_sample(uint64_t now, uint32_t dt_us, uint32_t gpu_us, uint32_
        cannot charge its lateness to generation */
     uint32_t slk_max = 0u;
     for (uint32_t i = 0; i < CV_GOV_LONG; ++i) if (cv_gov_slk[i] > slk_max) slk_max = cv_gov_slk[i];
-    if (late && cv_gov_tier != CV_GOV_OFF && cv_gov_tier != CV_GOV_FULL && now - cv_gov_busy_t >= CV_GOV_PROBE_US && cv_gov_net_lost()) {
-        lg("CANVAS: budget governor: %u.%u fps on tier %u: late, and without the net: back to it, tier 0\n", fps / 10u, fps % 10u, cv_gov_tier);
+    if (late && cv_gov_tier != CV_GOV_OFF && cv_gov_tier != CV_GOV_FULL && now - cv_gov_busy_t >= CV_GOV_PROBE_US && cv_gov_pic_lost()) {
+        lg("CANVAS: budget governor: %u.%u fps on tier %u: late, and without %s: back to it, tier 0\n", fps / 10u, fps % 10u, cv_gov_tier,
+           cv_gov_no_vec() ? "the full own flow" : "the net");
         (void)cv_gov_down(CV_GOV_FULL, now);
         cv_gov_bound = 1u; cv_gov_verdict = ex; cv_gov_net_late = -1; cv_gov_meas_t = now;
         if (cv_gov_meas_backoff < 3u) cv_gov_meas_backoff++;
@@ -1619,7 +1629,7 @@ static void cv_gov_sample(uint64_t now, uint32_t dt_us, uint32_t gpu_us, uint32_
         if (cv_gov_more == 1u) return;
         cv_gov_susp_t = now;
         if (cv_gov_net_late < 0 && cv_gov_tier == CV_GOV_FULL) cv_gov_net_late = ex;
-        int same = cv_gov_net_late && cv_gov_net_lost() && ex + felt > cv_gov_net_late;   /* no tier without the net was on time in such a scene */
+        int same = cv_gov_net_late && cv_gov_pic_lost() && ex + felt > cv_gov_net_late;   /* no cheaper tier was on time in such a scene */
         uint64_t pause = cv_gov_meas_backoff ? CV_GOV_HOLD_US << (cv_gov_meas_backoff - 1u) : CV_GOV_MEAS_GAP_US;
         int go = since >= (cv_gov_gap_us ? cv_gov_gap_us : CV_GOV_MEAS_GAP_US) &&
                  (since >= pause || (cv_gov_meas_backoff && ex >= cv_gov_verdict + felt)) && !same;
@@ -1745,6 +1755,27 @@ static int canvas_depth_plausible(const uint8_t *buf, uint32_t *no_depth)
         if (!known && nd < 3u) seen[nd++] = h;
     }
     return nz >= 6u && nd >= 3u;
+}
+
+/* Is c a copy of the surface a, both read in the same frame: of 1024 cells *real = those where a holds depth (no mark, not the far plane), *equal
+   = those of them where c holds the same words (0 if they are fewer than three different ones) */
+static void cv_depth_same(const uint8_t *a8, const uint8_t *c8, uint32_t *real, uint32_t *equal)
+{
+    const uint16_t *a = (const uint16_t *)a8, *c = (const uint16_t *)c8;
+    uint16_t seen[3] = { 0, 0, 0 };
+    uint32_t r = 0u, e = 0u, nd = 0u;
+    for (uint32_t j = 0; j < 1024u; ++j) {
+        uint32_t k = (4u + (j >> 5) * 8u) * 480u + 7u + (j & 31u) * 15u;
+        cv_np_fresh(&a[k], 2u);
+        if (a[k] <= 0x0C00u || a[k] >= 0x3BFEu) continue;   /* 2^-12 and below, the mark and what is next to it */
+        r++;
+        cv_np_fresh(&c[k], 2u);
+        if (c[k] != a[k]) continue;
+        e++;
+        if (nd < 3u && a[k] != seen[0] && a[k] != seen[1]) seen[nd++] = a[k];
+    }
+    *real = r;
+    *equal = nd < 3u ? 0u : e;
 }
 
 /* depthfix (wave5, 13.11): hysteresis of the depth drop. Before, 30 implausible frames in a row (1 s) dropped any
@@ -2965,9 +2996,15 @@ static void canvas_harvest(void)
         int noise = cv_zpend_flat ? 0 : cv_znoise_step(zpl, marks, cv_zpend_gen);
         if (noise) zpl = -1;
         if (noise == 2) gv_zfg_noise(cv_zpend_gen);
-        if (cv_zpend_look) {
-            int depth = canvas_depth_plausible(cv_ptr(CV_DEPTH_OTHER(cv_zpend_slot)), &marks);
-            gv_zfg_looked(depth, marks);
+        if (cv_zpend_look) {   /* canvas_look: the drawn surface, and a copy to look at or the one in use (this frame's depth) */
+            const uint8_t *drawn = cv_ptr(CV_DEPTH_OTHER(cv_zpend_slot)), *copy = g_work + CV_O(GMV_KEY);
+            uint32_t real = 0u, equal = 0u;
+            if (cv_zpend_look == 2 || !cv_zpend_flat) cv_depth_same(drawn, cv_zpend_look == 2 ? copy : cv_ptr(cv_zpend_slot), &real, &equal);
+            uint32_t dmarks = 0u;
+            int depth = canvas_depth_plausible(drawn, &dmarks);
+            marks = dmarks;
+            if (cv_zpend_look == 2) depth = canvas_depth_plausible(copy, &marks);
+            gv_zfg_looked(depth, marks, dmarks, real, equal);
         }
 #endif
         if (zpl > 0 || cv_zpend_flat) {
@@ -3400,27 +3437,31 @@ static int cv_hitch(uint32_t dt_us)
 /* ZNOISE, a look (gv_zfg_look): after the last pass of the frame depth_near runs once more, on the real words of the surface gv names (the
    target, or a copy of it). Nobody else sees them: it has a table of its own, a window of the canvas table with the depth T#, the two flags and the output (its base is
    moved back, so the shader finds the window at the usual offsets), and it writes into A's depth, which no pass needs any more and
-   the next frame overwrites. canvas_harvest counts there */
+   the next frame overwrites. A copy goes into the bytes of gmv_key, as dead by then. canvas_harvest counts there */
 #define CV_LOOK_TAB CV_DCB_END                                      /* free up to 0x7400 (main.c, canvas osd tables) */
 #define CV_LOOK_AT (CV_BUFFER_BASE + CV_DEPTH_A_INDEX * 16u)        /* depth_a, depth_b, zflags, ztex, gtable flags */
 #define CV_LOOK_BYTES (CV_GTABLE + 16u - CV_LOOK_AT)
-_Static_assert(CV_LOOK_AT < CV_ZFLAGS && CV_ZFLAGS < CV_ZTEX && CV_ZTEX < CV_GTABLE && CV_LOOK_TAB + CV_LOOK_BYTES <= 0x7400u &&
+_Static_assert(CV_LOOK_AT < CV_ZFLAGS && CV_ZFLAGS < CV_ZTEX && CV_ZTEX < CV_GTABLE && CV_LOOK_BYTES <= 0x80u && CV_LOOK_TAB + 0x100u <= 0x7400u &&
                CV_DEPTH_B_INDEX == CV_DEPTH_A_INDEX + 1u, "table window of a look");
-static uint32_t *canvas_look(uint32_t *p, uint8_t *page, const uint32_t *t, const uint32_t look_t[8], int look_rev, uint32_t zslot,
-                             uint64_t gb)
+static uint32_t *canvas_look(uint32_t *p, uint8_t *page, const uint32_t *t, uint32_t look_t[2][8], int n, int look_rev, uint32_t zslot,
+                             uint64_t copy, uint64_t gb)
 {
-    uint32_t *w = (uint32_t *)(page + CV_LOOK_TAB), z = 0u;
-    uint64_t base = (uint64_t)(uintptr_t)w - CV_LOOK_AT, table = (uint64_t)(uintptr_t)t;
+    uint32_t z = 0u;
+    uint64_t table = (uint64_t)(uintptr_t)t;
     while (z < CV_COUNT && strcmp(cv_pass[z].name, "depth_near") != 0) z++;
     if (z == CV_COUNT) return p;
-    memcpy(w, t + CV_LOOK_AT / 4u, CV_LOOK_BYTES);
-    make_v(w + 4, cv_addr(CV_DEPTH_OTHER(zslot)), CV_DEPTH_BYTES);
-    memcpy(w + (CV_ZTEX - CV_LOOK_AT) / 4u, look_t, 32u);
-    w[(CV_ZFLAGS - CV_LOOK_AT) / 4u + 2u] = (uint32_t)(look_rev != 0);
-    w[(CV_GTABLE - CV_LOOK_AT) / 4u] = 0u;                          /* no F1q index */
-    *p++ = PKT3(0x76, 3, 1); *p++ = 0x240; *p++ = (uint32_t)base; *p++ = (uint32_t)(base >> 32);
     SET_PASS(cv_pass[z].offset, cv_pass[z].r1, cv_pass[z].r2);
-    *p++ = PKT3(0x15, 4, 1); *p++ = cv_pass[z].gx; *p++ = cv_pass[z].gy; *p++ = 1; *p++ = 1;
+    for (int j = 0; j < n; ++j) {
+        uint32_t *w = (uint32_t *)(page + CV_LOOK_TAB + (uint32_t)j * 0x80u);
+        uint64_t base = (uint64_t)(uintptr_t)w - CV_LOOK_AT;
+        memcpy(w, t + CV_LOOK_AT / 4u, CV_LOOK_BYTES);
+        make_v(w + 4, j ? copy : cv_addr(CV_DEPTH_OTHER(zslot)), CV_DEPTH_BYTES);
+        memcpy(w + (CV_ZTEX - CV_LOOK_AT) / 4u, look_t[j], 32u);
+        w[(CV_ZFLAGS - CV_LOOK_AT) / 4u + 2u] = (uint32_t)(look_rev != 0);
+        w[(CV_GTABLE - CV_LOOK_AT) / 4u] = 0u;                      /* no F1q index */
+        *p++ = PKT3(0x76, 3, 1); *p++ = 0x240; *p++ = (uint32_t)base; *p++ = (uint32_t)(base >> 32);
+        *p++ = PKT3(0x15, 4, 1); *p++ = cv_pass[z].gx; *p++ = cv_pass[z].gy; *p++ = 1; *p++ = 1;
+    }
     PASS_BARRIER();
     *p++ = PKT3(0x76, 3, 1); *p++ = 0x240; *p++ = (uint32_t)table; *p++ = (uint32_t)(table >> 32);
     return p;
@@ -3636,7 +3677,7 @@ static uint32_t canvas_build_locked(uint32_t **out, uint64_t B, const uint64_t *
     uint64_t zaddr = 0;
     uint32_t zbytes = 0, zgen = 0, zread = 0, zuse = 0, zslot = cv_zpar ? CV_DEPTH_B_OFFSET : CV_DEPTH_A_OFFSET;
     int zrev = 0, zflat = 0, zlook = 0, look_rev = 0;
-    uint32_t look_t[8] = { 0 };
+    uint32_t look_t[2][8] = { { 0 } };
     uint32_t *zf = t + CV_ZFLAGS / 4u;
     zf[0] = zf[1] = zf[2] = zf[3] = 0;
     if (gv_zfg_on() && gv_zfg_target(t + CV_ZTEX / 4u, &zaddr, &zbytes, &zrev, &zgen)) {
@@ -4711,7 +4752,7 @@ static uint32_t canvas_build_locked(uint32_t **out, uint64_t B, const uint64_t *
         p = canvas_stamp(p, ts + (k + 1u) * 8u, 1, 0);
     }
 #if CV_DEPTH_FG && defined(GV_HAS_ZNOISE)
-    if (zread && zlook) p = canvas_look(p, page, t, look_t, look_rev, zslot, gb);
+    if (zread && zlook) p = canvas_look(p, page, t, look_t, zlook, look_rev, zslot, pool + CV_O(GMV_KEY), gb);
 #endif
 #if CV_C236
     if (c236_exc) p = cv_c236_keep_emit(p, B, history, mid, pitch, tile, dfmt, slot, seq, mid_index, &c236_par);

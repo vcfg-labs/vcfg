@@ -58,8 +58,8 @@ void gv_zfg_invalid(uint32_t gen);
 #define GV_HAS_ZNOISE 1
 void gv_zfg_noise(uint32_t gen);   // its words are no depth: gv_zfg_target hands out a flat depth for them, the vectors run on
 int  gv_zfg_flat(void);            // 1 = the T# handed out last is a flat depth
-int  gv_zfg_look(uint32_t t[8], int *zrev);     // 1 = canvas_look shall read this surface in this frame (not for the picture)
-void gv_zfg_looked(int depth, uint32_t marks);  // its answer: plausible depth, cells without a depth word (of 64)
+int  gv_zfg_look(uint32_t t[2][8], int *zrev);  // canvas_look shall read these in this frame (not for the picture): 1 the drawn surface, 2 + a copy
+void gv_zfg_looked(int depth, uint32_t marks, uint32_t drawn_marks, uint32_t real, uint32_t equal);   // its answer
 #define GV_HAS_ZSTALE 1
 void gv_zfg_stale(uint32_t gen, int on);   // DEPTHFIX-b: a proven depth implausible for 90 frames
 // mv_fg (canvas build): /data/bb_probe/mv_fg lists the title (it also arms depth_fg). gv_mvfg_target fills the T# of

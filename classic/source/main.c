@@ -10868,15 +10868,19 @@ static uint64_t slotplan_room_until(uint64_t now_us, uint32_t vb_us, uint32_t fl
 // VideoOut takes SP_FIFO flips and refuses the next one. A frame of the game refused there is lost, and the game waits for it. With
 // generated frames in the queue it can be full when the game flips: the display stands still for a moment (another output mode, a long
 // GPU frame, the console's menu). So while generation is on the game's own flip waits for a place, PLACE_SLEEPS in all: about 10 s, the
-// game's thread has more to do than this. Then the game gets VideoOut's own refusal, at once each time until the queue has moved, and can go
-// on as it would without us. With generation off, or the memory gone back, no flip waits. A generated frame waits 30 ms and is dropped then. Returns 1 when there is a place. Other displays than ours have none
-// of our frames.
+// game's thread has more to do than this. They count from the last flip that was shown: behind a short stop the queue can stay full for
+// minutes, the pairs come as fast as they are shown and each of them waits a little. Then the game gets VideoOut's own refusal, at once
+// each time until the queue has moved, and can go on as it would without us. With generation off, or the memory gone back, no flip waits.
+// A generated frame waits 30 ms and is dropped then. Returns 1 when there is a place. Other displays than ours have none of our frames.
 #define PLACE_SLEEPS 45000u
-static uint32_t g_place_n;   // sleeps the game's own flips have waited since the queue had a place at the start of a pair
+static uint32_t g_place_n;    // sleeps the game's own flips have waited since the queue moved or had a place
+static uint64_t g_place_at;   // the flips VideoOut had shown then
 static int flip_full(int32_t handle)
 {
     VoFlipStatus fs;
-    return handle == g_handle && read_flip_status(handle, &fs) == 0 && fs.flipPendingNum >= (int32_t)SP_FIFO;
+    if (handle != g_handle || read_flip_status(handle, &fs) != 0) return 0;
+    if (fs.count != g_place_at || fs.flipPendingNum < (int32_t)SP_FIFO) { g_place_at = fs.count; g_place_n = 0u; }
+    return fs.flipPendingNum >= (int32_t)SP_FIFO;
 }
 static int flip_room(int32_t handle, int gen)   // 0: the game's own flip
 {
@@ -10912,7 +10916,6 @@ static int flip_place(int32_t handle, int gen)
 // The first flip of a pair: hfr_fifo_wait gives up on a display that stands still, and this flip carries the game's work.
 static int pair_room(int32_t handle)
 {
-    if (!flip_full(handle)) g_place_n = 0u;
     return flip_room(handle, 0);
 }
 // The game's flip refused behind a generated frame that went out: its work is with the GPU, the game hears the truth. When it sends the
@@ -16277,7 +16280,7 @@ static void pad_menu_real(const PadDataRaw *latest)
             return;
         }
     }
-    if (latest->timestamp && latest->timestamp == g_pad_last_ts && raw_btn == g_pad_last_raw) return;
+    if (latest->timestamp && latest->timestamp == g_pad_last_ts && raw_btn == g_pad_last_raw && (g_menu_open || !g_combo_t)) return;   // nothing new; but a pad may send nothing while its buttons are held for the menu
     g_pad_last_ts = latest->timestamp;
     g_pad_last_raw = raw_btn;
     { static uint32_t tile_prev; uint32_t te = raw_btn & ~tile_prev; tile_prev = raw_btn;

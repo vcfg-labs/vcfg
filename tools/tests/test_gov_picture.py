@@ -6,7 +6,9 @@ was "measurably faster" and stayed for 37 s, with doubles in every turn. The rea
  - a tier without the net stays only when the pairs are on time with it
  - no new try before the scene is lighter than where such a tier was late as well
  - on time without the net, then late: the net comes back at once, not after a probe
- - without the net, or on the own flow, as before: faster is kept
+ - vectors without the net, as before: faster is kept
+ - the own flow: the same rule for its FULL tier (console 2026-12-24, 1080p, 120 Hz x3: 33.5 fps on FULL, 36.7 on LITE, 39.9 asked for: LITE
+   was kept, with a doubled face in every fast turn). As before in the 60 fps class; the 2.36 tier is in test_c236tier
 """
 import os
 import pathlib
@@ -81,11 +83,38 @@ MAIN = r"""
     }
     printf("30 minutes of changing scenes: %.0f s without the net, %u tries\n", lost / 1e6, tries);
     ASSERT(tries <= 3u && lost < 20000000ull);
-    /* a title without the net, and the own flow: faster is kept, as before */
-    for (uint32_t route = 0u; route < 2u; route++) {
-        fresh(3u, route, route ? 0u : 90u);
-        scene(37900u, 35600u, 35500u, 33367u); play(10); ASSERT(cv_gov_tier == CV_GOV_LITE);
+    /* a title without the net: faster is kept, as before. (The own flow was here too until its LITE was seen in fast turns: the next cases) */
+    fresh(3u, 1u, 0u);
+    scene(37900u, 35600u, 35500u, 33367u); play(10); ASSERT(cv_gov_tier == CV_GOV_LITE);
+    /* the own flow, late on both tiers: x3 and x4 picked by hand, x2 and x3 of Auto, x2 by hand at 60 Hz (there over a window without FG) */
+    static const struct { const char *name; uint32_t nm, more, vb, f, l, o; } own[5] = {
+        { "x3",         2u, 0u,  8342u, 29850u, 27250u, 20200u }, { "x4",         3u, 0u,  8342u, 37900u, 35600u, 30000u },
+        { "Auto at x2", 1u, 2u,  8342u, 22000u, 18600u, 16683u }, { "Auto at x3", 2u, 2u,  8342u, 29850u, 27250u, 20200u },
+        { "x2, 60 Hz",  1u, 0u, 16683u, 37000u, 35000u, 33367u } };
+    for (uint32_t i = 0; i < 5u; i++) {
+        fresh(own[i].nm, 0u, i & 1u ? 90u : 0u); cv_gov_more = own[i].more; cv_gov_vb_us = own[i].vb;
+        scene(own[i].f, own[i].l, own[i].l, own[i].o); play(20);
+        printf("own flow, %s: tier %u, %.1f s on LITE\n", own[i].name, cv_gov_tier, at[1] / 1e6);
+        ASSERT(cv_gov_tier == CV_GOV_FULL && at[1] > 0 && at[1] < 4500000ull && at[2] == 0 && seen("the full own flow is a better picture"));
+        play(900); ASSERT(at[1] == 0 && at[3] == 0);
+        /* lighter: tried again, on time, stays; heavier: FULL again within a long window */
+        scene(own[i].f - 1700u, own[i].nm == 1u ? own[i].o : own[i].nm == 2u ? 25025u : 33367u, 0u, own[i].o); play(300);
+        ASSERT(at[1] > 100000000ull);
+        while (cv_gov_tier != CV_GOV_LITE || cv_gov_probing || cv_gov_trial) play(1);
+        log_clear(); scene(own[i].f + 1000u, own[i].l + 1000u, 0u, own[i].o); play(5);
+        ASSERT(cv_gov_tier == CV_GOV_FULL && seen("late, and without the full own flow"));
+        play(600); ASSERT(at[1] == 0);
+        cv_gov_more = 0u;
     }
+    /* what was found there is not known on the vectors of the same title, and is again when they are gone */
+    int32_t found = cv_gov_net_late; ASSERT(found > 0);
+    cv_gov_route(1u); for (int i = 0; i < 30; i++) cv_gov_route(1u);
+    ASSERT(cv_gov_net_late == 0);
+    cv_gov_route(0u); for (int i = 0; i < 30; i++) cv_gov_route(0u);
+    ASSERT(cv_gov_net_late == found);
+    /* the 60 fps class on the own flow keeps its ladder: LITE that costs the game nothing stays, a LITE that does goes on to OFF */
+    fresh(1u, 0u, 0u); scene(20500u, 17500u, 0u, 17200u); play(12); printf("60 fps class: tier %u\n", cv_gov_tier); ASSERT(cv_gov_is60 && cv_gov_tier == CV_GOV_LITE);
+    fresh(1u, 0u, 0u); scene(24000u, 22500u, 0u, 16683u); play(12); ASSERT(cv_gov_tier == CV_GOV_OFF);
     /* a setting has changed (main.c auto_mult_frame): judged anew, tried anew */
     fresh(3u, 1u, 90u);
     scene(37900u, 35600u, 35500u, 33367u); play(20); ASSERT(cv_gov_net_late > 0);
