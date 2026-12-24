@@ -1800,7 +1800,8 @@ static int g_ext_attr_slot = -1;
 // 3) unregister our own VideoOut slot (only a reserve in its own group qualifies), retrying 0x80290009 / 0x80290010 (pending flips, busy group) inside the call;
 //    a refused unregister keeps the reserve owned and registered for a retry on a later storm allocation;
 // 4) release through release_early_mem (same bookkeeping as every other valve release).
-// Canvas and netpool/flex reserves are not handled here (their pools own other state). Transient refusals do not end
+// Netpool/flex reserves are not handled here (their pools own other state), a canvas only with shave_mode 1 / 3, which has
+// no other way. Transient refusals do not end
 // the crisis; after VCFG_CRISIS_MAX_ATTEMPTS refused attempts the reserve stays and no further attempts run. On
 // release the hibernation gate is cleared: with g_work == NULL and g_mbuf_state < 0 try_recover can never lift it,
 // and the gate would keep the submit hooks short-circuited, hiding the native post8 path (menu / OSD / RCAS) for the
@@ -1813,7 +1814,8 @@ static volatile int g_crisis_release_attempts = 0;
 static int crisis_release_mid_reserve(void)
 {
     if (__atomic_load_n(&g_crisis_release_done, __ATOMIC_ACQUIRE)) return 0;
-    if (g_mbuf_state != 1 || !g_pre_mem || g_pre_mem_phys <= 0 || g_canvas_mode) return 0;
+    if (g_mbuf_state != 1 || !g_pre_mem || g_pre_mem_phys <= 0) return 0;
+    if (g_canvas_mode && g_cfg.shave_mode != 1 && g_cfg.shave_mode != 3) return 0;
     // Only buffers in our own VideoOut group: their registration can be removed before the memory goes. Mids in the
     // game's group stay registered whatever we do, so freeing them is the scanout use-after-free the valve refuses
     // everywhere else (test_lowmem_valve 14b).
@@ -1834,7 +1836,7 @@ static int crisis_release_mid_reserve(void)
           attempt, VCFG_CRISIS_MAX_ATTEMPTS, g_flips, g_st_fg_on, g_mbuf_state, g_pre_mem_phys, g_pre_size, g_handle,
           g_ext_attr_slot);
     lg("memory valve (crisis): entry attempt %d flips=%u fg_on=%d\n", attempt, g_flips, g_st_fg_on);
-    if (!valve_hibernate_and_drain_gpu()) {   // an FG submitter may still read the mid reserve: free nothing
+    if (!valve_hibernate_and_drain_gpu() || canvas_release_blocked()) {   // an FG submitter or the GPU may still use the mid reserve: free nothing
         STAGE("memory valve (crisis): FG submitter still in flight (attempt %d/%d) -> the mid reserve stays held",
               attempt, VCFG_CRISIS_MAX_ATTEMPTS);
         __atomic_store_n(&g_crisis_release_busy, 0, __ATOMIC_RELEASE);

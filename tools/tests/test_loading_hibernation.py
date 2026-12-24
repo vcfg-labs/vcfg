@@ -682,11 +682,29 @@ static void test_scenario_b_concurrent_render_and_loading_valve(void)
     g_sim_done_val_at_work_release = 0;
     g_cfg.shave_mode = 1; // Valve only (no Shave)
 
+    // Registered in the game's own group (reg_mode 0, g_ext_attr_slot < 0): it is on the screen and cannot be unregistered.
+    // It stays and the game gets the ENOMEM it gets without us (as test_lowmem_valve 14b; it used to be released here).
     long step3_phys = 0;
+    g_handle = 1; g_ext_attr_slot = -1;
+    ASSERT(sceKernelAllocateDirectMemory(0, 0x10000000L, 0x1000000u, 0x200000u, 3, &step3_phys) == (int32_t)0x80020023u);
+    ASSERT(g_pre_mem != NULL && g_mbuf_state == 1);
+    // In a group of our own: gated, drained, off the screen, unregistered, then released, and the menu stays possible.
+    gpu_eop_label = 5u;
+    g_last_seq = 6u;
+    g_gpu_drain_waits = 0;
+    g_sim_usleep_calls = 0;
+    g_ext_attr_slot = 1;
+    for (int cv = 1; cv >= 0; cv--) {   // a canvas frame still on the GPU: not yet
+        if (!cv) { gpu_eop_label = 5u; g_gpu_drain_waits = 0; g_sim_usleep_calls = 0; }
+        g_sim_cv_blocked = cv;
+        if (cv) { ASSERT(sceKernelAllocateDirectMemory(0, 0x10000000L, 0x1000000u, 0x200000u, 3, &step3_phys) == (int32_t)0x80020023u); ASSERT(g_pre_mem != NULL && g_ext_attr_slot == 1); }
+    }
     ASSERT(sceKernelAllocateDirectMemory(0, 0x10000000L, 0x1000000u, 0x200000u, 3, &step3_phys) == 0);
     ASSERT(g_gpu_drain_waits == 3u);
     ASSERT(g_sim_done_val_at_work_release == 6u);
     ASSERT(g_pre_mem == NULL && g_extra_phys == 0);
+    ASSERT(g_ext_attr_slot == -1 && g_mbuf_state == -1 && g_mem_hibernating == 0);
+    g_handle = -1;
 }
 
 // Scenario C (shave_mode = 3 guard & FlexibleMemory Onion recovery fallback):

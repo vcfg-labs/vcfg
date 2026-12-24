@@ -2125,8 +2125,11 @@ int32_t sceKernelAllocateDirectMemory_hook(long s, long e, size_t len, size_t al
         // above freed its block, the title's parallel streamers took the pages back at once, and while the registered
         // mid reserve (g_mbuf_state == 1) is held every later step is gated off. Last resort: give the whole reserve
         // back for this session and retry once (crisis_release_mid_reserve; FG stays native).
+        // shave_mode 1 / 3 (no game tails in FlexibleMemory: the reserve is all there is to give) come here at once, when
+        // it is enough. Step 5 did that for them without a look at the screen or an unregister.
         if (!boot_phase && (uint32_t)r == 0x80020023u && g_mbuf_state == 1 && g_pre_mem &&
-            (work_hibernated_here || (!g_pre_work && g_mem_hibernate_count > 0))) {
+            (work_hibernated_here || (!g_pre_work && g_mem_hibernate_count > 0) ||
+             ((g_cfg.shave_mode == 1 || g_cfg.shave_mode == 3) && dm_avail_range(s, e, eff_align, NULL) + g_pre_size >= len))) {
             if (crisis_release_mid_reserve())
                 r = HOOK_CONTINUE(sceKernelAllocateDirectMemory, int32_t (*)(long, long, size_t, size_t, int, long *),
                                   s, e, len, align, type, phys);
@@ -2148,8 +2151,7 @@ int32_t sceKernelAllocateDirectMemory_hook(long s, long e, size_t len, size_t al
             (g_mbuf_state <= 0 ||
              (boot_phase && g_vo_submit_flips == 0 &&
               (VCFG_TITLE_IS(g_title_id, "CUSA11456") || VCFG_TITLE_IS(g_title_id, "CUSA13323")) &&
-              len >= 0x4000000u) ||
-             (!boot_phase && (g_cfg.shave_mode == 1 || g_cfg.shave_mode == 3))) &&
+              len >= 0x4000000u)) &&   // registered at runtime: only step 4b, it is on the screen
             !(non_2mb_giant_bundle && g_cfg.shave_mode == 2 && !is_exact_fixed_range) && total_shaved_bytes() < g_pre_size) {
             size_t cur_av = dm_avail_range(s, e, eff_align, NULL);
             if ((cur_av + g_pre_size >= len || (boot_phase && len >= 0x4000000u)) &&
