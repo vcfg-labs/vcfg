@@ -367,11 +367,12 @@ static int part_f(void)
     CHECK(!g_cfg.framegen);
     open_menu(); go(OPT_ROW_OPACITY); press(PAD_LEFT); press(PAD_CIRCLE);
     CHECK(key("framegen") == 1 && key("menu_opacity") == 75);
-    /* a game nobody knows, without a file: off until the player says so */
+    /* a game nobody knows, without a file: on, as any other (was: off until the player says so - the owner wants frame
+       generation in every game that can run it, no lists of titles; 2026-12-24) */
     start(0); g_known_game = 0; g_last_disk_hash = 0; cfg_reload_from_disk(1); io(100);
-    CHECK(!g_cfg.framegen);
+    CHECK(g_cfg.framegen);
     open_menu(); go(OPT_ROW_OPACITY); press(PAD_LEFT); press(PAD_CIRCLE);
-    CHECK(key("framegen") == 0 && key("menu_opacity") == 75);
+    CHECK(key("framegen") == 1 && key("menu_opacity") == 75);
     g_known_game = 1;
     return 0;
 }
@@ -510,7 +511,7 @@ M = [
     ("the plugin's Off is saved", "if (!e.framegen && !was.framegen && cfg_file_framegen()) g_cfg.framegen = 1;", ""),
     ("the player's Off is not", "if (!e.framegen && !was.framegen && cfg_file_framegen())", "if (!e.framegen)"),
     ("On stays after a failed write", "{ g_last_disk_hash = h; g_cfg.framegen = e.framegen; }", "g_last_disk_hash = h;"),
-    ("a game at 60 is off for good", "    c.framegen = g_known_game;\n", ""),
+    ("a game at 60 is off for good", "    c.framegen = 1;   // the files' word alone, whatever the game runs at\n", ""),
     ("chosen in a menu nobody sees", "    if (!open_said) return;   // no frame", "    // no frame"),
     ("said without being asked", "        if (open && !req && !owed) g_osd_toast_until = 0;   // by itself: the line stays the row's\n", ""),
     ("an old message in the menu", "                g_osd_toast_until = 0;\n", ""),

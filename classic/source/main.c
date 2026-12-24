@@ -3580,7 +3580,7 @@ static void cfg_apply_title_defaults(fg_config_t *c)
 
 static void cfg_defaults(fg_config_t *c)
 {
-    c->framegen       = (g_known_game && !g_detected_60fps) ? 1 : 0;
+    c->framegen       = !g_detected_60fps;   // every title, no list: without a file as with the file the app writes
     c->beta_ini_set   = 0;   // BETADEF: no file has set post_budget / late_tail / fade_hi yet on this load
     c->post_budget    = beta_default("post_budget");   // option post_budget: every load starts from the default (off, on in a beta)
     c->late_tail      = beta_default("late_tail");     // option late_tail (late_tail.h): the same
@@ -9617,13 +9617,13 @@ static void cfg_reload_from_disk(int force)
     cfg_defaults(&c);
     int f = file_flags_ex(&h);
     if (f >= 0) {
-        c.framegen = (f & 1) ? 0 : ((g_known_game && !native60_blocks_fg()) ? 1 : 0);
+        c.framegen = (f & 1) ? 0 : (!native60_blocks_fg() ? 1 : 0);
         if (f & (1 << 15)) c.preset = 1;
         else if (f & (1 << 14)) c.preset = 2;
         if (f & (1 << 6)) c.hud_protect = 0;
         if (g_gv_letters_base & GVL_ON) c.game_vectors = 1;
     }
-    int has_global = parse_ini_file(LOG_DIR "/config.ini", &c, &h);
+    (void)parse_ini_file(LOG_DIR "/config.ini", &c, &h);
     int has_game = 0;
     if (g_title_id[0] && strcmp(g_title_id, "UNKNOWN") != 0) {
         char gpath[96];
@@ -9632,7 +9632,6 @@ static void cfg_reload_from_disk(int force)
     }
     apply_adapt_ini(&c, &h);
     beta_ini_commit(&c);   // BETADEF: final values only (every poll, as before; no default in between)
-    if (!g_known_game && !has_game && !has_global) c.framegen = 0;
     if (g_detected_60fps && !has_game && !hfr_allows_60fps_fg()) c.framegen = 0;
     if (!force && h == g_last_disk_hash) return;
     g_last_disk_hash = h;
@@ -9753,7 +9752,7 @@ static int cfg_file_framegen(void)
     uint32_t h = 0;
     fg_config_t c;
     cfg_defaults(&c);
-    c.framegen = g_known_game;
+    c.framegen = 1;   // the files' word alone, whatever the game runs at
     snprintf(path, sizeof(path), LOG_DIR "/config-%s.ini", g_title_id);
     (void)parse_ini_file(LOG_DIR "/config.ini", &c, &h);
     (void)parse_ini_file(path, &c, &h);
@@ -12142,7 +12141,7 @@ static void tick(uint32_t n, uint32_t handle, uint32_t index, uint32_t mode)
                     g_fg60_left = 0;
                     g_detected_60fps = 0;
                     g_inert_reason[0] = 0;
-                    if (g_known_game && !g_menu_open && !g_ov_only) { g_cfg.framegen = 1; g_fg_off = 0; }
+                    if (!g_menu_open && !g_ov_only) { g_cfg.framegen = 1; g_fg_off = 0; }
                     g_last_disk_hash = 0;
                     gv_start(g_inject_on == 8 && mbufs_ready(handle) && fg_res_supported(g_bw, g_bh));
                     lg("auto-detect: game dropped to %.1f fps (30 fps class) -> FrameGen auto-enabled\n", rfps);
