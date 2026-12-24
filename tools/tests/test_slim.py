@@ -27,6 +27,7 @@ def func(src: str, head: str) -> str:
 CFG_T = MAIN[MAIN.index("typedef struct {\n    int framegen;"):MAIN.index("} fg_config_t;") + len("} fg_config_t;")]
 C = ("#include <stdio.h>\n#include <string.h>\n#include <stdint.h>\n" + CFG_T + "\n" + func(MAIN, "static void cfg_slim(fg_config_t *c)") +
      "typedef struct { int fg, preset, sharp, enhance, overlay, b30, shq, fg_ver, target_hz, fg_mult; } Settings;\n" +
+     re.search(r"^enum \{ ROWS_DEFAULTS = .*?\};", APP, re.M).group(0) + "\n" +
      func(APP, "static int settings_row_visible(const Settings *s, int lock20, int row)") + r"""
 #define CHECK(x) do { if (!(x)) { printf("FAILED line %d: %s\n", __LINE__, #x); return 1; } } while (0)
 int main(void)
@@ -42,10 +43,15 @@ int main(void)
     CHECK(memcmp(&a, &b, sizeof(a)) == 0);                       /* nothing else changed */
     for (int fg = 0; fg < 2; fg++) for (int preset = 0; preset < 3; preset++) for (int lock20 = 0; lock20 < 2; lock20++) {
         Settings s = { fg, preset, 40, 1, 0, 1, 1, 0, 60, 2 };
-        int seen = 0;
-        for (int row = -1; row < 13; row++) if (settings_row_visible(&s, lock20, row)) seen |= 1 << row;
         int want = (1 << 0) | (1 << 4) | (1 << 8) | (1 << 10) | (fg ? ((1 << 7) | (1 << 9)) : 0);
-        CHECK(seen == want);
+        for (int own = 0; own < 3; own++) for (int ver = 0; ver < 3; ver++) {   /* the defaults; a game; a game without Render scale */
+            int flags = lock20 | (own == 0 ? ROWS_DEFAULTS : own == 2 ? ROWS_NO_SCALE : 0), seen = 0;
+            int game = (1 << 11) | (1 << 12) | (1 << 14) | (own == 1 ? 1 << 13 : 0) | (fg ? (1 << 15) | (1 << 17) | (ver != 2 ? 1 << 16 : 0) : 0);
+            s.fg_ver = ver;
+            for (int row = 0; row < 18; row++) if (settings_row_visible(&s, flags, row)) seen |= 1 << row;   /* all of k_row_order */
+            CHECK(seen == (want | (own ? game : 0)));
+            CHECK(!(seen & ((1 << 1) | (1 << 2) | (1 << 3) | (1 << 5) | (1 << 6))));   /* the rows slim fixed off */
+        }
     }
     printf("slim: OK\n");
     return 0;
@@ -54,6 +60,8 @@ int main(void)
 
 
 def main() -> int:
+    order = re.search(r"k_row_order\[\] = \{([^}]*)\}", APP).group(1)
+    assert sorted(int(x) for x in order.split(",")) == list(range(18)), "a new row: extend the loop and the masks of this test"
     live = func(MAIN, "static void cfg_apply_live(const fg_config_t *c_in, const char *reason)")
     assert live.index("cfg_slim(&slim);") < live.index("g_cfg = *c;"), "cfg_apply_live applies cfg_slim before g_cfg"
     for f in ("preset", "sharpness", "upscale", "below30", "shallow_queue"):

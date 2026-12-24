@@ -507,6 +507,11 @@ int main(void) {
     a->games[0].dev.manual_mode = 0; a->games[0].dev.fps_lock = 0;
     a->tab = TAB_DEFAULTS; a->defaults = SETTINGS_DEFAULT; a->defaults.preset = 1; a->row = 4; app_input(a, PAD_DOWN);
     printf("defaults fast down from 4 -> %d\n", a->row);
+    a->row = 0; printf("defaults walk down 0");
+    for (int i = 0; i < 6; i++) { app_input(a, PAD_DOWN); printf(" %d", a->row); }
+    printf("\ndefaults walk up 0");
+    for (int i = 0; i < 6; i++) { app_input(a, PAD_UP); printf(" %d", a->row); }
+    printf("\n");
     return 0;
 }
 """
@@ -535,7 +540,11 @@ class TestApp(unittest.TestCase):
         self.assertIn("fg off down from 0 -> 4", out)
         self.assertIn("fg off down from 4 -> 10", out)
         self.assertIn("lock20 down from 4 -> 10", out)
-        self.assertIn("defaults fast down from 4 -> 7", out)
+        # 2.38: the rows are drawn and walked in the order of the menu in the game (app.c k_row_order), the overlay (4) after 7..9.
+        # The defaults have none of a game's own rows (11..17).
+        self.assertIn("defaults fast down from 4 -> 10", out)
+        self.assertIn("defaults walk down 0 7 8 9 4 10 0", out)
+        self.assertIn("defaults walk up 0 10 4 9 8 7 0", out)
 
 
 if __name__ == "__main__":
