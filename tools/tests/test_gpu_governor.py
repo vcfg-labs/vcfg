@@ -22,6 +22,9 @@ Compiles the real C implementation of canvas_live.h (canvas_build + canvas_harve
   real frame rate), a step needs a felt (>= 1/24 of the period) and significant (>= 2 standard errors) harm against a
   48-frame window without FG; console 2026-11-27 jitter (25% of periods over the old late line at 30.0 flips/s) never
   measures. The replaced asserts and their reasons are listed in E:/ngfg/port/scan/GOVFULL_REPORT.md.
+  ONETIER (2026-12-24): on the game's vectors tier 2 ran the very passes of tier 1 (canvas_build: gov_gather, F1q on both), so the ladder is
+  FULL -> LITE -> OFF there as on the own flow, and no model here has a CHEAP that is faster than LITE any more. Where an old case had its
+  last step from LITE to CHEAP it has it from FULL to LITE now, with the same numbers; "ONETIER" marks each of them.
 """
 from __future__ import annotations
 import json
@@ -368,8 +371,8 @@ int main(int argc, char **argv)
     printf("gov 3: 27.11 jitter (25%% of periods over the old late line, mean 33.37 ms): 300 s on FULL, 0 windows without FG\n");
 
     /* 4. 60 fps native title (16.68 ms): isolated 50 / 120 ms spikes do not step; FG really costs the game its period on
-       FULL (20.5 ms), LITE (19.5) and CHEAP (19.2) against 16.68 without: one measurement, LITE and CHEAP each judged
-       against it, then OFF (a 60 fps game may be switched off); 15 s on time on OFF -> probe 3 -> 2 */
+       FULL (20.5 ms) and LITE (19.5) against 16.68 without: one measurement, LITE judged against it, then OFF (a 60 fps
+       game may be switched off); 15 s on time on OFF -> probe 3 -> 1 */
     canvas_forget_pool();
     arm_std_mv();
     /* the rate is judged per block of 24 frames: the first whole block at the new rate (<= 47 frames, was 24) */
@@ -384,10 +387,10 @@ int main(int argc, char **argv)
     gov_cost(20500u, 19500u, 19200u, 16683u);
     gs_clear();
     { int k = 0; while (cv_gov_tier != CV_GOV_OFF || cv_gov_meas) { ASSERT(++k <= 8 * GOV_LONG_F); run_cost(); } }
-    ASSERT(cv_gov_tier == CV_GOV_OFF && cv_gov_bound == 2u && gs_meas == 1u && (gs_seen & 6u) == 6u);
+    ASSERT(cv_gov_tier == CV_GOV_OFF && cv_gov_bound == 2u && gs_meas == 1u && (gs_seen & 6u) == 2u);   /* ONETIER: LITE, no CHEAP */
     ASSERT(run_one(16683u, 1800u, 2000u, 0.f) == 0u);   /* OFF builds nothing */
     { int k = 0; while (cv_gov_tier == CV_GOV_OFF) { ASSERT(++k <= 70 * 17); run_one(16683u, 1800u, 2000u, 0.f); } }
-    ASSERT(cv_gov_tier == CV_GOV_CHEAP && cv_gov_probing == 1u && seen("probe tier 3 -> 2"));
+    ASSERT(cv_gov_tier == CV_GOV_LITE && cv_gov_probing == 1u && seen("probe tier 3 -> 1"));   /* ONETIER */
     ASSERT(run_one(16683u, 1800u, 2000u, 0.f) > 0u);
 
     /* 5. gpu_busy_skips saturation: 4 consecutive busy skips step down immediately (the GPU still holds our frame) */
@@ -460,34 +463,32 @@ int main(int argc, char **argv)
 
     /* 8. late on the cheapest tier (where gpu_busy left it), late without FG too: the game's own load, no step down;
        the tier above goes on probe at once (it costs nothing more while the game is late by itself, review S2), is kept,
-       and 15 s later FULL - with no second window without FG. 8b: on time on CHEAP -> 15 s -> probe up, kept -> FULL */
+       with no second window without FG. 8b: on time on LITE -> 15 s -> probe up, kept -> FULL. ONETIER: one probe, not two */
     canvas_forget_pool();
     arm_std_mv();
-    (void)cv_gov_down(CV_GOV_CHEAP, sim_now);
+    (void)cv_gov_down(CV_GOV_LITE, sim_now);
     uint32_t flags8 = cv_gmv_flags; cv_gmv_flags &= ~16u; cv_gov_net = 0u;   /* a vector title without the net. With it FULL is back after 15 s (test_gov_picture.py) */
     log_clear();
     gov_cost(42000u, 42000u, 42000u, 41800u);
     gs_clear();
     { int k = 0; while (!cv_gov_bound) { ASSERT(++k <= 3 * GOV_LONG_F + GOV_SET_F); run_cost(); } }
     /* RELREVIEW2 S2: the probe waits the normal pause (15 s) after the verdict (was: at once) */
-    ASSERT(cv_gov_tier == CV_GOV_CHEAP && cv_gov_bound == 1u && gs_meas == 1u &&
+    ASSERT(cv_gov_tier == CV_GOV_LITE && cv_gov_bound == 1u && gs_meas == 1u &&
            seen("the game's own load (probe one tier up after the pause)"));
     { int k = 0; while (!cv_gov_probing) { ASSERT(++k <= 20 * 30); run_cost(); } }
-    ASSERT(cv_gov_tier == CV_GOV_LITE);
+    ASSERT(cv_gov_tier == CV_GOV_FULL);
     { int k = 0; while (cv_gov_probing) { ASSERT(++k <= GOV_LONG_F); run_cost(); } }
-    ASSERT(cv_gov_tier == CV_GOV_LITE && seen("kept"));
-    { int k = 0; while (cv_gov_tier != CV_GOV_FULL) { ASSERT(++k <= 30 * 30); run_cost(); } }
+    ASSERT(cv_gov_tier == CV_GOV_FULL && seen("kept"));
     ASSERT(gs_meas == 1u);
     cv_gmv_flags = flags8;
     canvas_forget_pool();
     arm_std_mv();
-    (void)cv_gov_down(CV_GOV_CHEAP, sim_now);
+    (void)cv_gov_down(CV_GOV_LITE, sim_now);
     log_clear();
     gov_cost(33367u, 33367u, 33367u, 33367u);
-    { int k = 0; while (cv_gov_tier != CV_GOV_LITE) { ASSERT(++k <= 30 * 30); run_cost(); } }
-    { int k = 0; while (cv_gov_probing) { ASSERT(++k <= GOV_LONG_F); run_cost(); } }
-    ASSERT(cv_gov_tier == CV_GOV_LITE && seen("kept"));
     { int k = 0; while (cv_gov_tier != CV_GOV_FULL) { ASSERT(++k <= 30 * 30); run_cost(); } }
+    { int k = 0; while (cv_gov_probing) { ASSERT(++k <= GOV_LONG_F); run_cost(); } }
+    ASSERT(cv_gov_tier == CV_GOV_FULL && seen("kept"));
 
     /* 9. Console 2026-11-20 / beta13: the game itself late (42 ms with FG, 41.8 without) on FULL: measured at once
        (the first measurement waits for no pause), FULL kept, LITE / CHEAP never; while it stays late the measurement
@@ -513,29 +514,26 @@ int main(int argc, char **argv)
 
     /* GOVTRIAL (console 2026-12-01 CUSA00207 owner_1201_00207b probe.log L1391..1878):
        L1391: 28.2 fps (35461 us) for 96 f -> L1402: OFF 48 f at 30.2 fps (33113 us) -> L1403..1498: fresh tier 0 at
-       26.2 fps (38168 us) -> step to CHEAP -> L1498..1513: trial of tier 2 at 27.8 fps (35971 us, harm 2835 vs 2307:
+       26.2 fps (38168 us) -> step to the cheaper tier -> L1498..1513: its trial at 27.8 fps (35971 us, harm 2835 vs 2307:
        no faster than tier 0) -> L1513..1833: ~563 f recovery at 29.9 fps (33445 us) -> L1833..1878: 96 f at 29.5 fps
        (33898 us).
-       (a) 1-step-to-CHEAP ladder (tier 1 -> 2, matching route 0's 2.36 ladder 0 -> 2): CHEAP is left right after the
-           48-frame trial (total frames on tier 2 <= one trial window, never stuck for 20 s).
-       (b) 3-tier ladder (0 -> 1 -> 2, like owner_1201_00207 L1706..1850) + anti-loop: reverts 2 -> 0 right after the
-           trial, then stays late at 27.8 fps for 50 s with 0 re-trials (meas_backoff pause >= 60 s).
-       (c) Counter-case 1 (fits, like owner_1201_00207 L844..1016): trial of tier 2 at 29.8 fps (33557 us, harm < felt)
-           stays on tier 2.
-       (d) Counter-case 2 (helped, still ours): FULL 45 / LITE 42 / CHEAP 39 / OFF 36 ms -> CHEAP is 3 ms faster than
-           LITE, still 3 ms over OFF -> stays on tier 2 ("staying on the cheapest tier"). */
+       ONETIER: tier 0 -> 1, the only step (these had 1 -> 2 and 0 -> 1 -> 2).
+       (a) the cheaper tier is left right after the 48-frame trial (total frames on it <= one trial window, never stuck for 20 s).
+       (b) anti-loop: back on tier 0 right after the trial, then late at 27.8 fps for 50 s with 0 re-trials (meas_backoff pause >= 60 s).
+       (c) Counter-case 1 (fits, like owner_1201_00207 L844..1016): the trial at 29.8 fps (33557 us, harm < felt) stays there.
+       (d) Counter-case 2 (helped, still ours): FULL 45 / LITE 42 / OFF 36 ms -> LITE is 3 ms faster than FULL, still 6 ms over
+           OFF -> stays on tier 1 ("staying on the cheapest tier"). */
     {
         int gt_ok = 1;
         uint32_t gt_flags = cv_gmv_flags;
         cv_gmv_flags &= ~16u; cv_gov_net = 0u;   /* a vector title without the net. With it a tier below FULL has to be on time, faster is not enough (test_gov_picture.py) */
-        /* (a) 00207b L1391..1878 replay on 1-step-to-CHEAP ladder (1 -> 2) */
+        /* (a) 00207b L1391..1878 replay */
         canvas_forget_pool();
-        arm_std_mv();   /* the vector route: after NOCHEAP only it has the 1 -> 2 step */
-        (void)cv_gov_down(CV_GOV_LITE, sim_now);
+        arm_std_mv();
         log_clear();
         uint32_t f_tier[4] = { 0u, 0u, 0u, 0u };
         uint32_t tier_after_trial = 99u;
-        int saw_cheap = 0;
+        int saw_lite = 0;
         /* L1391: 28.2 fps until OFF measurement starts */
         for (int k = 0; k < 200 && !cv_gov_meas; k++) {
             uint32_t t = cv_gov_tier; f_tier[t]++;
@@ -547,15 +545,15 @@ int main(int argc, char **argv)
             uint32_t t = cv_gov_tier; f_tier[t]++;
             run_one(33113u, 0u, 10u, 0.f);
         }
-        ASSERT(!cv_gov_meas && cv_gov_trial == 3u && cv_gov_tier == CV_GOV_LITE);
-        /* L1403..1498: settle (2 s) + 48 fresh frames at 26.2 fps -> steps to CHEAP */
-        for (int k = 0; k < 300 && cv_gov_tier != CV_GOV_CHEAP; k++) {
+        ASSERT(!cv_gov_meas && cv_gov_trial == 3u && cv_gov_tier == CV_GOV_FULL);
+        /* L1403..1498: settle (2 s) + 48 fresh frames at 26.2 fps -> steps to LITE */
+        for (int k = 0; k < 300 && cv_gov_tier != CV_GOV_LITE; k++) {
             uint32_t t = cv_gov_tier; f_tier[t]++;
             run_one(38168u, 4403u, 10u, 0.f);
         }
-        ASSERT(cv_gov_tier == CV_GOV_CHEAP && cv_gov_trial == 2u);
-        saw_cheap = 1;
-        /* L1498..1513: 48-frame trial on CHEAP at 27.8 fps */
+        ASSERT(cv_gov_tier == CV_GOV_LITE && cv_gov_trial == 2u);
+        saw_lite = 1;
+        /* L1498..1513: 48-frame trial at 27.8 fps */
         for (int k = 0; k < 200 && cv_gov_trial == 2u; k++) {
             uint32_t t = cv_gov_tier; f_tier[t]++;
             run_one(35971u, 3215u, 10u, 0.f);
@@ -564,7 +562,7 @@ int main(int argc, char **argv)
         /* L1513..1833: 563 frames recovery at 29.9 fps, then L1833..1878: 96 frames at 29.5 fps */
         for (int k = 0; k < 563; k++) {
             uint32_t t = cv_gov_tier; f_tier[t]++;
-            run_one(33445u, t == CV_GOV_CHEAP ? 2567u : 3425u, 10u, 0.f);
+            run_one(33445u, t == CV_GOV_LITE ? 2567u : 3425u, 10u, 0.f);
         }
         for (int k = 0; k < 96; k++) {
             uint32_t t = cv_gov_tier; f_tier[t]++;
@@ -572,49 +570,48 @@ int main(int argc, char **argv)
         }
         printf("govtrial a (00207b L1391-1878): frames by tier [t0=%u t1=%u t2=%u off=%u], after-trial tier=%u, end tier=%u\n",
                f_tier[0], f_tier[1], f_tier[2], f_tier[3], tier_after_trial, cv_gov_tier);
-        if (!(saw_cheap && tier_after_trial == CV_GOV_LITE && f_tier[CV_GOV_CHEAP] <= GOV_LONG_F &&
-              f_tier[CV_GOV_CHEAP] == GOV_OFF_F && cv_gov_tier <= CV_GOV_LITE))
+        if (!(saw_lite && tier_after_trial == CV_GOV_FULL && f_tier[CV_GOV_LITE] <= GOV_LONG_F &&
+              f_tier[CV_GOV_LITE] == GOV_OFF_F && !f_tier[CV_GOV_CHEAP] && cv_gov_tier <= CV_GOV_LITE))
             gt_ok = 0;
 
-        /* (b) 3-tier ladder (0 -> 1 -> 2) with 00207b numbers + 50 s continued lateness (no re-trial loop) */
+        /* (b) the 00207b numbers + 50 s continued lateness (no re-trial loop) */
         canvas_forget_pool();
-        arm_std_mv();   /* the vector route: after NOCHEAP only it has the 1 -> 2 step */
+        arm_std_mv();
         log_clear();
         uint32_t f3[4] = { 0u, 0u, 0u, 0u };
         for (int k = 0; k < 200 && !cv_gov_meas; k++) { f3[cv_gov_tier]++; run_one(35461u, 4403u, 10u, 0.f); }
         for (int k = 0; k < 100 && cv_gov_meas; k++) { f3[cv_gov_tier]++; run_one(33113u, 0u, 10u, 0.f); }
         for (int k = 0; k < 300 && cv_gov_trial == 3u; k++) { f3[cv_gov_tier]++; run_one(38168u, 4403u, 10u, 0.f); }
         for (int k = 0; k < 300 && cv_gov_trial == 2u; k++) { f3[cv_gov_tier]++; run_one(35971u, 2800u, 10u, 0.f); }
-        uint32_t tier_after_b = cv_gov_tier, cheap_after_b = f3[CV_GOV_CHEAP];
+        uint32_t tier_after_b = cv_gov_tier, lite_after_b = f3[CV_GOV_LITE];
         uint64_t t_hold = sim_now;
         while (sim_now - t_hold < 50000000ull) { f3[cv_gov_tier]++; run_one(35971u, 4403u, 10u, 0.f); }
-        printf("govtrial b (3-tier + 50s hold): frames [t0=%u t1=%u t2=%u off=%u], after-trial=%u, cheap_trial=%u, end=%u\n",
-               f3[0], f3[1], f3[2], f3[3], tier_after_b, cheap_after_b, cv_gov_tier);
-        if (!(tier_after_b == CV_GOV_FULL && cheap_after_b == GOV_OFF_F && f3[CV_GOV_CHEAP] == cheap_after_b &&
+        printf("govtrial b (50s hold): frames [t0=%u t1=%u t2=%u off=%u], after-trial=%u, lite_trial=%u, end=%u\n",
+               f3[0], f3[1], f3[2], f3[3], tier_after_b, lite_after_b, cv_gov_tier);
+        if (!(tier_after_b == CV_GOV_FULL && lite_after_b == GOV_OFF_F && f3[CV_GOV_LITE] == lite_after_b && !f3[CV_GOV_CHEAP] &&
               cv_gov_tier == CV_GOV_FULL))
             gt_ok = 0;
 
-        /* (c) Counter-case 1 (00207 L844..1016): trial of CHEAP fits at 29.8 fps -> stays on tier 2 */
-        canvas_forget_pool();
-        arm_std_mv();   /* the vector route: after NOCHEAP only it has the 1 -> 2 step */
-        (void)cv_gov_down(CV_GOV_LITE, sim_now);
-        log_clear();
-        for (int k = 0; k < 200 && !cv_gov_meas; k++) run_one(35461u, 4403u, 10u, 0.f);
-        for (int k = 0; k < 100 && cv_gov_meas; k++) run_one(33113u, 0u, 10u, 0.f);
-        for (int k = 0; k < 300 && cv_gov_tier != CV_GOV_CHEAP; k++) run_one(38168u, 4403u, 10u, 0.f);
-        for (int k = 0; k < 200 && cv_gov_trial == 2u; k++) run_one(33557u, 2837u, 10u, 0.f);
-        printf("govtrial c (counter-case fits 29.8 fps): tier=%u bound=%u\n", cv_gov_tier, cv_gov_bound);
-        if (!(cv_gov_tier == CV_GOV_CHEAP && cv_gov_bound == 0u && seen("fits, tier 2"))) gt_ok = 0;
-
-        /* (d) Counter-case 2 (helped vs origin, still ours vs OFF): 45 / 42 / 39 / 36 ms -> stays on tier 2 */
+        /* (c) Counter-case 1 (00207 L844..1016): the trial fits at 29.8 fps -> stays there */
         canvas_forget_pool();
         arm_std_mv();
         log_clear();
-        gov_cost(45000u, 42000u, 39000u, 36000u);
+        for (int k = 0; k < 200 && !cv_gov_meas; k++) run_one(35461u, 4403u, 10u, 0.f);
+        for (int k = 0; k < 100 && cv_gov_meas; k++) run_one(33113u, 0u, 10u, 0.f);
+        for (int k = 0; k < 300 && cv_gov_tier != CV_GOV_LITE; k++) run_one(38168u, 4403u, 10u, 0.f);
+        for (int k = 0; k < 200 && cv_gov_trial == 2u; k++) run_one(33557u, 2837u, 10u, 0.f);
+        printf("govtrial c (counter-case fits 29.8 fps): tier=%u bound=%u\n", cv_gov_tier, cv_gov_bound);
+        if (!(cv_gov_tier == CV_GOV_LITE && cv_gov_bound == 0u && seen("fits, tier 1"))) gt_ok = 0;
+
+        /* (d) Counter-case 2 (helped vs origin, still ours vs OFF): 45 / 42 / 36 ms -> stays on tier 1 */
+        canvas_forget_pool();
+        arm_std_mv();
+        log_clear();
+        gov_cost(45000u, 42000u, 42000u, 36000u);
         gs_clear();
         { int k = 0; while (cv_gov_bound != 2u && k < 5 * GOV_LONG_F + GOV_SET_F) { k++; run_cost(); } }
-        printf("govtrial d (counter-case 45/42/39/36 ms): tier=%u bound=%u meas=%llu\n", cv_gov_tier, cv_gov_bound, gs_meas);
-        if (!(cv_gov_tier == CV_GOV_CHEAP && cv_gov_bound == 2u && gs_meas == 1u && seen("staying on the cheapest tier")))
+        printf("govtrial d (counter-case 45/42/36 ms): tier=%u bound=%u meas=%llu\n", cv_gov_tier, cv_gov_bound, gs_meas);
+        if (!(cv_gov_tier == CV_GOV_LITE && cv_gov_bound == 2u && gs_meas == 1u && seen("staying on the cheapest tier")))
             gt_ok = 0;
 
         ASSERT(gt_ok);
@@ -801,34 +798,33 @@ int main(int argc, char **argv)
         g_cv_lite = 3; cv_gov_is60 = 0u;
         ASSERT(cv_gov_cheaper(CV_GOV_FULL) == CV_GOV_OFF && cv_gov_cheaper(CV_GOV_OFF) == CV_GOV_OFF);
         g_cv_lite = 0;
-        ASSERT(cv_gov_cheaper(CV_GOV_FULL) == CV_GOV_LITE && cv_gov_cheaper(CV_GOV_LITE) == CV_GOV_CHEAP);
-        ASSERT(cv_gov_cheaper(CV_GOV_CHEAP) == CV_GOV_CHEAP);
+        ASSERT(cv_gov_cheaper(CV_GOV_FULL) == CV_GOV_LITE && cv_gov_cheaper(CV_GOV_LITE) == CV_GOV_LITE);   /* ONETIER */
         cv_gov_is60 = 1u;
-        ASSERT(cv_gov_cheaper(CV_GOV_CHEAP) == CV_GOV_OFF);
+        ASSERT(cv_gov_cheaper(CV_GOV_LITE) == CV_GOV_OFF && cv_gov_dearer(CV_GOV_OFF) == CV_GOV_LITE);
         g_cv_lite = lite0; cv_gov_is60 = is60_0;
     }
 
     /* 13. review (beta 15): a probe ends when the tier is stepped down from outside it (gpu_busy) or when the motion
        source of the frames changes (back on the tier below); a trial down on a source change stays on the cheaper tier */
     {
-        cv_gov_tier = CV_GOV_LITE; cv_gov_probing = 1u; cv_gov_trial_from = CV_GOV_CHEAP;
-        (void)cv_gov_down(CV_GOV_CHEAP, sim_now);
-        ASSERT(!cv_gov_probing && cv_gov_tier == CV_GOV_CHEAP);
-        cv_gov_tier = CV_GOV_LITE; cv_gov_probing = 1u; cv_gov_trial_from = CV_GOV_CHEAP;
+        cv_gov_tier = CV_GOV_FULL; cv_gov_probing = 1u; cv_gov_trial_from = CV_GOV_LITE;   /* ONETIER: the probe of FULL, it was that of LITE */
+        (void)cv_gov_down(CV_GOV_LITE, sim_now);
+        ASSERT(!cv_gov_probing && cv_gov_tier == CV_GOV_LITE);
+        cv_gov_tier = CV_GOV_FULL; cv_gov_probing = 1u; cv_gov_trial_from = CV_GOV_LITE;
         cv_gov_route(cv_gov_route_id);
-        ASSERT(cv_gov_probing == 1u && cv_gov_tier == CV_GOV_LITE);
+        ASSERT(cv_gov_probing == 1u && cv_gov_tier == CV_GOV_FULL);
         /* 23.12: a change is one that holds for a block of frames (each source has its own verdict, test_gov_route.py). The first
            frame of the other source ended the probe here before, so a title that loses A's vectors now and then never got through one */
         #define ROUTE_HOLDS() for (uint32_t r_ = cv_gov_route_id ^ 1u, k_ = 0u; k_ <= CV_GOV_WIN; ++k_) cv_gov_route(r_)
-        cv_gov_srcs[cv_gov_route_id ^ 1u].tier = CV_GOV_LITE;
+        cv_gov_srcs[cv_gov_route_id ^ 1u].tier = CV_GOV_CHEAP;
         cv_gov_route(cv_gov_route_id ^ 1u);
-        ASSERT(cv_gov_probing == 1u && cv_gov_tier == CV_GOV_LITE);
+        ASSERT(cv_gov_probing == 1u && cv_gov_tier == CV_GOV_FULL);
         cv_gov_route(cv_gov_route_id ^ 1u);
         ROUTE_HOLDS();
-        /* NOCHEAP (owner decision 2026-12-01): route 0 cannot hold tier 2 (CHEAP); falls back to tier 1 (LITE) */
+        /* NOCHEAP (owner decision 2026-12-01), ONETIER: no source can hold tier 2 (CHEAP); falls back to tier 1 (LITE) */
         ASSERT(!cv_gov_probing && cv_gov_tier == CV_GOV_LITE);
         ROUTE_HOLDS();
-        ASSERT(cv_gov_tier == CV_GOV_CHEAP);     /* the tier below the probe, with the source it was found on */
+        ASSERT(cv_gov_tier == CV_GOV_LITE);      /* the tier below the probe, with the source it was found on */
         cv_gov_tier = CV_GOV_LITE; cv_gov_trial = 2u; cv_gov_trial_from = CV_GOV_FULL;
         ROUTE_HOLDS();
         ASSERT(!cv_gov_trial && cv_gov_tier == CV_GOV_LITE);
@@ -836,18 +832,18 @@ int main(int argc, char **argv)
         ASSERT(cv_gov_tier == CV_GOV_LITE);      /* the trial down stays on the cheaper tier */
     }
 
-    /* 14. generation costs the game its period: 42 ms on FULL, 38 on LITE, 33.4 on CHEAP and without: one window
-       without FG, LITE then CHEAP each judged against it, CHEAP kept; 14b. only FULL too dear: LITE kept, never CHEAP */
+    /* 14. generation costs the game its period: 42 ms on FULL, 33.4 on LITE and without: one window without FG, LITE judged
+       against it and kept (ONETIER: it was LITE 38, CHEAP 33.4 and the step after); 14b. the same for 600 frames, never CHEAP */
     canvas_forget_pool();
     arm_std_mv();
-    gov_cost(42000u, 38000u, 33367u, 33367u);
+    gov_cost(42000u, 33367u, 33367u, 33367u);
     gs_clear();
-    while (cv_gov_tier != CV_GOV_CHEAP) { ASSERT(gs_frames < GOV_LONG_F + GOV_OFF_F + GOV_SET_F + 3u * GOV_OFF_F); run_cost(); }
-    printf("gov 14: our cost on FULL and LITE: first reaction at frame %llu, LITE %llu and CHEAP %llu frames after it "
-           "(%llu frames without FG)\n", gs_trig, gs_lite_at - gs_trig, gs_cheap_at - gs_trig, gs_off);
+    while (cv_gov_tier != CV_GOV_LITE) { ASSERT(gs_frames < GOV_LONG_F + GOV_OFF_F + GOV_SET_F + 2u * GOV_OFF_F); run_cost(); }
+    printf("gov 14: our cost on FULL: first reaction at frame %llu, LITE %llu frames after it (%llu frames without FG)\n",
+           gs_trig, gs_lite_at - gs_trig, gs_off);
     ASSERT(!gs_lite_unmeasured && gs_meas == 1u && gs_off == GOV_OFF_F);
     for (int i = 0; i < 300; i++) run_cost();
-    ASSERT(cv_gov_tier == CV_GOV_CHEAP && gs_meas == 1u && gs_changes == 4u);   /* FULL OFF FULL LITE CHEAP */
+    ASSERT(cv_gov_tier == CV_GOV_LITE && gs_meas == 1u && gs_changes == 3u);   /* FULL OFF FULL LITE */
     canvas_forget_pool();
     arm_std_mv();
     gov_cost(42000u, 33367u, 33367u, 33367u);
@@ -872,26 +868,26 @@ int main(int argc, char **argv)
        one window without FG per change of the load (30 changes; the old bound of 21) */
     ASSERT(!(gs_seen & 4u) && gs_meas_gap >= 30000000ull && gs_meas <= 21u && gs_changes <= 80u);
 
-    /* 15b. review 5 / RR S2 (restored with the new rule's numbers): our cost moved FULL -> CHEAP (42 ms on FULL, 40 on
-       LITE, on time on CHEAP and without FG); then the game is late on its own for 10 minutes (42 ms on every tier,
-       41.8 without FG). CHEAP must not stay: the "game's own load" verdict probes the tiers above, they cost the player
+    /* 15b. review 5 / RR S2 (restored with the new rule's numbers): our cost moved FULL -> LITE (42 ms on FULL,
+       on time on LITE and without FG; ONETIER: it was CHEAP); then the game is late on its own for 10 minutes (42 ms on every tier,
+       41.8 without FG). LITE must not stay: the "game's own load" verdict probes the tier above, it costs the player
        nothing more, back on FULL within the first two minutes; windows without FG stay rare. A vector title without the net:
        with it FULL comes back at once (test_gov_picture.py) */
     canvas_forget_pool();
     arm_std_mv();
     uint32_t flags15 = cv_gmv_flags; cv_gmv_flags &= ~16u; cv_gov_net = 0u;
-    gov_cost(42000u, 40000u, 33367u, 33367u);
+    gov_cost(42000u, 33367u, 33367u, 33367u);
     gs_clear();
-    { int k = 0; while (cv_gov_tier != CV_GOV_CHEAP) { ASSERT(++k <= 2000); run_cost(); } }
+    { int k = 0; while (cv_gov_tier != CV_GOV_LITE) { ASSERT(++k <= 2000); run_cost(); } }
     run_cost_for(30000000ull);
-    ASSERT(cv_gov_tier == CV_GOV_CHEAP);
+    ASSERT(cv_gov_tier == CV_GOV_LITE && !cv_gov_probing);
     log_clear();
     gov_cost(42000u, 42000u, 42000u, 41800u);
     gs_clear();
     {
         uint64_t t1 = sim_now, full_at = 0ull;
         while (sim_now - t1 < 600000000ull) { run_cost(); if (!full_at && cv_gov_tier == CV_GOV_FULL) full_at = sim_now - t1; }
-        printf("gov 15b: our cost -> CHEAP, then the game late by itself 600 s: FULL after %.1f s, tier %u at the end, %llu "
+        printf("gov 15b: our cost -> LITE, then the game late by itself 600 s: FULL after %.1f s, tier %u at the end, %llu "
                "windows without FG\n", (double)full_at / 1e6, cv_gov_tier, gs_meas);
         ASSERT(full_at && full_at <= 120000000ull && cv_gov_tier == CV_GOV_FULL && gs_meas <= 6u);
         ASSERT(seen("the game's own load (probe one tier up after the pause)") && seen("probe tier 1 -> 0"));
@@ -1115,10 +1111,10 @@ int main(int argc, char **argv)
     /* GOVBUSY7 (console 2026-11-30 CUSA00411 auto-20261130-022125 probe.log L1584..2037):
        PASSES windows between L1584 and L2037 have frames=90 and gpu_busy_skips={0, 0, 0, 0, 20, 1}:
          L1610: 90/0, L1655: 90/0, L1710: 90/0, L1772: 90/0, L1827: 90/20 (step 0->2 at L1807), L1997: 90/1 (OFF at L1845).
-       (n) Replay of that exact per-window skip sequence on both the 3-tier ladder (FULL->LITE->CHEAP->OFF) and the
-           2-step ladder to OFF (LITE->CHEAP->OFF, same 2-step shape as the 2.36 ladder FULL->CHEAP->OFF): at most one
-           busy step down, never OFF.
-       (o) CUSA10249 steady 45 skips per 90 built frames in every window (both 2-step and 3-tier ladders): still reaches
+       (n) Replay of that exact per-window skip sequence on the ladder FULL->LITE->OFF, the shape it had on the console: at most
+           one busy step down, never OFF. ONETIER: the second run from LITE is gone with LITE->CHEAP; from LITE the only step is
+           OFF, on the vectors now as on the own flow since NOCHEAP.
+       (o) steady, 45 skips per 90 built frames in every window (from FULL and from LITE): still reaches
            OFF, probes up after 15 s, fails probe -> 2nd OFF (classic memo count). */
     {
         /* (o) CUSA10249 steady 45 skips per 90 built frames (45 alternating pairs + 45 clean per window when FG runs) */
@@ -1126,7 +1122,7 @@ int main(int argc, char **argv)
             canvas_forget_pool();
             arm_std_mv();
             while (cv_samples != 0u) gb_frame(0, 33367u);
-            if (ladder == 1) (void)cv_gov_down(CV_GOV_LITE, sim_now);   /* 2-step ladder to OFF: LITE -> CHEAP -> OFF */
+            if (ladder == 1) (void)cv_gov_down(CV_GOV_LITE, sim_now);
             uint32_t off0 = cv_gov_busy_off_n, probes = 0u, built_in_win = 0u;
             uint64_t ts = sim_now, t_off1 = 0ull, t_probe = 0ull, t_off2 = 0ull;
             for (int k = 0; k < 40000 && cv_gov_busy_off_n - off0 < 2u; k++) {
@@ -1143,16 +1139,15 @@ int main(int argc, char **argv)
                 if (!t_off2 && cv_gov_busy_off_n - off0 == 2u) t_off2 = sim_now - ts;
             }
             printf("govbusy7 o%d (%s, 45/90): OFF 1 %.1f s, probe %.1f s, OFF 2 (memo) %.1f s, probes %u\n", ladder,
-                   ladder == 0 ? "3-tier" : "2-step-to-OFF", t_off1 / 1e6, t_probe / 1e6, t_off2 / 1e6, probes);
+                   ladder == 0 ? "from FULL" : "from LITE", t_off1 / 1e6, t_probe / 1e6, t_off2 / 1e6, probes);
             ASSERT(t_off1 && probes >= 1u && t_off2 && cv_gov_busy_off_n - off0 == 2u);
         }
         static const unsigned c411_skips[6] = { 0u, 0u, 0u, 0u, 20u, 1u };   /* L1610, L1655, L1710, L1772, L1827, L1997 */
         int n_ok = 1;
-        for (int ladder = 0; ladder < 2; ladder++) {
+        {
             canvas_forget_pool();
             arm_std_mv();
             while (cv_samples != 0u) gb_frame(0, 33367u);   /* align to PASSES window start */
-            if (ladder == 1) (void)cv_gov_down(CV_GOV_LITE, sim_now);   /* 2-step ladder to OFF: LITE -> CHEAP -> OFF */
             uint32_t start_t = cv_gov_tier, off0 = cv_gov_busy_off_n, max_t = start_t, down_steps = 0u;
             for (unsigned w = 0u; w < 6u; w++) {
                 unsigned m = c411_skips[w];
@@ -1221,8 +1216,7 @@ int main(int argc, char **argv)
                 if (cv_gov_tier > tp) down_steps++;
                 if (cv_gov_tier > max_t) max_t = cv_gov_tier;
             }
-            printf("govbusy7 n%d (%s): start %u -> max %u -> end %u, down_steps %u, busy OFFs %u\n", ladder,
-                   ladder == 0 ? "3-tier" : "2-step-to-OFF", start_t, max_t, cv_gov_tier, down_steps,
+            printf("govbusy7 n: start %u -> max %u -> end %u, down_steps %u, busy OFFs %u\n", start_t, max_t, cv_gov_tier, down_steps,
                    cv_gov_busy_off_n - off0);
             if (!(down_steps <= 1u && cv_gov_busy_off_n == off0 && max_t <= start_t + 1u && max_t < CV_GOV_OFF)) n_ok = 0;
         }
@@ -1231,19 +1225,19 @@ int main(int argc, char **argv)
 
     /* GOVBUSY (console 2026-11-27 CUSA10249, auto-20261127-222600): on the cheapest generating tier a strict busy-skip
        alternation (every second flip ours still on the GPU) made every built frame cold: real copies only, 36 flips/s.
-       (a) 30 fps, CHEAP, strict alternation -> OFF within 24 frames, the FG-off notice counter once;
+       (a) 30 fps, LITE (ONETIER: the cheapest, it was CHEAP), strict alternation -> OFF within 24 frames, the FG-off notice counter once;
        (b) one skip per two built frames -> never;
        (c) OFF -> 15 s on time -> probe up; skips at once again -> OFF, the pause doubling: bounded tier changes / 600 s;
-       (d) a 60 fps title and pc-lite: the same decision as before (their cheaper tier of CHEAP / FULL already is OFF) */
+       (d) a 60 fps title and pc-lite: the same decision as before (their cheaper tier of LITE / FULL already is OFF) */
     {
         canvas_forget_pool();
         arm_std_mv();
-        (void)cv_gov_down(CV_GOV_CHEAP, sim_now);
+        (void)cv_gov_down(CV_GOV_LITE, sim_now);
         log_clear();
         uint32_t off0 = cv_gov_busy_off_n;
         int k = 0;
         for (; k < 200 && cv_gov_tier != CV_GOV_OFF; k++) gb_frame(k & 1, 33367u);
-        printf("govbusy a: CHEAP, strict alternation -> tier %u after %d frames, busy-off notices %u\n", cv_gov_tier, k,
+        printf("govbusy a: LITE, strict alternation -> tier %u after %d frames, busy-off notices %u\n", cv_gov_tier, k,
                cv_gov_busy_off_n - off0);
         ASSERT(cv_gov_tier == CV_GOV_OFF && k <= 24 && cv_gov_busy_off_n == off0 + 1u && cv_gov_is60 == 0u &&
                seen("FG off, a probe up after the pause"));
@@ -1265,30 +1259,30 @@ int main(int argc, char **argv)
         printf("govbusy c: 600 s of alternation whenever FG runs: %u probes, %llu tier changes, tier %u, notices %u\n",
                probes, gb_changes, cv_gov_tier, cv_gov_busy_off_n - off0);
         ASSERT(probes >= 2u && probes <= 6u && gb_changes <= 12u && growing && cv_gov_busy_off_n - off0 >= probes && cv_gov_busy_off_n - off0 <= probes + 1u);
-        /* (b) one skip per two built frames on CHEAP: the leaky count never reaches the step */
+        /* (b) one skip per two built frames on LITE: the leaky count never reaches the step */
         canvas_forget_pool();
         arm_std_mv();
-        (void)cv_gov_down(CV_GOV_CHEAP, sim_now);
+        (void)cv_gov_down(CV_GOV_LITE, sim_now);
         log_clear();
         off0 = cv_gov_busy_off_n;
         for (k = 0; k < 900; k++) gb_frame(k % 3 == 2, 33367u);
-        printf("govbusy b: CHEAP, one skip per two built frames, 900 frames: tier %u\n", cv_gov_tier);
+        printf("govbusy b: LITE, one skip per two built frames, 900 frames: tier %u\n", cv_gov_tier);
         ASSERT(cv_gov_tier != CV_GOV_OFF && cv_gov_busy_off_n == off0 && !seen("FG off, a probe"));   /* on time: probes up */
-        /* (d) 60 fps: CHEAP -> OFF by the busy rule as before; pc-lite: FULL -> OFF as before */
+        /* (d) 60 fps: LITE -> OFF by the busy rule as before; pc-lite: FULL -> OFF as before */
         canvas_forget_pool();
         arm_std_mv();
         for (k = 0; k < 48; k++) run_one(16683u, 1800u, 2000u, 0.f);
         ASSERT(cv_gov_is60 == 1u);
-        (void)cv_gov_down(CV_GOV_CHEAP, sim_now);
+        (void)cv_gov_down(CV_GOV_LITE, sim_now);
         for (k = 0; k < 200 && cv_gov_tier != CV_GOV_OFF; k++) gb_frame(k & 1, 16683u);
-        ASSERT(cv_gov_tier == CV_GOV_OFF && cv_gov_cheaper(CV_GOV_CHEAP) == CV_GOV_OFF);
+        ASSERT(cv_gov_tier == CV_GOV_OFF && cv_gov_cheaper(CV_GOV_LITE) == CV_GOV_OFF);
         {
             int lite0 = g_cv_lite;
             g_cv_lite = 3; cv_gov_is60 = 0u;
             ASSERT(cv_gov_cheaper(CV_GOV_FULL) == CV_GOV_OFF && cv_gov_dearer(CV_GOV_OFF) == CV_GOV_FULL);
             g_cv_lite = lite0;
         }
-        printf("govbusy d: 60 fps CHEAP -> OFF after %d frames (as before); pc-lite FULL <-> OFF list unchanged\n", k);
+        printf("govbusy d: 60 fps LITE -> OFF after %d frames (as before); pc-lite FULL <-> OFF list unchanged\n", k);
     }
 
     /* GOVBUSY4: generation that yields only copies without busy skips (tester logs beta14). Windows are replayed from
@@ -1494,7 +1488,7 @@ int main(int argc, char **argv)
        (a) Replay of owner_1201_00207b L1391..1878 on route 0 -> never tier 2, at most tier 1, probes 1 -> 0.
        (b) GPU-busy burst on route 0 -> 0 -> 1, never 2, never OFF, probes back 1 -> 0.
        (c) Steady busy (CUSA10249 45/90 skips) on route 0 -> 0 -> 1 -> OFF -> probe 3 -> 1 -> 2nd OFF (memo), never 2.
-       (d) Vector title (route 1) still reaches tier 2 unchanged; losing vectors falls back 2 -> 1 (0 warm CHEAP). */
+       (d) ONETIER: a vector title has the same ladder; losing the vectors keeps tier 1 and its order (0 warm CHEAP). */
     {
         /* (a) owner_1201_00207b L1391..1878 segment replay on route 0 */
         canvas_forget_pool();
@@ -1588,25 +1582,25 @@ int main(int argc, char **argv)
         ASSERT(!(seen_t & (1u << CV_GOV_CHEAP)) && t_off1 && probes >= 1u && probe_to == CV_GOV_LITE && t_off2 &&
                cv_gov_busy_off_n - off0 == 2u);
 
-        /* (d) Vector title (route 1) still reaches tier 2; losing vectors falls back 2 -> 1 (0 warm CHEAP); back -> 2 */
+        /* (d) ONETIER: a vector title stops at tier 1 as well (it went on to 2 here); losing the vectors keeps tier 1 (0 warm CHEAP) */
         canvas_forget_pool();
         arm_std_mv();
-        gov_cost(42000u, 38000u, 33367u, 33367u);
+        gov_cost(42000u, 33367u, 33367u, 33367u);
         gs_clear();
-        while (cv_gov_tier != CV_GOV_CHEAP) { ASSERT(gs_frames < 5u * GOV_LONG_F); run_cost(); }
-        ASSERT(cv_gov_tier == CV_GOV_CHEAP && cv_gov_route_id == 1u);
-        V.ok = 0;   /* vectors lost mid-session while on tier 2 */
+        while (cv_gov_tier != CV_GOV_LITE) { ASSERT(gs_frames < 5u * GOV_LONG_F); run_cost(); }
+        ASSERT(cv_gov_tier == CV_GOV_LITE && cv_gov_route_id == 1u);
+        V.ok = 0;   /* vectors lost mid-session while on tier 1 */
         cheap_n = 0u;
         for (int i = 0; i < 6; i++) {
             ASSERT(run_one(33367u, 2800u, 6000u, 0.f) > 0u);
             if (cv_pend_order == cv_cheap_order) cheap_n++;
         }
-        printf("nocheap d (vector tier 2 -> vectors lost): tier=%u route=%u cheap_frames=%u\n",
+        printf("nocheap d (vector tier 1 -> vectors lost): tier=%u route=%u cheap_frames=%u\n",
                cv_gov_tier, cv_gov_route_id, cheap_n);
         ASSERT(cv_gov_route_id == 0u && cv_gov_tier == CV_GOV_LITE && cheap_n == 0u && cv_pend_order == cv_lite_order);
-        V.ok = 1;   /* vectors confirmed again -> full 0/1/2 ladder restored */
+        V.ok = 1;   /* vectors confirmed again: the same ladder */
         for (int i = 0; i < 6; i++) run_one(33367u, 5300u, 6000u, 0.f);
-        ASSERT(cv_gov_route_id == 1u && cv_gov_cheaper(CV_GOV_LITE) == CV_GOV_CHEAP);
+        ASSERT(cv_gov_route_id == 1u && cv_gov_cheaper(CV_GOV_LITE) == CV_GOV_LITE);
     }
 
     printf("C governor unit, own-flow tiers (FULL/LITE/CHEAP), warm transitions & F1/F2 checks passed (F1: measurement "
@@ -1747,16 +1741,14 @@ def main() -> None:
 
     nc_log = SCAN_DIR / "owner_1201_00207b/probe.log"
     if nc_log.exists():
-        # NOCHEAP (a): verbatim FTRACE replay of owner_1201_00207b L1353..1878 (incl. 48 OFF frames @ 30.2 fps at L1391..1402)
+        # NOCHEAP (a): verbatim FTRACE replay of owner_1201_00207b L1353..1878 (incl. 48 OFF frames @ 30.2 fps at L1391..1402).
+        # 24.12: FULL is left when it is late beyond felt and the noise, a little later than on that console, so the 48 frames come where this
+        # governor asks for them, not at their line in the log
         nc_lines = nc_log.read_text(encoding="utf-8", errors="replace").splitlines()
         nc_rows: list[tuple[int, int, int, int, int]] = []
         t_ms = 100000
         for idx in range(1352, 1879):
             ln = nc_lines[idx]
-            if idx == 1391:
-                for _ in range(48):
-                    t_ms += 33
-                    nc_rows.append((t_ms, 33113, 0, 10, 0))
             m = re.match(r"^FTRACE\s+(\d+)\s+\|(.*)$", ln)
             if not m:
                 continue
@@ -1767,8 +1759,12 @@ def main() -> None:
                     if 4000 <= dh <= 100000:
                         t_ms += max(1, dh // 1000)
                         nc_rows.append((t_ms, dh, 4400, 10, 0))
-        payload_nc = "\n".join(f"{a} {b} {c} {d} {e}" for a, b, c, d, e in nc_rows) + "\n"
-        ev_nc = run_lli(bc, ["--stdin", "--novec"], inp=payload_nc).splitlines()
+        def play_nc(rows: list[tuple[int, int, int, int, int]]) -> list[str]:
+            return run_lli(bc, ["--stdin", "--novec"], inp="\n".join(" ".join(map(str, r)) for r in rows) + "\n").splitlines()
+        t_ask = next(int(e.split()[1]) for e in play_nc(nc_rows) if "tier=0->3" in e)
+        nc_rows = ([r for r in nc_rows if r[0] <= t_ask] + [(t_ask + 33 * k, 33113, 0, 10, 0) for k in range(1, 49)] +
+                   [(r[0] + 33 * 48, *r[1:]) for r in nc_rows if r[0] > t_ask])
+        ev_nc = play_nc(nc_rows)
         tiers_hit = set()
         for line in ev_nc:
             ta, tb = (int(x) for x in re.search(r"tier=(\d)->(\d)", line).groups())

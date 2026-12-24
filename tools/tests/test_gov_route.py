@@ -5,7 +5,7 @@ The real cv_gov_route and cv_gov_sample run closed loop, with frame times per so
  - each source has its own tier: one that was never judged starts on FULL, whatever the other one was found to cost
  - back on a source, its tier is there again, without another window without FG
  - a few frames of the other source between change nothing: no tier, no window, no trial starts again
- - without vectors never CHEAP, from the first frame on
+ - never CHEAP, on neither source (ONETIER: it runs the passes of LITE on the vectors)
  - a reset forgets both
 """
 import os
@@ -91,16 +91,16 @@ MAIN = r"""
         printf("%s", logbuf);
         ASSERT(seen("trial of tier 1: 39.") || seen("trial of tier 1: 40."));
     }
-    /* CHEAP belongs to the vectors: LITE for the first frame without them, CHEAP again behind it, FULL for an own flow never judged */
+    /* LITE of the vectors for the first frames without them too, FULL for an own flow never judged. ONETIER: it was CHEAP on the vectors here */
     fresh(16683u, 1u, 1u);
-    own(1u, 42000u, 38000u, 33367u, 33367u); own(0u, 33367u, 33367u, 33367u, 33367u);
-    play(30, 0); ASSERT(cv_gov_tier == CV_GOV_CHEAP);
+    own(1u, 42000u, 33367u, 33367u, 33367u); own(0u, 33367u, 33367u, 33367u, 33367u);
+    play(14, 0); ASSERT(cv_gov_tier == CV_GOV_LITE && !(tiers >> CV_GOV_CHEAP & 1u));
     one(0u); ASSERT(cv_gov_tier == CV_GOV_LITE); one(0u); ASSERT(cv_gov_tier == CV_GOV_LITE);
-    one(1u); ASSERT(cv_gov_tier == CV_GOV_CHEAP);
+    one(1u); ASSERT(cv_gov_tier == CV_GOV_LITE);
     src = 0u; play(2, 0); ASSERT(cv_gov_tier == CV_GOV_FULL && !(tiers >> CV_GOV_OFF & 1u));
-    src = 1u; play(2, 0); ASSERT(cv_gov_tier == CV_GOV_CHEAP);
-    /* a step down on the vectors, then a frame without them: never CHEAP there */
-    (void)cv_gov_down(CV_GOV_CHEAP, sim_now); one(0u); ASSERT(cv_gov_tier == CV_GOV_LITE); one(1u); ASSERT(cv_gov_tier == CV_GOV_CHEAP);
+    src = 1u; play(2, 0); ASSERT(cv_gov_tier == CV_GOV_LITE);
+    /* a CHEAP from elsewhere (the pin, the 60 -> 120 regime) does not outlive a frame of the other source */
+    (void)cv_gov_down(CV_GOV_CHEAP, sim_now); one(0u); ASSERT(cv_gov_tier == CV_GOV_LITE); one(1u); ASSERT(cv_gov_tier == CV_GOV_LITE);
 
     /* the real build: vectors on FULL, a few frames of the own flow come too late for the game's next flip and step the own flow down.
        The vectors stay on FULL */

@@ -610,7 +610,10 @@ static uint32_t cv_samples, cv_copies, cv_rate;
    Up: on a cheaper tier on time for 15 s (doubling after a failed probe, up to 240 s), one tier up on probe, judged
    block by block against the tier below by the same harm rule (back as soon as it is significant), kept after its first
    long window. A cheaper tier measured as "the game's own load" probes up at once and then on the same pause while that
-   verdict holds: CHEAP stays only while generation is the cause (review S2). */
+   verdict holds: the cheaper tier stays only while generation is the cause (review S2).
+   Since 24.12: there is one tier below FULL (ONETIER; CHEAP is left to ROOM60). Where FULL has the better picture (cv_gov_pic_lost) the
+   tier below stays when the pairs are on time with it, nothing else counts; it is not tried when that is known not to be (KNOWN), and
+   after its first trial at x2 without a window without FG (DIRECT). */
 enum { CV_GOV_FULL = 0u, CV_GOV_LITE = 1u, CV_GOV_CHEAP = 2u, CV_GOV_OFF = 3u, CV_GOV_WIN = 24u, CV_GOV_VB_US = 16683u,
        CV_GOV_LONG = 4u, CV_GOV_OFFW = 2u, CV_GOV_FELT_DIV = 24u };
 #define CV_GOV_MEAS_GAP_US 30000000ull   /* the shortest time between two windows without generation */
@@ -748,7 +751,7 @@ static uint32_t cv_gov_slk[CV_GOV_LONG];  /* the median GPU slack of the blocks 
    tier below a probe, the game's own load at its verdict, the tier a trial stepped from; *_v: variance (us^2) */
 static int32_t cv_gov_before, cv_gov_off_ex, cv_gov_base, cv_gov_verdict, cv_gov_from_ex;
 static uint64_t cv_gov_before_v, cv_gov_off_v, cv_gov_base_v, cv_gov_from_v;
-static uint64_t cv_gov_down_t, cv_gov_meas_t, cv_gov_ok_t, cv_gov_susp_t;
+static uint64_t cv_gov_down_t, cv_gov_meas_t, cv_gov_ok_us, cv_gov_susp_t;   /* ok_us: time on time on the tier, for the probe up */
 /* PACEFIX: the time our pacer held the game in the hook on its last FG frame (us; written by the game thread in
    main.c after the pace wait, pre- or post-submit), its per-frame ring and the median of every block. A window where
    the pacer holds the game for half the period or more is a pacing cost, not a GPU one: the game waited for our
@@ -860,7 +863,7 @@ static uint32_t cv_gov_med24(const uint32_t *in, uint32_t *p25_out)
 }
 static void cv_gov_clear_win(void)
 {
-    cv_gov_n = cv_gov_pos = cv_gov_hold = cv_gov_busy = cv_gov_nblk = 0u; cv_gov_ok_t = 0ull;
+    cv_gov_n = cv_gov_pos = cv_gov_hold = cv_gov_busy = cv_gov_nblk = 0u; cv_gov_ok_us = 0ull;
 }
 /* a window without FG, or the fresh window of its tier behind it, that comes to no result says so */
 static void cv_gov_give_up(const char *why)
@@ -877,6 +880,7 @@ static volatile uint32_t cv_gov_nm_cap;   /* MULTCAP, below: 0: none, 1: x2 */
 typedef struct { uint32_t tier, bound, backoff, meas_backoff, kept_up, ceil, gap_tier; int32_t verdict, ceil_off, net_late; uint64_t gap_us; } cv_gov_src_t;
 #define CV_GOV_SRC_NEW { .tier = CV_GOV_FULL, .kept_up = 4u, .ceil = 4u, .gap_tier = 4u }
 static cv_gov_src_t cv_gov_srcs[2] = { CV_GOV_SRC_NEW, CV_GOV_SRC_NEW };
+static uint32_t cv_gov_said;       /* KNOWN: "not tried" is in the log, until a trial or a reset */
 static uint64_t cv_gov_busy_t;     /* the last step down for a frame of ours that was still on the GPU at the next flip */
 static uint32_t cv_gov_net;        /* NETPICTURE (cv_gov_net_lost): vector frames until "this title has the net" is forgotten; canvas_build */
 static int32_t cv_gov_net_late;    /* how late FULL is where a tier with a poorer picture was late as well (us), 0: none was, -1: its next late window tells.
@@ -887,7 +891,7 @@ static void cv_gov_reset(void)
 {
     cv_gov_srcs[0] = cv_gov_srcs[1] = (cv_gov_src_t)CV_GOV_SRC_NEW; cv_gov_src_n = 0u;
     cv_gov_give_up("the governor starts again");
-    cv_gov_nm_cap = 0u; cv_gov_net_late = 0; cv_gov_busy_t = 0ull;
+    cv_gov_nm_cap = 0u; cv_gov_net_late = 0; cv_gov_busy_t = 0ull; cv_gov_said = 0u;
     if (cv_gov_own60_was) {   /* HFR60T: the end of the regime, or a reset inside it (canvas set up again): the tier of this
                                  phase is kept, not the one of an older phase (review of the lead, 22.12) */
         cv_gov_own60_tier = cv_gov_meas ? cv_gov_meas_tier : cv_gov_probing ? cv_gov_trial_from : cv_gov_tier;
@@ -947,7 +951,7 @@ static uint32_t cv_gov_down(uint32_t next, uint64_t now)
 static uint32_t cv_gov_route_id;
 /* NOCHEAP (owner decision 2026-12-01): frames without confirmed game vectors (route 0; confirmed game vectors,
    confirmed cam_mv / egomo bound to the game-vector slot, pc-lite and c2 are route 1) use only tier 0 and tier 1
-   (ladder 0 -> 1 -> OFF); tier 2 (own-flow CHEAP) stays off on route 0 and unchanged on route 1. */
+   (ladder 0 -> 1 -> OFF); route 1 too (ONETIER). */
 static int cv_gov_no_vec(void)
 {
     return cv_gov_route_id == 0u;
@@ -960,8 +964,7 @@ static int cv_gov_net_lost(void)   /* below FULL there is no net now */
     return cv_gov_net && !cv_gov_no_vec() && !cv_gov_own60_was && g_cv_lite < 3;
 }
 /* C236T2 / NOCHEAP: on frames without confirmed game vectors (route 0) when the 2.36 tier can run, tier 0 (FULL) runs
-   the 2.36 passes, tier 1 (LITE) runs own-flow LITE (cv_lite_order), then OFF where OFF is a tier (60 fps / busy).
-   Route 1 (confirmed game vectors, cam_mv / egomo, pc-lite, c2) keeps FULL, LITE, CHEAP unchanged. */
+   the 2.36 passes, tier 1 (LITE) runs own-flow LITE (cv_lite_order), then OFF where OFF is a tier (60 fps / busy). */
 static int cv_gov_c236_route(void)
 {
 #if CV_C236
@@ -978,11 +981,25 @@ static int cv_gov_pic_lost(void)
     if (!cv_gov_no_vec()) return cv_gov_net_lost();
     return !cv_gov_is60 && !cv_gov_own60_was && g_cv_lite < 3 && !(cv_gov_n_mids == 1u && cv_gov_c236_route());
 }
-/* the next cheaper tier this mode has, or the same tier when there is none: pc-lite has full and off only, route 0
-   (no confirmed game vectors) has 0 -> 1 -> off, and off is a tier for the late-frame rule only at 60 fps / pc-lite */
+/* KNOWN: what the tier below FULL can take off the period at most, by motion source and generated frames (us): the canvas time it saved
+   or the gain its trial measured with the noise on top, the larger one. 0: not tried yet, then it is no more than all of FULL's canvas.
+   Later than that and FULL is late on the tier below as well: no trial, the player would see one with a known end (all logs 2026-12-24:
+   30 of 152 trials, one of them ended on time, faster than without FG: another scene) */
+static uint32_t cv_gov_save[2][4];
+static int cv_gov_known_late(int32_t ex, int32_t felt, int32_t most, uint32_t gpu_us)
+{
+    uint32_t s = cv_gov_save[cv_gov_route_id][cv_gov_n_mids & 3u];
+    if (!s) s = cv_rate ? gpu_us : 0x7FFFFFFFu;   /* no measured time: nothing is known */
+    if (most >= 0 && s > (uint32_t)most) s = (uint32_t)most;
+    return cv_gov_pic_lost() && (int64_t)ex - (int64_t)s >= felt;
+}
+/* the next cheaper tier this mode has, or the same tier when there is none: pc-lite has full and off only, the others
+   0 -> 1 -> off, and off is a tier for the late-frame rule only at 60 fps / pc-lite. ONETIER: tier 2 is the own flow's CHEAP
+   (ROOM60 only). On the game's vectors it runs the passes of tier 1 (canvas_build: gov_gather, F1q on both): a second trial of
+   the same thing, 4.8 s without the net where 0.8 tell (console 2026-12-24, x3) */
 static uint32_t cv_gov_cheapest(void)
 {
-    return g_cv_lite >= 3 ? CV_GOV_FULL : cv_gov_no_vec() && !cv_gov_own60_was ? CV_GOV_LITE : CV_GOV_CHEAP;
+    return g_cv_lite >= 3 ? CV_GOV_FULL : !cv_gov_own60_was ? CV_GOV_LITE : CV_GOV_CHEAP;
 }
 static uint32_t cv_gov_cheaper(uint32_t t)
 {
@@ -999,9 +1016,7 @@ static uint32_t cv_gov_busy_next(void)   /* GOVBUSY: for our frame still on the 
 /* the next dearer tier (a probe up): the inverse of cv_gov_cheaper */
 static uint32_t cv_gov_dearer(uint32_t t)
 {
-    if (t == CV_GOV_OFF && g_cv_lite >= 3) return CV_GOV_FULL;
-    if (t == CV_GOV_OFF && cv_gov_no_vec()) return cv_gov_cheapest();
-    if (t == CV_GOV_CHEAP && cv_gov_no_vec()) return CV_GOV_LITE;
+    if (t == CV_GOV_OFF) return cv_gov_cheapest();
     return t > CV_GOV_FULL ? t - 1u : t;
 }
 /* The motion source of the finished frame: 0 the own flow, 1 anything else (game vectors, pc-lite, c2). They run other passes:
@@ -1013,7 +1028,7 @@ static uint32_t cv_gov_dearer(uint32_t t)
    a probe on the tier below, a trial down on the cheaper tier (the one it started from was measured too dear) */
 static uint32_t cv_gov_rule_tier(void)   /* C236T2 / NOCHEAP: the tier for a frame of this source while the verdict says cv_gov_tier */
 {
-    if (!cv_gov_no_vec() || cv_gov_own60_was) return cv_gov_tier;   /* ROOM60: the room decides, CHEAP is a tier without vectors too */
+    if (cv_gov_own60_was) return cv_gov_tier;   /* ROOM60: the room decides, CHEAP is a tier there */
     if ((cv_gov_tier == CV_GOV_LITE || cv_gov_tier == CV_GOV_CHEAP) && !cv_gov_c236_dear && cv_gov_c236_route()) return CV_GOV_FULL;
     return cv_gov_tier == CV_GOV_CHEAP ? (uint32_t)CV_GOV_LITE : cv_gov_tier;
 }
@@ -1253,7 +1268,7 @@ static int cv_gov_room_step(uint64_t now, uint32_t gpu_med)
         lg("CANVAS: budget governor: room: %u us between the game's work and its refresh, tier %u needs %u: tier %u -> %u\n",
            s.low, up, need, t, up);
     }
-    cv_gov_ok_t = 0ull;
+    cv_gov_ok_us = 0ull;
     return 1;
 }
 static void cv_gov_sample(uint64_t now, uint32_t dt_us, uint32_t gpu_us, uint32_t slack_us)
@@ -1321,7 +1336,7 @@ static void cv_gov_sample(uint64_t now, uint32_t dt_us, uint32_t gpu_us, uint32_
     uint32_t goal_us = cv_gov_goal_us(vb_us, cv_fill60 ? 1u : mult, lock);   /* FREE60: a real frame may take every refresh */
     if (vb_cls == 60u && nm_gov == 1u) {
         if (p25 < (CV_GOV_VB_US * 3u) / 2u) cv_gov_is60 = 1u;
-        else if (cv_gov_tier >= (cv_gov_no_vec() ? CV_GOV_LITE : CV_GOV_CHEAP) && p25 >= (CV_GOV_VB_US * 7u) / 4u) cv_gov_is60 = 0u;
+        else if (cv_gov_tier >= CV_GOV_LITE && p25 >= (CV_GOV_VB_US * 7u) / 4u) cv_gov_is60 = 0u;
     } else {
         t60_us = (vb_us >= 12000u) ? vb_us : (2u * vb_us);
         t30_us = (ps_gov > 2u) ? (ps_gov * vb_us) : ((nm_gov > 1u && vb_us < 12000u) ? (3u * vb_us) : (2u * t60_us));
@@ -1330,7 +1345,7 @@ static void cv_gov_sample(uint64_t now, uint32_t dt_us, uint32_t gpu_us, uint32_
         uint32_t hi_thr = t60_us + (t30_us - t60_us) / 2u;
         uint32_t lo_thr = t60_us + ((t30_us - t60_us) * 3u) / 4u;
         if (p25 < hi_thr) cv_gov_is60 = 1u;
-        else if (cv_gov_tier >= (cv_gov_no_vec() ? CV_GOV_LITE : CV_GOV_CHEAP) && p25 >= lo_thr) cv_gov_is60 = 0u;
+        else if (cv_gov_tier >= CV_GOV_LITE && p25 >= lo_thr) cv_gov_is60 = 0u;
     }
     if (cv_gov_tier == CV_GOV_OFF && goal_us > t60_us) {   /* x3, x4, 60 Hz: over the goal is no change to the 60 fps class */
         uint32_t s24 = 0u;
@@ -1475,6 +1490,8 @@ static void cv_gov_sample(uint64_t now, uint32_t dt_us, uint32_t gpu_us, uint32_
         uint32_t up = cv_gov_tier;
         int back = late && cv_gov_harm(ex - cv_gov_base, felt, vm, cv_gov_base_v) &&
                    !(cv_gov_trial_from == CV_GOV_OFF && cv_gov_off_us && cv_gov_worth((uint32_t)((int32_t)t_nat + ex), cv_gov_off_us, mult, vb_us));
+        /* the better picture goes when it is late beyond felt and the noise (as below, where FULL is left) */
+        if (up == CV_GOV_FULL && cv_gov_pic_lost() && !cv_gov_harm(ex - felt, 0, vm, 0u)) back = 0;
         if (!back && nb < CV_GOV_LONG) return;
         cv_gov_probing = 0u;
         if (back) { cv_gov_tier = cv_gov_trial_from; if (cv_gov_backoff < 4u) cv_gov_backoff++; cv_gov_kept_up = 4u; }
@@ -1511,7 +1528,12 @@ static void cv_gov_sample(uint64_t now, uint32_t dt_us, uint32_t gpu_us, uint32_
         int pays = picked && !cv_gov_hfr60_on ? cv_gov_shows((uint32_t)((int32_t)t_nat + with), off_own, mult, vb_us) :
                    cv_gov_off_us && cv_gov_worth((uint32_t)((int32_t)t_nat + with), cv_gov_off_us, mult, vb_us);
         if (pays && (next == CV_GOV_OFF || next == t)) ours = 0;
-        if (nb < CV_GOV_LONG && !held && (!(ours && nb >= CV_GOV_OFFW) || wait_gain)) return;
+        /* late beyond felt and 2 standard errors is an answer from the first block on where the tier has to be on time: on 344 windows of
+           24 frames of a tier that was on time never, on one 9 ms late always (console 2026-12-24) */
+        int net = kind == 2u && cv_gov_pic_lost();
+        if (net && next == t && !late) ours = 0;   /* on time is what it takes. 29.3 fps are, also when a window without FG read 30.7 (27.5 on FULL) */
+        int lost = net && late && (!ours || (next == t && harm <= 4 * felt)) && cv_gov_harm(ex - felt, 0, vm, 0u);
+        if (nb < CV_GOV_LONG && !held && !lost && (!(ours && nb >= CV_GOV_OFFW) || wait_gain)) return;
         cv_gov_trial = 0u;
         /* PACEFIX: the period stretched while our pacer held the game half of it in the hook: the game waited for us
            on the CPU, not for our GPU work - a pacing cost. Logged, no step (a trial down goes back up: the cheaper
@@ -1544,8 +1566,17 @@ static void cv_gov_sample(uint64_t now, uint32_t dt_us, uint32_t gpu_us, uint32_
            measurably faster than the tier it came from (gain >= felt and >= 2 SE); if the trial did not help, go back
            to cv_gov_trial_from at once and treat the load as not ours for this episode. With a poorer picture faster is not
            enough (NETPICTURE): it is on time or FULL comes back, also in a game that is late without FG */
-        int net = kind == 2u && cv_gov_pic_lost(), keep = helped && !net;
-        int fits = kind == 2u && !ours && ((harm < felt && !(net && late)) || keep);
+        if (kind == 2u) {   /* KNOWN */
+            int32_t gpu = (int32_t)cv_gov_full_gpu - (int32_t)gpu_med, most = gain + (int32_t)cv_gov_isqrt(4u * (cv_gov_from_v + vm));
+            if (most < gpu) most = gpu;
+            cv_gov_save[cv_gov_route_id][nm_gov & 3u] = most > 0 ? (uint32_t)most : 1u;
+        }
+        /* KNOWN: our cost, and the tier below would be late too. It cannot take off more than FG costs at all. Not when every tier may be
+           too dear (all_dear): the trial decides that */
+        int known = ours && kind == 3u && next != t && !cv_gov_is60 && harm <= 4 * felt && cv_gov_known_late(with, felt, harm, gpu_med);
+        if (known) { ours = 0; cv_gov_net_late = with; }
+        int keep = helped && !net;
+        int fits = kind == 2u && !ours && (net ? !late : harm < felt || keep);
         int all_dear = kind == 2u && ours && next == t && !helped && harm > 4 * felt && !cv_gov_vpend;
         int revert = kind == 2u && !fits && !(ours && next != t) && !(ours && keep) && !all_dear;
         if (ours && (next == CV_GOV_OFF || (next == t && (kind == 3u || keep)))) {
@@ -1599,7 +1630,7 @@ static void cv_gov_sample(uint64_t now, uint32_t dt_us, uint32_t gpu_us, uint32_
                "%d us of the period (felt from %d us, noise %u us): %s, tier %u\n", kind == 3u ? "measured" : "trial of", t,
                fps / 10u, fps % 10u, nd, nb * CV_GOV_WIN, cv_gov_off10(t_nat) / 10u,
                cv_gov_off10(t_nat) % 10u, cv_gov_off_goal ? "are its pairs made for" : "without FG", harm, felt, cv_gov_isqrt(4u * (vm + cv_gov_off_v)),
-               fits ? "fits" : pays && !ours && harm >= felt ? "kept, the pairs show a quarter more frames than the game alone" : !ours ? (cv_gov_dearer(t) != t
+               fits ? "fits" : known ? "our cost, and one tier down the pairs are late as well (no step)" : pays && !ours && harm >= felt ? "kept, the pairs show a quarter more frames than the game alone" : !ours ? (cv_gov_dearer(t) != t
                         ? "the game's own load (probe one tier up after the pause)" : "the game's own load (no step)") :
                cv_gov_trial ? "our cost (one tier down, judged by its first long window)" :
                cv_gov_tier == CV_GOV_OFF ? "our cost (off)" : "our cost (staying on the cheapest tier)", cv_gov_tier);
@@ -1625,22 +1656,35 @@ static void cv_gov_sample(uint64_t now, uint32_t dt_us, uint32_t gpu_us, uint32_
         return;
     }
     if (late && cv_gov_tier != CV_GOV_OFF && slk_max < 5000u) {
-        if (cv_gov_bound != 1u) cv_gov_ok_t = 0ull;
+        if (cv_gov_bound != 1u) cv_gov_ok_us = 0ull;
         if (cv_gov_more == 1u) return;
         cv_gov_susp_t = now;
         if (cv_gov_net_late < 0 && cv_gov_tier == CV_GOV_FULL) cv_gov_net_late = ex;
         int same = cv_gov_net_late && cv_gov_pic_lost() && ex + felt > cv_gov_net_late;   /* no cheaper tier was on time in such a scene */
         uint64_t pause = cv_gov_meas_backoff ? CV_GOV_HOLD_US << (cv_gov_meas_backoff - 1u) : CV_GOV_MEAS_GAP_US;
+        /* FULL is left when it is late beyond felt and the noise: 29.0 fps of 30 on average crossed the line in one window of ten, and the
+           net was out for minutes (console 2026-12-24) */
         int go = since >= (cv_gov_gap_us ? cv_gov_gap_us : CV_GOV_MEAS_GAP_US) &&
-                 (since >= pause || (cv_gov_meas_backoff && ex >= cv_gov_verdict + felt)) && !same;
-        if (go && picked && !cv_gov_hfr60_on) {
+                 (since >= pause || (cv_gov_meas_backoff && ex >= cv_gov_verdict + felt)) && !same &&
+                 (!cv_gov_pic_lost() || cv_gov_harm(ex - felt, 0, vm, 0u));
+        /* DIRECT: at x2 too, once the tier below has had its trial there: whose load it is matters no more, it stays when it is on time. The
+           window without FG is for the first time and where every tier may be too dear */
+        int direct = cv_gov_pic_lost() && !cv_gov_is60 && ex <= 4 * felt && cv_gov_save[cv_gov_route_id][nm_gov & 3u];
+        if (go && ((picked && !cv_gov_hfr60_on) || direct)) {
             /* PICKED: "off" is no answer here, so a window without FG has nothing to tell: the cheaper tier shows at once whether it helps.
                It stays when the pairs are on time with it or it is measurably faster */
             uint32_t next = cv_gov_cheaper(cv_gov_tier);
             if (next == cv_gov_tier || next == CV_GOV_OFF) return;
+            if (cv_gov_known_late(ex, felt, -1, gpu_med) && cv_gov_shows((uint32_t)((int32_t)t_nat + ex), t_nat, mult, vb_us)) {
+                if (!cv_gov_said) lg("CANVAS: budget governor: %u.%u fps on tier %u at x%u (gpu %u us), its pairs are made for %u.%u: tier %u would be late too, "
+                   "not tried\n", fps / 10u, fps % 10u, cv_gov_tier, nm_gov + 1u, gpu_med, 10000000u / t_nat / 10u, 10000000u / t_nat % 10u, next);
+                cv_gov_said = 1u;
+                return;
+            }
             lg("CANVAS: budget governor: %u.%u fps on tier %u for %u frames at x%u (gpu %u us%s), its pairs are made for %u.%u: tier %u is tried\n",
                fps / 10u, fps % 10u, cv_gov_tier, CV_GOV_LONG * CV_GOV_WIN, nm_gov + 1u, gpu_med, gpu_est, 10000000u / t_nat / 10u,
                10000000u / t_nat % 10u, next);
+            cv_gov_said = 0u;
             cv_gov_trial = 2u; cv_gov_trial_from = cv_gov_tier; cv_gov_from_ex = ex; cv_gov_from_v = vm;
             cv_gov_off_ex = 0; cv_gov_off_v = 0u; cv_gov_off_us = 0u; cv_gov_off_goal = 1u;
             cv_gov_tier = next; cv_gov_bound = 0u; cv_gov_meas_t = cv_gov_down_t = now; cv_gov_clear_win(); cv_gov_busy_clear();
@@ -1669,9 +1713,11 @@ static void cv_gov_sample(uint64_t now, uint32_t dt_us, uint32_t gpu_us, uint32_
     int by_room = cv_gov_own60_was && cv_gov_room_on && cv_gov_tier != CV_GOV_OFF && !cv_gov_planned;   /* ROOM60 climbs by the room only */
     int free_up = freed && !late;   /* GOVFREE: worth it on a cheaper tier is on time; from OFF the probe tells */
     if ((ex < felt / 2 || own_up || free_up) && up_t != cv_gov_tier && !by_room) {
-        if (!cv_gov_ok_t) cv_gov_ok_t = now;
+        /* the time on time counts, not an unbroken row of it: a block between the two lines adds nothing and takes nothing (console 2026-12-24:
+           one window 80 us over the line after 11 of 15 s, one after 8, and the net was not asked for again). Late starts anew */
+        cv_gov_ok_us += sum;
         uint64_t need = (freed ? CV_GOV_PROBE_US / 3u : CV_GOV_PROBE_US) << cv_gov_backoff;   /* GOVFREE: its load follows the scene */
-        if (now >= cv_gov_ok_t && now - cv_gov_ok_t >= need && now >= cv_gov_down_t && now - cv_gov_down_t >= need) {
+        if (cv_gov_ok_us >= need && now >= cv_gov_down_t && now - cv_gov_down_t >= need) {
             uint32_t prev = cv_gov_tier;
             cv_gov_tier = cv_gov_dearer(prev); if (cv_gov_bound == 2u) cv_gov_bound = 0u;
             cv_gov_probing = 1u; cv_gov_trial_from = prev; cv_gov_base = ex; cv_gov_base_v = vm;
@@ -1684,7 +1730,7 @@ static void cv_gov_sample(uint64_t now, uint32_t dt_us, uint32_t gpu_us, uint32_
             lg("CANVAS: budget governor: probe tier %u -> %u (%u.%u fps, pause %u s)\n", prev, cv_gov_tier, fps / 10u,
                fps % 10u, (uint32_t)(need / 1000000ull));
         }
-    } else cv_gov_ok_t = 0ull;
+    } else if (late || by_room) cv_gov_ok_us = 0ull;
 }
 #ifndef CV_DEPTH_FG
 #define CV_DEPTH_FG 0u
@@ -2381,7 +2427,7 @@ static void canvas_forget_pool(void)
         __atomic_store_n(&cv_c2_r1_need, 0u, __ATOMIC_RELEASE);
     }
 #endif
-    cv_gov_reset();
+    cv_gov_reset(); memset(cv_gov_save, 0, sizeof(cv_gov_save));   /* other passes may run in the next one */
 #ifdef CV_OTABLE
     cv_own_pend_active = cv_own_pend_tier = cv_own_logged = 0u;
 #endif

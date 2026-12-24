@@ -33,9 +33,10 @@ MAIN = r"""
     /* one scene: hz as the refresh, x(nm + 1), the frame times on tiers 0..2 and without FG */
     #define SCENE(f, l, c, o) do { ft[0] = (f); ft[1] = (l); ft[2] = (c); ft[3] = (o); } while (0)
     static uint32_t ft[4], jit = 250u; static uint64_t off_us, all_us; static uint32_t seen_t;
+    static uint32_t gp = 5000u;                              /* the canvas on tier 0, us; tier 1 takes 3 ms less. The governor reads it (KNOWN) */
     #define PLAY(s) do { uint64_t e_ = sim_now + (uint64_t)(s) * 1000000ull; off_us = all_us = 0; seen_t = 0; \
         while (sim_now < e_) { uint32_t k_ = cv_gov_tier, d_ = ft[k_] + RND(2u * jit) - jit; seen_t |= 1u << k_; \
-            sim_now += d_; all_us += d_; if (k_ == CV_GOV_OFF) off_us += d_; cv_gov_sample(sim_now, d_, 5000u, 10u); } } while (0)
+            sim_now += d_; all_us += d_; if (k_ == CV_GOV_OFF) off_us += d_; cv_gov_sample(sim_now, d_, k_ ? gp - 3000u : gp, 10u); } } while (0)
     #define FRESH(vb, nm) do { canvas_forget_pool(); arm_ownflow(); cv_gov_reset(); cv_gov_route_id = 0u; cv_gov_vb_us = (vb); \
         cv_gov_n_mids = (nm); cv_gov_pair_slots = (nm) + 1u; cv_gov_lock_fps = 0u; cv_gov_hold_now = 0u; log_clear(); } while (0)
 
@@ -141,11 +142,11 @@ MAIN = r"""
     SCENE(18900u, 17600u, 17500u, 12600u); PLAY(40); PLAY(60);
     ASSERT(cv_gov_tier != CV_GOV_OFF && off_us * 20u < all_us);
     /* x3 at 29 fps on every tier against 79 alone. It was "off" until the scene got lighter; x3 was picked (by the player, or by Auto when x2 did
-       not do), so it runs, and the cheaper tier is asked again now and then */
+       not do), so it runs. KNOWN 2026-12-24: 9.5 ms late, all of our canvas takes 5: the cheaper tier is not tried any more */
     FRESH(8342u, 2u);
     cv_gov_hfr60_on = 0;
     SCENE(34500u, 34400u, 34300u, 12600u); PLAY(30);
-    ASSERT(cv_gov_tier != CV_GOV_OFF && off_us == 0 && !cv_gov_off_all && seen("tier 1 is tried"));
+    ASSERT(cv_gov_tier != CV_GOV_OFF && off_us == 0 && !cv_gov_off_all && seen("tier 1 would be late too, not tried") && !(seen_t & 2u));
     SCENE(25026u, 25026u, 25026u, 12600u); PLAY(90); PLAY(20);
     ASSERT(cv_gov_tier != CV_GOV_OFF && off_us == 0);
     cv_gov_hfr60_on = 1;
@@ -178,7 +179,7 @@ MAIN = r"""
     for (uint32_t c = 0; c < 6u; c++) {
         uint32_t nm = c & 1u ? 2u : 3u;
         cv_gov_hfr60_on = 0;                              /* as in the builds that go out */
-        FRESH(8342u, nm);
+        FRESH(8342u, nm); gp = 12000u;                    /* what x4 takes on the own flow there: a lower tier could help */
         if (c == 2u || c == 3u) { cv_gov_n_mids = 1u; cv_gov_pair_slots = 2u; SCENE(16700u, 16700u, 16700u, 16700u); PLAY(10); ASSERT(cv_gov_is60); cv_gov_n_mids = nm; cv_gov_pair_slots = nm + 1u; }
         if (nm == 3u) SCENE(42900u, 41700u, 41000u, 33000u); else SCENE(33400u, 32500u, 32000u, 25200u);
         if (c > 3u) ft[3] = 20200u;                       /* a game that is faster without FG */
@@ -195,8 +196,10 @@ MAIN = r"""
         /* multiplier Auto can still take a larger one: that is its answer, the tier stays */
         cv_gov_more = 1u; log_clear(); SCENE(g + 6000u, g + 6000u, g + 6000u, 33366u); PLAY(60);
         ASSERT(cv_gov_tier == CV_GOV_FULL && off_us == 0 && !seen("tier 1"));
-        cv_gov_more = 0u; PLAY(10); ASSERT(seen("tier 1 is tried"));
+        /* KNOWN: a trial showed what tier 1 takes off, 3 ms: 6 late is not on time with it (was: tried again) */
+        cv_gov_more = 0u; PLAY(10); ASSERT(seen("tier 1 would be late too, not tried") && !(seen_t & 2u));
     }
+    gp = 5000u;
     /* Auto's x2 at 55 fps: it says whether the cheaper tier comes first. Then that one is tried at once, without a window without FG */
     FRESH(8342u, 1u); cv_gov_more = 1u;
     SCENE(16700u, 16700u, 16700u, 16683u); PLAY(10); SCENE(18200u, 16700u, 16700u, 16683u); PLAY(10);

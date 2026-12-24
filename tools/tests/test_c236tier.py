@@ -19,10 +19,10 @@ fill_table8_wh of fg8_table.h and the gv.c slices of test_keepvec / test_gpu_gov
      alternating parity; every tier entry (first frame, cold frame) clears the field history (V3 .. misc) by a DMA fill
      before pyr8, warm frames do not; depth_near keeps the depth plausibility check going (cv_zok_seq advances);
      gv_mvfg_note_motion is fed from the 2.36 statistics (dominant motion / foreground blocks) on non-repeat frames.
-  5. governor: 2.36 frames are sampled (route 0); its ladder there is 2.36 (FULL) -> CHEAP -> (OFF at 60 fps), never
-     LITE; route 1 and the tier off keep FULL -> LITE -> CHEAP; a late window on the tier is measured first (one window
-     without FG): our cost -> own-flow CHEAP (judged), the game's own load -> the tier stays; a probe from CHEAP goes
-     back to the tier; 4 gpu_busy_skips on the tier -> CHEAP.
+  5. governor: 2.36 frames are sampled (route 0); its ladder there is 2.36 (FULL) -> LITE -> (OFF at 60 fps), as on route 1 and with
+     the tier off (NOCHEAP, ONETIER); a late window on the tier is measured first (one window without FG): our cost -> own-flow
+     LITE (judged), the game's own load -> the tier stays; a probe from LITE goes back to the tier; 4 gpu_busy_skips on the
+     tier -> LITE.
   6. egomo: an unconfirmed egomo check slice between 2.36 frames is warm (no copy-B: t[60] = t[61] = 0, t[62] refreshes
      encode + zero_evidence), so its samples are judged; the next frame is the tier again.
   7. vector title: the vector order while trusted, never the tier; vectors lost -> the tier at once; vectors back ->
@@ -937,7 +937,8 @@ static void test_governor(void)
     ASSERT(cv_gov_dearer(CV_GOV_LITE) == CV_GOV_FULL && cv_gov_dearer(CV_GOV_CHEAP) == CV_GOV_LITE);
     ASSERT(cv_gov_cheaper(CV_GOV_CHEAP) == CV_GOV_LITE);   /* a 30 fps game: stays on LITE (never CHEAP or OFF) */
     cv_gov_is60 = 1u; ASSERT(cv_gov_cheaper(CV_GOV_LITE) == CV_GOV_OFF && cv_gov_dearer(CV_GOV_OFF) == CV_GOV_LITE); cv_gov_is60 = 0u;
-    cv_gov_route_id = 1u;   /* game vectors: FULL -> LITE -> CHEAP as before */
+    cv_gov_route_id = 1u;   /* game vectors: the same (ONETIER; it was FULL -> LITE -> CHEAP) */
+    ASSERT(cv_gov_cheaper(CV_GOV_LITE) == CV_GOV_LITE);
     ASSERT(cv_gov_cheaper(CV_GOV_FULL) == CV_GOV_LITE && cv_gov_dearer(CV_GOV_CHEAP) == CV_GOV_LITE);
     cv_gov_route_id = 0u;
     g_cv_c236 = 0;   /* the tier off: as before */
@@ -1246,21 +1247,18 @@ static void test_nocheap_c236(void)
     ASSERT(!(seen_t & (1u << CV_GOV_CHEAP)) && t_off1 && probes >= 1u && probe_to == CV_GOV_LITE && t_off2 &&
            cv_gov_busy_off_n - off0 == 2u);
 
-    /* (d) Vector title with C236 built in still reaches tier 2; losing vectors drops tier 2 cleanly (0 warm CHEAP) */
+    /* (d) ONETIER: a vector title with C236 built in stops at tier 1 too (it reached 2 here); losing the vectors keeps it (0 warm CHEAP) */
     arm_std_mv();
-    for (int i = 0; i < 600 && cv_gov_tier != CV_GOV_CHEAP; i++) {
-        uint32_t dt = cv_gov_tier == CV_GOV_OFF ? 33367u : (cv_gov_tier < CV_GOV_CHEAP ? 42000u : 33367u);
-        run_one(dt, 4000u, 10u, 0.f);
-    }
-    ASSERT(cv_gov_tier == CV_GOV_CHEAP && cv_gov_route_id == 1u);
-    cv_gov_c236_dear = 1u;   /* even if 2.36 tier was previously marked dear, losing vectors falls back to tier 1, not 2 */
+    for (int i = 0; i < 600 && cv_gov_tier != CV_GOV_LITE; i++) run_one(cv_gov_tier == CV_GOV_FULL ? 42000u : 33367u, 4000u, 10u, 0.f);
+    ASSERT(cv_gov_tier == CV_GOV_LITE && cv_gov_route_id == 1u);
+    cv_gov_c236_dear = 1u;   /* even if the 2.36 tier was marked dear before, losing the vectors leaves tier 1 */
     V.ok = 0;
     cheap_n = 0u;
     for (int i = 0; i < 6; i++) {
         ASSERT(run_one(33367u, 2800u, 6000u, 0.f) > 0u);
         if (!cv_pend_c236 && cv_pend_order == cv_cheap_order) cheap_n++;
     }
-    printf("C236 nocheap d (vector tier 2 -> vectors lost, dear=1): tier=%u route=%u cheap=%u\n",
+    printf("C236 nocheap d (vector tier 1 -> vectors lost, dear=1): tier=%u route=%u cheap=%u\n",
            cv_gov_tier, cv_gov_route_id, cheap_n);
     ASSERT(cv_gov_route_id == 0u && cv_gov_tier == CV_GOV_LITE && cheap_n == 0u && cv_pend_order == cv_lite_order);
     cv_gov_reset();
