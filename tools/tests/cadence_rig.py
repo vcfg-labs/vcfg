@@ -333,6 +333,7 @@ typedef struct { uint64_t va; uint32_t w, h, pitch; } OsdPic;
 static OsdPic osd_picture(int32_t handle, uint32_t idx) { (void)handle; (void)idx; OsdPic p = { 0 }; return p; }
 static void osd_real_set(int32_t handle, uint32_t idx) { (void)handle; (void)idx; }
 static void canvas_osd_unsent(void) {}
+#define LT_LBL_OFF 0x9D8u
 static uint32_t pic_flush_bytes(uint32_t p, uint32_t h, uint32_t t) { (void)t; return p * h * 4u; }
 static uint64_t wd_mid; static size_t wd_bytes;
 static void prodiag_wd_pair(int sent, uint64_t mid, uint32_t slot, uint32_t seq, size_t n) { (void)sent; (void)mid; (void)slot; (void)seq; (void)n; }
