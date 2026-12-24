@@ -274,7 +274,7 @@ static uint32_t cv_pending_slot = 0;
 static uint32_t cv_last_dfmt = 10u;
 static uint32_t cv_gov_pend_cold = 0u, cv_keep_only = 0u;   /* cv_keep_only: FREE60, no generated frame in front of this one */
 static int g_cv_720 = 0;
-static int g_cv_lite = 0;   /* 2 / 4: ring mode, the overlay on mid only */
+static int g_cv_lite = 0;   /* 2 / 4: ring mode, the overlay opaque on both */
 
 static uint8_t g_gpu_mem[GPU_SZ] __attribute__((aligned(4096)));
 static uint8_t *g_gpu = g_gpu_mem;
@@ -639,15 +639,17 @@ int main(void)
     CHECK((tb_m720[10] & 0x3FFFu) == 1279u && ((tb_m720[10] >> 14) & 0x3FFFu) == 719u);
     g_cv_720 = 0;
 
-    /* 2g: ring mode (g_cv_lite 2 / 4): B is the next A, the overlay goes on mid only (out flags 1) */
+    /* 2g: ring mode (g_cv_lite 2 / 4): B is the next A, so the overlay goes on both, opaque (the mid already has it from A) */
     g_cv_lite = 2;
     n0 = build_fake_canvas_dcb(mine, slot, seq, tail64);
     n_osd = cv_osd_splice_canvas_dcb(mine, n0, B_VA, MID_VA, 1920u, 10u, slot, seq);
-    CHECK(n_osd == n0 + 33u && (tb_mid[139] >> 24) == 1u && tb_mid[8] == (uint32_t)(MID_VA >> 8));
-    g_cv_720 = 1; g_cv_lite = 4;   /* 720p: the B pass is dropped, the 720p mid pass stays */
+    CHECK(n_osd == n0 + 66u && (tb_osd[139] >> 24) == 2u && (tb_mid[139] >> 24) == 1u && tb_mid[8] == (uint32_t)(MID_VA >> 8));
+    CHECK(((tb_osd[139] >> 16) & 255u) == 255u && ((tb_mid[139] >> 16) & 255u) == 255u);
+    g_cv_720 = 1; g_cv_lite = 4;   /* 720p: a pass per picture too */
     n0 = build_fake_canvas_dcb(mine, slot, seq, tail64);
     n_osd = cv_osd_splice_canvas_dcb(mine, n0, B_VA, MID_VA, 1920u, 10u, slot, seq);
-    CHECK(n_osd == n0 + 33u && (tb_m720[139] >> 24) == 1u);
+    CHECK(n_osd == n0 + 66u && (tb_osd[139] >> 24) == 2u && (tb_m720[139] >> 24) == 1u);
+    CHECK(((tb_osd[139] >> 16) & 255u) == 255u && ((tb_m720[139] >> 16) & 255u) == 255u);
     g_cv_720 = 0; g_cv_lite = 0;
 
     /* 2h: SHARED: B is not on the screen, so the real frame's overlay goes on the game's own 1280x720 buffer, last, with a table no
