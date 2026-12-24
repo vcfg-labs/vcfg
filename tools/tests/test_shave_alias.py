@@ -103,6 +103,8 @@ static ShaveEntry g_shaves[SHAVE_MAX];
 static int g_shave_n = 0;
 static long g_shave_phys = 0, g_shave_end = 0;
 static size_t g_shave_real_len = 0, g_shave_orig_len = 0;
+static void shave_lock(void) {}
+static void shave_unlock(void) {}
 static int g_shave_type = 0;
 __FUNCS__
 __RELEASE__

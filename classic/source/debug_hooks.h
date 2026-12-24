@@ -381,8 +381,9 @@ static void record_flex_vmap_ex(void *va, size_t len, long phys, int prot, int t
     if (!arena_vs || !arena_ve) { arena_vs = vs; arena_ve = ve; arena_phys = phys; }
     uint32_t n = __atomic_load_n(&g_flex_vmap_n, __ATOMIC_ACQUIRE);
     for (uint32_t i = 0; i < n && i < FLEX_VMAP_MAX; i++) {
+        uintptr_t none = 0;
         if ((g_flex_vmap[i].va_start == vs && g_flex_vmap[i].va_end == ve) ||
-            (g_flex_vmap[i].va_start == 0 && g_flex_vmap[i].va_end == 0) ||
+            (g_flex_vmap[i].va_end == 0 && __atomic_compare_exchange_n(&g_flex_vmap[i].va_start, &none, vs, 0, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) ||
             (phys < 0 && g_flex_vmap[i].phys_start < 0 && g_flex_vmap[i].va_start < ve && g_flex_vmap[i].va_end > vs)) {   // an older one of ours: unmapped since
             g_flex_vmap[i].va_start = vs;
             g_flex_vmap[i].va_end = ve;
@@ -1456,8 +1457,15 @@ static size_t shave_tails_due(void)
     return due > got ? due - got : 0;
 }
 
+// Several streaming threads of a game allocate, map and release at the same time. This lock is held for the few stores into
+// g_shaves / g_shave_n only (never around a kernel call); readers walk the table without it: orig_len is written last.
+static volatile int g_shave_lock = 0;
+static void shave_lock(void) { while (__atomic_exchange_n(&g_shave_lock, 1, __ATOMIC_ACQUIRE)) sceKernelUsleep(20); }
+static void shave_unlock(void) { __atomic_store_n(&g_shave_lock, 0, __ATOMIC_RELEASE); }
+
 static void refresh_shave_globals(void)
 {
+    shave_lock();
     while (g_shave_n > 0 && g_shaves[g_shave_n - 1].orig_len == 0)
         g_shave_n--;
     if (g_shave_n > 0) {
@@ -1474,10 +1482,12 @@ static void refresh_shave_globals(void)
         g_shave_type = 0;
         g_shave_end = 0;
     }
+    shave_unlock();
 }
 
 static void record_shave_entry(long phys, size_t real_len, size_t orig_len, int type)
 {
+    shave_lock();
     g_shave_phys = phys;
     g_shave_real_len = real_len;
     g_shave_orig_len = orig_len;
@@ -1487,6 +1497,7 @@ static void record_shave_entry(long phys, size_t real_len, size_t orig_len, int 
         if (g_shaves[i].phys == phys && g_shaves[i].orig_len == orig_len) {
             g_shaves[i].real_len = real_len;
             g_shaves[i].type = type;
+            shave_unlock();
             return;
         }
     }
@@ -1494,8 +1505,9 @@ static void record_shave_entry(long phys, size_t real_len, size_t orig_len, int 
         if (g_shaves[i].orig_len == 0) {
             g_shaves[i].phys = phys;
             g_shaves[i].real_len = real_len;
-            g_shaves[i].orig_len = orig_len;
             g_shaves[i].type = type;
+            __atomic_store_n(&g_shaves[i].orig_len, orig_len, __ATOMIC_RELEASE);
+            shave_unlock();
             return;
         }
     }
@@ -1506,6 +1518,7 @@ static void record_shave_entry(long phys, size_t real_len, size_t orig_len, int 
         g_shaves[g_shave_n].type = type;
         g_shave_n++;
     }
+    shave_unlock();
 }
 
 // A shave tail [cut, end) stays free in the kernel. When the kernel hands the game a real block [a_s, a_e) there, the
@@ -1961,13 +1974,15 @@ static int32_t shave_game_alloc(long s, long e, size_t len, size_t align, int ty
                 // did that day (tools/tests/test_real_traces.py checks the chunk, not the number).
                 // The ADDRESS is aligned as asked, not only the offset: the base is 2 MiB aligned, a 4 MiB request on
                 // a pool of 0x137200000 would otherwise get an address with 0x200000 in its low bits.
-                size_t cur_off = (g_syn_phys_cursor > already_shaved) ? g_syn_phys_cursor : already_shaved;
                 size_t dm_top = (sceKernelGetDirectMemorySize() + 0x1FFFFFu) & ~(size_t)0x1FFFFFu;
+                shave_lock();   // two threads must not get the same made-up address
+                size_t cur_off = (g_syn_phys_cursor > already_shaved) ? g_syn_phys_cursor : already_shaved;
                 size_t syn_al = (eff_align > 0x4000u && (eff_align & (eff_align - 1u)) == 0) ? eff_align : 0x4000u;
                 size_t syn_abs = (dm_top + cur_off + syn_al - 1u) & ~(syn_al - 1u);
                 cur_off = syn_abs - dm_top;
                 long syn_phys = (long)syn_abs;
                 g_syn_phys_cursor = cur_off + len;
+                shave_unlock();
                 if (phys) *phys = syn_phys;
                 record_shave_entry(syn_phys, 0, len, type);
                 g_mem_tight = 1;
@@ -2543,14 +2558,6 @@ static int32_t handle_game_map_inner(void **addr, size_t len, int type, int prot
     void *orig_addr_in = addr ? *addr : NULL;
     const char *mname = (map_kind == 1) ? "MapNamedDirectMemory" : ((map_kind == 2) ? "MapDirectMemory2" : "MapDirectMemory");
 
-    // Sync legacy single-entry globals if a test or caller modified them directly.
-    if (g_shave_orig_len > 0 && g_shave_n == 0) {
-        record_shave_entry(g_shave_phys, g_shave_real_len, g_shave_orig_len, g_shave_type);
-    } else if (g_shave_orig_len == 0 && g_shave_n > 0) {
-        g_shave_n = 0;
-        g_shave_end = 0;
-    }
-
     if (!own_alloc_now() && g_shave_n > 0) {
         long req_end = dmStart + (long)len;
         for (int si = g_shave_n - 1; si >= 0; si--) {
@@ -3023,12 +3030,6 @@ static int32_t handle_game_batch_map(void *entries, int numEntries, int *numOut,
 {
     const char *bname = is_bm2 ? "BatchMap2" : "BatchMap";
     if (!own_alloc_now()) flush_map_run();
-    if (g_shave_orig_len > 0 && g_shave_n == 0) {
-        record_shave_entry(g_shave_phys, g_shave_real_len, g_shave_orig_len, g_shave_type);
-    } else if (g_shave_orig_len == 0 && g_shave_n > 0) {
-        g_shave_n = 0;
-    }
-
     int tid = scePthreadGetthreadid();
     int slot = tid_guard_enter(g_in_batch_tids, tid);
     OrbisBatchMapEntry *ent = (OrbisBatchMapEntry *)entries;

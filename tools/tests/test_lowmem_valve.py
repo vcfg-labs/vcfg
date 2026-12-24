@@ -2259,6 +2259,11 @@ static void test_batchmap_tail_without_flex(void)
     SimBatchEntry e = { va, p, 0x4000000u, 0x33, 0, 0, 0 };
     ASSERT(sceKernelBatchMap_hook(&e, 1, &out, 0) == 0 && out == 1);              // enough of it: real part and tail
     ASSERT(g_pre_mem != NULL && shave_tails_due() == 0u);
+    // another thread was in refresh_shave_globals while this arena was recorded: the single-entry copy says "none". The table
+    // counts (it was emptied for that, and the tail went to the kernel as if it were the game's, onto our display buffer)
+    p = shaved_64mb();
+    e.offset = p; g_shave_orig_len = 0;
+    ASSERT(sceKernelBatchMap_hook(&e, 1, &out, 0) == 0 && g_shave_n == 1 && shave_tails_due() == 0u && g_pre_mem != NULL);
     // at boot: the game took the FlexibleMemory between the two calls -> our display reserve goes, the arena is real memory
     p = shaved_64mb();
     e.offset = p; out = -1;
