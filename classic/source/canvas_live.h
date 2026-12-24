@@ -637,8 +637,8 @@ static uint32_t cv_gov_backoff, cv_gov_probing, cv_gov_busy, cv_gov_pend_cold;
 /* #83 (CUSA16596, beta19): the cheapest tier was tried after our cost and cost as much (20 fps with FG on both tiers,
    29.7 without): the revert called it the game's own load, so every later window without FG measured tier 0 again and
    tried tier 1 again (18 tier changes, the picture changing every few minutes). Such a verdict, by more than 4 x the
-   felt margin, switches generation off for the session: no measurement, no probe up until cv_gov_reset (canvas set
-   up again, govpin) */
+   felt margin, switches generation off with the long pause of a probe, 2 minutes, then 4. (It was for the session: one heavy
+   scene, and no FG in all the lighter ones behind it. Review 17) */
 static uint32_t cv_gov_off_all;
 /* review of #81/#83: such a verdict is made only against a window without FG of its own, taken right after the trial
    (the window of the measurement before it was 2-3 windows old: a scene that got slower in between read as our cost);
@@ -1075,8 +1075,8 @@ static void cv_gov_route(uint32_t r)
     cv_gov_route_id = r;
     cv_gov_cost[0] = cv_gov_cost[1] = cv_gov_cost[2] = 0u;   /* ROOM60: other passes, other cost */
     if (cv_gov_off_all) {   /* the verdict was on the other source's tiers */
-        cv_gov_off_all = 0u; cv_gov_clear_win();
-        lg("CANVAS: budget governor: the motion source changed: FG is no longer off for the session\n");
+        cv_gov_off_all = cv_gov_backoff = 0u; cv_gov_clear_win();
+        lg("CANVAS: budget governor: the motion source changed: FG is no longer off for its cost on every tier\n");
     }
     if (cv_gov_own60_was) return;
     if (cv_gov_src_n) {   /* back before the other one had held */
@@ -1391,13 +1391,12 @@ static void cv_gov_sample(uint64_t now, uint32_t dt_us, uint32_t gpu_us, uint32_
         cv_gov_trial = cv_gov_probing = 0u; cv_gov_bound = 0u;  /* verdicts at the old rate say nothing */
         cv_gov_dear = 0u;
         if (cv_gov_off_all) {
-            cv_gov_off_all = 0u;
-            lg("CANVAS: budget governor: the game's own rate changed: FG is no longer off for the session\n");
+            cv_gov_off_all = cv_gov_backoff = 0u;
+            lg("CANVAS: budget governor: the game's own rate changed: FG is no longer off for its cost on every tier\n");
         }
         cv_gov_clear_win();
         return;
     }
-    if (cv_gov_off_all) return;
     cv_gov_cap_step(now);
     if (cv_gov_tier == CV_GOV_FULL) cv_gov_full_gpu = gpu_med;
     uint32_t t_nat = cv_gov_is60 ? t60_us : t30_us;
@@ -1443,7 +1442,10 @@ static void cv_gov_sample(uint64_t now, uint32_t dt_us, uint32_t gpu_us, uint32_
             if (cap) {   /* MULTCAP: x2 on the full tier before nothing at all */
                 cv_gov_tier = CV_GOV_FULL; cv_gov_bound = 0u; cv_gov_meas_backoff = 0u;
                 __atomic_store_n(&cv_need_cold, 1, __ATOMIC_RELEASE);
-            } else if (all) { cv_gov_tier = CV_GOV_OFF; cv_gov_off_all = !cv_gov_off_us; cv_gov_bound = 2u; }   /* over the goal: probed again */
+            } else if (all) {   /* over the goal: probed again after the usual pause */
+                cv_gov_tier = CV_GOV_OFF; cv_gov_off_all = !cv_gov_off_us; cv_gov_bound = 2u;
+                if (cv_gov_off_all && cv_gov_backoff < 3u) cv_gov_backoff = 3u;
+            }
             else {
                 cv_gov_tier = cv_gov_trial_from; cv_gov_bound = 1u;
                 cv_gov_verdict = cv_gov_dear_ex > cv_gov_from_ex ? cv_gov_dear_ex : cv_gov_from_ex;
@@ -1456,7 +1458,7 @@ static void cv_gov_sample(uint64_t now, uint32_t dt_us, uint32_t gpu_us, uint32_
                cv_gov_dear_gain, cv_gov_trial_from, felt,
                cap ? "every tier costs the game's frame rate at this multiplier: x2" :
                all && cv_gov_off_us ? "every tier costs the game's frame rate: off" :
-               all ? "every tier costs the game's frame rate: FG off for the session (until the canvas is set up again)"
+               all ? "every tier costs the game's frame rate: FG off, asked again after 2 minutes"
                    : "not confirmed (the game got slower by itself), back", cv_gov_tier);
             return;
         }
@@ -1733,7 +1735,10 @@ static void cv_gov_sample(uint64_t now, uint32_t dt_us, uint32_t gpu_us, uint32_
     int by_room = cv_gov_own60_was && cv_gov_room_on && cv_gov_tier != CV_GOV_OFF && !cv_gov_planned;   /* ROOM60 climbs by the room only */
     int free_up = freed && !late;   /* GOVFREE: worth it on a cheaper tier is on time; from OFF the probe tells */
     int full_up = up_t == CV_GOV_FULL && cv_gov_tenth();   /* TENTH: FULL is asked for again on time or late, it is no question of time */
-    if ((ex < felt / 2 || own_up || free_up || full_up) && up_t != cv_gov_tier && !by_room) {
+    /* OFF asks again after its pause unless the game is late by itself; a game under x3 / x4 always, their goal is no rate it has to make alone.
+       At 58.2 fps of 60, or at x3 behind 4 busy skips, nothing asked for the rest of the session (review 17) */
+    int off_up = cv_gov_tier == CV_GOV_OFF && (ex < felt || picked);
+    if ((ex < felt / 2 || own_up || free_up || full_up || off_up) && up_t != cv_gov_tier && !by_room) {
         /* the time on time counts, not an unbroken row of it: a block between the two lines adds nothing and takes nothing (console 2026-12-24:
            one window 80 us over the line after 11 of 15 s, one after 8, and the net was not asked for again). Late starts anew */
         cv_gov_ok_us += sum;
@@ -1742,7 +1747,10 @@ static void cv_gov_sample(uint64_t now, uint32_t dt_us, uint32_t gpu_us, uint32_
             uint32_t prev = cv_gov_tier;
             cv_gov_tier = cv_gov_dearer(prev); if (cv_gov_bound == 2u) cv_gov_bound = 0u;
             cv_gov_probing = 1u; cv_gov_trial_from = prev; cv_gov_base = ex; cv_gov_base_v = vm;
-            if (prev == CV_GOV_OFF) (void)cv_gov_goal_cut(ex, t_nat, goal_us, mult);   /* cv_gov_off_us for the end of the probe */
+            if (prev == CV_GOV_OFF) {
+                cv_gov_off_all = 0u;
+                (void)cv_gov_goal_cut(ex, t_nat, goal_us, mult);   /* cv_gov_off_us for the end of the probe */
+            }
             cv_gov_down_t = now; cv_gov_clear_win(); cv_gov_busy_clear();
             __atomic_store_n(&cv_lp_canvas_us, 0u, __ATOMIC_RELAXED);   /* probe up: the old tier's cost no longer applies */
             cv_gov_depth_win = cv_gov_depth_cwin = 0u;   /* GOVDEPTH2: the old tier's skips */
@@ -3680,13 +3688,13 @@ static uint32_t canvas_build_locked(uint32_t **out, uint64_t B, const uint64_t *
     if (dt_us > 66667u) cv_win_stall++;   /* GOVBUSY4: a stalled game frame of this window (loading) */
     if (cv_gov_tier == CV_GOV_OFF) {
 #if CV_MV_FG
-        /* "off for the session" was found on the own flow when there were no vectors to wait for. Now there are some: their passes
-           were never judged, and only generated frames can confirm them. So the probes up run again */
+        /* "every tier is too dear" was found on the own flow when there were no vectors to wait for. Now there are some: their passes
+           were never judged, and only generated frames can confirm them. So the probe up comes after the usual pause, not the long one */
         if (cv_gov_off_all && cv_gov_no_vec() && seq % 64u == 0u && __atomic_load_n(&g_cv_gv_on, __ATOMIC_ACQUIRE)) {
             uint32_t vt[8], vbytes, vgen; uint64_t va; float vscale;
             if (gv_mvfg_target(vt, &va, &vbytes, &vgen, &vscale)) {
-                cv_gov_off_all = 0u; cv_gov_clear_win();
-                lg("CANVAS: budget governor: the game has motion vectors now: FG is no longer off for the session\n");
+                cv_gov_off_all = cv_gov_backoff = 0u; cv_gov_clear_win();
+                lg("CANVAS: budget governor: the game has motion vectors now: FG is no longer off for its cost on every tier\n");
             }
         }
 #endif
