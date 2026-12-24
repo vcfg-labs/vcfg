@@ -205,7 +205,14 @@ static int cur_frame, cur_nm, first_flip, cur_mid_buf[3];
 static int64_t cur_game_ns, cost_ns[4], write_ns[4];
 static int nbuf_game = 3;
 
-static uint64_t sceKernelGetProcessTime(void) { return (uint64_t)(T / 1000); }
+static int64_t tick_ns;                      /* what one look at the clock takes, 0: the time stands still in the code */
+static void advance_to(int64_t t);
+static uint64_t sceKernelGetProcessTime(void)
+{
+    static int in;                           /* the monitor's own looks are free */
+    if (tick_ns && !in) { in = 1; advance_to(T + tick_ns); in = 0; }
+    return (uint64_t)(T / 1000);
+}
 static uint64_t sceKernelGetProcessTimeCounter(void) { return (uint64_t)T; }
 
 /* ---- what reached the screen ---- */
@@ -227,6 +234,7 @@ static void mon_poll(void)
     g_vblank_t_us = vt; g_vblank_cnt = (uint64_t)vb_n;
     vblank_pll_update((uint64_t)vb_n, vt);
     g_cur_pending_flips = (uint32_t)qn;
+    @QD_LOOK@
     if ((uint64_t)flip_count != mon_count) {
         if (is_mid(on_screen)) { if (mon_last < 0 || !is_mid(mon_last) || on_screen != mon_last) g_mids_shown++; }
         else { if (mon_last >= 0 && is_mid(mon_last)) g_reals_shown++; g_last_real_buf = on_screen; }
@@ -568,7 +576,7 @@ static void hook_gnm(uint32_t index, uint64_t raw_dt_us)
     cur_slot = slot; first_flip = 1; cur_kind = 0; cur_nm = 0; cur_keep = 0;
     @GNM_CANVAS@
     }
-    if (!g_canvas_mode) {
+    if (!g_canvas_mode && want_fg) {
         uint32_t mi1 = (uint32_t)g_mbase + g_flips % (uint32_t)g_nmid;
         const int two_mids = 0;
         __atomic_store_n(&g_pair_slots, 2u, __ATOMIC_RELEASE);
@@ -603,7 +611,7 @@ static void hook_vout(uint32_t u_idx, uint64_t raw_dt_us)
     }
     int pace_p2 = (int)prev2, pace_p1 = (int)prev;
     prev2 = prev; prev = u_idx;
-    if (n == 0 && g_canvas_mode) {   /* the end of the hook: the game's own flip */
+    if (n == 0 && (g_canvas_mode || !want_fg)) {   /* the end of the hook: the game's own flip */
         g_vo_last_submit_enter_t = sceKernelGetProcessTime();
         if (sent_f != cur_frame) push_job((int)u_idx);
         sent_f = cur_frame;
@@ -645,6 +653,7 @@ int main(int argc, char **argv)
     if (nbuf_game > g_mbase) g_mbase = nbuf_game;   /* ours lie behind the game's */
     int inflight = (int)A("inflight", 2);
     int64_t lim = (int64_t)(A("limit_us", 0) * 1000);
+    const int64_t late_ok = (int64_t)(A("limit_catch", 1000) * 1000);   /* a frame up to this late keeps the limiter's beat: the next one catches up */
     cost_ns[1] = (int64_t)(A("c1", 5200) * 1000); cost_ns[2] = (int64_t)(A("c2", 4000) * 1000); cost_ns[3] = (int64_t)(A("c3", 8300) * 1000);
     /* w1..w3: how much of c1..c3 waits for the buffers; 0 = all of it */
     write_ns[1] = (int64_t)(A("w1", 0) * 1000); write_ns[2] = (int64_t)(A("w2", 0) * 1000); write_ns[3] = (int64_t)(A("w3", 0) * 1000);
@@ -653,6 +662,7 @@ int main(int argc, char **argv)
     use_c236 = (uint32_t)A("c236", 0);
     const int64_t front_ns = (int64_t)(A("front", 0) * 1000); copy_ns = (int64_t)(A("copy", 0) * 1000);
     no_vec = (int)A("no_vec", (double)use_c236);
+    tick_ns = (int64_t)(A("tick_us", 0) * 1000);
     rate_works = (int)A("rate_works", 0);
     clock_lag = (int)A("clock_lag", 0); clock_mean = (int)A("clock_mean", 0); move_px = (float)A("move", 0); film_at = (int)A("film_at", 0); film_to = (int)A("film_to", 0); keep_ns = (int64_t)(A("keep", 0) * 1000);
     fg_on = (int)A("fg", 1);
@@ -673,10 +683,10 @@ int main(int argc, char **argv)
     int64_t grid = 0, last_hook = 0;
     uint32_t gov_seen[2] = { 0u, 0u }, gov_changes = 0u, reg_changes = 0u;
     int reg_seen = 0;
-    const int fg_until = (int)A("fg_until", -1), still_at = (int)A("still_at", -1), hz2_at = (int)A("hz2_at", -1), tries = (int)A("tries", 100000);
+    const int fg_until = (int)A("fg_until", -1), fg_from = (int)A("fg_from", 0), still_at = (int)A("still_at", -1), hz2_at = (int)A("hz2_at", -1), tries = (int)A("tries", 100000);
     T = 1000000;
     for (int k = 0; k < frames; k++) {
-        if (lim && k >= limit_from) { if (T < grid + lim) advance_to(grid + lim); grid = (T - (grid + lim) < 1000000) ? grid + lim : T; }
+        if (lim && k >= limit_from) { if (T < grid + lim) advance_to(grid + lim); grid = (T - (grid + lim) < late_ok) ? grid + lim : T; }
         for (int64_t t0 = T; k - inflight >= 0 && gpu_done_frame < (k - inflight > sent_f ? sent_f : k - inflight); advance_to(T + STEP_NS)) {   /* frames in flight */
             if (still_t1 - still_t0 > 500000000000ll && T - t0 > 60000000000ll) { frames = k; goto stopped; }   /* the display never moves again: the game waits for its GPU */
             if (T - t0 > 1000000000 + (still_t1 - still_t0)) { printf("ERR the GPU hangs at frame %d\n", k); return 5; }
@@ -704,6 +714,7 @@ int main(int argc, char **argv)
         @F60_SWITCH@
         if (k == (int)A("off_from", -1)) { gov_off = 1; cv_gov_tier = CV_GOV_OFF; }
         if (k == (int)A("off_to", -1)) { gov_off = 0; cv_gov_tier = 0u; }
+        if (fg_from > 0) fg_on = k >= fg_from;   /* off until this frame */
         if (k == fg_until) fg_on = 0;            /* generation goes off, the output and the lock stay */
         cur_buf = (int)((uint32_t)k - given_n) % nbuf_game;      /* the buffer of a frame it gave up is free again */
         cur_frame = k; cur_game_ns = (int64_t)(gpu_us[k] * 1000);
@@ -744,8 +755,8 @@ stopped:
     for (int k = 0; k < frames; k++)
         printf("G %d %lld %lld %lld %u %u %u %llu %lld %lld\n", k, (long long)content[k], (long long)handed[k], (long long)done_t[k],
                plan_log[k][0], plan_log[k][1], plan_log[k][2], (unsigned long long)due_log[k], (long long)f60_log[k][0], (long long)f60_log[k][1]);
-    printf("E stall_us %llu qpeak %d over %u regime %d busy %u c236 %u c236_in %u gov %u reg_changes %u sub %u tight %u lost %u miss %u section_us %u copies %u twice %u orphan %u fault %u again %u dup %u given %u hook_us %u blank %u keep %u lag %u known %u on %u gen10 %u pend_bad %u\n", (unsigned long long)(stall_ns / 1000), qpeak,
-           over_n, g_hfr_60_regime, busy_skips, c236_n, c236_in, gov_changes, reg_changes, g_last_sub_mult, @TIGHT@, lost_n, miss_n, (uint32_t)(sect_max / 1000), copies_n, twice_n, orphan_n, fault_n, again_n, dup_n, given_n, (uint32_t)(hook_max / 1000), blank_n, keep_n, @F60_END@);
+    printf("E stall_us %llu qpeak %d over %u regime %d busy %u c236 %u c236_in %u gov %u reg_changes %u sub %u tight %u lost %u miss %u section_us %u copies %u twice %u orphan %u fault %u again %u dup %u given %u hook_us %u blank %u keep %u lag %u known %u on %u gen10 %u pend_bad %u drained %u\n", (unsigned long long)(stall_ns / 1000), qpeak,
+           over_n, g_hfr_60_regime, busy_skips, c236_n, c236_in, gov_changes, reg_changes, g_last_sub_mult, @TIGHT@, lost_n, miss_n, (uint32_t)(sect_max / 1000), copies_n, twice_n, orphan_n, fault_n, again_n, dup_n, given_n, (uint32_t)(hook_max / 1000), blank_n, keep_n, @F60_END@, @QD_N@);
     return 0;
 }
 """
@@ -763,6 +774,7 @@ def source(root: pathlib.Path = ROOT) -> str:
     fi = m.index("{\n    RS_HOOK_SCOPE(1);", fi)
     vo = m.index("int32_t sceVideoOutSubmitFlip_hook(")
     f60 = "static int free60_frame(" in m                                   # FREE60
+    qd = "static int queue_drain(" in m                                      # QUEUE DRAIN
     names = ["static uint32_t refresh_period_q8(void)\n{", "static uint32_t fg_eff_mult_now(void)\n{",
              "static int32_t hfr_desired_flip_rate(void)\n{", "static uint32_t hfr_pair_nvb(uint32_t em)\n{",
              "static void vblank_pll_update(uint64_t vb_cnt, uint64_t vb_time_us)\n{",
@@ -821,6 +833,7 @@ def source(root: pathlib.Path = ROOT) -> str:
     phase = between(cl, "        uint32_t ft_fl = (ft_mode << 16)", "#endif", cl.index("#ifdef CV_FT_CTRL\n        uint32_t ft_fl"))
     native = between(cl, "canvas_scene_texture(t + 16, n_mids_out == 3u", ";") + ";"
     am = '#include "auto_mult.h"\n' if (s / "auto_mult.h").exists() else ""
+    am += '#include "queue_drain.h"\nstatic QDrain g_qd;\nstatic uint32_t refresh_period_q8(void);\n' if qd else ""
     am += '#include "free60.h"\nstatic volatile int g_free60; static int g_cv_lite;\n' if f60 else ""
     rep = {
         "@INCLUDES@": f'#include "slot_plan.h"\n{am}#define FG_MULT_AUTO {_defs(_read(s / "opt_status.h"), "FG_MULT_AUTO")}' if (s / "slot_plan.h").exists() else "",
@@ -839,7 +852,7 @@ def source(root: pathlib.Path = ROOT) -> str:
         "@LOCK_DEFAULT@": "60" if lock else "30",             # what a config without the key means in that tree
         "@TIGHT@": "g_lk.tight" if lock and "tight" in m else "0u",
         "@LOCK_HOLD@": "if (!vout) lock_hold(1, g_flips);" if lock else "", "@LOCK_VO@": "lock_hold(handle, vf);" if lock else "",
-        "@GNM_NATIVE@": "if (g_canvas_mode) {\n" + block(m, "                if (n == 0) {\n", fi).replace("return rc0;", "{ game_rc = rc0; return; }") + "\n    }",
+        "@GNM_NATIVE@": "if (g_canvas_mode || !want_fg) {\n" + block(m, "                if (n == 0) {\n", fi).replace("return rc0;", "{ game_rc = rc0; return; }") + "\n    }",
         "@GNM_CANVAS@": gnm_canvas, "@GNM_CLASSIC_SLOTS@": classic_slots, "@GNM_TAIL@": gnm_tail,
         "@HITCH_FN@": func(cl, "static int cv_dt_step(") + "\n" + func(cl, "static int cv_hitch(") if "static int cv_hitch(" in cl else "",
         "@HITCH@": "int hitch = cv_hitch(dt_us);" if "static int cv_hitch(" in cl else between(cl, "int hitch = dt_us > 66667u", ";") + ";",
@@ -847,11 +860,17 @@ def source(root: pathlib.Path = ROOT) -> str:
         "@OWED_VO@": block(m, "    if (owed_again(handle, index, arg").replace("return vr;", "game_rc = vr; return;") if "static int owed_again(" in m else "",
         "@NATIVE_ROOM@": "if (can_fg8 && want_fg) pair_room(handle);" if "static int pair_room(" in m else "",
         "@MID_LAST@": "if (r == 0) g_mid_last = 0;" if "static int g_mid_last;" in m else "", "@MID_WANT@": " && !g_mid_last" if m.count("if (osd_only || g_mid_last) want_fg = 0;") == 2 else "",
+        "@QD_LOOK@": "{ uint32_t r = 0; for (int i = 0; i < qn; i++) r += q[i].ready != 0; qd_look(&g_qd, (uint64_t)vb_n, vt, (uint64_t)(T / 1000), (refresh_period_q8() + 128u) >> 8, r); }" if qd else "",
+        "@QD_N@": "g_qd.dropped" if qd else "0u",
         "@GUARD_DECL@": "static int flip_room(int32_t handle, int gen);" if "static uint64_t g_pair_t;" in m else "",
         "@GUARD@": "if (!g_fg_submitting && sceKernelGetProcessTime() - g_pair_t < 100000ull) flip_room((int32_t)h, 1);" if "static uint64_t g_pair_t;" in m else "(void)h;",
         "@VO_CANVAS@": vo_canvas, "@VO_TAIL@": vo_tail, "@FIFO@": "6",
     }
     out = HARNESS
+    if qd:
+        want = "fg_on@MID_WANT@"
+        out = out.replace("want_fg = " + want, f"want_fg = !queue_drain(1, {want}) && {want}" if "queue_drain(int32_t handle, int pair)" in m
+                          else f"want_fg = {want} && !queue_drain(1)")
     for k, v in rep.items():
         out = out.replace(k, v)
     return out

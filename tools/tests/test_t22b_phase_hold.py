@@ -194,6 +194,7 @@ int main(void) {{
 #include <stdarg.h>
 #include <string.h>
 #include "pace_resync.h"
+#include "queue_drain.h"
 
 #define PLL_LEAD_US           2200u
 #define REC_SHIFT_STREAK_THR  8u
@@ -222,6 +223,7 @@ static volatile uint64_t g_rel_t = 0;
 static volatile uint32_t g_pll_period_q8 = (16683u << 8) | 85u;
 static uint64_t g_freq = 1000000ull;
 static uint64_t g_pair_next = 0;
+static QDrain g_qd;
 
 static char g_log_buf[8192];
 static void lg(const char *fmt, ...) {{

@@ -1,12 +1,16 @@
 #!/usr/bin/env python3
 """At >= 100 Hz the flip queue holds a game that is faster than its pairs (main.c hfr_fifo_wait). The real pacing code on the
-virtual console of cadence_rig.py: no native frame between the pairs, never more than VideoOut's 6 flips, small age.
+virtual console of cadence_rig.py: no native frame between the pairs (but the one that shortens a queue left too long), never more than VideoOut's 6 flips, small age.
 
   python test_flip_queue_hold.py [--root TREE]     TREE: another source tree (the tree before the change fails)
 """
 import pathlib
 import random
+import shutil
+import statistics
+import subprocess
 import sys
+import tempfile
 import unittest
 
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
@@ -81,6 +85,79 @@ class TestFlipQueueHold(unittest.TestCase):
             tr = load(42000, 8000, 800, 800)
             _, m = self.go(tr, mult=mult)
             self.assertGreater(m["fps"], 0.985e6 * N / sum(c for c, _ in tr), mult)
+
+    def own_beat(self, hz=120, late=None, n=2400, limit=True, **kw):
+        """A game that makes 60 (50 at 100 Hz) by itself; one frame takes `late` us. Its age before and long after, ms."""
+        r = random.Random(5)
+        tr = [(max(500, r.gauss(5000, 300)), max(500, r.gauss(5000, 150))) for _ in range(n)]
+        if late:
+            tr[700] = (late, tr[700][1])
+        if limit:       # its beat is the display's: a late frame does not move it
+            kw.update(limit_us=2 * rig.VB_US[hz], limit_catch=40000)
+        r = rig.run(self.exe, hz, tr, mult=2, nmid=4, native60=1, c1=3600, tick_us=0.3, **kw)
+        real = {f: v for f, k, v, _ in r.shown if k == 0}
+
+        def age(a, b):
+            return statistics.mean(real[f] * r.vb_us / 1e3 - r.game[f][1] / 1e3 for f in range(a, b) if f in real)
+        return r, age(300, 650), age(n - 600, n - 10), rig.metrics(r, n - 600, n - 10)
+
+    def test_a_late_frame_does_not_leave_the_queue_longer(self) -> None:
+        """One late frame of a game with a beat of its own: it catches up, and the pictures are as fresh as before again."""
+        for hz in (100, 120):
+            for path in ({}, {"vout": 1}, {"canvas": 0}):
+                for late in (24000, 30000):
+                    r, before, after, m = self.own_beat(hz, late, **path)
+                    what = f"{hz} Hz {path} late {late}: {before:.1f} -> {after:.1f} ms, {r.end['drained']} drained"
+                    self.assertLess(after, before + 2.0, what)
+                    self.assertLessEqual(r.end["drained"], 3, what)
+                    self.assertAlmostEqual(m["fps"], hz / 2 * (0.999 if hz == 120 else 1), delta=0.1, msg=what)
+
+    def test_a_steady_game_keeps_every_pair(self) -> None:
+        for hz in (100, 120):
+            for path in ({}, {"vout": 1}, {"canvas": 0}):
+                self.assertEqual(self.own_beat(hz, **path)[0].end["drained"], 0, (hz, path))
+
+    def test_a_game_the_queue_holds_is_soon_left_alone(self) -> None:
+        """Faster than its pairs: the queue fills again at once, so a drained flip gains nothing. 200 s, no frame lost."""
+        r, _, _, m = self.own_beat(n=12000, limit=False)
+        self.assertLessEqual(r.end["drained"], 12)
+        self.assertGreaterEqual(m["fps"], 59.9)
+
+    def test_frames_without_a_pair_say_nothing(self) -> None:
+        """Generation starts after 5 s: the short queue before it does not make a held game one with a beat of its own."""
+        for vout in (0, 1):
+            r, _, _, _ = self.own_beat(n=6000, limit=False, fg_from=300, vout=vout)
+            self.assertEqual(r.end["drained"], 0, vout)
+
+    def test_a_long_queue_after_another_multiplier(self) -> None:
+        """x2 with a short queue, x3 for 5 s, x2 again with a flip to spare: drained, unless the game was held at x2 before."""
+        src = """#include <stdio.h>
+#include "queue_drain.h"
+static QDrain d; static uint64_t vb;
+static int go(int n, unsigned ready, unsigned held, int x3) {
+    int drops = 0;
+    for (int i = 0; i < n; i++, vb++) {
+        qd_look(&d, vb, vb * 8333, vb * 8333 + 3000, 8333, ready);
+        if (vb % 2) continue;
+        d.wait_us = held; qd_pair(&d, held);
+        if (x3) qd_off(&d); else drops += qd_drop(&d);
+    }
+    return drops;
+}
+int main(void) {
+    for (unsigned held = 0; held <= 4000; held += 4000) {
+        d = (QDrain){0};
+        int a = go(1200, 1, held, 0), b = go(600, 3, 0, 1), c = go(300, 2, 0, 0);
+        printf("%d %d %d ", a, b, c);
+    }
+}"""
+        with tempfile.TemporaryDirectory() as td:
+            c = pathlib.Path(td) / "qd.c"
+            c.write_text(src, encoding="utf-8")
+            exe = c.with_suffix(".exe")
+            subprocess.run([shutil.which("clang") or shutil.which("cc"), "-I" + str(ROOT / "classic" / "source"), str(c), "-o", str(exe)], check=True)
+            out = subprocess.run([str(exe)], check=True, capture_output=True, text=True).stdout.split()
+        self.assertEqual(out, ["0", "0", "1", "0", "0", "0"])
 
     def test_60_hz_never_waits_here(self) -> None:
         src = rig.source(ROOT)
