@@ -5154,12 +5154,12 @@ static void ss_take_reserve(void)
     }
 }
 
-// X3 RESERVE (flag file LOG_DIR/x3_reserve, off without it): behind the 8 MB above, and only with it, for 120 Hz with x3 (one more
+// X3 RESERVE (flag file LOG_DIR/x3_reserve with "0": off): behind the 8 MB above, and only with it, for 120 Hz with x3 (one more
 // buffer) or x4 (two). In such a title no DirectMemory is left when mids_live.h looks for it.
-// The game's arena is cut by as much, and the end of it lies in FlexibleMemory then. A game needs that later too: CUSA18723 maps 28 MB
-// of it to load a save, and with x4 and Render scale (3 pictures of 8 MB for the upscaler) it could not and said so. So what stays has
-// to be enough for that, or fewer buffers are asked for.
-#define MLR_FLEX_LEFT 0x2400000u
+// The game's arena is cut by as much, and the end of it lies in FlexibleMemory then. A game needs that later too: CUSA18723 takes about
+// 10 MB of it until frame 120 and 31 to load a save, and with x4 and Render scale (3 pictures of 8 MB for the upscaler) the save did not
+// load, the game said so. A save that cannot be written would be worse. So 52 MB stay, or fewer buffers are asked for.
+#define MLR_FLEX_LEFT 0x3400000u
 static int mlr_count(int more, size_t flex, int scaled)   // how many of them; scaled: Render scale is on
 {
     const size_t taken = SS_RESERVE + (scaled ? 3u * SS_RESERVE : 0u) + MLR_FLEX_LEFT;
@@ -5174,7 +5174,7 @@ static void mlr_take(void)
     const int asked = more;
     if (((int32_t (*)(size_t *))(void *)sceKernelAvailableFlexibleMemorySize)(&flex) != 0) flex = 0;
     more = mlr_count(more, flex, g_cfg.render_mode != 0);
-    if (more < asked) STAGE("X3 RESERVE: %d of %d buffer(s): 0x%zx of FlexibleMemory is there, 0x%x stays for the game", more, asked, flex, MLR_FLEX_LEFT);
+    STAGE("X3 RESERVE: %d of %d buffer(s): 0x%zx of FlexibleMemory is there, 0x%x has to stay for the game%s", more, asked, flex, MLR_FLEX_LEFT, g_cfg.render_mode ? ", 0x1800000 for the upscaler" : "");
     if (!more) return;
     const size_t sz = (size_t)more * SS_RESERVE;
     long phys = 0;
@@ -5370,7 +5370,7 @@ static void warm_tick(uint64_t now)   // io thread: once a second until the proo
 static int mlr_on(void)
 {
     char t[8];
-    return mem_read_text(LOG_DIR "/x3_reserve", t, sizeof(t)) && t[0] != '0';
+    return !mem_read_text(LOG_DIR "/x3_reserve", t, sizeof(t)) || t[0] != '0';
 }
 // STRIKE (design 0.4): a crash-<TITLE>.txt this file has not counted yet whose last crash block has a MEM: line with
 // armed items strikes one item (mem_strike_pick: the newest change first); a second crash strikes the next one. The

@@ -27,7 +27,7 @@ C = r"""
 #define STAGE(...) ((void)0)
 typedef int32_t s32x;
 static struct { int fg_mult, target_hz, framegen, render_mode; } g_cfg;
-static size_t flexmem = 0x4c00000u;
+static size_t flexmem = 0x5400000u;
 static int32_t sceKernelAvailableFlexibleMemorySize(size_t *n) { *n = flexmem; return 0; }
 static int g_ss_held; static long g_pre_mem_phys; static int flag, own, refuse, nomap;
 static int mlr_on(void) { return flag; }
@@ -39,7 +39,7 @@ static int sceKernelMapDirectMemory(void **a, size_t n, int pr, int f, long p, s
 static int sceKernelMunmap(void *a, size_t n) { if (a != B.va || n != B.sz || !B.maps || own != 1) abort(); free(a); B.maps = 0; return 0; }
 static int sceKernelReleaseDirectMemory(long p, size_t n) { if (p != B.phys || n != B.sz || B.maps) abort(); frees++; return 0; }
 static void *g_mlr_va; static long g_mlr_phys; static volatile size_t g_mlr_sz;
-""" + fn(HOOKS, "static int __attribute__((unused)) mlr_free(const char *why)") + "#define MLR_FLEX_LEFT 0x2400000u\n" + fn(MAIN, "static int mlr_count(int more, size_t flex, int scaled)") + fn(MAIN, "static void mlr_take(void)") + r"""
+""" + fn(HOOKS, "static int __attribute__((unused)) mlr_free(const char *why)") + "#define MLR_FLEX_LEFT 0x3400000u\n" + fn(MAIN, "static int mlr_count(int more, size_t flex, int scaled)") + fn(MAIN, "static void mlr_take(void)") + r"""
 static int bad;
 #define CHECK(c, ...) do { if (!(c)) { bad++; printf("FAIL line %d: ", __LINE__); printf(__VA_ARGS__); printf("\n"); } } while (0)
 static void set(int m, int hz, int fg, int held, int fl) { g_cfg.fg_mult = m; g_cfg.target_hz = hz; g_cfg.framegen = fg; g_ss_held = held; flag = fl; g_pre_mem_phys = 0x127800000L; allocs = frees = refuse = nomap = 0; }
@@ -55,11 +55,11 @@ int main(void)
             CHECK(mlr_free("t") == 1 && frees == 1 && !g_mlr_sz && !own, "given back"); CHECK(!mlr_free("t") && frees == 1, "once");
         }
     }
-    /* the game keeps what it needs to load a save. 76 MB: CUSA18723 on a base PS4 */
-    { static const struct { int mb, scaled, x, want; } r[] = { { 76, 0, 4, 2 }, { 76, 0, 3, 1 }, { 76, 1, 4, 1 }, { 76, 1, 3, 1 }, { 75, 1, 3, 0 }, { 60, 0, 4, 2 }, { 59, 0, 4, 1 }, { 52, 0, 4, 1 }, { 51, 0, 4, 0 }, { 0, 0, 4, 0 } };
+    /* the game keeps what it needs to load a save */
+    { static const struct { int mb, scaled, x, want; } r[] = { { 88, 0, 4, 2 }, { 88, 0, 3, 1 }, { 88, 1, 4, 0 }, { 100, 1, 4, 2 }, { 99, 1, 4, 1 }, { 92, 1, 3, 1 }, { 91, 1, 3, 0 }, { 76, 0, 4, 2 }, { 75, 0, 4, 1 }, { 68, 0, 4, 1 }, { 67, 0, 4, 0 }, { 0, 0, 4, 0 } };
       for (unsigned i = 0; i < sizeof(r) / sizeof(r[0]); i++) { set(r[i].x, 120, 1, 1, 1); g_cfg.render_mode = r[i].scaled ? 2 : 0; flexmem = (size_t)r[i].mb << 20; mlr_take();
         CHECK(g_mlr_sz == (size_t)r[i].want * 0x800000u, "%d MB, scale %d, x%d: %zu MB", r[i].mb, r[i].scaled, r[i].x, (size_t)g_mlr_sz >> 20); mlr_free("t"); }
-      g_cfg.render_mode = 0; flexmem = 0x4c00000u; }
+      g_cfg.render_mode = 0; flexmem = 0x5400000u; }
     set(4, 120, 1, 1, 1); refuse = 1; mlr_take(); CHECK(!g_mlr_sz && !frees && !own, "no memory: as without it");
     set(4, 120, 1, 1, 1); nomap = 1; mlr_take(); CHECK(!g_mlr_sz && frees == 1 && !own, "not mapped: given back");
     set(4, 120, 1, 1, 1); mlr_take(); const size_t sz = __atomic_exchange_n(&g_mlr_sz, 0u, __ATOMIC_ACQ_REL); CHECK(sz == 0x1000000u && !mlr_free("t") && !frees, "mids_live.h was first");
@@ -80,6 +80,6 @@ assert hook.index("r = shave_game_alloc(") < i < hook.index("// Step 5: Memory v
 assert ": 0x800000u) + g_mlr_sz;" in fn(HOOKS, "static int32_t shave_game_alloc("), "the arena may be cut by that much more"
 step = ML[ML.index("if (g_mlr_sz && g_ext_one"):]
 assert step.index("__atomic_exchange_n(&g_mlr_sz, 0u") < step.index("ML_TAKEN") < step.index("size_t avail = dm_avail("), "taken in one step, before the pool is asked"
-assert re.search(r"t\[0\] != '0'", fn(MAIN, "static int mlr_on(void)\n{")), "off without the file"
-assert "#define MLR_FLEX_LEFT 0x2400000u\n" in MAIN
+assert re.search(r"\|\| t\[0\] != '0'", fn(MAIN, "static int mlr_on(void)\n{")), "the file with 0 switches it off"
+assert "#define MLR_FLEX_LEFT 0x3400000u\n" in MAIN
 print("PASS test_x3_reserve")
