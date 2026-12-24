@@ -548,7 +548,7 @@ static void draw_install(Canvas *c, App *a, int top)
     else { fill_round(c, nx, y, tw, 230, 22, th.panel); dashed_rect(c, nx, y, tw, 230, 4, 14, th.div); }
     draw_text(c, &f->mono, nx + 30, y + 56, "NET CRASH SEND [L2]", net_on ? INK : th.ink, 1);
     draw_text(c, &f->big, nx + 30, y + 172, net_on ? "ON" : "OFF", net_on ? INK : th.ink, -6);
-    char ep[64] = "VPS: ";
+    char ep[224] = "VPS: ";
     const char *thost = a->telemetry_host[0] ? a->telemetry_host : "SERVER";
     cat(ep, thost);
     char pb[16]; itoa_(a->telemetry_port > 0 ? a->telemetry_port : 8765, pb);
@@ -590,7 +590,7 @@ static void draw_beta(Canvas *c, App *a, int top)
     Face *sf = text_width(&f->big, big_st, -6) <= sw - 60 ? &f->big : &f->logo;
     draw_text_clip(c, sf, sx + 30, y + 170, sw - 60, big_st, sfg, -6);
 
-    char ep[96] = "VPS: ";
+    char ep[224] = "VPS: ";
     const char *thost = a->telemetry_host[0] ? a->telemetry_host : "SERVER";
     cat(ep, thost);
     char pb[16]; itoa_(a->telemetry_port > 0 ? a->telemetry_port : 8765, pb);

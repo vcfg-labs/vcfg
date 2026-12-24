@@ -11,6 +11,7 @@ from __future__ import annotations
 import ctypes
 import json
 import os
+import re
 from pathlib import Path
 import shutil
 import subprocess
@@ -1748,6 +1749,13 @@ def test_failed_save_leaves_the_old_file(h: LauncherHarness) -> None:
         assert sb.app.status.startswith(b"NOT SAVED"), sb.app.status
 
 
+def test_endpoint_line_fits_the_longest_host(h: LauncherHarness) -> None:
+    """04 PLUGIN and 06 BETA build "VPS: host:port  |  message" with an unbounded cat()."""
+    need = len("VPS: ") + 63 + 1 + 10 + len("  |  ") + 95 + 1
+    sizes = [int(n) for n in re.findall(r"char ep\[(\d+)\]", APP_C.read_text(encoding="utf-8"))]
+    assert len(sizes) == 2 and all(n >= need for n in sizes), (sizes, need)
+
+
 def test_reset_and_advice_clear_b30_shq_and_auto_preserves_post_mid_3(h: LauncherHarness) -> None:
     """Task T5.3 (Risk 2):
     - do_reset_dev and do_apply_advice must reset below30 (b30) and shallow_queue (shq).
@@ -2454,6 +2462,7 @@ def main() -> int:
         test_save_keeps_safe_mode_of_games_not_switched_on(h)
         test_square_on_plugin_tab_asks_twice(h)
         test_failed_save_leaves_the_old_file(h)
+        test_endpoint_line_fits_the_longest_host(h)
         test_plugins_ini_foreign_sections_are_never_split_or_cut(h)
         test_unreadable_plugins_ini_is_not_replaced(h)
         test_inert_checked_before_safe_state_and_safe_no_work_mem(h)
