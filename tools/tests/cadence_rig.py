@@ -854,7 +854,7 @@ def source(root: pathlib.Path = ROOT) -> str:
         "@LOCK_HOLD@": "if (!vout) lock_hold(1, g_flips);" if lock else "", "@LOCK_VO@": "lock_hold(handle, vf);" if lock else "",
         "@GNM_NATIVE@": "if (g_canvas_mode || !want_fg) {\n" + block(m, "                if (n == 0) {\n", fi).replace("return rc0;", "{ game_rc = rc0; return; }") + "\n    }",
         "@GNM_CANVAS@": gnm_canvas, "@GNM_CLASSIC_SLOTS@": classic_slots, "@GNM_TAIL@": gnm_tail,
-        "@HITCH_FN@": func(cl, "static int cv_dt_step(") + "\n" + func(cl, "static int cv_hitch(") if "static int cv_hitch(" in cl else "",
+        "@HITCH_FN@": "\n".join(func(cl, f"static int {f}(") for f in ("cv_dt_step", "cv_caught_up", "cv_hitch") if f"static int {f}(" in cl) if "static int cv_hitch(" in cl else "",
         "@HITCH@": "int hitch = cv_hitch(dt_us);" if "static int cv_hitch(" in cl else between(cl, "int hitch = dt_us > 66667u", ";") + ";",
         "@OWED_GNM@": block(m, "    if (owed_again((int32_t)handle").replace("return rc;", "game_rc = rc; return;") if "static int owed_again(" in m else "",
         "@OWED_VO@": block(m, "    if (owed_again(handle, index, arg").replace("return vr;", "game_rc = vr; return;") if "static int owed_again(" in m else "",
