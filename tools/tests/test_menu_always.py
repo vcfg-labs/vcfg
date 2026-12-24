@@ -174,6 +174,8 @@ static const char *g_refuse;               /* what frame 120's checks say about 
 static void init_title_id(void) {}
 static int parse_ini_file(const char *p, fg_config_t *c, void *h) { (void)h; if (!strstr(p, "config-")) return 0; *c = g_file; return 1; }
 static void load_adapt_ini(fg_config_t *c, void *h) { (void)h; if (g_adapt_early_crashes >= 2) c->framegen = c->mode = 0; }
+static int g_pro_try_strike_armed;
+static void pro_try_strike_clear(void) { }
 static void cfg_reload_from_disk(int force) { fg_config_t c = g_file; (void)force; load_adapt_ini(&c, NULL); cfg_apply_live(&c, "init"); }
 static void flush_map_run(void) {}
 static void crash_load_modules(void) {}

@@ -276,6 +276,8 @@ static int g_opt_phase = 0, g_opt_early = 0, g_opt_marker = 0;
 static void flush_map_run(void) {{}}
 static void crash_load_modules(void) {{}}
 static void crash_handlers_install(void) {{}}
+static int g_pro_try_strike_armed;
+static void pro_try_strike_clear(void) {{ }}
 static void cfg_reload_from_disk(int init) {{ (void)init; }}
 static void safe_marker(int st) {{ (void)st; }}
 static void safe_arrived(void) {{}}

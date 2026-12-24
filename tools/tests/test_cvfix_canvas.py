@@ -180,6 +180,24 @@ int main(void) {
         CHECK(frame_ok());
     }
 
+    /* 2d. the GPU is seen past it every frame while one is stuck: no load, so the governor keeps its tier */
+    for (int i = 0; i < 100; i++) CHECK(frame_ok());
+    uint32_t tier = cv_gov_tier, steps = lg_count("4 gpu_busy_skips");
+    CHECK(tier != CV_GOV_OFF);
+    CHECK(build(1920)); seq++;
+    for (int i = 0; i < 100 && cv_pending_seq; i++) { cv_gpu_passed++; CHECK(!build(1920)); seq++; }
+    CHECK(!cv_pending_seq && cv_gov_tier == tier && !cv_gov_busy && lg_count("4 gpu_busy_skips") == steps);
+    /* lost frames again and again: after the 8th of the session the canvas stays native */
+    while (lg_count("given up") < 8u) {
+        CHECK(!cv_fault && build(1920)); seq++;
+        for (int i = 0; i < 100 && cv_pending_seq; i++) { cv_gpu_passed++; CHECK(!build(1920)); seq++; }
+        CHECK(!cv_pending_seq);
+    }
+    CHECK(cv_fault == 1 && lg_count("never reported back") == 1u);
+    CHECK(!build(1920)); seq++;
+    cv_fault = 0;                                             /* test only: start over */
+    CHECK(frame_ok());
+
     /* 3a. submit failure, the failed frame never finishes: native for the session */
     CHECK(build(1920));
     seq++;
