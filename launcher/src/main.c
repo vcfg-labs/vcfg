@@ -1644,7 +1644,7 @@ static void load_settings(App *a)
                 int mm = ini_int(s, "manual_mode", 0);
                 int pm = ini_int(s, "post_mid", 0);
                 if (pm == 3) g->dev.post_mid = 3;
-                g->dev.fps_lock = lock_to_dev(lock_from_ini(s));   // also in AUTO: the game's menu sets it, a later dev row must not reset it
+                g->dev.fps_lock   = lock_to_dev(lock_from_ini(s));   // also in AUTO: the game's menu sets it, a later dev row must not reset it
                 if (mm > 0) g->dev.manual_mode = 1;
                 if (g->dev.manual_mode) {
                     int sm = ini_int(s, "shave_mode", 0);
