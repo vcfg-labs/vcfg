@@ -424,6 +424,7 @@ static int g_mbase = 0, g_nmid = 0, g_pcopy_avail = 0, g_pcopy_k = 1;
 static int32_t g_ext_attr_slot = -1;
 static int g_ext_nm = 0;
 static size_t g_ext_one = 0;
+static uint32_t g_late_w, g_late_h, g_late_pitch;
 static void *g_ext_va[8];
 static VoAttr g_attr = {{ .width = 1920u, .height = 1080u, .pitchInPixel = 1920u, .format = 0x80000000u }}, g_ext_attr;
 static uint32_t g_osd_real_fps_x10 = 0, g_last_disk_hash = 0, g_dbg_alloc_fail = 0, g_dbg_allocs = 0;

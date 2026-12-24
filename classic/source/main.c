@@ -960,6 +960,7 @@ static FlexGpuSlot g_flex_gpu_slots[FLEX_GPU_MAX];
 static void *g_pbuf = NULL;
 static long g_pbuf_phys = 0;
 static size_t g_pbuf_sz = 0;
+static size_t g_pbuf_for = 0;   // the surface size it was made for
 static int g_pbuf_ycocg = 0;
 static int g_pbuf_valid = 0;
 static uint32_t g_pbuf_last_seq = 0;
@@ -1602,7 +1603,7 @@ static void *alloc_pbuf_history(size_t surf_sz)
         if (fl) {
             g_pbuf = fl;
             g_pbuf_phys = -1L;
-            g_pbuf_sz = full_sz;
+            g_pbuf_sz = full_sz; g_pbuf_for = surf_sz;
             g_pbuf_ycocg = 0;
             g_pbuf_valid = 0;
             STAGE("alloc_pbuf_history: full FlexibleMemory buffer va=%p sz=0x%zx (flex_av=0x%zx, 0 DirectMemory bytes)",
@@ -1614,7 +1615,7 @@ static void *alloc_pbuf_history(size_t surf_sz)
     if (fl_half) {
         g_pbuf = fl_half;
         g_pbuf_phys = -1L;
-        g_pbuf_sz = half_sz;
+        g_pbuf_sz = half_sz; g_pbuf_for = surf_sz;
         g_pbuf_ycocg = 1;
         g_pbuf_valid = 0;
         STAGE("alloc_pbuf_history: 50%% compressed 5_6_5 16b FlexibleMemory buffer va=%p sz=0x%zx (flex_av=0x%zx, 0 DirectMemory bytes)",
@@ -3129,8 +3130,11 @@ static size_t mid1080_stride(uint32_t pitch, uint32_t h, int neo_tiled)
     size_t raw = (size_t)(neo_tiled ? ((pitch + 255u) & ~255u) : pitch) * (size_t)((h + 127u) & ~127u) * 4u;
     return (raw + 0x7FFFFu) & ~(size_t)0x7FFFFu;
 }
-// generated frames can be written: the game still scans out the size the mid was set up for
-static int mid1080_res_ok(void) { return !g_mid1080 || (g_bw == g_mid1080_bw && g_bh == g_mid1080_bh); }
+// generated frames can be written: the game still scans out the size our buffers were made for. The late ones (frame 120) stay
+// as they are when the game registers another size later (a performance / resolution switch): 4K written into a 1080p buffer
+// of ours ran 24 MB past its end. Native frames then, until the size is back.
+static int late_size_ok(void);
+static int mid1080_res_ok(void) { return g_mid1080 ? (g_bw == g_mid1080_bw && g_bh == g_mid1080_bh) : late_size_ok(); }
 // the warp's nearest-pixel scale: src = mulhi(4 * out, S) = floor(out * cur / out_n) for cur < 4 * out_n, out_n < 2^15
 // (S = ceil(cur * 2^30 / out_n); 3840 -> 1920: 2^31, exactly 2x; test_mid1080 checks every size and coord)
 static uint32_t mid1080_scale(uint32_t cur, uint32_t out_n)
@@ -5155,6 +5159,7 @@ static void on_register_buffers_2buf(int count, size_t surf_sz)
     if (count >= 2 && (g_mbuf_state >= 0 || g_pre_mem != NULL || g_pre_size > 0) && (count == 2 || g_cfg.present_copy == 1 || g_cfg.two_buffer == 1)) {
         if (count == 2) g_runtime_2buf = 1;
         if (g_cfg.present_copy != 2) {
+            if (g_pbuf && surf_sz > g_pbuf_for) release_pbuf();   // the game's buffers have grown: made again below
             if (count == 2 || g_cfg.two_buffer == 1) g_vq_on = 1;
             if (!g_pcopy_avail || g_pcopy_k < 2) {
                 if (alloc_pbuf_history(surf_sz)) {
@@ -6442,6 +6447,8 @@ static void *g_ext_va[8];
 static int g_ext_nm = 0;
 static size_t g_ext_one = 0;   // bytes of each of our scanout buffers (safe_try_activate's one)
 static VoAttr g_ext_attr;
+static uint32_t g_late_w, g_late_h, g_late_pitch;   // the game's size when safe_try_activate made them (0: not from there)
+static int late_size_ok(void) { return !g_late_w || (g_bw == g_late_w && g_bh == g_late_h && g_pitch == g_late_pitch); }
 
 #if defined(VCFG_DEV_REMOTE) && VCFG_DEV_REMOTE
 // cvmap (dev builds only): the PS4 Pro canvas fault hunt. On the first CVMAP_FRAMES canvas frames, log every buffer the
@@ -6815,7 +6822,7 @@ static int og2_game_reregistered(int32_t handle, const VoAttr *attr, int game_hi
     for (int i = 0; i < g_ext_nm && old + i < 16; i++)
         if (old + i >= game_hi && g_buf[old + i] == (uint64_t)(uintptr_t)g_ext_va[i]) g_buf[old + i] = 0;
     int32_t r1 = -1;
-    if (g_ext_nm >= 1 && base >= game_hi) {
+    if (g_ext_nm >= 1 && base >= game_hi && late_size_ok()) {   // another size: ours cannot be scanned out with it
         if (attr) { g_ext_attr = *attr; scan_lin_attr(&g_ext_attr); }
         r1 = HOOK_CONTINUE(sceVideoOutRegisterBuffers, int32_t (*)(int32_t, int32_t, void *const *, int32_t, const VoAttr *),
                            handle, base, g_ext_va, g_ext_nm, &g_ext_attr);
@@ -7918,6 +7925,7 @@ static void safe_try_activate(uint32_t handle)
     g_ext_nm = nm <= 8 ? nm : 8;
     for (int i = 0; i < g_ext_nm; i++) g_ext_va[i] = ext[i];
     g_ext_one = one;
+    g_late_w = g_bw; g_late_h = g_bh; g_late_pitch = g_pitch;
     g_ext_attr = g_attr;
     g_attr = game_attr;
     for (int i = 0; i < nm; i++) g_buf[base + i] = (uint64_t)(uintptr_t)ext[i];
@@ -13253,7 +13261,7 @@ static uint32_t fgs_gate_why_now(void)
         g_inert_reason[0] ? (strncmp(g_inert_reason, "INERT: SAFE", 11) == 0 ? 2 : 1) : 0,
         g_fg_off && !(!g_canvas_mode && g_ab_x_flag), g_cfg.framegen,
         native60_blocks_fg(), __atomic_load_n(&g_fg60_hold, __ATOMIC_ACQUIRE),
-        g_inject_on == 8, g_work != NULL, g_sh8_ok, g_fmt_supported, fg_res_supported(g_bw, g_bh),
+        g_inject_on == 8, g_work != NULL, g_sh8_ok, g_fmt_supported, fg_res_supported(g_bw, g_bh) && mid1080_res_ok(),
         g_prev_idx < game_idx_end(), g_mbuf_state == 1 };
     return fgs_gate_why(&g);
 }
@@ -15391,7 +15399,7 @@ int32_t sceVideoOutRegisterBuffers_hook(int32_t handle, int32_t startIndex, void
                 g_ext_nm = nm <= 8 ? nm : 8;
                 for (int i = 0; i < g_ext_nm; i++) g_ext_va[i] = ext[g_ngame + i];
                 g_ext_attr = *attr;
-                g_mid1080 = 0;   // RegisterBuffers-time mids: the game's size
+                g_mid1080 = 0; g_late_w = 0;   // RegisterBuffers-time mids: the game's size
                 g_pcopy_avail = (want_pcopy && nm >= 4);
                 g_pcopy_k = nm >= 6 ? 3 : (nm >= 4 ? 2 : 1);
                 if (g_pcopy_avail) g_nmid = g_pcopy_k;

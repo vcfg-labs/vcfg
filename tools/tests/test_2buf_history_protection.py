@@ -780,6 +780,13 @@ static void test_suite2_lowmem_flex_and_ycocg_fallback(void)
     ASSERT(g_pbuf_ycocg == 1);
     ASSERT(g_sim_dm_used == dm_before); // 0 B extra DirectMemory!
 
+    // 2C: the game registers larger buffers: the history of the old size is not kept (3840x2160 written into it ran past its end)
+    on_register_buffers_2buf(2, 0x800000u);
+    ASSERT(g_pbuf_sz == 0x440000u);          // the same size: kept
+    g_sim_flex_avail = 0x4000000ULL;
+    on_register_buffers_2buf(2, 0x1FE0000u);
+    ASSERT(g_pbuf == NULL || g_pbuf_sz >= (0x1FE0000u >> 1));
+
     // VideoOutClose cleanup test: sceVideoOutClose_hook releases g_pbuf cleanly
     ASSERT(sceVideoOutClose_hook(g_handle) == 0);
     ASSERT(g_pbuf == NULL);
