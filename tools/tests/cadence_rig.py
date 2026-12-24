@@ -722,6 +722,7 @@ int main(int argc, char **argv)
         if (k == (int)A("off_from", -1)) { gov_off = 1; cv_gov_tier = CV_GOV_OFF; }
         if (k == (int)A("off_to", -1)) { gov_off = 0; cv_gov_tier = 0u; }
         if (fg_from > 0) fg_on = k >= fg_from;   /* off until this frame */
+        if (k == (int)A("mult_at", -1)) g_cfg.fg_mult = (int)A("mult_to", 2);   /* the player picks another multiplier */
         if (k == fg_until) fg_on = 0;            /* generation goes off, the output and the lock stay */
         cur_buf = (int)((uint32_t)k - given_n) % nbuf_game;      /* the buffer of a frame it gave up is free again */
         cur_frame = k; cur_game_ns = (int64_t)(gpu_us[k] * 1000);
@@ -816,6 +817,8 @@ def source(root: pathlib.Path = ROOT) -> str:
     if lock:
         fns.append(func(m, "static int player_lock(void)"))
         fns.insert(0, "static void lock_even(void);" if "static void lock_even(void)" in m else "")
+        if "static void lock_phase(" in m:                               # PAIR PHASE
+            fns.insert(0, func(m, "static void lock_phase(").split("{")[0] + ";")
         fns.append(between(m, "// The player's FPS lock (pace_policy.h), at the end of both flip hooks", '#include "mids_live.h"'))
     if "static void auto_mult_frame(" in m:                                 # multiplier Auto
         fns.append(func(m, "static void auto_mult_frame("))

@@ -432,7 +432,7 @@ class CallSites(unittest.TestCase):
     def test_periodic_lines_use_lgd(self):
         for pre in ("LATENCY real frame", "CADENCE (vblanks", "CPU release->submit", "STAT gnm:",
                     "PASSES ms:", "PASS RAW last", "PASSES split ms", "FRAMES %u", "HOOK ms per FG", "QUEUE shallow %s",
-                    "BELOW30 %s", "CPU plugin:", "OWN fg-off:"):
+                    "BELOW30 %s", "PHASE ms per pair", "CPU plugin:", "OWN fg-off:"):
             self.assertIn('lgd("' + pre, MAIN_C, pre)
             self.assertNotIn(' lg("' + pre, MAIN_C, pre)
         lgd = extract_function(MAIN_C, "static void lgd(const char *fmt, ...)")

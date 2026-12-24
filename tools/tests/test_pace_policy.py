@@ -152,6 +152,34 @@ int main(void)
 """
 
 
+class TestPairPhase(unittest.TestCase):
+    """pair_phase_step: the grid moves until the submit is two refreshes ahead of the generated frame, never past the reserve."""
+
+    def test_steps(self) -> None:
+        out = compile_and_run("""#include <stdio.h>
+#include "pace_policy.h"
+int main(void) {
+    PairPhase p = {0};
+    int64_t ahead = 40000; int32_t s = 0;
+    for (int i = 0; i < 30; i++) pair_phase_step(&p, 100000, 100000 + ahead, 9000, 8333);
+    printf("%u ", p.run);                                  /* early 30 times in a row: the lock starts */
+    for (int i = 0; i < 400; i++) { s = pair_phase_step(&p, 100000, 100000 + ahead, 9000, 8333); ahead -= s; p.spare -= s; }
+    printf("%d %d %u ", (int)ahead, s, p.run);            /* two refreshes, stands still */
+    ahead = 40000; p = (PairPhase){0};
+    for (int i = 0; i < 400; i++) { s = pair_phase_step(&p, 100000, 100000 + ahead, 20000, 8333); ahead -= s; p.spare -= s; }
+    printf("%d %u ", (int)ahead, p.run);                  /* a pair that takes 20 ms keeps its reserve */
+    s = pair_phase_step(&p, 100000, 101000, 20000, 8333);
+    printf("%d %d ", p.spare, s);                         /* one long frame: late by 2 ms at most, the grid goes back */
+    s = pair_phase_step(&p, 100000, 0, 20000, 8333);
+    printf("%d %u", s, p.known);                          /* no place in the queue: nothing moves */
+}""").split()
+        self.assertEqual(out.pop(0), "30")
+        self.assertAlmostEqual(int(out[0]), 16666, delta=10)
+        self.assertEqual(out[1:3], ["0", "0"])
+        self.assertAlmostEqual(int(out[3]), 21000, delta=10)
+        self.assertEqual(out[4:], ["0", "-2000", "-750", "0", "0"])
+
+
 class TestShallowQueue(unittest.TestCase):
     @classmethod
     def setUpClass(cls) -> None:

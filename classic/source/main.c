@@ -8553,7 +8553,7 @@ static uint32_t fg_eff_mult_now(void)
 // case is left: a game so fast that its next frame comes before the canvas has finished the pair before gets no pair for
 // it, every second time. So a frame that was to have a pair and has none makes the pairs' own rate a limit here too, as
 // long as that holds the game.
-static struct { uint64_t next, at, even; uint32_t pair, want, tight; FpsLockPlace place; } g_lk;   // pair, want: frames of the pair this hook has made / wanted
+static struct { uint64_t next, at, even; uint32_t pair, want, tight, hold_us; int32_t step; int phased; FpsLockPlace place; PairPhase phase; } g_lk;   // pair, want: frames of the pair this hook has made / wanted
 #define LOCK_LATE_WINS 60
 static volatile int g_lock_late;   // windows of 0.5 s the late start has been waited for (lock60_sync), 0: not waited
 static uint32_t pll_ready_us(uint32_t m);
@@ -8565,6 +8565,20 @@ static void mr_flip_wait(void)
     uint64_t until;
     while ((until = __atomic_load_n(&g_mr_hold_until, __ATOMIC_ACQUIRE)) != 0ull && sceKernelGetProcessTime() < until) sceKernelUsleep(1000);
 }
+// PAIR PHASE, from hfr_fifo_wait: the pair that starts now. mid_us: the refresh of its generated frame.
+// The log says where the plugin held the game: in the queue before the submit (queue, all of it latency) or in the lock after it.
+static void lock_phase(uint64_t now_us, uint64_t mid_us, uint32_t need_us, uint32_t vb_us, uint32_t queue_us)
+{
+    static uint32_t n, queue_sum, hold_sum;
+    g_lk.step = pair_phase_step(&g_lk.phase, now_us, mid_us, need_us, vb_us);
+    g_lk.phased = 1;
+    queue_sum += queue_us; hold_sum += g_lk.hold_us;
+    if (++n < 60u) return;
+    lgd("PHASE ms per pair: queue %.1f lock %.1f | ahead %.1f need %.1f spare %.1f | step %d us, tight %u, early row %u\n",
+       queue_sum / 60000.0, hold_sum / 60000.0, mid_us ? (double)(int64_t)(mid_us - now_us) / 1000.0 : 0.0, need_us / 1000.0,
+       g_lk.phase.known ? g_lk.phase.spare / 1000.0 : 0.0, g_lk.step, g_lk.tight, g_lk.phase.run);
+    n = queue_sum = hold_sum = 0u;
+}
 static void lock_hold(int32_t handle, uint32_t flips)
 {
     mr_flip_wait();
@@ -8575,8 +8589,14 @@ static void lock_hold(int32_t handle, uint32_t flips)
     int paired = g_lk.pair != 0u, fits = lock * n >= ohz;   // fits: the pair itself takes as long as the lock asks for
     if (g_lk.want && !paired) g_lk.tight = 60u;
     else if (n == 1u && g_lk.tight) g_lk.tight--;   // no pairs are asked for: over after 60 frames
+    if (paired && !g_lk.phased) g_lk.phase = (PairPhase){0};   // a pair nobody measured (x3 / x4, 60 Hz): the row of the x2 pairs before it says nothing here
+    g_lk.phased = 0;
+    int32_t step = paired ? g_lk.step : 0;
+    if (paired && fits && g_lk.phase.run >= PAIR_PHASE_RUN) g_lk.tight = 60u;
     g_lk.pair = g_lk.want = 0u;
+    g_lk.step = 0;
     g_lk.at = 0ull;
+    g_lk.hold_us = 0u;
     if (!g_freq || flips <= INJECT_AFTER_FLIPS || (fits && (n == 1u || !g_lk.tight))) { g_lk.next = 0ull; return; }
     if (g_lk.tight) g_lk.tight--;
     uint64_t due = fps_lock_due(&g_lk.next, sceKernelGetProcessTimeCounter(), fits ? vb_ticks(g_freq, q8, n) : fps_lock_period(g_freq, q8, ohz, lock));
@@ -8585,6 +8605,12 @@ static void lock_hold(int32_t handle, uint32_t flips)
     uint64_t t1 = sceKernelGetProcessTime();
     uint32_t held = (uint32_t)(t1 - t0);
     if (fits && held > q8 >> 9) g_lk.tight = 60u;
+    if (fits && paired && g_lk.phase.known) {
+        if (held > PAIR_PHASE_KEEP_US) g_lk.tight = 60u;
+        g_lk.next += (int64_t)step * (int64_t)g_freq / 1000000;
+        g_lk.phase.spare -= step;
+    }
+    g_lk.hold_us = held;
     if (!fits && held > q8 >> 10) {   // not for a game that keeps about this rate by itself
         uint64_t sub = g_last_submit_enter_t > g_vo_last_submit_enter_t ? g_last_submit_enter_t : g_vo_last_submit_enter_t;
         uint32_t ready = paired && ohz % lock == 0u ? pll_ready_us(n - 1u) : 0u;
@@ -11201,9 +11227,10 @@ static uint32_t hfr_fifo_wait(int32_t handle, uint32_t n_gen, int planned, int v
     uint64_t room_us = planned ? slotplan_room_until(t0, vb_us, pend + want) : 0ull;   // until then room is waited for
     uint32_t lim = planned ? SP_FIFO - 2u :                         // room for a pair of one: normally no wait
                    n_gen >= 3u ? (g_nmid >= 4 ? 1u : 2u) : x2 && g_x2_once ? 1u : 3u;
+    uint64_t real = 0ull;
     for (;; now = sceKernelGetProcessTime()) {
         if (!g_canvas_mode || !canvas_release_blocked()) {
-            uint64_t real = pll_queued_real_us(handle, vb_us, &pend);
+            real = pll_queued_real_us(handle, vb_us, &pend);
             if (!real) pend = cc_pending_flips();
             if (pend + (n_gen >= 3u && !vout ? 2u : flips + 1u) <= SP_FIFO && (!real || pend <= lim || now + need >= real + vb_us)) {
                 if (now + ready + vb_us >= due + X2_EDGE_US && (now >= room_us || pend + want <= SP_FIFO)) { stuck = 0; break; }
@@ -11215,6 +11242,7 @@ static uint32_t hfr_fifo_wait(int32_t handle, uint32_t n_gen, int planned, int v
         sceKernelUsleep(200);
     }
     qd_pair(&g_qd, (uint32_t)(now - t0));
+    if (n_gen == 1u && !planned && !x2 && g_canvas_mode && !stuck) lock_phase(now, real ? real + vb_us : 0ull, need, vb_us, (uint32_t)(now - t0));
     x2_t0_us = x2 ? t0 : 0ull;
     x2_hold_us = held ? (uint32_t)(now - held) : 0u;
     x2_row = held ? x2_row + 1u : 0u;
