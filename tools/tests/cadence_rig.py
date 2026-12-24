@@ -148,7 +148,7 @@ static struct { int framegen, uncap_auto, fps_lock, fg_mult, target_hz, pace_ord
 static uint64_t g_freq = 1000000000ull;
 static volatile int g_out_hz = 60;
 static struct { int on, lock, route; } g_ff;   /* Force FG: the lock is set for it, the player's own values are kept here */
-static int g_fg_off, g_canvas_mode = 1, g_nmid = 1, g_ov_only, g_boot_fg_off, g_auto_route = 1, g_mbase = 4, g_ngame = 3, g_nbuf = 16;
+static int g_fg_off, g_canvas_mode = 1, g_nmid = 1, g_ov_only, g_boot_fg_off, g_cls60_native, g_auto_route = 1, g_mbase = 4, g_ngame = 3, g_nbuf = 16;
 static volatile uint32_t g_eff_mult = 2u, g_last_sub_mult = 1u;
 static volatile int g_hfr_60_regime;
 static volatile uint32_t g_hfr_60_probe;

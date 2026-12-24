@@ -476,6 +476,7 @@ static int32_t vo_submit_flip_raw(int32_t handle, int32_t index, uint32_t mode, 
 // q-cpucost cuts (cpu_cost.h), one opt-in file each, read once by cc_read_cuts when the io thread starts.
 static int g_cc_monev = 0, g_cc_iolazy = 0, g_cc_nospin = 0, g_cc_quiet = 0;
 static int g_cls60 = 0;   // flag file cls60_<CUSA> (cls60.h)
+static int g_cls60_native = 0;   // cls60 gave the game its native 60: VideoOut hears the game's own flip rate until the pairs are back
 static int g_fast_pace = 0;   // FG Fast pacing (pace_policy.h fast_slots): opt-in file LOG_DIR/fastpace_<TITLE>
 static volatile uint32_t g_cc_lines = 0, g_cc_klog_bytes = 0;   // lines through klog and their bytes (CPU plugin line)
 
@@ -8810,7 +8811,7 @@ static int uncap_flip(void)
 }
 static int32_t hfr_desired_flip_rate(void)
 {
-    if (!g_cfg.framegen || g_fg_off || g_ov_only || g_boot_fg_off == 1)
+    if (!g_cfg.framegen || g_fg_off || g_ov_only || g_boot_fg_off == 1 || g_cls60_native)
         return !uncap_flip() && g_game_flip_rate >= 0 && g_game_flip_rate <= 2 ? g_game_flip_rate : 0;
     return 0;   // every flip one refresh: what stays longer is flipped again (hfr_mid_refreshes) or has no successor yet
 }
@@ -12240,6 +12241,10 @@ static void cls60_tick(double rfps, uint32_t cur_rfps, uint32_t n)
     static int last_rate;
     int rate = g_game_flip_rate, ask = rate >= 1 ? -1 : last_rate >= 1;   // 0 = 60 Hz, 1 = 30, 2 = 20
     last_rate = rate;
+    if (g_cls60_native && !g_detected_60fps) {   // the pairs are back and pace the game again
+        g_cls60_native = 0;
+        hz_sync_flip_rate_hw();
+    }
     int hold = __atomic_load_n(&g_fg60_hold, __ATOMIC_ACQUIRE);
     int setup = g_inject_on == 8 && !g_canvas_mode && g_mbuf_state == 1 && g_cfg.framegen && !g_fg_off && !g_menu_open &&
                 !g_detected_60fps && !hfr_allows_60fps_fg() && __atomic_load_n(&g_out_hz, __ATOMIC_RELAXED) < 100 &&
@@ -12257,6 +12262,7 @@ static void cls60_tick(double rfps, uint32_t cur_rfps, uint32_t n)
     if (a == C60_LEAVE) {   // before the hold ends: no pair in between
         __atomic_fetch_or(&g_forcefg_seen, 4u, __ATOMIC_ACQ_REL);   // 4: leave as fg60 does
         if (native60_take()) {
+            g_cls60_native = 1;   // a menu or a scene that asks for 30 runs at 30, and fg60's way back sees it
             vn_event(VN_LADDER_NATIVE_60, 1u, 0);
             lg("cls60: game held >= 53 fps for 5 s (flip %u) -> native 60 (FG off)\n", n);
         }

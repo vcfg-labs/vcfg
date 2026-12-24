@@ -22,7 +22,7 @@ C = r"""
 #include <stdio.h>
 #include <string.h>
 static struct { int framegen, uncap_auto; } g_cfg;
-static int g_fg_off, g_ov_only, g_boot_fg_off, g_safe = 1, g_safe_active, g_bench_enabled, g_dbg_hooks, g_hooks_installed = 1, g_handle = 5;
+static int g_fg_off, g_ov_only, g_boot_fg_off, g_cls60_native, g_safe = 1, g_safe_active, g_bench_enabled, g_dbg_hooks, g_hooks_installed = 1, g_handle = 5;
 static int32_t g_game_flip_rate = -1;
 static volatile int32_t g_hw_flip_rate_applied = -1;
 static volatile int g_out_hz = 60;
@@ -44,7 +44,7 @@ static int bad;
 #define CHECK(c, ...) do { if (!(c)) { bad++; printf("FAIL line %d: ", __LINE__); printf(__VA_ARGS__); printf("\n"); } } while (0)
 static void start(int fg, int row, int active)   /* active: frame 120 has set frame generation up */
 {
-    g_cfg.framegen = fg; g_cfg.uncap_auto = row; g_safe_active = active; g_ov_only = g_fg_off = g_boot_fg_off = g_bench_enabled = 0;
+    g_cfg.framegen = fg; g_cfg.uncap_auto = row; g_safe_active = active; g_ov_only = g_fg_off = g_boot_fg_off = g_cls60_native = g_bench_enabled = 0;
     g_game_flip_rate = -1; g_hw_flip_rate_applied = -1; calls = 0; got = -9;
 }
 int main(void)
@@ -65,6 +65,10 @@ int main(void)
     /* generation switched off in the game (it was set up): the row decides */
     start(1, 1, 1); sceVideoOutSetFlipRate_hook(5, 1); g_cfg.framegen = 0; hz_sync_flip_rate_hw(); CHECK(got == 0 && calls == 1, "the row is on");
     g_cfg.uncap_auto = 0; hz_sync_flip_rate_hw(); CHECK(got == 1, "and off"); g_cfg.framegen = 1; hz_sync_flip_rate_hw(); CHECK(got == 0, "generation again");
+    /* native 60 taken by cls60 with generation set up: the game's own rate, until the pairs are back */
+    start(1, 0, 1); sceVideoOutSetFlipRate_hook(5, 0); g_cls60_native = 1; sceVideoOutSetFlipRate_hook(5, 1); CHECK(got == 1, "a menu at 30 in native 60: %d", got);
+    sceVideoOutSetFlipRate_hook(5, 0); CHECK(got == 0, "the fight again"); sceVideoOutSetFlipRate_hook(5, 1);
+    g_cls60_native = 0; hz_sync_flip_rate_hw(); CHECK(got == 0, "the pairs pace the game again: %d", got);
     /* the overlay alone (g_ov_only) leaves the rate to the game unless the row is on */
     start(1, 0, 1); g_ov_only = 1; sceVideoOutSetFlipRate_hook(5, 1); CHECK(got == 1, "overlay"); g_cfg.uncap_auto = 1; hz_sync_flip_rate_hw(); CHECK(got == 0, "overlay, row on");
     /* a game that never asks, or asks for every refresh, is left alone */

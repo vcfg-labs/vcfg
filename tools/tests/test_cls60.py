@@ -153,6 +153,11 @@ class Cls60(unittest.TestCase):
                      "rate <= 0", "ask = rate >= 1 ? -1 : last_rate >= 1", "if (native60_take())"):
             self.assertIn(need, body)
         self.assertLess(body.index("if (native60_take())"), body.index("fetch_and(&g_fg60_hold"))
+        # in native 60 VideoOut hears the game's own rate, and the pairs take it over again when they are back
+        self.assertLess(body.index("if (native60_take())"), body.index("g_cls60_native = 1;"))
+        back = body[body.index("if (g_cls60_native && !g_detected_60fps)"):]
+        self.assertLess(back.index("g_cls60_native = 0;"), back.index("hz_sync_flip_rate_hw();"))
+        self.assertLess(body.index("hz_sync_flip_rate_hw();"), body.index("cls60_step("))
 
 
 if __name__ == "__main__":
