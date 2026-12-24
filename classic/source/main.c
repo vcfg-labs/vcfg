@@ -9953,6 +9953,7 @@ static uint32_t ua_looking(uint32_t rm);   // uncap_auto.h
 static void menu_restart_io(uint64_t now);
 static void uc_io_tick(uint64_t now);   // uncap.h
 static void neo_io_tick(uint64_t now);  // neomap.h
+static void mpp_io_tick(uint64_t now);   // mempool_probe.h, further down
 static void ua_io_tick(uint64_t now);   // uncap_auto.h
 static void neo_flip(void);
 #if VCFG_DEV_REMOTE
@@ -10005,6 +10006,7 @@ static void *io_thread(void *arg)
         rs_io_tick(sceKernelGetProcessTime());   // render_scale.h, once a second: the verdict of a render mode start, Unreal 4's percentage
         uc_io_tick(sceKernelGetProcessTime());   // uncap.h: the game's own frame limit (flag LOG_DIR/uncap)
         neo_io_tick(sceKernelGetProcessTime());  // neomap.h: the places that ask "is this a Pro?" (flag LOG_DIR/neomap)
+        mpp_io_tick(sceKernelGetProcessTime());  // mempool_probe.h: the counts of the game's memory pool (flag LOG_DIR/mempool_probe)
         ua_io_tick(sceKernelGetProcessTime());   // uncap_auto.h, once a second: the game's own rate, the verdict of a start that lifts its limit
 #if VCFG_DEV_REMOTE
         wm_tick(sceKernelGetProcessTime());
@@ -14910,6 +14912,7 @@ static void upsrep_note(const char *where);   // ups_report.h (dev): how often t
 #include "uncap.h"          // UNCAP: the frame limit a game puts on itself (flag LOG_DIR/uncap, off by default)
 #include "game_imports.h"   // the game's own calls of a system function, found in its image
 #include "neomap.h"         // NEOMAP: where the game asks "is this a Pro?", and a yes at one place (flags LOG_DIR/neomap, LOG_DIR/uncap "neo <k>")
+#include "mempool_probe.h"  // MEMPOOL: does the game keep its memory in a kernel memory pool, and how much of it is unused (flag LOG_DIR/mempool_probe)
 #include "uncap_auto.h"     // UNCAP AUTO: the menu row "Unlock FPS" on top of it (config key uncap_auto, off by default)
 
 int32_t sceVideoOutRegisterBuffers_hook(int32_t handle, int32_t startIndex, void *const *addresses, int32_t bufferNum, const VoAttr *attr)
@@ -17397,6 +17400,7 @@ s32 attr_public __attribute__((force_align_arg_pointer)) plugin_load(s32 argc, c
     us_boot();   // LOG_DIR/render_scale "ue" only: Unreal 4, the code that reads the render scale (ue_scale.h)
     uc_boot();   // LOG_DIR/uncap only (uncap.h)
     neo_boot();  // LOG_DIR/neomap or LOG_DIR/uncap "neo <k>" only (neomap.h)
+    if (!g_bench_enabled) mpp_boot();   // LOG_DIR/mempool_probe only, read only (mempool_probe.h)
     ua_boot();   // uncap_auto = 1 only (uncap_auto.h): after the three above, it leaves the start to them
     padhook_install();   // pad_keep.h: next to the other hooks, before the game reads the pad
 #if VCFG_DEV_REMOTE
