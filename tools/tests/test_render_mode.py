@@ -161,7 +161,7 @@ static struct { int render_mode; } g_cfg, g_menu_edit;
 static volatile int g_menu_open;
 static int g_is_neo = 0, g_bench_enabled = 0, g_adapt_early_crashes, g_adapt_oom_fg_off;
 static uint32_t g_flips, g_vo_submit_flips;
-static volatile int g_rm_trying;
+static volatile int g_rm_trying, g_rm_left;
 static struct { int state, half; uint32_t own_w, own_h; } g_ups;
 static int g_can;                       /* what ups_front_register finds out: a set below 1280x720 can be shown */
 static char g_app[8] = "01.00";
@@ -225,7 +225,7 @@ static void start(int mode)                           /* plugin_load */
     g_rs_ue_done = 0; g_rs_ue_val = 0; g_rs_ue_read = 0; g_scene_w = g_scene_h = 0; g_rs_file = 0; g_rs_fd = -1;
     memset(&g_rm, 0, sizeof(g_rm)); g_rm.k = g_rm.result = g_rm.last = -1;
     memset(&g_ups, 0, sizeof(g_ups)); memset(&g_bx, 0, sizeof(g_bx)); g_ups.half = g_can;
-    g_rm_trying = g_ups_auto = 0; g_flips = g_vo_submit_flips = 0; g_tw = g_th = g_td = 0; g_main_w = g_main_h = g_main_draws = g_main_nsizes = g_main_scans = 0;
+    g_rm_trying = g_rm_left = g_ups_auto = 0; g_flips = g_vo_submit_flips = 0; g_tw = g_th = g_td = 0; g_main_w = g_main_h = g_main_draws = g_main_nsizes = g_main_scans = 0;
     g_writes = g_mprotect = g_modlists = 0; g_order[0] = 0;
     g_cfg.render_mode = mode; gv_half_wide = g_is_neo;
     { static const RmFull b = { 1920, 1080, 1920, 1080 }; rm_sizes(&b); g_rs_full[0][0] = 1920; g_rs_full[0][1] = 1080; g_rs_full[1][0] = g_rs_full[1][1] = 0; g_rm_sized = 0; }
@@ -278,7 +278,7 @@ static void b_search(void)
     CHECK(ups_parse(ups_flag((char[48]){ 0 }, 48)).on, "the upscaler is on without its file");
     play(60);
     RmRec r = now();
-    CHECK(r.pick == VAR && r.ok == (1 << 3 | 1) && !r.ntried && !g_rm_trying && row_ok(3, "it works: the game draws 1280x720"), "it works: %s", fs_get(REC));
+    CHECK(r.pick == VAR && r.ok == (1 << 3 | 1) && !r.ntried && !g_rm_trying && !g_rm_left && row_ok(3, "it works: the game draws 1280x720"), "it works: %s", fs_get(REC));
 
     /* no variable; the right place is the pair of register moves: movabs, movabs, then this one; never the table's stores */
     clean(); image(0, 0); game(REGS, 0, 0, 0);
@@ -316,6 +316,10 @@ static void b_search(void)
     start(0); CHECK(row(0) == OPT_RM_HIDDEN && row(3) != OPT_RM_HIDDEN && !touched(), "and at the next start the row goes");
     snprintf(g_app, sizeof(g_app), "01.05"); start(0); CHECK(row(0) == OPT_RM_OPEN, "a game update: open again");
 
+    /* a size at the very start of a segment: the log shows the 12 bytes in front of a place, and in front of a segment may be nothing at all */
+    clean(); image(1, 0); put(DATA, "8007000038040000"); game(VAR, 0, 0, 0); start(3);
+    { char l[2][240]; for (int i = 0; i < 2; i++) { char w[32]; snprintf(w, sizeof(w), "w 0x%08x", 0x400000 + DATA + (i ? 0x40 : 0)); const char *a = strstr(fs_get(LOG_DIR "/rscale-TITLE00001.txt"), w); snprintf(l[i], sizeof(l[i]), "%.*s", a ? (int)strcspn(a, "\n") : 0, a ? a : ""); }
+      CHECK(strstr(l[0], "1920x1080") && !strstr(l[0], " | 0") && strstr(l[1], " | 0"), "the first place of the data: '%s', a later one: '%s'", l[0], l[1]); }
     /* nothing has an effect: at most RM_MAX_TRIES starts change the game */
     clean(); image(1, 1); game(MEM, 0, 0, 0); scene1080 = 1;
     int n = 0;
@@ -325,9 +329,10 @@ static void b_search(void)
     clean(); image(1, 0); game(VAR, 0, 0, 0); scene1080 = 1;
     start(3); play(40); CHECK(now().pick == VAR && !(now().ok & 1), "a loading picture alone: a verdict for now");
     play(60); CHECK(now().pick == -1 && rm_why(g_rm.r, VAR) == 1, "the scene is still 1080p: %s", fs_get(REC));
+    CHECK(changed(VAR) && !g_rm_trying && g_rm_left, "no effect, and the changed bytes are still there: a crash later in this start is not frame generation's");
     /* the page does not open: nothing written, the next start tries the next one */
     clean(); image(0, 0); game(MOVABS, 0, 0, 0); g_refuse = 1; start(3);
-    CHECK(!touched() && !g_ups_auto && !g_rm_trying && row(3) == OPT_RM_NEXT && now().open == -1, "a closed page: %s", fs_get(REC));
+    CHECK(!touched() && !g_ups_auto && !g_rm_trying && !g_rm_left && row(3) == OPT_RM_NEXT && now().open == -1, "a closed page: %s", fs_get(REC));
     g_main_nsizes = 1; g_main_sizes[0] = 1280u << 16 | 720u;
     CHECK(gv_has_target(1280, 720) && gv_has_target(1296, 736) && gv_has_target(1264, 704) && !gv_has_target(1297, 720) && !gv_has_target(1263, 720) && !gv_has_target(1280, 737) && !gv_has_target(1920, 1080), "16 pixels");
     /* no RegisterBuffers call was seen: that is no measurement */
@@ -1223,6 +1228,7 @@ for name, a, b in (
     ("rank", "return c->prot & 2 ? 0 : 4;", "return 4;"),
     ("limit", "if (out >= RM_MAX_TRIES || dead >= RM_MAX_DEAD) return -1;", ""),
     ("blame", "if (died && !proven) rm_blame();", ""),
+    ("left", "    g_rm_left = !good;\n", ""),
     ("blame_strikes", "    rm_unstrike();\n", ""),
     ("blame_verdict", '!strncmp(t, "armed", 5)', "1"),
     ("blame_older", "        if (!i) i = 1;", "        if (0) i = 1;"),
@@ -1335,6 +1341,7 @@ for ok, what in (
     (MAIN.count("opt_menu_add_render(vis, nvis, os.rm)") == MAIN.count("nvis = opt_menu_rows_cv(") == 4, "the row is drawn and counted the same way"),
     ("if (g_rs_cmd.mode == 2) attr = rs_scanout_note(attr, &rs_attr);" in MAIN, "1440x810 is a size of a tag start too: only that start may change it"),
     ("} else if (RM_TRYING) {" in read("debug_hooks.h"), "a crash on trial adapts nothing"),
+    ("#define RM_TRYING (g_rm_trying || g_rm_left)" in MAIN, "nor does one after a size without effect"),
     ('"render_mode"' in (ROOT / "launcher/src/main.c").read_text(encoding="utf-8", errors="replace"), "the app keeps the key"),
 ):
     if not ok:

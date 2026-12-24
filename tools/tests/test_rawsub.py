@@ -110,6 +110,17 @@ class MainCallSites(unittest.TestCase):
         raw_end = self.src.index("}", raw)
         self.assertIn("HOOK_CONTINUE(sceVideoOutSubmitFlip,", self.src[raw:raw_end])
 
+    def test_one_thread_at_a_time_in_our_part(self):
+        # Both hooks write the same places in the GPU's memory and set up at frame 120. The 250 ms rule alone let a second thread's
+        # VideoOut flip in while a SubmitAndFlip of the first one was still inside (that set-up, a full flip queue).
+        g = self.src[self.src.index("static int32_t flip_inner_ex("):]
+        head = g[:g.index("owed_again(")]
+        self.assertRegex(head, r"__attribute__\(\(cleanup\(gnm_flip_out\), unused\)\) const int \w+ = __atomic_add_fetch\(&g_gnm_flip_in, 1,")
+        self.assertIn("__atomic_sub_fetch(&g_gnm_flip_in, 1,", self.src)
+        i = self.src.index("int32_t sceVideoOutSubmitFlip_hook(")
+        gate = self.src.index("|| __atomic_load_n(&g_gnm_flip_in, __ATOMIC_SEQ_CST) || index < 0) {", i)
+        self.assertLess(gate, self.src.index("++g_vo_submit_flips", i))
+
     def test_gnm_raw_wrapped(self):
         self.assertIn("rs_raw_end(&g_rs_gnm, 1u, t0)", self.src)
         self.assertIn("rs_raw_end(&g_rs_vo, 2u, t0)", self.src)

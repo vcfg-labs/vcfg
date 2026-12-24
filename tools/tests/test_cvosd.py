@@ -107,7 +107,8 @@ def build_runtime_harness() -> str:
     fn_cv_emit_one = extract_func(MAIN_C, "static uint32_t *cv_osd_emit_one(")
     fn_cv_splice_multi = extract_func(MAIN_C, "static uint32_t cv_osd_splice_canvas_dcb_multi(")
     fn_cv_splice = extract_func(MAIN_C, "static uint32_t cv_osd_splice_canvas_dcb(")
-    fn_cv_native = extract_func(MAIN_C, "static uint32_t build_dcb_canvas_osd(")
+    co = MAIN_C.index("static uint32_t g_co_tag[4]")   # its places
+    fn_cv_native = MAIN_C[co:MAIN_C.index("static uint32_t build_dcb_canvas_osd(", co)] + extract_func(MAIN_C, "static uint32_t build_dcb_canvas_osd(")
     fn_cfg_slim = extract_func(MAIN_C, "static void cfg_slim(fg_config_t *c)")
     keep = (SRC / "pad_keep.h").read_text(encoding="utf-8")
     fn_pad_keep = keep[keep.index("#define PAD_ALIVE_US"):keep.index("/* end pad keep core */")]
@@ -290,6 +291,7 @@ static int g_cv_c236 = 0;
 static volatile int g_st_fg_on = 1;                  /* main.c: frames are being generated */
 static uint32_t cv_last_seq = 0;
 static volatile uint32_t cv_last_used_c236 = 0;
+static int fg_stopped(void) { return 0; }   /* the canvas goes on: test_menu_truth.py, test_menu_close_save.py */
 static volatile int g_out_hz = 60, cv_c236_user_off = 0, g_cv_gv_state = 0, g_slotplan = 0;
 static volatile int g_cv_gv_on = 1, g_cv_hud_on = 1;
 static volatile uint32_t cv_mvg_mvmode = 0, cv_mvg_shadow = 0, cv_mvg_vtgt = 0;
@@ -570,7 +572,7 @@ int main(void)
 
     cv_last_dfmt = 10u;
     uint32_t n_osd = cv_osd_splice_canvas_dcb(mine, n0, B_VA, MID_VA, 1920u, 10u, slot, seq);
-    CHECK(n_osd == n0 + 33u);
+    CHECK(n_osd == n0 + 66u);   /* a pass per picture since 24.12: with one for both, B was behind the panel of the mid too */
     /* Verify osd8 pass is present AFTER original body and BEFORE final 84-dword epilogue */
     int osd_at = find_shader_pass(mine, n_osd, (uint64_t)(uintptr_t)(g_gpu + g_sh8_off[15]), OSD8_RSRC1, OSD8_RSRC2);
     CHECK(osd_at > 0 && (uint32_t)osd_at < n_osd - CV_OSD_EPI_DW);
@@ -579,12 +581,13 @@ int main(void)
     CHECK(memcmp(slotb + 0xB00u, c236_snap, sizeof(c236_snap)) == 0);
     CHECK(memcmp(slotb + STATS_OFF, stats_snap, sizeof(stats_snap)) == 0);
     CHECK(*(volatile uint64_t *)(slotb + 0x900u) == 0x1122334455667788ull);
-    /* Verify distinct WC/UC cpage table descriptors: T#cur=B, T#out=mid, flags=3 (both mid & B), dfmt=10 */
+    /* Verify distinct WC/UC cpage table descriptors: each picture is read and written by its own pass (T#cur = T#out), dfmt=10 */
     uint32_t *tb_osd = (uint32_t *)(g_cv_ctl_mem + slot * CV_SLOT_BYTES + 0x7400u);
-    CHECK(tb_osd[8] == (uint32_t)(B_VA >> 8));
-    CHECK(tb_osd[16] == (uint32_t)(MID_VA >> 8));
-    CHECK(((tb_osd[9] >> 20) & 63u) == 10u && ((tb_osd[17] >> 20) & 63u) == 10u);
-    CHECK((tb_osd[139] >> 24) == 3u);
+    uint32_t *tb_mid = (uint32_t *)(g_cv_ctl_mem + slot * CV_SLOT_BYTES + 0x7640u);
+    CHECK(tb_osd[8] == (uint32_t)(B_VA >> 8) && tb_osd[16] == (uint32_t)(B_VA >> 8));
+    CHECK(tb_mid[8] == (uint32_t)(MID_VA >> 8) && tb_mid[16] == (uint32_t)(MID_VA >> 8));
+    CHECK(((tb_osd[9] >> 20) & 63u) == 10u && ((tb_mid[17] >> 20) & 63u) == 10u);
+    CHECK((tb_osd[139] >> 24) == 2u && (tb_mid[139] >> 24) == 1u && ((tb_mid[139] ^ tb_osd[139]) & 0xFFFFFFu) == 0u && tb_mid[138] == tb_osd[138]);
     /* Verify dispatch dimensions match (cols*2, rows*2) */
     uint32_t disp_i = (uint32_t)osd_at + 8u;
     CHECK(mine[disp_i] == PKT3(0x15, 4, 1));
@@ -619,9 +622,9 @@ int main(void)
     cv_last_dfmt = 9u; g_t_dfmt = 9u; g_t_is_neo = 1;
     n0 = build_fake_canvas_dcb(mine, slot, seq, tail64);
     n_osd = cv_osd_splice_canvas_dcb(mine, n0, B_VA, MID_VA, 1920u, 10u, slot, seq);
-    CHECK(n_osd == n0 + 33u);
-    CHECK(((tb_osd[9] >> 20) & 63u) == 9u && ((tb_osd[17] >> 20) & 63u) == 9u);
-    CHECK(tb_osd[14] == GNM_T6_ALT_TILE_MODE_NEO && tb_osd[22] == GNM_T6_ALT_TILE_MODE_NEO);
+    CHECK(n_osd == n0 + 66u);
+    CHECK(((tb_osd[9] >> 20) & 63u) == 9u && ((tb_mid[17] >> 20) & 63u) == 9u);
+    CHECK(tb_osd[14] == GNM_T6_ALT_TILE_MODE_NEO && tb_mid[22] == GNM_T6_ALT_TILE_MODE_NEO);
     g_t_is_neo = 0; cv_last_dfmt = 10u; g_t_dfmt = 10u;
 
     /* 2f: g_cv_720 == 1 -> two passes (B 1080p at cpage+0x7400, mid 720p s=2 at cpage+0x7640) */
@@ -640,7 +643,7 @@ int main(void)
     g_cv_lite = 2;
     n0 = build_fake_canvas_dcb(mine, slot, seq, tail64);
     n_osd = cv_osd_splice_canvas_dcb(mine, n0, B_VA, MID_VA, 1920u, 10u, slot, seq);
-    CHECK(n_osd == n0 + 33u && (tb_osd[139] >> 24) == 1u);
+    CHECK(n_osd == n0 + 33u && (tb_mid[139] >> 24) == 1u && tb_mid[8] == (uint32_t)(MID_VA >> 8));
     g_cv_720 = 1; g_cv_lite = 4;   /* 720p: the B pass is dropped, the 720p mid pass stays */
     n0 = build_fake_canvas_dcb(mine, slot, seq, tail64);
     n_osd = cv_osd_splice_canvas_dcb(mine, n0, B_VA, MID_VA, 1920u, 10u, slot, seq);
@@ -653,8 +656,7 @@ int main(void)
         const OsdPic real = { 0x300000000ull, 1280u, 720u, 1280u };
         const uint64_t mids[3] = { MID_VA, MID_VA + 0x1000000ull, MID_VA + 0x2000000ull };
         for (int c720 = 0; c720 < 2; c720++) for (uint32_t nm = 1u; nm <= 3u; nm++) {
-            uint32_t off = !c720 && nm == 1u ? 0x7640u : 0x7400u;
-            uint32_t *tb_real = (uint32_t *)(g_cv_ctl_mem + slot * CV_SLOT_BYTES + off);
+            uint32_t *tb_real = (uint32_t *)(g_cv_ctl_mem + slot * CV_SLOT_BYTES + 0x7400u);   /* B's, which has no pass here */
             g_osd_real = real; g_cv_720 = c720;
             n0 = build_fake_canvas_dcb(mine, slot, seq, tail64);
             memcpy(ref_dcb, mine, n0 * 4u);
@@ -665,7 +667,7 @@ int main(void)
             CHECK((tb_real[138] >> 12 & 15u) == 2u && (tb_real[138] & 0xFFFu) == 42u);     /* 64 px and 512 px wide on 1080p: two thirds */
             const uint32_t *last = mine + (n_osd - CV_OSD_EPI_DW - 33u) + 7u;                 /* the last pass reads that table */
             CHECK(last[0] == PKT3(0x76, 3, 1) && last[2] == (uint32_t)(uintptr_t)tb_real);
-            uint32_t *tb_1 = (uint32_t *)(g_cv_ctl_mem + slot * CV_SLOT_BYTES + (!c720 && nm == 1u ? 0x7400u : 0x7640u));
+            uint32_t *tb_1 = (uint32_t *)(g_cv_ctl_mem + slot * CV_SLOT_BYTES + 0x7640u);
             CHECK(tb_1[16] == (uint32_t)(MID_VA >> 8) && (tb_1[139] >> 24) == 1u);
         }
         memset(&g_osd_real, 0, sizeof(g_osd_real)); g_cv_720 = 0;
@@ -710,6 +712,34 @@ int main(void)
     CHECK(n_nat > 64u && out_m == (uint32_t *)(g_gpu + DCB8_OFF + slot * DCB8_SZ));
     CHECK(*(volatile uint64_t *)(slotb + 0x900u) == 0x123456789ABCDEF0ull);
     CHECK(memcmp(out_m + (n_nat - 64u), tail64, 64u * 4u) == 0);
+    /* 3d: FG switched off with the last canvas frame never harvested (its place stays taken for good), the GPU one frame
+       behind the game: no list, label or table of a frame the GPU still has to run is written again */
+    memset(g_co_tag, 0, sizeof(g_co_tag));
+    cv_pending_seq = 499u; cv_pending_slot = 499u & 3u;
+    {
+        uint32_t *prev_m = NULL, prev_n = 0u, prev_tag = 0u, prev_place = 0u;
+        static uint32_t prev_copy[1024];
+        for (uint32_t f = 500u; f < 540u; ++f) {
+            uint32_t nn = build_dcb_canvas_osd(&out_m, B_VA, 1920u, 1080u, 1920u, 10u, 1920u * 1088u * 4u, f & 3u, f, nop64);
+            CHECK(nn > 64u);
+            uint32_t place = (uint32_t)(((uint8_t *)out_m - (g_gpu + DCB8_OFF)) / DCB8_SZ);
+            CHECK(place != cv_pending_slot);
+            if (prev_m) {
+                CHECK(place != prev_place && memcmp(prev_m, prev_copy, prev_n * 4u) == 0);
+                *(volatile uint32_t *)(g_gpu + SLOT0 + prev_place * SLOT_SZ + CV_OSD_LBL_OFF) = prev_tag;   /* now the GPU is through with it */
+            }
+            prev_m = out_m; prev_n = nn; prev_tag = f; prev_place = place;
+            memcpy(prev_copy, out_m, nn * 4u);
+        }
+        /* the GPU stands: the three places fill, then the frame goes without the overlay; a list that was never sent frees its place */
+        cv_pending_slot = 0u; memset(g_co_tag, 0, sizeof(g_co_tag));
+        for (uint32_t f = 601u; f < 604u; ++f) CHECK(build_dcb_canvas_osd(&out_m, B_VA, 1920u, 1080u, 1920u, 10u, 1920u * 1088u * 4u, f & 3u, f, nop64) > 64u);
+        CHECK(build_dcb_canvas_osd(&out_m, B_VA, 1920u, 1080u, 1920u, 10u, 1920u * 1088u * 4u, 0u, 604u, nop64) == 0);
+        canvas_osd_unsent();
+        CHECK(build_dcb_canvas_osd(&out_m, B_VA, 1920u, 1080u, 1920u, 10u, 1920u * 1088u * 4u, 1u, 605u, nop64) > 64u);
+        CHECK(out_m == (uint32_t *)(g_gpu + DCB8_OFF + 3u * DCB8_SZ));
+        cv_pending_seq = 0u; memset(g_co_tag, 0, sizeof(g_co_tag));
+    }
     g_fg_off = 0;
     printf("3 native_canvas_osd: OK\n");
 

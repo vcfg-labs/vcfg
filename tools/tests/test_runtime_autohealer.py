@@ -197,6 +197,7 @@ static int g_dbg_hooks = 0, g_bench_enabled = 0, g_safe = 0, g_safe_active = 0;
 static int32_t g_game_flip_rate = -1;
 static int32_t g_handle = 1;
 static VoAttr g_attr, g_ext_attr;
+static uint32_t g_late_w;
 static uint32_t g_bw = 1920, g_bh = 1080, g_pitch = 1920, g_t_dfmt = 10;
 static int g_fmt_supported = 1, g_mbuf_state = 0, g_mbase = 16, g_nmid = 0, g_nbuf = 0;
 static int g_pcopy_avail = 0, g_pcopy_on = 0, g_pcopy_k = 1;

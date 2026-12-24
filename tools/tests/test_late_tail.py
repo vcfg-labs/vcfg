@@ -488,6 +488,15 @@ class TestLateTail(unittest.TestCase):
         self.assertIn("uint32_t *q = mine + LT_DCB2_DW;", sub)
         self.assertIn("q[lt_n + i] = tail[i];", sub)
         self.assertIn("s3[0] = (lt_n + tail_dw) * 4u;", sub)
+        # the memory valve waits for DCB1 (g_done) and for DCB2 (g_lt_done, fg_gpu_done in debug_hooks.h: test_lowmem_valve). DCB2's
+        # label is set only when it was sent, and before the submit section is left: with DCB1's alone the history could be
+        # unmapped under the copy that writes it
+        i_r2 = flip.index("int32_t r2 = gnm_submit_and_flip_raw(", i_d3)
+        done = flip[i_r2:flip.index("fg_submit_leave();", i_r2)]
+        self.assertRegex(done, r"if \(lt_sent && r2 == 0\)[^\n]*\n\s*__atomic_store_n\(&g_lt_last_seq, g_flips, __ATOMIC_RELEASE\);\n"
+                               r"\s*__atomic_store_n\(&g_lt_done, \(volatile uint32_t \*\)"
+                               r"\(g_gpu \+ SLOT0 \+ slot \* SLOT_SZ \+ LT_LBL_OFF\), __ATOMIC_RELEASE\);")
+        self.assertNotIn("&g_done", done)   # one label each
         # DCB2 is sized against the game's flip packet of this frame, so the submit check never drops the history copy
         self.assertLess(i_req, flip.index("g_lt_tail_dw = tail_dw;", i_req))
         self.assertLess(flip.index("g_lt_tail_dw = tail_dw;", i_req), i_call)

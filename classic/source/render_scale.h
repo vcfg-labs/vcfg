@@ -568,7 +568,7 @@ static void rs_boot(void)
         rs_log("%3u %-6s seg %u w 0x%08llx h %+d %ux%u", k, rs_kind_name(c->kind), c->seg,
                (unsigned long long)(c->w - base + 0x400000u), (int)((intptr_t)c->h - (intptr_t)c->w), g_rs_full[c->full][0], c->h_val);
         const uint8_t *p = (const uint8_t *)c->w - 12;
-        if ((uintptr_t)p >= base) rs_log(" | %02x%02x%02x%02x %02x%02x%02x%02x %02x%02x%02x%02x", p[0], p[1], p[2], p[3], p[4], p[5], p[6], p[7], p[8], p[9], p[10], p[11]);
+        if ((uintptr_t)p >= (uintptr_t)mi.segmentInfo[c->seg & 3u].address) rs_log(" | %02x%02x%02x%02x %02x%02x%02x%02x %02x%02x%02x%02x", p[0], p[1], p[2], p[3], p[4], p[5], p[6], p[7], p[8], p[9], p[10], p[11]);
         if (w) {
             int ok = rs_write(c, w, h);
             written += (uint32_t)ok; refused += (uint32_t)!ok;

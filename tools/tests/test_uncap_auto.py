@@ -159,7 +159,7 @@ static volatile int g_menu_open;
 static volatile int g_is_neo = 0;
 static int g_bench_enabled = 0, g_adapt_early_crashes, g_adapt_oom_fg_off;
 static uint32_t g_flips, g_vo_submit_flips;
-static volatile int g_rm_trying, g_ua_trying;
+static volatile int g_rm_trying, g_rm_left, g_ua_trying;
 static struct { int state, half; uint32_t own_w, own_h; } g_ups;
 static char g_app[8] = "01.00";
 static const char *gv_appver(void) { return g_app; }

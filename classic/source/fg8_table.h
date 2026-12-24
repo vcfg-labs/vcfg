@@ -33,6 +33,7 @@ static int g_pcopy_ycocg_mode = 0;   // pcopy8 mode: 0 = direct copy, 1 = YCoCg-
 static void *g_pbuf = 0;
 static long g_pbuf_phys = 0;
 static size_t g_pbuf_sz = 0;
+static size_t g_pbuf_for = 0;
 static int g_pbuf_ycocg = 0;
 static int g_pbuf_valid = 0;
 static uint32_t g_pbuf_last_seq = 0;

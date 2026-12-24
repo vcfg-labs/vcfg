@@ -74,7 +74,8 @@ flag = func(MAIN_C, "static int beta_flag_eff(const char *t, int def, int zero_o
 fit = func(MAIN_C, "static int mid1080_fit(uint32_t bw, uint32_t bh)")
 pitch = line(MAIN_C, "static uint32_t mid1080_pitch(uint32_t w)")
 stride = func(MAIN_C, "static size_t mid1080_stride(uint32_t pitch, uint32_t h, int neo_tiled)")
-res_ok = line(MAIN_C, "static int mid1080_res_ok(void)")
+late_ok = line(MAIN_C, "static uint32_t g_late_w, g_late_h, g_late_pitch;") + "\n" + line(MAIN_C, "static int late_size_ok(void) {") + "\n"
+res_ok = late_ok + line(MAIN_C, "static int mid1080_res_ok(void)")
 scale = func(MAIN_C, "static uint32_t mid1080_scale(uint32_t cur, uint32_t out_n)")
 mask = line(MAIN_C, "static uint32_t mid1080_mask(uint32_t mask)")
 CA = r'''
@@ -83,7 +84,7 @@ CA = r'''
 #include <stddef.h>
 #include <string.h>
 static int g_mid1080 = 0;
-static uint32_t g_bw = 0, g_bh = 0;
+static uint32_t g_bw = 0, g_bh = 0, g_pitch = 0;
 static uint32_t g_mid1080_w, g_mid1080_h, g_mid1080_pitch;
 static uint32_t g_mid1080_bw, g_mid1080_bh;
 ''' + flag + fit + pitch + "\n" + stride + res_ok + "\n" + mask + "\n" + scale + r'''
@@ -151,6 +152,14 @@ int main(void) {
     if (mid1080_pitch(1920u) != 1920u) { printf("FAIL pitch 1920\n"); bad = 1; }
     g_mid1080 = 0; g_bw = 2560u; g_bh = 1440u;
     if (!mid1080_res_ok() || mid1080_mask(1u) != 1u || mid1080_mask(3u) != 3u) { printf("FAIL off\n"); bad = 1; }
+    /* a late start (frame 120) at 1920x1080: 4K, 1440p or another pitch later must not be written into those buffers */
+    g_late_w = 1920u; g_late_h = 1080u; g_late_pitch = 1920u;
+    static const struct { uint32_t w, h, p; int ok; } L[] = { { 1920u, 1080u, 1920u, 1 }, { 3840u, 2160u, 3840u, 0 }, { 2560u, 1440u, 2560u, 0 },
+                                                             { 1280u, 720u, 1280u, 0 }, { 1920u, 1080u, 2048u, 0 }, { 1920u, 1080u, 1920u, 1 } };
+    for (unsigned i = 0; i < sizeof(L) / sizeof(L[0]); i++) {
+        g_bw = L[i].w; g_bh = L[i].h; g_pitch = L[i].p;
+        if (mid1080_res_ok() != L[i].ok) { printf("FAIL late size %ux%u pitch %u\n", g_bw, g_bh, g_pitch); bad = 1; }
+    }
     printf(bad ? "A: FAILED\n" : "A: OK\n");
     return bad;
 }
@@ -181,15 +190,18 @@ check("if (g_mid1080 && a) { a->width = g_mid1080_w; a->height = g_mid1080_h; a-
       "B: scan_lin_attr gives the mid's size, the game's format (HDR PQ kept) and tiling")
 check("format" not in sla.split("// mid1080")[0].split("g_mid1080 && a")[-1], "B: the mid attr keeps the game's format")
 check("if (g_mid1080) return 0;" in func(MAIN_C, "static int safe_one_group("), "B: no one-group path in mid1080")
+check("g_ext_one = one;\n    g_late_w = g_bw; g_late_h = g_bh; g_late_pitch = g_pitch;" in sta, "B: the size our late buffers were made for")
+check("base >= game_hi && late_size_ok()" in func(MAIN_C, "static int og2_game_reregistered("), "B: not registered with another size")
+check("g_mid1080 = 0; g_late_w = 0;   // RegisterBuffers-time mids" in MAIN_C, "B: buffers made anew at RegisterBuffers: any size")
 check(MAIN_C.count("fg_res_supported(g_bw, g_bh) && mid1080_res_ok() && g_prev_idx < game_idx_end()") == 2, "B: both can_fg8 gates")
 check(MAIN_C.count("g_mid1080 ? g_ext_one : (size_t)px * 4u") == 2, "B: the watchdog counts the 1080p mid's bytes")
 check(MAIN_C.index("g_ext_one = one;") > MAIN_C.index("nm = 1; one = one8; g_mid1080 = 1;"), "B: g_ext_one is the mid's stride")
 check(re.search(r"g_ext_attr = \*attr;[^\n]*\n(?:[^\n]*\n){0,6}?\s*g_mid1080 = 0;", MAIN_C) is not None, "B: RegisterBuffers-time mids reset g_mid1080")
 check("if (g_mid1080) { g_ext_attr = *attr; scan_lin_attr(&g_ext_attr); }" in MAIN_C and
-      "g_mbase, g_ext_va, g_ext_nm, g_mid1080 ? &g_ext_attr : attr);" in MAIN_C, "B: the format re-register: new format, 1080p kept")
+      "g_mbase, g_ext_va, g_ext_nm, &g_ext_attr);" in MAIN_C, "B: the format re-register: new format, 1080p kept")
 check("g_mid1080 = 0;" in func(MAIN_C, "static void safe_refuse(const char *why)"), "B: every refusal (NO WORK MEM / GPU MEM / INDICES) clears g_mid1080")
 check(len(re.findall(r"\n\s*g_mbuf_state = -1;\n", MAIN_C)) == 3 and
-      MAIN_C.count("g_mbuf_state = -1; g_mid1080 = 0;") == 7 and "{ g_mbuf_state = -1; g_mid1080 = 0; }" in MAIN_C,
+      MAIN_C.count("g_mbuf_state = -1; g_mid1080 = 0;") == 8 and "{ g_mbuf_state = -1; g_mid1080 = 0; }" in MAIN_C,
       "B: g_mid1080 cleared where g_mbuf_state goes -1 (2 others follow the RegisterBuffers-time reset, 1 the crisis release)")
 # #38 crisis release: release_early_mem() clears g_mid1080 (its mbuf_state == 1 branch) before the bare -1
 check(re.search(r"release_early_mem\(\);[^\n]*\n\s*(?:g_own_alloc--|own_alloc_dec\(\));\n\s*g_mbuf_state = -1;\n", MAIN_C) is not None,

@@ -335,6 +335,10 @@ static int cv_osd_pipeline_ok(void) { return 0; }
 typedef struct { uint64_t va; uint32_t w, h, pitch; } OsdPic;
 static OsdPic osd_picture(int32_t handle, uint32_t idx) { (void)handle; (void)idx; OsdPic p = { 0 }; return p; }
 static void osd_real_set(int32_t handle, uint32_t idx) { (void)handle; (void)idx; }
+static void canvas_osd_unsent(void) {}
+static uint32_t pic_flush_bytes(uint32_t p, uint32_t h, uint32_t t) { (void)t; return p * h * 4u; }
+static uint64_t wd_mid; static size_t wd_bytes;
+static void prodiag_wd_pair(int sent, uint64_t mid, uint32_t slot, uint32_t seq, size_t n) { (void)sent; (void)mid; (void)slot; (void)seq; (void)n; }
 static uint32_t build_dcb_canvas_osd(uint32_t **m, uint64_t b, uint32_t w, uint32_t h, uint32_t p, uint32_t t, uint32_t s, uint32_t sl, uint32_t sq, const uint32_t *tail)
 { (void)m; (void)b; (void)w; (void)h; (void)p; (void)t; (void)s; (void)sl; (void)sq; (void)tail; return 0u; }
 static uint32_t cv_osd_splice_canvas_dcb(uint32_t *m, uint32_t n, uint64_t b, uint64_t mid, uint32_t p, uint32_t t, uint32_t s, uint32_t f)

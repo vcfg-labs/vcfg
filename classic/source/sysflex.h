@@ -103,7 +103,6 @@ static struct {
     int can_back;         /* own: its memory can go back to the title while the addresses stay (sff_spare_make) */
     int back;             /* own: it went back; every address shows the spare piece from then on */
     int unused;           /* own: frame generation was refused after the pool had been taken */
-    int stop;             /* own: frame generation has stopped for that (cv_ended_why: the menu and the session say so) */
     int physhm_after;     /* the physhm pool is the fallback when the sysflex map fails */
     int ok_read;          /* sysflex.ok read once */
     int pass;
@@ -228,6 +227,7 @@ static int own_quiet(void)
 // 1, as after a frame the GPU never finished); a second later at the earliest, when the pool is quiet, views of the spare piece take its place
 // (sf_fast.h, sff_lay). No memory is asked of the system for that, and the addresses stay valid for whatever still reads them. What the system
 // refuses is asked for again for five seconds; then the pool stays, whole, and frame generation stays off.
+static volatile int g_own_stops;   // main.c fg_stopped
 static int own_give_back(uint64_t now)
 {
     static uint64_t stopped, at;
@@ -240,7 +240,7 @@ static int own_give_back(uint64_t now)
             return 1;
         }
         stopped = now;
-        g_sfp.stop = 1;
+        g_own_stops = 1;
         __atomic_store_n(&cv_fault, 1, __ATOMIC_RELEASE);
         STAGE("own pool: frame generation stops for this session, the title gets its %u MB back", (unsigned)(SFP_BYTES >> 20));
         return 0;

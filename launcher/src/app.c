@@ -548,7 +548,7 @@ static void draw_install(Canvas *c, App *a, int top)
     else { fill_round(c, nx, y, tw, 230, 22, th.panel); dashed_rect(c, nx, y, tw, 230, 4, 14, th.div); }
     draw_text(c, &f->mono, nx + 30, y + 56, "NET CRASH SEND [L2]", net_on ? INK : th.ink, 1);
     draw_text(c, &f->big, nx + 30, y + 172, net_on ? "ON" : "OFF", net_on ? INK : th.ink, -6);
-    char ep[64] = "VPS: ";
+    char ep[224] = "VPS: ";
     const char *thost = a->telemetry_host[0] ? a->telemetry_host : "SERVER";
     cat(ep, thost);
     char pb[16]; itoa_(a->telemetry_port > 0 ? a->telemetry_port : 8765, pb);
@@ -559,7 +559,7 @@ static void draw_install(Canvas *c, App *a, int top)
     draw_text(c, &f->title, M, ly, "The app installs and updates the plugin automatically on startup. Cross repeats that if needed.", th.ink, 0);
     draw_text(c, &f->title, M, ly + 50, "Triangle: toggle full boot/API debug log. L2: toggle automatic network crash report upload to VPS.", th.ink, 0);
     draw_text(c, &f->title, M, ly + 100, "Circle: save /data/vcfg_report.txt and upload it to VPS (shows a 6-character #ID on screen).", th.ink, 0);
-    draw_text(c, &f->title, M, ly + 150, "R2 twice / Square: uninstall VCFG and wipe all files in /data/bb_probe.", th.ink, 0);
+    draw_text(c, &f->title, M, ly + 150, "R2 or Square, pressed twice: uninstall VCFG and wipe all files in /data/bb_probe.", th.ink, 0);
     for (int i = 0; i < a->nlog; i++) draw_text(c, &f->mono, M, ly + 212 + i * 40, a->log[i], th.dim, 1);
     if (a->status[0]) draw_text(c, &f->mono, M, c->h - FOOT - 40, a->status, a->dark_theme ? YEL : INK, 1);
 }
@@ -590,7 +590,7 @@ static void draw_beta(Canvas *c, App *a, int top)
     Face *sf = text_width(&f->big, big_st, -6) <= sw - 60 ? &f->big : &f->logo;
     draw_text_clip(c, sf, sx + 30, y + 170, sw - 60, big_st, sfg, -6);
 
-    char ep[96] = "VPS: ";
+    char ep[224] = "VPS: ";
     const char *thost = a->telemetry_host[0] ? a->telemetry_host : "SERVER";
     cat(ep, thost);
     char pb[16]; itoa_(a->telemetry_port > 0 ? a->telemetry_port : 8765, pb);
@@ -1262,11 +1262,14 @@ int app_input(App *a, uint32_t b)
     int rows = a->tab == TAB_OVERLAY ? 5 : (a->tab == TAB_DEV ? 8 : 11);
     if (a->tab == TAB_INSTALL) {
         if (b & PAD_R2) {
-            if (armed) { a->status[0] = 0; return ACT_CLEAN; }
+            if (armed == 1) { a->status[0] = 0; return ACT_CLEAN; }
             a->clean_armed = 1; a->status[0] = 0; cat(a->status, "PRESS R2 AGAIN TO DELETE EVERY VCFG FILE FROM THIS CONSOLE. ANY OTHER BUTTON CANCELS."); return ACT_NONE;
         }
         if (b & PAD_CROSS) return ACT_INSTALL;
-        if (b & PAD_SQUARE) return ACT_REMOVE;
+        if (b & PAD_SQUARE) {   // as destructive as R2 (and SQUARE launches a game on the next tab): asked twice too
+            if (armed == 2) { a->status[0] = 0; return ACT_REMOVE; }
+            a->clean_armed = 2; a->status[0] = 0; cat(a->status, "PRESS SQUARE AGAIN TO REMOVE VCFG AND ITS SETTINGS. ANY OTHER BUTTON CANCELS."); return ACT_NONE;
+        }
         if (b & PAD_TRIANGLE) return ACT_DEBUG;
         if (b & PAD_L2) return ACT_TELEMETRY_TOGGLE;
         if (b & PAD_CIRCLE) return ACT_REPORT;

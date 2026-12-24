@@ -394,6 +394,8 @@ check("D: OK" in outD, "D: launcher option round trip")
 #           F5a (update_client.c vcfg_update_health sees pro_cls- strike), F6b (watchdog log prints real strike kind).
 wd_poll_src = func(MAIN_C, "static void prodiag_wd_poll(uint32_t cur_flip)") + "\n}\n"
 wd_note_src = func(MAIN_C, "static void prodiag_wd_note_submit(uint64_t mid_va, uint32_t slot, uint32_t seq, size_t surf_bytes)") + "\n}\n"
+wd_note_src += grab(MAIN_C, r"(static inline void pro_wd_pend_drop\(uint32_t slot\) \{[^\n]*\n)", "E pend_drop")
+wd_note_src += func(MAIN_C, "static void prodiag_wd_pair(int sent, uint64_t mid_va, uint32_t slot, uint32_t seq, size_t surf_bytes)") + "\n}\n"
 post8_src = func(MAIN_C, "static uint32_t build_dcb_post8(")
 check("if (g_is_neo > 0 && g_pro_wd_last_seq && g_pro_wd_last_slot == slot) g_pro_wd_last_seq = 0;" in post8_src,
       "E/F1: build_dcb_post8 clears stale watchdog seq when reusing its slot (Pro only)")
@@ -587,6 +589,16 @@ int main(void) {
         printf("FAIL 1i never written: tripped=%d why=%s lg=[%s]\n", g_pro_try_tripped, g_last_why, g_last_lg);
         bad = 1;
     }
+    /* 1j: a pair that never got to the GPU (no place in the flip queue, the memory valve), generation then pauses for a second:
+       no trip; also when an older pair of the same place was still awaited (the build has cleared its label) */
+    for (int older = 0; older < 2; older++) {
+        reset_wd();
+        if (older) { *slot_lbl(1u) = 0u; prodiag_wd_pair(1, (uint64_t)(uintptr_t)fake_mid, 1u, 397u, sizeof(fake_mid)); prodiag_wd_poll(398u); }
+        *slot_lbl(1u) = 0u;
+        prodiag_wd_pair(0, (uint64_t)(uintptr_t)fake_mid, 1u, 401u, sizeof(fake_mid));
+        for (uint32_t f = 402u; f < 440u; f++) { g_now_us += 33366u; prodiag_wd_poll(f); }
+        if (g_pro_try_tripped || g_strike_writes != 0) { printf("FAIL 1j a pair that was not sent (older %d): %s\n", older, g_last_why); bad = 1; }
+    }
     /* 1f: Base PS4 (g_is_neo == 0): prodiag_wd_poll is a no-op */
     reset_wd();
     g_is_neo = 0; g_pro_wd_last_mid_va = (uint64_t)(uintptr_t)fake_mid; g_pro_wd_last_seq = 120u; g_pro_wd_last_bytes = sizeof(fake_mid);
@@ -625,6 +637,12 @@ int main(void) {
 '''
 outE1 = run_c("protry_e1", CE1)
 check("E1: OK" in outE1, "E/F1+F6b: watchdog stale-seq / post8 slot reuse / real hang / strike log")
+# both hooks tell the watchdog of a pair only after its submit, or that it was not sent; never at the build
+for sig, sent in (("int32_t rc = gnm_submit_and_flip_raw(has_wl, workload, ncount,", "prodiag_wd_pair(rc == 0, wd_mid, slot, g_flips, wd_bytes);"),
+                  ("if (!gpu_flip) s_rc = vout_submit_dcb(mine, n);", "prodiag_wd_pair(s_rc == 0, wd_mid, slot, vf, wd_bytes);")):
+    check(MAIN_C.count(sig) == 1 and MAIN_C.count(sent) == 1 and 0 < MAIN_C.index(sent) - MAIN_C.index(sig) < 900, f"E: {sent}")
+check(MAIN_C.count("prodiag_wd_pair(0, wd_mid, slot, 0u, wd_bytes);") == 2 and MAIN_C.count("prodiag_wd_note_submit(") == 2,
+      "E: a pair that was not sent, both hooks; nothing else notes one")
 
 # F2 + F3: extract real plugin_load expressions (late_alloc, s14_decide, gv_load) and real prodiag_log_frame120 strike block
 e_late = grab(MAIN_C, r"int late_alloc = (g_canvas_mode \|\| g_pro_cls_off \|\| \(!g_bench_enabled &&[^;]+);", "F2 late_alloc expr")

@@ -736,6 +736,13 @@ static void test_suite1_auto_2buf_detection(void)
     memset(&st, 0, sizeof(st));
     ASSERT(sceVideoOutGetFlipStatus_hook(g_handle, &st) == 0);
     ASSERT(st.currentBuffer == 2);
+    // the game flips in a group behind its first one (registered 0..1, then 2..3 and 4..5): the index of that group, not 0
+    g_ngame = 2; g_game_idx_hi = 6; g_prev_idx = 4;
+    g_mock_flip_status.currentBuffer = 15;
+    memset(&st, 0, sizeof(st));
+    ASSERT(sceVideoOutGetFlipStatus_hook(g_handle, &st) == 0);
+    ASSERT(st.currentBuffer == 4);
+    g_ngame = 3; g_game_idx_hi = 2; g_prev_idx = 2;
     memcpy(g_title_id, "CUSA05571", 10);
 }}
 
@@ -780,6 +787,28 @@ static void test_suite2_lowmem_flex_and_ycocg_fallback(void)
     ASSERT(g_pbuf_sz == 0x440000u); // 4.25 MB (50% footprint, <= 4.5 MB)
     ASSERT(g_pbuf_ycocg == 1);
     ASSERT(g_sim_dm_used == dm_before); // 0 B extra DirectMemory!
+
+    // 2C: the game registers larger buffers: the history of the old size is not kept (3840x2160 written into it ran past its end)
+    on_register_buffers_2buf(2, 0x800000u);
+    ASSERT(g_pbuf_sz == 0x440000u);          // the same size: kept
+    g_sim_flex_avail = 0x4000000ULL;
+    on_register_buffers_2buf(2, 0x1FE0000u);
+    ASSERT(g_pbuf == NULL || g_pbuf_sz >= (0x1FE0000u >> 1));
+    // ... and with the GPU still in it (fg_gpu_drain gives up) it is neither unmapped nor used again
+    release_pbuf();
+    g_sim_flex_avail = 0xC00000ULL;
+    ASSERT(alloc_pbuf_history(0x800000u) != NULL && g_pbuf_sz == 0x440000u);
+    void *busy_pbuf = g_pbuf;
+    volatile uint32_t gpu_lbl = 7u;
+    g_done = &gpu_lbl; g_last_seq = 8u; g_hib_gpu_vain = 0;
+    g_sim_flex_avail = 0x4000000ULL;
+    on_register_buffers_2buf(2, 0x1FE0000u);
+    int busy_mapped = 0;
+    for (int i = 0; i < MAX_FLEX_BLOCKS; i++) if (g_sim_flex[i].in_use && (uintptr_t)busy_pbuf >= g_sim_flex[i].va && (uintptr_t)busy_pbuf < g_sim_flex[i].va + g_sim_flex[i].len) busy_mapped = 1;
+    ASSERT(busy_mapped && g_pbuf != busy_pbuf && (g_pbuf == NULL || g_pbuf_sz >= (0x1FE0000u >> 1)));
+    g_done = NULL; g_last_seq = 0u; g_hib_gpu_vain = 0;
+    size_t busy_sz = 0x440000u; long busy_phys = -1L;
+    free_dm_block(&busy_pbuf, &busy_phys, &busy_sz, "test");
 
     // VideoOutClose cleanup test: sceVideoOutClose_hook releases g_pbuf cleanly
     ASSERT(sceVideoOutClose_hook(g_handle) == 0);
