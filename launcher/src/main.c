@@ -449,6 +449,33 @@ static size_t keep_osd_keys_append(char *buf, size_t cap, const char *old)
     }
     return n;
 }
+/* game opt core */
+// The per-game rows of the app (GameOpt): read from config-<TITLE>.ini, and only the ones moved in the app are written. drop_opt_keys takes the
+// old value of those out of the file text first, so the keep_* functions below do not carry it along.
+static const struct { unsigned bit; const char *key; } k_opt_keys[] = { { OPTB_RSCALE, "render_mode" }, { OPTB_UNCAP, "uncap_auto" }, { OPTB_UPS, "upscaler" },
+                                                                        { OPTB_HUD, "hud_protect" }, { OPTB_GV, "cv_gv" }, { OPTB_FORCE, "force_fg" } };
+#define OPT_KEYS (sizeof(k_opt_keys) / sizeof(k_opt_keys[0]))
+static GameOpt opt_from_ini(const char *t)
+{
+    GameOpt o = GAMEOPT_DEFAULT;
+    int rs = ini_int(t, "render_mode", 0);
+    o.rscale = rs >= 1 && rs <= 4 ? rs : 0;
+    o.uncap = ini_int(t, "uncap_auto", 0) != 0;
+    o.ups = ini_int(t, "upscaler", 1) != 0;
+    o.hud = ini_int(t, "hud_protect", 1) > 0;
+    o.gv = ini_int(t, "cv_gv", 1) != 0;
+    o.force = ini_int(t, "force_fg", 0) != 0;
+    return o;
+}
+static size_t opt_append(char *buf, size_t cap, const GameOpt *o)
+{
+    const int v[OPT_KEYS] = { o->rscale, o->uncap, o->ups, o->hud, o->gv, o->force };
+    size_t n = strlen(buf);
+    for (size_t i = 0; i < OPT_KEYS; i++)
+        if ((o->changed & k_opt_keys[i].bit) && n + strlen(k_opt_keys[i].key) + 4u < cap) n += (size_t)snprintf(buf + n, cap - n, "%s=%d\n", k_opt_keys[i].key, v[i]);
+    return n;
+}
+/* end game opt core */
 /* keep rest core */
 // Every other key of the old file (mode, upscale_factor, a row a newer plugin added, ...) is carried as written: the app
 // rewrites only what it has a row for. Not carried: what the app leaves out on purpose (overlay_only, menu_off) and
@@ -512,6 +539,21 @@ static size_t drop_pipeline_keys(char *text)
     }
     *w = 0;
     return (size_t)(w - text);
+}
+static void drop_opt_keys(char *text, unsigned changed)
+{
+    char *w = text;
+    if (!text || !changed) return;
+    for (char *p = text; *p; ) {
+        char *e = p; while (*e && *e != '\n') e++;
+        if (*e) e++;
+        char k[32]; const char *v; int drop = 0;
+        if (ini_line_key(p, e, k, sizeof(k), &v))
+            for (size_t i = 0; i < OPT_KEYS; i++) if ((changed & k_opt_keys[i].bit) && !strcmp(k, k_opt_keys[i].key)) drop = 1;
+        if (!drop) { memmove(w, p, (size_t)(e - p)); w += e - p; }
+        p = e;
+    }
+    *w = 0;
 }
 /* end keep rest core */
 /* pro try core */
@@ -1604,6 +1646,7 @@ static void load_settings(App *a)
     for (int i = 0; i < a->ngames; i++) {
         Game *g = &a->games[i]; g->menu_off = 0; g->s = a->defaults; if (testing_blocks(g->testing)) g->s.fg = 0; if (!g->s.fg) g->s.target_hz = 60;
         memset(&g->dev, 0, sizeof(g->dev));
+        g->opt = GAMEOPT_DEFAULT;
         if (g->eng_sel != SEL_AUTO || g->buf_sel != BUF_AUTO) g->dev.manual_mode = 1;
         int shave2_failed = 0;
         snprintf(path, sizeof(path), CFGDIR "/adapt-%s.ini", g->id);
@@ -1644,6 +1687,7 @@ static void load_settings(App *a)
                 int mm = ini_int(s, "manual_mode", 0);
                 int pm = ini_int(s, "post_mid", 0);
                 if (pm == 3) g->dev.post_mid = 3;
+                g->opt = opt_from_ini(s);
                 g->dev.fps_lock   = lock_to_dev(lock_from_ini(s));   // also in AUTO: the game's menu sets it, a later dev row must not reset it
                 if (mm > 0) g->dev.manual_mode = 1;
                 if (g->dev.manual_mode) {
@@ -1676,7 +1720,7 @@ static void settings_slim(Settings *s)
 }
 static void save_settings(App *a)
 {
-    char buf[1024], path[96];
+    char buf[2048], path[96];
     settings_slim(&a->defaults);
     for (int i = 0; i < a->ngames; i++) settings_slim(&a->games[i].s);
     if (file_exists(CFGDIR "/vcfg_off")) {
@@ -1746,7 +1790,7 @@ static void save_settings(App *a)
             // file text is kept until the new text is built, and keep_keys_append carries each key that is on.
             size_t cn = 0;
             unsigned char *cb = read_all(path, &cn);
-            int lk = d->manual_mode ? k_dev_locks[d->fps_lock >= 0 && d->fps_lock < DEV_LOCKS ? d->fps_lock : 0]
+            int lk = d->manual_mode || (g->opt.changed & OPTB_LOCK) ? k_dev_locks[d->fps_lock >= 0 && d->fps_lock < DEV_LOCKS ? d->fps_lock : 0]
                                     : lock_from_ini(cb ? (const char *)cb : "");   // set in the game's menu: kept
             if (cb && !d->manual_mode && pm == 0 && ini_int((const char *)cb, "post_mid", 0) == 3) {
                 pm = 3;
@@ -1766,6 +1810,8 @@ static void save_settings(App *a)
                      s->fg_ver, s->target_hz, s->fg_mult);
             pro_try_append(buf, sizeof(buf), a->pro_try);   // PROTRY: the plugin reads pro_try from this file
             fg_path_append(buf, sizeof(buf), a->fg_path);   // ENGSEL: and fg_path
+            drop_opt_keys((char *)cb, g->opt.changed);   // the rows moved in the app: the new value only
+            opt_append(buf, sizeof(buf), &g->opt);
             keep_keys_append(buf, sizeof(buf), (const char *)cb);
             keep_osd_keys_append(buf, sizeof(buf), (const char *)cb);
             keep_rest_append(buf, sizeof(buf), (const char *)cb);
@@ -1792,6 +1838,7 @@ static void save_settings(App *a)
         return;
     }
     a->opacity_dirty = 0;
+    for (int i = 0; i < a->ngames; i++) if (a->games[i].installed) a->games[i].opt.changed = 0u;
     vlog("settings saved\n");
 }
 static void addlog(App *a, const char *msg);

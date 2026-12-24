@@ -19,6 +19,13 @@ enum { DIAG_NONE, DIAG_OK, DIAG_OOM_BOOT, DIAG_REG_CONFLICT, DIAG_2BUF_NEEDED, D
 typedef struct { int fg, preset, sharp, enhance, overlay, b30, shq, fg_ver, target_hz, fg_mult; } Settings;
 #define SETTINGS_DEFAULT ((Settings){ 1, 0, 40, 1, 0, 0, 0, 1, 60, 2 })
 
+// Rows of the in-game menu the app shows per game (config-<TITLE>.ini, the plugin's keys and defaults): render_mode 0 off, 1 quality .. 4 ultra
+// perf.; uncap_auto; upscaler 1 sharp / 0 soft; hud_protect; cv_gv (the vectors of L3); force_fg. FPS lock is DevCfg.fps_lock. changed: OPT_* of
+// the rows moved here since the last save. Only those are written, so a value set in the running game is never put back.
+enum { OPTB_LOCK = 1, OPTB_RSCALE = 2, OPTB_UNCAP = 4, OPTB_UPS = 8, OPTB_HUD = 16, OPTB_GV = 32, OPTB_FORCE = 64 };
+typedef struct { int rscale, uncap, ups, hud, gv, force; unsigned changed; } GameOpt;
+#define GAMEOPT_DEFAULT ((GameOpt){ 0, 0, 1, 1, 1, 0, 0u })
+
 typedef struct {
     int manual_mode;  // 0 = AUTO (ALGORITHM DECIDES), 1 = CUSTOM (MANUAL DEV OVERRIDE)
     int shave_mode;   // 0 AUTO (VALVE+SHAVE), 1 VALVE ONLY, 2 LATE ALLOC (FRAME 120)
@@ -83,7 +90,8 @@ typedef struct {
     const uint8_t *icon; int iw, ih;           // RGBA8, may be 0
     Settings s;
     DevCfg dev;
-    int menu_off;                              // FG is off because the game's own menu says so: the plugin stays mapped for that menu
+    GameOpt opt;                               // the rows of the game's own menu that have no default for all games
+    int menu_off;                              // FG is off but the plugin stays mapped: the game's own menu said so, or a row of opt works without FG
 } Game;
 
 // The engine a game runs with: when manual_mode is 0, AUTO = the table entry.

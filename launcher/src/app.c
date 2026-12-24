@@ -330,6 +330,7 @@ static void draw_card(Canvas *c, App *a, Game *g, int idx, int x, int y, int w, 
     else if (g->testing) cat(lab, "UNSTABLE, OFF");
     else if (!g->s.fg && a->overlay_only && g->s.overlay > 0) cat(lab, "OVERLAY ONLY");   // main.c ov_only: classic, counter only
     else if (!g->s.fg && (g->s.target_hz == 100 || g->s.target_hz == 120)) cat(lab, g->s.target_hz == 120 ? "120 HZ IN GAME" : "100 HZ IN GAME");
+    else if (!g->s.fg && g->menu_off) cat(lab, "FG OFF/PLUGIN ON");
     else if (!g->s.fg) cat(lab, "FG OFF/NO PLUGIN");   // FG off unmaps the title in plugins.ini (main.c build_map)
     else if (g->experimental) cat(lab, "EXPERIMENTAL");
     else if (uses_vcfg_ini(g)) cat(lab, "NEW ENGINE");
@@ -369,20 +370,21 @@ static void draw_rows(Canvas *c, App *a, int x, int y, int w, const char *head, 
 {
     Theme th = theme_of(a);
     Fonts *f = a->f;
-    int hh = n > 7 ? 214 : (n > 6 ? 236 : 250);
-    int rh = n > 8 ? 56  : (n > 7 ? 64  : (n > 6 ? 70  : (n > 5 ? 80 : 92)));
-    int ty_off = rh <= 56 ? 41 : (rh <= 64 ? 45 : (rh <= 72 ? 50 : 60));
+    int slim = n > 9;   // a game's full list: 13 rows between the tabs and the footer
+    int hh = slim ? 142 : (n > 7 ? 214 : (n > 6 ? 236 : 250));
+    int rh = slim ? 46 : (n > 8 ? 56  : (n > 7 ? 64  : (n > 6 ? 70  : (n > 5 ? 80 : 92))));
+    int ty_off = slim ? 37 : (rh <= 56 ? 41 : (rh <= 64 ? 45 : (rh <= 72 ? 50 : 60)));
     int pill_y = rh <= 56 ? 7 : (rh <= 64 ? 11 : (rh <= 72 ? 15 : 26));
-    int pill_h = rh <= 64 ? 42 : 48;
-    int pill_ty = rh <= 64 ? 30 : 34;
-    int blk_y  = rh <= 56 ? 17 : (rh <= 64 ? 21 : (rh <= 72 ? 26 : 36));
-    fill_round(c, x, y, w, hh + rh * n + 30, 22, th.panel);
+    int pill_h = slim ? 36 : (rh <= 64 ? 42 : 48);
+    int pill_ty = slim ? 27 : (rh <= 64 ? 30 : 34);
+    int blk_y  = slim ? 14 : (rh <= 56 ? 17 : (rh <= 64 ? 21 : (rh <= 72 ? 26 : 36)));
+    fill_round(c, x, y, w, hh + rh * n + (slim ? 20 : 30), 22, th.panel);
     fill_round(c, x, y, w, hh + 22, 22, th.head_bg);
     fill_rect(c, x, y + hh, w, 22, th.panel);
     if (a->dark_theme) fill_rect(c, x, y + hh - 4, w, 4, YEL);
-    draw_text(c, &f->mono, x + 34, y + 60, head, a->dark_theme ? YEL : INK, 1);
-    int bw = draw_text(c, &f->big, x + 34, y + hh - 34, bignum, th.ink, -6);
-    draw_text(c, &f->mono, x + 34 + bw + 22, y + hh - 40, bigsub, a->dark_theme ? th.dim : INK, 1);
+    draw_text(c, &f->mono, x + 34, y + (slim ? 44 : 60), head, a->dark_theme ? YEL : INK, 1);
+    int bw = slim ? draw_text(c, &f->num, x + 34, y + hh - 18, bignum, th.ink, -3) : draw_text(c, &f->big, x + 34, y + hh - 34, bignum, th.ink, -6);
+    draw_text(c, &f->mono, x + 34 + bw + 22, y + hh - (slim ? 22 : 40), bigsub, a->dark_theme ? th.dim : INK, 1);
     int ry = y + hh;
     for (int i = 0; i < n; i++) {
         int yy = ry + i * rh;
@@ -411,9 +413,19 @@ static void draw_rows(Canvas *c, App *a, int x, int y, int w, const char *head, 
 // Rows 0..9 of the settings panel, plus Row 10 (Pipeline control / Theme). SLIM keeps Mode (1), Sharpness (2),
 // Anti-aliasing (3), Below 30 FPS (5) and Low latency (6) hidden and fixed off. FG version (7) and Multiplier (9)
 // appear when FG is on; Refresh rate (8, applied inside launched games only) and Row 10 are always shown.
+// Rows 11..17 are a game's own (GameOpt), as in the menu in the game: 11 FPS lock, 12 Render scale, 13 Upscaler (with a render scale),
+// 14 Unlock FPS; with FG on 15 HUD protection, 16 Game vectors (L3), 17 Force FG. Not in the defaults and not for the new engine.
+enum { ROWS_DEFAULTS = 4, ROWS_NO_SCALE = 8 };   // lock20 flags: the panel has no game; Render scale is off
+static const int k_row_order[] = { 0, 7, 8, 9, 1, 2, 3, 4, 16, 15, 11, 17, 5, 6, 12, 14, 13, 10 };   // as the menu in the game
+#define ROWS_ALL ((int)(sizeof(k_row_order) / sizeof(k_row_order[0])))
 static int settings_row_visible(const Settings *s, int lock20, int row)
 {
     if ((lock20 & 2) && row >= 7 && row <= 9) return 0;
+    if (row >= 11) {
+        if (lock20 & (2 | ROWS_DEFAULTS)) return 0;
+        if (row == 13) return !(lock20 & ROWS_NO_SCALE);
+        return row == 16 ? s->fg && s->fg_ver != 2 : row <= 14 || s->fg;
+    }
     if (row == 7 || row == 9) return s->fg != 0;
     return row == 0 || row == 4 || row == 8 || row == 10;
 }
@@ -422,21 +434,31 @@ static int settings_lock20(const App *a, const Game *g)
     int flags = 0;
     if (a->tab == TAB_GAMES && g && g->dev.manual_mode && g->dev.fps_lock == 1) flags |= 1;   // DEV fps_lock 1 = 20 FPS
     if (a->tab == TAB_GAMES && g && uses_vcfg_ini(g)) flags |= 2;
+    if (a->tab != TAB_GAMES || !g) flags |= ROWS_DEFAULTS;
+    else if (!g->opt.rscale) flags |= ROWS_NO_SCALE;
     return flags;
 }
-// Next visible row from row in direction dir (wraps over rows 0..10).
+// Next visible row from row in direction dir (wraps, in the order they are drawn).
 static int settings_row_step(const Settings *s, int lock20, int row, int dir)
 {
-    for (int k = 0; k < 11; k++) {
-        row = (row + dir + 11) % 11;
-        if (settings_row_visible(s, lock20, row)) return row;
+    int at = 0;
+    while (at < ROWS_ALL - 1 && k_row_order[at] != row) at++;
+    for (int k = 0; k < ROWS_ALL; k++) {
+        at = (at + dir + ROWS_ALL) % ROWS_ALL;
+        if (settings_row_visible(s, lock20, k_row_order[at])) return k_row_order[at];
     }
     return 0;
 }
-// Visible rows into r; ids[i] = the row number (0..9) of r[i].
-static int settings_rows(Settings *s, int lock20, Row *r, int *ids)
+static const char *rscale_name(int v)   // opt_status.h opt_render_name
 {
-    Row all[10];
+    static const char *n[5] = { "OFF", "QUALITY", "BALANCED", "PERFORMANCE", "ULTRA PERF." };
+    return (v >= 0 && v <= 4) ? n[v] : n[0];
+}
+static int opt_works_alone(const Game *g) { return g->opt.rscale > 0 || g->opt.uncap || g->dev.fps_lock > 0; }   // these act with FG off too
+// Visible rows into r; ids[i] = the row number of r[i]. g: the game of the panel, 0 in the defaults.
+static int settings_rows(Settings *s, const Game *g, int lock20, Row *r, int *ids)
+{
+    Row all[18] = { { "", "", 0, 0 } };
     all[0] = (Row){ "Frame generation", "", 1, s->fg }; cat(all[0].value, s->fg ? "ON" : "OFF");
     all[1] = (Row){ "Mode", "", 0, 0 }; cat(all[1].value, mode_name(s->preset));
     all[2] = (Row){ "Sharpness", "", 2, s->sharp / 10 };
@@ -447,8 +469,21 @@ static int settings_rows(Settings *s, int lock20, Row *r, int *ids)
     all[7] = (Row){ "FG version", "", 0, 0 }; cat(all[7].value, fg_ver_name(s->fg_ver));
     all[8] = (Row){ "Refresh rate", "", 0, 0 }; cat(all[8].value, hz_name(s->target_hz));
     all[9] = (Row){ "Multiplier", "", 0, 0 }; cat(all[9].value, mult_name(s->fg_mult));
+    if (g) {
+        const GameOpt *o = &g->opt;
+        all[11] = (Row){ "FPS lock", "", 0, 0 }; cat(all[11].value, fps_lock_name(g->dev.fps_lock));
+        all[12] = (Row){ "Render scale", "", 0, 0 }; cat(all[12].value, rscale_name(o->rscale));
+        all[13] = (Row){ "Upscaler", "", 0, 0 }; cat(all[13].value, o->ups ? "SHARP" : "SOFT");
+        all[14] = (Row){ "Unlock FPS", "", 1, o->uncap }; cat(all[14].value, o->uncap ? "ON" : "OFF");
+        all[15] = (Row){ "HUD protection", "", 1, o->hud }; cat(all[15].value, o->hud ? "ON" : "OFF");
+        all[16] = (Row){ "Game vectors", "", 1, o->gv }; cat(all[16].value, o->gv ? "ON" : "OFF");
+        all[17] = (Row){ "Force FG", "", 1, o->force }; cat(all[17].value, o->force ? "ON" : "OFF");
+    }
     int n = 0;
-    for (int i = 0; i < 10; i++) if (settings_row_visible(s, lock20, i)) { r[n] = all[i]; ids[n++] = i; }
+    for (int k = 0; k < ROWS_ALL; k++) {
+        int i = k_row_order[k];
+        if (i != 10 && settings_row_visible(s, lock20, i)) { r[n] = all[i]; ids[n++] = i; }
+    }
     return n;
 }
 // one-line help for the selected row of the settings panel (game detail and defaults)
@@ -462,9 +497,16 @@ static const char *settings_row_guide(int row, int game)
     case 4: return "PERFORMANCE OVERLAY: FPS counter and its corner.";
     case 5: return "BELOW 30 FPS: two generated frames when the game drops under 30 FPS (QUALITY or SHARP, needs spare memory).";
     case 6: return "LOW LATENCY: a shorter frame queue while the game has spare time.";
-    case 7: return "FG VERSION: AUTO (L3 neural canvas), L3 (sharp neural canvas) or 2.37 (lightweight x2 tier; x3/x4 use L3 on canvas).";
+    case 7: return "FG VERSION: L3, the neural path, or 2.37, the lighter engine. Where L3 cannot run the game uses 2.37 by itself.";
     case 8: return "REFRESH RATE: 60, 100 or 120 Hz HDMI output. Applied in game only (15 s auto-revert if unsupported).";
     case 9: return "MULTIPLIER: X2 (60), X3 (90/100), X4 (120 FPS) or AUTO. X3/X4: L3 canvas only (classic caps at X2).";
+    case 11: return "FPS LOCK: the most frames the game may make itself. 60 = no lock. Works with FG off too.";
+    case 12: return "RENDER SCALE: the game draws a smaller picture, VCFG makes the full size. More real FPS. From the next game start.";
+    case 13: return "UPSCALER: how Render scale fills the screen. SHARP or SOFT.";
+    case 14: return "UNLOCK FPS: a game that holds itself at 30 may run faster, with FG on or off. From the next game start.";
+    case 15: return "HUD PROTECTION: keeps text, bars and the compass still in generated frames.";
+    case 16: return "GAME VECTORS: L3 takes the motion from the game itself when it can. Cleaner frames.";
+    case 17: return "FORCE FG: generates in a native 60 FPS game too, 30 + 30 at 60 Hz.";
     default: return game ? "PIPELINE CONTROL: AUTO, or your CUSTOM 05 DEV profile (Triangle opens it)." : "THEME: dark or light app theme.";
     }
 }
@@ -495,7 +537,7 @@ static void draw_detail(Canvas *c, App *a, int top, Game *g, Settings *s, const 
             draw_text_clip(c, &f->mono, M, ty + 38, left - 60, "EARLY DISPLAY BUFFERS DID NOT FIT THIS CONSOLE'S MEMORY: THE LATE PATH IS USED", th.dim, 0);
         }
     }
-    Row r[12]; int ids[12]; int lock20 = settings_lock20(a, g), n = settings_rows(s, lock20, r, ids);
+    Row r[ROWS_ALL + 1]; int ids[ROWS_ALL + 1]; int lock20 = settings_lock20(a, g), n = settings_rows(s, g, lock20, r, ids);
     if (g) {   // clear separation: 01 GAMES has visual settings + master Pipeline Control indicator (TRIANGLE opens 05 DEV)
         r[n] = (Row){ "Pipeline control", "", 1, g->dev.manual_mode };
         cat(r[n].value, g->dev.manual_mode ? "CUSTOM (05 DEV)" : "AUTO (ALGORITHM)");
@@ -510,11 +552,12 @@ static void draw_detail(Canvas *c, App *a, int top, Game *g, Settings *s, const 
     for (int i = 0; i < n; i++) if (ids[i] == a->row) sel_i = i;
     int ovo = g && !g->testing && !s->fg && a->overlay_only && s->overlay > 0;   // main.c ov_only: mapped, counter only
     int hzo = g && !g->testing && !s->fg && (s->target_hz == 100 || s->target_hz == 120);
-    int noplug = g && g->installed && (testing_blocks(g->testing) || !s->fg) && !ovo && !hzo;   // the card's rule: plugins.ini maps no plugin for it
+    int alone = g && !g->testing && !s->fg && g->menu_off;   // FG off, the plugin stays for the game's menu and the rows that work without FG
+    int noplug = g && g->installed && (testing_blocks(g->testing) || !s->fg) && !ovo && !hzo && !alone;   // the card's rule: plugins.ini maps no plugin for it
     int nm = g && g->installed && g->testing == TESTING_NO_MEMORY;
     const char *hz_sub = s->target_hz == 120 ? (s->fg ? "FROM 30 (120 HZ IN GAME)" : "NATIVE, 120 HZ IN GAME")
                        : s->target_hz == 100 ? (s->fg ? "FROM 30 (100 HZ IN GAME)" : "NATIVE, 100 HZ IN GAME")
-                       : (s->fg ? "FROM 30" : ovo ? "NATIVE, OVERLAY ONLY" : "NATIVE");
+                       : (s->fg ? "FROM 30" : ovo ? "NATIVE, OVERLAY ONLY" : alone ? "FG OFF, PLUGIN ON" : "NATIVE");
     const char *sub = nm ? no_memory_text(NM_SUB) : noplug ? "NATIVE, PLUGIN NOT LOADED" : hz_sub;
     draw_rows(c, a, M + left, y, c->w - 2 * M - left, head, (g && uses_vcfg_ini(g) && s->fg && !noplug && !nm) ? "60" : target_fps_str(s, s->fg && !noplug && !nm), sub, r, n, sel_i);
     int crash = g && dv_note(&g->dev, 1);   // its lines use that space
@@ -1194,6 +1237,21 @@ static void change(Settings *s, int row, int dir)
     }
     }
 }
+// Rows 11..17: the game's own. With FG off the plugin is mapped as long as one of the rows that work without it is set.
+static void change_opt(Game *g, int row, int dir)
+{
+    GameOpt *o = &g->opt;
+    switch (row) {
+    case 11: step(&g->dev.fps_lock, dir, 0, 8, 1); o->changed |= OPTB_LOCK; break;
+    case 12: step(&o->rscale, dir, 0, 4, 1); o->changed |= OPTB_RSCALE; break;
+    case 13: o->ups = !o->ups; o->changed |= OPTB_UPS; break;
+    case 14: o->uncap = !o->uncap; o->changed |= OPTB_UNCAP; break;
+    case 15: o->hud = !o->hud; o->changed |= OPTB_HUD; break;
+    case 16: o->gv = !o->gv; o->changed |= OPTB_GV; break;
+    case 17: o->force = !o->force; o->changed |= OPTB_FORCE; break;
+    }
+    if (!g->s.fg && row <= 14) g->menu_off = opt_works_alone(g);
+}
 static void set_msg(App *a, const char *s) { a->rec_msg[0] = 0; cat(a->rec_msg, s); }
 // Recording of the hotkey (Cross starts it, Cross saves): the largest set of L1 R1 L2 R2 L3 R3 held at the same moment during
 // the latest press. Other buttons are ignored while recording, so Cross and Circle never end up in the combination.
@@ -1243,6 +1301,7 @@ int app_input(App *a, uint32_t b)
         if (b & PAD_CROSS && a->ngames && a->games[a->sel].installed && !fg_locked(a->games[a->sel].testing)) {
             a->games[a->sel].s.fg = !a->games[a->sel].s.fg;
             if (!a->games[a->sel].s.fg) a->games[a->sel].s.target_hz = 60;   // F4: turning FG off resets target_hz so plugin won't load & switch TV
+            a->games[a->sel].menu_off = 0;   // on the card FG off means no plugin at all
             a->dirty = 1;
         }
         if (b & PAD_TRIANGLE && a->ngames) { a->detail = 1; a->row = 0; }
@@ -1352,8 +1411,9 @@ int app_input(App *a, uint32_t b)
         }
         else if (a->tab == TAB_DEFAULTS && a->row == 10) a->dark_theme = !a->dark_theme;
         else if (!(a->row == 0 && a->tab == TAB_GAMES && fg_locked(a->games[a->sel].testing))) {
-            change(s, a->row, dir);
-            if (a->row == 0 && a->tab == TAB_GAMES) a->games[a->sel].menu_off = 0;   // the player's own word here
+            if (a->row >= 11) change_opt(&a->games[a->sel], a->row, dir);
+            else change(s, a->row, dir);
+            if (a->row == 0 && a->tab == TAB_GAMES) a->games[a->sel].menu_off = !s->fg && opt_works_alone(&a->games[a->sel]);   // the player's own word here; the rows below it stay in force
         }
         a->dirty = 1;
     }

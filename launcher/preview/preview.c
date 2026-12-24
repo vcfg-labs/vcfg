@@ -27,6 +27,7 @@ __declspec(dllexport) int vcfg_preview(uint32_t *px, int w, int h, const uint8_t
         for (int k = 0; ids[i][k] && k < 11; k++) g->id[k] = ids[i][k];
         g->engine = i == 0 ? ENGINE_NEW : ENGINE_CLASSIC; g->installed = i < 4; g->testing = i == 3;
         g->icon = icons[i]; g->iw = iw[i]; g->ih = ih[i];
+        g->opt = GAMEOPT_DEFAULT;
         g->s = (Settings){ i != 3, i == 1, 40, 1, 0, 0, 1, i == 0 ? 1 : 0, i == 0 ? 120 : 60, i == 0 ? 4 : 2 };
     }
     a->ngames = ngames;
@@ -42,6 +43,12 @@ __declspec(dllexport) int vcfg_preview(uint32_t *px, int w, int h, const uint8_t
     }
     a->detail = scene == 1; a->row = (scene >= 6 && scene <= 9) ? 0 : (scene == 1 ? 8 : 0); a->sel = scene == 5 ? 3 : 0;
     a->dev_expand = (scene == 7 || scene == 9) ? 1 : 0;
+    if (scene >= 13 && scene <= 15 && ngames > 2) {   // a game's full list: FG on with a render scale (dark, light), FG off with Unlock FPS
+        Game *g = &a->games[2]; a->sel = 2; a->detail = 1; a->row = scene == 15 ? 14 : 12;
+        a->dark_theme = scene != 14;
+        g->s.target_hz = 120; g->s.fg_mult = 3; g->s.fg_ver = 1; g->opt.rscale = 2; g->opt.uncap = 1;
+        if (scene == 15) { g->s.fg = 0; g->s.target_hz = 60; g->opt.rscale = 0; g->menu_off = 1; }
+    }
     if (scene >= 6 && scene <= 9 && ngames > 0) {
         DevCfg *d = &a->games[0].dev;
         d->manual_mode = (scene == 8 || scene == 7) ? 1 : 0;

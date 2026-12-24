@@ -128,6 +128,10 @@ class DevCfg(ctypes.Structure):
     ]
 
 
+class GameOpt(ctypes.Structure):
+    _fields_ = [(n, ctypes.c_int) for n in ("rscale", "uncap", "ups", "hud", "gv", "force")] + [("changed", ctypes.c_uint)]
+
+
 class Game(ctypes.Structure):
     _fields_ = [
         ("id", ctypes.c_char * 12),
@@ -145,6 +149,7 @@ class Game(ctypes.Structure):
         ("ih", ctypes.c_int),
         ("s", Settings),
         ("dev", DevCfg),
+        ("opt", GameOpt),
         ("menu_off", ctypes.c_int),
     ]
 
@@ -753,6 +758,7 @@ HARNESS_EXPORT void harness_init_app(App *a)
         g->testing = k_sup[i].testing;
         g->installed = 1;
         g->s = a->defaults;
+        g->opt = GAMEOPT_DEFAULT;
         if (g->testing) g->s.fg = 0;
     }}
 }}
@@ -777,6 +783,7 @@ HARNESS_EXPORT int harness_add_game(App *a, const char *id, int experimental)
     g->experimental = sup ? 0 : experimental;
     g->installed = 1;
     g->s = a->defaults;
+    g->opt = GAMEOPT_DEFAULT;
     if (g->testing) g->s.fg = 0;
     a->sel = idx;
     return idx;
@@ -784,6 +791,7 @@ HARNESS_EXPORT int harness_add_game(App *a, const char *id, int experimental)
 
 HARNESS_EXPORT void harness_refresh_dev_status(Game *g) {{ refresh_dev_status(g); }}
 HARNESS_EXPORT int  harness_install_key(App *a, uint32_t b) {{ a->tab = TAB_INSTALL; return app_input(a, b); }}
+HARNESS_EXPORT int  harness_key(App *a, uint32_t b) {{ return app_input(a, b); }}
 HARNESS_EXPORT void harness_load_settings(App *a) {{ load_settings(a); }}
 HARNESS_EXPORT void harness_save_settings(App *a) {{ save_settings(a); }}
 HARNESS_EXPORT void harness_do_apply_advice(App *a) {{ do_apply_advice(a); }}
@@ -844,6 +852,8 @@ class LauncherHarness:
         self.lib.harness_refresh_dev_status.restype = None
         self.lib.harness_load_settings.argtypes = [ctypes.POINTER(App)]
         self.lib.harness_load_settings.restype = None
+        self.lib.harness_key.argtypes = [ctypes.POINTER(App), ctypes.c_uint32]
+        self.lib.harness_key.restype = ctypes.c_int
         self.lib.harness_save_settings.argtypes = [ctypes.POINTER(App)]
         self.lib.harness_save_settings.restype = None
         self.lib.harness_do_apply_advice.argtypes = [ctypes.POINTER(App)]
