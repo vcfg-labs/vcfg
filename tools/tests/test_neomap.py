@@ -389,6 +389,29 @@ int main(void)
     static uint8_t was[IEND];
     static const int asks[] = { F_PLAIN, F_NEG, F_SLOT, F_TAIL, F_WRAP, F_TURN, F_VIA_WRAP, F_VIA_TURN, F_VIA_TAIL, F_HAS, F_LEA };
     img = VirtualAlloc(0, IEND, 0x3000, 0x40);
+    {   /* a segment smaller than what is asked for holds nothing: until 24.12.2026 it held every address there is */
+        const OrbisKernelModuleInfo keep = g_neo_mi; const uintptr_t at = (uintptr_t)img;
+        for (uint32_t size = 0; size <= 5u; size++) {
+            memset(&g_neo_mi, 0, sizeof(g_neo_mi)); g_neo_mi.segmentCount = 1; g_neo_mi.segmentInfo[0].address = img; g_neo_mi.segmentInfo[0].size = size;
+            CHECK(!neo_inside(at + 0x100000u, 4) && !neo_inside(at - 8u, 4) && neo_inside(at, 4) == (size > 4u), "a segment of %u bytes", size);
+        }
+        g_neo_mi = keep;
+    }
+    {   /* a load with a prefix the answer has none for is seen and left alone: mov eax, 1 behind a 48 is mov rax, imm64 and swallows what follows */
+        static const struct { const char *what; uint8_t in[4]; int n, at, len; } k[] = {   /* at, len: of the bytes that are changed, 0 = none */
+            { "movzx eax, byte", { 0x0F, 0xB6, 0x05 }, 3, 0, 7 }, { "movzx r8d, byte", { 0x44, 0x0F, 0xB6, 0x05 }, 4, 0, 8 }, { "mov eax", { 0x8B, 0x05 }, 2, 0, 6 },
+            { "movzx rax, byte", { 0x48, 0x0F, 0xB6, 0x05 }, 4, 0, 0 }, { "movzx r8, byte", { 0x4C, 0x0F, 0xB6, 0x05 }, 4, 0, 0 }, { "movzx ax, byte", { 0x66, 0x0F, 0xB6, 0x05 }, 4, 0, 0 },
+            { "mov ax", { 0x66, 0x8B, 0x05 }, 3, 0, 0 }, { "jnp", { 0x0F, 0x8B, 0x05 }, 3, 0, 0 } };
+        static uint8_t t[0x400] __attribute__((aligned(64))); static NeoMap m;
+        for (size_t i = 0; i < sizeof(k) / sizeof(k[0]); i++) {
+            uint32_t w = 0, o = 0; uint8_t b[8]; uint8_t *in = t + 0x40; const uint8_t *var = t + 0x300;
+            memset(t, 0x90, sizeof(t)); memset(&m, 0, sizeof(m)); memcpy(in, k[i].in, (size_t)k[i].n);
+            const int32_t d = (int32_t)(var - (in + k[i].n + 4)); memcpy(in + k[i].n, &d, 4);
+            neo_readers(&m, (uintptr_t)var, 0, 1, -1, t, t + 0x200, &w, &o);
+            const size_t n = m.n ? neo_answer(&m.s[0], b) : 0u;
+            CHECK(m.n == 1u && (int)n == k[i].len && (!n || m.s[0].at == (uintptr_t)in + (uintptr_t)k[i].at), "%s: %u places, %d bytes changed at +%d", k[i].what, (unsigned)m.n, (int)n, m.n ? (int)(m.s[0].at - (uintptr_t)in) : -1);
+        }
+    }
     rels();
     for (int round = 0; round < 40 && bad < 6; round++) {
         /* no flag */

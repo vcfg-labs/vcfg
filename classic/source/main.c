@@ -1332,7 +1332,8 @@ static void release_early_gpu(void)
 static volatile int g_adapt_shave2_failed __attribute__((unused)) = 0;
 static volatile int g_adapt_early_crashes __attribute__((unused)) = 0;
 static volatile int g_rm_trying __attribute__((unused)) = 0;   // render_mode.h: this start runs on a changed constant that is not proven yet:
-#define RM_TRYING g_rm_trying          // a crash is its fault, the crash handler (debug_hooks.h) adapts nothing
+static volatile int g_rm_left __attribute__((unused)) = 0;     // it had no effect, and the changed bytes stay in the game until it ends
+#define RM_TRYING (g_rm_trying || g_rm_left)   // a crash is its fault, the crash handler (debug_hooks.h) adapts nothing
 static volatile int g_ua_trying __attribute__((unused)) = 0;   // uncap_auto.h: the same for a place that is told "this is a Pro"
 #define UA_TRYING g_ua_trying
 // adapt key audio_fix_off: a CUSA04529-family start (not CUSA10249) crashed early after the audio_fix pre-shave. Kept by
@@ -9463,6 +9464,15 @@ static int ups_row(int want, int boot, int rm);   // upscale.h
 #define MR_READ_US 300000ull   // a press sooner after the question than this is no answer: nobody has read it
 static volatile int g_mr_can, g_mr_press;
 static volatile uint64_t g_mr_until;
+// The canvas has stopped for this session (cv_fault 1): no reason is in g_inert_reason then, and the buffers are still there.
+static int fg_stopped(void)
+{
+    if (!g_canvas_mode || __atomic_load_n(&cv_fault, __ATOMIC_ACQUIRE) != 1) return 0;
+#ifdef VCFG_NETPOOL
+    if (g_own_stops) return 2;
+#endif
+    return 1;
+}
 // Option status (opt_status.h) from the settings c and the state the flip hooks copied (g_st_*) or keep anyway.
 static void opt_state_now(const fg_config_t *c, OptState *s)
 {
@@ -9476,6 +9486,7 @@ static void opt_state_now(const fg_config_t *c, OptState *s)
     char why[sizeof(g_inert_reason)];
     memcpy(why, g_inert_reason, sizeof(why)); why[sizeof(why) - 1] = 0;
     opt_norm_reason(s->fg_why, sizeof(s->fg_why), why);
+    s->stopped = fg_stopped();
     s->detected_60fps = g_detected_60fps;
     s->native60 = native60_blocks_fg();
     s->fg_next = fg_next_start() ? adapt_fg_forced_off() ? g_early_final ? 3 : 2 : 1 : 0;
@@ -9760,18 +9771,23 @@ static int cfg_file_framegen(void)
 }
 
 // The menu saves itself (io thread): what the player changed is written as triangle writes it when the menu closes, or
-// when the open menu has not been touched for 3 s (a game can be ended with the menu open). Triangle writes at once.
+// when the open menu has not been touched for 1 s (a game can be ended with the menu open, and nothing of ours runs then: plugin_unload is
+// not called. It was 3 s, about what the PS button, Close Application and OK take). Triangle writes at once.
 // While a new output rate waits for its 15 s answer nothing is written: the answer asks for the save, and only a rate
 // that was kept is in it. A rate that was picked but not applied is applied when the menu closes, with that question. A size of
 // "Render scale" that the running game would take at once waits for cross or the closing too; any other one is for the next start.
-#define MENU_SAVE_IDLE_US 3000000ull
+#define MENU_SAVE_IDLE_US 1000000ull
 static int menu_save_io(uint64_t now)   // 1: the file is behind the menu
 {
     static fg_config_t was, last;            // the rows as the file has them; the rows at the last pass
     static uint64_t t_last;
     static int live, owed;                   // the menu is open or not settled yet; the last write failed
+    static uint32_t shows;
     const int open = g_menu_open;
-    if (!live && !open) {
+    const uint32_t n = __atomic_load_n(&g_menu_shows, __ATOMIC_ACQUIRE);
+    const int missed = n != shows;           // it came and went while this thread was held up (the update check: up to 4 s)
+    shows = n;
+    if (!live && !open && !missed) {
         if (__atomic_exchange_n(&g_cfg_save_req, 0, __ATOMIC_ACQ_REL)) cfg_save_game_ini();
         if (!owed) was = g_cfg;              // what the menu will open with
         return owed;
@@ -9788,18 +9804,21 @@ static int menu_save_io(uint64_t now)   // 1: the file is behind the menu
     fg_config_t e = g_menu_edit;
     const int pick = e.target_hz == 100 || e.target_hz == 120 ? e.target_hz : 60, hz = g_cfg.target_hz;
     e.target_hz = hz > 60 && hz != __atomic_load_n(&g_out_hz, __ATOMIC_ACQUIRE) ? was.target_hz : hz;   // only a rate the display runs is a change
+    const uint64_t idle = e.target_hz != hz ? 3000000ull : MENU_SAVE_IDLE_US;   // the reload behind a save takes "refused" off the rate's row: 3 s to read it, as before
     if (open && rm_waits(e.render_mode)) e.render_mode = g_cfg.render_mode;
     if (memcmp(&e, &last, sizeof(e)) != 0) { last = e; t_last = now; }
     const int req = __atomic_exchange_n(&g_cfg_save_req, 0, __ATOMIC_ACQ_REL);
-    if (req || (memcmp(&e, &was, sizeof(e)) != 0 && (!open || (!owed && now - t_last >= MENU_SAVE_IDLE_US)))) {
+    if (req || (memcmp(&e, &was, sizeof(e)) != 0 && (!open || (!owed && now - t_last >= idle)))) {
         cfg_apply_live(&e, NULL);
         g_cfg.render_mode = e.render_mode;
         if (!e.framegen && !was.framegen && cfg_file_framegen()) g_cfg.framegen = 1;   // for the file only: g_fg_off stays, the reload decides again
         const uint32_t h = g_last_disk_hash;
+        char told[sizeof(g_osd_toast)]; memcpy(told, g_osd_toast, sizeof(told));
+        const uint64_t told_until = g_osd_toast_until;
         g_last_disk_hash = 0;
         cfg_save_game_ini();
         owed = !g_last_disk_hash;            // a written file was read back
-        if (open && !req && !owed) g_osd_toast_until = 0;   // by itself: the line stays the row's
+        if (open && !req && !owed) { g_osd_toast_until = told_until; memcpy(g_osd_toast, told, sizeof(told)); }   // by itself: what was said stays, then the row's line
         if (owed) { g_last_disk_hash = h; g_cfg.framegen = e.framegen; }
         else { was = e; was.target_hz = g_cfg.target_hz; }
     }
@@ -9867,7 +9886,7 @@ static int fg_live_now(void)
 {
     if (g_fg_off || gv_scan_only_on() || native60_blocks_fg()) return __atomic_load_n(&g_fg_decided, __ATOMIC_ACQUIRE) ? 0 : -1;
     if (!__atomic_load_n(&g_fg_decided, __ATOMIC_ACQUIRE)) return -1;
-    return g_inject_on == 8 && g_inert_reason[0] == 0;
+    return g_inject_on == 8 && g_inert_reason[0] == 0 && !fg_stopped();
 }
 
 #ifdef VCFG_NETPOOL
@@ -16494,6 +16513,8 @@ static void pad_menu_real(const PadDataRaw *latest)
             int ohz_t = __atomic_load_n(&g_out_hz, __ATOMIC_RELAXED);
             if (g_cfg.framegen && osd_alone()) {   // MENU: switched on, and not in this start
                 snprintf(g_osd_toast, sizeof(g_osd_toast), fg_next_start() ? "FG: WITH THE NEXT START" : "FG: NOT RUNNING");
+            } else if (g_cfg.framegen && fg_stopped()) {
+                snprintf(g_osd_toast, sizeof(g_osd_toast), "FG: NOT RUNNING");
             } else if (g_cfg.framegen) {
                 int av_t = !g_canvas_mode ? 2 : (__atomic_load_n(&cv_last_used_c236, __ATOMIC_RELAXED) ? 2 : 1);
                 snprintf(g_osd_toast, sizeof(g_osd_toast), "FG:%s X%u %dHZ",
@@ -16555,7 +16576,14 @@ static void pad_menu_real(const PadDataRaw *latest)
     if (edge & PAD_SQUARE) {
         int present_copy = g_cfg.present_copy;
         int audio_fix = g_cfg.audio_fix, audio_fix_ini = g_cfg.audio_fix_ini;
+        const fg_config_t had = g_menu_edit;
         cfg_defaults(&g_menu_edit);
+        // Frame generation that is on stays on: its default is 0 for a title outside the list and in a menu that runs at 60,
+        // and that 0 went into the title's file. The launcher's keys without a row here stay too.
+        if (had.framegen) g_menu_edit.framegen = 1;
+        g_menu_edit.pro_try = had.pro_try; g_menu_edit.fg_path = had.fg_path; g_menu_edit.overlay_only = had.overlay_only;
+        g_menu_edit.menu_hold_ms = had.menu_hold_ms; g_menu_edit.two_buffer = had.two_buffer; g_menu_edit.manual_mode = had.manual_mode;
+        if (had.manual_mode) { g_menu_edit.pace_order = had.pace_order; g_menu_edit.shave_mode = had.shave_mode; g_menu_edit.reg_mode = had.reg_mode; g_menu_edit.post_mid = had.post_mid; }
         g_menu_edit.menu_combo = g_cfg.menu_combo;   // the hotkey is not a visible setting: defaults must not change it
         g_menu_edit.present_copy = present_copy;  // profile-only option is not reset by the overlay
         g_menu_edit.audio_fix = audio_fix;            // not a menu row, and the pre-shave already ran: kept, as present_copy

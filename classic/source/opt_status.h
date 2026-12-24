@@ -154,6 +154,7 @@ typedef struct {
         present_copy, force_fg, fg_ver, target_hz, fg_mult;   // fg_mult: 2..4, FG_MULT_AUTO
     // state the plugin's own decisions already computed (main.c copies them, never the other way round)
     int started;         // frame generation reached its first injected frame (flip 120)
+    int stopped;         // the canvas makes no frame any more in this session: 1 = a fault, 2 = the title was given its memory back
     int crisis_native;   // a memory-valve crisis released the mid reserve this session (g_work == NULL): FG cannot
                          // run again until the next start, whatever the config says
     int fg_path;         // last real frame: 0 not generated, 1 SubmitAndFlip path, 2 VideoOutSubmitFlip path
@@ -221,6 +222,7 @@ static inline OptStat opt_fg(const OptState *s)
     if (s->lock_late) return opt_stat(OPT_READY, "starts in about 10 seconds");
     if (strstr(s->fg_why, "60fps native")) return opt_stat(OPT_INERT, hfr_ok ? "60 fps game" : "60 fps game: set 120 Hz");   // refused at frame 120, or taken later
     if (s->fg_why[0]) return opt_stat(OPT_INERT, s->fg_why);
+    if (s->stopped) return opt_stat(OPT_INERT, s->stopped == 2 ? "crisis" : "stopped, restart the game");
     if (s->crisis_native) return opt_stat(OPT_OFF, "native: memory crisis");
     if (s->native60) return opt_stat(OPT_INERT, "60 fps game: set 120 Hz");
     if (!s->started) return opt_stat(OPT_READY, "starting");

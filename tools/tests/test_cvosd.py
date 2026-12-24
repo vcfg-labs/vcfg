@@ -290,6 +290,7 @@ static int g_cv_c236 = 0;
 static volatile int g_st_fg_on = 1;                  /* main.c: frames are being generated */
 static uint32_t cv_last_seq = 0;
 static volatile uint32_t cv_last_used_c236 = 0;
+static int fg_stopped(void) { return 0; }   /* the canvas goes on: test_menu_truth.py, test_menu_close_save.py */
 static volatile int g_out_hz = 60, cv_c236_user_off = 0, g_cv_gv_state = 0, g_slotplan = 0;
 static volatile int g_cv_gv_on = 1, g_cv_hud_on = 1;
 static volatile uint32_t cv_mvg_mvmode = 0, cv_mvg_shadow = 0, cv_mvg_vtgt = 0;

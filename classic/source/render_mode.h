@@ -640,6 +640,7 @@ static void rm_result(int good, int seen)
     if (unseen) rm_unseen(r, g_rm.k, g_rm.mode);
     else rm_verdict(r, g_rm.k, g_rm.mode, good, seen);
     g_rm_trying = good && !rm_firm(r, g_rm.k, g_rm.mode);
+    g_rm_left = !good;
     snprintf(r->app, sizeof(r->app), "%.7s", gv_appver());
     const int next = g_rm.mode == RM_HALF ? RM_HALF - 1 : g_rm.mode;   // after half the next start goes back to 1280x720
     g_rm.st = good ? OPT_RM_ON : unseen ? OPT_RM_UNSEEN : rm_next(&g_rs, r, next) >= 0 ? OPT_RM_NEXT : rm_over(&g_rs, r);
@@ -650,7 +651,7 @@ static void rm_result(int good, int seen)
 static void rm_not_written(void)
 {
     rm_result(0, 0);
-    g_rm.k = -1;
+    g_rm.k = -1; g_rm_left = 0;
     g_ups_auto = 0;
 }
 // A start at a smaller scan-out without memory for the 1080p buffers left classic-<TITLE>.auto (see the end of rm_io), and that

@@ -176,6 +176,8 @@ static void neo_readers(NeoMap *m, uintptr_t var, int fn, int yes, int via, cons
         else if (rip && imm == 1u && op[0] == 0xF6u && !ext) neo_add(m, first, (uintptr_t)op, fn, (p[4] & 1u) ? NEO_VTEST : NEO_VREF, yes, via);
         else if (rip && ((imm == 1u && op[0] == 0xC6u) || (imm == 4u && op[0] == 0xC7u) || (imm == 0u && (op[0] == 0x88u || op[0] == 0x89u)) ||
                          (imm == 0u && op[-1] == 0x0Fu && (op[0] & 0xF0u) == 0x90u))) ++*writers;
+        else if (rip && imm == 0u && ((op[-1] == 0x0Fu && op[0] == 0xB6u && (op[-2] == 0x48u || op[-2] == 0x4Cu || op[-2] == 0x66u)) || (op[0] == 0x8Bu && (op[-1] == 0x66u || op[-1] == 0x0Fu))))
+            neo_add(m, first, (uintptr_t)op, fn, NEO_VREF, yes, via);   // 64 or 16 bits, or a jump: the prefix would stay in front of the answer and make another instruction of it
         else if (rip && imm == 0u && op[-1] == 0x0Fu && op[0] == 0xB6u) neo_add(m, first, (uintptr_t)op - 1u - (op[-2] == 0x44u), fn, NEO_VLOAD, yes, via);
         else if (rip && imm == 0u && op[0] == 0x8Bu && (op[-1] & 0xF8u) != 0x48u) neo_add(m, first, (uintptr_t)op - (op[-1] == 0x44u), fn, NEO_VLOAD, yes, via);
         else if (rip && imm == 0u && op[0] == 0x8Au && (op[-1] & 0xF0u) != 0x40u) neo_add(m, first, (uintptr_t)op, fn, NEO_VLOAD, yes, via);
@@ -455,7 +457,8 @@ static int32_t neo_dlsym_hook(int32_t h, const char *name, void **p)   // census
 static unsigned long long neo_va(uintptr_t a) { return a - (uintptr_t)g_neo_mi.segmentInfo[0].address + 0x400000u; }   // as patch files write it
 static int neo_inside(uintptr_t va, size_t len)   // of the image
 {
-    for (uint32_t s = 0; s < g_neo_mi.segmentCount && s < 4u; s++) if (va - (uintptr_t)g_neo_mi.segmentInfo[s].address < g_neo_mi.segmentInfo[s].size - len) return 1;
+    for (uint32_t s = 0; s < g_neo_mi.segmentCount && s < 4u; s++)
+        if (g_neo_mi.segmentInfo[s].size > len && va - (uintptr_t)g_neo_mi.segmentInfo[s].address < g_neo_mi.segmentInfo[s].size - len) return 1;
     return 0;
 }
 static const NeoSite *neo_site(uint32_t i) { return i < g_neo.n ? &g_neo.s[i] : &g_neo_v.s[i - g_neo.n]; }   // number in g_neo_cnt

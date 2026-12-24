@@ -1435,6 +1435,16 @@ int main(void) {
     ctl0[1] = 77u; R.frames = 103u;
     gvcam_free_mem("delay-3");
     ASSERT(g_gcm != NULL && unmaps == 0u && GCAM.gpu_ready == 1u);
+    // A motion pair's fragment that LOCK has taken off the list (st 0) and the GPU has not finished writes into g_gcm:
+    // however many flips have gone by, nothing is unmapped before its own label is there (review of 24.12.2026, 8.2)
+    { uint8_t *gpm0 = g_gpm; const uint32_t fs0 = GPS[0].fs, fs1 = GPS[1].fs;
+      static uint8_t gpm_mem[0x40000] __attribute__((aligned(4096)));
+      g_gpm = gpm_mem; GPS[0].fs = 0; GPS[1].fs = 9u; R.frames = 200u;
+      ((volatile uint64_t *)GVP_CTL(1))[1] = 8u;
+      gvcam_free_mem("pair-in-flight");
+      ASSERT(g_gcm != NULL && unmaps == 0u);
+      ((volatile uint64_t *)GVP_CTL(1))[1] = 9u; ASSERT(gvp_gpu_idle());
+      g_gpm = gpm0; GPS[0].fs = fs0; GPS[1].fs = fs1; }
     // At +4 flips (GVCAM_UNMAP_DELAY), munmap succeeds cleanly
     R.frames = 104u;
     gvcam_free_mem("pool-test");
