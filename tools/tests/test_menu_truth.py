@@ -49,14 +49,14 @@ CASES = [
     ("s.stopped = 1; s.fg_path = 0; s.game_vectors = 1; s.cv_gv_state = 1;", "GV", "INERT", "fg inert"), ("s.stopped = 1; s.framegen = 0;", "FG", "OFF", ""),
     # frame generation comes with the next start: a switch that is off will not be at work there either
     ("s.fg_next = 1; s.force_fg = 0;", "FORCE", "OFF", ""),
-    ("s.fg_next = 1; s.force_fg = 1;", "FORCE", "READY", "after the restart"),
+    ("s.fg_next = 1; s.force_fg = 1;", "FORCE", "READY", "fg needs a restart"),
     ("s.fg_next = 1; s.game_vectors = 0;", "GV", "OFF", ""),
     ("s.fg_next = 1; s.hud_protect = 0;", "HUD", "OFF", ""),
-    ("s.fg_next = 1; s.fg_mult = 2;", "MULT", "READY", "after the restart"),
+    ("s.fg_next = 1; s.fg_mult = 2;", "MULT", "READY", "fg needs a restart"),
     # ... and a restart that would not bring it is not offered (review 9A, 4: the rows asked for one again and again)
     ("s.fg_next = 2; s.fg_mult = 2;", "MULT", "READY", "fg comes later"), ("s.fg_next = 2;", "FG_VER", "READY", "fg comes later"), ("s.fg_next = 2; s.game_vectors = 1;", "GV", "READY", "fg comes later"),
     ("s.fg_next = 3; s.fg_mult = 2;", "MULT", "INERT", "fg inert"), ("s.fg_next = 3; s.hud_protect = 1;", "HUD", "INERT", "fg inert"), ("s.fg_next = 3; s.force_fg = 0;", "FORCE", "OFF", ""),
-    ("s.fg_next = 1; s.detected_60fps = 1; s.target_hz = 60; s.fg_mult = 2;", "MULT", "INERT", "fg inert"), ("s.fg_next = 1; s.detected_60fps = 1; s.target_hz = 120; s.fg_mult = 2;", "MULT", "READY", "after the restart"),
+    ("s.fg_next = 1; s.detected_60fps = 1; s.target_hz = 60; s.fg_mult = 2;", "MULT", "INERT", "fg inert"), ("s.fg_next = 1; s.detected_60fps = 1; s.target_hz = 120; s.fg_mult = 2;", "MULT", "READY", "fg needs a restart"),
     # Render scale: nothing says that it works, or that it never will, while the start is still looking or the game undoes it
     ("s.render_mode = 3; s.rm_boot = 3; s.rm = OPT_RM_ON;", "RENDER", "ACTIVE", "it works: the game draws 1280x720"),
     ("s.render_mode = 3; s.rm_boot = 3; s.rm = OPT_RM_BACK;", "RENDER", "INERT", "the game changes it back, try another"),
@@ -89,7 +89,7 @@ PENDING = re.search(r"    (s->hz_pending = .*;)\n", MAIN)[1]
 assert "    s->stopped = fg_stopped();\n" in MAIN and "g_inert_reason[0] == 0 && !fg_stopped();" in MAIN
 BROKEN = [
     ("a canvas that has stopped waits for its buffers", "    if (s->stopped) return", "    if (0) return"),
-    ("a restart that brings nothing", "return f.st != OPT_READY ? opt_stat(OPT_INERT, \"fg inert\") : opt_stat(OPT_READY, opt_wants_restart(f) ? \"after the restart\" : \"fg comes later\");", "(void)f; return opt_stat(OPT_READY, \"after the restart\");"),
+    ("a restart that brings nothing", "return f.st != OPT_READY ? opt_stat(OPT_INERT, \"fg inert\") : opt_stat(OPT_READY, opt_wants_restart(f) ? \"fg needs a restart\" : \"fg comes later\");", "(void)f; return opt_stat(OPT_READY, \"frame generation needs a restart\");"),
     ("a switch from 60 to 60", "if (s->hz_pending && (thz > 60 || ohz > 60))", "if (s->hz_pending)"),
     ("HUD protection says it works on the own flow", "if (s->canvas_mode && s->active_ver != 2 && s->cv_gv_state < 3)", "if (0)"),
     ("2.37 blames the layout for the vectors", 'if (s->cv_gv_state >= 2) return opt_stat(OPT_LIMITED, "game vectors', 'if (0) return opt_stat(OPT_LIMITED, "game vectors'),

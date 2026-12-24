@@ -572,7 +572,7 @@ static inline OptStat opt_row_stat(const OptState *s, int row)
         const int off = row == OPT_ROW_FORCE ? !s->force_fg : row == OPT_ROW_GV ? !s->game_vectors : row == OPT_ROW_HUD && s->hud_protect <= 0;
         const OptStat f = opt_fg(s);   // a restart is offered here only where it brings frame generation
         if (off) return opt_stat(OPT_OFF, "");
-        return f.st != OPT_READY ? opt_stat(OPT_INERT, "fg inert") : opt_stat(OPT_READY, opt_wants_restart(f) ? "after the restart" : "fg comes later");
+        return f.st != OPT_READY ? opt_stat(OPT_INERT, "fg inert") : opt_stat(OPT_READY, opt_wants_restart(f) ? "fg needs a restart" : "fg comes later");
     }
     switch (row) {
     case OPT_ROW_FG: return opt_fg(s);
