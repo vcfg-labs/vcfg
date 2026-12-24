@@ -9,6 +9,8 @@ The real cv_gov_sample runs closed loop with frame times per tier; the console's
  - a clear no ends a trial after 24 frames; at x2 a window without FG has a say the first time only
  - FULL is asked for again after 15 s on the lighter tier, on time or late, the pause doubling while the answer is no
  - on the line FULL stays: a change in 30 s at the most, a minute behind a kept probe unless the scene gets heavier
+ - ALONE (review 16): what the game makes without FG is known as long as its scene lasts, not for the rest of the session
+ - OFFLINE (review 16): the rule chooses between FULL and LITE. FG goes off only for a LITE that is later than felt beyond the noise
 """
 import os
 import pathlib
@@ -62,13 +64,29 @@ MAIN = r"""
         scene(c[i].f, c[i].l, c[i].l, c[i].o); play(25);
         double first = LIGHT() / 1e6, off = at[3] / 1e6; ASSERT(at[2] == 0 && at[3] < 1800000ull && (!at[3] || c[i].nm == 1u));   /* one window without FG, x2 */
         play(900);
-        printf("%-56s tier %u, the lighter one %.1f s of the first 25, then %.1f %%; no FG %.1f s\n", c[i].name, cv_gov_tier, first, LIGHT() / 9e6, off);
+        printf("%-56s tier %u, the lighter one %.1f s of the first 25, then %.1f %%; no FG %.1f s, then %.1f\n", c[i].name, cv_gov_tier, first, LIGHT() / 9e6, off, at[3] / 1e6);
         if (c[i].keep) ASSERT(LIGHT() > 850000000ull && at[3] < 5000000ull);
-        else ASSERT(cv_gov_tier == CV_GOV_FULL && first < 3.5 && LIGHT() < 11000000ull && at[3] < 5000000ull);
+        else ASSERT(cv_gov_tier == CV_GOV_FULL && first < 3.5 && LIGHT() < 11000000ull && at[3] < 6000000ull);   /* ALONE: a window every five minutes (was: 5 s, and one for ever) */
         cv_gov_more = 0u;
     }
     /* OFF stays as it is: in the 60 fps class it is the step behind a lighter tier that costs the game its rate too */
     fresh(1u, 0u, 0u); scene(24000u, 22500u, 0u, 16683u); play(12); ASSERT(cv_gov_tier == CV_GOV_OFF);
+    /* OFFLINE: LITE on the line of what is felt, 4 % late, and FULL 8 to 20 %. One of the answers there was "off", and the rule asks more often than the
+       governor before it: a fifth to a third of the time without FG. 60 -> 120, a lock of 45 and one of 55 */
+    for (uint32_t i = 0; i < 36u; i++) {
+        static const uint32_t goal[3] = { 16700u, 22222u, 18182u }, lk[3] = { 0u, 45u, 55u }, late[4] = { 108u, 110u, 115u, 120u };
+        uint32_t g = goal[i % 3u], f = late[i / 3u % 4u];
+        fresh(1u, i & 1u, 90u); cv_gov_pair_slots = 2u; cv_gov_lock_fps = lk[i % 3u]; rnd = 1u + i * 7919u;
+        scene(g, g, g, g); play(10); scene(g * f / 100u, g * 104u / 100u, 0u, g); play(600);
+        ASSERT(cv_gov_is60 && cv_gov_tier != CV_GOV_OFF && at[3] < 6000000ull);
+    }
+    /* decided 2026-12-24 with the numbers of review 16: 55.5 against 60 at 60 -> 120, 27 against 29 with an open frame rate, 41.5 against 45 under a
+       lock of 45: less than a tenth, FULL */
+    fresh(1u, 0u, 0u); cv_gov_pair_slots = 2u; scene(16700u, 16700u, 0u, 16700u); play(10); scene(18020u, 16700u, 0u, 16700u); play(300); ASSERT(cv_gov_tier == CV_GOV_FULL && at[3] < 4000000ull);
+    fresh(1u, 0u, 0u); cv_gov_pair_slots = 2u; scene(23800u, 23800u, 0u, 23800u); play(20); scene(37000u, 34480u, 0u, 23800u); play(300);
+    printf("open frame rate, 27 and 29 of 42: free %u, tier %u, no FG %.1f s\n", cv_gov_free, cv_gov_tier, at[3] / 1e6); ASSERT(cv_gov_free && cv_gov_tier == CV_GOV_FULL && at[3] < 4000000ull);
+    fresh(1u, 0u, 0u); cv_gov_pair_slots = 2u; cv_gov_lock_fps = 45u; scene(22222u, 22222u, 0u, 22222u); play(10); scene(24096u, 22222u, 0u, 22222u); play(300);
+    ASSERT(cv_gov_tier == CV_GOV_FULL && at[3] < 4000000ull);
     /* 80 trials of a tier that buys 14 %, the frames 1.5 ms to and fro: none ends early, none is given back */
     for (uint32_t i = 0; i < 80u; i++) {
         fresh(3u, i & 1u, 90u); scene(39000u, 34200u, 34200u, 33367u); play(14); ASSERT(cv_gov_tier == CV_GOV_LITE && seen("(0 of 96 shown twice)"));
@@ -104,6 +122,20 @@ MAIN = r"""
     fresh(2u, 0u, 0u); uint32_t rate = cv_rate; cv_rate = 0u; gp = 2500u; less = 1000u; scene(36000u, 35000u, 35000u, 33000u); play(20);
     ASSERT(LIGHT() > 0 && !cv_gov_save[0][2]); cv_rate = rate; gp = 9400u; less = 2400u;
 
+    /* ALONE: 24 fps by itself in one scene, then 30, then FULL makes 25 and LITE 29.4. The first number was taken for the third scene: nothing was asked
+       for the rest of the session. The same without a scene on time between them, and with a FULL as late as in the first one */
+    for (uint32_t i = 0; i < 3u; i++) {
+        fresh(1u, i & 1u, 90u); cv_gov_pair_slots = 4u; less = 5990u;
+        scene(33367u, 33367u, 33367u, 33367u); play(10); scene(42000u, 41900u, 41900u, 41674u); play(60);
+        ASSERT(cv_gov_tier == CV_GOV_FULL && cv_gov_bound == 1u && cv_gov_off_ex > 7000);
+        if (!i) { scene(33367u, 33367u, 33367u, 33367u); play(30); ASSERT(!cv_gov_bound); }
+        log_clear(); scene(i == 2u ? 41200u : 40000u, 34010u, 34010u, 33367u); play(i == 2u ? 330 : 130);
+        printf("ALONE %u: tier %u, %.0f s on LITE\n", i, cv_gov_tier, at[1] / 1e6); ASSERT(cv_gov_tier == CV_GOV_LITE);
+    }
+    less = 2400u;
+    /* and while its scene lasts it is known: late by itself, FULL costs 1 ms more. No window without FG for five minutes */
+    fresh(1u, 1u, 90u); cv_gov_pair_slots = 4u; scene(42000u, 41000u, 41000u, 41000u); play(20); ASSERT(cv_gov_bound == 1u); play(270); ASSERT(at[3] == 0 && LIGHT() == 0);
+
     /* the full tier could not even finish before the game's next flip: the usual pause for a probe, not back at once; with 3 % between them it stays */
     canvas_forget_pool(); arm_std_mv(); log_clear();
     for (int i = 0; i < 6 && cv_gov_tier == CV_GOV_FULL; i++) gb_frame(1, 33367u);
@@ -120,7 +152,7 @@ MAIN = r"""
         fresh(1u, 1u, 90u); cv_gov_pair_slots = 4u; (void)cv_gov_down(CV_GOV_LITE, sim_now);
         scene(i ? 34400u : 42000u, i ? 34250u : 41900u, 34250u, i ? 34200u : 41800u);
         play(13); ASSERT(cv_gov_tier == CV_GOV_LITE); play(12); ASSERT(cv_gov_tier == CV_GOV_FULL && !cv_gov_probing);
-        play(600); ASSERT(LIGHT() == 0 && at[3] < 2100000ull);     /* one window without FG */
+        play(600); ASSERT(LIGHT() == 0 && at[3] < 4400000ull);     /* one window without FG in five minutes */
     }
     /* the probe of FULL begins in a heavy second and FULL costs 5 % behind it: kept, not given up for those 24 frames */
     uint32_t kept = 0;
