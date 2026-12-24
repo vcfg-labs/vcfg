@@ -128,8 +128,8 @@ int main(void)
     ASSERT(cv_gov_tier == CV_GOV_CHEAP && steps == 1u && last_slow < S / 2);
     start(); play(10500u, 12 * S);
     ASSERT(cv_gov_tier == CV_GOV_LITE && slow_us < S / 10 && !(tiers & (1u << CV_GOV_OFF)));
-    printf("5 nothing fits:\n"); start(); play(16000u, 60 * S);
-    ASSERT(cv_gov_tier == CV_GOV_OFF && slow_us < 3 * S && in_tier[3] > 56 * S);
+    printf("5 nothing fits:\n"); start(); play(16000u, 60 * S);   /* 40 + 40 on the cheapest tier. It was off; OWN30 (the owner, 2026-12-24): only at 30 */
+    ASSERT(cv_gov_tier == CV_GOV_CHEAP && in_tier[3] < S);                 /* one window without FG */
     play(13000u, 125 * S);
     ASSERT(cv_gov_tier == CV_GOV_CHEAP && slow_us < S);
     printf("6 the game alone is late:\n"); start(); play(18000u, 40 * S);

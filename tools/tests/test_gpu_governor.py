@@ -706,8 +706,8 @@ int main(int argc, char **argv)
     ASSERT(cv_gov_free && seen("the shown frames count") && !seen("our cost"));
     ASSERT(cv_gov_tier == CV_GOV_FULL && gs_meas == 1u && gs_seen == (1u << CV_GOV_FULL | 1u << CV_GOV_OFF));
     /* a heavier scene: below 30 fps on FULL, 30.3 on LITE, 34.5 without FG: LITE, and FULL only as a probe that fails. TENTH: 27.0 on FULL,
-       12 % less; at 27.8, 9 %, FULL stays */
-    gov_cost(37000u, 33000u, 32000u, 29000u);
+       12 % less; at 27.8, 9 %, FULL stays. OWN30: 31.3 on LITE, 30.3 counts as 30 and is off */
+    gov_cost(37000u, 32000u, 31000u, 29000u);
     run_cost_for(300000000ull);
     ASSERT(cv_gov_tier == CV_GOV_LITE && (gs_seen >> CV_GOV_LITE & 1u));
     /* the light scene again: back on FULL */
@@ -731,11 +731,11 @@ int main(int argc, char **argv)
     run_cost_for(300000000ull);
     printf("GOVFREE slow: tier %u, off %llu of %llu frames, free %u\n", cv_gov_tier, (unsigned long long)gs_off, (unsigned long long)gs_frames, cv_gov_free);
     ASSERT(cv_gov_tier != CV_GOV_OFF && gs_off * 20u < gs_frames);
-    /* CUSA18723: off since a loading screen that runs at 60 without FG (44.8 with it), then the game at 36.5 of its own, as a
+    /* CUSA18723: off since a loading screen that runs at 60 without FG (44.8 with it; OWN30: that stays on now, 29.4 here), then the game at 36.5 of its own, as a
        mix of 3 and 4 refreshes: FG comes back within 11 s, though its pairs take other slots than in the loading, and stays */
     FREE_MENU();
-    gov_cost(22300u, 21600u, 21600u, 16683u);
-    run_cost_for(30000000ull);
+    gov_cost(34000u, 34000u, 34000u, 16683u);
+    run_cost_for(24000000ull);
     printf("GOVFREE load: tier %u, free %u, offall %u\n", cv_gov_tier, cv_gov_free, cv_gov_off_all);
     ASSERT(!cv_gov_free && cv_gov_tier == CV_GOV_OFF && !cv_gov_off_all);
     uint32_t slots0 = __atomic_load_n(&cv_gov_pair_slots, __ATOMIC_RELAXED);
