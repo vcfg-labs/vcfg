@@ -1067,7 +1067,11 @@ int main(int argc, char **argv) {
     g_scan_state = 1;
     GP.want = 2;
     GCAM.want = 2;
-    float dummy_st[192] = { 0 };
+#if GV_FIT
+    float dummy_st[sizeof(g_gvf_box.st) / sizeof(float)] = { 0 };   // gv_mvfg_fit copies the whole box
+#else
+    float dummy_st[1] = { 0 };
+#endif
     gv_mvfg_fit(dummy_st, vgen);
 #if GV_FIT
     ASSERT(g_gvf_box.full == 1u);
