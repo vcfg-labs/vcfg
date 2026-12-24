@@ -11,6 +11,7 @@ The real cv_gov_sample runs closed loop with frame times per tier; the console's
  - on the line FULL stays: a change in 30 s at the most, a minute behind a kept probe unless the scene gets heavier
  - ALONE (review 16): what the game makes without FG is known as long as its scene lasts, not for the rest of the session
  - OFFLINE (review 16): the rule chooses between FULL and LITE. FG goes off only for a LITE that is later than felt beyond the noise
+ - OFFUP (review 17): from OFF the governor asks again after its pause, in every class, and seldom when the answer stays no
 """
 import os
 import pathlib
@@ -135,6 +136,38 @@ MAIN = r"""
     less = 2400u;
     /* and while its scene lasts it is known: late by itself, FULL costs 1 ms more. No window without FG for five minutes */
     fresh(1u, 1u, 90u); cv_gov_pair_slots = 4u; scene(42000u, 41000u, 41000u, 41000u); play(20); ASSERT(cv_gov_bound == 1u); play(270); ASSERT(at[3] == 0 && LIGHT() == 0);
+
+    /* OFFUP: four ways into OFF without a way back: 60 -> 120 at 58.2 fps, a lock of 45 at 43.7, x3 of a game of 30 and 60 Hz at 29.2 fps behind
+       busy skips. The scene behind it is light: FG is on again within a minute and stays. A heavy one: the pause doubles, 4 minutes at the most */
+    static const struct { const char *name; uint32_t nm, vb, slots, lock, goal, own; int busy; } u[4] = {
+        { "60 -> 120, 58.2 fps", 1u, 8342u, 2u, 0u, 16700u, 17182u, 0 }, { "lock 45, 43.7 fps", 1u, 8342u, 2u, 45u, 22222u, 22883u, 0 },
+        { "x3 of 30 fps, busy",  2u, 8342u, 3u, 0u, 25026u, 33333u, 1 }, { "60 Hz, 29.2 fps, busy", 1u, 16683u, 2u, 0u, 33367u, 34247u, 1 } };
+    for (uint32_t i = 0; i < 8u; i++) {
+        uint32_t k = i / 2u, bad = i & 1u, g = u[k].goal, o = u[k].own, tries = 0;
+        fresh(u[k].nm, i & 1u, 90u); cv_gov_vb_us = u[k].vb; cv_gov_pair_slots = u[k].slots; cv_gov_lock_fps = u[k].lock;
+        scene(g, g, g, g); play(10); scene(g * 5u / 4u, g * 6u / 5u, 0u, g);
+        if (u[k].busy) { (void)cv_gov_down(CV_GOV_OFF, sim_now); cv_gov_bound = 2u; } else play(20);
+        ASSERT(cv_gov_tier == CV_GOV_OFF && cv_gov_bound == 2u);
+        if (!bad) {
+            scene(o + 50u, o + 50u, 0u, o); play(60);
+            printf("OFFUP %-22s tier %u after a minute\n", u[k].name, cv_gov_tier); ASSERT(cv_gov_tier != CV_GOV_OFF);
+            play(600); ASSERT(cv_gov_tier != CV_GOV_OFF && at[3] < 6000000ull);
+        } else {
+            scene(o * 5u / 4u, o * 6u / 5u, 0u, o); play(600);
+            for (uint32_t s = 0; s < 1200u; s++) { log_clear(); play(1); tries += seen("probe tier 3 -> ") != 0; }
+            printf("OFFUP %-22s tier %u, %u tries in 20 minutes of a heavy scene\n", u[k].name, cv_gov_tier, tries);
+            ASSERT(tries <= 10u && (tries || cv_gov_tier != CV_GOV_OFF));   /* or FG is on: 48 + 48 against 58 (GOVFREE) */
+        }
+    }
+    /* every tier too dear at x2 of a game of 30: off, for that scene and not for the session */
+    for (uint32_t i = 0; i < 2u; i++) {
+        fresh(1u, i, 90u); cv_gov_pair_slots = 4u; scene(33400u, 33400u, 33400u, 33367u); play(10); log_clear();
+        scene(47600u, 45500u, 45500u, 33367u); while (!cv_gov_off_all) { play(1); ASSERT(!seen("not confirmed")); }
+        play(100); ASSERT(cv_gov_tier == CV_GOV_OFF && at[3] >= 99000000ull);
+        uint32_t tries = 0; for (uint32_t s = 0; s < 1200u; s++) { log_clear(); play(1); tries += seen("probe tier 3 -> ") != 0; }
+        printf("every tier too dear: %u tries in 20 minutes\n", tries); ASSERT(tries >= 3u && tries <= 6u);
+        scene(33400u, 33400u, 33400u, 33367u); play(300); ASSERT(cv_gov_tier != CV_GOV_OFF && !cv_gov_off_all);
+    }
 
     /* the full tier could not even finish before the game's next flip: the usual pause for a probe, not back at once; with 3 % between them it stays */
     canvas_forget_pool(); arm_std_mv(); log_clear();

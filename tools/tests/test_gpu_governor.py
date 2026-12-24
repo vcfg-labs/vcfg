@@ -625,13 +625,13 @@ int main(int argc, char **argv)
     }
 
     /* 10. review 4: the game late on its own (36 ms) and generation adds 9 ms (45 ms) on every tier: our cost by the
-       mean. #83: the cheapest tier costs as much (9 ms > 4 x felt), so every tier costs: FG off for the session, one
-       window without FG and no re-trial afterwards (was GOVTRIAL: back to tier 0, measured and tried again) */
+       mean. #83: the cheapest tier costs as much (9 ms > 4 x felt), so every tier costs: FG off, one
+       window without FG and no re-trial afterwards while it is late by itself (was GOVTRIAL: back to tier 0, measured and tried again) */
     canvas_forget_pool();
     arm_std_mv();
     gov_cost(45000u, 45000u, 45000u, 36000u);
     gs_clear();
-    { int k = 0; while (!seen("FG off for the session")) { ASSERT(++k <= 6 * GOV_LONG_F + GOV_SET_F); run_cost(); } }
+    { int k = 0; while (!seen("every tier costs the game's frame rate: FG off")) { ASSERT(++k <= 6 * GOV_LONG_F + GOV_SET_F); run_cost(); } }
     ASSERT(cv_gov_tier == CV_GOV_OFF && cv_gov_off_all && gs_meas == 2u && !seen("no faster than tier"));
     {
         uint64_t ch = gs_changes;
@@ -642,15 +642,16 @@ int main(int argc, char **argv)
 
     /* 10b. #83 (CUSA16596 beta19 probe.log:1668-1769, route 0, 30 fps): 20 fps with FG on tier 0 and on tier 1,
        29.7 fps without: tier 1 is no faster than tier 0 and both cost 16 ms. Was: back on tier 0 as "the game's own
-       load", then a window without FG and the same trial again every few minutes (18 C236 tier changes). Now: OFF for
-       the session after the first trial; cv_gov_reset (canvas set up again) clears it */
+       load", then a window without FG and the same trial again every few minutes (18 C236 tier changes). Now: OFF after
+       the first trial; cv_gov_reset (canvas set up again) clears it. OFFUP (review 17): it was for the session, now a probe after 2 minutes and
+       then every 4, over after the settle and one block */
     canvas_forget_pool();
     arm_ownflow();
     ASSERT(cv_gov_no_vec() && cv_gov_cheaper(CV_GOV_LITE) == CV_GOV_LITE);
     gov_cost(50000u, 50000u, 50000u, 33670u);
     gs_clear();
     log_clear();
-    { int k = 0; while (!seen("FG off for the session")) { ASSERT(++k <= 6 * GOV_LONG_F + GOV_SET_F); run_cost(); } }
+    { int k = 0; while (!seen("every tier costs the game's frame rate: FG off")) { ASSERT(++k <= 6 * GOV_LONG_F + GOV_SET_F); run_cost(); } }
     ASSERT(cv_gov_tier == CV_GOV_OFF && cv_gov_off_all && gs_meas == 2u && gs_changes <= 5u);
     ASSERT(seen("trial of tier 1") && seen("of its own to confirm") && !seen("no faster than tier 0, back"));
     {
@@ -659,8 +660,8 @@ int main(int argc, char **argv)
         run_cost_for(900000000ull);
         printf("gov 83 (CUSA16596 route 0): changes=%llu meas=%llu off=%llu/%llu\n", gs_changes, gs_meas,
                gs_off - off0, gs_frames - fr0);
-        ASSERT(cv_gov_tier == CV_GOV_OFF && gs_meas == 2u && gs_changes == ch && gs_off - off0 == gs_frames - fr0);
-        ASSERT(!seen("probe tier") && !seen("one window without FG") && !seen("budget governor"));
+        ASSERT(cv_gov_tier == CV_GOV_OFF && gs_meas == 2u && gs_changes - ch >= 6u && gs_changes - ch <= 10u);
+        ASSERT((gs_frames - fr0) - (gs_off - off0) <= 5u * (GOV_SET_F + 24u) && seen("probe tier 3 -> 1") && !seen("one window without FG"));
     }
     cv_gov_reset();
     ASSERT(!cv_gov_off_all && cv_gov_tier == CV_GOV_FULL);
@@ -677,7 +678,7 @@ int main(int argc, char **argv)
     gov_cost(50000u, 50000u, 50000u, 50000u);
     { int k = 0; while (cv_gov_dear) { ASSERT(++k <= GOV_OFF_F + 24u); run_cost(); } }
     ASSERT(!cv_gov_off_all && cv_gov_tier == CV_GOV_FULL && cv_gov_bound == 1u);
-    ASSERT(seen("not confirmed") && !seen("FG off for the session"));
+    ASSERT(seen("not confirmed") && !cv_gov_off_all);
 
     /* 10d. review of #83 (finding 2): a change of the game's own rate after the verdict ends it (the rate-change reset
        runs while FG is off for the session) */
@@ -781,7 +782,7 @@ int main(int argc, char **argv)
     log_clear();
     { int k = 0; while (!seen("no faster than tier 0, back")) { ASSERT(++k <= 6 * GOV_LONG_F + GOV_SET_F); run_cost(); } }
     ASSERT(V.ok && cv_gov_vpend && !cv_gov_off_all && !cv_gov_dear && cv_gov_tier == CV_GOV_FULL);
-    ASSERT(!seen("of its own to confirm") && !seen("FG off for the session"));
+    ASSERT(!seen("of its own to confirm") && !seen("FG off, asked again"));
     /* the motion source changes while off for the session: the verdict ends */
     cv_gov_off_all = 1u; cv_gov_tier = CV_GOV_OFF;
     cv_gov_route(cv_gov_route_id ^ 1u);
