@@ -10,7 +10,7 @@ C. an open menu nobody touches for 3 s writes too: a game can be ended with the 
 D. the output rate: picked, applied, waiting, kept, taken back, run out, refused; from closing, cross and triangle.
 E. a write that fails at any of its steps says so, leaves the old file alone and is made up for by the next closing.
 F. "Frame gen" that the plugin switched off by itself does not get into the file; what the player set does.
-G. square loads the defaults and leaves the cursor on its row, whichever it is.
+G. square loads the defaults and leaves the cursor on its row, whichever it is; it does not switch frame generation off.
 Then the same program with broken copies of main.c has to fail.
 """
 import concurrent.futures
@@ -407,6 +407,22 @@ static int part_g(void)
         press(PAD_CIRCLE);
     }
     g_canvas_mode = 0;
+    /* RESET leaves frame generation on: a title outside the list, and one that is listed and runs at 60 in its own menu. Until 24.12.2026 it
+       went off at once and framegen = 0 into the file. And what the launcher wrote and no row shows is not thrown away */
+    #define HIDDEN "pro_try=1\nfg_path=2\nmenu_hold_ms=1500\nmanual_mode=1\ntwo_buffer=1\nshave_mode=1\nreg_mode=2\npace_order=3\npost_mid=1\n"
+    for (int k = 0; k < 4; k++) {
+        start(k == 3 ? "[bb_probe]\nframegen=0\noverlay=2\noverlay_only=1\n" : PROFILE HIDDEN); g_known_game = k == 1;
+        if (k == 1) g_detected_60fps = 1;
+        g_last_disk_hash = 0; cfg_reload_from_disk(1); io(100); CHECK(g_cfg.framegen == (k != 3));
+        open_menu(); if (k == 2) { go(OPT_ROW_FG); press(PAD_RIGHT); }   /* the player's own Off stays, too */
+        go(OPT_ROW_COUNTER); press(PAD_RIGHT); press(PAD_SQUARE);
+        CHECK(g_menu_edit.framegen == (k < 2) && g_cfg.framegen == (k < 2) && g_fg_off == (k >= 2) && !g_cfg.overlay);
+        press(PAD_CIRCLE); io(4000); CHECK(key("framegen") == (k < 2) && !key("overlay") && g_cfg.framegen == (k < 2));
+        if (k == 3) { CHECK(key("overlay_only") == 1); continue; }
+        CHECK(key("pro_try") == 1 && key("fg_path") == 2 && key("menu_hold_ms") == 1500 && key("manual_mode") == 1 && key("two_buffer") == 1);
+        CHECK(key("shave_mode") == 1 && key("reg_mode") == 2 && key("pace_order") == 3 && key("post_mid") == 1);
+    }
+    g_known_game = 1; g_detected_60fps = 0;
     return 0;
 }
 static int part_h(void)
@@ -517,6 +533,8 @@ M = [
     ("every step goes to the game", "slim.render_mode = g_cfg.render_mode; }", "}"),
     ("3 s without a press give it to the game", "    if (open && rm_waits(e.render_mode)) e.render_mode = g_cfg.render_mode;\n", ""),
     ("the size is not written", "        g_cfg.render_mode = e.render_mode;\n", ""),
+    ("square switches it off", "        if (had.framegen) g_menu_edit.framegen = 1;\n", ""),
+    ("square forgets the launcher's keys", "g_menu_edit.fg_path = had.fg_path;", ""),
     ("an unknown game is switched on", "    (void)parse_ini_file(path, &c, &h);\n    return c.framegen;", "    return 1;"),
 ]
 

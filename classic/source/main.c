@@ -16556,7 +16556,14 @@ static void pad_menu_real(const PadDataRaw *latest)
     if (edge & PAD_SQUARE) {
         int present_copy = g_cfg.present_copy;
         int audio_fix = g_cfg.audio_fix, audio_fix_ini = g_cfg.audio_fix_ini;
+        const fg_config_t had = g_menu_edit;
         cfg_defaults(&g_menu_edit);
+        // Frame generation that is on stays on: its default is 0 for a title outside the list and in a menu that runs at 60,
+        // and that 0 went into the title's file. The launcher's keys without a row here stay too.
+        if (had.framegen) g_menu_edit.framegen = 1;
+        g_menu_edit.pro_try = had.pro_try; g_menu_edit.fg_path = had.fg_path; g_menu_edit.overlay_only = had.overlay_only;
+        g_menu_edit.menu_hold_ms = had.menu_hold_ms; g_menu_edit.two_buffer = had.two_buffer; g_menu_edit.manual_mode = had.manual_mode;
+        if (had.manual_mode) { g_menu_edit.pace_order = had.pace_order; g_menu_edit.shave_mode = had.shave_mode; g_menu_edit.reg_mode = had.reg_mode; g_menu_edit.post_mid = had.post_mid; }
         g_menu_edit.menu_combo = g_cfg.menu_combo;   // the hotkey is not a visible setting: defaults must not change it
         g_menu_edit.present_copy = present_copy;  // profile-only option is not reset by the overlay
         g_menu_edit.audio_fix = audio_fix;            // not a menu row, and the pre-shave already ran: kept, as present_copy
