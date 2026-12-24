@@ -1766,6 +1766,20 @@ int main(int argc, char **argv) {{
         ASSERT(passes == 1 && g_inject_on == 8 && g_mbuf_state == 1 && g_sim_scan_only_starts == 0);
         ASSERT(strstr(g_lg_history, "LADDER step 4 (classic_236):") != NULL);
 
+        // 5a-2x (scan_exact, 2026-12-24): the same launch: the 8 MB the title leaves hold the 1080p scanout, control + base go
+        // to FlexibleMemory; no 720p frame, no memo of any kind
+        vfs_clear();
+        reset_launch(k_traces[t10249].dm, k_traces[t10249].low, "CUSA10249", 1);
+        replay_trace_idx(t10249);
+        g_attr.format = CV_10BIT_FORMAT; g_cv_scanout_fmt = CV_10BIT_FORMAT; g_t_dfmt = 9u;
+        passes = run_frame120_flow();
+        ASSERT(g_safe_active == 1 && g_scan_ex == 1 && g_np_mem == 0 && g_cv_np == 0x1fu && g_cv_720 == 0 && g_mbuf_state == 1);
+        ASSERT(g_pre_mem != NULL && g_pre_size == 0x800000u && ladder_ours_dm() == 0x800000u && sim_ours_in_kernel() == 0x800000u);
+        ASSERT(vfs_get("/data/bb_probe/netpool-CUSA10249.nopool") == NULL && vfs_get("/data/bb_probe/classic-CUSA10249.auto") == NULL &&
+               vfs_get("/data/bb_probe/scanout-CUSA10249.early") == NULL && g_sim_scan_only_starts == 0);
+        canvas_close();
+        g_scan_exact = 0; g_scan_ex = 0; cv_ctl_flex_fn = NULL;   // the flows below are those of a scanout that does not fit
+
         // 5a-2p (poolbig): CUSA10249 Base PS4 WITH pool present: scanout + the 4 MB margin do not fit the game's free
         // DirectMemory (np_fit NONE) -> NP_FIT_SCAN: the scanout goes into the pool, the canvas runs; game DirectMemory
         // holds only control + base, no .nopool, no classic memo, nothing of ours in g_pre_mem.
@@ -1950,6 +1964,7 @@ int main(int argc, char **argv) {{
         run_frame120_flow_mode(0);
         ASSERT(g_inject_on == 0 && g_sim_scan_only_starts == 0 && g_vn_sent_n == 0);
 
+        g_scan_exact = 1;
         printf("STEP5_6 OK: CUSA10249 plugin_load classic + 60 fps native + mode 6 FG untouched + adapt-crash protected\\n");
     }}
 
