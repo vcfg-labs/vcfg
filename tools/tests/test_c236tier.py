@@ -1144,8 +1144,8 @@ static void test_nocheap_c236(void)
     ASSERT(g_cv_c236 == 2 && cv_pend_c236 && cv_gov_route_id == 0u);
     log_clear();
     uint32_t seen_t = 0u, max_gen = 0u, lite_n = 0u, cheap_n = 0u, warm_t62 = 0u;
-    for (int i = 0; i < 200 && !cv_gov_meas; i++) {
-        run_one(35250u, 4400u, 10u, 0.f);
+    for (int i = 0; i < 200 && !cv_gov_meas; i++) {   /* TENTH: 35.25 ms on that console, no question any more */
+        run_one(37250u, 4400u, 10u, 0.f);
         seen_t |= 1u << cv_gov_tier;
     }
     ASSERT(cv_gov_meas == 1u);
@@ -1178,11 +1178,10 @@ static void test_nocheap_c236(void)
            seen_t, max_gen, lite_n, cheap_n, warm_t62, cv_gov_tier, cv_pend_c236);
     ASSERT(!(seen_t & (1u << CV_GOV_CHEAP)) && max_gen == CV_GOV_LITE && lite_n > 0u && cheap_n == 0u && warm_t62 == 1u);
     ASSERT(cv_gov_tier == CV_GOV_FULL && cv_pend_c236 != 0u && seen("own-flow LITE") &&
-           (seen("probe tier 1 -> 0") || seen("no faster than tier 0")));   /* GOVTRIAL: a trial that buys nothing goes back at once */
+           (seen("probe tier 1 -> 0") || seen("no faster than tier 0") || seen("less than a tenth more frames than tier 0")));   /* GOVTRIAL: a trial that buys nothing goes back at once */
 
-    /* NETPICTURE: FULL is the 2.36 tier here, faster on LITE stays enough; its passes are for x2, at x3 / x4 FULL is the own flow */
-    ASSERT(cv_gov_c236_route() && !cv_gov_pic_lost());
-    cv_gov_n_mids = 2u; ASSERT(cv_gov_pic_lost()); cv_gov_n_mids = 1u;
+    /* TENTH: the 2.36 tier as every FULL. 35.87 ms on LITE against 38.3 were kept above, 7 % */
+    ASSERT(cv_gov_c236_route() && cv_gov_tenth());
 
     /* (b) GPU-busy burst on C236 title -> 0 -> 1 (own-flow LITE), never 2, never OFF, recovers 1 -> 0 (C236) */
     arm_ownflow();

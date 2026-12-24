@@ -70,8 +70,8 @@ MAIN = r"""
         fresh(8342u, nm, 1u);
         own(1u, g, g, g, g); own(0u, g, g, g, g);
         play(30, 7); ASSERT(!moves && cv_gov_tier == CV_GOV_FULL);
-        own(1u, g + 3500u, g, g, g); own(0u, g + 3500u, g, g, g);
-        play(8, 7);
+        own(1u, g + g / 8u, g, g, g); own(0u, g + g / 8u, g, g, g);     /* TENTH: 3.5 ms are 10.5 % at x4, less in the first window */
+        play(12, 7);
         printf("x%u: every 7th frame without vectors: tier %u, %u moves\n", nm + 1u, cv_gov_tier, moves);
         ASSERT(cv_gov_tier == CV_GOV_LITE && !seen("given up"));
         play(3, 7); ASSERT(!moves);

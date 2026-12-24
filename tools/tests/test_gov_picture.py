@@ -1,22 +1,14 @@
 #!/usr/bin/env python3
-"""NETPICTURE (classic/source/canvas_live.h): the net's picture goes before two frames per second.
+"""TENTH (classic/source/canvas_live.h): the picture goes before a frame or two per second.
 
-On the game's vectors only tier FULL has the net. Console 2026-12-23, 1080p, 120 Hz x4: 26.4 fps on FULL, 28.1 on tier 1, 29.9 asked for. Tier 1
-was "measurably faster" and stayed for 37 s, with doubles in every turn. The real cv_gov_sample runs closed loop with frame times per tier.
- - a tier without the net stays only when the pairs are on time with it
- - no new try before the scene is lighter than where such a tier was late as well
- - on time without the net, then late: the net comes back at once, not after a probe
- - vectors without the net, as before: faster is kept
- - the own flow: the same rule for its FULL tier (console 2026-12-24, 1080p, 120 Hz x3: 33.5 fps on FULL, 36.7 on LITE, 39.9 asked for: LITE
-   was kept, with a doubled face in every fast turn). As before in the 60 fps class; the 2.36 tier is in test_c236tier
-Console 2026-12-24, the same title at x3: 4.8 s without the net for an answer that was known (11 ms late, all of our canvas takes 8).
- - one tier below FULL, one trial of it, over after 24 frames when it is clearly late
- - no trial when the time the tier can save is known not to do: all of our canvas, what an earlier trial at this multiplier showed, what
-   FG costs at all
- - the way back up counts the time on time: a window a little over the line takes nothing off it
- - FULL is left, and a probe of it fails, when it is late beyond felt and the noise. One window over the line by the noise of the scene
-   threw a net out that fits (29.0 fps of 30 on average), for minutes
- - the tier below is on time or it is not: a window without FG has a say the first time only
+Below tier FULL the pictures of a fast turn are doubled and torn: on the game's vectors without the net, on the own flow with its light passes.
+A lighter tier is kept only when it buys the game a tenth more own frames, at every multiplier and from every source (decision 2026-12-24).
+The real cv_gov_sample runs closed loop with frame times per tier; the console's numbers are in the table.
+ - KNOWN: no trial when the time the lighter tier can take off is no tenth: the game is less late than that, our canvas takes less, a trial has
+   shown it. The answer dies with what it was measured under, and after five minutes; a trial spoiled by the scene leaves none
+ - a clear no ends a trial after 24 frames; at x2 a window without FG has a say the first time only
+ - FULL is asked for again after 15 s on the lighter tier, on time or late, the pause doubling while the answer is no
+ - on the line FULL stays: a change in 30 s at the most, a minute behind a kept probe unless the scene gets heavier
 """
 import os
 import pathlib
@@ -48,168 +40,120 @@ static void fresh(uint32_t nm, uint32_t route, uint32_t net)
 }
 """
 MAIN = r"""
-    #define OFF_NET() (at[1] + at[2])
-    /* the owner's scene: 5 s of trials, then the net for good */
-    fresh(3u, 1u, 90u);
-    scene(37900u, 35600u, 35500u, 33367u); play(20);
-    printf("26.4 / 28.1 / 28.2 fps: tier %u, %.1f s without the net\n%s", cv_gov_tier, OFF_NET() / 1e6, logbuf);
-    ASSERT(cv_gov_tier == CV_GOV_FULL && OFF_NET() > 0 && OFF_NET() < 7000000ull && at[3] == 0 && seen("the net is a better picture"));
-    ASSERT(OFF_NET() < 1000000ull && at[2] == 0);                   /* ONETIER: one trial, over in its first block (it took 5.1 s) */
-    play(900); ASSERT(OFF_NET() == 0);                              /* as heavy as it was: not tried again */
-    /* the scene gets lighter: tried again, LITE is on time and stays, the probe finds FULL still too dear */
-    scene(35600u, 33367u, 33367u, 33367u); play(300);
-    printf("28.1 fps, on time on LITE: tier %u\n", cv_gov_tier);
-    ASSERT(at[1] > 100000000ull && at[3] == 0);
-    /* heavier again, late on LITE as well: the net is back within a long window, and stays */
-    while (cv_gov_tier != CV_GOV_LITE || cv_gov_probing || cv_gov_trial) play(1);
-    log_clear(); scene(39000u, 36800u, 36700u, 33367u); play(5);
-    ASSERT(cv_gov_tier == CV_GOV_FULL && seen("late, and without the net"));
-    play(600); ASSERT(OFF_NET() == 0);
-    /* faster, not on time: the net (ONETIER: here were two cases with a CHEAP that is faster than LITE. There is none) */
-    fresh(3u, 1u, 90u);
-    scene(37900u, 35900u, 34950u, 33367u); play(12); ASSERT(cv_gov_tier == CV_GOV_FULL && at[1] > 0 && at[2] == 0);
-    /* x2 picked by hand, 60 fps without FG: the same rule in the way over a window without FG */
-    fresh(1u, 1u, 90u);
-    scene(20500u, 16700u, 16700u, 16683u); play(15); ASSERT(cv_gov_tier == CV_GOV_LITE);
-    /* 60 Hz, a game that makes 27.8 fps without FG: LITE costs it nothing, but the pairs are not on time with it. Late all the same, so with the net */
-    fresh(1u, 1u, 90u); cv_gov_vb_us = 16683u;
-    scene(40500u, 36500u, 36400u, 36000u); play(20);
-    printf("late without FG too: tier %u, %.1f s without the net\n", cv_gov_tier, OFF_NET() / 1e6);
-    ASSERT(cv_gov_tier == CV_GOV_FULL && OFF_NET() < 4500000ull);
-    ASSERT(OFF_NET() == 0 && seen("one tier down the pairs are late as well"));   /* KNOWN: a tier is not faster than no FG */
-    play(600); ASSERT(OFF_NET() == 0);
-    /* half an hour that goes to and fro between a heavy scene and lighter ones, none of them on time without the net: tried a few times, not every
-       one, two or four minutes */
-    fresh(3u, 1u, 90u);
-    uint64_t lost = 0; uint32_t tries = 0;
-    for (uint32_t i = 0; i < 40u; i++) {
-        static const uint32_t less[4] = { 0u, 1600u, 600u, 2300u };
-        uint32_t d = less[i % 4u];
-        scene(39500u - d, 37600u - d, 37500u - d, 33367u); log_clear(); play(45); lost += OFF_NET(); tries += OFF_NET() > 0;
-    }
-    printf("30 minutes of changing scenes: %.0f s without the net, %u tries\n", lost / 1e6, tries);
-    ASSERT(tries <= 3u && lost < 3000000ull);                       /* 11 s before the short trial */
-    /* a title without the net: faster is kept, as before. (The own flow was here too until its LITE was seen in fast turns: the next cases) */
-    fresh(3u, 1u, 0u);
-    scene(37900u, 35600u, 35500u, 33367u); play(10); ASSERT(cv_gov_tier == CV_GOV_LITE);
-    /* the own flow, late on both tiers: x3 and x4 picked by hand, x2 and x3 of Auto, x2 by hand at 60 Hz (there over a window without FG) */
-    static const struct { const char *name; uint32_t nm, more, vb, f, l, o; } own[5] = {
-        { "x3",         2u, 0u,  8342u, 29850u, 27250u, 20200u }, { "x4",         3u, 0u,  8342u, 37900u, 35600u, 30000u },
-        { "Auto at x2", 1u, 2u,  8342u, 22000u, 18600u, 16683u }, { "Auto at x3", 2u, 2u,  8342u, 29850u, 27250u, 20200u },
-        { "x2, 60 Hz",  1u, 0u, 16683u, 37000u, 35000u, 33367u } };
-    for (uint32_t i = 0; i < 5u; i++) {
-        fresh(own[i].nm, 0u, i & 1u ? 90u : 0u); cv_gov_more = own[i].more; cv_gov_vb_us = own[i].vb;
-        scene(own[i].f, own[i].l, own[i].l, own[i].o); play(20);
-        printf("own flow, %s: tier %u, %.1f s on LITE\n", own[i].name, cv_gov_tier, at[1] / 1e6);
-        ASSERT(cv_gov_tier == CV_GOV_FULL && at[1] > 0 && at[1] < 4500000ull && at[2] == 0 && seen("the full own flow is a better picture"));
-        play(900); ASSERT(at[1] == 0 && at[3] == 0);
-        /* lighter: tried again, on time, stays; heavier: FULL again within a long window */
-        scene(own[i].f - 1700u, own[i].nm == 1u ? own[i].o : own[i].nm == 2u ? 25025u : 33367u, 0u, own[i].o); play(300);
-        ASSERT(at[1] > 100000000ull);
-        while (cv_gov_tier != CV_GOV_LITE || cv_gov_probing || cv_gov_trial) play(1);
-        log_clear(); scene(own[i].f + 1000u, own[i].l + 1000u, 0u, own[i].o); play(5);
-        ASSERT(cv_gov_tier == CV_GOV_FULL && seen("late, and without the full own flow"));
-        play(600); ASSERT(at[1] == 0);
+    #define LIGHT() (at[1] + at[2])
+    /* tier 0 / tier 1 / without FG in us; keep: tier 1 buys a tenth. own flow: source 0 */
+    static const struct { const char *name; uint32_t nm, src, net, more, vb, slots, f, l, o; int keep; } c[] = {
+        { "the net, x4: 26.4 and 28.1 fps (23.12)",             3u, 1u, 90u, 0u,  8342u, 4u, 37900u, 35600u, 33367u, 0 },
+        { "vectors without the net, the same",                  3u, 1u,  0u, 0u,  8342u, 4u, 37900u, 35600u, 33367u, 0 },
+        { "own flow, x3: 33.5 and 36.7 (24.12)",                2u, 0u,  0u, 0u,  8342u, 3u, 29850u, 27250u, 20200u, 0 },
+        { "own flow, x4: 27.6 and 29.0 (24.12)",                3u, 0u,  0u, 0u,  8342u, 4u, 36230u, 34480u, 32000u, 0 },
+        { "the net, x2 of a game of 30: 28.7 and 29.8 (24.12)", 1u, 1u, 90u, 0u,  8342u, 4u, 34840u, 33560u, 32700u, 0 },
+        { "own flow, x2 at 60 Hz: 27.0 and 28.6",               1u, 0u,  0u, 0u, 16683u, 2u, 37000u, 35000u, 33367u, 0 },
+        { "the net, x2 at 60 Hz, 27.8 without FG",              1u, 1u, 90u, 0u, 16683u, 2u, 38900u, 36500u, 36000u, 0 },
+        { "Auto at x2, 45 and 54 fps",                          1u, 0u,  0u, 2u,  8342u, 2u, 22000u, 18600u, 16683u, 1 },
+        { "the net, x4, slowed down: 25 and 29.5",              3u, 1u, 90u, 0u,  8342u, 4u, 40000u, 33900u, 33367u, 1 },
+        { "own flow, x3, slowed down, late on both: 28 and 33", 2u, 0u,  0u, 0u,  8342u, 3u, 35700u, 30300u, 25000u, 1 },
+        { "the net, x2 of a game of 30, slowed down: 26 and 30",1u, 1u, 90u, 0u,  8342u, 4u, 38500u, 33400u, 33000u, 1 },
+        { "the 60 fps class: 53 and 57",                        1u, 0u,  0u, 0u,  8342u, 2u, 18900u, 17600u, 17400u, 0 },
+        { "the 60 fps class, slowed down: 49 and 57",           1u, 0u,  0u, 0u,  8342u, 2u, 20500u, 17500u, 17200u, 1 },
+    };
+    for (uint32_t i = 0; i < sizeof(c) / sizeof(c[0]); i++) {
+        fresh(c[i].nm, c[i].src, c[i].net); cv_gov_more = c[i].more; cv_gov_vb_us = c[i].vb; cv_gov_pair_slots = c[i].slots;
+        scene(c[i].f, c[i].l, c[i].l, c[i].o); play(25);
+        double first = LIGHT() / 1e6, off = at[3] / 1e6; ASSERT(at[2] == 0 && at[3] < 1800000ull && (!at[3] || c[i].nm == 1u));   /* one window without FG, x2 */
+        play(900);
+        printf("%-56s tier %u, the lighter one %.1f s of the first 25, then %.1f %%; no FG %.1f s\n", c[i].name, cv_gov_tier, first, LIGHT() / 9e6, off);
+        if (c[i].keep) ASSERT(LIGHT() > 850000000ull && at[3] < 5000000ull);
+        else ASSERT(cv_gov_tier == CV_GOV_FULL && first < 3.5 && LIGHT() < 11000000ull && at[3] < 5000000ull);
         cv_gov_more = 0u;
     }
-    /* what was found there is not known on the vectors of the same title, and is again when they are gone */
-    int32_t found = cv_gov_net_late; ASSERT(found > 0);
-    cv_gov_route(1u); for (int i = 0; i < 30; i++) cv_gov_route(1u);
-    ASSERT(cv_gov_net_late == 0);
-    cv_gov_route(0u); for (int i = 0; i < 30; i++) cv_gov_route(0u);
-    ASSERT(cv_gov_net_late == found);
-    /* the 60 fps class on the own flow keeps its ladder: LITE that costs the game nothing stays, a LITE that does goes on to OFF */
-    fresh(1u, 0u, 0u); scene(20500u, 17500u, 0u, 17200u); play(12); printf("60 fps class: tier %u\n", cv_gov_tier); ASSERT(cv_gov_is60 && cv_gov_tier == CV_GOV_LITE);
+    /* OFF stays as it is: in the 60 fps class it is the step behind a lighter tier that costs the game its rate too */
     fresh(1u, 0u, 0u); scene(24000u, 22500u, 0u, 16683u); play(12); ASSERT(cv_gov_tier == CV_GOV_OFF);
-    /* a setting has changed (main.c auto_mult_frame): judged anew, tried anew */
-    fresh(3u, 1u, 90u);
-    scene(37900u, 35600u, 35500u, 33367u); play(20); ASSERT(cv_gov_net_late > 0);
-    cv_gov_reset(); ASSERT(cv_gov_tier == CV_GOV_FULL && !cv_gov_net_late && !cv_gov_meas_backoff);
-    /* the full tier could not even finish before the game's next flip: the usual pause for a probe, not back at once */
+    /* 80 trials of a tier that buys 14 %, the frames 1.5 ms to and fro: none ends early, none is given back */
+    for (uint32_t i = 0; i < 80u; i++) {
+        fresh(3u, i & 1u, 90u); scene(39000u, 34200u, 34200u, 33367u); play(14); ASSERT(cv_gov_tier == CV_GOV_LITE && seen("(0 of 96 shown twice)"));
+    }
+    /* x2: later in the session the question comes without FG off for it */
+    fresh(1u, 1u, 90u); cv_gov_pair_slots = 4u;
+    less = 4700u; scene(37600u, 35400u, 35400u, 33300u); play(20); ASSERT(cv_gov_tier == CV_GOV_FULL && LIGHT() > 0 && at[3] > 0);
+    scene(33400u, 33400u, 33400u, 33300u); play(200);
+    scene(38200u, 33400u, 33400u, 33300u); play(70); ASSERT(cv_gov_tier == CV_GOV_LITE && at[3] == 0); less = 2400u;
+
+    /* KNOWN: 1.7 ms late at x3 is less than a tenth: nothing to ask for, one line in the log */
+    fresh(2u, 1u, 90u); scene(26700u, 25100u, 25100u, 25000u); play(120);
+    ASSERT(LIGHT() == 0 && at[3] == 0 && seen("tier 1 would buy less than a tenth more frames, not tried"));
+    log_clear(); play(600); ASSERT(LIGHT() == 0 && !logbuf[0]);
+    /* 11 ms late, but all of our canvas takes 2.5: the same */
+    fresh(2u, 0u, 0u); gp = 2500u; less = 1000u; scene(36000u, 35000u, 35000u, 33000u); play(60); ASSERT(LIGHT() == 0 && seen("not tried"));
+    gp = 7840u; less = 2040u;
+    /* 6.5 ms late: a trial tells, it takes off 2.3. Not asked again for five minutes; four times in 20 at the most */
+    fresh(2u, 1u, 90u); scene(31500u, 29200u, 29200u, 25000u); play(60); ASSERT(LIGHT() > 0 && LIGHT() < 2600000ull && cv_gov_tier == CV_GOV_FULL && cv_gov_save[1][2]);
+    log_clear(); play(200); ASSERT(LIGHT() == 0); play(1000); ASSERT(LIGHT() < 10000000ull);
+    /* the answer dies with every reset (any setting, FG off and on) and with the output rate (review 15: it outlived them) */
+    ASSERT(cv_gov_save[1][2]); cv_gov_reset(); ASSERT(!cv_gov_save[1][2] && !cv_gov_meas_backoff && cv_gov_tier == CV_GOV_FULL);
+    play(20); ASSERT(LIGHT() > 0 && cv_gov_save[1][2]); cv_gov_vb_us = 10000u; play(2); ASSERT(!cv_gov_save[1][2]);
+    /* a wrong one is gone after five minutes */
+    fresh(2u, 1u, 90u); scene(25025u, 25025u, 25025u, 25000u); play(2); cv_gov_save[1][2] = 500u; cv_gov_save_t = sim_now; scene(29500u, 25100u, 25100u, 25000u);
+    play(250); ASSERT(LIGHT() == 0 && seen("not tried")); play(90); ASSERT(cv_gov_tier == CV_GOV_LITE);
+    /* a trial in which the scene got heavier leaves none, and the next one tells */
+    fresh(2u, 1u, 90u); scene(29500u, 36000u, 36000u, 25000u); play(20); ASSERT(LIGHT() > 0 && cv_gov_tier == CV_GOV_FULL && !cv_gov_save[1][2]);
+    scene(29500u, 25100u, 25100u, 25000u); play(90); ASSERT(cv_gov_tier == CV_GOV_LITE && cv_gov_save[1][2]);
+    /* each source and multiplier has its own */
+    ASSERT(!cv_gov_save[0][2] && !cv_gov_save[1][3]);
+    /* an estimated canvas time says nothing and leaves nothing */
+    fresh(2u, 0u, 0u); uint32_t rate = cv_rate; cv_rate = 0u; gp = 2500u; less = 1000u; scene(36000u, 35000u, 35000u, 33000u); play(20);
+    ASSERT(LIGHT() > 0 && !cv_gov_save[0][2]); cv_rate = rate; gp = 9400u; less = 2400u;
+
+    /* the full tier could not even finish before the game's next flip: the usual pause for a probe, not back at once; with 3 % between them it stays */
     canvas_forget_pool(); arm_std_mv(); log_clear();
     for (int i = 0; i < 6 && cv_gov_tier == CV_GOV_FULL; i++) gb_frame(1, 33367u);
     ASSERT(cv_gov_tier == CV_GOV_LITE && seen("4 gpu_busy_skips") && cv_gov_net_lost());
     gb_done(); scene(37900u, 36800u, 36700u, 36600u); play(12); ASSERT(at[0] == 0);
     play(60); ASSERT(cv_gov_tier == CV_GOV_FULL);
-    /* the same while Auto keeps the governor from trying anything: 15 s, the pause of every probe */
+    /* the same while Auto keeps the governor from trying anything */
     canvas_forget_pool(); arm_std_mv();
     for (int i = 0; i < 6 && cv_gov_tier == CV_GOV_FULL; i++) gb_frame(1, 33367u);
     gb_done(); cv_gov_more = 1u; play(12); ASSERT(at[0] == 0 && cv_gov_tier == CV_GOV_LITE);
     play(8); ASSERT(cv_gov_tier == CV_GOV_FULL && at[1] < 7000000ull); cv_gov_more = 0u;
-    /* KNOWN. 11 ms late at x3 with a canvas of 7.8 ms: no tier below can do it, none is tried; one line in the log */
-    fresh(2u, 1u, 90u); gp = 7840u; less = 2040u;
-    scene(36000u, 33700u, 33700u, 33000u); play(120);
-    ASSERT(OFF_NET() == 0 && at[3] == 0 && seen("tier 1 would be late too, not tried"));
-    log_clear(); play(300); ASSERT(OFF_NET() == 0 && !logbuf[0]);
-    /* lighter, 6.5 ms late: possible, tried once: it takes off 2.3 */
-    scene(31500u, 29200u, 29200u, 25000u); play(120); ASSERT(OFF_NET() > 0 && OFF_NET() < 1000000ull && cv_gov_tier == CV_GOV_FULL);
-    /* lighter still, 5.3 ms late: known, at most after one more short look (the window before a trial can hold frames of the heavier scene, the
-       gain reads too large then: the error on the safe side). Another multiplier and back, every time a new governor: known as well */
-    scene(30300u, 28000u, 28000u, 25000u); play(300); ASSERT(OFF_NET() < 1000000ull); play(300); ASSERT(OFF_NET() == 0);
-    for (uint32_t i = 0; i < 3u; i++) {
-        cv_gov_reset(); cv_gov_n_mids = 3u; cv_gov_pair_slots = 4u; scene(38300u, 36000u, 36000u, 25000u); play(20);
-        ASSERT(i ? OFF_NET() == 0 : OFF_NET() > 0);
-        cv_gov_reset(); cv_gov_n_mids = 2u; cv_gov_pair_slots = 3u; scene(30300u, 28000u, 28000u, 25000u); play(20); ASSERT(OFF_NET() == 0);
+    /* a game late by itself on every tier, and one that is 0.8 ms over its time on LITE: never "on time" there, FULL is back after 15 s all the same */
+    for (uint32_t i = 0; i < 2u; i++) {
+        fresh(1u, 1u, 90u); cv_gov_pair_slots = 4u; (void)cv_gov_down(CV_GOV_LITE, sim_now);
+        scene(i ? 34400u : 42000u, i ? 34250u : 41900u, 34250u, i ? 34200u : 41800u);
+        play(13); ASSERT(cv_gov_tier == CV_GOV_LITE); play(12); ASSERT(cv_gov_tier == CV_GOV_FULL && !cv_gov_probing);
+        play(600); ASSERT(LIGHT() == 0 && at[3] < 2100000ull);     /* one window without FG */
     }
-    /* 2.5 ms late: it does, and stays */
-    cv_gov_reset(); scene(27500u, 25200u, 25200u, 25000u); play(20); ASSERT(cv_gov_tier == CV_GOV_LITE);
-    /* the own flow of the same title has its own numbers, a new pool none, and an estimated canvas time says nothing */
-    cv_gov_reset(); cv_gov_route_id = 0u; scene(30300u, 28000u, 28000u, 25000u); play(20); ASSERT(OFF_NET() > 0);
-    fresh(2u, 1u, 90u); scene(30300u, 28000u, 28000u, 25000u); play(20); ASSERT(OFF_NET() > 0);
-    fresh(2u, 1u, 90u); uint32_t rate = cv_rate; cv_rate = 0u; scene(36000u, 33700u, 33700u, 33000u); play(20); ASSERT(OFF_NET() > 0); cv_rate = rate;
-    gp = 9400u; less = 2400u;
-    /* a tier that is on time, just: 80 trials, none ends early or as late (the frames are 1.5 ms to and fro) */
-    for (uint32_t i = 0; i < 80u; i++) {
-        fresh(3u, i & 1u, 90u);
-        scene(37000u, 34300u, 34300u, 33367u); play(14); ASSERT(cv_gov_tier == CV_GOV_LITE && seen("(0 of 96 shown twice)"));
-    }
-
-    /* on time on LITE, one window in three a little over the line of the probe: the net is asked for again (console 2026-12-24: 25 s and 24 s
-       without a question). On time all the way: after 15 s, as before */
-    for (uint32_t c = 0; c < 3u; c++) {
-        fresh(1u, 1u, c == 2u ? 0u : 90u); cv_gov_pair_slots = 4u;            /* c 2: with the net late means FULL at once */
-        scene(36500u, 33400u, 33400u, 33000u); while (cv_gov_tier != CV_GOV_LITE || cv_gov_trial) play(1);
-        uint64_t t0 = sim_now; log_clear();
-        for (uint32_t s = 0; s < 120u && !seen("probe tier 1 -> 0"); s++) {      /* c 1: 4 of 10 s over it; c 2: late, that does start anew */
-            ft[1] = c && s % (c + 9u) >= 6u + 2u * (c - 1u) ? (c == 2u ? 35300u : 34170u) : 33400u; play(1);
-        }
-        printf("%s: probe after %.0f s\n", c == 0 ? "on time" : c == 1u ? "a little over the line now and then" : "late now and then", (sim_now - t0) / 1e6);
-        if (c == 0u) ASSERT(sim_now - t0 >= 12000000ull && sim_now - t0 <= 20000000ull && seen("probe tier 1 -> 0"));
-        if (c == 1u) ASSERT(sim_now - t0 <= 40000000ull && seen("probe tier 1 -> 0"));
-        if (c == 2u) ASSERT(!seen("probe tier 1 -> 0"));
-    }
-    /* on time on LITE, 29.4 fps, and 31 in the window without FG: "our cost, 2 ms", and back to 27.5 fps it was (console 2026-12-24: 29.3 and 30.7) */
-    fresh(1u, 1u, 90u); cv_gov_pair_slots = 4u;
-    scene(36400u, 34050u, 34050u, 32000u); play(20); ASSERT(cv_gov_tier == CV_GOV_LITE && at[3] > 0 && seen("trial of tier 1") && seen("fits, tier 1"));
-    /* later in the session: the same question, without FG off for it */
-    scene(33400u, 33400u, 33400u, 32500u); play(60); ASSERT(cv_gov_tier == CV_GOV_FULL);
-    scene(36400u, 34050u, 34050u, 32500u); play(60); ASSERT(cv_gov_tier == CV_GOV_LITE && at[3] == 0 && at[0] < 20000000ull);
-    /* the probe of FULL begins in a heavy second, 28.7 fps, and FULL makes 29.3 behind it: kept, not given up for those 24 frames */
+    /* the probe of FULL begins in a heavy second and FULL costs 5 % behind it: kept, not given up for those 24 frames */
     uint32_t kept = 0;
     for (uint32_t i = 0; i < 24u; i++) {
         fresh(1u, 1u, 90u); cv_gov_pair_slots = 4u; (void)cv_gov_down(CV_GOV_LITE, sim_now);
-        scene(34900u, 33400u, 33400u, 33000u); while (!cv_gov_probing) play(1);
-        while (cv_gov_probing && cv_gov_nblk < 1u) { uint32_t d = 34150u + ((rnd = rnd * 1103515245u + 12345u) >> 16 & 0x7fffu) % 1500u; sim_now += d; cv_gov_sample(sim_now, d, gp, 10u); }
-        ft[0] = 34150u; play(4); kept += cv_gov_tier == CV_GOV_FULL && !cv_gov_probing;
+        scene(37000u, 33400u, 33400u, 33000u); while (!cv_gov_probing) play(1);
+        while (cv_gov_probing && cv_gov_nblk < 1u) { uint32_t d = 36050u + ((rnd = rnd * 1103515245u + 12345u) >> 16 & 0x7fffu) % 1500u; sim_now += d; cv_gov_sample(sim_now, d, gp, 10u); }
+        ft[0] = 35000u; play(4); kept += cv_gov_tier == CV_GOV_FULL && !cv_gov_probing;
     }
-    printf("a probe that begins in a heavy second: kept %u of 24\n", kept); ASSERT(kept >= 16u);
-    /* 20 minutes on a scene that is never the same for 2 s, LITE on time. FULL 1.2 ms late on average, under felt (1.4): it is the net's (a third of the
-       time it was, and 7 s in 10 minutes without FG). 2.7 ms: it is not */
-    for (uint32_t c = 0; c < 2u; c++) {
-        uint64_t net = 0, all = 0, off = 0;
-        for (uint32_t seed = 1u; seed <= 6u; seed++) {
-            fresh(1u, 1u, 90u); cv_gov_pair_slots = 4u; rnd = seed * 7919u;
-            for (uint32_t i = 0; i < 600u; i++) {
-                uint32_t s = ((rnd = rnd * 1103515245u + 12345u) >> 16 & 0x7fffu) % 700u;
-                scene((c ? 35718u : 34218u) + s, 33118u + s, 33118u + s, 32418u + s); play(2);
-                net += at[0]; off += at[3]; all += at[0] + at[1] + at[2] + at[3];
+    printf("a probe that begins in a heavy second: kept %u of 24\n", kept); ASSERT(kept >= 18u);
+    /* 20 minutes on a scene that is never the same for 2 s; what LITE buys: 8, 10.5 (the line) and 15 % */
+    for (uint32_t k = 0; k < 3u; k++) {
+        static const uint32_t cost[3] = { 2700u, 3550u, 5000u };
+        uint64_t full = 0, all = 0, off = 0, back; uint32_t mv = 0, quick = 0;
+        for (uint32_t seed = 1u; seed <= 8u; seed++) {
+            fresh(1u, 1u, 90u); cv_gov_pair_slots = 4u; rnd = seed * 7919u; uint32_t was = 0u; back = 0;
+            for (uint32_t i = 0; i < 1200u; i++) {
+                if (!(i & 1u)) { uint32_t s = ((rnd = rnd * 1103515245u + 12345u) >> 16 & 0x7fffu) % 700u; scene(33118u + cost[k] + s, 33118u + s, 33118u + s, 32418u + s); }
+                play(1); full += at[0]; off += at[3]; all += at[0] + at[1] + at[2] + at[3];
+                uint32_t is = cv_gov_probing || cv_gov_trial || cv_gov_tier == CV_GOV_OFF ? was : cv_gov_tier;
+                if (is != was) { mv++; if (is == CV_GOV_FULL) back = sim_now; else if (back && sim_now - back < 55000000ull) quick++; was = is; }
             }
         }
-        printf("FULL %s: the net %.0f %% of the time, no FG %.1f s in 10 minutes\n", c ? "2.7 ms late" : "1.2 ms late on average", 100.0 * net / all, 600.0 * off / all);
-        ASSERT(c ? net * 10u < all : net * 10u > all * 8u);
-        ASSERT(off * 300u < all);
+        printf("LITE buys %.1f %%: FULL %.0f %% of the time, %.1f changes and %.1f s without FG in 10 minutes, %u in the minute behind a kept probe\n",
+               cost[k] / 334.7, 100.0 * full / all, mv / 16.0, 600.0 * off / all, quick);
+        ASSERT(k == 0u ? full * 100u > all * 98u : k == 1u ? full * 10u > all * 8u : full * 20u < all);
+        ASSERT(mv <= 20u * 16u && !quick && off * 300u < all);
     }
-    /* the build says which titles have the net, on every tier */
+    /* a scene that does get heavier: LITE within the gap of the questions, not after the minute */
+    fresh(1u, 1u, 90u); cv_gov_pair_slots = 4u; (void)cv_gov_down(CV_GOV_LITE, sim_now);
+    scene(34600u, 33400u, 33400u, 33000u); while (cv_gov_tier != CV_GOV_FULL || cv_gov_probing) play(1);
+    scene(40000u, 34000u, 34000u, 33000u); play(45); ASSERT(cv_gov_tier == CV_GOV_LITE);
+    /* the build says which titles have the net, on every tier (multiplier Auto) */
     canvas_forget_pool(); arm_std_mv(); ASSERT(cv_gov_net == 90u && cv_gov_net_lost());
     (void)cv_gov_down(CV_GOV_LITE, sim_now); cv_gov_net = 0u; for (int i = 0; i < 4; i++) run_one(33367u, 5300u, 8000u, 0.f);
     ASSERT(cv_gov_tier == CV_GOV_LITE && cv_gov_net == 90u);

@@ -1829,9 +1829,8 @@ int main(void)
     log_clear();
     sim_dt_us = 35100u; sim_ego_ticks = 55000u;
     { int k = 0; while (cv_gov_trial) { ASSERT(++k <= 96); frame(1, 0.f, "gov_trial_lite"); } }
-    /* 23.12, the owner's order: these vectors have the net on FULL, so faster is not enough for a tier without it, the pairs have to be on
-       time (test_gov_picture.py). Until then the tier stayed here, at 35.1 ms against 33.3 */
-    ASSERT(cv_gov_tier == CV_GOV_FULL && cv_gov_bound == 1u && !cv_gov_meas && seen("the net is a better picture than tier 1"));
+    /* TENTH: 35.1 ms against 36.8 are 5 %, so FULL stays (test_gov_picture.py) */
+    ASSERT(cv_gov_tier == CV_GOV_FULL && cv_gov_bound == 1u && !cv_gov_meas && seen("trial of tier 1") && seen("back, tier 0"));
     log_clear();
     frames(48, 1, "gov_ours_quiet");
     ASSERT(cv_gov_tier == CV_GOV_FULL && cv_gov_bound == 1u && !seen("one window without FG"));
