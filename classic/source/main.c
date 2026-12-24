@@ -14217,6 +14217,8 @@ static int32_t flip_inner_ex(int has_wl, uint32_t workload, uint32_t count, void
                     lat_fifo_push(show_idx, real_arg, t_hook_in, t_hold, pace_sleep_us);
                     int32_t r2 = gnm_submit_and_flip_raw(has_wl, workload, 1, d3, s3, NULL, NULL, handle, show_idx, flipMode, real_arg);
                     t_s2e = sceKernelGetProcessTime();
+                    if (r2 == 0 && lt_n)   // DCB2 still writes the history and reads the menu: the memory valve waits for the end of both lists
+                        __atomic_store_n(&g_done, (volatile uint32_t *)(g_gpu + SLOT0 + slot * SLOT_SZ + LT_LBL_OFF), __ATOMIC_RELEASE);
                     if (rc == 0 && r2 == 0) late60_note_good_fg_frame();
                     if (rc == 0 && r2 == 0) camvec_note_good_fg_frame();
                     if (g_is_neo > 0 && rc == 0 && r2 == 0) pro_cv_note_good_fg_frame();
