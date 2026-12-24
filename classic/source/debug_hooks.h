@@ -1384,6 +1384,27 @@ static size_t total_shaved_bytes(void)
     return sum;
 }
 
+// Tail bytes the game was given and has not mapped yet (they take FlexibleMemory only then): what later shaves must leave
+// free. CUSA24705 (2.37, f:2452): 35 shaves in a row, each looked only at the free amount of the moment, 29 tails found none
+// and the game died on one. audio_fix keeps such tails unmapped on purpose.
+static size_t shave_tails_due(void)
+{
+    if (cusa04529_audio_fix()) return 0;
+    size_t due = total_shaved_bytes(), got = 0;
+    uint32_t fn = __atomic_load_n(&g_flex_vmap_n, __ATOMIC_ACQUIRE);
+    for (uint32_t i = 0; i < fn && i < FLEX_VMAP_MAX; i++) {
+        const FlexVmapEntry *f = &g_flex_vmap[i];
+        if (f->va_end <= f->va_start || f->phys_start < 0 || f->alias_owner) continue;
+        long fs = f->phys_start, fe = fs + (long)(f->va_end - f->va_start);
+        for (int k = 0; k < g_shave_n; k++) {
+            long cut = g_shaves[k].phys + (long)g_shaves[k].real_len, end = g_shaves[k].phys + (long)g_shaves[k].orig_len;
+            long a = fs > cut ? fs : cut, b = fe < end ? fe : end;
+            if (b > a) got += (size_t)(b - a);
+        }
+    }
+    return due > got ? due - got : 0;
+}
+
 static void refresh_shave_globals(void)
 {
     while (g_shave_n > 0 && g_shaves[g_shave_n - 1].orig_len == 0)
@@ -1786,7 +1807,7 @@ static int32_t shave_game_alloc(long s, long e, size_t len, size_t align, int ty
     }
     if (shave_av < len && (len - shave_av) <= 0x2400000u &&
         already_shaved + (len - shave_av) <= max_total_shave) {
-        size_t need_tail = len - shave_av;
+        size_t need_tail = len - shave_av + shave_tails_due();
         size_t flex_av = 0;
         int fq = ((int32_t (*)(size_t *))(void *)sceKernelAvailableFlexibleMemorySize)(&flex_av);
         if (fq == 0 && flex_av < need_tail && g_pbuf && g_pbuf_phys < 0 && flex_av + g_pbuf_sz >= need_tail) {
@@ -2442,6 +2463,28 @@ static int32_t map_flex_aligned(void **addr, void *orig_addr_in, size_t len, int
     return rf;
 }
 
+// The tail of a shaved arena could not be mapped while the game boots (nothing of ours is on the screen or the GPU): our
+// blocks and the arena's real part go back, and the kernel gives the whole [phys, phys + orig_len) again. The shave is gone
+// either way; 0 = the game's arena is real memory from end to end. The window is exactly the arena, so its own alignment is
+// the only one that fits: a phys that is not 2 MB aligned was lost here (0x200000 asked, the kernel refused).
+static int32_t shave_undo_at_boot(ShaveEntry *se)
+{
+    own_alloc_inc();
+    int rr = sceKernelReleaseDirectMemory(se->phys, se->real_len);
+    own_alloc_dec();
+    release_early_mem();
+    release_early_work();
+    long full_phys = 0;
+    int32_t ar = HOOK_CONTINUE(sceKernelAllocateDirectMemory, int32_t (*)(long, long, size_t, size_t, int, long *),
+                               se->phys, se->phys + (long)se->orig_len, se->orig_len, 0x4000u, se->type, &full_phys);
+    STAGE("arena shave fallback to valve: release_shave=0x%08x realloc_full=0x%08x phys=0x%lx",
+          (unsigned)rr, (unsigned)ar, full_phys);
+    se->orig_len = 0;
+    se->real_len = 0;
+    refresh_shave_globals();
+    return ar;
+}
+
 static int32_t handle_game_map_inner(void **addr, size_t len, int type, int prot, int flags, long dmStart, size_t maxPageSize,
                                      const char *name, int map_kind, void *caller)
 {
@@ -2520,24 +2563,7 @@ static int32_t handle_game_map_inner(void **addr, size_t len, int type, int prot
                     sceKernelMunmap(*addr, real_part);
                 }
                 if (addr) *addr = orig_addr_in;
-                if (dmStart == se->phys && g_flips == 0 && g_gpu_state == 0 && g_mbuf_state <= 0) {
-                    own_alloc_inc();
-                    int rr = sceKernelReleaseDirectMemory(se->phys, se->real_len);
-                    own_alloc_dec();
-                    release_early_mem();
-                    release_early_work();
-                    long full_phys = 0;
-                    int ar = HOOK_CONTINUE(sceKernelAllocateDirectMemory,
-                                           int32_t (*)(long, long, size_t, size_t, int, long *),
-                                           se->phys, shave_end, se->orig_len, 0x200000u, se->type, &full_phys);
-                    STAGE("arena shave fallback to valve: release_shave=0x%08x realloc_full=0x%08x phys=0x%lx",
-                          (unsigned)rr, (unsigned)ar, full_phys);
-                    se->orig_len = 0;
-                    se->real_len = 0;
-                    refresh_shave_globals();
-                    if (ar == 0)
-                        dmStart = full_phys;
-                }
+                if (dmStart == se->phys && g_flips == 0 && g_gpu_state == 0 && g_mbuf_state <= 0) (void)shave_undo_at_boot(se);
                 break;
             }
 
@@ -2989,10 +3015,21 @@ static int32_t handle_game_batch_map(void *entries, int numEntries, int *numOut,
                     if (r == 0) r = -1;
                     break;
                 }
-                g_shave_tail_mapped = 1;
                 void *want_va = (uint8_t *)ent[i].start + real_part;
                 int32_t rf = map_shaved_flex_tail(want_va, tail_part, shave_cut, prot, se->type,
                                                   (uintptr_t)ent[i].start, (uintptr_t)ent[i].start + orig_len, dmStart);
+                if (rf != 0) {   // never a success with a hole in the arena (CUSA13323: SIGSEGV on its last page, 2.37)
+                    own_alloc_inc();
+                    sceKernelMunmap(ent[i].start, real_part);
+                    own_alloc_dec();
+                    STAGE("arena shave %s straddle: no FlexibleMemory for the tail: entry %d/%d phys=0x%lx real=0x%zx tail=0x%zx va=%p rf=0x%08x",
+                          bname, i, numEntries, dmStart, real_part, tail_part, ent[i].start, (unsigned)rf);
+                    if (dmStart == se->phys && g_flips == 0 && g_gpu_state == 0 && g_mbuf_state <= 0 &&
+                        shave_undo_at_boot(se) == 0) continue;   // the same entry again, all of it real memory now
+                    r = rf;
+                    break;
+                }
+                g_shave_tail_mapped = 1;
                 api_ring_push("%s(shave-straddle idx=%d/%d phys=0x%lx len=0x%zx) = 0 va=%p rf=0x%x c=%p",
                               bname, i, numEntries, dmStart, orig_len, ent[i].start, (unsigned)rf, caller);
                 STAGE("arena shave %s straddle OK: entry %d/%d phys=0x%lx real=0x%zx tail=0x%zx -> va=%p (rf=0x%08x)",
@@ -3000,20 +3037,8 @@ static int32_t handle_game_batch_map(void *entries, int numEntries, int *numOut,
                 total_done++;
                 i++;
             } else {
-                void *orig_va = ent[i].start;
-                void *got_va = orig_va;
-                own_alloc_inc();
-                int32_t rf;
-                if (orig_va) {
-                    rf = map_flex_at_va(orig_va, orig_len, prot);
-                    if (rf != 0) {
-                        got_va = NULL;
-                        rf = sceKernelMapFlexibleMemory(&got_va, orig_len, prot, 0);
-                    }
-                } else {
-                    rf = sceKernelMapFlexibleMemory(&got_va, orig_len, prot, 0);
-                }
-                own_alloc_dec();
+                void *got_va = NULL;
+                int32_t rf = map_flex_aligned(&got_va, ent[i].start, orig_len, prot, 0, 0x10000u);
                 if (rf != 0 || !got_va) {
                     r = rf ? rf : -1;
                     break;

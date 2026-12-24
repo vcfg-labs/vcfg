@@ -1658,6 +1658,9 @@ static int32_t map_shaved_flex_tail(void *w, size_t t, long c, int p, int ty, ui
     (void)w; (void)t; (void)c; (void)p; (void)ty; (void)vs; (void)ve; (void)ap; return -1;
 }}
 static int32_t map_flex_at_va(void *w, size_t l, int p) {{ (void)w; (void)l; (void)p; return -1; }}
+static int32_t map_flex_aligned(void **a, void *w, size_t l, int p, int f, size_t al) {{ (void)a; (void)w; (void)l; (void)p; (void)f; (void)al; return -1; }}
+static int32_t shave_undo_at_boot(void *se) {{ (void)se; return -1; }}
+static int32_t sceKernelMunmap(void *a, size_t l) {{ (void)a; (void)l; return 0; }}
 static void record_flex_vmap_ex(void *v, size_t l, long p, int pr, int t, uintptr_t vs, uintptr_t ve, long ap) {{
     (void)v; (void)l; (void)p; (void)pr; (void)t; (void)vs; (void)ve; (void)ap;
 }}

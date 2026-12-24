@@ -110,6 +110,34 @@ HOOKS_CORE = extract_between(
     "static size_t dm_avail_range(",
     "static void debug_hooks_install(void)",
 )
+HOOKS_BATCH = extract_between(
+    HOOKS_H,
+    "typedef struct {\n    void *start;",
+    "static Detour Detour_sceKernelVirtualQuery;",
+).replace("static Detour Detour_sceKernelBatchMap;", "").replace("static Detour Detour_sceKernelBatchMap2;", "")
+# the kernel's BatchMap: each entry in order, MAP_FIXED; stops at the first refusal
+SIM_BATCH = """
+typedef struct { void *start; off_t offset; size_t length; uint8_t protection, type; int16_t reserved; int32_t operation; } SimBatchEntry;
+static int g_sim_batch_calls = 0;
+static int32_t raw_sceKernelBatchMap(void *entries, int n, int *out, int flags)
+{
+    SimBatchEntry *e = (SimBatchEntry *)entries;
+    (void)flags; g_sim_batch_calls++;
+    int i = 0; int32_t r = 0;
+    for (; i < n && r == 0; i++) {
+        if (e[i].operation == 1) { r = sceKernelMunmap(e[i].start, e[i].length); continue; }
+        if (e[i].operation != 0) continue;
+        void *va = e[i].start;
+        own_alloc_inc();
+        r = raw_sceKernelMapDirectMemory(&va, e[i].length, e[i].protection, 0x10, (long)e[i].offset, 0x4000u);
+        own_alloc_dec();
+        if (r != 0) break;
+    }
+    if (out) *out = i;
+    return r;
+}
+static int32_t raw_sceKernelBatchMap2(void *entries, int n, int *out, int flags) { return raw_sceKernelBatchMap(entries, n, out, flags); }
+"""
 HOOKS_VQUERY = extract_between(
     HOOKS_H,
     "int32_t sceKernelVirtualQuery_hook(",
@@ -2201,6 +2229,71 @@ static void test_valve_submitter_timeout_frees_nothing(void)
     g_mem_hibernating = 0;
 }
 
+// A shaved arena that the game maps through BatchMap when there is no FlexibleMemory for its tail (tester logs of
+// 19..22.12.2026: CUSA13323 at start, CUSA24705 at f:2452): 0 with a hole was the answer, and the game died in the hole.
+static long shaved_64mb(void)
+{
+    sim_reset(0x40000000u);
+    reset_shave_state();
+    setup_early_buffers_top_first();
+    release_early_gpu();
+    release_early_work();
+    shrink_early_mem_to(0x800000u);
+    g_mbuf_state = 0; g_flips = 0; g_gpu_state = 0;
+    long fill = 0, p = 0;
+    own_alloc_inc();
+    ASSERT(raw_sceKernelAllocateDirectMemory(0, g_pre_mem_phys - 0x3800000L, (size_t)(g_pre_mem_phys - 0x3800000L), 0x200000u, 3, &fill) == 0);
+    own_alloc_dec();
+    ASSERT(sceKernelAllocateDirectMemory(0, 0x40000000L, 0x4000000u, 0x10000u, 0, &p) == 0);
+    ASSERT(g_shave_n == 1 && g_pre_mem != NULL && shave_tails_due() == 0x800000u);
+    return p;
+}
+static void test_batchmap_tail_without_flex(void)
+{
+    uint8_t *va = (uint8_t *)(uintptr_t)0x1600000000ULL;
+    int out = -1;
+    long p = shaved_64mb();
+    SimBatchEntry e = { va, p, 0x4000000u, 0x33, 0, 0, 0 };
+    ASSERT(sceKernelBatchMap_hook(&e, 1, &out, 0) == 0 && out == 1);              // enough of it: real part and tail
+    ASSERT(g_pre_mem != NULL && shave_tails_due() == 0u);
+    // at boot: the game took the FlexibleMemory between the two calls -> our display reserve goes, the arena is real memory
+    p = shaved_64mb();
+    e.offset = p; out = -1;
+    g_sim_flex_avail = 0x400000u;
+    ASSERT(sceKernelBatchMap_hook(&e, 1, &out, 0) == 0 && out == 1);
+    ASSERT(g_pre_mem == NULL && g_shave_n == 0 && e.length == 0x4000000u);
+    int whole = 0;
+    for (int i = 0; i < MAX_FLEX_BLOCKS; i++) whole += g_sim_flex[i].in_use && !g_sim_flex[i].is_flex && g_sim_flex[i].va == (uintptr_t)va && g_sim_flex[i].len == 0x4000000u;
+    ASSERT(whole == 1);
+    long again = 0;
+    ASSERT(raw_sceKernelAllocateDirectMemory(p, p + 0x4000000L, 0x4000u, 0x4000u, 0, &again) != 0);   // all of it is the game's
+    // in a running game: the refusal, the entries before it done, nothing half mapped
+    p = shaved_64mb();
+    g_flips = 2452; g_gpu_state = 1;
+    g_sim_flex_avail = 0x400000u;
+    long other = 0;
+    ASSERT(raw_sceKernelReleaseDirectMemory(0, 0x200000u) == 0);
+    ASSERT(raw_sceKernelAllocateDirectMemory(0, 0x200000L, 0x200000u, 0x200000u, 0, &other) == 0);
+    SimBatchEntry two[2] = { { va + 0x10000000, other, 0x200000u, 0x33, 0, 0, 0 }, { va, p, 0x4000000u, 0x33, 0, 0, 0 } };
+    ASSERT(sceKernelBatchMap_hook(two, 2, &out, 0) != 0 && out == 1);
+    for (int i = 0; i < MAX_FLEX_BLOCKS; i++) ASSERT(!g_sim_flex[i].in_use || g_sim_flex[i].va != (uintptr_t)va);
+    // the tail that is promised and not mapped counts: a second arena that would need the same bytes is refused, not promised
+    g_flips = 0; g_gpu_state = 0;
+    p = shaved_64mb();
+    g_sim_flex_avail = 0x900000u;
+    long p2 = 0;
+    own_alloc_inc();
+    ASSERT(raw_sceKernelReleaseDirectMemory(0, 0x400000u) == 0);
+    own_alloc_dec();
+    long keep = g_pre_mem_phys;
+    ASSERT(shave_game_alloc(0, 0x40000000L, 0x600000u, 0x10000u, 0, &p2, 1, 0) == (int32_t)0x80020023u);
+    g_sim_flex_avail = 0x1000000u;
+    ASSERT(shave_game_alloc(0, 0x40000000L, 0x600000u, 0x10000u, 0, &p2, 1, 0) == 0);
+    ASSERT(g_pre_mem_phys == keep && shave_tails_due() == 0xA00000u);
+    sim_reset(0x40000000u);
+    reset_shave_state();
+}
+
 // GPU use after free in classic FG: nothing a sent command buffer reads or writes may be unmapped before its label.
 static volatile uint32_t g_sim_gpu_l1 = 0, g_sim_gpu_l2 = 0;
 static uint32_t g_sim_gpu_ticks = 0, g_sim_gpu_done_at = 0;   // done_at 0: the GPU never finishes
@@ -2633,9 +2726,10 @@ int main(void)
     test_fg_submit_hibernation_race();
     test_valve_submitter_timeout_frees_nothing();
     test_valve_waits_for_the_gpu();
+    test_batchmap_tail_without_flex();
     test_cusa01967_cache_probe_passthrough();
     test_own_alloc_multithread_and_shave_tail();
-    printf("lowmem valve & alloc_flex_gpu unit tests: all 12 suites passed\n");
+    printf("lowmem valve & alloc_flex_gpu unit tests: all 13 suites passed\n");
     return 0;
 }
 """
@@ -2715,6 +2809,9 @@ def main() -> None:
         + MAIN_ALLOC_PART1
         + "\n"
         + HOOKS_CORE
+        + "\n"
+        + SIM_BATCH
+        + HOOKS_BATCH
         + "\n"
         + HOOKS_VQUERY
         + "\n"
