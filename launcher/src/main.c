@@ -2062,7 +2062,7 @@ static void emit_new(Out *w, int t)
     char m[64]; snprintf(m, sizeof(m), "MAPPED %s", g_map[t].prx); ini_ev(g_map[t].id, m, NULL);
 }
 // mine: the section's lines of ours as read, each after a '\n' ("\nline\nline\n"), to keep them or see what changed
-typedef struct { char hdr[512]; char body[8192]; size_t bn; char mine[1024]; size_t mn; int mine_cut, have, cur, is_def, had_ours; } Section;
+typedef struct { char hdr[512]; char body[8192]; size_t bn; char mine[1024]; size_t mn; int mine_cut, have, cur, is_def, had_ours, cut; } Section;
 static void sec_mine(Section *s, const char *line)
 {
     size_t l = strlen(line);
@@ -2082,6 +2082,7 @@ static int hdr_id(const char *hdr, char id[12])
 static void sec_add(Section *s, const char *line)
 {
     size_t l = strlen(line); if (s->bn + l + 1 < sizeof(s->body)) { memcpy(s->body + s->bn, line, l); s->bn += l; s->body[s->bn++] = '\n'; }
+    else s->cut = 1;   // a line that does not fit fails the whole rewrite: another plugin's line is never dropped
 }
 // Writes the buffered section: header + kept foreign lines (+ our line for enabled CUSAxxxxx); drops empty VCFG sections and stale [default].
 static void sec_flush(Out *w, Section *s, int install, int *done)
@@ -2119,20 +2120,23 @@ static char *ini_update(const char *old, int install, size_t *outn)
     size_t cap = strlen(old) + (size_t)MAPMAX * 96 + 65536;
     Out w = { malloc(cap), 0, cap, 0 }; if (!w.o) return NULL;
     static Section sec; memset(&sec, 0, sizeof(sec)); sec.cur = -1;
-    static int done[MAPMAX]; memset(done, 0, sizeof(done)); int defaults_seen = 0; char line[512];
+    static int done[MAPMAX]; memset(done, 0, sizeof(done)); char line[512];
     g_ini_evn = 0; g_ini_ev[0] = 0; g_ini_ev_cut = 0;
     for (const char *p = old; *p; ) {
-        size_t L = strcspn(p, "\r\n"); if (L >= sizeof(line)) L = sizeof(line) - 1;
+        size_t L = strcspn(p, "\r\n");
+        if (L >= sizeof(line)) {   // a comment may lose its tail, a line that means something may not
+            const char *q = p; while (*q == ' ' || *q == '\t') q++;
+            if (*q != ';' && *q != '#') w.bad = 1;
+            L = sizeof(line) - 1;
+        }
         memcpy(line, p, L); line[L] = 0; p += strcspn(p, "\r\n"); while (*p == '\r' || *p == '\n') p++;
         char *s = line; while (*s == ' ' || *s == '\t') s++;
         if (!*s) continue;
         if (*s == '[') {
             sec_flush(&w, &sec, install, done);
+            // Titles with no section yet go to the end of the file (below), never in front of [default]: a title may have
+            // its own section further down, and a second one of the same name would split its plugins.
             int is_def = !strncmp(s, "[default]", 9);
-            if (install && is_def && !defaults_seen) {
-                defaults_seen = 1;
-                for (int t = 0; t < g_nmap; t++) if (!done[t]) { emit_new(&w, t); done[t] = 1; }
-            }
             snprintf(sec.hdr, sizeof(sec.hdr), "%s", line); sec.have = 1; sec.cur = is_def ? -1 : map_of(s); sec.is_def = is_def;
             continue;
         }
@@ -2144,7 +2148,7 @@ static char *ini_update(const char *old, int install, size_t *outn)
     if (install) {
         for (int t = 0; t < g_nmap; t++) if (!done[t]) emit_new(&w, t);
     }
-    if (w.bad) { free(w.o); return NULL; }
+    if (w.bad || sec.cut) { free(w.o); return NULL; }
     w.o[w.n] = 0; *outn = w.n; return w.o;
 }
 static void addlog(App *a, const char *msg)

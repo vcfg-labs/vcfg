@@ -1704,6 +1704,23 @@ def test_unreadable_plugins_ini_is_not_replaced(h: LauncherHarness) -> None:
         assert h.lib.harness_do_ini(ctypes.byref(sb.app), 1) != 0
         assert ini.stat().st_size == 49 << 20, "the unreadable plugins.ini was replaced"
 
+def test_plugins_ini_foreign_sections_are_never_split_or_cut(h: LauncherHarness) -> None:
+    P = "/data/GoldHEN/plugins/"
+    with Sandbox(h) as sb:
+        sb.select_game("CUSA91234", experimental=True)
+        # [default] first, the title's own section below it (GoldHEN's usual file): one section, both plugins
+        out = h.ini_update(sb.app, f"[default]\n{P}GoldHEN_cheat.prx\n[CUSA91234]\n{P}game_patch.prx\n", 1)
+        assert out.count("[CUSA91234]") == 1, out
+        assert f"[CUSA91234]\n{P}game_patch.prx\n{P}vcfg_classic51.prx\n" in out, out
+        # a section or a line too long to carry: nothing is written, instead of a file without those plugins
+        for bad in ("".join(f"{P}plugin_{i:03d}.prx\n" for i in range(300)), P + "x" * 600 + ".prx\n"):
+            try:
+                o = h.ini_update(sb.app, "[CUSA99999]\n" + bad, 1)
+            except RuntimeError:
+                continue
+            raise AssertionError("a plugin line was dropped:\n" + o[-600:])
+        assert "[CUSA91234]" in h.ini_update(sb.app, ";" + "c" * 600 + "\n", 1)
+
 def test_reset_and_advice_clear_b30_shq_and_auto_preserves_post_mid_3(h: LauncherHarness) -> None:
     """Task T5.3 (Risk 2):
     - do_reset_dev and do_apply_advice must reset below30 (b30) and shallow_queue (shq).
@@ -2408,6 +2425,7 @@ def main() -> int:
         test_do_apply_advice_removes_adapt_ini_on_manual_mode(h)
         test_app_keeps_the_games_menu_settings(h)
         test_save_keeps_safe_mode_of_games_not_switched_on(h)
+        test_plugins_ini_foreign_sections_are_never_split_or_cut(h)
         test_unreadable_plugins_ini_is_not_replaced(h)
         test_inert_checked_before_safe_state_and_safe_no_work_mem(h)
         test_no_false_is_2b_log_on_3buf_games_with_splash_num2(h)
