@@ -6,7 +6,8 @@ The pair of a frame that took much longer or shorter than the ones before it sho
 hitch. After one late frame every second pair was a copy until the scene changed (console 2026-12-23, x4 at 120 Hz: frames of 24 and 43 ms,
 45 copies of 90, still 30 frames per second).
 1. That game on the virtual console (cadence_rig.py): x2, x3, x4, one late frame of several lengths, then even frames and no more copies.
-2. The rule alone: a stall, a new rate and the first frame of either are hitches, frames long and short in turn are none.
+2. The rule alone: a stall, a new rate and the first frame of either are hitches, frames long and short in turn are none, nor is a
+   frame that makes up for a late one.
 """
 import pathlib
 import random
@@ -47,6 +48,12 @@ int main(void)
     RUN("a stall, then the turn it starts", 1u, 52, 24, 43, 24, 43);
     RUN("two stalls with one frame between", 1u | 1u << 2, 55, 33, 55, 33, 33);
     RUN("a stall in a turn: two copies, no more", 1u << 4 | 1u << 6, 43, 24, 43, 24, 65, 24, 43, 24, 43, 24, 43, 24);
+    RUN("late, then caught up", 1u, 17, 17, 23, 10, 17, 17);
+    RUN("the same in steps of a 120 Hz refresh", 1u, 17, 17, 24, 8, 17, 17);
+    RUN("late, then 60 to 120 fps", 1u | 1u << 4, 17, 17, 23, 17, 8, 8, 8);
+    RUN("a dropped frame is not made up for", 1u | 1u << 3, 17, 17, 17, 33, 17, 17);
+    RUN("30 fps, late and caught up", 0u, 33, 44, 21, 33, 33);
+    RUN("a stall is not made up for", 1u << 3, 40, 40, 59, 12, 40, 40);
     cv_fill60 = 1u;   /* FREE60: one and two refreshes in any order are its pairs, three are a slow frame */
     RUN("45 fps on the beat", 0u, 17, 17, 33, 17, 17, 33, 33, 17);
     RUN("and a stall", 1u << 2 | 1u << 5, 17, 50, 67, 33, 17, 90, 17);
@@ -73,7 +80,7 @@ class TestHitch(unittest.TestCase):
 
     def test_the_rule(self) -> None:
         src = LIVE.read_text(encoding="utf-8")
-        fns = rig.func(src, "static int cv_dt_step(") + "\n" + rig.func(src, "static int cv_hitch(")
+        fns = "\n".join(rig.func(src, f"static int {f}(") for f in ("cv_dt_step", "cv_caught_up", "cv_hitch"))
         with tempfile.TemporaryDirectory() as td:
             c, exe = pathlib.Path(td) / "hitch.c", pathlib.Path(td) / "hitch.exe"
             c.write_text(RULE.replace("@FNS@", fns), encoding="utf-8")

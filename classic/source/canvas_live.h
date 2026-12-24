@@ -3652,17 +3652,24 @@ static int g_load_gate = 0;
    frame. It has to differ from both of the last two: frames that come long and short in turn are a pace, no hitch. We make such a turn
    ourselves: a pair of copies costs the GPU 5..10 ms less, a game that waits for the GPU comes that much earlier with its next frame,
    the one behind that is late again and was the next hitch. Half of all pairs were copies until the scene changed (console 2026-12-23,
-   x4: frames of 24 and 43 ms, 45 copies of 90; x2 in many runs before). Such a turn stays under 50 ms: a longer frame is a stall each time */
+   x4: frames of 24 and 43 ms, 45 copies of 90; x2 in many runs before). Such a turn stays under 50 ms: a longer frame is a stall each time.
+   A frame that makes up for the late one before it is none either: the two took as long as two frames of the pace (a game with its own
+   60 fps beat, 6 ms late: 23 and 10 ms). */
 static int cv_dt_step(uint32_t dt_us, uint32_t from_us)
 {
     return (uint64_t)dt_us * 100u < (uint64_t)from_us * 67u || (uint64_t)dt_us * 100u > (uint64_t)from_us * 150u;
+}
+static int cv_caught_up(uint32_t dt_us, uint32_t late_us, uint32_t pace_us)
+{
+    uint32_t took = late_us + dt_us, two = 2u * pace_us;
+    return late_us > pace_us && late_us <= 50000u && (took > two ? took - two : two - took) * 100u <= two * 15u;
 }
 static int cv_hitch(uint32_t dt_us)
 {
     uint32_t before = cv_dt_seen[0];
     cv_dt_seen[0] = cv_dt_seen[1]; cv_dt_seen[1] = dt_us;
     if (cv_fill60) return dt_us > 58000u;   /* one and two refreshes in any order are its rule */
-    return dt_us > 66667u || (cv_last_dt && cv_dt_step(dt_us, cv_last_dt) && (dt_us > 50000u || !before || cv_dt_step(dt_us, before)));
+    return dt_us > 66667u || (cv_last_dt && cv_dt_step(dt_us, cv_last_dt) && (dt_us > 50000u || !before || (cv_dt_step(dt_us, before) && !cv_caught_up(dt_us, cv_last_dt, before))));
 }
 
 #if CV_DEPTH_FG && defined(GV_HAS_ZNOISE)
@@ -3853,7 +3860,13 @@ static uint32_t canvas_build_locked(uint32_t **out, uint64_t B, const uint64_t *
     int cold = __atomic_exchange_n(&cv_need_cold, 0, __ATOMIC_ACQ_REL) || cv_last_seq + 1u != seq ||
                cv_last_route != route || cv_last_handle != (uint32_t)handle || cv_last_dfmt != dfmt ||
                (ringm && ring_a < 0);
+    const uint32_t dt_pace = cv_dt_seen[0], dt_prev = cv_dt_seen[1];
     int hitch = cv_hitch(dt_us);
+    if (hitch && !cold) {
+        static uint32_t s_hitches;
+        if (++s_hitches <= 20u || s_hitches % 16u == 0u)
+            lg("CANVAS: hitch %u: a frame of %u us behind %u and %u us, real B copied, seq %u\n", s_hitches, dt_us, dt_pace, dt_prev, seq);
+    }
     int load = g_load_gate && gv_loading_now();   /* a loading screen: every frame is a hitch copy (flicker, #81) */
     {
         static int s_load_prev;

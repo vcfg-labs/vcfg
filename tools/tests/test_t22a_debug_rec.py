@@ -358,6 +358,7 @@ int main(void) {{
 #include <stdio.h>
 #include <string.h>
 #include "pace_resync.h"
+#include "queue_drain.h"
 
 #define PLL_LEAD_US 2200u
 typedef struct {{ int64_t count; uint64_t processTime; uint64_t tsc; uint32_t flags; int32_t currentBuffer; uint32_t flipArg[4]; }} VoFlipStatus;
@@ -379,6 +380,7 @@ static volatile uint64_t g_rel_t = 0;
 static volatile uint32_t g_pll_period_q8 = (16683u << 8) | 85u;
 static uint64_t g_freq = 1000000ull;
 static uint64_t g_pair_next = 0;
+static QDrain g_qd;
 
 /* Discrete-event simulation clock & hardware VBlank flip queue */
 static uint64_t sim_now_us = 1000000ull;

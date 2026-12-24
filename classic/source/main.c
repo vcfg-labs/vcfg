@@ -900,6 +900,8 @@ static uint32_t g_ft_r, g_ft_prev_h;      // io thread: next record to print, ha
 #include "bench_state.h"
 #include "boot_stage.h"
 #include "pace_resync.h"
+#include "queue_drain.h"
+static QDrain g_qd;
 
 static int g_safe = 0;            // 1: the title is not verified, observe first
 static int g_safe_active = 0;     // 1: the late set-up succeeded, FG may run
@@ -10608,6 +10610,9 @@ static void *mon_thread(void *arg)
             }
         }
         __atomic_store_n(&g_cur_gcq, (uint32_t)(fs.gcQueueNum > 0 ? fs.gcQueueNum : 0), __ATOMIC_RELEASE);
+        if (vs.processTime)
+            qd_look(&g_qd, vs.count, vs.processTime, sceKernelGetProcessTime(), (refresh_period_q8() + 128u) >> 8,
+                    fs.flipPendingNum > fs.gcQueueNum ? (uint32_t)(fs.flipPendingNum - fs.gcQueueNum) : 0u);
         if (fs.flipPendingNum > pend_max) pend_max = fs.flipPendingNum;
         if (fs.gcQueueNum > gcq_max) gcq_max = fs.gcQueueNum;
         if (last_count && fs.count == last_count + 1ull && fs.currentBuffer == last_buf && IS_MID(last_buf)) {
@@ -11207,6 +11212,7 @@ static uint32_t hfr_fifo_wait(int32_t handle, uint32_t n_gen, int planned, int v
         if (stuck) break;
         sceKernelUsleep(200);
     }
+    qd_pair(&g_qd, (uint32_t)(now - t0));
     x2_t0_us = x2 ? t0 : 0ull;
     x2_hold_us = held ? (uint32_t)(now - held) : 0u;
     x2_row = held ? x2_row + 1u : 0u;
@@ -11214,6 +11220,18 @@ static uint32_t hfr_fifo_wait(int32_t handle, uint32_t n_gen, int planned, int v
     x2_mid_us = pll_first_mid_vb_us(handle, now, ready, &vb_us);
     if (x2_mid_us < due) x2_mid_us = due;
     return (uint32_t)(now - t0) + 1u;
+}
+// QUEUE DRAIN (queue_drain.h), before a pair of 2 refreshes at >= 100 Hz: 1 = this frame goes without its generated one.
+static int queue_drain(int32_t handle, int pair)
+{
+    if (!pair || __atomic_load_n(&g_out_hz, __ATOMIC_RELAXED) < 100 || !__atomic_load_n(&g_hfr_60_regime, __ATOMIC_RELAXED) ||
+        slotplan_on() || fg_eff_mult_now() != 2u) { qd_off(&g_qd); return 0; }
+    if (!qd_drop(&g_qd)) return 0;
+    if (g_qd.dropped <= 20u || g_qd.dropped % 50u == 0u)
+        lg("PACE: %u finished flips were always left over, one pair goes without its generated frame (%u so far, next after %u refreshes at the earliest)\n",
+           g_qd.low0 ? g_qd.low0 - 1u : 0u, g_qd.dropped, g_qd.need);
+    pair_room(handle);   // it goes out as the game's own flip, behind ours
+    return 1;
 }
 // A pair that is finished right at a vblank lands on one side of it for minutes, and the measured time alone (a poll, an
 // average) can put it on the other. So the estimate follows the outcome: every pair that came on screen a refresh
@@ -11625,6 +11643,7 @@ static void pace_pair_ex(int32_t handle, uint64_t dt_enter_us, int pace_pre, uin
         lg("dbg_rec_shift: shifted timer phase by +1 vblank (active=%d, reason=%s) at flip %u\n",
            g_rec_shift_applied, g_rec_shift_reason ? g_rec_shift_reason : "init", g_flips);
     }
+    uint64_t t_in = now;
     if (now < g_pair_next) {
         uint64_t us = (g_pair_next - now) * 1000000ull / g_freq;
         if (!g_cfg.dbg_rec_shift && pace_pre && dt_enter_us > 0) {
@@ -11637,6 +11656,7 @@ static void pace_pair_ex(int32_t handle, uint64_t dt_enter_us, int pace_pre, uin
         cc_wait_until(g_pair_next);
         now = sceKernelGetProcessTimeCounter();
     }
+    g_qd.wait_us += (uint32_t)((now - t_in) * 1000000ull / g_freq);
     g_pair_next += period;
     if (g_pair_next <= now) {
         if (pace_pre && !g_cfg.dbg_rec_shift) {
@@ -13767,6 +13787,7 @@ static int32_t flip_inner_ex(int has_wl, uint32_t workload, uint32_t count, void
                               !(g_detected_60fps && __atomic_load_n(&g_out_hz, __ATOMIC_RELAXED) < 100 && hfr_allows_60fps_fg()) &&
                               !__atomic_load_n(&g_fg60_hold, __ATOMIC_ACQUIRE);   // fg60: watching the game's own rate
                 if (osd_only || g_mid_last) want_fg = 0;   // no pair is missing: nothing holds the game for one
+                if (queue_drain((int32_t)handle, can_fg8 && want_fg)) want_fg = 0;
 
                 g_st_fg_frames++; if (!g_canvas_mode && can_fg8 && want_fg) { g_st_fg_hits++; __atomic_store_n(&g_st_fg_path, 1, __ATOMIC_RELAXED); }   // status copy
                 __atomic_fetch_add(&g_pb_real, 1u, __ATOMIC_RELAXED); if (!g_canvas_mode && can_fg8 && want_fg) __atomic_fetch_add(&g_pb_gen, 1u, __ATOMIC_RELAXED);
@@ -14784,6 +14805,7 @@ int32_t sceVideoOutSubmitFlip_hook(int32_t handle, int32_t index, uint32_t mode,
                           !(g_detected_60fps && __atomic_load_n(&g_out_hz, __ATOMIC_RELAXED) < 100 && hfr_allows_60fps_fg()) &&
                           !__atomic_load_n(&g_fg60_hold, __ATOMIC_ACQUIRE);   // fg60: watching the game's own rate
             if (osd_only || g_mid_last) want_fg = 0;   // as in flip_inner_ex
+            if (queue_drain(handle, can_fg8 && want_fg)) want_fg = 0;
             fg_now = can_fg8 && want_fg;
             g_st_fg_frames++; if (!g_canvas_mode && can_fg8 && want_fg) { g_st_fg_hits++; __atomic_store_n(&g_st_fg_path, 2, __ATOMIC_RELAXED); }   // status copy
             __atomic_fetch_add(&g_pb_real, 1u, __ATOMIC_RELAXED); if (!g_canvas_mode && can_fg8 && want_fg) __atomic_fetch_add(&g_pb_gen, 1u, __ATOMIC_RELAXED);
