@@ -60,6 +60,7 @@ static uint64_t g_combo_t, g_pad_last_ts, g_pad_rep_t;
 static volatile uint64_t g_pad_answer_until, g_pad_menu_t;
 static volatile uint32_t g_menu_drawn, g_menu_shows; static volatile uint64_t g_pad_game_t;
 static int g_no_ts;   /* a pad without time stamps */
+static uint64_t g_same_ts;   /* a pad that sends nothing new while its buttons are held */
 #define HZ_ASKED 4
 #define HZ_NOT_HERE 2
 static int g_hz_has_saved;
@@ -140,7 +141,7 @@ static void io(int ms)
 static uint32_t pad(uint32_t b)
 {
     PadDataRaw p; memset(&p, 0, sizeof(p));
-    p.buttons = b; p.lx = p.ly = p.rx = p.ry = 0x80; p.timestamp = ++g_now; if (g_no_ts) p.timestamp = 0;
+    p.buttons = b; p.lx = p.ly = p.rx = p.ry = 0x80; p.timestamp = ++g_now; if (g_no_ts) p.timestamp = 0; if (g_same_ts) p.timestamp = g_same_ts;
     g_pad_menu_t = g_now; pad_menu_real(&p);
     return p.buttons;
 }
@@ -427,6 +428,8 @@ static int part_h(void)
 static int part_i(void)
 {
     /* messages: each has its time, in the open menu too (main.c osd_build_slot), and what the menu does by itself is not said over the row's own line */
+    g_part = "I1"; start(PROFILE); pad(0); io(100); g_same_ts = ++g_now; pad(COMBO); for (int i = 0; i < 28; i++) { io(100); pad(COMBO); CHECK(!g_menu_open); } for (int i = 0; i < 4; i++) { io(100); pad(COMBO); }
+    CHECK(g_menu_open); g_same_ts = 0; pad(0);       /* a pad that sends nothing new while the buttons are held */
     g_part = "I0"; start(PROFILE); pad(COMBO); for (int i = 0; i < 32; i++) { io(100); pad(COMBO); } pad(0); CHECK(g_menu_open && !g_menu_seen);       /* no frame has shown it yet */
     press(PAD_RIGHT); press(PAD_CROSS); press(PAD_SQUARE); press(PAD_DOWN); CHECK(g_menu_open && g_menu_edit.framegen == g_cfg.framegen && g_cfg.framegen && !g_menu_sel);
     pad(PAD_RIGHT); g_menu_seen = 1; g_menu_drawn = g_flips; pad(PAD_RIGHT); CHECK(g_cfg.framegen); pad(0); press(PAD_RIGHT); CHECK(!g_cfg.framegen);          /* held since before: no press either */
@@ -482,6 +485,7 @@ def run(name: str, main: str) -> tuple[int, str]:
 
 
 M = [
+    ("a pad that is held still", " && (g_menu_open || !g_combo_t)) return;", ") return;"),
     ("nothing at closing", "(!open || (!owed && now - t_last >= MENU_SAVE_IDLE_US))", "(open && (!owed && now - t_last >= MENU_SAVE_IDLE_US))"),
     ("nothing in the open menu", "(!owed && now - t_last >= MENU_SAVE_IDLE_US)", "0"),
     ("at every press", "now - t_last >= MENU_SAVE_IDLE_US", "1"),

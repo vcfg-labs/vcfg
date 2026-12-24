@@ -21,6 +21,7 @@
 #define PAD_ALIVE_US 1000000ull
 #define PAD_HOLDS_US 5000000ull
 #define PAD_TRIES 2
+#define PAD_UNREAD_US 60000000ull
 
 /* pad keep core (pure: tools/tests/test_menu_pad.py) */
 // Only for the pad the menu is worked with (pad_game_read): another player keeps his. All that is remembered of it is one word that changes in one piece, for
@@ -235,6 +236,10 @@ static int padhook_may(void)
 static void padhook_holds(void)   // the menu's thread
 {
     const uint64_t last = __atomic_load_n(&g_pad_read_t, __ATOMIC_ACQUIRE);
+    if (g_pad_tries > 0 && !last && sceKernelGetProcessTime() > PAD_UNREAD_US) {   // the game stands somewhere without its pad: the hook has not run once, so whatever ends this start is not its fault
+        pad_note(g_pad_tries - 1);
+        g_pad_tries = -1;
+    }
     if (g_pad_tries < 0 || !last || last - g_pad_read_first < PAD_HOLDS_US) return;
     g_pad_tries = -1;
     pad_note(-1);
