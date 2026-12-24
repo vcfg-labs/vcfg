@@ -181,7 +181,8 @@ static int kcalls, klast_rate, lg_bad;
 static uint16_t k_stub_code = 0x25ff;
 static struct { void *StubPtr; } Detour_sceVideoOutSetFlipRate = { &k_stub_code };
 static void crash_handlers_install(void) {}
-static int read_mode_raw(void) { return g_mode_raw; }
+static int g_mode_reads;
+static int read_mode_raw(void) { g_mode_reads++; return g_mode_raw; }
 static void lg(const char *f, ...) { if (strstr(f, "SETFLIPRATE bad rate")) lg_bad++; }
 #define STAGE(...) do { } while (0)
 static int32_t k_set_flip_rate(int32_t h, int32_t r) { (void)h; kcalls++; klast_rate = r; return (r < 0 || r > 2) ? (int32_t)0x80290001u : 0; }
@@ -206,6 +207,12 @@ int main(void)
     g_mode_raw = 8;
     r = sceVideoOutSetFlipRate_hook(0, 1);
     printf("valid_m8 r=%d kcalls=%d rate=%d gfr=%d\n", (int)r, kcalls, klast_rate, (int)g_game_flip_rate);
+    for (int i = 0; i < 4; i++) sceVideoOutSetFlipRate_hook(0, 1);
+    int reads = g_mode_reads, k0 = kcalls;
+    for (int i = 0; i < 1000; i++) sceVideoOutSetFlipRate_hook(0, 1);   /* a game that calls it in every frame */
+    printf("each_frame reads=%d kcalls=%d rate=%d\n", g_mode_reads - reads, kcalls - k0, klast_rate);
+    sceVideoOutSetFlipRate_hook(0, 0);
+    printf("change reads=%d\n", g_mode_reads - reads);
     return 0;
 }
 """
@@ -595,6 +602,10 @@ class SetFlipRateGuard(unittest.TestCase):
     def test_valid_rate_passes(self) -> None:
         self.assertEqual(self.r["valid"], ["r=0", "kcalls=1", "rate=2", "gfr=2"])
         self.assertEqual(self.r["valid_m8"], ["r=0", "kcalls=2", "rate=0", "gfr=1"])   # mode 8: 60 Hz output, as before
+
+    def test_called_in_every_frame(self) -> None:
+        self.assertEqual(self.r["each_frame"], ["reads=0", "kcalls=1000", "rate=0"])   # no file is read on the render thread
+        self.assertEqual(self.r["change"], ["reads=1"])
 
 
 if __name__ == "__main__":
