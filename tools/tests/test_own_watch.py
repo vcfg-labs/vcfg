@@ -25,8 +25,9 @@ C = r"""
 #define LOG_DIR "/d"
 static const char *ver = "2.37"; 
 #define VCFG_TRACE_VERSION ver
+#define VCFG_NETPOOL
 enum { NP_PENDING, NP_READY };
-static struct { int src, own, can_back, back; } g_sfp; static uint32_t g_flips = 500; static const char *g_title_id = "T";
+static struct { int src, own, can_back, back, stop; } g_sfp; static int g_canvas_mode = 1; static uint32_t g_flips = 500; static const char *g_title_id = "T";
 typedef struct { void *vg; int st, decided; } Np;
 #define SFP_BYTES 0x2000000ull
 static int cv_fault, busy, submitting, swaps, swap_rc; static uint64_t g_ups_pool_va;
@@ -76,9 +77,11 @@ int main(int argc, char **argv)
     flex = 59 * MB; own_watch(t += s); flex = 70 * MB; own_watch(t += s); CHECK(logs == 1);
     flex = 20 * MB; own_watch(t += s); CHECK(logs == 2 && !writes && !own_marked());
     g_sfp.can_back = 1; submitting = 1; busy = 1;
-    flex = 15 * MB; own_watch(t += s); CHECK(writes == 1 && stages == 1 && own_marked() && !cv_fault);   /* not settled who uses the pool */
+    flex = 15 * MB; own_watch(t += s); CHECK(writes == 1 && stages == 1 && own_marked() && !cv_fault && !*cv_ended_why());   /* not settled who uses the pool */
     g_np.decided = 1;
     flex = 14 * MB; own_watch(t += s); CHECK(writes == 1 && stages == 2 && cv_fault == 1 && !swaps);
+    CHECK(!strcmp(cv_ended_why(), "the game needs its memory"));                                              /* the menu says so from here on */
+    g_sfp.stop = 0; CHECK(!strcmp(cv_ended_why(), "stopped, restart the game")); g_canvas_mode = 0; CHECK(!*cv_ended_why()); g_canvas_mode = 1; g_sfp.stop = 1;   /* a frame that the GPU never finished; classic has no such end */
     own_watch(t += s); CHECK(!swaps);                                                                       /* half a second */
     own_watch(t += s); CHECK(!swaps); submitting = 0; own_watch(t += s); CHECK(!swaps);                     /* still on the GPU */
     busy = 0; own_watch(t += s); CHECK(swaps == 1 && flex == 46 * MB && g_sfp.own && g_sfp.back && stages == 3 && closes == 1);
@@ -99,7 +102,8 @@ def cut(a: str, b: str) -> str:
 def main() -> int:
     OUT.mkdir(parents=True, exist_ok=True)
     code = (B[B.index("/* mark core"):B.index("/* end mark core */")] + cut("#define MP_OWN_SPARE", "/* own pool held")
-            + cut("#define MP_OWN_LOW", "\n\n") + "\n" + cut("static void own_mark_path(", "static void *sfp_thread(void *arg)"))
+            + cut("#define MP_OWN_LOW", "\n\n") + "\n" + cut("static void own_mark_path(", "static void *sfp_thread(void *arg)")
+            + M[M.index("static const char *cv_ended_why(void)"):M.index("// Option status (opt_status.h) from the settings c")])
     c, exe = OUT / "t.c", OUT / "t.exe"
     c.write_text(C.replace("@CODE@", code), encoding="utf-8")
     subprocess.run(host_cc.cmd("-std=gnu11", "-O1", "-Wall", "-Wno-unused-but-set-variable", "-Wno-unused-but-set-global", "-Werror", str(c), "-o", str(exe)), check=True)
@@ -120,6 +124,8 @@ def main() -> int:
     assert "__atomic_load_n(&cv_fault, __ATOMIC_ACQUIRE) != 1 &&" in M[M.rindex("if (g_canvas_mode", 0, c):c]
     # who writes to the pool from the title's own submits never gets the tail of an own one (review 14, 1)
     assert M.count("gv_pairs_set_pool((void *)") == 1 and "if (ok && !(g_sfp.src && g_sfp.own)) gv_pairs_set_pool(" in M
+    # the menu, the session and the pool line all ask why the canvas has ended (24.12.2026: 'waiting for buffers' and fg=on for the rest of the session)
+    assert "why[0] ? why : cv_ended_why());" in M and "inert[0] ? inert : cv_ended_why());" in M and "!native60_blocks_fg() && !cv_ended_why()[0]);" in M
     # nor the upscaler, whose picture is in every real frame: with it the pool could never go back (own_give_back); its own buffers are in FlexibleMemory too
     assert M.count("np_ups_place(pl,") == 1 and "form == NP_FIT_ALL && !(g_sfp.src && g_sfp.own))" in M[:M.index("np_ups_place(pl,")][-260:]
     print("test_own_watch: OK")

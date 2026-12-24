@@ -102,6 +102,7 @@ static struct {
     int tried;            /* a pool of this process was asked for in this launch */
     int can_back;         /* own: its memory can go back to the title while the addresses stay (sff_spare_make) */
     int back;             /* own: it went back; every address shows the spare piece from then on */
+    int stop;             /* own: frame generation has stopped for that (cv_ended_why: the menu and the session say so) */
     int physhm_after;     /* the physhm pool is the fallback when the sysflex map fails */
     int ok_read;          /* sysflex.ok read once */
     int pass;
@@ -238,6 +239,7 @@ static int own_give_back(uint64_t now)
             return 1;
         }
         stopped = now;
+        g_sfp.stop = 1;
         __atomic_store_n(&cv_fault, 1, __ATOMIC_RELEASE);
         STAGE("own pool: frame generation stops for this session, the title gets its %u MB back", (unsigned)(SFP_BYTES >> 20));
         return 0;

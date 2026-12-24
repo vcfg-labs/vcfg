@@ -9510,6 +9510,16 @@ static int ups_row(int want, int boot, int rm);   // upscale.h
 #define MR_READ_US 300000ull   // a press sooner after the question than this is no answer: nobody has read it
 static volatile int g_mr_can, g_mr_press;
 static volatile uint64_t g_mr_until;
+// The canvas makes no more frames in this session although FG was taken (cv_fault 1): why, "" = it goes on. g_inert_reason knows
+// only what frame 120 decided, so the menu said "waiting for buffers" and the session "on" for the rest of it.
+static const char *cv_ended_why(void)
+{
+    if (!g_canvas_mode || __atomic_load_n(&cv_fault, __ATOMIC_ACQUIRE) != 1) return "";
+#ifdef VCFG_NETPOOL
+    if (g_sfp.stop) return "the game needs its memory";
+#endif
+    return "stopped, restart the game";
+}
 // Option status (opt_status.h) from the settings c and the state the flip hooks copied (g_st_*) or keep anyway.
 static void opt_state_now(const fg_config_t *c, OptState *s)
 {
@@ -9522,7 +9532,7 @@ static void opt_state_now(const fg_config_t *c, OptState *s)
     s->fg_path = __atomic_load_n(&g_st_fg_on, __ATOMIC_RELAXED) ? __atomic_load_n(&g_st_fg_path, __ATOMIC_RELAXED) : 0;
     char why[sizeof(g_inert_reason)];
     memcpy(why, g_inert_reason, sizeof(why)); why[sizeof(why) - 1] = 0;
-    opt_norm_reason(s->fg_why, sizeof(s->fg_why), why);
+    opt_norm_reason(s->fg_why, sizeof(s->fg_why), why[0] ? why : cv_ended_why());
     s->detected_60fps = g_detected_60fps;
     s->native60 = native60_blocks_fg();
     s->fg_next = fg_next_start() ? adapt_fg_forced_off() ? g_early_final ? 3 : 2 : 1 : 0;
@@ -10024,7 +10034,7 @@ static void pool_line(void)
     own_footprint(&odm, &oflex, &osys);
     int hold = __atomic_load_n(&g_fg60_hold, __ATOMIC_ACQUIRE);
     int on = __atomic_load_n(&g_st_fg_on, __ATOMIC_RELAXED) ||
-             (g_canvas_mode && g_inject_on == 8 && g_mbuf_state == 1 && !g_fg_off && !native60_blocks_fg());
+             (g_canvas_mode && g_inject_on == 8 && g_mbuf_state == 1 && !g_fg_off && !native60_blocks_fg() && !cv_ended_why()[0]);
     lgd("[pool] t=%us flips=%u dm_free=%uK dm_big2m=%uK flex=%uK sysflex=%uK | own dm=%uK flex=%uK sys=%uK | rsv=%uK "
         "plan=%s rung=L%d fg=%s\n",
         (unsigned)((sceKernelGetProcessTime() - g_boot_t0) / 1000000ull), g_flips, (unsigned)(a.dm_big64k >> 10),
@@ -10080,7 +10090,7 @@ static void ses_collect(VcfgSession *s, uint64_t now_us)
     s->pace = c.pace_order;
     int hold = __atomic_load_n(&g_fg60_hold, __ATOMIC_ACQUIRE), on = __atomic_load_n(&g_st_fg_on, __ATOMIC_RELAXED);
     vs_str(s->fg_state, sizeof(s->fg_state), hold ? "hold" : on ? "on" : "off");
-    if (!on) vs_str(s->fg_reason, sizeof(s->fg_reason), hold ? "FG60 HOLD" : inert);
+    if (!on) vs_str(s->fg_reason, sizeof(s->fg_reason), hold ? "FG60 HOLD" : inert[0] ? inert : cv_ended_why());
     // apply_reason (session-v1.md "Apply reasons"): the first rule that holds; none: the launcher's token (vs_fill_rt)
     char ar[33] = "";
     if (!g_known_game && !c.framegen) vs_str(ar, sizeof(ar), "UNSUPPORTED_TITLE");
