@@ -10,8 +10,13 @@
 #include <string.h>
 
 #define BOOT_STAGE_MAX 600
+// Of them at most this many for the title's own memory calls that worked. A title that takes its memory in 2 MB pieces
+// (CUSA05571) filled the whole file before its first frame: the line that says whether FG runs was missing (180 of 2147
+// tester logs), and the launcher read "no line above f:0" as a start that failed. Refused calls are always listed.
+#define BOOT_ROUTINE_MAX 300
 
 static volatile int g_boot_lines = 0;
+static volatile int g_boot_routine = 0;
 static volatile uint32_t g_boot_lock = 0;
 static volatile int g_in_crash = 0;
 // One handle per session, reused for every line: per-line opens fail once the title's asset loader has used up its
@@ -41,6 +46,14 @@ static inline uint32_t boot_stage_flips(void)
     return a > b ? a : b;
 }
 
+// "game <call>(...) = 0x00000000 ...", but not the calls we changed ourselves ("(shaved ..."): 1 = such a line
+static inline int boot_stage_routine(const char *t)
+{
+    if (strncmp(t, "game ", 5)) return 0;
+    const char *r = strstr(t, ") = 0x");
+    return r && !strncmp(r + 6, "00000000 ", 9) && !strstr(r, "(shaved");
+}
+
 static void boot_stage(const char *fmt, ...)
 {
     if (g_boot_lines >= BOOT_STAGE_MAX || strncmp(g_title_id, "CUSA", 4)) return;
@@ -50,6 +63,12 @@ static void boot_stage(const char *fmt, ...)
     vsnprintf(buf, sizeof(buf), fmt, ap);
     va_end(ap);
     vs_note_stage(buf);   // session summary: boot_stage (vcfg_session.h)
+    if (boot_stage_routine(buf)) {
+        int k = __atomic_fetch_add(&g_boot_routine, 1, __ATOMIC_ACQ_REL);
+        if (k > BOOT_ROUTINE_MAX) return;
+        if (k == BOOT_ROUTINE_MAX)
+            snprintf(buf, sizeof(buf), "more than %d memory calls of the title worked: from here on only the refused ones are listed", k);
+    }
     uint64_t us = sceKernelGetProcessTime();
     int tid = scePthreadGetthreadid();
     int got_lock = 0;
