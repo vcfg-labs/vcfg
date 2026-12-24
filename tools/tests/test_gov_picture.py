@@ -12,7 +12,8 @@ The real cv_gov_sample runs closed loop with frame times per tier; the console's
  - ALONE (review 16): what the game makes without FG is known as long as its scene lasts, not for the rest of the session
  - OFFLINE (review 16): the rule chooses between FULL and LITE. FG goes off only for a LITE that is later than felt beyond the noise
  - OWN30 (the owner, 2026-12-24): where the rate to hold is over 30 FG goes off only when the game's own frames with it are at 30, whatever the
-   way into OFF. It was: later than 1/24, 57.5 fps of 60
+   way into OFF. It was: later than 1/24, 57.5 fps of 60. For a game that makes more than 60 alone: when the pairs show no more than it does. And
+   when all pairs are copies of the real frame
  - OFFUP (review 17): from OFF the governor asks again after its pause, in every class, and seldom when the answer stays no
 """
 import os
@@ -90,11 +91,23 @@ MAIN = r"""
         scene(g30[k].goal, g30[k].goal, 0u, g30[k].alone); play(10); log_clear(); scene(own, lite, 0u, g30[k].alone); play(120);
         uint32_t t1 = cv_gov_probing ? cv_gov_trial_from : cv_gov_tier; uint64_t o1 = at[3]; play(600);
         uint32_t t2 = cv_gov_probing ? cv_gov_trial_from : cv_gov_tier;
-        if (!v || (t2 == CV_GOV_OFF) != (fps30[i] <= 30u)) printf("OWN30 %-20s %u fps with FG: tier %u after 2 minutes, then %u, no FG %.1f %% of 10 min\n", g30[k].name, fps30[i], t1, t2, at[3] / 6e6);
-        if (fps30[i] > 30u) ASSERT(t2 != CV_GOV_OFF && o1 < 4000000ull && at[3] < 8000000ull && !seen("(off)"));
+        int on = fps30[i] > 30u && own < 2u * g30[k].alone;                                       /* more shown than the game alone */
+        if (!v || (t2 == CV_GOV_OFF) == on) printf("OWN30 %-20s %u fps with FG: tier %u after 2 minutes, then %u, no FG %.1f %% of 10 min\n", g30[k].name, fps30[i], t1, t2, at[3] / 6e6);
+        if (on) ASSERT(t2 != CV_GOV_OFF && o1 < 4000000ull && at[3] < 8000000ull && !seen("(off)"));
         else ASSERT(t1 == CV_GOV_OFF && t2 == CV_GOV_OFF && at[3] > 540000000ull);
         follow = 0u; cv_gov_lock_fps = 0u; cv_gov_more = 0u;
     }
+    /* the pairs against a game over 60: 79 alone, 38 is off, 45 stays; 105 alone, 50 is off, 53 stays. From OFF it takes a twelfth more */
+    static const uint32_t over[4][3] = { { 12658u, 26316u, 0u }, { 12658u, 22222u, 1u }, { 9524u, 20000u, 0u }, { 9524u, 18868u, 1u } };
+    for (uint32_t i = 0; i < 16u; i++) {
+        const uint32_t *o = over[i % 4u];
+        fresh(1u, i >> 2 & 1u, 90u); cv_gov_pair_slots = 2u; rnd = 1u + i; scene(16700u, 16700u, 0u, o[0]); play(10); log_clear(); scene(o[1], o[1], 0u, o[0]); play(120); play(600);
+        if (i < 4u) printf("%.0f alone, %.0f with FG: tier %u, no FG %.1f %% of 10 min\n", 1e6 / o[0], 1e6 / o[1], cv_gov_tier, at[3] / 6e6);
+        ASSERT(o[2] ? cv_gov_tier != CV_GOV_OFF && at[3] < 8000000ull : at[3] > 540000000ull && cv_gov_off_why == CV_GOV_WHY_ALONE && seen("the game alone shows more"));
+    }
+    /* an old number of a window without FG does not count: nothing is measured for this alone, the 30 decides */
+    cv_gov_nofg_us = 12658u; cv_gov_nofg_t = sim_now - 61000000ull; ASSERT(cv_gov_own_line() == CV_GOV_OWN30_US);
+    cv_gov_nofg_t = sim_now; ASSERT(cv_gov_own_line() == 25316u);
     /* OWN30: not for two bad blocks. The trial of LITE begins with 48 frames at 29 fps and goes on at 36: 32 over the long window, FG stays */
     fresh(1u, 1u, 90u); cv_gov_pair_slots = 2u; scene(16700u, 16700u, 0u, 16700u); play(10); scene(34500u, 34500u, 0u, 16700u);
     while (cv_gov_trial != 2u) { sim_now += ft[cv_gov_tier]; cv_gov_sample(sim_now, ft[cv_gov_tier], gp, 10u); }
@@ -112,10 +125,22 @@ MAIN = r"""
     uint32_t b30 = cv_gov_busy_off_n;
     for (int i = 0; i < 6000; i++) { gb_frame(i & 1, 16683u); ASSERT(cv_gov_tier != CV_GOV_OFF || cv_gov_meas); }
     printf("OWN30 busy at 60 fps: tier %u, busy OFFs %u\n", cv_gov_tier, cv_gov_busy_off_n - b30);
-    ASSERT(cv_gov_tier == CV_GOV_LITE && cv_gov_busy_off_n == b30 && seen("over 30: FG stays on"));
+    ASSERT(cv_gov_tier == CV_GOV_LITE && cv_gov_busy_off_n == b30 && seen("FG stays on"));
     for (int i = 0; i < 1500 && cv_gov_tier != CV_GOV_OFF; i++) gb_frame(i & 1, 33400u);
-    ASSERT(cv_gov_tier == CV_GOV_OFF && cv_gov_off30 == 1u && cv_gov_is60);
+    ASSERT(cv_gov_tier == CV_GOV_OFF && cv_gov_off_why == CV_GOV_WHY_30 && cv_gov_is60);
     gb_done();
+    /* and when every pair that is built is a cold copy, nothing of ours is seen: off after two windows, with its own reason. The probes fail within a second and get
+       rare. A scene with time for pictures brings FG back */
+    canvas_forget_pool(); arm_std_mv(); cv_gov_vb_us = 8342u; cv_gov_n_mids = 1u; cv_gov_pair_slots = 2u; log_clear();
+    for (int i = 0; i < 300; i++) gb_frame(0, 16683u);
+    gb_reset = 3.f; uint64_t c0 = sim_now;
+    for (int i = 0; cv_gov_tier != CV_GOV_OFF || cv_gov_meas; i++) { gb_frame(i & 1, 16683u); ASSERT(sim_now - c0 < 20000000ull); }
+    printf("all copies at 60 fps: off after %.1f s\n", (sim_now - c0) / 1e6);
+    ASSERT(cv_gov_off_why == CV_GOV_WHY_NOTHING && seen("no time for a picture"));
+    uint32_t on_n = 0, all_n = 0, ups = 0; for (uint32_t was = 3u; all_n < 60u * 1200u; all_n++) { gb_frame(cv_gov_tier != CV_GOV_OFF && (all_n & 1u), 16683u); on_n += cv_gov_tier != CV_GOV_OFF; ups += was == 3u && cv_gov_tier != 3u; was = cv_gov_tier; }
+    printf("   20 minutes of it: %u tries, %.1f %% of the time\n", ups, 100.0 * on_n / all_n); ASSERT(ups >= 3u && ups <= 9u && on_n * 100u < all_n);
+    gb_reset = 0.f; for (int i = 0; i < 60 * 300; i++) gb_frame(0, 16683u);
+    ASSERT(cv_gov_tier != CV_GOV_OFF); gb_done();
     /* OFFLINE: LITE on the line of what is felt, 4 % late, and FULL 8 to 20 %. One of the answers there was "off", and the rule asks more often than the
        governor before it: a fifth to a third of the time without FG. 60 -> 120, a lock of 45 and one of 55 */
     for (uint32_t i = 0; i < 36u; i++) {

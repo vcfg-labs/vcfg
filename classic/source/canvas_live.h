@@ -698,7 +698,7 @@ static void cv_gov_busy_off_count(uint64_t now)
     __atomic_add_fetch(&cv_gov_busy_off_n, 1u, __ATOMIC_RELEASE);
     cv_gov_gen_t = 0ull;
 }
-static uint32_t cv_copies_static, cv_win_stall, cv_gov_copies_run;
+static uint32_t cv_copies_static, cv_win_stall, cv_gov_copies_run, cv_gov_copies_tier;
 /* GOVDEPTH (stability 2026-12-10, console CUSA04865): a game that keeps 2 frames in flight leaves our label pending at
    its next submit, so every second frame is a busy skip although the canvas costs 0.861 ms of a 33.3 ms period (PASSES
    gpu_busy_skips 89 of 90, LOOP game GPU done +42.6 ms): the leaky count reached 8, FG went off and the second busy
@@ -826,19 +826,41 @@ static uint32_t cv_gov_free;
    40 + 40 are worth more than 60 + 0. So where the rate to hold is over 30 (60 -> 120, a lock of 31 and more, GOVFREE, ROOM60) every way into OFF asks
    for the game's own frames with FG first, over a long window: at 30 (30.5 measured, and slower than 33 beyond the noise) OFF is right, above it FG stays.
    From OFF a probe is kept when it shows more than 33: the gap keeps a game at 31 or 32 from going to and fro. It was: later than 1/24, 57.5 fps.
+   The general rule, 30 is its case at 60: FG stays while it SHOWS more than the game alone would. A game that makes 79 alone is off at 38 + 38 and on at
+   45 + 45. "Alone" is the last window without FG, a minute old at most; without one the 30 decides, nothing is measured only for this. And pairs that
+   are nothing but copies of the real frame show nothing of ours: off as well (cv_gov_copies_window).
    Not at 60 Hz output: 60 shown frames are all there are, with FG or without. The rules of a 30 fps game are as they were: its own frames are at 30 */
 #define CV_GOV_OWN30_US 32787u   /* 30.5 fps */
 #define CV_GOV_OWN33_US 30303u
-static uint32_t cv_gov_off30;    /* tier OFF is OWN30's (menu) */
+enum { CV_GOV_WHY_COST = 0u, CV_GOV_WHY_30 = 1u, CV_GOV_WHY_NOTHING = 2u, CV_GOV_WHY_ALONE = 3u };
+static uint32_t cv_gov_off_why;    /* why the tier is OFF (menu) */
+static uint32_t cv_gov_nofg_us;    /* the game's period in the last frames without FG, not cut to a goal; 0: not known */
+static uint64_t cv_gov_nofg_v, cv_gov_nofg_t;
 static uint32_t cv_gov_busy_said;   /* "FG stays on" behind busy skips is in the log */
 static int cv_gov_over30(void)
 {
     return cv_gov_last_vb_us > 60u && cv_gov_cur_tnat && cv_gov_cur_tnat < CV_GOV_OWN30_US;   /* the rate to hold: 60, the lock, 40 at x3 */
 }
-static int cv_gov_at30(uint32_t own_us, uint64_t var)
+static uint32_t cv_gov_nofg_mult(void)   /* the period at which pairs show as much as the game alone, 0: not known */
 {
-    int64_t d = (int64_t)own_us - CV_GOV_OWN33_US;
-    return own_us >= CV_GOV_OWN30_US && (uint64_t)(d * d) >= 4u * var;
+    return cv_gov_nofg_us && sceKernelGetProcessTime() - cv_gov_nofg_t < CV_GOV_HOLD_US ? cv_gov_nofg_us * (cv_gov_last_nm + 1u) : 0u;
+}
+static uint32_t cv_gov_own_line(void)
+{
+    uint32_t a = cv_gov_nofg_mult();
+    return a && a < CV_GOV_OWN30_US ? a : CV_GOV_OWN30_US;
+}
+/* the game's own frames with FG are so slow that OFF is right, beyond the noise: a CV_GOV_WHY_, 0: they are not */
+static uint32_t cv_gov_at_line(uint32_t own_us, uint64_t var)
+{
+    int64_t d = (int64_t)own_us - CV_GOV_OWN33_US, m = cv_gov_last_nm + 1u, e = (int64_t)own_us - cv_gov_nofg_mult();
+    if (own_us >= CV_GOV_OWN30_US && (uint64_t)(d * d) >= 4u * var) return CV_GOV_WHY_30;
+    return cv_gov_nofg_mult() && e > 0 && (uint64_t)(e * e) >= 4u * (var + (uint64_t)(m * m) * cv_gov_nofg_v) ? CV_GOV_WHY_ALONE : 0u;
+}
+/* from OFF: slower than this and it stays off. 33 fps, or the same step over the rate at which the pairs show as much as the game alone */
+static uint32_t cv_gov_back_line(void)
+{
+    return cv_gov_own_line() / 13u * 12u;
 }
 /* the ways into OFF that are no window of the rules below (busy skips, ROOM60): the game's last frames on this tier, the skipped ones too */
 static uint32_t cv_gov_own_dt[CV_GOV_WIN * CV_GOV_LONG];
@@ -855,12 +877,15 @@ static uint32_t cv_gov_own_us(uint64_t *var)   /* their mean period, 0: no long 
     *var = (q > s * s ? q - s * s : 0u) / n;
     return (uint32_t)s;
 }
-/* 1: OFF is allowed here */
+/* OFF is allowed here: the game's last frames on this tier say so. The reason is noted */
 static int cv_gov_off_ok(void)
 {
     uint64_t var = 0u;
     uint32_t own = cv_gov_over30() ? cv_gov_own_us(&var) : 0u;
-    return !cv_gov_over30() || (own && cv_gov_at30(own, var));
+    uint32_t why = own ? cv_gov_at_line(own, var) : 0u;
+    if (cv_gov_over30() && !why) return 0;
+    cv_gov_off_why = why;
+    return 1;
 }
 static int cv_gov_shows(uint32_t with_us, uint32_t off_us, uint32_t mult, uint32_t vb_us)   /* a quarter more frames than without FG */
 {
@@ -935,7 +960,7 @@ static void cv_gov_reset(void)
 {
     cv_gov_srcs[0] = cv_gov_srcs[1] = (cv_gov_src_t)CV_GOV_SRC_NEW; cv_gov_src_n = 0u;
     cv_gov_give_up("the governor starts again");
-    cv_gov_nm_cap = 0u; cv_gov_said = cv_gov_busy_said = cv_gov_off30 = 0u;
+    cv_gov_nm_cap = 0u; cv_gov_said = cv_gov_busy_said = cv_gov_off_why = cv_gov_nofg_us = 0u;
     memset(cv_gov_save, 0, sizeof(cv_gov_save));
     if (cv_gov_own60_was) {   /* HFR60T: the end of the regime, or a reset inside it (canvas set up again): the tier of this
                                  phase is kept, not the one of an older phase (review of the lead, 22.12) */
@@ -1297,7 +1322,7 @@ static int cv_gov_room_step(uint64_t now, uint32_t gpu_med)
         do next++; while (next < cheapest && cv_gov_cost_of(next) + CV_GOV_ROOM_DOWN_US > s.med);
     } else if (t >= cheapest && (cv_gov_probing ? s8.ours >= 5u : have >= 48)) {   /* no cheaper tier to ask: two blocks */
         rm_stat_t s48; rm_stat(&cv_room, 48u, &s48);
-        if ((cv_gov_probing || s48.ours >= 8u) && cv_gov_off_ok()) { next = CV_GOV_OFF; cv_gov_off30 = 1u; }
+        if ((cv_gov_probing || s48.ours >= 8u) && cv_gov_off_ok()) next = CV_GOV_OFF;
     }
     if (next != t) {
         if (cv_gov_room_last_up && now - cv_gov_room_last_up < 2u * CV_GOV_PROBE_US) { if (cv_gov_room_bo < 4u) cv_gov_room_bo++; }
@@ -1464,6 +1489,7 @@ static void cv_gov_sample(uint64_t now, uint32_t dt_us, uint32_t gpu_us, uint32_
         cv_gov_off_ex = cv_gov_ex(CV_GOV_OFFW, mt, &cv_gov_off_v);
         cv_gov_meas = 0u;
         cv_gov_meas_tnat = 0u;
+        cv_gov_nofg_us = (uint32_t)((int32_t)mt + cv_gov_off_ex); cv_gov_nofg_v = cv_gov_off_v; cv_gov_nofg_t = now;
         if (!cv_gov_free && vb_cls > 60u && cv_gov_is60 && !cv_gov_own60_was && cv_gov_off_ex >= felt) {
             uint32_t f = cv_gov_fps10(cv_gov_off_ex, mt);
             cv_gov_free = 1u;
@@ -1479,14 +1505,15 @@ static void cv_gov_sample(uint64_t now, uint32_t dt_us, uint32_t gpu_us, uint32_
             uint32_t t = cv_gov_meas_tier, f = cv_gov_fps10(cv_gov_dear_ex, mt);
             int32_t harm = cv_gov_dear_ex - cv_gov_off_ex;
             int all = cv_gov_harm(harm, felt, cv_gov_dear_v, cv_gov_off_v) && harm > 4 * felt &&
-                      (!cv_gov_over30() || cv_gov_at30(mt + cv_gov_dear_ex, cv_gov_dear_v));
+                      (!cv_gov_over30() || cv_gov_at_line(mt + cv_gov_dear_ex, cv_gov_dear_v));
             cv_gov_dear = 0u; cv_gov_clear_win(); cv_gov_down_t = now;
             int cap = all && cv_gov_cap_take(now, nm_gov, cv_gov_dear_gpu);
             if (cap) {   /* MULTCAP: x2 on the full tier before nothing at all */
                 cv_gov_tier = CV_GOV_FULL; cv_gov_bound = 0u; cv_gov_meas_backoff = 0u;
                 __atomic_store_n(&cv_need_cold, 1, __ATOMIC_RELEASE);
             } else if (all) {   /* over the goal: probed again after the usual pause */
-                cv_gov_tier = CV_GOV_OFF; cv_gov_off_all = !cv_gov_off_us; cv_gov_bound = 2u; cv_gov_off30 = (uint32_t)cv_gov_over30();
+                cv_gov_tier = CV_GOV_OFF; cv_gov_off_all = !cv_gov_off_us; cv_gov_bound = 2u;
+                cv_gov_off_why = cv_gov_over30() ? cv_gov_at_line(mt + cv_gov_dear_ex, cv_gov_dear_v) : CV_GOV_WHY_COST;
                 if (cv_gov_off_all && cv_gov_backoff < 3u) cv_gov_backoff = 3u;
             }
             else {
@@ -1533,6 +1560,7 @@ static void cv_gov_sample(uint64_t now, uint32_t dt_us, uint32_t gpu_us, uint32_
     uint64_t vm = 0u;
     int32_t ex = cv_gov_ex(nb, t_nat, &vm);
     uint32_t fps = cv_gov_fps10(ex, t_nat), nd = cv_gov_dbl_n(nb);
+    if (cv_gov_tier == CV_GOV_OFF && nb >= CV_GOV_LONG) { cv_gov_nofg_us = (uint32_t)((int32_t)t_nat + ex); cv_gov_nofg_v = vm; cv_gov_nofg_t = now; }
     if (cv_gov_tier == CV_GOV_OFF && vb_cls > 60u && !cv_gov_own60_was && nb >= CV_GOV_LONG) {   /* GOVFREE: these frames are without FG */
         uint32_t own = (uint32_t)((int32_t)t_nat + ex);
         if (!cv_gov_free && own >= t60_us + t60_us / CV_GOV_FELT_DIV && own <= t30_us - t30_us / 20u) {
@@ -1550,7 +1578,7 @@ static void cv_gov_sample(uint64_t now, uint32_t dt_us, uint32_t gpu_us, uint32_
         uint32_t up = cv_gov_tier;
         int full = up == CV_GOV_FULL && cv_gov_tenth();
         int own30 = cv_gov_trial_from == CV_GOV_OFF && nm_gov == 1u && cv_gov_over30();   /* OWN30: kept over 33 fps, or when the game alone is no faster */
-        int back = own30 ? nb >= CV_GOV_OFFW && t_nat + ex > CV_GOV_OWN33_US && cv_gov_harm(ex - cv_gov_base, felt, vm, cv_gov_base_v) :
+        int back = own30 ? nb >= CV_GOV_OFFW && t_nat + ex > cv_gov_back_line() && cv_gov_harm(ex - cv_gov_base, felt, vm, cv_gov_base_v) :
                    late && (full ? cv_gov_buys(ex, cv_gov_base, t_nat, vm + cv_gov_base_v) > 0 :
                             cv_gov_harm(ex - cv_gov_base, felt, vm, cv_gov_base_v) &&
                    !(cv_gov_trial_from == CV_GOV_OFF && cv_gov_off_us && cv_gov_worth((uint32_t)((int32_t)t_nat + ex), cv_gov_off_us, mult, vb_us)));
@@ -1598,9 +1626,10 @@ static void cv_gov_sample(uint64_t now, uint32_t dt_us, uint32_t gpu_us, uint32_
         if (pays && (next == CV_GOV_OFF || next == t)) ours = 0;
         /* OFFLINE: FG goes off for a tier that is later than felt beyond the noise, not for one on that line. TENTH sends the governor back to FULL,
            so it asks more often than before, and on the line one of the answers was "off" (review 16) */
-        int own30 = ours && (next == CV_GOV_OFF || next == t) && cv_gov_over30(), slow = own30 && t_nat + ex >= CV_GOV_OWN30_US;
+        int own30 = ours && (next == CV_GOV_OFF || next == t) && cv_gov_over30(), slow = own30 && t_nat + ex >= cv_gov_own_line();
         if (slow && nb < CV_GOV_LONG) return;   /* OWN30: OFF takes the long window */
-        int line = own30 ? !(slow && cv_gov_at30(t_nat + ex, vm)) :
+        uint32_t why = slow ? cv_gov_at_line(t_nat + ex, vm) : 0u;
+        int line = own30 ? !why :
                    ours && next == CV_GOV_OFF && cv_gov_tenth() && !cv_gov_harm(harm - felt, 1, vm, cv_gov_off_v);
         if (line) ours = 0;
         /* TENTH: a clear no ends the trial from the first block on, all else takes the long window. Where OFF is the next step, or every tier may
@@ -1664,7 +1693,7 @@ static void cv_gov_sample(uint64_t now, uint32_t dt_us, uint32_t gpu_us, uint32_
             if (cv_gov_tenth()) { cv_gov_from_ex = ex; cv_gov_from_v = vm; }   /* TENTH is about now: the window before can hold frames of a lighter scene */
             cv_gov_tier = next; cv_gov_bound = 0u; cv_gov_down_t = now; cv_gov_busy_clear();
             if (next != CV_GOV_OFF) cv_gov_trial = 2u;
-            else { cv_gov_bound = 2u; cv_gov_meas_backoff = 0u; cv_gov_off30 = (uint32_t)own30; }
+            else { cv_gov_bound = 2u; cv_gov_meas_backoff = 0u; cv_gov_off_why = why; }
         } else if (all_dear) {
             cv_gov_dear = 1u; cv_gov_dear_ex = ex; cv_gov_dear_v = vm; cv_gov_dear_gain = gain; cv_gov_dear_gpu = cv_gov_full_gpu > gpu_med ? cv_gov_full_gpu : gpu_med;
             cv_gov_meas_tnat = t_nat;
@@ -1704,10 +1733,11 @@ static void cv_gov_sample(uint64_t now, uint32_t dt_us, uint32_t gpu_us, uint32_
                "%d us of the period (felt from %d us, noise %u us): %s, tier %u\n", kind == 3u ? "measured" : "trial of", t,
                fps / 10u, fps % 10u, nd, nb * CV_GOV_WIN, cv_gov_off10(t_nat) / 10u,
                cv_gov_off10(t_nat) % 10u, cv_gov_off_goal ? "are its pairs made for" : "without FG", harm, felt, cv_gov_isqrt(4u * (vm + cv_gov_off_v)),
-               fits ? "fits" : line ? own30 ? "our cost, but the game's own fps are over 30: FG stays on" : "on the line of what is felt: no reason for FG off" : known ? "our cost, and one tier down buys less than a tenth more frames (no step)" : pays && !ours && harm >= felt ? "kept, the pairs show a quarter more frames than the game alone" : !ours ? (cv_gov_dearer(t) != t
+               fits ? "fits" : line ? own30 ? "our cost, but the pairs show more than the game alone: FG stays on" : "on the line of what is felt: no reason for FG off" : known ? "our cost, and one tier down buys less than a tenth more frames (no step)" : pays && !ours && harm >= felt ? "kept, the pairs show a quarter more frames than the game alone" : !ours ? (cv_gov_dearer(t) != t
                         ? "the game's own load (probe one tier up after the pause)" : "the game's own load (no step)") :
                cv_gov_trial ? "our cost (one tier down, judged by its first long window)" :
-               cv_gov_tier == CV_GOV_OFF ? own30 ? "our cost, the game's own fps are at 30 on the cheapest tier (off)" : "our cost (off)" : "our cost (staying on the cheapest tier)", cv_gov_tier);
+               cv_gov_tier == CV_GOV_OFF ? why == CV_GOV_WHY_30 ? "our cost, the game's own fps are at 30 on the cheapest tier (off)" :
+                                               why == CV_GOV_WHY_ALONE ? "our cost, the game alone shows more than the pairs of the cheapest tier (off)" : "our cost (off)" : "our cost (staying on the cheapest tier)", cv_gov_tier);
         return;
     }
     if (nb < CV_GOV_LONG) return;
@@ -3122,13 +3152,16 @@ static void cv_gov_copies_window(void)
     uint32_t n = cv_samples, cp = cv_copies > cv_copies_static ? cv_copies - cv_copies_static : 0u;
     uint32_t dwin = cv_gov_depth_win, dcnt = cv_gov_depth_cwin;
     cv_gov_depth_win = cv_gov_depth_cwin = 0u;
-    int ok = n >= CV_WINDOW && cp * 100u >= n * 95u && cv_win_stall * 10u <= n && g_cv_lite < 3 && !cv_gov_is60 && cv_gov_off_ok() &&
+    int over30 = cv_gov_over30() && cv_gov_last_nm == 1u;   /* x2 over 30: nothing of ours is seen, whatever the own frames are; two windows on the same tier tell */
+    if (over30 && cv_gov_copies_tier != cv_gov_tier) cv_gov_copies_run = 0u;
+    cv_gov_copies_tier = cv_gov_tier;
+    int ok = n >= CV_WINDOW && cp * 100u >= n * 95u && cv_win_stall * 10u <= n && g_cv_lite < 3 && (over30 || !cv_gov_is60) &&
              cv_gov_tier != CV_GOV_OFF && !__atomic_load_n(&cv_gov_pin, __ATOMIC_ACQUIRE);
     cv_gov_copies_run = ok ? cv_gov_copies_run + 1u : 0u;
-    if (cv_gov_copies_run < CV_GOV_COPIES_RUN) return;
+    if (cv_gov_copies_run < (over30 ? (uint32_t)CV_GOV_BUSY_WINS : (uint32_t)CV_GOV_COPIES_RUN)) return;
     cv_gov_copies_run = 0u;
     uint32_t prev = cv_gov_down(CV_GOV_OFF, sceKernelGetProcessTime());
-    cv_gov_off30 = 0u;
+    cv_gov_off_why = CV_GOV_WHY_NOTHING;
     cv_gov_bound = 1u; cv_gov_verdict = 0; cv_gov_trial = 0u;
     if (__atomic_load_n(&cv_gov_depth_on, __ATOMIC_RELAXED) && dwin && !dcnt) {
         cv_gov_gen_t = 0ull;   /* as cv_gov_busy_off_count: no probe kept since this OFF */
@@ -3139,7 +3172,7 @@ static void cv_gov_copies_window(void)
         cv_gov_busy_off_count(sceKernelGetProcessTime());
     __atomic_store_n(&cv_need_cold, 1, __ATOMIC_RELEASE);
     lg("CANVAS: budget governor: %u windows in a row with >= 95 %% copies of the real frame (%u of %u, %u static): "
-       "generation yields nothing: tier %u -> 3 (FG off, a probe up after the pause)\n", CV_GOV_COPIES_RUN, cp, n,
+       "generation yields nothing, the GPU has no time for a picture: tier %u -> 3 (FG off, a probe up after the pause)\n", over30 ? CV_GOV_BUSY_WINS : CV_GOV_COPIES_RUN, cp, n,
        cv_copies_static, prev);
 }
 
@@ -3749,9 +3782,10 @@ static uint32_t canvas_build_locked(uint32_t **out, uint64_t B, const uint64_t *
             if (cv_gov_busy_stepped && !cv_gov_probing && cv_gov_tier < CV_GOV_OFF) cv_gov_busy_skips++;
             if (busy_ok) cv_gov_busy += 2u;   /* GOVBUSY5/7: not during the guard or before the new tier's windows */
         }
-        if (cv_gov_busy >= 8u && busy_next == CV_GOV_OFF && busy_ok && busy_counts && !cv_gov_off_ok()) {   /* OWN30: such a pair is the real frame alone */
+        if (cv_gov_busy >= 8u && busy_next == CV_GOV_OFF && busy_ok && busy_counts && !(cv_gov_probing && cv_gov_off_why == CV_GOV_WHY_NOTHING) &&
+            !cv_gov_off_ok()) {   /* OWN30: such a pair is the real frame alone; when all are, cv_gov_copies_window ends it. A probe behind that fails here */
             cv_gov_busy = 0u;
-            if (!cv_gov_busy_said) lg("CANVAS: budget governor: 4 gpu_busy_skips on the cheapest tier %u, but the game's own fps are over 30: FG stays on\n", cv_gov_tier);
+            if (!cv_gov_busy_said) lg("CANVAS: budget governor: 4 gpu_busy_skips on the cheapest tier %u, but the pairs show more than the game alone: FG stays on\n", cv_gov_tier);
             cv_gov_busy_said = 1u;
         }
         if (cv_gov_busy >= 8u && busy_next != cv_gov_tier && busy_ok && busy_counts) {
@@ -3764,7 +3798,7 @@ static uint32_t canvas_build_locked(uint32_t **out, uint64_t B, const uint64_t *
             if (cv_gov_tier != CV_GOV_OFF) { cv_gov_busy_guard = CV_GOV_BUSY_GUARD; cv_gov_busy_stepped = 1u; }
             cv_gov_c236_track(prev);
             if (cv_gov_tier == CV_GOV_OFF) {
-                cv_gov_bound = 2u; cv_gov_trial = 0u; cv_gov_off30 = (uint32_t)cv_gov_over30();
+                cv_gov_bound = 2u; cv_gov_trial = 0u;
                 cv_gov_busy_off_count(sceKernelGetProcessTime());
                 __atomic_store_n(&cv_need_cold, 1, __ATOMIC_RELEASE);
             }
