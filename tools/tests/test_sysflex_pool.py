@@ -2,8 +2,9 @@
 """Beta21 P3 + P4: canvas pool placement (classic/source/sysflex.h) and its wiring in main.c.
 
 Compiles the real header core (MP_HOST_ONLY) on the PC with host cc and checks:
-  1. DM fits -> DM; DM short + sysflex PASS (budget >= need + 16 MiB) -> sysflex; sysflex off / not PASS / budget
-     short -> physhm; no pool -> res_plan 720p tier; nothing -> refuse.
+  1. DM fits -> DM; DM short -> the creator's physhm pool; without it an own physhm pool when the title's FlexibleMemory
+     holds need + 48 MiB; sysflex only when asked for by name ("slow") and PASS (budget >= need + 16 MiB); no pool ->
+     res_plan 720p tier; nothing -> refuse. (Until 2026-12-24 sysflex went first: the net takes three times as long on it.)
   2. a scanout is never pooled (DM, the tier or refuse only) and poolbig is off with the planner or a sysflex pool.
   3. flags off (release builds) -> the old order exactly: physhm when present, else refuse; no tier.
   4. sysflex.ok parsing: PASS with gpu=0 and best=<N>M only.
@@ -40,11 +41,11 @@ int main(int argc, char **argv)
         for (int a = 0; a < 2; a++) printf("%d%d\n", a, mp_scan_pool_ok(a));
         return 0;
     }
-    /* one line per case on stdin: scanout dm_fits sf_on sf_pass physhm rp_on tier_fits need sysflex */
-    int v[7];
-    unsigned long long need, sys;
-    while (scanf("%d %d %d %d %d %d %d %llu %llu", &v[0], &v[1], &v[2], &v[3], &v[4], &v[5], &v[6], &need, &sys) == 9) {
-        MpIn in = { v[0], v[1], v[2], v[3], v[4], v[5], v[6], (size_t)need, { 0, 0, 0, (size_t)sys } };
+    /* one line per case on stdin: scanout dm_fits sf_on sf_pass physhm rp_on tier_fits need sysflex own_on slow_ok flex */
+    int v[7], own, slow;
+    unsigned long long need, sys, flex;
+    while (scanf("%d %d %d %d %d %d %d %llu %llu %d %d %llu", &v[0], &v[1], &v[2], &v[3], &v[4], &v[5], &v[6], &need, &sys, &own, &slow, &flex) == 12) {
+        MpIn in = { v[0], v[1], v[2], v[3], v[4], v[5], v[6], (size_t)need, { 0, 0, (size_t)flex, (size_t)sys }, own, slow };
         MpOut o = mp_place(&in);
         printf("%s|%s\n", mp_name(o.where), o.why);
     }
@@ -60,14 +61,16 @@ def check(cond, msg):
         fails += 1
 
 
-def model(scanout, dm, sf_on, sf_pass, physhm, rp_on, tier, need, sysflex):
+def model(scanout, dm, sf_on, sf_pass, physhm, rp_on, tier, need, sysflex, own_on=0, slow=0, flex=0):
     if dm:
         return "dm"
     if not scanout:
-        if sf_on and sf_pass and sysflex >= need + 16 * MIB:
-            return "sysflex"
         if physhm:
             return "physhm"
+        if own_on and flex >= need + 48 * MIB:
+            return "own"
+        if slow and sf_on and sf_pass and sysflex >= need + 16 * MIB:
+            return "sysflex"
     if rp_on and tier:
         return "720p"
     return "none"
@@ -89,35 +92,40 @@ def main():
         o = subprocess.run([str(exe)], input=inp, capture_output=True, text=True, check=True).stdout.splitlines()
         return [ln.split("|") for ln in o]
 
+    big, small = 200 * MIB, 5 * MIB
     named = [
-        ("DM fits -> DM", (0, 1, 1, 1, 1, 1, 1, NEED, 96 * MIB), "dm"),
-        ("DM short + sysflex PASS -> sysflex", (0, 0, 1, 1, 1, 1, 1, NEED, 96 * MIB), "sysflex"),
-        ("sysflex not PASS -> physhm", (0, 0, 1, 0, 1, 1, 1, NEED, 96 * MIB), "physhm"),
-        ("sysflex budget short (need + 16M) -> physhm", (0, 0, 1, 1, 1, 1, 1, NEED, 47 * MIB), "physhm"),
-        ("sysflex budget exactly need + 16M -> sysflex", (0, 0, 1, 1, 0, 0, 0, NEED, 48 * MIB), "sysflex"),
-        ("sysflex flag off -> physhm", (0, 0, 0, 1, 1, 1, 1, NEED, 96 * MIB), "physhm"),
-        ("no pool -> res_plan 720p tier", (0, 0, 1, 0, 0, 1, 1, NEED, 0), "720p"),
-        ("no pool, tier does not fit -> refuse", (0, 0, 1, 0, 0, 1, 0, NEED, 0), "none"),
-        ("res_plan off -> refuse (no tier)", (0, 0, 0, 0, 0, 0, 1, NEED, 0), "none"),
-        ("scanout, DM short, sysflex PASS -> never pooled (tier)", (1, 0, 1, 1, 1, 1, 1, NEED, 96 * MIB), "720p"),
-        ("scanout, DM short, no tier -> refuse, never pooled", (1, 0, 1, 1, 1, 0, 0, NEED, 96 * MIB), "none"),
-        ("scanout, DM fits -> DM", (1, 1, 1, 1, 1, 1, 1, NEED, 96 * MIB), "dm"),
+        ("DM fits -> DM", (0, 1, 1, 1, 1, 1, 1, NEED, 96 * MIB, 1, 1, big), "dm"),
+        ("DM short -> the creator's pool, before every other", (0, 0, 1, 1, 1, 1, 1, NEED, 96 * MIB, 1, 1, big), "physhm"),
+        ("no creator, room -> own pool", (0, 0, 1, 1, 0, 1, 1, NEED, 96 * MIB, 1, 1, big), "own"),
+        ("no creator, exactly 32 + 48 MB -> own pool", (0, 0, 0, 0, 0, 0, 0, NEED, 0, 1, 0, 80 * MIB), "own"),
+        ("one byte less -> not the own pool", (0, 0, 0, 0, 0, 0, 0, NEED, 0, 1, 0, 80 * MIB - 1), "none"),
+        ("no creator, no room, sysflex PASS but not asked for -> the 720p tier, not the slow pool", (0, 0, 1, 1, 0, 1, 1, NEED, 96 * MIB, 1, 0, small), "720p"),
+        ("the same without the tier -> refuse", (0, 0, 1, 1, 0, 0, 0, NEED, 96 * MIB, 1, 0, small), "none"),
+        ("asked for by name -> sysflex", (0, 0, 1, 1, 0, 1, 1, NEED, 96 * MIB, 1, 1, small), "sysflex"),
+        ("asked for, budget exactly need + 16M -> sysflex", (0, 0, 1, 1, 0, 0, 0, NEED, 48 * MIB, 0, 1, small), "sysflex"),
+        ("asked for, budget short -> refuse", (0, 0, 1, 1, 0, 0, 0, NEED, 47 * MIB, 0, 1, small), "none"),
+        ("scanout, DM short -> never pooled (tier)", (1, 0, 1, 1, 1, 1, 1, NEED, 96 * MIB, 1, 1, big), "720p"),
+        ("scanout, DM short, no tier -> refuse, never pooled", (1, 0, 1, 1, 1, 0, 0, NEED, 96 * MIB, 1, 1, big), "none"),
+        ("scanout, DM fits -> DM", (1, 1, 1, 1, 1, 1, 1, NEED, 96 * MIB, 1, 1, big), "dm"),
     ]
     res = run([cs for _, cs, _ in named])
     for (name, cs, want), (got, why) in zip(named, res):
         check(got == want, f"{name}: {got} ({why})")
-    check(res[10][1] == "scanout: DirectMemory only", "scanout refusal names the rule")
+    check(res[11][1] == "scanout: DirectMemory only", "scanout refusal names the rule")
 
     # exhaustive against the model; scanout never in a pool; flags off = the old order
-    grid = [cs + (NEED, sysm) for cs in itertools.product((0, 1), repeat=7) for sysm in (0, 47 * MIB, 48 * MIB, 96 * MIB)]
+    grid = [cs + (NEED, sysm, own, slow, flex) for cs in itertools.product((0, 1), repeat=7) for sysm in (0, 47 * MIB, 48 * MIB, 96 * MIB)
+            for own in (0, 1) for slow in (0, 1) for flex in (0, 80 * MIB - 1, 80 * MIB, 300 * MIB)]
     res = run(grid)
     bad = [(cs, g) for cs, (g, _) in zip(grid, res) if g != model(*cs)]
     check(not bad, f"model agrees on {len(grid)} cases" + (f": first mismatch {bad[0]}" if bad else ""))
-    pooled_scan = [cs for cs, (g, _) in zip(grid, res) if cs[0] and g in ("sysflex", "physhm")]
+    pooled_scan = [cs for cs, (g, _) in zip(grid, res) if cs[0] and g in ("sysflex", "physhm", "own")]
     check(not pooled_scan, "a scanout is never placed in a pool (all cases)")
-    legacy = [(cs, g) for cs, (g, _) in zip(grid, res) if not cs[2] and not cs[5] and not cs[0]
+    legacy = [(cs, g) for cs, (g, _) in zip(grid, res) if not cs[2] and not cs[5] and not cs[0] and not cs[9]
               and g != ("dm" if cs[1] else "physhm" if cs[4] else "none")]
-    check(not legacy, "flags off (release): DM, else physhm when present, else refuse - the old order")
+    check(not legacy, "flags off and pool_fallback off: DM, else physhm when present, else refuse - the old order")
+    slow = [cs for cs, (g, _) in zip(grid, res) if g == "sysflex" and not cs[10]]
+    check(not slow, "the slow pool only when it is asked for (all cases)")
 
     s = subprocess.run([str(exe), "s"], capture_output=True, text=True, check=True).stdout.split()
     check(s == ["01", "10"], f"poolbig: the physhm pool as before, never a sysflex pool: {s}")
@@ -146,8 +154,8 @@ def main():
     check("np_auto_step2_defer()) {" not in m[i_pool - 400:i_pool + 60], "the old step-2 call site is replaced")
     f = m[m.find("static int mem_pool_step2(void)"):]
     f = f[:f.find("\n}\n")]
-    check("if (!mem_planner_on()) return np_auto_step2_defer();" in f, "planner off: step 2 exactly as before")
-    i_ns = f.find("if (o.where != MP_SYSFLEX) {")
+    check("if (!mem_planner_on() && !g_np_fb) return np_auto_step2_defer();" in f, "planner and pool_fallback off: step 2 exactly as before")
+    i_ns = f.find("if (o.where != MP_SYSFLEX && o.where != MP_OWN) {")
     i_fn = f.find("g_np_thread_fn = sfp_thread;")
     check(0 < i_ns < f.find("if (!np_auto_step2_defer()) return 0;", i_ns) < i_fn,
           "not sysflex: HEAD's np_auto_step2_defer (physhm or its skip STAGE line) before any sysflex set-up")

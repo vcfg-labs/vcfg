@@ -6836,13 +6836,13 @@ static void mem_plan_note(const char *where, const char *why, size_t need)
     lg("MEMPLAN canvas where=%s why=%s need=0x%zx dm_big2m=0x%zx dm_64k=0x%zx sysflex=%zuK frame %u\n", where, why, need,
        dm_avail(0x200000u), dm_avail(0x10000u), sfp_avail() >> 10, g_flips);
 }
-// CANVAS LOWMEM, the canvas groups (never the scanout) into a pool: sysflex when sysflex.ok says PASS (gpu=0) and the
-// budget holds it, else the physhm pool (np_auto_step2_defer, as before). 1 = a pool is on its way (deferred).
+// CANVAS LOWMEM, the canvas groups (never the scanout) into a pool (mp_place, sysflex.h): the creator's (np_auto_step2_defer, as
+// before), else one of the title's own process. 1 = a pool is on its way (deferred).
 static int mem_pool_step2(void)
 {
-    if (!mem_planner_on()) return np_auto_step2_defer();   // release builds: exactly as before
+    if (!mem_planner_on() && !g_np_fb) return np_auto_step2_defer();
     // pool_fallback: the kit's flag file arms the pool for every title, so g_np.on alone says nothing about a pool being
-    // there. Without BinLoader (2 of 5 beta21 starts) the armed service has failed by now: the in-process pool is next
+    // there. Without BinLoader (38 of 98 tester starts) the armed service has failed by now: the in-process pool is next
     int lost = g_np_fb && np_lost();
     if (!g_auto_canvas || (g_np.on && !lost) || g_auto_np_tried) return 0;
     int nopool = np_strike_read();
@@ -6852,20 +6852,28 @@ static int mem_pool_step2(void)
     in.sf_on = mem_on(MEM_SYSFLEX) && !nopool;
     in.sf_pass = in.sf_on && sfp_ok_read();
     in.avail.sysflex = sfp_avail();
+    in.avail.flex = np_flex_avail();
     in.physhm = !lost && !nopool && np_pool_present();
+    in.own_on = g_np_fb && !nopool && !((g_mem_struck >> MEM_SYSFLEX) & 1u);
+    in.slow_ok = in.sf_on && sfp_slow_asked();
     MpOut o = mp_place(&in);
-    if (o.where != MP_SYSFLEX) {   // the physhm pool or none: HEAD's step 2 with its STAGE lines
+    if (g_np_fb && o.where != MP_OWN && o.where != MP_PHYSHM && !nopool)
+        STAGE("safe mode frame %u: no fast pool for %s: the creator did not come, FlexibleMemory %zu MB of the %u + %u MB an own pool needs%s",
+              g_flips, g_title_id, (size_t)in.avail.flex >> 20, (unsigned)(SFP_BYTES >> 20), (unsigned)(MP_OWN_SPARE >> 20),
+              in.own_on ? "" : " (own pool struck by a crash)");
+    if (o.where != MP_SYSFLEX && o.where != MP_OWN) {   // the physhm pool or none: HEAD's step 2 with its STAGE lines
         if (!np_auto_step2_defer()) return 0;
         mem_plan_note("physhm", o.why, in.need);
         return 1;
     }
     g_sfp.src = 1;
+    g_sfp.own = o.where == MP_OWN;
     g_sfp.physhm_after = in.physhm;
     g_np_thread_fn = sfp_thread;   // g_mem_plan_str = "sysflex" only once sfp_open has the pool
     if (lost) np_rearm();
     np_auto_defer_go();
-    STAGE("safe mode frame %u: step 2 CANVAS LOWMEM -> sysflex pool (%s, fallback %s), deferring activation", g_flips,
-          o.why, in.physhm ? "physhm" : "none");
+    STAGE("safe mode frame %u: step 2 CANVAS LOWMEM -> %s pool (%s, fallback %s), deferring activation", g_flips,
+          mp_name(o.where), o.why, in.physhm ? "physhm" : "none");
     return 1;
 }
 // CANVAS LOWMEM with no pool: res_plan's lower tier, the 1280x720 generated frame with the lite layout in game
@@ -6893,7 +6901,8 @@ static int mem_tier_720(void)
 static void mem_plan_canvas_done(int np_layout)
 {
     if (!mem_planner_on()) return;
-    const char *w = np_layout ? (g_sfp.src ? (g_cv_720 ? "sysflex+720p" : "sysflex") : (g_cv_720 ? "physhm+720p" : "physhm"))
+    const char *w = np_layout ? (g_sfp.src ? (g_sfp.own ? (g_cv_720 ? "own+720p" : "own") : g_cv_720 ? "sysflex+720p" : "sysflex")
+                                           : (g_cv_720 ? "physhm+720p" : "physhm"))
                               : g_cv_720 ? "720p" : "dm";
     mem_plan_note(w, np_layout ? "canvas groups in the pool, scanout in DirectMemory" :
                      g_cv_720 ? "dm short: 720p lite" : g_cv_lite ? "dm fits (lite)" : "dm fits",
@@ -7036,7 +7045,7 @@ static void classic_memo_retry_check(void)
 {
 #ifdef VCFG_NETPOOL
     if (!g_np_fb || !classic_memo_read(g_memo_line, sizeof(g_memo_line))) return;
-    if (!gbm_memo_retry(g_memo_line, mem_on(MEM_SYSFLEX) && sfp_ok_read())) return;
+    if (!gbm_memo_retry(g_memo_line, mem_on(MEM_SYSFLEX) && sfp_slow_asked() && sfp_ok_read())) return;   // the room for an own pool does not change
     if (!classic_memo_mark('1')) return;   // cannot be marked: classic, or every start would retry
     g_memo_retry = g_np_retry = 1;
     STAGE("pool_fallback: classic-%s.auto was written without a pool and sysflex.ok says PASS -> this start tries the canvas "
@@ -9892,6 +9901,9 @@ static void own_footprint(size_t *dm, size_t *flex, size_t *sys)
     *flex = 0;
     for (int i = 0; i < FLEX_GPU_MAX; i++)
         if (g_flex_gpu_slots[i].aligned_va) *flex += g_flex_gpu_slots[i].raw_sz;
+#ifdef VCFG_NETPOOL
+    if (g_sfp.src && g_sfp.own && g_np.vg) *flex += (size_t)SFP_BYTES;   // the pool of physhm: the title's FlexibleMemory pays for it
+#endif
     *sys = g_sf_kb > 0 ? (size_t)g_sf_kb << 10 : 0u;
 }
 // POOL (design 8.1, flag pool_log): one memory state line, every 30 s on the io thread and once when the game
@@ -16800,16 +16812,16 @@ s32 attr_public __attribute__((force_align_arg_pointer)) plugin_load(s32 argc, c
     if (g_memo_wait) STAGE("memo_retry: ON");
 #endif
 #ifdef VCFG_NETPOOL
-    // pool_fallback (LOG_DIR/pool_fallback, no file or "0" = off): the in-process pool after an armed pool whose creator
+    // pool_fallback (on in every build; "0" in LOG_DIR/pool_fallback = off): the in-process pool after an armed pool whose creator
     // did not come, no scanout tried in a pool, one retry of a LOWMEM memo that was written without a pool
     {
         char t[8];
         int has = flag_fd_text(sceKernelOpen(LOG_DIR "/pool_fallback", 0, 0), t, sizeof(t));
-        g_np_fb = beta_flag_eff(has ? t : NULL, beta_default("pool_fallback"), 1);
+        g_np_fb = beta_flag_eff(has ? t : NULL, 1, 1);
 #if VCFG_DEV_REMOTE
         if (g_np_fb && has && t[0] == '2') g_np_fb = 2;   // dev build: "2" = the creator is not sent (a console with BinLoader off)
 #endif
-        if (g_np_fb) STAGE("pool_fallback: ON%s", g_np_fb == 2 ? " (test: the pool creator is not sent)" : "");
+        if (g_np_fb != 1) STAGE("pool_fallback: %s", g_np_fb == 2 ? "ON (test: the pool creator is not sent)" : "OFF (" LOG_DIR "/pool_fallback)");
     }
 #endif
 #ifdef VCFG_SCAN_TAIL_STATE

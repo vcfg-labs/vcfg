@@ -17,7 +17,7 @@ enum { SFF_TP3 = 0,   // sceKernelMtypeprotect to type 3
        SFF_N };
 #define SFF_PIECE 0x100000ull            // the small piece: 1 MB
 #define SFF_KEEP_PIECE 0x100000ull       // own: FlexibleMemory left to the title beside the piece (it is back after some ms)
-#define SFF_KEEP_POOL 0x3000000ull       // own: and beside the whole pool (48 MB; titles took up to 40 MB more after the start)
+#define SFF_KEEP_POOL 0x3000000ull       // own: and beside the whole pool (sysflex.h MP_OWN_SPARE says why)
 #define SFF_PAT 0x5AFE0000u
 typedef struct { uint64_t start, end; int prot, type, flex; } SffVq;
 typedef struct {
