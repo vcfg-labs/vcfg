@@ -45,6 +45,7 @@ foreach ($src in $sources) {
     # into bcmp, which the plugin has never imported from the firmware.
     $fileFlags = if ($src.BaseName -in 'pm4scan', 'draw_guard', 'camcb', 'gvfit', 'gvcal', 'vov') { @('-O2', '-fno-strict-aliasing') }
         elseif ($src.BaseName -in 'profile', 'profile_pairs', 'scanlog', 'gvwide', 'vnotify', 'probe_guard', 'evpack_rounds', 'plugin_common') { @('-O2', '-fno-strict-aliasing', '-fno-builtin-bcmp') }
+        elseif ($src.BaseName -eq 'gv') { @('-O2', '-fno-strict-aliasing', '-fno-builtin-bcmp', '-fno-builtin-printf') }
         else { @() }
     Run "$ll/clang.exe" ($flags + $fileFlags + @('-c', $src.FullName, '-o', $obj))
     $objects += $obj
