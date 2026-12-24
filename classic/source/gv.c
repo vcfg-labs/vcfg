@@ -738,7 +738,7 @@ static int v_stale_now(void)
 #define GVC_REQ_V_GIVEUP    16   // every decode of the velocity target failed this session (gvwalk round 2)
 #define GVC_REQ_V_BAN       32   // a gv_wide candidate failed all its decodes on real motion: store in gvcache ban list
 #define GVC_REQ_V_BAN_CLEAR 64   // every candidate was banned: clear gvcache bans and search again
-#define GVC_REQ_V_DROP     128   // a session-confirmed wide decode was revoked: clear GC.v so gvc_tick does not re-seed it
+#define GVC_REQ_V_DROP     128   // a wide decode failed the canvas check: the record goes when it is that very one (g_gvc_drop_*), so gvc_tick does not re-seed it
 static volatile uint32_t g_gvc_req = 0, g_gvc_vgood = 0, g_gvc_vbad = 0, g_gvc_zgood = 0;
 static volatile uint32_t g_gvc_known = 0xffffffffu;   // the target generation an earlier session has confirmed (gv_mvfg_known)
 static volatile uint64_t g_tr_hist = 0;   // recent informative checks (bit 0 = latest: 1 good, 0 bad)
@@ -775,6 +775,7 @@ static int gv_trust_window_ok(uint32_t inf0, uint32_t good_gen)
     return rbad * GV_TRUST_BAD_DIV <= rgood;
 }
 static volatile uint64_t g_gvc_ban_addr = 0;
+static volatile uint64_t g_gvc_drop_addr = 0; static float g_gvc_drop_dec[4];   // written before GVC_REQ_V_DROP is set
 static int g_gvc_vscore = 0, g_gvc_vtok = 0;
 static int g_camcb = 0, g_gvc_cam_dirty = 0;
 // camnet: /data/bb_probe/cam_mv (with cam_cb): the canvas builds motion vectors from the trusted camera (gvcam.h follow);
@@ -3790,6 +3791,8 @@ static void mvw_invalid(void)
     __atomic_add_fetch(&V.gen, 1u, __ATOMIC_ACQ_REL);
     V.ok = 0; V.lost++;
     __atomic_add_fetch(&V.gen, 1u, __ATOMIC_ACQ_REL);
+    g_gvc_drop_dec[0] = V.dec.ax; g_gvc_drop_dec[1] = V.dec.ay; g_gvc_drop_dec[2] = V.dec.bx; g_gvc_drop_dec[3] = V.dec.by;
+    __atomic_store_n(&g_gvc_drop_addr, a, __ATOMIC_RELEASE);
     __atomic_or_fetch(&g_gvc_req, GVC_REQ_V_DROP, __ATOMIC_ACQ_REL);
     __atomic_store_n(&g_mvw_next_req, a, __ATOMIC_RELEASE);
     V.want_scan = 1;
@@ -4995,6 +4998,7 @@ static int gvc_ban_del(uint64_t a)
 #define GVC_REQ_V_BAN 32
 #define GVC_REQ_V_BAN_CLEAR 64
 static volatile uint64_t g_gvc_ban_addr = 0;
+static volatile uint64_t g_gvc_drop_addr = 0; static float g_gvc_drop_dec[4];   // written before GVC_REQ_V_DROP is set
 #endif
 #ifndef GV_TRUST_GOOD
 static volatile uint32_t g_tr_inf = 0;
@@ -5242,6 +5246,13 @@ static void gvc_drop(const char *why)
     memset(&GC.v, 0, sizeof(GC.v)); memset(&GC.z, 0, sizeof(GC.z));
     if (g_camcb) g_gvc_cam[0] = 0;
     GC.file = 0; GC.fails = 0; GC.v_f0 = GC.v_dec = 0; GC.nban = 0;
+}
+// the decode of the record. A guess of the search that failed says nothing about another decode: 'px', tried because the file of another scene
+// size was open, wiped the '-ndc' of the right one, and the title searched anew at its next start (CUSA18723, 2026-12-24)
+static int gvc_same_dec(float ax, float ay, float bx, float by)
+{
+    if (!GC.v.dec) return ax == 1.f && ay == 1.f && bx == 0.f && by == 0.f;   // stored without a decode: plain pixels
+    return ax == GC.v.dx[0] && ay == GC.v.dx[1] && bx == GC.v.dx[2] && by == GC.v.dx[3];
 }
 static void gvc_load(void)
 {
@@ -5643,6 +5654,7 @@ static void gvc_drop_z(void)   // a seeded depth target of another scene size: n
 // another file: seeded targets of the old one are dropped, nothing is counted; everything as at the start of a session
 static void gvc_open(uint32_t size)
 {
+    int conf = GC.vconf;
     if (__atomic_load_n(&V.ok, __ATOMIC_ACQUIRE) && V.seeded) {
         __atomic_add_fetch(&V.gen, 1u, __ATOMIC_ACQ_REL);
         __atomic_store_n(&V.ok, 0, __ATOMIC_RELEASE); V.seeded = 0; V.want_scan = 1;
@@ -5655,6 +5667,15 @@ static void gvc_open(uint32_t size)
     __atomic_store_n(&g_gvc_req, 0u, __ATOMIC_RELEASE);   // they were about the old file's targets
     g_mvw_ndead = 0; g_mvw_dead_gvc = 0; g_mvw_gaveup = 0;
     gvc_load();
+    // the search went on without this record: what it tries now, not confirmed by the canvas, gives way to the decode that was
+    if (!conf && GC.v.ok && GC.v.dec && g_gvwide_fg && __atomic_load_n(&V.ok, __ATOMIC_ACQUIRE) && V.wide && !V.seeded && !V.pinned &&
+        !__atomic_load_n(&V.id, __ATOMIC_ACQUIRE) && !gvc_same_dec(V.dec.ax, V.dec.ay, V.dec.bx, V.dec.by)) {   // the same decode at a new address stays
+        __atomic_add_fetch(&V.gen, 1u, __ATOMIC_ACQ_REL);
+        __atomic_store_n(&V.ok, 0, __ATOMIC_RELEASE); V.want_scan = 1;
+        __atomic_add_fetch(&V.gen, 1u, __ATOMIC_ACQ_REL);
+        lg("gvcache: decode '%s' of %010llx was only tried so far: the stored '%s' of this scene size takes its place\n", V.dec.name,
+           (unsigned long long)V.addr, GC.v.dname);
+    }
 }
 static void gvc_scene(uint64_t now)
 {
@@ -5707,7 +5728,9 @@ static void gvc_tick(uint64_t now)
     uint32_t req = __atomic_exchange_n(&g_gvc_req, 0u, __ATOMIC_ACQ_REL);
     if (req & GVC_REQ_V_FAILED) gvc_failed(now, 0);
     if (req & GVC_REQ_Z_FAILED) gvc_failed(now, 1);
-    if ((req & GVC_REQ_V_DROP) && GC.v.ok && !gvc_odd(GC.v.w, GC.v.pitch)) {
+    if ((req & GVC_REQ_V_DROP) && GC.v.ok && !gvc_odd(GC.v.w, GC.v.pitch) &&
+        __atomic_load_n(&g_gvc_drop_addr, __ATOMIC_ACQUIRE) == GC.v.addr &&
+        gvc_same_dec(g_gvc_drop_dec[0], g_gvc_drop_dec[1], g_gvc_drop_dec[2], g_gvc_drop_dec[3])) {
         memset(&GC.v, 0, sizeof(GC.v)); GC.vconf = 0; GC.v_f0 = GC.v_dec = 0;
         if (GC.file) gvc_store("revoked decode");
     }

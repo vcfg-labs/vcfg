@@ -562,11 +562,77 @@ static void part5(void)
            "that always draws at 1600x900 keeps its one file\n");
 }
 
+// CUSA18723, 2026-12-24: the last session had another scene size, so its file is open first. The search tries 'px' meanwhile
+static void set_dec(const char *dec)   // the main record gets another decode
+{
+    static char t[1024];
+    const char *m = text_of(GMAIN), *a = strstr(m, " dec "), *e = a ? strchr(a, '\n') : NULL;
+    ASSERT(a && e);
+    snprintf(t, sizeof(t), "%.*s dec %s%s", (int)(a - m), m, dec, e);
+    fs_set(GMAIN, t);
+}
+static void guess(uint64_t addr, float ax, float ay, const char *name)   // what the search tries, no word of the canvas yet
+{
+    __atomic_add_fetch(&V.gen, 1u, __ATOMIC_ACQ_REL);
+    V.ok = 1; V.seeded = 0; V.wide = 1; V.pinned = 0; V.id = 0; V.addr = addr; V.w = 1920u; V.h = 1080u; V.hyp = 0; V.nhyp = 11;
+    memset(&V.dec, 0, sizeof(V.dec)); V.dec.ax = ax; V.dec.ay = ay; strcpy(V.dec.name, name);
+    __atomic_add_fetch(&V.gen, 1u, __ATOMIC_ACQ_REL);
+}
+static void two_files(void)   // a session at 1920x1080 whose decode is -ndc, then one at 1280x720; the next one begins
+{
+    memset(g_keep_p, 0, sizeof(g_keep_p));
+    start("CUSA00001\n");
+    feed("h-same-1920x1080"); goods();
+    ASSERT(has(GMAIN, "mv 08c2610000 ") && V.wide && !V.seeded);
+    restart("CUSA00001\n");
+    feed("h-scaled-1280x720"); idle(); feed("h-scaled-1280x720"); goods();
+    ASSERT(has(GMAIN, "last 1280") && fs_get(GSIZE));
+    set_dec("-960:-540:0:0 dn -ndc");
+    restart("CUSA00001\n");
+    idle();
+    ASSERT(GC.size == 1280u);
+}
+static void part7(void)
+{
+    // the size is told while the search has a guess: the stored decode takes its place at once
+    two_files();
+    guess(0x08c2610000ull, 1.f, 1.f, "px");
+    gvc_open(0u);
+    ASSERT(GC.v.ok && !V.ok && log_seen("takes its place"));
+    idle();
+    ASSERT(V.ok && V.seeded && V.wide && V.addr == 0x08c2610000ull && NEAR(V.dec.ax, -960.f) && !strcmp(V.dec.name, "-ndc"));
+    // the same decode at another address (a title that places its targets anew at every start) is no guess: it goes on
+    two_files();
+    guess(0x08c3610000ull, -960.f, -540.f, "-ndc");
+    gvc_open(0u);
+    ASSERT(GC.v.ok && V.ok && !V.seeded && V.addr == 0x08c3610000ull);
+    // so does one the canvas has confirmed or that is held by identity
+    for (int k = 0; k < 2; k++) {
+        two_files();
+        guess(0x08c2610000ull, 1.f, 1.f, "px");
+        if (k) V.id = 1; else GC.vconf = 1;
+        gvc_open(0u);
+        ASSERT(GC.v.ok && V.ok && !V.seeded && NEAR(V.dec.ax, 1.f));
+    }
+    // a guess the canvas refuses: the record of another decode stays and is tried next; the record's own decode goes, as before
+    for (int own = 0; own < 2; own++) {
+        two_files();
+        gvc_open(0u);
+        guess(0x08c2610000ull, own ? -960.f : 1.f, own ? -540.f : 1.f, own ? "-ndc" : "px");
+        g_mvinv_apply = 1; gv_mvfg_invalid(); g_mvinv_apply = 0;
+        ASSERT(!V.ok && (g_gvc_req & GVC_REQ_V_DROP));
+        idle();
+        ASSERT(own ? !GC.v.ok && !has(GMAIN, "mv 08c2610000 ") : GC.v.ok && has(GMAIN, "mv 08c2610000 ") && has(GMAIN, "dn -ndc"));
+        ASSERT(own || (V.seeded && NEAR(V.dec.ax, -960.f)));
+    }
+    printf("7 the file of another scene size was open first: the stored decode takes the place of a guess, and a refused guess does not wipe it\n");
+}
+
 int main(int argc, char **argv)
 {
     snprintf(g_bb_dir, sizeof(g_bb_dir), "%s", argv[1]);
     part1(); part2(); part4(); part4b(); part5();
-    part6();
+    part6(); part7();
     printf("all checks passed\n");
     return 0;
 }
