@@ -664,6 +664,15 @@ static void z_noise_set(uint64_t a, int rev)
     __atomic_or_fetch(&g_zlook_new, (1u << ZLOOK_N) - 2u, __ATOMIC_ACQ_REL);   // the copies that are known: at once
     __atomic_store_n(&g_znoise, a, __ATOMIC_RELEASE);
 }
+// a scan takes the drawn surface a. What was found out about another one (its copies, the look on its way) says nothing about this one
+static void z_noise_leave(uint64_t a)
+{
+    if (z_noise(a) || !g_znoise) return;
+    z_noise_set(0u, 0);
+    __atomic_store_n(&g_zadopt, 0u, __ATOMIC_RELEASE);
+    g_zdrop = 0;
+    g_zback = 0u;
+}
 static void z_flat(uint32_t *t, uint64_t a, int rev)
 {
     g_zflat = z_noise(a);
@@ -4567,6 +4576,7 @@ static void probe_scan(void)
         } else {
         if (!same) {
             g_zsw_addr = 0; g_zsw_n = 0; g_zsw_gen = 0;
+            z_noise_leave(z->base);
             uint32_t zg = z_write_begin();
             Z.d = S.zcap; Z.addr = z->base; Z.w = z->w; Z.h = z->h; Z.zrev = S.zrev; Z.seeded = 0; Z.id_miss = 0u;
             Z.drs_w = 0u; Z.drs_h = 0u; Z.drs_n = 0u;
@@ -6652,7 +6662,7 @@ void gv_zfg_looked(int depth, uint32_t marks, uint32_t drawn_marks, uint32_t rea
     uint64_t a = g_zlook_a;
     int match = equal >= 6u && equal * 6u >= real, other = real >= 36u && equal * 12u < real;
     g_zlook_a = 0u;
-    if (!a) return;
+    if (!a || !g_znoise) return;       // a scan has taken another drawn surface since
     g_zlook_n++;
     if (z_noise(Z.addr)) {
         if (depth && marks <= 8u && (a == Z.addr || match)) __atomic_store_n(&g_zadopt, drawn_marks <= 8u ? Z.addr : a, __ATOMIC_RELEASE);
