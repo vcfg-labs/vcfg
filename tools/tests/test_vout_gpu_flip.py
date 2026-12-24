@@ -38,6 +38,11 @@ require(r'if \(!gpu_flip\) s_rc = vout_submit_dcb\(mine, n\);', 'CPU submit when
 require(r'if \(!gpu_flip\) vr1 = vo_submit_flip_raw\(handle, \(int32_t\)flip_idx', 'CPU mid flip fallback')
 require(r'show_idx = u_idx;\s+\}\s+\}\s+if \(vr2 != 0\)\s+vr2 = vo_submit_flip_raw\(handle, \(int32_t\)show_idx',
         'CPU real flip fallback to the game buffer')
+# Every other title with a present copy (review block 4, 1): no CPU flip of the copy before the GPU has written it. The real lines of the hook.
+i = text.index('if (!g_canvas_mode && !gpu_flip && second_flip && show_idx != u_idx &&')
+if not text.index('if (!gpu_flip) s_rc = vout_submit_dcb(mine, n);') < i < text.index('if (!gpu_flip) vr1 = vo_submit_flip_raw('):
+    raise SystemExit('vout gpu flip: the wait is not between the submit and the first CPU flip')
+wait_block = text[i:text.index('\n                }', i) + len('\n                }')]
 # The gnm path recognizes game flip tails with this predicate; our placeholder must satisfy it.
 require(r"t64\[0\] == 0xC03E1000u && \(t64\[1\] >> 8\) == 0x687507u", 'gnm-path prepareFlip tail predicate')
 
@@ -52,8 +57,24 @@ extern char *strcpy(char *, const char *);
 #define PKT3(op, nbody, st) (0xC0000000u | (((uint32_t)(nbody) - 1u) << 16) | ((uint32_t)(op) << 8) | ((uint32_t)(st) << 1))
 static char g_title_id[16] = "CUSA00000";
 ''' + k_nop + '\n' + function('vout_gpu_flip_title') + '\n' + function('vout_prepare_flip_tail') + '''
+static int waits, on_time;
+static int canvas_wait_screen(uint32_t slot, uint32_t seq) { (void)slot; (void)seq; waits++; return on_time; }
+/* 0: the game's buffer alone, 1: the pair with the copy, 2: the pair with the game's buffer */
+static int shown(int canvas, int gpu, int copy, int rc)
+{
+    const int g_canvas_mode = canvas, gpu_flip = gpu; const int32_t s_rc = rc; const uint32_t slot = 1u, vf = 9u, u_idx = 0u;
+    uint32_t flip_idx = 5u, show_idx = copy ? 7u : 0u; int second_flip = 1, third_flip = 0;
+    waits = 0;
+    ''' + wait_block + '''
+    if (!second_flip) return flip_idx == 0u && show_idx == 0u && !third_flip ? 0 : -1;
+    return flip_idx != 5u ? -1 : show_idx == 7u ? 1 : 2;
+}
 int main(void)
 {
+    on_time = 1; if (shown(0, 0, 1, 0) != 1 || waits != 1) return 10;           // written in time: the pair as before
+    on_time = 0; if (shown(0, 0, 1, 0) != 0 || waits != 1) return 11;           // late: neither the mid nor the copy
+    if (shown(0, 0, 1, -1) != 0 || waits != 0) return 12;                      // refused by the GPU queue: nothing was written
+    if (shown(0, 0, 0, 0) != 2 || shown(0, 1, 1, 0) != 1 || waits != 0) return 13;   // no copy, or flips on the GPU: no wait
     if (vout_gpu_flip_title()) return 1;
     strcpy(g_title_id, "CUSA06381");
     if (!vout_gpu_flip_title()) return 2;

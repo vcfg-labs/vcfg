@@ -14922,6 +14922,13 @@ int32_t sceVideoOutSubmitFlip_hook(int32_t handle, int32_t index, uint32_t mode,
                     third_flip = 0;
                     fourth_flip = 0;
                 }
+                // 2.36 with a present copy: the DCB waits for the copy to leave the screen (WaitFlipDone). Flipped by the CPU before the
+                // GPU came to that wait it was the last picture in the queue and never left: game and GPU stood still (CUSA06381, frame
+                // 122). As the canvas above: the copy is flipped when it is written, a late one gives the game's own buffer alone.
+                if (!g_canvas_mode && !gpu_flip && second_flip && show_idx != u_idx && (s_rc != 0 || !canvas_wait_screen(slot, vf))) {
+                    flip_idx = show_idx = u_idx;
+                    second_flip = third_flip = 0;
+                }
                 int mid_again = second_flip && !third_flip && hfr_mid_refreshes() == 2u;
                 if (mid_again) mid2_flip_idx = flip_idx;
                 __atomic_store_n(&g_last_sub_mult, fourth_flip ? 4u : (third_flip || mid_again ? 3u : (second_flip ? 2u : 1u)), __ATOMIC_RELEASE);
