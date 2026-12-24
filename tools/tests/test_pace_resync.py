@@ -6,6 +6,7 @@ Step 2 (present copy): on the first pair, and after a stall that drained the fli
 of the target. The old code adopted that as g_pace_off = +1 for good: the
 game was released with real N-1 on screen instead of N-2, 20 ms of game work then waited 30 ms: 24 fps at GPU 31-32 ms.
 pace_resync.h (pace_resync_adopt) skips that gap; a counter drift (the same excess again and again) is still adopted.
+A long hitch repeats like a drift: pace_offset_too_high takes its +1 back when the screen shows the wait is too long.
 """
 import os
 import pathlib
@@ -72,8 +73,10 @@ static uint32_t cc_pending_flips(void)
 }
 static int read_flip_status(int32_t h, VoFlipStatus *s)
 {
-    /* the screen shows real N-2 (the game's buffer, same slot as the next real) until mid N-1 comes */
-    s->currentBuffer = (N >= 3 && realT[N - 2] <= now && now < midT[N - 1]) ? 0 : -1;
+    /* two slots: the real on screen until the next mid comes; N, N-2, N-4 share slot 0, N-1, N-3 slot 1 */
+    s->currentBuffer = -1;
+    for (int k = 1; k < N; k++)
+        if (realT[N - k] <= now) { if (now < midT[N - k + 1]) s->currentBuffer = k & 1; break; }
     return 0;
 }
 static uint64_t g_dbl_frames = 0;
@@ -89,6 +92,7 @@ int main(int argc, char **argv)
     if (argc > 3) { drift_from = atoi(argv[3]); drift_by = atoi(argv[4]); }
     int stall_at = argc > 5 ? atoi(argv[5]) : 121;
     int stall_every = argc > 6 ? atoi(argv[6]) : 0, slow_first = argc > 7 ? atoi(argv[7]) : 0;
+    int slow_at = argc > 8 ? atoi(argv[8]) : 1 << 30, slow_n = argc > 9 ? atoi(argv[9]) : 0;
     struct { int cnt; double own; } ph[] = { {120, 3000}, {200, 20000}, {200, 25000} };
     double gpu = 0;
     int n = 0, pend_end[3];
@@ -102,6 +106,7 @@ int main(int argc, char **argv)
             if (n + 1 == stall_at) now += 700000;
             if (stall_every && (n + 1) %% stall_every == 0) now += 150000;
             if (n < slow_first) now += 40000;
+            if (n + 1 >= slow_at && n + 1 < slow_at + slow_n) now += 90000;
             n++;
             double start = now;
             if (gpu > start) start = gpu;
@@ -138,6 +143,16 @@ int main(void)
     printf("gap:%d,%d,%d,%d,%d\n", g[0], g[1], g[2], g[3], g[4]);
     run = 0;
     printf("step1:%d\n", pace_resync_adopt(1, &run));
+    run = 0;
+    int a = pace_offset_too_high(1, 1, 1, &run), b = pace_offset_too_high(1, 1, 1, &run), c = pace_offset_too_high(1, 1, 1, &run);
+    printf("over:%d,%d,%d\n", a, b, c);
+    pace_offset_too_high(1, 1, 1, &run); pace_offset_too_high(1, 1, 1, &run);
+    a = pace_offset_too_high(1, 1, 0, &run); b = pace_offset_too_high(1, 1, 1, &run);
+    printf("again:%d,%d\n", a, b);
+    run = 9;
+    printf("never:%d,", pace_offset_too_high(0, 1, 1, &run));
+    run = 9;
+    printf("%d\n", pace_offset_too_high(1, 0, 1, &run));
     return 0;
 }
 """
@@ -145,9 +160,10 @@ int main(void)
 
 def build(old: bool) -> pathlib.Path:
     func = extract_function(MAIN_C, "static void pace_vblank_ex(")
-    if old:   # the logic before the fix: every resync is adopted
+    if old:   # the logic before the fixes: every resync is adopted, and for good
         func = re.sub(r"pace_resync_adopt\([^;]*?\)\)", "1)", func, count=1)
-        assert "pace_resync_adopt" not in func
+        func = re.sub(r"pace_offset_too_high\(.*\);", "0;", func, count=1)
+        assert "pace_resync_adopt" not in func and "pace_offset_too_high" not in func
     src = "#include <stdlib.h>\n" + HARNESS % {"FUNC": func}
     cc = shutil.which("clang") or shutil.which("cc")
     if cc is None:
@@ -243,11 +259,42 @@ class TestPaceResync(unittest.TestCase):
                         self.assertLessEqual(a["off"], 0, f"GPU {g} stall {every} slow {slow}")
                         self.assertGreaterEqual(a["fps"], b["fps"] - 0.3, f"GPU {g} stall {every} slow {slow}")
 
+    def test_a_long_hitch_does_not_hold_the_game_at_20_fps(self) -> None:
+        # PS4 Pro CUSA16579, 2026-12-24: slow frames in a row (a level appears) look like a drift, +1 was adopted and
+        # stayed for minutes: 20 fps, the pacer waited 27 ms of every frame
+        for g in (24, 26, 28, 30, 32):
+            for slow in (4, 5, 8, 20):
+                r = run(self.new, g, 2, 1 << 30, 0, 121, 0, 0, 200, slow)
+                self.assertAlmostEqual(r[2]["fps"], 30.0, delta=0.6, msg=f"GPU {g} slow {slow}")
+                self.assertLessEqual(r[2]["off"], 0, f"GPU {g} slow {slow}")
+                self.assertLessEqual(r[2]["resync"] - r[1]["resync"], 1, f"GPU {g} slow {slow}: settled")
+        self.assertLess(run(self.old, 28, 2, 1 << 30, 0, 121, 0, 0, 200, 4)[2]["fps"], 25.0)
+
+    def test_two_slots_a_large_drift_is_not_taken_back(self) -> None:
+        # pairs of another pacer count as shown but not as frames here: the offset is large and right. Real N-3 has the
+        # slot of N-1; the queue tells them apart
+        for g in (16, 24, 28, 32):
+            r = run(self.new, g, 2, 150, 100)
+            self.assertAlmostEqual(r[2]["fps"], 30.0, delta=0.6, msg=f"GPU {g}")
+            self.assertGreaterEqual(r[2]["off"], 97, f"GPU {g}")
+            self.assertEqual(r[2]["resync"], r[1]["resync"], f"GPU {g}: no cycle of taking back and adopting")
+
+    def test_a_long_hitch_on_top_of_a_drift(self) -> None:
+        for g in (26, 30, 32):
+            for by in (1, 2, 3, 5):
+                r = run(self.new, g, 2, 50, by, 121, 0, 0, 200, 8)
+                self.assertAlmostEqual(r[2]["fps"], 30.0, delta=0.6, msg=f"GPU {g} drift {by}")
+                self.assertLessEqual(r[2]["off"], by, f"GPU {g} drift {by}")
+                self.assertEqual(r[2]["to"], 0)
+
     def test_gap_or_drift_decision(self) -> None:
         out = subprocess.run([str(self.unit)], check=True, capture_output=True, text=True).stdout.split()
         self.assertEqual(out, [
             "gap:0,0,0,1,0",      # skipped 3 times, the 4th call in a row adopts (a drift repeats), then it counts again
             "step1:1",            # no present copy: unchanged
+            "over:0,0,1",         # the third wait in a row that ends with the previous real frame on screen
+            "again:0,0",          # one right wait in between starts the count again
+            "never:0,0",          # no offset to take back, or no wait
         ])
 
     def test_step_1_unchanged(self) -> None:

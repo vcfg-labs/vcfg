@@ -11573,6 +11573,7 @@ static void pace_vblank_ex(int prev2_real, int prev_real, int cur_real, int32_t 
         return;
     }
     g_pace_gap_run = 0;
+    int waited = have < target;
     if (!g_cfg.dbg_rec_shift) g_rec_shift_applied = 0;
     int do_rec_shift = (g_cfg.dbg_rec_shift && g_rec_shift_applied <= 0 && target >= 1);
     if (do_rec_shift && pace_pre && target < (int64_t)g_dbl_frames - step) {
@@ -11636,7 +11637,10 @@ static void pace_vblank_ex(int prev2_real, int prev_real, int cur_real, int32_t 
         if (read_flip_status(g_handle, &fs) == 0) {
             int late = fs.currentBuffer == cur_real ||
                        (g_opt_early && fs.currentBuffer >= g_mbase && g_last_real_buf == prev_real);
-            if (late) { g_pace_off--; g_pace_fix++; }
+            static uint32_t s_over_run = 0;
+            int prev_up = cnt == &g_reals_shown && fs.currentBuffer == prev_real && cc_pending_flips() <= PACE_OVER_PENDING;
+            int over = pace_offset_too_high(g_pace_off, waited, prev_up, &s_over_run);
+            if (late || over) { g_pace_off--; g_pace_fix++; }
         }
     }
     g_rel_t = sceKernelGetProcessTime();
