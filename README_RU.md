@@ -1,6 +1,6 @@
 # VCFG (по-русски)
 
-**Актуальный релиз: [v2.36](https://github.com/Melnikoff07/vcfg/releases/tag/v2.36) (1 ноября 2026).** Перед обновлением прочитайте примечания именно к устанавливаемой версии.
+**Актуальный релиз: [v2.36](https://github.com/vcfg-labs/vcfg/releases/tag/v2.36) (1 ноября 2026).** Перед обновлением прочитайте примечания именно к устанавливаемой версии.
 
 *Независимый любительский проект, не связан с Sony Interactive Entertainment и издателями игр. «PS4» упомянут только
 как обозначение платформы. Игры обозначены по Title ID, кода и ресурсов игр в репозитории нет.*
@@ -19,7 +19,7 @@ VCFG (vibe coded frame generator): генерация промежуточных
 - Исправления звука, памяти и падений для ряда CUSA; меню показывает фактическое состояние опций (ACTIVE / READY / INERT / LIMITED).
 - Сборка для Linux/macOS через [Docker](tools/docker-build/README.md).
 
-Установите **VCFG_v2.36.pkg** из [релиза](https://github.com/Melnikoff07/vcfg/releases/tag/v2.36).
+Установите **VCFG_v2.36.pkg** из [релиза](https://github.com/vcfg-labs/vcfg/releases/tag/v2.36).
 Старые `config-<TITLE>.ini` работают; данные адаптации `adapt-*` сбрасываются при первом запуске.
 Оставьте активным один плагин VCFG. Для **CUSA10237**, **CUSA19035**, **CUSA20133**, **CUSA15090**, **CUSA18097** и **CUSA12771** выключите VCFG: эти CUSA пока не поддерживаются (лаунчер держит их выключенными; не хватает видеопамяти для генерации кадров: пул DirectMemory заполнен при загрузке плагина).
 Полный список изменений и ограничений — в примечаниях к релизу.
@@ -32,7 +32,7 @@ VCFG (vibe coded frame generator): генерация промежуточных
 
 ## Установка
 
-1. Скачайте `VCFG_vX.pkg` из [Releases](https://github.com/Melnikoff07/vcfg/releases) и установите через GoldHEN
+1. Скачайте `VCFG_vX.pkg` из [Releases](https://github.com/vcfg-labs/vcfg/releases) и установите через GoldHEN
    Package Installer (например из `/data/pkg`).
 2. Включите **GoldHEN → Settings → Plugins**. Запустите **VCFG** с главного экрана. При старте приложение само копирует плагины в `/data/GoldHEN/plugins/`,
    делает бэкап `plugins.ini` и прописывает проверенные игры (ваши другие плагины остаются).
@@ -50,7 +50,7 @@ VCFG (vibe coded frame generator): генерация промежуточных
 
 В приложении: вкладка **04 PLUGIN** → треугольник (**debug log on**) → запустите игру и повторите проблему →
 снова в приложении кружок (**save report**). Приложите `vcfg_report.txt` (на флешке или `/data/vcfg_report.txt`
-по FTP) к [issue](https://github.com/Melnikoff07/vcfg/issues/new?template=bug_report.md).
+по FTP) к [issue](https://github.com/vcfg-labs/vcfg/issues/new?template=bug_report.md).
 
 **Бета-версии (`-beta` в номере версии):** в бете тестовые функции включены по умолчанию. Если игра вылетела или
 зависла, просто перезапустите её. VCFG сам выключит бета-эксперименты для этой игры (в `probe.log`:

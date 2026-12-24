@@ -1,6 +1,6 @@
 # VCFG
 
-**Current release: [v2.36](https://github.com/Melnikoff07/vcfg/releases/tag/v2.36) (1 November 2026).** For install and update details, use the release notes for the PKG you actually installed.
+**Current release: [v2.36](https://github.com/vcfg-labs/vcfg/releases/tag/v2.36) (1 November 2026).** For install and update details, use the release notes for the PKG you actually installed.
 
 VCFG (vibe coded frame generator): optical-flow frame generation for games on PS4 consoles running the
 GoldHEN homebrew enabler, as a GoldHEN plugin. The plugin hooks the game's frame
@@ -17,7 +17,7 @@ See [compatibility and known issues](docs/COMPATIBILITY.md) before enabling FG f
 - Audio, memory and crash fixes for multiple CUSA families; menus show effective option states (ACTIVE / READY / INERT / LIMITED).
 - Linux/macOS builds via [Docker](tools/docker-build/README.md).
 
-Install **VCFG_v2.36.pkg** from [the release](https://github.com/Melnikoff07/vcfg/releases/tag/v2.36).
+Install **VCFG_v2.36.pkg** from [the release](https://github.com/vcfg-labs/vcfg/releases/tag/v2.36).
 Existing `config-<TITLE>.ini` settings remain valid; per-title `adapt-*` data resets on first run.
 Keep only one VCFG plugin active. Disable VCFG for **CUSA10237**, **CUSA19035**, **CUSA20133**, **CUSA15090**, **CUSA18097** and **CUSA12771**, which are currently unsupported (the launcher keeps them off; they do not have enough display memory for frame generation: the DirectMemory pool is full at plugin load).
 See the release notes for the full change list and limitations.
@@ -67,7 +67,7 @@ regenerates `classic/source/shaders.h` on every build.
 
 ## Install
 
-1. Download `VCFG_vX.pkg` from [Releases](https://github.com/Melnikoff07/vcfg/releases) and install it with the
+1. Download `VCFG_vX.pkg` from [Releases](https://github.com/vcfg-labs/vcfg/releases) and install it with the
    GoldHEN Package Installer (e.g. from `/data/pkg`).
 2. Enable **GoldHEN → Settings → Plugins**. Start **VCFG** from the home screen. On start it copies the plugins to
    `/data/GoldHEN/plugins/`, backs up `plugins.ini` and maps eligible games (your other plugins are kept).
@@ -121,7 +121,7 @@ python -I tools/console.py logs
 
 In the app: tab **04 PLUGIN** → triangle (**debug log on**) → start the game and reproduce → back in the app,
 circle (**save report**). Attach `vcfg_report.txt` (USB stick, or `/data/vcfg_report.txt` over FTP) to an
-[issue](https://github.com/Melnikoff07/vcfg/issues/new?template=bug_report.md). The report holds the app version,
+[issue](https://github.com/vcfg-labs/vcfg/issues/new?template=bug_report.md). The report holds the app version,
 `plugins.ini`, firmware and game versions, settings, plugin files, an automatic summary per game and the plugin logs of
 the last two game starts. A small flight recorder (`/data/bb_probe/trace-<TITLE>.txt`: first and last 80 log lines of
 each game start) is always on, so even a report saved with the debug log off shows where a game start stopped.

@@ -2,11 +2,11 @@
 
 ## Current-release reports
 
-1. Install [v2.36](https://github.com/Melnikoff07/vcfg/releases/tag/v2.36). Keep only one VCFG plugin active.
+1. Install [v2.36](https://github.com/vcfg-labs/vcfg/releases/tag/v2.36). Keep only one VCFG plugin active.
 2. In the launcher, **04 PLUGIN → Triangle → DEBUG LOG ON**.
 3. Start the title, reach gameplay if possible and reproduce the issue.
 4. Reopen VCFG, **04 PLUGIN → Circle → save report**.
-5. Attach `vcfg_report.txt` from USB or `/data/vcfg_report.txt` over FTP to a [bug report](https://github.com/Melnikoff07/vcfg/issues/new?template=bug_report.md).
+5. Attach `vcfg_report.txt` from USB or `/data/vcfg_report.txt` over FTP to a [bug report](https://github.com/vcfg-labs/vcfg/issues/new?template=bug_report.md).
 
 Include VCFG version, CUSA ID and game update, console/firmware/GoldHEN, output resolution/HDR, Quality/Fast/Sharp and settings, reproduction steps, other plugins and whether it also happens with FG disabled. Give the game name together with its CUSA ID. A video helps for visual artifacts. Save a report before wiping settings.
 
