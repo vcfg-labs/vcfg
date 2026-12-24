@@ -35,3 +35,31 @@ static inline int pace_offset_too_high(int64_t off, int waited, int prev_on_scre
     *over_run = 0;
     return 1;
 }
+
+// The opposite error at a 60 Hz output: the offset is below zero, so the game is released one real frame early and one
+// more real frame waits in the flip queue (PS4 Pro, CUSA03173: 61 ms from the flip call to the screen instead of 32).
+// One hitch was enough (a 41 ms frame and a late one after it): the short hold of the pre-submit path ran out just
+// before the refresh and its shortfall became the offset, with nothing to take it back. When the queue still holds one
+// full pair at every call for a while, the game keeps up and can give that frame back. More than one pair is a game that
+// fills the queue by itself (three buffers, faster than its pairs): there a rise costs a generated frame.
+// A game that cannot hold the normal offset falls below zero again soon: each relapse doubles the wait before the next
+// try, and an offset that holds as long as the last wait forgets the relapses.
+// Returns 1 = raise the offset by one.
+#define PACE_DEEP_RUN     60u     // calls, one per real frame: 2 s at 30 fps
+#define PACE_DEEP_RUN_MAX 1920u   // 64 s
+typedef struct { uint32_t run, need, held; } PaceDeep;
+static inline int pace_offset_too_low(int64_t off, uint32_t pending, PaceDeep *d)
+{
+    if (d->need < PACE_DEEP_RUN) d->need = PACE_DEEP_RUN;
+    if (off >= 0) {
+        d->run = 0;
+        if (d->held < d->need && ++d->held == d->need) d->need = PACE_DEEP_RUN;
+        return 0;
+    }
+    d->held = 0;
+    if (pending != 2u) { d->run = 0; return 0; }
+    if (++d->run < d->need) return 0;
+    d->run = 0;
+    if (d->need < PACE_DEEP_RUN_MAX) d->need *= 2u;
+    return 1;
+}
