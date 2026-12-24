@@ -717,6 +717,8 @@ static void cfg_apply_live(const fg_config_t *c, const char *reason) {{
 {cfg_reload_fn}
 {np_step2_slice}
 {safe_slice}
+{AC.fn(main_c, "static const char *memo_next_name(")}
+{AC.fn(main_c, "static void memo_next_notice(")}
 {AC.fn(main_c, "static int late60_fallback_write(")}
 {ladder_part}
 {vout_fn}

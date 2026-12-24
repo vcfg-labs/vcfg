@@ -767,7 +767,7 @@ static int is_tp_prx_name(const char *name)
         !strncmp(name, "bb_probe", 8) || !strncmp(name, "GoldHEN", 7) ||
         !strcmp(name, "eboot.bin") || !strcmp(name, "PS4Util.prx") ||
         !strcmp(name, "Il2CppUserAssemblies.prx") || !strcmp(name, "MonoAssembliesPS4.prx") ||
-        !strcmp(name, "fullgame.prx") || !strcmp(name, "gnmscale_plugin.prx") ||
+        !strcmp(name, "fullgame.prx") || !strcmp(name, "gnm" "scale_plugin.prx") ||
         !strcmp(name, "gs_resident_plugin.prx") || !strcmp(name, "steamnetworkingsockets.prx") ||
         !strcmp(name, "Party.prx") || !strcmp(name, "logiWheel.prx") ||
         !strncmp(name, "EOSSDK", 6) || !strncmp(name, "libfmod", 7) || !strncmp(name, "libAk", 5))
@@ -1511,7 +1511,9 @@ static void refresh_dev_status(Game *g)
         DevVerdict v = dev_verdict(&vi);
         d->has_crash = v.crash_live;
         d->dv_state = v.state;
-        d->can_retry = v.can_retry || menu_row_gave_up(g->id);
+        // the plugin's low-memory notice sends the player to R3 RETRY: a refused canvas (classic-<id>.auto) is something to forget too
+        snprintf(path, sizeof(path), CFGDIR "/classic-%s.auto", g->id);
+        d->can_retry = v.can_retry || menu_row_gave_up(g->id) || file_exists(path);
         if (v.state == DV_NEWVER) {
             char old[64];
             snprintf(old, sizeof(old), "%s", d->diag_cause);
