@@ -277,6 +277,7 @@ static void crash_load_modules(void) {{}}
 static void crash_handlers_install(void) {{}}
 static void cfg_reload_from_disk(int init) {{ (void)init; }}
 static void safe_marker(int st) {{ (void)st; }}
+static void safe_arrived(void) {{}}
 static void tile_load(void) {{}}
 static void save_adapt_ini(void) {{}}
 static int sim_refuse_case = 0;

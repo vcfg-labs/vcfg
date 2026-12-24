@@ -679,6 +679,7 @@ static void flush_map_run(void) {{
 static void crash_load_modules(void) {{ ASSERT(!g_late60_active); }}
 static void crash_handlers_install(void) {{ ASSERT(!g_late60_active); }}
 static void safe_marker(int st) {{ (void)st; ASSERT(!g_late60_active); }}
+static void safe_arrived(void) {{ ASSERT(!g_late60_active); }}
 static void safe_state_write(int st) {{ (void)st; g_safe_state_writes++; }}
 static void tile_load(void) {{}}
 static void save_adapt_ini(void) {{}}

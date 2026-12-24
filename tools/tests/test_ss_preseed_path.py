@@ -132,8 +132,25 @@ static void start(int fg_path, int end)
     g_safe = g_safe_never = g_safe_early = g_ss_enabled = g_ss_prev_fail = g_ss_prev_took = g_ss_memo_boot = 0;
     g_ss_miss_new = g_ss_held = g_ss_asked = g_canvas_mode = 0; g_ss_prev_boot_sec = -1; logbuf[0] = 0; seen_fp = -1;
     boot(8);
-    if (end == OK && g_safe_early) { safe_marker(2); if (!g_ss_miss_new) ss_miss_drop(); }   /* frame 120 */
+    if (end == OK && g_safe_early) { safe_marker(2); safe_arrived(); if (!g_ss_miss_new) ss_miss_drop(); }   /* frame 120 */
     if (end == CRASH) put(LOG_DIR "/crash-%s.txt");
+}
+/* the player closes the game on its logos: now and then it costs nothing, only two starts in a row that did not arrive end FG */
+static void quits(void)
+{
+    fresh("CUSA99999", 0, 0);
+    for (int i = 0; i < 4; i++) {
+        start(FGP_CLASSIC, SILENT);
+        CHECK(!g_safe_never);
+        for (int k = 0; k < 3; k++) { start(FGP_CLASSIC, OK); CHECK(!g_safe_never && safe_state_read() == 1); }
+    }
+    start(FGP_CLASSIC, SILENT);
+    start(FGP_CLASSIC, SILENT); CHECK(!g_safe_never);
+    start(FGP_CLASSIC, OK); CHECK(g_safe_never && safe_state_read() == 2);
+    start(FGP_CLASSIC, OK); CHECK(g_safe_never);
+    fresh("CUSA99999", 0, 0);                       /* a game that never arrives: off at the third start, as before */
+    start(FGP_CLASSIC, SILENT); start(FGP_CLASSIC, SILENT); CHECK(!g_safe_never);
+    start(FGP_CLASSIC, SILENT); CHECK(g_safe_never);
 }
 static void preseed(const char *title, int cv)   /* cv: the canvas path, NEW or AUTO */
 {
@@ -197,7 +214,7 @@ static void memo_step(const char *title)
         }
         /* the passive start after a failed NEW: the file steps still run */
         fresh(title, 0, 1);
-        safe_state_write(1);
+        g_safe_missed = 1; safe_state_write(1);   /* the start before it did not arrive either (state 1 alone is no longer enough) */
         start(FGP_NEW, end);
         CHECK(g_ss_held);
         start(FGP_NEW, OK);
@@ -294,6 +311,7 @@ int main(void)
         start(path, OK);
         CHECK(!EARLY && !STAMP);
     }
+    quits();
     printf(fails ? "ss_preseed_path: FAILED\n" : "ss_preseed_path: OK\n");
     return fails != 0;
 }
@@ -302,6 +320,7 @@ int main(void)
 
 def main():
     pl = MAIN[MAIN.index("plugin_load(s32 argc"):]
+    assert "safe_marker(2);\n        safe_arrived();" in MAIN, "frame 120"
     marker = cut(pl, "            int st = safe_state_read();", "        }\n        g_auto_canvas = ")
     block = cut(pl, "const char *fgp_why = 0, *fgp_pin_why = 0;", "        g_fgp_want = fg_want;")
     reserve = cut(pl, "        {\n            int ss_flag = ", "#ifdef PRODIAG_ENABLED")

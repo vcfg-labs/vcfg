@@ -5331,26 +5331,37 @@ static void mem_defaults_note(void)
 // 0/none = observe, then try to take memory late; 1 = the late set-up found no free memory (a game that claims the whole
 // pool at its start), so the next start takes the memory early like a verified title; 2 = such an early start did not
 // reach frame INJECT_AFTER_FLIPS (LOG_DIR/safe-<TITLE>.boot marker left behind), so this title only gets observed.
+// A player who closes the game on its first screens leaves the same marker as a start that died. So state 1 becomes 2 only
+// when two starts IN A ROW did not arrive: an 'm' behind the digit says that the last one did not, frame 120 takes it off.
 static void safe_path(char *buf, size_t n, const char *ext) { snprintf(buf, n, LOG_DIR "/safe-%s.%s", g_title_id, ext); }
+static int g_safe_missed = 0;   // the state file has the 'm'
 static int safe_state_read(void)
 {
+    g_safe_missed = 0;
     if (strcmp(g_title_id, "CUSA07820") == 0 && g_adapt_early_crashes < 2 && !g_adapt_oom_fg_off) return 0;
-    char p[64], c = '0';
+    char p[64], c[2] = { '0', 0 };
     safe_path(p, sizeof(p), "state");
     int fd = sceKernelOpen(p, 0, 0);
     if (fd < 0) return 0;
-    if ((long)sceKernelRead(fd, &c, 1) != 1) c = '0';
+    if ((long)sceKernelRead(fd, c, 2) < 1) c[0] = '0';
     sceKernelClose(fd);
-    return c == '1' ? 1 : c == '2' ? 2 : 0;
+    g_safe_missed = c[1] == 'm';
+    return c[0] == '1' ? 1 : c[0] == '2' ? 2 : 0;
 }
 static void safe_state_write(int st)
 {
-    char p[64], c = (char)('0' + st);
+    char p[64], c[2] = { (char)('0' + st), 'm' };
     safe_path(p, sizeof(p), "state");
     int fd = sceKernelOpen(p, 0x601 /*O_WRONLY|O_CREAT|O_TRUNC*/, 0666);
     if (fd < 0) return;
-    sceKernelWrite(fd, &c, 1);
+    sceKernelWrite(fd, c, g_safe_missed ? 2 : 1);
     sceKernelClose(fd);
+}
+static void safe_arrived(void)   // frame 120: the starts that did not arrive are no longer in a row
+{
+    if (!g_safe_missed) return;
+    g_safe_missed = 0;
+    safe_state_write(1);
 }
 // The marker's one byte says what the start did: '1' = armed, 'R' = it also took the scanout_share display reserve. It
 // lives and dies with the marker, so the next start of any FG path reads it once, and a frame-120 start removes it.
@@ -13036,6 +13047,7 @@ static void vout_fg_ctx_init(uint32_t handle, int from_vout)
     if (crash_rot < 0) lg("crash rotate failed: ret 0x%x\n", (unsigned)crash_rot);
     if (!g_late60_active && g_safe_early) {
         safe_marker(2);
+        safe_arrived();
         // scanout_share: a start reached frame 120 -> the silent ends are no longer consecutive; the start that
         // wrote .miss itself keeps it (it is the one after the silent end, its frame 120 says nothing about it)
         if (!g_ss_miss_new) ss_miss_drop();
@@ -16978,7 +16990,8 @@ s32 attr_public __attribute__((force_align_arg_pointer)) plugin_load(s32 argc, c
                     }
                 }
                 safe_marker(2);
-                st = (st < 2) ? (st + 1) : 2;
+                st = st == 1 && !g_safe_missed ? 1 : (st < 2) ? (st + 1) : 2;
+                g_safe_missed = st == 1;
                 safe_state_write(st);
                 STAGE("safe mode: previous start did not reach frame %d -> advancing state to %d", INJECT_AFTER_FLIPS, st);
             }

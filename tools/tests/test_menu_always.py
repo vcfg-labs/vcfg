@@ -178,6 +178,7 @@ static void crash_load_modules(void) {}
 static void crash_handlers_install(void) {}
 static int crash_rotate_stale(void) { return 1; }
 static int safe_marker(int op) { (void)op; return 0; }
+static void safe_arrived(void) {}
 static void ss_miss_drop(void) {}
 static void classic_memo_res_check(void) {}
 static int late60_alloc_quiet_now(void) { return 1; }
