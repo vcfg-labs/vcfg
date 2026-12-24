@@ -116,6 +116,32 @@ static inline int32_t fps_lock_steer(uint64_t ready_at_us, uint64_t vblank_us, u
     return ((int32_t)(vb_us / 2u) - (int32_t)d) / 16;
 }
 
+// PAIR PHASE: a pair of 2 refreshes at >= 100 Hz has a place in the flip queue (mid_us: its generated frame comes up). A game
+// that is faster than its pairs hands them over too early: the queue holds it before the submit, or it waits by itself for a
+// buffer on screen, and all that is latency. So the player's lock holds it, after the submit, and its grid moves until
+// the submit is two refreshes ahead of mid_us, where that buffer leaves. An uneven game keeps more: spare is the least time
+// left over (need_us: what the pair takes, with the lead) of the last seconds and stays above PAIR_PHASE_SPARE_US.
+#define PAIR_PHASE_EARLY_US 1000    // a pair can start at least this much later ...
+#define PAIR_PHASE_RUN      30u     // ... so many times in a row: from here on the lock holds the game
+#define PAIR_PHASE_KEEP_US  500u    // the lock goes on while it holds the game this long
+#define PAIR_PHASE_SPARE_US 1000
+#define PAIR_PHASE_LATE_US  2000    // one long frame counts as this late at most
+typedef struct { int32_t spare; uint32_t run, known; } PairPhase;
+// One pair, at its submit. How far the grid moves, us (> 0: the game starts later).
+static inline int32_t pair_phase_step(PairPhase *p, uint64_t submit_us, uint64_t mid_us, uint32_t need_us, uint32_t vb_us)
+{
+    if (!mid_us) { p->known = p->run = 0u; return 0; }                       // the queue does not say where the pair stands
+    int32_t ahead = (int32_t)(int64_t)(mid_us - submit_us), left = ahead - (int32_t)need_us;
+    if (left < -PAIR_PHASE_LATE_US) left = -PAIR_PHASE_LATE_US;
+    if (!p->known || left < p->spare) p->spare = left;
+    else p->spare += (left - p->spare) / 64;
+    p->known = 1u;
+    int32_t room = p->spare - PAIR_PHASE_SPARE_US, early = ahead - (int32_t)(2u * vb_us);
+    if (early > room) early = room;
+    p->run = early < PAIR_PHASE_EARLY_US ? 0u : p->run < PAIR_PHASE_RUN ? p->run + 1u : p->run;
+    return room < 0 ? room / 4 : early > 0 ? early / 8 : 0;
+}
+
 // ---- shallow flip queue ----
 // With frame generation the game is handed back while up to 3-4 flips are pending (WAIT_EXIT: 3 raw at exit). When its
 // own time per frame (release -> submit, g_cpu_ema_us) stays below SHQ_ENTER_US for SHQ_DWELL real frames in a row

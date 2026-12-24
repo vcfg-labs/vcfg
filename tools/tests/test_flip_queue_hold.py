@@ -159,6 +159,52 @@ int main(void) {
             out = subprocess.run([str(exe)], check=True, capture_output=True, text=True).stdout.split()
         self.assertEqual(out, ["0", "0", "1", "0", "0", "0"])
 
+    def fast60(self, spike=None, n=2100, **kw):
+        """A game faster than 60 fps, one frame of it (900) `spike` us long. Its age per 200 frames from 1000 on, ms."""
+        r = random.Random(5)
+        tr = [(max(500, r.gauss(5000, 300)), max(500, r.gauss(2300, 100))) for _ in range(n)]
+        if spike:
+            tr[900] = (spike, tr[900][1])
+        kw = {**dict(mult=2, nmid=4, native60=1, c1=6500, tick_us=0.3), **kw}
+        r = rig.run(self.exe, 120, tr, **kw)
+        real = {f: v for f, k, v, _ in r.shown if k == 0}
+        ages = [statistics.mean(real[f] * r.vb_us / 1e3 - r.game[f][1] / 1e3 for f in range(a, a + 200) if f in real)
+                for a in range(1000, n - 200, 200)]
+        return r, ages, rig.metrics(r, 1000, n - 10)
+
+    def test_the_queue_does_not_keep_a_fast_60_game_old(self) -> None:
+        """120 Hz x2: the lock holds it after the submit, whatever came before: steady, generation switched on, a loading
+        pause, another multiplier. (Before: 40 to 50 ms for as long as the game ran.)"""
+        for vout in (0, 1):
+            for phase in (3000, 7000):
+                for name, kw in (("steady", {}), ("generation on", dict(fg_from=700)), ("a pause of 1.5 s", dict(spike=1500000)),
+                                 ("x3 -> x2", dict(mult=3, mult_at=700)), ("x4 -> x2", dict(mult=4, mult_at=700))):
+                    r, ages, m = self.fast60(vout=vout, phase_us=phase, **kw)
+                    what = f"{name}, vout {vout}, phase {phase}: {['%.1f' % a for a in ages]} {r.end}"
+                    self.assertLess(max(ages), 25.0, what)
+                    self.assertEqual(r.end["busy"], 0, what)
+                    self.assertAlmostEqual(m["fps"], 59.94, delta=0.05, msg=what)
+                    self.assertAlmostEqual(m["pics"], 119.88, delta=0.1, msg=what)
+
+    def test_a_30_fps_title_at_x4_keeps_its_hold(self) -> None:
+        for vout in (0, 1):
+            r, _, m = self.fast60(mult=4, native60=0, c3=6650, fps_lock=30, vout=vout)
+            self.assertEqual(r.end["busy"], 0, vout)
+            self.assertAlmostEqual(m["fps"], 29.97, delta=0.05, msg=vout)
+            self.assertAlmostEqual(m["pics"], 119.88, delta=0.1, msg=vout)
+
+    def test_the_hold_of_x2_ends_with_x2(self) -> None:
+        """x2 at 60 -> 120, then x4: the row of early x2 pairs is over, the game is held as if it had started at x4."""
+        for gpu in (3000, 9000):
+            tr = [(13000, gpu)] * 1300
+            kw = dict(nmid=4, native60=1, c1=6500, c3=6650, tick_us=0.3, vout=0)
+            ages = []
+            for how in (dict(mult=4), dict(mult=2, mult_at=500, mult_to=4)):
+                r = rig.run(self.exe, 120, tr, **kw, **how)
+                real = {f: v for f, k, v, _ in r.shown if k == 0}
+                ages.append(statistics.mean(real[f] * r.vb_us / 1e3 - r.game[f][1] / 1e3 for f in range(900, 1290) if f in real))
+            self.assertAlmostEqual(ages[0], ages[1], delta=1.0, msg=f"GPU {gpu}")
+
     def test_60_hz_never_waits_here(self) -> None:
         src = rig.source(ROOT)
         body = src[src.index("static uint32_t hfr_fifo_wait("):]

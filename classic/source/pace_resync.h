@@ -20,3 +20,18 @@ static inline int pace_resync_adopt(int64_t step, uint32_t *gap_run)
     *gap_run = 0;
     return 1;
 }
+
+// Slow frames in a row (a level appears) repeat like a drift, and their +1 is adopted. The screen tells: a wait that is
+// right ends when the frame before the previous one comes up. The previous one there already, wait after wait = one real
+// frame too late (CUSA16579 on a PS4 Pro: 20 fps for minutes, 27 ms of every frame in the pacer).
+// With two slots the frame two before it has the same buffer: then two pairs more are queued.
+// Returns 1 = take one off the offset.
+#define PACE_OVER_RUN     3u
+#define PACE_OVER_PENDING 2u    // at most the pair just handed over is still queued
+static inline int pace_offset_too_high(int64_t off, int waited, int prev_on_screen, uint32_t *over_run)
+{
+    if (off <= 0 || !waited || !prev_on_screen) { *over_run = 0; return 0; }
+    if (++*over_run < PACE_OVER_RUN) return 0;
+    *over_run = 0;
+    return 1;
+}

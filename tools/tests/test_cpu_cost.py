@@ -408,7 +408,7 @@ class CallSites(unittest.TestCase):
         self.assertIn("if (!g_cc_eq_vb) g_cc_monev = 0;", att)          # refused: polling as before
 
     def test_pending_flip_decisions_are_fresh_with_events(self):
-        self.assertEqual(MAIN_C.count("cc_pending_flips()"), 8)   # 7, 8: hfr_fifo_wait and slotplan_pair (feat120 PRES), fresh too
+        self.assertEqual(MAIN_C.count("cc_pending_flips()"), 9)   # 7, 8: hfr_fifo_wait and slotplan_pair (feat120 PRES), 9: the over-run rule of the pacer; fresh too
         fn = extract_function(MAIN_C, "static uint32_t cc_pending_flips(void)")
         self.assertIn("read_flip_status(g_handle, &fs)", fn)
         self.assertIn("return __atomic_load_n(&g_cur_pending_flips, __ATOMIC_ACQUIRE);", fn)
@@ -432,7 +432,7 @@ class CallSites(unittest.TestCase):
     def test_periodic_lines_use_lgd(self):
         for pre in ("LATENCY real frame", "CADENCE (vblanks", "CPU release->submit", "STAT gnm:",
                     "PASSES ms:", "PASS RAW last", "PASSES split ms", "FRAMES %u", "HOOK ms per FG", "QUEUE shallow %s",
-                    "BELOW30 %s", "CPU plugin:", "OWN fg-off:"):
+                    "BELOW30 %s", "PHASE ms per pair", "CPU plugin:", "OWN fg-off:"):
             self.assertIn('lgd("' + pre, MAIN_C, pre)
             self.assertNotIn(' lg("' + pre, MAIN_C, pre)
         lgd = extract_function(MAIN_C, "static void lgd(const char *fmt, ...)")
