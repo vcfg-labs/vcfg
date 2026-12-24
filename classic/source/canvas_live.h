@@ -2128,11 +2128,38 @@ static volatile uint32_t cv_pcw = 1u;
 static uint32_t cv_pcw_logged = 0xffffffffu, cv_pcw_glogged;
 #endif
 
+#ifdef CV_LAYER
+/* pc_layer (a source may only show the layer that belongs to the place): strength in log2 units of a source's weight, the gap in depth
+   (log2) it starts at, and over how much more it reaches the strength. /data/bb_probe/net_layer "<strength> [<gap> [<width>]]" is read every
+   2 s; 0 = off, the picture without it bit for bit */
+static volatile uint32_t cv_layer_x10 = 120u | 10u << 10 | 10u << 20;     /* tenths */
+static void cv_layer_io(void)
+{
+    static uint32_t said;
+    float a = 12.f, g = 1.f, w = 1.f;
+    FILE *f = fopen("/data/bb_probe/net_layer", "r");
+    if (f) {
+        if (fscanf(f, "%f %f %f", &a, &g, &w) < 1 || !(a >= 0.f && a <= 30.f)) a = 12.f;
+        if (!(g >= 0.f && g <= 10.f)) g = 1.f;
+        if (!(w >= .1f && w <= 10.f)) w = 1.f;
+        fclose(f);
+    }
+    uint32_t v = (uint32_t)(a * 10.f + .5f) | (uint32_t)(g * 10.f + .5f) << 10 | (uint32_t)(w * 10.f + .5f) << 20;
+    __atomic_store_n(&cv_layer_x10, v, __ATOMIC_RELEASE);
+    if (v != said) lg("CANVAS: net layer rule (net_layer): strength %.1f, from a gap of %.1f, over %.1f%s\n", (double)a, (double)g, (double)w,
+                      v & 1023u ? "" : ": off");
+    said = v;
+}
+#endif
+
 static void canvas_flags_io(void)
 {
     uint64_t now = sceKernelGetProcessTime();
     if (cv_gmv_flags_t && now - cv_gmv_flags_t < 2000000u) return;
     cv_gmv_flags_t = now;
+#ifdef CV_LAYER
+    cv_layer_io();
+#endif
     uint32_t v = CV_GMV_FLAGS_DEFAULT;
     int from_file = 0;
     FILE *f = fopen("/data/bb_probe/gmv_flags", "r");
@@ -3680,6 +3707,9 @@ static uint32_t canvas_build_locked(uint32_t **out, uint64_t B, const uint64_t *
     uint32_t look_t[2][8] = { { 0 } };
     uint32_t *zf = t + CV_ZFLAGS / 4u;
     zf[0] = zf[1] = zf[2] = zf[3] = 0;
+#ifdef CV_LAYER
+    memset(t + CV_LAYER / 4u, 0, 16u);   /* off in every order but the net's (C2 runs pc_l5 too) */
+#endif
     if (gv_zfg_on() && gv_zfg_target(t + CV_ZTEX / 4u, &zaddr, &zbytes, &zrev, &zgen)) {
         uint32_t c2prev = 0u;
 #if CV_C2
@@ -3966,6 +3996,17 @@ static uint32_t canvas_build_locked(uint32_t **out, uint64_t B, const uint64_t *
             if (gov_gather) pcmode = 0;
             uint32_t *pf = t + CV_PTABLE / 4u;
             pf[0] = pcmode; pf[1] = (fl >> 5) & 3u; pf[2] = pf[3] = 0;
+#ifdef CV_LAYER
+            if (pcmode && n_mids_out == 1u) {   /* the layers are those of t = 1/2. pc_out_t reads the same logits for another t, where another
+                                                   surface may be seen: with them it drew hard dashes along edges instead of a soft ghost */
+                uint32_t lx = __atomic_load_n(&cv_layer_x10, __ATOMIC_ACQUIRE);
+                uint32_t gap = lx >> 10 & 1023u, wid = lx >> 20;
+                float amt = (float)(lx & 1023u) * .1f;
+                memcpy(t + CV_LAYER / 4u, &amt, 4);
+                t[CV_LAYER / 4u + 1u] = (4u * gap + wid) * 1024u / 40u;        /* a quarter of the strength from here on, */
+                t[CV_LAYER / 4u + 2u] = (4u * gap + 3u * wid) * 1024u / 40u;   /* all of it from here on (log2 x 1024) */
+            }
+#endif
 #if CV_WIDE
             if (cv_mv_wide) {   /* F4: pcnet._vel decodes this frame: target size / display per axis (as gmv_splat_w) */
                 const uint32_t t2 = t[(CV_GTABLE + 32u) / 4u + 2u];

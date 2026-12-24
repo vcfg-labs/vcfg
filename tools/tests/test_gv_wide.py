@@ -755,17 +755,20 @@ B22_HFR_NEW_SHADERS = {
     "flow_t_y", "gather_t_y", "gather_t_720_y",
     "flow_t_clear",
     "pc_still", "pc_out_t", "pc_out_t_720",   # the net's frame at 1/3, 2/3, 1/4, 3/4
+    "pc_range", "pc_layer",                   # a source may only show the layer that belongs to the place
 }
 B22_NEW_DEFS = {
     "CV_LOWBIT", "CV_INT8W", "CV_FT_VBUF", "CV_FT_CTRL", "CV_FT_MID0", "CV_FT_MID1",
     "CV_FLOW_T_PASS", "CV_GATHER_T_PASS", "CV_FLOW_T_CLEAR_PASS", "CV_FT_KEY_BYTES", "CV_FT_BUF_BYTES",
     "CV_PC_STILL_PASS", "CV_PC_OUT_T_PASS",
+    "CV_LAYER",     # pc_layer's parameters, the last 16 bytes of the table
 }
 # word hashes of the shaders changed since 36c863fa: 2.37-beta22, head 3b6beaa + review round 4; a mismatch = regenerated
 # or edited shader: update the pin together with the reason
 # renewed for the specks in moving branches: the still-overlay rule (gmv flags bit 8) acts only where still_history4 proves
 # a still overlay. The 8 forms of pc_out / gmv_gather / c2_out, screen_gather and tr_gather_fast (+ _720), zero_q, tr_mix_mask
 # depth_near renewed: a cell with a word outside 0..1 is marked with 1
+# pc_l5 added: the logits minus the penalties of pc_layer (strength 0: the same bits, test_net_layer)
 B22_CHANGED_SHADERS = {
     "block0_down0": "98d915691397", "block1_down0": "eea61093fcc4", "block1_down1": "08be4514d2eb",
     "block1_head": "57c1b1b9a31a", "block1_res0": "25737bf73af3", "block1_res1": "70304b394c7d",
@@ -781,7 +784,7 @@ B22_CHANGED_SHADERS = {
     "c2_out_720": "12de10c3c6a0", "depth_near": "c59a0a52866a", "gmv_gather": "0d035dcbfe9d",
     "gmv_gather_720": "41c93c9b93fa", "gmv_resolve": "53a2ce8b9dd5", "gmv_splat": "f4e9063af35d",
     "gmv_splat_w": "c8a14c9c0081", "hud_anchor": "708abc945646", "pc_cell": "4b88e96f4c01", "pc_feat": "8cd6c8795c71",
-    "pc_feat_y": "fc47e693937e", "pc_out": "0de1e10c8dd3", "pc_out_720": "1d30523281fd",
+    "pc_feat_y": "fc47e693937e", "pc_l5": "791931d738db", "pc_out": "0de1e10c8dd3", "pc_out_720": "1d30523281fd",
     "pc_out_720_y": "da1766fa84bf", "pc_out_y": "a9ce82156dea", "screen_gather": "55e605908397",
     "screen_gather_720": "c1b19a63f2d4", "tr_gather_fast": "90f6b0deb7ad", "tr_gather_fast_720": "6a54e95c08c2",
     "tr_mix_mask": "4cce7d2127c3", "zero_q": "802bd74a048c",
@@ -789,7 +792,16 @@ B22_CHANGED_SHADERS = {
 B22_CHANGED_DEFS = {
     "CV_720_COUNT", "CV_CODE_ALL_BYTES", "CV_CODE_HY_BYTES", "CV_COUNT", "CV_DEPTH_A_OFFSET",
     "CV_DEPTH_B_OFFSET", "CV_HY_COUNT", "CV_PC_WB_PCL_OFFSET", "CV_POOL_BYTES", "CV_TABLE_BYTES",
+    "CV_PC_COUNT", "CV_PC_WAIT",     # + pc_range, pc_layer in the net's order
 }
+
+
+def old_order(plan: str, tab: str) -> str:
+    """An order of passes as before pc_range and pc_layer: without the two, every later index 2 less"""
+    names = re.findall(PASS_RE, block(plan, "cv_pass[]"))
+    at = [i for i, x in enumerate(names) if x[0] in ("pc_range", "pc_layer")]
+    return re.sub(r"(?<=[ {,])\d+(?=[ ,])", lambda m: m[0] if int(m[0]) < at[0] else str(int(m[0]) - 2),
+                  re.sub(rf" {at[0]}, {at[1]},", "", block(plan, tab)))
 
 
 def b22_post_ownflow_delta(plan_cur: str, sh_cur: dict) -> tuple:
@@ -812,10 +824,11 @@ def b22_post_ownflow_delta(plan_cur: str, sh_cur: dict) -> tuple:
     assert set(dc) - set(db) == B22_NEW_DEFS and not (set(db) - set(dc)), (set(dc) - set(db), set(db) - set(dc))
     chg_defs = {k for k in db if db[k] != dc[k]}
     assert chg_defs == B22_CHANGED_DEFS, (chg_defs ^ B22_CHANGED_DEFS)
-    for b in ("static const uint8_t cv_mv_order[]", "static const uint8_t cv_pc_order[]",
-              "static const uint8_t cv_c2_order[]", "static const uint32_t cv_pc_buf[][2]",
-              "static const uint32_t cv_pc_buf_pcl[][2]"):
+    for b in ("static const uint32_t cv_pc_buf[][2]", "static const uint32_t cv_pc_buf_pcl[][2]"):
         assert block(plan_b, b) == block(plan_cur, b), b
+    # pc_range and pc_layer stand between pc_feat and pc_l1 (their two indices: so all later ones are 2 more), nothing else moved
+    for b in ("static const uint8_t cv_mv_order[]", "static const uint8_t cv_pc_order[]", "static const uint8_t cv_c2_order[]"):
+        assert block(plan_b, b) == old_order(plan_cur, b), b
     d_head = defines(git_show("classic/source/canvas_plan.h", "ca09fce"))
     assert dc["CV_POOL_BYTES"] == d_head["CV_POOL_BYTES"], (dc["CV_POOL_BYTES"], d_head["CV_POOL_BYTES"])
     assert u(dc["CV_TABLE_BYTES"]) <= 0xE80, dc["CV_TABLE_BYTES"]

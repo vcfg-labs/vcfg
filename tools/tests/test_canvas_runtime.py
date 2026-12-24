@@ -70,7 +70,8 @@ static void free_dm_block(void **p,long *a,size_t *b,const char *tag) {
 typedef struct { int dummy; } FILE;
 static unsigned flags_file[7], flags_n=3; static int flags_have;
 static FILE dummy_file;
-static FILE *fopen(const char *path,const char *mode) { (void)path;(void)mode; return flags_have ? &dummy_file : 0; }
+static int layer_file(const char *p) { int n=0; while (p[n]) n++; return n>9 && p[n-9]=='n' && p[n-8]=='e' && p[n-7]=='t' && p[n-1]=='r'; }   /* net_layer: three floats, read by test_net_layer */
+static FILE *fopen(const char *path,const char *mode) { (void)mode; return flags_have && !layer_file(path) ? &dummy_file : 0; }
 static int fclose(FILE *f) { (void)f; return 0; }
 static const char *pcl_file_word="";   /* /data/bb_probe/canvas_pcl content for canvas_pcl_flag */
 static char *fgets(char *s,int n,FILE *f) {
@@ -280,6 +281,7 @@ static int pcl_checks(uint32_t *tail, uint64_t b, uint64_t mid) {
     d=0; n=canvas_build(&d,b,mid,1920,8,1,201,33333,1,1,15,tail);
     t=(uint32_t *)(ctl+CV_SLOT_BYTES);
     CHECK(n && t[CV_PTABLE/4u]==1 && t[60]==0 && t[61]==0 && count_dispatch(d,n,&fc)==CV_PC_COUNT);
+    { float f=12.f; uint32_t u; memcpy(&u,&f,4); CHECK(t[CV_LAYER/4u]==u && t[CV_LAYER/4u+1u]==1280u && t[CV_LAYER/4u+2u]==1792u); }   /* the layer rule at x2 */
     CHECK(t[(CV_PTABLE+32u)/4u]==(uint32_t)((pool+CV_PCL_PC_LG0_OFFSET)>>8) && t[40]==(uint32_t)((pool+CV_PCL_GMV_MASK_OFFSET)>>8));
     finish(201,0.f);
     /* no game vectors: no generated frame */
@@ -309,14 +311,18 @@ static int pcl_checks(uint32_t *tail, uint64_t b, uint64_t mid) {
     d=0; n=canvas_build(&d,b,mid,1920,8,3,205,33333,1,1,15,tail);
     CHECK(n);
     finish(205,3.f);
+    /* x3: the net, but not the layer rule: pc_layer judges t = 1/2 (test_net_layer) */
+    { uint64_t m2[2]={mid,mid}; uint32_t mi[2]={15u,15u};
+      d=0; n=canvas_build_multi(&d,b,m2,2u,1920,8,0,206,33333,1,1,mi,tail); t=(uint32_t *)ctl;
+      CHECK(n && t[CV_PTABLE/4u]==1 && !t[CV_LAYER/4u]); finish(206,0.f); }
     /* ring (4): A = the game's previous buffer, no retain_b, no Y variants */
     g_cv_720=0; g_cv_lite=4; g_pre_work_sz=CV_PCL_POOL_RING; g_ngame=3; g_buf[1]=0x127000000ull; g_buf[2]=b;
     static const uint32_t r3[6]={0,1,2,0,1,2};
     ring(r3,6);
-    d=0; n=canvas_build(&d,b,mid,1920,8,0,206,33333,1,1,15,tail);
+    d=0; n=canvas_build(&d,b,mid,1920,8,0,207,33333,1,1,15,tail);
     t=(uint32_t *)ctl;
     CHECK(n && count_dispatch(d,n,&fc)==CV_PC_COUNT-1u && fc==code+cv_pass[0].offset && ((t[1]>>20)&63u)==10u);
-    finish(206,0.f);
+    finish(207,0.f);
     g_cv_720=0; g_cv_lite=0; g_cv_flex=0; g_ngame=2; g_pre_work_sz=CV_POOL_BYTES; cv_initialized_pool=0; zfg_mode=0; mvfg_mode=0;
     return 0;
 }

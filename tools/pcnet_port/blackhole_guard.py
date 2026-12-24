@@ -190,6 +190,8 @@ def run_guard(gen, work):
             vsharp(pt + 128 + 16 * j, o, b)
         if 'CV_PC_WB' in d:
             vsharp(d['CV_PC_WB'], d['CV_WEIGHT_OFFSET'] + d['CV_PC_WB_VQ_OFFSET'], d['CV_PC_WB_BYTES'])
+        if 'CV_LAYER' in d:      # pc_layer on, as canvas_live.h's default
+            table[d['CV_LAYER'] // 4:d['CV_LAYER'] // 4 + 3] = [np.float32(12).view(np.uint32), 1280, 1792]
         # pc_out logits textures live in TID slots we can reuse when running pc_order (flow/mask/edge_guide unused by pc_out)
         pc_b = man['pc_buffers']
         for j, tid_k in enumerate(('flow', 'ga4', 'gb4')):

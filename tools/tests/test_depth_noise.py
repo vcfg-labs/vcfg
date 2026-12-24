@@ -358,6 +358,7 @@ static int play(int n, uint64_t a)
 }
 // the frame of table t; keep: this depth and no other; size of A and B; g_part: the walk was cut off
 static int g_normal, g_part;   // the game draws with normal Z
+static uint64_t g_move;       // the title draws here now, not at A, and reads no copy of it
 static void scan(const char *t, uint64_t keep, uint32_t w, uint32_t h)
 {
     const tab_t *q = tab(t);
@@ -365,6 +366,8 @@ static void scan(const char *t, uint64_t keep, uint32_t w, uint32_t h)
     for (uint32_t k = 0; k < q->n; k++) {
         row_t r = q->r[k];
         if (keep && r.depth && r.base != keep) continue;
+        if (g_move && r.depth && r.base == A) r.base = g_move;
+        if (g_move && r.depth && r.base == B) continue;
         if (w && (r.base == A || r.base == B)) { r.w = (uint16_t)w; r.h = (uint16_t)h; }
         one_row(&r, q->draws + q->disp);
         pm4_rt_t *z = &g_scan.rt[g_scan.nrt - 1u];
@@ -427,6 +430,16 @@ int main(int argc, char **argv)
     for (int i = 0; i < 3; i++) scan(K, A, 0, 0);
     clean_are(B, 0); ASSERT(!play(1500, 0) && Z.addr == A && gv_zfg_flat()); feed(K); ASSERT(play(60, B));
     printf("ok   another view or an old frame is never the target, a copy that stops to be one goes, one that only old scans show is forgotten\n");
+
+    // the title draws somewhere else from now on, and a scan takes that: it is not held against the words of the old address
+    g_copy = 0; clean_are(0, 0); start("CUSA00001\n"); feed(K); ASSERT(!play(200, 0) && Z.addr == A && gv_zfg_flat());
+    g_move = A + 0x400000u; clean_are(g_move, 0);
+    for (int i = 0; i < 6 && Z.addr != g_move; i++) { scan(K, 0, 0, 0); play(6, 0); }
+    ASSERT(Z.addr == g_move && !gv_zfg_flat());
+    for (int i = 0; i < 40; i++) { ASSERT(!play(120, 0) && Z.addr == g_move && !gv_zfg_flat() && !g_znoise); if (i % 8 == 0) scan(K, 0, 0, 0); }
+    goods(); ASSERT(has(hex(g_move)) && !has("not "));
+    g_move = 0;
+    printf("ok   another drawn surface found by a scan: it stays, nothing of the old one is held against it\n");
 
     // a good target whose memory holds something else for a while (loading, a film, a menu): no copy takes its place, it comes back
     g_copy = B; clean_are(A, B); start("CUSA00001\n"); feed(K); ASSERT(!play(120, 0) && Z.addr == A && ZP.ok);
