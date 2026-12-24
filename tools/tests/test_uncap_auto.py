@@ -995,7 +995,7 @@ static void l_flip(void)
         g_cfg.uncap_auto = 1; secs(9, 46); CHECK(row_ok(1, ON), "neo %d: live", neo);
     }
     /* places to search as well: that goes on as before, and "it works" is only said above 33.5 */
-    clean(3, 1); g_game_flip_rate = 1; start(); secs(9, 30); CHECK(row_ok(1, "measuring the game, play on a minute"), "the search"); play(60); start(); CHECK(told() == 1, "and its trial"); play(60); CHECK(now().pick == 0 && row_ok(1, ON), "%s", fs_get(REC));
+    clean(3, 1); g_game_flip_rate = 1; start(); secs(9, 30); CHECK(row_ok(1, "measuring the game, play on a minute"), "the search"); play(60); start(); CHECK(told() == 1, "and its trial"); secs(9, 60); CHECK(g_ua_trying && row_ok(1, "testing, play on for about a minute"), "60 fps in a menu is no verdict"); play(60); CHECK(now().pick == 0 && row_ok(1, ON), "%s", fs_get(REC));
 }
 
 int main(int argc, char **argv)
