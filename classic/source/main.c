@@ -2628,6 +2628,14 @@ static uint32_t rcas_precise_flag(uint32_t rcas_flags)
     return rcas_flags;
 }
 
+// The bytes of a picture of the game, for the colour-buffer flush before our passes read it. A tiled one covers whole macro tiles,
+// and on a PS4 Pro these are 256 x 128 (neo_tiled_scan_bytes): with rows on 16 the bottom of the picture was left out there.
+static uint32_t pic_flush_bytes(uint32_t pitch, uint32_t h, uint32_t tidx)
+{
+    if (tidx == 8u) return pitch * ((h + 15u) & ~15u) * 4u;
+    return g_t_is_neo ? ((pitch + 255u) & ~255u) * ((h + 127u) & ~127u) * 4u : pitch * ((h + 63u) & ~63u) * 4u;
+}
+
 // 1.4: Native post-processing pass on T#cur only (when FrameGen is OFF or inert due to resolution / 60fps / no mbuf).
 // Keeps L3+R3 menu, corner FPS overlay, and Enhance AA + RCAS working in ANY game without locking to 30 fps!
 static uint32_t build_dcb_post8(uint32_t *p0, uint64_t C, uint32_t w, uint32_t h, uint32_t pitch, uint32_t tidx,
@@ -13734,8 +13742,8 @@ static int32_t flip_inner_ex(int has_wl, uint32_t workload, uint32_t count, void
                     }
                     if (!cv_built && cv_osd_pipeline_ok()) {
                         OsdPic o = osd_picture((int32_t)handle, index);
-                        uint32_t px = o.pitch * ((o.h + 15u) & ~15u);
-                        n = build_dcb_canvas_osd(&mine, o.va, o.w, o.h, o.pitch, tile_idx_now(), px * 4u, slot, g_flips, tail64);
+                        uint32_t tidx = tile_idx_now();
+                        n = build_dcb_canvas_osd(&mine, o.va, o.w, o.h, o.pitch, tidx, pic_flush_bytes(o.pitch, o.h, tidx), slot, g_flips, tail64);
                     }
                 } else if (can_fg8 && want_fg) {
                     g_inert_reason[0] = 0;
@@ -13915,7 +13923,7 @@ static int32_t flip_inner_ex(int has_wl, uint32_t workload, uint32_t count, void
                         g_lt_tail_dw = tail_dw;   // DCB2 must leave room for the game's flip packet
                     }
                     n = build_dcb_flow8(mine, g_buf[g_prev_idx], g_buf[index], g_buf[mi1], g_buf[mi2], g_pitch,
-                                        tidx, px * 4, slot, g_flips, tail64, (int32_t)handle, mi1, mi2,
+                                        tidx, pic_flush_bytes(g_pitch, g_bh, tidx), slot, g_flips, tail64, (int32_t)handle, mi1, mi2,
                                         t1_q16, t2_q16, two_mids, force_repeat, pcopy ? g_buf[ci] : 0ull, ci);
                     g_lt_req = 0;
                     if (g_is_neo > 0 && __atomic_load_n(&g_pro_try_active, __ATOMIC_ACQUIRE) && n > 0) {
@@ -13927,9 +13935,8 @@ static int32_t flip_inner_ex(int has_wl, uint32_t workload, uint32_t count, void
                 } else if (!g_canvas_mode && (g_inject_on == 8 || osd_only) && g_sh8_ok && osd_fits()) {
                     // 1.4: Native / Post-only path (FG off in menu, or 60fps game): draw OSD menu/overlay + RCAS/Enhance on cur.
                     OsdPic o = osd_picture((int32_t)handle, index);
-                    uint32_t px = o.pitch * ((o.h + 15u) & ~15u);
                     uint32_t tidx = tile_idx_now();
-                    n = build_dcb_post8(mine, o.va, o.w, o.h, o.pitch, tidx, px * 4, slot, g_flips, tail64);
+                    n = build_dcb_post8(mine, o.va, o.w, o.h, o.pitch, tidx, pic_flush_bytes(o.pitch, o.h, tidx), slot, g_flips, tail64);
                 } else if ((g_inject_on == 4 || g_inject_on == 6 || g_inject_on == 7) && g_prev_idx < game_idx_end() && mbufs_ready(handle)) {
                     uint32_t px = g_pitch * ((g_bh + 15u) & ~15u);
                     uint32_t mi = (uint32_t)g_mbase + (g_flips % (uint32_t)g_nmid);
@@ -14737,8 +14744,8 @@ int32_t sceVideoOutSubmitFlip_hook(int32_t handle, int32_t index, uint32_t mode,
                 }
                 if (!cv_built && cv_osd_pipeline_ok()) {
                     OsdPic o = osd_picture(handle, u_idx);
-                    uint32_t px = o.pitch * ((o.h + 15u) & ~15u);
-                    n = build_dcb_canvas_osd(&mine, o.va, o.w, o.h, o.pitch, tile_idx_now(), px * 4u, slot, vf, k_nop64_pkt);
+                    uint32_t tidx = tile_idx_now();
+                    n = build_dcb_canvas_osd(&mine, o.va, o.w, o.h, o.pitch, tidx, pic_flush_bytes(o.pitch, o.h, tidx), slot, vf, k_nop64_pkt);
                 }
             } else if (can_fg8 && want_fg) {
                 g_inert_reason[0] = 0;
@@ -14806,7 +14813,7 @@ int32_t sceVideoOutSubmitFlip_hook(int32_t handle, int32_t index, uint32_t mode,
                     }
                 }
                 n = build_dcb_flow8(mine, g_buf[g_prev_idx], g_buf[u_idx], g_buf[mi1], g_buf[mi2], g_pitch,
-                                    tidx, px * 4u, slot, vf, k_nop64_pkt, handle, mi1, mi2,
+                                    tidx, pic_flush_bytes(g_pitch, g_bh, tidx), slot, vf, k_nop64_pkt, handle, mi1, mi2,
                                     t1_q16, t2_q16, two_mids, force_repeat, pcopy ? g_buf[ci] : 0ull, ci);
                 if (g_is_neo > 0 && __atomic_load_n(&g_pro_try_active, __ATOMIC_ACQUIRE) && n > 0) {
                     wd_mid = g_buf[mi1];
@@ -14816,9 +14823,8 @@ int32_t sceVideoOutSubmitFlip_hook(int32_t handle, int32_t index, uint32_t mode,
                 second_flip = 1;
             } else if (!g_canvas_mode && (g_inject_on == 8 || osd_only) && g_sh8_ok && osd_fits()) {
                 OsdPic o = osd_picture(handle, u_idx);
-                uint32_t px = o.pitch * ((o.h + 15u) & ~15u);
                 uint32_t tidx = tile_idx_now();
-                n = build_dcb_post8(mine, o.va, o.w, o.h, o.pitch, tidx, px * 4u, slot, vf, k_nop64_pkt);
+                n = build_dcb_post8(mine, o.va, o.w, o.h, o.pitch, tidx, pic_flush_bytes(o.pitch, o.h, tidx), slot, vf, k_nop64_pkt);
             } else {
                 pyr_cache_invalidate();
             }
