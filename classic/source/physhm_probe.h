@@ -1552,17 +1552,17 @@ static long ph_syscall_raw(long n, long a1, long a2, long a3, long a4, int *err)
     return rax;
 }
 
-// Stage D (D3) only: six arguments (sendto needs r8/r9). SIGSYS and SIGPIPE ignored around the call: an unknown
-// syscall gives ENOSYS, a write to a closed socket gives EPIPE; neither raises a signal the crash handler would take.
+// Six arguments (sendto needs r8/r9). SIGSYS ignored around the call: an unknown syscall gives ENOSYS, not a signal the crash
+// handler would take. SIGPIPE is not touched: the action belongs to the whole process, a poll here lasts up to seconds, and
+// putting "the old one" back would undo a handler that the game has set meanwhile. Every send has MSG_NOSIGNAL and its
+// socket SO_NOSIGPIPE, so a closed connection gives EPIPE anyway.
 static long ph_syscall6(long n, long a1, long a2, long a3, long a4, long a5, long a6, int *err)
 {
-    OrbisSigaction ign, old_sys, old_pipe;
+    OrbisSigaction ign, old_sys;
     memset(&ign, 0, sizeof(ign));
     memset(&old_sys, 0, sizeof(old_sys));
-    memset(&old_pipe, 0, sizeof(old_pipe));
     ign.sa_handler = (void (*)(int, void *, void *))(uintptr_t)1;   // SIG_IGN
     int s1 = sigaction(12 /*SIGSYS*/, &ign, &old_sys) == 0;
-    int s2 = sigaction(13 /*SIGPIPE*/, &ign, &old_pipe) == 0;
     long rax = n, rdi = a1, rsi = a2, rdx = a3;
     register long r10 __asm__("r10") = a4;
     register long r8 __asm__("r8") = a5;
@@ -1572,7 +1572,6 @@ static long ph_syscall6(long n, long a1, long a2, long a3, long a4, long a5, lon
                          : "+a"(rax), "=q"(cf), "+D"(rdi), "+S"(rsi), "+d"(rdx), "+r"(r10), "+r"(r8), "+r"(r9)
                          :
                          : "rcx", "r11", "memory", "cc");
-    if (s2) sigaction(13, &old_pipe, NULL);
     if (s1) sigaction(12, &old_sys, NULL);
     if (cf) { *err = (int)rax; return -1; }
     *err = 0;

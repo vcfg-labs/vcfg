@@ -1268,6 +1268,12 @@ def static_checks():
     assert n6 == {6, 92, 97, 98, 105, 118, 133, 134, 209}, n6
     assert set(int(n) for n in re.findall(r"ph_syscall6\(\s*(\d+)", send)) == n6, "socket syscalls only in the send"
     assert re.search(r"133, s, [^;]*0x20000\s*,\s*0, 0, &err\)", send) and "sa.addr[0] = 127; sa.addr[3] = 1;" in send
+    # the process' SIGPIPE action is not ours to swap for the time of a poll; no send may raise it instead (here and in updnotice.h)
+    s6 = between(code, "static long ph_syscall6(", "\n}\n")
+    assert "sigaction(12" in s6 and "sigaction(13" not in s6
+    for t in (code, (SRC / "updnotice.h").read_text(encoding="utf-8")):
+        sends = re.findall(r"ph_syscall6\(133,[^\n]*", t)
+        assert len(sends) == 1 and " 0x20000 " in sends[0] and "105, s, 0xffff, 0x0800 " in t, sends   # MSG_NOSIGNAL, SO_NOSIGPIPE
     assert "sceNet" not in code and "socket(" not in code.replace("ph_ps4_send_local", ""), "no libSceNet / libkernel socket import"
     assert "g_ph_stage_d ? PH_D_LINES : PH_LINES_MAX" in code
     assert "#include \"physhm_shader.h\"" in PH_H
