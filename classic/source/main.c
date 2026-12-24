@@ -13330,9 +13330,15 @@ static int32_t gnm_submit_and_flip_raw(int has_wl, uint32_t workload, uint32_t c
     return r;
 }
 
+// Threads inside flip_inner_ex: another thread that flips by VideoOutSubmitFlip meanwhile goes past our part of a frame. Both hooks use
+// the same places in the GPU's memory and one set-up at frame 120, and one call here can outlast the 250 ms rule there (that set-up, a
+// full flip queue).
+static volatile int g_gnm_flip_in;
+static void gnm_flip_out(const int *in) { (void)in; __atomic_sub_fetch(&g_gnm_flip_in, 1, __ATOMIC_SEQ_CST); }
 static int32_t flip_inner_ex(int has_wl, uint32_t workload, uint32_t count, void *dcb[], uint32_t *dcbSz, void *ccb[], uint32_t *ccbSz, uint32_t handle, uint32_t index, uint32_t flipMode, int64_t flipArg)
 {
     RS_HOOK_SCOPE(1);
+    __attribute__((cleanup(gnm_flip_out), unused)) const int in = __atomic_add_fetch(&g_gnm_flip_in, 1, __ATOMIC_SEQ_CST);
     void **own_d = dcb; const uint32_t *own_s = dcbSz, own_n = count;   // the game's lists as they came
     if (owed_again((int32_t)handle, (int32_t)index, flipArg, count, dcb, dcbSz)) {
         void *d[1] = { g_owed.fb };
@@ -14562,7 +14568,7 @@ int32_t sceVideoOutSubmitFlip_hook(int32_t handle, int32_t index, uint32_t mode,
     int gnm_flip_active = (g_flips > 0 && g_last_submit_enter_t && t_hook_in >= g_last_submit_enter_t &&
                            (t_hook_in - g_last_submit_enter_t) < 250000ull);
     // If called from inside sceGnmSubmitAndFlipCommandBuffers (or while SubmitAndFlip is actively used), pass through.
-    if (vcfg_in_submit_get() || gnm_flip_active || index < 0) {
+    if (vcfg_in_submit_get() || gnm_flip_active || __atomic_load_n(&g_gnm_flip_in, __ATOMIC_SEQ_CST) || index < 0) {
         // Nested in a gnm hook: that hook already times the whole raw call (g_raw_enter_t, g_raw_acc_t, gnm
         // histogram), so call the entry directly instead of counting the same time twice.
         int32_t vr = vcfg_in_submit_get()
