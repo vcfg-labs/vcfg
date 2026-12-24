@@ -1332,7 +1332,8 @@ static void release_early_gpu(void)
 static volatile int g_adapt_shave2_failed __attribute__((unused)) = 0;
 static volatile int g_adapt_early_crashes __attribute__((unused)) = 0;
 static volatile int g_rm_trying __attribute__((unused)) = 0;   // render_mode.h: this start runs on a changed constant that is not proven yet:
-#define RM_TRYING g_rm_trying          // a crash is its fault, the crash handler (debug_hooks.h) adapts nothing
+static volatile int g_rm_left __attribute__((unused)) = 0;     // it had no effect, and the changed bytes stay in the game until it ends
+#define RM_TRYING (g_rm_trying || g_rm_left)   // a crash is its fault, the crash handler (debug_hooks.h) adapts nothing
 static volatile int g_ua_trying __attribute__((unused)) = 0;   // uncap_auto.h: the same for a place that is told "this is a Pro"
 #define UA_TRYING g_ua_trying
 // adapt key audio_fix_off: a CUSA04529-family start (not CUSA10249) crashed early after the audio_fix pre-shave. Kept by
