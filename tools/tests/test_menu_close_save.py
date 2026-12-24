@@ -5,8 +5,8 @@ The real pad code, config reader and writer, and the output rate's question run 
 clock, a display. A press is a pad packet; the io thread's part runs between the packets.
 A. closing writes what was changed, once, by circle, options and the hotkey, and when the overlay is lost; the same again
    after a start. Nothing changed, or changed and back: no write.
-B. triangle writes at once, and closing after it writes nothing more.
-C. an open menu nobody touches for 3 s writes too: a game can be ended with the menu open.
+B. triangle writes at once, and closing after it writes nothing more. A menu that came and went while the io thread was held up is written too.
+C. an open menu nobody touches for 1 s writes too: a game can be ended with the menu open.
 D. the output rate: picked, applied, waiting, kept, taken back, run out, refused; from closing, cross and triangle.
 E. a write that fails at any of its steps says so, leaves the old file alone and is made up for by the next closing.
 F. "Frame gen" that the plugin switched off by itself does not get into the file; what the player set does.
@@ -231,6 +231,19 @@ static int part_b(void)
     /* triangle and circle in one go: the change after the write is not lost */
     open_menu(); go(OPT_ROW_RENDER); pad(PAD_TRIANGLE); pad(0); pad(PAD_RIGHT); pad(0); pad(PAD_CIRCLE); io(4000);
     CHECK(key("render_mode") == 3 && !g_menu_open);
+    /* opened, changed and closed while the io thread did something else */
+    #define TAP(b) do { pad(b); g_now += 50000ull; pad(0); g_now += 50000ull; } while (0)
+    for (int k = 0; k < 3; k++) {
+        put_file("hz_confirmed.ini", 0); start(PROFILE);
+        pad(COMBO); for (int i = 0; i < 32; i++) { g_now += 100000ull; pad(COMBO); } g_menu_seen = 1; g_menu_drawn = g_flips; pad(0); CHECK(g_menu_open);
+        const int row = k == 1 ? OPT_ROW_HZ : OPT_ROW_COUNTER;
+        for (int i = 0; i < 20 && g_menu_row != row; i++) TAP(PAD_DOWN);
+        if (k < 2) TAP(k ? PAD_LEFT : PAD_RIGHT);
+        TAP(PAD_CIRCLE); CHECK(!g_menu_open && !g_saves); io(1000);
+        if (k == 1) { CHECK(g_out_hz == 120 && g_hz_confirm_until && !g_saves); press(PAD_CROSS); CHECK(key("target_hz") == 120); }
+        CHECK(g_saves == (k < 2) && key("overlay") == (k ? 2 : 3)); io(9000); CHECK(g_saves == (k < 2));
+    }
+    put_file("hz_confirmed.ini", 0);
     return 0;
 }
 static int part_c(void)
@@ -238,9 +251,9 @@ static int part_c(void)
     g_part = "C";
     start(PROFILE);
     open_menu(); go(OPT_ROW_RENDER); press(PAD_RIGHT);
-    io(2500); CHECK(!g_saves);
-    press(PAD_RIGHT); io(2500); CHECK(!g_saves);                  /* 3 s after the last press */
-    io(1000);
+    io(700); CHECK(!g_saves);
+    press(PAD_RIGHT); io(700); CHECK(!g_saves);                   /* 1 s after the last press; 3 s until 24.12.2026, and a game closed with the PS button within them lost it */
+    io(300);
     CHECK(g_menu_open && g_saves == 1 && key("render_mode") == 2 && g_menu_edit.render_mode == 2 && g_cfg.render_mode == 2);
     io(30000); CHECK(g_saves == 1);
     press(PAD_CIRCLE); io(4000); CHECK(g_saves == 1);
@@ -456,7 +469,8 @@ static int part_i(void)
     io(4000); CHECK(g_saves == 1 && LEFT <= 0);                                                               /* saved by itself */
     press(PAD_TRIANGLE); CHECK(g_saves == 2 && !strncmp(g_osd_toast, "SAVED", 5) && LEFT > 2000000 && LEFT <= 2500000);
     io(3000); press(PAD_SQUARE); CHECK(!strcmp(g_osd_toast, "DEFAULTS LOADED") && LEFT > 2000000 && LEFT <= 2500000);
-    go(OPT_ROW_COUNTER); press(PAD_RIGHT); g_fail = 1; io(4000); CHECK(g_saves == 3 && !strncmp(g_osd_toast, "NOT SAVED", 9) && LEFT > 2000000); g_fail = 0;      /* that is said */
+    io(1200); CHECK(g_saves == 3 && !strcmp(g_osd_toast, "DEFAULTS LOADED") && LEFT > 800000);                /* the save behind it does not cut it short */
+    go(OPT_ROW_COUNTER); press(PAD_RIGHT); g_fail = 1; io(1500); CHECK(g_saves == 4 && !strncmp(g_osd_toast, "NOT SAVED", 9) && LEFT > 2000000); g_fail = 0;      /* that is said */
     press(PAD_CIRCLE); CHECK(!g_menu_open && LEFT > 2000000);
     start(PROFILE); open_menu(); press(PAD_CIRCLE); CHECK(!g_menu_open && !strncmp(g_osd_toast, "FG:", 3) && LEFT > 2000000 && LEFT <= 2500000);
     return 0;
@@ -502,9 +516,12 @@ def run(name: str, main: str) -> tuple[int, str]:
 
 M = [
     ("a pad that is held still", " && (g_menu_open || !g_combo_t)) return;", ") return;"),
-    ("nothing at closing", "(!open || (!owed && now - t_last >= MENU_SAVE_IDLE_US))", "(open && (!owed && now - t_last >= MENU_SAVE_IDLE_US))"),
-    ("nothing in the open menu", "(!owed && now - t_last >= MENU_SAVE_IDLE_US)", "0"),
-    ("at every press", "now - t_last >= MENU_SAVE_IDLE_US", "1"),
+    ("nothing at closing", "(!open || (!owed && now - t_last >= idle))", "(open && (!owed && now - t_last >= idle))"),
+    ("a refusal goes with the next save", "e.target_hz != hz ? 3000000ull : MENU_SAVE_IDLE_US;", "MENU_SAVE_IDLE_US;"),
+    ("a menu the thread did not see", "const int missed = n != shows;", "const int missed = 0;"),
+    ("only after 3 s", "#define MENU_SAVE_IDLE_US 1000000ull", "#define MENU_SAVE_IDLE_US 3000000ull"),
+    ("nothing in the open menu", "(!owed && now - t_last >= idle)", "0"),
+    ("at every press", "now - t_last >= idle", "1"),
     ("always at closing", "if (req || (memcmp(&e, &was, sizeof(e)) != 0 &&", "if (req || (1 &&"),
     ("a write is not remembered", "else { was = e; was.target_hz = g_cfg.target_hz; }", ""),
     ("does not wait for the answer", "    if (__atomic_load_n(&g_hz_confirm_until, __ATOMIC_ACQUIRE)) return 1;\n    fg_config_t e", "    fg_config_t e"),
@@ -528,10 +545,11 @@ M = [
     ("On stays after a failed write", "{ g_last_disk_hash = h; g_cfg.framegen = e.framegen; }", "g_last_disk_hash = h;"),
     ("a game at 60 is off for good", "    c.framegen = g_known_game;\n", ""),
     ("chosen in a menu nobody sees", "    if (!open_said) return;   // no frame", "    // no frame"),
-    ("said without being asked", "        if (open && !req && !owed) g_osd_toast_until = 0;   // by itself: the line stays the row's\n", ""),
+    ("said without being asked", "        if (open && !req && !owed) { g_osd_toast_until = told_until; memcpy(g_osd_toast, told, sizeof(told)); }   // by itself: what was said stays, then the row's line\n", ""),
+    ("the save cuts a message short", "{ g_osd_toast_until = told_until;", "{ g_osd_toast_until = 0;"),
     ("an old message in the menu", "                g_osd_toast_until = 0;\n", ""),
     ("every step goes to the game", "slim.render_mode = g_cfg.render_mode; }", "}"),
-    ("3 s without a press give it to the game", "    if (open && rm_waits(e.render_mode)) e.render_mode = g_cfg.render_mode;\n", ""),
+    ("1 s without a press gives it to the game", "    if (open && rm_waits(e.render_mode)) e.render_mode = g_cfg.render_mode;\n", ""),
     ("the size is not written", "        g_cfg.render_mode = e.render_mode;\n", ""),
     ("square switches it off", "        if (had.framegen) g_menu_edit.framegen = 1;\n", ""),
     ("square forgets the launcher's keys", "g_menu_edit.fg_path = had.fg_path;", ""),

@@ -9761,18 +9761,23 @@ static int cfg_file_framegen(void)
 }
 
 // The menu saves itself (io thread): what the player changed is written as triangle writes it when the menu closes, or
-// when the open menu has not been touched for 3 s (a game can be ended with the menu open). Triangle writes at once.
+// when the open menu has not been touched for 1 s (a game can be ended with the menu open, and nothing of ours runs then: plugin_unload is
+// not called. It was 3 s, about what the PS button, Close Application and OK take). Triangle writes at once.
 // While a new output rate waits for its 15 s answer nothing is written: the answer asks for the save, and only a rate
 // that was kept is in it. A rate that was picked but not applied is applied when the menu closes, with that question. A size of
 // "Render scale" that the running game would take at once waits for cross or the closing too; any other one is for the next start.
-#define MENU_SAVE_IDLE_US 3000000ull
+#define MENU_SAVE_IDLE_US 1000000ull
 static int menu_save_io(uint64_t now)   // 1: the file is behind the menu
 {
     static fg_config_t was, last;            // the rows as the file has them; the rows at the last pass
     static uint64_t t_last;
     static int live, owed;                   // the menu is open or not settled yet; the last write failed
+    static uint32_t shows;
     const int open = g_menu_open;
-    if (!live && !open) {
+    const uint32_t n = __atomic_load_n(&g_menu_shows, __ATOMIC_ACQUIRE);
+    const int missed = n != shows;           // it came and went while this thread was held up (the update check: up to 4 s)
+    shows = n;
+    if (!live && !open && !missed) {
         if (__atomic_exchange_n(&g_cfg_save_req, 0, __ATOMIC_ACQ_REL)) cfg_save_game_ini();
         if (!owed) was = g_cfg;              // what the menu will open with
         return owed;
@@ -9789,18 +9794,21 @@ static int menu_save_io(uint64_t now)   // 1: the file is behind the menu
     fg_config_t e = g_menu_edit;
     const int pick = e.target_hz == 100 || e.target_hz == 120 ? e.target_hz : 60, hz = g_cfg.target_hz;
     e.target_hz = hz > 60 && hz != __atomic_load_n(&g_out_hz, __ATOMIC_ACQUIRE) ? was.target_hz : hz;   // only a rate the display runs is a change
+    const uint64_t idle = e.target_hz != hz ? 3000000ull : MENU_SAVE_IDLE_US;   // the reload behind a save takes "refused" off the rate's row: 3 s to read it, as before
     if (open && rm_waits(e.render_mode)) e.render_mode = g_cfg.render_mode;
     if (memcmp(&e, &last, sizeof(e)) != 0) { last = e; t_last = now; }
     const int req = __atomic_exchange_n(&g_cfg_save_req, 0, __ATOMIC_ACQ_REL);
-    if (req || (memcmp(&e, &was, sizeof(e)) != 0 && (!open || (!owed && now - t_last >= MENU_SAVE_IDLE_US)))) {
+    if (req || (memcmp(&e, &was, sizeof(e)) != 0 && (!open || (!owed && now - t_last >= idle)))) {
         cfg_apply_live(&e, NULL);
         g_cfg.render_mode = e.render_mode;
         if (!e.framegen && !was.framegen && cfg_file_framegen()) g_cfg.framegen = 1;   // for the file only: g_fg_off stays, the reload decides again
         const uint32_t h = g_last_disk_hash;
+        char told[sizeof(g_osd_toast)]; memcpy(told, g_osd_toast, sizeof(told));
+        const uint64_t told_until = g_osd_toast_until;
         g_last_disk_hash = 0;
         cfg_save_game_ini();
         owed = !g_last_disk_hash;            // a written file was read back
-        if (open && !req && !owed) g_osd_toast_until = 0;   // by itself: the line stays the row's
+        if (open && !req && !owed) { g_osd_toast_until = told_until; memcpy(g_osd_toast, told, sizeof(told)); }   // by itself: what was said stays, then the row's line
         if (owed) { g_last_disk_hash = h; g_cfg.framegen = e.framegen; }
         else { was = e; was.target_hz = g_cfg.target_hz; }
     }
