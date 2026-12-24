@@ -259,6 +259,11 @@ int main(void)
     run(0.4, 60000, 0, 0); run(3, 8000, 0, 0); CHECK(a.mult == 2);   /* a hitch */
     run(3, 30000, 0, 0); CHECK(a.mult == 4);                         /* straight to x4 */
     run(12, 14000, 0, 0); CHECK(a.mult == 3);                        /* and back to the smallest there is room for */
+    AutoMult y = { 0 }; a = y; a.mult = 4;                           /* x2 ran for 25 s, then a level loads: no limiter, a minute and not 8 */
+    run(12, 9000, 0, 0); CHECK(a.mult == 2 && a.up_t);
+    run(25, 9000, 0, 0); CHECK(a.mult == 2 && a.up_t);
+    run(1.5, 38000, 0, 0); CHECK(a.mult > 2 && a.fails == 1);
+    run(75, 9000, 0, 0); CHECK(a.mult == 2);
     AutoMult z = { 0 }; a = z;                                       /* picked by hand: only the room */
     run(20, 5000, 1, 4); CHECK(a.mult == 4 && a.room == 2);
     run(20, 14000, 1, 4); CHECK(a.mult == 4 && a.room == 3);
