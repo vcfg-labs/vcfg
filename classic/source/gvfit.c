@@ -1,4 +1,4 @@
-// gvfit.c - see gvfit.h. No libm (the plugin is built without -O): own fabs / sqrt / finite as in gvcal.c.
+// gvfit.c - see gvfit.h. No libm (the plugin itself is built without -O, this file with -O2): own fabs / sqrt / finite as in gvcal.c.
 #include "gvfit.h"
 #include <string.h>
 
