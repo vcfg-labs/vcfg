@@ -127,11 +127,12 @@ static int32_t raw_sceKernelBatchMap(void *entries, int n, int *out, int flags)
     for (; i < n && r == 0; i++) {
         if (e[i].operation == 1) { r = sceKernelMunmap(e[i].start, e[i].length); continue; }
         if (e[i].operation != 0) continue;
-        void *va = e[i].start;
-        own_alloc_inc();
-        r = raw_sceKernelMapDirectMemory(&va, e[i].length, e[i].protection, 0x10, (long)e[i].offset, 0x4000u);
-        own_alloc_dec();
-        if (r != 0) break;
+        for (int k = 0; k < MAX_FLEX_BLOCKS; k++) {
+            if (g_sim_flex[k].in_use) continue;
+            memset(&g_sim_flex[k], 0, sizeof(g_sim_flex[k]));
+            g_sim_flex[k].in_use = 1; g_sim_flex[k].va = (uintptr_t)e[i].start; g_sim_flex[k].len = e[i].length;
+            break;
+        }
     }
     if (out) *out = i;
     return r;
@@ -2294,6 +2295,51 @@ static void test_batchmap_tail_without_flex(void)
     reset_shave_state();
 }
 
+// The same address again and again (BatchMap streaming): a tail page that the game has unmapped is forgotten, and its later
+// release never unmaps what lives at that address by then.
+static int mapped_len(uint8_t *va) { for (int i = 0; i < MAX_FLEX_BLOCKS; i++) if (g_sim_flex[i].in_use && g_sim_flex[i].va == (uintptr_t)va) return (int)g_sim_flex[i].len; return 0; }
+static void test_batchmap_reuses_the_address(void)
+{
+    uint8_t *va = (uint8_t *)(uintptr_t)0x1600000000ULL;
+    for (int how = 0; how < 2; how++) {   // 0: unmapped through BatchMap; 1: through sceKernelMunmap, which we do not see
+        long p = shaved_64mb(), tail = p + 0x3800000L + 0x100000L, real = 0;
+        int out = 0;
+        SimBatchEntry e = { va, tail, 0x10000u, 0x33, 0, 0, 0 };
+        ASSERT(sceKernelBatchMap_hook(&e, 1, &out, 0) == 0 && shave_tails_due() == 0x7F0000u);
+        SimBatchEntry un = { va, 0, 0x10000u, 0, 0, 0, 1 };
+        if (how) sceKernelMunmap(va, 0x10000u);
+        else ASSERT(sceKernelBatchMap_hook(&un, 1, &out, 0) == 0 && shave_tails_due() == 0x800000u);
+        ASSERT(raw_sceKernelReleaseDirectMemory(0, 0x200000u) == 0);
+        ASSERT(raw_sceKernelAllocateDirectMemory(0, 0x200000L, 0x200000u, 0x200000u, 0, &real) == 0);
+        SimBatchEntry e2 = { va, real, 0x200000u, 0x33, 0, 0, 0 };
+        ASSERT(sceKernelBatchMap_hook(&e2, 1, &out, 0) == 0 && mapped_len(va) == 0x200000);
+        ASSERT(sceKernelReleaseDirectMemory_hook(tail, 0x10000u) == 0);
+        ASSERT(mapped_len(va) == 0x200000);                       // it was unmapped here, with the game's textures in it
+        ASSERT(sceKernelReleaseDirectMemory_hook(p, 0x4000000u) == 0 && mapped_len(va) == 0x200000);
+    }
+    // a hole in the middle of a mapped tail: both sides stay ours to unmap, the hole does not
+    long p = shaved_64mb(), cut = p + 0x3800000L;
+    int out = 0;
+    SimBatchEntry e = { va, p, 0x4000000u, 0x33, 0, 0, 0 }, un = { va + 0x3A00000, 0, 0x100000u, 0, 0, 0, 1 };
+    ASSERT(sceKernelBatchMap_hook(&e, 1, &out, 0) == 0);
+    forget_flex_vmaps((uintptr_t)un.start, (uintptr_t)un.start + un.length);
+    ASSERT(shave_tails_due() == 0x100000u);
+    int n = 0;
+    for (uint32_t i = 0; i < g_flex_vmap_n; i++) {
+        FlexVmapEntry *f = &g_flex_vmap[i];
+        if (f->va_end <= f->va_start || f->phys_start < 0) continue;
+        n++;
+        ASSERT(f->phys_start - cut == (long)(f->va_start - (uintptr_t)va) - 0x3800000L);
+        ASSERT((f->va_start == (uintptr_t)va + 0x3800000u && f->va_end == (uintptr_t)va + 0x3A00000u) ||
+               (f->va_start == (uintptr_t)va + 0x3B00000u && f->va_end == (uintptr_t)va + 0x4000000u));
+    }
+    ASSERT(n == 2);
+    for (int i = 0; i < 2000; i++) record_flex_vmap((void *)(uintptr_t)(0x900000000ULL + (uint64_t)(i % 7) * 0x4000u), 0x20000u, -1L, 3, 0);
+    ASSERT(g_flex_vmap_n < 24u);   // our own blocks (menu, tiers) at moving addresses do not fill the table
+    sim_reset(0x40000000u);
+    reset_shave_state();
+}
+
 // GPU use after free in classic FG: nothing a sent command buffer reads or writes may be unmapped before its label.
 static volatile uint32_t g_sim_gpu_l1 = 0, g_sim_gpu_l2 = 0;
 static uint32_t g_sim_gpu_ticks = 0, g_sim_gpu_done_at = 0;   // done_at 0: the GPU never finishes
@@ -2727,9 +2773,10 @@ int main(void)
     test_valve_submitter_timeout_frees_nothing();
     test_valve_waits_for_the_gpu();
     test_batchmap_tail_without_flex();
+    test_batchmap_reuses_the_address();
     test_cusa01967_cache_probe_passthrough();
     test_own_alloc_multithread_and_shave_tail();
-    printf("lowmem valve & alloc_flex_gpu unit tests: all 13 suites passed\n");
+    printf("lowmem valve & alloc_flex_gpu unit tests: all 14 suites passed\n");
     return 0;
 }
 """

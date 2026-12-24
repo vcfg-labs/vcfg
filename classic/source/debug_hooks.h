@@ -382,7 +382,8 @@ static void record_flex_vmap_ex(void *va, size_t len, long phys, int prot, int t
     uint32_t n = __atomic_load_n(&g_flex_vmap_n, __ATOMIC_ACQUIRE);
     for (uint32_t i = 0; i < n && i < FLEX_VMAP_MAX; i++) {
         if ((g_flex_vmap[i].va_start == vs && g_flex_vmap[i].va_end == ve) ||
-            (g_flex_vmap[i].va_start == 0 && g_flex_vmap[i].va_end == 0)) {
+            (g_flex_vmap[i].va_start == 0 && g_flex_vmap[i].va_end == 0) ||
+            (phys < 0 && g_flex_vmap[i].phys_start < 0 && g_flex_vmap[i].va_start < ve && g_flex_vmap[i].va_end > vs)) {   // an older one of ours: unmapped since
             g_flex_vmap[i].va_start = vs;
             g_flex_vmap[i].va_end = ve;
             g_flex_vmap[i].phys_start = phys;
@@ -407,6 +408,35 @@ static void record_flex_vmap_ex(void *va, size_t len, long phys, int prot, int t
         g_flex_vmap[idx].arena_va_end = arena_ve;
         g_flex_vmap[idx].arena_phys_start = arena_phys;
         g_flex_vmap[idx].alias_owner = 0;
+    }
+}
+
+// The game unmapped [vs, ve) or mapped something else there: what we remember of a tail in it is over. A page of a tail that
+// is released later was unmapped by the address it had long ago, whatever lived there by then (BatchMap streaming uses the
+// same addresses again and again). Nothing is unmapped here.
+static void forget_flex_vmaps(uintptr_t vs, uintptr_t ve)
+{
+    uint32_t n = __atomic_load_n(&g_flex_vmap_n, __ATOMIC_ACQUIRE);
+    for (uint32_t i = 0; i < n && i < FLEX_VMAP_MAX; i++) {
+        FlexVmapEntry *f = &g_flex_vmap[i], old = *f;
+        if (old.va_end <= old.va_start || old.phys_start < 0) continue;   // phys < 0: alloc_flex_gpu, ours
+        if (old.arena_va_end <= vs || old.arena_va_start >= ve) continue;
+        if (old.va_start < vs) {
+            if (old.va_end > vs) f->va_end = vs;
+            if (old.va_end > ve && !old.alias_owner)
+                record_flex_vmap_ex((void *)ve, (size_t)(old.va_end - ve), old.phys_start + (long)(ve - old.va_start), old.prot,
+                                    old.type, 0, 0, 0);
+        } else if (old.va_end > ve) {
+            if (old.va_start < ve) { f->phys_start = old.phys_start + (long)(ve - old.va_start); f->va_start = ve; }
+        } else {
+            f->va_start = f->va_end = 0;
+            f->arena_va_start = f->arena_va_end = 0;
+            f->alias_owner = 0;
+            continue;
+        }
+        f->arena_va_start = f->va_start;   // the arena is no longer one mapping: VirtualQuery tells the kernel's truth beside the tail
+        f->arena_va_end = f->va_end;
+        f->arena_phys_start = f->phys_start;
     }
 }
 
@@ -2381,6 +2411,7 @@ static int32_t map_flex_at_va(void *want_va, size_t len, int prot)
 static int32_t map_shaved_flex_tail(void *want_va, size_t tail_part, long shave_cut, int prot, int type,
                                     uintptr_t arena_vs, uintptr_t arena_ve, long arena_phys)
 {
+    if (arena_ve > arena_vs) forget_flex_vmaps(arena_vs, arena_ve);
     own_alloc_inc();
     int32_t rf = map_flex_at_va(want_va, tail_part, prot);
     if (rf != 0 && g_pbuf && valve_release_pbuf()) {
@@ -2578,6 +2609,7 @@ static int32_t handle_game_map_inner(void **addr, size_t len, int type, int prot
                     int32_t rf = map_flex_aligned(addr, orig_addr_in, len, prot, flags, maxPageSize);
                     if (rf == 0 && *addr) {
                         g_shave_tail_mapped = 1;
+                        forget_flex_vmaps((uintptr_t)*addr, (uintptr_t)*addr + len);
                         record_flex_vmap(*addr, len, dmStart, prot, se->type);
                         api_ring_push("%s(shave-tail-direct phys=0x%lx len=0x%zx prot=0x%x fl=0x%x in=%p) = 0 va=%p c=%p",
                                       mname, dmStart, len, prot, flags, orig_addr_in, *addr, caller);
@@ -2606,6 +2638,7 @@ static int32_t handle_game_map_inner(void **addr, size_t len, int type, int prot
                 int32_t rf = map_flex_aligned(addr, orig_addr_in, len, prot, flags, maxPageSize);
                 if (rf == 0 && *addr) {
                     g_shave_tail_mapped = 1;
+                    forget_flex_vmaps((uintptr_t)*addr, (uintptr_t)*addr + len);
                     record_flex_vmap(*addr, len, dmStart, prot, se->type);
                     api_ring_push("%s(shave-tail phys=0x%lx len=0x%zx prot=0x%x fl=0x%x in=%p) = 0 va=%p c=%p",
                                   mname, dmStart, len, prot, flags, orig_addr_in, *addr, caller);
@@ -2619,6 +2652,7 @@ static int32_t handle_game_map_inner(void **addr, size_t len, int type, int prot
     }
     if (!own_alloc_now()) {
         uintptr_t va_out = (r == 0 && addr && *addr) ? (uintptr_t)(*addr) : 0;
+        if (va_out && g_shave_n > 0) forget_flex_vmaps(va_out, va_out + len);
         uint32_t mcnt = __atomic_add_fetch(&g_dbg_maps, 1u, __ATOMIC_RELAXED);
         MP_CALL(mp_on_map(r, dmStart, len, va_out, prot, caller));
         api_ring_push("%s(phys=0x%lx len=0x%zx prot=0x%x fl=0x%x in=%p) = 0x%08x va=0x%lx c=%p",
@@ -2955,6 +2989,15 @@ static ShaveEntry *find_shave_for_batch_entry(const OrbisBatchMapEntry *e, int *
     return NULL;
 }
 
+// n entries the kernel has done: an unmap (1) or a new mapping (0 direct, 3 flexible) ends what a tail had at that address.
+static void batch_entries_done(const OrbisBatchMapEntry *e, int n)
+{
+    if (!e || n > 4096) return;
+    for (int i = 0; i < n; i++)
+        if ((e[i].operation == 0 || e[i].operation == 1 || e[i].operation == 3) && e[i].start && e[i].length)
+            forget_flex_vmaps((uintptr_t)e[i].start, (uintptr_t)e[i].start + e[i].length);
+}
+
 static int32_t handle_game_batch_map(void *entries, int numEntries, int *numOut, int flags, int is_bm2, void *caller)
 {
     const char *bname = is_bm2 ? "BatchMap2" : "BatchMap";
@@ -2983,6 +3026,7 @@ static int32_t handle_game_batch_map(void *entries, int numEntries, int *numOut,
     if (!has_shave_hit) {
         r = call_orig_batch_map(entries, numEntries, numOut, flags, is_bm2);
         total_done = numOut ? *numOut : (r == 0 ? numEntries : 0);
+        if (!own_alloc_now() && g_shave_n > 0) batch_entries_done(ent, total_done);
     } else {
         int i = 0;
         while (i < numEntries) {
@@ -2993,6 +3037,7 @@ static int32_t handle_game_batch_map(void *entries, int numEntries, int *numOut,
                 while (i < numEntries && !find_shave_for_batch_entry(&ent[i], NULL)) i++;
                 int sub_done = 0;
                 r = call_orig_batch_map(&ent[run_start], i - run_start, &sub_done, flags, is_bm2);
+                batch_entries_done(&ent[run_start], r == 0 ? i - run_start : sub_done);
                 if (r != 0) {
                     total_done += sub_done;
                     break;
@@ -3045,6 +3090,7 @@ static int32_t handle_game_batch_map(void *entries, int numEntries, int *numOut,
                 }
                 ent[i].start = got_va;
                 g_shave_tail_mapped = 1;
+                forget_flex_vmaps((uintptr_t)got_va, (uintptr_t)got_va + orig_len);
                 record_flex_vmap_ex(got_va, orig_len, dmStart, prot, se->type,
                                     (uintptr_t)got_va, (uintptr_t)got_va + orig_len, dmStart);
                 api_ring_push("%s(shave-tail idx=%d/%d phys=0x%lx len=0x%zx) = 0 va=%p c=%p",
@@ -3112,6 +3158,7 @@ int32_t sceKernelVirtualQuery_hook(const void *addr, int flags, OrbisKernelVirtu
                               addr, flags, info, infoSize);
     if (r == 0 && !g_in_crash && !own_alloc_now() && info && infoSize >= sizeof(OrbisKernelVirtualQueryInfo)) {
         uintptr_t q_va = (uintptr_t)addr;
+        if ((flags & 1 /*VQ_FIND_NEXT*/) && q_va < (uintptr_t)info->unk01) q_va = (uintptr_t)info->unk01;   // the answer is about the next mapping, not about addr
         uint32_t fn = __atomic_load_n(&g_flex_vmap_n, __ATOMIC_ACQUIRE);
         for (uint32_t i = 0; i < fn && i < FLEX_VMAP_MAX; i++) {
             if (g_flex_vmap[i].phys_start < 0) continue; // skip internal alloc_flex_gpu buffers
