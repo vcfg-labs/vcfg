@@ -8,8 +8,8 @@
 //  * To a smaller one by what is measured while the pairs hold the game: the time its frame needs without our waits, less the canvas time of the
 //    generated frames that would go. Six looks with room for it, then it is tried. The measure can be wrong (a limiter in the game that the
 //    pairs hide, GPU work that began before the flip), so the try is watched, and one that does not last a minute makes the next pause
-//    longer: 1, 2, 4, 8 minutes. 8 at once when the game made no more frames than before: it has a limiter there. The miss is remembered:
-//    a scene that is lighter by at least as much ends the pause after a minute.
+//    longer: 1, 2, 4, 8 minutes. 8 at once when the game made no more frames than before in the first 5 s: it has a limiter there.
+//    The miss is remembered: a scene that is lighter by at least as much ends the pause after a minute.
 // For x3 / x4 picked by hand it only watches: "room" is the smaller multiplier the game has room for, for the menu.
 #pragma once
 #include <stdint.h>
@@ -75,7 +75,7 @@ static inline int auto_mult_step(AutoMult *a, const AutoIn *in, int picked)
             if ((int32_t)base + (full ? one * (AM_COST[k] - AM_COST[run]) : 0) <= k * (int32_t)(in->vb_us + in->vb_us / 48u)) break;
         if (a->up_t) {
             a->lim_us = a->est_us + pair > per + pair / 48u ? a->est_us + pair - per - pair / 48u : 0u;
-            if (per + per / 32u >= a->from_us) a->fails = 4u;
+            if (per + per / 32u >= a->from_us && since < 10u * AM_LOOK_US) a->fails = 4u;   // later: the pairs did run, a load or a scene
             else if (a->fails < 4u) a->fails++;
             a->up_t = 0ull;
         }
