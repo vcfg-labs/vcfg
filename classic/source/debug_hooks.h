@@ -625,6 +625,25 @@ static int crash_addr_readable(uintptr_t addr, size_t len)
     return (vq.unk04 & 1) != 0;
 }
 
+static volatile int g_crash_tid = 0;    // the thread that writes the report
+static volatile int g_crash_done = 0;   // it is written
+// One more fault while a report is written. Its own thread: the report itself faulted (a page that went away under it).
+// The output rate goes back and the system takes over: a return with this handler still installed ran the same instruction
+// again for ever, a frozen game. Another thread (a crash often takes several job threads): it waits for the report instead
+// of spinning on its fault, then the system ends the process.
+static void crash_again(int sig, int tid)
+{
+    static volatile int reverted;
+    if (tid == g_crash_tid) {
+        if (__atomic_exchange_n(&reverted, 1, __ATOMIC_ACQ_REL) == 0) hz_crash_revert();
+    } else {
+        for (int i = 0; i < 200 && !g_crash_done; i++) sceKernelUsleep(50000);
+    }
+    OrbisSigaction dsa;
+    memset(&dsa, 0, sizeof(dsa));
+    sigaction(sig, &dsa, NULL);
+}
+
 static void crash_sig_handler(int sig, void *info, void *uctx)
 {
     // crashfix: a SIGSEGV / SIGBUS inside an armed vcfg_probe_call guard on THIS thread (a plugin read of a game page
@@ -632,7 +651,8 @@ static void crash_sig_handler(int sig, void *info, void *uctx)
     // lives. Any other fault (unguarded, another thread, si_addr in the NULL page or in the plugin's own module) falls
     // through to the normal report below.
     vcfg_probe_recover(sig, info, uctx);
-    if (__atomic_exchange_n(&g_in_crash, 1, __ATOMIC_ACQ_REL) != 0) return;
+    if (__atomic_exchange_n(&g_in_crash, 1, __ATOMIC_ACQ_REL) != 0) { crash_again(sig, scePthreadGetthreadid()); return; }
+    g_crash_tid = scePthreadGetthreadid();
     flush_map_run();
 
     char cpath[64], bpath[64], tname[64];
@@ -1119,6 +1139,7 @@ static void crash_sig_handler(int sig, void *info, void *uctx)
     OrbisSigaction dsa;
     memset(&dsa, 0, sizeof(dsa));
     sigaction(sig, &dsa, NULL);
+    __atomic_store_n(&g_crash_done, 1, __ATOMIC_RELEASE);
 }
 
 static void crash_handlers_install(void)
