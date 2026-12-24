@@ -10013,6 +10013,7 @@ static void busy_memo_write(void)
     vn_event_full(VN_LADDER_CLASSIC, 0u, fmt, GBM_WHY);
 }
 
+static volatile int g_pad_in;   // the menu's thread is inside the pad library (pad_poll_thread)
 // Stall detector, one step per 2 s window (monitor thread, or the io thread when the monitor is off).
 static void stall_step(stall_t *s, uint32_t cur_flips, const VoFlipStatus *fs, const char *src)
 {
@@ -10024,7 +10025,8 @@ static void stall_step(stall_t *s, uint32_t cur_flips, const VoFlipStatus *fs, c
         const char *where = __atomic_load_n(&g_raw_enter_t, __ATOMIC_RELAXED) ? "raw_submit"
                           : (__atomic_load_n(&g_hook_enter_t, __ATOMIC_RELAXED) ? "hook_body" : "game");
         char sb[24] = "";
-        if (strcmp(src, "mon") != 0) snprintf(sb, sizeof(sb), " src=%s", src);
+        snprintf(sb, sizeof(sb), "%s%s%s", strcmp(src, "mon") != 0 ? " src=" : "", strcmp(src, "mon") != 0 ? src : "",
+                 __atomic_load_n(&g_pad_in, __ATOMIC_ACQUIRE) ? " pad=in" : "");
         lg("STALL SNAPSHOT (%us no flip at flips=%u vo=%u): curBuf=%d pend=%d gcq=%d | dm_free_2m=0x%zx dm_free_4k=0x%zx | allocs=%u(fail=%u) maps=%u rel=%u batch=%u | last_api='%s' | where=%s%s\n",
            win * 2u, g_flips, g_vo_submit_flips, fs->currentBuffer, fs->flipPendingNum, fs->gcQueueNum,
            dm2m, dm4k, g_dbg_allocs, g_dbg_alloc_fail, g_dbg_maps, g_dbg_releases, g_dbg_batch_maps,
@@ -16806,11 +16808,17 @@ static void pad_menu_real(const PadDataRaw *latest)
 #include "ups_report.h"     // UPSREP dev experiment: a smaller display reported to the game (same helpers)
 #endif
 
+// This thread gets a core of its own first. A thread inherits the core and the priority of the one that makes it: here the game's
+// render thread, the highest priority there is. scePadReadState waits for a second reader without giving the core away: woken in the
+// middle of a read of the game on the same core, this thread waited there for ever for a reader that never ran again, and the game with
+// it (seen on the console on 2026-12-24: one title stopped in 14 of 27 starts, 45 to 100 s in). Core 6 is where the monitor goes too.
 static void *pad_poll_thread(void *arg)
 {
     (void)arg;
     int32_t uid = -1, handle = -1, errs = 0;
     uint32_t cpu_n = 0;
+    const int32_t core = ((int32_t (*)(OrbisPthread, uint64_t))(void *)scePthreadSetaffinity)(scePthreadSelf(), 0x40ull);
+    lg("pad poll: core 6: 0x%08x\n", (unsigned)core);
     __atomic_store_n(&g_pad_menu_tid, scePthreadGetthreadid(), __ATOMIC_RELEASE);   // its reads are not the game's
     for (;;) {
         sceKernelUsleep(16000);
@@ -16828,7 +16836,9 @@ static void *pad_poll_thread(void *arg)
         }
         PadDataRaw st;
         memset(&st, 0, sizeof(st));
+        __atomic_store_n(&g_pad_in, 1, __ATOMIC_RELEASE);
         int32_t r = scePadReadState(handle, (void *)&st);
+        __atomic_store_n(&g_pad_in, 0, __ATOMIC_RELEASE);
         if (r == 0) {
             errs = 0;
             REM_REC(REM_POLL, &st, 1);
