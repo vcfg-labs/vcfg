@@ -199,6 +199,7 @@ typedef struct {{ int framegen, mode, preset, sharpness, upscale, hud_protect, g
 static fg_config_t g_cfg = {{ 1, 8, 0, 50, 0, 1, 1, 0, 0, 80, 0, 0, 0, 0, 60 }};
 static char g_title_id[16] = "CUSA00207";
 static char g_inert_reason[80] = "";
+static int g_boot_fg_off;
 static int g_inject_on = 8, g_canvas_mode = 1, g_fg_off = 0, g_detected_60fps = 0, g_bench_enabled = 0;
 static int g_safe = 1, g_safe_done = 0, g_safe_never = 0, g_safe_early = 0, g_safe_active = 0;
 static int g_adapt_early_crashes = 0, g_known_game = 0, g_menu_open = 0, g_dbg_hooks = 0;

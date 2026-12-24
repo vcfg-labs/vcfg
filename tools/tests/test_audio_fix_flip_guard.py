@@ -296,6 +296,7 @@ __CFG_T__
 static volatile fg_config_t g_cfg;
 static char g_title_id[16];
 static int g_is_neo, g_boot_preset, g_canvas_mode, g_c236_file_present, g_c236_file_on, g_cv_c236, g_cv_c236_oom;
+static int warm_may(const fg_config_t *c) { (void)c; return 0; }
 static volatile int g_ov_only, g_boot_fg_off, cv_c236_user_off, g_hz_apply_req, g_cv_gv_on, g_cv_hud_on;   /* overlay_only (#41): main.c sets it in cfg_apply_live */
 static uint32_t fg_eff_mult_now(void) { return 2u; }
 static volatile int g_adapt_audio_fix_off, g_adapt_shave2_failed, g_pro_try, g_pro_try_tripped, g_fg_off, g_detected_60fps;
@@ -408,6 +409,7 @@ static volatile int g_menu_open, g_menu_sel;
 static volatile int g_menu_row = 0;
 static char g_title_id[16];
 static int g_is_neo, g_boot_preset, g_known_game = 1, g_canvas_mode, g_c236_file_present, g_c236_file_on, g_cv_c236, g_cv_c236_oom;
+static int warm_may(const fg_config_t *c) { (void)c; return 0; }
 static volatile int g_ov_only, g_boot_fg_off, cv_c236_user_off, g_hz_apply_req, g_cv_gv_on, g_cv_hud_on;   /* overlay_only (#41): main.c sets it in cfg_apply_live */
 static uint32_t fg_eff_mult_now(void) { return 2u; }
 static int g_beta_ini_set;   /* main.c BETADEF: release build, beta_default() is 0 */

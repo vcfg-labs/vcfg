@@ -637,7 +637,11 @@ static int g_gpu_state = 0; // 0 untried, 1 ok, -1 failed
 // first frame that has something to draw (gpu_init_step), the bitmaps with the menu itself (vov_ready), both from what the game
 // can spare (menu_memory), and a frame with nothing to draw goes out as the game made it.
 static int g_gpu_menu = 0;                 // the GPU block was taken for the overlay alone: no work memory yet
-static int g_boot_fg_off = 0;              // the file said framegen = 0 when the game started: nothing was set up for it
+static int g_boot_fg_off = 0;              // 1 = the file said framegen = 0 when the game started: nothing was set up for it; 2, 3 = WARM OFF
+// WARM OFF: framegen = 0 in the file of a title in which generation has already run well (warm_may). The start sets it up as if it
+// were on, and switches it off at frame 120 the way the menu does in play. So "Frame generation" acts at once, both ways, in every
+// start, and with it all that hangs on it (output rate, multiplier). g_boot_fg_off is 2 while it is being set up, 3 from then on.
+static int warm_may(const fg_config_t *c);
 static volatile int g_fg_decided = 0;      // frame 120 has decided (vout_fg_ctx_init)
 static volatile uint64_t g_menu_ask = 0;   // the menu's buttons are held: until this time what draws it is made ready
 static volatile int g_menu_seen = 0;       // the open menu went into a list (osd_build_slot)
@@ -2266,7 +2270,7 @@ static int osd_alone(void)   // MENU: nothing is generated in this start, or not
 }
 static int fg_next_start(void)   // MENU: started without frame generation: switched on in the menu, it comes with the next start
 {
-    return g_boot_fg_off && osd_alone();
+    return g_boot_fg_off == 1 && osd_alone();
 }
 static int menu_gv_canvas(void)   // the row "Game vectors" is the canvas setting; in a start without FG that of the next start, which begins with the canvas
 {
@@ -4075,11 +4079,11 @@ static int read_mode_raw(void)
     if (g_adapt_early_crashes >= 2) return 0;
     // MENU: a start without frame generation stays one, whatever the menu has saved since: no display buffers of ours when the game
     // registers its own again, and its flip rate is never ours
-    if (g_boot_fg_off) return g_ov_only ? 8 : 0;
+    if (g_boot_fg_off == 1) return g_ov_only ? 8 : 0;
     // overlay_only (issue #41, framegen=0 with the overlay on): mode 8, so plugin_load takes its m == 8 branch and frame
     // 120 runs safe_try_activate (counter only, no FG set-up). Before, framegen=0 gave mode 0 here and overlay_only
     // never took effect (base Slim 12-18: 'injection mode 0 ... FG OFF (CONFIG)', no overlay_only line).
-    if (!c.framegen) return ((c.overlay_only && c.overlay > 0) || c.target_hz > 60) ? 8 : 0;
+    if (!c.framegen && !g_boot_fg_off) return ((c.overlay_only && c.overlay > 0) || c.target_hz > 60) ? 8 : 0;
     return have ? c.mode : 8;
 }
 // two_buffer / present_copy in config.ini / config-<TITLE>.ini: read once at start,
@@ -4295,6 +4299,8 @@ static void load_early_adapt_cfg(void)
     }
     apply_adapt_ini(&c, NULL);
     beta_ini_commit(&c);   // BETADEF: the boot values; beta_ini_note fixes the defaults after BETAHEAL
+    const int warm = !c.framegen && warm_may(&c);
+    if (warm) c.framegen = 1;
     g_cfg.framegen     = c.framegen;
     g_cfg.mode         = c.mode;
     g_cfg.fps_lock     = c.fps_lock;   // FORCEFG: forced by forcefg_sync below, as cfg_apply_live
@@ -4327,7 +4333,7 @@ static void load_early_adapt_cfg(void)
     g_boot_preset      = 0;   // SLIM (cfg_slim): Quality only; an old 'preset = 1' no longer makes shave14 keep 16 MiB (second review, B)
     g_ov_only          = c.overlay_only && !c.framegen && c.overlay > 0;
     if (!c.framegen && c.target_hz > 60) g_ov_only = 1;
-    g_boot_fg_off      = !c.framegen;
+    g_boot_fg_off      = warm ? 2 : !c.framegen;
     g_fg_off           = !c.framegen;
     forcefg_sync_boot(c.fps_lock, -1);
 }
@@ -5277,6 +5283,49 @@ static int mem_read_text(const char *path, char *t, size_t cap)
 {
     return flag_fd_text(sceKernelOpen(path, 0, 0), t, cap);
 }
+/* warm off core (tools/tests/test_warm_off.py) */
+#define WARM_DEFAULT 0          // without the flag file LOG_DIR/warm_off ("0" = off, anything else = on)
+#define WARM_PROOF_S 30         // generated frames for so many seconds in a row, past the steady mark: it runs well here
+static void warm_path(char *p, size_t n) { snprintf(p, n, LOG_DIR "/fgok-%s", g_title_id); }
+static int warm_there(const char *p)
+{
+    const int fd = sceKernelOpen(p, 0 /*O_RDONLY*/, 0);
+    if (fd < 0) return 0;
+    sceKernelClose(fd);
+    return 1;
+}
+// plugin_load, the file says framegen = 0. Not after the crash guard, not for the counter alone, and not when the last start left a
+// crash report: whoever switches generation off because of a crash gets a start with nothing of it, until it has run well again.
+static int warm_may(const fg_config_t *c)
+{
+    char p[96], t[8];
+    int on = WARM_DEFAULT;
+    if (mem_read_text(LOG_DIR "/warm_off", t, sizeof(t))) on = t[0] != '0';
+    if (!on || c->overlay_only || adapt_fg_forced_off() || !g_title_id[0]) return 0;
+    snprintf(p, sizeof(p), LOG_DIR "/crash-%s.txt", g_title_id);
+    const int crashed = warm_there(p);
+    warm_path(p, sizeof(p));
+    if (crashed) { sceKernelUnlink(p); return 0; }
+    return warm_there(p);
+}
+static void warm_tick(uint64_t now)   // io thread: once a second until the proof is on the disk
+{
+    static uint64_t next;
+    static int n, done;
+    if (done || now < next) return;
+    next = now + 1000000ull;
+    n = g_cfg.framegen && !g_fg_off && __atomic_load_n(&g_st_fg_on, __ATOMIC_RELAXED) && g_flips + g_vo_submit_flips >= INJECT_AFTER_FLIPS + 600u ? n + 1 : 0;
+    if (n < WARM_PROOF_S) return;
+    char p[96];
+    done = 1;
+    warm_path(p, sizeof(p));
+    if (warm_there(p)) return;
+    const int fd = sceKernelOpen(p, 0x601 /*O_WRONLY|O_CREAT|O_TRUNC*/, 0666);
+    if (fd < 0) return;
+    sceKernelWrite(fd, "1\n", 2);
+    sceKernelClose(fd);
+}
+/* end warm off core */
 // STRIKE (design 0.4): a crash-<TITLE>.txt this file has not counted yet whose last crash block has a MEM: line with
 // armed items strikes one item (mem_strike_pick: the newest change first); a second crash strikes the next one. The
 // strike stays until the user deletes memstrike-<TITLE>.ini or the plugin version changes (check_title_version_upgrade).
@@ -8676,7 +8725,7 @@ static int uncap_flip(void)
 }
 static int32_t hfr_desired_flip_rate(void)
 {
-    if (!g_cfg.framegen || g_fg_off || g_ov_only || g_boot_fg_off)
+    if (!g_cfg.framegen || g_fg_off || g_ov_only || g_boot_fg_off == 1)
         return !uncap_flip() && g_game_flip_rate >= 0 && g_game_flip_rate <= 2 ? g_game_flip_rate : 0;
     return 0;   // every flip one refresh: what stays longer is flipped again (hfr_mid_refreshes) or has no successor yet
 }
@@ -9605,7 +9654,7 @@ static void opt_state_now(const fg_config_t *c, OptState *s)
     s->detected_60fps = g_detected_60fps;
     s->native60 = native60_blocks_fg();
     s->fg_next = fg_next_start() ? adapt_fg_forced_off() ? g_early_final ? 3 : 2 : 1 : 0;
-    s->fg_retry = g_safe_never && !g_boot_fg_off;
+    s->fg_retry = g_safe_never && g_boot_fg_off != 1;
     s->lock_late = g_lock_late > 0 && g_lock_late < LOCK_LATE_WINS;
     s->force_fg = c->force_fg;
     s->forced60 = __atomic_load_n(&g_forcefg_seen, __ATOMIC_RELAXED) != 0;   // FORCEFG: a native-60 decision overridden
@@ -9759,6 +9808,7 @@ static void cfg_reload_from_disk(int force)
     apply_adapt_ini(&c, &h);
     beta_ini_commit(&c);   // BETADEF: final values only (every poll, as before; no default in between)
     if (g_detected_60fps && !has_game && !hfr_allows_60fps_fg()) c.framegen = 0;
+    if (g_boot_fg_off == 2) c.framegen = 1;   // WARM OFF: still being set up
     if (!force && h == g_last_disk_hash) return;
     g_last_disk_hash = h;
     if (f >= 0) {
@@ -9794,7 +9844,7 @@ static void cfg_save_game_ini(void)
     c.fps_lock = forcefg_player_lock();   // FORCEFG: the player's lock, never the forced 30
     fprintf(f, "[bb_probe]\n");
     fprintf(f, "; per-game profile for %s (saved from L3+R3 menu)\n", g_title_id);
-    fprintf(f, "framegen = %d\n", c.framegen);
+    fprintf(f, "framegen = %d\n", g_boot_fg_off == 2 ? 0 : c.framegen);   // WARM OFF: the file's word
     fprintf(f, "mode = %d\n", adapt_fg_forced_off() ? 8 : c.mode);   // the crash guard's 0 would outlive the guard
     fprintf(f, "preset = %d\n", c.preset);
     fprintf(f, "sharpness = %d\n", c.sharpness);
@@ -10240,6 +10290,7 @@ static void *io_thread(void *arg)
         menu_save_io(sceKernelGetProcessTime());   // after hz_io_tick: a new output rate is asked about before anything is written
         menu_restart_io(sceKernelGetProcessTime());   // menu_restart.h: cross on a row that wants a new start
         opt_status_tick(sceKernelGetProcessTime());
+        warm_tick(sceKernelGetProcessTime());   // WARM OFF: generation runs well in this title
         vs_io_tick(sceKernelGetProcessTime(), ses_collect);   // session summary: at once, then every 30 s
         REM_IO_TICK(sceKernelGetProcessTime());   // dev builds only: LOG_DIR/remote.txt (rec / stop / play / quit)
 #if VCFG_DEV_REMOTE
@@ -13273,6 +13324,11 @@ static void vout_fg_ctx_init(uint32_t handle, int from_vout)
     if (g_is_neo > 0) prodiag_log_frame120(handle);
     if (from_vout) g_vout_fg_inited = 1;
     __atomic_store_n(&g_fg_decided, 1, __ATOMIC_RELEASE);   // fg_live_now: the frame-120 decision is taken
+    if (g_boot_fg_off == 2) {   // WARM OFF: set up, or refused as it would have been. Off from here on, as from the menu
+        g_boot_fg_off = 3;
+        cfg_reload_from_disk(1);
+        STAGE("warm off: frame generation is set up and switched off, the menu switches it on at once (%s)", g_inert_reason[0] ? g_inert_reason : "ready");
+    }
     menu_start();
     save_adapt_ini();
     if (g_late60_flag) __atomic_sub_fetch(&g_late60_in_own, 1, __ATOMIC_ACQ_REL);

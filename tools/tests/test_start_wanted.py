@@ -198,7 +198,7 @@ TAKEN = {"rmode-%s.txt", "uncap-%s.txt", "pro_try-%s.strike", "pro_cls-%s.strike
 OTHER = {
     "safe-%s.boot", "dm_less-%s.try",                                                  # gone at frame 120, before there is a menu
     "memstrike-%s.ini", "adapt-%s.ini", "early-%s.strike", "crash-%s.txt", "crash-%s.prev.txt",   # about crashes
-    "safe-%s.state", "netpool-%s.nopool", "netpool_scan-%s.refused", "ownpool-%s.low", "scanout-%s.early", "scanout-%s.lost", "scanout-%s.miss", "scanout-%s.seeded",   # what was seen
+    "fgok-%s", "safe-%s.state", "netpool-%s.nopool", "netpool_scan-%s.refused", "ownpool-%s.low", "scanout-%s.early", "scanout-%s.lost", "scanout-%s.miss", "scanout-%s.seeded",   # what was seen
     "config-%s.ini", "regdefer-%s", "ring_deny-%s", "rmsize-%s.txt", "rplace-%s.bin", "route-%s.bin", "state-%s.ini",      # settings, found places, a label, an old name
     "boot-%s.txt", "boot-%s.prev.txt", "mem-%s.txt", "netpool-%s.txt", "novec-%s.txt", "physhm-%s.txt", "rscale-%s.txt", "safe-%s.txt", "scan-%s.txt", "scan-%s.old.txt", "sysflex-%s.txt", "voutrace-%s.txt",   # logs
 }

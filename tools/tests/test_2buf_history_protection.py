@@ -209,6 +209,7 @@ static int g_pcopy_avail = 0, g_pcopy_k = 1;
 static volatile int g_pcopy_on = 0;
 static int g_mbuf_state = 1;
 static volatile int g_fg_off = 0;
+static int g_boot_fg_off;
 static uint32_t g_bw = 1920, g_bh = 1080, g_pitch = 1920;
 static uint32_t g_prev_idx = 0, g_prev2_idx = 0;
 static uint64_t g_buf[16];

@@ -144,6 +144,7 @@ static char g_osd_toast[64];
 static uint64_t g_osd_toast_until = 0;
 static char g_title_id[16] = "CUSA00001";
 static int g_reg_deferred = 0, g_user_reg_mode = 0, g_user_shave_mode = 0;
+static int g_boot_fg_off;
 static int g_tile_override = -1, g_beta_ini_set = 0, g_post_budget = 0, g_late_tail = 0, g_fade_hi = 0;
 static uint32_t g_last_disk_hash = 0;
 static int g_hz_mon_pend = 0, g_hz_mon_cnt = 0;

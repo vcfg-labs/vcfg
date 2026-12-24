@@ -529,7 +529,7 @@ def main() -> int:
         assert head.count("{") - head.count("}") == 1, call      # in the loop itself, under no condition
     # the menu itself asks opt_status.h with the same facts, and menu_restart.h goes by the word in the text
     now = fn(M, "static void opt_state_now(const fg_config_t *c, OptState *s)\n{")
-    assert "s->fg_next = fg_next_start() ? adapt_fg_forced_off() ? g_early_final ? 3 : 2 : 1 : 0;" in now and "s->fg_retry = g_safe_never && !g_boot_fg_off;" in now
+    assert "s->fg_next = fg_next_start() ? adapt_fg_forced_off() ? g_early_final ? 3 : 2 : 1 : 0;" in now and "s->fg_retry = g_safe_never && g_boot_fg_off != 1;" in now
     # the crash guard's framegen = 0 and mode = 0 are not saved as the player's: mode 0 would switch everything off for good
     assert 'fprintf(f, "mode = %d\\n", adapt_fg_forced_off() ? 8 : c.mode);' in fn(M, "static void cfg_save_game_ini(void)\n{")
     # what another thread goes by is written last: the block of the GPU, the open menu
