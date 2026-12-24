@@ -641,7 +641,17 @@ static const NpX g_np_x = { canvas_np_stage, canvas_np_stats };
 // A classic-by-default title (cv_classic_title: the canvas never fitted its memory) that the flag lists starts as a
 // canvas title, because only the pool makes the canvas possible there. If that launch ends without frame generation
 // (no pool, or the canvas refused), /data/bb_probe/netpool-<TITLE>.nopool is left behind and the next launches are
-// classic again, as before this file, until the owner deletes it.
+// classic again, as before this file, until RETRY in the app or another version of the plugin (busy_memo.h, mark_holds).
+static int mark_on_disk(const char *path)   // the file is there and speaks for this version (busy_memo.h, mark_holds)
+{
+    char b[128] = {0};
+    int fd = sceKernelOpen(path, 0 /*O_RDONLY*/, 0);
+    if (fd < 0) return 0;
+    long n = (long)sceKernelRead(fd, b, sizeof(b) - 1);
+    sceKernelClose(fd);
+    b[n > 0 ? n : 0] = 0;
+    return mark_holds(b, VCFG_TRACE_VERSION);
+}
 static void np_strike_path(char *p, size_t n) { snprintf(p, n, LOG_DIR "/netpool-%s.nopool", g_title_id); }
 static int g_np_retry = 0;   // pool_fallback: this start tries the canvas once more, the strike stays on the disk (main.c)
 static int np_strike_read(void)
@@ -649,10 +659,7 @@ static int np_strike_read(void)
     if (g_np_retry) return 0;
     char p[64];
     np_strike_path(p, sizeof(p));
-    int fd = sceKernelOpen(p, 0, 0);
-    if (fd < 0) return 0;
-    sceKernelClose(fd);
-    return 1;
+    return mark_on_disk(p);
 }
 static void np_strike_write(const char *why)
 {
@@ -660,7 +667,9 @@ static void np_strike_write(const char *why)
     np_strike_path(p, sizeof(p));
     int fd = sceKernelOpen(p, 0x601, 0666);
     if (fd < 0) return;
-    sceKernelWrite(fd, why, strlen(why));
+    char b[96];
+    int n = snprintf(b, sizeof(b), "%.60s v=" VCFG_TRACE_VERSION "\n", why);
+    if (n > 0) sceKernelWrite(fd, b, (size_t)n < sizeof(b) ? (size_t)n : sizeof(b) - 1u);
     sceKernelClose(fd);
 }
 

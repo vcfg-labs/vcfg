@@ -4179,17 +4179,10 @@ static void check_title_version_upgrade(void)
     sceKernelUnlink(p);
     snprintf(p, sizeof(p), LOG_DIR "/betaexp-%s.ini", g_title_id);   // BETAHEAL: a new version retries the beta defaults
     sceKernelUnlink(p);
-    {   // GOVBUSY3: a .nopool written by the busy-skip rule ("CANVAS GPU BUSY") retries the canvas on a new version;
-        // a .nopool of a memory refusal stays until it is deleted (unchanged)
-        snprintf(p, sizeof(p), LOG_DIR "/netpool-%s.nopool", g_title_id);
-        char nb[32] = {0};
-        int nfd = sceKernelOpen(p, 0 /*O_RDONLY*/, 0);
-        if (nfd >= 0) {
-            long nn = (long)sceKernelRead(nfd, nb, sizeof(nb) - 1);
-            sceKernelClose(nfd);
-            if (nn > 0 && gbm_nopool_expires(nb)) sceKernelUnlink(p);
-        }
-    }
+    snprintf(p, sizeof(p), LOG_DIR "/netpool-%s.nopool", g_title_id);   // holds for the version that wrote it (busy_memo.h, mark_holds)
+    sceKernelUnlink(p);
+    snprintf(p, sizeof(p), LOG_DIR "/netpool_scan-%s.refused", g_title_id);
+    sceKernelUnlink(p);
     // the novec note of 2.37-auto18 test builds (removed: the 2.36 canvas tier replaced it): a stale note is deleted
     snprintf(p, sizeof(p), LOG_DIR "/novec-%s.txt", g_title_id);
     sceKernelUnlink(p);
@@ -5920,8 +5913,7 @@ static int np_scan_refused(void)
     np_scan_title_path(p, sizeof(p));
     const char *paths[2] = { NP_SCAN_REFUSED, p };
     for (int i = 0; i < 2; i++) {
-        int fd = sceKernelOpen(paths[i], 0, 0666);
-        if (fd >= 0) { sceKernelClose(fd); return 1; }
+        if (mark_on_disk(paths[i])) return 1;
     }
     return 0;
 }
@@ -5930,7 +5922,7 @@ static int np_scan_refused_write(int32_t rc)   // 1: the global marker
     char b[96], p[80];
     int glob = rc == NP_SCAN_RC_MEMTYPE;
     np_scan_title_path(p, sizeof(p));
-    int n = snprintf(b, sizeof(b), "RegisterBuffers 0x%08x title %s\n", (unsigned)rc, g_title_id);
+    int n = snprintf(b, sizeof(b), "RegisterBuffers 0x%08x title %s v=" VCFG_TRACE_VERSION "\n", (unsigned)rc, g_title_id);
     int fd = sceKernelOpen(glob ? NP_SCAN_REFUSED : p, 0x601, 0666);
     if (fd < 0) return glob;
     if (n > 0) sceKernelWrite(fd, b, (size_t)n < sizeof(b) ? (size_t)n : sizeof(b) - 1u);

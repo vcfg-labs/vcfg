@@ -75,15 +75,20 @@ static inline int gbm_memo_retry(const char *memo, int pool_now)
 // 2026-11-29 CUSA16799 auto-20261129-194953 -> -200403). test_engsel feeds these files into the start model
 static inline int gbm_busy_nopool(int np_on) { return np_on != 0; }
 
-// a netpool-<title>.nopool written by this rule (and only that one) expires with a new plugin version, as
-// classic-<title>.auto does; a .nopool of a memory refusal stays until it is deleted by hand (unchanged)
-static inline int gbm_nopool_expires(const char *content)
+/* mark core (pure: tools/tests/test_marks.py) */
+// A mark on the disk that keeps something out ("netpool-<title>.nopool", "netpool_scan.refused") was right about the plugin that wrote it: what the
+// next version needs, and where it puts it, is another question. So it ends with " v=<version>" and holds for that version only; one without
+// a version (all of them up to 2.37-beta22) holds no longer. A new version pays with one start of a title that still does not fit, and marks it again.
+static inline int mark_holds(const char *content, const char *ver)
 {
-    const char *w = GBM_WHY;
-    if (!content) return 0;
-    while (*w && *content == *w) { w++; content++; }
-    return *w == 0;
+    const char *at = 0;
+    if (!content || !ver || !*ver) return 0;
+    for (const char *c = content; *c; c++) if (c[0] == ' ' && c[1] == 'v' && c[2] == '=') at = c + 3;
+    if (!at) return 0;
+    while (*ver && *at == *ver) { at++; ver++; }
+    return !*ver && (!*at || *at == ' ' || *at == '\n' || *at == '\r');
 }
+/* end mark core */
 
 // memo_retry: a memo written for a passing reason (the GPU was busy in one scene, no memory at one start) is no verdict
 // for good; only a new plugin version cleared it. The memo carries " left=N next=N ": classic for `left` starts, then one

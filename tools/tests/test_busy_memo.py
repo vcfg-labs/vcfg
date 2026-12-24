@@ -54,14 +54,6 @@ int main(void)
         CHECK(wr == 0 && sk == 1 && w && strcmp(w, c[i].why) == 0);
         printf("not written: %s\n", c[i].why);
     }
-    CHECK(gbm_nopool_expires("CANVAS GPU BUSY"));
-    CHECK(gbm_nopool_expires("CANVAS GPU BUSY\n"));
-    CHECK(!gbm_nopool_expires("CANVAS LOWMEM"));
-    CHECK(!gbm_nopool_expires("NO GPU MEM"));
-    CHECK(!gbm_nopool_expires("CANVAS GPU"));
-    CHECK(!gbm_nopool_expires(""));
-    CHECK(!gbm_nopool_expires(0));
-    printf(".nopool expiry: only \"CANVAS GPU BUSY\"\n");
     return fails ? 1 : 0;
 }
 """
@@ -96,11 +88,11 @@ def main() -> None:
     assert "safe_refuse" not in w, "the session goes on: no refusal"
     v = m[m.index("static void check_title_version_upgrade(void)"):]
     v = v[:v.index("\n}\n")]
-    assert "gbm_nopool_expires(nb)" in v and 'netpool-%s.nopool' in v, "the busy .nopool expires on a new version"
+    assert re.search(r'netpool-%s\.nopool", g_title_id\);[^\n]*\n\s*sceKernelUnlink\(p\);', v), ".nopool goes with a new version, whatever its reason (test_marks.py)"
     vn = (SRC / "vnotify.c").read_text(encoding="utf-8", errors="replace")
     t = re.search(r'strstr\(s, "GPU BUSY"\)\) \{[^\n]*\n\s*snprintf\(t, sizeof\(t\), "([^"]+)"\)', vn)
     assert t and len(t.group(1)) <= 80, "the notice text, at most VN_MAX_CHARS"
-    print("main.c wiring: IO thread decision, LOWMEM-order writer without refusal, busy .nopool expiry; notice: %r"
+    print("main.c wiring: IO thread decision, LOWMEM-order writer without refusal, notice: %r"
           % t.group(1))
     print("test_busy_memo: all checks passed")
 

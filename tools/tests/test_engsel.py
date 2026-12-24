@@ -490,11 +490,13 @@ static long sceKernelWrite(int fd, const void *b, size_t n)
 }
 static long sceKernelRead(int fd, void *b, size_t n) { if (n > (size_t)vf[fd].len) n = (size_t)vf[fd].len; memcpy(b, vf[fd].body, n); return (long)n; }
 static int sceKernelClose(int fd) { (void)fd; return 0; }
+#define VCFG_TRACE_VERSION "2.37"
 static char g_title_id[16];
 static void put(const char *fmt, const char *body)
 {
     char p[96]; snprintf(p, sizeof(p), fmt, g_title_id);
-    sceKernelWrite(sceKernelOpen(p, 1, 0), body, strlen(body));
+    char b[256]; snprintf(b, sizeof(b), "%s%s", body, strstr(fmt, ".nopool") ? " v=" VCFG_TRACE_VERSION : "");   /* written by this version (test_marks.py) */
+    sceKernelWrite(sceKernelOpen(p, 1, 0), b, strlen(b));
 }
 static const char *get(const char *fmt) { char p[96]; snprintf(p, sizeof(p), fmt, g_title_id); int i = vf_find(p); return i < 0 ? NULL : vf[i].body; }
 #define MEMO LOG_DIR "/classic-%s.auto"
@@ -554,7 +556,7 @@ D_REAL = "\n}\n".join(func(HOOKS_H, f"static inline int __attribute__((unused)) 
                       for n in ("cv_classic_title", "cv_pro_classic_pin_title", "cv_denied_title")) + "\n}\n"
 if "cv_base_classic_title" in BLOCK:   # the sources before the list was removed: the same starts can be played on them
     D_REAL += func(HOOKS_H, "static inline int __attribute__((unused)) cv_base_classic_title(void)") + "\n}\n"
-D_REAL += "".join(func(NETPOOL_H, s) + "\n}\n" for s in ("static int np_same_title(const char *a, const char *b)",
+D_REAL += "".join(func(NETPOOL_H, s) + "\n}\n" for s in ("static int np_same_title(const char *a, const char *b)", "static int mark_on_disk(const char *path)",
                                                         "static int np_strike_read(void)")).replace(
     "static int np_strike_read(void)", "static void np_strike_path(char *p, size_t n) { snprintf(p, n, NOPOOL, g_title_id); }\n"
     "static int np_strike_read(void)")
