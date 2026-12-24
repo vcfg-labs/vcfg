@@ -841,7 +841,7 @@ static void reset_session(const char *title, uint32_t fmt, uint32_t dfmt, size_t
            no STAGE line, before); a classic start has none and says nothing */
         char sp[96];
         snprintf(sp, sizeof(sp), LOG_DIR "/late60-%s.strike", g_title_id);
-        int want = classic_boot || vfs_find(sp) || vfs_find(AUTO_CANVAS_FILE) ? LATE60_OFF : LATE60_DEFAULT;
+        int want = classic_boot || late60_strike_read() == 2 || vfs_find(AUTO_CANVAS_FILE) ? LATE60_OFF : LATE60_DEFAULT;
         ASSERT(g_late60_flag == want);
         if (classic_boot) ASSERT(g_stage_lines == stages_before);
     }}
@@ -1344,9 +1344,20 @@ static int check_item2_strike_crash_loop_guard(void) {{
     CHECK_ITEM(g_reg_saw_strike == 1, 2, "late60-<CUSA>.strike was NOT written before RegisterBuffers / activation");
     CHECK_ITEM(vfs_find(strike_p) != NULL, 2, "late60-<CUSA>.strike missing right after activation");
 
-    /* 2b: Simulate crash at FG frame 100 (before 600 good FG frames): strike remains -> next plugin_load disables late60 + STAGE reason */
+    /* 2b: the start ends at FG frame 100 (before 600 good FG frames) without a crash report, as when the player closes the
+       game: the strike remains, the next start tries once more; the same again -> late60 off + STAGE reason. (Until
+       24.12.2026 one such end was enough: a quit in the first ~20 s turned late60 off for the version.) */
     for (int f = 0; f < 100; f++) late60_note_good_fg_frame();
     CHECK_ITEM(vfs_find(strike_p) != NULL, 2, "late60-<CUSA>.strike removed too early at 100 FG frames");
+    CHECK_ITEM(late60_strike_read() == 1, 2, "the first start must write count 1");
+    reset_session("CUSA09171", 0x88000000u, 9u, 0x10000000ull, 0);
+    CHECK_ITEM(g_late60_flag != LATE60_OFF, 2, "one quiet end turned late60 off");
+    g_flips = 100; sim_tick_win(100, 599u, 1u);
+    g_flips = 120; sim_gnm_flip_hook(1u);
+    sim_sustained_30_wins(&g_flips, 327u, 1u, 16);
+    sim_gnm_flip_hook(1u);
+    CHECK_ITEM(g_inject_on == 8 && late60_strike_read() == 2, 2, "the second try must run and write count 2");
+    for (int f = 0; f < 100; f++) late60_note_good_fg_frame();
 
     /* Relaunch WITHOUT clearing VFS: strike is present */
     reset_session("CUSA09171", 0x88000000u, 9u, 0x10000000ull, 0);

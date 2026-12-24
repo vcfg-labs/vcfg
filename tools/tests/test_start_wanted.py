@@ -46,7 +46,7 @@ static uint64_t g_now = 5000000, g_pad_read_t, g_pad_read_first;
 static uint64_t sceKernelGetProcessTime(void) { return g_now; }
 #define PRODIAG_ENABLED 1
 static volatile int g_pro_try_strike_armed, g_pro_try_tripped, g_late60_strike_armed, g_camvec_strike_armed;
-static int g_camvec_leftover, g_ladder_wrote_memo, g_bx_armed;
+static int g_pro_quiet, g_late60_leftover, g_camvec_leftover, g_ladder_wrote_memo, g_bx_armed;
 static const char *g_pro_strike_kind = "pro_try";
 static struct { int armed_cleared; } g_pro_wd;
 static BetaExpState g_bx;
@@ -78,18 +78,29 @@ static BetaExpState disk(void) { BetaExpState b; beta_exp_parse(fs_get(P("betaex
 #define BUSY "CANVAS GPU BUSY need=0x0 free=0x0 short=0x0 (0.0MB) pool=1 left=%u next=%u fmt=0x88000000 1920x1080 neo=0\n"
 static void memo_file(unsigned left, unsigned next) { char t[192]; snprintf(t, sizeof(t), BUSY, left, next); fs_put(P("classic-TITLE00001.auto"), t); }
 static int memo_start(void) { g_memo_retry = g_memo_busy_try = 0; g_memo_wait = 1; g_flips = 0; classic_memo_wait_check(); g_flips = 300; return g_memo_retry; }   /* 2: this start tries the canvas */
+static int guarded(char *w, size_t n) { return pro_try_strike_read(w, n) || (g_pro_quiet & pro_quiet_bit()); }   /* the file is there, forgiven or not */
 int main(void)
 {
     char why[64];
+    /* the player closes the game with the PS button in its first seconds: once is forgiven, twice in a row is not, a crash never */
+    for (int k = 0; k < 2; k++) {
+        clean(); g_pro_strike_kind = k ? "pro_cls" : "pro_try"; g_pro_quiet = 0;
+        CHECK(pro_try_strike_read(why, sizeof(why)) == 0 && pro_try_strike_write("armed: not there yet"), "the first start");
+        CHECK(pro_try_strike_read(why, sizeof(why)) == 0, "one quiet end: %s", why);
+        CHECK(pro_try_strike_write("armed: not there yet") && pro_try_strike_read(why, sizeof(why)) == 1 && !strcmp(why, "armed again: not there yet"), "two in a row: %s", why);
+        pro_try_strike_clear(); CHECK(!guarded(why, sizeof(why)), "good frames");
+        pro_try_strike_write("armed: not there yet"); CHECK(pro_try_strike_read(why, sizeof(why)) == 0, "starts from zero after them");
+        pro_try_strike_write("crash sig=11 flips=300"); CHECK(pro_try_strike_read(why, sizeof(why)) == 1, "a crash counts at once");
+    }
     /* a PS4 Pro start, on either engine */
     for (int k = 0; k < 2; k++) {
-        clean(); g_pro_strike_kind = k ? "pro_cls" : "pro_try";
+        clean(); g_pro_strike_kind = k ? "pro_cls" : "pro_try"; g_pro_quiet = 0;
         CHECK(pro_try_strike_write("armed: not there yet"), "written"); g_pro_try_strike_armed = 1; keep();
-        CHECK(pro_try_strike_read(why, sizeof(why)) == 1, "a death: struck");
-        start_wanted(1); CHECK(!pro_try_strike_read(why, sizeof(why)) && !g_pro_try_strike_armed && g_wanted == 1 && g_told == 1, "wanted: %s", g_said);
-        start_wanted(0); CHECK(pro_try_strike_read(why, sizeof(why)) == 1 && !strncmp(why, "armed", 5) && g_pro_try_strike_armed == 1 && g_wanted == 0, "refused: guarded again, %s", why);
+        CHECK(guarded(why, sizeof(why)), "a death: counted");
+        start_wanted(1); CHECK(!guarded(why, sizeof(why)) && !g_pro_try_strike_armed && g_wanted == 1 && g_told == 1, "wanted: %s", g_said);
+        start_wanted(0); CHECK(guarded(why, sizeof(why)) && !strncmp(why, "armed", 5) && g_pro_try_strike_armed == 1 && g_wanted == 0, "refused: guarded again, %s", why);
         /* its good frames came while the game was on its way out: nothing would ever take a new one back */
-        start_wanted(1); g_pro_wd.armed_cleared = 1; start_wanted(0); CHECK(!pro_try_strike_read(why, sizeof(why)) && !g_pro_try_strike_armed, "good meanwhile");
+        start_wanted(1); g_pro_wd.armed_cleared = 1; start_wanted(0); CHECK(!guarded(why, sizeof(why)) && !g_pro_try_strike_armed, "good meanwhile");
         /* the watchdog's word, or no strike of this start: stays */
         clean(); pro_try_strike_write("black"); keep(); start_wanted(1); CHECK(same(), "a verdict"); start_wanted(0); CHECK(same() && !g_pro_try_strike_armed, "a verdict");
     }
@@ -135,7 +146,7 @@ def real(wanted: str) -> str:
     m = MAIN
     beta = cut(m, "/* beta heal core */", "/* end beta heal core */")
     heads = ("static void classic_memo_path(", "static int classic_memo_read(", "static int classic_memo_put(", "static int classic_memo_mark(", "static int classic_memo_wait_put(",
-             "static void classic_memo_wait_check(", "static void pro_try_strike_path(", "static int pro_try_strike_read(", "static int pro_try_strike_write(", "static void pro_try_strike_clear(",
+             "static void classic_memo_wait_check(", "static int pro_quiet_bit(", "static void pro_try_strike_path(", "static int pro_try_strike_read(", "static int pro_try_strike_write(", "static void pro_try_strike_clear(",
              "static void __attribute__((unused)) late60_strike_path(", "static int __attribute__((unused)) late60_strike_read(", "static int __attribute__((unused)) late60_strike_write(",
              "static void __attribute__((unused)) late60_strike_clear(", "static void vstrike_path(", "static int vstrike_count(", "static int vstrike_read(", "static int vstrike_write(", "static void vstrike_clear(")
     globs = ("static int g_memo_retry = 0;   //", "static int g_memo_wait = 0;    //", "static int g_memo_busy_try = 0;   //", "static char g_memo_line[192];")

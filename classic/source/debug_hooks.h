@@ -784,6 +784,12 @@ static void crash_sig_handler(int sig, void *info, void *uctx)
     }
     // Crash-driven self-adaptation: persist automatic workaround in adapt-<TITLE>.ini for the next start.
     // Never mutate adapt-<TITLE>.ini when the fault originated inside a third-party PRX plugin (e.g. game_patch.prx, OxagonLite_156.prx).
+    if (g_late60_strike_armed) {   // a crash is a verdict; an end without one is counted (late60_strike_read)
+        char lp[96];
+        snprintf(lp, sizeof(lp), LOG_DIR "/late60-%s.strike", g_title_id);
+        int fd_l = sceKernelOpen(lp, 0x601 /*O_WRONLY|O_CREAT|O_TRUNC*/, 0666);
+        if (fd_l >= 0) { sceKernelWrite(fd_l, "late60 2\n", 9); sceKernelClose(fd_l); }
+    }
     char tp_mod[64] = "";
     uintptr_t rip_check = uctx ? (uintptr_t)((const uint64_t *)uctx)[28] : 0;
     int is_tp_fault = crash_resolve_third_party_mod(rip_check, tp_mod, sizeof(tp_mod)) ||

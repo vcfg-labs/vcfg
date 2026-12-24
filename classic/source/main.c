@@ -7247,8 +7247,15 @@ static void pro_try_strike_path(char *out, size_t cap)
     snprintf(out, cap, LOG_DIR "/%s-%s.strike", g_pro_strike_kind, g_title_id);   // PROPATH: pro_try / pro_cls
 }
 
+// A file that still says "armed:" is a start that ended without a verdict: killed, or simply closed by the player in its
+// first seconds. One such end is forgiven (as camvec's CAMPUB2 rule): this start tries again and arms it as "armed again:",
+// which counts. A crash, the watchdog and a write of any other reason count at once. g_pro_quiet: bit 0 pro_try, bit 1 pro_cls.
+static int g_pro_quiet = 0;
+static int pro_quiet_bit(void) { return strcmp(g_pro_strike_kind, "pro_cls") == 0 ? 2 : 1; }
+
 static int pro_try_strike_read(char *reason, size_t cap)
 {
+    g_pro_quiet &= ~pro_quiet_bit();
     if (reason && cap) reason[0] = 0;
     char p[96];
     pro_try_strike_path(p, sizeof(p));
@@ -7261,6 +7268,11 @@ static int pro_try_strike_read(char *reason, size_t cap)
     b[n] = 0;
     while (n > 0 && (b[n - 1] == '\n' || b[n - 1] == '\r')) b[--n] = 0;
     if (reason && cap) snprintf(reason, cap, "%s", b[0] ? b : "strike");
+    if (strncmp(b, "armed:", 6) == 0) {
+        g_pro_quiet |= pro_quiet_bit();
+        STAGE("PROTRY: %s says '%s': one start ended early without a crash -> tried once more", p, b);
+        return 0;
+    }
     return 1;
 }
 
@@ -7268,7 +7280,8 @@ static int pro_try_strike_write(const char *why)
 {
     char p[96], b[80];
     pro_try_strike_path(p, sizeof(p));
-    int n = snprintf(b, sizeof(b), "%s\n", (why && why[0]) ? why : "strike");
+    int again = why && strncmp(why, "armed:", 6) == 0 && (g_pro_quiet & pro_quiet_bit());
+    int n = snprintf(b, sizeof(b), "%s%s\n", again ? "armed again" : "", again ? why + 5 : (why && why[0]) ? why : "strike");
     size_t len = (n > 0) ? ((size_t)n < sizeof(b) ? (size_t)n : sizeof(b) - 1u) : 0u;
     int fd = sceKernelOpen(p, 0x601 /*O_WRONLY|O_CREAT|O_TRUNC*/, 0666);
     if (fd < 0 || !len) {
@@ -12349,21 +12362,26 @@ static void __attribute__((unused)) late60_strike_path(char *out, size_t cap)
     snprintf(out, cap, LOG_DIR "/late60-%s.strike", g_title_id);
 }
 
+// "late60 <n>": n starts in a row ended before the good frames (as vstrike below, CAMPUB2). 1 = a player who closed the game
+// inside those ~20 s, or a start that was killed: tried again. 2 = off; a crash in them writes 2 at once (debug_hooks.h).
+static int g_late60_leftover = 0;
+// _read: 0 = no file, else 1 or 2.
 static int __attribute__((unused)) late60_strike_read(void)
 {
-    char p[96];
+    char p[96], b[16] = {0};
     late60_strike_path(p, sizeof(p));
     int fd = sceKernelOpen(p, 0, 0);
     if (fd < 0) return 0;
+    long n = (long)sceKernelRead(fd, b, sizeof(b) - 1u);
     sceKernelClose(fd);
-    return 1;
+    return n >= 8 && b[6] == ' ' && b[7] >= '2' ? 2 : 1;
 }
 
 static int __attribute__((unused)) late60_strike_write(void)
 {
     char p[96], b[64];
     late60_strike_path(p, sizeof(p));
-    int n = snprintf(b, sizeof(b), "late60\n");
+    int n = snprintf(b, sizeof(b), "late60 %d\n", g_late60_leftover ? 2 : 1);
     size_t len = (n > 0) ? ((size_t)n < sizeof(b) ? (size_t)n : sizeof(b) - 1u) : 0u;
     int fd = sceKernelOpen(p, 0x601 /*O_WRONLY|O_CREAT|O_TRUNC*/, 0666);
     if (fd < 0 || !len) {
@@ -12392,7 +12410,7 @@ static void __attribute__((unused)) late60_strike_clear(void)
 /* CAMPUB core */
 // The per-title crash guard of a feature started during the game, late60's rule for any feature: <LOG_DIR>/<kind>-<CUSA>
 // .strike written before the set-up, removed after LATE60_GOOD_FG_FRAMES good FG frames, deleted by a new plugin version
-// (late60 keeps its own four helpers: test_late60_step compiles them by name, and its strike stays one-shot).
+// (late60 keeps its own four helpers: test_late60_step compiles them by name; its file has the same counter).
 // CAMPUB2: the file holds a counter, "<kind> <n>": the sessions in a row that set the feature up and ended before the
 // good frames (a crash, or a player who quit inside those ~20 s - both leave the file). An old-format / unreadable text
 // counts as 1. The caller decides what a count means (camvec: 1 = try again and write 2, 2 = off).
@@ -17292,10 +17310,13 @@ s32 attr_public __attribute__((force_align_arg_pointer)) plugin_load(s32 argc, c
         g_late60_fg_good = 0;
         {
             int l60d = (g_auto_canvas && m == 8 && !g_bench_enabled && g_canvas_mode) ? late60_read_flag() : LATE60_OFF;
-            int l60s = l60d != LATE60_OFF && late60_strike_read();
+            int l60n = l60d != LATE60_OFF ? late60_strike_read() : 0;
+            int l60s = l60n >= 2;
+            g_late60_leftover = l60n == 1;
+            if (l60n == 1) STAGE("late60: one start ended before %u good FG frames, no crash -> tried again", (unsigned)LATE60_GOOD_FG_FRAMES);
             g_late60_flag = late60_boot_flag(l60d, g_is_neo, l60s);
             if (l60s) {
-                STAGE("late60: disabled for %s (" LOG_DIR "/late60-%s.strike exists: previous late activation did not complete %u FG frames; "
+                STAGE("late60: disabled for %s (" LOG_DIR "/late60-%s.strike says 2: a crash, or two late activations in a row that did not complete %u FG frames; "
                       "delete that file or update the plugin to try again)", g_title_id, g_title_id, (unsigned)LATE60_GOOD_FG_FRAMES);
             } else if (l60d == LATE60_DEFAULT && g_late60_flag == LATE60_OFF) {
                 STAGE("late60: off by default on PS4 Pro for %s ('1' in " LATE60_FILE " forces it)", g_title_id);
