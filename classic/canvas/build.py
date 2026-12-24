@@ -658,11 +658,12 @@ def build(args):
         ctable=pcwb+16
         otable=ctable+16*len(C2.C2_VBUF_SPEC)
         fttable=(otable+16*(1+len(TR.TR_VBUF_SPEC))+31)&~31
-        table=fttable+96   # +0 V# ft_va, +16 ft_ctrl[4], +32 T# mid0, +64 T# mid1
+        layer=fttable+96   # after +0 V# ft_va, +16 ft_ctrl[4], +32 T# mid0, +64 T# mid1: pc_layer {strength, the gaps of digit 1 and 2, 0}
+        table=layer+16
         for s in steps:
             if s['kind'].startswith('pc_'):
                 # F4: the passes that read the game vector decode a gv_wide target themselves (pcnet._vel, ptable flags.z)
-                s.update(gtable=gtable,ptable=ptable,ztex=ztex,zflags=zflags,gwide=gtable+144,pcwb=pcwb)
+                s.update(gtable=gtable,ptable=ptable,ztex=ztex,zflags=zflags,gwide=gtable+144,pcwb=pcwb,layer=layer)
                 if s['kind'] in PC.PHASE_PASSES:
                     s.update(fttable=fttable)
             if s['kind'].startswith('c2_'):
@@ -992,6 +993,7 @@ def build(args):
                f'#define CV_FT_CTRL {fttable+16}u',
                f'#define CV_FT_MID0 {fttable+32}u',
                f'#define CV_FT_MID1 {fttable+64}u',
+               f'#define CV_LAYER {layer}u',
                f'#define CV_FT_KEY_BYTES {270*480*4}u',
                f'#define CV_FT_BUF_BYTES {270*480*8}u',
                f'#define CV_FLOW_T_PASS {next(i for i,s in enumerate(steps) if s["kind"]=="flow_t")}u',

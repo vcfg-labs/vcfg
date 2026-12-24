@@ -1920,9 +1920,10 @@ def part_c() -> None:
     gvstill_orders = [l.split()[-1] for l in fo if l.startswith("F gvstill ")]
     # an identified target falls back to the shadow after CV_MV_FB_K bad checks in a row (7457555: 3; it was the first)
     k = int(re.search(r"#define CV_MV_FB_K (\d+)u", cl_txt).group(1))
-    assert gvbad_orders[:k] == ["24"] * k and all(x == "92" for x in gvbad_orders[k:]) and len(gvbad_orders) > 2 * k, \
+    # 26: the net's order (24 until pc_range and pc_layer came)
+    assert gvbad_orders[:k] == ["26"] * k and all(x == "92" for x in gvbad_orders[k:]) and len(gvbad_orders) > 2 * k, \
         gvbad_orders
-    assert gvstill_orders[:2] == ["92", "13"] and all(x == "24" for x in gvstill_orders[2:]), gvstill_orders
+    assert gvstill_orders[:2] == ["92", "13"] and all(x == "26" for x in gvstill_orders[2:]), gvstill_orders
     kinds = sorted({l.split()[1] for l in fo})
     print(f"C flag off: {len(fo)} frames ({', '.join(kinds)}), CV_EGOMO=1 == CV_EGOMO=0 (0 B Flex) + Task 2 per-frame fallback")
     fn_ = [l for l in on.splitlines() if l.startswith("F ")]
