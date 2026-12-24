@@ -453,6 +453,7 @@ static int g_ss_held = 0, g_np_slim_own_flex = 0, g_scan_ex = 0, g_valve_flex_on
 static uint64_t g_freq = 1000000ull, g_t0 = 0;
 #define beta_exp_io_tick(now, flips) ((void)0)       // BETAHEAL: test_beta_heal
 {AC.fn(main_c, "static int classic_memo_res_stale(")}
+{AC.fn(main_c, "static int classic_memo_hdr_stale(")}
 {AC.fn((root / "classic" / "source" / "debug_hooks.h").read_text(encoding="utf-8"), "static inline int __attribute__((unused)) cv_classic_title(void)")}
 static int fg_forced(void) {{ return 0; }}           // FORCEFG (force_fg = 0): test_forcefg
 static int lock_keeps60(uint32_t b) {{ return 0; }}

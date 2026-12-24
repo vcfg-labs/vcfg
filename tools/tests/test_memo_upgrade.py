@@ -16,6 +16,8 @@ with CANVAS RES at frame 120 and wrote the same memo again.
    files (adapt, safe, late60 strike, ...) are still deleted unconditionally.
 5. The way out of a kept memo: at frame INJECT_AFTER_FLIPS on a Pro, a CANVAS RES memo written for another size is
    deleted when this start's frame is 1920x1080 (classic_memo_res_stale, host-compiled), with one STAGE line.
+6. CANVAS HDR PQ follows the player's HDR setting: the same check deletes it when this start's frame is 1920x1080 SDR
+   (classic_memo_hdr_stale, host-compiled).
 """
 import pathlib
 import re
@@ -143,9 +145,46 @@ def test_res_memo_cleared_when_output_changes():
     assert "    if (g_is_neo > 0) classic_memo_res_check();\n" in fc, "checked at frame INJECT_AFTER_FLIPS on a Pro"
     ck = body("static void classic_memo_res_check(void)")
     assert "classic_memo_read(line, sizeof(line))" in ck and "classic_memo_res_stale(line, g_is_neo, g_bw, g_bh)" in ck
+    assert "classic_memo_hdr_stale(line, g_is_neo, g_bw, g_bh, pq)" in ck
+    assert "int pq = g_cv_scanout_fmt == 0x88740000u || g_attr.format == 0x88740000u;" in ck, "the frame-120 HDR PQ test"
     assert ck.count("sceKernelUnlink(p)") == 1 and ck.count("STAGE(") == 1
     m = re.search(r"char line\[(\d+)\]", ck)
     assert m and int(m.group(1)) >= 160, "the whole memo line as classic_memo_read keeps it"
+
+
+def test_hdr_memo_cleared_when_output_is_sdr():
+    fn = body("static int classic_memo_hdr_stale(const char *line, int neo, uint32_t w, uint32_t h, int pq)") + "\n}\n"
+    hdr = "CANVAS HDR PQ need=0x0 free=0x0 short=0x0 (0.0MB) fmt=0x88740000 3840x2160 neo="
+    cases = [
+        # (memo line, neo, w, h, pq, stale)
+        (hdr + "1", 1, 1920, 1080, 0, 1),
+        (hdr.replace("3840x2160", "1920x1080") + "1\n", 1, 1920, 1080, 0, 1),
+        (hdr + "1", 1, 1920, 1080, 1, 0),
+        (hdr + "1", 1, 3840, 2160, 0, 0),
+        (hdr + "1", 0, 1920, 1080, 0, 0),
+        (hdr + "0", 1, 1920, 1080, 0, 0),
+        (hdr + "10", 1, 1920, 1080, 0, 0),
+        (hdr.replace("HDR PQ", "LOWMEM") + "1", 1, 1920, 1080, 0, 0),
+        (hdr.replace("HDR PQ", "FORMAT") + "1", 1, 1920, 1080, 0, 0),
+    ]
+    drv = ["#include <stdio.h>", "#include <stdint.h>", "#include <string.h>", fn, "int main(void)", "{"]
+    for line, neo, w, h, pq, _ in cases:
+        esc = line.replace("\n", "\\n")
+        drv.append(f'    printf("%d\\n", classic_memo_hdr_stale("{esc}", {neo}, {w}u, {h}u, {pq}));')
+    drv += ['    printf("%d\\n", classic_memo_hdr_stale(0, 1, 1920u, 1080u, 0));', "    return 0;", "}"]
+    with tempfile.TemporaryDirectory() as d:
+        src = pathlib.Path(d) / "hdr.c"
+        src.write_text("\n".join(drv) + "\n")
+        exe = pathlib.Path(d) / "hdr"
+        subprocess.run(host_cc.cmd("-std=gnu11", "-Wall", "-Wextra", "-Werror", str(src), "-o", str(exe)), check=True)
+        out = subprocess.run([str(exe)], capture_output=True, text=True, check=True).stdout.split()
+    assert out == [str(c[5]) for c in cases] + ["0"], out
+
+
+def test_pro_classic_start_names_its_reason():
+    j = SRC.index("stays on classic frame generation (2.36 path: %s)")
+    why = SRC[j:j + 700]
+    assert why.index("g_pro_cls && g_pro_cls_why ? g_pro_cls_why") < why.index("the canvas does not fit its memory")
 
 
 def main():

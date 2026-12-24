@@ -4163,6 +4163,15 @@ static int classic_memo_res_stale(const char *line, int neo, uint32_t w, uint32_
     return mw != w || mh != h;
 }
 
+// The same for a Pro "CANVAS HDR PQ" memo, whose reason follows the player's HDR setting: 1 when this start's frame is the
+// 1920x1080 the canvas takes and not HDR10 PQ. A larger SDR frame gives CANVAS RES next, so that memo stays.
+static int classic_memo_hdr_stale(const char *line, int neo, uint32_t w, uint32_t h, int pq)
+{
+    if (!line || neo <= 0 || pq || w != 1920u || h != 1080u || strncmp(line, "CANVAS HDR PQ ", 14) != 0) return 0;
+    const char *t = strstr(line, " neo=1");
+    return t && (t[6] == 0 || t[6] == '\n' || t[6] == '\r');
+}
+
 // 1 when the memo is a Pro "CANVAS RES ... <W>x<H> neo=1" line for a frame above 1920x1080 (plugin_load: the first start
 // without a pro_hi_<TITLE> file). No sscanf: libc's stdio faults that early.
 static int classic_memo_res_gt1080(const char *line, int neo)
@@ -7339,17 +7348,19 @@ static void classic_memo_busy_poll(uint64_t now, uint32_t busy_offs, int gen)
     classic_memo_retry_done();
 }
 
-// Frame INJECT_AFTER_FLIPS on a Pro: a stale CANVAS RES memo (classic_memo_res_stale) is deleted; this start keeps
-// its engine, the next one decides again.
+// Frame INJECT_AFTER_FLIPS on a Pro: a stale CANVAS RES memo (classic_memo_res_stale) or HDR PQ memo
+// (classic_memo_hdr_stale) is deleted; this start keeps its engine, the next one decides again.
 static void classic_memo_res_check(void)
 {
     char line[160];
-    if (!classic_memo_read(line, sizeof(line)) || !classic_memo_res_stale(line, g_is_neo, g_bw, g_bh)) return;
+    int pq = g_cv_scanout_fmt == 0x88740000u || g_attr.format == 0x88740000u;   // HDR10 PQ
+    if (!classic_memo_read(line, sizeof(line)) || (!classic_memo_res_stale(line, g_is_neo, g_bw, g_bh) &&
+                                                   !classic_memo_hdr_stale(line, g_is_neo, g_bw, g_bh, pq))) return;
     char p[96];
     classic_memo_path(p, sizeof(p));
     int r = sceKernelUnlink(p);
-    STAGE("auto_canvas: frame %u output %ux%u differs from classic-%s.auto (%s) -> memo deleted (ret 0x%x), the next "
-          "start tries the canvas", g_flips, g_bw, g_bh, g_title_id, line, (unsigned)r);
+    STAGE("auto_canvas: frame %u output %ux%u%s differs from classic-%s.auto (%s) -> memo deleted (ret 0x%x), the next "
+          "start tries the canvas", g_flips, g_bw, g_bh, pq ? " HDR PQ" : "", g_title_id, line, (unsigned)r);
 }
 #else
 static void classic_memo_write(const char *why, uint32_t fmt) { (void)why; (void)fmt; }
@@ -17682,6 +17693,7 @@ s32 attr_public __attribute__((force_align_arg_pointer)) plugin_load(s32 argc, c
             STAGE("canvas: title %s stays on classic frame generation (2.36 path: %s)", g_title_id,
                   fp == FGP_CLASSIC ? "the launcher's FG path CLASSIC 2.36" :
                   cv_denied ? "canvas denied for title (known GPU fault)" :
+                  g_pro_cls && g_pro_cls_why ? g_pro_cls_why :   // PROPATH clears has_memo
                   has_memo ? "memo classic-.auto from previous canvas failure" : "the canvas does not fit its memory");
         g_late60_done = 0;
         g_late60_req = 0;

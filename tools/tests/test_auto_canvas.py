@@ -968,6 +968,7 @@ static size_t mlr_ups_bytes(void) {{ return 0; }}
 {ss_fn}
 {mem_gate}
 {fn(main_c, "static int classic_memo_res_stale(")}
+{fn(main_c, "static int classic_memo_hdr_stale(")}
 {mbufs_ready_fn}
 {safe_refuse_fn}
 
