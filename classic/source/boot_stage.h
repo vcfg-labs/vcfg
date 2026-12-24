@@ -77,7 +77,8 @@ static void boot_stage(const char *fmt, ...)
             if (!__atomic_exchange_n(&g_boot_lock, 1u, __ATOMIC_ACQUIRE)) { got_lock = 1; break; }
         }
     }
-    static char line[340], path[64], prev[64];
+    char line[340], path[64];
+    static char prev[64];
     int n = snprintf(line, sizeof(line), "%5llu.%03llu [t:%d f:%u] %s\n", (unsigned long long)(us / 1000000ull),
                      (unsigned long long)(us / 1000ull % 1000ull), tid, boot_stage_flips(), buf);
     if (n <= 0) {
@@ -91,6 +92,14 @@ static void boot_stage(const char *fmt, ...)
         return;
     }
     snprintf(path, sizeof(path), LOG_DIR "/boot-%s.txt", g_title_id);
+    if (!got_lock) {   // somebody is stuck in the write below, or this is the crash report: with a descriptor of our own.
+        int fd = sceKernelOpen(path, 0x209 /*O_WRONLY|O_CREAT|O_APPEND*/, 0666);   // The shared one may be closed under us, and its number be a file of the game by then
+        if (fd >= 0) {
+            sceKernelWrite(fd, line, (size_t)n);
+            sceKernelClose(fd);
+        }
+        return;
+    }
     if (cur_line == 0) {   // the start before is kept as boot-<TITLE>.prev.txt (testers often start a game 2-3 times)
         snprintf(prev, sizeof(prev), LOG_DIR "/boot-%s.prev.txt", g_title_id);
         sceKernelMkdir(LOG_DIR, 0777);
@@ -114,7 +123,7 @@ static void boot_stage(const char *fmt, ...)
             g_boot_fd = -1;
         }
     }
-    if (got_lock) __atomic_store_n(&g_boot_lock, 0u, __ATOMIC_RELEASE);
+    __atomic_store_n(&g_boot_lock, 0u, __ATOMIC_RELEASE);
 }
 
 #define STAGE(...) do { boot_stage(__VA_ARGS__); BLOG(__VA_ARGS__); } while (0)

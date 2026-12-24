@@ -25,13 +25,14 @@ static void vs_note_stage(const char *s) { (void)s; }
 #define BLOG(...) ((void)0)
 static uint64_t sceKernelGetProcessTime(void) { static uint64_t t; return t += 1000; }
 static int scePthreadGetthreadid(void) { return 1; }
-static int sceKernelOpen(const char *p, int f, int m) { (void)p; (void)m; return f ? 5 : -1; }
-static int sceKernelClose(int fd) { (void)fd; return 0; }
+static int next_fd = 5, last_closed, last_written;
+static int sceKernelOpen(const char *p, int f, int m) { (void)p; (void)m; return f ? next_fd++ : -1; }
+static int sceKernelClose(int fd) { last_closed = fd; return 0; }
 static int sceKernelRename(const char *a, const char *b) { (void)a; (void)b; return 0; }
 static int sceKernelMkdir(const char *a, int m) { (void)a; (void)m; return 0; }
 static long sceKernelWrite(int fd, const void *b, size_t n);
 #include "boot_stage.h"
-static long sceKernelWrite(int fd, const void *b, size_t n) { (void)fd; fwrite(b, 1, n, stdout); return (long)n; }
+static long sceKernelWrite(int fd, const void *b, size_t n) { last_written = fd; fwrite(b, 1, n, stdout); return (long)n; }
 int main(void)
 {
     STAGE("plugin_load enter: title=%s", g_title_id);
@@ -43,6 +44,13 @@ int main(void)
     }
     STAGE("game VideoOutOpen(user=%d bus=%d index=%d param=%p) = %d", 255, 0, 0, (void *)0, 1);
     STAGE("game VideoOutClose done = 0x%08x", 0u);
+    g_boot_lock = 1;   /* another thread is in the middle of its line for longer than we wait */
+    int shared = g_boot_fd;
+    STAGE("beside the lock");
+    int own_fd = last_written != shared && last_closed == last_written && g_boot_fd == shared && g_boot_lock == 1;
+    g_boot_lock = 0;
+    STAGE("with the lock again: %s", own_fd && last_written != shared ? "own descriptor" : "SHARED");
+    if (last_written != shared) STAGE("the shared one was lost");
     g_flips = 120;
     STAGE("LADDER step 2 (netpool): canvas in external physhm pool");
     for (int i = 0; i < 1000; i++) STAGE("some other line %d", i);
@@ -79,5 +87,6 @@ check("a call we changed ourselves is listed however late", any("(shaved" in l f
 check("the game's VideoOut lines are no memory calls", any("VideoOutOpen" in l for l in out) and any("VideoOutClose done" in l for l in out))
 check("the decision at frame 120 is in the file", any(re.search(r" f:120\] LADDER step 2", l) for l in out))
 check("the file still ends at 600 lines", len(out) == 601 and out[-1] == "(boot stage limit reached)")
-print("7 checks, %d failed" % fails)
+check("a line beside a held lock goes through a descriptor of its own", any("beside the lock" in l for l in out) and any("own descriptor" in l for l in out) and not any("was lost" in l for l in out))
+print("8 checks, %d failed" % fails)
 sys.exit(1 if fails else 0)
