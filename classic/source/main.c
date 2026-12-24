@@ -16594,6 +16594,7 @@ static void pad_menu_real(const PadDataRaw *latest)
 #include "menu_restart.h"
 
 #include "pad_keep.h"
+#include "start_wanted.h"
 #if VCFG_DEV_REMOTE
 #include "avtrace_voev.h"   // VOEV dev telemetry: needs padhook_prologue_bad / padhook_hex above
 #include "waitmap.h"        // WAITMAP dev census: what the game waits for between two flips (flag LOG_DIR/waitmap)

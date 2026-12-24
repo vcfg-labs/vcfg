@@ -51,7 +51,7 @@ static inline DevVerdict dev_verdict(const DevVerdictIn *in)
     const char *fv = (v.crash_live && dv_ver_known(in->crash_ver)) ? in->crash_ver : in->game_ver;
     int newver = failed && dv_ver_known(fv) && dv_ver_known(in->inst_ver) && dv_ver_newer(in->inst_ver, fv);
     v.state = newver ? DV_NEWVER : v.crash_live ? DV_CRASH : (in->safe_state > 0 || in->hint_diag) ? DV_HINT : DV_NONE;
-    v.can_retry = failed || in->has_crash || in->hint_diag;
+    v.can_retry = failed || in->has_crash;   // a diagnosis alone is read from the logs: nothing to forget, the button would do nothing
     return v;
 }
 

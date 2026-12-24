@@ -51,12 +51,11 @@ static int rs_image(OrbisKernelModuleInfo *mi) { (void)mi; return g_module; }
 static int sys_sdk_proc_info(struct proc_info *pi) { if (!g_path) return -1; memcpy(pi->path, g_path, strlen(g_path) < 64 ? strlen(g_path) + 1 : 64); return 0; }
 static FILE *g_log;
 static int g_wanted, g_wanted_at;                                             /* render_mode.h: told before the call; taken back after a refusal */
-static void rm_wanted(int on) { g_wanted = on; }
+static int g_told;                                                           /* start_wanted.h: everything that takes the end of a start for its death; once at the press, once more after a refusal */
+static void start_wanted(int on) { g_wanted = on; g_told += on; }
 static int g_calls, g_answer, g_drained, g_hz_at, g_saved_at;
 static int g_state = -1;                                                     /* the safe state written, and the restarts by then */
 static void safe_state_write(int st) { g_state = st * 10 + g_calls; }
-static int g_told;                                                           /* the trial of "Unlock FPS" knows that the player did it */
-static void ua_restarts(void) { g_told++; }
 typedef struct { uint32_t st_dev; } Ps4Stat;
 static uint32_t g_mounts, g_dirs, g_mount_late; static int g_root = 1;       /* /savedata0..: mounted, an empty folder; mounted while the log is written; "/" can be asked */
 static int ps4_stat(const char *p, Ps4Stat *st)
@@ -271,7 +270,8 @@ int main(void)
     AT120(); g_hz_bad_t = g_now + 3800000u; twice(); CHECK(g_calls == 1 && g_call_still >= 2000000u);    /* it is away once more */
     for (int bad = -1; bad <= 120; bad += 121) {                                                     /* it never comes back, or nobody can tell */
         AT120(); g_hz_bad = bad; g_hz_ok_t = ~0ull; uint64_t t = g_now; twice();
-        CHECK(!g_calls && !g_wanted && !g_mr_hold_until && !g_told && !strncmp(g_osd_toast, "RESTART REFUSED", 15) && g_now - t < 13000000u); g_hz_ok_t = 0;
+        /* told at the press since review 17 (the wait counts as the player's end too) and taken back: g_wanted 0. Until then "Unlock FPS" was told only right before the call */
+        CHECK(!g_calls && !g_wanted && !g_mr_hold_until && g_told == 1 && !strncmp(g_osd_toast, "RESTART REFUSED", 15) && g_now - t < 13000000u); g_hz_ok_t = 0;
         uint32_t f = g_flips; sceKernelUsleep(1000000); CHECK(g_flips > f); io(1000); CHECK(g_out_hz == 120);
     }
     static const struct { int *v; int to; } dead[] = { { &g_gpu_busy, 1 }, { &g_no_flips, 1 }, { &g_stuck_flip, 1 }, { &g_status_rc, -1 } };
@@ -370,12 +370,11 @@ M = [
     ("the first folder only", "for (int i = 0; i < 16; i++) {", "for (int i = 0; i < 1; i++) {"),
     ("an empty folder", " || (known && st.st_dev == root.st_dev)) continue;", ") continue;"),
     ("no root, no save", "(known && st.st_dev == root.st_dev)", "(!known || st.st_dev == root.st_dev)"),
-    ("taken for a death", "    ua_restarts();\n", ""),
     ("nothing is said, the menu stays", '    snprintf(g_osd_toast, sizeof(g_osd_toast), "RESTARTING THE GAME");   // not mr_say: the menu does not close in between\n', ""),
     ("a refusal is not said", '    else mr_say(saving ? "SAVING, WAIT" : "RESTART REFUSED: CLOSE + START GAME");\n', "    else g_menu_open = 0;\n"),
     ("120 Hz in the game that ends", "r < 0 && hz > 60 ? HZ_ASKED : 0", "hz > 60 ? HZ_ASKED : 0"),
-    ("a start that died", "    rm_wanted(1);", "    ;"),
-    ("a refusal", "    rm_wanted(0);\n", ""),
+    ("a start that died", "    start_wanted(1);", "    ;"),   # with it all of start_wanted.h, "Unlock FPS" too, which had a call of its own
+    ("a refusal", "    start_wanted(0);\n", ""),
     ("the menu can be opened meanwhile", "    __atomic_store_n(&g_menu_open, 2, __ATOMIC_RELEASE);\n", ""),
     ("the pad is gone for good", "if (now >= __atomic_load_n(&g_mr_hold_until, __ATOMIC_ACQUIRE)) g_menu_open = 0;", ";"),
     ("the pad is back before the end", "if (now >= __atomic_load_n(&g_mr_hold_until, __ATOMIC_ACQUIRE)) g_menu_open = 0;", "g_menu_open = 0;"),

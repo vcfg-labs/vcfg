@@ -364,6 +364,20 @@ static void c_proven(void)
     start(1); CHECK(!touched() && row_ok(1, "not at this size, choose another one") && row_ok(3, "restart the game to use it"), "1600x900 only: %s", fs_get(REC));
     start(3); CHECK(changed(VAR) && play(60) && row(3) == OPT_RM_ON, "1280x720 still works");
 }
+/* review 17: a start that dies on trial takes back what it had armed. {before, after}; a verdict stays, and so does the canvas' strike under a classic one */
+static void strike_is(const char *k, const char *want) { char p[96]; snprintf(p, sizeof(p), LOG_DIR "/%s", k); CHECK(!strcmp(fs_get(p), want), "%s is '%s'", k, fs_get(p)); }
+static void strike_put(const char *k, const char *t) { char p[96]; snprintf(p, sizeof(p), LOG_DIR "/%s", k); sceKernelUnlink(p); if (t) fs_put(p, t); }
+static void strikes(void)
+{
+    static const char T0[] = "pro_try-TITLE00001.strike", C0[] = "pro_cls-TITLE00001.strike", L[] = "late60-TITLE00001.strike", V[] = "camvec-TITLE00001.strike", P[] = "pad-TITLE00001.txt";
+    strike_put(T0, "armed: canvas try did not reach 600 generated frames\n"); strike_put(L, "late60\n"); strike_put(V, "camvec 1\n"); strike_put(P, "pad hook: tries 2 none 0 \n");
+    rm_blame(); strike_is(T0, ""); strike_is(L, ""); strike_is(V, ""); strike_is(P, "");
+    strike_put(T0, "armed: canvas\n"); strike_put(C0, "armed: classic\n"); strike_put(V, "camvec 2\n"); strike_put(P, "pad hook: tries -1 none 0 \n");
+    rm_blame(); strike_is(T0, "armed: canvas\n"); strike_is(C0, ""); strike_is(V, "camvec 1\n"); strike_is(P, "pad hook: tries -1 none 0 \n");
+    strike_put(C0, "black\n"); rm_blame(); strike_is(T0, "armed: canvas\n"); strike_is(C0, "black\n");
+    strike_put(C0, 0); strike_put(T0, "crash sig=11 flips=300\n"); strike_put(P, "pad hook: tries 3 none 1 \n"); rm_blame(); strike_is(T0, "crash sig=11 flips=300\n"); strike_is(P, "pad hook: tries 3 none 1 \n");
+    strike_put(T0, 0); strike_put(V, 0); strike_put(P, 0);
+}
 static int blamed(void) { BetaExpState b; beta_exp_parse(fs_get(LOG_DIR "/betaexp-TITLE00001.ini"), &b); return b.exp != 0; }   /* frame generation */
 static void judged(void) { g_bx.exp = g_bx.run = 1; beta_exp_write(); }
 #define MEMO LOG_DIR "/classic-TITLE00001.auto"
@@ -395,6 +409,7 @@ static void c_menu(void)
         CHECK(now().seen == (how ? 1 : 2), "how %d: %s", how, fs_get(REC));
         start(3); CHECK(!changed(VAR) && touched() && rm_why(g_rm.r, VAR) == 1 << 3 && now().pick == -1, "how %d, next %d: the next place: %s", how, next, fs_get(REC));
         CHECK(!blamed(), "not the fault of frame generation");
+        strikes();
     }
     /* frames that stop and go on are no hang; the scene ends the trial and the watch */
     clean(); image(1, 0); game(VAR, 0, 0, 0); start(3); play(40); for (int i = 0; i < 15; i++) sec(0); CHECK(now().seen == 2, "a long loading"); sec(30); CHECK(now().seen == 1, "goes on");
@@ -1208,6 +1223,11 @@ for name, a, b in (
     ("rank", "return c->prot & 2 ? 0 : 4;", "return 4;"),
     ("limit", "if (out >= RM_MAX_TRIES || dead >= RM_MAX_DEAD) return -1;", ""),
     ("blame", "if (died && !proven) rm_blame();", ""),
+    ("blame_strikes", "    rm_unstrike();\n", ""),
+    ("blame_verdict", '!strncmp(t, "armed", 5)', "1"),
+    ("blame_older", "        if (!i) i = 1;", "        if (0) i = 1;"),
+    ("blame_camvec", 'const int two = i == 3 && strstr(t, " 2") != NULL;', "const int two = 0;"),
+    ("blame_pad_held", ' && !strstr(t, "tries -")', ""),
     ("reader_last", "    rm_choose(base);\n    if (g_rm.k < 0 ||", "    return 0;\n    if (g_rm.k < 0 ||"),
     ("reader_size", "(rm_is_reader(l) ? 0 : 1 << 3)", "1 << 3"),
     ("reader_menu", "rm_is_reader(&g_rs) ? draws < 128u || has", "rm_is_reader(&g_rs) ? rm_effect(g_rm.mode, g_rm_w[g_rm.mode], g_rm_h[g_rm.mode], w, h, draws)"),

@@ -441,12 +441,34 @@ static long long rm_crash_sig(void)
     int rc = ps4_stat(p, &st);
     return beta_crash_sig(rc == 0, rc == 0 ? (long long)st.st_mtim.tv_sec : 0, rc == 0 ? (long long)st.st_size : 0);
 }
+// ... its strikes as well (main.c: pro_cls, pro_try, late60, camvec) and the count of the pad hook. A strike says "armed" until a crash or
+// the watchdog has put its own word there; those stay. Whether it is the last start's or an older one is not known: one forgiven too many
+// costs a try that is guarded again, one too few keeps a game on the older engine, or without, for the whole version.
+static void rm_unstrike(void)
+{
+    static const char *const k_name[] = { "pro_cls-%s.strike", "pro_try-%s.strike", "late60-%s.strike", "camvec-%s.strike", "pad-%s.txt" };
+    static char p[64], f[40], t[96];
+    for (int i = 0; i < 5; i++) {
+        snprintf(f, sizeof(f), LOG_DIR "/%s", k_name[i]);
+        snprintf(p, sizeof(p), f, g_title_id);
+        if (!mem_read_text(p, t, sizeof(t))) continue;
+        const int two = i == 3 && strstr(t, " 2") != NULL;   // camvec counts, and 2 is off
+        if (i < 2 ? !strncmp(t, "armed", 5) : i < 4 || (strstr(t, "none 0") && !strstr(t, "tries -"))) {   // "tries -1": the hook has held
+            sceKernelUnlink(p);
+            const int fd = two ? sceKernelOpen(p, 0x601 /*O_WRONLY|O_CREAT|O_TRUNC*/, 0666) : -1;
+            if (fd >= 0) { sceKernelWrite(fd, "camvec 1\n", 9); sceKernelClose(fd); }
+            STAGE("RENDER MODE: %s of that start is taken back", p);
+        }
+        if (!i) i = 1;   // with a classic strike there the last start was a classic one, or none at all: the canvas' is older
+    }
+}
 // The last start died of a changed constant: what the other self-healers would blame on frame generation is taken back
 // before they read it (the crash handler wrote nothing for them, RM_TRYING).
 static void rm_blame(void)
 {
     static char p[64], t[512];
     safe_marker(2);
+    rm_unstrike();
     snprintf(p, sizeof(p), LOG_DIR "/betaexp-%s.ini", g_title_id);
     if (mem_read_text(p, t, sizeof(t))) {
         beta_exp_parse(t, &g_bx);

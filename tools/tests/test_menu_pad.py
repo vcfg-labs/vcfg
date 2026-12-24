@@ -324,7 +324,7 @@ for ok, what in (
     (KEEP.count("pad_menu_real(") == 0 and MAIN.count("pad_menu_real(") == 2, "no menu on the game's thread"),
     ("if (!g_pad_game_t) vov_cpy(m.note, OPT_NOTE_PAD, sizeof(m.note));" in _fn(MAIN, "static void osd_build_slot("), "the menu says when the game sees its buttons"),
     # the note went out of RETRY's list of marks (review 16): deleted when it says "none 1" or after a crash, as test_launcher_dev_verdict runs it
-    ('LOG_DIR "/pad-%s.txt", g_title_id);' in MAIN and 'k_note[] = { "rmode", "uncap", "pad" };' in (ROOT / "launcher/src/main.c").read_text(encoding="utf-8", errors="replace"), "a new version and RETRY try again"),
+    ('LOG_DIR "/pad-%s.txt", g_title_id);' in MAIN and 'k_note[] = { "rmode-%s.txt", "uncap-%s.txt", "pad-%s.txt",' in (ROOT / "launcher/src/main.c").read_text(encoding="utf-8", errors="replace"), "a new version and RETRY try again"),
     (not re.search(r"CUSA\d", KEEP), "no title in the code"),
 ):
     if not ok:
