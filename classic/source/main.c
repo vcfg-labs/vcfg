@@ -5325,7 +5325,7 @@ static int mem_read_text(const char *path, char *t, size_t cap)
     return flag_fd_text(sceKernelOpen(path, 0, 0), t, cap);
 }
 /* warm off core (tools/tests/test_warm_off.py) */
-#define WARM_DEFAULT 0          // without the flag file LOG_DIR/warm_off ("0" = off, anything else = on)
+#define WARM_DEFAULT 1          // without the flag file LOG_DIR/warm_off ("0" = off, anything else = on). Console 2026-12-24: four titles, on / off / on in play
 #define WARM_PROOF_S 30         // generated frames for so many seconds in a row, past the steady mark: it runs well here
 static void warm_path(char *p, size_t n) { snprintf(p, n, LOG_DIR "/fgok-%s", g_title_id); }
 static int warm_there(const char *p)
