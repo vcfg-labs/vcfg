@@ -177,6 +177,7 @@ static volatile int g_safe_active = 1, cv_c236_user_off = 0, g_cv_c236_oom = 0;
 static uint8_t g_work_mem[16], *g_work = g_work_mem, *cv_c236_work = NULL;
 static uint32_t cv_c236_flex = 0, cv_c236_prev = 0, cv_c236_keep = 0, cv_c236_zc_seq = 0, cv_c236_pm_seq = 0, cv_c236_ep_seq = 0;
 static uint32_t cv_last_used_c236 = 0;
+static int cv_fault = 0;
 static volatile uint32_t cv_c236_ask = 0;   /* a frame could have run on the tier (canvas_live.h) */
 static uint64_t cv_c236_pool = 0;
 static uint8_t g_flex_mem[4][64];
@@ -940,6 +941,9 @@ static int case_hz5_c236_toggle_while_draining(void) {
         c236_io_tick(); c236_io_tick();
         ASSERT(g_cv_c236 == 1 && !cv_c236_work && !g_flex_allocs);   /* review 4 (7): no frame for the tier, no memory */
         cv_c236_ask = 1u;            /* the first frame it could make: before, the choice alone took the memory */
+        cv_fault = 1; c236_io_tick();
+        ASSERT(cv_c236_ask == 1u && !g_flex_allocs && g_cv_c236 == 1);   /* the canvas stopped for good: its pool may be on its way back (review 15, 1) */
+        cv_fault = 0;
         c236_io_tick();
         ASSERT(!cv_c236_ask);
         ASSERT(g_cv_c236 == 2 && cv_c236_work && g_flex_allocs - g_flex_frees == 1);

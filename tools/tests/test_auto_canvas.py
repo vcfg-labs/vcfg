@@ -495,7 +495,7 @@ static char g_family_id[16] = "CUSA11456";
 static int g_known_game = 1;
 static int g_bench_enabled = 0;
 static int g_safe = 1, g_safe_early = 0, g_safe_done = 0, g_safe_active = 0, g_safe_never = 0;
-static int g_ss_prev_fail = 0, g_ss_enabled = 0, g_ss_memo_boot = 0, g_ss_scan_short = 0, g_ss_refused = -1;
+static int g_ss_prev_fail = 0, g_ss_enabled = 0, g_ss_memo_boot = 0, g_ss_asked = 0, g_ss_scan_short = 0, g_ss_refused = -1;
 static int g_inject_on = 8;
 static int32_t g_game_flip_rate = 0;
 static uint32_t g_bw = 1920, g_bh = 1080, g_pitch = 1920;

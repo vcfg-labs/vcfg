@@ -278,6 +278,42 @@ static int np_lost(void)
     return g_np.on && __atomic_load_n(&g_np.st, __ATOMIC_ACQUIRE) == NP_FAILED && !g_np.vg && g_np.fd < 0;
 }
 
+/* the whole canvas pool is there */
+static int np_there(void)
+{
+    return g_np.on && __atomic_load_n(&g_np.st, __ATOMIC_ACQUIRE) == NP_READY && g_np.plan.mask == NP_ALL;
+}
+
+/* a creator's ready file, not one spoiled before the send */
+static int np_ready_read(const PhOps *o, char *rb, int n)
+{
+    static const char head[] = "vcfg-phd 1\n";
+    int k = o->read_text(NP_DIR "/physhm-d.ready", rb, n), ready = k >= 11;
+    for (int i = 0; ready && i < 11; i++) ready = rb[i] == head[i];
+    return ready ? k : 0;
+}
+
+/* The creator was sent and did not answer in time. One that starts only now deletes the word it got (physhm-d.done) with the other files of
+   the session before, and holds its 32 MB for ten minutes: it is told again as soon as its ready file is there (io thread, once a second,
+   until the creator would leave anyway). */
+#define NP_LATE_US 900000000ull
+static uint64_t g_np_late;
+static void np_late(const PhOps *o, uint64_t now)
+{
+    static uint64_t next;
+    char rb[32];
+    uint64_t t = __atomic_load_n(&g_np_late, __ATOMIC_ACQUIRE);
+    if (!t || now < next) return;
+    next = now + 1000000u;
+    int ready = np_ready_read(o, rb, (int)sizeof(rb)) != 0;
+    if (!ready && now - t < NP_LATE_US) return;
+    if (ready) {
+        o->write_text(NP_DIR "/physhm-d.done", "too late\n");
+        ph_log(o, "the creator was ready only %llu s after the wait was over: told to leave", (unsigned long long)((now - t) / 1000000u));
+    }
+    __atomic_store_n(&g_np_late, 0, __ATOMIC_RELEASE);
+}
+
 /* Open by name, check, map for the GPU, charge check, attach, place and write the CPU-written groups, publish. */
 static void np_open(const PhOps *o, const NpX *x, uint64_t size, uint64_t now)
 {
@@ -535,13 +571,11 @@ static void np_tick(const PhOps *o, const NpX *x, uint64_t now)
     }
     if (n->phase == NP_P_WAIT) {
         char rb[160];
-        int k = o->read_text(NP_DIR "/physhm-d.ready", rb, (int)sizeof(rb));
-        static const char head[] = "vcfg-phd 1\n";
-        int ready = k >= 11;
-        for (int i = 0; ready && i < 11; i++) ready = rb[i] == head[i];
-        if (!ready) {
+        int k = np_ready_read(o, rb, (int)sizeof(rb));
+        if (!k) {
             if (now - n->t_wait >= NP_READY_US) {
                 o->write_text(NP_DIR "/physhm-d.done", "too late\n");   /* one that is only slow would hold 32 MB for ten minutes */
+                __atomic_store_n(&g_np_late, now, __ATOMIC_RELEASE);
                 np_end(o, "NP-NO-CREATOR", "no ready file from the creator; nothing was taken");
             }
             return;

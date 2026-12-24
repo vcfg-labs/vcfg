@@ -911,6 +911,7 @@ static int g_ss_prev_took = 0;    // scanout_share: that failed start had taken 
 static int64_t g_ss_prev_boot_sec = -1, g_ss_prev_boot_nsec = 0;   // mtime of that boot marker (-1 unknown)
 static int g_ss_enabled = 0;      // scanout_share: /data/bb_probe/scanout_share not '0' (read in plugin_load)
 static int g_ss_memo_boot = 0;    // scanout_share: scanout-<title>.early existed at plugin_load of a start that may take the reserve
+static int g_ss_asked = 0;        // scanout_share: this start asked for the reserve in plugin_load
 static int g_ss_miss_new = 0;     // scanout_share: this start wrote scanout-<title>.miss in plugin_load (kept at frame 120)
 static int g_ss_scan_short = 0;   // scanout_share: frame 120, the pool held every group, only the scanout did not fit
 static int g_ss_refused = -1;     // scanout_share: the frame-120 refusal step ran (-1 not yet, 1 wrote .early)
@@ -4942,9 +4943,9 @@ static void ss_memo_drop(void)
     ss_memo_path(p, sizeof(p));
     sceKernelUnlink(p);
 }
-// scanout-<title>.lost: a start with the reserve crashed, or was refused, or the title pushed the reserve out again. No second memo in this
-// version (busy_memo.h, mark_holds): the reserve would be taken in vain at every start, and with the launcher's NEW, which reads no classic
-// memo, a start that dies with it would come back every second time.
+// scanout-<title>.lost: a start with the reserve crashed, or it had the whole pool and the memory was short all the same (ss_vain). No second
+// memo in this version (busy_memo.h, mark_holds): the reserve would be taken in vain at every start, and with the launcher's NEW, which reads
+// no classic memo, a start that dies with it would come back every second time.
 static void ss_lost_path(char *p, size_t n) { snprintf(p, n, LOG_DIR "/scanout-%s.lost", g_title_id); }
 static int ss_lost_read(void)
 {
@@ -5010,6 +5011,16 @@ static int ss_prev_crash_read(void)
     return ss_crash_is_fresh((int64_t)st.st_mtim.tv_sec, (int64_t)st.st_mtim.tv_nsec, g_ss_prev_boot_sec,
                              g_ss_prev_boot_nsec);
 }
+/* The memory was short: is that the last word on the reserve? Only when this start asked for it and the whole pool was there. A start without
+   a creator, or one whose settings take no reserve, says nothing about the next one; nor does a refusal for another reason. */
+static int ss_vain(void)
+{
+#ifdef VCFG_NETPOOL
+    return g_ss_asked && np_there();
+#else
+    return 0;
+#endif
+}
 /* safe_refuse / ladder_memo_classic_step4, once per launch: 1 = scanout-<title>.early written (no classic memo, no
    .nopool for this refusal) */
 static int ss_on_refuse(const char *why)
@@ -5031,7 +5042,7 @@ static int ss_on_refuse(const char *why)
     }
     if (st == SS_DROP) {
         ss_memo_drop();
-        ss_lost_write("refused with the reserve");
+        if (lowmem && ss_vain()) ss_lost_write("refused with the reserve");
         ss_miss_drop();   // decided at frame 120: no silent end of this reserved start to count
         STAGE("scanout_share: the reserved start was refused at frame %u (%s, reserve %s) -> " LOG_DIR "/scanout-%s.early "
               "deleted, classic memo / .nopool as before", g_flips, why ? why : "?",
@@ -5055,7 +5066,7 @@ static int ss_on_refuse(const char *why)
    nothing was learned from it and the title stayed at 720p for good: the same memo, and the next start has the reserve. */
 static void ss_on_720(void)
 {
-    if (g_cv_720 && !g_ss_held && g_ss_enabled && g_ss_memo_boot) {   // the reserve was not taken, or the title has pushed it out
+    if (g_cv_720 && !g_ss_held && g_ss_enabled && g_ss_memo_boot && ss_vain()) {   // it could not be had, or the title has pushed it out
         ss_memo_drop();
         ss_lost_write("the title took the reserve back");
         STAGE("scanout_share: frame %u: the reserve is gone and the 720p frame runs -> " LOG_DIR "/scanout-%s.early deleted, no second try in "
@@ -9953,7 +9964,7 @@ static void own_footprint(size_t *dm, size_t *flex, size_t *sys)
     for (int i = 0; i < FLEX_GPU_MAX; i++)
         if (g_flex_gpu_slots[i].aligned_va) *flex += g_flex_gpu_slots[i].raw_sz;
 #ifdef VCFG_NETPOOL
-    if (g_sfp.src && g_sfp.own && g_np.vg) *flex += (size_t)SFP_BYTES;   // the pool of physhm: the title's FlexibleMemory pays for it
+    if (g_sfp.src && g_sfp.own && !g_sfp.back && g_np.vg) *flex += (size_t)SFP_BYTES;   // the pool of physhm: the title's FlexibleMemory pays for it
 #endif
     *sys = g_sf_kb > 0 ? (size_t)g_sf_kb << 10 : 0u;
 }
@@ -10110,6 +10121,7 @@ static void *io_thread(void *arg)
         neo_io_tick(sceKernelGetProcessTime());  // neomap.h: the places that ask "is this a Pro?" (flag LOG_DIR/neomap)
 #ifdef VCFG_NETPOOL
         own_watch(sceKernelGetProcessTime());    // sysflex.h: what an own pool leaves the game
+        np_late(&g_np_ops, sceKernelGetProcessTime());   // netpool.h: a creator that starts after the wait for it
 #endif
         mpp_io_tick(sceKernelGetProcessTime());  // mempool_probe.h: the counts of the game's memory pool (flag LOG_DIR/mempool_probe)
         ua_io_tick(sceKernelGetProcessTime());   // uncap_auto.h, once a second: the game's own rate, the verdict of a start that lifts its limit
@@ -10196,6 +10208,7 @@ static void *io_thread(void *arg)
             !__atomic_load_n(&cv_c236_user_off, __ATOMIC_ACQUIRE) &&
             (__atomic_load_n(&g_cv_c236, __ATOMIC_ACQUIRE) == 3 || __atomic_load_n(&g_cv_c236, __ATOMIC_ACQUIRE) == 1) &&
             g_safe_active && g_mbuf_state == 1 && g_work && !__atomic_load_n(&g_mem_hibernating, __ATOMIC_ACQUIRE) &&
+            __atomic_load_n(&cv_fault, __ATOMIC_ACQUIRE) != 1 &&   // 1: no frame uses it any more, and an own pool is going back
             __atomic_exchange_n(&cv_c236_ask, 0u, __ATOMIC_ACQ_REL))
             canvas_c236_setup("a frame asks for it (io thread)");
         {
@@ -17372,6 +17385,7 @@ s32 attr_public __attribute__((force_align_arg_pointer)) plugin_load(s32 argc, c
                       g_ss_prev_took ? "did not reach frame 120 with the reserve" :
                       g_ss_prev_fail ? "did not reach frame 120 (no reserve taken)" : "ok",
                       want ? "taking the 8 MB display reserve now" : "no early reserve");
+                g_ss_asked = want;
                 if (want) ss_take_reserve();
                 if (g_ss_held) safe_marker(3);   // the next start counts a failure of this one against the reserve
             }

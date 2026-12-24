@@ -100,7 +100,8 @@ static struct {
     int src;              /* 1: this launch's g_np pool is made in this process (cleared when sfp_open fails) */
     int own;              /* 1: of physhm, paid by the title's FlexibleMemory; 0: of system flexible memory */
     int tried;            /* a pool of this process was asked for in this launch */
-    int can_back;         /* own: its memory can be exchanged for the system's at the same address (sff_swap_works) */
+    int can_back;         /* own: its memory can go back to the title while the addresses stay (sff_spare_make) */
+    int back;             /* own: it went back; every address shows the spare piece from then on */
     int physhm_after;     /* the physhm pool is the fallback when the sysflex map fails */
     int ok_read;          /* sysflex.ok read once */
     int pass;
@@ -202,7 +203,7 @@ static int sfp_open(char *fail, size_t fail_n)
     else
     np_logf("MEMPLAN canvas where=sysflex why=dm short, sysflex PASS need=0x%llx sysflex=%zuK",
             (unsigned long long)SFP_BYTES, sfp_avail() >> 10);
-    if (paid) g_sfp.can_back = sff_swap_works(hint);   // before the pool is there for anybody: own_watch reads the answer
+    if (paid) g_sfp.can_back = sff_spare_make();   // before the pool is there for anybody: own_watch reads the answer
     __atomic_store_n(&n->st, NP_READY, __ATOMIC_RELEASE);
     return 1;
 }
@@ -221,21 +222,19 @@ static int own_quiet(void)
 {
     return !canvas_release_blocked() && !__atomic_load_n(&g_fg_submitting, __ATOMIC_SEQ_CST) && !__atomic_load_n(&g_ups_pool_va, __ATOMIC_ACQUIRE);
 }
-// The title's memory goes back, step by step (io thread, own_watch): 0 = go on next time, 1 = over. First the 32 MB of the system are
-// taken and held, so that they are certain; only then the canvas stops for the session (cv_fault 1, as after a frame the GPU never
-// finished). A second later at the earliest, when the pool is quiet, its memory is exchanged. The addresses stay valid for whatever
-// still reads them.
+// The title's memory goes back, step by step (io thread, own_watch): 0 = go on next time, 1 = over. The canvas stops for the session (cv_fault
+// 1, as after a frame the GPU never finished); a second later at the earliest, when the pool is quiet, views of the spare piece take its place
+// (sf_fast.h, sff_lay). No memory is asked of the system for that, and the addresses stay valid for whatever still reads them. What the system
+// refuses is asked for again for five seconds; then the pool stays, whole, and frame generation stays off.
 static int own_give_back(uint64_t now)
 {
-    static uint64_t stopped;
-    static void *held;
+    static uint64_t stopped, at;
+    static int tries;
     Np *n = &g_np;
     if (!stopped) {
         if (!__atomic_load_n(&n->decided, __ATOMIC_ACQUIRE)) return 0;   // who gets a part of the pool is not settled yet
-        int rc = 0;
-        if (!g_sfp.can_back || g_ups_pool_va || (rc = sf_ps4_map(&held, SFP_BYTES, 0x33, 0)) != 0 || !held) {
-            STAGE("own pool: it cannot go back (%s 0x%08x), frame generation goes on", !g_sfp.can_back ? "no exchange on this system" : g_ups_pool_va
-                  ? "the upscaler uses it" : "the system has no 32 MB", (unsigned)rc);
+        if (!g_sfp.can_back || g_ups_pool_va) {
+            STAGE("own pool: it cannot go back (%s), frame generation goes on", g_sfp.can_back ? "the upscaler uses it" : "this system does not let its memory go");
             return 1;
         }
         stopped = now;
@@ -244,15 +243,12 @@ static int own_give_back(uint64_t now)
         return 0;
     }
     if (now - stopped < 1000000ull || !own_quiet()) return 0;
-    ph_ps4_unmap(held, SFP_BYTES);
     int64_t f0 = ph_ps4_flex();
-    int rc = sff_swap(n->vg, SFP_BYTES, 0);
-    int64_t f1 = ph_ps4_flex();
-    if (rc == 0) {
-        g_sfp.own = 0;
-        g_sf_kb = (int)(SFP_BYTES >> 10);
-    }
-    STAGE("own pool: exchanged 0x%08x, FlexibleMemory of the title %lld -> %lld KB", (unsigned)rc, (long long)(f0 >> 10), (long long)(f1 >> 10));
+    int rc = sff_lay(&g_sff_ops, g_sff_spare, n->vg, SFP_BYTES, &at);
+    if (rc && ++tries < 10) return 0;
+    if (rc == 0) g_sfp.back = 1;
+    STAGE("own pool: %s at 0x%llx of 0x%llx (0x%08x), FlexibleMemory of the title %lld -> %lld KB", rc ? "refused, it stays, frame generation stays off"
+          : "its memory went back", (unsigned long long)at, (unsigned long long)SFP_BYTES, (unsigned)rc, (long long)(f0 >> 10), (long long)(ph_ps4_flex() >> 10));
     return 1;
 }
 // io thread, twice a second while an own pool is held: the least FlexibleMemory the title has left beside it.

@@ -92,13 +92,15 @@ static int flag_on = 1, seen_fp, reserve_ok = 1;
 static const char *ver = "2.37";
 #define VCFG_TRACE_VERSION ver
 #define SS_RESERVE 0x800000u
-static int g_cv_720, g_ss_scan_short; static uint32_t g_flips = 120;
+static int g_cv_720, g_ss_scan_short, g_ss_asked, g_ss_refused; static uint32_t g_flips = 120;
+static int pool = 1; static int np_there(void) { return pool; }   /* the whole canvas pool */
 static size_t dm_avail(size_t a) { (void)a; return 0x800000u; }
 static int ss_flag_read(void) { return flag_on; }
 static int ss_load_measured(int32_t rc) { return rc == 0; }
 static size_t sceKernelGetDirectMemorySize(void) { return 0x100000000ull; }
 static int32_t dm_avail_query(long s, long e, size_t a, long *p, size_t *z) { (void)s; (void)e; (void)a; (void)p; *z = 0x1000000; return 0; }
 static void ss_take_reserve(void) { if (reserve_ok) g_ss_held = 1; }
+#define SS_MEMO_STEPS 1
 static void put(const char *fmt) { char p[64]; snprintf(p, sizeof(p), fmt, g_title_id); sceKernelWrite(sceKernelOpen(p, 1, 0), "x", 1); }
 static void classic_memo_write(const char *t, int f) { (void)t; (void)f; put(LOG_DIR "/classic-%s.auto"); }
 static void np_strike_write(const char *t) { (void)t; put(LOG_DIR "/netpool-%s.nopool"); }
@@ -128,7 +130,7 @@ static void start(int fg_path, int end)
 {
     g_cfg.fg_path = fg_path;
     g_safe = g_safe_never = g_safe_early = g_ss_enabled = g_ss_prev_fail = g_ss_prev_took = g_ss_memo_boot = 0;
-    g_ss_miss_new = g_ss_held = g_canvas_mode = 0; g_ss_prev_boot_sec = -1; logbuf[0] = 0; seen_fp = -1;
+    g_ss_miss_new = g_ss_held = g_ss_asked = g_canvas_mode = 0; g_ss_prev_boot_sec = -1; logbuf[0] = 0; seen_fp = -1;
     boot(8);
     if (end == OK && g_safe_early) { safe_marker(2); if (!g_ss_miss_new) ss_miss_drop(); }   /* frame 120 */
     if (end == CRASH) put(LOG_DIR "/crash-%s.txt");
@@ -230,6 +232,30 @@ static void frame120(int kept)
     g_cv_720 = !g_ss_held; g_ss_scan_short = !g_ss_held;
     ss_on_720();
 }
+/* review 15, 3: one start without a creator, with HDR, over the GPU's budget or with developer settings that take no reserve cost the 1080p
+   frame for the whole version */
+static void only_a_shortage(const char *title, int path)
+{
+    static const char *const why[] = { "CANVAS HDR PQ", "GPU TOO BUSY", "CANVAS LOWMEM", "CANVAS LOWMEM" };
+    for (int k = 0; k < 4; k++) {   /* refused: another reason; without the pool; the memory is short with all of it */
+        fresh(title, 0, 1); pool = k != 2;
+        start(path, OK); CHECK(g_ss_held && g_ss_asked);
+        g_ss_refused = -1; ss_on_refuse(why[k]);
+        CHECK(!EARLY && LOST == (k == 3)); pool = 1;
+        /* a good start later: asked for once more, unless it was a real shortage */
+        start(path, OK); frame120(0); CHECK(EARLY == (k != 3));
+    }
+    fresh(title, 0, 1); pool = 0;   /* the 720p frame without the pool */
+    start(path, OK); frame120(0); CHECK(EARLY && !LOST); pool = 1;
+    for (int k = 0; k < 2; k++) {   /* settings that take no reserve: not asked */
+        fresh(title, 0, 1); g_cfg.shave_mode = k ? 1 : 2; g_cfg.reg_mode = k ? 2 : 0;
+        start(path, OK); CHECK(!g_ss_held && !g_ss_asked); frame120(0); CHECK(EARLY && !LOST);
+        g_cfg.shave_mode = g_cfg.reg_mode = 0;
+        start(path, OK); CHECK(g_ss_held); frame120(1); CHECK(EARLY && !LOST && !g_cv_720);
+    }
+    /* asked for and not to be had: every start would ask in vain */
+    fresh(title, 0, 1); reserve_ok = 0; start(path, OK); frame120(0); reserve_ok = 1; CHECK(!EARLY && LOST);
+}
 static void one_try(const char *title, int path)
 {
     /* asked for, taken, kept: stays so */
@@ -258,6 +284,8 @@ int main(void)
 {
     one_try("CUSA08519", FGP_NEW);
     one_try("CUSA08519", FGP_AUTO);
+    only_a_shortage("CUSA00000", FGP_NEW);
+    only_a_shortage("CUSA00000", FGP_AUTO);
     static const char *const fam[] = { "CUSA18723", "CUSA18742", "CUSA28863" };
     for (unsigned i = 0; i < sizeof(fam) / sizeof(fam[0]); i++) { preseed(fam[i], FGP_NEW); preseed(fam[i], FGP_AUTO); memo_step(fam[i]); }
     memo_step("CUSA08519");   /* the memo step is for every title, the preseed is not */
@@ -288,7 +316,7 @@ def main():
            + BUSY[BUSY.index("/* mark core"):BUSY.index("/* end mark core */")] + func(MAIN, "static int flag_fd_text(int fd, char *t, size_t cap)")
            + cut(MAIN, "static int ss_refuse_step(", "\n}\n") + "\n}\n" + cut(MAIN, "static int ss_early_hopeless(", "\n") + "\n"
            + cut(MAIN, "static void ss_memo_path(", "/* safe_refuse / ladder_memo_classic_step4, once per launch")
-           + cut(MAIN, "static void safe_path(", "\n// adapt ini line l sets key") + func(MAIN, "static void ss_on_720(void)")
+           + cut(MAIN, "static void safe_path(", "\n// adapt ini line l sets key") + func(MAIN, "static int ss_on_refuse(const char *why)") + func(MAIN, "static void ss_on_720(void)")
            + "static void boot(int m)\n{\n        const int m_cfg = m;\n        {\n" + marker + "        }\n        " + block
            + "        seen_fp = fp;\n        if (g_is_neo > 0) g_ss_memo_boot = 0;\n"
            + "        g_canvas_mode = m == 8 && fp != FGP_CLASSIC;\n" + reserve + "}\n" + TAIL)
