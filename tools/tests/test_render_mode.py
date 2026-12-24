@@ -1157,6 +1157,11 @@ static void n_pro(void)
     /* nothing to see: loading pictures, a menu; the largest scene of several */
     pro_clean(); start(3); for (int i = 0; i < 30; i++) { g_ups.own_w = 3840; g_ups.own_h = 2160; g_tw = 3840; g_th = 2160; g_td = 40; g_scene_w = g_scene_h = 0; sec(30); } CHECK(!fs_find(SIZE) && row_ok(3, trial), "no scene yet");
     for (int i = 0; i < 40; i++) pro_frames(1, 3840, 2160, i % 3 ? 2304 : 2816, i % 3 ? 1296 : 1584); CHECK(!strcmp(fs_get(SIZE), "3840x2160 2816x1584 end\n"), "%s", fs_get(SIZE));
+    /* a 2D game: its scene is never large enough. The row says so after two minutes of play, and the search goes on */
+    pro_clean(); start(3); pro_frames(100, 1920, 1080, 480, 270); CHECK(row_ok(3, trial), "two minutes are not over");
+    for (int i = 0; i < 200; i++) sec(0); CHECK(row_ok(3, trial), "a game that stands still is not watched");
+    pro_frames(60, 1920, 1080, 480, 270); CHECK(!fs_find(SIZE) && row(3) == OPT_RM_UNSEEN && row_ok(3, "no effect so far, play on or set Off") && row(0) == OPT_RM_OPEN && rm_looking(), "no scene in two minutes");
+    pro_frames(60, 1920, 1080, 1600, 900); CHECK(!strcmp(fs_get(SIZE), "1920x1080 1600x900 end\n") && row(3) == OPT_RM_OPEN, "a scene after all: %s", fs_get(SIZE));
     /* a file that is not whole */
     for (int k = 0; k < 5; k++) { static const char *torn[5] = { "", "3840x2160 3840x2160", "3840x2160 end\n", "99999x2160 3840x2160 end\n", "100x100 100x100 end\n" }; fs_put(SIZE, torn[k]); start(3); CHECK(!touched(), "k %d", k); }
     /* the row off: nothing is looked at */
@@ -1164,6 +1169,9 @@ static void n_pro(void)
     g_cfg.render_mode = 3; CHECK(row_ok(3, trial) && rm_looking(), "chosen in the running game"); pro_frames(60, 3840, 2160, 3840, 2160); CHECK(row_ok(3, "restart for 2560x1440 -> 4K") && fs_find(SIZE) && !rm_looking(), "one start is saved");
     g_menu_open = 1; g_menu_edit.render_mode = 3; for (int i = 0; i < 5; i++) sec(30); CHECK(row_ok(3, "restart for 2560x1440 -> 4K") && !rm_waits(3), "the same in the open menu: nothing is being looked at");
     g_menu_edit.render_mode = 2; for (int i = 0; i < 5; i++) sec(30); CHECK(row(2) == OPT_RM_OPEN && !rm_waits(2), "another size is for the next start too"); g_menu_open = 0;
+    /* off at the start, and an earlier start has noted the size. For another scan-out: a new search. For this one: none */
+    start(0); g_cfg.render_mode = 3; pro_frames(4, 1920, 1080, 1920, 1080); CHECK(row_ok(3, trial) && !g_rm_sized, "noted for another scan-out");
+    start(0); g_cfg.render_mode = 3; pro_frames(2, 3840, 2160, 3840, 2160); CHECK(row_ok(3, "restart for 2560x1440 -> 4K") && !rm_looking() && !touched(), "noted before");
     /* Unreal: the percentage counts from the scan-out */
     reader_image(); g_is_neo = 1; fs_put(SIZE, "3840x2160 2560x1440 end\n"); start(2); CHECK(reads() == 50.0f, "75 percent of a scene that is at 67: %.1f", reads());
     g_is_neo = 0;
@@ -1269,6 +1277,10 @@ for name, a, b in (
     ("wanted_no", "else { r->open = open; open = -1; }", "else open = -1;"),
     ("share_near", "(2u * full_h * num[mode] + d - 1u) / (2u * d) * 18u", "full_h * num[mode] / den[mode]"),
     ("pro_order", "if (c->full) return 6;", ""),
+    ("pro_unseen", "g_rm.learn_s < RM_LEARN_S ? OPT_RM_TRY : OPT_RM_UNSEEN", "OPT_RM_TRY"),
+    ("pro_still", "flips != g_rm.learn_flips && ", ""),
+    ("pro_asked", "if (!g_rm.asked && g_ups.own_w) {", "if (0) {"),
+    ("pro_other", " && f.so_w == g_ups.own_w && f.so_h == g_ups.own_h", ""),
     ("pro_most", "if (s_w * s_h > l->w * l->h)", "if (1)"),
     ("half_first", "(rm_is_reader(l) || (r->pick >= 0 && (r->ok & RM_ROOM)))", "1"),
     ("half_room", "g_ups.own_w == UPS_OUT_W || g_ups.half ? RM_ROOM : 0", "RM_ROOM"),

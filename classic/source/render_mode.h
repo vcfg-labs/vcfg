@@ -369,6 +369,7 @@ static int rm_over(const RsList *l, const RmRec *r)
 //   the scene as large as the scan-out                    one full size, as on the base console
 //   smaller, or larger, or half as wide (checkerboard)    the shares count from the scene; its pair is looked for first, then the scan-out's
 #define RM_LEARN 5u
+#define RM_LEARN_S 120u          // no scene in this many seconds of play: the row stops saying "testing", the search goes on
 static int rm_size_read(const char *s, RmFull *f)   // "3840x2160 1920x2160 end"
 {
     uint32_t v[4];
@@ -416,6 +417,8 @@ static struct {
     int sure;        // the verdict has seen the scene
     BetaWatch watch;
     int memo;        // rm_memo has looked
+    int asked;       // rm_size_note has looked for the note of an earlier start
+    uint32_t learn_s, learn_flips;   // seconds it has watched the running game for its scene; the flips at the last one
 } g_rm = { .k = -1, .result = -1, .last = -1 };
 
 static int g_uns_auto;               // upscale.h: this start draws a scene of 1280x720 and the scan-out may stay 1920x1080
@@ -510,6 +513,20 @@ static void rm_size_note(void)   // io thread, once a second, a Pro start that k
     uint32_t w = 0, h = 0;
     const uint32_t z = gv_scene_target(&w, &h);
     RmFull f;
+    const uint32_t flips = g_flips + g_vo_submit_flips;
+    if (flips >= RM_FLIPS && flips != g_rm.learn_flips && g_rm.learn_s < RM_LEARN_S) g_rm.learn_s++;
+    g_rm.learn_flips = flips;
+    if (!g_rm.asked && g_ups.own_w) {   // the mode was off at this start, so rm_known has not looked
+        static char old[64];
+        g_rm.asked = 1;
+        rm_size_path(p, sizeof(p));
+        if (mem_read_text(p, old, sizeof(old)) && rm_size_read(old, &f) && f.so_w == g_ups.own_w && f.so_h == g_ups.own_h) {
+            rm_sizes(&f);
+            g_rm_sized = 2;
+            lg("RENDER MODE: PS4 Pro, scan-out %ux%u, scene %ux%u: noted before, the next start uses it\n", f.so_w, f.so_h, f.w, f.h);
+            return;
+        }
+    }
     if (!rm_learn(&l, g_ups.own_w, g_ups.own_h, w, h, z, gv_target_scans(), &f)) return;
     rm_size_path(p, sizeof(p));
     const int n = snprintf(t, sizeof(t), "%ux%u %ux%u end\n", f.so_w, f.so_h, f.w, f.h), fd = sceKernelOpen(p, 0x601, 0666);
@@ -876,7 +893,7 @@ static int rm_row(int want, int *boot)
 {
     *boot = want || g_rm.k >= 0 ? g_rm.want : 0;   // off, and nothing was changed: no new start needed
     if (g_rs_file) return OPT_RM_FILE;
-    if (g_is_neo > 0 && !g_rm_sized && want) { *boot = want; return OPT_RM_TRY; }   // the size is being noted
+    if (g_is_neo > 0 && !g_rm_sized && want) { *boot = want; return g_rm.learn_s < RM_LEARN_S ? OPT_RM_TRY : OPT_RM_UNSEEN; }   // the size is being noted
     if (want && rm_ready() && (!g_rs_ue_done || g_rm_busy) && g_menu_open) return OPT_RM_LOOK;   // rm_live, within a second; a Pro start that has just noted the size does not look
     if (want != g_cfg.render_mode && (rm_can(want) || (g_rs_ue.n && !g_rs_ue_read))) return OPT_RM_PICK;
     if (rm_can(want)) return OPT_RM_SOON;
