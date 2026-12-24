@@ -15425,7 +15425,9 @@ int32_t sceVideoOutRegisterBuffers_hook(int32_t handle, int32_t startIndex, void
                         (attr->width != g_bw || attr->height != g_bh || attr->tilingMode != g_attr.tilingMode));
     static int s_slot0_extended = 0;
     int need_rereg_ext_fmt = 0;
-    if (attr && startIndex == 0) { g_handle = handle; g_attr = *attr; }
+    // The first group of the title does not always start at index 0 (CUSA11560 registers 3..5 and nothing below): without its
+    // attributes our late group was registered as 0x0 and VideoOut refused it (0x80290005)
+    if (attr && (startIndex == 0 || !g_attr.width)) { g_handle = handle; g_attr = *attr; }
     if (attr && !is_aux_plane) {
         g_bw = attr->width; g_bh = attr->height; g_pitch = attr->pitchInPixel;
         // Scanout formats: 8-bit 0x8000xxxx and 10-bit 0x88xxxxxx (each needs its own T# data format; treating 10-bit as
