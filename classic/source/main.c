@@ -9463,6 +9463,15 @@ static int ups_row(int want, int boot, int rm);   // upscale.h
 #define MR_READ_US 300000ull   // a press sooner after the question than this is no answer: nobody has read it
 static volatile int g_mr_can, g_mr_press;
 static volatile uint64_t g_mr_until;
+// The canvas has stopped for this session (cv_fault 1): no reason is in g_inert_reason then, and the buffers are still there.
+static int fg_stopped(void)
+{
+    if (!g_canvas_mode || __atomic_load_n(&cv_fault, __ATOMIC_ACQUIRE) != 1) return 0;
+#ifdef VCFG_NETPOOL
+    if (g_own_stops) return 2;
+#endif
+    return 1;
+}
 // Option status (opt_status.h) from the settings c and the state the flip hooks copied (g_st_*) or keep anyway.
 static void opt_state_now(const fg_config_t *c, OptState *s)
 {
@@ -9476,6 +9485,7 @@ static void opt_state_now(const fg_config_t *c, OptState *s)
     char why[sizeof(g_inert_reason)];
     memcpy(why, g_inert_reason, sizeof(why)); why[sizeof(why) - 1] = 0;
     opt_norm_reason(s->fg_why, sizeof(s->fg_why), why);
+    s->stopped = fg_stopped();
     s->detected_60fps = g_detected_60fps;
     s->native60 = native60_blocks_fg();
     s->fg_next = fg_next_start() ? adapt_fg_forced_off() ? g_early_final ? 3 : 2 : 1 : 0;
@@ -9876,7 +9886,7 @@ static int fg_live_now(void)
 {
     if (g_fg_off || gv_scan_only_on() || native60_blocks_fg()) return __atomic_load_n(&g_fg_decided, __ATOMIC_ACQUIRE) ? 0 : -1;
     if (!__atomic_load_n(&g_fg_decided, __ATOMIC_ACQUIRE)) return -1;
-    return g_inject_on == 8 && g_inert_reason[0] == 0;
+    return g_inject_on == 8 && g_inert_reason[0] == 0 && !fg_stopped();
 }
 
 #ifdef VCFG_NETPOOL
@@ -16503,6 +16513,8 @@ static void pad_menu_real(const PadDataRaw *latest)
             int ohz_t = __atomic_load_n(&g_out_hz, __ATOMIC_RELAXED);
             if (g_cfg.framegen && osd_alone()) {   // MENU: switched on, and not in this start
                 snprintf(g_osd_toast, sizeof(g_osd_toast), fg_next_start() ? "FG: WITH THE NEXT START" : "FG: NOT RUNNING");
+            } else if (g_cfg.framegen && fg_stopped()) {
+                snprintf(g_osd_toast, sizeof(g_osd_toast), "FG: NOT RUNNING");
             } else if (g_cfg.framegen) {
                 int av_t = !g_canvas_mode ? 2 : (__atomic_load_n(&cv_last_used_c236, __ATOMIC_RELAXED) ? 2 : 1);
                 snprintf(g_osd_toast, sizeof(g_osd_toast), "FG:%s X%u %dHZ",

@@ -79,6 +79,7 @@ static void tile_hotkey(int d) { (void)d; }
 static int cv_osd_pipeline_ok(void) { return g_overlay_ok; }
 static int menu_gv_canvas(void) { return g_canvas_mode; }   /* not a start with FG off in the file */
 static int cv_menu_can_open(int *w) { (void)w; return 1; }
+static int g_stopped; static int fg_stopped(void) { return g_stopped; }   /* the canvas has stopped for the session */
 static int osd_alone(void) { return 0; }   /* MENU: frames are generated (the other starts: test_menu_always.py) */
 static volatile int g_fg_decided = 1;
 static volatile uint64_t g_menu_ask;
@@ -473,6 +474,7 @@ static int part_i(void)
     go(OPT_ROW_COUNTER); press(PAD_RIGHT); g_fail = 1; io(1500); CHECK(g_saves == 4 && !strncmp(g_osd_toast, "NOT SAVED", 9) && LEFT > 2000000); g_fail = 0;      /* that is said */
     press(PAD_CIRCLE); CHECK(!g_menu_open && LEFT > 2000000);
     start(PROFILE); open_menu(); press(PAD_CIRCLE); CHECK(!g_menu_open && !strncmp(g_osd_toast, "FG:", 3) && LEFT > 2000000 && LEFT <= 2500000);
+    for (g_stopped = 2; g_stopped >= 0; g_stopped--) { start(PROFILE); open_menu(); press(PAD_CIRCLE); CHECK(!strcmp(g_osd_toast, g_stopped ? "FG: NOT RUNNING" : "FG:2.37 X2 60HZ")); } g_stopped = 0;
     return 0;
 }
 int main(void) { return part_i() || part_h() || part_a() || part_b() || part_c() || part_d() || part_e() || part_f() || part_g(); }
@@ -546,6 +548,7 @@ M = [
     ("a game at 60 is off for good", "    c.framegen = g_known_game;\n", ""),
     ("chosen in a menu nobody sees", "    if (!open_said) return;   // no frame", "    // no frame"),
     ("said without being asked", "        if (open && !req && !owed) { g_osd_toast_until = told_until; memcpy(g_osd_toast, told, sizeof(told)); }   // by itself: what was said stays, then the row's line\n", ""),
+    ("closing says that it runs", "} else if (g_cfg.framegen && fg_stopped()) {", "} else if (0) {"),
     ("the save cuts a message short", "{ g_osd_toast_until = told_until;", "{ g_osd_toast_until = 0;"),
     ("an old message in the menu", "                g_osd_toast_until = 0;\n", ""),
     ("every step goes to the game", "slim.render_mode = g_cfg.render_mode; }", "}"),

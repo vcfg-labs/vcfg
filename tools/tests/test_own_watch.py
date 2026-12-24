@@ -76,9 +76,9 @@ int main(int argc, char **argv)
     flex = 59 * MB; own_watch(t += s); flex = 70 * MB; own_watch(t += s); CHECK(logs == 1);
     flex = 20 * MB; own_watch(t += s); CHECK(logs == 2 && !writes && !own_marked());
     g_sfp.can_back = 1; submitting = 1; busy = 1;
-    flex = 15 * MB; own_watch(t += s); CHECK(writes == 1 && stages == 1 && own_marked() && !cv_fault);   /* not settled who uses the pool */
+    flex = 15 * MB; own_watch(t += s); CHECK(writes == 1 && stages == 1 && own_marked() && !cv_fault && !g_own_stops);   /* not settled who uses the pool */
     g_np.decided = 1;
-    flex = 14 * MB; own_watch(t += s); CHECK(writes == 1 && stages == 2 && cv_fault == 1 && !swaps);
+    flex = 14 * MB; own_watch(t += s); CHECK(writes == 1 && stages == 2 && cv_fault == 1 && g_own_stops && !swaps);
     own_watch(t += s); CHECK(!swaps);                                                                       /* half a second */
     own_watch(t += s); CHECK(!swaps); submitting = 0; own_watch(t += s); CHECK(!swaps);                     /* still on the GPU */
     busy = 0; own_watch(t += s); CHECK(swaps == 1 && flex == 46 * MB && g_sfp.own && g_sfp.back && stages == 3 && closes == 1);
