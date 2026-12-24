@@ -2302,6 +2302,30 @@ static void test_batchmap_tail_without_flex(void)
     reset_shave_state();
 }
 
+// One release over a plain block and two shaved arenas behind it: both tails go, no shave is left behind, and the kernel is
+// not asked for the tail at the end.
+static void test_release_over_two_shaves(void)
+{
+    sim_reset(0x40000000u);
+    reset_shave_state();
+    long a = 0;
+    own_alloc_inc();
+    ASSERT(raw_sceKernelAllocateDirectMemory(0x10000000L, 0x11C00000L, 0x1C00000u, 0x200000u, 0, &a) == 0 && a == 0x10000000L);
+    own_alloc_dec();
+    record_shave_entry(a + 0x800000L, 0x800000u, 0xA00000u, 0);     // real [+8, +16) MB, tail to +18
+    record_shave_entry(a + 0x1200000L, 0xA00000u, 0xE00000u, 0);    // real [+18, +28) MB, tail to +32
+    g_sim_flex_avail = 0x10000000u;
+    ASSERT(map_shaved_flex_tail((void *)(uintptr_t)0x340000000000ULL, 0x200000u, a + 0x1000000L, 3, 0, 0, 0, 0) == 0);
+    ASSERT(map_shaved_flex_tail((void *)(uintptr_t)0x350000000000ULL, 0x400000u, a + 0x1C00000L, 3, 0, 0, 0, 0) == 0);
+    ASSERT(shave_tails_due() == 0u && g_sim_flex_avail == 0x10000000u - 0x600000u);
+    ASSERT(sceKernelReleaseDirectMemory_hook(a, 0x2000000u) == 0);
+    ASSERT(g_sim_flex_avail == 0x10000000u && g_shave_n == 0);
+    long all = 0;
+    ASSERT(raw_sceKernelAllocateDirectMemory(a, a + 0x1C00000L, 0x1C00000u, 0x200000u, 0, &all) == 0 && all == a);
+    sim_reset(0x40000000u);
+    reset_shave_state();
+}
+
 // The same address again and again (BatchMap streaming): a tail page that the game has unmapped is forgotten, and its later
 // release never unmaps what lives at that address by then.
 static int mapped_len(uint8_t *va) { for (int i = 0; i < MAX_FLEX_BLOCKS; i++) if (g_sim_flex[i].in_use && g_sim_flex[i].va == (uintptr_t)va) return (int)g_sim_flex[i].len; return 0; }
@@ -2781,9 +2805,10 @@ int main(void)
     test_valve_waits_for_the_gpu();
     test_batchmap_tail_without_flex();
     test_batchmap_reuses_the_address();
+    test_release_over_two_shaves();
     test_cusa01967_cache_probe_passthrough();
     test_own_alloc_multithread_and_shave_tail();
-    printf("lowmem valve & alloc_flex_gpu unit tests: all 14 suites passed\n");
+    printf("lowmem valve & alloc_flex_gpu unit tests: all 15 suites passed\n");
     return 0;
 }
 """

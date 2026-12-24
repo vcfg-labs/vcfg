@@ -2869,8 +2869,13 @@ static int32_t handle_release_dm_common(off_t start, size_t len, int is_checked,
                         try_recover_hibernated_work();
                     return 0;
                 }
-                if (rel_s == real_phys && len > real_len) len = real_len;
-                break;
+                const int exact = rel_s == real_phys && rel_e == se_end;
+                if (rel_e == se_end) {   // the end of the range is a tail, which the kernel does not hold (CheckedRelease refuses it)
+                    rel_e = shave_cut;
+                    len = (size_t)(rel_e - rel_s);
+                }
+                if (exact) break;
+                continue;   // a longer range: other shaved arenas may lie in it
             }
             // Case B: Sub-range release completely inside the shaved tail [shave_cut, se_end)
             // (e.g. CUSA10213 / CUSA11260 / CUSA12607 releasing tail pages): never pass to kernel!
