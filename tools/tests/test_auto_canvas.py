@@ -1689,7 +1689,12 @@ int main(int argc, char **argv) {{
         passes = run_frame120_flow();
         ASSERT(passes == 1 && g_mbuf_state == 1 && g_inject_on == 8 && g_sim_scan_only_starts == 0);
         ASSERT(strstr(g_lg_history, "LADDER step 4 (classic_236):") != NULL && strstr(g_lg_history, "(PS4 Pro: ") != NULL);
-        // Launch 3 with that strike still there (classic never reached its good frames): FG off, no memory taken
+        // Launch 3 with that strike still there (classic never reached its good frames, no crash: the player may have closed
+        // the game in its first seconds): tried once more, and the strike says so. Launch 4 after the same: FG off, no memory taken
+        reset_launch(k_traces[t10249_pro].dm, k_traces[t10249_pro].low, "CUSA10249", 0);
+        ASSERT(g_canvas_mode == 0 && g_pro_cls_off == 0 && strstr(vfs_get("/data/bb_probe/pro_cls-CUSA10249.strike"), "armed again:") != NULL);
+        replay_trace_idx(t10249_pro);
+        ASSERT(run_frame120_flow() == 1 && g_mbuf_state == 1);
         reset_launch(k_traces[t10249_pro].dm, k_traces[t10249_pro].low, "CUSA10249", 0);
         ASSERT(g_canvas_mode == 0 && g_pro_cls_off == 1 && g_safe == 1);
 
