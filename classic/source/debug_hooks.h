@@ -35,6 +35,7 @@ HOOK_INIT(sceKernelMapNamedDirectMemory);
 typedef struct { uint64_t start, end; int32_t type; uint32_t pad; } MpDmq;
 static Detour Detour_sceKernelVirtualQuery;
 static int g_vquery_hooked;
+enum { g_mp_dmsize_hooked = 0 };   // memprobe never hooks sceKernelGetDirectMemorySize here (dm_less.h asks)
 static inline void mp_install(void) {}
 static inline void mp_remove(void) {}
 static inline size_t mp_flex_av(void)
