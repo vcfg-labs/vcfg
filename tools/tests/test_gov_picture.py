@@ -83,17 +83,16 @@ MAIN = r"""
         { "lock 55", 55u, 18182u, 18182u }, { "lock 45", 45u, 22222u, 22222u }, { "lock 35", 35u, 28571u, 28571u }, { "no limit, 42 alone", 0u, 23800u, 23800u },
         { "no limit, 50 alone", 0u, 20000u, 20000u }, { "60 -> 120, Auto at x2", 0u, 16700u, 16700u }, { "no limit, 33 alone", 0u, 30303u, 30303u },
         { "60 -> 120, 33 alone", 0u, 16700u, 30303u } };   /* CUSA18723 with its limit off, console 2026-12-24 */
-    static const uint32_t fps30[9] = { 58u, 56u, 52u, 45u, 40u, 35u, 31u, 30u, 27u };
-    for (uint32_t k = 0; k < 10u; k++) for (uint32_t i = 0; i < 9u; i++) for (uint32_t v = 0; v < 4u; v++) {
+    static const uint32_t fps30[11] = { 58u, 56u, 52u, 45u, 40u, 35u, 31u, 30u, 28u, 26u, 24u };
+    for (uint32_t k = 0; k < 10u; k++) for (uint32_t i = 0; i < 11u; i++) for (uint32_t v = 0; v < 4u; v++) {
         uint32_t own = 1000000u / fps30[i], lite = v & 2u ? own - own / 33u : own;   /* LITE 3 % faster, or no faster */
         if (own <= g30[k].goal) continue;
         fresh(1u, v & 1u, 90u); cv_gov_pair_slots = 2u; cv_gov_lock_fps = g30[k].lock; rnd = 1u + v; follow = v >> 1; cv_gov_more = k == 7u ? 2u : 0u;
-        if (fps30[i] == 30u || g30[k].alone == 30303u) lite = own;   /* 27 fps and 3 % is the line of a game at 33 itself: either answer is right there */
+        if (own >= 40000u || (own >= 2u * g30[k].alone && lite < 2u * g30[k].alone / 100u * 103u)) lite = own;   /* 3 % faster is the line itself: either answer is right there */
         scene(g30[k].goal, g30[k].goal, 0u, g30[k].alone); play(10); log_clear(); scene(own, lite, 0u, g30[k].alone); play(120);
         uint32_t t1 = cv_gov_probing ? cv_gov_trial_from : cv_gov_tier; uint64_t o1 = at[3]; play(600);
         uint32_t t2 = cv_gov_probing ? cv_gov_trial_from : cv_gov_tier;
-        uint32_t line = g30[k].alone + 5556u > 32787u ? g30[k].alone + 5556u : 32787u;            /* 30.5, or 5.6 ms more than a game slow by itself takes alone */
-        int on = own < line && own < 2u * g30[k].alone;                                           /* more shown than the game alone */
+        int on = own < 40000u && (k == 7u || own < 2u * g30[k].alone);                            /* over 25, and more shown than the game alone (Auto never looks) */
         if (!v || (t2 == CV_GOV_OFF) == on) printf("OWN30 %-20s %u fps with FG: tier %u after 2 minutes, then %u, no FG %.1f %% of 10 min\n", g30[k].name, fps30[i], t1, t2, at[3] / 6e6);
         if (on) ASSERT(t2 != CV_GOV_OFF && o1 < 4000000ull && at[3] < 8000000ull && !seen("(off)"));
         else ASSERT(t1 == CV_GOV_OFF && t2 == CV_GOV_OFF && at[3] > 540000000ull);
@@ -108,24 +107,28 @@ MAIN = r"""
         ASSERT(o[2] ? cv_gov_tier != CV_GOV_OFF && at[3] < 8000000ull : at[3] > 540000000ull && cv_gov_off_why == CV_GOV_WHY_ALONE && seen("the game alone shows more"));
     }
     /* an old number of a window without FG does not count: nothing is measured for this alone, the 30 decides */
-    cv_gov_nofg_us = 12658u; cv_gov_nofg_t = sim_now - 61000000ull; ASSERT(cv_gov_own_line() == CV_GOV_OWN30_US);
+    cv_gov_nofg_us = 12658u; cv_gov_nofg_t = sim_now - 61000000ull; ASSERT(cv_gov_own_line() == CV_GOV_FLOOR_US);
     cv_gov_nofg_t = sim_now; ASSERT(cv_gov_own_line() == 25316u);
-    /* the line of a game that is slow by itself: 33 alone (CUSA18723 without its limit) stays at 29.6 + 29.6, from OFF it comes back at 29.6 too */
-    { static const uint32_t a[7][2] = { { 0u, 32787u }, { 16700u, 32787u }, { 27231u, 32787u }, { 27232u, 32788u }, { 30303u, 35859u }, { 34444u, 40000u }, { 50000u, 40000u } };
-      for (int i = 0; i < 7; i++) { cv_gov_nofg_us = a[i][0]; ASSERT(cv_gov_line30() == a[i][1]); }
-      cv_gov_nofg_us = 30303u; ASSERT(!cv_gov_at_line(33784u, 0u) && cv_gov_at_line(37037u, 0u) == CV_GOV_WHY_30 && cv_gov_back_line() > 33784u);
-      cv_gov_nofg_us = 16700u; ASSERT(cv_gov_at_line(33784u, 0u) && cv_gov_back_line() == 32787u / 13u * 12u); }
+    /* CUSA18723 without its limit, 33 alone: 29.6 + 29.6 stays, 24 + 24 is off, from OFF it takes 27. A game of 60: 29 + 29 shows less than it does alone */
+    cv_gov_nofg_us = 30303u; ASSERT(!cv_gov_at_line(33784u, 0u) && !cv_gov_at_line(39900u, 0u) && cv_gov_at_line(41000u, 0u) == CV_GOV_WHY_25 && cv_gov_back_line() == 40000u / 13u * 12u);
+    cv_gov_nofg_us = 16700u; ASSERT(!cv_gov_at_line(32258u, 0u) && cv_gov_at_line(34483u, 0u) == CV_GOV_WHY_ALONE && cv_gov_at_line(41000u, 0u) == CV_GOV_WHY_25);
     /* OWN30: not for two bad blocks. The trial of LITE begins with 48 frames at 29 fps and goes on at 36: 32 over the long window, FG stays */
     fresh(1u, 1u, 90u); cv_gov_pair_slots = 2u; scene(16700u, 16700u, 0u, 16700u); play(10); scene(34500u, 34500u, 0u, 16700u);
     while (cv_gov_trial != 2u) { sim_now += ft[cv_gov_tier]; cv_gov_sample(sim_now, ft[cv_gov_tier], gp, 10u); }
     for (int i = 0; i < 96; i++) { uint32_t d = i < 48 ? 34500u : 27700u; sim_now += d; cv_gov_sample(sim_now, d, gp - less, 10u); ASSERT(cv_gov_tier != CV_GOV_OFF); }
-    /* the gap: off at 29.4, not back for 32 fps, back for 34 and it stays */
+    /* the gap at 25, a lock of 45: off at 23.8, not back for 26.3, back for 27.8 and it stays */
+    fresh(1u, 1u, 90u); cv_gov_pair_slots = 2u; cv_gov_lock_fps = 45u; scene(22222u, 22222u, 0u, 22222u); play(10); scene(42000u, 42000u, 0u, 22222u); play(100);
+    ASSERT(cv_gov_tier == CV_GOV_OFF || cv_gov_trial_from == CV_GOV_OFF);
+    scene(38000u, 38000u, 0u, 22222u); play(600); ASSERT(at[3] > 540000000ull);
+    scene(36000u, 36000u, 0u, 22222u); play(300); play(600); ASSERT(at[3] < 8000000ull && cv_gov_tier != CV_GOV_OFF);
+    cv_gov_lock_fps = 0u;
+    /* a game of 60: off at 29.4, not back for 32 fps, back for 34 and it stays */
     fresh(1u, 1u, 90u); cv_gov_pair_slots = 2u; scene(16700u, 16700u, 0u, 16700u); play(10); scene(34000u, 34000u, 0u, 16700u); play(100);
     ASSERT(cv_gov_tier == CV_GOV_OFF || cv_gov_trial_from == CV_GOV_OFF);
     scene(31250u, 31250u, 0u, 16700u); play(600); ASSERT(at[3] > 540000000ull);
     scene(29412u, 29412u, 0u, 16700u); play(300); play(600); ASSERT(at[3] < 8000000ull && cv_gov_tier != CV_GOV_OFF);
     /* OWN30 behind busy skips, the real canvas_build: at 60 fps every second frame finds ours still on the GPU. The cheapest tier, never OFF, one line in the
-       log. The same at 29.9 fps of a game that made 60 is off */
+       log. The same at 23.8 fps is off */
     canvas_forget_pool(); arm_std_mv(); cv_gov_vb_us = 8342u; cv_gov_n_mids = 1u; cv_gov_pair_slots = 2u; cv_gov_lock_fps = 0u; cv_gov_hold_now = 0u; log_clear();
     for (int i = 0; i < 300; i++) gb_frame(0, 16683u);
     ASSERT(cv_gov_is60 && cv_gov_tier == CV_GOV_FULL);
@@ -133,8 +136,8 @@ MAIN = r"""
     for (int i = 0; i < 6000; i++) { gb_frame(i & 1, 16683u); ASSERT(cv_gov_tier != CV_GOV_OFF || cv_gov_meas); }
     printf("OWN30 busy at 60 fps: tier %u, busy OFFs %u\n", cv_gov_tier, cv_gov_busy_off_n - b30);
     ASSERT(cv_gov_tier == CV_GOV_LITE && cv_gov_busy_off_n == b30 && seen("FG stays on"));
-    for (int i = 0; i < 1500 && cv_gov_tier != CV_GOV_OFF; i++) gb_frame(i & 1, 33400u);
-    ASSERT(cv_gov_tier == CV_GOV_OFF && cv_gov_off_why == CV_GOV_WHY_30 && cv_gov_is60);
+    for (int i = 0; i < 1500 && cv_gov_tier != CV_GOV_OFF; i++) gb_frame(i & 1, 42000u);
+    ASSERT(cv_gov_tier == CV_GOV_OFF && cv_gov_off_why == CV_GOV_WHY_25 && cv_gov_is60);
     gb_done();
     /* and when every pair that is built is a cold copy, nothing of ours is seen: off after two windows, with its own reason. The probes fail within a second and get
        rare. A scene with time for pictures brings FG back */
@@ -158,10 +161,11 @@ MAIN = r"""
         ASSERT(cv_gov_is60 && cv_gov_tier != CV_GOV_OFF && at[3] < 6000000ull);
     }
     /* decided 2026-12-24 with the numbers of review 16: 55.5 against 60 at 60 -> 120, 41.5 against 45 under a lock of 45: less than a tenth, FULL.
-       27 against 29 with an open frame rate was FULL as well; OWN30: 29 on the cheapest tier is at 30, off (32 against 34: FULL) */
+       27 against 29 with an open frame rate was FULL as well, OFF by OWN30, and is on again by OWN25; 23.3 against 24 is off (32 against 34: FULL) */
     fresh(1u, 0u, 0u); cv_gov_pair_slots = 2u; scene(16700u, 16700u, 0u, 16700u); play(10); scene(18020u, 16700u, 0u, 16700u); play(300); ASSERT(cv_gov_tier == CV_GOV_FULL && at[3] < 4000000ull);
     fresh(1u, 0u, 0u); cv_gov_pair_slots = 2u; scene(23800u, 23800u, 0u, 23800u); play(20); scene(37000u, 34480u, 0u, 23800u); play(300);
-    printf("open frame rate, 27 and 29 of 42: free %u, tier %u, no FG %.1f s\n", cv_gov_free, cv_gov_tier, at[3] / 1e6); ASSERT(cv_gov_free && at[3] > 250000000ull);
+    printf("open frame rate, 27 and 29 of 42: free %u, tier %u, no FG %.1f s\n", cv_gov_free, cv_gov_tier, at[3] / 1e6); ASSERT(cv_gov_free && cv_gov_tier != CV_GOV_OFF && at[3] < 4000000ull);
+    fresh(1u, 0u, 0u); cv_gov_pair_slots = 2u; scene(23800u, 23800u, 0u, 23800u); play(20); scene(43000u, 41700u, 0u, 23800u); play(300); ASSERT(cv_gov_free && at[3] > 250000000ull);
     fresh(1u, 0u, 0u); cv_gov_pair_slots = 2u; scene(23800u, 23800u, 0u, 23800u); play(20); scene(31250u, 29412u, 0u, 23800u); play(300); ASSERT(cv_gov_free && cv_gov_tier == CV_GOV_FULL && at[3] < 4000000ull);
     fresh(1u, 0u, 0u); cv_gov_pair_slots = 2u; cv_gov_lock_fps = 45u; scene(22222u, 22222u, 0u, 22222u); play(10); scene(24096u, 22222u, 0u, 22222u); play(300);
     ASSERT(cv_gov_tier == CV_GOV_FULL && at[3] < 4000000ull);
@@ -222,7 +226,7 @@ MAIN = r"""
     for (uint32_t i = 0; i < 8u; i++) {
         uint32_t k = i / 2u, bad = i & 1u, g = u[k].goal, o = u[k].own, tries = 0;
         fresh(u[k].nm, i & 1u, 90u); cv_gov_vb_us = u[k].vb; cv_gov_pair_slots = u[k].slots; cv_gov_lock_fps = u[k].lock;
-        scene(g, g, g, g); play(10); scene(u[k].busy ? g * 5u / 4u : 34000u, u[k].busy ? g * 6u / 5u : 34000u, 0u, g);   /* OWN30: 29.4 fps, it was 48 and 50 of 60 */
+        scene(g, g, g, g); play(10); uint32_t lo = k == 1u ? 42000u : 34000u; scene(u[k].busy ? g * 5u / 4u : lo, u[k].busy ? g * 6u / 5u : lo, 0u, g);   /* 29.4 fps of a game of 60, 23.8 under the lock of 45 */
         if (u[k].busy) { (void)cv_gov_down(CV_GOV_OFF, sim_now); cv_gov_bound = 2u; } else for (uint32_t s = 0; cv_gov_tier != CV_GOV_OFF || cv_gov_meas; s++) { play(1); if (s >= 200u) printf("%.2500s", logbuf); ASSERT(s < 200u); }
         ASSERT(cv_gov_tier == CV_GOV_OFF && cv_gov_bound == 2u);
         if (!bad) {
@@ -230,7 +234,7 @@ MAIN = r"""
             printf("OFFUP %-22s tier %u after a minute\n", u[k].name, cv_gov_tier); ASSERT(cv_gov_tier != CV_GOV_OFF);
             play(600); ASSERT(cv_gov_tier != CV_GOV_OFF && at[3] < 6000000ull);
         } else {
-            scene(u[k].busy ? o * 5u / 4u : 34500u, u[k].busy ? o * 6u / 5u : 34500u, 0u, o); play(600);
+            scene(u[k].busy ? o * 5u / 4u : lo + 500u, u[k].busy ? o * 6u / 5u : lo + 500u, 0u, o); play(600);
             for (uint32_t s = 0; s < 1200u; s++) { log_clear(); play(1); tries += seen("probe tier 3 -> ") != 0; }
             printf("OFFUP %-22s tier %u, %u tries in 20 minutes of a heavy scene\n", u[k].name, cv_gov_tier, tries);
             ASSERT(tries && tries <= 16u);                /* GOVFREE asks every 80 s */
@@ -265,14 +269,14 @@ MAIN = r"""
         play(600); ASSERT(LIGHT() == 0 && at[3] < 4400000ull);     /* one window without FG in five minutes */
     }
     /* the probe of FULL begins in a heavy second and FULL costs 5 % behind it: kept, not given up for those 24 frames */
-    uint32_t kept = 0;
-    for (uint32_t i = 0; i < 24u; i++) {
+    uint32_t kept = 0; rnd = 7919u;   /* the same frames whatever ran before: 16 to 21 of 24 with twelve seeds, 80 % */
+    for (uint32_t i = 0; i < 96u; i++) {
         fresh(1u, 1u, 90u); cv_gov_pair_slots = 4u; (void)cv_gov_down(CV_GOV_LITE, sim_now);
         scene(37000u, 33400u, 33400u, 33000u); while (!cv_gov_probing) play(1);
         while (cv_gov_probing && cv_gov_nblk < 1u) { uint32_t d = 36050u + ((rnd = rnd * 1103515245u + 12345u) >> 16 & 0x7fffu) % 1500u; sim_now += d; cv_gov_sample(sim_now, d, gp, 10u); }
         ft[0] = 35000u; play(4); kept += cv_gov_tier == CV_GOV_FULL && !cv_gov_probing;
     }
-    printf("a probe that begins in a heavy second: kept %u of 24\n", kept); ASSERT(kept >= 18u);
+    printf("a probe that begins in a heavy second: kept %u of 96\n", kept); ASSERT(kept >= 64u);
     /* 20 minutes on a scene that is never the same for 2 s; what LITE buys: 8, 10.5 (the line) and 15 % */
     for (uint32_t k = 0; k < 3u; k++) {
         static const uint32_t cost[3] = { 2700u, 3550u, 5000u };

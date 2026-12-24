@@ -719,9 +719,15 @@ int main(int argc, char **argv)
     gov_cost(33000u, 27000u, 26000u, 19200u);
     run_cost_for(120000000ull);
     ASSERT(cv_gov_free && cv_gov_tier == CV_GOV_LITE);
-    /* 25 fps with FG, 35.7 without: our cost on every tier, off but for a few probes */
+    /* 25 fps with FG, 26.3 on LITE, 35.7 without: it was off; OWN25 (the owner, 2026-12-24): 52 shown against 36, on */
     FREE_MENU();
     gov_cost(40000u, 38000u, 37000u, 28000u);
+    run_cost_for(600000000ull);
+    printf("GOVFREE 25 fps: tier %u, off %llu of %llu frames\n", cv_gov_tier, (unsigned long long)gs_off, (unsigned long long)gs_frames);
+    ASSERT(cv_gov_free && cv_gov_tier != CV_GOV_OFF && gs_off * 50u < gs_frames);
+    /* 24 fps on the cheapest tier: our cost on every tier, off but for a few probes */
+    FREE_MENU();
+    gov_cost(43000u, 41700u, 41200u, 28000u);
     run_cost_for(600000000ull);
     printf("GOVFREE dear: tier %u, off %llu of %llu frames, offall %u, free %u\n", cv_gov_tier, (unsigned long long)gs_off, (unsigned long long)gs_frames, cv_gov_off_all, cv_gov_free);
     ASSERT(cv_gov_free && seen("our cost") && gs_off * 10u > gs_frames * 8u);
