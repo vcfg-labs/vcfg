@@ -542,6 +542,8 @@ static volatile uint32_t g_vout_fg_inited = 0;
 #define GNM_T6_ALT_TILE_MODE_NEO (1u << 24)
 #define VOV_NBUF 10u
 static int snprintf(char *b, size_t n, const char *fmt, ...) {{ (void)n; if (b && fmt) b[0] = 'I'; return 1; }}
+static int g_pro_try_strike_armed;
+static void pro_try_strike_clear(void) {{ }}
 static void cfg_reload_from_disk(int force) {{ (void)force; }}
 static void safe_marker(int v) {{ (void)v; }}
 static void safe_arrived(void) {{}}
