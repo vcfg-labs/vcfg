@@ -1,5 +1,5 @@
-// TAILSCAN: our picture in the direct memory behind the title's own display buffer. Flag LOG_DIR/tail_scan ("0" = off), OFF without it: proven on no
-// console yet. For the titles without DirectMemory at plugin_load (mempool_probe.h): their memory is a kernel pool, VideoOut takes no picture out of
+// TAILSCAN: our picture in the direct memory behind the title's own display buffer. On in a beta build, off in a release without the file
+// LOG_DIR/tail_scan ("0" = off). Works in CUSA23978 on a PS4 Pro, classic path, 120 Hz (a tester, 2026-12-25); a base console has not run it. For the titles without DirectMemory at plugin_load (mempool_probe.h): their memory is a kernel pool, VideoOut takes no picture out of
 // it (0x80290013), and 8 MB are all that is missing. They map a display buffer in a block of its own that is larger than the picture: 32.36 MB lie
 // behind each 4K buffer of CUSA23978 (type 3, prot 0x33, PS4 Pro, 2026-12-25), 8.09 MB behind a 1080p one where they stand 16 MB apart (some 14
 // titles in a week of testers' logs, not looked at yet).
@@ -32,7 +32,7 @@ static void tail_lost_path(char *p, size_t n) { snprintf(p, n, LOG_DIR "/tailsca
 static int tail_on(void)
 {
     char p[64], t[96];
-    if (!flag_fd_text(sceKernelOpen(LOG_DIR "/tail_scan", 0, 0), t, sizeof(t)) || t[0] == '0') return 0;
+    if (flag_fd_text(sceKernelOpen(LOG_DIR "/tail_scan", 0, 0), t, sizeof(t)) ? t[0] == '0' : !VCFG_IS_BETA) return 0;
     tail_lost_path(p, sizeof(p));
     return !(flag_fd_text(sceKernelOpen(p, 0, 0), t, sizeof(t)) && mark_holds(t, VCFG_TRACE_VERSION));
 }

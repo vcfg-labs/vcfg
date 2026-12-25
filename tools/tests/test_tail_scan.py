@@ -25,6 +25,8 @@ T = r"""
 #include <string.h>
 #define LOG_DIR "/d"
 #define VCFG_TRACE_VERSION "9"
+static int is_beta;
+#define VCFG_IS_BETA is_beta
 typedef struct { uint64_t start, end; int prot, type, flex, direct, pooled, committed; } MppVq;
 static int bad, g_is_neo, g_np_mem = 1, g_ngame = 2, cv_fault, flag = 1; static uint64_t g_buf[16]; static char g_title_id[16] = "CUSA00001", lost[128], logt[4096];
 #define STAGE(...) do { size_t n = strlen(logt); snprintf(logt + n, sizeof(logt) - n, __VA_ARGS__); strcat(logt, "\n"); } while (0)
@@ -66,7 +68,7 @@ int main(void)
     lay(FHD, 0x1000000, 0x1000000); tail_pooled = 1; CHECK(!tail_find(FHD)); tail_pooled = 0; tail_direct = 0; CHECK(!tail_find(FHD)); tail_direct = 1; tail_prot = 3; CHECK(!tail_find(FHD));
     lay(FHD, 0x1000000, 0x1000000); gone = 1; CHECK(!tail_find(FHD)); gone = 0; g_ngame = 1; CHECK(!tail_find(FHD)); g_ngame = 2;   /* no twin */
     lay(0x1FA4000, 0x4000000, 0x4000000); CHECK(tail_find(0x1FA4000) == 0x4004000000ull + 0x4000000 - 0x1FB0000);
-    CHECK(tail_on()); flag = 0; CHECK(!tail_on()); flag = 2; CHECK(!tail_on()); flag = 1;
+    CHECK(tail_on()); flag = 0; CHECK(!tail_on()); is_beta = 1; CHECK(tail_on()); flag = 2; CHECK(!tail_on()); is_beta = 0; CHECK(!tail_on()); flag = 1;
     lay(FHD, 0x1000000, 0x1000000); one_block = 1; CHECK(!tail_find(FHD)); one_block = 0; lay(FHD, 0x40000000, 0x40000000); CHECK(!tail_find(FHD));                               /* both in one large block: the heap is behind them */
     lay(FHD, 0x1000000, 0x1000000); longer = 0x20000; CHECK(!tail_find(FHD)); longer = 0;                                /* not alike */
     lay(FHD, 0x1000000, 0x1000000); g_tail_scan = tail_find(FHD) != 0; for (uint64_t t = 1; t < 100; t++) tail_io(t * 1000000); CHECK(!cv_fault && !lost[0] && tail_on());
