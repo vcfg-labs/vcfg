@@ -616,6 +616,19 @@ static void g_reader(void)
     start(3); CHECK(!touched(), "two in a row are not");
 
     /* the scene stays at 1080p */
+    /* "no effect so far" in a busy menu that keeps its size, then the scene behind it kills the game: learnt at the first crash (review of 2026-12-25: 12 of 12 starts died) */
+    for (int how = 0; how < 3; how++) {   /* 0 it dies, 1 it is closed, 2 it is closed and the scene comes in the sixth start */
+        int used = 0; reader_image();
+        for (int i = 0; i < 6; i++) {
+            start(3); if (reads() == 0.0f) continue;
+            used++; g_ups.own_w = 1920; g_ups.own_h = 1080; g_tw = 1920; g_th = 1080; g_td = 900; for (int j = 0; j < 45; j++) sec(30);
+            CHECK(g_rm.result == 0 && !g_rm_trying && g_rm_left && now().seen == 4 && now().open >= 0, "how %d, start %d: %s", how, i, fs_get(REC));
+            if (how == 0) fs_put(CRASH, "report");
+        }
+        CHECK(used == (how ? 6 : 1), "how %d: used in %d starts: %s", how, used, fs_get(REC));
+        if (how == 1) { start(3); for (int j = 0; j < 3; j++) sec(0); start(3); CHECK(reads() != 0.0f, "closed before a frame after that: %s", fs_get(REC)); }
+        if (how == 2) { uplay(60, 0, 0); CHECK(g_rm.result == 1 && now().seen == 1 && now().pick >= 0, "the scene after all: %s", fs_get(REC)); }
+    }
     reader_image(); start(3); uplay(60, 0, 1);
     CHECK(now().pick == -1 && row_ok(3, "no effect so far, play on or set Off"), "no effect: %s", fs_get(REC));
     CHECK(!now().ntried && !now().none, "it may have been a menu: nothing is held against it: %s", fs_get(REC));
@@ -1277,7 +1290,11 @@ for name, a, b in (
     ("other_dead", "if ((r->ok & 0x1E) && mode < 3) why &= ~(1 << 3);", ""),
     ("other_none", "if (mode != RM_HALF && r->pick == k && (r->ok & 1) &&", "if (0 &&"),
     ("menu_watch", "(g_rm.result < 0 || !firm)", "(g_rm.result < 0)"),
-    ("menu_fault", "if (r->open >= 0) g_rm_trying = !firm;", ""),
+    ("menu_fault", "if (r->open >= 0 && r->seen != RM_NOEFF) g_rm_trying = !firm;", ""),
+    ("noeff_mark", "r->open = k; r->seen = RM_NOEFF; r->again = 0;", "r->open = -1; r->again = 0;"),
+    ("noeff_held", "(proven || r->seen == RM_NOEFF)", "(proven)"),
+    ("noeff_trial", "if (r->open >= 0 && r->seen != RM_NOEFF) g_rm_trying", "if (r->open >= 0) g_rm_trying"),
+    ("noeff_after", "    if (good && r->seen == RM_NOEFF) r->seen = 1;\n", ""),
     ("menu_two", ": firm ? 2 : *died ? 1 : 3)", ": proven ? 2 : *died ? 1 : 3)"),
     ("early_dies", "const int early = !crash && !r->seen;", "const int early = 0;"),
     ("early_ever", "(early ? proven ? 3 : 2 :", "(early ? 99 :"),

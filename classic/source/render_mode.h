@@ -42,6 +42,7 @@
 #define RM_LINES 4
 #define RM_TRIED 16
 #define RM_MAX_DEAD 3
+#define RM_NOEFF 4               // RmRec.seen: "no effect so far" (rm_unseen), only a crash report counts from there
 #define RM_MAX_TRIES 6
 #define RM_FLIPS 900u
 #define RM_BLACK_US 40000000ull // from plugin_load; the slowest game seen shows its 120th frame after 23 s
@@ -171,7 +172,7 @@ static int rm_read_line(const char **s, const char *title, RmRec *r)
         else if (!strcmp(k, "ok")) good = rm_int(v, 0, 63, &r->ok);
         else if (!strcmp(k, "open")) good = rm_int(v, -1, RS_MAX - 1, &r->open);
         else if (!strcmp(k, "mode")) good = rm_int(v, 0, RM_HALF, &r->mode);
-        else if (!strcmp(k, "seen")) good = rm_int(v, 0, 3, &r->seen);
+        else if (!strcmp(k, "seen")) good = rm_int(v, 0, RM_NOEFF, &r->seen);
         else if (!strcmp(k, "again")) good = rm_int(v, 0, 99, &r->again);
         else if (!strcmp(k, "crash")) {
             for (const char *p = v; *p && good; p++) { good = *p >= '0' && *p <= '9'; r->crash = r->crash * 10 + (*p - '0'); }
@@ -295,10 +296,10 @@ static int rm_settle(RmRec *r, int crash, int *died)
 {
     int k = r->open, proven = rm_proven(r, k, r->mode);
     const int early = !crash && !r->seen;   // the player has closed it, or it died without a word
-    *died = k >= 0 && (crash || r->seen != 1);
+    *died = k >= 0 && (crash || (r->seen != 1 && r->seen != RM_NOEFF));
     if (k < 0) return 0;
     r->open = -1;
-    if (!*died && proven) { r->again = 0; return RM_CLOSED; }
+    if (!*died && (proven || r->seen == RM_NOEFF)) { r->again = 0; return RM_CLOSED; }
     // not proven: three starts in a row that show frames and end before the verdict are no accident either
     const int firm = rm_firm(r, k, r->mode);
     if (++r->again < (early ? proven ? 3 : 2 : firm ? 2 : *died ? 1 : 3)) return RM_AGAIN;
@@ -364,9 +365,11 @@ static void rm_verdict(RmRec *r, int k, int mode, int good, int seen)   // seen 
 }
 // "No effect" where the game's code asks for the size: the place is known to be the right one, so this was a scene that does not go by it, a
 // menu with a scene in it for one. It counts for this start, which goes on looking; nothing is held against the place or the size.
+// The changed percentage stays in the game, so the mark stays as well: a crash of the scene behind that menu is learnt (review of 2026-12-25:
+// 12 crashes in 12 starts without it).
 static void rm_unseen(RmRec *r, int k, int mode)
 {
-    r->open = -1; r->again = 0;
+    r->open = k; r->seen = RM_NOEFF; r->again = 0;
     if (r->pick != k) return;
     r->ok &= ~(1 << mode);
     if (!(r->ok & 0x1E)) r->pick = -1, r->ok = 0;
@@ -571,7 +574,7 @@ static void rm_last_start(void)
         int s = rm_settle(r, crash, &died);
         if (!s) continue;
         STAGE("RENDER MODE: the last start at %ux%u with candidate %d (%s): %s%s -> %s", g_rm_w[r->mode], g_rm_h[r->mode], k,
-              proven ? "proven" : "no verdict yet", seen == 0 ? "ended before a frame" : seen == 1 ? "frames shown" : seen == 2 ? "frames had stopped" : "no frame for 40 s",
+              proven ? "proven" : "no verdict yet", seen == 0 ? "ended before a frame" : seen == 1 ? "frames shown" : seen == RM_NOEFF ? "no effect so far" : seen == 2 ? "frames had stopped" : "no frame for 40 s",
               crash ? ", crash report" : "", s == RM_CLOSED ? "kept" : s == RM_AGAIN ? "one more try" : "not used again at this size");
         if (died && !proven) rm_blame();
         rm_save();
@@ -673,6 +676,7 @@ static void rm_result(int good, int seen)
     RmRec *r = g_rm.r;
     g_rm.result = good;
     const int unseen = !good && rm_is_reader(&g_rs) && g_rm.mode != RM_HALF;   // half: the next start goes to 1280x720
+    if (good && r->seen == RM_NOEFF) r->seen = 1;
     if (unseen) rm_unseen(r, g_rm.k, g_rm.mode);
     else rm_verdict(r, g_rm.k, g_rm.mode, good, seen);
     g_rm_trying = good && !rm_firm(r, g_rm.k, g_rm.mode);
@@ -726,9 +730,9 @@ static void rm_io(void)
     }
     uint32_t flips = g_flips + g_vo_submit_flips;
     const int firm = rm_firm(r, g_rm.k, g_rm.mode);
-    if (r->open >= 0) g_rm_trying = !firm;   // whose fault a crash is. plugin_load has asked it already (uncap_auto.h), for a menu's verdict: no trial
+    if (r->open >= 0 && r->seen != RM_NOEFF) g_rm_trying = !firm;   // whose fault a crash is. plugin_load has asked it already (uncap_auto.h), for a menu's verdict: no trial
     if (flips < INJECT_AFTER_FLIPS) return;
-    if (r->open >= 0 && (g_rm.result < 0 || !firm)) {   // a hang leaves no crash report
+    if (r->open >= 0 && r->seen != RM_NOEFF && (g_rm.result < 0 || !firm)) {   // a hang leaves no crash report
         int was = r->seen, s = beta_watch_tick(&g_rm.watch, flips);
         if (s == 1) r->seen = 2;
         else if (!was || was == 3 || s == 0) r->seen = 1;
