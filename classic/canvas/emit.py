@@ -250,6 +250,13 @@ class IR:
     def init(self,w,h,c=1,reset=None,reset_idx=0,label='work'):
         self.gx=(w*h+63)//64
         self.gy=c
+        if (w,h,c)==(1920,1080,1) and not reset:   # 8x8 squares, not rows of 64: the textures lie in tiles. Every pixel once, as before
+            tx,ty=self.op('urem','%gx',w//8),self.op('udiv','%gx',w//8)
+            x=self.op('or',self.op('shl',tx,3),self.op('and','%tid',7))
+            y=self.op('or',self.op('shl',ty,3),self.op('lshr','%tid',3))
+            self.e(f'  br label %{label}')
+            self.e(f'{label}:')
+            return self.op('add',self.op('mul',y,w),x),x,y
         id=self.op('add',self.op('shl','%gx',6),'%tid')
         good=self.compare('ult',id,w*h)
         if reset:
