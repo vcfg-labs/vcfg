@@ -769,12 +769,14 @@ static void canvas_lite_drop(void) {}
 static void safe_state_write(int s) { (void)s; }
 static void own_unused(void) {}
 static void ladder_enter_scan_only(void) { g_inject_on = 0; }
+static int np_loader_gone(void) { return 0; }
 static int late60_can_start(void) { return g_late60_flag && g_canvas_mode; }
 static int late60_scope_ok(int neo, uint32_t w, uint32_t h, int f, uint32_t d, uint32_t s) { (void)neo; (void)w; (void)h; (void)f; (void)d; (void)s; return 1; }
 static int late60_gate(int flag, int scope) { return flag && scope; }
 ''' + "".join(func(s, h) + "\n}\n" for s, h in (
     (LIVE_H, "static inline int cv_dfmt_ok(uint32_t dfmt, uint32_t fmt)"),
     (MAIN_C, "static inline int hfr_allows_60fps_fg(void)"), (MAIN_C, "static inline int native60_blocks_fg(void)"),
+    (MAIN_C, "static const char *memo_next_name(void)"), (MAIN_C, "static void memo_next_notice(uint32_t a, uint32_t fmt, const char *cf)"),
     (MAIN_C, "static void safe_refuse(const char *why)"), (MAIN_C, "static void ladder_memo_classic_step4(const char *why)"),
     (MAIN_C, "static void ladder_finish_frame120(uint32_t handle)"))) + r'''
 static void frame120_gate(void)

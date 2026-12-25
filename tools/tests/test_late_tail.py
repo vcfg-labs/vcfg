@@ -281,6 +281,31 @@ int main(void)
         g_lt_req = 1; ASSERT(!compare(&fs, "on, present copy to the screen"));
         frame_t fn = { 3, 302, 1, 0, 0, 0, 1 };   /* no history buffer */
         g_lt_req = 1; ASSERT(!compare(&fn, "on, no history copy"));
+        { /* g_pc_ts: the present copy's wait lies between two timestamps, the rest of the DCB is the same */
+            g_lt_req = 0;
+            snap(&s_a);
+            uint32_t nr = build(1, &fs, s_ref);
+            restore(&s_a);
+            static uint32_t s_h[1024];
+            g_pc_ts = 1;
+            uint32_t nc = build(0, &fs, s_cur);
+            uint32_t nh = build(0, &fn, s_h);   /* no present copy: no timestamps */
+            g_pc_ts = 0;
+            ASSERT(nc == nr + 12u && nc <= 1024u && nh <= 1024u);
+            uint64_t a = (uint64_t)(uintptr_t)(g_gpu + SLOT0 + 2u * SLOT_SZ + PC_TS_OFF);
+            uint32_t at[2], na = 0, w = 0;
+            for (uint32_t i = 0; i < nc;) {
+                uint32_t len = ((s_cur[i] >> 16) & 0x3FFFu) + 2u;
+                uint64_t to = (uint64_t)s_cur[i + 2] | ((uint64_t)(s_cur[i + 3] & 0xFFFFu) << 32);
+                if (s_cur[i] == PKT3(0x47, 5, 0) && (to == a || to == a + 8u)) { ASSERT(na < 2 && to == a + 8u * na && s_cur[i + 3] >> 29 == 3u); at[na++] = i; }
+                else { ASSERT(!memcmp(s_ref + w, s_cur + i, len * 4u)); w += len; }
+                i += len;
+            }
+            ASSERT(na == 2 && w == nr && at[1] == at[0] + 6u + 7u);
+            uint64_t ah = (uint64_t)(uintptr_t)(g_gpu + SLOT0 + 3u * SLOT_SZ + PC_TS_OFF);
+            for (uint32_t i = 0; i < nh; i += ((s_h[i] >> 16) & 0x3FFFu) + 2u) ASSERT(s_h[i] != PKT3(0x47, 5, 0) || s_h[i + 2] != (uint32_t)ah);
+            restore(&s_a);
+        }
         g_dump_req = 1; static uint8_t dm[16]; g_dump_mem = dm;
         frame_t fd = { 0, 303, 0, 1, 0, 0, 0 };
         g_lt_req = 1; ASSERT(!compare(&fd, "on, frame dump"));
