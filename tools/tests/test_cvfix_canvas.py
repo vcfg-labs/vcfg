@@ -14,6 +14,7 @@ test_canvas_runtime.py (same stubs, the log is recorded) and checks:
 """
 import json
 import pathlib
+import re
 import subprocess
 
 ROOT = pathlib.Path(__file__).resolve().parents[2]
@@ -251,7 +252,10 @@ int main(void) {
 def main() -> None:
     mon = MAIN[MAIN.index("static void *mon_thread(void *arg)"):]
     mon = mon[:mon.index("\n}\n")]
-    call = "        cv_passed_look(fs.count, fs.flipPendingNum, g_vo_submit_flips);"
+    call = "        cv_passed_look(fs.count, fs.flipPendingNum, __atomic_load_n(&g_vo_raw_n, __ATOMIC_ACQUIRE));"
+    raw = MAIN[MAIN.index("static int32_t vo_submit_flip_raw("):]
+    raw = raw[:raw.index("\n}\n")]
+    assert re.search(r"add_fetch\(&g_vo_raw_n.*\n.*HOOK_CONTINUE\(sceVideoOutSubmitFlip.*\n.*add_fetch\(&g_vo_raw_n", raw), "a CPU flip is counted before and behind the call"
     assert MAIN.count("cv_passed_look(") == 1 and "\n" + call in mon, "every look of the monitor is told, in no branch"
     code = macro("PKT3") + PRE + T_SRC
     code += macro("PASS_BARRIER") + macro("SET_PASS") + CHECKS

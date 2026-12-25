@@ -231,7 +231,7 @@ static void rig_canvas_done(uint64_t done_us);
 static void mon_poll(void)
 {
     static int64_t seen = -1;
-    if (gpu_done_frame > seen && (!cv_fill60 || gpu_done_frame == last_canvas)) { seen = gpu_done_frame; rig_canvas_done((uint64_t)(T / 1000)); }   /* the thread knows the canvas frame that is under way */
+    if (gpu_done_frame > seen && ((!@EVENTS@ && !cv_fill60) || gpu_done_frame == last_canvas)) { seen = gpu_done_frame; rig_canvas_done((uint64_t)(T / 1000)); }   /* the thread knows the canvas frame that is under way */
     if (vb_n < 0) return;
     uint64_t vt = (uint64_t)(vb_at(vb_n) / 1000);
     g_vblank_t_us = vt; g_vblank_cnt = (uint64_t)vb_n;
@@ -246,7 +246,19 @@ static void mon_poll(void)
 }
 #define STEP_NS 10000
 #define POLL_NS 500000
-static int64_t next_poll = 130000;
+static int64_t next_poll = 130000, looks;
+/* The monitor thread, main.c cc_mon_wait: with monev (the default since 2.38-beta2) it wakes at a vblank, when a canvas goes out and after the
+   time of the real cc_mon_timeout_us, each a little late; without, every 500 us. RIG_MON=poll / events picks one, else what the tree does. */
+#define WAKE_NS @WAKE@
+static uint32_t refresh_period_q8(void);
+@MON_DECL@
+static int64_t mon_next(void)
+{
+    looks++;
+    if (!@EVENTS@) return next_poll + POLL_NS;
+    @MON_NEXT@
+}
+static void cc_mon_kick(void) { if (@EVENTS@ && g_out_hz >= 100 && next_poll > T + 60000) next_poll = T + 60000; }
 static void advance_to(int64_t t)
 {
     while (T < t) {
@@ -262,6 +274,7 @@ static void advance_to(int64_t t)
         if (hz2_t >= 0 && T >= hz2_t + 300000000) { g_out_hz = 60; g_last_hz_x10 = 599u; }
         if (T >= v) {
             vb_n++;
+            if (@EVENTS@ && next_poll > T + WAKE_NS) next_poll = T + WAKE_NS;
             if (hz2_t >= 0 && T >= hz2_t && vb_ns_num < 12000000000ll) { vb_ns_num = 16683333333ll; vb_phase = T - vb_n * vb_ns_num / 1000; }
             int still = T >= still_t0 && T < still_t1;
             if (still && still_gap && T >= still_t0 + still_gap) { still = 0; still_gap = 0; }      /* one flip gets through */
@@ -273,7 +286,7 @@ static void advance_to(int64_t t)
                 memmove(q, q + 1, sizeof(q[0]) * (size_t)(--qn));
             }
         }
-        if (T >= next_poll) { mon_poll(); next_poll += POLL_NS; }
+        if (T >= next_poll) { mon_poll(); next_poll = mon_next(); }
     }
 }
 static void sceKernelUsleep(uint32_t us) { advance_to(T + (int64_t)us * 1000 + 20000); }
@@ -291,7 +304,7 @@ static int32_t read_flip_status(int32_t h, VoFlipStatus *s)
     if (cur_frame == mute_at) return -1;
     return 0;
 }
-static uint32_t cc_pending_flips(void) { return g_cur_pending_flips; }
+static uint32_t cc_pending_flips(void) { return @EVENTS@ ? (uint32_t)qn : g_cur_pending_flips; }
 static int pace_timer_on(void) { return pace_timer_cfg; }
 static void pace_hz(uint32_t hz);
 static void pace_30(void) { pace_hz(30); }
@@ -845,7 +858,16 @@ def source(root: pathlib.Path = ROOT) -> str:
     am = '#include "auto_mult.h"\n' if (s / "auto_mult.h").exists() else ""
     am += '#include "queue_drain.h"\nstatic QDrain g_qd;\nstatic uint32_t refresh_period_q8(void);\n' if qd else ""
     am += '#include "free60.h"\nstatic volatile int g_free60; static int g_cv_lite;\n' if f60 else ""
+    cost = _read(s / "cpu_cost.h")
+    has = "cc_mon_timeout_us(" in cost and canvas_pair                       # monev by default, with looks of its own at 100 Hz and more
+    events = {"poll": False, "events": True}.get(os.environ.get("RIG_MON", ""), has)
     rep = {
+        "@EVENTS@": ("!g_free60" if f60 else "1") if events else "0",   # FREE60 polls (cc_read_cuts)
+         "@WAKE@": str(int(os.environ.get("RIG_LAT", "150")) * 1000),
+        "@MON_DECL@": "" if not has else between(cost, "#define CC_MON_EV_TIMEOUT_US", "#define CC_IO_BUSY_US") + func(cost, "static inline uint32_t cc_mon_timeout_us(") +
+                      "\nstatic uint64_t cc_mon_pair(uint32_t *ready_us);",
+        "@MON_NEXT@": "return T + 20000000;" if not has else "uint32_t ready = 0u;\n    const uint64_t sub = g_out_hz >= 100 ? cc_mon_pair(&ready) : 0ull;\n"
+                      "    return T + 1000ll * cc_mon_timeout_us(g_out_hz, (uint64_t)(T / 1000), g_vblank_t_us, (refresh_period_q8() + 128u) >> 8, sub, ready);",
         "@INCLUDES@": f'#include "slot_plan.h"\n{am}#define FG_MULT_AUTO {_defs(_read(s / "opt_status.h"), "FG_MULT_AUTO")}' if (s / "slot_plan.h").exists() else "",
         "@WAIT_SCREEN@": "(g_out_hz >= 100 ? 33366000 : 16683000)" if "< 12500u ? 33366u : 16683u" in cl else "16683000",
         "@PLL_LEAD@": _defs(m, "PLL_LEAD_US"), "@PLL_LATCH@": _defs(m, "PLL_LATCH_US"),

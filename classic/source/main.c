@@ -462,12 +462,15 @@ static int g_mid_last;
 static uint64_t g_pair_t;
 static volatile int g_fg_submitting;
 static int flip_room(int32_t handle, int gen);
+static volatile uint32_t g_vo_raw_n;   // flips of the CPU, counted before and behind the call: no look of the monitor falls between the count and the flip (cv_passed_look)
 static int32_t vo_submit_flip_raw(int32_t handle, int32_t index, uint32_t mode, int64_t arg)
 {
     if (!g_fg_submitting && sceKernelGetProcessTime() - g_pair_t < 100000ull) flip_room(handle, 1);
     uint64_t t0 = sceKernelGetProcessTimeCounter();
     g_raw_enter_t = t0;
+    __atomic_add_fetch(&g_vo_raw_n, 1u, __ATOMIC_ACQ_REL);
     int32_t r = HOOK_CONTINUE(sceVideoOutSubmitFlip, int32_t (*)(int32_t, int32_t, uint32_t, int64_t), handle, index, mode, arg);
+    __atomic_add_fetch(&g_vo_raw_n, 1u, __ATOMIC_ACQ_REL);
     rs_raw_end(&g_rs_vo, 2u, t0);
     if (r == 0) g_mid_last = 0;
     return r;
@@ -8239,7 +8242,7 @@ static int cc_cut(const char *name)
 // Once, when the io thread starts (title known, outside plugin_load).
 static void cc_read_cuts(void)
 {
-    g_cc_monev = cc_cut("monev");
+    g_cc_monev = cc_cut("monev") && !g_free60;   // FREE60 (a test switch) was made with the poll
     g_cc_iolazy = cc_cut("iolazy");
     g_cc_nospin = cc_file("nospin");
     g_pace_spare = cc_file("pace_spare");
@@ -8297,6 +8300,9 @@ static uint32_t cc_pending_flips(void)
 // vblank events are on; on any refusal the monitor polls as before.
 static OrbisKernelEqueue g_cc_eq;
 static int g_cc_eq_made = 0, g_cc_eq_vb = 0;
+static volatile int g_cc_eq_pair = 0;   // cc_mon_kick can wake the monitor
+static uint64_t cc_mon_pair(uint32_t *ready_us);
+static volatile uint64_t g_vblank_t_us;
 static int32_t g_cc_eq_h = -1;
 static int cc_mon_attach(int32_t h)
 {
@@ -8305,6 +8311,9 @@ static int cc_mon_attach(int32_t h)
         int32_t r = sceKernelCreateEqueue(&g_cc_eq, "bb_mon");
         if (r) { lg("monitor events: equeue 0x%08x -> polling as before\n", (unsigned)r); g_cc_monev = 0; return 0; }
         g_cc_eq_made = 1;
+        const int32_t rp = sceKernelAddUserEventEdge(g_cc_eq, CC_EV_PAIR_ID);
+        if (rp) lg("monitor events: no event of our own (0x%08x), it polls at 100 Hz and more\n", (unsigned)rp);
+        __atomic_store_n(&g_cc_eq_pair, rp == 0, __ATOMIC_RELEASE);
     }
     int32_t rv = sceVideoOutAddVblankEvent(g_cc_eq, h, CC_EV_VBLANK);
 #if VCFG_2BUF_TEST
@@ -8325,7 +8334,11 @@ static int cc_mon_wait(void)
     if (g_cc_monev && g_handle >= 0 && cc_mon_attach(g_handle)) {
         OrbisKernelEvent ev[4];
         int32_t n = 0, vb = 0;
-        OrbisKernelUseconds to = CC_MON_EV_TIMEOUT_US;
+        const int hz = __atomic_load_n(&g_out_hz, __ATOMIC_RELAXED);
+        uint32_t ready = 0u;
+        const uint64_t sub = hz >= 100 ? cc_mon_pair(&ready) : 0ull;
+        OrbisKernelUseconds to = hz >= 100 && !g_cc_eq_pair ? CC_MON_POLL_US
+                               : cc_mon_timeout_us(hz, sceKernelGetProcessTime(), __atomic_load_n(&g_vblank_t_us, __ATOMIC_ACQUIRE), (refresh_period_q8() + 128u) >> 8, sub, ready);
         int32_t rc = sceKernelWaitEqueue(g_cc_eq, ev, 4, &n, &to);
         if (rc == 0 && n > 0) {
             for (int32_t i = 0; i < n && i < 4; i++) {
@@ -8342,6 +8355,12 @@ static int cc_mon_wait(void)
     }
     sceKernelUsleep(CC_MON_POLL_US);
     return 0;
+}
+// Hook: a canvas has just gone out. The monitor may be asleep until the next vblank.
+static void cc_mon_kick(void)
+{
+    if (g_cc_monev && __atomic_load_n(&g_cc_eq_pair, __ATOMIC_ACQUIRE) && __atomic_load_n(&g_out_hz, __ATOMIC_RELAXED) >= 100)
+        sceKernelTriggerUserEvent(g_cc_eq, CC_EV_PAIR_ID, CC_EV_PAIR);
 }
 static void cc_mon_vblank_latency(uint64_t vb_t)
 {
@@ -10742,6 +10761,7 @@ static int rec_shift_on_flip(int is_mid, uint64_t flip_vb, uint64_t now_us)
 }
 
 #define MON_STARVED_PER_S 700u
+#define MON_LATE_US 1500u      // with events: 150 to 350 us in the games measured
 static void *mon_thread(void *arg)
 {
     (void)arg;
@@ -10753,7 +10773,7 @@ static void *mon_thread(void *arg)
     uint32_t ft_mid_nv = 0, ft_real_rec = 0;   // FTRACE: hold of the last generated frame, record of the real on screen
     uint32_t vb_par[2][2] = {{0, 0}, {0, 0}};  // T22a: [0=mid, 1=real][vs.count mod 2] per 2 s window
     int aff_done = 0;
-    uint64_t aff_t = 0, aff_n = 0;
+    uint64_t aff_t = 0, aff_n = 0, aff_late = 0;
     for (;;) {
         int woke_vb = cc_mon_wait();   // 500 us sleep as before, or with monev the next vblank / flip event
         g_cc_mon_wakes++;
@@ -10784,6 +10804,19 @@ static void *mon_thread(void *arg)
             __atomic_store_n(&g_vblank_cnt, vs.count, __ATOMIC_RELEASE);
             vblank_pll_update(vs.count, vs.processTime);
             if (woke_vb) cc_mon_vblank_latency(vs.processTime);
+            if (woke_vb && !aff_done && g_cc_monev) {   // the same with events: a starved monitor wakes long after the vblank that woke it
+                const uint64_t aw = sceKernelGetProcessTime();
+                if (!aff_n++) { aff_t = aw; aff_late = 0; }
+                aff_late += aw > vs.processTime ? aw - vs.processTime : 0u;
+                if (aw - aff_t >= 2000000ull) {
+                    if (aff_late / aff_n >= MON_LATE_US) {
+                        aff_done = 1;
+                        const int32_t arc = ((int32_t (*)(OrbisPthread, uint64_t))(void *)scePthreadSetaffinity)(scePthreadSelf(), 0x40ull);
+                        lg("cadence monitor: %u us behind the vblank on average, starved -> core 6: 0x%08x\n", (unsigned)(aff_late / aff_n), (unsigned)arc);
+                    }
+                    aff_n = 0;
+                }
+            }
         }
         __atomic_store_n(&g_cur_pending_flips, (uint32_t)(fs.flipPendingNum > 0 ? fs.flipPendingNum : 0), __ATOMIC_RELEASE);
         {   // LOOP: canvas frame finished on the GPU (seen within one monitor period)
@@ -10799,7 +10832,7 @@ static void *mon_thread(void *arg)
                 pll_canvas_done(sceKernelGetProcessTime());
             }
         }
-        cv_passed_look(fs.count, fs.flipPendingNum, g_vo_submit_flips);   // canvas_stuck_check
+        cv_passed_look(fs.count, fs.flipPendingNum, __atomic_load_n(&g_vo_raw_n, __ATOMIC_ACQUIRE));   // canvas_stuck_check
         __atomic_store_n(&g_cur_gcq, (uint32_t)(fs.gcQueueNum > 0 ? fs.gcQueueNum : 0), __ATOMIC_RELEASE);
         if (vs.processTime)
             qd_look(&g_qd, vs.count, vs.processTime, sceKernelGetProcessTime(), (refresh_period_q8() + 128u) >> 8,
@@ -11212,6 +11245,12 @@ static uint64_t g_cv_land_us;          // where the last pair's real frame was e
 static uint32_t g_cv_land_seq;
 static int32_t g_cv_land_fix_us;       // correction learnt from where the pairs landed
 static volatile uint64_t g_cv_done_us;  // when the last canvas frame that was sent with its time was finished
+// The canvas that is out now: its submit, 0 = none, and the time it usually takes.
+static uint64_t cc_mon_pair(uint32_t *ready_us)
+{
+    *ready_us = __atomic_load_n(&g_cv_ready_us[__atomic_load_n(&g_cv_pair_m, __ATOMIC_RELAXED) & 3u], __ATOMIC_ACQUIRE);
+    return __atomic_load_n(&g_cv_pair_sub_us, __ATOMIC_ACQUIRE);
+}
 static void pll_canvas_done(uint64_t done_us)
 {
     uint64_t s = __atomic_exchange_n(&g_cv_pair_sub_us, 0ull, __ATOMIC_ACQ_REL);
@@ -11453,6 +11492,7 @@ static void pll_canvas_pair(int32_t handle, uint64_t now_us, uint64_t dt_enter_u
     __atomic_store_n(&g_pll_last_real_vb_us, g_cv_land_us, __ATOMIC_RELEASE);
     __atomic_store_n(&g_cv_pair_m, n_mids, __ATOMIC_RELAXED);
     __atomic_store_n(&g_cv_pair_sub_us, now_us, __ATOMIC_RELEASE);
+    cc_mon_kick();
 }
 
 // Vblank-Phase-Aware Adaptive Hold (PRE-SUBMIT PLL):
@@ -11571,6 +11611,7 @@ static void free60_sent(int gen)
 {
     __atomic_store_n(&g_cv_pair_m, gen != 0, __ATOMIC_RELAXED);
     __atomic_store_n(&g_cv_pair_sub_us, sceKernelGetProcessTime(), __ATOMIC_RELEASE);
+    cc_mon_kick();
 }
 // The generated frame of this pair waits for its refresh.
 static void free60_shown(void)

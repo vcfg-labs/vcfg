@@ -13,7 +13,9 @@ import re
 import subprocess
 import sys
 import tempfile
+import os
 import unittest
+from unittest import mock
 
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
 import cadence_rig as rig   # noqa: E402
@@ -214,14 +216,16 @@ class TestFree60(unittest.TestCase):
         self.assertLess(m["step"], 1.5)
 
     def test_off_and_at_120_hz_nothing_changes(self) -> None:
+        with mock.patch.dict(os.environ, RIG_MON="poll"):   # the flag brings the monitor's poll with it (cc_read_cuts): the same monitor on both sides
+            poll = rig.build()
         for name, hz, one, kw in pinned.SCENES:                             # off: test_cadence_table has the table
             if hz >= 100:
                 tr = [one] * 300
-                self.assertTrue(rig.run(self.exe, hz, tr, **kw).shown == rig.run(self.exe, hz, tr, **kw, free60=1).shown, name)
+                self.assertTrue(rig.run(poll, hz, tr, **kw).shown == rig.run(self.exe, hz, tr, **kw, free60=1).shown, name)
 
         for hz in (100, 120):
             for mult in (2, 3):
-                a, b = (self.play(load(45), hz=hz, mult=mult, nmid=3, c2=8500, free60=on)["run"].shown for on in (0, 1))
+                a, b = (play(exe, load(45), hz=hz, mult=mult, nmid=3, c2=8500, free60=on)["run"].shown for exe, on in ((poll, 0), (self.exe, 1)))
                 self.assertTrue(a == b, (hz, mult))
 
     def test_switched_off_in_play(self) -> None:

@@ -78,7 +78,7 @@ class TestFlipQueueHold(unittest.TestCase):
         for mult in (2, 3, 4):
             r, m = self.go(load(8000, 25000, 500, 800), mult=mult)
             self.assertEqual(r.end["busy"], 0, mult)
-            self.assertLess(m["loc"], 3.0, mult)
+            self.assertLess(m["loc"], 3.2, mult)   # 3.0 before the rig knew that a canvas is seen finished only while it is the last one
 
     def test_a_slow_game_is_not_held(self) -> None:
         for mult, vb in ((2, 4), (3, 3), (4, 4)):

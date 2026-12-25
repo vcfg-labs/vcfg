@@ -287,6 +287,45 @@ class CpuCostHelpers(unittest.TestCase):
         self.assertEqual(r["rate"].split(), ["860.0", "0.0"])
 
 
+MON_WAIT = r"""
+#include <stdio.h>
+#include "cpu_cost.h"
+int main(void)
+{
+#define W(name, ...) printf(name " %u\n", cc_mon_timeout_us(__VA_ARGS__))
+    W("hz60", 60, 1000000, 999000, 16683, 999500, 4000);       /* 60 Hz: vblanks and flips are enough */
+    W("idle", 120, 1000000, 999900, 8342, 0, 0);               /* nothing out: the look before the next refresh */
+    W("idle_late", 120, 1007000, 999900, 8342, 0, 0);          /* that look is done: the vblank wakes it */
+    W("pair", 120, 1000000, 999900, 8342, 1000000, 4000);      /* a canvas is out: until shortly before its usual end */
+    W("pair_near", 120, 1003000, 999900, 8342, 1000000, 4000); /* then every 500 us */
+    W("pair_first", 120, 1000000, 999900, 8342, 1000000, 0);   /* its time is not known yet */
+    W("pair_long", 120, 1000000, 999900, 8342, 1000000, 20000);/* longer than a refresh: the refresh comes first */
+    W("pair_lost", 120, 1200000, 1199900, 8342, 1000000, 4000);/* out for 0.2 s: not waited for */
+    W("no_vblank", 120, 1000000, 0, 0, 0, 0);
+    W("soon", 120, 1005941, 999900, 8342, 0, 0);
+    return 0;
+}
+"""
+
+
+class MonitorWait(unittest.TestCase):
+    """monev at 100 Hz and more: the end of the canvas raises no event, and the queue drain wants a look before a refresh."""
+    def test_wait(self):
+        r = {k: int(v) for k, v in rows(compile_and_run(MON_WAIT)).items()}
+        self.assertEqual(r, dict(hz60=20000, idle=5942, idle_late=20000, pair=2500, pair_near=500, pair_first=500, pair_long=5942, pair_lost=5942,
+                                 no_vblank=20000, soon=100))
+
+    def test_wiring(self):
+        w = extract_function(MAIN_C, "static int cc_mon_wait(void)")
+        self.assertIn("hz >= 100 && !g_cc_eq_pair ? CC_MON_POLL_US", w)
+        self.assertIn(": cc_mon_timeout_us(hz, sceKernelGetProcessTime(),", w)
+        for f in ("static void pll_canvas_pair(", "static void free60_sent("):
+            body = extract_function(MAIN_C, f)
+            self.assertLess(body.index("&g_cv_pair_sub_us"), body.index("cc_mon_kick();"), f + ": the time first, then the event")
+        self.assertIn("sceKernelTriggerUserEvent(g_cc_eq, CC_EV_PAIR_ID, CC_EV_PAIR);", extract_function(MAIN_C, "static void cc_mon_kick("))
+        self.assertIn("sceKernelAddUserEventEdge(g_cc_eq, CC_EV_PAIR_ID)", extract_function(MAIN_C, "static int cc_mon_attach("))
+
+
 class MonitorEventsKeepThePll(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
