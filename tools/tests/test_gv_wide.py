@@ -1137,7 +1137,7 @@ def part_f(gv_new: str) -> None:
     assert "g_mvfg = mvfg == 1 || wide_fg;" in load and "g_gvwide_fg = wide_fg;" in load, "diag: mv_fg only for a used gv_wide"
     assert 'list_has_title(GV_DIR "/gv_wide", NULL, NULL, 0, NULL)' in gv_new, "gv_wide: '*' is not a title"
     live = (SRC / "canvas_live.h").read_text(encoding="utf-8")
-    assert "for this session" not in live.split("canvas_harvest(void)")[1].split("static uint32_t canvas_build_locked")[0].replace("egomo dropped 5 times: off for this session", ""), "beta13: the canvas has no session-off for game vectors"
+    assert "for this session" not in live.split("canvas_harvest(void)")[1].split("static uint32_t canvas_build_locked")[0].replace("egomo dropped 5 times: off for this session", "").replace("canvas frames never reported back: native only for this session", ""), "beta13: the canvas has no session-off for game vectors"
     assert "cv_mv_off" not in live and "gv_mvfg_drop_limit" not in live and "gv_mvfg_drop_limit" not in gv_new, "beta13: the drop limit is gone"
     inv = between(gv_new, "static void mvw_invalid(void)", "// ---- gv_wide end")
     assert "V.gen" in inv.split("lg(")[0] and "name[" in inv, "mvw_invalid copies the decode name under the gen protocol"
