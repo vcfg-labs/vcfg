@@ -226,7 +226,10 @@ size_t vn_format(char *out, size_t cap, uint32_t kind, uint32_t a, uint32_t b, c
         default: snprintf(t, sizeof(t), "VCFG: PS4 Pro - FG off"); break;
         }
         break;
-    case VN_NP_OFF:        snprintf(t, sizeof(t), "VCFG: memory pool off - turn on GoldHEN BinLoader (port 9090)"); break;
+    case VN_NP_OFF:        // a = 1: no FG in this launch for want of memory, the player can act on it
+        snprintf(t, sizeof(t), a ? "VCFG: TURN ON BINLOADER, then restart the game. FG needs memory. Settings > GoldHEN > Server Settings > BinLoader"
+                                 : "VCFG: Turn on BinLoader for more FG memory. Settings > GoldHEN > Server Settings > BinLoader");
+        break;
     case VN_UPD:           snprintf(t, sizeof(t), "VCFG: update may be available (%s) - open the launcher", s && s[0] ? s : "new"); break;
     case VN_CAM_LOST:      snprintf(t, sizeof(t), "VCFG: camera motion off for this session - standard frames"); break;
     case VN_OTHER_FG:      snprintf(t, sizeof(t), "VCFG: %.20s is on in this game too - keep only one", s ? s : "?"); break;

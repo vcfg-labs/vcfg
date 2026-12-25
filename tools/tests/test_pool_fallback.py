@@ -310,6 +310,20 @@ int main(void)
     ASSERT(!mem_pool_step2());   /* an armed pool: no step 2, as before */
     printf("D flag off: OK\n");
 
+    /* D2: BinLoader off: the player is told to turn it on and restart, so the very next start tries the canvas; a second
+       refusal keeps the doubled pause; other reasons and a reachable loader wait as before */
+    for (int k = 0; k < 3; k++) {   /* 0: LOWMEM, no loader; 1: GPU BUSY, no loader; 2: LOWMEM, loader there */
+        g_memo_wait = 1; g_memo_retry = g_np_retry = g_memo_busy_try = 0; g_ph_d_noconn = k != 2; g_sfp.src = 0;
+        classic_memo_write(k == 1 ? "CANVAS GPU BUSY" : "CANVAS LOWMEM", 0x80000000u);
+        ASSERT(strstr(fs_memo, k == 0 ? " left=0 next=8 " : k == 1 ? " left=4 next=4 " : " left=8 next=8 "));
+        classic_memo_wait_check(); ASSERT(g_memo_retry == (k == 0 ? 2 : 0));
+        if (k) continue;
+        classic_memo_write("CANVAS LOWMEM", 0x80000000u); ASSERT(strstr(fs_memo, " left=16 next=16 "));
+        g_memo_retry = 0; classic_memo_wait_check(); ASSERT(!g_memo_retry);
+    }
+    g_ph_d_noconn = 0; g_memo_wait = 0;
+    printf("D2 BinLoader off: OK\n");
+
     /* E: memo_retry (pool_fallback off) */
     static const char *const why[2] = { "CANVAS GPU BUSY", "CANVAS LOWMEM" };
     for (int k = 0; k < 2; k++) {
