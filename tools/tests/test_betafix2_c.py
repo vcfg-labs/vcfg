@@ -99,16 +99,23 @@ def part_c4() -> None:
     assert "np_loader_notice();" in io, "on the io thread"
     fn = m[m.index("static void np_loader_notice(void)"):]
     fn = fn[:fn.index("\n}\n")]
-    assert "if (told || !np_loader_gone()) return;" in fn and "told = 1;" in fn
-    assert fn.count("lg(") == 1 and fn.count("vn_event(VN_NP_OFF, 0, 0);") == 1
+    assert "if (told == 2 || !np_loader_gone()) return;" in fn and "if (told && !nofg) return;" in fn and "told = nofg ? 2 : 1;" in fn
+    assert "int nofg = fg_live_now() == 0 && strstr(g_cv_fail_tag, \"LOWMEM\") != NULL;" in fn
+    assert "!nofg ? 0u : g_memo_retry || !g_memo_wait || g_memo_canvas_next < 0 ? 2u : 1u;" in fn, "a restart helps only when the memo lets the canvas in"
+    assert fn.count("lg(") == 1 and "if (!told) lg(" in fn and fn.count("vn_event(VN_NP_OFF, a, 0);") == 1
+    assert "if (!__atomic_load_n(&g_fg_decided, __ATOMIC_ACQUIRE)) return;" in fn, "the text depends on the frame-120 verdict"
     pre = m[:m.index("static void np_loader_notice(void)")]
     assert pre.rstrip().endswith("#ifdef VCFG_NETPOOL") or pre[pre.rindex("#if"):].startswith("#ifdef VCFG_NETPOOL")
-    mm = re.search(r'case VN_NP_OFF:\s*snprintf\(t, sizeof\(t\), "([^"]+)"\)', vn)
-    assert mm, "VN_NP_OFF text"
-    t = mm.group(1)
-    assert t.startswith("VCFG: ") and len(t) <= 80 and all(ord(c) < 128 for c in t)
-    assert "pool off" in t and "BinLoader" in t and "9090" in t and "turn on" in t
-    assert "k == VN_NP_OFF" in vn, "once per session"
+    mm = re.search(r'case VN_NP_OFF:[^\n]*\n(?:\s*//[^\n]*\n)*\s*snprintf\(t, sizeof\(t\), a == 2u \? "([^"]+)"\s*: a \? "([^"]+)"\s*: "([^"]+)"\)', vn)
+    assert mm, "VN_NP_OFF texts"
+    max_chars = int(re.search(r"#define VN_MAX_CHARS\s+(\d+)u", (src / "vnotify.h").read_text(encoding="utf-8")).group(1))   # the rest is cut off
+    for t in mm.groups():
+        assert t.startswith("VCFG: ") and len(t) <= max_chars and all(ord(c) < 128 for c in t), (len(t), t)
+        assert t.upper().startswith("VCFG: TURN ON BINLOADER"), "the action first"
+    assert all("Settings > GoldHEN > Server Settings" in t for t in mm.groups()[1:])
+    assert "Then restart game" in mm.group(2)
+    assert "05 DEV > R3 RETRY" in mm.group(1) and "restart" not in mm.group(1)
+    assert "k == VN_NP_OFF" not in vn[vn.index("static int vn_once("):vn.index("static uint64_t vn_gap(")], "main.c counts: general, then no FG"
     code = re.sub(r"//[^\n]*", "", m)
     holds = re.findall(r"[^\n]*\bNP_HOLD\(\)[^\n]*", code)
     assert holds and all("NP_HOLD() && !np_loader_gone()" in h for h in holds), holds
