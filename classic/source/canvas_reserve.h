@@ -162,6 +162,13 @@ static void cr_boot(void)   // the end of plugin_load, before the game asks for 
     g_cr_trying = !m.ok;
     STAGE("canvas reserve: canvres-%s.txt -> a canvas start tells the game of less memory (%s)", g_title_id, m.ok ? "it has worked" : "on trial");
 }
+// The player restarts the game from the menu: a start on trial says nothing then. on 0: the system refused the restart, the game goes on.
+static void cr_wanted(int on)
+{
+    if (!g_cv_res_memo || g_cr_over || g_cr.ok || g_cr.open == !on) return;
+    g_cr.open = !on;
+    cr_save(&g_cr);
+}
 static void cr_io(uint64_t now)   // io thread, from frame 120 on, once a second
 {
     static uint64_t next, t0;

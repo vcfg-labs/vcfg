@@ -129,6 +129,7 @@ int main(void)
     clean(); start(OBEYS, PLAYED); int died = 0; for (int i = 0; i < 9 && !classic; i++) { retry(); start(OBEYS, BADLY); died += g_cv_res_memo; } CHECK(died == 1 && classic && cr_lost_read(), "RETRY after every crash: %d", died);
     clean(); start(OBEYS, PLAYED); died = 0; for (int i = 0; i < 9 && !classic; i++) { start(OBEYS, LEVEL); died += g_cv_res_memo; if (!classic) retry(); } CHECK(died == 2, "RETRY after every crash of a level: %d", died);
     clean(); before = ++stamp; report = ++stamp; start(OBEYS, PLAYED); before = 101; report = ++stamp; start(OBEYS, QUIT); report = 0; CHECK(start(OBEYS, PLAYED) && memo().ok, "AUTO in the launcher deletes the report, an older one is left: %s", find("/data/canvres-CUSA00001.lost") ? "lost" : "kept");
+    clean(); start(OBEYS, PLAYED); for (int i = 0; i < 6; i++) { start(OBEYS, SHORT); cr_wanted(1); CHECK(!memo().open, "restarted from the menu"); } start(OBEYS, SHORT); cr_wanted(1); cr_wanted(0); CHECK(memo().open && !memo().shorts, "refused by the system"); CHECK(start(OBEYS, PLAYED) && memo().ok, "six restarts from the menu cost nothing");
     clean(); start(OBEYS, PLAYED); start(OBEYS, SHORT); start(OBEYS, QUIT); CHECK(start(OBEYS, PLAYED) && memo().ok, "one of each");
     clean(); start(OBEYS, PLAYED); died = 0; for (int i = 0; i < 9 && !classic; i++) { start(OBEYS, g_cr_may && cr_read() ? HANG : PLAYED); died += g_cv_res_memo; } CHECK(died == 4 && classic && !safe, "a game that hangs with it: %d", died);
     /* it has worked */
@@ -182,7 +183,7 @@ for name, a, b in (("ever", "return had ? CR_DROP :", "return had ? CR_NONE :"),
                    ("ever_early", "++m->early >= 2", "0"), ("once", "++m->early >= 2", "1"), ("excused", "    if (excused) return 0;\n", ""), ("row", "return m->bad >= 2;", "return m->bad >= 1;"),
                    ("worked", "    if (m->ok) {", "    if (0) {"), ("blame", "if (tried && !g_rm_blamed && (crash || !seen)) rm_blame();", ""), ("open", "|| !g_cr.open) return;", ") return;"),
                    ("other", "(g_rm_trying || g_ua_trying)", "0"), ("waits", "m.waits < CR_WAITS && ", ""), ("mark", "if (!cr_save(&m)) { STAGE", "cr_save(&m); if (0) { STAGE"),
-                   ("sig", "m.crash = cr_sig();", ""), ("newer", "(uint32_t)sig > (uint32_t)g_cr.crash", "sig && sig != g_cr.crash"), ("prev", "for (int i = 0; i < 2; i++) {\n        char p[64];", "for (int i = 0; i < 1; i++) {\n        char p[64];"),
+                   ("sig", "m.crash = cr_sig();", ""), ("menu", "    g_cr.open = !on;\n", ""), ("newer", "(uint32_t)sig > (uint32_t)g_cr.crash", "sig && sig != g_cr.crash"), ("prev", "for (int i = 0; i < 2; i++) {\n        char p[64];", "for (int i = 0; i < 1; i++) {\n        char p[64];"),
                    ("whole", "kept && w == n && sceKernelRename", "kept && sceKernelRename"), ("reason", 'why && strstr(why, "LOWMEM") != NULL', "1"), ("path", "if (!g_cr_may || ", "if ("),
                    ("sure", "g_cr = (CrMemo){ .ok = 1,", "g_cr = (CrMemo){ .ok = 0,"), ("stop", "if (n < CR_FLIPS_S) t0 = now;", ""), ("pro", "g_ss_enabled && g_canvas_mode && g_is_neo <= 0", "g_ss_enabled && g_canvas_mode")):
     assert CORE.count(a) == 1, name

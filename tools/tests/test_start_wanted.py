@@ -53,6 +53,7 @@ static BetaExpState g_bx;
 static unsigned g_hz_kern = 77;
 static int g_wanted = -1, g_told;                     /* the two that have tests of their own (test_render_mode, test_uncap_auto) */
 static void rm_wanted(int on) { g_wanted = on; }
+static int g_cr_wanted; static void cr_wanted(int on) { g_cr_wanted = on; }
 static void ua_restarts(void) { g_told++; }
 @REAL@
 #define P(k) LOG_DIR "/" k
@@ -198,7 +199,7 @@ TAKEN = {"rmode-%s.txt", "uncap-%s.txt", "pro_try-%s.strike", "pro_cls-%s.strike
 OTHER = {
     "safe-%s.boot", "dm_less-%s.try",                                                  # gone at frame 120, before there is a menu
     "memstrike-%s.ini", "adapt-%s.ini", "early-%s.strike", "crash-%s.txt", "crash-%s.prev.txt",   # about crashes
-    "fgok-%s", "flex120-%s", "safe-%s.state", "netpool-%s.nopool", "netpool_scan-%s.refused", "ownpool-%s.low", "scanout-%s.early", "scanout-%s.lost", "scanout-%s.miss", "scanout-%s.seeded",   # what was seen
+    "fgok-%s", "flex120-%s", "safe-%s.state", "netpool-%s.nopool", "netpool_scan-%s.refused", "ownpool-%s.low", "scanout-%s.early", "scanout-%s.lost", "scanout-%s.miss", "scanout-%s.seeded", "tailscan-%s.lost",   # what was seen
     "config-%s.ini", "regdefer-%s", "ring_deny-%s", "rmsize-%s.txt", "rplace-%s.bin", "route-%s.bin", "state-%s.ini",      # settings, found places, a label, an old name
     "boot-%s.txt", "boot-%s.prev.txt", "mem-%s.txt", "netpool-%s.txt", "novec-%s.txt", "physhm-%s.txt", "rscale-%s.txt", "safe-%s.txt", "scan-%s.txt", "scan-%s.old.txt", "sysflex-%s.txt", "voutrace-%s.txt",   # logs
 }

@@ -17,6 +17,7 @@ static void start_wanted(int on)
     static int pro, late, cam, beta, pad;
     static char memo[sizeof(g_memo_line)];
     rm_wanted(on);
+    cr_wanted(on);   // canvas_reserve.h
     if (on) {
         ua_restarts();   // these two are not put back: frames were shown, and the rate is asked for again with a mark of its own
         hz_try_clear();
