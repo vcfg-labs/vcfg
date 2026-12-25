@@ -30,7 +30,17 @@ STATE = KEEP[KEEP.index("static int32_t padhook_read_state(int32_t handle"):]
 STATE = STATE[:STATE.index("\n}\n")]
 
 PROGRAM = r"""
+#ifdef _WIN32   /* the two calls of the test, on the host's own threads */
+#define WIN32_LEAN_AND_MEAN
+#include <windows.h>
+typedef HANDLE pthread_t;
+static void *(*g_th_fn)(void *);
+static DWORD WINAPI th_run(LPVOID a) { g_th_fn(a); return 0; }
+static int pthread_create(pthread_t *t, void *at, void *(*fn)(void *), void *a) { (void)at; g_th_fn = fn; *t = CreateThread(0, 0, th_run, a, 0, 0); return *t == 0; }
+static int pthread_join(pthread_t t, void **r) { (void)r; WaitForSingleObject(t, INFINITE); CloseHandle(t); return 0; }
+#else
 #include <pthread.h>
+#endif
 #include <stdint.h>
 #include <stdio.h>
 #include <string.h>
@@ -159,9 +169,9 @@ int main(void)
 def run(core: str, look: str) -> "tuple[int, str]":
     text = PROGRAM.replace("@STRUCT@", STRUCT).replace("@CORE@", core).replace("@LOOK@", look)
     with tempfile.TemporaryDirectory() as d:
-        c, exe = pathlib.Path(d) / "t.c", pathlib.Path(d) / "t"
+        c, exe = pathlib.Path(d) / "t.c", pathlib.Path(d) / "t.exe"
         c.write_text(text, encoding="utf-8")
-        r = subprocess.run(["clang", "-std=c11", "-O2", "-Wall", "-Wno-unused", "-pthread", str(c), "-o", str(exe)], capture_output=True, text=True)
+        r = subprocess.run(["clang", "-std=c11", "-O2", "-Wall", "-Wno-unused", *([] if sys.platform == "win32" else ["-pthread"]), str(c), "-o", str(exe)], capture_output=True, text=True)
         if r.returncode:
             return 99, r.stderr[-3000:]
         r = subprocess.run([str(exe)], capture_output=True, text=True, timeout=300)
