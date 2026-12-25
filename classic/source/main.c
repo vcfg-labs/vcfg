@@ -10291,18 +10291,34 @@ static int fg_live_now(void)
 /* 1 = nothing reached 127.0.0.1:9090: no pool can come in this launch, the frame-120 set-up need not wait for it
    (g_sfp.src: the in-process pool took over, it needs no loader) */
 static int np_loader_gone(void) { return __atomic_load_n(&g_ph_d_noconn, __ATOMIC_ACQUIRE) != 0 && !g_sfp.src; }
+// The general advice (a = 0) would be needless now. Read again on every tick: the canvas can become a smaller one later.
+static int np_pool_needless(void)
+{
+    // a late60 set-up has cleared the 60 fps verdict and has not decided yet
+    if (__atomic_load_n(&g_late60_active, __ATOMIC_ACQUIRE)) return 1;
+    // FG is off because the game makes 60 fps by itself (opt_fg "60 fps game")
+    if (native60_blocks_fg() || strstr(g_inert_reason, "60FPS NATIVE")) return 1;
+    // the canvas cannot take this frame at all, with any amount of memory (the reasons of safe_try_activate / the ladder)
+    if (!g_fmt_supported || !fg_res_supported(g_bw, g_bh) || !strcmp(g_cv_fail_tag, "CANVAS HDR PQ") ||
+        !strcmp(g_cv_fail_tag, "CANVAS RES") || !strcmp(g_cv_fail_tag, "CANVAS FORMAT")) return 1;
+    // the full canvas is in game memory: no lite / 720p tier, 2.37 got its buffers, x3 / x4 not short of memory (opt_mult_few)
+    int ml = g_ml_row;
+    return g_canvas_mode && g_inject_on == 8 && g_mbuf_state == 1 && !g_cv_lite && !g_cv_720 &&
+           !__atomic_load_n(&g_cv_c236_oom, __ATOMIC_ACQUIRE) && (ml == OPT_ML_NONE || ml == OPT_ML_WAIT);
+}
 static void np_loader_notice(void)
 {
+    static int logged = 0;
     static int told = 0;   // 1 the general advice, 2 the one for a launch without FG: a late60 set-up can be refused after the first
     if (told == 2 || !np_loader_gone()) return;
     if (!__atomic_load_n(&g_fg_decided, __ATOMIC_ACQUIRE)) return;   // the canvas may not need that pool
+    if (!logged) lg("netpool: 127.0.0.1:%d (GoldHEN BinLoader/PayLoader) refused the connect -> no external memory pool in this launch\n", PH_D_PORT);
+    logged = 1;
     int nofg = fg_live_now() == 0 && strstr(g_cv_fail_tag, "LOWMEM") != NULL;
-    if (told && !nofg) return;
+    if (!nofg && (told || np_pool_needless())) return;
     // 1 = no FG for want of memory, the next start tries the canvas; 2 = the same after a retry: the pause has to be reset by hand
     // The scanout reserve or the canvas reserve took the refusal: no classic memo was written, whatever memo_retry says
     uint32_t a = !nofg ? 0u : g_ss_refused == 1 || g_cr_next ? 1u : g_memo_retry || !g_memo_wait || g_memo_canvas_next < 0 ? 2u : 1u;
-    if (!told) lg("netpool: 127.0.0.1:%d (GoldHEN BinLoader) refused the connect -> no external memory pool in this launch; "
-       "player told to turn the BinLoader on\n", PH_D_PORT);
     told = nofg ? 2 : 1;
     vn_event(VN_NP_OFF, a, 0);
 }

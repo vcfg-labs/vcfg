@@ -1094,9 +1094,9 @@ static void ph_d_autostart_in(const PhOps *o, uint8_t *g_ph_d_bin, int *res)
     else ph_log(o, "AUTOSTART SEND FAILED rc %d at %s (the game process may not reach 127.0.0.1:%d; nothing else tried)", rc,
                 m, PH_D_PORT);
     if (rc == -2 && ph_conn_refused(m))
-        ph_log(o, "AUTOSTART HINT: nothing listens on 127.0.0.1:%d (errno 61 = connection refused). Check: GoldHEN BinLoader is ON (Settings > GoldHEN > Server Settings > BinLoader Server) and no other tool holds port %d; then restart the game", PH_D_PORT, PH_D_PORT);
+        ph_log(o, "AUTOSTART HINT: nothing listens on 127.0.0.1:%d (errno 61 = connection refused). Check in GoldHEN > Server Settings: BinLoader (or PayLoader) is ON; if ticked already, turn it off and on (the server can be gone with the tick left on); no other tool holds port %d; then restart the game", PH_D_PORT, PH_D_PORT);
     else if (rc == -2)   // SO_ERROR other than 61, or no answer in 2 s: the reason is the one in the line above
-        ph_log(o, "AUTOSTART HINT: no connection to 127.0.0.1:%d (see the reason above). Check: GoldHEN BinLoader is ON (Settings > GoldHEN > Server Settings > BinLoader Server) and no other tool holds port %d; then restart the game", PH_D_PORT, PH_D_PORT);
+        ph_log(o, "AUTOSTART HINT: no connection to 127.0.0.1:%d (see the reason above). Check: BinLoader (or PayLoader) is ON in Settings > GoldHEN > Server Settings and no other tool holds port %d; then restart the game", PH_D_PORT, PH_D_PORT);
     *res = rc == 0 ? PH_SEND_SENT : rc == -2 ? PH_SEND_NOCONN : PH_SEND_FAILED;
 }
 static int ph_d_autostart(const PhOps *o)

@@ -228,9 +228,10 @@ size_t vn_format(char *out, size_t cap, uint32_t kind, uint32_t a, uint32_t b, c
         break;
     case VN_NP_OFF:        // a = 1: no FG in this launch for want of memory, a restart tries again; 2: the next starts would not
                            // (memo_retry pause), the launcher's RETRY clears that. main.c np_loader_notice limits the count
-        snprintf(t, sizeof(t), a == 2u ? "VCFG: TURN ON BINLOADER in GoldHEN, then VCFG launcher > 05 DEV > R3 RETRY"
-                             : a ? "VCFG: TURN ON BINLOADER: Settings > GoldHEN > Server Settings. Then restart game"
-                                 : "VCFG: Turn on BinLoader for FG memory: Settings > GoldHEN > Server Settings");
+                           // "if on: off, on": an empty connect ends GoldHEN's server while its menu tick stays on (PS4 Pro, 2026-12-25)
+        snprintf(t, sizeof(t), a == 2u ? "VCFG: TURN ON BINLOADER/PAYLOADER in GoldHEN, then launcher > 05 DEV > R3 RETRY"
+                             : a ? "VCFG: TURN ON BINLOADER/PAYLOADER in GoldHEN (if on: off, on). Then restart game"
+                                 : "VCFG: Turn on BinLoader/PayLoader in GoldHEN for FG memory (if on: off, on)");
         break;
     case VN_UPD:           snprintf(t, sizeof(t), "VCFG: update may be available (%s) - open the launcher", s && s[0] ? s : "new"); break;
     case VN_CAM_LOST:      snprintf(t, sizeof(t), "VCFG: camera motion off for this session - standard frames"); break;
