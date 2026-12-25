@@ -33,7 +33,7 @@ FNS = (
     "static int parse_ini_file_ex(", "static int parse_ini_file(", "static int load_adapt_ini(", "static void apply_adapt_ini(",
     "static void beta_ini_commit(const fg_config_t *c)", "static void cfg_slim(fg_config_t *c)",
     "static void adapt_audio_fix_latch(fg_config_t *c)", "static void cfg_apply_live(", "static void cfg_reload_from_disk(int force)",
-    "static int hz_is_confirmed(", "static void hz_confirm_save(", "static void hz_flush_confirm_save_io(",
+    "static int hz_is_confirmed(", "static int hz_confirmed_any(", "static void hz_confirm_save(", "static void hz_flush_confirm_save_io(",
     "static void hz_confirm_accept(", "static void hz_confirm_cancel_pad(", "static void hz_confirm_timeout_io(",
     "static void hz_io_tick(uint64_t now)", "static void cfg_save_game_ini(void)", "static int cfg_file_framegen(void)",
     "static int menu_save_io(uint64_t now)", "static void menu_adjust_row(", "static void pad_menu_real(")
@@ -324,13 +324,14 @@ static int part_d(void)
         CHECK(g_out_hz == 120 && g_hz_confirm_until && key("target_hz") == 60);
         press(PAD_CROSS); io(20000); CHECK(g_out_hz == 120 && !g_hz_confirm_until && key("target_hz") == 120 && g_cfg.target_hz == 120 && g_modes == 1);
         if (!g_menu_open) open_menu(); go(OPT_ROW_COUNTER); press(PAD_RIGHT); press(PAD_CIRCLE); io(9000); CHECK(key("overlay") == 3 && key("target_hz") == 120 && g_out_hz == 120 && g_modes == 1);
-        g_out_hz = 60; g_edid_crc = 0; g_last_disk_hash = 0; cfg_reload_from_disk(1); io(12000);         /* the next start; it asks the display for its name for 10 s */
-        CHECK(g_out_hz == 60 && !g_hz_confirm_until && g_modes == 1 && g_hz_last_err == 2 && !strcmp(g_osd_toast, "UNKNOWN DISPLAY: NOT 120 HZ")); io(20000); CHECK(key("target_hz") == 120);
+        g_out_hz = 60; g_edid_crc = 0; g_last_disk_hash = 0; cfg_reload_from_disk(1); io(12000);         /* the next start: no display is on the list, so none is asked for its name */
+        CHECK(g_out_hz == 60 && !g_hz_confirm_until && g_modes == 1 && g_hz_last_err == 2 && !strcmp(g_osd_toast, "120 HZ: PICK IT IN GAME MENU")); io(20000); CHECK(key("target_hz") == 120);
         open_menu(); go(OPT_ROW_COUNTER); press(PAD_RIGHT); press(PAD_CROSS); press(PAD_CIRCLE); io(9000); CHECK(g_modes == 1 && key("overlay") == 4 && key("target_hz") == 120);   /* another row: not asked, and the file keeps the rate */
         open_menu(); go(OPT_ROW_HZ); press(PAD_CROSS); CHECK(g_modes == 2 && g_out_hz == 120 && g_hz_confirm_until); io(20000); CHECK(g_out_hz == 60); press(PAD_CIRCLE); io(1000); CHECK(key("target_hz") == 60);
         g_no_edid = 0;
     }
     /* another row is saved while a start still looks for the display's name: the rate stays in the file */
+    put_file("hz_confirmed.ini", "cafebabe:120\n");   // it looks for the name only where some display was kept at the rate
     g_no_edid = 1; start("[bb_probe]\nframegen=1\nmode=8\nfps_lock=0\noverlay=2\nmenu_opacity=80\ntarget_hz=120\nfg_mult=2\n"); g_last_disk_hash = 0; cfg_reload_from_disk(1); io(1000);
     open_menu(); go(OPT_ROW_COUNTER); press(PAD_RIGHT); press(PAD_CIRCLE); io(200); CHECK(!g_hz_last_err && g_out_hz == 60 && key("overlay") == 3 && key("target_hz") == 120); g_no_edid = 0;
     return 0;

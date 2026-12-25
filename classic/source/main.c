@@ -9304,6 +9304,23 @@ static int hz_is_confirmed(uint32_t crc, int hz)
     return strstr(b, tag) != NULL;
 }
 
+// Was this rate ever kept, on any display? Asked at a start before the display is asked for its name: that needs libSceAvSetting and three calls
+// with raised credentials, for nothing where the answer is no. (A base PS4 on 9.00 went off at the close of such a game, twice, 2026-12-25;
+// that these calls did it is a guess, that they were useless there is not.)
+static int hz_confirmed_any(int hz)
+{
+    int fd = sceKernelOpen(LOG_DIR "/hz_confirmed.ini", 0, 0);
+    if (fd < 0) return 0;
+    char b[1024];
+    long n = (long)sceKernelRead(fd, b, sizeof(b) - 1u);
+    sceKernelClose(fd);
+    if (n <= 0) return 0;
+    b[n] = 0;
+    char tag[8];
+    snprintf(tag, sizeof(tag), ":%d\n", hz);
+    return strstr(b, tag) != NULL;
+}
+
 static void hz_confirm_save(uint32_t crc, int hz)
 {
     if (!crc || hz <= 60 || hz_is_confirmed(crc, hz)) return;
@@ -9773,26 +9790,27 @@ static void hz_io_tick(uint64_t now)
             s_hz_look = now + 500000ull;   // the output cannot be read: no display, or it is changing. Nothing is asked until it can
             __atomic_fetch_or(&g_hz_apply_req, req, __ATOMIC_ACQ_REL);
         } else if (thz != ohz && ((req & HZ_ASKED) || s_hz_dumb || !__atomic_load_n(&g_hz_last_err, __ATOMIC_ACQUIRE))) {
+            const int asked = (req & HZ_ASKED) != 0, any = asked || hz_confirmed_any(thz);
             if (ohz <= 60) { g_hz_has_saved = 0; __atomic_store_n(&g_edid_crc, 0u, __ATOMIC_RELEASE); }   // the display of now: it may be another one than at the last change
-            hz_init_edid();
+            if (any) hz_init_edid();
             const uint32_t crc = __atomic_load_n(&g_edid_crc, __ATOMIC_ACQUIRE);
-            const int asked = (req & HZ_ASKED) != 0, conf = hz_is_confirmed(crc, thz), hung = asked || !conf ? 0 : hz_try_hung(crc, thz);
+            const int conf = hz_is_confirmed(crc, thz), hung = asked || !conf ? 0 : hz_try_hung(crc, thz);
             if (asked || (conf && !hung)) {
                 s_hz_dumb = 0;
                 (void)hz_apply_mode(thz == 120 ? 13u : 12u, !conf);
             } else {   // a start changes the rate only on a display it was kept on, and not right after a console that stood still
-                s_hz_dumb = crc || s_hz_dumb >= 29 ? 0 : s_hz_dumb + 1;
+                s_hz_dumb = !any || crc || s_hz_dumb >= 29 ? 0 : s_hz_dumb + 1;
                 if (s_hz_dumb) {
                     s_hz_name = now + (s_hz_dumb < 10 ? 1000000ull : 30000000ull);
                     __atomic_fetch_or(&g_hz_apply_req, req, __ATOMIC_ACQ_REL);
                 }
-                if (crc || s_hz_dumb == 10) {
+                if (!any || crc || s_hz_dumb == 10) {
                     __atomic_store_n(&g_hz_last_err, HZ_NOT_HERE, __ATOMIC_RELEASE);
                     snprintf(g_osd_toast, sizeof(g_osd_toast), hung == 1 ? "%d HZ FAILED: 60 HZ THIS TIME" : hung ? "%d HZ FAILED TWICE: SEE MENU" :
-                             crc ? "NEW DISPLAY: NOT %d HZ YET" : "UNKNOWN DISPLAY: NOT %d HZ", thz);
+                             !any ? "%d HZ: PICK IT IN GAME MENU" : crc ? "NEW DISPLAY: NOT %d HZ YET" : "UNKNOWN DISPLAY: NOT %d HZ", thz);
                     g_osd_toast_until = sceKernelGetProcessTime() + 8000000ull;
                     lg("hz start: %d Hz is not asked for, %s (edid=%08x)\n", thz, hung == 1 ? "the console did not outlive the last time: the next start asks again" :
-                       hung ? "the console did not outlive it twice in a row" : "it was never kept on this display", (unsigned)crc);
+                       hung ? "the console did not outlive it twice in a row" : any ? "it was never kept on this display" : "it was never kept on any display", (unsigned)crc);
                 }
             }
         } else {

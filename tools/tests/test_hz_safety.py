@@ -40,7 +40,7 @@ fn_io_tick = extract_func(MAIN_C, "static void hz_io_tick(uint64_t now)")
 # the stale-marker check runs once per process (a static): one renamed copy of the real function per simulated start
 io_ticks = "\n".join(fn_io_tick.replace("hz_io_tick(", f"hz_io_tick_{k}(") for k in range(6))
 fn_conf_to = extract_func(MAIN_C, "static void hz_confirm_timeout_io(")
-fn_is_conf = extract_func(MAIN_C, "static int hz_is_confirmed(")
+fn_is_conf = extract_func(MAIN_C, "static int hz_is_confirmed(") + "\n" + extract_func(MAIN_C, "static int hz_confirmed_any(")
 fn_conf_save = extract_func(MAIN_C, "static void hz_confirm_save(")
 fn_flush_conf = extract_func(MAIN_C, "static void hz_flush_confirm_save_io(")
 fn_conf_acc = extract_func(MAIN_C, "static void hz_confirm_accept(")
@@ -1007,7 +1007,14 @@ static void fresh(void) {
 static int case_a_start_asks_only_what_it_knows(void) {
     sceKernelUnlink(LOG_DIR "/hz_confirmed.ini"); sceKernelUnlink(LOG_DIR "/hz_live"); sceKernelUnlink(LOG_DIR "/hz_try");
 #define TICK() hz_io_tick_5(g_mock_now)
-    fresh(); TICK(); ASSERT(!g_mock_chg3_flags[0] && g_out_hz == 60 && g_hz_last_err == HZ_NOT_HERE && !strcmp(g_osd_toast, "NEW DISPLAY: NOT 120 HZ YET"));   /* never kept here */
+    /* kept nowhere: said, and nothing is asked of the system for it, neither the display's name nor credentials (a console that went off, 2026-12-25) */
+    g_mock_jb_calls = 0; fresh(); for (int i = 0; i < 20; i++) { TICK(); g_mock_now += 1000000ull; }
+    ASSERT(!g_mock_chg3_flags[0] && g_out_hz == 60 && g_hz_last_err == HZ_NOT_HERE && !g_hz_apply_req && !strcmp(g_osd_toast, "120 HZ: PICK IT IN GAME MENU"));
+    ASSERT(!g_mock_edid_calls && !g_mock_jb_calls);
+    hz_confirm_save(0xcafebabeu, 100); fresh(); TICK(); ASSERT(!g_mock_edid_calls && !g_mock_jb_calls);        /* another rate */
+    hz_confirm_save(0xcafebabeu, 120); fresh(); TICK();                                    /* on another display: this one is asked, and it is not the one */
+    ASSERT(!g_mock_chg3_flags[0] && g_out_hz == 60 && g_hz_last_err == HZ_NOT_HERE && !strcmp(g_osd_toast, "NEW DISPLAY: NOT 120 HZ YET") && g_mock_edid_calls);
+    sceKernelUnlink(LOG_DIR "/hz_confirmed.ini"); fresh(); TICK();
     g_hz_apply_req = 1; TICK(); ASSERT(!g_mock_chg3_flags[0]);                          /* another row */
     g_hz_apply_req = HZ_ASKED | 1; TICK(); ASSERT(!strcmp(g_mock_chg3_flags, "0") && g_out_hz == 120 && g_hz_confirm_until && !g_hz_last_err);   /* the player: asked, with the question */
     const uint32_t crc = g_edid_crc; g_hz_confirm_until = 0; hz_confirm_save(crc, 120);
