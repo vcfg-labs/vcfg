@@ -142,8 +142,8 @@ def part_c4() -> None:
     max_chars = int(re.search(r"#define VN_MAX_CHARS\s+(\d+)u", (src / "vnotify.h").read_text(encoding="utf-8")).group(1))   # the rest is cut off
     for t in mm.groups():
         assert t.startswith("VCFG: ") and len(t) <= max_chars and all(ord(c) < 128 for c in t), (len(t), t)
-        assert t.upper().startswith("VCFG: TURN ON BINLOADER"), "the action first"
-    assert all("Settings > GoldHEN > Server Settings" in t for t in mm.groups()[1:])
+        assert t.upper().startswith("VCFG: TURN ON BINLOADER/PAYLOADER in GoldHEN".upper()), "the action first, both GoldHEN names"
+    assert all("(if on: off, on)" in t for t in mm.groups()[1:])   # the tick stays on when the server is gone
     assert "Then restart game" in mm.group(2)
     assert "05 DEV > R3 RETRY" in mm.group(1) and "restart" not in mm.group(1)
     assert "k == VN_NP_OFF" not in vn[vn.index("static int vn_once("):vn.index("static uint64_t vn_gap(")], "main.c counts: general, then no FG"
