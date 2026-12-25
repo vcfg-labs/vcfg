@@ -1351,6 +1351,9 @@ static volatile int g_rm_left __attribute__((unused)) = 0;     // it had no effe
 #define RM_TRYING (g_rm_trying || g_rm_left)   // a crash is its fault, the crash handler (debug_hooks.h) adapts nothing
 static volatile int g_ua_trying __attribute__((unused)) = 0;   // uncap_auto.h: the same for a place that is told "this is a Pro"
 #define UA_TRYING g_ua_trying
+static volatile int g_cr_trying __attribute__((unused)) = 0;   // canvas_reserve.h: this start tells the game of 32 MB less for the first time
+#define CR_TRYING g_cr_trying
+static int g_rm_blamed __attribute__((unused)) = 0;            // the last start died of something on trial (rm_blame)
 // adapt key audio_fix_off: a CUSA04529-family start (not CUSA10249) crashed early after the audio_fix pre-shave. Kept by
 // every adapt writer until the user deletes adapt-<TITLE>.ini or a new plugin version unlinks it
 // (check_title_version_upgrade compares VCFG_TRACE_VERSION, the plugin version, not the game's: a game update alone
@@ -4208,7 +4211,6 @@ static void check_title_version_upgrade(void)
             if (strcmp(buf, VCFG_TRACE_VERSION) == 0) return;
         }
     }
-    g_title_upgraded = 1;
     char p[96];
     {   // a crash report of the old version is evidence, not state: keep it as .prev (boot_rotate_prev, like frame 120)
         char pp[104];
@@ -4298,7 +4300,9 @@ static void check_title_version_upgrade(void)
     sceKernelMkdir(LOG_DIR, 0777);
     int wfd = sceKernelOpen(vpath, 0x601 /*O_WRONLY|O_CREAT|O_TRUNC*/, 0666);
     if (wfd >= 0) {
-        sceKernelWrite(wfd, VCFG_TRACE_VERSION "\n", strlen(VCFG_TRACE_VERSION) + 1);
+        const long w = (long)sceKernelWrite(wfd, VCFG_TRACE_VERSION "\n", strlen(VCFG_TRACE_VERSION) + 1);
+        // only a version that stays on the disk: else every start would be the first one and forget what died (rm_forget, ua_forget)
+        g_title_upgraded = sceKernelFsync(wfd) >= 0 && w == (long)strlen(VCFG_TRACE_VERSION) + 1;
         sceKernelClose(wfd);
     }
 }
@@ -5084,82 +5088,7 @@ static int ss_vain(void)
     return 0;
 #endif
 }
-/* canvas reserve core */
-// canvres-<title>.txt: the canvas found no memory, and the game had asked how much is free and left what we had taken off that answer, 8 MB. So it
-// goes by the answer, and the next start takes CV_BOOT_RESERVE off it, the room for the whole canvas. CUSA05571 always gets it (the built-in list)
-// and runs well with it: 32 MB of the 1.3 to 3 GB such games take at once. In the testers' logs of 2026-12-24 seven of 39 titles without memory for
-// the canvas ask, and have no FlexibleMemory for a pool either (sysflex.h).
-// canvres-<title>.lost: a start with it crashed, ended twice before frame 120, or had no memory all the same. Not again in this version.
-enum { CR_NONE = 0, CR_WRITE, CR_DROP, CR_TAKE, CR_COUNT };
-static int cr_refuse_step(int on, int lowmem, int had, int asked, int lost)
-{
-    if (!on || !lowmem) return CR_NONE;
-    return had ? CR_DROP : asked && !lost ? CR_WRITE : CR_NONE;
-}
-// plugin_load. memo: 0 none, 1 there, 2 there and the start before the last one with it ended silently before frame 120
-static int cr_boot_step(int on, int memo, int prev_fail, int crash)
-{
-    if (!on || !memo) return CR_NONE;
-    if (crash || (prev_fail && memo > 1)) return CR_DROP;
-    return prev_fail ? CR_COUNT : CR_TAKE;
-}
-/* end canvas reserve core */
-static void cr_path(char *p, size_t n, int lost) { snprintf(p, n, LOG_DIR "/canvres-%s.%s", g_title_id, lost ? "lost" : "txt"); }
-static int cr_read(void)
-{
-    char p[64], t[96];
-    cr_path(p, sizeof(p), 0);
-    if (!flag_fd_text(sceKernelOpen(p, 0, 0), t, sizeof(t)) || !strstr(t, " v=")) return 0;   // cut off by a full disk: no memo
-    return strncmp(t, "silent", 6) ? 1 : 2;
-}
-static int cr_lost_read(void)
-{
-    char p[64], t[96];
-    cr_path(p, sizeof(p), 1);
-    return flag_fd_text(sceKernelOpen(p, 0, 0), t, sizeof(t)) && mark_holds(t, VCFG_TRACE_VERSION);
-}
-static int cr_write(int lost, const char *why)   // 1 = on the disk
-{
-    char p[64], t[96];
-    cr_path(p, sizeof(p), lost);
-    const int n = snprintf(t, sizeof(t), "%s v=%s\n", why, VCFG_TRACE_VERSION), fd = sceKernelOpen(p, 0x601, 0666);
-    if (fd < 0) return 0;
-    const long w = (long)sceKernelWrite(fd, t, (size_t)n);
-    sceKernelClose(fd);
-    return w == n;
-}
-static void cr_drop(const char *why)
-{
-    char p[64];
-    cr_path(p, sizeof(p), 0);
-    sceKernelUnlink(p);
-    cr_write(1, why);
-}
-// A refusal of this start: 1 = the next one asks for the room (no classic memo then)
-static int cr_on_refuse(const char *why)
-{
-    const int st = cr_refuse_step(g_ss_enabled && g_canvas_mode && g_is_neo <= 0, why && strstr(why, "LOWMEM") != NULL, g_cv_res_memo, g_avail_reserve_n > 0u, cr_lost_read());
-    if (st == CR_DROP) {
-        cr_drop("no memory for the canvas with the reserve either");
-        STAGE("canvas reserve: frame %u refused %s with 0x%x bytes less told to the game (%u answers) -> not again in this version", g_flips, why, CV_BOOT_RESERVE, g_cv_boot_reserve_n);
-    } else if (st == CR_WRITE && cr_write(0, "the canvas had no memory, the game goes by the free size it is told")) {
-        STAGE("canvas reserve: frame %u refused %s, the game took all but the 8 MB it was not told of (%u answers) -> canvres-%s.txt: the next start keeps 0x%x for the canvas",
-              g_flips, why, g_avail_reserve_n, g_title_id, CV_BOOT_RESERVE);
-        return 1;
-    }
-    return 0;
-}
-static void cr_boot(void)   // plugin_load, before the game asks for memory
-{
-    const int crash = cr_read() ? ss_prev_crash_read() : 0, st = cr_boot_step(g_ss_enabled && g_is_neo <= 0, cr_read(), g_ss_prev_fail, crash);
-    if (st == CR_NONE) return;
-    if (st == CR_DROP) cr_drop(crash ? "a start with the reserve crashed" : "two starts with the reserve ended before frame 120");
-    else if (st == CR_COUNT) cr_write(0, "silent end of a start with the reserve");
-    else if (cr_read() > 1) cr_write(0, "it runs with the reserve");
-    g_cv_res_memo = st != CR_DROP;
-    STAGE("canvas reserve: canvres-%s.txt -> %s", g_title_id, st == CR_DROP ? crash ? "the last start crashed: not again in this version" : "ended before frame 120 twice: not again in this version" :
-          "a canvas start tells the game of less memory");
-}
+#include "canvas_reserve.h"   // canvres-<title>.txt: a start without memory for the canvas teaches the next one
 /* safe_refuse / ladder_memo_classic_step4, once per launch: 1 = scanout-<title>.early written (no classic memo, no
    .nopool for this refusal) */
 static int ss_on_refuse(const char *why)
@@ -10501,6 +10430,7 @@ static void *io_thread(void *arg)
         ml_io_tick(sceKernelGetProcessTime());   // mids_live.h: the buffers x3 / x4 need, taken while the game runs
         gv_look_io(sceKernelGetProcessTime(), ua_looking(rm_looking()));   // gvlook.h: frames for the verdict of a render mode or "Unlock FPS" start
         rs_io_tick(sceKernelGetProcessTime());   // render_scale.h, once a second: the verdict of a render mode start, Unreal 4's percentage
+        cr_io(sceKernelGetProcessTime());        // canvas_reserve.h: has the game run for a minute with less memory?
         uc_io_tick(sceKernelGetProcessTime());   // uncap.h: the game's own frame limit (flag LOG_DIR/uncap)
         neo_io_tick(sceKernelGetProcessTime());  // neomap.h: the places that ask "is this a Pro?" (flag LOG_DIR/neomap)
 #ifdef VCFG_NETPOOL
@@ -17499,6 +17429,7 @@ s32 attr_public __attribute__((force_align_arg_pointer)) plugin_load(s32 argc, c
     g_vs.dm_free = (int)(dm_avail(0x10000u) >> 20);
     ua_last_start();                      // UNCAP AUTO: did the last start die of a "yes, a Pro" on trial? Before the next line, which would blame the render size
     rm_last_start();                      // RENDER MODE: did the last start die of a changed constant? Before the next line judges it
+    cr_last_start();                      // canvas_reserve.h: the same for a start that told the game of less memory
     beta_exp_heal();                      // BETAHEAL: beta defaults off after a crashed / hung start (before any flag reader)
     flags_note();                         // FLAGLINE: "FLAG <name>=<value> read" per k_boot_flags file present
     beta_defaults_note();                 // BETADEF: "beta defaults: ..." effective state + source of the beta default flags
@@ -17708,7 +17639,7 @@ s32 attr_public __attribute__((force_align_arg_pointer)) plugin_load(s32 argc, c
                           g_title_id);
                 }
             }
-            cr_boot();
+            cr_boot(!ss_passive && fp != FGP_CLASSIC);
             int memo = g_ss_enabled ? ss_memo_read() : 0;
             // a Pro never takes the reserve: there every failed start counts, as before
             int ss_fail = g_is_neo > 0 ? g_ss_prev_fail : g_ss_prev_took;

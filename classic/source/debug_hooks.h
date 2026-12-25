@@ -158,8 +158,8 @@ static long g_shave_phys = 0, g_shave_end = 0;
 static size_t g_shave_real_len = 0, g_shave_orig_len = 0;
 static int g_shave_type = 0, g_shave_tail_mapped = 0, g_mem_tight = 0;
 // Canvas boot reserve: in canvas mode (late_alloc) nothing is taken in plugin_load and the canvas takes one 1080p scanout
-// (8 MB, 2 MB aligned) + pool + control + base at frame 120 (0x1ff0000 bytes, CANVAS: direct= line). For a title listed in
-// cv_boot_reserve_title(), or one that has learned it (canvres-<title>.txt, main.c "canvas reserve core"), the
+// (8 MB, 2 MB aligned) + pool + control + base at frame 120 (0x2000000 bytes, CANVAS: direct= line). For a title listed in
+// cv_boot_reserve_title(), or one that has learned it (canvres-<title>.txt, canvas_reserve.h), the
 // AvailableDirectMemorySize hook reports this much less to the game instead of 8 MB.
 // main.c checks the canvas need against it (_Static_assert next to canvas_live.h).
 #define CV_BOOT_RESERVE 0x2000000u
@@ -183,11 +183,11 @@ static inline int cv_boot_reserve_title(void)
 }
 // CUSA13323 (exact id): classic from plugin_load on, as 2.36 (profile M2-R2-P3-T0-F30, arena shave 8 MB, one
 // generated-frame buffer). On its base PS4 trace frame 120 has 0x1d0000 free + the 8 MB late reserve, the canvas needs
-// 0x1ff0000: the canvas never fits there, and a canvas start skips the 2.36 queue / GV / shave14 setup. CUSA11456 (same
+// 0x2000000: the canvas never fits there, and a canvas start skips the 2.36 queue / GV / shave14 setup. CUSA11456 (same
 // family) is not listed: its base PS4 trace leaves the canvas enough; when it is tight, frame 120 refuses CANVAS LOWMEM
 // (no generic classic fallback).
 // CUSA10249 (exact id): classic from plugin_load on, as 2.36 (trace-CUSA10249.prev.txt: early display buffer, audio_fix
-// Variant C, arena shave 0x600000, FG on). The canvas needs 0x1ff0000 at frame 120, its base PS4 trace leaves 0x800000:
+// Variant C, arena shave 0x600000, FG on). The canvas needs 0x2000000 at frame 120, its base PS4 trace leaves 0x800000:
 // a canvas start refuses CANVAS LOWMEM, also with the 2_10_10_10 scanout allowed (canvas_10bit); the rest of the
 // CUSA04529 family is not listed.
 static inline int __attribute__((unused)) cv_classic_title(void)   // used by plugin_load (main.c), not by the hooks
@@ -861,10 +861,15 @@ static void crash_sig_handler(int sig, void *info, void *uctx)
 #ifndef UA_TRYING   /* the same without uncap_auto.h */
 #define UA_TRYING 0
 #endif
+#ifndef CR_TRYING   /* the same without canvas_reserve.h */
+#define CR_TRYING 0
+#endif
     } else if (RM_TRYING) {
         crash_write_both(fd_c, fd_b, "  RENDER MODE: this start tried a new render size (LOG_DIR/rmode-%s.txt); SELF-ADAPT skipped\n", g_title_id);
     } else if (UA_TRYING) {
         crash_write_both(fd_c, fd_b, "  UNCAP AUTO: this start tried to lift the game's frame limit (LOG_DIR/uncap-%s.txt); SELF-ADAPT skipped\n", g_title_id);
+    } else if (CR_TRYING) {
+        crash_write_both(fd_c, fd_b, "  CANVAS RESERVE: this start told the game of 32 MB less for the first time (LOG_DIR/canvres-%s.txt); SELF-ADAPT skipped\n", g_title_id);
     } else if (strncmp(g_title_id, "CUSA", 4) == 0) {
 #ifdef PRODIAG_ENABLED
         if ((g_pro_try_active || (g_pro_cv_active && !g_pro_cv_cleared)) && !g_crash_game_oom && g_mbuf_state != 2) {   // PROTRY: skip strike on game OOM or native NO MBUF

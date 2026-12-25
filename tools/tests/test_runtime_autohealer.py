@@ -345,6 +345,7 @@ static long sceKernelWrite(int fd, const void *buf, size_t n) {{
     return (long)n;
 }}
 static int sceKernelClose(int fd) {{ (void)fd; return 0; }}
+static int sceKernelFsync(int fd) {{ (void)fd; return 0; }}
 static int sceKernelUnlink(const char *p) {{
     if (strstr(p, "safe-") && strstr(p, ".txt")) vfs_safe_txt_unlinked = 1;
     if (strstr(p, "safe-") && strstr(p, ".state")) vfs_safe_state[0] = 0;

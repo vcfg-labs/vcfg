@@ -485,6 +485,7 @@ static void rm_unstrike(void)
 static void rm_blame(void)
 {
     static char p[64], t[512];
+    g_rm_blamed = 1;
     safe_marker(2);
     rm_unstrike();
     snprintf(p, sizeof(p), LOG_DIR "/betaexp-%s.ini", g_title_id);
