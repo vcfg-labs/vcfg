@@ -12,9 +12,11 @@
 //              or it is 1920x1080 as ever and the scene alone has the size (rm_scene): the game scales its picture up itself
 //   no effect  anything else: the mark goes, the next start tries the next candidate; where the game's code asks for the size (rm_is_reader):
 //              it may have been a menu, so this start goes on looking and the next one tries the same again
-// Every start settles the mark of the one before. That start died when it left a crash report, or before the verdict
-// showed no frame or had stopped showing them. The candidate is then not used again at that size (a proven one: after the
-// second time in a row) and this start goes on with the next one. A game the player closed early costs nothing.
+// Every start settles the mark of the one before. That start died when it left a crash report, or before the verdict had
+// stopped showing frames or stood without one for RM_BLACK_US. The candidate is then not used again at that size (a proven one:
+// after the second time in a row) and this start goes on with the next one. A game the player closed early costs nothing. One that
+// ended before a frame, without a report and before RM_BLACK_US, can be either: once more on trial, twice where it has worked.
+// What died is asked again under another version of the plugin (rm_forget), and the launcher's RETRY forgets the record.
 // A menu alone proves less than the scene: until that was seen at this size the start stays on trial, also for the crash
 // handler. And a place that has worked at one size is the right place: what goes wrong at another size costs that size only.
 // Half the size (mode 4) is different in two ways. VideoOut refuses every scan-out below 1280x720, and a game that gets this error
@@ -42,6 +44,7 @@
 #define RM_MAX_DEAD 3
 #define RM_MAX_TRIES 6
 #define RM_FLIPS 900u
+#define RM_BLACK_US 40000000ull // from plugin_load; the slowest game seen shows its 120th frame after 23 s
 #define RM_SURE 5              // seconds in a row the verdict has to be the same
 #define RM_NO_SCANS 3u          // "no effect" is for good: so many more frames of the scene have to agree with the first
 #define RM_LOOK_US 3000000u
@@ -168,7 +171,7 @@ static int rm_read_line(const char **s, const char *title, RmRec *r)
         else if (!strcmp(k, "ok")) good = rm_int(v, 0, 63, &r->ok);
         else if (!strcmp(k, "open")) good = rm_int(v, -1, RS_MAX - 1, &r->open);
         else if (!strcmp(k, "mode")) good = rm_int(v, 0, RM_HALF, &r->mode);
-        else if (!strcmp(k, "seen")) good = rm_int(v, 0, 2, &r->seen);
+        else if (!strcmp(k, "seen")) good = rm_int(v, 0, 3, &r->seen);
         else if (!strcmp(k, "again")) good = rm_int(v, 0, 99, &r->again);
         else if (!strcmp(k, "crash")) {
             for (const char *p = v; *p && good; p++) { good = *p >= '0' && *p <= '9'; r->crash = r->crash * 10 + (*p - '0'); }
@@ -291,13 +294,14 @@ enum { RM_CLOSED = 1, RM_AGAIN, RM_REFUSED };   // nothing wrong with it; once m
 static int rm_settle(RmRec *r, int crash, int *died)
 {
     int k = r->open, proven = rm_proven(r, k, r->mode);
+    const int early = !crash && !r->seen;   // the player has closed it, or it died without a word
     *died = k >= 0 && (crash || r->seen != 1);
     if (k < 0) return 0;
     r->open = -1;
     if (!*died && proven) { r->again = 0; return RM_CLOSED; }
     // not proven: three starts in a row that show frames and end before the verdict are no accident either
     const int firm = rm_firm(r, k, r->mode);
-    if (++r->again < (firm ? 2 : *died ? 1 : 3)) return RM_AGAIN;
+    if (++r->again < (early ? proven ? 3 : 2 : firm ? 2 : *died ? 1 : 3)) return RM_AGAIN;
     r->again = 0;
     rm_mark(r, k, r->mode);
     if (proven && !firm) {   // only a menu was seen: nothing is left of that, and the other places get their turn
@@ -305,6 +309,17 @@ static int rm_settle(RmRec *r, int crash, int *died)
         if (!(r->ok & 0x1E)) { r->pick = -1; r->ok = 0; }
     }
     return RM_REFUSED;
+}
+static int rm_forget(RmRec *r)   // another version of the plugin: what died gets another chance, "no effect" stays. 1 = something was forgotten
+{
+    int n = 0, was = r->none;
+    for (int i = 0; i < r->ntried; i++) {
+        was |= r->tried[i].why & ~1;
+        if (r->tried[i].why & 1) { r->tried[n].k = r->tried[i].k; r->tried[n++].why = 1; }
+    }
+    r->ntried = n;
+    r->none = 0;   // rm_choose sets it again when nothing is left
+    return was != 0;
 }
 // so = the game's own scan-out; t = its main target in a frame of that many draws (0 = no scan of a frame yet)
 static int rm_effect(int mode, uint32_t so_w, uint32_t so_h, uint32_t t_w, uint32_t t_h, uint32_t draws)
@@ -544,6 +559,9 @@ static void rm_last_start(void)
     if (!mem_read_text(p, t, sizeof(t))) return;
     g_rm.n = rm_read(t, g_title_id, g_rm.rec);
     long long sig = rm_crash_sig();
+    int forgot = 0;
+    for (int i = 0; i < g_rm.n && g_title_upgraded; i++) forgot += rm_forget(&g_rm.rec[i]);
+    if (forgot) { STAGE("RENDER MODE: another version of the plugin: sizes that failed may be tried again"); rm_save(); }
     for (int i = 0; i < g_rm.n; i++) {
         RmRec *r = &g_rm.rec[i];
         int k = r->open, proven = rm_proven(r, k, r->mode), seen = r->seen, crash = sig && sig != r->crash, died;
@@ -552,7 +570,7 @@ static void rm_last_start(void)
         int s = rm_settle(r, crash, &died);
         if (!s) continue;
         STAGE("RENDER MODE: the last start at %ux%u with candidate %d (%s): %s%s -> %s", g_rm_w[r->mode], g_rm_h[r->mode], k,
-              proven ? "proven" : "no verdict yet", seen == 0 ? "no frame shown" : seen == 1 ? "frames shown" : "frames had stopped",
+              proven ? "proven" : "no verdict yet", seen == 0 ? "ended before a frame" : seen == 1 ? "frames shown" : seen == 2 ? "frames had stopped" : "no frame for 40 s",
               crash ? ", crash report" : "", s == RM_CLOSED ? "kept" : s == RM_AGAIN ? "one more try" : "not used again at this size");
         if (died && !proven) rm_blame();
         rm_save();
@@ -706,11 +724,14 @@ static void rm_io(void)
     uint32_t flips = g_flips + g_vo_submit_flips;
     const int firm = rm_firm(r, g_rm.k, g_rm.mode);
     if (r->open >= 0) g_rm_trying = !firm;   // whose fault a crash is. plugin_load has asked it already (uncap_auto.h), for a menu's verdict: no trial
-    if (flips < INJECT_AFTER_FLIPS) return;
+    if (flips < INJECT_AFTER_FLIPS) {
+        if (r->open >= 0 && !r->seen && sceKernelGetProcessTime() - g_boot_t0 >= RM_BLACK_US) { r->seen = 3; rm_save(); }
+        return;
+    }
     if (r->open >= 0 && (g_rm.result < 0 || !firm)) {   // a hang leaves no crash report
         int was = r->seen, s = beta_watch_tick(&g_rm.watch, flips);
         if (s == 1) r->seen = 2;
-        else if (!was || s == 0) r->seen = 1;
+        else if (!was || was == 3 || s == 0) r->seen = 1;
         if (r->seen != was) rm_save();
         if (r->seen == 2) return;
     }

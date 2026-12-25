@@ -150,6 +150,7 @@ static int sceKernelGetModuleInfo(OrbisKernelModule m, OrbisKernelModuleInfo *i)
 static int g_refuse, g_refuse_from;    /* always, or from this page on */
 static int sceKernelMprotect(const void *a, size_t n, int prot) { (void)a; (void)n; if (prot == VM_PROT_ALL) { g_mprotect++; order('I'); } return g_refuse || (g_refuse_from && prot == VM_PROT_ALL && g_mprotect >= g_refuse_from) ? -1 : 0; }
 static uint64_t g_now = 1000000;
+static uint64_t g_boot_t0; static int g_title_upgraded;
 static uint64_t sceKernelGetProcessTime(void) { return g_now; }
 static int vcfg_va_readable(uintptr_t va, size_t len) { return va >= (uintptr_t)g_img && va + len <= (uintptr_t)g_img + sizeof(g_img); }
 static int g_talk;
@@ -230,7 +231,9 @@ static void start(int mode)                           /* plugin_load */
     g_cfg.render_mode = mode; gv_half_wide = g_is_neo;
     { static const RmFull b = { 1920, 1080, 1920, 1080 }; rm_sizes(&b); g_rs_full[0][0] = 1920; g_rs_full[0][1] = 1080; g_rs_full[1][0] = g_rs_full[1][1] = 0; g_rm_sized = 0; }
     memset(&g_rr, 0, sizeof(g_rr)); g_rr_own = g_rr_put = 0; g_us_by = 0; g_us_game = 0; g_rm_stay = -1; memset((void *)g_us_own, 0, sizeof(g_us_own)); memset(&g_us, 0, sizeof(g_us)); 
+    g_boot_t0 = g_now;
     rm_last_start();
+    g_title_upgraded = 0;
     rs_boot();
     us_boot();
 }
@@ -295,7 +298,7 @@ static void b_search(void)
         start(3); CHECK(g_rm.k == MOVABS, "how %d", how);
         fs_put(LOG_DIR "/safe-TITLE00001.boot", "1");
         g_bx.exp = g_bx.run = 1; beta_exp_write();
-        CHECK(!play(25), "it dies (%d)", how);
+        CHECK(!play(45), "it dies (%d)", how);
         start(3);
         CHECK(g_rm.k == MOVABS2 && rm_why(g_rm.r, MOVABS) == 1 << 3, "after death %d: place %d, %s", how, g_rm.k, fs_get(REC));
         CHECK(!fs_find(LOG_DIR "/safe-TITLE00001.boot"), "the safe mode's mark is gone");
@@ -451,7 +454,22 @@ static void d_closed(void)
     CHECK(now().pick == VAR && now().again == 0, "then played");
     clean(); for (int i = 0; i < 3; i++) { start(3); CHECK(g_rm.k == VAR, "%d", i); play(12); }
     start(3); CHECK(g_rm.k != VAR, "three times in a row without a verdict: the next place");
-    clean(); start(3); play(2); start(3); CHECK(g_rm.k == MOVABS, "ended before a frame was shown: that is a death");
+    /* ended before a frame, no crash report: the player may have closed it. Once more on trial; a place that works is not lost by it */
+    clean(); start(3); play(2); start(3); CHECK(g_rm.k == VAR && now().again == 1, "closed before a frame: once more (%d) %s", g_rm.k, fs_get(REC));
+    play(2); start(3); CHECK(g_rm.k == MOVABS, "twice in a row on trial: it may die without a word");
+    clean(); start(3); play(60); start(3); CHECK(now().pick == VAR, "works: %s", fs_get(REC));
+    for (int i = 0; i < 2; i++) { play(2); start(3); CHECK(g_rm.k == VAR, "a proven place, closed early %d times", i + 1); }
+    play(60); start(3); CHECK(g_rm.k == VAR && now().again == 0, "played again: %s", fs_get(REC));
+    for (int i = 0; i < 3; i++) { play(2); start(3); }
+    CHECK(g_rm.k != VAR, "three times in a row: the game may not start with it");
+    g_title_upgraded = 1; start(3); CHECK(g_rm.k == VAR && !now().none, "another version of the plugin asks again: %s", fs_get(REC));
+    /* no frame for 40 s: that is a black screen, at once */
+    clean(); hangs = 1 << VAR; start(3); play(39); CHECK(now().seen == 0, "39 s"); start(3); CHECK(g_rm.k == VAR, "39 s without a frame: a slow start");
+    play(41); CHECK(now().seen == 3, "41 s: %s", fs_get(REC)); start(3); CHECK(g_rm.k == MOVABS, "41 s without a frame");
+    clean(); hangs = 1 << VAR; start(3); play(45); hangs = 0; play(30); CHECK(now().seen == 1, "a very slow start is no black screen: %s", fs_get(REC));
+    /* "no effect" is a fact about the game and stays through an update of the plugin */
+    clean(); right = MOVABS; start(3); play(60); start(3); CHECK(g_rm.k == MOVABS, "no effect: the next place"); play(60);
+    g_title_upgraded = 1; start(3); CHECK(g_rm.k == MOVABS && rm_why(g_rm.r, VAR) == 1, "it stays: %s", fs_get(REC));
 }
 static void e_record(void)
 {
@@ -686,7 +704,7 @@ static void j_half(void)
     start(4); CHECK(AT(1280, 720), "not again"); play(60);
     for (int m = 3; m >= 1; m--) { start(m); CHECK(size_at(VAR, 0) == g_rm_w[m], "mode %d is not touched by it", m); play(60); CHECK(now().ok >> m & 1, "mode %d", m); }
     /* hangs without a frame, and three starts closed early */
-    clean(); start(4); play(60); start(4); CHECK(AT(960, 540), "half"); hangs = 1 << VAR; play(20); hangs = 0; start(4); CHECK(AT(1280, 720) && row_ok(4, not), "no frame: %s", fs_get(REC));
+    clean(); start(4); play(60); start(4); CHECK(AT(960, 540), "half"); hangs = 1 << VAR; play(45); hangs = 0; start(4); CHECK(AT(1280, 720) && row_ok(4, not), "no frame: %s", fs_get(REC));
     clean(); start(4); play(60); for (int i = 0; i < 3; i++) { start(4); CHECK(AT(960, 540), "closed early, start %d", i); play(12); } start(4); CHECK(AT(1280, 720) && now().pick == VAR, "three times without a verdict: %s", fs_get(REC));
     /* it dies at 1280x720: the next place, never half */
     clean(); crashes = 1 << VAR; start(4); CHECK(!play(60), "dies"); start(4); CHECK(g_rm.k == MOVABS && size_at(MOVABS, 0) == 1280 && rm_why(g_rm.r, VAR) == 1 << 3, "the search goes on at 1280x720: %s", fs_get(REC)); crashes = 0;
@@ -1061,7 +1079,8 @@ static void l_wanted(void)
     rate_image();
     for (int i = 0; i < 5; i++) { start(3); CHECK(g_rm.k == 0 && g_rm_trying, "restart %d", i); if (i & 1) sec(30); if (i & 2) for (int s = 0; s < 6; s++) sec(30); rm_wanted(1); CHECK(now().open == -1 && !now().ntried && !now().again, "wanted: %s", fs_get(REC)); }
     start(3); rm_wanted(1); rm_wanted(0); CHECK(now().open == 0, "refused: the start goes on, on trial: %s", fs_get(REC));
-    start(3); CHECK(!touched() && g_rm.k < 0 && now().ntried == 1, "and dies before the first frame: %s", fs_get(REC));
+    start(3); CHECK(g_rm.k == 0 && now().again == 1, "and ends before the first frame: once more: %s", fs_get(REC));
+    start(3); CHECK(!touched() && g_rm.k < 0 && now().ntried == 1, "and again: %s", fs_get(REC));
     rate_image(); start(3); volatile float *v = rate_object(1.0f); rate_play(60, v, 1); rm_wanted(1); start(3); CHECK(!g_rm_trying && g_rm.k == 0, "a proven one stays proven: %s", fs_get(REC));
     rate_image(); start(0); rm_wanted(1); rm_wanted(0); CHECK(!g_writes, "off: no record");
 }
@@ -1255,7 +1274,14 @@ for name, a, b in (
     ("other_none", "if (mode != RM_HALF && r->pick == k && (r->ok & 1) &&", "if (0 &&"),
     ("menu_watch", "(g_rm.result < 0 || !firm)", "(g_rm.result < 0)"),
     ("menu_fault", "if (r->open >= 0) g_rm_trying = !firm;", ""),
-    ("menu_two", "(firm ? 2 : *died ? 1 : 3)", "(proven ? 2 : *died ? 1 : 3)"),
+    ("menu_two", ": firm ? 2 : *died ? 1 : 3)", ": proven ? 2 : *died ? 1 : 3)"),
+    ("early_dies", "const int early = !crash && !r->seen;", "const int early = 0;"),
+    ("early_ever", "(early ? proven ? 3 : 2 :", "(early ? 99 :"),
+    ("early_proven", "(early ? proven ? 3 : 2 :", "(early ? 2 :"),
+    ("black", "{ r->seen = 3; rm_save(); }", "{ }"),
+    ("black_slow", "!was || was == 3 || s == 0", "!was || (was != 3 && s == 0)"),
+    ("forget", "for (int i = 0; i < g_rm.n && g_title_upgraded; i++) forgot", "for (int i = 0; i < 0; i++) forgot"),
+    ("forget_all", "if (r->tried[i].why & 1) { r->tried[n].k", "if (0) { r->tried[n].k"),
     ("menu_pick", "if (!(r->ok & 0x1E)) { r->pick = -1; r->ok = 0; }", ""),
     ("menu_blame", "        proven = rm_firm(r, k, r->mode);\n", ""),
     ("menu_size", "if (!seen && r->pick == k && (r->ok & 1) && !rm_proven(r, k, mode)) { r->again = 0; return; }", ""),

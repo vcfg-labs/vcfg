@@ -145,6 +145,7 @@ static off_t sceKernelLseek(int fd, off_t at, int how) { return -1; }
 static OrbisPthread scePthreadSelf(void) { void *p; __asm__ volatile("movq %%gs:0x30, %0" : "=r"(p)); return p; }
 static int scePthreadGetname(OrbisPthread t, char *n) { n[0] = 0; return 0; }
 static uint64_t g_now = 1000000;
+static uint64_t g_boot_t0; static int g_title_upgraded;
 static uint64_t sceKernelGetProcessTime(void) { return g_now; }
 static int vcfg_va_readable(uintptr_t va, size_t len) { return va >= (uintptr_t)g_img && va + len <= (uintptr_t)g_img + IEND; }
 static int g_talk;
@@ -376,7 +377,9 @@ static void start2(int on, int mode)          /* plugin_load */
 {
     reset();
     g_cfg.uncap_auto = on; g_cfg.render_mode = mode;
+    g_boot_t0 = g_now;
     ua_last_start(); rm_last_start();
+    g_title_upgraded = 0;
     rs_boot(); uc_boot(); neo_boot(); ua_boot();
     CHECK(!g_unmarked, "changed without a mark on the disk: %s", fs_get(REC)); g_unmarked = 0;
 }
@@ -550,7 +553,7 @@ static void d_table(void)
     /* deaths: a crash report, no frame, frames that stop */
     for (int how = 0; how < 3; how++) {
         clean(3, 2); fs_put(CRASH, "an old one"); reference(); *(how == 0 ? &G.crash : how == 1 ? &G.hang : &G.stop) = 1;
-        start(); healers_armed(); CHECK(told() == 1 && !play(25), "it dies (%d)", how);
+        start(); healers_armed(); CHECK(told() == 1 && !play(45), "it dies (%d)", how);
         start(); CHECK(told() == 2 && now().why[0] == UA_DIED, "after death %d: %s", how, fs_get(REC)); self_healers("death on trial", 0);
         long long counted; mem_strike_parse(fs_get(LOG_DIR "/memstrike-TITLE00001.ini"), &counted); CHECK(counted == fs_find(CRASH)->mtime, "the crash report counts as seen");
         play(60); CHECK(now().pick == 1, "and on: %s", fs_get(REC));
@@ -595,7 +598,7 @@ static void e_record(void)
         snprintf(t, sizeof(t), "%s%s", good, good); size_t n = strlen(t);
         for (int j = 0; j <= rand() % 4; j++) t[(size_t)rand() % n] = (char)(1 + rand() % 255);
         UaRec r[UA_LINES]; int m = ua_read(t, g_title_id, r);
-        for (int j = 0; j < m; j++) CHECK(r[j].pick >= -1 && r[j].pick < UA_ALL && r[j].open >= -1 && r[j].open < UA_ALL && r[j].ref >= 0 && r[j].ref <= UA_MOST && (!r[j].ref || (r[j].w > 0 && r[j].h > 0)) && r[j].seen <= 4 && r[j].sure <= 1 && r[j].fast <= 1 && r[j].why[0] <= UA_WHY, "damaged copy %d", i);
+        for (int j = 0; j < m; j++) CHECK(r[j].pick >= -1 && r[j].pick < UA_ALL && r[j].open >= -1 && r[j].open < UA_ALL && r[j].ref >= 0 && r[j].ref <= UA_MOST && (!r[j].ref || (r[j].w > 0 && r[j].h > 0)) && r[j].seen <= 5 && r[j].sure <= 1 && r[j].fast <= 1 && r[j].why[0] <= UA_WHY, "damaged copy %d", i);
         if (i < 600) { fs_put(REC, t); start(); CHECK(!touched() || g_ua.k >= 0, "damaged copy %d", i); }
     }
     snprintf(g_title_id, sizeof(g_title_id), "TITLE00002"); snprintf(t, sizeof(t), LOG_DIR "/uncap-%s.txt", g_title_id);
@@ -629,16 +632,16 @@ static void f_power(void)
                 }
             }
             over = !went; g_cut = 0;
-            /* a start that lost its power before its frames were noted counts as dead. With the one that did die that makes two: the end */
+            /* a start that lost its power before its frames were noted gets another try, so no search ends by it */
             const UaRec r = now();
             int dead = 0;
             for (int k = 0; k < UA_CANDS; k++) dead += (r.why[k] & UA_DIED) != 0;
             early += r.pick != 2;
-            CHECK(r.pick == 2 || (went && r.none && dead == 2), "the power went at write %d%s: %s", cut, half ? ", in the middle" : "", fs_get(REC));
+            CHECK(r.pick == 2 && dead == 1, "the power went at write %d%s: %s", cut, half ? ", in the middle" : "", fs_get(REC));
             start(); CHECK(!touched() == !!r.none, "cut %d: and stays so", cut);
         }
-    CHECK(cuts > 30, "%d writes", cuts); /* only where the note "frames" gets lost: its 4 disk operations, in 2 ways, on the 2 candidates that do not die by themselves */
-    CHECK(early == 4 * 2 * 2, "%d searches ended early", early); printf("  power lost at %d writes, %d searches ended early by it\n", cuts, early);
+    CHECK(cuts > 30, "%d writes", cuts); 
+    CHECK(early == 0, "%d searches ended early", early); printf("  power lost at %d writes, %d searches ended early by it\n", cuts, early);
 }
 static void g_others(void)
 {
@@ -924,12 +927,12 @@ static void j_engine(void)
         if (dies) { fs_put(CRASH, "a"); start(); CHECK(!now().why[0] && !now().again && told() == 1, "not its fault: %s", fs_get(REC)); continue; }
         g_rm_trying = 0; gsecs(3); CHECK(now().open == 0, "marked again: %s", fs_get(REC)); gsecs(15); CHECK(now().pick == 0, "and judged: %s", fs_get(REC));
     }
-    /* the player starts the game again in front of the first frame: no death. Behind frames that have stopped it stays one */
+    /* the player starts the game again in front of the first frame: no death, by the menu or by closing it. Behind frames that have stopped it stays one */
     for (int how = 0; how < 3; how++) {
         clean(3, 1); reference(); start(); CHECK(told() == 1 && now().open == 0 && now().seen == 0, "on trial, no frame yet: %s", fs_get(REC)); const int w = g_writes;
         if (how == 0) { ua_restarts(); CHECK(g_writes == w + 1 && now().seen == 1, "told: %s", fs_get(REC)); ua_restarts(); CHECK(g_writes == w + 1, "once"); }
         if (how == 2) { g_ua.r->seen = 2; ua_save(); ua_restarts(); }
-        start(); CHECK(how ? now().why[0] == UA_DIED && told() == 2 : !now().why[0] && now().again == 1 && told() == 1, "how %d: %s", how, fs_get(REC));
+        start(); CHECK(how == 2 ? now().why[0] == UA_DIED && told() == 2 : !now().why[0] && now().again == 1 && told() == 1, "how %d: %s", how, fs_get(REC));
     }
     clean(3, 1); start(); ua_restarts(); start2(0, 0); ua_restarts(); CHECK(!g_writes, "nothing on trial: %s", fs_get(REC));
     /* the size is not decided yet, and the rate has told already: the record is written once, not every second */
@@ -998,12 +1001,33 @@ static void l_flip(void)
     clean(3, 1); g_game_flip_rate = 1; start(); secs(9, 30); CHECK(row_ok(1, "measuring the game, play on a minute"), "the search"); play(60); start(); CHECK(told() == 1, "and its trial"); secs(9, 60); CHECK(g_ua_trying && row_ok(1, "testing, play on for about a minute"), "60 fps in a menu is no verdict"); play(60); CHECK(now().pick == 0 && row_ok(1, ON), "%s", fs_get(REC));
 }
 
+/* a start closed before its first frame is no death; a black screen of 40 s is one; an update of the plugin asks again; a pause always ends */
+static void m_early(void)
+{
+    clean(3, 1); reference(); start(); play(60); CHECK(now().pick == 0, "works: %s", fs_get(REC));
+    for (int i = 0; i < 2; i++) { start(); play(1); CHECK(!now().seen, "no frame yet"); }
+    start(); CHECK(now().pick == 0 && told() == 1, "a proven one, closed early twice: %s", fs_get(REC)); play(60);
+    start(); CHECK(now().again == 0 && told() == 1, "played again");
+    clean(3, 1); reference(); start(); play(1); start(); CHECK(told() == 1 && now().again == 1, "on trial: once more: %s", fs_get(REC)); play(1);
+    start(); CHECK(told() == 2 && now().why[0] == UA_DIED, "twice in a row: it may die without a word: %s", fs_get(REC));
+    g_title_upgraded = 1; start(); CHECK(!now().why[0] && !now().none, "another version of the plugin asks again: %s", fs_get(REC));
+    clean(3, 2); G.hang = 1; reference(); start(); CHECK(told() == 1, "on trial"); play(39); CHECK(!now().seen, "39 s"); play(3); CHECK(now().seen == 5, "black: %s", fs_get(REC));
+    start(); CHECK(told() == 2 && now().why[0] == UA_DIED, "a black screen costs it at once: %s", fs_get(REC));
+    int stuck = 0;
+    for (int menu = 0; menu < 60; menu++) {   /* the engine's variables are never found, and that is said in the second a pause begins */
+        egame(0, 2, 5000.0f); gpu(262, 59); estart(1, 0);
+        g_td = 50; Q.rate = 600; eplay(menu); Q.rate = 0; g_td = 900; eplay(400);
+        int held = 0; for (int i = 0; i < 100; i++) { eplay(1); held += g_fg60_hold != 0; }
+        stuck += held == 100;
+    }
+    CHECK(!stuck, "generation is held for good in %d of 60 starts", stuck);
+}
 int main(int argc, char **argv)
 {
     g_talk = argc > 1 && argv[1][0] == 'v';
     g_img = VirtualAlloc(0, IEND + 0x10000, 0x3000, 4);
     srand(1);
-    a_rule(); b_off(); c_first(); d_table(); e_record(); f_power(); g_others(); i_full(); j_engine(); k_sizes(); h_menu(); l_flip();
+    a_rule(); b_off(); c_first(); d_table(); e_record(); f_power(); g_others(); i_full(); j_engine(); k_sizes(); h_menu(); l_flip(); m_early();
     printf("%d failures\n", bad);
     return bad != 0;
 }
@@ -1052,8 +1076,13 @@ M = (
     ("frame900", "u", "#define UA_SHOWN 900u", "#define UA_SHOWN 700u"),
     ("dead", "u", "#define UA_MAX_DEAD 2", "#define UA_MAX_DEAD 3"),
     ("short", "u", "#define UA_MAX_SHORT 3", "#define UA_MAX_SHORT 4"),
-    ("proven2", "u", "(proven ? 2 : *died", "(proven ? 3 : *died"),
-    ("proven1", "u", "(proven ? 2 : *died", "(proven ? 1 : *died"),
+    ("proven2", "u", ": proven ? 2 : *died", ": proven ? 3 : *died"),
+    ("early_dies", "u", "const int early = !crash && !r->seen;", "const int early = 0;"),
+    ("early_ever", "u", "(early ? proven ? 3 : 2 :", "(early ? 99 :"),
+    ("black", "u", "{ r->seen = 5; ua_save(); }", "{ }"),
+    ("forget", "u", "for (int i = 0; i < g_ua.n && g_title_upgraded; i++) forgot", "for (int i = 0; i < 0; i++) forgot"),
+    ("none_paused", "u", "if (r->none) { if (g_ua.look.run) ua_afresh(); return; }", "if (r->none) return;"),
+    ("proven1", "u", ": proven ? 2 : *died", ": proven ? 1 : *died"),
     ("scanout", "u", "if (so_w > (uint32_t)r->w + 15u || so_h > (uint32_t)r->h + 15u || ", "if ("),
     ("target", "u", "(draws >= 128u && (t_w > w + 16u || t_h > h + 16u))", "0"),
     ("size_last", "u", "if (r->why[k] & UA_SIZE) return;", ""),

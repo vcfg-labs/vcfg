@@ -4193,6 +4193,7 @@ static int classic_memo_res_gt1080(const char *line, int neo)
 
 // Clear stale adapt-<TITLE>.ini / safe-<TITLE>.state / safe-<TITLE>.boot when the plugin version changes so games
 // that hit a boot issue on an older version automatically get a clean run under the new version.
+static int g_title_upgraded;   // this start is the first one under this version of the plugin (render_mode.h, uncap_auto.h)
 static void check_title_version_upgrade(void)
 {
     if (!g_title_id[0] || strncmp(g_title_id, "CUSA", 4) != 0) return;
@@ -4207,6 +4208,7 @@ static void check_title_version_upgrade(void)
             if (strcmp(buf, VCFG_TRACE_VERSION) == 0) return;
         }
     }
+    g_title_upgraded = 1;
     char p[96];
     {   // a crash report of the old version is evidence, not state: keep it as .prev (boot_rotate_prev, like frame 120)
         char pp[104];

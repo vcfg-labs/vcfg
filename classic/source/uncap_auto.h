@@ -175,7 +175,7 @@ static int ua_read_line(const char **s, const char *title, UaRec *r)   // one li
             good = good && x && rm_int(v, 0, 9999, &r->w) && rm_int(x + 1, 0, 9999, &r->h) && (!r->ref || (r->w && r->h));
         } else if (!strcmp(k, "pick")) good = rm_int(v, -1, UA_ENGINE, &r->pick);
         else if (!strcmp(k, "open")) good = rm_int(v, -1, UA_ENGINE, &r->open);
-        else if (!strcmp(k, "seen")) good = rm_int(v, 0, 4, &r->seen);
+        else if (!strcmp(k, "seen")) good = rm_int(v, 0, 5, &r->seen);
         else if (!strcmp(k, "sure")) good = rm_int(v, 0, 1, &r->sure);
         else if (!strcmp(k, "again")) good = rm_int(v, 0, 99, &r->again);
         else if (!strcmp(k, "crash")) {
@@ -245,16 +245,24 @@ static void ua_out(UaRec *r, int k, int why)
 static int ua_settle(UaRec *r, int crash, int *died)
 {
     const int k = r->open, proven = k >= 0 && k == r->pick, out = k >= 0 && r->why[k];   // out: it had its verdict and the game went on with the change
-    *died = k >= 0 && (crash || r->seen == 0 || r->seen == 2);
+    const int early = !crash && !r->seen;   // as in rm_settle: closed by the player, or dead without a word. 5 = no frame for RM_BLACK_US
+    *died = k >= 0 && (crash || r->seen == 0 || r->seen == 2 || r->seen == 5);
     if (k < 0) return 0;
     r->open = -1;
     if (!*died && (out || (proven && r->seen != 3))) { r->again = 0; return UA_CLOSED; }
     if (!*died && (r->seen == 4 || (k == UA_ENGINE && !proven))) return UA_AGAIN;   // the places wait for the engine: a game it holds above 30 shows them no limit
-    if (!out && ++r->again < (proven ? 2 : *died ? 1 : UA_MAX_SHORT)) return UA_AGAIN;
+    if (!out && ++r->again < (early ? proven ? 3 : 2 : proven ? 2 : *died ? 1 : UA_MAX_SHORT)) return UA_AGAIN;
     r->again = 0;
     if (proven) r->pick = -1;
     ua_out(r, k, *died ? UA_DIED : proven ? UA_NO : UA_SHORT);
     return UA_REFUSED;
+}
+static int ua_forget(UaRec *r)   // another version of the plugin: as rm_forget
+{
+    int was = r->none;
+    for (int k = 0; k < UA_ALL; k++) { was |= r->why[k] & UA_DIED; r->why[k] &= (uint8_t)~UA_DIED; }
+    r->none = 0;
+    return was != 0;
 }
 static void ua_second(UaRate *s, uint32_t flips, uint64_t now, int blind, int paused, int lim)   // one second more; blind = its rate says nothing about the game; paused = it is judged by itself, not in the mean; lim = the limit, 300 = 30 fps
 {
@@ -375,13 +383,16 @@ static void ua_last_start(void)
     if (!mem_read_text(p, t, sizeof(t))) return;
     g_ua.n = ua_read(t, g_title_id, g_ua.rec);
     const long long sig = rm_crash_sig();
+    int forgot = 0;
+    for (int i = 0; i < g_ua.n && g_title_upgraded; i++) forgot += ua_forget(&g_ua.rec[i]);
+    if (forgot) { STAGE("UNCAP AUTO: another version of the plugin: what failed may be tried again"); ua_save(); }
     for (int i = 0; i < g_ua.n; i++) {
         UaRec *r = &g_ua.rec[i];
         const int k = r->open, seen = r->seen, crash = sig && sig != r->crash, proven = k >= 0 && k == r->pick;
         int died;
         const int s = ua_settle(r, crash, &died);
         if (!s) continue;
-        STAGE("UNCAP AUTO: the last start with candidate %d (%s): %s%s -> %s", k, proven ? "proven" : "on trial", seen == 0 ? "no frame shown" : seen == 1 ? "frames shown" : seen == 2 ? "frames had stopped" : seen == 3 ? "held at 30" : "the GPU was full",
+        STAGE("UNCAP AUTO: the last start with candidate %d (%s): %s%s -> %s", k, proven ? "proven" : "on trial", seen == 0 ? "ended before a frame" : seen == 5 ? "no frame for 40 s" : seen == 1 ? "frames shown" : seen == 2 ? "frames had stopped" : seen == 3 ? "held at 30" : "the GPU was full",
               crash ? ", crash report" : "", s == UA_CLOSED ? "nothing against it" : s == UA_AGAIN ? "one more try" : "not used again");
         if (died && !proven) { rm_blame(); g_rm_excused = 1; }   // neither frame generation nor a proven render size
         ua_save();
@@ -631,7 +642,7 @@ static void ua_io_tick(uint64_t now)   // io thread, once a second; in a pause e
     g_ua.held = held;
     ua_second(&g_ua.rate, flips, now, blind, g_ua.look.run > 0, lim);
     if (k < 0) {   // the start without a change
-        if (r->none) return;
+        if (r->none) { if (g_ua.look.run) ua_afresh(); return; }   // a pause that has begun ends: nobody waits for its answer any more
         const int small = g_rm.k >= 0;   // render_mode.h has made a scan-out of 1920x1080 smaller
         const int ow = small ? 1920 : (int)g_ups.own_w, oh = small ? 1080 : (int)g_ups.own_h, open = g_ua.engine && !real && !r->why[UA_ENGINE] && r->pick < 0;
         const int other = open && !ua_engine_bound() && g_uc_state == 2 && g_ua.rate.cap >= UA_REF_S;   // at 30, and the engine does not limit it
@@ -653,10 +664,11 @@ static void ua_io_tick(uint64_t now)   // io thread, once a second; in a pause e
            !r->ref ? "not held at 30 so far, looking on" : ua_next(r, g_ua.cands, g_ua.engine) == UA_ENGINE ? "it is held there, the engine's limit is tried now" : "it is held at 30, the next start tries", kept ? "" : " (NOT saved)");
         return;
     }
+    if (flips < INJECT_AFTER_FLIPS && r->open >= 0 && !r->seen && sceKernelGetProcessTime() - g_boot_t0 >= RM_BLACK_US) { r->seen = 5; ua_save(); }
     if (flips >= INJECT_AFTER_FLIPS && (g_ua_trying || flips < UA_SHOWN || !r->seen)) {
         const int was = r->seen, s = beta_watch_tick(&g_ua.watch, flips);
         if (s == 1) r->seen = 2;
-        else if (!was || s == 0) r->seen = 1;
+        else if (!was || was == 5 || s == 0) r->seen = 1;
         if (r->seen != was) ua_save();
     }
     const UaLook *l = &g_ua.look;
