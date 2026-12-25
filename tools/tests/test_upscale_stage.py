@@ -50,7 +50,8 @@ static struct { int upscaler, framegen, render_mode; } g_cfg = { 1, 1, 0 };
 #define LOG_DIR "/x"
 #define GV_MAXE 24
 #define INJECT_AFTER_FLIPS 120
-#define STAGE(...) (g_stage++)
+static char g_last[256];
+#define STAGE(...) (g_stage++, (void)snprintf(g_last, sizeof(g_last), __VA_ARGS__))
 #define lg(...) ((void)0)
 typedef struct { uint32_t format, tilingMode, aspectRatio, width, height, pitchInPixel, option, r0; uint64_t r1; } VoAttr;
 typedef struct { uint64_t count, processTime, tsc; int64_t flipArg; uint64_t submitTsc, r0; int32_t gcQueueNum, flipPendingNum, currentBuffer; } VoFlipStatus;
@@ -70,7 +71,10 @@ static int32_t sceKernelAllocateDirectMemory(long s, long e, size_t n, size_t a,
 static int32_t sceKernelMapDirectMemory(void **m, size_t n, int pr, int fl, long p, size_t a) { *m = calloc(1, n + 0x200000); *m = (void *)(((uintptr_t)*m + 0x1FFFFF) & ~(uintptr_t)0x1FFFFF); return 0; }
 static int32_t sceKernelReleaseDirectMemory(long p, size_t n) { f_alloc--; return 0; }
 static int32_t sceKernelMunmap(void *m, size_t n) { return 0; }
-static void *alloc_flex_gpu(size_t n, size_t a) { void *m = calloc(1, n + a); return (void *)(((uintptr_t)m + a - 1) & ~(uintptr_t)(a - 1)); }
+#define FLEX_GPU_MAX 8
+static struct { void *aligned_va; } g_flex_gpu_slots[FLEX_GPU_MAX];
+static uint8_t f_fx[64]; static int f_fx_on, f_fx_n, f_fx_ok = 1; static size_t f_fx_sz;   /* the probe's block */
+static void *alloc_flex_gpu(size_t n, size_t a) { if (f_fx_on) { if (!f_fx_ok || a != 0x200000u) return NULL; f_fx_n++; f_fx_sz = n; return f_fx; } void *m = calloc(1, n + a); return (void *)(((uintptr_t)m + a - 1) & ~(uintptr_t)(a - 1)); }
 static uint64_t sceKernelGetProcessTime(void) { return f_now; }
 static const char *f_uns; static uint32_t f_scene;   /* UNSCALE: the text of its flag, NULL = no file; the scene the scan sees */
 static uint32_t gv_scene_wh(void) { return f_scene; }
@@ -79,7 +83,7 @@ static void gv_set_own(void *const *b, uint32_t n) { f_nown = n; for (uint32_t i
 static int gv_own_read(void) { return f_own_read; }
 static uint32_t g_vo_submit_flips; static int f_mode; static int rm_now(void) { return f_mode; }   /* the render mode the game draws at now */
 static const char *f_shp;
-static int sceKernelOpen(const char *p, int f, int m) { if (strstr(p, "/unscale")) return f_uns ? 6 : -1; if (strstr(p, "/sharpen")) return f_shp ? 7 : -1; return f_file ? 5 : -1; }
+static int f_fxp; static int sceKernelOpen(const char *p, int f, int m) { if (strstr(p, "/unscale")) return f_uns ? 6 : -1; if (strstr(p, "/sharpen")) return f_shp ? 7 : -1; if (strstr(p, "/flexprobe")) return f_fxp ? 8 : -1; return f_file ? 5 : -1; }
 static long sceKernelRead(int fd, void *b, size_t n) { if (fd == 6) { memcpy(b, f_uns, strlen(f_uns)); return (long)strlen(f_uns); } if (fd == 7) { memcpy(b, f_shp, strlen(f_shp)); return (long)strlen(f_shp); } size_t l = strlen(f_text); memcpy(b, f_text, l); return (long)l; }
 static void sceKernelClose(int fd) { }
 static int dcb_mem_ok(uintptr_t a, size_t n) { return 1; }
@@ -103,7 +107,8 @@ static int g_canvas_mode, g_cv_lite, g_ups_pool_want; static uint32_t g_cv_np, g
 static int f_unreg, f_unreg_rc, f_dm_n; static uint8_t f_dm[64]; static int32_t (*f_unrule)(int32_t slot);
 static int32_t sceVideoOutUnregisterBuffers(int32_t h, int32_t slot) { f_unreg++; return f_unrule ? f_unrule(slot) : f_unreg_rc; }
 static void *alloc_dm_range(long s, long e, size_t n, size_t a, int t, long *p) { if (f_free < n || t != 3) return NULL; f_dm_n++; f_free -= n; *p = 0x100000; return f_dm; }
-static void free_dm_block(void **m, long *p, size_t *n, const char *tag) { f_dm_n--; f_free += *n; *m = NULL; }
+static void free_flex(size_t n);
+static void free_dm_block(void **m, long *p, size_t *n, const char *tag) { if (*p < 0) free_flex(*n); else { f_dm_n--; f_free += *n; } *m = NULL; *p = 0; *n = 0; }
 #define VCFG_DEV_REMOTE 1
 #include "fg8_table_min.h"
 #include "pool_min.h"
@@ -129,19 +134,24 @@ static int32_t rule(int32_t start, void *const *ad, int32_t n, const VoAttr *a) 
 static int32_t none(int32_t start, void *const *ad, int32_t n, const VoAttr *a) { return (int32_t)0x80290005; }
 static int32_t full(int32_t start, void *const *ad, int32_t n, const VoAttr *a) { return (int32_t)0x80290010; }
 /* VideoOut with its sixteen indices and four sets, for the probe */
+static int f_fx_no;
 static void *vo_at[16]; static int vo_set[16], vo_low, vo_bad; static uint32_t vo_calls;
 static size_t g_have;
 static int32_t vo_reg(int32_t start, void *const *ad, int32_t n, const VoAttr *a) {
     int s = 0; vo_calls++;
     if (n != 1 || start < vo_low) vo_bad++;                     /* the game's own indices are never named */
     if (ad[0] == f_dm && f_dm_n != 1) vo_bad++;                 /* only while it is allocated */
-    if (ad[0] != f_dm && (size_t)a->pitchInPixel * ((a->height + 63) & ~63) * 4 > g_have) vo_bad++;
+    if (ad[0] != f_dm && ad[0] != f_fx && (size_t)a->pitchInPixel * ((a->height + 63) & ~63) * 4 > g_have) vo_bad++;
+    if (ad[0] == f_fx) { if (f_fx_n != 1) vo_bad++; if (f_fx_no) return (int32_t)0x80290013; }
     if (vo_at[start]) return (int32_t)0x80290010;
     int32_t r = rule(start, ad, n, a); if (r < 0) return r;
     for (int i = 0; i < 16; i++) if (vo_at[i] && vo_set[i] >= s) s = vo_set[i] + 1;
     if (s > 3) return (int32_t)0x8029000F;
     vo_at[start] = ad[0]; vo_set[start] = s; return s; }
-static int32_t vo_unreg(int32_t slot) { int k = 0; if (f_unreg_rc) return f_unreg_rc; for (int i = 0; i < 16; i++) if (vo_at[i] && vo_set[i] == slot) { vo_at[i] = NULL; k = 1; } return k ? 0 : -1; }
+static int f_fx_keep;
+static int32_t ours(int32_t start, void *const *ad, int32_t n, const VoAttr *a) { if (ad[0] != f_dm && ad[0] != f_fx) return (int32_t)0x80290005; g_have = (size_t)-1; return vo_reg(start, ad, n, a); }
+static void free_flex(size_t n) { f_fx_n--; if (n != f_fx_sz) vo_bad++; }
+static int32_t vo_unreg(int32_t slot) { int k = 0; if (f_unreg_rc) return f_unreg_rc; if (f_fx_keep && vo_at[15] == f_fx) return -1; for (int i = 0; i < 16; i++) if (vo_at[i] && vo_set[i] == slot) { vo_at[i] = NULL; k = 1; } return k ? 0 : -1; }
 int main(int argc, char **argv)
 {
     int mode = atoi(argv[1]);
@@ -509,7 +519,20 @@ int main(int argc, char **argv)
         VO(full1080, 0x800000); vo_at[15] = gb[1]; vo_set[15] = 1; vop_run(7, 3, gb[0], &full1080); ck(vo_calls == (uint32_t)nl + 2 && vo_at[15] == gb[1] && CLEAN(1), "probe, index 15 taken: the next one, the other set stays");
         VO(full1080, 0x800000); f_unreg_rc = -1; vop_run(7, 3, gb[0], &full1080); ck(vo_calls == 1 && g_stage == 3, "probe, a set that cannot be taken back: stops at once"); f_unreg_rc = 0;
         VO(full1080, 0x800000); f_rule = none; vop_run(7, 3, gb[0], &full1080); ck(f_dm_n == 0 && f_unreg == 0 && g_stage == 4, "probe, the control refused twice: stops, memory given back");
-        f_file = 1; VO(full1080, 0x800000); vop_note(7, gad, 3, &full1080); { uint32_t c0 = vo_calls; vop_note(7, gad, 3, &full1080); ck(c0 == (uint32_t)nl + 1 && vo_calls == c0, "probe: once per launch"); }
+        /* FLEXPROBE: the control, then one buffer in FlexibleMemory */
+        f_file = 0; f_flex = 0x800000u + 0x200000u + 0x1000000u; f_dm_n = 0; f_fx_on = 1;
+#define FX(k) (CLEAN(k) && !f_fx_n)
+        VO(full1080, 0); fxp_run(7, 3, gb[0], &full1080); ck(vo_calls == 2 && f_unreg == 2 && f_fx_sz == 0x800000 && FX(0) && strstr(g_last, "TAKES"), "flexprobe, taken: one control, one answer, nothing left");
+        f_fx_no = 1; VO(full1080, 0); fxp_run(7, 3, gb[0], &full1080); ck(vo_calls == 2 && f_unreg == 1 && FX(0) && strstr(g_last, "REFUSES") && strstr(g_last, "80290013"), "flexprobe, refused: said with the code, memory given back"); f_fx_no = 0;
+        f_flex--; VO(full1080, 0); fxp_run(7, 3, gb[0], &full1080); ck(vo_calls == 1 && FX(0) && strstr(g_last, "no answer"), "flexprobe, the game would keep under 16 MB: no try"); f_flex++;
+        f_fx_ok = 0; VO(full1080, 0); fxp_run(7, 3, gb[0], &full1080); ck(vo_calls == 1 && FX(0) && strstr(g_last, "no answer"), "flexprobe, no block: no try"); f_fx_ok = 1;
+        VO(full1080, 0x800000); f_rule = none; fxp_run(7, 3, gb[0], &full1080); ck(!f_unreg && FX(0) && f_free == 0x800000 && strstr(g_last, "no answer"), "flexprobe, the control refused twice: no answer, memory given back");
+        VO(full1080, 0x800000); g_have = 0; f_rule = ours; fxp_run(7, 3, gb[0], &full1080); ck(vo_calls == 2 && f_fx_sz == 0x800000 && !f_dm_n && !f_fx_n && f_free == 0x800000 && strstr(g_last, "TAKES"), "flexprobe, the control only in our memory: that is given back first, then the answer");
+        for (int i = 0; i < FLEX_GPU_MAX; i++) g_flex_gpu_slots[i].aligned_va = gb[0];
+        VO(full1080, 0); fxp_run(7, 3, gb[0], &full1080); ck(!vo_calls && FX(0) && strstr(g_last, "no answer"), "flexprobe, no slot free: no try"); memset(g_flex_gpu_slots, 0, sizeof(g_flex_gpu_slots));
+        { VoAttr wide = full1080; wide.format = 0xC1060000u; VO(full1080, 0); fxp_run(7, 3, gb[0], &wide); ck(!vo_calls && FX(0) && strstr(g_last, "no answer"), "flexprobe, a 64-bit format: no try"); }
+        f_file = f_fxp = 1; VO(full1080, 0x800000); vop_note(7, gad, 3, &full1080); { uint32_t c0 = vo_calls; vop_note(7, gad, 3, &full1080); ck(c0 == (uint32_t)nl + 3 && f_fx_sz == 0x800000 && FX(0) && vo_calls == c0, "both flags: both probes, once per launch"); } f_file = f_fxp = 0;
+        VO(full1080, 0); f_fx_keep = 1; fxp_run(7, 3, gb[0], &full1080); ck(f_fx_n == 1 && vo_at[15] == f_fx, "flexprobe, a set that cannot be taken back: its memory stays"); f_fx_keep = 0; f_fx_n = 0; f_fx_on = 0;
         f_rule = NULL; f_unrule = NULL; return bad; }
     if (mode == 5) {   /* the place in the pool: the groups and views of the console logs */
         static const uint64_t grp[NP_NG] = { 10813440, 4849664, 8388608, 327680, 524288 }, view[3] = { 0x2049a8000ull, 0x212484000ull, 0x200000000ull };

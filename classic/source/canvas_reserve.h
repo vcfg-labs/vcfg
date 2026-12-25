@@ -21,6 +21,7 @@ typedef struct {
     int seen, bad, open;             // frame 120 came; crashes in a row where it has worked; a start with it has begun
     long long crash;                 // the report that was there then
 } CrMemo;
+static int g_cr_next = 0;   // a refusal of this start was left to the next one (cr_on_refuse returned 1)
 static CrMemo g_cr;
 static int g_cr_may;                 // plugin_load: this start is no passive and no classic one by its settings
 static int g_cr_over;                // this start has nothing more to say
@@ -109,13 +110,13 @@ static int cr_on_refuse(const char *why)
         STAGE("canvas reserve: frame %u refused %s with 0x%x bytes less told to the game (%u answers) -> not again in this version", g_flips, why, CV_BOOT_RESERVE, g_cv_boot_reserve_n);
     } else if (st == CR_WAIT) {
         STAGE("canvas reserve: frame %u refused %s, this start did without the room -> the next one keeps it", g_flips, why);
-        return 1;
+        return g_cr_next = 1;
     } else if (st == CR_WRITE) {
         const CrMemo m = { 0 };
         if (!cr_save(&m)) return 0;
         STAGE("canvas reserve: frame %u refused %s, the game took all but the 8 MB it was not told of (%u answers) -> canvres-%s.txt: the next start keeps 0x%x for the canvas",
               g_flips, why, g_avail_reserve_n, g_title_id, CV_BOOT_RESERVE);
-        return 1;
+        return g_cr_next = 1;
     }
     return 0;
 }

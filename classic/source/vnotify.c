@@ -226,7 +226,12 @@ size_t vn_format(char *out, size_t cap, uint32_t kind, uint32_t a, uint32_t b, c
         default: snprintf(t, sizeof(t), "VCFG: PS4 Pro - FG off"); break;
         }
         break;
-    case VN_NP_OFF:        snprintf(t, sizeof(t), "VCFG: memory pool off - turn on GoldHEN BinLoader (port 9090)"); break;
+    case VN_NP_OFF:        // a = 1: no FG in this launch for want of memory, a restart tries again; 2: the next starts would not
+                           // (memo_retry pause), the launcher's RETRY clears that. main.c np_loader_notice limits the count
+        snprintf(t, sizeof(t), a == 2u ? "VCFG: TURN ON BINLOADER in GoldHEN, then VCFG launcher > 05 DEV > R3 RETRY"
+                             : a ? "VCFG: TURN ON BINLOADER: Settings > GoldHEN > Server Settings. Then restart game"
+                                 : "VCFG: Turn on BinLoader for FG memory: Settings > GoldHEN > Server Settings");
+        break;
     case VN_UPD:           snprintf(t, sizeof(t), "VCFG: update may be available (%s) - open the launcher", s && s[0] ? s : "new"); break;
     case VN_CAM_LOST:      snprintf(t, sizeof(t), "VCFG: camera motion off for this session - standard frames"); break;
     case VN_NO_MENU:       snprintf(t, sizeof(t), "VCFG: no menu in this game (%.30s) - use the launcher", s ? s : "?"); break;
@@ -263,7 +268,7 @@ static volatile int g_vn_state = 0;   // 0 flag not read yet (events are queued)
 static int g_vn_all = 0;              // IO thread: vn_log_only kinds on the screen too
 
 static int vn_once(uint32_t k) { return k <= VN_INERT_OTHER || k == VN_SEARCH || k == VN_WALK_STUCK || k == VN_WALK_CHANGED ||
-                                        k == VN_CAM || k == VN_PRO || k == VN_LADDER_LATE60 || k == VN_NP_OFF || k == VN_UPD || k == VN_CAM_LOST || k == VN_NO_MENU || (k >= VN_NONE_TIME && k <= VN_NONE_CACHE) ||
+                                        k == VN_CAM || k == VN_PRO || k == VN_LADDER_LATE60 || k == VN_UPD || k == VN_CAM_LOST || k == VN_NO_MENU || (k >= VN_NONE_TIME && k <= VN_NONE_CACHE) ||
                                         (k >= VN_LADDER_CV_GAME && k <= VN_LADDER_SCAN_ONLY); }
 static uint64_t vn_gap(uint32_t k) { return k == VN_CAND ? VN_CAND_GAP_US : k == VN_LOST ? VN_LOST_GAP_US : 0; }
 

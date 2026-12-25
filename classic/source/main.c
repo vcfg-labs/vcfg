@@ -619,6 +619,8 @@ static uint64_t g_ts_pass[4], g_pp[10], g_ts_span = 0, g_ts_span_max = 0;
 static uint64_t g_pp_split[5];   // mode 8, per window: warp8 t2[4]..t2[5], rcas8+osd t2[5]..t2[7], pcopy8 t2[7]..t2[6],
                                  // rcas8 of the 1st mid t2[5]..t2[8], the rest (osd, 2nd mid) t2[8]..t2[7]
 static uint32_t g_pp_split_n = 0;
+static uint64_t g_pc_wait_sum = 0, g_pc_wait_max = 0;   // the present copy's wait for the flip (late_tail.h PC_TS_OFF), taken out of pcopy8
+static uint32_t g_pc_wait_n = 0;
 static uint64_t g_pp_g2[3];      // 2nd generated frame (two_mids): osd + flip wait t2[8]..t2[9], phase8 + warp8 t2[9]..t2[10],
 static uint32_t g_pp_g2_n = 0;   // rcas8 + osd t2[10]..t2[7]; frames that had it
 static uint32_t g_ts_span_n = 0;
@@ -3338,14 +3340,20 @@ static uint32_t build_dcb_flow8(uint32_t *p0, uint64_t P, uint64_t C, uint64_t M
     else { SET_PASS(g_sh8_off[5], WARP8_RSRC1, WARP8_RSRC2); }
     DISPATCH(wwx, wwy);
     PASS_BARRIER(); TS2(5);
+    // The present copy waits until its display buffer has left the screen. That wait is not GPU load, so it is timed apart.
+    for (int i = 0; i < 2; i++) *(volatile uint64_t *)(slotb + PC_TS_OFF + i * 8) = 0;
+#define PC_TS(off) do { uint64_t ap_ = (uint64_t)(uintptr_t)(slotb + (off)); \
+        *p++ = PKT3(0x47, 5, 0); *p++ = 0x00000528; *p++ = (uint32_t)ap_; *p++ = 0x60000000u | ((uint32_t)(ap_ >> 32) & 0xFFFFu); *p++ = 0; *p++ = 0; } while (0)
 #define EMIT_PCOPY8() do { \
         uint32_t *tb3 = (uint32_t *)(slotb + OSD_SLOT_OFF);   /* old text-grid OSD area, unused since the bitmap overlay */ \
         uint64_t tbl3 = (uint64_t)(uintptr_t)tb3; \
         fill_pcopy8_table(tb3, C, copy_dst, g_bw, g_bh, pitch, tidx, g_pcopy_dst_half16, g_pcopy_ycocg_mode); \
         if (copy_idx != 0xFFFFu) { \
+            if (g_pc_ts) PC_TS(PC_TS_OFF); \
             int32_t fr3 = insert_wait_flip_done(p, 7, vo_handle, copy_idx); \
             if (fr3 != 0) { p[0] = PKT3(0x10, 6, 0); for (int i = 1; i < 7; i++) p[i] = 0; } \
             p += 7; \
+            if (g_pc_ts) PC_TS(PC_TS_OFF + 8); \
         } \
         PASS_BARRIER(); \
         *p++ = PKT3(0x58, 6, 0); *p++ = 0x88400000; *p++ = 1; *p++ = 0; *p++ = 0; *p++ = 0; *p++ = 0x0A; /* inv scalar cache */ \
@@ -7247,20 +7255,34 @@ static int classic_memo_read(char *out, size_t cap)
 
 // The memo that plugin_load read, with another pool digit ('1': the retry is used up, '0': it is not). 1 = written
 static char g_memo_line[192];
+#ifdef VCFG_NETPOOL
+static int np_loader_gone(void);
+#endif
+static int g_memo_canvas_next = 0;   // the memo written in this launch: 1 the next start tries the canvas (left=0), -1 it boots classic
 static void classic_memo_write(const char *why, uint32_t fmt)
 {
+    int canvas_next = -1;
     char p[96], line[192];
     classic_memo_path(p, sizeof(p));
     const char *pool = "";
     char wait[40] = "";
     unsigned wl = gbm_wait_first(why ? why : "CANVAS LOWMEM");
     if (g_memo_wait && wl) {   // memo_retry: a failed retry keeps the doubled pause of its own memo
+        unsigned left;
         if (g_memo_retry == 2) wl = gbm_num(g_memo_line, " next=", wl);
-        snprintf(wait, sizeof(wait), " left=%u next=%u", wl, wl);
+        left = wl;
+#ifdef VCFG_NETPOOL
+        // the player is told to turn the BinLoader on and to restart (np_loader_notice): the next start has to try the
+        // canvas, not classic. Once: a retry that is refused again keeps its pause
+        if (!g_memo_retry && np_loader_gone() && strstr(why ? why : "CANVAS LOWMEM", "LOWMEM")) left = 0u;
+#endif
+        if (left == 0u) canvas_next = 1;
+        snprintf(wait, sizeof(wait), " left=%u next=%u", left, wl);
     }
 #ifdef VCFG_NETPOOL
     if (g_np_fb) pool = g_memo_retry || __atomic_load_n(&g_np.st, __ATOMIC_ACQUIRE) == NP_READY ? " pool=1" : " pool=0";
 #endif
+    g_memo_canvas_next = canvas_next;   // once: the IO thread reads it (np_loader_notice)
     int n = snprintf(line, sizeof(line),
                      "%s need=0x%zx free=0x%zx short=0x%zx (%u.%uMB)%s%s fmt=0x%08x %ux%u neo=%d\n",
                      why ? why : "CANVAS LOWMEM", g_cv_fail_need, g_cv_fail_free, g_cv_fail_short,
@@ -7305,6 +7327,9 @@ static void classic_memo_retry_check(void)
 #ifdef VCFG_NETPOOL
     if (!g_np_fb || !classic_memo_read(g_memo_line, sizeof(g_memo_line))) return;
     if (!gbm_memo_retry(g_memo_line, mem_on(MEM_SYSFLEX) && sfp_slow_asked() && sfp_ok_read())) return;   // the room for an own pool does not change
+    // a memo that asked for a try at once (left=0) gets its pause back first: a crash in this start must not bring the next try
+    unsigned next = gbm_num(g_memo_line, " next=", 0u);
+    if (next && gbm_num(g_memo_line, " left=", 1u) == 0u) classic_memo_wait_put(next, next);
     if (!classic_memo_mark('1')) return;   // cannot be marked: classic, or every start would retry
     g_memo_retry = g_np_retry = 1;
     STAGE("pool_fallback: classic-%s.auto was written without a pool and sysflex.ok says PASS -> this start tries the canvas "
@@ -7377,6 +7402,8 @@ static void classic_memo_res_check(void)
 }
 #else
 static void classic_memo_write(const char *why, uint32_t fmt) { (void)why; (void)fmt; }
+#define g_memo_canvas_next 0
+#define g_memo_wait 0
 #define classic_memo_res_check() ((void)0)
 #define classic_memo_retry_check() ((void)0)
 #define classic_memo_retry_done() ((void)0)
@@ -8167,6 +8194,18 @@ static void safe_try_activate(uint32_t handle)
 
 
 static uint64_t g_pace_next = 0;
+// The advice that goes with a memo written in this launch: classic 2.36 from the next start, or the canvas once more
+static const char *memo_next_name(void)
+{
+    return g_memo_canvas_next > 0 ? "canvas once more" : "classic 2.36";
+}
+static void memo_next_notice(uint32_t a, uint32_t fmt, const char *cf)
+{
+    if (g_memo_canvas_next <= 0) { vn_event_full(VN_LADDER_CLASSIC, a, fmt, cf); return; }
+    char r[96];
+    snprintf(r, sizeof(r), "%s RESTART", cf);
+    vn_event_full(VN_LADDER_SCAN_ONLY, a, fmt, r);
+}
 // BETAFIX4 A (busy_memo.h gbm_late_decide): a late60 start refused for memory writes the frame-120 fallback, so the next
 // start boots classic 2.36 (inert at 60 fps, FG at 30): classic-<title>.auto, netpool-<title>.nopool when the pool is
 // on (plugin_load then skips the pool: gbm_pool_yields), one notice. 1 = written (step4 then refuses as before).
@@ -8179,13 +8218,13 @@ static int late60_fallback_write(uint32_t fmt)
 #ifdef VCFG_NETPOOL
     if (g_np.on) { np_strike_write(GBM_LATE_WHY); nopool = 1; }
 #endif
-    STAGE("safe mode frame %u: late60 canvas failed (%s, short=0x%zx) -> wrote classic-%s.auto%s: classic 2.36 from the "
+    STAGE("safe mode frame %u: late60 canvas failed (%s, short=0x%zx) -> wrote classic-%s.auto%s: %s from the "
           "next start (inert at 60 fps, FG at 30); native + scan-only this launch", g_flips, g_cv_fail_tag, g_cv_fail_short,
-          g_title_id, nopool ? " + .nopool" : "");
+          g_title_id, nopool ? " + .nopool" : "", memo_next_name());
     lg("safe mode: frame %u late60 canvas failed (%s, need=0x%zx free=0x%zx short=0x%zx) -> classic-%s.auto%s written, "
-       "classic 2.36 from the next start\n", g_flips, g_cv_fail_tag, g_cv_fail_need, g_cv_fail_free, g_cv_fail_short,
-       g_title_id, nopool ? " + .nopool" : "");
-    vn_event_full(VN_LADDER_CLASSIC, g_cv_short_10th_mb, fmt, g_cv_fail_tag);
+       "%s from the next start\n", g_flips, g_cv_fail_tag, g_cv_fail_need, g_cv_fail_free, g_cv_fail_short,
+       g_title_id, nopool ? " + .nopool" : "", memo_next_name());
+    memo_next_notice(g_cv_short_10th_mb, fmt, g_cv_fail_tag);
     return 1;
 }
 // Refresh period for the pacers: the measured one (exact), or the rounded rate until the first window is measured.
@@ -8237,7 +8276,7 @@ static int cc_file(const char *name)
     return 1;
 }
 // monev and iolazy are on: 103 ms of CPU a second became 21..39 on the base console (CUSA08519, CUSA13801, 2026-12-25), 44 became 15 on a PS4 Pro
-// (pavivin, two titles), with the same frame rate, latency and missed refreshes. "0" in <cut>_<TITLE> switches one off.
+// (PS4 Pro, two titles), with the same frame rate, latency and missed refreshes. "0" in <cut>_<TITLE> switches one off.
 static int cc_cut(const char *name)
 {
     char p[64], c = '1';
@@ -10199,13 +10238,18 @@ static int fg_live_now(void)
 static int np_loader_gone(void) { return __atomic_load_n(&g_ph_d_noconn, __ATOMIC_ACQUIRE) != 0 && !g_sfp.src; }
 static void np_loader_notice(void)
 {
-    static int told = 0;
-    if (told || !np_loader_gone()) return;
-    if (g_np_fb && !__atomic_load_n(&g_fg_decided, __ATOMIC_ACQUIRE)) return;   // the canvas may not need that pool
-    told = 1;
-    lg("netpool: 127.0.0.1:%d (GoldHEN BinLoader) refused the connect -> no external memory pool in this launch; "
+    static int told = 0;   // 1 the general advice, 2 the one for a launch without FG: a late60 set-up can be refused after the first
+    if (told == 2 || !np_loader_gone()) return;
+    if (!__atomic_load_n(&g_fg_decided, __ATOMIC_ACQUIRE)) return;   // the canvas may not need that pool
+    int nofg = fg_live_now() == 0 && strstr(g_cv_fail_tag, "LOWMEM") != NULL;
+    if (told && !nofg) return;
+    // 1 = no FG for want of memory, the next start tries the canvas; 2 = the same after a retry: the pause has to be reset by hand
+    // The scanout reserve or the canvas reserve took the refusal: no classic memo was written, whatever memo_retry says
+    uint32_t a = !nofg ? 0u : g_ss_refused == 1 || g_cr_next ? 1u : g_memo_retry || !g_memo_wait || g_memo_canvas_next < 0 ? 2u : 1u;
+    if (!told) lg("netpool: 127.0.0.1:%d (GoldHEN BinLoader) refused the connect -> no external memory pool in this launch; "
        "player told to turn the BinLoader on\n", PH_D_PORT);
-    vn_event(VN_NP_OFF, 0, 0);
+    told = nofg ? 2 : 1;
+    vn_event(VN_NP_OFF, a, 0);
 }
 #endif
 
@@ -13401,10 +13445,10 @@ static void ladder_finish_frame120(uint32_t handle)
         if (g_cv_fail_short > 0u) {
             snprintf(why_buf, sizeof(why_buf),
                      "canvas failed (%s: need=0x%zx free=0x%zx short=0x%zx %u.%uMB, fmt=0x%x) -> classic-%s.auto written; native + "
-                     "scan-only this launch, restart the game for FG (classic 2.36)%s",
+                     "scan-only this launch, restart the game for FG (%s)%s",
                      cf, g_cv_fail_need, g_cv_fail_free, g_cv_fail_short,
-                     g_cv_short_10th_mb / 10u, g_cv_short_10th_mb % 10u, fmt, g_title_id, late);
-            vn_event_full(VN_LADDER_CLASSIC, g_cv_short_10th_mb, fmt, cf);
+                     g_cv_short_10th_mb / 10u, g_cv_short_10th_mb % 10u, fmt, g_title_id, memo_next_name(), late);
+            memo_next_notice(g_cv_short_10th_mb, fmt, cf);
         } else if (strstr(cf, "RES")) {
             snprintf(why_buf, sizeof(why_buf),
                      "canvas failed (%s: %ux%u fmt=0x%x) -> classic-%s.auto written; native + scan-only this launch, "
@@ -13414,9 +13458,9 @@ static void ladder_finish_frame120(uint32_t handle)
         } else {
             snprintf(why_buf, sizeof(why_buf),
                      "canvas failed (%s: fmt=0x%x %ux%u neo=%d) -> classic-%s.auto written; native + scan-only this launch, "
-                     "restart the game for FG (classic 2.36)%s",
-                     cf, fmt, g_bw, g_bh, (int)g_is_neo, g_title_id, late);
-            vn_event_full(VN_LADDER_CLASSIC, 0u, fmt, cf);
+                     "restart the game for FG (%s)%s",
+                     cf, fmt, g_bw, g_bh, (int)g_is_neo, g_title_id, memo_next_name(), late);
+            memo_next_notice(0u, fmt, cf);
         }
         why = why_buf;
     }
@@ -13954,6 +13998,7 @@ static int32_t flip_inner_ex(int has_wl, uint32_t workload, uint32_t count, void
                        (unsigned long long)*pl, ps[0], ps[1], ps[63], ps[255]);
                     g_pend_seq = 0;
                 }
+                g_pc_ts = !g_cc_quiet || g_log;   // the same condition as lgd()
                 if (g_inject_on >= 6) {
                     uint32_t ps = (g_flips + 1) & 3;
                     if (g_inject_on == 8) gv_slot_stats(ps);
@@ -13963,6 +14008,12 @@ static int32_t flip_inner_ex(int has_wl, uint32_t workload, uint32_t count, void
                         g_ts_slot_seen = ts[0];
                         if (!g_ts_first) { g_ts_first = ts[0]; g_ts_cpu_first = g_slot_cpu[ps]; }
                         g_ts_last = ts[0]; g_ts_cpu_last = g_slot_cpu[ps];
+                        volatile uint64_t *pct = (volatile uint64_t *)(g_gpu + SLOT0 + ps * SLOT_SZ + PC_TS_OFF);
+                        uint64_t pc_wait = (g_inject_on == 8 && pct[0] && pct[1] > pct[0]) ? pct[1] - pct[0] : 0;
+                        if (pc_wait) {
+                            g_pc_wait_sum += pc_wait; g_pc_wait_n++;
+                            if (pc_wait > g_pc_wait_max) g_pc_wait_max = pc_wait;
+                        }
                         for (int i = 0; i < 4; i++) g_ts_pass[i] += (ts[i + 1] > ts[i]) ? ts[i + 1] - ts[i] : 0;
                         if (g_inject_on == 8 && g_ts_ticks_per_ms && g_freq && g_slot_cpu[ps] && g_tl_n < 96u) {   // TAIL
                             double lag = (double)ts[0] / (double)g_ts_ticks_per_ms - (double)g_slot_cpu[ps] * 1000.0 / (double)g_freq;
@@ -13989,7 +14040,8 @@ static int32_t flip_inner_ex(int has_wl, uint32_t workload, uint32_t count, void
                                 if (t2[7] && t2[5] >= t2[4] && t2[7] >= t2[5] && t2[6] >= t2[7]) {
                                     g_pp_split[0] += t2[5] - t2[4];
                                     g_pp_split[1] += t2[7] - t2[5];
-                                    g_pp_split[2] += t2[6] - t2[7];
+                                    uint64_t pc = t2[6] - t2[7];
+                                    g_pp_split[2] += (pc_wait && pct[0] >= t2[7] && pct[1] <= t2[6]) ? pc - pc_wait : pc;
                                     g_pp_split_n++;
                                     if (g_cfg.below30 && g_ts_ticks_per_ms)
                                         b30x_add(&g_b30x, b30x_ticks_us(ts[3] > ts[2] ? ts[3] - ts[2] : 0u, g_ts_ticks_per_ms),
@@ -14096,6 +14148,10 @@ static int32_t flip_inner_ex(int has_wl, uint32_t workload, uint32_t count, void
                                        g_pp_g2_n, (double)g_pp_g2[0] / g2n / unit * 1000.0, (double)g_pp_g2[1] / g2n / unit * 1000.0,
                                        (double)g_pp_g2[2] / g2n / unit * 1000.0);
                                 }
+                                if (g_pc_wait_n)
+                                    lgd("PCOPY flip wait ms: avg %.2f max %.2f (frames %u), not in pcopy8\n",
+                                       (double)g_pc_wait_sum / g_pc_wait_n / unit * 1000.0, (double)g_pc_wait_max / unit * 1000.0, g_pc_wait_n);
+                                g_pc_wait_sum = g_pc_wait_max = 0; g_pc_wait_n = 0;
                                 for (int i = 0; i < 10; i++) g_pp[i] = 0;
                                 for (int i = 0; i < 5; i++) g_pp_split[i] = 0;
                                 for (int i = 0; i < 3; i++) g_pp_g2[i] = 0;
@@ -14112,6 +14168,7 @@ static int32_t flip_inner_ex(int has_wl, uint32_t workload, uint32_t count, void
                             g_ts_n = 0; g_ts_first = 0; for (int i = 0; i < 4; i++) g_ts_pass[i] = 0;
                         }
                         ts[0] = 0;   // consumed: a slot no DCB rewrites (nothing injected) is not read again as new
+                        pct[0] = 0;   // read once: build_dcb_post8 reuses the slot and does not clear it
                     }
                     g_slot_cpu[slot] = cpu;
                 }
