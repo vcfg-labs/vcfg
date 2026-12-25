@@ -557,9 +557,9 @@ static void draw_detail(Canvas *c, App *a, int top, Game *g, Settings *s, const 
     int alone = g && !g->testing && !s->fg && g->menu_off;   // FG off, the plugin stays for the game's menu and the rows that work without FG
     int noplug = g && g->installed && (testing_blocks(g->testing) || !s->fg) && !ovo && !hzo && !alone;   // the card's rule: plugins.ini maps no plugin for it
     int nm = g && g->installed && g->testing == TESTING_NO_MEMORY;
-    const char *hz_sub = s->target_hz == 120 ? (s->fg ? "FROM 30 (120 HZ IN GAME)" : "NATIVE, 120 HZ IN GAME")
-                       : s->target_hz == 100 ? (s->fg ? "FROM 30 (100 HZ IN GAME)" : "NATIVE, 100 HZ IN GAME")
-                       : (s->fg ? "FROM 30" : ovo ? "NATIVE, OVERLAY ONLY" : alone ? "FG OFF, PLUGIN ON" : "NATIVE");
+    const char *hz_sub = s->target_hz == 120 ? (s->fg ? "IF THE GAME MAKES 30 (120 HZ IN GAME)" : "NATIVE, 120 HZ IN GAME")
+                       : s->target_hz == 100 ? (s->fg ? "IF THE GAME MAKES 30 (100 HZ IN GAME)" : "NATIVE, 100 HZ IN GAME")
+                       : (s->fg ? "IF THE GAME MAKES 30" : ovo ? "NATIVE, OVERLAY ONLY" : alone ? "FG OFF, PLUGIN ON" : "NATIVE");
     const char *sub = nm ? no_memory_text(NM_SUB) : noplug ? "NATIVE, PLUGIN NOT LOADED" : hz_sub;
     draw_rows(c, a, M + left, y, c->w - 2 * M - left, head, (g && uses_vcfg_ini(g) && s->fg && !noplug && !nm) ? "60" : target_fps_str(s, s->fg && !noplug && !nm), sub, r, n, sel_i);
     int crash = g && dv_note(&g->dev, 1);   // its lines use that space

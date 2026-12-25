@@ -2214,13 +2214,13 @@ def test_plugins_ini_unmap_is_logged_and_undetected_titles_kept(h: LauncherHarne
         sb.app.sel = idx
         assert "FG OFF/NO PLUGIN" in h.draw_screen(sb.app, TAB_GAMES, 0, 0)
         assert "NATIVE, PLUGIN NOT LOADED" in h.draw_screen(sb.app, TAB_GAMES, 1, 0)
-        # a testing title (no plugin mapped) does not claim 60 FROM 30 on its detail panel, even with FG on
+        # a testing title (no plugin mapped) does not claim 60 IF THE GAME MAKES 30 on its detail panel, even with FG on
         sb.app.games[idx].testing = 1
         sb.app.games[idx].s.fg = 1
         d = h.draw_screen(sb.app, TAB_GAMES, 1, 0)
-        assert "NATIVE, PLUGIN NOT LOADED" in d and "FROM 30" not in d, d
+        assert "NATIVE, PLUGIN NOT LOADED" in d and "THE GAME MAKES 30" not in d, d
         sb.app.games[idx].testing = 0
-        assert "FROM 30" in h.draw_screen(sb.app, TAB_GAMES, 1, 0)
+        assert "IF THE GAME MAKES 30" in h.draw_screen(sb.app, TAB_GAMES, 1, 0)
 
     _check_card_labels_fit()
 
