@@ -8254,7 +8254,7 @@ static void cc_read_cuts(void)
     g_cc_monev = cc_cut("monev") && !g_free60;   // FREE60 (a test switch) was made with the poll
     g_cc_iolazy = cc_cut("iolazy");
     g_cc_nospin = cc_file("nospin");
-    g_pace_spare = cc_cut("pace_spare");   // CUSA08519, base console, 60 Hz: 83 -> 66 ms in three runs, one of 7 minutes, nothing missed (2026-12-25)
+    g_pace_spare = cc_cut("pace_spare");   // CUSA08519, base console, 60 Hz, a steady scene: 83 -> 66 ms, nothing missed. In play some 2 ms on average (testers' frame times in the model, 2026-12-25)
     // tracelite: lite is the trace default now (vcfg_trace.h); the old opt-in file changes nothing.
     g_cc_quiet = cc_file("quietlog");
     g_cls60 = cc_file("cls60");
@@ -11908,6 +11908,7 @@ static void pace_pair_ex(int32_t handle, uint64_t dt_enter_us, int pace_pre, uin
     if (!g_cfg.dbg_rec_shift) g_rec_shift_applied = 0;
     if (!g_pair_next || now > g_pair_next + period * 3) {
         g_pair_next = now + period;
+        g_spare.drained_us = 0u;   // the queue begins anew: nothing of it is to be given back
         g_rel_t = sceKernelGetProcessTime();
         return;
     }

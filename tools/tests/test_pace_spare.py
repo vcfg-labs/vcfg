@@ -152,6 +152,9 @@ class PaceSpare(unittest.TestCase):
                 late, was = sum(x["late"] for x in r), sum(x["late"] for x in base)
                 print("6 %d + %d ms, one frame 35 ms longer every %d s, 10 minutes: late %d (without the rule %d)" % (work[0] // 1000, work[1] // 1000, every // 30, late, was))
                 self.assertLessEqual(late, was + 3, (work, every))
+        f = extract_function(MAIN_C, "static void pace_pair_ex(")   # a stop of the game: the queue begins anew
+        self.assertLess(f.index("now > g_pair_next + period * 3"), f.index("g_spare.drained_us = 0u;"))
+        self.assertLess(f.index("g_spare.drained_us = 0u;"), f.index("int do_rec_shift"))
         for work in (FAST, RDR):   # what was drained comes back, no more
             r, base = self.go((2400, *work), (-60, *work), (300, *work)), self.go((2400, *work), (-60, *work), (300, *work), label=0)
             print("6 after the step back: %.1f ms, without the rule %.1f and %.1f" % (r[2]["lat"], base[0]["lat"], base[2]["lat"]))
