@@ -37,7 +37,8 @@ C = (
     + cut(NP, "static int np_dm_fits(", "\n}\n") + "\n}\n" + cut(NP, "static int np_fit(", "\n}\n") + "\n}\n"
     + r"""
 #define np_logf(...) do { } while (0)
-static int g_scan_exact = 1, g_scan_ex, g_np_slim_own_flex; static uint32_t g_flips = 120;
+static int tail_on(void) { return 0; } static uint64_t tail_find(size_t one) { (void)one; return 0; } static void tail_lost(const char *why) { (void)why; } __attribute__((unused)) static int g_tail_scan; __attribute__((unused)) static uint64_t g_cv_np_scan;   /* tail_scan.h, its own test */
+static int g_is_neo, g_scan_exact = 1, g_scan_ex, g_np_slim_own_flex; static uint32_t g_flips = 120;
 static void *np_slim_ctl_flex(size_t a, size_t b) { (void)a; (void)b; return 0; }
 static void *(*cv_ctl_flex_fn)(size_t, size_t);
 /* canvas_np_choose up to the block, the block, and what is left: the form. *old = the form without the block */

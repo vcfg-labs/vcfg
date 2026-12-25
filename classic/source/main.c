@@ -679,6 +679,10 @@ static void *g_cv_hist;
 static long g_cv_hist_phys;
 static size_t g_cv_hist_sz;
 static uint64_t g_cv_np_scan;   /* poolbig: our scanout in the pool (NP_FIT_SCAN), 0 = not */
+static int tail_on(void);         /* tail_scan.h: our picture behind the title's own display buffer */
+static uint64_t tail_find(size_t one);
+static void tail_lost(const char *why);
+static int g_tail_scan;
 static int g_np_mem;             /* poolbig: the registered scanout is g_cv_np_scan (never ours to unmap or release) */
 static int g_ups_pool_want;      /* UPSCALE front, SHARED (upscale.h): our buffers are in FlexibleMemory (off: flag ups_pool = 0) */
 static uint64_t g_ups_pool_va;   /* 8 MB of the pool for it, 0 = none; once per launch */
@@ -6457,6 +6461,21 @@ static int canvas_np_choose(size_t one)
             np_logf("NETPOOL scan_exact at frame %u: scanout 0x%llx + own 0x%llx on the 64 KB grid, largest free block 0x%llx -> %s", g_flips,
                     (unsigned long long)x.scan, (unsigned long long)x.own, (unsigned long long)x.dm_big, g_scan_ex ? "fits" : "does not fit");
         }
+        if (form == NP_FIT_NONE && pl->mask == NP_ALL && !in.have_reserve && !g_is_neo && one != CV_720_SURFACE && tail_on()) {
+            // tail_scan.h: everything but the picture has its place, control + base go to FlexibleMemory as with scan_exact
+            NpFitIn y = in;
+            const int own_flex = in.flex >= (uint64_t)(CV_CTL_BYTES + GPU_SZ_BASE) + SCAN_EXACT_FLEX;
+            if (own_flex && y.own) { y.lite_flex += y.own; y.own = 0; }
+            y.have_reserve = 1;
+            const uint64_t t = np_fit(pl, &y) == NP_FIT_ALL ? tail_find(one) : 0;
+            if (t) {
+                form = NP_FIT_ALL;
+                g_cv_np_scan = t; g_tail_scan = 1;
+                if (own_flex) { g_np_slim_own_flex = 1; cv_ctl_flex_fn = np_slim_ctl_flex; }
+            }
+            np_logf("NETPOOL tail_scan at frame %u: own 0x%llx, FlexibleMemory 0x%llx -> scanout 0x%llx%s", g_flips, (unsigned long long)y.own,
+                    (unsigned long long)in.flex, (unsigned long long)t, t ? " behind the title's display buffer" : ", no room");
+        }
         // poolbig: the scanout into the pool too (np_fit_scan); never into a sysflex pool (beta21)
         // pool_fallback: not at all. VideoOut takes DirectMemory only (0x80290013: refused in 33 tester logs, accepted in
         // none); the try ended the launch as LOWMEM although the 720p rung below may fit
@@ -8107,7 +8126,9 @@ static void safe_try_activate(uint32_t handle)
                 "picture from here on is the pool scanout", (void *)m, (unsigned)r1, base);
     if (r1 < 0 && g_np_mem) {   // poolbig: VideoOut does not take the pool as a display buffer: as before poolbig
         g_attr = game_attr;
-        int glob = np_scan_refused_write(r1);
+        int glob = 0;
+        if (g_tail_scan) { g_tail_scan = 0; tail_lost("VideoOut refused the picture there"); }
+        else glob = np_scan_refused_write(r1);
         np_logf("NETPOOL POOLBIG RegisterBuffers of the pool scanout = 0x%08x: refused by VideoOut, %s written, this "
                 "launch ends as CANVAS LOWMEM", (unsigned)r1, glob ? NP_SCAN_REFUSED " (every title: scanout in game memory)" :
                 "netpool_scan-<title>.refused (this title only: not the memory-type code 0x80290013)");
@@ -10407,6 +10428,7 @@ static void menu_restart_io(uint64_t now);
 static void uc_io_tick(uint64_t now);   // uncap.h
 static void neo_io_tick(uint64_t now);  // neomap.h
 static void mpp_io_tick(uint64_t now);   // mempool_probe.h, further down
+static void tail_io(uint64_t now);       // tail_scan.h
 static void ua_io_tick(uint64_t now);   // uncap_auto.h
 static void neo_flip(void);
 #if VCFG_DEV_REMOTE
@@ -10471,6 +10493,7 @@ static void *io_thread(void *arg)
         gv_look_io(sceKernelGetProcessTime(), ua_looking(rm_looking()));   // gvlook.h: frames for the verdict of a render mode or "Unlock FPS" start
         IOP(6);
         rs_io_tick(sceKernelGetProcessTime());   // render_scale.h, once a second: the verdict of a render mode start, Unreal 4's percentage
+        tail_io(sceKernelGetProcessTime());      // tail_scan.h: does the game write to such places?
         cr_io(sceKernelGetProcessTime());        // canvas_reserve.h: has the game run for a minute with less memory?
         uc_io_tick(sceKernelGetProcessTime());   // uncap.h: the game's own frame limit (flag LOG_DIR/uncap)
         neo_io_tick(sceKernelGetProcessTime());  // neomap.h: the places that ask "is this a Pro?" (flag LOG_DIR/neomap)
@@ -15609,6 +15632,7 @@ static void upsrep_note(const char *where);   // ups_report.h (dev): how often t
 #include "game_imports.h"   // the game's own calls of a system function, found in its image
 #include "neomap.h"         // NEOMAP: where the game asks "is this a Pro?", and a yes at one place (flags LOG_DIR/neomap, LOG_DIR/uncap "neo <k>")
 #include "mempool_probe.h"  // MEMPOOL: does the game keep its memory in a kernel memory pool, and how much of it is unused (flag LOG_DIR/mempool_probe)
+#include "tail_scan.h"      // TAILSCAN: our picture behind the game's own display buffer (flag LOG_DIR/tail_scan, off without it)
 #include "pool_scanout.h"   // POOLSCAN: would VideoOut take a picture out of the game's own kernel memory pool? (flag LOG_DIR/mempool_scanout, once)
 #include "uncap_auto.h"     // UNCAP AUTO: the menu row "Unlock FPS" on top of it (config key uncap_auto, off by default)
 #include "black_watch.h"    // a start on a changed constant that shows nothing

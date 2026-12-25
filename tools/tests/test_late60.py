@@ -133,7 +133,7 @@ def build_common_harness(root: pathlib.Path) -> tuple[str, dict[str, bool]]:
         "g_hfr_60_probe", "g_cv_np_scan", "g_np_mem", "g_ss_enabled", "g_ss_miss_new", "g_ss_memo_boot", "g_ss_refused",
         "g_valve_work_yielded", "g_valve_flex_work", "g_np_slim", "g_classic_lean", "g_scan_lin", "g_fg_decided")
     pro_state = between(main_c, "static volatile int g_pro_try __attribute__", '#include "post_budget.h"')
-    small_fns = (AC.fn(main_c, "static inline int hfr_allows_60fps_fg(void)") + "static int g_auto_route;\n" +
+    small_fns = (AC.fn(main_c, "static inline int hfr_allows_60fps_fg(void)") + "static int g_auto_route;\n" + "static int tail_on(void) { return 0; } static uint64_t tail_find(size_t one) { (void)one; return 0; } static void tail_lost(const char *why) { (void)why; } static int g_tail_scan;   /* tail_scan.h, its own test */\n" +
                  AC.fn(main_c, "static inline int native60_blocks_fg(void)") + AC.fn(main_c, "static uint32_t tile_idx_now(void)") +
                  between(main_c, "static int g_mid1080_on = 1;", "// generated frames can be written: the game still scans out") +
                  AC.fn(main_c, "static int uncap_flip(void)") + "\n" + AC.fn(main_c, "static int32_t hfr_desired_flip_rate(void)"))

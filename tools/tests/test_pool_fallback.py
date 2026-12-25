@@ -90,6 +90,7 @@ static size_t dm_avail(size_t al) { return al == 0x200000u ? dm2m : dm64; }
 static size_t np_flex_avail(void) { return flexav; }
 static void STAGE(const char *f, ...) { (void)f; stages++; }
 static void lg(const char *f, ...) { (void)f; }
+static int tail_on(void) { return 0; } static uint64_t tail_find(size_t one) { (void)one; return 0; } static void tail_lost(const char *why) { (void)why; } static int g_tail_scan;   /* tail_scan.h, its own test */
 static void np_logf(const char *f, ...) { (void)f; }
 static int vcfg_in_family(const char *a, const char *b) { (void)a; (void)b; return 0; }
 static int np_720_flag(void) { return 1; }                 /* np720 is a beta default */

@@ -1,0 +1,115 @@
+#!/usr/bin/env python3
+"""TAILSCAN (classic/source/tail_scan.h, flag LOG_DIR/tail_scan, off without it): our picture behind the title's own display buffer.
+The layouts seen: two 4K buffers 64 MB apart, two at 1080p 16 MB and 8 MB apart, a pooled or empty place behind them. It is taken at the end of the block, only when it
+and its twin are empty; the title writes to the twin later: generation ends and the place is not used again in this version."""
+import json
+import pathlib
+import re
+import subprocess
+import sys
+
+ROOT = pathlib.Path(__file__).resolve().parents[2]
+SRC = ROOT / "classic" / "source"
+LLVM = pathlib.Path(json.loads((ROOT / "config.json").read_text(encoding="utf-8"))["llvm_bin"])
+OUT = ROOT / "build" / "tests" / "tail_scan"
+
+
+def read(n):
+    return (SRC / n).read_text(encoding="utf-8", errors="replace").replace("\r\n", "\n")
+
+
+HDR, MAIN = read("tail_scan.h"), read("main.c")
+T = r"""
+#include <stdio.h>
+#include <stdint.h>
+#include <string.h>
+#define LOG_DIR "/d"
+#define VCFG_TRACE_VERSION "9"
+typedef struct { uint64_t start, end; int prot, type, flex, direct, pooled, committed; } MppVq;
+static int bad, g_is_neo, g_np_mem = 1, g_ngame = 2, cv_fault, flag = 1; static uint64_t g_buf[16]; static char g_title_id[16] = "CUSA00001", lost[128], logt[4096];
+#define STAGE(...) do { size_t n = strlen(logt); snprintf(logt + n, sizeof(logt) - n, __VA_ARGS__); strcat(logt, "\n"); } while (0)
+static uint64_t bs, step, tail_end, dirty[4]; static int tail_direct, tail_pooled, tail_prot, gone;
+static int mpp_ps4_vq(uint64_t v, MppVq *q)
+{
+    const uint64_t i = (v - 0x4000000000ull) / step, b = 0x4000000000ull + i * step;
+    if (i >= 2) return -1;
+    q->type = 3; q->committed = 1;
+    if (v < b + bs) { q->start = b; q->end = b + bs; q->direct = 1; q->prot = 0x33; return 0; }
+    if (v >= b + tail_end || tail_end == bs) { q->start = b + step; q->end = b + step + bs; q->direct = 1; q->prot = 0x33; return 0; }   /* the next one, with a hole before it */
+    q->start = b + bs; q->end = b + tail_end; q->direct = tail_direct; q->pooled = tail_pooled; q->prot = tail_prot; return 0;
+}
+static int vcfg_probe_copy(void *d, const void *s, size_t n)
+{
+    const uint64_t a = (uint64_t)(uintptr_t)s; memset(d, 0, n);
+    for (int i = 0; i < 4; i++) if (dirty[i] && a <= dirty[i] && dirty[i] < a + 0x1000) memset(d, 7, n);
+    return !gone;
+}
+static int sceKernelOpen(const char *p, int f, int m) { return strstr(p, ".lost") ? (f || lost[0] ? 5 : -1) : flag ? 6 : -1; }
+static int flag_fd_text(int fd, char *t, size_t c) { if (fd < 0) return 0; strcpy(t, fd == 5 ? lost : flag == 2 ? "0" : "1"); return 1; }
+static long sceKernelWrite(int fd, const void *b, size_t n) { memcpy(lost, b, n); lost[n] = 0; return (long)n; }
+static int sceKernelClose(int fd) { return 0; }
+static int mark_holds(const char *t, const char *v) { const char *p = strstr(t, " v="); return p && !strncmp(p + 3, v, strlen(v)); }
+#include "tail_scan.h"
+static void lay(uint64_t size, uint64_t st, uint64_t end) { bs = size; step = st; tail_end = end; tail_direct = 1; tail_pooled = gone = 0; tail_prot = 0x33; memset(dirty, 0, sizeof(dirty)); logt[0] = 0; g_buf[0] = 0x4000000000ull; g_buf[1] = g_buf[0] + st; }
+#define CHECK(c) do { if (!(c)) { bad++; printf("FAIL line %d: %s\n%s", __LINE__, #c, logt); } } while (0)
+#define FHD 0x7E9000ull
+int main(void)
+{
+    const uint64_t b1 = 0x4001000000ull;
+    lay(FHD, 0x1000000, 0x1000000); CHECK(tail_find(FHD) == b1 + 0x1000000 - 0x7F0000 && g_tail_twin == 0x4000000000ull + 0x1000000 - 0x7F0000 && g_tail_len == 0x7F0000);
+    CHECK(tail_find(0x7F8000) == b1 + 0x800000);
+    dirty[0] = b1 + FHD + 0x1000; dirty[1] = 0x4000000000ull + FHD + 0x20000; CHECK(tail_find(FHD) != 0);                /* the padding of the tiled picture */
+    dirty[2] = 0x4000000000ull + 0xC00000; CHECK(!tail_find(FHD)); dirty[2] = b1 + 0xFFF000; CHECK(!tail_find(FHD));     /* either of them in use */
+    lay(FHD, 0x800000, 0x800000); CHECK(!tail_find(FHD));                                                                /* 8 MB apart */
+    lay(FHD, 0x1000000, FHD); CHECK(!tail_find(FHD)); CHECK(!tail_find(0x7E0000));                                                                    /* nothing behind it but addresses */
+    lay(FHD, 0x1000000, 0x1000000); tail_pooled = 1; CHECK(!tail_find(FHD)); tail_pooled = 0; tail_direct = 0; CHECK(!tail_find(FHD)); tail_direct = 1; tail_prot = 3; CHECK(!tail_find(FHD));
+    lay(FHD, 0x1000000, 0x1000000); gone = 1; CHECK(!tail_find(FHD)); gone = 0; g_ngame = 1; CHECK(!tail_find(FHD)); g_ngame = 2;   /* no twin */
+    lay(0x1FA4000, 0x4000000, 0x4000000); CHECK(tail_find(0x1FA4000) == 0x4004000000ull + 0x4000000 - 0x1FB0000);
+    CHECK(tail_on()); flag = 0; CHECK(!tail_on()); flag = 2; CHECK(!tail_on()); flag = 1; g_is_neo = 1; CHECK(!tail_on()); g_is_neo = 0;
+    lay(FHD, 0x1000000, 0x1000000); g_tail_scan = tail_find(FHD) != 0; for (uint64_t t = 1; t < 100; t++) tail_io(t * 1000000); CHECK(!cv_fault && !lost[0] && tail_on());
+    dirty[0] = b1 + 0xC00000; tail_io(200000000); CHECK(!cv_fault);                                                      /* our own picture */
+    dirty[1] = 0x4000000000ull + 0xC00000; tail_io(205000000); CHECK(!cv_fault); tail_io(211000000); CHECK(cv_fault == 1 && lost[0] && !tail_on() && !g_tail_scan);
+    strcpy(lost, "old v=8\n"); CHECK(tail_on());
+    printf("%d failures\n", bad);
+    return bad != 0;
+}
+"""
+
+
+def run(name, hdr):
+    d = OUT / name
+    d.mkdir(parents=True, exist_ok=True)
+    (d / "tail_scan.h").write_text(hdr, encoding="utf-8")
+    c, bc = d / "t.c", d / "t.bc"
+    c.write_text(T, encoding="utf-8", newline="\n")
+    subprocess.run([str(LLVM / "clang.exe"), "--target=x86_64-pc-windows-msvc", "-O0", "-w", "-I", str(d), "-emit-llvm", "-c", str(c), "-o", str(bc)], check=True)
+    r = subprocess.run([str(LLVM / "lli.exe"), "--dlopen=msvcrt.dll", str(bc)], capture_output=True, text=True)
+    return r.returncode, r.stdout[-1500:] + r.stderr[-300:]
+
+
+def main() -> int:
+    rc, out = run("t", HDR)
+    print(out)
+    fail = rc != 0
+    for name, a, b in (("start", "(t->end - need) & ~(TAIL_GRID - 1u)", "(t->start + TAIL_GRID - 1u) & ~(TAIL_GRID - 1u)"), ("pooled", "t->pooled || ", ""), ("direct", "!t->direct || ", ""),
+                       ("prot", "(t->prot & 0x30) != 0x30 || ", ""), ("hole", "t->start != b->end || ", ""), ("used", "if (u) return 0;", ""), ("twin", "if (twin < 0) return 0;", ""),
+                       ("watch", "tail_used(g_tail_twin, g_tail_len)", "0"), ("lost", "return !(flag_fd_text(sceKernelOpen(p, 0, 0), t, sizeof(t)) && mark_holds(t, VCFG_TRACE_VERSION));", "return 1;")):
+        assert HDR.count(a) == 1, name
+        rc, out = run("m_" + name, HDR.replace(a, b))
+        if rc != 1:
+            print(f"FAIL: the copy without \"{name}\" gives {rc}\n{out}")
+            fail = True
+    for ok, what in ((re.search(r"g_np_mem = 1;", MAIN) and "g_cv_np_scan = t; g_tail_scan = 1;" in MAIN, "taken as a picture that is not ours to release"),
+                     ("if (g_tail_scan) { g_tail_scan = 0; tail_lost(" in MAIN, "a refusal costs this title only"),
+                     ("tail_io(sceKernelGetProcessTime());" in MAIN, "the twin is watched"),
+                     (MAIN.index("tail_find(one) : 0;") < MAIN.index("form = np_fit_scan(pl, &in, va, size, one);"), "before the pool scan-out"),
+                     (not re.search(r"Munmap|ReleaseDirect|memset\(\(void|MapDirect", HDR), "the title's memory is never changed or given back")):
+        if not ok:
+            print("FAIL: wiring:", what)
+            fail = True
+    print("test_tail_scan:", "FAIL" if fail else "OK")
+    return fail
+
+
+if __name__ == "__main__":
+    sys.exit(main())
