@@ -10859,6 +10859,7 @@ static int rec_shift_on_flip(int is_mid, uint64_t flip_vb, uint64_t now_us)
     return 0;
 }
 
+#include "mon_late.h"
 #define MON_STARVED_PER_S 700u
 static void *mon_thread(void *arg)
 {
@@ -10904,7 +10905,10 @@ static void *mon_thread(void *arg)
             __atomic_store_n(&g_vblank_t_us, vs.processTime, __ATOMIC_RELEASE);
             __atomic_store_n(&g_vblank_cnt, vs.count, __ATOMIC_RELEASE);
             vblank_pll_update(vs.count, vs.processTime);
-            if (woke_vb) cc_mon_vblank_latency(vs.processTime);
+            if (woke_vb) {
+                cc_mon_vblank_latency(vs.processTime);
+                mon_late_look(vs.processTime);
+            }
         }
         __atomic_store_n(&g_cur_pending_flips, (uint32_t)(fs.flipPendingNum > 0 ? fs.flipPendingNum : 0), __ATOMIC_RELEASE);
         {   // LOOP: canvas frame finished on the GPU (seen within one monitor period)
