@@ -382,9 +382,10 @@ static void draw_rows(Canvas *c, App *a, int x, int y, int w, const char *head, 
     fill_round(c, x, y, w, hh + 22, 22, th.head_bg);
     fill_rect(c, x, y + hh, w, 22, th.panel);
     if (a->dark_theme) fill_rect(c, x, y + hh - 4, w, 4, YEL);
-    draw_text(c, &f->mono, x + 34, y + (slim ? 44 : 60), head, a->dark_theme ? YEL : INK, 1);
-    int bw = slim ? draw_text(c, &f->num, x + 34, y + hh - 18, bignum, th.ink, -3) : draw_text(c, &f->big, x + 34, y + hh - 34, bignum, th.ink, -6);
-    draw_text(c, &f->mono, x + 34 + bw + 22, y + hh - (slim ? 22 : 40), bigsub, a->dark_theme ? th.dim : INK, 1);
+    const int low = !slim && n > 7;   // the big word is 112 high: in the low header the line above it goes up, or they touch
+    draw_text(c, &f->mono, x + 34, y + (slim ? 44 : low ? 46 : 60), head, a->dark_theme ? YEL : INK, 1);
+    int bw = slim ? draw_text(c, &f->num, x + 34, y + hh - 18, bignum, th.ink, -3) : draw_text(c, &f->big, x + 34, y + hh - (low ? 28 : 34), bignum, th.ink, -6);
+    draw_text(c, &f->mono, x + 34 + bw + 22, y + hh - (slim ? 22 : low ? 34 : 40), bigsub, a->dark_theme ? th.dim : INK, 1);
     int ry = y + hh;
     for (int i = 0; i < n; i++) {
         int yy = ry + i * rh;
@@ -575,7 +576,7 @@ static void draw_install(Canvas *c, App *a, int top)
     static const char *states[3] = { "NOT INSTALLED", "UP TO DATE", "NEEDS UPDATE" };
     int dw = 390, tw = 450, pw = w - dw - tw - 2 * gap;
     fill_round(c, M, y, pw, 230, 22, (!a->turned_off && a->plugin_state == 1) ? YEL : RED);
-    draw_text(c, &f->mono, M + 30, y + 56, "PLUGIN ON THIS CONSOLE", INK, 1);
+    draw_text(c, &f->mono, M + 30, y + 46, "PLUGIN ON THIS CONSOLE", INK, 1);
     const char *st_txt = a->turned_off ? "TURNED OFF" : a->plugin_state == 4 ? "NOT CHECKED" : states[a->plugin_state % 3];
     Face *st_face = text_width(&f->big, st_txt, -6) <= pw - 50 ? &f->big : &f->logo;
     draw_text_clip(c, st_face, M + 30, y + 190, pw - 50, st_txt, INK, -6);
@@ -583,15 +584,15 @@ static void draw_install(Canvas *c, App *a, int top)
     int dx = M + pw + gap;   // debug log switch
     if (a->debug_log) fill_round(c, dx, y, dw, 230, 22, BLUE);
     else { fill_round(c, dx, y, dw, 230, 22, th.panel); dashed_rect(c, dx, y, dw, 230, 4, 14, th.div); }
-    draw_text(c, &f->mono, dx + 30, y + 56, "DEBUG LOG [TRIANGLE]", a->debug_log ? INK : th.ink, 1);
+    draw_text(c, &f->mono, dx + 30, y + 46, "DEBUG LOG [TRIANGLE]", a->debug_log ? INK : th.ink, 1);
     draw_text(c, &f->big, dx + 30, y + 190, a->debug_log ? "ON" : "OFF", a->debug_log ? INK : th.ink, -6);
 
     int nx = dx + dw + gap;  // network crash auto-send switch
     int net_on = a->net_telemetry;
     if (net_on) fill_round(c, nx, y, tw, 230, 22, BLUE);
     else { fill_round(c, nx, y, tw, 230, 22, th.panel); dashed_rect(c, nx, y, tw, 230, 4, 14, th.div); }
-    draw_text(c, &f->mono, nx + 30, y + 56, "NET CRASH SEND [L2]", net_on ? INK : th.ink, 1);
-    draw_text(c, &f->big, nx + 30, y + 172, net_on ? "ON" : "OFF", net_on ? INK : th.ink, -6);
+    draw_text(c, &f->mono, nx + 30, y + 46, "NET CRASH SEND [L2]", net_on ? INK : th.ink, 1);
+    draw_text(c, &f->big, nx + 30, y + 178, net_on ? "ON" : "OFF", net_on ? INK : th.ink, -6);
     char ep[224] = "VPS: ";
     const char *thost = a->telemetry_host[0] ? a->telemetry_host : "SERVER";
     cat(ep, thost);
@@ -627,12 +628,12 @@ static void draw_beta(Canvas *c, App *a, int top)
     uint32_t sfg = a->beta_state != 0 ? (a->beta_state > 0 ? INK : CREAM) : th.ink;
     fill_round(c, sx, y, sw, 230, 22, sbg);
     if (a->beta_state == 0) dashed_rect(c, sx, y, sw, 230, 4, 14, th.div);
-    draw_text(c, &f->mono, sx + 30, y + 56, "UPLOAD STATUS", sfg, 1);
+    draw_text(c, &f->mono, sx + 30, y + 46, "UPLOAD STATUS", sfg, 1);
     const char *idle_st = (a->beta_msg[0] && (starts_(a->beta_msg, "SENDING") || starts_(a->beta_msg, "PACKING")))
                           ? a->beta_msg : "READY";
     const char *big_st = a->beta_state > 0 ? "SENT OK" : (a->beta_state < 0 ? "ERROR" : idle_st);
     Face *sf = text_width(&f->big, big_st, -6) <= sw - 60 ? &f->big : &f->logo;
-    draw_text_clip(c, sf, sx + 30, y + 170, sw - 60, big_st, sfg, -6);
+    draw_text_clip(c, sf, sx + 30, y + 176, sw - 60, big_st, sfg, -6);
 
     char ep[224] = "VPS: ";
     const char *thost = a->telemetry_host[0] ? a->telemetry_host : "SERVER";
