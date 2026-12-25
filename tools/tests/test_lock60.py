@@ -37,7 +37,7 @@ static int late60_can_start(void) { return g_t_late_ok; }
 static int late60_scope_ok(int a, uint32_t b, uint32_t c, int d, uint32_t e, uint32_t f) { return 1; }
 static int late60_gate(int a, int b) { return b; }
 #define LOCK_LATE_WINS 60
-static volatile int g_lock_late, g_late60_done, g_late60_req, g_mem_hibernating, g_t_quiet = 1;
+static volatile int g_lock_late, g_late_can, g_late60_done, g_late60_req, g_mem_hibernating, g_t_quiet = 1;
 static volatile uint32_t g_osd_real_fps_x10;
 static volatile uint64_t g_hz_confirm_until;
 #define LATE60_MIN_30_WINS 16
@@ -166,6 +166,12 @@ int main(void)
         if (opt_row_detail(d, sizeof(d), OPT_ROW_LOCK, t)) ASSERT(strlen(d) <= 38);
     }
     OptState s; fg_on(&s); s.fps_lock = 45; s.lock_late = 1; ASSERT(atoi(opt_lock(&s).why) == 30 && opt_fg(&s).st == OPT_READY);
+    /* frame 120 refused the game, then the output went to 120 Hz: what comes next (pavivin, 2026-12-25) */
+    for (int h = 0; h < 2; h++) for (int l = 0; l < 3; l++) {
+        fg_on(&s); s.out_hz = h ? 120 : 60; s.hz_live = l; s.native60 = !h; s.fg_path = 0; strcpy(s.fg_why, "safe 60fps native"); const OptStat t = opt_fg(&s);
+        ASSERT(!strcmp(t.why, !h ? "60 fps game: set 120 Hz" : l == 2 ? "starts in about 10 seconds" : l ? "restart the game to use it" : "60 fps game"));
+        ASSERT(opt_wants_restart(t) == (h && l == 1) && t.st == (h && l ? OPT_READY : OPT_INERT));
+    }
     printf("8 texts: the number the game is held at, wherever it is not the one chosen\n");
     return 0;
 }

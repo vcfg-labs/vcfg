@@ -8736,6 +8736,8 @@ static uint32_t fg_eff_mult_now(void)
 static struct { uint64_t next, at, even; uint32_t pair, want, tight, hold_us; int32_t step; int phased; FpsLockPlace place; PairPhase phase; } g_lk;   // pair, want: frames of the pair this hook has made / wanted
 #define LOCK_LATE_WINS 60
 static volatile int g_lock_late;   // windows of 0.5 s the late start has been waited for (lock60_sync), 0: not waited
+static int g_start_hz = 60;        // the output rate this start began with (plugin_load)
+static volatile int g_late_can;    // lock60_sync: frame 120 refused this game as a native 60, and the late start can still come
 static uint32_t pll_ready_us(uint32_t m);
 // The program is about to be replaced (menu_restart.h): the game's thread stays behind the flip it has just handed over, so the
 // flips run out and the GPU comes to rest. The time is an end of its own, whatever becomes of the io thread.
@@ -9784,6 +9786,7 @@ static void opt_state_now(const fg_config_t *c, OptState *s)
     s->fg_next = fg_next_start() ? adapt_fg_forced_off() ? g_early_final ? 3 : 2 : 1 : 0;
     s->fg_retry = g_safe_never && g_boot_fg_off != 1;
     s->lock_late = g_lock_late > 0 && g_lock_late < LOCK_LATE_WINS;
+    s->hz_live = g_start_hz >= 100 ? 0 : g_late_can ? 2 : 1;
     s->force_fg = c->force_fg;
     s->forced60 = __atomic_load_n(&g_forcefg_seen, __ATOMIC_RELAXED) != 0;   // FORCEFG: a native-60 decision overridden
     s->mode8 = g_inject_on == 8;
@@ -12248,6 +12251,7 @@ static void lock60_sync(void)
     // not "on": the reason frame 120 leaves in this state begins with INERT as well, and is no safety block
     int can = g_cfg.framegen && !g_fg_off && g_detected_60fps && g_inject_on == 0 && g_ladder_native60 && late60_can_start() &&
               late60_gate(g_late60_flag, late60_scope_ok(g_is_neo > 0, g_bw, g_bh, g_fmt_supported, g_t_dfmt, lf));
+    g_late_can = can;
     int late = can && player_lock() < FPS_LOCK_MAX && !hfr_allows_60fps_fg();
     int quiet = late60_alloc_quiet_now() && !__atomic_load_n(&g_mem_hibernating, __ATOMIC_ACQUIRE);
     int wins = !late ? 0 : g_lock_late < LOCK_LATE_WINS ? g_lock_late + 1 : busy && quiet ? 1 : LOCK_LATE_WINS;
@@ -17407,6 +17411,7 @@ s32 attr_public __attribute__((force_align_arg_pointer)) plugin_load(s32 argc, c
     gv_half_wide = g_is_neo;              // render_mode.h: checkerboard scenes
     crash_old_snapshot();
     load_early_adapt_cfg();
+    g_start_hz = g_cfg.target_hz;
     if (vcfg_in_family(g_title_id, "CUSA11456")) reg_defer_marker(0, 0, 0);   // once per boot; written again only on a deferral
     STAGE("plugin_load enter: title=%s (family=%s) version=" VCFG_TRACE_VERSION " engine=classic neo=%d dm=0x%zx shave_mode=%d reg_mode=%d pace_order=%d post_mid=%d",
           g_title_id, vcfg_title_family(g_title_id), (int)g_is_neo, (size_t)sceKernelGetDirectMemorySize(),

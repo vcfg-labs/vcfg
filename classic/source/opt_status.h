@@ -169,6 +169,8 @@ typedef struct {
                          // crash guard had switched it off, and lifts that when this start has run for a while, 3 = it does not any more (early-<TITLE>.strike)
         fg_retry,        // two starts did not arrive with it, so it is no longer tried: the restart of the menu tries once more
         forced60,        // force_fg or a lock below 60 overrode a native-60 decision this boot (main.c g_forcefg_seen)
+        hz_live,         // 1: this start began below 100 Hz, so frame 120 refused a 60 fps game that the output rate of now allows. 2: and its generated
+                         // frames start by themselves in a moment (main.c lock60_sync; not on a PS4 Pro)
         lock_late,       // the lock holds a native 60 game at 30 until frame generation starts late (main.c lock60_sync)
         active_ver,      // 1 = L3 neural canvas, 2 = 2.37 motion-compensated tier / classic
         out_hz,          // live HDMI output rate: 60, 100 or 120 (0 -> 60 in host tests)
@@ -224,7 +226,10 @@ static inline OptStat opt_fg(const OptState *s)
     if (s->fg_next) return opt_stat(OPT_READY, s->fg_next == 2 ? "crashed before, play on a minute" : "restart the game to use it");
     if (s->fg_retry) return opt_stat(OPT_LIMITED, "failed twice, restart to try again");
     if (s->lock_late) return opt_stat(OPT_READY, "starts in about 10 seconds");
-    if (strstr(s->fg_why, "60fps native")) return opt_stat(OPT_INERT, hfr_ok ? "60 fps game" : "60 fps game: set 120 Hz");   // refused at frame 120, or taken later
+    if (strstr(s->fg_why, "60fps native")) {   // refused at frame 120, or taken later
+        if (hfr_ok && s->hz_live) return opt_stat(OPT_READY, s->hz_live == 2 ? "starts in about 10 seconds" : "restart the game to use it");
+        return opt_stat(OPT_INERT, hfr_ok ? "60 fps game" : "60 fps game: set 120 Hz");
+    }
     if (s->fg_why[0]) return opt_stat(OPT_INERT, s->fg_why);
     if (s->stopped) return opt_stat(OPT_INERT, opt_stopped(s->stopped));
     if (s->crisis_native) return opt_stat(OPT_OFF, "native: memory crisis");
