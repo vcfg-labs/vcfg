@@ -516,12 +516,13 @@ static void draw_detail(Canvas *c, App *a, int top, Game *g, Settings *s, const 
     Fonts *f = a->f;
     int y = top + 58, left = 520;
     if (g) {
-        if (g->icon) blit_scaled(c, g->icon, g->iw, g->ih, M, y, left - 60, left - 60, 18);
-        else hatch(c, M, y, left - 60, left - 60, 18, INK, 0xFF232323u, 40);
         char l1[64], l2[64]; wrap2(&f->title, g->title[0] ? g->title : g->id, left - 60, l1, l2);
-        draw_text(c, &f->title, M, y + left - 60 + 54, l1, th.ink, 0);
-        if (l2[0]) draw_text(c, &f->title, M, y + left - 60 + 98, l2, th.ink, 0);
-        int ty = y + left - 60 + (l2[0] ? 146 : 102);
+        const int isz = left - 60 - (l2[0] ? 44 : 0);   // a title of two lines takes its second one from the picture: below it the help text begins
+        if (g->icon) blit_scaled(c, g->icon, g->iw, g->ih, M, y, isz, isz, 18);
+        else hatch(c, M, y, isz, isz, 18, INK, 0xFF232323u, 40);
+        draw_text(c, &f->title, M, y + isz + 54, l1, th.ink, 0);
+        if (l2[0]) draw_text(c, &f->title, M, y + isz + 98, l2, th.ink, 0);
+        int ty = y + isz + (l2[0] ? 146 : 102);
         char lab[64] = ""; cat(lab, g->id); cat(lab, " / ");
         if (g->dev.manual_mode) cat(lab, "CUSTOM DEV PROFILE");
         else {
