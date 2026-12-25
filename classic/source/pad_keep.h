@@ -72,6 +72,80 @@ static void pad_keep(PadDataRaw *p, int n, uint64_t now)
 }
 /* end pad keep core */
 
+/* pad share core */
+// scePadReadState empties the queue scePadRead reads from: every state the menu's thread took was a packet the game never got. A game that
+// reads the queue lost presses, or saw one press twice (seen on the console on 2026-12-25, a pad over Remote Play: 15 of 24 presses with
+// the menu's reads, none without them). So while the game reads the menu's pad through padhook_read, the menu lives on the packets the game was given, taken
+// before anything is hidden in them, and reads nothing itself.
+#define PAD_SHARE_US 200000ull     // the game has not read for this long (loading, another pad): the menu reads for itself again
+#define PAD_SILENT_US 1000000ull   // the game reads and gets nothing for this long: one read of our own, or a pad that is gone would stay "connected"
+static PadDataRaw g_ps_last;
+static volatile uint32_t g_ps_seq, g_ps_down;   // seq: odd while g_ps_last is written. down: every button seen since the menu looked, or a short press between two looks is lost
+static volatile uint32_t g_ps_lost;             // a state found no way in: g_ps_last may be older than the pad, the menu reads for itself once
+static volatile uint64_t g_ps_read_t, g_ps_pkt_t;   // the game's last read, and when g_ps_last was written
+static uint64_t g_ps_own_t;                     // the menu's last read of its own, and how often in a row it found g_ps_last being written: its thread only
+static int g_ps_busy;
+static void pad_share_put(const PadDataRaw *p, int n, uint64_t now)   // the oldest packet first
+{
+    uint32_t down = 0;
+    for (int i = 0; i < n; i++) down |= p[i].buttons;
+    __atomic_or_fetch(&g_ps_down, down, __ATOMIC_ACQ_REL);
+    for (int tries = 0; tries < 4; tries++) {   // another thread writes: the game never waits here
+        uint32_t q = __atomic_load_n(&g_ps_seq, __ATOMIC_ACQUIRE);
+        if ((q & 1u) || !__atomic_compare_exchange_n(&g_ps_seq, &q, q + 1u, 0, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) continue;
+        // The newest state stays: two threads of the game, or the game and the menu, may come here in the other order than they read. By the
+        // pad's own clock, and only against a state written just now: after a new connection or rest mode that clock may start again.
+        const uint64_t ts = p[n - 1].timestamp, t = __atomic_load_n(&g_ps_pkt_t, __ATOMIC_ACQUIRE);
+        const int older = ts && ts < g_ps_last.timestamp && t && (int64_t)(now - t) < (int64_t)PAD_SHARE_US;
+        if (!older) {
+            __atomic_thread_fence(__ATOMIC_RELEASE);
+            memcpy(&g_ps_last, &p[n - 1], sizeof(g_ps_last));
+            __atomic_store_n(&g_ps_pkt_t, now, __ATOMIC_RELEASE);
+        }
+        __atomic_store_n(&g_ps_seq, q + 2u, __ATOMIC_RELEASE);
+        return;
+    }
+    __atomic_store_n(&g_ps_lost, 1u, __ATOMIC_RELEASE);
+}
+static void pad_share_read(const PadDataRaw *p, int n, uint64_t now)   // a read of the game that worked, n may be 0
+{
+    if (n > 0) pad_share_put(p, n, now);
+    __atomic_store_n(&g_ps_read_t, now, __ATOMIC_RELEASE);
+}
+static int pad_share_on(uint64_t now)
+{
+    const uint64_t t = __atomic_load_n(&g_ps_read_t, __ATOMIC_ACQUIRE);
+    return t && (int64_t)(now - t) < (int64_t)PAD_SHARE_US;   // it may be newer than now
+}
+static void pad_share_own(const PadDataRaw *p, uint64_t now)   // a read of the menu's own that worked: the state as it is
+{
+    g_ps_own_t = now;
+    if (pad_share_on(now)) pad_share_put(p, 1, now);
+}
+static int pad_share_take(PadDataRaw *out, uint64_t now)   // 0: the menu has to read for itself
+{
+    if (!pad_share_on(now)) return 0;
+    const uint64_t t = __atomic_load_n(&g_ps_pkt_t, __ATOMIC_ACQUIRE);
+    // Not the state of before a stop of the game: the menu has read since then, and the game's first reads after it may bring nothing.
+    int self = !t || (int64_t)(now - t) >= (int64_t)PAD_SILENT_US || (int64_t)(t - g_ps_own_t) < 0;
+    if (!self && __atomic_exchange_n(&g_ps_lost, 0u, __ATOMIC_ACQ_REL)) self = 1;
+    for (int tries = 0; tries < 4 && !self; tries++) {
+        const uint32_t q = __atomic_load_n(&g_ps_seq, __ATOMIC_ACQUIRE);
+        if (q & 1u) continue;
+        memcpy(out, &g_ps_last, sizeof(*out));
+        __atomic_thread_fence(__ATOMIC_ACQUIRE);
+        if (__atomic_load_n(&g_ps_seq, __ATOMIC_ACQUIRE) != q) continue;
+        out->buttons |= __atomic_exchange_n(&g_ps_down, 0u, __ATOMIC_ACQ_REL);
+        g_ps_busy = 0;
+        return 1;
+    }
+    if (!self && ++g_ps_busy < 4) return -1;   // written all the time: the next look will do, the fourth reads for itself
+    g_ps_busy = 0;
+    __atomic_store_n(&g_ps_down, 0u, __ATOMIC_RELEASE);   // its own read is the state as it is: what was down before is in it, or over
+    return 0;
+}
+/* end pad share core */
+
 /* padhook core */
 // The whole instructions covering the first `need` bytes of a function: 0 when each of them does the same thing at
 // any address (decoded, no RIP-relative operand, no relative or indirect jump or call, no return, trap or syscall),
@@ -152,6 +226,8 @@ static int32_t padhook_read_state(int32_t handle, void *data)
     if (slot >= 0) {
         if (r == 0 && data) {
             g_pad_calls[0]++;
+            const uint64_t t = sceKernelGetProcessTime();
+            if (handle == g_pad_menu_h && pad_share_on(t)) pad_share_put((const PadDataRaw *)data, 1, t);   // a game with both calls empties the queue itself: this is the newest state
             pad_game_read(handle, (PadDataRaw *)data, 1);
         }
         tid_guard_leave(g_in_pad_tid, slot);
@@ -164,6 +240,7 @@ static int32_t padhook_read(int32_t handle, void *data, int32_t num)
     int32_t r = g_padimpl_r ? ((PadImplRead)g_padimpl_r)(handle, data, num, 0)
                             : HOOK_CONTINUE(scePadRead, int32_t (*)(int32_t, void *, int32_t), handle, data, num);
     if (slot >= 0) {
+        if (r >= 0 && data && handle == g_pad_menu_h) pad_share_read((const PadDataRaw *)data, r > 64 ? 64 : r, sceKernelGetProcessTime());
         if (r > 0 && data) {
             g_pad_calls[1]++;
             pad_game_read(handle, (PadDataRaw *)data, r > 64 ? 64 : r);

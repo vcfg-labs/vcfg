@@ -17241,6 +17241,7 @@ static void *pad_poll_thread(void *arg)
 {
     (void)arg;
     int32_t uid = -1, handle = -1, errs = 0;
+    int share_was = -1;
     uint32_t cpu_n = 0;
     const int32_t core = ((int32_t (*)(OrbisPthread, uint64_t))(void *)scePthreadSetaffinity)(scePthreadSelf(), 0x40ull);
     lg("pad poll: core 6: 0x%08x\n", (unsigned)core);
@@ -17261,9 +17262,18 @@ static void *pad_poll_thread(void *arg)
         }
         PadDataRaw st;
         memset(&st, 0, sizeof(st));
-        __atomic_store_n(&g_pad_in, 1, __ATOMIC_RELEASE);
-        int32_t r = scePadReadState(handle, (void *)&st);
-        __atomic_store_n(&g_pad_in, 0, __ATOMIC_RELEASE);
+        const uint64_t look = sceKernelGetProcessTime();
+        const int share = pad_share_take(&st, look);   // our own read takes the packet away from the game (pad_keep.h)
+        if (share < 0) continue;
+        int32_t r = 0;
+        if (!share) {
+            __atomic_store_n(&g_pad_in, 1, __ATOMIC_RELEASE);
+            r = scePadReadState(handle, (void *)&st);
+            __atomic_store_n(&g_pad_in, 0, __ATOMIC_RELEASE);
+            if (r == 0) pad_share_own(&st, look);
+        }
+        if (share != share_was) lg("pad poll: the menu %s\n", share ? "lives on the packets the game reads" : "reads the pad itself");
+        share_was = share;
         if (r == 0) {
             errs = 0;
             REM_REC(REM_POLL, &st, 1);
