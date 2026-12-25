@@ -28,7 +28,7 @@ T = r"""
 typedef struct { uint64_t start, end; int prot, type, flex, direct, pooled, committed; } MppVq;
 static int bad, g_is_neo, g_np_mem = 1, g_ngame = 2, cv_fault, flag = 1; static uint64_t g_buf[16]; static char g_title_id[16] = "CUSA00001", lost[128], logt[4096];
 #define STAGE(...) do { size_t n = strlen(logt); snprintf(logt + n, sizeof(logt) - n, __VA_ARGS__); strcat(logt, "\n"); } while (0)
-static uint64_t bs, step, tail_end, dirty[4]; static int tail_direct, tail_pooled, tail_prot, gone;
+static uint64_t bs, step, tail_end, dirty[4]; static int tail_direct, tail_pooled, tail_prot, gone, one_block; static uint64_t longer;
 static int mpp_ps4_vq(uint64_t v, MppVq *q)
 {
     const uint64_t i = (v - 0x4000000000ull) / step, b = 0x4000000000ull + i * step;
@@ -36,7 +36,8 @@ static int mpp_ps4_vq(uint64_t v, MppVq *q)
     q->type = 3; q->committed = 1;
     if (v < b + bs) { q->start = b; q->end = b + bs; q->direct = 1; q->prot = 0x33; return 0; }
     if (v >= b + tail_end || tail_end == bs) { q->start = b + step; q->end = b + step + bs; q->direct = 1; q->prot = 0x33; return 0; }   /* the next one, with a hole before it */
-    q->start = b + bs; q->end = b + tail_end; q->direct = tail_direct; q->pooled = tail_pooled; q->prot = tail_prot; return 0;
+    if (one_block) { q->start = b + bs; q->end = i ? 0x4040000000ull : b + step; q->direct = 1; q->prot = 0x33; return 0; }
+    q->start = b + bs; q->end = b + tail_end + (i ? longer : 0); q->direct = tail_direct; q->pooled = tail_pooled; q->prot = tail_prot; return 0;
 }
 static int vcfg_probe_copy(void *d, const void *s, size_t n)
 {
@@ -66,10 +67,13 @@ int main(void)
     lay(FHD, 0x1000000, 0x1000000); gone = 1; CHECK(!tail_find(FHD)); gone = 0; g_ngame = 1; CHECK(!tail_find(FHD)); g_ngame = 2;   /* no twin */
     lay(0x1FA4000, 0x4000000, 0x4000000); CHECK(tail_find(0x1FA4000) == 0x4004000000ull + 0x4000000 - 0x1FB0000);
     CHECK(tail_on()); flag = 0; CHECK(!tail_on()); flag = 2; CHECK(!tail_on()); flag = 1; g_is_neo = 1; CHECK(!tail_on()); g_is_neo = 0;
+    lay(FHD, 0x1000000, 0x1000000); one_block = 1; CHECK(!tail_find(FHD)); one_block = 0; lay(FHD, 0x40000000, 0x40000000); CHECK(!tail_find(FHD));                               /* both in one large block: the heap is behind them */
+    lay(FHD, 0x1000000, 0x1000000); longer = 0x20000; CHECK(!tail_find(FHD)); longer = 0;                                /* not alike */
     lay(FHD, 0x1000000, 0x1000000); g_tail_scan = tail_find(FHD) != 0; for (uint64_t t = 1; t < 100; t++) tail_io(t * 1000000); CHECK(!cv_fault && !lost[0] && tail_on());
-    dirty[0] = b1 + 0xC00000; tail_io(200000000); CHECK(!cv_fault);                                                      /* our own picture */
-    dirty[1] = 0x4000000000ull + 0xC00000; tail_io(205000000); CHECK(!cv_fault); tail_io(211000000); CHECK(cv_fault == 1 && lost[0] && !tail_on() && !g_tail_scan);
-    strcpy(lost, "old v=8\n"); CHECK(tail_on());
+    dirty[0] = b1 + 0xC00000; for (int i = 0; i < 20; i++) tail_io(200000000 + i * 1000000ull); CHECK(!cv_fault);                                                      /* our own picture */
+    dirty[1] = 0x4000000000ull + 0xC00000; for (int i = 0; i < 16; i++) tail_io(300000000 + i * 1000000ull); CHECK(cv_fault == 1 && lost[0] && !tail_on() && !g_tail_scan);
+    strcpy(lost, "old v=8\n"); CHECK(tail_on()); lost[0] = 0;
+    cv_fault = 0; lay(FHD, 0x1000000, 0x1000000); g_tail_scan = tail_find(FHD) != 0; g_buf[0] += 0x40000000; tail_io(400000000); CHECK(cv_fault == 1 && !lost[0] && !g_tail_scan);   /* other buffers */
     printf("%d failures\n", bad);
     return bad != 0;
 }
@@ -92,8 +96,8 @@ def main() -> int:
     print(out)
     fail = rc != 0
     for name, a, b in (("start", "(t->end - need) & ~(TAIL_GRID - 1u)", "(t->start + TAIL_GRID - 1u) & ~(TAIL_GRID - 1u)"), ("pooled", "t->pooled || ", ""), ("direct", "!t->direct || ", ""),
-                       ("prot", "(t->prot & 0x30) != 0x30 || ", ""), ("hole", "t->start != b->end || ", ""), ("used", "if (u) return 0;", ""), ("twin", "if (twin < 0) return 0;", ""),
-                       ("watch", "tail_used(g_tail_twin, g_tail_len)", "0"), ("lost", "return !(flag_fd_text(sceKernelOpen(p, 0, 0), t, sizeof(t)) && mark_holds(t, VCFG_TRACE_VERSION));", "return 1;")):
+                       ("prot", "(t->prot & 0x30) != 0x30 || ", ""), ("hole", "t->start != b->end || ", ""), ("used", "if (u || (span", "if ((span"), ("twin", "if (twin < 0) return 0;", ""),
+                       ("watch", "tail_used(g_tail_twin, g_tail_len, turn++ & 15u, 16u)", "0"), ("block", " || t->end - t->start >= 2u * need", ""), ("alike", " || (span && t.end - b.start != span)", ""), ("moved", "if (g_buf[0] != g_tail_buf0) {", "if (0) {"), ("lost", "return !(flag_fd_text(sceKernelOpen(p, 0, 0), t, sizeof(t)) && mark_holds(t, VCFG_TRACE_VERSION));", "return 1;")):
         assert HDR.count(a) == 1, name
         rc, out = run("m_" + name, HDR.replace(a, b))
         if rc != 1:

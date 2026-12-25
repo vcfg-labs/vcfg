@@ -850,6 +850,16 @@ static void crash_sig_handler(int sig, void *info, void *uctx)
     }
     // Crash-driven self-adaptation: persist automatic workaround in adapt-<TITLE>.ini for the next start.
     // Never mutate adapt-<TITLE>.ini when the fault originated inside a third-party PRX plugin (e.g. game_patch.prx, OxagonLite_156.prx).
+#ifndef TAIL_SCAN_ON   /* host harnesses without main.c's state */
+#define TAIL_SCAN_ON 0
+#endif
+    if (TAIL_SCAN_ON) {   // tail_scan.h: our picture lay in the title's memory. Not again in this version
+        static const char tw[] = "a session with it crashed v=" VCFG_TRACE_VERSION "\n";
+        char tp[96];
+        snprintf(tp, sizeof(tp), LOG_DIR "/tailscan-%s.lost", g_title_id);
+        const int fd_t = sceKernelOpen(tp, 0x601 /*O_WRONLY|O_CREAT|O_TRUNC*/, 0666);
+        if (fd_t >= 0) { sceKernelWrite(fd_t, tw, sizeof(tw) - 1u); sceKernelClose(fd_t); }
+    }
     if (g_late60_strike_armed) {   // a crash is a verdict; an end without one is counted (late60_strike_read)
         char lp[96];
         snprintf(lp, sizeof(lp), LOG_DIR "/late60-%s.strike", g_title_id);
@@ -1797,10 +1807,14 @@ int32_t sceKernelAvailableDirectMemorySize_hook(off_t s, off_t e, size_t align, 
 // after 'already 60 fps', FG refused, everything released) the kernel's refusal is the game's own: titles probe
 // ranges and expect the failure. A fake success there made CUSA04437 crash 7 ms later (open beta 14, 2026-11-18: 782 MB
 // of DirectMemory free, ours 0, 'arena shave #1 (tail-only chunk)' at 69.362 s, SIGSEGV at 69.369 s).
+#ifndef PICTURE_NOT_OURS   /* host harnesses without main.c's state */
+#define PICTURE_NOT_OURS 0
+#endif
 static int shave_plugin_took_dm(size_t already_shaved)
 {
     // g_pre_work also points at netpool / FlexibleMemory blocks (phys -1): only a DirectMemory block counts
-    return g_pre_mem || (g_pre_work && g_pre_work_phys >= 0) || g_mbuf_state == 1 || (g_pbuf && g_pbuf_phys >= 0) ||
+    return g_pre_mem || (g_pre_work && g_pre_work_phys >= 0) || (g_mbuf_state == 1 && !PICTURE_NOT_OURS) ||
+           (g_pbuf && g_pbuf_phys >= 0) ||
            already_shaved > 0;
 }
 

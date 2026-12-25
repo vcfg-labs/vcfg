@@ -683,6 +683,8 @@ static int tail_on(void);         /* tail_scan.h: our picture behind the title's
 static uint64_t tail_find(size_t one);
 static void tail_lost(const char *why);
 static int g_tail_scan;
+#define PICTURE_NOT_OURS g_np_mem   /* debug_hooks.h reads both */
+#define TAIL_SCAN_ON g_tail_scan
 static int g_np_mem;             /* poolbig: the registered scanout is g_cv_np_scan (never ours to unmap or release) */
 static int g_ups_pool_want;      /* UPSCALE front, SHARED (upscale.h): our buffers are in FlexibleMemory (off: flag ups_pool = 0) */
 static uint64_t g_ups_pool_va;   /* 8 MB of the pool for it, 0 = none; once per launch */
@@ -6470,7 +6472,7 @@ static int canvas_np_choose(size_t one)
             const uint64_t t = np_fit(pl, &y) == NP_FIT_ALL ? tail_find(one) : 0;
             if (t) {
                 form = NP_FIT_ALL;
-                g_cv_np_scan = t; g_tail_scan = 1;
+                g_cv_np_scan = t; g_tail_scan = 1; g_mem_tight = 1;
                 if (own_flex) { g_np_slim_own_flex = 1; cv_ctl_flex_fn = np_slim_ctl_flex; }
             }
             np_logf("NETPOOL tail_scan at frame %u: own 0x%llx, FlexibleMemory 0x%llx -> scanout 0x%llx%s", g_flips, (unsigned long long)y.own,
