@@ -129,6 +129,33 @@ static int mpp_stats(MppStats *s)
     return rc;
 }
 
+// What lies behind a display buffer? VideoOut takes no picture out of a pool (0x80290013, CUSA23978, 2026-12-25), but these titles map 128 MB as
+// direct memory for two buffers of 32 MB that stand 64 MB apart (at 1080p 8 MB, 16 MB apart in some 14 titles): room for one more behind each, if
+// it is there and nobody writes to it. used: how many of 128 samples are not 0.
+#define MPP_BEHIND 0x4000000ull
+static void mpp_behind(int i, uint64_t from)
+{
+    uint64_t va = from;
+    for (int k = 0; k < 3; k++) {
+        MppVq q;
+        memset(&q, 0, sizeof(q));
+        if (mpp_ps4_vq(va, &q) != 0 || q.end <= va || q.start >= from + MPP_BEHIND) return;
+        int used = -1;
+        if (q.direct && (q.prot & 1)) {
+            const uint64_t step = ((q.end - q.start) / 128u) & ~7ull;
+            used = 0;
+            for (uint32_t j = 0; j < 128u; j++) {
+                uint64_t v = 0;
+                if (!vcfg_probe_copy(&v, (const void *)(uintptr_t)(q.start + j * step), sizeof(v))) { used = -2; break; }   // the title has just given it back
+                used += v != 0;
+            }
+        }
+        STAGE("MEMPOOL behind display buffer %d: 0x%llx..0x%llx prot 0x%x type %d pooled %d direct %d flexible %d committed %d, used %d of 128", i,
+              (unsigned long long)q.start, (unsigned long long)q.end, (unsigned)q.prot, q.type, q.pooled, q.direct, q.flex, q.committed, used);
+        va = q.end;
+        for (int b = 0; b < g_ngame && b < 8; b++) if (va == g_buf[b]) return;   // the next buffer
+    }
+}
 static void mpp_buffers(void)   // what kind of memory VideoOut has taken from the title
 {
     for (int i = 0; i < g_ngame && i < 8; i++) {
@@ -138,6 +165,7 @@ static void mpp_buffers(void)   // what kind of memory VideoOut has taken from t
         STAGE("MEMPOOL display buffer %d at 0x%llx: 0x%08x range 0x%llx..0x%llx prot 0x%x type %d pooled %d direct %d flexible %d committed %d",
               i, (unsigned long long)g_buf[i], (unsigned)rc, (unsigned long long)q.start, (unsigned long long)q.end, (unsigned)q.prot, q.type,
               q.pooled, q.direct, q.flex, q.committed);
+        if (rc == 0 && q.end > q.start) mpp_behind(i, q.end);
     }
 }
 
