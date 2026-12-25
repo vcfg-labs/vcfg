@@ -10488,6 +10488,7 @@ static void *io_thread(void *arg)
         PH_CALL(ph_io_tick());   // physhm probe (stage A): once, off unless /data/bb_probe/physhm_probe lists the title
         if (!fg_next_start()) SF_CALL(sf_io_tick());   // sysflex probe (beta21 1a): once per boot at g_flips >= 150, mem_on(MEM_SYSFLEX_PROBE)
         pool_io_tick(sceKernelGetProcessTime());   // [pool] memory state line (pool_log)
+        if (g_other_fg == 1) { g_other_fg = 2; vn_event_s(VN_OTHER_FG, "Another FG plugin"); }   // debug_hooks.h: another plugin that generates frames
 #ifdef VCFG_NETPOOL
         np_loader_notice();
 #endif

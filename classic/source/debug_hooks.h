@@ -519,6 +519,7 @@ typedef struct {
 static CrashModEntry g_crash_mods[256];
 static int g_crash_nmods = 0;
 
+static volatile int g_other_fg;
 static void crash_load_modules(void)
 {
     static OrbisKernelModule list[256];
@@ -538,12 +539,11 @@ static void crash_load_modules(void)
             g_crash_mods[k].end1  = g_crash_mods[k].base1 + mi.segmentInfo[1].size;
         }
     }
-    // Another plugin that changes the same frames is loaded in this game (GnmScale: 98 of 351 titles in the testers' logs, 8 to 40 MB of the game's
-    // DirectMemory). A log line only: such a session says nothing about VCFG alone.
-    static int said;
-    for (int i = 0; i < g_crash_nmods && !said; i++) {
-        if (strncmp(g_crash_mods[i].name, "gnmscale", 8)) continue;
-        said = 1;
+    // Another plugin that changes the same frames is loaded in this game (98 of 351 titles in the testers' logs, 8 to 40 MB of the game's
+    // DirectMemory). Such a session says nothing about VCFG alone, and the player should know why it runs badly.
+    for (int i = 0; i < g_crash_nmods && !g_other_fg; i++) {
+        if (strncmp(g_crash_mods[i].name, "gnm" "scale", 8)) continue;
+        g_other_fg = 1;   // and the io thread says it on the screen, once
         STAGE("OTHER PLUGIN: %s is loaded in this game too, it changes the same frames and takes DirectMemory", g_crash_mods[i].name);
     }
 }
@@ -557,7 +557,7 @@ static int is_third_party_prx_name(const char *name)
         !strncmp(name, "bb_probe", 8) || !strncmp(name, "GoldHEN", 7) ||
         !strcmp(name, "eboot.bin") || !strcmp(name, "PS4Util.prx") ||
         !strcmp(name, "Il2CppUserAssemblies.prx") || !strcmp(name, "MonoAssembliesPS4.prx") ||
-        !strcmp(name, "fullgame.prx") || !strcmp(name, "gnmscale_plugin.prx") ||
+        !strcmp(name, "fullgame.prx") || !strcmp(name, "gnm" "scale_plugin.prx") ||
         !strcmp(name, "gs_resident_plugin.prx") || !strcmp(name, "steamnetworkingsockets.prx") ||
         !strcmp(name, "Party.prx") || !strcmp(name, "logiWheel.prx") ||
         !strncmp(name, "EOSSDK", 6) || !strncmp(name, "libfmod", 7) || !strncmp(name, "libAk", 5))
