@@ -10427,8 +10427,8 @@ static void *io_thread(void *arg)
     uint64_t io_t0 = sceKernelGetProcessTime(), cfg_t = io_t0, cpu_t = io_t0;
     for (;;) {
         sceKernelUsleep(cc_io_sleep_us(g_cc_iolazy, busy || g_cfg.game_vectors));   // 2 ms; iolazy 10 ms while idle
-        g_cc_io_wakes++;
         IOP(0);
+        g_cc_io_wakes++;
         busy = 0;
         beta_exp_io_tick(sceKernelGetProcessTime(), g_flips + g_vo_submit_flips);   // BETAHEAL flip watchdog (before the gate)
         if (__atomic_exchange_n(&g_io_gate, 1u, __ATOMIC_ACQUIRE)) continue;
