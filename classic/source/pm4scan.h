@@ -192,7 +192,7 @@ typedef int      (*pm4_readable_fn)(const void *p, size_t n, void *user);   // 1
 typedef uintptr_t (*pm4_region_end_fn)(const void *p, void *user);       // end of the readable VM region holding p, 0: unknown
 typedef uint64_t (*pm4_clock_us_fn)(void *user);
 
-enum { PM4_FULL = 1, PM4_TRACK = 2 };
+enum { PM4_FULL = 1, PM4_TRACK = 2, PM4_SIZES = 4 };   // SIZES, alone: the bound targets of the draws, and with own[] what full-screen passes read (gvlook.h)
 enum { PM4_OK = 0, PM4_ABORT_TIME = 1, PM4_ABORT_SIZE = 2, PM4_ABORT_BADPKT = 3, PM4_ABORT_UNREADABLE = 4,
        PM4_ABORT_RESYNC = 5 };   // RESYNC: resumed walk, the frame no longer has the pass of the cursor (rs_mismatch)
 
@@ -240,6 +240,7 @@ typedef struct {
     uint32_t budget_us;         // walk time per frame (all calls), then abort
     uint32_t max_dwords;        // total dwords per frame
     uint64_t display[8]; uint32_t ndisplay;  // display buffer addresses (excluded from candidates)
+    uint64_t own[16]; uint32_t nown;         // the game's own scan-out buffers (upscale.h): is one read from again? SIZES looks for that, too
     pm4_desc_t trk_desc; uint32_t trk_ordinal; int trk_on, cam_on, watch_only, watch_done;   // tracked target + cam_cb gates
     // ---- register shadow (current state while walking). Kept across frames: the hardware keeps register state
     // between submits too, and a game may bind a target once and draw into it in the next frame's first call ----
@@ -355,9 +356,18 @@ typedef struct {
     uint32_t ntaa_src, taa_tbl_miss; uint64_t taa_src[4][2];
     pm4_taa_tex_t taa_ev[PM4_TAA_EVT];
     pm4_taa_t taa[PM4_MAX_TAA];
+    uint32_t own_drawn, own_read, own_cs, own_seen;   // bit i: the frame drew into own[i]; a draw bound it as a texture before that,
+                                // i.e. an older picture; a compute shader bound it, to read or to write; anything bound it
     pm4_pro_disp_t pro_disp;    // read-only snapshot of game CB/T# targeting PM4RT_DISPLAY (logged on Pro only)
 } pm4_frame_t;
 
+// The buffers of own[] an older picture was read from. A descriptor does not say whether a compute shader reads or writes: a game that
+// writes its frame that way binds the one buffer it shows next. Only another one beside the one drawn or written is an older picture.
+static inline uint32_t pm4_own_old(const pm4_frame_t *f)
+{
+    const uint32_t c = f->own_cs;
+    return f->own_read | (f->own_drawn ? c & ~f->own_drawn : c & (c - 1u) ? c : 0u);
+}
 void pm4_frame_begin(pm4_frame_t *f);
 // start of one sceGnmSubmit* call (the tracker's entry indices are per call)
 void pm4_call_begin(pm4_frame_t *f);

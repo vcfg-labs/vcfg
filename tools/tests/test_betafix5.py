@@ -41,6 +41,10 @@ extern void exit(int);
 @DEFS@
 @LATE@
 @FG60@
+static struct { int fps_lock, target_hz; } g_cfg;
+static volatile int g_detected_60fps, g_out_hz = 60, g_hz_last_err;
+static int g_auto_route;
+@N60@
 typedef struct { int det60, fgon_t, leave_t, probes, fg_frames, locked; } out_t;
 /* one session: own[i] = the game's own rate x10 in window i (0.5 s); classic AUTO (auto_route) or not */
 static out_t run(const unsigned *own, int n, int auto_route, int fps_lock, int det60_at_120)
@@ -87,6 +91,18 @@ int main(void)
     nw = 0; put(600, 300); o = run(w, nw, 1, 30, 0);
     ASSERT(o.probes == 0 && o.fg_frames == 600 && o.leave_t < 0);
     printf("5 a 30 fps classic title (never at 60): FG all the time\n");
+    /* P2 #21c: exhaustive at 60 Hz */
+    const int locks[4] = { 0, 20, 30, 60 };
+    g_out_hz = 60; g_cfg.target_hz = 60; g_hz_last_err = 0;
+    for (int d60 = 0; d60 <= 1; d60++)
+        for (int li = 0; li < 4; li++)
+            for (int ar = 0; ar <= 1; ar++) {
+                g_detected_60fps = d60; g_cfg.fps_lock = locks[li]; g_auto_route = ar;
+                int want_new = !native60_blocks_fg();
+                int want = !d60 || !ar || (locks[li] > 0 && locks[li] < 60);   /* LOCK60: a path chosen by hand, or a lock below 60 */
+                ASSERT(want_new == want);
+            }
+    printf("6 exhaustive at 60 Hz (16 cases): a native 60 gets no FG on the auto route with the lock at 60, only there\n");
     return 0;
 }
 """
@@ -95,8 +111,11 @@ int main(void)
 def run() -> str:
     i, j = MAIN_C.index("/* fg60 core"), MAIN_C.index("/* end fg60 core */")
     a, b = MAIN_C.index("/* late60 core"), MAIN_C.index("/* end late60 core */")
+    ns = MAIN_C.index("static inline int hfr_allows_60fps_fg(void)")
+    ne = MAIN_C.index("static volatile uint32_t g_vb_win_q8")
+    n60 = MAIN_C[ns:ne].replace("static int g_auto_route __attribute__((unused));", "")
     prog = (PROG.replace("@DEFS@", define("LATE60_MIN_30_WINS")).replace("@LATE@", MAIN_C[a:b])
-            .replace("@FG60@", MAIN_C[i:j]))
+            .replace("@FG60@", MAIN_C[i:j]).replace("@N60@", n60))
     cfg = json.loads((ROOT / "config.json").read_text(encoding="utf-8"))
     llvm = pathlib.Path(cfg["llvm_bin"])
     out = pathlib.Path(tempfile.mkdtemp(prefix="betafix5_"))
@@ -112,7 +131,8 @@ def run() -> str:
 
 def static_checks() -> None:
     m = MAIN_C
-    assert m.count("(!g_detected_60fps || (g_cfg.fps_lock == 30 && !g_auto_route)) &&") == 2, "both want_fg sites"
+    assert m.count("(!native60_blocks_fg()) &&") == 2 and "return g_auto_route && !(g_cfg.fps_lock > 0 && g_cfg.fps_lock < 60);" in m, "both want_fg sites"
+    # P1 #12: restored exact ca09fce check (removed orig_auto_path bypass so built-in classic titles stay classic under AUTO)
     assert "g_auto_route = fp == FGP_AUTO && !g_cfg.manual_mode;" in m and "g_cls_auto = g_auto_route;" in m
     tick = m[m.index("static void tick(uint32_t n, uint32_t handle, uint32_t index, uint32_t mode)"):]
     tick = tick[:tick.index("\n}\n")]
@@ -123,9 +143,9 @@ def static_checks() -> None:
     lad = lad[:lad.index("\n}\n")]
     i = lad.index('why = "classic boot saw ~60 fps -> native";')
     seg = lad[i:i + 600]
-    assert seg.index("if (g_cfg.fps_lock == 30 && !g_auto_route)") < seg.index("vn_event(VN_LADDER_NATIVE_60"), \
+    assert seg.index("if (!native60_blocks_fg())") < seg.index("vn_event(VN_LADDER_NATIVE_60"), \
         "the 'not needed' text only where FG really stays off"
-    assert "if (c->framegen && g_detected_60fps) g_auto_route = 0;" in m, "FG on at 60 from the game menu = the player's choice"
+    assert "if (c->framegen && g_detected_60fps && c->target_hz < 100 && __atomic_load_n(&g_out_hz, __ATOMIC_RELAXED) < 100)" in m and "g_auto_route = 0;   // BETAFIX5:" in m, "FG on at 60 from the game menu = the player's choice"
     print("6 main.c: both want_fg sites, AUTO route, no probe, fg60 canvas-only, the 8 s way back, the classic 60 text")
 
 

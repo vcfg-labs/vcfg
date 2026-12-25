@@ -119,7 +119,10 @@ class Rcas8AaLight(unittest.TestCase):
         self.assertIn("if ((rcas_flags & 3u) == 3u && real_aa_on()) return rcas_flags | 48u;", fn)
         self.assertIn("rcas_flags1 = rcas_static_flag(rcas_flags1);", MAIN_C)
         self.assertIn("rcas_flags2 = rcas_static_flag(rcas_flags2);", MAIN_C)
-        self.assertEqual(MAIN_C.count("rcas_static_flag("), 3)       # definition + the two mid tables
+        # definition + the two mid tables + the canvas's 2.36 tier (fg8_c236_post: the same warp8 mid, mid only)
+        self.assertEqual(MAIN_C.count("rcas_static_flag("), 4)
+        c236 = MAIN_C.split("static uint32_t fg8_c236_post(", 1)[1].split("\n}\n", 1)[0]
+        self.assertIn("calc_rcas_params(1u /*mid only*/, &con, &fl);\n    fl = rcas_static_flag(fl);", c236)
         post8 = MAIN_C.split("static uint32_t build_dcb_post8(", 1)[1].split("\n}\n", 1)[0]
         self.assertNotIn("rcas_static_flag", post8)                   # real-frame-only pass never honours it
 

@@ -109,6 +109,11 @@ define internal void @w.raw.buffer.store.v4f32(<4 x float> %x,<4 x i32> %d,i32 %
   call void @rt_st32(i32 %x3,i32 %b,i32 %n,i32 %v3,i32 %s)
   ret void
 }
+define internal void @w.raw.buffer.store.v4i32(<4 x i32> %x,<4 x i32> %d,i32 %v,i32 %s,i32 %c) #9 {
+  %f = bitcast <4 x i32> %x to <4 x float>
+  call void @w.raw.buffer.store.v4f32(<4 x float> %f,<4 x i32> %d,i32 %v,i32 %s,i32 %c)
+  ret void
+}
 define internal <2 x i32> @w.raw.buffer.load.v2i32(<4 x i32> %d,i32 %v,i32 %s,i32 %c) #9 {
   %b = extractelement <4 x i32> %d,i32 0
   %n = extractelement <4 x i32> %d,i32 2
@@ -146,7 +151,17 @@ define internal <4 x float> @w.image.load.2d.v4f32.i32(i32 %m,i32 %x,i32 %y,<8 x
   %id = extractelement <8 x i32> %t,i32 0
   call void @rt_img_load(i32 %m,i32 %x,i32 %y,i32 %id,ptr %p)
   %r = load <4 x float>,ptr %p,align 16
-  ret <4 x float> %r
+  %w3 = extractelement <8 x i32> %t,i32 3        ; DST_SEL_X 0 / 1 of a real descriptor (type 9, 2D): x is that constant
+  %ty = lshr i32 %w3,28
+  %is2d = icmp eq i32 %ty,9
+  %sel = and i32 %w3,7
+  %lo = icmp ult i32 %sel,2
+  %const = and i1 %is2d,%lo
+  %cf = uitofp i32 %sel to float
+  %x0 = extractelement <4 x float> %r,i32 0
+  %x1 = select i1 %const,float %cf,float %x0
+  %r1 = insertelement <4 x float> %r,float %x1,i32 0
+  ret <4 x float> %r1
 }
 define internal <4 x float> @w.image.sample.lz.2d.v4f32.f32(i32 %m,float %u,float %v,<8 x i32> %t,<4 x i32> %s,i1 %w,i32 %a,i32 %b) #9 {
   %p = alloca <4 x float>,align 16
@@ -200,7 +215,7 @@ def vector_loads():
     return '\n'.join(out)
 
 KNOWN = {'raw.buffer.load.i16', 'raw.buffer.load.f32', 'raw.buffer.store.i16', 'raw.buffer.store.f32',
-         'raw.buffer.store.v4f32', 's.buffer.load.i32', 's.buffer.load.f32', 's.buffer.load.v2f32',
+         'raw.buffer.store.v4f32', 'raw.buffer.store.v4i32', 's.buffer.load.i32', 's.buffer.load.f32', 's.buffer.load.v2f32',
          's.buffer.load.v4f32', 's.buffer.load.v8f32', 's.buffer.load.v16f32', 'image.load.2d.v4f32.i32',
          'image.sample.lz.2d.v4f32.f32', 'image.store.2d.v4f32.i32', 'fmad.ftz.f32', 'rcp.f32', 's.barrier',
          'raw.buffer.load.i32', 'raw.buffer.store.i32', 'raw.buffer.load.v2i32', 'raw.buffer.store.v2i32',
@@ -209,6 +224,7 @@ KNOWN = {'raw.buffer.load.i16', 'raw.buffer.load.f32', 'raw.buffer.store.i16', '
 
 def lower(text, name):
     out = []
+    step = None
     for line in text.splitlines():
         if line.startswith(';') or line.startswith('target triple'):
             continue
@@ -222,6 +238,16 @@ def lower(text, name):
             m = re.match(r'@norms = internal addrspace\(3\) global \[(\d+) x float\] undef', line)
             assert m and int(m.group(1)) <= 8192, line                 # rt.c norms[8192]
             out.append(f'@norms = external global [{m.group(1)} x float], align 16')
+            continue
+        if line == 'define amdgpu_cs void @main(ptr addrspace(4) inreg %tbl, i32 inreg %ft_step, i32 inreg %gx, i32 inreg %gy, i32 %tid) #0 {':
+            # the third user SGPR (flow_t / gather_t: which generated frame) comes from the table's last dword
+            exp = 'dllexport ' if WIN else ''
+            out.append(f'define {exp}void @k_{name}(ptr %tbl, i32 %gx, i32 %gy, i32 %tid) #0 {{')
+            step = ['  %ft_step_p = getelementptr i8,ptr %tbl,i64 4092', '  %ft_step = load i32,ptr %ft_step_p,align 4']
+            continue
+        if step and line == 'entry:':
+            out += [line, *step]
+            step = None
             continue
         if line.startswith('define amdgpu_cs void @main('):
             assert line == 'define amdgpu_cs void @main(ptr addrspace(4) inreg %tbl, i32 inreg %gx, i32 inreg %gy, i32 %tid) #0 {', line
@@ -243,6 +269,19 @@ def clang(args):
     pic = () if WIN else ('-fPIC',)
     subprocess.run([CLANG, f'--target={TRIPLE}', '-O2', *isa, *pic,
                     '-fno-builtin', '-ffp-contract=off', '-Wno-override-module', *args], check=True, capture_output=True, text=True)
+
+def depth_tsharp(table, at, tid, w=1920, h=1080):
+    """the game's depth T# of a stand: depth_near and pcnet scale by the size in dword 2. Left 0 every cell reads texel (0, 0), and a
+    whole stand ran without depth unseen (2026-12-21 .. 24)"""
+    table[at // 4] = tid
+    table[at // 4 + 2] = (h - 1) << 14 | (w - 1)
+
+def depth_arrived(pool, offset, z):
+    """after depth_near: its 480x270 FP16 cells must not be constant when the depth it read is not"""
+    import numpy as np
+    near = pool[offset:offset + 480 * 270 * 2].view('<f2')
+    z = np.asarray(z)
+    assert z.min() == z.max() or near.min() != near.max(), f'depth_near wrote {near[0]} everywhere: the shaders got no depth'
 
 def build_dll(ir_dir, names, out, linker, jobs=2):
     """Lower each named kernel, compile and link them with rt.c into out/kernels.dll (.so on POSIX)."""

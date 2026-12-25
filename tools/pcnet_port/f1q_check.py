@@ -63,7 +63,7 @@ class Kernels:
         t[(gt + 32) // 4 + 2] = (FW - 1) | ((FH - 1) << 14)          # T# width / height (gmv_splat_w maps by them)
         t[d['CV_GWIDE'] // 4:d['CV_GWIDE'] // 4 + 4] = np.array([1, 1, 0, 0], np.float32).view(np.uint32)
         t[d['CV_ZFLAGS'] // 4:d['CV_ZFLAGS'] // 4 + 4] = [1, 1, 1, 0]
-        t[d['CV_ZTEX'] // 4] = TID['z']
+        cpuir.depth_tsharp(t, d['CV_ZTEX'], TID['z'])
         for j, (o, b) in enumerate(man['pc_buffers'].values()):
             self.vsharp(pt + 128 + 16 * j, o, b)
 
@@ -99,6 +99,7 @@ class Kernels:
         self.view(self.buf['reset_flag'][0], '<f4', 3)[:] = 0
         out = {}
         self.run('depth_near')
+        cpuir.depth_arrived(self.pool, self.buf['depth_b'][0], zB)
         out['depth_b'] = self.view(self.buf['depth_b'][0], '<f2', QH * QW).reshape(QH, QW).astype(np.float32)
         vo = d['CV_GMV_VEC_OFFSET']
         for n in ('gmv_splat', 'gmv_splat_w'):

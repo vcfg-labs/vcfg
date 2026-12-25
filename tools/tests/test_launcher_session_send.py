@@ -66,6 +66,10 @@ def main() -> int:
 
     # called at launcher start right after crash auto-send
     assert re.search(r"check_auto_send_crashes\(a\);\n\s*send_pending_sessions\(a\);\n\s*\n\s*if \(video_init\(\)\)", src), "call site"
+    # a picture before the game scan and the network, and the crash upload has its own total budget
+    assert src.index("if (!video_init()) startup_splash(&fonts);") < src.index("    load_settings(a);\n    a->debug_log"), "splash"
+    ca = src[src.index("static void check_auto_send_crashes(App *a)"):src.index("// ---- session summary upload")]
+    assert "g_net_cap_ms = net_now_ms() + CRASH_BUDGET_MS;" in ca and "g_net_cap_ms = 0;" in ca, "crash upload budget"
     print("test_launcher_session_send: OK")
     return 0
 

@@ -103,6 +103,13 @@ All keys are optional except `v`, `cusa`, `console_id`, `boot` and `end`. Missin
 |---|---|---|
 | `dm_tot`, `dm_free` | int | MiB at start, from `PRODIAG boot:` |
 | `boot_stage` | str | ≤ 32 chars, last stage reached in `boot-CUSA.txt` |
+| `mem_plan` | str | ≤ 32 chars, classic only (2.37-beta21+): the memory planner's token (`none` until the planner runs) |
+| `mem_stage` | int | classic only (2.37-beta21+): `/data/bb_probe/mem_stage`, 0..7 (default 7) |
+| `sf_kb` | int | classic only (2.37-beta21+): KiB of system flexible memory the plugin holds (absent until set) |
+| `gf_rung` | int | classic only (2.37-beta21+): game-first release ladder rung (0 = none; absent until set) |
+
+The four beta21 keys are additive. The server drops them as unknown keys until `tools/telemetry_server/telemetry_db.py`
+lists them (a later migration); the plugin sends them already.
 
 ### End
 | key | type | notes |
@@ -132,7 +139,7 @@ From the engine (classic checks every rule; Pro checks the crash guard, the unsu
 | `RES_REJECT_<W>X<H>` | no FG for this output size, e.g. `RES_REJECT_3360X1890` (#84). `RES_REJECT` when the size is unknown |
 | `PRO_RES_TO_CLASSIC` | classic on a PS4 Pro: the new mode cannot take this size, the start went to classic 2.36 |
 | `FG_PIN_CLASSIC` | classic on a PS4 Pro: `fg_path` NEW was asked, the title is pinned to classic 2.36 |
-| `FG_BASE_CLASSIC` | classic on a base PS4, FG running: `fg_path` AUTO, the title starts classic 2.36 by default (CUSA18723, CUSA08519 and CUSA17419 families, CUSA16490, CUSA16596); a not-running reason wins |
+| `FG_BASE_CLASSIC` | only up to 2.37-beta21: classic on a base PS4, FG running: `fg_path` AUTO, the title starts classic 2.36 by default (CUSA18723, CUSA08519 and CUSA17419 families, CUSA16490, CUSA16596); a not-running reason wins |
 | `NO_MBUF` | FG is not running: `INERT: NO MBUF (n)` |
 | `LOWMEM` | FG is not running: an inert text with `LOWMEM` (e.g. `INERT: SAFE CANVAS LOWMEM`) |
 | other | FG is not running: the inert text without `INERT: ` and `SAFE `, in upper case, other characters as `_` (e.g. `NO_DISPLAY_MEM`, `CANVAS_FORMAT`) |

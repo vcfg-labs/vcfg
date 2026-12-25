@@ -5,7 +5,10 @@
 ;        +0x100 V#F (120x68 float2, 1080p full-res px, mid grid), +0x120 V#misc (0 = scene-change count, 1 = t),
 ;        +0x150 V#GK (120x68 foreground splat keys of fgs8, 8.4).
 ; Combines Track 1 (side5 @side_lerp + occlusion relief + 6-unit ALU Micro-MLP @mlp_cw) and Track 2 (Fixed-Pyramid
-; Pro Multi-Resolution 720p/900p/1080p/1440p/2160p reading W-1 and H-1 from T#out dword 2).
+; Pro Multi-Resolution 720p/900p/1080p/1440p/2160p reading W-1 and H-1 from T#cur dword 2).
+; mid1080: when T#out is narrower than T#cur (1920x1080 mid for a 3200x1800 / 3840x2160 game), one thread per OUTPUT
+; pixel samples the nearest native pixel floor(out * Wcur / Wout) (scale at +0x230) and stores at the output coord;
+; equal dims keep x = out (unchanged math).
 target triple = "amdgcn--"
 declare <4 x float> @llvm.amdgcn.image.sample.lz.2d.v4f32.f32(i32 immarg, float, float, <8 x i32>, <4 x i32>, i1 immarg, i32 immarg, i32 immarg)
 declare <4 x float> @llvm.amdgcn.image.load.2d.v4f32.i32(i32 immarg, i32, i32, <8 x i32>, i32 immarg, i32 immarg)
@@ -721,8 +724,16 @@ entry:
   %vf = load <4 x i32>, ptr addrspace(4) %pf, align 16, !invariant.load !0
   %pm = getelementptr i8, ptr addrspace(4) %tbl, i64 288
   %vm = load <4 x i32>, ptr addrspace(4) %pm, align 16, !invariant.load !0
-  %to2 = extractelement <8 x i32> %to, i32 2
+  %to2 = extractelement <8 x i32> %tc, i32 2
   %wm1 = and i32 %to2, 16383
+  %tow = extractelement <8 x i32> %to, i32 2
+  %tow_w = and i32 %tow, 16383
+  %dne = icmp ne i32 %tow_w, %wm1
+  ; mid1080 scale (fg8_table.h +0x230, written only with a smaller T#out): S = ceil(Wcur * 2^30 / Wout) per axis
+  %mscp = getelementptr i8, ptr addrspace(4) %tbl, i64 560
+  %mscv = load <2 x i32>, ptr addrspace(4) %mscp, align 8, !invariant.load !0
+  %mscx = extractelement <2 x i32> %mscv, i32 0
+  %mscy = extractelement <2 x i32> %mscv, i32 1
   %hm1_sh = lshr i32 %to2, 14
   %hm1 = and i32 %hm1_sh, 16383
   %wi = add i32 %wm1, 1
@@ -781,8 +792,23 @@ entry:
   %ly = lshr i32 %tid, 3
   %bxp = shl i32 %gx, 3
   %byp = shl i32 %gy, 3
-  %x = add i32 %bxp, %lx
-  %y = add i32 %byp, %ly
+  %xo = add i32 %bxp, %lx
+  %yo = add i32 %byp, %ly
+  ; mid1080: nearest source pixel floor(out * Wcur / Wout) = mulhi(4 * out, S) (exact for Wout < 2^15, Wcur < 4 Wout)
+  %xo4 = shl i32 %xo, 2
+  %yo4 = shl i32 %yo, 2
+  %xo4w = zext i32 %xo4 to i64
+  %yo4w = zext i32 %yo4 to i64
+  %mscxw = zext i32 %mscx to i64
+  %mscyw = zext i32 %mscy to i64
+  %xmw = mul i64 %xo4w, %mscxw
+  %ymw = mul i64 %yo4w, %mscyw
+  %xmh = lshr i64 %xmw, 32
+  %ymh = lshr i64 %ymw, 32
+  %xm = trunc i64 %xmh to i32
+  %ym = trunc i64 %ymh to i32
+  %x = select i1 %dne, i32 %xm, i32 %xo
+  %y = select i1 %dne, i32 %ym, i32 %yo
   %xf = uitofp i32 %x to float
   %yf = uitofp i32 %y to float
   %u_nat = fadd float %xf, 0.5
@@ -1438,7 +1464,7 @@ hud_done:
   %st_px = fcmp oeq float %es, 0.0
   %alpha = select i1 %st_px, float 1.0, float 0x3FEFDFDFE0000000 ; 254/255
   %out = insertelement <4 x float> %out2, float %alpha, i32 3
-  call void @llvm.amdgcn.image.store.2d.v4f32.i32(<4 x float> %out, i32 15, i32 %x, i32 %y, <8 x i32> %to, i32 0, i32 0)
+  call void @llvm.amdgcn.image.store.2d.v4f32.i32(<4 x float> %out, i32 15, i32 %xo, i32 %yo, <8 x i32> %to, i32 0, i32 0)
   ret void
 }
 

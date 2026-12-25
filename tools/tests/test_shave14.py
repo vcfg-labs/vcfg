@@ -41,6 +41,8 @@ import unittest
 
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
 
+import adapt_host as ah  # noqa: E402
+import test_lowmem_valve as lv  # noqa: E402
 from test_pace_policy import MAIN_C, ROOT, compile_and_run, extract_function
 
 HOOKS_H = (ROOT / "classic" / "source" / "debug_hooks.h").read_text(encoding="utf-8", errors="replace")
@@ -91,9 +93,8 @@ def _replay_source() -> str:
     mbase = re.search(r"static int g_mbase\s*=\s*(\d+);", rt["MAIN_MBASE_DECLS"])
     harness = rt["HARNESS_C"].replace("__MAIN_MBASE_DECLS__", rt["MAIN_MBASE_DECLS"]).replace(
         "__INIT_G_MBASE__", mbase.group(1) if mbase else "3")
-    cfg_end = "    int audio_fix;\n} fg_config_t;"
-    assert cfg_end in harness
-    harness = harness.replace(cfg_end, "    int audio_fix;\n    int below30;\n} fg_config_t;")
+    assert harness.count("\n} fg_config_t;") == 1
+    harness = harness.replace("\n} fg_config_t;", "\n    int below30;\n} fg_config_t;")
     replay = rt["REPLAY_HELPER_C"]
     for key in ("ON_OUR_BUF_LINE", "FG8_RESOLVE_FN", "FLIP_PCOPY_BLOCK", "REG_START0_RESET", "REG_FMT_BLOCK",
                 "LATENCY_FG_EXPR", "REG_BUF_LOOP", "PCOPY_AVAIL_BLOCK", "REG_FALLBACK_BLOCK"):
@@ -163,15 +164,13 @@ __TRACE_CALLS__
     fns, calls = _trace_c()
     main = main.replace("__TRACE_FNS__", fns).replace("__TRACE_CALLS__", calls)
     full = "\n".join([
-        harness, rt["FAMILIES_BODY"], rt["HOOKS_DECLS"], rt["HOOKS_VMAP"], rt["MAIN_ALLOC_PART1"], rt["HOOKS_CORE"],
-        rt["MAIN_ALLOC_PART2"], replay, S14_LOG_DECLS, S14_DECIDE_STUBS, decide_src(),
+        harness, "static int g_canvas_mode;\nstatic int canvas_release_blocked(void) { return 0; }\nstatic void canvas_forget_pool(void) {}",
+        rt["FAMILIES_BODY"], rt["HOOKS_DECLS"], rt["HOOKS_VMAP"], "static uint32_t g_cv_np = 0;", rt["MAIN_ALLOC_PART1"], rt["HOOKS_CORE"],
+        rt["MAIN_ALLOC_PART2"], rt["ALLOC_MBUFS_FN"], replay, S14_LOG_DECLS, S14_DECIDE_STUBS, decide_src(),
         extract_function(MAIN_C, "static void s14_log_decision("),
         extract_function(MAIN_C, "static void s14_after_register("), extract_function(MAIN_C, "static int pace_pcopy("),
         main])
-    full = re.sub(r"\b(0x[0-9a-fA-F]+)L\b", r"\1LL", full)
-    full = re.sub(r"\b(\d+)L\b", r"\1LL", full)
-    full = full.replace("unsigned long long", "uint64_t").replace("long long", "int64_t").replace("unsigned long", "uint64_t")
-    return re.sub(r"\blong\b", "int64_t", full)
+    return lv.host_text(full)
 
 
 S14_LOG_DECLS = """
@@ -594,12 +593,14 @@ __MENU_COMBO__
 __FAMILIES__
 __CFG_T__
 static char g_title_id[16] = "CUSA18723";
+static int warm_may(const fg_config_t *c) { (void)c; return 0; }
 static int g_known_game = 1, g_detected_60fps, g_is_neo, g_fg_off, g_adapt_early_crashes, g_adapt_shave2_failed;
 static int g_adapt_audio_fix_off, g_adapt_oom_adapt, g_af_adapt_overridden;
+__ADAPT_STATE__
 static int g_bench_enabled, g_safe_never, g_s14_on, g_s14_opt;
 static const char *g_s14_why;
 /* parse_ini_file_ex also reads dev keys into these */
-static volatile int g_gv_cal_winner = -1, g_tile_override = -1, g_tile_sweep = -1, g_t6_bit_override = -1;
+static volatile int g_gv_cal_winner = -1, g_tile_override = -1, g_tile_sweep = -1, g_t6_bit_override = -1, g_post_budget = 0, g_late_tail = 0, g_fade_hi = 0;
 __G_CFG__
 /* a tiny file system: the files plugin_load reads (config.ini, config-<TITLE>.ini, adapt-<TITLE>.ini, shave14_<TITLE>) */
 static const char *g_fs_path[4], *g_fs_text[4];
@@ -653,7 +654,11 @@ int main(void)
 class Shave14BootConfig(unittest.TestCase):
     """The real boot path, nothing injected: config.ini parsed by parse_ini_file, load_early_adapt_cfg, then s14_decide,
     with g_cfg at main.c's static initializer (s14_decide runs in plugin_load before the first cfg_apply_live). The
-    console run of 1d0943c (29/10, preset = 1, below30 = 0) printed no shave14 line: the preset never reached it."""
+    console run of 1d0943c (29/10, preset = 1, below30 = 0) printed no shave14 line: the preset never reached it.
+
+    Since the slim build (7033326, d0b3e79) load_early_adapt_cfg fixes the start to Quality without below30 whatever the
+    files say, so no start asks for two generated frames and no boot keeps the 16 MiB reserve: that is what these check
+    now (before: Fast and below30 turned it on). The decision itself is covered by the classes above."""
 
     @classmethod
     def setUpClass(cls):
@@ -662,7 +667,8 @@ class Shave14BootConfig(unittest.TestCase):
         cfg_t = cfg_t[:cfg_t.index("} fg_config_t;") + len("} fg_config_t;")]
         g_cfg = re.search(r"^static volatile fg_config_t g_cfg = .*$", MAIN_C, re.M).group(0)
         boot = re.search(r"^static int g_boot_preset = .*$", MAIN_C, re.M)   # absent in 1d0943c
-        fns = [extract_function(MAIN_C, "static uint32_t fnv1a_bytes("),
+        fns = [ah.adapt_fns(), ah.BETA_INI_COMMIT, ah.FORCEFG_STUB,
+               extract_function(MAIN_C, "static uint32_t fnv1a_bytes("),
                extract_function(MAIN_C, "static void cfg_apply_title_defaults("),
                extract_function(MAIN_C, "static void cfg_defaults("),
                extract_function(MAIN_C, "static int parse_ini_file_ex("),
@@ -676,19 +682,14 @@ class Shave14BootConfig(unittest.TestCase):
                re.search(r"^static const char k_s14_why_one_gen\[\] = .*$", MAIN_C, re.M).group(0),
                extract_function(MAIN_C, "static int s14_two_gen("),
                extract_function(MAIN_C, "static void s14_decide(")]
-        src = (BOOT_CFG.replace("__FAMILIES__", fam).replace("__CFG_T__", cfg_t).replace("__G_CFG__", g_cfg)
+        src = (BOOT_CFG.replace("__FAMILIES__", fam).replace("__CFG_T__", cfg_t).replace("__G_CFG__", g_cfg).replace("__ADAPT_STATE__", ah.ADAPT_STATE)
                .replace("__FNS__", "\n".join(fns)))
         combo = (ROOT / "overlay" / "menu_combo.h").read_text(encoding="utf-8").replace("#pragma once", "")
         cls.r = _rows(compile_and_run(src.replace("__MENU_COMBO__", combo)))
 
-    def test_fast_start_turns_shave14_on(self):
-        for k in ("fast_b30off", "fast_nospace", "title_fast"):
-            self.assertEqual((self.r[k]["on"], self.r[k]["opt"], self.r[k]["boot"]), ("1", "2", "fast"), k)
-
-    def test_quality_without_below30_stays_off(self):
-        self.assertEqual((self.r["quality_b30off"]["on"], self.r["quality_b30off"]["opt"]), ("0", "0"))
-        self.assertEqual((self.r["sharp_b30off"]["on"], self.r["sharp_b30off"]["opt"]), ("0", "0"))
-        self.assertEqual((self.r["quality_b30on"]["on"], self.r["quality_b30on"]["boot"]), ("1", "below30"))
+    def test_slim_boot_never_takes_shave14(self):
+        for k in ("fast_b30off", "fast_nospace", "title_fast", "quality_b30off", "sharp_b30off", "quality_b30on"):
+            self.assertEqual((self.r[k]["on"], self.r[k]["opt"], self.r[k]["boot"]), ("0", "0", "-"), k)
 
     def test_g_cfg_preset_untouched_before_init(self):
         # every other reader of g_cfg.preset before the first cfg_apply_live keeps v2.35's value (the static default)
@@ -742,19 +743,21 @@ class Shave14Pacing(unittest.TestCase):
             self.assertNotIn("g_pcopy_on ?", body, sig)
             self.assertNotIn("(g_pcopy_on ||", body, sig)
             self.assertNotIn("&& g_pcopy_on)", body, sig)
-        self.assertEqual(MAIN_C.count("(g_cfg.pace_order == 2) ? 0 : (!pace_pcopy());"), 2)
+        # both flip paths take the automatic order from one function (pacefix, before: "!pace_pcopy()" in place)
+        self.assertEqual(MAIN_C.count("(g_cfg.pace_order == 2) ? 0 : pacefix_pre_auto();"), 2)
+        self.assertIn("if (pace_pcopy()) return 0;", extract_function(MAIN_C, "static int pacefix_pre_auto("))
         self.assertNotIn("(g_cfg.pace_order == 2) ? 0 : (!g_pcopy_on);", MAIN_C)
 
 
 class Shave14CallSites(unittest.TestCase):
     def test_plugin_load_decides_before_the_early_reserve(self):
-        pl = MAIN_C[MAIN_C.index("s32 attr_public plugin_load("):]
+        pl = MAIN_C[MAIN_C.index("plugin_load(s32 argc"):]
         self.assertLess(pl.index("load_early_adapt_cfg();"), pl.index("s14_decide(m);"))
         self.assertLess(pl.index("s14_decide(m);"), pl.index("early display memory try"))
 
     def test_no_stdio_from_plugin_load(self):
         # every shave14 function plugin_load calls runs before libc is usable: raw kernel I/O and STAGE only
-        pl = extract_function(MAIN_C, "s32 attr_public plugin_load(")
+        pl = extract_function(MAIN_C, "plugin_load(s32 argc")
         called = sorted(set(re.findall(r"\b(s14_\w+)\(", pl)))
         self.assertEqual(called, ["s14_decide"])
         for name in called:
@@ -775,7 +778,8 @@ class Shave14CallSites(unittest.TestCase):
     def test_shave_budget(self):
         shave = extract_function(HOOKS_H, "static int32_t shave_game_alloc(")
         self.assertIn("flex_av >= need_tail + S14_FLEX_FLOOR", shave)
-        self.assertLess(shave.index("int flex_ok = "), shave.index("if (g_s14_state == 1 && g_pre_size >= S14_KEEP) {"))
+        self.assertLess(shave.index("int flex_ok = "), shave.index("        if (s14_on) {"))
+        self.assertIn("int s14_on = g_s14_state == 1 && g_pre_size >= S14_KEEP;", shave)
         self.assertIn("g_s14_tail_extra = (len - shave_av) < S14_EXTRA ? (len - shave_av) : S14_EXTRA;", shave)
         self.assertRegex(MAIN_C, r"#define S14_KEEP\s+0x1000000u")
         self.assertRegex(MAIN_C, r"#define S14_FLEX_FLOOR\s+0x1000000u")

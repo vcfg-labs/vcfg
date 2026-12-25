@@ -21,8 +21,9 @@
          interior vectors unchanged.
  C. Canvas runtime (classic/source/canvas_live.h):
       1. Flag off (gv_egomo_on() == 0): DCB words and descriptor tables across 127 frames (net, depth, gv shadow &
-         confirmed, gvbad, gvstill) are bit-for-bit identical to e76c369:classic/source/canvas_live.h, with 0
-         FlexibleMemory allocations.
+         confirmed, gvbad, gvstill) are bit-for-bit identical to the same canvas_live.h built without egomo
+         (CV_EGOMO 0), with 0 FlexibleMemory allocations. (The comparison with the canvas before the feature, e76c369,
+         ended with the canvas changes since: that header no longer fits gv.c and differs on purpose.)
       2. Flag on (gv_egomo_on() == 1): maps 0x180000 B FlexibleMemory (0 DirectMemory), stages the 5 egomo shaders,
          dispatches pyr -> bm -> solve -> vec -> ref with CV_EGO_TAB, binds 480x270 16_16 FLOAT to the game-vector slot
          with gv_wide decode 1 * raw + 0, hands double-buffered 3600 samples to gv_egomo_submit_samples, rejects noisy
@@ -46,8 +47,8 @@ CFG_PATH = ROOT / "config.json" if (ROOT / "config.json").exists() else REPO / "
 LLVM = pathlib.Path(json.loads(CFG_PATH.read_text(encoding="utf-8"))["llvm_bin"]) \
     if CFG_PATH.exists() else pathlib.Path("/usr/bin")
 OUT = pathlib.Path(os.environ.get("VCFG_TEST_OUT", str(REPO / "build" / "tests" / "egomo"))).resolve()
-BASE_SHA = "e76c369"
 sys.path.insert(0, str(HERE))
+import test_canvas_runtime   # noqa: E402  (T#/V# writers)
 import test_keepvec as KV   # noqa: E402
 
 
@@ -141,9 +142,10 @@ static int g_probe = 0, g_armed = 0, g_zfg = 0, g_zfg_cam = 0, g_gv_neo = 0;
 static void *(*g_gv_alloc)(size_t, size_t, int) = 0;
 static char g_title[16] = "CUSA05571";
 static char g_appver[16] = "01.00";
-static struct { struct { void *readable; void *readable_fresh; void *clock; uint32_t budget_us, max_dwords; } pf; } R;
+static struct { struct { void *readable; void *readable_fresh; void *region_end; void *clock; uint32_t budget_us, max_dwords; } pf; } R;
 static void pm4_readable(void) {}
 static void pm4_readable_fresh(void) {}   /* crash2: gv_egomo_load sets the uncached table check too */
+static void pm4_region_end(void) {}       /* crashfix: table reads clamped to their VM region */
 static void pm4_clock(void) {}
 static void prof_rd(void) {}
 static void prof_set_readable(void *p) { (void)p; }
@@ -307,7 +309,8 @@ def part_a() -> None:
     assert "gv_egomo_load" in gv_c, "gv_egomo_load missing in gv.c"
     zfg_mbs = cut_fn(gv_c, "int gv_zfg_mbs(void)")
     eg_idx = gv_c.index('#include "egomo.h"')
-    eg_slice = gv_c[eg_idx:]
+    last = cut_fn(gv_c, "void gv_egomo_cpu_stats(")   # the egomo block of gv.c ends with this function
+    eg_slice = gv_c[eg_idx:gv_c.index(last) + len(last)]
     code = PRE + A_HARNESS.replace("@ZFG_MBS@", zfg_mbs).replace("@EGOMO_GV@", eg_slice)
     out = run_c("egomo_a", code)
     print(out, end="")
@@ -1317,7 +1320,7 @@ def part_b() -> None:
         print("B -O0 -fno-builtin check: 0 libm calls in egomo.h")
 
 
-# ---------------------------------------------------------------- Part C: Flag-Off Bit Identity vs e76c369 + Flag-On Runtime
+# ---------------------------------------------------------------- Part C: Flag-Off Bit Identity vs a build without egomo + Flag-On Runtime
 FIXED = r"""
 extern void *VirtualAlloc(void *, size_t, unsigned long, unsigned long);
 static uint8_t *fixed_alloc(uint64_t at, size_t n)
@@ -1769,8 +1772,7 @@ int main(void)
        1) Steady 30 fps (33.3 ms) -> stays on CV_GOV_FULL (pcnet + full 17x1 egomo)
        2) Isolated 50 ms spikes (< 6/24 frames) or static copy-B loading frames (reset != 0) -> ignored, NO step-down
        3) Sustained overrun (36.8 ms) -> one window without FG measures whose load it is; on time without FG -> our
-          cost -> CV_GOV_LITE (gmv_gather + 9x1 egomo lite); still late there -> CV_GOV_CHEAP (f1q=0 + egomo lite), each
-          judged by its first window; probe step-up after growing pause (15 s -> 30 s -> 60 s) restores pcnet smoothly
+          cost -> CV_GOV_LITE (gmv_gather + 9x1 egomo lite), judged by its first window (ONETIER: no CHEAP behind it); probe step-up after growing pause (15 s -> 30 s -> 60 s) restores pcnet smoothly
           without cold flash */
     canvas_forget_pool();
     ASSERT(cv_gov_tier == CV_GOV_FULL && cv_gov_backoff == 0u);
@@ -1800,10 +1802,15 @@ int main(void)
        LITE straight after the window without FG */
     log_clear();
     sim_dt_us = 36800u; sim_ego_ticks = 160000u;   /* ~5.8 ms total GPU -> our cost caused the miss */
+    cv_gov_clear_win();   /* the whole long window at 36.8 ms: the cheaper tiers are compared with it below */
     { int k = 0; while (!cv_gov_meas) { ASSERT(++k <= 2 * 96); frame(1, 0.f, "gov_late_full"); } }
     ASSERT(cv_gov_tier == CV_GOV_OFF && cv_gov_meas_tier == CV_GOV_FULL && seen("one window without FG"));
     { int k = 0; while (cv_gov_meas) { ASSERT(++k <= 48); sim_now += 33333u; cv_gov_sample(sim_now, 33333u, 0u, 0u); } }
     ASSERT(cv_gov_tier == CV_GOV_FULL && cv_gov_trial == 3u);
+    /* the first frame after the window without FG is cold and has no egomo vectors: that is no change of the source, the
+       trial that judges the measured tier goes on (until 22.12 the governor never stepped down on egomo vectors) */
+    frame(1, 0.f, "gov_after_off");
+    ASSERT(cv_gov_trial == 3u && cv_gov_route_id == 1u);
     /* PACEFIX: the first 2 s after FG comes back are not judged (settle): + 72 frames */
     { int k = 0; while (cv_gov_tier != CV_GOV_LITE) { ASSERT(++k <= 96 + 72); frame(1, 0.f, "gov_check_full"); } }
     ASSERT(cv_gov_trial == 2u && seen("our cost (one tier down"));
@@ -1817,41 +1824,33 @@ int main(void)
         ASSERT(dcb_has(PKT3(0x15, 4, 1), 9u, 1u) && !dcb_has(PKT3(0x15, 4, 1), 17u, 1u));
     }
 
-    /* LITE is still late: its first window, judged against the window without FG, says our cost too ->
-       CV_GOV_CHEAP (f1q=0 + egomo lite), judged the same way: still our cost there -> the cheapest tier stays, no
-       second window without FG and none before the pause is over */
-    { int k = 0; while (cv_gov_tier != CV_GOV_CHEAP) { ASSERT(++k <= 96); frame(1, 0.f, "gov_trial_lite"); } }
-    ASSERT(seen("trial of tier 1:") && seen("our cost (one tier down"));
+    /* LITE is still late: judged against the window without FG its first window says our cost too, and faster than FULL by the felt
+       margin. ONETIER: the step to CHEAP was here (the same passes, f1q=0 is only in a build without the net) */
     log_clear();
-    sim_dt_us = 43000u; sim_ego_ticks = 55000u;
-    { int k = 0; while (cv_gov_trial) { ASSERT(++k <= 96); frame(1, 0.f, "gov_trial_cheap"); } }
-    ASSERT(cv_gov_tier == CV_GOV_CHEAP && cv_gov_bound == 2u && !cv_gov_meas && seen("staying on the cheapest tier"));
+    sim_dt_us = 35100u; sim_ego_ticks = 55000u;
+    { int k = 0; while (cv_gov_trial) { ASSERT(++k <= 96); frame(1, 0.f, "gov_trial_lite"); } }
+    /* TENTH: 35.1 ms against 36.8 are 5 %, so FULL stays (test_gov_picture.py) */
+    ASSERT(cv_gov_tier == CV_GOV_FULL && cv_gov_bound == 1u && !cv_gov_meas && seen("trial of tier 1") && seen("back, tier 0"));
     log_clear();
     frames(48, 1, "gov_ours_quiet");
-    ASSERT(cv_gov_tier == CV_GOV_CHEAP && cv_gov_bound == 2u && !seen("one window without FG"));
+    ASSERT(cv_gov_tier == CV_GOV_FULL && cv_gov_bound == 1u && !seen("one window without FG"));
+    (void)cv_gov_down(CV_GOV_LITE, sim_now); cv_gov_bound = 0u;   /* a scene where LITE was on time */
 
-    /* Recovery to 30 fps: on time for 15 s (a long window first) -> probe 2 -> 1; the probe 36.8 ms against 33.3 on
-       CHEAP is our cost at its first block -> back, the pause doubles to 30 s; then 1 and 0 smoothly */
+    /* Recovery to 30 fps: on time for 15 s -> probe 1 -> 0; the probe 36.8 ms against 33.3 on LITE is our cost at its first
+       block -> back, the pause doubles to 30 s; then 0 smoothly. 24.12: time on time is counted in frames, so these are played
+       (there was a jump of the clock by 16 s) */
     sim_dt_us = 33333u; sim_ego_ticks = 50000u;
-    frames(100, 1, "gov_ok_window");
-    sim_now += 16000000ull;
-    frames(24, 1, "gov_probe_2to1");
-    ASSERT(cv_gov_tier == CV_GOV_LITE && cv_gov_probing == 1u && seen("probe tier 2 -> 1"));
+    { int k = 0; while (cv_gov_tier != CV_GOV_FULL) { ASSERT(++k <= 100 + 16 * 30); frame(1, 0.f, "gov_ok_window"); } }
+    ASSERT(cv_gov_probing == 1u && seen("probe tier 1 -> 0"));
     sim_dt_us = 36800u; sim_ego_ticks = 160000u;
     frames(24, 1, "gov_probe_fail");
-    ASSERT(cv_gov_tier == CV_GOV_CHEAP && cv_gov_backoff == 1u);   /* backoff grew 15 s -> 30 s */
+    ASSERT(cv_gov_tier == CV_GOV_LITE && cv_gov_backoff == 1u);   /* backoff grew 15 s -> 30 s */
     sim_dt_us = 33333u; sim_ego_ticks = 50000u;
-    frames(100, 1, "gov_ok_window2");
-    sim_now += 16000000ull;
-    frames(24, 1, "gov_pause_16s_not_enough");
-    ASSERT(cv_gov_tier == CV_GOV_CHEAP);   /* 16 s < 30 s backoff */
-    sim_now += 16000000ull;
-    frames(24, 1, "gov_probe_30s");
-    ASSERT(cv_gov_tier == CV_GOV_LITE);
-    frames(200, 1, "gov_probe_kept");       /* the probe kept after its long window, the pause back to 15 s */
-    sim_now += 16000000ull;
-    frames(24, 1, "gov_probe_1to0");
-    ASSERT(cv_gov_tier == CV_GOV_FULL);
+    frames(100 + 16 * 30, 1, "gov_pause_16s_not_enough");
+    ASSERT(cv_gov_tier == CV_GOV_LITE);   /* 16 s < 30 s backoff */
+    { int k = 0; while (cv_gov_tier != CV_GOV_FULL) { ASSERT(++k <= 16 * 30); frame(1, 0.f, "gov_probe_30s"); } }
+    frames(200, 1, "gov_probe_kept");       /* the probe kept after its long window */
+    ASSERT(cv_gov_tier == CV_GOV_FULL && !cv_gov_probing);
     frame(1, 0.f, "gov_back_pcnet");
     {
         uint32_t *t = (uint32_t *)(cv_ctl + cv_pending_slot * CV_SLOT_BYTES);
@@ -1884,7 +1883,7 @@ def harness_c(ego_macro: bool) -> str:
     gv_mfg = KV.between("int gv_mvfg_target(", "int gv_scan_only_on(")
     gvc_blk = KV.between("// ---- gvcache: IO thread", "// ---- gvcache end")
     dfix = KV.between("// ---- depthfix:", "// ---- depthfix end")
-    fg_tbl = KV.DESC[KV.DESC.index("static inline void make_t_ex"):KV.DESC.index("static inline void fill_pcopy8_table")]
+    fg_tbl = test_canvas_runtime.T_SRC
     funcs = KV.fn("mk_t_target") + KV.fn("mv_score") + KV.fn("mv_collect") + wide + KV.fn("mvfg_pick") + KV.fn("mvw_target")
     defs = "#define CV_CAMMV 1\n" + ("#define CV_EGOMO 1\n" if ego_macro else "")
     return (KV.macro("PKT3") + h + FIXED + fg_tbl + KV.macro("PASS_BARRIER") + KV.macro("SET_PASS") + decls + pstruct +
@@ -1897,31 +1896,23 @@ def part_c() -> None:
     # flex fallback (netpool scratch): raw vectors / pyramids stay at the arena's own +0x080000.., never at +0 (ego_vec_out)
     assert "uint64_t esrc = ego_garlic ? pool : ebase + 0x080000u;" in cl_txt, "egomo flex fallback aliases ego_vec_out"
     assert "0x080000u + 0x0C4000u + 0x3100u" not in cl_txt and 0x080000 + 0x0C4000 + 0x3100 <= 0x148000, "egomo fallback overruns ego_samp"
-    base_dir = OUT / "base_e76c369"
-    base_dir.mkdir(parents=True, exist_ok=True)
-    txt = subprocess.run(["git", "-C", str(REPO), "show", f"{BASE_SHA}:classic/source/canvas_live.h"],
-                         capture_output=True, check=True).stdout
-    # the old header calls gv_zfg_invalid() without the generation it judged: adapted to today's signature
-    txt = txt.replace(b"gv_zfg_invalid();", b"gv_zfg_invalid(cv_zpend_gen);")
-    (base_dir / "canvas_live.h").write_bytes(txt)
-    base = run_c("egomo_c_base", harness_c(False), inc_first=base_dir, defines=("MODE_ON=0", "EGOMO_BASE_HEADER=1", "gv_mvfg_drop_limit()=11u"))   # the old header still asks for the removed drop limit
     no_ego = run_c("egomo_c_no_macro", harness_c(False), defines=("MODE_ON=0",))
     off = run_c("egomo_c_off", harness_c(True), defines=("MODE_ON=0",))
     on = run_c("egomo_c_on", harness_c(True), defines=("MODE_ON=1",))
-    fb = [l for l in base.splitlines() if l.startswith("F ")]
     fnm = [l for l in no_ego.splitlines() if l.startswith("F ")]
     fo = [l for l in off.splitlines() if l.startswith("F ")]
-    assert len(fb) == len(fnm) == len(fo) > 80, (len(fb), len(fnm), len(fo))
+    assert len(fnm) == len(fo) > 80, (len(fnm), len(fo))
     assert fnm == fo, "CV_EGOMO=1 with flag off differs from CV_EGOMO=0"
-    # Non-gvbad/gvstill frames (net, depth, gv, gvsh) are word-for-word = e76c369; gvbad/gvstill reflect Task 2 per-frame fallback on identified target
-    diff = [(a, b) for a, b in zip(fb, fo) if a != b and a.split()[1] not in ("gvbad", "gvstill")]
-    assert not diff, f"flag off differs from {BASE_SHA} outside gvbad/gvstill:\n" + "\n".join(f"{a}\n{b}" for a, b in diff[:6])
     gvbad_orders = [l.split()[-1] for l in fo if l.startswith("F gvbad ")]
     gvstill_orders = [l.split()[-1] for l in fo if l.startswith("F gvstill ")]
-    assert gvbad_orders[0] == "24" and all(x == "92" for x in gvbad_orders[1:]), gvbad_orders
-    assert gvstill_orders[:2] == ["92", "13"] and all(x == "24" for x in gvstill_orders[2:]), gvstill_orders
+    # an identified target falls back to the shadow after CV_MV_FB_K bad checks in a row (7457555: 3; it was the first)
+    k = int(re.search(r"#define CV_MV_FB_K (\d+)u", cl_txt).group(1))
+    # 26: the net's order (24 until pc_range and pc_layer came)
+    assert gvbad_orders[:k] == ["26"] * k and all(x == "92" for x in gvbad_orders[k:]) and len(gvbad_orders) > 2 * k, \
+        gvbad_orders
+    assert gvstill_orders[:2] == ["92", "13"] and all(x == "26" for x in gvstill_orders[2:]), gvstill_orders
     kinds = sorted({l.split()[1] for l in fo})
-    print(f"C flag off: {len(fo)} frames ({', '.join(kinds)}), CV_EGOMO=1 == CV_EGOMO=0 & {BASE_SHA} (0 B Flex) + Task 2 per-frame fallback")
+    print(f"C flag off: {len(fo)} frames ({', '.join(kinds)}), CV_EGOMO=1 == CV_EGOMO=0 (0 B Flex) + Task 2 per-frame fallback")
     fn_ = [l for l in on.splitlines() if l.startswith("F ")]
     assert fn_[:len(fo)] == fo, "egomo build before flag frames differs from flag-off"
     print("\n".join(l for l in on.splitlines() if l.startswith("C ")))

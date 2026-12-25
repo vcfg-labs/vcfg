@@ -115,7 +115,7 @@ class GmvStand:
         for j, n in enumerate(('GMV_KEY', 'GMV_VEC', 'GMV_MASK', 'GMV_STATS')):
             self.vsharp(gt + 64 + 16 * j, d[f'CV_{n}_OFFSET'], d[f'CV_{n}_BYTES'])
         t[(gt + 32) // 4] = TID['vel']
-        t[d['CV_ZTEX'] // 4] = TID['z']
+        cpuir.depth_tsharp(t, d['CV_ZTEX'], TID['z'])
         pt = d['CV_PTABLE']
         for j, (o, b) in enumerate(self.man['pc_buffers'].values()):
             self.vsharp(pt + 128 + 16 * j, o, b)
@@ -158,6 +158,7 @@ class GmvStand:
             elif name == 'gmv_post':
                 zo, zb = self.bidx['zero_weight'][1], self.bidx['zero_weight'][2]
                 self.zero_rgba[:, :, 0] = self.pool[zo:zo + zb].view(np.float32).reshape(QH, QW)
+        cpuir.depth_arrived(self.pool, z_b_off, z[..., 0])
         self.zpar ^= 1
         assert self.oob.value == 0, f'OOB={self.oob.value}'
         assert self.nan_stores.value == 0, f'NaN={self.nan_stores.value}'

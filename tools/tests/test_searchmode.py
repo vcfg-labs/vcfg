@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """SEARCHMODE + SEARCHMODE-b regression & integration tests:
-  T1. SEARCH mode budgets (25 ms piece walk, gap 1, 15 s CPU cap, 1s/2s/4s scan pauses, 5 s writer-unknown pause)
+  T1. SEARCH mode budgets (25 ms piece walk, 5 ms for gv_scan titles and at 30 / 60 fps, gap 1, 15 s CPU cap, 1s/2s/4s scan pauses, 5 s writer-unknown pause)
       and removal of the 24/64 piece limit (an 80-piece heavy frame walks to PM4_RS_DONE 'complete').
   T2. SEARCH -> LOCKED on confirmed vectors (all scanners off: walk, gvp, pairs, profile, cam; zero scans across +200 s
       covering the CUSA13323 86 s -> 192 s span), LOCKED -> SEARCH on target loss with KEEPVEC 10 s retry, and back to
@@ -8,7 +8,7 @@
   T3. Camera survival after velocity GIVE_UP (CUSA05571 scenario): depth kept alive + 2.5 s cam-only scans while cam_cb
       searches; LOCKED + deferred GVCAM unmap when camera confirms; full gv_scan stop if cam_cb gives up (6 zero-CB
       game scans).
-  T4. Static checks: main.c !gv_search_locked() gates, atomic gv_zfg_invalid, untouched gvcam.h / pm4scan.*, ASCII.
+  T4. Static checks: main.c !gv_search_locked() gates, atomic gv_zfg_invalid, ASCII.
   T5. SEARCHMODE-b review fixes (all verified to fail on 95dda1a via --verify-base-fails):
       R1: Universal CPU/time search bound on non-gv_scan paths (mv_fg default / gv_wide) + slow 120 s / 10 ms fallback
           after velocity give-up (g_mvw_gaveup / budget).
@@ -1007,10 +1007,24 @@ int main(int argc, char **argv) {
     reset_runtime("CUSA13323", "02.19", "* min=1 cpu=60000\n", NULL, "* shadow\n");
     g_scan_state = 1;
     frame_begin();
-    ASSERT(R.pf.budget_us == 25000u);
+    /* gv_scan titles: 5 ms per piece also in SEARCH (it was the 25 ms of the fast search until 5043112, b22: never more
+       than 5 ms of the submit thread on a title only listed in gv_scan); 25 ms stays for mv_fg / gv_wide titles below */
+    ASSERT(R.pf.budget_us == GVS_WALK_MS * 1000u);
+    {   /* mv_fg / gv_wide in SEARCH: 25 ms, but 5 ms at 30 fps (5f9c8d2) and at 60 fps (5043112) */
+        static const uint32_t dt_us[4] = { 0u, 16667u, 25000u, 33333u }, want_us[4] = { 25000u, 5000u, 25000u, 5000u };
+        reset_runtime("CUSA13323", "02.19", NULL, "CUSA13323\n", NULL);
+        for (int i = 0; i < 4; i++) {
+            g_flip_dt_us = dt_us[i];
+            r7_budget(want_us[i], PM4_RS_PIECES_MAX);
+        }
+        g_flip_dt_us = 0u;
+        reset_runtime("CUSA13323", "02.19", "* min=1 cpu=60000\n", NULL, "* shadow\n");
+        g_scan_state = 1;
+        frame_begin();
+    }
     R.begun = 0; pm4_resume_abort(&R.rs);
 
-    // Arm scan #1 and make every 64 packets exceed the 25 ms fine budget so the 80-call frame takes > 70 pieces
+    // Arm scan #1 and make every 64 packets exceed the fine budget so the 80-call frame takes > 70 pieces
     g_scan_state = 1;
     int frames_run = 0;
     while (g_scan_state == 1 && frames_run < 400) {
@@ -1034,7 +1048,7 @@ int main(int argc, char **argv) {
     ASSERT(log_seen("complete") && !log_seen("piece limit"));
     ASSERT(Z.ok == 1 && Z.addr == SIM_Z_ADDR);
     ASSERT(V.ok == 1 && V.addr == SIM_VEL_ADDR);
-    printf("T1 SEARCH budgets (25 ms, gap 1, 1s/2s/4s, cpu 15 s) + 80-piece frame completed (%u pieces, %u draws, 0 piece limit)\n",
+    printf("T1 SEARCH budgets (25 ms, 5 ms for gv_scan and at 30 / 60 fps, gap 1, 1s/2s/4s, cpu 15 s) + 80-piece frame completed (%u pieces, %u draws, 0 piece limit)\n",
            g_scan_rs.pieces, g_scan.draws);
 
     // =========================================================================
@@ -1053,7 +1067,11 @@ int main(int argc, char **argv) {
     g_scan_state = 1;
     GP.want = 2;
     GCAM.want = 2;
-    float dummy_st[192] = { 0 };
+#if GV_FIT
+    float dummy_st[sizeof(g_gvf_box.st) / sizeof(float)] = { 0 };   // gv_mvfg_fit copies the whole box
+#else
+    float dummy_st[1] = { 0 };
+#endif
     gv_mvfg_fit(dummy_st, vgen);
 #if GV_FIT
     ASSERT(g_gvf_box.full == 1u);
@@ -1281,7 +1299,8 @@ def static_checks() -> None:
 
     vout = main_c[main_c.index("int32_t sceVideoOutSubmitFlip_hook("):]
     vout = vout[:vout.index("\n}\n") + 3]
-    assert vout.count("if (!gv_search_locked()) prof_flip();") == 2
+    # the hibernation gate, a missed upscale, the plain flip; none of them without the lock
+    assert vout.count("if (!gv_search_locked()) prof_flip();") == vout.count("prof_flip();") == 3
 
     assert "SEARCH -> LOCKED: scanners off (walk, gvp, pairs, profile, cam)" in gv_c
     assert "LOCKED -> SEARCH: scanners on (walk, gvp, pairs, profile, cam)" in gv_c
@@ -1295,32 +1314,13 @@ def static_checks() -> None:
         bad = [i for i, x in enumerate(b) if x >= 128]
         assert not bad, f"{fn} has non-ASCII bytes at {bad[:5]}"
 
-    chk = subprocess.run(["git", "-C", str(ROOT), "cat-file", "-e", "a09149c^{commit}"], capture_output=True)
-    if chk.returncode == 0:
-        d = subprocess.run(
-            ["git", "-C", str(ROOT), "diff", "--name-only", "a09149c", "--", "classic/source/gvcam.h"],
-            capture_output=True, text=True, check=True
-        ).stdout.strip()
-        # opus-camtrust owns its gvcam.h changes (ban list + expiry, watch rotation, moved matrix, gvcam_moved; camsplit derived camera): pinned baseline
-        # d137098 (camlive3 pinned baseline, as 8d01370 / 62f3d8e / 75d835 / a09149c)
-        if d and subprocess.run(["git", "-C", str(ROOT), "cat-file", "-e", "d137098^{commit}"],
-                                capture_output=True).returncode == 0:
-            d = subprocess.run(["git", "-C", str(ROOT), "diff", "--name-only", "d137098", "--", "classic/source/gvcam.h"],
-                               capture_output=True, text=True, check=True).stdout.strip()
-        assert d == "", f"forbidden camera diff vs a09149c (camfix): {d}"
-        # opus-taa: pm4scan.* get the TAA detector, insertions only (its taa_on 0 walk is bit-identical to 3217df0:
-        # tools/tests/test_taa.py A9); nothing else in pm4scan.* changed since a09149c
-        ns = subprocess.run(
-            ["git", "-C", str(ROOT), "diff", "--numstat", "a09149c", "--",
-             "classic/source/pm4scan.c", "classic/source/pm4scan.h"],
-            capture_output=True, text=True, check=True
-        ).stdout.split()
-        assert all(ns[i + 1] == "0" for i in range(0, len(ns), 3)), f"pm4scan.* lines removed vs a09149c: {ns}"
-        assert not ns or "pm4_taa_finalize" in (SRC / "pm4scan.h").read_text(encoding="utf-8"), \
-            "pm4scan.* diff vs a09149c without the TAA detector"
+    # Until b21 T4 also compared gvcam.h with d137098 and pm4scan.* with a09149c ("no other diff"): scope limits of the
+    # SEARCHMODE / TAA branches while they were in review. Those files have been changed on purpose since (camcap
+    # 95808e7 and later, crash fixes 48743a4 / 23a4974, b22 5043112), so a diff against a commit says nothing.
+    # What the pins stood for is run instead: T2 / T3 compile the real gvcam.h and pm4scan.c, and test_taa A9 walks the
+    # same frames with the TAA detector off.
 
-    print("T4 static: main.c !gv_search_locked() gates, atomic gv_zfg_invalid, 7-bit ASCII, 0 gvcam.h diffs, "
-          "pm4scan.* insertions only (TAA detector): OK")
+    print("T4 static: main.c !gv_search_locked() gates, atomic gv_zfg_invalid, 7-bit ASCII: OK")
 
 
 def build_driver():

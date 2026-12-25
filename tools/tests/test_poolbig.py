@@ -112,14 +112,16 @@ int main(void)
             ASSERT(at >= p.used); ASSERT(((C[i].va + at) & 0xFFFFull) == 0); ASSERT(at + 0x800000 <= 32 * MB);
             for (int g = 0; g < NP_NG; g++) ASSERT(p.off[g] + p.bytes[g] <= at);
 #ifdef NP_SCAN_MARGIN
-            /* 0x20051c000 + 0x17b4000 = 0x201cd0000 -> 2 MB grid 0x201e00000, + 8 MB = 0x202600000 > view end
-               0x20251c000: no 2 MB room, 64 KB placement at 0x201cd0000 */
-            ASSERT(a2m == 0 && C[i].va + at == 0x201cd0000ull);
+            /* the next 2 MB grid address after the groups, 0x201e00000, + 8 MB = 0x202600000 > view end 0x20251c000: no
+               2 MB room, 64 KB placement right after the groups (0x201cd0000 with the 0x17b0000 pool of beta14; the pool
+               grows with the net's code) */
+            const uint64_t end = C[i].va + 32 * MB, want = (C[i].va + 0x4000 + CV_POOL_BYTES + 0xFFFF) & ~0xFFFFull;
+            ASSERT(a2m == 0 && C[i].va + at == want && want + 0x800000 <= end);
             ASSERT(tail_ok(&p, C[i].va, 32 * MB, at, np_scan_bytes(one)));
             uint64_t tva = 0, tsz = 0;
             ASSERT(pp_pool_tail(C[i].va, 32 * MB, np_tail_from(p.used), &tva, &tsz));
             printf("  tail after the scanout: 0x%llx, 0x%llx bytes\n", (unsigned long long)tva, (unsigned long long)tsz);
-            ASSERT(tva == 0x2024d0000ull && tsz == 0x4c000ull);
+            ASSERT(tva == want + 0x800000 && tsz == end - tva && tsz > 0);
             /* io thread order (review 4158d96): offers before the decision wait; after it the tail follows the scanout */
             g_np_tail_st = 0; g_np_scan_end = 0;
             {
@@ -200,9 +202,21 @@ def run_decision(rev):
 
 def static_checks():
     m = tn.MAIN_C
-    assert tn.NP_H == show(BASE, "classic/source/netpool.h"), "netpool.h (np_fit, the plan) unchanged since " + BASE
+    # netpool.h was pinned byte for byte to BASE (3299672) while poolbig was in review; np_slim (5fa9202: the margin and
+    # control + base in FlexibleMemory) and sysflex (bff7c49: the thread function) changed it on purpose. What poolbig
+    # needs of it: the plan and the three forms are BASE's, np_dm_fits is BASE's while np_slim gives no margin
+    base_h = show(BASE, "classic/source/netpool.h")
+    # scan_exact (2026-12-24): one more way to fit, asked only by canvas_np_choose with in.exact set (test_scan_exact.py)
+    exact = "    if (in->exact) return in->dm_big >= in->scan + rest;\n"
+    assert tn.NP_H.count(exact) == 1
+    now_h = tn.NP_H.replace("(in->margin ? in->margin : 0x400000u)", "0x400000u").replace(exact, "")
+    for a in ("static void np_plan(", "static void np_plan_at(", "static int np_dm_fits(", "static int np_fit("):
+        assert tn.between(now_h, a, "\n}\n") == tn.between(base_h, a, "\n}\n"), a + " differs from " + BASE
     choose = tn.between(m, "static int canvas_np_choose(size_t one)", "// Once per launch, after the activation")
-    assert choose.count("np_fit_scan(") == 1 and "if (form == NP_FIT_NONE && !np_scan_refused())" in choose, \
+    # further conditions may be added (pool_fallback, 69ee0bc: && !g_np_fb), these three may not go
+    gate = re.search(r"if \((form == NP_FIT_NONE[^\n]*)\) \{\n\s*form = np_fit_scan\(", choose)
+    assert choose.count("np_fit_scan(") == 1 and gate and "||" not in gate.group(1) and \
+        "mp_scan_pool_ok(g_sfp.src)" in gate.group(1) and "!np_scan_refused()" in gate.group(1), \
         "np_fit_scan only where np_fit said no"
     assert choose.find("form = np_fit(pl, &in);") < choose.find("np_fit_scan("), "np_fit first"
     rel = tn.between(m, "static void release_early_mem(void)", "static void canvas_work_free(")

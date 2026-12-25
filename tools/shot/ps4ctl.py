@@ -287,6 +287,11 @@ def klog_since(mark: tuple) -> str:
     return "".join(out)
 
 
+def launched_since(title: str, mark: tuple, kmark: tuple) -> bool:
+    """True when the live plugin log or the console klog shows `title` starting after the marks."""
+    return title in live_since(mark) or f"createApp {title}" in klog_since(kmark)
+
+
 PROBE_POLL = 5.0       # probe.log is read over FTP at most this often, across all waits
 _last_probe = [0.0]
 
@@ -495,6 +500,7 @@ def sys_launch(title: str, wait_s: float = 45.0, state: dict = None) -> tuple:
         print(NO_REL)
         return 1, 0
     mark = live_mark()
+    kmark = klog_mark()
     r = vctl("launch", title, f"{uid} {rel}")
     if r["code"] != "VCTL-LAUNCHED" or not r["value"] or r["value"] >= 0x80000000:
         if r["code"] == "NO-ANSWER":
@@ -508,7 +514,9 @@ def sys_launch(title: str, wait_s: float = 45.0, state: dict = None) -> tuple:
     shown = wait_title(title, wait_s)
     # the status names no title at all (27.11): the launch counts only when the running game's app id is this launch's
     # AND the plugin's live log names the title since the launch (a launch waiting behind a system dialog loads nothing)
-    if not shown and not status().get("title") and title in live_since(mark) and running(title):
+    # the plugin's klog lines carry no '[bb_probe]' tag, so vcfg-*.log stays empty: the system's own
+    # 'createApp <title>' line in klog-*.log is the second witness
+    if not shown and not status().get("title") and launched_since(title, mark, kmark) and running(title):
         print(f"launched {title}, app id {r['value']:08x}: the status names no title; confirmed by the app id and the live log")
         return 0, r["value"]
     if not shown:

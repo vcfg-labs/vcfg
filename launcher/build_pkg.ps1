@@ -19,7 +19,7 @@ function Run($exe, [string[]]$a) { & $exe @a; if ($LASTEXITCODE -ne 0) { throw "
 $keyCheck = Join-Path $repo 'tools\update\check_pkg_keys.py'
 Run $cfg.python @('-I', $keyCheck, '--keys-header', "$PSScriptRoot\src\update_keys.h", '--third-party', "$PSScriptRoot\third_party")
 
-$flags = @('--target=x86_64-pc-freebsd12-elf', '-fPIC', '-funwind-tables', '-O2', '-Werror=format', '-Wall', '-Wextra', '-Werror', '-Wno-unused-parameter', '-Wno-sign-compare', '-Wno-missing-field-initializers', '-Wno-unused-function',
+$flags = @('--target=x86_64-pc-freebsd12-elf', '-fPIC', '-funwind-tables', "-ffile-prefix-map=$repo=.", '-O2', '-Werror=format', '-Wall', '-Wextra', '-Werror', '-Wno-unused-parameter', '-Wno-sign-compare', '-Wno-missing-field-initializers', '-Wno-unused-function',
     '-D_BSD_SOURCE=1', '-D__BSD_VISIBLE=1', '-D__PS4__=1', '-DOO=1', "-DVCFG_VER=$Version", "-DVCFG_BUILD_EPOCH=$([DateTimeOffset]::UtcNow.ToUnixTimeSeconds())", '-isysroot', $tc, '-isystem', "$tc\include", "-I$($cfg.goldhen_sdk)\include")
 $objs = @()
 foreach ($f in 'main', 'ui', 'app', 'update_crypto', 'update_client') {

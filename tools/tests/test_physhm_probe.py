@@ -1253,7 +1253,8 @@ def static_checks():
     assert "__atomic_load_n(&g_flips, __ATOMIC_ACQUIRE)" in between(code, "static uint32_t ph_ps4_flips(", "\n")
     assert re.search(r"#define PH_C_FLIP_WAIT_US 100000u", CORE) and re.search(r"#define PH_C_QUIET_US 4000u", CORE)
     own = between(code, "static int ph_ps4_own_alloc(", "\n}\n")
-    assert "__atomic_add_fetch(&g_own_alloc" in own and "__atomic_sub_fetch(&g_own_alloc" in own and "g_own_alloc++" not in own
+    # the per-thread own-allocation mark (own_alloc.h since 89a9777, before: atomic adds on g_own_alloc) around the map
+    assert 0 <= own.find("own_alloc_inc();") < own.find("sceKernelMapFlexibleMemory(") < own.find("own_alloc_dec();") and "g_own_alloc" not in own
     assert "vout_submit_dcb" not in CORE and "gpu_run(" in CORE
     assert CORE.count("o->gpu_run(") == 2, "one dispatch per stage C run, one per stage D check"
     assert between(CORE, "static int ph_d_gpu(", "\n}\n").count("o->gpu_run(") == 1
@@ -1267,6 +1268,12 @@ def static_checks():
     assert n6 == {6, 92, 97, 98, 105, 118, 133, 134, 209}, n6
     assert set(int(n) for n in re.findall(r"ph_syscall6\(\s*(\d+)", send)) == n6, "socket syscalls only in the send"
     assert re.search(r"133, s, [^;]*0x20000\s*,\s*0, 0, &err\)", send) and "sa.addr[0] = 127; sa.addr[3] = 1;" in send
+    # the process' SIGPIPE action is not ours to swap for the time of a poll; no send may raise it instead (here and in updnotice.h)
+    s6 = between(code, "static long ph_syscall6(", "\n}\n")
+    assert "sigaction(12" in s6 and "sigaction(13" not in s6
+    for t in (code, (SRC / "updnotice.h").read_text(encoding="utf-8")):
+        sends = re.findall(r"ph_syscall6\(133,[^\n]*", t)
+        assert len(sends) == 1 and " 0x20000 " in sends[0] and "105, s, 0xffff, 0x0800 " in t, sends   # MSG_NOSIGNAL, SO_NOSIGPIPE
     assert "sceNet" not in code and "socket(" not in code.replace("ph_ps4_send_local", ""), "no libSceNet / libkernel socket import"
     assert "g_ph_stage_d ? PH_D_LINES : PH_LINES_MAX" in code
     assert "#include \"physhm_shader.h\"" in PH_H
@@ -1285,8 +1292,12 @@ def static_checks():
     assert "PH_CALL(ph_io_tick());" in io
     flip = between(MAIN_C, "static int32_t flip_inner_ex(", "\n}\n")
     assert "ph_" not in flip, "never in the flip path"
-    refs = [l for l in MAIN_C.splitlines() if re.search(r"\bph_|g_ph_|PH_CALL", l)]
-    assert refs == ["        PH_CALL(ph_io_tick());   // physhm probe (stage A): once, off unless /data/bb_probe/physhm_probe lists the title"], refs
+    refs = [l for l in re.sub(r"//[^\n]*", "", MAIN_C).splitlines() if re.search(r"\bph_|g_ph_|PH_CALL", l)]
+    # the io thread's tick, and (betafix2 C, e1d6d34) the netpool asking whether its own send found a listener
+    # (since pool_fallback, 69ee0bc, not when the pool is an in-process one: no loader is needed for it)
+    assert len(refs) == 2 and refs[1].strip() == "PH_CALL(ph_io_tick());", refs
+    assert re.fullmatch(r"static int np_loader_gone\(void\) \{ return __atomic_load_n\(&g_ph_d_noconn, "
+                        r"__ATOMIC_ACQUIRE\) != 0(?: && !g_sfp\.src)?; \}", refs[0].strip()), refs
     hrefs = [l.strip() for l in HOOKS_H.splitlines() if re.search(r"\bph_|g_ph_|PH_CALL|physhm", l)]
     assert len(hrefs) == 5, hrefs
 

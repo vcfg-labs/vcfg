@@ -14,6 +14,8 @@ import subprocess
 import sys
 import tempfile
 
+import host_cc  # noqa: E402  (tools/tests)
+
 ROOT = pathlib.Path(__file__).resolve().parents[2]
 MAIN = (ROOT / "launcher" / "src" / "main.c").read_text(encoding="utf-8")
 HOOKS = (ROOT / "classic" / "source" / "debug_hooks.h").read_text(encoding="utf-8")
@@ -75,17 +77,16 @@ int main(void)
 
 
 def run_c() -> None:
-    cc = next((shutil.which(c) for c in ("cc", "gcc", "clang") if shutil.which(c)), None)
-    if not cc:
+    if not host_cc.find():
         print("test_launcher_crash_upload: no host C compiler, function check skipped")
         return
-    fn = between(MAIN, "static void crash_plugin_version(", "\n}\n") + "\n}\n"
+    fn = between(MAIN, "static void crash_plugin_version(const unsigned char *b, size_t n, char *out, size_t cap)\n{", "\n}\n") + "\n}\n"
     with tempfile.TemporaryDirectory() as d:
         src = pathlib.Path(d) / "t.c"
         exe = pathlib.Path(d) / "t"
         src.write_text(C_MAIN.replace("%FN%", fn), encoding="utf-8")
-        subprocess.run([cc, "-std=c11", "-Wall", "-Wextra", "-Werror", "-fsanitize=address,undefined", "-o", str(exe),
-                        str(src)], check=True)
+        cmd = host_cc.cmd("-std=c11", "-Wall", "-Wextra", "-Werror", "-fsanitize=address,undefined", "-o", str(exe), str(src))
+        subprocess.run(cmd, check=True)
         out = subprocess.run([str(exe)], capture_output=True, text=True)
         assert out.returncode == 0 and out.stdout.strip() == "OK", out.stdout + out.stderr
 

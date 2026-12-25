@@ -11,7 +11,8 @@ as open bugs.
 
 Every mismatch carries a reason. The accepted ones are in dm_model_known_mismatches.json. The test fails on a
 result mismatch that is not listed there, or when a trace has more address mismatches than listed; fewer is
-reported as IMPROVED. `--update` rewrites the file from the current model (review the diff before keeping it).
+reported as IMPROVED. `--update` rewrites the file from the current model (review the diff before keeping it); it keeps the
+text of result entries that still mismatch and drops entries that are gone.
 """
 from __future__ import annotations
 
@@ -80,11 +81,18 @@ def pct(ok_n: tuple[int, int]) -> str:
     return f"{ok}/{n} ({100.0 * ok / max(n, 1):.1f}%)"
 
 
+def merge_result_causes(old: dict, new: dict) -> dict:
+    """Result mismatches of the current model: keep the text already in the file for keys that still mismatch,
+    take the tool's text only for new keys, drop keys that are gone."""
+    return {k: old.get(k, v) for k, v in new.items()}
+
+
 def main() -> int:
     c = collect()
     print(f"match rate: result {pct(c['res'])}, address (one-step) {pct(c['adr'])}, boot layout (free run) {pct(c['boot'])}")
     if "--update" in sys.argv:
-        KNOWN.write_text(json.dumps({"result": c["result"],
+        old = json.loads(KNOWN.read_text(encoding="utf-8")) if KNOWN.exists() else {}
+        KNOWN.write_text(json.dumps({"result": merge_result_causes(old.get("result", {}), c["result"]),
                                      "address": {k: v["count"] for k, v in sorted(c["address"].items())}},
                                     indent=1, sort_keys=True) + "\n", encoding="utf-8")
         print(f"wrote {KNOWN.name}")

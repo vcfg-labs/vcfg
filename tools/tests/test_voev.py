@@ -55,7 +55,7 @@ class VoevSource(unittest.TestCase):
     def test_main_wiring(self):
         m = self.main
         self.assertEqual(m.count('#include "avtrace_voev.h"'), 1)
-        self.assertLess(m.index("static void padhook_install(void)"), m.index('#include "avtrace_voev.h"'))
+        self.assertLess(m.index('#include "pad_keep.h"'), m.index('#include "avtrace_voev.h"'))
         load = m[m.index("plugin_load(s32 argc"):]
         self.assertLess(load.index("    padhook_install();"), load.index("    voev_install();"))
         unload = body(m, "plugin_unload(s32 argc")
@@ -81,7 +81,7 @@ class VoevSource(unittest.TestCase):
     def test_header_rules(self):
         h = self.hdr
         inst = body(h, "static void voev_install(void)")
-        self.assertLess(inst.index("sceKernelStat("), inst.index("voev_hook("))
+        self.assertLess(inst.index("ps4_stat("), inst.index("voev_hook("))
         self.assertIn('LOG_DIR "/voev"', inst)
         self.assertIn('LOG_DIR "/voev_%s", g_title_id', inst)
         hk = body(h, "static int voev_hook(")
@@ -112,7 +112,7 @@ HARNESS = r"""
 typedef uint64_t OrbisKernelEqueue;
 typedef struct { uintptr_t ident; short filter; uint16_t flags; uint32_t fflags; intptr_t data; void *udata; } OrbisKernelEvent;
 typedef uint32_t OrbisKernelUseconds;
-typedef struct { int unused; } OrbisKernelStat;
+typedef struct { int unused; } Ps4Stat;
 typedef void *OrbisPthread;
 typedef struct { int unused; } Detour;
 static char g_title_id[16] = "CUSA03173";
@@ -121,7 +121,7 @@ static int g_cc_eq_made = 1;
 static void lg(const char *fmt, ...) __attribute__((format(printf, 1, 2)));
 static void lg(const char *fmt, ...) { va_list a; va_start(a, fmt); vprintf(fmt, a); va_end(a); }
 static const char *g_flag;
-static int sceKernelStat(const char *p, OrbisKernelStat *s) { (void)s; return g_flag && strcmp(p, g_flag) == 0 ? 0 : -1; }
+static int ps4_stat(const char *p, Ps4Stat *s) { (void)s; return g_flag && strcmp(p, g_flag) == 0 ? 0 : -1; }
 static uint64_t g_t;
 static uint64_t sceKernelGetProcessTime(void) { return g_t; }
 static int sceKernelUsleep(unsigned u) { (void)u; return 0; }

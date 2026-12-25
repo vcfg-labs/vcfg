@@ -193,6 +193,8 @@ int main(void) {{
 #include <stdio.h>
 #include <stdarg.h>
 #include <string.h>
+#include "pace_resync.h"
+#include "queue_drain.h"
 
 #define PLL_LEAD_US           2200u
 #define REC_SHIFT_STREAK_THR  8u
@@ -208,17 +210,20 @@ static int g_ngame = 3, g_mbase = 3, g_last_real_buf = -1, g_handle = 1;
 static uint32_t g_flips = 0;
 static uint64_t g_dbl_frames = 0;
 static int64_t g_pace_off = 0;
+static uint32_t g_pace_gap_run = 0;
 static volatile int g_rec_shift_applied = 0;
 static uint32_t g_rec_odd_streak = 0;
 static uint64_t g_rec_last_shift_us = 0;
 static const char * volatile g_rec_last_event = NULL;
 static const char * volatile g_rec_shift_reason = "init";
 static uint32_t g_pace_resync = 0, g_pace_timeouts = 0, g_pace_fix = 0;
+static int g_out_hz = 60;
 static volatile uint64_t g_mids_shown = 0, g_reals_shown = 0;
 static volatile uint64_t g_rel_t = 0;
 static volatile uint32_t g_pll_period_q8 = (16683u << 8) | 85u;
 static uint64_t g_freq = 1000000ull;
 static uint64_t g_pair_next = 0;
+static QDrain g_qd;
 
 static char g_log_buf[8192];
 static void lg(const char *fmt, ...) {{
@@ -467,7 +472,7 @@ int main(void) {{
             c_file = pathlib.Path(td) / "t_hitch.c"
             exe = pathlib.Path(td) / "t_hitch"
             c_file.write_text(harness, encoding="utf-8")
-            subprocess.run([CC, "-O0", "-Wall", str(c_file), "-o", str(exe)], check=True)
+            subprocess.run([CC, "-O0", "-Wall", "-I" + str(ROOT / "classic" / "source"), str(c_file), "-o", str(exe)], check=True)
             res = subprocess.run([str(exe)], capture_output=True, text=True)
             self.assertEqual(res.returncode, 0, f"t_hitch failed with exit code {res.returncode}: {res.stderr}")
             self.assertIn("SYNTH_HITCH_RECOVERY_OK", res.stdout)

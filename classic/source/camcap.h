@@ -447,6 +447,24 @@ static void camcap_cheap_learn(uint64_t va)
 // per frame at most (only frames the content proof leaves open, and the periodic re-check instead of a walk)
 #define CAMCAP_SCAN_US 500u
 #define CAMCAP_SCAN_GIVEUP 30u
+typedef struct {
+    const void *const *dcb;
+    const uint32_t *bytes;
+    uint32_t n, ud_reg, va0, va1, budget_us;
+    cam_uds_t *o;
+    int r;
+} camcap_uds_arg_t;
+static void camcap_uds_fn(void *a)
+{
+    camcap_uds_arg_t *c = (camcap_uds_arg_t *)a;
+    c->r = cam_ud_first(c->dcb, c->bytes, c->n, c->ud_reg, c->va0, c->va1, pm4_readable, NULL, pm4_clock, c->budget_us, c->o);
+}
+static int camcap_uds_run(const void *const *dcb, const uint32_t *bytes, uint32_t n, uint32_t ud_reg,
+                          uint32_t va0, uint32_t va1, uint32_t budget_us, cam_uds_t *o)
+{
+    camcap_uds_arg_t ca = { dcb, bytes, n, ud_reg, va0, va1, budget_us, o, CAM_UDS_UNSURE };
+    return vcfg_probe_call(camcap_uds_fn, &ca) ? ca.r : CAM_UDS_UNSURE;
+}
 static int camcap_scan(void)
 {
     if (!CF.ud_reg || !g_cfm) return CAM_UDS_UNSURE;
@@ -454,8 +472,8 @@ static int camcap_scan(void)
     uint64_t t0 = sceKernelGetProcessTime();
     cam_uds_t o;
     memset(&o, 0, sizeof(o));
-    int r = g_cfm->dq.n ? cam_ud_first(g_cfm->dq.p, g_cfm->dq.bytes, g_cfm->dq.n, CF.ud_reg, (uint32_t)CQ.va[0],
-                                       (uint32_t)CQ.va[1], pm4_readable, NULL, pm4_clock, CAMCAP_SCAN_US, &o)
+    int r = g_cfm->dq.n ? camcap_uds_run(g_cfm->dq.p, g_cfm->dq.bytes, g_cfm->dq.n, CF.ud_reg, (uint32_t)CQ.va[0],
+                                         (uint32_t)CQ.va[1], CAMCAP_SCAN_US, &o)
                         : CAM_UDS_NONE;
     __atomic_store_n(&g_lock, 0u, __ATOMIC_RELEASE);
     uint32_t us = (uint32_t)(sceKernelGetProcessTime() - t0);
@@ -624,7 +642,6 @@ static struct {
     uint64_t t_trusted;
 } CT;
 #define CTM (*g_ctm)   // CAMPUB: the mailbox lives in a DirectMemory block of the camera path (camprod_prealloc), not in .bss
-static int camprod_trusted(void) { return g_camrun && __atomic_load_n(&CT.ts.state, __ATOMIC_ACQUIRE) == CAM_TS_TRUSTED; }
 static int camtrust_armed(void) { return g_camrun && __atomic_load_n(&CT.have, __ATOMIC_ACQUIRE) && CT.ts.state != CAM_TS_DROPPED; }
 static int camtrust_is_cand(const void *cv)
 {

@@ -45,7 +45,7 @@ class TestNpSlim(unittest.TestCase):
                       self.main)
         fn = between(self.main, "static void np_slim_note(void)\n{", "\n}\n")
         self.assertIn('sceKernelOpen(LOG_DIR "/np_slim", 0, 0)', fn)
-        self.assertIn("g_np_slim = fd >= 0;", fn)
+        self.assertIn('g_np_slim = beta_flag_fd(fd, "np_slim", 0);', fn)   # BETADEF: beta = on without a file
         self.assertIn('STAGE("np_slim: on (" LOG_DIR "/np_slim): scanout margin 0x%x (was 0x400000)', fn)
         self.assertEqual(len(re.findall(r"^\s+g_np_slim = ", self.main, re.M)), 1, "set once, in np_slim_note")
         i = self.main.index("    np_slim_note();")
@@ -78,13 +78,14 @@ class TestNpSlim(unittest.TestCase):
 
     def test_own_in_flex(self) -> None:
         act = between(self.main, "static void safe_try_activate(uint32_t handle)", "static uint64_t g_pace_next = 0;")
-        self.assertIn("if (!g_pre_gpu && (stream_3buf || (g_np_slim && g_cv_np && g_np_slim_own_flex))) {", act)
+        # scan_exact (2026-12-24) puts control + base there too, also without np_slim: g_scan_ex is set by canvas_np_choose only
+        self.assertIn("if (!g_pre_gpu && (stream_3buf || ((g_np_slim || g_scan_ex) && g_cv_np && g_np_slim_own_flex))) {", act)
         flex = between(self.live, "static void canvas_ctl_flex(void)\n{", "\n}\n")
         self.assertIn("static void *(*cv_ctl_flex_fn)(size_t sz, size_t align) = 0;", self.live)
         self.assertIn("if (cv_ctl || !cv_ctl_flex_fn) return;", flex)
         self.assertIn("cv_ctl = (uint8_t *)cv_ctl_flex_fn(CV_CTL_BYTES, 0x10000u);", flex)
         note = between(self.main, "static void np_slim_note(void)\n{", "\n}\n")
-        self.assertLess(note.index("if (fd < 0) return;"), note.index("cv_ctl_flex_fn = np_slim_ctl_flex;"))
+        self.assertLess(note.index("if (!g_np_slim) return;"), note.index("cv_ctl_flex_fn = np_slim_ctl_flex;"))
         self.assertIn("cv_ctl_phys = -1L;", flex)   # free_dm_block unmaps it as FlexibleMemory
         alloc = between(self.live, "static int canvas_ctl_alloc(void)\n{", "\n}\n")
         self.assertLess(alloc.index("canvas_ctl_flex();"), alloc.index("alloc_dm_range("))

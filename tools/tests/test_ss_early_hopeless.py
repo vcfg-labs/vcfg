@@ -36,7 +36,7 @@ def check_sources() -> None:
     pl = MAIN[MAIN.find("plugin_load(s32 argc, const char *argv[])"):]
     meas = pl.find("int32_t ss_dm_rc = dm_avail_query(0, (long)sceKernelGetDirectMemorySize(), 0x200000u, NULL, "
                    "&g_ss_load_free_2m);")
-    assert 0 < meas < pl.find("ss_boot_step(g_ss_enabled, memo, g_ss_prev_fail)"), "measured before the memo step"
+    assert 0 < meas < pl.find("ss_boot_step(g_ss_enabled, memo, ss_fail)"), "measured before the memo step"
     assert meas < pl.find("if (want) ss_take_reserve();"), "measured before the reserve"
     assert "g_ss_load_measured = ss_load_measured(ss_dm_rc);" in pl[meas:meas + 200], "measured only if it answered"
     assert "g_ss_load_measured = 1;" not in MAIN
@@ -57,7 +57,7 @@ def check_sources() -> None:
     rf = between(MAIN, "static void safe_refuse(const char *why)", "\n}\n")
     assert "!ss_early) {" in rf
     # "the player is told a restart retries FG" only with .early on the disk, written by this refusal
-    assert "int learned = (g_ss_refused == 1) && ss_memo_read() &&" in MAIN
+    assert "int learned = (g_ss_refused == 1) && (cr_read() || (ss_memo_read() &&" in MAIN
 
 
 C_MAIN = r"""

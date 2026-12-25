@@ -29,14 +29,16 @@ typedef struct {
     char title[40];       // game name (ASCII; anything else is skipped)
     unsigned out_fps_x10, game_fps_x10;
     int nrows, sel;
-    VovRow rows[12];
+    VovRow rows[16];
     char status[40];      // small line under the big number (inert reason, toast); may be empty
+    char note[40];        // one more line under the footer; may be empty
     char hints[48];       // footer, e.g. "↕ ← →   × APPLY   ○ CLOSE"
 } VovMenu;
 
 typedef struct {
     unsigned out_fps_x10, frame_ms_x10;
     int detailed;         // 0: number only, 1: frame time + number
+    char badge[24];       // optional engine/Hz badge drawn in detailed box (e.g. "L3 120HZ")
 } VovCounter;
 
 // mem: VOV_MEM_SZ bytes of CPU-writable, GPU-readable memory.

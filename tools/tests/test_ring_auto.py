@@ -9,7 +9,7 @@ canvas_ring stays a force (3/4-buffer rings only). Without the flag nothing chan
 A 2-buffer ring (g_ngame 2 or g_runtime_2buf) is safe: the canvas DCB ends with EOP + WAIT_REG_MEM, so the game's next
 frame cannot write A before the canvas reads finish. canvas_ring_a (host-compiled below) takes n = 2 there, only with
 ring_auto. ring_prefer (/data/bb_probe/ring_prefer, a second flag) tries the ring layout before the lite history, so the
-game keeps the 8 MB of the history. In ring mode B is the next A: the canvas overlay is drawn on mid only.
+game keeps the 8 MB of the history. In ring mode B is the next A: the canvas overlay is drawn on both, opaque.
 """
 from __future__ import annotations
 
@@ -68,9 +68,13 @@ class TestRingAuto(unittest.TestCase):
         self.assertLess(lite.index("(prefer && canvas_dm_fits(one, CV_PCL_POOL_RING)) ? 4 : canvas_dm_fits(one, CV_PCL_POOL_HY) ? 3"),
                         lite.index("(ring_ok && canvas_dm_fits(one, CV_PCL_POOL_RING)) ? 4 : 0"))
 
-    def test_osd_mid_only_in_ring(self) -> None:
-        fn = between(self.main, "static uint32_t cv_osd_splice_canvas_dcb(", "\n}\n")
-        self.assertIn("(g_cv_lite == 2 || g_cv_lite == 4) ? 1u /*mid*/ : 3u /*mid + B*/", fn)
+    def test_osd_opaque_on_both_in_ring(self) -> None:
+        # Check the real multi-mid implementation (wrapper forwards to it; no dead ring_m copy needed).
+        wrap = between(self.main, "static uint32_t cv_osd_splice_canvas_dcb(", "\n}\n")
+        self.assertIn("return cv_osd_splice_canvas_dcb_multi(", wrap)
+        fn = between(self.main, "static uint32_t cv_osd_splice_canvas_dcb_multi(", "\n}\n")
+        self.assertIn("cv_keep_only ? 2u : 3u /*mid + B*/", fn)
+        self.assertIn("if (osd_wh && (g_cv_lite == 2 || g_cv_lite == 4)) osd_wh |= 255u << 16;", fn)
 
     def test_ring_a_two_buffers(self) -> None:
         live = (SRC / "canvas_live.h").read_text(encoding="utf-8")

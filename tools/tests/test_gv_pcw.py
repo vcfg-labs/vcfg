@@ -14,12 +14,13 @@ B. the real canvas_build (test_gv_wide harness): a standard target runs pcnet as
    guard back (cv_mv_order with gmv_splat_w, cv_pc_vseq 0, one log line); 'x' = pcnet again (first frame without A
    vectors); a standard target after a wide one goes on with pcnet. pc-lite: wide builds, wide + '0' native frame.
 C. numbers (tools/pcnet_port/wide_check.py on the CPU): classic/canvas/build.py of this tree == the committed headers;
-   on a standard target the F4 kernels == those of d092dc3 bit for bit; on a gv_wide target pcnet's every read ==
-   the decoded vector at gmv_splat_w's texel, vprev == 4 x gmv_splat_w's D.
+   on a gv_wide target pcnet's every read == the decoded vector at gmv_splat_w's texel, vprev == 4 x gmv_splat_w's D.
 """
+import ast
 import io
 import os
 import pathlib
+import shutil
 import subprocess
 import sys
 import tarfile
@@ -37,6 +38,11 @@ static int sx_ok(const uint32_t *t, int wide) {
     float sx = (float)((t2 & 16383u) + 1u) * (1.f / 1920.f), sy = (float)(((t2 >> 14) & 16383u) + 1u) * (1.f / 1080.f), g[2];
     memcpy(g, pf + 2, 8);
     return g[0] == sx && g[1] == sy && pf[2] != 0u;
+}
+/* a gmv_flags file that says the default, '1 1 1 1 0 1 1' = 413 (8bfd552, 10f801f; '1 0 1' before) */
+static void gmv_flags_default_file(void) {
+    static const unsigned d[7]={1u,1u,1u,1u,0u,1u,1u};
+    flags_n=7; for (unsigned i=0;i<7u;i++) flags_file[i]=d[i];
 }
 int main(void) {
     uint32_t tail[64]={PKT3(0x10,63,0)},*d=0;
@@ -59,7 +65,7 @@ int main(void) {
     for (unsigned ph=0;ph<5u;ph++) {
         wide_tgt = ph>=1u && ph<=3u;
         if (ph==2u || ph==3u) {
-            flags_have=1; flags_n=3; flags_file[0]=1; flags_file[1]=0; flags_file[2]=1;   /* gmv_flags = default 1 0 1 */
+            flags_have=1; gmv_flags_default_file();
             pcl_file_word = ph==2u ? "0\n" : "x";                                          /* pcw (and f1q) */
             simulated_us+=3000000u; canvas_flags_io();
             CHECK(cv_pcw==(ph==2u ? 0u : 1u) && cv_f1q==(ph==2u ? 0u : 1u) && cv_gmv_flags==CV_GMV_FLAGS_DEFAULT);
@@ -102,7 +108,7 @@ int main(void) {
     for (unsigned ph=0;ph<4u;ph++) {
         wide_tgt = ph>=1u;
         if (ph>=2u) {
-            flags_have=1; flags_n=3; flags_file[0]=1; flags_file[1]=0; flags_file[2]=1;
+            flags_have=1; gmv_flags_default_file();
             pcl_file_word = ph==2u ? "0" : "1";
             simulated_us+=3000000u; canvas_flags_io(); flags_have=0;
             CHECK(cv_pcw==(ph==2u ? 0u : 1u));
@@ -154,10 +160,11 @@ def part_a() -> None:
     for p in ("pc_cell", "pc_feat", "pc_out", "pc_vcopy"):
         body = tgw.between(pc, f"def {p}(k, s):", "\n\n\n")
         assert "_setup(k, s, vel=True)" in body, p
-    # _vel: def + std + wide; speed4 _vel_n (pc_cell, several pixels under one F4 branch): plain + wide + std
-    assert pc.count("k.desc(s['gtable'] + 32, 8)") == 3 and pc.count("_img_load(k, t, ") == 6
-    for fn in ("_vel", "_vel_n"):
+    # _vel: def + std + wide; speed4 _vel_n (pc_cell, several pixels under one F4 branch): plain + wide + std. Counted in
+    # the two functions: other readers (_zfull, 10f801f) load their own textures
+    for fn, nd, nl in (("_vel", 2, 3), ("_vel_n", 1, 3)):
         vb = tgw.between(pc, f"def {fn}(k, s, ", "\n\n\n")
+        assert vb.count("k.desc(s['gtable'] + 32, 8)") == nd and vb.count("_img_load(k, ") == nl, fn
         assert "_texel(k, w, px, py)" in vb and "_clean1(k, k.fa(k.fm(k.channel(" in vb, fn
         assert "_clean(k, k.channel(c, 0), scale)" in vb, fn
     rest = pc
@@ -177,17 +184,22 @@ def part_b() -> None:
     old = "static size_t cv_pool_need(void) { return CV_POOL_BYTES; }"
     assert head.count(old) == 1
     head = head.replace(old, "static size_t cv_pool_need(void) { return g_cv_lite == 3 ? CV_PCL_POOL_HY : CV_POOL_BYTES; }")
-    code = tcr.macro('PKT3') + pre + tcr.DESC[tcr.DESC.index('static inline void make_t_ex'):
-                                               tcr.DESC.index('static inline void fill_pcopy8_table')]
+    code = tcr.macro('PKT3') + pre + tcr.T_SRC
     code += tcr.macro('PASS_BARRIER') + tcr.macro('SET_PASS') + head + MAIN
     print(tgw.run_c("gvpcw_canvas", code).strip())
 
 
-def gen(src: pathlib.Path, out: pathlib.Path) -> None:
+def gen(src: pathlib.Path, out: pathlib.Path) -> str:
+    """build.py of src into out: '' or, when it refuses, its last error line."""
     out.mkdir(parents=True, exist_ok=True)
     r = subprocess.run([sys.executable, str(src / "build.py"), "--llc", tgw.cfg["llc_gfx700"], "--weights", str(WEIGHTS),
                         *BUILD_ARGS, "--out", str(out)], cwd=src, capture_output=True, text=True)
-    assert r.returncode == 0, r.stdout[-2000:] + r.stderr[-2000:]
+    return "" if r.returncode == 0 else (r.stderr.strip().splitlines() or [f"rc {r.returncode}"])[-1]
+
+
+def gen_tree(out: pathlib.Path) -> None:
+    err = gen(tgw.ROOT / "classic" / "canvas", out)
+    assert not err, err
 
 
 def part_c() -> None:
@@ -196,7 +208,7 @@ def part_c() -> None:
         return
     out = tgw.ROOT / "build" / "tests" / "gv_pcw"
     new = out / "gen_new"
-    gen(tgw.ROOT / "classic" / "canvas", new)
+    gen_tree(new)
     for h in ("canvas_plan.h", "canvas_shaders.h", "canvas_weights.h"):
         assert (new / h).read_bytes() == (SRC / h).read_bytes(), f"{h}: build.py output != committed"
     repo = os.environ.get("VCFG_GIT_DIR", str(tgw.ROOT))
@@ -207,13 +219,21 @@ def part_c() -> None:
     with tarfile.open(fileobj=io.BytesIO(tar)) as tf:
         tf.extractall(base_src, filter="data")
     old = out / f"gen_{tgw.F4_BASE}"
-    gen(base_src / "classic" / "canvas", old)
+    err = gen(base_src / "classic" / "canvas", old)
+    assert not err, err
     r = subprocess.run([sys.executable, str(tgw.ROOT / "tools" / "pcnet_port" / "wide_check.py"), str(old), str(new),
                         str(out / "wide_check")], capture_output=True, text=True)
-    print(r.stdout.strip())
-    assert r.returncode == 0, r.stderr[-3000:]
-    print("pcw numbers: build.py == committed headers; standard target bit-equal to d092dc3; gv_wide reads == "
-          "gmv_splat_w's decoded vector")
+    rows = r.stdout.strip().splitlines()
+    wide = [x for x in rows if x.startswith("wide ")]
+    print("\n".join(wide + [x for x in rows if x.startswith("  before F4")]))
+    # The "std" rows (a standard target bit for bit as in d092dc3) proved that F4 itself changed nothing there. The nets
+    # were changed on purpose since (f9adca2 border holes, 4ffd62d hud weight, 10f801f subfix), so those rows differ now
+    # and are not judged. The wide rows compare two runs of today's kernels and still must be equal bit for bit.
+    assert rows and rows[-1].startswith("wide_check:"), (rows[-3:], r.stderr[-3000:])
+    bad = ast.literal_eval(rows[-1].split("MISMATCH ", 1)[1]) if "MISMATCH" in rows[-1] else []
+    assert (r.returncode == 0) == (not bad) and all(b.startswith("std ") for b in bad), bad
+    assert len(wide) == 2 and all("all bit-equal" in x and " 0 other differences" in x for x in wide), wide
+    print("pcw numbers: build.py == committed headers; gv_wide reads == gmv_splat_w's decoded vector")
 
 
 def main() -> None:

@@ -3,7 +3,7 @@
 # container $VCFG_IMAGE (default vcfg-build:oo054-llvm18, build.Dockerfile; see README.md). The source tree is never written:
 # it is copied to a temporary directory first.
 #
-#   build_all.sh <src_tree> <out_dir> <version> [--regen-shaders <llc>] [--run-tests] [--keep-work] [--bench] [--dev-remote]
+#   build_all.sh <src_tree> <out_dir> <version> [--regen-shaders <llc>] [--run-tests] [--keep-work] [--bench] [--dev-remote] [--dm-diag]
 #
 #   --regen-shaders <llc>  regenerate classic/source/shaders.h (classic/gen_shaders.py) in the work copy before
 #                          compiling, inside the image $VCFG_SHADER_IMAGE (default vcfg-llvm22: Ubuntu 24.04 +
@@ -21,6 +21,10 @@
 #                          llc-22), classic/bench/build_id.py -> bench_build.h + bench_sources.json, classic compiled
 #                          with -DVCFG_BENCH=1 into build/classic-bench. Artifacts vcfg_classic_bench.{prx,elf} and
 #                          bench_sources.json; the PKG ships the capture PRX in place of vcfg_classic.prx.
+#   --dm-diag              diagnostic launcher: compiles it with -DVCFG_DM_DIAG=1 (the TESTING_NO_MEMORY titles get the classic
+#                          plugin and the memprobe flag file, see launcher/src/app.h). Launcher only; both plugins are built as
+#                          usual. The package is named VCFG_v<version>-dmdiag.pkg so it cannot be taken for a normal one.
+#                          Off by default.
 #   --dev-remote           also build the owner's dev classic, as classic/build.ps1 -DevRemote (-DVCFG_DEV_REMOTE=1)
 #                          into build/classic-dev; artifacts vcfg_classic_dev.{prx,elf}. Never packed into the PKG.
 # Env: (the source git sha, 12 chars + -dirty, is resolved on the host and passed in as VCFG_GIT_SHA -> -DVCFG_GIT_SHA)
@@ -29,9 +33,9 @@
 set -euo pipefail
 HERE=$(cd "$(dirname "$0")" && pwd)
 IMAGE=${VCFG_IMAGE:-vcfg-build:oo054-llvm18}
-[ $# -ge 3 ] || { sed -n '2,25p' "$0"; exit 2; }
+[ $# -ge 3 ] || { sed -n '2,33p' "$0"; exit 2; }
 SRC=$(cd "$1" && pwd); mkdir -p "$2"; OUT=$(cd "$2" && pwd); VER=$3; shift 3
-REGEN=-; TESTS=0; KEEP=0; BENCH=0; DEV=0
+REGEN=-; TESTS=0; KEEP=0; BENCH=0; DEV=0; DMDIAG=0
 while [ $# -gt 0 ]; do
   case "$1" in
     --regen-shaders) REGEN=$2; shift 2 ;;
@@ -39,6 +43,7 @@ while [ $# -gt 0 ]; do
     --keep-work) KEEP=1; shift ;;
     --bench) BENCH=1; shift ;;
     --dev-remote) DEV=1; shift ;;
+    --dm-diag) DMDIAG=1; shift ;;
     *) echo "unknown option: $1" >&2; exit 2 ;;
   esac
 done
@@ -67,14 +72,14 @@ if [ "$BENCH" = 1 ]; then
   echo "bench: build/classic-bench/bench_shaders.h generated with $BLLC (see bench-shaders.txt)"
 fi
 # Build identity for the boot/trace "git=" field: the tree is copied without .git, so resolve it here on the host.
-GITSHA=$(git -C "$SRC" rev-parse --short=12 HEAD 2>/dev/null || true); GITSHA=${GITSHA:-unknown}
+GITSHA=$(git -C "$SRC" rev-parse --short=7 HEAD 2>/dev/null || true); GITSHA=${GITSHA:-unknown}
 if [ "$GITSHA" != unknown ] && [ -n "$(git -C "$SRC" status --porcelain 2>/dev/null)" ]; then GITSHA=$GITSHA-dirty; fi
 echo "build identity: git=$GITSHA"
-rm -f "$OUT/vcfg.prx" "$OUT/vcfg_classic.prx" "$OUT/vcfg_classic_bench.prx" "$OUT/vcfg_classic_dev.prx" "$OUT/VCFG_v$VER.pkg"
+rm -f "$OUT/vcfg.prx" "$OUT/vcfg_classic.prx" "$OUT/vcfg_classic_bench.prx" "$OUT/vcfg_classic_dev.prx" "$OUT/VCFG_v$VER.pkg" "$OUT/VCFG_v$VER-dmdiag.pkg"
 set +e
 docker run --rm ${VCFG_DOCKER_LIMITS:-} --platform linux/amd64 -u "$(id -u):$(id -g)" -e HOME=/tmp -e "VCFG_GIT_SHA=$GITSHA" \
   -v "$HERE:$HERE:ro" -v "$OUT:$OUT" \
-  "$IMAGE" bash "$HERE/build_inner.sh" "$WORK/src" "$OUT" "$VER" "$REGEN" "$TESTS" "$HERE/shim/${VCFG_TEST_SHIM:-host}" "$BENCH" "$DEV" 2>&1 | tee "$OUT/build.log"
+  "$IMAGE" bash "$HERE/build_inner.sh" "$WORK/src" "$OUT" "$VER" "$REGEN" "$TESTS" "$HERE/shim/${VCFG_TEST_SHIM:-host}" "$BENCH" "$DEV" "$DMDIAG" 2>&1 | tee "$OUT/build.log"
 rc=${PIPESTATUS[0]}
 set -e
 [ "$KEEP" = 1 ] || [ "$rc" != 0 ] || rm -rf "$WORK"

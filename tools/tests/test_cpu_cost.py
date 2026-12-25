@@ -29,6 +29,8 @@ sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
 
 from test_pace_policy import MAIN_C, ROOT, compile_and_run, extract_function, rows
 
+import host_cc  # noqa: E402  (tools/tests)
+
 _CPU_COST_H_PATH = ROOT / "classic" / "source" / "cpu_cost.h"
 CPU_COST_H = _CPU_COST_H_PATH.read_text(encoding="utf-8") if _CPU_COST_H_PATH.exists() else ""
 TRACE_H = ROOT / "overlay" / "vcfg_trace.h"
@@ -65,6 +67,9 @@ def pll_globals() -> str:
     for name in ("g_pll_phi_us", "g_pll_vb_cnt", "g_pll_period_q8", "g_pll_lock"):
         m = re.search(r"^static volatile [^\n]*\b%s\b = [^;]+;" % name, MAIN_C, re.M)
         out.append(m.group(0))
+    # the output refresh rate (b22 100 / 120 Hz output): vblank_pll_update takes its period limits from it; 60 Hz here
+    assert re.search(r"^static volatile int g_out_hz = 60\b", MAIN_C, re.M), "main.c: the output starts at 60 Hz"
+    out.append("static volatile int g_out_hz = 60;")
     return "\n".join(out)
 
 
@@ -199,14 +204,13 @@ int main(int argc, char **argv)
 
 
 def trace_run(mode: int):
-    cc = shutil.which("clang") or shutil.which("cc")
-    if cc is None:
+    if not host_cc.find():
         raise unittest.SkipTest("no host C compiler")
     with tempfile.TemporaryDirectory() as td:
         src = pathlib.Path(td) / "trace.c"
-        src.write_text(TRACE_HARNESS % {"dir": td}, encoding="utf-8")
+        src.write_text(TRACE_HARNESS % {"dir": pathlib.Path(td).as_posix()}, encoding="utf-8")
         exe = pathlib.Path(td) / "trace"
-        subprocess.run([cc, "-O0", "-w", "-I" + str(TRACE_H.parent), str(src), "-o", str(exe)], check=True)
+        subprocess.run(host_cc.cmd("-O0", "-w", "-I" + str(TRACE_H.parent), str(src), "-o", str(exe), posix=True), check=True)
         out = subprocess.run([str(exe), str(mode)], check=True, capture_output=True).stdout.decode("latin-1")
     snaps, stats = [], None
     for part in out.split("@@SNAP ")[1:]:
@@ -281,6 +285,64 @@ class CpuCostHelpers(unittest.TestCase):
         self.assertEqual(r["io"].split(), ["2000", "2000", "10000", "2000"])
         self.assertEqual(r["ts"].split(), ["2345678", "0", "0"])
         self.assertEqual(r["rate"].split(), ["860.0", "0.0"])
+
+
+MON_WAIT = r"""
+#include <stdio.h>
+#include "cpu_cost.h"
+int main(void)
+{
+#define W(name, ...) printf(name " %u\n", cc_mon_timeout_us(__VA_ARGS__))
+    W("hz60", 60, 1000000, 999000, 16683, 999500, 4000);       /* 60 Hz: vblanks and flips are enough */
+    W("idle", 120, 1000000, 999900, 8342, 0, 0);               /* nothing out: the look before the next refresh */
+    W("idle_late", 120, 1007000, 999900, 8342, 0, 0);          /* that look is done: the vblank wakes it */
+    W("pair", 120, 1000000, 999900, 8342, 1000000, 4000);      /* a canvas is out: until shortly before its usual end */
+    W("pair_near", 120, 1003000, 999900, 8342, 1000000, 4000); /* then every 500 us */
+    W("pair_first", 120, 1000000, 999900, 8342, 1000000, 0);   /* its time is not known yet */
+    W("pair_long", 120, 1000000, 999900, 8342, 1000000, 20000);/* longer than a refresh: the refresh comes first */
+    W("pair_lost", 120, 1200000, 1199900, 8342, 1000000, 4000);/* out for 0.2 s: not waited for */
+    W("no_vblank", 120, 1000000, 0, 0, 0, 0);
+    W("soon", 120, 1005941, 999900, 8342, 0, 0);
+    return 0;
+}
+"""
+
+
+class MonitorWait(unittest.TestCase):
+    """monev at 100 Hz and more: the end of the canvas raises no event, and the queue drain wants a look before a refresh."""
+    def test_wait(self):
+        r = {k: int(v) for k, v in rows(compile_and_run(MON_WAIT)).items()}
+        self.assertEqual(r, dict(hz60=20000, idle=5942, idle_late=20000, pair=2500, pair_near=500, pair_first=500, pair_long=5942, pair_lost=5942,
+                                 no_vblank=20000, soon=100))
+
+    def test_events_that_stop(self):
+        out = compile_and_run(r"""
+#include <stdio.h>
+#include <stdint.h>
+#include "cpu_cost.h"
+int main(void)
+{
+    CcEvDead d = { 0 }; uint64_t c = 0; int dead = 0;
+    for (int i = 0; i < 5000; i++) { c++; dead |= cc_ev_dead(&d, c, 1); dead |= cc_ev_dead(&d, c, 0); }   /* an event at every refresh, a flip event between */
+    for (int i = 0; i < 5000; i++) dead |= cc_ev_dead(&d, c, 0);                                        /* 120 Hz: looks inside one refresh */
+    for (int i = 0; i < 200; i++) { c += 1000; dead |= cc_ev_dead(&d, c, 0); c++; dead |= cc_ev_dead(&d, c, 1); }   /* the game was away */
+    c = 5; dead |= cc_ev_dead(&d, c, 0); printf("healthy %d\n", dead);
+    int n = 0; while (!cc_ev_dead(&d, ++c, 0)) n++; printf("stopped %d\n", n);
+    return 0;
+}
+""")
+        self.assertEqual({k: int(v) for k, v in rows(out).items()}, {"healthy": 0, "stopped": 28})
+        self.assertIn("cc_ev_dead(&s_dead,", extract_function(MAIN_C, "static int cc_mon_wait(void)"))
+
+    def test_wiring(self):
+        w = extract_function(MAIN_C, "static int cc_mon_wait(void)")
+        self.assertIn("hz >= 100 && !g_cc_eq_pair ? CC_MON_POLL_US", w)
+        self.assertIn(": cc_mon_timeout_us(hz, sceKernelGetProcessTime(),", w)
+        for f in ("static void pll_canvas_pair(", "static void free60_sent("):
+            body = extract_function(MAIN_C, f)
+            self.assertLess(body.index("&g_cv_pair_sub_us"), body.index("cc_mon_kick();"), f + ": the time first, then the event")
+        self.assertIn("sceKernelTriggerUserEvent(g_cc_eq, CC_EV_PAIR_ID, CC_EV_PAIR);", extract_function(MAIN_C, "static void cc_mon_kick("))
+        self.assertIn("sceKernelAddUserEventEdge(g_cc_eq, CC_EV_PAIR_ID)", extract_function(MAIN_C, "static int cc_mon_attach("))
 
 
 class MonitorEventsKeepThePll(unittest.TestCase):
@@ -381,9 +443,12 @@ def c_format_len(fmt: str, values) -> int:
 class CallSites(unittest.TestCase):
     def test_each_cut_has_its_own_file(self):
         fn = extract_function(MAIN_C, "static void cc_read_cuts(void)")
-        for name, var in (("monev", "g_cc_monev"), ("iolazy", "g_cc_iolazy"), ("nospin", "g_cc_nospin"),
-                          ("quietlog", "g_cc_quiet")):
-            self.assertIn('%s = cc_file("%s")' % (var, name), fn)
+        for name, var, how in (("monev", "g_cc_monev", "cc_cut"), ("iolazy", "g_cc_iolazy", "cc_cut"), ("nospin", "g_cc_nospin", "cc_file"),
+                               ("quietlog", "g_cc_quiet", "cc_file")):
+            self.assertIn('%s = %s("%s")' % (var, how, name), fn)
+        cut = extract_function(MAIN_C, "static int cc_cut(")          # on without a file, off with "0" in it
+        self.assertIn("if (fd < 0) return 1;", cut)
+        self.assertIn("return c != '0';", cut)
         self.assertIn('snprintf(p, sizeof(p), LOG_DIR "/%s_%s", name, g_title_id)', extract_function(MAIN_C, "static int cc_file("))
         start = extract_function(MAIN_C, "static void io_start(void)")
         self.assertLess(start.index("cc_read_cuts();"), start.index("scePthreadCreate"))
@@ -404,7 +469,7 @@ class CallSites(unittest.TestCase):
         self.assertIn("if (!g_cc_eq_vb) g_cc_monev = 0;", att)          # refused: polling as before
 
     def test_pending_flip_decisions_are_fresh_with_events(self):
-        self.assertEqual(MAIN_C.count("cc_pending_flips()"), 6)
+        self.assertEqual(MAIN_C.count("cc_pending_flips()"), 10)   # 7, 8: hfr_fifo_wait and slotplan_pair (feat120 PRES), 9: the over-run rule of the pacer, 10: its lost real frame rule; fresh too
         fn = extract_function(MAIN_C, "static uint32_t cc_pending_flips(void)")
         self.assertIn("read_flip_status(g_handle, &fs)", fn)
         self.assertIn("return __atomic_load_n(&g_cur_pending_flips, __ATOMIC_ACQUIRE);", fn)
@@ -428,7 +493,7 @@ class CallSites(unittest.TestCase):
     def test_periodic_lines_use_lgd(self):
         for pre in ("LATENCY real frame", "CADENCE (vblanks", "CPU release->submit", "STAT gnm:",
                     "PASSES ms:", "PASS RAW last", "PASSES split ms", "FRAMES %u", "HOOK ms per FG", "QUEUE shallow %s",
-                    "BELOW30 %s", "CPU plugin:", "OWN fg-off:"):
+                    "BELOW30 %s", "PHASE ms per pair", "CPU plugin:", "OWN fg-off:"):
             self.assertIn('lgd("' + pre, MAIN_C, pre)
             self.assertNotIn(' lg("' + pre, MAIN_C, pre)
         lgd = extract_function(MAIN_C, "static void lgd(const char *fmt, ...)")

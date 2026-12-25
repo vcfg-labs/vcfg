@@ -29,12 +29,6 @@ static void evp_flip(void)
 static int evp_hold_lock(void) { return g_evp_hold; }
 static int evp_wants_scan(void) { return g_evo && (!g_evp_init || !evp_quiet(&EVP)); }
 
-static void evp_say(const char *s)
-{
-    lg("%s\n", s);
-    if (g_evo && g_evo->is_open()) g_evo->text(s);
-}
-
 static void evp_marker_path(char *p, size_t n) { snprintf(p, n, GV_DIR "/evpack-%s.done", g_title); }
 // EVPACK-b (review M1): the whole file, in 512-byte pieces (it grows with every build); bits as evp_mscan_t.has
 static uint32_t evp_marker_read(void)
@@ -166,7 +160,9 @@ static void evp_snapshot(const char *tag, uint64_t now)
     }
     if (g_gvc_cam[0]) { snprintf(t, sizeof(t), "SNAP cam cache: %s", g_gvc_cam); g_evo->text(t); }
     char p[96];
-    snprintf(p, sizeof(p), GV_DIR "/gvcache-%s.txt", g_title); evp_file_lines("gvcache", p);
+    if (GC.path[0]) snprintf(p, sizeof(p), "%s", GC.path);   // the file of this scene size
+    else snprintf(p, sizeof(p), GV_DIR "/gvcache-%s.txt", g_title);
+    evp_file_lines("gvcache", p);
     static const char *memo[] = { "classic-%s.auto", "scanout-%s.early", "netpool-%s.nopool", "late60-%s.strike" };
     char ml[200]; size_t mo = 0; ml[0] = 0;
     for (size_t i = 0; i < sizeof(memo) / sizeof(memo[0]); i++) {

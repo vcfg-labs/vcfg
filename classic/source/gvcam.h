@@ -344,7 +344,7 @@ static void gvcam_free_mem(const char *why)
     if (GCAM.stuck || GQ.stuck) return;
     // Check all pending/in-flight slots, GPU EOP labels, and N-frame retirement delay INSIDE g_lock
     while (__atomic_exchange_n(&g_lock, 1u, __ATOMIC_ACQUIRE)) {}
-    int labels_ok = gvcam_gpu_labels_done();
+    int labels_ok = gvcam_gpu_labels_done() && gvp_gpu_idle();   // a motion pair's fragment copies constants into g_gcm too: its own label, for LOCK zeroes st
     int slots_idle = (!GCAM.stuck && !GQ.stuck &&
                       g_gcm_pend < 0 &&
                       __atomic_load_n(&GCS[0].st, __ATOMIC_ACQUIRE) == 0 &&

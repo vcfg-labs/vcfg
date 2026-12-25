@@ -13,7 +13,7 @@
 
 #define GVF_CELLS 64u
 #define GVF_FR    32u      // informative frames kept (ring)
-#define GVF_NH    12       // snap candidates (FLOAT: 6 walk decodes + 4 px scales)
+#define GVF_NH    24       // snap candidates (extended walk decodes + 4 px scales)
 // gmv_stats layout (floats): block 0 {ev, e0, mag, m} x 64 (canvas_mv_check), block 1 {own fx, own fy, raw x, raw y}
 // x 64 at GVF_B1, block 2 {eown, 0, 0, 0} x 64 at GVF_B2
 #define GVF_B1    256u
@@ -37,6 +37,8 @@ typedef struct {
 
 // num: 7 FLOAT, 1 SNORM, 0 UNORM (pm4 number type of the target); dw, dh: display size
 void gvfit_init(gvfit_t *f, uint32_t num, uint32_t dw, uint32_t dh);
+// extended target-size-aware init: includes UE4 UNORM Y-up NDC, Y-flipped FLOAT/SNORM, and non-1080p px*s / -px*s
+void gvfit_init_sz(gvfit_t *f, uint32_t fmt, uint32_t num, uint32_t tw, uint32_t th, uint32_t dw, uint32_t dh);
 // usable cells of one gmv_stats frame (bit i = cell i); returns their number
 uint32_t gvfit_usable(const float *st, uint64_t *mask);
 // why the cells of one gmv_stats frame are (not) usable, the same tests in the same order as gvfit_usable (log only,

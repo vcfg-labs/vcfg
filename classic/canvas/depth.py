@@ -17,11 +17,44 @@ Flags (16 bytes at step['zflags']): x = depth read this frame, y = depth A and B
 from emit import f, QW, QH, QN, q_sample
 
 HMAX = 8
+DW, DH = 1920, 1080
+T2_1080 = ((DH - 1) << 14) | (DW - 1)
 
 
 def _flags(k, s):
     d = k.desc(s['zflags'])
     return [k.v(f'extractelement <4 x i32> {d},i32 {i}') for i in range(3)]
+
+
+def _zload4(k, t, x, y, tag):
+    t2 = k.v(f'extractelement <8 x i32> {t},i32 2')
+    same = k.compare('eq', t2, T2_1080)
+    k.e(f'  br i1 {same},label %{tag}_1080,label %{tag}_scale')
+    k.e(f'{tag}_1080:')
+    v0 = []
+    for ox, oy in ((1, 1), (3, 1), (1, 3), (3, 3)):
+        px = k.op('add', k.op('shl', x, 2), ox)
+        py = k.op('add', k.op('shl', y, 2), oy)
+        c = k.v(f'call <4 x float> @llvm.amdgcn.image.load.2d.v4f32.i32(i32 1,i32 {px},i32 {py},<8 x i32> {t},i32 0,i32 0)')
+        v0.append(k.channel(c, 0))
+    k.e(f'  br label %{tag}_join')
+    k.e(f'{tag}_scale:')
+    tw = k.op('add', k.op('and', t2, 16383), 1)
+    th = k.op('add', k.op('and', k.op('lshr', t2, 14), 16383), 1)
+    sx = k.fm(k.cf(tw), f(1 / DW))
+    sy = k.fm(k.cf(th), f(1 / DH))
+    mw, mh = k.op('sub', tw, 1), k.op('sub', th, 1)
+    v1 = []
+    for ox, oy in ((1, 1), (3, 1), (1, 3), (3, 3)):
+        px = k.op('add', k.op('shl', x, 2), ox)
+        py = k.op('add', k.op('shl', y, 2), oy)
+        tx = k.clip(k.cast('fptosi', k.fn('floor', k.fm(k.fa(k.cf(px), f(.5)), sx)), 'float', 'i32'), 0, mw)
+        ty = k.clip(k.cast('fptosi', k.fn('floor', k.fm(k.fa(k.cf(py), f(.5)), sy)), 'float', 'i32'), 0, mh)
+        c = k.v(f'call <4 x float> @llvm.amdgcn.image.load.2d.v4f32.i32(i32 1,i32 {tx},i32 {ty},<8 x i32> {t},i32 0,i32 0)')
+        v1.append(k.channel(c, 0))
+    k.e(f'  br label %{tag}_join')
+    k.e(f'{tag}_join:')
+    return [k.v(f'phi float [{a},%{tag}_1080],[{b},%{tag}_scale]') for a, b in zip(v0, v1)]
 
 
 def depth_near(k, s):
@@ -31,18 +64,19 @@ def depth_near(k, s):
     k.e(f'  br i1 {on},label %zread,label %exit')
     k.e('zread:')
     t = k.desc(s['ztex'], 8)
-    vals = []
-    for ox, oy in ((1, 1), (3, 1), (1, 3), (3, 3)):
-        px = k.op('add', k.op('shl', x, 2), ox)
-        py = k.op('add', k.op('shl', y, 2), oy)
-        c = k.v(f'call <4 x float> @llvm.amdgcn.image.load.2d.v4f32.i32(i32 1,i32 {px},i32 {py},<8 x i32> {t},i32 0,i32 0)')
-        vals.append(k.channel(c, 0))
+    vals = _zload4(k, t, x, y, 'zn')
     mx, mn = vals[0], vals[0]
     for v in vals[1:]:
         mx = k.v(f'call float @llvm.maxnum.f32(float {mx},float {v})')
         mn = k.v(f'call float @llvm.minnum.f32(float {mn},float {v})')
     near = k.sel(k.compare('ne', rev, 0), mx, k.fs(f(1), mn))
-    near = k.clampf(near, 0, 1)     # NaN / garbage -> [0, 1]
+    # exactly 1 = no depth here: one of the 4 texels is outside 0..1 or no number (a compressed surface the game never expands, a
+    # target written over later in the frame). canvas_depth_plausible counts them. Real depth stays below 1 (FP16 1 - 2^-11)
+    good = None
+    for v in vals:
+        g = k.op('and', k.compare('oge', v, f(0), 'float'), k.compare('ole', v, f(1), 'float'), 'i1')
+        good = g if good is None else k.op('and', good, g, 'i1')
+    near = k.sel(good, k.clampf(near, 0, 1 - 2 ** -11), f(1))
     k.store('depth_b', i, near)
     if s.get('zidx'):
         # speed3: the F1q index of these 4 texels for gmv_splat(_w) / pc_vcopy (zidx, f1q_sample 'load'), only in mv
@@ -165,15 +199,15 @@ def depth_mbs(k, s):
         alx, aly = k.op('sub', rlx, hx), k.op('sub', rly, hy)
         blx, bly = k.op('add', rlx, hx), k.op('add', rly, hy)
         zac, zbc = lds_at(ZA, alx, aly), lds_at(ZB, blx, bly)
-        sad, n = f(0), f(0)
-        for dy in range(-r, r + 1):
-            for dx in range(-r, r + 1):
-                ax_, ay_ = k.op('add', alx, dx), k.op('add', aly, dy)
-                bx_, by_ = k.op('add', blx, dx), k.op('add', bly, dy)
-                w = k.op('and', same(lds_at(ZA, ax_, ay_), zac), same(lds_at(ZB, bx_, by_), zbc), 'i1')
-                d = k.fn('fabs', k.fs(lds_at(GA, ax_, ay_), lds_at(GB, bx_, by_)))
-                sad = k.fa(sad, k.sel(w, d, f(0)))
-                n = k.fa(n, k.sel(w, f(1), f(0)))
+        k.blocks = getattr(k, 'blocks', 0) + 1
+        def tap(j, a):
+            dx, dy = k.op('sub', k.op('urem', j, 2 * r + 1), r), k.op('sub', k.op('udiv', j, 2 * r + 1), r)
+            ax_, ay_ = k.op('add', alx, dx), k.op('add', aly, dy)
+            bx_, by_ = k.op('add', blx, dx), k.op('add', bly, dy)
+            w = k.op('and', same(lds_at(ZA, ax_, ay_), zac), same(lds_at(ZB, bx_, by_), zbc), 'i1')
+            d = k.fn('fabs', k.fs(lds_at(GA, ax_, ay_), lds_at(GB, bx_, by_)))
+            return [k.fa(a[0], k.sel(w, d, f(0))), k.fa(a[1], k.sel(w, f(1), f(0)))]
+        sad, n = k.accumulate(f'win{k.blocks}', (2 * r + 1) ** 2, [f(0), f(0)], tap)
         mz = k.v(f'call float @llvm.maxnum.f32(float {zac},float {zbc})')
         agree = k.compare('ole', k.fn('fabs', k.fs(zac, zbc)), k.fa(k.fm(mz, f(.25)), f(1e-6)), 'float')
         ok = k.op('and', k.compare('oge', n, f(3), 'float'), agree, 'i1')
@@ -248,10 +282,11 @@ def depth_mbs(k, s):
     k.e('accept:')
 
     # 5. one symmetric LK step per cell of the block (3x3, layer weights, Cauchy), then store
-    for cell in range(B * B):
-        cx = k.op('add', cx0, cell % B)
-        cy = k.op('add', cy0, cell // B)
-        tag = f'cell{cell}'
+    def refine_cell(cell, acc):
+        k.blocks = getattr(k, 'blocks', 0) + 1
+        cx = k.op('add', cx0, k.op('and', cell, 1))
+        cy = k.op('add', cy0, k.op('lshr', cell, 1))
+        tag = 'cell'
         ins = k.op('and', k.compare('ult', cx, QW), k.compare('ult', cy, QH), 'i1')
         k.e(f'  br i1 {ins},label %{tag},label %after_{tag}')
         k.e(f'{tag}:')
@@ -298,6 +333,8 @@ def depth_mbs(k, s):
         k.store('zero_cost4', k.op('add', pos, QN), k.fm(k.fa(k.fa(dd[0], dd[1]), dd[2]), f(1 / 3)))
         k.e(f'  br label %after_{tag}')
         k.e(f'after_{tag}:')
+        return acc
+    k.accumulate('cells', B * B, [], refine_cell)
 
 
 def f1q_sample(k, s, i, x, y, mode='compute'):
@@ -340,12 +377,7 @@ def f1q_sample(k, s, i, x, y, mode='compute'):
 def _f1q_index(k, s, x, y, zf):
     rev = k.compare('ne', k.v(f'extractelement <4 x i32> {zf},i32 2'), 0)
     t = k.desc(s['ztex'], 8)
-    vals = []
-    for ox, oy in ((1, 1), (3, 1), (1, 3), (3, 3)):
-        px = k.op('add', k.op('shl', x, 2), ox)
-        py = k.op('add', k.op('shl', y, 2), oy)
-        c = k.v(f'call <4 x float> @llvm.amdgcn.image.load.2d.v4f32.i32(i32 1,i32 {px},i32 {py},<8 x i32> {t},i32 0,i32 0)')
-        vals.append(k.channel(c, 0))
+    vals = _zload4(k, t, x, y, 'zf1q')
     return _f1q_pick(k, rev, vals)
 
 

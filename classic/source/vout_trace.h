@@ -9,14 +9,15 @@
 #define VT_DW 20                 // dwords kept per command buffer: head 6 + tail 14
 
 enum { VT_SUBMIT = 1, VT_FLIP = 2, VT_DONE = 3, VT_SUBMIT_FLIP = 4 };
-typedef struct { uint64_t t; uint32_t kind, tid, a, b, c, d; uint32_t dw[VT_DW]; } VtEv;
-
-static VtEv g_vt[VT_N];
 static volatile uint32_t g_vt_n, g_vt_on, g_vt_dumped;
 static int g_vt_hooked;
 
 int32_t sceGnmSubmitDone(void);
 HOOK_INIT(sceGnmSubmitDone);
+
+#if defined(VCFG_DEV_REMOTE) && VCFG_DEV_REMOTE
+typedef struct { uint64_t t; uint32_t kind, tid, a, b, c, d; uint32_t dw[VT_DW]; } VtEv;
+static VtEv g_vt[VT_N];
 
 static void vt_rec(uint32_t kind, uint32_t a, uint32_t b, uint32_t c, uint32_t d, const uint32_t *dcb, uint32_t dcb_bytes)
 {
@@ -65,6 +66,13 @@ static void vt_dump(void)
     }
     STAGE("voutrace written: %u events -> %s", n, path);
 }
+#else
+static inline void vt_rec(uint32_t kind, uint32_t a, uint32_t b, uint32_t c, uint32_t d, const uint32_t *dcb, uint32_t dcb_bytes)
+{
+    (void)kind; (void)a; (void)b; (void)c; (void)d; (void)dcb; (void)dcb_bytes;
+}
+static inline void vt_dump(void) { g_vt_on = 0; g_vt_dumped = 1u; }
+#endif
 
 int32_t sceGnmSubmitDone_hook(void)
 {

@@ -2,8 +2,9 @@
 // in plugin_load from config-<CUSA>.ini key fg_path (0 AUTO, 1 NEW, 2 CLASSIC). Pure helpers, no console API:
 // compiled into main.c (plugin_load, the IO thread) and, unchanged, into tools/tests/test_engsel.py.
 //
-// AUTO    today's start decision, byte for byte: classic-<title>.auto (canvas failures: LOWMEM, GPU BUSY ...),
-//         netpool-<title>.nopool and the cv_classic_title list decide.
+// AUTO    the new mode first; after a canvas failure (LOWMEM, FORMAT, GPU BUSY ...) classic-<title>.auto starts classic
+//         2.36, also with the pool armed and whatever fg_ver / target_hz / fg_mult ask (picture and output settings, not
+//         an engine choice). A cv_classic_title title: netpool-<title>.nopool and the pool decide.
 // NEW     the canvas path on every start: classic-<title>.auto is not read, .nopool does not stop the forced pool of a
 //         listed title, a listed title starts on the canvas also without a pool; the busy rule writes no memo. The
 //         frame-120 checks still decide: a CANVAS LOWMEM refusal ends native + scan-only for that start (its memo is
@@ -47,17 +48,7 @@ static inline int fgp_pin_classic(int want, int neo, int pinned, const char **wh
     return drop ? FGP_CLASSIC : want;
 }
 
-// Base PS4, title listed by cv_base_classic_title: AUTO starts as FG PATH CLASSIC (classic 2.36 from plugin_load, no
-// canvas, no netpool). An explicit launcher NEW / CLASSIC is kept, a PS4 Pro is unchanged. *why set only when AUTO
-// was turned into CLASSIC.
-static inline int fgp_base_classic(int want, int neo, int listed, const char **why)
-{
-    int take = want == FGP_AUTO && neo <= 0 && listed;
-    if (why) *why = take ? "title defaults to classic 2.36 on a base PS4" : 0;
-    return take ? FGP_CLASSIC : want;
-}
-
-// plugin_load, in its order. AUTO gives the expressions of 2983c40 (test_engsel.py proves it on every input).
+// plugin_load, in its order (test_engsel.py: every input).
 static inline int fgp_np_install_ok(int m, int bench, int fp) { return m == 8 && !bench && fp != FGP_CLASSIC; }
 static inline int fgp_canvas_mode(int m, int bench, int cls_title, int np_canvas, int fp)
 {

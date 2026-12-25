@@ -20,6 +20,7 @@
 #include <stddef.h>
 #include <string.h>
 #include <stdio.h>
+#include <stdlib.h>
 
 #define UN_MAX_BODY     16384u
 #define UN_MAX_RESP     (UN_MAX_BODY + 4096u)
@@ -364,7 +365,7 @@ static void un_io_tick(uint64_t run_us)
 {
     if (g_un_done || run_us < UN_MIN_RUN_US) return;
     g_un_done = 1;
-    static char cfgb[512], stb[128], flb[32], resp[UN_MAX_RESP];
+    static char cfgb[512], stb[128], flb[32];
     int fln = un_read_file(un_path("upd_check"), flb, sizeof(flb));
     int kill_off = fln > 0 && un_flag_off(flb, (size_t)fln);
     int dev = un_read_file(un_path("dev_plugins"), flb, sizeof(flb)) >= 0;
@@ -380,23 +381,27 @@ static void un_io_tick(uint64_t run_us)
            g == UN_TOO_SOON ? "checked < 24 h ago" : "no launcher settings / check off");
         return;
     }
+    char *resp = (char *)malloc(UN_MAX_RESP);
+    if (!resp) return;
     st.last_t = now;   // counted before the request: a failure also waits a day
     char sb[64];
     size_t sn = un_format_state(sb, sizeof(sb), &st);
     if (sn) un_write_file(un_path("upd_check.state"), sb, sn);
     char why[64] = "";
-    int n = un_fetch(&c, resp, sizeof(resp), why, (int)sizeof(why));
+    int n = un_fetch(&c, resp, UN_MAX_RESP, why, (int)sizeof(why));
     const char *body = NULL;
     size_t bl = 0;
     uint64_t seq = 0;
     char ver[32] = "";
     if (n < 0 || !un_http_body(resp, (size_t)n, &body, &bl) || !un_parse_manifest(body, bl, &seq, ver, sizeof(ver))) {
         lg("updnotice: check failed (%s), not retried this session\n", n < 0 ? why : "bad answer");
+        free(resp);
         return;
     }
     if (!un_decide(seq, &c, &st)) {
         lg("updnotice: server seq %llu (%s), installed %llu, shown %llu: no notice\n", (unsigned long long)seq, ver,
            (unsigned long long)c.seq, (unsigned long long)st.shown_seq);
+        free(resp);
         return;
     }
     st.shown_seq = seq;
@@ -405,4 +410,5 @@ static void un_io_tick(uint64_t run_us)
     vn_event_s(VN_UPD, ver);
     lg("updnotice: server seq %llu (%s) > installed %llu: notice queued (hint only, unsigned here)\n",
        (unsigned long long)seq, ver, (unsigned long long)c.seq);
+    free(resp);
 }

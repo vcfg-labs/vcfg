@@ -293,6 +293,7 @@ void gv_camraw_harvest(uint32_t seq, const volatile uint8_t *l2, const volatile 
 def part_d() -> None:
     import subprocess
     import test_c236tier as TC
+    TC.OUT = T.OUT.with_name("campub")                        # not test_c236tier's own folder: it builds the same c236_1.c
     src_path = TC.build(1)                                    # the stock build (CV_CAMCAP 0): writes OUT/c236_1.c
     base = (TC.OUT / "c236_1.c").read_text(encoding="utf-8")
     assert "#define CV_CAMCAP" not in base, "the stock tier harness compiles without CV_CAMCAP"

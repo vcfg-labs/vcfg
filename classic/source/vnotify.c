@@ -88,6 +88,7 @@ int vn_q_pop(vn_queue_t *q, uint64_t now, char *out, size_t cap)
         const char *m = q->msg[q->tail % VN_N];
         vn_copy_utf8(out, cap, m);
         memcpy(q->last, m, sizeof(q->last));
+        q->last_kind = q->kindq[q->tail % VN_N];
         q->tail++; q->sent++;
         q->next_ok = now + VN_GAP_US;
         ok = 1;
@@ -117,6 +118,11 @@ int vn_fg_kind(uint32_t k)
            k == VN_NONE_CACHE;   /* N4: said at gv load, before the frame-120 decision */
 }
 
+int vn_log_only(uint32_t k)
+{
+    return k == VN_WALK_STUCK || k == VN_WALK_CHANGED || k == VN_CAND || k == VN_NONE_TIME || k == VN_NONE_CPU || k == VN_NONE_DEC;
+}
+
 size_t vn_format(char *out, size_t cap, uint32_t kind, uint32_t a, uint32_t b, const char *s)
 {
     char t[VN_LEN];
@@ -126,7 +132,10 @@ size_t vn_format(char *out, size_t cap, uint32_t kind, uint32_t a, uint32_t b, c
     case VN_INERT_FORMAT:  snprintf(t, sizeof(t), "VCFG: FG off - unsupported frame format"); break;
     case VN_INERT_60:      snprintf(t, sizeof(t), "VCFG: FG off - already running at 60 fps"); break;
     case VN_INERT_RES:     snprintf(t, sizeof(t), "VCFG: FG off - unsupported resolution"); break;
-    case VN_INERT_OTHER:   snprintf(t, sizeof(t), "VCFG: FG off (%.40s)", s ? s : "?"); break;
+    case VN_INERT_OTHER:
+        if (s && !strncmp(s, "HOLD ", 5)) snprintf(t, sizeof(t), "VCFG: FG is off - hold %.40s for the menu", s + 5);
+        else snprintf(t, sizeof(t), "VCFG: FG off (%.40s)", s ? s : "?");
+        break;
     case VN_CACHE:         snprintf(t, sizeof(t), "VCFG: cached vectors - verifying..."); break;
     case VN_SEARCH:        snprintf(t, sizeof(t), "VCFG: searching for motion vectors..."); break;
     case VN_WALK_STUCK:    snprintf(t, sizeof(t), "VCFG: scanner budget tight - frame incomplete"); break;
@@ -160,20 +169,20 @@ size_t vn_format(char *out, size_t cap, uint32_t kind, uint32_t a, uint32_t b, c
                                      : "VCFG: classic 2.36 active");
         } else if (s && (strstr(s, "LOWMEM") || strstr(s, "DISPLAY MEM") || strstr(s, "WORK MEM") ||
                          strstr(s, "GPU MEM") || strstr(s, "POOL") || strstr(s, "BUDGET"))) {
-            if (a > 0u) snprintf(t, sizeof(t), "VCFG: canvas short %u.%u MB - classic next launch", a / 10u, a % 10u);
-            else snprintf(t, sizeof(t), "VCFG: canvas low memory - classic next launch");
+            if (a > 0u) snprintf(t, sizeof(t), "VCFG: canvas short %u.%u MB - restart the game for FG (classic 2.36)", a / 10u, a % 10u);
+            else snprintf(t, sizeof(t), "VCFG: canvas low memory - restart the game for FG (classic 2.36)");
         } else if ((s && (strstr(s, "HDR") || strstr(s, "PQ"))) || b == 0x88740000u) {
-            snprintf(t, sizeof(t), "VCFG: HDR PQ (0x%08x) - classic next launch", b ? b : 0x88740000u);
+            snprintf(t, sizeof(t), "VCFG: HDR PQ (0x%08x) - restart the game for FG (classic 2.36)", b ? b : 0x88740000u);
         } else if (s && strstr(s, "GPU BUSY")) {   // GOVBUSY3: the canvas could not generate (busy-skip rule)
-            snprintf(t, sizeof(t), "VCFG: GPU too busy - classic 2.36 next launch");
+            snprintf(t, sizeof(t), "VCFG: GPU too busy - restart the game for FG (classic 2.36)");
         } else if (s && strstr(s, "NEO")) {
-            snprintf(t, sizeof(t), "VCFG: PS4 Pro - classic next launch");
+            snprintf(t, sizeof(t), "VCFG: PS4 Pro - restart the game for FG (classic 2.36)");
         } else if (s && strstr(s, "RES") && a > 0u && b > 0u) {
-            snprintf(t, sizeof(t), "VCFG: %ux%u - classic next launch", a, b);
+            snprintf(t, sizeof(t), "VCFG: %ux%u - restart the game for FG (classic 2.36)", a, b);
         } else if (s && (strstr(s, "FORMAT") || strstr(s, "FMT"))) {
-            snprintf(t, sizeof(t), "VCFG: format 0x%08x - classic next launch", b);
+            snprintf(t, sizeof(t), "VCFG: format 0x%08x - restart the game for FG (classic 2.36)", b);
         } else {
-            snprintf(t, sizeof(t), "VCFG: canvas off (%s) - classic next launch", vn_reason_en(s));
+            snprintf(t, sizeof(t), "VCFG: canvas off (%s) - restart the game for FG (classic 2.36)", vn_reason_en(s));
         }
         break;
     case VN_LADDER_NATIVE_60:   // a = 1: late60 armed for this launch (main.c ladder_finish_frame120)
@@ -220,6 +229,7 @@ size_t vn_format(char *out, size_t cap, uint32_t kind, uint32_t a, uint32_t b, c
     case VN_NP_OFF:        snprintf(t, sizeof(t), "VCFG: memory pool off - turn on GoldHEN BinLoader (port 9090)"); break;
     case VN_UPD:           snprintf(t, sizeof(t), "VCFG: update may be available (%s) - open the launcher", s && s[0] ? s : "new"); break;
     case VN_CAM_LOST:      snprintf(t, sizeof(t), "VCFG: camera motion off for this session - standard frames"); break;
+    case VN_NO_MENU:       snprintf(t, sizeof(t), "VCFG: no menu in this game (%.30s) - use the launcher", s ? s : "?"); break;
     case VN_LADDER_LATE60:
         if (a == 0u)
             snprintf(t, sizeof(t), "VCFG: 30 fps now - FG could not start (%s)", vn_reason_en(s));
@@ -250,9 +260,10 @@ int vn_inert_kind(const char *r)
 // plugin part
 static vn_queue_t g_vn;
 static volatile int g_vn_state = 0;   // 0 flag not read yet (events are queued), 1 on, 2 off (nothing queued / sent)
+static int g_vn_all = 0;              // IO thread: vn_log_only kinds on the screen too
 
 static int vn_once(uint32_t k) { return k <= VN_INERT_OTHER || k == VN_SEARCH || k == VN_WALK_STUCK || k == VN_WALK_CHANGED ||
-                                        k == VN_CAM || k == VN_PRO || k == VN_LADDER_LATE60 || k == VN_NP_OFF || k == VN_UPD || k == VN_CAM_LOST || (k >= VN_NONE_TIME && k <= VN_NONE_CACHE) ||
+                                        k == VN_CAM || k == VN_PRO || k == VN_LADDER_LATE60 || k == VN_NP_OFF || k == VN_UPD || k == VN_CAM_LOST || k == VN_NO_MENU || (k >= VN_NONE_TIME && k <= VN_NONE_CACHE) ||
                                         (k >= VN_LADDER_CV_GAME && k <= VN_LADDER_SCAN_ONLY); }
 static uint64_t vn_gap(uint32_t k) { return k == VN_CAND ? VN_CAND_GAP_US : k == VN_LOST ? VN_LOST_GAP_US : 0; }
 
@@ -326,9 +337,11 @@ static int vn_flag_off(void)
 #else
     n = vn_host_flag(b, (int)sizeof(b));
 #endif
+    g_vn_all = 0;
     if (n <= 0) return 0;
     b[n] = 0;
     for (int i = 0; b[i]; i++) if (b[i] >= 'A' && b[i] <= 'Z') b[i] = (char)(b[i] - 'A' + 'a');
+    g_vn_all = strstr(b, "all") != NULL;
     return strstr(b, "off") != NULL;
 }
 
@@ -338,6 +351,11 @@ int vn_io_tick(uint64_t now, char *sent, size_t cap)
     if (g_vn_state != 1) return 0;
     char m[VN_LEN];
     if (!vn_q_pop(&g_vn, now, m, sizeof(m))) return 0;
+    if (!g_vn_all && vn_log_only(g_vn.last_kind)) {
+        g_vn.next_ok = now;                       // nothing on the screen: the next message need not wait for it
+        if (sent && cap) snprintf(sent, cap, "(log only) %s", m);
+        return 1;
+    }
 #ifndef VN_HOST
     NotifyStatic(TEX_ICON_SYSTEM, m);
 #else

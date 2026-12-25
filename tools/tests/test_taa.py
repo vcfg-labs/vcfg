@@ -12,6 +12,8 @@ A. pm4scan.c on the host, synthetic PM4 frames (G-buffer + depth, a 16_16 FLOAT 
    A7 the TAA pass's table was read earlier in the frame (tbl_seen) / the scanner's table set is full (300 tables
       before it) -> still confirmed (detector's own table summary)
    A8 pieces: a record of an earlier piece survives pm4_merge_add / pm4_merge
+   A11 the velocity format: 16_16 FLOAT / SNORM / UNORM and 32_32 FLOAT are velocity, 32_32 SNORM / UNORM is not (the
+      resolve pass and the compose link; gvwide.c and gv.c mv_collect refuse it too)
    A9 taa_on = 0: walk output bit-identical to the base pm4scan.c (3217df0) on every frame above (rows, counters, model
       clock); taa_on = 1: the same target table; cost of the detector on a 1500-draw frame (memory checks, tables)
 B. gv.c on the host (test_searchmode's driver: in-memory files, simulated memory), built from this tree and from the
@@ -172,12 +174,13 @@ static void db(uint64_t base, int write)
 #define MAT  0x2000000000ull
 /* kinds: 1 PS TAA + copy, 2 PS ping-pong, 3 CS TAA, 4 DoF look-alike, 5 DoF without history, 6 material tables only,
    7 = 1 with the TAA table bound before by a G-buffer draw, 8 = 1 after 300 other tables (scanner table set full) */
+static uint32_t vfmt = 5, vnum = 7;   /* A11: format of the velocity target VEL */
 static void build(int kind, int ngb)
 {
     ncmd = 0; ntbl = 0;
     memset(tbl, 0, sizeof(tbl));   /* the scanner reads up to 128 dwords of a table: no stale T#s after it */
     tx_t mat[2] = { { MAT, 10, 0, 1024, 1024 }, { MAT + 0x400000, 10, 0, 1024, 1024 } };
-    tx_t taa[4] = { { COL, 12, 7, 1920, 1080 }, { HIST, 12, 7, 1920, 1080 }, { Z, 4, 7, 1920, 1080 }, { VEL, 5, 7, 1920, 1080 } };
+    tx_t taa[4] = { { COL, 12, 7, 1920, 1080 }, { HIST, 12, 7, 1920, 1080 }, { Z, 4, 7, 1920, 1080 }, { VEL, vfmt, vnum, 1920, 1080 } };
     uint32_t *taat = table(taa, 4);
     /* G-buffer: 3 MRT + depth, material tables (one per 8 draws) */
     cbs(0xFFFu); bind_cb(0, COL, 12, 7); bind_cb(1, NRM, 10, 0); bind_cb(2, ALB, 10, 0); db(Z, 1);
@@ -187,7 +190,7 @@ static void build(int kind, int ngb)
         draw();
     }
     /* velocity pass: 16_16 FLOAT, depth test on (dynamic objects) */
-    cbs(0xFu); bind_cb(0, VEL, 5, 7); db(Z, 1);
+    cbs(0xFu); bind_cb(0, VEL, vfmt, vnum); db(Z, 1);
     uint32_t z0[2] = { 0, 0 };
     sh(0x00C, z0, 2);
     for (int d = 0; d < 20; d++) draw();
@@ -323,6 +326,22 @@ int main(int argc, char **argv)
         ASSERT(F.ntaa_src == 2 && F.taa_src[0][0] == OUT && F.taa_src[1][0] == OUT);
         ASSERT((F.taa_src[0][1] == COC && F.taa_src[1][1] == VEL) || (F.taa_src[0][1] == VEL && F.taa_src[1][1] == COC));
         ASSERT(F.taa_tbl_miss >= 2u);
+    }
+    {   /* A11 (rev22 r4 GV-4): which formats are velocity, as the source of a resolve pass and as a composed target */
+        static const uint32_t fn[6][3] = { { 5, 7, 1 }, { 5, 1, 1 }, { 5, 0, 1 }, { 11, 7, 1 }, { 11, 1, 0 }, { 11, 0, 0 } };
+        for (int k = 0; k < 6; k++) {
+            vfmt = fn[k][0]; vnum = fn[k][1];
+            build(1, 130); walk(&F, 1); b = pm4_taa_finalize(&F);
+            int res = b >= 0 && F.taa[b].vel == VEL;
+            ncmd = 0; ntbl = 0; memset(tbl, 0, sizeof(tbl));
+            tx_t in[2] = { { COC, 5, 7, 1920, 1080 }, { Z, 4, 7, 1920, 1080 } };
+            cbs(0xFu); bind_cb(0, VEL, vfmt, vnum); ud_ptr(0x00C, table(in, 2)); draw();
+            walk(&F, 1);
+            printf("A11 %s num %u: resolve velocity %d, composed target %u\n", vfmt == 5 ? "16_16" : "32_32", vnum, res, F.ntaa_src);
+            ASSERT(res == (int)fn[k][2]);
+            ASSERT(F.ntaa_src == fn[k][2]);
+        }
+        vfmt = 5; vnum = 7;
     }
 #endif
     return 0;
@@ -640,6 +659,10 @@ def part_b() -> None:
         sq = re.compile(r"(\d+) system queries")
         rest = [sq.sub("N system queries", x) for x in rest]
         lbn = [sq.sub("N system queries", x) for x in lbn]
+        # g_gvwide_ext is enabled unconditionally (6 -> 11 decode hypotheses); compare decode index & formula identically
+        dc = re.compile(r"decode (\d+)/\d+ ")
+        rest = [dc.sub(r"decode \1/N ", x) for x in rest]
+        lbn = [dc.sub(r"decode \1/N ", x) for x in lbn]
         assert dn.split(":", 1)[1] == db.split(":", 1)[1], f"{sub}: decisions differ\n new  {dn}\n base {db}"
         assert rest == lbn, f"{sub}: log differs from the base beyond the GV TAA lines"
         extra = [a - b for a, b in zip(cn, cb)]

@@ -25,6 +25,7 @@ ATTR = '"denormal-fp-math-f32"="preserve-sign,preserve-sign"'
 KEEP_IEEE = {
     "fgs8": "sqrt", "gvz8": "sqrt", "pyr8": "sqrt",
     "me1": "fdiv", "phase8": "fdiv",
+    "me1c": "fdiv",   # 66c27f3 camvec: the twin of me1 (its two fdiv and its attributes)
     "warp8": "vgpr", "warp8g": "vgpr", "warp8t": "vgpr", "warp8z": "vgpr",   # c236fix: warp8t = warp8 + the arbiter (63 VGPRs as it is)
 }
 

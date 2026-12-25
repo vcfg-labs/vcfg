@@ -2,9 +2,10 @@
 ; tgid_y=1
 ; osd8: composites the VCFG overlay panel (8-bit palette bitmap drawn on the CPU by overlay/vov.c) onto the frame.
 ; table: +0x20 T#cur, +0x40 T#out, +0x200 V#palette (256 x BGRA8), +0x210 V#pixels (w * h bytes, row pitch w),
-;        +0x220 {rcas_con, rcas_flags, osd_xy (x0 | y0<<16, 12 bits each; bits 12..15 = s), osd_wh (w/16 | h/16<<8 |
-;        alpha_u8<<16 | flags<<24)}. s scales the panel down: source step (256 + 64 s) / 256 per target px (s = 2: 2/3,
-;        for the 1280x720 generated frame). Dispatch covers the scaled panel in 8x8 groups from the panel origin.
+;        +0x220 {rcas_con, rcas_flags, osd_xy (x0 | y0<<16, 12 bits each; bits 12..15 = s, 28..31 = t), osd_wh (w/16 |
+;        h/16<<8 | alpha_u8<<16 | flags<<24)}. s and t scale the panel down: source step (60 + 15 s + t) / 60 per target
+;        px (s = 2: 2/3, for the 1280x720 generated frame; s = 1, t = 5: 3/4; t = 12: 5/6), 16.16, rounded up: exact to
+;        the pixel for the sizes of Render scale. Dispatch covers the scaled panel in 8x8 groups from the panel origin.
 ;        flags: 1 = write T#out, 2 = write T#cur.
 target triple = "amdgcn--"
 declare <4 x float> @llvm.amdgcn.image.load.2d.v4f32.i32(i32 immarg, i32, i32, <8 x i32>, i32 immarg, i32 immarg)
@@ -30,12 +31,16 @@ entry:
   %ph = shl i32 %rows, 4
   %ss0 = lshr i32 %xy, 12
   %ss = and i32 %ss0, 15
-  %ss6 = shl i32 %ss, 6
-  %step = add i32 %ss6, 256
+  %st = lshr i32 %xy, 28
+  %ss15 = mul i32 %ss, 15
+  %sst = add i32 %ss15, %st
+  %s60 = add i32 %sst, 60
+  %stm = mul i32 %s60, 69906 ; 65536 * 64 / 60, rounded up
+  %step = lshr i32 %stm, 6
   %sx0 = mul i32 %qx, %step
-  %sx = lshr i32 %sx0, 8
+  %sx = lshr i32 %sx0, 16
   %sy0 = mul i32 %qy, %step
-  %sy = lshr i32 %sy0, 8
+  %sy = lshr i32 %sy0, 16
   %inx = icmp ult i32 %sx, %pw
   %iny = icmp ult i32 %sy, %ph
   %in = and i1 %inx, %iny

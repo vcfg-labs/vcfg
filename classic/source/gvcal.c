@@ -11,7 +11,7 @@
 #define STD_INF   1.0f      // flow std (px) for an axis to be informative in a frame
 #define MODE_SHARE 0.20f    // a single exact raw value on >= 20 % of the textured blocks = sentinel candidate
 
-// own fabs / sqrt: the plugin is built without -O, where the builtins become libm calls
+// own fabs / sqrt: the plugin itself is built without -O (this file with -O2), where the builtins become libm calls
 static float fabs_(float x) { return x < 0.0f ? -x : x; }
 static float sqrt_(float x)
 {

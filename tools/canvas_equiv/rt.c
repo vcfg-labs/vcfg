@@ -21,9 +21,9 @@ __declspec(dllexport) float norms[8192];
 __declspec(dllexport) u64 g_oob, g_oob_first;   /* count, (base<<32)|offset of the first */
 __declspec(dllexport) u64 g_loads, g_slds, g_nan_stores;
 
-/* textures: id -> kind 0 u16 RGBA frame (unorm), 1 float RGBA surface, 2 FP16 RGBA, 3 R32F */
+/* textures: id -> kind 0 u16 RGBA frame (unorm), 1 float RGBA surface, 2 FP16 RGBA, 3 R32F, 4 RGBA8 unorm */
 struct tex { void *p; u32 w, h, pitch, kind; };
-static struct tex g_tex[16];
+static struct tex g_tex[32];
 __declspec(dllexport) void rt_set_texture(u32 id, void *p, u32 w, u32 h, u32 pitch, u32 kind)
 { g_tex[id].p = p; g_tex[id].w = w; g_tex[id].h = h; g_tex[id].pitch = pitch; g_tex[id].kind = kind; }
 
@@ -112,6 +112,9 @@ static void fetch(u32 id, int x, int y, float *o)
     } else if (t->kind == 3) {      /* R32F (canvas_float_texture format 4: masktex, zero_weight): (r, 0, 0, 1) */
         o[0] = ((float *)t->p)[(u64)y * t->pitch + (u32)x];
         o[1] = o[2] = 0.0f; o[3] = 1.0f;
+    } else if (t->kind == 4) {      /* RGBA8 unorm (pc_t_lay's penalties) */
+        u8 *p = (u8 *)t->p + ((u64)y * t->pitch + (u32)x) * 4;
+        for (int i = 0; i < 4; i++) o[i] = (float)p[i] * (1.0f / 255.0f);
     } else {
         float *p = (float *)t->p + ((u64)y * t->pitch + (u32)x) * 4;
         for (int i = 0; i < 4; i++) o[i] = p[i];
@@ -190,6 +193,9 @@ __declspec(dllexport) float log2f(float x)
     for (int k = 1; k < 40; k += 2) { sum += term / k; term *= t2; }
     return (float)((double)e + 2.0 * sum * 1.4426950408889634);
 }
+/* maxnum / minnum that clang did not turn into instructions: a NaN loses */
+float fmaxf(float a, float b) { return a != a ? b : (b != b || a > b) ? a : b; }
+float fminf(float a, float b) { return a != a ? b : (b != b || a < b) ? a : b; }
 void *memset(void *d, int c, u64 n) { volatile u8 *p = d; while (n--) *p++ = (u8)c; return d; }
 void *memcpy(void *d, const void *s, u64 n) { volatile u8 *p = d; const u8 *q = s; while (n--) *p++ = *q++; return d; }
 

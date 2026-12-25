@@ -104,6 +104,8 @@ static uint64_t sceKernelGetProcessTime(void) { return sim_now; }
 static uint64_t sceKernelGetDirectMemorySize(void) { return 0x10000000ull; }
 static void sceKernelUsleep(unsigned n) { sim_now += n; }
 
+int gv_loading_now(void) { return 0; }   /* loading-screen probe: never loading in this harness */
+void gv_loading_info(uint32_t *dw, uint32_t *held) { *dw = *held = 0u; }
 static char logbuf[1 << 18];
 static size_t logn = 0;
 static void lg(const char *fmt, ...)
@@ -287,12 +289,14 @@ static void scan_cusa13323(int include_main)
 }
 
 /* kind: 1 = good (sv <= 0.75 s0), 0 = no evidence (still), -1 = bad (sv > 0.75 s0) */
+static uint32_t g_t60;   /* frames built with t[60] == 1 (real B copied to mid) */
 static void run_frame(int kind, float reset)
 {
     sim_now += 33333u;
     fill_plausible_depth();
     uint32_t n = canvas_build(&dcb, B_ADDR, MID_ADDR, 1920, 8, seq % 4u, seq, 33333, 1, 1, 15, tail);
     ASSERT(n > 0u);
+    g_t60 += ((volatile uint32_t *)(cv_ctl + cv_pending_slot * CV_SLOT_BYTES))[60] == 1u;
     volatile uint64_t *t = (volatile uint64_t *)(cv_ctl + cv_pending_slot * CV_SLOT_BYTES + CV_STAMPS);
     uint64_t base = 1000000ull * seq;
     for (unsigned i = 0; i <= CV_COUNT; i++) t[i] = base + 100u * i;
@@ -344,6 +348,9 @@ static void reset_session(const char *ver, int pin_uv)
     g_mvinv_req = 0; g_mvinv_apply = 0;
     g_gvc_req = 0; g_gvc_vgood = 0; g_gvc_zgood = 0; g_gvc_game_n = 0; g_gvc_vscore = 0; g_gvc_vtok = 0;
     g_tr_gen = 0xffffffffu; g_tr_good0 = 0; g_tr_ok = 0; g_vn_trust_addr = 0;
+#ifdef GV_HAS_KNOWN
+    g_gvc_known = 0xffffffffu;
+#endif
     memset(vn_ev_n, 0, sizeof(vn_ev_n));
     strcpy(g_title, "CUSA13323"); strcpy(g_title_id, "CUSA13323"); strcpy(g_appver, ver);
     g_mvfg = 1; g_zfg = 1; g_gvwide = 1; g_gvwide_fg = 1; g_mvsearch = 1; g_probe_idle = 0; g_scan_done = 0;
@@ -431,16 +438,18 @@ int main(void)
         ASSERT(gv_mvfg_trusted(V.gen) && V.id == 1 && cv_pend_order == cv_pc_order);
         uint32_t scans0 = P.scans, gen0 = V.gen;
 
-        /* 200 bad frames in a row (pause menu): frame 1 triggers cv_mv_fb, frames 2..200 all run cv_sh_order */
+        /* 200 bad frames in a row (pause menu): the 3rd failed check (CV_MV_FB_K) sets cv_mv_fb, later frames run cv_sh_order */
         uint32_t fb_frames = 0u;
         for (int f = 0; f < 200; f++) {
             run_frame(-1, 0.f);
-            if (f >= 1) {
+            if (f < 2) ASSERT(cv_mv_fb == 0u && cv_pend_order == cv_pc_order);   /* 1st/2nd failed check: no fallback */
+            if (f >= 3) {
                 ASSERT(cv_pend_order == cv_sh_order);
                 fb_frames++;
             }
         }
-        ASSERT(fb_frames == 199u && V.ok && V.addr == AV_MAIN && V.gen == gen0 && V.lost == 0u);
+        ASSERT(cv_mv_fb_bad >= CV_MV_FB_K);
+        ASSERT(fb_frames == 197u && V.ok && V.addr == AV_MAIN && V.gen == gen0 && V.lost == 0u);
         ASSERT(GC.fails == 0u && vn_ev_n[VN_LOST] == 0);
         /* After >= 90 fallback frames, gv_mvfg_stale allows a background identity scan; a menu scan keeps V! */
         ASSERT(v_stale_now() == 1);
@@ -453,7 +462,32 @@ int main(void)
         run_frame(1, 0.f);
         ASSERT(cv_pend_order == cv_pc_order && P.scans == scans0 && V.gen == gen0);
     }
-    printf("2 identified target + 200 bad menu frames: alive, 199/199 fallback (cv_sh_order), immediate resume without rescan\n");
+    printf("2 identified target + 200 bad menu frames: alive, 197/197 fallback (cv_sh_order) from the 3rd failed check, immediate resume without rescan\n");
+
+    /* 2b. Isolated failed checks (8 of 90, spaced, never K in a row) on an identified target: no fallback at all */
+    {
+        fs_reset();
+        reset_session("", 1);
+        arm_z_direct();
+        scan_cusa13323(1);
+        io_tick();
+        run_frames(32, 1);
+        ASSERT(gv_mvfg_trusted(V.gen) && V.id == 1 && cv_pend_order == cv_pc_order);
+        uint32_t t60_0 = g_t60, vseq0 = cv_pc_vseq;
+        ASSERT(vseq0 != 0u);
+        for (int f = 0; f < 90; f++) {
+            run_frame((f % 11) == 5 ? -1 : 1, 0.f);
+            ASSERT(cv_mv_fb == 0u && cv_pend_order == cv_pc_order && cv_pc_vseq != 0u);
+        }
+        ASSERT(g_t60 == t60_0 && cv_pcn_noa == 0u && cv_mv_fb_run == 0u);
+        ASSERT(V.ok && V.lost == 0u && vn_ev_n[VN_LOST] == 0);
+        /* two bad in a row still do not trip it; a good check resets the run */
+        run_frame(-1, 0.f); run_frame(-1, 0.f);
+        ASSERT(cv_mv_fb == 0u && cv_mv_fb_bad == 2u);
+        run_frame(1, 0.f);
+        ASSERT(cv_mv_fb == 0u && cv_mv_fb_bad == 0u);
+    }
+    printf("2b isolated bad checks (8 of 90): no fallback, no t[60] copies, cv_pcn_noa 0\n");
 
     /* =========================================================================
        3. Mandatory Test 2: Identity revocation vs incomplete scans + long-term

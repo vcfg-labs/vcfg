@@ -57,6 +57,8 @@
 
 **Current release: [v2.37](https://github.com/vcfg-labs/vcfg/releases/tag/v2.37).** For install and update details, read the release notes of the version you install.
 
+**Test version: [v2.38-beta1](https://github.com/vcfg-labs/vcfg/releases/tag/v2.38-beta1).** This branch holds its code.
+
 ## What VCFG does
 
 VCFG adds generated frames to PS4 games. A 30 fps game is shown at 60 Hz.
@@ -97,6 +99,20 @@ To remove VCFG, see [Turn off or remove VCFG](#turn-off-or-remove-vcfg).
 - Options that cannot work with your other settings are hidden, in the menu and in the app. For example, **Below 30 FPS** needs Quality or Sharp.
 - Some options show what they do right now: **ACTIVE**, **READY**, **INERT** or **LIMITED**. The header gives the reason for the selected row.
 - `probe.log` gets an `options effective:` line at start, at each change and when a state changes.
+
+## New in v2.38-beta1 (test version)
+
+- **120 Hz output**: on a display that takes 1080p at 120 Hz, a game of 30 to 60 fps gets one, two or three generated frames per real one (x2, x3, x4, Auto). 60 Hz works as before.
+- **The neural path (L3) is the standard** where it can run. Other games use the 2.37 engine by themselves.
+- **Render scale**: the game draws a smaller picture, VCFG makes the full size, and the GPU has room for more real frames.
+- **Unlock FPS / FPS lock**: a game that limits itself to 30 can run free, with or without frame generation.
+- **Generation stays on** down to 25 real frames, unless the game alone would show more.
+- **Fewer restarts**: generation can be switched on in the running game once it has worked there.
+- Fixed a freeze caused by our menu reading the gamepad.
+
+About 120 Hz: this is a PS4 on its normal system software, no Linux and no PS VR, just HDMI into a monitor. As far as we know, nobody has shown this before. If you have seen it earlier, tell us and we will correct this.
+
+Not finished: x3 / x4 do not fit into every game's memory; Render scale needs a restart in most games; the very first fast turn in a game can show a double image; 4K with L3 on a PS4 Pro is untested.
 
 ## New in v2.37
 

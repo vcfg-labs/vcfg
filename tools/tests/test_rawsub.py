@@ -93,7 +93,10 @@ class MainCallSites(unittest.TestCase):
     def test_no_bare_raw_vo_calls(self):
         calls = re.findall(r"HOOK_CONTINUE\(sceVideoOutSubmitFlip,", self.src)
         self.assertEqual(len(calls), 2, "vo_submit_flip_raw and the nested pass-through call the raw entry")
-        self.assertEqual(len(re.findall(r"vo_submit_flip_raw\(", self.src)), 8)
+        # 11: the definition, the vblank re-flip, the pass-through, two hibernation-style early returns (the gate, and
+        # beta21 #38: fg_submit_try_enter refused while the valve owns g_work), a missed upscale, the injected real / mid2 / mid3 / shown
+        # flips and the plain flip
+        self.assertEqual(len(re.findall(r"vo_submit_flip_raw\(", self.src)), 12)   # 12: the game's own flip repeated (flip_place)
 
     def test_nested_pass_through_not_double_counted(self):
         # Inside a gnm hook the raw time is already counted there: the nested VideoOut flip must not go
@@ -106,6 +109,17 @@ class MainCallSites(unittest.TestCase):
         raw = self.src.index("static int32_t vo_submit_flip_raw(")
         raw_end = self.src.index("}", raw)
         self.assertIn("HOOK_CONTINUE(sceVideoOutSubmitFlip,", self.src[raw:raw_end])
+
+    def test_one_thread_at_a_time_in_our_part(self):
+        # Both hooks write the same places in the GPU's memory and set up at frame 120. The 250 ms rule alone let a second thread's
+        # VideoOut flip in while a SubmitAndFlip of the first one was still inside (that set-up, a full flip queue).
+        g = self.src[self.src.index("static int32_t flip_inner_ex("):]
+        head = g[:g.index("owed_again(")]
+        self.assertRegex(head, r"__attribute__\(\(cleanup\(gnm_flip_out\), unused\)\) const int \w+ = __atomic_add_fetch\(&g_gnm_flip_in, 1,")
+        self.assertIn("__atomic_sub_fetch(&g_gnm_flip_in, 1,", self.src)
+        i = self.src.index("int32_t sceVideoOutSubmitFlip_hook(")
+        gate = self.src.index("|| __atomic_load_n(&g_gnm_flip_in, __ATOMIC_SEQ_CST) || index < 0) {", i)
+        self.assertLess(gate, self.src.index("++g_vo_submit_flips", i))
 
     def test_gnm_raw_wrapped(self):
         self.assertIn("rs_raw_end(&g_rs_gnm, 1u, t0)", self.src)

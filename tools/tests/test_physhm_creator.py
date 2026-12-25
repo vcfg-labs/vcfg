@@ -167,12 +167,12 @@ static int64_t fsys(int64_t n, int64_t a1, int64_t a2, int64_t a3, int64_t a4, i
         for (; g && g[i] && i < a3; i++) p[i] = g[i];
         return i;
     }
-    case 189: {   /* fstat: st_size at byte 80 of the PS4 struct stat */
+    case 189: {   /* fstat: st_size at byte 72 of the PS4 (FreeBSD 9) struct stat */
         ASSERT(stage_c); ASSERT(a1 == FD_PHYS); n_fstat++;
         if (W.fstat_err) { *err = 9; return -1; }
         uint8_t *st = (uint8_t *)(intptr_t)a2;
         for (int i = 0; i < 120; i++) st[i] = 0xEE;   /* garbage around st_size */
-        *(int64_t *)(st + 80) = W.fstat_pages ? obj_size / 0x4000 : obj_size;
+        *(int64_t *)(st + 72) = W.fstat_pages ? obj_size / 0x4000 : obj_size;
         return 0;
     }
     case 6:   /* close */

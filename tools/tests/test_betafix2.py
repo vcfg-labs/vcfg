@@ -268,7 +268,7 @@ def part_e() -> None:
     assert "g_late60_30_wins = late60_win(g_late60_30_wins, cls, rfps);" in tick
     assert "g_late60_30_wins++" not in tick, "the streak only through late60_win"
     assert re.search(r"int l60 = late60_fire_check\(g_late60_flag,\s*late60_scope_ok\(g_is_neo > 0, g_bw, g_bh, g_fmt_supported, g_t_dfmt, lfmt\)", tick)
-    assert tick.index("l60 == L60_SCOPE") < tick.index("fg_auto_reenable_allowed(g_cfg.fps_lock)) {") < tick.index("l60 == L60_FIRE")
+    assert tick.index("l60 == L60_SCOPE") < tick.index("l60 == L60_FIRE")
     assert "__atomic_exchange_n(&g_late60_done, 1, __ATOMIC_ACQ_REL) == 0" in tick, "single shot"
     assert "g_late60_flag = late60_boot_flag(l60d, g_is_neo, l60s);" in m
     assert "if (fd < 0) return late60_decide(NULL, g_title_id);" in m

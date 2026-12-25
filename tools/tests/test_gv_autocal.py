@@ -15,7 +15,7 @@ ROOT = pathlib.Path(__file__).resolve().parents[2]
 cfg = json.loads((ROOT / "config.json").read_text(encoding="utf-8"))
 llvm = pathlib.Path(cfg["llvm_bin"])
 
-out = ROOT / "build/tests"
+out = ROOT / "build/tests/gv_autocal"   # its own: string.h / stdio.h below are this suite's
 out.mkdir(parents=True, exist_ok=True)
 
 (out / "string.h").write_text(

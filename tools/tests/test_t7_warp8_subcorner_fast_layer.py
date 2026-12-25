@@ -32,6 +32,12 @@ import vcfg_warp as vw
 WARP8_LL = ROOT / "classic/shaders/warp8.ll"
 MF8_LL = ROOT / "classic/shaders/mf8.ll"
 LLC = pathlib.Path("/usr/bin/llc-22")
+OBJDUMP = "/usr/bin/llvm-objdump-22"
+_cfg = ROOT / "config.json"
+if not LLC.exists() and _cfg.exists():
+    import json
+    _c = json.loads(_cfg.read_text(encoding="utf-8"))
+    LLC, OBJDUMP = pathlib.Path(_c["llc_gfx700"]), str(pathlib.Path(_c["llvm_bin"]) / "llvm-objdump.exe")
 
 SEQ5_DIR = pathlib.Path(
     "/home/melnikoff/vcfg-pipeline/runtime/research/owner-seq5-clouds/bench_CUSA08519_00000003cf4253c9"
@@ -227,7 +233,7 @@ class TestT7Warp8SubcornerFastLayer(unittest.TestCase):
                 ]
             )
             asm = sp_path.read_text(encoding="utf-8")
-            obj = subprocess.check_output(["/usr/bin/llvm-objdump-22", "-h", str(op_path)], text=True)
+            obj = subprocess.check_output([OBJDUMP, "-h", str(op_path)], text=True)
             vgprs = int(re.search(r"NumVgprs:\s*(\d+)", asm).group(1))
             scratch = int(re.search(r"ScratchSize:\s*(\d+)", asm).group(1))
             text_bytes = 0

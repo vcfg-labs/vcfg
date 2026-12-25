@@ -23,6 +23,7 @@ int32_t sceGnmRequestFlipAndSubmitDone(uint32_t *,uint32_t,uint32_t,uint32_t,uin
 int32_t sceGnmRequestFlipAndSubmitDoneForWorkload(uint64_t,uint32_t *,uint32_t,uint32_t,uint32_t,uint32_t,int64_t);
 size_t sceKernelGetDirectMemorySize(void);
 int32_t sceKernelDirectMemoryQuery(off_t,int,void *,size_t);
+int32_t sceKernelVirtualQuery(const void *,int,OrbisKernelVirtualQueryInfo *,size_t);
 int32_t sceGnmSubmitDone(void);
 int32_t sceVideoOutAddFlipEvent(OrbisKernelEqueue,int32_t,void *);
 int32_t sceVideoOutDeleteFlipEvent(OrbisKernelEqueue,int32_t);
@@ -61,9 +62,22 @@ static uint64_t embed_marks,embed_tail_sum,submit_done_calls;static uint32_t emb
 static int32_t first_handle=-1;
 // A flip placeholder is a type-3 NOP (0xC0xx1000) whose first body dword is 0x687507xx. Read-only scan of the last
 // <=256 dwords of the last DCB of a plain submit: a hit means the game flips through a path we do not hook.
+static int range_readable(const void *ptr,size_t len){
+    if(!ptr||!len)return 0;
+    uintptr_t cur=(uintptr_t)ptr,end=cur+len;if(end<cur)return 0;
+    while(cur<end){
+        OrbisKernelVirtualQueryInfo qi;memset(&qi,0,sizeof(qi));
+        if(sceKernelVirtualQuery((const void *)cur,0,&qi,sizeof(qi))!=0)return 0;
+        if((qi.unk04&1)==0||(uintptr_t)qi.unk02<=cur)return 0;
+        cur=(uintptr_t)qi.unk02;
+    }
+    return 1;
+}
 static void scan_embedded_flip(uint32_t n,void **d,const uint32_t *z){
-    if(!n||!d||!z||!d[n-1]||z[n-1]<8||(z[n-1]&3))return;
+    if(!n||!d||!z||!range_readable(d,(size_t)n*sizeof(void *))||!range_readable(z,(size_t)n*sizeof(uint32_t)))return;
+    if(!d[n-1]||z[n-1]<8||(z[n-1]&3))return;
     const uint32_t *w=(const uint32_t *)d[n-1];uint32_t nd=z[n-1]/4,from=nd>256?nd-256:0;
+    if(!range_readable(w+from,(size_t)(nd-from)*sizeof(uint32_t)))return;
     for(uint32_t i=from;i+1<nd;i++) if((w[i]&0xC000FF00u)==0xC0001000u && (w[i+1]>>8)==0x687507u){
         __atomic_add_fetch(&embed_marks,1,__ATOMIC_RELAXED);embed_last_marker=w[i+1];embed_last_from_end=nd-i;
         embed_tail_sum+=nd-i;return;}
@@ -218,8 +232,17 @@ static void dump_memory(FILE *f) {
 // (VCFG, bb_probe): discovery stays out so two plugins never hook the same functions in one process.
 static int has_own_section(const char *t) {
     FILE *f=fopen("/data/GoldHEN/plugins.ini","r");if(!f)return 1;   // unknown -> stay out
-    char want[24],line[160];snprintf(want,sizeof(want),"[%s]",t);int found=0;
-    while(fgets(line,sizeof(line),f)){char *p=line;while(*p==' '||*p=='\t')p++;if(!strncmp(p,want,strlen(want))){found=1;break;}}
+    char want[24],line[160];snprintf(want,sizeof(want),"[%s]",t);size_t wl=strlen(want);int found=0;
+    while(fgets(line,sizeof(line),f)){
+        int eol=strchr(line,'\n')!=NULL;
+        if(!eol){int ch;while((ch=fgetc(f))!=EOF && ch!='\n'){}}
+        char *p=line;while(*p==' '||*p=='\t')p++;
+        if(*p==';'||*p=='#')continue;
+        if(!strncmp(p,want,wl)){
+            const char *r=p+wl;while(*r==' '||*r=='\t'||*r=='\r'||*r=='\n')r++;
+            if(!*r||*r==';'||*r=='#'){found=1;break;}
+        }
+    }
     fclose(f);return found;
 }
 #define DISCOVERY_LOG_LIMIT (2u*1024u*1024u)   // per title; later starts append only while below this size

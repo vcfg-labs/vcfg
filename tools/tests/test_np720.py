@@ -58,7 +58,7 @@ class TestNp720(unittest.TestCase):
 
     def test_rung(self) -> None:
         ch = between(self.main, "static int canvas_np_choose(size_t one)", "// Once per launch, after the activation")
-        blk = between(ch, "if (np_720_flag() && (one == CV_720_SURFACE || form == NP_FIT_NONE)) {",
+        blk = between(ch, "if ((np_720_flag() || rp720) && (one == CV_720_SURFACE || form == NP_FIT_NONE)) {",
                       "np_logf(\"NETPOOL canvas decision")
         # after np_fit and poolbig: only where both said no
         self.assertLess(ch.index("form = np_fit(pl, &in);"), ch.index(blk))
@@ -66,6 +66,8 @@ class TestNp720(unittest.TestCase):
         self.assertIn("in.scan = ((uint64_t)CV_720_SURFACE + 0x1FFFFFu) & ~(uint64_t)0x1FFFFFu;", blk)
         self.assertIn("in.have_reserve = g_pre_mem && g_pre_size >= CV_720_SURFACE;", blk)
         self.assertIn("if (form != NP_FIT_NONE) g_cv_720 = 1;", blk)
+        # beta21 res_plan runs the same rung when the canvas_720 flag is off (mem gate, strikes on a crash)
+        self.assertIn("int rp720 = !np_720_flag() && mem_on(MEM_RES_PLAN);", ch)
         self.assertEqual(blk.count("np_fit(pl, &in)"), 1, "one retry")
         self.assertIn("NETPOOL 720 rung at frame %u", blk)
         self.assertIn("dm_big 0x%llx dm_64k 0x%llx", blk)

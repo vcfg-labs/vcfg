@@ -11,6 +11,10 @@ the real canvas_live.h (canvas_build + canvas_harvest) via clang -> lli and veri
     (#81) starts in the shadow, trusted on the 30th clean good check; a CUSA18723-like 26g/28b entry never
     makes a frame and drops at 30 bad (gvcache fails 1); 15 bad in a row keep a right entry in the shadow;
     a 'gvcache 1' file is not used.
+ 4. LEAD (2026-12-24): the target of an earlier session makes the frame from its 2nd sure check on, long before the trust: the first
+    fast turn was the own flow's. Out at the first failed check, twice as many sure ones to come back. Not for a target nobody
+    has confirmed, not for one with a failure on record, not on checks that pass but are not sure (vectors half as long). The
+    record's decode at another address counts too, unless the seed's checks spoke against the decode.
 """
 import importlib.util
 import pathlib
@@ -49,8 +53,8 @@ static void run_frame_ex(int res, int moving, float reset)
     float *st = (float *)(g_work + CV_GMV_STATS_OFFSET);
     memset(st, 0, CV_GMV_STATS_BYTES);
     for (uint32_t j = 0; j < 64u; j++) {
-        if (res > 0) {
-            st[4u * j + 0u] = 0.02f; st[4u * j + 1u] = 0.10f; st[4u * j + 2u] = 4.0f; st[4u * j + 3u] = 0.5f;
+        if (res > 0) {   /* 1: sure, 2: passes at .75, half of the difference is not gone (vectors half as long) */
+            st[4u * j + 0u] = res == 2 ? 0.07f : 0.02f; st[4u * j + 1u] = 0.10f; st[4u * j + 2u] = 4.0f; st[4u * j + 3u] = 0.5f;
             st[256u + 4u * j + 2u] = 0.01f * (float)(j & 7u); st[256u + 4u * j + 3u] = 0.01f;
         } else if (res < 0) {
             st[4u * j + 0u] = 0.12f; st[4u * j + 1u] = 0.10f; st[4u * j + 2u] = 4.0f; st[4u * j + 3u] = 0.5f;
@@ -192,7 +196,7 @@ int main(void)
     arm_z_direct();
     ASSERT(V.ok && V.seeded == 1 && !gv_mvfg_trusted(V.gen));
     for (int i = 0; i < 29; i++) run_frame_ex(1, 1, 0.f);
-    ASSERT(!gv_mvfg_trusted(V.gen) && cv_mvn_used == 0u);
+    ASSERT(!gv_mvfg_trusted(V.gen) && cv_mvn_used == 27u);   /* LEAD: from the 3rd frame on (was 0: the shadow for all 29) */
     run_frame_ex(1, 1, 0.f);
     ASSERT(gv_mvfg_trusted(V.gen) == 1 && V.id == 1 && V.seeded == 1);
     run_frame_ex(1, 1, 0.f);
@@ -207,16 +211,16 @@ int main(void)
     arm_z_direct();
     g_gvc_game_n++;
     ASSERT(V.ok && V.seeded == 1 && !gv_mvfg_trusted(V.gen));
-    for (int i = 0; i < 13; i++) {
-        run_frame_ex(1, 1, 0.f);
-        run_frame_ex(1, 1, 0.f);
+    for (int i = 0; i < 13; i++) {   /* the good ones as that decode has them, half as long: not sure */
+        run_frame_ex(2, 1, 0.f);
+        run_frame_ex(2, 1, 0.f);
         run_frame_ex(-1, 1, 0.f);
         run_frame_ex(-1, 1, 0.f);
         if (i < 12) for (int k = 0; k < 3; k++) run_frame_ex(0, 0, 0.f);
     }
     run_frame_ex(-1, 1, 0.f);
     run_frame_ex(-1, 1, 0.f);
-    for (int i = 0; i < 4; i++) run_frame_ex(1, 1, 0.f);
+    for (int i = 0; i < 4; i++) run_frame_ex(2, 1, 0.f);
     ASSERT(V.ok && V.seeded == 1 && !gv_mvfg_trusted(V.gen) && cv_mvn_used == 0u);
     run_frame_ex(-1, 1, 0.f);
     run_frame_ex(-1, 1, 0.f);
@@ -250,7 +254,68 @@ int main(void)
         printf("3d 'gvcache 1' file of an older build: not used\n");
     }
 
-    printf("test_gvtrust: ALL 3 SUITES PASSED\n");
+    /* =========================================================================
+       4. LEAD
+       ========================================================================= */
+    #define FRAMES(k, n) do { for (int i_ = 0; i_ < (n); i_++) run_frame_ex(k, 1, 0.f); } while (0)
+    #define SEED(f, ver, uv) do { fs_reset(); fs_put(FCACHE, f); reset_gvtrust(ver, uv); io_tick(); arm_z_direct(); g_gvc_game_n++; } while (0)
+    SEED(CACHE_F0, "02.19", 0);
+    ASSERT(V.ok && V.seeded == 1 && gv_mvfg_known(V.gen) && !gv_mvfg_known(V.gen + 2u));
+    for (int i = 0; i < 60; i++) run_frame_ex(0, 0, 0.f);           /* 2 s of standing still: no evidence, no vectors */
+    ASSERT(cv_mvn_used == 0u && !cv_mv_lead);
+    FRAMES(1, 2); ASSERT(cv_mvn_used == 0u && cv_mv_lead);          /* the turn: two pairs from the own flow */
+    FRAMES(1, 5); ASSERT(cv_mvn_used == 5u);
+    run_frame_ex(0, 0, 0.f); run_frame_ex(2, 1, 0.f); run_frame_ex(1, 1, 0.f); ASSERT(cv_mvn_used == 8u);   /* a still pair, a weak one: goes on */
+    FRAMES(-1, 1); ASSERT(cv_mvn_used == 9u && !cv_mv_lead);        /* one bad pair was shown, the next one is the own flow's */
+    FRAMES(1, 4); ASSERT(cv_mvn_used == 9u && cv_mv_lead);
+    FRAMES(1, 1); FRAMES(-1, 1); ASSERT(cv_mvn_used == 11u && !cv_mv_lead);
+    FRAMES(1, 7); ASSERT(cv_mvn_used == 11u && !cv_mv_lead);        /* 8 now */
+    FRAMES(1, 1); ASSERT(cv_mv_lead && !gv_mvfg_trusted(V.gen));
+    FRAMES(1, 20); ASSERT(gv_mvfg_trusted(V.gen) == 1 && V.id == 1 && GC.fails == 0u);
+    FRAMES(-1, 1); FRAMES(1, 1); FRAMES(1, 1); ASSERT(cv_mv_fb == 0u);   /* trusted: three in a row, as before */
+    printf("4a LEAD: 2 pairs, then vectors; out at the first bad pair, back after 4, then 8 sure ones; trust as before\n");
+
+    /* the game stops writing the buffer while the picture moves: three pairs, then the own flow, and the rule of the 120 such pairs counts */
+    SEED(CACHE_F0, "02.19", 0);
+    FRAMES(1, 6); ASSERT(cv_mv_lead && cv_mvn_used == 4u); FRAMES(0, 2); FRAMES(1, 1); FRAMES(0, 2); ASSERT(cv_mv_lead && cv_mvn_used == 9u);
+    FRAMES(0, 1); ASSERT(!cv_mv_lead); FRAMES(0, 20); ASSERT(cv_mvn_used == 10u);
+    FRAMES(0, 95); ASSERT(V.ok && V.seeded && !cv_mv_lead); FRAMES(0, 5); ASSERT(!(V.ok && V.seeded));
+
+    /* a wrong seed whose checks are sure now and then: few pairs shown, dropped at 30 bad as before, the bad ones under the LEAD count; in
+       gvcache a failure, and the next session does not lead */
+    SEED(CACHE_F0, "02.19", 0);
+    int n4 = 0;
+    for (; n4 < 200 && V.ok && V.seeded; n4++) run_frame_ex(n4 % 5 < 3 ? 1 : -1, 1, 0.f);
+    printf("4b wrong seed, 3 sure and 2 bad in turn: %u pairs shown, dropped after %d, fails %u\n", cv_mvn_used, n4, GC.fails);
+    ASSERT(n4 == 75);                                               /* the 30th bad one */
+    ASSERT(!(V.ok && V.seeded) && cv_mvn_used <= 2u && GC.fails == 1u && strstr(fs_get(FCACHE), "fails 1\n") != 0);
+    SEED(CACHE_F1, "02.19", 0);
+    ASSERT(V.ok && V.seeded == 2 && !gv_mvfg_known(V.gen));
+    FRAMES(1, 29); ASSERT(cv_mvn_used == 0u); FRAMES(1, 2); ASSERT(gv_mvfg_trusted(V.gen) == 1 && cv_mvn_used == 1u);
+
+    /* the address has moved: nothing at the old one while the picture moves, then the scans find the same size, format and decode */
+    #define MOVED "mv 1600000000 fmt 5 num 7 w 1920 h 1080 pitch 1920 alloch 1088 tile 14 score 100 src CB dec "
+    #define HEAD "gvcache 2\ntitle CUSA13323\nver 02.19\nfails 0\n"
+    SEED(HEAD MOVED "-1920:-1080:0:0 dn -uv\n", "02.19", 1);
+    ASSERT(V.ok && V.seeded == 1 && V.addr == 0x1600000000ull);
+    for (int i = 0; i < 200 && V.ok && V.seeded; i++) run_frame_ex(0, 1, 0.f);
+    ASSERT(!(V.ok && V.seeded) && GC.fails == 1u && cv_mvn_used == 0u);
+    scan_cusa13323(1); io_tick();
+    ASSERT(V.ok && !V.seeded && V.addr == AV_MAIN && gv_mvfg_known(V.gen));
+    FRAMES(1, 2); ASSERT(cv_mv_lead); FRAMES(1, 3); ASSERT(cv_mvn_used == 3u);
+    /* its checks spoke against the decode: nothing is known of that decode any more */
+    SEED(HEAD MOVED "-1920:-1080:0:0 dn -uv\n", "02.19", 1);
+    for (int i = 0; i < 200 && V.ok && V.seeded; i++) run_frame_ex(-1, 1, 0.f);
+    scan_cusa13323(1); io_tick();
+    ASSERT(V.ok && !V.seeded && !gv_mvfg_known(V.gen)); FRAMES(1, 20); ASSERT(cv_mvn_used == 0u);
+    /* another decode than the record's: a target nobody has confirmed */
+    SEED(HEAD MOVED "1920:1080:0:0 dn uv\n", "02.19", 1);
+    for (int i = 0; i < 200 && V.ok && V.seeded; i++) run_frame_ex(0, 1, 0.f);
+    scan_cusa13323(1); io_tick();
+    ASSERT(V.ok && !V.seeded && !gv_mvfg_known(V.gen)); FRAMES(1, 29); ASSERT(cv_mvn_used == 0u);
+    printf("4c the record's decode at another address leads, another decode or one with bad checks does not\n");
+
+    printf("test_gvtrust: ALL 4 SUITES PASSED\n");
     return 0;
 }
 """

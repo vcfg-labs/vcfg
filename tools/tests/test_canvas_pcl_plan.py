@@ -98,7 +98,10 @@ def main():
     assert m, "canvas_plan.h: cv_passy"
     rows = re.findall(r'\{ "(\w+)", cv_\w+, (\d+)u, 0x\w+u, 0x\w+u, \d+u, \d+u, (\d+)u, (\d+)u, (\d+)u \}', m.group(1))
     names = {r[0] for r in rows}
-    assert names == {"box8_y", "pc_feat_y", "pc_out_y", "pc_out_720_y", "retain_b_y"}, names
+    assert names == {
+        "box8_y", "pc_feat_y", "pc_out_y", "pc_out_720_y", "retain_b_y",
+        "flow_t_y", "gather_t_y", "gather_t_720_y",
+    }, names
     assert define("CV_HY_COUNT") == len(rows)
     lo, hi = define("CV_CODE_ALL_BYTES"), define("CV_CODE_ALL_BYTES") + define("CV_CODE_HY_BYTES")
     for n, b, off, of, m720 in rows:

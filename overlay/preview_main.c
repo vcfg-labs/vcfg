@@ -19,7 +19,7 @@ __declspec(dllexport) int vov_preview(uint8_t *mem, int scene, const uint8_t **p
     m.rows[0].kind = VOV_TOGGLE; m.rows[0].on = 1;
     cpy(m.rows[1].value, "Quality", 24); m.rows[2].kind = VOV_SEGMENTS; m.rows[2].pct = 50;
     cpy(m.rows[3].value, "Light", 24); cpy(m.rows[4].value, "Detail TL", 24); m.rows[5].kind = VOV_TOGGLE;
-    cpy(m.rows[6].value, "Conservative", 24); cpy(m.rows[7].value, "30", 24);
+    cpy(m.rows[6].value, "Conservative", 24); cpy(m.rows[7].value, "60", 24);
     m.rows[8].kind = VOV_TOGGLE; m.rows[8].on = 1; m.rows[9].kind = VOV_TOGGLE; m.rows[9].on = 1;
     m.rows[10].kind = VOV_SEGMENTS; m.rows[10].pct = 80;
     m.nrows = scene == 4 ? 7 : 11; if (scene == 3 || scene == 4) { m.sel = 2; cpy(m.status, "Inert: 60 fps game", 40); }

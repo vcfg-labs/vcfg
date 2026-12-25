@@ -69,6 +69,8 @@ static int sceKernelOpen(const char *p, int fl, int mode) {
     if (fail_open) return -1;
     gate_seen = g_io_gate; strike_on = 1; ev('W'); return 3;
 }
+static int g_late60_leftover;
+static long sceKernelRead(int fd, void *b, size_t n) { (void)fd; (void)b; (void)n; return 0; }
 static long sceKernelWrite(int fd, const void *b, size_t n) { (void)fd; (void)b; return fail_write ? -1 : (long)n; }
 static int sceKernelClose(int fd) { (void)fd; return 0; }
 static int sceKernelUnlink(const char *p) { if (strstr(p, ".strike") && strike_on) { strike_on = 0; ev('U'); } return 0; }

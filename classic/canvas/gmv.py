@@ -79,9 +79,13 @@ def _start_f1q(k, s, on):
     """_start, then the F1q sample; with a zidx buffer (pcnet builds) the index depth_near stored this frame.
     speed4: B's near depth of the cell (depth_b, the splat key) is loaded first: it does not depend on the F1q index or
     the vector, so it no longer costs a memory round trip of its own after them (same value, read before the f1q
-    branch; only the load moved). Returns i, x, y, (ox, oy), the depth_b value"""
+    branch; only the load moved). When zflags.x == 0 (depthless mvmode), uses neutral 0.5f instead of stale depth_b.
+    Returns i, x, y, (ox, oy), the depth_b value"""
     i, x, y = _start(k, on)
     zb = k.read('depth_b', i)
+    if s.get('zflags') is not None:
+        zread_on = k.compare('ne', k.v(f'extractelement <4 x i32> {k.desc(s["zflags"])},i32 0'), 0)
+        zb = k.sel(zread_on, zb, f(.5))
     return i, x, y, f1q_sample(k, s, i, x, y, 'load' if s.get('zidx') else 'compute'), zb
 
 
@@ -178,6 +182,32 @@ def gmv_splat_w(k, s):
             k.e(f'after_{tag}:')
 
 
+def ring_fill(k, i, x, y, load):
+    """disocclusion: the farthest (smallest) key on rings 1..RINGS around a cell without one, 8 directions; nothing near: the cell itself.
+    In the block %fill, leaves in %ringed"""
+    k.e('  br label %ring')
+    k.e('ring:')
+    k.e('  %ring_i = phi i32 [1,%fill],[%ring_n,%ring]')
+    at = len(k.code)
+    k.e('  %ring_b = phi i32 [-1,%fill],[@,%ring]')
+    best = '%ring_b'
+    for sy in (-1, 0, 1):
+        for sx in (-1, 0, 1):
+            if sx == 0 and sy == 0:
+                continue
+            xx = x if sx == 0 else k.op('add' if sx > 0 else 'sub', x, '%ring_i')
+            yy = y if sy == 0 else k.op('add' if sy > 0 else 'sub', y, '%ring_i')
+            inside = k.op('and', k.compare('ult', xx, QW), k.compare('ult', yy, QH), 'i1')
+            n = load(k.op('add', k.op('mul', k.clip(yy, 0, QH - 1), QW), k.clip(xx, 0, QW - 1)))
+            n = k.sel(k.op('and', inside, k.compare('ne', n, 0), 'i1'), n, '-1', 'i32')
+            best = k.v(f'call i32 @llvm.umin.i32(i32 {best},i32 {n})')
+    k.code[at] = k.code[at].replace('@', best)
+    k.e('  %ring_n = add i32 %ring_i,1')
+    k.e(f'  br i1 {k.compare("ule", "%ring_n", RINGS)},label %ring,label %ringed')
+    k.e('ringed:')
+    return k.sel(k.compare('ne', best, '-1'), best, i, 'i32')
+
+
 def gmv_resolve(k, s):
     on, zuse, _, b = _setup(k, s)
     i, x, y = _start(k, on)
@@ -188,27 +218,13 @@ def gmv_resolve(k, s):
     hole = k.compare('eq', key, 0)
     k.e(f'  br i1 {hole},label %fill,label %have')
     k.e('fill:')
-    # disocclusion: the farthest (smallest non-zero) key on rings 1..RINGS, 8 directions
-    best = '-1'
-    for r in range(1, RINGS + 1):
-        for dy in (-r, 0, r):
-            for dx in (-r, 0, r):
-                if dx == 0 and dy == 0:
-                    continue
-                xx, yy = k.op('add', x, dx), k.op('add', y, dy)
-                inside = k.op('and', k.compare('ult', xx, QW), k.compare('ult', yy, QH), 'i1')
-                p = k.op('add', k.op('mul', k.clip(yy, 0, QH - 1), QW), k.clip(xx, 0, QW - 1))
-                n = _ld(k, kd, p)
-                n = k.sel(k.op('and', inside, k.compare('ne', n, 0), 'i1'), n, '-1', 'i32')
-                best = k.v(f'call i32 @llvm.umin.i32(i32 {best},i32 {n})')
-    found = k.compare('ne', best, '-1')
-    fkey = k.sel(found, best, i, 'i32')                           # nothing near: the cell's own vector
+    fkey = ring_fill(k, i, x, y, lambda p: _ld(k, kd, p))
     k.e('  br label %have_join')
     k.e('have:')
     k.e('  br label %have_join')
     k.e('have_join:')
-    wkey = k.v(f'phi i32 [{fkey},%fill],[{key},%have]')
-    is_hole = k.v('phi i1 [true,%fill],[false,%have]')
+    wkey = k.v(f'phi i32 [{fkey},%ringed],[{key},%have]')
+    is_hole = k.v('phi i1 [true,%ringed],[false,%have]')
     src = k.v(f'call i32 @llvm.umin.i32(i32 {k.op("and", wkey, (1 << KEY_SHIFT) - 1)},i32 {QN - 1})')
     dx0 = _ldf(k, b['gmv_vec'], k.op('shl', src, 1))
     dy0 = _ldf(k, b['gmv_vec'], k.op('add', k.op('shl', src, 1), 1))
@@ -299,7 +315,7 @@ def gmv_resolve(k, s):
     jby = k.clip(k.cast('fptosi', k.fn('floor', k.fa(k.clampf(pby, -1, QH), f(.5))), 'float', 'i32'), 0, QH - 1)
     near_b = zany_nearer('depth_b', jbx, jby)
     occl_a = k.op('and', k.op('and', near_a, zuse_on, 'i1'), not_hole, 'i1')
-    occl_b = k.op('and', near_b, not_hole, 'i1')
+    occl_b = k.op('and', k.op('and', near_b, zuse_on, 'i1'), not_hole, 'i1')
     m_gf = k.sel(is_hole, f(1), f(.5))
     m_gf = k.sel(occl_b, f(1), m_gf)
     m_gf = k.sel(occl_a, f(0), m_gf)
@@ -313,6 +329,9 @@ def gmv_resolve(k, s):
     aa = k.tex('a4', x, y)
     bb = k.tex('b4', x, y)
     if s.get('edge_history'):
+        need_eg = k.compare('eq', k.v(f'extractelement <4 x i32> {g2},i32 2'), 0)
+        k.e(f'  br i1 {need_eg},label %eg_work,label %eg_done')
+        k.e('eg_work:')
         la = k.gray([k.channel(aa, c) for c in range(3)])
         # Unboosted 3x3 stride-1 (12x12 px) local contrast score in the unused 4th channel of edge_guide4:
         # 0 on flat moving sky (immune to still_history4 boost), 1 on HUD icons / subtitles / edges.
@@ -331,6 +350,8 @@ def gmv_resolve(k, s):
         vbb = _max(k, k.fs(sbb, k.fm(mb, mb)), f(0))
         sc_con = _sat(k, k.fm(k.fs(_min(k, k.fn('sqrt', vaa), k.fn('sqrt', vbb)), f(.008)), f(1 / .020)))
         k.store_vector('edge_guide4', i, [la, k.channel(bb, 3), m, sc_con])
+        k.e('  br label %eg_done')
+        k.e('eg_done:')
     # photometric check on 64 fixed cells (x = 7 + 59 j, y = 5 + 33 j, as canvas_depth_plausible)
     k.e(f'  br i1 {on_grid},label %stat,label %exit')
     k.e('stat:')
@@ -473,6 +494,9 @@ def hud236(k, s, x, y, d, mov):
     zmax = _max(k, _max(k, _max(k, zs[0], zs[1]), _max(k, zs[2], zs[3])), zs[4])
     zmin = _min(k, _min(k, _min(k, zs[0], zs[1]), _min(k, zs[2], zs[3])), zs[4])
     hasfg = k.compare('ogt', zmax, k.fa(k.fm(zmin, f(1 + ZTOL)), f(1e-4)), 'float')
+    if s.get('zflags') is not None:
+        zread_on = k.compare('ne', k.v(f'extractelement <4 x i32> {k.desc(s["zflags"])},i32 0'), 0)
+        hasfg = k.op('and', zread_on, hasfg, 'i1')
     w_hud = k.sel(hasfg, f(0), k.fm(pre, w_hv))
     guarded = [k.lerp(m, t, w_hud) for m, t in zip(mov, stat)]
     k.e('  br label %hud236_done')
@@ -493,7 +517,17 @@ def hud236(k, s, x, y, d, mov):
     cd2 = k.op('add', k.op('mul', cdx, cdx), k.op('mul', cdy, cdy))
     cin = k.compare('ule', cd2, k.op('mul', hx1, hx1))
     inside = k.v(f'select i1 {k.compare("eq", hy1, 0)},i1 {cin},i1 {inr}')
-    rect = [k.sel(inside, q, m) for q, m in zip(sc, out)]
+    if s.get('_hudsoft') is not None:
+        # gather_t: the still picture is the nearer real frame, and it fades out over the last px inside the shape. The shape is
+        # a little larger than the overlay, and a hard edge between the still and the moved picture was a second rim
+        near_a, fade = s['_hudsoft']
+        ex, ey = k.cf(k.op('sub', x, hx0)), k.cf(k.op('sub', y, hy0))
+        dc = k.fs(k.cf(hx1), k.fn('sqrt', k.fa(k.fm(ex, ex), k.fm(ey, ey))))
+        dr = _min(k, _min(k, ex, k.cf(k.op('sub', hx1, x))), _min(k, ey, k.cf(k.op('sub', hy1, y))))
+        w = _sat(k, k.fm(k.sel(k.compare('eq', hy1, 0), dc, dr), f(1 / fade)))
+        rect = [k.lerp(m, k.sel(near_a, p, q), w) for p, q, m in zip(sp, sc, out)]
+    else:
+        rect = [k.sel(inside, q, m) for q, m in zip(sc, out)]
     k.e('  br label %hud_rect_done')
     k.e('hud_rect_done:')
     return [k.v(f'phi float [{m},%hud236_done],[{r},%hud_rect]') for m, r in zip(out, rect)]

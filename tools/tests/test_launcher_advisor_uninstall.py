@@ -11,6 +11,7 @@ from __future__ import annotations
 import ctypes
 import json
 import os
+import re
 from pathlib import Path
 import shutil
 import subprocess
@@ -81,6 +82,9 @@ class Settings(ctypes.Structure):
         ("overlay", ctypes.c_int),
         ("b30", ctypes.c_int),
         ("shq", ctypes.c_int),
+        ("fg_ver", ctypes.c_int),
+        ("target_hz", ctypes.c_int),
+        ("fg_mult", ctypes.c_int),
     ]
 
 
@@ -101,7 +105,8 @@ class DevCfg(ctypes.Structure):
         ("rec_row", ctypes.c_int),
         ("rec_mask", ctypes.c_int),
         ("rec_applied", ctypes.c_int),
-        ("had_watchdog", ctypes.c_int),
+        ("dv_state", ctypes.c_int),
+        ("can_retry", ctypes.c_int),
         ("rec_manual", ctypes.c_int),
         ("rec_eng_sel", ctypes.c_int),
         ("rec_buf_sel", ctypes.c_int),
@@ -123,6 +128,10 @@ class DevCfg(ctypes.Structure):
     ]
 
 
+class GameOpt(ctypes.Structure):
+    _fields_ = [(n, ctypes.c_int) for n in ("rscale", "uncap", "ups", "hud", "gv", "force")] + [("changed", ctypes.c_uint)]
+
+
 class Game(ctypes.Structure):
     _fields_ = [
         ("id", ctypes.c_char * 12),
@@ -140,6 +149,8 @@ class Game(ctypes.Structure):
         ("ih", ctypes.c_int),
         ("s", Settings),
         ("dev", DevCfg),
+        ("opt", GameOpt),
+        ("menu_off", ctypes.c_int),
     ]
 
 
@@ -155,6 +166,7 @@ class App(ctypes.Structure):
         ("overlay_pos", ctypes.c_int),
         ("overlay_detail", ctypes.c_int),
         ("overlay_opacity", ctypes.c_int),
+        ("overlay_only", ctypes.c_int),
         ("menu_combo", ctypes.c_uint32),
         ("rec", ctypes.c_int),
         ("rec_prev", ctypes.c_uint32),
@@ -406,6 +418,13 @@ static FILE *test_fopen(const char *path, const char *mode)
     return fopen(mpath, mode);
 }}
 
+// path_state (is a file there, or proven absent) must look at the sandbox too
+static int test_stat(const char *path, struct stat *sb)
+{{
+    char buf[1024];
+    return stat(test_map_path(path, buf, sizeof(buf)), sb);
+}}
+
 static int test_remove(const char *path)
 {{
     if (path && strncmp(path, "/data/", 6) != 0 && strncmp(path, "/app0/", 6) != 0) {{
@@ -582,6 +601,7 @@ static void present(const uint32_t *px)
 }}
 
 #define fopen test_fopen
+#define stat(path, sb) test_stat(path, sb)
 #define remove test_remove
 #define rmdir test_rmdir
 #define rename test_rename
@@ -636,6 +656,8 @@ HARNESS_EXPORT void harness_startup(App *a)
 
 HARNESS_EXPORT void harness_dispatch_act(App *a, int act)
 {{
+    uint64_t dirty_since = 0;
+    (void)dirty_since;
 {act_slice}
 }}
 
@@ -736,6 +758,7 @@ HARNESS_EXPORT void harness_init_app(App *a)
         g->testing = k_sup[i].testing;
         g->installed = 1;
         g->s = a->defaults;
+        g->opt = GAMEOPT_DEFAULT;
         if (g->testing) g->s.fg = 0;
     }}
 }}
@@ -760,12 +783,15 @@ HARNESS_EXPORT int harness_add_game(App *a, const char *id, int experimental)
     g->experimental = sup ? 0 : experimental;
     g->installed = 1;
     g->s = a->defaults;
+    g->opt = GAMEOPT_DEFAULT;
     if (g->testing) g->s.fg = 0;
     a->sel = idx;
     return idx;
 }}
 
 HARNESS_EXPORT void harness_refresh_dev_status(Game *g) {{ refresh_dev_status(g); }}
+HARNESS_EXPORT int  harness_install_key(App *a, uint32_t b) {{ a->tab = TAB_INSTALL; return app_input(a, b); }}
+HARNESS_EXPORT int  harness_key(App *a, uint32_t b) {{ return app_input(a, b); }}
 HARNESS_EXPORT void harness_load_settings(App *a) {{ load_settings(a); }}
 HARNESS_EXPORT void harness_save_settings(App *a) {{ save_settings(a); }}
 HARNESS_EXPORT void harness_do_apply_advice(App *a) {{ do_apply_advice(a); }}
@@ -826,6 +852,8 @@ class LauncherHarness:
         self.lib.harness_refresh_dev_status.restype = None
         self.lib.harness_load_settings.argtypes = [ctypes.POINTER(App)]
         self.lib.harness_load_settings.restype = None
+        self.lib.harness_key.argtypes = [ctypes.POINTER(App), ctypes.c_uint32]
+        self.lib.harness_key.restype = ctypes.c_int
         self.lib.harness_save_settings.argtypes = [ctypes.POINTER(App)]
         self.lib.harness_save_settings.restype = None
         self.lib.harness_do_apply_advice.argtypes = [ctypes.POINTER(App)]
@@ -1627,6 +1655,117 @@ def test_turned_off_banner_and_no_save_while_off(h: LauncherHarness) -> None:
         assert "VCFG IS TURNED OFF" not in drawn_after, f"Banner still shown after ACT_INSTALL:\n{drawn_after}"
 
 
+def test_app_keeps_the_games_menu_settings(h: LauncherHarness) -> None:
+    """A save, 05 DEV AUTO and the advisor keep what the game's menu (or a newer plugin) wrote to config-<TITLE>.ini."""
+    menu = (
+        "[bb_probe]\n; per-game profile for CUSA06548 (saved from L3+R3 menu)\n"
+        "framegen = 1\nmanual_mode = 0\nfps_lock = 40\nlock_rule = 1\nrender_mode = 2\nuncap_auto = 1\n"
+        "upscaler = 1\nforce_fg = 1\nhud_protect = 2\ncv_gv = 1\nmenu_opacity = 60\nupscale_factor = 75\n"
+        "new_row_of_a_later_plugin = 7\nupscale = 2\noverlay_only = 1\n"
+    )
+    kept = ("fps_lock=40", "render_mode=2", "uncap_auto=1", "upscaler=1", "force_fg=1", "hud_protect=2", "cv_gv=1",
+            "menu_opacity=60", "upscale_factor=75", "new_row_of_a_later_plugin=7")
+    with Sandbox(h) as sb:
+        g = sb.select_game("CUSA06548", experimental=False)
+        cfg = sb.cfgdir / "config-CUSA06548.ini"
+        for act in (h.lib.harness_save_settings, h.lib.harness_do_reset_dev):
+            sb.write_cfg("config-CUSA06548.ini", menu + "post_mid = 3\n")
+            h.lib.harness_load_settings(ctypes.byref(sb.app))
+            act(ctypes.byref(sb.app))
+            text = cfg.read_text(encoding="utf-8")
+            lines = text.splitlines()
+            for k in kept:
+                assert lines.count(k) == 1, (k, text)
+            assert not any(x.startswith(("upscale ", "upscale=", "overlay_only")) for x in lines), text
+        assert "post_mid=0" in lines, text   # reset: the pipeline keys are gone
+        # FPS lock set in the game, then another 05 DEV row turns the manual profile on: the lock stays
+        sb.write_cfg("config-CUSA06548.ini", menu)
+        h.lib.harness_load_settings(ctypes.byref(sb.app))
+        g.dev.manual_mode = 1
+        g.dev.shave_mode = 1
+        h.lib.harness_save_settings(ctypes.byref(sb.app))
+        assert "fps_lock=40" in cfg.read_text(encoding="utf-8").splitlines(), cfg.read_text(encoding="utf-8")
+
+
+def test_save_keeps_safe_mode_of_games_not_switched_on(h: LauncherHarness) -> None:
+    with Sandbox(h) as sb:
+        g = sb.select_game("CUSA06548", experimental=False)
+        state = sb.cfgdir / "safe-CUSA06548.state"
+        sb.write_cfg("config-CUSA06548.ini", "framegen=1\n")
+        sb.write_cfg("safe-CUSA06548.state", "2\n")
+        h.lib.harness_load_settings(ctypes.byref(sb.app))
+        h.lib.harness_save_settings(ctypes.byref(sb.app))
+        assert state.exists(), "a plain save removed the game's safe mode"
+        sb.write_cfg("config-CUSA06548.ini", "framegen=0\n")
+        h.lib.harness_load_settings(ctypes.byref(sb.app))
+        h.lib.harness_save_settings(ctypes.byref(sb.app))
+        assert state.exists(), "a game that stays off lost its safe mode"
+        g.s.fg = 1
+        h.lib.harness_save_settings(ctypes.byref(sb.app))
+        assert not state.exists(), "OFF -> ON must forget safe mode"
+
+
+def test_unreadable_plugins_ini_is_not_replaced(h: LauncherHarness) -> None:
+    """A plugins.ini that is there but cannot be read (here: larger than read_all takes) is left alone."""
+    with Sandbox(h) as sb:
+        sb.select_game("CUSA91234", experimental=True)
+        ini = sb.goldhen / "plugins.ini"
+        with open(ini, "wb") as f:
+            f.write(b"[default]\n/data/GoldHEN/plugins/game_patch.prx\n")
+            f.truncate(49 << 20)
+        assert h.lib.harness_do_ini(ctypes.byref(sb.app), 1) != 0
+        assert ini.stat().st_size == 49 << 20, "the unreadable plugins.ini was replaced"
+
+def test_plugins_ini_foreign_sections_are_never_split_or_cut(h: LauncherHarness) -> None:
+    P = "/data/GoldHEN/plugins/"
+    with Sandbox(h) as sb:
+        sb.select_game("CUSA91234", experimental=True)
+        # [default] first, the title's own section below it (GoldHEN's usual file): one section, both plugins
+        out = h.ini_update(sb.app, f"[default]\n{P}GoldHEN_cheat.prx\n[CUSA91234]\n{P}game_patch.prx\n", 1)
+        assert out.count("[CUSA91234]") == 1, out
+        assert f"[CUSA91234]\n{P}game_patch.prx\n{P}vcfg_classic51.prx\n" in out, out
+        # a section or a line too long to carry: nothing is written, instead of a file without those plugins
+        for bad in ("".join(f"{P}plugin_{i:03d}.prx\n" for i in range(300)), P + "x" * 600 + ".prx\n"):
+            try:
+                o = h.ini_update(sb.app, "[CUSA99999]\n" + bad, 1)
+            except RuntimeError:
+                continue
+            raise AssertionError("a plugin line was dropped:\n" + o[-600:])
+        assert "[CUSA91234]" in h.ini_update(sb.app, ";" + "c" * 600 + "\n", 1)
+
+def test_square_on_plugin_tab_asks_twice(h: LauncherHarness) -> None:
+    square, r2 = 0x8000, 0x0200
+    with Sandbox(h) as sb:
+        key = lambda b: h.lib.harness_install_key(ctypes.byref(sb.app), b)
+        assert key(square) == ACT_NONE
+        assert key(square) == ACT_REMOVE
+        assert key(square) == ACT_NONE   # armed again from nothing
+        assert key(r2) == ACT_NONE, "SQUARE then R2 must not confirm the wipe"
+        assert key(square) == ACT_NONE, "R2 then SQUARE must not confirm the removal"
+
+
+def test_failed_save_leaves_the_old_file(h: LauncherHarness) -> None:
+    """A write that cannot be finished (here: the temporary file cannot be made) leaves the old settings whole."""
+    with Sandbox(h) as sb:
+        sb.select_game("CUSA06548", experimental=False)
+        cfg = sb.cfgdir / "config-CUSA06548.ini"
+        sb.write_cfg("config-CUSA06548.ini", "framegen=1\nrender_mode=2\n")
+        h.lib.harness_load_settings(ctypes.byref(sb.app))
+        block = sb.cfgdir / "config-CUSA06548.ini.vcfg_tmp"
+        block.mkdir()
+        (block / "x").write_text("x")
+        h.lib.harness_save_settings(ctypes.byref(sb.app))
+        assert cfg.read_text(encoding="utf-8") == "framegen=1\nrender_mode=2\n", cfg.read_text(encoding="utf-8")
+        assert sb.app.status.startswith(b"NOT SAVED"), sb.app.status
+
+
+def test_endpoint_line_fits_the_longest_host(h: LauncherHarness) -> None:
+    """04 PLUGIN and 06 BETA build "VPS: host:port  |  message" with an unbounded cat()."""
+    need = len("VPS: ") + 63 + 1 + 10 + len("  |  ") + 95 + 1
+    sizes = [int(n) for n in re.findall(r"char ep\[(\d+)\]", APP_C.read_text(encoding="utf-8"))]
+    assert len(sizes) == 2 and all(n >= need for n in sizes), (sizes, need)
+
+
 def test_reset_and_advice_clear_b30_shq_and_auto_preserves_post_mid_3(h: LauncherHarness) -> None:
     """Task T5.3 (Risk 2):
     - do_reset_dev and do_apply_advice must reset below30 (b30) and shallow_queue (shq).
@@ -2270,7 +2409,7 @@ def test_advisor_explains_the_plugins_frame120_verdict(h: LauncherHarness) -> No
                       "classic-CUSA00900.auto written; native + scan-only this launch",
          DIAG_INERT, b"RESOLUTION", b"START IT AGAIN"),
         ("CUSA04437", "LADDER step 5 (native_60fps): game already ~60 fps -> native + scan-only",
-         DIAG_OK, b"60 FPS", b"NOTHING TO CHANGE"),
+         DIAG_OK, b"60 FPS", b"SET OUTPUT HZ TO 100/120 FOR 2X FG"),
         ("CUSA02412", "LADDER step 2 (netpool): canvas in the external pool",
          DIAG_OK, b"FRAME GENERATION RAN", b"NOTHING TO CHANGE"),
     ]
@@ -2329,6 +2468,13 @@ def main() -> int:
         test_has_shave_log_matches_real_boot_and_crash_strings(h)
         test_alloc_dm_retry_recovered_is_not_oom(h)
         test_do_apply_advice_removes_adapt_ini_on_manual_mode(h)
+        test_app_keeps_the_games_menu_settings(h)
+        test_save_keeps_safe_mode_of_games_not_switched_on(h)
+        test_square_on_plugin_tab_asks_twice(h)
+        test_failed_save_leaves_the_old_file(h)
+        test_endpoint_line_fits_the_longest_host(h)
+        test_plugins_ini_foreign_sections_are_never_split_or_cut(h)
+        test_unreadable_plugins_ini_is_not_replaced(h)
         test_inert_checked_before_safe_state_and_safe_no_work_mem(h)
         test_no_false_is_2b_log_on_3buf_games_with_splash_num2(h)
         test_advisor_ui_labels_for_zero_shave_and_reg_mode(h)

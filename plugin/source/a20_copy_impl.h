@@ -357,6 +357,9 @@ static unsigned a21_sharp;         // 0..100 %, RCAS sharpness on generated fram
 static unsigned a21_enhance;       // 0 = off, 1 = light, 2 = strong (post_cb directional AA)
 static unsigned a21_overlay;       // 0 = off, 1..8 = small/detailed x TL/TR/BR/BL (overlay_label order)
 static unsigned a21_opacity=80;    // menu / overlay alpha, 20..100 %
+static int a21_fg_ver;             // preserved from launcher vcfg.ini (0 = auto, 1 = L3, 2 = 2.37)
+static int a21_target_hz=60;       // preserved from launcher vcfg.ini (60 / 100 / 120)
+static int a21_fg_mult=2;          // preserved from launcher vcfg.ini (2 / 3 / 4)
 static void a21_parse_key(const char *line,int *enabled)
 {
     int v;
@@ -370,6 +373,9 @@ static void a21_parse_key(const char *line,int *enabled)
     else if (sscanf(line,"overlay=%d",&v)==1 && v>=0 && v<=8) a21_overlay=(unsigned)v;
     else if (sscanf(line,"opacity=%d",&v)==1 && v>=20 && v<=100) a21_opacity=(unsigned)v;
     else if (sscanf(line,"menu_combo=%d",&v)==1) __atomic_store_n(&a20_menu_combo,menu_combo_sanitize((uint32_t)v),__ATOMIC_RELAXED);
+    else if (sscanf(line,"fg_ver=%d",&v)==1 && v>=0 && v<=2) __atomic_store_n(&a21_fg_ver,v,__ATOMIC_RELAXED);
+    else if (sscanf(line,"target_hz=%d",&v)==1 && (v==60 || v==100 || v==120)) __atomic_store_n(&a21_target_hz,v,__ATOMIC_RELAXED);
+    else if (sscanf(line,"fg_mult=%d",&v)==1 && v>=2 && v<=4) __atomic_store_n(&a21_fg_mult,v,__ATOMIC_RELAXED);
 }
 #endif
 static void a20_load_config(void)
@@ -378,8 +384,8 @@ static void a20_load_config(void)
 #if A21_SLAB2
     if (f) {char line[96];while (fgets(line,sizeof(line),f)) a21_parse_key(line,&value);fclose(f);}
     __atomic_store_n(&a20_enabled,value==1,__ATOMIC_RELEASE);
-    lg("A20_CONFIG_LOAD enabled=%d preset=%u sharp=%u enhance=%u overlay=%u opacity=%u\n",value==1,
-        a21_preset,a21_sharp,a21_enhance,a21_overlay,a21_opacity);
+    lg("A20_CONFIG_LOAD enabled=%d preset=%u sharp=%u enhance=%u overlay=%u opacity=%u fg_ver=%d target_hz=%d fg_mult=%d\n",value==1,
+        a21_preset,a21_sharp,a21_enhance,a21_overlay,a21_opacity,a21_fg_ver,a21_target_hz,a21_fg_mult);
 #else
     if (f) {if (fscanf(f,"enabled=%d",&value)!=1) value=0;fclose(f);}
     __atomic_store_n(&a20_enabled,value==1,__ATOMIC_RELEASE);
@@ -392,10 +398,12 @@ static void a20_write_config(void)
     const char *tmp=LOG_DIR "/vcfg.ini.tmp",*path=LOG_DIR "/vcfg.ini";
     FILE *f=fopen(tmp,"w");int rc=-1;
 #if A21_SLAB2
-    if (f) {int n=fprintf(f,"enabled=%d\npreset=%u\nsharp=%u\nenhance=%u\noverlay=%u\nopacity=%u\nmenu_combo=%u\n",value,
+    if (f) {int n=fprintf(f,"enabled=%d\npreset=%u\nsharp=%u\nenhance=%u\noverlay=%u\nopacity=%u\nmenu_combo=%u\nfg_ver=%d\ntarget_hz=%d\nfg_mult=%d\n",value,
         __atomic_load_n(&a21_preset,__ATOMIC_RELAXED),__atomic_load_n(&a21_sharp,__ATOMIC_RELAXED),
         __atomic_load_n(&a21_enhance,__ATOMIC_RELAXED),__atomic_load_n(&a21_overlay,__ATOMIC_RELAXED),
-        __atomic_load_n(&a21_opacity,__ATOMIC_RELAXED),(unsigned)A20_COMBO());
+        __atomic_load_n(&a21_opacity,__ATOMIC_RELAXED),(unsigned)A20_COMBO(),
+        __atomic_load_n(&a21_fg_ver,__ATOMIC_RELAXED),__atomic_load_n(&a21_target_hz,__ATOMIC_RELAXED),
+        __atomic_load_n(&a21_fg_mult,__ATOMIC_RELAXED));
         int close_rc=fclose(f);if (n>0 && !close_rc) rc=rename(tmp,path);}
 #else
     if (f) {int n=fprintf(f,"enabled=%d\n",value);int close_rc=fclose(f);if (n>0 && !close_rc) rc=rename(tmp,path);}
@@ -403,25 +411,24 @@ static void a20_write_config(void)
     lg("A20_CONFIG_SAVE enabled=%d rc=%d\n",value,rc);
 }
 #if A21_MENU
-#define A21_MENU_ROWS 7u
+#define A21_MENU_ROWS 3u
 static unsigned a21_menu_sel;
 static void a21_menu_adjust(unsigned row,int dir,int cross)
 {
+    // SLIM: Mode ("Lower input lag, holds 60 below 30 FPS"), Sharpness, Anti-aliasing, and FPS lock omitted from menu.
     if (row==0) {
         int on=__atomic_load_n(&a20_enabled,__ATOMIC_ACQUIRE);
         __atomic_store_n(&a20_enabled,cross?!on:dir>0,__ATOMIC_RELEASE);
-    } else if (row==1 || row==2 || row==3) {
-        (void)cross; (void)dir;
-        return; // SLIM: Mode, Sharpness and Enhance are fixed off (a21_parse_key): the menu cannot change them either
-    } else if (row==6) {
-        lg("A21_FPS_LOCK_UNAVAILABLE reason=no_game_pacing_contract\n");return;
-    } else {
-        unsigned *field=row==2?&a21_sharp:row==3?&a21_enhance:row==4?&a21_overlay:&a21_opacity;
-        int lo=row==5?20:0,hi=row==2||row==5?100:row==3?2:8,step=row==2||row==5?5:1;
+    } else if (row==1 || row==2) {
+        unsigned *field=row==1?&a21_overlay:&a21_opacity;
+        int lo=row==2?20:0,hi=row==2?100:8,step=row==2?5:1;
         int v=(int)__atomic_load_n(field,__ATOMIC_ACQUIRE);
-        if (cross && (row==3 || row==4)) v=v>=hi?lo:v+1;  // cycle
-        else {v+=dir>0?step:-step;if (v<lo) v=(row==3||row==4)?hi:lo;if (v>hi) v=(row==3||row==4)?lo:hi;}
+        if (cross && row==1) v=v>=hi?lo:v+1;  // cycle
+        else {v+=dir>0?step:-step;if (v<lo) v=row==1?hi:lo;if (v>hi) v=row==1?lo:hi;}
         __atomic_store_n(field,(unsigned)v,__ATOMIC_RELEASE);
+    } else {
+        (void)cross; (void)dir;
+        return;
     }
     __atomic_store_n(&a20_save_config,1,__ATOMIC_RELEASE);
     lg("A21_SETTING row=%u enabled=%d preset=%u sharp=%u enhance=%u overlay=%u opacity=%u\n",row,
@@ -508,21 +515,14 @@ static void a20_build_menu(uint32_t *tb,uint8_t *sb)
     if (!a21_vov_ready()) return;
     static VovMenu m;memset(&m,0,sizeof(m));
     int enabled=__atomic_load_n(&a20_enabled,__ATOMIC_ACQUIRE);
-    unsigned en=__atomic_load_n(&a21_enhance,__ATOMIC_ACQUIRE);
     vov_cpy(m.title,a21_vov_title,sizeof(m.title));
     m.game_fps_x10=__atomic_load_n(&g_osd_real_fps_x10,__ATOMIC_ACQUIRE);
     m.out_fps_x10=enabled?m.game_fps_x10*2u:m.game_fps_x10;
     m.sel=(int)__atomic_load_n(&a21_menu_sel,__ATOMIC_ACQUIRE);
     vov_cpy(m.status,"FG paused while the menu is open",sizeof(m.status));
     a21_vov_row(&m,"Frame generation",VOV_TOGGLE,enabled,0,"");
-    unsigned pr=__atomic_load_n(&a21_preset,__ATOMIC_ACQUIRE);
-    if (m.sel == 1 && pr == 1u) vov_cpy(m.status,"Lower input lag, holds 60 below 30 FPS",sizeof(m.status));
-    a21_vov_row(&m,"Mode",VOV_TEXT,0,0,!A21_SCHED?"Quality":(pr==2u?"Sharp":(pr==1u?"Fast":"Quality")));
-    a21_vov_row(&m,"Sharpness",VOV_SEGMENTS,0,(int)__atomic_load_n(&a21_sharp,__ATOMIC_ACQUIRE),"");
-    a21_vov_row(&m,"Anti-aliasing",VOV_TEXT,0,0,en==2?"Strong":en==1?"Light":"Off");
     a21_vov_row(&m,"FPS counter",VOV_TEXT,0,0,overlay_label((int)__atomic_load_n(&a21_overlay,__ATOMIC_ACQUIRE)));
     a21_vov_row(&m,"Opacity",VOV_SEGMENTS,0,(int)__atomic_load_n(&a21_opacity,__ATOMIC_ACQUIRE),"");
-    a21_vov_row(&m,"FPS lock",VOV_TEXT,0,0,"Keep game");
     vov_cpy(m.hints,"\xe2\x86\x95 \xe2\x86\x90 \xe2\x86\x92  \xc3\x97 SET   \xe2\x97\x8b CLOSE",sizeof(m.hints));
     const uint8_t *pal,*pix;unsigned w,h;
     if (!vov_menu(&m,&pal,&pix,&w,&h)) return;
@@ -538,31 +538,22 @@ static void a20_build_menu(uint32_t *tb,uint8_t *sb)
     uint32_t *styles=(uint32_t *)mem;char (*grid)[32]=(char (*)[32])(mem+64);
     char line[80];int enabled=__atomic_load_n(&a20_enabled,__ATOMIC_ACQUIRE);
 #if A21_MENU
-    unsigned sel=__atomic_load_n(&a21_menu_sel,__ATOMIC_ACQUIRE),en=__atomic_load_n(&a21_enhance,__ATOMIC_ACQUIRE);
+    unsigned sel=__atomic_load_n(&a21_menu_sel,__ATOMIC_ACQUIRE);
     unsigned gfps=__atomic_load_n(&g_osd_real_fps_x10,__ATOMIC_ACQUIRE);
     snprintf(line,sizeof(line)," VCFG %s %s GAME %u.%u",g_title_id,A21_FAST540?"540P":"720P",gfps/10,gfps%10);
     osd_set_row(styles,grid,0,1,32,0,0,line);
     snprintf(line,sizeof(line)," FRAME GENERATION: %s",enabled?"ON":"OFF");
     osd_set_row(styles,grid,1,sel==0?2u:0u,32,0,0,line);
-    unsigned pr=__atomic_load_n(&a21_preset,__ATOMIC_ACQUIRE);
-    snprintf(line,sizeof(line)," MODE: %s",!A21_SCHED?"QUALITY 2X (FAST: N/A)":
-        (pr==2u?"SHARP 2X":(pr==1u?"FAST (TARGET 60)":"QUALITY 2X")));
-    osd_set_row(styles,grid,2,sel==1?2u:0u,32,0,0,line);
-    snprintf(line,sizeof(line)," SHARPNESS: %u%%%s",__atomic_load_n(&a21_sharp,__ATOMIC_ACQUIRE),A21_POST?"":" (N/A)");
-    osd_set_row(styles,grid,3,sel==2?2u:0u,32,0,0,line);
-    snprintf(line,sizeof(line)," ENHANCE AA: %s%s",en==2?"STRONG":en==1?"LIGHT":"OFF",A21_POST?"":" (N/A)");
-    osd_set_row(styles,grid,4,sel==3?2u:0u,32,0,0,line);
     snprintf(line,sizeof(line)," OVERLAY: %s",overlay_label((int)__atomic_load_n(&a21_overlay,__ATOMIC_ACQUIRE)));
-    osd_set_row(styles,grid,5,sel==4?2u:0u,32,0,0,line);
+    osd_set_row(styles,grid,2,sel==1?2u:0u,32,0,0,line);
     snprintf(line,sizeof(line)," OPACITY: %u%%",__atomic_load_n(&a21_opacity,__ATOMIC_ACQUIRE));
-    osd_set_row(styles,grid,6,sel==5?2u:0u,32,0,0,line);
-    osd_set_row(styles,grid,7,sel==6?2u:0u,32,0,0," FPS LOCK: KEEP GAME (NO PATCH)");
-    osd_set_row(styles,grid,8,3,32,0,0," UP/DOWN ROW  LEFT/RIGHT/X SET");
-    osd_set_row(styles,grid,9,3,32,0,0," O CLOSE  (FG PAUSED IN MENU)");
+    osd_set_row(styles,grid,3,sel==2?2u:0u,32,0,0,line);
+    osd_set_row(styles,grid,4,3,32,0,0," UP/DOWN ROW  LEFT/RIGHT/X SET");
+    osd_set_row(styles,grid,5,3,32,0,0," O CLOSE  (FG PAUSED IN MENU)");
     make_v(tb+128,(uint64_t)(uintptr_t)(a20_gpu+A21_FONT_OFF),768);
     make_v(tb+132,(uint64_t)(uintptr_t)mem,576);
     unsigned alpha=__atomic_load_n(&a21_opacity,__ATOMIC_ACQUIRE)*255u/100u;
-    tb[136]=tb[137]=0;tb[138]=64u|(64u<<16);tb[139]=32u|(10u<<8)|(alpha<<16)|(2u<<24);
+    tb[136]=tb[137]=0;tb[138]=64u|(64u<<16);tb[139]=32u|(6u<<8)|(alpha<<16)|(2u<<24);
     return;
 #endif
     osd_set_row(styles,grid,0,1,32,0,0," VCFG REF - 720P");

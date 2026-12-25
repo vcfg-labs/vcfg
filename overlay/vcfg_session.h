@@ -34,6 +34,7 @@
 // Raw file I/O. The PS4 build uses the kernel calls (stdio is unsafe in plugin_load and in the crash handler); the
 // host test gets POSIX.
 #ifdef __PS4__
+#include "ps4_stat.h"   // ps4_stat: the kernel's FreeBSD-9 struct stat (OrbisKernelStat has another layout)
 #define VS_O_RD 0x0
 #define VS_O_WCT 0x601                 // O_WRONLY | O_CREAT | O_TRUNC
 #define VS_O_DIR 0x20000               // O_RDONLY | O_DIRECTORY
@@ -109,6 +110,8 @@ typedef struct {
     // memory and boot
     int dm_tot, dm_free;
     char boot_stage[33];
+    char mem_plan[33];                  // beta21 memory planner token (classic; "" = not sent)
+    int mem_stage, sf_kb, gf_rung;      // beta21 mem_stage 0..7, system flexible KiB held, release ladder rung
     // end
     char end[8];
     int sig, code, t_crash, game_oom;
@@ -181,6 +184,7 @@ static inline void vs_init(VcfgSession *s)
     s->two_buffer = s->shave = s->reg = s->pace = s->ladder = VS_NA;
     s->secs = s->rate_changes = s->le35 = s->mid = s->ge48 = VS_NA;
     s->dm_tot = s->dm_free = VS_NA;
+    s->mem_stage = s->sf_kb = s->gf_rung = VS_NA;
     s->sig = s->code = s->t_crash = s->game_oom = VS_NA;
     s->first_frame_s = s->native_fps_avg = s->native_fps_min = s->native_fps_max = s->output_fps_avg = -1.0;
     s->fg_hits = s->fg_frames = -1;
@@ -354,6 +358,10 @@ static inline int vs_json(const VcfgSession *s, char *buf, size_t cap)
     vs_j_i(&j, "dm_tot", s->dm_tot);
     vs_j_i(&j, "dm_free", s->dm_free);
     vs_j_s(&j, "boot_stage", s->boot_stage, 32);
+    vs_j_s(&j, "mem_plan", s->mem_plan, 32);
+    vs_j_i(&j, "mem_stage", s->mem_stage);
+    vs_j_i(&j, "sf_kb", s->sf_kb);
+    vs_j_i(&j, "gf_rung", s->gf_rung);
     vs_j_sreq(&j, "end", s->end[0] ? s->end : "running", 7);
     vs_j_i(&j, "sig", s->sig);
     vs_j_i(&j, "code", s->code);
@@ -437,8 +445,9 @@ static inline void vs_scan_one(const char *dir, const char *cur_boot, const char
     if (*n >= VS_SCAN_MAX) return;
     int64_t mt;
 #ifdef __PS4__
-    OrbisKernelStat st;
-    if (sceKernelStat(path, &st) != 0) return;
+    Ps4Stat st;   // ps4_stat.h: OrbisKernelStat's st_mtim.tv_sec is the real tv_nsec
+    if (ps4_stat(path, &st) != 0) return;
+
     mt = (int64_t)st.st_mtim.tv_sec;
 #else
     struct stat st;

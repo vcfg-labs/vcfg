@@ -59,14 +59,15 @@ typedef struct {
 
 static char g_title_id[16] = "UNKNOWN";
 #include "a21_config.h"
+#include "../../overlay/title_families.h"
 // A22: titles that run the A20/A21 runtime. Everywhere the old code special-cased REF (passive start, no early
 // allocations, allocator valve hook, runtime worker) these titles get the same treatment.
 static int a22_runtime_title(void)
 {
-    if (strcmp(g_title_id, "CUSA07439") == 0) return 1;          // CUSA07439
+    if (vcfg_in_family(g_title_id, "CUSA07439")) return 1;       // CUSA07439 family (includes 07399, 07413)
 #if A22_UNIVERSAL
-    if (strcmp(g_title_id, "CUSA09171") == 0) return 1;          // CUSA09171 (EU): 3 x 1080p, 10-bit PQ
-    if (strcmp(g_title_id, "CUSA13801") == 0) return 1;          // CUSA13801 (EU): 3 buffers, 10-bit PQ; 1080p without the 720p patch
+    if (vcfg_in_family(g_title_id, "CUSA09171")) return 1;       // CUSA09171 family
+    if (vcfg_in_family(g_title_id, "CUSA13801")) return 1;       // CUSA13801 family
 #endif
     return 0;
 }
@@ -105,7 +106,7 @@ static const game_profile_t g_builtin_profiles[] = {
 };
 static game_profile_t g_prof = { "DEFAULT", 0, 2, 1, 0, 30, 0 };
 static volatile int g_passive_mode = 0, g_crash_fail_count = 0, g_boot_pending_dirty = 0;
-static volatile int g_game_flip_rate = 1, g_forced_flip_rate_zero = 0;
+static volatile int g_game_flip_rate = -1, g_forced_flip_rate_zero = 0;
 static volatile int g_start_mode = 8, g_activation_done = 0, g_mbuf_reg_req = 0;
 // Menu asks the I/O thread to leave passive mode (X with FG on, or Triangle); done there so mon/pad threads start once.
 static volatile int g_leave_passive_req = 0;
@@ -1395,7 +1396,7 @@ static void init_title_id(void)
                       strstr(pi.name, "RemotePlay") == NULL &&
                       strstr(pi.name, "SceSys") == NULL);
     for (size_t i = 0; i < sizeof(g_builtin_profiles) / sizeof(g_builtin_profiles[0]); i++) {
-        if (strcmp(g_title_id, g_builtin_profiles[i].title_id) == 0) {
+        if (vcfg_in_family(g_title_id, g_builtin_profiles[i].title_id)) {
             g_prof = g_builtin_profiles[i];
             break;
         }
@@ -3214,6 +3215,7 @@ static void pad_menu_step_h(int32_t handle, PadDataRaw *pkts, int count)
         if (a20_pad_step(raw_btn,latest->timestamp,now)) pad_swallow(pkts,count);
         return;
     }
+    return;   // osd_build_slot is disabled on non-A22: never enter invisible g_menu_open pad swallow
 
     if (latest->timestamp && latest->timestamp == g_pad_last_ts && raw_btn == g_pad_last_raw) {
         if (g_menu_open || now < g_pad_swallow_until) pad_swallow(pkts, count);

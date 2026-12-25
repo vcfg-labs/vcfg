@@ -52,12 +52,22 @@ int  gv_cam_load(void *(*alloc)(size_t len, size_t align, int type));
 // canvas found the depth invalid: drop it and rescan.
 int  gv_zfg_on(void);
 int  gv_zfg_target(uint32_t t[8], uint64_t *addr, uint32_t *bytes, int *zrev, uint32_t *gen);
+#define GV_HAS_DEPTHLESS_OK 1
+int  gv_zfg_depthless_ok(void);
 void gv_zfg_invalid(uint32_t gen);
+#define GV_HAS_ZNOISE 1
+void gv_zfg_noise(uint32_t gen);   // its words are no depth: gv_zfg_target hands out a flat depth for them, the vectors run on
+int  gv_zfg_flat(void);            // 1 = the T# handed out last is a flat depth
+int  gv_zfg_look(uint32_t t[2][8], int *zrev);  // canvas_look shall read these in this frame (not for the picture): 1 the drawn surface, 2 + a copy
+void gv_zfg_looked(int depth, uint32_t marks, uint32_t drawn_marks, uint32_t real, uint32_t equal);   // its answer
+#define GV_HAS_ZSTALE 1
 void gv_zfg_stale(uint32_t gen, int on);   // DEPTHFIX-b: a proven depth implausible for 90 frames
 // mv_fg (canvas build): /data/bb_probe/mv_fg lists the title (it also arms depth_fg). gv_mvfg_target fills the T# of
 // the cached game velocity target (1920x1080 16_16 FLOAT) and its decode scale (value x scale = display px current ->
 // previous), or returns 0 = the canvas runs its own flow. gv_mvfg_invalid: the canvas check failed, rescan.
 int  gv_mvfg_on(void);
+#define GV_HAS_CANVAS_VEC_STATE 1
+int  gv_canvas_vec_state(void);
 int  gv_mvfg_target(uint32_t t[8], uint64_t *addr, uint32_t *bytes, uint32_t *gen, float *scale);
 void gv_mvfg_invalid(void);
 // gvcache (/data/bb_probe/gvcache-<CUSA>.txt): the canvas reports one good check of the velocity target / one plausible
@@ -94,6 +104,10 @@ void gv_mvfg_wide_note(uint32_t good, uint32_t neutral, uint32_t bad);
 #define GV_MV_QUIET_MAX 120u   // moving frames without one good check that fail an unconfirmed decode (~4 s of motion)
 #endif
 int  gv_mvfg_trusted(uint32_t gen);
+// 1 = an earlier start of this title version has confirmed target generation gen (canvas_live.h LEAD): seeded with no failure
+// on record, or found by the scans with the size, format and decode of the record (the address may move)
+#define GV_HAS_KNOWN 1
+int  gv_mvfg_known(uint32_t gen);
 #define GV_HAS_VSTALE 1
 void gv_mvfg_stale(uint32_t gen, int on);   // identified velocity on fallback for 90 frames -> allow background identity scan
 // gvfit (REPORT_GVCAL): the canvas hands each gmv_stats frame (blocks 0-2, gvfit.h) of an unconfirmed wide target in
@@ -138,9 +152,27 @@ int  gv_canvas_disarm(void);
 // every non-nested submit hook (kind 0 Submit, 1 ForWorkload, 2 SubmitAndFlip, 3 SubmitAndFlipForWorkload,
 // 4 VideoOutSubmitFlip): counters for the "which path does the game use" log line. No-op unless the probe is armed.
 void gv_note_submit(int kind, uint32_t count, const uint32_t *dcbSz);
+void gv_set_load_gate(int on);
+void gv_note_submit_dcb(uint32_t count, void *const *dcb, const uint32_t *dcbSz);
 // flip hooks, before gv_frame_end: the flipped display index, scanout pitch / tile index / data format, GPU ticks per ms
 void gv_frame_flip(uint32_t index, uint32_t pitch, uint32_t tile, uint32_t dfmt, uint32_t ticks_per_ms);
 void gv_note_flip_dt(uint64_t t_now);
+// loading-screen gate (#81): hook dwords per game frame (every submit kind, also while the search is locked). Pure
+// hysteresis: on after GV_LOAD_ON_FRAMES consecutive frames below GV_LOAD_DW, off after GV_LOAD_OFF_FRAMES consecutive
+// frames at or above it (a loading screen is 0.8-2.7k dwords a frame, gameplay 22k and up: probe.log a736bf79).
+#define GV_LOAD_DW         8192u
+#define GV_LOAD_ON_FRAMES  6u
+#define GV_LOAD_OFF_FRAMES 2u
+static inline int gv_load_step(int on, uint32_t dw, uint32_t *low_run, uint32_t *high_run)
+{
+    if (dw < GV_LOAD_DW) { if (*low_run < 0xFFFFu) (*low_run)++; *high_run = 0u; }
+    else { if (*high_run < 0xFFFFu) (*high_run)++; *low_run = 0u; }
+    if (!on) return *low_run >= GV_LOAD_ON_FRAMES;
+    return *high_run < GV_LOAD_OFF_FRAMES;
+}
+// 1 while the gate is on; 0 when the probe is not armed (fail open). dw / held (the run that decided) may be NULL
+int  gv_loading_now(void);
+void gv_loading_info(uint32_t *dw, uint32_t *held);
 // both submit hooks: walk the game's entries and possibly insert our fragments. Returns the new entry count
 // (arrays od/os/oc/ocs filled, max GV_MAXE) or 0 = pass the game's arrays unchanged.
 uint32_t gv_rewrite(uint32_t count, void *dcb[], uint32_t *dcbSz, void *ccb[], uint32_t *ccbSz,
@@ -162,6 +194,29 @@ void gv_slot_stats(uint32_t slot);
 void gv_io_tick(void);
 // work-notify: the app version read at load ('' = not known)
 const char *gv_appver(void);
+// The game's main render target in the last scanned frame that had one: its size, and as result that frame's draws (0 = none yet)
+uint32_t gv_main_target(uint32_t *w, uint32_t *h);
+uint32_t gv_frame_draws(void);   // draws of the last frame that was walked, also of one without a target of the screen's shape. 0 = none yet
+// Did that frame draw into any target of this size (16 pixels more or less)?
+int gv_has_target(uint32_t w, uint32_t h);
+// The target of that frame with the most depth tested draws, and how many: the 3D scene. Helper targets of half the size (ambient light, bloom,
+// smoke) are in most frames of a full size scene
+uint32_t gv_scene_target(uint32_t *w, uint32_t *h);
+// The game's own scan-out buffers while VideoOut or the canvas works on ours (up to 4), and whether a scanned frame has read an older
+// picture out of one of them. Set from the RegisterBuffers hook
+void gv_set_own(void *const *bufs, uint32_t n);
+int gv_own_read(void);
+uint32_t gv_scene_wh(void);      // width << 16 | height of a scene the game enlarges to its scan-out itself, 0 = there is none (any thread)
+#define GV_HAS_SCENE_CHANGED 1
+void gv_scene_changed(void);   // the running game was told another render size: targets of the old one are not used any more (any thread)
+extern int gv_half_wide;
+// How many frames have been scanned that had a main target: a second look at the same scan is no second scan
+uint32_t gv_target_scans(void);
+// gvlook.h: such a frame on request, also when the search for vectors has stopped. Every submit; every flip; the io thread (every: microseconds
+// from one to the next, 0 = none wanted)
+void gv_look_submit(uint32_t count, void *const *dcb, const uint32_t *bytes);
+void gv_look_flip(uint32_t shown);
+void gv_look_io(uint64_t now, uint32_t every);
 // main.c's measured GPU timestamp rate (ticks per second), for the GPU budget watchdog
 void gv_set_gpu_rate(double ticks_per_s);
 // shader code / RSRC of the new passes (from shaders.h, set by main.c)

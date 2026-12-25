@@ -74,6 +74,125 @@ Trace elapsed time below is time since startup in the strongest positive trace, 
 | CUSA57220 | **MIXED** | Base/Slim; 1920x1080 | FG logged; trace reaches 79s; inert/safe/off observation; telemetry symptom flag: LOW_FPS_LOCK | #899A18, #D07DD6 |
 | CUSA81396 | **INSUFFICIENT** | unknown; 1920x1080 | startup/trace only; no generated output proven | #66EF5E |
 
+## Games reported as working (Discord, October-December 2026)
+
+This list has **positive reports only**. It does not list known problems, and other users may have different results with the same game. The reports are from users, for different VCFG versions, and we did not test them. A dash means that the user did not give the value. If a game is not in the list, it can still work.
+
+| Game | CUSA | Console, firmware | VCFG | User result | Report |
+|---|---|---|---|---|---|
+| Absolum | - | - | - | 60 fps with no drops | [thread](https://discord.com/channels/1561812282273431703/1566497436871041145) |
+| Alien: Isolation | CUSA00363 | Slim, 12.50 | - | works perfectly | [thread](https://discord.com/channels/1561812282273431703/1562047553548193792) |
+| Ark: Survival Evolved | - | - | 2.35 | works, 60 fps | [thread](https://discord.com/channels/1561812282273431703/1562966361490063400) |
+| Assassin's Creed IV: Black Flag | CUSA00009 | Slim, 13.52 | 2.14 | mostly 60 fps, 20 min test | [thread](https://discord.com/channels/1561812282273431703/1561988381515325544) |
+| Assassin's Creed IV: Black Flag | CUSA00010 | - | - | 60 fps | [thread](https://discord.com/channels/1561812282273431703/1573487967694094386) |
+| Assassin's Creed Mirage | - | base, 11.00 | 2.30 | works, 50-60 fps | [thread](https://discord.com/channels/1561812282273431703/1562960304755707966) |
+| Assassin's Creed Valhalla | - | - | - | 50-60 fps | [thread](https://discord.com/channels/1561812282273431703/1571953563586928640) |
+| Call of Duty: Black Ops 6 (split screen) | - | - | - | stable with the 30 fps lock | [thread](https://discord.com/channels/1561812282273431703/1562410173627109396) |
+| Crash Team Racing Nitro-Fueled | - | base | - | 60 fps | [thread](https://discord.com/channels/1561812282273431703/1562894934661406760) |
+| Cyberpunk 2077 | CUSA16596 | Slim, 13.52 | 2.36, 2.37-beta14 | works, 50-60 fps | [thread](https://discord.com/channels/1561812282273431703/1572694752053166080) |
+| Cyberpunk 2077 | - | base | - | works with the 60 fps lock | [thread](https://discord.com/channels/1561812282273431703/1567048346252615761) |
+| Dark Souls III | - | - | - | very stable 60 fps | [thread](https://discord.com/channels/1561812282273431703/1561883861946736751) |
+| Days Gone | - | Slim | - | stable 60 fps | [thread](https://discord.com/channels/1561812282273431703/1567144759485792316) |
+| Driveclub | CUSA00003 | Slim, 13.50 | - | smooth 60 fps | [thread](https://discord.com/channels/1561812282273431703/1574822115885056050) |
+| Driveclub | CUSA00093 | PS4, 10.01 | - | 60 fps | [thread](https://discord.com/channels/1561812282273431703/1562052329304494120) |
+| Elden Ring | - | base | 2.36 | works | [thread](https://discord.com/channels/1561812282273431703/1567282109100589190) |
+| Elden Ring (game v1.08) | - | Slim, 9.00 | - | 60 fps | [thread](https://discord.com/channels/1561812282273431703/1562022900972785685) |
+| Fallout 4 | - | Slim, 13.52 | - | stable 60 fps | [thread](https://discord.com/channels/1561812282273431703/1563101637260607509) |
+| Far Cry 3 Classic Edition | - | Pro | - | works | [thread](https://discord.com/channels/1561812282273431703/1571706546730311710) |
+| Far Cry 6 | - | Slim | - | stable 60 fps | [thread](https://discord.com/channels/1561812282273431703/1569413757241794670) |
+| Ghost of Tsushima | CUSA11456 | Slim, 13.02 | 2.33 | works with a custom setup | [thread](https://discord.com/channels/1561812282273431703/1563698275947651174) |
+| God of War (2018) | CUSA07410 | - | - | works | [thread](https://discord.com/channels/1561812282273431703/1565668651414065182) |
+| God of War Ragnarok | CUSA34384 | Slim, 12.02 | 2.27 | stable 60 fps, 20 min test | [thread](https://discord.com/channels/1561812282273431703/1562737419076374559) |
+| Granblue Fantasy: Relink | - | base | - | smooth | [thread](https://discord.com/channels/1561812282273431703/1562894172552302662) |
+| Grand Theft Auto Online | CUSA00419 | Slim | 2.14 | works, 30 min test | [thread](https://discord.com/channels/1561812282273431703/1562284007217958943) |
+| High on Life | - | Slim, 13.52 | - | 40-60 fps | [thread](https://discord.com/channels/1561812282273431703/1566920632602464406) |
+| Hitman | - | - | - | works with the 30 fps lock | [thread](https://discord.com/channels/1561812282273431703/1562050162795221022) |
+| Metaphor: ReFantazio | - | Slim, 13.52 | - | 60 fps most of the time | [thread](https://discord.com/channels/1561812282273431703/1563101637260607509) |
+| Monster Hunter: World | - | - | - | works | [thread](https://discord.com/channels/1561812282273431703/1562250208291852309) |
+| MotoGP 24 | CUSA45988 | Slim, 13.52 | - | 60 fps from 30, 15 min test | [thread](https://discord.com/channels/1561812282273431703/1561983707437596723) |
+| Okami HD | CUSA08418 | base | - | works after an update | [thread](https://discord.com/channels/1561812282273431703/1562152115952951379) |
+| Ratchet & Clank | - | - | - | very smooth 60 fps | [thread](https://discord.com/channels/1561812282273431703/1562459715932266596) |
+| Red Dead Redemption | - | - | - | 60 fps | [thread](https://discord.com/channels/1561812282273431703/1562122660220244060) |
+| Resident Evil 2 Remake | - | base | 2.24 | smooth 60 fps | [thread](https://discord.com/channels/1561812282273431703/1562247315899809792) |
+| Resident Evil 4 Remake | CUSA33388 | Slim, 10.01 | - | works on default settings | [thread](https://discord.com/channels/1561812282273431703/1562038136958099538) |
+| Resident Evil: Origins Collection | CUSA03178 | PS4, 10.01 | 2.28 | works | [thread](https://discord.com/channels/1561812282273431703/1562841869283762187) |
+| Ride 3 | - | Pro | - | works | [thread](https://discord.com/channels/1561812282273431703/1571706546730311710) |
+| Rocket League | CUSA01163 | Slim, 11.00 | - | 60 fps (50 without VCFG) | [thread](https://discord.com/channels/1561812282273431703/1562219319331655812) |
+| S.T.A.L.K.E.R.: Shadow of Chernobyl | CUSA43932 | - | - | 60 fps | [thread](https://discord.com/channels/1561812282273431703/1563379092106117231) |
+| Sekiro: Shadows Die Twice | - | base, 13.52 | - | 60 fps | [thread](https://discord.com/channels/1561812282273431703/1564246341280989295) |
+| Shadow of the Colossus | - | Slim, 11.52 | 2.34 | works | [thread](https://discord.com/channels/1561812282273431703/1564117211331960872) |
+| Sonic Racing: CrossWorlds | - | - | - | 50-60 fps | [thread](https://discord.com/channels/1561812282273431703/1566595151172739264) |
+| Sonic X Shadow Generations | - | Slim, 13.52 | - | mostly smooth 60 fps | [thread](https://discord.com/channels/1561812282273431703/1562025028692738119) |
+| Team Sonic Racing (3-4 players) | - | - | - | 60 fps | [thread](https://discord.com/channels/1561812282273431703/1562445907562074175) |
+| Tom Clancy's Ghost Recon Wildlands | - | - | - | works | [thread](https://discord.com/channels/1561812282273431703/1562894323614228530) |
+| Valentino Rossi: The Game | - | Pro | - | works | [thread](https://discord.com/channels/1561812282273431703/1571706546730311710) |
+| Watch Dogs | - | base | - | stable 60 fps | [thread](https://discord.com/channels/1561812282273431703/1572127744551292978) |
+| Watch Dogs 2 | - | - | 2.34 | 60 fps | [thread](https://discord.com/channels/1561812282273431703/1564052881378779307) |
+
+The [community list of working games](https://discord.com/channels/1561812282273431703/1561834415519174716/1562544408682045443) (edited 13 December 2026) also has: Batman: Arkham Knight, Battlefield 4, Burnout Paradise Remastered, Dragon's Crown Pro, Hot Wheels Unleashed 2, Minecraft: Story Mode, Persona 5, Saints Row: The Third Remastered, The Crew 2, Toy Story 3, Transformers: Fall of Cybertron. It gives no CUSA IDs.
+
+## Frame generation in new logs (December 2026)
+
+These games made generated frames, and the game ran for at least 120 seconds, in reports received until 15 December 2026. This list is also **positive only**: the same CUSA can have crash reports. The time is the time since the game start, not the time with frame generation on. It does not change the v2.36 verdicts above.
+
+| CUSA | VCFG | Longest run | Report |
+|---|---|---|---|
+| CUSA00003 | 2.36 | 340s | #9420F2 |
+| CUSA00128 | 2.36 | 250s | #8BD3A3 |
+| CUSA00129 | 2.36 | 3631s | #9D6925 |
+| CUSA00411 | 2.36 | 610s | #CF227D |
+| CUSA00419 | 2.36 | 2819s | #EA7B68 |
+| CUSA00556 | 2.36 | 333s | #EA7B68 |
+| CUSA00744 | 2.36 | 167s | #8BD3A3 |
+| CUSA00900 | 2.36 | 379s | #D96BDF |
+| CUSA00918 | 2.36 | 194s | #70F787 |
+| CUSA01015 | 2.36 | 7737s | #ECE54F |
+| CUSA01799 | 2.36 | 179s | #20D67D |
+| CUSA01968 | 2.36 | 220s | #306CAE |
+| CUSA02344 | 2.36 | 277s | #62CE5B |
+| CUSA02902 | 2.36 | 7651s | #EA7B68 |
+| CUSA03041 | 2.36 | 777s | #50F170 |
+| CUSA03173 | 2.36 | 4725s | #7253BF |
+| CUSA03214 | 2.36 | 2527s | #62CE5B |
+| CUSA03842 | 2.36 | 134s | #9D6925 |
+| CUSA04294 | 2.36 | 203s | #D96BDF |
+| CUSA05573 | 2.36 | 1972s | #A71B79 |
+| CUSA07202 | 2.36 | 264s | #9737CA |
+| CUSA07439 | 2.36 | 46987s | #7253BF |
+| CUSA08519 | 2.36 | 2035s | #ECE54F |
+| CUSA08751 | 2.36 | 681s | #A95DF8 |
+| CUSA08809 | 2.36 | 2843s | #62CE5B |
+| CUSA08966 | 2.36 | 741s | #ECE54F |
+| CUSA09072 | 2.36 | 323s | #447827 |
+| CUSA09193 | 2.36 | 120s | #9D23CD |
+| CUSA09209 | 2.36 | 268s | #9737CA |
+| CUSA09303 | 2.36 | 342s | #465CA6 |
+| CUSA10249 | 2.36 | 10484s | #9D23CD |
+| CUSA11253 | 2.36 | 3197s | #EA7B68 |
+| CUSA11260 | 2.36 | 330s | #465CA6 |
+| CUSA11456 | 2.36 | 6455s | #3E8465 |
+| CUSA13323 | 2.36 | 772s | #ECE54F |
+| CUSA13795 | 2.36 | 1354s | #22A2A3 |
+| CUSA13801 | 2.36 | 2138s | #5B3439 |
+| CUSA14046 | 2.36 | 568s | #8BD3A3 |
+| CUSA14204 | 2.36 | 1890s | #8BD3A3 |
+| CUSA15284 | 2.36 | 236s | #447827 |
+| CUSA15716 | 2.36 | 305s | #9737CA |
+| CUSA16579 | 2.36 | 1215s | #7253BF |
+| CUSA16596 | 2.36 | 6731s | #210534 |
+| CUSA18723 | 2.36 | 2171s | #5B3439 |
+| CUSA18723 | 2.37-beta20 | 1047s | #152A20 |
+| CUSA19439 | 2.36 | 305s | #7C4D37 |
+| CUSA28561 | 2.36 | 771s | #EA7B68 |
+| CUSA28863 | 2.36 | 44195s | #7253BF |
+| CUSA31498 | 2.36 | 241s | #F0A7F8 |
+| CUSA33151 | 2.36 | 402s | #7F4D55 |
+| CUSA33388 | 2.36 | 1228s | #F0A7F8 |
+| CUSA34384 | 2.36 | 156s | #7253BF |
+| CUSA34386 | 2.36 | 444s | #9737CA |
+| CUSA36843 | 2.36 | 324s | #A95DF8 |
+| CUSA57220 | 2.36 | 6580s | #8DD9FE |
+
 ## Additional community evidence
 
 [CUSA18097 report, 1 November](https://discord.com/channels/1561812282273431703/1561812285608034305/1566343015943897168): the author explicitly reports v2.36 on a base console, no crash, and a non-opening overlay hotkey. This is a **PARTIAL community result**, not proof of active FG. The same message labels CUSA24705 as **v2.35**; that complaint is historical and is not reassigned to v2.36. Pre-release development summaries are not counted as user compatibility tests.

@@ -262,10 +262,11 @@ static int voev_hook(Detour *d, uintptr_t fn, void *hk, const char *name)
 static void voev_install(void)
 {
     char p1[64], p2[64];
-    OrbisKernelStat st;
+    Ps4Stat st;
     snprintf(p1, sizeof(p1), LOG_DIR "/voev");
     snprintf(p2, sizeof(p2), LOG_DIR "/voev_%s", g_title_id);
-    const char *on = sceKernelStat(p1, &st) == 0 ? p1 : (sceKernelStat(p2, &st) == 0 ? p2 : NULL);
+    const char *on = ps4_stat(p1, &st) == 0 ? p1 : (ps4_stat(p2, &st) == 0 ? p2 : NULL);
+
     if (!on) { lg("VOEV: off (no %s or %s)\n", p1, p2); return; }
     lg("VOEV: on (file %s): video-out event registrations and sceKernelWaitEqueue (filter, ident) histogram\n", on);
 #if !VCFG_2BUF_TEST

@@ -183,14 +183,16 @@ static void pc_c_touch(PcCtx *c, int64_t va, int64_t size, uint64_t pat)
 // Review C1: a ftruncate the kernel accepted is trusted only if fstat (syscall 189) then names the size, in bytes or in
 // 16 KB pages (the plugin saw "size 128" for the 2 MB object in stage B). Otherwise the step counts as refused and no
 // page of it is touched: touching a page the kernel did not back would fault inside the host process.
-// struct stat of the PS4 libkernel (OpenOrbis toolchain, the one sceKernelFstat fills): st_size at byte 80.
+// struct stat the PS4 kernel fills (FreeBSD 9, overlay/ps4_stat.h): st_size at byte 72. Byte 80 (the OpenOrbis header's
+// st_size) is st_blocks: the "size 128" of stage B was the block count.
 static int pc_c_size_ok(PcCtx *c, int64_t fd, int64_t size)
 {
     int e = 0;
     uint64_t st[32];   /* 256 bytes, more than struct stat */
     for (int i = 0; i < 32; i++) st[i] = 0;
     int64_t r = PC_SYS(189, fd, st, 0, 0, 0, 0, &e);
-    int64_t got = r < 0 ? -1 : (int64_t)st[10];
+    int64_t got = r < 0 ? -1 : (int64_t)st[9];
+
     int ok = r >= 0 && (got == size || got == size / PC_PAGE);
     pc_s(c, "fstat (189) -> "); pc_d(c, r); pc_s(c, " errno "); pc_d(c, e); pc_s(c, " size "); pc_d(c, got);
     pc_s(c, ok ? (got == size ? " = bytes: ok" : " = 16K pages: ok") : " - NOT the size asked for"); pc_end(c);

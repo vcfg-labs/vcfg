@@ -26,6 +26,7 @@ import pathlib
 import re
 import shutil
 import subprocess
+import sys
 import tempfile
 import unittest
 
@@ -63,7 +64,7 @@ class TestT22aDebugRec(unittest.TestCase):
             "debug rec startup log missing in main.c",
         )
         # Run host bitcode INI parser test (tools/tests/check_classic_config.py)
-        subprocess.run(["python3", str(ROOT / "tools" / "tests" / "check_classic_config.py")], check=True)
+        subprocess.run([sys.executable, str(ROOT / "tools" / "tests" / "check_classic_config.py")], check=True)
 
     def test_2_dbg_mark_gen_dcb_and_osd8_pixel_output(self) -> None:
         """Verify bit-exact baseline at dbg_mark_gen=0 and mid-only 32x32 magenta marker at dbg_mark_gen=1."""
@@ -96,7 +97,10 @@ class TestT22aDebugRec(unittest.TestCase):
         fns = "\n\n".join(
             extract_function(self.main_c, fn)
             for fn in [
+                "mid1080_scale",
+                "mid1080_mask",
                 "osd_build_slot",
+                "osd_xy_fit",
                 "calc_rcas_params",
                 "real_aa_on",
                 "rcas_static_flag",
@@ -112,14 +116,13 @@ class TestT22aDebugRec(unittest.TestCase):
 #include <stdio.h>
 #include <string.h>
 
-typedef struct {{
-    int overlay, menu_opacity, framegen, preset, sharpness, upscale, game_vectors;
-    int hud_protect, fps_lock, below30, shallow_queue, post_mid;
-    int dbg_mark_gen, dbg_rec_shift;
-}} fg_config_t;
+{re.search(r'typedef struct [{].*?[}] fg_config_t;', self.main_c, re.S)[0]}
 
 static fg_config_t g_cfg, g_menu_edit;
-static int g_menu_open = 0, g_menu_sel = 0;
+static int g_menu_open = 0, g_menu_sel = 0, g_menu_seen = 0; static uint32_t g_flips, g_vo_submit_flips;
+static int g_menu_row = 0;
+static uint32_t g_menu_drawn; static uint64_t g_pad_game_t, g_hz_confirm_until;
+static volatile uint32_t *g_osd_done; static uint32_t g_osd_done_seq;
 static uint64_t g_osd_toast_until = 0;
 static char g_osd_toast[64];
 static char g_inert_reason[48];
@@ -145,6 +148,16 @@ static uint8_t *g_work = g_work_backing;
 static uint32_t g_mon_backing[4];
 static volatile uint32_t *g_mon = g_mon_backing;
 static char g_title_id[16] = "CUSA00411";
+/* names the cut functions have got since, at their "not used" values: 5043112 (output rate, multiplier, tier 2.37, the
+   overlay asked for by request), 2bc964e (1080p mid on a Pro), d612c59 (Pro watchdog) */
+static volatile int g_out_hz = 60;
+static uint32_t fg_eff_mult_now(void) {{ return 2; }}
+static volatile int g_st_fg_on = 1;                  /* main.c: frames are being generated */
+static int g_is_neo = 0, g_vov_req = 0, g_vov_state = 0, g_cv_c236 = 0, cv_c236_user_off = 0;
+static uint32_t cv_last_seq = 0, cv_last_used_c236 = 0;
+static int g_mid1080 = 0;
+static uint32_t g_mid1080_w, g_mid1080_h, g_mid1080_pitch;
+static uint32_t g_pro_wd_last_seq, g_pro_wd_pend_seq, g_pro_wd_last_slot, g_pro_wd_pend_slot;
 
 #define lg(...) ((void)0)
 static uint64_t sceKernelGetProcessTime(void) {{ return 1000000ull; }}
@@ -176,6 +189,7 @@ static void gv_fill_table(uint32_t *p, uint32_t s, uint32_t k) {{ (void)p; (void
 static int gv_pass_active(void) {{ return 0; }}
 static int gv_warp_active(void) {{ return 0; }}
 static int gv_viz_active(void) {{ return 0; }}
+static volatile int g_fade_hi = 0;   /* option fade_hi, default off (build_dcb_flow8 sets FG8_FLAG_FADE_HI) */
 static void pyr_cache_invalidate(void) {{ g_pyr_last_cur_base = 0; }}
 static int32_t insert_wait_flip_done(uint32_t *p, uint32_t n, int32_t h, uint32_t i) {{
     (void)n; (void)h; (void)i;
@@ -186,6 +200,11 @@ static int32_t insert_wait_flip_done(uint32_t *p, uint32_t n, int32_t h, uint32_
 #include "shaders.h"
 #include "fg_res.h"
 #include "fg8_table.h"
+static volatile int g_pb_level = 0;   /* post budget level (post_budget.h): 0 = the player's settings */
+static int g_canvas_mode = 0;          /* calc_rcas_params ignores the post budget level in canvas mode */
+static int menu_gv_canvas(void) {{ return g_canvas_mode; }}   /* not a start with FG off in the file */
+#include "post_budget.h"
+#include "late_tail.h"
 {defines}
 {fns}
 
@@ -216,7 +235,8 @@ static int sim_osd8(const uint32_t *tb, int *out_mid_px, int *out_cur_px) {{
     uint64_t pix_addr = (uint64_t)tb[132] | ((uint64_t)(tb[133] & 0xFFFFu) << 32);
     const uint32_t *pal = (const uint32_t *)(uintptr_t)pal_addr;
     const uint8_t *pix = (const uint8_t *)(uintptr_t)pix_addr;
-    uint32_t x0 = xy & 0xFFFFu, y0 = xy >> 16;
+    uint32_t x0 = xy & 0xFFFu, y0 = xy >> 16 & 0xFFFu;   /* unscaled here: s = t = 0 */
+    if ((xy >> 12 & 15u) || xy >> 28) return -3;
     uint32_t stride = cols * 16u;
 
     for (uint32_t gy = 0; gy < rows; gy++) {{
@@ -338,10 +358,13 @@ int main(void) {{
 #include <stdint.h>
 #include <stdio.h>
 #include <string.h>
+#include "pace_resync.h"
+#include "queue_drain.h"
 
 #define PLL_LEAD_US 2200u
 typedef struct {{ int64_t count; uint64_t processTime; uint64_t tsc; uint32_t flags; int32_t currentBuffer; uint32_t flipArg[4]; }} VoFlipStatus;
 typedef struct {{ int present_copy, dbg_mark_gen, dbg_rec_shift; }} fg_config_t;
+static volatile int g_out_hz = 60;   /* 5043112 */
 
 static fg_config_t g_cfg;
 static int g_mon_on = 1, g_opt_early = 0, g_pcopy_on = 0, g_s14_tail_extra = 0;
@@ -350,6 +373,7 @@ static int g_ngame = 3, g_mbase = 3, g_last_real_buf = -1, g_handle = 1;
 static uint32_t g_flips = 0;
 static uint64_t g_dbl_frames = 0;
 static int64_t g_pace_off = 0;
+static uint32_t g_pace_gap_run = 0;
 static int g_rec_shift_applied = 0;
 static uint32_t g_pace_resync = 0, g_pace_timeouts = 0, g_pace_fix = 0;
 static volatile uint64_t g_mids_shown = 0, g_reals_shown = 0;
@@ -357,6 +381,7 @@ static volatile uint64_t g_rel_t = 0;
 static volatile uint32_t g_pll_period_q8 = (16683u << 8) | 85u;
 static uint64_t g_freq = 1000000ull;
 static uint64_t g_pair_next = 0;
+static QDrain g_qd;
 
 /* Discrete-event simulation clock & hardware VBlank flip queue */
 static uint64_t sim_now_us = 1000000ull;
@@ -511,7 +536,7 @@ int main(void) {{
             c_file = pathlib.Path(td) / "t_shift.c"
             exe = pathlib.Path(td) / "t_shift"
             c_file.write_text(harness, encoding="utf-8")
-            subprocess.run([CC, "-O0", "-Wall", str(c_file), "-o", str(exe)], check=True)
+            subprocess.run([CC, "-O0", "-Wall", "-I" + str(ROOT / "classic" / "source"), str(c_file), "-o", str(exe)], check=True)
             res = subprocess.run([str(exe)], capture_output=True, text=True)
             self.assertEqual(res.returncode, 0, f"t_shift failed with exit code {res.returncode}: {res.stderr}")
             self.assertIn("DBG_REC_SHIFT_OK", res.stdout)

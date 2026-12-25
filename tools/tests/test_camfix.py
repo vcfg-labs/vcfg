@@ -24,6 +24,7 @@ HERE = pathlib.Path(__file__).resolve().parent
 _spec = importlib.util.spec_from_file_location("test_cam_cb", HERE / "test_cam_cb.py")
 T = importlib.util.module_from_spec(_spec)
 _spec.loader.exec_module(T)
+T.own_out("camfix")
 SRC = T.SRC
 
 # Real wave4 TABLE / CB chunks (profile-*.bin, round 0) holding the offline ViewProj finds
@@ -205,8 +206,14 @@ int main(void) {
         if ((c->flags & PM4_CAMF_SRT) && c->stage == 0 && c->ud_slot == 2) ring_srt = (int)i;
         if ((c->flags & PM4_CAMF_VSHARP) && c->stage == 0 && c->ud_slot == 4 && c->bytes == 784u) ring_v = (int)i;
     }
-    ASSERT(ring_srt == 0);   // the geometry ring table (100 %) ranks above the 30 % V# ring
-    ASSERT((f.cam_cb[ring_srt].flags & (PM4_CAMF_MAINZ | PM4_CAMF_RING)) == (PM4_CAMF_MAINZ | PM4_CAMF_RING));
+    // the geometry ring table (100 % of the pass) and the 30 % V# ring are both candidates; the table holds V#/T#
+    // descriptors beside the matrix: such a table ranks below a V# camera CB (CAMLIVE2 5f9c8d2, PM4_CAMF_EUDTBL -45; it
+    // was #0), and the V#s inside it are candidates of their own (tbl_dw), bound in every geometry draw
+    ASSERT(ring_v >= 0 && ring_srt == ring_v + 1 && f.cam_cb[ring_v].score > f.cam_cb[ring_srt].score);
+    for (int i = 0; i < ring_v; i++)
+        ASSERT(f.cam_cb[i].tbl_dw != 0xFFFFu && (f.cam_cb[i].flags & PM4_CAMF_VSHARP) && f.cam_cb[i].zdraws == NGEO);
+    ASSERT((f.cam_cb[ring_srt].flags & (PM4_CAMF_MAINZ | PM4_CAMF_RING | PM4_CAMF_EUDTBL)) ==
+           (PM4_CAMF_MAINZ | PM4_CAMF_RING | PM4_CAMF_EUDTBL));
     ASSERT(f.cam_cb[ring_srt].zdraws == NGEO && f.cam_cb[ring_srt].score >= 40);
     ASSERT(ring_v >= 0 && f.cam_cb[ring_v].zdraws == 36u && (f.cam_cb[ring_v].flags & PM4_CAMF_RING) &&
            !(f.cam_cb[ring_v].flags & PM4_CAMF_MAINZ) && f.cam_cb[ring_v].score >= 40);
@@ -222,7 +229,7 @@ int main(void) {
     cam_vp_t h[16];
     int nh = cam_detect_vp((const uint32_t *)(uintptr_t)fw.cam_watch[0].resolved_base, fw.cam_watch[0].resolved_bytes / 4u, h, 16);
     ASSERT(nh >= 1 && h[0].off_dw * 4u == 0xf0u && h[0].layout == CAM_LAYOUT_ROW && h[0].zmode == CAM_Z_STD);
-    printf("G2 pm4scan wave4 shape: geo z %u zdraws, VS ud2 ring SRT #0 (MAINZ %u/%u, score %d), VS ud4 784B ring %u/%u "
+    printf("G2 pm4scan wave4 shape: geo z %u zdraws, VS ud2 ring SRT (MAINZ %u/%u, score %d), VS ud4 784B ring %u/%u "
            "(score %d), watch -> table VP +0xf0\n", f.cam_main_zdraws, f.cam_cb[ring_srt].zdraws, f.cam_main_zdraws,
            f.cam_cb[ring_srt].score, f.cam_cb[ring_v].zdraws, f.cam_main_zdraws, f.cam_cb[ring_v].score);
     printf("DRIVER OK\n");

@@ -18,6 +18,7 @@ ROOT = pathlib.Path(__file__).resolve().parents[2]
 cfg = json.loads((ROOT / "config.json").read_text(encoding="utf-8"))
 MAIN_C = (ROOT / "classic" / "source" / "main.c").read_text(encoding="utf-8")
 HOOKS_H = (ROOT / "classic" / "source" / "debug_hooks.h").read_text(encoding="utf-8")
+REAL_OWN_ALLOC_C = (ROOT / "classic" / "source" / "own_alloc.h").read_text(encoding="utf-8")
 TWO_BUF_H = (ROOT / "classic" / "source" / "two_buffer_test.h").read_text(encoding="utf-8")
 FG8_H = (ROOT / "classic" / "source" / "fg8_table.h").read_text(encoding="utf-8")
 FAMILIES_H = (ROOT / "overlay" / "title_families.h").read_text(encoding="utf-8")
@@ -164,7 +165,8 @@ HARNESS_C = r"""
 
 typedef int64_t off_t;
 typedef struct { void *FunctionPtr; } Detour;
-static int scePthreadGetthreadid(void) { return 1001; }
+static int g_sim_tid = 1001;
+static int scePthreadGetthreadid(void) { return g_sim_tid; }
 int32_t sceKernelMapDirectMemory2_hook(void **addr, size_t len, int type, int prot, int flags, long dmStart, size_t maxPageSize);
 
 extern void *memset(void *, int, size_t);
@@ -215,8 +217,10 @@ static int g_sim_neo = 0;
 static fg_config_t g_cfg = { 1, 0, 0, 0, 0, 0, 0, 0 };
 static int g_reg_deferred = 0, g_user_reg_mode = 0, g_user_shave_mode = 0;   // main.c declares these before cfg_apply_live, outside the extracted range
 static void scan_lin_attr(VoAttr *a) { (void)a; }   // main.c: the linear Neo late group (off in this harness)
+static int g_mid1080 = 0;   // main.c: the 1920x1080 mid (cleared with g_mbuf_state = -1; off in this harness)
 static int g_dm_hooks = 1;
-static volatile int g_own_alloc = 0;
+/* Real per-TID own_alloc_* extracted from debug_hooks.h (never stubbed) */
+__REAL_OWN_ALLOC__
 static uint32_t g_dbg_allocs = 0;
 static uint32_t g_dbg_maps = 0;
 static uint32_t g_dbg_alloc_fail = 0;
@@ -351,7 +355,7 @@ static void sim_reset(size_t dm_total)
     g_sim_npins = 0;
 
     g_dm_hooks = 1;
-    g_own_alloc = 0;
+    g_own_alloc = 0; g_own_alloc_ovf = 0; memset((void *)g_own_alloc_tid, 0, sizeof(g_own_alloc_tid)); memset((void *)g_own_alloc_cnt, 0, sizeof(g_own_alloc_cnt));
     g_dbg_allocs = 0;
     g_dbg_maps = 0;
     g_dbg_alloc_fail = 0;
@@ -543,7 +547,7 @@ static int32_t raw_sceKernelMapDirectMemory2(void **addr, size_t len, int type, 
         return (int32_t)0x80020016u;
     g_sim_map_dm_calls++;
     void *out_va = NULL;
-    if (g_own_alloc && len <= sizeof(g_backing_buf)) {
+    if (own_alloc_now() && len <= sizeof(g_backing_buf)) {
         uintptr_t b = ((uintptr_t)g_backing_buf + 0x3FFFFu) & ~(uintptr_t)0x3FFFFu;
         out_va = (void *)b;
     } else if ((flags & 0x10) && addr && *addr != NULL) {
@@ -587,7 +591,7 @@ static int32_t sceKernelMapFlexibleMemory(void **addr, size_t len, int prot, int
     uintptr_t base = 0;
     if ((flags & 0x10) && *addr != NULL) {
         base = (uintptr_t)(*addr);
-    } else if (g_own_alloc && len <= sizeof(g_backing_buf) - 0x100000u) {
+    } else if (own_alloc_now() && len <= sizeof(g_backing_buf) - 0x100000u) {
         base = ((uintptr_t)g_backing_buf + 0xFFFFFu) & ~(uintptr_t)0xFFFFFu;
     } else {
         uintptr_t mask = g_sim_force_misaligned_flex ? 0x3FFFu : 0xFFFFu;
@@ -628,6 +632,36 @@ static int32_t sceKernelMunmap(void *addr, size_t len)
 
 static int32_t raw_sceVideoOutOpen(int32_t u, int32_t bus, int32_t idx, const void *p) { (void)u; (void)bus; (void)idx; (void)p; return 1; }
 static int32_t raw_sceVideoOutClose(int32_t h) { (void)h; return 0; }
+static int32_t g_handle = -1;   /* the game's VideoOut handle, as g_handle in main.c (the sim never opens a real one) */
+static volatile int g_st_fg_on = 0;   /* as g_st_fg_on in main.c (crisis entry breadcrumb) */
+typedef struct {
+    uint64_t count, processTime, tsc;
+    int64_t flipArg;
+    uint64_t submitTsc, reserved0;
+    int32_t gcQueueNum, flipPendingNum, currentBuffer;
+    uint32_t reserved1;
+} VoFlipStatus;
+static uint32_t g_sim_unregister_fail_left = 0;   /* transient 0x80290009 refusals before the unregister succeeds */
+static int32_t g_sim_unregister_last = 0;
+static int32_t sceVideoOutUnregisterBuffers(int32_t h, int32_t slot)
+{
+    (void)h;
+    (void)slot;
+    if (g_sim_unregister_fail_left > 0) {
+        g_sim_unregister_fail_left--;
+        g_sim_unregister_last = (int32_t)0x80290009u;
+        return g_sim_unregister_last;
+    }
+    g_sim_unregister_last = 0;
+    return 0;
+}
+static int32_t read_flip_status(int32_t h, VoFlipStatus *st)   /* raw status: clean game buffer, nothing pending */
+{
+    (void)h;
+    memset(st, 0, sizeof(*st));
+    st->count = 100;   /* currentBuffer 0: outside g_mbase..g_nbuf, scanout is on the game's own buffer */
+    return 0;
+}
 
 #define HOOK_CONTINUE(sym, fn_t, ...) raw_##sym(__VA_ARGS__)
 
@@ -689,6 +723,7 @@ static void reset_shave_state(void)
     g_shave_last_probe_len = 0;
     g_syn_phys_cursor = 0;
     g_flex_vmap_n = 0;
+    memset((void *)g_flex_vmap, 0, sizeof(g_flex_vmap));   // the plugin never lowers the count: a slot past it is empty
     memset(g_flex_gpu_slots, 0, sizeof(g_flex_gpu_slots));
     g_pbuf = NULL;
     g_pbuf_phys = 0;
@@ -700,6 +735,11 @@ static void reset_shave_state(void)
     g_af_main_t0_len = 0;
     g_af_t3_arenas = 0;
     g_af_preshave_len = 0;
+    g_crisis_release_busy = 0;
+    g_crisis_release_done = 0;
+    g_crisis_release_attempts = 0;
+    g_sim_unregister_fail_left = 0;
+    g_sim_unregister_last = 0;
 }
 
 static void apply_title_defaults_sim(const char *tid)
@@ -757,9 +797,9 @@ static void setup_plugin_load_early(size_t dm_sz, long pre_occ)
     reset_shave_state();
     if (pre_occ > 0) {
         long dummy = 0;
-        g_own_alloc++;
+        own_alloc_inc();
         raw_sceKernelAllocateDirectMemory(0, pre_occ, (size_t)pre_occ, 0x4000u, 0, &dummy);
-        g_own_alloc--;
+        own_alloc_dec();
         if ((pre_occ & 0x1FFFFFLL) != 0) {
             g_low_sub2mb_end = (pre_occ + 0x1FFFFFLL) & ~0x1FFFFFLL;
         }
@@ -769,12 +809,12 @@ static void setup_plugin_load_early(size_t dm_sz, long pre_occ)
     long top_e = (long)(dm_sz & ~(size_t)0x1FFFFFu);
     size_t want_pre = skip_gpu_work ? 0x800000u : 0x2000000u;
     long top_s = top_e - (long)want_pre;
-    g_own_alloc++;
+    own_alloc_inc();
     if (raw_sceKernelAllocateDirectMemory(top_s, top_e, want_pre, 0x200000u, 3, &g_pre_mem_phys) == 0) {
         raw_sceKernelMapDirectMemory(&g_pre_mem, want_pre, 0x33, 0, g_pre_mem_phys, 0x200000u);
         g_pre_size = want_pre;
     }
-    g_own_alloc--;
+    own_alloc_dec();
     if (skip_gpu_work) return;
     if (g_low_sub2mb_end > 0) {
         g_pre_gpu = alloc_dm_range(0, g_low_sub2mb_end, g_gpu_sz, g_gpu_sz, 0, &g_pre_gpu_phys);
@@ -962,14 +1002,14 @@ static void replay_register_buffers(int start_idx, int num_buf, uint32_t bw, uin
                         size_t range = sceKernelGetDirectMemorySize();
                         long top_e = (long)(range & ~(size_t)0x1FFFFFu);
                         long top_s = (top_e > (long)need2) ? (top_e - (long)need2) : 0L;
-                        g_own_alloc++;
+                        own_alloc_inc();
                         int r2 = (top_s > 0) ? sceKernelAllocateDirectMemory(top_s, top_e, need2, 0x200000u, 3, &m2_phys) : -1;
                         if (r2 != 0) r2 = sceKernelAllocateDirectMemory(0, (long)range, need2, 0x200000u, 3, &m2_phys);
                         if (r2 == 0) {
                             sceKernelMapDirectMemory(&m2_va, need2, 0x33, 0, m2_phys, 0x200000u);
                             if (m2_va) { nm2 = 2 - nm; m2_pin_phys = m2_phys; m2_pin_len = need2; }
                         }
-                        g_own_alloc--;
+                        own_alloc_dec();
                     }
                 }
                 nm += nm2;
@@ -1068,7 +1108,7 @@ def generate_cusa02299_pool_c(traces: list[dict]) -> list[str]:
             # block is occupied after the plugin_load placement instead; the simulator packs gpu and work in the other
             # order inside the same 2 MB page.
             f"        setup_plugin_load_early({hex(dm)}ULL, 0LL);",
-            "        { long lo = 0; g_own_alloc++; raw_sceKernelAllocateDirectMemory(0, " + hex(pre_occ) + "LL, " + hex(pre_occ) + "u, 0x4000u, 0, &lo); g_own_alloc--; }",
+            "        { long lo = 0; own_alloc_inc(); raw_sceKernelAllocateDirectMemory(0, " + hex(pre_occ) + "LL, " + hex(pre_occ) + "u, 0x4000u, 0, &lo); own_alloc_dec(); }",
             f'        ASSERT_MSG(g_pre_mem_phys == 0x139400000LL && g_pre_size == 0x2000000ULL && (g_pre_gpu_phys & ~0x1FFFFFLL) == 0x139200000LL && (g_pre_work_phys & ~0x1FFFFFLL) == 0x139200000LL, "{tag}", 1, g_pre_mem_phys);',
             f"        g_sim_flex_avail = {hex(flex)}u;",
             "        size_t flex_boot = g_sim_flex_avail;",
@@ -1443,6 +1483,50 @@ def generate_cusa00917_crash_order_c() -> list[str]:
     return lines
 
 
+# CUSA01967 (v2.36 hardware): post-boot type=0 align<=0x4000 len<=0x200000 chunks are self-limiting cache-pool
+# probes (hundreds of harmless 0x80020023 calls even with 0 VCFG DM held). Those probes must pass through naturally
+# keeping g_work and mbufs intact for 60fps FG, while any critical non-cache failure (>0x200000, align>0x4000, or
+# type!=0) still retains full Step 2 work hibernation + Step 4b crisis_release_mid_reserve protection.
+CRISIS_KEY = "CUSA01967_0x14aa00000_pr38"   # the #38 crisis trace; the merge left the plain key to an 8-event boot trace
+CRISIS_PREAMBLE = """        /* CUSA01967 runtime state (gpu_init ok at frame 120 on hardware), our late group registered as slot 1,
+         * transient 0x80290009 unregister refusal armed, and DM exhausted down to a <= 0x50000 scrap. */
+        g_gpu_state = 1;
+        g_handle = 1;
+        g_ext_attr_slot = 1;
+        g_sim_unregister_fail_left = 1;
+        {
+            long p = 0;
+            for (int gi = 0; gi < 4096; gi++) {
+                size_t av = dm_avail(0x4000u);
+                if (av <= 0x40000u) break;
+                size_t take = av - 0x40000u;
+                own_alloc_inc();
+                int32_t ar = raw_sceKernelAllocateDirectMemory(0LL, (long)sceKernelGetDirectMemorySize(), take, 0x4000u, 0, &p);
+                own_alloc_dec();
+                if (ar != 0) break;
+            }
+            ASSERT_MSG(dm_avail(0x4000u) <= 0x50000u, "CUSA01967_0x14aa00000_crisis", 900, dm_avail(0x4000u));
+        }"""
+CRISIS_POSTCHECKS = """        /* 1. All 0x80000 type=0 align=0x4000 cache probes returned ENOMEM without sacrificing g_work or mbufs */
+        ASSERT_MSG(g_pre_mem != NULL && g_pre_work != NULL && g_mbuf_state == 1 &&
+                   g_mem_hibernate_count == 0u && g_crisis_release_done == 0 && g_c01967_cache_skips > 0u,
+                   "CUSA01967_0x14aa00000_crisis", 949, g_mem_hibernate_count);
+        /* 2. A critical non-cache runtime failure (len=0x400000 > 0x200000) still fires Step 2 + Step 4b crisis
+         *    and recovers despite the transient 0x80290009 unregister refusal */
+        {
+            long cp = 0;
+            g_flips = 267u;
+            int32_t cr = sceKernelAllocateDirectMemory(0LL, 0x14aa00000LL, 0x400000ULL, 0x10000ULL, 0, &cp);
+            ASSERT_MSG(cr == 0, "CUSA01967_0x14aa00000_crisis", 950, (uint64_t)(uint32_t)cr);
+        }
+        ASSERT_MSG(g_mbuf_state == -1 && g_pre_mem == NULL && g_pre_work == NULL,
+                   "CUSA01967_0x14aa00000_crisis", 951, g_mbuf_state);
+        ASSERT_MSG(g_mem_hibernate_count >= 1u && g_crisis_release_done == 1 && g_crisis_release_attempts == 1 &&
+                   g_crisis_release_busy == 0 && g_ext_attr_slot == -1 && g_sim_unregister_last == 0,
+                   "CUSA01967_0x14aa00000_crisis", 952, g_mem_hibernate_count);
+        ASSERT_MSG(g_pre_gpu != NULL, "CUSA01967_0x14aa00000_crisis", 953, 0);"""
+
+
 def generate_trace_c(traces: list[dict]) -> str:
     lines: list[str] = [
         "int main(void) {",
@@ -1457,9 +1541,9 @@ def generate_trace_c(traces: list[dict]) -> str:
         g_sim_flex_avail = 0xF00000u;
         shrink_early_mem_to_ex(0x800000u, 1);
         long p_fill = 0;
-        g_own_alloc++;
+        own_alloc_inc();
         raw_sceKernelAllocateDirectMemory(0, 0x15ea00000LL, 0x2800000u, 0x200000u, 3, &p_fill);
-        g_own_alloc--;
+        own_alloc_dec();
         replay_register_buffers(0, 2, 1920u, 1080u, 1920u);
         ASSERT_MSG(g_mbuf_state == 1 && g_mbase == 2 && g_nbuf == 3 && IS_MID(2) && sim_on_our_buf(2), "CUSA10249_615a072258", 1, g_mbase);
         ASSERT_MSG(g_runtime_2buf == 1 && g_vq_on == 1 && g_pbuf != NULL && g_pbuf_ycocg == 1, "CUSA10249_615a072258", 2, g_pbuf_sz);
@@ -1760,6 +1844,8 @@ def generate_trace_c(traces: list[dict]) -> str:
         tid = tr["title_id"]
         dm_sz = tr["dm_size"]
         pre_occ = tr["pre_occupied_low"]
+        crisis = tkey == CRISIS_KEY
+        crisis_preamble_done = False
         lines.append(f"    /* Trace {idx + 1}: {tkey} (v{tr['log_version']}) */")
         lines.append("    {")
         lines.append(f"        g_sim_neo = {int(tr.get('neo', 1 if int(dm_sz, 16) > 0x137200000 else 0))};")
@@ -1777,6 +1863,8 @@ def generate_trace_c(traces: list[dict]) -> str:
             lines.append("        g_sim_flex_avail = 0xE00000u;")
         elif tkey == "CUSA13323_0x164a00000":
             lines.append("        g_sim_flex_avail = 0x2000000u;")
+        elif crisis:
+            lines.append("        g_sim_flex_avail = 0x140000u;")
         lines.append("        long id_phys[256]; size_t id_len[256];")
         lines.append("        memset(id_phys, 0, sizeof(id_phys)); memset(id_len, 0, sizeof(id_len));")
         for step_i, ev in enumerate(tr["events"]):
@@ -1817,12 +1905,20 @@ def generate_trace_c(traces: list[dict]) -> str:
                         lines.append(f"            id_phys[{aid}] = p; id_len[{aid}] = {elen}ULL;")
                     lines.append("        }")
                 else:
+                    if crisis and not crisis_preamble_done:
+                        crisis_preamble_done = True
+                        lines.append(CRISIS_PREAMBLE)
                     lines.append("        {")
                     lines.append("            long p = 0;")
                     lines.append(
                         f"            int32_t r = sceKernelAllocateDirectMemory({s}LL, {e}LL, {elen}ULL, {align}ULL, {mtype}, &p);"
                     )
-                    lines.append(f"            if (r == 0) sceKernelReleaseDirectMemory(p, {elen}ULL);")
+                    if crisis:
+                        # CUSA01967: 0x80000 type=0 align<=0x4000 cache probes pass through naturally as ENOMEM,
+                        # leaving g_work and mbufs intact for FG.
+                        lines.append(f'            ASSERT_MSG(r == (int32_t)0x80020023u, "{tkey}_crisis", {step_i}, (uint64_t)(uint32_t)r);')
+                    else:
+                        lines.append(f"            if (r == 0) sceKernelReleaseDirectMemory(p, {elen}ULL);")
                     lines.append("        }")
         if tid in ("CUSA07820", "CUSA00341", "CUSA07737"):
             # Only tail-only (synthetic) shaves, except the audio_fix pre-shave (exactly AUDIO_FIX_TAIL).
@@ -1847,6 +1943,8 @@ def generate_trace_c(traces: list[dict]) -> str:
             )
         if tkey == "CUSA13323_0x164a00000":
             lines.append(f'        ASSERT_MSG((g_pre_mem != NULL || dm_avail(0x200000u) >= 0x800000u) && g_pbuf == NULL && g_vq_on == 0 && g_dbg_alloc_fail == 0, "{tkey}", 997, g_dbg_alloc_fail);')
+        if crisis:
+            lines.append(CRISIS_POSTCHECKS)
         if tkey == "CUSA13323_0x13ca00000_cfg_s1_r1":   # field 184C6D: no room for early buffers -> late path, 2/2
             lines.append(f'        ASSERT_MSG(g_sim_reg_deferred == 1 && g_cfg.reg_mode == 2 && g_cfg.shave_mode == 2 && g_mbuf_state == 0, "{tkey}", 994, g_cfg.shave_mode);')
         if tkey == "CUSA13323_0x164a00000_cfg_s1_r1_synth":   # Pro pool: room left, reg_mode=1 kept
@@ -2013,7 +2111,8 @@ def build_and_run(traces: list[dict], stem: str, check: bool) -> subprocess.Comp
     full_c = re.sub(r"\b(\d+)L\b", r"\1LL", full_c)
     full_c = full_c.replace("unsigned long long", "uint64_t").replace("long long", "int64_t").replace("unsigned long", "uint64_t")
     full_c = re.sub(r"\blong\b", "int64_t", full_c)
-    source.write_text(full_c, encoding="utf-8")
+    full_c = re.sub(r'#define OWN_ALLOC_ON_OVERFLOW\(\)[^\n]*\n', '', full_c)
+    source.write_text(full_c.replace('#include "own_alloc.h"', REAL_OWN_ALLOC_C).replace("__REAL_OWN_ALLOC__", REAL_OWN_ALLOC_C), encoding="utf-8")
     llvm = pathlib.Path(cfg["llvm_bin"])
     subprocess.run(
         [

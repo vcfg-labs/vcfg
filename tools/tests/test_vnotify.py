@@ -5,7 +5,8 @@ A. queue: a message queued on any thread is sent by vn_io_tick only, at most one
    last sent / of a queued one are dropped; a full queue drops (counted); VN_CAND at most every 15 s; once-kinds once.
 B. texts: every kind formats to "VCFG: ..." in valid UTF-8, <= 80 characters, < VN_LEN bytes; long input is cut on a
    character boundary; the inert reasons map to the plain-word kinds (LOWMEM / FORMAT / HDR / 60FPS / RES / other).
-C. flag /data/bb_probe/notify "off" (any case): nothing is sent; no file / other text: on.
+C. flag /data/bb_probe/notify "off" (any case): nothing is sent; no file / other text: on. The inner steps of the vector search
+   (vn_log_only) go to the log only and hold nothing up; "all": on the screen too.
 D. static: the system call (NotifyStatic / sceKernelSendNotificationRequest) is reached only from vnotify.c vn_io_tick,
    called only from main.c io_thread; gv.c only queues (vn_event); NotifyStatic copies bounded (no strcpy / vsprintf).
 """
@@ -38,7 +39,7 @@ static uint64_t now_us = 1000000;
 uint64_t vn_now(void) { return now_us; }
 static char sent[32][VN_LEN]; static int nsent = 0;
 void vn_host_send(const char *t) { ASSERT(nsent < 32); strcpy(sent[nsent++], t); }
-static const char *flag = 0;
+static const char *flag = "all";
 int vn_host_flag(char *b, int cap) { if (!flag) return -1; int n = (int)strlen(flag); if (n > cap - 1) n = cap - 1; memcpy(b, flag, n); return n; }
 static int valid_utf8(const char *s)
 {
@@ -100,6 +101,14 @@ int main(void)
         n = vn_copy_utf8(o, 8, big);
         ASSERT(n == 6 && valid_utf8(o));
     }
+    {   /* MENU: started with frame generation off: where to switch it on; the menu that cannot be drawn */
+        char m[VN_LEN];
+        vn_format(m, sizeof(m), VN_INERT_OTHER, 0, 0, "HOLD L3 + R3");
+        ASSERT(strcmp(m, "VCFG: FG is off - hold L3 + R3 for the menu") == 0);
+        vn_format(m, sizeof(m), VN_NO_MENU, 0, 0, "its frames cannot be drawn on");
+        ASSERT(strcmp(m, "VCFG: no menu in this game (its frames cannot be drawn on) - use the launcher") == 0 && vn_utf8_chars(m) <= 80);
+        ASSERT(vn_once(VN_NO_MENU));
+    }
     ASSERT(vn_inert_kind("") == -1);
     ASSERT(vn_inert_kind("INERT: SAFE CANVAS LOWMEM") == VN_INERT_LOWMEM);
     ASSERT(vn_inert_kind("INERT: SAFE CANVAS FORMAT") == VN_INERT_FORMAT);
@@ -109,14 +118,16 @@ int main(void)
     ASSERT(vn_inert_kind("INERT: NO GNM FLIP") == VN_INERT_OTHER);
     {
         char lt[VN_LEN];
+        /* owner 2026-12-22 (AUTO-2): was "classic next launch"; the player is told what to do */
+#define NEXT "restart the game for FG (classic 2.36)"
         vn_format(lt, sizeof(lt), VN_LADDER_CLASSIC, 172, 0x80000000u, "CANVAS LOWMEM");
-        ASSERT(strstr(lt, "17.2 MB") && strstr(lt, "classic next launch") && vn_utf8_chars(lt) <= 80);
+        ASSERT(strstr(lt, "17.2 MB") && strstr(lt, NEXT) && vn_utf8_chars(lt) <= 80);
         vn_format(lt, sizeof(lt), VN_LADDER_CLASSIC, 0, 0x88740000u, "CANVAS HDR PQ");
-        ASSERT(strstr(lt, "HDR PQ") && strstr(lt, "0x88740000") && strstr(lt, "classic next launch") && vn_utf8_chars(lt) <= 80);
+        ASSERT(strstr(lt, "HDR PQ") && strstr(lt, "0x88740000") && strstr(lt, NEXT) && vn_utf8_chars(lt) <= 80);
         vn_format(lt, sizeof(lt), VN_LADDER_CLASSIC, 0, 0x80000000u, "CANVAS NEO");
-        ASSERT(strstr(lt, "PS4 Pro") && strstr(lt, "classic next launch") && vn_utf8_chars(lt) <= 80);
+        ASSERT(strstr(lt, "PS4 Pro") && strstr(lt, NEXT) && vn_utf8_chars(lt) <= 80);
         vn_format(lt, sizeof(lt), VN_LADDER_CLASSIC, 3840, 2160, "CANVAS RES");
-        ASSERT(strstr(lt, "3840x2160") && strstr(lt, "classic next launch") && vn_utf8_chars(lt) <= 80);
+        ASSERT(strstr(lt, "3840x2160") && strstr(lt, NEXT) && vn_utf8_chars(lt) <= 80);
         vn_format(lt, sizeof(lt), VN_LADDER_CLASSIC, 0, 0x80000000u, "PLUGIN_LOAD");
         ASSERT(strstr(lt, "classic 2.36") && vn_utf8_chars(lt) <= 80);
         vn_format(lt, sizeof(lt), VN_LADDER_CLASSIC, 1, 0x80000000u, "PLUGIN_LOAD");
@@ -153,8 +164,26 @@ int main(void)
     ASSERT(tick() == 1);
     printf("C flag 'off' (any case): nothing sent; 'on' / no file: sent\n");
 
+    /* C2: the inner steps of the search: said to the log, not shown, and the next message does not wait for them */
+    {
+        const uint32_t quiet[] = { VN_WALK_STUCK, VN_WALK_CHANGED, VN_CAND, VN_NONE_TIME, VN_NONE_CPU, VN_NONE_DEC };
+        uint32_t nq = 0; for (uint32_t k = 0; k < VN_KINDS; k++) nq += vn_log_only(k) != 0;
+        ASSERT(nq == sizeof(quiet) / sizeof(quiet[0]) && !vn_log_only(VN_SEARCH) && !vn_log_only(VN_TRUST) && !vn_log_only(VN_LOST) && !vn_log_only(VN_INERT_LOWMEM));
+        for (uint32_t i = 0; i < nq; i++) for (int all = 0; all < 2; all++) {
+            memset(&g_vn, 0, sizeof(g_vn)); g_vn_state = 0; flag = all ? "all" : 0; g_vn_fg = 0; g_vn_pend = 0;
+            now_us += 10000000; nsent = 0;
+            char m[VN_LEN];
+            vn_event(quiet[i], 8, 0); vn_event(VN_CONF, 0, 0);
+            ASSERT(vn_io_tick(now_us, m, sizeof(m)) == 1 && nsent == all && !strncmp(m, all ? "VCFG: " : "(log only) VCFG: ", all ? 6 : 17));
+            ASSERT(vn_io_tick(now_us, m, sizeof(m)) == !all && nsent == 1);
+            if (!all) ASSERT(strstr(sent[0], "confirmed"));
+        }
+        nsent = 0;
+        printf("C2 inner steps of the search: log only; with 'all' shown\n");
+    }
+
     /* E (betafix A): the FG gate. Search kinds wait for the frame-120 decision and are said only when FG is live */
-    memset(&g_vn, 0, sizeof(g_vn)); g_vn_state = 0; flag = 0; g_vn_fg = 0; g_vn_pend = 0;
+    memset(&g_vn, 0, sizeof(g_vn)); g_vn_state = 0; flag = "all"; g_vn_fg = 0; g_vn_pend = 0;
     vn_fg_hold(); ASSERT(vn_fg_state() == 1);
     vn_event(VN_SEARCH, 0, 0); vn_event(VN_CAND, 960, 540);
     ASSERT(g_vn.head == g_vn.tail);                       /* held, not queued */
@@ -241,7 +270,8 @@ def part_d() -> None:
     assert "vn_fg_hold();" in main and "g_fg_decided, 1, __ATOMIC_RELEASE" in main
     assert re.search(r"vn_event\(VN_LADDER_CV_POOL, [^;]*g_mem_tight", main), "pool text must carry the memory check"
     assert "g_memo_boots = classic_memo_boots(" in main and "has_memo = g_memo_boots ? classic_memo_read(" in main
-    assert "if (g_ladder_wrote_memo && g_memo_boots)" in main, "'classic next launch' only when the next launch reads the memo"
+    assert main.count("if (g_ladder_wrote_memo && g_memo_boots)") == 2 and main.count("memo_next = ") == 3, \
+        "'restart the game for FG' only when the next launch reads the memo (at 30 and at 60 fps)"
     print("F main.c: FG gate fed by fg_live_now in io_thread; pool text from g_mem_tight; memo forecast = plugin_load rule")
 
 

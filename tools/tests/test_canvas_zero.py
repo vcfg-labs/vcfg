@@ -17,7 +17,7 @@ import numpy as np
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / "classic" / "canvas"))
 
-from emit import BUFFER_BASE, EMITTERS, IR, TEXTURES  # noqa: E402
+from emit import BUFFER_BASE, FLAGS, EMITTERS, IR, TEXTURES  # noqa: E402
 from graph import FULL_H, FULL_W, allocate, make_graph  # noqa: E402
 
 
@@ -332,13 +332,13 @@ class Gfx700IRWorkgroupVM:
         m = re.match(r"bitcast i16 ([^ ]+) to half", rhs)
         if m:
             return val(m.group(1)).astype(np.uint16).view(np.float16)
-        m = re.match(r"icmp (ult|eq) i32 ([^,]+),(.+)", rhs)
+        m = re.match(r"icmp (ult|eq|ne) i32 ([^,]+),(.+)", rhs)
         if m:
             op, a_t, b_t = m.groups()
             a, b = val(a_t), val(b_t)
             if op == "ult":
                 return a.astype(np.uint32) < b.astype(np.uint32)
-            return a == b
+            return a == b if op == "eq" else a != b
         m = re.match(r"fcmp (oeq|une|ogt) float ([^,]+),(.+)", rhs)
         if m:
             op, a_t, b_t = m.groups()
@@ -400,6 +400,10 @@ class Gfx700IRWorkgroupVM:
             vec = np.zeros((4, 64), dtype=np.float32) if base_t in ("poison", "undef") else env[base_t].copy()
             vec[int(c_t)] = val(v_t)
             return vec
+        m = re.match(r"extractelement <4 x i32> (%d\d+),i32 (\d+)", rhs)
+        if m:   # 36c863f: lk_mix reads word 2 of the FLAGS descriptor (stale evidence after a cheaper tier); 0 by default
+            assert desc_map[m.group(1)] == FLAGS, desc_map[m.group(1)]
+            return np.full(64, storage.get("flags", (0, 0, 0, 0))[int(m.group(2))], np.int32)
         raise ValueError(f"Unhandled IR RHS: {rhs}")
 
 
@@ -452,7 +456,7 @@ class TestCanvasZeroIR(unittest.TestCase):
             EMITTERS[step["kind"]](ir, step)
             cls.vms[name] = Gfx700IRWorkgroupVM(ir.finish(), cls.buffers, cls.idx, TEXTURES)
 
-    def scene(self, evidence):
+    def scene(self, evidence, flags=(0, 0, 0, 0)):
         """Still head under a moving field, foliage moving with its field, flat sky, a 2-cell still line
         inside foliage that moves by 3 cells. Runs lk_features, lk_mix and zero_q on the corner."""
         rng = np.random.default_rng(39)
@@ -480,7 +484,7 @@ class TestCanvasZeroIR(unittest.TestCase):
         flow[0, 0:10, 24:54] = -1.5 * q          # foliage around the line moves by 3 cells
         flow[2, 0:10, 24:54] = 1.5 * q
         storage = {
-            "a4": a4, "b4": b4, "reset_flag": np.zeros(3, np.float32),
+            "flags": flags, "a4": a4, "b4": b4, "reset_flag": np.zeros(3, np.float32),
             "ga4": np.zeros((4, QH, QW), np.float16), "gb4": np.zeros((4, QH, QW), np.float16),
             "zero_cost4": np.zeros((4, QH, QW), np.float16),
             "zero_evidence4": np.full((1, QH, QW), evidence, np.float16),
@@ -537,9 +541,16 @@ class TestCanvasZeroIR(unittest.TestCase):
         g = {"a": A, "b": B, "mid": np.zeros((4, FULL_H, FULL_W), np.float32), "corrected": corrected,
              "mask": np.full((1, 128, 256), 0.5, np.float32), "hud": hud, "reset_flag": np.zeros(3, np.float32),
              "zero": np.full((1, QH, QW), 0.6, np.float32)}
-        self.vms["screen_gather"].run_workgroup((8 * FULL_W) // 64, 0, g)
+        self.vms["screen_gather"].run_workgroup(1 * (FULL_W // 8) + 1, 0, g)      # squares of 8x8 (emit.py init): the one that begins at (8, 8)
         expected = A[:, 8, 8] + (0.5 * (A[:, 8, 8] + B[:, 8, 8]) - A[:, 8, 8]) * 0.6
         np.testing.assert_allclose(g["mid"][:3, 8, 8], expected, atol=1e-5)
+
+    def test_02a_stale_evidence_after_a_cheaper_tier(self):
+        """36c863f: with bit 1 of flag word 2 lk_mix drops the evidence of a pair the tier did not measure."""
+        self.assertGreater(float(self.scene(1.0)["zero_weight"][0, 6:11, 6:11].min()), 0.5)   # measured: it fires
+        storage = self.scene(1.0, flags=(0, 0, 2, 0))
+        self.assertEqual(float(np.abs(storage["zero_cost4"][3, :24, :104]).max()), 0.0)
+        self.assertEqual(float(storage["zero_weight"][0, :16, :96].max()), 0.0)
 
     def test_02b_reset_clears_zero_weight_on_cold_hitch_cut_pause(self):
         """On pause (1), cut (2) and cold/hitch (3) zero_q writes 0 to the weight and the evidence,
@@ -562,7 +573,8 @@ class TestCanvasZeroIR(unittest.TestCase):
                  "corrected": np.zeros((4, QH, QW), np.float32), "mask": np.full((1, 128, 256), 0.5, np.float32),
                  "hud": np.zeros((4, QH, QW), np.float32), "reset_flag": np.array([reason, 0.0, 0.0], np.float32),
                  "zero": storage["zero_weight"]}
-            self.vms["screen_gather"].run_workgroup(0, 0, g)
+            for gx in range(8):      # squares of 8x8: the first 64 pixels of the first row
+                self.vms["screen_gather"].run_workgroup(gx, 0, g)
             np.testing.assert_allclose(g["mid"][:3, 0, 0:64], B[:, 0, 0:64], atol=0.0)
 
 

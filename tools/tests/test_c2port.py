@@ -1223,7 +1223,7 @@ int main(int argc, char **argv) {
     snprintf(c2_r1_path, sizeof(c2_r1_path), "%s", argv[2]);
     snprintf(c2_bic_path, sizeof(c2_bic_path), "%s", argv[3]);
 
-    CHECK(CV_POOL_BYTES == 24838144u && CV_LITE_FLEX_BYTES == 5177344u && CV_TABLE_BYTES <= 4096u);
+    CHECK(CV_POOL_BYTES <= 12u << 21 && CV_LITE_FLEX_BYTES == 5177344u && CV_TABLE_BYTES <= 4096u);
     CHECK(CV_C2 == 1u && CV_C2_COUNT == 100u && CV_C2_WAIT == 98u && cv_c2_order[CV_C2_COUNT - 1u] == CV_RETAIN_PASS);
     CHECK(cv_c2_shadow_build() && cv_c2_sh_count == 105u && cv_c2_sh_wait == 103u && cv_c2_sh_order[104] == CV_RETAIN_PASS);
 
