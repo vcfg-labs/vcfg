@@ -4,7 +4,9 @@
 // 64 KB are then committed to and taken from reserved addresses (sceKernelMemoryPoolCommit, Decommit, Batch), and none of our
 // hooks sees it. If that is so, a scan-out for us could be committed out of the same pool like one of the title's own.
 // READ ONLY: asks the system (VirtualQuery, DirectMemoryQuery, GetBlockStats) and looks for the title's imports. Nothing is
-// allocated, reserved, committed, hooked or written but the log. Off unless /data/bb_probe/mempool_probe exists ("0" = off).
+// allocated, reserved, committed, hooked or written but the log. On with the file /data/bb_probe/mempool_probe ("0" = off).
+// Without the file: one walk and the display buffers, once, in a title that has no DirectMemory left when the plugin loads. 15 of the 39 titles
+// without room for the canvas are of that kind (testers' logs of 2026-12-24), and 8 MB are all they lack; no log says yet whether it is a pool.
 // io thread. All of it goes to boot-<title>.txt, lines "MEMPOOL ..".
 #pragma once
 /* mpp core (pure: tools/tests/test_mempool_probe.py) */
@@ -146,7 +148,7 @@ static void mpp_look(void)   // the address space once; about 2 us for each regi
     uint64_t t0 = sceKernelGetProcessTime();
     mpp_walk(mpp_ps4_vq, MPP_WALK_MAX, &w);
     uint64_t us = sceKernelGetProcessTime() - t0;
-    int rc = mpp_stats(&s);
+    int rc = g_mpp.on ? mpp_stats(&s) : -1;
     STAGE("MEMPOOL map: %u regions%s in %llu us: pooled %llu MB committed + %llu MB only reserved; direct %llu MB, flexible %llu MB",
           w.regions, w.complete ? "" : " (NOT complete)", (unsigned long long)us, (unsigned long long)(w.pool_committed >> 20),
           (unsigned long long)(w.pool_reserved >> 20), (unsigned long long)(w.direct >> 20), (unsigned long long)(w.flexible >> 20));
@@ -154,13 +156,19 @@ static void mpp_look(void)   // the address space once; about 2 us for each regi
         STAGE("MEMPOOL map 0x%llx..0x%llx: %llu KB committed in %u parts, %llu MB reserved, type %d%s prot 0x%x", (unsigned long long)w.w[i].lo,
               (unsigned long long)w.w[i].hi, (unsigned long long)(w.w[i].committed >> 10), w.w[i].parts,
               (unsigned long long)(w.w[i].reserved >> 20), w.w[i].type, w.w[i].type == -2 ? " (several)" : "", (unsigned)w.w[i].prot);
-    STAGE("MEMPOOL blocks: 0x%08x free %d flushed + %d cached, used %d + %d (64 KB each): free %u MB; %s the map", (unsigned)rc, s.free_flushed,
+    if (g_mpp.on) STAGE("MEMPOOL blocks: 0x%08x free %d flushed + %d cached, used %d + %d (64 KB each): free %u MB; %s the map", (unsigned)rc, s.free_flushed,
           s.free_cached, s.used_flushed, s.used_cached, rc ? 0u : mpp_free_mb(&s), !rc && mpp_agree(&s, w.pool_committed) ? "AGREES with" : "does NOT agree with");
 }
 
 static void mpp_io_tick(uint64_t now)
 {
     if (!g_mpp.on || g_flips + g_vo_submit_flips < MPP_FIRST || now < g_mpp.next) return;
+    if (g_mpp.on == 2) {   // the answer to one question
+        g_mpp.on = 0;
+        mpp_buffers();
+        mpp_look();
+        return;
+    }
     g_mpp.next = now + 500000ull;
     if (!g_mpp.walks) {
         mpp_functions();
@@ -196,7 +204,11 @@ static void mpp_io_tick(uint64_t now)
 static void mpp_boot(void)   // plugin_load
 {
     static char t[16];
-    if (!flag_fd_text(sceKernelOpen(LOG_DIR "/mempool_probe", 0, 0), t, sizeof(t)) || t[0] == '0') return;
+    if (!flag_fd_text(sceKernelOpen(LOG_DIR "/mempool_probe", 0, 0), t, sizeof(t))) {
+        if (g_vs.dm_free < 2) g_mpp.on = 2;
+        return;
+    }
+    if (t[0] == '0') return;
     g_mpp.on = 1;
     STAGE("MEMPOOL: on, read only, from frame %u", MPP_FIRST);
 }
