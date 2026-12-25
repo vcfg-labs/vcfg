@@ -66,7 +66,7 @@ int main(void)
     lay(FHD, 0x1000000, 0x1000000); tail_pooled = 1; CHECK(!tail_find(FHD)); tail_pooled = 0; tail_direct = 0; CHECK(!tail_find(FHD)); tail_direct = 1; tail_prot = 3; CHECK(!tail_find(FHD));
     lay(FHD, 0x1000000, 0x1000000); gone = 1; CHECK(!tail_find(FHD)); gone = 0; g_ngame = 1; CHECK(!tail_find(FHD)); g_ngame = 2;   /* no twin */
     lay(0x1FA4000, 0x4000000, 0x4000000); CHECK(tail_find(0x1FA4000) == 0x4004000000ull + 0x4000000 - 0x1FB0000);
-    CHECK(tail_on()); flag = 0; CHECK(!tail_on()); flag = 2; CHECK(!tail_on()); flag = 1; g_is_neo = 1; CHECK(!tail_on()); g_is_neo = 0;
+    CHECK(tail_on()); flag = 0; CHECK(!tail_on()); flag = 2; CHECK(!tail_on()); flag = 1;
     lay(FHD, 0x1000000, 0x1000000); one_block = 1; CHECK(!tail_find(FHD)); one_block = 0; lay(FHD, 0x40000000, 0x40000000); CHECK(!tail_find(FHD));                               /* both in one large block: the heap is behind them */
     lay(FHD, 0x1000000, 0x1000000); longer = 0x20000; CHECK(!tail_find(FHD)); longer = 0;                                /* not alike */
     lay(FHD, 0x1000000, 0x1000000); g_tail_scan = tail_find(FHD) != 0; for (uint64_t t = 1; t < 100; t++) tail_io(t * 1000000); CHECK(!cv_fault && !lost[0] && tail_on());
@@ -105,6 +105,8 @@ def main() -> int:
             fail = True
     for ok, what in ((re.search(r"g_np_mem = 1;", MAIN) and "g_cv_np_scan = t; g_tail_scan = 1;" in MAIN, "taken as a picture that is not ours to release"),
                      ("if (g_tail_scan) { g_tail_scan = 0; tail_lost(" in MAIN, "a refusal costs this title only"),
+                     (MAIN.index("if (!m && !g_canvas_mode && !g_scan_lin && dm_avail(0x200000) < one && tail_on()) {") < MAIN.index('safe_refuse("NO DISPLAY MEM");'), "the classic path asks before it refuses"),
+                     ("!in.have_reserve && !g_is_neo && one != CV_720_SURFACE && tail_on()" in MAIN, "the canvas on a base console only"),
                      ("tail_io(sceKernelGetProcessTime());" in MAIN, "the twin is watched"),
                      (MAIN.index("tail_find(one) : 0;") < MAIN.index("form = np_fit_scan(pl, &in, va, size, one);"), "before the pool scan-out"),
                      (not re.search(r"Munmap|ReleaseDirect|memset\(\(void|MapDirect", HDR), "the title's memory is never changed or given back")):

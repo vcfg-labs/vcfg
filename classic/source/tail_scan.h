@@ -3,7 +3,9 @@
 // it (0x80290013), and 8 MB are all that is missing. They map a display buffer in a block of its own that is larger than the picture: 32.36 MB lie
 // behind each 4K buffer of CUSA23978 (type 3, prot 0x33, PS4 Pro, 2026-12-25), 8.09 MB behind a 1080p one where they stand 16 MB apart (some 14
 // titles in a week of testers' logs, not looked at yet).
-//  * Asked at frame 120, only where the whole canvas is in the pool and the title has no memory for the picture (canvas_np_choose, main.c).
+//  * CUSA23978, seven minutes, a level loaded and walked (a tester, 2026-12-25): only the first 0x50000 bytes behind each buffer are used, always the same.
+//  * Asked at frame 120, where the title has no memory for the picture: with the whole canvas in the pool on a base console (canvas_np_choose, main.c),
+//    and on the classic path before it refuses with NO DISPLAY MEM (safe_try_activate; the way of a PS4 Pro).
 //  * The END of the block behind the last display buffer, on the 64 KB grid: the start holds the padding of the tiled picture and what belongs to it.
 //    The block has to be one of its own: less than a second picture behind the first, and the same behind every buffer. Two buffers in one large block
 //    have the title's heap behind them, not a spare end (review of 2026-12-25). Every page has to be 0, and so has the same place behind the twin.
@@ -30,7 +32,7 @@ static void tail_lost_path(char *p, size_t n) { snprintf(p, n, LOG_DIR "/tailsca
 static int tail_on(void)
 {
     char p[64], t[96];
-    if (g_is_neo > 0 || !flag_fd_text(sceKernelOpen(LOG_DIR "/tail_scan", 0, 0), t, sizeof(t)) || t[0] == '0') return 0;
+    if (!flag_fd_text(sceKernelOpen(LOG_DIR "/tail_scan", 0, 0), t, sizeof(t)) || t[0] == '0') return 0;
     tail_lost_path(p, sizeof(p));
     return !(flag_fd_text(sceKernelOpen(p, 0, 0), t, sizeof(t)) && mark_holds(t, VCFG_TRACE_VERSION));
 }

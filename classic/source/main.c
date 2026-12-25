@@ -7903,6 +7903,16 @@ static void safe_try_activate(uint32_t handle)
             g_mid1080_bw = g_bw; g_mid1080_bh = g_bh;
         }
     }
+#ifdef VCFG_NETPOOL
+    if (!m && !g_canvas_mode && !g_scan_lin && dm_avail(0x200000) < one && tail_on()) {   // tail_scan.h: behind the title's own display buffer
+        const uint64_t t = tail_find(one);
+        if (t) {
+            m = (uint8_t *)(uintptr_t)t; nm = 1;
+            g_cv_np_scan = t; g_np_mem = 1; g_tail_scan = 1; g_mem_tight = 1;
+        }
+        STAGE("TAILSCAN classic: picture 0x%zx, largest free 2M=0x%zx -> %p%s", one, dm_avail(0x200000), (void *)m, m ? "" : ", no room");
+    }
+#endif
     if (!m) {
         if (g_auto_canvas && g_ladder_canvas_boot && g_canvas_mode) {
             if (!g_cv_fail_tag[0]) ladder_record_cv_shortfall(scan_surface_stride(), "CANVAS LOWMEM");
