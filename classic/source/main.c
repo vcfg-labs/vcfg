@@ -8389,6 +8389,9 @@ static void cc_mon_vblank_latency(uint64_t vb_t)
 // Monitor window (2 s), debug log on: wake-ups per second of each plugin thread, their CPU and the game process's CPU,
 // the pacer's spin and release error, the shallow queue's polls, the flight recorder's and klog's writes, the cuts on
 // and the game's own time per frame. The same line with and without a cut file compares it in the same scene.
+#if VCFG_DEV_REMOTE
+static uint64_t g_iop_t, g_iop[16];   // io_thread, IOP()
+#endif
 static void cc_window_log(uint64_t dt_us)
 {
     static uint64_t last_mon, last_io, last_pad, last_proc, last_prof, last_tr_bytes;
@@ -8418,6 +8421,22 @@ static void cc_window_log(uint64_t dt_us)
             (double)spin * k, pn ? (double)psum / pn : 0.0, pmax, pn, cc_per_s(shq, dt_us),
             trf - last_tr_flushes, cc_per_s(trb - last_tr_bytes, dt_us), cc_per_s(lines, dt_us), cc_per_s(kb, dt_us),
             g_cc_monev, g_cc_iolazy, g_cc_nospin, g_tr_lite, g_cc_quiet, (unsigned)g_cc_clk_rc, g_cpu_ema_us / 1000.0);
+#if VCFG_DEV_REMOTE
+        {
+            static const char *const nm[16] = { "sleep", "log trace", "hz menu", "opt status", "warm session", "dev", "mids gvlook", "scale reserve uncap", "own pool", "probes",
+                                                "gv", "switches", "governor c236", "canvas flags", "notify profile", "watch config rest" };
+            static uint64_t last[16];
+            char t[512];
+            size_t n = 0;
+            for (int i = 1; i < 16; i++) {
+                const uint64_t v = g_iop[i];
+                n += (size_t)snprintf(t + n, sizeof(t) - n, " %s %.0f", nm[i], g_freq ? (double)(v - last[i]) * 1000000.0 / (double)g_freq * 1000000.0 / (double)dt_us : 0.0);
+                last[i] = v;
+                if (n >= sizeof(t)) break;
+            }
+            lgd("IO parts us/s:%s\n", t);
+        }
+#endif
         // DirectMemory headroom trend, ~10 s cadence (queries only, never an allocation): shows on hardware whether the
         // mid reserve + g_work + a streaming margin ever free up again after a crisis release (PR #38, CUSA01967).
         static unsigned dm_log_div;
@@ -10393,6 +10412,12 @@ static void neo_flip(void);
 #if VCFG_DEV_REMOTE
 static void wm_tick(uint64_t now);      // waitmap.h
 #endif
+// Dev builds: where the io thread's time goes, part by part, once a window ("IO parts", under the CPU plugin line). Wall time by the counter.
+#if VCFG_DEV_REMOTE
+#define IOP(k) do { const uint64_t t_ = sceKernelGetProcessTimeCounter(); g_iop[k] += t_ - g_iop_t; g_iop_t = t_; } while (0)
+#else
+#define IOP(k) ((void)0)
+#endif
 static void *io_thread(void *arg)
 {
     (void)arg;
@@ -10403,6 +10428,7 @@ static void *io_thread(void *arg)
     for (;;) {
         sceKernelUsleep(cc_io_sleep_us(g_cc_iolazy, busy || g_cfg.game_vectors));   // 2 ms; iolazy 10 ms while idle
         g_cc_io_wakes++;
+        IOP(0);
         busy = 0;
         beta_exp_io_tick(sceKernelGetProcessTime(), g_flips + g_vo_submit_flips);   // BETAHEAL flip watchdog (before the gate)
         if (__atomic_exchange_n(&g_io_gate, 1u, __ATOMIC_ACQUIRE)) continue;
@@ -10421,14 +10447,18 @@ static void *io_thread(void *arg)
                 else g_ft_r += 15u;
             }
         }
+        IOP(1);
         bench_io_tick();
         hz_flush_confirm_save_io();
         hz_io_tick(sceKernelGetProcessTime());
         menu_save_io(sceKernelGetProcessTime());   // after hz_io_tick: a new output rate is asked about before anything is written
         menu_restart_io(sceKernelGetProcessTime());   // menu_restart.h: cross on a row that wants a new start
+        IOP(2);
         opt_status_tick(sceKernelGetProcessTime());
+        IOP(3);
         warm_tick(sceKernelGetProcessTime());   // WARM OFF: generation runs well in this title
         vs_io_tick(sceKernelGetProcessTime(), ses_collect);   // session summary: at once, then every 30 s
+        IOP(4);
         REM_IO_TICK(sceKernelGetProcessTime());   // dev builds only: LOG_DIR/remote.txt (rec / stop / play / quit)
 #if VCFG_DEV_REMOTE
         upsrep_dump_io(sceKernelGetProcessTime());   // ups_report.h (dev): LOG_DIR/ups_dump writes the shown buffer once
@@ -10436,16 +10466,20 @@ static void *io_thread(void *arg)
         dgp_io(sceKernelGetProcessTime());           // draw_guard_ps4.h (dev): what the guard found
         lpk_io(sceKernelGetProcessTime());           // live_poke.h (dev): LOG_DIR/live_poke, once a second
 #endif
+        IOP(5);
         ml_io_tick(sceKernelGetProcessTime());   // mids_live.h: the buffers x3 / x4 need, taken while the game runs
         gv_look_io(sceKernelGetProcessTime(), ua_looking(rm_looking()));   // gvlook.h: frames for the verdict of a render mode or "Unlock FPS" start
+        IOP(6);
         rs_io_tick(sceKernelGetProcessTime());   // render_scale.h, once a second: the verdict of a render mode start, Unreal 4's percentage
         cr_io(sceKernelGetProcessTime());        // canvas_reserve.h: has the game run for a minute with less memory?
         uc_io_tick(sceKernelGetProcessTime());   // uncap.h: the game's own frame limit (flag LOG_DIR/uncap)
         neo_io_tick(sceKernelGetProcessTime());  // neomap.h: the places that ask "is this a Pro?" (flag LOG_DIR/neomap)
+        IOP(7);
 #ifdef VCFG_NETPOOL
         own_watch(sceKernelGetProcessTime());    // sysflex.h: what an own pool leaves the game
         np_late(&g_np_ops, sceKernelGetProcessTime());   // netpool.h: a creator that starts after the wait for it
 #endif
+        IOP(8);
         mpp_io_tick(sceKernelGetProcessTime());  // mempool_probe.h: the counts of the game's memory pool (flag LOG_DIR/mempool_probe)
         ua_io_tick(sceKernelGetProcessTime());   // uncap_auto.h, once a second: the game's own rate, the verdict of a start that lifts its limit
 #if VCFG_DEV_REMOTE
@@ -10457,6 +10491,7 @@ static void *io_thread(void *arg)
 #ifdef VCFG_NETPOOL
         np_loader_notice();
 #endif
+        IOP(9);
         if (g_inject_on == 8 || gv_scan_only_on()) {
             // canvas: no depth / vector scans while the canvas cannot use them (review item 5)
             if (g_canvas_mode && g_inject_on == 8) gv_probe_idle(!g_cfg.cv_gv || cv_fault == 1 || g_fg_off || native60_blocks_fg());
@@ -10496,12 +10531,14 @@ static void *io_thread(void *arg)
         }
         // C236T2: a frame could run on the 2.36 tier and the tier has no work (the first one, or the canvas pool came back
         // after a hibernation): taken from the netpool block or FlexibleMemory, here and not on the submit path
+        IOP(10);
         if (g_canvas_mode) cv_gov_pin_io();   // test switch /data/bb_probe/govpin (the governor held on tier 0)
         cv_gov_lock_fps = player_lock() < FPS_LOCK_MAX ? (uint32_t)player_lock() : 0u;   // GOVGOAL: the rate the pairs are paced to
         pacefix_io();                         // test switch /data/bb_probe/pacefix (post-submit vblank pacing)
         free60_io();                          // switch /data/bb_probe/free60 (free60.h)
         slotplan_io();                        // switch /data/bb_probe/slotplan (the slot planner, multiplier Auto)
         ups_io(sceKernelGetProcessTime());    // switch /data/bb_probe/upscale (upscale.h)
+        IOP(11);
         if (g_canvas_mode) {   // GOVBUSY: the busy-skip rule switched FG off (the FG-off notice, once per session)
             static uint32_t s_busy_off_seen, s_depth_off_seen;
             static int s_busy_memo;
@@ -10565,6 +10602,7 @@ static void *io_thread(void *arg)
         // c236fix: the live A/B toggle of the tier's arbiter (/data/bb_probe/c236tr), every 2 s
         if (g_canvas_mode && __atomic_load_n(&g_cv_c236, __ATOMIC_ACQUIRE) != 0) cv_c236_tr_io();
 #endif
+        IOP(12);
 #if CV_MV_FG && defined(CV_GFLAGS2)
         if (g_canvas_mode && gv_mvfg_on()) canvas_flags_io();
 #endif
@@ -10577,6 +10615,7 @@ static void *io_thread(void *arg)
         if (g_canvas_mode && __atomic_exchange_n(&g_vov_req, 0, __ATOMIC_ACQ_REL)) {
             if (cv_osd_pipeline_ok()) (void)vov_ready();
         }
+        IOP(13);
         poll_n++;
         uint64_t io_now = sceKernelGetProcessTime();
         {   // notify: FG inert -> one message per reason kind; queued messages go out from this thread only (never the
@@ -10622,6 +10661,7 @@ static void *io_thread(void *arg)
                 }
             }
         }
+        IOP(14);
         {   // crashfix: recovered probe-guard faults (addr, RIP, tid), each logged once, the first VCFG_PROBE_NREC only
             static unsigned pg_cur = 0;
             char pgl[400];
@@ -10713,6 +10753,7 @@ static void *io_thread(void *arg)
         // updnotice.h: at most one manifest GET per 24 h, after 3 min of play, this thread only. Outside g_io_gate:
         // the network call can take seconds and late60_flip_step on the game's flip thread waits on that gate.
         un_io_tick(io_now);
+        IOP(15);
     }
     return NULL;
 }
