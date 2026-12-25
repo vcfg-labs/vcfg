@@ -897,7 +897,7 @@ static int np_same_title(const char *a, const char *b) {{
     return strcmp(a, b) == 0 || vcfg_in_family(a, b);
 }}
 {np_strike}
-static void rm_blame(void) {{}} static long long rm_crash_sig(void) {{ return 0; }}   /* render_mode.h, for canvas_reserve.h (its own test: test_canvas_reserve.py) */
+static void rm_blame(void) {{}}   /* render_mode.h, for canvas_reserve.h (its own test: test_canvas_reserve.py) */
 {late_names(np_core, ("g_np_fb", "static int g_np_fb = 0;"), ("np_lost", "static int np_lost(void) {{ return 0; }}"))}
 static void np_rearm(void) {{ g_np_started_once = 0; }}
 static volatile int cv_gov_hfr60_on;

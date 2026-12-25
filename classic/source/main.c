@@ -17650,7 +17650,7 @@ s32 attr_public __attribute__((force_align_arg_pointer)) plugin_load(s32 argc, c
                           g_title_id);
                 }
             }
-            cr_boot(!ss_passive && fp != FGP_CLASSIC);
+            g_cr_may = !ss_passive && fp != FGP_CLASSIC;
             int memo = g_ss_enabled ? ss_memo_read() : 0;
             // a Pro never takes the reserve: there every failed start counts, as before
             int ss_fail = g_is_neo > 0 ? g_ss_prev_fail : g_ss_prev_took;
@@ -18117,6 +18117,7 @@ s32 attr_public __attribute__((force_align_arg_pointer)) plugin_load(s32 argc, c
     neo_boot();  // LOG_DIR/neomap or LOG_DIR/uncap "neo <k>" only (neomap.h)
     if (!g_bench_enabled) mpp_boot();   // LOG_DIR/mempool_probe only, read only (mempool_probe.h)
     ua_boot();   // uncap_auto = 1 only (uncap_auto.h): after the three above, it leaves the start to them
+    cr_boot();   // canvas_reserve.h: the file canvres-<TITLE>.txt only; after rs_boot and ua_boot, it waits while something of theirs is on trial
     padhook_install();   // pad_keep.h: next to the other hooks, before the game reads the pad
 #if VCFG_DEV_REMOTE
     voev_install();      // dev build with LOG_DIR/voev or LOG_DIR/voev_<CUSA> only: the game's video-out events (avtrace_voev.h)

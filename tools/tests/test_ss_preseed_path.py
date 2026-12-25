@@ -60,7 +60,7 @@ static void STAGE(const char *f, ...)
 static struct { char path[64]; char c, s[96]; int64_t t; int used; } vf[16];
 static int64_t now;
 static int deny_stamp;
-typedef struct { struct { int64_t tv_sec, tv_nsec; } st_mtim; } Ps4Stat;
+typedef struct { struct { int64_t tv_sec, tv_nsec; } st_mtim; int64_t st_size; } Ps4Stat;
 static int vf_find(const char *p) { for (int i = 0; i < 16; i++) if (vf[i].used && !strcmp(vf[i].path, p)) return i; return -1; }
 static int sceKernelOpen(const char *p, int fl, int mode)
 {
@@ -94,7 +94,7 @@ static const char *ver = "2.37";
 #define SS_RESERVE 0x800000u
 static int g_cv_res_memo, g_rm_blamed, g_rm_trying, g_ua_trying, g_cr_trying; static uint32_t g_avail_reserve_n, g_cv_boot_reserve_n;   /* its own test: test_canvas_reserve.py */
 static int sceKernelFsync(int fd) { (void)fd; return 0; }
-static uint32_t g_vo_submit_flips; static void rm_blame(void) {} static long long rm_crash_sig(void) { return 0; }
+static uint32_t g_vo_submit_flips; static void rm_blame(void) {} static long long beta_crash_sig(int p, long long s, long long z) { return p ? s : 0; }
 #define lg(...) ((void)0)
 static int sceKernelRename(const char *a, const char *b) { (void)a; (void)b; return -1; }
 #define CV_BOOT_RESERVE 0x2000000u
