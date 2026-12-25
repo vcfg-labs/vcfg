@@ -538,6 +538,14 @@ static void crash_load_modules(void)
             g_crash_mods[k].end1  = g_crash_mods[k].base1 + mi.segmentInfo[1].size;
         }
     }
+    // Another plugin that changes the same frames is loaded in this game (GnmScale: 98 of 351 titles in the testers' logs, 8 to 40 MB of the game's
+    // DirectMemory). A log line only: such a session says nothing about VCFG alone.
+    static int said;
+    for (int i = 0; i < g_crash_nmods && !said; i++) {
+        if (strncmp(g_crash_mods[i].name, "gnmscale", 8)) continue;
+        said = 1;
+        STAGE("OTHER PLUGIN: %s is loaded in this game too, it changes the same frames and takes DirectMemory", g_crash_mods[i].name);
+    }
 }
 
 static int is_third_party_prx_name(const char *name)
