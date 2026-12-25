@@ -88,6 +88,7 @@ int vn_q_pop(vn_queue_t *q, uint64_t now, char *out, size_t cap)
         const char *m = q->msg[q->tail % VN_N];
         vn_copy_utf8(out, cap, m);
         memcpy(q->last, m, sizeof(q->last));
+        q->last_kind = q->kindq[q->tail % VN_N];
         q->tail++; q->sent++;
         q->next_ok = now + VN_GAP_US;
         ok = 1;
@@ -115,6 +116,11 @@ int vn_fg_kind(uint32_t k)
 {
     return k == VN_CACHE || k == VN_SEARCH || k == VN_WALK_STUCK || k == VN_WALK_CHANGED || k == VN_CAND || k == VN_TRUST ||
            k == VN_NONE_CACHE;   /* N4: said at gv load, before the frame-120 decision */
+}
+
+int vn_log_only(uint32_t k)
+{
+    return k == VN_WALK_STUCK || k == VN_WALK_CHANGED || k == VN_CAND || k == VN_NONE_TIME || k == VN_NONE_CPU || k == VN_NONE_DEC;
 }
 
 size_t vn_format(char *out, size_t cap, uint32_t kind, uint32_t a, uint32_t b, const char *s)
@@ -254,6 +260,7 @@ int vn_inert_kind(const char *r)
 // plugin part
 static vn_queue_t g_vn;
 static volatile int g_vn_state = 0;   // 0 flag not read yet (events are queued), 1 on, 2 off (nothing queued / sent)
+static int g_vn_all = 0;              // IO thread: vn_log_only kinds on the screen too
 
 static int vn_once(uint32_t k) { return k <= VN_INERT_OTHER || k == VN_SEARCH || k == VN_WALK_STUCK || k == VN_WALK_CHANGED ||
                                         k == VN_CAM || k == VN_PRO || k == VN_LADDER_LATE60 || k == VN_NP_OFF || k == VN_UPD || k == VN_CAM_LOST || k == VN_NO_MENU || (k >= VN_NONE_TIME && k <= VN_NONE_CACHE) ||
@@ -330,9 +337,11 @@ static int vn_flag_off(void)
 #else
     n = vn_host_flag(b, (int)sizeof(b));
 #endif
+    g_vn_all = 0;
     if (n <= 0) return 0;
     b[n] = 0;
     for (int i = 0; b[i]; i++) if (b[i] >= 'A' && b[i] <= 'Z') b[i] = (char)(b[i] - 'A' + 'a');
+    g_vn_all = strstr(b, "all") != NULL;
     return strstr(b, "off") != NULL;
 }
 
@@ -342,6 +351,11 @@ int vn_io_tick(uint64_t now, char *sent, size_t cap)
     if (g_vn_state != 1) return 0;
     char m[VN_LEN];
     if (!vn_q_pop(&g_vn, now, m, sizeof(m))) return 0;
+    if (!g_vn_all && vn_log_only(g_vn.last_kind)) {
+        g_vn.next_ok = now;                       // nothing on the screen: the next message need not wait for it
+        if (sent && cap) snprintf(sent, cap, "(log only) %s", m);
+        return 1;
+    }
 #ifndef VN_HOST
     NotifyStatic(TEX_ICON_SYSTEM, m);
 #else

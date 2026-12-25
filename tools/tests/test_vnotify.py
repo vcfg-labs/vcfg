@@ -5,7 +5,8 @@ A. queue: a message queued on any thread is sent by vn_io_tick only, at most one
    last sent / of a queued one are dropped; a full queue drops (counted); VN_CAND at most every 15 s; once-kinds once.
 B. texts: every kind formats to "VCFG: ..." in valid UTF-8, <= 80 characters, < VN_LEN bytes; long input is cut on a
    character boundary; the inert reasons map to the plain-word kinds (LOWMEM / FORMAT / HDR / 60FPS / RES / other).
-C. flag /data/bb_probe/notify "off" (any case): nothing is sent; no file / other text: on.
+C. flag /data/bb_probe/notify "off" (any case): nothing is sent; no file / other text: on. The inner steps of the vector search
+   (vn_log_only) go to the log only and hold nothing up; "all": on the screen too.
 D. static: the system call (NotifyStatic / sceKernelSendNotificationRequest) is reached only from vnotify.c vn_io_tick,
    called only from main.c io_thread; gv.c only queues (vn_event); NotifyStatic copies bounded (no strcpy / vsprintf).
 """
@@ -38,7 +39,7 @@ static uint64_t now_us = 1000000;
 uint64_t vn_now(void) { return now_us; }
 static char sent[32][VN_LEN]; static int nsent = 0;
 void vn_host_send(const char *t) { ASSERT(nsent < 32); strcpy(sent[nsent++], t); }
-static const char *flag = 0;
+static const char *flag = "all";
 int vn_host_flag(char *b, int cap) { if (!flag) return -1; int n = (int)strlen(flag); if (n > cap - 1) n = cap - 1; memcpy(b, flag, n); return n; }
 static int valid_utf8(const char *s)
 {
@@ -163,8 +164,26 @@ int main(void)
     ASSERT(tick() == 1);
     printf("C flag 'off' (any case): nothing sent; 'on' / no file: sent\n");
 
+    /* C2: the inner steps of the search: said to the log, not shown, and the next message does not wait for them */
+    {
+        const uint32_t quiet[] = { VN_WALK_STUCK, VN_WALK_CHANGED, VN_CAND, VN_NONE_TIME, VN_NONE_CPU, VN_NONE_DEC };
+        uint32_t nq = 0; for (uint32_t k = 0; k < VN_KINDS; k++) nq += vn_log_only(k) != 0;
+        ASSERT(nq == sizeof(quiet) / sizeof(quiet[0]) && !vn_log_only(VN_SEARCH) && !vn_log_only(VN_TRUST) && !vn_log_only(VN_LOST) && !vn_log_only(VN_INERT_LOWMEM));
+        for (uint32_t i = 0; i < nq; i++) for (int all = 0; all < 2; all++) {
+            memset(&g_vn, 0, sizeof(g_vn)); g_vn_state = 0; flag = all ? "all" : 0; g_vn_fg = 0; g_vn_pend = 0;
+            now_us += 10000000; nsent = 0;
+            char m[VN_LEN];
+            vn_event(quiet[i], 8, 0); vn_event(VN_CONF, 0, 0);
+            ASSERT(vn_io_tick(now_us, m, sizeof(m)) == 1 && nsent == all && !strncmp(m, all ? "VCFG: " : "(log only) VCFG: ", all ? 6 : 17));
+            ASSERT(vn_io_tick(now_us, m, sizeof(m)) == !all && nsent == 1);
+            if (!all) ASSERT(strstr(sent[0], "confirmed"));
+        }
+        nsent = 0;
+        printf("C2 inner steps of the search: log only; with 'all' shown\n");
+    }
+
     /* E (betafix A): the FG gate. Search kinds wait for the frame-120 decision and are said only when FG is live */
-    memset(&g_vn, 0, sizeof(g_vn)); g_vn_state = 0; flag = 0; g_vn_fg = 0; g_vn_pend = 0;
+    memset(&g_vn, 0, sizeof(g_vn)); g_vn_state = 0; flag = "all"; g_vn_fg = 0; g_vn_pend = 0;
     vn_fg_hold(); ASSERT(vn_fg_state() == 1);
     vn_event(VN_SEARCH, 0, 0); vn_event(VN_CAND, 960, 540);
     ASSERT(g_vn.head == g_vn.tail);                       /* held, not queued */
