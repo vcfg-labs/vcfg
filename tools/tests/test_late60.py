@@ -563,6 +563,8 @@ static void scan_lin_attr(VoAttr *a) {{ (void)a; }}
 // scanout_share (test_scanout_share, test_auto_canvas): off here
 static int ss_on_refuse(const char *why) {{ (void)why; return 0; }}
 static int ss_memo_read(void) {{ return 0; }}
+static int cr_on_refuse(const char *why) {{ (void)why; return 0; }}   /* its own test: test_canvas_reserve.py */
+static int cr_read(void) {{ return 0; }}
 static int ss_want(int en, int cv, int memo, int bench, int shave, int reg, int fail, int neo) {{ return 0; }}
 static void ss_miss_drop(void) {{}}
 // beta21 placement: no sysflex pool on this console

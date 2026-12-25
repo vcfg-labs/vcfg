@@ -526,6 +526,8 @@ static int ss_seed_step(int a, int b, int c, int d, int e, int f, int g) { (void
 static int ss_boot_step(int en, int memo, int fail) { (void)en; (void)memo; (void)fail; return SS_NONE; }
 static int ss_seed_title(void) { return 0; }
 static int ss_memo_read(void) { return 0; }
+static int cr_read(void) { return 0; }   /* its own test: test_canvas_reserve.py */
+static void cr_boot(void) { }
 static int ss_seed_stamp_read(void) { return 0; }
 static int ss_seed_stamp_write(void) { return 0; }
 static void ss_memo_write(const char *t) { (void)t; }

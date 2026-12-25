@@ -92,6 +92,8 @@ static int flag_on = 1, seen_fp, reserve_ok = 1;
 static const char *ver = "2.37";
 #define VCFG_TRACE_VERSION ver
 #define SS_RESERVE 0x800000u
+static int g_cv_res_memo; static uint32_t g_avail_reserve_n, g_cv_boot_reserve_n;   /* its own test: test_canvas_reserve.py */
+#define CV_BOOT_RESERVE 0x2000000u
 static int g_cv_720, g_ss_scan_short, g_ss_asked, g_ss_refused; static uint32_t g_flips = 120;
 static int pool = 1; static int np_there(void) { return pool; }   /* the whole canvas pool */
 static size_t dm_avail(size_t a) { (void)a; return 0x800000u; }

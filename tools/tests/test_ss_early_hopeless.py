@@ -57,7 +57,7 @@ def check_sources() -> None:
     rf = between(MAIN, "static void safe_refuse(const char *why)", "\n}\n")
     assert "!ss_early) {" in rf
     # "the player is told a restart retries FG" only with .early on the disk, written by this refusal
-    assert "int learned = (g_ss_refused == 1) && ss_memo_read() &&" in MAIN
+    assert "int learned = (g_ss_refused == 1) && (cr_read() || (ss_memo_read() &&" in MAIN
 
 
 C_MAIN = r"""

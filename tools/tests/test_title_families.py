@@ -239,6 +239,7 @@ def part_live():
 
 
 RULES_MAIN = HARN + r"""
+static int g_cv_res_memo;
 static char g_title_id[16] = "UNKNOWN";
 static int g_canvas_mode = 1;
 @@FUNCS@@

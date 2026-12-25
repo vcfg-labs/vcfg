@@ -1049,13 +1049,15 @@ static int game_fail_memo(const char *id)
     return bad || note_gave_up(NOTE_ADAPT, id, path, sizeof(path));
 }
 // The plugin has given up on something in a game that runs: "Render scale", "Unlock FPS" or keeping the menu's buttons from the game (rmode-, uncap-, pad-<TITLE>.txt,
-// "none 1"), the 1080p generated frame (scanout-<TITLE>.lost), memory of the game's own for it (ownpool-<TITLE>.low), a part of itself that crashed (memstrike-, betaexp-<TITLE>.ini). Not a failure of the game, but RETRY can make it look again.
+// "none 1"), the 1080p generated frame (scanout-<TITLE>.lost), memory of the game's own for it (ownpool-<TITLE>.low, canvres-<TITLE>.lost), a part of itself that crashed (memstrike-, betaexp-<TITLE>.ini). Not a failure of the game, but RETRY can make it look again.
 static int menu_row_gave_up(const char *id)
 {
     char mark[112];
     snprintf(mark, sizeof(mark), CFGDIR "/scanout-%s.lost", id);
     if (file_exists(mark)) return 1;
     snprintf(mark, sizeof(mark), CFGDIR "/ownpool-%s.low", id);
+    if (file_exists(mark)) return 1;
+    snprintf(mark, sizeof(mark), CFGDIR "/canvres-%s.lost", id);
     if (file_exists(mark)) return 1;
     for (int i = 0; i < NOTE_N; i++) if (note_gave_up(i, id, mark, sizeof(mark))) return 1;
     return 0;
@@ -1918,7 +1920,7 @@ static void do_retry_game(App *a)
     static const char *const k_gone[] = {
         "safe-%s.state", "safe-%s.boot", "regdefer-%s", "state-%s.ini", "classic-%s.auto",
         "late60-%s.strike", "camvec-%s.strike", "pro_try-%s.strike", "pro_cls-%s.strike", "netpool-%s.nopool",
-        "netpool_scan-%s.refused", "scanout-%s.miss", "scanout-%s.lost", "ownpool-%s.low", "early-%s.strike" };
+        "netpool_scan-%s.refused", "scanout-%s.miss", "scanout-%s.lost", "canvres-%s.lost", "ownpool-%s.low", "early-%s.strike" };
     Game *g = &a->games[a->sel];
     char path[128], fmt[64], prev[128];
     const int died = g->dev.has_crash || g->dev.safe_state >= 2;

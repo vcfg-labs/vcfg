@@ -159,9 +159,11 @@ static size_t g_shave_real_len = 0, g_shave_orig_len = 0;
 static int g_shave_type = 0, g_shave_tail_mapped = 0, g_mem_tight = 0;
 // Canvas boot reserve: in canvas mode (late_alloc) nothing is taken in plugin_load and the canvas takes one 1080p scanout
 // (8 MB, 2 MB aligned) + pool + control + base at frame 120 (0x1ff0000 bytes, CANVAS: direct= line). For a title listed in
-// cv_boot_reserve_title() the AvailableDirectMemorySize hook reports this much less to the game instead of 8 MB.
+// cv_boot_reserve_title(), or one that has learned it (canvres-<title>.txt, main.c "canvas reserve core"), the
+// AvailableDirectMemorySize hook reports this much less to the game instead of 8 MB.
 // main.c checks the canvas need against it (_Static_assert next to canvas_live.h).
 #define CV_BOOT_RESERVE 0x2000000u
+static int g_cv_res_memo = 0;               // this start has canvres-<title>.txt
 static uint32_t g_cv_boot_reserve_n = 0;   // AvailableDirectMemorySize answers cut by CV_BOOT_RESERVE
 static uint32_t g_avail_reserve_n = 0;     // AvailableDirectMemorySize answers cut by the 8 MB reserve
 // scanout_share (main.c "scanout_share core"): 1 once plugin_load took the 8 MB display reserve of a canvas start
@@ -177,7 +179,7 @@ static inline int cv_boot_reserve_title(void)
 #ifndef VCFG_TITLE_IS   /* host harnesses without overlay/title_families.h: the exact id */
 #define VCFG_TITLE_IS(id, canon) (strcmp((id), (canon)) == 0)
 #endif
-    return g_canvas_mode && VCFG_TITLE_IS(g_title_id, "CUSA05571");   // the release in every region
+    return g_canvas_mode && (g_cv_res_memo || VCFG_TITLE_IS(g_title_id, "CUSA05571"));   // the release in every region
 }
 // CUSA13323 (exact id): classic from plugin_load on, as 2.36 (profile M2-R2-P3-T0-F30, arena shave 8 MB, one
 // generated-frame buffer). On its base PS4 trace frame 120 has 0x1d0000 free + the 8 MB late reserve, the canvas needs

@@ -5084,6 +5084,82 @@ static int ss_vain(void)
     return 0;
 #endif
 }
+/* canvas reserve core */
+// canvres-<title>.txt: the canvas found no memory, and the game had asked how much is free and left what we had taken off that answer, 8 MB. So it
+// goes by the answer, and the next start takes CV_BOOT_RESERVE off it, the room for the whole canvas. CUSA05571 always gets it (the built-in list)
+// and runs well with it: 32 MB of the 1.3 to 3 GB such games take at once. In the testers' logs of 2026-12-24 seven of 39 titles without memory for
+// the canvas ask, and have no FlexibleMemory for a pool either (sysflex.h).
+// canvres-<title>.lost: a start with it crashed, ended twice before frame 120, or had no memory all the same. Not again in this version.
+enum { CR_NONE = 0, CR_WRITE, CR_DROP, CR_TAKE, CR_COUNT };
+static int cr_refuse_step(int on, int lowmem, int had, int asked, int lost)
+{
+    if (!on || !lowmem) return CR_NONE;
+    return had ? CR_DROP : asked && !lost ? CR_WRITE : CR_NONE;
+}
+// plugin_load. memo: 0 none, 1 there, 2 there and the start before the last one with it ended silently before frame 120
+static int cr_boot_step(int on, int memo, int prev_fail, int crash)
+{
+    if (!on || !memo) return CR_NONE;
+    if (crash || (prev_fail && memo > 1)) return CR_DROP;
+    return prev_fail ? CR_COUNT : CR_TAKE;
+}
+/* end canvas reserve core */
+static void cr_path(char *p, size_t n, int lost) { snprintf(p, n, LOG_DIR "/canvres-%s.%s", g_title_id, lost ? "lost" : "txt"); }
+static int cr_read(void)
+{
+    char p[64], t[96];
+    cr_path(p, sizeof(p), 0);
+    if (!flag_fd_text(sceKernelOpen(p, 0, 0), t, sizeof(t)) || !strstr(t, " v=")) return 0;   // cut off by a full disk: no memo
+    return strncmp(t, "silent", 6) ? 1 : 2;
+}
+static int cr_lost_read(void)
+{
+    char p[64], t[96];
+    cr_path(p, sizeof(p), 1);
+    return flag_fd_text(sceKernelOpen(p, 0, 0), t, sizeof(t)) && mark_holds(t, VCFG_TRACE_VERSION);
+}
+static int cr_write(int lost, const char *why)   // 1 = on the disk
+{
+    char p[64], t[96];
+    cr_path(p, sizeof(p), lost);
+    const int n = snprintf(t, sizeof(t), "%s v=%s\n", why, VCFG_TRACE_VERSION), fd = sceKernelOpen(p, 0x601, 0666);
+    if (fd < 0) return 0;
+    const long w = (long)sceKernelWrite(fd, t, (size_t)n);
+    sceKernelClose(fd);
+    return w == n;
+}
+static void cr_drop(const char *why)
+{
+    char p[64];
+    cr_path(p, sizeof(p), 0);
+    sceKernelUnlink(p);
+    cr_write(1, why);
+}
+// A refusal of this start: 1 = the next one asks for the room (no classic memo then)
+static int cr_on_refuse(const char *why)
+{
+    const int st = cr_refuse_step(g_ss_enabled && g_canvas_mode && g_is_neo <= 0, why && strstr(why, "LOWMEM") != NULL, g_cv_res_memo, g_avail_reserve_n > 0u, cr_lost_read());
+    if (st == CR_DROP) {
+        cr_drop("no memory for the canvas with the reserve either");
+        STAGE("canvas reserve: frame %u refused %s with 0x%x bytes less told to the game (%u answers) -> not again in this version", g_flips, why, CV_BOOT_RESERVE, g_cv_boot_reserve_n);
+    } else if (st == CR_WRITE && cr_write(0, "the canvas had no memory, the game goes by the free size it is told")) {
+        STAGE("canvas reserve: frame %u refused %s, the game took all but the 8 MB it was not told of (%u answers) -> canvres-%s.txt: the next start keeps 0x%x for the canvas",
+              g_flips, why, g_avail_reserve_n, g_title_id, CV_BOOT_RESERVE);
+        return 1;
+    }
+    return 0;
+}
+static void cr_boot(void)   // plugin_load, before the game asks for memory
+{
+    const int crash = cr_read() ? ss_prev_crash_read() : 0, st = cr_boot_step(g_ss_enabled && g_is_neo <= 0, cr_read(), g_ss_prev_fail, crash);
+    if (st == CR_NONE) return;
+    if (st == CR_DROP) cr_drop(crash ? "a start with the reserve crashed" : "two starts with the reserve ended before frame 120");
+    else if (st == CR_COUNT) cr_write(0, "silent end of a start with the reserve");
+    else if (cr_read() > 1) cr_write(0, "it runs with the reserve");
+    g_cv_res_memo = st != CR_DROP;
+    STAGE("canvas reserve: canvres-%s.txt -> %s", g_title_id, st == CR_DROP ? crash ? "the last start crashed: not again in this version" : "ended before frame 120 twice: not again in this version" :
+          "a canvas start tells the game of less memory");
+}
 /* safe_refuse / ladder_memo_classic_step4, once per launch: 1 = scanout-<title>.early written (no classic memo, no
    .nopool for this refusal) */
 static int ss_on_refuse(const char *why)
@@ -5092,6 +5168,7 @@ static int ss_on_refuse(const char *why)
     g_ss_refused = 0;
     int lowmem = why && strstr(why, "LOWMEM") != NULL;
     int st = ss_refuse_step(g_ss_enabled, g_canvas_mode, g_ss_memo_boot, g_ss_scan_short, lowmem);
+    if (st != SS_WRITE_EARLY && cr_on_refuse(why)) return g_ss_refused = 1;   // the 8 MB alone do not help
     if (st == SS_WRITE_EARLY && ss_lost_read()) {
         STAGE("scanout_share: frame %u refused %s only for the scanout, but a start with the reserve already failed in this version ("
               LOG_DIR "/scanout-%s.lost) -> no second try", g_flips, why, g_title_id);
@@ -8167,6 +8244,7 @@ static uint64_t g_pace_next = 0;
 static int late60_fallback_write(uint32_t fmt)
 {
     if (!gbm_late_decide(g_is_neo > 0 && !g_pro_auto, g_bench_enabled, g_auto_canvas, 1, strstr(g_cv_fail_tag, "LOWMEM") != NULL)) return 0;
+    if (cr_on_refuse(g_cv_fail_tag)) return 1;
     classic_memo_write(g_cv_fail_tag, fmt);
     int nopool = 0;
 #ifdef VCFG_NETPOOL
@@ -13321,8 +13399,8 @@ static void ladder_finish_frame120(uint32_t handle)
                 // memo is on the disk (a failed write leaves none, though g_ss_refused is 1) and the profile lets
                 // plugin_load take it (ss_want: not shave_mode 2, not 1 with reg_mode 2). It is a try, not a promise:
                 // the reserved start can be refused again (review 2026-11-18, A3), so the text says "retry".
-                int learned = (g_ss_refused == 1) && ss_memo_read() &&
-                              ss_want(g_ss_enabled, g_canvas_mode, 1, g_bench_enabled, g_cfg.shave_mode, g_cfg.reg_mode, 0, 0);
+                int learned = (g_ss_refused == 1) && (cr_read() || (ss_memo_read() &&
+                              ss_want(g_ss_enabled, g_canvas_mode, 1, g_bench_enabled, g_cfg.shave_mode, g_cfg.reg_mode, 0, 0)));
                 char cfr[80];
                 snprintf(cfr, sizeof(cfr), "%s%s", cf, learned ? " RESTART" : "");
                 snprintf(why_buf, sizeof(why_buf),
@@ -17624,6 +17702,7 @@ s32 attr_public __attribute__((force_align_arg_pointer)) plugin_load(s32 argc, c
                           g_title_id);
                 }
             }
+            cr_boot();
             int memo = g_ss_enabled ? ss_memo_read() : 0;
             // a Pro never takes the reserve: there every failed start counts, as before
             int ss_fail = g_is_neo > 0 ? g_ss_prev_fail : g_ss_prev_took;
