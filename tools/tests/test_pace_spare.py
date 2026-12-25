@@ -7,7 +7,8 @@ refresh at a time, as long as every pair keeps half a refresh of its own. The re
  1. a light game (0.2 + 4.6 ms) and one like CUSA08519 (5 + 30 ms, the GPU is done after the release): less latency, the same frame rate, every refresh a picture;
  2. games that need the overlap (26 + 31 ms, 30 + 32 ms): never slower, never one late pair more, as many flips stay as they need;
  3. the scene gets heavy behind it: steps back, no more late pairs than without the rule, the next try waits longer; heavy seconds do not make it go to and fro;
- 4. a slow scene in which the game is not held: back without a longer wait, on again after it;
+ 4. a slow scene in which the game is not held: back, on again after it;
+ 6. one long frame now and then: at most three late pairs in ten minutes more than without the rule, and what was drained comes back, no more;
  5. off with "0" in its file, at 120 Hz and in the pre-submit pacer. The wiring in main.c.
 """
 import pathlib
@@ -25,12 +26,12 @@ static volatile uint32_t lab[4];
 static double doneT[MAXN * 40];
 int main(int argc, char **argv)
 {
-    /* label, output Hz, pre; then phases: pairs own_us gpu_us ... The model keeps MAXN frames: the arrays are rolled */
+    /* label, output Hz, pre; then phases: pairs own_us gpu_us ..., pairs < 0: one frame in the middle of them takes 35 ms longer. The model keeps MAXN frames: the arrays are rolled */
     int label = atoi(argv[1]); g_out_hz = atoi(argv[2]); int pre = atoi(argv[3]); g_pace_spare = label;
     double gpu = 0; int n = 0, total = 0;
     step_cfg = 2; realT[0] = midT[0] = 0;
     for (int a = 4; a + 2 < argc; a += 3) {
-        int cnt = atoi(argv[a]); double own = atof(argv[a + 1]), G = atof(argv[a + 2]);
+        int cnt = atoi(argv[a]); const int hitch = cnt < 0 ? (cnt = -cnt) / 2 : -1; double own0 = atof(argv[a + 1]), G = atof(argv[a + 2]);
         double lat = 0, t_first = 0; int ln = 0, late = 0, on0 = (int)g_spare.on, sw = 0; uint32_t f0 = g_spare.fails; int first_off = -1;
         for (int k = 0; k < cnt; k++) {
             if (n >= MAXN - 2) {   /* roll: keep the last 8 frames and the counters */
@@ -38,6 +39,7 @@ int main(int argc, char **argv)
                 for (int i = 0; i <= 8; i++) { midT[i] = midT[i + d]; realT[i] = realT[i + d]; }
                 n -= d; N = n; g_dbl_frames -= d;
             }
+            const double own = own0 + (k == hitch ? 35000.0 : 0.0);
             now += own; refresh();
             if (label) pace_spare_enter(&g_spare, (uint64_t)now, (uint32_t)own);
             n++;
@@ -106,7 +108,7 @@ class PaceSpare(unittest.TestCase):
 
     def test_1_less_latency(self) -> None:
         for name, work, on, less in (("light", FAST, 2, 33.4), ("like CUSA08519", RDR, 2, 32.0)):
-            was, now = self.go((120, *SLOW), (900, *work), label=0)[1], self.go((120, *SLOW), (900, *work))[1]
+            was, now = self.go((120, *SLOW), (2400, *work), label=0)[1], self.go((120, *SLOW), (2400, *work))[1]
             print("1 %s: %.1f -> %.1f ms at %.1f fps, late %d" % (name, was["lat"], now["lat"], now["fps"], now["late"]))
             self.assertEqual((now["on"], now["late"], now["fails"]), (on, 0, 0), name)
             self.assertAlmostEqual(was["lat"] - now["lat"], less, delta=3.0)
@@ -114,7 +116,7 @@ class PaceSpare(unittest.TestCase):
 
     def test_2_the_overlap_stays_where_it_is_needed(self) -> None:
         for work, most in (((20000, 31000), 1), ((26000, 26000), 1), ((26000, 31000), 1), ((30000, 32000), 0), ((32000, 32500), 0)):
-            a, b = self.go((120, *SLOW), (1200, *work))[1], self.go((120, *SLOW), (1200, *work), label=0)[1]
+            a, b = self.go((120, *SLOW), (2700, *work))[1], self.go((120, *SLOW), (2700, *work), label=0)[1]
             print("2 %d + %d ms: %.1f -> %.1f ms, %.1f fps, on %d, late %d (without the rule %.1f fps, %d)" % (work[0] // 1000, work[1] // 1000, b["lat"], a["lat"], a["fps"], a["on"], a["late"], b["fps"], b["late"]))
             self.assertLessEqual(a["on"], most, work)
             self.assertLessEqual(a["late"], b["late"], work)
@@ -123,27 +125,42 @@ class PaceSpare(unittest.TestCase):
 
     def test_3_heavy_scenes(self) -> None:
         for work in (FAST, RDR):
-            p = ((900, *work), (300, 20000, 13000), (300, 20000, 25000), (95, *work), (900, *work))
+            p = ((2400, *work), (300, 20000, 13000), (300, 20000, 25000), (95, *work), (6000, *work))
             r, base = self.go(*p), self.go(*p, label=0)
             print("3 33 then 45 ms of work: on %s, late %s (without the rule %s), back %d times" % ([int(x["on"]) for x in r], [int(x["late"]) for x in r], [int(x["late"]) for x in base], sum(x["fails"] for x in r)))
             self.assertLessEqual(r[2]["on"], 1)
             self.assertGreaterEqual(r[4]["on"], 1)
             self.assertLessEqual(sum(x["late"] for x in r), sum(x["late"] for x in base) + 1)
-        line = [p for _ in range(40) for p in ((400, *RDR), (20, 20000, 26000))]
+        line = [p for _ in range(40) for p in ((1200, *RDR), (20, 20000, 26000))]
         r, base = self.go(*line), self.go(*line, label=0)
-        print("3 a heavy second every 14 s, 40 times: back %d times, the wait at the end %d pairs, late %d (without the rule %d)" % (sum(x["fails"] for x in r), r[-1]["need"], sum(x["late"] for x in r), sum(x["late"] for x in base)))
+        print("3 a heavy second every 41 s, 40 times: back %d times, the wait at the end %d pairs, late %d (without the rule %d)" % (sum(x["fails"] for x in r), r[-1]["need"], sum(x["late"] for x in r), sum(x["late"] for x in base)))
         self.assertLessEqual(sum(x["fails"] for x in r), 26)
         self.assertLessEqual(sum(x["late"] for x in r), sum(x["late"] for x in base) + 4)
 
     def test_4_a_slow_scene(self) -> None:
-        r = self.go((900, *FAST), (60, 45000, 4000), (900, *FAST))
+        r = self.go((2400, *FAST), (60, 45000, 4000), (4000, *FAST))
         self.assertGreaterEqual(r[0]["on"], 1)
-        self.assertEqual((r[1]["on"], r[1]["fails"]), (0, 0))
+        self.assertEqual((r[1]["on"], r[1]["fails"]), (0, 1))   # one scene, one failure
         self.assertGreaterEqual(r[2]["on"], 1)
+
+    def test_6_a_long_frame_now_and_then(self) -> None:
+        """The review of 2026-12-25: each of them was a picture shown twice, and nothing was learnt, because the game is not held after a long frame."""
+        for work in ((5000, 30000), (18000, 8000), (25000, 6000)):
+            for every in (180, 300, 900, 1800):
+                p = ((120, *SLOW), *[(-every, *work)] * (18000 // every))
+                r, base = self.go(*p), self.go(*p, label=0)
+                late, was = sum(x["late"] for x in r), sum(x["late"] for x in base)
+                print("6 %d + %d ms, one frame 35 ms longer every %d s, 10 minutes: late %d (without the rule %d)" % (work[0] // 1000, work[1] // 1000, every // 30, late, was))
+                self.assertLessEqual(late, was + 3, (work, every))
+        for work in (FAST, RDR):   # what was drained comes back, no more
+            r, base = self.go((2400, *work), (-60, *work), (300, *work)), self.go((2400, *work), (-60, *work), (300, *work), label=0)
+            print("6 after the step back: %.1f ms, without the rule %.1f and %.1f" % (r[2]["lat"], base[0]["lat"], base[2]["lat"]))
+            self.assertGreaterEqual(r[1]["fails"], 1)
+            self.assertLessEqual(r[2]["lat"], base[0]["lat"] + 4.0)   # it drains in steps of 2 ms
 
     def test_5_only_this_pacing(self) -> None:
         for kw in (dict(label=0), dict(hz=120), dict(pre=1)):
-            self.assertEqual(self.go((600, *FAST), **kw)[0]["on"], 0, kw)
+            self.assertEqual(self.go((2400, *FAST), **kw)[0]["on"], 0, kw)
         self.assertEqual(MAIN_C.count("{ pace_spare_sent(slot, g_flips); pace_pair_ex("), 1)
         self.assertEqual(MAIN_C.count("{ pace_spare_sent(slot, vf); pace_pair_ex("), 1)
         self.assertEqual(MAIN_C.count("if (g_pace_spare) pace_spare_enter(&g_spare, t_hook_in,"), 2)

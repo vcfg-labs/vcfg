@@ -73,65 +73,95 @@ static inline int pace_offset_too_low(int64_t off, uint32_t pending, PaceDeep *d
 // queue: CUSA08519 at 60 Hz, 78 to 83 ms from the hand-over to the screen. Measured, not listed: work = release -> hand-over -> the GPU is done with
 // the pair (its label, seen in the wait, or at the next hand-over when the wait was over before), against the refresh the pair is due on, known at the release: the
 // flips queued then, and the time to the next refresh. One step fewer in the queue moves that refresh one closer.
-// A step is taken when every pair of PACE_SPARE_RUN would still have been done half a refresh before it. A pair done less than an eighth before it:
-// one step back at once, still in time, and twice as long until the next try. Three pairs in a row that were not held (a slow scene): all back.
+// A step is taken when every pair of PACE_SPARE_RUN would still have been done half a refresh before it. A pair done less than an eighth before it,
+// or late, whether the game was held after it or not (after a long frame it is not): one step back, and twice as long until the next try. Three pairs
+// in a row that were not held (a slow scene): all back, the same. Forgotten after PACE_SPARE_RUN_MAX pairs without one. So a game with a long frame
+// now and then keeps its queue (review of 2026-12-25: 150 made-up cases of 10 minutes, late pairs 1606 with the rule as it was, 0 without).
 // The state lives here: a caller that gives no label (every other pacing, the host models) changes nothing.
-#define PACE_SPARE_RUN     90u     // pairs, 3 s at 30 fps
-#define PACE_SPARE_RUN_MAX 2880u   // 96 s
+#ifndef PACE_SPARE_RUN
+#define PACE_SPARE_RUN     900u    // pairs, 30 s at 30 fps: 7 late pairs in those cases, 77 with 10 s, 215 with 3 s; steady games keep the gain, 81 -> 58 ms
+#endif
+#ifndef PACE_SPARE_RUN_MAX
+#define PACE_SPARE_RUN_MAX 7200u   // 4 min
+#endif
 typedef struct {
-    volatile uint32_t *lbl;        // the label of the pair handed over last, 0: none given
-    uint64_t t_us;                 // when that was
-    uint32_t seq, cpu_us;          // the label's value when the GPU is done; release -> hand-over of that pair
+    volatile uint32_t *lbl;        // the label of the pair, 0: none given
+    uint64_t t_us;                 // when it was handed over
+    uint32_t seq, cpu_us;          // the label's value when the GPU is done; release -> hand-over
     uint32_t done_us, due_us;      // hand-over -> done, 0: not seen yet; release -> its refresh
-    uint32_t next_cpu, have;       // release -> hand-over of the pair that comes now; have: `work` is a pair not judged yet
+} SparePair;
+typedef struct {
+    SparePair cur, old;            // the pair handed over last, and the one before it: judged after the wait
+    uint64_t enter_us;             // the hook of the pair that comes now began, and release -> then
+    uint32_t next_cpu, next_due;   // next_due: release -> the refresh the pair that comes next is due on
     uint32_t on;                   // steps taken out of the queue
     uint32_t run, need, free_run, fails, run_back;   // run_back: the pair before this one gave a step back
-    uint32_t next_due;             // release -> the refresh the pair that comes next is due on
-    uint32_t work;                 // the last pair
+    uint32_t drained_us;           // what the queue was drained for the steps: no more than that is given back
+    uint32_t work;                 // the last pair judged
     int32_t slack, slack_min;      // time it was done before its refresh, the least of the window
     uint32_t n;                    // pairs of the window (log)
 } PaceSpare;
 static PaceSpare g_spare;
 static int g_pace_spare = 0;       // on, unless LOG_DIR/pace_spare_<TITLE> says 0 (main.c cc_read_cuts); 0: nothing of this runs
-static inline void pace_spare_look(PaceSpare *s, uint64_t now_us)   // in the wait: is the pair done?
+static inline void spare_pair_look(SparePair *p, uint64_t now_us)
 {
-    if (s->lbl && !s->done_us && *s->lbl == s->seq) s->done_us = now_us <= s->t_us ? 1u : (uint32_t)(now_us - s->t_us);
+    if (p->lbl && !p->done_us && *p->lbl == p->seq) p->done_us = now_us <= p->t_us ? 1u : (uint32_t)(now_us - p->t_us);
 }
-static inline void pace_spare_enter(PaceSpare *s, uint64_t now_us, uint32_t cpu_us)   // the game's next hand-over: the last pair is measured now or not at all
+static inline int pace_spare_look(PaceSpare *s, uint64_t now_us)   // in the wait: are the pairs done? 1 = not all
+{
+    spare_pair_look(&s->old, now_us); spare_pair_look(&s->cur, now_us);
+    return (s->old.lbl && !s->old.done_us) || (s->cur.lbl && !s->cur.done_us);
+}
+static inline void pace_spare_enter(PaceSpare *s, uint64_t now_us, uint32_t cpu_us)   // the game's next hand-over begins
 {
     pace_spare_look(s, now_us);
-    s->have = s->lbl != 0;
-    s->work = s->done_us ? s->cpu_us + s->done_us : 0xffffffffu;
-    s->slack = s->done_us ? (int32_t)s->due_us - (int32_t)s->work : INT32_MIN;
-    s->lbl = 0; s->done_us = 0u; s->next_cpu = cpu_us;
+    s->old = s->cur; s->cur.lbl = 0;
+    s->next_cpu = cpu_us; s->enter_us = now_us;
 }
 static inline void pace_spare_pair(PaceSpare *s, volatile uint32_t *lbl, uint32_t seq, uint64_t now_us)   // this one has just been handed over
 {
-    s->lbl = lbl; s->seq = seq; s->t_us = now_us; s->done_us = 0u; s->cpu_us = s->next_cpu; s->due_us = s->next_due;
+    // the hook may have waited for the GPU before it (sceVideoOutSubmitFlip): that time counts as well
+    const uint32_t in_hook = now_us > s->enter_us ? (uint32_t)(now_us - s->enter_us) : 0u;
+    s->cur = (SparePair){ lbl, now_us, seq, s->next_cpu + in_hook, 0u, s->next_due };
+}
+static inline void spare_fail(PaceSpare *s)   // once for a scene, not for every step it gives back
+{
+    if (s->run_back) return;
+    if (s->need < PACE_SPARE_RUN_MAX) s->need *= 2u;
+    s->fails++; s->run_back = 1u;
 }
 // After the wait, about the pair before. max: steps this pacing can take, 0: none. waited: the game was held. Returns 1 when `on` has changed.
-static inline int pace_spare_step(PaceSpare *s, uint32_t max, int waited, uint32_t vb_us)
+static inline int pace_spare_step(PaceSpare *s, uint32_t max, int waited, uint32_t vb_us, uint64_t now_us)
 {
     uint32_t was = s->on;
     int32_t vb = (int32_t)vb_us;
     if (s->need < PACE_SPARE_RUN) s->need = PACE_SPARE_RUN;
     if (s->on > max) { s->on = max; s->run = 0u; }
-    if (!max || !s->have) { s->free_run = 0u; return s->on != was; }
-    s->have = 0u;
+    if (!max || !s->old.lbl) { s->free_run = 0u; return s->on != was; }
+    const int done = s->old.done_us != 0u;   // if not even now: it is done this late or later
+    s->work = s->old.cpu_us + (done ? s->old.done_us : (uint32_t)(now_us - s->old.t_us));
+    s->slack = (int32_t)s->old.due_us - (int32_t)s->work;
+    s->old.lbl = 0;
     if (!s->n++ || s->slack < s->slack_min) s->slack_min = s->slack;
     s->free_run = waited ? 0u : s->free_run + 1u;
-    if (s->on && waited && s->slack < vb / 8) {
-        if (s->need < PACE_SPARE_RUN_MAX && !s->run_back) s->need *= 2u;   // once for a scene, not for every step it gives back
-        s->fails += !s->run_back; s->run_back = 1u;
+    if (s->on && s->slack < vb / 8) {
+        spare_fail(s);
         s->on--; s->run = 0u;
         return 1;
     }
+    if (s->on && s->free_run >= 3u) { spare_fail(s); s->on = s->run = s->free_run = 0u; return 1; }
     s->run_back = 0u;
-    if (s->free_run >= 3u) s->on = s->run = s->free_run = 0u;
-    else if (s->on < max) {
-        if (!waited || s->slack < vb + vb / 2) s->run = 0u;
+    if (s->on < max) {
+        if (!waited || !done || s->slack < vb + vb / 2) s->run = 0u;
         else if (++s->run >= s->need) { s->on++; s->run = 0u; }
     }
-    else if (s->run < s->need && ++s->run == s->need) s->need = PACE_SPARE_RUN;   // it held as long as the wait was: forgotten
+    else if (s->run < PACE_SPARE_RUN_MAX && ++s->run == PACE_SPARE_RUN_MAX) s->need = PACE_SPARE_RUN;
     return s->on != was;
+}
+// A step was given back: how much earlier the next release comes.
+static inline uint32_t pace_spare_give(PaceSpare *s, uint32_t steps, uint32_t vb_us)
+{
+    const uint32_t g = steps * vb_us < s->drained_us ? steps * vb_us : s->drained_us;
+    s->drained_us = s->on ? s->drained_us - g : 0u;
+    return g;
 }
