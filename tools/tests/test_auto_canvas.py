@@ -212,7 +212,7 @@ def build_ladder_harness(tmpdir: pathlib.Path) -> str:
     # res_plan, valve_flex ...) are off unless a test turns them on.
     cfg_struct = between(main_c, "typedef struct {\n    int framegen;", "static char g_title_id[16]")
     state = decls(
-        main_c, "g_out_hz", "g_hw_flip_rate_applied", "g_ov_only", "g_boot_fg_off", "g_handle", "g_mem_armed", "g_mem_stage", "g_mem_plan_str",
+        main_c, "g_out_hz", "g_hw_flip_rate_applied", "g_ov_only", "g_boot_fg_off", "g_cls60_native", "g_handle", "g_mem_armed", "g_mem_stage", "g_mem_plan_str",
         "g_sf_kb", "g_pro_cv_try", "g_pro_cls", "g_pro_cls_off", "g_ladder_cv_denied", "g_pro_cls_why", "g_pro_strike_kind",
         "g_pro_cv_src", "g_pro_cv_struck", "g_pro_strike_why", "g_pro_cv_active", "g_pro_cv_good", "g_pro_cv_cleared",
         "g_pro_gate_code", "g_pro_gate_said", "g_ladder_tag_last", "g_prof_fg_none", "g_tile_override", "g_tile_sweep",
