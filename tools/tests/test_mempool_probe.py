@@ -72,9 +72,9 @@ def main() -> int:
     assert r.returncode == 0, r.stdout
     print("walk and counts:", r.stdout.strip())
     code = re.sub(r"//[^\n]*", "", HDR)
-    calls = set(re.findall(r"\b(sce\w+|alloc_\w+|vcfg_hook_\w+|gi_put|ph_ps4_\w+|memset|memcpy)\s*\(", re.sub(r'"[^"\n]*"', '""', code)))
+    calls = set(re.findall(r"\b(sce\w+|alloc_\w+|vcfg_hook_\w+|gi_put|ph_ps4_\w+|vcfg_probe_copy|memset|memcpy)\s*\(", re.sub(r'"[^"\n]*"', '""', code)))
     allowed = {"sceKernelVirtualQuery", "sceKernelLoadStartModule", "sceKernelDlsym", "sceKernelGetProcessTime",
-               "sceKernelGetDirectMemorySize", "sceKernelOpen", "memset", "memcpy"}
+               "sceKernelGetDirectMemorySize", "sceKernelOpen", "memset", "memcpy", "vcfg_probe_copy"}
     assert calls <= allowed, f"not read only: {calls - allowed}"
     # the only function it calls by address is GetBlockStats
     assert re.findall(r"= \((\w+)\)im\[(\d)\]\.fn", code) == [("MppStatsFn", "0")] and '{ "sceKernelMemoryPoolGetBlockStats",' in code
