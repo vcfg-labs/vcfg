@@ -16,7 +16,7 @@ import sys
 HERE = pathlib.Path(__file__).resolve().parent
 # the files in memory, the game's image and its starts: those of test_render_mode.py, whose own checks run there
 RM = (HERE / "test_render_mode.py").read_text(encoding="utf-8")
-exec(compile(RM[:RM.index("\ndef run(name: str, rmode: str)")].replace('"render_mode"\n', '"render_look"\n', 1), "test_render_mode.py", "exec"))
+exec(compile(RM[:RM.index("\ndef run(name: str, rmode: str")].replace('"render_mode"\n', '"render_look"\n', 1), "test_render_mode.py", "exec"))
 LOOK, SCAN = read("gvlook.h"), read("pm4scan.c")
 
 a, b = PRE.index("#define PM4RT_TSONLY 0x1000u"), PRE.index("static int g_every = 1;")
@@ -316,7 +316,7 @@ int main(int argc, char **argv)
 def run(name: str, look: str, scan: str, rmode: str) -> tuple[int, str]:
     c, bc = OUT / f"{name}.c", OUT / f"{name}.bc"
     pre = PRE.replace("@SCAN@", scan).replace("@LOOK@", look)
-    body = [pre, heal, gate, "static BetaExpState g_bx;\n", real, marker, ups, '#include "opt_status.h"\n', RSCALE, USCALE, rmode, T]
+    body = [pre, heal, gate, "static BetaExpState g_bx;\n", real, marker, ups, '#include "opt_status.h"\n', RSCALE, USCALE, rmode, WATCH, T]
     c.write_text("\n".join(body).replace("#pragma once\n", ""), encoding="utf-8", newline="\n")
     r = subprocess.run([str(LLVM / "clang.exe"), "--target=x86_64-pc-windows-msvc", "-O1", "-w", "-I", str(SRC), "-emit-llvm", "-c", str(c), "-o", str(bc)],
                        capture_output=True, text=True)

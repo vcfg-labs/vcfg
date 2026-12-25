@@ -342,6 +342,8 @@ static int host_close(int fd) {{
     return 0;
 }}
 static int host_unlink(const char *path) {{ vfs_del(path); return 0; }}
+static int host_fsync(int fd) {{ (void)fd; return 0; }}
+static int host_rename(const char *a, const char *b) {{ const char *s = vfs_get(a); if (!s) return -1; char t[512]; snprintf(t, sizeof(t), "%s", s); vfs_del(a); vfs_put(b, t); return 0; }}
 
 // ---- VN_HOST, SLOG_HOST, PROF_HOST callbacks ----
 uint64_t vn_now(void) {{ return g_sim_now; }}
@@ -467,6 +469,8 @@ static int sceKernelUsleep(unsigned int us) {{ g_sim_now += us; return 0; }}
 #define sceKernelWrite host_write
 #define sceKernelClose host_close
 #define sceKernelUnlink host_unlink
+#define sceKernelFsync host_fsync
+#define sceKernelRename host_rename
 
 #define LOG_DIR "/data/bb_probe"
 #define NP_DIR "/data/bb_probe"
@@ -893,6 +897,7 @@ static int np_same_title(const char *a, const char *b) {{
     return strcmp(a, b) == 0 || vcfg_in_family(a, b);
 }}
 {np_strike}
+static void rm_blame(void) {{}} static long long rm_crash_sig(void) {{ return 0; }}   /* render_mode.h, for canvas_reserve.h (its own test: test_canvas_reserve.py) */
 {late_names(np_core, ("g_np_fb", "static int g_np_fb = 0;"), ("np_lost", "static int np_lost(void) {{ return 0; }}"))}
 static void np_rearm(void) {{ g_np_started_once = 0; }}
 static volatile int cv_gov_hfr60_on;
