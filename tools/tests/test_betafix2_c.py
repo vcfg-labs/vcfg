@@ -101,7 +101,11 @@ def part_c4() -> None:
     fn = fn[:fn.index("\n}\n")]
     assert "if (told == 2 || !np_loader_gone()) return;" in fn and "if (told && !nofg) return;" in fn and "told = nofg ? 2 : 1;" in fn
     assert "int nofg = fg_live_now() == 0 && strstr(g_cv_fail_tag, \"LOWMEM\") != NULL;" in fn
-    assert "!nofg ? 0u : g_memo_retry || !g_memo_wait || g_memo_canvas_next < 0 ? 2u : 1u;" in fn, "a restart helps only when the memo lets the canvas in"
+    assert "!nofg ? 0u : g_ss_refused == 1 || g_cr_next ? 1u : g_memo_retry || !g_memo_wait || g_memo_canvas_next < 0 ? 2u : 1u;" in fn, "a restart helps only when the memo lets the canvas in"
+    cr = (src / "canvas_reserve.h").read_text(encoding="utf-8").replace("\r\n", "\n")
+    cr = cr[cr.index("static int cr_on_refuse("):]
+    cr = cr[:cr.index("\n}\n")]
+    assert cr.count("return g_cr_next = 1;") == 2 and "return 1;" not in cr, "every refusal left to the next start is told so"
     assert fn.count("lg(") == 1 and "if (!told) lg(" in fn and fn.count("vn_event(VN_NP_OFF, a, 0);") == 1
     assert "if (!__atomic_load_n(&g_fg_decided, __ATOMIC_ACQUIRE)) return;" in fn, "the text depends on the frame-120 verdict"
     pre = m[:m.index("static void np_loader_notice(void)")]
