@@ -541,7 +541,7 @@ class TestCanvasZeroIR(unittest.TestCase):
         g = {"a": A, "b": B, "mid": np.zeros((4, FULL_H, FULL_W), np.float32), "corrected": corrected,
              "mask": np.full((1, 128, 256), 0.5, np.float32), "hud": hud, "reset_flag": np.zeros(3, np.float32),
              "zero": np.full((1, QH, QW), 0.6, np.float32)}
-        self.vms["screen_gather"].run_workgroup((8 * FULL_W) // 64, 0, g)
+        self.vms["screen_gather"].run_workgroup(1 * (FULL_W // 8) + 1, 0, g)      # squares of 8x8 (emit.py init): the one that begins at (8, 8)
         expected = A[:, 8, 8] + (0.5 * (A[:, 8, 8] + B[:, 8, 8]) - A[:, 8, 8]) * 0.6
         np.testing.assert_allclose(g["mid"][:3, 8, 8], expected, atol=1e-5)
 
@@ -573,7 +573,8 @@ class TestCanvasZeroIR(unittest.TestCase):
                  "corrected": np.zeros((4, QH, QW), np.float32), "mask": np.full((1, 128, 256), 0.5, np.float32),
                  "hud": np.zeros((4, QH, QW), np.float32), "reset_flag": np.array([reason, 0.0, 0.0], np.float32),
                  "zero": storage["zero_weight"]}
-            self.vms["screen_gather"].run_workgroup(0, 0, g)
+            for gx in range(8):      # squares of 8x8: the first 64 pixels of the first row
+                self.vms["screen_gather"].run_workgroup(gx, 0, g)
             np.testing.assert_allclose(g["mid"][:3, 0, 0:64], B[:, 0, 0:64], atol=0.0)
 
 

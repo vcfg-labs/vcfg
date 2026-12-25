@@ -155,6 +155,7 @@ typedef struct {{
 
 {struct_def}
 
+static int g_title_upgraded;
 static char g_title_id[16] = "CUSA00552";
 static int g_known_game = 1, g_detected_60fps = 0, g_is_neo = 1;
 static int g_tile_override = -1, g_tile_sweep = 0, g_t6_bit_override = -1, g_post_budget = 0, g_late_tail = 0, g_fade_hi = 0;
