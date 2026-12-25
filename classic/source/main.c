@@ -10780,7 +10780,6 @@ static int rec_shift_on_flip(int is_mid, uint64_t flip_vb, uint64_t now_us)
 }
 
 #define MON_STARVED_PER_S 700u
-#define MON_LATE_US 1500u      // with events: 150 to 350 us in the games measured
 static void *mon_thread(void *arg)
 {
     (void)arg;
@@ -10792,8 +10791,7 @@ static void *mon_thread(void *arg)
     uint32_t ft_mid_nv = 0, ft_real_rec = 0;   // FTRACE: hold of the last generated frame, record of the real on screen
     uint32_t vb_par[2][2] = {{0, 0}, {0, 0}};  // T22a: [0=mid, 1=real][vs.count mod 2] per 2 s window
     int aff_done = 0;
-    uint64_t aff_t = 0, aff_n = 0, aff_late = 0;
-    int aff_ev = 0;
+    uint64_t aff_t = 0, aff_n = 0;
     for (;;) {
         int woke_vb = cc_mon_wait();   // 500 us sleep as before, or with monev the next vblank / flip event
         g_cc_mon_wakes++;
@@ -10801,9 +10799,12 @@ static void *mon_thread(void *arg)
         // A game that keeps this thread's core busy starves it: it then sees only some of the generated frames and calls the
         // rest "missed" (a camera showed all of them), and the pacer works with late times. Seen in two games: 160..430
         // wake-ups a second instead of 1000. A starved monitor moves to core 6, once.
+        // Not with events: there core 6 made it later for good, after one slow window (median behind the vblank, before -> after,
+        // PS4 Pro, 2026-12-25: CUSA16579 355 -> 2160 us, CUSA06534 173 -> 907, CUSA07412 301 -> 851).
+        if (g_cc_monev) aff_t = 0;   // a window begun with events is not one of the poll
         if (!aff_done && !g_cc_monev) {
             uint64_t aw = sceKernelGetProcessTime();
-            if (aff_ev || !aff_t) { aff_t = aw; aff_n = 0; aff_ev = 0; }   // a window begun with events is not this one
+            if (!aff_t) { aff_t = aw; aff_n = 0; }
             aff_n++;
             if (aw - aff_t >= 2000000ull) {
                 uint32_t per_s = (uint32_t)(aff_n * 1000000ull / (aw - aff_t));
@@ -10824,20 +10825,6 @@ static void *mon_thread(void *arg)
             __atomic_store_n(&g_vblank_cnt, vs.count, __ATOMIC_RELEASE);
             vblank_pll_update(vs.count, vs.processTime);
             if (woke_vb) cc_mon_vblank_latency(vs.processTime);
-            if (woke_vb && !aff_done && g_cc_monev) {   // the same with events: a starved monitor wakes long after the vblank that woke it
-                const uint64_t aw = sceKernelGetProcessTime();
-                aff_ev = 1;
-                if (!aff_n++) { aff_t = aw; aff_late = 0; }
-                aff_late += aw > vs.processTime ? aw - vs.processTime : 0u;
-                if (aw - aff_t >= 2000000ull) {
-                    if (aff_late / aff_n >= MON_LATE_US) {
-                        aff_done = 1;
-                        const int32_t arc = ((int32_t (*)(OrbisPthread, uint64_t))(void *)scePthreadSetaffinity)(scePthreadSelf(), 0x40ull);
-                        lg("cadence monitor: %u us behind the vblank on average, starved -> core 6: 0x%08x\n", (unsigned)(aff_late / aff_n), (unsigned)arc);
-                    }
-                    aff_n = 0;
-                }
-            }
         }
         __atomic_store_n(&g_cur_pending_flips, (uint32_t)(fs.flipPendingNum > 0 ? fs.flipPendingNum : 0), __ATOMIC_RELEASE);
         {   // LOOP: canvas frame finished on the GPU (seen within one monitor period)
