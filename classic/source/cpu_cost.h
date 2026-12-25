@@ -47,6 +47,17 @@ static inline uint32_t cc_mon_timeout_us(int hz, uint64_t now, uint64_t vb_t, ui
     return to < 100u ? 100u : to;
 }
 
+// monev: the display went on in so many waits and no vblank event came in any of them: they do not come any more (after rest mode?). Without them
+// the monitor would look every 20 ms only. 1 = poll from now on. A jump of the count (another handle, a game that was away) is one wait.
+#define CC_EV_DEAD_N 30u
+typedef struct { uint64_t last; uint32_t n; } CcEvDead;
+static inline int cc_ev_dead(CcEvDead *d, uint64_t cnt, int vb)
+{
+    d->n = vb ? 0u : d->n + (cnt != d->last);
+    d->last = cnt;
+    return d->n >= CC_EV_DEAD_N;
+}
+
 // Sleep lateness average (us): 1/8 per sample, lateness clamped to CC_LATE_CAP_US.
 static inline uint32_t cc_late_ema(uint32_t ema, uint64_t asked_us, uint64_t slept_us)
 {

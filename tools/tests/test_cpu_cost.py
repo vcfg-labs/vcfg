@@ -315,6 +315,25 @@ class MonitorWait(unittest.TestCase):
         self.assertEqual(r, dict(hz60=20000, idle=5942, idle_late=20000, pair=2500, pair_near=500, pair_first=500, pair_long=5942, pair_lost=5942,
                                  no_vblank=20000, soon=100))
 
+    def test_events_that_stop(self):
+        out = compile_and_run(r"""
+#include <stdio.h>
+#include <stdint.h>
+#include "cpu_cost.h"
+int main(void)
+{
+    CcEvDead d = { 0 }; uint64_t c = 0; int dead = 0;
+    for (int i = 0; i < 5000; i++) { c++; dead |= cc_ev_dead(&d, c, 1); dead |= cc_ev_dead(&d, c, 0); }   /* an event at every refresh, a flip event between */
+    for (int i = 0; i < 5000; i++) dead |= cc_ev_dead(&d, c, 0);                                        /* 120 Hz: looks inside one refresh */
+    for (int i = 0; i < 200; i++) { c += 1000; dead |= cc_ev_dead(&d, c, 0); c++; dead |= cc_ev_dead(&d, c, 1); }   /* the game was away */
+    c = 5; dead |= cc_ev_dead(&d, c, 0); printf("healthy %d\n", dead);
+    int n = 0; while (!cc_ev_dead(&d, ++c, 0)) n++; printf("stopped %d\n", n);
+    return 0;
+}
+""")
+        self.assertEqual({k: int(v) for k, v in rows(out).items()}, {"healthy": 0, "stopped": 28})
+        self.assertIn("cc_ev_dead(&s_dead,", extract_function(MAIN_C, "static int cc_mon_wait(void)"))
+
     def test_wiring(self):
         w = extract_function(MAIN_C, "static int cc_mon_wait(void)")
         self.assertIn("hz >= 100 && !g_cc_eq_pair ? CC_MON_POLL_US", w)

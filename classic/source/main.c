@@ -8312,6 +8312,7 @@ static int g_cc_eq_made = 0, g_cc_eq_vb = 0;
 static volatile int g_cc_eq_pair = 0;   // cc_mon_kick can wake the monitor
 static uint64_t cc_mon_pair(uint32_t *ready_us);
 static volatile uint64_t g_vblank_t_us;
+static volatile uint64_t g_vblank_cnt;
 static int32_t g_cc_eq_h = -1;
 static int cc_mon_attach(int32_t h)
 {
@@ -8358,6 +8359,11 @@ static int cc_mon_wait(void)
             g_cc_mon_to++;   // timeout or interrupted: sample anyway
         } else {
             lg("monitor events: wait 0x%08x -> polling as before\n", (unsigned)rc);
+            g_cc_monev = 0;
+        }
+        static CcEvDead s_dead;
+        if (cc_ev_dead(&s_dead, __atomic_load_n(&g_vblank_cnt, __ATOMIC_ACQUIRE), vb)) {
+            lg("monitor events: none for %u refreshes -> polling as before\n", CC_EV_DEAD_N);
             g_cc_monev = 0;
         }
         return vb;
