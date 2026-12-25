@@ -158,6 +158,7 @@ static int scePthreadCreate(OrbisPthread *t, void *at, void *(*f)(void *), void 
     return 0;
 }
 static void cc_read_cuts(void) {}
+static void bw_stop(void) {}
 
 /* ---- the files and frame 120's surroundings ---- */
 static fg_config_t g_file;

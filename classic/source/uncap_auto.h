@@ -605,6 +605,8 @@ static int ua_flip_row(int want)   // -1: the rest of this file knows more
     const int held = ua_held(300);
     return held == 2 ? OPT_UC_LOCK : held == 1 ? OPT_UC_HELD : OPT_UC_STAY;
 }
+static int ua_dark(void) { return g_ua.k >= 0 && g_ua.r && g_ua.r->open >= 0 && !g_ua.r->seen; }   // as rm_dark
+static void ua_black(void) { g_ua.r->seen = 5; ua_save(); }
 static void ua_io_tick(uint64_t now)   // io thread, once a second; in a pause every call takes a sample of the GPU
 {
     ua_flip_tick(now);
@@ -664,7 +666,6 @@ static void ua_io_tick(uint64_t now)   // io thread, once a second; in a pause e
            !r->ref ? "not held at 30 so far, looking on" : ua_next(r, g_ua.cands, g_ua.engine) == UA_ENGINE ? "it is held there, the engine's limit is tried now" : "it is held at 30, the next start tries", kept ? "" : " (NOT saved)");
         return;
     }
-    if (flips < INJECT_AFTER_FLIPS && r->open >= 0 && !r->seen && sceKernelGetProcessTime() - g_boot_t0 >= RM_BLACK_US) { r->seen = 5; ua_save(); }
     if (flips >= INJECT_AFTER_FLIPS && (g_ua_trying || flips < UA_SHOWN || !r->seen)) {
         const int was = r->seen, s = beta_watch_tick(&g_ua.watch, flips);
         if (s == 1) r->seen = 2;

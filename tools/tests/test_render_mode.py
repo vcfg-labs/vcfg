@@ -44,6 +44,7 @@ I. the scan-out stays 1920x1080 and the scene alone gets the size: that works to
    count; a game that is never scanned, or never shows a scene, does not hold up the search.
 Then the same program with a broken copy of the header has to fail (the mark, the ranking, the limit, the blame, the verdicts).
 """
+import concurrent.futures
 import json
 import pathlib
 import re
@@ -66,6 +67,7 @@ def fn(s: str, head: str) -> str:
 
 
 MAIN, UPS, RSCALE, RMODE = read("main.c"), read("upscale.h"), read("render_scale.h"), read("render_mode.h")
+WATCH = "#define BW_HOST\nstatic int ua_dark(void) { return 0; }\nstatic void ua_black(void) {}\nstatic int bw_over;\n" + read("black_watch.h")
 USCALE, GVC = read("ue_scale.h"), read("gv.c")
 target = GVC[GVC.index("static uint32_t g_main_w, g_main_h"):GVC.index("static void process_scan(void)")]
 RSCALE = RSCALE[:RSCALE.index("static const VoAttr *rs_scanout_note(")]   # only a tag start uses it
@@ -162,7 +164,7 @@ static struct { int render_mode; } g_cfg, g_menu_edit;
 static volatile int g_menu_open;
 static int g_is_neo = 0, g_bench_enabled = 0, g_adapt_early_crashes, g_adapt_oom_fg_off;
 static uint32_t g_flips, g_vo_submit_flips;
-static volatile int g_rm_trying, g_rm_left;
+static volatile int g_rm_trying, g_rm_left; static int g_rm_blamed;
 static struct { int state, half; uint32_t own_w, own_h; } g_ups;
 static int g_can;                       /* what ups_front_register finds out: a set below 1280x720 can be shown */
 static char g_app[8] = "01.00";
@@ -231,13 +233,14 @@ static void start(int mode)                           /* plugin_load */
     g_cfg.render_mode = mode; gv_half_wide = g_is_neo;
     { static const RmFull b = { 1920, 1080, 1920, 1080 }; rm_sizes(&b); g_rs_full[0][0] = 1920; g_rs_full[0][1] = 1080; g_rs_full[1][0] = g_rs_full[1][1] = 0; g_rm_sized = 0; }
     memset(&g_rr, 0, sizeof(g_rr)); g_rr_own = g_rr_put = 0; g_us_by = 0; g_us_game = 0; g_rm_stay = -1; memset((void *)g_us_own, 0, sizeof(g_us_own)); memset(&g_us, 0, sizeof(g_us)); 
-    g_boot_t0 = g_now;
+    g_boot_t0 = g_now; bw_over = 0;
     rm_last_start();
     g_title_upgraded = 0;
     rs_boot();
     us_boot();
 }
-static void sec(int fps) { g_now += 1000000; g_flips += (uint32_t)fps; scan_frame(); rs_io_tick(g_now); }
+/* a start without a frame has no io thread, only the black watch (main.c starts the thread at frame 120; here it runs from the first second with frames on) */
+static void sec(int fps) { g_now += 1000000; g_flips += (uint32_t)fps; scan_frame(); if (!g_flips) { if (!bw_over) bw_over = bw_look(g_now); } else rs_io_tick(g_now); }
 static uint32_t g_round = 1;                          /* the game rounds its rows up to this */
 static int play(int s)                                /* s seconds of the game; 0 = it died */
 {
@@ -1233,9 +1236,9 @@ int main(int argc, char **argv)
 """
 
 
-def run(name: str, rmode: str) -> tuple[int, str]:
+def run(name: str, rmode: str, uscale: str = USCALE) -> tuple[int, str]:
     c, bc = OUT / f"{name}.c", OUT / f"{name}.bc"
-    body = [PRE, heal, gate, "static BetaExpState g_bx;\n", real, marker, ups, '#include "opt_status.h"\n', RSCALE, USCALE, rmode, T]
+    body = [PRE, heal, gate, "static BetaExpState g_bx;\n", real, marker, ups, '#include "opt_status.h"\n', RSCALE, uscale, rmode, WATCH, T]
     c.write_text("\n".join(body).replace("#pragma once\n", ""), encoding="utf-8", newline="\n")
     r = subprocess.run([str(LLVM / "clang.exe"), "--target=x86_64-pc-windows-msvc", "-O0", "-w", "-I", str(SRC), "-emit-llvm", "-c", str(c), "-o", str(bc)],
                        capture_output=True, text=True)
@@ -1249,7 +1252,8 @@ OUT.mkdir(parents=True, exist_ok=True)
 rc, out = run("t", RMODE)
 print(out)
 fail = rc != 0
-# a broken copy has to be noticed
+# a broken copy has to be noticed; three at a time
+M = []
 for name, a, b in (
     ("no_mark", "    if (!rm_save()) {\n        r->open = -1;", "    if (0) {\n        r->open = -1;"),
     ("rank", "return c->prot & 2 ? 0 : 4;", "return 4;"),
@@ -1278,7 +1282,7 @@ for name, a, b in (
     ("early_dies", "const int early = !crash && !r->seen;", "const int early = 0;"),
     ("early_ever", "(early ? proven ? 3 : 2 :", "(early ? 99 :"),
     ("early_proven", "(early ? proven ? 3 : 2 :", "(early ? 2 :"),
-    ("black", "{ r->seen = 3; rm_save(); }", "{ }"),
+    ("black", "{ g_rm.r->seen = 3; rm_save(); }", "{ }"),
     ("black_slow", "!was || was == 3 || s == 0", "!was || (was != 3 && s == 0)"),
     ("forget", "for (int i = 0; i < g_rm.n && g_title_upgraded; i++) forgot", "for (int i = 0; i < 0; i++) forgot"),
     ("forget_all", "if (r->tried[i].why & 1) { r->tried[n].k", "if (0) { r->tried[n].k"),
@@ -1326,12 +1330,8 @@ for name, a, b in (
     ("verdict", "return draws < 128u || (t_w <= so_w + 16u && t_h <= so_h + 16u);", "return 1;"),
 ):
     assert RMODE.count(a) == 1, name
-    rc, out = run("m_" + name, RMODE.replace(a, b))
-    if rc != 1:
-        print(f"FAIL: the copy without \"{name}\" gives {rc}\n{out[-400:]}")
-        fail = True
+    M.append((name, RMODE.replace(a, b), USCALE, 1))
 
-whole = USCALE
 for name, a, b in (   # the search for the list of ratios
     ("ratio_five", "{ 5, 6 }", "{ 4, 5 }"),
     ("ratio_field", "if (r->n && r->field != field) break;", ""),
@@ -1358,12 +1358,14 @@ for name, a, b in (   # the search for the list of ratios
     ("ratio_all", " && sceKernelMprotect((void *)r->boot, 6, VM_PROT_ALL) == 0);", ");"),
     ("ratio_turned", "        const uintptr_t t = over; over = under; under = t;\n", ""),
 ):
-    assert whole.count(a) == 1, name
-    USCALE = whole.replace(a, b)
-    rc, out = run("m_" + name, RMODE)
-    if rc in (0, 2):   # it may also die of an address it has not found
-        print(f"FAIL: the copy without \"{name}\" gives {rc}\n{out[-400:]}")
-        fail = True
+    assert USCALE.count(a) == 1, name
+    M.append((name, RMODE, USCALE.replace(a, b), None))   # it may also die of an address it has not found
+with concurrent.futures.ThreadPoolExecutor(3) as ex:
+    for (name, _, _, good), (rc, out) in zip(M, ex.map(lambda m: run("m_" + m[0], m[1], m[2]), M)):
+        if rc in (0, 2) or (good and rc != good):
+            print(f"FAIL: the copy without \"{name}\" gives {rc}\n{out[-400:]}")
+            fail = True
+print(f"{len(M)} broken copies")
 
 # main.c: where the pieces are called, the config key, the crash handler
 load = MAIN[MAIN.index("load_early_adapt_cfg();"):]
@@ -1372,6 +1374,8 @@ for ok, what in (
     (order == sorted(order), "plugin_load: the last start is settled before the self-healers, the image changed after them"),
     ('strcmp(key, "render_mode") == 0) c->render_mode = (val >= 1 && val <= 4) ? val : 0;' in MAIN, "the config key"),
     ("g_cfg.render_mode   = c.render_mode;" in MAIN, "the early config"),
+    (0 < MAIN.index("    io_started = 1;\n    bw_stop();\n") < MAIN.index("scePthreadCreate(&th2, NULL, io_thread") and "num=%d\", handle, startIndex, bufferNum);\n    bw_start();\n" in MAIN,
+     "the black watch runs from the first RegisterBuffers on and is over before the io thread starts"),
     (0 < MAIN.find("\n    gv_half_wide = g_is_neo;") < MAIN.index("\n    rs_boot();"), "a Pro counts checkerboard targets"),
     (re.search(r"c->render_mode\s+= 0;", MAIN), "off by default"),
     ('    fprintf(f, "render_mode = %d\\n", c.render_mode);' in MAIN, "the menu's save"),

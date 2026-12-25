@@ -702,6 +702,8 @@ static void rm_memo(void)
     lg("RENDER MODE: the game draws 1920x1080 again -> classic-%s.auto (%s) deleted\n", g_title_id, line);
 }
 // io thread, once a second
+static int rm_dark(void) { return g_rm.k >= 0 && g_rm.r && g_rm.r->open >= 0 && !g_rm.r->seen; }   // no frame of this start has been seen yet (black_watch.h)
+static void rm_black(void) { g_rm.r->seen = 3; rm_save(); }
 static void rm_io(void)
 {
     RmRec *r = g_rm.r;
@@ -724,10 +726,7 @@ static void rm_io(void)
     uint32_t flips = g_flips + g_vo_submit_flips;
     const int firm = rm_firm(r, g_rm.k, g_rm.mode);
     if (r->open >= 0) g_rm_trying = !firm;   // whose fault a crash is. plugin_load has asked it already (uncap_auto.h), for a menu's verdict: no trial
-    if (flips < INJECT_AFTER_FLIPS) {
-        if (r->open >= 0 && !r->seen && sceKernelGetProcessTime() - g_boot_t0 >= RM_BLACK_US) { r->seen = 3; rm_save(); }
-        return;
-    }
+    if (flips < INJECT_AFTER_FLIPS) return;
     if (r->open >= 0 && (g_rm.result < 0 || !firm)) {   // a hang leaves no crash report
         int was = r->seen, s = beta_watch_tick(&g_rm.watch, flips);
         if (s == 1) r->seen = 2;

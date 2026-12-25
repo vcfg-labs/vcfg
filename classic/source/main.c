@@ -10854,6 +10854,7 @@ static void *mon_thread(void *arg)
     uint32_t vb_par[2][2] = {{0, 0}, {0, 0}};  // T22a: [0=mid, 1=real][vs.count mod 2] per 2 s window
     int aff_done = 0;
     uint64_t aff_t = 0, aff_n = 0, aff_late = 0;
+    int aff_ev = 0;
     for (;;) {
         int woke_vb = cc_mon_wait();   // 500 us sleep as before, or with monev the next vblank / flip event
         g_cc_mon_wakes++;
@@ -10863,7 +10864,7 @@ static void *mon_thread(void *arg)
         // wake-ups a second instead of 1000. A starved monitor moves to core 6, once.
         if (!aff_done && !g_cc_monev) {
             uint64_t aw = sceKernelGetProcessTime();
-            if (!aff_t) aff_t = aw;
+            if (aff_ev || !aff_t) { aff_t = aw; aff_n = 0; aff_ev = 0; }   // a window begun with events is not this one
             aff_n++;
             if (aw - aff_t >= 2000000ull) {
                 uint32_t per_s = (uint32_t)(aff_n * 1000000ull / (aw - aff_t));
@@ -10886,6 +10887,7 @@ static void *mon_thread(void *arg)
             if (woke_vb) cc_mon_vblank_latency(vs.processTime);
             if (woke_vb && !aff_done && g_cc_monev) {   // the same with events: a starved monitor wakes long after the vblank that woke it
                 const uint64_t aw = sceKernelGetProcessTime();
+                aff_ev = 1;
                 if (!aff_n++) { aff_t = aw; aff_late = 0; }
                 aff_late += aw > vs.processTime ? aw - vs.processTime : 0u;
                 if (aw - aff_t >= 2000000ull) {
@@ -11154,11 +11156,13 @@ static void *mon_thread(void *arg)
     return NULL;
 }
 
+static void bw_stop(void);
 static void io_start(void)
 {
     static int io_started = 0;
     if (io_started) return;
     io_started = 1;
+    bw_stop();
     cc_read_cuts();
     OrbisPthread th2;
     int r2 = scePthreadCreate(&th2, NULL, io_thread, NULL, "bb_io");
@@ -15636,6 +15640,7 @@ static void upsrep_note(const char *where);   // ups_report.h (dev): how often t
 #include "neomap.h"         // NEOMAP: where the game asks "is this a Pro?", and a yes at one place (flags LOG_DIR/neomap, LOG_DIR/uncap "neo <k>")
 #include "mempool_probe.h"  // MEMPOOL: does the game keep its memory in a kernel memory pool, and how much of it is unused (flag LOG_DIR/mempool_probe)
 #include "uncap_auto.h"     // UNCAP AUTO: the menu row "Unlock FPS" on top of it (config key uncap_auto, off by default)
+#include "black_watch.h"    // a start on a changed constant that shows nothing
 
 int32_t sceVideoOutRegisterBuffers_hook(int32_t handle, int32_t startIndex, void *const *addresses, int32_t bufferNum, const VoAttr *attr)
 {
@@ -15646,6 +15651,7 @@ int32_t sceVideoOutRegisterBuffers_hook(int32_t handle, int32_t startIndex, void
     flush_map_run();
     if (g_dbg_hooks) crash_handlers_install();
     STAGE("RegisterBuffers enter: handle=%d start=%d num=%d", handle, startIndex, bufferNum);
+    bw_start();
     VoAttr rs_attr;
     if (g_rs_cmd.mode == 2) attr = rs_scanout_note(attr, &rs_attr);   // tag start: the candidate behind the scan-out size
     VoAttr fixed_attr;

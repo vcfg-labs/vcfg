@@ -160,7 +160,7 @@ static volatile int g_menu_open;
 static volatile int g_is_neo = 0;
 static int g_bench_enabled = 0, g_adapt_early_crashes, g_adapt_oom_fg_off;
 static uint32_t g_flips, g_vo_submit_flips;
-static volatile int g_rm_trying, g_rm_left, g_ua_trying;
+static volatile int g_rm_trying, g_rm_left, g_ua_trying; static int g_rm_blamed;
 static struct { int state, half; uint32_t own_w, own_h; } g_ups;
 static char g_app[8] = "01.00";
 static const char *gv_appver(void) { return g_app; }
@@ -373,18 +373,19 @@ static void reset(void)
     g_opens = g_writes = g_pages = g_modlists = 0;
 }
 static void boot_only(void) { reset(); memset(g_fs, 0, sizeof(g_fs)); g_cfg.uncap_auto = 1; ua_boot(); }
+static int bw_over;                           /* before frame 120 no io thread runs, only the black watch */
 static void start2(int on, int mode)          /* plugin_load */
 {
     reset();
     g_cfg.uncap_auto = on; g_cfg.render_mode = mode;
-    g_boot_t0 = g_now;
+    g_boot_t0 = g_now; bw_over = 0;
     ua_last_start(); rm_last_start();
     g_title_upgraded = 0;
     rs_boot(); uc_boot(); neo_boot(); ua_boot();
     CHECK(!g_unmarked, "changed without a mark on the disk: %s", fs_get(REC)); g_unmarked = 0;
 }
 static void start(void) { start2(1, 0); }
-static void sec(int fps) { g_now += 1000000; g_flips += (uint32_t)fps; rs_io_tick(g_now); uc_io_tick(g_now); neo_io_tick(g_now); ua_io_tick(g_now); }
+static void sec(int fps) { g_now += 1000000; g_flips += (uint32_t)fps; if (g_flips < INJECT_AFTER_FLIPS) { if (!bw_over) bw_over = bw_look(g_now); return; } rs_io_tick(g_now); uc_io_tick(g_now); neo_io_tick(g_now); ua_io_tick(g_now); }
 static void secs(int n, int fps) { for (int i = 0; i < n && !g_dead; i++) sec(fps); }
 static uint32_t size_at(int h) { uint32_t v; memcpy(&v, g_img + 0x902 + 4 * h, 4); return v; }
 static int play(int s)                        /* s seconds; 0 = it died */
@@ -1037,7 +1038,7 @@ int main(int argc, char **argv)
 def run(name: str, rmode: str, uauto: str) -> tuple[int, str]:
     c, bc = OUT / f"{name}.c", OUT / f"{name}.bc"
     body = [PRE, heal, gate, "static BetaExpState g_bx;\n", real, marker, ups, '#include "opt_status.h"\n', RSCALE, USCALE, rmode,
-            '#include "uncap.h"\n#include "game_imports.h"\n#include "neomap.h"\n', uauto, T]
+            '#include "uncap.h"\n#include "game_imports.h"\n#include "neomap.h"\n', uauto, "#define BW_HOST\n" + read("black_watch.h"), T]
     c.write_text("\n".join(body).replace("#pragma once\n", ""), encoding="utf-8", newline="\n")
     r = subprocess.run([str(LLVM / "clang.exe"), "--target=x86_64-pc-windows-msvc", "-O1", "-w", "-I", str(SRC), "-emit-llvm", "-c", str(c), "-o", str(bc)],
                        capture_output=True, text=True)
@@ -1079,7 +1080,7 @@ M = (
     ("proven2", "u", ": proven ? 2 : *died", ": proven ? 3 : *died"),
     ("early_dies", "u", "const int early = !crash && !r->seen;", "const int early = 0;"),
     ("early_ever", "u", "(early ? proven ? 3 : 2 :", "(early ? 99 :"),
-    ("black", "u", "{ r->seen = 5; ua_save(); }", "{ }"),
+    ("black", "u", "{ g_ua.r->seen = 5; ua_save(); }", "{ }"),
     ("forget", "u", "for (int i = 0; i < g_ua.n && g_title_upgraded; i++) forgot", "for (int i = 0; i < 0; i++) forgot"),
     ("none_paused", "u", "if (r->none) { if (g_ua.look.run) ua_afresh(); return; }", "if (r->none) return;"),
     ("proven1", "u", ": proven ? 2 : *died", ": proven ? 1 : *died"),
