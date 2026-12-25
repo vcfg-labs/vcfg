@@ -12672,6 +12672,15 @@ static void tick(uint32_t n, uint32_t handle, uint32_t index, uint32_t mode)
                     g_last_disk_hash = 0;
                     gv_start(g_inject_on == 8 && mbufs_ready(handle) && fg_res_supported(g_bw, g_bh));
                     lg("auto-detect: game dropped to %.1f fps (30 fps class) -> FrameGen auto-enabled\n", rfps);
+                    // a splash at 60 made frame 120 say native_60fps; the VCFG app explains the LAST ladder line to the player
+                    if (g_ladder_classic_boot && !g_canvas_mode && !g_fg_off && g_inject_on == 8 && mbufs_ready(handle) &&
+                        strcmp(g_ladder_tag_last, "native_60fps") == 0) {
+                        g_ladder_tag_last = "classic_236";
+                        g_vs.ladder = 4;
+                        const char *own = g_fgp_want == FGP_CLASSIC && g_fgp == FGP_CLASSIC ? "[fg_path CLASSIC honoured] " : "";
+                        lg("LADDER step 4 (classic_236): %s%.1f fps at flip %u, only the start ran at 60 -> FG on\n", own, rfps, n);
+                        STAGE("LADDER step 4 (classic_236): %s%.1f fps at flip %u, only the start ran at 60 -> FG on", own, rfps, n);
+                    }
                 }
             }
         }
