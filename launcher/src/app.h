@@ -91,7 +91,7 @@ typedef struct {
     Settings s;
     DevCfg dev;
     GameOpt opt;                               // the rows of the game's own menu that have no default for all games
-    int menu_off;                              // FG is off but the plugin stays mapped: the game's own menu said so, or a row of opt works without FG
+    int menu_off;                              // FG is off but the plugin stays mapped: 1 = the game's own menu said so (it is the way back), 2 = a row of opt works without FG
 } Game;
 
 // The engine a game runs with: when manual_mode is 0, AUTO = the table entry.

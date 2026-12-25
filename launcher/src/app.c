@@ -1250,7 +1250,7 @@ static void change_opt(Game *g, int row, int dir)
     case 16: o->gv = !o->gv; o->changed |= OPTB_GV; break;
     case 17: o->force = !o->force; o->changed |= OPTB_FORCE; break;
     }
-    if (!g->s.fg && row <= 14) g->menu_off = opt_works_alone(g);
+    if (!g->s.fg && row <= 14 && g->menu_off != 1) g->menu_off = opt_works_alone(g) ? 2 : 0;   // 1: the game's own menu said so
 }
 static void set_msg(App *a, const char *s) { a->rec_msg[0] = 0; cat(a->rec_msg, s); }
 // Recording of the hotkey (Cross starts it, Cross saves): the largest set of L1 R1 L2 R2 L3 R3 held at the same moment during
@@ -1413,7 +1413,7 @@ int app_input(App *a, uint32_t b)
         else if (!(a->row == 0 && a->tab == TAB_GAMES && fg_locked(a->games[a->sel].testing))) {
             if (a->row >= 11) change_opt(&a->games[a->sel], a->row, dir);
             else change(s, a->row, dir);
-            if (a->row == 0 && a->tab == TAB_GAMES) a->games[a->sel].menu_off = !s->fg && opt_works_alone(&a->games[a->sel]);   // the player's own word here; the rows below it stay in force
+            if (a->row == 0 && a->tab == TAB_GAMES) a->games[a->sel].menu_off = !s->fg && opt_works_alone(&a->games[a->sel]) ? 2 : 0;   // the player's own word here; the rows below it stay in force
         }
         a->dirty = 1;
     }

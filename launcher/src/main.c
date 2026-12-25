@@ -1683,7 +1683,7 @@ static void load_settings(App *a)
                 g->s = (Settings){ ini_int(s, "framegen", a->defaults.fg), ini_int(s, "preset", 0), ini_int(s, "sharpness", 40), ini_int(s, "enhance", 1), ini_int(s, "overlay", 0),
                                    ini_int(s, "below30", 0) != 0, ini_int(s, "shallow_queue", 0) != 0,
                                    fg_ver_sanitize(ini_int(s, "fg_ver", a->defaults.fg_ver)), hz_sanitize(ini_int(s, "target_hz", a->defaults.target_hz)), mult_sanitize(ini_int(s, "fg_mult", a->defaults.fg_mult)) };   // absent = plugin default
-                g->menu_off = !ini_int(s, "framegen", 1) && (strstr(s, MENU_SAVED) || ini_int(s, "menu_off", 0));
+                g->menu_off = !ini_int(s, "framegen", 1) ? strstr(s, MENU_SAVED) ? 1 : ini_int(s, "menu_off", 0) : 0;
                 int mm = ini_int(s, "manual_mode", 0);
                 int pm = ini_int(s, "post_mid", 0);
                 if (pm == 3) g->dev.post_mid = 3;
@@ -1818,7 +1818,7 @@ static void save_settings(App *a)
             const int turned_on = s->fg && cb && !ini_int((const char *)cb, "framegen", 1);
             free(cb);
             if (ov_only(a, g)) { size_t bl = strlen(buf); snprintf(buf + bl, sizeof(buf) - bl, "overlay_only=1\n"); }
-            if (!s->fg && g->menu_off) { size_t bl = strlen(buf); snprintf(buf + bl, sizeof(buf) - bl, "menu_off=1\n"); }   // for the app's next start; the plugin does not read it
+            if (!s->fg && g->menu_off) { size_t bl = strlen(buf); snprintf(buf + bl, sizeof(buf) - bl, "menu_off=%d\n", g->menu_off); }   // for the app's next start; the plugin does not read it
             write_all(path, buf, strlen(buf));
             snprintf(path, sizeof(path), CFGDIR "/tile_%s", g->id);
             if (ti >= 0) { char tb[16]; snprintf(tb, sizeof(tb), "%d\n", ti); write_all(path, tb, strlen(tb)); }
@@ -1868,7 +1868,9 @@ static void do_reset_dev(App *a)
     g->buf_sel = BUF_AUTO;
     g->s.b30   = 0;
     g->s.shq   = 0;
+    const int lk = g->dev.fps_lock;   // stays in the file: the row shows it
     memset(&g->dev, 0, sizeof(g->dev));
+    g->dev.fps_lock = lk;
     reset_pipeline_keys(g->id);
     snprintf(path, sizeof(path), CFGDIR "/safe-%s.state", g->id); remove(path);
     snprintf(path, sizeof(path), CFGDIR "/safe-%s.boot", g->id);  remove(path);
@@ -1947,7 +1949,7 @@ static void do_apply_advice(App *a)
     d->reg_mode    = d->rec_reg_mode;
     d->pace_order  = d->rec_pace_order;
     d->post_mid    = d->rec_post_mid;
-    d->fps_lock    = d->rec_fps_lock;
+    if (d->rec_manual) d->fps_lock = d->rec_fps_lock;
     d->tile_mode   = d->rec_tile_mode;
     g->s.fg  = 1;
     g->s.b30 = 0;
@@ -2558,7 +2560,9 @@ static void do_install(App *a)
     for (int i = 0; i < a->ngames; i++) {
         a->games[i].eng_sel = SEL_AUTO;
         a->games[i].buf_sel = BUF_AUTO;
+        const int lk = a->games[i].dev.fps_lock;
         memset(&a->games[i].dev, 0, sizeof(a->games[i].dev));
+        a->games[i].dev.fps_lock = lk;
     }
     a->debug_log = file_exists(CFGDIR "/debug_log");
     save_settings(a);
@@ -2624,6 +2628,7 @@ static void do_clean(App *a)
         g->eng_sel = SEL_AUTO;
         g->buf_sel = BUF_AUTO;
         memset(&g->dev, 0, sizeof(g->dev));
+        g->opt = GAMEOPT_DEFAULT; g->menu_off = 0;
         g->s = a->defaults;
         if (testing_blocks(g->testing)) g->s.fg = 0;
         if (fg_locked(g->testing)) g->s.fg = 1;

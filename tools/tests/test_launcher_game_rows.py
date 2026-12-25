@@ -6,7 +6,8 @@ They were only in the menu in the game (owner, 2026-12-25). The real app.c and m
  2. a save writes only the rows moved in the app: what the running game wrote meanwhile stays, and nothing is written for a game without a file;
  3. Upscaler needs a render scale, Game vectors L3, HUD protection / Game vectors / Force FG frame generation; the defaults and the new engine have none;
  4. with FG off FPS lock, Render scale and Unlock FPS keep the plugin mapped, through a save and a load; off on the card it is not mapped;
- 5. each key is there once, and the plugin's parser has it with that range.
+ 5. each key is there once, and the plugin's parser has it with that range;
+ 6. the rows show what the file has after a reset, an install, the advisor and a wipe; FG switched off in the game's own menu keeps the plugin whatever a row does.
 """
 from __future__ import annotations
 
@@ -161,6 +162,41 @@ def check(h: LauncherHarness) -> None:
         assert not g.s.fg and not mapped(h, sb), "off on the card: no plugin"
         assert "FG OFF/NO PLUGIN" in h.draw_screen(sb.app, 0, detail=0, dev_expand=0)
     print("4 FG off: the rows that work without it keep the plugin, the card switches all off")
+
+    lock = lambda g: (60, 20, 25, 30, 35, 40, 45, 50, 55)[g.dev.fps_lock]  # noqa: E731                 # 6
+    for name in ("harness_do_reset_dev", "harness_do_install", "harness_do_apply_advice"):
+        with Sandbox(h) as sb:
+            g = opened(h, sb, full)
+            if name == "harness_do_apply_advice":
+                sb.write_cfg(f"adapt-{T}.ini", "shave_mode = 0\nreg_mode = 1\npace_order = 2\nadapt_ver = 238\n")
+                h.lib.harness_load_settings(ctypes.byref(sb.app))
+                assert not g.dev.rec_manual
+            getattr(h.lib, name)(ctypes.byref(sb.app))
+            L = saved(h, sb)
+            assert "fps_lock=40" in L and lock(g) == 40, (name, lock(g), L)
+            sb.app.tab, sb.app.detail = 0, 1
+            go(h, sb, 11)
+            key(h, sb, RIGHT)
+            assert "fps_lock=45" in saved(h, sb), (name, "one step from what the row showed")
+    with Sandbox(h) as sb:
+        g = opened(h, sb, full)
+        h.lib.harness_do_clean(ctypes.byref(sb.app))
+        o = g.opt
+        assert (o.rscale, o.uncap, o.ups, o.hud, o.gv, o.force, o.changed, lock(g), g.menu_off) == (0, 0, 1, 1, 1, 0, 0, 60, 0), "the files are gone, so are their values"
+    saved_by_game = re.search(r'#define MENU_SAVED "([^"]+)"', (ROOT / "launcher/src/main.c").read_text(encoding="utf-8"))[1]
+    for text in (f"framegen=0\n{saved_by_game}\n", "framegen=0\nmenu_off=1\n"):       # as the game left it; as the app has rewritten it
+        with Sandbox(h) as sb:
+            for row, on, off in ((14, RIGHT, LEFT), (12, RIGHT, LEFT), (11, RIGHT, LEFT)):
+                g = opened(h, sb, text)
+                assert mapped(h, sb), text
+                go(h, sb, row)
+                key(h, sb, on)
+                key(h, sb, off)
+                assert not g.opt.uncap and not g.opt.rscale and lock(g) == 60
+                assert mapped(h, sb) and "menu_off=1" in saved(h, sb), (row, "the game's own menu needs the plugin to come back")
+                h.lib.harness_load_settings(ctypes.byref(sb.app))
+                assert mapped(h, sb), row
+    print("6 the rows show the file after a reset, an install, the advisor, a wipe; the menu in the game keeps the plugin")
 
     main_c = (ROOT / "classic" / "source" / "main.c").read_text(encoding="utf-8")      # 5
     for k in ("render_mode", "uncap_auto", "upscaler", "hud_protect", "cv_gv", "force_fg", "fps_lock"):
