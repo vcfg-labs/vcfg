@@ -248,7 +248,7 @@ class TestBetaHealRuns(unittest.TestCase):
 
     def test_late_hang_turns_off(self) -> None:
         # review HIGH 1: a hang long after the steady mark (no crash report), then the user closes the game
-        out = run("boot(); steady(); play(1800); hang(10); dump(); boot(); boot();")
+        out = run("boot(); steady(); play(1800); hang(25); dump(); boot(); boot();")
         self.assertIn("DISK steady=1 stall=1 early=0", out)
         self.assertEqual(states(out)[2:], [self.HEALED, "FILE exp=0 run=0 off=1 early=0"] * 2)
         self.assertTrue(any("after crash #1 (the last start stopped flipping after the steady mark: hung)" in ln for ln in out))
@@ -256,14 +256,15 @@ class TestBetaHealRuns(unittest.TestCase):
 
     def test_stall_that_recovers_does_not_count(self) -> None:
         # a long load without flips: the marker goes back to 0 when the flips resume, a later quit is normal
-        out = run("boot(); steady(); hang(15); play(5); dump(); boot();")
+        out = run("boot(); steady(); hang(30); play(5); dump(); boot();")
         self.assertIn("DISK steady=1 stall=0 early=0", out)
         self.assertEqual(states(out)[2:], [self.ON, "FILE exp=1 run=1 off=0 early=0"])
         self.assertEqual(sum("stall marker set" in ln for ln in out), 1)
         self.assertEqual(sum("stall marker cleared" in ln for ln in out), 1)
 
     def test_short_stall_does_not_count(self) -> None:
-        out = run("boot(); steady(); play(30); hang(9); boot();")
+        # 22 s: the longest level load among the five marks in 341 starts of testers (2026-12-24); the limit was 10 s until then
+        out = run("boot(); steady(); play(30); hang(24); boot();")
         self.assertEqual(states(out)[2:], [self.ON, "FILE exp=1 run=1 off=0 early=0"])
 
     def test_rest_mode_gap_is_one_second(self) -> None:

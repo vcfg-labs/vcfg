@@ -4549,7 +4549,7 @@ static int beta_flag_fd(int fd, const char *name, int zero_off)
 //              to clear it: plugin_unload does not run when the user closes a game (755 of 760 console session files
 //              end "running", 5 "crash", none "exit"), so run = 1 alone cannot tell a quit from a hang.
 //   steady = 1 that start reached the steady mark (INJECT_AFTER_FLIPS + 600 flips)
-//   stall = 1  after the steady mark the game made no flip for BETA_EXP_STALL_TICKS seconds (the IO thread's flip
+//   stall = 1  after the steady mark the game made no flip for BETA_EXP_HANG_TICKS seconds (the IO thread's flip
 //              watchdog, beta_watch_tick; back to 0 when the flips resume): the start was hung when it ended
 //   early = N  beta-default starts in a row that ended before the steady mark without a crash report
 //   off = N    the beta defaults are off for this title: N bad starts (stays until a new version; no retry, since a
@@ -4563,7 +4563,8 @@ static int beta_flag_fd(int fd, const char *name, int zero_off)
 // early twice). One quit before the steady mark (title screen) and any quit while the game still flips do not count.
 // Pure (string.h / stdint.h only); host-tested by tools/tests/test_beta_heal.py.
 #define BETA_EXP_KEYS_CAP 200
-#define BETA_EXP_STALL_TICKS 10   // seconds without a flip after the steady mark that count as a hang
+#define BETA_EXP_STALL_TICKS 10   // seconds without a flip that count as a hang while something is on trial (render_mode.h, uncap_auto.h)
+#define BETA_EXP_HANG_TICKS 25    // and for the beta defaults: a level load takes 13 to 22 s (the 5 marks in 341 starts of 2026-12-24, all of them loads)
 typedef struct { int exp, run, steady, stall, early, off; long long crash_sec; char keys[BETA_EXP_KEYS_CAP]; } BetaExpState;
 static void beta_exp_parse(const char *t, BetaExpState *s)
 {
@@ -4638,7 +4639,7 @@ static int beta_exp_format(char *out, size_t cap, const BetaExpState *s, const c
 // the flip watchdog, one call per second after the steady mark; seq = the flip count now. Seconds are calls, not clock
 // time, so a rest-mode suspension (no thread runs) is one second, not a stall. Returns the new stall state (0 / 1)
 // when it changes, -1 when it stays.
-typedef struct { uint32_t seq; int idle, stall; } BetaWatch;
+typedef struct { uint32_t seq; int idle, stall, limit; } BetaWatch;   // limit: seconds, 0 = BETA_EXP_STALL_TICKS
 static int beta_watch_tick(BetaWatch *w, uint32_t seq)
 {
     if (seq != w->seq) {
@@ -4648,8 +4649,9 @@ static int beta_watch_tick(BetaWatch *w, uint32_t seq)
         w->stall = 0;
         return 0;
     }
-    if (w->idle < BETA_EXP_STALL_TICKS) w->idle++;
-    if (w->idle < BETA_EXP_STALL_TICKS || w->stall) return -1;
+    const int limit = w->limit ? w->limit : BETA_EXP_STALL_TICKS;
+    if (w->idle < limit) w->idle++;
+    if (w->idle < limit || w->stall) return -1;
     w->stall = 1;
     return 1;
 }
@@ -5750,7 +5752,7 @@ static void beta_exp_steady(void)
     beta_exp_write();
     __atomic_store_n(&g_bx_watch, 1, __ATOMIC_RELEASE);
     STAGE("beta experiments: %u flips -> steady, the run marker stays for the session, flip watchdog armed (%d s)",
-          (unsigned)(INJECT_AFTER_FLIPS + 600), BETA_EXP_STALL_TICKS);
+          (unsigned)(INJECT_AFTER_FLIPS + 600), BETA_EXP_HANG_TICKS);
 }
 // IO thread, every pass before its I/O gate (a hang must not hide behind it), now = process time in us, flips = both
 // flip counters: once per second after the steady mark, the flip watchdog; the state file is written on a change only
@@ -5758,13 +5760,14 @@ static void beta_exp_io_tick(uint64_t now, uint32_t flips)
 {
     if (!__atomic_load_n(&g_bx_watch, __ATOMIC_ACQUIRE) || now - g_bx_w_t < 1000000ull) return;
     g_bx_w_t = now;
+    g_bx_w.limit = BETA_EXP_HANG_TICKS;
     int st = beta_watch_tick(&g_bx_w, flips);
     if (st < 0) return;
     g_bx.stall = st;
     int ok = beta_exp_write();
     if (st)
         STAGE("beta experiments: no flip for %d s after the steady mark -> stall marker set%s (a game closed now counts "
-              "as hung: beta defaults off next start)", BETA_EXP_STALL_TICKS, ok ? "" : " (NOT written)");
+              "as hung: beta defaults off next start)", BETA_EXP_HANG_TICKS, ok ? "" : " (NOT written)");
     else
         STAGE("beta experiments: flips resumed -> stall marker cleared%s", ok ? "" : " (NOT written)");
 }
