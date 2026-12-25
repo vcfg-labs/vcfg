@@ -41,7 +41,12 @@ foreach ($src in $sources) {
     # unoptimized walk was the reason a discovery scan took 220-320 ms of frame time (40-50 pieces of 5 ms).
     # draw_guard.c (dev builds) is the same kind of parser, and it runs on the submit thread every frame.
     # camcb, gvfit, gvcal, vov only calculate: the same results bit for bit (measured on a PC), in a half to a ninth of the time.
-    $fileFlags = if ($src.BaseName -in 'pm4scan', 'draw_guard', 'camcb', 'gvfit', 'gvcal', 'vov') { @('-O2', '-fno-strict-aliasing') } else { @() }
+    # The second group (vector profile, scan log, notices) runs beside the game; -fno-builtin-bcmp: -O2 turns memcmp() == 0
+    # into bcmp, which the plugin has never imported from the firmware.
+    $fileFlags = if ($src.BaseName -in 'pm4scan', 'draw_guard', 'camcb', 'gvfit', 'gvcal', 'vov') { @('-O2', '-fno-strict-aliasing') }
+        elseif ($src.BaseName -in 'profile', 'profile_pairs', 'scanlog', 'gvwide', 'vnotify', 'probe_guard', 'evpack_rounds', 'plugin_common') { @('-O2', '-fno-strict-aliasing', '-fno-builtin-bcmp') }
+        elseif ($src.BaseName -eq 'gv') { @('-O2', '-fno-strict-aliasing', '-fno-builtin-bcmp', '-fno-builtin-printf') }
+        else { @() }
     Run "$ll/clang.exe" ($flags + $fileFlags + @('-c', $src.FullName, '-o', $obj))
     $objects += $obj
 }
