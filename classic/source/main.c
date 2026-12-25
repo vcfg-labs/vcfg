@@ -4132,13 +4132,14 @@ static int read_two_buffer_raw(void)
 // a classic-<TITLE>.auto whose reason is the Pro frame itself (CANVAS RES: 1440p / 4K buffers, CANVAS NEO) gives the
 // same answer under any version as long as the console is still in Pro mode, so an upgrade keeps it - only when the
 // memo was written with neo=1 and this start is neo=1 too (the version check runs in plugin_load, before any frame:
-// the console state is the one fact known here). HDR PQ and FORMAT follow the player's display settings (HDR on/off),
-// and a base-PS4 memo follows its output resolution: those still retry the canvas once per update, as before C1, so a
-// memo is never kept for good after the setting changed. Memory and GPU reasons (CANVAS LOWMEM, CANVAS GPU BUSY,
+// the console state is the one fact known here). CANVAS HDR PQ is kept on a Pro too: HDR off makes the start 1080p SDR
+// (classic_memo_hdr_stale below then deletes the memo) or 1440p / 4K SDR (refused with CANVAS RES anyway); God of War
+// CUSA07412 lost one launch per update without it. FORMAT has no such check, and a base-PS4 memo follows its output
+// resolution: those still retry the canvas once per update, so a memo is never kept for good after the setting changed. Memory and GPU reasons (CANVAS LOWMEM, CANVAS GPU BUSY,
 // SCANOUT_SHARE BOOT FAIL, late60 ...) always retry. When the canvas learns Pro frames, drop the reason from the list.
 static int classic_memo_keeps_on_upgrade(const char *line, int neo)
 {
-    static const char *const keep[] = { "CANVAS RES ", "CANVAS NEO " };
+    static const char *const keep[] = { "CANVAS RES ", "CANVAS NEO ", "CANVAS HDR PQ " };
     if (!line || neo <= 0) return 0;
     const char *t = strstr(line, " neo=1");   // classic_memo_write ends the line with " neo=%d"
     if (!t || (t[6] != 0 && t[6] != '\n' && t[6] != '\r')) return 0;

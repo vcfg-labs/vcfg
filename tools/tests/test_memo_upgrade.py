@@ -6,9 +6,9 @@ CUSA16596 / CUSA11456 / CUSA11454 / CUSA00917 (Pro, 1440p / 4K) lost one launch 
 check_title_version_upgrade deleted the memo on any version change, the next start tried the canvas again, was refused
 with CANVAS RES at frame 120 and wrote the same memo again.
 
-1. The keep list (classic_memo_keeps_on_upgrade) is the Pro frame refusals CANVAS RES / NEO (a subset of the frame-120
+1. The keep list (classic_memo_keeps_on_upgrade) is the Pro frame refusals CANVAS RES / NEO / HDR PQ (a subset of the frame-120
    expression), matched as a whole tag at the start of the memo line, and only when the memo was written with neo=1
-   and this start is neo=1 too. HDR PQ / FORMAT (the player's HDR setting) and base-PS4 memos retry once per update,
+   and this start is neo=1 too. FORMAT (the player's display setting) and base-PS4 memos retry once per update,
    so a memo is never kept for good after the display setting changed (review: base PS4 + HDR, HDR turned off).
 2. Memory / GPU / late reasons (CANVAS LOWMEM, CANVAS GPU BUSY, SCANOUT_SHARE BOOT FAIL, PRO ...) are not kept.
 3. classic_memo_write puts the reason first ("%s need=..."), so the prefix match sees it.
@@ -60,7 +60,7 @@ def test_keep_list_is_the_frame_refusals():
     assert fw, "the frame-120 refusal expression"
     frame_tags = set(re.findall(r'"(CANVAS [A-Z ]+)"', fw.group(1)))
     assert frame_tags == {"CANVAS HDR PQ", "CANVAS NEO", "CANVAS RES", "CANVAS FORMAT"}, frame_tags
-    assert sorted(k.rstrip() for k in keep_list()) == ["CANVAS NEO", "CANVAS RES"], "only the Pro frame reasons"
+    assert sorted(k.rstrip() for k in keep_list()) == ["CANVAS HDR PQ", "CANVAS NEO", "CANVAS RES"], "only the Pro frame reasons"
     assert set(k.rstrip() for k in keep_list()) <= frame_tags
     assert all(k.endswith(" ") for k in keep_list()), "a whole tag, not a prefix of a longer reason"
 
@@ -81,7 +81,10 @@ def test_memo_line_starts_with_reason():
     assert not keeps("CANVAS RES need=0x0 free=0x0 short=0x0 (0.0MB) fmt=0x80000000 2560x1440 neo=10", neo=1)
     # display settings (HDR on/off): retried once per update, on a base PS4 and on a Pro
     assert not keeps("CANVAS HDR PQ need=0x0 free=0x0 short=0x0 (0.0MB) fmt=0x88740000 1920x1080 neo=0", neo=0)
-    assert not keeps("CANVAS HDR PQ need=0x0 free=0x0 short=0x0 (0.0MB) fmt=0x88740000 2560x1440 neo=1")
+    # Pro HDR: kept (God of War CUSA07412 lost a launch per update); classic_memo_hdr_stale is the way out when HDR goes off
+    assert keeps("CANVAS HDR PQ need=0x0 free=0x0 short=0x0 (0.0MB) fmt=0x88740000 2560x1440 neo=1")
+    assert keeps("CANVAS HDR PQ need=0x0 free=0x0 short=0x0 (0.0MB) fmt=0x88740000 3840x2160 neo=1")
+    assert not keeps("CANVAS HDR PQ need=0x0 free=0x0 short=0x0 (0.0MB) fmt=0x88740000 3840x2160 neo=1", neo=0)
     assert not keeps("CANVAS FORMAT need=0x0 free=0x0 short=0x0 (0.0MB) fmt=0x80000000 1920x1080 neo=1")
     gbm = re.search(r'#define GBM_WHY "([^"]+)"', BUSY).group(1)
     for why in ("CANVAS LOWMEM", gbm, "SCANOUT_SHARE BOOT FAIL", "PRO RES", "PRO", "CANVAS RESERVE", ""):
