@@ -13,6 +13,7 @@ The real cls60_step with the real fg60_step of main.c, one step per rate window 
   python test_cls60.py
 """
 import pathlib
+import shutil
 import subprocess
 import tempfile
 import unittest
@@ -62,7 +63,9 @@ class Cls60(unittest.TestCase):
         core = MAIN[a:MAIN.index("/* end fg60 core */", a)]
         (d / "t.c").write_text(HARNESS.replace("@FG60@", core))
         cls.exe = d / "t"
-        subprocess.run(["gcc", "-std=gnu11", "-Wall", "-Wextra", "-Werror", "-I", str(SRC), str(d / "t.c"),
+        cc = shutil.which("gcc") or shutil.which("clang") or shutil.which("cc")
+        assert cc, "no C compiler"
+        subprocess.run([cc, "-std=gnu11", "-Wall", "-Wextra", "-Werror", "-I", str(SRC), str(d / "t.c"),
                         "-o", str(cls.exe)], check=True)
 
     @classmethod
