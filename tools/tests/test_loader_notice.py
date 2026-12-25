@@ -30,7 +30,7 @@ static struct { int fps_lock; } g_cfg;
 static struct { int src; } g_sfp;
 static int g_fg_off, g_fg_decided, g_inject_on, g_canvas_mode, g_mbuf_state, g_cv_lite, g_cv_720, g_cv_c236_oom, g_ml_row;
 static int g_detected_60fps, g_auto_route, g_late60_active, g_fmt_supported, g_ph_d_noconn, hz120, scan_only;
-static int g_memo_retry, g_memo_wait, g_memo_canvas_next, told, logged;
+static int g_memo_retry, g_memo_wait, g_memo_canvas_next, g_ss_refused, g_cr_next, told, logged;
 static uint32_t g_bw, g_bh;
 static const char *g_inert_reason, *g_cv_fail_tag;
 static int hfr_allows_60fps_fg(void) { return hz120; }
@@ -47,7 +47,7 @@ static void full(void)   /* a refused connect, FG on the full canvas in game mem
 {
     g_fg_off = scan_only = hz120 = g_detected_60fps = g_late60_active = g_cv_lite = g_cv_720 = g_cv_c236_oom = 0;
     g_ml_row = OPT_ML_NONE; g_cfg.fps_lock = 0; g_sfp.src = 0; told = logged = n_log = n_ev = 0; last_a = -1;
-    g_memo_retry = 0; g_memo_wait = 1; g_memo_canvas_next = 1;
+    g_memo_retry = 0; g_memo_wait = 1; g_memo_canvas_next = 1; g_ss_refused = -1; g_cr_next = 0;
     g_fg_decided = g_canvas_mode = g_mbuf_state = g_auto_route = g_fmt_supported = g_ph_d_noconn = 1; g_inject_on = 8;
     g_bw = 1920u; g_bh = 1080u; g_inert_reason = ""; g_cv_fail_tag = "";
 }
@@ -90,6 +90,9 @@ int main(void)
 
     full(); lowmem(); check("no FG for want of memory", 1, 1);
     full(); lowmem(); g_memo_retry = 1; check("the same after a retry", 1, 2);
+    full(); lowmem(); g_memo_wait = 0; g_memo_canvas_next = -1; g_ss_refused = 0; check("memo_retry off: the classic memo holds", 1, 2);
+    full(); lowmem(); g_memo_wait = g_memo_canvas_next = 0; g_ss_refused = 1; check("memo_retry off, a reserve took the refusal", 1, 1);
+    full(); lowmem(); g_memo_wait = g_memo_canvas_next = 0; g_cr_next = 1; check("the same in a late60 set-up", 1, 1);
     native60(); check("late60: before it", 0, -1);
     g_late60_active = 1; g_detected_60fps = scan_only = 0; g_inert_reason = ""; check("late60: set-up runs", 0, -1);
     g_late60_active = 0; lowmem(); check("late60: refused, LOWMEM", 1, 1);
@@ -132,7 +135,11 @@ def part_c4() -> None:
     fn = fn[:fn.index("\n}\n")]
     assert "if (told == 2 || !np_loader_gone()) return;" in fn and "if (!nofg && (told || np_pool_needless())) return;" in fn and "told = nofg ? 2 : 1;" in fn
     assert "int nofg = fg_live_now() == 0 && strstr(g_cv_fail_tag, \"LOWMEM\") != NULL;" in fn
-    assert "!nofg ? 0u : g_memo_retry || !g_memo_wait || g_memo_canvas_next < 0 ? 2u : 1u;" in fn, "a restart helps only when the memo lets the canvas in"
+    assert "!nofg ? 0u : g_ss_refused == 1 || g_cr_next ? 1u : g_memo_retry || !g_memo_wait || g_memo_canvas_next < 0 ? 2u : 1u;" in fn, "a restart helps only when the memo lets the canvas in"
+    cr = (tn.SRC / "canvas_reserve.h").read_text(encoding="utf-8").replace("\r\n", "\n")
+    cr = cr[cr.index("static int cr_on_refuse("):]
+    cr = cr[:cr.index("\n}\n")]
+    assert cr.count("return g_cr_next = 1;") == 2 and "return 1;" not in cr, "every refusal left to the next start is told so"
     assert fn.count("lg(") == 1 and "if (!logged) lg(" in fn and "player told" not in fn and fn.count("vn_event(VN_NP_OFF, a, 0);") == 1
     assert "if (!__atomic_load_n(&g_fg_decided, __ATOMIC_ACQUIRE)) return;" in fn, "the text depends on the frame-120 verdict"
     pre = m[:m.index("static void np_loader_notice(void)")]

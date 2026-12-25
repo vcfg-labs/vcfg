@@ -619,6 +619,8 @@ static uint64_t g_ts_pass[4], g_pp[10], g_ts_span = 0, g_ts_span_max = 0;
 static uint64_t g_pp_split[5];   // mode 8, per window: warp8 t2[4]..t2[5], rcas8+osd t2[5]..t2[7], pcopy8 t2[7]..t2[6],
                                  // rcas8 of the 1st mid t2[5]..t2[8], the rest (osd, 2nd mid) t2[8]..t2[7]
 static uint32_t g_pp_split_n = 0;
+static uint64_t g_pc_wait_sum = 0, g_pc_wait_max = 0;   // the present copy's wait for the flip (late_tail.h PC_TS_OFF), taken out of pcopy8
+static uint32_t g_pc_wait_n = 0;
 static uint64_t g_pp_g2[3];      // 2nd generated frame (two_mids): osd + flip wait t2[8]..t2[9], phase8 + warp8 t2[9]..t2[10],
 static uint32_t g_pp_g2_n = 0;   // rcas8 + osd t2[10]..t2[7]; frames that had it
 static uint32_t g_ts_span_n = 0;
@@ -3344,14 +3346,20 @@ static uint32_t build_dcb_flow8(uint32_t *p0, uint64_t P, uint64_t C, uint64_t M
     else { SET_PASS(g_sh8_off[5], WARP8_RSRC1, WARP8_RSRC2); }
     DISPATCH(wwx, wwy);
     PASS_BARRIER(); TS2(5);
+    // The present copy waits until its display buffer has left the screen. That wait is not GPU load, so it is timed apart.
+    for (int i = 0; i < 2; i++) *(volatile uint64_t *)(slotb + PC_TS_OFF + i * 8) = 0;
+#define PC_TS(off) do { uint64_t ap_ = (uint64_t)(uintptr_t)(slotb + (off)); \
+        *p++ = PKT3(0x47, 5, 0); *p++ = 0x00000528; *p++ = (uint32_t)ap_; *p++ = 0x60000000u | ((uint32_t)(ap_ >> 32) & 0xFFFFu); *p++ = 0; *p++ = 0; } while (0)
 #define EMIT_PCOPY8() do { \
         uint32_t *tb3 = (uint32_t *)(slotb + OSD_SLOT_OFF);   /* old text-grid OSD area, unused since the bitmap overlay */ \
         uint64_t tbl3 = (uint64_t)(uintptr_t)tb3; \
         fill_pcopy8_table(tb3, C, copy_dst, g_bw, g_bh, pitch, tidx, g_pcopy_dst_half16, g_pcopy_ycocg_mode); \
         if (copy_idx != 0xFFFFu) { \
+            if (g_pc_ts) PC_TS(PC_TS_OFF); \
             int32_t fr3 = insert_wait_flip_done(p, 7, vo_handle, copy_idx); \
             if (fr3 != 0) { p[0] = PKT3(0x10, 6, 0); for (int i = 1; i < 7; i++) p[i] = 0; } \
             p += 7; \
+            if (g_pc_ts) PC_TS(PC_TS_OFF + 8); \
         } \
         PASS_BARRIER(); \
         *p++ = PKT3(0x58, 6, 0); *p++ = 0x88400000; *p++ = 1; *p++ = 0; *p++ = 0; *p++ = 0; *p++ = 0x0A; /* inv scalar cache */ \
@@ -10309,7 +10317,8 @@ static void np_loader_notice(void)
     int nofg = fg_live_now() == 0 && strstr(g_cv_fail_tag, "LOWMEM") != NULL;
     if (!nofg && (told || np_pool_needless())) return;
     // 1 = no FG for want of memory, the next start tries the canvas; 2 = the same after a retry: the pause has to be reset by hand
-    uint32_t a = !nofg ? 0u : g_memo_retry || !g_memo_wait || g_memo_canvas_next < 0 ? 2u : 1u;
+    // The scanout reserve or the canvas reserve took the refusal: no classic memo was written, whatever memo_retry says
+    uint32_t a = !nofg ? 0u : g_ss_refused == 1 || g_cr_next ? 1u : g_memo_retry || !g_memo_wait || g_memo_canvas_next < 0 ? 2u : 1u;
     told = nofg ? 2 : 1;
     vn_event(VN_NP_OFF, a, 0);
 }
@@ -14098,6 +14107,7 @@ static int32_t flip_inner_ex(int has_wl, uint32_t workload, uint32_t count, void
                        (unsigned long long)*pl, ps[0], ps[1], ps[63], ps[255]);
                     g_pend_seq = 0;
                 }
+                g_pc_ts = !g_cc_quiet || g_log;   // the same condition as lgd()
                 if (g_inject_on >= 6) {
                     uint32_t ps = (g_flips + 1) & 3;
                     if (g_inject_on == 8) gv_slot_stats(ps);
@@ -14107,6 +14117,12 @@ static int32_t flip_inner_ex(int has_wl, uint32_t workload, uint32_t count, void
                         g_ts_slot_seen = ts[0];
                         if (!g_ts_first) { g_ts_first = ts[0]; g_ts_cpu_first = g_slot_cpu[ps]; }
                         g_ts_last = ts[0]; g_ts_cpu_last = g_slot_cpu[ps];
+                        volatile uint64_t *pct = (volatile uint64_t *)(g_gpu + SLOT0 + ps * SLOT_SZ + PC_TS_OFF);
+                        uint64_t pc_wait = (g_inject_on == 8 && pct[0] && pct[1] > pct[0]) ? pct[1] - pct[0] : 0;
+                        if (pc_wait) {
+                            g_pc_wait_sum += pc_wait; g_pc_wait_n++;
+                            if (pc_wait > g_pc_wait_max) g_pc_wait_max = pc_wait;
+                        }
                         for (int i = 0; i < 4; i++) g_ts_pass[i] += (ts[i + 1] > ts[i]) ? ts[i + 1] - ts[i] : 0;
                         if (g_inject_on == 8 && g_ts_ticks_per_ms && g_freq && g_slot_cpu[ps] && g_tl_n < 96u) {   // TAIL
                             double lag = (double)ts[0] / (double)g_ts_ticks_per_ms - (double)g_slot_cpu[ps] * 1000.0 / (double)g_freq;
@@ -14133,7 +14149,8 @@ static int32_t flip_inner_ex(int has_wl, uint32_t workload, uint32_t count, void
                                 if (t2[7] && t2[5] >= t2[4] && t2[7] >= t2[5] && t2[6] >= t2[7]) {
                                     g_pp_split[0] += t2[5] - t2[4];
                                     g_pp_split[1] += t2[7] - t2[5];
-                                    g_pp_split[2] += t2[6] - t2[7];
+                                    uint64_t pc = t2[6] - t2[7];
+                                    g_pp_split[2] += (pc_wait && pct[0] >= t2[7] && pct[1] <= t2[6]) ? pc - pc_wait : pc;
                                     g_pp_split_n++;
                                     if (g_cfg.below30 && g_ts_ticks_per_ms)
                                         b30x_add(&g_b30x, b30x_ticks_us(ts[3] > ts[2] ? ts[3] - ts[2] : 0u, g_ts_ticks_per_ms),
@@ -14240,6 +14257,10 @@ static int32_t flip_inner_ex(int has_wl, uint32_t workload, uint32_t count, void
                                        g_pp_g2_n, (double)g_pp_g2[0] / g2n / unit * 1000.0, (double)g_pp_g2[1] / g2n / unit * 1000.0,
                                        (double)g_pp_g2[2] / g2n / unit * 1000.0);
                                 }
+                                if (g_pc_wait_n)
+                                    lgd("PCOPY flip wait ms: avg %.2f max %.2f (frames %u), not in pcopy8\n",
+                                       (double)g_pc_wait_sum / g_pc_wait_n / unit * 1000.0, (double)g_pc_wait_max / unit * 1000.0, g_pc_wait_n);
+                                g_pc_wait_sum = g_pc_wait_max = 0; g_pc_wait_n = 0;
                                 for (int i = 0; i < 10; i++) g_pp[i] = 0;
                                 for (int i = 0; i < 5; i++) g_pp_split[i] = 0;
                                 for (int i = 0; i < 3; i++) g_pp_g2[i] = 0;
@@ -14256,6 +14277,7 @@ static int32_t flip_inner_ex(int has_wl, uint32_t workload, uint32_t count, void
                             g_ts_n = 0; g_ts_first = 0; for (int i = 0; i < 4; i++) g_ts_pass[i] = 0;
                         }
                         ts[0] = 0;   // consumed: a slot no DCB rewrites (nothing injected) is not read again as new
+                        pct[0] = 0;   // read once: build_dcb_post8 reuses the slot and does not clear it
                     }
                     g_slot_cpu[slot] = cpu;
                 }
