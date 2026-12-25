@@ -8237,7 +8237,7 @@ static int cc_file(const char *name)
     return 1;
 }
 // monev and iolazy are on: 103 ms of CPU a second became 21..39 on the base console (CUSA08519, CUSA13801, 2026-12-25), 44 became 15 on a PS4 Pro
-// (pavivin, two titles), with the same frame rate, latency and missed refreshes. "0" in <cut>_<TITLE> switches one off.
+// (PS4 Pro, two titles), with the same frame rate, latency and missed refreshes. "0" in <cut>_<TITLE> switches one off.
 static int cc_cut(const char *name)
 {
     char p[64], c = '1';
@@ -15580,6 +15580,7 @@ static void upsrep_note(const char *where);   // ups_report.h (dev): how often t
 #include "game_imports.h"   // the game's own calls of a system function, found in its image
 #include "neomap.h"         // NEOMAP: where the game asks "is this a Pro?", and a yes at one place (flags LOG_DIR/neomap, LOG_DIR/uncap "neo <k>")
 #include "mempool_probe.h"  // MEMPOOL: does the game keep its memory in a kernel memory pool, and how much of it is unused (flag LOG_DIR/mempool_probe)
+#include "pool_scanout.h"   // POOLSCAN: would VideoOut take a picture out of the game's own kernel memory pool? (flag LOG_DIR/mempool_scanout, once)
 #include "uncap_auto.h"     // UNCAP AUTO: the menu row "Unlock FPS" on top of it (config key uncap_auto, off by default)
 #include "black_watch.h"    // a start on a changed constant that shows nothing
 
@@ -16097,6 +16098,7 @@ int32_t sceVideoOutRegisterBuffers_hook(int32_t handle, int32_t startIndex, void
 #if VCFG_DEV_REMOTE
     if (rn >= 0 && startIndex == 0) vop_note(handle, addresses, bufferNum, attr);
 #endif
+    if (rn >= 0 && startIndex == 0) psp_note(handle, bufferNum, attr);
     return rn;
 }
 
