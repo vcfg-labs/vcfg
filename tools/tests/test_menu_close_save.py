@@ -85,6 +85,7 @@ static volatile int g_fg_decided = 1;
 static volatile uint64_t g_menu_ask;
 static volatile int g_menu_seen;
 static void menu_none(void) {}
+static void menu_short_press(uint32_t c, uint64_t h, uint64_t n) { (void)c; (void)h; (void)n; }
 static int fg_next_start(void) { return 0; }
 static volatile int g_vov_state = 1, g_vov_req;
 static int g_live;   /* the running game takes a size of "Render scale" at once */

@@ -113,7 +113,7 @@ def build_runtime_harness() -> str:
     keep = (SRC / "pad_keep.h").read_text(encoding="utf-8")
     fn_pad_keep = keep[keep.index("#define PAD_ALIVE_US"):keep.index("/* end pad keep core */")]
     fn_menu_adj = extract_func(MAIN_C, "static void menu_adjust_row(")
-    fn_pad_real = extract_func(MAIN_C, "static void menu_none(void)") + "\n" + extract_func(MAIN_C, "static void pad_menu_real(")
+    fn_pad_real = extract_func(MAIN_C, "static void menu_none(void)") + "\n" + extract_func(MAIN_C, "static void menu_short_press(") + "\n" + extract_func(MAIN_C, "static void pad_menu_real(")
 
     return r"""
 #include <stdio.h>
@@ -246,6 +246,8 @@ static uint32_t g_vo_submit_flips = 0;
 enum { VN_NO_MENU = 30 };
 static int g_notices; static const char *g_notice = "";
 static void vn_event_s(uint32_t k, const char *s) { if (k == VN_NO_MENU) { g_notices++; g_notice = s; } }
+static int g_hints; static uint32_t g_hint_s; static char g_hint[40];
+static void vn_event_full(uint32_t k, uint32_t a, uint32_t b, const char *s) { (void)b; if (k == VN_NO_MENU) { g_hints++; g_hint_s = a; snprintf(g_hint, sizeof(g_hint), "%s", s); } }
 typedef struct { uint64_t va; uint32_t w, h, pitch; } OsdPic;
 static OsdPic g_osd_real;   /* SHARED: the real frame on the screen (2h) */
 static volatile uint32_t *g_osd_done; static uint32_t g_osd_done_seq;      /* MENU: when the last list is through, and the bitmaps of such a start */
@@ -504,6 +506,23 @@ int main(void)
     CHECK(vov_ready() == 1 && g_vov_state == 1 && g_flex_calls == 1);
     g_dm_fail = 0; g_canvas_mode = 1;
     g_valve_flex_work = 0;
+
+    /* 1e3: let go too early. The first short press is only in the log (a game may use the buttons itself), a second one within 10 s says
+     *      how the menu is opened, once; both down in passing is nothing, nor is a menu that was held open and closed */
+    reset_pad_state(); g_flex_fail = 0; g_canvas_mode = 1; g_hints = 0;
+    {
+        PadDataRaw p; memset(&p, 0, sizeof(p)); p.lx = p.ly = p.rx = p.ry = 0x80;
+        const uint32_t ms[6] = { 20, 700, 700, 30, 900, 2900 }, gap[6] = { 500, 15000, 500, 500, 500, 500 };   /* held, then let go for */
+        const int want[6] = { 0, 0, 0, 0, 1, 1 };
+        for (int i = 0; i < 6; i++) {
+            p.buttons = PAD_L3 | PAD_R3; p.timestamp = g_now_us; pad_menu_real(&p);
+            g_now_us += ms[i] * 1000ull;
+            p.buttons = 0; p.timestamp = g_now_us; pad_menu_real(&p);
+            CHECK(g_hints == want[i] && !g_menu_open);
+            g_now_us += gap[i] * 1000ull;
+        }
+        CHECK(g_hint_s == 3 && !strcmp(g_hint, "L3+R3") && strstr(g_log_buf, "menu: L3+R3 held 700 of 3000 ms, not opened") && !strstr(g_log_buf, "held 20 of"));
+    }
 
     /* 1f: canvas mode drawable -> opens menu, allocates FlexMem only (0 DM), sets g_vov_req during hold */
     reset_pad_state();

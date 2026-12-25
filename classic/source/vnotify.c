@@ -236,7 +236,8 @@ size_t vn_format(char *out, size_t cap, uint32_t kind, uint32_t a, uint32_t b, c
     case VN_UPD:           snprintf(t, sizeof(t), "VCFG: update may be available (%s) - open the launcher", s && s[0] ? s : "new"); break;
     case VN_CAM_LOST:      snprintf(t, sizeof(t), "VCFG: camera motion off for this session - standard frames"); break;
     case VN_OTHER_FG:      snprintf(t, sizeof(t), "VCFG: %.20s is on in this game too - keep only one", s ? s : "?"); break;
-    case VN_NO_MENU:       snprintf(t, sizeof(t), "VCFG: no menu in this game (%.30s) - use the launcher", s ? s : "?"); break;
+    case VN_NO_MENU:       if (a) { snprintf(t, sizeof(t), "VCFG: keep %.28s held for %u s to open the menu", s ? s : "the buttons", (unsigned)a); break; }
+                           snprintf(t, sizeof(t), "VCFG: no menu in this game (%.30s) - use the launcher", s ? s : "?"); break;
     case VN_LADDER_LATE60:
         if (a == 0u)
             snprintf(t, sizeof(t), "VCFG: 30 fps now - FG could not start (%s)", vn_reason_en(s));
@@ -327,7 +328,7 @@ static void vn_put(uint32_t kind, uint32_t a, uint32_t b, const char *s)
     }
     char t[VN_LEN];
     if (!vn_format(t, sizeof(t), kind, a, b, s)) return;
-    vn_q_push(&g_vn, kind, t, vn_now(), vn_gap(kind), vn_once(kind));
+    vn_q_push(&g_vn, kind, t, vn_now(), vn_gap(kind), vn_once(kind) && !(kind == VN_NO_MENU && a));   // how to open the menu does not stand for "there is none"
 }
 void vn_event(uint32_t kind, uint32_t a, uint32_t b) { vn_put(kind, a, b, NULL); }
 void vn_event_s(uint32_t kind, const char *s) { vn_put(kind, 0, 0, s); }

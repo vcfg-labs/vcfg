@@ -17106,6 +17106,24 @@ static void menu_none(void)
     vn_event_s(VN_NO_MENU, why);
 }
 
+// The buttons of the menu were let go too early. A player who does not know that they have to be held sees nothing at all and takes the
+// menu for broken (2.38-beta2, 2026-12-25: he changed the buttons instead). Told once in a start, at the second short press within 10 s:
+// a game may use the same two buttons for something of its own, but not that often.
+static void menu_short_press(uint32_t combo, uint64_t held_us, uint64_t now)
+{
+    static uint64_t last;
+    static int logged, told;
+    if (held_us < 60000ull) return;   // both down in passing
+    char cname[32];
+    menu_combo_name(combo, cname, sizeof(cname));
+    if (logged < 8) { logged++; lg("menu: %s held %u of %d ms, not opened\n", cname, (unsigned)(held_us / 1000ull), g_cfg.menu_hold_ms); }
+    if (!told && last && now - last < 10000000ull && !__atomic_load_n(&g_menu_shows, __ATOMIC_ACQUIRE)) {
+        told = 1;
+        vn_event_full(VN_NO_MENU, (uint32_t)((g_cfg.menu_hold_ms + 999) / 1000), 0, cname);
+    }
+    last = now;
+}
+
 // The menu's thread: one read of the pad. What the game gets of it: pad_keep.h.
 static void pad_menu_real(const PadDataRaw *latest)
 {
@@ -17187,6 +17205,7 @@ static void pad_menu_real(const PadDataRaw *latest)
                 g_pad_rep_t = now;
             }
         } else {
+            if (g_combo_t && !g_combo_fired) menu_short_press(combo, now - g_combo_t, now);
             g_combo_t = 0;
             g_combo_fired = 0;
         }

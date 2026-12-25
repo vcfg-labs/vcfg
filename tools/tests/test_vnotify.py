@@ -110,6 +110,8 @@ int main(void)
         vn_format(m, sizeof(m), VN_NO_MENU, 0, 0, "its frames cannot be drawn on");
         ASSERT(strcmp(m, "VCFG: no menu in this game (its frames cannot be drawn on) - use the launcher") == 0 && vn_utf8_chars(m) <= 80);
         ASSERT(vn_once(VN_NO_MENU));
+        vn_format(m, sizeof(m), VN_NO_MENU, 3, 0, "L1 + R1 + L3 + R3");
+        ASSERT(!strcmp(m, "VCFG: keep L1 + R1 + L3 + R3 held for 3 s to open the menu") && vn_utf8_chars(m) <= 80);
     }
     ASSERT(vn_inert_kind("") == -1);
     ASSERT(vn_inert_kind("INERT: SAFE CANVAS LOWMEM") == VN_INERT_LOWMEM);
