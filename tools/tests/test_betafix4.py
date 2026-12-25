@@ -87,10 +87,15 @@ def static_checks() -> None:
     assert "gbm_late_decide(g_is_neo > 0 && !g_pro_auto, g_bench_enabled, g_auto_canvas, 1, strstr(g_cv_fail_tag, \"LOWMEM\") != NULL)" in w
     assert "g_pro_auto = fp == FGP_AUTO;" in m and m.count("g_pro_auto = ") == 2, "g_pro_auto: reset, then only in the Pro block"
     i_memo, i_np, i_vn = (w.index("classic_memo_write(g_cv_fail_tag, fmt);"), w.index("np_strike_write(GBM_LATE_WHY)"),
-                          w.index("vn_event_full(VN_LADDER_CLASSIC,"))
+                          w.index("memo_next_notice("))
     assert i_memo < i_np < i_vn, "memo, .nopool, notice"
     assert "if (g_np.on) { np_strike_write(GBM_LATE_WHY); nopool = 1; }" in w, ".nopool only with the pool on"
     assert "g_late60_fallback = late60_fallback_write;" in m
+    # the notice follows the memo: left=0 (BinLoader off) means the canvas at the next start, never "classic 2.36"
+    n = m[m.index("static void memo_next_notice("):]
+    n = n[:n.index("\n}\n")]
+    assert "if (g_memo_canvas_next <= 0) { vn_event_full(VN_LADDER_CLASSIC, a, fmt, cf); return; }" in n
+    assert '"%s RESTART"' in n and "vn_event_full(VN_LADDER_SCAN_ONLY, a, fmt, r);" in n
     pl = m[m.index("plugin_load(s32 argc"):]
     i_y, i_inst = pl.index("gbm_pool_yields(classic_memo_read(0, 0), cv_classic_title())"), pl.index("np_install(")
     # PROPATH: the helpers see fp_np (= fp, CLASSIC only for a Pro start that runs classic) - was fp
