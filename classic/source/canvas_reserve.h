@@ -79,7 +79,7 @@ static int cr_put(const char *end, const char *t, int n)   // 1 = on the disk, w
 {
     char p[64], tmp[64];
     cr_path(p, sizeof(p), end);
-    cr_path(tmp, sizeof(tmp), "tmp");
+    snprintf(tmp, sizeof(tmp), "%s.tmp", p);   // one for each: the game's thread may write the .lost while the io thread writes the .txt
     const int fd = sceKernelOpen(tmp, 0x601 /*O_WRONLY|O_CREAT|O_TRUNC*/, 0666);
     if (fd < 0) return 0;
     const long w = (long)sceKernelWrite(fd, t, (size_t)n);
@@ -134,8 +134,8 @@ static long long cr_sig(void)
 static void cr_last_start(void)   // plugin_load, after rm_last_start and before the other self-healers look at the last start
 {
     if (!cr_load(&g_cr) || !g_cr.open) return;
-    const long long sig = cr_sig();
-    const int crash = sig && sig != g_cr.crash, tried = !g_cr.ok, seen = g_cr.seen, drop = cr_settle(&g_cr, crash, g_rm_blamed);
+    const long long sig = cr_sig();   // newer than the one that was there (its low half is the time): the launcher may have deleted that, and .prev is older
+    const int crash = (uint32_t)sig > (uint32_t)g_cr.crash, tried = !g_cr.ok, seen = g_cr.seen, drop = cr_settle(&g_cr, crash, g_rm_blamed);
     STAGE("canvas reserve: the last start with it (%s): %s%s -> %s", tried ? "on trial" : "it has worked",
           crash ? "crash report" : seen || !tried ? "frames shown" : "ended before frame 120", g_rm_blamed ? ", something else was on trial" : "",
           drop ? "not again in this version" : "kept");
