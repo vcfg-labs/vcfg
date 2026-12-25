@@ -998,6 +998,8 @@ static void canvas_invalidate(void) {{}}
 {reg_2buf_fn}
 
 {safe_act_part}
+{fn(main_c, "static const char *memo_next_name(")}
+{fn(main_c, "static void memo_next_notice(")}
 {fn(main_c, "static int late60_fallback_write(")}
 {ladder_part}
 

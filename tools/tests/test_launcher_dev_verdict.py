@@ -277,7 +277,7 @@ class TestRetryAction(unittest.TestCase):
             self.run_retry()
         self.assertEqual(self.lib.gave_up(self.ID.encode()), 0)
         main_c = (SRC / "main.c").read_text(encoding="utf-8")
-        self.assertIn("d->can_retry = v.can_retry || menu_row_gave_up(g->id);", main_c)
+        self.assertIn("d->can_retry = v.can_retry || menu_row_gave_up(g->id) || file_exists(path);", main_c)
 
     def test_what_works_stays(self) -> None:
         # review 16, 3: RETRY was offered for .lost / .low and took the found Render scale and Unlock FPS with it

@@ -7274,8 +7274,10 @@ static char g_memo_line[192];
 #ifdef VCFG_NETPOOL
 static int np_loader_gone(void);
 #endif
+static int g_memo_canvas_next = 0;   // the memo written in this launch: 1 the next start tries the canvas (left=0), -1 it boots classic
 static void classic_memo_write(const char *why, uint32_t fmt)
 {
+    int canvas_next = -1;
     char p[96], line[192];
     classic_memo_path(p, sizeof(p));
     const char *pool = "";
@@ -7290,11 +7292,13 @@ static void classic_memo_write(const char *why, uint32_t fmt)
         // canvas, not classic. Once: a retry that is refused again keeps its pause
         if (!g_memo_retry && np_loader_gone() && strstr(why ? why : "CANVAS LOWMEM", "LOWMEM")) left = 0u;
 #endif
+        if (left == 0u) canvas_next = 1;
         snprintf(wait, sizeof(wait), " left=%u next=%u", left, wl);
     }
 #ifdef VCFG_NETPOOL
     if (g_np_fb) pool = g_memo_retry || __atomic_load_n(&g_np.st, __ATOMIC_ACQUIRE) == NP_READY ? " pool=1" : " pool=0";
 #endif
+    g_memo_canvas_next = canvas_next;   // once: the IO thread reads it (np_loader_notice)
     int n = snprintf(line, sizeof(line),
                      "%s need=0x%zx free=0x%zx short=0x%zx (%u.%uMB)%s%s fmt=0x%08x %ux%u neo=%d\n",
                      why ? why : "CANVAS LOWMEM", g_cv_fail_need, g_cv_fail_free, g_cv_fail_short,
@@ -7339,6 +7343,9 @@ static void classic_memo_retry_check(void)
 #ifdef VCFG_NETPOOL
     if (!g_np_fb || !classic_memo_read(g_memo_line, sizeof(g_memo_line))) return;
     if (!gbm_memo_retry(g_memo_line, mem_on(MEM_SYSFLEX) && sfp_slow_asked() && sfp_ok_read())) return;   // the room for an own pool does not change
+    // a memo that asked for a try at once (left=0) gets its pause back first: a crash in this start must not bring the next try
+    unsigned next = gbm_num(g_memo_line, " next=", 0u);
+    if (next && gbm_num(g_memo_line, " left=", 1u) == 0u) classic_memo_wait_put(next, next);
     if (!classic_memo_mark('1')) return;   // cannot be marked: classic, or every start would retry
     g_memo_retry = g_np_retry = 1;
     STAGE("pool_fallback: classic-%s.auto was written without a pool and sysflex.ok says PASS -> this start tries the canvas "
@@ -7411,6 +7418,8 @@ static void classic_memo_res_check(void)
 }
 #else
 static void classic_memo_write(const char *why, uint32_t fmt) { (void)why; (void)fmt; }
+#define g_memo_canvas_next 0
+#define g_memo_wait 0
 #define classic_memo_res_check() ((void)0)
 #define classic_memo_retry_check() ((void)0)
 #define classic_memo_retry_done() ((void)0)
@@ -8213,6 +8222,18 @@ static void safe_try_activate(uint32_t handle)
 
 
 static uint64_t g_pace_next = 0;
+// The advice that goes with a memo written in this launch: classic 2.36 from the next start, or the canvas once more
+static const char *memo_next_name(void)
+{
+    return g_memo_canvas_next > 0 ? "canvas once more" : "classic 2.36";
+}
+static void memo_next_notice(uint32_t a, uint32_t fmt, const char *cf)
+{
+    if (g_memo_canvas_next <= 0) { vn_event_full(VN_LADDER_CLASSIC, a, fmt, cf); return; }
+    char r[96];
+    snprintf(r, sizeof(r), "%s RESTART", cf);
+    vn_event_full(VN_LADDER_SCAN_ONLY, a, fmt, r);
+}
 // BETAFIX4 A (busy_memo.h gbm_late_decide): a late60 start refused for memory writes the frame-120 fallback, so the next
 // start boots classic 2.36 (inert at 60 fps, FG at 30): classic-<title>.auto, netpool-<title>.nopool when the pool is
 // on (plugin_load then skips the pool: gbm_pool_yields), one notice. 1 = written (step4 then refuses as before).
@@ -8225,13 +8246,13 @@ static int late60_fallback_write(uint32_t fmt)
 #ifdef VCFG_NETPOOL
     if (g_np.on) { np_strike_write(GBM_LATE_WHY); nopool = 1; }
 #endif
-    STAGE("safe mode frame %u: late60 canvas failed (%s, short=0x%zx) -> wrote classic-%s.auto%s: classic 2.36 from the "
+    STAGE("safe mode frame %u: late60 canvas failed (%s, short=0x%zx) -> wrote classic-%s.auto%s: %s from the "
           "next start (inert at 60 fps, FG at 30); native + scan-only this launch", g_flips, g_cv_fail_tag, g_cv_fail_short,
-          g_title_id, nopool ? " + .nopool" : "");
+          g_title_id, nopool ? " + .nopool" : "", memo_next_name());
     lg("safe mode: frame %u late60 canvas failed (%s, need=0x%zx free=0x%zx short=0x%zx) -> classic-%s.auto%s written, "
-       "classic 2.36 from the next start\n", g_flips, g_cv_fail_tag, g_cv_fail_need, g_cv_fail_free, g_cv_fail_short,
-       g_title_id, nopool ? " + .nopool" : "");
-    vn_event_full(VN_LADDER_CLASSIC, g_cv_short_10th_mb, fmt, g_cv_fail_tag);
+       "%s from the next start\n", g_flips, g_cv_fail_tag, g_cv_fail_need, g_cv_fail_free, g_cv_fail_short,
+       g_title_id, nopool ? " + .nopool" : "", memo_next_name());
+    memo_next_notice(g_cv_short_10th_mb, fmt, g_cv_fail_tag);
     return 1;
 }
 // Refresh period for the pacers: the measured one (exact), or the rounded rate until the first window is measured.
@@ -10264,13 +10285,17 @@ static int fg_live_now(void)
 static int np_loader_gone(void) { return __atomic_load_n(&g_ph_d_noconn, __ATOMIC_ACQUIRE) != 0 && !g_sfp.src; }
 static void np_loader_notice(void)
 {
-    static int told = 0;
-    if (told || !np_loader_gone()) return;
+    static int told = 0;   // 1 the general advice, 2 the one for a launch without FG: a late60 set-up can be refused after the first
+    if (told == 2 || !np_loader_gone()) return;
     if (!__atomic_load_n(&g_fg_decided, __ATOMIC_ACQUIRE)) return;   // the canvas may not need that pool
-    told = 1;
-    lg("netpool: 127.0.0.1:%d (GoldHEN BinLoader) refused the connect -> no external memory pool in this launch; "
+    int nofg = fg_live_now() == 0 && strstr(g_cv_fail_tag, "LOWMEM") != NULL;
+    if (told && !nofg) return;
+    // 1 = no FG for want of memory, the next start tries the canvas; 2 = the same after a retry: the pause has to be reset by hand
+    uint32_t a = !nofg ? 0u : g_memo_retry || !g_memo_wait || g_memo_canvas_next < 0 ? 2u : 1u;
+    if (!told) lg("netpool: 127.0.0.1:%d (GoldHEN BinLoader) refused the connect -> no external memory pool in this launch; "
        "player told to turn the BinLoader on\n", PH_D_PORT);
-    vn_event(VN_NP_OFF, fg_live_now() == 0 && strstr(g_cv_fail_tag, "LOWMEM") != NULL, 0);   // 1 = no FG for want of memory
+    told = nofg ? 2 : 1;
+    vn_event(VN_NP_OFF, a, 0);
 }
 #endif
 
@@ -13504,10 +13529,10 @@ static void ladder_finish_frame120(uint32_t handle)
         if (g_cv_fail_short > 0u) {
             snprintf(why_buf, sizeof(why_buf),
                      "canvas failed (%s: need=0x%zx free=0x%zx short=0x%zx %u.%uMB, fmt=0x%x) -> classic-%s.auto written; native + "
-                     "scan-only this launch, restart the game for FG (classic 2.36)%s",
+                     "scan-only this launch, restart the game for FG (%s)%s",
                      cf, g_cv_fail_need, g_cv_fail_free, g_cv_fail_short,
-                     g_cv_short_10th_mb / 10u, g_cv_short_10th_mb % 10u, fmt, g_title_id, late);
-            vn_event_full(VN_LADDER_CLASSIC, g_cv_short_10th_mb, fmt, cf);
+                     g_cv_short_10th_mb / 10u, g_cv_short_10th_mb % 10u, fmt, g_title_id, memo_next_name(), late);
+            memo_next_notice(g_cv_short_10th_mb, fmt, cf);
         } else if (strstr(cf, "RES")) {
             snprintf(why_buf, sizeof(why_buf),
                      "canvas failed (%s: %ux%u fmt=0x%x) -> classic-%s.auto written; native + scan-only this launch, "
@@ -13517,9 +13542,9 @@ static void ladder_finish_frame120(uint32_t handle)
         } else {
             snprintf(why_buf, sizeof(why_buf),
                      "canvas failed (%s: fmt=0x%x %ux%u neo=%d) -> classic-%s.auto written; native + scan-only this launch, "
-                     "restart the game for FG (classic 2.36)%s",
-                     cf, fmt, g_bw, g_bh, (int)g_is_neo, g_title_id, late);
-            vn_event_full(VN_LADDER_CLASSIC, 0u, fmt, cf);
+                     "restart the game for FG (%s)%s",
+                     cf, fmt, g_bw, g_bh, (int)g_is_neo, g_title_id, memo_next_name(), late);
+            memo_next_notice(0u, fmt, cf);
         }
         why = why_buf;
     }
