@@ -88,7 +88,7 @@ sys.path.insert(0, str(HERE))
 import test_keepvec as KV  # noqa: E402
 import test_gpu_governor as GOV  # noqa: E402
 
-FLOW8_SHA_59459D3 = "5998f8d8b5744374f1402bbb742be95cbd658d58679d64d411b43c37518f491b"
+FLOW8_SHA_59459D3 = "763d099a99112740385b21a91b4115484bafa6150ef5510a9048c89d6a3912e6"
 # c236fix: every shader array of shaders.h at 43b78d6 (the classic set), unchanged; only tr8 / warp8t are added.
 # beta21 #35: me1 gains the fade_hi branch (consts.flags bit 13, off unless the option sets it), so the pin moves.
 # 24.12: osd8 takes its step in sixtieths (test_osd_fit), nothing else changed: the pin moves.
