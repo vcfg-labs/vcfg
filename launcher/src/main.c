@@ -992,10 +992,30 @@ static void crash_plugin_version(const unsigned char *b, size_t n, char *out, si
 static char g_plugin_ver[32];
 static long file_mtime(const char *p) { struct stat st; return stat(p, &st) == 0 ? (long)st.st_mtime : 0; }
 // Files that hold what works in a game as well as what the plugin has given up there. 1 = given up; path = the file.
-//   rmode-, uncap-, pad-: "none 1". One line per version of the game, the running one first: what an older version did not take says nothing
+//   rmode-, uncap-, pad-: "none 1", or for rmode- the size chosen now is refused. One line per version of the game, the running one first: what an older version did not take says nothing
 //   adapt-: what makes the game start, or FG off after failed starts;  memstrike-, betaexp-: parts of the plugin that are off after crashes
 static const char *const k_note[] = { "rmode-%s.txt", "uncap-%s.txt", "pad-%s.txt", "adapt-%s.ini", "memstrike-%s.ini", "betaexp-%s.ini" };
 enum { NOTE_ADAPT = 3, NOTE_N = 6 };
+// rmode-: the place that works in this game is not used at the size chosen now ("pick 5 ... tried 5:2", bit = size): a start at it failed. The row
+// says "choose another one", so RETRY is the way back.
+static int size_refused(const char *rec, const char *id)
+{
+    char path[64], key[16];
+    size_t n = 0;
+    snprintf(path, sizeof(path), CFGDIR "/config-%s.ini", id);
+    char *c = (char *)read_all(path, &n);
+    const int mode = c ? ini_int(c, "render_mode", 0) : 0;
+    free(c);
+    const char *p = strstr(rec, " pick "), *t = strstr(rec, " tried ");
+    if (mode < 1 || mode > 4 || !p || !t || p[6] < '0' || p[6] > '9') return 0;
+    const int pick = atoi(p + 6);
+    for (int first = 1; *t; first = 0, t += strcspn(t, ",")) {
+        t += first ? 7 : 1;
+        const int kl = snprintf(key, sizeof(key), "%d:", pick);
+        if (!strncmp(t, key, (size_t)kl)) return atoi(t + kl) >> mode & 1;
+    }
+    return 0;
+}
 static int note_gave_up(int i, const char *id, char *path, size_t cap)
 {
     char fmt[64]; size_t n = 0;
@@ -1004,7 +1024,7 @@ static int note_gave_up(int i, const char *id, char *path, size_t cap)
     char *b = (char *)read_all(path, &n);
     if (!b) return 0;
     if (i < NOTE_ADAPT) b[strcspn(b, "\n")] = 0;
-    int bad = i < NOTE_ADAPT ? strstr(b, " none 1 ") != NULL : i == NOTE_ADAPT ? ini_int(b, "framegen", 1) == 0 || ini_int(b, "oom_fg_off", 0) > 0
+    int bad = i < NOTE_ADAPT ? strstr(b, " none 1 ") != NULL || (!i && size_refused(b, id)) : i == NOTE_ADAPT ? ini_int(b, "framegen", 1) == 0 || ini_int(b, "oom_fg_off", 0) > 0
               : strstr(b, "_off = 1") != NULL || ini_int(b, "off", 0) > 0;
     free(b);
     return bad;

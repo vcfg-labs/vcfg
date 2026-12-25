@@ -191,7 +191,7 @@ class TestRetryAction(unittest.TestCase):
         cls.body = m.group(0)
         parts = []
         for head in (r"static int ini_int\(", r"static const char \*const k_note\[\]", r"enum \{ NOTE_ADAPT",
-                     r"static int note_gave_up\(int i, const char \*id, char \*path, size_t cap\)\n", r"static int menu_row_gave_up\(const char \*id\)\n"):
+                     r"static int size_refused\(const char \*rec, const char \*id\)\n", r"static int note_gave_up\(int i, const char \*id, char \*path, size_t cap\)\n", r"static int menu_row_gave_up\(const char \*id\)\n"):
             p = re.search(head + (r"[^\n]*\n" if "NOTE" in head.upper() and "gave" not in head else r".*?\n\}\n"), src, re.S)
             assert p, head + " not found"
             parts.append(p.group(0))
@@ -239,6 +239,22 @@ class TestRetryAction(unittest.TestCase):
             self.assertFalse((self.cfg / n.replace("<id>", self.ID)).exists(), n)
         for n in kept:
             self.assertTrue((self.cfg / n.replace("<id>", self.ID)).exists(), n)
+
+    def test_a_refused_render_size_can_be_retried(self) -> None:
+        # the place works, a start at this size failed: "not at this size, choose another one", and nothing brought it back (review of 2026-12-25)
+        f, c = self.cfg / f"rmode-{self.ID}.txt", self.cfg / f"config-{self.ID}.ini"
+        line = "title %s list 1234 app 01.24 none 0 pick %d ok 8 open -1 mode %d seen 0 again 0 crash 0 tried %s end\n"
+        for pick, tried, mode, want in ((5, "5:2", 1, 1), (5, "5:2", 3, 0), (5, "3:1,15:2,5:10", 1, 1), (5, "3:1,15:2,5:10", 3, 1), (5, "3:1,15:2,5:10", 2, 0), (5, "15:2", 1, 0),
+                                        (5, "-", 1, 0), (-1, "5:2", 1, 0), (5, "5:2", 0, 0)):
+            f.write_text(line % (self.ID, pick, max(mode, 1), tried) + line % (self.ID, 5, 1, "5:30"))    # the second line is an older version of the game
+            c.write_text(f"framegen=1\nrender_mode={mode}\n")
+            self.assertEqual(self.lib.gave_up(self.ID.encode()), want, (pick, tried, mode))
+        f.write_text(line % (self.ID, 5, 1, "5:2"))
+        c.write_text("framegen=1\nrender_mode=1\n")
+        self.run_retry()
+        self.assertFalse(f.exists())
+        self.assertTrue(c.exists())
+        self.assertEqual(self.lib.gave_up(self.ID.encode()), 0)
 
     def test_a_menu_row_that_gave_up_can_be_retried(self) -> None:
         # rmode- / uncap-<TITLE>.txt with "none 1": the rows were hidden until the file was deleted by hand (review 4, 11 c)
