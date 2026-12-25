@@ -8325,7 +8325,7 @@ static void cc_read_cuts(void)
     g_cc_monev = cc_cut("monev") && !g_free60;   // FREE60 (a test switch) was made with the poll
     g_cc_iolazy = cc_cut("iolazy");
     g_cc_nospin = cc_file("nospin");
-    g_pace_spare = cc_file("pace_spare");
+    g_pace_spare = cc_cut("pace_spare");   // CUSA08519, base console, 60 Hz: 83 -> 66 ms in three runs, one of 7 minutes, nothing missed (2026-12-25)
     // tracelite: lite is the trace default now (vcfg_trace.h); the old opt-in file changes nothing.
     g_cc_quiet = cc_file("quietlog");
     g_cls60 = cc_file("cls60");

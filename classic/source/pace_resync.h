@@ -92,7 +92,7 @@ typedef struct {
     uint32_t n;                    // pairs of the window (log)
 } PaceSpare;
 static PaceSpare g_spare;
-static int g_pace_spare = 0;       // LOG_DIR/pace_spare_<TITLE> (main.c cc_read_cuts); 0: nothing of this runs
+static int g_pace_spare = 0;       // on, unless LOG_DIR/pace_spare_<TITLE> says 0 (main.c cc_read_cuts); 0: nothing of this runs
 static inline void pace_spare_look(PaceSpare *s, uint64_t now_us)   // in the wait: is the pair done?
 {
     if (s->lbl && !s->done_us && *s->lbl == s->seq) s->done_us = now_us <= s->t_us ? 1u : (uint32_t)(now_us - s->t_us);

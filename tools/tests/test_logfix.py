@@ -185,6 +185,7 @@ static int native60_blocks_fg(void);
 static int cv_classic_title(void) {{ return 0; }}
 static int late60_can_start(void) {{ return 0; }}
 static int ss_memo_read(void) {{ return 0; }}
+static int cr_read(void) {{ return 0; }}
 static int ss_want(int a, int b, int c, int d, int e, int f, int g, int h) {{ (void)a; (void)b; (void)c; (void)d; (void)e; (void)f; (void)g; (void)h; return 0; }}
 
 #define LOG_DIR "/data/bb_probe"

@@ -8,7 +8,7 @@ refresh at a time, as long as every pair keeps half a refresh of its own. The re
  2. games that need the overlap (26 + 31 ms, 30 + 32 ms): never slower, never one late pair more, as many flips stay as they need;
  3. the scene gets heavy behind it: steps back, no more late pairs than without the rule, the next try waits longer; heavy seconds do not make it go to and fro;
  4. a slow scene in which the game is not held: back without a longer wait, on again after it;
- 5. off without its file, at 120 Hz and in the pre-submit pacer. The wiring in main.c.
+ 5. off with "0" in its file, at 120 Hz and in the pre-submit pacer. The wiring in main.c.
 """
 import pathlib
 import re
