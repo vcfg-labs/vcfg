@@ -7,12 +7,10 @@ C1. the connect to 127.0.0.1:9090 fails (nothing sent): ph_d_autostart flags it 
     (netpool.h byte-identical to f851d5b, it still ends NP-NO-CREATOR after NP_READY_US in the background).
 C2. the send went out but the creator never answers: the wait for its ready file is kept (NP_READY_US), no notice.
 C3. the creator .bin is refused before any send: unchanged (waits, NP-NO-CREATOR), no notice.
-C4. main.c: one notice per session on the io thread (inside VCFG_NETPOOL), one log line; the text is ASCII <= 80 and
-    names what is off and what to turn on.
+C4 and C5, the notice in main.c: test_loader_notice.py.
 """
 import json
 import pathlib
-import re
 import subprocess
 import sys
 import tempfile
@@ -69,70 +67,30 @@ int main(void)
 """
 
 
-def host_part() -> None:
+def run_c(text: str, *warn: str) -> None:
     cfg = json.loads((tn.ROOT / "config.json").read_text(encoding="utf-8"))
     out = pathlib.Path(tempfile.mkdtemp(prefix="betafix2_c_"))
-    tests = tn.TESTS[:tn.TESTS.index("int main(void)")]
-    tests = tests.replace("CV_NP_STATE_HERE", tn.CV_NP_STATE).replace("CV_ADDR_HERE", tn.CV_ADDR)
-    src = out / "t.c"
-    src.write_text(tn.PRELUDE + tn.PH_SHADER_H.replace("#pragma once", "") + tn.PH_CORE + tn.CV_DEFS + tn.NP_CORE + tests +
-                   MAIN.replace("NO_LOADER", NO_LOADER), encoding="utf-8")
-    llvm = pathlib.Path(cfg["llvm_bin"])
-    bc = out / "t.bc"
-    subprocess.run([str(llvm / "clang.exe"), "--target=x86_64-pc-windows-msvc", "-O0", "-Wall", "-Wextra", "-Werror",
-                    "-Wno-format", "-Wno-unused-function", "-Wno-unused-variable", "-fno-builtin", "-emit-llvm", "-c", str(src),
-                    "-o", str(bc)], check=True)
+    src, bc, llvm = out / "t.c", out / "t.bc", pathlib.Path(cfg["llvm_bin"])
+    src.write_text(text, encoding="utf-8")
+    subprocess.run([str(llvm / "clang.exe"), "--target=x86_64-pc-windows-msvc", "-O0", *warn, "-fno-builtin", "-emit-llvm", "-c",
+                    str(src), "-o", str(bc)], check=True)
     r = subprocess.run([str(llvm / "lli.exe"), "--dlopen=msvcrt.dll", str(bc)], capture_output=True)
     print(r.stdout.decode("utf-8", "replace"), end="")
     if r.returncode != 0:
         print(r.stderr.decode("utf-8", "replace")[-3000:])
-        raise SystemExit(f"test_betafix2_c: exit {r.returncode}")
+        raise SystemExit(f"{pathlib.Path(sys.argv[0]).stem}: exit {r.returncode}")
 
 
-def part_c4() -> None:
-    src = tn.SRC
-    m = tn.MAIN_C.replace("\r\n", "\n")
-    vn = (src / "vnotify.c").read_text(encoding="utf-8").replace("\r\n", "\n")
-    assert m.count("np_loader_notice();") == 1, "one call site"
-    io = m[m.index("static void *io_thread(void *arg)"):]
-    io = io[:io.index("\nstatic ", 10)]
-    assert "np_loader_notice();" in io, "on the io thread"
-    fn = m[m.index("static void np_loader_notice(void)"):]
-    fn = fn[:fn.index("\n}\n")]
-    assert "if (told == 2 || !np_loader_gone()) return;" in fn and "if (told && !nofg) return;" in fn and "told = nofg ? 2 : 1;" in fn
-    assert "int nofg = fg_live_now() == 0 && strstr(g_cv_fail_tag, \"LOWMEM\") != NULL;" in fn
-    assert "!nofg ? 0u : g_memo_retry || !g_memo_wait || g_memo_canvas_next < 0 ? 2u : 1u;" in fn, "a restart helps only when the memo lets the canvas in"
-    assert fn.count("lg(") == 1 and "if (!told) lg(" in fn and fn.count("vn_event(VN_NP_OFF, a, 0);") == 1
-    assert "if (!__atomic_load_n(&g_fg_decided, __ATOMIC_ACQUIRE)) return;" in fn, "the text depends on the frame-120 verdict"
-    pre = m[:m.index("static void np_loader_notice(void)")]
-    assert pre.rstrip().endswith("#ifdef VCFG_NETPOOL") or pre[pre.rindex("#if"):].startswith("#ifdef VCFG_NETPOOL")
-    mm = re.search(r'case VN_NP_OFF:[^\n]*\n(?:\s*//[^\n]*\n)*\s*snprintf\(t, sizeof\(t\), a == 2u \? "([^"]+)"\s*: a \? "([^"]+)"\s*: "([^"]+)"\)', vn)
-    assert mm, "VN_NP_OFF texts"
-    max_chars = int(re.search(r"#define VN_MAX_CHARS\s+(\d+)u", (src / "vnotify.h").read_text(encoding="utf-8")).group(1))   # the rest is cut off
-    for t in mm.groups():
-        assert t.startswith("VCFG: ") and len(t) <= max_chars and all(ord(c) < 128 for c in t), (len(t), t)
-        assert t.upper().startswith("VCFG: TURN ON BINLOADER"), "the action first"
-    assert all("Settings > GoldHEN > Server Settings" in t for t in mm.groups()[1:])
-    assert "Then restart game" in mm.group(2)
-    assert "05 DEV > R3 RETRY" in mm.group(1) and "restart" not in mm.group(1)
-    assert "k == VN_NP_OFF" not in vn[vn.index("static int vn_once("):vn.index("static uint64_t vn_gap(")], "main.c counts: general, then no FG"
-    code = re.sub(r"//[^\n]*", "", m)
-    holds = re.findall(r"[^\n]*\bNP_HOLD\(\)[^\n]*", code)
-    assert holds and all("NP_HOLD() && !np_loader_gone()" in h for h in holds), holds
-    # pool_fallback (2026-12-22): "&& !g_sfp.src" - the in-process pool that took over needs no loader and is waited for
-    assert "static int np_loader_gone(void) { return __atomic_load_n(&g_ph_d_noconn, __ATOMIC_ACQUIRE) != 0 && !g_sfp.src; }" in m
-    ph = tn.PH_H.replace("\r\n", "\n")
-    auto = ph[ph.index("static int ph_d_autostart(const PhOps *o)"):]
-    auto = auto[:auto.index("\n}\n")]
-    assert "if (r == PH_SEND_NOCONN) __atomic_store_n(&g_ph_d_noconn, 1, __ATOMIC_RELEASE);" in auto
-    assert "rc == -2 ? PH_SEND_NOCONN" in ph, "NOCONN = send_local -2 (connect refused / SO_ERROR / no answer)"
-    print(f"C4 main.c: every frame-120 NP_HOLD() site released by np_loader_gone() ({len(holds)} sites)")
-    print(f"C4 main.c: one notice per session on the io thread + one log line; text '{t}' ({len(t)} chars)")
+def host_part() -> None:
+    tests = tn.TESTS[:tn.TESTS.index("int main(void)")]
+    tests = tests.replace("CV_NP_STATE_HERE", tn.CV_NP_STATE).replace("CV_ADDR_HERE", tn.CV_ADDR)
+    run_c(tn.PRELUDE + tn.PH_SHADER_H.replace("#pragma once", "") + tn.PH_CORE + tn.CV_DEFS + tn.NP_CORE + tests +
+          MAIN.replace("NO_LOADER", NO_LOADER),
+          "-Wall", "-Wextra", "-Werror", "-Wno-format", "-Wno-unused-function", "-Wno-unused-variable")
 
 
 def main() -> None:
     host_part()
-    part_c4()
     print("test_betafix2_c: OK")
 
 
