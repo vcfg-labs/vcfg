@@ -343,6 +343,12 @@ def inspect_elf_early_boot(elf_path: Path, objdump: Path) -> None:
                 seen.add(addr_to_key[caddr])
                 queue.append(addr_to_key[caddr])
 
+    # AL is the number of float arguments only where the callee takes "...": such a function of ours asks for it at its start
+    # (testb %al, %al before it saves the xmm registers). For any other callee AL is just a register: at -O2 gv_probe_load keeps a
+    # flag there while it calls list_has_title(). Imports have no body here and stay under the rule.
+    takes_al = {k for k, body in funcs.items() if any(re.search(r"\btestb\s+%al,\s*%al\b", i) and not any("call" in p for p in body[:n])
+                                                      for n, i in enumerate(body[:40]))}
+    assert any(k.startswith("lg@") for k in takes_al), "lg() takes '...': the rule for our own functions has lost its sense"
     max_frame = 0
     for fk in sorted(seen):
         body = funcs[fk]
@@ -363,6 +369,8 @@ def inspect_elf_early_boot(elf_path: Path, objdump: Path) -> None:
             assert cal_base not in FORBIDDEN_EARLY_SYMS, (
                 f"{elf_path.name}: forbidden libc call {cal} in {fk} reachable from plugin_load"
             )
+            if not cal.endswith("@plt") and addr_to_key.get(int(mc.group(1), 16)) not in takes_al:
+                continue
             for back in range(idx - 1, max(-1, idx - 16), -1):
                 prev = body[back]
                 if re.search(r"\b(callq?|j[a-z]+|retq?)\b", prev) or re.match(r"^\s*[0-9a-f]+:\s*$", prev):
