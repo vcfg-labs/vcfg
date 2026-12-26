@@ -142,6 +142,12 @@ static inline int vcfg_is_l2_thunk(const uint8_t *p)
     return p[0] == 0x49u && p[1] == 0xBBu && p[10] == 0x41u && p[11] == 0xFFu && p[12] == 0xE3u && p[13] == 0xCCu;
 }
 
+// Another plugin's hook (Detour_WriteJump64): FF 25 00000000 <imm64>, a jump that reads its address from the 8 bytes behind it.
+static inline int vcfg_is_abs_jump(const uint8_t *p)
+{
+    return p[0] == 0xFFu && p[1] == 0x25u && p[2] == 0u && p[3] == 0u && p[4] == 0u && p[5] == 0u;
+}
+
 static inline void vcfg_build_stub(Detour *d, uint64_t fn_ptr, size_t ins_sz)
 {
     const uint8_t *p = (const uint8_t *)(uintptr_t)fn_ptr;
@@ -149,6 +155,13 @@ static inline void vcfg_build_stub(Detour *d, uint64_t fn_ptr, size_t ins_sz)
     // L2 thunk is position independent (jmp r11 never returns): re-emit movabs r11 + jmp r11 with the same imm64.
     if (ins_sz == 14 && vcfg_is_l2_thunk(p)) {
         memcpy(dst, p, 13);
+        return;
+    }
+    // Our jump is about to overwrite the address, so the stub carries its own copy.
+    if (vcfg_is_abs_jump(p)) {
+        uint64_t orig_dst;
+        memcpy(&orig_dst, p + 6, sizeof(orig_dst));
+        Detour_WriteJump64(d, dst, orig_dst);
         return;
     }
     size_t off = 0;
@@ -263,7 +276,7 @@ static inline int vcfg_can_patch_pi14(uint64_t fn_ptr, const char *name, size_t 
     // If an earlier plugin already placed a 5-byte E9/EB jump at fn_ptr, its StubPtr jumps back to fn_ptr + 5..13,
     // so we must only patch the first 5 bytes.
     if (p[0] == 0xE9u || p[0] == 0xEBu) return 0;
-    if (vcfg_is_l2_thunk(p)) { *out_ins_sz = 14; return 1; }
+    if (vcfg_is_l2_thunk(p) || vcfg_is_abs_jump(p)) { *out_ins_sz = 14; return 1; }
     size_t off = 0;
     while (off < 14) {
         hde64s hs;
