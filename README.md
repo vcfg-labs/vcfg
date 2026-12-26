@@ -237,6 +237,7 @@ After you turn VCFG off or on, fully restart the game. The app shows a red **VCF
 
 - [Developer guide](docs/DEVELOPMENT.md): how VCFG works, source layout, build, install and test.
 - [How to contribute](docs/CONTRIBUTING.md) and [roadmap](docs/ROADMAP.md).
+- [Contributors](CONTRIBUTORS.md): the people whose code is in VCFG.
 - [Security policy](SECURITY.md): how to report a security problem.
 
 ## Disclaimer
