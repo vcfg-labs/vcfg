@@ -1,0 +1,5 @@
+#!/bin/sh
+# ADAPTED shim: the upscale/sharpen tests link bitcode with llvm-link; the image carries the versioned binary only.
+for c in llvm-link llvm-link-18 llvm-link-22; do command -v "$c" >/dev/null 2>&1 && exec "$c" "$@"; done
+echo "llvm-link shim: no llvm-link on PATH" >&2
+exit 127

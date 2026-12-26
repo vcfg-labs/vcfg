@@ -59,7 +59,12 @@ static int canvas_pcl_flag(void) {{ return g_test_pcl; }}
 HELPERS = lm.TESTS_C[:lm.TESTS_C.index("static void test_reserve_05571(void)")]
 
 TESTS_C = HELPERS + r"""
+#ifdef _WIN32
 extern int _flushall(void);
+#else
+extern int fflush(const void *);
+#define _flushall() fflush(0)  // glibc has no _flushall; fflush(NULL) flushes every open stream
+#endif
 #define printf(...) (printf(__VA_ARGS__), _flushall())
 static void lite_reset(size_t dm, const char *tid)
 {
