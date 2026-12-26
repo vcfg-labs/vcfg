@@ -6,7 +6,9 @@ C4. main.c: one notice per session on the io thread (inside VCFG_NETPOOL), one l
     names what is off and what to turn on.
 C5. the general advice (a = 0) is not shown when the pool would change nothing: a native 60 fps game, the full canvas in
     game memory, a frame the canvas cannot take. It stays for a canvas or a multiplier short of memory, and a skipped one
-    does not hold back a later a = 1 / 2. The functions are cut out of main.c and run.
+    does not hold back a later a = 1 / 2. a = 2 (R3 RETRY) only when a classic memo is on the disk: read at the start
+    (g_memo_retry) or written by it (g_memo_canvas_next < 0); with no memo the next start tries the canvas (a = 1) and
+    R3 RETRY would have nothing to forget. The functions are cut out of main.c and run.
 """
 import pathlib
 import re
@@ -91,6 +93,7 @@ int main(void)
     full(); lowmem(); check("no FG for want of memory", 1, 1);
     full(); lowmem(); g_memo_retry = 1; check("the same after a retry", 1, 2);
     full(); lowmem(); g_memo_wait = 0; g_memo_canvas_next = -1; g_ss_refused = 0; check("memo_retry off: the classic memo holds", 1, 2);
+    full(); lowmem(); g_memo_wait = g_memo_canvas_next = 0; check("memo_retry off, no memo written (the late60 fallback failed): a restart tries the canvas", 1, 1);
     full(); lowmem(); g_memo_wait = g_memo_canvas_next = 0; g_ss_refused = 1; check("memo_retry off, a reserve took the refusal", 1, 1);
     full(); lowmem(); g_memo_wait = g_memo_canvas_next = 0; g_cr_next = 1; check("the same in a late60 set-up", 1, 1);
     native60(); check("late60: before it", 0, -1);
@@ -135,7 +138,7 @@ def part_c4() -> None:
     fn = fn[:fn.index("\n}\n")]
     assert "if (told == 2 || !np_loader_gone()) return;" in fn and "if (!nofg && (told || np_pool_needless())) return;" in fn and "told = nofg ? 2 : 1;" in fn
     assert "int nofg = fg_live_now() == 0 && strstr(g_cv_fail_tag, \"LOWMEM\") != NULL;" in fn
-    assert "!nofg ? 0u : g_ss_refused == 1 || g_cr_next ? 1u : g_memo_retry || !g_memo_wait || g_memo_canvas_next < 0 ? 2u : 1u;" in fn, "a restart helps only when the memo lets the canvas in"
+    assert "!nofg ? 0u : g_ss_refused == 1 || g_cr_next ? 1u : g_memo_retry || g_memo_canvas_next < 0 ? 2u : 1u;" in fn, "a restart helps only when the memo lets the canvas in"
     cr = (tn.SRC / "canvas_reserve.h").read_text(encoding="utf-8").replace("\r\n", "\n")
     cr = cr[cr.index("static int cr_on_refuse("):]
     cr = cr[:cr.index("\n}\n")]
