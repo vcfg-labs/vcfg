@@ -14069,6 +14069,13 @@ static int32_t flip_inner_ex(int has_wl, uint32_t workload, uint32_t count, void
 
     menu_rest();
     const int osd_only = g_inject_on == 0 && osd_alone() && cv_osd_want();   // MENU: the overlay on the game's frame, nothing else
+    if ((g_inject_on || osd_only) && g_flips >= INJECT_AFTER_FLIPS && count > GV_MAXE - 1u) {   // no generation and no overlay on this flip: say so once
+        static int many_dcb_logged = 0;
+        if (!many_dcb_logged) {
+            many_dcb_logged = 1;
+            lg("fallback: %u command buffers in one flip, limit %u -> passing original SubmitAndFlip unchanged\n", count, GV_MAXE - 1u);
+        }
+    }
     if ((g_inject_on || osd_only) && g_flips >= INJECT_AFTER_FLIPS && count >= 1 && count <= (GV_MAXE - 1u) && dcb && dcbSz && index < (uint32_t)g_nbuf) {
         int dcb_valid = 1;
         for (uint32_t i = 0; i < count; i++) {
