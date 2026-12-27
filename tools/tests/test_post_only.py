@@ -198,7 +198,7 @@ def names_fit() -> None:
     fmt = "".join(re.findall(r'"((?:[^"\\]|\\.)*)"', fn(M, "static int beta_exp_format(")))
     assert len(fmt) + 9 + 6 * 11 + 20 + keys < text, "the state file"
     boot = (A.C.ROOT / "classic" / "source" / "boot_stage.h").read_text(encoding="utf-8")
-    line = int(re.search(r"char buf\[(\d+)\];", boot)[1])
+    line = int(re.search(r"#define BOOT_STAGE_TEXT (\d+)", boot)[1])
     assert len("BETA EXPERIMENTS OFF: that start ran with ") + len(joined) + 8 < line, "the BETAHEAL line of the boot log"
     note = int(re.search(r"char line\[(\d+)\];", fn(M, "static void beta_defaults_note(void)"))[1])
     # the memory items and the config keys have lines of their own
