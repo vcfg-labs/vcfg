@@ -13726,6 +13726,12 @@ static void vout_fg_ctx_init(uint32_t handle, int from_vout)
     tile_load();
     lg("tile index: override %d, sweep %d (sweep default off; L3 + D-pad Left/Right changes the index in game)\n", (int)g_tile_override, (int)g_tile_sweep);
 #ifdef VCFG_DM_LESS   // the test harnesses of this function have no scanout_share
+    if (!strncmp(g_inert_reason, "INERT: NO MBUF", 14)) {   // refused without the "not enough display memory" line: say what was missing
+        const size_t one = scan_surface_stride();
+        STAGE("NO MBUF detail: need=0x%zx largest free 2M=0x%zx 64K=0x%zx reserve=0x%zx%s surface=0x%zx state=%d bufs=%d/%d %ux%u",
+              ((one + 0x1FFFFFu) & ~(size_t)0x1FFFFFu) + scan_margin(), dm_avail(0x200000), dm_avail(0x10000),
+              g_pre_size, g_pre_mem ? "" : " (not held)", one, (int)g_mbuf_state, g_nbuf, g_ngame, g_bw, g_bh);
+    }
     if (g_safe_active) ss_on_720();
     mlr_note();
 #endif
