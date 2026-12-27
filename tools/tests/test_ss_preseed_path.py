@@ -92,6 +92,8 @@ static int flag_on = 1, seen_fp, reserve_ok = 1;
 static const char *ver = "2.37";
 #define VCFG_TRACE_VERSION ver
 #define SS_RESERVE 0x800000u
+#define PRE_FLOOR_PRO 0xA00000u
+static size_t g_pre_floor = 0x800000u;
 static int g_cv_res_memo, g_rm_blamed, g_rm_trying, g_ua_trying, g_cr_trying; static uint32_t g_avail_reserve_n, g_cv_boot_reserve_n;   /* its own test: test_canvas_reserve.py */
 static int sceKernelFsync(int fd) { (void)fd; return 0; }
 static uint32_t g_vo_submit_flips; static void rm_blame(void) {} static long long beta_crash_sig(int p, long long s, long long z) { return p ? s : 0; }

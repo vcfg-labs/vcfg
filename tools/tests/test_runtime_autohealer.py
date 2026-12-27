@@ -178,6 +178,10 @@ static int32_t hfr_desired_flip_rate(void) {{ return 0; }}   /* 60 Hz output */
 static size_t neo_tiled_scan_bytes(void) {{ return 0; }}
 static int boot_rotate_prev(const char *a, const char *b) {{ (void)a; (void)b; return 0; }}   /* test_crash_rotate */
 static void release_early_mem(void) {{}}
+#define PRE_FLOOR_PRO 0xA00000u   /* pro reserve: test_lowmem_valve, test_canvas_reserve */
+static size_t g_pre_floor = 0x800000u;
+static int g_pr_short = 0, g_safe_done = 0;
+static size_t mid1080_in_reserve(size_t one) {{ (void)one; return 0; }}
 static int reg_early_must_defer(size_t t, size_t *f, size_t *n) {{ (void)t; (void)f; (void)n; return 0; }}   /* memory is free: test_real_traces covers it */
 static void reg_early_defer_apply(void) {{}}
 static void reg_defer_marker(int on, size_t f, size_t n) {{ (void)on; (void)f; (void)n; }}

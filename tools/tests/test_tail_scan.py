@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """TAILSCAN (classic/source/tail_scan.h, flag LOG_DIR/tail_scan, off without it): our picture behind the title's own display buffer.
-The layouts seen: two 4K buffers 64 MB apart, two at 1080p 16 MB and 8 MB apart, a pooled or empty place behind them. It is taken at the end of the block, only when it
+The layouts seen: two 4K buffers 64 MB apart, two at 1080p 16 MB and 8 MB apart, a pooled or empty place behind them, 8 MB behind buffer 0 and
+104 MB behind buffer 1. It is taken at the end of the block, only when it
 and its twin are empty; the title writes to the twin later: generation ends and the place is not used again in this version."""
 import json
 import pathlib
@@ -30,7 +31,7 @@ static int is_beta;
 typedef struct { uint64_t start, end; int prot, type, flex, direct, pooled, committed; } MppVq;
 static int bad, g_is_neo, g_np_mem = 1, g_ngame = 2, cv_fault, flag = 1; static uint64_t g_buf[16]; static char g_title_id[16] = "CUSA00001", lost[128], logt[4096];
 #define STAGE(...) do { size_t n = strlen(logt); snprintf(logt + n, sizeof(logt) - n, __VA_ARGS__); strcat(logt, "\n"); } while (0)
-static uint64_t bs, step, tail_end, dirty[4]; static int tail_direct, tail_pooled, tail_prot, gone, one_block; static uint64_t longer;
+static uint64_t bs, step, tail_end, dirty[4]; static int tail_direct, tail_pooled, tail_prot, gone, one_block, heap_pooled; static uint64_t longer;
 static int mpp_ps4_vq(uint64_t v, MppVq *q)
 {
     const uint64_t i = (v - 0x4000000000ull) / step, b = 0x4000000000ull + i * step;
@@ -38,7 +39,7 @@ static int mpp_ps4_vq(uint64_t v, MppVq *q)
     q->type = 3; q->committed = 1;
     if (v < b + bs) { q->start = b; q->end = b + bs; q->direct = 1; q->prot = 0x33; return 0; }
     if (v >= b + tail_end || tail_end == bs) { q->start = b + step; q->end = b + step + bs; q->direct = 1; q->prot = 0x33; return 0; }   /* the next one, with a hole before it */
-    if (one_block) { q->start = b + bs; q->end = i ? 0x4040000000ull : b + step; q->direct = 1; q->prot = 0x33; return 0; }
+    if (one_block) { q->start = b + bs; q->end = i ? 0x4040000000ull : b + step; q->direct = 1; q->pooled = i && heap_pooled; q->prot = 0x33; return 0; }
     q->start = b + bs; q->end = b + tail_end + (i ? longer : 0); q->direct = tail_direct; q->pooled = tail_pooled; q->prot = tail_prot; return 0;
 }
 static int vcfg_probe_copy(void *d, const void *s, size_t n)
@@ -69,7 +70,23 @@ int main(void)
     lay(FHD, 0x1000000, 0x1000000); gone = 1; CHECK(!tail_find(FHD)); gone = 0; g_ngame = 1; CHECK(!tail_find(FHD)); g_ngame = 2;   /* no twin */
     lay(0x1FA4000, 0x4000000, 0x4000000); CHECK(tail_find(0x1FA4000) == 0x4004000000ull + 0x4000000 - 0x1FB0000);
     CHECK(tail_on()); flag = 0; CHECK(!tail_on()); is_beta = 1; CHECK(tail_on()); flag = 2; CHECK(!tail_on()); is_beta = 0; CHECK(!tail_on()); flag = 1;
-    lay(FHD, 0x1000000, 0x1000000); one_block = 1; CHECK(!tail_find(FHD)); one_block = 0; lay(FHD, 0x40000000, 0x40000000); CHECK(!tail_find(FHD));                               /* both in one large block: the heap is behind them */
+    /* 8.09 MB behind buffer 0, a large block behind buffer 1: taken one buffer distance behind buffer 1, never further back in the block */
+    lay(FHD, 0x1000000, 0x1000000); one_block = 1; CHECK(tail_find(FHD) == b1 + 0x1000000 - 0x7F0000 && g_tail_twin == b1 - 0x7F0000 && strstr(logt, "..0x4040000000"));
+    dirty[0] = b1 + 0x1000000; CHECK(tail_find(FHD) == b1 + 0x1000000 - 0x7F0000); dirty[0] = 0x403FFFF000ull; CHECK(tail_find(FHD) != 0);      /* the heap beyond is not ours to look at */
+    dirty[0] = b1 + 0xC00000; CHECK(!tail_find(FHD)); dirty[0] = b1 + 0xFFF000; CHECK(!tail_find(FHD)); dirty[0] = b1 - 0x400000; CHECK(!tail_find(FHD));   /* either place in use */
+    lay(FHD, 0x1000000, 0x1000000); heap_pooled = 1; CHECK(!tail_find(FHD)); heap_pooled = 0; CHECK(!tail_find(0x3F0000));                       /* the distance itself holds two pictures */
+    { const uint64_t t = g_buf[0]; g_buf[0] = g_buf[1]; g_buf[1] = t; CHECK(tail_find(FHD) != 0 && g_tail_twin + tail_find(FHD) == 2 * b1 + 0x1000000 - 2 * 0x7F0000); }   /* the higher buffer is number 0 */
+    lay(FHD, 0x1000000, 0x1000000); g_ngame = 1; CHECK(!tail_find(FHD)); g_ngame = 2; g_tail_scan = tail_find(FHD) != 0; CHECK(g_tail_scan);      /* no twin; and the watch */
+    for (uint64_t t = 1; t < 40; t++) tail_io(10000000 + t * 1000000); CHECK(!cv_fault && g_tail_scan);
+    dirty[1] = b1 - 0x400000; for (int i = 0; i < 16; i++) tail_io(60000000 + i * 1000000ull); CHECK(cv_fault == 1 && lost[0] && !g_tail_scan); cv_fault = 0; lost[0] = 0;
+    lay(FHD, 0x800000, 0x800000); CHECK(!tail_find(FHD)); lay(FHD, 0x2000000, 0x2000000); CHECK(!tail_find(FHD)); one_block = 0;                /* no room, or room for two, behind buffer 0 */
+    lay(FHD, 0x40000000, 0x40000000); CHECK(!tail_find(FHD));                                                                                 /* a large block behind each: the heap is behind them */
+    {   /* three buffers: the large block behind the middle one, then behind the last one, and a gap of another size before it */
+        MppVq b[3] = { { 0x1000000, 0x17E9000 }, { 0x2000000, 0x27E9000 }, { 0x9000000, 0x97E9000 } }, t[3] = { { 0x17E9000, 0x2000000 }, { 0x27E9000, 0x9000000 }, { 0x97E9000, 0xA000000 } };
+        tail_cap(b, t, 3, 0x7F0000); CHECK(t[1].end == 0x9000000 && t[2].end == 0xA000000);
+        b[2].start = 0x3000000; b[2].end = 0x37E9000; t[1].end = 0x3000000; t[2].start = 0x37E9000; tail_cap(b, t, 3, 0x7F0000); CHECK(t[2].end == 0x4000000);
+        t[2].end = 0xA000000; t[1].end = 0x2FF0000; tail_cap(b, t, 3, 0x7F0000); CHECK(t[2].end == 0xA000000);
+    }
     lay(FHD, 0x1000000, 0x1000000); longer = 0x20000; CHECK(!tail_find(FHD)); longer = 0;                                /* not alike */
     lay(FHD, 0x1000000, 0x1000000); g_tail_scan = tail_find(FHD) != 0; for (uint64_t t = 1; t < 100; t++) tail_io(t * 1000000); CHECK(!cv_fault && !lost[0] && tail_on());
     dirty[0] = b1 + 0xC00000; for (int i = 0; i < 20; i++) tail_io(200000000 + i * 1000000ull); CHECK(!cv_fault);                                                      /* our own picture */
@@ -99,7 +116,8 @@ def main() -> int:
     fail = rc != 0
     for name, a, b in (("start", "(t->end - need) & ~(TAIL_GRID - 1u)", "(t->start + TAIL_GRID - 1u) & ~(TAIL_GRID - 1u)"), ("pooled", "t->pooled || ", ""), ("direct", "!t->direct || ", ""),
                        ("prot", "(t->prot & 0x30) != 0x30 || ", ""), ("hole", "t->start != b->end || ", ""), ("used", "if (u || (span", "if ((span"), ("twin", "if (twin < 0) return 0;", ""),
-                       ("watch", "tail_used(g_tail_twin, g_tail_len, turn++ & 15u, 16u)", "0"), ("block", " || t->end - t->start >= 2u * need", ""), ("alike", " || (span && t.end - b.start != span)", ""), ("moved", "if (g_buf[0] != g_tail_buf0) {", "if (0) {"), ("lost", "return !(flag_fd_text(sceKernelOpen(p, 0, 0), t, sizeof(t)) && mark_holds(t, VCFG_TRACE_VERSION));", "return 1;")):
+                       ("watch", "tail_used(g_tail_twin, g_tail_len, turn++ & 15u, 16u)", "0"), ("block", " || t->end - t->start >= 2u * need", ""), ("cap", "    tail_cap(vb, vt, 8, len);", ""), ("touch", "t[lo].end != b[hi].start || ", ""), ("beyond", "t[hi].end = end;", ";"),
+                       ("alike", " || (span && t.end - b.start != span)", ""), ("moved", "if (g_buf[0] != g_tail_buf0) {", "if (0) {"), ("lost", "return !(flag_fd_text(sceKernelOpen(p, 0, 0), t, sizeof(t)) && mark_holds(t, VCFG_TRACE_VERSION));", "return 1;")):
         assert HDR.count(a) == 1, name
         rc, out = run("m_" + name, HDR.replace(a, b))
         if rc != 1:

@@ -7627,6 +7627,27 @@ static void pro_gate_refuse(void)
 }
 #endif
 
+// this start's late group: one 1920x1080 mid, the size and pitch mid1080_probe showed VideoOut takes
+static void mid1080_set(size_t *one, int *nm)
+{
+    g_mid1080_w = 1920u; g_mid1080_h = 1080u; g_mid1080_pitch = mid1080_pitch(1920u);
+    *one = mid1080_stride(g_mid1080_pitch, g_mid1080_h, neo_tiled_scan_bytes() != 0);
+    *nm = 1; g_mid1080 = 1;
+    g_mid1080_bw = g_bw; g_mid1080_bh = g_bh;
+}
+// A classic start on a PS4 Pro whose reserve cannot hold a native picture (one) but can hold the 1920x1080 one: the bytes of that one, 0 = no.
+// Once given back, the same range is no longer enough for it: a fresh block needs scan_margin() beside it. Given back all the same
+// when the native picture may fit then and the small one still would.
+static size_t mid1080_in_reserve(size_t one)
+{
+    if (!g_t_is_neo || g_canvas_mode || !g_mid1080_on || !g_pre_mem || g_pre_size >= one ||
+        !mid1080_fit(g_bw, g_bh) || g_scan_lin || g_cv_720) return 0;
+    const size_t need8 = (mid1080_stride(mid1080_pitch(1920u), 1080u, neo_tiled_scan_bytes() != 0) + 0x1FFFFFu) & ~(size_t)0x1FFFFFu;
+    if (g_pre_size < need8) return 0;
+    const size_t f = dm_avail(0x200000), need1 = (one + 0x1FFFFFu) & ~(size_t)0x1FFFFFu;
+    if (f + g_pre_size >= need1 + scan_margin() && (f > g_pre_size ? f : g_pre_size) >= need8 + scan_margin()) return 0;
+    return need8;
+}
 // Called once on the game's flip thread at frame INJECT_AFTER_FLIPS, after the config was read.
 static void safe_try_activate(uint32_t handle)
 {
@@ -7920,11 +7941,21 @@ static void safe_try_activate(uint32_t handle)
         }
         m = (uint8_t *)g_pre_mem;
     }
+    const size_t held8 = m || g_inject_on != 8 ? 0 : mid1080_in_reserve(one);
+    if (held8) {
+        if (g_pre_size > held8) shrink_early_mem_to_ex(held8, 0);
+        m = (uint8_t *)g_pre_mem;
+        if (m) {
+            mid1080_set(&one, &nm);
+            STAGE("MID1080: one 1920x1080 mid 0x%zx in the early reserve 0x%zx (game %ux%u)", one, g_pre_size, g_bw, g_bh);
+        }
+    }
     if (!m && g_t_is_neo && g_pre_mem && g_pre_size < one) {   // Neo only: base PS4 keeps its reserve as before
         // a reserve smaller than one scanout (a Neo path that stays tiled: 0xa00000 against an 8 MB reserve) cannot hold
         // it: given back to the game here instead of staying pinned beside the fresh allocation below
         lg("SCANOUT: early reserve 0x%zx < scanout 0x%zx: released\n", g_pre_size, one);
         STAGE("SCANOUT: early reserve 0x%zx < scanout 0x%zx: released", g_pre_size, one);
+        if (g_pre_size < PRE_FLOOR_PRO) g_pr_short = 1;
         release_early_mem();
     }
     if (!m && g_scan_ex && !g_pre_mem) {   // scan_exact: one buffer, the block canvas_np_choose has just measured
@@ -7973,8 +8004,7 @@ static void safe_try_activate(uint32_t handle)
         STAGE("MID1080: native %ux%u mids do not fit (surface=0x%zx largest free 2M=0x%zx): one %ux%u mid pitch %u 0x%zx %s",
               g_bw, g_bh, one, free2m, hw, hh, hp, one8, m ? "allocated" : "does not fit either");
         if (m) {
-            nm = 1; one = one8; g_mid1080 = 1; g_mid1080_w = hw; g_mid1080_h = hh; g_mid1080_pitch = hp;
-            g_mid1080_bw = g_bw; g_mid1080_bh = g_bh;
+            mid1080_set(&one, &nm);
         }
     }
 #ifdef VCFG_NETPOOL
@@ -7998,6 +8028,7 @@ static void safe_try_activate(uint32_t handle)
               "surface=0x%zx %ux%u",
               ((one + 0x1FFFFFu) & ~(size_t)0x1FFFFFu) + scan_margin(), dm_avail(0x200000), dm_avail(0x10000), one,
               g_bw, g_bh);
+        pr_on_refuse(one <= PRE_FLOOR_PRO || (g_mid1080_on && g_inject_on == 8 && mid1080_fit(g_bw, g_bh) && !g_scan_lin && !g_cv_720));
         safe_refuse("NO DISPLAY MEM");
         return;
     }
@@ -13793,6 +13824,12 @@ static void vout_fg_ctx_init(uint32_t handle, int from_vout)
     tile_load();
     lg("tile index: override %d, sweep %d (sweep default off; L3 + D-pad Left/Right changes the index in game)\n", (int)g_tile_override, (int)g_tile_sweep);
 #ifdef VCFG_DM_LESS   // the test harnesses of this function have no scanout_share
+    if (!strncmp(g_inert_reason, "INERT: NO MBUF", 14)) {   // refused without the "not enough display memory" line: say what was missing
+        const size_t one = scan_surface_stride();
+        STAGE("NO MBUF detail: need=0x%zx largest free 2M=0x%zx 64K=0x%zx reserve=0x%zx%s surface=0x%zx state=%d bufs=%d/%d %ux%u",
+              ((one + 0x1FFFFFu) & ~(size_t)0x1FFFFFu) + scan_margin(), dm_avail(0x200000), dm_avail(0x10000),
+              g_pre_size, g_pre_mem ? "" : " (not held)", one, (int)g_mbuf_state, g_nbuf, g_ngame, g_bw, g_bh);
+    }
     if (g_safe_active) ss_on_720();
     mlr_note();
 #endif
@@ -16129,11 +16166,17 @@ int32_t sceVideoOutRegisterBuffers_hook(int32_t handle, int32_t startIndex, void
             }
             if (g_t_is_neo && one)
                 lg("SCANOUT: neo linear=0 one=0x%zx path=regbuf (ours share the game's group: tiled)\n", one);
-            if (g_t_is_neo && one && g_pre_mem && g_pre_size < one) {   // Neo only: base PS4 keeps its reserve as before
+            // kept for the 1920x1080 mid of frame 120, native frames until then; g_inject_on is not set before that frame
+            const int held8 = one && !g_safe_done && g_flips < INJECT_AFTER_FLIPS && g_vo_submit_flips < INJECT_AFTER_FLIPS &&
+                              read_mode_raw() == 8 && mid1080_in_reserve(one) != 0;
+            if (held8)
+                STAGE("SCANOUT: early reserve 0x%zx < scanout 0x%zx: kept for a 1920x1080 mid", g_pre_size, one);
+            if (g_t_is_neo && one && g_pre_mem && g_pre_size < one && !held8) {   // Neo only: base PS4 keeps its reserve as before
                 // a reserve smaller than one scanout (Neo tiled: 0xa00000 against an 8 MB reserve) cannot hold it: given
                 // back to the game instead of staying pinned beside the allocation below
                 lg("SCANOUT: early reserve 0x%zx < scanout 0x%zx: released\n", g_pre_size, one);
                 STAGE("SCANOUT: early reserve 0x%zx < scanout 0x%zx: released", g_pre_size, one);
+                if (g_pre_size < PRE_FLOOR_PRO) g_pr_short = 1;
                 release_early_mem();
             }
             if (one && g_pre_mem) {
@@ -16145,7 +16188,7 @@ int32_t sceVideoOutRegisterBuffers_hook(int32_t handle, int32_t startIndex, void
                     // pool below g_pre_mem remains 100% contiguous for post-RegisterBuffers arenas (e.g. CUSA13323,
                     // CUSA17722, CUSA01154, CUSA32946).
                     size_t used_pre = (one * (size_t)nm + 0x1FFFFFu) & ~(size_t)0x1FFFFFu;
-                    if (used_pre < 0x800000u) used_pre = 0x800000u;
+                    if (used_pre < g_pre_floor) used_pre = g_pre_floor;
                     if (used_pre > 0 && used_pre < g_pre_size) {
                         long old_pm = g_pre_mem_phys;
                         shrink_early_mem_to_ex(used_pre, 0);
@@ -16181,7 +16224,7 @@ int32_t sceVideoOutRegisterBuffers_hook(int32_t handle, int32_t startIndex, void
                     m = (uint8_t *)g_pre_mem;
                 }
             }
-            for (int want = (mem_tight ? 1 : max_extra); one && !m && want >= 1; want--) {
+            for (int want = (mem_tight ? 1 : max_extra); one && !m && !held8 && want >= 1; want--) {
                 m = (uint8_t *)alloc_mbufs((one * (size_t)want + 0x1FFFFFu) & ~(size_t)0x1FFFFFu);
                 if (m) nm = want;
             }
@@ -17979,6 +18022,7 @@ s32 attr_public __attribute__((force_align_arg_pointer)) plugin_load(s32 argc, c
                 }
             }
             g_cr_may = !ss_passive && fp != FGP_CLASSIC;
+            g_cr_pro = !ss_passive && g_is_neo > 0;
             int memo = g_ss_enabled ? ss_memo_read() : 0;
             // a Pro never takes the reserve: there every failed start counts, as before
             int ss_fail = g_is_neo > 0 ? g_ss_prev_fail : g_ss_prev_took;

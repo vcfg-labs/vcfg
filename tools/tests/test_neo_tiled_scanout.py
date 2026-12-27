@@ -213,7 +213,11 @@ class TestNeoTiledScanout(unittest.TestCase):
         self.assertLess(fb, act.index("release_early_mem();", fb))
         # RegisterBuffers mbufs path (tiled, shares the game's group): logged and the same release
         rb = self.main.index('path=regbuf')
-        rel = self.main.index("if (g_t_is_neo && one && g_pre_mem && g_pre_size < one) {", rb)
+        rel = self.main.index("if (g_t_is_neo && one && g_pre_mem && g_pre_size < one && !held8) {", rb)
+        # kept only for the 1920x1080 mid of frame 120, and then no native picture is taken here
+        self.assertLess(self.main.index("read_mode_raw() == 8 && mid1080_in_reserve(one) != 0;", rb), rel)
+        self.assertLess(rel, self.main.index("one && !m && !held8 && want >= 1; want--", rb))
+        self.assertIn("if (!g_t_is_neo || g_canvas_mode", self.main[self.main.index("static size_t mid1080_in_reserve(size_t one)"):][:200])
         # base PS4 keeps its reserve: no ungated release on g_pre_size < one anywhere
         self.assertNotIn("if (!m && g_pre_mem && g_pre_size < one)", self.main)
         self.assertNotIn("if (one && g_pre_mem && g_pre_size < one)", self.main)

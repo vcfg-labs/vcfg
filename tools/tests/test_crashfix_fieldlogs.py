@@ -59,6 +59,15 @@ class TestCrashfixFieldlogs(unittest.TestCase):
         self.assertLess(b, c)
         self.assertIn("g_mbuf_state == 0", blk[:c])
 
+    def test_no_mbuf_refusal_logs_the_numbers(self) -> None:
+        main = rd("classic", "source", "main.c")
+        i = main.index('"INERT: NO MBUF (%d)"')
+        blk = main[i:i + 4000]
+        a = blk.index("memcpy(g_inert_reason, safe_reason")
+        d = blk.index("NO MBUF detail: need=0x%zx largest free 2M=0x%zx 64K=0x%zx reserve=0x%zx")
+        self.assertLess(a, d)   # the reason is final there
+        self.assertIn('!strncmp(g_inert_reason, "INERT: NO MBUF", 14)', blk[a:d])
+
     def test_build_embeds_git_sha(self) -> None:
         self.assertIn("-DVCFG_GIT_SHA=$GITSHA", rd("classic", "build.sh"))
 
