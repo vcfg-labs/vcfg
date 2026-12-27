@@ -26,7 +26,23 @@ T = r"""
 #include <string.h>
 #include <stdio.h>
 #include <math.h>
+#ifdef _WIN32
 __declspec(dllimport) void *VirtualAlloc(void *, size_t, unsigned long, unsigned long);
+#else
+#include <sys/mman.h>
+/* Windows keeps a reservation (MEM_RESERVE, 0x2000) apart from a commit
+ * (MEM_COMMIT, 0x1000): the reservation is address space nothing may touch,
+ * the commit makes a slice of it readable and writable.  One PROT_NONE mmap
+ * plus an mprotect over the committed slice reproduces that, so a read past
+ * the commit still ends the process the way this test insists it must. */
+static void *VirtualAlloc(void *addr, size_t n, unsigned long type, unsigned long prot) {
+    (void)prot;
+    if (addr && (type & 0x1000))                 /* MEM_COMMIT over a reservation */
+        return mprotect(addr, n, PROT_READ | PROT_WRITE) == 0 ? addr : NULL;
+    void *p = mmap(NULL, n, PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);   /* MEM_RESERVE */
+    return p == MAP_FAILED ? NULL : p;
+}
+#endif
 """ + core("poke.h", "poke") + core("live_poke.h", "live poke") + r"""
 #define OK(c) do { if (!(c)) { printf("FAIL line %d: %s\n", __LINE__, #c); return 1; } } while (0)
 static uint8_t *m;                 /* image at m, objects at m + 0x4000 and m + 0x8000, a closed page at m + 0xC000 */

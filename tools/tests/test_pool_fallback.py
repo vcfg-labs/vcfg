@@ -71,8 +71,12 @@ static int mark_holds(const char *content, const char *ver);   /* busy_memo.h, b
 #define CV_720_SURFACE ((1280u * 720u * 4u + 0x7FFFu) & ~0x7FFFu)
 extern unsigned long long strlen(const char *);
 extern int strncmp(const char *, const char *, size_t);
+#ifdef _WIN32
 extern int _snprintf(char *, size_t, const char *, ...);
 #define snprintf _snprintf
+#else
+extern int snprintf(char *, size_t, const char *, ...);  // glibc has no _snprintf; the host shim retargets off _WIN32
+#endif
 typedef int OrbisPthread;
 static char g_title_id[16] = "CUSA00001", g_cv_fail_tag[64], g_mem_plan_str[24];
 static size_t g_cv_fail_need, g_cv_fail_free, g_cv_fail_short;

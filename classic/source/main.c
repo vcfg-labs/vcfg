@@ -10334,9 +10334,11 @@ static void np_loader_notice(void)
     logged = 1;
     int nofg = fg_live_now() == 0 && strstr(g_cv_fail_tag, "LOWMEM") != NULL;
     if (!nofg && (told || np_pool_needless())) return;
-    // 1 = no FG for want of memory, the next start tries the canvas; 2 = the same after a retry: the pause has to be reset by hand
-    // The scanout reserve or the canvas reserve took the refusal: no classic memo was written, whatever memo_retry says
-    uint32_t a = !nofg ? 0u : g_ss_refused == 1 || g_cr_next ? 1u : g_memo_retry || !g_memo_wait || g_memo_canvas_next < 0 ? 2u : 1u;
+    // 1 = no FG for want of memory, the next start tries the canvas; 2 = the same with a classic memo on the disk: the
+    // pause or the memo itself has to be reset by hand (launcher > 05 DEV > R3 RETRY)
+    // The scanout reserve or the canvas reserve took the refusal, or no memo was written at all (the late60 fallback
+    // failed): the next start tries the canvas whatever memo_retry says, and R3 RETRY would have nothing to forget
+    uint32_t a = !nofg ? 0u : g_ss_refused == 1 || g_cr_next ? 1u : g_memo_retry || g_memo_canvas_next < 0 ? 2u : 1u;
     told = nofg ? 2 : 1;
     vn_event(VN_NP_OFF, a, 0);
 }

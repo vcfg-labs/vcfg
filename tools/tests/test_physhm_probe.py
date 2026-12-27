@@ -61,11 +61,17 @@ PRELUDE = r"""
 #include <stddef.h>
 #include <stdarg.h>
 extern int printf(const char *, ...);
+#ifdef _WIN32
 extern int _vsnprintf(char *, size_t, const char *, va_list);
+#else
+extern int vsnprintf(char *, size_t, const char *, va_list);  // glibc has no _vsnprintf; the host shim retargets off _WIN32
+#endif
 extern void *malloc(size_t);
 extern void free(void *);
 extern void exit(int);
+#ifdef _WIN32
 #define vsnprintf _vsnprintf
+#endif
 extern void *memcpy(void *, const void *, size_t);
 static int g_fail = 0;
 #define ASSERT(c) do { if (!(c)) { printf("ASSERT FAILED line %d: %s\n", __LINE__, #c); g_fail = 1; } } while (0)
