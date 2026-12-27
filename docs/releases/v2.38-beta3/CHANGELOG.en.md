@@ -33,6 +33,6 @@ Frame generation could not start before in CUSA57220, CUSA28261, CUSA33151, CUSA
 - Keep only one VCFG plugin; do not combine it with other frame-rate or scaler plugins.
 
 ## Install
-- Install the PKG over the old version, your settings stay. The PS4 does not install a lower version over a higher one: to go back, delete the VCFG app from the console first, then install the 2.37 PKG and install the plugin from the app again.
+- To update or to go back to 2.37: if the installer says "Package already installed", delete the VCFG app from the home screen, then install the PKG and start VCFG once. Your settings are stored outside the app.
 - Turn on Payload Server (BinLoader in older versions) in GoldHEN, Settings > GoldHEN > Server Settings: it helps games with little free memory.
 - Logs help us: VCFG app, tab **06 BETA**.

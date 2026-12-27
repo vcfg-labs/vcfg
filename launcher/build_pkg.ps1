@@ -57,7 +57,7 @@ Copy-Item "$sample\sce_module\libc.prx", "$sample\sce_module\libSceFios2.prx" "$
 Copy-Item "$sample\sce_sys\about\right.sprx" "$stage\sce_sys\about\"
 Copy-Item "$PSScriptRoot\assets\icon0.png" "$stage\sce_sys\icon0.png"
 
-# 4. param.sfo (same title id as the 1.x installer, so this installs as an update). APP_VER/VERSION: pkg_versions.txt, a number that rises with every public PKG.
+# 4. param.sfo (same title id as the 1.x installer). APP_VER/VERSION: pkg_versions.txt, a number that rises with every public PKG.
 $sfoVer = $null; $lastVer = $null
 foreach ($line in Get-Content "$PSScriptRoot\pkg_versions.txt") {
     if ($line -match '^([^#\s]\S*)\s+(\d\.\d\d)\s*$') { $lastVer = $Matches[2]; if ($Matches[1] -eq $Version) { $sfoVer = $lastVer } }

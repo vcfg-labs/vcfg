@@ -129,6 +129,7 @@ Not finished: x3 / x4 do not fit into every game's memory; Render scale needs a 
 - **Plugin updates from the app.** They are installed only after you confirm. You can restore the previous version.
 
 To update, install **VCFG_v2.37.pkg** from [the release](https://github.com/vcfg-labs/vcfg/releases/tag/v2.37), start VCFG from the home screen, then fully restart the game.
+If the installer says "Package already installed", delete the VCFG app from the home screen first. Your settings are stored outside the app.
 Keep only one VCFG plugin active.
 
 FG stays off for **CUSA10237** and **CUSA19035**. They are not supported at the moment.
