@@ -25,6 +25,7 @@
 #include <orbis/Sysmodule.h>
 #include <orbis/SystemService.h>
 #include "app.h"
+#include "icon_fit.h"
 #include "update_keys.h"
 #if VCFG_ENABLE_SELF_UPDATE
 #include "update_client.h"
@@ -333,6 +334,7 @@ static void layout_snapshot(void)
 
 static void load_meta(Game *g)
 {
+    static size_t icon_held;   // bytes of all icons so far: they are never freed
     char p[160]; size_t n = 0; unsigned char *b = NULL;
     for (int r = 0; r < NROOT && !b; r++) {
         snprintf(p, sizeof(p), "%s/user/appmeta/%s/param.sfo", k_roots[r], g->id); b = read_all(p, &n);
@@ -353,7 +355,7 @@ static void load_meta(Game *g)
             if (r && strstr(k_icon_tpl[t], "system_data")) continue;     // internal only
             snprintf(p, sizeof(p), k_icon_tpl[t], k_roots[r], g->id);
             int w, h, ch; unsigned char *img = stbi_load(p, &w, &h, &ch, 4);
-            if (img) { g->icon = img; g->iw = w; g->ih = h; g->installed = 1; vlog("game %s icon from %s\n", g->id, p); }
+            if (img) { img = icon_fit(img, &w, &h, icon_side(icon_held)); icon_held += (size_t)w * h * 4; g->icon = img; g->iw = w; g->ih = h; g->installed = 1; vlog("game %s icon from %s\n", g->id, p); }
         }
     }
     if (!g->icon) {   // no picture anywhere: record the folder layout for the log (load_meta runs once per title)
@@ -4938,6 +4940,7 @@ int main(void)
     vlog("pad=%d\n", pad);   // never the user number: it is private (docs/telemetry/session-v1.md "Never sent")
 
     uint32_t *back = malloc((size_t)W * H * 4); Canvas c = { back, W, H, W };
+    if (!back) { vlog("no memory for the screen buffer, %d games listed\n", a->ngames); quit(); }
 #if defined(VCFG_ENABLE_SELF_UPDATE) && VCFG_ENABLE_SELF_UPDATE
     if (!vcfg_update_keys_configured(k_update_pk_primary, k_update_pk_next)) {
         vlog("update startup disabled: unconfigured public key or crypto unavailable\n");
