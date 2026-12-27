@@ -2295,7 +2295,7 @@ static int menu_gv_canvas(void)   // the row "Game vectors" is the canvas settin
 {
     return g_canvas_mode || fg_next_start();
 }
-static volatile int g_vov_state;   // 0 not tried, 2 allocating, 1 ready, -1 no memory
+static volatile int g_vov_state;   // 0 not tried, 2 allocating, 1 ready, -1 no memory (until the next hold of the menu's buttons)
 static volatile int g_vov_req;     // canvas mode: submit/pad thread asks io_thread to run vov_ready() off the submit path
 static const uint8_t *g_vov_pal, *g_vov_pix;
 static char g_vov_title[48];
@@ -2367,8 +2367,10 @@ static int vov_ready(void)
         return 0;
     }
     if (!mem) {
+        static int s_nomem_logged;
         __atomic_store_n(&g_vov_state, -1, __ATOMIC_RELEASE);
-        lg("overlay: no memory, menu disabled\n");
+        if (!__atomic_exchange_n(&s_nomem_logged, 1, __ATOMIC_RELAXED))
+            lg("overlay: no memory, asked again when the menu is asked for\n");
         return 0;
     }
     vov_init_size((uint8_t *)mem, vsz);
@@ -2434,7 +2436,9 @@ static int cv_menu_can_open(int *waiting_out)
     }
     int vs = __atomic_load_n(&g_vov_state, __ATOMIC_ACQUIRE);
     if (vs == 1) return 1;
-    if (vs < 0) return 0;
+    // Not for good: the counter or a message may have failed while the game was loading. One new try per hold of the buttons, never
+    // per frame: every failed allocation writes klog + STAGE.
+    if (vs < 0) (void)__atomic_compare_exchange_n(&g_vov_state, &vs, 0, 0, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE);
     if (vs == 2) { if (waiting_out) *waiting_out = 1; return 0; }
     return vov_ready();
 }
@@ -17386,7 +17390,7 @@ static void *pad_poll_thread(void *arg)
 {
     (void)arg;
     int32_t uid = -1, handle = -1, errs = 0;
-    int share_was = -1;
+    int share_was = -1, no_user = 0, no_handle = 0;
     uint32_t cpu_n = 0;
     const int32_t core = ((int32_t (*)(OrbisPthread, uint64_t))(void *)scePthreadSetaffinity)(scePthreadSelf(), 0x40ull);
     lg("pad poll: core 6: 0x%08x\n", (unsigned)core);
@@ -17398,9 +17402,17 @@ static void *pad_poll_thread(void *arg)
         if (g_flips < INJECT_AFTER_FLIPS + 60 && g_vo_submit_flips < INJECT_AFTER_FLIPS + 60) continue;
         padhook_holds();
         if (handle < 0) {
-            if (uid < 0 && sceUserServiceGetInitialUser(&uid) != 0) { uid = -1; sceKernelUsleep(1000000); continue; }
+            // Without a handle the buttons are never seen, and the menu stays shut without a word: the log says which call it was.
+            const int32_t ur = uid < 0 ? sceUserServiceGetInitialUser(&uid) : 0;
+            if (ur != 0) {
+                if (!no_user++) lg("pad poll: no user yet (0x%08x), the menu cannot be opened\n", (unsigned)ur);
+                uid = -1; sceKernelUsleep(1000000); continue;
+            }
             handle = scePadGetHandle(uid, 0, 0);
-            if (handle < 0) { sceKernelUsleep(1000000); continue; }
+            if (handle < 0) {
+                if (!no_handle++) lg("pad poll: no pad handle yet (0x%08x), the menu cannot be opened\n", (unsigned)handle);
+                sceKernelUsleep(1000000); continue;
+            }
             lg("pad poll: handle %d\n", (int)handle);   // never the user number (private)
             __atomic_store_n(&g_pad_menu_h, handle, __ATOMIC_RELEASE);
             errs = 0;
