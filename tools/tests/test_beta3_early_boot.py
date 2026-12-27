@@ -23,6 +23,7 @@ import re
 import subprocess
 import sys
 import tempfile
+from unittest import mock
 
 ROOT = Path(__file__).resolve().parents[2]
 
@@ -387,6 +388,31 @@ def inspect_elf_early_boot(elf_path: Path, objdump: Path) -> None:
     print(f"OK: {elf_path.name} early-boot ELF audit ({len(seen)} funcs, max frame {max_frame} B, and $-16,%rsp verified)")
 
 
+def test_float_vararg_rule() -> None:
+    """The AL rule on small listings: AL is the float count only for a callee that takes "..."."""
+    def listing(al: int, callee: str) -> str:
+        return "\n".join((
+            "0000000000001000 <plugin_load>:", "    1000: pushq %rbp", "    1001: andq $-16, %rsp",
+            f"    1005: movb $0x{al:x}, %al", f"    1007: callq 0x{callee}", "    100c: retq",
+            "0000000000001100 <plugin_unload>:", "    1100: andq $-16, %rsp", "    1104: retq",
+            "0000000000002000 <lg>:", "    2000: testb %al, %al", "    2002: je 0x2010", "    2004: movaps %xmm0, (%rsp)", "    2008: retq",
+            "0000000000003000 <list_has_title>:", "    3000: pushq %rbp", "    3001: callq 0x4000 <sceKernelOpen@plt>",
+            "    3006: testb %al, %al", "    3008: retq",
+        ))
+
+    for al, callee, caught in ((1, "2000 <lg>", True), (0, "2000 <lg>", False), (1, "3000 <list_has_title>", False),
+                               (1, "5000 <snprintf@plt>", True), (0, "5000 <snprintf@plt>", False)):
+        with mock.patch.object(subprocess, "check_output", return_value=listing(al, callee)):
+            try:
+                inspect_elf_early_boot(Path(__file__), Path("llvm-objdump"))
+                got = False
+            except AssertionError as e:
+                assert "float vararg call" in str(e), e
+                got = True
+        assert got == caught, f"AL={al} to {callee}: caught={got}"
+    print("OK: float vararg rule (functions with '...' and imports only)")
+
+
 def test_elf_early_boot_graph() -> None:
     cfg = json.loads((ROOT / "config.json").read_text(encoding="utf-8"))
     objdump = Path(cfg["llvm_bin"]) / ("llvm-objdump.exe" if sys.platform == "win32" else "llvm-objdump")
@@ -397,6 +423,7 @@ def test_elf_early_boot_graph() -> None:
 def main() -> int:
     test_no_stdio_in_plugin_load()
     test_native_early_boot_guards()
+    test_float_vararg_rule()
     test_elf_early_boot_graph()
     return 0
 
