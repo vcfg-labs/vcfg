@@ -836,7 +836,7 @@ def _find_wave3_cusa00411(root: pathlib.Path) -> pathlib.Path | None:
         cands.append(pathlib.Path(env) / "profile-CUSA00411-01.38.bin")
     for base in (root, DEFAULT_ROOT, root.parent, DEFAULT_ROOT.parent):
         cands.append(base / "np11" / "speed" / "wave3" / "profile-CUSA00411-01.38.bin")
-    cands.append(pathlib.Path("/home/melnikoff/vcfg-pipeline/runtime/research/np11/speed/wave3/profile-CUSA00411-01.38.bin"))
+    cands.append(pathlib.Path(os.environ.get("VCFG_RESEARCH_DIR", "/no-research-data"), "np11/speed/wave3/profile-CUSA00411-01.38.bin"))
     for p in cands:
         if p.exists():
             return p

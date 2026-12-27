@@ -6,7 +6,7 @@
 # Serialised with the shared build lock and limited to 4 CPUs / 6 GB (no swap).
 set -eu
 REPO=$(cd "$(dirname "$0")/../.." && pwd)
-LOCK=${VCFG_DOCKER_LOCK:-/home/pavel/Desktop/ps/logs/.docker-build.lock}
+LOCK=${VCFG_DOCKER_LOCK:-${XDG_RUNTIME_DIR:-/tmp}/vcfg-docker-build.lock}
 IMAGE=${VCFG_LLVM_IMAGE:-vcfg-llvm22:latest}
 SITE=$(python3 -c 'import numpy, pathlib; print(pathlib.Path(numpy.__file__).resolve().parents[1])')
 set -- "$@"

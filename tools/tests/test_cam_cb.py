@@ -221,7 +221,7 @@ def part_a() -> None:
     w3_candidates = [
         pathlib.Path(os.environ.get("VCFG_WAVE3_DIR", "")),
         ROOT / "np11" / "speed" / "wave3",
-        pathlib.Path("/home/melnikoff/vcfg-pipeline/runtime/research/np11/speed/wave3"),
+        pathlib.Path(os.environ.get("VCFG_RESEARCH_DIR", "/no-research-data"), "np11/speed/wave3"),
     ]
     w3_verified = False
     for d in w3_candidates:

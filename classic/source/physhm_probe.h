@@ -8,7 +8,7 @@
 // Never: /dev/dmem*, fork, budget syscalls, GPU work, MAP_FIXED, anything on the game's own memory.
 // Output: /data/bb_probe/physhm-<TITLE>.txt (own file, like mem-<TITLE>.txt of memprobe.h).
 // The core below talks to the kernel only through PhOps, so tools/tests/test_physhm_probe.py runs it on a PC.
-// Idea only (no code taken): PS5 measurements in a GPL-3.0 project, see E:\ngfg\work\swarm\shm_gpu\SHM_GPU.txt 1.3, 5.
+// Idea only (no code taken): PS5 measurements in a GPL-3.0 project.
 #pragma once
 // Stage C (flag token "stage=c"): the creator's pool of 4..32 MB, CPU check, then one real GPU dispatch through the
 // plugin's own submit path (vout_submit_dcb = the original sceGnmSubmitCommandBuffers, as the decoupled-flip FG uses)

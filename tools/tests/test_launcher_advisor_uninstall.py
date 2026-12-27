@@ -24,7 +24,7 @@ APP_C = ROOT / "launcher" / "src" / "app.c"
 APP_H = ROOT / "launcher" / "src" / "app.h"
 UI_H = ROOT / "launcher" / "src" / "ui.h"
 CONFIG_JSON = ROOT / "config.json"
-FALLBACK_TOOLCHAINS = Path("/home/melnikoff/vcfg-pipeline/toolchains.json")
+FALLBACK_TOOLCHAINS = Path(os.environ.get("VCFG_TOOLCHAINS", "/no-toolchains.json"))
 
 # Constants from launcher/src/app.h
 ENGINE_NEW = 0

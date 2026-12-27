@@ -3,6 +3,7 @@ Screen-border ring elimination (me3, me2, me1, mf8, warp8) and
 moving-object MID-grid & warp consistency (mf8, warp8, warp8g).
 """
 import math
+import os
 import pathlib
 import sys
 import unittest
@@ -279,7 +280,7 @@ class EdgeAndMovingWarpTest(unittest.TestCase):
         # If the full raw dump bench_CUSA05571/bench_0000_*.rgba is present on disk, verify exact byte identity
         for cand_dir in (
             pathlib.Path(r"C:\vcfg-work\head_eval_windows\bench_CUSA05571"),
-            pathlib.Path("/home/melnikoff/vcfg-pipeline/runtime/research/head-occlusion-20261023/bench_CUSA05571"),
+            pathlib.Path(os.environ.get("VCFG_RESEARCH_DIR", "/no-research-data"), "head-occlusion-20261023/bench_CUSA05571"),
         ):
             a_raw_p = cand_dir / "bench_0000_a.rgba"
             if a_raw_p.exists():
