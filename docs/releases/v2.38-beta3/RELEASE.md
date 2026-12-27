@@ -11,20 +11,20 @@
 - **VCFG app**: up to 1024 games in the list, clearer notices.
 
 ## Please test these games
-CUSA57220, CUSA28261, CUSA33151, CUSA08600, CUSA09665, CUSA04295, CUSA04294, CUSA00496, CUSA00003: frame generation could not start in them before. **Look for flicker, a doubled HUD or slowdowns, and send a log and a photo, also when everything is fine.** To switch only this off, put a file named `flip64` with `0` in it into `/data/bb_probe/`.
+EA Sports FC 27 (CUSA57220), GRID Legends (CUSA28261), Assassin's Creed Mirage (CUSA33151), The Crew 2 (CUSA08600, CUSA09665), Watch Dogs 2 (CUSA04295, CUSA04294), Far Cry 4 (CUSA00496), DRIVECLUB (CUSA00003): frame generation could not start in them before. **Look for flicker, a doubled HUD or slowdowns, and send a log and a photo, also when everything is fine.** To switch only this off, put a file named `flip64` with `0` in it into `/data/bb_probe/`.
 
 ## If a game crashes or freezes
 **Just restart the game. Do not turn FG off in the menu.** On the next start VCFG switches the test features off for that game. If you turn FG off by hand, we lose the report that shows what broke.
 
 ## Tested
-CUSA13801, CUSA10249, CUSA18723 and CUSA08519 on a PS4 Slim, CUSA13801 and CUSA03173 on a PS4 Pro: no crash. We have **not** run the games from the list above.
+Sekiro: Shadows Die Twice (CUSA13801), The Last of Us Part II (CUSA10249), Elden Ring (CUSA18723) and Red Dead Redemption 2 (CUSA08519) on a PS4 Slim, Sekiro: Shadows Die Twice (CUSA13801) and Bloodborne (CUSA03173) on a PS4 Pro: no crash. We have **not** run the games from the list above.
 
 ## Known issues
-- Uncharted 4 on a PS4 or PS4 Slim (CUSA00341, CUSA00918), CUSA08809, CUSA08034: crashes in beta2, cause unknown, not tested by us. Please send the log.
+- Uncharted 4 on a PS4 or PS4 Slim (CUSA00341, CUSA00918), Shadow of the Colossus (CUSA08809, CUSA08034): crashes in beta2, cause unknown, not tested by us. Please send the log.
 - x3 / x4 do not fit into every game's memory.
 - Render scale needs a restart in most games.
 - Render scale on a PS4 Pro: the sizes changed for 1440p and 1800p games. Please check your choice.
-- In 1440p games on a PS4 Pro the FPS lock may crash the game at its start (seen in CUSA10249, cause not proven).
+- In 1440p games on a PS4 Pro the FPS lock may crash the game at its start (seen in The Last of Us Part II CUSA10249, cause not proven).
 - Games with more than 22 command buffers per frame have no sharpening, and no frame generation together with upscaling.
 - 4K with L3 on PS4 Pro is not possible yet.
 - Keep only one VCFG plugin; do not combine it with other frame-rate or scaler plugins.
