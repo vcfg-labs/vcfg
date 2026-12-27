@@ -77,6 +77,15 @@ enum { OPT_RM_HIDDEN,   // a PS4 Pro, or tried without a result and switched off
        OPT_RM_BACK,     // the game puts its own render rate back each time, so nothing is written any more: until another choice
        OPT_RM_LOOK,     // picked in the menu, and nobody has looked yet whether the running game takes it
        OPT_RM_PICK };   // picked in the menu, not in force yet: cross gives it to the running game
+// post_only (main.c): Sharpness and Anti-aliasing act on the game's own frame, so they are back, in front of the last row.
+static inline int opt_menu_add_post(int *ids, int n, int on)
+{
+    if (!on || n < 1 || n + 2 > OPT_ROW_N) return n;
+    ids[n + 1] = ids[n - 1];
+    ids[n - 1] = OPT_ROW_SHARP;
+    ids[n] = OPT_ROW_AA;
+    return n + 2;
+}
 // "Render scale" goes in front of the last row (Opacity).
 static inline int opt_menu_add_render(int *ids, int n, int rm)
 {
@@ -189,6 +198,7 @@ typedef struct {
         mult_cap,        // ... or lets x3 / x4 run as x2 (cv_gov_nm_cap)
         auto_want, room, // auto_mult.h: what Auto asks for, 2..4; the smaller multiplier the game has room for, 0 none
         render_mode,     // "Render scale" as set: 0 off, 1..4
+        post,            // main.c post_only acts in this start: the Sharpness and AA rows are there
         rm, rm_boot,     // OPT_RM_*; the mode this start was made with
         uncap_auto,      // "Unlock FPS" as set
         uc, uc_boot,     // OPT_UC_*; what this start was made with

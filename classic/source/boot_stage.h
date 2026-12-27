@@ -57,7 +57,7 @@ static inline int boot_stage_routine(const char *t)
 static void boot_stage(const char *fmt, ...)
 {
     if (g_boot_lines >= BOOT_STAGE_MAX || strncmp(g_title_id, "CUSA", 4)) return;
-    char buf[260];
+    char buf[400];   // the longest line: BETAHEAL with every k_beta_on name (BETA_EXP_KEYS_CAP)
     va_list ap;
     va_start(ap, fmt);
     vsnprintf(buf, sizeof(buf), fmt, ap);
@@ -77,7 +77,7 @@ static void boot_stage(const char *fmt, ...)
             if (!__atomic_exchange_n(&g_boot_lock, 1u, __ATOMIC_ACQUIRE)) { got_lock = 1; break; }
         }
     }
-    char line[340], path[64];
+    char line[480], path[64];
     static char prev[64];
     int n = snprintf(line, sizeof(line), "%5llu.%03llu [t:%d f:%u] %s\n", (unsigned long long)(us / 1000000ull),
                      (unsigned long long)(us / 1000ull % 1000ull), tid, boot_stage_flips(), buf);
