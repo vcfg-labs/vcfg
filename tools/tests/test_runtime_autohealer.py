@@ -186,6 +186,7 @@ static int reg_early_must_defer(size_t t, size_t *f, size_t *n) {{ (void)t; (voi
 static void reg_early_defer_apply(void) {{}}
 static void reg_defer_marker(int on, size_t f, size_t n) {{ (void)on; (void)f; (void)n; }}
 static void scan_lin_attr(VoAttr *a) {{ (void)a; }}
+static void br_reg(int f, int n, void *const *v, const VoAttr *a) {{ (void)f; (void)n; (void)v; (void)a; }}   // borrow.h
 #include "busy_memo.h"
 static volatile uint32_t g_vout_fg_inited = 0;
 static volatile uint32_t g_injects = 0;

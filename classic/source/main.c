@@ -708,6 +708,8 @@ static uint64_t g_cv_np_scan;   /* poolbig: our scanout in the pool (NP_FIT_SCAN
 static int tail_on(void);         /* tail_scan.h: our picture behind the title's own display buffer */
 static uint64_t tail_find(size_t one);
 static void tail_lost(const char *why);
+static uint64_t br_find(size_t one);   /* borrow.h: an idle display buffer of the title */
+static int br_refused(int32_t rc);
 static int g_tail_scan;
 #define PICTURE_NOT_OURS g_np_mem   /* debug_hooks.h reads both */
 #define TAIL_SCAN_ON g_tail_scan
@@ -4542,12 +4544,12 @@ static int ss_flag_text(const char *t)   // the file's text: on unless its first
 // BETAHEAL: 1 = this title's last beta-default start crashed or hung: no beta default this start (the release rules,
 // files still decide). Set once in plugin_load (beta_exp_heal) before any flag reader runs.
 static int g_beta_exp_off = 0;
-// beta21: the memory item flags (mem gate core below) are beta defaults too, except acq_probe (a diagnostic: its file
-// turns it on); mem_stage is a number, not a flag.
+// beta21: the memory item flags (mem gate core below) are beta defaults too, except acq_probe (a diagnostic) and borrow
+// (nothing proves that the game stays off the buffer): their files turn them on; mem_stage is a number, not a flag.
 // Each reader takes its default from beta_default(name), so BETAHEAL covers it.
 static const char *const k_beta_on[] = {"load_gate", "np_slim", "ring_auto", "scan_tail",
                                         "sysflex_probe", "sysflex", "early_first", "gf_ladder", "res_plan",
-                                        "borrow", "load_pause", "pool_log",
+                                        "load_pause", "pool_log",
                                         "np720", "valve_flex", "gov_depth", "flip64",
                                         "post_budget", "late_tail", "fade_hi"};
 // the k_beta_on names that are config-<TITLE>.ini keys, not flag files; index i = bit (1 << i) of g_beta_ini_set
@@ -8019,6 +8021,13 @@ static void safe_try_activate(uint32_t handle)
         }
         STAGE("TAILSCAN classic: picture 0x%zx, largest free 2M=0x%zx -> %p%s", one, dm_avail(0x200000), (void *)m, m ? "" : ", no room");
     }
+    if (!m && !g_canvas_mode && !g_scan_lin && !g_cv_720 && mem_on(MEM_BORROW)) {   // borrow.h: a display buffer the title never shows
+        const uint64_t t = br_find(one);
+        if (t) {
+            m = (uint8_t *)(uintptr_t)t; nm = 1;
+            g_cv_np_scan = t; g_np_mem = 1; g_mem_tight = 1;
+        }
+    }
 #endif
     if (!m) {
         if (g_auto_canvas && g_ladder_canvas_boot && g_canvas_mode) {
@@ -8246,6 +8255,7 @@ static void safe_try_activate(uint32_t handle)
                 "picture from here on is the pool scanout", (void *)m, (unsigned)r1, base);
     if (r1 < 0 && g_np_mem) {   // poolbig: VideoOut does not take the pool as a display buffer: as before poolbig
         g_attr = game_attr;
+        if (br_refused(r1)) { safe_refuse("NO DISPLAY MEM"); return; }
         int glob = 0;
         if (g_tail_scan) { g_tail_scan = 0; tail_lost("VideoOut refused the picture there"); }
         else glob = np_scan_refused_write(r1);
@@ -10624,6 +10634,8 @@ static void uc_io_tick(uint64_t now);   // uncap.h
 static void neo_io_tick(uint64_t now);  // neomap.h
 static void mpp_io_tick(uint64_t now);   // mempool_probe.h, further down
 static void tail_io(uint64_t now);       // tail_scan.h
+static void br_io_tick(uint64_t now);    // borrow.h
+static void br_flip(int idx);
 static void ua_io_tick(uint64_t now);   // uncap_auto.h
 static void neo_flip(void);
 #if VCFG_DEV_REMOTE
@@ -10705,6 +10717,7 @@ static void *io_thread(void *arg)
 #endif
         PH_CALL(ph_io_tick());   // physhm probe (stage A): once, off unless /data/bb_probe/physhm_probe lists the title
         if (!fg_next_start()) SF_CALL(sf_io_tick());   // sysflex probe (beta21 1a): once per boot at g_flips >= 150, mem_on(MEM_SYSFLEX_PROBE)
+        br_io_tick(sceKernelGetProcessTime());     // borrow.h: which display buffers of the game are never shown
         acqp_io_tick();                            // acq_probe.h: the game's async compute queues, one line
         lp_io_tick(sceKernelGetProcessTime());     // load_pause.h: FG memory back to the game while it loads
         pool_io_tick(sceKernelGetProcessTime());   // [pool] memory state line (pool_log)
@@ -14084,6 +14097,7 @@ static int32_t flip_inner_ex(int has_wl, uint32_t workload, uint32_t count, void
 {
     RS_HOOK_SCOPE(1);
     __attribute__((cleanup(gnm_flip_out), unused)) const int in = __atomic_add_fetch(&g_gnm_flip_in, 1, __ATOMIC_SEQ_CST);
+    br_flip((int)index);   // borrow.h
     __attribute__((cleanup(flip_big_rel))) int big = -1;   // g_flip_big slot of a flip with GV_MAXE or more command buffers
     void **own_d = dcb; const uint32_t *own_s = dcbSz, own_n = count;   // the game's lists as they came
     if (owed_again((int32_t)handle, (int32_t)index, flipArg, count, dcb, dcbSz)) {
@@ -15353,6 +15367,7 @@ static int32_t vout_submit_and_flip(uint32_t *dcb, uint32_t n_dwords, int32_t ha
 int32_t sceVideoOutSubmitFlip_hook(int32_t handle, int32_t index, uint32_t mode, int64_t arg)
 {
     RS_HOOK_SCOPE(!vcfg_in_submit_get());   // nested in a gnm hook: counted there
+    if (!vcfg_in_submit_get()) br_flip(index);   // borrow.h
     if (g_vt_hooked && !vcfg_in_submit_get()) {
         if (g_vo_submit_flips + 1u >= VT_START_FLIP && !g_vt_dumped) g_vt_on = 1;
         vt_rec(VT_FLIP, (uint32_t)index, mode, (uint32_t)arg, (uint32_t)handle, NULL, 0);
@@ -15907,6 +15922,7 @@ static void upsrep_note(const char *where);   // ups_report.h (dev): how often t
 #include "neomap.h"         // NEOMAP: where the game asks "is this a Pro?", and a yes at one place (flags LOG_DIR/neomap, LOG_DIR/uncap "neo <k>")
 #include "mempool_probe.h"  // MEMPOOL: does the game keep its memory in a kernel memory pool, and how much of it is unused (flag LOG_DIR/mempool_probe)
 #include "tail_scan.h"      // TAILSCAN: our picture behind the game's own display buffer (flag LOG_DIR/tail_scan, off without it)
+#include "borrow.h"         // BORROW: a display buffer the game never shows as the target of the generated frame (flag LOG_DIR/borrow)
 #include "pool_scanout.h"   // POOLSCAN: would VideoOut take a picture out of the game's own kernel memory pool? (flag LOG_DIR/mempool_scanout, once)
 #include "uncap_auto.h"     // UNCAP AUTO: the menu row "Unlock FPS" on top of it (config key uncap_auto, off by default)
 #include "black_watch.h"    // a start on a changed constant that shows nothing
@@ -15940,6 +15956,7 @@ int32_t sceVideoOutRegisterBuffers_hook(int32_t handle, int32_t startIndex, void
 #ifdef VCFG_MIDS_LIVE
     ml_game_registers(startIndex, bufferNum, attr);   // mids_live.h: ours make room first
 #endif
+    br_reg(startIndex, bufferNum, addresses, attr);   // borrow.h
     int is_aux_plane = (startIndex > 0 && g_bw > 0 && attr &&
                         (attr->width != g_bw || attr->height != g_bh || attr->tilingMode != g_attr.tilingMode));
     static int s_slot0_extended = 0;
