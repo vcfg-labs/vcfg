@@ -1,0 +1,11 @@
+{
+  "name": "sample-noprx",
+  "about": "Homebrew sample (CUSA00000) without any plugin: the emulator baseline. Input: <inputs>/sample/game.",
+  "l2": {"game": "sample/game", "seconds": 25, "memory": "8g"},
+  "prx": {},
+  "assert": [
+    {"name": "no crash", "absent": "access violation|Unhandled exception|SIGSEGV(?! handler replaced)|Segmentation fault|double free", "files": ["*.txt", "*.log"]},
+    {"name": "SAMPLE frame 120", "min": {"regex": "SAMPLE frame (\\d+)", "value": 120}, "missing": "fail", "files": ["*.txt", "*.log"]}
+  ],
+  "titles": [{"title": "CUSA00000"}]
+}

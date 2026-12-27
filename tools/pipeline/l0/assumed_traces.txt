@@ -1,0 +1,4 @@
+# L0 gate traces that pass on an ASSUMED figure (not measured on the console). pytests.py flags them in its output
+# and run.sh puts "ASSUMED INPUT" in the L0 summary note. Format: <trace_key>  # why. A trace in
+# tools/tests/real_traces.json with "assumed": true is flagged too. Delete the line once the figure is measured.
+CUSA11456_0x13cc00000_cfg_s2_r1  # flex_avail 0x1520000 is assumed (the dump has no figure); see the trace note
