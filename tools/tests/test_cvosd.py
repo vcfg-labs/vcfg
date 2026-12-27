@@ -413,6 +413,7 @@ static void hold_combo(uint32_t hold_ms)
     memset(&pkt, 0, sizeof(pkt));
     pkt.buttons = PAD_L3 | PAD_R3;
     pkt.lx = pkt.ly = pkt.rx = pkt.ry = 0x80;
+    g_now_us += 16000ull;   /* a new packet: with the time of the last one the hold would not start */
     pkt.timestamp = g_now_us;
     pad_menu_real(&pkt);
     g_now_us += (uint64_t)hold_ms * 1000ull + 50000ull;
@@ -461,12 +462,25 @@ int main(void)
     CHECK(g_dm_calls == 0);
     CHECK(g_flex_calls > 0);
     CHECK(g_vov_state == -1);
-    CHECK(strstr(g_log_buf, "overlay: no memory, menu disabled") != NULL);
+    CHECK(strstr(g_log_buf, "overlay: no memory, asked again when the menu is asked for") != NULL);
     /* Retry hold -> no duplicate log line, still closed */
     int log_len_once = g_log_n;
     g_combo_fired = 0; g_combo_t = 0;
     hold_combo(3000);
     CHECK(g_menu_open == 0 && g_log_n == log_len_once);
+    /* the failure is not for good: what draws a frame does not ask again, one hold asks once, and opens when the memory is there */
+    int flex_calls_failed = g_flex_calls;
+    CHECK(vov_ready() == 0 && g_flex_calls == flex_calls_failed);
+    g_combo_fired = 0; g_combo_t = 0;
+    hold_combo(3000);
+    int flex_calls_hold = g_flex_calls;
+    CHECK(g_menu_open == 0 && g_vov_state == -1 && flex_calls_hold > flex_calls_failed);
+    hold_combo(3000);   /* g_combo_fired: still held, no second round */
+    CHECK(g_flex_calls == flex_calls_hold);
+    g_flex_fail = 0;
+    g_combo_fired = 0; g_combo_t = 0;
+    hold_combo(3000);
+    CHECK(g_menu_open == 1 && g_vov_state == 1);
 
     /* 1e: classic 2.36 mode (!g_canvas_mode) still allows DM fallback when FlexMem fails */
     reset_pad_state();
