@@ -111,6 +111,7 @@ static int g_hooks_installed = 0;
 static volatile fg_config_t g_cfg = { 1, 8, 0, 0 /* SLIM: no sharpening */, 0, 100, 1, 0, 60, 3000, 80, 0, MENU_COMBO_DEFAULT, 0, 0, 0, 0, 0, 0, 0, 0, -1, 0, 0, 0, 0 };
 static fg_config_t g_menu_edit    = { 1, 8, 0, 40, 0, 100, 1, 0, 60, 3000, 80, 0, MENU_COMBO_DEFAULT, 0, 0, 0, 0, 0, 0, 0, 0, -1, 0, 0, 0, 0 };
 static volatile uint32_t g_mem_hibernate_count = 0;
+static volatile uint32_t g_lp_pauses = 0;   // of them by load_pause.h: a loading screen, not a shortage
 static volatile uint32_t g_vout_fg_inited = 0;
 static volatile uint32_t g_injects = 0;
 static uint32_t g_last_adapt_sig = 0;
@@ -3985,7 +3986,7 @@ static int save_adapt_ini(void)
     if (healthy) {
         g_adapt_early_crashes = 0;
     }
-    if (g_mem_hibernate_count > 0 && !g_adapt_shave2_failed) {
+    if (g_mem_hibernate_count > g_lp_pauses && !g_adapt_shave2_failed) {
         if (ac.shave_mode == 0) ac.shave_mode = (g_cfg.shave_mode > 0) ? g_cfg.shave_mode : 2;
         if (ac.reg_mode == 0)   ac.reg_mode   = (g_cfg.reg_mode > 0)   ? g_cfg.reg_mode   : 1;
     }
@@ -5581,6 +5582,20 @@ static void mem_strikes_read(void)
         if (n > 0) sceKernelWrite(wfd, t, (size_t)n < sizeof(t) ? (size_t)n : sizeof(t) - 1u);
         sceKernelClose(wfd);
     }
+}
+// A strike without a crash (io thread): the item cost the title something it does not get back.
+static void mem_strike_kept(int item)
+{
+    static char sp[64], t[512];
+    long long counted = 0;
+    snprintf(sp, sizeof(sp), LOG_DIR "/memstrike-%s.ini", g_title_id);
+    uint32_t struck = (mem_read_text(sp, t, sizeof(t)) ? mem_strike_parse(t, &counted) : 0u) | 1u << item;
+    g_mem_struck |= 1u << item;
+    const int n = mem_strike_format(t, sizeof(t), struck, counted);
+    const int fd = sceKernelOpen(sp, 0x601 /*O_WRONLY|O_CREAT|O_TRUNC*/, 0666);
+    if (fd < 0) return;
+    if (n > 0) sceKernelWrite(fd, t, (size_t)n < sizeof(t) ? (size_t)n : sizeof(t) - 1u);
+    sceKernelClose(fd);
 }
 static void mem_flags_read(void)
 {

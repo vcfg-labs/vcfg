@@ -34,12 +34,16 @@ static uint32_t g_flips, g_vo_submit_flips;
 static uint8_t *g_work, pool[1];
 static void *g_pre_work, *g_pre_mem, *g_pbuf;
 static long g_pre_work_phys;
-static size_t g_pre_work_sz, g_hibernated_work_sz, dm;
+static size_t g_pre_work_sz, g_hibernated_work_sz, dm, hole;
+static volatile uint32_t g_lp_pauses;
+static int apart, struck;   // apart: the hole of the pool does not join the free block
 static char lines[8192];
 static int mem_on(int i) { return i == MEM_LOAD_PAUSE && flag_on; }
 static void mem_arm(int i) { armed |= 1 << i; }
 static void mem_disarm(int i) { armed &= ~(1 << i); }
 static int gv_loading_now(void) { asks++; return loading; }
+static size_t dm_avail_range(long s, long e, size_t a, long *o) { (void)a; (void)o; asks++; return s == 0x1000000 && e == s + (long)g_hibernated_work_sz ? hole : 0; }
+static void mem_strike_kept(int i) { struck |= 1 << i; }
 static size_t dm_avail(size_t a) { (void)a; asks++; return dm; }
 static size_t sceKernelGetDirectMemorySize(void) { return 5000u * MB; }
 static void STAGE(const char *f, ...) { va_list a; va_start(a, f); size_t n = strlen(lines);
@@ -50,7 +54,7 @@ static int hibernate_work_dm(long s, long e, size_t al)
     (void)s; (void)e; (void)al;
     g_mem_hibernating = 1; g_hibernated_at_flip = g_flips; g_hibernated_work_sz = g_pre_work_sz;
     if (busy) return 0;
-    g_pre_work = NULL; g_work = NULL; dm += g_pre_work_sz;
+    g_pre_work = NULL; g_work = NULL; if (apart) hole = g_pre_work_sz; else dm += g_pre_work_sz;
     return 1;
 }
 #include "HDR"
@@ -64,8 +68,8 @@ static void flips(int n)
     while (n--) {
         g_flips++;
         for (int i = 0; i < 2; i++) { now += 8000; lp_io_tick(now); }
-        if (g_mem_hibernating && g_flips >= g_hibernated_at_flip + 180u && (g_pre_work || dm >= g_hibernated_work_sz)) {
-            if (!g_pre_work) { g_pre_work = pool; dm -= g_hibernated_work_sz; }
+        if (g_mem_hibernating && g_flips >= g_hibernated_at_flip + 180u && (g_pre_work || hole >= g_hibernated_work_sz || dm >= g_hibernated_work_sz)) {
+            if (!g_pre_work) { g_pre_work = pool; if (hole >= g_hibernated_work_sz) hole = 0; else dm -= g_hibernated_work_sz; }
             g_work = pool; g_mem_hibernating = 0; recovered_at = (int)g_flips;
         }
     }
@@ -76,7 +80,7 @@ static void start(uint32_t f)
     memset(&g_ldp, 0, sizeof(g_ldp)); lines[0] = 0; now = 1000000; recovered_at = 0; asks = 0;
     flag_on = 1; armed = loading = busy = 0; g_inject_on = 8; g_mbuf_state = 1; g_np_mem = g_np_work = 0; g_mem_hibernating = 0;
     g_hibernated_at_flip = 0; g_flips = f; g_work = pool; g_pre_work = pool; g_pre_mem = pool; g_pbuf = NULL;
-    g_pre_work_phys = 0x1000000; g_pre_work_sz = 60 * MB; dm = 20 * MB;
+    g_pre_work_phys = 0x1000000; g_pre_work_sz = 60 * MB; dm = 20 * MB; hole = 0; apart = struck = 0; g_lp_pauses = 0;
 }
 int main(void)
 {
@@ -94,7 +98,15 @@ int main(void)
     CHECK(!g_mem_hibernating && count("without the margin") == 1);
     // the game kept all of it: said once
     start(2000); loading = 1; flips(70); dm = 0; loading = 0; flips(1400);
-    CHECK(g_mem_hibernating && !armed && count("the game kept it") == 1);
+    CHECK(g_mem_hibernating && !armed && count("the game kept it") == 1 && struck == 1 << MEM_LOAD_PAUSE);
+    // CUSA02010: 24 MB of pool between two blocks of ours, 46 MB free before and after. No wait of 600 flips
+    start(2000); apart = 1; g_pre_work_sz = 24 * MB; dm = 46 * MB; loading = 1; flips(70); CHECK(g_mem_hibernating && dm == 46 * MB && g_lp_pauses == 1);
+    loading = 0; flips(140); CHECK(!g_mem_hibernating && dm == 46 * MB && !count("without the margin")); flips(700); CHECK(!armed && !struck);
+    // the same, and the game has the hole, or the rest: it waits
+    for (int i = 0; i < 2; i++) {
+        start(2000); apart = 1; g_pre_work_sz = 24 * MB; dm = 46 * MB; loading = 1; flips(70); if (i) dm = 20 * MB; else hole = 0;
+        loading = 0; flips(400); CHECK(g_mem_hibernating); flips(220); CHECK(!g_mem_hibernating && count("without the margin") == 1);
+    }
     // a second stage of the same load keeps the pause
     start(2000); loading = 1; flips(70); loading = 0; flips(60); loading = 1; flips(500); CHECK(g_mem_hibernating);
     loading = 0; flips(140); CHECK(!g_mem_hibernating && count("FG paused") == 1);
@@ -154,7 +166,8 @@ def main():
                        ("once", "        s->answered = 1;\n", ""),
                        ("early", "flips < LP_FIRST_FLIPS", "0"),
                        ("hold", "    case LP_DO_HOLD: lp_hold(flips); break;", "    case LP_DO_HOLD: break;"),
-                       ("margin", "if (dm2m < need)", "if (0)"),
+                       ("margin", "if (!lp_ready(dm2m, hole, sz, g_ldp_free_before))", "if (0)"),
+                       ("hole", "(work_sz && hole >= work_sz", "(0 && hole >= work_sz"),
                        ("stage2", "if (loading) { s->st = LP_PAUSED; return LP_DO_HOLD; }", "")):
         assert HDR.count(a) == 1, name
         rc, out = run("m_" + name, HDR.replace(a, b))

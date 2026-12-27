@@ -99,9 +99,18 @@ static inline size_t lp_room(size_t work_sz, size_t free_before)
     return ((work_sz + 0x1FFFFFu) & ~(size_t)0x1FFFFFu) + m;
 }
 
+// The pool lies between other blocks of ours, so its hole does not join the free memory (CUSA02010: 46 MB in one block
+// before and after the release) and one block for both never comes. The hole itself and the margin beside it are as good.
+static inline int lp_ready(size_t dm2m, size_t hole, size_t work_sz, size_t free_before)
+{
+    size_t m = free_before < LP_MARGIN_BYTES ? free_before : LP_MARGIN_BYTES;
+    return dm2m >= lp_room(work_sz, free_before) || (work_sz && hole >= work_sz && dm2m >= m);
+}
+
 #ifndef LP_CORE_ONLY
 static LpState g_ldp;
 static size_t g_ldp_free_before;
+static long g_ldp_phys;      // where the pool was
 
 // The recovery (try_recover_hibernated_work_at) waits 180 flips from this stamp, so moving it along keeps FG paused.
 // If the IO thread hangs, the recovery simply comes back by itself.
@@ -133,6 +142,7 @@ static void lp_pause(uint64_t now_us, uint32_t flips)
               LP_LOAD_FLIPS, flips, no, in.work_sz, in.dm2m);
         return;
     }
+    g_ldp_phys = g_pre_work_phys;
     mem_arm(MEM_LOAD_PAUSE);
     if (!hibernate_work_dm(0, (long)sceKernelGetDirectMemorySize(), 0x10000u)) {   // FG is gated, the usual recovery lifts it
         mem_disarm(MEM_LOAD_PAUSE);
@@ -140,6 +150,7 @@ static void lp_pause(uint64_t now_us, uint32_t flips)
               "the next load", LP_LOAD_FLIPS, flips);
         return;
     }
+    __atomic_add_fetch(&g_lp_pauses, 1u, __ATOMIC_ACQ_REL);
     g_ldp_free_before = in.dm2m;
     lp_paused(&g_ldp, now_us);
     lp_hold(g_flips + g_vo_submit_flips);
@@ -158,9 +169,10 @@ static void lp_io_tick(uint64_t now_us)   // IO thread
         /* fallthrough */
     case LP_DO_HOLD: lp_hold(flips); break;
     case LP_DO_CHECK: {
-        size_t dm2m = dm_avail(0x200000u), need = lp_room(g_hibernated_work_sz, g_ldp_free_before);
-        if (dm2m < need) { lp_hold(flips); break; }
-        STAGE("load_pause: resume at flip %u (dm2m=0x%zx, needs 0x%zx)", flips, dm2m, need);
+        size_t dm2m = dm_avail(0x200000u), sz = g_hibernated_work_sz;
+        size_t hole = dm_avail_range(g_ldp_phys, g_ldp_phys + (long)sz, 0x10000u, NULL);
+        if (!lp_ready(dm2m, hole, sz, g_ldp_free_before)) { lp_hold(flips); break; }
+        STAGE("load_pause: resume at flip %u (dm2m=0x%zx, hole=0x%zx of 0x%zx)", flips, dm2m, hole, sz);
         lp_release_hold(flips);
         break;
     }
@@ -171,9 +183,11 @@ static void lp_io_tick(uint64_t now_us)   // IO thread
         break;
     case LP_DO_DISARM:
         mem_disarm(MEM_LOAD_PAUSE);
-        if (__atomic_load_n(&g_mem_hibernating, __ATOMIC_ACQUIRE))
-            STAGE("load_pause: FG still waits for memory %u flips after the resume (dm2m=0x%zx): the game kept it",
+        if (__atomic_load_n(&g_mem_hibernating, __ATOMIC_ACQUIRE)) {   // else every later start loses FG at its first load
+            STAGE("load_pause: FG still waits for memory %u flips after the resume (dm2m=0x%zx): the game kept it, off for this title",
                   LP_SETTLE_FLIPS, dm_avail(0x200000u));
+            mem_strike_kept(MEM_LOAD_PAUSE);
+        }
         break;
     default: break;
     }

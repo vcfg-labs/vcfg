@@ -164,7 +164,7 @@ static int g_tile_override = -1, g_tile_sweep = 0, g_t6_bit_override = -1, g_pos
 static volatile fg_config_t g_cfg = {{ 1, 8, 0, 40, 0, 100, 1, 0, 30, 3000, 80, 0, MENU_COMBO_DEFAULT, 0, 0, 0, 0, 0, 0, 0, 0, -1 }};
 static int warm_may(const fg_config_t *c) {{ (void)c; return 0; }}
 static volatile int g_fg_off = 0;
-static volatile uint32_t g_mem_hibernate_count = 0;
+static volatile uint32_t g_mem_hibernate_count = 0, g_lp_pauses = 0;
 static volatile int g_adapt_shave2_failed = 0;
 static volatile int g_adapt_early_crashes = 0;
 static int g_safe_missed = 0;
@@ -415,7 +415,9 @@ int main(void) {{
     g_flips = 208;
     g_shave_n = 1;
     if (save_adapt_ini() != 0) return 6;
-    g_mem_hibernate_count = 1;
+    g_mem_hibernate_count = g_lp_pauses = 1;   // a pause of load_pause.h is no shortage
+    if (save_adapt_ini() != 0) return 6;
+    g_lp_pauses = 0;
     if (save_adapt_ini() != 1) return 7;
     cfg_defaults(&loaded);
     if (load_adapt_ini(&loaded, NULL) != 1) return 8;
