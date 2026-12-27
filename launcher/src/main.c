@@ -150,6 +150,7 @@ static const Supported *sup_for_title(const char *id)
 }
 #define MAPMAX 2048  // plugins.ini sections we manage: the verified table + regional aliases + every game in the list (App.games)
 #define ENGFILE CFGDIR "/vcfg_engines.ini"   // the player's engine choice per game: CUSAxxxxx=<SEL_*>, AUTO not written
+#define FGPFILE CFGDIR "/vcfg_fgpaths.ini"   // the player's FG path per game: CUSAxxxxx=<FGS_*>, FGS_GLOBAL not written
 #define BUFFILE CFGDIR "/vcfg_buffers.ini"   // the player's buffer mode choice per game: CUSAxxxxx=<BUF_*>, AUTO not written
 static const char *prx_of(int engine)
 {
@@ -587,7 +588,8 @@ static int pro_try_strike_name(char *out, size_t cap, const char *dir, const cha
 }
 // ENGSEL (2026-11-29): the FG path, 06 BETA, R2: 0 AUTO, 1 NEW, 2 CLASSIC 2.36. Kept in vcfg_launcher.ini (fg_path, absent
 // or any other value = AUTO) and written into every config-<CUSA>.ini as fg_path=N; the plugin reads it once at the
-// game start (classic/source/fgpath.h). One value for all games: the launcher has no per-game row for it.
+// game start (classic/source/fgpath.h). A game's own choice (01 GAMES, FG path) wins; it is kept in FGPFILE, because the config files
+// have always held the value of 06 BETA and cannot tell which one the player chose.
 static int fg_path_from_ini(const char *t) { int v = ini_int(t ? t : "", "fg_path", 0); return (v == 1 || v == 2) ? v : 0; }
 static size_t fg_path_append(char *buf, size_t cap, int v)
 {
@@ -1680,6 +1682,12 @@ static void load_settings(App *a)
         a->games[i].buf_sel = (v >= 0 && v < BUF_COUNT) ? v : BUF_AUTO;
     }
     free(bf);
+    unsigned char *fp = read_all(FGPFILE, &n);
+    for (int i = 0; i < a->ngames; i++) {
+        int v = fp ? ini_int((const char *)fp, a->games[i].id, FGS_GLOBAL) : FGS_GLOBAL;
+        a->games[i].fgp_sel = (v >= 0 && v < FGS_COUNT) ? v : FGS_GLOBAL;
+    }
+    free(fp);
     for (int i = 0; i < a->ngames; i++) {
         Game *g = &a->games[i]; g->menu_off = 0; g->s = a->defaults; if (testing_blocks(g->testing)) g->s.fg = 0; if (!g->s.fg) g->s.target_hz = 60;
         memset(&g->dev, 0, sizeof(g->dev));
@@ -1755,6 +1763,16 @@ static void settings_slim(Settings *s)
     s->target_hz = hz_sanitize(s->target_hz);
     s->fg_mult = mult_sanitize(s->fg_mult);
 }
+// The PS4 Pro strikes of a game (canvas pro_try-, classic pro_cls-). Returns the number of files removed.
+static int pro_strikes_clear(const char *id)
+{
+    char sp[128]; int n = 0;
+    pro_try_strike_name(sp, sizeof(sp), CFGDIR, id);
+    if (file_exists(sp) && remove(sp) == 0) n++;
+    snprintf(sp, sizeof(sp), CFGDIR "/pro_cls-%s.strike", id);
+    if (file_exists(sp) && remove(sp) == 0) n++;
+    return n;
+}
 static void save_settings(App *a)
 {
     char buf[2048], path[96];
@@ -1806,6 +1824,13 @@ static void save_settings(App *a)
                 bn += (size_t)snprintf(bb + bn, sizeof(bb) - bn, "%s=%d\n", a->games[i].id, a->games[i].buf_sel);
         if (bn) write_all(BUFFILE, bb, bn); else remove(BUFFILE);
     }
+    {
+        static char fb[MAPMAX * 16]; size_t fn = 0;
+        for (int i = 0; i < a->ngames; i++)
+            if (a->games[i].fgp_sel != FGS_GLOBAL && fn + 16 < sizeof(fb))
+                fn += (size_t)snprintf(fb + fn, sizeof(fb) - fn, "%s=%d\n", a->games[i].id, a->games[i].fgp_sel);
+        if (fn) write_all(FGPFILE, fb, fn); else remove(FGPFILE);
+    }
     for (int i = 0; i < a->ngames; i++) {
         Game *g = &a->games[i]; Settings *s = &g->s; DevCfg *d = &g->dev;
         if (!g->installed) continue;
@@ -1846,7 +1871,9 @@ static void save_settings(App *a)
                      d->manual_mode, bmode == BUF_2BUF, pcopy, sm, rm, po, pm, lk, ti, s->b30, s->shq,
                      s->fg_ver, s->target_hz, s->fg_mult);
             pro_try_append(buf, sizeof(buf), a->pro_try);   // PROTRY: the plugin reads pro_try from this file
-            fg_path_append(buf, sizeof(buf), a->fg_path);   // ENGSEL: and fg_path
+            const int fgp = game_fg_path(a, g);
+            fg_path_append(buf, sizeof(buf), fgp);   // ENGSEL: and fg_path
+            if (cb && fg_path_from_ini((const char *)cb) != fgp) pro_strikes_clear(g->id);   // a new choice starts fresh, as R2 on 06 BETA
             drop_opt_keys((char *)cb, g->opt.changed);   // the rows moved in the app: the new value only
             opt_append(buf, sizeof(buf), &g->opt);
             keep_keys_append(buf, sizeof(buf), (const char *)cb);
@@ -2664,6 +2691,7 @@ static void do_clean(App *a)
         Game *g = &a->games[i];
         g->eng_sel = SEL_AUTO;
         g->buf_sel = BUF_AUTO;
+        g->fgp_sel = FGS_GLOBAL;
         memset(&g->dev, 0, sizeof(g->dev));
         g->opt = GAMEOPT_DEFAULT; g->menu_off = 0;
         g->s = a->defaults;
@@ -3570,6 +3598,7 @@ static void do_report(App *a)
     bfile(&r, "new engine settings", CFGDIR "/vcfg.ini", 8u << 10);
     bfile(&r, "engine choice per game", ENGFILE, 16u << 10);
     bfile(&r, "buffer choice per game", BUFFILE, 16u << 10);
+    bfile(&r, "FG path choice per game", FGPFILE, 16u << 10);
     for (int i = 0; i < a->ngames; i++) {
         char p[96]; snprintf(p, sizeof(p), CFGDIR "/config-%s.ini", a->games[i].id);
         if (file_exists(p)) bfile(&r, "game settings", p, 8u << 10);
@@ -4495,13 +4524,7 @@ static void do_fg_path_cycle(App *a)
 {
     a->fg_path = fg_path_next(a->fg_path);
     int cleared = 0;   // PROPATH: the player's reset - the PS4 Pro strikes (canvas pro_try-, classic pro_cls-) go
-    for (int i = 0; i < a->ngames; i++) {
-        char sp[128];
-        pro_try_strike_name(sp, sizeof(sp), CFGDIR, a->games[i].id);
-        if (file_exists(sp) && remove(sp) == 0) cleared++;
-        snprintf(sp, sizeof(sp), CFGDIR "/pro_cls-%s.strike", a->games[i].id);
-        if (file_exists(sp) && remove(sp) == 0) cleared++;
-    }
+    for (int i = 0; i < a->ngames; i++) cleared += pro_strikes_clear(a->games[i].id);
     if (cleared) vlog("fg_path: %d PS4 Pro strike file(s) removed\n", cleared);
     save_settings(a);
     snprintf(a->status, sizeof(a->status), "FG PATH: %s - FROM THE NEXT GAME START.",

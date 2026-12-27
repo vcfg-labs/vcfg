@@ -10,6 +10,7 @@ enum { SEL_AUTO, SEL_CLASSIC, SEL_ALT, SEL_NEW, SEL_COUNT };
 // Buffer strategy per game (independent of Engine): AUTO = 2-buffer present copy when the game registers 2 buffers,
 // 2-BUFFER = force present copy + virtual flip queue (two_buffer=1, present_copy=1), STANDARD = force standard mid buffers (present_copy=2).
 enum { BUF_AUTO, BUF_2BUF, BUF_STD, BUF_COUNT };
+enum { FGS_GLOBAL, FGS_AUTO, FGS_NEW, FGS_CLASSIC, FGS_COUNT };   // a game's own FG path; FGS_GLOBAL follows 06 BETA
 enum { TAB_GAMES, TAB_DEFAULTS, TAB_OVERLAY, TAB_INSTALL, TAB_DEV, TAB_BETA, TAB_COUNT };
 enum { DIAG_NONE, DIAG_OK, DIAG_OOM_BOOT, DIAG_REG_CONFLICT, DIAG_2BUF_NEEDED, DIAG_FLIP_STALL, DIAG_BOOT_EARLY, DIAG_INERT, DIAG_GPU_HEADROOM };
 
@@ -92,6 +93,7 @@ typedef struct {
     DevCfg dev;
     GameOpt opt;                               // the rows of the game's own menu that have no default for all games
     int menu_off;                              // FG is off but the plugin stays mapped: 1 = the game's own menu said so (it is the way back), 2 = a row of opt works without FG
+    int fgp_sel;                               // FGS_*: the player's FG path for this game
 } Game;
 
 // The engine a game runs with: when manual_mode is 0, AUTO = the table entry.
@@ -195,6 +197,9 @@ typedef struct {
     int  opacity_dirty;                                  // F9: 1 only after global Opacity row edited; preserves per-title menu_opacity otherwise
     char console_id[12];                                 // VCFGID: anonymous console id from /data/vcfg_cid, uppercase hex 8, shown in the header
 } App;
+
+// The fg_path of a game's config file, in the numbers of App.fg_path.
+static inline int game_fg_path(const App *a, const Game *g) { return g->fgp_sel == FGS_GLOBAL ? a->fg_path : g->fgp_sel - FGS_AUTO; }
 
 enum { ACT_NONE, ACT_SAVE_EXIT, ACT_INSTALL, ACT_REMOVE, ACT_SAVE, ACT_DEBUG, ACT_REPORT, ACT_CLEAN, ACT_RESET_DEV, ACT_LAUNCH, ACT_APPLY_ADVICE, ACT_TELEMETRY_TOGGLE, ACT_BETA_SEND,
        ACT_UPDATE_CHECK, ACT_UPDATE_INSTALL, ACT_UPDATE_DECLINE, ACT_UPDATE_NEVER, ACT_UPDATE_TOGGLE_NEVER, ACT_UPDATE_ROLLBACK,

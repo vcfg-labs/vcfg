@@ -151,6 +151,7 @@ class Game(ctypes.Structure):
         ("dev", DevCfg),
         ("opt", GameOpt),
         ("menu_off", ctypes.c_int),
+        ("fgp_sel", ctypes.c_int),
     ]
 
 
