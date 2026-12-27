@@ -31,6 +31,7 @@
 #include "update_client.h"
 #endif
 #include "../../overlay/menu_combo.h"
+#include "../../overlay/other_fg.h"
 #include "../../overlay/title_families.h"
 #include "../../overlay/vo_mode_hfr.h"
 #include <GoldHEN.h>
@@ -785,7 +786,7 @@ static int is_tp_prx_name(const char *name)
         !strncmp(name, "bb_probe", 8) || !strncmp(name, "GoldHEN", 7) ||
         !strcmp(name, "eboot.bin") || !strcmp(name, "PS4Util.prx") ||
         !strcmp(name, "Il2CppUserAssemblies.prx") || !strcmp(name, "MonoAssembliesPS4.prx") ||
-        !strcmp(name, "fullgame.prx") || !strcmp(name, "gnm" "scale_plugin.prx") ||
+        !strcmp(name, "fullgame.prx") || other_fg_prx(name) ||
         !strcmp(name, "gs_resident_plugin.prx") || !strcmp(name, "steamnetworkingsockets.prx") ||
         !strcmp(name, "Party.prx") || !strcmp(name, "logiWheel.prx") ||
         !strncmp(name, "EOSSDK", 6) || !strncmp(name, "libfmod", 7) || !strncmp(name, "libAk", 5))

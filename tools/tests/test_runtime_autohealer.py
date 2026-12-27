@@ -27,6 +27,7 @@ import adapt_host as ah  # noqa: E402
 import analyze_telemetry_corpus as atc  # noqa: E402
 import test_auto_canvas as ac  # noqa: E402
 import test_lowmem_valve as lv  # noqa: E402
+from test_other_fg import OTHER_FG_PRX  # noqa: E402
 
 
 def _extract_c_function(text: str, name: str) -> str:
@@ -118,6 +119,7 @@ def test_classic_adapt_ini_roundtrip() -> None:
 #include <stddef.h>
 #include <stdarg.h>
 #include "menu_combo.h"
+#include "other_fg.h"
 
 extern int sscanf(const char *, const char *, ...);
 extern int vsprintf(char *, const char *, va_list);
@@ -493,7 +495,7 @@ int main(void) {{
     if (is_third_party_prx_name("MonoAssembliesPS4.prx") != 0) return 35;
     if (is_third_party_prx_name("PS4Util.prx") != 0) return 36;
     if (is_third_party_prx_name("fullgame.prx") != 0) return 37;
-    if (is_third_party_prx_name("gnm" "scale_plugin.prx") != 0) return 38;
+    if (is_third_party_prx_name("{OTHER_FG_PRX}") != 0) return 38;
     if (is_third_party_prx_name("gs_resident_plugin.prx") != 0) return 39;
     if (is_third_party_prx_name("steamnetworkingsockets.prx") != 0) return 40;
     if (is_third_party_prx_name("Party.prx") != 0) return 41;
@@ -507,7 +509,7 @@ int main(void) {{
             "", "eboot.bin", "libc.prx", "libSceFios2.prx", "libkernel.sprx.prx",
             "vcfg_classic51.prx", "vcfg.prx", "bb_probe.prx", "GoldHEN.prx",
             "PS4Util.prx", "Il2CppUserAssemblies.prx", "MonoAssembliesPS4.prx",
-            "fullgame.prx", "gnm" "scale_plugin.prx", "gs_resident_plugin.prx",
+            "fullgame.prx", "{OTHER_FG_PRX}", "gs_resident_plugin.prx",
             "steamnetworkingsockets.prx", "Party.prx", "logiWheel.prx",
             "EOSSDK-Win64-Shipping.prx", "libfmod.prx", "libfmodstudio.prx",
             "libAkSoundEngine.prx", "game_patch.prx", "OxagonLite_156.prx", "AFR.prx"
@@ -1094,7 +1096,7 @@ def test_third_party_prx_crash_attribution() -> None:
         "Il2CppUserAssemblies.prx",
         "MonoAssembliesPS4.prx",
         "fullgame.prx",
-        "gnm" "scale_plugin.prx",
+        OTHER_FG_PRX,
         "gs_resident_plugin.prx",
         "steamnetworkingsockets.prx",
         "Party.prx",

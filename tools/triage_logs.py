@@ -30,6 +30,7 @@ Usage:
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 import pathlib
 import re
@@ -157,6 +158,10 @@ RE_THIRD_PARTY_FAULT = re.compile(
 )
 
 
+# The module of another frame generation plugin, by hash only (the console side: overlay/other_fg.h).
+OTHER_FG_PRX_SHA256 = "7e2b365ac50fe3f08f418b3168bc636283f7d2c80ad8aeeed08124823aab4ae0"
+
+
 def detect_third_party_prx_crash(text: str) -> str | None:
     """Return the third-party .prx module name if FAULT_ADDR or RIP (uc[28]) points inside an external plugin."""
     for m in RE_THIRD_PARTY_FAULT.finditer(text):
@@ -177,7 +182,6 @@ def detect_third_party_prx_crash(text: str) -> str | None:
                 "il2cppuserassemblies.prx",
                 "monoassembliesps4.prx",
                 "fullgame.prx",
-                "gnmscale_plugin.prx",
                 "gs_resident_plugin.prx",
                 "steamnetworkingsockets.prx",
                 "party.prx",
@@ -186,6 +190,7 @@ def detect_third_party_prx_crash(text: str) -> str | None:
             or low.startswith("eossdk")
             or low.startswith("libfmod")
             or low.startswith("libak")
+            or hashlib.sha256(low.encode()).hexdigest() == OTHER_FG_PRX_SHA256
         ):
             continue
         return mod

@@ -965,6 +965,7 @@ def run_d5_adapt_tests() -> None:
 #include <stddef.h>
 #include <stdarg.h>
 #include "menu_combo.h"
+#include "other_fg.h"
 
 extern int sscanf(const char *, const char *, ...);
 extern int vsprintf(char *, const char *, va_list);

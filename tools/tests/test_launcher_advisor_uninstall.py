@@ -342,6 +342,7 @@ static int closedir(DIR *d)
 #include "{APP_H.as_posix()}"
 #include "{(ROOT / 'overlay' / 'menu_combo.h').as_posix()}"
 #include "{(ROOT / 'overlay' / 'title_families.h').as_posix()}"
+#include "{(ROOT / 'overlay' / 'other_fg.h').as_posix()}"
 #include "{(ROOT / 'launcher' / 'src' / 'icon_fit.h').as_posix()}"
 
 static char g_drawn_texts[65536];

@@ -58,6 +58,7 @@ static inline int32_t mp_vquery_raw(const void *va, OrbisKernelVirtualQueryInfo 
 static int g_dbg_hooks;
 static int g_dm_hooks;
 #include "own_alloc.h"
+#include "../../overlay/other_fg.h"
 static volatile uint32_t g_dbg_allocs;
 static volatile uint32_t g_dbg_maps;
 static volatile uint32_t g_dbg_alloc_fail;  // the game's own refused requests (after valve/shaving): one input of the safe-mode check
@@ -551,7 +552,7 @@ static void crash_load_modules(void)
     // Another plugin that changes the same frames is loaded in this game (98 of 351 titles in the testers' logs, 8 to 40 MB of the game's
     // DirectMemory). Such a session says nothing about VCFG alone, and the player should know why it runs badly.
     for (int i = 0; i < g_crash_nmods && !g_other_fg; i++) {
-        if (strncmp(g_crash_mods[i].name, "gnm" "scale", 8)) continue;
+        if (!other_fg_module(g_crash_mods[i].name)) continue;
         g_other_fg = 1;   // and the io thread says it on the screen, once
         STAGE("OTHER PLUGIN: %s is loaded in this game too, it changes the same frames and takes DirectMemory", g_crash_mods[i].name);
     }
@@ -566,7 +567,7 @@ static int is_third_party_prx_name(const char *name)
         !strncmp(name, "bb_probe", 8) || !strncmp(name, "GoldHEN", 7) ||
         !strcmp(name, "eboot.bin") || !strcmp(name, "PS4Util.prx") ||
         !strcmp(name, "Il2CppUserAssemblies.prx") || !strcmp(name, "MonoAssembliesPS4.prx") ||
-        !strcmp(name, "fullgame.prx") || !strcmp(name, "gnm" "scale_plugin.prx") ||
+        !strcmp(name, "fullgame.prx") || other_fg_prx(name) ||
         !strcmp(name, "gs_resident_plugin.prx") || !strcmp(name, "steamnetworkingsockets.prx") ||
         !strcmp(name, "Party.prx") || !strcmp(name, "logiWheel.prx") ||
         !strncmp(name, "EOSSDK", 6) || !strncmp(name, "libfmod", 7) || !strncmp(name, "libAk", 5))
