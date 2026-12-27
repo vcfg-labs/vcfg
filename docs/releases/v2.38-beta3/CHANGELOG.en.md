@@ -28,6 +28,7 @@ Frame generation could not start before in CUSA57220, CUSA28261, CUSA33151, CUSA
 - Not run on a console in this build: the FPS lock in 1440p games, Render scale on a PS4 Pro, 100 and 120 Hz, a size refused by the console, a game whose only usable memory lies behind its display buffers, and giving memory back step by step.
 
 ## Known issues
+- Crashes in CUSA00341, CUSA00918, CUSA08809 and CUSA08034 are not explained yet. Please send the log.
 - x3 / x4 do not fit into every game's memory.
 - Render scale needs a restart in most games.
 - Render scale on a PS4 Pro: the sizes in the menu are different now for 1440p and 1800p games. Please check your choice.

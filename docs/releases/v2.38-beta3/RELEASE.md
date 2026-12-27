@@ -22,10 +22,11 @@ CUSA57220, CUSA28261, CUSA33151, CUSA08600, CUSA09665, CUSA04295, CUSA04294, CUS
 CUSA13801, CUSA10249, CUSA18723 and CUSA08519 on a PS4 Slim, CUSA13801 and CUSA03173 on a PS4 Pro: no crash. We have **not** run the games from the list above.
 
 ## Known issues
+- Crashes in CUSA00341, CUSA00918, CUSA08809 and CUSA08034 are not explained yet. Please send the log.
 - x3 / x4 do not fit into every game's memory.
 - Render scale needs a restart in most games.
 - Render scale on a PS4 Pro: the sizes in the menu are different now for 1440p and 1800p games. Please check your choice.
-- The FPS lock in 1440p games on a PS4 Pro is not tested yet. If such a game crashes, please send the log.
+- The FPS lock in 1440p games on a PS4 Pro is not tested yet.
 - Games with more than 22 command buffers per frame have no sharpening, and no frame generation together with upscaling.
 - 4K with L3 on PS4 Pro is not possible yet.
 - Keep only one VCFG plugin; do not combine it with other frame-rate or scaler plugins.
