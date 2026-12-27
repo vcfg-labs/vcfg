@@ -1363,7 +1363,7 @@ static int valve_release_pbuf(void)
     return 1;
 }
 
-static int hibernate_work_dm(long s, long e, size_t eff_align)
+static int hibernate_work_dm_locked(long s, long e, size_t eff_align)
 {
     int has_work_dm = (g_pre_work && g_pre_work_phys >= 0 &&
                        g_pre_work_phys < e && g_pre_work_phys + (long)g_pre_work_sz > s &&
@@ -1399,6 +1399,20 @@ static int hibernate_work_dm(long s, long e, size_t eff_align)
     STAGE("memory valve (step 2 hibernation): drained GPU (waits=%u) and released g_work_phys at flip %u",
           g_gpu_drain_waits, g_hibernated_at_flip);
     return 1;
+}
+
+// Game threads and the IO thread (load_pause.h) come here: one of them releases the block. The others wait for it, their
+// request may fit then.
+static int hibernate_work_dm(long s, long e, size_t eff_align)
+{
+    static volatile int busy;
+    if (__atomic_exchange_n(&busy, 1, __ATOMIC_ACQUIRE)) {
+        for (int i = 0; i < 600 && __atomic_load_n(&busy, __ATOMIC_ACQUIRE); i++) sceKernelUsleep(500);
+        return !__atomic_load_n(&busy, __ATOMIC_ACQUIRE) && g_pre_work == NULL;
+    }
+    const int r = hibernate_work_dm_locked(s, e, eff_align);
+    __atomic_store_n(&busy, 0, __ATOMIC_RELEASE);
+    return r;
 }
 
 // The work block safe_try_activate took from FlexibleMemory after the memory valve (g_valve_flex_work 1) goes back to a

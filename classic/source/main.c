@@ -1759,7 +1759,10 @@ static int try_recover_hibernated_work_at(uint32_t cur_flips)
 #endif
         g_mbuf_state = -1; g_mid1080 = 0;
     }
-    if (g_mbuf_state < 0) return 0;
+    if (g_mbuf_state < 0) {   // native for the session: FG cannot come back, and a closed gate would hide the menu, OSD and sharpening
+        __atomic_store_n(&g_mem_hibernating, 0, __ATOMIC_RELEASE);
+        return 0;
+    }
     if (g_pre_work) {
         g_work = (uint8_t *)g_pre_work;
         pyr_cache_invalidate();
@@ -10750,6 +10753,7 @@ static void *io_thread(void *arg)
         IOP(6);
         rs_io_tick(sceKernelGetProcessTime());   // render_scale.h, once a second: the verdict of a render mode start, Unreal 4's percentage
         tail_io(sceKernelGetProcessTime());      // tail_scan.h: does the game write to such places?
+        gfl_io();                                // gf_ladder.h: end of the trial of a block given to the game
         ef_io(sceKernelGetProcessTime());        // early_first.h: the size of the boot reserve this title could keep
         cr_io(sceKernelGetProcessTime());        // canvas_reserve.h: has the game run for a minute with less memory?
         uc_io_tick(sceKernelGetProcessTime());   // uncap.h: the game's own frame limit (flag LOG_DIR/uncap)
@@ -13853,15 +13857,18 @@ static void vout_fg_ctx_init(uint32_t handle, int from_vout)
             (__atomic_load_n(&g_mem_hibernating, __ATOMIC_ACQUIRE) || !late60_alloc_quiet_now())) {
             g_safe_done = 1;
             safe_refuse(__atomic_load_n(&g_mem_hibernating, __ATOMIC_ACQUIRE) ? "MEM HIBERNATING" : "GAME ALLOCATING");
-        } else if (g_inject_on == 8) safe_try_activate(handle);
+        } else if (g_inject_on == 8) {
+            if (gfl_setup_enter()) { safe_try_activate(handle); gfl_setup_leave(); }
+        }
         else safe_refuse("MODE");
     } else if (!g_safe && !g_safe_done && g_mbuf_state != 1 && g_inject_on == 8 && g_ngame >= 2) {
         if (__atomic_load_n(&g_late60_active, __ATOMIC_ACQUIRE) &&
             (__atomic_load_n(&g_mem_hibernating, __ATOMIC_ACQUIRE) || !late60_alloc_quiet_now())) {
             g_safe_done = 1;
             safe_refuse(__atomic_load_n(&g_mem_hibernating, __ATOMIC_ACQUIRE) ? "MEM HIBERNATING" : "GAME ALLOCATING");
-        } else {
+        } else if (gfl_setup_enter()) {
             safe_try_activate(handle);
+            gfl_setup_leave();
         }
     }
     if (g_auto_np_waiting) {

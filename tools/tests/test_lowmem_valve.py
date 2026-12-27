@@ -1445,6 +1445,13 @@ static void test_runtime_streaming_and_batchmap_guards(void)
             uint32_t hib = g_hibernated_at_flip;
             ASSERT(try_recover_hibernated_work_at(hib + 400u) == 0 && g_pre_work == NULL);
             ASSERT(g_sim_flex_avail == 0x200000u && g_mem_hibernating == 1);
+            {   // the picture ended meanwhile: native for the session, but the gate opens for the menu and the sharpening
+                const int st = g_mbuf_state;
+                g_mbuf_state = -1;
+                ASSERT(try_recover_hibernated_work_at(hib + 100u) == 0 && g_mem_hibernating == 1);
+                ASSERT(try_recover_hibernated_work_at(hib + 400u) == 0 && g_mem_hibernating == 0 && g_pre_work == NULL);
+                g_mbuf_state = st; g_mem_hibernating = 1;
+            }
             // the game frees its real part and 1 MiB more: the work block comes back from DirectMemory
             ASSERT(raw_sceKernelReleaseDirectMemory(p_tail, real_av) == 0);
             ASSERT(raw_sceKernelReleaseDirectMemory(fill_tail, 0x100000u) == 0);

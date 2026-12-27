@@ -132,7 +132,7 @@ cp "$L/assets/icon0.png" "$ST/sce_sys/icon0.png"
 CID=IV0000-VCFG00001_00-VCFGINSTALLER000
 SFO=$ST/sce_sys/param.sfo
 # SFO APP_VER/VERSION: launcher/pkg_versions.txt, a number that rises with every public PKG (as in build_pkg.ps1).
-SFOVER=$(tr -d '\r' < launcher/pkg_versions.txt | awk -v v="$PKGVER" '!/^#/ && NF == 2 { last = $2; if ($1 == v) hit = $2 } END { print hit ? hit : (v ~ /^[0-9]+\.[0-9]+(-(beta|rc)[0-9]+)?$/ ? "" : last) }')
+SFOVER=$(tr -d '\r' < launcher/pkg_versions.txt | awk -v v="$PKGVER" '!/^#/ && NF == 2 { last = $2; if ($1 == v) hit = $2 } END { print hit ? hit : (v ~ /^[0-9]+\.[0-9]+(\.[0-9]+)?(-(beta|rc)[0-9]+)?$/ ? "" : last) }')
 [[ $SFOVER =~ ^[0-9]\.[0-9][0-9]$ ]] || { echo "PKG version $PKGVER has no number in launcher/pkg_versions.txt: add a line with the next one" >&2; exit 1; }
 "$PKGTOOL" sfo_new "$SFO"
 while read -r k t m v; do "$PKGTOOL" sfo_setentry "$SFO" "$k" --type "$t" --maxsize "$m" --value "$v"; done <<EOF

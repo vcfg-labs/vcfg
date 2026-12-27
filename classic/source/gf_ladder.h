@@ -46,9 +46,22 @@ static int gfl_rung(int mask) { return !(mask & GFL_RESERVE) ? 2 : mask == GFL_R
 
 static volatile int g_gfl_on = 0;   // plugin_load
 static volatile int g_gfl_busy = 0;
+static volatile int g_gfl_setup = 0;        // the set-up of the display buffers holds the address of the reserve
+static volatile uint32_t g_gfl_flip = 0;    // of the last block given away, 0 = none is on trial
+
+// The flip thread around safe_try_activate. 0 = the ladder is at work: the set-up waits for the next flip.
+static int gfl_setup_enter(void)
+{
+    __atomic_store_n(&g_gfl_setup, 1, __ATOMIC_SEQ_CST);
+    if (!__atomic_load_n(&g_gfl_busy, __ATOMIC_SEQ_CST)) return 1;
+    __atomic_store_n(&g_gfl_setup, 0, __ATOMIC_SEQ_CST);
+    return 0;
+}
+static void gfl_setup_leave(void) { __atomic_store_n(&g_gfl_setup, 0, __ATOMIC_SEQ_CST); }
 
 static int gfl_reserve_free_ok(int boot)
 {
+    if (__atomic_load_n(&g_gfl_setup, __ATOMIC_SEQ_CST)) return 0;
     if (g_mbuf_state <= 0) return 1;
     // registered: only crisis_release_mid_reserve may take it off the screen, and only from our own group
     return !boot && g_ext_attr_slot >= 0 && g_handle >= 0 && !g_crisis_release_done &&
@@ -70,7 +83,7 @@ static int gfl_release_reserve(int boot)
 static int gfl_free_for(long s, long e, size_t len, size_t align, int bundle)
 {
     if (!g_gfl_on || bundle || is_cusa06782()) return 0;   // CUSA06782 has its own rules for what goes at runtime
-    if (__atomic_exchange_n(&g_gfl_busy, 1, __ATOMIC_ACQ_REL)) return 0;
+    if (__atomic_exchange_n(&g_gfl_busy, 1, __ATOMIC_SEQ_CST)) return 0;
     const int boot = g_flips == 0 && g_gpu_state == 0;
     GflSpan blk[3] = { { 0, 0 }, { 0, 0 }, { 0, 0 } }, fr[4];
     int have = 0, nf = 0;
@@ -101,6 +114,8 @@ static int gfl_free_for(long s, long e, size_t len, size_t align, int bundle)
         if (mask & GFL_PBUF) freed |= valve_release_pbuf() ? GFL_PBUF : 0;
         if (mask & GFL_WORK) freed |= hibernate_work_dm(s, e, align) ? GFL_WORK : 0;
         if ((mask & GFL_RESERVE) && (freed | GFL_RESERVE) == mask) freed |= gfl_release_reserve(boot) ? GFL_RESERVE : 0;
+        if (freed) __atomic_store_n(&g_gfl_flip, g_flips + g_vo_submit_flips + 1u, __ATOMIC_RELEASE);
+        else if (!g_gfl_flip) mem_disarm(MEM_GF_LADDER);   // nothing changed for the game
         STAGE("ladder L%d: game len=0x%zx align=0x%zx refused after the valve at flip %u: to give history %d work %d reserve %d, "
               "given history %d work %d reserve %d", g_gf_rung, len, align, g_flips, mask & 1, (mask >> 1) & 1, (mask >> 2) & 1,
               freed & 1, (freed >> 1) & 1, (freed >> 2) & 1);
@@ -113,6 +128,16 @@ static int gfl_free_for(long s, long e, size_t len, size_t align, int bundle)
     }
     __atomic_store_n(&g_gfl_busy, 0, __ATOMIC_RELEASE);
     return mask < 0 || freed != 0;
+}
+static void gfl_io(void)   // io thread: a crash 600 flips after the last block went is not the ladder's
+{
+    const uint32_t at = __atomic_load_n(&g_gfl_flip, __ATOMIC_ACQUIRE);
+    if (!at || g_flips + g_vo_submit_flips < at + 600u || __atomic_exchange_n(&g_gfl_busy, 1, __ATOMIC_SEQ_CST)) return;
+    if (g_gfl_flip == at) {
+        g_gfl_flip = 0;
+        mem_disarm(MEM_GF_LADDER);
+    }
+    __atomic_store_n(&g_gfl_busy, 0, __ATOMIC_RELEASE);
 }
 static void gfl_result(size_t len, int type, int32_t r)
 {

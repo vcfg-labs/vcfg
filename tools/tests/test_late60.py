@@ -199,6 +199,8 @@ def build_common_harness(root: pathlib.Path) -> tuple[str, dict[str, bool]]:
 #include <string.h>
 #include <fcntl.h>
 #include <unistd.h>
+#define gfl_setup_enter() 1   /* gf_ladder.h: test_gf_ladder.py */
+#define gfl_setup_leave() ((void)0)
 #ifndef _WIN32
 #include <pthread.h>
 #include <sched.h>

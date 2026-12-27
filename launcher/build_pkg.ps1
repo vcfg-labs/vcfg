@@ -62,7 +62,7 @@ $sfoVer = $null; $lastVer = $null
 foreach ($line in Get-Content "$PSScriptRoot\pkg_versions.txt") {
     if ($line -match '^([^#\s]\S*)\s+(\d\.\d\d)\s*$') { $lastVer = $Matches[2]; if ($Matches[1] -eq $Version) { $sfoVer = $lastVer } }
 }
-if (-not $sfoVer -and $Version -notmatch '^\d+\.\d+(-(beta|rc)\d+)?$') { $sfoVer = $lastVer }
+if (-not $sfoVer -and $Version -notmatch '^\d+\.\d+(\.\d+)?(-(beta|rc)\d+)?$') { $sfoVer = $lastVer }
 if (-not $sfoVer) { throw "PKG version $Version has no number in launcher/pkg_versions.txt: add a line with the next one" }
 $contentId = 'IV0000-VCFG00001_00-VCFGINSTALLER000'
 $sfo = "$stage\sce_sys\param.sfo"

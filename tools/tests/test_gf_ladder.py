@@ -44,6 +44,7 @@ static void running(int on, int registered)
     g_pre_floor = 0x800000u;
     g_sim_on[MEM_GF_LADDER] = on; g_gfl_on = on; g_ef_on = 0; g_ef_pending = 0;
     g_sim_armed[0] = g_sim_armed[1] = 0;
+    g_gfl_flip = 0; g_vo_submit_flips = 0;
     g_gf_rung = -1;
     setup_early_buffers_top_first();
     release_early_gpu();
@@ -78,6 +79,18 @@ static void hook_tests(void)
 
     running(1, 0);                                      // on: the game gets it, the reserve is gone
     ASSERT(game(MB(9)) == 0 && g_pre_mem == NULL && g_gf_rung == 1 && g_sim_armed[MEM_GF_LADDER] && !g_gfl_busy);
+    g_flips = 536 + 600; gfl_io();                      // the blame ends 600 flips after the block went
+    ASSERT(g_sim_armed[MEM_GF_LADDER]);
+    g_flips++; gfl_io();
+    ASSERT(!g_sim_armed[MEM_GF_LADDER] && !g_gfl_busy && !g_gfl_flip);
+
+    running(1, 0);                                      // the set-up holds the address of the reserve: it stays
+    ASSERT(gfl_setup_enter() && game(MB(9)) == enomem && g_pre_mem != NULL);
+    gfl_setup_leave();
+    g_gfl_busy = 1;                                     // the ladder is at work: the set-up waits
+    ASSERT(!gfl_setup_enter() && !g_gfl_setup);
+    g_gfl_busy = 0;
+    ASSERT(game(MB(9)) == 0 && g_pre_mem == NULL);
 
     running(1, 0);                                      // it would not help: nothing is given back
     ASSERT(game(MB(12)) == enomem && g_pre_mem != NULL && g_pre_size == 0x800000u && g_gf_rung == -1 && !g_gfl_busy);
@@ -121,6 +134,7 @@ def wiring() -> None:
     main_c = (mh.SRC / "main.c").read_text(encoding="utf-8")
     hooks = (mh.SRC / "debug_hooks.h").read_text(encoding="utf-8")
     assert main_c.count("g_gfl_on = mem_on(MEM_GF_LADDER)") == 1
+    assert main_c.count("gfl_io();") == 1 and main_c.count("gfl_setup_enter()") == main_c.count("safe_try_activate(handle);") == 2
     body = hooks[hooks.index("int32_t sceKernelAllocateDirectMemory_hook("):]
     step6, step7 = body.index("// Step 6:"), body.index("GFL_FREE_FOR(")
     assert step6 < step7 < body.index("EF_VALVE_RAN(ef_had")

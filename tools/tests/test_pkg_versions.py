@@ -32,7 +32,7 @@ class PkgVersions(unittest.TestCase):
         for version, number in ROWS:
             self.assertEqual(build_number(version).stdout.strip(), number)
         self.assertEqual(build_number(ROWS[-1][0] + "-mytest").stdout.strip(), ROWS[-1][1])
-        for version in ("9.99", "9.99-beta1", "9.99-rc1"):
+        for version in ("9.99", "9.99.1", "9.99-beta1", "9.99-rc1"):
             r = build_number(version)
             self.assertNotEqual(r.returncode, 0)
             self.assertIn("pkg_versions.txt", r.stderr)
