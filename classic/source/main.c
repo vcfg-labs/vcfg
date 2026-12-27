@@ -480,6 +480,8 @@ static int32_t vo_submit_flip_raw(int32_t handle, int32_t index, uint32_t mode, 
 static int g_cc_monev = 0, g_cc_iolazy = 0, g_cc_nospin = 0, g_cc_quiet = 0;
 static int g_cls60 = 0;   // flag file cls60_<CUSA> (cls60.h)
 static int g_cls60_native = 0;   // cls60 gave the game its native 60: VideoOut hears the game's own flip rate until the pairs are back
+static int g_flip_own = 0;       // flip_rate_own: opt-in file LOG_DIR/flip_rate_own
+static int g_fg_inert_rate = 0;  // flip_rate_own: this start makes no generated frames, VideoOut hears the game's own flip rate (flip_own_tick)
 static int g_fast_pace = 0;   // FG Fast pacing (pace_policy.h fast_slots): opt-in file LOG_DIR/fastpace_<TITLE>
 static volatile uint32_t g_cc_lines = 0, g_cc_klog_bytes = 0;   // lines through klog and their bytes (CPU plugin line)
 
@@ -8955,7 +8957,7 @@ static int uncap_flip(void)
 }
 static int32_t hfr_desired_flip_rate(void)
 {
-    if (!g_cfg.framegen || g_fg_off || g_ov_only || g_boot_fg_off == 1 || g_cls60_native)
+    if (!g_cfg.framegen || g_fg_off || g_ov_only || g_boot_fg_off == 1 || g_cls60_native || g_fg_inert_rate)
         return !uncap_flip() && g_game_flip_rate >= 0 && g_game_flip_rate <= 2 ? g_game_flip_rate : 0;
     return 0;   // every flip one refresh: what stays longer is flipped again (hfr_mid_refreshes) or has no successor yet
 }
@@ -9442,6 +9444,28 @@ static void hz_sync_flip_rate_hw(void)
     __atomic_store_n(&g_hw_flip_rate_applied, want_r, __ATOMIC_RELEASE);
     int32_t rr = HOOK_CONTINUE(sceVideoOutSetFlipRate, int32_t (*)(int32_t, int32_t), g_handle, want_r);
     STAGE("SetFlipRate(%d) by us at %d Hz = 0x%08x", want_r, __atomic_load_n(&g_out_hz, __ATOMIC_RELAXED), (unsigned)rr);
+}
+
+// flip_rate_own: rate 0 is right only while pairs pace the game. A 30 fps game whose start ended without them (no memory,
+// a size or format we do not take, native 60) ran free at rate 0. A short pause of the pairs (fg60 hold, hibernation) is not
+// such an end. Every 0.5 s in tick: the way back (late start, native 60 left) needs no call of its own.
+static void flip_own_tick(void)
+{
+    if (!g_flip_own || g_game_flip_rate < 1 || !__atomic_load_n(&g_fg_decided, __ATOMIC_ACQUIRE)) return;
+    if (g_inject_on != 0 && g_inject_on != 8) return;
+    g_fg_inert_rate = g_inject_on == 0 || g_mbuf_state != 1 || !g_fmt_supported || !fg_res_supported(g_bw, g_bh) || native60_blocks_fg();
+    hz_sync_flip_rate_hw();
+}
+// plugin_unload, after g_hooks_installed = 0: nothing of ours sets the rate again
+static void flip_own_unload(void)
+{
+    int32_t rate = g_game_flip_rate;
+    if (!g_flip_own || g_handle < 0 || rate < 0 || rate > 2 || __atomic_load_n(&g_hw_flip_rate_applied, __ATOMIC_ACQUIRE) == rate) return;
+    if (!Detour_sceVideoOutSetFlipRate.StubPtr ||
+        *(const uint16_t *)(uintptr_t)Detour_sceVideoOutSetFlipRate.StubPtr == 0x0000u)
+        return;
+    __atomic_store_n(&g_hw_flip_rate_applied, rate, __ATOMIC_RELEASE);
+    HOOK_CONTINUE(sceVideoOutSetFlipRate, int32_t (*)(int32_t, int32_t), g_handle, rate);
 }
 
 static void hz_revert(void)
@@ -12599,6 +12623,7 @@ static void tick(uint32_t n, uint32_t handle, uint32_t index, uint32_t mode)
         vs_window(sm_rfps);
         forcefg_sync();   // FORCEFG: a safety block that appeared since ends the force before the native-60 decisions
         lock60_sync();
+        flip_own_tick();
         // 1.4: Auto-detect 60 fps games during warmup (flips 60..120) before FG pacing begins.
         // Ignore uncapped loading spin-loops (> 75 fps, e.g. CUSA15090 at 754 fps) and games that explicitly set flipRate >= 1.
         if (n >= 60 && n <= INJECT_AFTER_FLIPS && sm_rfps >= 480u && sm_rfps <= 750u && !g_detected_60fps && g_game_flip_rate <= 0 && !lock_keeps60(1u)) {
@@ -17683,6 +17708,9 @@ s32 attr_public __attribute__((force_align_arg_pointer)) plugin_load(s32 argc, c
     // memo_retry (busy_memo.h): LOG_DIR/memo_retry, no file or "0" = off
     g_memo_wait = beta_flag_fd(sceKernelOpen(LOG_DIR "/memo_retry", 0, 0), "memo_retry", 1);
     if (g_memo_wait) STAGE("memo_retry: ON");
+    // flip_rate_own (flip_own_tick): LOG_DIR/flip_rate_own, no file or "0" = off
+    g_flip_own = beta_flag_fd(sceKernelOpen(LOG_DIR "/flip_rate_own", 0, 0), "flip_rate_own", 1);
+    if (g_flip_own) STAGE("flip_rate_own: ON");
 #endif
 #ifdef VCFG_NETPOOL
     // pool_fallback (on in every build; "0" in LOG_DIR/pool_fallback = off): the in-process pool after an armed pool whose creator
@@ -18359,6 +18387,7 @@ s32 attr_public __attribute__((force_align_arg_pointer)) plugin_unload(s32 argc,
     if (!g_is_game_proc || !g_hooks_installed) return 0;
     if (__atomic_load_n(&g_out_hz, __ATOMIC_ACQUIRE) > 60) hz_revert();
     g_hooks_installed = 0;
+    flip_own_unload();
 #if VCFG_BENCH
     if (!g_bench_enabled) return 0;  // bootstrap may have returned without installing hooks
 #endif

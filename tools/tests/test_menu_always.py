@@ -163,7 +163,7 @@ static void bw_stop(void) {}
 /* ---- the files and frame 120's surroundings ---- */
 static fg_config_t g_file;
 static int g_adapt_early_crashes, g_known_game = 1, g_dbg_hooks, g_safe, g_safe_done, g_safe_never, g_safe_early, g_safe_active;
-static int g_ss_miss_new, g_ngame = 2, g_game_idx_hi = 2, g_auto_np_waiting, g_auto_canvas = 1, g_ov_only, g_cls60_native, g_nbuf = 2, g_vout_fg_inited;
+static int g_ss_miss_new, g_ngame = 2, g_game_idx_hi = 2, g_auto_np_waiting, g_auto_canvas = 1, g_ov_only, g_cls60_native, g_fg_inert_rate, g_nbuf = 2, g_vout_fg_inited;
 static int g_opt_phase, g_opt_early, g_opt_marker, g_tile_override, g_tile_sweep, g_is_neo, g_scan_only;
 static volatile int g_late60_active, g_mem_hibernating;
 static int32_t g_game_flip_rate = 1;
