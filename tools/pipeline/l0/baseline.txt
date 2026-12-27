@@ -7,7 +7,7 @@
 # Format: <test>[@msvc]  # cause. Remove lines as tests get repaired; never add a line to hide a new regression.
 
 # --- stale pin: the test looks for text or numbers that a later change moved ---
-test_t19_part_b                          # needs commit 8504e70, gone with the history rewrite; against 2a30bdf its byte pins of main.c / pace_policy.h are obsolete
+test_t19_part_b                          # needs a commit that no longer exists; its byte pins of main.c / pace_policy.h are obsolete
 
 # --- environment ---
 test_c2port                              # needs VCFG_NONVEC_DIR and a c2_r1.fp16 in the weight order of 5043112 (the known file is older, same size)

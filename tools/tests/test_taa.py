@@ -30,15 +30,14 @@ taa2 (opus-taa2): boost is ON without a gv_taa file ('off' token = shadow; B1-B3
    velocity: the geometry one goes first (CUSA13801 wave5b), fails on 2bf78a3 (the composed one first)
 """
 import importlib.util
-import io
 import json
-import os
 import pathlib
 import re
 import shutil
 import subprocess
 import sys
-import tarfile
+
+import history_files
 
 HERE = pathlib.Path(__file__).resolve().parent
 ROOT = HERE.parents[1]
@@ -52,18 +51,11 @@ LLVM = pathlib.Path(cfg["llvm_bin"])
 
 
 def tree_at(rev: str) -> pathlib.Path:
-    """git archive of rev (classic/source, overlay) under OUT/tree_<rev>"""
+    """the sources of rev (fixtures/history.tar.xz) under OUT/tree_<rev>"""
     d = OUT / f"tree_{rev}"
     if (d / "classic" / "source" / "gv.c").exists():
         return d
-    d.mkdir(parents=True, exist_ok=True)
-    tar = subprocess.run(["git", "-C", str(ROOT), "archive", rev, "classic/source", "overlay"], capture_output=True,
-                         check=True).stdout
-    with tarfile.open(fileobj=io.BytesIO(tar)) as t:
-        try:
-            t.extractall(d, filter="data")
-        except TypeError:   # Python < 3.12
-            t.extractall(d)
+    history_files.extract(rev, d)
     return d
 
 
@@ -71,14 +63,7 @@ def base_tree() -> pathlib.Path:
     d = OUT / "base"
     if (d / "classic" / "source" / "gv.c").exists():
         return d
-    d.mkdir(parents=True, exist_ok=True)
-    tar = subprocess.run(["git", "-C", str(ROOT), "archive", BASE, "classic/source", "overlay"], capture_output=True,
-                         check=True).stdout
-    with tarfile.open(fileobj=io.BytesIO(tar)) as t:
-        try:
-            t.extractall(d, filter="data")
-        except TypeError:   # Python < 3.12
-            t.extractall(d)
+    history_files.extract(BASE, d)
     return d
 
 

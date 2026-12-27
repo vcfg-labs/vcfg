@@ -20,10 +20,11 @@ C. gv.c static: the resumable walk only with g_mvsearch (N1), set only in gv_pro
    gvdiag collector code / .bss left; 'diag' still parsed (log-only meaning of 147eb9b).
 """
 import json
-import os
 import pathlib
 import re
 import subprocess
+
+import history_files
 
 ROOT = pathlib.Path(__file__).resolve().parents[2]
 cfg = json.loads((ROOT / "config.json").read_text(encoding="utf-8"))
@@ -320,10 +321,7 @@ def run(name: str, body: str, inc_dir: pathlib.Path = SRC, defines=()) -> str:
 
 
 def git_show(path: str) -> str:
-    repo = os.environ.get("VCFG_GIT_DIR", str(ROOT))
-    r = subprocess.run(["git", "-C", repo, "show", f"{BASE}:{path}"], capture_output=True, text=True, encoding="utf-8")
-    assert r.returncode == 0, f"git show {BASE}:{path} in {repo} failed (an export? set VCFG_GIT_DIR): {r.stderr.strip()}"
-    return r.stdout
+    return history_files.text(BASE, path)
 
 
 def old_new(name: str, main: str):

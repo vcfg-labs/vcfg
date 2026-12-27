@@ -17,14 +17,12 @@ C. numbers (tools/pcnet_port/wide_check.py on the CPU): classic/canvas/build.py 
    on a gv_wide target pcnet's every read == the decoded vector at gmv_splat_w's texel, vprev == 4 x gmv_splat_w's D.
 """
 import ast
-import io
-import os
 import pathlib
 import shutil
 import subprocess
 import sys
-import tarfile
 
+import history_files
 import test_gv_wide as tgw
 
 SRC = tgw.SRC
@@ -211,13 +209,8 @@ def part_c() -> None:
     gen_tree(new)
     for h in ("canvas_plan.h", "canvas_shaders.h", "canvas_weights.h"):
         assert (new / h).read_bytes() == (SRC / h).read_bytes(), f"{h}: build.py output != committed"
-    repo = os.environ.get("VCFG_GIT_DIR", str(tgw.ROOT))
-    tar = subprocess.run(["git", "-C", repo, "archive", "--format=tar", tgw.F4_BASE, "classic/canvas",
-                          "classic/gen_shaders.py"],
-                         capture_output=True, check=True).stdout
     base_src = out / f"src_{tgw.F4_BASE}"
-    with tarfile.open(fileobj=io.BytesIO(tar)) as tf:
-        tf.extractall(base_src, filter="data")
+    history_files.extract(tgw.F4_BASE, base_src)
     old = out / f"gen_{tgw.F4_BASE}"
     err = gen(base_src / "classic" / "canvas", old)
     assert not err, err

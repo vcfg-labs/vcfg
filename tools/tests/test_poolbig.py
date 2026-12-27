@@ -23,6 +23,7 @@ import sys
 import tempfile
 
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
+import history_files  # noqa: E402
 import test_netpool as tn  # noqa: E402
 
 ROOT = tn.ROOT
@@ -30,8 +31,7 @@ BASE = "3299672"
 
 
 def show(rev, path):
-    return subprocess.run(["git", "-C", str(ROOT), "show", f"{rev}:{path}"], capture_output=True, text=True,
-                          encoding="utf-8", check=True).stdout
+    return history_files.text(rev, path)
 
 
 def np_core_at(rev):
