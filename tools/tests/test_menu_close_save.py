@@ -40,6 +40,10 @@ FNS = (
 
 STUBS = r"""
 #include <stdlib.h>
+#ifndef _WIN32
+#include <unistd.h>
+#define _write write
+#endif
 #include "opt_status.h"
 typedef struct { uint32_t buttons; uint8_t lx, ly, rx, ry, l2, r2, connected; uint64_t timestamp; } PadDataRaw;
 #define PAD_L3       0x0002u
@@ -90,6 +94,7 @@ static int fg_next_start(void) { return 0; }
 static volatile int g_vov_state = 1, g_vov_req;
 static int g_live;   /* the running game takes a size of "Render scale" at once */
 static int rm_waits(int want);
+static int rm_looks(int want);
 static int g_us;   /* "Upscaler": hidden, as long as no picture is enlarged */
 static void opt_state_now(const fg_config_t *c, OptState *s) { memset(s, 0, sizeof(*s)); (void)c; s->rm = OPT_RM_OPEN; s->uc = OPT_UC_OPEN; s->us = g_us; }
 /* the disk */
@@ -118,7 +123,7 @@ static void hz_sync_fg_ver(void) {}
 static void hz_sync_flip_rate_hw(void) {}
 static void hz_monitor_step(int hz) { (void)hz; }
 static int hz_apply_mode(unsigned code, int ask)
-{
+{ g_hz_confirm_until = 0;
     g_modes++; g_hz_last_err = 0;
     if (code != 3u && g_refuse) { g_hz_last_err = 1; snprintf(g_osd_toast, sizeof(g_osd_toast), "ERR: REFUSED"); return -1; }
     g_out_hz = code == 13u ? 120 : code == 12u ? 100 : 60;
@@ -130,7 +135,9 @@ static int hz_apply_mode(unsigned code, int ask)
 PROGRAM = r"""
 #define CHECK(c) do { if (!(c)) { printf("FAIL %s line %d: %s\n", g_part, __LINE__, #c); return 1; } } while (0)
 static const char *g_part = "";
+static int g_look;   /* nobody has looked yet whether it does */
 static int rm_waits(int want) { return g_live && want != g_cfg.render_mode; }
+static int rm_looks(int want) { return g_look && rm_waits(want); }
 static void io(int ms)
 {
     for (; ms > 0; ms -= 10) {   /* the order of main.c io_thread, checked below */
@@ -242,7 +249,7 @@ static int part_b(void)
         for (int i = 0; i < 20 && g_menu_row != row; i++) TAP(PAD_DOWN);
         if (k < 2) TAP(k ? PAD_LEFT : PAD_RIGHT);
         TAP(PAD_CIRCLE); CHECK(!g_menu_open && !g_saves); io(1000);
-        if (k == 1) { CHECK(g_out_hz == 120 && g_hz_confirm_until && !g_saves); press(PAD_CROSS); CHECK(key("target_hz") == 120); }
+        if (k == 1) { CHECK(g_out_hz == 120 && g_hz_confirm_until && !g_saves); io(1600); press(PAD_CROSS); CHECK(key("target_hz") == 120); }
         CHECK(g_saves == (k < 2) && key("overlay") == (k ? 2 : 3)); io(9000); CHECK(g_saves == (k < 2));
     }
     put_file("hz_confirmed.ini", 0);
@@ -261,8 +268,27 @@ static int part_c(void)
     press(PAD_CIRCLE); io(4000); CHECK(g_saves == 1);
     start(PROFILE);
     open_menu(); io(30000); CHECK(g_menu_open && !g_saves);
-    go(OPT_ROW_HZ); press(PAD_RIGHT); io(30000);                  /* a rate that was only picked: nothing happens by itself */
-    CHECK(!g_saves && !g_modes && g_out_hz == 60 && g_menu_edit.target_hz == 100);
+    /* a rate that was picked is applied when its row has rested for 1 s, not at each step on the way, and asks as after cross */
+    go(OPT_ROW_HZ); press(PAD_RIGHT); io(500); press(PAD_RIGHT); io(600);
+    CHECK(!g_modes && g_out_hz == 60 && g_menu_edit.target_hz == 120);
+    io(500); CHECK(g_modes == 1 && g_out_hz == 120 && g_hz_confirm_until && !g_saves && g_menu_open);
+    press(PAD_CROSS); CHECK(g_hz_confirm_until && g_out_hz == 120);   /* meant for the row, before anybody saw a picture: keeps nothing */
+    io(2000); press(PAD_CROSS); io(1000); CHECK(!g_hz_confirm_until && g_saves == 1 && key("target_hz") == 120 && g_modes == 1);
+    io(30000); CHECK(g_saves == 1 && g_modes == 1 && g_out_hz == 120);
+    /* known here now: no question; down to 60 by itself too */
+    press(PAD_RIGHT); io(3000); CHECK(g_menu_edit.target_hz == 60 && g_out_hz == 60 && key("target_hz") == 60 && !g_hz_confirm_until); press(PAD_CIRCLE);
+    /* nobody answers: 60 again, and it stays there */
+    put_file("hz_confirmed.ini", 0); start(PROFILE); open_menu(); go(OPT_ROW_HZ); press(PAD_LEFT); io(2000); CHECK(g_out_hz == 120 && g_hz_confirm_until);
+    io(16000); CHECK(g_out_hz == 60 && g_menu_edit.target_hz == 60 && g_modes == 1); io(30000); CHECK(g_modes == 1 && key("target_hz") == 60);
+    /* another rate while the question is open takes its place; 60 answers it */
+    press(PAD_LEFT); io(2000); CHECK(g_out_hz == 120 && g_hz_confirm_until); press(PAD_LEFT); io(1500); CHECK(g_menu_edit.target_hz == 100 && g_out_hz == 100 && g_hz_confirm_until && g_cfg.target_hz == 100);
+    press(PAD_LEFT); io(1500); CHECK(g_out_hz == 60 && !g_hz_confirm_until); io(30000); CHECK(g_out_hz == 60 && g_menu_edit.target_hz == 60 && key("target_hz") == 60); press(PAD_CIRCLE);
+    /* refused: asked once */
+    start(PROFILE); g_refuse = 1; open_menu(); go(OPT_ROW_HZ); press(PAD_LEFT); io(30000); CHECK(g_modes == 1 && g_hz_last_err && g_out_hz == 60 && g_menu_open);
+    go(OPT_ROW_COUNTER); press(PAD_RIGHT); io(9000); CHECK(g_modes == 1 && g_saves == 1 && key("target_hz") == 60 && g_menu_edit.target_hz == 60);   /* a save of another row does not ask again, and the row says what runs */
+    press(PAD_CIRCLE); io(9000); CHECK(g_modes == 1 && g_out_hz == 60); g_refuse = 0;   /* nor does closing */
+    open_menu(); go(OPT_ROW_HZ); press(PAD_LEFT); press(PAD_CIRCLE); io(1000); CHECK(g_modes == 2 && g_out_hz == 120); io(16000); CHECK(g_out_hz == 60);   /* a new pick does */
+    put_file("hz_confirmed.ini", 0);
     return 0;
 }
 static int part_d(void)
@@ -306,8 +332,8 @@ static int part_d(void)
     CHECK(!g_menu_open && key("target_hz") == 60 && g_out_hz == 60);
     /* the display refuses: said once, not tried again and again, not saved; the other row is */
     start(PROFILE); g_refuse = 1;
-    open_menu(); go(OPT_ROW_HZ); press(PAD_LEFT); go(OPT_ROW_RENDER); press(PAD_RIGHT); press(PAD_CIRCLE); io(9000);
-    CHECK(g_modes == 1 && key("target_hz") == 60 && key("render_mode") == 1 && g_saves == 1 && !strcmp(g_osd_toast, "ERR: REFUSED"));
+    open_menu(); go(OPT_ROW_HZ); press(PAD_LEFT); go(OPT_ROW_RENDER); CHECK(!strcmp(g_osd_toast, "ERR: REFUSED")); press(PAD_RIGHT); press(PAD_CIRCLE); io(9000);
+    CHECK(g_modes == 1 && key("target_hz") == 60 && key("render_mode") == 1 && g_saves == 1);
     /* refused, and then other rows are changed: the display is left alone. X on the rate asks it once more */
     start(PROFILE); g_refuse = 1; g_canvas_mode = 1;
     open_menu(); go(OPT_ROW_HZ); press(PAD_LEFT); press(PAD_CROSS); CHECK(g_modes == 1 && g_hz_last_err && g_out_hz == 60);
@@ -323,7 +349,7 @@ static int part_d(void)
         put_file("hz_confirmed.ini", 0); g_no_edid = 1; start(PROFILE);
         open_menu(); go(OPT_ROW_HZ); press(PAD_LEFT); if (how == 1) press(PAD_CROSS); if (how == 2) press(PAD_TRIANGLE); if (how < 2) press(PAD_OPTIONS);
         CHECK(g_out_hz == 120 && g_hz_confirm_until && key("target_hz") == 60);
-        press(PAD_CROSS); io(20000); CHECK(g_out_hz == 120 && !g_hz_confirm_until && key("target_hz") == 120 && g_cfg.target_hz == 120 && g_modes == 1);
+        io(1600); press(PAD_CROSS); io(20000); CHECK(g_out_hz == 120 && !g_hz_confirm_until && key("target_hz") == 120 && g_cfg.target_hz == 120 && g_modes == 1);
         if (!g_menu_open) open_menu(); go(OPT_ROW_COUNTER); press(PAD_RIGHT); press(PAD_CIRCLE); io(9000); CHECK(key("overlay") == 3 && key("target_hz") == 120 && g_out_hz == 120 && g_modes == 1);
         g_out_hz = 60; g_edid_crc = 0; g_last_disk_hash = 0; cfg_reload_from_disk(1); io(12000);         /* the next start: no display is on the list, so none is asked for its name */
         CHECK(g_out_hz == 60 && !g_hz_confirm_until && g_modes == 1 && g_hz_last_err == 2 && !strcmp(g_osd_toast, "120 HZ: PICK IT IN GAME MENU")); io(20000); CHECK(key("target_hz") == 120);
@@ -449,14 +475,18 @@ static int part_h(void)
        2026-12-23 every step on the way was given to the game */
     g_part = "H"; g_live = 1;
     start(PROFILE); open_menu(); go(OPT_ROW_RENDER); press(PAD_RIGHT); press(PAD_RIGHT); CHECK(g_menu_edit.render_mode == 2 && !g_cfg.render_mode);
-    io(9000); CHECK(!g_saves && !g_cfg.render_mode && g_menu_edit.render_mode == 2);
+    g_look = 1; io(9000); CHECK(!g_saves && !g_cfg.render_mode && g_menu_edit.render_mode == 2);   /* as long as nobody knows whether it takes it */
     go(OPT_ROW_COUNTER); press(PAD_RIGHT); CHECK(g_cfg.overlay == 3 && !g_cfg.render_mode);  /* another row does not take it along */
     io(4000); CHECK(g_saves == 1 && key("overlay") == 3 && !key("render_mode") && !g_cfg.render_mode && g_menu_edit.render_mode == 2);
     go(OPT_ROW_RENDER); press(PAD_CROSS); CHECK(g_cfg.render_mode == 2 && g_menu_open); io(4000); CHECK(g_saves == 2 && key("render_mode") == 2);
     press(PAD_RIGHT); CHECK(g_cfg.render_mode == 2); press(PAD_CIRCLE); io(1000); CHECK(g_cfg.render_mode == 3 && g_saves == 3 && key("render_mode") == 3);
     open_menu(); go(OPT_ROW_RENDER); press(PAD_RIGHT); press(PAD_LEFT); press(PAD_CIRCLE); io(1000); CHECK(g_cfg.render_mode == 3 && g_saves == 3);
     open_menu(); go(OPT_ROW_RENDER); press(PAD_LEFT); press(PAD_TRIANGLE); io(100); CHECK(g_cfg.render_mode == 2 && g_saves == 4 && key("render_mode") == 2);
-    g_live = 0;
+    if (g_menu_open) press(PAD_CIRCLE);
+    g_look = 0; start(PROFILE); open_menu(); go(OPT_ROW_RENDER); press(PAD_RIGHT); io(600); press(PAD_RIGHT); io(600); CHECK(!g_saves && !g_cfg.render_mode);
+    io(500); CHECK(g_saves == 1 && g_cfg.render_mode == 2 && key("render_mode") == 2 && g_menu_open); io(20000); CHECK(g_saves == 1);   /* 1 s of rest gives it to the game */
+    g_look = 1; press(PAD_RIGHT); go(OPT_ROW_HZ); press(PAD_LEFT); io(2000); CHECK(g_out_hz == 120 && g_cfg.render_mode == 2); io(16000); press(PAD_CIRCLE);   /* the rate does not take the size along */
+    g_look = 0; g_live = 0;
     return 0;
 }
 static int part_i(void)
@@ -498,7 +528,8 @@ def program(main: str, folder: str) -> str:
         head = head.replace(stub, "")
     stub = "{ (void)f; (void)m; return open(p, O_RDONLY); }"   # it only reads
     assert head.count(stub) == 1
-    head = head.replace(stub, "{ (void)m; return open(p, f ? 0x8301 /* write, create, empty, binary */ : O_RDONLY, 0600); }")
+    head = head.replace(stub, "{ (void)m; return open(p, f ? O_WRONLY | O_CREAT | O_TRUNC | BIN : O_RDONLY, 0600); }")
+    head = "#ifdef _WIN32\n#define BIN _O_BINARY\n#else\n#define BIN 0\n#endif\n" + head
     a = head.index("static int opt_menu_rows_cv(")
     head = head[:a] + head[head.index("\n", a) + 1:]
     head = head.replace("__FNS__", STUBS + "\n".join(defs + [extract_function(main, s) for s in FNS]))
@@ -530,8 +561,8 @@ M = [
     ("at every press", "now - t_last >= idle", "1"),
     ("always at closing", "if (req || (memcmp(&e, &was, sizeof(e)) != 0 &&", "if (req || (1 &&"),
     ("a write is not remembered", "else { was = e; was.target_hz = g_cfg.target_hz; }", ""),
-    ("does not wait for the answer", "    if (__atomic_load_n(&g_hz_confirm_until, __ATOMIC_ACQUIRE)) return 1;\n    fg_config_t e", "    fg_config_t e"),
-    ("the picked rate is dropped", "if (pick != g_cfg.target_hz) {", "if (0) {"),
+    ("does not wait for the answer", "    if (__atomic_load_n(&g_hz_confirm_until, __ATOMIC_ACQUIRE)) return 1;\n    e.target_hz", "    e.target_hz"),
+    ("the picked rate is dropped", "if (pick != g_cfg.target_hz && pick != s_asked) {", "if (0) {"),
     ("a refused rate counts", "hz > 60 && hz != __atomic_load_n(&g_out_hz, __ATOMIC_ACQUIRE) ? was.target_hz : hz;", "hz;"),
     ("asked for with every row", "((req & HZ_ASKED) || s_hz_dumb || !__atomic_load_n(&g_hz_last_err, __ATOMIC_ACQUIRE))", "1"),
     ("a start asks a display nobody knows", "if (asked || (conf && !hung))", "if (1)"),
@@ -556,7 +587,15 @@ M = [
     ("the save cuts a message short", "{ g_osd_toast_until = told_until;", "{ g_osd_toast_until = 0;"),
     ("an old message in the menu", "                g_osd_toast_until = 0;\n", ""),
     ("every step goes to the game", "slim.render_mode = g_cfg.render_mode; }", "}"),
-    ("1 s without a press gives it to the game", "    if (open && rm_waits(e.render_mode)) e.render_mode = g_cfg.render_mode;\n", ""),
+    ("a size nobody has looked at is given to the game", "    if (open && rm_looks(e.render_mode)) e.render_mode = g_cfg.render_mode;\n", ""),
+    ("the rate waits for cross", "    if (open && now - t_pick >= MENU_SAVE_IDLE_US) {", "    if (0) {"),
+    ("the row keeps the refused rate", "    if (open && pick == s_asked && pick != g_cfg.target_hz &&", "    if (0 &&"),
+    ("closing asks it again", "if (pick != g_cfg.target_hz && pick != s_asked) {", "if (pick != g_cfg.target_hz) {"),
+    ("the circle that closes the menu answers", "    hz_prev_btn = raw_btn;   // with the menu open too", "    if (!g_menu_open) hz_prev_btn = raw_btn;   // with the menu open too"),
+    ("every step switches the display", "    if (open && now - t_pick >= MENU_SAVE_IDLE_US) {", "    if (open && pick != hz) {"),
+    ("the rate takes the size along", "        if (rm_waits(e.render_mode)) e.render_mode = g_cfg.render_mode;", "        ;"),
+    ("a picture nobody saw is kept", "> now + 13500000ull) return;", "> now + 15000000ull) return;"),
+    ("the size waits for cross", "if (open && rm_looks(e.render_mode))", "if (open && rm_waits(e.render_mode))"),
     ("the size is not written", "        g_cfg.render_mode = e.render_mode;\n", ""),
     ("square switches it off", "        if (had.framegen) g_menu_edit.framegen = 1;\n", ""),
     ("square forgets the launcher's keys", "g_menu_edit.fg_path = had.fg_path;", ""),

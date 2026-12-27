@@ -97,7 +97,20 @@ TEST_C = r'''
 #include <string.h>
 #include <stdarg.h>
 #include <fcntl.h>
+#ifdef _WIN32
 #include <io.h>
+#else
+#include <unistd.h>
+#define _O_WRONLY O_WRONLY
+#define _O_RDONLY O_RDONLY
+#define _O_CREAT O_CREAT
+#define _O_TRUNC O_TRUNC
+#define _O_BINARY 0
+#define _open open
+#define _read read
+#define _write write
+#define _close close
+#endif
 #include "vo_mode_hfr.h"
 
 #define ASSERT(c) do { if (!(c)) { printf("FAIL line %d: %s\n", __LINE__, #c); return 1; } } while (0)
@@ -159,6 +172,7 @@ typedef struct {
     int fps_lock, force_fg, below30, shallow_queue, menu_hold_ms, menu_opacity, overlay;
     uint32_t menu_combo;
     int pro_try, fg_path, fg_ver, target_hz, fg_mult, cv_gv, overlay_only, audio_fix_ini, audio_fix;
+    int post_only;
 } fg_config_t;
 static fg_config_t g_cfg, g_menu_edit;
 
@@ -1078,11 +1092,11 @@ static int case_a_start_asks_only_what_it_knows(void) {
     g_mock_edid_rc = 0; g_hz_has_saved = 0; g_hz_confirm_until = 0;
     /* kept by hand while the display had no name yet (seen on a console: confirm=1 edid=00000000): noted when it has one, so the next start knows it */
     sceKernelUnlink(LOG_DIR "/hz_try"); sceKernelUnlink(LOG_DIR "/hz_confirmed.ini"); fresh(); g_mock_edid_rc = -1; g_hz_apply_req = HZ_ASKED; TICK();
-    ASSERT(g_out_hz == 120 && g_hz_confirm_until && !g_edid_crc); hz_confirm_accept(g_mock_now); TICK(); ASSERT(!hz_is_confirmed(crc, 120));
+    ASSERT(g_out_hz == 120 && g_hz_confirm_until && !g_edid_crc); hz_confirm_accept(g_mock_now); ASSERT(g_hz_confirm_until); g_mock_now += 1600000ull; hz_confirm_accept(g_mock_now); TICK(); ASSERT(!hz_is_confirmed(crc, 120));
     for (int i = 0; i < 5; i++) { g_mock_now += 1000000ull; TICK(); } g_mock_edid_calls = 0; TICK(); ASSERT(!g_mock_edid_calls && g_hz_confirm_save_req == 120);   /* once a second */
     g_mock_edid_rc = 0; g_mock_now += 1000000ull; TICK(); ASSERT(hz_is_confirmed(crc, 120) && !g_hz_confirm_save_req && g_out_hz == 120);
     fresh(); TICK(); ASSERT(g_out_hz == 120 && !g_hz_confirm_until);
-    sceKernelUnlink(LOG_DIR "/hz_confirmed.ini"); fresh(); g_mock_edid_rc = -1; g_hz_apply_req = HZ_ASKED; TICK(); hz_confirm_accept(g_mock_now);
+    sceKernelUnlink(LOG_DIR "/hz_confirmed.ini"); fresh(); g_mock_edid_rc = -1; g_hz_apply_req = HZ_ASKED; TICK(); g_mock_now += 1600000ull; hz_confirm_accept(g_mock_now);
     for (int i = 0; i < 100; i++) { g_mock_now += 1000000ull; TICK(); } ASSERT(!g_hz_confirm_save_req);                  /* it never says: not for ever */
     g_mock_edid_rc = 0; hz_confirm_save(crc, 120); g_hz_has_saved = 0;
     /* nothing can be read from the output: nothing is asked, not even the EDID, until it can */

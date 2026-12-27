@@ -160,8 +160,21 @@ static int random_play(uint32_t seed)
 static uint32_t one(int32_t h, uint32_t b) { PadDataRaw q; memset(&q, 0, sizeof(q)); q.buttons = b; q.lx = 7; q.l2 = b & PAD_L2 ? 255 : 0; pad_game_read(h, &q, 1); return q.buttons | (q.lx == 0x80 ? 0x01000000u : 0u) | (q.l2 ? 0x02000000u : 0u); }
 #define HID 0x01000000u
 /* a game with two threads that read the pad, while the menu closes and circle is still down */
+#ifdef _WIN32
 __declspec(dllimport) void *__stdcall CreateThread(void *, size_t, unsigned long(__stdcall *)(void *), void *, unsigned long, unsigned long *);
 __declspec(dllimport) unsigned long __stdcall WaitForSingleObject(void *, unsigned long);
+#else
+#include <pthread.h>
+#define __stdcall
+static void *thread_run(void *a) { void **q = (void **)a; ((unsigned long (*)(void *))q[0])(q[1]); return 0; }
+static void *CreateThread(void *sec, size_t stack, unsigned long (*fn)(void *), void *arg, unsigned long fl, unsigned long *id)
+{
+    static void *a[8][2]; static int n; void **q = a[n++ % 8]; pthread_t t;
+    (void)sec; (void)stack; (void)fl; (void)id; q[0] = (void *)fn; q[1] = arg;
+    return pthread_create(&t, 0, thread_run, q) ? 0 : (void *)t;
+}
+static unsigned long WaitForSingleObject(void *t, unsigned long ms) { (void)ms; return (unsigned long)pthread_join((pthread_t)t, 0); }
+#endif
 static volatile uint32_t g_down; static volatile int g_step, g_leak2, g_lost2; static volatile int g_did[2];
 static unsigned long __stdcall reader(void *arg)
 {

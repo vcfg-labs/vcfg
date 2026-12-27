@@ -76,7 +76,7 @@ enum { OPT_RM_HIDDEN,   // a PS4 Pro, or tried without a result and switched off
        OPT_RM_UNSEEN,   // the game's code has the size, but no scene of that size has been seen: this start goes on looking
        OPT_RM_BACK,     // the game puts its own render rate back each time, so nothing is written any more: until another choice
        OPT_RM_LOOK,     // picked in the menu, and nobody has looked yet whether the running game takes it
-       OPT_RM_PICK };   // picked in the menu, not in force yet: cross gives it to the running game
+       OPT_RM_PICK };   // picked in the menu, not in force yet: the running game gets it when the row rests, or cross
 // post_only (main.c): Sharpness and Anti-aliasing act on the game's own frame, so they are back, in front of the last row.
 static inline int opt_menu_add_post(int *ids, int n, int on)
 {
@@ -184,7 +184,7 @@ typedef struct {
         active_ver,      // 1 = L3 neural canvas, 2 = 2.37 motion-compensated tier / classic
         out_hz,          // live HDMI output rate: 60, 100 or 120 (0 -> 60 in host tests)
         eff_mult,        // effective generated multiplier: 2, 3 or 4
-        hz_pending,      // menu edit differs from live HDMI rate (waiting for X APPLY)
+        hz_pending,      // menu edit differs from live HDMI rate (applies when the row rests, or X)
         hz_err,          // 1: the display refused the 100/120 Hz mode, 2: this start did not ask it (another display, or the last time failed)
         hz_confirm_s,    // seconds left in 15s HDMI confirmation window (0 = confirmed / 60 Hz)
         cv_gv_state,     // Canvas GV state: 0 none/not found, 1 searching, 2 verifying, 3 locked, 4 camera vectors
@@ -417,7 +417,7 @@ static inline OptStat opt_hz(const OptState *s)
     int thz = s->target_hz > 0 ? s->target_hz : 60;
     int ohz = s->out_hz > 0 ? s->out_hz : 60;
     if (s->hz_confirm_s > 0) return opt_stat(OPT_READY, "x keep / o 60 hz");
-    if (s->hz_pending && (thz > 60 || ohz > 60)) return opt_stat(OPT_READY, "press x to switch");   // 60 on a display that runs 60: there is nothing to switch
+    if (s->hz_pending && (thz > 60 || ohz > 60)) return opt_stat(OPT_READY, "switches in a moment");   // 60 on a display that runs 60: there is nothing to switch
     if (thz <= 60) return opt_stat(OPT_OFF, ohz > 60 ? "press x for 60 hz" : "");
     if (s->hz_err == 2) return opt_stat(OPT_READY, "not set at start, x tries it");
     if (s->hz_err) return opt_stat(OPT_INERT, "display refused, x asks again");
@@ -487,7 +487,7 @@ static inline OptStat opt_render(const OptState *s)
     if (s->rm == OPT_RM_WAIT) return m ? opt_stat(OPT_READY, "switched on, waiting for the game") : opt_stat(OPT_OFF, "");
     if (s->rm == OPT_RM_SOON) return opt_stat(OPT_READY, "changes in the running game");
     if (s->rm == OPT_RM_LOOK) return opt_stat(OPT_READY, "one moment, looking at the game");
-    if (s->rm == OPT_RM_PICK) return opt_stat(OPT_READY, m ? "press x to use it now" : "press x to switch it off now");
+    if (s->rm == OPT_RM_PICK) return opt_stat(OPT_READY, m ? "changes in a moment" : "goes off in a moment");
     if (m && s->rm == OPT_RM_NONE) return opt_stat(OPT_INERT, "does not work in this game, set Off");
     if (m != s->rm_boot) return opt_stat(OPT_READY, m ? s->rm_text[0] ? s->rm_text : "restart the game to use it" : "restart the game to switch it off");
     if (!m) return opt_stat(OPT_OFF, "");

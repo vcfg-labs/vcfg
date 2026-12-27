@@ -4123,7 +4123,7 @@ static void cfg_apply_live(const fg_config_t *c_in, const char *reason)
     }
     if (g_is_neo > 0 && __atomic_load_n(&g_pro_try_tripped, __ATOMIC_ACQUIRE)) slim.framegen = 0;   // PROPATH: Pro classic too
     adapt_audio_fix_latch(&slim);
-    if (reason == NULL) { slim.target_hz = g_cfg.target_hz; slim.render_mode = g_cfg.render_mode; }   // Left / Right only pick these two, cross applies them
+    if (reason == NULL) { slim.target_hz = g_cfg.target_hz; slim.render_mode = g_cfg.render_mode; }   // Left / Right only pick these two: menu_save_io applies them when they rest, cross at once
     if (slim.target_hz != 100 && slim.target_hz != 120) slim.target_hz = 60;
     if (slim.fg_mult < 2 || slim.fg_mult > 5) slim.fg_mult = 2;
     int prev_hz = g_cfg.target_hz, prev_mult = g_cfg.fg_mult;
@@ -4141,7 +4141,7 @@ static void cfg_apply_live(const fg_config_t *c_in, const char *reason)
                 __atomic_store_n(&g_cv_c236_oom, 0, __ATOMIC_RELEASE);
         }
     }
-    // Deferred HDMI mode switch: apply only on explicit reason (init, hot-reload, menu-apply/defaults/save), never on Left/Right preview.
+    // Deferred HDMI mode switch: apply only on explicit reason (init, hot-reload, menu-apply/defaults/save), never on Left/Right itself (menu_save_io asks when the row rests).
     if (reason != NULL || prev_mult != g_cfg.fg_mult || prev_fg_off != g_fg_off) {
         // 4 = HZ_ASKED: the player picked another rate in the menu, or pressed X on its row
         const int asked = reason != NULL && (!strcmp(reason, "menu-rate") || (!strncmp(reason, "menu", 4) && prev_hz != g_cfg.target_hz));
@@ -9828,8 +9828,10 @@ static int hz_apply_mode(unsigned target_code, int require_confirm)
     return 0;
 }
 
+// The rate applies by itself, so a press right after the switch was meant for the row, and the display may still be black: it keeps nothing.
 static void hz_confirm_accept(uint64_t now)
 {
+    if (__atomic_load_n(&g_hz_confirm_until, __ATOMIC_ACQUIRE) > now + 13500000ull) return;   // of its 15 s
     int ohz = __atomic_load_n(&g_out_hz, __ATOMIC_ACQUIRE);
     __atomic_store_n(&g_hz_confirm_until, 0ull, __ATOMIC_RELEASE);
     g_hz_confirm_sec_shown = -1;
@@ -10027,6 +10029,7 @@ static void hz_io_tick(uint64_t now)
 
 static int rm_row(int want, int *boot);   // render_mode.h
 static int rm_waits(int want);
+static int rm_looks(int want);
 static void rm_words(char *out, size_t cap, int want, int boot);
 static int ua_row(int want, int *boot);   // uncap_auto.h
 static int ups_row(int want, int boot, int rm);   // upscale.h
@@ -10349,8 +10352,9 @@ static int cfg_file_framegen(void)
 // when the open menu has not been touched for 1 s (a game can be ended with the menu open, and nothing of ours runs then: plugin_unload is
 // not called. It was 3 s, about what the PS button, Close Application and OK take). Triangle writes at once.
 // While a new output rate waits for its 15 s answer nothing is written: the answer asks for the save, and only a rate
-// that was kept is in it. A rate that was picked but not applied is applied when the menu closes, with that question. A size of
-// "Render scale" that the running game would take at once waits for cross or the closing too; any other one is for the next start.
+// that was kept is in it. Nothing in the menu needs cross to come into force: a rate that was picked is applied, with that question, when its
+// row has rested for 1 s (each step on the way would be seconds without a picture) or the menu closes, and a size of "Render scale" with the
+// save. Only while nobody knows yet whether the running game takes that size does it wait. Cross applies both at once.
 #define MENU_SAVE_IDLE_US 1000000ull
 static int menu_save_io(uint64_t now)   // 1: the file is behind the menu
 {
@@ -10375,12 +10379,23 @@ static int menu_save_io(uint64_t now)   // 1: the file is behind the menu
         }
         last = was;
     }
-    if (__atomic_load_n(&g_hz_confirm_until, __ATOMIC_ACQUIRE)) return 1;
     fg_config_t e = g_menu_edit;
     const int pick = e.target_hz == 100 || e.target_hz == 120 ? e.target_hz : 60, hz = g_cfg.target_hz;
+    static int s_pick, s_asked;   // the rate on the row; the one asked for since it is there: a display that refused is not asked again by itself, only by cross
+    static uint64_t t_pick;
+    if (pick != s_pick) s_asked = 0;
+    if (pick == hz) s_asked = pick;
+    if (pick != s_pick || !open || pick == hz) { s_pick = pick; t_pick = now; }
+    if (open && now - t_pick >= MENU_SAVE_IDLE_US) {   // also while the question about the rate before it is open: the new one replaces it
+        if (rm_waits(e.render_mode)) e.render_mode = g_cfg.render_mode;   // that row has its own second
+        t_pick = now;
+        cfg_apply_live(&e, "menu-rate");
+        return 1;
+    }
+    if (__atomic_load_n(&g_hz_confirm_until, __ATOMIC_ACQUIRE)) return 1;
     e.target_hz = hz > 60 && hz != __atomic_load_n(&g_out_hz, __ATOMIC_ACQUIRE) ? was.target_hz : hz;   // only a rate the display runs is a change
     const uint64_t idle = e.target_hz != hz ? 3000000ull : MENU_SAVE_IDLE_US;   // the reload behind a save takes "refused" off the rate's row: 3 s to read it, as before
-    if (open && rm_waits(e.render_mode)) e.render_mode = g_cfg.render_mode;
+    if (open && rm_looks(e.render_mode)) e.render_mode = g_cfg.render_mode;
     if (memcmp(&e, &last, sizeof(e)) != 0) { last = e; t_last = now; }
     const int req = __atomic_exchange_n(&g_cfg_save_req, 0, __ATOMIC_ACQ_REL);
     if (req || (memcmp(&e, &was, sizeof(e)) != 0 && (!open || (!owed && now - t_last >= idle)))) {
@@ -10397,14 +10412,15 @@ static int menu_save_io(uint64_t now)   // 1: the file is behind the menu
         if (owed) { g_last_disk_hash = h; g_cfg.framegen = e.framegen; }
         else { was = e; was.target_hz = g_cfg.target_hz; }
     }
+    if (open && pick == s_asked && pick != g_cfg.target_hz && g_menu_edit.target_hz == pick) g_menu_edit.target_hz = g_cfg.target_hz;   // refused, and a save took it back: the row says what runs
     if (open) return owed;
-    if (pick != g_cfg.target_hz) {
+    if (pick != g_cfg.target_hz && pick != s_asked) {
         e.target_hz = pick;
         g_menu_edit = e;
         cfg_apply_live(&e, "menu-close");
         return 1;                            // hz_io_tick applies it; then once more through here
     }
-    live = 0;
+    live = s_pick = 0;
     return owed;
 }
 
@@ -17399,10 +17415,10 @@ static void pad_menu_real(const PadDataRaw *latest)
     { static uint32_t tile_prev; uint32_t te = raw_btn & ~tile_prev; tile_prev = raw_btn;
       if (!g_menu_open && (raw_btn & PAD_L3) && (te & (PAD_RIGHT | PAD_LEFT))) tile_hotkey((te & PAD_RIGHT) ? 1 : -1); }
 
+    static uint32_t hz_prev_btn;
+    const uint32_t hz_edge = raw_btn & ~hz_prev_btn;
+    hz_prev_btn = raw_btn;   // with the menu open too: the circle that closes it, still held, is no answer to the question that comes then
     if (!g_menu_open) {
-        static uint32_t hz_prev_btn;
-        uint32_t hz_edge = raw_btn & ~hz_prev_btn;
-        hz_prev_btn = raw_btn;
         if (__atomic_load_n(&g_hz_confirm_until, __ATOMIC_ACQUIRE) > now && (hz_edge & (PAD_CROSS | PAD_CIRCLE))) {
             if (hz_edge & PAD_CROSS) hz_confirm_accept(now);
             else hz_confirm_cancel_pad(now);

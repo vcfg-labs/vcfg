@@ -933,12 +933,17 @@ static int rm_row(int want, int *boot)
         if (g_rm.rec[i].none && g_rm.rec[i].app[0] && !strcmp(g_rm.rec[i].app, gv_appver())) return OPT_RM_HIDDEN;
     return OPT_RM_OPEN;
 }
-// A size picked in the open menu is not in force before cross or the closing of the menu (main.c cfg_apply_live). 1 = the running game would
-// take it at once, or nobody has looked yet.
+// A size picked in the open menu is not in force before it has rested for a second, cross or the closing of the menu (main.c menu_save_io).
+// 1 = the running game would take it at once, or nobody has looked yet.
 static int rm_waits(int want)
 {
     int boot;
     if (want == g_cfg.render_mode) return 0;
     const int rm = rm_row(want, &boot);
     return rm == OPT_RM_PICK || rm == OPT_RM_LOOK;
+}
+static int rm_looks(int want)   // 1 = nobody has looked yet
+{
+    int boot;
+    return want != g_cfg.render_mode && rm_row(want, &boot) == OPT_RM_LOOK;
 }
