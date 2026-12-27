@@ -9,6 +9,8 @@ Compiles the real classic/source/fg_state.h on the PC and checks:
   3. FGSTATE lines: one per change between generating and not generating, none before the first generating window.
   4. main.c wiring (source text): both flip hooks note the hibernation gate, the gate decision and an empty canvas
      build; the monitor thread prints FGSTATE and feeds the LATENCY line from fgs_status.
+  5. pass-through exits: each has its own reason in both hooks, and main.c's fgs_pass (compiled here) says each reason
+     once per flip path.
 """
 from __future__ import annotations
 import json, os, pathlib, re, subprocess
@@ -20,11 +22,27 @@ LLVM = pathlib.Path(json.loads((ROOT / "config.json").read_text(encoding="utf-8"
 OUT = pathlib.Path(os.environ.get("VCFG_TEST_OUT", str(ROOT / "build" / "tests" / "fg_state"))).resolve()
 
 C = r"""
+#include <stdarg.h>
 #include <stdio.h>
 #include <string.h>
 #include "fg_state.h"
 static int fails;
 #define CHECK(c) do { if (!(c)) { printf("CHECK FAILED line %d: %s\n", __LINE__, #c); fails++; } } while (0)
+static int inject_state;
+#define g_gpu_state inject_state
+#define INJECT_AFTER_FLIPS 120
+#define post_stop(vout, count) 0   /* post_only is off: test_post_only.py has its own cases */
+static int g_lines;
+static char g_line[256];
+static void lg(const char *fmt, ...)
+{
+    va_list ap;
+    va_start(ap, fmt); vsnprintf(g_line, sizeof(g_line), fmt, ap); va_end(ap);
+    g_lines++;
+}
+static FgsGate g_now;
+static FgsGate fgs_gate_now(void) { return g_now; }
+@PASS@
 static FgsGate all_ok(void)
 {
     FgsGate g = { 0, 0, 1, 0, 0, 1, 1, 1, 1, 1, 1, 1 };
@@ -72,7 +90,34 @@ int main(void)
     CHECK(fgs_window_why(FGW_GOV_BUSY, 1, 0) == FGW_NATIVE_PATH);
     CHECK(fgs_window_why(FGW_GOV_BUSY, 1, 1) == FGW_GOV_BUSY);
     CHECK(fgs_window_why(FGW_NONE, 1, 1) == FGW_NOT_SHOWN);
+    /* the GPU block is down: what it would have set up is no reason of its own, a setting is */
+    g = all_ok(); g.work = g.sh8 = g.mbufs = g.idx = 0; CHECK(fgs_gpu_why(g) == FGW_GPU_NOT_READY);
+    g.fmt = 0; CHECK(fgs_gpu_why(g) == FGW_FORMAT);
+    g.det60_kept = 1; CHECK(fgs_gpu_why(g) == FGW_GAME_60FPS);
+    CHECK(strcmp(fgs_why_name(FGW_TOO_MANY_DCB), "too_many_dcb") == 0);
+    CHECK(strcmp(fgs_why_name(FGW_NO_SCRATCH), "no_scratch") == 0);
+    CHECK(strcmp(fgs_why_name(FGW_BAD_DCB), "bad_dcb") == 0);
+    CHECK(strcmp(fgs_why_name(FGW_NO_FLIP_PACKET), "no_flip_packet") == 0);
+    CHECK(strcmp(fgs_why_name(FGW_GPU_NOT_READY), "gpu_not_ready") == 0);
+    CHECK(strcmp(fgs_why_name(FGW_UPSCALE_PASS), "upscale_pass") == 0);
+    CHECK(strcmp(fgs_why_name(FGW_NO_ROOM), "no_room") == 0);
+    CHECK(strcmp(fgs_why_name(FGW_NATIVE_PATH), "native_path") == 0);
+    CHECK(strcmp(fgs_why_name(FGW_NO_FLIPS), "no_flips") == 0);
+    CHECK(strcmp(fgs_why_name(FGW_NOT_SHOWN), "not_shown") == 0);
     printf("reasons: gate terms, canvas build, window fallbacks\n");
+
+    /* 5. one line per reason and path; the reason is noted on every frame */
+    for (int i = 0; i < 50; i++) fgs_pass(FGW_BAD_DCB, 0, "x");
+    CHECK(g_lines == 1 && g_fgs_noted == 50 && g_fgs_why == FGW_BAD_DCB && strstr(g_line, "(SubmitAndFlip): bad_dcb: x"));
+    fgs_pass(FGW_BAD_DCB, 1, "x"); fgs_pass(FGW_BAD_DCB, 1, "x");
+    CHECK(g_lines == 2 && strstr(g_line, "(SubmitFlip): bad_dcb: x"));
+    fgs_pass(FGW_N - 1, 0, "last"); CHECK(g_lines == 3);
+    g_lines = 0; g_now = all_ok(); g_now.work = 0;
+    for (uint32_t f = 120; f < 300; f++) fgs_pass_gpu(0, f);                       /* still starting: noted, not said */
+    CHECK(g_lines == 0 && g_fgs_why == FGW_GPU_NOT_READY);
+    fgs_pass_gpu(0, 300); fgs_pass_gpu(0, 301); CHECK(g_lines == 1 && strstr(g_line, "gpu_not_ready"));
+    g_gpu_state = -1; fgs_pass_gpu(1, 120); CHECK(g_lines == 2 && strstr(g_line, "failed"));
+    printf("pass-through: one line per reason and flip path\n");
 
     /* 3. transitions: the #13 shape (setup, generating, stop at ~209 s, back) */
     FgsTrack t = { 0 };
@@ -90,15 +135,17 @@ int main(void)
 
 def main() -> None:
     OUT.mkdir(parents=True, exist_ok=True)
+    m = (SRC / "main.c").read_text(encoding="utf-8", errors="replace").replace("\r\n", "\n")
     c = OUT / "fg_state_test.c"
-    c.write_text(C, encoding="utf-8")
+    a = m.index("static volatile uint32_t g_fgs_why = 0")
+    g = m.index("static void fgs_pass_gpu(")
+    c.write_text(C.replace("@PASS@", m[a:m.index("// FTRACE (pace_policy.h)", a)] + m[g:m.index("\n}\n", g) + 3]), encoding="utf-8")
     exe = OUT / "fg_state_test.exe"
     subprocess.run([str(LLVM / "clang.exe"), "-O1", "-Wall", "-Werror", "-I", str(SRC), str(c), "-o", str(exe)], check=True)
     r = subprocess.run([str(exe)], capture_output=True, text=True)
     print(r.stdout, end="")
     assert r.returncode == 0, "fg_state host checks failed"
 
-    m = (SRC / "main.c").read_text(encoding="utf-8", errors="replace").replace("\r\n", "\n")
     assert '#include "fg_state.h"' in m
     hib = [i.end() for i in re.finditer(r"if \(on_sub_hibernation_gate\([^\n]*\) \{\n", m)]
     assert len(hib) == 2, "both flip hooks have the hibernation gate"
@@ -107,6 +154,20 @@ def main() -> None:
     assert m.count("fgs_note(can_fg8 && want_fg ? FGW_NONE : hib_skip ? FGW_HIBERNATION : fgs_gate_why_now());") == 2, "both hooks note the gate"
     # feat120 PRES: the else branch also clears the slot planner's expectation, so it has braces now
     assert len(re.findall(r"\} else (?:\{\s*)?fgs_note\(fgs_canvas_why_now\(\)\);", m)) == 2, "both hooks note an empty canvas build"
+    gnm = m[m.index("static int32_t flip_inner_ex(int has_wl"):m.index("int32_t sceGnmSubmitAndFlipCommandBuffers_hook(")]
+    vout = m[m.index("int32_t sceVideoOutSubmitFlip_hook("):]
+    vout = vout[:vout.index("\n}\n")]
+    for why in ("FGW_TOO_MANY_DCB", "FGW_BAD_DCB", "FGW_NO_FLIP_PACKET"):   # a SubmitFlip call carries no command buffers
+        assert f"fgs_note({why});" in gnm and why not in vout, why
+    for hook, path in ((gnm, 0), (vout, 1)):
+        for why in ("FGW_UPSCALE_PASS", "FGW_BUFFER_INDEX", "FGW_NO_ROOM"):
+            assert hook.count(f"fgs_pass({why}, {path}, ") == 1, (why, path)
+        assert hook.count(f"fgs_pass_gpu({path}, ") == 1
+        ups = hook.index("if (ups < 0) {")
+        assert hook.index("fgs_pass(FGW_UPSCALE_PASS", ups) < hook.index("return ", ups)
+        room = hook.index("!fg_submit_try_enter(can_fg8, hib_skip)) {")
+        assert room < hook.index("fgs_pass(FGW_NO_ROOM", room) < hook.index("return ", room)
+    assert gnm.count("command buffers in one flip, limit") == 1, "the line about too many command buffers stays the only one"
     mon = m[m.index("static FgsTrack fgs_trk;"):m.index('lgd("CADENCE')]
     assert 'lg("FGSTATE on f=%u n=%u\\n"' in mon and 'lg("FGSTATE off reason=%s f=%u n=%u\\n"' in mon
     assert "fgs_status(lat_fg_b, sizeof(lat_fg_b), lat_fg_set, fgs_mids, fgs_why)" in mon

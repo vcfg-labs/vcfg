@@ -23,6 +23,7 @@ import sys
 import tempfile
 
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
+import history_files  # noqa: E402
 import test_netpool as tn  # noqa: E402
 
 ROOT = tn.ROOT
@@ -30,8 +31,7 @@ BASE = "3299672"
 
 
 def show(rev, path):
-    return subprocess.run(["git", "-C", str(ROOT), "show", f"{rev}:{path}"], capture_output=True, text=True,
-                          encoding="utf-8", check=True).stdout
+    return history_files.text(rev, path)
 
 
 def np_core_at(rev):
@@ -229,7 +229,7 @@ def static_checks():
     assert "int og = g_np_mem ? 0 : safe_one_group(" in act, "no one-group re-registration of the game's buffers"
     ref = tn.between(act, "if (r1 < 0 && g_np_mem) {", 'if (r1 < 0) { g_attr = game_attr; canvas_lite_drop(); safe_refuse("REGISTER FAILED")')
     assert 'ladder_memo_classic_step4("CANVAS LOWMEM")' in ref and 'safe_refuse("CANVAS LOWMEM")' in ref
-    assert "int glob = np_scan_refused_write(r1);" in ref
+    assert "else glob = np_scan_refused_write(r1);" in ref   # a picture behind the title's own buffer (tail_scan.h) has its own note
     wr = tn.between(m, "static int np_scan_refused_write(int32_t rc)", "\n}\n")
     assert "int glob = rc == NP_SCAN_RC_MEMTYPE;" in wr and "#define NP_SCAN_RC_MEMTYPE ((int32_t)0x80290013)" in m, \
         "the global marker only for the memory-type refusal"

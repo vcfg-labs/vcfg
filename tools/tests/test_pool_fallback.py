@@ -71,8 +71,12 @@ static int mark_holds(const char *content, const char *ver);   /* busy_memo.h, b
 #define CV_720_SURFACE ((1280u * 720u * 4u + 0x7FFFu) & ~0x7FFFu)
 extern unsigned long long strlen(const char *);
 extern int strncmp(const char *, const char *, size_t);
+#ifdef _WIN32
 extern int _snprintf(char *, size_t, const char *, ...);
 #define snprintf _snprintf
+#else
+extern int snprintf(char *, size_t, const char *, ...);  // glibc has no _snprintf; the host shim retargets off _WIN32
+#endif
 typedef int OrbisPthread;
 static char g_title_id[16] = "CUSA00001", g_cv_fail_tag[64], g_mem_plan_str[24];
 static size_t g_cv_fail_need, g_cv_fail_free, g_cv_fail_short;
@@ -90,6 +94,7 @@ static size_t dm_avail(size_t al) { return al == 0x200000u ? dm2m : dm64; }
 static size_t np_flex_avail(void) { return flexav; }
 static void STAGE(const char *f, ...) { (void)f; stages++; }
 static void lg(const char *f, ...) { (void)f; }
+static int tail_on(void) { return 0; } static uint64_t tail_find(size_t one) { (void)one; return 0; } static void tail_lost(const char *why) { (void)why; } static int g_tail_scan; __attribute__((unused)) static int g_mem_tight;   /* tail_scan.h, its own test */
 static void np_logf(const char *f, ...) { (void)f; }
 static int vcfg_in_family(const char *a, const char *b) { (void)a; (void)b; return 0; }
 static int np_720_flag(void) { return 1; }                 /* np720 is a beta default */
@@ -308,6 +313,27 @@ int main(void)
     classic_memo_retry_check(); ASSERT(!g_memo_retry && fs_memo_on);
     ASSERT(!mem_pool_step2());   /* an armed pool: no step 2, as before */
     printf("D flag off: OK\n");
+
+    /* D2: BinLoader off: the player is told to turn it on and restart, so the very next start tries the canvas; a second
+       refusal keeps the doubled pause; other reasons and a reachable loader wait as before */
+    for (int k = 0; k < 3; k++) {   /* 0: LOWMEM, no loader; 1: GPU BUSY, no loader; 2: LOWMEM, loader there */
+        g_memo_wait = 1; g_memo_retry = g_np_retry = g_memo_busy_try = 0; g_ph_d_noconn = k != 2; g_sfp.src = 0;
+        classic_memo_write(k == 1 ? "CANVAS GPU BUSY" : "CANVAS LOWMEM", 0x80000000u);
+        ASSERT(strstr(fs_memo, k == 0 ? " left=0 next=8 " : k == 1 ? " left=4 next=4 " : " left=8 next=8 "));
+        ASSERT(g_memo_canvas_next == (k == 0 ? 1 : -1));
+        classic_memo_wait_check(); ASSERT(g_memo_retry == (k == 0 ? 2 : 0));
+        if (k) continue;
+        classic_memo_write("CANVAS LOWMEM", 0x80000000u); ASSERT(strstr(fs_memo, " left=16 next=16 ") && g_memo_canvas_next < 0);
+        g_memo_retry = 0; classic_memo_wait_check(); ASSERT(!g_memo_retry);
+    }
+    /* the own-pool retry of such a memo puts the pause back before the start: a crash in it is not followed by another try */
+    snprintf(g_memo_line, sizeof(g_memo_line), "CANVAS LOWMEM need=0x1 pool=0 left=0 next=8 fmt=0x80000000\n");
+    g_np_fb = sysflex_on = slow_v = sf_pass_v = 1; g_memo_retry = 0; ASSERT(classic_memo_put());
+    classic_memo_retry_check();
+    ASSERT(g_memo_retry == 1 && strstr(fs_memo, " pool=1 left=8 next=8 "));
+    g_np_fb = sysflex_on = slow_v = sf_pass_v = 0;
+    g_ph_d_noconn = 0; g_memo_wait = 0; g_memo_retry = 0;
+    printf("D2 BinLoader off: OK\n");
 
     /* E: memo_retry (pool_fallback off) */
     static const char *const why[2] = { "CANVAS GPU BUSY", "CANVAS LOWMEM" };

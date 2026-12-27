@@ -25,7 +25,7 @@ C = r"""
 #include <string.h>
 #define LOG_DIR "/data/bb_probe"
 #define INJECT_AFTER_FLIPS 120
-typedef struct { int framegen, overlay_only; } fg_config_t;
+typedef struct { int framegen, overlay_only, post_only; } fg_config_t;
 static fg_config_t g_cfg;
 static char g_title_id[16] = "CUSA00001";
 static int g_adapt_early_crashes, g_adapt_oom_fg_off, g_fg_off, g_boot_fg_off;

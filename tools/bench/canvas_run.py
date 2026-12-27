@@ -30,7 +30,7 @@ import numpy as np
 HERE = pathlib.Path(__file__).resolve().parent
 ROOT = HERE.parents[1]
 CANVAS = ROOT / 'classic/canvas'
-WEIGHTS = pathlib.Path('/home/pavel/Desktop/ps/logs/canvas-weights/weights.fp16')
+WEIGHTS = pathlib.Path(os.environ.get('VCFG_CANVAS_WEIGHTS', 'weights.fp16'))
 # classic/source/canvas_plan.h: CV_STEADY_ANCHOR 1, CV_EDGE_HISTORY 1, CV_DEPTH_FG 1, CV_MV_FG 1, CV_PC 1 (+ C2 / tiers),
 # CV_LOWBIT 0, CV_INT8W 0; widths of review23 thin-mid (REPORT_GVCAL.txt)
 SHIPPED_FLAGS = ('--thin-mid', '--stationary', '--edge-history', '--depth-fg', '--mv-fg', '--pcnet')

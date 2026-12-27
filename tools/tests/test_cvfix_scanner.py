@@ -62,8 +62,12 @@ HARNESS = r"""
 #include <stddef.h>
 #include "pm4scan.h"
 extern int printf(const char *, ...);
+#ifdef _WIN32
 extern int _snprintf(char *, size_t, const char *, ...);
 #define snprintf _snprintf
+#else
+extern int snprintf(char *, size_t, const char *, ...);  // glibc has no _snprintf; the host shim retargets off _WIN32
+#endif
 extern size_t strlen(const char *);
 extern void *memset(void *, int, size_t);
 extern void *memcpy(void *, const void *, size_t);

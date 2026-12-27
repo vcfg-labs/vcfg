@@ -33,8 +33,30 @@ T = r"""
 #include <string.h>
 #include <stdlib.h>
 #include <stdio.h>
+#ifdef _WIN32
 __declspec(dllimport) void *VirtualAlloc(void *, size_t, unsigned long, unsigned long);
 __declspec(dllimport) int VirtualProtect(void *, size_t, unsigned long, unsigned long *);
+#else
+#include <sys/mman.h>
+static void *VirtualAlloc(void *addr, size_t n, unsigned long a, unsigned long b) {
+    (void)a; (void)b; (void)addr;
+    void *p = mmap(NULL, n, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    return p == MAP_FAILED ? NULL : p;
+}
+static int VirtualProtect(void *addr, size_t n, unsigned long prot, unsigned long *old) {
+    (void)old;
+    int p;
+    switch (prot) {
+        case 0x01: p = PROT_NONE; break;                       /* PAGE_NOACCESS */
+        case 0x02: p = PROT_READ; break;                        /* PAGE_READONLY */
+        case 0x10: p = PROT_EXEC; break;                        /* PAGE_EXECUTE */
+        case 0x20: p = PROT_EXEC | PROT_READ; break;            /* PAGE_EXECUTE_READ */
+        case 0x40: p = PROT_READ | PROT_WRITE | PROT_EXEC; break; /* PAGE_EXECUTE_READWRITE */
+        default:   p = PROT_READ | PROT_WRITE; break;           /* PAGE_READWRITE and friends */
+    }
+    return mprotect(addr, n, p);
+}
+#endif
 #define VM_PROT_ALL 7
 static int sceKernelMprotect(const void *a, size_t n, int prot) { return 0; }
 @CORE@

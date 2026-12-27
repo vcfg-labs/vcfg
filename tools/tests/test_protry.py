@@ -344,8 +344,9 @@ ss = func(LMAIN, "static void save_settings(App *a)")
 check(ss.count("pro_try_append(buf, sizeof(buf), a->pro_try);") == 2, "D: save_settings writes it to the launcher ini and every config-<CUSA>.ini")
 check(ss.index("pro_try_append") < ss.index('write_all(CFGDIR "/vcfg_launcher.ini"'), "D: before the launcher ini is written")
 tg = func(LMAIN, "static void do_fg_path_cycle(App *a)")
-check("pro_try_strike_name(sp, sizeof(sp), CFGDIR, a->games[i].id);" in tg and 'CFGDIR "/pro_cls-%s.strike"' in tg and
-      tg.count("remove(sp)") == 2 and "save_settings(a);" in tg, "D: PROPATH - the R2 FG PATH change deletes both strike kinds and saves")
+sc = func(LMAIN, "static int pro_strikes_clear(const char *id)")
+check("pro_try_strike_name(sp, sizeof(sp), CFGDIR, id);" in sc and 'CFGDIR "/pro_cls-%s.strike"' in sc and
+      sc.count("remove(sp)") == 2 and "pro_strikes_clear(a->games[i].id)" in tg and "save_settings(a);" in tg, "D: PROPATH - the R2 FG PATH change deletes both strike kinds and saves")
 check("ACT_PRO_TRY_TOGGLE" not in func(LAPP, "int app_input(App *a, uint32_t b)"), "D: PROPATH - L2 no longer mapped on 06 BETA")
 check("ACT_PRO_TRY_TOGGLE" in LAPPH and "int  pro_try;" in LAPPH, "D: app.h keeps its layout (host harness ABI)")
 check("do_pro_try_toggle" not in LMAIN and "TRY ON PS4 PRO" not in LAPP, "D: PROPATH - the L2 item is gone")

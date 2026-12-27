@@ -41,7 +41,9 @@ tools/docker-build/build_all.sh <src> <out> <version> [--regen-shaders llc-22] [
 
 - `<src>` is any VCFG tree (a checkout or a `git worktree`). It is copied to `<out>/.work` and never written.
   `<out>` must be outside `<src>`.
-- `<version>` is the PKG version: file name, `param.sfo` `APP_VER`/`VERSION` and the launcher's app version. Both
+- `<version>` is the PKG version: file name and the launcher's app version. The number in `param.sfo`
+  (`APP_VER`/`VERSION`) comes from `launcher/pkg_versions.txt`: add a line with the next number there
+  before every public PKG. The console's info screen shows that number, not the app's version. Both
   plugins take their version from the tree's `VERSION` file, as the official scripts do; `build_inner.sh` prints a
   `WARN` when the two differ.
 - `--regen-shaders llc-22` regenerates `classic/source/shaders.h` in the work copy before compiling and records in

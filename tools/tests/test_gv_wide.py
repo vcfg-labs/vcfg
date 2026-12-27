@@ -19,11 +19,12 @@ D. canvas (F4 first: against d092dc3 only the code of the pcnet kernels that rea
 """
 import hashlib
 import json
-import os
 import pathlib
 import re
 import subprocess
 import sys
+
+import history_files
 
 ROOT = pathlib.Path(__file__).resolve().parents[2]
 cfg = json.loads((ROOT / "config.json").read_text(encoding="utf-8"))
@@ -34,11 +35,7 @@ BASE = "3121338"   # the merge the console build 3d21df9c comes from
 
 
 def git_show(path: str, rev: str = BASE) -> str:
-    # the base files come from git: this checkout, or VCFG_GIT_DIR when the tree is a 'git archive' export
-    repo = os.environ.get("VCFG_GIT_DIR", str(ROOT))
-    r = subprocess.run(["git", "-C", repo, "show", f"{rev}:{path}"], capture_output=True, text=True, encoding="utf-8")
-    assert r.returncode == 0, f"git show {rev}:{path} in {repo} failed (an export? set VCFG_GIT_DIR): {r.stderr.strip()}"
-    return r.stdout
+    return history_files.text(rev, path)
 
 
 def between(text: str, start: str, end: str) -> str:

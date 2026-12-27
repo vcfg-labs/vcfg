@@ -110,7 +110,7 @@ def check_pkg_versions(root, version):
     highest = max((row[1] for row in rows[:found[0]]), default='')
     if number <= highest:
         return [f'{PKG_VERSIONS}: {version} has {number}, it must be higher than {highest}. '
-                'A console installs only a higher number over an older PKG.']
+                'Every public PKG takes the next number.']
     return []
 
 

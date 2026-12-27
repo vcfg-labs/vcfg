@@ -130,6 +130,11 @@ class PassTimestamps(unittest.TestCase):
         self.assertEqual(MAIN_C.count("for (int i = 0; i < 11; i++) *(volatile uint64_t *)(slotb + 0x980 + i * 8) = 0;"), 3)
         self.assertNotIn("for (int i = 0; i < 8; i++) *(volatile uint64_t *)(slotb + 0x980 + i * 8) = 0;", MAIN_C)
 
+    def test_flip_wait_is_not_in_pcopy8(self):
+        self.assertIn("g_pp_split[2] += (pc_wait && pct[0] >= t2[7] && pct[1] <= t2[6]) ? pc - pc_wait : pc;", MAIN_C)
+        self.assertIn('lgd("PCOPY flip wait ms: avg %.2f max %.2f (frames %u), not in pcopy8\\n"', MAIN_C)
+        self.assertRegex(MAIN_C, r"\n +ts\[0\] = 0;[^\n]*\n +pct\[0\] = 0;")   # a sample counts once
+
     def test_log_line_keeps_the_old_prefix(self):
         self.assertIn('"PASSES split ms: warp8 %.2f rcas8+osd %.2f pcopy8 %.2f (frames %u) | rcas8 %.2f rest %.2f | "', MAIN_C)
         self.assertIn('"G2 frames %u: osd+wait %.2f phase8+warp8 %.2f rcas8+osd %.2f\\n"', MAIN_C)

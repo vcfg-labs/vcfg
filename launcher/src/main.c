@@ -25,11 +25,13 @@
 #include <orbis/Sysmodule.h>
 #include <orbis/SystemService.h>
 #include "app.h"
+#include "icon_fit.h"
 #include "update_keys.h"
 #if VCFG_ENABLE_SELF_UPDATE
 #include "update_client.h"
 #endif
 #include "../../overlay/menu_combo.h"
+#include "../../overlay/other_fg.h"
 #include "../../overlay/title_families.h"
 #include "../../overlay/vo_mode_hfr.h"
 #include <GoldHEN.h>
@@ -147,8 +149,9 @@ static const Supported *sup_for_title(const char *id)
     for (int i = 0; i < NSUP; i++) if (!strcmp(fam, k_sup[i].id)) return &k_sup[i];
     return NULL;
 }
-#define MAPMAX 1024  // plugins.ini sections we manage: the verified table + regional aliases + every game in the list (App.games)
+#define MAPMAX 2048  // plugins.ini sections we manage: the verified table + regional aliases + every game in the list (App.games)
 #define ENGFILE CFGDIR "/vcfg_engines.ini"   // the player's engine choice per game: CUSAxxxxx=<SEL_*>, AUTO not written
+#define FGPFILE CFGDIR "/vcfg_fgpaths.ini"   // the player's FG path per game: CUSAxxxxx=<FGS_*>, FGS_GLOBAL not written
 #define BUFFILE CFGDIR "/vcfg_buffers.ini"   // the player's buffer mode choice per game: CUSAxxxxx=<BUF_*>, AUTO not written
 static const char *prx_of(int engine)
 {
@@ -167,6 +170,9 @@ static int hz_sanitize(int h) { return (h == 100 || h == 120) ? h : 60; }
 static int mult_sanitize(int m) { return (m >= 3 && m <= MULT_AUTO) ? m : 2; }
 static int fg_ver_sanitize(int v) { return v == 2 ? 2 : 1; }
 static int ov_only(const App *a, const Game *g) { return a->overlay_only && g && !g->testing && !g->s.fg && g->s.overlay > 0; }
+// "With FG off" on SHARPEN: a game with FG off and Sharpness or Anti-aliasing on stays mapped too, and its file says post_only=1:
+// the plugin sharpens the game's own frame. It includes OVERLAY ONLY, so the row sets both keys.
+static int post_only(const App *a, const Game *g) { return a->post_only && g && !g->testing && !g->s.fg && (g->s.sharp > 0 || g->s.enhance > 0); }
 // The same without the counter: the output rate, or FG switched off in the game's own menu (config-<TITLE>.ini as the plugin saves it,
 // MENU_SAVED, or menu_off=1 once the app has rewritten it). Without the plugin that menu would be gone, and with it the way back.
 // Switched off here, in the app, the game is taken out of plugins.ini as ever.
@@ -333,6 +339,7 @@ static void layout_snapshot(void)
 
 static void load_meta(Game *g)
 {
+    static size_t icon_held;   // bytes of all icons so far: they are never freed
     char p[160]; size_t n = 0; unsigned char *b = NULL;
     for (int r = 0; r < NROOT && !b; r++) {
         snprintf(p, sizeof(p), "%s/user/appmeta/%s/param.sfo", k_roots[r], g->id); b = read_all(p, &n);
@@ -348,15 +355,26 @@ static void load_meta(Game *g)
         snprintf(p, sizeof(p), "%s/user/patch/%s/sce_sys/param.sfo", k_roots[r], g->id);
         if ((b = read_all(p, &n))) { sfo_str(b, n, "APP_VER", g->version, sizeof(g->version)); free(b); break; }
     }
-    for (int r = 0; r < NROOT && !g->icon; r++) {
-        for (int t = 0; t < (int)(sizeof(k_icon_tpl) / sizeof(k_icon_tpl[0])) && !g->icon; t++) {
+    int no_room = 0;   // an icon file exists, but the icons already take all the memory they may
+    for (int r = 0; r < NROOT && !g->icon && !no_room; r++) {
+        for (int t = 0; t < (int)(sizeof(k_icon_tpl) / sizeof(k_icon_tpl[0])) && !g->icon && !no_room; t++) {
             if (r && strstr(k_icon_tpl[t], "system_data")) continue;     // internal only
             snprintf(p, sizeof(p), k_icon_tpl[t], k_roots[r], g->id);
+            if (!icon_room(icon_held)) {   // the file still says that the game is installed
+                FILE *f = fopen(p, "rb");
+                if (f) { fclose(f); g->installed = no_room = 1; }
+                continue;
+            }
             int w, h, ch; unsigned char *img = stbi_load(p, &w, &h, &ch, 4);
-            if (img) { g->icon = img; g->iw = w; g->ih = h; g->installed = 1; vlog("game %s icon from %s\n", g->id, p); }
+            if (!img) continue;
+            g->installed = 1;
+            g->icon = icon_take(img, &w, &h, &icon_held);
+            if (g->icon) { g->iw = w; g->ih = h; vlog("game %s icon from %s\n", g->id, p); }
+            else no_room = 1;
         }
     }
-    if (!g->icon) {   // no picture anywhere: record the folder layout for the log (load_meta runs once per title)
+    if (no_room) vlog("game %s icon left out: %zu MB of icons held\n", g->id, icon_held >> 20);
+    else if (!g->icon) {   // no picture anywhere: record the folder layout for the log (load_meta runs once per title)
         for (int r = 0; r < NROOT; r++) {
             char d[160];
             snprintf(d, sizeof(d), "%s/user", k_roots[r]); vlog_dir(d);
@@ -478,7 +496,7 @@ static size_t opt_append(char *buf, size_t cap, const GameOpt *o)
 /* end game opt core */
 /* keep rest core */
 // Every other key of the old file (mode, upscale_factor, a row a newer plugin added, ...) is carried as written: the app
-// rewrites only what it has a row for. Not carried: what the app leaves out on purpose (overlay_only, menu_off) and
+// rewrites only what it has a row for. Not carried: what the app leaves out on purpose (overlay_only, post_only, menu_off) and
 // upscale, the plugin's second name for enhance.
 static int ini_line_key(const char *p, const char *e, char *key, size_t cap, const char **val)
 {
@@ -512,7 +530,7 @@ static size_t keep_rest_append(char *buf, size_t cap, const char *old)
     for (const char *p = old; *p; ) {
         const char *e = p; while (*e && *e != '\r' && *e != '\n') e++;
         char k[32]; const char *v;
-        if (ini_line_key(p, e, k, sizeof(k), &v) && strcmp(k, "overlay_only") && strcmp(k, "menu_off") && strcmp(k, "upscale") &&
+        if (ini_line_key(p, e, k, sizeof(k), &v) && strcmp(k, "overlay_only") && strcmp(k, "post_only") && strcmp(k, "menu_off") && strcmp(k, "upscale") &&
             !ini_has_key(buf, n0, k)) {
             const char *ve = e; while (ve > v && (ve[-1] == ' ' || ve[-1] == '\t')) ve--;
             size_t need = strlen(k) + (size_t)(ve - v) + 2u;
@@ -574,7 +592,8 @@ static int pro_try_strike_name(char *out, size_t cap, const char *dir, const cha
 }
 // ENGSEL (2026-11-29): the FG path, 06 BETA, R2: 0 AUTO, 1 NEW, 2 CLASSIC 2.36. Kept in vcfg_launcher.ini (fg_path, absent
 // or any other value = AUTO) and written into every config-<CUSA>.ini as fg_path=N; the plugin reads it once at the
-// game start (classic/source/fgpath.h). One value for all games: the launcher has no per-game row for it.
+// game start (classic/source/fgpath.h). A game's own choice (01 GAMES, FG path) wins; it is kept in FGPFILE, because the config files
+// have always held the value of 06 BETA and cannot tell which one the player chose.
 static int fg_path_from_ini(const char *t) { int v = ini_int(t ? t : "", "fg_path", 0); return (v == 1 || v == 2) ? v : 0; }
 static size_t fg_path_append(char *buf, size_t cap, int v)
 {
@@ -767,7 +786,7 @@ static int is_tp_prx_name(const char *name)
         !strncmp(name, "bb_probe", 8) || !strncmp(name, "GoldHEN", 7) ||
         !strcmp(name, "eboot.bin") || !strcmp(name, "PS4Util.prx") ||
         !strcmp(name, "Il2CppUserAssemblies.prx") || !strcmp(name, "MonoAssembliesPS4.prx") ||
-        !strcmp(name, "fullgame.prx") || !strcmp(name, "gnmscale_plugin.prx") ||
+        !strcmp(name, "fullgame.prx") || other_fg_prx(name) ||
         !strcmp(name, "gs_resident_plugin.prx") || !strcmp(name, "steamnetworkingsockets.prx") ||
         !strcmp(name, "Party.prx") || !strcmp(name, "logiWheel.prx") ||
         !strncmp(name, "EOSSDK", 6) || !strncmp(name, "libfmod", 7) || !strncmp(name, "libAk", 5))
@@ -1533,7 +1552,9 @@ static void refresh_dev_status(Game *g)
         DevVerdict v = dev_verdict(&vi);
         d->has_crash = v.crash_live;
         d->dv_state = v.state;
-        d->can_retry = v.can_retry || menu_row_gave_up(g->id);
+        // the plugin's low-memory notice sends the player to R3 RETRY: a refused canvas (classic-<id>.auto) is something to forget too
+        snprintf(path, sizeof(path), CFGDIR "/classic-%s.auto", g->id);
+        d->can_retry = v.can_retry || menu_row_gave_up(g->id) || file_exists(path);
         if (v.state == DV_NEWVER) {
             char old[64];
             snprintf(old, sizeof(old), "%s", d->diag_cause);
@@ -1602,6 +1623,7 @@ static void load_settings(App *a)
                               fg_ver_sanitize(ini_int(t, "fg_ver", 0)), hz_sanitize(ini_int(t, "target_hz", 60)), mult_sanitize(ini_int(t, "fg_mult", 2)) };
     a->overlay_pos = ini_int(t, "overlay_pos", 4); a->overlay_opacity = ini_int(t, "overlay_opacity", 80);
     a->overlay_only = ini_int(t, "overlay_only", 0) != 0;
+    a->post_only = ini_int(t, "post_only", 0) != 0;
     a->menu_combo = menu_combo_sanitize((uint32_t)ini_int(t, "menu_combo", (int)MENU_COMBO_DEFAULT));   // preset or recorded mask, else L3 + R3
     a->dark_theme = ini_int(t, "dark_theme", 1);
     a->pro_try = pro_try_from_ini(t);   // PROTRY switch (06 BETA, L2)
@@ -1665,6 +1687,12 @@ static void load_settings(App *a)
         a->games[i].buf_sel = (v >= 0 && v < BUF_COUNT) ? v : BUF_AUTO;
     }
     free(bf);
+    unsigned char *fp = read_all(FGPFILE, &n);
+    for (int i = 0; i < a->ngames; i++) {
+        int v = fp ? ini_int((const char *)fp, a->games[i].id, FGS_GLOBAL) : FGS_GLOBAL;
+        a->games[i].fgp_sel = (v >= 0 && v < FGS_COUNT) ? v : FGS_GLOBAL;
+    }
+    free(fp);
     for (int i = 0; i < a->ngames; i++) {
         Game *g = &a->games[i]; g->menu_off = 0; g->s = a->defaults; if (testing_blocks(g->testing)) g->s.fg = 0; if (!g->s.fg) g->s.target_hz = 60;
         memset(&g->dev, 0, sizeof(g->dev));
@@ -1733,18 +1761,30 @@ static void load_settings(App *a)
 // SLIM (owner, 2026-11-18; second review, B): the five options the app no longer offers are written as off, whatever
 // an old vcfg_launcher.ini / config file brought in - CROSS on Defaults, the advisor's R2 and a plain overlay change
 // all save the whole profile, and the bundled new-engine plugin reads preset / sharp / enhance from that file itself.
-static void settings_slim(Settings *s)
+// post: "With FG off" is on SHARPEN, which keeps Sharpness and Anti-aliasing where frame generation is off (main.c cfg_slim).
+static void settings_slim(Settings *s, int post)
 {
-    s->preset = 0; s->sharp = 0; s->enhance = 0; s->b30 = 0; s->shq = 0;
+    s->preset = 0; s->b30 = 0; s->shq = 0;
+    if (!post || s->fg) { s->sharp = 0; s->enhance = 0; }
     s->fg_ver = fg_ver_sanitize(s->fg_ver);
     s->target_hz = hz_sanitize(s->target_hz);
     s->fg_mult = mult_sanitize(s->fg_mult);
 }
+// The PS4 Pro strikes of a game (canvas pro_try-, classic pro_cls-). Returns the number of files removed.
+static int pro_strikes_clear(const char *id)
+{
+    char sp[128]; int n = 0;
+    pro_try_strike_name(sp, sizeof(sp), CFGDIR, id);
+    if (file_exists(sp) && remove(sp) == 0) n++;
+    snprintf(sp, sizeof(sp), CFGDIR "/pro_cls-%s.strike", id);
+    if (file_exists(sp) && remove(sp) == 0) n++;
+    return n;
+}
 static void save_settings(App *a)
 {
     char buf[2048], path[96];
-    settings_slim(&a->defaults);
-    for (int i = 0; i < a->ngames; i++) settings_slim(&a->games[i].s);
+    settings_slim(&a->defaults, a->post_only);
+    for (int i = 0; i < a->ngames; i++) settings_slim(&a->games[i].s, a->post_only);
     if (file_exists(CFGDIR "/vcfg_off")) {
         a->turned_off = 1;
         snprintf(a->status, sizeof(a->status), "VCFG IS TURNED OFF - PRESS CROSS ON 04 PLUGIN TO ENABLE");
@@ -1757,12 +1797,12 @@ static void save_settings(App *a)
     snprintf(buf, sizeof(buf),
              "fg=%d\npreset=%d\nsharp=%d\nenhance=%d\noverlay=%d\nbelow30=%d\nshallow_queue=%d\n"
              "fg_ver=%d\ntarget_hz=%d\nfg_mult=%d\n"
-             "overlay_pos=%d\noverlay_opacity=%d\noverlay_only=%d\nmenu_combo=%u\n"
+             "overlay_pos=%d\noverlay_opacity=%d\noverlay_only=%d\npost_only=%d\nmenu_combo=%u\n"
              "dark_theme=%d\nauto_send=%d\ntelemetry_host=%s\ntelemetry_port=%d\n"
              "update_never_check=%d\nupdate_host=%s\nupdate_port=%d\nupdate_path=%s\n",
              a->defaults.fg, a->defaults.preset, a->defaults.sharp, a->defaults.enhance, a->defaults.overlay,
              a->defaults.b30, a->defaults.shq, a->defaults.fg_ver, a->defaults.target_hz, a->defaults.fg_mult,
-             a->overlay_pos, a->overlay_opacity, a->overlay_only ? 1 : 0, combo, a->dark_theme,
+             a->overlay_pos, a->overlay_opacity, a->overlay_only ? 1 : 0, a->post_only ? 1 : 0, combo, a->dark_theme,
              a->net_telemetry, a->telemetry_host, a->telemetry_port > 0 ? a->telemetry_port : 8765,
              a->update_never_check ? 1 : 0,
              a->update_host[0] ? a->update_host : "62.60.230.108",
@@ -1791,6 +1831,13 @@ static void save_settings(App *a)
                 bn += (size_t)snprintf(bb + bn, sizeof(bb) - bn, "%s=%d\n", a->games[i].id, a->games[i].buf_sel);
         if (bn) write_all(BUFFILE, bb, bn); else remove(BUFFILE);
     }
+    {
+        static char fb[MAPMAX * 16]; size_t fn = 0;
+        for (int i = 0; i < a->ngames; i++)
+            if (a->games[i].fgp_sel != FGS_GLOBAL && fn + 16 < sizeof(fb))
+                fn += (size_t)snprintf(fb + fn, sizeof(fb) - fn, "%s=%d\n", a->games[i].id, a->games[i].fgp_sel);
+        if (fn) write_all(FGPFILE, fb, fn); else remove(FGPFILE);
+    }
     for (int i = 0; i < a->ngames; i++) {
         Game *g = &a->games[i]; Settings *s = &g->s; DevCfg *d = &g->dev;
         if (!g->installed) continue;
@@ -1799,7 +1846,7 @@ static void save_settings(App *a)
                      s->fg, s->preset, s->sharp, s->enhance, s->overlay, a->overlay_opacity, combo, s->fg_ver, s->target_hz, s->fg_mult);
             write_all(CFGDIR "/vcfg.ini", buf, strlen(buf));
         }
-        if (!uses_vcfg_ini(g) || ov_only(a, g) || hz_only(g)) {   // overlay/hz-only also writes config-<TITLE>.ini for the classic engine
+        if (!uses_vcfg_ini(g) || ov_only(a, g) || post_only(a, g) || hz_only(g)) {   // overlay/hz-only also writes config-<TITLE>.ini for the classic engine
             int bmode = game_buf(g);
             int pcopy = d->manual_mode ? ((g->buf_sel == BUF_2BUF) ? 1 : (g->buf_sel == BUF_STD) ? 2 : 0) : 0;
             int sm = d->manual_mode ? d->shave_mode : 0;
@@ -1831,7 +1878,9 @@ static void save_settings(App *a)
                      d->manual_mode, bmode == BUF_2BUF, pcopy, sm, rm, po, pm, lk, ti, s->b30, s->shq,
                      s->fg_ver, s->target_hz, s->fg_mult);
             pro_try_append(buf, sizeof(buf), a->pro_try);   // PROTRY: the plugin reads pro_try from this file
-            fg_path_append(buf, sizeof(buf), a->fg_path);   // ENGSEL: and fg_path
+            const int fgp = game_fg_path(a, g);
+            fg_path_append(buf, sizeof(buf), fgp);   // ENGSEL: and fg_path
+            if (cb && fg_path_from_ini((const char *)cb) != fgp) pro_strikes_clear(g->id);   // a new choice starts fresh, as R2 on 06 BETA
             drop_opt_keys((char *)cb, g->opt.changed);   // the rows moved in the app: the new value only
             opt_append(buf, sizeof(buf), &g->opt);
             keep_keys_append(buf, sizeof(buf), (const char *)cb);
@@ -1840,6 +1889,7 @@ static void save_settings(App *a)
             const int turned_on = s->fg && cb && !ini_int((const char *)cb, "framegen", 1);
             free(cb);
             if (ov_only(a, g)) { size_t bl = strlen(buf); snprintf(buf + bl, sizeof(buf) - bl, "overlay_only=1\n"); }
+            if (post_only(a, g)) { size_t bl = strlen(buf); snprintf(buf + bl, sizeof(buf) - bl, "post_only=1\n"); }
             if (!s->fg && g->menu_off) { size_t bl = strlen(buf); snprintf(buf + bl, sizeof(buf) - bl, "menu_off=%d\n", g->menu_off); }   // for the app's next start; the plugin does not read it
             write_all(path, buf, strlen(buf));
             snprintf(path, sizeof(path), CFGDIR "/tile_%s", g->id);
@@ -2036,7 +2086,7 @@ static void build_map(const App *a)
         if (dup) continue;
         Map *m = &g_map[g_nmap++]; snprintf(m->id, sizeof(m->id), "%s", k_sup[t].id);
         const Game *g = find_game(a, k_sup[t].id);   // the player's engine choice, if the game is listed
-        m->prx = testing_blocks(k_sup[t].testing) ? NULL : (ov_only(a, g) || hz_only(g)) ? ov_prx(g) : (g && !g->s.fg) ? NULL : g ? prx_of(game_engine(g)) : k_sup[t].prx;
+        m->prx = testing_blocks(k_sup[t].testing) ? NULL : (ov_only(a, g) || post_only(a, g) || hz_only(g)) ? ov_prx(g) : (g && !g->s.fg) ? NULL : g ? prx_of(game_engine(g)) : k_sup[t].prx;
         m->why = testing_blocks(k_sup[t].testing) ? "testing" : "fg off";
     }
     for (unsigned ai = 0; ai < sizeof(k_vcfg_title_aliases) / sizeof(k_vcfg_title_aliases[0]) && g_nmap < MAPMAX; ai++) {
@@ -2050,7 +2100,7 @@ static void build_map(const App *a)
         Map *m = &g_map[g_nmap++]; snprintf(m->id, sizeof(m->id), "%s", id);
         const Game *g = find_game(a, id);
         if (!g) g = find_game(a, sup->id);
-        m->prx = testing_blocks(sup->testing) ? NULL : (ov_only(a, g) || hz_only(g)) ? ov_prx(g) : (g && !g->s.fg) ? NULL : g ? prx_of(game_engine(g)) : sup->prx;
+        m->prx = testing_blocks(sup->testing) ? NULL : (ov_only(a, g) || post_only(a, g) || hz_only(g)) ? ov_prx(g) : (g && !g->s.fg) ? NULL : g ? prx_of(game_engine(g)) : sup->prx;
         m->why = testing_blocks(sup->testing) ? "testing" : "fg off";
     }
     for (int i = 0; i < a->ngames && g_nmap < MAPMAX; i++) {
@@ -2060,7 +2110,7 @@ static void build_map(const App *a)
         for (int k = 0; k < g_nmap; k++) if (!strcmp(g_map[k].id, g->id)) { dup = 1; break; }
         if (dup) continue;
         Map *m = &g_map[g_nmap++]; snprintf(m->id, sizeof(m->id), "%s", g->id);
-        m->prx = (!testing_blocks(g->testing) && g->s.fg) ? prx_of(game_engine(g)) : (ov_only(a, g) || hz_only(g)) ? ov_prx(g) : NULL;
+        m->prx = (!testing_blocks(g->testing) && g->s.fg) ? prx_of(game_engine(g)) : (ov_only(a, g) || post_only(a, g) || hz_only(g)) ? ov_prx(g) : NULL;
         m->why = testing_blocks(g->testing) ? "testing" : "fg off";
     }
 }
@@ -2649,6 +2699,7 @@ static void do_clean(App *a)
         Game *g = &a->games[i];
         g->eng_sel = SEL_AUTO;
         g->buf_sel = BUF_AUTO;
+        g->fgp_sel = FGS_GLOBAL;
         memset(&g->dev, 0, sizeof(g->dev));
         g->opt = GAMEOPT_DEFAULT; g->menu_off = 0;
         g->s = a->defaults;
@@ -2668,7 +2719,7 @@ static uint64_t exp_sig(const App *a)
         for (const char *c = a->games[i].id; *c; c++) { h ^= (uint64_t)(unsigned char)*c; h *= 1099511628211ull; }
         h ^= (uint64_t)(a->games[i].s.fg != 0) + (uint64_t)i * 31u; h *= 1099511628211ull;
         h ^= (uint64_t)a->games[i].eng_sel * 7u + (uint64_t)i * 131u; h *= 1099511628211ull;   // engine choice changes the mapping
-        h ^= (uint64_t)(ov_only(a, &a->games[i]) || hz_only(&a->games[i])) * 13u + (uint64_t)i * 257u; h *= 1099511628211ull;   // overlay/hz-only keeps a FG-off game mapped
+        h ^= (uint64_t)(ov_only(a, &a->games[i]) || post_only(a, &a->games[i]) || hz_only(&a->games[i])) * 13u + (uint64_t)i * 257u; h *= 1099511628211ull;   // overlay/hz-only keeps a FG-off game mapped
     }
     return h;
 }
@@ -3550,11 +3601,12 @@ static void do_report(App *a)
         char p[96]; size_t n = 0; snprintf(p, sizeof(p), PLUG "%s", k_files[i]);
         unsigned char *d = read_all(p, &n); bprintf(&r, "%s %s %zu bytes\n", p, d ? "present" : "MISSING", n); free(d);
     }
-    bfile(&r, "plugins.ini", INI, 64u << 10);
+    bfile(&r, "plugins.ini", INI, 128u << 10);
     bfile(&r, "launcher settings", CFGDIR "/vcfg_launcher.ini", 8u << 10);
     bfile(&r, "new engine settings", CFGDIR "/vcfg.ini", 8u << 10);
-    bfile(&r, "engine choice per game", ENGFILE, 8u << 10);
-    bfile(&r, "buffer choice per game", BUFFILE, 8u << 10);
+    bfile(&r, "engine choice per game", ENGFILE, 16u << 10);
+    bfile(&r, "buffer choice per game", BUFFILE, 16u << 10);
+    bfile(&r, "FG path choice per game", FGPFILE, 16u << 10);
     for (int i = 0; i < a->ngames; i++) {
         char p[96]; snprintf(p, sizeof(p), CFGDIR "/config-%s.ini", a->games[i].id);
         if (file_exists(p)) bfile(&r, "game settings", p, 8u << 10);
@@ -4480,13 +4532,7 @@ static void do_fg_path_cycle(App *a)
 {
     a->fg_path = fg_path_next(a->fg_path);
     int cleared = 0;   // PROPATH: the player's reset - the PS4 Pro strikes (canvas pro_try-, classic pro_cls-) go
-    for (int i = 0; i < a->ngames; i++) {
-        char sp[128];
-        pro_try_strike_name(sp, sizeof(sp), CFGDIR, a->games[i].id);
-        if (file_exists(sp) && remove(sp) == 0) cleared++;
-        snprintf(sp, sizeof(sp), CFGDIR "/pro_cls-%s.strike", a->games[i].id);
-        if (file_exists(sp) && remove(sp) == 0) cleared++;
-    }
+    for (int i = 0; i < a->ngames; i++) cleared += pro_strikes_clear(a->games[i].id);
     if (cleared) vlog("fg_path: %d PS4 Pro strike file(s) removed\n", cleared);
     save_settings(a);
     snprintf(a->status, sizeof(a->status), "FG PATH: %s - FROM THE NEXT GAME START.",
@@ -4657,9 +4703,9 @@ static void upd_health_check(App *a)
     VcfgUpdateEnv env = upd_make_env(a);
     VcfgUpdInfo info;
     if (!vcfg_update_get_info(&env, &info) || !info.is_updated || !info.can_rollback) return;
-    const char *ids[256];
+    static const char *ids[sizeof(a->games) / sizeof(a->games[0])];
     int n = 0;
-    for (int i = 0; i < a->ngames && n < 256; i++) if (a->games[i].installed) ids[n++] = a->games[i].id;
+    for (int i = 0; i < a->ngames; i++) if (a->games[i].installed) ids[n++] = a->games[i].id;
     VcfgUpdHealth h;
     if (!vcfg_update_health(CFGDIR, info.installed_ver, ids, n, &h)) return;
     snprintf(g_upd_health_key, sizeof(g_upd_health_key), "%s %s", info.installed_ver, h.first_bad);
@@ -4936,6 +4982,7 @@ int main(void)
     vlog("pad=%d\n", pad);   // never the user number: it is private (docs/telemetry/session-v1.md "Never sent")
 
     uint32_t *back = malloc((size_t)W * H * 4); Canvas c = { back, W, H, W };
+    if (!back) { vlog("no memory for the screen buffer, %d games listed\n", a->ngames); quit(); }
 #if defined(VCFG_ENABLE_SELF_UPDATE) && VCFG_ENABLE_SELF_UPDATE
     if (!vcfg_update_keys_configured(k_update_pk_primary, k_update_pk_next)) {
         vlog("update startup disabled: unconfigured public key or crypto unavailable\n");

@@ -32,6 +32,7 @@ Exit codes: 0 = every step confirmed; 1 = a step failed (run.json says which); 2
 import argparse
 import ftplib
 import json
+import os
 import re
 import subprocess
 import sys
@@ -61,7 +62,7 @@ def parse_shot_at(spec: str) -> list:
     return sorted(set(out))
 
 
-DEFAULT_ROUTES = "/home/pavel/Desktop/ps/telemetry/routes"
+DEFAULT_ROUTES = os.environ.get("VCFG_ROUTES_DIR", "routes")
 DEV_LINE = "REMOTE: dev build"
 PADHOOK_LINE = "PADHOOK: hooked"
 PAD_HOOK = "pad_hook"

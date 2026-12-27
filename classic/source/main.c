@@ -90,6 +90,7 @@ typedef struct {
     int force_fg;        // 0 = off (default), 1 = FG even on a game that runs a stable native 60 (paced to 30, forcefg core)
     int audio_fix_ini;   // 1 = audio_fix set in config.ini / config-<TITLE>.ini (the user's): wins over the adapt audio_fix_off latch
     int overlay_only;    // 0 = off (default), 1 = with framegen=0 and overlay>0: only the counter overlay, no FG set-up (issue #41)
+    int post_only;       // 0 = off (default), 1 = with framegen=0: sharpness / enhance on the game's own frame, in place (post_on)
     // BETADEF: the post_budget / late_tail / fade_hi of this load (cfg_defaults, then the files); they reach the globals
     // g_post_budget / g_late_tail / g_fade_hi / g_beta_ini_set only through beta_ini_commit, once after the parse
     int beta_ini_set;    // the k_beta_ini keys a config file set (post_budget 1, late_tail 2, fade_hi 4)
@@ -110,6 +111,7 @@ static int g_hooks_installed = 0;
 static volatile fg_config_t g_cfg = { 1, 8, 0, 0 /* SLIM: no sharpening */, 0, 100, 1, 0, 60, 3000, 80, 0, MENU_COMBO_DEFAULT, 0, 0, 0, 0, 0, 0, 0, 0, -1, 0, 0, 0, 0 };
 static fg_config_t g_menu_edit    = { 1, 8, 0, 40, 0, 100, 1, 0, 60, 3000, 80, 0, MENU_COMBO_DEFAULT, 0, 0, 0, 0, 0, 0, 0, 0, -1, 0, 0, 0, 0 };
 static volatile uint32_t g_mem_hibernate_count = 0;
+static volatile uint32_t g_lp_pauses = 0;   // of them by load_pause.h: a loading screen, not a shortage
 static volatile uint32_t g_vout_fg_inited = 0;
 static volatile uint32_t g_injects = 0;
 static uint32_t g_last_adapt_sig = 0;
@@ -144,6 +146,31 @@ static int gv_sub_scr_acq(void)
 static void gv_sub_scr_rel(int slot)
 {
     if (slot >= 0 && slot < 8) __atomic_store_n(&g_sub_scr[slot].busy, 0, __ATOMIC_RELEASE);
+}
+// FLIP64: how many command buffers of the game one flip may carry and still get generated frames and the overlay. Issue
+// #11: a game that sends 47-51 with every flip; beta 2 logs show eight titles with 67-176 (CUSA57220: 83). GV_MAXE stays
+// the limit where we put buffers between the game's own.
+#define FLIP_MAXE 192u
+static int g_flip64_on = 0;   // LOG_DIR/flip64 or the beta default, read once in plugin_load
+static struct {
+    volatile int busy;
+    void *d[FLIP_MAXE + 1u];      // + 1: ours goes behind the game's last one when that holds more than the flip packet
+    uint32_t s[FLIP_MAXE + 1u];
+    void *c[FLIP_MAXE + 1u];
+    uint32_t cs[FLIP_MAXE + 1u];
+} g_flip_big[4];
+#include "flip_stats.h"
+_Static_assert(FLST_BIG == GV_MAXE, "flip_stats.h counts from the first flip that needs the large lists");
+static uint32_t flip_dcb_max(void) { return g_flip64_on ? FLIP_MAXE : GV_MAXE - 1u; }
+static int flip_big_acq(void)
+{
+    for (int i = 0; i < 4; i++)
+        if (!__atomic_exchange_n(&g_flip_big[i].busy, 1, __ATOMIC_ACQUIRE)) return i;
+    return -1;
+}
+static void flip_big_rel(const int *slot)   // cleanup of flip_inner_ex: every way out of the flip gives it back
+{
+    if (*slot >= 0) __atomic_store_n(&g_flip_big[*slot].busy, 0, __ATOMIC_RELEASE);
 }
 static volatile int g_out_hz = 60, g_hz_last_err = 0, g_hz_apply_req = 0;
 #define HZ_ASKED 4      // g_hz_apply_req: the player asks for the output rate in the menu; without it: a start, or another setting
@@ -480,6 +507,8 @@ static int32_t vo_submit_flip_raw(int32_t handle, int32_t index, uint32_t mode, 
 static int g_cc_monev = 0, g_cc_iolazy = 0, g_cc_nospin = 0, g_cc_quiet = 0;
 static int g_cls60 = 0;   // flag file cls60_<CUSA> (cls60.h)
 static int g_cls60_native = 0;   // cls60 gave the game its native 60: VideoOut hears the game's own flip rate until the pairs are back
+static int g_flip_own = 0;       // flip_rate_own: opt-in file LOG_DIR/flip_rate_own
+static int g_fg_inert_rate = 0;  // flip_rate_own: this start makes no generated frames, VideoOut hears the game's own flip rate (flip_own_tick)
 static int g_fast_pace = 0;   // FG Fast pacing (pace_policy.h fast_slots): opt-in file LOG_DIR/fastpace_<TITLE>
 static volatile uint32_t g_cc_lines = 0, g_cc_klog_bytes = 0;   // lines through klog and their bytes (CPU plugin line)
 
@@ -619,6 +648,8 @@ static uint64_t g_ts_pass[4], g_pp[10], g_ts_span = 0, g_ts_span_max = 0;
 static uint64_t g_pp_split[5];   // mode 8, per window: warp8 t2[4]..t2[5], rcas8+osd t2[5]..t2[7], pcopy8 t2[7]..t2[6],
                                  // rcas8 of the 1st mid t2[5]..t2[8], the rest (osd, 2nd mid) t2[8]..t2[7]
 static uint32_t g_pp_split_n = 0;
+static uint64_t g_pc_wait_sum = 0, g_pc_wait_max = 0;   // the present copy's wait for the flip (late_tail.h PC_TS_OFF), taken out of pcopy8
+static uint32_t g_pc_wait_n = 0;
 static uint64_t g_pp_g2[3];      // 2nd generated frame (two_mids): osd + flip wait t2[8]..t2[9], phase8 + warp8 t2[9]..t2[10],
 static uint32_t g_pp_g2_n = 0;   // rcas8 + osd t2[10]..t2[7]; frames that had it
 static uint32_t g_ts_span_n = 0;
@@ -679,6 +710,14 @@ static void *g_cv_hist;
 static long g_cv_hist_phys;
 static size_t g_cv_hist_sz;
 static uint64_t g_cv_np_scan;   /* poolbig: our scanout in the pool (NP_FIT_SCAN), 0 = not */
+static int tail_on(void);         /* tail_scan.h: our picture behind the title's own display buffer */
+static uint64_t tail_find(size_t one);
+static void tail_lost(const char *why);
+static uint64_t br_find(size_t one);   /* borrow.h: an idle display buffer of the title */
+static int br_refused(int32_t rc);
+static int g_tail_scan;
+#define PICTURE_NOT_OURS g_np_mem   /* debug_hooks.h reads both */
+#define TAIL_SCAN_ON g_tail_scan
 static int g_np_mem;             /* poolbig: the registered scanout is g_cv_np_scan (never ours to unmap or release) */
 static int g_ups_pool_want;      /* UPSCALE front, SHARED (upscale.h): our buffers are in FlexibleMemory (off: flag ups_pool = 0) */
 static uint64_t g_ups_pool_va;   /* 8 MB of the pool for it, 0 = none; once per launch */
@@ -902,6 +941,21 @@ static inline void fgs_note(uint32_t why)
     __atomic_store_n(&g_fgs_why, why, __ATOMIC_RELAXED);
     __atomic_add_fetch(&g_fgs_noted, 1u, __ATOMIC_RELAXED);
 }
+// 1 the first time this reason lets a frame through on this flip path (vout 0: SubmitAndFlip, 1: SubmitFlip)
+static int fgs_pass_first(uint32_t why, int vout)
+{
+    static uint64_t said[2];
+    _Static_assert(FGW_N <= 64, "one bit per reason");
+    const uint64_t bit = 1ull << why;
+    return !(__atomic_load_n(&said[vout], __ATOMIC_RELAXED) & bit) && !(__atomic_fetch_or(&said[vout], bit, __ATOMIC_RELAXED) & bit);
+}
+// A flip hook lets the game's frame through without generation or overlay: note the reason, say it once
+static void fgs_pass(uint32_t why, int vout, const char *what)
+{
+    fgs_note(why);
+    if (fgs_pass_first(why, vout))
+        lg("fallback (%s): %s: %s -> the game's frame goes out unchanged\n", vout ? "SubmitFlip" : "SubmitAndFlip", fgs_why_name(why), what);
+}
 
 // FTRACE (pace_policy.h): one 3 x 32-bit record per real frame, only while the debug log is on. The hook writes the
 // hand-over / submit / own time, the monitor adds the time on screen and the vblanks held, the io thread prints them.
@@ -950,6 +1004,16 @@ static inline void __attribute__((unused)) scan_lin_forget_pre_mem(void)
 }
 #define VCFG_HAS_SCAN_LIN_FORGET_PRE_MEM 1
 
+static void ef_game_dm(size_t len);   // early_first.h
+static size_t ef_keep(long s, long e, size_t len, size_t align);
+static void ef_valve_ran(size_t had, size_t len);
+#define EF_GAME_DM(len) ef_game_dm(len)
+#define EF_KEEP(s, e, len, al) ef_keep(s, e, len, al)
+#define EF_VALVE_RAN(had, len) ef_valve_ran(had, len)
+static int gfl_free_for(long s, long e, size_t len, size_t align, int bundle);   // gf_ladder.h
+static void gfl_result(size_t len, int type, int32_t r);
+#define GFL_FREE_FOR(s, e, len, al, bundle) gfl_free_for(s, e, len, al, bundle)
+#define GFL_RESULT(len, type, r) gfl_result(len, type, r)
 #define FLEX_GPU_MAX 8
 #ifndef VCFG_HAS_RESET_MBUF_ON_EARLY_RELEASE
 static inline void __attribute__((unused)) reset_mbuf_on_early_release(void) {}
@@ -1699,7 +1763,10 @@ static int try_recover_hibernated_work_at(uint32_t cur_flips)
 #endif
         g_mbuf_state = -1; g_mid1080 = 0;
     }
-    if (g_mbuf_state < 0) return 0;
+    if (g_mbuf_state < 0) {   // native for the session: FG cannot come back, and a closed gate would hide the menu, OSD and sharpening
+        __atomic_store_n(&g_mem_hibernating, 0, __ATOMIC_RELEASE);
+        return 0;
+    }
     if (g_pre_work) {
         g_work = (uint8_t *)g_pre_work;
         pyr_cache_invalidate();
@@ -2287,7 +2354,7 @@ static int menu_gv_canvas(void)   // the row "Game vectors" is the canvas settin
 {
     return g_canvas_mode || fg_next_start();
 }
-static volatile int g_vov_state;   // 0 not tried, 2 allocating, 1 ready, -1 no memory
+static volatile int g_vov_state;   // 0 not tried, 2 allocating, 1 ready, -1 no memory (until the next hold of the menu's buttons)
 static volatile int g_vov_req;     // canvas mode: submit/pad thread asks io_thread to run vov_ready() off the submit path
 static const uint8_t *g_vov_pal, *g_vov_pix;
 static char g_vov_title[48];
@@ -2359,8 +2426,10 @@ static int vov_ready(void)
         return 0;
     }
     if (!mem) {
+        static int s_nomem_logged;
         __atomic_store_n(&g_vov_state, -1, __ATOMIC_RELEASE);
-        lg("overlay: no memory, menu disabled\n");
+        if (!__atomic_exchange_n(&s_nomem_logged, 1, __ATOMIC_RELAXED))
+            lg("overlay: no memory, asked again when the menu is asked for\n");
         return 0;
     }
     vov_init_size((uint8_t *)mem, vsz);
@@ -2382,6 +2451,31 @@ static int cv_osd_want(void)
 static int osd_fits(void)   // a picture the overlay can be drawn on
 {
     return g_fmt_supported && g_bw >= 640u && g_bh >= 360u && g_bw <= 3840u && g_bh <= 2160u;
+}
+// post_only: a start without frame generation sharpens the game's own frame in place, on the path the overlay takes (osd_only).
+// Off after two early crashes too, which is what heals a title in a release build, where BETAHEAL does not run.
+static int g_post_ok = 0;   // plugin_load: the gate LOG_DIR/post_only, "0" = off, off on a healed title
+static int post_on(void)
+{
+    return g_cfg.post_only && g_post_ok && g_boot_fg_off == 1 && !g_safe_never && !adapt_fg_forced_off() && osd_alone() &&
+           (g_cfg.sharpness > 0 || g_cfg.upscale > 0);
+}
+// Ask for the GPU block on one frame in 600 and at most ten times: every refused allocation writes to the log.
+static int post_try(void)
+{
+    static uint32_t frames;
+    return post_on() && frames < 6000u && frames++ % 600u == 0;
+}
+// 1: post_only is on and this frame cannot be sharpened (said once per reason). A list of more than GV_MAXE - 2 command
+// buffers (count, 0 on SubmitFlip) stays the game's own; the visible overlay still draws there, as without post_only.
+static int post_stop(int vout, uint32_t count)
+{
+    if (!post_on()) return 0;
+    const uint32_t why = !g_fmt_supported ? FGW_FORMAT : !osd_fits() ? FGW_RESOLUTION
+                         : __atomic_load_n(&g_gpu_state, __ATOMIC_ACQUIRE) != 1 ? FGW_GPU_NOT_READY : !g_sh8_ok ? FGW_SHADER
+                         : count > GV_MAXE - 2u && !cv_osd_want() ? FGW_TOO_MANY_DCB : FGW_NONE;
+    if (why) fgs_pass(why, vout, why == FGW_GPU_NOT_READY ? "post_only: no memory for the GPU block" : "post_only: not sharpened");
+    return why != FGW_NONE;
 }
 static int cv_osd_pipeline_ok(void)
 {
@@ -2426,7 +2520,9 @@ static int cv_menu_can_open(int *waiting_out)
     }
     int vs = __atomic_load_n(&g_vov_state, __ATOMIC_ACQUIRE);
     if (vs == 1) return 1;
-    if (vs < 0) return 0;
+    // Not for good: the counter or a message may have failed while the game was loading. One new try per hold of the buttons, never
+    // per frame: every failed allocation writes klog + STAGE.
+    if (vs < 0) (void)__atomic_compare_exchange_n(&g_vov_state, &vs, 0, 0, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE);
     if (vs == 2) { if (waiting_out) *waiting_out = 1; return 0; }
     return vov_ready();
 }
@@ -2528,6 +2624,7 @@ static void osd_build_slot(uint8_t *osd_mem, uint32_t *xy_out, uint32_t *wh_out,
         // inert gets its live state (ACTIVE / READY / INERT / LIMITED) and, when selected, its reason in the header line.
         OptState os; opt_state_now(&c, &os);
         int vis[OPT_ROW_N], nvis = opt_menu_rows_cv(c.framegen, c.preset, c.fps_lock, g_canvas_mode, vis);
+        nvis = opt_menu_add_post(vis, nvis, os.post);
         nvis = opt_menu_add_render(vis, nvis, os.rm);
         nvis = opt_menu_add_uncap(vis, nvis, os.uc);
 #ifdef OPT_ROW_UPSCALER
@@ -3338,14 +3435,20 @@ static uint32_t build_dcb_flow8(uint32_t *p0, uint64_t P, uint64_t C, uint64_t M
     else { SET_PASS(g_sh8_off[5], WARP8_RSRC1, WARP8_RSRC2); }
     DISPATCH(wwx, wwy);
     PASS_BARRIER(); TS2(5);
+    // The present copy waits until its display buffer has left the screen. That wait is not GPU load, so it is timed apart.
+    for (int i = 0; i < 2; i++) *(volatile uint64_t *)(slotb + PC_TS_OFF + i * 8) = 0;
+#define PC_TS(off) do { uint64_t ap_ = (uint64_t)(uintptr_t)(slotb + (off)); \
+        *p++ = PKT3(0x47, 5, 0); *p++ = 0x00000528; *p++ = (uint32_t)ap_; *p++ = 0x60000000u | ((uint32_t)(ap_ >> 32) & 0xFFFFu); *p++ = 0; *p++ = 0; } while (0)
 #define EMIT_PCOPY8() do { \
         uint32_t *tb3 = (uint32_t *)(slotb + OSD_SLOT_OFF);   /* old text-grid OSD area, unused since the bitmap overlay */ \
         uint64_t tbl3 = (uint64_t)(uintptr_t)tb3; \
         fill_pcopy8_table(tb3, C, copy_dst, g_bw, g_bh, pitch, tidx, g_pcopy_dst_half16, g_pcopy_ycocg_mode); \
         if (copy_idx != 0xFFFFu) { \
+            if (g_pc_ts) PC_TS(PC_TS_OFF); \
             int32_t fr3 = insert_wait_flip_done(p, 7, vo_handle, copy_idx); \
             if (fr3 != 0) { p[0] = PKT3(0x10, 6, 0); for (int i = 1; i < 7; i++) p[i] = 0; } \
             p += 7; \
+            if (g_pc_ts) PC_TS(PC_TS_OFF + 8); \
         } \
         PASS_BARRIER(); \
         *p++ = PKT3(0x58, 6, 0); *p++ = 0x88400000; *p++ = 1; *p++ = 0; *p++ = 0; *p++ = 0; *p++ = 0x0A; /* inv scalar cache */ \
@@ -3668,6 +3771,7 @@ static void cfg_defaults(fg_config_t *c)
     c->force_fg       = 0;
     c->audio_fix_ini  = 0;
     c->overlay_only   = 0;
+    c->post_only      = 0;
     c->fg_ver         = 1;
     c->target_hz      = 60;
     c->fg_mult        = 2;
@@ -3764,6 +3868,7 @@ static int parse_ini_file_ex(const char *path, fg_config_t *c, uint32_t *hash_io
                 else if (strcmp(key, "menu_opacity") == 0) c->menu_opacity = val < 20 ? 20 : (val > 100 ? 100 : val);
                 else if (strcmp(key, "overlay") == 0) c->overlay = val < 0 ? 0 : (val > 8 ? 8 : val);
                 else if (strcmp(key, "overlay_only") == 0) c->overlay_only = (val != 0);
+                else if (strcmp(key, "post_only") == 0) c->post_only = (val != 0);
                 else if (strcmp(key, "menu_combo") == 0) c->menu_combo = menu_combo_sanitize((uint32_t)val);   // table only, else L3+R3
             }
         }
@@ -3884,7 +3989,7 @@ static int save_adapt_ini(void)
     if (healthy) {
         g_adapt_early_crashes = 0;
     }
-    if (g_mem_hibernate_count > 0 && !g_adapt_shave2_failed) {
+    if (g_mem_hibernate_count > g_lp_pauses && !g_adapt_shave2_failed) {
         if (ac.shave_mode == 0) ac.shave_mode = (g_cfg.shave_mode > 0) ? g_cfg.shave_mode : 2;
         if (ac.reg_mode == 0)   ac.reg_mode   = (g_cfg.reg_mode > 0)   ? g_cfg.reg_mode   : 1;
     }
@@ -3976,11 +4081,14 @@ static int save_adapt_ini(void)
 // frame generation are fixed here, whatever an old config file, the launcher or the in-game menu says: no sharpening
 // (RCAS), no Enhance AA, the Quality 2x preset only (no Fast pulldown, no Sharp cubic), no below-30 mode, no shallow
 // queue. One place, so the passes behind them never run; their code is removed step by step after the console runs.
+// The one exception (owner, 2026-12-18): post_only without frame generation, which is there for the player's Sharpness and AA.
 static void cfg_slim(fg_config_t *c)
 {
     c->preset = 0;
-    c->sharpness = 0;
-    c->upscale = 0;
+    if (!c->post_only || c->framegen) {
+        c->sharpness = 0;
+        c->upscale = 0;
+    }
     c->below30 = 0;
     c->shallow_queue = 0;
 }
@@ -4019,7 +4127,7 @@ static void cfg_apply_live(const fg_config_t *c_in, const char *reason)
     }
     if (g_is_neo > 0 && __atomic_load_n(&g_pro_try_tripped, __ATOMIC_ACQUIRE)) slim.framegen = 0;   // PROPATH: Pro classic too
     adapt_audio_fix_latch(&slim);
-    if (reason == NULL) { slim.target_hz = g_cfg.target_hz; slim.render_mode = g_cfg.render_mode; }   // Left / Right only pick these two, cross applies them
+    if (reason == NULL) { slim.target_hz = g_cfg.target_hz; slim.render_mode = g_cfg.render_mode; }   // Left / Right only pick these two: menu_save_io applies them when they rest, cross at once
     if (slim.target_hz != 100 && slim.target_hz != 120) slim.target_hz = 60;
     if (slim.fg_mult < 2 || slim.fg_mult > 5) slim.fg_mult = 2;
     int prev_hz = g_cfg.target_hz, prev_mult = g_cfg.fg_mult;
@@ -4037,7 +4145,7 @@ static void cfg_apply_live(const fg_config_t *c_in, const char *reason)
                 __atomic_store_n(&g_cv_c236_oom, 0, __ATOMIC_RELEASE);
         }
     }
-    // Deferred HDMI mode switch: apply only on explicit reason (init, hot-reload, menu-apply/defaults/save), never on Left/Right preview.
+    // Deferred HDMI mode switch: apply only on explicit reason (init, hot-reload, menu-apply/defaults/save), never on Left/Right itself (menu_save_io asks when the row rests).
     if (reason != NULL || prev_mult != g_cfg.fg_mult || prev_fg_off != g_fg_off) {
         // 4 = HZ_ASKED: the player picked another rate in the menu, or pressed X on its row
         const int asked = reason != NULL && (!strcmp(reason, "menu-rate") || (!strncmp(reason, "menu", 4) && prev_hz != g_cfg.target_hz));
@@ -4354,6 +4462,7 @@ static void load_early_adapt_cfg(void)
     g_cfg.uncap_auto    = c.uncap_auto;
     g_cfg.upscaler      = c.upscaler;
     g_cfg.overlay_only  = c.overlay_only;
+    g_cfg.post_only     = c.post_only;
     g_boot_preset      = 0;   // SLIM (cfg_slim): Quality only; an old 'preset = 1' no longer makes shave14 keep 16 MiB (second review, B)
     g_ov_only          = c.overlay_only && !c.framegen && c.overlay > 0;
     if (!c.framegen && c.target_hz > 60) g_ov_only = 1;
@@ -4474,6 +4583,7 @@ static int ss_flag_text(const char *t)   // the file's text: on unless its first
 // by BETAHEAL: a start of a title with the beta defaults on that crashes, hangs after the steady mark (flip watchdog),
 // or ends before the steady mark twice in a row, turns every beta default off for that title from the next start
 // (g_beta_exp_off, beta_exp_heal).
+// flip64 (FLIP_MAXE): generation for flips of 24 to 192 command buffers; titles that were native before start to generate.
 // post_budget, late_tail and fade_hi are beta defaults too, but they are config-<TITLE>.ini keys, not flag files
 // (k_beta_ini): cfg_defaults takes beta_default, a key in the file decides ("= 0" = off), beta_ini_note fixes the
 // defaults of this start after BETAHEAL.
@@ -4484,12 +4594,13 @@ static int ss_flag_text(const char *t)   // the file's text: on unless its first
 // BETAHEAL: 1 = this title's last beta-default start crashed or hung: no beta default this start (the release rules,
 // files still decide). Set once in plugin_load (beta_exp_heal) before any flag reader runs.
 static int g_beta_exp_off = 0;
-// beta21: the nine memory item flags (mem gate core below) are beta defaults too; mem_stage is a number, not a flag.
+// beta21: the memory item flags (mem gate core below) are beta defaults too, except acq_probe (a diagnostic) and borrow
+// (nothing proves that the game stays off the buffer): their files turn them on; mem_stage is a number, not a flag.
 // Each reader takes its default from beta_default(name), so BETAHEAL covers it.
 static const char *const k_beta_on[] = {"load_gate", "np_slim", "ring_auto", "scan_tail",
                                         "sysflex_probe", "sysflex", "early_first", "gf_ladder", "res_plan",
-                                        "borrow", "acq_probe", "load_pause", "pool_log",
-                                        "np720", "valve_flex", "gov_depth",
+                                        "load_pause", "pool_log",
+                                        "np720", "valve_flex", "gov_depth", "flip64", "post_only",
                                         "post_budget", "late_tail", "fade_hi"};
 // the k_beta_on names that are config-<TITLE>.ini keys, not flag files; index i = bit (1 << i) of g_beta_ini_set
 static const char *const k_beta_ini[] = {"post_budget", "late_tail", "fade_hi"};
@@ -4543,7 +4654,7 @@ static int beta_flag_fd(int fd, const char *name, int zero_off)
 //              to clear it: plugin_unload does not run when the user closes a game (755 of 760 console session files
 //              end "running", 5 "crash", none "exit"), so run = 1 alone cannot tell a quit from a hang.
 //   steady = 1 that start reached the steady mark (INJECT_AFTER_FLIPS + 600 flips)
-//   stall = 1  after the steady mark the game made no flip for BETA_EXP_STALL_TICKS seconds (the IO thread's flip
+//   stall = 1  after the steady mark the game made no flip for BETA_EXP_HANG_TICKS seconds (the IO thread's flip
 //              watchdog, beta_watch_tick; back to 0 when the flips resume): the start was hung when it ended
 //   early = N  beta-default starts in a row that ended before the steady mark without a crash report
 //   off = N    the beta defaults are off for this title: N bad starts (stays until a new version; no retry, since a
@@ -4556,8 +4667,10 @@ static int beta_flag_fd(int fd, const char *name, int zero_off)
 // (hung after the steady mark, then closed or killed); or no steady mark for the second start in a row (hung or killed
 // early twice). One quit before the steady mark (title screen) and any quit while the game still flips do not count.
 // Pure (string.h / stdint.h only); host-tested by tools/tests/test_beta_heal.py.
-#define BETA_EXP_KEYS_CAP 200
-#define BETA_EXP_STALL_TICKS 10   // seconds without a flip after the steady mark that count as a hang
+#define BETA_EXP_KEYS_CAP 320                          // every k_beta_on name joined with '+' (test_post_only.py measures it)
+#define BETA_EXP_TEXT_CAP (BETA_EXP_KEYS_CAP + 320)   // the whole state file
+#define BETA_EXP_STALL_TICKS 10   // seconds without a flip that count as a hang while something is on trial (render_mode.h, uncap_auto.h)
+#define BETA_EXP_HANG_TICKS 25    // and for the beta defaults: a level load takes 13 to 22 s (the 5 marks in 341 starts of 2026-12-24, all of them loads)
 typedef struct { int exp, run, steady, stall, early, off; long long crash_sec; char keys[BETA_EXP_KEYS_CAP]; } BetaExpState;
 static void beta_exp_parse(const char *t, BetaExpState *s)
 {
@@ -4632,7 +4745,7 @@ static int beta_exp_format(char *out, size_t cap, const BetaExpState *s, const c
 // the flip watchdog, one call per second after the steady mark; seq = the flip count now. Seconds are calls, not clock
 // time, so a rest-mode suspension (no thread runs) is one second, not a stall. Returns the new stall state (0 / 1)
 // when it changes, -1 when it stays.
-typedef struct { uint32_t seq; int idle, stall; } BetaWatch;
+typedef struct { uint32_t seq; int idle, stall, limit; } BetaWatch;   // limit: seconds, 0 = BETA_EXP_STALL_TICKS
 static int beta_watch_tick(BetaWatch *w, uint32_t seq)
 {
     if (seq != w->seq) {
@@ -4642,8 +4755,9 @@ static int beta_watch_tick(BetaWatch *w, uint32_t seq)
         w->stall = 0;
         return 0;
     }
-    if (w->idle < BETA_EXP_STALL_TICKS) w->idle++;
-    if (w->idle < BETA_EXP_STALL_TICKS || w->stall) return -1;
+    const int limit = w->limit ? w->limit : BETA_EXP_STALL_TICKS;
+    if (w->idle < limit) w->idle++;
+    if (w->idle < limit || w->stall) return -1;
     w->stall = 1;
     return 1;
 }
@@ -4851,12 +4965,12 @@ static void flags_note(void)
     }
 }
 // the flag's own reader makes "0" / "off" off in a release too (beta_flag_fd's zero_off)
-static int beta_zero_off(const char *name) { return strcmp(name, "gov_depth") == 0 || strcmp(name, "valve_flex") == 0; }
+static int beta_zero_off(const char *name) { return strcmp(name, "gov_depth") == 0 || strcmp(name, "valve_flex") == 0 || strcmp(name, "flip64") == 0 || strcmp(name, "post_only") == 0; }
 // BETADEF: one boot line with the effective state of each k_beta_on flag and oom_adapt, and where it comes from
 // (file / default); the flags' own readers decide the same way (beta_flag_fd, load_gate_eff, boot_flag_read)
 static void beta_defaults_note(void)
 {
-    char line[256];
+    char line[384];
     int k = snprintf(line, sizeof(line), "beta defaults: %s build (" VCFG_TRACE_VERSION "):",
                      !(VCFG_IS_BETA) ? "release" : g_beta_exp_off ? "beta, healed off" : "beta");
     for (size_t i = 0; i < sizeof(k_beta_on) / sizeof(k_beta_on[0]) && k > 0 && (size_t)k < sizeof(line); i++) {
@@ -4865,7 +4979,7 @@ static void beta_defaults_note(void)
         if (beta_ini_bit(nm)) continue;        // the config keys too (beta_ini_note)
         char path[64], t[8];
         snprintf(path, sizeof(path), LOG_DIR "/%s", nm);
-        int has = flag_fd_text(sceKernelOpen(path, 0, 0), t, sizeof(t)), def = beta_default(nm);
+        int has = flag_fd_text(sceKernelOpen(path, 0, 0), t, sizeof(t)), def = strcmp(nm, "post_only") == 0 ? !g_beta_exp_off : beta_default(nm);
         int on = strcmp(nm, "load_gate") == 0
                      ? load_gate_eff(has ? t : NULL, vcfg_in_family(g_title_id, ISSUE81_FAMILY), def)
                      : beta_flag_eff(has ? t : NULL, def, beta_zero_off(nm));
@@ -5389,7 +5503,7 @@ static int warm_may(const fg_config_t *c)
     char p[96], t[8];
     int on = WARM_DEFAULT;
     if (mem_read_text(LOG_DIR "/warm_off", t, sizeof(t))) on = t[0] != '0';
-    if (!on || c->overlay_only || adapt_fg_forced_off() || !g_title_id[0]) return 0;
+    if (!on || c->overlay_only || c->post_only || adapt_fg_forced_off() || !g_title_id[0]) return 0;
     snprintf(p, sizeof(p), LOG_DIR "/crash-%s.txt", g_title_id);
     const int crashed = warm_there(p);
     warm_path(p, sizeof(p));
@@ -5472,6 +5586,20 @@ static void mem_strikes_read(void)
         sceKernelClose(wfd);
     }
 }
+// A strike without a crash (io thread): the item cost the title something it does not get back.
+static void mem_strike_kept(int item)
+{
+    static char sp[64], t[512];
+    long long counted = 0;
+    snprintf(sp, sizeof(sp), LOG_DIR "/memstrike-%s.ini", g_title_id);
+    uint32_t struck = (mem_read_text(sp, t, sizeof(t)) ? mem_strike_parse(t, &counted) : 0u) | 1u << item;
+    g_mem_struck |= 1u << item;
+    const int n = mem_strike_format(t, sizeof(t), struck, counted);
+    const int fd = sceKernelOpen(sp, 0x601 /*O_WRONLY|O_CREAT|O_TRUNC*/, 0666);
+    if (fd < 0) return;
+    if (n > 0) sceKernelWrite(fd, t, (size_t)n < sizeof(t) ? (size_t)n : sizeof(t) - 1u);
+    sceKernelClose(fd);
+}
 static void mem_flags_read(void)
 {
     char t[256];
@@ -5500,7 +5628,11 @@ static void mem_defaults_note(void)
     }
     STAGE("%s", line);
 }
+#include "early_first.h"     // the boot display reserve sized at the game's first DirectMemory call
+#include "gf_ladder.h"       // the last step of the memory valve
 #include "sysflex_probe.h"   // beta21 item 1a: sysflex probe, once per console (sysflex.ok), io thread only
+#include "acq_probe.h"
+#include "load_pause.h"      // beta21: the canvas work pool goes to the game while it loads (IO thread)
 #include "sysflex.h"         // beta21 items 1b/1c/4: canvas pool placement (DM / sysflex / physhm / 720p tier)
 
 // What the plugin learned about a title (LOG_DIR/safe-<TITLE>.state, one digit; raw kernel calls, stdio faults in plugin_load):
@@ -5646,7 +5778,7 @@ static uint64_t g_bx_w_t = 0;
 // 1 = the state file holds g_bx; 0 = it could not be written (open or write refused)
 static int beta_exp_write(void)
 {
-    char sp[64], t[384];
+    char sp[64], t[BETA_EXP_TEXT_CAP];
     snprintf(sp, sizeof(sp), LOG_DIR "/betaexp-%s.ini", g_title_id);
     int n = beta_exp_format(t, sizeof(t), &g_bx, g_title_id);
     if (n <= 0) return 0;
@@ -5663,7 +5795,7 @@ static int beta_exp_write(void)
 static void beta_exp_heal(void)
 {
     if (!(VCFG_IS_BETA) || strncmp(g_title_id, "CUSA", 4) != 0 || g_bench_enabled) return;
-    static char sp[64], cp[64], t[512];
+    static char sp[64], cp[64], t[BETA_EXP_TEXT_CAP];
     snprintf(sp, sizeof(sp), LOG_DIR "/betaexp-%s.ini", g_title_id);
     snprintf(cp, sizeof(cp), LOG_DIR "/crash-%s.txt", g_title_id);
     if (mem_read_text(sp, t, sizeof(t))) beta_exp_parse(t, &g_bx);
@@ -5744,7 +5876,7 @@ static void beta_exp_steady(void)
     beta_exp_write();
     __atomic_store_n(&g_bx_watch, 1, __ATOMIC_RELEASE);
     STAGE("beta experiments: %u flips -> steady, the run marker stays for the session, flip watchdog armed (%d s)",
-          (unsigned)(INJECT_AFTER_FLIPS + 600), BETA_EXP_STALL_TICKS);
+          (unsigned)(INJECT_AFTER_FLIPS + 600), BETA_EXP_HANG_TICKS);
 }
 // IO thread, every pass before its I/O gate (a hang must not hide behind it), now = process time in us, flips = both
 // flip counters: once per second after the steady mark, the flip watchdog; the state file is written on a change only
@@ -5752,13 +5884,14 @@ static void beta_exp_io_tick(uint64_t now, uint32_t flips)
 {
     if (!__atomic_load_n(&g_bx_watch, __ATOMIC_ACQUIRE) || now - g_bx_w_t < 1000000ull) return;
     g_bx_w_t = now;
+    g_bx_w.limit = BETA_EXP_HANG_TICKS;
     int st = beta_watch_tick(&g_bx_w, flips);
     if (st < 0) return;
     g_bx.stall = st;
     int ok = beta_exp_write();
     if (st)
         STAGE("beta experiments: no flip for %d s after the steady mark -> stall marker set%s (a game closed now counts "
-              "as hung: beta defaults off next start)", BETA_EXP_STALL_TICKS, ok ? "" : " (NOT written)");
+              "as hung: beta defaults off next start)", BETA_EXP_HANG_TICKS, ok ? "" : " (NOT written)");
     else
         STAGE("beta experiments: flips resumed -> stall marker cleared%s", ok ? "" : " (NOT written)");
 }
@@ -6456,6 +6589,21 @@ static int canvas_np_choose(size_t one)
             if (g_scan_ex && own_flex) { g_np_slim_own_flex = 1; cv_ctl_flex_fn = np_slim_ctl_flex; }
             np_logf("NETPOOL scan_exact at frame %u: scanout 0x%llx + own 0x%llx on the 64 KB grid, largest free block 0x%llx -> %s", g_flips,
                     (unsigned long long)x.scan, (unsigned long long)x.own, (unsigned long long)x.dm_big, g_scan_ex ? "fits" : "does not fit");
+        }
+        if (form == NP_FIT_NONE && pl->mask == NP_ALL && !in.have_reserve && !g_is_neo && one != CV_720_SURFACE && tail_on()) {
+            // tail_scan.h: everything but the picture has its place, control + base go to FlexibleMemory as with scan_exact
+            NpFitIn y = in;
+            const int own_flex = in.flex >= (uint64_t)(CV_CTL_BYTES + GPU_SZ_BASE) + SCAN_EXACT_FLEX;
+            if (own_flex && y.own) { y.lite_flex += y.own; y.own = 0; }
+            y.have_reserve = 1;
+            const uint64_t t = np_fit(pl, &y) == NP_FIT_ALL ? tail_find(one) : 0;
+            if (t) {
+                form = NP_FIT_ALL;
+                g_cv_np_scan = t; g_tail_scan = 1; g_mem_tight = 1;
+                if (own_flex) { g_np_slim_own_flex = 1; cv_ctl_flex_fn = np_slim_ctl_flex; }
+            }
+            np_logf("NETPOOL tail_scan at frame %u: own 0x%llx, FlexibleMemory 0x%llx -> scanout 0x%llx%s", g_flips, (unsigned long long)y.own,
+                    (unsigned long long)in.flex, (unsigned long long)t, t ? " behind the title's display buffer" : ", no room");
         }
         // poolbig: the scanout into the pool too (np_fit_scan); never into a sysflex pool (beta21)
         // pool_fallback: not at all. VideoOut takes DirectMemory only (0x80290013: refused in 33 tester logs, accepted in
@@ -7247,20 +7395,34 @@ static int classic_memo_read(char *out, size_t cap)
 
 // The memo that plugin_load read, with another pool digit ('1': the retry is used up, '0': it is not). 1 = written
 static char g_memo_line[192];
+#ifdef VCFG_NETPOOL
+static int np_loader_gone(void);
+#endif
+static int g_memo_canvas_next = 0;   // the memo written in this launch: 1 the next start tries the canvas (left=0), -1 it boots classic
 static void classic_memo_write(const char *why, uint32_t fmt)
 {
+    int canvas_next = -1;
     char p[96], line[192];
     classic_memo_path(p, sizeof(p));
     const char *pool = "";
     char wait[40] = "";
     unsigned wl = gbm_wait_first(why ? why : "CANVAS LOWMEM");
     if (g_memo_wait && wl) {   // memo_retry: a failed retry keeps the doubled pause of its own memo
+        unsigned left;
         if (g_memo_retry == 2) wl = gbm_num(g_memo_line, " next=", wl);
-        snprintf(wait, sizeof(wait), " left=%u next=%u", wl, wl);
+        left = wl;
+#ifdef VCFG_NETPOOL
+        // the player is told to turn the BinLoader on and to restart (np_loader_notice): the next start has to try the
+        // canvas, not classic. Once: a retry that is refused again keeps its pause
+        if (!g_memo_retry && np_loader_gone() && strstr(why ? why : "CANVAS LOWMEM", "LOWMEM")) left = 0u;
+#endif
+        if (left == 0u) canvas_next = 1;
+        snprintf(wait, sizeof(wait), " left=%u next=%u", left, wl);
     }
 #ifdef VCFG_NETPOOL
     if (g_np_fb) pool = g_memo_retry || __atomic_load_n(&g_np.st, __ATOMIC_ACQUIRE) == NP_READY ? " pool=1" : " pool=0";
 #endif
+    g_memo_canvas_next = canvas_next;   // once: the IO thread reads it (np_loader_notice)
     int n = snprintf(line, sizeof(line),
                      "%s need=0x%zx free=0x%zx short=0x%zx (%u.%uMB)%s%s fmt=0x%08x %ux%u neo=%d\n",
                      why ? why : "CANVAS LOWMEM", g_cv_fail_need, g_cv_fail_free, g_cv_fail_short,
@@ -7305,6 +7467,9 @@ static void classic_memo_retry_check(void)
 #ifdef VCFG_NETPOOL
     if (!g_np_fb || !classic_memo_read(g_memo_line, sizeof(g_memo_line))) return;
     if (!gbm_memo_retry(g_memo_line, mem_on(MEM_SYSFLEX) && sfp_slow_asked() && sfp_ok_read())) return;   // the room for an own pool does not change
+    // a memo that asked for a try at once (left=0) gets its pause back first: a crash in this start must not bring the next try
+    unsigned next = gbm_num(g_memo_line, " next=", 0u);
+    if (next && gbm_num(g_memo_line, " left=", 1u) == 0u) classic_memo_wait_put(next, next);
     if (!classic_memo_mark('1')) return;   // cannot be marked: classic, or every start would retry
     g_memo_retry = g_np_retry = 1;
     STAGE("pool_fallback: classic-%s.auto was written without a pool and sysflex.ok says PASS -> this start tries the canvas "
@@ -7377,6 +7542,8 @@ static void classic_memo_res_check(void)
 }
 #else
 static void classic_memo_write(const char *why, uint32_t fmt) { (void)why; (void)fmt; }
+#define g_memo_canvas_next 0
+#define g_memo_wait 0
 #define classic_memo_res_check() ((void)0)
 #define classic_memo_retry_check() ((void)0)
 #define classic_memo_retry_done() ((void)0)
@@ -7532,6 +7699,27 @@ static void pro_gate_refuse(void)
 }
 #endif
 
+// this start's late group: one 1920x1080 mid, the size and pitch mid1080_probe showed VideoOut takes
+static void mid1080_set(size_t *one, int *nm)
+{
+    g_mid1080_w = 1920u; g_mid1080_h = 1080u; g_mid1080_pitch = mid1080_pitch(1920u);
+    *one = mid1080_stride(g_mid1080_pitch, g_mid1080_h, neo_tiled_scan_bytes() != 0);
+    *nm = 1; g_mid1080 = 1;
+    g_mid1080_bw = g_bw; g_mid1080_bh = g_bh;
+}
+// A classic start on a PS4 Pro whose reserve cannot hold a native picture (one) but can hold the 1920x1080 one: the bytes of that one, 0 = no.
+// Once given back, the same range is no longer enough for it: a fresh block needs scan_margin() beside it. Given back all the same
+// when the native picture may fit then and the small one still would.
+static size_t mid1080_in_reserve(size_t one)
+{
+    if (!g_t_is_neo || g_canvas_mode || !g_mid1080_on || !g_pre_mem || g_pre_size >= one ||
+        !mid1080_fit(g_bw, g_bh) || g_scan_lin || g_cv_720) return 0;
+    const size_t need8 = (mid1080_stride(mid1080_pitch(1920u), 1080u, neo_tiled_scan_bytes() != 0) + 0x1FFFFFu) & ~(size_t)0x1FFFFFu;
+    if (g_pre_size < need8) return 0;
+    const size_t f = dm_avail(0x200000), need1 = (one + 0x1FFFFFu) & ~(size_t)0x1FFFFFu;
+    if (f + g_pre_size >= need1 + scan_margin() && (f > g_pre_size ? f : g_pre_size) >= need8 + scan_margin()) return 0;
+    return need8;
+}
 // Called once on the game's flip thread at frame INJECT_AFTER_FLIPS, after the config was read.
 static void safe_try_activate(uint32_t handle)
 {
@@ -7825,11 +8013,21 @@ static void safe_try_activate(uint32_t handle)
         }
         m = (uint8_t *)g_pre_mem;
     }
+    const size_t held8 = m || g_inject_on != 8 ? 0 : mid1080_in_reserve(one);
+    if (held8) {
+        if (g_pre_size > held8) shrink_early_mem_to_ex(held8, 0);
+        m = (uint8_t *)g_pre_mem;
+        if (m) {
+            mid1080_set(&one, &nm);
+            STAGE("MID1080: one 1920x1080 mid 0x%zx in the early reserve 0x%zx (game %ux%u)", one, g_pre_size, g_bw, g_bh);
+        }
+    }
     if (!m && g_t_is_neo && g_pre_mem && g_pre_size < one) {   // Neo only: base PS4 keeps its reserve as before
         // a reserve smaller than one scanout (a Neo path that stays tiled: 0xa00000 against an 8 MB reserve) cannot hold
         // it: given back to the game here instead of staying pinned beside the fresh allocation below
         lg("SCANOUT: early reserve 0x%zx < scanout 0x%zx: released\n", g_pre_size, one);
         STAGE("SCANOUT: early reserve 0x%zx < scanout 0x%zx: released", g_pre_size, one);
+        if (g_pre_size < PRE_FLOOR_PRO) g_pr_short = 1;
         release_early_mem();
     }
     if (!m && g_scan_ex && !g_pre_mem) {   // scan_exact: one buffer, the block canvas_np_choose has just measured
@@ -7878,10 +8076,26 @@ static void safe_try_activate(uint32_t handle)
         STAGE("MID1080: native %ux%u mids do not fit (surface=0x%zx largest free 2M=0x%zx): one %ux%u mid pitch %u 0x%zx %s",
               g_bw, g_bh, one, free2m, hw, hh, hp, one8, m ? "allocated" : "does not fit either");
         if (m) {
-            nm = 1; one = one8; g_mid1080 = 1; g_mid1080_w = hw; g_mid1080_h = hh; g_mid1080_pitch = hp;
-            g_mid1080_bw = g_bw; g_mid1080_bh = g_bh;
+            mid1080_set(&one, &nm);
         }
     }
+#ifdef VCFG_NETPOOL
+    if (!m && !g_canvas_mode && !g_scan_lin && dm_avail(0x200000) < one && tail_on()) {   // tail_scan.h: behind the title's own display buffer
+        const uint64_t t = tail_find(one);
+        if (t) {
+            m = (uint8_t *)(uintptr_t)t; nm = 1;
+            g_cv_np_scan = t; g_np_mem = 1; g_tail_scan = 1; g_mem_tight = 1;
+        }
+        STAGE("TAILSCAN classic: picture 0x%zx, largest free 2M=0x%zx -> %p%s", one, dm_avail(0x200000), (void *)m, m ? "" : ", no room");
+    }
+    if (!m && !g_canvas_mode && !g_scan_lin && !g_cv_720 && mem_on(MEM_BORROW)) {   // borrow.h: a display buffer the title never shows
+        const uint64_t t = br_find(one);
+        if (t) {
+            m = (uint8_t *)(uintptr_t)t; nm = 1;
+            g_cv_np_scan = t; g_np_mem = 1; g_mem_tight = 1;
+        }
+    }
+#endif
     if (!m) {
         if (g_auto_canvas && g_ladder_canvas_boot && g_canvas_mode) {
             if (!g_cv_fail_tag[0]) ladder_record_cv_shortfall(scan_surface_stride(), "CANVAS LOWMEM");
@@ -7893,6 +8107,7 @@ static void safe_try_activate(uint32_t handle)
               "surface=0x%zx %ux%u",
               ((one + 0x1FFFFFu) & ~(size_t)0x1FFFFFu) + scan_margin(), dm_avail(0x200000), dm_avail(0x10000), one,
               g_bw, g_bh);
+        pr_on_refuse(one <= PRE_FLOOR_PRO || (g_mid1080_on && g_inject_on == 8 && mid1080_fit(g_bw, g_bh) && !g_scan_lin && !g_cv_720));
         safe_refuse("NO DISPLAY MEM");
         return;
     }
@@ -8107,7 +8322,10 @@ static void safe_try_activate(uint32_t handle)
                 "picture from here on is the pool scanout", (void *)m, (unsigned)r1, base);
     if (r1 < 0 && g_np_mem) {   // poolbig: VideoOut does not take the pool as a display buffer: as before poolbig
         g_attr = game_attr;
-        int glob = np_scan_refused_write(r1);
+        if (br_refused(r1)) { safe_refuse("NO DISPLAY MEM"); return; }
+        int glob = 0;
+        if (g_tail_scan) { g_tail_scan = 0; tail_lost("VideoOut refused the picture there"); }
+        else glob = np_scan_refused_write(r1);
         np_logf("NETPOOL POOLBIG RegisterBuffers of the pool scanout = 0x%08x: refused by VideoOut, %s written, this "
                 "launch ends as CANVAS LOWMEM", (unsigned)r1, glob ? NP_SCAN_REFUSED " (every title: scanout in game memory)" :
                 "netpool_scan-<title>.refused (this title only: not the memory-type code 0x80290013)");
@@ -8167,6 +8385,18 @@ static void safe_try_activate(uint32_t handle)
 
 
 static uint64_t g_pace_next = 0;
+// The advice that goes with a memo written in this launch: classic 2.36 from the next start, or the canvas once more
+static const char *memo_next_name(void)
+{
+    return g_memo_canvas_next > 0 ? "canvas once more" : "classic 2.36";
+}
+static void memo_next_notice(uint32_t a, uint32_t fmt, const char *cf)
+{
+    if (g_memo_canvas_next <= 0) { vn_event_full(VN_LADDER_CLASSIC, a, fmt, cf); return; }
+    char r[96];
+    snprintf(r, sizeof(r), "%s RESTART", cf);
+    vn_event_full(VN_LADDER_SCAN_ONLY, a, fmt, r);
+}
 // BETAFIX4 A (busy_memo.h gbm_late_decide): a late60 start refused for memory writes the frame-120 fallback, so the next
 // start boots classic 2.36 (inert at 60 fps, FG at 30): classic-<title>.auto, netpool-<title>.nopool when the pool is
 // on (plugin_load then skips the pool: gbm_pool_yields), one notice. 1 = written (step4 then refuses as before).
@@ -8179,13 +8409,13 @@ static int late60_fallback_write(uint32_t fmt)
 #ifdef VCFG_NETPOOL
     if (g_np.on) { np_strike_write(GBM_LATE_WHY); nopool = 1; }
 #endif
-    STAGE("safe mode frame %u: late60 canvas failed (%s, short=0x%zx) -> wrote classic-%s.auto%s: classic 2.36 from the "
+    STAGE("safe mode frame %u: late60 canvas failed (%s, short=0x%zx) -> wrote classic-%s.auto%s: %s from the "
           "next start (inert at 60 fps, FG at 30); native + scan-only this launch", g_flips, g_cv_fail_tag, g_cv_fail_short,
-          g_title_id, nopool ? " + .nopool" : "");
+          g_title_id, nopool ? " + .nopool" : "", memo_next_name());
     lg("safe mode: frame %u late60 canvas failed (%s, need=0x%zx free=0x%zx short=0x%zx) -> classic-%s.auto%s written, "
-       "classic 2.36 from the next start\n", g_flips, g_cv_fail_tag, g_cv_fail_need, g_cv_fail_free, g_cv_fail_short,
-       g_title_id, nopool ? " + .nopool" : "");
-    vn_event_full(VN_LADDER_CLASSIC, g_cv_short_10th_mb, fmt, g_cv_fail_tag);
+       "%s from the next start\n", g_flips, g_cv_fail_tag, g_cv_fail_need, g_cv_fail_free, g_cv_fail_short,
+       g_title_id, nopool ? " + .nopool" : "", memo_next_name());
+    memo_next_notice(g_cv_short_10th_mb, fmt, g_cv_fail_tag);
     return 1;
 }
 // Refresh period for the pacers: the measured one (exact), or the rounded rate until the first window is measured.
@@ -8212,7 +8442,7 @@ static uint32_t g_cc_off_n = 0, g_cc_off_sum_us = 0, g_cc_off_max_us = 0;   // h
 static uint32_t g_cc_late_ema = 0;                          // pacer sleep lateness (hook thread only)
 static int32_t g_cc_clk_rc = 0;                             // last refusal of a CPU clock (0: none)
 #define CC_CLK_THREAD  14   // FreeBSD CLOCK_THREAD_CPUTIME_ID (the toolchain's time.h has the Linux numbers)
-#define CC_CLK_PROCESS 15   // FreeBSD CLOCK_PROCESS_CPUTIME_ID (Sony's header names 15 PROCTIME: checked against CLOCK_PROF)
+#define CC_CLK_PROCESS 15   // FreeBSD CLOCK_PROCESS_CPUTIME_ID (checked against CLOCK_PROF)
 #define CC_CLK_PROF    2    // FreeBSD CLOCK_PROF: user + system time of the process
 
 // CPU time of the calling thread or of the whole game process (us), through sceKernelClockGettime (declared without a
@@ -8389,6 +8619,9 @@ static void cc_mon_vblank_latency(uint64_t vb_t)
 // Monitor window (2 s), debug log on: wake-ups per second of each plugin thread, their CPU and the game process's CPU,
 // the pacer's spin and release error, the shallow queue's polls, the flight recorder's and klog's writes, the cuts on
 // and the game's own time per frame. The same line with and without a cut file compares it in the same scene.
+#if VCFG_DEV_REMOTE
+static uint64_t g_iop_t, g_iop[16];   // io_thread, IOP()
+#endif
 static void cc_window_log(uint64_t dt_us)
 {
     static uint64_t last_mon, last_io, last_pad, last_proc, last_prof, last_tr_bytes;
@@ -8418,6 +8651,22 @@ static void cc_window_log(uint64_t dt_us)
             (double)spin * k, pn ? (double)psum / pn : 0.0, pmax, pn, cc_per_s(shq, dt_us),
             trf - last_tr_flushes, cc_per_s(trb - last_tr_bytes, dt_us), cc_per_s(lines, dt_us), cc_per_s(kb, dt_us),
             g_cc_monev, g_cc_iolazy, g_cc_nospin, g_tr_lite, g_cc_quiet, (unsigned)g_cc_clk_rc, g_cpu_ema_us / 1000.0);
+#if VCFG_DEV_REMOTE
+        {
+            static const char *const nm[16] = { "sleep", "log trace", "hz menu", "opt status", "warm session", "dev", "mids gvlook", "scale reserve uncap", "own pool", "probes",
+                                                "gv", "switches", "governor c236", "canvas flags", "notify profile", "watch config rest" };
+            static uint64_t last[16];
+            char t[512];
+            size_t n = 0;
+            for (int i = 1; i < 16; i++) {
+                const uint64_t v = g_iop[i];
+                n += (size_t)snprintf(t + n, sizeof(t) - n, " %s %.0f", nm[i], g_freq ? (double)(v - last[i]) * 1000000.0 / (double)g_freq * 1000000.0 / (double)dt_us : 0.0);
+                last[i] = v;
+                if (n >= sizeof(t)) break;
+            }
+            lgd("IO parts us/s:%s\n", t);
+        }
+#endif
         // DirectMemory headroom trend, ~10 s cadence (queries only, never an allocation): shows on hardware whether the
         // mid reserve + g_work + a streaming margin ever free up again after a crisis release (PR #38, CUSA01967).
         static unsigned dm_log_div;
@@ -8861,7 +9110,7 @@ static int uncap_flip(void)
 }
 static int32_t hfr_desired_flip_rate(void)
 {
-    if (!g_cfg.framegen || g_fg_off || g_ov_only || g_boot_fg_off == 1 || g_cls60_native)
+    if (!g_cfg.framegen || g_fg_off || g_ov_only || g_boot_fg_off == 1 || g_cls60_native || g_fg_inert_rate)
         return !uncap_flip() && g_game_flip_rate >= 0 && g_game_flip_rate <= 2 ? g_game_flip_rate : 0;
     return 0;   // every flip one refresh: what stays longer is flipped again (hfr_mid_refreshes) or has no successor yet
 }
@@ -9210,6 +9459,23 @@ static int hz_is_confirmed(uint32_t crc, int hz)
     return strstr(b, tag) != NULL;
 }
 
+// Was this rate ever kept, on any display? Asked at a start before the display is asked for its name: that needs libSceAvSetting and three calls
+// with raised credentials, for nothing where the answer is no. (A base PS4 on 9.00 went off at the close of such a game, twice, 2026-12-25;
+// that these calls did it is a guess, that they were useless there is not.)
+static int hz_confirmed_any(int hz)
+{
+    int fd = sceKernelOpen(LOG_DIR "/hz_confirmed.ini", 0, 0);
+    if (fd < 0) return 0;
+    char b[1024];
+    long n = (long)sceKernelRead(fd, b, sizeof(b) - 1u);
+    sceKernelClose(fd);
+    if (n <= 0) return 0;
+    b[n] = 0;
+    char tag[8];
+    snprintf(tag, sizeof(tag), ":%d\n", hz);
+    return strstr(b, tag) != NULL;
+}
+
 static void hz_confirm_save(uint32_t crc, int hz)
 {
     if (!crc || hz <= 60 || hz_is_confirmed(crc, hz)) return;
@@ -9303,21 +9569,6 @@ static void hz_try_over(uint64_t now)
     if (now - g_hz_try_t >= HZ_TRY_US && g_flips + g_vo_submit_flips - g_hz_try_f >= 60u) hz_try_clear();
 }
 
-static void hz_flush_confirm_save_io(void)
-{
-    const int hz = __atomic_load_n(&g_hz_confirm_save_req, __ATOMIC_ACQUIRE);
-    if (hz > 60 && !__atomic_load_n(&g_edid_crc, __ATOMIC_ACQUIRE)) {   // the player has kept it, and the display has not told its name yet: it is noted when it does
-        static uint64_t look;
-        static int looks;
-        const uint64_t now = sceKernelGetProcessTime();
-        if (now < look) return;
-        look = now + 1000000ull;
-        if (looks < 30) { looks++; hz_init_edid(); if (!__atomic_load_n(&g_edid_crc, __ATOMIC_ACQUIRE)) return; }
-    }
-    int csave = __atomic_exchange_n(&g_hz_confirm_save_req, 0, __ATOMIC_ACQ_REL);
-    if (csave > 60) hz_confirm_save(__atomic_load_n(&g_edid_crc, __ATOMIC_ACQUIRE), csave);
-}
-
 static void hz_sync_flip_rate_hw(void)
 {
     if (!g_hooks_installed || g_handle < 0 || g_bench_enabled) return;
@@ -9331,6 +9582,28 @@ static void hz_sync_flip_rate_hw(void)
     __atomic_store_n(&g_hw_flip_rate_applied, want_r, __ATOMIC_RELEASE);
     int32_t rr = HOOK_CONTINUE(sceVideoOutSetFlipRate, int32_t (*)(int32_t, int32_t), g_handle, want_r);
     STAGE("SetFlipRate(%d) by us at %d Hz = 0x%08x", want_r, __atomic_load_n(&g_out_hz, __ATOMIC_RELAXED), (unsigned)rr);
+}
+
+// flip_rate_own: rate 0 is right only while pairs pace the game. A 30 fps game whose start ended without them (no memory,
+// a size or format we do not take, native 60) ran free at rate 0. A short pause of the pairs (fg60 hold, hibernation) is not
+// such an end. Every 0.5 s in tick: the way back (late start, native 60 left) needs no call of its own.
+static void flip_own_tick(void)
+{
+    if (!g_flip_own || g_game_flip_rate < 1 || !__atomic_load_n(&g_fg_decided, __ATOMIC_ACQUIRE)) return;
+    if (g_inject_on != 0 && g_inject_on != 8) return;
+    g_fg_inert_rate = g_inject_on == 0 || g_mbuf_state != 1 || !g_fmt_supported || !fg_res_supported(g_bw, g_bh) || native60_blocks_fg();
+    hz_sync_flip_rate_hw();
+}
+// plugin_unload, after g_hooks_installed = 0: nothing of ours sets the rate again
+static void flip_own_unload(void)
+{
+    int32_t rate = g_game_flip_rate;
+    if (!g_flip_own || g_handle < 0 || rate < 0 || rate > 2 || __atomic_load_n(&g_hw_flip_rate_applied, __ATOMIC_ACQUIRE) == rate) return;
+    if (!Detour_sceVideoOutSetFlipRate.StubPtr ||
+        *(const uint16_t *)(uintptr_t)Detour_sceVideoOutSetFlipRate.StubPtr == 0x0000u)
+        return;
+    __atomic_store_n(&g_hw_flip_rate_applied, rate, __ATOMIC_RELEASE);
+    HOOK_CONTINUE(sceVideoOutSetFlipRate, int32_t (*)(int32_t, int32_t), g_handle, rate);
 }
 
 static void hz_revert(void)
@@ -9558,8 +9831,10 @@ static int hz_apply_mode(unsigned target_code, int require_confirm)
     return 0;
 }
 
+// The rate applies by itself, so a press right after the switch was meant for the row, and the display may still be black: it keeps nothing.
 static void hz_confirm_accept(uint64_t now)
 {
+    if (__atomic_load_n(&g_hz_confirm_until, __ATOMIC_ACQUIRE) > now + 13500000ull) return;   // of its 15 s
     int ohz = __atomic_load_n(&g_out_hz, __ATOMIC_ACQUIRE);
     __atomic_store_n(&g_hz_confirm_until, 0ull, __ATOMIC_RELEASE);
     g_hz_confirm_sec_shown = -1;
@@ -9598,6 +9873,35 @@ static void hz_confirm_timeout_io(uint64_t now)
     snprintf(g_osd_toast, sizeof(g_osd_toast), "REVERTED TO 60 HZ");
     g_osd_toast_until = now + 2500000ull;
     lg("hz confirm: reverted to 60 Hz\n");
+}
+
+static void hz_flush_confirm_save_io(void)
+{
+    const int hz = __atomic_load_n(&g_hz_confirm_save_req, __ATOMIC_ACQUIRE);
+    // PS and back while the question is open: the console may have left the rate, and hz_monitor_step rests until the answer
+    static int seen;
+    if (hz <= 60) seen = 0;
+    else if (!seen) {
+        const int live = hz_query_active(g_hz_vo_mod);
+        if (live > 0 && live != hz) {
+            __atomic_store_n(&g_hz_confirm_save_req, 0, __ATOMIC_RELEASE);
+            lg("hz confirm: the display runs %d Hz, not %d -> not kept\n", live, hz);
+            STAGE("hz confirm: display at %d Hz, not %d -> not kept", live, hz);
+            hz_confirm_timeout_io(sceKernelGetProcessTime());
+            return;
+        }
+        seen = 1;
+    }
+    if (hz > 60 && !__atomic_load_n(&g_edid_crc, __ATOMIC_ACQUIRE)) {   // the player has kept it, and the display has not told its name yet: it is noted when it does
+        static uint64_t look;
+        static int looks;
+        const uint64_t now = sceKernelGetProcessTime();
+        if (now < look) return;
+        look = now + 1000000ull;
+        if (looks < 30) { looks++; hz_init_edid(); if (!__atomic_load_n(&g_edid_crc, __ATOMIC_ACQUIRE)) return; }
+    }
+    int csave = __atomic_exchange_n(&g_hz_confirm_save_req, 0, __ATOMIC_ACQ_REL);
+    if (csave > 60) hz_confirm_save(__atomic_load_n(&g_edid_crc, __ATOMIC_ACQUIRE), csave);
 }
 
 static int g_hz_mon_pend = 0;
@@ -9679,26 +9983,27 @@ static void hz_io_tick(uint64_t now)
             s_hz_look = now + 500000ull;   // the output cannot be read: no display, or it is changing. Nothing is asked until it can
             __atomic_fetch_or(&g_hz_apply_req, req, __ATOMIC_ACQ_REL);
         } else if (thz != ohz && ((req & HZ_ASKED) || s_hz_dumb || !__atomic_load_n(&g_hz_last_err, __ATOMIC_ACQUIRE))) {
+            const int asked = (req & HZ_ASKED) != 0, any = asked || hz_confirmed_any(thz);
             if (ohz <= 60) { g_hz_has_saved = 0; __atomic_store_n(&g_edid_crc, 0u, __ATOMIC_RELEASE); }   // the display of now: it may be another one than at the last change
-            hz_init_edid();
+            if (any) hz_init_edid();
             const uint32_t crc = __atomic_load_n(&g_edid_crc, __ATOMIC_ACQUIRE);
-            const int asked = (req & HZ_ASKED) != 0, conf = hz_is_confirmed(crc, thz), hung = asked || !conf ? 0 : hz_try_hung(crc, thz);
+            const int conf = hz_is_confirmed(crc, thz), hung = asked || !conf ? 0 : hz_try_hung(crc, thz);
             if (asked || (conf && !hung)) {
                 s_hz_dumb = 0;
                 (void)hz_apply_mode(thz == 120 ? 13u : 12u, !conf);
             } else {   // a start changes the rate only on a display it was kept on, and not right after a console that stood still
-                s_hz_dumb = crc || s_hz_dumb >= 29 ? 0 : s_hz_dumb + 1;
+                s_hz_dumb = !any || crc || s_hz_dumb >= 29 ? 0 : s_hz_dumb + 1;
                 if (s_hz_dumb) {
                     s_hz_name = now + (s_hz_dumb < 10 ? 1000000ull : 30000000ull);
                     __atomic_fetch_or(&g_hz_apply_req, req, __ATOMIC_ACQ_REL);
                 }
-                if (crc || s_hz_dumb == 10) {
+                if (!any || crc || s_hz_dumb == 10) {
                     __atomic_store_n(&g_hz_last_err, HZ_NOT_HERE, __ATOMIC_RELEASE);
                     snprintf(g_osd_toast, sizeof(g_osd_toast), hung == 1 ? "%d HZ FAILED: 60 HZ THIS TIME" : hung ? "%d HZ FAILED TWICE: SEE MENU" :
-                             crc ? "NEW DISPLAY: NOT %d HZ YET" : "UNKNOWN DISPLAY: NOT %d HZ", thz);
+                             !any ? "%d HZ: PICK IT IN GAME MENU" : crc ? "NEW DISPLAY: NOT %d HZ YET" : "UNKNOWN DISPLAY: NOT %d HZ", thz);
                     g_osd_toast_until = sceKernelGetProcessTime() + 8000000ull;
                     lg("hz start: %d Hz is not asked for, %s (edid=%08x)\n", thz, hung == 1 ? "the console did not outlive the last time: the next start asks again" :
-                       hung ? "the console did not outlive it twice in a row" : "it was never kept on this display", (unsigned)crc);
+                       hung ? "the console did not outlive it twice in a row" : any ? "it was never kept on this display" : "it was never kept on any display", (unsigned)crc);
                 }
             }
         } else {
@@ -9756,6 +10061,7 @@ static void hz_io_tick(uint64_t now)
 
 static int rm_row(int want, int *boot);   // render_mode.h
 static int rm_waits(int want);
+static int rm_looks(int want);
 static void rm_words(char *out, size_t cap, int want, int boot);
 static int ua_row(int want, int *boot);   // uncap_auto.h
 static int ups_row(int want, int boot, int rm);   // upscale.h
@@ -9819,6 +10125,7 @@ static void opt_state_now(const fg_config_t *c, OptState *s)
     s->mult_cap = cv_gov_nm_cap != 0u;
     s->auto_want = (int)__atomic_load_n(&g_am.mult, __ATOMIC_RELAXED); s->room = (int)__atomic_load_n(&g_am.room, __ATOMIC_RELAXED);
     s->render_mode = c->render_mode;
+    s->post = c->post_only && !c->framegen && g_post_ok && g_boot_fg_off == 1;
     s->rm = rm_row(c->render_mode, &s->rm_boot);
     rm_words(s->rm_text, sizeof(s->rm_text), c->render_mode, s->rm_boot);
     s->uncap_auto = c->uncap_auto;
@@ -10041,6 +10348,7 @@ static void cfg_save_game_ini(void)
     fprintf(f, "upscaler = %d\n", c.upscaler ? 1 : 0);
 #endif
     if (c.overlay_only) fprintf(f, "overlay_only = 1\n");             // issue #41: kept by a menu save
+    if (c.post_only) fprintf(f, "post_only = 1\n");                   // the same for the launcher's "sharpen" choice
     if (c.audio_fix_ini) fprintf(f, "audio_fix = %d\n", c.audio_fix);   // the user's audio_fix: a menu save must not drop it (the adapt latch would turn it off)
     int bad = fflush(f) != 0 || ferror(f);
     bad |= fclose(f) != 0;
@@ -10076,8 +10384,9 @@ static int cfg_file_framegen(void)
 // when the open menu has not been touched for 1 s (a game can be ended with the menu open, and nothing of ours runs then: plugin_unload is
 // not called. It was 3 s, about what the PS button, Close Application and OK take). Triangle writes at once.
 // While a new output rate waits for its 15 s answer nothing is written: the answer asks for the save, and only a rate
-// that was kept is in it. A rate that was picked but not applied is applied when the menu closes, with that question. A size of
-// "Render scale" that the running game would take at once waits for cross or the closing too; any other one is for the next start.
+// that was kept is in it. Nothing in the menu needs cross to come into force: a rate that was picked is applied, with that question, when its
+// row has rested for 1 s (each step on the way would be seconds without a picture) or the menu closes, and a size of "Render scale" with the
+// save. Only while nobody knows yet whether the running game takes that size does it wait. Cross applies both at once.
 #define MENU_SAVE_IDLE_US 1000000ull
 static int menu_save_io(uint64_t now)   // 1: the file is behind the menu
 {
@@ -10102,12 +10411,23 @@ static int menu_save_io(uint64_t now)   // 1: the file is behind the menu
         }
         last = was;
     }
-    if (__atomic_load_n(&g_hz_confirm_until, __ATOMIC_ACQUIRE)) return 1;
     fg_config_t e = g_menu_edit;
     const int pick = e.target_hz == 100 || e.target_hz == 120 ? e.target_hz : 60, hz = g_cfg.target_hz;
+    static int s_pick, s_asked;   // the rate on the row; the one asked for since it is there: a display that refused is not asked again by itself, only by cross
+    static uint64_t t_pick;
+    if (pick != s_pick) s_asked = 0;
+    if (pick == hz) s_asked = pick;
+    if (pick != s_pick || !open || pick == hz) { s_pick = pick; t_pick = now; }
+    if (open && now - t_pick >= MENU_SAVE_IDLE_US) {   // also while the question about the rate before it is open: the new one replaces it
+        if (rm_waits(e.render_mode)) e.render_mode = g_cfg.render_mode;   // that row has its own second
+        t_pick = now;
+        cfg_apply_live(&e, "menu-rate");
+        return 1;
+    }
+    if (__atomic_load_n(&g_hz_confirm_until, __ATOMIC_ACQUIRE)) return 1;
     e.target_hz = hz > 60 && hz != __atomic_load_n(&g_out_hz, __ATOMIC_ACQUIRE) ? was.target_hz : hz;   // only a rate the display runs is a change
     const uint64_t idle = e.target_hz != hz ? 3000000ull : MENU_SAVE_IDLE_US;   // the reload behind a save takes "refused" off the rate's row: 3 s to read it, as before
-    if (open && rm_waits(e.render_mode)) e.render_mode = g_cfg.render_mode;
+    if (open && rm_looks(e.render_mode)) e.render_mode = g_cfg.render_mode;
     if (memcmp(&e, &last, sizeof(e)) != 0) { last = e; t_last = now; }
     const int req = __atomic_exchange_n(&g_cfg_save_req, 0, __ATOMIC_ACQ_REL);
     if (req || (memcmp(&e, &was, sizeof(e)) != 0 && (!open || (!owed && now - t_last >= idle)))) {
@@ -10124,14 +10444,15 @@ static int menu_save_io(uint64_t now)   // 1: the file is behind the menu
         if (owed) { g_last_disk_hash = h; g_cfg.framegen = e.framegen; }
         else { was = e; was.target_hz = g_cfg.target_hz; }
     }
+    if (open && pick == s_asked && pick != g_cfg.target_hz && g_menu_edit.target_hz == pick) g_menu_edit.target_hz = g_cfg.target_hz;   // refused, and a save took it back: the row says what runs
     if (open) return owed;
-    if (pick != g_cfg.target_hz) {
+    if (pick != g_cfg.target_hz && pick != s_asked) {
         e.target_hz = pick;
         g_menu_edit = e;
         cfg_apply_live(&e, "menu-close");
         return 1;                            // hz_io_tick applies it; then once more through here
     }
-    live = 0;
+    live = s_pick = 0;
     return owed;
 }
 
@@ -10197,15 +10518,38 @@ static int fg_live_now(void)
 /* 1 = nothing reached 127.0.0.1:9090: no pool can come in this launch, the frame-120 set-up need not wait for it
    (g_sfp.src: the in-process pool took over, it needs no loader) */
 static int np_loader_gone(void) { return __atomic_load_n(&g_ph_d_noconn, __ATOMIC_ACQUIRE) != 0 && !g_sfp.src; }
+// The general advice (a = 0) would be needless now. Read again on every tick: the canvas can become a smaller one later.
+static int np_pool_needless(void)
+{
+    // a late60 set-up has cleared the 60 fps verdict and has not decided yet
+    if (__atomic_load_n(&g_late60_active, __ATOMIC_ACQUIRE)) return 1;
+    // FG is off because the game makes 60 fps by itself (opt_fg "60 fps game")
+    if (native60_blocks_fg() || strstr(g_inert_reason, "60FPS NATIVE")) return 1;
+    // the canvas cannot take this frame at all, with any amount of memory (the reasons of safe_try_activate / the ladder)
+    if (!g_fmt_supported || !fg_res_supported(g_bw, g_bh) || !strcmp(g_cv_fail_tag, "CANVAS HDR PQ") ||
+        !strcmp(g_cv_fail_tag, "CANVAS RES") || !strcmp(g_cv_fail_tag, "CANVAS FORMAT")) return 1;
+    // the full canvas is in game memory: no lite / 720p tier, 2.37 got its buffers, x3 / x4 not short of memory (opt_mult_few)
+    int ml = g_ml_row;
+    return g_canvas_mode && g_inject_on == 8 && g_mbuf_state == 1 && !g_cv_lite && !g_cv_720 &&
+           !__atomic_load_n(&g_cv_c236_oom, __ATOMIC_ACQUIRE) && (ml == OPT_ML_NONE || ml == OPT_ML_WAIT);
+}
 static void np_loader_notice(void)
 {
-    static int told = 0;
-    if (told || !np_loader_gone()) return;
-    if (g_np_fb && !__atomic_load_n(&g_fg_decided, __ATOMIC_ACQUIRE)) return;   // the canvas may not need that pool
-    told = 1;
-    lg("netpool: 127.0.0.1:%d (GoldHEN BinLoader) refused the connect -> no external memory pool in this launch; "
-       "player told to turn the BinLoader on\n", PH_D_PORT);
-    vn_event(VN_NP_OFF, 0, 0);
+    static int logged = 0;
+    static int told = 0;   // 1 the general advice, 2 the one for a launch without FG: a late60 set-up can be refused after the first
+    if (told == 2 || !np_loader_gone()) return;
+    if (!__atomic_load_n(&g_fg_decided, __ATOMIC_ACQUIRE)) return;   // the canvas may not need that pool
+    if (!logged) lg("netpool: 127.0.0.1:%d (GoldHEN Payload Server/BinLoader) refused the connect -> no external memory pool in this launch\n", PH_D_PORT);
+    logged = 1;
+    int nofg = fg_live_now() == 0 && strstr(g_cv_fail_tag, "LOWMEM") != NULL;
+    if (!nofg && (told || np_pool_needless())) return;
+    // 1 = no FG for want of memory, the next start tries the canvas; 2 = the same with a classic memo on the disk: the
+    // pause or the memo itself has to be reset by hand (launcher > 05 DEV > R3 RETRY)
+    // The scanout reserve or the canvas reserve took the refusal, or no memo was written at all (the late60 fallback
+    // failed): the next start tries the canvas whatever memo_retry says, and R3 RETRY would have nothing to forget
+    uint32_t a = !nofg ? 0u : g_ss_refused == 1 || g_cr_next ? 1u : g_memo_retry || g_memo_canvas_next < 0 ? 2u : 1u;
+    told = nofg ? 2 : 1;
+    vn_event(VN_NP_OFF, a, 0);
 }
 #endif
 
@@ -10373,6 +10717,12 @@ static void ses_collect(VcfgSession *s, uint64_t now_us)
     s->mem_stage = g_mem_stage;
     s->sf_kb = g_sf_kb >= 0 ? g_sf_kb : VS_NA;
     s->gf_rung = g_gf_rung >= 0 ? g_gf_rung : VS_NA;
+    if (g_flst.max) {
+        s->flip_max = (int)g_flst.max;
+        s->flip_big = (int)(g_flst.mid + g_flst.high);
+        s->flip_big_gen = (int)(g_flst.mid_gen + g_flst.high_gen);
+        s->flip_over = (int)g_flst.over;
+    }
 }
 
 #if VCFG_DEV_REMOTE
@@ -10388,10 +10738,20 @@ static void menu_restart_io(uint64_t now);
 static void uc_io_tick(uint64_t now);   // uncap.h
 static void neo_io_tick(uint64_t now);  // neomap.h
 static void mpp_io_tick(uint64_t now);   // mempool_probe.h, further down
+static void tail_io(uint64_t now);       // tail_scan.h
+static void br_io_tick(uint64_t now);    // borrow.h
+static void br_flip(int idx);
+static void tail_flip(void);             // tail_scan.h
 static void ua_io_tick(uint64_t now);   // uncap_auto.h
 static void neo_flip(void);
 #if VCFG_DEV_REMOTE
 static void wm_tick(uint64_t now);      // waitmap.h
+#endif
+// Dev builds: where the io thread's time goes, part by part, once a window ("IO parts", under the CPU plugin line). Wall time by the counter.
+#if VCFG_DEV_REMOTE
+#define IOP(k) do { const uint64_t t_ = sceKernelGetProcessTimeCounter(); g_iop[k] += t_ - g_iop_t; g_iop_t = t_; } while (0)
+#else
+#define IOP(k) ((void)0)
 #endif
 static void *io_thread(void *arg)
 {
@@ -10402,6 +10762,7 @@ static void *io_thread(void *arg)
     uint64_t io_t0 = sceKernelGetProcessTime(), cfg_t = io_t0, cpu_t = io_t0;
     for (;;) {
         sceKernelUsleep(cc_io_sleep_us(g_cc_iolazy, busy || g_cfg.game_vectors));   // 2 ms; iolazy 10 ms while idle
+        IOP(0);
         g_cc_io_wakes++;
         busy = 0;
         beta_exp_io_tick(sceKernelGetProcessTime(), g_flips + g_vo_submit_flips);   // BETAHEAL flip watchdog (before the gate)
@@ -10421,14 +10782,22 @@ static void *io_thread(void *arg)
                 else g_ft_r += 15u;
             }
         }
+        IOP(1);
         bench_io_tick();
         hz_flush_confirm_save_io();
         hz_io_tick(sceKernelGetProcessTime());
         menu_save_io(sceKernelGetProcessTime());   // after hz_io_tick: a new output rate is asked about before anything is written
         menu_restart_io(sceKernelGetProcessTime());   // menu_restart.h: cross on a row that wants a new start
+        IOP(2);
         opt_status_tick(sceKernelGetProcessTime());
+        {
+            char fl[320];
+            if (flst_line(sceKernelGetProcessTime(), flip_dcb_max(), fl, sizeof(fl))) lg("%s\n", fl);
+        }
+        IOP(3);
         warm_tick(sceKernelGetProcessTime());   // WARM OFF: generation runs well in this title
         vs_io_tick(sceKernelGetProcessTime(), ses_collect);   // session summary: at once, then every 30 s
+        IOP(4);
         REM_IO_TICK(sceKernelGetProcessTime());   // dev builds only: LOG_DIR/remote.txt (rec / stop / play / quit)
 #if VCFG_DEV_REMOTE
         upsrep_dump_io(sceKernelGetProcessTime());   // ups_report.h (dev): LOG_DIR/ups_dump writes the shown buffer once
@@ -10436,16 +10805,23 @@ static void *io_thread(void *arg)
         dgp_io(sceKernelGetProcessTime());           // draw_guard_ps4.h (dev): what the guard found
         lpk_io(sceKernelGetProcessTime());           // live_poke.h (dev): LOG_DIR/live_poke, once a second
 #endif
+        IOP(5);
         ml_io_tick(sceKernelGetProcessTime());   // mids_live.h: the buffers x3 / x4 need, taken while the game runs
         gv_look_io(sceKernelGetProcessTime(), ua_looking(rm_looking()));   // gvlook.h: frames for the verdict of a render mode or "Unlock FPS" start
+        IOP(6);
         rs_io_tick(sceKernelGetProcessTime());   // render_scale.h, once a second: the verdict of a render mode start, Unreal 4's percentage
+        tail_io(sceKernelGetProcessTime());      // tail_scan.h: does the game write to such places?
+        gfl_io();                                // gf_ladder.h: end of the trial of a block given to the game
+        ef_io(sceKernelGetProcessTime());        // early_first.h: the size of the boot reserve this title could keep
         cr_io(sceKernelGetProcessTime());        // canvas_reserve.h: has the game run for a minute with less memory?
         uc_io_tick(sceKernelGetProcessTime());   // uncap.h: the game's own frame limit (flag LOG_DIR/uncap)
         neo_io_tick(sceKernelGetProcessTime());  // neomap.h: the places that ask "is this a Pro?" (flag LOG_DIR/neomap)
+        IOP(7);
 #ifdef VCFG_NETPOOL
         own_watch(sceKernelGetProcessTime());    // sysflex.h: what an own pool leaves the game
         np_late(&g_np_ops, sceKernelGetProcessTime());   // netpool.h: a creator that starts after the wait for it
 #endif
+        IOP(8);
         mpp_io_tick(sceKernelGetProcessTime());  // mempool_probe.h: the counts of the game's memory pool (flag LOG_DIR/mempool_probe)
         ua_io_tick(sceKernelGetProcessTime());   // uncap_auto.h, once a second: the game's own rate, the verdict of a start that lifts its limit
 #if VCFG_DEV_REMOTE
@@ -10453,10 +10829,15 @@ static void *io_thread(void *arg)
 #endif
         PH_CALL(ph_io_tick());   // physhm probe (stage A): once, off unless /data/bb_probe/physhm_probe lists the title
         if (!fg_next_start()) SF_CALL(sf_io_tick());   // sysflex probe (beta21 1a): once per boot at g_flips >= 150, mem_on(MEM_SYSFLEX_PROBE)
+        br_io_tick(sceKernelGetProcessTime());     // borrow.h: which display buffers of the game are never shown
+        acqp_io_tick();                            // acq_probe.h: the game's async compute queues, one line
+        lp_io_tick(sceKernelGetProcessTime());     // load_pause.h: FG memory back to the game while it loads
         pool_io_tick(sceKernelGetProcessTime());   // [pool] memory state line (pool_log)
+        if (g_other_fg == 1) { g_other_fg = 2; vn_event_s(VN_OTHER_FG, "Another FG plugin"); }   // debug_hooks.h: another plugin that generates frames
 #ifdef VCFG_NETPOOL
         np_loader_notice();
 #endif
+        IOP(9);
         if (g_inject_on == 8 || gv_scan_only_on()) {
             // canvas: no depth / vector scans while the canvas cannot use them (review item 5)
             if (g_canvas_mode && g_inject_on == 8) gv_probe_idle(!g_cfg.cv_gv || cv_fault == 1 || g_fg_off || native60_blocks_fg());
@@ -10496,12 +10877,14 @@ static void *io_thread(void *arg)
         }
         // C236T2: a frame could run on the 2.36 tier and the tier has no work (the first one, or the canvas pool came back
         // after a hibernation): taken from the netpool block or FlexibleMemory, here and not on the submit path
+        IOP(10);
         if (g_canvas_mode) cv_gov_pin_io();   // test switch /data/bb_probe/govpin (the governor held on tier 0)
         cv_gov_lock_fps = player_lock() < FPS_LOCK_MAX ? (uint32_t)player_lock() : 0u;   // GOVGOAL: the rate the pairs are paced to
         pacefix_io();                         // test switch /data/bb_probe/pacefix (post-submit vblank pacing)
         free60_io();                          // switch /data/bb_probe/free60 (free60.h)
         slotplan_io();                        // switch /data/bb_probe/slotplan (the slot planner, multiplier Auto)
         ups_io(sceKernelGetProcessTime());    // switch /data/bb_probe/upscale (upscale.h)
+        IOP(11);
         if (g_canvas_mode) {   // GOVBUSY: the busy-skip rule switched FG off (the FG-off notice, once per session)
             static uint32_t s_busy_off_seen, s_depth_off_seen;
             static int s_busy_memo;
@@ -10565,6 +10948,7 @@ static void *io_thread(void *arg)
         // c236fix: the live A/B toggle of the tier's arbiter (/data/bb_probe/c236tr), every 2 s
         if (g_canvas_mode && __atomic_load_n(&g_cv_c236, __ATOMIC_ACQUIRE) != 0) cv_c236_tr_io();
 #endif
+        IOP(12);
 #if CV_MV_FG && defined(CV_GFLAGS2)
         if (g_canvas_mode && gv_mvfg_on()) canvas_flags_io();
 #endif
@@ -10577,6 +10961,7 @@ static void *io_thread(void *arg)
         if (g_canvas_mode && __atomic_exchange_n(&g_vov_req, 0, __ATOMIC_ACQ_REL)) {
             if (cv_osd_pipeline_ok()) (void)vov_ready();
         }
+        IOP(13);
         poll_n++;
         uint64_t io_now = sceKernelGetProcessTime();
         {   // notify: FG inert -> one message per reason kind; queued messages go out from this thread only (never the
@@ -10622,6 +11007,7 @@ static void *io_thread(void *arg)
                 }
             }
         }
+        IOP(14);
         {   // crashfix: recovered probe-guard faults (addr, RIP, tid), each logged once, the first VCFG_PROBE_NREC only
             static unsigned pg_cur = 0;
             char pgl[400];
@@ -10713,6 +11099,7 @@ static void *io_thread(void *arg)
         // updnotice.h: at most one manifest GET per 24 h, after 3 min of play, this thread only. Outside g_io_gate:
         // the network call can take seconds and late60_flip_step on the game's flip thread waits on that gate.
         un_io_tick(io_now);
+        IOP(15);
     }
     return NULL;
 }
@@ -10779,6 +11166,7 @@ static int rec_shift_on_flip(int is_mid, uint64_t flip_vb, uint64_t now_us)
     return 0;
 }
 
+#include "mon_late.h"
 #define MON_STARVED_PER_S 700u
 static void *mon_thread(void *arg)
 {
@@ -10824,7 +11212,10 @@ static void *mon_thread(void *arg)
             __atomic_store_n(&g_vblank_t_us, vs.processTime, __ATOMIC_RELEASE);
             __atomic_store_n(&g_vblank_cnt, vs.count, __ATOMIC_RELEASE);
             vblank_pll_update(vs.count, vs.processTime);
-            if (woke_vb) cc_mon_vblank_latency(vs.processTime);
+            if (woke_vb) {
+                cc_mon_vblank_latency(vs.processTime);
+                mon_late_look(vs.processTime);
+            }
         }
         __atomic_store_n(&g_cur_pending_flips, (uint32_t)(fs.flipPendingNum > 0 ? fs.flipPendingNum : 0), __ATOMIC_RELEASE);
         {   // LOOP: canvas frame finished on the GPU (seen within one monitor period)
@@ -12435,6 +12826,7 @@ static void tick(uint32_t n, uint32_t handle, uint32_t index, uint32_t mode)
         vs_window(sm_rfps);
         forcefg_sync();   // FORCEFG: a safety block that appeared since ends the force before the native-60 decisions
         lock60_sync();
+        flip_own_tick();
         // 1.4: Auto-detect 60 fps games during warmup (flips 60..120) before FG pacing begins.
         // Ignore uncapped loading spin-loops (> 75 fps, e.g. CUSA15090 at 754 fps) and games that explicitly set flipRate >= 1.
         if (n >= 60 && n <= INJECT_AFTER_FLIPS && sm_rfps >= 480u && sm_rfps <= 750u && !g_detected_60fps && g_game_flip_rate <= 0 && !lock_keeps60(1u)) {
@@ -12588,6 +12980,15 @@ static void tick(uint32_t n, uint32_t handle, uint32_t index, uint32_t mode)
                     g_last_disk_hash = 0;
                     gv_start(g_inject_on == 8 && mbufs_ready(handle) && fg_res_supported(g_bw, g_bh));
                     lg("auto-detect: game dropped to %.1f fps (30 fps class) -> FrameGen auto-enabled\n", rfps);
+                    // a splash at 60 made frame 120 say native_60fps; the VCFG app explains the LAST ladder line to the player
+                    if (g_ladder_classic_boot && !g_canvas_mode && !g_fg_off && g_inject_on == 8 && mbufs_ready(handle) &&
+                        strcmp(g_ladder_tag_last, "native_60fps") == 0) {
+                        g_ladder_tag_last = "classic_236";
+                        g_vs.ladder = 4;
+                        const char *own = g_fgp_want == FGP_CLASSIC && g_fgp == FGP_CLASSIC ? "[fg_path CLASSIC honoured] " : "";
+                        lg("LADDER step 4 (classic_236): %s%.1f fps at flip %u, only the start ran at 60 -> FG on\n", own, rfps, n);
+                        STAGE("LADDER step 4 (classic_236): %s%.1f fps at flip %u, only the start ran at 60 -> FG on", own, rfps, n);
+                    }
                 }
             }
         }
@@ -13401,10 +13802,10 @@ static void ladder_finish_frame120(uint32_t handle)
         if (g_cv_fail_short > 0u) {
             snprintf(why_buf, sizeof(why_buf),
                      "canvas failed (%s: need=0x%zx free=0x%zx short=0x%zx %u.%uMB, fmt=0x%x) -> classic-%s.auto written; native + "
-                     "scan-only this launch, restart the game for FG (classic 2.36)%s",
+                     "scan-only this launch, restart the game for FG (%s)%s",
                      cf, g_cv_fail_need, g_cv_fail_free, g_cv_fail_short,
-                     g_cv_short_10th_mb / 10u, g_cv_short_10th_mb % 10u, fmt, g_title_id, late);
-            vn_event_full(VN_LADDER_CLASSIC, g_cv_short_10th_mb, fmt, cf);
+                     g_cv_short_10th_mb / 10u, g_cv_short_10th_mb % 10u, fmt, g_title_id, memo_next_name(), late);
+            memo_next_notice(g_cv_short_10th_mb, fmt, cf);
         } else if (strstr(cf, "RES")) {
             snprintf(why_buf, sizeof(why_buf),
                      "canvas failed (%s: %ux%u fmt=0x%x) -> classic-%s.auto written; native + scan-only this launch, "
@@ -13414,9 +13815,9 @@ static void ladder_finish_frame120(uint32_t handle)
         } else {
             snprintf(why_buf, sizeof(why_buf),
                      "canvas failed (%s: fmt=0x%x %ux%u neo=%d) -> classic-%s.auto written; native + scan-only this launch, "
-                     "restart the game for FG (classic 2.36)%s",
-                     cf, fmt, g_bw, g_bh, (int)g_is_neo, g_title_id, late);
-            vn_event_full(VN_LADDER_CLASSIC, 0u, fmt, cf);
+                     "restart the game for FG (%s)%s",
+                     cf, fmt, g_bw, g_bh, (int)g_is_neo, g_title_id, memo_next_name(), late);
+            memo_next_notice(0u, fmt, cf);
         }
         why = why_buf;
     }
@@ -13514,15 +13915,18 @@ static void vout_fg_ctx_init(uint32_t handle, int from_vout)
             (__atomic_load_n(&g_mem_hibernating, __ATOMIC_ACQUIRE) || !late60_alloc_quiet_now())) {
             g_safe_done = 1;
             safe_refuse(__atomic_load_n(&g_mem_hibernating, __ATOMIC_ACQUIRE) ? "MEM HIBERNATING" : "GAME ALLOCATING");
-        } else if (g_inject_on == 8) safe_try_activate(handle);
+        } else if (g_inject_on == 8) {
+            if (gfl_setup_enter()) { safe_try_activate(handle); gfl_setup_leave(); }
+        }
         else safe_refuse("MODE");
     } else if (!g_safe && !g_safe_done && g_mbuf_state != 1 && g_inject_on == 8 && g_ngame >= 2) {
         if (__atomic_load_n(&g_late60_active, __ATOMIC_ACQUIRE) &&
             (__atomic_load_n(&g_mem_hibernating, __ATOMIC_ACQUIRE) || !late60_alloc_quiet_now())) {
             g_safe_done = 1;
             safe_refuse(__atomic_load_n(&g_mem_hibernating, __ATOMIC_ACQUIRE) ? "MEM HIBERNATING" : "GAME ALLOCATING");
-        } else {
+        } else if (gfl_setup_enter()) {
             safe_try_activate(handle);
+            gfl_setup_leave();
         }
     }
     if (g_auto_np_waiting) {
@@ -13553,6 +13957,12 @@ static void vout_fg_ctx_init(uint32_t handle, int from_vout)
     tile_load();
     lg("tile index: override %d, sweep %d (sweep default off; L3 + D-pad Left/Right changes the index in game)\n", (int)g_tile_override, (int)g_tile_sweep);
 #ifdef VCFG_DM_LESS   // the test harnesses of this function have no scanout_share
+    if (!strncmp(g_inert_reason, "INERT: NO MBUF", 14)) {   // refused without the "not enough display memory" line: say what was missing
+        const size_t one = scan_surface_stride();
+        STAGE("NO MBUF detail: need=0x%zx largest free 2M=0x%zx 64K=0x%zx reserve=0x%zx%s surface=0x%zx state=%d bufs=%d/%d %ux%u",
+              ((one + 0x1FFFFFu) & ~(size_t)0x1FFFFFu) + scan_margin(), dm_avail(0x200000), dm_avail(0x10000),
+              g_pre_size, g_pre_mem ? "" : " (not held)", one, (int)g_mbuf_state, g_nbuf, g_ngame, g_bw, g_bh);
+    }
     if (g_safe_active) ss_on_720();
     mlr_note();
 #endif
@@ -13714,15 +14124,28 @@ static int32_t gnm_sf_raw_call(int has_wl, uint32_t workload, uint32_t count, vo
 
 // FGSTATE: why can_fg8 && want_fg is false, from the same terms (read only: g_mbuf_state, not mbufs_ready, which
 // the gate already ran)
-static uint32_t fgs_gate_why_now(void)
+static FgsGate fgs_gate_now(void)
 {
-    FgsGate g = {
+    return (FgsGate){
         g_inert_reason[0] ? (strncmp(g_inert_reason, "INERT: SAFE", 11) == 0 ? 2 : 1) : 0,
         g_fg_off && !(!g_canvas_mode && g_ab_x_flag), g_cfg.framegen,
         native60_blocks_fg(), __atomic_load_n(&g_fg60_hold, __ATOMIC_ACQUIRE),
         g_inject_on == 8, g_work != NULL, g_sh8_ok, g_fmt_supported, fg_res_supported(g_bw, g_bh) && mid1080_res_ok(),
         g_prev_idx < game_idx_end(), g_mbuf_state == 1 };
+}
+static uint32_t fgs_gate_why_now(void)
+{
+    FgsGate g = fgs_gate_now();
     return fgs_gate_why(&g);
+}
+// flips: of this path. The first frames after the set-up starts only wait for the buffers, so the line comes later.
+static void fgs_pass_gpu(int vout, uint32_t flips)
+{
+    if (post_stop(vout, 0)) return;
+    const uint32_t why = fgs_gpu_why(fgs_gate_now());
+    if (g_gpu_state < 0 || flips >= INJECT_AFTER_FLIPS + 180u)
+        fgs_pass(why, vout, g_gpu_state < 0 ? "the GPU block failed to start" : "the GPU block has not started");
+    else fgs_note(why);
 }
 static uint32_t fgs_canvas_why_now(void)
 {
@@ -13745,7 +14168,7 @@ static void fg_slot_reused(uint32_t slot)
 
 static void gpu_init_step(uint32_t handle)
 {
-    if (g_gpu_state == 0 ? mbufs_ready(handle) || (osd_alone() && osd_fits() && cv_osd_want()) : g_gpu_menu && mbufs_ready(handle)) gpu_init();
+    if (g_gpu_state == 0 ? mbufs_ready(handle) || (osd_alone() && osd_fits() && (cv_osd_want() || post_try())) : g_gpu_menu && mbufs_ready(handle)) gpu_init();
 }
 static OsdPic osd_picture(int32_t handle, uint32_t idx)
 {
@@ -13790,6 +14213,9 @@ static int32_t flip_inner_ex(int has_wl, uint32_t workload, uint32_t count, void
 {
     RS_HOOK_SCOPE(1);
     __attribute__((cleanup(gnm_flip_out), unused)) const int in = __atomic_add_fetch(&g_gnm_flip_in, 1, __ATOMIC_SEQ_CST);
+    br_flip((int)index);   // borrow.h
+    tail_flip();           // tail_scan.h
+    __attribute__((cleanup(flip_big_rel))) int big = -1;   // g_flip_big slot of a flip with GV_MAXE or more command buffers
     void **own_d = dcb; const uint32_t *own_s = dcbSz, own_n = count;   // the game's lists as they came
     if (owed_again((int32_t)handle, (int32_t)index, flipArg, count, dcb, dcbSz)) {
         void *d[1] = { g_owed.fb };
@@ -13799,6 +14225,7 @@ static int32_t flip_inner_ex(int has_wl, uint32_t workload, uint32_t count, void
         g_owed.on = rc != 0;
         return rc;
     }
+    flst_note(own_n, flip_dcb_max());
     uint64_t t_hook_in = sceKernelGetProcessTime();
 #if VCFG_DEV_REMOTE
     UpsList um0;
@@ -13884,6 +14311,7 @@ static int32_t flip_inner_ex(int has_wl, uint32_t workload, uint32_t count, void
         }
     }
     if (ups < 0) {   // UPSCALE front: our buffer holds an old picture. No generation, no OSD pass; the next frame starts cold
+        if (!hib_skip && g_flips >= INJECT_AFTER_FLIPS) fgs_pass(FGW_UPSCALE_PASS, 0, "the upscale pass is not in this frame");
         pyr_cache_invalidate();
         g_prev2_idx = g_prev_idx = 0xFFFFFFFFu;
         uint64_t t_sub_ups = sceKernelGetProcessTime();
@@ -13895,12 +14323,26 @@ static int32_t flip_inner_ex(int has_wl, uint32_t workload, uint32_t count, void
     }
 
     menu_rest();
-    const int osd_only = g_inject_on == 0 && osd_alone() && cv_osd_want();   // MENU: the overlay on the game's frame, nothing else
-    if ((g_inject_on || osd_only) && g_flips >= INJECT_AFTER_FLIPS && count >= 1 && count <= (GV_MAXE - 1u) && dcb && dcbSz && index < (uint32_t)g_nbuf) {
+    const int osd_only = g_inject_on == 0 && osd_alone() && (cv_osd_want() || post_on());   // MENU: the overlay on the game's frame, nothing else
+    if ((g_inject_on || osd_only) && g_flips >= INJECT_AFTER_FLIPS && count > flip_dcb_max()) {   // no generation and no overlay on this flip: say so once
+        fgs_note(FGW_TOO_MANY_DCB);
+        static int many_dcb_logged = 0;
+        if (!many_dcb_logged) {
+            many_dcb_logged = 1;
+            lg("fallback: %u command buffers in one flip, limit %u -> passing original SubmitAndFlip unchanged\n", count, flip_dcb_max());
+        }
+    } else if (g_flips >= INJECT_AFTER_FLIPS && (g_inject_on || osd_only)) {
+        if (!count || !dcb || !dcbSz) fgs_pass(FGW_BAD_DCB, 0, "no command buffers in the flip");
+        else if (index >= (uint32_t)g_nbuf) fgs_pass(FGW_BUFFER_INDEX, 0, "the flip shows no registered buffer");
+        else if (count >= GV_MAXE && (big = flip_big_acq()) < 0) fgs_pass(FGW_NO_SCRATCH, 0, "all large command buffer lists are in use");
+    }
+    if ((g_inject_on || osd_only) && g_flips >= INJECT_AFTER_FLIPS && count >= 1 && (count <= (GV_MAXE - 1u) || big >= 0) && dcb && dcbSz && index < (uint32_t)g_nbuf) {
         int dcb_valid = 1;
+        const uint64_t t_chk = big >= 0 ? sceKernelGetProcessTime() : 0ull;
         for (uint32_t i = 0; i < count; i++) {
             if (!dcb[i] || !dcbSz[i] || (dcbSz[i] & 3u) || dcbSz[i] > (16u << 20) || !dcb_mem_ok((uintptr_t)dcb[i], dcbSz[i])) {
                 dcb_valid = 0;
+                fgs_note(FGW_BAD_DCB);
                 static int dcb_err_logged = 0;
                 if (!dcb_err_logged) {
                     dcb_err_logged = 1;
@@ -13909,6 +14351,7 @@ static int32_t flip_inner_ex(int has_wl, uint32_t workload, uint32_t count, void
                 break;
             }
         }
+        if (big >= 0) flst_check(sceKernelGetProcessTime() - t_chk);
         if (!hib_skip && dcb_valid) gpu_init_step(handle);
         if (cusa04529_audio_title() && (g_flips == INJECT_AFTER_FLIPS || g_flips == 600u))
             a10249_log_budget(g_flips == INJECT_AFTER_FLIPS ? "f:120" : "f:600");
@@ -13954,6 +14397,7 @@ static int32_t flip_inner_ex(int has_wl, uint32_t workload, uint32_t count, void
                        (unsigned long long)*pl, ps[0], ps[1], ps[63], ps[255]);
                     g_pend_seq = 0;
                 }
+                g_pc_ts = !g_cc_quiet || g_log;   // the same condition as lgd()
                 if (g_inject_on >= 6) {
                     uint32_t ps = (g_flips + 1) & 3;
                     if (g_inject_on == 8) gv_slot_stats(ps);
@@ -13963,6 +14407,12 @@ static int32_t flip_inner_ex(int has_wl, uint32_t workload, uint32_t count, void
                         g_ts_slot_seen = ts[0];
                         if (!g_ts_first) { g_ts_first = ts[0]; g_ts_cpu_first = g_slot_cpu[ps]; }
                         g_ts_last = ts[0]; g_ts_cpu_last = g_slot_cpu[ps];
+                        volatile uint64_t *pct = (volatile uint64_t *)(g_gpu + SLOT0 + ps * SLOT_SZ + PC_TS_OFF);
+                        uint64_t pc_wait = (g_inject_on == 8 && pct[0] && pct[1] > pct[0]) ? pct[1] - pct[0] : 0;
+                        if (pc_wait) {
+                            g_pc_wait_sum += pc_wait; g_pc_wait_n++;
+                            if (pc_wait > g_pc_wait_max) g_pc_wait_max = pc_wait;
+                        }
                         for (int i = 0; i < 4; i++) g_ts_pass[i] += (ts[i + 1] > ts[i]) ? ts[i + 1] - ts[i] : 0;
                         if (g_inject_on == 8 && g_ts_ticks_per_ms && g_freq && g_slot_cpu[ps] && g_tl_n < 96u) {   // TAIL
                             double lag = (double)ts[0] / (double)g_ts_ticks_per_ms - (double)g_slot_cpu[ps] * 1000.0 / (double)g_freq;
@@ -13989,7 +14439,8 @@ static int32_t flip_inner_ex(int has_wl, uint32_t workload, uint32_t count, void
                                 if (t2[7] && t2[5] >= t2[4] && t2[7] >= t2[5] && t2[6] >= t2[7]) {
                                     g_pp_split[0] += t2[5] - t2[4];
                                     g_pp_split[1] += t2[7] - t2[5];
-                                    g_pp_split[2] += t2[6] - t2[7];
+                                    uint64_t pc = t2[6] - t2[7];
+                                    g_pp_split[2] += (pc_wait && pct[0] >= t2[7] && pct[1] <= t2[6]) ? pc - pc_wait : pc;
                                     g_pp_split_n++;
                                     if (g_cfg.below30 && g_ts_ticks_per_ms)
                                         b30x_add(&g_b30x, b30x_ticks_us(ts[3] > ts[2] ? ts[3] - ts[2] : 0u, g_ts_ticks_per_ms),
@@ -14096,6 +14547,10 @@ static int32_t flip_inner_ex(int has_wl, uint32_t workload, uint32_t count, void
                                        g_pp_g2_n, (double)g_pp_g2[0] / g2n / unit * 1000.0, (double)g_pp_g2[1] / g2n / unit * 1000.0,
                                        (double)g_pp_g2[2] / g2n / unit * 1000.0);
                                 }
+                                if (g_pc_wait_n)
+                                    lgd("PCOPY flip wait ms: avg %.2f max %.2f (frames %u), not in pcopy8\n",
+                                       (double)g_pc_wait_sum / g_pc_wait_n / unit * 1000.0, (double)g_pc_wait_max / unit * 1000.0, g_pc_wait_n);
+                                g_pc_wait_sum = g_pc_wait_max = 0; g_pc_wait_n = 0;
                                 for (int i = 0; i < 10; i++) g_pp[i] = 0;
                                 for (int i = 0; i < 5; i++) g_pp_split[i] = 0;
                                 for (int i = 0; i < 3; i++) g_pp_g2[i] = 0;
@@ -14112,6 +14567,7 @@ static int32_t flip_inner_ex(int has_wl, uint32_t workload, uint32_t count, void
                             g_ts_n = 0; g_ts_first = 0; for (int i = 0; i < 4; i++) g_ts_pass[i] = 0;
                         }
                         ts[0] = 0;   // consumed: a slot no DCB rewrites (nothing injected) is not read again as new
+                        pct[0] = 0;   // read once: build_dcb_post8 reuses the slot and does not clear it
                     }
                     g_slot_cpu[slot] = cpu;
                 }
@@ -14392,7 +14848,7 @@ static int32_t flip_inner_ex(int has_wl, uint32_t workload, uint32_t count, void
                     }
                     flip_idx = mi1;
                     second_flip = 1;
-                } else if (!g_canvas_mode && (g_inject_on == 8 || osd_only) && g_sh8_ok && osd_fits()) {
+                } else if (!g_canvas_mode && (g_inject_on == 8 || osd_only) && !post_stop(0, count) && g_sh8_ok && osd_fits()) {
                     // 1.4: Native / Post-only path (FG off in menu, or 60fps game): draw OSD menu/overlay + RCAS/Enhance on cur.
                     OsdPic o = osd_picture((int32_t)handle, index);
                     uint32_t tidx = tile_idx_now();
@@ -14454,14 +14910,14 @@ static int32_t flip_inner_ex(int has_wl, uint32_t workload, uint32_t count, void
 
                 static gv_sub_scratch_t s_flip_scr[4];
                 int fss = -1;
-                for (int fi_s = 0; fi_s < 4; fi_s++) {
+                for (int fi_s = 0; big < 0 && fi_s < 4; fi_s++) {
                     if (!__atomic_exchange_n(&s_flip_scr[fi_s].busy, 1, __ATOMIC_ACQUIRE)) { fss = fi_s; break; }
                 }
                 void *ld2[GV_MAXE]; uint32_t ls2[GV_MAXE]; void *lc2[GV_MAXE]; uint32_t lcs2[GV_MAXE];
-                void **d2 = fss >= 0 ? s_flip_scr[fss].d : ld2;
-                uint32_t *s2 = fss >= 0 ? s_flip_scr[fss].s : ls2;
-                void **c2 = fss >= 0 ? s_flip_scr[fss].c : lc2;
-                uint32_t *cs2 = fss >= 0 ? s_flip_scr[fss].cs : lcs2;
+                void **d2 = big >= 0 ? g_flip_big[big].d : fss >= 0 ? s_flip_scr[fss].d : ld2;
+                uint32_t *s2 = big >= 0 ? g_flip_big[big].s : fss >= 0 ? s_flip_scr[fss].s : ls2;
+                void **c2 = big >= 0 ? g_flip_big[big].c : fss >= 0 ? s_flip_scr[fss].c : lc2;
+                uint32_t *cs2 = big >= 0 ? g_flip_big[big].cs : fss >= 0 ? s_flip_scr[fss].cs : lcs2;
                 if (n * 4u > (cv_built ? (CV_DCB_END - CV_DCB) : (dcb8 ? DCB8_SZ : 0x800u))) {
                     static int warned = 0;
                     if (!warned) { warned = 1; lg("ERROR: our DCB is %u dwords, memory layout overlap\n", n); }
@@ -14577,6 +15033,7 @@ static int32_t flip_inner_ex(int has_wl, uint32_t workload, uint32_t count, void
                     else canvas_osd_unsent();
                     prodiag_wd_pair(0, wd_mid, slot, 0u, wd_bytes);
                     pyr_cache_invalidate();
+                    fgs_pass(FGW_NO_ROOM, 0, "no place in the flip queue, or the work memory is being given back");
                     uint64_t t_sub_hib = sceKernelGetProcessTime();
                     g_last_submit_enter_t = t_sub_hib;
                     lat_fifo_push(index, flipArg, t_hook_in, t_sub_hib, pace_pre ? (t_p1 - t_p0) : 0ull);
@@ -14626,6 +15083,7 @@ static int32_t flip_inner_ex(int has_wl, uint32_t workload, uint32_t count, void
                     pll_canvas_pair((int32_t)handle, sceKernelGetProcessTime(), dt_enter_us, slot, g_flips, fourth_flip ? 3u : (third_flip ? 2u : 1u));
                 if (fr >= 0 && cv_built) free60_sent(second_flip);
                 int32_t rc = gnm_submit_and_flip_raw(has_wl, workload, ncount, d2, s2, ccb ? c2 : ccb, ccbSz ? cs2 : ccbSz, handle, flip_idx, flipMode, flipArg);
+                flst_sent(own_n, rc, second_flip);
                 if (fss >= 0) __atomic_store_n(&s_flip_scr[fss].busy, 0, __ATOMIC_RELEASE);
                 if (cv_built && rc != 0) canvas_submit_error(rc == (int32_t)0x80290012 ? 0 : rc);   // flip queue full: the pair was never sent, no fault of the canvas
                 if (!cv_built && rc == (int32_t)0x80290012) canvas_osd_unsent();
@@ -14753,7 +15211,10 @@ static int32_t flip_inner_ex(int has_wl, uint32_t workload, uint32_t count, void
                     }
                 }
                 return rc;
-            } else if (g_flips == INJECT_AFTER_FLIPS) {
+            }
+            fgs_note(FGW_NO_FLIP_PACKET);
+            const int first_no_tail = fgs_pass_first(FGW_NO_FLIP_PACKET, 0);
+            if (g_flips == INJECT_AFTER_FLIPS) {
                 snprintf(g_inert_reason, sizeof(g_inert_reason), "INERT: NO FLIP TAIL");
                 lg("inject skipped: tail marker not found (nd=%u)\n", nd);
                 {   // diagnostic for games whose flip tail differs: dump the last DCB (up to 160 dwords) and the marker search result
@@ -14771,7 +15232,11 @@ static int32_t flip_inner_ex(int has_wl, uint32_t workload, uint32_t count, void
                             if (dw[i] == 0xC03E1000u && dw[i+1] == 0x68750777u) lg("  marker at dword %u (tail would be %u dwords)\n", i, nd - i);
                     }
                 }
+            } else if (first_no_tail) {
+                lg("fallback: no flip packet at the end of DCB[%u] (%u dwords, flip %u) -> passing original SubmitAndFlip unchanged\n", last, nd, g_flips);
             }
+        } else if (dcb_valid) {
+            fgs_pass_gpu(0, g_flips);
         }
     }
 #endif
@@ -15023,6 +15488,7 @@ static int32_t vout_submit_and_flip(uint32_t *dcb, uint32_t n_dwords, int32_t ha
 int32_t sceVideoOutSubmitFlip_hook(int32_t handle, int32_t index, uint32_t mode, int64_t arg)
 {
     RS_HOOK_SCOPE(!vcfg_in_submit_get());   // nested in a gnm hook: counted there
+    if (!vcfg_in_submit_get()) { br_flip(index); tail_flip(); }   // borrow.h, tail_scan.h
     if (g_vt_hooked && !vcfg_in_submit_get()) {
         if (g_vo_submit_flips + 1u >= VT_START_FLIP && !g_vt_dumped) g_vt_on = 1;
         vt_rec(VT_FLIP, (uint32_t)index, mode, (uint32_t)arg, (uint32_t)handle, NULL, 0);
@@ -15117,6 +15583,7 @@ int32_t sceVideoOutSubmitFlip_hook(int32_t handle, int32_t index, uint32_t mode,
         }
     }
     if (ups < 0) {   // UPSCALE front: our pass is not finished: as in flip_inner_ex; it was sent before the flip, if at all
+        if (!hib_skip && vf >= INJECT_AFTER_FLIPS) fgs_pass(FGW_UPSCALE_PASS, 1, "the upscale pass is not in this frame");
         pyr_cache_invalidate();
         g_prev2_idx = g_prev_idx = 0xFFFFFFFFu;
         uint64_t vo_t_ups = sceKernelGetProcessTime();
@@ -15130,7 +15597,7 @@ int32_t sceVideoOutSubmitFlip_hook(int32_t handle, int32_t index, uint32_t mode,
     }
 
     menu_rest();
-    const int osd_only = g_inject_on == 0 && osd_alone() && cv_osd_want();   // MENU: as in flip_inner_ex
+    const int osd_only = g_inject_on == 0 && osd_alone() && (cv_osd_want() || post_on());   // MENU: as in flip_inner_ex
     if ((g_inject_on || osd_only) && (vf >= INJECT_AFTER_FLIPS || g_flips >= INJECT_AFTER_FLIPS || g_vout_fg_inited) && u_idx < (uint32_t)g_nbuf) {
         if (!hib_skip) gpu_init_step((uint32_t)handle);
         if (g_gpu_state == 1) {
@@ -15293,7 +15760,7 @@ int32_t sceVideoOutSubmitFlip_hook(int32_t handle, int32_t index, uint32_t mode,
                 }
                 flip_idx = mi1;
                 second_flip = 1;
-            } else if (!g_canvas_mode && (g_inject_on == 8 || osd_only) && g_sh8_ok && osd_fits()) {
+            } else if (!g_canvas_mode && (g_inject_on == 8 || osd_only) && !post_stop(1, 0) && g_sh8_ok && osd_fits()) {
                 OsdPic o = osd_picture(handle, u_idx);
                 uint32_t tidx = tile_idx_now();
                 n = build_dcb_post8(mine, o.va, o.w, o.h, o.pitch, tidx, pic_flush_bytes(o.pitch, o.h, tidx), slot, vf, k_nop64_pkt);
@@ -15343,6 +15810,7 @@ int32_t sceVideoOutSubmitFlip_hook(int32_t handle, int32_t index, uint32_t mode,
                     else canvas_osd_unsent();
                     prodiag_wd_pair(0, wd_mid, slot, 0u, wd_bytes);
                     pyr_cache_invalidate();
+                    fgs_pass(FGW_NO_ROOM, 1, "no place in the flip queue, or the work memory is being given back");
                     uint64_t vo_t_hib = sceKernelGetProcessTime();
                     g_vo_last_submit_enter_t = vo_t_hib;
                     lat_fifo_push(u_idx, arg, t_hook_in, vo_t_hib, pace_pre ? (vo_t_p1 - vo_t_p0) : 0ull);
@@ -15374,6 +15842,9 @@ int32_t sceVideoOutSubmitFlip_hook(int32_t handle, int32_t index, uint32_t mode,
                 // (the gnm path keeps its copied flip tail there too)
                 int gpu_flip = vout_gpu_flip_title() && !g_canvas_mode && dcb8 && g_pcopy_on && second_flip && !third_flip &&
                                show_idx != u_idx && n > 64u && mine[n - 64u] == k_nop64_pkt[0];
+                // The overlay / post pass alone: the flip goes behind it on the GPU. A CPU flip shows the frame before the pass has drawn on it whenever
+                // the ring still holds other work, the game's next frame for one (review of 2026-12-25; the counter flickers with FG off).
+                if (!second_flip && !cv_built && n > 64u && mine[n - 64u] == k_nop64_pkt[0]) gpu_flip = 1;
                 int32_t s_rc = 0, vr1 = 0;
                 if (gpu_flip) {
                     vout_prepare_flip_tail(mine + n - 64u);
@@ -15485,7 +15956,11 @@ int32_t sceVideoOutSubmitFlip_hook(int32_t handle, int32_t index, uint32_t mode,
                 if (g_vt_hooked && g_vt_n >= VT_N) vt_dump();
                 return vr1;
             }
+        } else {
+            fgs_pass_gpu(1, vf);
         }
+    } else if (vf >= INJECT_AFTER_FLIPS && u_idx >= (uint32_t)g_nbuf && (g_inject_on || osd_only)) {
+        fgs_pass(FGW_BUFFER_INDEX, 1, "the flip shows no registered buffer");
     }
 #endif
     uint64_t vo_t_fb = sceKernelGetProcessTime();
@@ -15563,10 +16038,14 @@ static void upsrep_note(const char *where);   // ups_report.h (dev): how often t
 #include "render_scale.h"   // RSCALE: the game's own 1920x1080 constants (flag LOG_DIR/render_scale, off by default)
 #include "ue_scale.h"       // UE SCALE: Unreal 4, the code that reads r.ScreenPercentage (command "ue" of the same flag)
 #include "render_mode.h"    // RENDER MODE: the menu row "Render scale" on top of it (config key render_mode, off by default)
+static void rm_answer(int32_t rc, const VoAttr *a) { if (rc == (int32_t)0x80290005 && a) rm_refused(a->width, a->height); }   // each answer the game gets to RegisterBuffers
 #include "uncap.h"          // UNCAP: the frame limit a game puts on itself (flag LOG_DIR/uncap, off by default)
 #include "game_imports.h"   // the game's own calls of a system function, found in its image
 #include "neomap.h"         // NEOMAP: where the game asks "is this a Pro?", and a yes at one place (flags LOG_DIR/neomap, LOG_DIR/uncap "neo <k>")
 #include "mempool_probe.h"  // MEMPOOL: does the game keep its memory in a kernel memory pool, and how much of it is unused (flag LOG_DIR/mempool_probe)
+#include "tail_scan.h"      // TAILSCAN: our picture behind the game's own display buffer (flag LOG_DIR/tail_scan, off without it)
+#include "borrow.h"         // BORROW: a display buffer the game never shows as the target of the generated frame (flag LOG_DIR/borrow)
+#include "pool_scanout.h"   // POOLSCAN: would VideoOut take a picture out of the game's own kernel memory pool? (flag LOG_DIR/mempool_scanout, once)
 #include "uncap_auto.h"     // UNCAP AUTO: the menu row "Unlock FPS" on top of it (config key uncap_auto, off by default)
 #include "black_watch.h"    // a start on a changed constant that shows nothing
 
@@ -15599,6 +16078,7 @@ int32_t sceVideoOutRegisterBuffers_hook(int32_t handle, int32_t startIndex, void
 #ifdef VCFG_MIDS_LIVE
     ml_game_registers(startIndex, bufferNum, attr);   // mids_live.h: ours make room first
 #endif
+    br_reg(startIndex, bufferNum, addresses, attr);   // borrow.h
     int is_aux_plane = (startIndex > 0 && g_bw > 0 && attr &&
                         (attr->width != g_bw || attr->height != g_bh || attr->tilingMode != g_attr.tilingMode));
     static int s_slot0_extended = 0;
@@ -15701,6 +16181,7 @@ int32_t sceVideoOutRegisterBuffers_hook(int32_t handle, int32_t startIndex, void
         }
         int32_t r0 = HOOK_CONTINUE(sceVideoOutRegisterBuffers, int32_t (*)(int32_t, int32_t, void *const *, int32_t, const VoAttr *),
                                    handle, startIndex, addresses, bufferNum, attr);
+        rm_answer(r0, attr);
         s_slot0_extended = 0;
         g_ngame = (strcmp(g_title_id, "CUSA07820") == 0 && startIndex > 0 && bufferNum >= 2 && bufferNum <= 8) ? bufferNum : g_game_idx_hi;
         if (g_ngame > 2) {
@@ -15821,8 +16302,8 @@ int32_t sceVideoOutRegisterBuffers_hook(int32_t handle, int32_t startIndex, void
                 g_safe = 1;   // safe_try_activate takes the late separate group at frame INJECT_AFTER_FLIPS
                 g_mbuf_state = 0;
                 g_vq_on = 0;
-                int32_t rd = HOOK_CONTINUE(sceVideoOutRegisterBuffers, int32_t (*)(int32_t, int32_t, void *const *, int32_t, const VoAttr *),
-                                           handle, startIndex, addresses, bufferNum, attr);
+                int32_t rd = vo_register_raw(handle, startIndex, addresses, bufferNum, attr);   // with the exact rows, should the game have rounded them
+                rm_answer(rd, attr);
                 if (rd >= 0) g_game_attr_slot = rd;
                 STAGE("RegisterBuffers done (deferred to frame %d, shave_mode=%d) = 0x%08x", INJECT_AFTER_FLIPS, g_cfg.shave_mode,
                       (unsigned)rd);
@@ -15830,11 +16311,17 @@ int32_t sceVideoOutRegisterBuffers_hook(int32_t handle, int32_t startIndex, void
             }
             if (g_t_is_neo && one)
                 lg("SCANOUT: neo linear=0 one=0x%zx path=regbuf (ours share the game's group: tiled)\n", one);
-            if (g_t_is_neo && one && g_pre_mem && g_pre_size < one) {   // Neo only: base PS4 keeps its reserve as before
+            // kept for the 1920x1080 mid of frame 120, native frames until then; g_inject_on is not set before that frame
+            const int held8 = one && !g_safe_done && g_flips < INJECT_AFTER_FLIPS && g_vo_submit_flips < INJECT_AFTER_FLIPS &&
+                              read_mode_raw() == 8 && mid1080_in_reserve(one) != 0;
+            if (held8)
+                STAGE("SCANOUT: early reserve 0x%zx < scanout 0x%zx: kept for a 1920x1080 mid", g_pre_size, one);
+            if (g_t_is_neo && one && g_pre_mem && g_pre_size < one && !held8) {   // Neo only: base PS4 keeps its reserve as before
                 // a reserve smaller than one scanout (Neo tiled: 0xa00000 against an 8 MB reserve) cannot hold it: given
                 // back to the game instead of staying pinned beside the allocation below
                 lg("SCANOUT: early reserve 0x%zx < scanout 0x%zx: released\n", g_pre_size, one);
                 STAGE("SCANOUT: early reserve 0x%zx < scanout 0x%zx: released", g_pre_size, one);
+                if (g_pre_size < PRE_FLOOR_PRO) g_pr_short = 1;
                 release_early_mem();
             }
             if (one && g_pre_mem) {
@@ -15846,7 +16333,7 @@ int32_t sceVideoOutRegisterBuffers_hook(int32_t handle, int32_t startIndex, void
                     // pool below g_pre_mem remains 100% contiguous for post-RegisterBuffers arenas (e.g. CUSA13323,
                     // CUSA17722, CUSA01154, CUSA32946).
                     size_t used_pre = (one * (size_t)nm + 0x1FFFFFu) & ~(size_t)0x1FFFFFu;
-                    if (used_pre < 0x800000u) used_pre = 0x800000u;
+                    if (used_pre < g_pre_floor) used_pre = g_pre_floor;
                     if (used_pre > 0 && used_pre < g_pre_size) {
                         long old_pm = g_pre_mem_phys;
                         shrink_early_mem_to_ex(used_pre, 0);
@@ -15882,7 +16369,7 @@ int32_t sceVideoOutRegisterBuffers_hook(int32_t handle, int32_t startIndex, void
                     m = (uint8_t *)g_pre_mem;
                 }
             }
-            for (int want = (mem_tight ? 1 : max_extra); one && !m && want >= 1; want--) {
+            for (int want = (mem_tight ? 1 : max_extra); one && !m && !held8 && want >= 1; want--) {
                 m = (uint8_t *)alloc_mbufs((one * (size_t)want + 0x1FFFFFu) & ~(size_t)0x1FFFFFu);
                 if (m) nm = want;
             }
@@ -16054,6 +16541,7 @@ int32_t sceVideoOutRegisterBuffers_hook(int32_t handle, int32_t startIndex, void
         rn = vo_register_raw(handle, startIndex, addresses, bufferNum, attr);
     }
 #endif
+    rm_answer(rn, attr);
     if (rn >= 0 && startIndex == 0) g_game_attr_slot = rn;
     if (rn >= 0 && startIndex == 0 && g_og2_active &&
         og2_game_reregistered(handle, attr, g_game_idx_hi > bufferNum ? g_game_idx_hi : bufferNum))
@@ -16084,6 +16572,7 @@ int32_t sceVideoOutRegisterBuffers_hook(int32_t handle, int32_t startIndex, void
 #if VCFG_DEV_REMOTE
     if (rn >= 0 && startIndex == 0) vop_note(handle, addresses, bufferNum, attr);
 #endif
+    if (rn >= 0 && startIndex == 0) psp_note(handle, bufferNum, attr);
     return rn;
 }
 
@@ -16916,6 +17405,24 @@ static void menu_none(void)
     vn_event_s(VN_NO_MENU, why);
 }
 
+// The buttons of the menu were let go too early. A player who does not know that they have to be held sees nothing at all and takes the
+// menu for broken (2.38-beta2, 2026-12-25: he changed the buttons instead). Told once in a start, at the second short press within 10 s:
+// a game may use the same two buttons for something of its own, but not that often.
+static void menu_short_press(uint32_t combo, uint64_t held_us, uint64_t now)
+{
+    static uint64_t last;
+    static int logged, told;
+    if (held_us < 60000ull) return;   // both down in passing
+    char cname[32];
+    menu_combo_name(combo, cname, sizeof(cname));
+    if (logged < 8) { logged++; lg("menu: %s held %u of %d ms, not opened\n", cname, (unsigned)(held_us / 1000ull), g_cfg.menu_hold_ms); }
+    if (!told && last && now - last < 10000000ull && !__atomic_load_n(&g_menu_shows, __ATOMIC_ACQUIRE)) {
+        told = 1;
+        vn_event_full(VN_NO_MENU, (uint32_t)((g_cfg.menu_hold_ms + 999) / 1000), 0, cname);
+    }
+    last = now;
+}
+
 // The menu's thread: one read of the pad. What the game gets of it: pad_keep.h.
 static void pad_menu_real(const PadDataRaw *latest)
 {
@@ -16957,10 +17464,10 @@ static void pad_menu_real(const PadDataRaw *latest)
     { static uint32_t tile_prev; uint32_t te = raw_btn & ~tile_prev; tile_prev = raw_btn;
       if (!g_menu_open && (raw_btn & PAD_L3) && (te & (PAD_RIGHT | PAD_LEFT))) tile_hotkey((te & PAD_RIGHT) ? 1 : -1); }
 
+    static uint32_t hz_prev_btn;
+    const uint32_t hz_edge = raw_btn & ~hz_prev_btn;
+    hz_prev_btn = raw_btn;   // with the menu open too: the circle that closes it, still held, is no answer to the question that comes then
     if (!g_menu_open) {
-        static uint32_t hz_prev_btn;
-        uint32_t hz_edge = raw_btn & ~hz_prev_btn;
-        hz_prev_btn = raw_btn;
         if (__atomic_load_n(&g_hz_confirm_until, __ATOMIC_ACQUIRE) > now && (hz_edge & (PAD_CROSS | PAD_CIRCLE))) {
             if (hz_edge & PAD_CROSS) hz_confirm_accept(now);
             else hz_confirm_cancel_pad(now);
@@ -16997,6 +17504,7 @@ static void pad_menu_real(const PadDataRaw *latest)
                 g_pad_rep_t = now;
             }
         } else {
+            if (g_combo_t && !g_combo_fired) menu_short_press(combo, now - g_combo_t, now);
             g_combo_t = 0;
             g_combo_fired = 0;
         }
@@ -17062,6 +17570,7 @@ static void pad_menu_real(const PadDataRaw *latest)
     // settings); Left/Right change the row it points at, and the selection stays on that row when others appear or hide.
     int vis[OPT_ROW_N], nvis = opt_menu_rows_cv(g_menu_edit.framegen, g_menu_edit.preset, g_menu_edit.fps_lock, g_canvas_mode, vis);
     OptState os; opt_state_now(&g_menu_edit, &os);   // "Render scale" is there or not, as osd_build_slot shows it
+    nvis = opt_menu_add_post(vis, nvis, os.post);
     nvis = opt_menu_add_render(vis, nvis, os.rm);
     nvis = opt_menu_add_uncap(vis, nvis, os.uc);
 #ifdef OPT_ROW_UPSCALER
@@ -17079,6 +17588,7 @@ static void pad_menu_real(const PadDataRaw *latest)
         { fg_config_t e = g_menu_edit; cfg_slim(&e); g_menu_edit = e; }   // SLIM: the menu shows what is applied, not a value the plugin drops (second review, B)
         nvis = opt_menu_rows_cv(g_menu_edit.framegen, g_menu_edit.preset, g_menu_edit.fps_lock, g_canvas_mode, vis);
         opt_state_now(&g_menu_edit, &os);
+        nvis = opt_menu_add_post(vis, nvis, os.post);
         nvis = opt_menu_add_render(vis, nvis, os.rm);
         nvis = opt_menu_add_uncap(vis, nvis, os.uc);
 #ifdef OPT_ROW_UPSCALER
@@ -17112,7 +17622,7 @@ static void pad_menu_real(const PadDataRaw *latest)
         // Frame generation that is on stays on: its default is 0 for a title outside the list and in a menu that runs at 60,
         // and that 0 went into the title's file. The launcher's keys without a row here stay too.
         if (had.framegen) g_menu_edit.framegen = 1;
-        g_menu_edit.pro_try = had.pro_try; g_menu_edit.fg_path = had.fg_path; g_menu_edit.overlay_only = had.overlay_only;
+        g_menu_edit.pro_try = had.pro_try; g_menu_edit.fg_path = had.fg_path; g_menu_edit.overlay_only = had.overlay_only; g_menu_edit.post_only = had.post_only;
         g_menu_edit.menu_hold_ms = had.menu_hold_ms; g_menu_edit.two_buffer = had.two_buffer; g_menu_edit.manual_mode = had.manual_mode;
         if (had.manual_mode) { g_menu_edit.pace_order = had.pace_order; g_menu_edit.shave_mode = had.shave_mode; g_menu_edit.reg_mode = had.reg_mode; g_menu_edit.post_mid = had.post_mid; }
         g_menu_edit.menu_combo = g_cfg.menu_combo;   // the hotkey is not a visible setting: defaults must not change it
@@ -17125,6 +17635,7 @@ static void pad_menu_real(const PadDataRaw *latest)
         const int row = vis[g_menu_sel];
         nvis = opt_menu_rows_cv(g_menu_edit.framegen, g_menu_edit.preset, g_menu_edit.fps_lock, g_canvas_mode, vis);
         opt_state_now(&g_menu_edit, &os);
+        nvis = opt_menu_add_post(vis, nvis, os.post);
         nvis = opt_menu_add_render(vis, nvis, os.rm);
         nvis = opt_menu_add_uncap(vis, nvis, os.uc);
 #ifdef OPT_ROW_UPSCALER
@@ -17168,7 +17679,7 @@ static void *pad_poll_thread(void *arg)
 {
     (void)arg;
     int32_t uid = -1, handle = -1, errs = 0;
-    int share_was = -1;
+    int share_was = -1, no_user = 0, no_handle = 0;
     uint32_t cpu_n = 0;
     const int32_t core = ((int32_t (*)(OrbisPthread, uint64_t))(void *)scePthreadSetaffinity)(scePthreadSelf(), 0x40ull);
     lg("pad poll: core 6: 0x%08x\n", (unsigned)core);
@@ -17180,9 +17691,17 @@ static void *pad_poll_thread(void *arg)
         if (g_flips < INJECT_AFTER_FLIPS + 60 && g_vo_submit_flips < INJECT_AFTER_FLIPS + 60) continue;
         padhook_holds();
         if (handle < 0) {
-            if (uid < 0 && sceUserServiceGetInitialUser(&uid) != 0) { uid = -1; sceKernelUsleep(1000000); continue; }
+            // Without a handle the buttons are never seen, and the menu stays shut without a word: the log says which call it was.
+            const int32_t ur = uid < 0 ? sceUserServiceGetInitialUser(&uid) : 0;
+            if (ur != 0) {
+                if (!no_user++) lg("pad poll: no user yet (0x%08x), the menu cannot be opened\n", (unsigned)ur);
+                uid = -1; sceKernelUsleep(1000000); continue;
+            }
             handle = scePadGetHandle(uid, 0, 0);
-            if (handle < 0) { sceKernelUsleep(1000000); continue; }
+            if (handle < 0) {
+                if (!no_handle++) lg("pad poll: no pad handle yet (0x%08x), the menu cannot be opened\n", (unsigned)handle);
+                sceKernelUsleep(1000000); continue;
+            }
             lg("pad poll: handle %d\n", (int)handle);   // never the user number (private)
             __atomic_store_n(&g_pad_menu_h, handle, __ATOMIC_RELEASE);
             errs = 0;
@@ -17465,6 +17984,15 @@ s32 attr_public __attribute__((force_align_arg_pointer)) plugin_load(s32 argc, c
     // memo_retry (busy_memo.h): LOG_DIR/memo_retry, no file or "0" = off
     g_memo_wait = beta_flag_fd(sceKernelOpen(LOG_DIR "/memo_retry", 0, 0), "memo_retry", 1);
     if (g_memo_wait) STAGE("memo_retry: ON");
+    // flip_rate_own (flip_own_tick): LOG_DIR/flip_rate_own, no file or "0" = off
+    g_flip_own = beta_flag_fd(sceKernelOpen(LOG_DIR "/flip_rate_own", 0, 0), "flip_rate_own", 1);
+    if (g_flip_own) STAGE("flip_rate_own: ON");
+    {   // the gate of post_only: open without a file in every build (the player's key decides), closed on a healed title
+        char pt[8];
+        int has = flag_fd_text(sceKernelOpen(LOG_DIR "/post_only", 0, 0), pt, sizeof(pt));
+        g_post_ok = beta_flag_eff(has ? pt : NULL, !g_beta_exp_off, 1);
+        if (g_cfg.post_only) STAGE("post_only: %s", g_post_ok ? "ON (framegen=0: the game's own frame is sharpened)" : has ? "off by " LOG_DIR "/post_only" : "off, this title is healed");
+    }
 #endif
 #ifdef VCFG_NETPOOL
     // pool_fallback (on in every build; "0" in LOG_DIR/pool_fallback = off): the in-process pool after an armed pool whose creator
@@ -17649,6 +18177,7 @@ s32 attr_public __attribute__((force_align_arg_pointer)) plugin_load(s32 argc, c
                 }
             }
             g_cr_may = !ss_passive && fp != FGP_CLASSIC;
+            g_cr_pro = !ss_passive && g_is_neo > 0;
             int memo = g_ss_enabled ? ss_memo_read() : 0;
             // a Pro never takes the reserve: there every failed start counts, as before
             int ss_fail = g_is_neo > 0 ? g_ss_prev_fail : g_ss_prev_took;
@@ -17904,6 +18433,10 @@ s32 attr_public __attribute__((force_align_arg_pointer)) plugin_load(s32 argc, c
         if (g_valve_flex_on)
             STAGE("valve_flex: ON (" LOG_DIR "/valve_flex or the beta default): after the memory valve the work block may come from "
                   "FlexibleMemory without the 8 MB headroom");
+        // FLIP64 (flip_inner_ex): present = on, "0" / "off" = off; a beta: on without a file (BETADEF, BETAHEAL)
+        g_flip64_on = beta_flag_fd(sceKernelOpen(LOG_DIR "/flip64", 0, 0), "flip64", 1);
+        if (g_flip64_on)
+            STAGE("flip64: ON (" LOG_DIR "/flip64 or the beta default): flips of up to %u command buffers get generated frames", FLIP_MAXE);
         // mid1080 (safe_try_activate): one 1920x1080 mid when a large-buffer title's native mids do not fit. Default on in
         // every build; "0" / "off" in the file = off (NO MBUF as before)
         {
@@ -17945,6 +18478,7 @@ s32 attr_public __attribute__((force_align_arg_pointer)) plugin_load(s32 argc, c
         int late_alloc = g_canvas_mode || g_pro_cls_off || (!g_bench_enabled &&
                           (g_cfg.shave_mode == 2 || (g_cfg.shave_mode == 1 && g_cfg.reg_mode == 2)));
         if (!g_canvas_mode && !g_pro_cls_off) s14_decide(m);
+        g_gfl_on = mem_on(MEM_GF_LADDER) && !g_bench_enabled;
         if (late_alloc) {
             STAGE("dev override: late_alloc active (shave_mode=%d reg_mode=%d) -> skipping all early DirectMemory allocations in plugin_load",
                   g_cfg.shave_mode, g_cfg.reg_mode);
@@ -17985,7 +18519,7 @@ s32 attr_public __attribute__((force_align_arg_pointer)) plugin_load(s32 argc, c
         ml_flag_read();   // dev flag mids_live
 #endif
         g_load_gate = load_gate_read();
-        gv_set_load_gate(g_load_gate);
+        gv_set_load_gate(g_load_gate || mem_on(MEM_LOAD_PAUSE));   // load_pause needs the detector; the gate itself stays g_load_gate
         // classic_lean's 8 MB early reserve only where the scanout fits it: on a Pro the scanout can exceed 8 MB
         // (hi_res, Neo tiled 0x900000+), the reserve would be released at RegisterBuffers and the game keeps none
         int lean_early = g_classic_lean && g_is_neo <= 0;
@@ -18030,6 +18564,7 @@ s32 attr_public __attribute__((force_align_arg_pointer)) plugin_load(s32 argc, c
                 }
             }
             klog("[bb_probe] early display-buffer memory: %s (size=0x%zx, r=0x%08x)\n", g_pre_mem ? "ok" : "FAILED", g_pre_size, (unsigned)r);
+            if (start_ti == 0) ef_start();
         }
         if (m >= 1 && m <= 8 && !late_alloc) {
             g_gpu_sz = gv_armed() ? GPU_SZ : GPU_SZ_BASE;
@@ -18132,6 +18667,7 @@ s32 attr_public __attribute__((force_align_arg_pointer)) plugin_load(s32 argc, c
         HOOK32(sceGnmSubmitDone);
         STAGE("voutrace armed: records the game's submits and flips from VideoOut flip %d (%d events)", VT_START_FLIP, VT_N);
     }
+    acqp_install();
     return 0;
 }
 
@@ -18141,6 +18677,7 @@ s32 attr_public __attribute__((force_align_arg_pointer)) plugin_unload(s32 argc,
     if (!g_is_game_proc || !g_hooks_installed) return 0;
     if (__atomic_load_n(&g_out_hz, __ATOMIC_ACQUIRE) > 60) hz_revert();
     g_hooks_installed = 0;
+    flip_own_unload();
 #if VCFG_BENCH
     if (!g_bench_enabled) return 0;  // bootstrap may have returned without installing hooks
 #endif
@@ -18168,6 +18705,7 @@ s32 attr_public __attribute__((force_align_arg_pointer)) plugin_unload(s32 argc,
 #endif
     canvas_close();
     if (g_vt_hooked) UNHOOK(sceGnmSubmitDone);
+    acqp_remove();
     vs_exit(sceKernelGetProcessTime(), ses_collect);   // session summary, end "exit"
     if (g_log) { fclose(g_log); g_log = NULL; }
     return 0;

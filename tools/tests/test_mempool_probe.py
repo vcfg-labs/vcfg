@@ -12,7 +12,7 @@ ROOT = pathlib.Path(__file__).resolve().parents[2]
 SRC = ROOT / "classic" / "source"
 OUT = ROOT / "build" / "tests" / "mempool_probe"
 HDR = (SRC / "mempool_probe.h").read_text(encoding="utf-8")
-CORE = HDR[HDR.index("/* mpp core"):HDR.index("/* end mpp core */")]
+CORE = HDR[HDR.index("/* mpp core"):HDR.index("/* end mpp core */")] + "#define MPP_PAGE 0x4000u\n" + HDR[HDR.index("/* mpp runs core"):HDR.index("/* end mpp runs core */")]
 MAIN = (SRC / "main.c").read_text(encoding="utf-8").replace("\r\n", "\n")
 C = r"""
 #include <stdio.h>
@@ -57,6 +57,12 @@ int main(void)
     CHECK(mpp_agree(&s, 118 * MB) && mpp_agree(&s, 120 * MB) && !mpp_agree(&s, 59 * MB) && !mpp_agree(&s, 236 * MB) && mpp_free_mb(&s) == 10);
     MppStats z = { 0, 0, 0, 0 }, neg = { 1, 1, -5, 1900 }; CHECK(!mpp_agree(&z, 0) && !mpp_agree(&neg, 118 * MB));
     MppStats big = { 70000, 0, 1, 0 }; CHECK(mpp_free_mb(&big) == 4375);
+    static MppRuns r; memset(&r, 0, sizeof(r));   /* used pages 0..14, 100, the last two of 2071 */
+    for (uint64_t o = 0; o < 2071; o++) mpp_run_add(&r, o * MPP_PAGE, o < 15 || o == 100 || o >= 2069);
+    mpp_run_end(&r);
+    CHECK(r.used == 18 && r.runs == 3 && !strcmp(r.t, " 0x0+0x3c000 0x190000+0x4000 0x2054000+0x8000"));
+    memset(&r, 0, sizeof(r)); for (uint64_t o = 0; o < 5000; o++) mpp_run_add(&r, o * MPP_PAGE, o & 1); mpp_run_end(&r); CHECK(r.used == 2500 && r.runs == 2500 && strlen(r.t) < sizeof(r.t));
+    memset(&r, 0, sizeof(r)); mpp_run_end(&r); CHECK(!r.used && !r.runs && !r.t[0]);
     puts("ok");
     return 0;
 }

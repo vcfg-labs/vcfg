@@ -126,14 +126,14 @@ def build_common_harness(root: pathlib.Path) -> tuple[str, dict[str, bool]]:
     cfg_struct = between(main_c, "typedef struct {\n    int framegen;", "static char g_title_id[16]")
     vo_attr = re.search(r"^typedef struct \{[^{}]*\} VoAttr;$", main_c, re.M | re.S).group(0)
     state = AC.decls(
-        main_c, "g_out_hz", "g_hw_flip_rate_applied", "g_ov_only", "g_boot_fg_off", "g_cls60_native", "g_handle", "g_mem_armed", "g_mem_stage", "g_mem_plan_str",
+        main_c, "g_out_hz", "g_hw_flip_rate_applied", "g_ov_only", "g_boot_fg_off", "g_cls60_native", "g_fg_inert_rate", "g_handle", "g_mem_armed", "g_mem_stage", "g_mem_plan_str",
         "g_sf_kb", "g_pro_cv_try", "g_pro_cls", "g_pro_cls_off", "g_ladder_cv_denied", "g_pro_cls_why", "g_pro_strike_kind",
         "g_pro_cv_src", "g_pro_cv_struck", "g_pro_strike_why", "g_pro_cv_active", "g_pro_cv_good", "g_pro_cv_cleared",
         "g_pro_gate_code", "g_pro_gate_said", "g_ladder_tag_last", "g_prof_fg_none", "g_st_fg_on", "g_hfr_60_regime",
         "g_hfr_60_probe", "g_cv_np_scan", "g_np_mem", "g_ss_enabled", "g_ss_miss_new", "g_ss_memo_boot", "g_ss_refused",
         "g_valve_work_yielded", "g_valve_flex_work", "g_np_slim", "g_classic_lean", "g_scan_lin", "g_fg_decided")
     pro_state = between(main_c, "static volatile int g_pro_try __attribute__", '#include "post_budget.h"')
-    small_fns = (AC.fn(main_c, "static inline int hfr_allows_60fps_fg(void)") + "static int g_auto_route;\n" +
+    small_fns = (AC.fn(main_c, "static inline int hfr_allows_60fps_fg(void)") + "static int g_auto_route;\n" + "static uint64_t br_find(size_t one) { (void)one; return 0; } static int br_refused(int32_t rc) { (void)rc; return 0; } static int tail_on(void) { return 0; } static uint64_t tail_find(size_t one) { (void)one; return 0; } static void tail_lost(const char *why) { (void)why; } static int g_tail_scan;   /* tail_scan.h, its own test */\n" +
                  AC.fn(main_c, "static inline int native60_blocks_fg(void)") + AC.fn(main_c, "static uint32_t tile_idx_now(void)") +
                  between(main_c, "static int g_mid1080_on = 1;", "// generated frames can be written: the game still scans out") +
                  AC.fn(main_c, "static int uncap_flip(void)") + "\n" + AC.fn(main_c, "static int32_t hfr_desired_flip_rate(void)"))
@@ -199,6 +199,8 @@ def build_common_harness(root: pathlib.Path) -> tuple[str, dict[str, bool]]:
 #include <string.h>
 #include <fcntl.h>
 #include <unistd.h>
+#define gfl_setup_enter() 1   /* gf_ladder.h: test_gf_ladder.py */
+#define gfl_setup_leave() ((void)0)
 #ifndef _WIN32
 #include <pthread.h>
 #include <sched.h>
@@ -423,6 +425,9 @@ static uint64_t g_buf[16];
 static int g_mbase = 0, g_nmid = 0, g_pcopy_avail = 0, g_pcopy_k = 1;
 static int32_t g_ext_attr_slot = -1;
 static int g_ext_nm = 0;
+static int g_pr_short = 0;   /* pro reserve: test_canvas_reserve */
+static void pr_on_refuse(int fits) {{ (void)fits; }}
+#define PRE_FLOOR_PRO 0xA00000u
 static size_t g_ext_one = 0;
 static uint32_t g_late_w, g_late_h, g_late_pitch;
 static void *g_ext_va[8];
@@ -720,6 +725,8 @@ static void cfg_apply_live(const fg_config_t *c, const char *reason) {{
 {cfg_reload_fn}
 {np_step2_slice}
 {safe_slice}
+{AC.fn(main_c, "static const char *memo_next_name(")}
+{AC.fn(main_c, "static void memo_next_notice(")}
 {AC.fn(main_c, "static int late60_fallback_write(")}
 {ladder_part}
 {vout_fn}
@@ -1656,6 +1663,7 @@ static size_t dm_avail_range(long s, long e, size_t align, off_t *start_out) {{
 static void claim_late_pre_mem_8mb(long s, long e) {{ (void)s; (void)e; }}
 static int reserve8_no_use(size_t dm_sz) {{ (void)dm_sz; return 0; }}
 static int yield_early_dm_in_range(long s, long e, size_t a) {{ (void)s; (void)e; (void)a; return 0; }}
+static size_t g_pre_floor = 0x800000u;
 static int relocate_early_mem_outside(long s, long e) {{ (void)s; (void)e; return 0; }}
 static void shrink_early_mem_to(size_t keep) {{ (void)keep; }}
 static void a10249_log_budget(const char *t) {{ (void)t; }}

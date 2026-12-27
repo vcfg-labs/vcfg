@@ -23,6 +23,7 @@ import re
 import subprocess
 import sys
 import tempfile
+from unittest import mock
 
 ROOT = Path(__file__).resolve().parents[2]
 
@@ -343,6 +344,12 @@ def inspect_elf_early_boot(elf_path: Path, objdump: Path) -> None:
                 seen.add(addr_to_key[caddr])
                 queue.append(addr_to_key[caddr])
 
+    # AL is the number of float arguments only where the callee takes "...": such a function of ours asks for it at its start
+    # (testb %al, %al before it saves the xmm registers). For any other callee AL is just a register: at -O2 gv_probe_load keeps a
+    # flag there while it calls list_has_title(). Imports have no body here and stay under the rule.
+    takes_al = {k for k, body in funcs.items() if any(re.search(r"\btestb\s+%al,\s*%al\b", i) and not any("call" in p for p in body[:n])
+                                                      for n, i in enumerate(body[:40]))}
+    assert any(k.startswith("lg@") for k in takes_al), "lg() takes '...': the rule for our own functions has lost its sense"
     max_frame = 0
     for fk in sorted(seen):
         body = funcs[fk]
@@ -363,6 +370,8 @@ def inspect_elf_early_boot(elf_path: Path, objdump: Path) -> None:
             assert cal_base not in FORBIDDEN_EARLY_SYMS, (
                 f"{elf_path.name}: forbidden libc call {cal} in {fk} reachable from plugin_load"
             )
+            if not cal.endswith("@plt") and addr_to_key.get(int(mc.group(1), 16)) not in takes_al:
+                continue
             for back in range(idx - 1, max(-1, idx - 16), -1):
                 prev = body[back]
                 if re.search(r"\b(callq?|j[a-z]+|retq?)\b", prev) or re.match(r"^\s*[0-9a-f]+:\s*$", prev):
@@ -379,6 +388,31 @@ def inspect_elf_early_boot(elf_path: Path, objdump: Path) -> None:
     print(f"OK: {elf_path.name} early-boot ELF audit ({len(seen)} funcs, max frame {max_frame} B, and $-16,%rsp verified)")
 
 
+def test_float_vararg_rule() -> None:
+    """The AL rule on small listings: AL is the float count only for a callee that takes "..."."""
+    def listing(al: int, callee: str) -> str:
+        return "\n".join((
+            "0000000000001000 <plugin_load>:", "    1000: pushq %rbp", "    1001: andq $-16, %rsp",
+            f"    1005: movb $0x{al:x}, %al", f"    1007: callq 0x{callee}", "    100c: retq",
+            "0000000000001100 <plugin_unload>:", "    1100: andq $-16, %rsp", "    1104: retq",
+            "0000000000002000 <lg>:", "    2000: testb %al, %al", "    2002: je 0x2010", "    2004: movaps %xmm0, (%rsp)", "    2008: retq",
+            "0000000000003000 <list_has_title>:", "    3000: pushq %rbp", "    3001: callq 0x4000 <sceKernelOpen@plt>",
+            "    3006: testb %al, %al", "    3008: retq",
+        ))
+
+    for al, callee, caught in ((1, "2000 <lg>", True), (0, "2000 <lg>", False), (1, "3000 <list_has_title>", False),
+                               (1, "5000 <snprintf@plt>", True), (0, "5000 <snprintf@plt>", False)):
+        with mock.patch.object(subprocess, "check_output", return_value=listing(al, callee)):
+            try:
+                inspect_elf_early_boot(Path(__file__), Path("llvm-objdump"))
+                got = False
+            except AssertionError as e:
+                assert "float vararg call" in str(e), e
+                got = True
+        assert got == caught, f"AL={al} to {callee}: caught={got}"
+    print("OK: float vararg rule (functions with '...' and imports only)")
+
+
 def test_elf_early_boot_graph() -> None:
     cfg = json.loads((ROOT / "config.json").read_text(encoding="utf-8"))
     objdump = Path(cfg["llvm_bin"]) / ("llvm-objdump.exe" if sys.platform == "win32" else "llvm-objdump")
@@ -389,6 +423,7 @@ def test_elf_early_boot_graph() -> None:
 def main() -> int:
     test_no_stdio_in_plugin_load()
     test_native_early_boot_guards()
+    test_float_vararg_rule()
     test_elf_early_boot_graph()
     return 0
 

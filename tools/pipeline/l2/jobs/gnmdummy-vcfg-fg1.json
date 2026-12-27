@@ -1,0 +1,14 @@
+{
+  "name": "gnmdummy-vcfg-fg1",
+  "about": "Homebrew Gnm dummy (CUSA00001, two 1080p buffers, 30 flips/s) with vcfg.prx and framegen=1 on the host GPU (llvmpipe cannot give the FG buffers). memory 10g: at 8g the kernel OOM-kills the emulator (about 8 GB shmem) near the stop. Input: <inputs>/gnmdummy/game.",
+  "l2": {"game": "gnmdummy/game", "seconds": 60, "gpu": true, "memory": "10g"},
+  "prx": {"vcfg": "build/vcfg/vcfg.prx"},
+  "assert": [
+    {"name": "no crash", "absent": "access violation|Unhandled exception|SIGSEGV(?! handler replaced)|Segmentation fault|double free", "files": ["*.txt", "*.log"]},
+    {"name": "not inert", "absent": "(?i)(?<!')\\binert:", "files": ["*.txt", "*.log"]},
+    {"name": "gpu_init ok", "present": "gpu_init: ok at", "files": ["*.txt", "*.log"]},
+    {"name": "framegen active", "present": "FG activated at flip \\d+", "files": ["*.txt", "*.log"]},
+    {"name": "300 flips clean", "present": "reached 300 flips cleanly", "files": ["*.txt", "*.log"]}
+  ],
+  "titles": [{"title": "CUSA00001", "config": "fg1.ini"}]
+}

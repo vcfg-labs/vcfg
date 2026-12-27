@@ -75,13 +75,13 @@ CASES = [
     ("s.framegen = 0; s.out_hz = 60;", "LOCK", "OFF", ""),
     ("s.out_hz = 120;", "LOCK", "OFF", ""),
     ("s.uncap_auto = s.uc_boot = 1; s.uc = OPT_UC_SEEK;", "UNCAP", "READY", "searching the limit, up to 2 minutes"),
-    # Output: "press x" only while the display runs another rate (the line of main.c)
+    # Output: a switch is promised only while the display runs another rate (the line of main.c)
     ("s.target_hz = 120; s.out_hz = 120; g_hz_apply_req = 1; PENDING", "HZ", "ACTIVE", "120 hz rgb 24b"),
-    ("s.target_hz = 120; s.out_hz = 60; g_hz_apply_req = 1; PENDING", "HZ", "READY", "press x to switch"),
-    ("s.target_hz = 120; s.out_hz = 120; g_menu_open = 1; g_cfg.target_hz = 60; PENDING", "HZ", "READY", "press x to switch"),
+    ("s.target_hz = 120; s.out_hz = 60; g_hz_apply_req = 1; PENDING", "HZ", "READY", "switches in a moment"),
+    ("s.target_hz = 120; s.out_hz = 120; g_menu_open = 1; g_cfg.target_hz = 60; PENDING", "HZ", "READY", "switches in a moment"),
     ("s.target_hz = 60; s.out_hz = 60; g_hz_apply_req = 1; PENDING", "HZ", "OFF", ""),
     ("s.target_hz = 60; s.out_hz = 60; g_menu_open = 1; g_cfg.target_hz = 120; PENDING", "HZ", "OFF", ""),   # 120 was saved and a start did not ask for it: the display runs 60 already (review 9A, answer 5)
-    ("s.target_hz = 60; s.out_hz = 120; g_menu_open = 1; g_cfg.target_hz = 120; PENDING", "HZ", "READY", "press x to switch"),
+    ("s.target_hz = 60; s.out_hz = 120; g_menu_open = 1; g_cfg.target_hz = 120; PENDING", "HZ", "READY", "switches in a moment"),
     ("s.target_hz = 120; s.out_hz = 60; s.hz_err = 1; PENDING", "HZ", "INERT", "display refused, x asks again"),   # was "display unsupported": seen on one that had run 120 Hz minutes before
     ("s.target_hz = 120; s.out_hz = 60; s.hz_err = 2; PENDING", "HZ", "READY", "not set at start, x tries it"),
 ]

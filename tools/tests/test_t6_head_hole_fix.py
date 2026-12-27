@@ -20,6 +20,7 @@ Verifies:
 from __future__ import annotations
 
 import ctypes
+import os
 import pathlib
 import re
 import shutil
@@ -49,10 +50,10 @@ if not LLC.exists() and _cfg.exists():
     LLC, OBJDUMP = pathlib.Path(_c["llc_gfx700"]), str(pathlib.Path(_c["llvm_bin"]) / "llvm-objdump.exe")
 
 SEQ5_DIR = pathlib.Path(
-    "/home/melnikoff/vcfg-pipeline/runtime/research/owner-seq5-clouds/bench_CUSA08519_00000003cf4253c9"
+    os.path.join(os.environ.get("VCFG_RESEARCH_DIR", "/no-research-data"), "owner-seq5-clouds/bench_CUSA08519_00000003cf4253c9")
 )
 SEQ4_DIR = pathlib.Path(
-    "/home/melnikoff/vcfg-pipeline/runtime/research/owner-seq4-24d7b38d/bench_CUSA08519_00000003d5a17ab2"
+    os.path.join(os.environ.get("VCFG_RESEARCH_DIR", "/no-research-data"), "owner-seq4-24d7b38d/bench_CUSA08519_00000003d5a17ab2")
 )
 
 

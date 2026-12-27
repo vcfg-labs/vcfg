@@ -1,0 +1,8 @@
+# The number inside each public PKG (param.sfo APP_VER and VERSION). It has no room for "beta3", so every public PKG, beta or stable, takes the next number.
+# A higher number is not enough to install over an older PKG: a PS4 Pro with 2.37 refused 2.39 with "Package already
+# installed". Delete the VCFG app first.
+# Add a line before each public release. Test builds with another name take the last number.
+# <version of the app> <number in the PKG, D.DD>
+2.38-beta1 2.38
+2.38-beta2 2.38
+2.38-beta3 2.39

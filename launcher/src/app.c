@@ -328,6 +328,7 @@ static void draw_card(Canvas *c, App *a, Game *g, int idx, int x, int y, int w, 
     else if (a->turned_off) cat(lab, "VCFG TURNED OFF");
     else if (g->testing == TESTING_NO_MEMORY) cat(lab, no_memory_text(NM_CARD));   // the game takes the whole DirectMemory pool
     else if (g->testing) cat(lab, "UNSTABLE, OFF");
+    else if (!g->s.fg && a->post_only && (g->s.sharp > 0 || g->s.enhance > 0)) cat(lab, "FG OFF/SHARPEN");   // main.c post_only
     else if (!g->s.fg && a->overlay_only && g->s.overlay > 0) cat(lab, "OVERLAY ONLY");   // main.c ov_only: classic, counter only
     else if (!g->s.fg && (g->s.target_hz == 100 || g->s.target_hz == 120)) cat(lab, g->s.target_hz == 120 ? "120 HZ IN GAME" : "100 HZ IN GAME");
     else if (!g->s.fg && g->menu_off) cat(lab, "FG OFF/PLUGIN ON");
@@ -370,21 +371,23 @@ static void draw_rows(Canvas *c, App *a, int x, int y, int w, const char *head, 
 {
     Theme th = theme_of(a);
     Fonts *f = a->f;
-    int slim = n > 9;   // a game's full list: 13 rows between the tabs and the footer
+    int slim = n > 9;   // a game's full list: up to 14 rows between the tabs and the footer
+    int up = n > 13 ? 2 : 0;   // the 14th row makes each one 3 px lower, the contents go up with it
     int hh = slim ? 142 : (n > 7 ? 214 : (n > 6 ? 236 : 250));
-    int rh = slim ? 46 : (n > 8 ? 56  : (n > 7 ? 64  : (n > 6 ? 70  : (n > 5 ? 80 : 92))));
-    int ty_off = slim ? 37 : (rh <= 56 ? 41 : (rh <= 64 ? 45 : (rh <= 72 ? 50 : 60)));
-    int pill_y = rh <= 56 ? 7 : (rh <= 64 ? 11 : (rh <= 72 ? 15 : 26));
+    int rh = slim ? (up ? 43 : 46) : (n > 8 ? 56  : (n > 7 ? 64  : (n > 6 ? 70  : (n > 5 ? 80 : 92))));
+    int ty_off = slim ? 37 - up : (rh <= 56 ? 41 : (rh <= 64 ? 45 : (rh <= 72 ? 50 : 60)));
+    int pill_y = rh <= 56 ? 7 - up : (rh <= 64 ? 11 : (rh <= 72 ? 15 : 26));
     int pill_h = slim ? 36 : (rh <= 64 ? 42 : 48);
     int pill_ty = slim ? 27 : (rh <= 64 ? 30 : 34);
-    int blk_y  = slim ? 14 : (rh <= 56 ? 17 : (rh <= 64 ? 21 : (rh <= 72 ? 26 : 36)));
+    int blk_y  = slim ? 14 - up : (rh <= 56 ? 17 : (rh <= 64 ? 21 : (rh <= 72 ? 26 : 36)));
     fill_round(c, x, y, w, hh + rh * n + (slim ? 20 : 30), 22, th.panel);
     fill_round(c, x, y, w, hh + 22, 22, th.head_bg);
     fill_rect(c, x, y + hh, w, 22, th.panel);
     if (a->dark_theme) fill_rect(c, x, y + hh - 4, w, 4, YEL);
-    draw_text(c, &f->mono, x + 34, y + (slim ? 44 : 60), head, a->dark_theme ? YEL : INK, 1);
-    int bw = slim ? draw_text(c, &f->num, x + 34, y + hh - 18, bignum, th.ink, -3) : draw_text(c, &f->big, x + 34, y + hh - 34, bignum, th.ink, -6);
-    draw_text(c, &f->mono, x + 34 + bw + 22, y + hh - (slim ? 22 : 40), bigsub, a->dark_theme ? th.dim : INK, 1);
+    const int low = !slim && n > 7;   // the big word is 112 high: in the low header the line above it goes up, or they touch
+    draw_text(c, &f->mono, x + 34, y + (slim ? 44 : low ? 46 : 60), head, a->dark_theme ? YEL : INK, 1);
+    int bw = slim ? draw_text(c, &f->num, x + 34, y + hh - 18, bignum, th.ink, -3) : draw_text(c, &f->big, x + 34, y + hh - (low ? 28 : 34), bignum, th.ink, -6);
+    draw_text(c, &f->mono, x + 34 + bw + 22, y + hh - (slim ? 22 : low ? 34 : 40), bigsub, a->dark_theme ? th.dim : INK, 1);
     int ry = y + hh;
     for (int i = 0; i < n; i++) {
         int yy = ry + i * rh;
@@ -411,12 +414,12 @@ static void draw_rows(Canvas *c, App *a, int x, int y, int w, const char *head, 
     }
 }
 // Rows 0..9 of the settings panel, plus Row 10 (Pipeline control / Theme). SLIM keeps Mode (1), Sharpness (2),
-// Anti-aliasing (3), Below 30 FPS (5) and Low latency (6) hidden and fixed off. FG version (7) and Multiplier (9)
+// Anti-aliasing (3), Below 30 FPS (5) and Low latency (6) hidden and fixed off, but 2 and 3 with ROWS_POST and FG off. FG version (7) and Multiplier (9)
 // appear when FG is on; Refresh rate (8, applied inside launched games only) and Row 10 are always shown.
 // Rows 11..17 are a game's own (GameOpt), as in the menu in the game: 11 FPS lock, 12 Render scale, 13 Upscaler (with a render scale),
 // 14 Unlock FPS; with FG on 15 HUD protection, 16 Game vectors (L3), 17 Force FG. Not in the defaults and not for the new engine.
-enum { ROWS_DEFAULTS = 4, ROWS_NO_SCALE = 8 };   // lock20 flags: the panel has no game; Render scale is off
-static const int k_row_order[] = { 0, 7, 8, 9, 1, 2, 3, 4, 16, 15, 11, 17, 5, 6, 12, 14, 13, 10 };   // as the menu in the game
+enum { ROWS_DEFAULTS = 4, ROWS_NO_SCALE = 8, ROWS_POST = 16 };   // lock20 flags: the panel has no game; Render scale is off; With FG off = SHARPEN
+static const int k_row_order[] = { 0, 7, 8, 9, 1, 2, 3, 4, 16, 15, 11, 17, 18, 5, 6, 12, 14, 13, 10 };   // as the menu in the game, which has no 18
 #define ROWS_ALL ((int)(sizeof(k_row_order) / sizeof(k_row_order[0])))
 static int settings_row_visible(const Settings *s, int lock20, int row)
 {
@@ -427,6 +430,7 @@ static int settings_row_visible(const Settings *s, int lock20, int row)
         return row == 16 ? s->fg && s->fg_ver != 2 : row <= 14 || s->fg;
     }
     if (row == 7 || row == 9) return s->fg != 0;
+    if (row == 2 || row == 3) return (lock20 & ROWS_POST) && !s->fg;
     return row == 0 || row == 4 || row == 8 || row == 10;
 }
 static int settings_lock20(const App *a, const Game *g)
@@ -436,6 +440,7 @@ static int settings_lock20(const App *a, const Game *g)
     if (a->tab == TAB_GAMES && g && uses_vcfg_ini(g)) flags |= 2;
     if (a->tab != TAB_GAMES || !g) flags |= ROWS_DEFAULTS;
     else if (!g->opt.rscale) flags |= ROWS_NO_SCALE;
+    if (a->post_only) flags |= ROWS_POST;
     return flags;
 }
 // Next visible row from row in direction dir (wraps, in the order they are drawn).
@@ -456,9 +461,10 @@ static const char *rscale_name(int v)   // opt_status.h opt_render_name
 }
 static int opt_works_alone(const Game *g) { return g->opt.rscale > 0 || g->opt.uncap || g->dev.fps_lock > 0; }   // these act with FG off too
 // Visible rows into r; ids[i] = the row number of r[i]. g: the game of the panel, 0 in the defaults.
-static int settings_rows(Settings *s, const Game *g, int lock20, Row *r, int *ids)
+static int settings_rows(const App *a, Settings *s, const Game *g, int lock20, Row *r, int *ids)
 {
-    Row all[18] = { { "", "", 0, 0 } };
+    static const char *const fgp_name[3] = { "AUTO", "NEW", "CLASSIC 2.36" };
+    Row all[19] = { { "", "", 0, 0 } };
     all[0] = (Row){ "Frame generation", "", 1, s->fg }; cat(all[0].value, s->fg ? "ON" : "OFF");
     all[1] = (Row){ "Mode", "", 0, 0 }; cat(all[1].value, mode_name(s->preset));
     all[2] = (Row){ "Sharpness", "", 2, s->sharp / 10 };
@@ -478,6 +484,9 @@ static int settings_rows(Settings *s, const Game *g, int lock20, Row *r, int *id
         all[15] = (Row){ "HUD protection", "", 1, o->hud }; cat(all[15].value, o->hud ? "ON" : "OFF");
         all[16] = (Row){ "Game vectors", "", 1, o->gv }; cat(all[16].value, o->gv ? "ON" : "OFF");
         all[17] = (Row){ "Force FG", "", 1, o->force }; cat(all[17].value, o->force ? "ON" : "OFF");
+        all[18] = (Row){ "FG path", "", 0, 0 };
+        if (g->fgp_sel == FGS_GLOBAL) cat(all[18].value, "06 BETA: ");
+        cat(all[18].value, fgp_name[game_fg_path(a, g)]);
     }
     int n = 0;
     for (int k = 0; k < ROWS_ALL; k++) {
@@ -492,7 +501,7 @@ static const char *settings_row_guide(int row, int game)
     switch (row) {
     case 0: return "FRAME GENERATION: generates intermediate frames between game frames (30 -> 60/90/100/120 FPS).";
     case 1: return "MODE: QUALITY best image, SHARP crisper, FAST: Lower input lag, holds 60 below 30 FPS.";
-    case 2: return "SHARPNESS: sharpens the generated frame. 0 = off.";
+    case 2: return "SHARPNESS: 0 = off. Without FG it needs 03 OVERLAY > With FG off > SHARPEN.";
     case 3: return "ANTI-ALIASING: smooths jagged edges. OFF, LIGHT or STRONG.";
     case 4: return "PERFORMANCE OVERLAY: FPS counter and its corner.";
     case 5: return "BELOW 30 FPS: two generated frames when the game drops under 30 FPS (QUALITY or SHARP, needs spare memory).";
@@ -507,6 +516,7 @@ static const char *settings_row_guide(int row, int game)
     case 15: return "HUD PROTECTION: keeps text, bars and the compass still in generated frames.";
     case 16: return "GAME VECTORS: L3 takes the motion from the game itself when it can. Cleaner frames.";
     case 17: return "FORCE FG: generates in a native 60 FPS game too, 30 + 30 at 60 Hz.";
+    case 18: return "FG PATH: for this game only, or as on 06 BETA. Broken picture: CLASSIC 2.36. From the next game start.";
     default: return game ? "PIPELINE CONTROL: AUTO, or your CUSTOM 05 DEV profile (Triangle opens it)." : "THEME: dark or light app theme.";
     }
 }
@@ -538,7 +548,7 @@ static void draw_detail(Canvas *c, App *a, int top, Game *g, Settings *s, const 
             draw_text_clip(c, &f->mono, M, ty + 38, left - 60, "EARLY DISPLAY BUFFERS DID NOT FIT THIS CONSOLE'S MEMORY: THE LATE PATH IS USED", th.dim, 0);
         }
     }
-    Row r[ROWS_ALL + 1]; int ids[ROWS_ALL + 1]; int lock20 = settings_lock20(a, g), n = settings_rows(s, g, lock20, r, ids);
+    Row r[ROWS_ALL + 1]; int ids[ROWS_ALL + 1]; int lock20 = settings_lock20(a, g), n = settings_rows(a, s, g, lock20, r, ids);
     if (g) {   // clear separation: 01 GAMES has visual settings + master Pipeline Control indicator (TRIANGLE opens 05 DEV)
         r[n] = (Row){ "Pipeline control", "", 1, g->dev.manual_mode };
         cat(r[n].value, g->dev.manual_mode ? "CUSTOM (05 DEV)" : "AUTO (ALGORITHM)");
@@ -552,13 +562,14 @@ static void draw_detail(Canvas *c, App *a, int top, Game *g, Settings *s, const 
     int sel_i = n - 1;   // a->row is a row number (0..10): highlight where it is drawn
     for (int i = 0; i < n; i++) if (ids[i] == a->row) sel_i = i;
     int ovo = g && !g->testing && !s->fg && a->overlay_only && s->overlay > 0;   // main.c ov_only: mapped, counter only
+    int pso = g && !g->testing && !s->fg && a->post_only && (s->sharp > 0 || s->enhance > 0);   // main.c post_only: mapped, the game's frame sharpened
     int hzo = g && !g->testing && !s->fg && (s->target_hz == 100 || s->target_hz == 120);
     int alone = g && !g->testing && !s->fg && g->menu_off;   // FG off, the plugin stays for the game's menu and the rows that work without FG
-    int noplug = g && g->installed && (testing_blocks(g->testing) || !s->fg) && !ovo && !hzo && !alone;   // the card's rule: plugins.ini maps no plugin for it
+    int noplug = g && g->installed && (testing_blocks(g->testing) || !s->fg) && !ovo && !pso && !hzo && !alone;   // the card's rule: plugins.ini maps no plugin for it
     int nm = g && g->installed && g->testing == TESTING_NO_MEMORY;
-    const char *hz_sub = s->target_hz == 120 ? (s->fg ? "FROM 30 (120 HZ IN GAME)" : "NATIVE, 120 HZ IN GAME")
-                       : s->target_hz == 100 ? (s->fg ? "FROM 30 (100 HZ IN GAME)" : "NATIVE, 100 HZ IN GAME")
-                       : (s->fg ? "FROM 30" : ovo ? "NATIVE, OVERLAY ONLY" : alone ? "FG OFF, PLUGIN ON" : "NATIVE");
+    const char *hz_sub = s->target_hz == 120 ? (s->fg ? "IF THE GAME MAKES 30 (120 HZ IN GAME)" : "NATIVE, 120 HZ IN GAME")
+                       : s->target_hz == 100 ? (s->fg ? "IF THE GAME MAKES 30 (100 HZ IN GAME)" : "NATIVE, 100 HZ IN GAME")
+                       : (s->fg ? "IF THE GAME MAKES 30" : pso ? "NATIVE, SHARPENED" : ovo ? "NATIVE, OVERLAY ONLY" : alone ? "FG OFF, PLUGIN ON" : "NATIVE");
     const char *sub = nm ? no_memory_text(NM_SUB) : noplug ? "NATIVE, PLUGIN NOT LOADED" : hz_sub;
     draw_rows(c, a, M + left, y, c->w - 2 * M - left, head, (g && uses_vcfg_ini(g) && s->fg && !noplug && !nm) ? "60" : target_fps_str(s, s->fg && !noplug && !nm), sub, r, n, sel_i);
     int crash = g && dv_note(&g->dev, 1);   // its lines use that space
@@ -575,7 +586,7 @@ static void draw_install(Canvas *c, App *a, int top)
     static const char *states[3] = { "NOT INSTALLED", "UP TO DATE", "NEEDS UPDATE" };
     int dw = 390, tw = 450, pw = w - dw - tw - 2 * gap;
     fill_round(c, M, y, pw, 230, 22, (!a->turned_off && a->plugin_state == 1) ? YEL : RED);
-    draw_text(c, &f->mono, M + 30, y + 56, "PLUGIN ON THIS CONSOLE", INK, 1);
+    draw_text(c, &f->mono, M + 30, y + 46, "PLUGIN ON THIS CONSOLE", INK, 1);
     const char *st_txt = a->turned_off ? "TURNED OFF" : a->plugin_state == 4 ? "NOT CHECKED" : states[a->plugin_state % 3];
     Face *st_face = text_width(&f->big, st_txt, -6) <= pw - 50 ? &f->big : &f->logo;
     draw_text_clip(c, st_face, M + 30, y + 190, pw - 50, st_txt, INK, -6);
@@ -583,15 +594,15 @@ static void draw_install(Canvas *c, App *a, int top)
     int dx = M + pw + gap;   // debug log switch
     if (a->debug_log) fill_round(c, dx, y, dw, 230, 22, BLUE);
     else { fill_round(c, dx, y, dw, 230, 22, th.panel); dashed_rect(c, dx, y, dw, 230, 4, 14, th.div); }
-    draw_text(c, &f->mono, dx + 30, y + 56, "DEBUG LOG [TRIANGLE]", a->debug_log ? INK : th.ink, 1);
+    draw_text(c, &f->mono, dx + 30, y + 46, "DEBUG LOG [TRIANGLE]", a->debug_log ? INK : th.ink, 1);
     draw_text(c, &f->big, dx + 30, y + 190, a->debug_log ? "ON" : "OFF", a->debug_log ? INK : th.ink, -6);
 
     int nx = dx + dw + gap;  // network crash auto-send switch
     int net_on = a->net_telemetry;
     if (net_on) fill_round(c, nx, y, tw, 230, 22, BLUE);
     else { fill_round(c, nx, y, tw, 230, 22, th.panel); dashed_rect(c, nx, y, tw, 230, 4, 14, th.div); }
-    draw_text(c, &f->mono, nx + 30, y + 56, "NET CRASH SEND [L2]", net_on ? INK : th.ink, 1);
-    draw_text(c, &f->big, nx + 30, y + 172, net_on ? "ON" : "OFF", net_on ? INK : th.ink, -6);
+    draw_text(c, &f->mono, nx + 30, y + 46, "NET CRASH SEND [L2]", net_on ? INK : th.ink, 1);
+    draw_text(c, &f->big, nx + 30, y + 178, net_on ? "ON" : "OFF", net_on ? INK : th.ink, -6);
     char ep[224] = "VPS: ";
     const char *thost = a->telemetry_host[0] ? a->telemetry_host : "62.60.230.108";
     cat(ep, thost);
@@ -627,12 +638,12 @@ static void draw_beta(Canvas *c, App *a, int top)
     uint32_t sfg = a->beta_state != 0 ? (a->beta_state > 0 ? INK : CREAM) : th.ink;
     fill_round(c, sx, y, sw, 230, 22, sbg);
     if (a->beta_state == 0) dashed_rect(c, sx, y, sw, 230, 4, 14, th.div);
-    draw_text(c, &f->mono, sx + 30, y + 56, "UPLOAD STATUS", sfg, 1);
+    draw_text(c, &f->mono, sx + 30, y + 46, "UPLOAD STATUS", sfg, 1);
     const char *idle_st = (a->beta_msg[0] && (starts_(a->beta_msg, "SENDING") || starts_(a->beta_msg, "PACKING")))
                           ? a->beta_msg : "READY";
     const char *big_st = a->beta_state > 0 ? "SENT OK" : (a->beta_state < 0 ? "ERROR" : idle_st);
     Face *sf = text_width(&f->big, big_st, -6) <= sw - 60 ? &f->big : &f->logo;
-    draw_text_clip(c, sf, sx + 30, y + 170, sw - 60, big_st, sfg, -6);
+    draw_text_clip(c, sf, sx + 30, y + 176, sw - 60, big_st, sfg, -6);
 
     char ep[224] = "VPS: ";
     const char *thost = a->telemetry_host[0] ? a->telemetry_host : "62.60.230.108";
@@ -686,7 +697,7 @@ static void draw_beta(Canvas *c, App *a, int top)
     int fgp = (a->fg_path >= 0 && a->fg_path <= 2) ? a->fg_path : 0;
     draw_text_clip(c, &f->mono, M, uy + 158, w, fgp_line[fgp], fgp ? (a->dark_theme ? YEL : RED) : th.dim, 1);
     draw_text_clip(c, &f->mono, M, uy + 192, w,
-                   "R2 cycles AUTO / NEW / CLASSIC 2.36 for every game, from the next game start; it also clears paused PS4 Pro games.", th.dim, 0);
+                   "R2 changes it from the next game start and clears paused PS4 Pro games. A game's own FG path (01 GAMES) wins.", th.dim, 0);
     draw_text_clip(c, &f->mono, M, uy + 226, w,
                    "PS4 Pro (experimental): AUTO tries NEW, then CLASSIC 2.36 by itself. Broken picture on Pro: choose CLASSIC 2.36.", th.dim, 0);
     for (int i = 0; i < a->nlog && i < 2; i++) draw_text(c, &f->mono, M, uy + 272 + i * 34, a->log[i], th.dim, 1);
@@ -1169,7 +1180,7 @@ void app_draw(Canvas *c, App *a)
             else for (int i = 0; i < 6; i++) if (a->rec_peak & k_menu_combo_bits[i]) { if (r[3].value[0]) cat(r[3].value, "+"); cat(r[3].value, k_menu_combo_btn[i]); }
         }
         else menu_combo_name(a->menu_combo, r[3].value, (int)sizeof(r[3].value));
-        r[4] = (Row){ "With FG off", "", 0, 0 }; cat(r[4].value, a->overlay_only ? "OVERLAY ONLY" : "NO PLUGIN");
+        r[4] = (Row){ "With FG off", "", 0, 0 }; cat(r[4].value, a->post_only ? "SHARPEN" : a->overlay_only ? "OVERLAY ONLY" : "NO PLUGIN");
         (void)s;
         draw_rows(c, a, M + 520, top + 58, c->w - 2 * M - 520, "PERFORMANCE OVERLAY", "60", "GAME 30 / GPU 1.7 MS", r, 5, a->row);
         draw_text(c, &a->f->mono, M, top + 120, "SHOWS GAME FPS,", th.ink, 1);
@@ -1250,6 +1261,7 @@ static void change_opt(Game *g, int row, int dir)
     case 15: o->hud = !o->hud; o->changed |= OPTB_HUD; break;
     case 16: o->gv = !o->gv; o->changed |= OPTB_GV; break;
     case 17: o->force = !o->force; o->changed |= OPTB_FORCE; break;
+    case 18: g->fgp_sel = (g->fgp_sel + (dir > 0 ? 1 : FGS_COUNT - 1)) % FGS_COUNT; break;
     }
     if (!g->s.fg && row <= 14 && g->menu_off != 1) g->menu_off = opt_works_alone(g) ? 2 : 0;   // 1: the game's own menu said so
 }
@@ -1400,7 +1412,11 @@ int app_input(App *a, uint32_t b)
                     if (a->games[i].s.overlay > 0) a->games[i].s.overlay = corner * 2 + ((a->games[i].s.overlay - 1) & 1) + 1;
             }
             else if (a->row == 1) { step(&a->overlay_opacity, dir * 10, 20, 100, 0); a->opacity_dirty = 1; }
-            else if (a->row == 4) a->overlay_only = !a->overlay_only;   // issue #41: FG-off games keep the counter
+            else if (a->row == 4) {   // NO PLUGIN, OVERLAY ONLY (issue #41: FG-off games keep the counter), SHARPEN (that and the sharpening)
+                int v = a->post_only ? 2 : a->overlay_only;
+                step(&v, dir, 0, 2, 1);
+                a->overlay_only = v > 0; a->post_only = v == 2;
+            }
             else if (a->row == 3) {   // presets; a recorded combination continues from the start / the end of the list
                 int i = menu_combo_index(a->menu_combo); if (i < 0) i = dir > 0 ? -1 : MENU_COMBO_COUNT;
                 step(&i, dir, 0, MENU_COMBO_COUNT - 1, 1); a->menu_combo = menu_combo_from_index(i); set_msg(a, "");

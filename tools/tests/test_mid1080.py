@@ -179,8 +179,14 @@ if gate:
     check("mid1080_stride(hp, hh, neo_tiled_scan_bytes() != 0)" in blk, "B: the mid's stride follows the Neo tiled pitch")
     check("one %ux%u mid pitch %u" in blk, "B: the STAGE line logs the mid's size")
     check("free2m >= need + scan_margin()" in blk and "alloc_mbufs(need)" in blk, "B: the single-mid DirectMemory rule")
-    check("nm = 1; one = one8; g_mid1080 = 1; g_mid1080_w = hw; g_mid1080_h = hh; g_mid1080_pitch = hp;" in blk and
-          "g_mid1080_bw = g_bw; g_mid1080_bh = g_bh;" in blk, "B: exactly one 1080p mid, the game size kept for res_ok")
+    mset = func(MAIN_C, "static void mid1080_set(")
+    check("mid1080_set(&one, &nm);" in blk and "g_mid1080_w = 1920u; g_mid1080_h = 1080u; g_mid1080_pitch = mid1080_pitch(1920u);" in mset and
+          "*one = mid1080_stride(g_mid1080_pitch, g_mid1080_h, neo_tiled_scan_bytes() != 0);" in mset and "*nm = 1; g_mid1080 = 1;" in mset and
+          "g_mid1080_bw = g_bw; g_mid1080_bh = g_bh;" in mset, "B: exactly one 1080p mid, the game size kept for res_ok")
+    # PS4 Pro: the mid in the early reserve, asked before the reserve is given back
+    held = sta.index("const size_t held8 = m || g_inject_on != 8 ? 0 : mid1080_in_reserve(one);")
+    check(sta.index("g_mid1080 = 0;") < held < sta.index("if (!m && g_t_is_neo && g_pre_mem && g_pre_size < one) {") < gate.start(),
+          "B: the reserve is tried for the mid before it is released")
     check(gate.start() < sta.index("if (!m) {"), "B: the retry comes before the NO MBUF refusal")
 check(sta.index("if (!m && g_mid1080_on") < sta.index("scan_lin_attr(&g_attr);"), "B: the group attr is set after the retry")
 check(re.search(r"if \(r1 < 0 && g_mid1080\) \{\s*STAGE\(\"MID1080: VideoOut refused", sta) is not None, "B: a refused group is logged")
@@ -195,7 +201,7 @@ check("base >= game_hi && late_size_ok()" in func(MAIN_C, "static int og2_game_r
 check("g_mid1080 = 0; g_late_w = 0;   // RegisterBuffers-time mids" in MAIN_C, "B: buffers made anew at RegisterBuffers: any size")
 check(MAIN_C.count("fg_res_supported(g_bw, g_bh) && mid1080_res_ok() && g_prev_idx < game_idx_end()") == 2, "B: both can_fg8 gates")
 check(MAIN_C.count("g_mid1080 ? g_ext_one : (size_t)px * 4u") == 2, "B: the watchdog counts the 1080p mid's bytes")
-check(MAIN_C.index("g_ext_one = one;") > MAIN_C.index("nm = 1; one = one8; g_mid1080 = 1;"), "B: g_ext_one is the mid's stride")
+check(sta.index("g_ext_one = one;") > sta.rindex("mid1080_set(&one, &nm);"), "B: g_ext_one is the mid's stride")
 check(re.search(r"g_ext_attr = \*attr;[^\n]*\n(?:[^\n]*\n){0,6}?\s*g_mid1080 = 0;", MAIN_C) is not None, "B: RegisterBuffers-time mids reset g_mid1080")
 check("if (g_mid1080) { g_ext_attr = *attr; scan_lin_attr(&g_ext_attr); }" in MAIN_C and
       "g_mbase, g_ext_va, g_ext_nm, &g_ext_attr);" in MAIN_C, "B: the format re-register: new format, 1080p kept")

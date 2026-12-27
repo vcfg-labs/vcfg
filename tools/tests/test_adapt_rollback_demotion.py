@@ -126,7 +126,7 @@ static int g_sig = 11;                       /* the crash signal sim_crash repor
 static uint64_t g_now_us = 0;
 static uint64_t sceKernelGetProcessTime(void) { return g_now_us; }
 /* save_adapt_ini (main.c) inputs */
-static uint32_t g_last_adapt_sig = 0, g_mem_hibernate_count = 0, g_injects = 0;
+static uint32_t g_last_adapt_sig = 0, g_mem_hibernate_count = 0, g_lp_pauses = 0, g_injects = 0;
 static int g_game_idx_hi = 0, g_vout_fg_inited = 0, g_gv_cal_locked = 0;
 static int sceKernelMkdir(const char *p, int m) { (void)p; (void)m; return 0; }
 #define STAGE(...) ((void)0)

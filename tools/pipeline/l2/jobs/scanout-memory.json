@@ -1,0 +1,17 @@
+{
+  "name": "scanout-memory",
+  "about": "Homebrew check (CUSA00002, source l2/homebrew/scanout), no plugin: does the emulator refuse the display buffers a PS4 refuses? Needs a fork image with the VideoOut memory checks. Input: <inputs>/scanout/game.",
+  "l2": {"game": "scanout/game", "seconds": 25, "memory": "6g"},
+  "prx": {},
+  "assert": [
+    {"name": "no crash", "absent": "access violation|Unhandled exception|SIGSEGV(?! handler replaced)|Segmentation fault|double free", "files": ["*.txt", "*.log"]},
+    {"name": "aligned: taken", "present": "SCANOUT case=aligned rc=\\S+ want=\\S+ SAME", "files": ["*.txt", "*.log"]},
+    {"name": "both-shifted-16k: taken", "present": "SCANOUT case=both-shifted-16k rc=\\S+ want=\\S+ SAME", "files": ["*.txt", "*.log"]},
+    {"name": "phys-shifted-32k: 0x80290015", "present": "SCANOUT case=phys-shifted-32k rc=\\S+ want=\\S+ SAME", "files": ["*.txt", "*.log"]},
+    {"name": "pool: 0x80290013", "present": "SCANOUT case=pool rc=\\S+ want=\\S+ SAME", "files": ["*.txt", "*.log"]},
+    {"name": "direct-then-flexible: 0x80290013", "present": "SCANOUT case=direct-then-flexible rc=\\S+ want=\\S+ SAME", "files": ["*.txt", "*.log"]},
+    {"name": "aligned-again: taken", "present": "SCANOUT case=aligned-again rc=\\S+ want=\\S+ SAME", "files": ["*.txt", "*.log"]},
+    {"name": "flips after the refusals", "present": "SCANOUT done different=0 flips=60", "files": ["*.txt", "*.log"]}
+  ],
+  "titles": [{"title": "CUSA00002"}]
+}
