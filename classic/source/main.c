@@ -5561,6 +5561,7 @@ static void mem_defaults_note(void)
     STAGE("%s", line);
 }
 #include "sysflex_probe.h"   // beta21 item 1a: sysflex probe, once per console (sysflex.ok), io thread only
+#include "load_pause.h"      // beta21: the canvas work pool goes to the game while it loads (IO thread)
 #include "sysflex.h"         // beta21 items 1b/1c/4: canvas pool placement (DM / sysflex / physhm / 720p tier)
 
 // What the plugin learned about a title (LOG_DIR/safe-<TITLE>.state, one digit; raw kernel calls, stdio faults in plugin_load):
@@ -10702,6 +10703,7 @@ static void *io_thread(void *arg)
 #endif
         PH_CALL(ph_io_tick());   // physhm probe (stage A): once, off unless /data/bb_probe/physhm_probe lists the title
         if (!fg_next_start()) SF_CALL(sf_io_tick());   // sysflex probe (beta21 1a): once per boot at g_flips >= 150, mem_on(MEM_SYSFLEX_PROBE)
+        lp_io_tick(sceKernelGetProcessTime());     // load_pause.h: FG memory back to the game while it loads
         pool_io_tick(sceKernelGetProcessTime());   // [pool] memory state line (pool_log)
         if (g_other_fg == 1) { g_other_fg = 2; vn_event_s(VN_OTHER_FG, "Another FG plugin"); }   // debug_hooks.h: another plugin that generates frames
 #ifdef VCFG_NETPOOL
@@ -18363,7 +18365,7 @@ s32 attr_public __attribute__((force_align_arg_pointer)) plugin_load(s32 argc, c
         ml_flag_read();   // dev flag mids_live
 #endif
         g_load_gate = load_gate_read();
-        gv_set_load_gate(g_load_gate);
+        gv_set_load_gate(g_load_gate || mem_on(MEM_LOAD_PAUSE));   // load_pause needs the detector; the gate itself stays g_load_gate
         // classic_lean's 8 MB early reserve only where the scanout fits it: on a Pro the scanout can exceed 8 MB
         // (hi_res, Neo tiled 0x900000+), the reserve would be released at RegisterBuffers and the game keeps none
         int lean_early = g_classic_lean && g_is_neo <= 0;
