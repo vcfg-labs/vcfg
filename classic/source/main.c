@@ -10507,7 +10507,7 @@ static void np_loader_notice(void)
     static int told = 0;   // 1 the general advice, 2 the one for a launch without FG: a late60 set-up can be refused after the first
     if (told == 2 || !np_loader_gone()) return;
     if (!__atomic_load_n(&g_fg_decided, __ATOMIC_ACQUIRE)) return;   // the canvas may not need that pool
-    if (!logged) lg("netpool: 127.0.0.1:%d (GoldHEN BinLoader/PayLoader) refused the connect -> no external memory pool in this launch\n", PH_D_PORT);
+    if (!logged) lg("netpool: 127.0.0.1:%d (GoldHEN Payload Server/BinLoader) refused the connect -> no external memory pool in this launch\n", PH_D_PORT);
     logged = 1;
     int nofg = fg_live_now() == 0 && strstr(g_cv_fail_tag, "LOWMEM") != NULL;
     if (!nofg && (told || np_pool_needless())) return;
