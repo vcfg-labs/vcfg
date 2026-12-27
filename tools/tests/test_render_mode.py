@@ -127,6 +127,9 @@ static long sceKernelWrite(int fd, const void *b, size_t n)
 }
 static int sceKernelClose(int fd) { g_fd[fd - 3].f = 0; return 0; }
 static int sceKernelFsync(int fd) { (void)fd; return 0; }
+static int g_naps, g_free_at;                         /* rm_lock: the other thread lets go after so many milliseconds */
+static volatile uint32_t g_rm_lock;
+static int sceKernelUsleep(unsigned us) { (void)us; if (++g_naps == g_free_at) g_rm_lock = 0; return 0; }
 static int sceKernelMkdir(const char *p, int m) { (void)p; (void)m; return 0; }
 static int sceKernelUnlink(const char *p) { F *f = fs_find(p); if (!f) return -1; f->used = 0; return 0; }
 static int sceKernelRename(const char *a, const char *b) { F *f = fs_find(a); if (!f) return -1; sceKernelUnlink(b); snprintf(f->path, 96, "%s", b); return 0; }
@@ -1117,18 +1120,19 @@ static void l_file(void)
         g_rp.sum = rp_sum(); memcpy(f->data, &g_rp, g_rp.size); sceKernelUnlink(REC); start(3); CHECK(!g_rp_kind && reads() == 66.666664f, "a place outside the game");
     }
 }
+static int rm_taken(uint32_t rows) { for (int i = 0; i < RM_NTAKEN; i++) if (g_rm_taken[i] == rows) return 1; return 0; }
 static void m_shares(void)
 {
     static const uint16_t base[5][2] = { { 0, 0 }, { 1600, 900 }, { 1440, 810 }, { 1280, 720 }, { 960, 540 } }; static const uint8_t pct[5] = { 0, 83, 75, 67, 50 };
     static const struct { RmFull f; uint16_t s[4][2]; const char *row; } c[] = {
         { { 3840, 2160, 3840, 2160 }, { { 3200, 1800 }, { 2880, 1620 }, { 2560, 1440 }, { 1920, 1080 } }, "2560x1440 -> 4K" },
-        { { 2560, 1440, 2560, 1440 }, { { 2144, 1206 }, { 1920, 1080 }, { 1696, 954 }, { 1280, 720 } }, "1696x954 -> 2560x1440" },
-        { { 3200, 1800, 3200, 1800 }, { { 2656, 1494 }, { 2400, 1350 }, { 2144, 1206 }, { 1600, 900 } }, "2144x1206 -> 3200x1800" },
-        { { 2880, 1620, 2880, 1620 }, { { 2400, 1350 }, { 2144, 1206 }, { 1920, 1080 }, { 1440, 810 } }, "1920x1080 -> 2880x1620" },
-        { { 3360, 1890, 3360, 1890 }, { { 2784, 1566 }, { 2528, 1422 }, { 2240, 1260 }, { 1664, 936 } }, "2240x1260 -> 3360x1890" },
-        { { 3840, 2160, 2560, 1440 }, { { 2144, 1206 }, { 1920, 1080 }, { 1696, 954 }, { 1280, 720 } }, "1696x954 -> 4K" },        /* the game scales up itself */
+        { { 2560, 1440, 2560, 1440 }, { { 2240, 1260 }, { 1920, 1080 }, { 1600, 900 }, { 1280, 720 } }, "1600x900 -> 2560x1440" },
+        { { 3200, 1800, 3200, 1800 }, { { 2560, 1440 }, { 2240, 1260 }, { 1920, 1080 }, { 1600, 900 } }, "1920x1080 -> 3200x1800" },
+        { { 2880, 1620, 2880, 1620 }, { { 2560, 1440 }, { 2240, 1260 }, { 1920, 1080 }, { 1600, 900 } }, "1920x1080 -> 2880x1620" },
+        { { 3360, 1890, 3360, 1890 }, { { 2880, 1620 }, { 2560, 1440 }, { 2240, 1260 }, { 1600, 900 } }, "2240x1260 -> 3360x1890" },
+        { { 3840, 2160, 2560, 1440 }, { { 2240, 1260 }, { 1920, 1080 }, { 1600, 900 }, { 1280, 720 } }, "1600x900 -> 4K" },        /* the game scales up itself */
         { { 3840, 2160, 1920, 2160 }, { { 1600, 1800 }, { 1440, 1620 }, { 1280, 1440 }, { 960, 1080 } }, "1280x1440 -> 4K" },        /* checkerboard */
-        { { 3200, 1800, 1600, 1800 }, { { 1328, 1494 }, { 1200, 1350 }, { 1072, 1206 }, { 800, 900 } }, "1072x1206 -> 3200x1800" },
+        { { 3200, 1800, 1600, 1800 }, { { 1280, 1440 }, { 1120, 1260 }, { 960, 1080 }, { 800, 900 } }, "960x1080 -> 3200x1800" },
         { { 1920, 1080, 1920, 1080 }, { { 1600, 900 }, { 1440, 810 }, { 1280, 720 }, { 960, 540 } }, "" } };
     static const uint8_t num[5] = { 0, 5, 3, 2, 1 }, den[5] = { 1, 6, 4, 3, 2 };
     char t[40];
@@ -1138,7 +1142,9 @@ static void m_shares(void)
         for (int m = 1; m <= 4; m++) {
             const uint32_t w = g_rm_w[m], h = g_rm_h[m]; const float share = (float)c[i].f.h * num[m] / den[m];
             CHECK(w == c[i].s[m - 1][0] && h == c[i].s[m - 1][1], "%ux%u, mode %d: %ux%u", c[i].f.w, c[i].f.h, m, w, h);
-            CHECK(w % 8u == 0 && h % 18u == 0 && h - share <= 9.0f && share - h <= 9.0f && w < c[i].f.w && h < c[i].f.h && (!wide || w * 9u == h * 16u) && (m == 1 || h < g_rm_h[m - 1]), "%ux%u, mode %d: on the grid", c[i].f.w, c[i].f.h, m);
+            /* 16:9 to the pixel was the whole rule once. A Pro refused 1696x954, 2144x1206 and 2400x1350 all the same (players' logs, beta 2) */
+            const int seen = c[i].f.h == 1080u || rm_taken(h);
+            CHECK(seen && w % 8u == 0 && h - share <= 120.0f && share - h <= 120.0f && w < c[i].f.w && h < c[i].f.h && (!wide || w * 9u == h * 16u) && (m == 1 || h < g_rm_h[m - 1]), "%ux%u, mode %d: a size VideoOut takes, %ux%u", c[i].f.w, c[i].f.h, m, w, h);
             CHECK(c[i].f.h == c[i].f.so_h ? g_rm_pct[m] == pct[m] : g_rm_pct[m] < pct[m], "%u%%", g_rm_pct[m]);
             for (int boot = 0; boot <= 4; boot++) { rm_words(t, sizeof(t), m, boot); CHECK(strlen(t) <= 38 && !!t[0] == !!c[i].row[0], "\"%s\"", t); }
         }
@@ -1163,8 +1169,8 @@ static void n_pro(void)
     static const char *trial = "testing, play on for about a minute";
     static const struct { RmFull f; const char *file; int pairs; uint16_t s[5][2], so[5][2]; const char *on, *next; } c[] = {
         { { 3840, 2160, 3840, 2160 }, "3840x2160 3840x2160 end\n", 0, { { 0 }, { 3200, 1800 }, { 2880, 1620 }, { 2560, 1440 }, { 1920, 1080 } }, { { 0 }, { 3200, 1800 }, { 2880, 1620 }, { 2560, 1440 }, { 1920, 1080 } }, "it works: 2560x1440 -> 4K", "restart for 2560x1440 -> 4K" },
-        { { 2560, 1440, 2560, 1440 }, "2560x1440 2560x1440 end\n", 0, { { 0 }, { 2144, 1206 }, { 1920, 1080 }, { 1696, 954 }, { 1280, 720 } }, { { 0 }, { 2144, 1206 }, { 1920, 1080 }, { 1696, 954 }, { 1280, 720 } }, "it works: 1696x954 -> 2560x1440", "restart for 1696x954 -> 2560x1440" },
-        { { 3840, 2160, 2560, 1440 }, "3840x2160 2560x1440 end\n", 1, { { 0 }, { 2144, 1206 }, { 1920, 1080 }, { 1696, 954 }, { 1280, 720 } }, { { 0 }, { 3840, 2160 }, { 3840, 2160 }, { 3840, 2160 }, { 3840, 2160 } }, "it works: 1696x954 -> 4K", "restart for 1696x954 -> 4K" },
+        { { 2560, 1440, 2560, 1440 }, "2560x1440 2560x1440 end\n", 0, { { 0 }, { 2240, 1260 }, { 1920, 1080 }, { 1600, 900 }, { 1280, 720 } }, { { 0 }, { 2240, 1260 }, { 1920, 1080 }, { 1600, 900 }, { 1280, 720 } }, "it works: 1600x900 -> 2560x1440", "restart for 1600x900 -> 2560x1440" },
+        { { 3840, 2160, 2560, 1440 }, "3840x2160 2560x1440 end\n", 1, { { 0 }, { 2240, 1260 }, { 1920, 1080 }, { 1600, 900 }, { 1280, 720 } }, { { 0 }, { 3840, 2160 }, { 3840, 2160 }, { 3840, 2160 }, { 3840, 2160 } }, "it works: 1600x900 -> 4K", "restart for 1600x900 -> 4K" },
         { { 3840, 2160, 1920, 2160 }, "3840x2160 1920x2160 end\n", 1, { { 0 }, { 1600, 1800 }, { 1440, 1620 }, { 1280, 1440 }, { 960, 1080 } }, { { 0 }, { 3840, 2160 }, { 3840, 2160 }, { 3840, 2160 }, { 3840, 2160 } }, "it works: 1280x1440 -> 4K", "restart for 1280x1440 -> 4K" } };
     for (uint32_t i = 0; i < sizeof(c) / sizeof(c[0]); i++) {
         const RmFull *f = &c[i].f;
@@ -1181,7 +1187,7 @@ static void n_pro(void)
         }
     }
     /* the scene's pair first, also where the scan-out's looks more like the right place */
-    pro_clean(); image(1, 0); put_pair(DATA + 0x40, 3840, 2160); put_pair(0x202, 2560, 1440); fs_put(SIZE, "3840x2160 2560x1440 end\n"); start(3); CHECK(size_at(MOVABS, 0) == 1696 && size_at(VAR, 0) == 3840, "the scene's pair first: %u %u", size_at(MOVABS, 0), size_at(VAR, 0));
+    pro_clean(); image(1, 0); put_pair(DATA + 0x40, 3840, 2160); put_pair(0x202, 2560, 1440); fs_put(SIZE, "3840x2160 2560x1440 end\n"); start(3); CHECK(size_at(MOVABS, 0) == 1600 && size_at(VAR, 0) == 3840, "the scene's pair first: %u %u", size_at(MOVABS, 0), size_at(VAR, 0));
     /* the scene has no pair of its own: the scan-out's is changed, and the scene follows it */
     pro_clean(); image(1, 0); put_pair(DATA + 0x40, 3840, 2160); fs_put(SIZE, "3840x2160 1920x2160 end\n"); start(3); CHECK(size_at(VAR, 0) == 2560 && size_at(VAR, 1) == 1440, "the scan-out's pair");
     pro_frames(60, 2560, 1440, 1280, 1440); CHECK(now().ok >> 3 & 1, "checkerboard follows: %s", fs_get(REC));
@@ -1193,7 +1199,7 @@ static void n_pro(void)
     pro_frames(10, 1920, 1080, 1920, 1080); CHECK(!fs_find(SIZE) && now().open == -1 && now().ntried == 0 && !g_rm_trying, "another scan-out: no verdict: %s", fs_get(REC));
     start(3); CHECK(!touched(), "noted anew"); pro_frames(60, 1920, 1080, 1920, 1080); CHECK(!strcmp(fs_get(SIZE), "1920x1080 1920x1080 end\n"), "%s", fs_get(SIZE));
     /* and then it is a game of the base console */
-    for (int m = 1; m <= 3; m++) { start(m); CHECK(g_rm.k == VAR && size_at(VAR, 0) == g_rm_w[m] && row_ok(m, trial), "1920x1080 on a Pro, mode %d", m); play(60); CHECK(now().ok >> m & 1, "works"); }
+    for (int m = 1; m <= 3; m++) { sceKernelUnlink(REC); /* else Balanced is proven by Quality, the same size */ start(m); CHECK(g_rm.k == VAR && size_at(VAR, 0) == g_rm_w[m] && size_at(VAR, 1) == (m == 3 ? 720u : 900u) && row_ok(m, trial), "1920x1080 on a Pro, mode %d: %u", m, size_at(VAR, 1)); play(60); CHECK(now().ok >> m & 1, "works"); }
     /* nothing to see: loading pictures, a menu; the largest scene of several */
     pro_clean(); start(3); for (int i = 0; i < 30; i++) { g_ups.own_w = 3840; g_ups.own_h = 2160; g_tw = 3840; g_th = 2160; g_td = 40; g_scene_w = g_scene_h = 0; sec(30); } CHECK(!fs_find(SIZE) && row_ok(3, trial), "no scene yet");
     for (int i = 0; i < 40; i++) pro_frames(1, 3840, 2160, i % 3 ? 2304 : 2816, i % 3 ? 1296 : 1584); CHECK(!strcmp(fs_get(SIZE), "3840x2160 2816x1584 end\n"), "%s", fs_get(SIZE));
@@ -1216,6 +1222,55 @@ static void n_pro(void)
     reader_image(); g_is_neo = 1; fs_put(SIZE, "3840x2160 2560x1440 end\n"); start(2); CHECK(reads() == 50.0f, "75 percent of a scene that is at 67: %.1f", reads());
     g_is_neo = 0;
     clean(); image(1, 0); fs_put(SIZE, "3840x2160 3840x2160 end\n"); start(3); play(60); CHECK(size_at(VAR, 0) == 1280 && !strcmp(fs_get(SIZE), "3840x2160 3840x2160 end\n") && row_ok(3, "it works: the game draws 1280x720"), "the base console does not read it");
+}
+/* VideoOut refuses the size of a trial: CUSA05725 died six times that way, 18723, 28863 and 16596 too */
+static void o_refused(void)
+{
+    static const char *file = "2560x1440 2560x1440 end\n";
+    char keep[RM_TEXT];
+    #define PRO2K() do { pro_clean(); image(1, 0); put_pair(DATA + 0x40, 2560, 1440); fs_put(SIZE, file); } while (0)
+    PRO2K(); start(1); const int k = g_rm.k; CHECK(k >= 0 && now().open == k && size_at(VAR, 1) == 1260, "on trial: %d %u", k, size_at(VAR, 1)); rm_refused(2240, 1260);
+    CHECK(now().open == -1 && now().ntried == 1 && now().tried[0].k == k && now().tried[0].why == 1 << 1 && !now().again, "on the disk at once, this size only: %s", fs_get(REC));
+    CHECK(!g_rm_trying && g_rm_left && g_rm.k < 0, "the trial is over, and the crash behind it adapts nothing");
+    fs_put(CRASH, "report"); start(1); CHECK(g_rm.k != k, "not once more"); start(2); CHECK(g_rm.k == k && size_at(VAR, 1) == 1080, "another size of the same place");
+    /* the game lives on: it has asked for the size, and that is no proof */
+    PRO2K(); start(1); rm_refused(2240, 1260); pro_frames(60, 2240, 1260, 2240, 1260);
+    CHECK(now().open == -1 && now().tried[0].why == 1 << 1 && now().pick < 0 && !now().ok, "still refused after a minute of play: %s", fs_get(REC));
+    PRO2K(); start(3); rm_refused(1280, 1440); CHECK(now().tried[0].why == (1 << 1 | 1 << 2 | 1 << 3 | 1 << 4), "half a picture: %s", fs_get(REC));
+    snprintf(keep, sizeof(keep), "%s", fs_get(REC));
+    for (int m = 1; m <= 4; m++) { start(m); CHECK(g_rm.k != k, "at no size, mode %d", m); fs_put(REC, keep); }
+    PRO2K(); start(3); g_rm.r->seen = 1; rm_save(); rm_refused(1280, 1440); CHECK(now().open == k && !now().ntried, "a picture was shown: not the trial's fault: %s", fs_get(REC));
+    PRO2K(); start(3); g_rm.r->seen = 1; rm_save(); rm_refused(1600, 904); CHECK(now().open == -1 && now().tried[0].why == 1 << 3, "the first registration passed, the second with our size did not: %s", fs_get(REC));
+    PRO2K(); start(3); g_rm.r->seen = 1; rm_save(); rm_refused(1920, 1080); CHECK(now().open == k && !now().ntried, "another size of the game's own: %s", fs_get(REC));
+    PRO2K(); start(1); rm_refused(2240, 1264); CHECK(now().tried[0].why == 1 << 1, "rounded rows are no half picture: %s", fs_get(REC));
+    PRO2K(); start(3); pro_frames(60, 1600, 900, 1600, 900); start(3); CHECK(!g_rm_trying && g_rm.k == k, "proven"); rm_refused(1280, 1440); CHECK(!now().ntried && g_rm.k == k, "a proven one stays: %s", fs_get(REC));
+    PRO2K(); start(0); rm_refused(1280, 1440); CHECK(!fs_find(REC), "off: no record");
+    reader_image(); g_is_neo = 1; fs_put(SIZE, file); start(3); CHECK(g_rm.k >= 0 && rm_is_reader(&g_rs), "the reader"); rm_refused(1280, 1440); CHECK(!now().ntried, "the reader leaves the scan-out alone"); g_is_neo = 0;
+    /* two threads */
+    PRO2K(); start(1); g_rm_lock = 1; g_naps = 0; g_free_at = 5; rm_refused(2240, 1260); CHECK(g_naps == 5 && !g_rm_lock && now().tried[0].why == 1 << 1, "it waits for the io thread: %d", g_naps);
+    PRO2K(); start(1); g_rm_lock = 1; g_naps = g_free_at = 0; rm_refused(2240, 1260); CHECK(g_naps == 200 && g_rm_lock && now().open == k && !now().ntried, "but not for ever, and touches nothing: %d", g_naps);
+    int w0 = g_writes; pro_frames(60, 2240, 1260, 2240, 1260); CHECK(g_writes == w0 && !g_rm.r->seen && g_naps == 200, "the io thread leaves the record alone and does not wait"); g_rm_lock = 0; pro_frames(60, 2240, 1260, 2240, 1260); CHECK(g_writes > w0 && now().ok >> 1 & 1, "and does it later: %s", fs_get(REC));
+    PRO2K(); start(1); pro_frames(3, 2240, 1260, 2240, 1260); CHECK(!g_rm_lock, "it is given back"); rm_wanted(1); rm_wanted(0); CHECK(!g_rm_lock, "here too"); rm_black(); CHECK(!g_rm_lock && now().seen == 3, "and here");
+    /* a proof is for a size: another version of the plugin on a Pro asks once more, with the same place */
+    PRO2K(); start(1); pro_frames(60, 2240, 1260, 2240, 1260); CHECK(now().ok >> 1 & 1, "proven: %s", fs_get(REC)); g_title_upgraded = 1; start(1); g_title_upgraded = 0; CHECK(g_rm_trying && g_rm.k == k && now().pick == k && !now().ok, "on trial again: %s", fs_get(REC));
+    clean(); image(1, 0); start(3); play(60); CHECK(now().ok >> 3 & 1, "base"); g_title_upgraded = 1; start(3); g_title_upgraded = 0; CHECK(!g_rm_trying && now().ok >> 3 & 1, "the base console's sizes are the same: %s", fs_get(REC));
+    /* two rows of the menu, one size (1080p on a Pro: Quality and Balanced are 1600x900): what one of them has shown counts for both */
+    #define PRO1K() do { pro_clean(); image(1, 0); put_pair(DATA + 0x40, 1920, 1080); fs_put(SIZE, "1920x1080 1920x1080 end\n"); } while (0)
+    PRO1K(); start(1); const int q = g_rm.k; CHECK(q >= 0, "1080p on trial"); rm_refused(1600, 900); start(2); CHECK(g_rm.k != q, "refused in Quality, so not asked in Balanced"); start(3); CHECK(g_rm.k == q, "1280x720 is another size");
+    PRO1K(); start(2); CHECK(g_rm.k == q, "Balanced"); fs_put(CRASH, "report"); start(1); CHECK(g_rm.k != q, "it died in Balanced, so not asked in Quality: %s", fs_get(REC));
+    PRO1K(); start(1); pro_frames(60, 1600, 900, 1600, 900); start(2); CHECK(g_rm.k == q && !g_rm_trying, "proven in Quality is proven in Balanced: %s", fs_get(REC));
+    /* the size the game has without us is no size of ours */
+    PRO2K(); start(1); rm_refused(2560, 1440); CHECK(now().open == k && !now().ntried, "its own size: %s", fs_get(REC)); rm_refused(2560, 1448); CHECK(now().open == k && !now().ntried, "its own size, rows rounded up");
+    /* 1280x720: nothing smaller to ask for */
+    for (int m = 1; m <= 3; m++) { pro_clean(); image(1, 0); put_pair(DATA + 0x40, 1280, 720); fs_put(SIZE, "1280x720 1280x720 end\n"); start(m); CHECK(!touched() && g_rm.k < 0 && !g_rm_trying, "a 720p game, mode %d", m); }
+    /* whatever a Pro game puts out, no start asks VideoOut for a size nobody has seen it take (1440x810 and 960x540 are such) */
+    static const uint16_t outs[] = { 2160, 1890, 1800, 1620, 1440, 1260, 1080, 900 };
+    for (uint32_t i = 0; i < sizeof(outs) / sizeof(outs[0]); i++) for (int m = 1; m <= 4; m++) {
+        const uint32_t h0 = outs[i], w0 = h0 * 16u / 9u; char t[48]; snprintf(t, sizeof(t), "%ux%u %ux%u end\n", w0, h0, w0, h0);
+        pro_clean(); image(1, 0); put_pair(DATA + 0x40, w0, h0); fs_put(SIZE, t); start(m);
+        const uint32_t w = size_at(VAR, 0), h = size_at(VAR, 1); CHECK(rm_taken(h) && w * 9u == h * 16u && h < h0, "%ux%u, mode %d: %ux%u was never taken", w0, h0, m, w, h);
+    }
+    g_is_neo = 0; rm_sizes(&(RmFull){ 1920, 1080, 1920, 1080 });
 }
 static void h_menu(void)
 {
@@ -1242,7 +1297,7 @@ static void h_menu(void)
 int main(int argc, char **argv)
 {
     g_talk = argc > 1; (void)argv;
-    a_off(); b_search(); c_proven(); c_other_sizes(); c_menu(); c_memo(); d_closed(); e_record(); f_flags(); g_unreal(); g_reader(); i_scene(); j_half(); k_live(); l_rate(); l_menu(); l_ratio(); l_scaler(); l_places(); l_rounding(); l_menus(); l_wanted(); l_file(); m_shares(); n_pro(); h_menu();
+    a_off(); b_search(); c_proven(); c_other_sizes(); c_menu(); c_memo(); d_closed(); e_record(); f_flags(); g_unreal(); g_reader(); i_scene(); j_half(); k_live(); l_rate(); l_menu(); l_ratio(); l_scaler(); l_places(); l_rounding(); l_menus(); l_wanted(); l_file(); m_shares(); n_pro(); o_refused(); h_menu();
     printf("%d failures\n", bad);
     return bad != 0;
 }
@@ -1299,7 +1354,7 @@ for name, a, b in (
     ("early_dies", "const int early = !crash && !r->seen;", "const int early = 0;"),
     ("early_ever", "(early ? proven ? 3 : 2 :", "(early ? 99 :"),
     ("early_proven", "(early ? proven ? 3 : 2 :", "(early ? 2 :"),
-    ("black", "{ g_rm.r->seen = 3; rm_save(); }", "{ }"),
+    ("black", "g_rm.r->seen = 3; rm_save();", ""),
     ("black_slow", "!was || was == 3 || s == 0", "!was || (was != 3 && s == 0)"),
     ("forget", "for (int i = 0; i < g_rm.n && g_title_upgraded; i++) forgot", "for (int i = 0; i < 0; i++) forgot"),
     ("forget_all", "if (r->tried[i].why & 1) { r->tried[n].k", "if (0) { r->tried[n].k"),
@@ -1328,7 +1383,35 @@ for name, a, b in (
     ("flat_menu", "!g_rm.sure && !rm_firm(g_rm.r, g_rm.k, g_rm.mode)) return OPT_RM_TRY;", "0) return OPT_RM_TRY;"),
     ("wanted", "if (on) { open = r->open; r->open = -1;", "if (on) { open = r->open;"),
     ("wanted_no", "else { r->open = open; open = -1; }", "else open = -1;"),
-    ("share_near", "(2u * full_h * num[mode] + d - 1u) / (2u * d) * 18u", "full_h * num[mode] / den[mode]"),
+    ("share_near", "taken[i] - want > want - (taken[i + 1] < want ? taken[i + 1] : want)", "1"),
+    ("share_list", "1440, 1260, 1080, 900, 720", "1440, 1206, 1080, 954, 720"),
+    ("share_twice", "while (i < RM_NTAKEN && taken[i] >= rows) i++;", ""),
+    ("share_base", "if (full_h == 1080u) rows = (", "if (0) rows = ("),
+    ("share_low", "rows = taken[i < RM_NTAKEN || m == 4 ? i : RM_NTAKEN - 1];", "rows = taken[i];"),
+    ("share_pro", "(g_is_neo > 0 ? g_rm_pro_h : g_rm_base_h)[mode]", "g_rm_base_h[mode]"),
+    ("same_out", " | rm_same(mode))) != 0; }", " | 1 << mode)) != 0; }"),
+    ("same_proven", "(r->ok & rm_same(mode)); }", "(r->ok >> mode & 1); }"),
+    ("refused_own", "r->open >= 0 && !own && ", "r->open >= 0 && "),
+    ("refused_own_rows", "h >= g_rm_full.so_h && h - g_rm_full.so_h < 16u;", "h == g_rm_full.so_h;"),
+    ("refused_half", "if (half || m == g_rm.mode) rm_mark(", "if (m == g_rm.mode) rm_mark("),
+    ("refused_all", "if (half || m == g_rm.mode) rm_mark(", "rm_mark("),
+    ("refused_open", "        r->open = -1; r->again = 0;\n        g_rm.k = -1;", "        g_rm.k = -1;"),
+    ("refused_ends", "g_rm.k = -1; g_rm.result = 0;\n        g_rm_trying = 0;", "g_rm_trying = 0;"),
+    ("refused_left", "g_rm_trying = 0; g_rm_left = 1;   // RM_TRYING", "g_rm_trying = 0;   // RM_TRYING"),
+    ("refused_save", "const int kept = rm_save();", "const int kept = 1;"),
+    ("refused_dark", "(rm_dark() || (h >= g_rs_cmd.h && h - g_rs_cmd.h < 16u))", "(h >= g_rs_cmd.h && h - g_rs_cmd.h < 16u)"),
+    ("refused_late", "(rm_dark() || (h >= g_rs_cmd.h && h - g_rs_cmd.h < 16u))", "rm_dark()"),
+    ("refused_any", " && (rm_dark() || (h >= g_rs_cmd.h && h - g_rs_cmd.h < 16u))) {", ") {"),
+    ("refused_round", "const int half = w % 16u || h < rows || h - rows > 15u;", "const int half = w * 9u != h * 16u;"),
+    ("refused_reader", "if (g_rm.k < 0 || !g_rm.r || rm_is_reader(&g_rs) || !rm_lock(200)) return;", "if (g_rm.k < 0 || !g_rm.r || !rm_lock(200)) return;"),
+    ("refused_proven", "!own && !rm_proven(r, k, g_rm.mode) && (rm_dark()", "!own && (rm_dark()"),
+    ("lock_none", "    for (; __atomic_exchange_n(&g_rm_lock, 1u, __ATOMIC_ACQUIRE); ms--) {", "    for (; 0; ms--) {"),
+    ("lock_ever", "        if (ms <= 0) return 0;", "        if (ms <= -900) return 0;"),
+    ("lock_io", "static void rm_io(void) { if (!rm_lock(0)) return; rm_io_step(); rm_unlock(); }", "static void rm_io(void) { rm_io_step(); }"),
+    ("lock_kept", "static void rm_unlock(void) { __atomic_store_n(&g_rm_lock, 0u, __ATOMIC_RELEASE); }", "static void rm_unlock(void) { }"),
+    ("proof_size", "    if (g_is_neo > 0) r->ok = 0;", "    ;"),
+    ("proof_base", "    if (g_is_neo > 0) r->ok = 0;", "    r->ok = 0;"),
+    ("no_smaller", "    if (g_is_neo > 0 && !rm_is_reader(&g_rs) && g_rm_h[m] >= g_rm_full.h) k = -1;", "    ;"),
     ("pro_order", "if (c->full) return 6;", ""),
     ("pro_unseen", "g_rm.learn_s < RM_LEARN_S ? OPT_RM_TRY : OPT_RM_UNSEEN", "OPT_RM_TRY"),
     ("pro_still", "flips != g_rm.learn_flips && ", ""),
@@ -1400,6 +1483,9 @@ for ok, what in (
     (MAIN.count("opt_menu_add_render(vis, nvis, os.rm)") == MAIN.count("nvis = opt_menu_rows_cv(") == 4, "the row is drawn and counted the same way"),
     ("if (g_rs_cmd.mode == 2) attr = rs_scanout_note(attr, &rs_attr);" in MAIN, "1440x810 is a size of a tag start too: only that start may change it"),
     ("} else if (RM_TRYING) {" in read("debug_hooks.h"), "a crash on trial adapts nothing"),
+    ("    rm_answer(rn, attr);\n" in MAIN[MAIN.index("ml_make_room(\"VideoOut refused the game's buffers\");"):][:260], "a size VideoOut does not take is marked in the game's own registration"),
+    ("int32_t rd = vo_register_raw(handle, startIndex, addresses, bufferNum, attr);" in MAIN and "                rm_answer(rd, attr);\n" in MAIN, "the deferred registration: the retry with the exact rows, and the mark"),
+    ("        rm_answer(r0, attr);\n        s_slot0_extended = 0;\n" in MAIN, "the game's later buffers: the mark"),
     ("#define RM_TRYING (g_rm_trying || g_rm_left)" in MAIN, "nor does one after a size without effect"),
     ('"render_mode"' in (ROOT / "launcher/src/main.c").read_text(encoding="utf-8", errors="replace"), "the app keeps the key"),
 ):

@@ -16022,6 +16022,7 @@ static void upsrep_note(const char *where);   // ups_report.h (dev): how often t
 #include "render_scale.h"   // RSCALE: the game's own 1920x1080 constants (flag LOG_DIR/render_scale, off by default)
 #include "ue_scale.h"       // UE SCALE: Unreal 4, the code that reads r.ScreenPercentage (command "ue" of the same flag)
 #include "render_mode.h"    // RENDER MODE: the menu row "Render scale" on top of it (config key render_mode, off by default)
+static void rm_answer(int32_t rc, const VoAttr *a) { if (rc == (int32_t)0x80290005 && a) rm_refused(a->width, a->height); }   // each answer the game gets to RegisterBuffers
 #include "uncap.h"          // UNCAP: the frame limit a game puts on itself (flag LOG_DIR/uncap, off by default)
 #include "game_imports.h"   // the game's own calls of a system function, found in its image
 #include "neomap.h"         // NEOMAP: where the game asks "is this a Pro?", and a yes at one place (flags LOG_DIR/neomap, LOG_DIR/uncap "neo <k>")
@@ -16164,6 +16165,7 @@ int32_t sceVideoOutRegisterBuffers_hook(int32_t handle, int32_t startIndex, void
         }
         int32_t r0 = HOOK_CONTINUE(sceVideoOutRegisterBuffers, int32_t (*)(int32_t, int32_t, void *const *, int32_t, const VoAttr *),
                                    handle, startIndex, addresses, bufferNum, attr);
+        rm_answer(r0, attr);
         s_slot0_extended = 0;
         g_ngame = (strcmp(g_title_id, "CUSA07820") == 0 && startIndex > 0 && bufferNum >= 2 && bufferNum <= 8) ? bufferNum : g_game_idx_hi;
         if (g_ngame > 2) {
@@ -16284,8 +16286,8 @@ int32_t sceVideoOutRegisterBuffers_hook(int32_t handle, int32_t startIndex, void
                 g_safe = 1;   // safe_try_activate takes the late separate group at frame INJECT_AFTER_FLIPS
                 g_mbuf_state = 0;
                 g_vq_on = 0;
-                int32_t rd = HOOK_CONTINUE(sceVideoOutRegisterBuffers, int32_t (*)(int32_t, int32_t, void *const *, int32_t, const VoAttr *),
-                                           handle, startIndex, addresses, bufferNum, attr);
+                int32_t rd = vo_register_raw(handle, startIndex, addresses, bufferNum, attr);   // with the exact rows, should the game have rounded them
+                rm_answer(rd, attr);
                 if (rd >= 0) g_game_attr_slot = rd;
                 STAGE("RegisterBuffers done (deferred to frame %d, shave_mode=%d) = 0x%08x", INJECT_AFTER_FLIPS, g_cfg.shave_mode,
                       (unsigned)rd);
@@ -16523,6 +16525,7 @@ int32_t sceVideoOutRegisterBuffers_hook(int32_t handle, int32_t startIndex, void
         rn = vo_register_raw(handle, startIndex, addresses, bufferNum, attr);
     }
 #endif
+    rm_answer(rn, attr);
     if (rn >= 0 && startIndex == 0) g_game_attr_slot = rn;
     if (rn >= 0 && startIndex == 0 && g_og2_active &&
         og2_game_reregistered(handle, attr, g_game_idx_hi > bufferNum ? g_game_idx_hi : bufferNum))
