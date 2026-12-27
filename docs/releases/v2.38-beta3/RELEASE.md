@@ -19,7 +19,7 @@ CUSA57220, CUSA28261, CUSA33151, CUSA08600, CUSA09665, CUSA04295, CUSA04294, CUS
 **Just restart the game. Do not turn FG off in the menu.** On the next start VCFG switches the test features off for that game. If you turn FG off by hand, we lose the report that shows what broke.
 
 ## Tested
-@@TESTED@@
+CUSA13801, CUSA10249, CUSA18723 and CUSA08519 on a PS4 Slim, CUSA13801 and CUSA03173 on a PS4 Pro: no crash. We have **not** run the games from the list above.
 
 ## Known issues
 - x3 / x4 do not fit into every game's memory.

@@ -21,7 +21,11 @@ Frame generation could not start before in CUSA57220, CUSA28261, CUSA33151, CUSA
 **Just restart the game. Do not turn FG off in the menu.** On the next start VCFG switches the test features off for that game. If you turn FG off by hand, we lose the report that shows what broke.
 
 ## Tested
-@@TESTED@@
+- PS4 Slim (CUSA13801, CUSA10249, CUSA18723, CUSA08519): 26 starts, no crash. PS4 Pro (CUSA13801, CUSA03173): short runs, no crash.
+- Latency: no measurable difference from beta2.
+- Many command buffers: only a test build with extra, empty command buffers on a PS4 Slim. Up to 192 buffers every frame was generated; above 192 frame generation and the on-screen counter stop, and frame generation comes back when the number drops. **We have not run a real game of this kind.**
+- Memory during loading: worked in CUSA13801 on a PS4 Slim. The case where the game keeps that memory did not come up.
+- Not run on a console in this build: the FPS lock in 1440p games, Render scale on a PS4 Pro, 100 and 120 Hz, a size refused by the console, a game whose only usable memory lies behind its display buffers, and giving memory back step by step.
 
 ## Known issues
 - x3 / x4 do not fit into every game's memory.
