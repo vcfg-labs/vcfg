@@ -148,8 +148,9 @@ static const Supported *sup_for_title(const char *id)
     for (int i = 0; i < NSUP; i++) if (!strcmp(fam, k_sup[i].id)) return &k_sup[i];
     return NULL;
 }
-#define MAPMAX 1024  // plugins.ini sections we manage: the verified table + regional aliases + every game in the list (App.games)
+#define MAPMAX 2048  // plugins.ini sections we manage: the verified table + regional aliases + every game in the list (App.games)
 #define ENGFILE CFGDIR "/vcfg_engines.ini"   // the player's engine choice per game: CUSAxxxxx=<SEL_*>, AUTO not written
+#define FGPFILE CFGDIR "/vcfg_fgpaths.ini"   // the player's FG path per game: CUSAxxxxx=<FGS_*>, FGS_GLOBAL not written
 #define BUFFILE CFGDIR "/vcfg_buffers.ini"   // the player's buffer mode choice per game: CUSAxxxxx=<BUF_*>, AUTO not written
 static const char *prx_of(int engine)
 {
@@ -350,15 +351,26 @@ static void load_meta(Game *g)
         snprintf(p, sizeof(p), "%s/user/patch/%s/sce_sys/param.sfo", k_roots[r], g->id);
         if ((b = read_all(p, &n))) { sfo_str(b, n, "APP_VER", g->version, sizeof(g->version)); free(b); break; }
     }
-    for (int r = 0; r < NROOT && !g->icon; r++) {
-        for (int t = 0; t < (int)(sizeof(k_icon_tpl) / sizeof(k_icon_tpl[0])) && !g->icon; t++) {
+    int no_room = 0;   // an icon file exists, but the icons already take all the memory they may
+    for (int r = 0; r < NROOT && !g->icon && !no_room; r++) {
+        for (int t = 0; t < (int)(sizeof(k_icon_tpl) / sizeof(k_icon_tpl[0])) && !g->icon && !no_room; t++) {
             if (r && strstr(k_icon_tpl[t], "system_data")) continue;     // internal only
             snprintf(p, sizeof(p), k_icon_tpl[t], k_roots[r], g->id);
+            if (!icon_room(icon_held)) {   // the file still says that the game is installed
+                FILE *f = fopen(p, "rb");
+                if (f) { fclose(f); g->installed = no_room = 1; }
+                continue;
+            }
             int w, h, ch; unsigned char *img = stbi_load(p, &w, &h, &ch, 4);
-            if (img) { img = icon_fit(img, &w, &h, icon_side(icon_held)); icon_held += (size_t)w * h * 4; g->icon = img; g->iw = w; g->ih = h; g->installed = 1; vlog("game %s icon from %s\n", g->id, p); }
+            if (!img) continue;
+            g->installed = 1;
+            g->icon = icon_take(img, &w, &h, &icon_held);
+            if (g->icon) { g->iw = w; g->ih = h; vlog("game %s icon from %s\n", g->id, p); }
+            else no_room = 1;
         }
     }
-    if (!g->icon) {   // no picture anywhere: record the folder layout for the log (load_meta runs once per title)
+    if (no_room) vlog("game %s icon left out: %zu MB of icons held\n", g->id, icon_held >> 20);
+    else if (!g->icon) {   // no picture anywhere: record the folder layout for the log (load_meta runs once per title)
         for (int r = 0; r < NROOT; r++) {
             char d[160];
             snprintf(d, sizeof(d), "%s/user", k_roots[r]); vlog_dir(d);
@@ -576,7 +588,8 @@ static int pro_try_strike_name(char *out, size_t cap, const char *dir, const cha
 }
 // ENGSEL (2026-11-29): the FG path, 06 BETA, R2: 0 AUTO, 1 NEW, 2 CLASSIC 2.36. Kept in vcfg_launcher.ini (fg_path, absent
 // or any other value = AUTO) and written into every config-<CUSA>.ini as fg_path=N; the plugin reads it once at the
-// game start (classic/source/fgpath.h). One value for all games: the launcher has no per-game row for it.
+// game start (classic/source/fgpath.h). A game's own choice (01 GAMES, FG path) wins; it is kept in FGPFILE, because the config files
+// have always held the value of 06 BETA and cannot tell which one the player chose.
 static int fg_path_from_ini(const char *t) { int v = ini_int(t ? t : "", "fg_path", 0); return (v == 1 || v == 2) ? v : 0; }
 static size_t fg_path_append(char *buf, size_t cap, int v)
 {
@@ -1669,6 +1682,12 @@ static void load_settings(App *a)
         a->games[i].buf_sel = (v >= 0 && v < BUF_COUNT) ? v : BUF_AUTO;
     }
     free(bf);
+    unsigned char *fp = read_all(FGPFILE, &n);
+    for (int i = 0; i < a->ngames; i++) {
+        int v = fp ? ini_int((const char *)fp, a->games[i].id, FGS_GLOBAL) : FGS_GLOBAL;
+        a->games[i].fgp_sel = (v >= 0 && v < FGS_COUNT) ? v : FGS_GLOBAL;
+    }
+    free(fp);
     for (int i = 0; i < a->ngames; i++) {
         Game *g = &a->games[i]; g->menu_off = 0; g->s = a->defaults; if (testing_blocks(g->testing)) g->s.fg = 0; if (!g->s.fg) g->s.target_hz = 60;
         memset(&g->dev, 0, sizeof(g->dev));
@@ -1744,6 +1763,16 @@ static void settings_slim(Settings *s)
     s->target_hz = hz_sanitize(s->target_hz);
     s->fg_mult = mult_sanitize(s->fg_mult);
 }
+// The PS4 Pro strikes of a game (canvas pro_try-, classic pro_cls-). Returns the number of files removed.
+static int pro_strikes_clear(const char *id)
+{
+    char sp[128]; int n = 0;
+    pro_try_strike_name(sp, sizeof(sp), CFGDIR, id);
+    if (file_exists(sp) && remove(sp) == 0) n++;
+    snprintf(sp, sizeof(sp), CFGDIR "/pro_cls-%s.strike", id);
+    if (file_exists(sp) && remove(sp) == 0) n++;
+    return n;
+}
 static void save_settings(App *a)
 {
     char buf[2048], path[96];
@@ -1795,6 +1824,13 @@ static void save_settings(App *a)
                 bn += (size_t)snprintf(bb + bn, sizeof(bb) - bn, "%s=%d\n", a->games[i].id, a->games[i].buf_sel);
         if (bn) write_all(BUFFILE, bb, bn); else remove(BUFFILE);
     }
+    {
+        static char fb[MAPMAX * 16]; size_t fn = 0;
+        for (int i = 0; i < a->ngames; i++)
+            if (a->games[i].fgp_sel != FGS_GLOBAL && fn + 16 < sizeof(fb))
+                fn += (size_t)snprintf(fb + fn, sizeof(fb) - fn, "%s=%d\n", a->games[i].id, a->games[i].fgp_sel);
+        if (fn) write_all(FGPFILE, fb, fn); else remove(FGPFILE);
+    }
     for (int i = 0; i < a->ngames; i++) {
         Game *g = &a->games[i]; Settings *s = &g->s; DevCfg *d = &g->dev;
         if (!g->installed) continue;
@@ -1835,7 +1871,9 @@ static void save_settings(App *a)
                      d->manual_mode, bmode == BUF_2BUF, pcopy, sm, rm, po, pm, lk, ti, s->b30, s->shq,
                      s->fg_ver, s->target_hz, s->fg_mult);
             pro_try_append(buf, sizeof(buf), a->pro_try);   // PROTRY: the plugin reads pro_try from this file
-            fg_path_append(buf, sizeof(buf), a->fg_path);   // ENGSEL: and fg_path
+            const int fgp = game_fg_path(a, g);
+            fg_path_append(buf, sizeof(buf), fgp);   // ENGSEL: and fg_path
+            if (cb && fg_path_from_ini((const char *)cb) != fgp) pro_strikes_clear(g->id);   // a new choice starts fresh, as R2 on 06 BETA
             drop_opt_keys((char *)cb, g->opt.changed);   // the rows moved in the app: the new value only
             opt_append(buf, sizeof(buf), &g->opt);
             keep_keys_append(buf, sizeof(buf), (const char *)cb);
@@ -2653,6 +2691,7 @@ static void do_clean(App *a)
         Game *g = &a->games[i];
         g->eng_sel = SEL_AUTO;
         g->buf_sel = BUF_AUTO;
+        g->fgp_sel = FGS_GLOBAL;
         memset(&g->dev, 0, sizeof(g->dev));
         g->opt = GAMEOPT_DEFAULT; g->menu_off = 0;
         g->s = a->defaults;
@@ -3554,11 +3593,12 @@ static void do_report(App *a)
         char p[96]; size_t n = 0; snprintf(p, sizeof(p), PLUG "%s", k_files[i]);
         unsigned char *d = read_all(p, &n); bprintf(&r, "%s %s %zu bytes\n", p, d ? "present" : "MISSING", n); free(d);
     }
-    bfile(&r, "plugins.ini", INI, 64u << 10);
+    bfile(&r, "plugins.ini", INI, 128u << 10);
     bfile(&r, "launcher settings", CFGDIR "/vcfg_launcher.ini", 8u << 10);
     bfile(&r, "new engine settings", CFGDIR "/vcfg.ini", 8u << 10);
-    bfile(&r, "engine choice per game", ENGFILE, 8u << 10);
-    bfile(&r, "buffer choice per game", BUFFILE, 8u << 10);
+    bfile(&r, "engine choice per game", ENGFILE, 16u << 10);
+    bfile(&r, "buffer choice per game", BUFFILE, 16u << 10);
+    bfile(&r, "FG path choice per game", FGPFILE, 16u << 10);
     for (int i = 0; i < a->ngames; i++) {
         char p[96]; snprintf(p, sizeof(p), CFGDIR "/config-%s.ini", a->games[i].id);
         if (file_exists(p)) bfile(&r, "game settings", p, 8u << 10);
@@ -4484,13 +4524,7 @@ static void do_fg_path_cycle(App *a)
 {
     a->fg_path = fg_path_next(a->fg_path);
     int cleared = 0;   // PROPATH: the player's reset - the PS4 Pro strikes (canvas pro_try-, classic pro_cls-) go
-    for (int i = 0; i < a->ngames; i++) {
-        char sp[128];
-        pro_try_strike_name(sp, sizeof(sp), CFGDIR, a->games[i].id);
-        if (file_exists(sp) && remove(sp) == 0) cleared++;
-        snprintf(sp, sizeof(sp), CFGDIR "/pro_cls-%s.strike", a->games[i].id);
-        if (file_exists(sp) && remove(sp) == 0) cleared++;
-    }
+    for (int i = 0; i < a->ngames; i++) cleared += pro_strikes_clear(a->games[i].id);
     if (cleared) vlog("fg_path: %d PS4 Pro strike file(s) removed\n", cleared);
     save_settings(a);
     snprintf(a->status, sizeof(a->status), "FG PATH: %s - FROM THE NEXT GAME START.",
@@ -4661,9 +4695,9 @@ static void upd_health_check(App *a)
     VcfgUpdateEnv env = upd_make_env(a);
     VcfgUpdInfo info;
     if (!vcfg_update_get_info(&env, &info) || !info.is_updated || !info.can_rollback) return;
-    const char *ids[256];
+    static const char *ids[sizeof(a->games) / sizeof(a->games[0])];
     int n = 0;
-    for (int i = 0; i < a->ngames && n < 256; i++) if (a->games[i].installed) ids[n++] = a->games[i].id;
+    for (int i = 0; i < a->ngames; i++) if (a->games[i].installed) ids[n++] = a->games[i].id;
     VcfgUpdHealth h;
     if (!vcfg_update_health(CFGDIR, info.installed_ver, ids, n, &h)) return;
     snprintf(g_upd_health_key, sizeof(g_upd_health_key), "%s %s", info.installed_ver, h.first_bad);

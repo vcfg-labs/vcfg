@@ -35,6 +35,17 @@ int main(void)
         assert(w == (i < 96 ? 512 : 256)); held += (size_t)w * h * 4;
     }
     assert(held == (96u + 416u / 4) << 20);
+    held = 0;
+    int kept = 0;
+    for (int i = 0; i < 1000; i++) {   /* more icons than the budget: the rest is freed and gets the placeholder */
+        w = h = 512; unsigned char *p = icon_take(flat(w, h, 1), &w, &h, &held);
+        assert((p != NULL) == (i < 512) && held <= ICON_MAX_BYTES); kept += p != NULL; free(p);
+        assert(icon_room(held) == (i < 511));
+    }
+    assert(kept == 512 && held == ICON_MAX_BYTES);
+    held = ICON_MAX_BYTES - 1000; w = h = 16; a = icon_take(flat(w, h, 1), &w, &h, &held);
+    assert(!a && held == ICON_MAX_BYTES - 1000);
+    assert(icon_take(NULL, &w, &h, &held) == NULL);
     puts("ok");
 }
 '''
@@ -49,7 +60,7 @@ def main():
         subprocess.run([str(exe)], check=True)
     main_c = (ROOT / "launcher/src/main.c").read_text(encoding="utf-8")
     load = main_c.index("stbi_load(p, &w, &h, &ch, 4)")
-    assert "icon_fit(img, &w, &h, icon_side(icon_held))" in main_c[load:load + 300], "the launcher keeps the full size icon"
+    assert "icon_take(img, &w, &h, &icon_held)" in main_c[load:load + 300], "the launcher keeps the full size icon"
 
 
 if __name__ == "__main__":

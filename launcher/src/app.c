@@ -370,14 +370,15 @@ static void draw_rows(Canvas *c, App *a, int x, int y, int w, const char *head, 
 {
     Theme th = theme_of(a);
     Fonts *f = a->f;
-    int slim = n > 9;   // a game's full list: 13 rows between the tabs and the footer
+    int slim = n > 9;   // a game's full list: up to 14 rows between the tabs and the footer
+    int up = n > 13 ? 2 : 0;   // the 14th row makes each one 3 px lower, the contents go up with it
     int hh = slim ? 142 : (n > 7 ? 214 : (n > 6 ? 236 : 250));
-    int rh = slim ? 46 : (n > 8 ? 56  : (n > 7 ? 64  : (n > 6 ? 70  : (n > 5 ? 80 : 92))));
-    int ty_off = slim ? 37 : (rh <= 56 ? 41 : (rh <= 64 ? 45 : (rh <= 72 ? 50 : 60)));
-    int pill_y = rh <= 56 ? 7 : (rh <= 64 ? 11 : (rh <= 72 ? 15 : 26));
+    int rh = slim ? (up ? 43 : 46) : (n > 8 ? 56  : (n > 7 ? 64  : (n > 6 ? 70  : (n > 5 ? 80 : 92))));
+    int ty_off = slim ? 37 - up : (rh <= 56 ? 41 : (rh <= 64 ? 45 : (rh <= 72 ? 50 : 60)));
+    int pill_y = rh <= 56 ? 7 - up : (rh <= 64 ? 11 : (rh <= 72 ? 15 : 26));
     int pill_h = slim ? 36 : (rh <= 64 ? 42 : 48);
     int pill_ty = slim ? 27 : (rh <= 64 ? 30 : 34);
-    int blk_y  = slim ? 14 : (rh <= 56 ? 17 : (rh <= 64 ? 21 : (rh <= 72 ? 26 : 36)));
+    int blk_y  = slim ? 14 - up : (rh <= 56 ? 17 : (rh <= 64 ? 21 : (rh <= 72 ? 26 : 36)));
     fill_round(c, x, y, w, hh + rh * n + (slim ? 20 : 30), 22, th.panel);
     fill_round(c, x, y, w, hh + 22, 22, th.head_bg);
     fill_rect(c, x, y + hh, w, 22, th.panel);
@@ -417,7 +418,7 @@ static void draw_rows(Canvas *c, App *a, int x, int y, int w, const char *head, 
 // Rows 11..17 are a game's own (GameOpt), as in the menu in the game: 11 FPS lock, 12 Render scale, 13 Upscaler (with a render scale),
 // 14 Unlock FPS; with FG on 15 HUD protection, 16 Game vectors (L3), 17 Force FG. Not in the defaults and not for the new engine.
 enum { ROWS_DEFAULTS = 4, ROWS_NO_SCALE = 8 };   // lock20 flags: the panel has no game; Render scale is off
-static const int k_row_order[] = { 0, 7, 8, 9, 1, 2, 3, 4, 16, 15, 11, 17, 5, 6, 12, 14, 13, 10 };   // as the menu in the game
+static const int k_row_order[] = { 0, 7, 8, 9, 1, 2, 3, 4, 16, 15, 11, 17, 18, 5, 6, 12, 14, 13, 10 };   // as the menu in the game, which has no 18
 #define ROWS_ALL ((int)(sizeof(k_row_order) / sizeof(k_row_order[0])))
 static int settings_row_visible(const Settings *s, int lock20, int row)
 {
@@ -457,9 +458,10 @@ static const char *rscale_name(int v)   // opt_status.h opt_render_name
 }
 static int opt_works_alone(const Game *g) { return g->opt.rscale > 0 || g->opt.uncap || g->dev.fps_lock > 0; }   // these act with FG off too
 // Visible rows into r; ids[i] = the row number of r[i]. g: the game of the panel, 0 in the defaults.
-static int settings_rows(Settings *s, const Game *g, int lock20, Row *r, int *ids)
+static int settings_rows(const App *a, Settings *s, const Game *g, int lock20, Row *r, int *ids)
 {
-    Row all[18] = { { "", "", 0, 0 } };
+    static const char *const fgp_name[3] = { "AUTO", "NEW", "CLASSIC 2.36" };
+    Row all[19] = { { "", "", 0, 0 } };
     all[0] = (Row){ "Frame generation", "", 1, s->fg }; cat(all[0].value, s->fg ? "ON" : "OFF");
     all[1] = (Row){ "Mode", "", 0, 0 }; cat(all[1].value, mode_name(s->preset));
     all[2] = (Row){ "Sharpness", "", 2, s->sharp / 10 };
@@ -479,6 +481,9 @@ static int settings_rows(Settings *s, const Game *g, int lock20, Row *r, int *id
         all[15] = (Row){ "HUD protection", "", 1, o->hud }; cat(all[15].value, o->hud ? "ON" : "OFF");
         all[16] = (Row){ "Game vectors", "", 1, o->gv }; cat(all[16].value, o->gv ? "ON" : "OFF");
         all[17] = (Row){ "Force FG", "", 1, o->force }; cat(all[17].value, o->force ? "ON" : "OFF");
+        all[18] = (Row){ "FG path", "", 0, 0 };
+        if (g->fgp_sel == FGS_GLOBAL) cat(all[18].value, "06 BETA: ");
+        cat(all[18].value, fgp_name[game_fg_path(a, g)]);
     }
     int n = 0;
     for (int k = 0; k < ROWS_ALL; k++) {
@@ -508,6 +513,7 @@ static const char *settings_row_guide(int row, int game)
     case 15: return "HUD PROTECTION: keeps text, bars and the compass still in generated frames.";
     case 16: return "GAME VECTORS: L3 takes the motion from the game itself when it can. Cleaner frames.";
     case 17: return "FORCE FG: generates in a native 60 FPS game too, 30 + 30 at 60 Hz.";
+    case 18: return "FG PATH: for this game only, or as on 06 BETA. Broken picture: CLASSIC 2.36. From the next game start.";
     default: return game ? "PIPELINE CONTROL: AUTO, or your CUSTOM 05 DEV profile (Triangle opens it)." : "THEME: dark or light app theme.";
     }
 }
@@ -539,7 +545,7 @@ static void draw_detail(Canvas *c, App *a, int top, Game *g, Settings *s, const 
             draw_text_clip(c, &f->mono, M, ty + 38, left - 60, "EARLY DISPLAY BUFFERS DID NOT FIT THIS CONSOLE'S MEMORY: THE LATE PATH IS USED", th.dim, 0);
         }
     }
-    Row r[ROWS_ALL + 1]; int ids[ROWS_ALL + 1]; int lock20 = settings_lock20(a, g), n = settings_rows(s, g, lock20, r, ids);
+    Row r[ROWS_ALL + 1]; int ids[ROWS_ALL + 1]; int lock20 = settings_lock20(a, g), n = settings_rows(a, s, g, lock20, r, ids);
     if (g) {   // clear separation: 01 GAMES has visual settings + master Pipeline Control indicator (TRIANGLE opens 05 DEV)
         r[n] = (Row){ "Pipeline control", "", 1, g->dev.manual_mode };
         cat(r[n].value, g->dev.manual_mode ? "CUSTOM (05 DEV)" : "AUTO (ALGORITHM)");
@@ -687,7 +693,7 @@ static void draw_beta(Canvas *c, App *a, int top)
     int fgp = (a->fg_path >= 0 && a->fg_path <= 2) ? a->fg_path : 0;
     draw_text_clip(c, &f->mono, M, uy + 158, w, fgp_line[fgp], fgp ? (a->dark_theme ? YEL : RED) : th.dim, 1);
     draw_text_clip(c, &f->mono, M, uy + 192, w,
-                   "R2 cycles AUTO / NEW / CLASSIC 2.36 for every game, from the next game start; it also clears paused PS4 Pro games.", th.dim, 0);
+                   "R2 changes it from the next game start and clears paused PS4 Pro games. A game's own FG path (01 GAMES) wins.", th.dim, 0);
     draw_text_clip(c, &f->mono, M, uy + 226, w,
                    "PS4 Pro (experimental): AUTO tries NEW, then CLASSIC 2.36 by itself. Broken picture on Pro: choose CLASSIC 2.36.", th.dim, 0);
     for (int i = 0; i < a->nlog && i < 2; i++) draw_text(c, &f->mono, M, uy + 272 + i * 34, a->log[i], th.dim, 1);
@@ -1251,6 +1257,7 @@ static void change_opt(Game *g, int row, int dir)
     case 15: o->hud = !o->hud; o->changed |= OPTB_HUD; break;
     case 16: o->gv = !o->gv; o->changed |= OPTB_GV; break;
     case 17: o->force = !o->force; o->changed |= OPTB_FORCE; break;
+    case 18: g->fgp_sel = (g->fgp_sel + (dir > 0 ? 1 : FGS_COUNT - 1)) % FGS_COUNT; break;
     }
     if (!g->s.fg && row <= 14 && g->menu_off != 1) g->menu_off = opt_works_alone(g) ? 2 : 0;   // 1: the game's own menu said so
 }

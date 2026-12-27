@@ -40,7 +40,7 @@ def check_sources() -> None:
     assert ss.count("unsigned char *cb = read_all(path, &cn);") == 1
     i_rd = ss.index("unsigned char *cb = read_all(path, &cn);")
     i_pt = ss.index("pro_try_append(buf, sizeof(buf), a->pro_try);", i_rd)
-    i_fp = ss.index("fg_path_append(buf, sizeof(buf), a->fg_path);", i_rd)
+    i_fp = ss.index("fg_path_append(buf, sizeof(buf), fgp);", i_rd)
     i_kk = ss.index("keep_keys_append(buf, sizeof(buf), (const char *)cb);")
     i_fr = ss.index("free(cb);", i_kk)
     i_wr = ss.index("write_all(path, buf, strlen(buf));", i_kk)
