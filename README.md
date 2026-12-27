@@ -55,7 +55,7 @@
 
 **Current release: [v2.37](https://github.com/vcfg-labs/vcfg/releases/tag/v2.37).** For install and update details, read the release notes of the version you install.
 
-**Test version: [v2.38-beta1](https://github.com/vcfg-labs/vcfg/releases/tag/v2.38-beta1).** This branch holds its code.
+**Test version: [v2.38-beta3](https://github.com/vcfg-labs/vcfg/releases/tag/v2.38-beta3).** This branch holds its code.
 
 ## What VCFG does
 
@@ -98,7 +98,16 @@ To remove VCFG, see [Turn off or remove VCFG](#turn-off-or-remove-vcfg).
 - Some options show what they do right now: **ACTIVE**, **READY**, **INERT** or **LIMITED**. The header gives the reason for the selected row.
 - `probe.log` gets an `options effective:` line at start, at each change and when a state changes.
 
-## New in v2.38-beta1 (test version)
+## New in v2.38 (test version)
+
+New in beta3:
+
+- **No X needed in the menu**: the refresh rate and Render scale apply by themselves about a second after you stop on a value.
+- **FG path per game**: AUTO, NEW or CLASSIC for each game in the VCFG app, tab 01 GAMES.
+- **Sharpening and anti-aliasing without frame generation**: VCFG app, 03 OVERLAY > With FG off > SHARPEN.
+- **More games can get generated frames**: games that send 24 to 192 command buffers per frame, and games whose only usable memory lies behind their own display buffers.
+
+Since beta1:
 
 - **120 Hz output**: on a display that takes 1080p at 120 Hz, a game of 30 to 60 fps gets one, two or three generated frames per real one (x2, x3, x4, Auto). 60 Hz works as before.
 - **The neural path (L3) is the standard** where it can run. Other games use the 2.37 engine by themselves.

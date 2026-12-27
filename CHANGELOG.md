@@ -4,6 +4,8 @@ The full notes for each version are on its GitHub release page.
 
 | Version | Date | Main changes |
 |---|---|---|
+| [v2.38-beta3](https://github.com/vcfg-labs/vcfg/releases/tag/v2.38-beta3) (test) | 2026-12-27 | The refresh rate and Render scale apply by themselves, FG path per game, sharpening and anti-aliasing without frame generation, more games can get generated frames |
+| [v2.38-beta2](https://github.com/vcfg-labs/vcfg/releases/tag/v2.38-beta2) (test) | 2026-12-25 | Generation comes back after a lost frame, every row of the in-game menu is in the VCFG app, no lost button presses, less input lag at 60 Hz |
 | [v2.38-beta1](https://github.com/vcfg-labs/vcfg/releases/tag/v2.38-beta1) (test) | 2026-12-25 | 120 Hz output with x2 / x3 / x4, neural path as the standard, Render scale, Unlock FPS, generation stays on down to 25 fps |
 | [v2.37](https://github.com/vcfg-labs/vcfg/releases/tag/v2.37) | 2026-12-17 | New engine next to CLASSIC, Force FG for native 60 FPS games, recovery after out-of-memory crashes, plugin updates from the launcher |
 | [v2.36](https://github.com/vcfg-labs/vcfg/releases/tag/v2.36) | 2026-11-01 | Distinct Quality/Fast/Sharp modes, less shimmer on repeating textures, audio fix on base PS4 |
