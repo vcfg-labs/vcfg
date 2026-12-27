@@ -27,3 +27,7 @@ test_profile_cb                          # image: a clang/lli step of the test e
 test_shot                                # image: part 2 needs clang in llvm_bin, shim/host has none
 test_update_safety                       # image: a clang/lli step of the test exits non-zero
 test_updnotice                           # image: a clang/lli step of the test exits non-zero
+
+# --- Needs a private part of the project ---
+test_boot_ab                             # tools/shot/boot_ab.py imports the state module of L3, which is not public
+test_ps4ctl_shot                         # tools/shot/run_cycle.py imports the gameplay module of L3, which is not public
