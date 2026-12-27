@@ -113,6 +113,15 @@ static inline void game_oom_stamp(uint64_t len, int desc_probe)
 #ifndef MP_CALL
 #define MP_CALL(x) do { } while (0)   // memprobe.h not included (host replay harness)
 #endif
+#ifndef EF_GAME_DM   /* early_first.h, not in the host replay harnesses */
+#define EF_GAME_DM(len) do { } while (0)
+#define EF_KEEP(s, e, len, al) g_pre_floor
+#define EF_VALVE_RAN(had, len) ((void)(had))
+#endif
+#ifndef GFL_FREE_FOR   /* gf_ladder.h, the same */
+#define GFL_FREE_FOR(s, e, len, al, bundle) 0
+#define GFL_RESULT(len, type, r) do { } while (0)
+#endif
 #ifndef PH_CALL
 #define PH_CALL(x) do { } while (0)   // physhm_probe.h not included (host replay harness)
 #endif   // PH_CALL
@@ -1760,6 +1769,7 @@ static void claim_late_pre_mem_8mb(long s, long e)
 int32_t sceKernelAvailableDirectMemorySize_hook(off_t s, off_t e, size_t align, off_t *startOut, size_t *sizeOut)
 {
     if (!own_alloc_now()) e = (off_t)dml_end((long)e);
+    EF_GAME_DM(0u);
     int32_t r = HOOK_CONTINUE(sceKernelAvailableDirectMemorySize,
                               int32_t (*)(off_t, off_t, size_t, off_t *, size_t *),
                               s, e, align, startOut, sizeOut);
@@ -2110,6 +2120,7 @@ int32_t sceKernelAllocateDirectMemory_hook(long s, long e, size_t len, size_t al
     size_t eff_align = align ? align : 0x4000u;
     const long e_asked = e;
     if (!own_alloc_now()) e = dml_end(e);
+    EF_GAME_DM(len);
 
     // In shave_mode=2 (LATE ALLOC), if this allocation would leave < 8 MB of 2MB-aligned DirectMemory in the pool,
     // claim our 8 MB g_pre_mem at the top of the free range first so Arena Shaving preserves 1 mid buffer.
@@ -2192,6 +2203,7 @@ int32_t sceKernelAllocateDirectMemory_hook(long s, long e, size_t len, size_t al
         int boot_phase = (g_flips == 0 && g_gpu_state == 0);
         int pre_gpu_phase = (g_gpu_state == 0);
         int work_hibernated_here = 0;   // step 2/4 freed the work block for this request (step 4b)
+        const size_t ef_had = (g_mbuf_state <= 0 && g_pre_mem) ? g_pre_size : 0u;   // EF_VALVE_RAN below
         // The buffers added for x3 / x4 while the game ran (mids_live.h) go back before anything else is given up, when they
         // can be enough. Asked again also when another thread of the game got them back since our request.
         while (!boot_phase && (uint32_t)r == 0x80020023u && ml_game_short(&ml_seen, s, e, len, eff_align))
@@ -2250,9 +2262,17 @@ int32_t sceKernelAllocateDirectMemory_hook(long s, long e, size_t len, size_t al
                 STAGE("shave14: display reserve 0x%zx -> 0x%zx (two generated-frame buffers) for the game's len=0x%zx",
                       g_pre_size, keep, len);
             }
-            shrink_early_mem_to(keep);
-            r = HOOK_CONTINUE(sceKernelAllocateDirectMemory, int32_t (*)(long, long, size_t, size_t, int, long *),
-                              s, e, len, align, type, phys);
+            const size_t ef_two = EF_KEEP(s, e, len, eff_align);   // early_first: two buffers, when the request fits with them
+            if (ef_two > keep) {
+                shrink_early_mem_to(ef_two);
+                r = HOOK_CONTINUE(sceKernelAllocateDirectMemory, int32_t (*)(long, long, size_t, size_t, int, long *),
+                                  s, e, len, align, type, phys);
+            }
+            if ((uint32_t)r == 0x80020023u) {
+                shrink_early_mem_to(keep);
+                r = HOOK_CONTINUE(sceKernelAllocateDirectMemory, int32_t (*)(long, long, size_t, size_t, int, long *),
+                                  s, e, len, align, type, phys);
+            }
         }
         // Step 4: Multi-block, sequential-chunk, post-menu world-arena & runtime streaming Arena Shaving:
         int non_2mb_giant_bundle = (len >= 0x20000000u && (len & 0xFFFFFu) != 0);
@@ -2356,6 +2376,13 @@ int32_t sceKernelAllocateDirectMemory_hook(long s, long e, size_t len, size_t al
                                   s, e, len, align, type, phys);
             }
         }
+        // Step 7 (gf_ladder): what the steps above passed over, when it makes the request fit. Not for a size the game steps down from.
+        if ((uint32_t)r == 0x80020023u && !is_desc_probe && GFL_FREE_FOR(s, e, len, eff_align, non_2mb_giant_bundle)) {
+            r = HOOK_CONTINUE(sceKernelAllocateDirectMemory, int32_t (*)(long, long, size_t, size_t, int, long *),
+                              s, e, len, align, type, phys);
+            GFL_RESULT(len, type, r);
+        }
+        EF_VALVE_RAN(ef_had, len);
         if ((uint32_t)r == 0x80020023u) {
             g_shave_last_probe_s = s;
             g_shave_last_probe_e = e;
