@@ -8424,7 +8424,7 @@ static uint32_t g_cc_off_n = 0, g_cc_off_sum_us = 0, g_cc_off_max_us = 0;   // h
 static uint32_t g_cc_late_ema = 0;                          // pacer sleep lateness (hook thread only)
 static int32_t g_cc_clk_rc = 0;                             // last refusal of a CPU clock (0: none)
 #define CC_CLK_THREAD  14   // FreeBSD CLOCK_THREAD_CPUTIME_ID (the toolchain's time.h has the Linux numbers)
-#define CC_CLK_PROCESS 15   // FreeBSD CLOCK_PROCESS_CPUTIME_ID (Sony's header names 15 PROCTIME: checked against CLOCK_PROF)
+#define CC_CLK_PROCESS 15   // FreeBSD CLOCK_PROCESS_CPUTIME_ID (checked against CLOCK_PROF)
 #define CC_CLK_PROF    2    // FreeBSD CLOCK_PROF: user + system time of the process
 
 // CPU time of the calling thread or of the whole game process (us), through sceKernelClockGettime (declared without a
