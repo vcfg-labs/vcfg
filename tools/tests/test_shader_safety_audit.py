@@ -85,8 +85,10 @@ class TestShaderSafetyAudit(unittest.TestCase):
     # =========================================================================
 
     def test_1a_static_scan_all_divisions_sqrt_exp2(self):
-        """Scan all 56 .ll files for fdiv, udiv, sdiv, urem, srem, sqrt, exp2 (c236fix: + tr8, warp8t, ext8, xc8, pm8; ORDGPU: + el3, ep8, ok8, ev8, om8, ct8, tgc, tge, dl8, rs8, gd8, pk8)."""
-        self.assertEqual(len(self.ll_files), 56, "Expected all 56 .ll shader files in classic/shaders/ (camnet + egomo + c236fix + ordgpu + zcam: zs8, zm8, zc8, warp8z, zg8, zd8)")
+        """Scan all .ll files for fdiv, udiv, sdiv, urem, srem, sqrt, exp2 (c236fix: + tr8, warp8t, ext8, xc8, pm8; ORDGPU: + el3, ep8, ok8, ev8, om8, ct8, tgc, tge, dl8, rs8, gd8, pk8)."""
+        # by name, not by number: a new shader is audited at once (a stale number stopped the audit of all of them)
+        built = {m.group(1).lower() for m in re.finditer(r"#define\s+(\w+)_RSRC1\s", self.shaders_h)}
+        self.assertEqual({n[:-len(".ll")] for n in self.ll_texts}, built, "classic/shaders/*.ll and shaders.h hold different shaders")
 
         fdiv_sites = []
         int_div_sites = []
@@ -108,9 +110,14 @@ class TestShaderSafetyAudit(unittest.TestCase):
                 if "llvm.exp2.f32(" in code_part and not code_part.startswith("declare"):
                     exp2_sites.append((name, lineno, code_part))
 
-        # Total counts across all 33 shaders
+        # Total counts across all shaders
         # c236fix: warp8t.ll carries warp8.ll's 5 fdiv and 1 exp2 sites unchanged; tr8.ll has none
-        self.assertEqual(len(fdiv_sites), 41, f"Unexpected fdiv count: {len(fdiv_sites)}")   # zcam: warp8z = warp8t (+5)
+        self.assertEqual(len(fdiv_sites), 43, f"Unexpected fdiv count: {len(fdiv_sites)}")   # zcam: warp8z = warp8t (+5); me1c = me1 (+2)
+        def equi(name):   # me1's sub-pixel fit, with both of its divisions and their guards
+            m = re.search(r"define internal float @equi\(.*?\n}", self.ll_texts[name], re.S)
+            self.assertIsNotNone(m, name)
+            return [ln.split(";", 1)[0].strip() for ln in m.group(0).splitlines() if ln.split(";", 1)[0].strip()]
+        self.assertEqual(equi("me1c.ll"), equi("me1.ll"))
         self.assertEqual(len(sqrt_sites), 15, f"Unexpected sqrt count: {len(sqrt_sites)}")   # zcam: zc8 @nrm (sum of squares)
         # ORDGPU A3c: pk8's group-mean division (n = 1 .. 4)
         self.assertEqual([s[0] for s in fdiv_sites].count("pk8.ll"), 1)
@@ -137,7 +144,7 @@ class TestShaderSafetyAudit(unittest.TestCase):
                 self.assertEqual(divisor, "%w")
                 self.assertIn("%lt = icmp ult i32 %s, %n", self.ll_texts["zc8.ll"])
             else:
-                self.assertIn(name, ("me1.ll", "mf8.ll"), f"Dynamic int div in {name}:{lineno}: {stmt}")
+                self.assertIn(name, ("me1.ll", "me1c.ll", "mf8.ll"), f"Dynamic int div in {name}:{lineno}: {stmt}")
                 # Texture-normalized SAD divisor is smax(tex, 96) >= 96
                 self.assertIn("call i32 @llvm.smax.i32(", self.ll_texts[name])
                 self.assertIn(", i32 96)", self.ll_texts[name])
@@ -721,7 +728,7 @@ class TestShaderSafetyAudit(unittest.TestCase):
 
     def test_4a_gcn_gfx700_registers_lds_scratch_and_code_region_budget(self):
         """
-        Verify VGPR <= 64, SGPR <= 104, LDS <= 32768, Scratch == 0 across all 33 shaders
+        Verify VGPR <= 64, SGPR <= 104, LDS <= 32768, Scratch == 0 across all shaders
         in classic/source/shaders.h, and verify the 17-shader Mode 8 code region budget.
         """
         rsrc1_map = {
@@ -737,7 +744,8 @@ class TestShaderSafetyAudit(unittest.TestCase):
             for m in re.finditer(r"#define\s+(\w+)_NWORDS\s+(\d+)", self.shaders_h)
         }
 
-        self.assertEqual(len(rsrc1_map), 56, f"Expected 56 shaders in shaders.h (camnet + egomo + c236fix + ordgpu + zcam), got {len(rsrc1_map)}")
+        self.assertEqual(set(rsrc1_map), {n[:-len(".ll")] for n in self.ll_texts})
+        self.assertEqual((set(rsrc2_map), set(nwords_map)), (set(rsrc1_map), set(rsrc1_map)))
 
         mode8_shaders = {
             "pyr8", "me3", "me2", "me1", "mf8", "gm8", "fgs8", "phase8",
@@ -1341,8 +1349,12 @@ void run_dispatch(const uint8_t *tbl, int32_t ngx, int32_t ngy) {
         """
         plan_h = (SOURCE_DIR / "canvas_plan.h").read_text(encoding="utf-8")
         defs = {m.group(1): int(m.group(2)) for m in re.finditer(r"#define\s+(CV_\w+)\s+(\d+)u", plan_h)}
-        self.assertEqual(defs["CV_POOL_BYTES"], 24838144, "CV_POOL_BYTES must stay 24,838,144 B (0 B extra DirectMemory)")
-        self.assertLessEqual(defs["CV_TABLE_BYTES"], 0xE00, "CV_TABLE_BYTES must fit below CV_CAM_TAB / CV_EGO_TAB (0xE00)")
+        # DirectMemory goes in 2 MB blocks: the pool stays within its 12 (24,838,144 B, +64 KB of code since 4ffd62d)
+        self.assertLessEqual(defs["CV_POOL_BYTES"], 12 << 21, "CV_POOL_BYTES takes one more 2 MB block of DirectMemory")
+        live_h = (SOURCE_DIR / "canvas_live.h").read_text(encoding="utf-8")
+        tabs = {n: int(v, 16) for n, v in re.findall(r"#define\s+(CV_CAM_TAB|CV_EGO_TAB)\s+(0x[0-9a-fA-F]+)u", live_h)}
+        self.assertEqual(set(tabs), {"CV_CAM_TAB", "CV_EGO_TAB"})
+        self.assertLessEqual(defs["CV_TABLE_BYTES"], min(tabs.values()), "CV_TABLE_BYTES must fit below CV_CAM_TAB / CV_EGO_TAB")
         self.assertLessEqual(
             0x2000 + (80 + defs["CV_COUNT"] * 32 + 128 + 256) * 4,
             0x8000,
@@ -1370,13 +1382,27 @@ void run_dispatch(const uint8_t *tbl, int32_t ngx, int32_t ngy) {
             self.assertLessEqual(vgprs, 64, f"Canvas shader {name} VGPRs={vgprs} > 64")
             if name.startswith("tr_"):
                 tr_seen.add(name)
-                self.assertLessEqual(vgprs, 28, f"Own-flow tier shader {name} VGPRs={vgprs} > 28")
+                lim = {"tr_mix_mask": 40}.get(name, 28)   # speed, not safety: 9 waves; 6 for the blend at any phase (5043112)
+                self.assertLessEqual(vgprs, lim, f"Own-flow tier shader {name} VGPRs={vgprs} > {lim}")
             self.assertLessEqual(sgprs, 104, f"Canvas shader {name} SGPRs={sgprs} > 104")
             self.assertLessEqual(lds_bytes, 32768, f"Canvas shader {name} LDS={lds_bytes} > 32768")
-            self.assertEqual(user_sgpr, 2, f"Canvas shader {name} USER_SGPR={user_sgpr} != 2")
+            # flow_t / gather_t / the passes of the net at t: the table pointer + the index of the generated frame (COMPUTE_USER_DATA_2, checked below)
+            want_sgpr = 3 if re.fullmatch(r"(flow_t|gather_t|pc_out_t|pc_t_splat|pc_t_res|pc_t_lay)(_720)?(_y)?", name) else 2
+            self.assertEqual(user_sgpr, want_sgpr, f"Canvas shader {name} USER_SGPR={user_sgpr} != {want_sgpr}")
             self.assertEqual(tgid_x_en, 1, f"Canvas shader {name} TGID_X_EN != 1")
             self.assertEqual(nbytes % 256, 0, f"Canvas shader {name} bytes={nbytes} not 256-B aligned")
             self.assertGreater(int(gx_s) * int(gy_s), 0)
+
+        # the frame's index is written right in front of every dispatch of flow_t / gather_t (their plain and _y variants)
+        picks = re.findall(r"([^\n]*)\n\s*if \([fg]p_y < CV_HY_COUNT\) \{\n\s*SET_PASS\(cv_passy\[[fg]p_y\]", live_h)
+        self.assertGreaterEqual(len(picks), 4)
+        for before in picks:
+            self.assertRegex(before, r"PKT3\(0x76, 2, 1\); \*p\+\+ = 0x242; \*p\+\+ = [ms];")
+        # and in front of every dispatch of pc_out_t, which has one place: canvas_net_phases
+        net = re.search(r"static uint32_t \*canvas_net_phases\(.*?\n\}\n", live_h, re.S)[0]
+        self.assertRegex(net, r"= 0x242; \*p\+\+ = m;\n[^\n]*PKT3\(0x15, 4, 1\); \*p\+\+ = cv_pass\[CV_PC_OUT_T_PASS\]\.gx;")
+        self.assertRegex(net, r"= 0x242; \*p\+\+ = m;\n *CV_RUN_PASS\(CV_PC_T_SPLAT_PASS\);\n *CV_RUN_PASS\(CV_PC_T_RES_PASS\);\n *CV_RUN_PASS\(CV_PC_T_LAY_PASS\);\n")
+        self.assertEqual(len(re.findall(r"SET_PASS\(cv_pass\[CV_PC_OUT_T_PASS\]", live_h)), 1)
 
         self.assertEqual(len(tr_seen), 14, f"Expected 14 tr_* shaders (13 + 720p variant), got {sorted(tr_seen)}")
 

@@ -2,16 +2,17 @@
 
 This file is automatically loaded by the agent whenever working in the `vcfg-alt` repository. All rules below are **strict and non-negotiable**.
 
-## 1. Strict Naming Policy (`CUSAxxxxx` Only)
-- **NEVER** write or mention any game names anywhere: not in source code, comments, commit messages, documentation, test files, release notes, or chat responses.
-- Refer to titles **exclusively** by their `CUSAxxxxx` Title ID (e.g., `CUSA07820`, `CUSA00552`, `CUSA03041`).
+## 1. Naming Policy (Game Name + `CUSAxxxxx`)
+- Game names are allowed in source code, comments, commit messages, documentation, test files, release notes and chat. They help users find their game.
+- Always pair a name with its `CUSAxxxxx` Title ID (e.g., `Elden Ring CUSA18723`). Identifiers, title lists, file names and machine-read data (traces, job files, telemetry fields) use the Title ID only.
 
 ## 2. Log Triage Pipeline (When User Drops Logs / Discord Reports)
 Whenever the user provides a new batch of logs, `.zip` archives, or Discord bug reports:
 1. **Run Automated Triage First** — Do NOT manually guess from raw logs or change code before running:
    ```powershell
-   python tools/triage_logs.py <path_to_logs_or_zip> --version <current_release_ver> --export-traces tools/tests/real_traces.json
+   python tools/triage_logs.py <path_to_logs_or_zip> --version <current_release_ver>
    ```
+   To add new field traces to `tools/tests/real_traces.json` use `python tools/import_traces.py <logs> [--apply]` (see "Importing field traces" in `tools/pipeline/README.md`), not `--export-traces`: the importer never replaces an existing entry, drops passive and thin boots, and replays every new trace first.
 2. **Respect the 4 Triage Buckets**:
    - `BUCKET_1_OLD_VERSION`: Logs captured on older versions (`< current_release_ver`). **Ignore for code changes** — ask the user to re-test on the current release if needed.
    - `BUCKET_2_L2_NO_CRASH`: Logs that triggered `L2 (LOWMEM)` or `DirectMemory shave` and continued rendering (`Present # >= 120`, no `[CRASH]`). **Do NOT touch memory allocation logic for these** — `L2` / `shave` is the intended safety valve working as designed.

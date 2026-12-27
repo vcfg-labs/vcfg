@@ -15,6 +15,8 @@ import subprocess
 import sys
 import tempfile
 
+import host_cc  # noqa: E402  (tools/tests)
+
 ROOT = pathlib.Path(__file__).resolve().parents[2]
 LAU = ROOT / "launcher" / "src" / "main.c"
 
@@ -79,8 +81,7 @@ def run_report(tmp):
     c = tmp / "r.c"
     c.write_text(C_REPORT.replace("%FNS%", "\n".join(parts)))
     exe = tmp / "r"
-    cc = next(shutil.which(x) for x in ("cc", "gcc", "clang") if shutil.which(x))
-    r = subprocess.run([cc, "-std=gnu11", "-Wall", "-Wextra", "-Werror", '-DTMPDIR="%s"' % tmp, str(c), "-o", str(exe)],
+    r = subprocess.run(host_cc.cmd("-std=gnu11", "-Wall", "-Wextra", "-Werror", '-DTMPDIR="%s"' % tmp.as_posix(), str(c), "-o", str(exe), posix=True),
                        capture_output=True, text=True)
     assert r.returncode == 0, r.stderr
     out = subprocess.run([str(exe)], capture_output=True, timeout=60)
@@ -96,7 +97,7 @@ def check_report(t):
     assert 'bfile(&r, "plugin log, last game start"' in fn(src, "static void do_report(App *a)")
     i = src.index('bprintf(&b, "VCFG AUTO CRASH REPORT')
     crash = src[i:src.index("net_send_report(", i)]
-    assert crash.count("bfile(&b, ") == 7, "crash upload reads its logs through the filter"
+    assert crash.count("bfile(&b, ") == 8, "crash upload reads its logs through the filter"
 
 
 TITLED = "injection mode 1 (classic, title %s, flips 0)\n"
@@ -127,10 +128,9 @@ def run_c(tmp, probe_title=None, prev=None):
     (tmp / "adapt-CUSA01234.ini").write_text("x" * 20000 + "\nlast=1\n")
     c = tmp / "b.c"
     c.write_text(C_MAIN.replace("%FNS%", "\n".join(parts)))
-    cc = next(shutil.which(x) for x in ("cc", "gcc", "clang") if shutil.which(x))
     exe = tmp / "b"
-    cmd = [cc, "-std=gnu11", "-Wall", "-Wextra", "-Werror", "-fsanitize=address,undefined",
-           '-DTMPDIR="%s"' % tmp, str(c), "-o", str(exe)]
+    cmd = host_cc.cmd("-std=gnu11", "-Wall", "-Wextra", "-Werror", "-fsanitize=address,undefined",
+                      '-DTMPDIR="%s"' % tmp.as_posix(), str(c), "-o", str(exe), posix=True)
     r = subprocess.run(cmd, capture_output=True, text=True)
     if r.returncode != 0:
         r = subprocess.run([x for x in cmd if not x.startswith("-fsanitize")], capture_output=True, text=True)

@@ -3,13 +3,14 @@
 
  1. advisor_ladder looks for the frame-120 "LADDER step" verdict in the trace file first, then the boot file
     (the boot log stops at ~5 s, the verdict is written at ~6.6 s), but ignores a trace that is the .prev fallback.
- 2. app.c shows CRASH / issue only through diag_is_crash(), which excludes DIAG_INERT (and NONE / OK).
+ 2. app.c shows CRASH only for DevCfg.dv_state == DV_CRASH (dev_verdict.h); the diagnosis kind alone never says crash.
  3. the legacy fallback sets DIAG_INERT only when a log says inert.
  4. add_tail_lines keeps the LAST 64 lines, not the first.
  5. safe_state 0 is not labelled "EARLY".
 """
 import os
 import pathlib
+import re
 import unittest
 
 HERE = pathlib.Path(__file__).resolve().parent
@@ -34,11 +35,19 @@ class TestLauncherDiagCrash(unittest.TestCase):
         self.assertIn("ts_prev = 1;", self.main_c)
         self.assertIn("advisor_ladder(d, g->id, bs, ts, ts_prev)", self.main_c)
 
-    def test_crash_only_through_diag_is_crash(self) -> None:
-        self.assertIn("diag_is_crash", self.app_h)
-        self.assertIn("k != DIAG_INERT", self.app_h)
+    def test_crash_only_through_dev_verdict(self) -> None:
+        self.assertNotIn("diag_is_crash", self.app_h)
+        self.assertNotIn("diag_is_crash", self.app_c)
         self.assertNotIn(">= DIAG_OOM_BOOT", self.app_c)
-        self.assertGreaterEqual(self.app_c.count("diag_is_crash("), 5)
+        self.assertIn("dev_verdict(&vi)", self.main_c)
+        self.assertIn("d->dv_state == DV_CRASH", self.app_c)
+        for line in self.app_c.splitlines():
+            if 'CRASH' in "".join(re.findall(r'"[^"]*"', line)) and "safe_state" in line:
+                self.fail("safe_state must not decide the CRASH wording: " + line)
+
+    def test_safe_state_is_not_sticky(self) -> None:
+        self.assertNotIn("had_watchdog", self.main_c)
+        self.assertNotIn("had_watchdog", self.app_h)
 
     def test_legacy_fallback_inert_only_with_log(self) -> None:
         self.assertIn("d->diag_kind = has_inert_log ? DIAG_INERT : DIAG_NONE;", self.main_c)

@@ -120,6 +120,7 @@ int pm4_rt_game_tsharp(const pm4_rt_t *r, uint32_t *t, uint32_t *p) { (void)r; (
 static char g_title[16] = "CUSA00000";
 static uint32_t g_dw = 1920, g_dh = 1080;
 static pm4_frame_t g_scan;
+static int g_gv_neo = 0;   /* 073f274: mk_t's PS4 Pro branch */
 #include "gvwide.c"
 @@DECLS@@
 @@PSTRUCT@@
@@ -238,6 +239,7 @@ def part_live():
 
 
 RULES_MAIN = HARN + r"""
+static int g_cv_res_memo;
 static char g_title_id[16] = "UNKNOWN";
 static int g_canvas_mode = 1;
 @@FUNCS@@
@@ -273,7 +275,8 @@ def part_rules():
     assert 'VCFG_TITLE_IS(g_title_id, "CUSA08519")' in BENCH
     # kept exact on purpose: listed in the report with the reason
     assert 'strcmp(g_title_id, "CUSA13323") == 0 || strcmp(g_title_id, "CUSA10249") == 0' in fn(DH, "cv_classic_title")
-    assert MAIN.count('strcmp(g_title_id, "CUSA07820") == 0') == 2 and MAIN.count('strcmp(g_title_id, "CUSA10249") == 0') == 2
+    # c77fd46 added one of each: audio_fix is off by default for CUSA07820, and its latch does not touch CUSA10249
+    assert MAIN.count('strcmp(g_title_id, "CUSA07820") == 0') == 3 and MAIN.count('strcmp(g_title_id, "CUSA10249") == 0') == 3
     print("main.c / debug_hooks.h / bench_capture.h: converted places use the family, exact ones are the listed ones")
 
 

@@ -10,6 +10,7 @@
 #include <stdint.h>
 
 #define GVW_MAXH      9       // decode hypotheses per candidate (profile + 2 half-res px + 6 FLOAT encodings)
+#define GVW_MAXH_EXT  16      // extended hypothesis cap (adds UE4 UNORM Y-up NDC + Y-flipped FLOAT encodings)
 #define GVW_MIN_SCORE 40      // mv_score of a candidate (the standard gate: 90)
 
 typedef struct { float ax, ay, bx, by; char name[12]; } gvw_dec_t;
@@ -54,6 +55,15 @@ int gvw_hyps_sz(const gvw_cfg_t *c, uint32_t fmt, uint32_t num, uint32_t pitch, 
                 uint32_t dh, gvw_dec_t *out, int max);
 // mv32: the bytes per pixel of a wide target format (16_16: 4, 32_32 FLOAT: 8; 0 = not one)
 uint32_t gvw_bpp(uint32_t fmt, uint32_t num);
+// extended wide format helpers: also accepts TAA-confirmed 16_16_16_16 (fmt == 12, 8 B/px) and adds UE4 UNORM Y-up NDC
+// ('u-ndc' / 'u-ndc-') plus Y-flipped FLOAT ('uv+-' / '-uv+' / 'px+-' / '-px+' / '+ndc+')
+uint32_t gvw_bpp_ext(uint32_t fmt, uint32_t num);
+int gvw_eligible_ext(uint32_t depth, uint32_t fmt, uint32_t num, uint32_t w, uint32_t h, uint32_t flags, int score,
+                     uint32_t dw, uint32_t dh, int taa);
+int gvw_target_ok_ext(uint32_t depth, uint32_t fmt, uint32_t num, uint32_t w, uint32_t h, uint32_t pitch, uint32_t alloc_h,
+                      uint32_t dw, uint32_t dh);
+int gvw_hyps_ext(const gvw_cfg_t *c, uint32_t fmt, uint32_t num, uint32_t pitch, uint32_t tw, uint32_t th, uint32_t dw,
+                 uint32_t dh, gvw_dec_t *out, int max);
 // one token of the flag file (not NUL terminated): 1 = understood ('dec=...', 'walk=...', 'diag'), 0 = not ours
 int gvw_token(gvw_cfg_t *c, const char *tok, uint32_t len);
 // the whole flag file: tokens of a line apply only when the line names this title (match(tok, len, u) = 1: the exact

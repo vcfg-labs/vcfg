@@ -48,6 +48,38 @@ class TestProbeGuard(unittest.TestCase):
         self.assertLess(i, h.index("g_in_crash"))
         self.assertLess(i, h.index("flush_map_run()"))
 
+    def test_a_fault_of_the_report_ends_the_game(self) -> None:
+        # SA_NODEFER and a bare return: the same instruction faulted for ever. The real lines, on the host
+        import subprocess, tempfile
+        import host_cc
+        h = rd("debug_hooks.h").replace("\r\n", "\n")
+        src = h[h.index("static volatile int g_crash_tid = 0;"):h.index("static void crash_sig_handler(")]
+        top = body(h, "static void crash_sig_handler(")
+        first = top[top.index("    if (__atomic_exchange_n(&g_in_crash"):top.index("    flush_map_run();")]
+        c = r"""
+#include <string.h>
+typedef struct { void *sa_handler; int sa_flags; } OrbisSigaction;
+static int tid = 7, g_in_crash, dfl, reports, waits, reverts;
+static void sceKernelUsleep(unsigned us) { (void)us; waits++; }
+static void hz_crash_revert(void) { reverts++; }
+static int scePthreadGetthreadid(void) { return tid; }
+static int sigaction(int s, const OrbisSigaction *a, void *o) { (void)o; if (s == 11 && !a->sa_handler) dfl++; return 0; }
+""" + src + "static void handler(int sig)\n{\n" + first + r"""    reports++;
+}
+int main(void)
+{
+    handler(11); if (reports != 1 || dfl) return 1;
+    tid = 8; handler(11); if (reports != 1 || !waits || reverts || dfl != 1) return 2;    /* another thread: it waits for the report (test_crash_again: until it is written) */
+    waits = 0;
+    tid = 7; handler(11); return reports != 1 || waits || reverts != 1 || dfl != 2 ? 3 : 0;
+}
+"""
+        with tempfile.TemporaryDirectory() as d:
+            p = pathlib.Path(d) / "t.c"
+            p.write_text(c, encoding="utf-8")
+            subprocess.run(host_cc.cmd("-std=gnu11", "-O1", "-w", str(p), "-o", str(p.with_suffix(".exe"))), check=True)
+            self.assertEqual(subprocess.run([str(p.with_suffix(".exe"))]).returncode, 0)
+
     def test_recover_only_armed_slot(self) -> None:
         g = rd("probe_guard.c")
         rec = body(g, "void vcfg_probe_recover(int sig, const void *info, const void *uctx)")
@@ -118,9 +150,15 @@ class TestProbeGuard(unittest.TestCase):
         m = rd("main.c")
         i = m.index("g_ladder_tag_last = tag;   // PROTRY line")
         self.assertNotIn('!strcmp(tag, "classic_refused")', m[i:i + 400])   # flag set at the tag assignment sites
-        for tag, n in (("classic_refused", 2), ("scan_only", 1), ("classic_memo", 1)):
+        for tag, n in (("classic_refused", 2), ("scan_only", 1)):
             sites = re.findall(r'tag = "%s";\r?\n\s*__atomic_store_n\(&g_prof_fg_none, 1, __ATOMIC_RELEASE\)' % tag, m)
             self.assertEqual(len(sites), n, tag)
+        # rev22 r5 (AUTO-2): the classic_memo tag is assigned in one common block now (the native-60 refusal reaches it
+        # too); the scan-only branch that leads there still stops the copier at its own site, right after memo_next = 1.
+        # The native-60 branch does not set the flag, as before: late60 may still start FG in that launch.
+        sites = re.findall(r'memo_next = 1;\r?\n\s*__atomic_store_n\(&g_prof_fg_none, 1, __ATOMIC_RELEASE\)', m)
+        self.assertEqual(len(sites), 1, "classic_memo")
+        self.assertEqual(len(re.findall(r'tag = "classic_memo";', m)), 1, "classic_memo tag")
         j = m.index("if (__atomic_load_n(&g_prof_fg_none, __ATOMIC_ACQUIRE)) {")
         io = m[j:j + 600]
         self.assertIn("prof_stop(pwhy)", io)

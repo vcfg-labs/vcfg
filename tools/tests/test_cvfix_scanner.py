@@ -118,7 +118,7 @@ static void probe_scan(void)
     if (g_mv || g_mvfg) mv_collect(f);
     if (g_mvfg) mvfg_pick();
     if (sim_depth && g_zfg) {
-        if (!Z.ok) { Z.gen += 2u; Z.ok = 1; Z.addr = 0x800000000ull; Z.w = 1920; Z.h = 1080; Z.found++; }
+        if (!Z.ok) { Z.gen += 2u; Z.ok = 1; Z.addr = 0x800000000ull; Z.w = 1920; Z.h = 1080; Z.d.depth = 1; Z.d.fmt = 3; Z.found++; }
         Z.want_scan = 0;
     }
 }
@@ -307,7 +307,11 @@ def build_and_run(name: str, body: str) -> None:
 
 
 def main() -> None:
-    funcs = (fn("probe_pause_us", optional=True) + fn("mv_score") + fn("mv_collect") + WIDE + fn("mvfg_pick"))
+    # names probe_tick has got since: z_have (2e0fa0f: a depth target the canvas cannot read is not found),
+    # scan_small_pause_us (0b0e871), the camera state GCAM (1f10060; no camera here), g_gv_neo (073f274; not a Pro)
+    names = ("static int g_gv_neo = 0;\nstatic struct { int off, stuck, trusted_any, done, scans_seen, ncand; } GCAM;\n"
+             + fn("z_have") + fn("scan_small_pause_us"))
+    funcs = (names + fn("probe_pause_us", optional=True) + fn("mv_score") + fn("mv_collect") + WIDE + fn("mvfg_pick"))
     common = HARNESS + DECLS + PSTRUCT + funcs + fn("gv_zfg_invalid") + fn("gv_mvfg_invalid") + SIM + fn("probe_tick")
     failed = []
     for name, body in (("cvfix_scanner", common + CORE_MAIN),

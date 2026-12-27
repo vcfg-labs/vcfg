@@ -32,6 +32,7 @@ def load(name: str):
 
 
 tgw = load("test_gv_walk")
+tgw.OUT = tgw.OUT.with_name("gv_walk3")   # its run() writes string.h / stdio.h there: not into test_gv_walk's folder
 SRC = tgw.SRC
 GV = tgw.GV
 

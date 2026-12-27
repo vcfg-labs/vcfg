@@ -139,7 +139,7 @@ class TierRunner:
         for j, n in enumerate(('GMV_KEY', 'GMV_VEC', 'GMV_MASK', 'GMV_STATS')):
             self.vsharp(gt + 64 + 16 * j, d[f'CV_{n}_OFFSET'], d[f'CV_{n}_BYTES'])
         t[(gt + 32) // 4] = TID['vel']
-        t[d['CV_ZTEX'] // 4] = TID['z']
+        cpuir.depth_tsharp(t, d['CV_ZTEX'], TID['z'])
         pt = d['CV_PTABLE']
         for j, (o, b) in enumerate(self.man['pc_buffers'].values()):
             self.vsharp(pt + 128 + 16 * j, o, b)
@@ -207,6 +207,7 @@ class TierRunner:
             self.lib.rt_set_texture(TID['z'], za4.ctypes.data, FW, FH, FW, 1)
             self.vsharp(BUFFER_BASE + 16 * ib, oa, sa)
             self._run_step('depth_near')
+            cpuir.depth_arrived(self.pool, oa, zA)
             self.vsharp(BUFFER_BASE + 16 * ib, ob, sb)
             self.lib.rt_set_texture(TID['z'], zb4.ctypes.data, FW, FH, FW, 1)
             zuse = 0 if cold else (0 if tier in ('lite', 'cheap') else 1)

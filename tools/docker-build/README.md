@@ -36,7 +36,7 @@ Set the same variables when calling `build_all.sh` to use other tags. `build_all
 ## Build
 
 ```sh
-tools/docker-build/build_all.sh <src> <out> <version> [--regen-shaders llc-22] [--run-tests] [--keep-work] [--bench] [--dev-remote]
+tools/docker-build/build_all.sh <src> <out> <version> [--regen-shaders llc-22] [--run-tests] [--keep-work] [--bench] [--dev-remote] [--dm-diag]
 ```
 
 - `<src>` is any VCFG tree (a checkout or a `git worktree`). It is copied to `<out>/.work` and never written.
@@ -53,6 +53,9 @@ tools/docker-build/build_all.sh <src> <out> <version> [--regen-shaders llc-22] [
   `vcfg_classic.prx`.
 - `--dev-remote` also builds the dev classic of `classic/build.ps1 -DevRemote` (`-DVCFG_DEV_REMOTE=1`) as
   `vcfg_classic_dev.prx` / `.elf`. It is never packed into the PKG. It cannot be combined with `--bench` (exit 2).
+- `--dm-diag` builds the diagnostic launcher (off by default): `-DVCFG_DM_DIAG=1` goes to the launcher compile only, the
+  plugins are unchanged. The TESTING_NO_MEMORY titles then get the classic plugin and the memprobe flag file. The PKG is
+  named `VCFG_v<version>-dmdiag.pkg` so it cannot be confused with a normal one. Do not ship it as a release.
 - `--keep-work` keeps `<out>/.work`; `checks.sh <out>/.work/src host` then re-runs `tools/elf_arrays.py` and the
   tests on it.
 

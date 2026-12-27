@@ -26,6 +26,9 @@ import re
 import subprocess
 import unittest
 
+import adapt_host as ah  # noqa: E402
+import test_lowmem_valve as lv  # noqa: E402  (host_text, SIDE_STUBS)
+
 ROOT = pathlib.Path(__file__).resolve().parents[2]
 cfg = json.loads((ROOT / "config.json").read_text(encoding="utf-8"))
 MAIN_C = (ROOT / "classic" / "source" / "main.c").read_text(encoding="utf-8")
@@ -68,7 +71,7 @@ REG_CLAMP_BLOCK = extract_between(
 MAIN_VOV_READY = extract_between(
     MAIN_C,
     "static const uint8_t *g_vov_pal",
-    "static const char *overlay_label",
+    "static int cv_osd_want(void)",
 )
 HOOKS_DECLS = extract_between(
     HOOKS_H,
@@ -168,7 +171,8 @@ static char g_title_id[16] = "CUSA06782";
 static fg_config_t g_cfg = { 0 };
 static int vcfg_in_family(const char *tid, const char *fam) { return strcmp(tid, fam) == 0; }
 static int g_dm_hooks = 1;
-static volatile int g_own_alloc = 0;
+/* the real per-thread own-allocation mark (own_alloc.h) */
+__REAL_OWN_ALLOC__
 static uint32_t g_dbg_allocs = 0;
 static uint32_t g_dbg_maps = 0;
 static uint32_t g_dbg_alloc_fail = 0;
@@ -273,7 +277,7 @@ static void sim_reset(size_t dm_total)
     g_sim_dm_total = dm_total;
     g_sim_flex_avail = 0x8000000u;
     g_sim_fake_va_cursor = 0x550000000000ULL;
-    g_own_alloc = 0;
+    g_own_alloc = 0; g_own_alloc_ovf = 0; memset((void *)g_own_alloc_tid, 0, sizeof(g_own_alloc_tid)); memset((void *)g_own_alloc_cnt, 0, sizeof(g_own_alloc_cnt));
     g_dbg_allocs = 0;
     g_dbg_maps = 0;
     g_dbg_alloc_fail = 0;
@@ -440,7 +444,7 @@ static int32_t raw_sceKernelMapDirectMemory2(void **addr, size_t len, int type, 
     if (!sim_dm_is_allocated_range(dmStart, len))
         return (int32_t)0x80020016u;
     void *out_va = NULL;
-    if (g_own_alloc && len <= sizeof(g_backing_buf)) {
+    if (own_alloc_now() && len <= sizeof(g_backing_buf)) {
         uintptr_t b = ((uintptr_t)g_backing_buf + 0x3FFFFu) & ~(uintptr_t)0x3FFFFu;
         out_va = (void *)b;
     } else if ((flags & 0x10) && addr && *addr != NULL) {
@@ -481,7 +485,7 @@ static int32_t sceKernelMapFlexibleMemory(void **addr, size_t len, int prot, int
     if (g_sim_flex_avail < len) return (int32_t)0x8002000cu;
     g_sim_flex_avail -= len;
     uintptr_t base = 0;
-    if (g_own_alloc && len <= sizeof(g_backing_buf)) {
+    if (own_alloc_now() && len <= sizeof(g_backing_buf)) {
         base = ((uintptr_t)g_backing_buf + 0x3FFFFu) & ~(uintptr_t)0x3FFFFu;
     } else if ((flags & 0x10) && *addr != NULL) {
         base = (uintptr_t)(*addr);
@@ -567,6 +571,7 @@ static void reset_hook_state(void)
     g_shave_last_probe_e = -1;
     g_shave_last_probe_len = 0;
     g_flex_vmap_n = 0;
+    memset((void *)g_flex_vmap, 0, sizeof(g_flex_vmap));   // the plugin never lowers the count: a slot past it is empty
     memset(g_flex_gpu_slots, 0, sizeof(g_flex_gpu_slots));
 }
 
@@ -587,7 +592,7 @@ static void test_d1_no_false_hibernation_on_ranged_probe(void)
     // Occupy lower pool leaving g_pre_mem at 0x8e00000..0x9800000 (10 MB):
     long dummy = 0, p_mem = 0;
     void *v_mem = NULL;
-    g_own_alloc = 1;
+    own_alloc_inc();
     ASSERT(raw_sceKernelAllocateDirectMemory(0, 0x8e00000L, 0x8e00000u, 0x200000u, 3, &dummy) == 0);
     ASSERT(raw_sceKernelAllocateDirectMemory(0x8e00000L, 0x9800000L, 0xa00000u, 0x200000u, 3, &p_mem) == 0);
     ASSERT(raw_sceKernelMapDirectMemory(&v_mem, 0xa00000u, 0x33, 0, p_mem, 0x200000u) == 0);
@@ -596,7 +601,7 @@ static void test_d1_no_false_hibernation_on_ranged_probe(void)
     // Leave [0xf7400000, 0xfb400000) = 64 MB (2MB-aligned) free for Probe 2 (0x19caa19),
     // occupy [0xfb400000, 0x12fa00000), leaving [0x12fa00000, 0x133000000) = 54 MB free inside Probe 1 window:
     ASSERT(raw_sceKernelAllocateDirectMemory(0xfb400000L, 0x12fa00000L, 0x34600000u, 0x200000u, 3, &dummy) == 0);
-    g_own_alloc = 0;
+    own_alloc_dec();
 
     g_pre_mem = v_mem;
     g_pre_mem_phys = p_mem;
@@ -669,12 +674,12 @@ static void test_d2_proactive_minimal_footprint_no_destructive_hibernation(void)
     //    and [0x101e00000, 0x102000000) is a free 2 MB DirectMemory page right below g_pre_mem:
     long dummy = 0, p_mem = 0;
     void *v_mem = NULL;
-    g_own_alloc = 1;
+    own_alloc_inc();
     ASSERT(raw_sceKernelAllocateDirectMemory(0, 0xfe600000L, 0xfe600000u, 0x200000u, 3, &dummy) == 0);
     ASSERT(raw_sceKernelAllocateDirectMemory(0x102000000L, 0x102800000L, 0x800000u, 0x200000u, 3, &p_mem) == 0);
     ASSERT(raw_sceKernelMapDirectMemory(&v_mem, 0x800000u, 0x33, 0, p_mem, 0x200000u) == 0);
     ASSERT(raw_sceKernelAllocateDirectMemory(0x102800000L, 0x133000000L, 0x30800000u, 0x200000u, 3, &dummy) == 0);
-    g_own_alloc = 0;
+    own_alloc_dec();
 
     g_pre_mem = v_mem;
     g_pre_mem_phys = p_mem;
@@ -705,7 +710,8 @@ static void test_d2_proactive_minimal_footprint_no_destructive_hibernation(void)
 // Single shave (g_shave_n < 1, including shave_mode=1) must NOT be spent on a non-fatal first
 // ranged probe (0x19ca9d2) when the full pool still has >= len free; it must only be spent when
 // cur_av < len across the entire pool.
-static void test_d3_single_shave_only_when_full_pool_deficit(void)
+// ours_in: our 8 MB display block lies inside the asked ranges (the top of the pool), else at 0x8e00000 below them.
+static void test_d3_single_shave_only_when_full_pool_deficit(int ours_in)
 {
     sim_reset(0x133000000ULL);
     reset_hook_state();
@@ -715,16 +721,17 @@ static void test_d3_single_shave_only_when_full_pool_deficit(void)
 
     long dummy = 0, p_mem = 0;
     void *v_mem = NULL;
-    g_own_alloc = 1;
+    own_alloc_inc();
     // Occupy 0..0x8e00000, place g_pre_mem (8 MB) at 0x8e00000..0x9600000, occupy 0x9600000..0xb1400000:
     ASSERT(raw_sceKernelAllocateDirectMemory(0, 0x8e00000L, 0x8e00000u, 0x200000u, 3, &dummy) == 0);
-    ASSERT(raw_sceKernelAllocateDirectMemory(0x8e00000L, 0x9600000L, 0x800000u, 0x200000u, 3, &p_mem) == 0);
+    ASSERT(raw_sceKernelAllocateDirectMemory(0x8e00000L, 0x9600000L, 0x800000u, 0x200000u, 3, ours_in ? &dummy : &p_mem) == 0);
+    if (ours_in) ASSERT(raw_sceKernelAllocateDirectMemory(0x132800000L, 0x133000000L, 0x800000u, 0x200000u, 3, &p_mem) == 0);
     ASSERT(raw_sceKernelMapDirectMemory(&v_mem, 0x800000u, 0x33, 0, p_mem, 0x200000u) == 0);
     ASSERT(raw_sceKernelAllocateDirectMemory(0x9600000L, 0xb1400000L, 0xa7e00000u, 0x200000u, 3, &dummy) == 0);
     // Leave [0xb1400000, 0xb5400000) = 64 MB (2MB-aligned) free for Probe 2 (0x19caa19).
     // In [0xb5400000, 0x133000000), leave [0xb5400000, 0xb9000000) = 0x3c00000 (60 MB) free and occupy [0xb9000000, 0x133000000):
-    ASSERT(raw_sceKernelAllocateDirectMemory(0xb9000000L, 0x133000000L, 0x7a000000u, 0x200000u, 3, &dummy) == 0);
-    g_own_alloc = 0;
+    ASSERT(raw_sceKernelAllocateDirectMemory(0xb9000000L, 0x133000000L, ours_in ? 0x79800000u : 0x7a000000u, 0x200000u, 3, &dummy) == 0);
+    own_alloc_dec();
 
     g_pre_mem = v_mem;
     g_pre_mem_phys = p_mem;
@@ -755,6 +762,13 @@ static void test_d3_single_shave_only_when_full_pool_deficit(void)
     ASSERT(g_shave_n == 0);
 
     int32_t r4 = sceKernelAllocateDirectMemory(0xb5300000L, 0x133000000L, 0x4000000u, 0x200000u, 3, &z2_phys);
+    if (!ours_in) {
+        // Re-pinned after cdd34e8: after boot a real shave runs only when a DirectMemory block of ours lies inside the
+        // asked range (shave_plugin_holds_dm_in); below it, the refusal is the game's own. CUSA06782 is not hurt: its
+        // display block is taken from the top of the pool first (plugin_load, start_ti 2), the ours_in = 1 case.
+        ASSERT((uint32_t)r4 == 0x80020023u && g_shave_n == 0 && g_pre_mem != NULL);
+        return;
+    }
     ASSERT(r4 == 0);
     ASSERT(g_shave_n == 1);
     ASSERT(g_shaves[0].real_len == 0x3c00000u && g_shaves[0].orig_len == 0x4000000u);
@@ -874,7 +888,8 @@ int main(void)
 {
     test_d1_no_false_hibernation_on_ranged_probe();
     test_d2_proactive_minimal_footprint_no_destructive_hibernation();
-    test_d3_single_shave_only_when_full_pool_deficit();
+    test_d3_single_shave_only_when_full_pool_deficit(1);
+    test_d3_single_shave_only_when_full_pool_deficit(0);
     test_d4_vov_ready_no_dm_and_no_pbuf_uaf();
     return 0;
 }
@@ -938,8 +953,9 @@ def run_d5_adapt_tests() -> None:
         + "\n\n"
         + _extract_c_function(HOOKS_H, "crash_resolve_third_party_mod")
         + "\n\n"
+        + ah.adapt_fns() + ah.BETA_INI_COMMIT + ah.SIG_NAME + ah.FORCEFG_STUB
         + "\n\n".join(_extract_c_function(MAIN_C, n) for n in fn_names)
-        + f"\n\nstatic void sim_crash_self_adapt(void)\n{{\n    int fd_c = -1, fd_b = -1;\n    const void *uctx = NULL;\n    uintptr_t si_addr = 0;\n    {crash_self_adapt_body}\n}}\n"
+        + f"\n\nstatic void sim_crash_self_adapt(void)\n{{\n    int fd_c = -1, fd_b = -1, sig = 6;   /* SIGABRT */\n    uint64_t us = 0;\n    const void *uctx = NULL;\n    uintptr_t si_addr = 0;\n    {crash_self_adapt_body}\n}}\n"
     )
     out = ROOT / "build" / "tests"
     out.mkdir(parents=True, exist_ok=True)
@@ -987,8 +1003,9 @@ static int snprintf(char *buf, size_t sz, const char *fmt, ...)
 
 static char g_title_id[16] = "CUSA06782";
 static int g_known_game = 1, g_detected_60fps = 0, g_is_neo = 0, g_boot_preset = 0;
-static int g_tile_override = -1, g_tile_sweep = 0, g_t6_bit_override = -1;
+static int g_tile_override = -1, g_tile_sweep = 0, g_t6_bit_override = -1, g_post_budget = 0, g_late_tail = 0, g_fade_hi = 0;
 static volatile fg_config_t g_cfg;
+static int warm_may(const fg_config_t *c) {{ (void)c; return 0; }}
 static volatile int g_fg_off = 0;
 static volatile uint32_t g_mem_hibernate_count = 0;
 static volatile int g_adapt_shave2_failed = 0;
@@ -1008,6 +1025,7 @@ static int g_game_idx_hi = 3;
 volatile int g_gv_cal_winner = -1;
 volatile int g_gv_cal_locked = 0;
 
+{ah.OOM_STATE}{ah.ADAPT_STATE}
 static void init_title_id(void) {{}}
 
 static char vfs_adapt[1024];
@@ -1163,6 +1181,16 @@ def run_c_tests() -> None:
     full_c = (
         HARNESS_C
         + "\n"
+        + "static uint64_t sceKernelGetProcessTime(void) { return 0; }\n"
+        + "static int g_canvas_mode;   /* classic */\n"
+        + "static int osd_alone(void) { return 0; }   /* MENU: frames are generated */\n"
+        + "static void *g_menu_va; static long g_menu_phys; static size_t g_menu_sz;\n"
+        + "static void *menu_memory(size_t sz, size_t al, long *phys) { (void)sz; (void)al; (void)phys; return NULL; }\n"
+        + "static int canvas_release_blocked(void) { return 0; }\n"
+        + "static void canvas_forget_pool(void) {}\n"
+        + "static size_t neo_tiled_scan_bytes(void) { return 0; }   /* base PS4 */\n"
+        + lv.SIDE_STUBS
+        + lv.VIDEO_STUBS
         + HOOKS_DECLS
         + "\n"
         + HOOKS_VMAP
@@ -1180,11 +1208,7 @@ def run_c_tests() -> None:
             .replace("__REG_CLAMP_BLOCK__", REG_CLAMP_BLOCK)
         )
     )
-    full_c = re.sub(r"\b(0x[0-9a-fA-F]+)L\b", r"\1LL", full_c)
-    full_c = re.sub(r"\b(\d+)L\b", r"\1LL", full_c)
-    full_c = full_c.replace("unsigned long long", "uint64_t").replace("long long", "int64_t").replace("unsigned long", "uint64_t")
-    full_c = re.sub(r"\blong\b", "int64_t", full_c)
-    source.write_text(full_c, encoding="utf-8")
+    source.write_text(lv.host_text(full_c), encoding="utf-8")
     llvm = pathlib.Path(cfg["llvm_bin"])
     subprocess.run(
         [
@@ -1194,6 +1218,8 @@ def run_c_tests() -> None:
             "-Wall",
             "-Wextra",
             "-Werror",
+            "-Wno-unused-function",   # the extracted ranges hold more than these scenarios call
+            "-Wno-unused-variable",
             "-fno-builtin",
             "-emit-llvm",
             "-c",

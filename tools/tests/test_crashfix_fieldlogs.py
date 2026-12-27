@@ -31,8 +31,12 @@ class TestCrashfixFieldlogs(unittest.TestCase):
         h = h[:h.index("\n}\n")]
         self.assertNotIn("sceKernelUnlink", h)
         self.assertLess(h.index("sceKernelOpen(src"), h.index("sceKernelRename(src, dst)"))
-        # the rotation site and ss_prev_crash_read (PR #1: sceKernelStat only, never deletes)
-        self.assertEqual(main.count('LOG_DIR "/crash-%s.txt", g_title_id'), 2)
+        # the rotation site and ss_prev_crash_read (PR #1: ps4_stat only, never deletes)
+        # upgrade rotation, plugin_load mtime snapshot, frame-120 rotation, ss_prev_crash_read: all stat or rename, never unlink
+        # + beta21 mem_strikes_read and beta_exp_heal (ps4_stat mtime only)
+        self.assertEqual(main.count('LOG_DIR "/crash-%s.txt", g_title_id'), 7)
+        bx = main[main.index("static void beta_exp_heal(void)"):]
+        self.assertNotIn("sceKernelUnlink", bx[:bx.index("\n}\n")])
         rd_fn = main[main.index("static int ss_prev_crash_read(void)"):]
         self.assertNotIn("sceKernelUnlink", rd_fn[:rd_fn.index("\n}\n")])
 
@@ -43,6 +47,17 @@ class TestCrashfixFieldlogs(unittest.TestCase):
         self.assertGreater(luma_min, 139180)          # field log: tripped at luma=139180 (~4/255)
         self.assertGreaterEqual(luma_min, 16 * 32400)  # >= 16/255 mean over 240x135
         self.assertGreaterEqual(consec, 30)
+
+    def test_inert_reason_names_real_cause_before_no_mbuf(self) -> None:
+        main = rd("classic", "source", "main.c")
+        i = main.index('"INERT: HDR/FMT 0x%x"')
+        blk = main[i:i + 1800]
+        a = blk.index('"60FPS NATIVE (FG OFF)"')
+        b = blk.index('"FG OFF (CONFIG)"')
+        c = blk.index('"INERT: NO MBUF (%d)"')
+        self.assertLess(a, c)   # framegen=0 / det60 with mbufs never tried must not read as NO MBUF
+        self.assertLess(b, c)
+        self.assertIn("g_mbuf_state == 0", blk[:c])
 
     def test_build_embeds_git_sha(self) -> None:
         self.assertIn("-DVCFG_GIT_SHA=$GITSHA", rd("classic", "build.sh"))

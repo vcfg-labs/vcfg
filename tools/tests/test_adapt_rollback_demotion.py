@@ -96,10 +96,11 @@ HARNESS = r"""
 __STRUCT__
 static char g_title_id[16] = "CUSA10237";
 static fg_config_t g_cfg;
-static int g_tile_override = -1, g_tile_sweep = 0, g_t6_bit_override = -1, g_ngame = 3, g_last_pace_pre = 0;
+static int g_tile_override = -1, g_tile_sweep = 0, g_t6_bit_override = -1, g_ngame = 3, g_last_pace_pre = 0, g_post_budget = 0, g_late_tail = 0, g_fade_hi = 0;
 static volatile int g_adapt_shave2_failed = 0, g_adapt_early_crashes = 0, g_gv_cal_winner = -1, g_adapt_audio_fix_off = 0, g_adapt_oom_adapt = 0;
 static volatile int g_adapt_oom_fg_off = 0, g_adapt_oom_safe_prev = 0;
 static int g_safe_st_boot = 0;               /* safe state of this start (plugin_load) */
+static volatile int g_beta_ini_set = 0;      /* BETADEF: config keys of k_beta_on set by a file (parse_ini_file_ex) */
 __HELPERS__
 static size_t g_af_preshave_len = 0;
 static uint64_t g_af_preshave_us = 0;
@@ -119,6 +120,8 @@ static int g_safe_never = 0;                 /* safe state 2 (passive): refusals
 static long g_shave_last_probe_s = -1, g_shave_last_probe_e = -1;   /* shave path probe record (AllocDM hook) */
 static size_t g_shave_last_probe_len = 0;
 static int g_shave_last_probe_tid = -1;
+static int g_shave_n = 0;
+static size_t total_shaved_bytes(void) { return 0; }
 static int g_sig = 11;                       /* the crash signal sim_crash reports */
 static uint64_t g_now_us = 0;
 static uint64_t sceKernelGetProcessTime(void) { return g_now_us; }
@@ -131,8 +134,10 @@ static void lg(const char *f, ...) { (void)f; }
 /* CUSA10237 20261206_123802: last refused AllocDM 10.871 s at f:242, SIGILL at 14.175 s flips=426 */
 static void cusa10237(void) { g_game_oom_us = 10871000; g_game_oom_flips = 242; us = 14175000; g_crash_game_oom = 0; }
 static char vfs_adapt[1024], vfs_state[16];
+static int vfs_strike, vfs_full, g_inject_on;   /* early-<TITLE>.strike is there; no file can be made; 8 = FG set up */
 static int sceKernelOpen(const char *p, int flags, int mode) {
     (void)mode;
+    if (strstr(p, "/early-")) { if (flags != 0xA01 || vfs_strike || vfs_full) return -1; vfs_strike = 1; return 14; }
     if (strstr(p, "adapt-")) { if (flags) vfs_adapt[0] = 0; else if (!vfs_adapt[0]) return -1; return 10; }
     if (strstr(p, ".state")) { if (flags) vfs_state[0] = 0; else if (!vfs_state[0]) return -1; return 13; }
     return -1;
@@ -146,7 +151,7 @@ static long sceKernelWrite(int fd, const void *b, size_t n) {
     if (!d) return -1; if (n >= cap) n = cap - 1; memcpy(d, b, n); d[n] = 0; return (long)n;
 }
 static int sceKernelClose(int fd) { (void)fd; return 0; }
-static int sceKernelUnlink(const char *p) { if (strstr(p, ".state")) vfs_state[0] = 0; return 0; }
+static int sceKernelUnlink(const char *p) { if (strstr(p, ".state")) vfs_state[0] = 0; if (strstr(p, "/early-")) vfs_strike = 0; return 0; }
 static void crash_write_both(int a, int b, const char *f, ...) { (void)a; (void)b; (void)f; }
 static int crash_resolve_third_party_mod(uintptr_t a, char *o, size_t n) { (void)a; (void)o; (void)n; return 0; }
 __FUNCS__
@@ -427,11 +432,35 @@ int main(void) {
     ASSERT(strstr(vfs_adapt, "oom_fg_off = 1\noom_safe_prev = 0\n") && strcmp(vfs_state, "2\n") == 0);
     boot(); oom_adapt_flip(INJECT_AFTER_FLIPS + 600);
     ASSERT(!vfs_state[0] && !strstr(vfs_adapt, "framegen"));   /* safe state 0: the file is removed */
-    /* early_crashes >= 2 from another rule keeps its framegen = 0 through the expiry */
+    /* early_crashes >= 2 from another rule: ends in the same start since review 4 (13), once. With its strike on the disk
+       (offered again before) it keeps its framegen = 0 through the expiry, as it always did until then */
+    vfs_strike = 1;
     snprintf(vfs_adapt, sizeof(vfs_adapt), "adapt_ver = 234\nearly_crashes = 2\nframegen = 0\nshave2_failed = 1\noom_adapt = 1\noom_fg_off = 1\noom_safe_prev = 0\n");
     boot(); oom_adapt_flip(INJECT_AFTER_FLIPS + 600);
     ASSERT(strstr(vfs_adapt, "framegen = 0\n") && strstr(vfs_adapt, "early_crashes = 2\n") && !strstr(vfs_adapt, "oom_fg_off"));
     boot(); ASSERT(!g_cfg.framegen);
+    vfs_strike = 0; oom_adapt_flip(INJECT_AFTER_FLIPS + 599); ASSERT(strstr(vfs_adapt, "early_crashes = 2\n") && !vfs_strike);
+    vfs_full = 1; oom_adapt_flip(INJECT_AFTER_FLIPS + 600); ASSERT(strstr(vfs_adapt, "early_crashes = 2\n") && strstr(vfs_adapt, "framegen = 0\n"));   /* no strike, no second try */
+    vfs_full = 0; boot(); g_safe_st_boot = 0; oom_adapt_flip(INJECT_AFTER_FLIPS + 600);
+    ASSERT(vfs_strike && strstr(vfs_adapt, "early_crashes = 1\n") && !strstr(vfs_adapt, "early_crashes = 2") && !strstr(vfs_adapt, "framegen") && strstr(vfs_adapt, "shave2_failed = 1\n") && !vfs_state[0]);
+    oom_adapt_flip(INJECT_AFTER_FLIPS + 600); ASSERT(strstr(vfs_adapt, "early_crashes = 1\n") && vfs_strike);   /* the other counter */
+    boot(); ASSERT(g_cfg.framegen && g_adapt_early_crashes == 1);
+    /* it dies early again: off at once, and for good */
+    {
+        static const char was[] = "adapt_ver = 234\nearly_crashes = 1\nshave_mode = 2\nreg_mode = 2\n";
+        for (int good = 0; good < 2; good++) {
+            snprintf(vfs_adapt, sizeof(vfs_adapt), "%s", was); vfs_strike = 1; boot(); g_inject_on = 8;
+            if (good) { oom_adapt_flip(INJECT_AFTER_FLIPS + 600); ASSERT(!vfs_strike && !strcmp(vfs_adapt, was)); }   /* a good start with FG on: the strike goes */
+            g_flips = 300; g_dbg_alloc_fail = 3; g_crash_game_oom = 1; g_oom_adapt_on = 0; sim_crash(); g_crash_game_oom = 0; g_dbg_alloc_fail = 0;
+            ASSERT(strstr(vfs_adapt, "early_crashes = 2\n") && strstr(vfs_adapt, "framegen = 0\n"));
+            boot(); g_inject_on = 0; ASSERT(!g_cfg.framegen); oom_adapt_flip(INJECT_AFTER_FLIPS + 600);
+            boot(); ASSERT(g_cfg.framegen == good && vfs_strike);
+        }
+        /* the rule that also wrote safe state 2: the next start is a late one (1), not an observer */
+        snprintf(vfs_adapt, sizeof(vfs_adapt), "adapt_ver = 234\nearly_crashes = 2\nframegen = 0\nshave_mode = 2\nreg_mode = 2\n"); snprintf(vfs_state, sizeof(vfs_state), "2\n"); vfs_strike = 0;
+        boot(); g_safe_st_boot = 2; oom_adapt_flip(INJECT_AFTER_FLIPS + 600); ASSERT(!strcmp(vfs_state, "1") && g_safe_st_boot == 1);
+        boot(); ASSERT(g_cfg.framegen); vfs_strike = 0; vfs_state[0] = 0; g_oom_adapt_on = 1; g_safe_st_boot = 0; g_flips = 0;
+    }
     /* expiry, then a 2nd OOM crash in the same session (no boot in between): oom_safe_prev is the state the expiry put
        back, not 2, so the next expiry offers FG again */
     snprintf(vfs_adapt, sizeof(vfs_adapt), "adapt_ver = 234\nshave2_failed = 1\nshave_mode = 0\nreg_mode = 0\noom_adapt = 1\nframegen = 0\noom_fg_off = 1\noom_safe_prev = 1\n");
@@ -487,6 +516,10 @@ def check_fix1_behaviour() -> int:
     exp_b = MAIN_C.index("static void safe_refuse(const char *why)")
     expire = MAIN_C[exp_a:exp_b]
     expire = re.sub(r"^static int safe_marker\(int op\).*?^}\n", "", expire, flags=re.S | re.M)
+    # beta21 BETAHEAL (test_beta_heal.py covers it) sits in this span: its I/O block becomes a no-op steady mark
+    bh_a = expire.index("// BETAHEAL (beta heal core above): the state of this start")
+    bh_b = expire.index("// once per boot from both flip counters")
+    expire = expire[:bh_a] + "static void beta_exp_steady(void) {}\n" + expire[bh_b:]
     km = re.search(r"^#define ADAPT_OOM_FG_OFF_KEYS [^\n]+", MAIN_C, re.M)
     assert km, "ADAPT_OOM_FG_OFF_KEYS not found"
     helpers = km.group(0) + "\n" + c_function(MAIN_C, "adapt_fg_forced_off")
@@ -502,11 +535,16 @@ def check_fix1_behaviour() -> int:
 
 # ---------------------------------------------------------------- 2. launcher
 def check_fix2() -> None:
-    rows = dict(re.findall(r'\{ "(CUSA\d{5})", "[^"]+", ENGINE_\w+, (\d) \}', between(LAUNCHER_C, "k_sup[] = {", "};")))
+    rows = dict(re.findall(r'\{ "(CUSA\d{5})", "[^"]+", ENGINE_\w+, (\w+) \}', between(LAUNCHER_C, "k_sup[] = {", "};")))
     for t in ("CUSA10237", "CUSA19035"):
-        assert rows.get(t) == "1", f"{t} must be in k_sup with testing = 1 (no plugin line, FG off)"
+        assert rows.get(t) == "TESTING_UNSTABLE", f"{t} must be in k_sup with TESTING_UNSTABLE (no plugin line, FG off)"
     bm = between(LAUNCHER_C, "static void build_map(const App *a)", "/* ini state core */")
-    assert bm.count("testing ||") >= 2 and "!g->testing" in bm, "testing titles get no plugin line"
+    # issue #41 overlay only: the gates moved into ?: chains; testing still wins over the overlay-only prx
+    assert "m->prx = testing_blocks(k_sup[t].testing) ? NULL :" in bm, "k_sup gate: testing titles get no plugin line"
+    assert "m->prx = testing_blocks(sup->testing) ? NULL :" in bm, "alias gate: testing titles get no plugin line"
+    assert "m->prx = (!testing_blocks(g->testing) && g->s.fg) ?" in bm, "listed-game gate: testing titles get no plugin line"
+    ov = between(LAUNCHER_C, "static int ov_only(const App *a, const Game *g)", "\n")
+    assert "!g->testing" in ov, "overlay only never maps a testing title"
     for doc in ("README.md", "README_RU.md", "docs/COMPATIBILITY.md"):
         text = (ROOT / doc).read_text(encoding="utf-8")
         assert "CUSA10237" in text and "CUSA19035" in text, f"{doc} must list CUSA10237 and CUSA19035 as unsupported"
@@ -520,7 +558,7 @@ def check_fix3() -> None:
     assert 'LOG_DIR "/crash-%s.txt"' in rd, "evidence = the crash report crash_sig_handler writes"
     assert 'LOG_DIR "/crash-%s.txt", g_title_id' in HOOKS_H.split("static void crash_sig_handler", 1)[1][:1200]
     pl = MAIN_C[MAIN_C.find("plugin_load(s32 argc"):]
-    blk = between(pl, "int st = ss_boot_step(g_ss_enabled, memo, g_ss_prev_fail);", "} else if (st == SS_TAKE) {")
+    blk = between(pl, "int st = ss_boot_step(g_ss_enabled, memo, ss_fail);", "} else if (st == SS_TAKE) {")
     assert "int ss_crash = st == SS_DROP_CLASSIC ? ss_prev_crash_read() : 0;" in blk
     assert "int ss_miss = st == SS_DROP_CLASSIC && !ss_crash ? ss_miss_read() : 0;" in blk
     no_ev = between(blk, "if (st == SS_DROP_CLASSIC && !ss_boot_demote(ss_crash, ss_miss)) {", "} else if (st == SS_DROP_CLASSIC) {")
@@ -531,23 +569,25 @@ def check_fix3() -> None:
     assert "ss_memo_drop();" in ev and "classic_memo_write(g_cv_fail_tag, 0);" in ev and 'np_strike_write("SCANOUT_SHARE BOOT FAIL")' in ev
     assert "ss_miss_drop();" in ev
     # safe state 2 forces m = 0: the demotion file steps still run, no reserve
-    gate = between(pl, "int ss_passive = ", "int st = ss_boot_step(g_ss_enabled, memo, g_ss_prev_fail);")
+    gate = between(pl, "int ss_passive = ", "int st = ss_boot_step(g_ss_enabled, memo, ss_fail);")
     assert "m != 8 && m_cfg == 8 && g_safe_never;" in gate and "if ((m == 8 || ss_passive) && !g_bench_enabled) {" in gate
     assert pl.find("const int m_cfg = m;") < pl.find("m = 0;") < pl.find("int ss_passive = ")
     pas = between(pl, "if (ss_passive) {", "int ss_crash = ")
     assert "g_ss_enabled = 0;" in pas and "if (st == SS_TAKE) st = SS_NONE;" in pas
     # .miss is removed when any start reaches frame 120 (not the one that wrote it) or a reserved one is refused there
-    f120 = between(MAIN_C, "if (!g_late60_active && g_safe_early) {\n        safe_marker(2);", "int rot = boot_rotate_prev(")
+    f120 = between(MAIN_C, "if (!g_late60_active && g_safe_early) {\n        safe_marker(2);", "if (g_is_neo > 0) classic_memo_res_check();")
     assert "if (!g_ss_miss_new) ss_miss_drop();" in f120 and "g_ss_memo_boot" not in f120
     assert "ss_miss_write();\n                g_ss_miss_new = 1;" in no_ev
     assert "ss_miss_drop();" in between(c_function(MAIN_C, "ss_on_refuse"), "if (st == SS_DROP) {", "} else if")
     # the crash report survives to the next plugin_load unless the early start reached frame 120
-    assert MAIN_C.count('LOG_DIR "/crash-%s.txt"') == 2
+    assert MAIN_C.count('LOG_DIR "/crash-%s.txt"') == 7   # + warm_may (is it there), upgrade rotation, plugin_load snapshot, frame-120 rotation (crash_rotate_stale), beta21 mem_strikes_read (read only), beta21 beta_exp_heal (stat only)
+    heal = c_function(MAIN_C, "beta_exp_heal")
+    assert 'LOG_DIR "/crash-%s.txt"' in heal and "ps4_stat(cp, &st)" in heal and "sceKernelUnlink" not in heal
     # stale-file rule: the boot marker mtime is taken before safe_marker(2) deletes it, before the SS decision
     mark = between(pl, "if (safe_marker(0)) {", "safe_marker(2);")
     assert 'safe_path(bp, sizeof(bp), "boot");' in mark and "g_ss_prev_boot_sec = " in mark
     assert pl.find("g_ss_prev_boot_sec = ") < pl.find("ss_prev_crash_read()")
-    assert "ss_crash_is_fresh(" in rd and "sceKernelStat(p, &st)" in rd
+    assert "ss_crash_is_fresh(" in rd and "ps4_stat(p, &st)" in rd
     print("fix3 demotion: passed")
 
 
@@ -557,11 +597,11 @@ STALE_HARNESS = r"""
 #include <string.h>
 #define LOG_DIR "/data/bb_probe"
 typedef struct { int64_t tv_sec; int64_t tv_nsec; } ts_t;
-typedef struct { ts_t st_mtim; } OrbisKernelStat;
+typedef struct { ts_t st_mtim; } Ps4Stat;
 static char g_title_id[16] = "CUSA02299";
 static int64_t g_ss_prev_boot_sec = -1, g_ss_prev_boot_nsec = 0;
 static int crash_exists = 0; static ts_t crash_mt;
-static int sceKernelStat(const char *p, OrbisKernelStat *st) {
+static int ps4_stat(const char *p, Ps4Stat *st) {
     if (!strstr(p, "/crash-CUSA02299.txt") || !crash_exists) return -1;
     st->st_mtim = crash_mt; return 0;
 }

@@ -12,9 +12,9 @@ Verifies late canvas ladder activation on sustained 60->30 fps drop (/data/bb_pr
 3. Step 2 netpool deferral (CANVAS LOWMEM -> np_auto_step2_defer -> NP_HOLD -> netpool) on both
    SubmitAndFlip and decoupled VideoOutSubmitFlip paths, plus 30->60 bounce-back during NP_HOLD.
 4. Late canvas failure (CANVAS LOWMEM without pool, CANVAS HDR PQ): skips Step 4 (never writes
-   classic-<CUSA>.auto, never switches to classic), returns to Step 5 native + scan-only with 0 DM bytes.
+   classic-<CUSA>.auto except for LOWMEM, BETAFIX4 A), returns to Step 5 native + scan-only with 0 DM bytes.
 5. Guards: bb_io g_io_gate trylock exclusion, single-shot re-entrancy guard across 30->60->30 menu trips
-   (zero UnregisterBuffers / second RegisterBuffers), fps_lock=60 honored, and classic boot (CUSA10249
+   (zero UnregisterBuffers / second RegisterBuffers), the late start with fps_lock=60 (the default), and classic boot (CUSA10249
    cv_classic_title / classic-<CUSA>.auto, g_mbuf_state==1) 100% untouched.
 6. Real gv.c gv_scan_only_stop(): resets active (1) and finished (2, g_scan_done=1) scan-only states under
    g_lock and restores gv_probe_load(alloc) for both unlisted and searched titles.
@@ -25,7 +25,8 @@ Verifies late canvas ladder activation on sustained 60->30 fps drop (/data/bb_pr
      frames (and on clean non-activating refusal); plugin_load disables late60 with STAGE reason if strike exists.
    - Item 3: g_late60_req consumed via __atomic_exchange_n and race-safe under concurrent gnm + vout flip threads.
    - Item 4: late refusal after Step 2 netpool in real safe_refuse does NOT write netpool-<CUSA>.nopool
-     while g_late60_active is set (normal frame-120 refusal still writes .nopool).
+     while g_late60_active is set (normal frame-120 refusal still writes .nopool); a memory refusal writes the
+     BETAFIX4 fallback (classic memo + .nopool "LATE60 LOWMEM").
 """
 import json
 import pathlib
@@ -34,6 +35,8 @@ import shutil
 import subprocess
 import sys
 import tempfile
+
+import test_auto_canvas as AC  # noqa: E402  (decls / fn / without: pieces of main.c for a harness)
 
 HERE = pathlib.Path(__file__).resolve().parent
 ROOT = HERE.parents[1]
@@ -62,15 +65,19 @@ def run_c(root: pathlib.Path, tmpdir: pathlib.Path, name: str, c_src: str,
     llvm, use_win = load_cfg(root)
     extra_defs = extra_defs or []
     inc_dirs = [root / "classic" / "source", root / "overlay"]
+    if sys.platform == "win32":
+        inc_dirs.append(HERE / "host_posix")   # <unistd.h>
     src_p = tmpdir / f"{name}.c"
-    src_p.write_text(c_src, encoding="utf-8")
+    src_p.write_text(AC.lp64(c_src) if sys.platform == "win32" else c_src, encoding="utf-8")
     incs: list[str] = []
     for d in inc_dirs:
         incs.extend(["-I", str(d)])
     if use_win and llvm is not None:
         bc = tmpdir / f"{name}.bc"
+        # msvcrt.dll has the POSIX calls only with an underscore (a linked program gets the plain names from oldnames.lib)
+        posix = [f"-D{f}=_{f}" for f in ("open", "read", "write", "close")]
         subprocess.run([str(llvm / "clang.exe"), "--target=x86_64-pc-windows-msvc", "-O1", "-fno-builtin", "-w",
-                        *extra_defs, *incs, "-emit-llvm", "-c", str(src_p), "-o", str(bc)], check=True)
+                        *posix, *extra_defs, *incs, "-emit-llvm", "-c", str(src_p), "-o", str(bc)], check=True)
         r = subprocess.run([str(llvm / "lli.exe"), "--dlopen=msvcrt.dll", "--dlopen=kernel32.dll", str(bc)],
                            capture_output=True, text=True)
     else:
@@ -81,7 +88,8 @@ def run_c(root: pathlib.Path, tmpdir: pathlib.Path, name: str, c_src: str,
                         str(src_p), *libs, "-o", str(exe)], check=True)
         r = subprocess.run([str(exe)], capture_output=True, text=True)
     if r.returncode != 0:
-        sys.stderr.write(r.stdout[-4000:] + "\n" + r.stderr[-4000:] + "\n")
+        missing = re.search(r"Symbols not found: \[[^\]]*\]", r.stderr)   # lli: the harness lacks a function
+        sys.stderr.write(r.stdout[-4000:] + "\n" + (missing.group(0) if missing else r.stderr[-4000:]) + "\n")
         raise AssertionError(f"{name} failed with exit {r.returncode}")
     return r.stdout
 
@@ -112,8 +120,27 @@ def build_common_harness(root: pathlib.Path) -> tuple[str, dict[str, bool]]:
 
     ladder_vars = between(main_c, "#define S14_KEEP", "#ifndef LADDER_CALL")
     safe_refuse_fn = between(main_c, "static void safe_refuse(const char *why)",
-                             "static size_t safe_surface_stride(void)")
-    np_strike_slice = between(np_h, "static void np_strike_path(",
+                             "static size_t surface_stride_ex(int neo_floor)\n{")
+    # main.c state with its real initial values, the small helpers and the pure headers around the slices (as in
+    # test_auto_canvas); a release build here: the beta-default flags are off
+    cfg_struct = between(main_c, "typedef struct {\n    int framegen;", "static char g_title_id[16]")
+    vo_attr = re.search(r"^typedef struct \{[^{}]*\} VoAttr;$", main_c, re.M | re.S).group(0)
+    state = AC.decls(
+        main_c, "g_out_hz", "g_hw_flip_rate_applied", "g_ov_only", "g_boot_fg_off", "g_cls60_native", "g_handle", "g_mem_armed", "g_mem_stage", "g_mem_plan_str",
+        "g_sf_kb", "g_pro_cv_try", "g_pro_cls", "g_pro_cls_off", "g_ladder_cv_denied", "g_pro_cls_why", "g_pro_strike_kind",
+        "g_pro_cv_src", "g_pro_cv_struck", "g_pro_strike_why", "g_pro_cv_active", "g_pro_cv_good", "g_pro_cv_cleared",
+        "g_pro_gate_code", "g_pro_gate_said", "g_ladder_tag_last", "g_prof_fg_none", "g_st_fg_on", "g_hfr_60_regime",
+        "g_hfr_60_probe", "g_cv_np_scan", "g_np_mem", "g_ss_enabled", "g_ss_miss_new", "g_ss_memo_boot", "g_ss_refused",
+        "g_valve_work_yielded", "g_valve_flex_work", "g_np_slim", "g_classic_lean", "g_scan_lin", "g_fg_decided")
+    pro_state = between(main_c, "static volatile int g_pro_try __attribute__", '#include "post_budget.h"')
+    small_fns = (AC.fn(main_c, "static inline int hfr_allows_60fps_fg(void)") + "static int g_auto_route;\n" +
+                 AC.fn(main_c, "static inline int native60_blocks_fg(void)") + AC.fn(main_c, "static uint32_t tile_idx_now(void)") +
+                 between(main_c, "static int g_mid1080_on = 1;", "// generated frames can be written: the game still scans out") +
+                 AC.fn(main_c, "static int uncap_flip(void)") + "\n" + AC.fn(main_c, "static int32_t hfr_desired_flip_rate(void)"))
+    beta_flags = (between(main_c, "#ifndef VCFG_IS_BETA", "#endif") + "#endif\n" + between(main_c, "static const char *const k_beta_on[] = {", "/* beta heal core */") +
+                  between(main_c, "/* mem gate core */", "/* end mem gate core */") +
+                  between(main_c, "static int g_mem_flag[MEM_N];", "// small text file -> t"))
+    np_strike_slice = between(np_h, "static int mark_on_disk(",
                               "// plugin_load, before the canvas / classic choice:")
     np_step2_slice = between(main_c, "#ifdef VCFG_NETPOOL\nstatic int np_pool_present(void)",
                              "static void ladder_record_cv_shortfall(")
@@ -122,8 +149,10 @@ def build_common_harness(root: pathlib.Path) -> tuple[str, dict[str, bool]]:
     cfg_reload_fn = extract_fn(main_c, r"^static void cfg_reload_from_disk\(int force\)\n\{")
     tick_60 = between(main_c, "// 1.4: Auto-detect 60 fps games during warmup",
                       "        g_fps_win_t = now;")
-    ladder_part = between(main_c, "#define AUTO_CANVAS_FILE ",
-                          "// Shared FG context initializer")
+    ladder_part = AC.fn(main_c, "static int late60_can_start(void)") + AC.without(
+        between(main_c, "#define AUTO_CANVAS_FILE ", "// Shared FG context initializer"),
+        "static int camvec_scope_now(", "static void camvec_boot(void)", "static void prodiag_log_reg(",
+        "static void prodiag_log_frame120(", "static void prodiag_wd_poll(", "static int crash_rotate_stale(void)")
     vout_fn = extract_fn(main_c, r"^static void vout_fg_ctx_init\(uint32_t handle, int from_vout\)\n\{")
     late60_fn = extract_fn(main_c, r"^static void late60_flip_step\(uint32_t handle, int from_vout\)\n\{")
     gnm_hook_slice = between(main_c, "#ifdef VCFG_NETPOOL\n    // netpool: the frame-120 set-up",
@@ -132,8 +161,7 @@ def build_common_harness(root: pathlib.Path) -> tuple[str, dict[str, bool]]:
                               "    if (on_sub_hibernation_gate(vf + g_flips))")
     io_gate_enter = between(main_c, "        g_cc_io_wakes++;\n        busy = 0;\n",
                             "        if (g_lgq_r != g_lgq_w)")
-    boot_late60 = between(main_c, "        if (m == 8 && !g_bench_enabled && !g_canvas_mode)",
-                          "        if (g_canvas_mode) {")
+    boot_late60 = between(main_c, "        g_late60_done = 0;\n        g_late60_req = 0;", "        // GOVDEPTH (canvas_live.h")
     cv_decide_slice = between(cv_h, "#define CV_10BIT_FILE ", "/* end canvas_10bit */")
 
     io_fn = extract_fn(main_c, r"^static void \*io_thread\(void \*arg\)\n\{")
@@ -148,9 +176,9 @@ def build_common_harness(root: pathlib.Path) -> tuple[str, dict[str, bool]]:
                   if has_fg_note else "static void late60_note_good_fg_frame(void) {}\n")
 
     gnm_second = between(main_c, "                if (second_flip) {",
-                         "                if (!pace_pre) {")
+                         "                if (fr >= 0 && cv_built) free60_pace(")   # FREE60: in front of the pacers
     vout_second = between(main_c, "                if (second_flip) {\n                    if (hold_mid_us > 0)",
-                          "                if (!pace_pre) {\n                    if (g_cfg.fps_lock == 20) pace_hz(20);")
+                          "                if (fr >= 0 && cv_built) free60_pace(")
     has_gnm_fg_call = "late60_note_good_fg_frame();" in gnm_second
     has_vout_fg_call = "late60_note_good_fg_frame();" in vout_second
     has_atomic_req = "__atomic_exchange_n(&g_late60_req," in late60_fn
@@ -175,6 +203,8 @@ def build_common_harness(root: pathlib.Path) -> tuple[str, dict[str, bool]]:
 #include <pthread.h>
 #include <sched.h>
 #endif
+typedef int64_t vcfg_off64_t;
+#define off_t vcfg_off64_t
 #include "title_families.h"
 #include "pace_policy.h"
 #include "canvas_plan.h"
@@ -211,11 +241,8 @@ static void vn_host_send(const char *m) {{ (void)m; }}
 
 #define ASSERT(c) do {{ if (!(c)) {{ fprintf(stderr, "ASSERT FAILED line %d: %s\\n", __LINE__, #c); exit(1); }} }} while (0)
 
-typedef struct {{ uint32_t width, height, pitchInPixel, tilingMode, format; }} VoAttr;
-typedef struct {{
-    int framegen, mode, preset, sharpness, upscale, hud_protect, game_vectors, fps_lock, overlay,
-        menu_opacity, below30, shallow_queue, shave_mode, reg_mode, present_copy, pace_order, vout_path, audio_fix;
-}} fg_config_t;
+{vo_attr}
+{cfg_struct}
 
 /* Thread-safe virtual FS for host tests */
 typedef struct {{ char path[128]; char data[512]; int used; }} vfile_t;
@@ -334,7 +361,7 @@ static size_t g_sim_dm_total = 0x140000000ull;
 static size_t g_sim_dm_free  = 0x010000000ull;
 static size_t g_sim_flex_free = 0x04000000ull;
 static size_t g_sim_dm_used = 0, g_sim_flex_used = 0;
-static int g_fail_mbuf_alloc = 0;
+static int g_fail_mbuf_alloc = 0, g_fail_register = 0;
 static uint8_t g_arena[0x4000000];
 static size_t g_arena_off = 0;
 
@@ -357,6 +384,8 @@ static void lg(const char *fmt, ...) {{
     if (g_logn + k + 1 < sizeof(g_logbuf)) {{ memcpy(g_logbuf + g_logn, b, k); g_logn += k; g_logbuf[g_logn] = 0; }}
     __atomic_store_n(&g_log_lock, 0u, __ATOMIC_RELEASE);
 }}
+static int scePthreadGetthreadid(void) {{ return 2001; }}
+#include "own_alloc.h"
 static void np_logf(const char *fmt, ...) {{
     char b[512]; va_list ap; va_start(ap, fmt); vsnprintf(b, sizeof(b), fmt, ap); va_end(ap);
     lg("%s\\n", b);
@@ -365,7 +394,20 @@ static void np_logf(const char *fmt, ...) {{
 
 {cv_decide_slice}
 
+#include "ps4_stat.h"
+static int ps4_stat(const char *path, Ps4Stat *st) {{ memset(st, 0, sizeof(*st)); return vfs_find(path) ? 0 : -1; }}
+#define VCFG_TRACE_VERSION "2.37"   /* a release: no beta-default flags */
+static int g_beta_exp_off = 0;
+#include "fgpath.h"
+#include "prodiag.h"
+#include "late_tail.h"
+#include "busy_memo.h"
+#define MP_HOST_ONLY 1
+#include "sysflex.h"
+static uint64_t g_scan_lin_lo = 0, g_scan_lin_hi = 0;
+
 /* Engine globals matching main.c */
+{pro_state}
 static fg_config_t g_cfg, g_menu_edit;
 static char g_title_id[16] = "CUSA09171";
 static char g_inert_reason[80] = "";
@@ -381,8 +423,10 @@ static uint64_t g_buf[16];
 static int g_mbase = 0, g_nmid = 0, g_pcopy_avail = 0, g_pcopy_k = 1;
 static int32_t g_ext_attr_slot = -1;
 static int g_ext_nm = 0;
+static size_t g_ext_one = 0;
+static uint32_t g_late_w, g_late_h, g_late_pitch;
 static void *g_ext_va[8];
-static VoAttr g_attr = {{ 1920u, 1080u, 1920u, 0u, 0x80000000u }}, g_ext_attr;
+static VoAttr g_attr = {{ .width = 1920u, .height = 1080u, .pitchInPixel = 1920u, .format = 0x80000000u }}, g_ext_attr;
 static uint32_t g_osd_real_fps_x10 = 0, g_last_disk_hash = 0, g_dbg_alloc_fail = 0, g_dbg_allocs = 0;
 static uint32_t g_avail_reserve_n = 0, g_cv_boot_reserve_n = 0;
 static int g_mem_tight = 0, g_shave_n = 0, g_cv_reserve_off = 0, g_dm_no_flex = 0;
@@ -398,6 +442,27 @@ static void *g_dump_mem = 0;
 static uint32_t g_dump_req = 0, g_dump_frame = 0;
 static uint32_t g_gv_letters_base = 0;
 static volatile int g_mem_hibernating = 0;
+{state}
+static struct {{ int ladder, rate_changes; }} g_vs;   // the session summary (vcfg_session.h)
+static uint32_t fg_eff_mult_now(void) {{ return 2u; }}
+// the slot planner (feat120, flag file) is off here: test_slot_plan, test_cadence_table
+static int slotplan_on(void) {{ return 0; }}
+{small_fns}
+{beta_flags}
+static int g_ss_held = 0, g_np_slim_own_flex = 0, g_scan_ex = 0, g_valve_flex_on = 0;
+static uint64_t g_freq = 1000000ull, g_t0 = 0;
+#define beta_exp_io_tick(now, flips) ((void)0)       // BETAHEAL: test_beta_heal
+{AC.fn(main_c, "static int classic_memo_res_stale(")}
+{AC.fn(main_c, "static int classic_memo_hdr_stale(")}
+{AC.fn((root / "classic" / "source" / "debug_hooks.h").read_text(encoding="utf-8"), "static inline int __attribute__((unused)) cv_classic_title(void)")}
+static int fg_forced(void) {{ return 0; }}           // FORCEFG (force_fg = 0): test_forcefg
+static int lock_keeps60(uint32_t b) {{ return 0; }}
+static void lock60_sync(void) {{}}
+static void forcefg_fg60_seen(int base, uint32_t sm, uint32_t raw, double rfps, uint32_t n) {{}}
+static int np_loader_gone(void) {{ return 0; }}
+static int crash_rotate_stale(void) {{ return 1; }}
+static void prodiag_log_frame120(uint32_t handle) {{ (void)handle; }}
+static void beta_ini_commit(const fg_config_t *c) {{ (void)c; }}   // BETADEF: post_budget / late_tail / fade_hi, not here
 
 typedef struct {{ volatile int st; int on, forced; size_t size; char title[16]; uint64_t base; }} np_state_t;
 enum {{ NP_OFF = 0, NP_WAIT = 1, NP_READY = 2, NP_FAIL = 3 }};
@@ -431,7 +496,10 @@ static void *alloc_dm_range(long s, long e, size_t len, size_t align, int type, 
 }}
 static void *alloc_mbufs(size_t need) {{
     if (g_fail_mbuf_alloc) return NULL;
-    return alloc_dm_range(0, (long)g_sim_dm_total, need, 0x200000u, 3, &g_pre_mem_phys);
+    long ph = 0;
+    void *m = alloc_dm_range(0, (long)g_sim_dm_total, need, 0x200000u, 3, &ph);
+    if (m && !g_pre_mem) {{ g_pre_mem = m; g_pre_size = need; g_pre_mem_phys = ph; }}   /* as main.c: a refusal releases it */
+    return m;
 }}
 static void *alloc_flex_gpu(size_t len, size_t align) {{
     (void)align;
@@ -486,8 +554,35 @@ static void canvas_close(void) {{
     g_cv_np = 0;
 }}
 static int canvas_ring_listed(void) {{ return 0; }}
+static int canvas_ring_ok(void) {{ return 0; }}
+static int np_720_flag(void) {{ return 0; }}
+static int scan_lin_want(void) {{ return 0; }}
+static size_t scan_surface_stride(void) {{ return 0x7F8000u; }}
+static size_t scan_margin(void) {{ return 0x400000u; }}
+static void scan_lin_attr(VoAttr *a) {{ (void)a; }}
+// scanout_share (test_scanout_share, test_auto_canvas): off here
+static int ss_on_refuse(const char *why) {{ (void)why; return 0; }}
+static int ss_memo_read(void) {{ return 0; }}
+static int cr_on_refuse(const char *why) {{ (void)why; return 0; }}   /* its own test: test_canvas_reserve.py */
+static int cr_read(void) {{ return 0; }}
+static int ss_want(int en, int cv, int memo, int bench, int shave, int reg, int fail, int neo) {{ return 0; }}
+static void ss_miss_drop(void) {{}}
+// beta21 placement: no sysflex pool on this console
+{AC.define_line((root / "classic" / "source" / "sysflex.h").read_text(encoding="utf-8"), "SFP_BYTES")}
+static struct {{ int src, own, physhm_after, tried; }} g_sfp;
+static void own_unused(void) {{}}
+static int sfp_slow_asked(void) {{ return 0; }}
+static int own_marked(void) {{ return 0; }}
+static size_t np_flex_avail(void) {{ return 0; }}
+static int sfp_ok_read(void) {{ return 0; }}
+static size_t sfp_avail(void) {{ return 0; }}
+static void *sfp_thread(void *arg) {{ return arg; }}
+static void *(*g_np_thread_fn)(void *);
+#define NP_SCAN_REFUSED LOG_DIR "/netpool_scan.refused"
+static int np_scan_refused_write(int32_t rc) {{ (void)rc; return 0; }}
 static int canvas_720_flag(void) {{ return 0; }}
 static int canvas_pcl_flag(void) {{ return 0; }}
+static size_t surface_stride_ex(int neo_floor) {{ (void)neo_floor; return 0x7F8000u; }}
 static size_t safe_surface_stride(void) {{ return 0x7F8000u; }}
 static size_t cv_pool_need(void) {{
     if (g_cv_lite == 1) return CV_LITE_POOL_RING;
@@ -516,6 +611,11 @@ static int canvas_np_choose(size_t one) {{
 static void canvas_np_report(size_t one, int nm) {{ (void)one; (void)nm; }}
 
 {np_strike_slice}
+// pool_fallback and hfr60_tier (feat120) are off here; they have their own suites
+static int g_np_fb = 0;
+static int np_lost(void) {{ return 0; }}
+static void np_rearm(void) {{}}
+static volatile int cv_gov_hfr60_on;
 
 static void np_start(void) {{
     g_np_starts++;
@@ -545,6 +645,7 @@ static void gv_set_display(const uint64_t *b, int n, uint32_t w, uint32_t h) {{ 
 static void gv_start(int on) {{ if (on) g_sim_gv_starts++; }}
 static void io_start(void) {{ g_sim_io_starts++; }}
 static void mon_start(void) {{ g_sim_mon_starts++; io_start(); }}
+static void menu_start(void) {{}}   /* MENU: the pad and the io thread of every start (test_menu_always.py) */
 #define LADDER_IO_START() io_start()
 #define LADDER_CALL(x) x
 
@@ -565,7 +666,7 @@ static int32_t sim_RegisterBuffers(int32_t h, int32_t start, void *const *addrs,
     __atomic_add_fetch(&g_reg_calls, 1, __ATOMIC_RELAXED);
     g_last_reg_base = start;
     g_last_reg_nm = num;
-    return 1;
+    return g_fail_register ? (int32_t)0x80290010 : 1;
 }}
 static int32_t sceVideoOutUnregisterBuffers(int32_t h, int32_t idx) {{ (void)h; (void)idx; g_unreg_calls++; return 0; }}
 static int32_t sim_SetFlipRate(int32_t h, int32_t rate) {{ (void)h; (void)rate; return 0; }}
@@ -583,6 +684,7 @@ static void flush_map_run(void) {{
 static void crash_load_modules(void) {{ ASSERT(!g_late60_active); }}
 static void crash_handlers_install(void) {{ ASSERT(!g_late60_active); }}
 static void safe_marker(int st) {{ (void)st; ASSERT(!g_late60_active); }}
+static void safe_arrived(void) {{ ASSERT(!g_late60_active); }}
 static void safe_state_write(int st) {{ (void)st; g_safe_state_writes++; }}
 static void tile_load(void) {{}}
 static void save_adapt_ini(void) {{}}
@@ -618,6 +720,7 @@ static void cfg_apply_live(const fg_config_t *c, const char *reason) {{
 {cfg_reload_fn}
 {np_step2_slice}
 {safe_slice}
+{AC.fn(main_c, "static int late60_fallback_write(")}
 {ladder_part}
 {vout_fn}
 {late60_fn}
@@ -625,6 +728,7 @@ static void cfg_apply_live(const fg_config_t *c, const char *reason) {{
 
 static void sim_tick_win(uint32_t n, uint32_t sm_rfps, uint32_t handle) {{
     double rfps = (double)sm_rfps / 10.0;
+    uint32_t cur_rfps = sm_rfps;
     g_sim_now += 500000ull;
     uint64_t now = g_sim_now, g_fps_win_t = 0;
     (void)g_fps_win_t;
@@ -709,7 +813,7 @@ static void reset_session(const char *title, uint32_t fmt, uint32_t dfmt, size_t
     g_ladder_memo_boot = 0; g_ladder_wrote_memo = 0; g_ladder_memo_line[0] = 0;
     g_auto_np_tried = 0; g_auto_np_waiting = 0;
     g_ladder_notified = 0; g_ladder_inert_ik = -1;
-    g_ladder_native60 = 0; g_ladder_60to30_logged = 0;
+    g_ladder_native60 = 0; g_ladder_60to30_logged = 0; g_auto_route = 1;
     g_late60_flag = 0; g_late60_done = 0; g_late60_req = 0; g_late60_active = 0; g_io_gate = 0;
     g_cv_lite = 0; g_cv_720 = 0; g_cv_np = 0; g_np_work = 0; g_np_deferred = 0;
     g_np_hold_t0 = 0; g_np_hold_over = 0;
@@ -730,15 +834,21 @@ static void reset_session(const char *title, uint32_t fmt, uint32_t dfmt, size_t
     g_inert_reason[0] = 0;
     g_logn = 0; g_logbuf[0] = 0; g_stage_lines = 0;
 
+    g_late60_fallback = late60_fallback_write;   /* plugin_load (BETAFIX4 A) */
     /* Execute real plugin_load late60 flag read snippet */
-    int m = 8, has_memo = 0;
-    (void)has_memo;
+    int m = 8;
     int stages_before = g_stage_lines;
     {{
 {boot_late60}
     }}
-    if (!vfs_find(LATE60_FILE) && !classic_boot) {{
-        ASSERT(g_stage_lines == stages_before);   /* 0 extra STAGE lines when flag file is absent */
+    if (!vfs_find(LATE60_FILE)) {{
+        /* no flag file: the late start is on by default on a base PS4 canvas start since a075daa (it was off, with
+           no STAGE line, before); a classic start has none and says nothing */
+        char sp[96];
+        snprintf(sp, sizeof(sp), LOG_DIR "/late60-%s.strike", g_title_id);
+        int want = classic_boot || late60_strike_read() == 2 || vfs_find(AUTO_CANVAS_FILE) ? LATE60_OFF : LATE60_DEFAULT;
+        ASSERT(g_late60_flag == want);
+        if (classic_boot) ASSERT(g_stage_lines == stages_before);
     }}
 }}
 """
@@ -764,7 +874,7 @@ def test_1_late60_ladder_and_guards(root: pathlib.Path, tmpdir: pathlib.Path) ->
     c_src = c_prefix + """
 int main(void) {
     /* 1. Flag token parser (late60_decide) */
-    ASSERT(late60_decide(NULL, "CUSA09171") == 0);
+    ASSERT(late60_decide(NULL, "CUSA09171") == LATE60_DEFAULT);   /* no file: on by default since a075daa */
     ASSERT(late60_decide("", "CUSA09171") == 1);
     ASSERT(late60_decide("   # comment only\\n  ; second comment\\n", "CUSA09171") == 1);
     ASSERT(late60_decide("0\\n", "CUSA09171") == 0);
@@ -777,8 +887,9 @@ int main(void) {
     ASSERT(late60_decide("CUSA00411, CUSA09171\\n", "CUSA09171") == 1);
     ASSERT(late60_decide("CUSA08532\\n", "CUSA08519") == 1);   /* regional family match */
 
-    /* 2. Default (no /data/bb_probe/late60): 60->30 stays native_60fps byte-for-byte */
+    /* 2. Switched off ('0' in /data/bb_probe/late60): 60->30 stays native_60fps */
     vfs_clear();
+    vfs_set(LATE60_FILE, "0");
     reset_session("CUSA09171", 0x88000000u, 9u, 0x10000000ull, 0);
     ASSERT(g_late60_flag == 0);
     g_flips = 100; sim_tick_win(100, 599u, 1u);
@@ -789,6 +900,20 @@ int main(void) {
     sim_gnm_flip_hook(1u);
     ASSERT(g_inject_on == 0 && g_reg_calls == 0 && g_sim_scan_stops == 0 && g_sim_dm_used == 0);
     ASSERT(strstr(g_logbuf, "late canvas start disabled") != NULL);
+
+    /* 2b. No file: the default late start, only for what the canvas takes (base PS4, 1920x1080, SDR): 1280x720 never */
+    for (int hd = 0; hd < 2; hd++) {
+        vfs_clear();
+        reset_session("CUSA09171", 0x80000000u, 10u, 0x10000000ull, 0);
+        if (!hd) { g_bw = 1280u; g_bh = 720u; g_pitch = 1280u; }
+        g_flips = 100; sim_tick_win(100, 599u, 1u);
+        g_flips = 120; sim_gnm_flip_hook(1u);
+        sim_sustained_30_wins(&g_flips, 327u, 1u, 16);
+        ASSERT(g_late60_req == hd);
+        sim_gnm_flip_hook(1u);
+        ASSERT(g_inject_on == (hd ? 8 : 0) && g_reg_calls == hd && g_sim_scan_stops == hd);
+        ASSERT((strstr(g_logbuf, "late canvas skipped: outside the default") != NULL) == !hd);
+    }
 
     /* 3. CUSA09171 with /data/bb_probe/late60: 59.9 fps menu -> dip ignored -> >=8s 32.7 fps -> Step 3 canvas_10bit */
     vfs_clear();
@@ -870,7 +995,8 @@ int main(void) {
     ASSERT(g_late60_active == 0 && g_inject_on == 0 && g_reg_calls == 0 && g_memo_writes == 0);
     ASSERT(g_sim_scan_only == 1 && g_sim_dm_used == 0);
 
-    /* 6. Late canvas failure (CANVAS LOWMEM without pool & CANVAS HDR PQ): NO classic-.auto, Step 5 scan-only */
+    /* 6. Late canvas failure. CANVAS LOWMEM without a pool: classic-<CUSA>.auto for the next start since 5a726a8
+       (BETAFIX4 A, late60_fallback_write; before: no memo), native + scan-only in this one. CANVAS HDR PQ: no memo */
     vfs_clear();
     vfs_set(LATE60_FILE, "");   /* empty file = enabled for all */
     reset_session("CUSA09171", 0x80000000u, 10u, 0x00400000ull /* 4 MB DM, no pool */, 0);
@@ -879,18 +1005,23 @@ int main(void) {
     g_flips = 120; sim_gnm_flip_hook(1u);
     sim_sustained_30_wins(&g_flips, 300u, 1u, 16);
     sim_gnm_flip_hook(1u);
-    ASSERT(g_inject_on == 0 && g_reg_calls == 0 && g_memo_writes == 0 && g_ladder_wrote_memo == 0);
-    ASSERT(vfs_find(LOG_DIR "/classic-CUSA09171.auto") == NULL);
+    ASSERT(g_inject_on == 0 && g_reg_calls == 0 && g_memo_writes == 1 && g_ladder_wrote_memo == 0);
+    ASSERT(vfs_find(LOG_DIR "/classic-CUSA09171.auto") != NULL);
     ASSERT(g_sim_scan_only == 1 && g_sim_dm_used == 0 && g_sim_flex_used == 0);
     ASSERT(strstr(g_logbuf, "LADDER step 5 (scan_only)") != NULL);
     {
         char nm[160] = {0};
         g_sim_now += 4000000ull;
-        /* Pop frame-120 VN_LADDER_NATIVE_60 first, then verify VN_LADDER_SCAN_ONLY carries shortfall MB */
+        /* Pop frame-120 VN_LADDER_NATIVE_60 first, then the refusal: its shortfall in MB and what the player can do */
         ASSERT(vn_io_tick(g_sim_now, nm, sizeof(nm)) == 1);
-        g_sim_now += 4000000ull;
-        ASSERT(vn_io_tick(g_sim_now, nm, sizeof(nm)) == 1);
-        ASSERT(strstr(nm, "VCFG: мало памяти (-") != NULL);
+        int seen = 0;
+        for (int k = 0; k < 4; k++) {
+            g_sim_now += 4000000ull;
+            nm[0] = 0;
+            if (vn_io_tick(g_sim_now, nm, sizeof(nm)) == 1) fprintf(stderr, "NOTE %s|\\n", nm);
+            seen += strstr(nm, "VCFG: canvas short ") && strstr(nm, " MB - restart the game for FG (classic 2.36)");
+        }
+        ASSERT(seen == 1);
     }
     g_sim_flex_free = 0x04000000ull;
 
@@ -906,7 +1037,7 @@ int main(void) {
     ASSERT(vfs_find(LOG_DIR "/classic-CUSA09171.auto") == NULL);
     ASSERT(strstr(g_logbuf, "LADDER step 5 (scan_only)") != NULL);
 
-    /* 7. fps_lock=60 honored & classic boot (CUSA10249, g_mbuf_state==1) 100% untouched */
+    /* 7. LOCK60: fps_lock=60, the default, gets the late start as every lock & classic boot (CUSA10249, g_mbuf_state==1) 100% untouched */
     vfs_clear();
     vfs_set(LATE60_FILE, "1");
     vfs_set(LOG_DIR "/config.ini", "fps_lock=60\\n");
@@ -914,8 +1045,9 @@ int main(void) {
     g_flips = 100; sim_tick_win(100, 600u, 1u);
     g_flips = 120; sim_gnm_flip_hook(1u);
     sim_sustained_30_wins(&g_flips, 300u, 1u, 16);
+    ASSERT(g_late60_req == 1);
     sim_gnm_flip_hook(1u);
-    ASSERT(g_late60_req == 0 && g_inject_on == 0 && g_reg_calls == 0);
+    ASSERT(g_inject_on == 8 && g_reg_calls == 1);
 
     /* Classic boot (CUSA10249 without netpool: g_ladder_classic_boot=1, g_canvas_mode=0, g_mbuf_state=1) */
     vfs_clear();
@@ -1045,6 +1177,7 @@ volatile int g_gv_cal_winner = -1, g_gv_cal_locked = 0;
 #include "pm4scan.c"
 #include "gvcal.c"
 #include "gvwide.c"
+#include "camcb.c"
 #define PROF_HOST 1
 #include "profile.c"
 #include "profile_pairs.c"
@@ -1216,9 +1349,20 @@ static int check_item2_strike_crash_loop_guard(void) {{
     CHECK_ITEM(g_reg_saw_strike == 1, 2, "late60-<CUSA>.strike was NOT written before RegisterBuffers / activation");
     CHECK_ITEM(vfs_find(strike_p) != NULL, 2, "late60-<CUSA>.strike missing right after activation");
 
-    /* 2b: Simulate crash at FG frame 100 (before 600 good FG frames): strike remains -> next plugin_load disables late60 + STAGE reason */
+    /* 2b: the start ends at FG frame 100 (before 600 good FG frames) without a crash report, as when the player closes the
+       game: the strike remains, the next start tries once more; the same again -> late60 off + STAGE reason. (Until
+       24.12.2026 one such end was enough: a quit in the first ~20 s turned late60 off for the version.) */
     for (int f = 0; f < 100; f++) late60_note_good_fg_frame();
     CHECK_ITEM(vfs_find(strike_p) != NULL, 2, "late60-<CUSA>.strike removed too early at 100 FG frames");
+    CHECK_ITEM(late60_strike_read() == 1, 2, "the first start must write count 1");
+    reset_session("CUSA09171", 0x88000000u, 9u, 0x10000000ull, 0);
+    CHECK_ITEM(g_late60_flag != LATE60_OFF, 2, "one quiet end turned late60 off");
+    g_flips = 100; sim_tick_win(100, 599u, 1u);
+    g_flips = 120; sim_gnm_flip_hook(1u);
+    sim_sustained_30_wins(&g_flips, 327u, 1u, 16);
+    sim_gnm_flip_hook(1u);
+    CHECK_ITEM(g_inject_on == 8 && late60_strike_read() == 2, 2, "the second try must run and write count 2");
+    for (int f = 0; f < 100; f++) late60_note_good_fg_frame();
 
     /* Relaunch WITHOUT clearing VFS: strike is present */
     reset_session("CUSA09171", 0x88000000u, 9u, 0x10000000ull, 0);
@@ -1329,7 +1473,9 @@ static int check_item3_atomic_req_two_threads(void) {{
 static int check_item4_late_netpool_refuse_no_nopool(void) {{
     const char *nopool_p = NP_DIR "/netpool-CUSA09171.nopool";
 
-    /* 4a: Late60 Step 2 netpool armed -> pool fails (NP_FAIL -> CANVAS LOWMEM) -> NO .nopool written */
+    /* 4a: Late60 Step 2 netpool armed -> pool fails (NP_FAIL -> CANVAS LOWMEM): since 5a726a8 (BETAFIX4 A) the late
+       memory refusal writes the frame-120 fallback itself: classic-<CUSA>.auto and .nopool with its own reason, never
+       the .nopool of safe_refuse */
     vfs_clear();
     vfs_set(LATE60_FILE, "CUSA09171\\n");
     vfs_set(NP_DIR "/physhm-d.ready", "1");
@@ -1344,9 +1490,13 @@ static int check_item4_late_netpool_refuse_no_nopool(void) {{
     g_np.st = NP_FAIL;
     g_flips++; sim_gnm_flip_hook(1u);
     CHECK_ITEM(g_late60_active == 0 && g_inject_on == 0, 4, "expected late60 refusal after NP_FAIL");
-    CHECK_ITEM(vfs_find(nopool_p) == NULL, 4, "safe_refuse wrote netpool-<CUSA>.nopool during late60 NP_FAIL refusal");
+    CHECK_ITEM(vfs_find(nopool_p) != NULL && strstr(vfs_find(nopool_p)->data, GBM_LATE_WHY) != NULL &&
+               vfs_find(LOG_DIR "/classic-CUSA09171.auto") != NULL,
+               4, "late60 LOWMEM: expected classic-<CUSA>.auto + netpool-<CUSA>.nopool (LATE60 LOWMEM)");
 
-    /* 4b: Late60 Step 2 netpool armed -> NP_READY, but alloc_mbufs fails (NO DISPLAY MEM) -> NO .nopool written */
+    /* 4b: Late60 Step 2 netpool armed -> NP_READY, but alloc_mbufs fails (NO DISPLAY MEM, a memory refusal too: as 4a),
+       or VideoOut refuses the late group (no memory lesson: safe_refuse writes no .nopool under late60) */
+    for (int reg = 0; reg < 2; reg++) {{
     vfs_clear();
     vfs_set(LATE60_FILE, "CUSA09171\\n");
     vfs_set(NP_DIR "/physhm-d.ready", "1");
@@ -1357,10 +1507,16 @@ static int check_item4_late_netpool_refuse_no_nopool(void) {{
     sim_sustained_30_wins(&g_flips, 300u, 1u, 16);
     sim_gnm_flip_hook(1u);
     g_np.st = NP_READY; g_np.size = 0x2000000u; g_np.base = (uint64_t)(uintptr_t)sim_bump(0x100000u);
-    g_fail_mbuf_alloc = 1;
+    g_fail_mbuf_alloc = !reg;
+    g_fail_register = reg;
     g_flips++; sim_gnm_flip_hook(1u);
-    CHECK_ITEM(g_late60_active == 0 && g_inject_on == 0, 4, "expected late60 refusal on NO DISPLAY MEM");
-    CHECK_ITEM(vfs_find(nopool_p) == NULL, 4, "safe_refuse wrote netpool-<CUSA>.nopool during late60 NO DISPLAY MEM refusal");
+    g_fail_register = 0;
+    CHECK_ITEM(g_late60_active == 0 && g_inject_on == 0 && g_sim_dm_used == 0, 4, "expected late60 refusal on NO DISPLAY MEM / REGISTER");
+    CHECK_ITEM(strstr(g_logbuf, reg ? "REGISTER FAILED" : "NO DISPLAY MEM") != NULL, 4, "another refusal than the one meant");
+    CHECK_ITEM(reg ? vfs_find(nopool_p) == NULL
+                   : (vfs_find(nopool_p) != NULL && strstr(vfs_find(nopool_p)->data, GBM_LATE_WHY) != NULL),
+               4, "late60 refusal wrote the wrong netpool-<CUSA>.nopool");
+    }}
 
     /* 4c: Normal frame-120 (g_late60_active == 0) Step 2 netpool failure STILL writes .nopool! */
     vfs_clear();
@@ -1402,7 +1558,7 @@ def test_4_late60c_items_1_to_3(root: pathlib.Path, tmpdir: pathlib.Path) -> Non
     hooks_decls = between(hooks_h, "#define SHAVE_MAX ", "// ---- Lock-free API flight ring buffer")
     alloc_hook_fn = extract_fn(hooks_h, r"^int32_t sceKernelAllocateDirectMemory_hook\(")
     main_alloc_hook_fn = extract_fn(hooks_h, r"^int32_t sceKernelAllocateMainDirectMemory_hook\(")
-    valve_fn = extract_fn(hooks_h, r"^static void valve_hibernate_and_drain_gpu\(void\)\n\{")
+    valve_fn = between(hooks_h, "static int fg_gpu_done(void)", "// The history buffer is read and written by every classic FG frame")
     batch_slice = between(hooks_h, "typedef struct {\n    void *start;",
                           "static Detour Detour_sceKernelVirtualQuery;")
 
@@ -1428,7 +1584,6 @@ static void *vcfg_hook_install(Detour *d, uint64_t fn_ptr, void *hk, const char 
 static void Detour_RestoreFunction(Detour *d) {{
     if (d) {{ d->HookPtr = NULL; d->StubPtr = NULL; }}
 }}
-static int scePthreadGetthreadid(void) {{ return 2001; }}
 static int g_in_batch_tids[16];
 static int tid_guard_active(volatile int *arr, int tid) {{
     for (int i = 0; i < 16; i++) if (arr[i] == tid) return 1;
@@ -1487,8 +1642,11 @@ static int32_t sceKernelMapNamedFlexibleMemory(void **addr, size_t len, int32_t 
 }}
 
 /* Globals/stubs referenced by real AllocateDirectMemory_hook & handle_game_batch_map */
-static volatile int g_own_alloc = 0;
 static int g_gpu_state = 0;
+static volatile uint32_t g_c01967_cache_skips = 0;
+{AC.fn(hooks_h, "static int c01967_cache_probe_req(")}
+static void shave_alias_guard(long phys, size_t len) {{ (void)phys; (void)len; }}   // test_shave_alias
+static int crisis_release_mid_reserve(void) {{ return 0; }}                         // no registered reserve here (test_real_traces)
 static volatile uint32_t g_mem_hibernate_count = 0;
 static size_t dm_avail_range(long s, long e, size_t align, off_t *start_out) {{
     (void)s; (void)e;
@@ -1496,6 +1654,7 @@ static size_t dm_avail_range(long s, long e, size_t align, off_t *start_out) {{
     return dm_avail(align);
 }}
 static void claim_late_pre_mem_8mb(long s, long e) {{ (void)s; (void)e; }}
+static int reserve8_no_use(size_t dm_sz) {{ (void)dm_sz; return 0; }}
 static int yield_early_dm_in_range(long s, long e, size_t a) {{ (void)s; (void)e; (void)a; return 0; }}
 static int relocate_early_mem_outside(long s, long e) {{ (void)s; (void)e; return 0; }}
 static void shrink_early_mem_to(size_t keep) {{ (void)keep; }}
@@ -1505,9 +1664,14 @@ static int32_t map_shaved_flex_tail(void *w, size_t t, long c, int p, int ty, ui
     (void)w; (void)t; (void)c; (void)p; (void)ty; (void)vs; (void)ve; (void)ap; return -1;
 }}
 static int32_t map_flex_at_va(void *w, size_t l, int p) {{ (void)w; (void)l; (void)p; return -1; }}
+static int32_t map_flex_aligned(void **a, void *w, size_t l, int p, int f, size_t al) {{ (void)a; (void)w; (void)l; (void)p; (void)f; (void)al; return -1; }}
+static int32_t shave_undo_at_boot(void *se) {{ (void)se; return -1; }}
+static int32_t sceKernelMunmap(void *a, size_t l) {{ (void)a; (void)l; return 0; }}
+static void forget_flex_vmaps(uintptr_t vs, uintptr_t ve) {{ (void)vs; (void)ve; }}
 static void record_flex_vmap_ex(void *v, size_t l, long p, int pr, int t, uintptr_t vs, uintptr_t ve, long ap) {{
     (void)v; (void)l; (void)p; (void)pr; (void)t; (void)vs; (void)ve; (void)ap;
 }}
+static int mlr_free(const char *why) {{ (void)why; return 0; }}   /* X3 RESERVE: none here */
 static int32_t shave_game_alloc(long s, long e, size_t len, size_t align, int type, long *phys, int bp, int dp) {{
     (void)s; (void)e; (void)len; (void)align; (void)type; (void)phys; (void)bp; (void)dp;
     return (int32_t)0x80020023u;
@@ -1521,7 +1685,11 @@ static int32_t shave_game_alloc(long s, long e, size_t len, size_t align, int ty
 #define g_cv_reserve_off g_hooks_dup_cv_reserve_off
 #define cusa10249_audio_fix hooks_dup_cusa10249_audio_fix
 #define is_cusa06782 hooks_dup_is_cusa06782
+#define cv_classic_title hooks_dup_cv_classic_title
+#define g_ss_held hooks_dup_ss_held
 {hooks_decls}
+#undef g_ss_held
+#undef cv_classic_title
 #undef is_cusa06782
 #undef cusa10249_audio_fix
 #undef g_cv_reserve_off
@@ -1918,11 +2086,13 @@ static int check_late60d_block1b_no_self_sabotage(void) {{
     return 1;
 }}
 
-/* Bitwise no-flag equivalence check: without /data/bb_probe/late60, 0 extra hooks, 0 alloc timestamps, 0 extra STAGE lines */
+/* The kill switch ('0' in /data/bb_probe/late60; no file meant off until a075daa made it the default): 0 extra hooks,
+   0 alloc timestamps, 0 extra STAGE lines */
 static int check_late60c_no_flag_equivalence(void) {{
     vfs_clear();
+    vfs_set(LATE60_FILE, "0");
     reset_suite4("CUSA09171", 0x80000000u, 10u, 0x10000000ull, 0);
-    CHECK_C(g_late60_flag == 0 && g_vcfg_hook_installs == 0, 0, "installed extra hooks when late60 flag is absent");
+    CHECK_C(g_late60_flag == 0 && g_vcfg_hook_installs == 0, 0, "installed extra hooks when late60 is switched off");
     long phys = 0;
     sceKernelAllocateDirectMemory_hook(0, (long)g_sim_dm_total, 0x400000u, 0x200000u, 3, &phys);
     OrbisBatchMapEntry be;
@@ -1945,7 +2115,7 @@ static int check_late60c_no_flag_equivalence(void) {{
         sim_gnm_flip_hook(1u);
     }}
     CHECK_C(g_stage_lines == stages_at_120 && g_inject_on == 0 && g_late60_req == 0 && g_late60_done == 0,
-            0, "behavior without late60 flag diverged from 0f99b03");
+            0, "late60 switched off, but the 60 -> 30 drop did something");
     return 1;
 }}
 

@@ -19,10 +19,10 @@ fill_table8_wh of fg8_table.h and the gv.c slices of test_keepvec / test_gpu_gov
      alternating parity; every tier entry (first frame, cold frame) clears the field history (V3 .. misc) by a DMA fill
      before pyr8, warm frames do not; depth_near keeps the depth plausibility check going (cv_zok_seq advances);
      gv_mvfg_note_motion is fed from the 2.36 statistics (dominant motion / foreground blocks) on non-repeat frames.
-  5. governor: 2.36 frames are sampled (route 0); its ladder there is 2.36 (FULL) -> CHEAP -> (OFF at 60 fps), never
-     LITE; route 1 and the tier off keep FULL -> LITE -> CHEAP; a late window on the tier is measured first (one window
-     without FG): our cost -> own-flow CHEAP (judged), the game's own load -> the tier stays; a probe from CHEAP goes
-     back to the tier; 4 gpu_busy_skips on the tier -> CHEAP.
+  5. governor: 2.36 frames are sampled (route 0); its ladder there is 2.36 (FULL) -> LITE -> (OFF at 60 fps), as on route 1 and with
+     the tier off (NOCHEAP, ONETIER); a late window on the tier is measured first (one window without FG): our cost -> own-flow
+     LITE (judged), the game's own load -> the tier stays; a probe from LITE goes back to the tier; 4 gpu_busy_skips on the
+     tier -> LITE.
   6. egomo: an unconfirmed egomo check slice between 2.36 frames is warm (no copy-B: t[60] = t[61] = 0, t[62] refreshes
      encode + zero_evidence), so its samples are judged; the next frame is the tier again.
   7. vector title: the vector order while trusted, never the tier; vectors lost -> the tier at once; vectors back ->
@@ -88,9 +88,11 @@ sys.path.insert(0, str(HERE))
 import test_keepvec as KV  # noqa: E402
 import test_gpu_governor as GOV  # noqa: E402
 
-FLOW8_SHA_59459D3 = "251aba87383816a5d9a6bba6857c12e61aeeda40478206e1733f0d5c0323f148"
-# c236fix: every shader array of shaders.h at 43b78d6 (the classic set), unchanged; only tr8 / warp8t are added
-SHADERS_43B78D6_SHA = "d6b7e7afcf0c89834f37e7aeddcff9ca1c48b93e5b72113af2b11f1e8c9992c1"
+FLOW8_SHA_59459D3 = "5998f8d8b5744374f1402bbb742be95cbd658d58679d64d411b43c37518f491b"
+# c236fix: every shader array of shaders.h at 43b78d6 (the classic set), unchanged; only tr8 / warp8t are added.
+# beta21 #35: me1 gains the fade_hi branch (consts.flags bit 13, off unless the option sets it), so the pin moves.
+# 24.12: osd8 takes its step in sixtieths (test_osd_fit), nothing else changed: the pin moves.
+SHADERS_43B78D6_SHA = "377ca1535af01e4c618ab60b566d1cb318f347880f0325fd21078950822f0a95"
 WORK = 0x583000   # CV_C236_WORK_BYTES: ..., the pm8 map, ORDGPU code (80 KB), fields, events / order map, 2 L3 + 2 L2 slots, A3 state
 
 C236_PRE = r"""
@@ -544,21 +546,44 @@ static void check_c236_frame(int expect_rcas, int expect_cold, int expect_rep)
     check_c236_frame_f(expect_rcas, expect_cold, expect_rep, expect_cold);
 }
 
+/* main.c: the pick (the text of main.c: engine_pick) */
+static int want_l3_for(int fv) { return @WANT_L3@; }
+
+/* FREE60: a frame without a generated one: the tier's passes up to its last map, no wait for a buffer, nothing that writes one; the next pair goes on */
+static void test_keep_only(void)
+{
+    arm_ownflow();
+    cv_gov_reset(); canvas_forget_pool(); g_cv_c236 = 1; expect_tr = 2; __atomic_store_n(&cv_c236_tr, 2u, __ATOMIC_RELEASE);
+    ASSERT(cv_c236_alloc("the canvas set-up") == 1);
+    st_gmx = 7u; st_rcas = 1u;
+    for (int i = 0; i < 4; i++) run_one(33367u, 3000u, 8000u, 0.f);
+    walk(dcb, last_n);
+    static Disp pair[64];
+    uint32_t n = dn, waits = 0, k = 0;
+    memcpy(pair, dl, sizeof(pair));
+    ASSERT(cv_pend_c236 == 1u && cv_moved_seq == last_seq && cv_moved > .069f && cv_moved < .071f);
+    cv_fill60 = 1u;
+    for (int f = 0; f < 4; f++) {
+        cv_keep_only = f != 2;
+        ASSERT(run_one(f == 2 ? 33367u : 16683u, 2000u, 8000u, 0.f) && cv_pend_c236 == 1u && !((uint32_t *)(cv_ctl + last_slot * CV_SLOT_BYTES))[61]);
+        walk(dcb, last_n);
+        if (!cv_keep_only) { check_c236_frame(1, 0, 0); continue; }
+        waits = k = 0;
+        for (uint32_t i = 0; i < n; i++) {   /* the pair's list without the wait and what follows phase8 up to retain_b */
+            int out = pair[i].wait || pair[i].code == (uint64_t)(uintptr_t)cv_c236_work + CV_C236_W8T_AT || pair[i].code == sh(5u) || pair[i].code == sh(14u);
+            waits += out;
+            if (!out) { ASSERT(k < dn && !dl[k].wait && dl[k].code == pair[i].code && dl[k].gx == pair[i].gx); k++; }
+        }
+        ASSERT(k == dn && waits == 3u);
+    }
+    cv_fill60 = cv_keep_only = 0u; st_gmx = st_rcas = 0u;
+}
 static void test_parser(void)
 {
-    ASSERT(cv_c236_on(0, "CUSA08519"));                 /* no file: on (the default) */
-    ASSERT(cv_c236_on("", "CUSA08519"));
-    ASSERT(cv_c236_on("\r\n", "CUSA08519"));
-    ASSERT(cv_c236_on("all", "CUSA08519"));
-    ASSERT(cv_c236_on("all\n", "CUSA00207"));
-    ASSERT(cv_c236_on("1", "CUSA08519") && cv_c236_on("*", "CUSA08519") && cv_c236_on("on", "CUSA08519"));
-    ASSERT(cv_c236_on("CUSA08519", "CUSA08519"));
-    ASSERT(cv_c236_on("CUSA00207, CUSA08519\r\n", "CUSA08519"));
-    ASSERT(!cv_c236_on("CUSA00207", "CUSA08519"));      /* a list without the title */
-    ASSERT(!cv_c236_on("0", "CUSA08519") && !cv_c236_on("0\n", "CUSA08519") && !cv_c236_on("0 CUSA08519", "CUSA08519"));
-    ASSERT(!cv_c236_on("off", "CUSA08519") && !cv_c236_on("OFF\n", "CUSA08519") && !cv_c236_on("Off", "CUSA00207"));
-    ASSERT(!cv_c236_on("CUSA085190", "CUSA08519") == 0);   /* not a CUSA id: no list, the default */
-    printf("C236 override: no file / empty / all / on / listed -> on; 0 / off / a list without the title -> off: ok\n");
+    /* the owner, 2026-12-24: L3 is the standard. 0 = the former Auto of older config files; the file /data/bb_probe/c236tier,
+       which could turn the 2.36 tier on behind Auto, is gone */
+    ASSERT(want_l3_for(1) && want_l3_for(0) && !want_l3_for(2));
+    printf("C236 engine pick: L3 for everybody, the tier only for FG version 2.37: ok\n");
     /* c236fix: /data/bb_probe/c236tr, the transport arbiter inside the tier */
     ASSERT(cv_c236_tr_on(0) == 2 && cv_c236_tr_on("") == 2 && cv_c236_tr_on("\n") == 2 && cv_c236_tr_on("1") == 2);
     ASSERT(cv_c236_tr_on("on") == 2 && cv_c236_tr_on("ext") == 2 && cv_c236_tr_on("10") == 2 && cv_c236_tr_on("trpx") == 2);
@@ -631,6 +656,10 @@ static void test_ownflow_tier(void)
     arm_ownflow();
     for (int i = 0; i < 5; i++) run_one(33367u, 5500u, 6000u, 0.f);
     ASSERT(cv_pend_order == NULL && cv_pend_c236 == 0u);
+    ASSERT(cv_c236_ask == 1u);   /* a frame the tier could make asks for its memory (review 4, 7) ... */
+    cv_c236_ask = 0u; cv_gov_tier = CV_GOV_LITE;
+    ASSERT(run_one(33367u, 3000u, 6000u, 0.f) > 0u && cv_gov_tier == CV_GOV_LITE && cv_c236_ask == 0u);   /* ... one on a cheaper tier does not */
+    cv_gov_reset(); cv_gov_tier = CV_GOV_FULL;
     log_clear();
     canvas_forget_pool();
     g_cv_c236 = 1;
@@ -886,7 +915,8 @@ static void test_governor(void)
     ASSERT(cv_gov_dearer(CV_GOV_LITE) == CV_GOV_FULL && cv_gov_dearer(CV_GOV_CHEAP) == CV_GOV_LITE);
     ASSERT(cv_gov_cheaper(CV_GOV_CHEAP) == CV_GOV_LITE);   /* a 30 fps game: stays on LITE (never CHEAP or OFF) */
     cv_gov_is60 = 1u; ASSERT(cv_gov_cheaper(CV_GOV_LITE) == CV_GOV_OFF && cv_gov_dearer(CV_GOV_OFF) == CV_GOV_LITE); cv_gov_is60 = 0u;
-    cv_gov_route_id = 1u;   /* game vectors: FULL -> LITE -> CHEAP as before */
+    cv_gov_route_id = 1u;   /* game vectors: the same (ONETIER; it was FULL -> LITE -> CHEAP) */
+    ASSERT(cv_gov_cheaper(CV_GOV_LITE) == CV_GOV_LITE);
     ASSERT(cv_gov_cheaper(CV_GOV_FULL) == CV_GOV_LITE && cv_gov_dearer(CV_GOV_CHEAP) == CV_GOV_LITE);
     cv_gov_route_id = 0u;
     g_cv_c236 = 0;   /* the tier off: as before */
@@ -1052,11 +1082,12 @@ static void test_vectors_and_switch(void)
     arm_std_mv();
     ASSERT(g_cv_c236 == 2);
     log_clear();
+    cv_c236_ask = 0u;
     for (int i = 0; i < 10; i++) {
         ASSERT(run_one(33367u, 5300u, 8000u, 0.f) > 0u);
         ASSERT(cv_pend_c236 == 0u && cv_pend_order != NULL && cv_pend_order != (const uint8_t *)0);
     }
-    ASSERT(!seen("C236: seq"));
+    ASSERT(!seen("C236: seq") && cv_c236_ask == 0u);   /* game vectors: the tier has no frame, and nothing asks for its memory */
     /* vectors lost mid-session: the tier at once, logged with the frame number */
     V.ok = 0;
     ASSERT(run_one(33367u, 3000u, 6000u, 0.f) > 0u);
@@ -1091,8 +1122,8 @@ static void test_nocheap_c236(void)
     ASSERT(g_cv_c236 == 2 && cv_pend_c236 && cv_gov_route_id == 0u);
     log_clear();
     uint32_t seen_t = 0u, max_gen = 0u, lite_n = 0u, cheap_n = 0u, warm_t62 = 0u;
-    for (int i = 0; i < 200 && !cv_gov_meas; i++) {
-        run_one(35250u, 4400u, 10u, 0.f);
+    for (int i = 0; i < 200 && !cv_gov_meas; i++) {   /* TENTH: 35.25 ms on that console, no question any more */
+        run_one(37250u, 4400u, 10u, 0.f);
         seen_t |= 1u << cv_gov_tier;
     }
     ASSERT(cv_gov_meas == 1u);
@@ -1125,7 +1156,10 @@ static void test_nocheap_c236(void)
            seen_t, max_gen, lite_n, cheap_n, warm_t62, cv_gov_tier, cv_pend_c236);
     ASSERT(!(seen_t & (1u << CV_GOV_CHEAP)) && max_gen == CV_GOV_LITE && lite_n > 0u && cheap_n == 0u && warm_t62 == 1u);
     ASSERT(cv_gov_tier == CV_GOV_FULL && cv_pend_c236 != 0u && seen("own-flow LITE") &&
-           (seen("probe tier 1 -> 0") || seen("no faster than tier 0")));   /* GOVTRIAL: a trial that buys nothing goes back at once */
+           (seen("probe tier 1 -> 0") || seen("no faster than tier 0") || seen("less than a tenth more frames than tier 0")));   /* GOVTRIAL: a trial that buys nothing goes back at once */
+
+    /* TENTH: the 2.36 tier as every FULL. 35.87 ms on LITE against 38.3 were kept above, 7 % */
+    ASSERT(cv_gov_c236_route() && cv_gov_tenth());
 
     /* (b) GPU-busy burst on C236 title -> 0 -> 1 (own-flow LITE), never 2, never OFF, recovers 1 -> 0 (C236) */
     arm_ownflow();
@@ -1190,21 +1224,18 @@ static void test_nocheap_c236(void)
     ASSERT(!(seen_t & (1u << CV_GOV_CHEAP)) && t_off1 && probes >= 1u && probe_to == CV_GOV_LITE && t_off2 &&
            cv_gov_busy_off_n - off0 == 2u);
 
-    /* (d) Vector title with C236 built in still reaches tier 2; losing vectors drops tier 2 cleanly (0 warm CHEAP) */
+    /* (d) ONETIER: a vector title with C236 built in stops at tier 1 too (it reached 2 here); losing the vectors keeps it (0 warm CHEAP) */
     arm_std_mv();
-    for (int i = 0; i < 600 && cv_gov_tier != CV_GOV_CHEAP; i++) {
-        uint32_t dt = cv_gov_tier == CV_GOV_OFF ? 33367u : (cv_gov_tier < CV_GOV_CHEAP ? 42000u : 33367u);
-        run_one(dt, 4000u, 10u, 0.f);
-    }
-    ASSERT(cv_gov_tier == CV_GOV_CHEAP && cv_gov_route_id == 1u);
-    cv_gov_c236_dear = 1u;   /* even if 2.36 tier was previously marked dear, losing vectors falls back to tier 1, not 2 */
+    for (int i = 0; i < 600 && cv_gov_tier != CV_GOV_LITE; i++) run_one(cv_gov_tier == CV_GOV_FULL ? 42000u : 33367u, 4000u, 10u, 0.f);
+    ASSERT(cv_gov_tier == CV_GOV_LITE && cv_gov_route_id == 1u);
+    cv_gov_c236_dear = 1u;   /* even if the 2.36 tier was marked dear before, losing the vectors leaves tier 1 */
     V.ok = 0;
     cheap_n = 0u;
     for (int i = 0; i < 6; i++) {
         ASSERT(run_one(33367u, 2800u, 6000u, 0.f) > 0u);
         if (!cv_pend_c236 && cv_pend_order == cv_cheap_order) cheap_n++;
     }
-    printf("C236 nocheap d (vector tier 2 -> vectors lost, dear=1): tier=%u route=%u cheap=%u\n",
+    printf("C236 nocheap d (vector tier 1 -> vectors lost, dear=1): tier=%u route=%u cheap=%u\n",
            cv_gov_tier, cv_gov_route_id, cheap_n);
     ASSERT(cv_gov_route_id == 0u && cv_gov_tier == CV_GOV_LITE && cheap_n == 0u && cv_pend_order == cv_lite_order);
     cv_gov_reset();
@@ -1238,11 +1269,20 @@ int main(int argc, char **argv)
     test_route_reset();
     test_vectors_and_switch();
     test_nocheap_c236();
+    test_keep_only();
     printf("test_c236tier: all checks passed\n");
 #endif
     return 0;
 }
 """
+
+
+def engine_pick() -> str:
+    """the pick from main.c: the same expression at all three places that make it: plugin_load, the live config change (apply)
+    and the output mode change (hz_sync_fg_ver)."""
+    picks = [re.sub(r"\b(?:c->|g_cfg\.)fg_ver\b", "fv", e) for e in re.findall(r"int want_l3 = ([^;]*);", MAIN_C)]
+    assert len(picks) == 3 and len(set(picks)) == 1, picks
+    return picks[0]
 
 
 def fn_text(src: str, sig: str) -> str:
@@ -1269,13 +1309,17 @@ def static_checks() -> None:
     assert 0 <= i_def < i_inc, "main.c: CV_C236 1 before canvas_live.h"
     live = (SRC / "canvas_live.h").read_text(encoding="utf-8")
     assert "#ifndef CV_C236\n#define CV_C236 0" in live
-    # plugin_load: no override file = on (cv_c236_on(NULL)), base PS4 only, the memory never there
+    # plugin_load: the engine pick (engine_pick below, test_engine_pick), base PS4 only, the memory never there. Until
+    # b22 (5043112) "no override file" meant the 2.36 tier; now L3 is the standard (README: fg_ver) and only FG version
+    # 2.37 turns the tier on; no file is read for it
     pl = MAIN_C[MAIN_C.find("s32 attr_public __attribute__((force_align_arg_pointer)) plugin_load("):]
     blk = pl[pl.find("g_cv_c236 = 0;"):pl.find("if (g_canvas_mode) {", pl.find("g_cv_c236 = 0;"))]
-    assert "if (m == 8 && !g_bench_enabled && g_is_neo <= 0) {" in blk and "sceKernelOpen(CV_C236_FILE, 0, 0)" in blk
-    assert "g_cv_c236 = cv_c236_on(cfd >= 0 ? ct : NULL, g_title_id) ? 1 : 0;" in blk, "no file: on"
+    assert "if (m == 8 && !g_bench_enabled && g_is_neo <= 0) {" in blk and "sceKernelOpen" not in blk
+    assert "g_cv_c236 = want_l3 ? 0 : 1;" in blk, "plugin_load: the tier is armed by the engine pick"
+    engine_pick()
     assert "alloc" not in re.sub(r"//[^\n]*", "", blk), "plugin_load takes no tier memory"
-    # the work is taken at the canvas set-up (safe_try_activate, the io thread), never by canvas_build_locked
+    # the work is taken on the io thread when a frame asks for it, never by canvas_build_locked. Until review 4 (7) the
+    # frame-120 set-up took it at once: 5.5 MB also where the tier never gets a frame (x3 / x4, a cheaper governor tier)
     build_fn = live[live.find("static uint32_t canvas_build_locked("):]
     build_fn = build_fn[:build_fn.find("\n}\n")]
     for bad in ("cv_c236_alloc", "alloc_flex_gpu", "cv_c236_setup", "cut_blocks8"):
@@ -1283,13 +1327,14 @@ def static_checks() -> None:
     emit = fn_text(code, "static uint32_t *cv_c236_emit(")
     assert "alloc" not in emit and "lg(" not in emit and "STAGE" not in emit, "no allocation / log on the submit path"
     act = MAIN_C[MAIN_C.find("static void safe_try_activate(uint32_t handle)"):MAIN_C.find("static uint64_t g_pace_next")]
-    assert act.count('canvas_c236_setup("the canvas set-up at frame 120")') == 1
-    assert act.rfind("canvas_c236_setup(") > act.rfind('STAGE("safe mode activated'), "after the activation"
+    assert "canvas_c236_setup(" not in act and "safe mode activated" in act
     setup = fn_text(MAIN_C, "static void canvas_c236_setup(const char *when)")
     assert "(void)cut_blocks8();" in setup and "cv_c236_alloc(when);" in setup, "cut_blocks8 read at the set-up"
     io = MAIN_C[MAIN_C.find("static void *io_thread(void *arg)"):]
     io = io[:io.find("\n}\n")]
-    assert 'canvas_c236_setup("the canvas pool came back (io thread)")' in io and "== 3" in io
+    assert io.count("canvas_c236_setup(") == 1 and "== 3" in io
+    assert re.search(r"__atomic_exchange_n\(&cv_c236_ask, 0u, __ATOMIC_ACQ_REL\)\)\n\s*canvas_c236_setup\(", io), "only when a frame asks"
+    assert MAIN_C.count("canvas_c236_setup(") == 2 and live.count("&cv_c236_ask, 1u") == 1
     # console 2026-11-20 20:17 (run auto-20261120-201735): the set-up at frame 120 ran 2 ms BEFORE gpu_init copied the
     # mode-8 shaders (gpu_init is called from the submit path at the same frame), so a shader check in the set-up turned
     # the tier off for the whole session. The shaders are checked per frame, the set-up only takes the memory.
@@ -1323,7 +1368,8 @@ def static_checks() -> None:
     arrs = {m.group(1): m.group(0) for m in re.finditer(r"#define (\w+?)_RSRC1[^\n]*\n#define \w+_RSRC2[^\n]*\n#define \w+_NWORDS[^\n]*\n"
                                                          r"static const uint32_t \w+_code\[\d+\] = \{.*?\};", shd, re.S)}
     assert set(arrs) >= {"TR8", "WARP8T"}, "shaders.h: tr8 / warp8t"
-    base = {k: v for k, v in arrs.items() if k not in ("TR8", "WARP8T", "EXT8", "XC8", "PM8", "EL3", "EP8", "OK8", "EV8", "OM8", "CT8", "TGC", "TGE", "DL8", "RS8", "GD8", "PK8", "ZS8", "ZM8", "ZC8", "WARP8Z", "ZG8", "ZD8", "CV8", "ME3C", "ME1C", "ME3R")}   # CAMCAP R11: the camvec shaders (added)
+    base = {k: v for k, v in arrs.items() if k not in ("TR8", "WARP8T", "EXT8", "XC8", "PM8", "EL3", "EP8", "OK8", "EV8", "OM8", "CT8", "TGC", "TGE", "DL8", "RS8", "GD8", "PK8", "ZS8", "ZM8", "ZC8", "WARP8Z", "ZG8", "ZD8", "CV8", "ME3C", "ME1C", "ME3R",   # CAMCAP R11: the camvec shaders (added)
+                                                "UPS4")}   # feat120 UPS: the upscaler (added, own stage, off by default)
     assert hashlib.sha256("".join(base[k] for k in sorted(base)).encode()).hexdigest() == SHADERS_43B78D6_SHA, \
         "a classic shader array changed"
     gi = fn_text(MAIN_C, "static void gpu_init(")
@@ -1332,9 +1378,38 @@ def static_checks() -> None:
     assert "'tr8'" not in gen and "'warp8t'" not in gen
     sdir = ROOT / "classic" / "shaders"
     w8, w8t = (sdir / "warp8.ll").read_text(encoding="utf-8").splitlines(), (sdir / "warp8t.ll").read_text(encoding="utf-8").splitlines()
-    gone = {"  %ws0_s = fmul float %ws0, %ws_keep", "  %ws = call float @llvm.maxnum.f32(float %ws0_s, float %w_hud)"}
+    gone = {
+        "  %ws0_s = fmul float %ws0, %ws_keep",
+        "  %ws = call float @llvm.maxnum.f32(float %ws0_s, float %w_hud)",
+        # mid1080 (#106, 2bc964e3): PS4 Pro 4K/1800p -> 1080p mid on classic warp8 only; 2.36 tier is Base 1080p (+0x230 = V#ZA)
+        "  %to2 = extractelement <8 x i32> %tc, i32 2",
+        "  %tow = extractelement <8 x i32> %to, i32 2",
+        "  %tow_w = and i32 %tow, 16383",
+        "  %dne = icmp ne i32 %tow_w, %wm1",
+        "  %mscp = getelementptr i8, ptr addrspace(4) %tbl, i64 560",
+        "  %mscv = load <2 x i32>, ptr addrspace(4) %mscp, align 8, !invariant.load !0",
+        "  %mscx = extractelement <2 x i32> %mscv, i32 0",
+        "  %mscy = extractelement <2 x i32> %mscv, i32 1",
+        "  %xo = add i32 %bxp, %lx",
+        "  %yo = add i32 %byp, %ly",
+        "  %xo4 = shl i32 %xo, 2",
+        "  %yo4 = shl i32 %yo, 2",
+        "  %xo4w = zext i32 %xo4 to i64",
+        "  %yo4w = zext i32 %yo4 to i64",
+        "  %mscxw = zext i32 %mscx to i64",
+        "  %mscyw = zext i32 %mscy to i64",
+        "  %xmw = mul i64 %xo4w, %mscxw",
+        "  %ymw = mul i64 %yo4w, %mscyw",
+        "  %xmh = lshr i64 %xmw, 32",
+        "  %ymh = lshr i64 %ymw, 32",
+        "  %xm = trunc i64 %xmh to i32",
+        "  %ym = trunc i64 %ymh to i32",
+        "  %x = select i1 %dne, i32 %xm, i32 %xo",
+        "  %y = select i1 %dne, i32 %ym, i32 %yo",
+        "  call void @llvm.amdgcn.image.store.2d.v4f32.i32(<4 x float> %out, i32 15, i32 %xo, i32 %yo, <8 x i32> %to, i32 0, i32 0)",
+    }
     it = iter(w8t)
-    assert all(any(l == m for m in it) for l in w8 if l not in gone and not l.startswith(";")), "warp8t.ll: warp8.ll + the arbiter only"
+    assert all(any(l == m for m in it) for l in w8 if l not in gone and not l.lstrip().startswith(";")), "warp8t.ll: warp8.ll + the arbiter only"
     assert "  %ws_a = call float @llvm.maxnum.f32(float %ws_t, float %w_hud)" in w8t
     assert "  %ws = call float @llvm.maxnum.f32(float %ws_a, float %wsp)" in w8t, "warp8t: PERS on top (phase 6)"
     pm8 = (sdir / "pm8.ll").read_text(encoding="utf-8")
@@ -1428,6 +1503,7 @@ def build(on: int) -> pathlib.Path:
     funcs = KV.fn("mk_t_target") + KV.fn("mv_score") + KV.fn("mv_collect") + wide + KV.fn("mvfg_pick") + KV.fn("mvw_target")
     src = (f"#define C236_ON {on}\n" + KV.macro("PKT3") + h + fg_tbl + KV.macro("PASS_BARRIER") + KV.macro("SET_PASS") +
            decls + pstruct + funcs + gv_dfg + gv_mfg + gvc_blk + dfix + gov + tm + C_BODY).replace("@WORK@", hex(WORK))
+    src = src.replace("@WANT_L3@", engine_pick())
     c_path, bc_path = OUT / f"c236_{on}.c", OUT / f"c236_{on}.bc"
     c_path.write_text(src, encoding="utf-8")
     subprocess.run([str(LLVM / "clang.exe"), "--target=x86_64-pc-windows-msvc", "-O1", "-fno-builtin", "-w",

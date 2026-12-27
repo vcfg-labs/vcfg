@@ -76,7 +76,7 @@ class Kernels:
         t[(gt + 128) // 4] = GFLAGS                            # gmv flags word (pc_out: bit 3 hud236 gates the hud file)
         t[(gt + 32) // 4] = TID['vel']
         t[d['CV_ZFLAGS'] // 4:d['CV_ZFLAGS'] // 4 + 4] = [1, 1, 1, 0]
-        t[d['CV_ZTEX'] // 4] = TID['z']
+        cpuir.depth_tsharp(t, d['CV_ZTEX'], TID['z'])
         for j, (o, b) in enumerate(self.man['pc_buffers'].values()):
             self.vsharp(pt + 128 + 16 * j, o, b)
         if 'CV_PC_WB' in d:
@@ -148,6 +148,7 @@ class Kernels:
         self.vsharp(BUFFER_BASE + 16 * ib, ob, sb)
         self.tex('z', zb4, 1)
         self.run('depth_near')
+        cpuir.depth_arrived(self.pool, ob, zB)
         pc = self.man['pc_buffers']
         self.view(pc['vprev'][0], '<f2', QN2)[:] = np.ascontiguousarray(vAq.transpose(1, 2, 0)).ravel()
         self.view(bufs['corrected_flow']['offset'], '<f4', QH * QW * 4)[:] = np.nan

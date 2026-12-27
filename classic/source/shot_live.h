@@ -131,7 +131,7 @@ static inline void *shot_alloc_dm_onion(size_t sz, long *phys_out)
     long phys = 0;
     void *va = NULL;
     size_t dm_sz = sceKernelGetDirectMemorySize();
-    g_own_alloc++;
+    own_alloc_inc();
     int32_t r = sceKernelAllocateDirectMemory(0, (long)dm_sz, sz, 0x10000u, 0 /* WB_ONION */, &phys);
     if (r == 0) {
         r = sceKernelMapDirectMemory(&va, sz, 0x33 /* PROT_CPU_RW | PROT_GPU_RW */, 0, phys, 0x10000u);
@@ -140,12 +140,12 @@ static inline void *shot_alloc_dm_onion(size_t sz, long *phys_out)
             va = NULL;
         }
     }
-    g_own_alloc--;
+    own_alloc_dec();
     if (va && (((uintptr_t)va & 0xFFu) != 0 || ((uintptr_t)va >> 48) != 0 || (((uintptr_t)va + sz - 1u) >> 48) != 0)) {
-        g_own_alloc++;
+        own_alloc_inc();
         sceKernelMunmap(va, sz);
         sceKernelReleaseDirectMemory(phys, sz);
-        g_own_alloc--;
+        own_alloc_dec();
         return NULL;
     }
     if (va && phys_out) *phys_out = phys;
@@ -154,14 +154,14 @@ static inline void *shot_alloc_dm_onion(size_t sz, long *phys_out)
 static inline void *shot_alloc_flex(size_t sz)
 {
     void *va = NULL;
-    g_own_alloc++;
+    own_alloc_inc();
     int32_t r = sceKernelMapFlexibleMemory(&va, sz, 0x33 /* PROT_CPU_RW | PROT_GPU_RW */, 0);
-    g_own_alloc--;
+    own_alloc_dec();
     if (r != 0 || !va) return NULL;
     if (((uintptr_t)va & 0xFFu) != 0 || ((uintptr_t)va >> 48) != 0 || (((uintptr_t)va + sz - 1u) >> 48) != 0) {
-        g_own_alloc++;
+        own_alloc_inc();
         sceKernelMunmap(va, sz);
-        g_own_alloc--;
+        own_alloc_dec();
         return NULL;
     }
     return va;
@@ -169,10 +169,10 @@ static inline void *shot_alloc_flex(size_t sz)
 static inline void shot_free_mem_raw(void *va, long phys, size_t sz, int is_flex)
 {
     if (!va || !sz) return;
-    g_own_alloc++;
+    own_alloc_inc();
     int32_t um = sceKernelMunmap(va, sz);
     if (!is_flex && um == 0) sceKernelReleaseDirectMemory(phys, sz);
-    g_own_alloc--;
+    own_alloc_dec();
 }
 static inline void shot_fg_ready(uint32_t *w, uint32_t *h, uint32_t *pitch, int *canvas, int *fg_off, int *fault, int *mbuf)
 {

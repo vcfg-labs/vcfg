@@ -37,9 +37,11 @@ $objects = @()
 $sources = @(Get-ChildItem "$PSScriptRoot/source/*.c") + @(Get-Item "$root/overlay/vov.c")
 foreach ($src in $sources) {
     $obj = "$out/$($src.BaseName).o"
-    # pm4scan.c alone is optimized: a pure parser of the game's command stream (no hooks, no shared state), and the
+    # Only these files are optimized. pm4scan.c: a pure parser of the game's command stream (no hooks, no shared state), and the
     # unoptimized walk was the reason a discovery scan took 220-320 ms of frame time (40-50 pieces of 5 ms).
-    $fileFlags = if ($src.BaseName -eq 'pm4scan') { @('-O2', '-fno-strict-aliasing') } else { @() }
+    # draw_guard.c (dev builds) is the same kind of parser, and it runs on the submit thread every frame.
+    # camcb, gvfit, gvcal, vov only calculate: the same results bit for bit (measured on a PC), in a half to a ninth of the time.
+    $fileFlags = if ($src.BaseName -in 'pm4scan', 'draw_guard', 'camcb', 'gvfit', 'gvcal', 'vov') { @('-O2', '-fno-strict-aliasing') } else { @() }
     Run "$ll/clang.exe" ($flags + $fileFlags + @('-c', $src.FullName, '-o', $obj))
     $objects += $obj
 }
@@ -60,5 +62,6 @@ if (-not $Bench -and -not $DevRemote -and $Test -eq 0) {
     Run $cfg.python @('-I', "$root/tools/tests/test_reg_defer_family.py")
     Run $cfg.python @('-I', "$root/tools/tests/test_adapt_family_default.py")
     Run $cfg.python @('-I', "$root/tools/tests/test_real_traces.py")
+    Run $cfg.python @('-I', "$root/tools/tests/test_vout_gpu_flip.py")
     Run $cfg.python @('-I', "$root/tools/update/record_build.py", 'build/classic/vcfg_classic.prx')
 }

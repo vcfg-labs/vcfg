@@ -144,6 +144,12 @@ def test_1_ladder_exits_and_60to30(root: pathlib.Path, tmpdir: pathlib.Path) -> 
     vout_fn = extract_fn(main_c, r"^static void vout_fg_ctx_init\(uint32_t handle, int from_vout\)\n\{")
     tick_60 = between(main_c, "// 1.4: Auto-detect 60 fps games during warmup",
                       "        g_fps_win_t = now;")
+    i = tick_60.index("        if (g_is_neo > 0) {\n"); tick_60 = tick_60[:i] + tick_60[tick_60.index("\n        }\n", i) + 11:]   # PRODIAG fps (Pro log)
+    # the PS4 Pro log functions (073f274) are not part of the ladder
+    ladder_part = ladder_part[:ladder_part.index("static void prodiag_log_reg(")] + ladder_part[ladder_part.index("static size_t ladder_ours_dm("):]
+    ladder_part = ladder_part.replace("alloc_gv_dm_only", "0")   # an allocator that is only passed on
+    ladder_part = ladder_part[:ladder_part.index("static void crash_old_snapshot(")]   # crash reports: test_crash_rotate
+    native60 = extract_fn(main_c, r"^static inline int native60_blocks_fg\(void\)\n\{")
     has_sr_helper = "ladder_safe_refuse_scan_only" in ladder_part
 
     c_src = f"""
@@ -154,6 +160,33 @@ def test_1_ladder_exits_and_60to30(root: pathlib.Path, tmpdir: pathlib.Path) -> 
 #include <stdlib.h>
 #include <string.h>
 #include "vnotify.h"
+static void lg(const char *fmt, ...);
+static int fg_live_now(void) {{ return 0; }}
+#define gv_campub_set(...) ((void)0)
+#define prodiag_log_frame120(h) ((void)0)
+/* what the ladder reads since, at "not used" values: no Pro (073f274), automatic FG path, no share memo */
+enum {{ FGP_AUTO, FGP_NEW, FGP_CLASSIC }};
+static int g_mem_tight, g_pro_cls, g_fgp, g_ladder_cv_denied, g_memo_boots, g_prof_fg_none, g_ss_refused = -1, g_ss_enabled;
+static const char *g_pro_cls_why = "", *g_fgp_why = "";
+static const char *g_ladder_tag_last;
+static int g_pro_gate_said, g_fgp_want, g_ov_only, g_ss_miss_new, g_fg_decided, g_hz_last_err, g_hfr_60_regime;
+static struct {{ int ladder; uint32_t rate_changes; }} g_vs;
+static int g_menu_open;
+#define VCFG_DEV_REMOTE 0
+static void forcefg_fg60_seen(int b, uint32_t s, uint32_t c, double r, uint32_t n) {{ (void)b; (void)s; (void)c; (void)r; (void)n; }}
+static int fg_forced(void) {{ return 0; }}
+static int hfr_allows_60fps_fg(void) {{ return 0; }}   /* 60 Hz output */
+static void ss_miss_drop(void) {{}}
+static int classic_memo_res_check(void) {{ return 0; }}
+static int crash_rotate_stale(void) {{ return 0; }}
+#define PRO_N_CLS_AUTO 0u
+static const char *fgp_name(int v) {{ (void)v; return "AUTO"; }}
+static int native60_blocks_fg(void);
+static int cv_classic_title(void) {{ return 0; }}
+static int late60_can_start(void) {{ return 0; }}
+static int ss_memo_read(void) {{ return 0; }}
+static int cr_read(void) {{ return 0; }}
+static int ss_want(int a, int b, int c, int d, int e, int f, int g, int h) {{ (void)a; (void)b; (void)c; (void)d; (void)e; (void)f; (void)g; (void)h; return 0; }}
 
 #define LOG_DIR "/data/bb_probe"
 #define INJECT_AFTER_FLIPS 120u
@@ -163,10 +196,11 @@ def test_1_ladder_exits_and_60to30(root: pathlib.Path, tmpdir: pathlib.Path) -> 
 #define GVL_ON 1u
 #define ASSERT(c) do {{ if (!(c)) {{ printf("ASSERT FAILED line %d: %s\\n", __LINE__, #c); exit(1); }} }} while (0)
 
-typedef struct {{ int framegen, mode, preset, sharpness, upscale, hud_protect, game_vectors, fps_lock, overlay, menu_opacity, below30, shallow_queue; }} fg_config_t;
-static fg_config_t g_cfg = {{ 1, 8, 0, 50, 0, 1, 1, 0, 0, 80, 0, 0 }};
+typedef struct {{ int framegen, mode, preset, sharpness, upscale, hud_protect, game_vectors, fps_lock, overlay, menu_opacity, below30, shallow_queue, shave_mode, reg_mode, target_hz; }} fg_config_t;
+static fg_config_t g_cfg = {{ 1, 8, 0, 50, 0, 1, 1, 0, 0, 80, 0, 0, 0, 0, 60 }};
 static char g_title_id[16] = "CUSA00207";
 static char g_inert_reason[80] = "";
+static int g_boot_fg_off;
 static int g_inject_on = 8, g_canvas_mode = 1, g_fg_off = 0, g_detected_60fps = 0, g_bench_enabled = 0;
 static int g_safe = 1, g_safe_done = 0, g_safe_never = 0, g_safe_early = 0, g_safe_active = 0;
 static int g_adapt_early_crashes = 0, g_known_game = 0, g_menu_open = 0, g_dbg_hooks = 0;
@@ -220,12 +254,14 @@ static size_t dm_avail(size_t align) {{ (void)align; return 0x8000000u; }}
 static int32_t sceKernelAvailableFlexibleMemorySize(size_t *out) {{ *out = 0x4000000u; return 0; }}
 static int mbufs_ready(uint32_t h) {{ (void)h; return g_mbuf_state == 1; }}
 static int fg_res_supported(uint32_t w, uint32_t h) {{ return w == 1920u && h == 1080u; }}
-static int fg_auto_reenable_allowed(int lock) {{ return !lock; }}
+static int lock_keeps60(uint32_t b) {{ (void)b; return 0; }}
+static void lock60_sync(void) {{}}
 static void gv_set_letters(uint32_t l) {{ (void)l; }}
 static uint32_t g_gv_letters_base = 0;
 static void gv_start(int on) {{ if (on) sim_gv_starts++; }}
 static void gv_set_display(const uint64_t *b, int n, uint32_t w, uint32_t h) {{ (void)b; (void)n; (void)w; (void)h; }}
 static void mon_start(void) {{ sim_mon_starts++; io_start(); }}
+static void menu_start(void) {{}}   /* MENU: the pad and the io thread of every start (test_menu_always.py) */
 static int sceKernelOpen(const char *p, int f, int m) {{ (void)p; (void)f; (void)m; return -1; }}
 static long sceKernelRead(int fd, void *b, size_t n) {{ (void)fd; (void)b; (void)n; return -1; }}
 static int sceKernelClose(int fd) {{ (void)fd; return 0; }}
@@ -241,8 +277,11 @@ static int g_opt_phase = 0, g_opt_early = 0, g_opt_marker = 0;
 static void flush_map_run(void) {{}}
 static void crash_load_modules(void) {{}}
 static void crash_handlers_install(void) {{}}
+static int g_pro_try_strike_armed;
+static void pro_try_strike_clear(void) {{ }}
 static void cfg_reload_from_disk(int init) {{ (void)init; }}
 static void safe_marker(int st) {{ (void)st; }}
+static void safe_arrived(void) {{}}
 static void tile_load(void) {{}}
 static void save_adapt_ini(void) {{}}
 static int sim_refuse_case = 0;
@@ -257,6 +296,8 @@ static void safe_try_activate(uint32_t h) {{
     (void)h;
     if (sim_refuse_case == 1) {{ safe_refuse("64HZ"); return; }}
 }}
+
+{native60}
 
 {ladder_part}
 
@@ -307,7 +348,7 @@ int main(void) {{
     sim_refuse_case = 0; logn = 0; logbuf[0] = 0;
     g_vout_fg_inited = 0; g_detected_60fps = 0; g_inert_reason[0] = 0;
     g_auto_canvas = 1; g_ladder_canvas_boot = 0; g_ladder_classic_boot = 1;
-    g_ladder_native60 = 0; g_ladder_60to30_logged = 0; g_ladder_notified = 0;
+    g_ladder_native60 = 0; g_ladder_60to30_logged = 0; g_ladder_notified = 0; g_auto_route = 1;
     g_canvas_mode = 0; g_mbuf_state = 1; g_inject_on = 8; g_known_game = 1;
     g_safe = 0; g_safe_done = 0; g_safe_active = 0;
     g_pre_mem = (void *)0x4000; g_pre_mem_phys = 0x4000; g_pre_size = 0x1800000; sim_dm_held = 0x1800000;
@@ -380,6 +421,7 @@ def test_2_mv_gate_idle_reason(root: pathlib.Path, tmpdir: pathlib.Path) -> None
 #define ASSERT(c) do {{ if (!(c)) {{ printf("ASSERT FAILED line %d: %s\\n", __LINE__, #c); exit(1); }} }} while (0)
 
 static uint64_t sim_us = 1000000ull;
+static uint64_t g_scan_lin_lo, g_scan_lin_hi;   /* 67e4e69 */
 static uint64_t sceKernelGetProcessTime(void) {{ return sim_us; }}
 static uint64_t sceKernelGetDirectMemorySize(void) {{ return 0x10000000ull; }}
 static void sceKernelUsleep(unsigned n) {{ sim_us += n; }}
@@ -420,9 +462,10 @@ static void lg(const char *fmt, ...) {{
 static volatile uint32_t g_gvc_req = 0;
 static int g_zfg = 1, g_mvfg = 1, g_scan_done = 0, g_gv_neo = 0;
 static uint32_t g_dw = 1920, g_dh = 1080;
-static struct {{ volatile uint32_t gen; int ok, zrev, seeded, mem_good; uint64_t addr, mem_addr; uint32_t w, h, mem_frames; pm4_desc_t d; }} Z;
+static struct {{ volatile uint32_t gen; int ok, zrev, seeded, mem_good; uint64_t addr, mem_addr; uint32_t w, h, mem_frames; volatile uint32_t drs_seq; pm4_desc_t d; }} Z;
 static struct {{ volatile uint32_t gen; int ok, wide, seeded; uint64_t addr; uint32_t w, h; pm4_desc_t d; }} V;
 static int mem_ok_canvas(uintptr_t a, size_t n, int prot) {{ (void)a; (void)n; (void)prot; return 1; }}
+static void z_flat(uint32_t *t, uint64_t a, int rev) {{ (void)t; (void)a; (void)rev; }}
 static int mk_t_target(uint32_t t[8], uint64_t a, const pm4_desc_t *d, uint32_t w, uint32_t h) {{
     (void)a; (void)d; (void)w; (void)h;
     for (int i = 0; i < 8; i++) t[i] = 0x55000000u + (uint32_t)i;
@@ -465,6 +508,8 @@ static size_t cv_pool_need(void);
 static int32_t insert_wait_flip_done(uint32_t *p, unsigned n, int32_t h, uint32_t idx) {{
     (void)n; (void)h; (void)idx; p[0] = PKT3(0x10, 6, 0); for (unsigned i = 1; i < 7; i++) p[i] = 0; return 0;
 }}
+static int gv_loading_now(void) {{ return 0; }}   /* 7457555 */
+static void gv_loading_info(uint32_t *a, uint32_t *b) {{ *a = 0; *b = 0; }}
 #include "canvas_live.h"
 static size_t cv_pool_need(void) {{ return CV_POOL_BYTES; }}
 
@@ -638,6 +683,10 @@ static int gvc_fs_write(const char *p, const char *t) {{ (void)p; (void)t; retur
 static void gvc_fs_unlink(const char *p) {{ (void)p; }}
 
 #include "gvwide.c"
+static int g_gvwide_ext = 1;   /* 5043112: the wide search is a part of the vector search */
+static void mvw_reset_cand(uint64_t a) {{ (void)a; }}
+static void mvw_profile_load(void) {{}}
+static int mvfg_pick(void) {{ return 0; }}
 {decls}
 {pstruct}
 static int mk_t_target(uint32_t t[8], uint64_t a, const pm4_desc_t *d, uint32_t w, uint32_t h) {{
@@ -645,6 +694,7 @@ static int mk_t_target(uint32_t t[8], uint64_t a, const pm4_desc_t *d, uint32_t 
     for (int i = 0; i < 8; i++) t[i] = 1u;
     return 1;
 }}
+static int mv_score(const mv_cand_t *c) {{ (void)c; return 0; }}
 {gvc_block}
 static volatile uint32_t g_tr_gen = 0, g_tr_ok = 0, g_lock = 0;
 static int g_scan_state = 0;
@@ -679,7 +729,8 @@ int main(void) {{
     g_mvfg = 1; g_zfg = 1; g_mvsearch = 1; g_gvscan = 0; g_sum_said = 0; g_sum_found_req = 0; g_verdict_req = 0;
     V.ok = 1; V.addr = 0x8c2610000ull; V.d.fmt = 5; V.d.num = 7; V.w = 1920; V.h = 1080; V.d.pitch = 1920; V.d.alloc_h = 1088; V.d.tile = 14;
     Z.ok = 1; Z.addr = 0x8a2710000ull; Z.d.depth = 1; Z.d.fmt = 3; Z.w = 1920; Z.h = 1080; Z.d.pitch = 1920; Z.d.alloc_h = 1088; Z.d.tile = 14;
-    g_gvc_vgood = GVC_CONFIRM; g_gvc_zgood = GVC_CONFIRM;
+    g_gvc_vgood = GV_TRUST_GOOD + GVC_CONFIRM; g_gvc_zgood = GVC_CONFIRM;
+    g_tr_inf = 1000u; g_tr_hist = ~0ull;   /* 74b65fa: the vectors are trusted only with a clean window of recent pairs */
     gvc_confirm();
     gvs_tick(sim_now);
     ASSERT(g_wlen == 0);   /* flushed immediately to OS without waiting 1 s or 16 KB! */
@@ -688,7 +739,7 @@ int main(void) {{
     strcpy(g_title, "CUSA00207"); strcpy(g_appver, "01.00");
     reset_profile_session("{str(p_b).replace(chr(92), '/')}", g_title, g_appver);
     memset(&GC, 0, sizeof(GC));
-    V.ok = 0; Z.ok = 1; ZC.ok = 1;
+    V.ok = 0; Z.ok = 1;
     g_mvsearch = 1; g_gvscan = 1; g_scan_min = 8; g_scan_done = 0; g_scan_only = 0; g_probe_diag = 0;
     g_mvc_n = 0; g_sum_cmax = 0; g_sum_said = 0; g_zero_cand_scans = 0; g_verdict_req = 0;
     memset(&g_scan, 0, sizeof(g_scan)); g_scan.draws = 180; g_scan.abort = 0; g_scan_rs.result = 1;
@@ -856,6 +907,7 @@ def test_5_noise_and_provenance(root: pathlib.Path, tmpdir: pathlib.Path) -> Non
 #define SLOG_WITH_PROF 1
 #define PROF_HOST 1
 #define LOG_DIR "{log_dir_str}"
+static uint64_t g_scan_lin_lo, g_scan_lin_hi;   /* 67e4e69 */
 #define VCFG_TRACE_VERSION "2.36"
 #define VCFG_ENGINE "canvas"
 #define GPU_SZ 0x20000u
@@ -937,6 +989,8 @@ static size_t cv_pool_need(void);
 static int32_t insert_wait_flip_done(uint32_t *p, unsigned n, int32_t h, uint32_t idx) {{
     (void)n; (void)h; (void)idx; p[0] = PKT3(0x10, 6, 0); for (unsigned i = 1; i < 7; i++) p[i] = 0; return 0;
 }}
+static int gv_loading_now(void) {{ return 0; }}   /* 7457555 */
+static void gv_loading_info(uint32_t *a, uint32_t *b) {{ *a = 0; *b = 0; }}
 #include "canvas_live.h"
 static size_t cv_pool_need(void) {{ return CV_POOL_BYTES; }}
 
@@ -1017,13 +1071,21 @@ def main() -> None:
     root = args.root.resolve()
     t0 = time.monotonic()
     ids = [args.only] if args.only else sorted(TESTS)
+    failed = []
     with tempfile.TemporaryDirectory(prefix="vcfg_logfix_") as td:
         tmpdir = pathlib.Path(td)
         for k in ids:
             label, fn = TESTS[k]
             s0 = time.monotonic()
-            fn(root, tmpdir)
+            try:   # one broken part must not hide the others
+                fn(root, tmpdir)
+            except (AssertionError, subprocess.CalledProcessError) as e:
+                failed.append(k)
+                print(f"[{k}/5] FAIL: {label}: {str(e)[:300]}")
+                continue
             print(f"[{k}/5] PASS ({time.monotonic() - s0:.2f}s): {label}")
+    if failed:
+        raise SystemExit(f"test_logfix: parts {failed} failed")
     print(f"test_logfix: OK ({len(ids)} checks in {time.monotonic() - t0:.2f}s)")
 
 

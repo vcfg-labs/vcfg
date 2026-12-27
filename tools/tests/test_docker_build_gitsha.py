@@ -12,7 +12,7 @@ def rd(*p: str) -> str:
 class TestDockerBuildGitSha(unittest.TestCase):
     def test_build_all_resolves_and_passes_sha(self) -> None:
         s = rd("tools", "docker-build", "build_all.sh")
-        self.assertIn('git -C "$SRC" rev-parse --short=12 HEAD', s)
+        self.assertIn('git -C "$SRC" rev-parse --short=7 HEAD', s)
         self.assertIn("-dirty", s)
         self.assertIn('GITSHA=${GITSHA:-unknown}', s)
         self.assertIn('-e "VCFG_GIT_SHA=$GITSHA"', s)

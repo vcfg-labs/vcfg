@@ -157,12 +157,15 @@ static int mem_okc(mcache_t *c, uintptr_t a, size_t n, int32_t need)
         int vr = sceKernelVirtualQuery((const void *)cur, GV_VQ_FIND_NEXT, &vq, sizeof(vq));
         g_mq_us += sceKernelGetProcessTime() - tq;
         if (vr == 0 && (uintptr_t)vq.unk01 > cur && (uintptr_t)vq.unk01 < (1ull << 47)) {
-            // not mapped: the gap up to the next mapping is one negative range (garbage pointers of user data). Its
-            // start: the end of the nearest cached range below (or 1 MB) when one more query from there finds the same
-            // next mapping (nothing mapped in between), else cur
-            uintptr_t lo = cur, lb = 0x100000u;
+            // not mapped: the gap up to the next mapping is one negative range (garbage pointers of user data).
+            // PS4 mappings are 16 KB (0x4000) page-aligned, so cur's own 16 KB page is guaranteed unmapped; only issue
+            // a second query if the nearest cached range below (lb) sits below cur's 16 KB page start.
+            uintptr_t p0 = cur & ~(uintptr_t)0x3FFFu;
+            uintptr_t lo = p0 > 0x100000u ? p0 : 0x100000u, lb = 0x100000u;
             for (uint32_t i = 0; i < c->n && i < GV_MC_MAX; i++) if (c->e[i].e <= cur && c->e[i].e > lb) lb = c->e[i].e;
-            if (lb < cur) {
+            if (lb >= lo && lb < cur) {
+                lo = lb;
+            } else if (lb < lo) {
                 OrbisKernelVirtualQueryInfo v2;
                 memset(&v2, 0, sizeof(v2));
                 g_mq++;
@@ -517,6 +520,50 @@ typedef struct { uint64_t base; pm4_desc_t d, cap; uint32_t w, h, ord, draws, zd
                  uint32_t wdraws, late, fdraws, fscan, wscan, taa; } mv_cand_t;   // real CB writes seen (0 = writer unknown, T#-only);
                                                                 // sampled late; most draws of a scan frame that saw it
 static mv_cand_t g_mvc[MV_NC]; static int g_mvc_n = 0;       // IO thread
+// the size the game draws its scene at (scene.h), next to the scan-out size g_dw x g_dh. IO thread: scene_note (a
+// complete game scan). SCENE_NONE = not known yet: everything works as at the scan-out size
+#include "scene.h"
+static scene_t g_scene, g_scene_next;
+static volatile uint32_t g_scene_wh = 0;   // width << 16 | height of a scaled scene, 0 = the scan-out size (any thread)
+static uint64_t g_own[16];
+static volatile uint32_t g_nown, g_own_read, g_own_looks;   // the last: how much is still to be looked at for that (gvlook.h)
+#define GV_OWN_LOOKS 18u   // a frame of the scene counts as three
+void gv_set_own(void *const *bufs, uint32_t n)
+{
+    __atomic_store_n(&g_nown, 0u, __ATOMIC_RELEASE);
+    __atomic_store_n(&g_own_read, 0u, __ATOMIC_RELEASE);
+    for (uint32_t i = 0; i < n && i < 16u; i++) g_own[i] = (uint64_t)(uintptr_t)bufs[i];
+    __atomic_store_n(&g_nown, n > 16u ? 16u : n, __ATOMIC_RELEASE);
+    __atomic_store_n(&g_own_looks, GV_OWN_LOOKS, __ATOMIC_RELEASE);
+}
+int gv_own_read(void) { return __atomic_load_n(&g_own_read, __ATOMIC_ACQUIRE) != 0u; }
+uint32_t gv_scene_wh(void) { return __atomic_load_n(&g_scene_wh, __ATOMIC_ACQUIRE); }
+// gv_scene_changed: the game was told another size (render_mode.h, any thread). The canvas gets no target from that moment on;
+// SCENE_MOVE_US later, when no frame of the old size is under way, the IO thread drops them and the search starts anew
+#define SCENE_MOVE_US 300000u
+static volatile uint64_t g_scene_moved = 0;   // process time of the change, 0 = none
+static int g_scene_ask = 0;                   // IO thread: 1 = dropped, no scan has told the new size yet
+static int scene_moving(void)                 // at most a second: never the end of the vectors if the IO thread stands
+{
+    uint64_t t = __atomic_load_n(&g_scene_moved, __ATOMIC_ACQUIRE);
+    return t && sceKernelGetProcessTime() - t < 1000000u;
+}
+static int scene_scaled(void) { return __atomic_load_n(&g_scene_wh, __ATOMIC_ACQUIRE) != 0u; }
+// the size the game's depth and velocity targets are measured against
+static void scene_size(uint32_t *w, uint32_t *h)
+{
+    uint32_t s = __atomic_load_n(&g_scene_wh, __ATOMIC_ACQUIRE);
+    *w = s ? s >> 16 : g_dw; *h = s ? s & 0xFFFFu : g_dh;
+}
+// a depth size the canvas scales: about 16:9, 1280x720 .. 3840x2160. A smaller one only when it is the scene of the
+// game: next to a full-size scene it is a helper target of a half-resolution pass
+static int z_size_usable(uint32_t w, uint32_t h)
+{
+    uint64_t a = (uint64_t)w * 9u, b = (uint64_t)h * 16u;
+    uint32_t s = __atomic_load_n(&g_scene_wh, __ATOMIC_ACQUIRE);
+    if (w > 3840u || h > 2160u || (a >= b ? a - b : b - a) * 10u > b) return 0;
+    return (w >= 1280u && h >= 720u) || (s && scene_near(w, s >> 16) && scene_near(h, s & 0xFFFFu));
+}
 // TAA resolve pass detector (taa_scan, before mv_score): see there
 #define GV_TAA_SKIP_SCANS 24u
 // taa2: boost ON by default (no gv_taa file, or a file without 'off'); 'off' token = shadow only; 'skip' opt-in
@@ -544,9 +591,11 @@ static int g_probe_diag = 0;                    // depth_probe lists the title: 
 #define ZFG_REFRESH_US 120000000u
 static int g_zfg = 0;
 static struct {
-    volatile uint32_t gen;                       // even = stable
+    volatile uint32_t gen;                       // even = stable (identity changes)
+    volatile uint32_t drs_seq;                   // even = stable (in-place DRS w/h updates keep Z.gen)
     volatile int ok, want_scan, id;
     pm4_desc_t d; uint64_t addr; uint32_t w, h; int zrev;
+    uint32_t drs_w, drs_h, drs_n;                // IO thread: DRS size seen but not taken yet, different sizes in a row
     uint32_t found, lost, id_miss;
     uint32_t mem_frames; int mem_good; uint64_t mem_addr;   // submit thread
     int seeded;                                              // the target came from gvcache (IO thread writes)
@@ -582,6 +631,64 @@ static int v_stale_now(void);
 static int g_mvfg = 0;
 static uint64_t g_zsw_addr = 0; static uint32_t g_zsw_n = 0, g_zsw_gen = 0;
 #define ZREJ_N 4
+// ZNOISE: the depth surface whose words are no depth now (gv_zfg_noise): compressed and never expanded, or its memory holds something else for
+// a while (loading, a film, a menu). Nothing is dropped for it: the target keeps its place and the vectors run on, z_flat hands it out
+// FLAT, every reader gets the far plane. The way out is a LOOK: a pass of the canvas that reads the real words of a surface and nothing of
+// the picture (gv_zfg_look / gv_zfg_looked). Looked at are this surface and the copies the scans have noted, partial scans too. Plausible depth
+// is not enough for a copy, it may be another view or an old frame: it has to hold the same words as this surface in the same frame, in the
+// cells where this one is readable (5 to 15 % of a compressed surface; packs of three titles: a copy 44 to 66 % of them, the copy one frame
+// later 0 to 4 %, another surface none). Such a one is the target from then on (z_adopt), and held against this one still
+#define ZLOOK_N 4
+#define ZLOOK_FAST 30u               // frames between two looks, for the first 16; then, and while a copy is the target:
+#define ZLOOK_SLOW 120u
+static uint64_t g_znoise = 0;
+static int g_znoise_rev = 0;         // its Z direction, that of its copies
+typedef struct { uint64_t addr; pm4_desc_t d; uint32_t w, h, n, scan; int zrev; } zlook_t;   // a copy: how many passes read it, seen in which scan
+static zlook_t g_zlook[ZLOOK_N];     // [0] the drawn surface (g_znoise), then its copies. IO thread; addr 0 = being written / none
+static uint32_t g_zlook_scan = 0;    // scans that showed the drawn surface: a copy not seen in the last ZLOOK_AGE of them is gone
+#define ZLOOK_AGE 2u
+static volatile uint32_t g_zlook_new = 0;     // copies not looked at yet (bits)
+static uint32_t g_zlook_fr = 0, g_zlook_n = 0, g_zlook_good = 0, g_zlook_bad = 0;   // submit thread: frames since the last look, looks, good /
+                                                                                    // failed ones in a row while a copy is the target
+static uint32_t g_zback = 0;         // how often the drawn surface took the place of its copy again
+static int g_zlook_i = 0;            // the look under way: which one, its address
+static uint64_t g_zlook_a = 0;
+static volatile uint64_t g_zadopt = 0;        // a look found depth here
+static volatile int g_zdrop = 0;              // or: the copy in use is none, back to the drawn surface as it is (flat)
+static int g_zflat = 0;              // gv_zfg_target handed out a flat depth
+static int z_noise(uint64_t a) { return a && __atomic_load_n(&g_znoise, __ATOMIC_ACQUIRE) == a; }
+static void z_noise_set(uint64_t a, int rev)
+{
+    if (z_noise(a)) return;
+    g_znoise_rev = rev; g_zlook_n = g_zlook_good = g_zlook_bad = 0u;
+    __atomic_or_fetch(&g_zlook_new, (1u << ZLOOK_N) - 2u, __ATOMIC_ACQ_REL);   // the copies that are known: at once
+    __atomic_store_n(&g_znoise, a, __ATOMIC_RELEASE);
+}
+// a scan takes the drawn surface a. What was found out about another one (its copies, the look on its way) says nothing about this one
+static void z_noise_leave(uint64_t a)
+{
+    if (z_noise(a) || !g_znoise) return;
+    z_noise_set(0u, 0);
+    __atomic_store_n(&g_zadopt, 0u, __ATOMIC_RELEASE);
+    g_zdrop = 0;
+    g_zback = 0u;
+}
+static void z_flat(uint32_t *t, uint64_t a, int rev)
+{
+    g_zflat = z_noise(a);
+    if (g_zflat) t[3] = (t[3] & ~7u) | (rev ? 0u : 1u);   // DST_SEL_X = a constant
+}
+static void z_look_put(int k, uint64_t a, const pm4_desc_t *d, uint32_t w, uint32_t h, int rev, uint32_t n)
+{
+    zlook_t *l = &g_zlook[k];
+    if (l->addr != a || l->n < n) l->n = n;
+    l->scan = g_zlook_scan;
+    if (l->addr == a && l->w == w && l->h == h && l->d.pitch == d->pitch && l->d.tile == d->tile && l->zrev == rev) return;
+    __atomic_store_n(&l->addr, 0u, __ATOMIC_RELEASE);
+    l->d = *d; l->w = w; l->h = h; l->zrev = rev;
+    __atomic_store_n(&l->addr, a, __ATOMIC_RELEASE);
+    if (k) __atomic_or_fetch(&g_zlook_new, 1u << k, __ATOMIC_ACQ_REL);
+}
 static struct { uint64_t addr; uint32_t fmt, w, h; int zrev; } g_zrej[ZREJ_N];
 static uint32_t g_zrej_next = 0;
 static int z_rej_match(uint64_t a, uint32_t fmt, uint32_t w, uint32_t h, int zrev)
@@ -631,8 +738,9 @@ static int v_stale_now(void)
 #define GVC_REQ_V_GIVEUP    16   // every decode of the velocity target failed this session (gvwalk round 2)
 #define GVC_REQ_V_BAN       32   // a gv_wide candidate failed all its decodes on real motion: store in gvcache ban list
 #define GVC_REQ_V_BAN_CLEAR 64   // every candidate was banned: clear gvcache bans and search again
-#define GVC_REQ_V_DROP     128   // a session-confirmed wide decode was revoked: clear GC.v so gvc_tick does not re-seed it
+#define GVC_REQ_V_DROP     128   // a wide decode failed the canvas check: the record goes when it is that very one (g_gvc_drop_*), so gvc_tick does not re-seed it
 static volatile uint32_t g_gvc_req = 0, g_gvc_vgood = 0, g_gvc_vbad = 0, g_gvc_zgood = 0;
+static volatile uint32_t g_gvc_known = 0xffffffffu;   // the target generation an earlier session has confirmed (gv_mvfg_known)
 static volatile uint64_t g_tr_hist = 0;   // recent informative checks (bit 0 = latest: 1 good, 0 bad)
 static volatile uint32_t g_tr_inf = 0;    // monotonic informative check count (good + bad)
 #define GV_TRUST_GOOD    30u              // good canvas checks before unconfirmed game vectors make the middle frame
@@ -667,6 +775,7 @@ static int gv_trust_window_ok(uint32_t inf0, uint32_t good_gen)
     return rbad * GV_TRUST_BAD_DIV <= rgood;
 }
 static volatile uint64_t g_gvc_ban_addr = 0;
+static volatile uint64_t g_gvc_drop_addr = 0; static float g_gvc_drop_dec[4];   // written before GVC_REQ_V_DROP is set
 static int g_gvc_vscore = 0, g_gvc_vtok = 0;
 static int g_camcb = 0, g_gvc_cam_dirty = 0;
 // camnet: /data/bb_probe/cam_mv (with cam_cb): the canvas builds motion vectors from the trusted camera (gvcam.h follow);
@@ -884,7 +993,7 @@ static uint32_t g_fr_hcalls = 0, g_fr_hentries = 0, g_fr_hbig = 0, g_sc_hcalls =
 // descriptors (same encodings as fg8_table.h make_t / make_v)
 static void mk_v(uint32_t *v, uint64_t a, uint32_t nbytes)
 {
-    v[0] = (uint32_t)a; v[1] = (uint32_t)(a >> 32) & 0xFFFFu; v[2] = nbytes; v[3] = 0x00027FAC;
+    v[0] = (uint32_t)a; v[1] = (uint32_t)(a >> 32) & 0xFFFu; v[2] = nbytes; v[3] = 0x00027FAC;
 }
 // T# of a game target: IMG_DATA_FORMAT = CB FORMAT numbering, IMG_NUM_FORMAT = CB NUMBER_TYPE except SRGB (6 -> 9)
 static int mk_t_target(uint32_t *t, uint64_t a, const pm4_desc_t *d, uint32_t w, uint32_t h)
@@ -901,7 +1010,7 @@ static int mk_t_target(uint32_t *t, uint64_t a, const pm4_desc_t *d, uint32_t w,
     }
     if (!w || !h || w > 16384 || h > 16384 || d->pitch < w) return 0;
     t[0] = (uint32_t)(a >> 8);
-    t[1] = (uint32_t)((a >> 40) & 0xFFu) | (dfmt << 20) | (nfmt << 26);
+    t[1] = (uint32_t)((a >> 40) & 0x3Fu) | (dfmt << 20) | (nfmt << 26);
     t[2] = (w - 1u) | ((h - 1u) << 14);
     t[3] = 4u | (5u << 3) | (6u << 6) | (7u << 9) | ((d->tile & 0x1Fu) << 20) | (9u << 28);   // XYZW, tile index, 2D
     t[4] = (d->pitch - 1u) << 13;
@@ -1132,11 +1241,164 @@ static void probe_frame_end(void)
     g_pd_cur = -1;
 }
 
+// loading-screen gate (gv.h gv_load_step): dwords of this frame's hooks, latched at the flip
+static volatile uint32_t g_load_frame_dw = 0, g_load_last_dw = 0, g_load_on = 0, g_load_low = 0, g_load_high = 0;
+
+#define GV_LOAD_MAX_DCB 16u
+#define GV_LOAD_MAX_PKTS 16384u
+#define GV_LOAD_MAX_HOPS 64u
+#define GV_LOAD_MAX_STEPS 65536u
+typedef struct { const uint32_t *p; uint32_t dw; uint32_t seq; } gv_load_dcb_t;
+typedef struct { gv_load_dcb_t e[GV_LOAD_MAX_DCB]; uint32_t n; uint32_t dw; mcache_t mcl; } gv_load_ctx_t;
+static gv_load_dcb_t g_load_dcb[GV_LOAD_MAX_DCB];
+static volatile uint32_t g_load_ndcb = 0, g_load_lock = 0, g_load_seq = 1u;
+
+static int gv_load_ib_seen(const uint64_t *seen, uint32_t nseen, uint64_t a)
+{
+    for (uint32_t i = 0; i < nseen; i++) if (seen[i] == a) return 1;
+    return 0;
+}
+
+static void gv_load_walk_one(mcache_t *mcl, const uint32_t *cur, uint32_t sz, int depth, uint32_t *pkts, uint32_t *hops,
+                             uint32_t *steps, uint64_t *seen, uint32_t *nseen, uint32_t *dw_io)
+{
+    uint32_t q = 0;
+    while (q < sz && *pkts < GV_LOAD_MAX_PKTS && *steps < GV_LOAD_MAX_STEPS && *dw_io < GV_LOAD_DW) {
+        (*steps)++;
+        uint32_t h = cur[q], t = h >> 30;
+        if (t == 2u) { q++; continue; }
+        if (t == 0u) {
+            uint32_t n0 = ((h >> 16) & 0x3FFFu) + 2u;
+            if (n0 > sz - q) break;
+            q += n0;
+            continue;
+        }
+        if (t != 3u) break;
+        (*pkts)++;
+        uint32_t op = (h >> 8) & 0xFFu, cnt = (h >> 16) & 0x3FFFu;
+        uint32_t n = (op == 0x10u && cnt == 0x3FFFu) ? 1u : cnt + 2u;
+        if (n > sz - q) break;
+        if (op == 0x3Fu && n >= 4u) {
+            uint64_t ib_a = (uint64_t)(cur[q + 1u] & ~3u) | ((uint64_t)(cur[q + 2u] & 0xFFFFu) << 32);
+            uint32_t ib_sz = cur[q + 3u] & 0xFFFFFu, chain = (cur[q + 3u] >> 20) & 1u;
+            if (ib_sz > 0u && ib_sz <= 0x100000u && !(ib_a & 3u) && ib_a >= 0x100000ull && ib_a < (1ull << 47)) {
+                if (chain) {
+                    uint32_t tail = sz - (q + n);
+                    uint32_t base = *dw_io > tail ? *dw_io - tail : 0u;
+                    *dw_io = base > (0xFFFFFFFFu - ib_sz) ? 0xFFFFFFFFu : base + ib_sz;
+                    if (*dw_io >= GV_LOAD_DW) return;
+                    if (*hops >= GV_LOAD_MAX_HOPS || ib_a == (uint64_t)(uintptr_t)cur ||
+                        gv_load_ib_seen(seen, *nseen, ib_a) ||
+                        !mem_okc(mcl, (uintptr_t)ib_a, (size_t)ib_sz * 4u, PROT_CPU_READ))
+                        break;
+                    if (*nseen < GV_LOAD_MAX_HOPS) seen[(*nseen)++] = ib_a;
+                    cur = (const uint32_t *)(uintptr_t)ib_a;
+                    sz = ib_sz;
+                    q = 0;
+                    (*hops)++;
+                    continue;
+                } else {
+                    *dw_io = *dw_io > (0xFFFFFFFFu - ib_sz) ? 0xFFFFFFFFu : *dw_io + ib_sz;
+                    if (*dw_io >= GV_LOAD_DW) return;
+                    if (depth < 4 && *hops < GV_LOAD_MAX_HOPS && !gv_load_ib_seen(seen, *nseen, ib_a) &&
+                        mem_okc(mcl, (uintptr_t)ib_a, (size_t)ib_sz * 4u, PROT_CPU_READ)) {
+                        if (*nseen < GV_LOAD_MAX_HOPS) seen[(*nseen)++] = ib_a;
+                        (*hops)++;
+                        gv_load_walk_one(mcl, (const uint32_t *)(uintptr_t)ib_a, ib_sz, depth + 1, pkts, hops, steps, seen, nseen, dw_io);
+                        if (*dw_io >= GV_LOAD_DW) return;
+                    }
+                }
+            }
+        }
+        q += n;
+    }
+}
+
+static void gv_load_ib_walk_cb(void *arg)
+{
+    gv_load_ctx_t *ctx = (gv_load_ctx_t *)arg;
+    uint32_t pkts = 0, hops = 0, steps = 0, nseen = 0;
+    uint64_t seen[GV_LOAD_MAX_HOPS];
+    memset(seen, 0, sizeof(seen));
+    ctx->mcl.n = 0;
+    for (uint32_t i = 0; i < ctx->n && ctx->dw < GV_LOAD_DW && pkts < GV_LOAD_MAX_PKTS && steps < GV_LOAD_MAX_STEPS; i++) {
+        const uint32_t *cur = ctx->e[i].p;
+        uint32_t sz = ctx->e[i].dw;
+        if (!cur || !sz || sz > 0x100000u || ((uintptr_t)cur & 3u)) continue;
+        if (!mem_okc(&ctx->mcl, (uintptr_t)cur, (size_t)sz * 4u, PROT_CPU_READ)) continue;
+        gv_load_walk_one(&ctx->mcl, cur, sz, 0, &pkts, &hops, &steps, seen, &nseen, &ctx->dw);
+    }
+}
+
+static volatile int g_gv_load_gate = 1;
+void gv_set_load_gate(int on) { __atomic_store_n(&g_gv_load_gate, on ? 1 : 0, __ATOMIC_RELEASE); }
+static uint32_t gv_load_resolve_ibs(uint32_t dw)
+{
+    if (!__atomic_load_n(&g_gv_load_gate, __ATOMIC_RELAXED)) return dw;
+    static gv_load_ctx_t ctx;   /* single flip-thread consumer, off fiber stack */
+    ctx.n = 0;
+    ctx.dw = dw;
+    uint32_t cur_seq = __atomic_fetch_add(&g_load_seq, 1u, __ATOMIC_ACQ_REL);
+    int got = 0;
+    for (int sp = 0; sp < 512; sp++) {
+        if (__atomic_exchange_n(&g_load_lock, 1u, __ATOMIC_ACQUIRE) == 0u) { got = 1; break; }
+    }
+    if (got) {
+        uint32_t n = __atomic_load_n(&g_load_ndcb, __ATOMIC_RELAXED);
+        if (n > GV_LOAD_MAX_DCB) n = GV_LOAD_MAX_DCB;
+        uint32_t keep = 0u, out_n = 0u;
+        for (uint32_t i = 0; i < n; i++) {
+            if (g_load_dcb[i].seq <= cur_seq) {
+                if (g_load_dcb[i].seq == cur_seq) ctx.e[out_n++] = g_load_dcb[i];
+            } else {
+                g_load_dcb[keep++] = g_load_dcb[i];
+            }
+        }
+        ctx.n = out_n;
+        __atomic_store_n(&g_load_ndcb, keep, __ATOMIC_RELAXED);
+        __atomic_store_n(&g_load_lock, 0u, __ATOMIC_RELEASE);
+    }
+    if (ctx.dw >= GV_LOAD_DW || ctx.n == 0u) return ctx.dw;
+    (void)vcfg_probe_call(gv_load_ib_walk_cb, &ctx);
+    return ctx.dw;
+}
+
+void gv_note_submit_dcb(uint32_t count, void *const *dcb, const uint32_t *dcbSz)
+{
+    if (!g_probe || !__atomic_load_n(&g_gv_load_gate, __ATOMIC_RELAXED) || !dcb || !dcbSz || !count) return;
+    if (__atomic_load_n(&g_load_frame_dw, __ATOMIC_RELAXED) >= GV_LOAD_DW) return;
+    int got = 0;
+    for (int sp = 0; sp < 256; sp++) {
+        if (__atomic_exchange_n(&g_load_lock, 1u, __ATOMIC_ACQUIRE) == 0u) { got = 1; break; }
+    }
+    if (!got) return;
+    uint32_t seq = __atomic_load_n(&g_load_seq, __ATOMIC_RELAXED);
+    uint32_t n = __atomic_load_n(&g_load_ndcb, __ATOMIC_RELAXED);
+    if (n > GV_LOAD_MAX_DCB) n = GV_LOAD_MAX_DCB;
+    uint32_t keep = 0u;
+    for (uint32_t i = 0; i < n; i++) {
+        if (g_load_dcb[i].seq >= seq) g_load_dcb[keep++] = g_load_dcb[i];
+    }
+    n = keep;
+    for (uint32_t i = 0; i < count && i < 64u && n < GV_LOAD_MAX_DCB; i++) {
+        if (dcb[i] && !((uintptr_t)dcb[i] & 3u) && dcbSz[i] >= 16u) {
+            g_load_dcb[n].p = (const uint32_t *)dcb[i];
+            g_load_dcb[n].dw = dcbSz[i] / 4u;
+            g_load_dcb[n].seq = seq;
+            n++;
+        }
+    }
+    __atomic_store_n(&g_load_ndcb, n, __ATOMIC_RELAXED);
+    __atomic_store_n(&g_load_lock, 0u, __ATOMIC_RELEASE);
+}
+
 void gv_note_submit(int kind, uint32_t count, const uint32_t *dcbSz)
 {
-    if (!g_probe || __atomic_load_n(&g_search_locked, __ATOMIC_RELAXED) || kind < 0 || kind > 4) return;
+    if (!g_probe || kind < 0 || kind > 4) return;
     uint32_t dw = 0;
     for (uint32_t i = 0; dcbSz && i < count && i < 4096u; i++) dw += dcbSz[i] / 4u;   // betafix G: every entry (was 64)
+    __atomic_add_fetch(&g_load_frame_dw, dw, __ATOMIC_RELAXED);   // before the locked return: the gate runs after the lock
+    if (__atomic_load_n(&g_search_locked, __ATOMIC_RELAXED)) return;
     if (count > __atomic_load_n(&g_ps_emax, __ATOMIC_RELAXED)) __atomic_store_n(&g_ps_emax, count, __ATOMIC_RELAXED);
     if (count > __atomic_load_n(&g_ps_emax_all, __ATOMIC_RELAXED)) __atomic_store_n(&g_ps_emax_all, count, __ATOMIC_RELAXED);
     if (count > PM4_MAX_ENTRY) { __atomic_add_fetch(&g_ps_big, 1u, __ATOMIC_RELAXED); __atomic_add_fetch(&g_ps_big_all, 1u, __ATOMIC_RELAXED); }
@@ -1164,8 +1426,27 @@ void gv_frame_flip(uint32_t index, uint32_t pitch, uint32_t tile, uint32_t dfmt,
     g_pd_flip_idx = index; g_pd_dpitch = pitch; g_pd_dtile = tile; g_pd_dfmt = dfmt;
     if (ticks_per_ms) g_pd_rate = ticks_per_ms;
     gv_note_flip_dt(sceKernelGetProcessTime());
+    {
+        uint32_t dw = __atomic_exchange_n(&g_load_frame_dw, 0u, __ATOMIC_RELAXED), low = g_load_low, high = g_load_high;
+        dw = gv_load_resolve_ibs(dw);
+        int on = gv_load_step((int)g_load_on, dw, &low, &high);
+        g_load_low = low; g_load_high = high;
+        __atomic_store_n(&g_load_last_dw, dw, __ATOMIC_RELAXED);
+        __atomic_store_n(&g_load_on, (uint32_t)on, __ATOMIC_RELEASE);
+    }
     if (__atomic_load_n(&g_search_locked, __ATOMIC_RELAXED)) return;
     __atomic_add_fetch(&g_ps_frames, 1u, __ATOMIC_RELAXED);
+}
+
+int gv_loading_now(void)
+{
+    return g_probe && __atomic_load_n(&g_load_on, __ATOMIC_ACQUIRE) ? 1 : 0;
+}
+
+void gv_loading_info(uint32_t *dw, uint32_t *held)
+{
+    if (dw) *dw = __atomic_load_n(&g_load_last_dw, __ATOMIC_RELAXED);
+    if (held) *held = g_load_on ? g_load_low : g_load_high;
 }
 
 // ---------------------------------------------------------------------------------------------------------------
@@ -1511,9 +1792,22 @@ static void taa_reset(void);
 static void taa_load(void);
 // canvas build: /data/bb_probe/depth_probe (diagnostics, dumps) and /data/bb_probe/depth_fg (the frame generator reads
 // the game's depth, see gv_zfg_target) both arm the scanner part of gv for the titles they list (or '*').
+static volatile int g_depthless_gv_flag;
+static void gv_read_depthless_flag(void)
+{
+    int fd = sceKernelOpen(GV_DIR "/depthless_gv", 0, 0);
+    __atomic_store_n(&g_depthless_gv_flag, fd >= 0 ? 1 : 0, __ATOMIC_RELEASE);
+    if (fd >= 0) sceKernelClose(fd);
+}
+static uint32_t stuck_esc_us(uint32_t fdt, uint32_t boost)
+{
+    return (fdt > 0u && fdt < 22000u) ? 7000u : (boost >= 2u ? GVS_SEARCH_WALK_US : 12000u);
+}
+
 int gv_probe_load(void *(*alloc)(size_t, size_t, int))
 {
     gv_read_title();
+    gv_read_depthless_flag();
     g_mv_npin = 0; g_mv_pin_hint = 0;
     int split = 0, mv = 0;
     int pfam = 0, mfam = 0;
@@ -1632,7 +1926,9 @@ static struct {
     uint64_t t_cand;                 // when the current candidate / trial started (no-capture timeout)
     cand_t rej[12]; int nrej;        // hard rejections of this session (not retried by a re-scan)
 } S;
-static gv_rec_t g_snapcopy[GV_NB];
+// Lazily allocated only when classic mode-8 calibration ('v') captures a snapshot (saves 359 KB of permanent .bss)
+typedef struct { gv_rec_t snap[GV_NB]; float vtmp[GV_NB]; } gv_snap_mem_t;
+static gv_snap_mem_t *g_snapm = NULL;
 
 void gv_start(int mode8)
 {
@@ -1804,6 +2100,8 @@ static void frame_begin(void)
     if (track && g_probe && g_mv && MVD.n > 0) { R.pf.trk_desc = MVD.c[0].d; R.pf.trk_ordinal = MVD.c[0].ord; }
     R.pf.ndisplay = (uint32_t)g_ndisp;
     for (int i = 0; i < g_ndisp; i++) R.pf.display[i] = g_disp[i];
+    R.pf.nown = __atomic_load_n(&g_nown, __ATOMIC_ACQUIRE);
+    for (uint32_t i = 0; i < R.pf.nown; i++) R.pf.own[i] = g_own[i];
     // Allow 10 ms budget on the first 8 tracking frames of a candidate so large-DCB games (e.g. CUSA08519: 118k dwords)
     // can lock in the O(1) fast-track (R.addr_same >= 8) instead of aborting at 1.5 ms on every frame.
     uint32_t trk_budget = (track && R.addr_same < 8u && R.walk_n < 12u) ? 10000u : 1500u;
@@ -1821,13 +2119,15 @@ static void frame_begin(void)
     if (g_gvscan && R.mode == PM4_FULL) R.pf.budget_us = GVS_WALK_MS * 1000u;
     if (R.mode == PM4_FULL && g_probe && g_mvsearch && !g_scan_only && !__atomic_load_n(&g_search_locked, __ATOMIC_RELAXED)) {
         if (g_cam_only_scan) R.pf.budget_us = GVS_CAM_WALK_US;
-        else if (!__atomic_load_n(&g_mv_done, __ATOMIC_RELAXED) && !__atomic_load_n(&g_search_slow, __ATOMIC_RELAXED))
-            R.pf.budget_us = !g_gvscan && g_gvwc.walk_ms ? g_gvwc.walk_ms * 1000u : GVS_SEARCH_WALK_US;
+        else if (!g_gvscan && !__atomic_load_n(&g_mv_done, __ATOMIC_RELAXED) && !__atomic_load_n(&g_search_slow, __ATOMIC_RELAXED))
+            R.pf.budget_us = g_gvwc.walk_ms ? g_gvwc.walk_ms * 1000u : GVS_SEARCH_WALK_US;
         uint32_t fdt = __atomic_load_n(&g_flip_dt_us, __ATOMIC_RELAXED);
         if (fdt >= GVS_SLOW_FRAME_DT_US && !(!g_gvscan && g_gvwc.walk_ms)) {
             uint32_t cap_us = (g_cam_only_scan || __atomic_load_n(&g_search_slow, __ATOMIC_RELAXED))
                             ? GVS_CAM_WALK_US : GVS_30FPS_WALK_US;
             if (R.pf.budget_us > cap_us) R.pf.budget_us = cap_us;
+        } else if (fdt > 0u && fdt < 22000u && !(!g_gvscan && g_gvwc.walk_ms) && R.pf.budget_us > GVS_WALK_MS * 1000u) {
+            R.pf.budget_us = GVS_WALK_MS * 1000u;   // 60 fps gameplay: never stall submit thread for 25 ms!
         }
     }
     if (R.mode == PM4_FULL && g_probe && !g_mvsearch && gv_resumable_walk() && !g_scan_only &&
@@ -1853,7 +2153,8 @@ static void frame_begin(void)
             lg("GVS stuck-piece budget boost limit (%u frames > 5 ms) reached: staying at 5 ms for this session\n",
                GVS_STUCK_BOOST_MAX);
         } else {
-            uint32_t esc = g_walk_stuck_boost >= 2u ? GVS_SEARCH_WALK_US : 12000u;
+            uint32_t fdt3 = __atomic_load_n(&g_flip_dt_us, __ATOMIC_RELAXED);
+            uint32_t esc = stuck_esc_us(fdt3, g_walk_stuck_boost);
             if (R.pf.budget_us < esc) {
                 R.pf.budget_us = esc;
                 g_walk_stuck_total++;
@@ -1869,7 +2170,7 @@ static void frame_begin(void)
     // ended (g_mv_done) or in the cam-only scans
     R.pf.taa_on = R.mode == PM4_FULL && g_probe && (g_mvfg || g_gvwide) && !g_cam_only_scan && !g_scan_only &&
                   !__atomic_load_n(&g_mv_done, __ATOMIC_RELAXED) && !__atomic_load_n(&g_search_locked, __ATOMIC_RELAXED);
-    R.pf.taa_sw = g_dw; R.pf.taa_sh = g_dh;
+    scene_size(&R.pf.taa_sw, &R.pf.taa_sh);
     if (g_camcb) gvcam_frame_begin();
     pm4_frame_begin(&R.pf);
     R.m0_calls = g_mc_calls; R.m0_q = g_mq; R.m0_gap = g_mq_gap; R.m0_us = g_mq_us;
@@ -2537,10 +2838,48 @@ static void write_scan_file(const pm4_frame_t *f, uint32_t n)
     fclose(o);
 }
 
+// The main target: of those with the shape of the screen (a shadow map is square) the one with the most draws.
+static uint32_t g_main_w, g_main_h, g_main_draws;   // io thread only
+static uint32_t g_main_sizes[16], g_main_nsizes;    // width << 16 | height of every target of that shape in the same frame
+static uint32_t g_main_scans;                       // frames that had one
+static uint32_t g_frame_draws;                      // of the last frame, whether it had one or not
+static uint32_t g_main_zw, g_main_zh, g_main_zdraws;   // of those targets the one with the most depth tested draws
+int gv_half_wide;                                       // a PS4 Pro (set in plugin_load): a target half as wide counts too, checkerboard
+static void main_target_note(const pm4_frame_t *f)
+{
+    uint32_t most = 0, n = 0, mostz = 0;
+    g_frame_draws = f->draws;
+    for (uint32_t i = 0; i < f->nrt; i++) {
+        const pm4_rt_t *r = &f->rt[i];
+        const uint32_t w = gv_half_wide && r->w < r->h ? 2u * r->w : r->w;
+        if ((r->flags & PM4RT_TSONLY) || !r->draws || w * 9u < r->h * 15u || w * 9u > r->h * 17u) continue;
+        const uint32_t size = r->w << 16 | r->h;
+        uint32_t j = 0;
+        while (j < n && g_main_sizes[j] != size) j++;
+        if (j == n && n < 16u) { g_main_sizes[n++] = size; g_main_nsizes = n; }
+        if (r->zdraws > mostz) { mostz = r->zdraws; g_main_zw = r->w; g_main_zh = r->h; }
+        if (r->draws <= most) continue;
+        most = r->draws;
+        g_main_w = r->w; g_main_h = r->h; g_main_draws = f->draws;
+    }
+    if (most) { g_main_scans++; g_main_zdraws = mostz; }
+}
+uint32_t gv_target_scans(void) { return g_main_scans; }
+uint32_t gv_frame_draws(void) { return g_frame_draws; }
+uint32_t gv_main_target(uint32_t *w, uint32_t *h) { *w = g_main_w; *h = g_main_h; return g_main_draws; }
+uint32_t gv_scene_target(uint32_t *w, uint32_t *h) { *w = g_main_zw; *h = g_main_zh; return g_main_zdraws; }
+int gv_has_target(uint32_t w, uint32_t h)
+{
+    for (uint32_t i = 0; i < g_main_nsizes; i++)
+        if ((g_main_sizes[i] >> 16) + 16u - w <= 32u && (g_main_sizes[i] & 0xFFFFu) + 16u - h <= 32u) return 1;
+    return 0;
+}
+
 static void process_scan(void)
 {
     late_report();
     pm4_frame_t *f = &g_scan;
+    main_target_note(f);
     S.scans++;
     S.last_scan_draws = f->draws;
     if (f->abort && f->abort != 99) {
@@ -2634,10 +2973,10 @@ static void process_scan(void)
     }
     start_candidate(0);
 }
+#include "gvlook.h"
 
 // 'z' view before calibration: robust centre / spread of the raw values of the last snapshot, so that 1 MAD of the raw
 // values shows as 8 px (the structure of an unknown buffer becomes visible whatever its units)
-static float g_vtmp[GV_NB];
 static float kth_(float *a, int n, int k)
 {
     int lo = 0, hi = n - 1;
@@ -2650,17 +2989,19 @@ static float kth_(float *a, int n, int k)
 }
 static void view_norm(const gv_rec_t *rec)
 {
+    if (!g_snapm) return;
+    float *vtmp = g_snapm->vtmp;
     float med[2], va[2];
     for (int ax = 0; ax < 2; ax++) {
         int n = 0;
         for (int i = 0; i < GV_NB; i++) {
             float v = ax ? rec[i].ry : rec[i].rx; uint32_t u; memcpy(&u, &v, 4);
-            if ((rec[i].flags & GVREC_GVALID) && (u & 0x7F800000u) != 0x7F800000u) g_vtmp[n++] = v;
+            if ((rec[i].flags & GVREC_GVALID) && (u & 0x7F800000u) != 0x7F800000u) vtmp[n++] = v;
         }
         if (n < 64) return;
-        med[ax] = kth_(g_vtmp, n, n / 2);
-        for (int i = 0; i < n; i++) { float d = g_vtmp[i] - med[ax]; g_vtmp[i] = d < 0 ? -d : d; }
-        float mad = kth_(g_vtmp, n, n / 2);
+        med[ax] = kth_(vtmp, n, n / 2);
+        for (int i = 0; i < n; i++) { float d = vtmp[i] - med[ax]; vtmp[i] = d < 0 ? -d : d; }
+        float mad = kth_(vtmp, n, n / 2);
         va[ax] = mad > 1e-12f ? 8.0f / mad : 1.0f;
     }
     S.cfg.vax = va[0]; S.cfg.vay = va[1]; S.cfg.vbx = -va[0] * med[0]; S.cfg.vby = -va[1] * med[1];
@@ -2675,7 +3016,10 @@ static int snap_ready(void)
         return 0;
     }
     S.snap_wait = 0;
-    memcpy(g_snapcopy, GVO(GVO_SNAP), sizeof(g_snapcopy));   // onion memory: cached CPU reads
+    if (!g_snapm && g_gv_alloc)
+        g_snapm = (gv_snap_mem_t *)g_gv_alloc((sizeof(*g_snapm) + 0xFFFFu) & ~(size_t)0xFFFFu, 0x10000, 0 /*WB_ONION*/);
+    if (!g_snapm) { g_snap_state = 0; return 0; }
+    memcpy(g_snapm->snap, GVO(GVO_SNAP), sizeof(g_snapm->snap));   // onion memory: cached CPU reads
     g_snap_state = 0;
     return 1;
 }
@@ -2808,6 +3152,7 @@ static const char *mv_decode(uint32_t num)
 // decides); with the token 'skip' a title with no TAA pass in GV_TAA_SKIP_SCANS complete game scans (and no vectors
 // found / cached) ends the vector search at once and goes to the camera / depth path (gvs_tick, as a give-up).
 static int z_evidence(const pm4_rt_t *z);
+static void z_look_scan(const pm4_frame_t *f);
 static int z_rev_of(const pm4_rt_t *z);
 static int z_pick(const pm4_frame_t *f);
 static uint32_t z_tested(const pm4_rt_t *z);
@@ -2892,21 +3237,26 @@ static void taa_scan(pm4_frame_t *f)
 
 static int mv_score(const mv_cand_t *c)
 {
+    uint32_t sw, sh;
+    scene_size(&sw, &sh);
     int s = c->d.num == 7 ? 30 : c->d.num == 1 ? 20 : c->d.num == 0 ? 15 : 0;
     if (c->flags & PM4RT_SAMPLED) s += 20;
     if (c->zdraws) s += 20;
     if (c->draws >= 64u) s += 20;
-    if (c->w >= g_dw && c->h >= g_dh) s += 10;
+    if (c->w >= sw && c->h >= sh) s += 10;
     if (c->flags & PM4RT_ALIASED) s -= 30;
-    for (int i = 0; i < g_mv_npin; i++) if (g_mv_pin[i] == c->base && !g_mv_pin_hint) s += 1000 - 100 * i;
+    if (!scene_scaled())   // a pin is the address at the scan-out size; at another size other memory holds the target
+        for (int i = 0; i < g_mv_npin; i++) if (g_mv_pin[i] == c->base && !g_mv_pin_hint) s += 1000 - 100 * i;
     if (g_taa_boost && c->taa == 2u) s += 900;   // taa2: the geometry velocity the TAA velocity is made from
     else if (g_taa_boost && c->taa) s += g_taa_src ? 800 : 900;   // read by the TAA resolve pass (below an exact pin)
     return s;
 }
 
-// mv mode: remember every 2-channel 16-bit target of at least half the display size seen by this scan
+// mv mode: remember every 2-channel 16-bit target of at least half the scene size seen by this scan
 static void mv_collect(const pm4_frame_t *f)
 {
+    uint32_t sw, sh;
+    scene_size(&sw, &sh);
     int full_scan = !f->abort && f->draws >= GVW_GAME_DRAWS
 #ifdef GVO_SNAP
                     && g_scan_rs.result <= 1
@@ -2943,9 +3293,11 @@ static void mv_collect(const pm4_frame_t *f)
     for (uint32_t i = 0; i < f->nrt; i++) {
         const pm4_rt_t *r = &f->rt[i];
         if (r->d.depth || (r->flags & (PM4RT_DISPLAY | PM4RT_MSAA))) continue;
-        // mv32: a 2 x 32-bit FLOAT target only when a confirmed TAA resolve pass reads it (taa_scan); 16_16 as before
-        if (r->d.fmt != 5u && !(r->d.fmt == 11u && r->d.num == 7u && g_taa_vel && r->base == g_taa_vel)) continue;
-        if (r->w < g_dw / 2u || r->h < g_dh / 2u) continue;
+        // mv32: 2 x 32-bit FLOAT or 16_16_16_16 when a confirmed TAA resolve pass reads it (taa_scan); 16_16 as before
+        if (r->d.fmt != 5u &&
+            !((r->d.fmt == 11u && r->d.num == 7u) && g_taa_vel && r->base == g_taa_vel) &&
+            !(r->d.fmt == 12u && (r->d.num == 7u || r->d.num == 1u || r->d.num == 0u) && g_taa_vel && r->base == g_taa_vel)) continue;
+        if (r->w < sw / 2u || r->h < sh / 2u) continue;
         int j = -1;
         for (int k = 0; k < g_mvc_n; k++) if (g_mvc[k].base == r->base) { j = k; break; }
         int fresh = j < 0;
@@ -3010,6 +3362,7 @@ static void mv_collect(const pm4_frame_t *f)
 }
 
 // ---- gv_wide: IO thread (mvfg_pick when the standard gate found nothing, gv_mvfg_invalid of a wide target)
+static int g_gvwide_ext = 1;
 #if GV_FIT
 // gvfit (gvfit.h): the canvas thread hands one gmv_stats frame of the shadow to the IO thread (one slot, dropped while
 // full); the IO thread fits the units of the current wide target's address and, when the fit names a decode other than
@@ -3039,13 +3392,13 @@ static int gvf_hyps(uint64_t base, gvw_dec_t *h, int nh, int max)
     int j = gvf_ord_find(base);
     if (j < 0) return nh;
     for (int k = 0; k < g_gvf_ord[j].n; k++) {
-        gvw_dec_t o[GVW_MAXH + GVF_JUMPS];
+        gvw_dec_t o[GVW_MAXH_EXT + GVF_JUMPS];
         nh = gvfit_order(h, nh, g_gvf_ord[j].at[k], &g_gvf_ord[j].dec[k], o, max);
         memcpy(h, o, (size_t)nh * sizeof(h[0]));
     }
     return nh;
 }
-#define GVW_HMAX (GVW_MAXH + GVF_JUMPS)
+#define GVW_HMAX (GVW_MAXH_EXT + GVF_JUMPS)
 // one writer of V (review R-GC1): the canvas thread no longer drops the velocity target itself. gv_mvfg_invalid(_gen)
 // publishes the generation the failed checks judged (gen + 1, 0 = none); the IO thread (probe_tick -> mvinv_tick)
 // applies it only while that is still the current generation: a decode the fit inserted meanwhile is not failed by
@@ -3065,7 +3418,7 @@ static void mvinv_tick(void)
        V.ok ? "at" : "off, at", cur);
 }
 #else
-#define GVW_HMAX GVW_MAXH
+#define GVW_HMAX GVW_MAXH_EXT
 #endif
 // address -> index of its current decode (0 = none stored)
 static int mvw_hyp(uint64_t base)
@@ -3181,6 +3534,8 @@ static int mvw_all_banned_retry_tick(void)
 // 1 = a wide target is cached (V.wide), 0 = none (FG without game vectors)
 static int mvfg_pick_wide(uint64_t now)
 {
+    uint32_t sw, sh;   // the gate's bounds follow the scene; the decodes give display px
+    scene_size(&sw, &sh);
     if (!g_mvw_gaveup) g_mvw_retry_pend = 0;
     (void)mvw_all_banned_retry_tick();
     uint64_t nreq = __atomic_exchange_n(&g_mvw_next_req, 0ull, __ATOMIC_ACQ_REL);
@@ -3199,9 +3554,10 @@ static int mvfg_pick_wide(uint64_t now)
         uint32_t banned = 0, paused = 0, small = 0, dead = 0;
         for (int k = 0; k < g_mvc_n; k++) {
             const mv_cand_t *c = &g_mvc[k];
-            int r = gvw_eligible(c->d.depth, c->d.fmt, c->d.num, c->w, c->h, c->flags, c->score, g_dw, g_dh);
+            int r = g_gvwide_ext ? gvw_eligible_ext(c->d.depth, c->d.fmt, c->d.num, c->w, c->h, c->flags, c->score, sw, sh, (int)c->taa)
+                                 : gvw_eligible(c->d.depth, c->d.fmt, c->d.num, c->w, c->h, c->flags, c->score, sw, sh);
             // writer unknown (T#-only): display size, sampled late (gvw_unknown_ok); the canvas check judges it
-            if (r == GVW_OK && !c->wdraws && !(g_taa_boost && c->taa)) r = gvw_unknown_ok(c->d.fmt, c->d.num, c->w, c->h, c->flags, (int)c->late, g_dw, g_dh);
+            if (r == GVW_OK && !c->wdraws && !(g_taa_boost && c->taa)) r = gvw_unknown_ok(c->d.fmt, c->d.num, c->w, c->h, c->flags, (int)c->late, sw, sh);
             if (r != GVW_OK) continue;
             if (c->fdraws < GVW_GAME_DRAWS) { small++; continue; }   // seen only in small frames (menu / loading)
             if (mvw_dead(c->base)) { dead++; continue; }             // all its decodes failed (or pre-banned in gvcache)
@@ -3248,13 +3604,14 @@ static int mvfg_pick_wide(uint64_t now)
         if (b < 0) {
             g_mvfg_only_banned = banned > 0;
             lg("GVW no gv_wide target either (16_16 UNORM / SNORM / FLOAT, %u..%ux%u..%u, score >= %d; %u banned, %u seen "
-               "only in frames of < %u draws)\n", g_dw / 2u, 2u * g_dw, g_dh / 2u, 2u * g_dh, GVW_MIN_SCORE, banned, small,
+               "only in frames of < %u draws)\n", sw / 2u, 2u * sw, sh / 2u, 2u * sh, GVW_MIN_SCORE, banned, small,
                GVW_GAME_DRAWS);
             return 0;
         }
         const mv_cand_t *c = &g_mvc[b];
         gvw_dec_t h[GVW_HMAX];
-        int nh = gvw_hyps_sz(&g_gvwc, c->d.fmt, c->d.num, c->d.pitch, c->w, c->h, g_dw, g_dh, h, GVW_MAXH);
+        int nh = g_gvwide_ext ? gvw_hyps_ext(&g_gvwc, c->d.fmt, c->d.num, c->d.pitch, c->w, c->h, g_dw, g_dh, h, GVW_MAXH_EXT)
+                              : gvw_hyps_sz(&g_gvwc, c->d.fmt, c->d.num, c->d.pitch, c->w, c->h, g_dw, g_dh, h, GVW_MAXH);
 #if GV_FIT
         nh = gvf_hyps(c->base, h, nh, GVW_HMAX);   // the fit's decode at the index it was found at
 #endif
@@ -3281,8 +3638,9 @@ static int mvfg_pick_wide(uint64_t now)
             for (int k = 0; k < g_mvc_n && !other; k++) {
                 const mv_cand_t *o = &g_mvc[k];
                 if (o->base == c->base || mvw_dead(o->base)) continue;
-                int r = gvw_eligible(o->d.depth, o->d.fmt, o->d.num, o->w, o->h, o->flags, o->score, g_dw, g_dh);
-                if (r == GVW_OK && !o->wdraws && !(g_taa_boost && o->taa)) r = gvw_unknown_ok(o->d.fmt, o->d.num, o->w, o->h, o->flags, (int)o->late, g_dw, g_dh);
+                int r = g_gvwide_ext ? gvw_eligible_ext(o->d.depth, o->d.fmt, o->d.num, o->w, o->h, o->flags, o->score, sw, sh, (int)o->taa)
+                                     : gvw_eligible(o->d.depth, o->d.fmt, o->d.num, o->w, o->h, o->flags, o->score, sw, sh);
+                if (r == GVW_OK && !o->wdraws && !(g_taa_boost && o->taa)) r = gvw_unknown_ok(o->d.fmt, o->d.num, o->w, o->h, o->flags, (int)o->late, sw, sh);
                 int unk_ok = o->wdraws || o->base == g_mvw_unk_addr || g_mvw_unk_n < GVW_UNK_MAX || (g_taa_boost && o->taa);
                 other = r == GVW_OK && o->fdraws >= GVW_GAME_DRAWS && unk_ok;
             }
@@ -3349,11 +3707,14 @@ static int mvfg_pick_wide(uint64_t now)
 // 1 = another candidate could take the trial now (eligible, seen in game frames, not dead, not banned for real)
 static int mvw_other(uint64_t base, uint64_t now)
 {
+    uint32_t sw, sh;
+    scene_size(&sw, &sh);
     for (int k = 0; k < g_mvc_n; k++) {
         const mv_cand_t *o = &g_mvc[k];
         if (o->base == base || mvw_dead(o->base) || mvw_banned(o->base, now) == 1) continue;
-        int r = gvw_eligible(o->d.depth, o->d.fmt, o->d.num, o->w, o->h, o->flags, o->score, g_dw, g_dh);
-        if (r == GVW_OK && !o->wdraws && !(g_taa_boost && o->taa)) r = gvw_unknown_ok(o->d.fmt, o->d.num, o->w, o->h, o->flags, (int)o->late, g_dw, g_dh);
+        int r = g_gvwide_ext ? gvw_eligible_ext(o->d.depth, o->d.fmt, o->d.num, o->w, o->h, o->flags, o->score, sw, sh, (int)o->taa)
+                             : gvw_eligible(o->d.depth, o->d.fmt, o->d.num, o->w, o->h, o->flags, o->score, sw, sh);
+        if (r == GVW_OK && !o->wdraws && !(g_taa_boost && o->taa)) r = gvw_unknown_ok(o->d.fmt, o->d.num, o->w, o->h, o->flags, (int)o->late, sw, sh);
         int unk_ok = o->wdraws || o->base == g_mvw_unk_addr ||
                      ((g_mvw_unk_n < GVW_UNK_MAX || (g_taa_boost && o->taa)) && now >= g_mvw_unk_next);
         if (r == GVW_OK && o->fdraws >= GVW_GAME_DRAWS && unk_ok) return 1;
@@ -3430,6 +3791,8 @@ static void mvw_invalid(void)
     __atomic_add_fetch(&V.gen, 1u, __ATOMIC_ACQ_REL);
     V.ok = 0; V.lost++;
     __atomic_add_fetch(&V.gen, 1u, __ATOMIC_ACQ_REL);
+    g_gvc_drop_dec[0] = V.dec.ax; g_gvc_drop_dec[1] = V.dec.ay; g_gvc_drop_dec[2] = V.dec.bx; g_gvc_drop_dec[3] = V.dec.by;
+    __atomic_store_n(&g_gvc_drop_addr, a, __ATOMIC_RELEASE);
     __atomic_or_fetch(&g_gvc_req, GVC_REQ_V_DROP, __ATOMIC_ACQ_REL);
     __atomic_store_n(&g_mvw_next_req, a, __ATOMIC_RELEASE);
     V.want_scan = 1;
@@ -3470,10 +3833,10 @@ static void mvw_scan_log(const pm4_frame_t *f)
         if (f->rt[i].d.depth && (bz < 0 || f->rt[i].zdraws > f->rt[bz].zdraws)) bz = (int)i;
     if (bz >= 0) {
         const pm4_rt_t *z = &f->rt[bz];
-        int ok = z->w == 1920u && z->h == 1080u && (z->d.fmt == 3u || z->d.fmt == 1u) && !(z->flags & PM4RT_MSAA);
+        int ok = z_size_usable(z->w, z->h) && (z->d.fmt >= 1u && z->d.fmt <= 3u) && !(z->flags & PM4RT_MSAA);
         lg("GVW scan %u: %u vector-like targets; depth %010llx %s %ux%u zdraws %u: %s\n", P.scans, n,
            (unsigned long long)z->base, pm4_fmt_name(1, z->d.fmt), z->w, z->h, z->zdraws,
-           ok ? "the canvas can read it (mv mode possible)" : "NOT 1920x1080 Z32F / Z16: no mv mode with this depth");
+           ok ? "the canvas can read it (mv mode possible)" : "NOT ~16:9 960..3840 Z32F/Z24/Z16: no mv mode with this depth");
     } else lg("GVW scan %u: %u vector-like targets, no depth target\n", P.scans, n);
 }
 
@@ -3632,13 +3995,15 @@ static void gvf_tick(void)
     else if (g_mvw_gaveup) gvf_skip(6u);
     if (!(g0 & 1u) && g0 == g_gvf_box.gen && V.ok && V.wide && !V.seeded && !g_mvw_gaveup) {
         if (V.addr != g_gvf_addr || V.d.num != g_gvf_num) {
-            gvfit_init(&g_gvf, V.d.num, g_dw, g_dh);
+            if (g_gvwide_ext) gvfit_init_sz(&g_gvf, V.d.fmt, V.d.num, V.w, V.h, g_dw, g_dh);
+            else gvfit_init(&g_gvf, V.d.num, g_dw, g_dh);
             g_gvf_addr = V.addr; g_gvf_num = V.d.num; g_gvf_seen = 0; g_gvf_inf_log = 0;
             memset(g_gvf_why, 0, sizeof(g_gvf_why)); g_gvf_state_n = 0;
             {   // back at an address tried before: the decodes before the current index failed there (with the fit's
                 // insertions), never proposed again (review R-GC1)
                 gvw_dec_t hh[GVW_HMAX];
-                int nh = gvw_hyps_sz(&g_gvwc, V.d.fmt, V.d.num, V.d.pitch, V.w, V.h, g_dw, g_dh, hh, GVW_MAXH);
+                int nh = g_gvwide_ext ? gvw_hyps_ext(&g_gvwc, V.d.fmt, V.d.num, V.d.pitch, V.w, V.h, g_dw, g_dh, hh, GVW_MAXH_EXT)
+                                      : gvw_hyps_sz(&g_gvwc, V.d.fmt, V.d.num, V.d.pitch, V.w, V.h, g_dw, g_dh, hh, GVW_MAXH);
                 nh = gvf_hyps(V.addr, hh, nh, GVW_HMAX);
                 for (int i = 0; i < V.hyp && i < nh; i++) gvfit_exclude(&g_gvf, &hh[i]);
             }
@@ -3698,7 +4063,8 @@ static void mvfg_pick(void)
     // gv_wide without a measured decode for this title: every candidate (also a standard >= 90 one) goes through the
     // decode hypotheses and the zero-vector test of the wide gate; the standard gate would assume display px and keep
     // a target in other units forever as 'no evidence' (mv_13323 5.2 / 5.4 B)
-    if (g_gvwide_fg && !mv_profile_known()) {
+    // a measured decode belongs to the scan-out size: at a scaled scene too the canvas check finds the units
+    if (g_gvwide_fg && (!mv_profile_known() || scene_scaled())) {
         if (!g_mvw_route_said) {
             g_mvw_route_said = 1;
             lg("GVM title %s has no measured velocity decode: candidates go through the gv_wide decode hypotheses\n", g_title);
@@ -3845,10 +4211,109 @@ static void scan_small_note(uint32_t draws, int miss)
         lg("GVP small frame in %u scans in a row (logo / menu / loading?): no retry on the next frame, next scan in "
            "%u s at the earliest\n", P.small, (unsigned)(scan_small_pause_us(P.small) / 1000000u));
 }
+static int z_drs_usable_wh(uint32_t w, uint32_t h, uint32_t fmt);
+static void gvz_check_identity(const pm4_frame_t *f, int complete_game_scan);
+// a pinned title starts to search during the session: the wide gate (0 = its code slot was not staged) and the
+// resumable search walk. The caller rates the candidates again
+#define GV_PIN_SEARCH 1   // for the gvcache block, which host tests also compile alone
+static int pin_to_search(void)
+{
+    int wcode = __atomic_load_n(&g_gvwide_code_ok, __ATOMIC_ACQUIRE) != 0;
+    if (wcode) {
+        memset(&g_gvwc, 0, sizeof(g_gvwc));
+        mvw_profile_load();
+        g_gvwide = 1;
+        g_gvwide_fg = 1;
+    }
+    while (__atomic_exchange_n(&g_lock, 1u, __ATOMIC_ACQUIRE)) {}
+    g_mvsearch = 1;
+    if (g_scan_state == 1) { pm4_resume_abort(&R.rs); g_scan_state = 0; }
+    pm4_resume_policy(&R.rs, PM4_RS_PIECES_MAX, GVS_SEARCH_GAP);
+    __atomic_store_n(&g_lock, 0u, __ATOMIC_RELEASE);
+    return wcode;
+}
+// scene.h: the scene size of this scan, before the velocity and depth targets are chosen. Only a complete game scan says
+// it. A pinned title has its pin and the standard gate (exactly the scan-out size) for that size alone: at another
+// scene size it searches like every other title, and the pin counts again when the scene is back at the scan-out size
+static void scene_clear_search(void)   // candidates, failures and bans of another scene size mean nothing
+{
+    g_mvc_n = 0;
+    memset(g_mvban, 0, sizeof(g_mvban));
+    memset(g_mvw, 0, sizeof(g_mvw));
+    g_mvw_ndead = 0; g_mvw_dead_gvc = 0; g_mvw_gaveup = 0; g_mvw_retry_pend = 0; g_mvw_retry_done = 0;
+    g_mvw_unk_n = 0; g_mvw_unk_addr = 0; g_mvw_unk_next = 0;
+#if GV_FIT
+    memset(g_gvf_ord, 0, sizeof(g_gvf_ord));
+    g_gvf_addr = 0;
+#endif
+}
+// 1 = a target of w in pitch goes with the scene s (its size, its half, or a part of the same allocation)
+static int scene_fits(const scene_t *s, uint32_t w, uint32_t pitch)
+{
+    uint32_t sw = s->kind == SCENE_SCALED ? s->w : g_dw;
+    return scene_near(w, sw) || scene_near(2u * w, sw) || (s->kind == SCENE_SCALED ? pitch == s->pitch : pitch >= g_dw);
+}
+// the targets that do not go with the scene s (NULL: both) are dropped. Their memory stays readable with the last vectors
+// of the old size in it, so nothing else would stop the canvas before its own check has failed
+static void scene_drop(const scene_t *s)
+{
+    if (__atomic_load_n(&V.ok, __ATOMIC_ACQUIRE) && !(s && scene_fits(s, V.w, V.d.pitch))) {
+        if (g_vn_trust_addr == V.addr) g_vn_trust_addr = 0;
+        __atomic_store_n(&V.id, 0, __ATOMIC_RELEASE);
+        __atomic_add_fetch(&V.gen, 1u, __ATOMIC_ACQ_REL);
+        __atomic_store_n(&V.ok, 0, __ATOMIC_RELEASE); V.seeded = 0; V.pinned = 0; V.id_miss = 0u; V.lost++;
+        __atomic_add_fetch(&V.gen, 1u, __ATOMIC_ACQ_REL);
+        V.want_scan = 1;
+    }
+    if (__atomic_load_n(&Z.ok, __ATOMIC_ACQUIRE) && !(s && scene_fits(s, Z.w, Z.d.pitch))) {
+        uint32_t zg = z_write_begin();
+        __atomic_store_n(&Z.ok, 0, __ATOMIC_RELEASE); Z.seeded = 0;
+        __atomic_store_n(&Z.id, 0, __ATOMIC_RELEASE);
+        __atomic_store_n(&Z.want_scan, 1, __ATOMIC_RELEASE);
+        z_write_end(zg);
+    }
+}
+static void scene_moved_tick(uint64_t now)
+{
+    uint64_t t = __atomic_load_n(&g_scene_moved, __ATOMIC_ACQUIRE);
+    if (!t || now - t < SCENE_MOVE_US) return;
+    if (V.ok || Z.ok || g_scene.kind != SCENE_NONE)
+        lg("GV SCENE the game was told another size: velocity %010llx and depth %010llx dropped, the search starts again\n",
+           (unsigned long long)(V.ok ? V.addr : 0ull), (unsigned long long)(Z.ok ? Z.addr : 0ull));
+    scene_drop(NULL);
+    scene_clear_search();
+    memset(&g_scene, 0, sizeof(g_scene)); memset(&g_scene_next, 0, sizeof(g_scene_next));
+    __atomic_store_n(&g_scene_wh, 0u, __ATOMIC_RELEASE);
+    g_scene_ask = 1;
+    (void)__atomic_compare_exchange_n(&g_scene_moved, &t, 0ull, 0, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE);   // told again: once more
+}
+static void scene_note(const pm4_frame_t *f)
+{
+    scene_t now;
+    if (f->abort || g_scan_rs.result > 1 || f->draws < GVW_GAME_DRAWS) return;
+    scene_read(f, g_dw, g_dh, &now);
+    int first = g_scene.kind == SCENE_NONE, changed = scene_step(&g_scene, &g_scene_next, &now);
+    const scene_t *s = &g_scene;
+    __atomic_store_n(&g_scene_wh, s->kind == SCENE_SCALED ? s->w << 16 | s->h : 0u, __ATOMIC_RELEASE);
+    if (!changed) return;
+    g_scene_ask = 0;
+    if (!first || s->kind != SCENE_FULL)
+        lg("GV SCENE %ux%u in %ux%u, scan-out %ux%u: %s (scan %u, draws: depth %u, colour %u)\n", s->w, s->h, s->pitch,
+           s->alloc_h, g_dw, g_dh, s->kind == SCENE_FULL ? "the scan-out size" :
+           s->kind == SCENE_PART ? "part of full-size targets (DRS)" :
+           s->kind == SCENE_SCALED ? "scaled, targets are searched at this size" :
+           s->kind == SCENE_HALFW ? "half width (checkerboard), not supported: treated as the scan-out size" :
+           "outside 1/2 .. 2 x the scan-out, not supported: treated as the scan-out size", P.scans, s->zn, s->cn);
+    if (!first) { scene_clear_search(); scene_drop(s); }   // the targets of the old size are gone
+    if (s->kind == SCENE_SCALED && g_mvfg && !g_gvwide_fg && !g_gvwc.diag && !g_mv_done)
+        lg("GVM the scene is not at the scan-out size: the mv= pin does not apply, %s\n", pin_to_search()
+           ? "gv_wide searches the velocity target" : "but the gmv_splat_w code slot is not staged: no velocity target");
+}
 static void probe_scan(void)
 {
     late_report();
     pm4_frame_t *f = &g_scan;
+    main_target_note(f);
     P.scans++;
     pm4_rank(f, g_dw, g_dh);
     write_scan_file(f, P.scans);
@@ -3924,11 +4389,14 @@ static void probe_scan(void)
                      : (g_scan_only ? GVS_WALK_MS : (g_cam_only_scan ? GVS_CAM_WALK_US / 1000u : GVS_SEARCH_WALK_US / 1000u));
         uint32_t nms = (g_walk_stuck_boost && !g_scan_only && !g_cam_only_scan && !g_walk_stuck_capped &&
                         !__atomic_load_n(&g_search_slow, __ATOMIC_RELAXED))
-                     ? (g_walk_stuck_boost >= 2u ? GVS_SEARCH_WALK_US / 1000u : 12u) : GVS_WALK_MS;
+                     ? (stuck_esc_us(__atomic_load_n(&g_flip_dt_us, __ATOMIC_RELAXED), g_walk_stuck_boost) + 500u) / 1000u
+                     : GVS_WALK_MS;
         lg("GVS scan %u stuck at %u ms per piece (the part of the cursor's submit call before it takes the budget): "
            "partial result, stuck-cursor piece budget %u ms\n", P.scans, wms, nms);
         gvw_note("SCAN walk stuck at %u ms per piece (call-anchored): partial result, stuck-cursor %u ms\n", wms, nms);
     }
+    scene_note(f);
+    if (pm4_own_old(f)) __atomic_store_n(&g_own_read, 1u, __ATOMIC_RELEASE);
     taa_scan(f);
     GE.taa_vel = g_taa_vel; GE.taa_hist = g_taa_hist; GE.taa_depth = g_taa_depth;   // EVPACK-b: this scan's pick for gvp_scan
     if (!g_mv_done && (g_mv || g_mvfg || g_gvwide)) mv_collect(f);
@@ -3938,7 +4406,7 @@ static void probe_scan(void)
         if (g_mvc_n == 0 && g_sum_cmax == 0 && !V.ok && !gvc_has_v()) {
             if (++g_zero_cand_scans == 3u && !(g_sum_said & 11))
                 __atomic_or_fetch(&g_verdict_req, 2u, __ATOMIC_ACQ_REL);
-            int gp_ok = !g_zfg || (ZP.ok && __atomic_load_n(&Z.ok, __ATOMIC_ACQUIRE) && ZP.addr == Z.addr && !z_stale_now());
+            int gp_ok = !g_zfg || (__atomic_load_n(&Z.ok, __ATOMIC_ACQUIRE) && ((ZP.ok && ZP.addr == Z.addr) || z_noise(Z.addr)) && !z_stale_now());
             if (gp_ok) {
                 if (++g_zero_cand_gp >= 3u && !__atomic_load_n(&g_search_slow, __ATOMIC_RELAXED))
                     __atomic_or_fetch(&g_verdict_req, 8u, __ATOMIC_ACQ_REL);
@@ -3973,7 +4441,7 @@ static void probe_scan(void)
     }
     if (!g_mv_done && g_mvfg) {
         mvfg_pick();
-        if (g_mv_npin > 0 && !g_mv_pin_hint) {
+        if (g_mv_npin > 0 && !g_mv_pin_hint && !scene_scaled()) {
             int pin_seen = 0;
             for (int p = 0; p < g_mv_npin && !pin_seen; p++)
                 for (int k = 0; k < g_mvc_n; k++)
@@ -3984,24 +4452,14 @@ static void probe_scan(void)
                 if (!f->abort && g_scan_rs.result <= 1 && f->draws >= GVW_GAME_DRAWS && !pin_seen && !g_gvwide_fg &&
                     g_pin_absent_scans >= GVS_PIN_ABSENT_MAX) {
                     uint64_t p0 = g_mv_pin[0];
-                    int wcode = __atomic_load_n(&g_gvwide_code_ok, __ATOMIC_ACQUIRE) != 0;
                     g_mv_npin = 0; g_mv_pin_hint = 0; g_pin_absent_scans = 0;
-                    if (wcode) {
+                    if (pin_to_search()) {
                         lg("GVM mv= pin %010llx absent in complete game scan %u (%u draws, %d 16_16 cands): falling back to gv_wide\n",
                            (unsigned long long)p0, P.scans, f->draws, g_mvc_n);
-                        memset(&g_gvwc, 0, sizeof(g_gvwc));
-                        mvw_profile_load();
-                        g_gvwide = 1;
-                        g_gvwide_fg = 1;
                     } else {
                         lg("GVM mv= pin %010llx absent in complete game scan %u (%u draws, %d 16_16 cands): gmv_splat_w code slot not staged, falling back to standard search without gv_wide\n",
                            (unsigned long long)p0, P.scans, f->draws, g_mvc_n);
                     }
-                    while (__atomic_exchange_n(&g_lock, 1u, __ATOMIC_ACQUIRE)) {}
-                    g_mvsearch = 1;
-                    if (g_scan_state == 1) { pm4_resume_abort(&R.rs); g_scan_state = 0; }
-                    pm4_resume_policy(&R.rs, PM4_RS_PIECES_MAX, GVS_SEARCH_GAP);
-                    __atomic_store_n(&g_lock, 0u, __ATOMIC_RELEASE);
                     for (int k = 0; k < g_mvc_n; k++) g_mvc[k].score = mv_score(&g_mvc[k]);
                     if (g_gvwide) mvw_scan_log(f);
     if (g_gv_neo > 0) gv_prodiag_scan_log(f);
@@ -4038,28 +4496,11 @@ static void probe_scan(void)
     // the canvas cannot read, kept the old address for as long as its memory stayed mapped). The same address with the
     // same size and format: present. The same address with another size or format: a different surface, dropped at
     // once (the canvas would read the new resource by the old descriptor). Absent: two complete scans in a row.
-    if (g_zfg && !f->abort && g_scan_rs.result <= 1 && f->draws >= GVW_GAME_DRAWS && __atomic_load_n(&Z.ok, __ATOMIC_ACQUIRE)) {
-        int same_d = 0, diff_d = 0;
-        for (uint32_t i = 0; i < f->nrt; i++) {
-            const pm4_rt_t *r = &f->rt[i];
-            if (!r->d.depth || r->base != Z.addr) continue;
-            // the published target is single-sample (Z.ok needs it): an MSAA surface at the address is another one
-            if (r->w == Z.w && r->h == Z.h && r->d.fmt == Z.d.fmt && !(r->flags & PM4RT_MSAA)) same_d = 1; else diff_d = 1;
-        }
-        if (same_d) Z.id_miss = 0u;
-        else if (diff_d || ++Z.id_miss >= 2u) {
-            uint32_t zg = z_write_begin();
-            __atomic_store_n(&Z.ok, 0, __ATOMIC_RELEASE);
-            __atomic_store_n(&Z.id, 0, __ATOMIC_RELEASE);
-            Z.seeded = 0; Z.id_miss = 0u; ZP.ok = 0;
-            uint32_t lost = __atomic_add_fetch(&Z.lost, 1u, __ATOMIC_RELAXED);
-            __atomic_store_n(&Z.want_scan, 1, __ATOMIC_RELEASE);
-            z_write_end(zg);
-            lg("GVZ depth target %010llx lost identity (%s): rescan (lost %u)\n", (unsigned long long)Z.addr,
-               diff_d ? "another size / format at its address" : "absent in 2 game scans", lost);
-        }
-    }
+    gvz_check_identity(f, !f->abort && g_scan_rs.result <= 1 && f->draws >= GVW_GAME_DRAWS);
     int bz = z_pick(f);   // depthfix: TAA-read depth first, then the geometry pass / score
+    z_look_scan(f);
+    if (z_noise(Z.addr) && (g_zlook[1].addr || (!f->abort && g_scan_rs.result <= 1 && f->draws >= GVW_GAME_DRAWS)))
+        __atomic_store_n(&g_zst_on, 0, __ATOMIC_RELEASE);   // ZNOISE: the looks have a copy, or this frame has none (they ask again)
     if (bz < 0) {
         if (!f->abort && g_scan_rs.result <= 1 && f->draws >= GVW_GAME_DRAWS) { g_zsw_addr = 0; g_zsw_n = 0; g_zsw_gen = 0; }
         lg("GVP: no depth target in this frame (menu / loading?)\n");
@@ -4094,8 +4535,9 @@ static void probe_scan(void)
            (unsigned long long)z->base, __atomic_load_n(&Z.ok, __ATOMIC_RELAXED) ? "; the current target stays" : "");
     } else if (g_zfg) {
         int ok = S.depth_ok && !(z->flags & PM4RT_MSAA);
-        int same = __atomic_load_n(&Z.ok, __ATOMIC_RELAXED) && Z.addr == z->base && Z.d.fmt == S.zcap.fmt && Z.d.pitch == S.zcap.pitch &&
-                   Z.d.tile == S.zcap.tile && Z.w == z->w && Z.h == z->h && Z.zrev == S.zrev;
+        int same_alloc = __atomic_load_n(&Z.ok, __ATOMIC_RELAXED) && Z.addr == z->base && Z.d.fmt == S.zcap.fmt &&
+                         Z.d.pitch == S.zcap.pitch && Z.d.tile == S.zcap.tile && Z.zrev == S.zrev;
+        int same = same_alloc && Z.w == z->w && Z.h == z->h;
         // zkeep: a working depth target is not replaced on the word of one scan. beta9 logs: CUSA13323 swapped the
         // 1920x1080 target for a 960x540 one seen in a 36-draw frame (canvas: z_size, checks idle for the rest of the
         // session); CUSA00207 changed between three targets (one a 2048x2048 shadow map) 26 times in 4 minutes, each
@@ -4105,11 +4547,17 @@ static void probe_scan(void)
         int zfull = !f->abort && g_scan_rs.result <= 1 && f->draws >= GVW_GAME_DRAWS;
         uint32_t zg_cur = __atomic_load_n(&Z.gen, __ATOMIC_ACQUIRE);
         int cur_ok = !(zg_cur & 1u) && __atomic_load_n(&Z.ok, __ATOMIC_ACQUIRE);
-        int new_use = ok && z->w == 1920u && z->h == 1080u && (S.zcap.fmt == 3u || S.zcap.fmt == 1u);
-        int cur_use = cur_ok && Z.w == 1920u && Z.h == 1080u && (Z.d.fmt == 3u || Z.d.fmt == 1u);
+        int new_use = ok && z_drs_usable_wh(z->w, z->h, S.zcap.fmt);
+        int cur_use = cur_ok && z_drs_usable_wh(Z.w, Z.h, Z.d.fmt);
         const char *zkeep = NULL;
         if (same) { g_zsw_addr = 0; g_zsw_n = 0; g_zsw_gen = zg_cur; Z.id_miss = 0u; }
-        else if (cur_use || (cur_ok && !new_use)) {
+        else if (Z.drs_n && z->base == Z.addr && (cur_ok || z->w != Z.drs_w || z->h != Z.drs_h)) {
+            // DRS, the size is not settled: gvz_check_identity decides while the target is there; after it dropped the
+            // target, the address is taken again once two scans in a row show the same size
+            if (!cur_ok) { Z.drs_w = z->w; Z.drs_h = z->h; }
+            g_zsw_addr = 0; g_zsw_n = 0;
+            zkeep = "its size changes from scan to scan (DRS)";
+        } else if (cur_use || (cur_ok && !new_use)) {
             int cur_here = 0;
             for (uint32_t i = 0; i < f->nrt; i++)
                 cur_here |= f->rt[i].d.depth && f->rt[i].base == Z.addr && z_tested(&f->rt[i]) > 0u;
@@ -4132,8 +4580,10 @@ static void probe_scan(void)
         } else {
         if (!same) {
             g_zsw_addr = 0; g_zsw_n = 0; g_zsw_gen = 0;
+            z_noise_leave(z->base);
             uint32_t zg = z_write_begin();
             Z.d = S.zcap; Z.addr = z->base; Z.w = z->w; Z.h = z->h; Z.zrev = S.zrev; Z.seeded = 0; Z.id_miss = 0u;
+            Z.drs_w = 0u; Z.drs_h = 0u; Z.drs_n = 0u;
             Z.mem_addr = 0; Z.mem_frames = 0; Z.mem_good = 0;
             __atomic_store_n(&Z.id, 0, __ATOMIC_RELEASE);
             __atomic_store_n(&Z.ok, ok, __ATOMIC_RELEASE);
@@ -4298,8 +4748,9 @@ static void probe_start_dump(uint64_t now)
 // zuse: the depth target is found for the scanner only when the frame generator can read it (see z_usable)
 static int z_have(void)
 {
-    return __atomic_load_n(&Z.ok, __ATOMIC_RELAXED) &&
-           (!g_zfg || (Z.w == 1920u && Z.h == 1080u && (Z.d.fmt == 3u || Z.d.fmt == 1u)));
+    if (!__atomic_load_n(&Z.ok, __ATOMIC_RELAXED)) return 0;
+    if (!g_zfg) return 1;
+    return z_size_usable(Z.w, Z.h) && (Z.d.fmt >= 1u && Z.d.fmt <= 3u);
 }
 static uint64_t probe_pause_us(int want)
 {
@@ -4476,6 +4927,12 @@ static void gvc_fs_unlink(const char *path) { sceKernelUnlink(path); }
 // deleted and the scanner works as without it). Regional families never share a file (one per CUSA, title and version
 // compared exactly: addresses differ between executables). No file = as before, plus the file is written once the
 // scanner's target is confirmed. mv= pins of mv_fg are untouched (scan score only).
+// A record belongs to the scene size it was made at (scene.h): at another size the game's targets lie at other addresses,
+// a record of the scan-out size would fail the canvas check at 1280x720 and be deleted, and the other way round. The
+// first record of a title is in gvcache-<CUSA>.txt as before, for any scene size. Once a scan tells that the scene is
+// another one, that file is left alone (nothing is counted against it) and the record of this scene is in
+// gvcache-<CUSA>-<pitch>.txt (the pitch of the scene's depth target: it stays when the size inside it moves; '-full' for
+// the scan-out size). The first file then says in 'last' which one the last session used: that one is seeded next time.
 #define GVC_CONFIRM    30u
 #define GVC_FAIL_MAX   2u
 #define GVC_BAN_TTL    3u
@@ -4483,13 +4940,15 @@ static void gvc_fs_unlink(const char *path) { sceKernelUnlink(path); }
 #define GVC_UNREAD_MAX 30u
 #define GVC_UNCOUNTED_MAX 3u
 typedef struct { int ok; uint64_t addr; uint32_t fmt, num, w, h, pitch, alloch, tile; int score, zrev; char src[8];
-                 int dec; float dx[4]; char dname[12]; } gvc_ent_t;   // dec: a gv_wide decode (flow = a * raw + b)
+                 int dec; float dx[4]; char dname[12];   // dec: a gv_wide decode (flow = a * raw + b)
+                 uint64_t not_a; } gvc_ent_t;            // depth: the address refused before this one was taken (z_noise)
 static struct {
     int init, file;                               // init: the file was read; file: it holds this title + version
     char path[80];
     gvc_ent_t v, z;                               // the entries (loaded or confirmed this session)
     uint32_t fails;                               // seeded targets that failed the canvas check in a row (in the file)
     uint32_t vfails;                              // sessions whose velocity search gave up (every decode failed)
+    uint32_t vfttl;                               // remaining lockout sessions when vfails >= GVC_FAIL_MAX (0 = inactive)
     uint32_t vgen, zgen, vgood0, vinf0, zgood0;   // confirmation: counters when the target last changed
     int vconf, zconf;
     uint64_t v_retry, z_retry;
@@ -4498,14 +4957,19 @@ static struct {
     uint32_t v_unc, z_unc;                        // failures not counted (outside the game) this session
     uint32_t zfails;                              // depthfix: seeded depth failures in a row (session; apart from fails)
     int v_f0;                                     // velocity came from gvcache with fails == 0 or was confirmed this session
+    int v_dec;                                    // the same, and stays when the seed only saw nothing at its address
     uint64_t ban[8];                              // candidate addresses whose decodes all failed on real motion
     uint32_t ban_ttl[8];                          // remaining sessions before ban expires (1..GVC_BAN_TTL)
     uint32_t nban;
+    uint32_t size;                                // which file: 0 the first one, else the key of its scene (gvc_scene_key)
+    uint32_t sp;                                  // 'scene': the key of a scaled scene the first file belongs to, 0 = none
+    uint32_t last;                                // 'last' in the first file: the scene of the last session, 0 = only one
+    uint32_t held;                                // 1 = a confirmed target was not stored (gvc_hold): looked at again later
 } GC;
 static int gvc_has_v(void) { return GC.v.ok; }
 static int gvc_ban_set(uint64_t a, uint32_t ttl)
 {
-    if (!a || (a & 0xFFu) || a >= (1ull << 40) || !ttl) return 0;
+    if (!a || (a & 0xFFu) || a >= (1ull << 44) || !ttl) return 0;
     if (ttl > GVC_BAN_TTL) ttl = GVC_BAN_TTL;
     for (uint32_t i = 0; i < GC.nban && i < 8u; i++) {
         if (GC.ban[i] == a) {
@@ -4534,6 +4998,7 @@ static int gvc_ban_del(uint64_t a)
 #define GVC_REQ_V_BAN 32
 #define GVC_REQ_V_BAN_CLEAR 64
 static volatile uint64_t g_gvc_ban_addr = 0;
+static volatile uint64_t g_gvc_drop_addr = 0; static float g_gvc_drop_dec[4];   // written before GVC_REQ_V_DROP is set
 #endif
 #ifndef GV_TRUST_GOOD
 static volatile uint32_t g_tr_inf = 0;
@@ -4549,10 +5014,38 @@ static void gvc_ban_sync_dead(void)
 #else
 static void gvc_ban_sync_dead(void) {}
 #endif
+#ifdef SCENE_TOL   // records of two scene sizes, and no scan has told the size of this session yet
+static int gvc_scene_unknown(void) { return (GC.size || GC.last) && g_scene.kind == SCENE_NONE; }
+// No complete scan has told the scene size yet (menus): 1 = a stored target cannot be of the scene a target of w in pitch
+// belongs to (not the same size, not its half or double, not a part of the same allocation)
+static int gvc_other_size(uint32_t w, uint32_t pitch, uint32_t cw, uint32_t cpitch)
+{
+    if (g_scene.kind != SCENE_NONE || scene_near(w, cw)) return 0;
+    return w < cw ? pitch < cw && !scene_near(2u * w, cw) : cpitch < w && !scene_near(w, 2u * cw);
+}
+// ... beside the velocity target the scans found. A depth of the scan-out size read at a 1280x720 scene looks plausible
+// to the canvas: it was confirmed and the search ended with it (runs of a title at 2/3)
+static int gvc_odd(uint32_t w, uint32_t pitch) { return !V.seeded && V.w && gvc_other_size(V.w, V.d.pitch, w, pitch); }
+// 1 = a target the scans found and the canvas confirmed would overwrite the record of another scene size: not stored now
+static int gvc_hold(uint32_t w, uint32_t pitch, uint64_t addr)
+{
+    if (!(GC.v.ok && gvc_other_size(w, pitch, GC.v.w, GC.v.pitch)) && !(GC.z.ok && gvc_other_size(w, pitch, GC.z.w, GC.z.pitch)))
+        return 0;
+    GC.held = 1;
+    lg("gvcache: %010llx confirmed, but the record is of another scene size and no scan has told this one: not stored\n",
+       (unsigned long long)addr);
+    return 1;
+}
+#else
+static int gvc_scene_unknown(void) { return 0; }
+static int gvc_odd(uint32_t w, uint32_t pitch) { (void)w; (void)pitch; return 0; }
+static int gvc_hold(uint32_t w, uint32_t pitch, uint64_t addr) { (void)w; (void)pitch; (void)addr; return 0; }
+#endif
 #ifdef MVFG_BAN_N
 static void gvc_v_unseed(void) { __atomic_store_n(&V.id, 0, __ATOMIC_RELEASE); }
 static void gvc_v_seeded_ok(int conf)
 {
+    if (conf) __atomic_store_n(&g_gvc_known, __atomic_load_n(&V.gen, __ATOMIC_ACQUIRE), __ATOMIC_RELEASE);
     V.seeded = conf ? 1 : 2;
     v_arm_state(conf, 0);
     if (__atomic_load_n(&g_mvban_req, __ATOMIC_ACQUIRE) == V.addr)
@@ -4608,13 +5101,24 @@ static int gvc_ent_ok(const gvc_ent_t *e, int depth)
     if (!depth && e->dec) {
         for (int i = 0; i < 4; i++) if (!(e->dx[i] == e->dx[i]) || e->dx[i] > 1e6f || e->dx[i] < -1e6f) return 0;
         if (e->dx[0] == 0.f || e->dx[1] == 0.f) return 0;
-        if (!gvw_target_ok(0, e->fmt, e->num, e->w, e->h, e->pitch, e->alloch, 1920u, 1080u)) return 0;
-        return e->tile <= 31u && e->addr && !(e->addr & 0xFFu) && e->addr < (1ull << 40);
+        int ok = 0;   // the second pair of bounds: a scaled scene with a half-size velocity target (640x360 at 1280x720)
+        for (uint32_t k = 1u; k <= 2u && !ok; k++)
+            ok = g_gvwide_ext ? gvw_target_ok_ext(0, e->fmt, e->num, e->w, e->h, e->pitch, e->alloch, 1920u / k, 1080u / k)
+                              : gvw_target_ok(0, e->fmt, e->num, e->w, e->h, e->pitch, e->alloch, 1920u / k, 1080u / k);
+        if (!ok) return 0;
+        return e->tile <= 31u && e->addr && !(e->addr & 0xFFu) && e->addr < (1ull << 44);
     }
-    if (depth ? (e->fmt != 3u && e->fmt != 1u) : (e->fmt != 5u || e->num != 7u)) return 0;
-    if (e->w != 1920u || e->h != 1080u || e->pitch < e->w || e->pitch > 16384u || e->alloch < e->h || e->alloch > 16384u)
+    if (depth) {
+        if (e->fmt < 1u || e->fmt > 3u) return 0;
+        // 960x540: stored only when it was the scene (z_size_usable), read only then too
+        uint64_t a = (uint64_t)e->w * 9u, b = (uint64_t)e->h * 16u;
+        if (e->w < 960u || e->w > 3840u || e->h < 540u || e->h > 2160u || (a >= b ? a - b : b - a) * 10u > b) return 0;
+    } else if (e->fmt != 5u || e->num != 7u || e->w != 1920u || e->h != 1080u) {
         return 0;
-    if (e->tile > 31u || !e->addr || (e->addr & 0xFFu) || e->addr >= (1ull << 40)) return 0;
+    }
+    if (e->pitch < e->w || e->pitch > 16384u || e->alloch < e->h || e->alloch > 16384u)
+        return 0;
+    if (e->tile > 31u || !e->addr || (e->addr & 0xFFu) || e->addr >= (1ull << 44)) return 0;
     return (uint64_t)e->pitch * e->alloch * (depth && e->fmt == 1u ? 2u : 4u) <= 0x4000000u;
 }
 // one 'mv <hex> ...' / 'z <hex> ...' line -> e (ok = 1 when it is usable)
@@ -4637,6 +5141,7 @@ static void gvc_ent_parse(const char *line, int depth, gvc_ent_t *e)
     e->addr = a; e->fmt = (uint32_t)fmt; e->num = (uint32_t)num; e->w = (uint32_t)w; e->h = (uint32_t)h;
     e->pitch = (uint32_t)pitch; e->alloch = (uint32_t)ah; e->tile = (uint32_t)tile; e->score = (int)score;
     e->zrev = zrev != 0;
+    if (!depth || !gvc_kv(line, "not", 1, &e->not_a) || e->not_a == a) e->not_a = 0u;
     for (const char *s = line; *s && *s != '\n'; s++)
         if (*s == ' ' && !strncmp(s + 1, "src ", 4)) { gvc_word(s + 1, "src", e->src, sizeof(e->src)); break; }
     int bad_dec = 0;
@@ -4697,20 +5202,32 @@ static int gvc_format(char *o, size_t n, const char *title, const char *ver, con
     if (z->ok && k > 0 && (size_t)k < n)
         k += snprintf(o + k, n - (size_t)k, "z %010llx fmt %u num %u w %u h %u pitch %u alloch %u tile %u zrev %d\n",
                       (unsigned long long)z->addr, z->fmt, z->num, z->w, z->h, z->pitch, z->alloch, z->tile, z->zrev);
+    if (z->ok && z->not_a && k > 0 && (size_t)k < n) k += snprintf(o + k - 1, n - (size_t)k + 1u, " not %010llx\n", (unsigned long long)z->not_a) - 1;
     return k > 0 && (size_t)k < n;
 }
 static void gvc_store(const char *why)
 {
-    char text[640];
+    char text[768];
     if (!GC.v.ok && !GC.z.ok && !GC.vfails && !GC.nban && !(g_camcb && g_gvc_cam[0])) return;
     int ok = gvc_format(text, sizeof(text), g_title, g_appver, &GC.v, &GC.z, GC.fails);
     size_t k = strlen(text);
-    if (ok && GC.vfails) { ok = snprintf(text + k, sizeof(text) - k, "vfails %u\n", GC.vfails) < (int)(sizeof(text) - k); k = strlen(text); }
+    if (ok && GC.vfails) {
+        ok = snprintf(text + k, sizeof(text) - k, "vfails %u\n", GC.vfails) < (int)(sizeof(text) - k);
+        k = strlen(text);
+        if (ok && GC.vfails >= GVC_FAIL_MAX && GC.vfttl) {
+            ok = snprintf(text + k, sizeof(text) - k, "vfttl %u\n", GC.vfttl) < (int)(sizeof(text) - k);
+            k = strlen(text);
+        }
+    }
     for (uint32_t i = 0; ok && i < GC.nban && i < 8u; i++) {
         uint32_t ttl = GC.ban_ttl[i] ? GC.ban_ttl[i] : 1u;
         ok = snprintf(text + k, sizeof(text) - k, "ban %010llx %u\n", (unsigned long long)GC.ban[i], ttl) < (int)(sizeof(text) - k);
         k = strlen(text);
     }
+    if (ok && !GC.size && GC.sp) ok = snprintf(text + k, sizeof(text) - k, "scene %u\n", GC.sp) < (int)(sizeof(text) - k);
+    k = strlen(text);
+    if (ok && !GC.size && GC.last) ok = snprintf(text + k, sizeof(text) - k, "last %u\n", GC.last) < (int)(sizeof(text) - k);
+    k = strlen(text);
     if (ok && g_camcb && g_gvc_cam[0]) ok = snprintf(text + k, sizeof(text) - k, "%s\n", g_gvc_cam) < (int)(sizeof(text) - k);
     if (!ok || !gvc_fs_write(GC.path, text)) {
         lg("gvcache store FAILED %s (%s)\n", GC.path, why);
@@ -4728,22 +5245,34 @@ static void gvc_drop(const char *why)
     lg("gvcache dropped %s: %s; the scanner finds the targets as without the cache\n", GC.path, why);
     memset(&GC.v, 0, sizeof(GC.v)); memset(&GC.z, 0, sizeof(GC.z));
     if (g_camcb) g_gvc_cam[0] = 0;
-    GC.file = 0; GC.fails = 0; GC.v_f0 = 0; GC.nban = 0;
+    GC.file = 0; GC.fails = 0; GC.v_f0 = GC.v_dec = 0; GC.nban = 0;
+}
+// the decode of the record. A guess of the search that failed says nothing about another decode: 'px', tried because the file of another scene
+// size was open, wiped the '-ndc' of the right one, and the title searched anew at its next start (CUSA18723, 2026-12-24)
+static int gvc_same_dec(float ax, float ay, float bx, float by)
+{
+    if (!GC.v.dec) return ax == 1.f && ay == 1.f && bx == 0.f && by == 0.f;   // stored without a decode: plain pixels
+    return ax == GC.v.dx[0] && ay == GC.v.dx[1] && bx == GC.v.dx[2] && by == GC.v.dx[3];
 }
 static void gvc_load(void)
 {
-    char text[640];
-    snprintf(GC.path, sizeof(GC.path), GV_DIR "/gvcache-%s.txt", g_title);
+    char text[768];
+    if (!GC.size) snprintf(GC.path, sizeof(GC.path), GV_DIR "/gvcache-%s.txt", g_title);
+    else if (GC.size == 1u) snprintf(GC.path, sizeof(GC.path), GV_DIR "/gvcache-%s-full.txt", g_title);
+    else snprintf(GC.path, sizeof(GC.path), GV_DIR "/gvcache-%s-%u.txt", g_title, GC.size);
     int n = gvc_fs_read(GC.path, text, (int)sizeof(text));
     if (n < 0) { lg("gvcache: no %s yet (a target the canvas confirms is stored there)\n", GC.path); return; }
     const char *why = "";
-    uint64_t vf = 0;
-    int ban_seen = 0, ban_aged = 0;
-    GC.nban = 0;
+    uint64_t vf = 0, vft = 0, sp = 0, last = 0;
+    int ban_seen = 0, ban_aged = 0, vft_seen = 0;
+    GC.nban = 0; GC.vfttl = 0;
     if (g_camcb) g_gvc_cam[0] = 0;
     for (const char *l = text; *l; ) {
         uint64_t ba = 0;
         if (!strncmp(l, "vfails ", 7)) gvc_kv(l, "vfails", 0, &vf);
+        else if (!strncmp(l, "vfttl ", 6) && gvc_kv(l, "vfttl", 0, &vft)) vft_seen = 1;
+        else if (!strncmp(l, "scene ", 6)) gvc_kv(l, "scene", 0, &sp);
+        else if (!strncmp(l, "last ", 5)) gvc_kv(l, "last", 0, &last);
         else if (!strncmp(l, "ban ", 4) && gvc_kv(l, "ban", 1, &ba)) {
             const char *q = l + 4;
             uint32_t ttl = GVC_BAN_TTL;
@@ -4777,12 +5306,23 @@ static void gvc_load(void)
         return;
     }
     GC.file = 1;
-    GC.v_f0 = GC.v.ok && GC.fails == 0;
+    if (!GC.size) { GC.sp = sp > 16384u ? 0u : (uint32_t)sp; GC.last = last > 16384u ? 0u : (uint32_t)last; }
+    GC.v_f0 = GC.v_dec = GC.v.ok && GC.fails == 0;
     if (GC.v.ok && gvc_ban_del(GC.v.addr)) ban_aged = 1;
     if (g_mvfg) gvc_ban_sync_dead();
     if (ban_seen && GC.vfails >= GVC_FAIL_MAX) {
-        GC.vfails = 0;
+        GC.vfails = 0; GC.vfttl = 0;
         ban_aged = 1;
+    } else if (GC.vfails >= GVC_FAIL_MAX) {
+        uint32_t ttl = vft_seen ? (uint32_t)(vft > GVC_BAN_TTL ? GVC_BAN_TTL : vft) : (GVC_BAN_TTL + 1u);
+        if (ttl > 1u) {
+            GC.vfttl = ttl - 1u;
+            ban_aged = 1;
+        } else {
+            lg("gvcache: vfails %u expired after %u sessions -> trying velocity search again\n", GC.vfails, GVC_BAN_TTL);
+            GC.vfails = 0; GC.vfttl = 0;
+            ban_aged = 1;
+        }
     }
     if (ban_aged) {
         if (!GC.v.ok && !GC.z.ok && !GC.vfails && !GC.nban && !(g_camcb && g_gvc_cam[0])) {
@@ -4819,6 +5359,14 @@ static void gvc_failed(uint64_t now, int depth)
                         : __atomic_load_n(&g_gvc_vgood, __ATOMIC_ACQUIRE) - GC.vgood0;
     uint32_t game = __atomic_load_n(&g_gvc_game_n, __ATOMIC_ACQUIRE) - (depth ? GC.zgame0 : GC.vgame0);
     uint32_t *unc = depth ? &GC.z_unc : &GC.v_unc;
+    if (gvc_scene_unknown()) {   // it may be the record of the other size
+        if (++*unc >= GVC_UNCOUNTED_MAX) *(depth ? &GC.z_unread : &GC.v_unread) = GVC_UNREAD_MAX;   // the scanner decides
+        if (depth) GC.z_retry = now + GVC_RETRY_US;
+        else GC.v_retry = now + GVC_RETRY_US;
+        lg("gvcache: seeded %s target failed the canvas check before the scene size is known: not counted (%u of %u)\n",
+           depth ? "depth" : "velocity", *unc, GVC_UNCOUNTED_MAX);
+        return;
+    }
     // depthfix: for depth without the cap (wave5 CUSA08519: 120 s of loading, the 4th and 5th menu failures were
     // counted and deleted the file at 108 s). A depth failure cannot drop the velocity entry any more, and a wrong
     // seeded depth does not keep the scanner from replacing it with a target seen in a game frame.
@@ -4856,6 +5404,8 @@ static void gvc_failed(uint64_t now, int depth)
         return;
     }
     GC.fails++; GC.v_f0 = 0;
+    // the quiet rules of the canvas end with one failed check: more than that is a word about the decode, not the address
+    if (__atomic_load_n(&g_tr_inf, __ATOMIC_ACQUIRE) - GC.vinf0 > 1u) GC.v_dec = 0;
     if (GC.fails >= GVC_FAIL_MAX) {
         char why[96];
         snprintf(why, sizeof(why), "seeded targets failed the canvas check %u times in a row", GC.fails);
@@ -4904,12 +5454,19 @@ static void gvc_seed_v(void)
     memset(&d, 0, sizeof(d));
     d.fmt = GC.v.fmt; d.num = GC.v.num; d.pitch = GC.v.pitch; d.alloc_h = GC.v.alloch; d.tile = GC.v.tile;
     if (GC.v.dec) {   // a gv_wide decode: needs the wide pass of the canvas (the title listed in gv_wide without 'diag')
+#ifdef GV_PIN_SEARCH
+        // the record of a scaled scene in a pinned title: the pin does not apply there (scene_note), the search is open
+        if (!g_gvwide_fg && (GC.size > 1u || GC.sp) && g_mv_npin > 0 && !g_gvwc.diag) (void)pin_to_search();
+#endif
         if (!g_gvwide_fg) {
             GC.v_unread = GVC_UNREAD_MAX;   // no more tries this session; the file is kept for a run with gv_wide
             lg("gvcache: the stored velocity target %010llx has a gv_wide decode '%s': not seeded (the title is not listed "
                "in gv_wide, or with 'diag')\n", (unsigned long long)GC.v.addr, GC.v.dname);
             return;
         }
+#ifdef MVW_DEAD_N
+        mvw_reset_cand(GC.v.addr);
+#endif
         __atomic_add_fetch(&V.gen, 1u, __ATOMIC_ACQ_REL);
         V.d = d; V.addr = GC.v.addr; V.w = GC.v.w; V.h = GC.v.h; V.scale = 1.0f; V.wide = 1; V.hyp = 0; V.nhyp = 1;
         memset(&V.dec, 0, sizeof(V.dec));
@@ -4918,7 +5475,7 @@ static void gvc_seed_v(void)
 #ifdef PD_SLOTS
         V.mem_addr = 0; V.mem_frames = 0; V.mem_good = 0;
 #endif
-        V.seeded = 1; V.ok = 1;
+        V.seeded = 1; __atomic_store_n(&V.ok, 1, __ATOMIC_RELEASE);
         __atomic_add_fetch(&V.gen, 1u, __ATOMIC_ACQ_REL);
         gvc_v_seeded_ok(GC.v_f0);
         V.found++; V.want_scan = 0;
@@ -4958,6 +5515,8 @@ static void gvc_seed_z(void)
 #ifdef PD_SLOTS
     uint32_t zg = z_write_begin();
     Z.d = d; Z.addr = GC.z.addr; Z.w = GC.z.w; Z.h = GC.z.h; Z.zrev = GC.z.zrev; Z.seeded = 1; Z.id_miss = 0u;
+    if (GC.z.not_a) z_noise_set(GC.z.not_a, GC.z.zrev);
+    Z.drs_w = 0u; Z.drs_h = 0u; Z.drs_n = 0u;
     Z.mem_addr = 0; Z.mem_frames = 0; Z.mem_good = 0;
     __atomic_store_n(&Z.id, !GC.fails && !GC.zfails, __ATOMIC_RELEASE);
     __atomic_store_n(&Z.ok, 1, __ATOMIC_RELEASE);
@@ -4965,6 +5524,8 @@ static void gvc_seed_z(void)
 #else
     __atomic_add_fetch(&Z.gen, 1u, __ATOMIC_ACQ_REL);
     Z.d = d; Z.addr = GC.z.addr; Z.w = GC.z.w; Z.h = GC.z.h; Z.zrev = GC.z.zrev; Z.seeded = 1; Z.id_miss = 0u;
+    if (GC.z.not_a) z_noise_set(GC.z.not_a, GC.z.zrev);
+    Z.drs_w = 0u; Z.drs_h = 0u; Z.drs_n = 0u;
     __atomic_store_n(&Z.id, !GC.fails && !GC.zfails, __ATOMIC_RELEASE);
     __atomic_store_n(&Z.ok, 1, __ATOMIC_RELEASE);
     __atomic_add_fetch(&Z.gen, 1u, __ATOMIC_ACQ_REL);
@@ -4982,7 +5543,14 @@ static void gvc_confirm(void)
     int dirty = 0, reset = 0;
     uint32_t vg = __atomic_load_n(&V.gen, __ATOMIC_ACQUIRE), zg = __atomic_load_n(&Z.gen, __ATOMIC_ACQUIRE);
     uint32_t vgood = __atomic_load_n(&g_gvc_vgood, __ATOMIC_ACQUIRE), zgood = __atomic_load_n(&g_gvc_zgood, __ATOMIC_ACQUIRE);
-    if (vg != GC.vgen) { GC.vgen = vg; GC.vgood0 = vgood; GC.vinf0 = __atomic_load_n(&g_tr_inf, __ATOMIC_ACQUIRE); GC.vconf = 0; }
+    if (vg != GC.vgen) {
+        GC.vgen = vg; GC.vgood0 = vgood; GC.vinf0 = __atomic_load_n(&g_tr_inf, __ATOMIC_ACQUIRE); GC.vconf = 0;
+        // found by the scans: the record's target at another address? (some titles place it anew at every start)
+        if (V.ok && !V.seeded && GC.v.ok && GC.v_dec && V.w == GC.v.w && V.h == GC.v.h && V.d.fmt == GC.v.fmt &&
+            V.d.num == GC.v.num && (V.wide != 0) == (GC.v.dec != 0) &&
+            (!V.wide || (V.dec.ax == GC.v.dx[0] && V.dec.ay == GC.v.dx[1] && V.dec.bx == GC.v.dx[2] && V.dec.by == GC.v.dx[3])))
+            __atomic_store_n(&g_gvc_known, vg, __ATOMIC_RELEASE);
+    }
     if (zg != GC.zgen) { GC.zgen = zg; GC.zgood0 = zgood; GC.zconf = 0; }
     if (g_mvfg && V.ok && (!V.wide || g_gvwide_fg) && !GC.vconf && gv_trust_window_ok(GC.vinf0, vgood - GC.vgood0)) {
         GC.vconf = 1;
@@ -4990,7 +5558,13 @@ static void gvc_confirm(void)
         memset(&e, 0, sizeof(e));
         e.addr = V.addr; e.fmt = V.d.fmt; e.num = V.d.num; e.w = V.w; e.h = V.h; e.pitch = V.d.pitch;
         e.alloch = V.d.alloc_h; e.tile = V.d.tile;
-        if (V.wide) {   // gv_wide: the decode hypothesis that passed GVC_CONFIRM canvas checks is stored with the target
+        int std = 0;    // a pinned title back at the scan-out size: its pin's record stays one the standard gate can seed
+#ifdef SCENE_TOL
+        const char *note = "";
+        std = V.wide && g_mv_npin > 0 && !g_mv_pin_hint && e.w == 1920u && e.h == 1080u && e.fmt == 5u && e.num == 7u &&
+              V.dec.ax == 1.f && V.dec.ay == 1.f && V.dec.bx == 0.f && V.dec.by == 0.f && mv_profile_scale(&note) == 1.f;
+#endif
+        if (V.wide && !std) {   // gv_wide: the decode hypothesis that passed GVC_CONFIRM canvas checks is stored with the target
             e.dec = 1; e.dx[0] = V.dec.ax; e.dx[1] = V.dec.ay; e.dx[2] = V.dec.bx; e.dx[3] = V.dec.by;
             memcpy(e.dname, V.dec.name, sizeof(e.dname) - 1u);
             for (char *q = e.dname; *q; q++) if (*q == ' ') *q = '_';
@@ -5007,45 +5581,139 @@ static void gvc_confirm(void)
                 lg("gvcache: seeded velocity target %010llx confirmed by the canvas\n", (unsigned long long)e.addr);
                 reset = 1;
             } else if (GC.v.ok && GC.v.addr == e.addr) reset = 1;   // the cached target found again and confirmed
-            if (GC.vfails) { GC.vfails = 0; dirty = 1; }
-            if (gvc_ban_del(e.addr)) dirty = 1;
-            gvw_note("CONFIRMED velocity %010llx%s%s%s, stored in gvcache\n", (unsigned long long)e.addr,
-                     e.dec ? " decode '" : "", e.dec ? e.dname : "", e.dec ? "'" : "");
+            int hold = !V.seeded && gvc_hold(e.w, e.pitch, e.addr);
+            if (GC.vfails && !hold) { GC.vfails = 0; dirty = 1; }
+            if (!hold && gvc_ban_del(e.addr)) dirty = 1;
+            gvw_note("CONFIRMED velocity %010llx%s%s%s, %s\n", (unsigned long long)e.addr, e.dec ? " decode '" : "",
+                     e.dec ? e.dname : "", e.dec ? "'" : "", hold ? "not stored (scene size not known)" : "stored in gvcache");
             if (g_mvsearch) g_sum_found_req = 1;   // the FOUND SUMMARY (gvs_tick)
             vn_event(VN_CONF, 0, 0);
-            if (!GC.v.ok || GC.v.addr != e.addr || GC.v.pitch != e.pitch || GC.v.alloch != e.alloch || GC.v.tile != e.tile ||
-                GC.v.dec != e.dec || (e.dec && memcmp(GC.v.dx, e.dx, sizeof(e.dx)) != 0)) // NOLINT(bugprone-suspicious-memory-comparison,cert-exp42-c,cert-flp37-c): false positive: bitwise float compare on purpose
-                dirty = 1;
-            GC.v = e;
-            GC.v_f0 = 1; gvc_v_confirmed();
+            gvc_v_confirmed();
+            if (!hold) {
+                if (!GC.v.ok || GC.v.addr != e.addr || GC.v.pitch != e.pitch || GC.v.alloch != e.alloch || GC.v.tile != e.tile ||
+                    GC.v.dec != e.dec || (e.dec && memcmp(GC.v.dx, e.dx, sizeof(e.dx)) != 0)) // NOLINT(bugprone-suspicious-memory-comparison,cert-exp42-c,cert-flp37-c): false positive: bitwise float compare on purpose
+                    dirty = 1;
+                GC.v = e;
+                GC.v_f0 = GC.v_dec = 1;
+            }
         }
     }
-    if (g_zfg && Z.ok && !GC.zconf && zgood - GC.zgood0 >= GVC_CONFIRM) {
+    // ZNOISE: a copy is written down after it has stayed (10 to 20 s of play, five looks), a drawn target as before
+    if (g_zfg && Z.ok && !GC.zconf && zgood - GC.zgood0 >= (g_znoise && !z_noise(Z.addr) ? 600u : GVC_CONFIRM)) {
         GC.zconf = 1;
         gvc_ent_t e;
         memset(&e, 0, sizeof(e));
         e.addr = Z.addr; e.fmt = Z.d.fmt; e.num = Z.d.num; e.w = Z.w; e.h = Z.h; e.pitch = Z.d.pitch;
         e.alloch = Z.d.alloc_h; e.tile = Z.d.tile; e.zrev = Z.zrev != 0;
-        e.ok = gvc_ent_ok(&e, 1);
-        if (e.ok) {
+        e.not_a = g_znoise;
+        e.ok = gvc_ent_ok(&e, 1) && !z_noise(Z.addr);   // a flat one: the record stays as it is
+        if (e.ok && (Z.seeded || !gvc_hold(e.w, e.pitch, e.addr))) {
             GC.zfails = 0;   // depthfix: depth failures are counted apart ('fails' of older files is still reset here)
             if (Z.seeded) {
                 lg("gvcache: seeded depth target %010llx confirmed by the canvas\n", (unsigned long long)e.addr);
                 if (!GC.v.ok) reset = 1;   // depthfix/gvtrust: valid depth must not clear velocity's failure count
             } else if (GC.z.ok && GC.z.addr == e.addr && !GC.v.ok) reset = 1;   // NP11: depth-only cache file
             if (!GC.z.ok || GC.z.addr != e.addr || GC.z.fmt != e.fmt || GC.z.pitch != e.pitch || GC.z.alloch != e.alloch ||
-                GC.z.tile != e.tile || GC.z.zrev != e.zrev)
+                GC.z.tile != e.tile || GC.z.zrev != e.zrev || GC.z.not_a != e.not_a)
                 dirty = 1;
             GC.z = e;
         }
     }
-    if (g_mvfg && GC.vconf && GC.v.ok && (!g_zfg || (GC.zconf && GC.z.ok)) && !(g_sum_said & 4)) {
+    if (g_mvfg && GC.vconf && (GC.v.ok || GC.held) && (!g_zfg || z_noise(Z.addr) || (GC.zconf && (GC.z.ok || GC.held))) && !(g_sum_said & 4)) {
         g_sum_found_req = 1;
         __atomic_or_fetch(&g_verdict_req, 1u, __ATOMIC_ACQ_REL);
     }
     if (reset && GC.fails) { GC.fails = 0; dirty = 1; }
     if (dirty) gvc_store("confirmed by the canvas");
 }
+#ifdef SCENE_TOL
+// the scene the targets of this session belong to: 1 = the scan-out size, else the pitch of a scaled scene's depth
+// target, 0 = not known (or not supported: treated as before)
+static uint32_t gvc_scene_key(void)
+{
+    return g_scene.kind == SCENE_FULL || g_scene.kind == SCENE_PART ? 1u : g_scene.kind == SCENE_SCALED ? g_scene.pitch : 0u;
+}
+static int gvc_fits(uint32_t key)   // 1 = the loaded file is the one of that scene
+{
+    if (GC.size) return GC.size == key;
+    if (key == 1u || GC.sp) return GC.sp == (key == 1u ? 0u : key);
+    // no 'scene' line (an older file, or confirmed before a complete scan): the sizes of its targets tell
+    if (GC.z.ok) return GC.z.pitch == key || (scene_near(GC.z.w, g_scene.w) && scene_near(GC.z.h, g_scene.h));
+    if (GC.v.ok) return scene_near(GC.v.w, g_scene.w) || scene_near(2u * GC.v.w, g_scene.w);
+    return 1;
+}
+static void gvc_drop_z(void)   // a seeded depth target of another scene size: nothing is counted, the scanner goes on
+{
+    if (!__atomic_load_n(&Z.ok, __ATOMIC_ACQUIRE) || !Z.seeded) return;
+    uint32_t zg = z_write_begin();
+    __atomic_store_n(&Z.ok, 0, __ATOMIC_RELEASE); Z.seeded = 0;
+    __atomic_store_n(&Z.id, 0, __ATOMIC_RELEASE);
+    __atomic_store_n(&Z.want_scan, 1, __ATOMIC_RELEASE);
+    z_write_end(zg);
+}
+// another file: seeded targets of the old one are dropped, nothing is counted; everything as at the start of a session
+static void gvc_open(uint32_t size)
+{
+    int conf = GC.vconf;
+    if (__atomic_load_n(&V.ok, __ATOMIC_ACQUIRE) && V.seeded) {
+        __atomic_add_fetch(&V.gen, 1u, __ATOMIC_ACQ_REL);
+        __atomic_store_n(&V.ok, 0, __ATOMIC_RELEASE); V.seeded = 0; V.want_scan = 1;
+        gvc_v_unseed();
+        __atomic_add_fetch(&V.gen, 1u, __ATOMIC_ACQ_REL);
+    }
+    gvc_drop_z();
+    memset(&GC, 0, sizeof(GC));
+    GC.init = 1; GC.size = size;
+    __atomic_store_n(&g_gvc_req, 0u, __ATOMIC_RELEASE);   // they were about the old file's targets
+    g_mvw_ndead = 0; g_mvw_dead_gvc = 0; g_mvw_gaveup = 0;
+    gvc_load();
+    // the search went on without this record: what it tries now, not confirmed by the canvas, gives way to the decode that was
+    if (!conf && GC.v.ok && GC.v.dec && g_gvwide_fg && __atomic_load_n(&V.ok, __ATOMIC_ACQUIRE) && V.wide && !V.seeded && !V.pinned &&
+        !__atomic_load_n(&V.id, __ATOMIC_ACQUIRE) && !gvc_same_dec(V.dec.ax, V.dec.ay, V.dec.bx, V.dec.by)) {   // the same decode at a new address stays
+        __atomic_add_fetch(&V.gen, 1u, __ATOMIC_ACQ_REL);
+        __atomic_store_n(&V.ok, 0, __ATOMIC_RELEASE); V.want_scan = 1;
+        __atomic_add_fetch(&V.gen, 1u, __ATOMIC_ACQ_REL);
+        lg("gvcache: decode '%s' of %010llx was only tried so far: the stored '%s' of this scene size takes its place\n", V.dec.name,
+           (unsigned long long)V.addr, GC.v.dname);
+    }
+}
+static void gvc_scene(uint64_t now)
+{
+    uint32_t key = gvc_scene_key();
+    if (!key) {
+        if (Z.seeded && gvc_odd(Z.w, Z.d.pitch)) gvc_drop_z();
+        // a title with records of two sizes and both targets seeded: the scans go on until one tells the size
+        if (gvc_scene_unknown() && V.ok && Z.ok && now - P.t_scan > GVS_SEARCH_EMPTY_MAX) P.t_scan = 0;
+        return;
+    }
+    if (GC.size && GC.size == key) return;
+    if (GC.size) gvc_open(0u);   // the scene changed again: the first file may be the one
+    if (gvc_fits(key)) {
+        uint32_t sp = key == 1u ? 0u : key;
+        int dirty = GC.sp != sp || (GC.last && GC.last != key);
+        GC.sp = sp;
+        if (GC.last) GC.last = key;
+        if (GC.held) { GC.held = 0; GC.vconf = GC.zconf = 0; }   // now the confirmed targets can be stored
+        if (dirty && GC.file) gvc_store("scene size");
+        return;
+    }
+    lg("gvcache: %s belongs to another scene size: kept, not used for %ux%u\n", GC.path, g_scene.w, g_scene.h);
+    GC.last = key;
+    if (GC.file) gvc_store("another scene size this session");
+    gvc_open(key);
+}
+static void gvc_load_first(void)   // the start of a session: the file of the scene size the last one had
+{
+    gvc_load();
+    uint32_t last = GC.last;
+    if (!last || last == (GC.sp ? GC.sp : 1u)) return;
+    gvc_open(last);
+    if (!GC.file) gvc_open(0u);
+}
+#else
+static void gvc_scene(uint64_t now) { (void)now; }
+static void gvc_load_first(void) { gvc_load(); }
+#endif
 static void gvc_tick(uint64_t now)
 {
     if (g_scan_only || (!g_zfg && !g_mvfg && !g_camcb) || !g_appver[0]) return;
@@ -5054,13 +5722,16 @@ static void gvc_tick(uint64_t now)
 #ifdef MVW_DEAD_N
         g_mvw_retry_pend = 0; g_mvw_retry_done = 0; g_mvw_dead_gvc = 0;
 #endif
-        gvc_load();
+        gvc_load_first();
     }
+    gvc_scene(now);
     uint32_t req = __atomic_exchange_n(&g_gvc_req, 0u, __ATOMIC_ACQ_REL);
     if (req & GVC_REQ_V_FAILED) gvc_failed(now, 0);
     if (req & GVC_REQ_Z_FAILED) gvc_failed(now, 1);
-    if ((req & GVC_REQ_V_DROP) && GC.v.ok) {
-        memset(&GC.v, 0, sizeof(GC.v)); GC.vconf = 0; GC.v_f0 = 0;
+    if ((req & GVC_REQ_V_DROP) && GC.v.ok && !gvc_odd(GC.v.w, GC.v.pitch) &&
+        __atomic_load_n(&g_gvc_drop_addr, __ATOMIC_ACQUIRE) == GC.v.addr &&
+        gvc_same_dec(g_gvc_drop_dec[0], g_gvc_drop_dec[1], g_gvc_drop_dec[2], g_gvc_drop_dec[3])) {
+        memset(&GC.v, 0, sizeof(GC.v)); GC.vconf = 0; GC.v_f0 = GC.v_dec = 0;
         if (GC.file) gvc_store("revoked decode");
     }
     if (req & GVC_REQ_V_UNREADABLE) gvc_unreadable(now, 0);
@@ -5089,8 +5760,12 @@ static void gvc_tick(uint64_t now)
     gvc_confirm();
     if (g_camcb && g_gvc_cam_dirty) { g_gvc_cam_dirty = 0; gvc_store("camera confirmed"); }
     if (g_probe_idle || !GC.file || g_scan_done) return;   // gv_scan gave up: no target any more this session
+#ifdef SCENE_MOVE_US
+    if (g_scene_moved || g_scene_ask) return;   // the record may be the one of the old size
+#endif
     if (g_mvfg && !gvc_mv_done() && GC.v.ok && !V.ok && now >= GC.v_retry && GC.v_unread < GVC_UNREAD_MAX) gvc_seed_v();
-    if (g_zfg && GC.z.ok && !Z.ok && now >= GC.z_retry && GC.z_unread < GVC_UNREAD_MAX) gvc_seed_z();
+    if (g_zfg && GC.z.ok && !Z.ok && now >= GC.z_retry && GC.z_unread < GVC_UNREAD_MAX &&
+        !(Z.drs_n && GC.z.addr == Z.addr) && !gvc_odd(GC.z.w, GC.z.pitch)) gvc_seed_z();   // not the old size of a depth dropped because its size changes
 }
 // ---- gvcache end
 
@@ -5098,12 +5773,48 @@ static void gvc_tick(uint64_t now)
 // z-tested draws (LESS / LEQUAL / GREATER / GEQUAL) or a CS depth copy: the game wrote this depth with geometry in the
 // scanned frame. A target written only by ALWAYS / EQUAL / NEVER (a clear / copy of a menu or loading frame: CUSA13323
 // 1504a08000 'draws 1 always 1' for 52 s in the menu) tells neither that it is the scene depth nor its Z direction.
-static uint32_t z_tested(const pm4_rt_t *z) { return z->zfunc[1] + z->zfunc[3] + z->zfunc[4] + z->zfunc[6]; }
-static int z_evidence(const pm4_rt_t *z) { return z_tested(z) > 0u || (z->flags & PM4RT_ZCOPY) != 0; }
+static uint32_t z_tested(const pm4_rt_t *z)
+{
+    if ((z->flags & PM4RT_TSONLY) && !z->wdraws && !z->wzdraws && !(z->flags & PM4RT_ZCOPY)) return 0u;
+    return z->zfunc[1] + z->zfunc[3] + z->zfunc[4] + z->zfunc[6];
+}
+// ZNOISE: the copy a game makes of its depth for its later passes is known from its T# only, its draws and its Z direction are the
+// placeholders of pm4scan.c. Read by several passes of the frame it is worth a look
+static int z_tsharp_only(const pm4_rt_t *z)
+{
+    return (z->flags & (PM4RT_TSONLY | PM4RT_SAMPLED | PM4RT_ZCOPY)) == (PM4RT_TSONLY | PM4RT_SAMPLED) && !z->wdraws && !z->wzdraws && z->d.tile < 8u;
+}
+static int z_read_by_two(const pm4_rt_t *z) { return z_tsharp_only(z) && z->samp_ps + z->samp_cs >= 2u; }
+static int z_evidence(const pm4_rt_t *z) { return z_tested(z) > 0u || (z->flags & PM4RT_ZCOPY) != 0 || (z_tsharp_only(z) && Z.ok && Z.addr == z->base); }
+// Read-only reversed-Z lookup (never mutates ZR), used by gvz_check_identity to avoid double-counting before z_pick.
+static int z_rev_peek(const pm4_rt_t *z)
+{
+    uint64_t a = z->base;
+    if (z_tsharp_only(z) && Z.ok && Z.addr == a) return Z.zrev;   // ZNOISE: a copy in use, its own draws say nothing
+    int k = -1;
+    for (int i = 0; i < ZR_N; i++) if (ZR[i].addr == a) k = i;
+    uint32_t rv = z->zfunc[4] + z->zfunc[6], fw = z->zfunc[1] + z->zfunc[3];
+    if (rv + fw) {
+        if (k >= 0) {
+            int sure = ZR[k].rev >= ZREV_SURE || ZR[k].fwd >= ZREV_SURE;
+            int was = ZR[k].rev > ZR[k].fwd;
+            if (!sure) return (ZR[k].rev + rv) > (ZR[k].fwd + fw);
+            if ((rv > fw) != was && (was ? fw : rv) >= 4u * (was ? ZR[k].rev : ZR[k].fwd)) return rv > fw;
+            return was;
+        }
+        return rv > fw;
+    }
+    if (k >= 0 && ZR[k].rev != ZR[k].fwd) return ZR[k].rev > ZR[k].fwd;
+    if (Z.ok && Z.addr == a) return Z.zrev;
+    if (ZP.ok && ZP.addr == a) return ZP.zrev;
+    if (GC.z.ok && GC.z.addr == a) return GC.z.zrev;
+    return 0;
+}
 // reversed Z of address a: decided once with confidence from the summed z-tested draws of every scan (ZR); a frame
 // without z-tested draws keeps what is known (ZR, the current target, the scanner cache, gvcache), else normal
 static int z_rev_of(const pm4_rt_t *z)
 {
+    if (z_tsharp_only(z) && Z.ok && Z.addr == z->base) return Z.zrev;   // ZNOISE: a copy in use
     uint64_t a = z->base;
     int k = -1;
     for (int i = 0; i < ZR_N; i++) if (ZR[i].addr == a) k = i;
@@ -5128,19 +5839,160 @@ static int z_rev_of(const pm4_rt_t *z)
 // of another size is no depth for the frame generator: beta14 CUSA13323 took the 960x540 depth a half-resolution pass
 // reads next to the velocity target ('depth choice: this depth first'), the scanner counted both targets as found and
 // slept for ZFG_REFRESH_US, and the checks of the velocity target stood idle for 121 s (MV_GATE z_size).
+// first choice: 1920x1080, or the size of a scaled scene
+static int z_usable_first(const pm4_rt_t *z)
+{
+    uint32_t sw = 1920u, sh = 1080u;
+    if (scene_scaled()) scene_size(&sw, &sh);
+    return !(z->flags & PM4RT_MSAA) && z->w == sw && z->h == sh && (z->d.fmt >= 1u && z->d.fmt <= 3u);
+}
+static int z_drs_usable_wh(uint32_t w, uint32_t h, uint32_t fmt)
+{
+    return fmt >= 1u && fmt <= 3u && z_size_usable(w, h);
+}
 static int z_usable(const pm4_rt_t *z)
 {
-    return !(z->flags & PM4RT_MSAA) && z->w == 1920u && z->h == 1080u && (z->d.fmt == 3u || z->d.fmt == 1u);
+    return !(z->flags & PM4RT_MSAA) && z_drs_usable_wh(z->w, z->h, z->d.fmt);
 }
-// usable_only: only the targets the canvas can read that the game's geometry wrote in this frame (z_evidence) take part
+static void gvz_check_identity(const pm4_frame_t *f, int complete_game_scan)
+{
+    if (!g_zfg || !complete_game_scan || !__atomic_load_n(&Z.ok, __ATOMIC_ACQUIRE)) return;
+    int exact_match = 0, diff_d = 0, drs_cand = 0;
+    uint32_t drs_w = 0u, drs_h = 0u;
+    const char *why = NULL;   // set: the target is dropped
+    for (uint32_t i = 0; i < f->nrt; i++) {
+        const pm4_rt_t *r = &f->rt[i];
+        if (!r->d.depth || r->base != Z.addr) continue;
+        uint32_t r_tt = 0u, r_tp = 0u;
+        int tok = pm4_rt_game_tsharp(r, &r_tt, &r_tp);
+        uint32_t r_pitch = tok ? r_tp : r->d.pitch;
+        uint32_t r_tile = tok ? r_tt : r->d.tile;
+        // the published target is single-sample (Z.ok needs it): an MSAA surface at the address is another one. The T#
+        // pitch / tile decide only whether another size is the same allocation (DRS): the game may bind the same depth
+        // through a T# with another pitch (tester logs: 1920x1080, DB pitch 2048, T# pitch 1024 or 6152)
+        if (!(r->flags & PM4RT_MSAA) && r->d.fmt == Z.d.fmt) {
+            if (r->w == Z.w && r->h == Z.h) {
+                exact_match = 1;
+            } else if (r_pitch == Z.d.pitch && r_tile == Z.d.tile && (z_tested(r) > 0u || z_tsharp_only(r)) && z_rev_peek(r) == Z.zrev &&
+                       z_drs_usable_wh(r->w, r->h, r->d.fmt)) {
+                if (!drs_cand) {
+                    drs_cand = 1;
+                    drs_w = r->w;
+                    drs_h = r->h;
+                }
+            } else {
+                diff_d = 1;
+            }
+        } else {
+            diff_d = 1;
+        }
+    }
+    if (exact_match) {
+        Z.id_miss = 0u;
+        Z.drs_n = 0u; Z.drs_w = 0u; Z.drs_h = 0u;
+    } else if (drs_cand) {
+        Z.id_miss = 0u;
+        if (Z.drs_w != drs_w || Z.drs_h != drs_h) {
+            Z.drs_w = drs_w; Z.drs_h = drs_h;
+            if (++Z.drs_n >= 3u) why = "another size in each of 3 game scans";
+        } else {
+            /* Update w/h under Z.drs_seq without bumping Z.gen so cv_zcheck preserves CV_Z_PROVEN across DRS resizes. */
+            __atomic_add_fetch(&Z.drs_seq, 1u, __ATOMIC_ACQ_REL);
+            Z.w = drs_w;
+            Z.h = drs_h;
+            Z.id_miss = 0u;
+            Z.drs_n = 0u; Z.drs_w = 0u; Z.drs_h = 0u;
+            __atomic_store_n(&Z.id, 0, __ATOMIC_RELEASE);
+            __atomic_add_fetch(&Z.drs_seq, 1u, __ATOMIC_ACQ_REL);
+            ZP.ok = 0;
+            ZP.good0 = __atomic_load_n(&g_gvc_zgood, __ATOMIC_ACQUIRE);
+            g_zsw_addr = 0; g_zsw_n = 0;
+            g_zsw_gen = __atomic_load_n(&Z.gen, __ATOMIC_ACQUIRE);
+            lg("GVZ depth target DRS resized in place: %010llx -> %ux%u (2 scans)\n",
+               (unsigned long long)Z.addr, drs_w, drs_h);
+        }
+    } else if (diff_d || ++Z.id_miss >= 2u) {
+        why = diff_d ? "another size / format at its address" : "absent in 2 game scans";
+        Z.drs_n = 0u;
+    }
+    if (why) {   // Z.drs_n stays 3 after a size that never settled: see probe_scan and gvc_tick
+        uint32_t zg = z_write_begin();
+        __atomic_store_n(&Z.ok, 0, __ATOMIC_RELEASE);
+        __atomic_store_n(&Z.id, 0, __ATOMIC_RELEASE);
+        Z.seeded = 0; Z.id_miss = 0u; Z.drs_w = 0u; Z.drs_h = 0u; ZP.ok = 0;
+        uint32_t lost = __atomic_add_fetch(&Z.lost, 1u, __ATOMIC_RELAXED);
+        __atomic_store_n(&Z.want_scan, 1, __ATOMIC_RELEASE);
+        z_write_end(zg);
+        lg("GVZ depth target %010llx lost identity (%s): rescan (lost %u)\n", (unsigned long long)Z.addr, why, lost);
+    }
+}
+// ZNOISE: every scan, a partial one too, notes the copies (the three that most passes read) before anybody asks for them, and where the drawn
+// surface is while a copy is the target. One that the last scans did not show next to the drawn surface is forgotten
+static void z_look_scan(const pm4_frame_t *f)
+{
+    for (uint32_t i = 0; g_zfg && i < f->nrt; i++) {
+        const pm4_rt_t *z = &f->rt[i];
+        if (z->d.depth && z_tested(z) > 0u && (z->base == g_znoise || (!g_znoise && Z.ok && z->base == Z.addr))) { g_zlook_scan++; break; }
+    }
+    for (uint32_t i = 0; g_zfg && i < f->nrt; i++) {
+        const pm4_rt_t *z = &f->rt[i];
+        if (!z->d.depth || !z_usable(z)) continue;
+        pm4_desc_t d = z->d;
+        uint32_t tt, tp, n = z->samp_ps + z->samp_cs;
+        if (pm4_rt_game_tsharp(z, &tt, &tp)) { d.tile = tt; d.pitch = tp; }
+        if (z_noise(z->base)) { if (z_tested(z) > 0u) z_look_put(0, z->base, &d, z->w, z->h, z_rev_peek(z), 0u); continue; }
+        if (!z_read_by_two(z)) continue;
+        int k = 0, low = 1;
+        for (int j = 1; j < ZLOOK_N; j++) {
+            if (g_zlook[j].addr == z->base) k = j;
+            if (!g_zlook[j].addr || (g_zlook[low].addr && g_zlook[j].n < g_zlook[low].n)) low = j;
+        }
+        if (!k && (!g_zlook[low].addr || g_zlook[low].n < n)) k = low;
+        if (k) z_look_put(k, z->base, &d, z->w, z->h, 0, n);
+    }
+    for (int j = 1; j < ZLOOK_N; j++)
+        if (g_zlook[j].addr != Z.addr && g_zlook_scan - g_zlook[j].scan > ZLOOK_AGE) __atomic_store_n(&g_zlook[j].addr, 0u, __ATOMIC_RELEASE);
+}
+// IO tick: a look found depth, or found that the copy in use is none: that surface is the target from now on
+static void z_adopt(void)
+{
+    int ok = __atomic_load_n(&Z.ok, __ATOMIC_ACQUIRE), k = 0;
+    if (ok && (!g_znoise || z_noise(Z.addr))) z_look_put(0, Z.addr, &Z.d, Z.w, Z.h, Z.zrev, 0u);
+    uint64_t a = __atomic_exchange_n(&g_zadopt, 0u, __ATOMIC_ACQ_REL);
+    while (k < ZLOOK_N && g_zlook[k].addr != a) k++;
+    if (!a || !ok || k == ZLOOK_N) return;
+    const zlook_t l = g_zlook[k];
+    int same = Z.addr == a, rev = k ? g_znoise_rev : l.zrev;
+    uint32_t zg = z_write_begin();
+    if (!same) {
+        Z.d = l.d; Z.addr = a; Z.w = l.w; Z.h = l.h; Z.zrev = rev;
+        Z.mem_addr = 0; Z.mem_frames = 0; Z.mem_good = 0;
+    }
+    Z.seeded = 0; Z.id_miss = 0u; Z.drs_w = 0u; Z.drs_h = 0u; Z.drs_n = 0u;
+    __atomic_store_n(&Z.id, 0, __ATOMIC_RELEASE);   // one look is no proof: a new generation
+    z_write_end(zg);
+    if (ZP.addr == a) ZP.ok = 0;
+    if (z_noise(a) && !g_zdrop) { z_noise_set(0u, 0); g_zback += !same; }
+    g_zdrop = 0;
+    g_zsw_addr = 0; g_zsw_n = 0; g_zsw_gen = 0;
+    __atomic_store_n(&g_zst_on, 0, __ATOMIC_RELEASE);
+    __atomic_store_n(&Z.want_scan, 0, __ATOMIC_RELEASE);
+    lg("GVZ depth target %010llx %ux%u: %s\n", (unsigned long long)a, l.w, l.h,
+       same ? "a look found depth in its words: no flat depth any more"
+            : k ? "the words of the noise target where it is readable: the game's readable copy is the target"
+                : z_noise(a) ? "back to it, flat: what was taken for its copy holds other words" : "clean for long: the drawn surface is the target again");
+}
+// usable_only: 3 = one without depth now (z_noise), 1 = 1920x1080 or the scaled scene first, 2 = any ~16:9 960..3840x540..2160 Z32F/Z24/Z16 target the canvas can scale
 static int z_pick_pass(const pm4_frame_t *f, int use_rej, int usable_only)
 {
     int bz = -1, bd = -1, bt = -1, bg = -1;
     uint32_t bg_zt = 0;
     for (uint32_t i = 0; i < f->nrt; i++) {
         const pm4_rt_t *z = &f->rt[i];
-        if (!z->d.depth) continue;
-        if (usable_only && !(z_usable(z) && z_evidence(z))) continue;
+        if (!z->d.depth || (z_noise(z->base) && usable_only != 3)) continue;
+        if (usable_only == 3 && !(z_noise(z->base) && (z_usable_first(z) || z_usable(z)) && z_evidence(z))) continue;
+        if (usable_only == 1 && !(z_usable_first(z) && z_evidence(z))) continue;
+        if (usable_only == 2 && !(z_usable(z) && z_evidence(z))) continue;
         if (use_rej && z_rej_match(z->base, z->d.fmt, z->w, z->h, z_rev_of(z))) continue;
         if (z->score >= 50 && (bz < 0 || z->score > f->rt[bz].score)) bz = (int)i;
         if (z->w >= 640u && (bd < 0 || z->zdraws > f->rt[bd].zdraws)) bd = (int)i;
@@ -5157,12 +6009,16 @@ static int z_pick_pass(const pm4_frame_t *f, int use_rej, int usable_only)
 }
 static int z_pick(const pm4_frame_t *f)
 {
-    // zuse: the same choice first among the targets the canvas can read and the geometry wrote in this frame: such a
-    // target wins over one of another size and over one without a z-tested draw (the TAA-read one included; review:
-    // a readable target that is only cleared ranked first and hid a readable one with 60 z-tested draws)
+    // zuse: prefer 1920x1080 (or the scaled scene's) geometry depth first when present (e.g. CUSA13323 full depth over 960x540 half depth),
+    // then any ~16:9 960..3840x540..2160 Z32F/Z24/Z16 geometry depth (900p / 720p / DRS / Pro >1080p)!
     if (g_zfg) {
-        int u = z_pick_pass(f, 1, 1);
-        if (u >= 0) return u;
+        for (uint32_t i = 0; g_znoise && Z.ok && !z_noise(Z.addr) && i < f->nrt; i++)   // ZNOISE: a copy in use, as long as it is there
+            if (f->rt[i].d.depth && f->rt[i].base == Z.addr) return (int)i;
+        int u1 = z_pick_pass(f, 1, 1);
+        if (u1 < 0) u1 = z_pick_pass(f, 1, 2);
+        if (u1 >= 0) return u1;
+        // ZNOISE: nothing better than a flat one: the vectors need a target. One the canvas cannot read would end the search
+        if (g_znoise) return z_pick_pass(f, 0, 3);
     }
     int r = z_pick_pass(f, 1, 0);
     if (r >= 0) return r;
@@ -5431,7 +6287,9 @@ static void searchmode_tick(uint64_t now)
     if (g_scan_only) return;
     zp_tick();
     int cur = __atomic_load_n(&g_search_locked, __ATOMIC_ACQUIRE);
-    if (cur && g_mvfg && V.ok && !V.seeded && V.mem_addr == V.addr && !V.mem_good) {
+    if (cur && g_mvfg && V.ok && !V.seeded &&
+        __atomic_load_n(&V.mem_addr, __ATOMIC_ACQUIRE) == V.addr &&
+        !__atomic_load_n(&V.mem_good, __ATOMIC_RELAXED)) {
         uint64_t a = V.addr;
         int w = 0;
         for (int k = 0; k < g_mvc_n; k++) if (g_mvc[k].base != a) g_mvc[w++] = g_mvc[k];
@@ -5473,6 +6331,8 @@ void gv_io_tick(void)
 #endif
         // scan2 (review F1): gvcache first (seed / confirm / failure counts), then the scan state machine
         if (g_live) {
+            if (g_zfg) z_adopt();
+            scene_moved_tick(io_now);
             gvc_tick(io_now);
             if (!locked && mv_confirmed_holding()) {
                 if (gv_resumable_walk() || g_sum_found_req || g_verdict_req || g_cam_only_scan) gvs_tick(io_now);
@@ -5617,11 +6477,11 @@ void gv_io_tick(void)
             break;
         }
         S.snaps++;
-        if (S.st == ST_CAL && (g_letters & GVL_VIZ) && (S.snaps % 8u) == 1u) view_norm(g_snapcopy);
+        if (S.st == ST_CAL && (g_letters & GVL_VIZ) && (S.snaps % 8u) == 1u) view_norm(g_snapm->snap);
         if (S.st == ST_CAL) {
             gvcal_frame_t fo;
             gvcal_set_res(&S.cal, R.vw ? R.vw : S.cand[S.cur].d.pitch, R.vh ? R.vh : S.cand[S.cur].d.alloc_h);
-            int inf = gvcal_add(&S.cal, g_snapcopy, &fo);
+            int inf = gvcal_add(&S.cal, g_snapm->snap, &fo);
             S.snaps_inf += (uint32_t)inf;
             int d = gvcal_decide(&S.cal, &S.res);
             if ((S.snaps % 8u) == 1u || d)
@@ -5650,7 +6510,7 @@ void gv_io_tick(void)
             }
         } else {
             float frac; uint32_t nrel;
-            int ok = gvcal_check(&S.prof, g_snapcopy, &frac, &nrel);
+            int ok = gvcal_check(&S.prof, g_snapm->snap, &frac, &nrel);
             if (ok >= 0 || (S.snaps % 16u) == 0)
                 lg("GV check (%s): %s, %.0f%% of %u reliable blocks predicted (pass %u fail %u)\n", st_name[S.st],
                    ok == 1 ? "pass" : ok == 0 ? "FAIL" : "not informative", frac * 100.0f, nrel, S.passes, S.fails);
@@ -5693,8 +6553,20 @@ int gv_zfg_on(void) { return g_zfg; }
 
 // T# of the cached depth target for a 1920x1080 frame; 0 = no target / not mapped / not GPU-readable (FG without
 // depth). The GPU range is re-checked every 60 frames and whenever the address changes.
+static volatile int g_depthless_gv_flag = 0;
+int gv_zfg_depthless_ok(void)
+{
+    if (!__atomic_load_n(&g_depthless_gv_flag, __ATOMIC_ACQUIRE)) return 0;
+    if (!g_zfg || __atomic_load_n(&g_scan_done, __ATOMIC_ACQUIRE)) return 0;
+    if (__atomic_load_n(&Z.ok, __ATOMIC_ACQUIRE) || Z.seeded) return 0;
+    return __atomic_load_n(&g_gvc_game_n, __ATOMIC_ACQUIRE) >= 2u;
+}
+
 int gv_zfg_target(uint32_t t[8], uint64_t *addr, uint32_t *bytes, int *zrev, uint32_t *gen)
 {
+#ifdef SCENE_MOVE_US
+    if (scene_moving()) return 0;
+#endif
     if (!g_zfg || __atomic_load_n(&g_scan_done, __ATOMIC_ACQUIRE)) return 0;   // gv_scan gave up: no depth read either
 #ifdef GVCAM_MAX_CAND
     if (!g_egomo) {
@@ -5703,10 +6575,19 @@ int gv_zfg_target(uint32_t t[8], uint64_t *addr, uint32_t *bytes, int *zrev, uin
     }
 #endif
     uint32_t g0 = __atomic_load_n(&Z.gen, __ATOMIC_ACQUIRE);
-    if ((g0 & 1u) || !__atomic_load_n(&Z.ok, __ATOMIC_ACQUIRE)) return 0;
+    uint32_t d0 = __atomic_load_n(&Z.drs_seq, __ATOMIC_ACQUIRE);
+    if ((g0 & 1u) || (d0 & 1u) || !__atomic_load_n(&Z.ok, __ATOMIC_ACQUIRE)) return 0;
     pm4_desc_t d = Z.d; uint64_t a = Z.addr; uint32_t w = Z.w, h = Z.h; int rev = Z.zrev;
-    if (__atomic_load_n(&Z.gen, __ATOMIC_ACQUIRE) != g0) return 0;
-    if (w != 1920u || h != 1080u || (d.fmt != 3u && d.fmt != 1u)) return 0;    // Z32F or Z16 on the canvas grid
+    __atomic_thread_fence(__ATOMIC_ACQUIRE);
+    if (__atomic_load_n(&Z.gen, __ATOMIC_ACQUIRE) != g0 ||
+        __atomic_load_n(&Z.drs_seq, __ATOMIC_ACQUIRE) != d0) return 0;
+    uint64_t za = (uint64_t)w * 9u, zb = (uint64_t)h * 16u;
+    int small = w < 1280u || h < 720u;
+#ifdef SCENE_TOL
+    if (small) small = !z_size_usable(w, h);   // a smaller one only as the scene itself (scene.h)
+#endif
+    if (small || w > 3840u || h > 2160u || (za >= zb ? za - zb : zb - za) * 10u > zb ||
+        (d.fmt < 1u || d.fmt > 3u)) return 0;    // ~16:9 1280..3840x720..2160 Z32F / Z24 / Z16 (depth_near scales texels)
     uint64_t size = (uint64_t)d.pitch * d.alloc_h * (d.fmt == 1u ? 2u : 4u);
     if (!size || size > 0x4000000u) return 0;
     if (Z.mem_addr != a || ++Z.mem_frames >= 60u) {
@@ -5720,6 +6601,7 @@ int gv_zfg_target(uint32_t t[8], uint64_t *addr, uint32_t *bytes, int *zrev, uin
     }
     d.depth = 1;
     if (!mk_t_target(t, a, &d, w, h)) return 0;
+    z_flat(t, a, rev);
     *addr = a; *bytes = (uint32_t)size; *zrev = rev; *gen = g0;
     return 1;
 }
@@ -5741,11 +6623,95 @@ void gv_zfg_invalid(uint32_t gen)
     int seeded = Z.seeded, zid = __atomic_load_n(&Z.id, __ATOMIC_ACQUIRE);
     if (!seeded && !zid && (Z.mem_addr != Z.addr || Z.mem_good)) z_rej_add(Z.addr, Z.d.fmt, Z.w, Z.h, Z.zrev);
     __atomic_store_n(&Z.id, 0, __ATOMIC_RELEASE);
+    Z.drs_w = 0u; Z.drs_h = 0u; Z.drs_n = 0u;
     uint32_t lost = __atomic_add_fetch(&Z.lost, 1u, __ATOMIC_RELAXED);
     __atomic_store_n(&Z.want_scan, 1, __ATOMIC_RELEASE);
     z_write_end(g + 1u);
     if (seeded) __atomic_or_fetch(&g_gvc_req, GVC_REQ_Z_FAILED, __ATOMIC_ACQ_REL);   // gvcache: a failure of the entry
     lg("GVZ depth invalid in the canvas: target dropped, rescan (lost %u)\n", lost);
+}
+// ZNOISE: the canvas: the words of the target of generation gen are no depth (canvas_live.h canvas_depth_plausible -1 for 30 frames). It is
+// flat from now on, and the slow rescan of a stale target (DEPTHFIX-b, vectors kept) looks for a readable copy
+static void z_copy_scan(uint32_t gen)
+{
+    __atomic_store_n(&g_zst_gen, gen, __ATOMIC_RELEASE);
+    __atomic_store_n(&g_zst_on, 1, __ATOMIC_RELEASE);
+    __atomic_store_n(&Z.want_scan, 1, __ATOMIC_RELEASE);
+}
+void gv_zfg_noise(uint32_t gen)
+{
+    uint64_t a = Z.addr;
+    int rev = Z.zrev;
+    if (!g_zfg || (gen & 1u) || !__atomic_load_n(&Z.ok, __ATOMIC_ACQUIRE) || __atomic_load_n(&Z.gen, __ATOMIC_ACQUIRE) != gen || z_noise(a)) return;
+    z_noise_set(a, rev);
+    if (!g_zlook[1].addr) z_copy_scan(gen);
+    lg("GVZ depth target %010llx: its words are no depth (compressed and never expanded, or its memory holds something else now): flat until "
+       "a look finds depth (readable copies known: %d)\n", (unsigned long long)a, !!g_zlook[1].addr + !!g_zlook[2].addr + !!g_zlook[3].addr);
+}
+int gv_zfg_flat(void) { return g_zflat; }
+static int z_look_tsharp(uint32_t *t, int i, uint64_t *addr)
+{
+    uint64_t a = __atomic_load_n(&g_zlook[i].addr, __ATOMIC_ACQUIRE);
+    zlook_t l = g_zlook[i];
+    __atomic_thread_fence(__ATOMIC_ACQUIRE);
+    if (!a || __atomic_load_n(&g_zlook[i].addr, __ATOMIC_ACQUIRE) != a) return 0;
+    if (i && (z_noise(a) || !scene_near(l.w, g_zlook[0].w) || !scene_near(l.h, g_zlook[0].h))) return 0;   // a copy has the size of the drawn one
+    uint64_t size = (uint64_t)l.d.pitch * l.d.alloc_h * (l.d.fmt == 1u ? 2u : 4u);
+    l.d.depth = 1;
+    if (!size || size > 0x4000000u || !mem_ok_canvas((uintptr_t)a, (size_t)size, PROT_GPU_READ) || !mk_t_target(t, a, &l.d, l.w, l.h)) return 0;
+    *addr = a;
+    return 1;
+}
+// submit thread, once per canvas frame after gv_zfg_target: the surfaces to look at in this frame (their real words): 0 none, 1 the drawn one,
+// 2 the drawn one and a copy
+int gv_zfg_look(uint32_t t[2][8], int *zrev)
+{
+    int flat = g_zflat, i = 0;
+    uint64_t drawn = __atomic_load_n(&g_znoise, __ATOMIC_ACQUIRE);
+    if (!drawn || __atomic_load_n(&g_zlook[0].addr, __ATOMIC_ACQUIRE) != drawn) return 0;   // where it is comes with the next IO tick / scan
+    uint32_t fresh = flat ? __atomic_load_n(&g_zlook_new, __ATOMIC_ACQUIRE) : 0u;
+    if (++g_zlook_fr < (flat && g_zlook_n < 16u ? ZLOOK_FAST : ZLOOK_SLOW) && !fresh) return 0;
+    if (fresh) {
+        for (int k = 1; k < ZLOOK_N; k++)              // the one that most passes read first
+            if ((fresh >> k & 1u) && (!i || g_zlook[k].n > g_zlook[i].n)) i = k;
+        __atomic_and_fetch(&g_zlook_new, ~(1u << i), __ATOMIC_ACQ_REL);
+    } else {
+        g_zlook_fr = 0u;
+        for (int k = 1; flat && k <= ZLOOK_N; k++) {   // in turn
+            i = (g_zlook_i + k) % ZLOOK_N;
+            if (__atomic_load_n(&g_zlook[i].addr, __ATOMIC_ACQUIRE)) break;
+        }
+        g_zlook_i = i;
+    }
+    uint64_t a0 = 0, a = 0;
+    if (!z_look_tsharp(t[0], 0, &a0) || (i && !z_look_tsharp(t[1], i, &a))) return 0;
+    *zrev = g_zlook[0].zrev;
+    g_zlook_a = i ? a : a0;
+    return i ? 2 : 1;
+}
+// the answer of the canvas about the surface in question (the copy, or the drawn one alone): plausible depth, how many of its 64 cells hold a
+// word that is none (drawn_marks: of the drawn one; when that holds depth itself it comes before every copy). And the drawn one against the
+// copy (looked at, or in use): cells it is readable in, and those with the same words
+void gv_zfg_looked(int depth, uint32_t marks, uint32_t drawn_marks, uint32_t real, uint32_t equal)
+{
+    uint64_t a = g_zlook_a;
+    int match = equal >= 6u && equal * 6u >= real, other = real >= 36u && equal * 12u < real;
+    g_zlook_a = 0u;
+    if (!a || !g_znoise) return;       // a scan has taken another drawn surface since
+    g_zlook_n++;
+    if (z_noise(Z.addr)) {
+        if (depth && marks <= 8u && (a == Z.addr || match)) __atomic_store_n(&g_zadopt, drawn_marks <= 8u ? Z.addr : a, __ATOMIC_RELEASE);
+        else if (a == Z.addr && (g_zlook_n < 8u || !(g_zlook_n & 15u))) z_copy_scan(__atomic_load_n(&Z.gen, __ATOMIC_ACQUIRE));
+        return;
+    }
+    // a copy is the target. Three looks in a row with other words: it is none (any more). The drawn surface again when it is clean for long, and
+    // much longer after that has failed once
+    g_zlook_bad = other ? g_zlook_bad + 1u : 0u;
+    g_zlook_good = depth && marks <= 2u ? g_zlook_good + 1u : 0u;
+    if (g_zlook_bad >= 3u) g_zdrop = 1;
+    else if (g_zlook_good < 8u << (g_zback < 4u ? g_zback * 4u : 16u)) return;
+    g_zlook_good = g_zlook_bad = 0u;
+    __atomic_store_n(&g_zadopt, a, __ATOMIC_RELEASE);
 }
 // DEPTHFIX-b: the canvas / IO thread: the proven target of generation gen is implausible for CV_Z_STALE frames (on)
 // or plausible again for CV_Z_FRESH (off). Only the current generation counts (z_stale_now).
@@ -5754,6 +6720,8 @@ void gv_zfg_stale(uint32_t gen, int on)
     if (!g_zfg) return;
     __atomic_store_n(&g_zst_gen, gen, __ATOMIC_RELEASE);
     __atomic_store_n(&g_zst_on, on ? 1 : 0, __ATOMIC_RELEASE);
+    if (on) __atomic_store_n(&Z.want_scan, 1, __ATOMIC_RELEASE);
+    else if (__atomic_load_n(&Z.ok, __ATOMIC_ACQUIRE)) __atomic_store_n(&Z.want_scan, 0, __ATOMIC_RELEASE);
     lg("GVZ proven depth %s (target generation %u)\n", on ? "implausible for 90 frames: depth rescan allowed"
                                                         : "plausible again: rescan request ended", gen);
 }
@@ -5763,6 +6731,7 @@ int gv_mvfg_on(void) { return g_mvfg; }
 // gvcache: one good canvas check of the velocity target / one plausible frame of the game depth (IO thread counts)
 // 1 / 2 = the current velocity target came from gvcache with fails 0 / > 0 (its failure is handled there)
 int gv_mvfg_seeded(void) { return g_mvfg && V.ok ? V.seeded : 0; }
+int gv_mvfg_known(uint32_t gen) { return g_mvfg && gen == __atomic_load_n(&g_gvc_known, __ATOMIC_ACQUIRE); }
 // gvwalk round 2 (gv.h GV_HAS_TRUST): may the target of generation gen make the middle frame? Submit thread.
 static uint32_t g_tr_gen = 0xffffffffu, g_tr_good0 = 0, g_tr_inf0 = 0; static int g_tr_ok = 0;
 int gv_mvfg_trusted(uint32_t gen)
@@ -5851,6 +6820,21 @@ static int gvs_trusted_now(void)
     uint32_t tg = __atomic_load_n(&g_tr_gen, __ATOMIC_ACQUIRE);
     return V.ok && __atomic_load_n(&g_tr_ok, __ATOMIC_ACQUIRE) && tg == __atomic_load_n(&V.gen, __ATOMIC_ACQUIRE) &&
            tg == __atomic_load_n(&g_tr_gen, __ATOMIC_ACQUIRE);
+}
+// 0 = none / not armed / gave up, 1 = searching or candidate in check, 2 = trusted game vectors
+int gv_canvas_vec_state(void)
+{
+    int any = g_mvfg;
+#ifdef GVCAM_MAX_CAND
+    any = any || g_cammv || g_egomo;
+#endif
+    if (!any || __atomic_load_n(&g_scan_done, __ATOMIC_ACQUIRE)) return 0;
+#ifdef GVCAM_MAX_CAND
+    if (!g_cammv && !g_egomo && __atomic_load_n(&g_mv_done, __ATOMIC_ACQUIRE) && !__atomic_load_n(&V.ok, __ATOMIC_ACQUIRE))
+        return 0;
+#endif
+    if (gvs_trusted_now()) return 2;
+    return 1;
 }
 static void gvs_prof_line(const char *s)
 {
@@ -5991,6 +6975,7 @@ static void gvs_tick(uint64_t now)
 #ifdef GVCAM_MAX_CAND
     if (__atomic_load_n(&g_search_locked, __ATOMIC_ACQUIRE) || __atomic_load_n(&V.id, __ATOMIC_ACQUIRE)) {
         g_scan_t_last = now;
+        g_scan_walk_seen = __atomic_load_n(&g_scan_walk_us, __ATOMIC_RELAXED);   // walks beside a found target are not search time
         return;
     }
 #endif
@@ -6067,8 +7052,10 @@ static void gvs_tick(uint64_t now)
             }
             while (__atomic_exchange_n(&g_lock, 1u, __ATOMIC_ACQUIRE)) {}
             g_mvsearch = 1;
+#ifdef GVCAM_MAX_CAND
             if (g_scan_state == 1) { pm4_resume_abort(&R.rs); g_scan_state = 0; }
             pm4_resume_policy(&R.rs, PM4_RS_PIECES_MAX, GVS_SEARCH_GAP);
+#endif
             __atomic_store_n(&g_lock, 0u, __ATOMIC_RELEASE);
             P.empty = 0; P.small = 0; P.t_scan = 0;
             lg("GVM pinned velocity %010llx not found within bound (%s): pin invalidated for this session, falling back to %s\n",
@@ -6125,13 +7112,20 @@ static void gvs_tick(uint64_t now)
 static int mvw_target(uint32_t t[8], uint64_t *addr, uint32_t *bytes, uint32_t *gen, float *scale, pm4_desc_t d,
                       uint64_t a, uint32_t w, uint32_t h, uint32_t g0, const gvw_dec_t *dec)
 {
-    if (!gvw_target_ok(d.depth, d.fmt, d.num, w, h, d.pitch, d.alloc_h, g_dw, g_dh)) return 0;
-    uint64_t size = (uint64_t)d.pitch * d.alloc_h * gvw_bpp(d.fmt, d.num);   // mv32: 8 bytes for 32_32
-    if (V.mem_addr != a || ++V.mem_frames >= 60u) {
-        V.mem_good = mem_ok_canvas((uintptr_t)a, (size_t)size, PROT_GPU_READ);
-        V.mem_addr = a; V.mem_frames = 0;
+    uint32_t sw, sh;
+    scene_size(&sw, &sh);
+    int tok = g_gvwide_ext ? gvw_target_ok_ext(d.depth, d.fmt, d.num, w, h, d.pitch, d.alloc_h, sw, sh)
+                           : gvw_target_ok(d.depth, d.fmt, d.num, w, h, d.pitch, d.alloc_h, sw, sh);
+    if (!tok) return 0;
+    uint32_t bpp = g_gvwide_ext ? gvw_bpp_ext(d.fmt, d.num) : gvw_bpp(d.fmt, d.num);
+    uint64_t size = (uint64_t)d.pitch * d.alloc_h * bpp;   // mv32 / rgba16: 8 bytes for 32_32 or 16_16_16_16
+    if (__atomic_load_n(&V.mem_addr, __ATOMIC_RELAXED) != a || ++V.mem_frames >= 60u) {
+        int mg = mem_ok_canvas((uintptr_t)a, (size_t)size, PROT_GPU_READ);
+        __atomic_store_n(&V.mem_good, mg, __ATOMIC_RELEASE);
+        __atomic_store_n(&V.mem_addr, a, __ATOMIC_RELEASE);
+        V.mem_frames = 0;
     }
-    if (!V.mem_good) {
+    if (!__atomic_load_n(&V.mem_good, __ATOMIC_RELAXED)) {
         if (V.seeded) __atomic_or_fetch(&g_gvc_req, GVC_REQ_V_UNREADABLE, __ATOMIC_ACQ_REL);   // gvcache: unseed
         return 0;
     }
@@ -6140,7 +7134,8 @@ static int mvw_target(uint32_t t[8], uint64_t *addr, uint32_t *bytes, uint32_t *
     g_mvw_dec[0] = dec->ax; g_mvw_dec[1] = dec->ay; g_mvw_dec[2] = dec->bx; g_mvw_dec[3] = dec->by;
 #if GV_FIT
     g_mvw_strict = !strcmp(dec->name, "px*2") || !strcmp(dec->name, "-px*2") || !strcmp(dec->name, "px/2") ||
-                   !strcmp(dec->name, "-px/2") || !strcmp(dec->name, "px*s") || !strcmp(dec->name, "-px*s");   // mv32-b
+                   !strcmp(dec->name, "-px/2") || !strcmp(dec->name, "px*s") || !strcmp(dec->name, "-px*s") ||
+                   !strcmp(dec->name, "px*s-") || !strcmp(dec->name, "-px*s+");
 #endif
     g_mvw_cur = 1;
     return 1;
@@ -6148,27 +7143,38 @@ static int mvw_target(uint32_t t[8], uint64_t *addr, uint32_t *bytes, uint32_t *
 
 // T# (FLOAT 16_16, 1920x1080) of the cached velocity target + its decode scale; 0 = no target / not mapped / not
 // GPU-readable (the canvas runs its own flow). The GPU range is re-checked every 60 frames and on a new address.
+void gv_scene_changed(void)
+{
+    uint64_t now = sceKernelGetProcessTime();
+    __atomic_store_n(&g_scene_moved, now ? now : 1ull, __ATOMIC_RELEASE);
+}
 int gv_mvfg_target(uint32_t t[8], uint64_t *addr, uint32_t *bytes, uint32_t *gen, float *scale)
 {
+#ifdef SCENE_MOVE_US
+    if (scene_moving()) return 0;
+#endif
     if (!g_mvfg || g_scan_done) return 0;
 #ifdef GVCAM_MAX_CAND
     if (__atomic_load_n(&g_mv_done, __ATOMIC_ACQUIRE)) return 0;
 #endif
     if (g_gvwide) g_mvw_cur = 0;
     uint32_t g0 = __atomic_load_n(&V.gen, __ATOMIC_ACQUIRE);
-    if ((g0 & 1u) || !V.ok) return 0;
+    if ((g0 & 1u) || !__atomic_load_n(&V.ok, __ATOMIC_ACQUIRE)) return 0;
     pm4_desc_t d = V.d; uint64_t a = V.addr; uint32_t w = V.w, h = V.h; float sc = V.scale;
     int vw = V.wide; gvw_dec_t dec = V.dec;
+    __atomic_thread_fence(__ATOMIC_ACQUIRE);
     if (__atomic_load_n(&V.gen, __ATOMIC_ACQUIRE) != g0) return 0;
     if (g_gvwide_fg && vw) return mvw_target(t, addr, bytes, gen, scale, d, a, w, h, g0, &dec);
     if (w != 1920u || h != 1080u || d.fmt != 5u || d.num != 7u || d.depth) return 0;
     uint64_t size = (uint64_t)d.pitch * d.alloc_h * 4u;
     if (!size || size > 0x4000000u) return 0;
-    if (V.mem_addr != a || ++V.mem_frames >= 60u) {
-        V.mem_good = mem_ok_canvas((uintptr_t)a, (size_t)size, PROT_GPU_READ);
-        V.mem_addr = a; V.mem_frames = 0;
+    if (__atomic_load_n(&V.mem_addr, __ATOMIC_RELAXED) != a || ++V.mem_frames >= 60u) {
+        int mg = mem_ok_canvas((uintptr_t)a, (size_t)size, PROT_GPU_READ);
+        __atomic_store_n(&V.mem_good, mg, __ATOMIC_RELEASE);
+        __atomic_store_n(&V.mem_addr, a, __ATOMIC_RELEASE);
+        V.mem_frames = 0;
     }
-    if (!V.mem_good) {
+    if (!__atomic_load_n(&V.mem_good, __ATOMIC_RELAXED)) {
         if (V.seeded) __atomic_or_fetch(&g_gvc_req, GVC_REQ_V_UNREADABLE, __ATOMIC_ACQ_REL);   // gvcache: unseed
         return 0;
     }
@@ -6347,6 +7353,8 @@ static void gv_probe_reset_locked(void)
         __atomic_store_n(&V.gen, vg + 1u, __ATOMIC_RELEASE);
     }
     memset(g_zrej, 0, sizeof(g_zrej)); g_zrej_next = 0;
+    g_znoise = g_zadopt = g_zlook_a = 0; g_zlook_fr = g_zlook_n = g_zlook_good = g_zlook_new = g_zback = g_zlook_bad = g_zlook_scan = 0; g_zflat = g_zlook_i = g_zdrop = 0;
+    memset(g_zlook, 0, sizeof(g_zlook));
     g_zst_on = g_vst_on = 0; g_zst_gen = g_vst_gen = 0;
     g_zsw_addr = 0; g_zsw_n = 0; g_zsw_gen = 0;
     memset(&P, 0, sizeof(P));
@@ -6354,6 +7362,7 @@ static void gv_probe_reset_locked(void)
     S.st = ST_OFF;
     memset(&R, 0, sizeof(R));
     g_mvc_n = 0;
+    memset(&g_scene, 0, sizeof(g_scene)); memset(&g_scene_next, 0, sizeof(g_scene_next)); g_scene_wh = 0; g_scene_moved = 0; g_scene_ask = 0;
     g_sum_n = 0; memset(g_sum, 0, sizeof(g_sum));
     g_sum_cmax = 0; g_sum_said = 0; g_sum_found_req = 0;
     g_verdict_req = 0; g_zero_cand_scans = 0; g_zero_cand_gp = 0; g_zero_slow = 0; g_zero_slow_z = 0; g_gvc_game_n = 0;

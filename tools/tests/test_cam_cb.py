@@ -111,6 +111,14 @@ def find_toolchain():
     raise RuntimeError("no C compiler found")
 
 
+def own_out(suite: str) -> None:
+    """A suite that borrows run_c calls this with its own name: main() below deletes this suite's folder at the end, and
+    with it the files of whoever compiled there at the same time."""
+    global OUT
+    if "VCFG_TEST_OUT" not in os.environ:
+        OUT = ROOT / "build" / "tests" / suite
+
+
 def run_c(name: str, body: str, opt: str = "-O1", extra: tuple = ()) -> str:
     OUT.mkdir(parents=True, exist_ok=True)
     src = OUT / f"{name}.c"
@@ -840,6 +848,7 @@ def part_e() -> None:
     i0 = gv_src.index("#define GVC_CONFIRM")
     i1 = gv_src.index("// ---- gvcache end", i0)
     gvc_slice = gv_src[i0:i1]
+    noise_slice = gv_src[gv_src.index("#define ZLOOK_N"):gv_src.index("static struct { uint64_t addr; uint32_t fmt, w, h; int zrev; } g_zrej")]
     contended_plan_fn = (
         cut_fn(gvcam_src, "static void gvcam_plan_read(")
         .replace("gvcam_plan_read(", "gvcam_plan_read_contended(")
@@ -981,13 +990,14 @@ static char g_gvc_cam[160];
 #define GVC_REQ_Z_FAILED     8
 #define GVC_REQ_V_GIVEUP    16
 #define GVC_REQ_V_DROP      64
-static volatile uint32_t g_gvc_req = 0, g_gvc_vgood = 0, g_gvc_zgood = 0, g_gvc_game_n = 0;
+static volatile uint32_t g_gvc_req = 0, g_gvc_vgood = 0, g_gvc_zgood = 0, g_gvc_game_n = 0, g_gvc_known = 0xffffffffu;
+@NOISESLICE@
 static void *(*g_gv_alloc)(size_t, size_t, int) = NULL;
 static struct { uint32_t frames; pm4_frame_t pf; gv_cfg_t cfg; } R;
 static struct { int depth_ok; pm4_desc_t zcap, zd; uint64_t zaddr; uint32_t zw, zh; int zrev; gv_cfg_t cfg; } S;
 typedef struct { float ax, ay, bx, by; char name[12]; } dec_stub_t;
 static struct { volatile uint32_t gen; volatile int ok, id; int seeded, pinned, wide, hyp, nhyp; pm4_desc_t d; uint64_t addr; uint32_t w, h, found, lost, id_miss, good0; int want_scan; float scale; dec_stub_t dec; } V;
-static struct { volatile uint32_t gen; volatile int ok, id; int seeded, zrev, want_scan; pm4_desc_t d; uint64_t addr; uint32_t w, h, found, lost, id_miss; } Z;
+static struct { volatile uint32_t gen; volatile int ok, id; int seeded, zrev, want_scan; pm4_desc_t d; uint64_t addr; uint32_t w, h, found, lost, id_miss, drs_w, drs_h, drs_n; } Z;
 static uint64_t g_disp[8]; static int g_ndisp = 2;
 static uint32_t g_dw = 1920, g_dh = 1080;
 static volatile uint32_t g_pd_flip_idx = 0, g_pd_dpitch = 1920, g_pd_dtile = 13, g_pd_dfmt = 10, g_pd_rate = 1000;
@@ -1000,6 +1010,8 @@ static float mv_profile_scale(const char **n) { *n = "1"; return 1.0f; }
 static int gvw_target_ok(int a, uint32_t f, uint32_t nm, uint32_t w, uint32_t h, uint32_t p, uint32_t ah, uint32_t dw, uint32_t dh) {
     (void)a;(void)f;(void)nm;(void)w;(void)h;(void)p;(void)ah;(void)dw;(void)dh; return 1;
 }
+static int g_gvwide_ext = 1;
+#define gvw_target_ok_ext gvw_target_ok
 
 static uint32_t ring_cb[4][128] __attribute__((aligned(16)));
 static uint32_t pair_onion_cb[128] __attribute__((aligned(16)));
@@ -1423,6 +1435,16 @@ int main(void) {
     ctl0[1] = 77u; R.frames = 103u;
     gvcam_free_mem("delay-3");
     ASSERT(g_gcm != NULL && unmaps == 0u && GCAM.gpu_ready == 1u);
+    // A motion pair's fragment that LOCK has taken off the list (st 0) and the GPU has not finished writes into g_gcm:
+    // however many flips have gone by, nothing is unmapped before its own label is there (review of 24.12.2026, 8.2)
+    { uint8_t *gpm0 = g_gpm; const uint32_t fs0 = GPS[0].fs, fs1 = GPS[1].fs;
+      static uint8_t gpm_mem[0x40000] __attribute__((aligned(4096)));
+      g_gpm = gpm_mem; GPS[0].fs = 0; GPS[1].fs = 9u; R.frames = 200u;
+      ((volatile uint64_t *)GVP_CTL(1))[1] = 8u;
+      gvcam_free_mem("pair-in-flight");
+      ASSERT(g_gcm != NULL && unmaps == 0u);
+      ((volatile uint64_t *)GVP_CTL(1))[1] = 9u; ASSERT(gvp_gpu_idle());
+      g_gpm = gpm0; GPS[0].fs = fs0; GPS[1].fs = fs1; }
     // At +4 flips (GVCAM_UNMAP_DELAY), munmap succeeds cleanly
     R.frames = 104u;
     gvcam_free_mem("pool-test");
@@ -1608,7 +1630,7 @@ int main(void) {
     printf("DRIVER OK\n");
     return 0;
 }
-""".replace("@CFGSLICE@", cfg_slice).replace("@MEMSLICE@", mem_slice).replace("@GVCSLICE@", gvc_slice).replace("@GVHELPERS@", helpers).replace("@CONTENDED_PLAN@", contended_plan_fn)
+""".replace("@CFGSLICE@", cfg_slice).replace("@MEMSLICE@", mem_slice).replace("@GVCSLICE@", gvc_slice).replace("@NOISESLICE@", noise_slice).replace("@GVHELPERS@", helpers).replace("@CONTENDED_PLAN@", contended_plan_fn)
 
     out = run_c("part_e", drv, opt="-O0")
     assert "VCFG: camera found" in out, out
@@ -1632,126 +1654,9 @@ def part_f() -> None:
     vn_c = (SRC / "vnotify.c").read_text(encoding="utf-8")
     assert "VN_CAM" in vn_c and "VCFG: camera found" in vn_c
 
-    # Verify zero canvas / shader / netpool changes vs base 6884a8c when git history has BASE
-    # Every pinned SHA must be an ancestor of HEAD. A missing one (shallow clone, rewritten history) FAILS: a silent skip
-    # let this guard pass with no check at all after the 2026-12-13 history rewrite (old SHAs became unreachable).
-    for pin in (BASE, "250c443", "eb45982", "c96ffa6", "50e7a61", "b14562f", "c4e8b6b"):
-        r = subprocess.run(["git", "-C", str(ROOT), "merge-base", "--is-ancestor", pin, "HEAD"], capture_output=True)
-        assert r.returncode == 0, (f"pinned commit {pin} is not an ancestor of HEAD (shallow clone or rewritten history?); "
-                                   "fetch full history or re-pin")
-    chk = subprocess.run(["git", "-C", str(ROOT), "cat-file", "-e", f"{BASE}^{{commit}}"], capture_output=True)
-    if chk.returncode == 0:
-        d = subprocess.run(
-            ["git", "-C", str(ROOT), "diff", "--stat", BASE, "--",
-             "classic/shaders", "classic/canvas", "classic/source/shaders.h",
-             "classic/source/canvas_shaders.h", "classic/source/canvas_plan.h",
-             "classic/source/canvas_live.h", "classic/source/net_shaders.h", "classic/source/netpool.h"],
-            capture_output=True, text=True, check=True
-        ).stdout.strip()
-        # work-night3 merges this line into work-night2 (250c443, owns canvas_live.h from auto-canvas/logfix): a file
-        # counts as touched by cam_cb only when it differs from BOTH 6884a8c and the night base
-        if d and subprocess.run(["git", "-C", str(ROOT), "cat-file", "-e", "250c443^{commit}"],
-                                capture_output=True).returncode == 0:
-            d = subprocess.run(
-                ["git", "-C", str(ROOT), "diff", "--stat", "250c443", "--",
-                 *[ln.split("|")[0].strip() for ln in d.splitlines() if "|" in ln]],
-                capture_output=True, text=True, check=True
-            ).stdout.strip()
-        # work-night5 also merges carbon-c2port (eb45982, owns the canvas files): compare against it too
-        if d and subprocess.run(["git", "-C", str(ROOT), "merge-base", "--is-ancestor", "eb45982", "HEAD"],
-                                capture_output=True).returncode == 0:
-            d = subprocess.run(
-                ["git", "-C", str(ROOT), "diff", "--stat", "eb45982", "--",
-                 *[ln.split("|")[0].strip() for ln in d.splitlines() if "|" in ln]],
-                capture_output=True, text=True, check=True
-            ).stdout.strip()
-        # carbon-keepvec (c96ffa6) owns the confirmed-target check tolerance in canvas_live.h
-        if d and subprocess.run(["git", "-C", str(ROOT), "merge-base", "--is-ancestor", "c96ffa6", "HEAD"],
-                                capture_output=True).returncode == 0:
-            d = subprocess.run(
-                ["git", "-C", str(ROOT), "diff", "--stat", "c96ffa6", "--",
-                 *[ln.split("|")[0].strip() for ln in d.splitlines() if "|" in ln]],
-                capture_output=True, text=True, check=True
-            ).stdout.strip()
-        # opus-depthfix (54758c8, DEPTHFIX-b 50e7a61) owns the depth drop hysteresis (cv_zcheck, cv_zstale_step) in canvas_live.h
-        if d and subprocess.run(["git", "-C", str(ROOT), "merge-base", "--is-ancestor", "50e7a61", "HEAD"],
-                                capture_output=True).returncode == 0:
-            d = subprocess.run(
-                ["git", "-C", str(ROOT), "diff", "--stat", "50e7a61", "--",
-                 *[ln.split("|")[0].strip() for ln in d.splitlines() if "|" in ln]],
-                capture_output=True, text=True, check=True
-            ).stdout.strip()
-        # opus-slow13323 owns the LOOP line hooks in canvas_live.h (the commit that added classic/source/loop_probe.h)
-        lp_own = subprocess.run(["git", "-C", str(ROOT), "log", "--diff-filter=A", "--format=%H", "-1", "--",
-                                 "classic/source/loop_probe.h"], capture_output=True, text=True).stdout.strip()
-        if d and lp_own and subprocess.run(["git", "-C", str(ROOT), "merge-base", "--is-ancestor", lp_own, "HEAD"],
-                                           capture_output=True).returncode == 0:
-            d = subprocess.run(
-                ["git", "-C", str(ROOT), "diff", "--stat", lp_own, "--",
-                 *[ln.split("|")[0].strip() for ln in d.splitlines() if "|" in ln]],
-                capture_output=True, text=True, check=True
-            ).stdout.strip()
-        # work-night8 merge b14562f combines depthfix + slow13323 edits of canvas_live.h (both owners above)
-        if d and subprocess.run(["git", "-C", str(ROOT), "merge-base", "--is-ancestor", "b14562f", "HEAD"],
-                                capture_output=True).returncode == 0:
-            d = subprocess.run(
-                ["git", "-C", str(ROOT), "diff", "--stat", "b14562f", "--",
-                 *[ln.split("|")[0].strip() for ln in d.splitlines() if "|" in ln]],
-                capture_output=True, text=True, check=True
-            ).stdout.strip()
-        # opus-camnet owns the cam_mv paths (canvas_live.h, shaders.h, xcam8.ll): its latest commit on camfollow.h / xcam8.ll
-        cn_own = subprocess.run(["git", "-C", str(ROOT), "log", "--format=%H", "-1", "--", "classic/shaders/xcam8.ll",
-                                 "classic/source/camfollow.h"], capture_output=True, text=True).stdout.strip()
-        if d and cn_own and subprocess.run(["git", "-C", str(ROOT), "merge-base", "--is-ancestor", cn_own, "HEAD"],
-                                           capture_output=True).returncode == 0:
-            d = subprocess.run(
-                ["git", "-C", str(ROOT), "diff", "--stat", cn_own, "--",
-                 *[ln.split("|")[0].strip() for ln in d.splitlines() if "|" in ln]],
-                capture_output=True, text=True, check=True
-            ).stdout.strip()
-        # carbon-egomo owns the egomo paths (canvas_live.h, shaders.h, egomo_*.ll): its latest commit on egomo.h / egomo_vec.ll
-        eg_own = subprocess.run(["git", "-C", str(ROOT), "log", "--format=%H", "-1", "--", "classic/shaders/egomo_vec.ll",
-                                 "classic/source/egomo.h"], capture_output=True, text=True).stdout.strip()
-        if d and eg_own and subprocess.run(["git", "-C", str(ROOT), "merge-base", "--is-ancestor", eg_own, "HEAD"],
-                                           capture_output=True).returncode == 0:
-            d = subprocess.run(
-                ["git", "-C", str(ROOT), "diff", "--stat", eg_own, "--",
-                 *[ln.split("|")[0].strip() for ln in d.splitlines() if "|" in ln]],
-                capture_output=True, text=True, check=True
-            ).stdout.strip()
-        # carbon-beta1 / beta12 gvsel/governor + own-flow governor tiers (LITE / CHEAP)
-        gs_own = subprocess.run(["git", "-C", str(ROOT), "log", "--format=%H", "-1", "--",
-                                 "tools/tests/test_gvsel_replay.py", "tools/tests/test_egomo.py",
-                                 "tools/tests/test_gpu_governor.py", "classic/canvas/tiers.py"],
-                                capture_output=True, text=True).stdout.strip()
-        if d and gs_own and subprocess.run(["git", "-C", str(ROOT), "merge-base", "--is-ancestor", gs_own, "HEAD"],
-                                           capture_output=True).returncode == 0:
-            only_cl = [ln.split("|")[0].strip() for ln in d.splitlines() if "|" in ln]
-            if set(only_cl) <= {
-                "classic/canvas/build.py", "classic/canvas/depth.py", "classic/canvas/emit.py",
-                "classic/canvas/gmv.py", "classic/canvas/graph.py", "classic/canvas/tiers.py",
-                "classic/source/canvas_live.h", "classic/source/canvas_plan.h", "classic/source/canvas_shaders.h",
-            }:
-                d = subprocess.run(
-                    ["git", "-C", str(ROOT), "diff", "--stat", gs_own, "--", *only_cl],
-                    capture_output=True, text=True, check=True
-                ).stdout.strip()
-        # gvtrust (2026-12-08): bad vector checks are reported to gv.c and the shadow drop counts them (canvas_harvest)
-        gt_own = subprocess.run(["git", "-C", str(ROOT), "log", "--format=%H", "-1", "--", "tools/tests/test_gvtrust.py"],
-                                capture_output=True, text=True).stdout.strip()
-        if d and gt_own and subprocess.run(["git", "-C", str(ROOT), "merge-base", "--is-ancestor", gt_own, "HEAD"],
-                                           capture_output=True).returncode == 0:
-            only_gt = [ln.split("|")[0].strip() for ln in d.splitlines() if "|" in ln]
-            if set(only_gt) <= {"classic/source/canvas_live.h"}:
-                d = subprocess.run(["git", "-C", str(ROOT), "diff", "--stat", gt_own, "--", *only_gt],
-                                   capture_output=True, text=True, check=True).stdout.strip()
-        # beta20 canvas work (lowbit, np_slim, gov_depth, scan_tail H1; merge c4e8b6b) is the last owner of the canvas files
-        if d and subprocess.run(["git", "-C", str(ROOT), "merge-base", "--is-ancestor", "c4e8b6b", "HEAD"],
-                                capture_output=True).returncode == 0:
-            d = subprocess.run(["git", "-C", str(ROOT), "diff", "--stat", "c4e8b6b", "--",
-                                *[ln.split("|")[0].strip() for ln in d.splitlines() if "|" in ln]],
-                               capture_output=True, text=True, check=True).stdout.strip()
-        assert d == "", f"unexpected diff vs {BASE}:\n{d}"
+    # (Retired: "no canvas / shader / netpool change since 6884a8c". It was the scope limit of the cam_cb branch, merged
+    # long ago; it had become a diff against the last commit that touched one of nine other tests, so it went red or green
+    # with the history, not with cam_cb.)
 
     # Verify camcb.c has 0 libm undefined symbols at -O0 when nm + clang/cc are available
     nm_bin = shutil.which("nm") or shutil.which("llvm-nm")
@@ -1777,7 +1682,7 @@ def part_f() -> None:
         assert "GVCAM_PERIOD_OK" not in gvcam_txt and "trusted_idx" not in gvcam_txt, "dead post-30/30 Stage-1 code left in gvcam.h"
         assert "movntdqa" not in gvcam_txt, "WC_GARLIC CPU copy left in gvcam.h"
 
-    print("F static: 7-bit ASCII clean, VN_CAM present, 0 canvas/shader/netpool diffs vs 6884a8c, 0 libm symbols: OK")
+    print("F static: 7-bit ASCII clean, VN_CAM present, 0 libm symbols: OK")
 
 
 def verify_base_fails() -> None:

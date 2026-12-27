@@ -23,7 +23,10 @@ import zipfile
 ROOT = pathlib.Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / "tools"))
 
+import adapt_host as ah  # noqa: E402
 import analyze_telemetry_corpus as atc  # noqa: E402
+import test_auto_canvas as ac  # noqa: E402
+import test_lowmem_valve as lv  # noqa: E402
 
 
 def _extract_c_function(text: str, name: str) -> str:
@@ -98,8 +101,10 @@ def test_classic_adapt_ini_roundtrip() -> None:
         + "\n\n"
         + _extract_c_function(launcher_text, "is_tp_prx_name")
         + "\n\n"
+        + ah.adapt_fns() + ah.BETA_INI_COMMIT + ah.SIG_NAME + ah.FORCEFG_STUB
+        + _extract_c_function(text, "classic_memo_keeps_on_upgrade") + "\n"
         + "\n\n".join(_extract_c_function(text, n) for n in fn_names)
-        + f"\n\nstatic void sim_crash_with_addr(uintptr_t rip_addr, uintptr_t si_addr)\n{{\n    int fd_c = -1, fd_b = -1;\n    uint64_t fake_uctx[36];\n    memset(fake_uctx, 0, sizeof(fake_uctx));\n    fake_uctx[28] = (uint64_t)rip_addr;\n    const void *uctx = rip_addr ? (const void *)fake_uctx : NULL;\n    {crash_self_adapt_body}\n}}\n\nstatic void sim_crash_self_adapt(void)\n{{\n    sim_crash_with_addr(0, 0);\n}}\n"
+        + f"\n\nstatic void sim_crash_with_addr(uintptr_t rip_addr, uintptr_t si_addr)\n{{\n    int fd_c = -1, fd_b = -1;\n    uint64_t fake_uctx[36];\n    memset(fake_uctx, 0, sizeof(fake_uctx));\n    fake_uctx[28] = (uint64_t)rip_addr;\n    int sig = 11;\n    const void *uctx = rip_addr ? (const void *)fake_uctx : NULL;\n    {crash_self_adapt_body}\n}}\n\nstatic void sim_crash_self_adapt(void)\n{{\n    sim_crash_with_addr(0, 0);\n}}\n"
     )
 
     out_dir = ROOT / "build/tests"
@@ -107,7 +112,9 @@ def test_classic_adapt_ini_roundtrip() -> None:
     c_path = out_dir / "runtime_autohealer_c_test.c"
     bc_path = out_dir / "runtime_autohealer_c_test.bc"
 
-    c_source = f"""#include <stdint.h>
+    c_source = f"""#define _INC_STDIO   /* busy_memo.h includes stdio.h; this harness has its own snprintf and files */
+#define _STDIO_H 1
+#include <stdint.h>
 #include <stddef.h>
 #include <stdarg.h>
 #include "menu_combo.h"
@@ -148,25 +155,40 @@ typedef struct {{
 
 {struct_def}
 
+static int g_title_upgraded;
 static char g_title_id[16] = "CUSA00552";
 static int g_known_game = 1, g_detected_60fps = 0, g_is_neo = 1;
-static int g_tile_override = -1, g_tile_sweep = 0, g_t6_bit_override = -1;
+static int g_tile_override = -1, g_tile_sweep = 0, g_t6_bit_override = -1, g_post_budget = 0, g_late_tail = 0, g_fade_hi = 0;
 static volatile fg_config_t g_cfg = {{ 1, 8, 0, 40, 0, 100, 1, 0, 30, 3000, 80, 0, MENU_COMBO_DEFAULT, 0, 0, 0, 0, 0, 0, 0, 0, -1 }};
+static int warm_may(const fg_config_t *c) {{ (void)c; return 0; }}
 static volatile int g_fg_off = 0;
 static volatile uint32_t g_mem_hibernate_count = 0;
 static volatile int g_adapt_shave2_failed = 0;
 static volatile int g_adapt_early_crashes = 0;
+static int g_safe_missed = 0;
 static volatile int g_adapt_audio_fix_off = 0, g_adapt_oom_adapt = 0;
 static int g_af_adapt_overridden = 0;
-static size_t g_af_preshave_len = 0;
-static uint64_t g_af_preshave_us = 0, us = 0;
+{ah.OOM_STATE}{ah.ADAPT_STATE}
+static uint64_t us = 0;
+{ac.decls(text, "g_classic_lean", "g_mid1080", "g_hw_flip_rate_applied")}
+static uint64_t g_scan_lin_lo = 0, g_scan_lin_hi = 0;
+static int g_t_is_neo = 0;
+static int uncap_flip(void) {{ return 0; }}
+static int32_t hfr_desired_flip_rate(void) {{ return 0; }}   /* 60 Hz output */
+static size_t neo_tiled_scan_bytes(void) {{ return 0; }}
+static int boot_rotate_prev(const char *a, const char *b) {{ (void)a; (void)b; return 0; }}   /* test_crash_rotate */
+static void release_early_mem(void) {{}}
+static int reg_early_must_defer(size_t t, size_t *f, size_t *n) {{ (void)t; (void)f; (void)n; return 0; }}   /* memory is free: test_real_traces covers it */
+static void reg_early_defer_apply(void) {{}}
+static void reg_defer_marker(int on, size_t f, size_t n) {{ (void)on; (void)f; (void)n; }}
+static void scan_lin_attr(VoAttr *a) {{ (void)a; }}
+#include "busy_memo.h"
 static volatile uint32_t g_vout_fg_inited = 0;
 static volatile uint32_t g_injects = 0;
 static uint32_t g_last_adapt_sig = 0;
 static uint32_t g_flips = 0;
 static volatile uint32_t g_vo_submit_flips = 0;
 static volatile uint32_t g_dbg_alloc_fail = 0;
-static int g_crash_game_oom = 0;   /* debug_hooks.h GAME OOM classification (set before the block) */
 static volatile int g_last_pace_pre = 0;
 static int g_shave_n = 0;
 static int g_ngame = 3;
@@ -178,6 +200,7 @@ static int g_dbg_hooks = 0, g_bench_enabled = 0, g_safe = 0, g_safe_active = 0;
 static int32_t g_game_flip_rate = -1;
 static int32_t g_handle = 1;
 static VoAttr g_attr, g_ext_attr;
+static uint32_t g_late_w;
 static uint32_t g_bw = 1920, g_bh = 1080, g_pitch = 1920, g_t_dfmt = 10;
 static int g_fmt_supported = 1, g_mbuf_state = 0, g_mbase = 16, g_nmid = 0, g_nbuf = 0;
 static int g_pcopy_avail = 0, g_pcopy_on = 0, g_pcopy_k = 1;
@@ -199,6 +222,11 @@ static inline int cusa10249_audio_fix(void) {{
     return (strcmp(g_title_id, "CUSA10249") == 0 && (g_cfg.audio_fix == 1 || g_cfg.audio_fix == 2)) ? g_cfg.audio_fix : 0;
 }}
 static void cusa10249_apply_deferred_tail_if_needed(void) {{}}
+static void bw_start(void) {{}}
+static void ups_front_register(int32_t h, int32_t s, void *const **a, int32_t n, const VoAttr **at) {{ (void)h; (void)s; (void)a; (void)n; (void)at; }}   // upscale.h, flag off
+#define vo_register_raw(h, s, a, n, at) HOOK_CONTINUE(sceVideoOutRegisterBuffers, int32_t (*)(int32_t, int32_t, void *const *, int32_t, const VoAttr *), h, s, a, n, at)   // upscale.h, nothing shared: straight on
+static struct {{ int mode; }} g_rs_cmd;   // render_scale.h, flag off
+static const VoAttr *rs_scanout_note(const VoAttr *a, VoAttr *f) {{ (void)f; return a; }}
 static void flush_map_run(void) {{}}
 static void crash_handlers_install(void) {{}}
 static void pyr_cache_invalidate(void) {{}}
@@ -220,10 +248,13 @@ static int g_sim_slot_nbuf[4];
 static int g_sim_sfr_calls = 0;
 static int g_sim_reject_extend_over_3 = 0;
 static int g_sim_fail_top_group = 0;
-static struct {{ void *StubPtr; }} Detour_sceVideoOutSetFlipRate = {{ NULL }};
+static uint16_t g_sfr_stub[1] = {{ 0x25FFu }};   /* the hook refuses an empty stub */
+static struct {{ void *StubPtr; }} Detour_sceVideoOutSetFlipRate = {{ g_sfr_stub }};
 
+static int g_sim_unreg_refused = 0;   // slots 1..3 are on the screen
 static int32_t sceVideoOutUnregisterBuffers(int32_t handle, int32_t attrIdx) {{
     (void)handle;
+    if (g_sim_unreg_refused && attrIdx > 0) return (int32_t)0x80290009u;
     if (attrIdx >= 0 && attrIdx < 4) {{
         g_sim_slot_used[attrIdx] = 0;
         g_sim_slot_nbuf[attrIdx] = 0;
@@ -314,6 +345,7 @@ static long sceKernelWrite(int fd, const void *buf, size_t n) {{
     return (long)n;
 }}
 static int sceKernelClose(int fd) {{ (void)fd; return 0; }}
+static int sceKernelFsync(int fd) {{ (void)fd; return 0; }}
 static int sceKernelUnlink(const char *p) {{
     if (strstr(p, "safe-") && strstr(p, ".txt")) vfs_safe_txt_unlinked = 1;
     if (strstr(p, "safe-") && strstr(p, ".state")) vfs_safe_state[0] = 0;
@@ -551,13 +583,13 @@ int main(void) {{
     reset_runtime_state("CUSA13323");
     load_early_adapt_cfg();
     if (g_cfg.present_copy != 2 || g_cfg.two_buffer != 0 || g_cfg.shave_mode != 2 ||
-        g_cfg.reg_mode != 2 || g_cfg.pace_order != 3 || g_cfg.fps_lock != 30 ||
+        g_cfg.reg_mode != 2 || g_cfg.pace_order != 3 || g_cfg.fps_lock != 60 ||
         read_two_buffer_raw() != 0 || read_present_copy_raw() != 2) return 50;
 
     reset_runtime_state("CUSA11456");
     load_early_adapt_cfg();
     if (g_cfg.present_copy != 2 || g_cfg.two_buffer != 0 || g_cfg.shave_mode != 2 ||
-        g_cfg.reg_mode != 2 || g_cfg.pace_order != 3 || g_cfg.fps_lock != 30 ||
+        g_cfg.reg_mode != 2 || g_cfg.pace_order != 3 || g_cfg.fps_lock != 60 ||
         read_two_buffer_raw() != 0 || read_present_copy_raw() != 2) return 51;
 
     // load_adapt_ini must NOT set two_buffer=1 when c->present_copy == 2:
@@ -663,6 +695,27 @@ int main(void) {{
     g_pre_size = 0x800000u;
     if (sceVideoOutRegisterBuffers_hook(1, 0, b2, 2, &attr1080) != 0) return 88;
     if (g_mbuf_state != 1 || g_mbase != 2 || g_nbuf != 3) return 89;
+
+    // 16a3: every attribute slot is taken and VideoOut lets none go: 0x80290010 for our group. By the game's own groups: no
+    //       buffer of ours is there, FG has none. By our own group of the call before: it is still registered and good.
+    for (int ours = 0; ours < 2; ours++) {{
+        reset_runtime_state("CUSA10249");
+        g_is_neo = 1;
+        load_early_adapt_cfg();
+        memset(g_sim_slot_used, 0, sizeof(g_sim_slot_used));
+        memset(g_sim_slot_nbuf, 0, sizeof(g_sim_slot_nbuf));
+        g_pre_mem = ours ? g_fake_pre_mem : g_fake_pre_mem + 0x10000;
+        g_pre_size = 0x800000u;
+        if (ours && (sceVideoOutRegisterBuffers_hook(1, 0, b2, 2, &attr1080) != 0 || g_mbuf_state != 1 || g_mbase != 15)) return 97;
+        for (int sl = 1; sl < 4; sl++) g_sim_slot_used[sl] = 1;
+        g_sim_slot_used[0] = 0;
+        g_sim_unreg_refused = 1;
+        int32_t rs = sceVideoOutRegisterBuffers_hook(1, 0, b2, 2, &attr1080);
+        g_sim_unreg_refused = 0;
+        if (rs != 0) return 98;
+        if (g_mbuf_state != (ours ? 1 : -1)) return 99;
+    }}
+    g_is_neo = 0;
 
     // 16b: Even in reg_mode=0 (non-CUSA10249), if a first RegisterBuffers(start=0, num=2) extended slot 0 to 3 buffers
     //      and a second RegisterBuffers(start=0, num=3) fails to extend to 4 (0x80290013), fallback must UnregisterBuffers(0)
@@ -786,7 +839,7 @@ int main(void) {{
     return 0;
 }}
 """
-    c_path.write_text(c_source, encoding="utf-8")
+    c_path.write_text(lv.host_text(c_source), encoding="utf-8")   # long is 64 bits on the console
     llvm = pathlib.Path(cfg["llvm_bin"])
     subprocess.run(
         [
@@ -797,6 +850,8 @@ int main(void) {{
             "-emit-llvm",
             "-I",
             str(ROOT / "overlay"),
+            "-I",
+            str(ROOT / "classic" / "source"),
             "-c",
             str(c_path),
             "-o",

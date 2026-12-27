@@ -121,6 +121,7 @@ void pm4_frame_begin(pm4_frame_t *f)
     f->us = 0; f->abort = 0; f->abort_at_dw = 0;
     f->badpkt = f->bad_hdr = f->bad_at_dw = 0;
     f->nrt = 0; f->nmark = 0; f->cur_mark = 0;
+    f->own_drawn = f->own_read = f->own_cs = f->own_seen = 0;
     memset(&f->trk, 0, sizeof(f->trk));
     f->trk.lw_entry = -1; f->trk.al_entry = -1;
     f->last_set = 0; f->pending_tsharp = 0;
@@ -378,15 +379,22 @@ static void track_alias(pm4_frame_t *f, uint64_t b, uint64_t s)
 #define TAA_COLOR 3u
 static uint32_t taa_class(uint32_t dfmt, uint32_t nfmt)
 {
-    if ((dfmt == 5u || dfmt == 11u) && nfmt == 7u) return TAA_VEL;          // 16_16 / 32_32 FLOAT
-    if ((dfmt == 4u || dfmt == 22u) && nfmt == 7u) return TAA_DEPTH;        // 32 FLOAT (Z32F read as a texture)
+    if (dfmt == 5u && (nfmt == 7u || nfmt == 1u || nfmt == 0u)) return TAA_VEL;   // 16_16 FLOAT / SNORM / UNORM (UE4)
+    if (dfmt == 11u && nfmt == 7u) return TAA_VEL;                                // 32_32 FLOAT only (as gvwide.c)
+    if (((dfmt == 4u || dfmt == 22u) && nfmt == 7u) ||
+        ((dfmt == 2u || dfmt == 20u || dfmt == 21u) && nfmt == 0u)) return TAA_DEPTH; // Z32F / Z16 / Z24
     if (dfmt == 12u || dfmt == 10u || dfmt == 6u || dfmt == 7u || dfmt == 9u || dfmt == 13u || dfmt == 14u)
         return TAA_COLOR;                                                  // RGBA16, RGBA8, R11G11B10, RGB10A2, RGBA32
     return 0u;
 }
+static int tsharp_is_2d_single(const uint32_t *t)
+{
+    uint32_t type = t[3] >> 28;
+    return type == 9u || (type == 13u && (t[5] & 0x3FFFFFFu) == 0u);       // 2D, or 1-slice 2D_ARRAY (BASE=0, LAST=0)
+}
 static void taa_note(pm4_frame_t *f, const uint32_t *t, uint64_t base)
 {
-    if ((t[3] >> 28) != 9u) return;                                        // 2D only
+    if (!tsharp_is_2d_single(t)) return;                                   // 2D or 1-slice 2D_ARRAY
     uint32_t dfmt = (t[1] >> 20) & 0x3Fu, nfmt = (t[1] >> 26) & 0xFu;
     if (!taa_class(dfmt, nfmt)) return;
     if (dfmt == 11u) {   // mv32: distinct 32_32 FLOAT surfaces of the event, any size (depth pyramid levels, taa_event)
@@ -416,8 +424,8 @@ static int taa_written(const pm4_frame_t *f, uint64_t b)   // a CB / DB write of
 static uint32_t readable_table_dwords(pm4_frame_t *f, const uint32_t *tb);
 static void taa_tex_add(pm4_frame_t *f, taa_tc_t *e, const uint32_t *t)
 {
-    uint32_t type = t[3] >> 28, dfmt = (t[1] >> 20) & 0x3Fu;
-    if (type != 9u || !dfmt) return;
+    uint32_t dfmt = (t[1] >> 20) & 0x3Fu;
+    if (!tsharp_is_2d_single(t) || !dfmt) return;
     uint64_t base = ((uint64_t)t[0] << 8) | ((uint64_t)(t[1] & 0x3Fu) << 40);
     if (base < 0x100000ull || base >= (1ull << 44) || ((t[1] >> 8) & 0xFFFu) != 0u) return;
     uint32_t n0 = f->taa_nev;
@@ -432,22 +440,30 @@ static void taa_tex_add(pm4_frame_t *f, taa_tc_t *e, const uint32_t *t)
             }
     }
 }
-static void taa_table(pm4_frame_t *f, uint64_t p)
+// Replay cached T#s if table `p` was already summarised this frame (returns 1), else claim a free slot in *slot_out.
+static int taa_tc_lookup(pm4_frame_t *f, uint64_t p, uint32_t *slot_out)
 {
     uint32_t h = (uint32_t)(((p >> 3) * 0x9E3779B97F4A7C15ull) >> 56), slot = TAA_TC_N;
     for (uint32_t i = 0; i < 8u; i++) {
         uint32_t j = (h + i) & (TAA_TC_N - 1u);
-        if (taa_tc[j].p == p) {   // read before this frame: replay its T#s
+        if (taa_tc[j].p == p) {
             for (uint32_t k = 0; k < taa_tc[j].n; k++) {
                 const pm4_taa_tex_t *x = &taa_tc[j].tex[k];
                 int dup = 0;
                 for (uint32_t m = 0; m < f->taa_nev; m++) dup |= f->taa_ev[m].base == x->base;
                 if (!dup && f->taa_nev < PM4_TAA_EVT) f->taa_ev[f->taa_nev++] = *x;
             }
-            return;
+            return 1;
         }
-        if (!taa_tc[j].p) { slot = j; break; }
+        if (!taa_tc[j].p && slot >= TAA_TC_N) slot = j;
     }
+    if (slot_out) *slot_out = slot;
+    return 0;
+}
+static void taa_table(pm4_frame_t *f, uint64_t p)
+{
+    uint32_t slot = TAA_TC_N;
+    if (taa_tc_lookup(f, p, &slot)) return;
     // taa2 (review T1): a full summary or the walk's table budget used up: nothing more is read (a table already
     // summarised still replays above); before, every miss of a full summary re-read up to 17 tables
     if (slot >= TAA_TC_N || f->taa_tbl_miss >= PM4_TAA_TBL_MAX) return;
@@ -490,7 +506,7 @@ static void taa_event(pm4_frame_t *f, const tgt_t *t, int n, int cs)
     // composed / dilated velocity made from the geometry velocity): remember the pair for gv.c (taa_scan)
     // taa2-b: every 2-channel FLOAT input (Z3: not only the first); whether it was written this frame by geometry is
     // judged on the merged table in gv.c taa_scan (Z2: its writes may be in an earlier piece of the walk)
-    if (!cs && n == 1 && t[0].slot < 8u && (t[0].d.fmt == 5u || t[0].d.fmt == 11u) && t[0].d.num == 7u) {
+    if (!cs && n == 1 && t[0].slot < 8u && taa_class(t[0].d.fmt, t[0].d.num) == TAA_VEL) {
         for (uint32_t i = 0; i < nev && f->ntaa_src < 4u; i++) {
             const pm4_taa_tex_t *x = &f->taa_ev[i];
             if (taa_class(x->dfmt, x->nfmt) != TAA_VEL || x->base == t[0].base) continue;
@@ -604,11 +620,11 @@ static void taa_merge(pm4_frame_t *cur, const pm4_frame_t *acc)   // pieces: the
 
 static int tsharp_is_surface_candidate(const uint32_t *t, uint64_t base, tgt_t *out)
 {
-    uint32_t type = t[3] >> 28, dfmt = (t[1] >> 20) & 0x3Fu, nfmt = (t[1] >> 26) & 0xFu;
-    if (type != 9u || base < 0x100000ull || base >= (1ull << 47) || (base & 0xFFull)) return 0;
+    uint32_t dfmt = (t[1] >> 20) & 0x3Fu, nfmt = (t[1] >> 26) & 0xFu;
+    if (!tsharp_is_2d_single(t) || base < 0x100000ull || base >= (1ull << 47) || (base & 0xFFull)) return 0;
     uint32_t base_lvl = (t[3] >> 12) & 0xFu, last_lvl = (t[3] >> 16) & 0xFu, tile = (t[3] >> 20) & 0x1Fu;
     if (base_lvl != 0u || last_lvl != 0u || tile == 8u) return 0;   // single-mip tiled 2D surface only
-    if ((t[4] & 0x1FFFu) != 0u || (t[4] >> 27) != 0u || (t[5] & 0x1FFFFFu) != 0u) return 0;
+    if ((t[4] & 0x1FFFu) != 0u || (t[4] >> 27) != 0u || (t[5] & 0x3FFFFFFu) != 0u) return 0;
     uint32_t w = (t[2] & 0x3FFFu) + 1u, h_raw = ((t[2] >> 14) & 0x3FFFu) + 1u;
     uint32_t pitch = ((t[4] >> 13) & 0x3FFFu) + 1u;
     uint32_t h = unpad_alloc_h(w, h_raw);
@@ -654,6 +670,12 @@ static void tsharp_match(pm4_frame_t *f, const uint32_t *t, int cs)
     uint64_t base = ((uint64_t)t[0] << 8) | ((uint64_t)(t[1] & 0x3Fu) << 40);
     if (base < 0x100000ull || base >= (1ull << 44) || ((t[1] >> 8) & 0xFFFu) != 0u) return;
     if (f->taa_in) taa_note(f, t, base);
+    for (uint32_t i = 0; i < f->nown; i++) {
+        if (f->own[i] != base) continue;
+        f->own_seen |= 1u << i;
+        if (cs) f->own_cs |= 1u << i;
+        else f->own_read |= (1u << i) & ~(f->own_drawn | f->own_cs);
+    }
     if (!f->pro_disp.seen_t && f->ndisplay > 0u) {
         for (uint32_t di = 0; di < f->ndisplay; di++) {
             if (f->display[di] == base) {
@@ -679,7 +701,7 @@ static void tsharp_match(pm4_frame_t *f, const uint32_t *t, int cs)
         if (cs) r->samp_cs++; else r->samp_ps++;
         r->flags |= PM4RT_SAMPLED;
         // Refine active dimensions from the sampling T# when the draw scissors were left at full allocation size
-        if (type == 9u) {
+        if (tsharp_is_2d_single(t)) {
             uint32_t tw = (t[2] & 0x3FFFu) + 1u, th = unpad_alloc_h(tw, ((t[2] >> 14) & 0x3FFFu) + 1u);
             if (tw >= 320u && tw <= r->d.pitch && th >= 180u && th <= r->d.alloc_h &&
                 (tw <= r->w && th <= r->h) && (tw < r->w || th < r->h)) {
@@ -721,11 +743,7 @@ static void tsharp_match(pm4_frame_t *f, const uint32_t *t, int cs)
 
 static int tbl_seen(pm4_frame_t *f, uint64_t p)
 {
-    uint32_t h = (uint32_t)((p >> 4) * 0x9E3779B1u) & 255u;
-    // work-notify (gv_scan titles, budget_fine): the low 8 bits of the product depend only on the low 8 bits of p >> 4,
-    // so tables 256 bytes apart land on 16 of the 256 slots and the set is 'full' after ~30 tables (later tables
-    // counted as seen and skipped); the high bits of a 64-bit product spread them
-    if (f->budget_fine) h = (uint32_t)(((p >> 3) * 0x9E3779B97F4A7C15ull) >> 56);
+    uint32_t h = (uint32_t)(((p >> 3) * 0x9E3779B97F4A7C15ull) >> 56);
     for (int i = 0; i < 16; i++) {
         uint32_t j = (h + (uint32_t)i) & 255u;
         if (f->seen_tbl[j] == p) return 1;
@@ -1256,11 +1274,14 @@ static void scan_user_data_(pm4_frame_t *f, const uint32_t *ud, uint8_t stage, i
     for (int i = 0; i + 2 <= 16; i++) {
         uint64_t p = (uint64_t)ud[i] | ((uint64_t)ud[i + 1] << 32);
         if ((p & 3u) || p < 0x100000u || p >= (1ull << 47)) continue;
-        if (f->taa_in) {   // taa2-b (Z1): its table time counts in tables_us / tbl_dirty (budget_fine clock)
-            if (!t0 && f->clock) t0 = f->clock(f->user);
-            taa_table(f, p);
-        }
+        int taa_hit = 0;
+        uint32_t taa_slot = TAA_TC_N;
+        if (f->taa_in) taa_hit = taa_tc_lookup(f, p, &taa_slot);
         if (f->tables_read >= 4096 || tbl_seen(f, p)) {
+            if (f->taa_in && !taa_hit) {
+                if (!t0 && f->clock) t0 = f->clock(f->user);
+                taa_table(f, p);
+            }
             if (cam) cam_credit_tbl(f, p, stage, zslot, ev_id);
             continue;
         }
@@ -1271,8 +1292,17 @@ static void scan_user_data_(pm4_frame_t *f, const uint32_t *ud, uint8_t stage, i
         uint32_t tl[PM4_TBL_DW];
         pm4_snap_safe(f, tl, tb, &max_dw); tb = tl;   // one read of the game's table; everything below works on the copy
         f->tables_read++;
+        taa_tc_t *taa_e = NULL;
+        if (f->taa_in && !taa_hit && taa_slot < TAA_TC_N && f->taa_tbl_miss < PM4_TAA_TBL_MAX) {
+            f->taa_tbl_miss++;
+            taa_e = &taa_tc[taa_slot];
+            taa_e->p = p; taa_e->n = 0;
+        }
         uint32_t th_tb0 = f->tsharp_hits;
-        for (uint32_t j = 0; j + 8u <= max_dw; j += 2u) tsharp_match(f, tb + j, cs);
+        for (uint32_t j = 0; j + 8u <= max_dw; j += 2u) {
+            tsharp_match(f, tb + j, cs);
+            if (taa_e) taa_tex_add(f, taa_e, tb + j);
+        }
         if (cs) for (uint32_t j = 0; j + 4u <= max_dw; j += 2u) vsharp_collect(vb, &nvb, 16u, tb + j);
         if (cam) {
             uint32_t nvsh = 0;
@@ -1298,6 +1328,7 @@ static void scan_user_data_(pm4_frame_t *f, const uint32_t *ud, uint8_t stage, i
             uint64_t p2 = (uint64_t)tb[j] | ((uint64_t)tb[j + 1] << 32);
             if ((p2 & 7u) || p2 < 0x100000u || p2 >= (1ull << 47)) continue;
             if (f->tables_read >= 4096 || tbl_seen(f, p2)) {
+                if (taa_e && p2 != p) { taa_e->p = 0; taa_e = NULL; taa_table(f, p); }
                 if (cam) cam_credit_tbl(f, p2, stage, zslot, ev_id);
                 continue;
             }
@@ -1307,9 +1338,13 @@ static void scan_user_data_(pm4_frame_t *f, const uint32_t *ud, uint8_t stage, i
             uint32_t tl2[PM4_TBL_DW];
             pm4_snap_safe(f, tl2, tb2, &max_dw2); tb2 = tl2;
             f->tables_read++;
+            if (taa_e && p2 != p && f->taa_tbl_miss < PM4_TAA_TBL_MAX) f->taa_tbl_miss++;
             uint32_t th_tb2 = f->tsharp_hits;
             uint32_t nvsh2 = 0;
-            for (uint32_t k = 0; k + 8u <= max_dw2; k += 2u) tsharp_match(f, tb2 + k, cs);
+            for (uint32_t k = 0; k + 8u <= max_dw2; k += 2u) {
+                tsharp_match(f, tb2 + k, cs);
+                if (taa_e && p2 != p) taa_tex_add(f, taa_e, tb2 + k);
+            }
             if (cs) for (uint32_t k = 0; k + 4u <= max_dw2; k += 2u) vsharp_collect(vb, &nvb, 16u, tb2 + k);
             if (cam) {
                 for (uint32_t k = 0; k + 4u <= max_dw2; k += 2u) {
@@ -1387,12 +1422,35 @@ void pm4_resume_cursor(const pm4_frame_t *f, uint32_t *pass, uint64_t *set, uint
     *off = f->draws + f->dispatches - f->pass_ev0 + 1u;
 }
 
+// what the draws make of a target's size
+static void rt_area(pm4_rt_t *r, const tgt_t *t)
+{
+    if (!r->w || (t->w >= 320u && t->h >= 180u &&
+                  !((r->flags & PM4RT_SAMPLED) && r->w < t->w) &&
+                  !(r->w >= 640u && r->h >= 360u && r->w < r->d.pitch && t->w == r->d.pitch) &&
+                  !(r->wdraws > 64u && (uint64_t)t->w * t->h * 2u < (uint64_t)r->w * r->h))) {
+        r->w = t->w; r->h = t->h;
+    }
+}
+
 static void on_draw(pm4_frame_t *f)
 {
     f->draws++;
     tgt_t t[9];
     uint32_t zfunc = 0; int zon = 0;
     int n = bound_targets(f, t, &zfunc, &zon);
+    if (f->mode == PM4_SIZES) {
+        for (int i = 0; i < n; i++) {
+            pm4_rt_t *r = find_rt(f, &t[i], 1);
+            if (r) { r->draws++; r->wdraws++; rt_area(r, &t[i]); }
+            if (r && zon) { r->zdraws++; r->wzdraws++; }
+        }
+        if (f->nown) {   // an older picture is read by a pass over the whole screen: no depth, one or two targets
+            if (!zon && n && n <= 2) { scan_user_data(f, f->sh + SH_USER_DATA_PS_0, 1u, -1); scan_user_data(f, f->sh + SH_USER_DATA_VS_0, 0u, -1); }
+            for (int i = 0; i < n; i++) for (uint32_t k = 0; k < f->nown; k++) if (f->own[k] == t[i].base && !t[i].d.depth) f->own_drawn |= 1u << k;
+        }
+        return;
+    }
     uint64_t set = 0x9E3779B97F4A7C15ull, dset = 0x9E3779B97F4A7C15ull;
     for (int i = 0; i < n; i++) set = (set ^ (t[i].base + t[i].slot)) * 0x100000001B3ull;
     for (int i = 0; i < n; i++)
@@ -1424,12 +1482,7 @@ static void on_draw(pm4_frame_t *f)
                 r->wdraws++;
                 if (zon) r->wzdraws++;
                 r->last_draw = f->draws; r->last_pass = f->passes;
-                if (!r->w || (t[i].w >= 320u && t[i].h >= 180u &&
-                              !((r->flags & PM4RT_SAMPLED) && r->w < t[i].w) &&
-                              !(r->w >= 640u && r->h >= 360u && r->w < r->d.pitch && t[i].w == r->d.pitch) &&
-                              !(r->wdraws > 64u && (uint64_t)t[i].w * t[i].h * 2u < (uint64_t)r->w * r->h))) {
-                    r->w = t[i].w; r->h = t[i].h;
-                }
+                rt_area(r, &t[i]);
                 r->slot_mask |= 1u << t[i].slot;
                 r->flags |= t[i].flags;
                 if (ncb > 1 && t[i].slot < 8) r->flags |= PM4RT_WITHMRT;
@@ -1440,6 +1493,7 @@ static void on_draw(pm4_frame_t *f)
                 }
                 r->clear_word[0] = t[i].clr[0]; r->clear_word[1] = t[i].clr[1];
                 r->flags &= ~PM4RT_ALIASED;      // written again: the alias (if any) was before this epoch
+                for (uint32_t k = 0; k < f->nown; k++) if (f->own[k] == t[i].base && !t[i].d.depth) f->own_drawn |= 1u << k;
                 if ((r->flags & PM4RT_DISPLAY) && !t[i].d.depth && !f->pro_disp.seen_cb) {
                     f->pro_disp.seen_cb   = 1u;
                     f->pro_disp.cb_fmt    = t[i].d.fmt;
@@ -1523,6 +1577,7 @@ static void on_dispatch(pm4_frame_t *f)
     f->dispatches++;
     if (f->ncam_watch) cam_watch_step(f, 2u, f->sh + SH_COMPUTE_USER_DATA_0);
     if (rs_before(f, 0)) return;   // resumable walk: before the cursor (or the frame changed)
+    if (f->mode == PM4_SIZES && f->nown) scan_user_data(f, f->sh + SH_COMPUTE_USER_DATA_0, 2u, -1);
     if (f->mode & PM4_FULL) {
         uint32_t th0 = f->tsharp_hits;
         uint32_t ev_id = f->draws + f->dispatches;
@@ -1546,7 +1601,7 @@ static void on_dma(pm4_frame_t *f, const uint32_t *b, uint32_t nb)
     if (nb < 6) return;
     f->dma++;
     uint32_t dst_sel = (b[0] >> 20) & 3u, src_sel = (b[0] >> 29) & 3u;
-    if (dst_sel != 0) return;                                    // 0 = DST_ADDR (memory); 1 = GDS
+    if (dst_sel != 0u && dst_sel != 3u) return;                  // 0 = DST_ADDR, 3 = DST_ADDR_USING_L2; 1 = GDS
     uint64_t dst = (uint64_t)b[3] | ((uint64_t)(b[4] & 0xFFFFu) << 32);
     uint64_t nbytes = b[5] & 0x1FFFFFu;
     if ((f->mode & PM4_FULL) && !(f->rs_skip && (f->rs_xcall || f->rs_jump))) {
@@ -2165,6 +2220,7 @@ void pm4_merge(pm4_frame_t *cur, const pm4_frame_t *acc)
     cur->mem_calls += acc->mem_calls; cur->mem_q += acc->mem_q; cur->mem_gap += acc->mem_gap; cur->mem_us += acc->mem_us;
     for (uint32_t i = 0; i < acc->ncscopy; i++)
         cscopy_add(cur, acc->cscopy[i].a, acc->cscopy[i].b, acc->cscopy[i].bytes);
+    cur->own_read = acc->own_read | (cur->own_read & ~(acc->own_drawn | acc->own_cs)); cur->own_drawn |= acc->own_drawn; cur->own_cs |= acc->own_cs;   // acc is the earlier part
     if (!cur->pro_disp.seen_cb && acc->pro_disp.seen_cb) {
         cur->pro_disp.seen_cb   = 1u;
         cur->pro_disp.cb_fmt    = acc->pro_disp.cb_fmt;
@@ -2330,6 +2386,7 @@ void pm4_merge_add(pm4_frame_t *cur, const pm4_frame_t *acc)
     }
     for (uint32_t i = 0; i < acc->ncscopy; i++)
         cscopy_add(cur, acc->cscopy[i].a, acc->cscopy[i].b, acc->cscopy[i].bytes);
+    cur->own_read = acc->own_read | (cur->own_read & ~(acc->own_drawn | acc->own_cs)); cur->own_drawn |= acc->own_drawn; cur->own_cs |= acc->own_cs;   // acc is the earlier part
     if (!cur->pro_disp.seen_cb && acc->pro_disp.seen_cb) {
         cur->pro_disp.seen_cb   = 1u;
         cur->pro_disp.cb_fmt    = acc->pro_disp.cb_fmt;
@@ -2383,7 +2440,9 @@ uint32_t pm4_sync(const uint32_t *p, uint32_t ndw, uint32_t from, uint32_t windo
             if (PKT_TYPE(h) == 2u) { q++; k++; continue; }                   // filler
             if (PKT_TYPE(h) != 3u || (h & 0xFCu) || !pm4_known_op(PKT_OP(h))) break;
             uint32_t n = (PKT_OP(h) == OP_NOP && PKT_COUNT(h) == 0x3FFFu) ? 1u : PKT_COUNT(h) + 2u;
-            if (n > ndw - q) break;
+            // The low half of an address reads as a header as well: 0xD3895000 = DMA_DATA of 5003 dwords, and the chain goes on where
+            // it lands. DMA_DATA has six dwords behind its header, and only a NOP is longer than a register file (0x400).
+            if (n > ndw - q || (PKT_OP(h) == 0x50u && n != 7u) || (n > 0x402u && PKT_OP(h) != OP_NOP)) break;
             q += n; k++;
         }
         if (k >= chain || (k > 0 && q == ndw)) return s;                     // the chain (or the buffer's end)
@@ -2558,8 +2617,8 @@ int pm4_rt_game_tsharp(const pm4_rt_t *r, uint32_t *tile, uint32_t *pitch)
 {
     if (!r->samp_draw) return 0;
     const uint32_t *t = r->samp_t;
-    uint32_t type = t[3] >> 28, dfmt = (t[1] >> 20) & 0x3Fu;
-    if (type != 9) return 0;
+    uint32_t dfmt = (t[1] >> 20) & 0x3Fu;
+    if (!tsharp_is_2d_single(t)) return 0;
     int fmt_ok = 0;
     if (r->d.depth) {
         if (r->d.fmt == 3) fmt_ok = (dfmt == 4u || dfmt == 22u);        // Z32F: 32 or X24_8_32_FLOAT

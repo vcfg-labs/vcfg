@@ -13,10 +13,23 @@ static inline uint32_t vb_period_q8_from_window(uint64_t dvb, uint64_t dt_us)
     uint64_t q8 = ((dt_us << 8) + dvb / 2u) / dvb;
     return (q8 >= (10000ull << 8) && q8 <= (25000ull << 8)) ? (uint32_t)q8 : 0u;
 }
+// HFR (>= 100 Hz) variant allowing 100/120 Hz refresh periods down to 7.5 ms.
+static inline uint32_t vb_period_q8_from_window_hfr(uint64_t dvb, uint64_t dt_us)
+{
+    if (dvb < 30u || dvb > 100000u || !dt_us) return 0u;
+    uint64_t q8 = ((dt_us << 8) + dvb / 2u) / dvb;
+    return (q8 >= (7500ull << 8) && q8 <= (25000ull << 8)) ? (uint32_t)q8 : 0u;
+}
 // Fallback when no window was measured yet: the rounded rate in 0.1 Hz (599 = 59.9 Hz) as before.
 static inline uint32_t vb_period_q8_from_hz10(uint32_t hz10)
 {
     if (hz10 <= 400u || hz10 >= 800u) hz10 = 599u;
+    return (uint32_t)(((10000000ull << 8) + hz10 / 2u) / hz10);
+}
+// HFR (>= 100 Hz) fallback allowing 1000 (100 Hz) and 1199 (119.9 Hz).
+static inline uint32_t vb_period_q8_from_hz10_hfr(uint32_t hz10)
+{
+    if (hz10 <= 400u || hz10 >= 1400u) hz10 = 599u;
     return (uint32_t)(((10000000ull << 8) + hz10 / 2u) / hz10);
 }
 // n refreshes of period_q8 in counter ticks of a freq Hz clock.
@@ -33,6 +46,101 @@ static inline uint32_t vb_per_frame(uint32_t hz, uint32_t period_q8)
     return n ? n : 1u;
 }
 
+// ---- the player's FPS lock ----
+// "The game makes at most this many frames of its own": 20..60 in steps of 5, 60 is the default. Generated frames do not
+// count, no value turns frame generation off, none makes a game faster.
+#define FPS_LOCK_MIN  20
+#define FPS_LOCK_MAX  60
+#define FPS_LOCK_STEP 5
+// The menu row: the next step to the left or right, the ends stay.
+static inline int fps_lock_next(int v, int dir)
+{
+    v = dir > 0 ? v / FPS_LOCK_STEP * FPS_LOCK_STEP + FPS_LOCK_STEP : (v - 1) / FPS_LOCK_STEP * FPS_LOCK_STEP;
+    return v < FPS_LOCK_MIN ? FPS_LOCK_MIN : v > FPS_LOCK_MAX ? FPS_LOCK_MAX : v;
+}
+// The most frames per second the game itself can make: the lock, and with frame generation what leaves room for the
+// generated frames on the display (output rate / multiplier; mult 1 = no generation).
+static inline uint32_t fps_own_max(uint32_t out_hz, uint32_t mult, int lock)
+{
+    uint32_t fit = out_hz / (mult ? mult : 1u);
+    return lock > 0 && (uint32_t)lock < fit ? (uint32_t)lock : fit;
+}
+// One frame under the lock: when the game is let go, in ticks of now (0: at once). period is counted in measured refreshes
+// (out_hz / lock of them, a fraction for most values), so the average does not run away from the display. A frame that is
+// late by up to half a period does not move the grid, so the next one makes up for it; a slower game starts it again and
+// is never held. A game with a limiter of its own at the same rate (33.333 ms against 33.367) keeps its own pace: a hold that
+// short gives way by 1/512 of a period.
+static inline uint64_t fps_lock_period(uint64_t freq, uint32_t period_q8, uint32_t out_hz, uint32_t lock)
+{
+    return freq * (uint64_t)out_hz * (uint64_t)period_q8 / (256000000ull * lock);
+}
+static inline uint64_t fps_lock_due(uint64_t *next, uint64_t now, uint64_t period)
+{
+    uint64_t due = *next;
+    if (!due || now > due + period / 2u || due > now + 2u * period) { *next = now + period; return 0ull; }
+    if (due > now && due - now < period / 16u) {
+        uint64_t slew = period / 512u;
+        due = due - now > slew ? due - slew : now;
+    }
+    *next = due + period;
+    return due > now ? due : 0ull;
+}
+// A lock of whole refreshes (per of them, e.g. 30 at 60 Hz) has one place on the display's grid for good. When that place
+// makes the frames ready right at a vblank they come up a refresh early and late in turn. flip_us = VideoOut's last flip:
+// 1 = move the grid by a quarter refresh, after a few flips off the beat. A game that is uneven at all four places is
+// left alone for a while.
+typedef struct { uint64_t flip_us; uint32_t odd, moves, calm; } FpsLockPlace;
+static inline int fps_lock_move(FpsLockPlace *p, uint64_t flip_us, uint32_t vb_us, uint32_t per)
+{
+    uint32_t d = flip_us > p->flip_us ? (uint32_t)((flip_us - p->flip_us + vb_us / 2u) / vb_us) : 0u;
+    p->flip_us = flip_us;
+    if (d % per == 0u) {
+        if (p->odd) p->odd--;
+        if (++p->calm >= 600u) p->moves = p->calm = 0u;
+        return 0;
+    }
+    p->odd += 4u;
+    if (p->odd < 16u || p->moves >= 4u) return 0;
+    p->odd = p->calm = 0u;
+    p->moves++;
+    return 1;
+}
+
+// With generated frames the time from the submit to the finished pair is known (ready_us, smoothed): the place where a pair is
+// ready in the middle between two vblanks bears the most unevenness of the game. How far to move the grid for the next
+// frame, in us, a sixteenth of the way.
+static inline int32_t fps_lock_steer(uint64_t ready_at_us, uint64_t vblank_us, uint32_t vb_us)
+{
+    int64_t d = (int64_t)(ready_at_us - vblank_us) % (int64_t)vb_us;
+    if (d < 0) d += vb_us;
+    return ((int32_t)(vb_us / 2u) - (int32_t)d) / 16;
+}
+
+// PAIR PHASE: a pair of 2 refreshes at >= 100 Hz has a place in the flip queue (mid_us: its generated frame comes up). A game
+// that is faster than its pairs hands them over too early: the queue holds it before the submit, or it waits by itself for a
+// buffer on screen, and all that is latency. So the player's lock holds it, after the submit, and its grid moves until
+// the submit is two refreshes ahead of mid_us, where that buffer leaves. An uneven game keeps more: spare is the least time
+// left over (need_us: what the pair takes, with the lead) of the last seconds and stays above PAIR_PHASE_SPARE_US.
+#define PAIR_PHASE_EARLY_US 1000    // a pair can start at least this much later ...
+#define PAIR_PHASE_RUN      30u     // ... so many times in a row: from here on the lock holds the game
+#define PAIR_PHASE_KEEP_US  500u    // the lock goes on while it holds the game this long
+#define PAIR_PHASE_SPARE_US 1000
+#define PAIR_PHASE_LATE_US  2000    // one long frame counts as this late at most
+typedef struct { int32_t spare; uint32_t run, known; } PairPhase;
+// One pair, at its submit. How far the grid moves, us (> 0: the game starts later).
+static inline int32_t pair_phase_step(PairPhase *p, uint64_t submit_us, uint64_t mid_us, uint32_t need_us, uint32_t vb_us)
+{
+    if (!mid_us) { p->known = p->run = 0u; return 0; }                       // the queue does not say where the pair stands
+    int32_t ahead = (int32_t)(int64_t)(mid_us - submit_us), left = ahead - (int32_t)need_us;
+    if (left < -PAIR_PHASE_LATE_US) left = -PAIR_PHASE_LATE_US;
+    if (!p->known || left < p->spare) p->spare = left;
+    else p->spare += (left - p->spare) / 64;
+    p->known = 1u;
+    int32_t room = p->spare - PAIR_PHASE_SPARE_US, early = ahead - (int32_t)(2u * vb_us);
+    if (early > room) early = room;
+    p->run = early < PAIR_PHASE_EARLY_US ? 0u : p->run < PAIR_PHASE_RUN ? p->run + 1u : p->run;
+    return room < 0 ? room / 4 : early > 0 ? early / 8 : 0;
+}
 
 // ---- shallow flip queue ----
 // With frame generation the game is handed back while up to 3-4 flips are pending (WAIT_EXIT: 3 raw at exit). When its
@@ -95,14 +203,6 @@ static inline uint32_t ft_format(char *out, size_t cap, const uint32_t (*rec)[3]
     out[pos++] = '\n';
     out[pos] = 0;
     return done;
-}
-
-// ---- 60 fps detection ----
-// A game detected at 60 fps in the warm-up that later drops to the 30 fps class gets frame generation back on its own.
-// An explicit fps_lock = 60 is the player's choice of a free-running game without frame generation: it is kept.
-static inline int fg_auto_reenable_allowed(int fps_lock)
-{
-    return fps_lock != 60;
 }
 
 // ---- below-30 regime: 3-slot pairs (strategy a') ----
@@ -201,6 +301,16 @@ static inline uint32_t b30_pace_nvb(uint32_t m_out)
 {
     return (B30_PACE_FOLLOWS_SLOTS && m_out == 3u) ? 3u : 2u;
 }
+// Phase of generated frame k (from 0) of a pair, Q16, from the refreshes it will be shown on: the first one comes on
+// screen p refreshes after the previous real frame, the next ones every `step` refreshes, the new real frame `step`
+// after the last of the n. One rule for every generator (canvas x3 / x4, the 2.36 tier, the classic warp); each one
+// adds only the limits its own shader has. 30 fps x3 at 120 Hz: p 2 -> 1/2, 3/4 (a table indexed by the multiplier
+// said 1/3, 2/3 there, right only at 40 fps).
+static inline uint32_t slot_phase_q16(uint32_t p, uint32_t k, uint32_t n, uint32_t step)
+{
+    uint32_t vb_p_to_c = p + n * step;
+    return vb_p_to_c ? (((p + k * step) << 16) + (vb_p_to_c >> 1)) / vb_p_to_c : 32768u;
+}
 // Display phases of the generated frames, Q16, from the PLL's slot prediction: the previous real stays vb_p_to_m
 // refreshes before the first generated frame, which is followed by vb_m_to_c refreshes until the real (1 for a 2-slot
 // pair, 2 for a 3-slot pair). t1 keeps the monitor clamp [1/3, 2/3] of the 2-slot pair (bit-identical result for
@@ -209,11 +319,10 @@ static inline void pll_slot_phases_q16(uint32_t vb_p_to_m, uint32_t vb_m_to_c, u
 {
     if (vb_p_to_m < 1u) vb_p_to_m = 1u;
     if (vb_m_to_c < 1u) vb_m_to_c = 1u;
-    uint32_t vb_p_to_c = vb_p_to_m + vb_m_to_c;
-    uint32_t t1 = ((vb_p_to_m << 16) + (vb_p_to_c >> 1)) / vb_p_to_c;
+    uint32_t t1 = slot_phase_q16(vb_p_to_m, 0u, vb_m_to_c, 1u);
     if (t1 < 21845u) t1 = 21845u;
     if (t1 > 43691u) t1 = 43691u;
-    uint32_t t2 = (((vb_p_to_m + 1u) << 16) + (vb_p_to_c >> 1)) / vb_p_to_c;
+    uint32_t t2 = slot_phase_q16(vb_p_to_m, 1u, vb_m_to_c, 1u);
     if (t2 > 49152u) t2 = 49152u;
     if (t2 < t1) t2 = t1;
     if (t1_q16) *t1_q16 = t1;

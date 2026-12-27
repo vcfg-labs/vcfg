@@ -23,6 +23,8 @@ ROOT = pathlib.Path(__file__).resolve().parents[2]
 cfg = json.loads((ROOT / "config.json").read_text(encoding="utf-8"))
 MAIN_C = (ROOT / "classic" / "source" / "main.c").read_text(encoding="utf-8")
 HOOKS_H = (ROOT / "classic" / "source" / "debug_hooks.h").read_text(encoding="utf-8")
+# Single shared own_alloc implementation from classic/source/own_alloc.h
+REAL_OWN_ALLOC_C = (ROOT / "classic" / "source" / "own_alloc.h").read_text(encoding="utf-8")
 
 
 def extract_between(src: str, start_marker: str, end_marker: str) -> str:
@@ -43,6 +45,20 @@ MAIN_ALLOC_PART2 = extract_between(
     "static size_t dm_avail(size_t align)",
     "static void gpu_init(void)",
 )
+# mid1080: the state and the size rules of the 1920x1080 mid (safe_try_activate, release_early_mem)
+MAIN_MID1080 = extract_between(
+    MAIN_C,
+    "static int g_mid1080_on = 1;",
+    "// generated frames can be written: the game still scans out",
+)
+
+
+def without_function(src: str, start_marker: str) -> str:
+    """src without the one static function that starts at start_marker."""
+    s = src.index(start_marker)
+    return src[:s] + src[src.index("\n}\n", s) + 3:]
+
+
 MAIN_SAFE_ACTIVATE = (
     "static void *alloc_mbufs(size_t need) {\n"
     "    return alloc_dm_range(0, (long)sceKernelGetDirectMemorySize(), need, 0x200000, 3, &g_pre_mem_phys);\n"
@@ -59,10 +75,14 @@ MAIN_SAFE_ACTIVATE = (
     "static int g_t_is_neo = 0, g_inject_on = 8;   /* base PS4: scan_lin (the linear Neo late group) is off */\n"
     "static uint32_t tile_idx_now(void) { return 8u; }\n"
     "static uint64_t g_scan_lin_lo = 0, g_scan_lin_hi = 0;\n"
-    + extract_between(
-        MAIN_C,
-        "static size_t surface_stride_ex(int neo_floor)\n{",
-        "static uint64_t g_pace_next = 0;",
+    # mid1080_probe: a console diagnostic with its own flag file, called from the flip hook and not from here
+    + without_function(
+        extract_between(
+            MAIN_C,
+            "static size_t surface_stride_ex(int neo_floor)\n{",
+            "static uint64_t g_pace_next = 0;",
+        ),
+        "static void mid1080_probe(int32_t h)\n{",
     )
 )
 LIVE_TENBIT = extract_between(
@@ -90,6 +110,35 @@ HOOKS_CORE = extract_between(
     "static size_t dm_avail_range(",
     "static void debug_hooks_install(void)",
 )
+HOOKS_BATCH = extract_between(
+    HOOKS_H,
+    "typedef struct {\n    void *start;",
+    "static Detour Detour_sceKernelVirtualQuery;",
+).replace("static Detour Detour_sceKernelBatchMap;", "").replace("static Detour Detour_sceKernelBatchMap2;", "")
+# the kernel's BatchMap: each entry in order, MAP_FIXED; stops at the first refusal
+SIM_BATCH = """
+typedef struct { void *start; off_t offset; size_t length; uint8_t protection, type; int16_t reserved; int32_t operation; } SimBatchEntry;
+static int g_sim_batch_calls = 0;
+static int32_t raw_sceKernelBatchMap(void *entries, int n, int *out, int flags)
+{
+    SimBatchEntry *e = (SimBatchEntry *)entries;
+    (void)flags; g_sim_batch_calls++;
+    int i = 0; int32_t r = 0;
+    for (; i < n && r == 0; i++) {
+        if (e[i].operation == 1) { r = sceKernelMunmap(e[i].start, e[i].length); continue; }
+        if (e[i].operation != 0) continue;
+        for (int k = 0; k < MAX_FLEX_BLOCKS; k++) {
+            if (g_sim_flex[k].in_use) continue;
+            memset(&g_sim_flex[k], 0, sizeof(g_sim_flex[k]));
+            g_sim_flex[k].in_use = 1; g_sim_flex[k].va = (uintptr_t)e[i].start; g_sim_flex[k].len = e[i].length;
+            break;
+        }
+    }
+    if (out) *out = i;
+    return r;
+}
+static int32_t raw_sceKernelBatchMap2(void *entries, int n, int *out, int flags) { return raw_sceKernelBatchMap(entries, n, out, flags); }
+"""
 HOOKS_VQUERY = extract_between(
     HOOKS_H,
     "int32_t sceKernelVirtualQuery_hook(",
@@ -102,7 +151,10 @@ HARNESS_C = r"""
 
 typedef int64_t off_t;
 typedef struct { void *FunctionPtr; } Detour;
-static int scePthreadGetthreadid(void) { return 1001; }
+static int g_fake_tid = 1001;
+static int g_ovf_log_calls = 0;
+static int scePthreadGetthreadid(void) { return g_fake_tid; }
+#define OWN_ALLOC_ON_OVERFLOW() (g_ovf_log_calls++)
 int32_t sceKernelMapDirectMemory2_hook(void **addr, size_t len, int type, int prot, int flags, long dmStart, size_t maxPageSize);
 
 extern void *memset(void *, int, size_t);
@@ -133,7 +185,15 @@ typedef struct {
     int present_copy;
     int audio_fix;
     int force_fg;   /* main.c fg_forced (forcefg core) */
+    int target_hz;
+    int fg_mult;
 } fg_config_t;
+#ifndef CV_NP_SCRATCH
+#define CV_NP_SCRATCH 16u
+#endif
+static volatile int g_hz_apply_req = 0;
+static volatile int g_out_hz = 60, g_hz_last_err = 0;
+static int32_t hfr_desired_flip_rate(void) { return 0; }
 
 typedef struct {
     uint32_t format, tilingMode, aspectRatio, width, height, pitchInPixel, option, reserved0;   // main.c VoAttr fields
@@ -142,7 +202,10 @@ typedef struct {
 static char g_title_id[16] = "CUSA13323";
 static int g_known_game = 1;
 static int g_safe_done = 0, g_safe_active = 0;
+static int g_ov_only = 0;   /* issue #41 overlay only (main.c safe check): off in these runs */
 static int32_t g_game_flip_rate = 0;
+static int32_t g_handle = -1;   /* the game's VideoOut handle, as g_handle in main.c (the sim never opens a real one) */
+static volatile int g_st_fg_on = 0;   /* as g_st_fg_on in main.c (crisis entry breadcrumb) */
 static uint32_t g_bw = 1920, g_bh = 1080, g_pitch = 1920;
 static VoAttr g_attr = { .format = 0x80000000u };
 static int g_ngame = 2, g_game_idx_hi = 6, g_detected_60fps = 0, g_fmt_supported = 1;
@@ -175,6 +238,7 @@ static int gv_armed(void) { return 0; }
 static int32_t g_vo_log[16][5];
 static int g_vo_log_n = 0, g_vo_fail_count = 0, g_vo_fail2_left = 0, g_vo_force_n3 = -1, g_vo_unreg_fail_slot = -1;
 static uint32_t g_vo_slots = 1u;
+static VoAttr g_vo_attr;   // the attributes of the last RegisterBuffers
 static void vo_log(int k, int32_t a, int32_t b, int32_t c, int32_t rc)
 {
     if (g_vo_log_n < 16) {
@@ -185,7 +249,8 @@ static void vo_log(int k, int32_t a, int32_t b, int32_t c, int32_t rc)
 }
 static int32_t raw_sceVideoOutRegisterBuffers(int32_t h, int32_t s, void *const *a, int32_t n, const VoAttr *attr)
 {
-    (void)h; (void)attr;
+    (void)h;
+    if (attr) g_vo_attr = *attr;
     int32_t c = (a && n > 0) ? (int32_t)((uintptr_t)a[n - 1] >> 20) : 0;
     int32_t rc = -1;
     if (g_vo_fail_count && n == g_vo_fail_count) rc = (int32_t)0x80290001;
@@ -196,10 +261,19 @@ static int32_t raw_sceVideoOutRegisterBuffers(int32_t h, int32_t s, void *const 
     vo_log(1, s, n, c, rc);
     return rc;
 }
+static int g_vo_unreg_fail_left = 0;    // transient 0x80290009 refusals (crisis in-call retry test) before success
+static uint32_t g_vo_unreg_calls = 0;   // total unregister calls (crisis retry assertions)
 static int32_t sceVideoOutUnregisterBuffers(int32_t h, int32_t idx)
 {
     (void)h;
-    int32_t rc = (idx == g_vo_unreg_fail_slot) ? (int32_t)0x80290009 : 0;
+    g_vo_unreg_calls++;
+    int32_t rc = 0;
+    if (g_vo_unreg_fail_left > 0) {
+        g_vo_unreg_fail_left--;
+        rc = (int32_t)0x80290009;   // transient: busy / pending flips, succeeds on a later call
+    } else if (idx == g_vo_unreg_fail_slot) {
+        rc = (int32_t)0x80290009;   // persistent refusal for this slot
+    }
     if (rc == 0 && idx >= 0 && idx < 32) g_vo_slots &= ~(1u << idx);
     vo_log(2, idx, 0, 0, rc);
     return rc;
@@ -240,8 +314,14 @@ static int32_t raw_sceVideoOutSetFlipRate(int32_t h, int32_t r) { (void)h; (void
 #define snprintf(b, s, ...) stage_nop(__VA_ARGS__)
 
 static fg_config_t g_cfg = { 0 };
+static volatile int g_hw_flip_rate_applied = -1;
+static void *cv_ctl = NULL;
+static inline int hfr_allows_60fps_fg(void) {
+    return g_out_hz >= 100 || (g_cfg.target_hz >= 100 && !g_hz_last_err);
+}
 static int g_dm_hooks = 1;
-static volatile int g_own_alloc = 0;
+/* Real per-TID own_alloc_* extracted from debug_hooks.h (never stubbed) */
+__REAL_OWN_ALLOC__
 static uint32_t g_dbg_allocs = 0;
 static uint32_t g_dbg_maps = 0;
 static uint32_t g_dbg_alloc_fail = 0;
@@ -314,9 +394,11 @@ static int g_sim_checked_release_dm_calls = 0;
 static int g_sim_last_flex_flags = 0;
 static uintptr_t g_sim_fake_va_cursor = 0x330000000000ULL;
 
+static void (*g_sim_flex_q_cb)(void) __attribute__((unused)) = NULL;   // once, at the next query: another thread of the game
 static int g_sim_flex_q_zero_nowork = 0;   // 1: once g_pre_work is gone the next query reports 0 free (the game took it)
 static int32_t sceKernelAvailableFlexibleMemorySize(size_t *out)
 {
+    if (g_sim_flex_q_cb) { void (*cb)(void) = g_sim_flex_q_cb; g_sim_flex_q_cb = NULL; cb(); }
     if (g_sim_flex_q_zero_nowork && !g_pre_work) { g_sim_flex_q_zero_nowork = 0; if (out) *out = 0; return 0; }
     if (out) *out = g_sim_flex_avail;
     return 0;
@@ -366,7 +448,7 @@ static void sim_reset(size_t dm_total)
 
     g_cfg.shave_mode = 0;
     g_dm_hooks = 1;
-    g_own_alloc = 0;
+    g_own_alloc = 0; g_own_alloc_ovf = 0; memset((void *)g_own_alloc_tid, 0, sizeof(g_own_alloc_tid)); memset((void *)g_own_alloc_cnt, 0, sizeof(g_own_alloc_cnt));
     g_dbg_allocs = 0;
     g_dbg_maps = 0;
     g_dbg_alloc_fail = 0;
@@ -529,9 +611,10 @@ static int32_t __attribute__((unused)) raw_sceKernelCheckedReleaseDirectMemory(l
     return raw_sceKernelReleaseDirectMemory(phys, len);
 }
 
+static void (*g_sim_usleep_cb)(uint32_t) = NULL;   /* test_fg_submit_hibernation_race: the render thread's steps */
 static int32_t sceKernelUsleep(uint32_t usec)
 {
-    (void)usec;
+    if (g_sim_usleep_cb) g_sim_usleep_cb(usec);
     return 0;
 }
 
@@ -543,7 +626,7 @@ static int32_t raw_sceKernelMapDirectMemory2(void **addr, size_t len, int type, 
         return (int32_t)0x80020016u;
     g_sim_map_dm_calls++;
     void *out_va = NULL;
-    if (g_own_alloc && len <= sizeof(g_backing_buf) - 0x40000u) {   // the base is aligned up by up to 256 KB
+    if (own_alloc_now() && len <= sizeof(g_backing_buf) - 0x40000u) {   // the base is aligned up by up to 256 KB
         uintptr_t b = ((uintptr_t)g_backing_buf + 0x3FFFFu) & ~(uintptr_t)0x3FFFFu;
         out_va = (void *)b;
     } else if ((flags & 0x10) && addr && *addr != NULL) {
@@ -588,7 +671,7 @@ static int32_t sceKernelMapFlexibleMemory(void **addr, size_t len, int prot, int
     uintptr_t base = 0;
     if ((flags & 0x10) && *addr != NULL) {
         base = (uintptr_t)(*addr);
-    } else if (g_own_alloc && len <= sizeof(g_backing_buf) - 0x100000u) {
+    } else if (own_alloc_now() && len <= sizeof(g_backing_buf) - 0x100000u) {
         base = ((uintptr_t)g_backing_buf + 0xFFFFFu) & ~(uintptr_t)0xFFFFFu;
         if (g_sim_force_misaligned_flex) {
             base += 0x4000u; // 16KB aligned, NOT 64KB/256KB aligned
@@ -674,11 +757,15 @@ static void reset_shave_state(void)
     g_hibernated_releases_base = 0;
     g_done = NULL;
     g_last_seq = 0;
+    g_lt_done = NULL;
+    g_lt_last_seq = 0;
+    g_hib_gpu_vain = 0;
     g_work = NULL;
     g_shave_last_probe_s = -1;
     g_shave_last_probe_e = -1;
     g_shave_last_probe_len = 0;
     g_flex_vmap_n = 0;
+    memset((void *)g_flex_vmap, 0, sizeof(g_flex_vmap));   // the plugin never lowers the count: a slot past it is empty
     memset(g_flex_gpu_slots, 0, sizeof(g_flex_gpu_slots));
     g_c10249_tail_pending = 0;
     g_c10249_first_reg_done = 0;
@@ -691,12 +778,12 @@ static void setup_early_buffers_top_first(void)
 {
     size_t dm_sz = sceKernelGetDirectMemorySize();
     long phys = 0; void *addr = NULL;
-    g_own_alloc++;
+    own_alloc_inc();
     int r = sceKernelAllocateDirectMemory((long)(dm_sz - 0x2000000u), (long)dm_sz, 0x2000000u, 0x200000u, 3, &phys);
     ASSERT(r == 0);
     r = sceKernelMapDirectMemory(&addr, 0x2000000u, 0x33, 0, phys, 0x200000u);
     ASSERT(r == 0 && addr != NULL);
-    g_own_alloc--;
+    own_alloc_dec();
     g_pre_mem = addr;
     g_pre_size = 0x2000000u;
     g_pre_mem_phys = phys;
@@ -715,9 +802,9 @@ static void test_flex_gpu_fallback_and_alignment(void)
     reset_shave_state();
 
     long game_phys = 0;
-    g_own_alloc = 1;
+    own_alloc_inc();
     int r = raw_sceKernelAllocateDirectMemory(0, 0x40000000L, 0x40000000u, 0x200000u, 3, &game_phys);
-    g_own_alloc = 0;
+    own_alloc_dec();
     ASSERT(r == 0);
     ASSERT(dm_avail(0x4000u) == 0);
 
@@ -958,6 +1045,21 @@ static void test_avail_hook_and_late_alloc_mode2(void)
     ASSERT(sceKernelAllocateDirectMemory(0x100000L, 0x40100000L, 0x40000000u, 0x100000u, 3, &p08_2) == 0);
     ASSERT(sceKernelAllocateDirectMemory(0x40100000L, 0x1275e0000L, 0xe74e0000u, 0x10000u, 3, &p08_3) == 0);
     ASSERT(p08_3 == 0x40100000L);
+
+    // PS4 Pro, a scanout above 1920x1080 (known from the start before, then registered): the game was told the whole pool and gets
+    // it, no 8 MB block that holds none of our buffers is taken and no arena is cut for it. The same at 1920x1080: as ever.
+    for (int k = 0; k < 3; k++) {
+        sim_reset(0x156a00000ULL);
+        reset_shave_state();
+        g_cfg.shave_mode = 2;
+        g_pro_res_gt1080 = k == 0; g_bw = k == 0 ? 0u : k == 1 ? 3840u : 1920u; g_bh = k == 0 ? 0u : k == 1 ? 2160u : 1080u;
+        long pr0 = 0, pr1 = 0;
+        ASSERT(sceKernelAllocateDirectMemory(0, 0x156a00000L, 0x100000000u, 0x200000u, 3, &pr0) == 0);
+        ASSERT(sceKernelAllocateDirectMemory(0, 0x156a00000L, 0x56a00000u, 0x200000u, 3, &pr1) == 0);
+        if (k < 2) ASSERT(g_pre_mem == NULL && g_shave_n == 0 && dm_avail(0x200000u) == 0);
+        else ASSERT(g_pre_mem != NULL && g_pre_size == 0x800000u && g_shave_n == 1);
+    }
+    g_pro_res_gt1080 = 0; g_bw = 1920u; g_bh = 1080u;
 }
 
 static void test_runtime_streaming_and_batchmap_guards(void)
@@ -1204,13 +1306,13 @@ static void test_runtime_streaming_and_batchmap_guards(void)
     g_buf[0] = 0x100000000ULL;
     g_buf[1] = 0x100800000ULL;
     // Allocate 8 MB g_pre_mem at top [0x3F800000, 0x40000000), and occupy [0x1D0000, 0x3F800000) so dm_avail(0x10000) == 0x1D0000:
-    g_own_alloc++;
+    own_alloc_inc();
     ASSERT(raw_sceKernelAllocateDirectMemory(0x3F800000L, 0x40000000L, 0x800000u, 0x200000u, 3, &g_pre_mem_phys) == 0);
     ASSERT(raw_sceKernelMapDirectMemory(&g_pre_mem, 0x800000u, 0x33, 0, g_pre_mem_phys, 0x200000u) == 0);
     g_pre_size = 0x800000u;
     long fill_38c = 0;
     ASSERT(raw_sceKernelAllocateDirectMemory(0x1D0000L, 0x3F800000L, 0x3F630000u, 0x10000u, 3, &fill_38c) == 0);
-    g_own_alloc--;
+    own_alloc_dec();
     ASSERT(dm_avail(0x10000u) == 0x1D0000u);
     g_sim_flex_avail = 0x400000u;
     safe_try_activate(1u);
@@ -1272,10 +1374,10 @@ static void test_runtime_streaming_and_batchmap_guards(void)
             ASSERT(g_pre_work == NULL && g_pre_gpu == NULL && g_valve_work_yielded == 0);
         }
         long fill_17722 = 0;
-        g_own_alloc++;
+        own_alloc_inc();
         ASSERT(raw_sceKernelAllocateDirectMemory((long)c9b[ci].dm_free, 0x3E000000L, 0x3E000000u - c9b[ci].dm_free,
                                                  0x10000u, 3, &fill_17722) == 0);
-        g_own_alloc--;
+        own_alloc_dec();
         ASSERT(dm_avail(0x10000u) == c9b[ci].dm_free);
         g_sim_flex_avail = c9b[ci].flex;
         g_sim_force_misaligned_flex = c9b[ci].misal;
@@ -1322,9 +1424,9 @@ static void test_runtime_streaming_and_batchmap_guards(void)
         setup_early_buffers_top_first();
         ASSERT(yield_early_dm_in_range(0x3DE00000L, 0x3E000000L, 0x10000u) == 1);
         long fill_tail = 0;
-        g_own_alloc++;
+        own_alloc_inc();
         ASSERT(raw_sceKernelAllocateDirectMemory(0x110000L, 0x3E000000L, 0x3DEF0000u, 0x10000u, 3, &fill_tail) == 0);
-        g_own_alloc--;
+        own_alloc_dec();
         g_sim_flex_avail = 0x200000u;
         safe_try_activate(1u);
         ASSERT(g_safe_active == 1 && g_valve_flex_work == 1 && g_sim_flex_avail == 0x70000u);
@@ -1389,9 +1491,9 @@ static void test_runtime_streaming_and_batchmap_guards(void)
             ASSERT(try_recover_hibernated_work_at(hib + 400u) == 0 && g_pre_work == NULL);
             ASSERT(g_sim_flex_avail == 0x200000u && g_mem_hibernating == 1);
         } else {
-            g_own_alloc++;
+            own_alloc_inc();
             release_early_work();
-            g_own_alloc--;
+            own_alloc_dec();
             ASSERT(g_pre_work == NULL && g_valve_flex_work == 0 && g_sim_flex_avail == 0x200000u);
         }
         __atomic_store_n(&g_mem_hibernating, 0, __ATOMIC_RELEASE);
@@ -1429,13 +1531,13 @@ static void test_runtime_streaming_and_batchmap_guards(void)
         memset(g_buf, 0, sizeof(g_buf));
         g_buf[0] = 0x100000000ULL;
         g_buf[1] = 0x100800000ULL;
-        g_own_alloc++;
+        own_alloc_inc();
         ASSERT(raw_sceKernelAllocateDirectMemory(0x3F800000L, 0x40000000L, 0x800000u, 0x200000u, 3, &g_pre_mem_phys) == 0);
         ASSERT(raw_sceKernelMapDirectMemory(&g_pre_mem, 0x800000u, 0x33, 0, g_pre_mem_phys, 0x200000u) == 0);
         g_pre_size = 0x800000u;
         long fill_9c = 0;
         ASSERT(raw_sceKernelAllocateDirectMemory(0x1D0000L, 0x3F800000L, 0x3F630000u, 0x10000u, 3, &fill_9c) == 0);
-        g_own_alloc--;
+        own_alloc_dec();
         g_sim_flex_avail = 0x400000u;
         uintptr_t mid_va = (uintptr_t)g_pre_mem;
         g_og2 = (sc == 5) ? 0 : 1;
@@ -1558,6 +1660,81 @@ static void test_runtime_streaming_and_batchmap_guards(void)
     g_og2 = 0; g_og2_active = 0; g_sf_stall = 0; g_og2_copy_ok = 1; g_fs_cur = 0; g_vo_fail_count = 0; g_fs_pending_polls = 0;
     g_vo_fail2_left = 0; g_vo_force_n3 = -1; g_vo_unreg_fail_slot = -1; g_vo_slots = 1u;
 
+    // 9d. mid1080 (/data/bb_probe/mid1080): a 3200x1800 game buffer whose native mids (0x1700000) do not fit in
+    //     DirectMemory. Flag off: NO DISPLAY MEM and nothing taken, as before mid1080. Flag on: one 1920x1080 mid
+    //     (0x880000, 0xa00000 allocated) in a group of its own with its own attributes; the history stays native size.
+    //     The same 4 MB margin guards both sizes, and every row that does not take the mid leaves the mode off.
+    static const struct {
+        int flag; uint32_t w, h; int canvas, vo_fail; size_t dm_free; int mid; const char *refuse;
+    } c9d[] = {
+        {0, 3200, 1800, 0, 0, 0x1000000u, 0, "NO DISPLAY MEM"},    // flag off
+        {1, 3200, 1800, 0, 0, 0x1000000u, 1, ""},
+        {1, 3200, 1800, 0, 0, 0xE00000u, 1, ""},                   // exactly the mid + 4 MB
+        {1, 3200, 1800, 0, 0, 0xC00000u, 0, "NO DISPLAY MEM"},     // 2 MB less
+        {1, 3200, 1800, 0, 1, 0x1000000u, 0, "REGISTER FAILED"},   // VideoOut refuses the 1920x1080 group
+        {1, 3200, 1800, 1, 0, 0x1000000u, 0, "CANVAS FORMAT"},     // a canvas start takes 1920x1080 only
+        {1, 1920, 1080, 0, 0, 0xA00000u, 0, "NO DISPLAY MEM"},     // a 1080p buffer never takes it
+        {0, 3200, 1800, 0, 0, 0x2000000u, 0, ""},                  // the native mid fits: the flag changes nothing
+        {1, 3200, 1800, 0, 0, 0x2000000u, 0, ""},
+    };
+    const uint32_t flips_9d = g_flips;
+    for (unsigned ci = 0; ci < sizeof(c9d) / sizeof(c9d[0]); ci++) {
+        const size_t native = c9d[ci].w == 3200u ? 0x1700000u : 0x800000u;
+        const size_t pool = 0x10000000u;
+        sim_reset(0x40000000u);
+        reset_shave_state();
+        g_flips = INJECT_AFTER_FLIPS;   // as in the flip hook (alloc_pbuf_history holds a large history back before it)
+        g_safe_done = 0; g_safe_active = 0; g_last_safe_refuse[0] = 0; g_mbuf_state = 0;
+        g_pre_gpu = NULL; g_pre_work = NULL; g_pre_mem = NULL; g_pre_size = 0; g_pbuf = NULL; g_pbuf_sz = 0; g_pcopy_avail = 0;
+        g_valve_work_yielded = 0; g_valve_flex_work = 0;
+        g_vo_slots = 1u; g_vo_log_n = 0;
+        g_vo_fail_count = c9d[ci].vo_fail;
+        g_bw = c9d[ci].w; g_bh = c9d[ci].h; g_pitch = c9d[ci].w;
+        g_attr.width = g_bw; g_attr.height = g_bh; g_attr.pitchInPixel = g_pitch;
+        g_fmt_supported = 1; g_ngame = 2; g_game_idx_hi = 2;
+        memset(g_buf, 0, sizeof(g_buf));
+        g_buf[0] = 0x100000000ULL;
+        g_buf[1] = 0x100000000ULL + native;
+        long fill_9d = 0;
+        own_alloc_inc();
+        ASSERT(raw_sceKernelAllocateDirectMemory((long)c9d[ci].dm_free, 0x40000000L, 0x40000000u - c9d[ci].dm_free,
+                                                 0x10000u, 3, &fill_9d) == 0);
+        own_alloc_dec();
+        ASSERT(dm_avail(0x200000u) == c9d[ci].dm_free);
+        g_sim_flex_avail = pool;
+        g_mid1080_on = c9d[ci].flag;
+        g_mid1080 = 1;   // a stale mode of an earlier start
+        g_canvas_mode = c9d[ci].canvas;
+        safe_try_activate(1u);
+        g_canvas_mode = 0;
+        ASSERT(g_mid1080 == c9d[ci].mid);
+        ASSERT(g_attr.width == g_bw && g_attr.height == g_bh && g_attr.pitchInPixel == g_pitch);   // the game's are back
+        ASSERT(strcmp(g_last_safe_refuse, c9d[ci].refuse) == 0);
+        if (c9d[ci].refuse[0]) {
+            ASSERT(g_safe_active == 0 && g_mbuf_state != 1);
+            if (c9d[ci].vo_fail) ASSERT(g_vo_log_n >= 1 && g_vo_attr.width == 1920u && g_vo_attr.height == 1080u);
+            else ASSERT(g_vo_log_n == 0 && dm_avail(0x200000u) == c9d[ci].dm_free && g_sim_flex_avail == pool);
+            continue;
+        }
+        ASSERT(g_safe_active == 1 && g_mbuf_state == 1 && g_vo_log_n == 1);
+        ASSERT(g_vo_log[0][0] == 1 && g_vo_log[0][1] == 15 && g_vo_log[0][2] == 1 && g_mbase == 15 && g_nbuf == 16);
+        ASSERT(g_vo_attr.width == (c9d[ci].mid ? 1920u : 3200u) && g_vo_attr.height == (c9d[ci].mid ? 1080u : 1800u));
+        ASSERT(g_vo_attr.pitchInPixel == (c9d[ci].mid ? 1920u : 3200u) && g_vo_attr.format == g_attr.format);
+        ASSERT(g_ext_one == (c9d[ci].mid ? 0x880000u : native));
+        ASSERT(g_pbuf != NULL && g_pbuf_sz == native);   // the history holds the native frame in both modes
+        if (c9d[ci].mid) {
+            // the valve takes the display memory back: the mode ends with the group
+            g_pre_mem = g_ext_va[0]; g_pre_size = 0xA00000u;
+            release_early_mem();
+            ASSERT(g_pre_mem == NULL && g_mbuf_state == -1 && g_mid1080 == 0);
+        }
+    }
+    g_flips = flips_9d;
+    g_mid1080_on = 1; g_mid1080 = 0; g_vo_fail_count = 0; g_vo_slots = 1u; g_vo_log_n = 0; g_mbuf_state = 0;
+    g_bw = 1920; g_bh = 1080; g_pitch = 1920;
+    g_attr.width = 0; g_attr.height = 0; g_attr.pitchInPixel = 0;
+    g_pbuf = NULL; g_pbuf_sz = 0; g_pcopy_avail = 0;
+
     // 10. CUSA12605 (9ca764c82f) / CUSA10213 (784c644c00) partial top-tail ReleaseDirectMemory + VirtualQuery q_va < ave:
     //     When the game releases a sub-range at the top end of a shaved tail (Case B) and later queries VirtualQuery(q_va)
     //     at an address >= arena_va_end whose kernel VMA start_va was merged into [arena_va_start, arena_va_end),
@@ -1565,13 +1742,13 @@ static void test_runtime_streaming_and_batchmap_guards(void)
     //     info->unk02 with ave <= q_va (which caused negative ReleaseDirectMemory len = ave - q_va = -0x604000 / -0x8000):
     sim_reset(0x40000000u);
     reset_shave_state();
-    g_own_alloc++;
+    own_alloc_inc();
     ASSERT(raw_sceKernelAllocateDirectMemory(0x3F800000L, 0x40000000L, 0x800000u, 0x200000u, 3, &g_pre_mem_phys) == 0);
     ASSERT(raw_sceKernelMapDirectMemory(&g_pre_mem, 0x800000u, 0x33, 0, g_pre_mem_phys, 0x200000u) == 0);
     g_pre_size = 0x800000u;
     long pre_12605 = 0;
     ASSERT(raw_sceKernelAllocateDirectMemory(0, 0x3F800000L, 0x3F008000u, 0x4000u, 3, &pre_12605) == 0);
-    g_own_alloc--;
+    own_alloc_dec();
     g_mbuf_state = 1;
     // 0x40000000 - 0x3F008000 - 0x800000 (g_pre_mem) = 0x7F8000 free outside g_pre_mem.
     // Game requests 0xDFE000 -> allocated real_len = 0x7F8000, shaved tail = 0x606000:
@@ -1625,10 +1802,10 @@ static void test_runtime_streaming_and_batchmap_guards(void)
     g_mbuf_state = 1;
     g_flips = 1012;
     g_sim_flex_avail = 0x20000000u;
-    g_own_alloc++;
+    own_alloc_inc();
     long fill_06548 = 0;
     ASSERT(raw_sceKernelAllocateDirectMemory(0, 0x3F800000L, 0x3F800000u, 0x200000u, 3, &fill_06548) == 0);
-    g_own_alloc--;
+    own_alloc_dec();
     ASSERT(dm_avail(0x4000u) == 0);
     // First 4 x 16 MB chunks (64 MB = 0x4000000) succeed up to max_total_shave = 0x4000000:
     for (int k = 0; k < 4; k++) {
@@ -1661,12 +1838,12 @@ static void test_runtime_streaming_and_batchmap_guards(void)
     g_mbuf_state = 1;
     g_flips = 500;
     g_sim_flex_avail = 0x20000000u;
-    g_own_alloc++;
+    own_alloc_inc();
     long fill_lo_26967 = 0, fill_hi_26967 = 0;
     ASSERT(raw_sceKernelAllocateDirectMemory(0, 0x10000000L, 0x10000000u, 0x4000u, 3, &fill_lo_26967) == 0);
     // Leave a 16 KB (0x4000) hole at [0x10000000, 0x10004000) and occupy [0x10004000, 0x3F800000):
     ASSERT(raw_sceKernelAllocateDirectMemory(0x10004000L, 0x3F800000L, 0x2F7FC000u, 0x4000u, 3, &fill_hi_26967) == 0);
-    g_own_alloc--;
+    own_alloc_dec();
     ASSERT(dm_avail(0x4000u) == 0x4000u);
     long p_26967 = 0;
     ASSERT(sceKernelAllocateDirectMemory(0, 0x40000000L, 0x1000000u, 0x4000u, 3, &p_26967) == 0);
@@ -1699,11 +1876,11 @@ static void test_runtime_streaming_and_batchmap_guards(void)
     g_mbuf_state = 1;
     g_flips = 500;
     g_sim_flex_avail = 0x20000000u;
-    g_own_alloc++;
+    own_alloc_inc();
     long fill_lo_06548 = 0, fill_hi_06548 = 0;
     ASSERT(raw_sceKernelAllocateDirectMemory(0, 0x10000000L, 0x10000000u, 0x4000u, 3, &fill_lo_06548) == 0);
     ASSERT(raw_sceKernelAllocateDirectMemory(0x10004000L, 0x3F800000L, 0x2F7FC000u, 0x4000u, 3, &fill_hi_06548) == 0);
-    g_own_alloc--;
+    own_alloc_dec();
     ASSERT(dm_avail(0x4000u) == 0x4000u);
     for (int k = 0; k < 4; k++) {
         long pc4 = 0;
@@ -1771,7 +1948,7 @@ static void test_runtime_streaming_and_batchmap_guards(void)
     sim_reset(0x164a00000ULL);
     reset_shave_state();
     for (int i = 0; i < 10; i++) g_title_id[i] = t13323[i];
-    g_own_alloc++;
+    own_alloc_inc();
     ASSERT(raw_sceKernelAllocateDirectMemory(0x162a00000L, 0x164a00000L, 0x2000000u, 0x200000u, 3, &g_pre_mem_phys) == 0);
     ASSERT(raw_sceKernelMapDirectMemory(&g_pre_mem, 0x2000000u, 0x33, 0, g_pre_mem_phys, 0x200000u) == 0);
     g_pre_size = 0x2000000u;
@@ -1782,7 +1959,7 @@ static void test_runtime_streaming_and_batchmap_guards(void)
     g_pre_work_sz = 0x190000u;
     long fill_a9a = 0;
     ASSERT(raw_sceKernelAllocateDirectMemory(0, 0x160a00000L, 0x160a00000ULL, 0x10000u, 3, &fill_a9a) == 0);
-    g_own_alloc--;
+    own_alloc_dec();
     g_flips = 0;
     g_vo_submit_flips = 0;
     g_gpu_state = 0;
@@ -1812,10 +1989,10 @@ static void test_runtime_streaming_and_batchmap_guards(void)
     shrink_early_mem_to(0x800000u);
     g_mbuf_state = 1;
     g_flips = 536;
-    g_own_alloc++;
+    own_alloc_inc();
     long fill_02636 = 0;
     ASSERT(raw_sceKernelAllocateDirectMemory(0, 0x3F800000L, 0x3F800000u, 0x200000u, 3, &fill_02636) == 0);
-    g_own_alloc--;
+    own_alloc_dec();
     g_sim_flex_avail = 0; // no flex for shaving
     long p_lump = 0;
     ASSERT(sceKernelAllocateDirectMemory(0, 0x40000000L, 0x40000u, 0x10000u, 3, &p_lump) == (int32_t)0x80020023u);
@@ -1854,11 +2031,11 @@ static void test_runtime_streaming_and_batchmap_guards(void)
                g_pbuf_last_seq == 77u && g_pbuf_prev_va == 0x1122334455ULL);
 
         // (b) release_early_dump() must NOT free g_pbuf:
-        g_own_alloc++;
+        own_alloc_inc();
         void *dump_va = NULL;
         ASSERT(raw_sceKernelAllocateDirectMemory(0, 0x20000000L, DUMP_SZ, 0x200000u, 0, &g_dump_phys) == 0);
         ASSERT(raw_sceKernelMapDirectMemory(&dump_va, DUMP_SZ, 0x33, 0, g_dump_phys, 0x200000u) == 0);
-        g_own_alloc--;
+        own_alloc_dec();
         g_dump_mem = (uint8_t *)dump_va;
         release_early_dump();
         ASSERT(g_dump_mem == NULL);
@@ -1900,13 +2077,13 @@ static void test_runtime_streaming_and_batchmap_guards(void)
         const char *t10249 = "CUSA10249";
         for (int i = 0; i < 10; i++) g_title_id[i] = t10249[i];
         g_cfg.audio_fix = 1;
-        g_own_alloc++;
+        own_alloc_inc();
         long pre_low = 0;
         ASSERT(raw_sceKernelAllocateDirectMemory(0, 0x200000L, 0x200000u, 0x4000u, 0, &pre_low) == 0);
         ASSERT(raw_sceKernelAllocateDirectMemory(0x136a00000L, 0x137200000L, 0x800000u, 0x200000u, 3, &g_pre_mem_phys) == 0);
         ASSERT(raw_sceKernelMapDirectMemory(&g_pre_mem, 0x800000u, 0x33, 0, g_pre_mem_phys, 0x200000u) == 0);
         g_pre_size = 0x800000u;
-        g_own_alloc--;
+        own_alloc_dec();
         g_sim_flex_avail = 0xE00000u;
 
         // Two early 0x400000 top-down blocks from libkernel.sprx:
@@ -1958,6 +2135,676 @@ static void test_runtime_streaming_and_batchmap_guards(void)
         // the same refused probe while the plugin does hold its display memory is still answered (scenario 2 above)
     }
 }
+// Step 4b guards (crisis_release_mid_reserve, CUSA01967 loading crisis): boot-phase requests never fire it, the
+// runtime crisis hands the registered mid reserve back exactly once, a transient 0x80290009 refusal is retried
+// inside the call without consuming the attempt budget, and a persistently refusing slot is retried across storm
+// calls (bounded) before the valve gives up with the reserve still owned and hibernation on its recovery path.
+static uint32_t g_sim_race_ticks = 0;
+static volatile uint32_t g_sim_race_done_label = 0;
+static void sim_race_usleep_cb(uint32_t usec)
+{
+    (void)usec;
+    g_sim_race_ticks++;
+    if (g_sim_race_ticks == 2u) {
+        // Render thread already inside fg_submit_try_enter() publishes g_last_seq=275 before leaving critical section.
+        __atomic_store_n(&g_last_seq, 275u, __ATOMIC_RELEASE);
+        fg_submit_leave();
+    } else if (g_sim_race_ticks == 4u) {
+        // GPU retires command buffer 275 after submit completed and drain started polling.
+        __atomic_store_n(&g_sim_race_done_label, 275u, __ATOMIC_RELEASE);
+    }
+}
+
+static void test_fg_submit_hibernation_race(void)
+{
+    sim_reset(0x40000000u);
+    g_flips = 275;
+    g_gpu_state = 1;
+    g_work = (uint8_t *)(uintptr_t)0x330080000000ULL;
+    g_sim_race_done_label = 274u;
+    g_done = &g_sim_race_done_label;
+    g_last_seq = 274u;
+    g_gpu_drain_waits = 0;
+    g_mem_hibernating = 0;
+    g_fg_submitting = 0;
+
+    // 1. Healthy state allows FG critical section enter/leave; after hibernation, wakes from pacing abort cleanly.
+    ASSERT(fg_submit_try_enter(1, 0) == 1);
+    ASSERT(g_fg_submitting == 1);
+    fg_submit_leave();
+    ASSERT(g_fg_submitting == 0);
+
+    // 2. Render thread is mid-submission when valve_hibernate_and_drain_gpu() fires:
+    //    drain MUST wait for g_fg_submitting == 0 before inspecting g_last_seq / draining *g_done.
+    ASSERT(fg_submit_try_enter(1, 0) == 1);
+    ASSERT(g_fg_submitting == 1);
+    g_sim_race_ticks = 0;
+    g_sim_usleep_cb = sim_race_usleep_cb;
+    valve_hibernate_and_drain_gpu();
+    g_sim_usleep_cb = NULL;
+    ASSERT(g_mem_hibernating == 1);
+    ASSERT(g_fg_submitting == 0);
+    ASSERT(g_last_seq == 275u);
+    ASSERT(g_sim_race_done_label == 275u);
+    ASSERT(g_gpu_drain_waits >= 1u);
+
+    // 3. Any FG frame waking up after g_mem_hibernating = 1 aborts FG submission without poisoning the GPU.
+    ASSERT(fg_submit_try_enter(1, 0) == 0);
+    ASSERT(g_fg_submitting == 0);
+
+    // 4. release_early_work() clears g_work before unmapping; post-crisis post8 (needs_work == 0) still runs
+    //    once g_mem_hibernating is cleared, while needs_work == 1 stays safely refused.
+    g_mem_hibernating = 0;
+    g_pre_work = NULL;
+    g_pre_work_phys = -1L;
+    g_pre_work_sz = 0;
+    release_early_work();
+    ASSERT(g_work == NULL);
+    ASSERT(fg_submit_try_enter(1, 0) == 0);
+    ASSERT(g_fg_submitting == 0);
+    ASSERT(fg_submit_try_enter(0, 0) == 1);
+    ASSERT(g_fg_submitting == 1);
+    fg_submit_leave();
+    ASSERT(g_fg_submitting == 0);
+}
+
+// The valve wait for g_fg_submitting times out (a submitter that never leaves): nothing is freed, the caller reports
+// "not released", and the next call in the same stuck state does not wait the 80 ms again.
+static uint32_t g_sim_stuck_sleeps = 0;
+static void sim_stuck_usleep_cb(uint32_t usec) { (void)usec; g_sim_stuck_sleeps++; }
+
+static void test_valve_submitter_timeout_frees_nothing(void)
+{
+    sim_reset(0x40000000u);
+    g_flips = 400;
+    g_gpu_state = 1;
+    g_mem_hibernating = 0;
+    g_fg_submitting = 0;
+    g_hib_sub_vain = 0;
+    g_work = (uint8_t *)(uintptr_t)0x330080000000ULL;   // fg_submit_try_enter(1, ...) needs the work buffer
+    void *const work = (void *)(uintptr_t)0x330080000000ULL;
+    g_pre_work = work;
+    g_pre_work_phys = 0x1000000L;
+    g_pre_work_sz = 0x800000u;
+    ASSERT(fg_submit_try_enter(1, 0) == 1);   // the render thread is inside and never leaves during the valve
+    g_sim_stuck_sleeps = 0;
+    g_sim_usleep_cb = sim_stuck_usleep_cb;
+    ASSERT(hibernate_work_dm(0, 0x40000000L, 0x10000u) == 0);   // NOT released
+    ASSERT(g_pre_work == work && g_pre_work_phys == 0x1000000L);  // still ours: no use-after-free for the submitter
+    ASSERT(g_mem_hibernating == 1);                               // FG stays gated
+    ASSERT(g_sim_stuck_sleeps == 160u);                           // one 80 ms wait
+    ASSERT(g_hib_sub_vain == 1);
+    g_sim_stuck_sleeps = 0;
+    ASSERT(valve_hibernate_and_drain_gpu() == 0);                 // still stuck: no second 80 ms stall
+    ASSERT(g_sim_stuck_sleeps == 0u);
+    fg_submit_leave();
+    ASSERT(valve_hibernate_and_drain_gpu() == 1);                 // the submitter left: the valve may free again
+    ASSERT(g_hib_sub_vain == 0);
+    g_sim_usleep_cb = NULL;
+    g_pre_work = NULL;
+    g_pre_work_phys = -1L;
+    g_pre_work_sz = 0;
+    g_work = NULL;
+    g_mem_hibernating = 0;
+}
+
+// A shaved arena that the game maps through BatchMap when there is no FlexibleMemory for its tail (tester logs of
+// 19..22.12.2026: CUSA13323 at start, CUSA24705 at f:2452): 0 with a hole was the answer; CUSA13323 died in the hole.
+static long shaved_64mb(void)
+{
+    sim_reset(0x40000000u);
+    reset_shave_state();
+    setup_early_buffers_top_first();
+    release_early_gpu();
+    release_early_work();
+    shrink_early_mem_to(0x800000u);
+    g_mbuf_state = 0; g_flips = 0; g_gpu_state = 0;
+    long fill = 0, p = 0;
+    own_alloc_inc();
+    ASSERT(raw_sceKernelAllocateDirectMemory(0, g_pre_mem_phys - 0x3800000L, (size_t)(g_pre_mem_phys - 0x3800000L), 0x200000u, 3, &fill) == 0);
+    own_alloc_dec();
+    ASSERT(sceKernelAllocateDirectMemory(0, 0x40000000L, 0x4000000u, 0x10000u, 0, &p) == 0);
+    ASSERT(g_shave_n == 1 && g_pre_mem != NULL && shave_tails_due() == 0x800000u);
+    return p;
+}
+static void test_batchmap_tail_without_flex(void)
+{
+    uint8_t *va = (uint8_t *)(uintptr_t)0x1600000000ULL;
+    int out = -1;
+    long p = shaved_64mb();
+    SimBatchEntry e = { va, p, 0x4000000u, 0x33, 0, 0, 0 };
+    ASSERT(sceKernelBatchMap_hook(&e, 1, &out, 0) == 0 && out == 1);              // enough of it: real part and tail
+    ASSERT(g_pre_mem != NULL && shave_tails_due() == 0u);
+    // another thread was in refresh_shave_globals while this arena was recorded: the single-entry copy says "none". The table
+    // counts (it was emptied for that, and the tail went to the kernel as if it were the game's, onto our display buffer)
+    p = shaved_64mb();
+    e.offset = p; g_shave_orig_len = 0;
+    ASSERT(sceKernelBatchMap_hook(&e, 1, &out, 0) == 0 && g_shave_n == 1 && shave_tails_due() == 0u && g_pre_mem != NULL);
+    // at boot: the game took the FlexibleMemory between the two calls -> our display reserve goes, the arena is real memory
+    p = shaved_64mb();
+    e.offset = p; out = -1;
+    g_sim_flex_avail = 0x400000u;
+    ASSERT(sceKernelBatchMap_hook(&e, 1, &out, 0) == 0 && out == 1);
+    ASSERT(g_pre_mem == NULL && g_shave_n == 0 && e.length == 0x4000000u);
+    int whole = 0;
+    for (int i = 0; i < MAX_FLEX_BLOCKS; i++) whole += g_sim_flex[i].in_use && !g_sim_flex[i].is_flex && g_sim_flex[i].va == (uintptr_t)va && g_sim_flex[i].len == 0x4000000u;
+    ASSERT(whole == 1);
+    long again = 0;
+    ASSERT(raw_sceKernelAllocateDirectMemory(p, p + 0x4000000L, 0x4000u, 0x4000u, 0, &again) != 0);   // all of it is the game's
+    // in a running game: the refusal, the entries before it done, nothing half mapped
+    p = shaved_64mb();
+    g_flips = 2452; g_gpu_state = 1;
+    g_sim_flex_avail = 0x400000u;
+    long other = 0;
+    ASSERT(raw_sceKernelReleaseDirectMemory(0, 0x200000u) == 0);
+    ASSERT(raw_sceKernelAllocateDirectMemory(0, 0x200000L, 0x200000u, 0x200000u, 0, &other) == 0);
+    SimBatchEntry two[2] = { { va + 0x10000000, other, 0x200000u, 0x33, 0, 0, 0 }, { va, p, 0x4000000u, 0x33, 0, 0, 0 } };
+    ASSERT(sceKernelBatchMap_hook(two, 2, &out, 0) != 0 && out == 1);
+    for (int i = 0; i < MAX_FLEX_BLOCKS; i++) ASSERT(!g_sim_flex[i].in_use || g_sim_flex[i].va != (uintptr_t)va);
+    // the tail that is promised and not mapped counts: a second arena that would need the same bytes is refused, not promised
+    g_flips = 0; g_gpu_state = 0;
+    p = shaved_64mb();
+    g_sim_flex_avail = 0x900000u;
+    long p2 = 0;
+    own_alloc_inc();
+    ASSERT(raw_sceKernelReleaseDirectMemory(0, 0x400000u) == 0);
+    own_alloc_dec();
+    long keep = g_pre_mem_phys;
+    ASSERT(shave_game_alloc(0, 0x40000000L, 0x600000u, 0x10000u, 0, &p2, 1, 0) == (int32_t)0x80020023u);
+    g_sim_flex_avail = 0x1000000u;
+    ASSERT(shave_game_alloc(0, 0x40000000L, 0x600000u, 0x10000u, 0, &p2, 1, 0) == 0);
+    ASSERT(g_pre_mem_phys == keep && shave_tails_due() == 0xA00000u);
+    sim_reset(0x40000000u);
+    reset_shave_state();
+}
+
+// One release over a plain block and two shaved arenas behind it: both tails go, no shave is left behind, and the kernel is
+// not asked for the tail at the end.
+static void test_release_over_two_shaves(void)
+{
+    sim_reset(0x40000000u);
+    reset_shave_state();
+    long a = 0;
+    own_alloc_inc();
+    ASSERT(raw_sceKernelAllocateDirectMemory(0x10000000L, 0x11C00000L, 0x1C00000u, 0x200000u, 0, &a) == 0 && a == 0x10000000L);
+    own_alloc_dec();
+    record_shave_entry(a + 0x800000L, 0x800000u, 0xA00000u, 0);     // real [+8, +16) MB, tail to +18
+    record_shave_entry(a + 0x1200000L, 0xA00000u, 0xE00000u, 0);    // real [+18, +28) MB, tail to +32
+    g_sim_flex_avail = 0x10000000u;
+    ASSERT(map_shaved_flex_tail((void *)(uintptr_t)0x340000000000ULL, 0x200000u, a + 0x1000000L, 3, 0, 0, 0, 0) == 0);
+    ASSERT(map_shaved_flex_tail((void *)(uintptr_t)0x350000000000ULL, 0x400000u, a + 0x1C00000L, 3, 0, 0, 0, 0) == 0);
+    ASSERT(shave_tails_due() == 0u && g_sim_flex_avail == 0x10000000u - 0x600000u);
+    ASSERT(sceKernelReleaseDirectMemory_hook(a, 0x2000000u) == 0);
+    ASSERT(g_sim_flex_avail == 0x10000000u && g_shave_n == 0);
+    long all = 0;
+    ASSERT(raw_sceKernelAllocateDirectMemory(a, a + 0x1C00000L, 0x1C00000u, 0x200000u, 0, &all) == 0 && all == a);
+    sim_reset(0x40000000u);
+    reset_shave_state();
+}
+
+// The same address again and again (BatchMap streaming): a tail page that the game has unmapped is forgotten, and its later
+// release never unmaps what lives at that address by then.
+static int mapped_len(uint8_t *va) { for (int i = 0; i < MAX_FLEX_BLOCKS; i++) if (g_sim_flex[i].in_use && g_sim_flex[i].va == (uintptr_t)va) return (int)g_sim_flex[i].len; return 0; }
+static void test_batchmap_reuses_the_address(void)
+{
+    uint8_t *va = (uint8_t *)(uintptr_t)0x1600000000ULL;
+    for (int how = 0; how < 2; how++) {   // 0: unmapped through BatchMap; 1: through sceKernelMunmap, which we do not see
+        long p = shaved_64mb(), tail = p + 0x3800000L + 0x100000L, real = 0;
+        int out = 0;
+        SimBatchEntry e = { va, tail, 0x10000u, 0x33, 0, 0, 0 };
+        ASSERT(sceKernelBatchMap_hook(&e, 1, &out, 0) == 0 && shave_tails_due() == 0x7F0000u);
+        SimBatchEntry un = { va, 0, 0x10000u, 0, 0, 0, 1 };
+        if (how) sceKernelMunmap(va, 0x10000u);
+        else ASSERT(sceKernelBatchMap_hook(&un, 1, &out, 0) == 0 && shave_tails_due() == 0x800000u);
+        ASSERT(raw_sceKernelReleaseDirectMemory(0, 0x200000u) == 0);
+        ASSERT(raw_sceKernelAllocateDirectMemory(0, 0x200000L, 0x200000u, 0x200000u, 0, &real) == 0);
+        SimBatchEntry e2 = { va, real, 0x200000u, 0x33, 0, 0, 0 };
+        ASSERT(sceKernelBatchMap_hook(&e2, 1, &out, 0) == 0 && mapped_len(va) == 0x200000);
+        ASSERT(sceKernelReleaseDirectMemory_hook(tail, 0x10000u) == 0);
+        ASSERT(mapped_len(va) == 0x200000);                       // it was unmapped here, with the game's textures in it
+        ASSERT(sceKernelReleaseDirectMemory_hook(p, 0x4000000u) == 0 && mapped_len(va) == 0x200000);
+    }
+    // a hole in the middle of a mapped tail: both sides stay ours to unmap, the hole does not
+    long p = shaved_64mb(), cut = p + 0x3800000L;
+    int out = 0;
+    SimBatchEntry e = { va, p, 0x4000000u, 0x33, 0, 0, 0 }, un = { va + 0x3A00000, 0, 0x100000u, 0, 0, 0, 1 };
+    ASSERT(sceKernelBatchMap_hook(&e, 1, &out, 0) == 0);
+    forget_flex_vmaps((uintptr_t)un.start, (uintptr_t)un.start + un.length);
+    ASSERT(shave_tails_due() == 0x100000u);
+    int n = 0;
+    for (uint32_t i = 0; i < g_flex_vmap_n; i++) {
+        FlexVmapEntry *f = &g_flex_vmap[i];
+        if (f->va_end <= f->va_start || f->phys_start < 0) continue;
+        n++;
+        ASSERT(f->phys_start - cut == (long)(f->va_start - (uintptr_t)va) - 0x3800000L);
+        ASSERT((f->va_start == (uintptr_t)va + 0x3800000u && f->va_end == (uintptr_t)va + 0x3A00000u) ||
+               (f->va_start == (uintptr_t)va + 0x3B00000u && f->va_end == (uintptr_t)va + 0x4000000u));
+    }
+    ASSERT(n == 2);
+    for (int i = 0; i < 2000; i++) record_flex_vmap((void *)(uintptr_t)(0x900000000ULL + (uint64_t)(i % 7) * 0x4000u), 0x20000u, -1L, 3, 0);
+    ASSERT(g_flex_vmap_n < 24u);   // our own blocks (menu, tiers) at moving addresses do not fill the table
+    sim_reset(0x40000000u);
+    reset_shave_state();
+}
+
+// GPU use after free in classic FG: nothing a sent command buffer reads or writes may be unmapped before its label.
+static volatile uint32_t g_sim_gpu_l1 = 0, g_sim_gpu_l2 = 0;
+static uint32_t g_sim_gpu_ticks = 0, g_sim_gpu_done_at = 0;   // done_at 0: the GPU never finishes
+static int g_sim_pbuf_seen_busy = 0;                          // g_pbuf was still mapped at every poll while the GPU ran
+static void sim_gpu_usleep_cb(uint32_t usec)
+{
+    (void)usec;
+    g_sim_gpu_ticks++;
+    if (g_pbuf) g_sim_pbuf_seen_busy++;
+    if (g_sim_gpu_done_at && g_sim_gpu_ticks == g_sim_gpu_done_at) { g_sim_gpu_l1 = g_last_seq; g_sim_gpu_l2 = g_lt_last_seq; }
+}
+static void sim_gpu_frame(uint32_t l1, uint32_t l2, uint32_t done_at)
+{
+    sim_reset(0x40000000u);
+    g_flips = 400;
+    g_gpu_state = 1;
+    g_mem_hibernating = 0; g_fg_submitting = 0; g_hib_sub_vain = 0;
+    g_sim_gpu_l1 = l1; g_done = &g_sim_gpu_l1; g_last_seq = 400u;
+    g_sim_gpu_l2 = l2; g_lt_done = &g_sim_gpu_l2; g_lt_last_seq = 400u;
+    g_sim_gpu_ticks = 0; g_sim_gpu_done_at = done_at; g_sim_pbuf_seen_busy = 0;
+    g_sim_usleep_cb = sim_gpu_usleep_cb;
+}
+static void test_valve_waits_for_the_gpu(void)
+{
+    // 1. DCB1 is through, DCB2 (late tail: it writes g_pbuf) is not: the valve waits for DCB2.
+    sim_gpu_frame(400u, 396u, 7u);
+    ASSERT(valve_hibernate_and_drain_gpu() == 1);
+    ASSERT(g_sim_gpu_ticks == 7u);
+    // 2. A 40 ms frame (longer than the old 25 ms): waited for to its end.
+    sim_gpu_frame(399u, 400u, 80u);
+    ASSERT(valve_hibernate_and_drain_gpu() == 1);
+    ASSERT(g_sim_gpu_ticks == 80u);
+    // 3. The GPU never finishes: nothing is freed, the next call does not wait again, and once the label is there it frees.
+    void *const work = (void *)(uintptr_t)0x330080000000ULL;
+    sim_gpu_frame(399u, 400u, 0u);
+    g_pre_work = work; g_pre_work_phys = 0x1000000L; g_pre_work_sz = 0x800000u;
+    ASSERT(hibernate_work_dm(0, 0x40000000L, 0x10000u) == 0);
+    ASSERT(g_pre_work == work && g_pre_work_phys == 0x1000000L);
+    uint32_t waited = g_sim_gpu_ticks;
+    ASSERT(waited == 400u);
+    ASSERT(valve_hibernate_and_drain_gpu() == 0 && g_sim_gpu_ticks == waited);
+    g_sim_gpu_l1 = 400u;
+    ASSERT(valve_hibernate_and_drain_gpu() == 1 && g_hib_gpu_vain == 0);
+    g_pre_work = NULL; g_pre_work_phys = -1L; g_pre_work_sz = 0;
+    // 4. A game tail that needs the FlexibleMemory of g_pbuf: gated and drained first, and g_pbuf stays when the GPU is stuck.
+    for (int stuck = 0; stuck < 2; stuck++) {
+        void *want = (void *)(uintptr_t)0x340000000000ULL;
+        sim_gpu_frame(400u, 396u, stuck ? 0u : 9u);
+        g_mem_hibernating = 0;
+        g_sim_flex_avail = 0x1900000u;
+        ASSERT(alloc_pbuf_history(0x7F8000u) != NULL);
+        void *pb = g_pbuf;
+        g_sim_flex_avail = 0x10000u;
+        int32_t rf = map_shaved_flex_tail(want, 0x200000u, 0x30000000L, 3, 0, 0, 0, 0);
+        ASSERT(g_mem_hibernating == 1);   // no new frame may take g_pbuf meanwhile
+        if (stuck) {
+            ASSERT(rf != 0 && g_pbuf == pb);
+        } else {
+            ASSERT(rf == 0 && g_pbuf == NULL);
+            ASSERT(g_sim_gpu_ticks == 9u && g_sim_pbuf_seen_busy == 9);
+        }
+        g_sim_gpu_l2 = 400u;
+        release_pbuf();
+    }
+    // 5. Before FG runs (g_gpu_state 0) the tail takes it at once and nothing is gated.
+    sim_gpu_frame(400u, 396u, 0u);
+    g_gpu_state = 0;
+    g_sim_flex_avail = 0x1900000u;
+    ASSERT(alloc_pbuf_history(0x7F8000u) != NULL);
+    g_sim_flex_avail = 0x10000u;
+    ASSERT(map_shaved_flex_tail((void *)(uintptr_t)0x340000000000ULL, 0x200000u, 0x30000000L, 3, 0, 0, 0, 0) == 0);
+    ASSERT(g_pbuf == NULL && g_mem_hibernating == 0 && g_sim_gpu_ticks == 0u);
+    g_sim_usleep_cb = NULL;
+    g_mem_hibernating = 0; g_flips = 0; g_done = NULL; g_lt_done = NULL;
+}
+
+static void drain_dm_to_empty(void)
+{
+    long p = 0;
+    long dm_end = (long)sceKernelGetDirectMemorySize();
+    for (int gi = 0; gi < 4096; gi++) {
+        size_t av = dm_avail(0x4000u);
+        if (av < 0x4000u) break;
+        if (raw_sceKernelAllocateDirectMemory(0, dm_end, av, 0x4000u, 0, &p) != 0) break;
+    }
+    ASSERT(dm_avail(0x4000u) < 0x4000u);
+}
+
+static void setup_cusa01967_runtime_full(void)
+{
+    sim_reset(0x40000000u);
+    reset_shave_state();
+    setup_early_buffers_top_first();
+    for (int i = 0; i < 10; i++) g_title_id[i] = "CUSA01967"[i];
+    g_flips = 302;
+    g_gpu_state = 1;
+    g_mbuf_state = 1;
+    g_handle = 1;
+    g_ext_attr_slot = 1;
+    g_ngame = 2;
+    g_mbase = 2;
+    g_nbuf = 3;
+    g_work = g_pre_work;
+    g_sim_flex_avail = 0x140000u;
+    g_mem_hibernate_count = 0u;
+    g_mem_hibernating = 0;
+    g_crisis_release_done = 0;
+    g_crisis_release_attempts = 0;
+    g_crisis_release_busy = 0;
+    drain_dm_to_empty();
+}
+
+static void test_cusa01967_cache_probe_passthrough(void)
+{
+    long phys = 0;
+    long dm_end = (long)sceKernelGetDirectMemorySize();
+
+    // 1. Post-boot CUSA01967 type=0 align<=0x4000 0x4000<len<=0x200000 step-down probes return ENOMEM naturally
+    //    without triggering hibernate_work_dm, shave_game_alloc, or crisis_release_mid_reserve.
+    setup_cusa01967_runtime_full();
+    g_dbg_alloc_fail = 0;
+    g_c01967_cache_skips = 0;
+    static const size_t probe_lens[6] = { 0x80000u, 0x40000u, 0x20000u, 0x10000u, 0x8000u, 0x200000u };
+    for (int i = 0; i < 6; i++) {
+        int32_t pr = sceKernelAllocateDirectMemory_hook(0, dm_end, probe_lens[i], 0x4000u, 0, &phys);
+        ASSERT(pr == (int32_t)0x80020023u);
+    }
+    ASSERT(g_pre_work != NULL && g_work != NULL && g_pre_mem != NULL && g_mbuf_state == 1);
+    ASSERT(g_mem_hibernate_count == 0u && g_crisis_release_done == 0 && g_shave_n == 0);
+    // Kept out of the crash self-adapt: no g_dbg_alloc_fail, no GAME OOM stamp; counted on their own.
+    ASSERT(g_dbg_alloc_fail == 0u && g_c01967_cache_skips == 6u);
+
+    // 2. Fatal 0x4000 (16 KiB) floor: first failure triggers Step 2 hibernate_work_dm (keeps mbufs),
+    //    and once Flex is below 0x4000, next 0x4000 failure fires Step 4b crisis_release_mid_reserve.
+    ASSERT(sceKernelAllocateDirectMemory_hook(0, dm_end, 0x4000u, 0x4000u, 0, &phys) == 0);
+    ASSERT(g_mem_hibernate_count == 1u && g_pre_work == NULL && g_pre_mem != NULL && g_crisis_release_done == 0);
+    drain_dm_to_empty();
+    g_sim_flex_avail = 0x2000u;
+    ASSERT(sceKernelAllocateDirectMemory_hook(0, dm_end, 0x4000u, 0x4000u, 0, &phys) == 0);
+    ASSERT(g_crisis_release_done == 1 && g_pre_mem == NULL);
+
+    // 3. Non-cache boundary (type != 0): still invokes runtime recovery (Step 2 hibernate_work_dm) and succeeds.
+    setup_cusa01967_runtime_full();
+    ASSERT(sceKernelAllocateDirectMemory_hook(0, dm_end, 0x80000u, 0x4000u, 3, &phys) == 0);
+    ASSERT(g_mem_hibernate_count == 1u && g_pre_work == NULL);
+
+    // 4. Non-cache boundary (align > 0x4000): still invokes Step 2 + Step 4b crisis_release_mid_reserve and succeeds.
+    setup_cusa01967_runtime_full();
+    ASSERT(sceKernelAllocateDirectMemory_hook(0, dm_end, 0x200000u, 0x200000u, 0, &phys) == 0);
+    ASSERT(g_mem_hibernate_count >= 1u && g_crisis_release_done == 1 && g_pre_mem == NULL && g_pre_work == NULL);
+
+    // 5. Non-cache boundary (len > 0x200000): still invokes Step 2 + Step 4b crisis_release_mid_reserve and succeeds.
+    setup_cusa01967_runtime_full();
+    ASSERT(sceKernelAllocateDirectMemory_hook(0, dm_end, 0x400000u, 0x4000u, 0, &phys) == 0);
+    ASSERT(g_mem_hibernate_count >= 1u && g_crisis_release_done == 1 && g_pre_mem == NULL && g_pre_work == NULL);
+    g_title_id[0] = 0;
+}
+
+static void test_crisis_release_guards(void)
+{
+    // 1. Boot phase (g_flips == 0, g_gpu_state == 0): the crisis must never fire, the reserve stays held, and the
+    //    attempt budget is untouched.
+    sim_reset(0x40000000u);
+    reset_shave_state();
+    setup_early_buffers_top_first();
+    g_mbuf_state = 1;
+    g_handle = 1;
+    g_ext_attr_slot = 1;
+    g_ngame = 2;
+    g_mbase = 2;
+    g_nbuf = 3;
+    g_pre_work = NULL;
+    g_work = NULL;
+    g_pre_work_phys = 0;
+    g_pre_work_sz = 0;
+    g_mem_hibernate_count = 1;
+    g_flips = 0;
+    g_vo_unreg_calls = 0;
+    ASSERT(g_pre_mem != NULL && g_pre_mem_phys > 0);
+    ASSERT(crisis_release_mid_reserve() == 0);
+    ASSERT(g_pre_mem != NULL && g_mbuf_state == 1 && g_crisis_release_done == 0 && g_crisis_release_attempts == 0);
+    ASSERT(g_vo_unreg_calls == 0);
+
+    // 2. Runtime crisis fires once: the whole reserve goes back to the title, FG stays native for the session,
+    //    and the completion is permanent (no further attempts).
+    g_flips = 265;
+    g_gpu_state = 1;
+    ASSERT(crisis_release_mid_reserve() == 1);
+    ASSERT(g_pre_mem == NULL && g_pre_mem_phys == 0 && g_pre_size == 0);
+    ASSERT(g_mbuf_state == -1 && g_ext_attr_slot == -1);
+    ASSERT(g_crisis_release_done == 1 && g_crisis_release_attempts == 1 && g_crisis_release_busy == 0);
+    /* post-crisis native post8 availability: the hibernation gate is cleared (the submit hooks reach the inject
+     * block again -> menu/OSD/RCAS render natively) while FG stays permanently off (g_work == NULL -> can_fg8 == 0) */
+    ASSERT(g_mem_hibernating == 0 && g_work == NULL && g_mbuf_state == -1);
+    ASSERT(crisis_release_mid_reserve() == 0);
+
+    // 3. Transient 0x80290009 refusal then success WITHIN the call (the 14.138s hardware refusal): the in-call
+    //    retry succeeds, the one-shot budget is not burned by the refusals, and the reserve is released.
+    sim_reset(0x40000000u);
+    reset_shave_state();
+    setup_early_buffers_top_first();
+    g_mbuf_state = 1;
+    g_handle = 1;
+    g_ext_attr_slot = 1;
+    g_ngame = 2;
+    g_mbase = 2;
+    g_nbuf = 3;
+    g_pre_work = NULL;
+    g_work = NULL;
+    g_pre_work_phys = 0;
+    g_pre_work_sz = 0;
+    g_mem_hibernate_count = 1;
+    g_flips = 265;
+    g_gpu_state = 1;
+    g_crisis_release_done = 0;
+    g_crisis_release_attempts = 0;
+    g_crisis_release_busy = 0;
+    g_vo_unreg_fail_left = 2;   // two transient 0x80290009 refusals, then success on the third call
+    g_vo_unreg_calls = 0;
+    ASSERT(crisis_release_mid_reserve() == 1);
+    ASSERT(g_vo_unreg_calls == 3);   // refused twice in-call, retried, then unregistered
+    ASSERT(g_pre_mem == NULL && g_pre_mem_phys == 0 && g_pre_size == 0);
+    ASSERT(g_mbuf_state == -1 && g_ext_attr_slot == -1);
+    ASSERT(g_crisis_release_done == 1 && g_crisis_release_attempts == 1 && g_crisis_release_busy == 0);
+    /* post-crisis native post8 availability after a transient-refusal recovery as well */
+    ASSERT(g_mem_hibernating == 0 && g_work == NULL && g_mbuf_state == -1);
+
+    // 4. Scanout retirement via flip status WITHOUT any flip progress (the 13.16 hardware run: the title's submit
+    //    thread stalls while its loader wedges on ENOMEM, so g_flips never advances): read_flip_status itself is
+    //    the retirement proof - flipPendingNum == 0 and currentBuffer on the game's own buffer.
+    sim_reset(0x40000000u);
+    reset_shave_state();
+    setup_early_buffers_top_first();
+    g_mbuf_state = 1;
+    g_handle = 1;
+    g_ext_attr_slot = 1;
+    g_ngame = 2;
+    g_mbase = 2;
+    g_nbuf = 3;
+    g_pre_work = NULL;
+    g_work = NULL;
+    g_pre_work_phys = 0;
+    g_pre_work_sz = 0;
+    g_mem_hibernate_count = 1;
+    g_flips = 265;
+    g_gpu_state = 1;
+    g_crisis_release_done = 0;
+    g_crisis_release_attempts = 0;
+    g_crisis_release_busy = 0;
+    g_fs_cur = 0;             // scanout on the game's own buffer, nothing pending
+    g_fs_pending_polls = 0;
+    g_vo_unreg_calls = 0;
+    uint32_t flips_before = g_flips;
+    ASSERT(crisis_release_mid_reserve() == 1);
+    ASSERT(g_flips == flips_before);   // no flip progress at all - retirement came from the status poll
+    ASSERT(g_pre_mem == NULL && g_mbuf_state == -1 && g_crisis_release_done == 1);
+
+    // 4b. Status never retires (scanout still on our buffer): the bounded wait times out and the unregister is
+    //     still attempted (transient refusals would retry in-call) - the release completes and FG goes native.
+    sim_reset(0x40000000u);
+    reset_shave_state();
+    setup_early_buffers_top_first();
+    g_mbuf_state = 1;
+    g_handle = 1;
+    g_ext_attr_slot = 1;
+    g_ngame = 2;
+    g_mbase = 2;
+    g_nbuf = 3;
+    g_pre_work = NULL;
+    g_work = NULL;
+    g_pre_work_phys = 0;
+    g_pre_work_sz = 0;
+    g_mem_hibernate_count = 1;
+    g_flips = 265;
+    g_gpu_state = 1;
+    g_crisis_release_done = 0;
+    g_crisis_release_attempts = 0;
+    g_crisis_release_busy = 0;
+    g_fs_cur = 2;             // currentBuffer inside our g_mbase..g_nbuf range: the status never retires
+    g_fs_pending_polls = 0;
+    g_vo_unreg_calls = 0;
+    ASSERT(crisis_release_mid_reserve() == 1);   // timeout -> unregister attempted anyway -> released
+    ASSERT(g_vo_unreg_calls == 1);
+    ASSERT(g_pre_mem == NULL && g_mbuf_state == -1 && g_crisis_release_done == 1);
+
+    // 5. Persistently refusing slot: bounded retries across storm calls (the one-shot is NOT burned per refusal),
+    //    then permanent refusal with the reserve still owned, registered, and hibernation left on the recovery path.
+    sim_reset(0x40000000u);
+    reset_shave_state();
+    setup_early_buffers_top_first();
+    g_mbuf_state = 1;
+    g_handle = 1;
+    g_ext_attr_slot = 1;
+    g_ngame = 2;
+    g_mbase = 2;
+    g_nbuf = 3;
+    g_pre_work = NULL;
+    g_work = NULL;
+    g_pre_work_phys = 0;
+    g_pre_work_sz = 0;
+    g_mem_hibernate_count = 1;
+    g_flips = 265;
+    g_gpu_state = 1;
+    g_crisis_release_done = 0;
+    g_crisis_release_attempts = 0;
+    g_crisis_release_busy = 0;
+    g_vo_unreg_fail_slot = 1;   // the kernel keeps refusing our slot
+    g_vo_unreg_calls = 0;
+    ASSERT(crisis_release_mid_reserve() == 0);   // attempt 1: refused, retryable
+    ASSERT(g_crisis_release_done == 0 && g_crisis_release_attempts == 1 && g_crisis_release_busy == 0);
+    ASSERT(g_pre_mem != NULL && g_mbuf_state == 1 && g_ext_attr_slot == 1);
+    ASSERT(g_mem_hibernating == 1);              // the gate stays: try_recover can still bring FG back
+    ASSERT(crisis_release_mid_reserve() == 0);   // attempt 2 (the next storm allocation)
+    ASSERT(crisis_release_mid_reserve() == 0);   // attempt 3
+    ASSERT(g_crisis_release_done == 0 && g_crisis_release_attempts == 3);
+    ASSERT(crisis_release_mid_reserve() == 0);   // budget exhausted -> permanent refusal
+    ASSERT(g_crisis_release_done == 1 && g_crisis_release_attempts == 3);
+    ASSERT(g_pre_mem != NULL && g_pre_mem_phys > 0 && g_pre_size > 0);   // no leak: the reserve stays owned
+    ASSERT(g_mbuf_state == 1 && g_ext_attr_slot == 1);                   // still registered for the recovery path
+    ASSERT(g_mem_hibernating == 1);
+    ASSERT(crisis_release_mid_reserve() == 0);   // permanently done: never retried again this boot
+    g_vo_unreg_fail_slot = -1;
+}
+
+static void test_own_alloc_multithread_and_shave_tail(void)
+{
+    /* 1) 2-thread isolation: tid 1001 active does NOT mark tid 2002 as own */
+    g_fake_tid = 1001;
+    own_alloc_inc();
+    ASSERT(own_alloc_now() == 1);
+    g_fake_tid = 2002;
+    ASSERT(own_alloc_now() == 0);
+    g_fake_tid = 1001;
+    own_alloc_dec();
+    ASSERT(own_alloc_now() == 0 && g_own_alloc == 0 && g_own_alloc_ovf == 0);
+
+    /* 2) 17-thread overflow + once-latched callback + full drain */
+    g_ovf_log_calls = 0;
+    g_own_alloc_ovf_logged = 0;
+    for (int t = 100; t < 118; t++) {
+        g_fake_tid = t;
+        own_alloc_inc();
+    }
+    ASSERT(g_own_alloc_ovf == 2 && g_ovf_log_calls == 1);
+    g_fake_tid = 999;
+    ASSERT(own_alloc_now() == 0); /* unknown tids stay "not ours" even during overflow */
+    for (int t = 117; t >= 100; t--) {
+        g_fake_tid = t;
+        own_alloc_dec();
+    }
+    ASSERT(g_own_alloc == 0 && g_own_alloc_ovf == 0);
+    g_fake_tid = 999;
+    ASSERT(own_alloc_now() == 0);
+    g_fake_tid = 1001;
+
+    /* 3) E1 live shave-tail regression (Case B: debug_hooks.h:2713):
+       g_pre_mem_phys [0x3F800000, 0x40000000) lies completely INSIDE [shave_cut, se_end).
+       release_early_mem() and live crisis_release_mid_reserve() must truly free our DM block
+       and leave the game's shaved flex tail untouched (g_flex_vmap_n == 1, orig_len == 0xFF8000u). */
+    sim_reset(0x40000000u);
+    reset_shave_state();
+    g_fake_tid = 2002;
+    own_alloc_inc();
+    ASSERT(raw_sceKernelAllocateDirectMemory(0x3F800000L, 0x40000000L, 0x800000u, 0x200000u, 3, &g_pre_mem_phys) == 0);
+    ASSERT(raw_sceKernelMapDirectMemory(&g_pre_mem, 0x800000u, 0x33, 0, g_pre_mem_phys, 0x200000u) == 0);
+    g_pre_size = 0x800000u;
+    long pre_e1 = 0;
+    ASSERT(raw_sceKernelAllocateDirectMemory(0, 0x3F800000L, 0x3F008000u, 0x4000u, 3, &pre_e1) == 0);
+    own_alloc_dec();
+    g_fake_tid = 1001;
+    long p_e1 = 0;
+    ASSERT(sceKernelAllocateDirectMemory(0, 0x40000000L, 0xFF8000u, 0x4000u, 3, &p_e1) == 0);
+    ASSERT(g_shave_n == 1 && g_shaves[0].real_len == 0x7F8000u && g_shaves[0].orig_len == 0xFF8000u);
+    void *va_e1 = (void *)0x1209000000ULL;
+    ASSERT(sceKernelMapDirectMemory(&va_e1, 0xFF8000u, 0x33, 0x10, p_e1, 0x4000u) == 0);
+    ASSERT(g_flex_vmap_n == 1);
+    long tail_phys_before = g_flex_vmap[0].phys_start;
+    uintptr_t tail_va_before = g_flex_vmap[0].va_start;
+    uintptr_t tail_ve_before = g_flex_vmap[0].va_end;
+    /* Hold an active own_alloc on another plugin thread while calling release_early_mem on tid 1001 */
+    g_fake_tid = 2002;
+    own_alloc_inc();
+    g_fake_tid = 1001;
+    ASSERT(own_alloc_now() == 0);
+    g_mbuf_state = 1;
+    release_early_mem();
+    ASSERT(g_pre_mem == NULL);
+    ASSERT(g_shave_n == 1 && g_shaves[0].orig_len == 0xFF8000u && g_flex_vmap_n == 1 &&
+           g_flex_vmap[0].phys_start == tail_phys_before &&
+           g_flex_vmap[0].va_start == tail_va_before &&
+           g_flex_vmap[0].va_end == tail_ve_before);
+    /* Verify our [0x3F800000, 0x40000000) block was truly released in the DM simulator */
+    long chk_p = 0;
+    ASSERT(raw_sceKernelAllocateDirectMemory(0x3F800000L, 0x40000000L, 0x800000u, 0x200000u, 3, &chk_p) == 0 &&
+           chk_p == 0x3F800000L);
+    /* Re-arm g_pre_mem live inside Case B [shave_cut, se_end) and test crisis_release_mid_reserve() */
+    g_pre_mem_phys = chk_p;
+    g_pre_size = 0x800000u;
+    g_pre_mem = NULL;
+    ASSERT(raw_sceKernelMapDirectMemory(&g_pre_mem, 0x800000u, 0x33, 0, g_pre_mem_phys, 0x200000u) == 0);
+    g_mbuf_state = 1; g_canvas_mode = 0; g_handle = 1; g_ext_attr_slot = 1;
+    g_ngame = 2; g_mbase = 2; g_nbuf = 3; g_flips = 265; g_gpu_state = 1;
+    g_pre_work = NULL; g_work = NULL; g_pre_work_phys = 0; g_pre_work_sz = 0;
+    g_crisis_release_done = 0; g_crisis_release_attempts = 0; g_crisis_release_busy = 0;
+    ASSERT(crisis_release_mid_reserve() == 1);
+    ASSERT(g_pre_mem == NULL && g_pre_mem_phys == 0 && g_pre_size == 0);
+    ASSERT(g_shave_n == 1 && g_shaves[0].orig_len == 0xFF8000u && g_flex_vmap_n == 1 &&
+           g_flex_vmap[0].phys_start == tail_phys_before &&
+           g_flex_vmap[0].va_end == tail_ve_before);
+    chk_p = 0;
+    ASSERT(raw_sceKernelAllocateDirectMemory(0x3F800000L, 0x40000000L, 0x800000u, 0x200000u, 3, &chk_p) == 0 &&
+           chk_p == 0x3F800000L);
+    ASSERT(raw_sceKernelReleaseDirectMemory(chk_p, 0x800000u) == 0);
+    g_fake_tid = 2002;
+    own_alloc_dec();
+    g_fake_tid = 1001;
+    ASSERT(g_own_alloc == 0 && g_own_alloc_ovf == 0);
+}
 
 int main(void)
 {
@@ -1968,10 +2815,59 @@ int main(void)
     test_range_constrained_relocation();
     test_avail_hook_and_late_alloc_mode2();
     test_runtime_streaming_and_batchmap_guards();
-    printf("lowmem valve & alloc_flex_gpu unit tests: all 7 suites passed\n");
+    test_crisis_release_guards();
+    test_fg_submit_hibernation_race();
+    test_valve_submitter_timeout_frees_nothing();
+    test_valve_waits_for_the_gpu();
+    test_batchmap_tail_without_flex();
+    test_batchmap_reuses_the_address();
+    test_release_over_two_shaves();
+    test_cusa01967_cache_probe_passthrough();
+    test_own_alloc_multithread_and_shave_tail();
+    printf("lowmem valve & alloc_flex_gpu unit tests: all 15 suites passed\n");
     return 0;
 }
 """
+
+
+# main.c state and calls next to the extracted parts that no memory rule depends on; also used by the canvas suites
+SIDE_STUBS = (
+    "static int g_classic_lean;   /* classic_lean (test_classic_lean): flag absent here */\n"
+    "/* scanout_share (SCANOUT-b, tested in test_scanout_share / test_auto_canvas): nothing learned here */\n"
+    "static int g_ss_memo_boot __attribute__((unused)), g_ss_scan_short __attribute__((unused));\n"
+    "static int ss_on_refuse(const char *w) { (void)w; return 0; }\n"
+    # vo_submit_flip_raw (main.c, wraps the raw VideoOut call + RAWSUB timing from rawsub_stat.h): stubbed to the raw call
+    "static int32_t raw_sceVideoOutSubmitFlip(int32_t h, int32_t idx, uint32_t mode, int64_t arg);\n"
+    "static int32_t vo_submit_flip_raw(int32_t h, int32_t idx, uint32_t mode, int64_t arg) { return raw_sceVideoOutSubmitFlip(h, idx, mode, arg); }\n"
+    "static int g_cv_np = 0;   /* np_slim: scan_margin and the 64 KB np720 scanout, no netpool here */\n"
+)
+
+
+# main.c VideoOut state the memory valve's last step (crisis_release_mid_reserve) reads, for the harnesses that have no
+# display simulation of their own: no group of ours is registered, nothing is pending
+VIDEO_STUBS = (
+    "static int32_t g_handle = -1;\n"
+    "static volatile int g_st_fg_on __attribute__((unused)) = 0;\n"
+    "static uint32_t g_bw __attribute__((unused)) = 1920, g_bh __attribute__((unused)) = 1080;\n"
+    "static int g_mid1080 __attribute__((unused)) = 0;\n"
+    "static int g_ngame __attribute__((unused)) = 2, g_mbase __attribute__((unused)) = 3, g_nbuf __attribute__((unused)) = 0;\n"
+    "static uint64_t g_buf[16] __attribute__((unused));\n"
+    "typedef struct { uint64_t count; int32_t flipPendingNum, currentBuffer; } VoFlipStatus;\n"
+    "static int32_t read_flip_status(int32_t h, VoFlipStatus *st) { (void)h; memset(st, 0, sizeof(*st)); return 0; }\n"
+    "static int32_t sceVideoOutUnregisterBuffers(int32_t h, int32_t idx) { (void)h; (void)idx; return 0; }\n"
+    "static int32_t raw_sceVideoOutSubmitFlip(int32_t h, int32_t idx, uint32_t mode, int64_t arg) { (void)h; (void)idx; (void)mode; (void)arg; return 0; }\n"
+)
+
+
+def host_text(full_c: str) -> str:
+    """The assembled C for the host: Orbis `long` is 64-bit (LLP64 host), own_alloc.h goes in where the harness wants it
+    (its overflow line counts instead of STAGE). Also used by the canvas suites (test_canvas_lowmem / _lite, late60)."""
+    full_c = re.sub(r"\b(0x[0-9a-fA-F]+)L\b", r"\1LL", full_c)
+    full_c = re.sub(r"\b(\d+)L\b", r"\1LL", full_c)
+    full_c = full_c.replace("unsigned long long", "uint64_t").replace("long long", "int64_t").replace("unsigned long", "uint64_t")
+    full_c = re.sub(r"\blong\b", "int64_t", full_c)
+    full_c = re.sub(r'#define OWN_ALLOC_ON_OVERFLOW\(\)\s*STAGE\([^\n]*\n', '', full_c)
+    return full_c.replace('#include "own_alloc.h"', REAL_OWN_ALLOC_C).replace("__REAL_OWN_ALLOC__", REAL_OWN_ALLOC_C)
 
 
 def main() -> None:
@@ -1983,7 +2879,6 @@ def main() -> None:
         HARNESS_C
         + "\n/* The existing trace corpus exercises the legacy allocator. */\n"
         + "static int g_canvas_mode, g_is_neo;\n"
-        + "static int g_classic_lean;   /* classic_lean (test_classic_lean): flag absent here */\n"
         + "static unsigned g_t_dfmt = 10;\n"
         # 9b2 sc 3: the work block stays (canvas frame on the GPU in the real plugin)
         + "static int g_sim_release_blocked;\n"
@@ -1995,12 +2890,7 @@ def main() -> None:
         + "    return g_sim_release_blocked;\n"
         + "}\n"
         + "static void canvas_forget_pool(void) {}\n"
-        + "/* scanout_share (SCANOUT-b, tested in test_scanout_share / test_auto_canvas): nothing learned here */\n"
-        + "static int g_ss_memo_boot __attribute__((unused)), g_ss_scan_short __attribute__((unused));\n"
-        + "static int ss_on_refuse(const char *w) { (void)w; return 0; }\n"
-        # vo_submit_flip_raw (main.c, wraps the raw VideoOut call + RAWSUB timing from rawsub_stat.h): stubbed to the raw call
-        + "static int32_t raw_sceVideoOutSubmitFlip(int32_t h, int32_t idx, uint32_t mode, int64_t arg);\n"
-        + "static int32_t vo_submit_flip_raw(int32_t h, int32_t idx, uint32_t mode, int64_t arg) { return raw_sceVideoOutSubmitFlip(h, idx, mode, arg); }\n"
+        + SIDE_STUBS
         + "#define CV_POOL_BYTES 0u\n#define CV_CTL_BYTES 0u\n#define CV_LIMIT (37u << 20)\n"
         + "\n"
         + LIVE_TENBIT   # canvas_10bit gate (cv_dfmt_ok) used by safe_try_activate
@@ -2009,10 +2899,14 @@ def main() -> None:
         + "\n"
         + HOOKS_VMAP
         + "\n"
-        + "static int g_cv_np = 0;   /* np_slim: scan_margin and the 64 KB np720 scanout, no netpool here */\n"
+        + MAIN_MID1080
+        + "\n"
         + MAIN_ALLOC_PART1
         + "\n"
         + HOOKS_CORE
+        + "\n"
+        + SIM_BATCH
+        + HOOKS_BATCH
         + "\n"
         + HOOKS_VQUERY
         + "\n"
@@ -2022,11 +2916,7 @@ def main() -> None:
         + "\n"
         + TESTS_MAIN_C
     )
-    full_c = re.sub(r"\b(0x[0-9a-fA-F]+)L\b", r"\1LL", full_c)
-    full_c = re.sub(r"\b(\d+)L\b", r"\1LL", full_c)
-    full_c = full_c.replace("unsigned long long", "uint64_t").replace("long long", "int64_t").replace("unsigned long", "uint64_t")
-    full_c = re.sub(r"\blong\b", "int64_t", full_c)
-    source.write_text(full_c, encoding="utf-8")
+    source.write_text(host_text(full_c), encoding="utf-8")
     llvm = pathlib.Path(cfg["llvm_bin"])
     clang_exe = llvm / "clang.exe"
     if clang_exe.exists():

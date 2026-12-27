@@ -1,6 +1,7 @@
 // VCFG launcher: model, screens and input. Freestanding like ui.c (the platform layer does all IO).
 #pragma once
 #include "ui.h"
+#include "dev_verdict.h"
 
 enum { ENGINE_NEW, ENGINE_CLASSIC, ENGINE_CLASSIC_BB, ENGINE_CLASSIC_ALT };
 // Engine choice per game in the app: AUTO = the table / verified default, CLASSIC (vcfg_classic24t8.prx),
@@ -10,13 +11,20 @@ enum { SEL_AUTO, SEL_CLASSIC, SEL_ALT, SEL_NEW, SEL_COUNT };
 // 2-BUFFER = force present copy + virtual flip queue (two_buffer=1, present_copy=1), STANDARD = force standard mid buffers (present_copy=2).
 enum { BUF_AUTO, BUF_2BUF, BUF_STD, BUF_COUNT };
 enum { TAB_GAMES, TAB_DEFAULTS, TAB_OVERLAY, TAB_INSTALL, TAB_DEV, TAB_BETA, TAB_COUNT };
-enum { DIAG_NONE, DIAG_OK, DIAG_OOM_BOOT, DIAG_REG_CONFLICT, DIAG_2BUF_NEEDED, DIAG_FLIP_STALL, DIAG_BOOT_EARLY, DIAG_INERT };
-// crash-like findings only: DIAG_INERT (FG off on purpose, game fine) and DIAG_NONE / DIAG_OK are not crashes
-static inline int diag_is_crash(int k) { return k >= DIAG_OOM_BOOT && k != DIAG_INERT; }
+enum { DIAG_NONE, DIAG_OK, DIAG_OOM_BOOT, DIAG_REG_CONFLICT, DIAG_2BUF_NEEDED, DIAG_FLIP_STALL, DIAG_BOOT_EARLY, DIAG_INERT, DIAG_GPU_HEADROOM };
 
-// preset 0 quality 1 fast; overlay 0..8; b30 / shq = classic engine below30 / shallow_queue (0 / 1)
-typedef struct { int fg, preset, sharp, enhance, overlay, b30, shq; } Settings;
-#define SETTINGS_DEFAULT ((Settings){ 1, 0, 40, 1, 0, 0, 0 })
+// preset 0 quality 1 fast; overlay 0..8; b30 / shq = classic engine below30 / shallow_queue (0 / 1);
+// fg_ver 1 L3 (default; 0 of older files, 'AUTO', is the same) / 2 2.37; target_hz 60 / 100 / 120 (applied in game only); fg_mult 2 / 3 / 4, 5 AUTO (the plugin's FG_MULT_AUTO)
+#define MULT_AUTO 5
+typedef struct { int fg, preset, sharp, enhance, overlay, b30, shq, fg_ver, target_hz, fg_mult; } Settings;
+#define SETTINGS_DEFAULT ((Settings){ 1, 0, 40, 1, 0, 0, 0, 1, 60, 2 })
+
+// Rows of the in-game menu the app shows per game (config-<TITLE>.ini, the plugin's keys and defaults): render_mode 0 off, 1 quality .. 4 ultra
+// perf.; uncap_auto; upscaler 1 sharp / 0 soft; hud_protect; cv_gv (the vectors of L3); force_fg. FPS lock is DevCfg.fps_lock. changed: OPT_* of
+// the rows moved here since the last save. Only those are written, so a value set in the running game is never put back.
+enum { OPTB_LOCK = 1, OPTB_RSCALE = 2, OPTB_UNCAP = 4, OPTB_UPS = 8, OPTB_HUD = 16, OPTB_GV = 32, OPTB_FORCE = 64 };
+typedef struct { int rscale, uncap, ups, hud, gv, force; unsigned changed; } GameOpt;
+#define GAMEOPT_DEFAULT ((GameOpt){ 0, 0, 1, 1, 1, 0, 0u })
 
 typedef struct {
     int manual_mode;  // 0 = AUTO (ALGORITHM DECIDES), 1 = CUSTOM (MANUAL DEV OVERRIDE)
@@ -24,17 +32,18 @@ typedef struct {
     int reg_mode;     // 0 AUTO (EXTEND+RELOC), 1 TOP GROUP (16-N), 2 DEFERRED (FRAME 120)
     int pace_order;   // 0 AUTO, 1 PRE-SUBMIT, 2 POST-SUBMIT, 3 TIMER (PAIR)
     int post_mid;     // 0 AUTO, 1 MID ONLY, 2 MID + REAL
-    int fps_lock;     // 0 = 30 FPS (default), 1 = 20 FPS, 2 = 60 FPS, 3 = UNLOCKED
+    int fps_lock;     // 0 = 60 FPS (default), 1 = 20 FPS, then steps of 5 up to 8 = 55 FPS (main.c k_dev_locks)
     int tile_mode;    // 0 = AUTO, 1..6 = IDX 10, 14, 13, 9, 12, 11
-    int safe_state;   // read from safe-<TITLE>.state: 0 EARLY, 1 DEFERRED, 2 PASSIVE
+    int safe_state;   // safe-<TITLE>.state as it is now: 0 none, 1 DEFERRED (late start), 2 PASSIVE (FG paused)
     int has_adapt;    // 1 if adapt-<TITLE>.ini exists
-    int has_crash;    // 1 if crash-<TITLE>.txt exists
+    int has_crash;    // 1 if crash-<TITLE>.txt exists and no later good start superseded it (the last start crashed)
     int reg_deferred; // 1 if regdefer-<TITLE> exists: the plugin found no room for the early display buffers and took the late path
     int diag_kind;    // DIAG_* analyzed from crash / boot / trace / safe files
     int rec_row;      // 1..7 primary Dev Mode row recommended (0 = none)
     int rec_mask;     // bitmask (1<<1 .. 1<<7) of rows differing from Advisor target recipe
     int rec_applied;  // 1 if current settings already match the full Advisor target recipe
-    int had_watchdog; // sticky safe_state > 0 seen in this launcher session
+    int dv_state;     // DV_* from dev_verdict(): crash / calm hint / new version, try again
+    int can_retry;    // 1 when R3 RETRY has something to forget
     int rec_manual;   // target manual_mode (0 = AUTO, 1 = CUSTOM)
     int rec_eng_sel;  // target SEL_*
     int rec_buf_sel;  // target BUF_*
@@ -53,6 +62,26 @@ typedef struct {
     int n_tail;
 } DevCfg;
 
+// Game.testing / Supported.testing: why a title gets no plugin line. 0 = supported.
+enum { TESTING_NONE = 0, TESTING_UNSTABLE = 1, TESTING_NO_MEMORY = 2 };
+
+// VCFG_DM_DIAG (compile-time, off by default, build_all.sh --dm-diag): the TESTING_NO_MEMORY titles get the normal classic
+// plugin line and the memprobe flag file, only to record how much DirectMemory the game leaves unmapped. This is the one
+// place that knows the switch; the rest of the launcher asks these helpers.
+#ifdef VCFG_DM_DIAG
+#define DM_DIAG 1
+#else
+#define DM_DIAG 0
+#endif
+static inline int testing_blocks(int t) { return t && !(DM_DIAG && t == TESTING_NO_MEMORY); }   // no plugin line, FG forced off
+static inline int fg_locked(int t) { return DM_DIAG && t == TESTING_NO_MEMORY; }                // FG stays on: the plugin must be mapped
+enum { NM_CARD, NM_SUB, NM_GUIDE };
+static inline const char *no_memory_text(int which)
+{
+    if (DM_DIAG) return which == NM_CARD ? "MEMORY TEST" : which == NM_SUB ? "RECORDS MEMORY ONLY" : "THIS TEST BUILD ONLY RECORDS MEMORY. THE GAME LEAVES NO ROOM FOR GENERATED FRAMES.";
+    return which == NM_CARD ? "NO FREE MEMORY" : which == NM_SUB ? "NATIVE, PLUGIN NOT LOADED" : "THIS GAME LEAVES NO MEMORY FOR GENERATED FRAMES.";
+}
+
 typedef struct {
     char id[12], title[64], version[16];   // version: APP_VER of the installed game (with its update)
     int engine, def_buf, installed, testing, experimental;   // experimental: not verified, plugin only when switched on
@@ -61,6 +90,8 @@ typedef struct {
     const uint8_t *icon; int iw, ih;           // RGBA8, may be 0
     Settings s;
     DevCfg dev;
+    GameOpt opt;                               // the rows of the game's own menu that have no default for all games
+    int menu_off;                              // FG is off but the plugin stays mapped: 1 = the game's own menu said so (it is the way back), 2 = a row of opt works without FG
 } Game;
 
 // The engine a game runs with: when manual_mode is 0, AUTO = the table entry.
@@ -110,6 +141,9 @@ static inline void game_set_pipe_preset(Game *g, int p)
     }
 }
 
+// The new engine keeps its settings in one vcfg.ini (its verified title); any other game uses config-<TITLE>.ini.
+static inline int uses_vcfg_ini(const Game *g) { return g->engine == ENGINE_NEW && game_engine(g) == ENGINE_NEW; }
+
 typedef struct {
     Face logo, title, mono, num, big;
 } Fonts;
@@ -119,6 +153,7 @@ typedef struct {
     int tab, sel, detail, row;
     Settings defaults;
     int overlay_pos, overlay_detail, overlay_opacity;   // shared overlay style
+    int overlay_only;                                    // 1 = a game with FG off and its overlay on keeps the classic plugin for the counter only (issue #41)
     uint32_t menu_combo;                                 // in-game menu hotkey: pad button mask (overlay/menu_combo.h), preset or recorded, L3 + R3 by default
     int rec; uint32_t rec_prev, rec_peak;                // recording of the hotkey: Cross starts, Cross saves; buttons held last frame / largest set of the latest press
     char rec_msg[64];                                    // result of the last recording, shown next to the hotkey
@@ -133,7 +168,7 @@ typedef struct {
     char status[128];
     char log[6][96]; int nlog;
     int dirty;
-    int clean_armed;                                     // Install tab: R2 pressed once, a second R2 deletes every VCFG file
+    int clean_armed;                                     // Install tab: 1 R2, 2 SQUARE pressed once; the same button again deletes VCFG's files
     int turned_off;                                      // 1 while /data/bb_probe/vcfg_off exists (VCFG disabled until Cross on 04 PLUGIN)
     int beta_state;                                      // 0 idle, 1 sent OK, -1 send error
     char beta_msg[96];                                   // last BETA: send logs status line
@@ -157,15 +192,16 @@ typedef struct {
     char upd_prev_ver[32];                               // previous plugin version (for UI display)
     int  pro_try;                                        // PROTRY: 1 = "TRY ON PS4 PRO (EXPERIMENTAL)" (06 BETA, L2), pro_try=1 in config-<CUSA>.ini
     int  fg_path;                                        // ENGSEL: FG path 0 AUTO / 1 NEW / 2 CLASSIC 2.36 (06 BETA, R2), fg_path=N in config-<CUSA>.ini
+    int  opacity_dirty;                                  // F9: 1 only after global Opacity row edited; preserves per-title menu_opacity otherwise
     char console_id[12];                                 // VCFGID: anonymous console id from /data/vcfg_cid, uppercase hex 8, shown in the header
 } App;
 
 enum { ACT_NONE, ACT_SAVE_EXIT, ACT_INSTALL, ACT_REMOVE, ACT_SAVE, ACT_DEBUG, ACT_REPORT, ACT_CLEAN, ACT_RESET_DEV, ACT_LAUNCH, ACT_APPLY_ADVICE, ACT_TELEMETRY_TOGGLE, ACT_BETA_SEND,
        ACT_UPDATE_CHECK, ACT_UPDATE_INSTALL, ACT_UPDATE_DECLINE, ACT_UPDATE_NEVER, ACT_UPDATE_TOGGLE_NEVER, ACT_UPDATE_ROLLBACK,
-       ACT_PRO_TRY_TOGGLE, ACT_UPDATE_HEALTH_KEEP, ACT_FG_PATH_CYCLE };
+       ACT_PRO_TRY_TOGGLE, ACT_UPDATE_HEALTH_KEEP, ACT_FG_PATH_CYCLE, ACT_RETRY_GAME };
 enum { PAD_UP = 0x10, PAD_RIGHT = 0x20, PAD_DOWN = 0x40, PAD_LEFT = 0x80, PAD_OPTIONS = 0x08,
        PAD_TRIANGLE = 0x1000, PAD_CIRCLE = 0x2000, PAD_CROSS = 0x4000, PAD_SQUARE = 0x8000,
-       PAD_L1 = 0x400, PAD_R1 = 0x800, PAD_L2 = 0x100, PAD_R2 = 0x200 };
+       PAD_L1 = 0x400, PAD_R1 = 0x800, PAD_L2 = 0x100, PAD_R2 = 0x200, PAD_R3 = 0x04 };
 
 void app_draw(Canvas *c, App *a);
 int  app_input(App *a, uint32_t pressed);      // edge-triggered buttons -> ACT_*

@@ -29,6 +29,7 @@ import tempfile
 import unittest
 
 import numpy as np
+import host_cc
 
 ROOT = pathlib.Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / "tools" / "bench"))
@@ -40,6 +41,12 @@ FGS8_LL = ROOT / "classic" / "shaders" / "fgs8.ll"
 MF8_LL = ROOT / "classic" / "shaders" / "mf8.ll"
 WARP8_LL = ROOT / "classic" / "shaders" / "warp8.ll"
 LLC = pathlib.Path("/usr/bin/llc-22")
+OBJDUMP = "/usr/bin/llvm-objdump-22"
+_cfg = ROOT / "config.json"
+if not LLC.exists() and _cfg.exists():
+    import json
+    _c = json.loads(_cfg.read_text(encoding="utf-8"))
+    LLC, OBJDUMP = pathlib.Path(_c["llc_gfx700"]), str(pathlib.Path(_c["llvm_bin"]) / "llvm-objdump.exe")
 
 SEQ5_DIR = pathlib.Path(
     "/home/melnikoff/vcfg-pipeline/runtime/research/owner-seq5-clouds/bench_CUSA08519_00000003cf4253c9"
@@ -197,7 +204,7 @@ int32_t c_sad_u8(int32_t a, int32_t b, int32_t acc) {
     return s;
 }
 
-void run_fgs8_kernel(
+@EXPORT@void run_fgs8_kernel(
     uint8_t *l2p, uint8_t *l2c, uint8_t *v3_buf, uint8_t *v2_buf,
     uint8_t *misc_buf, uint8_t *s2_buf, uint8_t *gk_buf, uint32_t flags
 ) {
@@ -231,9 +238,9 @@ void run_fgs8_kernel(
     c_p = td_path / "driver.c"
     so_p = td_path / "libfgs8.so"
     ll_p.write_text("\n".join(lines) + "\n" + ir_stubs, encoding="utf-8")
-    c_p.write_text(c_src, encoding="utf-8")
+    c_p.write_text(c_src.replace("@EXPORT@", host_cc.EXPORT), encoding="utf-8")
     subprocess.check_call(
-        [clang_bin, "-O2", "-fPIC", "-shared", "-Wno-override-module", str(ll_p), str(c_p), "-lm", "-o", str(so_p)]
+        host_cc.cmd("-O2", "-fPIC", "-shared", "-Wno-override-module", str(ll_p), str(c_p), "-lm", "-o", str(so_p), cc=clang_bin)
     )
     lib = ctypes.CDLL(str(so_p))
     lib.run_fgs8_kernel.argtypes = [
@@ -365,7 +372,7 @@ def _compile_shader_stats(ll_path: pathlib.Path) -> dict[str, int]:
             ]
         )
         asm = sp_path.read_text(encoding="utf-8")
-        obj = subprocess.check_output(["/usr/bin/llvm-objdump-22", "-h", str(op_path)], text=True)
+        obj = subprocess.check_output([OBJDUMP, "-h", str(op_path)], text=True)
         vgprs = int(re.search(r"NumVgprs:\s*(\d+)", asm).group(1))
         sgprs = int(re.search(r"NumSgprs:\s*(\d+)", asm).group(1))
         scratch = int(re.search(r"ScratchSize:\s*(\d+)", asm).group(1))
@@ -504,7 +511,7 @@ def evaluate_candidate_independent_seq_metrics(seq_dir: pathlib.Path) -> dict[st
 class TestT6HeadHoleFix(unittest.TestCase):
     @classmethod
     def setUpClass(cls) -> None:
-        cls._td = tempfile.TemporaryDirectory()
+        cls._td = tempfile.TemporaryDirectory(ignore_cleanup_errors=True)
         cls.td_path = pathlib.Path(cls._td.name)
         cls.run_fgs8_ll = staticmethod(_compile_fgs8_ll_runner(FGS8_LL.read_text(encoding="utf-8"), cls.td_path))
 
@@ -689,8 +696,8 @@ class TestT6HeadHoleFix(unittest.TestCase):
         self.assertIn(mf8_st["vgprs"], (60, 61), f"mf8 VGPRs unexpected: {mf8_st}")
         self.assertEqual(mf8_st["scratch"], 0, f"mf8 scratch non-zero: {mf8_st}")
 
-        self.assertIn(warp8_st["dwords"], (2840, 2847, 2955), f"warp8 dwords unexpected: {warp8_st}")
-        self.assertEqual(warp8_st["vgprs"], 61, f"warp8 VGPRs must match 2d032b1 (61): {warp8_st}")
+        self.assertIn(warp8_st["dwords"], (2858,), f"warp8 dwords unexpected: {warp8_st}")
+        self.assertEqual(warp8_st["vgprs"], 63, f"warp8 VGPRs must match 2bc964e (1080p mid; 61 before it): {warp8_st}")
         self.assertEqual(warp8_st["scratch"], 0, f"warp8 scratch non-zero: {warp8_st}")
 
     @unittest.skipUnless(SEQ5_DIR.exists() and SEQ4_DIR.exists(), "seq5/seq4 captures not present")

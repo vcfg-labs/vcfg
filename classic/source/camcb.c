@@ -1,6 +1,6 @@
 // Camera constant-buffer (CB / SRT) observation, ViewProj detection, double-precision homography reprojection,
 // sparse-grid photometric trust evaluation, and gvcache 'cam' entry formatting/parsing.
-// Pure C (7-bit ASCII, no libm / stdlib / Orbis SDK dependencies; plugin builds without -O, see gvfit.c).
+// Pure C (7-bit ASCII, no libm / stdlib / Orbis SDK dependencies; built with -O2, see classic/build.ps1).
 // License: MIT / project own code.
 #include "camcb.h"
 #include <stdio.h>
@@ -1483,6 +1483,7 @@ uint32_t cam_vec_mode(const char *b)
     if (!b) return 1u;
     while (*b == ' ' || *b == '\t' || *b == '\r' || *b == '\n') b++;
     if (b[0] == '0' || ((b[0] == 'o' || b[0] == 'O') && (b[1] == 'f' || b[1] == 'F'))) return 0u;
+    if (!b[0]) return 1u;   // empty: b[1] would be past the end
     int end = !b[1] || b[1] == ' ' || b[1] == '\t' || b[1] == '\r' || b[1] == '\n' || b[1] == ',';
     if (end && (b[0] == '2' || b[0] == '3' || b[0] == '5')) return (uint32_t)(b[0] - '0');
     return 1u;

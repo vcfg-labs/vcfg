@@ -9,12 +9,18 @@
 #define PRO_TRY_FILE "/data/bb_probe/pro_try"
 
 // Watchdog thresholds for pro_try (classic 2.36 late-alloc conservative path on PS4 Pro)
-#define PRO_WD_LUMA_MIN       518400u // mean L3 luma >= 16/255 across 240x135 = 32,400 pixels -> clearly lit input (a dark scene at ~4/255 can legitimately give 16 zero mid samples)
+#define PRO_WD_LUMA_MIN       1296000u // mean L3 luma >= 40/255 across 240x135 = 32,400 pixels -> clearly lit input (dim loading screens with a small logo, mean ~18/255, can legitimately give 16 zero mid samples)
 #define PRO_WD_BLACK_CONSEC   30u     // consecutive non-black-input + all-zero-output FG frames -> trip black_frame
+#define PRO_WD_BLACK_CONSEC_GOOD 150u // same, but once healthy frames were seen: a later loading screen/fade must not trip on a short blip
+#define PRO_WD_SRC_NZ_MIN     8u      // of PRO_WD_SAMPLES source L3 probes at least this many must be non-zero (source really lit at the probed pixels)
 #define PRO_WD_ALLZERO_CONSEC 600u    // ~20 s continuously all-zero with 0 healthy frames ever seen -> trip black_allzero
-#define PRO_WD_HANG_CONSEC    10u     // consecutive FG frames whose previous GPU slot did not finish -> trip gpu_timeout
+#define PRO_WD_HANG_CONSEC    10u     // legacy pro_wd_step(completed=0) count; prodiag_wd_poll uses pro_wd_pending_check instead
+#define PRO_WD_HANG_US        500000u // a submit's label must stay unwritten this long (wall time) before a miss counts toward a hang
+#define PRO_WD_HANG_STALE     3u      // stale (>= PRO_WD_HANG_US) unwritten checks in a row -> trip gpu_timeout
 #define PRO_WD_GOOD_CLEAR     180u    // healthy non-black FG frames before clearing the pre-armed startup strike
 #define PRO_WD_SAMPLES        16u     // scattered pixel probes across our own mid buffer (64 bytes read)
+#define PRO_WD_CONFIRM_SAMPLES 256u   // second look before a frame counts as black: a logo or line art on black can miss all 16 probes
+#define PRO_WD_CONFIRM_NZ_MIN 8u      // of those, fewer non-zero ones is still black (our own FPS counter must not vouch for the frame)
 
 enum {
     PRO_WD_NONE         = 0,
@@ -251,15 +257,11 @@ static inline void pro_mem_forecast(size_t dm64, size_t dm2m, size_t flex, uint3
     }
 }
 
-static inline uint32_t pro_wd_sample_mid(const volatile uint32_t *base, size_t bytes, uint32_t dfmt)
+static inline uint32_t pro_wd_sample_step(const volatile uint32_t *base, size_t words, uint32_t dfmt, size_t step, uint32_t count)
 {
-    if (!base || bytes < 64u) return 0u;
-    size_t words = bytes >> 2;
-    size_t step = words / (PRO_WD_SAMPLES + 1u);
-    if (step == 0u) step = 1u;
     uint32_t mask = (dfmt == 9u) ? 0x3FFFFFFFu : 0x00FFFFFFu;
     uint32_t nz = 0u;
-    for (uint32_t i = 1u; i <= PRO_WD_SAMPLES; i++) {
+    for (uint32_t i = 1u; i <= count; i++) {
         size_t idx = (size_t)i * step;
         if (idx >= words) break;
         if ((base[idx] & mask) != 0u) nz++;
@@ -267,7 +269,70 @@ static inline uint32_t pro_wd_sample_mid(const volatile uint32_t *base, size_t b
     return nz;
 }
 
-static inline int pro_wd_step(ProWdState *w, int completed, uint32_t input_luma, uint32_t mid_nz)
+static inline uint32_t pro_wd_sample_mid(const volatile uint32_t *base, size_t bytes, uint32_t dfmt)
+{
+    if (!base || bytes < 64u) return 0u;
+    size_t words = bytes >> 2;
+    size_t step = words / (PRO_WD_SAMPLES + 1u);
+    return pro_wd_sample_step(base, words, dfmt, step ? step : 1u, PRO_WD_SAMPLES);
+}
+
+static inline int pro_wd_input_lit(uint32_t input_luma, uint32_t src_nz)
+{
+    return input_luma >= PRO_WD_LUMA_MIN && src_nz >= PRO_WD_SRC_NZ_MIN;
+}
+
+// Lit input and 16 black probes: the denser look that decides. Returns 0 when the frame really is black.
+// The step is odd, so the probes do not stay in one column of a tile.
+static inline uint32_t pro_wd_confirm_mid(const volatile uint32_t *base, size_t bytes, uint32_t dfmt)
+{
+    if (!base || bytes < 64u) return 0u;
+    size_t words = bytes >> 2;
+    size_t step = (words / (PRO_WD_CONFIRM_SAMPLES + 1u)) | 1u;
+    uint32_t nz = pro_wd_sample_step(base, words, dfmt, step, PRO_WD_CONFIRM_SAMPLES);
+    return nz >= PRO_WD_CONFIRM_NZ_MIN ? nz : 0u;
+}
+
+// Same sparse positions in our own 8-bit L3 luma plane (g_work; never the game's buffers); returns the non-zero count.
+static inline uint32_t pro_wd_sample_src(const volatile uint8_t *l3, size_t bytes)
+{
+    if (!l3 || bytes < PRO_WD_SAMPLES + 1u) return 0u;
+    size_t step = bytes / (PRO_WD_SAMPLES + 1u);
+    uint32_t nz = 0u;
+    for (uint32_t i = 1u; i <= PRO_WD_SAMPLES; i++)
+        if (l3[(size_t)i * step] != 0u) nz++;
+    return nz;
+}
+
+// Pending-submit hang check: a label that is merely late (a frame or two at ~100% GPU budget) is not a hang.
+// done: credit (reset the stale count). Not done: counts only once the submit is >= PRO_WD_HANG_US old (wall time).
+static inline int pro_wd_pending_check(ProWdState *w, int done, uint64_t age_us)
+{
+    if (!w || w->tripped) return PRO_WD_NONE;
+    if (done) { w->hang_consec = 0u; return PRO_WD_NONE; }
+    if (age_us < PRO_WD_HANG_US) return PRO_WD_NONE;
+    if (++w->hang_consec >= PRO_WD_HANG_STALE) {
+        w->tripped = 1;
+        return PRO_WD_TRIP_HANG;
+    }
+    return PRO_WD_NONE;
+}
+
+// Late-but-done submit (its mid buffer / L3 planes may already be overwritten by a newer submit, so no black sampling):
+// credit it as a good frame so PRO_WD_GOOD_CLEAR can still clear the startup strike under steady 1-frame lateness.
+static inline int pro_wd_late_good(ProWdState *w)
+{
+    if (!w || w->tripped) return PRO_WD_NONE;
+    w->hang_consec = 0u;
+    w->good_frames++;
+    if (!w->armed_cleared && w->good_frames >= PRO_WD_GOOD_CLEAR) {
+        w->armed_cleared = 1u;
+        return PRO_WD_CLEAR_ARMED;
+    }
+    return PRO_WD_NONE;
+}
+
+static inline int pro_wd_step(ProWdState *w, int completed, uint32_t input_luma, uint32_t src_nz, uint32_t mid_nz)
 {
     if (!w || w->tripped) return PRO_WD_NONE;
     if (!completed) {
@@ -290,10 +355,11 @@ static inline int pro_wd_step(ProWdState *w, int completed, uint32_t input_luma,
         }
         return PRO_WD_NONE;
     }
-    if (input_luma >= PRO_WD_LUMA_MIN) {
+    if (pro_wd_input_lit(input_luma, src_nz)) {
         w->black_consec++;
         w->allzero_consec = 0u;
-        if (w->black_consec >= PRO_WD_BLACK_CONSEC) {
+        uint32_t need = (w->ever_good || w->armed_cleared) ? PRO_WD_BLACK_CONSEC_GOOD : PRO_WD_BLACK_CONSEC;
+        if (w->black_consec >= need) {
             w->tripped = 1;
             return PRO_WD_TRIP_BLACK;
         }

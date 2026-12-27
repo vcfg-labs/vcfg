@@ -19,15 +19,24 @@ zp_rearm, gv_zfg_target / gv_zfg_invalid, mv_confirmed_holding) and the real can
     (mv_confirmed_holding 0, target kept); 30 plausible frames or another generation end it; MSAA geometry not picked.
  E. CUSA08519: a seeded depth failing in each of its 12 menu seeds (one per 10 s, 120 s) is never counted; the file,
     the velocity and the depth stay, LOCK holds once gameplay starts (before: file dropped at the 5th failure).
+ H. rev22 round 4, the whole real gv.c (driver of test_searchmode: PM4 frames -> gv_rewrite -> gv_io_tick); each case is
+    its own run of the driver:
+    locked: LOCKED at 1080p, 600 frames / 20 s, the last 10 s a menu without the scene depth: no scan starts, the
+            target, its generation and 'proven' stay.
+    tsharp: a complete scan where the game binds the same 1920x1080 depth through a T# with another pitch / tile: kept.
+    drs:    another size in each of 3 complete scans: dropped once and not taken again (scanner, gvcache) until two
+            scans in a row show the same size; two scans with one new size take it in place.
 """
 import pathlib
 import re
+import shutil
 import subprocess
 import sys
 
 HERE = pathlib.Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
 import test_gvcache as tg  # noqa: E402  (harness, LLVM paths, gv.c slicers)
+import test_searchmode as sm  # noqa: E402  (driver around the whole gv.c)
 
 CL = (tg.SRC / "canvas_live.h").read_text(encoding="utf-8")
 OUT = tg.ROOT / "build" / "tests" / "depthflap"
@@ -45,8 +54,8 @@ def cl_fn(name: str) -> str:
 
 
 def cl_defines() -> str:
-    out = [ln for ln in CL.splitlines() if re.match(r"#define CV_Z_(BAD_NEW|PROVEN|BAD_PROVEN|STALE|FRESH)\b", ln)]
-    assert len(out) == 5, "CV_Z_* hysteresis / stale constants not in canvas_live.h (DEPTHFIX-b not applied)"
+    out = [ln for ln in CL.splitlines() if re.match(r"#define CV_Z_(BAD_NEW|PROVEN|STALE|FRESH)\b", ln)]
+    assert len(out) == 4, "CV_Z_* hysteresis / stale constants not in canvas_live.h (DEPTHFIX-b not applied)"
     return ("\n".join(out) + "\nstatic uint32_t cv_zbad, cv_zgood_gen, cv_zbad_gen = 0xffffffffu;\n"
             "static uint32_t cv_zstale, cv_zfresh, cv_zstale_gen = 0xffffffffu;\n")
 
@@ -57,7 +66,7 @@ MAIN = r"""
 static void session(const char *title, const char *ver)
 {
     memset((void *)&V, 0, sizeof(V)); memset((void *)&Z, 0, sizeof(Z)); memset(&GC, 0, sizeof(GC));
-    memset(&ZC, 0, sizeof(ZC)); memset(&ZP, 0, sizeof(ZP)); memset(ZR, 0, sizeof(ZR)); g_zr_next = 0;
+    memset(&ZP, 0, sizeof(ZP)); memset(ZR, 0, sizeof(ZR)); g_zr_next = 0;
     memset(g_mvc, 0, sizeof(g_mvc)); g_mvc_n = 0;
     memset(g_mvban, 0, sizeof(g_mvban)); g_mvban_req = 0;
     g_gvc_req = 0; g_gvc_vgood = g_gvc_zgood = 0; g_taa_depth = 0;
@@ -86,13 +95,13 @@ int main(void)
     ASSERT(!drop);                                   /* before: dropped at frame 30 of the menu */
     ASSERT(cv_zcheck(1, 2u) == 0);                   /* gameplay again: the run is over */
     for (int i = 1; i <= 900 && !drop; i++) if ((drop = cv_zcheck(0, 2u)) != 0) at = (uint32_t)i;
-    ASSERT(drop == 900u && at == 900u);                     /* proven: only a 30 s run drops it */
+    ASSERT(drop == 0u);                                      /* 3e86c653: proven depth never dropped by cv_zcheck (stale handles it) */
     drop = 0;
     for (int i = 1; i <= 30 && !drop; i++) if (cv_zcheck(0, 4u)) { drop = 1; at = (uint32_t)i; }
     ASSERT(drop && at == 30u);                       /* a new generation (new / seeded target): 30 as before */
     for (int i = 0; i < 29; i++) ASSERT(cv_zcheck(1, 6u) == 0);
     for (int i = 1; i <= 30; i++) { uint32_t r = cv_zcheck(0, 6u); ASSERT(i < 30 ? r == 0 : r == 30u); }
-    printf("A canvas: proven target (>= 30 plausible) kept through a 60-frame menu, dropped after 900; new target after 30\n");
+    printf("A canvas: proven target (>= 30 plausible) kept through 60- and 900-frame runs (3e86c653); new target after 30\n");
 
     /* B. reversed Z from a menu frame; not taken; decided once */
     tg_reset_fs();
@@ -182,8 +191,6 @@ int main(void)
     ASSERT(GC.v.ok && GC.z.ok && V.ok && V.seeded && strstr(fs_get(F08519), "\nz 08a2710000 "));
     sim_now += 11000000u; tick(1);                   /* gameplay: the depth seeded again within 10 s */
     ASSERT(Z.ok && Z.seeded && Z.zrev == 1);
-    __atomic_store_n(&V.c_gen, V.gen, __ATOMIC_RELEASE);
-    V.c_good0 = g_gvc_vgood;
     for (int i = 0; i < 30; i++) { gv_mvfg_good(); gv_zfg_good(); }
     tick(1);
     ASSERT(mv_confirmed_holding() == 1);             /* LOCK right away, with the cached targets */
@@ -203,8 +210,6 @@ int main(void)
     tg_reset_fs(); fs_put(F08519, both);
     session("CUSA08519", "01.32");
     tick(1);
-    __atomic_store_n(&V.c_gen, V.gen, __ATOMIC_RELEASE);
-    V.c_good0 = g_gvc_vgood;
     for (int i = 0; i < 30; i++) { gv_mvfg_good(); gv_zfg_good(); }
     tick(1);
     ASSERT(mv_confirmed_holding() == 1 && !z_stale_now());
@@ -218,10 +223,269 @@ int main(void)
     ASSERT(!z_stale_now() && mv_confirmed_holding() == 1);
     printf("F stale: proven target implausible 90 frames -> rescan allowed (target kept), 30 plausible end it; "
            "another generation clears it; MSAA geometry pass not picked\n");
+    /* G. A.7: DRS 2-scan hysteresis, exact-match priority (no flap), CV_Z_PROVEN kept (Z.gen unchanged),
+       and format/tile/MSAA mismatch drop */
+    log_clear();
+    Z.ok = 1; Z.id = 1; Z.addr = 0x8a2710000ull; Z.w = 1920u; Z.h = 1080u; Z.zrev = 1;
+    Z.d.depth = 1; Z.d.fmt = 3u; Z.d.pitch = 1920u; Z.d.tile = 0u; Z.id_miss = 1u;
+    Z.drs_w = 0u; Z.drs_h = 0u; Z.drs_n = 0u;
+    uint32_t g0 = Z.gen, ds0 = Z.drs_seq;
+    for (int i = 0; i < 35; i++) ASSERT(cv_zcheck(1, g0) == 0);
+    ASSERT(cv_zgood_gen >= CV_Z_PROVEN);
+    pm4_frame_t df;
+    memset(&df, 0, sizeof(df));
+    df.nrt = 1u;
+    df.rt[0].base = Z.addr; df.rt[0].w = 1728u; df.rt[0].h = 972u;
+    df.rt[0].d = Z.d;
+    df.rt[0].zfunc[6] = 10u; /* GEQUAL z-tested draws */
+    /* 1st scan at 1728x972 must NOT resize yet */
+    gvz_check_identity(&df, 1);
+    ASSERT(Z.ok == 1 && Z.w == 1920u && Z.h == 1080u && Z.drs_n == 1u && Z.id_miss == 0u && Z.gen == g0 && Z.drs_seq == ds0);
+    ASSERT(!seen("DRS resized in place"));
+    /* 2nd consecutive scan at 1728x972 resizes via Z.drs_seq, keeps Z.gen (CV_Z_PROVEN stays intact), clears Z.id */
+    gvz_check_identity(&df, 1);
+    ASSERT(Z.ok == 1 && Z.id == 0 && Z.w == 1728u && Z.h == 972u && Z.id_miss == 0u && Z.gen == g0 && Z.drs_seq == ds0 + 2u);
+    ASSERT(cv_zcheck(0, Z.gen) == 0 && cv_zgood_gen >= CV_Z_PROVEN);
+    ASSERT(seen("DRS resized in place") && !seen("lost identity"));
+    /* Same-frame dual-size bind (1728x972 + 1280x720) must keep 1728x972 without resizing or flapping */
+    log_clear();
+    df.nrt = 2u;
+    df.rt[1] = df.rt[0]; df.rt[1].w = 1280u; df.rt[1].h = 720u;
+    gvz_check_identity(&df, 1);
+    gvz_check_identity(&df, 1);
+    ASSERT(Z.ok == 1 && Z.w == 1728u && Z.h == 972u && Z.drs_n == 0u && Z.gen == g0 && Z.drs_seq == ds0 + 2u);
+    ASSERT(!seen("DRS resized in place") && !seen("lost identity"));
+    /* Format mismatch at exact address drops identity */
+    log_clear();
+    df.nrt = 1u;
+    df.rt[0].d.fmt = 1u;
+    gvz_check_identity(&df, 1);
+    ASSERT(Z.ok == 0 && Z.id == 0 && seen("lost identity"));
+    /* MSAA mismatch at same address drops identity */
+    log_clear();
+    Z.ok = 1; Z.id = 1; Z.d.fmt = 3u; Z.w = 1728u; Z.h = 972u;
+    df.rt[0].d.fmt = 3u; df.rt[0].flags = PM4RT_MSAA;
+    gvz_check_identity(&df, 1);
+    ASSERT(Z.ok == 0 && Z.id == 0 && seen("lost identity"));
+    printf("G DRS resize: 2-scan hysteresis, exact-match dual-size safe, Z.gen/CV_Z_PROVEN kept, fmt/MSAA drop identity\n");
     printf("test_depthflap: all checks passed\n");
     return 0;
 }
 """
+
+# part H: after the helpers of test_searchmode's driver (memory, files, log, emit_*, reset_runtime)
+H_MAIN = r"""
+#define H_PITCH 2048u
+#define H_ALLOC 1152u
+static uint32_t h_dcb[8192], h_ndw;
+static uint32_t h_count(const char *s)
+{
+    uint32_t n = 0;
+    for (const char *p = g_log; (p = strstr(p, s)) != NULL; p++) n++;
+    return n;
+}
+/* one game frame: depth w x h (0 = none) in a 2048x1152 allocation + 16_16 FLOAT velocity, 140 GREATER draws, then a
+   colour pass that samples both; tpitch / ttile: the T# the depth is sampled through (0 = not sampled) */
+static void h_build(uint32_t w, uint32_t h, uint32_t tpitch, uint32_t ttile)
+{
+    uint32_t n = 0;
+    for (uint32_t s = 0x00Cu; s <= 0x014u; s += 8u) {   /* user data of the frame before: no T# */
+        emit_tsharp_sample(h_dcb, &n, s, 0u, 1u, 1u);
+        memset(h_dcb + n - 8u, 0, 8u * sizeof(uint32_t));
+    }
+    if (w) {
+        emit_ctx(h_dcb, &n, CTX_DB_Z_INFO, 3u);
+        emit_ctx(h_dcb, &n, CTX_DB_Z_READ_BASE, (uint32_t)(SIM_Z_ADDR >> 8));
+        emit_ctx(h_dcb, &n, CTX_DB_Z_WRITE_BASE, (uint32_t)(SIM_Z_ADDR >> 8));
+        emit_ctx(h_dcb, &n, CTX_DB_DEPTH_SIZE, (H_PITCH / 8u - 1u) | ((H_ALLOC / 8u - 1u) << 11));
+        emit_ctx(h_dcb, &n, CTX_DB_DEPTH_SIZE + 1u, H_PITCH * H_ALLOC / 64u - 1u);
+        emit_ctx(h_dcb, &n, CTX_PA_SC_SCREEN_SCISSOR_BR, w | (h << 16));
+        emit_ctx(h_dcb, &n, CTX_DB_DEPTH_CONTROL, (1u << 1) | (1u << 2) | (4u << 4));
+        emit_draws(h_dcb, &n, 70);
+        emit_cb0(h_dcb, &n, SIM_VEL_ADDR, 1920u, 1080u, 5u, 7u);
+        emit_draws(h_dcb, &n, 70);
+        emit_ctx(h_dcb, &n, CTX_DB_DEPTH_CONTROL, 0u);
+    }
+    emit_ctx(h_dcb, &n, CTX_PA_SC_SCREEN_SCISSOR_BR, 1920u | (1080u << 16));
+    emit_cb0(h_dcb, &n, SIM_COL_ADDR, 1920u, 1080u, 10u, 4u);
+    if (w) emit_tsharp_sample(h_dcb, &n, 0x00Cu, SIM_VEL_ADDR, 1920u, 1080u);
+    if (tpitch) {
+        emit_tsharp_sample(h_dcb, &n, 0x014u, SIM_Z_ADDR, w, h);
+        uint32_t *t = h_dcb + n - 8u;
+        t[1] = (t[1] & 0x3Fu) | (4u << 20) | (7u << 26);
+        t[3] = (9u << 28) | (ttile << 20);
+        t[4] = (tpitch - 1u) << 13;
+    }
+    emit_draws(h_dcb, &n, w ? 10 : 200);
+    ASSERT(n < 8192u);
+    h_ndw = n;
+}
+static void h_submit(void)
+{
+    void *od[GV_MAXE]; uint32_t os[GV_MAXE]; void *oc[GV_MAXE]; uint32_t ocs[GV_MAXE];
+    void *dcbs[1] = { h_dcb };
+    uint32_t szs[1] = { h_ndw * 4u };
+    gv_rewrite(1u, dcbs, szs, NULL, NULL, od, os, oc, ocs, 1);
+    gv_frame_end();
+}
+/* one complete scan of the frame, judged by the IO thread */
+static void h_scan(uint32_t w, uint32_t h, uint32_t tpitch, uint32_t ttile)
+{
+    uint32_t scans = P.scans;
+    h_build(w, h, tpitch, ttile);
+    g_now += 2500000u;
+    g_scan_state = 1;
+    h_submit();
+    ASSERT(g_scan_state == 2 && g_scan_rs.result <= 1 && !g_scan.abort && g_scan.draws >= GVW_GAME_DRAWS);
+    g_now += 10000u;
+    gv_io_tick();
+    ASSERT(P.scans == scans + 1u);
+}
+static int h_zread(uint32_t *w, uint32_t *h, uint32_t *gen)   /* what the canvas gets */
+{
+    uint32_t t[8], b; uint64_t a; int rev;
+    if (!gv_zfg_target(t, &a, &b, &rev, gen)) return 0;
+    ASSERT(a == SIM_Z_ADDR);
+    *w = (t[2] & 0x3FFFu) + 1u; *h = ((t[2] >> 14) & 0x3FFFu) + 1u;
+    return 1;
+}
+/* 1920x1080 depth found by a scan and proven by the canvas (30 plausible frames; it is then in gvcache too) */
+static void h_start(void)
+{
+    uint32_t w, h, gen;
+    reset_runtime("CUSA13323", "02.19", NULL, "CUSA13323\n", NULL);
+    ASSERT(g_zfg == 1 && g_mvfg == 1 && g_mvsearch == 1);
+    h_scan(1920u, 1080u, H_PITCH, 0u);
+    ASSERT(Z.ok == 1 && Z.addr == SIM_Z_ADDR && Z.w == 1920u && Z.h == 1080u && Z.d.pitch == H_PITCH && Z.d.tile == 0u);
+    g_now += 10000u; gv_io_tick();
+    ASSERT(h_zread(&w, &h, &gen) && w == 1920u && h == 1080u);
+    for (int i = 0; i < 30; i++) gv_zfg_good();
+    g_now += 10000u; gv_io_tick(); g_now += 10000u; gv_io_tick();
+    ASSERT(Z.id == 1 && ZP.ok && GC.z.ok && !gv_search_locked());
+}
+
+static void h_locked(void)
+{
+    uint32_t w, h, gen, bad = 0;
+    h_start();
+    ASSERT(V.ok == 1 && V.addr == SIM_VEL_ADDR);
+    for (int i = 0; i < 30; i++) { gv_mvfg_good(); gv_zfg_good(); }
+    g_now += 10000u; gv_io_tick();
+    ASSERT(gv_search_locked() == 1 && g_scan_state == 0);
+    uint32_t zgen = Z.gen, seq = Z.drs_seq, scans = P.scans, walked = R.walked;
+    log_clear();
+    for (int f = 0; f < 600; f++) {
+        if (f == 0) h_build(1920u, 1080u, H_PITCH, 0u);
+        if (f == 300) h_build(0u, 0u, 0u, 0u);       /* a menu / map: 200 draws, no scene depth */
+        h_submit();
+        if (h_zread(&w, &h, &gen) && f < 300) gv_zfg_good();
+        g_now += 33333u;
+        gv_io_tick();
+        if (g_scan_state != 0 && !bad++)
+            printf("locked: a scan was started %u ms after LOCKED (frame %d)\n", (unsigned)((f + 1) * 33333u / 1000u), f);
+    }
+    ASSERT(bad == 0);
+    ASSERT(gv_search_locked() == 1 && P.scans == scans && R.walked == walked);
+    ASSERT(Z.ok == 1 && Z.id == 1 && ZP.ok && Z.gen == zgen && Z.drs_seq == seq && Z.w == 1920u && Z.h == 1080u);
+    ASSERT(!log_seen("lost identity") && !log_seen("LOCKED -> SEARCH"));
+    printf("H locked: 600 frames / 20 s LOCKED (10 s of it a menu without the depth): no scan started, target and proven kept\n");
+}
+
+static void h_tsharp(void)
+{
+    static const uint32_t pt[3][2] = { { 6152u, 0u }, { H_PITCH, 14u }, { 6152u, 14u } };
+    for (int k = 0; k < 3; k++) {
+        uint32_t w, h, gen, tile = 0, pitch = 0;
+        h_start();
+        uint32_t zgen = Z.gen, seq = Z.drs_seq;
+        log_clear();
+        h_scan(1920u, 1080u, pt[k][0], pt[k][1]);
+        const pm4_rt_t *r = NULL;
+        for (uint32_t i = 0; i < g_scan.nrt; i++) if (g_scan.rt[i].base == SIM_Z_ADDR) r = &g_scan.rt[i];
+        ASSERT(r && r->w == 1920u && r->h == 1080u && r->d.pitch == H_PITCH && !(r->flags & PM4RT_MSAA));
+        ASSERT(pm4_rt_game_tsharp(r, &tile, &pitch) == 1 && pitch == pt[k][0] && tile == pt[k][1]);
+        ASSERT(!log_seen("lost identity"));
+        ASSERT(Z.ok == 1 && Z.id == 1 && Z.gen == zgen && Z.drs_seq == seq && Z.d.pitch == H_PITCH && Z.d.tile == 0u);
+        ASSERT(h_zread(&w, &h, &gen) && w == 1920u && h == 1080u && gen == zgen);
+    }
+    printf("H tsharp: T# pitch 6152 / tile 14 over the same 1920x1080 depth in one complete scan: target kept, same generation\n");
+}
+
+static void h_drs(void)
+{
+    static const uint32_t sz[5][2] = { { 1728u, 972u }, { 1600u, 900u }, { 1792u, 1008u }, { 1664u, 936u }, { 1536u, 864u } };
+    uint32_t w, h, gen;
+    h_start();
+    uint32_t zgen = Z.gen, lost = Z.lost;
+    log_clear();
+    for (int k = 0; k < 2; k++) {                    /* two sizes in two scans: nothing is decided yet */
+        h_scan(sz[k][0], sz[k][1], H_PITCH, 0u);
+        ASSERT(Z.ok == 1 && Z.gen == zgen && Z.w == 1920u && Z.h == 1080u && !log_seen("lost identity"));
+    }
+    h_scan(sz[2][0], sz[2][1], H_PITCH, 0u);         /* the third: dropped, not taken again by the same scan */
+    ASSERT(Z.ok == 0 && Z.id == 0 && !ZP.ok && Z.lost == lost + 1u && !h_zread(&w, &h, &gen));
+    for (int k = 3; k < 7; k++) {                    /* it goes on: the canvas stays without the depth */
+        h_scan(sz[k % 5][0], sz[k % 5][1], H_PITCH, 0u);
+        for (int i = 0; i < 100; i++) { g_now += 10000u; gv_io_tick(); ASSERT(!Z.ok && !h_zread(&w, &h, &gen)); }
+    }
+    ASSERT(Z.lost == lost + 1u && h_count("lost identity") == 1u);
+    ASSERT(h_count("lost identity (another size in each of 3 game scans)") == 1u);
+    h_scan(1472u, 828u, H_PITCH, 0u);                /* the size settles: taken in the second scan that shows it */
+    ASSERT(!Z.ok);
+    h_scan(1472u, 828u, H_PITCH, 0u);
+    ASSERT(Z.ok == 1 && Z.drs_n == 0u && h_zread(&w, &h, &gen) && w == 1472u && h == 828u);
+    /* two scans with one new size: resized in place, same generation (the rule before this case) */
+    h_start();
+    zgen = Z.gen;
+    uint32_t seq = Z.drs_seq;
+    log_clear();
+    h_scan(1728u, 972u, H_PITCH, 0u);
+    ASSERT(Z.ok == 1 && Z.w == 1920u && Z.gen == zgen && Z.drs_seq == seq);
+    h_scan(1728u, 972u, H_PITCH, 0u);
+    ASSERT(Z.ok == 1 && Z.w == 1728u && Z.h == 972u && Z.gen == zgen && Z.drs_seq == seq + 2u);
+    ASSERT(h_count("DRS resized in place") == 1u && !log_seen("lost identity"));
+    printf("H drs: another size in each of 3 scans -> dropped once, not taken again until two scans agree; one new size "
+           "in two scans -> resized in place\n");
+}
+
+int main(int argc, char **argv)
+{
+    if (argc > 1) snprintf(g_bb_dir, sizeof(g_bb_dir), "%s", argv[1]);
+    ASSERT(argc > 2);
+    g_host_lo1 = (uintptr_t)h_dcb; g_host_hi1 = g_host_lo1 + sizeof(h_dcb);
+    if (!strcmp(argv[2], "locked")) h_locked();
+    else if (!strcmp(argv[2], "tsharp")) h_tsharp();
+    else if (!strcmp(argv[2], "drs")) h_drs();
+    else ASSERT(0 && "unknown case");
+    return 0;
+}
+"""
+
+
+def part_h() -> None:
+    cut = "static void run_t5_r1("
+    assert sm.DRIVER_C.count(cut) == 1, "test_searchmode driver layout changed"
+    out = OUT / "locked"
+    (out / "inc").mkdir(parents=True, exist_ok=True)
+    (out / "inc" / "Common.h").write_text(sm.COMMON_H, encoding="utf-8")
+    src, bc = out / "driver.c", out / "driver.bc"
+    src.write_text(sm.DRIVER_C[:sm.DRIVER_C.index(cut)] + H_MAIN, encoding="utf-8")
+    # not sm.build_driver / invoke_driver: their 40 s limits fail on a busy machine
+    subprocess.run([str(tg.LLVM / "clang.exe"), "--target=x86_64-pc-windows-msvc", "-O1", "-fno-builtin", "-w",
+                    "-DGV_FIT=1", "-I", str(out / "inc"), "-I", str(tg.SRC), "-I", str(tg.ROOT / "overlay"),
+                    "-emit-llvm", "-c", str(src), "-o", str(bc)], check=True)
+    failed = []
+    for case in ("locked", "tsharp", "drs"):
+        bb = out / f"bb_{case}"
+        shutil.rmtree(bb, ignore_errors=True)   # gvcache / gvw files of the run before
+        bb.mkdir(parents=True)
+        r = subprocess.run([str(tg.LLVM / "lli.exe"), "--dlopen=msvcrt.dll", str(bc), str(bb), case],
+                           capture_output=True, text=True)
+        print(f"-- H {case}: exit {r.returncode}\n{r.stdout[-3000:].rstrip()}")
+        if r.returncode:
+            print(r.stderr[-2000:])
+            failed.append(case)
+    assert not failed, f"depthflap part H failed: {', '.join(failed)}"
 
 
 def main() -> None:
@@ -249,6 +513,8 @@ def main() -> None:
     if r.stderr:
         print(r.stderr[-3000:])
     assert r.returncode == 0, f"depthflap: exit {r.returncode}"
+    part_h()
+    print("test_depthflap: parts A-H passed")
 
 
 if __name__ == "__main__":

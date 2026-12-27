@@ -32,9 +32,16 @@ static int vq_active(void) { return (g_vq_on || g_ngame == 2 || g_runtime_2buf |
 static int32_t g_tb_last_p = -1, g_tb_last_g = -1, g_tb_last_vp = -1, g_tb_last_vg = -1;
 static uint32_t g_tb_exit_p[8], g_tb_exit_g[8], g_tb_exit_vp[8], g_tb_exit_vg[8], g_tb_virt_calls, g_tb_status_calls, g_tb_status_logged;
 static void tb_hist(uint32_t *h, int32_t v) { if (v >= 0) __atomic_add_fetch(&h[v > 7 ? 7 : v], 1u, __ATOMIC_RELAXED); }
+#if VCFG_DEV_REMOTE
+static void wm_flip(void);   // waitmap.h
+static void wm_status_poll(const void *ra);
+#endif
 // Called by the game's thread when it submits a frame: the last poll before it is the one that released the wait.
 static void tb_on_game_submit(void)
 {
+#if VCFG_DEV_REMOTE
+    wm_flip();
+#endif
     if (!g_status_hooked) return;
     tb_hist(g_tb_exit_p, __atomic_exchange_n(&g_tb_last_p, -1, __ATOMIC_RELAXED));
     tb_hist(g_tb_exit_g, __atomic_exchange_n(&g_tb_last_g, -1, __ATOMIC_RELAXED));
@@ -68,6 +75,9 @@ static int32_t insert_wait_flip_done(uint32_t *p, uint32_t n, int32_t h, uint32_
 
 int32_t sceVideoOutGetFlipStatus_hook(int32_t h, VoFlipStatus *s)
 {
+#if VCFG_DEV_REMOTE
+    wm_status_poll(__builtin_return_address(0));
+#endif
     int32_t r = HOOK_CONTINUE(sceVideoOutGetFlipStatus, int32_t (*)(int32_t, VoFlipStatus *), h, s);
     if (h == g_handle) {
         uint32_t n = __atomic_add_fetch(&g_tb_status_calls, 1u, __ATOMIC_RELAXED);
@@ -82,19 +92,38 @@ int32_t sceVideoOutGetFlipStatus_hook(int32_t h, VoFlipStatus *s)
             __atomic_store_n(&g_tb_last_p, s->flipPendingNum, __ATOMIC_RELAXED);
             __atomic_store_n(&g_tb_last_g, s->gcQueueNum, __ATOMIC_RELAXED);
             int on_our_buf = (g_mbuf_state == 1 && g_mbase > 0 && s->currentBuffer >= g_mbase && s->currentBuffer < g_nbuf);
-            if (vq_active()) {   // one queue entry per real frame: our generated frame is not the game's
-                if (strcmp(g_title_id, "CUSA00552") != 0) {
-                    if (on_our_buf && s->flipPendingNum == 1 && s->gcQueueNum == 0) {
-                        s->flipPendingNum = 0;
-                    } else if (s->flipPendingNum > 0) {
-                        s->flipPendingNum = (s->flipPendingNum + 1) / 2;
+#ifndef VCFG_EFF_MULT_NOW
+#define VCFG_EFF_MULT_NOW() 2u
+#endif
+#ifndef VCFG_SUB_MULT_NOW
+#define VCFG_SUB_MULT_NOW() VCFG_EFF_MULT_NOW()
+#endif
+
+#ifndef VCFG_FREE60_PENDING
+#define VCFG_FREE60_PENDING(p, gen) (-1)
+#endif
+            if (vq_active()) {   // one queue entry per real frame: our generated frame(s) are not the game's
+                int32_t own = VCFG_FREE60_PENDING(s->flipPendingNum, on_our_buf);
+                if (own >= 0) {   // FREE60: not every frame has one
+                    s->flipPendingNum = own;
+                    if (s->gcQueueNum > own) s->gcQueueNum = own;
+                } else if (strcmp(g_title_id, "CUSA00552") != 0) {
+                    uint32_t em_vq = VCFG_SUB_MULT_NOW();
+                    if (em_vq >= 2u) {
+                        int32_t div_vq = em_vq <= 4u ? (int32_t)em_vq : 4;
+                        if (on_our_buf && s->flipPendingNum < div_vq && s->gcQueueNum == 0) {
+                            s->flipPendingNum = 0;
+                        } else if (s->flipPendingNum > 0) {
+                            s->flipPendingNum = (s->flipPendingNum + div_vq - 1) / div_vq;
+                        }
+                        if (s->gcQueueNum > 0) s->gcQueueNum = (s->gcQueueNum + div_vq - 1) / div_vq;
                     }
-                    if (s->gcQueueNum > 0) s->gcQueueNum = (s->gcQueueNum + 1) / 2;
                 }
                 __atomic_add_fetch(&g_tb_virt_calls, 1u, __ATOMIC_RELAXED);
             }
             if (!g_fg_off && on_our_buf) {
-                s->currentBuffer = (g_prev_idx < (uint32_t)g_ngame) ? (int32_t)g_prev_idx : 0;
+                // g_game_idx_hi: the game may flip in a group behind its first one (0..1, then 2..3, 4..5; g_ngame stays 2)
+                s->currentBuffer = (g_prev_idx < (uint32_t)(g_game_idx_hi > g_ngame ? g_game_idx_hi : g_ngame)) ? (int32_t)g_prev_idx : 0;
             }
             __atomic_store_n(&g_tb_last_vp, s->flipPendingNum, __ATOMIC_RELAXED);
             __atomic_store_n(&g_tb_last_vg, s->gcQueueNum, __ATOMIC_RELAXED);

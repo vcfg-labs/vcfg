@@ -3,7 +3,7 @@
 // most VN_LEN bytes and return; nothing blocks, a contended or full queue drops the event (counted). The IO thread
 // (main.c io_thread) sends at most one message per VN_GAP_US with vn_io_tick -> sceKernelSendNotificationRequest; the
 // game's render / flip thread never calls the system. Flag: /data/bb_probe/notify containing "off" = nothing is sent
-// (default on). The texts (English, ASCII since 054a22b beta2; no second language on screen) are only in vnotify.c.
+// (default on); "all" = the inner steps of the vector search (vn_log_only) on the screen too, otherwise only in the log. The texts (English, ASCII since 054a22b beta2; no second language on screen) are only in vnotify.c.
 // FG gate (betafix A): the vector-search kinds (vn_fg_kind) describe frame generation, so they are said only while FG is
 // live. The plugin calls vn_fg_hold() when the frame-120 decision is still ahead (they are held, not queued) and
 // vn_fg_decide() from the IO thread with the same state that decides FG (main.c fg_live_now): 1 releases the held ones,
@@ -41,6 +41,7 @@ enum {
     VN_NP_OFF,           // netpool: 127.0.0.1:9090 (GoldHEN BinLoader) refused the connect, no external pool this launch
     VN_UPD,              // updnotice.h: the update server lists a newer build (s = its version; a hint, unsigned here)
     VN_CAM_LOST,         // CAMPUB: the camera path's camera failed the pixel vote for the session (once): the 2.36 tier
+    VN_NO_MENU,          // the menu was asked for and cannot be drawn in this start (s = why, main.c menu_none)
     VN_KINDS
 };
 
@@ -60,6 +61,7 @@ typedef struct {
     char last[VN_LEN];              // consumer: the last message sent (duplicates dropped)
     char msg[VN_N][VN_LEN];
     uint8_t kindq[VN_N];            // the kind of each queued message (vn_q_purge)
+    uint8_t last_kind;              // consumer: the kind of `last`
 } vn_queue_t;
 
 // pure queue logic (host-tested, tools/tests/test_vnotify.py)
@@ -72,6 +74,8 @@ int vn_q_pop(vn_queue_t *q, uint64_t now, char *out, size_t cap);
 uint32_t vn_q_purge(vn_queue_t *q, uint32_t mask);
 // 1 = the kind talks about FG's vector search (held / dropped by the FG gate)
 int vn_fg_kind(uint32_t kind);
+// 1 = says how the vector search goes or that it ended without a result: nothing a player can use, FG works as before. Log only
+int vn_log_only(uint32_t kind);
 // copy at most cap - 1 bytes and at most VN_MAX_CHARS code points without cutting a UTF-8 sequence
 size_t vn_copy_utf8(char *dst, size_t cap, const char *src);
 uint32_t vn_utf8_chars(const char *s);

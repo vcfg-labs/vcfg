@@ -153,14 +153,21 @@ class TestNeoTiledScanout(unittest.TestCase):
         self.assertLess(rng, act.index("g_mbuf_state = 1;"))
         self.assertIn("if (g_scan_lin) return 0;", self.block("static int safe_one_group("))
         self.assertIn("g_scan_lin_lo = 0; g_scan_lin_hi = 0;", self.block("static inline void __attribute__((unused)) reset_mbuf_on_early_release(void)"))
-        self.assertEqual(self.main.count("scan_lin_attr(&g_ext_attr);"), 2)
+        # every re-registration of ours with the game's new attributes keeps the linear tiling; the third one (a new
+        # pixel format on our own group) runs only for mid1080; the group itself always takes g_ext_attr (a linear group on a
+        # Neo was registered again with the game's tiled attr there)
+        self.assertEqual(self.main.count("scan_lin_attr(&g_ext_attr);"), 3)
+        self.assertEqual(self.main.count("if (g_mid1080) { g_ext_attr = *attr; scan_lin_attr(&g_ext_attr); }"), 1)
+        self.assertEqual(self.main.count("handle, g_mbase, g_ext_va, g_ext_nm, &g_ext_attr);"), 1)
+        self.assertIn("if (g_scan_lin && a) a->tilingMode = 1u;", self.block("static void scan_lin_attr(VoAttr *a)\n{"))
 
     def test_history_keeps_tiled_floor(self) -> None:
         # g_pbuf is not in [g_scan_lin_lo, g_scan_lin_hi): fill_pcopy8_table writes it tiled, so on a Neo its size is
         # the tiled floor (0x900000 at 1080p), never the linear 0x800000 of the late group
         act = self.main[self.main.index("static void safe_try_activate(uint32_t handle)"):
                         self.main.index("\nstatic uint64_t g_pace_next = 0;")]
-        call = "on_register_buffers_2buf(g_ngame, g_scan_lin ? safe_surface_stride() : one);"
+        # mid1080: one is the 1920x1080 mid's stride, the history holds the native frame
+        call = "on_register_buffers_2buf(g_ngame, (g_scan_lin || g_mid1080) ? safe_surface_stride() : one);"
         self.assertEqual(act.count(call), 1)
         self.assertEqual(act.count("on_register_buffers_2buf("), 1)
         self.assertGreater(act.index(call), act.index("g_scan_lin_hi = g_scan_lin_lo + (uint64_t)nm * (uint64_t)one;"))
@@ -169,7 +176,7 @@ class TestNeoTiledScanout(unittest.TestCase):
         # every other caller passes a size that already holds the floor (RegisterBuffers path: neo_one) or none
         for c in self.main.split("on_register_buffers_2buf(")[1:]:
             arg = c[:c.index(")")]
-            self.assertIn(arg, ("int count, size_t surf_sz", "g_ngame, one", "0, 0", "g_ngame, g_scan_lin ? safe_surface_stride("),
+            self.assertIn(arg, ("int count, size_t surf_sz", "g_ngame, one", "0, 0", "g_ngame, (g_scan_lin || g_mid1080"),
                           arg)
         hist = self.block("static void on_register_buffers_2buf(int count, size_t surf_sz)\n{")
         self.assertIn("alloc_pbuf_history(surf_sz)", hist)
@@ -190,11 +197,12 @@ class TestNeoTiledScanout(unittest.TestCase):
         self.assertLess(call, rel.index("if (g_mbuf_state == 1) reset_mbuf_on_early_release();"))
         # the overlapped_our_mbase relocation failure (g_mbuf_state 1 -> -1)
         ov = self.main.index("if (overlapped_our_mbase && g_ext_nm >= 1) {")
-        fail = self.main.index("        g_mbuf_state = -1;\n", self.main.index("RegisterBuffers auto-relocated our", ov))
-        self.assertTrue(self.main.startswith("        g_mbuf_state = -1;\n        " + clear, fail))
+        lost = "g_mbuf_state = -1; g_mid1080 = 0;\n"   # ours are gone: no 1920x1080 mid either
+        fail = self.main.index("        " + lost, self.main.index("RegisterBuffers auto-relocated our", ov))
+        self.assertTrue(self.main.startswith("        " + lost + "        " + clear, fail))
         # the onegroup re-registration failure
         og2 = self.block("static int og2_game_reregistered(")
-        self.assertIn("g_mbuf_state = -1;\n        g_ext_attr_slot = -1;\n        " + clear, og2)
+        self.assertIn(lost + "        g_ext_attr_slot = -1;\n        " + clear, og2)
 
     def test_release_fallback(self) -> None:
         act = self.main[self.main.index("static void safe_try_activate(uint32_t handle)"):

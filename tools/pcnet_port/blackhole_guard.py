@@ -184,12 +184,14 @@ def run_guard(gen, work):
         for j, n in enumerate(('GMV_KEY', 'GMV_VEC', 'GMV_MASK', 'GMV_STATS')):
             vsharp(gt + 64 + 16 * j, d[f'CV_{n}_OFFSET'], d[f'CV_{n}_BYTES'])
         table[(gt + 32) // 4] = TID['vel']
-        table[d['CV_ZTEX'] // 4] = TID['z']
+        cpuir.depth_tsharp(table, d['CV_ZTEX'], TID['z'])
         pt = d['CV_PTABLE']
         for j, (o, b) in enumerate(man['pc_buffers'].values()):
             vsharp(pt + 128 + 16 * j, o, b)
         if 'CV_PC_WB' in d:
             vsharp(d['CV_PC_WB'], d['CV_WEIGHT_OFFSET'] + d['CV_PC_WB_VQ_OFFSET'], d['CV_PC_WB_BYTES'])
+        if 'CV_LAYER' in d:      # pc_layer on, as canvas_live.h's default
+            table[d['CV_LAYER'] // 4:d['CV_LAYER'] // 4 + 3] = [np.float32(12).view(np.uint32), 1280, 1792]
         # pc_out logits textures live in TID slots we can reuse when running pc_order (flow/mask/edge_guide unused by pc_out)
         pc_b = man['pc_buffers']
         for j, tid_k in enumerate(('flow', 'ga4', 'gb4')):

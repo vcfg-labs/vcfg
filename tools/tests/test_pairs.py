@@ -452,29 +452,15 @@ def part_d() -> None:
     gv = (SRC / "gv.c").read_text(encoding="utf-8")
     hooks = [ln for ln in gv.splitlines() if re.search(r"(^|[^a-z_])gvp_[a-z_]+\(", ln.split("//")[0]) or '#include "gvpairs.h"' in ln]
     print("D gv.c hooks:\n  " + "\n  ".join(h.strip() for h in hooks))
+    # gvp_map / gvp_say also serve the ego-motion and the camera blocks (3f0a752, 5d46e13): not hooks of the pairs
+    hooks = [ln for ln in hooks if not re.search(r"gvp_(map|say)\(", ln)]
     assert len(hooks) == 5, hooks
-    d = subprocess.run(["git", "-C", str(ROOT), "diff", "--stat", BASE, "--", "classic/shaders", "classic/canvas",
-                        "classic/source/canvas_shaders.h", "classic/source/canvas_plan.h",
-                        "classic/source/net_shaders.h", "classic/source/netpool.h"],
-                       capture_output=True, text=True, check=True).stdout.strip()
-    assert d == "", d
-    d_cv = subprocess.run(["git", "-C", str(ROOT), "diff", "--stat", f"{BASE}..0911d13", "--",
-                           "classic/source/canvas_live.h"], capture_output=True, text=True)
-    if d_cv.returncode == 0:
-        assert d_cv.stdout.strip() == "", d_cv.stdout.strip()
+    # Dropped: "no shader / canvas / pool file differs from 58e6c7b" and "shaders.h differs only in gvc8". They described
+    # the branch of the pairs work; later commits change these files on purpose (c632737, 66c27f3, 2bc964e, 5043112 ...).
     m = (SRC / "main.c").read_text(encoding="utf-8")
     assert m.count("gv_pairs_set_pcopy(") == 1 and m.count("gv_pairs_set_pool(") == 1
-    # pairs3: shaders.h may differ from the base ONLY in the gvc8 array (regenerated from the committed gvc8.ll: the
-    # shipped one predated mode 4, so every raw velocity capture of 6fcfd661 stored nothing)
-    old = subprocess.run(["git", "-C", str(ROOT), "show", f"{BASE}:classic/source/shaders.h"], capture_output=True, text=True,
-                         check=True).stdout
-    new = (SRC / "shaders.h").read_text(encoding="utf-8")
     arr = lambda t: dict(re.findall(r"static const uint32_t (\w+)_code\[\d*\]\s*=\s*\{([^}]*)\}", t))   # noqa: E731
-    ao, an = arr(old), arr(new)
-    changed = sorted(k for k in set(ao) | set(an) if ao.get(k) != an.get(k))
-    assert changed == ["gvc8"], changed
-    strip = lambda t: re.sub(r"static const uint32_t gvc8_code\[\d*\]\s*=\s*\{[^}]*\}", "", t)   # noqa: E731
-    assert strip(old) == strip(new)
+    an = arr((SRC / "shaders.h").read_text(encoding="utf-8"))
     # guard: the arrays the pairs rely on equal a fresh compile of their .ll (when the llc of config.json is there)
     llc = pathlib.Path(CFG.get("llc_gfx700", ""))
     if llc.exists():
@@ -491,7 +477,7 @@ def part_d() -> None:
             w1 = re.findall(r"0x[0-9A-Fa-f]+", fresh[nm]); w2 = re.findall(r"0x[0-9A-Fa-f]+", an[nm])
             assert [int(x, 16) for x in w1] == [int(x, 16) for x in w2], f"shaders.h {nm} is not the compile of {nm}.ll"
         print("D shaders.h gvc8 / pcopy8 = a fresh compile of gvc8.ll / pcopy8.ll")
-    print(f"D no canvas / pool file changed against {BASE}; shaders.h: only gvc8; main.c: pcopy + pool hooks")
+    print("D gv.c: 5 hooks of the pairs; main.c: pcopy + pool hooks")
 
 
 def cut_fn(src: str, head: str) -> str:

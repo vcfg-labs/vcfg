@@ -42,6 +42,7 @@ typedef struct { int audio_fix, present_copy, two_buffer, shave_mode, reg_mode, 
 static char g_title_id[16];
 static int g_is_neo;
 static fg_config_t g_cfg;
+static volatile int g_ov_only, g_boot_fg_off;   /* overlay_only (#41): main.c sets it in cfg_apply_live */
 static void set_title(const char *t) { snprintf(g_title_id, sizeof(g_title_id), "%s", t); }
 """
 
@@ -174,11 +175,15 @@ FLIP = PRELUDE + r"""
 #include <stdarg.h>
 static int g_dbg_hooks, g_bench_enabled, g_safe, g_safe_active, g_mode_raw = 8;
 static int32_t g_game_flip_rate = -1;
+static volatile int32_t g_hw_flip_rate_applied = -1;
+static int uncap_flip(void) { return 0; }
+static int32_t hfr_desired_flip_rate(void) { return 0; }
 static int kcalls, klast_rate, lg_bad;
 static uint16_t k_stub_code = 0x25ff;
 static struct { void *StubPtr; } Detour_sceVideoOutSetFlipRate = { &k_stub_code };
 static void crash_handlers_install(void) {}
-static int read_mode_raw(void) { return g_mode_raw; }
+static int g_mode_reads;
+static int read_mode_raw(void) { g_mode_reads++; return g_mode_raw; }
 static void lg(const char *f, ...) { if (strstr(f, "SETFLIPRATE bad rate")) lg_bad++; }
 #define STAGE(...) do { } while (0)
 static int32_t k_set_flip_rate(int32_t h, int32_t r) { (void)h; kcalls++; klast_rate = r; return (r < 0 || r > 2) ? (int32_t)0x80290001u : 0; }
@@ -203,6 +208,12 @@ int main(void)
     g_mode_raw = 8;
     r = sceVideoOutSetFlipRate_hook(0, 1);
     printf("valid_m8 r=%d kcalls=%d rate=%d gfr=%d\n", (int)r, kcalls, klast_rate, (int)g_game_flip_rate);
+    for (int i = 0; i < 4; i++) sceVideoOutSetFlipRate_hook(0, 1);
+    int reads = g_mode_reads, k0 = kcalls;
+    for (int i = 0; i < 1000; i++) sceVideoOutSetFlipRate_hook(0, 1);   /* a game that calls it in every frame */
+    printf("each_frame reads=%d kcalls=%d rate=%d\n", g_mode_reads - reads, kcalls - k0, klast_rate);
+    sceVideoOutSetFlipRate_hook(0, 0);
+    printf("change reads=%d\n", g_mode_reads - reads);
     return 0;
 }
 """
@@ -284,15 +295,22 @@ __FAMILIES__
 __CFG_T__
 static volatile fg_config_t g_cfg;
 static char g_title_id[16];
-static int g_is_neo, g_boot_preset;
+static int g_is_neo, g_boot_preset, g_canvas_mode, g_c236_file_present, g_c236_file_on, g_cv_c236, g_cv_c236_oom;
+static int warm_may(const fg_config_t *c) { (void)c; return 0; }
+static volatile int g_ov_only, g_boot_fg_off, cv_c236_user_off, g_hz_apply_req, g_cv_gv_on, g_cv_hud_on;   /* overlay_only (#41): main.c sets it in cfg_apply_live */
+static uint32_t fg_eff_mult_now(void) { return 2u; }
 static volatile int g_adapt_audio_fix_off, g_adapt_shave2_failed, g_pro_try, g_pro_try_tripped, g_fg_off, g_detected_60fps;
+static volatile int g_out_hz = 60, g_hz_last_err, g_auto_route;
+__REAL_N60__
 static volatile int g_opt_fast, g_opt_sharp, g_opt_nostr, g_opt_nocf;
+static volatile int g_fade_hi;   /* option fade_hi: cfg_apply_live logs it */
 static uint32_t g_hud_packed, g_hud_file_packed;
 static volatile uint32_t g_gv_letters_base;
 static int g_ini_af, g_ini_user;   /* audio_fix every config file read gives; g_ini_user: the user's ini sets it (else title default) */
 static void cfg_defaults(fg_config_t *c) { memset(c, 0, sizeof(*c)); }
 static int parse_ini_file(const char *p, fg_config_t *c, uint32_t *h) { (void)p; (void)h; c->audio_fix = g_ini_af; c->audio_fix_ini = g_ini_user; return 1; }
 static void apply_adapt_ini(fg_config_t *c, void *x) { (void)c; (void)x; }
+static void beta_ini_commit(const fg_config_t *c) { (void)c; }
 static void forcefg_sync_ex(int a, int b, int w) { (void)a; (void)b; (void)w; }
 static void forcefg_sync_boot(int a, int b) { (void)a; (void)b; }
 static void gv_set_letters(uint32_t l) { (void)l; }
@@ -337,7 +355,8 @@ class AudioFixReload(unittest.TestCase):
         fns = "\n".join([regdef, afdef] + [extract_function(MAIN, sig) for sig in (
             "static void cfg_slim(fg_config_t *c)", "static void adapt_audio_fix_latch(fg_config_t *c)",
             "static void cfg_apply_live(", "static void load_early_adapt_cfg(")])
-        src = RELOAD.replace("__FAMILIES__", FAMILIES).replace("__CFG_T__", cfg_t).replace("__FNS__", fns)
+        n60 = extract_function(MAIN, "static inline int hfr_allows_60fps_fg(void)") + "\n" + extract_function(MAIN, "static inline int native60_blocks_fg(void)")
+        src = RELOAD.replace("__FAMILIES__", FAMILIES).replace("__CFG_T__", cfg_t).replace("__FNS__", fns).replace("__REAL_N60__", n60)
         cls.r = rows(compile_and_run(src))
 
     def test_latch_survives_reload(self) -> None:
@@ -362,7 +381,20 @@ SAVE = r"""
 #include <stddef.h>
 #include <string.h>
 #include <fcntl.h>
+#ifdef _WIN32
+#include <io.h>
+#include <direct.h>
+#ifndef O_RDONLY
+#define O_RDONLY _O_RDONLY
+#endif
+static int win_mkdir(const char *p, int m) { (void)m; return _mkdir(p); }
+#define open _open
+#define read(fd, b, n) _read((fd), (b), (unsigned)(n))
+#define close _close
+#define mkdir(p, m) win_mkdir((p), (int)(m))
+#else
 #include <unistd.h>
+#endif
 #include <sys/stat.h>
 #include "ini_kv.h"
 __FAMILIES__
@@ -374,12 +406,19 @@ __CFG_T__
 static volatile fg_config_t g_cfg;
 static fg_config_t g_menu_edit;
 static volatile int g_menu_open, g_menu_sel;
+static volatile int g_menu_row = 0;
 static char g_title_id[16];
-static int g_is_neo, g_boot_preset, g_known_game = 1, g_canvas_mode;
+static int g_is_neo, g_boot_preset, g_known_game = 1, g_canvas_mode, g_c236_file_present, g_c236_file_on, g_cv_c236, g_cv_c236_oom;
+static int warm_may(const fg_config_t *c) { (void)c; return 0; }
+static volatile int g_ov_only, g_boot_fg_off, cv_c236_user_off, g_hz_apply_req, g_cv_gv_on, g_cv_hud_on;   /* overlay_only (#41): main.c sets it in cfg_apply_live */
+static uint32_t fg_eff_mult_now(void) { return 2u; }
+static int g_beta_ini_set;   /* main.c BETADEF: release build, beta_default() is 0 */
+static int beta_default(const char *name) { (void)name; return 0; }
 static volatile int g_adapt_audio_fix_off, g_adapt_oom_adapt, g_adapt_oom_fg_off, g_adapt_oom_safe_prev, g_adapt_shave2_failed, g_adapt_early_crashes, g_pro_try, g_pro_try_tripped, g_fg_off;
 static int adapt_fg_forced_off(void) { return g_adapt_early_crashes >= 2 || g_adapt_oom_fg_off; }   /* main.c */
-static volatile int g_detected_60fps, g_gv_cal_winner = -1;
-static volatile int g_tile_override = -1, g_tile_sweep = -1, g_t6_bit_override = -1;
+static volatile int g_detected_60fps, g_gv_cal_winner = -1, g_out_hz = 60, g_hz_last_err, g_auto_route;
+__REAL_N60__
+static volatile int g_tile_override = -1, g_tile_sweep = -1, g_t6_bit_override = -1, g_post_budget = 0, g_late_tail = 0, g_fade_hi = 0;
 static volatile int g_opt_fast, g_opt_sharp, g_opt_nostr, g_opt_nocf, g_opt_early, g_opt_marker, g_opt_phase;
 static volatile int g_opt_notex, g_opt_notpg, g_opt_noanc, g_opt_notp, g_opt_nomf, g_opt_nofgk;
 static volatile int g_dump_mem, g_dump_req;
@@ -391,7 +430,17 @@ static uint64_t g_osd_toast_until;
 static int sceKernelOpen(const char *p, int f, int m) { (void)f; (void)m; return open(p, O_RDONLY); }
 static long sceKernelRead(int fd, void *b, size_t n) { return (long)read(fd, b, n); }
 static int sceKernelClose(int fd) { return close(fd); }
+static volatile uint32_t g_edid_crc;
+static volatile uint64_t g_hz_confirm_until;
+static volatile int g_hz_confirm_save_req;
+static int g_user_reg_mode, g_user_shave_mode;
+static int hz_is_confirmed(uint32_t crc, int hz) { (void)crc; return hz <= 60; }
+static void hz_flush_confirm_save_io(void) {}
+#ifdef _WIN32
+static int sceKernelMkdir(const char *p, int m) { return mkdir(p, m); }
+#else
 static int sceKernelMkdir(const char *p, int m) { return mkdir(p, (mode_t)m); }
+#endif
 static uint64_t sceKernelGetProcessTime(void) { return 0; }
 static uint32_t menu_combo_sanitize(uint32_t c) { return c ? c : MENU_COMBO_DEFAULT; }
 static int forcefg_player_lock(void) { return g_cfg.fps_lock; }
@@ -413,7 +462,13 @@ __FNS__
 static void menu_defaults(void)
 {
     uint32_t edge = PAD_SQUARE;
-    int vis[4], nvis = 1;
+    const uint64_t now = 0;
+    int vis[4] = { 0 }, nvis = 1;
+    struct { int rm, uc; } os;   /* the menu's rows are not this test's business */
+#define opt_state_now(c, s) ((s)->rm = (s)->uc = 0)
+#define opt_menu_add_render(v, n, st) (n)
+#define opt_menu_add_uncap(v, n, st) (n)
+#define opt_menu_index_of(v, n, r) 0
 __SQUARE__
 }
 
@@ -504,14 +559,16 @@ class AudioFixMenu(unittest.TestCase):
         fns = "\n".join(defs + [extract_function(MAIN, sig) for sig in (
             "static void cfg_apply_title_defaults(fg_config_t *c)", "static void cfg_defaults(fg_config_t *c)",
             "static int parse_ini_file_ex(", "static int parse_ini_file(", "static int load_adapt_ini(",
-            "static void apply_adapt_ini(", "static void cfg_slim(fg_config_t *c)",
+            "static void apply_adapt_ini(", "static void beta_ini_commit(const fg_config_t *c)",
+            "static void cfg_slim(fg_config_t *c)",
             "static void adapt_audio_fix_latch(fg_config_t *c)", "static void cfg_apply_live(",
             "static void load_early_adapt_cfg(", "static void cfg_reload_from_disk(int force)",
             "static void cfg_save_game_ini(void)")])
         square = braced_block(MAIN, "    if (edge & PAD_SQUARE) {")
+        n60 = extract_function(MAIN, "static inline int hfr_allows_60fps_fg(void)") + "\n" + extract_function(MAIN, "static inline int native60_blocks_fg(void)")
         with tempfile.TemporaryDirectory() as td:
             src = (SAVE.replace("__FAMILIES__", FAMILIES).replace("__CFG_T__", cfg_t).replace("__FNS__", fns)
-                   .replace("__SQUARE__", square).replace("__LOG_DIR__", td))
+                   .replace("__REAL_N60__", n60).replace("__SQUARE__", square).replace("__LOG_DIR__", td.replace("\\", "/")))
             cls.r = rows(compile_and_run(src))
 
     def test_early_window(self) -> None:
@@ -548,6 +605,10 @@ class SetFlipRateGuard(unittest.TestCase):
     def test_valid_rate_passes(self) -> None:
         self.assertEqual(self.r["valid"], ["r=0", "kcalls=1", "rate=2", "gfr=2"])
         self.assertEqual(self.r["valid_m8"], ["r=0", "kcalls=2", "rate=0", "gfr=1"])   # mode 8: 60 Hz output, as before
+
+    def test_called_in_every_frame(self) -> None:
+        self.assertEqual(self.r["each_frame"], ["reads=0", "kcalls=1000", "rate=0"])   # no file is read on the render thread
+        self.assertEqual(self.r["change"], ["reads=1"])
 
 
 if __name__ == "__main__":

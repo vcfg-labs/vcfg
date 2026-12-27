@@ -34,11 +34,11 @@ EMITTERS.update(TR.EMITTERS)
 from graph import Buffer,make_graph,allocate
 
 # passes that write the middle frame: a 720p variant of each (emit.IR.mid720) for the canvas_720 flag
-V720=('screen_gather','gmv_gather','pc_out','c2_out','tr_gather_fast')
+V720=('screen_gather','gmv_gather','pc_out','c2_out','tr_gather_fast','gather_t','pc_out_t')
 # pc-lite (canvas_live.h g_cv_lite 3): the passes of the net order that touch frame A, in a variant that keeps A as Y
 # 1920x1080 8 bit (T# a) + CoCg 960x540 8 bit x 2 (T# history) instead of RGBA8 1920x1080 (emit.IR.ay); pc_out also
 # in its 720p form. Compiled after the 720p variants (CV_CODE_ALL_BYTES), every other pass keeps its code.
-VHY=('box8','pc_feat','pc_out','retain_b')
+VHY=('box8','pc_feat','pc_out','retain_b','flow_t','gather_t')
 
 HERE=Path(__file__).resolve().parent
 sys.path.insert(0,str(HERE.parent))
@@ -110,6 +110,18 @@ def pack_torch(buffers,steps,loaded,full_last_head):
     assert all(key.startswith(('teacher.','caltime.')) for key in unexpected),unexpected
     return np.concatenate(chunks)
 
+def conv_plan_signature(buffers,steps):
+    import hashlib
+    from emit import conv_plan,conv_dims
+    payload=[]
+    for step in steps:
+        if step['kind']!='conv':
+            continue
+        p=conv_plan(buffers,step)
+        payload.append((step['name'],step['key'],bool(step['deconv']),bool(step['skip']),
+                        conv_dims(buffers,step),p['small'],p['K'],p['M'],p['gx'],p['gy'],p['phases']))
+    return hashlib.sha256(json.dumps(payload,separators=(',',':')).encode('utf-8')).hexdigest()[:16]
+
 def repack32_already(buffers,steps,raw):
     from emit import conv_plan,conv_dims
     total=0
@@ -131,16 +143,21 @@ def repack32_already(buffers,steps,raw):
                     small[old]=adv(co)
                 step[key]=small[old]
     large={}
+    large_plans={}
     for step in steps:
         if step['kind']!='conv':
             continue
         ci,_,_,co,_,_=conv_dims(buffers,step)
         kk=16 if step['deconv'] else 9
         plan=conv_plan(buffers,step)
+        sig=(plan['small'],plan['K'],plan['M'],plan['gx'],plan['gy'])
         old=step.pop('weight')
         key=(old,plan['M'],plan['phases'])
         if key not in large:
             large[key]=adv(co*ci*kk*2)*2
+            large_plans[key]=sig
+        else:
+            assert large_plans[key]==sig,(step['name'],'repack32_already conv_plan mismatch',large_plans[key],sig)
         step['w32']=large[key]
     assert total==len(raw),(total,len(raw))
     return raw
@@ -168,6 +185,21 @@ def pack_raw(steps,checkpoint,buffers,full_last_head):
             beta=key.removesuffix('.conv')+'.beta'
             step['beta']=put_n(beta,co)
     if total!=len(raw):
+        want_sig=conv_plan_signature(buffers,steps)
+        cp=Path(checkpoint)
+        got_sig=None
+        if cp.suffix=='.h':
+            m=re.search(r'/\*\s*conv_plan_sig:\s*([0-9a-f]+)\s*\*/',cp.read_text(encoding='utf-8'))
+            got_sig=m.group(1) if m else None
+        else:
+            mf=cp.parent/'manifest.json'
+            wh=cp.parent/'canvas_weights.h'
+            if mf.is_file():
+                got_sig=json.loads(mf.read_text(encoding='utf-8')).get('conv_plan_sig')
+            elif wh.is_file():
+                m=re.search(r'/\*\s*conv_plan_sig:\s*([0-9a-f]+)\s*\*/',wh.read_text(encoding='utf-8'))
+                got_sig=m.group(1) if m else None
+        assert got_sig==want_sig,('repack32_already conv_plan_sig mismatch',got_sig,want_sig,str(cp))
         return repack32_already(buffers,steps,raw),True
     return raw,False
 
@@ -207,12 +239,14 @@ def repack32(buffers,steps,blob,int8w=False):
                     small[old]=put(blob[old:old+co])
                 step[key]=small[old]
     large={}
+    large_plans={}
     for step in steps:
         if step['kind']!='conv':
             continue
         ci,_,_,co,_,_=conv_dims(buffers,step)
         kk=16 if step['deconv'] else 9
         plan=conv_plan(buffers,step)
+        sig=(plan['small'],plan['K'],plan['M'],plan['gx'],plan['gy'])
         old=step.pop('weight')
         key=(old,plan['M'],plan['phases'])+((plan['small'],) if int8w else ())
         if key not in large:
@@ -228,6 +262,9 @@ def repack32(buffers,steps,blob,int8w=False):
                             put(np.tile(scale,plan['phases']).astype('<f4'))*2)
             else:
                 large[key]=('w32',put(w32)*2)
+            large_plans[key]=sig
+        else:
+            assert large_plans[key]==sig,(step['name'],'repack32 conv_plan mismatch',large_plans[key],sig)
         if large[key][0]=='w8':
             step['w8'],step['w8s']=large[key][1:]
         else:
@@ -602,6 +639,7 @@ def build(args):
             if s['kind'].startswith('gmv_'):
                 s['gtable']=gtable
                 s['gwide']=gtable+144
+                s['zflags']=zflags
             if s['kind']=='gmv_gather':
                 s['mvflags']=gtable+128
                 s['subflags']=gtable+128
@@ -619,18 +657,26 @@ def build(args):
         pcwb=ptable+128+16*len(PC.PC_BUFFERS)
         ctable=pcwb+16
         otable=ctable+16*len(C2.C2_VBUF_SPEC)
-        table=otable+16*(1+len(TR.TR_VBUF_SPEC))
+        fttable=(otable+16*(1+len(TR.TR_VBUF_SPEC))+31)&~31
+        layer=fttable+96   # after +0 V# ft_va, +16 ft_ctrl[4], +32 T# mid0, +64 T# mid1: pc_layer {strength, the gaps of digit 1 and 2, the strength at x3 / x4}
+        table=layer+80     # + T# of the penalties at t (pc_t_lay), T# of the splat vectors at t (pc_t_res)
         for s in steps:
             if s['kind'].startswith('pc_'):
                 # F4: the passes that read the game vector decode a gv_wide target themselves (pcnet._vel, ptable flags.z)
-                s.update(gtable=gtable,ptable=ptable,ztex=ztex,zflags=zflags,gwide=gtable+144,pcwb=pcwb)
+                s.update(gtable=gtable,ptable=ptable,ztex=ztex,zflags=zflags,gwide=gtable+144,pcwb=pcwb,layer=layer)
+                if s['kind'] in PC.PHASE_PASSES:
+                    s.update(fttable=fttable,pens=layer+16,corrt=layer+48)
             if s['kind'].startswith('c2_'):
                 s.update(gtable=gtable,ptable=ptable,pcwb=pcwb,ctable=ctable)
             if s['kind'].startswith('tr_'):
                 s.update(otable=otable)
-            if s['kind']=='pc_vcopy':
+            if s['kind']=='flow_t_clear':
+                s.update(fttable=fttable)
+            if s['kind'] in ('flow_t','gather_t'):
+                s.update(fttable=fttable,gtable=gtable,mvflags=gtable+128,subflags=gtable+128,zflags=zflags)
+            if s['kind'] in ('pc_vcopy','pc_t_prep'):
                 s['f1q']=True
-            if s['kind'] in ('pc_vcopy','gmv_splat','depth_near'):
+            if s['kind'] in ('pc_vcopy','pc_t_prep','gmv_splat','depth_near'):
                 # speed3: the F1q index buffer (depth_near stores in mv frames, gmv_splat(_w) / pc_vcopy load;
                 # depth.f1q_sample)
                 s['zidx']=ptable+128+16*[n for n,_,_ in PC.PC_BUFFERS].index('zidx')
@@ -685,7 +731,7 @@ def build(args):
         order=[['-enable-misched=0'],[]] if step['kind']=='conv' else [[],['-enable-misched=0']]
         # speed3: the pcnet passes take the other schedule when it gives the pass more waves per SIMD (VGPR
         # granule 4, 256 per lane: pc_out 56 -> 48 VGPRs = 4 -> 5 waves); same instructions, only their order
-        best=step['name'].startswith(('pc_','c2_','tr_')) or step['name'] in ('gmv_resolve','screen_gather','screen_gather_720')
+        best=step['name'].startswith(('pc_','c2_','tr_','flow_t','gather_t')) or step['name'] in ('gmv_resolve','screen_gather','screen_gather_720')
         # waves per SIMD: VGPRs (granule 4, 256) and SGPRs (512 per SIMD, resources() allocates one spare granule of 8);
         # a tie keeps the first schedule of 'order'
         waves=lambda v,s_:min(10,256//((v+3)&~3),512//(((s_+7)//8+1)*8))
@@ -694,8 +740,8 @@ def build(args):
         # scheduler last; passes that fit keep exactly the code of before
         minreg=['-amdgpu-sched-strategy=iterative-minreg']
         order=order+[minreg]
-        # SUB3: also allow minreg to compete for higher wave occupancy on tr_gather_fast / screen_gather
-        try_minreg=step['name'].startswith(('tr_gather_fast','screen_gather'))
+        # SUB3: also allow minreg to compete for higher wave occupancy on tr_gather_fast / screen_gather / gather_t
+        try_minreg=step['name'].startswith(('tr_gather_fast','screen_gather','gather_t'))
         for flags in order:
             if flags is minreg and not try_minreg and (pick is not None if best else (nv<=64 and scratch==0 and ns<=96)):
                 break
@@ -715,7 +761,7 @@ def build(args):
             cmd=[str(args.llc),'-mcpu=gfx700','-O2',*flags]
         assert nv<=64 and scratch==0 and ns<=96,(step['name'],nv,scratch,ns)
         assert '0x7fc00000' not in asm,(step['name'],'compiled qNaN literal in gfx700 asm (check dmask / undef)')
-        r1,r2=resources(nv,ns,2,stat(asm,'LDSByteSize'),scratch,True)
+        r1,r2=resources(nv,ns,3 if getattr(ir,'ft_step',False) else 2,stat(asm,'LDSByteSize'),scratch,True)
         obj=subprocess.run([*cmd,'-filetype=obj',str(path),'-o','-'],capture_output=True,check=True).stdout
         words=text_words(obj)
         words += [0xBF810000]*((-(len(words)+16))%64+16)
@@ -756,6 +802,73 @@ def build(args):
         C2.check_c2_layout(buffers,steps,work,pool)
         c2vb=C2.c2_vbuf(buffers,pool)
         TR.check_tiers_layout(buffers,steps,work,gmv,pcb)
+        def check_ft_liveness(label,reg,order,extra_uses,ft_inputs,require_all=False):
+            ft_o,ft_s=reg['gmv_vec']
+            wait_names=('tr_gather_fast','pc_out','c2_out','gmv_gather','screen_gather')
+            wait_k=next((k for k,i in enumerate(order) if steps[i]['name'] in wait_names),None)
+            assert wait_k is not None,('FT_USES missing wait pass',label)
+            span=_uses(steps,order,extra_uses)
+            def ov(a,b): return a[0]<b[0]+b[1] and b[0]<a[0]+a[1]
+            # 1) No other buffer overlapping gmv_vec may stay live past wait_k: flow_t writes gmv_vec after the wait
+            #    pass (x3 skips that pass, x4 has a barrier), so a buffer it reads last may share the place
+            for nm,rng in span.items():
+                if nm=='gmv_vec' or nm not in reg: continue
+                if rng[0]<=wait_k<rng[1] or (rng[0]==0 and rng[1]>=len(order)-1) or nm in ('vprev','reset_flag','gmv_stats'):
+                    assert not ov(reg[nm],(ft_o,ft_s)),('FT_USES gmv_vec overlap',label,nm,rng,wait_k,reg[nm],(ft_o,ft_s))
+            # 1b) Unconditional static non-overlap check per order: every FT input in reg must not overlap gmv_vec
+            for inp in ft_inputs:
+                if inp in reg:
+                    assert not ov(reg[inp],(ft_o,ft_s)),('FT_USES static input overlap gmv_vec',label,inp,reg[inp],(ft_o,ft_s))
+            # 2) For every FT input used in this order, no overlapping buffer may overwrite it between last_w and wait_k
+            writes={}
+            for k,i in enumerate(order):
+                if k>wait_k: break
+                s=steps[i]
+                for out_nm in s['outputs']:
+                    writes.setdefault(out_nm,[]).append(k)
+            for inp in ft_inputs:
+                if inp not in reg:
+                    if require_all: assert False,('FT_USES missing required input',label,inp)
+                    continue
+                if inp not in span: continue
+                last_w=max((k for k in writes.get(inp,()) if k<wait_k),default=None)
+                if last_w is None: continue
+                for k,i in enumerate(order):
+                    if k<=last_w or k>wait_k: continue
+                    for out_nm in steps[i]['outputs']:
+                        if out_nm==inp or out_nm not in reg: continue
+                        assert not ov(reg[out_nm],reg[inp]),('FT_USES input clobbered',label,inp,last_w,wait_k,out_nm,k,reg[out_nm],reg[inp])
+        all_uses=dict(GMV_USES); all_uses.update(PC.USES)
+        tr_uses=dict(all_uses); tr_uses.update(TR.TR_USES)
+        if any(n=='tr:base_q' for n,_,_,_ in TR.TR_VBUF_SPEC):
+            for nm in TR.TR_LOWBIT_USES: tr_uses[nm]=tr_uses.get(nm,())+('tr:base_q',)
+        main_reg={k:(b.offset,b.size) for k,b in buffers.items() if k not in ('weights',)}
+        for g,(o,b) in gmv.items(): main_reg[g]=(o,b)
+        for g,(o,b) in pcb.items(): main_reg[g]=(o,b)
+        for nm,off,sz,_ in c2vb: main_reg[nm]=(off,sz)
+        for nm,off,sz,_ in TR.TR_VBUF_SPEC: main_reg[f'tr:{nm}']=(off,sz)
+        # Per-ft_mode inputs matching emit.py:flow_t/gather_t (pc_order intentionally reuses mask/zero/edge_guide4).
+        ft_m0=('corrected_flow','masktex','zero_weight','edge_guide4','protect4','reset_flag','a4','b4')
+        ft_m1=('corrected_flow','zero_weight','protect4','reset_flag','a4','b4')
+        ft_m2=('corrected_flow','protect4','reset_flag','a4','b4')
+        check_ft_liveness('base',main_reg,list(range(base_count(steps))),all_uses,ft_m0)
+        check_ft_liveness('mv',main_reg,mv_order(steps),all_uses,ft_m0)
+        check_ft_liveness('pc',main_reg,pc_order(steps),all_uses,ft_m2)
+        check_ft_liveness('c2',main_reg,C2.c2_order(steps),all_uses,ft_m2)
+        check_ft_liveness('lite',main_reg,TR.lite_order(steps),tr_uses,ft_m1)
+        check_ft_liveness('cheap',main_reg,TR.cheap_order(steps),tr_uses,ft_m1)
+        check_ft_liveness('pcl',pcl,pc_order(steps),all_uses,ft_m2,require_all=True)
+        # pc_still writes its map into h1's bytes after pc_l5: nothing pc_out_t or a later pass reads may lie there
+        porder=pc_order(steps)
+        after=next(k for k,i in enumerate(porder) if steps[i]['name']=='pc_l5')
+        so,sb=pcb['h1']          # the passes of the layers at t (pc_t_*) take the rest of it
+        assert sb==PC.T_PEN+270*480*8 and buffers['corrected_flow'].size==PC.C_RNG+270*480*4
+        for nm,(first,last) in _uses(steps,porder,all_uses).items():
+            if nm=='h1' or nm not in main_reg or (last<=after and not (nm in buffers and buffers[nm].first==0 and buffers[nm].last>=base_count(steps))):
+                continue
+            o,b=main_reg[nm]
+            if first<after+1 or first==0:
+                assert o+b<=so or so+sb<=o or nm=='protect4',('pc_still overwrites',nm,(o,b),(so,sb))
     plan=['/* generated by classic/canvas/build.py */','#pragma once','#include "canvas_shaders.h"',
           f'#define CV_COUNT {len(steps)}u',f'#define CV_TABLE_BYTES {table}u',
           f'#define CV_BUFFER_BASE {BUFFER_BASE}u',
@@ -875,7 +988,19 @@ def build(args):
                'static const uint8_t cv_lite_order[] = { '+', '.join(str(i) for i in lord)+' };',
                f'#define CV_CHEAP_COUNT {len(cord)}u',
                f'#define CV_CHEAP_WAIT {cord.index(gfast)}u',
-               'static const uint8_t cv_cheap_order[] = { '+', '.join(str(i) for i in cord)+' };']
+               'static const uint8_t cv_cheap_order[] = { '+', '.join(str(i) for i in cord)+' };',
+               f'#define CV_FT_VBUF {fttable}u',
+               f'#define CV_FT_CTRL {fttable+16}u',
+               f'#define CV_FT_MID0 {fttable+32}u',
+               f'#define CV_FT_MID1 {fttable+64}u',
+               f'#define CV_LAYER {layer}u',
+               f'#define CV_FT_KEY_BYTES {270*480*4}u',
+               f'#define CV_FT_BUF_BYTES {270*480*8}u',
+               f'#define CV_FLOW_T_PASS {next(i for i,s in enumerate(steps) if s["kind"]=="flow_t")}u',
+               f'#define CV_GATHER_T_PASS {next(i for i,s in enumerate(steps) if s["kind"]=="gather_t")}u',
+               f'#define CV_FLOW_T_CLEAR_PASS {next(i for i,s in enumerate(steps) if s["kind"]=="flow_t_clear")}u',
+               *(f'#define CV_{n.upper()}_PASS {next(i for i,s in enumerate(steps) if s["kind"]==n)}u' for n in PC.PHASE_PASSES if n!='pc_out_t'),
+               f'#define CV_PC_OUT_T_PASS {next(i for i,s in enumerate(steps) if s["kind"]=="pc_out_t")}u']
     if args.pcnet and PC.PCFEAT_OPTS.get('wg4'):
         pfi=next(i for i,s in enumerate(steps) if s['name']=='pc_feat')
         plan+=[f'#define CV_PCFEAT_PASS {pfi}u',f'#define CV_PCFEAT_WG {steps[pfi].get("wg",64)}u']
@@ -949,13 +1074,15 @@ def build(args):
             ab_lines.append(f'    {{ "{vname}", cv_pcfeat_ab_{vname}, {nb}u, 0x{r1:08x}u, 0x{r2:08x}u, {gx}u, {gy}u, {wg}u, {off}u }},')
         ab_lines.append('};')
         (out/'canvas_pcfeat_ab.h').write_text('\n'.join(ab_lines)+'\n',newline='\n')
+    cp_sig=conv_plan_signature(buffers,steps)
     with (out/'canvas_weights.h').open('w',newline='\n') as file:
-        file.write('/* RIFE 4.25 lite MIT weights, packed little-endian FP16. See canvas/LICENSE.rife. */\n#pragma once\n#include <stdint.h>\nstatic const uint16_t cv_weights[] = {\n')
+        file.write(f'/* RIFE 4.25 lite MIT weights, packed little-endian FP16. See canvas/LICENSE.rife. */\n/* conv_plan_sig: {cp_sig} */\n#pragma once\n#include <stdint.h>\nstatic const uint16_t cv_weights[] = {{\n')
         for i in range(0,len(weights),32):
             file.write('    '+','.join(f'0x{x:04x}' for x in weights[i:i+32])+',\n')
         file.write('};\n')
     weights.tofile(out/'weights.fp16')
     (out/'manifest.json').write_text(json.dumps(dict(widths=widths,residuals=residuals,steps=steps,buffers={n:asdict(v) for n,v in buffers.items()},
+                                                      conv_plan_sig=cp_sig,
                                                       pc_buffers=pcb,gmv_buffers=gmv,
                                                       pcl_buffers=pcl if args.pcnet else None,
                                                       weight_bytes=weights.nbytes,work_bytes=work,code_bytes=sizes,
@@ -980,8 +1107,10 @@ if __name__=='__main__':
     p.add_argument('--depth-step',type=int,default=4)
     p.add_argument('--mv-fg',action='store_true',help='game motion vector passes (gmv_*), dispatched only in mv mode')
     p.add_argument('--pcnet',action='store_true',help='pcnet vq passes (pc_*) on the game vectors, mv mode, runtime flag')
-    p.add_argument('--pcfeat-geom1',action='store_true',help='pc_feat: compute geometry() once per pixel via LDS coord cache + dword vprev')
-    p.add_argument('--pcfeat-batch',action='store_true',help='pc_feat: batch stream() colour texture fetches')
+    p.add_argument('--pcfeat-geom1',action='store_true',default=True,help='pc_feat: compute geometry() once per pixel via LDS coord cache + dword vprev')
+    p.add_argument('--no-pcfeat-geom1',dest='pcfeat_geom1',action='store_false')
+    p.add_argument('--pcfeat-batch',action='store_true',default=True,help='pc_feat: batch stream() colour texture fetches')
+    p.add_argument('--no-pcfeat-batch',dest='pcfeat_batch',action='store_false')
     p.add_argument('--pcfeat-wg4',action='store_true',help='pc_feat: 4-wave workgroup (256 thr = 64 cells) for 64/64-lane l0')
     p.add_argument('--pcfeat-ab',action='store_true',help='emit canvas_pcfeat_ab.h with runtime-selectable pc_feat variants in free code tail')
     p.add_argument('--lowbit',action='store_true',help='UNORM8 masks / a4 / b4, FP16 flow fields and RIFE state (graph.LOWBIT)')

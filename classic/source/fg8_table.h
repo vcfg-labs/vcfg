@@ -33,6 +33,7 @@ static int g_pcopy_ycocg_mode = 0;   // pcopy8 mode: 0 = direct copy, 1 = YCoCg-
 static void *g_pbuf = 0;
 static long g_pbuf_phys = 0;
 static size_t g_pbuf_sz = 0;
+static size_t g_pbuf_for = 0;
 static int g_pbuf_ycocg = 0;
 static int g_pbuf_valid = 0;
 static uint32_t g_pbuf_last_seq = 0;
@@ -71,10 +72,16 @@ static inline void fg8_resolve_2buf_history(uint64_t *P_io, uint64_t C, uint64_t
 // T# into [g_scan_lin_lo, g_scan_lin_hi) is linear (tile index 8, no alt_tile_mode) whatever tile index the caller passes
 // (the callers pass the game's one for all surfaces of a pass). 0..0 = none: base PS4, a linear game, a Neo path that stays tiled.
 static uint64_t g_scan_lin_lo = 0, g_scan_lin_hi = 0;
+static uint64_t g_scan_lin_add[2][2];   // the same for the buffers added while the game runs (mids_live.h)
+#define SCAN_LIN_ADDED(a) (((a) >= g_scan_lin_add[0][0] && (a) < g_scan_lin_add[0][1]) || \
+                           ((a) >= g_scan_lin_add[1][0] && (a) < g_scan_lin_add[1][1]))
 static inline void make_t_ex(uint32_t *t, uint64_t a, uint32_t w, uint32_t h, uint32_t pitch, uint32_t tidx, int is_neo)
 {
     uint32_t t6 = 0u;
     if (a >= g_scan_lin_lo && a < g_scan_lin_hi) tidx = 8u;
+#ifdef SCAN_LIN_ADDED
+    if (SCAN_LIN_ADDED(a)) tidx = 8u;
+#endif
     if (is_neo && tidx != 8u) {
         t6 = (g_t6_bit_override >= 0 && g_t6_bit_override <= 31) ? (1u << g_t6_bit_override) : GNM_T6_ALT_TILE_MODE_NEO;
     }
@@ -229,6 +236,8 @@ static inline void ycocg420_decompress_frame(const uint32_t *ycocg_in, uint32_t 
 #define VCFG_OPT_FAST_DEFINED
 static volatile int g_opt_fast __attribute__((unused)) = 0;
 #endif
+// consts.flags bit 13: option fade_hi in me1.ll (a luma-sum change above 8 % is a fade whatever the camera vector).
+#define FG8_FLAG_FADE_HI 0x2000u
 
 // table read by the mode 8 shaders (offsets are hard-coded in shaders/*8.ll and me*.ll)
 #define WA(off) ((uint64_t)(uintptr_t)(work + (off)))
@@ -243,7 +252,7 @@ static inline void fill_table8_wh(uint32_t *tb, uint64_t P, uint64_t C, uint64_t
     tb[24] = 2u | (2u << 3) | (2u << 6) | (1u << 15); tb[25] = 0; tb[26] = (1u << 20) | (1u << 22); tb[27] = 0;
     // +0x70 consts; tb[29] holds mid_idx | (t_override_q16 << 16); flags: bit 0 adaptive phase, bit 1 FG off,
     // bit 2 debug marker, bit 3 'k', bit 4 'g', bit 5 'L', bit 6 'T', bit 7 'M', bit 8 'G', bit 9 'P', bit 10 'S', bit 11 'b',
-    // bit 12 FG8_FLAG_PYR_WARM (single-frame warm pyramid fast path)
+    // bit 12 FG8_FLAG_PYR_WARM (single-frame warm pyramid fast path), bit 13 FG8_FLAG_FADE_HI (me1 fade above 8 %)
     tb[28] = r; tb[29] = mid_idx; tb[30] = flags; tb[31] = g_hud_packed;
     if (work) {
         // buffers get 16 bytes of slack: me*.ll read 12 bytes at an aligned-down row start
@@ -279,6 +288,7 @@ static inline void fill_table8(uint32_t *tb, uint64_t P, uint64_t C, uint64_t M,
 #define SLOT_TB2_OFF 0x0000u   // in each slotb (0x000..0x22F): second descriptor table for FG Fast 3-step mid2
 #define SLOT_FB2_OFF 0x0280u   // in each slotb (0x280..0x37F): 64-dword flip command buffer for FG Fast mid2
 #define OSD_SLOT_OFF 0x0400u   // in each slotb (0x400..0x63F): 64 B styles (16 rows) + 512 B chars (16x32)
+#define SLOT_FB3_OFF 0x0700u   // in each slotb (0x700..0x7FF): 64-dword flip command buffer for x4 3rd mid frame
 
 static const uint32_t g_font8x8[192] = {
     0x00000000u, 0x00000000u, /* 0x20 ' ' */ 0x183C3C18u, 0x00180018u, /* 0x21 '!' */

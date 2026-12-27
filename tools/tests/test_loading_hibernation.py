@@ -24,6 +24,8 @@ import json
 import pathlib
 import subprocess
 
+import test_lowmem_valve as lv  # noqa: E402  (host_text, SIDE_STUBS)
+
 ROOT = pathlib.Path(__file__).resolve().parents[2]
 cfg = json.loads((ROOT / "config.json").read_text(encoding="utf-8"))
 MAIN_C = (ROOT / "classic" / "source" / "main.c").read_text(encoding="utf-8")
@@ -105,7 +107,8 @@ static char g_title_id[16] = "CUSA00552";
 static int vcfg_in_family(const char *tid, const char *fam) { (void)tid; (void)fam; return 0; }
 static fg_config_t g_cfg = { 0 };
 static int g_dm_hooks = 1;
-static volatile int g_own_alloc = 0;
+/* the real per-thread own-allocation mark (own_alloc.h) */
+__REAL_OWN_ALLOC__
 static uint32_t g_dbg_allocs = 0;
 static uint32_t g_dbg_maps = 0;
 static uint32_t g_dbg_alloc_fail = 0;
@@ -228,7 +231,7 @@ static void sim_reset(size_t dm_total)
 
     g_cfg.shave_mode = 0;
     g_dm_hooks = 1;
-    g_own_alloc = 0;
+    g_own_alloc = 0; g_own_alloc_ovf = 0; memset((void *)g_own_alloc_tid, 0, sizeof(g_own_alloc_tid)); memset((void *)g_own_alloc_cnt, 0, sizeof(g_own_alloc_cnt));
     g_dbg_allocs = 0;
     g_dbg_maps = 0;
     g_dbg_alloc_fail = 0;
@@ -381,7 +384,7 @@ static int32_t sceKernelUsleep(uint32_t usec)
     if (g_sim_usleep_calls == 1 && g_pre_work != NULL) {
         g_sim_work_still_mapped_on_first_sleep = 1;
     }
-    if (g_sim_cv_blocked && g_own_alloc) g_sim_cv_sleeps_in_own_alloc++;
+    if (g_sim_cv_blocked && own_alloc_now()) g_sim_cv_sleeps_in_own_alloc++;
     if (g_sim_cv_unblock_on_sleep && g_sim_usleep_calls >= g_sim_cv_unblock_on_sleep) g_sim_cv_blocked = 0;
     if (g_sim_check_hibernating_in_sleep) {
         if (on_sub() == 0) g_sim_render_saw_hibernating = 1;
@@ -400,7 +403,7 @@ static int32_t raw_sceKernelMapDirectMemory2(void **addr, size_t len, int type, 
         return (int32_t)0x80020016u;
     g_sim_map_dm_calls++;
     void *out_va = NULL;
-    if (g_own_alloc && len <= sizeof(g_backing_buf)) {
+    if (own_alloc_now() && len <= sizeof(g_backing_buf)) {
         uintptr_t b = ((uintptr_t)g_backing_buf + 0x3FFFFu) & ~(uintptr_t)0x3FFFFu;
         out_va = (void *)b;
     } else if ((flags & 0x10) && addr && *addr != NULL) {
@@ -440,7 +443,7 @@ static int32_t sceKernelMapFlexibleMemory(void **addr, size_t len, int prot, int
     if (!addr || !len) return -1;
     g_sim_map_flex_calls++;
     uintptr_t base = 0;
-    if (g_own_alloc && len <= sizeof(g_backing_buf)) {
+    if (own_alloc_now() && len <= sizeof(g_backing_buf)) {
         base = ((uintptr_t)g_backing_buf + 0x3FFFFu) & ~(uintptr_t)0x3FFFFu;
         if (g_sim_force_misaligned_flex) {
             base += 0x4000u;
@@ -537,6 +540,7 @@ static void reset_hibernation_test_state(void)
     g_shave_last_probe_e = -1;
     g_shave_last_probe_len = 0;
     g_flex_vmap_n = 0;
+    memset((void *)g_flex_vmap, 0, sizeof(g_flex_vmap));   // the plugin never lowers the count: a slot past it is empty
     memset(g_flex_gpu_slots, 0, sizeof(g_flex_gpu_slots));
 }
 
@@ -549,12 +553,12 @@ static void test_scenario_a_cusa09311_post_menu_shave_and_hibernation(void)
     // 14 MB held by VCFG at top of pool: 12 MB g_pre_mem + 2 MB g_pre_work -> 500 MB (0x1F400000) free.
     long p_mem = 0, p_work = 0;
     void *v_mem = NULL, *v_work = NULL;
-    g_own_alloc = 1;
+    own_alloc_inc();
     ASSERT(raw_sceKernelAllocateDirectMemory(0x1F600000L, 0x20200000L, 0xC00000u, 0x200000u, 3, &p_mem) == 0);
     ASSERT(raw_sceKernelMapDirectMemory(&v_mem, 0xC00000u, 0x33, 0, p_mem, 0x200000u) == 0);
     ASSERT(raw_sceKernelAllocateDirectMemory(0x1F400000L, 0x1F600000L, 0x200000u, 0x10000u, 3, &p_work) == 0);
     ASSERT(raw_sceKernelMapDirectMemory(&v_work, 0x200000u, 0x33, 0, p_work, 0x10000u) == 0);
-    g_own_alloc = 0;
+    own_alloc_dec();
     g_pre_mem = v_mem;
     g_pre_mem_phys = p_mem;
     g_pre_size = 0xC00000u;
@@ -627,12 +631,12 @@ static void test_scenario_b_concurrent_render_and_loading_valve(void)
     {
         long pm = 0, pw = 0;
         void *vm = NULL, *vw = NULL;
-        g_own_alloc = 1;
+        own_alloc_inc();
         ASSERT(raw_sceKernelAllocateDirectMemory(0x0F000000L, 0x10000000L, 0x1000000u, 0x200000u, 3, &pm) == 0);
         ASSERT(raw_sceKernelMapDirectMemory(&vm, 0x1000000u, 0x33, 0, pm, 0x200000u) == 0);
         ASSERT(raw_sceKernelAllocateDirectMemory(0x0EE00000L, 0x0F000000L, 0x200000u, 0x10000u, 3, &pw) == 0);
         ASSERT(raw_sceKernelMapDirectMemory(&vw, 0x200000u, 0x33, 0, pw, 0x10000u) == 0);
-        g_own_alloc = 0;
+        own_alloc_dec();
         g_pre_mem = vm;
         g_pre_mem_phys = pm;
         g_pre_size = 0x1000000u;
@@ -647,9 +651,9 @@ static void test_scenario_b_concurrent_render_and_loading_valve(void)
 
     // Fill remaining 0x0EE00000 bytes so the next 2 MB request triggers Step 2 of the Memory Valve:
     long fill_phys = 0;
-    g_own_alloc = 1;
+    own_alloc_inc();
     ASSERT(raw_sceKernelAllocateDirectMemory(0, 0x0EE00000L, 0x0EE00000u, 0x200000u, 3, &fill_phys) == 0);
-    g_own_alloc = 0;
+    own_alloc_dec();
     ASSERT(dm_avail(0x200000u) == 0);
 
     g_flips = 250u;
@@ -679,11 +683,32 @@ static void test_scenario_b_concurrent_render_and_loading_valve(void)
     g_sim_done_val_at_work_release = 0;
     g_cfg.shave_mode = 1; // Valve only (no Shave)
 
+    // Registered in the game's own group (reg_mode 0, g_ext_attr_slot < 0): it is on the screen and cannot be unregistered.
+    // It stays and the game gets the ENOMEM it gets without us (as test_lowmem_valve 14b; it used to be released here).
     long step3_phys = 0;
+    g_handle = 1; g_ext_attr_slot = -1;
+    ASSERT(sceKernelAllocateDirectMemory(0, 0x10000000L, 0x1000000u, 0x200000u, 3, &step3_phys) == (int32_t)0x80020023u);
+    ASSERT(g_pre_mem != NULL && g_mbuf_state == 1);
+    // In a group of our own: gated, drained, off the screen, unregistered, then released, and the menu stays possible.
+    gpu_eop_label = 5u;
+    g_last_seq = 6u;
+    g_gpu_drain_waits = 0;
+    g_sim_usleep_calls = 0;
+    g_ext_attr_slot = 1;
+    for (int cv = 1; cv >= 0; cv--) {   // a canvas frame still on the GPU: not yet
+        if (!cv) { gpu_eop_label = 5u; g_gpu_drain_waits = 0; g_sim_usleep_calls = 0; }
+        g_sim_cv_blocked = cv;
+        if (cv) { ASSERT(sceKernelAllocateDirectMemory(0, 0x10000000L, 0x1000000u, 0x200000u, 3, &step3_phys) == (int32_t)0x80020023u); ASSERT(g_pre_mem != NULL && g_ext_attr_slot == 1); }
+    }
+    ASSERT(g_pre_mem_phys >= 0x1000000L);   // a range the reserve does not lie in: it could not help, FG stays
+    ASSERT(sceKernelAllocateDirectMemory(0, g_pre_mem_phys, 0x1000000u, 0x200000u, 3, &step3_phys) == (int32_t)0x80020023u);
+    ASSERT(g_pre_mem != NULL && g_ext_attr_slot == 1 && g_gpu_drain_waits == 0u);
     ASSERT(sceKernelAllocateDirectMemory(0, 0x10000000L, 0x1000000u, 0x200000u, 3, &step3_phys) == 0);
     ASSERT(g_gpu_drain_waits == 3u);
     ASSERT(g_sim_done_val_at_work_release == 6u);
     ASSERT(g_pre_mem == NULL && g_extra_phys == 0);
+    ASSERT(g_ext_attr_slot == -1 && g_mbuf_state == -1 && g_mem_hibernating == 0);
+    g_handle = -1;
 }
 
 // Scenario C (shave_mode = 3 guard & FlexibleMemory Onion recovery fallback):
@@ -697,9 +722,9 @@ static void test_scenario_c_shave_mode3_and_flex_recovery(void)
     g_flips = 300u;
 
     long fill_phys = 0;
-    g_own_alloc = 1;
+    own_alloc_inc();
     ASSERT(raw_sceKernelAllocateDirectMemory(0, 0x20200000L, 0x10000000u, 0x200000u, 3, &fill_phys) == 0);
-    g_own_alloc = 0;
+    own_alloc_dec();
 
     // With shave_mode == 3, a 512 MB post-menu world arena must NOT be shaved:
     long world_phys = 0;
@@ -712,11 +737,11 @@ static void test_scenario_c_shave_mode3_and_flex_recovery(void)
     {
         long pw = 0;
         void *vw = NULL;
-        g_own_alloc = 1;
+        own_alloc_inc();
         ASSERT(raw_sceKernelAllocateDirectMemory(0x0FE00000L, 0x10000000L, 0x200000u, 0x10000u, 3, &pw) == 0);
         ASSERT(raw_sceKernelMapDirectMemory(&vw, 0x200000u, 0x33, 0, pw, 0x10000u) == 0);
         ASSERT(raw_sceKernelAllocateDirectMemory(0, 0x0FE00000L, 0x0FE00000u, 0x200000u, 3, &fill_phys) == 0);
-        g_own_alloc = 0;
+        own_alloc_dec();
         g_pre_work = vw;
         g_pre_work_phys = pw;
         g_pre_work_sz = 0x200000u;
@@ -748,11 +773,11 @@ static void setup_canvas_work_d(void)
     reset_hibernation_test_state();
     long pw = 0, fill = 0;
     void *vw = NULL;
-    g_own_alloc = 1;
+    own_alloc_inc();
     ASSERT(raw_sceKernelAllocateDirectMemory(0x0E000000L, 0x10000000L, 0x2000000u, 0x10000u, 3, &pw) == 0);
     ASSERT(raw_sceKernelMapDirectMemory(&vw, 0x2000000u, 0x33, 0, pw, 0x10000u) == 0);
     ASSERT(raw_sceKernelAllocateDirectMemory(0, 0x0E000000L, 0x0E000000u, 0x200000u, 3, &fill) == 0);
-    g_own_alloc = 0;
+    own_alloc_dec();
     g_pre_work = vw; g_pre_work_phys = pw; g_pre_work_sz = 0x2000000u; g_work = (uint8_t *)vw;
     g_pre_mem = (void *)0x550080000000ULL; g_pre_size = 0x800000u;   // the canvas scanout buffer (not touched here)
     g_mbuf_state = 1; g_gpu_state = 1; g_canvas_mode = 1;
@@ -812,9 +837,12 @@ def main() -> None:
     out.mkdir(parents=True, exist_ok=True)
     source = out / "test_loading_hibernation.c"
     bitcode = out / "test_loading_hibernation.bc"
-    source.write_text(
+    source.write_text(lv.host_text(
         HARNESS_C
         + "\n"
+        + lv.SIDE_STUBS
+        + lv.VIDEO_STUBS
+        + "static void lg(const char *fmt, ...) { (void)fmt; }\n"
         + HOOKS_DECLS
         + "\n"
         + HOOKS_VMAP
@@ -825,7 +853,7 @@ def main() -> None:
         + "\n"
         + MAIN_ALLOC_PART2
         + "\n"
-        + TESTS_MAIN_C,
+        + TESTS_MAIN_C),
         encoding="utf-8",
     )
     llvm = pathlib.Path(cfg["llvm_bin"])
@@ -837,6 +865,8 @@ def main() -> None:
             "-Wall",
             "-Wextra",
             "-Werror",
+            "-Wno-unused-function",   # the extracted ranges hold more than these scenarios call
+            "-Wno-unused-variable",
             "-fno-builtin",
             "-emit-llvm",
             "-c",

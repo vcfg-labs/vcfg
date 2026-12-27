@@ -62,7 +62,7 @@ def part_a():
     for s in ('make_v(tb + 168, cvb + CV_C236_CVB_CAM3', 'make_v(tb + 172, cvb + CV_C236_CVB_CAM1', 'make_v(tb + 180,',   # R11: own block
               'cv_c236_cv_page + CV_C236_CVT_OFF', 'C236_DISPATCH(15u, 12u)'):
         assert s in ct, s
-    assert 'CV_C236_CVS_OFF 0xFA0u' in ct and 'CV_C236_CVT_OFF 0xF00u' in ct
+    assert 'CV_C236_CVS_OFF 0x1020u' in ct and 'CV_C236_CVT_OFF 0xF80u' in ct
     # R8 flag modes: 1 = RW me3 (me3r) + me1c, 5 = me3c (round 7) + me1c, 2 = me1c, 3 = me3r; me3r code in the A3 tail
     # R11: the mode -> shader bits moved to camcb.c cam_cv_route (gv_cv_route); the code in gv_camvec_block
     cb = (SRC / 'camcb.c').read_text(encoding='utf-8')

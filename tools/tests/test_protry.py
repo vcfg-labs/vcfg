@@ -280,7 +280,8 @@ def grab(src, pat, what):
 e_fmt_new = grab(sta, r"if \(g_canvas_mode && \((\(g_is_neo && !pro_cv_ok\) \|\| g_bw != 1920u \|\| g_bh != 1080u \|\| !cv_dfmt_ok\(g_t_dfmt, g_cv_scanout_fmt\))\)\) \{",
                  "the canvas format condition")
 e_fmt_old = "g_is_neo || g_bw != 1920u || g_bh != 1080u || !cv_dfmt_ok(g_t_dfmt, g_cv_scanout_fmt)"
-e_10_new = grab(sta, r"!g_cv_10bit && !g_detected_60fps &&\s*(\(!g_is_neo \|\| pro_cv_ok\)) && g_bw == 1920u", "the 10-bit step-3 term")
+# 2026-12-22: the ~60 fps start takes the step too (it gets there at 100 / 120 Hz only); the Neo term under test is unchanged
+e_10_new = grab(sta, r"!g_cv_10bit &&\s*(\(!g_is_neo \|\| pro_cv_ok\)) && g_bw == 1920u", "the 10-bit step-3 term")
 e_10_old = "!g_is_neo"
 e_fw_new = grab(sta, r"\"CANVAS HDR PQ\" :\s*(\(g_is_neo && !pro_cv_ok && !g_pro_auto\)) \? \"CANVAS NEO\"", "the fwhy term")
 e_fw_old = "g_is_neo"
@@ -393,6 +394,8 @@ check("D: OK" in outD, "D: launcher option round trip")
 #           F5a (update_client.c vcfg_update_health sees pro_cls- strike), F6b (watchdog log prints real strike kind).
 wd_poll_src = func(MAIN_C, "static void prodiag_wd_poll(uint32_t cur_flip)") + "\n}\n"
 wd_note_src = func(MAIN_C, "static void prodiag_wd_note_submit(uint64_t mid_va, uint32_t slot, uint32_t seq, size_t surf_bytes)") + "\n}\n"
+wd_note_src += grab(MAIN_C, r"(static inline void pro_wd_pend_drop\(uint32_t slot\) \{[^\n]*\n)", "E pend_drop")
+wd_note_src += func(MAIN_C, "static void prodiag_wd_pair(int sent, uint64_t mid_va, uint32_t slot, uint32_t seq, size_t surf_bytes)") + "\n}\n"
 post8_src = func(MAIN_C, "static uint32_t build_dcb_post8(")
 check("if (g_is_neo > 0 && g_pro_wd_last_seq && g_pro_wd_last_slot == slot) g_pro_wd_last_seq = 0;" in post8_src,
       "E/F1: build_dcb_post8 clears stale watchdog seq when reusing its slot (Pro only)")
@@ -409,6 +412,8 @@ CE1 = r'''
 #define SLOT0   0x1000u
 #define SLOT_SZ 0x1000u
 #define W8_MISC 0x100u
+#define W8_L3A  0x1000u
+#define W8_L3B  0x9000u
 #define VN_PRO  99u
 #define VN_INERT_OTHER 98u
 static int g_is_neo = 1, g_pro_cls = 1, g_fg_off = 0, g_inject_on = 8;
@@ -421,8 +426,13 @@ static ProWdState g_pro_wd;
 static uint64_t g_pro_wd_last_mid_va = 0;
 static uint32_t g_pro_wd_last_slot = 0, g_pro_wd_last_seq = 0;
 static size_t g_pro_wd_last_bytes = 0;
+static uint64_t g_pro_wd_last_t = 0, g_pro_wd_pend_mid_va = 0, g_pro_wd_pend_t = 0;
+static uint32_t g_pro_wd_pend_slot = 0, g_pro_wd_pend_seq = 0, g_pro_wd_pend_fresh = 0;
+static size_t g_pro_wd_pend_bytes = 0;
+static uint64_t g_now_us = 1000000u;
+static uint64_t sceKernelGetProcessTime(void) { return g_now_us; }
 static uint8_t fake_gpu[SLOT0 + 4u * SLOT_SZ];
-static uint8_t fake_work[0x200];
+static uint8_t fake_work[0x11000];
 static uint32_t fake_mid[1024];
 static uint8_t *g_gpu = fake_gpu, *g_work = fake_work;
 static int g_strike_writes = 0, g_strike_clears = 0, g_vn_pro = 0;
@@ -442,14 +452,15 @@ static void reset_wd(void) {
     g_is_neo = 1; g_pro_cls = 1; g_fg_off = 0; g_inject_on = 8;
     g_pro_try_active = 1; g_pro_try_strike_armed = 1; g_pro_try_tripped = 0;
     g_pro_strike_kind = "pro_cls";
-    g_pro_wd_last_mid_va = 0; g_pro_wd_last_slot = 0; g_pro_wd_last_seq = 0; g_pro_wd_last_bytes = 0;
+    g_pro_wd_last_mid_va = 0; g_pro_wd_last_slot = 0; g_pro_wd_last_seq = 0; g_pro_wd_last_bytes = 0; g_pro_wd_pend_seq = 0; g_now_us = 1000000u;
     g_strike_writes = 0; g_strike_clears = 0; g_vn_pro = 0;
     g_last_why[0] = g_last_stage[0] = g_last_lg[0] = g_inert_reason[0] = 0;
 }
 static volatile uint32_t *slot_lbl(uint32_t slot) { return (volatile uint32_t *)(fake_gpu + SLOT0 + slot * SLOT_SZ + 0x900u); }
-static void set_luma(uint32_t v) { *(uint32_t *)(fake_work + W8_MISC + 8u) = v; *(uint32_t *)(fake_work + W8_MISC + 12u) = v; }
+static void set_luma(uint32_t v) { memset(fake_work + W8_L3A, 40, 240u * 135u); memset(fake_work + W8_L3B, 40, 240u * 135u); *(uint32_t *)(fake_work + W8_MISC + 8u) = v; *(uint32_t *)(fake_work + W8_MISC + 12u) = v; }
 static void post8_reuse(uint32_t slot, uint32_t seq) {
     if (g_is_neo > 0 && g_pro_wd_last_seq && g_pro_wd_last_slot == slot) g_pro_wd_last_seq = 0;
+    if (g_is_neo > 0 && g_pro_wd_pend_seq && g_pro_wd_pend_slot == slot) g_pro_wd_pend_seq = 0;
     *slot_lbl(slot) = 0u;
     *slot_lbl(slot) = seq;
 }
@@ -501,9 +512,10 @@ int main(void) {
     post8_reuse(2u, 126u);
     prodiag_wd_poll(127u);
     if (g_pro_wd.hang_consec != 0u || g_pro_try_tripped) { printf("FAIL 1d\n"); bad = 1; }
-    /* 1e: Real GPU hang while FG frames keep submitting -> trips on 10th hung poll + F6b logs pro_cls- */
+    /* 1e: Real GPU hang while FG frames keep submitting (100 ms flips) -> trips after 3 stale (>= 500 ms) polls + F6b logs pro_cls- */
     reset_wd();
-    for (uint32_t f = 200u; f < 211u; f++) {
+    for (uint32_t f = 200u; f < 230u; f++) {
+        g_now_us += 100000u;   /* 100 ms per flip: stale (>= 500 ms) checks start at the 6th poll, trip on the 3rd */
         prodiag_wd_poll(f);
         if (!g_pro_try_tripped) {
             uint32_t s = f & 3u;
@@ -522,17 +534,115 @@ int main(void) {
         printf("FAIL 1e/F6b log: stage=[%s] lg=[%s]\n", g_last_stage, g_last_lg);
         bad = 1;
     }
+    if (!strstr(g_last_lg, "label=0x0 want=0x") || !strstr(g_last_lg, "age_ms=")) { printf("FAIL 1e label log: [%s]\n", g_last_lg); bad = 1; }
+    /* 1h: label always ~1 frame late (written after the next poll) for 30 flips at 33 ms -> NO trip, then good frames still credited */
+    reset_wd();
+    set_luma(PRO_WD_LUMA_MIN + 1000u);
+    for (int i = 0; i < 1024; i++) fake_mid[i] = 0x00112233u;
+    for (uint32_t f = 300u; f < 800u; f++) {
+        g_now_us += 33333u;
+        prodiag_wd_poll(f);
+        if (f > 300u) *slot_lbl((f - 1u) & 3u) = f - 1u;   /* previous submit completes just after this poll */
+        prodiag_wd_note_submit((uint64_t)(uintptr_t)fake_mid, f & 3u, f, sizeof(fake_mid));
+    }
+    if (g_pro_try_tripped || !g_pro_try_active || g_pro_wd.hang_consec != 0u || g_strike_writes != 0 ||
+        !g_pro_wd.armed_cleared || g_strike_clears != 1 || g_pro_try_strike_armed) {
+        printf("FAIL 1h late label: tripped=%d act=%d hang=%u wr=%d good=%u cleared=%d clears=%d armed=%d\n", g_pro_try_tripped, g_pro_try_active, g_pro_wd.hang_consec, g_strike_writes, g_pro_wd.good_frames, g_pro_wd.armed_cleared, g_strike_clears, g_pro_try_strike_armed);
+        bad = 1;
+    }
+    /* 1e2/1e3: real hang at 30 fps (33.3 ms) and 60 fps (16.7 ms) flips with a submit every flip -> must still trip within ~1 s */
+    for (int hz = 0; hz < 2; hz++) {
+        uint64_t step = hz ? 16667u : 33333u, t_start;
+        reset_wd();
+        t_start = g_now_us;
+        for (uint32_t f = 500u; f < 700u && !g_pro_try_tripped; f++) {
+            g_now_us += step;
+            prodiag_wd_poll(f);
+            if (!g_pro_try_tripped) {
+                *slot_lbl(f & 3u) = 0u;   /* GPU hung: never writes seq */
+                prodiag_wd_note_submit((uint64_t)(uintptr_t)fake_mid, f & 3u, f, sizeof(fake_mid));
+            }
+        }
+        if (!g_pro_try_tripped || strcmp(g_last_why, "gpu_timeout") != 0 || g_now_us - t_start > 1000000u + 2u * step) {
+            printf("FAIL 1e%d hang at %s: tripped=%d why=%s elapsed_us=%llu\n", hz + 2, hz ? "60fps" : "30fps", g_pro_try_tripped, g_last_why, (unsigned long long)(g_now_us - t_start));
+            bad = 1;
+        }
+    }
+    /* 1i: label never written, polls every 100 ms: no trip while < 500 ms old, trips only after 3 stale checks */
+    reset_wd();
+    *slot_lbl(1u) = 0u;
+    prodiag_wd_note_submit((uint64_t)(uintptr_t)fake_mid, 1u, 401u, sizeof(fake_mid));
+    for (uint32_t i = 0; i < 4u; i++) {   /* age 100..400 ms; follow-up submits (slot 1 again after 4 flips = handoff) keep arriving */
+        g_now_us += 100000u; prodiag_wd_poll(402u + i);
+        *slot_lbl((402u + i) & 3u) = 0u;
+        prodiag_wd_note_submit((uint64_t)(uintptr_t)fake_mid, (402u + i) & 3u, 402u + i, sizeof(fake_mid));
+    }
+    if (g_pro_try_tripped) { printf("FAIL 1i early trip\n"); bad = 1; }
+    for (uint32_t i = 0; i < 2u; i++) {
+        g_now_us += 100000u; prodiag_wd_poll(410u + i);
+        *slot_lbl((410u + i) & 3u) = 0u;
+        prodiag_wd_note_submit((uint64_t)(uintptr_t)fake_mid, (410u + i) & 3u, 410u + i, sizeof(fake_mid));
+    }   /* age 500, 600 ms: 2 stale */
+    if (g_pro_try_tripped) { printf("FAIL 1i trip before 3 stale\n"); bad = 1; }
+    g_now_us += 100000u; prodiag_wd_poll(420u);   /* 700 ms: 3rd stale */
+    if (!g_pro_try_tripped || strcmp(g_last_why, "gpu_timeout") != 0 || !strstr(g_last_lg, "age_ms=700")) {
+        printf("FAIL 1i never written: tripped=%d why=%s lg=[%s]\n", g_pro_try_tripped, g_last_why, g_last_lg);
+        bad = 1;
+    }
+    /* 1j: a pair that never got to the GPU (no place in the flip queue, the memory valve), generation then pauses for a second:
+       no trip; also when an older pair of the same place was still awaited (the build has cleared its label) */
+    for (int older = 0; older < 2; older++) {
+        reset_wd();
+        if (older) { *slot_lbl(1u) = 0u; prodiag_wd_pair(1, (uint64_t)(uintptr_t)fake_mid, 1u, 397u, sizeof(fake_mid)); prodiag_wd_poll(398u); }
+        *slot_lbl(1u) = 0u;
+        prodiag_wd_pair(0, (uint64_t)(uintptr_t)fake_mid, 1u, 401u, sizeof(fake_mid));
+        for (uint32_t f = 402u; f < 440u; f++) { g_now_us += 33366u; prodiag_wd_poll(f); }
+        if (g_pro_try_tripped || g_strike_writes != 0) { printf("FAIL 1j a pair that was not sent (older %d): %s\n", older, g_last_why); bad = 1; }
+    }
     /* 1f: Base PS4 (g_is_neo == 0): prodiag_wd_poll is a no-op */
     reset_wd();
     g_is_neo = 0; g_pro_wd_last_mid_va = (uint64_t)(uintptr_t)fake_mid; g_pro_wd_last_seq = 120u; g_pro_wd_last_bytes = sizeof(fake_mid);
     for (uint32_t f = 121u; f < 140u; f++) prodiag_wd_poll(f);
     if (g_pro_try_tripped || g_pro_wd.hang_consec != 0u || g_strike_writes != 0) { printf("FAIL 1f base\n"); bad = 1; }
+    /* 1g: lit luma but W8_L3B (source plane) black, mid all zero, 500 polls (> 150 good-blip limit, < 600 allzero limit)
+     * -> src_nz = 0 -> NO black_frame trip, no strike; control: both planes lit -> black_frame trips */
+    reset_wd();
+    set_luma(PRO_WD_LUMA_MIN + 5000u);
+    memset(fake_work + W8_L3B, 0, 240u * 135u);
+    for (uint32_t f = 300u; f < 800u; f++) {
+        uint32_t s = f & 3u;
+        *slot_lbl(s) = f;
+        prodiag_wd_note_submit((uint64_t)(uintptr_t)fake_mid, s, f, sizeof(fake_mid));
+        prodiag_wd_poll(f);
+    }
+    if (g_pro_try_tripped || !g_pro_try_active || g_pro_wd.black_consec != 0u || g_strike_writes != 0) {
+        printf("FAIL 1g black src plane: tripped=%d act=%d black=%u wr=%d\n", g_pro_try_tripped, g_pro_try_active, g_pro_wd.black_consec, g_strike_writes);
+        bad = 1;
+    }
+    reset_wd();
+    set_luma(PRO_WD_LUMA_MIN + 5000u);
+    for (uint32_t f = 300u; f < 800u; f++) {
+        uint32_t s = f & 3u;
+        *slot_lbl(s) = f;
+        prodiag_wd_note_submit((uint64_t)(uintptr_t)fake_mid, s, f, sizeof(fake_mid));
+        prodiag_wd_poll(f);
+    }
+    if (!g_pro_try_tripped || g_strike_writes != 1 || strcmp(g_last_why, "black_frame") != 0) {
+        printf("FAIL 1g control lit planes: tripped=%d wr=%d why=%s\n", g_pro_try_tripped, g_strike_writes, g_last_why);
+        bad = 1;
+    }
     printf(bad ? "E1: FAILED\n" : "E1: OK\n");
     return bad;
 }
 '''
 outE1 = run_c("protry_e1", CE1)
 check("E1: OK" in outE1, "E/F1+F6b: watchdog stale-seq / post8 slot reuse / real hang / strike log")
+# both hooks tell the watchdog of a pair only after its submit, or that it was not sent; never at the build
+for sig, sent in (("int32_t rc = gnm_submit_and_flip_raw(has_wl, workload, ncount,", "prodiag_wd_pair(rc == 0, wd_mid, slot, g_flips, wd_bytes);"),
+                  ("if (!gpu_flip) s_rc = vout_submit_dcb(mine, n);", "prodiag_wd_pair(s_rc == 0, wd_mid, slot, vf, wd_bytes);")):
+    check(MAIN_C.count(sig) == 1 and MAIN_C.count(sent) == 1 and 0 < MAIN_C.index(sent) - MAIN_C.index(sig) < 900, f"E: {sent}")
+check(MAIN_C.count("prodiag_wd_pair(0, wd_mid, slot, 0u, wd_bytes);") == 2 and MAIN_C.count("prodiag_wd_note_submit(") == 2,
+      "E: a pair that was not sent, both hooks; nothing else notes one")
 
 # F2 + F3: extract real plugin_load expressions (late_alloc, s14_decide, gv_load) and real prodiag_log_frame120 strike block
 e_late = grab(MAIN_C, r"int late_alloc = (g_canvas_mode \|\| g_pro_cls_off \|\| \(!g_bench_enabled &&[^;]+);", "F2 late_alloc expr")
@@ -548,9 +658,10 @@ CE2 = r'''
 #include <stdio.h>
 #include <stdint.h>
 #define LOG_DIR "/data/bb_probe"
-struct { int shave_mode, reg_mode, fps_lock; } g_cfg;
+struct { int shave_mode, reg_mode, fps_lock, target_hz; } g_cfg;
 static int g_is_neo, g_canvas_mode, g_pro_cls_off, g_bench_enabled, g_pro_try, g_pro_cls;
 static int g_fmt_supported, g_inject_on, g_detected_60fps, g_fg_off, g_auto_route, g_res_ok, g_mbufs_ok;
+static inline int native60_blocks_fg(void) { return g_detected_60fps && !(g_cfg.fps_lock == 30 && !g_auto_route) && g_cfg.target_hz < 100; }
 static volatile int g_pro_try_strike_armed, g_pro_try_active;
 static uint32_t g_bw, g_bh;
 static const char *g_title_id = "CUSA08519";

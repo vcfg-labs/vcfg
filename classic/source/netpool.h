@@ -130,6 +130,7 @@ typedef struct {
     uint64_t flex_margin;   /* FlexibleMemory left to the game */
     int have_reserve;       /* the late display reserve already holds the scanout */
     uint64_t margin;        /* np_slim (main.c): the margin beside a fresh scanout; 0 = the 4 MB */
+    int exact;              /* scan_exact (main.c): no margin at all, the scanout may take the last free block */
 } NpFitIn;
 enum { NP_FIT_NONE = 0, NP_FIT_ALL, NP_FIT_NOHIST, NP_FIT_HIST };
 
@@ -138,6 +139,7 @@ static int np_dm_fits(const NpFitIn *in, uint64_t rest)
 {
     rest += in->own;
     if (in->have_reserve) return in->dm_64k >= rest;
+    if (in->exact) return in->dm_big >= in->scan + rest;
     return in->dm_big >= in->scan + (in->margin ? in->margin : 0x400000u) && in->dm_big >= in->scan + rest;
 }
 
@@ -254,14 +256,62 @@ static void np_beat(const PhOps *o, uint64_t now)
     o->write_text(NP_DIR "/physhm-d.alive", t);
 }
 
+/* pool_fallback (main.c, plugin_load): an armed pool whose creator cannot come gives its place to another source;
+   2 (dev builds): a test, the creator is not sent */
+static int g_np_fb = 0;
+
 static void np_send(const PhOps *o, uint64_t now)
 {
     Np *n = &g_np;
     n->sent = 1;
-    ph_d_autostart(o);   /* D3: checks .bin against .sig, spoils an old ready file, one send; a refusal is in the log */
+    int r = g_np_fb == 2 ? PH_SEND_REFUSED : ph_d_autostart(o);   /* D3: checks .bin against .sig, spoils an old ready file, one send; a refusal is in the log */
     n->phase = NP_P_WAIT;
     n->t_wait = now;
     n->t_poll = 0;
+    /* nothing was sent, so no ready file can appear: the answer is known now, not after NP_READY_US */
+    if (g_np_fb && r != PH_SEND_SENT) np_end(o, "NP-NO-CREATOR", "the creator was not sent; nothing was taken");
+}
+
+/* the armed service ended without a pool and holds nothing */
+static int np_lost(void)
+{
+    return g_np.on && __atomic_load_n(&g_np.st, __ATOMIC_ACQUIRE) == NP_FAILED && !g_np.vg && g_np.fd < 0;
+}
+
+/* the whole canvas pool is there */
+static int np_there(void)
+{
+    return g_np.on && __atomic_load_n(&g_np.st, __ATOMIC_ACQUIRE) == NP_READY && g_np.plan.mask == NP_ALL;
+}
+
+/* a creator's ready file, not one spoiled before the send */
+static int np_ready_read(const PhOps *o, char *rb, int n)
+{
+    static const char head[] = "vcfg-phd 1\n";
+    int k = o->read_text(NP_DIR "/physhm-d.ready", rb, n), ready = k >= 11;
+    for (int i = 0; ready && i < 11; i++) ready = rb[i] == head[i];
+    return ready ? k : 0;
+}
+
+/* The creator was sent and did not answer in time. One that starts only now deletes the word it got (physhm-d.done) with the other files of
+   the session before, and holds its 32 MB for ten minutes: it is told again as soon as its ready file is there (io thread, once a second,
+   until the creator would leave anyway). */
+#define NP_LATE_US 900000000ull
+static uint64_t g_np_late;
+static void np_late(const PhOps *o, uint64_t now)
+{
+    static uint64_t next;
+    char rb[32];
+    uint64_t t = __atomic_load_n(&g_np_late, __ATOMIC_ACQUIRE);
+    if (!t || now < next) return;
+    next = now + 1000000u;
+    int ready = np_ready_read(o, rb, (int)sizeof(rb)) != 0;
+    if (!ready && now - t < NP_LATE_US) return;
+    if (ready) {
+        o->write_text(NP_DIR "/physhm-d.done", "too late\n");
+        ph_log(o, "the creator was ready only %llu s after the wait was over: told to leave", (unsigned long long)((now - t) / 1000000u));
+    }
+    __atomic_store_n(&g_np_late, 0, __ATOMIC_RELEASE);
 }
 
 /* Open by name, check, map for the GPU, charge check, attach, place and write the CPU-written groups, publish. */
@@ -521,13 +571,13 @@ static void np_tick(const PhOps *o, const NpX *x, uint64_t now)
     }
     if (n->phase == NP_P_WAIT) {
         char rb[160];
-        int k = o->read_text(NP_DIR "/physhm-d.ready", rb, (int)sizeof(rb));
-        static const char head[] = "vcfg-phd 1\n";
-        int ready = k >= 11;
-        for (int i = 0; ready && i < 11; i++) ready = rb[i] == head[i];
-        if (!ready) {
-            if (now - n->t_wait >= NP_READY_US)
+        int k = np_ready_read(o, rb, (int)sizeof(rb));
+        if (!k) {
+            if (now - n->t_wait >= NP_READY_US) {
+                o->write_text(NP_DIR "/physhm-d.done", "too late\n");   /* one that is only slow would hold 32 MB for ten minutes */
+                __atomic_store_n(&g_np_late, now, __ATOMIC_RELEASE);
                 np_end(o, "NP-NO-CREATOR", "no ready file from the creator; nothing was taken");
+            }
             return;
         }
         if (k >= (int)sizeof(rb)) k = (int)sizeof(rb) - 1;
@@ -629,16 +679,25 @@ static const NpX g_np_x = { canvas_np_stage, canvas_np_stats };
 // A classic-by-default title (cv_classic_title: the canvas never fitted its memory) that the flag lists starts as a
 // canvas title, because only the pool makes the canvas possible there. If that launch ends without frame generation
 // (no pool, or the canvas refused), /data/bb_probe/netpool-<TITLE>.nopool is left behind and the next launches are
-// classic again, as before this file, until the owner deletes it.
+// classic again, as before this file, until RETRY in the app or another version of the plugin (busy_memo.h, mark_holds).
+static int mark_on_disk(const char *path)   // the file is there and speaks for this version (busy_memo.h, mark_holds)
+{
+    char b[128] = {0};
+    int fd = sceKernelOpen(path, 0 /*O_RDONLY*/, 0);
+    if (fd < 0) return 0;
+    long n = (long)sceKernelRead(fd, b, sizeof(b) - 1);
+    sceKernelClose(fd);
+    b[n > 0 ? n : 0] = 0;
+    return mark_holds(b, VCFG_TRACE_VERSION);
+}
 static void np_strike_path(char *p, size_t n) { snprintf(p, n, LOG_DIR "/netpool-%s.nopool", g_title_id); }
+static int g_np_retry = 0;   // pool_fallback: this start tries the canvas once more, the strike stays on the disk (main.c)
 static int np_strike_read(void)
 {
+    if (g_np_retry) return 0;
     char p[64];
     np_strike_path(p, sizeof(p));
-    int fd = sceKernelOpen(p, 0, 0);
-    if (fd < 0) return 0;
-    sceKernelClose(fd);
-    return 1;
+    return mark_on_disk(p);
 }
 static void np_strike_write(const char *why)
 {
@@ -646,7 +705,9 @@ static void np_strike_write(const char *why)
     np_strike_path(p, sizeof(p));
     int fd = sceKernelOpen(p, 0x601, 0666);
     if (fd < 0) return;
-    sceKernelWrite(fd, why, strlen(why));
+    char b[96];
+    int n = snprintf(b, sizeof(b), "%.60s v=" VCFG_TRACE_VERSION "\n", why);
+    if (n > 0) sceKernelWrite(fd, b, (size_t)n < sizeof(b) ? (size_t)n : sizeof(b) - 1u);
     sceKernelClose(fd);
 }
 
@@ -692,13 +753,21 @@ static void *np_thread(void *arg)
     }
     return NULL;
 }
+static void *(*g_np_thread_fn)(void *) = np_thread;   // beta21 sysflex.h: sfp_thread for an in-process sysflex pool
 
 // The game's first flip (either flip hook): start the service thread once. Only for a canvas title: the classic path
 // has no use for the pool.
+static int g_np_started = 0;   // both flip hooks call np_start; their first flips may run at once on two threads
+// pool_fallback: np_start may run once more, with another g_np_thread_fn. Only after np_lost(): that thread has set
+// NP_P_END, nothing sets the phase back, so all it can still do is leave its loop.
+static void np_rearm(void)
+{
+    __atomic_store_n(&g_np.decided, 0, __ATOMIC_RELEASE);   // the canvas decision runs again, with the new pool
+    __atomic_store_n(&g_np_started, 0, __ATOMIC_RELEASE);
+}
 static void np_start(void)
 {
-    static int started = 0;   // both flip hooks call this; their first flips may run at once on two threads
-    if (!g_np.on || __atomic_exchange_n(&started, 1, __ATOMIC_ACQ_REL)) return;
+    if (!g_np.on || __atomic_exchange_n(&g_np_started, 1, __ATOMIC_ACQ_REL)) return;
     if (!g_canvas_mode) {
         g_np.on = 0;
         lg("netpool: listed, but this launch is not a canvas launch: the pool is not requested\n");
@@ -712,12 +781,16 @@ static void np_start(void)
     g_np.grp[NP_G_CODE] = CV_DEPTH_A_OFFSET - CV_CODE_OFFSET;
     g_np.grp[NP_G_DEPTH] = CV_POOL_BYTES - CV_DEPTH_A_OFFSET;
     __atomic_store_n(&g_np.st, NP_PENDING, __ATOMIC_RELEASE);
-    np_logf("NETPOOL service start: title %s%s; one attempt: creator to 127.0.0.1:%d unless one is alive, ready file "
-            "within %u s, the frame-120 set-up waits at most %u s for it", g_title_id,
-            g_np.forced ? " (classic by default, canvas because of the pool)" : "", PH_D_PORT,
-            (unsigned)(NP_READY_US / 1000000u), (unsigned)(NP_HOLD_US / 1000000u));
+    if (g_np_thread_fn != np_thread)
+        np_logf("NETPOOL service start: title %s; in-process pool (no creator), the frame-120 set-up waits at most %u s "
+                "for it", g_title_id, (unsigned)(NP_HOLD_US / 1000000u));
+    else
+        np_logf("NETPOOL service start: title %s%s; one attempt: creator to 127.0.0.1:%d unless one is alive, ready file "
+                "within %u s, the frame-120 set-up waits at most %u s for it", g_title_id,
+                g_np.forced ? " (classic by default, canvas because of the pool)" : "", PH_D_PORT,
+                (unsigned)(NP_READY_US / 1000000u), (unsigned)(NP_HOLD_US / 1000000u));
     OrbisPthread th;
-    int r = scePthreadCreate(&th, NULL, np_thread, NULL, "bb_np");
+    int r = scePthreadCreate(&th, NULL, g_np_thread_fn, NULL, "bb_np");
     if (r != 0) {
         np_logf("NETPOOL RESULT NP-NO-THREAD (scePthreadCreate 0x%08x): the canvas decides as without the pool", (unsigned)r);
         g_np.phase = NP_P_END;

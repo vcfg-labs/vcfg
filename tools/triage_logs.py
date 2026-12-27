@@ -387,8 +387,15 @@ def _extract_single_boot_section(boot_txt: str) -> dict[str, Any] | None:
     }
 
 
-def extract_all_boot_traces(text: str) -> list[dict[str, Any]]:
-    """Extract all deterministic DirectMemory + RegisterBuffers boot traces from a log or bundle."""
+PASSIVE_BOOT_RE = re.compile(r"passive state|hooks only observe")
+
+
+def extract_all_boot_traces(text: str, mark_passive: bool = False) -> list[dict[str, Any]]:
+    """Extract all deterministic DirectMemory + RegisterBuffers boot traces from a log or bundle.
+
+    With mark_passive, each trace gets "passive": True/False, decided from its own boot section only
+    (the plugin held no memory in a passive boot, so a replay of it with an active plugin is meaningless).
+    The flag is off by default: the exported trace format is unchanged."""
     results: list[dict[str, Any]] = []
     boot_sec_re = re.compile(
         r"====\s*(?:boot stages|early start stages[^=]*)\s*\(/data/bb_probe/boot-(CUSA\d{5})\.txt[^=]*====\n(.*?)(?=\n[ \t]*====\s+|\Z)",
@@ -399,11 +406,15 @@ def extract_all_boot_traces(text: str) -> list[dict[str, Any]]:
         for m in matches:
             tr = _extract_single_boot_section(m.group(2))
             if tr and tr["title_id"] != "UNKNOWN":
+                if mark_passive:
+                    tr["passive"] = bool(PASSIVE_BOOT_RE.search(m.group(2)))
                 results.append(tr)
         return results
 
     tr = _extract_single_boot_section(text)
     if tr and tr["title_id"] != "UNKNOWN":
+        if mark_passive:
+            tr["passive"] = bool(PASSIVE_BOOT_RE.search(text))
         results.append(tr)
     return results
 
@@ -608,6 +619,143 @@ def detect_symptoms(
     return symptoms
 
 
+RE_RAW_OOM = re.compile(
+    r"AllocateDirectMemory\([^)]*\)\s*=\s*0x80020023|AllocDM\([^)]*\)\s*=\s*0x80020023|alloc_fail=[1-9]"
+)
+RE_OOM_RENDER_PROGRESS = re.compile(
+    r"(?:Present\s*(?:#\s*|\s*[:=]\s*)[1-9]\d*|\bgnm\s*#[1-9]\d*|\bmode4\s*#\d+|"
+    r"\bvout\s+(?:fg|inject)\s*#\d+|\bSubmitAndFlip\s*#\d+)",
+    re.I,
+)
+
+
+def _has_terminal_oom_burst(sec_text: str) -> bool:
+    """Return True when a log section ends with >=3 unrecovered 0x80020023 / alloc_fail events."""
+    tail_oom = 0
+    for ln in sec_text.splitlines():
+        if RE_RAW_OOM.search(ln):
+            tail_oom += 1
+        elif RE_OOM_RENDER_PROGRESS.search(ln):
+            tail_oom = 0
+    return tail_oom >= 3
+
+
+def _terminal_oom_max_flip(sec_text: str) -> int:
+    """Highest Present # (flip index) inside a section's trailing unrecovered OOM run, 0 when there is none."""
+    tail_oom = 0
+    max_flip = 0
+    for ln in sec_text.splitlines():
+        if RE_RAW_OOM.search(ln):
+            tail_oom += 1
+            m = re.search(r"f:(\d+)", ln)
+            if m:
+                max_flip = max(max_flip, int(m.group(1)))
+        elif RE_OOM_RENDER_PROGRESS.search(ln):
+            tail_oom = 0
+    return max_flip if tail_oom >= 3 else 0
+
+
+def _has_fatal_raw_oom(text: str, flips: int, l2_shave: bool) -> bool:
+    """Detect fatal raw DirectMemory OOM (early <120 flips without shave, or unrecovered terminal burst)."""
+    if not RE_RAW_OOM.search(text):
+        return False
+    if flips < 120 and not l2_shave:
+        return True
+    return any(_has_terminal_oom_burst(sec) for sec in _split_sections(text))
+
+
+def _split_sections(text: str) -> list[str]:
+    matches = list(SECTION_RE.finditer(text))
+    return (
+        [
+            text[m.end() : (matches[i + 1].start() if i + 1 < len(matches) else len(text))]
+            for i, m in enumerate(matches)
+        ]
+        if matches
+        else [text]
+    )
+
+
+# A terminal 0x80020023 burst in boot-<CUSA>.txt / vcfg_report.txt is NOT a crash when rendering demonstrably
+# continued past it (the paired probe.log / trace-<CUSA>.txt of the same run kept presenting to a much higher
+# flip index, e.g. CUSA01967: burst at f:2505 while probe.log reached flips=3829 with crash=NONE). The game's
+# own allocator absorbs these shortages mid-session; only a burst that ends the session is fatal.
+OOM_LIVE_MARGIN = 120  # one full INJECT window of flip progress past the burst proves the session lived on
+LIVE_SESSION_FILE_RE = re.compile(r"(?:^|/)probe(?:\.[a-z]+)?\.log$|(?:^|/)trace-[A-Za-z0-9_]+\.txt$")
+
+
+def _downgrade_live_oom(entries: list[dict[str, Any]]) -> None:
+    """Reclassify terminal-burst ENOMEM verdicts that a paired/own flip progression proves non-fatal (in place)."""
+    max_live_flips_by_tid: dict[str, int] = {}
+    for s in entries:
+        tid = s.get("title_id")
+        if not tid or s.get("crash") != "NONE":
+            continue
+        if not LIVE_SESSION_FILE_RE.search("/" + s.get("file", "")):
+            continue
+        fl = int(s.get("flips") or 0)
+        if fl > max_live_flips_by_tid.get(tid, -1):
+            max_live_flips_by_tid[tid] = fl
+
+    for e in entries:
+        if e.get("oom_reason") != "terminal_burst" or e.get("crash") != "ENOMEM":
+            continue
+        name = e.get("file", "")
+        if not (name.startswith("boot-") or name.startswith("vcfg_report")):
+            continue
+        burst = int(e.get("oom_burst_flip") or 0)
+        live = burst > 0 and e["flips"] >= burst + OOM_LIVE_MARGIN
+        if not live:
+            tid = e.get("title_id") or ""
+            live = max_live_flips_by_tid.get(tid, -1) >= e["flips"] + OOM_LIVE_MARGIN
+        if live:
+            e["crash"] = "NONE"
+            e["oom_reason"] = ""
+            e["oom_burst_flip"] = 0
+            e["bucket"] = _assign_bucket(
+                is_old=e.get("is_old", False),
+                is_failure=False,
+                is_verified=e.get("verified", False),
+                has_inert_no_mbuf=e.get("inert_no_mbuf", False),
+                sig=e["crash"],
+                tid=e.get("title_id", ""),
+                flips=e.get("flips", 0),
+                mids_shown=e.get("mids_shown"),
+                fg_on=e.get("fg_on", False),
+                has_inert=e.get("inert", False),
+                symptoms=e.get("symptoms"),
+            )
+
+
+def _assign_bucket(
+    is_old: bool,
+    is_failure: bool,
+    is_verified: bool,
+    has_inert_no_mbuf: bool,
+    sig: str,
+    tid: str,
+    flips: int,
+    mids_shown: int | None,
+    fg_on: bool,
+    has_inert: bool,
+    symptoms: list[str] | None,
+) -> str:
+    if is_old:
+        return "BUCKET_1_OLD_VERSION"
+    if is_failure:
+        return "BUCKET_4_VERIFIED_REGRESSION" if is_verified else "BUCKET_3_NEW_TITLE_CRASH"
+    if (
+        not is_verified
+        and CUSA_TOKEN_RE.fullmatch(tid) is not None
+        and flips >= 300
+        and ((mids_shown is not None and mids_shown >= 100) or fg_on)
+        and not has_inert
+        and not symptoms
+    ):
+        return "BUCKET_5_NEW_SUPPORTED_CANDIDATE"
+    return "BUCKET_2_L2_NO_CRASH"
+
+
 def analyze_report_text(
     name: str,
     text: str,
@@ -662,7 +810,7 @@ def analyze_report_text(
 
     l2_shave = bool(
         re.search(
-            r"L2\s*\(?LOWMEM\)?|LOWMEM|arena shave|memory valve:\s*(?:shrunk|relocated|trimmed)|shave=[1-9]|shaves=[1-9]",
+            r"L2\s*\(?LOWMEM\)?|LOWMEM|arena shave|memory valve:\s*(?:shrunk|relocated|trimmed)|memory valve \(crisis\)|shave=[1-9]|shaves=[1-9]",
             text,
             re.I,
         )
@@ -670,17 +818,22 @@ def analyze_report_text(
 
     # Check for fatal ENOMEM (unhandled 0x80020023 / ENOMEM where L2/shave did not sustain rendering)
     has_explicit_enomem = bool(re.search(r"\b(?:FATAL[_\s]+)?ENOMEM\b", text))
-    has_raw_oom_code = bool(
-        re.search(r"AllocateDirectMemory\([^)]*\)\s*=\s*0x80020023|AllocDM\([^)]*\)\s*=\s*0x80020023|alloc_fail=[1-9]", text)
-    )
     has_fatal_enomem = False
+    oom_reason = ""
+    oom_burst_flip = 0
     if not has_crash:
         if has_explicit_enomem and (flips < 300 or not l2_shave):
             has_fatal_enomem = True
             sig = "ENOMEM"
-        elif has_raw_oom_code and flips < 120 and not l2_shave:
+            oom_reason = "explicit"
+        elif _has_fatal_raw_oom(text, flips, l2_shave):
             has_fatal_enomem = True
             sig = "ENOMEM"
+            oom_reason = "terminal_burst"
+            oom_burst_flip = max(
+                (_terminal_oom_max_flip(sec) for sec in _split_sections(text) if _has_terminal_oom_burst(sec)),
+                default=0,
+            )
 
     has_inert_no_mbuf = "INERT: NO MBUF" in text or bool(
         re.search(r"options effective:\s+framegen=on\(inert:\s*no mbuf", text, re.I)
@@ -773,21 +926,19 @@ def analyze_report_text(
     if is_verified and has_inert_no_mbuf and sig == "NONE":
         sig = "INERT_NO_MBUF"
 
-    if is_old:
-        bucket = "BUCKET_1_OLD_VERSION"
-    elif is_failure:
-        bucket = "BUCKET_4_VERIFIED_REGRESSION" if is_verified else "BUCKET_3_NEW_TITLE_CRASH"
-    elif (
-        not is_verified
-        and CUSA_TOKEN_RE.fullmatch(tid) is not None
-        and flips >= 300
-        and ((mids_shown is not None and mids_shown >= 100) or fg_on)
-        and not has_inert
-        and not symptoms
-    ):
-        bucket = "BUCKET_5_NEW_SUPPORTED_CANDIDATE"
-    else:
-        bucket = "BUCKET_2_L2_NO_CRASH"
+    bucket = _assign_bucket(
+        is_old=is_old,
+        is_failure=is_failure,
+        is_verified=is_verified,
+        has_inert_no_mbuf=has_inert_no_mbuf,
+        sig=sig,
+        tid=tid,
+        flips=flips,
+        mids_shown=mids_shown,
+        fg_on=fg_on,
+        has_inert=has_inert,
+        symptoms=symptoms,
+    )
 
     return {
         "file": name,
@@ -795,6 +946,10 @@ def analyze_report_text(
         "family": canon,
         "verified": is_verified,
         "version": ver,
+        "is_old": is_old,
+        "inert_no_mbuf": has_inert_no_mbuf,
+        "oom_reason": oom_reason,
+        "oom_burst_flip": oom_burst_flip,
         "crash": sig,
         "third_party_prx": third_party_prx,
         "flips": flips,
@@ -1025,11 +1180,12 @@ def triage_paths(
 
     newly_extracted: dict[str, dict[str, Any]] = {}
 
+    all_entries: list[dict[str, Any]] = []
     for name, text in iter_log_texts(paths):
         if not _has_telemetry_content(text):
             continue
         info = analyze_report_text(name, text, cur_ver, verified, aliases)
-        buckets[info["bucket"]].append(info)
+        all_entries.append(info)
 
         for tr in extract_all_boot_traces(text):
             k = tr["trace_key"]
@@ -1037,6 +1193,12 @@ def triage_paths(
             if not prev or len(tr["events"]) > len(prev["events"]):
                 extracted[k] = tr
                 newly_extracted[k] = tr
+
+    # Terminal 0x80020023 bursts in boot/report logs are not crashes when the paired session logs kept rendering
+    # well past the burst (see _downgrade_live_oom). Runs after classification, before bucket aggregation.
+    _downgrade_live_oom(all_entries)
+    for info in all_entries:
+        buckets[info["bucket"]].append(info)
 
     if export_traces_path is not None:
         sorted_traces = [extracted[k] for k in sorted(extracted.keys())]

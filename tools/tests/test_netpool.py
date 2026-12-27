@@ -471,8 +471,22 @@ int main(void)
     {   /* pool absent: the send fails (9090 closed) or the creator never answers */
         World w = ok; w.send_fail = 1; reset(w); run_until(8000000);
         ASSERT(st() == NP_FAILED && n_send == 1 && n_open == 0); ASSERT(has_line("AUTOSTART SEND FAILED"));
-        w = ok; w.ready_delay = 0; reset(w); run_until(8000000);
-        ASSERT(st() == NP_FAILED && n_send == 1 && n_open == 0);
+        w = ok; w.ready_delay = 0; reset(w); run_until(5000000); ASSERT(st() == NP_PENDING && !done_written);
+        run_until(8000000);
+        ASSERT(st() == NP_FAILED && n_send == 1 && n_open == 0 && done_written == 1);   /* a creator that is only slow leaves (review 14, 4) */
+        /* one that starts only after that deletes the word: said again once its ready file is there, once (review 15, 14-4) */
+        for (; T < 40000000; T += 200000) np_late(&OPS, T);
+        ASSERT(done_written == 1 && g_np_late);
+        W.ready_delay = 39000000 + 1000000; int c = n_calls;
+        for (; T < 39000000 + 1000000 + t_sent + 2500000; T += 200000) np_late(&OPS, T);
+        ASSERT(done_written == 2 && !g_np_late && has_line("told to leave") && n_calls - c <= 6);
+        c = n_calls; for (; T < 90000000; T += 200000) np_late(&OPS, T); ASSERT(n_calls == c && st() == NP_FAILED && n_open == 0);
+        /* none ever comes: looked for as long as one could still be sent up, then no more; and a start with a pool never looks */
+        w = ok; w.ready_delay = 0; reset(w); run_until(100000000); ASSERT(g_np_late && done_written == 1);
+        for (; T < 1200000000ull; T += 500000) np_late(&OPS, T);
+        c = n_calls; for (; T < 1210000000ull; T += 500000) np_late(&OPS, T); ASSERT(n_calls == c && !g_np_late && done_written == 1);
+        reset(ok); run_until(8000000); ASSERT(st() == NP_READY && !g_np_late && done_written == 0 && np_there());
+        g_np.plan.mask &= ~1u; ASSERT(!np_there());   /* a smaller pool is not the whole one */
     }
     {   /* late arrival inside the hold: the frame-120 set-up waits, then gets the pool */
         World w = ok; w.ready_delay = 3000000; reset(w);
@@ -641,7 +655,11 @@ def static_checks():
     # main.c: how the plugin reaches the service
     assert MAIN_C.count("NP_CALL(np_start());") == 2, "np_start: the two first-flip sites"
     code = re.sub(r"//[^\n]*", "", MAIN_C)
-    assert len(re.findall(r"\bNP_HOLD\(\)", code)) == 2, "NP_HOLD: the gnm and the VideoOut frame-120 set-up"
+    # NP_HOLD: the gnm and the VideoOut frame-120 set-up, and the late60 start (its own set-up waits for the pool in the
+    # same way, twice); each of them stops waiting when no BinLoader answers (np_loader_gone)
+    assert len(re.findall(r"\bNP_HOLD\(\)", code)) == 4 == len(re.findall(r"\bNP_HOLD\(\) && !np_loader_gone\(\)", code)), "NP_HOLD"
+    late = between(code, "static void late60_flip_step(", "\nstatic void pro_cv_note_good_fg_frame(")
+    assert late.count("NP_HOLD()") == 2, "the other two: frame 120"
     assert MAIN_C.count("canvas_np_choose(") == 2, "one call (safe_try_activate) + the definition"
     act = between(MAIN_C, "static void safe_try_activate(uint32_t handle)", "static uint64_t g_pace_next")
     assert act.count("canvas_np_choose(") == 1
@@ -659,7 +677,10 @@ def static_checks():
     assert not outside, f"netpool code outside #ifdef VCFG_NETPOOL: {outside[:3]}"
     # the frame path: canvas_build_locked has no netpool call and no new CPU write into the pool
     build = between(LIVE_H, "static uint32_t canvas_build_locked(", "static uint32_t canvas_build(")
-    assert not re.search(r"\bnp_|g_np\b|g_cv_np", build), "canvas_build_locked must not know the netpool (cv_addr does)"
+    # one read since 9b5525d: where egomo's transient buffers go (the DirectMemory scratch or, on a pool scratch, elsewhere)
+    ego = "int ego_garlic = pool && !(g_cv_np & CV_NP_SCRATCH);"
+    assert build.count(ego) == 1
+    assert not re.search(r"\bnp_|g_np\b|g_cv_np", build.replace(ego, "")), "canvas_build_locked must not know the netpool (cv_addr does)"
     setup = between(LIVE_H, "static int canvas_setup(void)", "static void canvas_float_texture")
     assert "!(g_cv_np_staged & CV_NP_WEIGHTS)" in setup and "!(g_cv_np_staged & CV_NP_CODE)" in setup
     # physhm probe: the long-session samples give no RESULT
@@ -676,7 +697,9 @@ def static_checks():
     gate = MAIN_C[MAIN_C.rfind("\n", 0, MAIN_C.find('safe_refuse("NO WORK MEM")') - 500):MAIN_C.find('safe_refuse("NO WORK MEM")')]
     assert "!(g_cv_np & CV_NP_SCRATCH)" in gate, "NO WORK MEM gate: not for the pool's scratch"
     start = between(ps4, "static void np_start(void)", "// The frame-120 set-up")
-    assert "__atomic_exchange_n(&started, 1" in start, "np_start: one thread even if both flip hooks race"
+    # the flag is a static of np_start, or g_np_started since pool_fallback (69ee0bc) may start the service once more
+    assert re.search(r"\|\| __atomic_exchange_n\(&(?:started|g_np_started), 1, __ATOMIC_ACQ_REL\)\) return;", start), \
+        "np_start: one thread even if both flip hooks race"
     print("netpool static checks: passed")
 
 

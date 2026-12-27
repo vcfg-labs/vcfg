@@ -1552,17 +1552,17 @@ static long ph_syscall_raw(long n, long a1, long a2, long a3, long a4, int *err)
     return rax;
 }
 
-// Stage D (D3) only: six arguments (sendto needs r8/r9). SIGSYS and SIGPIPE ignored around the call: an unknown
-// syscall gives ENOSYS, a write to a closed socket gives EPIPE; neither raises a signal the crash handler would take.
+// Six arguments (sendto needs r8/r9). SIGSYS ignored around the call: an unknown syscall gives ENOSYS, not a signal the crash
+// handler would take. SIGPIPE is not touched: the action belongs to the whole process, a poll here lasts up to seconds, and
+// putting "the old one" back would undo a handler that the game has set meanwhile. Every send has MSG_NOSIGNAL and its
+// socket SO_NOSIGPIPE, so a closed connection gives EPIPE anyway.
 static long ph_syscall6(long n, long a1, long a2, long a3, long a4, long a5, long a6, int *err)
 {
-    OrbisSigaction ign, old_sys, old_pipe;
+    OrbisSigaction ign, old_sys;
     memset(&ign, 0, sizeof(ign));
     memset(&old_sys, 0, sizeof(old_sys));
-    memset(&old_pipe, 0, sizeof(old_pipe));
     ign.sa_handler = (void (*)(int, void *, void *))(uintptr_t)1;   // SIG_IGN
     int s1 = sigaction(12 /*SIGSYS*/, &ign, &old_sys) == 0;
-    int s2 = sigaction(13 /*SIGPIPE*/, &ign, &old_pipe) == 0;
     long rax = n, rdi = a1, rsi = a2, rdx = a3;
     register long r10 __asm__("r10") = a4;
     register long r8 __asm__("r8") = a5;
@@ -1572,7 +1572,6 @@ static long ph_syscall6(long n, long a1, long a2, long a3, long a4, long a5, lon
                          : "+a"(rax), "=q"(cf), "+D"(rdi), "+S"(rsi), "+d"(rdx), "+r"(r10), "+r"(r8), "+r"(r9)
                          :
                          : "rcx", "r11", "memory", "cc");
-    if (s2) sigaction(13, &old_pipe, NULL);
     if (s1) sigaction(12, &old_sys, NULL);
     if (cf) { *err = (int)rax; return -1; }
     *err = 0;
@@ -1627,24 +1626,24 @@ static int ph_ps4_write_text(const char *path, const char *text)
 {
     int fd = sceKernelOpen(path, 0x601, 0666);
     if (fd < 0) return fd;
-    sceKernelWrite(fd, text, strlen(text));
+    size_t len = strlen(text);
+    int64_t w = (int64_t)sceKernelWrite(fd, text, len);
     sceKernelClose(fd);
-    return 0;
+    return w == (int64_t)len ? 0 : -1;
 }
 static int ph_ps4_fd_used(int fd)
 {
-    union { OrbisKernelStat st; uint8_t raw[512]; } u;
-    memset(&u, 0, sizeof(u));
-    int rc = sceKernelFstat(fd, &u.st);
+    Ps4Stat st;
+    int rc = ps4_fstat(fd, &st);
     return rc == (int)0x80020009 ? 0 : 1;
 }
 static int ph_ps4_fstat(int fd, int64_t *size, int *mode)
 {
-    union { OrbisKernelStat st; uint8_t raw[512]; } u;   // room to spare if the kernel struct is larger
-    memset(&u, 0, sizeof(u));
-    int rc = sceKernelFstat(fd, &u.st);
-    *size = rc == 0 ? (int64_t)u.st.st_size : -1;
-    *mode = rc == 0 ? (int)u.st.st_mode : 0;
+    Ps4Stat st;   // the kernel's FreeBSD-9 layout (ps4_stat.h): OrbisKernelStat's st_size is the real st_blocks
+    int rc = ps4_fstat(fd, &st);
+    *size = rc == 0 ? (int64_t)st.st_size : -1;
+    *mode = rc == 0 ? (int)st.st_mode : 0;
+
     return rc;
 }
 static int64_t ph_ps4_flex(void)
@@ -1712,9 +1711,9 @@ static void ph_ps4_log(const char *msg)
 static int ph_ps4_own_alloc(uint64_t len, void **va)
 {
     *va = NULL;
-    __atomic_add_fetch(&g_own_alloc, 1, __ATOMIC_ACQ_REL);   // io thread: atomic, the game's threads read it (review C4)
+    own_alloc_inc();   // io thread: per-TID atomic, game threads read it
     int rc = sceKernelMapFlexibleMemory(va, (size_t)len, 0x33 /*PROT_CPU_RW | PROT_GPU_RW*/, 0);
-    __atomic_sub_fetch(&g_own_alloc, 1, __ATOMIC_ACQ_REL);
+    own_alloc_dec();
     return rc;
 }
 static int ph_ps4_own_free(void *va, uint64_t len) { return sceKernelMunmap(va, (size_t)len); }

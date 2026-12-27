@@ -24,6 +24,35 @@ MAIN_C_PATH = ROOT / "classic" / "source" / "main.c"
 TRACE_H_PATH = ROOT / "overlay" / "vcfg_trace.h"
 
 
+def extract_function(src: str, signature: str) -> str:
+    start = src.index(signature)
+    pos = src.index("{", src.index(")", start))
+    end, depth = pos + 1, 1
+    while depth:
+        depth += (src[end] == "{") - (src[end] == "}")
+        end += 1
+    return src[start:end]
+
+
+def mon_step_deps(main_c: str) -> str:
+    """What the monitor's flip step calls besides the FIFO: the real refresh period (60 Hz output, before the first
+    measured window) and the real LOOP probe (loop_probe.h)."""
+    return """
+#include "loop_probe.h"
+static volatile uint32_t g_vb_win_q8 = 0;
+static volatile int g_out_hz = 60;
+static volatile uint32_t g_last_hz_x10 = 599;
+static lp_t g_lp;
+static uint32_t g_hist8[2][8];
+/* ROOM60 (room60.h, flag hfr60_tier off here) */
+#include "room60.h"
+static rm_ring_t cv_room;
+static volatile uint64_t cv_rm_due[32];
+static volatile int cv_gov_hfr60_on;
+static volatile uint32_t cv_gov_n_mids = 1u, cv_gov_vb_us = 16683u, cv_gov_own60, cv_gov_pair_slots = 2u;
+""" + extract_function(main_c, "static uint32_t refresh_period_q8(void)\n{")
+
+
 def compile_and_run_c(c_source: str) -> str:
     with tempfile.TemporaryDirectory() as tmpdir:
         tmp = pathlib.Path(tmpdir)
@@ -501,6 +530,7 @@ static volatile uint32_t g_last_real_hold_us = 16683u;
 static volatile uint32_t g_pll_t_interp_q16 = 0u;
 
 {fifo_code}
+{mon_step_deps(main_c)}
 
 /* Naive 32-entry FIFO without pend_skipped_reals and without 105ms/150ms eviction (f345a42 behavior)
  * to verify the test input reproduces the false ~400..458 ms 2-buffer lock-step aliasing on CUSA05571. */
@@ -752,6 +782,7 @@ static volatile uint32_t g_last_real_hold_us = 16683u;
 static volatile uint32_t g_pll_t_interp_q16 = 0u;
 
 {fifo_code}
+{mon_step_deps(main_c)}
 
 int main(void)
 {{

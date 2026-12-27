@@ -17,6 +17,14 @@ uint32_t gvw_bpp(uint32_t fmt, uint32_t num)
     return 0u;
 }
 
+uint32_t gvw_bpp_ext(uint32_t fmt, uint32_t num)
+{
+    uint32_t b = gvw_bpp(fmt, num);
+    if (b) return b;
+    if (fmt == 12u && gvw_num_ok(num)) return 8u;       // 16_16_16_16 FLOAT / SNORM / UNORM (TAA-confirmed)
+    return 0u;
+}
+
 int gvw_eligible(uint32_t depth, uint32_t fmt, uint32_t num, uint32_t w, uint32_t h, uint32_t flags, int score,
                  uint32_t dw, uint32_t dh)
 {
@@ -28,6 +36,21 @@ int gvw_eligible(uint32_t depth, uint32_t fmt, uint32_t num, uint32_t w, uint32_
     if (w > 2u * dw || h > 2u * dh) return GVW_BIG;
     if (score < GVW_MIN_SCORE) return GVW_SCORE;
     return GVW_OK;
+}
+
+int gvw_eligible_ext(uint32_t depth, uint32_t fmt, uint32_t num, uint32_t w, uint32_t h, uint32_t flags, int score,
+                     uint32_t dw, uint32_t dh, int taa)
+{
+    if (fmt == 12u && taa) {
+        if (depth) return GVW_DEPTH;
+        if (!gvw_bpp_ext(fmt, num)) return GVW_NUM;
+        if (flags & (GVW_F_ALIASED | GVW_F_MSAA | GVW_F_DISPLAY)) return GVW_FLAGS;
+        if (2u * w < dw || 2u * h < dh) return GVW_SMALL;
+        if (w > 2u * dw || h > 2u * dh) return GVW_BIG;
+        if (score < GVW_MIN_SCORE) return GVW_SCORE;
+        return GVW_OK;
+    }
+    return gvw_eligible(depth, fmt, num, w, h, flags, score, dw, dh);
 }
 
 const char *gvw_reason(int r)
@@ -124,6 +147,46 @@ int gvw_hyps_sz(const gvw_cfg_t *c, uint32_t fmt, uint32_t num, uint32_t pitch, 
     gvw_set(&o[m++], sx, sy, 0.f, 0.f, "px*s");
     gvw_set(&o[m++], -sx, -sy, 0.f, 0.f, "-px*s");
     for (int i = at; i < n; i++) o[m++] = h[i];
+    if (m > max) m = max;
+    for (int i = 0; i < m; i++) out[i] = o[i];
+    return m;
+}
+
+int gvw_hyps_ext(const gvw_cfg_t *c, uint32_t fmt, uint32_t num, uint32_t pitch, uint32_t tw, uint32_t th, uint32_t dw,
+                 uint32_t dh, gvw_dec_t *out, int max)
+{
+    if (max < 1) return 0;
+    gvw_dec_t o[GVW_MAXH_EXT + 2];
+    int m = gvw_hyps_sz(c, fmt == 12u ? 5u : fmt, num, pitch, tw, th, dw, dh, o, GVW_MAXH + 2);
+    if (m < 1 || (c && c->forced)) {
+        if (m > max) m = max;
+        for (int i = 0; i < m; i++) out[i] = o[i];
+        return m;
+    }
+    float W = (float)dw, H = (float)dh;
+    if (num == 0u) {
+        // UE4 EncodeVelocityToTexture: 0.499f * (v_ndc.x, -v_ndc.y) + 0.5f -> flow_px = (+-2*W, -+2*H) * raw + (-+W, +-H)
+        if (m < GVW_MAXH_EXT) gvw_set(&o[m++], 2.f * W, -2.f * H, -W, H, "u-ndc");
+        if (m < GVW_MAXH_EXT) gvw_set(&o[m++], -2.f * W, 2.f * H, W, -H, "u-ndc-");
+        if (m < GVW_MAXH_EXT) gvw_set(&o[m++], W, -H, -.5f * W, .5f * H, "u-hndc");
+        if (m < GVW_MAXH_EXT) gvw_set(&o[m++], -W, H, .5f * W, -.5f * H, "u-hndc-");
+    } else if (num == 7u) {
+        if (tw && th && (tw != dw || th != dh)) {
+            float sx = W / (float)tw, sy = H / (float)th;
+            if (m < GVW_MAXH_EXT) gvw_set(&o[m++], sx, -sy, 0.f, 0.f, "px*s-");
+            if (m < GVW_MAXH_EXT) gvw_set(&o[m++], -sx, sy, 0.f, 0.f, "-px*s+");
+        }
+        if (m < GVW_MAXH_EXT) gvw_set(&o[m++], W, -H, 0.f, 0.f, "uv+-");
+        if (m < GVW_MAXH_EXT) gvw_set(&o[m++], -W, H, 0.f, 0.f, "-uv+");
+        if (m < GVW_MAXH_EXT) gvw_set(&o[m++], 1.f, -1.f, 0.f, 0.f, "px+-");
+        if (m < GVW_MAXH_EXT) gvw_set(&o[m++], -1.f, 1.f, 0.f, 0.f, "-px+");
+        if (m < GVW_MAXH_EXT) gvw_set(&o[m++], .5f * W, .5f * H, 0.f, 0.f, "+ndc+");
+    } else if (num == 1u) {
+        if (m < GVW_MAXH_EXT) gvw_set(&o[m++], W, -H, 0.f, 0.f, "uv+-");
+        if (m < GVW_MAXH_EXT) gvw_set(&o[m++], -W, H, 0.f, 0.f, "-uv+");
+        if (m < GVW_MAXH_EXT) gvw_set(&o[m++], .5f * W, .5f * H, 0.f, 0.f, "+ndc+");
+        if (m < GVW_MAXH_EXT) gvw_set(&o[m++], -.5f * W, .5f * H, 0.f, 0.f, "-ndc+");
+    }
     if (m > max) m = max;
     for (int i = 0; i < m; i++) out[i] = o[i];
     return m;
@@ -296,6 +359,17 @@ int gvw_target_ok(uint32_t depth, uint32_t fmt, uint32_t num, uint32_t w, uint32
     if (!w || !h || 2u * w < dw || 2u * h < dh || w > 2u * dw || h > 2u * dh) return 0;
     if (pitch < w || alloc_h < h) return 0;
     uint64_t size = (uint64_t)pitch * alloc_h * gvw_bpp(fmt, num);
+    return size && size <= 0x4000000u;
+}
+
+int gvw_target_ok_ext(uint32_t depth, uint32_t fmt, uint32_t num, uint32_t w, uint32_t h, uint32_t pitch, uint32_t alloc_h,
+                      uint32_t dw, uint32_t dh)
+{
+    uint32_t bpp = gvw_bpp_ext(fmt, num);
+    if (depth || !bpp) return 0;
+    if (!w || !h || 2u * w < dw || 2u * h < dh || w > 2u * dw || h > 2u * dh) return 0;
+    if (pitch < w || alloc_h < h) return 0;
+    uint64_t size = (uint64_t)pitch * alloc_h * bpp;
     return size && size <= 0x4000000u;
 }
 

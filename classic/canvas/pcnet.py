@@ -17,11 +17,13 @@ pc_resolve (quarter) A's winner (holes: farthest key on rings 1..4, else own) ->
 pc_nbr     (quarter) the 3x3 cell features: nbr_dis(pool4 vB), nbr_dis(vAq), jump, vq2z: zN = local near (FP16)
 pc_feat    (quarter) the 38 qfeat2 features from the 16 pixels of the cell (vq2z: + the 7 zfeat_cb depth features),
                      1x1 l0 + relu -> h0 (12, FP16)
+pc_range   (quarter) the range of A's and of B's near depth around the cell, and the nearer one of the two splats' winners here
+pc_layer   (quarter) a source may only show the layer that belongs to the place: 10 penalties of 3 levels in the bytes of depth_a, which nobody reads any more, for pc_l5
 pc_l1      (quarter) DW 3x3 + 1x1 + relu -> h1 (12, FP16)
 pc_pool    (eighth)  2x2 average -> e0 (12)
 pc_d1/2/3  (eighth)  d1 = DW + 1x1 12->16 + relu; e2 = e1 + DW(dil 2); e3 = e2 + DW(dil 4); u = up 1x1 16->12
 pc_l5a     (quarter) g = relu(h1 + bilinear(u)) in place of h1
-pc_l5      (quarter) DW + 1x1 + relu, head 1x1 -> 12 logits (3 RGBA FP16 textures)
+pc_l5      (quarter) DW + 1x1 + relu, head 1x1 -> 12 logits (3 RGBA FP16 textures) - strength x penalties of pc_layer
 pc_out     (full)    bilinear logits, softmax over the 12 candidates (SA, SB twice: nofull), blend -> mid
 pc_vcopy   (quarter) vprev = the game's vector at (4x + 2, 4y + 2) (F1q on: at the nearest depth sample), raw FP16
                      (A's vector next frame)
@@ -41,7 +43,7 @@ import os as _os
 import struct
 from pathlib import Path
 from emit import f, QW, QH, QN
-from gmv import DECLS as GMV_DECLS, KEY_SHIFT, RINGS, VMAX
+from gmv import DECLS as GMV_DECLS, KEY_SHIFT, RINGS, VMAX, ring_fill
 from depth import f1q_sample
 
 FW, FH = 1920, 1080
@@ -84,13 +86,16 @@ PC_BUFFERS = (
 # planar FP16 tensors: name -> [(buffer, first channel, channels)], cells
 TENSORS = {'h0': ([('h0a', 0, 4), ('h0b', 4, 8)], QN), 'h1': ([('h1', 0, 12)], QN), 'e0': ([('e0', 0, 12)], EN),
            'e1': ([('e1', 0, 16)], EN), 'e2': ([('e2', 0, 16)], EN), 'u': ([('u', 0, 12)], EN)}
-PASSES = ('pc_cell', 'pc_splat', 'pc_resolve', 'pc_nbr', 'pc_feat', 'pc_l1', 'pc_pool', 'pc_d1', 'pc_d2', 'pc_d3', 'pc_l5a',
+PASSES = ('pc_cell', 'pc_splat', 'pc_resolve', 'pc_nbr', 'pc_feat', 'pc_range', 'pc_layer', 'pc_l1', 'pc_pool', 'pc_d1', 'pc_d2', 'pc_d3', 'pc_l5a',
           'pc_l5', 'pc_out', 'pc_vcopy')
+# the net's frame at any phase (x3: 1/3 and 2/3, x4: 1/4 and 3/4): dispatched after pc_l5 or pc_out, never in cv_pc_order
+PHASE_PASSES = ('pc_still', 'pc_t_prep', 'pc_t_splat', 'pc_t_res', 'pc_t_lay', 'pc_out_t')
 # per pass: pool buffers read / written (build.place_pc checks the lifetimes with these)
 USES = {'pc_cell': ('cellstat', 'gmv_key'), 'pc_splat': ('vprev', 'gmv_key'),
         'pc_resolve': ('vprev', 'gmv_key', 'cellstat', 'corrected_flow'),
         'pc_nbr': ('vprev', 'cellstat', 'nbr'), 'pc_feat': ('vprev', 'cellstat', 'nbr', 'corrected_flow', 'h0a', 'h0b'), 'pc_l1': ('h0a', 'h0b', 'h1'),
         'pc_pool': ('h1', 'e0'), 'pc_d1': ('e0', 'e1'), 'pc_d2': ('e1', 'e2'), 'pc_d3': ('e2', 'u'),
+        'pc_range': ('cellstat', 'nbr', 'corrected_flow'), 'pc_layer': ('vprev', 'cellstat', 'nbr', 'corrected_flow'),
         'pc_l5a': ('h1', 'u'), 'pc_l5': ('h1', 'lg0', 'lg1', 'lg2'),
         'pc_out': ('vprev', 'corrected_flow', 'lg0', 'lg1', 'lg2'), 'pc_vcopy': ('vprev', 'zidx')}
 
@@ -371,9 +376,29 @@ def _lz(k, z):
 
 
 def _zfull(k, s, px, py):
-    """the game's depth (full res) as reverse Z"""
-    c = _img_load(k, k.desc(s['ztex'], 8), px, py, 1)
-    z = k.channel(c, 0)
+    """the game's depth (full res, scaled when ztex is not 1920x1080) as reverse Z"""
+    t = k.desc(s['ztex'], 8)
+    t2 = k.v(f'extractelement <8 x i32> {t},i32 2')
+    same = k.compare('eq', t2, ((1080 - 1) << 14) | (1920 - 1))
+    k.blocks = getattr(k, 'blocks', 0) + 1
+    tg = f'zf{k.blocks}'
+    k.e(f'  br i1 {same},label %{tg}_1080,label %{tg}_scale')
+    k.e(f'{tg}_1080:')
+    c0 = _img_load(k, t, px, py, 1)
+    z0 = k.channel(c0, 0)
+    k.e(f'  br label %{tg}_join')
+    k.e(f'{tg}_scale:')
+    tw = k.op('add', k.op('and', t2, 16383), 1)
+    th = k.op('add', k.op('and', k.op('lshr', t2, 14), 16383), 1)
+    sx = k.fm(k.cf(tw), f(1 / 1920))
+    sy = k.fm(k.cf(th), f(1 / 1080))
+    tx = k.clip(k.cast('fptosi', k.fn('floor', k.fm(k.fa(k.cf(px), f(.5)), sx)), 'float', 'i32'), 0, k.op('sub', tw, 1))
+    ty = k.clip(k.cast('fptosi', k.fn('floor', k.fm(k.fa(k.cf(py), f(.5)), sy)), 'float', 'i32'), 0, k.op('sub', th, 1))
+    c1 = _img_load(k, t, tx, ty, 1)
+    z1 = k.channel(c1, 0)
+    k.e(f'  br label %{tg}_join')
+    k.e(f'{tg}_join:')
+    z = k.v(f'phi float [{z0},%{tg}_1080],[{z1},%{tg}_scale]')
     rev = k.v(f'extractelement <4 x i32> {k.desc(s["zflags"])},i32 2')
     return k.sel(k.compare('ne', rev, 0), z, k.fs(f(1), z))
 
@@ -432,8 +457,8 @@ def _reset_gate(k, w, h, label='work'):
     return k.init(w, h, 1, 'reset_flag', label=label)
 
 
-def geometry(k, s, px, py, X, Y, vA, scale):
-    """sample positions of pixel p: q1 = p - .5 vB(p), q2 = p - .5 vB(n1), b1 = q1 + vB(n1), b2 = q2 + vB(n2),
+def geometry(k, s, px, py, X, Y, vA, scale, to_a=f(.5), to_b=f(.5)):
+    """(to_a = t, to_b = 1 - t: pc_out_t; written here for t = 1/2) sample positions of pixel p: q1 = p - .5 vB(p), q2 = p - .5 vB(n1), b1 = q1 + vB(n1), b2 = q2 + vB(n2),
     a1 = p + .5 vA, d / e = 4 x the bilinear corrected_flow (B splat: A at p + d, B at p - d; A splat: A at p - e).
     vq2: A's vector (va_pixel, 4 vprev loads) first: its loads do not depend on the game vector chain and must not
     wait behind the uniform branches of the three _vel reads (each closes a basic block; the loads after them were
@@ -443,16 +468,16 @@ def geometry(k, s, px, py, X, Y, vA, scale):
     if early:
         vA = va_pixel(k, s, px, py, scale)
     vx, vy = _vel(k, s, px, py, scale)
-    q1x, q1y = k.fs(X, k.fm(vx, f(.5))), k.fs(Y, k.fm(vy, f(.5)))
+    q1x, q1y = k.fs(X, k.fm(vx, to_b)), k.fs(Y, k.fm(vy, to_b))
     n1x, n1y = _near(k, q1x, FW), _near(k, q1y, FH)
     v1x, v1y = _vel(k, s, n1x, n1y, scale)
-    q2x, q2y = k.fs(X, k.fm(v1x, f(.5))), k.fs(Y, k.fm(v1y, f(.5)))
+    q2x, q2y = k.fs(X, k.fm(v1x, to_b)), k.fs(Y, k.fm(v1y, to_b))
     n2x, n2y = _near(k, q2x, FW), _near(k, q2y, FH)
     v2x, v2y = _vel(k, s, n2x, n2y, scale)
     if va_bilinear() and not early:
         vA = va_pixel(k, s, px, py, scale)
     g = dict(q1=(q1x, q1y), q2=(q2x, q2y), n1=(n1x, n1y), n2=(n2x, n2y), b1=(k.fa(q1x, v1x), k.fa(q1y, v1y)),
-             b2=(k.fa(q2x, v2x), k.fa(q2y, v2y)), a1=(k.fa(X, k.fm(vA[0], f(.5))), k.fa(Y, k.fm(vA[1], f(.5)))))
+             b2=(k.fa(q2x, v2x), k.fa(q2y, v2y)), a1=(k.fa(X, k.fm(vA[0], to_a)), k.fa(Y, k.fm(vA[1], to_a))))
     return g
 
 
@@ -690,26 +715,13 @@ def pc_resolve(k, s):
     hole = k.compare('eq', key, 0)
     k.e(f'  br i1 {hole},label %fill,label %have')
     k.e('fill:')
-    best = '-1'
-    for r in range(1, RINGS + 1):
-        for dy in (-r, 0, r):
-            for dx in (-r, 0, r):
-                if dx == 0 and dy == 0:
-                    continue
-                xx, yy = k.op('add', x, dx), k.op('add', y, dy)
-                inside = k.op('and', k.compare('ult', xx, QW), k.compare('ult', yy, QH), 'i1')
-                p = k.op('add', k.op('mul', k.clip(yy, 0, QH - 1), QW), k.clip(xx, 0, QW - 1))
-                n = k.v(f'call i32 @llvm.amdgcn.raw.buffer.load.i32(<4 x i32> {kd},i32 {k.op("shl", p, 2)},i32 0,i32 0)')
-                n = k.sel(k.op('and', inside, k.compare('ne', n, 0), 'i1'), n, '-1', 'i32')
-                best = k.v(f'call i32 @llvm.umin.i32(i32 {best},i32 {n})')
-    found = k.compare('ne', best, '-1')
-    fkey = k.sel(found, best, i, 'i32')
+    fkey = ring_fill(k, i, x, y, lambda p: _ldu(k, kd, k.op('shl', p, 2)))
     k.e('  br label %have_join')
     k.e('have:')
     k.e('  br label %have_join')
     k.e('have_join:')
-    wkey = k.v(f'phi i32 [{fkey},%fill],[{key},%have]')
-    is_hole = k.v('phi float [1.0,%fill],[0.0,%have]')
+    wkey = k.v(f'phi i32 [{fkey},%ringed],[{key},%have]')
+    is_hole = k.v('phi float [1.0,%ringed],[0.0,%have]')
     src = k.v(f'call i32 @llvm.umin.i32(i32 {k.op("and", wkey, (1 << KEY_SHIFT) - 1)},i32 {QN - 1})')
     dx, dy = _splat_d(k, s, src, scale)
     cf = k.vd('corrected_flow')
@@ -1327,6 +1339,138 @@ def _block(k, s, src, dst, layer, w, h, cin, cout, dil, residual=False, up=None)
     act_st_vec(k, s, dst, i, o)
 
 
+LAYER_CAND = ('WB1', 'WB2', 'WAB1', 'WAB2', 'WA1', 'A0', 'B0', 'SA', 'SB', 'SAA')     # digits to the base 3, WB1 the lowest
+LAYER_FAR = 2 << 10         # the bits of 2^-13, the farthest depth the rule tells from another (a sky of 0 as well)
+# The bits of a positive FP16 are its log2 (x 1024, + 15, less than .09 off): the two passes work on depth as such integers
+
+
+def _layer(k, s, j):
+    """0: the strength at x2 (FP32), 1, 2: from which gap on the digit is 1 / 2 (log2 x 1024), 3: the strength at x3 / x4 (FP32)"""
+    return k.v(f'extractelement <4 x i32> {k.desc(s["layer"])},i32 {j}')
+
+
+def _layer_gate(k, s):
+    """_reset_gate, and nothing to do with strength 0"""
+    i, x, y = _reset_gate(k, QW, QH)
+    k.e(f'  br i1 {k.compare("ne", _layer(k, s, 0), 0)},label %lay,label %exit')
+    k.e('lay:')
+    return i, x, y
+
+
+def _imax(k, a, b):
+    return k.v(f'call i32 @llvm.smax.i32(i32 {a},i32 {b})')
+
+
+def _imin(k, a, b):
+    return k.v(f'call i32 @llvm.smin.i32(i32 {a},i32 {b})')
+
+
+def _fold(k, op, v):
+    a = v[0]
+    for b in v[1:]:
+        a = op(k, a, b)
+    return a
+
+
+def _near_cell(k, x, y):
+    """the cell of a point in quarter cells + .5, that of the edge for a point outside (pc_out drops such a sample); is it inside"""
+    r = [k.cast('fptosi', k.fn('floor', q), 'float', 'i32') for q in (x, y)]
+    cx, cy = k.clip(r[0], 0, QW - 1), k.clip(r[1], 0, QH - 1)
+    return k.op('add', k.op('mul', cy, QW), cx), k.op('and', k.compare('ult', r[0], QW), k.compare('ult', r[1], QH), 'i1')
+
+
+def _ldu(k, d, byte, t='i32'):
+    v = k.v(f'call {t} @llvm.amdgcn.raw.buffer.load.{t}(<4 x i32> {d},i32 {byte},i32 0,i32 0)')
+    return v if t == 'i32' else k.cast('zext', v, t, 'i32')
+
+
+def _span(k, d, x, y, size, base=0):
+    """six cells of size bytes from x - 2 (x odd: x - 3) in each of the rows y - 2, y, y + 2, clamped: as words"""
+    x0 = k.clip(k.op('and', k.op('sub', x, 2), -2), 0, QW - 6)
+    out = []
+    for dy in (-2, 0, 2):
+        at = k.op('mul', k.op('add', k.op('mul', k.clip(k.op('add', y, dy), 0, QH - 1), QW), x0), size)
+        out += [_ldu(k, d, k.op('add', at, base + 4 * j)) for j in range(6 * size // 4)]
+    return out
+
+
+def pc_range(k, s):
+    """cellstat.z / .w (pc_feat was the last to read them) = the lowest | the highest << 16 near depth of A / of B around the cell; nbr (dead
+    too) = the farther | the nearer << 16 winner of the two splats in this cell, 0xffff = nobody landed here. Both, not the nearer one
+    alone: A's cells go on with the vectors from before A, a near thing that turns around lands where it never was"""
+    _setup(k, s)
+    i, x, y = _layer_gate(k, s)
+    cs = _vdesc(k, s, 'cellstat')
+    b = k.op('shl', i, 4)
+    hole = k.cast('fptosi', _ldf(k, cs, k.op('or', b, 12)), 'float', 'i32')
+    cf = k.tex('corrected', x, y)
+    X, Y = k.fa(k.cf(x), f(.5)), k.fa(k.cf(y), f(.5))
+    near = lambda buf, cell: _imax(k, _ldu(k, k.vd(buf), k.op('shl', cell, 1), 'i16'), LAYER_FAR)  # noqa: E731
+    front, back = 0, 0xffff
+    for bit, buf, c in ((1, 'depth_b', 0), (2, 'depth_a', 2)):
+        vx, vy = k.channel(cf, c), k.channel(cf, c + 1)
+        z = near(buf, _near_cell(k, k.fs(X, vx), k.fs(Y, vy))[0])
+        here = k.compare('eq', k.op('and', hole, bit), 0)
+        front, back = _imax(k, front, k.sel(here, z, 0, 'i32')), _imin(k, back, k.sel(here, z, 0xffff, 'i32'))
+        if buf == 'depth_a':
+            # where only A lands, its content must be hidden in B: something at least as near is where it should be by now, or the edge
+            # of the picture. Else the way A's cells were sent on is wrong, and nothing is known about this place: every depth goes
+            q, inside = _near_cell(k, k.fa(X, vx), k.fa(Y, vy))
+            seen = k.compare('slt', k.op('add', near('depth_b', q), 1024), z)
+            lost = k.op('and', k.op('and', k.compare('eq', hole, 1), inside, 'i1'), seen, 'i1')
+            front, back = k.sel(lost, 15 << 10, front, 'i32'), k.sel(lost, LAYER_FAR, back, 'i32')
+    k.e(f'  call void @llvm.amdgcn.raw.buffer.store.i32(i32 {k.op("or", back, k.op("shl", front, 16))},<4 x i32> {_vdesc(k, s, "nbr")},i32 {k.op("shl", i, 2)},i32 0,i32 0)')
+    r = 'poison'
+    for j, buf in enumerate(('depth_a', 'depth_b')):
+        w = _span(k, k.vd(buf), x, y, 2)
+        low = [k.op('and', q, 0xffff) for q in w]
+        lo, hi = (op(k, _fold(k, op, low), k.op('lshr', _fold(k, op, w), 16)) for op in (_imin, _imax))
+        hi = _imax(k, hi, LAYER_FAR)           # not the lowest one: farther than everything expected it never counts
+        r = k.v(f'insertelement <2 x i32> {r},i32 {k.op("or", lo, k.op("shl", hi, 16))},i32 {j}')
+    k.e(f'  call void @llvm.amdgcn.raw.buffer.store.v2i32(<2 x i32> {r},<4 x i32> {cs},i32 {k.op("or", b, 8)},i32 0,i32 0)')
+
+
+def pc_layer(k, s):
+    """A source may only show the layer that belongs to the place. The net knows depth as one soft feature among many: with a beam right in
+    front of the camera it still mixed in what is behind it. Here the range of depth around every candidate's sample is held against
+    the range of the winners around the cell (nobody landed near: against the farthest sample). Only a gap between the two ranges
+    counts, so an edge, a twig or hair, which have both depths around them, change nothing. What all candidates have in common
+    changes nothing either (a softmax)"""
+    scale = _setup(k, s)
+    i, x, y = _layer_gate(k, s)
+    cs = _vdesc(k, s, 'cellstat')
+    P = [k.fa(k.cf(q), f(.5)) for q in (x, y)]
+    vec = lambda c: [k.fm(_ldf(k, cs, k.op('or', k.op('shl', c, 4), 4 * j)), f(.25)) for j in (0, 1)]  # noqa: E731  (px -> cells)
+    go = lambda p, v, m: [k.fa(a, k.fm(b, f(m))) for a, b in zip(p, v)]  # noqa: E731
+    q1 = go(P, vec(i), -.5)
+    cell = lambda p: _near_cell(k, *p)[0]  # noqa: E731
+    c1 = cell(q1)
+    v1 = vec(c1)
+    q2 = go(P, v1, -.5)
+    c2 = cell(q2)
+    cf = k.tex('corrected', x, y)
+    cb, ca = [k.channel(cf, j) for j in (0, 1)], [k.channel(cf, j) for j in (2, 3)]
+    at = dict(WB1=c1, WB2=c2, A0=i, B0=i, WAB1=cell(go(q1, v1, 1)), WAB2=cell(go(q2, vec(c2), 1)),
+              WA1=cell(go(P, _vprev(k, s, i, scale), .125)), SA=cell(go(P, cb, 1)), SB=cell(go(P, cb, -1)), SAA=cell(go(P, ca, -1)))
+    rng = []
+    for n in LAYER_CAND:
+        w = _ldu(k, cs, k.op('or', k.op('shl', at[n], 4), 12 if n in ('WB1', 'WB2', 'B0', 'SB') else 8))
+        rng.append((k.op('and', w, 0xffff), k.op('lshr', w, 16)))
+    w = _span(k, _vdesc(k, s, 'nbr'), x, y, 4)
+    hi = k.op('lshr', _fold(k, _imax, w), 16)
+    lo = _fold(k, _imin, [k.op('and', q, 0xffff) for q in w])
+    nobody = k.compare('eq', hi, 0)
+    hi, lo = k.sel(nobody, _fold(k, _imin, [b for _, b in rng]), hi, 'i32'), k.sel(nobody, 0, lo, 'i32')
+    word = 0
+    for a, b in reversed(rng):
+        gap = _imax(k, k.op('sub', lo, b), k.op('sub', a, hi))
+        word = k.op('mul', word, 3) if word else 0
+        for j in (1, 2):
+            word = k.op('add', word, k.cast('zext', k.compare('sge', gap, _layer(k, s, j)), 'i1', 'i32'))
+    word = k.cast('trunc', word, 'i32', 'i16')
+    k.e(f'  call void @llvm.amdgcn.raw.buffer.store.i16(i16 {word},<4 x i32> {k.vd("depth_a")},i32 {k.op("shl", i, 1)},i32 0,i32 0)')
+
+
 def pc_l1(k, s):
     _setup(k, s)
     _block(k, s, 'h0', 'h1', 'l1', QW, QH, NC, NC, 1)
@@ -1392,9 +1536,17 @@ def pc_l5(k, s):
     o = _pw(k, s, d, 'l5.pw.weight', 'l5.pw.bias', NC)
     L = _pw(k, s, o, 'head.weight', 'head.bias', NC, relu=False)
     off = k.op('shl', i, 3)
+    # pc_layer's digits: 0, 1, 2 -> 0, 1 / 4, 1 of the strength (log2 units) off the logit. Strength 0, always so in C2: nothing off
+    w = k.cf(_ldu(k, k.vd('depth_a'), k.op('shl', i, 1), 'i16'))
+    q, pen = k.fm(k.cast('bitcast', _layer(k, s, 0), 'i32', 'float'), f(.25)), {}
+    for n in LAYER_CAND[:-1]:
+        t = k.fn('floor', k.fm(w, f(1 / 3)))
+        d, w = k.fs(w, k.fm(t, f(3))), t
+        pen[n] = k.fm(k.fm(d, d), q)
+    pen[LAYER_CAND[-1]] = k.fm(k.fm(w, w), q)
     for t in range(3):
         dsc = _vdesc(k, s, f'lg{t}')
-        _st4h(k, dsc, off, [k.fm(L[4 * t + c], f(LOG2E)) for c in range(4)])
+        _st4h(k, dsc, off, [k.fs(k.fm(L[4 * t + c], f(LOG2E)), pen[CAND12[4 * t + c]]) for c in range(4)])
 
 
 # candidate of each of the 12 net channels (nofull: SA1 = SA, SB1 = SB)
@@ -1463,7 +1615,7 @@ def pc_out(k, s):
                 wn[n] = kept
             tot = k.fs(tot, rem)
         tot = _hud_drop(k, s, pts, names, wn, tot)
-    from emit import subfix_source_drop, subfix_dest_core, _sf_mad3, _sf_max
+    from emit import subfix_source_drop, subfix_dest_core, subfix_still, _sf_mad3, _sf_max
     g2_sf = k.v(f'extractelement <4 x i32> {k.desc(s["gtable"] + 128)},i32 0')
     subfix = k.compare('ne', k.op('and', g2_sf, 256), 0)
     b1x, b1y = g['b1']
@@ -1475,10 +1627,15 @@ def pc_out(k, s):
     sf_in_lbl = f'hj{k.blocks}' if HUDFIX else 'infer'
     k.e(f'  br i1 {sf_active},label %sf_pc,label %sf_pc_done')
     k.e('sf_pc:')
+    # a source is dropped only where the history of its cell proves a still overlay
+    cell_at = lambda qx, qy: (k.op('lshr', _near(k, qx, FW), 2), k.op('lshr', _near(k, qy, FH), 2))  # noqa: E731
+    shA = k.fm(shA, subfix_still(k, *cell_at(b1x, b1y), gone=True))
+    shB = k.fm(shB, subfix_still(k, *cell_at(q1x, q1y)))
     c_a1 = _rgb(k, 'a', b1x, b1y)
     c_b1 = _rgb(k, 'b', q1x, q1y)
     dab_pc = _sf_mad3(k, c_a1, c_b1)
-    run_sfc = k.compare('ogt', dab_pc, f(.025), 'float')
+    run_sfc = k.op('and', k.compare('ogt', dab_pc, f(.025), 'float'),
+                   k.compare('ogt', _sf_max(k, shA, shB), f(0), 'float'), 'i1')
     k.e(f'  br i1 {run_sfc},label %sf_pc_conf,label %sf_pc_done')
     k.e('sf_pc_conf:')
     au_pc = k.fm(k.fa(b1x, f(.5)), f(1 / FW))
@@ -1495,7 +1652,7 @@ def pc_out(k, s):
     da_pc, db_pc, sm_pc = subfix_source_drop(
         k, s, cf0_pc, cf1_pc, au_pc, av_pc, bu_pc, bv_pc, c_a1, c_b1, dab_pc, shA, shB,
         k.fm(wa_sum, inv_ws), k.fm(wb_sum, inv_ws), has_hist=True, has_box4=False,
-        rgb_fn=lambda side, su, sv: _rgb_uv(k, side, su, sv),
+        rgb_fn=lambda side, su, sv: _rgb_uv(k, side, su, sv), has_onesided_gate=False,
     )
     a0_sf = _rgb_at(k, 'a', x, y)
     b0_sf = _rgb_at(k, 'b', x, y)
@@ -1565,6 +1722,7 @@ def pc_out(k, s):
     bv_d = k.fm(k.fa(q1y, f(.5)), f(1 / FH))
     rgb_d, d_lbl = subfix_dest_core(k, s, u, v, k.channel(cf, 0), k.channel(cf, 1), au_d, av_d, bu_d, bv_d,
                                     rgb, d0_st['v'], b0['c'], sf_mov, 'sf_pc_dest', '_pc', has_box4=False,
+                                    still=lambda: subfix_still(k, k.op('lshr', x, 2), k.op('lshr', y, 2)),
                                     rgb_fn=lambda side, su, sv: _rgb_uv(k, side, su, sv))
     k.e('  br label %sf_pc_dest_done')
     k.e('sf_pc_dest_done:')
@@ -1699,5 +1857,333 @@ def pc_vcopy(k, s):
     _sth(k, d, k.op('add', b, 2), vy)
 
 
-EMITTERS = {n: globals()[n] for n in PASSES}
+def pc_still(k, s):
+    """once per pair, before the first pc_out_t: emit.still_overlay of every quarter cell, FP32, into h1's bytes (nothing
+    reads h1 after pc_l5)"""
+    from emit import still_overlay
+    _setup(k, s)
+    i, x, y = _reset_gate(k, QW, QH)
+    cf = k.tex('corrected', x, y, mask=3)
+    _stf(k, _vdesc(k, s, 'h1'), k.op('shl', i, 2), still_overlay(k, x, y, k.channel(cf, 0), k.channel(cf, 1)))
+
+
+# The layers at the phase itself (x3 / x4). pc_layer judges t = 1/2; at another t another surface may be seen, and what flies past fast is
+# found by its own splat only. The bytes: h1's, which pc_l5 was the last to read: pc_still's map | the keys of the two splats | the winners |
+# the penalties, two RGBA8 pictures side by side; corrected_flow's, which pc_still was the last to read: the splat vectors of this t, RGBA
+# FP16 | B's vectors, FP16 x 2, px | the ranges of near depth around a cell, 8 bits each (the FP16's bits / 64: 1/16 of an octave)
+T_KEY, T_WIN, T_PEN = 4 * QN, 12 * QN, 16 * QN
+C_VEC, C_RNG = 8 * QN, 12 * QN
+T_CAND = (('WB1', 'WB2'), ('WAB1', 'WAB2'), ('WA1',), ('A0',), ('B0',), ('SA',), ('SB',), ('SAA',))      # the 8 channels, a pair: the smaller
+
+
+def _t_setup(k, s, step=True):
+    """gate of the four passes: layer.w, the net's frame; -> cell, x, y, t, 1 - t"""
+    from emit import FT_DECLS, _ft_flags
+    k.ft_step = k.ft_middle = step
+    scale = _setup(k, s, vel=not step)
+    k.decls = k.decls + ''.join(l_ + '\n' for l_ in (FT_DECLS + GMV_DECLS).splitlines() if l_ and l_ not in k.decls)
+    i, x, y = _reset_gate(k, QW, QH)
+    k.e(f'  br i1 {k.compare("ne", _layer(k, s, 3), 0)},label %lay,label %exit')
+    k.e('lay:')
+    if not step:
+        return i, x, y, scale
+    t, _, _, _ = _ft_flags(k, s)
+    return i, x, y, t, k.fs(f(1), t)
+
+
+def _t_vec(k, s, c, of_a):
+    """vector of a cell of A (vprev) / of B in quarter cells"""
+    d, o = (_vdesc(k, s, 'vprev'), 0) if of_a else (k.vd('corrected_flow'), C_VEC)
+    w = _ldu(k, d, k.op('add', k.op('shl', c, 2), o))
+    return [k.fm(k.cast('fpext', k.cast('bitcast', k.cast('trunc', h, 'i32', 'i16'), 'i16', 'half'), 'half', 'float'), f(.25)) for h in (w, k.op('lshr', w, 16))]
+
+
+def pc_t_prep(k, s):
+    """once per pair: B's vectors (as pc_vcopy), the ranges of depth (as pc_range), empty keys"""
+    i, x, y, scale = _t_setup(k, s, False)
+    ox, oy = f1q_sample(k, s, i, x, y, 'load')
+    vx, vy = _vel(k, s, k.op('add', k.op('shl', x, 2), ox), k.op('add', k.op('shl', y, 2), oy), scale)
+    d, b = k.vd('corrected_flow'), k.op('shl', i, 2)
+    _sth(k, d, k.op('add', b, C_VEC), vx)
+    _sth(k, d, k.op('add', b, C_VEC + 2), vy)
+    word = 0
+    for j, buf in enumerate(('depth_a', 'depth_b')):
+        w = _span(k, k.vd(buf), x, y, 2)
+        low = [k.op('and', q, 0xffff) for q in w]
+        lo, hi = (k.op('lshr', op(k, _fold(k, op, low), k.op('lshr', _fold(k, op, w), 16)), 6) for op in (_imin, _imax))
+        hi = _imax(k, hi, LAYER_FAR >> 6)
+        word = k.op('or', word, k.op('shl', k.op('or', lo, k.op('shl', hi, 8)), 16 * j))
+    k.e(f'  call void @llvm.amdgcn.raw.buffer.store.i32(i32 {word},<4 x i32> {d},i32 {k.op("add", b, C_RNG)},i32 0,i32 0)')
+    k.e(f'  call void @llvm.amdgcn.raw.buffer.store.v2i32(<2 x i32> zeroinitializer,<4 x i32> {_vdesc(k, s, "h1")},i32 {k.op("add", k.op("shl", i, 3), T_KEY)},i32 0,i32 0)')
+
+
+def pc_t_splat(k, s):
+    """B's cells go to c + (1 - t) v, A's to c - t v. key = the phase (so the keys of the one before lose) | near depth, 13 bits | the cell"""
+    i, x, y, t, t1 = _t_setup(k, s)
+    tag = k.op('shl', k.op('add', '%ft_step', 1), 30)
+    kd = _vdesc(k, s, 'h1')
+    for j, (of_a, part) in enumerate(((False, t1), (True, k.fs(f(0), t)))):
+        v = _t_vec(k, s, i, of_a)
+        z = _ldu(k, k.vd('depth_a' if of_a else 'depth_b'), k.op('shl', i, 1), 'i16')
+        key = k.op('or', k.op('or', tag, i), k.op('shl', k.op('lshr', z, 1), 17))
+        fx, fy = (k.cast('fptosi', k.fn('floor', k.clampf(k.fa(k.cf(p), k.fm(q, part)), -8, n + 8)), 'float', 'i32') for p, q, n in ((x, v[0], QW), (y, v[1], QH)))
+        for oy in (0, 1):
+            for ox in (0, 1):
+                tx, ty = k.op('add', fx, ox), k.op('add', fy, oy)
+                lab = f'sp{j}{oy}{ox}'
+                k.e(f'  br i1 {k.op("and", k.compare("ult", tx, QW), k.compare("ult", ty, QH), "i1")},label %{lab},label %after_{lab}')
+                k.e(f'{lab}:')
+                at = k.op('add', k.op('shl', k.op('add', k.op('mul', ty, QW), tx), 3), T_KEY + 4 * j)
+                k.v(f'call i32 @llvm.amdgcn.raw.buffer.atomic.umax.i32(i32 {key},<4 x i32> {kd},i32 {at},i32 0,i32 0)')
+                k.e(f'  br label %after_{lab}')
+                k.e(f'after_{lab}:')
+
+
+def pc_t_res(k, s):
+    """the winners of the two splats at t: their vectors (where nobody landed that of the farthest cell near, as pc_resolve), and the
+    farther | the nearer << 16 of their depths, as pc_range"""
+    i, x, y, t, t1 = _t_setup(k, s)
+    kd = _vdesc(k, s, 'h1')
+    tag = k.op('add', '%ft_step', 1)
+
+    def keys(c):
+        w = k.v(f'call <2 x i32> @llvm.amdgcn.raw.buffer.load.v2i32(<4 x i32> {kd},i32 {k.op("add", k.op("shl", c, 3), T_KEY)},i32 0,i32 0)')
+        w = [k.v(f'extractelement <2 x i32> {w},i32 {j}') for j in (0, 1)]
+        return [k.sel(k.compare('eq', k.op('lshr', q, 30), tag), q, '-1', 'i32') for q in w]      # -1: nobody
+    own = keys(i)
+    none = [k.compare('eq', q, '-1') for q in own]
+    k.e(f'  br i1 {k.op("or", *none, "i1")},label %fill,label %have')
+    k.e('fill:')
+    k.e('  br label %ring')
+    k.e('ring:')
+    k.e('  %ring_i = phi i32 [1,%fill],[%ring_n,%ring]')
+    at = len(k.code)
+    best = []
+    for j in (0, 1):
+        k.e(f'  %ring_b{j} = phi i32 [-1,%fill],[@,%ring]')
+        best.append(f'%ring_b{j}')
+    for sy in (-1, 0, 1):
+        for sx in (-1, 0, 1):
+            if sx == 0 and sy == 0:
+                continue
+            xx = x if sx == 0 else k.op('add' if sx > 0 else 'sub', x, '%ring_i')
+            yy = y if sy == 0 else k.op('add' if sy > 0 else 'sub', y, '%ring_i')
+            inside = k.op('and', k.compare('ult', xx, QW), k.compare('ult', yy, QH), 'i1')
+            n = keys(k.op('add', k.op('mul', k.clip(yy, 0, QH - 1), QW), k.clip(xx, 0, QW - 1)))
+            best = [k.v(f'call i32 @llvm.umin.i32(i32 {b},i32 {k.sel(inside, q, "-1", "i32")})') for b, q in zip(best, n)]
+    for j in (0, 1):
+        k.code[at + j] = k.code[at + j].replace('@', best[j])
+    k.e('  %ring_n = add i32 %ring_i,1')
+    k.e(f'  br i1 {k.compare("ule", "%ring_n", RINGS)},label %ring,label %ringed')
+    k.e('ringed:')
+    got = [k.sel(n, k.sel(k.compare('ne', b, '-1'), b, i, 'i32'), q, 'i32') for n, b, q in zip(none, best, own)]
+    k.e('  br label %have')
+    k.e('have:')
+    src = [k.v(f'phi i32 [{q},%lay],[{g},%ringed]') for q, g in zip(own, got)]
+    src = [k.op('and', q, (1 << 17) - 1) for q in src]
+    vb, va = _t_vec(k, s, src[0], False), _t_vec(k, s, src[1], True)
+    d = k.vd('corrected_flow')
+    _st4h(k, d, k.op('shl', i, 3), [k.fm(v, f(m)) for v, m in ((vb[0], .5), (vb[1], .5), (va[0], -.5), (va[1], -.5))])
+    near = lambda buf, c: _imax(k, _ldu(k, k.vd(buf), k.op('shl', c, 1), 'i16'), LAYER_FAR)  # noqa: E731
+    zb, za = near('depth_b', src[0]), near('depth_a', src[1])
+    front = _imax(k, k.sel(none[0], 0, zb, 'i32'), k.sel(none[1], 0, za, 'i32'))
+    back = _imin(k, k.sel(none[0], 0xffff, zb, 'i32'), k.sel(none[1], 0xffff, za, 'i32'))
+    # A alone lands, but B shows something farther at the end of its way: as in pc_range
+    q, inside = _near_cell(k, *(k.fs(k.fa(k.cf(p), f(.5)), k.fm(v, t1)) for p, v in ((x, va[0]), (y, va[1]))))
+    lost = k.op('and', k.op('and', none[0], k.op('xor', none[1], 'true', 'i1'), 'i1'), k.op('and', inside, k.compare('slt', k.op('add', near('depth_b', q), 1024), za), 'i1'), 'i1')
+    front, back = k.sel(lost, 15 << 10, front, 'i32'), k.sel(lost, LAYER_FAR, back, 'i32')
+    k.e(f'  call void @llvm.amdgcn.raw.buffer.store.i32(i32 {k.op("or", back, k.op("shl", front, 16))},<4 x i32> {kd},i32 {k.op("add", k.op("shl", i, 2), T_WIN)},i32 0,i32 0)')
+
+
+def pc_t_lay(k, s):
+    """pc_layer at t: the range around every source's sample against that of the winners around the cell -> the share of the strength, 0, 1/4 or
+    all of it, as RGBA8 x 2"""
+    i, x, y, t, t1 = _t_setup(k, s)
+    d, h = k.vd('corrected_flow'), _vdesc(k, s, 'h1')
+    P = [k.fa(k.cf(q), f(.5)) for q in (x, y)]
+    go = lambda p, v, m: [k.fa(a, k.fm(b, m)) for a, b in zip(p, v)]  # noqa: E731
+    cell = lambda p: _near_cell(k, *p)[0]  # noqa: E731
+    back1, two = k.fs(f(0), t1), k.fm(t, f(2))
+    q1 = go(P, _t_vec(k, s, i, False), back1)
+    c1 = cell(q1)
+    v1 = _t_vec(k, s, c1, False)
+    q2 = go(P, v1, back1)
+    c2 = cell(q2)
+    c4 = _ld4h(k, d, k.op('shl', i, 3))
+    at = dict(WB1=c1, WB2=c2, A0=i, B0=i, WAB1=cell(go(q1, v1, f(1))), WAB2=cell(go(q2, _t_vec(k, s, c2, False), f(1))), WA1=cell(go(P, _t_vec(k, s, i, True), t)),
+              SA=cell(go(P, c4[:2], two)), SB=cell(go(P, c4[:2], k.fm(t1, f(-2)))), SAA=cell(go(P, c4[2:], k.fs(f(0), two))))
+    rng = {}
+    for n, c in at.items():
+        w = _ldu(k, d, k.op('add', k.op('shl', c, 2), C_RNG))
+        o = 16 if n in ('WB1', 'WB2', 'B0', 'SB') else 0
+        rng[n] = k.op('and', k.op('lshr', w, o), 255), k.op('and', k.op('lshr', w, o + 8), 255)
+    w = _span(k, h, x, y, 4, T_WIN)
+    hi = k.op('lshr', _fold(k, _imax, w), 22)
+    lo = k.op('lshr', _fold(k, _imin, [k.op('and', q, 0xffff) for q in w]), 6)
+    nobody = k.compare('eq', hi, 0)
+    hi, lo = k.sel(nobody, _fold(k, _imin, [b for _, b in rng.values()]), hi, 'i32'), k.sel(nobody, 0, lo, 'i32')
+    g1, g2 = k.op('lshr', _layer(k, s, 1), 6), k.op('lshr', _layer(k, s, 2), 6)
+    word = [0, 0]
+    for j, ns in enumerate(T_CAND):
+        gap = _fold(k, _imin, [_imax(k, k.op('sub', lo, rng[n][1]), k.op('sub', rng[n][0], hi)) for n in ns])
+        v = k.sel(k.compare('sge', gap, g2), 255, k.sel(k.compare('sge', gap, g1), 64, 0, 'i32'), 'i32')
+        word[j // 4] = k.op('or', word[j // 4], k.op('shl', v, 8 * (j % 4)))
+    at = k.op('add', k.op('shl', k.op('add', k.op('mul', y, 2 * QW), x), 2), T_PEN)
+    for j in (0, 1):
+        k.e(f'  call void @llvm.amdgcn.raw.buffer.store.i32(i32 {word[j]},<4 x i32> {h},i32 {k.op("add", at, 4 * QW * j)},i32 0,i32 0)')
+
+
+def pc_out_t(k, s):
+    """pc_out at the phase t of ft_ctrl[%ft_step], from the one evaluation of the net at t = 1/2. Step 0 / 1: the first / the last
+    generated frame, step 2: the middle one of x4 (one rule for the overlays in all three, else they flicker).
+
+    The net says which of its candidates to trust for a piece of the picture, and that piece is at p' = p + (t - 1/2) v at
+    t = 1/2 (v: the game's vector of the source that lands on p, geometry's second step). So the logits and the splat
+    vectors are read at p', and the candidates are sampled at t. A real frame counts by its nearness in time: weights of
+    A's side x (1 - t), of B's x t. Against the net evaluated at t itself this costs 0.2 dB and saves the whole net.
+    Still overlays: pc_still's map (no source from there, its own pixels stay); the hud file with gather_t's soft edges."""
+    from emit import TEXTURES, FT_DECLS, _ft_flags, _tstore_mid_ft
+    k.ft_step = k.ft_middle = True
+    scale = _setup(k, s, vel=True)
+    k.decls = k.decls + ''.join(l_ + '\n' for l_ in FT_DECLS.splitlines() if l_ and l_ not in k.decls)
+    # 8x8 pixels per wave, the layout of the textures (as gather_t): a wave reads a quarter of the cache lines of a 64x1 one
+    k.gx, k.gy = (FW // 8) * (FH // 8), 1
+    x = k.op('add', k.op('shl', k.op('urem', '%gx', FW // 8), 3), k.op('and', '%tid', 7))
+    y = k.op('add', k.op('shl', k.op('udiv', '%gx', FW // 8), 3), k.op('lshr', '%tid', 3))
+    t, _, _, _ = _ft_flags(k, s)
+    t1 = k.fs(f(1), t)
+    near_a = k.compare('olt', t, f(.5), 'float')
+    reset = k.read('reset_flag', 0)
+    paused = k.compare('une', reset, f(0), 'float')
+    k.e(f'  br i1 {paused},label %copy,label %infer')
+    k.e('copy:')
+    _tstore_mid_ft(k, s, x, y, k.tex('b', x, y))
+    k.e('  br label %exit')
+    k.e('infer:')
+    X, Y = k.cf(x), k.cf(y)
+    g = geometry(k, s, x, y, X, Y, None, scale, t, t1)
+    dt = k.fs(t, f(.5))
+    um = k.fm(k.fa(k.fa(X, k.fm(k.fs(g['b2'][0], g['q2'][0]), dt)), f(.5)), f(1 / FW))
+    vm = k.fm(k.fa(k.fa(Y, k.fm(k.fs(g['b2'][1], g['q2'][1]), dt)), f(.5)), f(1 / FH))
+    L = []
+    for j in range(3):
+        c = _img_sample(k, k.desc(s['ptable'] + 32 * (j + 1), 8), um, vm)
+        L += [k.channel(c, c_) for c_ in range(4)]
+    # the layers of this t (pc_t_lay): the penalties off the logits, and the splat vectors of this t
+    k.e('  br label %lt')
+    k.e('lt:')
+    k.e(f'  br i1 {k.compare("ne", _layer(k, s, 3), 0)},label %lt_on,label %lt_off')
+    k.e('lt_off:')
+    c0 = _img_sample(k, k.desc(TEXTURES['corrected'], 8), um, vm)
+    c0 = [k.channel(c0, j) for j in range(4)]
+    k.e('  br label %lt_done')
+    k.e('lt_on:')
+    amt = k.cast('bitcast', _layer(k, s, 3), 'i32', 'float')
+    qx, vq = k.clampf(k.fm(k.fa(X, f(.5)), f(.25)), .5, QW - .5), k.fm(k.fa(Y, f(.5)), f(1 / FH))
+    pn = []
+    for j in (0, 1):
+        c = _img_sample(k, k.desc(s['pens'], 8), k.fm(k.fa(qx, f(QW * j)), f(.5 / QW)), vq)
+        pn += [k.channel(c, c_) for c_ in range(4)]
+    pn = {n: p for ns, p in zip(T_CAND, pn) for n in ns}
+    Lt = [k.fs(l_, k.fm(pn[n], amt)) for l_, n in zip(L, CAND12)]
+    c1 = _img_sample(k, k.desc(s['corrt'], 8), k.fm(k.fa(X, f(.5)), f(1 / FW)), vq)
+    c1 = [k.channel(c1, j) for j in range(4)]
+    k.e('  br label %lt_done')
+    k.e('lt_done:')
+    L = [k.v(f'phi float [{a},%lt_off],[{b},%lt_on]') for a, b in zip(L, Lt)]
+    c4 = [k.v(f'phi float [{a},%lt_off],[{b},%lt_on]') for a, b in zip(c0, c1)]
+    pm = k.v(f'extractelement <4 x i32> {k.desc(s["ptable"])},i32 1')
+    for bit, ns in ((1, (5, 6)), (2, (4,))):          # the runtime candidate mask, as pc_out
+        off = k.compare('ne', k.op('and', pm, bit), 0)
+        for j in ns:
+            L[j] = k.sel(off, f(-1000), L[j])
+    m = L[0]
+    for l_ in L[1:]:
+        m = _mx(k, m, l_)
+    wn = {}
+    for l_, n in zip(L, CAND12):
+        w = k.fn('exp2', k.fs(l_, m))
+        wn[n] = w if n not in wn else k.fa(wn[n], w)
+    # corrected_flow at p' (quarter cells to the sources from t = 1/2) -> px at t
+    ga, gb = k.fm(t, f(8)), k.fm(t1, f(8))
+    pts = dict(WB1=g['q1'], WB2=g['q2'], WAB1=g['b1'], WAB2=g['b2'], WA1=g['a1'],
+               SA=(k.fa(X, k.fm(c4[0], ga)), k.fa(Y, k.fm(c4[1], ga))), SB=(k.fs(X, k.fm(c4[0], gb)), k.fs(Y, k.fm(c4[1], gb))),
+               SAA=(k.fs(X, k.fm(c4[2], ga)), k.fs(Y, k.fm(c4[3], ga))))
+    g2 = k.v(f'extractelement <4 x i32> {k.desc(s["gtable"] + 128)},i32 0')
+    keep = _hud_soft(k, s, g2, pts, x, y)
+    # still overlays: the share of the cell that the main source of each side lands on
+    still_d = _vdesc(k, s, 'h1')
+    on = k.compare('ne', k.op('and', g2, 256), 0)
+    shift = lambda q: k.clampf(k.fm(k.fs(_mx(k, k.fn('fabs', k.fs(q[0], X)), k.fn('fabs', k.fs(q[1], Y))), f(2)), f(.5)), 0, 1)  # noqa: E731
+    cell = lambda qx, qy: k.op('shl', k.op('add', k.op('mul', k.op('lshr', qy, 2), QW), k.op('lshr', qx, 2)), 2)  # noqa: E731
+    sh_a, sh_b = shift(g['b1']), shift(g['q1'])
+    o_a = _ldf(k, still_d, cell(_near(k, g['b1'][0], FW), _near(k, g['b1'][1], FH)))
+    o_b = _ldf(k, still_d, cell(*g['n1']))
+    o_a1 = _ldf(k, still_d, cell(_near(k, g['a1'][0], FW), _near(k, g['a1'][1], FH)))      # by A's own vector, another place in a turn
+    own = k.sel(on, k.fm(_ldf(k, still_d, cell(x, y)), _mx(k, sh_a, sh_b)), f(0))
+    side = dict(a=k.fm(t1, k.fs(f(1), k.sel(on, k.fm(o_a, sh_a), f(0)))), b=k.fm(t, k.fs(f(1), k.sel(on, k.fm(o_b, sh_b), f(0)))),
+                a1=k.fm(t1, k.fs(f(1), k.sel(on, k.fm(o_a1, shift(g['a1'])), f(0)))))
+    tot = None
+    acc = [None] * 3
+    real = {}
+    fetch = dict(WB1='b', WB2='b', SB='b')
+    for n in STREAM:
+        if n in ('A0', 'B0'):
+            real[n] = c = _rgb_at(k, n[0].lower(), x, y)
+            w = k.fm(wn[n], t1 if n == 'A0' else t)
+        else:
+            c = _rgb(k, fetch.get(n, 'a'), *pts[n])
+            w = k.fm(k.fm(wn[n], keep[n]), side['a1' if n in ('WA1', 'SAA') else _side(n)])
+        tot = w if tot is None else k.fa(tot, w)
+        for j in range(3):
+            v = k.fm(w, c[j])
+            acc[j] = v if acc[j] is None else k.fa(acc[j], v)
+    a0, b0 = real['A0'], real['B0']
+    still = [k.fa(k.fm(p, t1), k.fm(q, t)) for p, q in zip(a0, b0)]
+    # every source dropped, or a non-finite blend: the unmoved picture
+    good = k.op('and', k.compare('ogt', tot, f(.01), 'float'), k.compare('olt', tot, f(INF), 'float'), 'i1')
+    inv = k.fn('amdgcn.rcp', tot)
+    out = [k.sel(good, k.clampf(k.fm(v, inv), 0, 1), q) for v, q in zip(acc, still)]
+    same = k.clampf(k.fm(k.fs(f(.065), _mad3(k, a0, b0)), f(1 / .040)), 0, 1)
+    own = k.fm(own, same)
+    out = [k.lerp(v, q, own) for v, q in zip(out, still)]
+    out = [k.lerp(v, k.sel(near_a, p, q), keep['p']) for v, p, q in zip(out, a0, b0)]
+    _tstore_mid_ft(k, s, x, y, k.vec(out + [f(1)]))
+
+
+def _hud_soft(k, s, g2, pts, x, y):
+    """the hud file (as _hud_file: hud236 flag, circle or rectangle in 8 px units) with soft edges: per sample point 0 inside
+    .. 1 from HUD_BAND px outside on; 'p': the weight of the still picture at (x, y), 1 inside .. 0 at the edge over HUD_FADE px.
+    No file: 1 .. 1 and 0. The circle's distance is taken from the square (|e|^2 - r^2) / 2 r: exact at the edge."""
+    from emit import HUD_FADE, HUD_BAND
+    hudw = k.v(f'extractelement <4 x i32> {k.desc(s["gtable"])},i32 3')
+    live = k.op('and', k.compare('ne', k.op('and', g2, 8), 0), k.compare('ne', hudw, 0), 'i1')
+    hb = [k.cf(k.op('shl', k.op('and', k.op('lshr', hudw, 8 * j), 255), 3)) for j in range(4)]
+    circ = k.compare('oeq', hb[3], f(0), 'float')
+    X, Y = k.cf(x), k.cf(y)
+    k.e('  br label %hs_in')
+    k.e('hs_in:')
+    k.e(f'  br i1 {live},label %hs,label %hs_done')
+    k.e('hs:')
+    k.e(f'  br i1 {circ},label %hs_c,label %hs_r')
+    out = {}
+    k.e('hs_c:')
+    r = hb[2]
+    r2, i2r = k.fm(r, r), k.fm(k.fn('amdgcn.rcp', r), f(.5))
+    far = lambda q: k.fm(k.fs(k.fa(k.fm(k.fs(q[0], hb[0]), k.fs(q[0], hb[0])), k.fm(k.fs(q[1], hb[1]), k.fs(q[1], hb[1]))), r2), i2r)  # noqa: E731
+    out['c'] = {n: k.clampf(k.fm(k.fs(far(q), f(1)), f(1 / HUD_BAND)), 0, 1) for n, q in pts.items()}
+    out['c']['p'] = k.clampf(k.fm(far((X, Y)), f(-1 / HUD_FADE)), 0, 1)
+    k.e('  br label %hs_done')
+    k.e('hs_r:')
+    cx, cy = k.fm(k.fa(hb[0], hb[2]), f(.5)), k.fm(k.fa(hb[1], hb[3]), f(.5))
+    hx, hy = k.fm(k.fs(hb[2], hb[0]), f(.5)), k.fm(k.fs(hb[3], hb[1]), f(.5))
+    far = lambda q: _mx(k, k.fs(k.fn('fabs', k.fs(q[0], cx)), hx), k.fs(k.fn('fabs', k.fs(q[1], cy)), hy))  # noqa: E731
+    out['r'] = {n: k.clampf(k.fm(k.fs(far(q), f(1)), f(1 / HUD_BAND)), 0, 1) for n, q in pts.items()}
+    out['r']['p'] = k.clampf(k.fm(far((X, Y)), f(-1 / HUD_FADE)), 0, 1)
+    k.e('  br label %hs_done')
+    k.e('hs_done:')
+    return {n: k.v(f'phi float [{f(0) if n == "p" else f(1)},%hs_in],[{out["c"][n]},%hs_c],[{out["r"][n]},%hs_r]') for n in (*pts, 'p')}
+
+
+EMITTERS = {n: globals()[n] for n in PASSES + PHASE_PASSES}
 hudfix_uses()

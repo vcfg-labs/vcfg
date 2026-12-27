@@ -22,6 +22,9 @@ import pathlib
 import re
 import subprocess
 
+import test_auto_canvas as ac
+import test_lowmem_valve as lv
+
 ROOT = pathlib.Path(__file__).resolve().parents[2]
 cfg = json.loads((ROOT / "config.json").read_text(encoding="utf-8"))
 MAIN_C = (ROOT / "classic" / "source" / "main.c").read_text(encoding="utf-8")
@@ -110,7 +113,10 @@ DEFINES = "\n".join(
     ]
 )
 
-FN_SAFE_STRIDE = extract_function(MAIN_C, "safe_surface_stride")
+FN_SAFE_STRIDE = extract_function(MAIN_C, "surface_stride_ex") + "\n" + extract_function(MAIN_C, "safe_surface_stride")
+FG8_TABLE_H = (ROOT / "classic" / "source" / "fg8_table.h").read_text(encoding="utf-8").replace("#pragma once", "")   # in the text: its long is the console's
+FN_MID1080 = extract_function(MAIN_C, "mid1080_scale") + "\n" + extract_function(MAIN_C, "mid1080_mask")
+MID1080_STATE = ac.decls(MAIN_C, "g_mid1080", "g_mid1080_w", "g_mid1080_h", "g_mid1080_pitch")
 FN_CALC_RCAS = extract_function(MAIN_C, "calc_rcas_params")
 FN_REAL_AA = extract_function(MAIN_C, "real_aa_on")   # called by rcas_static_flag (bit 5)
 FN_RCAS_STATIC = extract_function(MAIN_C, "rcas_static_flag")
@@ -203,12 +209,28 @@ static int g_pcopy_avail = 0, g_pcopy_k = 1;
 static volatile int g_pcopy_on = 0;
 static int g_mbuf_state = 1;
 static volatile int g_fg_off = 0;
+static int g_boot_fg_off;
 static uint32_t g_bw = 1920, g_bh = 1080, g_pitch = 1920;
 static uint32_t g_prev_idx = 0, g_prev2_idx = 0;
 static uint64_t g_buf[16];
 
 static int g_dm_hooks = 1;
-static volatile int g_own_alloc = 0;
+__REAL_OWN_ALLOC__
+{MID1080_STATE}
+static int g_cv_np = 0;   /* canvas only */
+static volatile int g_st_fg_on = 0;
+static uint64_t sceKernelGetProcessTime(void) {{ return 0; }}
+static int32_t sceVideoOutUnregisterBuffers(int32_t h, int32_t idx) {{ (void)h; (void)idx; return 0; }}
+/* boot steps of vout_fg_ctx_init that have their own suites */
+static int crash_rotate_stale(void) {{ return 1; }}
+static void classic_memo_res_check(void) {{}}
+static int g_ss_miss_new = 0;
+static void ss_miss_drop(void) {{}}
+static int g_ov_only = 0;
+static int native60_blocks_fg(void) {{ return 0; }}
+static void prodiag_log_frame120(uint32_t h) {{ (void)h; }}
+static int g_fg_decided = 0;
+static void menu_start(void) {{}}   /* MENU: the pad and the io thread of every start (test_menu_always.py) */
 static uint64_t g_pyr_last_cur_base = 0;
 static uint32_t g_pyr_last_w = 0, g_pyr_last_h = 0, g_pyr_parity = 0;
 static inline void pyr_cache_invalidate(void) {{ g_pyr_last_cur_base = 0; g_pyr_last_w = 0; g_pyr_last_h = 0; }}
@@ -504,6 +526,9 @@ static void gv_fill_table(uint32_t *p, uint32_t s, uint32_t k) {{ (void)p; (void
 static int gv_pass_active(void) {{ return 0; }}
 static int gv_warp_active(void) {{ return 0; }}
 static int gv_viz_active(void) {{ return 0; }}
+static volatile int g_fade_hi = 0;   /* option fade_hi, default off (build_dcb_flow8 sets FG8_FLAG_FADE_HI) */
+static volatile int g_pb_level = 0;   /* post budget level (post_budget.h): 0 = the player's settings */
+#include "post_budget.h"
 
 static int g_mon_started_cnt = 0;
 static int g_gv_started_on = -1;
@@ -517,8 +542,11 @@ static volatile uint32_t g_vout_fg_inited = 0;
 #define GNM_T6_ALT_TILE_MODE_NEO (1u << 24)
 #define VOV_NBUF 10u
 static int snprintf(char *b, size_t n, const char *fmt, ...) {{ (void)n; if (b && fmt) b[0] = 'I'; return 1; }}
+static int g_pro_try_strike_armed;
+static void pro_try_strike_clear(void) {{ }}
 static void cfg_reload_from_disk(int force) {{ (void)force; }}
 static void safe_marker(int v) {{ (void)v; }}
+static void safe_arrived(void) {{}}
 static int sceKernelUnlink(const char *p) {{ (void)p; return 0; }}
 static int sceKernelRename(const char *a, const char *b) {{ (void)a; (void)b; return 0; }}
 static void safe_try_activate(uint32_t h) {{ (void)h; }}
@@ -532,7 +560,8 @@ static int save_adapt_ini(void) {{ return 0; }}
 
 #include "shaders.h"
 #include "fg_res.h"
-#include "fg8_table.h"
+{FG8_TABLE_H}
+#include "late_tail.h"
 static int vcfg_in_family(const char *t, const char *f) {{ return strcmp(t, f) == 0; }}
 __attribute__((weak)) void vq_on_cadence_window(uint32_t m, uint32_t r, uint32_t ms) {{ (void)m; (void)r; (void)ms; }}
 #include "two_buffer_test.h"
@@ -543,6 +572,8 @@ __attribute__((weak)) void vq_on_cadence_window(uint32_t m, uint32_t r, uint32_t
 {MAIN_ALLOC_PART1}
 {HOOKS_DM_AVAIL_AND_CLOSE}
 {MAIN_ALLOC_PART2}
+{FN_MID1080}
+static size_t neo_tiled_scan_bytes(void) {{ return 0; }}   /* base PS4 */
 {FN_SAFE_STRIDE}
 {MAIN_2BUF_HELPERS}
 {FN_VOUT_FG_CTX_INIT}
@@ -708,6 +739,13 @@ static void test_suite1_auto_2buf_detection(void)
     memset(&st, 0, sizeof(st));
     ASSERT(sceVideoOutGetFlipStatus_hook(g_handle, &st) == 0);
     ASSERT(st.currentBuffer == 2);
+    // the game flips in a group behind its first one (registered 0..1, then 2..3 and 4..5): the index of that group, not 0
+    g_ngame = 2; g_game_idx_hi = 6; g_prev_idx = 4;
+    g_mock_flip_status.currentBuffer = 15;
+    memset(&st, 0, sizeof(st));
+    ASSERT(sceVideoOutGetFlipStatus_hook(g_handle, &st) == 0);
+    ASSERT(st.currentBuffer == 4);
+    g_ngame = 3; g_game_idx_hi = 2; g_prev_idx = 2;
     memcpy(g_title_id, "CUSA05571", 10);
 }}
 
@@ -752,6 +790,28 @@ static void test_suite2_lowmem_flex_and_ycocg_fallback(void)
     ASSERT(g_pbuf_sz == 0x440000u); // 4.25 MB (50% footprint, <= 4.5 MB)
     ASSERT(g_pbuf_ycocg == 1);
     ASSERT(g_sim_dm_used == dm_before); // 0 B extra DirectMemory!
+
+    // 2C: the game registers larger buffers: the history of the old size is not kept (3840x2160 written into it ran past its end)
+    on_register_buffers_2buf(2, 0x800000u);
+    ASSERT(g_pbuf_sz == 0x440000u);          // the same size: kept
+    g_sim_flex_avail = 0x4000000ULL;
+    on_register_buffers_2buf(2, 0x1FE0000u);
+    ASSERT(g_pbuf == NULL || g_pbuf_sz >= (0x1FE0000u >> 1));
+    // ... and with the GPU still in it (fg_gpu_drain gives up) it is neither unmapped nor used again
+    release_pbuf();
+    g_sim_flex_avail = 0xC00000ULL;
+    ASSERT(alloc_pbuf_history(0x800000u) != NULL && g_pbuf_sz == 0x440000u);
+    void *busy_pbuf = g_pbuf;
+    volatile uint32_t gpu_lbl = 7u;
+    g_done = &gpu_lbl; g_last_seq = 8u; g_hib_gpu_vain = 0;
+    g_sim_flex_avail = 0x4000000ULL;
+    on_register_buffers_2buf(2, 0x1FE0000u);
+    int busy_mapped = 0;
+    for (int i = 0; i < MAX_FLEX_BLOCKS; i++) if (g_sim_flex[i].in_use && (uintptr_t)busy_pbuf >= g_sim_flex[i].va && (uintptr_t)busy_pbuf < g_sim_flex[i].va + g_sim_flex[i].len) busy_mapped = 1;
+    ASSERT(busy_mapped && g_pbuf != busy_pbuf && (g_pbuf == NULL || g_pbuf_sz >= (0x1FE0000u >> 1)));
+    g_done = NULL; g_last_seq = 0u; g_hib_gpu_vain = 0;
+    size_t busy_sz = 0x440000u; long busy_phys = -1L;
+    free_dm_block(&busy_pbuf, &busy_phys, &busy_sz, "test");
 
     // VideoOutClose cleanup test: sceVideoOutClose_hook releases g_pbuf cleanly
     ASSERT(sceVideoOutClose_hook(g_handle) == 0);
@@ -955,7 +1015,7 @@ def main() -> None:
     out_dir.mkdir(parents=True, exist_ok=True)
     c_path = out_dir / "test_2buf_history_protection.c"
     bc_path = out_dir / "test_2buf_history_protection.bc"
-    c_path.write_text(HARNESS_C, encoding="utf-8")
+    c_path.write_text(lv.host_text(HARNESS_C), encoding="utf-8")
 
     llvm_bin = pathlib.Path(cfg["llvm_bin"])
     subprocess.run(

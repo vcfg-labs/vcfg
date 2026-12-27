@@ -201,11 +201,9 @@ def check_rules(rows):
         elif m_st != 0:
             bad.append(("mode state only for Fast/Sharp", c, st["M"]))
         # visibility
-        # OPT_ROW_*: Mode 1, Game vectors 5, HUD 6 need FG; Below 30 (8) also no Fast, no fps_lock 20; Low latency (9) no 20
-        want_rows = [r for r in range(11)
-                     if not ((r in (1, 5, 6) and not c["fg"])
-                             or (r == 8 and (not c["fg"] or c["preset"] == 1 or c["lock"] == 20))
-                             or (r == 9 and (not c["fg"] or c["lock"] == 20)))]
+        # OPT_ROW_* since 5043112: 4 Mode, 5 Sharpness, 6 AA, 12 Below 30, 13 Low latency are never shown (slim, 7033326:
+        # fixed off); 1 FG version, 3 Multiplier, 8 Game vectors, 9 HUD, 11 Force FG need FG
+        want_rows = [r for r in range(15) if r not in (4, 5, 6, 12, 13) and (c["fg"] or r not in (1, 3, 8, 9, 11))]
         if vis != want_rows:
             bad.append(("visible rows", c, vis))
         if any(d > 38 for d in details):
@@ -271,8 +269,7 @@ class TestAvailability(unittest.TestCase):
     def test_negative_controls_fail(self):
         mutants = {
             "b30 ignores the 2nd buffer": ('if (s->nmid < 2) return opt_stat(OPT_INERT,', 'if (0) return opt_stat(OPT_INERT,'),
-            "b30 shown with Fast": ("case OPT_ROW_B30: return framegen != 0 && preset != 1 && fps_lock != 20;",
-                                    "case OPT_ROW_B30: return framegen != 0 && fps_lock != 20;"),
+            "b30 shown again": ("case OPT_ROW_B30: case OPT_ROW_SHQ: return 0;", "case OPT_ROW_SHQ: return 0;"),
             "shq not paused by the regime": ('if (s->b30_on) return opt_stat(OPT_READY, "paused by below 30");', ""),
             "fast never limited": ('return opt_stat(OPT_LIMITED,', 'return opt_stat(OPT_ACTIVE,'),
             "restart said after any start": ('s->buf2_boot == OPT_BUF2_OFF_B30 ? "no 2nd buf, restart"', '1 ? "no 2nd buf, restart"'),
@@ -291,20 +288,22 @@ class TestAvailability(unittest.TestCase):
 class TestMainMenu(unittest.TestCase):
     def test_rows_follow_opt_row_visible(self):
         osd = MAIN[MAIN.index("static void osd_build_slot("):]
-        osd = osd[:osd.index("vov_cpy(m.hints")]
+        osd = osd[:osd.index("\n}\n")]
+        osd = osd[:osd.rindex("vov_cpy(m.hints")]   # a message without the menu has a bottom line too
         rows = re.findall(r'^\s*(?:if \(VIS\((OPT_ROW_\w+)\)\) )?vov_row\(&m, "([^"]+)"', osd, re.M)
         ids = re.search(r"enum \{ (OPT_ROW_FG.*?) \};", OPT_H, re.S).group(1).replace("\n", " ").split(",")
         ids = [i.strip() for i in ids if i.strip() and i.strip() != "OPT_ROW_N"]
         self.assertEqual(len(rows), len(ids))
-        gated = {"OPT_ROW_MODE", "OPT_ROW_GV", "OPT_ROW_HUD", "OPT_ROW_B30", "OPT_ROW_SHQ"}
+        gated = {"OPT_ROW_FG_VER", "OPT_ROW_MULT", "OPT_ROW_MODE", "OPT_ROW_SHARP", "OPT_ROW_AA", "OPT_ROW_GV", "OPT_ROW_HUD",
+                 "OPT_ROW_FORCE", "OPT_ROW_B30", "OPT_ROW_SHQ"}   # rows of 5043112
         for (cond, label), rid in zip(rows, ids):
             self.assertEqual(cond, rid if rid in gated else "", label)   # each gated row tests its own id, in OPT_ROW order
-        self.assertIn("int vis[OPT_ROW_N], nvis = opt_menu_rows(c.framegen, c.preset, c.fps_lock, vis);", osd)
+        self.assertIn("int vis[OPT_ROW_N], nvis = opt_menu_rows_cv(c.framegen, c.preset, c.fps_lock, g_canvas_mode, vis);", osd)
         self.assertIn("m.rows[i].tag = t.st;", osd)
-        vh = (ROOT / "overlay" / "vov.h").read_text()
+        vh = (ROOT / "overlay" / "vov.h").read_text(encoding="utf-8")
         self.assertIn("enum { VOV_TAG_NONE, VOV_TAG_ACTIVE, VOV_TAG_READY, VOV_TAG_INERT, VOV_TAG_LIMITED };", vh)
         self.assertIn("enum { OPT_OFF, OPT_ACTIVE, OPT_READY, OPT_INERT, OPT_LIMITED };", OPT_H)
-        pad = MAIN[MAIN.index("static void pad_menu_step("):MAIN.index("int32_t scePadReadState_hook(")]
+        pad = MAIN[MAIN.index("static void pad_menu_real("):MAIN.index('#include "menu_restart.h"')]
         self.assertIn("int row = vis[g_menu_sel];", pad)
         self.assertIn("menu_adjust_row(&g_menu_edit, row, dir);", pad)
         self.assertNotIn("% MENU_NROWS", pad)
@@ -318,19 +317,20 @@ class TestMainMenu(unittest.TestCase):
             "int shq_ok = g_inject_on == 8 && second_flip && !third_flip && !g_fast_pace && !tb_fast && g_cfg.fps_lock != 20 && pace_timer_on();",
             "if (!want_shq || g_b30.on) shq_ok = 0;",
             "int shq_on = shq_step(&s_shq, shq_ok ? g_cpu_ema_us : 0u);",
-            "int want_fg = (!g_fg_off || g_ab_x_flag) && (!g_detected_60fps || g_cfg.fps_lock == 30);",
             "if (!g_mem_tight || g_cfg.upscale > 0)",
             # mid_lru_on: the integrated expression (m-perf: FG Fast takes the below30 buffer order too)
             "int mid_lru_on = (g_cfg.below30 || g_cfg.preset == 1) && !(pcopy && g_pcopy_k >= 2) && g_nmid >= 2 && (uint32_t)g_nmid <= MID_LRU_MAX;",
         ]:
             self.assertIn(line, MAIN)
-        self.assertEqual(MAIN.count("int want_fg = (!g_fg_off || g_ab_x_flag) && (!g_detected_60fps || g_cfg.fps_lock == 30);"), 2)
+        # both flip paths; b6eff19: the A/B flag does not count in canvas mode
+        self.assertEqual(MAIN.count("int want_fg = (!g_fg_off || (!g_canvas_mode && g_ab_x_flag)) &&"), 2)
         # status globals are written by the hooks and read only by the status code
         for g in ("g_st_fg_path", "g_st_shq_on", "g_st_pace_timer", "g_st_gv_active", "g_st_fg_on"):
             for m in re.finditer(re.escape(g), MAIN):
                 ctx = MAIN[MAIN.rfind("\n", 0, m.start()):MAIN.find("\n", m.end())]
                 self.assertTrue("__atomic_store_n(&" + g in ctx or "__atomic_load_n(&" + g in ctx
-                                or "static volatile int" in ctx or "s->" in ctx, ctx)
+                                or "static volatile int" in ctx or "s->" in ctx
+                                or "g_flips, g_st_fg_on" in ctx, ctx)   # 6d2b34f: two log lines of the crisis valve
 
     def test_log_lines(self):
         self.assertIn('lg("options effective: %s%s\\n", b, tail);', MAIN)
@@ -507,6 +507,11 @@ int main(void) {
     a->games[0].dev.manual_mode = 0; a->games[0].dev.fps_lock = 0;
     a->tab = TAB_DEFAULTS; a->defaults = SETTINGS_DEFAULT; a->defaults.preset = 1; a->row = 4; app_input(a, PAD_DOWN);
     printf("defaults fast down from 4 -> %d\n", a->row);
+    a->row = 0; printf("defaults walk down 0");
+    for (int i = 0; i < 6; i++) { app_input(a, PAD_DOWN); printf(" %d", a->row); }
+    printf("\ndefaults walk up 0");
+    for (int i = 0; i < 6; i++) { app_input(a, PAD_UP); printf(" %d", a->row); }
+    printf("\n");
     return 0;
 }
 """
@@ -515,25 +520,31 @@ int main(void) {
 @unittest.skipUnless(CLANG, "no host clang")
 class TestApp(unittest.TestCase):
     def test_sharp_and_hidden_rows(self):
-        app = (ROOT / "launcher" / "src" / "app.c").read_text()
+        app = (ROOT / "launcher" / "src" / "app.c").read_text(encoding="utf-8")
         self.assertIn('static const char *mode_name(int p) { return p == 1 ? "FAST" : p == 2 ? "SHARP" : "QUALITY"; }', app)
         with tempfile.TemporaryDirectory() as td:
             t = pathlib.Path(td)
             (t / "h.c").write_text(APP_HARNESS)
             r = subprocess.run([CLANG, "-O0", "-w", "-fno-builtin", "-I", str(ROOT / "launcher" / "src"), "-I", str(ROOT / "overlay"),
                                 str(t / "h.c"), str(ROOT / "launcher" / "src" / "app.c"), str(ROOT / "launcher" / "src" / "ui.c"),
-                                "-o", str(t / "h"), "-lm"], capture_output=True, text=True)
+                                "-o", str(t / "h")], capture_output=True, text=True)
             self.assertEqual(r.returncode, 0, r.stderr[-3000:])
             out = subprocess.run([str(t / "h")], capture_output=True, text=True).stdout.splitlines()
-        self.assertIn("preset 1 2 0 1", out)        # QUALITY -> FAST -> SHARP -> QUALITY
-        self.assertIn("back 0 2 1", out)
-        self.assertIn("fast down from 4 -> 6", out)   # Below 30 FPS (5) skipped with FAST
-        self.assertIn("fast up from 6 -> 4", out)
-        self.assertIn("sharp down from 4 -> 5", out)
-        self.assertIn("fg off down from 0 -> 2", out)  # Mode skipped with FG off
-        self.assertIn("fg off down from 4 -> 7", out)  # Below 30 FPS and Low latency skipped with FG off
-        self.assertIn("lock20 down from 4 -> 7", out)  # CUSTOM 20 FPS lock: neither applies
-        self.assertIn("defaults fast down from 4 -> 6", out)
+        # d0b3e79 (slim): Mode (1), Sharpness (2), AA (3), Below 30 (5), Low latency (6) are never shown and cannot be
+        # changed; 5043112: 7 FG version, 8 Refresh rate, 9 Multiplier (this game runs the new engine: they are hidden)
+        self.assertIn("preset 0 0 0 0", out)
+        self.assertIn("back 0 0 0", out)
+        self.assertIn("fast down from 4 -> 10", out)
+        self.assertIn("fast up from 6 -> 4", out)     # (from 10)
+        self.assertIn("sharp down from 4 -> 10", out)
+        self.assertIn("fg off down from 0 -> 4", out)
+        self.assertIn("fg off down from 4 -> 10", out)
+        self.assertIn("lock20 down from 4 -> 10", out)
+        # 2.38: the rows are drawn and walked in the order of the menu in the game (app.c k_row_order), the overlay (4) after 7..9.
+        # The defaults have none of a game's own rows (11..17).
+        self.assertIn("defaults fast down from 4 -> 10", out)
+        self.assertIn("defaults walk down 0 7 8 9 4 10 0", out)
+        self.assertIn("defaults walk up 0 10 4 9 8 7 0", out)
 
 
 if __name__ == "__main__":

@@ -19,6 +19,7 @@ HERE = pathlib.Path(__file__).resolve().parent
 _spec = importlib.util.spec_from_file_location("test_cam_cb", HERE / "test_cam_cb.py")
 T = importlib.util.module_from_spec(_spec)
 _spec.loader.exec_module(T)
+T.own_out("camtrust")
 SRC = T.SRC
 INC = "#include <stdint.h>\n#include <stdio.h>\n#include <stdlib.h>\n#include <string.h>\n"
 

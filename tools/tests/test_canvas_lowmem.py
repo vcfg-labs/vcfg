@@ -54,7 +54,10 @@ CV_CTL = define(LIVE_H, "CV_CTL_BYTES")
 CV_LIMIT = re.search(r"#define CV_LIMIT (\(.*?\))", LIVE_H).group(1)
 RESET_SHAVE = lv.extract_between(lv.TESTS_MAIN_C, "static void reset_shave_state(void)", "static void setup_early_buffers_top_first(void)")
 
+FGPATH_H = (ROOT / "classic" / "source" / "fgpath.h").read_text(encoding="utf-8").replace("#pragma once", "")
+
 PRE = f"""
+{FGPATH_H}
 static int g_canvas_mode = 1, g_is_neo;
 static unsigned g_t_dfmt = 10;
 static int canvas_release_blocked(void) {{ return 0; }}
@@ -65,18 +68,20 @@ static void canvas_forget_pool(void) {{}}
 """
 
 
-def replay_c(tkey: str, flex: str) -> str:
+def replay_c(tkey: str, flex: str, own_refusals: bool = False) -> str:
+    """own_refusals: the trace may hold allocations that got memory only because a classic start shaved the arena (the
+    recorded phys lies outside the asked range); game_alloc (test_canvas_lite) then takes the game's own refusal."""
     tr = next(t for t in TRACES if t["trace_key"] == tkey)
     out = [f"static void replay_{tkey}(void)", "{",
            f"    canvas_boot_reset({tr['dm_size']}ULL, \"{tr['title_id']}\");",
            f"    g_sim_flex_avail = {flex}u;",
            "    long id_phys[64]; size_t id_len[64];",
            "    memset(id_phys, 0, sizeof(id_phys)); memset(id_len, 0, sizeof(id_len));",
-           "    g_own_alloc++;",
+           "    own_alloc_inc();",
            "    { long lp = 0; void *lv = NULL; "
            f"ASSERT(raw_sceKernelAllocateDirectMemory(0, {tr['pre_occupied_low']}LL, {tr['pre_occupied_low']}ULL, 0x4000u, 0, &lp) == 0); "
            f"ASSERT(raw_sceKernelMapDirectMemory(&lv, {tr['pre_occupied_low']}ULL, 0x33, 0, lp, 0x4000u) == 0); }}",
-           "    g_own_alloc--;"]
+           "    own_alloc_dec();"]
     for ev in tr["events"]:
         if ev["op"] == "release_id":
             rid = ev["id"]
@@ -87,9 +92,10 @@ def replay_c(tkey: str, flex: str) -> str:
             aid = ev["id"]
             out.append("    {")
             out.append("        long p = 0; void *va = NULL;")
-            out.append(f"        ASSERT(sceKernelAllocateDirectMemory({ev['s']}LL, {ev['e']}LL, {ev['len']}ULL, {ev['align']}ULL, {ev['type']}, &p) == 0);")
+            call = f"({ev['s']}LL, {ev['e']}LL, {ev['len']}ULL, {ev['align']}ULL, {ev['type']}, &p)"
+            out.append(f"        if (game_alloc{call}) {{" if own_refusals else f"        ASSERT(sceKernelAllocateDirectMemory{call} == 0);")
             out.append(f"        ASSERT(sceKernelMapDirectMemory(&va, {ev['len']}ULL, 0x33, 0, p, {ev['align']}ULL) == 0 && va != NULL);")
-            out.append(f"        id_phys[{aid}] = p; id_len[{aid}] = {ev['len']}ULL;")
+            out.append(f"        id_phys[{aid}] = p; id_len[{aid}] = {ev['len']}ULL;" + (" }" if own_refusals else ""))
             out.append("    }")
     out.append("}")
     return "\n".join(out)
@@ -164,15 +170,20 @@ static void test_reserve_05571(void)
            dm_avail(0x10000u), CV_CTL_BYTES);
     ASSERT(dm_avail(0x10000u) >= CV_CTL_BYTES);
 
-    // 3. a real shortage after the reserve (the game asks for more than is left -> arena shave) still refuses
+    // 3. a real shortage after the reserve still refuses. The game asks for more than is left while the plugin holds no
+    //    DirectMemory: since cdd34e8 (shave_plugin_holds_dm_in) that refusal is the game's own and goes to the game
+    //    unshaved (before, it was answered with an arena shave and marked the memory tight)
     canvas_boot_reset(0x40000000u, "CUSA05571");
     game_takes_available();
     long p = 0;
     g_flips = 60;   // a streaming allocation in game, before frame 120
-    ASSERT(sceKernelAllocateDirectMemory(0, 0x40000000L, 0x2400000u, 0x200000u, 3, &p) == 0);
-    printf("CUSA05571 canvas: game took 0x2400000 more with 0x%zx free -> shaves %d, tight %d\n",
-           (size_t)CV_BOOT_RESERVE, g_shave_n, g_mem_tight);
-    ASSERT(g_mem_tight == 1 && g_shave_n == 1);
+    ASSERT((uint32_t)sceKernelAllocateDirectMemory(0, 0x40000000L, 0x2400000u, 0x200000u, 3, &p) == 0x80020023u);
+    ASSERT(g_mem_tight == 0 && g_shave_n == 0);
+    // what fits it gets, out of the canvas budget
+    ASSERT(sceKernelAllocateDirectMemory(0, 0x40000000L, 0x1800000u, 0x200000u, 3, &p) == 0);
+    printf("CUSA05571 canvas: game took 0x1800000 more of the 0x%zx reserve -> free 0x%zx, shaves %d, tight %d\n",
+           (size_t)CV_BOOT_RESERVE, dm_avail(0x10000u), g_shave_n, g_mem_tight);
+    ASSERT(g_shave_n == 0 && dm_avail(0x10000u) < canvas_need());
     g_flips = 120;
     safe_try_activate(1u);
     ASSERT(lowmem_refused());
@@ -203,28 +214,55 @@ static void test_reserve_limits_05571(void)
     // b. fragmented: 2 x 20 MB free, largest block 20 MB < reserve + 16 MB -> nothing cut, not tight
     canvas_boot_reset(0x40000000u, "CUSA05571");
     long f0 = 0, f1 = 0, f2 = 0;
-    g_own_alloc++;
+    own_alloc_inc();
     ASSERT(raw_sceKernelAllocateDirectMemory(0, 0x40000000L, 0x1EC00000u, 0x200000u, 3, &f0) == 0);   // [0, 0x1ec00000)
     ASSERT(raw_sceKernelAllocateDirectMemory(0x20000000L, 0x40000000L, 0x1EC00000u, 0x200000u, 3, &f1) == 0);
     (void)f2;
-    g_own_alloc--;
+    own_alloc_dec();
     ASSERT(dm_avail(0x200000u) == 0x1400000u);
     ASSERT(sceKernelAvailableDirectMemorySize(0, 0x40000000L, 0x200000u, &st, &av) == 0 && av == 0x1400000u);
     ASSERT(sceKernelAvailableDirectMemorySize(0, 0x20000000L, 0x200000u, &st, &av) == 0 && av == 0x1400000u);
     ASSERT(g_mem_tight == 0 && g_cv_boot_reserve_n == 0);
     // c. exactly reserve + 16 MB in one block: cut to 16 MB; one 2 MB step less: not cut
     canvas_boot_reset(0x40000000u, "CUSA05571");
-    g_own_alloc++;
+    own_alloc_inc();
     ASSERT(raw_sceKernelAllocateDirectMemory(0, 0x40000000L, 0x40000000u - CV_BOOT_RESERVE - 0x1000000u, 0x200000u, 3, &f2) == 0);
-    g_own_alloc--;
+    own_alloc_dec();
     ASSERT(sceKernelAvailableDirectMemorySize(0, 0x40000000L, 0x200000u, &st, &av) == 0 && av == 0x1000000u);
     long f3 = 0;
-    g_own_alloc++;
+    own_alloc_inc();
     ASSERT(raw_sceKernelAllocateDirectMemory(0, 0x40000000L, 0x200000u, 0x200000u, 3, &f3) == 0);
-    g_own_alloc--;
+    own_alloc_dec();
     ASSERT(sceKernelAvailableDirectMemorySize(0, 0x40000000L, 0x200000u, &st, &av) == 0 &&
            av == CV_BOOT_RESERVE + 0x1000000u - 0x200000u);
     ASSERT(g_mem_tight == 0);
+}
+
+// 120 Hz output: four buffers out of the early reserve, the canvas fits beside them, and then a streaming thread of the
+// game takes a piece of that memory before the pool is allocated. The reserve shrinks to
+// one buffer, which moves to another address: VideoOut must get that one, not the address that was unmapped.
+static void thief(void) { long p; own_alloc_inc(); ASSERT(raw_sceKernelAllocateDirectMemory(0, 0x3E000000L, 0x400000u, 0x200000u, 3, &p) == 0); own_alloc_dec(); }
+static void test_multi_mid_shortfall(void)
+{
+    canvas_boot_reset(0x40000000u, "CUSA00411");
+    g_cfg.target_hz = 120;
+    long p = 0; void *va = NULL; long f = 0;
+    own_alloc_inc();
+    ASSERT(raw_sceKernelAllocateDirectMemory(0x3E000000L, 0x40000000L, 0x2000000u, 0x200000u, 3, &p) == 0);
+    own_alloc_dec();
+    va = (void *)(uintptr_t)0x7700000000ULL;
+    g_pre_mem = va; g_pre_mem_phys = p; g_pre_size = 0x2000000u;
+    size_t left = (CV_POOL_BYTES + CV_CTL_BYTES + GPU_SZ_BASE + 0x3FFFFFu) & ~(size_t)0x1FFFFFu;
+    own_alloc_inc();
+    ASSERT(raw_sceKernelAllocateDirectMemory(0, 0x3E000000L - (long)left, 0x3E000000u - left, 0x200000u, 3, &f) == 0);
+    own_alloc_dec();
+    g_sim_flex_q_cb = thief;
+    safe_try_activate(1u);
+    printf("CUSA00411 canvas at 120 Hz, 4 buffers, 0x%zx left: %s, reserve %p (0x%zx), our buffer 0x%llx\n", left,
+           g_safe_active ? "activated" : g_last_safe_refuse, g_pre_mem, g_pre_size, (unsigned long long)g_buf[g_mbase]);
+    g_cfg.target_hz = 0;
+    ASSERT(g_safe_active == 1 && g_nbuf - g_mbase == 1 && g_pre_work != NULL);
+    ASSERT(g_pre_mem != NULL && g_pre_mem != va && g_pre_size == 0x800000u && g_buf[g_mbase] == (uint64_t)(uintptr_t)g_pre_mem);
 }
 
 static void test_unchanged_elsewhere(void)
@@ -429,11 +467,18 @@ static void test_classic_titles(void)
         canvas_boot_reset(0x40000000u, no[i]);
         ASSERT(cv_classic_title() == 0);
     }
+    // plugin_load's decision (fgpath.h, the real function): a classic-by-default title starts classic, unless netpool
+    // lists it or the player chose FG PATH NEW; every other title starts on the canvas; CLASSIC / other modes never do
+    ASSERT(fgp_canvas_mode(8, 0, 1, 0, FGP_AUTO) == 0 && fgp_canvas_mode(8, 0, 0, 0, FGP_AUTO) == 1);
+    ASSERT(fgp_canvas_mode(8, 0, 1, 1, FGP_AUTO) == 1 && fgp_canvas_mode(8, 0, 1, 0, FGP_NEW) == 1);
+    ASSERT(fgp_canvas_mode(8, 0, 0, 1, FGP_CLASSIC) == 0 && fgp_canvas_mode(8, 1, 0, 0, FGP_AUTO) == 0 &&
+           fgp_canvas_mode(6, 0, 0, 0, FGP_AUTO) == 0);
 }
 
 int main(void)
 {
     test_unchanged_elsewhere();
+    test_multi_mid_shortfall();
     test_reserve_05571();
     test_reserve_limits_05571();
     test_real_traces_canvas();
@@ -449,11 +494,13 @@ int main(void)
 def check_sources() -> None:
     """Source checks: the boot decision in plugin_load and the 2.36 profile / arena-shave rule of the CUSA11456 family."""
     main_c = lv.MAIN_C
-    # netpool: classic unless /data/bb_probe/netpool lists the title (np_install; without netpool.h np_canvas stays 0)
-    assert re.search(r"int np_canvas = 0;[^\n]*\n#ifdef VCFG_NETPOOL\n\s*if \(m == 8 && !g_bench_enabled\) np_canvas = "
-                     r"np_install\(cv_classic_title\(\)\);\n#endif\n\s*g_canvas_mode = m == 8 && !g_bench_enabled && "
-                     r"\(!cv_classic_title\(\) \|\| np_canvas\);", main_c), \
-        "plugin_load must keep CUSA13323 on the classic path (cv_classic_title) unless netpool lists it"
+    # The boot decision itself is fgpath.h fgp_canvas_mode (4e0c560 ENGSEL moved it there from an expression in
+    # plugin_load); test_classic_titles runs the real function. Here: plugin_load asks it with cv_classic_title() and
+    # np_install (netpool; on a Pro no title is classic by default there).
+    assert re.search(r"int np_canvas = 0;[^\n]*\n#ifdef VCFG_NETPOOL\n", main_c), "np_canvas stays 0 without netpool.h"
+    assert "np_canvas = np_install((g_is_neo > 0) ? 0 : cv_classic_title());" in main_c, "np_install of plugin_load"
+    assert main_c.count("g_canvas_mode = fgp_canvas_mode(m, g_bench_enabled, cv_classic_title(), np_canvas, fp_np);") == 1, \
+        "plugin_load must keep CUSA13323 on the classic path (cv_classic_title) unless netpool or FG PATH NEW says otherwise"
     assert "canvas_lowmem_to_classic" not in main_c, "no generic classic fallback at frame 120 (variant B)"
     assert "g_canvas_mode && g_mem_tight) { safe_refuse" not in main_c, "tight alone decides nothing (litepool merge)"
     assert re.search(r'else if \(!g_cv_lite\) \{\s*g_cv_720 = 0;\s*safe_refuse\("CANVAS LOWMEM"\);\s*return;', main_c), \
@@ -462,7 +509,7 @@ def check_sources() -> None:
     assert prof, "CUSA11456 family profile"
     body = re.sub(r"//[^\n]*", "", prof.group(1))
     for want in ("c->present_copy = 2;", "c->two_buffer = 0;", "c->shave_mode = 2;", "c->reg_mode = 2;",
-                 "c->pace_order = 3;", "c->fps_lock = 30;"):
+                 "c->pace_order = 3;"):
         assert want in body, f"2.36 profile of the CUSA11456 family lost: {want}"
     assert re.search(r'strcmp\(g_title_id, "CUSA13323"\) == 0 \|\| strcmp\(g_title_id, "CUSA11456"\) == 0\) &&', main_c), \
         "alloc_pbuf_history: no history buffer for CUSA13323 / CUSA11456 (2.36)"
@@ -470,7 +517,8 @@ def check_sources() -> None:
     assert re.search(r'vcfg_in_family\(g_title_id, "CUSA11456"\) &&', hooks) and "Never roll back to shave_mode=0" in hooks, \
         "debug_hooks.h: the family never rolls back to shave_mode=0 (2.36)"
     # canvas_10bit: one gate (cv_dfmt_ok) in both places, the file read once in plugin_load, PQ tracked by RegisterBuffers
-    assert re.search(r"g_canvas_mode && \(g_is_neo \|\| g_bw != 1920u \|\| g_bh != 1080u \|\| "
+    # (a Pro passes only with pro_cv_ok, prodiag.h pro_gate: PROTRY; always 0 on a base PS4)
+    assert re.search(r"g_canvas_mode && \(\(g_is_neo && !pro_cv_ok\) \|\| g_bw != 1920u \|\| g_bh != 1080u \|\| "
                      r"!cv_dfmt_ok\(g_t_dfmt, g_cv_scanout_fmt\)\)", main_c), "safe_try_activate: CANVAS FORMAT through cv_dfmt_ok"
     assert "g_t_dfmt != 10u" not in LIVE_H, "canvas_build_locked: no 8888-only check left"
     assert re.search(r"g_cv_10bit = cv_10bit_decide\(", main_c), "plugin_load: canvas_10bit decided once"
@@ -486,7 +534,10 @@ def check_sources() -> None:
     assert re.search(r"g_bh != 1080u \|\| !cv_dfmt_ok\(dfmt, sfmt\) \|\|", b), "canvas_build_locked: cv_dfmt_ok on the snapshot"
     assert "cv_last_dfmt != dfmt" in b and "cv_last_dfmt = dfmt;" in b
     assert not re.search(r"\bmake_t\(", b), "canvas_build_locked: scene T# from the snapshot (canvas_scene_texture), not make_t"
-    assert b.count("canvas_scene_texture(") == 4
+    # A, B, mid, history and the two extra generated frames of x3 / x4 (CV_FT_MID0 / 1, 100/120 Hz output): all of them
+    # from the snapshot
+    scene = re.findall(r"canvas_scene_texture\(([^;]*)\);", b)
+    assert len(scene) == 6 and all(a.rstrip().endswith(", dfmt") for a in scene), scene
 
 
 def main() -> None:
@@ -499,17 +550,13 @@ def main() -> None:
     check_sources()
     tenbit = lv.extract_between(LIVE_H, "/* canvas_10bit:", "/* end canvas_10bit */")
     full_c = (
-        lv.HARNESS_C + PRE + tenbit + lv.HOOKS_DECLS + "\n#ifndef CV_BOOT_RESERVE\n#define CV_BOOT_RESERVE 0x2000000u\n#endif\n"
+        lv.HARNESS_C + PRE + lv.SIDE_STUBS + tenbit + lv.HOOKS_DECLS + "\n#ifndef CV_BOOT_RESERVE\n#define CV_BOOT_RESERVE 0x2000000u\n#endif\n"
         "#ifndef CV_RESERVE_OFF_FLAG\nstatic int g_cv_reserve_off;\n#endif\n"
-        + lv.HOOKS_VMAP + "\n" + lv.MAIN_ALLOC_PART1 + "\n" + lv.HOOKS_CORE
+        + lv.HOOKS_VMAP + "\n" + lv.MAIN_MID1080 + "\n" + lv.MAIN_ALLOC_PART1 + "\n" + lv.HOOKS_CORE
         + "\n" + lv.HOOKS_VQUERY + "\n" + lv.MAIN_ALLOC_PART2 + "\n" + lv.MAIN_SAFE_ACTIVATE + "\n" + RESET_SHAVE
         + TESTS_C.replace("__REPLAYS__", replays)
     )
-    full_c = re.sub(r"\b(0x[0-9a-fA-F]+)L\b", r"\1LL", full_c)
-    full_c = re.sub(r"\b(\d+)L\b", r"\1LL", full_c)
-    full_c = full_c.replace("unsigned long long", "uint64_t").replace("long long", "int64_t").replace("unsigned long", "uint64_t")
-    full_c = re.sub(r"\blong\b", "int64_t", full_c)
-    source.write_text(full_c, encoding="utf-8")
+    source.write_text(lv.host_text(full_c), encoding="utf-8")
     llvm = pathlib.Path(cfg["llvm_bin"])
     subprocess.run([str(llvm / "clang.exe"), "--target=x86_64-pc-windows-msvc", "-O0", "-Wall", "-Wextra",
                     "-Wno-unused-function", "-Werror", "-fno-builtin", "-emit-llvm", "-c", str(source), "-o", str(bitcode)],

@@ -140,10 +140,20 @@ static const VovGlyph *glyph(const VovFont *f, int cp)
 
 static int next_cp(const char **ps)
 {
-    const uint8_t *s = (const uint8_t *)*ps; int cp = *s++;
-    if (cp >= 0xF0) { cp = (cp & 7) << 18 | (s[0] & 63) << 12 | (s[1] & 63) << 6 | (s[2] & 63); s += 3; }
-    else if (cp >= 0xE0) { cp = (cp & 15) << 12 | (s[0] & 63) << 6 | (s[1] & 63); s += 2; }
-    else if (cp >= 0xC0) { cp = (cp & 31) << 6 | (s[0] & 63); s += 1; }
+    const uint8_t *s = (const uint8_t *)*ps;
+    int cp = *s;
+    if (!cp) return 0;
+    s++;
+    if (cp >= 0xF0) {
+        if (!s[0] || !s[1] || !s[2]) { *ps = (const char *)s; return 0xFFFD; }
+        cp = (cp & 7) << 18 | (s[0] & 63) << 12 | (s[1] & 63) << 6 | (s[2] & 63); s += 3;
+    } else if (cp >= 0xE0) {
+        if (!s[0] || !s[1]) { *ps = (const char *)s; return 0xFFFD; }
+        cp = (cp & 15) << 12 | (s[0] & 63) << 6 | (s[1] & 63); s += 2;
+    } else if (cp >= 0xC0) {
+        if (!s[0]) { *ps = (const char *)s; return 0xFFFD; }
+        cp = (cp & 31) << 6 | (s[0] & 63); s += 1;
+    }
     *ps = (const char *)s; return cp;
 }
 
@@ -238,6 +248,20 @@ static void upper(char *d, const char *s, size_t cap)
     d[i] = 0;
 }
 
+// Drops words from the end until s is w wide, and what then stands there alone ("-", ":").
+static void fit_words(char *s, int w)
+{
+    size_t n = slen(s);
+    while (n && text_w(&vov_mono20, s, 1) > w) {
+        size_t k = n;
+        while (k && s[k - 1] != ' ') k--;
+        if (!k) k = n;   // one long word: a letter less
+        s[--k] = 0;
+        while (k && (s[k - 1] == ' ' || s[k - 1] == '-' || s[k - 1] == ':' || s[k - 1] == ',')) s[--k] = 0;
+        n = k;
+    }
+}
+
 // Left edge of a row's value (pill, squares or right-aligned text), as drawn by vov_menu.
 static int row_value_x(const VovRow *r, int W, int PAD)
 {
@@ -250,11 +274,19 @@ static int row_value_x(const VovRow *r, int W, int PAD)
 int vov_menu(const VovMenu *m, const uint8_t **pal, const uint8_t **pix, unsigned *w, unsigned *h)
 {
     if (!g_mem) return 0;
-    const int W = (int)VOV_W, PAD = 24, HEAD = m->status[0] ? 168 : 152, FOOT = 56;
-    int nrows = m->nrows > 12 ? 12 : m->nrows, ROW = 58;
-    if (nrows && HEAD + nrows * ROW + FOOT > (int)g_max_h) {   // 11 rows, or small overlay memory: shorter rows (min 40 px)
+    const int W = (int)VOV_W, PAD = 24, HEAD = m->status[0] || m->nrows ? 168 : 152 /* the rows of a menu stay where they are, whatever its line says */, FOOT = m->note[0] ? 84 : 56;
+    int total = m->nrows > 16 ? 16 : m->nrows;
+    int nrows = total, ROW = 58;
+    if (nrows && HEAD + nrows * ROW + FOOT > (int)g_max_h) {   // 11+ rows, or small overlay memory: shorter rows
+        int min_row = nrows > 11 ? 32 : 40;
         ROW = ((int)g_max_h - HEAD - FOOT) / nrows;
-        if (ROW < 40) { ROW = 40; nrows = ((int)g_max_h - HEAD - FOOT) / ROW; }
+        if (ROW < min_row) { ROW = min_row; nrows = ((int)g_max_h - HEAD - FOOT) / ROW; }
+    }
+    int first = 0;
+    if (total > nrows && nrows > 0) {
+        first = m->sel - nrows / 2;
+        if (first < 0) first = 0;
+        if (first > total - nrows) first = total - nrows;
     }
     unsigned H = (unsigned)(HEAD + nrows * ROW + FOOT);
     H = (H + 15u) & ~15u; if (H > g_max_h) H = g_max_h;
@@ -269,17 +301,21 @@ int vov_menu(const VovMenu *m, const uint8_t **pal, const uint8_t **pix, unsigne
         rect(&c, 0, 0, W, HEAD, C_YELLOW);
         char line[64], t[44];
         upper(t, m->title[0] ? m->title : "GAME", sizeof(t));
-        int x = text(&c, &vov_mono20, PAD, 40, "VCFG · ", C_INK, C_YELLOW, 1, 0);
+        const int room = W - 2 * PAD - 70, lead = text_w(&vov_mono20, "VCFG · ", 1) + 1;
+        int x = PAD;
+        if (lead + text_w(&vov_mono20, t, 1) <= room) x = text(&c, &vov_mono20, PAD, 40, "VCFG · ", C_INK, C_YELLOW, 1, 0);
+        else fit_words(t, room);   // the game's name alone, as many words of it as there is room for
         text(&c, &vov_mono20, x, 40, t, C_INK, C_YELLOW, 1, W - PAD - 70);
         mark(&c, W - PAD - 56, 22, 14);
         fmt_x10(line, (m->out_fps_x10 + 5) / 10 * 10, 0);
         x = text(&c, &vov_big84, PAD - 4, 134, line, C_INK, C_YELLOW, -2, 0);
         char from[24] = "FROM "; fmt_x10(from + 5, (m->game_fps_x10 + 5) / 10 * 10, 0);
-        text(&c, &vov_mono20, x + 12, 130, from, C_INK, C_YELLOW, 1, 0);
+        if (key.out_fps_x10 != key.game_fps_x10) text(&c, &vov_mono20, x + 12, 130, from, C_INK, C_YELLOW, 1, 0);   // nothing is generated: one number
         if (m->status[0]) { upper(t, m->status, sizeof(t)); text(&c, &vov_mono20, PAD, 158, t, C_INK, C_YELLOW, 0, W - PAD); }
         for (int i = 0; i < nrows; i++) {
-            const VovRow *r = &m->rows[i];
-            int y = HEAD + i * ROW, sel = i == m->sel, bg = sel ? C_SEL : C_CREAM;
+            int ri = first + i;
+            const VovRow *r = &m->rows[ri];
+            int y = HEAD + i * ROW, sel = ri == m->sel, bg = sel ? C_SEL : C_CREAM;
             rect(&c, 0, y, W, ROW, bg);
             if (sel) rect(&c, 0, y, 6, ROW, C_INK);
             int ty = y + ROW / 2 + 9;
@@ -312,11 +348,12 @@ int vov_menu(const VovMenu *m, const uint8_t **pal, const uint8_t **pix, unsigne
                 int tw = text_w(&vov_mono20, v, 1);
                 text(&c, &vov_mono20, W - PAD - tw, ty - 1, v, C_INK, bg, 1, 0);
             }
-            if (i + 1 < nrows && !sel && i + 1 != m->sel) rect(&c, PAD, y + ROW - 2, W - 2 * PAD, 2, C_INK);
+            if (i + 1 < nrows && !sel && (ri + 1) != m->sel) rect(&c, PAD, y + ROW - 2, W - 2 * PAD, 2, C_INK);
         }
         int fy = HEAD + nrows * ROW;
         rect(&c, 0, fy, W, (int)H - fy, C_INK);
         text(&c, &vov_mono20, PAD, fy + 35, m->hints, C_CREAM, C_INK, 1, W - PAD);
+        if (m->note[0]) { upper(t, m->note, sizeof(t)); text(&c, &vov_mono20, PAD, fy + 67, t, C_YELLOW, C_INK, 0, W - PAD); }
         if ((int)H > bottom) rect(&c, 0, bottom, W, (int)H - bottom, C_INK);
         round_corners(&c, 0, 0, W, (int)H, 12);
         vov_commit(&c, buf);
@@ -330,20 +367,34 @@ int vov_menu(const VovMenu *m, const uint8_t **pal, const uint8_t **pix, unsigne
 int vov_counter(const VovCounter *k, const uint8_t **pal, const uint8_t **pix, unsigned *w, unsigned *h)
 {
     if (!g_mem) return 0;
-    char num[12], ms[20];
+    char num[12], raw_ms[16], ms[48];
     fmt_x10(num, (k->out_fps_x10 + 5) / 10 * 10, 0);
-    fmt_x10(ms, k->frame_ms_x10, 1);
-    size_t n = slen(ms); ms[n] = ' '; ms[n + 1] = 'M'; ms[n + 2] = 'S'; ms[n + 3] = 0;
+    fmt_x10(raw_ms, k->frame_ms_x10, 1);
+    size_t rn = slen(raw_ms); raw_ms[rn] = ' '; raw_ms[rn + 1] = 'M'; raw_ms[rn + 2] = 'S'; raw_ms[rn + 3] = 0;
+    if (k->detailed && k->badge[0]) {
+        upper(ms, k->badge, 24);
+        size_t bn = slen(ms);
+        const char *sep = " · ";
+        while (*sep && bn + 1 < sizeof(ms)) ms[bn++] = *sep++;
+        for (size_t i = 0; raw_ms[i] && bn + 1 < sizeof(ms); i++) ms[bn++] = raw_ms[i];
+        ms[bn] = 0;
+    } else {
+        size_t i = 0;
+        for (; raw_ms[i] && i + 1 < sizeof(ms); i++) ms[i] = raw_ms[i];
+        ms[i] = 0;
+    }
+    size_t n = slen(ms);
     int nw = text_w(&vov_big40, num, -1) + 32, mw = k->detailed ? text_w(&vov_mono20, ms, 1) + 36 : 0;
     unsigned W = ((unsigned)(nw + mw) + 15u) & ~15u, H = 64;
+    if (W > VOV_W) W = VOV_W;
     VovCounter key = *k; key.out_fps_x10 = (k->out_fps_x10 + 5) / 10 * 10;
     uint32_t hs = hash(&key, sizeof(key)) ^ hash(ms, n) ^ 0x434E5452u;
     int buf = pick(hs);
     if (!g_hash[buf]) {
         Canvas c; canvas_begin(&c, buf, W, H);
-        int split = (int)W - nw;
+        int split = (int)W > nw ? (int)W - nw : 0;
         if (!mw) rect(&c, 0, 0, split, (int)H, C_NONE);
-        if (mw) { rect(&c, 0, 0, split, (int)H, C_INK); text(&c, &vov_mono20, 18, 40, ms, C_YELLOW, C_INK, 1, 0); }
+        if (mw) { rect(&c, 0, 0, split, (int)H, C_INK); text(&c, &vov_mono20, 18, 40, ms, C_YELLOW, C_INK, 1, split - 8); }
         rect(&c, split, 0, nw, (int)H, C_YELLOW);
         text(&c, &vov_big40, split + 16, 47, num, C_INK, C_YELLOW, -1, 0);
         round_corners(&c, 0, 0, (int)W, (int)H, 10);

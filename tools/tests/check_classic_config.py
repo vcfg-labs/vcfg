@@ -23,6 +23,7 @@ def function(name):
     return text[start:end]
 
 
+kv = (ROOT / 'classic/source/ini_kv.h').read_text(encoding='utf-8').replace('#pragma once', '')   # 4c7a3dd: ini_parse_kv_int
 struct = re.search(r'typedef struct \{.*?\} fg_config_t;', text, re.S)[0]
 out = ROOT / 'build/tests'
 out.mkdir(parents=True, exist_ok=True)
@@ -37,8 +38,9 @@ extern char *strstr(const char *, const char *);
 extern size_t strlen(const char *);
 extern void *memcpy(void *, const void *, size_t);
 ''' + families_h + '''
-static int g_known_game, g_detected_60fps, g_tile_override = -1, g_tile_sweep, g_t6_bit_override = -1, g_adapt_early_crashes = 0, g_adapt_audio_fix_off = 0, g_adapt_oom_adapt = 0;
-static int g_is_neo = 0;
+static int g_known_game, g_detected_60fps, g_tile_override = -1, g_tile_sweep, g_t6_bit_override = -1, g_adapt_early_crashes = 0, g_adapt_audio_fix_off = 0, g_adapt_oom_adapt = 0, g_post_budget = 0, g_late_tail = 0, g_fade_hi = 0;
+static int g_is_neo = 0, g_adapt_oom_fg_off = 0, g_adapt_oom_safe_prev = 0;   // b7de9ad
+static int beta_default(const char *n) { (void)n; return 0; }   // 7457555: a release build
 static char g_title_id[16] = "CUSA00000";
 static char g_family_id[16] = "CUSA00000";
 static void tile_load(int idx) { (void)idx; }
@@ -48,7 +50,7 @@ static long sceKernelRead(int fd, void *p, size_t n) {
     size_t k = strlen(input); if(k>n)k=n; memcpy(p,input,k); return (long)k;
 }
 static int sceKernelClose(int fd) { return 0; }
-''' + struct + '\n' + '\n'.join(function(n) for n in ['fnv1a_bytes', 'cfg_apply_title_defaults', 'cfg_defaults', 'parse_ini_file_ex', 'parse_ini_file']) + '''
+''' + struct + '\n' + kv + '\n' + '\n'.join(function(n) for n in ['adapt_fg_forced_off', 'fnv1a_bytes', 'cfg_apply_title_defaults', 'cfg_defaults', 'parse_ini_file_ex', 'parse_ini_file']) + '''
 static void set_title(const char *id) {
     size_t n = strlen(id);
     memcpy(g_title_id, id, n + 1);
@@ -78,9 +80,9 @@ int main(void) {
     if (c.two_buffer != 1) return 7;
     // Verify per-family defaults from telemetry logs:
     set_title("CUSA11456"); cfg_defaults(&c);
-    if (c.present_copy != 2 || c.two_buffer != 0 || c.shave_mode != 2 || c.reg_mode != 2 || c.pace_order != 3 || c.fps_lock != 30) return 8;
+    if (c.present_copy != 2 || c.two_buffer != 0 || c.shave_mode != 2 || c.reg_mode != 2 || c.pace_order != 3 || c.fps_lock != 60) return 8;
     set_title("CUSA13323"); cfg_defaults(&c);
-    if (c.present_copy != 2 || c.two_buffer != 0 || c.shave_mode != 2 || c.reg_mode != 2 || c.pace_order != 3 || c.fps_lock != 30) return 8;
+    if (c.present_copy != 2 || c.two_buffer != 0 || c.shave_mode != 2 || c.reg_mode != 2 || c.pace_order != 3 || c.fps_lock != 60) return 8;
     set_title("CUSA16596"); cfg_defaults(&c);
     if (c.reg_mode != 1 || c.pace_order != 2) return 9;
     set_title("CUSA09311"); cfg_defaults(&c);

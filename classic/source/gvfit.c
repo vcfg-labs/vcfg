@@ -1,4 +1,4 @@
-// gvfit.c - see gvfit.h. No libm (the plugin is built without -O): own fabs / sqrt / finite as in gvcal.c.
+// gvfit.c - see gvfit.h. No libm (the plugin itself is built without -O, this file with -O2): own fabs / sqrt / finite as in gvcal.c.
 #include "gvfit.h"
 #include <string.h>
 
@@ -57,6 +57,25 @@ void gvfit_init(gvfit_t *f, uint32_t num, uint32_t dw, uint32_t dh)
     if (num == 7u) {   // display px rendered at another scale (half / double resolution targets)
         static const struct { float k; const char *name; } sc[4] = { { 2.f, "px*2" }, { -2.f, "-px*2" }, { .5f, "px/2" }, { -.5f, "-px/2" } };
         for (int i = 0; i < 4 && f->nh < GVF_NH; i++) { dec_set(&f->h[f->nh], sc[i].k, sc[i].k, 0.f, 0.f, sc[i].name); f->listed[f->nh++] = 0; }
+    }
+}
+
+void gvfit_init_sz(gvfit_t *f, uint32_t fmt, uint32_t num, uint32_t tw, uint32_t th, uint32_t dw, uint32_t dh)
+{
+    memset(f, 0, sizeof(*f));
+    f->last = -1;
+    gvw_dec_t h[GVW_MAXH_EXT];
+    int n = gvw_hyps_ext(0, fmt, num, 0u, tw, th, dw, dh, h, GVW_MAXH_EXT);
+    for (int i = 0; i < n && f->nh < GVF_NH; i++) { f->h[f->nh] = h[i]; f->listed[f->nh++] = 1; }
+    if (num == 7u) {
+        static const struct { float k; const char *name; } sc[4] = { { 2.f, "px*2" }, { -2.f, "-px*2" }, { .5f, "px/2" }, { -.5f, "-px/2" } };
+        for (int i = 0; i < 4 && f->nh < GVF_NH; i++) {
+            gvw_dec_t d;
+            dec_set(&d, sc[i].k, sc[i].k, 0.f, 0.f, sc[i].name);
+            int dup = 0;
+            for (int k = 0; k < f->nh; k++) dup |= gvfit_same(&f->h[k], &d);
+            if (!dup) { f->h[f->nh] = d; f->listed[f->nh++] = 0; }
+        }
     }
 }
 
