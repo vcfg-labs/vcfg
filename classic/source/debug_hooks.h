@@ -724,6 +724,9 @@ static void crash_sig_handler(int sig, void *info, void *uctx)
             "  MEM: neo=%d stage=%d plan=%.31s rung=%d sysflex=%uK own_dm=%uK own_flex=%uK own_sys=%uK sf_probe=%d armed=0x%x\n",
             g_is_neo, g_mem_stage, g_mem_plan_str, g_gf_rung, (unsigned)(g_sf_kb > 0 ? g_sf_kb : 0), (unsigned)(odm >> 10),
             (unsigned)(oflex >> 10), (unsigned)(osys >> 10), g_sf_probe_stage, (unsigned)g_mem_armed);
+        crash_write_both(fd_c, fd_b, "  FLIP_DCB: last=%u max=%u limit=%u n24_64=%u gen=%u n65=%u gen=%u over=%u refused=%u rc=0x%x chk_max=%uus\n",
+            g_flst.last, g_flst.max, flip_dcb_max(), g_flst.mid, g_flst.mid_gen, g_flst.high, g_flst.high_gen, g_flst.over, g_flst.refused,
+            g_flst.rc, g_flst.chk_max_us);
     }
 
     {

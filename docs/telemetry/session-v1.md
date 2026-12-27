@@ -107,8 +107,11 @@ All keys are optional except `v`, `cusa`, `console_id`, `boot` and `end`. Missin
 | `mem_stage` | int | classic only (2.37-beta21+): `/data/bb_probe/mem_stage`, 0..7 (default 7) |
 | `sf_kb` | int | classic only (2.37-beta21+): KiB of system flexible memory the plugin holds (absent until set) |
 | `gf_rung` | int | classic only (2.37-beta21+): game-first release ladder rung (0 = none; absent until set) |
+| `flip_max` | int | classic only (2.38-beta3+): most command buffers in one flip (absent before the first flip) |
+| `flip_big`, `flip_big_gen` | int | classic only (2.38-beta3+): flips of 24 or more command buffers, and how many of them the driver took with a generated frame |
+| `flip_over` | int | classic only (2.38-beta3+): flips over the limit in force (192, or 23 with `flip64` off): no generation, no overlay |
 
-The four beta21 keys are additive. The server drops them as unknown keys until `tools/telemetry_server/telemetry_db.py`
+The four beta21 keys and the four `flip_*` keys are additive. The server drops them as unknown keys until `tools/telemetry_server/telemetry_db.py`
 lists them (a later migration); the plugin sends them already.
 
 ### End

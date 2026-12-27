@@ -159,6 +159,8 @@ static struct {
     void *c[FLIP_MAXE + 1u];
     uint32_t cs[FLIP_MAXE + 1u];
 } g_flip_big[4];
+#include "flip_stats.h"
+_Static_assert(FLST_BIG == GV_MAXE, "flip_stats.h counts from the first flip that needs the large lists");
 static uint32_t flip_dcb_max(void) { return g_flip64_on ? FLIP_MAXE : GV_MAXE - 1u; }
 static int flip_big_acq(void)
 {
@@ -10715,6 +10717,12 @@ static void ses_collect(VcfgSession *s, uint64_t now_us)
     s->mem_stage = g_mem_stage;
     s->sf_kb = g_sf_kb >= 0 ? g_sf_kb : VS_NA;
     s->gf_rung = g_gf_rung >= 0 ? g_gf_rung : VS_NA;
+    if (g_flst.max) {
+        s->flip_max = (int)g_flst.max;
+        s->flip_big = (int)(g_flst.mid + g_flst.high);
+        s->flip_big_gen = (int)(g_flst.mid_gen + g_flst.high_gen);
+        s->flip_over = (int)g_flst.over;
+    }
 }
 
 #if VCFG_DEV_REMOTE
@@ -10782,6 +10790,10 @@ static void *io_thread(void *arg)
         menu_restart_io(sceKernelGetProcessTime());   // menu_restart.h: cross on a row that wants a new start
         IOP(2);
         opt_status_tick(sceKernelGetProcessTime());
+        {
+            char fl[320];
+            if (flst_line(sceKernelGetProcessTime(), flip_dcb_max(), fl, sizeof(fl))) lg("%s\n", fl);
+        }
         IOP(3);
         warm_tick(sceKernelGetProcessTime());   // WARM OFF: generation runs well in this title
         vs_io_tick(sceKernelGetProcessTime(), ses_collect);   // session summary: at once, then every 30 s
@@ -14213,6 +14225,7 @@ static int32_t flip_inner_ex(int has_wl, uint32_t workload, uint32_t count, void
         g_owed.on = rc != 0;
         return rc;
     }
+    flst_note(own_n, flip_dcb_max());
     uint64_t t_hook_in = sceKernelGetProcessTime();
 #if VCFG_DEV_REMOTE
     UpsList um0;
@@ -14325,6 +14338,7 @@ static int32_t flip_inner_ex(int has_wl, uint32_t workload, uint32_t count, void
     }
     if ((g_inject_on || osd_only) && g_flips >= INJECT_AFTER_FLIPS && count >= 1 && (count <= (GV_MAXE - 1u) || big >= 0) && dcb && dcbSz && index < (uint32_t)g_nbuf) {
         int dcb_valid = 1;
+        const uint64_t t_chk = big >= 0 ? sceKernelGetProcessTime() : 0ull;
         for (uint32_t i = 0; i < count; i++) {
             if (!dcb[i] || !dcbSz[i] || (dcbSz[i] & 3u) || dcbSz[i] > (16u << 20) || !dcb_mem_ok((uintptr_t)dcb[i], dcbSz[i])) {
                 dcb_valid = 0;
@@ -14337,6 +14351,7 @@ static int32_t flip_inner_ex(int has_wl, uint32_t workload, uint32_t count, void
                 break;
             }
         }
+        if (big >= 0) flst_check(sceKernelGetProcessTime() - t_chk);
         if (!hib_skip && dcb_valid) gpu_init_step(handle);
         if (cusa04529_audio_title() && (g_flips == INJECT_AFTER_FLIPS || g_flips == 600u))
             a10249_log_budget(g_flips == INJECT_AFTER_FLIPS ? "f:120" : "f:600");
@@ -15068,6 +15083,7 @@ static int32_t flip_inner_ex(int has_wl, uint32_t workload, uint32_t count, void
                     pll_canvas_pair((int32_t)handle, sceKernelGetProcessTime(), dt_enter_us, slot, g_flips, fourth_flip ? 3u : (third_flip ? 2u : 1u));
                 if (fr >= 0 && cv_built) free60_sent(second_flip);
                 int32_t rc = gnm_submit_and_flip_raw(has_wl, workload, ncount, d2, s2, ccb ? c2 : ccb, ccbSz ? cs2 : ccbSz, handle, flip_idx, flipMode, flipArg);
+                flst_sent(own_n, rc, second_flip);
                 if (fss >= 0) __atomic_store_n(&s_flip_scr[fss].busy, 0, __ATOMIC_RELEASE);
                 if (cv_built && rc != 0) canvas_submit_error(rc == (int32_t)0x80290012 ? 0 : rc);   // flip queue full: the pair was never sent, no fault of the canvas
                 if (!cv_built && rc == (int32_t)0x80290012) canvas_osd_unsent();

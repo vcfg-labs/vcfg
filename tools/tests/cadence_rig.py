@@ -514,6 +514,7 @@ static uint32_t dup_n, given_n;              /* a frame of the game taken twice;
 static int64_t hook_max;                     /* the longest stay of the game's thread in one call */
 static int refused_f = -1, real_f = -1, game_rc;
 static int dcb_mem_ok(uintptr_t a, size_t n) { (void)a; (void)n; return 1; }
+#include "flip_stats.h"   /* the real counters of large flips */
 static uint32_t game_list[64];               /* the game's command list: the same memory for every frame, other contents */
 static int drop, drop_f = -1;                /* every so many frames the first flip is refused, once */
 static int push_flip(int buf, int ready)     /* a full queue refuses it */
