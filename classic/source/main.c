@@ -910,6 +910,21 @@ static inline void fgs_note(uint32_t why)
     __atomic_store_n(&g_fgs_why, why, __ATOMIC_RELAXED);
     __atomic_add_fetch(&g_fgs_noted, 1u, __ATOMIC_RELAXED);
 }
+// 1 the first time this reason lets a frame through on this flip path (vout 0: SubmitAndFlip, 1: SubmitFlip)
+static int fgs_pass_first(uint32_t why, int vout)
+{
+    static uint64_t said[2];
+    _Static_assert(FGW_N <= 64, "one bit per reason");
+    const uint64_t bit = 1ull << why;
+    return !(__atomic_load_n(&said[vout], __ATOMIC_RELAXED) & bit) && !(__atomic_fetch_or(&said[vout], bit, __ATOMIC_RELAXED) & bit);
+}
+// A flip hook lets the game's frame through without generation or overlay: note the reason, say it once
+static void fgs_pass(uint32_t why, int vout, const char *what)
+{
+    fgs_note(why);
+    if (fgs_pass_first(why, vout))
+        lg("fallback (%s): %s: %s -> the game's frame goes out unchanged\n", vout ? "SubmitFlip" : "SubmitAndFlip", fgs_why_name(why), what);
+}
 
 // FTRACE (pace_policy.h): one 3 x 32-bit record per real frame, only while the debug log is on. The hook writes the
 // hand-over / submit / own time, the monitor adds the time on screen and the vblanks held, the io thread prints them.
@@ -13887,15 +13902,27 @@ static int32_t gnm_sf_raw_call(int has_wl, uint32_t workload, uint32_t count, vo
 
 // FGSTATE: why can_fg8 && want_fg is false, from the same terms (read only: g_mbuf_state, not mbufs_ready, which
 // the gate already ran)
-static uint32_t fgs_gate_why_now(void)
+static FgsGate fgs_gate_now(void)
 {
-    FgsGate g = {
+    return (FgsGate){
         g_inert_reason[0] ? (strncmp(g_inert_reason, "INERT: SAFE", 11) == 0 ? 2 : 1) : 0,
         g_fg_off && !(!g_canvas_mode && g_ab_x_flag), g_cfg.framegen,
         native60_blocks_fg(), __atomic_load_n(&g_fg60_hold, __ATOMIC_ACQUIRE),
         g_inject_on == 8, g_work != NULL, g_sh8_ok, g_fmt_supported, fg_res_supported(g_bw, g_bh) && mid1080_res_ok(),
         g_prev_idx < game_idx_end(), g_mbuf_state == 1 };
+}
+static uint32_t fgs_gate_why_now(void)
+{
+    FgsGate g = fgs_gate_now();
     return fgs_gate_why(&g);
+}
+// flips: of this path. The first frames after the set-up starts only wait for the buffers, so the line comes later.
+static void fgs_pass_gpu(int vout, uint32_t flips)
+{
+    const uint32_t why = fgs_gpu_why(fgs_gate_now());
+    if (g_gpu_state < 0 || flips >= INJECT_AFTER_FLIPS + 180u)
+        fgs_pass(why, vout, g_gpu_state < 0 ? "the GPU block failed to start" : "the GPU block has not started");
+    else fgs_note(why);
 }
 static uint32_t fgs_canvas_why_now(void)
 {
@@ -14057,6 +14084,7 @@ static int32_t flip_inner_ex(int has_wl, uint32_t workload, uint32_t count, void
         }
     }
     if (ups < 0) {   // UPSCALE front: our buffer holds an old picture. No generation, no OSD pass; the next frame starts cold
+        if (!hib_skip && g_flips >= INJECT_AFTER_FLIPS) fgs_pass(FGW_UPSCALE_PASS, 0, "the upscale pass is not in this frame");
         pyr_cache_invalidate();
         g_prev2_idx = g_prev_idx = 0xFFFFFFFFu;
         uint64_t t_sub_ups = sceKernelGetProcessTime();
@@ -14070,17 +14098,22 @@ static int32_t flip_inner_ex(int has_wl, uint32_t workload, uint32_t count, void
     menu_rest();
     const int osd_only = g_inject_on == 0 && osd_alone() && cv_osd_want();   // MENU: the overlay on the game's frame, nothing else
     if ((g_inject_on || osd_only) && g_flips >= INJECT_AFTER_FLIPS && count > GV_MAXE - 1u) {   // no generation and no overlay on this flip: say so once
+        fgs_note(FGW_TOO_MANY_DCB);
         static int many_dcb_logged = 0;
         if (!many_dcb_logged) {
             many_dcb_logged = 1;
             lg("fallback: %u command buffers in one flip, limit %u -> passing original SubmitAndFlip unchanged\n", count, GV_MAXE - 1u);
         }
+    } else if (g_flips >= INJECT_AFTER_FLIPS && (g_inject_on || osd_only)) {
+        if (!count || !dcb || !dcbSz) fgs_pass(FGW_BAD_DCB, 0, "no command buffers in the flip");
+        else if (index >= (uint32_t)g_nbuf) fgs_pass(FGW_BUFFER_INDEX, 0, "the flip shows no registered buffer");
     }
     if ((g_inject_on || osd_only) && g_flips >= INJECT_AFTER_FLIPS && count >= 1 && count <= (GV_MAXE - 1u) && dcb && dcbSz && index < (uint32_t)g_nbuf) {
         int dcb_valid = 1;
         for (uint32_t i = 0; i < count; i++) {
             if (!dcb[i] || !dcbSz[i] || (dcbSz[i] & 3u) || dcbSz[i] > (16u << 20) || !dcb_mem_ok((uintptr_t)dcb[i], dcbSz[i])) {
                 dcb_valid = 0;
+                fgs_note(FGW_BAD_DCB);
                 static int dcb_err_logged = 0;
                 if (!dcb_err_logged) {
                     dcb_err_logged = 1;
@@ -14770,6 +14803,7 @@ static int32_t flip_inner_ex(int has_wl, uint32_t workload, uint32_t count, void
                     else canvas_osd_unsent();
                     prodiag_wd_pair(0, wd_mid, slot, 0u, wd_bytes);
                     pyr_cache_invalidate();
+                    fgs_pass(FGW_NO_ROOM, 0, "no place in the flip queue, or the work memory is being given back");
                     uint64_t t_sub_hib = sceKernelGetProcessTime();
                     g_last_submit_enter_t = t_sub_hib;
                     lat_fifo_push(index, flipArg, t_hook_in, t_sub_hib, pace_pre ? (t_p1 - t_p0) : 0ull);
@@ -14946,7 +14980,10 @@ static int32_t flip_inner_ex(int has_wl, uint32_t workload, uint32_t count, void
                     }
                 }
                 return rc;
-            } else if (g_flips == INJECT_AFTER_FLIPS) {
+            }
+            fgs_note(FGW_NO_FLIP_PACKET);
+            const int first_no_tail = fgs_pass_first(FGW_NO_FLIP_PACKET, 0);
+            if (g_flips == INJECT_AFTER_FLIPS) {
                 snprintf(g_inert_reason, sizeof(g_inert_reason), "INERT: NO FLIP TAIL");
                 lg("inject skipped: tail marker not found (nd=%u)\n", nd);
                 {   // diagnostic for games whose flip tail differs: dump the last DCB (up to 160 dwords) and the marker search result
@@ -14964,7 +15001,11 @@ static int32_t flip_inner_ex(int has_wl, uint32_t workload, uint32_t count, void
                             if (dw[i] == 0xC03E1000u && dw[i+1] == 0x68750777u) lg("  marker at dword %u (tail would be %u dwords)\n", i, nd - i);
                     }
                 }
+            } else if (first_no_tail) {
+                lg("fallback: no flip packet at the end of DCB[%u] (%u dwords, flip %u) -> passing original SubmitAndFlip unchanged\n", last, nd, g_flips);
             }
+        } else if (dcb_valid) {
+            fgs_pass_gpu(0, g_flips);
         }
     }
 #endif
@@ -15310,6 +15351,7 @@ int32_t sceVideoOutSubmitFlip_hook(int32_t handle, int32_t index, uint32_t mode,
         }
     }
     if (ups < 0) {   // UPSCALE front: our pass is not finished: as in flip_inner_ex; it was sent before the flip, if at all
+        if (!hib_skip && vf >= INJECT_AFTER_FLIPS) fgs_pass(FGW_UPSCALE_PASS, 1, "the upscale pass is not in this frame");
         pyr_cache_invalidate();
         g_prev2_idx = g_prev_idx = 0xFFFFFFFFu;
         uint64_t vo_t_ups = sceKernelGetProcessTime();
@@ -15536,6 +15578,7 @@ int32_t sceVideoOutSubmitFlip_hook(int32_t handle, int32_t index, uint32_t mode,
                     else canvas_osd_unsent();
                     prodiag_wd_pair(0, wd_mid, slot, 0u, wd_bytes);
                     pyr_cache_invalidate();
+                    fgs_pass(FGW_NO_ROOM, 1, "no place in the flip queue, or the work memory is being given back");
                     uint64_t vo_t_hib = sceKernelGetProcessTime();
                     g_vo_last_submit_enter_t = vo_t_hib;
                     lat_fifo_push(u_idx, arg, t_hook_in, vo_t_hib, pace_pre ? (vo_t_p1 - vo_t_p0) : 0ull);
@@ -15681,7 +15724,11 @@ int32_t sceVideoOutSubmitFlip_hook(int32_t handle, int32_t index, uint32_t mode,
                 if (g_vt_hooked && g_vt_n >= VT_N) vt_dump();
                 return vr1;
             }
+        } else {
+            fgs_pass_gpu(1, vf);
         }
+    } else if (vf >= INJECT_AFTER_FLIPS && u_idx >= (uint32_t)g_nbuf && (g_inject_on || osd_only)) {
+        fgs_pass(FGW_BUFFER_INDEX, 1, "the flip shows no registered buffer");
     }
 #endif
     uint64_t vo_t_fb = sceKernelGetProcessTime();
