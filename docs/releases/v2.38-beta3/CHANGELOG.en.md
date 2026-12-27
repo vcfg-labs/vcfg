@@ -24,7 +24,9 @@ Frame generation could not start before in CUSA57220, CUSA28261, CUSA33151, CUSA
 - Latency: no measurable difference from beta2.
 - Many command buffers: only a test build with extra, empty command buffers on a PS4 Slim. Up to 192 buffers every frame was generated; above 192 frame generation and the on-screen counter stop, and frame generation comes back when the number drops. **We have not run a real game of this kind.**
 - Memory during loading: worked in CUSA13801 on a PS4 Slim. The case where the game keeps that memory did not come up.
-- Not run on a console in this build: the FPS lock in 1440p games, Render scale on a PS4 Pro, 100 and 120 Hz, a size refused by the console, a game whose only usable memory lies behind its display buffers, and giving memory back step by step.
+- 100 and 120 Hz on a PS4 Slim (CUSA13801): 7 runs, no crash.
+- Render scale on a PS4 Pro (CUSA00265): all four sizes worked, one start each, main menu only.
+- Not run on a console in this build: the FPS lock in 1440p games, 100 and 120 Hz on a PS4 Pro, a size refused by the console, a game whose only usable memory lies behind its display buffers, and giving memory back step by step.
 
 ## Known issues
 - Uncharted 4 on a PS4 or PS4 Slim (CUSA00341, CUSA00918): some starts with frame generation on crashed a few seconds after the first picture in beta2. We do not know the cause yet and could not test the game. If it happens, please send the log.
