@@ -7,8 +7,9 @@
 //  * Asked at frame 120, where the title has no memory for the picture: with the whole canvas in the pool on a base console (canvas_np_choose, main.c),
 //    and on the classic path before it refuses with NO DISPLAY MEM (safe_try_activate; the way of a PS4 Pro).
 //  * The END of the block behind the last display buffer, on the 64 KB grid: the start holds the padding of the tiled picture and what belongs to it.
-//    The block has to be one of its own: less than a second picture behind the first, and the same behind every buffer. Two buffers in one large block
-//    have the title's heap behind them, not a spare end (review of 2026-12-25). Every page has to be 0, and so has the same place behind the twin.
+//    The block has to be one of its own: less than a second picture behind the first, and the same behind every buffer. A large block behind
+//    the last buffer alone (8.03 MB behind buffer 0, 104 MB behind buffer 1: CUSA14835, CUSA14655) counts only up to the distance of the buffers, which
+//    is the place that matches the one behind the twin; what lies beyond it is the title's heap and is never used. Every page has to be 0, and so has the same place behind the twin.
 //  * The scan-out is the title's memory: never cleared, unmapped or released by us (g_np_mem, as for a picture in the pool).
 //  * The twin is looked at every second, a sixteenth of its pages each time: once the title writes there it uses such places, so generation ends for this
 //    session and the picture is not put there again in this version (tailscan-<title>.lost). The same after a refusal by VideoOut and after a crash of a
@@ -24,6 +25,17 @@ static uint64_t tail_place(const MppVq *b, const MppVq *t, uint64_t need)
     if ((t->prot & 0x30) != 0x30 || !(t->prot & 1) || t->end <= t->start || t->end - t->start < need || t->end - t->start >= 2u * need) return 0;
     const uint64_t at = (t->end - need) & ~(TAIL_GRID - 1u);
     return at >= t->start ? at : 0;
+}
+// n regions with a buffer each (b) and the ones behind them (t). A large block behind the highest buffer ends one buffer distance after it, when the
+// region behind the buffer before it runs up to that buffer: only then the two places are alike. A large block behind any other buffer stays as it is.
+static void tail_cap(const MppVq *b, MppVq *t, int n, uint64_t need)
+{
+    int hi = -1, lo = -1;
+    for (int i = 0; i < n; i++) if (b[i].end && (hi < 0 || b[i].start > b[hi].start)) hi = i;
+    for (int i = 0; i < n; i++) if (b[i].end && i != hi && b[i].start < b[hi].start && (lo < 0 || b[i].start > b[lo].start)) lo = i;
+    if (lo < 0 || t[lo].end != b[hi].start || t[hi].end <= t[hi].start || t[hi].end - t[hi].start < 2u * need) return;
+    const uint64_t end = 2u * b[hi].start - b[lo].start;
+    if (end > t[hi].start && end < t[hi].end) t[hi].end = end;
 }
 /* end tail scan core */
 static int g_tail_scan;              // the scan-out of this session lies there
@@ -57,13 +69,20 @@ static uint64_t tail_find(size_t one)
     uint64_t at[8] = { 0 }, span = 0;
     const uint64_t len = ((uint64_t)one + TAIL_GRID - 1u) & ~(TAIL_GRID - 1u);
     int pick = -1, twin = -1;
+    MppVq vb[8], vt[8];
+    uint64_t real[8] = { 0 };
+    memset(vb, 0, sizeof(vb)); memset(vt, 0, sizeof(vt));
     for (int i = 0; i < g_ngame && i < 8; i++) {
-        MppVq b, t;
-        memset(&b, 0, sizeof(b)); memset(&t, 0, sizeof(t));
-        if (!g_buf[i] || mpp_ps4_vq(g_buf[i], &b) != 0 || mpp_ps4_vq(b.end, &t) != 0) continue;
+        if (!g_buf[i] || mpp_ps4_vq(g_buf[i], &vb[i]) != 0 || mpp_ps4_vq(vb[i].end, &vt[i]) != 0) memset(&vb[i], 0, sizeof(vb[i]));
+        real[i] = vt[i].end;
+    }
+    tail_cap(vb, vt, 8, len);
+    for (int i = 0; i < 8; i++) {
+        const MppVq b = vb[i], t = vt[i];
+        if (!b.end) continue;
         const uint64_t a = tail_place(&b, &t, one), u = a ? tail_used(a, len, 0, 1) : 0;
         STAGE("TAILSCAN buffer %d: behind it 0x%llx..0x%llx type %d prot 0x%x direct %d pooled %d, 0x%llx wanted -> 0x%llx%s", i, (unsigned long long)t.start,
-              (unsigned long long)t.end, t.type, (unsigned)t.prot, t.direct, t.pooled, (unsigned long long)len, (unsigned long long)a, !a ? " no room" : u ? " IN USE" : " free");
+              (unsigned long long)real[i], t.type, (unsigned)t.prot, t.direct, t.pooled, (unsigned long long)len, (unsigned long long)a, !a ? " no room" : u ? " IN USE" : " free");
         if (!a) continue;
         if (u || (span && t.end - b.start != span)) return 0;   // the title writes to such places, or they are not alike
         span = t.end - b.start;
