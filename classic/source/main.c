@@ -4542,11 +4542,12 @@ static int ss_flag_text(const char *t)   // the file's text: on unless its first
 // BETAHEAL: 1 = this title's last beta-default start crashed or hung: no beta default this start (the release rules,
 // files still decide). Set once in plugin_load (beta_exp_heal) before any flag reader runs.
 static int g_beta_exp_off = 0;
-// beta21: the nine memory item flags (mem gate core below) are beta defaults too; mem_stage is a number, not a flag.
+// beta21: the memory item flags (mem gate core below) are beta defaults too, except acq_probe (a diagnostic: its file
+// turns it on); mem_stage is a number, not a flag.
 // Each reader takes its default from beta_default(name), so BETAHEAL covers it.
 static const char *const k_beta_on[] = {"load_gate", "np_slim", "ring_auto", "scan_tail",
                                         "sysflex_probe", "sysflex", "early_first", "gf_ladder", "res_plan",
-                                        "borrow", "acq_probe", "load_pause", "pool_log",
+                                        "borrow", "load_pause", "pool_log",
                                         "np720", "valve_flex", "gov_depth", "flip64",
                                         "post_budget", "late_tail", "fade_hi"};
 // the k_beta_on names that are config-<TITLE>.ini keys, not flag files; index i = bit (1 << i) of g_beta_ini_set
@@ -5561,6 +5562,7 @@ static void mem_defaults_note(void)
     STAGE("%s", line);
 }
 #include "sysflex_probe.h"   // beta21 item 1a: sysflex probe, once per console (sysflex.ok), io thread only
+#include "acq_probe.h"
 #include "load_pause.h"      // beta21: the canvas work pool goes to the game while it loads (IO thread)
 #include "sysflex.h"         // beta21 items 1b/1c/4: canvas pool placement (DM / sysflex / physhm / 720p tier)
 
@@ -10703,6 +10705,7 @@ static void *io_thread(void *arg)
 #endif
         PH_CALL(ph_io_tick());   // physhm probe (stage A): once, off unless /data/bb_probe/physhm_probe lists the title
         if (!fg_next_start()) SF_CALL(sf_io_tick());   // sysflex probe (beta21 1a): once per boot at g_flips >= 150, mem_on(MEM_SYSFLEX_PROBE)
+        acqp_io_tick();                            // acq_probe.h: the game's async compute queues, one line
         lp_io_tick(sceKernelGetProcessTime());     // load_pause.h: FG memory back to the game while it loads
         pool_io_tick(sceKernelGetProcessTime());   // [pool] memory state line (pool_log)
         if (g_other_fg == 1) { g_other_fg = 2; vn_event_s(VN_OTHER_FG, "Another FG plugin"); }   // debug_hooks.h: another plugin that generates frames
@@ -18512,6 +18515,7 @@ s32 attr_public __attribute__((force_align_arg_pointer)) plugin_load(s32 argc, c
         HOOK32(sceGnmSubmitDone);
         STAGE("voutrace armed: records the game's submits and flips from VideoOut flip %d (%d events)", VT_START_FLIP, VT_N);
     }
+    acqp_install();
     return 0;
 }
 
@@ -18549,6 +18553,7 @@ s32 attr_public __attribute__((force_align_arg_pointer)) plugin_unload(s32 argc,
 #endif
     canvas_close();
     if (g_vt_hooked) UNHOOK(sceGnmSubmitDone);
+    acqp_remove();
     vs_exit(sceKernelGetProcessTime(), ses_collect);   // session summary, end "exit"
     if (g_log) { fclose(g_log); g_log = NULL; }
     return 0;
