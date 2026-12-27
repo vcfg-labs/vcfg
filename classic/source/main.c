@@ -9551,21 +9551,6 @@ static void hz_try_over(uint64_t now)
     if (now - g_hz_try_t >= HZ_TRY_US && g_flips + g_vo_submit_flips - g_hz_try_f >= 60u) hz_try_clear();
 }
 
-static void hz_flush_confirm_save_io(void)
-{
-    const int hz = __atomic_load_n(&g_hz_confirm_save_req, __ATOMIC_ACQUIRE);
-    if (hz > 60 && !__atomic_load_n(&g_edid_crc, __ATOMIC_ACQUIRE)) {   // the player has kept it, and the display has not told its name yet: it is noted when it does
-        static uint64_t look;
-        static int looks;
-        const uint64_t now = sceKernelGetProcessTime();
-        if (now < look) return;
-        look = now + 1000000ull;
-        if (looks < 30) { looks++; hz_init_edid(); if (!__atomic_load_n(&g_edid_crc, __ATOMIC_ACQUIRE)) return; }
-    }
-    int csave = __atomic_exchange_n(&g_hz_confirm_save_req, 0, __ATOMIC_ACQ_REL);
-    if (csave > 60) hz_confirm_save(__atomic_load_n(&g_edid_crc, __ATOMIC_ACQUIRE), csave);
-}
-
 static void hz_sync_flip_rate_hw(void)
 {
     if (!g_hooks_installed || g_handle < 0 || g_bench_enabled) return;
@@ -9870,6 +9855,35 @@ static void hz_confirm_timeout_io(uint64_t now)
     snprintf(g_osd_toast, sizeof(g_osd_toast), "REVERTED TO 60 HZ");
     g_osd_toast_until = now + 2500000ull;
     lg("hz confirm: reverted to 60 Hz\n");
+}
+
+static void hz_flush_confirm_save_io(void)
+{
+    const int hz = __atomic_load_n(&g_hz_confirm_save_req, __ATOMIC_ACQUIRE);
+    // PS and back while the question is open: the console may have left the rate, and hz_monitor_step rests until the answer
+    static int seen;
+    if (hz <= 60) seen = 0;
+    else if (!seen) {
+        const int live = hz_query_active(g_hz_vo_mod);
+        if (live > 0 && live != hz) {
+            __atomic_store_n(&g_hz_confirm_save_req, 0, __ATOMIC_RELEASE);
+            lg("hz confirm: the display runs %d Hz, not %d -> not kept\n", live, hz);
+            STAGE("hz confirm: display at %d Hz, not %d -> not kept", live, hz);
+            hz_confirm_timeout_io(sceKernelGetProcessTime());
+            return;
+        }
+        seen = 1;
+    }
+    if (hz > 60 && !__atomic_load_n(&g_edid_crc, __ATOMIC_ACQUIRE)) {   // the player has kept it, and the display has not told its name yet: it is noted when it does
+        static uint64_t look;
+        static int looks;
+        const uint64_t now = sceKernelGetProcessTime();
+        if (now < look) return;
+        look = now + 1000000ull;
+        if (looks < 30) { looks++; hz_init_edid(); if (!__atomic_load_n(&g_edid_crc, __ATOMIC_ACQUIRE)) return; }
+    }
+    int csave = __atomic_exchange_n(&g_hz_confirm_save_req, 0, __ATOMIC_ACQ_REL);
+    if (csave > 60) hz_confirm_save(__atomic_load_n(&g_edid_crc, __ATOMIC_ACQUIRE), csave);
 }
 
 static int g_hz_mon_pend = 0;

@@ -33,8 +33,8 @@ FNS = (
     "static int parse_ini_file_ex(", "static int parse_ini_file(", "static int load_adapt_ini(", "static void apply_adapt_ini(",
     "static void beta_ini_commit(const fg_config_t *c)", "static void cfg_slim(fg_config_t *c)",
     "static void adapt_audio_fix_latch(fg_config_t *c)", "static void cfg_apply_live(", "static void cfg_reload_from_disk(int force)",
-    "static int hz_is_confirmed(", "static int hz_confirmed_any(", "static void hz_confirm_save(", "static void hz_flush_confirm_save_io(",
-    "static void hz_confirm_accept(", "static void hz_confirm_cancel_pad(", "static void hz_confirm_timeout_io(",
+    "static int hz_is_confirmed(", "static int hz_confirmed_any(", "static void hz_confirm_save(",
+    "static void hz_confirm_accept(", "static void hz_confirm_cancel_pad(", "static void hz_confirm_timeout_io(", "static void hz_flush_confirm_save_io(",
     "static void hz_io_tick(uint64_t now)", "static void cfg_save_game_ini(void)", "static int cfg_file_framegen(void)",
     "static int menu_save_io(uint64_t now)", "static void menu_adjust_row(", "static void pad_menu_real(")
 
