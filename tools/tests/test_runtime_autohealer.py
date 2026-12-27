@@ -233,6 +233,7 @@ static void bw_start(void) {{}}
 static void psp_note(int32_t h, int32_t n, const VoAttr *a) {{ (void)h; (void)n; (void)a; }}
 static void ups_front_register(int32_t h, int32_t s, void *const **a, int32_t n, const VoAttr **at) {{ (void)h; (void)s; (void)a; (void)n; (void)at; }}   // upscale.h, flag off
 #define vo_register_raw(h, s, a, n, at) HOOK_CONTINUE(sceVideoOutRegisterBuffers, int32_t (*)(int32_t, int32_t, void *const *, int32_t, const VoAttr *), h, s, a, n, at)   // upscale.h, nothing shared: straight on
+#define rm_answer(rc, a) ((void)(rc), (void)(a))
 static struct {{ int mode; }} g_rs_cmd;   // render_scale.h, flag off
 static const VoAttr *rs_scanout_note(const VoAttr *a, VoAttr *f) {{ (void)f; return a; }}
 static void flush_map_run(void) {{}}

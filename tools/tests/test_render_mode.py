@@ -1227,7 +1227,7 @@ static void n_pro(void)
 static void o_refused(void)
 {
     static const char *file = "2560x1440 2560x1440 end\n";
-    char keep[RM_TEXT];
+    char rec0[RM_TEXT];
     #define PRO2K() do { pro_clean(); image(1, 0); put_pair(DATA + 0x40, 2560, 1440); fs_put(SIZE, file); } while (0)
     PRO2K(); start(1); const int k = g_rm.k; CHECK(k >= 0 && now().open == k && size_at(VAR, 1) == 1260, "on trial: %d %u", k, size_at(VAR, 1)); rm_refused(2240, 1260);
     CHECK(now().open == -1 && now().ntried == 1 && now().tried[0].k == k && now().tried[0].why == 1 << 1 && !now().again, "on the disk at once, this size only: %s", fs_get(REC));
@@ -1237,8 +1237,8 @@ static void o_refused(void)
     PRO2K(); start(1); rm_refused(2240, 1260); pro_frames(60, 2240, 1260, 2240, 1260);
     CHECK(now().open == -1 && now().tried[0].why == 1 << 1 && now().pick < 0 && !now().ok, "still refused after a minute of play: %s", fs_get(REC));
     PRO2K(); start(3); rm_refused(1280, 1440); CHECK(now().tried[0].why == (1 << 1 | 1 << 2 | 1 << 3 | 1 << 4), "half a picture: %s", fs_get(REC));
-    snprintf(keep, sizeof(keep), "%s", fs_get(REC));
-    for (int m = 1; m <= 4; m++) { start(m); CHECK(g_rm.k != k, "at no size, mode %d", m); fs_put(REC, keep); }
+    snprintf(rec0, sizeof(rec0), "%s", fs_get(REC));
+    for (int m = 1; m <= 4; m++) { start(m); CHECK(g_rm.k != k, "at no size, mode %d", m); fs_put(REC, rec0); }
     PRO2K(); start(3); g_rm.r->seen = 1; rm_save(); rm_refused(1280, 1440); CHECK(now().open == k && !now().ntried, "a picture was shown: not the trial's fault: %s", fs_get(REC));
     PRO2K(); start(3); g_rm.r->seen = 1; rm_save(); rm_refused(1600, 904); CHECK(now().open == -1 && now().tried[0].why == 1 << 3, "the first registration passed, the second with our size did not: %s", fs_get(REC));
     PRO2K(); start(3); g_rm.r->seen = 1; rm_save(); rm_refused(1920, 1080); CHECK(now().open == k && !now().ntried, "another size of the game's own: %s", fs_get(REC));
@@ -1251,6 +1251,8 @@ static void o_refused(void)
     PRO2K(); start(1); g_rm_lock = 1; g_naps = g_free_at = 0; rm_refused(2240, 1260); CHECK(g_naps == 200 && g_rm_lock && now().open == k && !now().ntried, "but not for ever, and touches nothing: %d", g_naps);
     int w0 = g_writes; pro_frames(60, 2240, 1260, 2240, 1260); CHECK(g_writes == w0 && !g_rm.r->seen && g_naps == 200, "the io thread leaves the record alone and does not wait"); g_rm_lock = 0; pro_frames(60, 2240, 1260, 2240, 1260); CHECK(g_writes > w0 && now().ok >> 1 & 1, "and does it later: %s", fs_get(REC));
     PRO2K(); start(1); pro_frames(3, 2240, 1260, 2240, 1260); CHECK(!g_rm_lock, "it is given back"); rm_wanted(1); rm_wanted(0); CHECK(!g_rm_lock, "here too"); rm_black(); CHECK(!g_rm_lock && now().seen == 3, "and here");
+    reader_image(); start(3); keep(); follow(60, 0); g_rm_lock = 1; g_cfg.render_mode = 2; sec(30); sec(30); CHECK(reads() == 66.666664f && g_rm_lock, "the live change waits for the record: %.1f", reads());
+    g_rm_lock = 0; sec(30); sec(30); CHECK(reads() == 75.0f && !g_rm_lock, "and comes the next second: %.1f", reads());
     /* a proof is for a size: another version of the plugin on a Pro asks once more, with the same place */
     PRO2K(); start(1); pro_frames(60, 2240, 1260, 2240, 1260); CHECK(now().ok >> 1 & 1, "proven: %s", fs_get(REC)); g_title_upgraded = 1; start(1); g_title_upgraded = 0; CHECK(g_rm_trying && g_rm.k == k && now().pick == k && !now().ok, "on trial again: %s", fs_get(REC));
     clean(); image(1, 0); start(3); play(60); CHECK(now().ok >> 3 & 1, "base"); g_title_upgraded = 1; start(3); g_title_upgraded = 0; CHECK(!g_rm_trying && now().ok >> 3 & 1, "the base console's sizes are the same: %s", fs_get(REC));
@@ -1408,6 +1410,8 @@ for name, a, b in (
     ("lock_none", "    for (; __atomic_exchange_n(&g_rm_lock, 1u, __ATOMIC_ACQUIRE); ms--) {", "    for (; 0; ms--) {"),
     ("lock_ever", "        if (ms <= 0) return 0;", "        if (ms <= -900) return 0;"),
     ("lock_io", "static void rm_io(void) { if (!rm_lock(0)) return; rm_io_step(); rm_unlock(); }", "static void rm_io(void) { rm_io_step(); }"),
+    ("lock_live", "    else if (rm_can(m) && rm_lock(0)) {", "    else if (rm_can(m)) {"),
+    ("lock_live_kept", "        if (!rm_change(m)) g_rm_stay = m;\n        rm_unlock();\n", "        if (!rm_change(m)) g_rm_stay = m;\n"),
     ("lock_kept", "static void rm_unlock(void) { __atomic_store_n(&g_rm_lock, 0u, __ATOMIC_RELEASE); }", "static void rm_unlock(void) { }"),
     ("proof_size", "    if (g_is_neo > 0) r->ok = 0;", "    ;"),
     ("proof_base", "    if (g_is_neo > 0) r->ok = 0;", "    r->ok = 0;"),

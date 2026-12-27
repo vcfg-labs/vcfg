@@ -949,7 +949,10 @@ static int rm_live(void)
         g_us_by = 2; g_rs_ue_read = 1;
     }
     if (m != was) g_rm_stay = -1;   // the row may be on its way to another mode
-    else if (rm_can(m) && !rm_change(m)) g_rm_stay = m;
+    else if (rm_can(m) && rm_lock(0)) {   // the record is in use: the next second
+        if (!rm_change(m)) g_rm_stay = m;
+        rm_unlock();
+    }
     if (g_us_by == 1 && g_rm.k < 0 && g_us_game) us_two(g_us.room, g_us_game[0], g_us_game[1], g_us_prot);   // off: what the game's settings say
     if (g_us_by == 3) rr_hold(g_rm.k >= 0 ? rr_share(g_rm.mode) : 1.0f);   // also after "no effect": the scene may come after a menu
     return 1;
