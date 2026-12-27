@@ -1,0 +1,30 @@
+name: Release check
+
+# The gate of release.yml, run before the merge. No secrets and a read-only token: it runs code from forks.
+on:
+  pull_request:
+    branches: [main, stable]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-check-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
+
+jobs:
+  check:
+    name: Changelog and version
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Unit tests of the release scripts
+        run: python3 tools/release/test_release.py
+      - name: Gate
+        env:
+          GH_TOKEN: ${{ github.token }}
+          BASE: ${{ github.base_ref }}
+        run: python3 tools/release/release.py check "$BASE"
