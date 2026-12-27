@@ -180,6 +180,8 @@ static int hfr_allows_60fps_fg(void) {{ return 0; }}   /* 60 Hz output */
 static void ss_miss_drop(void) {{}}
 static int classic_memo_res_check(void) {{ return 0; }}
 static int crash_rotate_stale(void) {{ return 0; }}
+#define gfl_setup_enter() 1   /* gf_ladder.h: test_gf_ladder.py */
+#define gfl_setup_leave() ((void)0)
 #define PRO_N_CLS_AUTO 0u
 static const char *fgp_name(int v) {{ (void)v; return "AUTO"; }}
 static int native60_blocks_fg(void);

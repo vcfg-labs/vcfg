@@ -184,6 +184,8 @@ static void flush_map_run(void) {}
 static void crash_load_modules(void) {}
 static void crash_handlers_install(void) {}
 static int crash_rotate_stale(void) { return 1; }
+#define gfl_setup_enter() 1   /* gf_ladder.h: test_gf_ladder.py */
+#define gfl_setup_leave() ((void)0)
 static int safe_marker(int op) { (void)op; return 0; }
 static void safe_arrived(void) {}
 static void ss_miss_drop(void) {}
