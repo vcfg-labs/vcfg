@@ -292,6 +292,7 @@ static const Start k_start[] = {
     { "refused, the display enlarges",   1, 60, 0, 0, 1, 1, 0, 0, 0, "CANVAS LOWMEM",  1, 1920u, 1080u, 1, 1, 0x4000000u, 0x4000000u, 1, 0 },
     { "FG off, FlexibleMemory full",     0, 60, 0, 0, 0, 0, 0, 0, 0, NULL,             1, 1920u, 1080u, 0, 0, 0x100000u, 0x4000000u,  1, 1 },
     { "FG off, no memory at all",        0, 60, 0, 0, 0, 0, 0, 0, 0, NULL,             1, 1920u, 1080u, 0, 0, 0x100000u, 0x80000u,    0, 1, "no free memory" },
+    { "canvas refused, nothing left",    1, 60, 0, 0, 1, 1, 0, 0, 0, "CANVAS LOWMEM",  1, 1920u, 1080u, 0, 0, 0x100000u, 0x80000u,    0, 0, "no free memory" },
     { "an unknown picture format",       1, 60, 0, 0, 1, 1, 0, 0, 0, "CANVAS FORMAT",  0, 1920u, 1080u, 0, 0, 0x4000000u, 0x4000000u, 0, 0, "picture format" },
     { "a postage stamp",                 1, 60, 0, 0, 1, 1, 0, 0, 0, "CANVAS RES",     1, 320u, 180u, 0, 0, 0x4000000u, 0x4000000u,   0, 0, "picture size" },
     { "FG off, no flip packet found",    0, 60, 0, 0, 0, 0, 0, 0, 0, NULL,             HD,                                         0, 1, "its frames cannot be drawn on" },

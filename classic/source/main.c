@@ -17390,7 +17390,7 @@ static void *pad_poll_thread(void *arg)
 {
     (void)arg;
     int32_t uid = -1, handle = -1, errs = 0;
-    int share_was = -1;
+    int share_was = -1, no_user = 0, no_handle = 0;
     uint32_t cpu_n = 0;
     const int32_t core = ((int32_t (*)(OrbisPthread, uint64_t))(void *)scePthreadSetaffinity)(scePthreadSelf(), 0x40ull);
     lg("pad poll: core 6: 0x%08x\n", (unsigned)core);
@@ -17402,9 +17402,17 @@ static void *pad_poll_thread(void *arg)
         if (g_flips < INJECT_AFTER_FLIPS + 60 && g_vo_submit_flips < INJECT_AFTER_FLIPS + 60) continue;
         padhook_holds();
         if (handle < 0) {
-            if (uid < 0 && sceUserServiceGetInitialUser(&uid) != 0) { uid = -1; sceKernelUsleep(1000000); continue; }
+            // Without a handle the buttons are never seen, and the menu stays shut without a word: the log says which call it was.
+            const int32_t ur = uid < 0 ? sceUserServiceGetInitialUser(&uid) : 0;
+            if (ur != 0) {
+                if (!no_user++) lg("pad poll: no user yet (0x%08x), the menu cannot be opened\n", (unsigned)ur);
+                uid = -1; sceKernelUsleep(1000000); continue;
+            }
             handle = scePadGetHandle(uid, 0, 0);
-            if (handle < 0) { sceKernelUsleep(1000000); continue; }
+            if (handle < 0) {
+                if (!no_handle++) lg("pad poll: no pad handle yet (0x%08x), the menu cannot be opened\n", (unsigned)handle);
+                sceKernelUsleep(1000000); continue;
+            }
             lg("pad poll: handle %d\n", (int)handle);   // never the user number (private)
             __atomic_store_n(&g_pad_menu_h, handle, __ATOMIC_RELEASE);
             errs = 0;
