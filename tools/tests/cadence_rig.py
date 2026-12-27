@@ -352,6 +352,8 @@ static uint32_t tile_idx_now(void) { return 0u; }
 static void cvmap_note(uint32_t r, uint32_t i, uint32_t m, uint32_t t, uint32_t s, uint32_t n) { (void)r; (void)i; (void)m; (void)t; (void)s; (void)n; }
 static int fgs_canvas_why_now(void) { return 0; }
 static void fgs_note(int w) { (void)w; }
+enum { FGW_NO_ROOM };
+static void fgs_pass(int w, int vout, const char *what) { (void)w; (void)vout; (void)what; }
 static int cv_osd_pipeline_ok(void) { return 0; }
 typedef struct { uint64_t va; uint32_t w, h, pitch; } OsdPic;
 static OsdPic osd_picture(int32_t handle, uint32_t idx) { (void)handle; (void)idx; OsdPic p = { 0 }; return p; }

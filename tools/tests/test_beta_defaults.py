@@ -23,11 +23,11 @@ SRC = ROOT / "classic" / "source"
 BETA_ON = ["load_gate", "np_slim", "ring_auto", "scan_tail",
            "sysflex_probe", "sysflex", "early_first", "gf_ladder", "res_plan",
            "borrow", "acq_probe", "load_pause", "pool_log",
-           "np720", "valve_flex", "gov_depth",
+           "np720", "valve_flex", "gov_depth", "flip64",
            "post_budget", "late_tail", "fade_hi"]
-INI_KEYS = BETA_ON[16:]
+INI_KEYS = BETA_ON[17:]
 MEM_ITEMS = BETA_ON[4:13]
-ZERO_OFF = ("gov_depth", "valve_flex")   # their readers make "0" / "off" off in a release too
+ZERO_OFF = ("gov_depth", "valve_flex", "flip64")   # their readers make "0" / "off" off in a release too
 # BETAHEAL global beta_default reads; -DBETA_EXP_OFF=1 = this title's beta defaults were healed off
 HEAL_GLOBAL = "#ifndef BETA_EXP_OFF\n#define BETA_EXP_OFF 0\n#endif\nstatic int g_beta_exp_off = BETA_EXP_OFF;\n"
 
@@ -74,6 +74,7 @@ CASES = [
     ("scan_tail", None, 0), ("scan_tail", "off\n", 0),
     ("gov_depth", None, 0), ("gov_depth", "", 0), ("gov_depth", "0", 0), ("gov_depth", "off", 0), ("gov_depth", "1", 0),
     ("np720", None, 0), ("np720", "1", 0), ("valve_flex", None, 0), ("valve_flex", "1", 0),
+    ("flip64", None, 0), ("flip64", "0", 0), ("flip64", "1", 0),
     ("load_gate", None, 0), ("load_gate", None, 1), ("load_gate", "0", 0), ("load_gate", "off", 1),
     ("load_gate", "all", 0), ("load_gate", "fam", 0), ("load_gate", "fam", 1), ("load_gate", "", 0),
     ("load_gate", "1", 0), ("load_gate", "on", 0), ("load_gate", " OFF", 0), ("load_gate", "off\n", 0),
@@ -84,16 +85,18 @@ RELEASE = [0, 1, 1, 1, 1, 1, 1,
            0, 1,
            0, 1, 0, 0, 1,
            0, 1, 0, 1,
+           0, 0, 1,
            0, 1, 0, 1,
            1, 0, 1, 0,
            0, 0, 0, 0]
-# beta: on without a file, "0" / "off" = off, other text = the flag's value (np720 / gov_depth / valve_flex too);
+# beta: on without a file, "0" / "off" = off, other text = the flag's value (np720 / gov_depth / valve_flex / flip64 too);
 # load_gate: any text other than "0" / "off" = every title ("1" / "on" / "fam" never narrow it to the family)
 BETA = [1, 1, 0, 0, 0, 1, 1,
         1, 0, 1,
         1, 0,
         1, 1, 0, 0, 1,
         1, 1, 1, 1,
+        1, 0, 1,
         1, 1, 0, 0,
         1, 1, 1, 1,
         1, 1, 1, 0]
@@ -111,7 +114,7 @@ class TestBetaDefaults(unittest.TestCase):
                  fn(m, "static int beta_flag_eff(const char *t, int def, int zero_off)"),
                  fn(m, "static int load_gate_mode(const char *t, int fam)"),
                  fn(m, "static int load_gate_eff(const char *t, int fam, int def_all)")]
-        # the readers' rule: load_gate -> load_gate_eff; gov_depth / valve_flex zero_off 1; others zero_off 0
+        # the readers' rule: load_gate -> load_gate_eff; gov_depth / valve_flex / flip64 zero_off 1; others zero_off 0
         body = "".join(
             f'    printf("%d\\n", {"load_gate_eff(" + lit(t) + ", " + str(f) + ", beta_default(\"load_gate\"))" if n == "load_gate" else "beta_flag_eff(" + lit(t) + ", beta_default(\"" + n + "\"), " + ("1" if n in ZERO_OFF else "0") + ")"});\n'
             for n, t, f in CASES)
@@ -161,7 +164,7 @@ class TestBetaDefaults(unittest.TestCase):
         names = re.findall(r'"([a-z0-9_]+)"', table)
         self.assertEqual(names, BETA_ON)
         # beta21 (owner 2026-12-18): the experiments are beta defaults, BETAHEAL turns them off after a bad start
-        for n in ("np720", "valve_flex", "gov_depth"):
+        for n in ("np720", "valve_flex", "gov_depth", "flip64"):
             self.assertIn(n, names)
         self.assertNotIn("oom_adapt", names)    # on in every build, not a beta experiment
         self.assertNotIn("TODO(beta21): add", self.main)   # the ported keys are in the table now
