@@ -55,13 +55,15 @@ def flip_hook() -> str:
     want = re.search(r"^ *if \(osd_only \|\| g_mid_last\) want_fg = 0;", f, re.M)[0]
     return f"""
 static int g_mid_last;                      /* a refused flip behind a generated frame: never here */
+static uint32_t g_count = 1u;              /* command buffers of the flip */
 static uint32_t g_out[8192], g_out_n;       /* the list with our overlay, 0 dwords: the game's own list went out */
 static void flip(uint32_t index)
 {{
     static uint32_t game[64];
-    uint32_t handle = 1u, count = 1u, dcbSz[1] = {{ sizeof(game) }}, tail64[64] = {{ 0 }};
+    uint32_t handle = 1u, count = g_count, dcbSz[1] = {{ sizeof(game) }}, tail64[64] = {{ 0 }};
     void *dcb[1] = {{ game }};
     int hib_skip = 0, dcb_valid = 1;
+    const int big = -1;                      /* no slot for a flip of 24 or more command buffers: one here */
     g_out_n = 0u;
     g_flips++;
     g_now_us += 33366u;
@@ -163,7 +165,7 @@ static void bw_stop(void) {}
 /* ---- the files and frame 120's surroundings ---- */
 static fg_config_t g_file;
 static int g_adapt_early_crashes, g_known_game = 1, g_dbg_hooks, g_safe, g_safe_done, g_safe_never, g_safe_early, g_safe_active;
-static int g_ss_miss_new, g_ngame = 2, g_game_idx_hi = 2, g_auto_np_waiting, g_auto_canvas = 1, g_ov_only, g_cls60_native, g_nbuf = 2, g_vout_fg_inited;
+static int g_ss_miss_new, g_ngame = 2, g_game_idx_hi = 2, g_auto_np_waiting, g_auto_canvas = 1, g_ov_only, g_cls60_native, g_fg_inert_rate, g_nbuf = 2, g_vout_fg_inited;
 static int g_opt_phase, g_opt_early, g_opt_marker, g_tile_override, g_tile_sweep, g_is_neo, g_scan_only;
 static volatile int g_late60_active, g_mem_hibernating;
 static int32_t g_game_flip_rate = 1;
@@ -182,6 +184,8 @@ static void flush_map_run(void) {}
 static void crash_load_modules(void) {}
 static void crash_handlers_install(void) {}
 static int crash_rotate_stale(void) { return 1; }
+#define gfl_setup_enter() 1   /* gf_ladder.h: test_gf_ladder.py */
+#define gfl_setup_leave() ((void)0)
 static int safe_marker(int op) { (void)op; return 0; }
 static void safe_arrived(void) {}
 static void ss_miss_drop(void) {}
@@ -292,6 +296,7 @@ static const Start k_start[] = {
     { "refused, the display enlarges",   1, 60, 0, 0, 1, 1, 0, 0, 0, "CANVAS LOWMEM",  1, 1920u, 1080u, 1, 1, 0x4000000u, 0x4000000u, 1, 0 },
     { "FG off, FlexibleMemory full",     0, 60, 0, 0, 0, 0, 0, 0, 0, NULL,             1, 1920u, 1080u, 0, 0, 0x100000u, 0x4000000u,  1, 1 },
     { "FG off, no memory at all",        0, 60, 0, 0, 0, 0, 0, 0, 0, NULL,             1, 1920u, 1080u, 0, 0, 0x100000u, 0x80000u,    0, 1, "no free memory" },
+    { "canvas refused, nothing left",    1, 60, 0, 0, 1, 1, 0, 0, 0, "CANVAS LOWMEM",  1, 1920u, 1080u, 0, 0, 0x100000u, 0x80000u,    0, 0, "no free memory" },
     { "an unknown picture format",       1, 60, 0, 0, 1, 1, 0, 0, 0, "CANVAS FORMAT",  0, 1920u, 1080u, 0, 0, 0x4000000u, 0x4000000u, 0, 0, "picture format" },
     { "a postage stamp",                 1, 60, 0, 0, 1, 1, 0, 0, 0, "CANVAS RES",     1, 320u, 180u, 0, 0, 0x4000000u, 0x4000000u,   0, 0, "picture size" },
     { "FG off, no flip packet found",    0, 60, 0, 0, 0, 0, 0, 0, 0, NULL,             HD,                                         0, 1, "its frames cannot be drawn on" },
@@ -502,7 +507,9 @@ def program(case: int, dev: int) -> str:
                                           "static uint32_t build_dcb_post8("))
     draw = between("static const uint32_t cs_code[] = {", "\n\n") + "\nstatic void pb_eff(int l, int s, int e, int *so, int *eo) { (void)l; *so = s; *eo = e; }\nstatic int g_pb_level;\n" \
            "static uint32_t g_pro_wd_last_seq, g_pro_wd_last_slot, g_pro_wd_pend_seq, g_pro_wd_pend_slot;\n" + draw
-    step = fn(M, "static void gpu_init_step(uint32_t handle)")
+    step = ("static int g_adapt_oom_fg_off;\n#include \"fg_state.h\"\n" + between("static volatile uint32_t g_fgs_why = 0", "// 1 the first time") + fn(M, "static int fgs_pass_first(uint32_t why, int vout)") +
+            fn(M, "static void fgs_pass(uint32_t why, int vout, const char *what)") + fn(M, "static inline __attribute__((unused)) int adapt_fg_forced_off(void)") +
+            between("static int g_post_ok = 0;", "static int cv_osd_pipeline_ok(void)") + fn(M, "static void gpu_init_step(uint32_t handle)"))
     return (f"#define VCFG_DEV_REMOTE {dev}\n#define CASE {case}\n" + h + STUBS_A + STUBS_B + draw + "\n" + step + "\n"
             + "static void pad_poll_start(void);\n" + FRAME120 + "\n" + PAD_START + "\n" + UPS + "\n" + flip_hook() + MAIN)
 
@@ -547,10 +554,10 @@ def main() -> int:
     assert len(re.findall(r"osd_real_set\([^;]*;\n *n = \(nm_out == 1u\) \? cv_osd_splice_canvas_dcb\(", M)) == 2
     # the other flip hook has the same lines
     v = fn(M, "int32_t sceVideoOutSubmitFlip_hook(")
-    for s in ("menu_rest();", "const int osd_only = g_inject_on == 0 && osd_alone() && cv_osd_want();", "if ((g_inject_on || osd_only) && ",
+    for s in ("menu_rest();", "const int osd_only = g_inject_on == 0 && osd_alone() && (cv_osd_want() || post_on());", "if ((g_inject_on || osd_only) && ",
               "if (!hib_skip) gpu_init_step((uint32_t)handle);", "int dcb8 = (g_inject_on == 8 || osd_only) && ",
               "if (osd_only || g_mid_last) want_fg = 0;", "if (!cv_built && cv_osd_pipeline_ok()) {",
-              "} else if (!g_canvas_mode && (g_inject_on == 8 || osd_only) && g_sh8_ok && osd_fits()) {"):
+              "} else if (!g_canvas_mode && (g_inject_on == 8 || osd_only) && !post_stop(1, 0) && g_sh8_ok && osd_fits()) {"):
         assert v.count(s) == 1, s
     assert v.count("osd_picture(handle, u_idx)") == 2
     print("test_menu_always: PASS")

@@ -199,8 +199,8 @@ def states(lines: list[str]) -> list[str]:
     return [ln for ln in lines if ln.startswith(("OFF ", "FILE "))]
 
 
-ALL_KEYS = ("load_gate+np_slim+ring_auto+scan_tail+sysflex_probe+sysflex+early_first+gf_ladder+res_plan+borrow+"
-            "acq_probe+load_pause+pool_log+np720+valve_flex+gov_depth+post_budget+late_tail+fade_hi")
+ALL_KEYS = ("load_gate+np_slim+ring_auto+scan_tail+sysflex_probe+sysflex+early_first+gf_ladder+res_plan+"
+            "load_pause+pool_log+np720+valve_flex+gov_depth+flip64+post_only+post_budget+late_tail+fade_hi")
 
 
 @unittest.skipUnless(cc(), "no host C compiler")
@@ -248,7 +248,7 @@ class TestBetaHealRuns(unittest.TestCase):
 
     def test_late_hang_turns_off(self) -> None:
         # review HIGH 1: a hang long after the steady mark (no crash report), then the user closes the game
-        out = run("boot(); steady(); play(1800); hang(10); dump(); boot(); boot();")
+        out = run("boot(); steady(); play(1800); hang(25); dump(); boot(); boot();")
         self.assertIn("DISK steady=1 stall=1 early=0", out)
         self.assertEqual(states(out)[2:], [self.HEALED, "FILE exp=0 run=0 off=1 early=0"] * 2)
         self.assertTrue(any("after crash #1 (the last start stopped flipping after the steady mark: hung)" in ln for ln in out))
@@ -256,14 +256,15 @@ class TestBetaHealRuns(unittest.TestCase):
 
     def test_stall_that_recovers_does_not_count(self) -> None:
         # a long load without flips: the marker goes back to 0 when the flips resume, a later quit is normal
-        out = run("boot(); steady(); hang(15); play(5); dump(); boot();")
+        out = run("boot(); steady(); hang(30); play(5); dump(); boot();")
         self.assertIn("DISK steady=1 stall=0 early=0", out)
         self.assertEqual(states(out)[2:], [self.ON, "FILE exp=1 run=1 off=0 early=0"])
         self.assertEqual(sum("stall marker set" in ln for ln in out), 1)
         self.assertEqual(sum("stall marker cleared" in ln for ln in out), 1)
 
     def test_short_stall_does_not_count(self) -> None:
-        out = run("boot(); steady(); play(30); hang(9); boot();")
+        # 22 s: the longest level load among the five marks in 341 starts of testers (2026-12-24); the limit was 10 s until then
+        out = run("boot(); steady(); play(30); hang(24); boot();")
         self.assertEqual(states(out)[2:], [self.ON, "FILE exp=1 run=1 off=0 early=0"])
 
     def test_rest_mode_gap_is_one_second(self) -> None:
@@ -384,7 +385,7 @@ class TestBetaHealRuns(unittest.TestCase):
     memset(&s, 0, sizeof(s));
     s.exp = 1; s.run = 1; s.steady = 1; s.stall = 1; s.early = 3; s.off = 2; s.crash_sec = 4503601362037587LL;
     snprintf(s.keys, sizeof(s.keys), "%s", "load_gate+np_slim+ring_auto+scan_tail+sysflex_probe+sysflex+early_first+"
-             "gf_ladder+res_plan+borrow+acq_probe+load_pause+pool_log+np720+valve_flex+gov_depth+post_budget+late_tail+fade_hi");
+             "gf_ladder+res_plan+load_pause+pool_log+np720+valve_flex+gov_depth+flip64+post_only+post_budget+late_tail+fade_hi");
     char t[384];
     int n = beta_exp_format(t, sizeof(t), &s, "CUSA00512");
     beta_exp_parse(t, &r);

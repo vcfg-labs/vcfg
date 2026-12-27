@@ -550,6 +550,8 @@ static void safe_arrived(void) {{}}
 static int sceKernelUnlink(const char *p) {{ (void)p; return 0; }}
 static int sceKernelRename(const char *a, const char *b) {{ (void)a; (void)b; return 0; }}
 static void safe_try_activate(uint32_t h) {{ (void)h; }}
+#define gfl_setup_enter() 1
+#define gfl_setup_leave() ((void)0)
 static void safe_refuse(const char *r) {{ (void)r; }}
 static int sceKernelIsNeoMode(void) {{ return 0; }}
 static void tile_load(void) {{}}

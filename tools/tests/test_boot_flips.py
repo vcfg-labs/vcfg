@@ -30,7 +30,7 @@ check("helper reads both counters", "g_flips" in helper and "g_vo_submit_flips" 
 check("helper returns the larger one", re.search(r"return a > b \? a : b;", helper) is not None)
 
 fn = bs[bs.index("static void boot_stage(const char *fmt, ...)\n{"):]
-stamp = fn[fn.index('"%5llu.%03llu [t:%d f:%u] %s\\n"'):]
+stamp = fn[fn.index('"%5llu.%03llu [t:%d f:%u] "'):]
 stamp = stamp[:stamp.index(";")]
 check("the line stamp uses the helper", "boot_stage_flips()" in stamp)
 check("the line stamp no longer uses g_flips alone", re.search(r"\bg_flips\b", stamp) is None)

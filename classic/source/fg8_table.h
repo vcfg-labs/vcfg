@@ -8,9 +8,7 @@
 // The passes read and write floats, so only this field changes; both are 4 bytes per pixel.
 //
 // PS4 Pro (Neo, 16 pipes) vs Base (Liverpool, 8 pipes) T# macro-tile mode:
-// Disassembly of libSceGnm (sceGnmCreateTexture @ +0x17be5: cmpl $1, 0x28(%r14); sete %dl; shlq $0x38, %rdx -> qword +0x14;
-// sceGnmGetTextureSizeAlign @ +0x17d71: movzbl 0x1b(%r14), %ecx; andl $1, %ecx) and shadPS4.exe (@ 0x7000010515fb)
-// proves that m_minGpuMode == kGpuModeNeo (alt_tile_mode) is stored at bit 24 of t[6] (0x01000000, byte 0x1b bit 0):
+// The Neo mode of a texture (alt_tile_mode) is bit 24 of t[6] (0x01000000, bit 0 of byte 0x1b):
 //   t[6] bits [11:0]  = min_lod_warn (12b)
 //   t[6] bits [19:12] = counter_bank_id (8b)
 //   t[6] bit  [20]    = lod_hdw_cnt_en (1b)

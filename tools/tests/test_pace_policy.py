@@ -392,13 +392,17 @@ static uint64_t g_late60_wait_t_us;
 static volatile uint64_t g_late60_last_alloc_us;
 static volatile uint32_t g_late60_alloc_cnt;
 static struct { uint32_t format; } g_attr;
-static struct { uint32_t rate_changes; } g_vs;
+static struct { uint32_t rate_changes, ladder; } g_vs;
+enum { FGP_AUTO, FGP_NEW, FGP_CLASSIC };
+static int g_ladder_classic_boot, g_fgp, g_fgp_want;
+static const char *g_ladder_tag_last = "none";
+static char g_said[300]; static int g_said_n;
 static int late60_can_start(void) { return 0; }
 static int late60_alloc_quiet_now(void) { return 1; }
 static int fg_forced(void) { return 0; }                          /* force_fg = 0 */
 static int lock_keeps60(uint32_t bit) { (void)bit; return g_cfg.fps_lock > 0 && g_cfg.fps_lock < 60; }
 static void forcefg_note(uint32_t bit, const char *what, double rfps, uint32_t n) { (void)bit; (void)what; (void)rfps; (void)n; }
-#define STAGE(...) ((void)0)
+#define STAGE(...) (g_said_n++, (void)snprintf(g_said, sizeof(g_said), __VA_ARGS__))
 __NATIVE60_CODE__
 static void gv_start(int on) { (void)on; }
 static int mbufs_ready(uint32_t h) { (void)h; return 1; }
@@ -425,6 +429,20 @@ int main(void)
         printf("lock%d before %d after %d framegen %d detected %d inert %s\n", locks[k], want_before, __WANT_FG__,
                g_cfg.framegen, g_detected_60fps, g_inert_reason[0] ? "set" : "clear");
     }
+    /* LADDER: only the start ran at 60. 0 classic, 1 classic the player chose, 2 another verdict stays, 3 the canvas path, 4 FG not ready */
+    for (int k = 0; k < 5; k++) {
+        uint32_t n = 60;
+        g_cfg.framegen = 1; g_cfg.fps_lock = 0; g_fg_off = 0; g_said_n = 0; g_said[0] = 0; g_vs.ladder = 5;
+        g_ladder_classic_boot = 1; g_canvas_mode = k == 3; g_fgp = g_fgp_want = k == 1 ? FGP_CLASSIC : FGP_AUTO;
+        g_ladder_tag_last = k == 2 ? "classic_refused" : "native_60fps"; g_inject_on = k == 4 ? 0 : 8;
+        for (int i = 0; i < 4; i++, n += 30) window(n, 600);
+        g_detected_60fps = 1;
+        snprintf(g_inert_reason, sizeof(g_inert_reason), "60FPS NATIVE (FG OFF)");
+        for (int i = 0; i < 10; i++, n += 15) window(n, 280);
+        g_detected_60fps = 1;
+        for (int i = 0; i < 10; i++, n += 15) window(n, 280);
+        printf("ladder%d %d %u %s\n", k, g_said_n, g_vs.ladder, g_said);
+    }
     return 0;
 }
 """
@@ -447,6 +465,17 @@ class TestFpsLock60(unittest.TestCase):
     def test_a_lock_below_60_has_fg_before_the_drop(self) -> None:
         self.assertEqual(self.r["lock20"], "before 1 after 1 framegen 1 detected 0 inert clear")
         self.assertEqual(self.r["lock30"], "before 1 after 1 framegen 1 detected 0 inert clear")
+
+    def test_the_app_is_told_when_only_the_start_ran_at_60(self) -> None:
+        """The VCFG app explains the last "LADDER step" line: a splash at 60 fps must not stay the verdict (CUSA23978)"""
+        said, step, line = self.r["ladder0"].split(" ", 2)
+        self.assertEqual((said, step), ("1", "4"))          # once, however often the rate changes
+        self.assertRegex(line, r"^LADDER step 4 \(classic_236\): 28\.0 fps at flip \d+, only the start ran at 60 -> FG on$")
+        for word in ("NEO", "RES", "LOWMEM", "HDR", "PQ"):  # launcher/src/main.c advisor_ladder looks for these
+            self.assertNotIn(word, line)
+        self.assertIn("(classic_236): [fg_path CLASSIC honoured] 28.0 fps", self.r["ladder1"])
+        for k in (2, 3, 4):
+            self.assertEqual(self.r["ladder%d" % k].split(), ["0", "5"], k)
 
     def test_t4_sibling_test_modules_importable_under_python_I(self) -> None:
         tests_dir = ROOT / "tools" / "tests"

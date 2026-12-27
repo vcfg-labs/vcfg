@@ -14,6 +14,7 @@ compute shaders in `classic/shaders/*.ll` and their host descriptor tables in
 
 import ctypes
 import math
+import os
 import re
 import struct
 import sys
@@ -1247,8 +1248,8 @@ void run_dispatch(const uint8_t *tbl, int32_t ngx, int32_t ngy) {
 
             # Build test pairs: real console dump CUSA08519 #19 (if present) + synthetic textured scene
             pairs = []
-            real_a = Path("/home/melnikoff/vcfg-pipeline/runtime/research/head-occlusion-20261023/bench_CUSA08519/bench_0019_a.rgba")
-            real_b = Path("/home/melnikoff/vcfg-pipeline/runtime/research/head-occlusion-20261023/bench_CUSA08519/bench_0019_b.rgba")
+            real_a = Path(os.environ.get("VCFG_RESEARCH_DIR", "/no-research-data"), "head-occlusion-20261023/bench_CUSA08519/bench_0019_a.rgba")
+            real_b = Path(os.environ.get("VCFG_RESEARCH_DIR", "/no-research-data"), "head-occlusion-20261023/bench_CUSA08519/bench_0019_b.rgba")
             if real_a.exists() and real_b.exists():
                 def load_rgb(p):
                     raw = np.fromfile(p, dtype="<u2").reshape(1080, 1920, 4)

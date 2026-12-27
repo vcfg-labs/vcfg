@@ -190,8 +190,11 @@ static struct { int mode; } g_rs_cmd;
 static const VoAttr *rs_scanout_note(const VoAttr *a, VoAttr *f) { (void)f; return a; }
 static void crash_handlers_install(void) {}
 static void bw_start(void) {}
+static void br_reg(int f, int n, void *const *v, const VoAttr *a) { (void)f; (void)n; (void)v; (void)a; }   // borrow.h
+static void psp_note(int32_t h, int32_t n, const VoAttr *a) { (void)h; (void)n; (void)a; }
 static void ups_front_register(int32_t h, int32_t s, void *const **a, int32_t n, const VoAttr **at) { (void)h; (void)s; (void)a; (void)n; (void)at; }
 #define vo_register_raw raw_sceVideoOutRegisterBuffers
+#define rm_answer(rc, a) ((void)(rc), (void)(a))
 static void vov_set_hdr(int h) { (void)h; }
 static int read_present_copy_raw(void) { return 2; }
 static int read_mode_raw(void) { return 8; }

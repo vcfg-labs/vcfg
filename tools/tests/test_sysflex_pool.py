@@ -172,6 +172,11 @@ def main():
     check("a->sysflex = sfp_avail();" in m, "mem_avail_now reports the sysflex budget")
     scan = m[m.find("for (int n = want; !m && n >= 1;"):]
     scan = scan[:scan.find('safe_refuse("NO DISPLAY MEM");')]
+    # tail_scan.h: behind the loop, with its flag file only, the end of the block of the title's own display buffer. Its own test: test_tail_scan.py
+    tail = scan[scan.find("#ifdef VCFG_NETPOOL\n    if (!m && !g_canvas_mode && !g_scan_lin"):]
+    tail = tail[:tail.find("#endif\n") + 7]
+    check(tail.count("tail_on()") == 1 and "Allocate" not in tail and "sfp" not in tail, "the picture behind the title's buffer: asked last, nothing allocated")
+    scan = scan.replace(tail, "")
     check("sfp" not in scan and "g_np" not in scan, "scanout allocation loop untouched (DirectMemory only)")
     np_h = (SRC / "netpool.h").read_text()
     check("scePthreadCreate(&th, NULL, g_np_thread_fn, NULL, \"bb_np\")" in np_h and

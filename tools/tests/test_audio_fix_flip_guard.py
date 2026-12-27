@@ -464,9 +464,10 @@ static void menu_defaults(void)
     uint32_t edge = PAD_SQUARE;
     const uint64_t now = 0;
     int vis[4] = { 0 }, nvis = 1;
-    struct { int rm, uc; } os;   /* the menu's rows are not this test's business */
-#define opt_state_now(c, s) ((s)->rm = (s)->uc = 0)
+    struct { int rm, uc, post; } os;   /* the menu's rows are not this test's business */
+#define opt_state_now(c, s) ((s)->rm = (s)->uc = (s)->post = 0)
 #define opt_menu_add_render(v, n, st) (n)
+#define opt_menu_add_post(v, n, on) (n)
 #define opt_menu_add_uncap(v, n, st) (n)
 #define opt_menu_index_of(v, n, r) 0
 __SQUARE__

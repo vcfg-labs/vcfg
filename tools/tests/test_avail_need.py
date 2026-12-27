@@ -43,7 +43,7 @@ class TestAvailNeed(unittest.TestCase):
         hook = between(self.hooks, "int32_t sceKernelAvailableDirectMemorySize_hook(", "\n}\n")
         late = hook[hook.index("} else if (!g_pre_mem && g_cfg.shave_mode != 1"):]
         self.assertIn("size_t need = g_avail_need_fn ? g_avail_need_fn() : 0u;", late)
-        self.assertIn("size_t base = need ? need : 0x800000u;", late)   # default: the flat 8 MB
+        self.assertIn("size_t base = need ? need : g_pre_floor;", late)   # default: the flat 8 MB
         # avail_need: one block (the larger side); the default keeps the sum
         self.assertIn("size_t outside = need ? (out_lo > out_hi ? out_lo : out_hi) : out_lo + out_hi;", late)
         self.assertIn("if (outside < base) {", late)

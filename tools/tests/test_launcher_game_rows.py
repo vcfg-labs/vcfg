@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""A game's own rows in the app (01 GAMES, TRIANGLE): FPS lock, Render scale, Upscaler, Unlock FPS, HUD protection, Game vectors, Force FG.
+"""A game's own rows in the app (01 GAMES, TRIANGLE): FPS lock, Render scale, Upscaler, Unlock FPS, HUD protection, Game vectors, Force FG, FG path.
 
 They were only in the menu in the game (owner, 2026-12-25). The real app.c and main.c run on the host, driven by the pad and by files:
  1. every row is reached with the pad, in the order of the menu in the game, shows the file's value and writes the plugin's key and value;
@@ -22,7 +22,7 @@ from test_launcher_advisor_uninstall import LauncherHarness, Sandbox  # noqa: E4
 ROOT = Path(__file__).resolve().parents[2]
 UP, RIGHT, DOWN, LEFT, TRIANGLE, CIRCLE, CROSS = 0x10, 0x20, 0x40, 0x80, 0x1000, 0x2000, 0x4000
 T = "CUSA06548"
-ORDER = [0, 7, 8, 9, 4, 16, 15, 11, 17, 12, 14, 13, 10]      # all rows of a game with FG on, L3 and a render scale
+ORDER = [0, 7, 8, 9, 4, 16, 15, 11, 17, 18, 12, 14, 13, 10]      # all rows of a game with FG on, L3 and a render scale
 
 
 def key(h, sb, *b):

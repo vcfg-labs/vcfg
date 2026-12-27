@@ -57,7 +57,7 @@ def test_launcher_logs_diag_once_after_plugin_state():
 
 def test_netpool_autostart_hint():
     m = re.search(r'ph_log\(o, "AUTOSTART HINT: ([^"]+)"', PH)
-    assert m and "BinLoader" in m.group(1) and "9090" not in m.group(1)  # port comes from PH_D_PORT
+    assert m and "Payload Server (BinLoader in older GoldHEN)" in m.group(1) and "9090" not in m.group(1)  # port comes from PH_D_PORT
     assert "if (rc == -2 && ph_conn_refused(m))\n        ph_log(o, \"AUTOSTART HINT: nothing listens" in PH, "errno 61 wording only for ECONNREFUSED"
     assert "else if (rc == -2)   // SO_ERROR other than 61, or no answer in 2 s" in PH
     hints = re.findall(r'ph_log\(o, "AUTOSTART HINT: ([^"]+)"', PH)

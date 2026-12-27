@@ -25,13 +25,20 @@ enum {
     FGW_SHADER,         // the mode-8 shaders did not load
     FGW_FORMAT,         // scanout format not supported
     FGW_RESOLUTION,     // scanout size not supported
-    FGW_BUFFER_INDEX,   // the previous flip was not a game buffer
+    FGW_BUFFER_INDEX,   // this flip or the previous one was not a game buffer
     FGW_MID_BUFFERS,    // the generated-frame buffers are not ready
     FGW_GOV_BUSY,       // canvas: the budget governor is on OFF (GPU busy rule)
     FGW_CANVAS_FAULT,   // canvas: submit failure, native for now or for the session
     FGW_CANVAS_STOP,    // canvas: scanout changed / pool not ready (cv_stop_why)
     FGW_CANVAS_SKIP,    // canvas: built nothing this frame for another reason (previous frame still on the GPU, ...)
-    FGW_NATIVE_PATH,    // real frames flipped but none reached the FG decision (pass-through: DCB checks, gpu_init)
+    FGW_TOO_MANY_DCB,   // more command buffers in one flip than the flip path takes
+    FGW_NO_SCRATCH,     // too many for the usual list, and every large list is taken by another flip
+    FGW_BAD_DCB,        // the game's command buffer list is empty, or one of them cannot be read
+    FGW_NO_FLIP_PACKET, // no flip packet at the end of the last command buffer
+    FGW_GPU_NOT_READY,  // our GPU block is not set up (gpu_init not run yet, or it failed)
+    FGW_UPSCALE_PASS,   // front upscale: its pass did not get into this frame
+    FGW_NO_ROOM,        // built, not sent: no place in the flip queue, or the work memory is being given back
+    FGW_NATIVE_PATH,    // real frames flipped but none reached the FG decision, and no exit above took them
     FGW_NO_FLIPS,       // the game did not flip in the window
     FGW_NOT_SHOWN,      // the hooks generated, but no generated frame was seen on screen
     FGW_N
@@ -42,7 +49,8 @@ static inline const char *fgs_why_name(uint32_t w)
     static const char *const k[FGW_N] = {
         "none", "hibernation", "safe_mode", "inert", "config_off", "fg_off", "game_60fps", "fg60_hold", "not_mode8",
         "no_work", "shader", "format", "resolution", "buffer_index", "mid_buffers", "gov_busy", "canvas_fault",
-        "canvas_stop", "canvas_skip", "native_path", "no_flips", "not_shown" };
+        "canvas_stop", "canvas_skip", "too_many_dcb", "no_scratch", "bad_dcb", "no_flip_packet", "gpu_not_ready", "upscale_pass",
+        "no_room", "native_path", "no_flips", "not_shown" };
     return w < FGW_N ? k[w] : "?";
 }
 
@@ -67,6 +75,15 @@ static inline uint32_t fgs_gate_why(const FgsGate *g)
     if (!g->idx) return FGW_BUFFER_INDEX;
     if (!g->mbufs) return FGW_MID_BUFFERS;
     return FGW_NONE;
+}
+
+// Our GPU block is not up. What it brings (work memory, shaders, generated-frame buffers) is missing as a result, so only
+// the terms that do not depend on it can be the cause.
+static inline uint32_t fgs_gpu_why(FgsGate g)
+{
+    g.work = g.sh8 = g.mbufs = g.idx = 1;
+    uint32_t w = fgs_gate_why(&g);
+    return w ? w : FGW_GPU_NOT_READY;
 }
 
 // canvas_build returned 0 although the gate allowed generation

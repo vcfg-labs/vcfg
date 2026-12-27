@@ -4,6 +4,30 @@
 //   sceMbusInit -> scePadInit -> scePadMbusInit -> scePadSetProcessPrivilege(1) ->
 //   scePadVirtualDeviceAddDevice(type=1) -> sceMbusBindDeviceWithUserId -> scePadVirtualDeviceInsertData.
 //
+// Licence of the adapted code (https://github.com/ChiricoG/OneFamily):
+//
+//   MIT License
+//
+//   Copyright (c) 2026 xbox_controller_plugin contributors
+//
+//   Permission is hereby granted, free of charge, to any person obtaining a copy
+//   of this software and associated documentation files (the "Software"), to deal
+//   in the Software without restriction, including without limitation the rights
+//   to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+//   copies of the Software, and to permit persons to whom the Software is
+//   furnished to do so, subject to the following conditions:
+//
+//   The above copyright notice and this permission notice shall be included in all
+//   copies or substantial portions of the Software.
+//
+//   THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+//   IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+//   FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+//   AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+//   LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+//   OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+//   SOFTWARE.
+//
 // Safety & BinLoader (port 9090) non-blocking design:
 //   - Freestanding, no SDK, no libc, ZERO runtime relocations (asserted by build.ps1 via llvm-readelf).
 //   - Uses GoldHEN's built-in syscall 500 (GOLDHEN_SDK_CMD_JAILBREAK / UNJAILBREAK) for authority elevation

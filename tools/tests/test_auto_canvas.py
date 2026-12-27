@@ -212,7 +212,7 @@ def build_ladder_harness(tmpdir: pathlib.Path) -> str:
     # res_plan, valve_flex ...) are off unless a test turns them on.
     cfg_struct = between(main_c, "typedef struct {\n    int framegen;", "static char g_title_id[16]")
     state = decls(
-        main_c, "g_out_hz", "g_hw_flip_rate_applied", "g_ov_only", "g_boot_fg_off", "g_cls60_native", "g_handle", "g_mem_armed", "g_mem_stage", "g_mem_plan_str",
+        main_c, "g_out_hz", "g_hw_flip_rate_applied", "g_ov_only", "g_boot_fg_off", "g_cls60_native", "g_fg_inert_rate", "g_handle", "g_mem_armed", "g_mem_stage", "g_mem_plan_str",
         "g_sf_kb", "g_pro_cv_try", "g_pro_cls", "g_pro_cls_off", "g_ladder_cv_denied", "g_pro_cls_why", "g_pro_strike_kind",
         "g_pro_cv_src", "g_pro_cv_struck", "g_pro_strike_why", "g_pro_cv_active", "g_pro_cv_good", "g_pro_cv_cleared",
         "g_pro_gate_code", "g_pro_gate_said", "g_ladder_tag_last", "g_prof_fg_none", "g_tile_override", "g_tile_sweep",
@@ -860,6 +860,7 @@ static int g_checked_rel_hooked = 1;
 {live_tenbit}
 {cv_np_state}
 static uint64_t g_cv_np_scan;   // poolbig (main.c state block; canvas_live.h has none)
+static uint64_t br_find(size_t one) {{ (void)one; return 0; }} static int br_refused(int32_t rc) {{ (void)rc; return 0; }} static int tail_on(void) {{ return 0; }} static uint64_t tail_find(size_t one) {{ (void)one; return 0; }} static void tail_lost(const char *why) {{ (void)why; }} static int g_tail_scan;   /* tail_scan.h, its own test */
 static int g_np_mem;
 static int g_ups_pool_want; static uint64_t g_ups_pool_va;   // UPSCALE front, SHARED: test_upscale_stage.py part G
 
@@ -997,6 +998,8 @@ static void canvas_invalidate(void) {{}}
 {reg_2buf_fn}
 
 {safe_act_part}
+{fn(main_c, "static const char *memo_next_name(")}
+{fn(main_c, "static void memo_next_notice(")}
 {fn(main_c, "static int late60_fallback_write(")}
 {ladder_part}
 

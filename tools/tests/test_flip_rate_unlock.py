@@ -23,6 +23,10 @@ C = r"""
 #include <string.h>
 static struct { int framegen, uncap_auto; } g_cfg;
 static int g_fg_off, g_ov_only, g_boot_fg_off, g_cls60_native, g_safe = 1, g_safe_active, g_bench_enabled, g_dbg_hooks, g_hooks_installed = 1, g_handle = 5;
+static int g_flip_own, g_fg_inert_rate, g_fg_decided, g_inject_on = 8, g_mbuf_state = 1, g_fmt_supported = 1, native60;
+static uint32_t g_bw = 1920, g_bh = 1080;
+static int fg_res_supported(uint32_t w, uint32_t h) { return w == 1920 && h == 1080; }
+static int native60_blocks_fg(void) { return native60; }
 static int32_t g_game_flip_rate = -1;
 static volatile int32_t g_hw_flip_rate_applied = -1;
 static volatile int g_out_hz = 60;
@@ -39,12 +43,14 @@ static int vcfg_in_family(const char *t, const char *f) { (void)t; (void)f; retu
 #define lg(...) ((void)0)
 #define STAGE(...) ((void)0)
 """ + "".join(fn(h) for h in ("static int uncap_flip(void)", "static int32_t hfr_desired_flip_rate(void)", "static void hz_sync_flip_rate_hw(void)",
+                              "static void flip_own_tick(void)", "static void flip_own_unload(void)",
                               "int32_t sceVideoOutSetFlipRate_hook(int32_t handle, int32_t rate)")) + r"""
 static int bad;
 #define CHECK(c, ...) do { if (!(c)) { bad++; printf("FAIL line %d: ", __LINE__); printf(__VA_ARGS__); printf("\n"); } } while (0)
 static void start(int fg, int row, int active)   /* active: frame 120 has set frame generation up */
 {
     g_cfg.framegen = fg; g_cfg.uncap_auto = row; g_safe_active = active; g_ov_only = g_fg_off = g_boot_fg_off = g_cls60_native = g_bench_enabled = 0;
+    g_flip_own = g_fg_inert_rate = g_fg_decided = native60 = 0; g_inject_on = 8; g_mbuf_state = g_fmt_supported = g_hooks_installed = 1; g_bw = 1920; g_out_hz = 60;
     g_game_flip_rate = -1; g_hw_flip_rate_applied = -1; calls = 0; got = -9;
 }
 int main(void)
@@ -77,6 +83,26 @@ int main(void)
     start(0, 1, 0); g_bench_enabled = 1; sceVideoOutSetFlipRate_hook(5, 1); CHECK(got == 1, "the bench"); hz_sync_flip_rate_hw(); CHECK(calls == 1, "the bench");
     start(0, 1, 0); g_game_flip_rate = 1; g_handle = -1; hz_sync_flip_rate_hw(); CHECK(!calls, "no handle"); g_handle = 5;
     start(0, 1, 0); CHECK(!sceVideoOutSetFlipRate_hook(5, 7) && !calls && g_game_flip_rate == -1, "a bad rate");
+    /* flip_rate_own: a start that ends without generated frames gives the game its rate back, and takes it again with the pairs */
+    for (int hz = 60; hz <= 120; hz += 60) for (int rate = 1; rate < 3; rate++) for (int why = 0; why < 6; why++) {
+        start(1, 0, 1); g_flip_own = 1; g_out_hz = hz; sceVideoOutSetFlipRate_hook(5, rate);
+        flip_own_tick(); CHECK(calls == 1 && got == 0, "frame 120 is ahead");
+        g_fg_decided = 1; flip_own_tick(); CHECK(calls == 1 && got == 0, "the pairs run");
+        if (why == 0) g_inject_on = 0; else if (why == 1) g_mbuf_state = -1; else if (why == 2) g_fmt_supported = 0;
+        else if (why == 3) g_bw = 1000; else if (why == 4) native60 = 1; else g_fg_off = 1;
+        flip_own_tick(); flip_own_tick(); CHECK(calls == 2 && got == rate, "why %d: once, its own rate %d, got %d", why, rate, got);
+        sceVideoOutSetFlipRate_hook(5, 3 - rate); CHECK(got == 3 - rate, "why %d: the game changes it", why);
+        sceVideoOutSetFlipRate_hook(5, 0); flip_own_tick(); CHECK(got == 0, "why %d: every refresh", why);
+        sceVideoOutSetFlipRate_hook(5, rate); CHECK(got == rate, "why %d: and back", why);
+        g_cfg.uncap_auto = 1; flip_own_tick(); CHECK(got == 0, "why %d: Unlock FPS wins", why); g_cfg.uncap_auto = 0; flip_own_tick();
+        g_inject_on = 8; g_mbuf_state = g_fmt_supported = 1; g_bw = 1920; native60 = g_fg_off = 0;
+        flip_own_tick(); CHECK(got == 0, "why %d: the pairs are back", why);
+        g_hooks_installed = 0; flip_own_unload(); CHECK(got == rate, "unload"); int c = calls; flip_own_unload(); flip_own_tick(); CHECK(calls == c, "once");
+    }
+    /* its file is not there: as before; a game that never asked, another mode: no call */
+    start(1, 0, 1); sceVideoOutSetFlipRate_hook(5, 1); g_fg_decided = 1; g_mbuf_state = -1; flip_own_tick(); flip_own_unload(); CHECK(calls == 1 && got == 0, "off");
+    start(1, 0, 1); g_flip_own = g_fg_decided = 1; g_inject_on = 0; flip_own_tick(); flip_own_unload(); CHECK(!calls, "it has not asked");
+    start(1, 0, 1); g_flip_own = g_fg_decided = 1; g_game_flip_rate = 1; g_inject_on = 5; flip_own_tick(); CHECK(!calls, "mode 5");
     printf(bad ? "%d wrong\n" : "all right\n", bad);
     return bad != 0;
 }
@@ -93,4 +119,7 @@ assert r.returncode == 0
 UA = (ROOT / "classic/source/uncap_auto.h").read_text(encoding="utf-8")
 tick = UA[UA.index("static void ua_io_tick(uint64_t now)   //"):]
 assert re.match(r"[^\n]*\r?\n\{\r?\n    ua_flip_tick\(now\);", tick), "before every early return"
+# flip_rate_own: off in every build without its file; at the unload nothing of ours may set the rate after it
+assert '"/flip_rate_own", 0, 0), "flip_rate_own", 1);' in MAIN and '"flip_rate_own"' not in MAIN[MAIN.index("k_beta_on[] = {"):].split(";")[0]
+assert "    g_hooks_installed = 0;\n    flip_own_unload();\n" in MAIN
 print("PASS test_flip_rate_unlock")

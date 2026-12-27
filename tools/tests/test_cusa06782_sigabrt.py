@@ -186,7 +186,7 @@ static long g_low_sub2mb_end = 0;
 static size_t g_gpu_sz = GPU_SZ_BASE;
 static int g_work_garlic = 0;
 
-static volatile uint32_t g_mem_hibernate_count = 0;
+static volatile uint32_t g_mem_hibernate_count = 0, g_lp_pauses = 0;
 static inline void pyr_cache_invalidate(void) {}
 static void *g_pre_gpu = NULL;
 static void *g_pre_work = NULL;
@@ -965,6 +965,7 @@ def run_d5_adapt_tests() -> None:
 #include <stddef.h>
 #include <stdarg.h>
 #include "menu_combo.h"
+#include "other_fg.h"
 
 extern int sscanf(const char *, const char *, ...);
 extern int vsprintf(char *, const char *, va_list);
@@ -1007,7 +1008,7 @@ static int g_tile_override = -1, g_tile_sweep = 0, g_t6_bit_override = -1, g_pos
 static volatile fg_config_t g_cfg;
 static int warm_may(const fg_config_t *c) {{ (void)c; return 0; }}
 static volatile int g_fg_off = 0;
-static volatile uint32_t g_mem_hibernate_count = 0;
+static volatile uint32_t g_mem_hibernate_count = 0, g_lp_pauses = 0;
 static volatile int g_adapt_shave2_failed = 0;
 static volatile int g_adapt_early_crashes = 0;
 static volatile int g_adapt_audio_fix_off = 0, g_adapt_oom_adapt = 0;

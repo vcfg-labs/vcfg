@@ -57,7 +57,9 @@ def main() -> None:
     blk = hook[pos:hook.find("return rd;", pos)]
     assert 'lg("reg_mode=%d deferred: free=0x%zx need=0x%zx\\n"' in blk, "deferral log line missing"
     assert blk.find("deferred: free") < blk.find("reg_early_defer_apply();"), "log before reg_mode changes"
-    for s in ("reg_defer_marker(1,", "g_safe = 1;", "g_mbuf_state = 0;", "HOOK_CONTINUE(sceVideoOutRegisterBuffers"):
+    # the game's own set goes to VideoOut at once, only ours waits. Through vo_register_raw since 27.12: the same call, and once more with the
+    # exact rows when VideoOut refuses rows the game has rounded up
+    for s in ("reg_defer_marker(1,", "g_safe = 1;", "g_mbuf_state = 0;", "int32_t rd = vo_register_raw(handle, startIndex, addresses, bufferNum, attr);"):
         assert s in blk, f"deferral block misses {s}"
     assert "if (g_mbuf_state != 1)" not in blk, "keeps test_real_traces REG_FALLBACK_BLOCK extraction intact"
     assert "reg_defer_marker(0, rd_free" not in hook, "3: marker is not cleared in the hook any more"

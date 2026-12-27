@@ -29,6 +29,8 @@ import time
 
 import numpy as np
 
+import history_files  # noqa: E402
+
 ROOT = pathlib.Path(__file__).resolve().parents[2]
 SRC = ROOT / "classic" / "source"
 CANVAS_DIR = ROOT / "classic" / "canvas"
@@ -866,13 +868,9 @@ def part2_shaders_vs_c2ref(nonvec_dir: pathlib.Path, np_refs: dict, tmpdir: path
 def part3_vq2zf_bitwise(tmpdir: pathlib.Path) -> None:
     t0 = time.monotonic()
     wb_passes = ["pc_l1", "pc_pool", "pc_d1", "pc_d2", "pc_d3", "pc_l5a", "pc_l5"]
-    repo = os.environ.get("VCFG_GIT_DIR", str(ROOT))
 
     def git_show(rel: str) -> str:
-        return subprocess.run(
-            ["git", "-C", repo, "show", f"e82ce57:{rel}"],
-            capture_output=True, text=True, encoding="utf-8", check=True,
-        ).stdout
+        return history_files.text("e82ce57", rel)
 
     def sh_arrays(txt: str) -> dict:
         return {m.group(1): m.group(2) for m in re.finditer(r"static const uint32_t cv_(\w+)\[\] = \{(.*?)\};", txt, re.S)}

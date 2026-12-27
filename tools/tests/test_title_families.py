@@ -96,8 +96,12 @@ HARN = r"""
 #include <string.h>
 #include "title_families.h"
 extern int printf(const char *, ...);
+#ifdef _WIN32
 extern int _snprintf(char *, size_t, const char *, ...);
 #define snprintf _snprintf
+#else
+extern int snprintf(char *, size_t, const char *, ...);  // glibc has no _snprintf; the host shim retargets off _WIN32
+#endif
 extern size_t strlen(const char *);
 extern void exit(int);
 #define ASSERT(c) do { if (!(c)) { printf("ASSERT FAILED line %d: %s\n", __LINE__, #c); exit(1); } } while (0)

@@ -8,6 +8,7 @@ the per-frame dwords of the field log a736bf79 (probe.log, loading 0.8-2.7k dw, 
 """
 from __future__ import annotations
 
+import os
 import pathlib
 import re
 import shutil
@@ -17,7 +18,7 @@ import unittest
 
 ROOT = pathlib.Path(__file__).resolve().parents[2]
 SRC = ROOT / "classic" / "source"
-PROBE = pathlib.Path("/home/pavel/Desktop/ps/logs/server-20261214/reports/beta/a736bf79/x/probe.log")
+PROBE = pathlib.Path(os.environ.get("VCFG_PROBE_LOG", "/no-probe.log"))
 
 
 def read(name: str) -> str:
@@ -187,7 +188,7 @@ class TestLoadGate(unittest.TestCase):
         out = build_and_run(body, stub)
         self.assertEqual(out, ["small=1", "chain_ge=1 on=0", "call_ge=1", "cyc_lt=1", "late_ge=1"])
 
-    @unittest.skipUnless(PROBE.is_file(), "field log a736bf79 not present")
+    @unittest.skipUnless(PROBE.is_file(), "VCFG_PROBE_LOG (a probe.log of a console) is not set")
     def test_replay_a736bf79(self) -> None:
         lines = PROBE.read_text(encoding="utf-8", errors="replace").splitlines()   # untrusted: parsed by strict regexes only
         rx = re.compile(r"^GVP submits per frame \((\d{1,4}) flips in 4 s\):(.*)$")

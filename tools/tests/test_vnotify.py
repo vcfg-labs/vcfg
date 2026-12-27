@@ -105,9 +105,13 @@ int main(void)
         char m[VN_LEN];
         vn_format(m, sizeof(m), VN_INERT_OTHER, 0, 0, "HOLD L3 + R3");
         ASSERT(strcmp(m, "VCFG: FG is off - hold L3 + R3 for the menu") == 0);
+        vn_format(m, sizeof(m), VN_OTHER_FG, 0, 0, "Another FG plugin");
+        ASSERT(!strcmp(m, "VCFG: Another FG plugin is on in this game too - keep only one") && vn_once(VN_OTHER_FG) && !vn_log_only(VN_OTHER_FG) && !vn_fg_kind(VN_OTHER_FG));
         vn_format(m, sizeof(m), VN_NO_MENU, 0, 0, "its frames cannot be drawn on");
         ASSERT(strcmp(m, "VCFG: no menu in this game (its frames cannot be drawn on) - use the launcher") == 0 && vn_utf8_chars(m) <= 80);
         ASSERT(vn_once(VN_NO_MENU));
+        vn_format(m, sizeof(m), VN_NO_MENU, 3, 0, "L1 + R1 + L3 + R3");
+        ASSERT(!strcmp(m, "VCFG: keep L1 + R1 + L3 + R3 held for 3 s to open the menu") && vn_utf8_chars(m) <= 80);
     }
     ASSERT(vn_inert_kind("") == -1);
     ASSERT(vn_inert_kind("INERT: SAFE CANVAS LOWMEM") == VN_INERT_LOWMEM);

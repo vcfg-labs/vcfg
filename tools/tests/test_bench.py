@@ -1,5 +1,6 @@
 import importlib.util
 import json
+import os
 import pathlib
 import struct
 import subprocess
@@ -267,7 +268,7 @@ class BenchmarkTest(unittest.TestCase):
         if env_dir:
             candidates.append(pathlib.Path(env_dir))
         candidates.extend([
-            pathlib.Path('/home/melnikoff/vcfg-pipeline/runtime/research/owner-seq-8baa93b/bench_CUSA08519_00000003d068b20a'),
+            pathlib.Path(os.environ.get('VCFG_RESEARCH_DIR', '/no-research-data'), 'owner-seq-8baa93b/bench_CUSA08519_00000003d068b20a'),
             pathlib.Path(r'C:\vcfg-work\owner-seq-8baa93b\bench_CUSA08519_00000003d068b20a'),
         ])
         owner_seq = next((p for p in candidates if p.is_dir()), None)
@@ -341,7 +342,7 @@ class BenchmarkTest(unittest.TestCase):
 
         # Verify on seq4 (owner-seq4-24d7b38d) if present
         seq4_candidates = [
-            pathlib.Path('/home/melnikoff/vcfg-pipeline/runtime/research/owner-seq4-24d7b38d/bench_CUSA08519_00000003d5a17ab2'),
+            pathlib.Path(os.environ.get('VCFG_RESEARCH_DIR', '/no-research-data'), 'owner-seq4-24d7b38d/bench_CUSA08519_00000003d5a17ab2'),
             pathlib.Path(r'C:\vcfg-work\owner-seq4-24d7b38d\bench_CUSA08519_00000003d5a17ab2'),
         ]
         seq4_dir = next((p for p in seq4_candidates if p.is_dir()), None)

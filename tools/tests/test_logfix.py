@@ -150,6 +150,7 @@ def test_1_ladder_exits_and_60to30(root: pathlib.Path, tmpdir: pathlib.Path) -> 
     ladder_part = ladder_part.replace("alloc_gv_dm_only", "0")   # an allocator that is only passed on
     ladder_part = ladder_part[:ladder_part.index("static void crash_old_snapshot(")]   # crash reports: test_crash_rotate
     native60 = extract_fn(main_c, r"^static inline int native60_blocks_fg\(void\)\n\{")
+    memo_next = "".join(extract_fn(main_c, p) for p in (r"^static const char \*memo_next_name\(void\)\n\{", r"^static void memo_next_notice\([^)]*\)\n\{"))
     has_sr_helper = "ladder_safe_refuse_scan_only" in ladder_part
 
     c_src = f"""
@@ -179,6 +180,8 @@ static int hfr_allows_60fps_fg(void) {{ return 0; }}   /* 60 Hz output */
 static void ss_miss_drop(void) {{}}
 static int classic_memo_res_check(void) {{ return 0; }}
 static int crash_rotate_stale(void) {{ return 0; }}
+#define gfl_setup_enter() 1   /* gf_ladder.h: test_gf_ladder.py */
+#define gfl_setup_leave() ((void)0)
 #define PRO_N_CLS_AUTO 0u
 static const char *fgp_name(int v) {{ (void)v; return "AUTO"; }}
 static int native60_blocks_fg(void);
@@ -299,6 +302,8 @@ static void safe_try_activate(uint32_t h) {{
 
 {native60}
 
+static int g_memo_canvas_next;
+{memo_next}
 {ladder_part}
 
 {vout_fn}
@@ -831,7 +836,7 @@ def _find_wave3_cusa00411(root: pathlib.Path) -> pathlib.Path | None:
         cands.append(pathlib.Path(env) / "profile-CUSA00411-01.38.bin")
     for base in (root, DEFAULT_ROOT, root.parent, DEFAULT_ROOT.parent):
         cands.append(base / "np11" / "speed" / "wave3" / "profile-CUSA00411-01.38.bin")
-    cands.append(pathlib.Path("/home/melnikoff/vcfg-pipeline/runtime/research/np11/speed/wave3/profile-CUSA00411-01.38.bin"))
+    cands.append(pathlib.Path(os.environ.get("VCFG_RESEARCH_DIR", "/no-research-data"), "np11/speed/wave3/profile-CUSA00411-01.38.bin"))
     for p in cands:
         if p.exists():
             return p

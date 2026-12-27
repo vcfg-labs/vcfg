@@ -40,14 +40,14 @@ fn_io_tick = extract_func(MAIN_C, "static void hz_io_tick(uint64_t now)")
 # the stale-marker check runs once per process (a static): one renamed copy of the real function per simulated start
 io_ticks = "\n".join(fn_io_tick.replace("hz_io_tick(", f"hz_io_tick_{k}(") for k in range(6))
 fn_conf_to = extract_func(MAIN_C, "static void hz_confirm_timeout_io(")
-fn_is_conf = extract_func(MAIN_C, "static int hz_is_confirmed(")
+fn_is_conf = extract_func(MAIN_C, "static int hz_is_confirmed(") + "\n" + extract_func(MAIN_C, "static int hz_confirmed_any(")
 fn_conf_save = extract_func(MAIN_C, "static void hz_confirm_save(")
 fn_flush_conf = extract_func(MAIN_C, "static void hz_flush_confirm_save_io(")
 fn_conf_acc = extract_func(MAIN_C, "static void hz_confirm_accept(")
 fn_hz_revert = extract_func(MAIN_C, "static void hz_revert(void)")
 fn_hz_apply = "#define AVS_NOT_OFFERED ((int32_t)0x809a0005)\n" + extract_func(MAIN_C, "static int32_t hz_ask(") + "\n" + extract_func(MAIN_C, "static int hz_apply_mode(")
 assert "#define AVS_NOT_OFFERED ((int32_t)0x809a0005)\n" in MAIN_C
-fn_try = MAIN_C[MAIN_C.index("#define HZ_TRY_US "):MAIN_C.index("static void hz_flush_confirm_save_io(")]
+fn_try = MAIN_C[MAIN_C.index("#define HZ_TRY_US "):MAIN_C.index("static void hz_sync_flip_rate_hw(void)", MAIN_C.index("#define HZ_TRY_US "))]
 defs_hz = "\n".join(re.findall(r"^#define HZ_(?:ASKED|NOT_HERE) .*$", MAIN_C, re.M))
 fn_hz_mon = extract_func(MAIN_C, "static void hz_monitor_step(int live_hz)")
 fn_cfg_save = extract_func(MAIN_C, "static void cfg_save_game_ini(")
@@ -57,7 +57,7 @@ memo_fns = "\n".join([
     extract_func(MAIN_C, "static int classic_memo_res_gt1080(") if "static int classic_memo_res_gt1080(" in MAIN_C else "",
     extract_func(MAIN_C, "static void classic_memo_path("),
     "static int g_memo_retry;\n" + extract_func(MAIN_C, "static int classic_memo_read("),
-    "#define GBM_WHY \"CANVAS GPU BUSY\"\nstatic int g_memo_wait;\nstatic char g_memo_line[192];\n" + "\n".join(extract_func(BUSY_H, "static inline unsigned " + f) for f in ("gbm_wait_first(", "gbm_num(")),   # memo_retry, flag off
+    "#define GBM_WHY \"CANVAS GPU BUSY\"\nstatic int g_memo_wait;\nstatic int g_memo_canvas_next;\nstatic char g_memo_line[192];\n" + "\n".join(extract_func(BUSY_H, "static inline unsigned " + f) for f in ("gbm_wait_first(", "gbm_num(")),   # memo_retry, flag off
     extract_func(MAIN_C, "static void classic_memo_write("),
 ])
 # plugin_load's block that fills g_pro_res_gt1080 before the game registers its buffers
@@ -97,7 +97,20 @@ TEST_C = r'''
 #include <string.h>
 #include <stdarg.h>
 #include <fcntl.h>
+#ifdef _WIN32
 #include <io.h>
+#else
+#include <unistd.h>
+#define _O_WRONLY O_WRONLY
+#define _O_RDONLY O_RDONLY
+#define _O_CREAT O_CREAT
+#define _O_TRUNC O_TRUNC
+#define _O_BINARY 0
+#define _open open
+#define _read read
+#define _write write
+#define _close close
+#endif
 #include "vo_mode_hfr.h"
 
 #define ASSERT(c) do { if (!(c)) { printf("FAIL line %d: %s\n", __LINE__, #c); return 1; } } while (0)
@@ -159,6 +172,7 @@ typedef struct {
     int fps_lock, force_fg, below30, shallow_queue, menu_hold_ms, menu_opacity, overlay;
     uint32_t menu_combo;
     int pro_try, fg_path, fg_ver, target_hz, fg_mult, cv_gv, overlay_only, audio_fix_ini, audio_fix;
+    int post_only;
 } fg_config_t;
 static fg_config_t g_cfg, g_menu_edit;
 
@@ -339,8 +353,8 @@ static void lg(const char *fmt, ...) {
 
 ''' + "\n".join([
     fn_fnv, fn_priv_enter, fn_priv_leave, fn_live_clear, fn_live_write, fn_live_read, fn_init_edid,
-    defs_hz, fn_is_conf, fn_conf_save, fn_try, fn_flush_conf, fn_conf_acc,
-    fn_hz_revert, fn_hz_apply, fn_conf_to, fn_hz_mon, c236_code, io_ticks, memo_fns, fn_pro_hi, fn_cfg_save, fn_med3, hfr60_core, fn_launcher_rec,
+    defs_hz, fn_is_conf, fn_conf_save, fn_try, fn_conf_acc,
+    fn_hz_revert, fn_hz_apply, fn_conf_to, fn_flush_conf, fn_hz_mon, c236_code, io_ticks, memo_fns, fn_pro_hi, fn_cfg_save, fn_med3, hfr60_core, fn_launcher_rec,
 ]) + r'''
 
 static void write_hz_live_file(const VoHzLiveFile *hlf) {
@@ -1007,7 +1021,14 @@ static void fresh(void) {
 static int case_a_start_asks_only_what_it_knows(void) {
     sceKernelUnlink(LOG_DIR "/hz_confirmed.ini"); sceKernelUnlink(LOG_DIR "/hz_live"); sceKernelUnlink(LOG_DIR "/hz_try");
 #define TICK() hz_io_tick_5(g_mock_now)
-    fresh(); TICK(); ASSERT(!g_mock_chg3_flags[0] && g_out_hz == 60 && g_hz_last_err == HZ_NOT_HERE && !strcmp(g_osd_toast, "NEW DISPLAY: NOT 120 HZ YET"));   /* never kept here */
+    /* kept nowhere: said, and nothing is asked of the system for it, neither the display's name nor credentials (a console that went off, 2026-12-25) */
+    g_mock_jb_calls = 0; fresh(); for (int i = 0; i < 20; i++) { TICK(); g_mock_now += 1000000ull; }
+    ASSERT(!g_mock_chg3_flags[0] && g_out_hz == 60 && g_hz_last_err == HZ_NOT_HERE && !g_hz_apply_req && !strcmp(g_osd_toast, "120 HZ: PICK IT IN GAME MENU"));
+    ASSERT(!g_mock_edid_calls && !g_mock_jb_calls);
+    hz_confirm_save(0xcafebabeu, 100); fresh(); TICK(); ASSERT(!g_mock_edid_calls && !g_mock_jb_calls);        /* another rate */
+    hz_confirm_save(0xcafebabeu, 120); fresh(); TICK();                                    /* on another display: this one is asked, and it is not the one */
+    ASSERT(!g_mock_chg3_flags[0] && g_out_hz == 60 && g_hz_last_err == HZ_NOT_HERE && !strcmp(g_osd_toast, "NEW DISPLAY: NOT 120 HZ YET") && g_mock_edid_calls);
+    sceKernelUnlink(LOG_DIR "/hz_confirmed.ini"); fresh(); TICK();
     g_hz_apply_req = 1; TICK(); ASSERT(!g_mock_chg3_flags[0]);                          /* another row */
     g_hz_apply_req = HZ_ASKED | 1; TICK(); ASSERT(!strcmp(g_mock_chg3_flags, "0") && g_out_hz == 120 && g_hz_confirm_until && !g_hz_last_err);   /* the player: asked, with the question */
     const uint32_t crc = g_edid_crc; g_hz_confirm_until = 0; hz_confirm_save(crc, 120);
@@ -1071,13 +1092,26 @@ static int case_a_start_asks_only_what_it_knows(void) {
     g_mock_edid_rc = 0; g_hz_has_saved = 0; g_hz_confirm_until = 0;
     /* kept by hand while the display had no name yet (seen on a console: confirm=1 edid=00000000): noted when it has one, so the next start knows it */
     sceKernelUnlink(LOG_DIR "/hz_try"); sceKernelUnlink(LOG_DIR "/hz_confirmed.ini"); fresh(); g_mock_edid_rc = -1; g_hz_apply_req = HZ_ASKED; TICK();
-    ASSERT(g_out_hz == 120 && g_hz_confirm_until && !g_edid_crc); hz_confirm_accept(g_mock_now); TICK(); ASSERT(!hz_is_confirmed(crc, 120));
+    ASSERT(g_out_hz == 120 && g_hz_confirm_until && !g_edid_crc); hz_confirm_accept(g_mock_now); ASSERT(g_hz_confirm_until); g_mock_now += 1600000ull; hz_confirm_accept(g_mock_now); TICK(); ASSERT(!hz_is_confirmed(crc, 120));
     for (int i = 0; i < 5; i++) { g_mock_now += 1000000ull; TICK(); } g_mock_edid_calls = 0; TICK(); ASSERT(!g_mock_edid_calls && g_hz_confirm_save_req == 120);   /* once a second */
     g_mock_edid_rc = 0; g_mock_now += 1000000ull; TICK(); ASSERT(hz_is_confirmed(crc, 120) && !g_hz_confirm_save_req && g_out_hz == 120);
     fresh(); TICK(); ASSERT(g_out_hz == 120 && !g_hz_confirm_until);
-    sceKernelUnlink(LOG_DIR "/hz_confirmed.ini"); fresh(); g_mock_edid_rc = -1; g_hz_apply_req = HZ_ASKED; TICK(); hz_confirm_accept(g_mock_now);
+    sceKernelUnlink(LOG_DIR "/hz_confirmed.ini"); fresh(); g_mock_edid_rc = -1; g_hz_apply_req = HZ_ASKED; TICK(); g_mock_now += 1600000ull; hz_confirm_accept(g_mock_now);
     for (int i = 0; i < 100; i++) { g_mock_now += 1000000ull; TICK(); } ASSERT(!g_hz_confirm_save_req);                  /* it never says: not for ever */
     g_mock_edid_rc = 0; hz_confirm_save(crc, 120); g_hz_has_saved = 0;
+    /* PS and back while the question is open: the console went to 60 by itself, then X (console 3d014caf). Nothing is kept, on either way to the disk */
+    for (int save = 0; save < 2; save++) {
+        sceKernelUnlink(LOG_DIR "/hz_try"); sceKernelUnlink(LOG_DIR "/hz_confirmed.ini"); sceKernelUnlink(LOG_DIR "/config-CUSA00001.ini");
+        fresh(); g_hz_apply_req = HZ_ASKED; TICK(); ASSERT(g_out_hz == 120 && g_hz_confirm_until);
+        g_mock_query_hz = 60; g_mock_now += 5000000ull; TICK(); ASSERT(g_hz_confirm_until);
+        hz_confirm_accept(g_mock_now); if (save) cfg_save_game_ini(); else TICK();
+        ASSERT(!hz_is_confirmed(crc, 120) && !g_hz_confirm_save_req && g_out_hz == 60 && g_cfg.target_hz == 60 && g_cfg_save_req);
+        cfg_save_game_ini(); { char b[2048] = {0}; FILE *f = fopen(LOG_DIR "/config-CUSA00001.ini", "rb"); ASSERT(f); (void)!fread(b, 1, sizeof(b) - 1, f); fclose(f); ASSERT(strstr(b, "target_hz = 60")); }
+        /* asked again, and the display stays with it: kept */
+        g_cfg.target_hz = 120; g_hz_apply_req = HZ_ASKED; g_mock_now += 1000000ull; TICK(); ASSERT(g_out_hz == 120 && g_hz_confirm_until);
+        g_mock_now += 5000000ull; hz_confirm_accept(g_mock_now); TICK(); ASSERT(hz_is_confirmed(crc, 120) && g_out_hz == 120);
+    }
+    g_cfg_save_req = 0;
     /* nothing can be read from the output: nothing is asked, not even the EDID, until it can */
     sceKernelUnlink(LOG_DIR "/hz_try"); fresh(); g_mock_query_hz = -1; g_mock_getcur_calls = 0;
     for (int i = 0; i < 100; i++) { g_mock_now += 100000ull; TICK(); }

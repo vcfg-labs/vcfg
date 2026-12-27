@@ -55,7 +55,7 @@
 
 **Current release: [v2.37](https://github.com/vcfg-labs/vcfg/releases/tag/v2.37).** For install and update details, read the release notes of the version you install.
 
-**Test version: [v2.38-beta1](https://github.com/vcfg-labs/vcfg/releases/tag/v2.38-beta1).** This branch holds its code.
+**Test version: [v2.38-beta3](https://github.com/vcfg-labs/vcfg/releases/tag/v2.38-beta3).** This branch holds its code.
 
 ## What VCFG does
 
@@ -98,7 +98,16 @@ To remove VCFG, see [Turn off or remove VCFG](#turn-off-or-remove-vcfg).
 - Some options show what they do right now: **ACTIVE**, **READY**, **INERT** or **LIMITED**. The header gives the reason for the selected row.
 - `probe.log` gets an `options effective:` line at start, at each change and when a state changes.
 
-## New in v2.38-beta1 (test version)
+## New in v2.38 (test version)
+
+New in beta3:
+
+- **No X needed in the menu**: the refresh rate and Render scale apply by themselves about a second after you stop on a value.
+- **FG path per game**: AUTO, NEW or CLASSIC for each game in the VCFG app, tab 01 GAMES.
+- **Sharpening and anti-aliasing without frame generation**: VCFG app, 03 OVERLAY > With FG off > SHARPEN.
+- **More games can get generated frames**: games that send 24 to 192 command buffers per frame, and games whose only usable memory lies behind their own display buffers.
+
+Since beta1:
 
 - **120 Hz output**: on a display that takes 1080p at 120 Hz, a game of 30 to 60 fps gets one, two or three generated frames per real one (x2, x3, x4, Auto). 60 Hz works as before.
 - **The neural path (L3) is the standard** where it can run. Other games use the 2.37 engine by themselves.
@@ -120,6 +129,7 @@ Not finished: x3 / x4 do not fit into every game's memory; Render scale needs a 
 - **Plugin updates from the app.** They are installed only after you confirm. You can restore the previous version.
 
 To update, install **VCFG_v2.37.pkg** from [the release](https://github.com/vcfg-labs/vcfg/releases/tag/v2.37), start VCFG from the home screen, then fully restart the game.
+If the installer says "Package already installed", delete the VCFG app from the home screen first. Your settings are stored outside the app.
 Keep only one VCFG plugin active.
 
 FG stays off for **CUSA10237** and **CUSA19035**. They are not supported at the moment.
@@ -208,12 +218,16 @@ To use FG anyway, turn on **Force FG** in the in-game menu. The game is then pac
 
 ### I only want the FPS counter
 
-There is no FPS-counter-only mode yet. It is on our list.
+In the app, open tab **03 OVERLAY** and set **With FG off** to **OVERLAY ONLY**. VCFG then stays in your games when FG is off for them, shows the counter and generates nothing.
 
-When you switch FG off for a game in the app, VCFG is not loaded for that game, so there is no overlay either.
-In a game that works with VCFG, you can switch FG off in the in-game menu (**L3+R3**) and keep the overlay on.
+With **NO PLUGIN** (the default), a game with FG off runs without VCFG, so there is no overlay either.
+In a game that works with VCFG, you can also switch FG off in the in-game menu (**L3+R3**) and keep the overlay on.
 
 For a simple FPS counter without frame generation, use the one in GoldHEN 2.3 or newer: **Settings → ★ GoldHEN ★ → Game Overlay**. It works without VCFG.
+
+### I only want sharpening or anti-aliasing
+
+In the app, open tab **03 OVERLAY** and set **With FG off** to **SHARPEN**. A game with FG off then gets **Sharpness** and **Anti-aliasing**, with no generated frames and at its own frame rate. The settings can be changed in the in-game menu. A frame that cannot be sharpened is shown unchanged.
 
 ### I see smearing around fast objects
 

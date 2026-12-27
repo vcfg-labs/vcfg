@@ -111,6 +111,7 @@ static long sceKernelWrite(int fd, const void *b, size_t n)
 }
 static int sceKernelClose(int fd) { g_fd[fd - 3].f = 0; return 0; }
 static int sceKernelFsync(int fd) { F *f = &g_fs[g_fd[fd - 3].f - 1]; if (gone()) return -1; memcpy(f->disk, f->data, sizeof(f->disk)); f->dn = f->n; return 0; }
+static int sceKernelUsleep(unsigned us) { (void)us; return 0; }   /* rm_lock: one thread here, so nobody holds it */
 static int sceKernelMkdir(const char *p, int m) { return 0; }
 static int sceKernelUnlink(const char *p) { F *f = fs_find(p); if (!f || gone()) return -1; f->used = 0; return 0; }
 static int sceKernelRename(const char *a, const char *b) { F *f = fs_find(a), *o = fs_find(b); if (!f || gone()) return -1; if (o) o->used = 0; snprintf(f->path, 96, "%s", b); return 0; }
