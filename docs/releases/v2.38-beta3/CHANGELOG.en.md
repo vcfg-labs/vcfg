@@ -31,7 +31,7 @@ Frame generation could not start before in CUSA57220, CUSA28261, CUSA33151, CUSA
 - Crashes in CUSA08809 and CUSA08034 are not explained yet either.
 - x3 / x4 do not fit into every game's memory.
 - Render scale needs a restart in most games.
-- Render scale on a PS4 Pro: the sizes in the menu are different now for 1440p and 1800p games. Please check your choice.
+- Render scale on a PS4 Pro: the sizes in the menu are different now for 1440p and 1800p games. Please check your choice. The first time you use it in a game, play until a 3D scene is on the screen so VCFG can note the game's size, then restart the game once more: the size changes only after that.
 - In 1440p games on a PS4 Pro the FPS lock may crash the game right after its start (seen in CUSA10249, cause not proven).
 - Games with more than 22 command buffers per frame have no sharpening, and no frame generation together with upscaling.
 - 4K with L3 on PS4 Pro is not possible yet.
