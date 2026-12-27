@@ -423,6 +423,9 @@ static uint64_t g_buf[16];
 static int g_mbase = 0, g_nmid = 0, g_pcopy_avail = 0, g_pcopy_k = 1;
 static int32_t g_ext_attr_slot = -1;
 static int g_ext_nm = 0;
+static int g_pr_short = 0;   /* pro reserve: test_canvas_reserve */
+static void pr_on_refuse(int fits) {{ (void)fits; }}
+#define PRE_FLOOR_PRO 0xA00000u
 static size_t g_ext_one = 0;
 static uint32_t g_late_w, g_late_h, g_late_pitch;
 static void *g_ext_va[8];
@@ -1658,6 +1661,7 @@ static size_t dm_avail_range(long s, long e, size_t align, off_t *start_out) {{
 static void claim_late_pre_mem_8mb(long s, long e) {{ (void)s; (void)e; }}
 static int reserve8_no_use(size_t dm_sz) {{ (void)dm_sz; return 0; }}
 static int yield_early_dm_in_range(long s, long e, size_t a) {{ (void)s; (void)e; (void)a; return 0; }}
+static size_t g_pre_floor = 0x800000u;
 static int relocate_early_mem_outside(long s, long e) {{ (void)s; (void)e; return 0; }}
 static void shrink_early_mem_to(size_t keep) {{ (void)keep; }}
 static void a10249_log_budget(const char *t) {{ (void)t; }}

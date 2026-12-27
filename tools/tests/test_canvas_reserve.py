@@ -10,7 +10,9 @@ canvas off it (CV_BOOT_RESERVE), as CUSA05571 always gets it. A small model of s
     report to .prev: it is found there;
  4. where it has worked: a crash of a render size on trial, a single crash, a start with FG PATH CLASSIC cost nothing; two crashes in a row end it;
  5. the crash of the session that has only learned it is not held against it; while something else is on trial it waits, three starts at most;
- 6. off with scanout_share off and on a PS4 Pro; a power cut or a full disk leaves no half memo that counts.
+ 6. off with scanout_share off and on a PS4 Pro; a power cut or a full disk leaves no half memo that counts;
+ 7. a PS4 Pro on the classic path learns another lesson with the same file: refused at frame 120 because the 8 MB the valve had left of the display reserve hold no
+    tiled picture (0x900000), the next start leaves 10 MB (g_pre_floor). The same trial, and 8 MB again when it ends badly.
 The wiring: the refusal of frame 120, the late start of a 60 fps game, the hook's answer, the order in plugin_load, RETRY in the launcher.
 """
 import json
@@ -45,6 +47,8 @@ C = r"""
 #include <stddef.h>
 #define LOG_DIR "/data"
 #define CV_BOOT_RESERVE 0x2000000u
+#define PRE_FLOOR_PRO 0xA00000u
+static size_t g_pre_floor;
 static const char *g_ver = "2.38"; 
 #define VCFG_TRACE_VERSION g_ver
 static char g_title_id[16] = "CUSA00001";
@@ -84,7 +88,7 @@ static uint64_t now;
 static int start(int game, int how)              /* 1 = the canvas ran */
 {
     /* plugin_load: a new process */
-    memset(&g_cr, 0, sizeof(g_cr)); g_cr_may = g_cr_over = g_cv_res_memo = g_cr_trying = g_rm_blamed = 0; g_avail_reserve_n = g_cv_boot_reserve_n = g_flips = 0;
+    memset(&g_cr, 0, sizeof(g_cr)); g_pre_floor = 0x800000u; g_pr_short = g_cr_pro = 0; g_cr_may = g_cr_over = g_cv_res_memo = g_cr_trying = g_rm_blamed = 0; g_avail_reserve_n = g_cv_boot_reserve_n = g_flips = 0;
     if (trying == 2) { rm_blame(); g_rm_blamed = 1; marker = 0; trying = 0; }        /* the last start died of its render size */
     g_rm_trying = trying;
     blamed = 0; cr_last_start(); if (blamed) marker = 0;
@@ -108,6 +112,23 @@ static int start(int game, int how)              /* 1 = the canvas ran */
     if (how == LATE) { report = ++stamp; if (trying) trying = 2; }
     return ran;
 }
+/* a Pro on the classic path. need: the picture's bytes; fits: 10 MB hold one of the title's pictures. 1 = it has display memory at frame 120 */
+static int pro_start(size_t need, int how, int canvas, int passive)
+{
+    memset(&g_cr, 0, sizeof(g_cr)); g_pre_floor = 0x800000u; g_pr_short = g_cr_may = g_cr_over = g_cv_res_memo = g_cr_trying = g_rm_blamed = g_rm_trying = 0; g_flips = 0;
+    g_is_neo = 1; cr_last_start(); g_cr_may = g_cr_pro = !passive; g_canvas_mode = canvas; cr_boot();
+    if (how == CRASH) { report = ++stamp; return 0; }
+    if (how == QUIT) return 0;
+    g_flips = 120;
+    const int ran = g_pre_floor >= need;
+    if (!ran) { if (g_pre_floor < PRE_FLOOR_PRO) g_pr_short = 1; pr_on_refuse(need <= PRE_FLOOR_PRO); }
+    io_begins();
+    if (report) { before = report; report = 0; }
+    for (int i = 0; i < (how == SHORT ? 40 : 100); i++) { now += 1000000; g_flips += 60; cr_io(now); }
+    if (how == LATE) report = ++stamp;
+    return ran;
+}
+#define P(how) pro_start(0x900000u, how, 0, 0)
 static void retry(void) { safe = marker = classic = 0; if (report) before = report; report = 0; F *f = find("/data/canvres-CUSA00001.lost"); if (f) f->on = 0; }
 static void clean(void) { memset(fs, 0, sizeof(fs)); classic = trying = path_classic = safe = marker = full = 0; report = before = 0; g_ver = "2.38"; g_ss_enabled = 1; g_is_neo = 0; g_ua_trying = 0; }
 static CrMemo memo(void) { CrMemo m; cr_load(&m); return m; }
@@ -158,6 +179,21 @@ int main(void)
     clean(); start(OBEYS, PLAYED); full = 1; start(OBEYS, PLAYED); CHECK(!g_cv_res_memo && cr_read(), "no mark, no change"); full = 0; CHECK(start(OBEYS, PLAYED), "the disk has room again");
     works(); full = 1; start(OBEYS, PLAYED); CHECK(memo().ok, "a full disk keeps the old memo"); full = 0;
     clean(); g_canvas_mode = 1; g_avail_reserve_n = 1; g_cv_res_memo = 0; CHECK(!cr_on_refuse("CANVAS FORMAT") && !cr_on_refuse(0) && !cr_read(), "another reason is no lesson");
+    /* a Pro, classic */
+    clean(); CHECK(!P(PLAYED) && g_pre_floor == 0x800000u && cr_read(), "pro: the refused start learns");
+    CHECK(P(PLAYED) && g_pre_floor == 0xA00000u && g_cr_trying == 0 && memo().ok, "pro: 10 MB, a minute of frames"); CHECK(P(PLAYED) && P(PLAYED), "pro: for good");
+    P(LATE); CHECK(P(LATE) && memo().ok, "pro: one crash where it worked"); CHECK(!P(PLAYED) && g_pre_floor == 0x800000u && cr_lost_read(), "pro: two in a row: 8 MB");
+    clean(); P(PLAYED); P(CRASH); CHECK(g_pre_floor == 0xA00000u && g_cr_trying, "pro: on trial");
+    CHECK(!P(PLAYED) && g_pre_floor == 0x800000u && !cr_read() && cr_lost_read(), "pro: a crash at start: 8 MB by itself"); P(PLAYED); CHECK(g_pre_floor == 0x800000u && !cr_read(), "pro: and not learned again");
+    retry(); P(PLAYED); CHECK(cr_read() && P(PLAYED), "pro: RETRY allows it again");
+    clean(); P(PLAYED); P(QUIT); P(QUIT); P(PLAYED); CHECK(g_pre_floor == 0x800000u && cr_lost_read(), "pro: two silent ends");
+    clean(); P(PLAYED); for (int i = 0; i < 4; i++) CHECK(P(SHORT), "pro: short %d", i); CHECK(!P(PLAYED) && cr_lost_read(), "pro: four short ones");
+    clean(); pro_start(0xC00000u, PLAYED, 0, 0); CHECK(!cr_read(), "pro: 10 MB would not hold the picture");
+    clean(); g_cr_pro = 1; g_canvas_mode = g_cv_res_memo = g_pr_short = 0; g_is_neo = 1; pr_on_refuse(1); CHECK(!cr_read(), "pro: no reserve was given back as too small");
+    clean(); P(PLAYED); pro_start(0xC00000u, PLAYED, 0, 0); CHECK(!cr_read() && cr_lost_read(), "pro: refused with 10 MB too");
+    clean(); P(PLAYED); pro_start(0x900000u, PLAYED, 0, 1); CHECK(g_pre_floor == 0x800000u && cr_read(), "pro: a passive start does without");
+    clean(); P(PLAYED); pro_start(0x800000u, PLAYED, 1, 0); CHECK(g_pre_floor == 0x800000u && cr_read(), "pro: nor a canvas start");
+    works(); CHECK(g_pre_floor == 0x800000u, "a base PS4 keeps 8 MB"); g_canvas_mode = 0; g_pr_short = 1; g_cv_res_memo = 0; clean(); g_pr_short = 1; pr_on_refuse(1); CHECK(!cr_read(), "nor does its classic path learn");
     printf("%d failures\n", bad);
     return bad != 0;
 }
@@ -184,7 +220,9 @@ for name, a, b in (("ever", "return had ? CR_DROP :", "return had ? CR_NONE :"),
                    ("worked", "    if (m->ok) {", "    if (0) {"), ("blame", "if (tried && !g_rm_blamed && (crash || !seen)) rm_blame();", ""), ("open", "|| !g_cr.open) return;", ") return;"),
                    ("other", "(g_rm_trying || g_ua_trying)", "0"), ("waits", "m.waits < CR_WAITS && ", ""), ("mark", "if (!cr_save(&m)) { STAGE", "cr_save(&m); if (0) { STAGE"),
                    ("sig", "m.crash = cr_sig();", ""), ("menu", "    g_cr.open = !on;\n", ""), ("newer", "(uint32_t)sig > (uint32_t)g_cr.crash", "sig && sig != g_cr.crash"), ("prev", "for (int i = 0; i < 2; i++) {\n        char p[64];", "for (int i = 0; i < 1; i++) {\n        char p[64];"),
-                   ("whole", "kept && w == n && sceKernelRename", "kept && sceKernelRename"), ("reason", 'why && strstr(why, "LOWMEM") != NULL', "1"), ("path", "if (!g_cr_may || ", "if ("),
+                   ("whole", "kept && w == n && sceKernelRename", "kept && sceKernelRename"), ("reason", 'why && strstr(why, "LOWMEM") != NULL', "1"), ("path", "!g_cr_may || !g_canvas_mode ||", "!g_canvas_mode ||"), ("pro_passive", "!g_cr_pro || g_canvas_mode", "g_canvas_mode"), ("pro_canvas", "!g_cr_pro || g_canvas_mode", "!g_cr_pro"),
+                   ("pro_base", "g_is_neo > 0 && !g_canvas_mode, 1", "!g_canvas_mode, 1"), ("pro_short", "g_pr_short && fits", "fits"), ("pro_fits", "g_pr_short && fits", "g_pr_short"),
+                   ("pro_floor", "    if (pro) g_pre_floor = PRE_FLOOR_PRO;\n", ""),
                    ("sure", "g_cr = (CrMemo){ .ok = 1,", "g_cr = (CrMemo){ .ok = 0,"), ("stop", "if (n < CR_FLIPS_S) t0 = now;", ""), ("pro", "g_ss_enabled && g_canvas_mode && g_is_neo <= 0", "g_ss_enabled && g_canvas_mode")):
     assert CORE.count(a) == 1, name
     rc, out = run("m_" + name, CORE.replace(a, b))
@@ -192,6 +230,9 @@ for name, a, b in (("ever", "return had ? CR_DROP :", "return had ? CR_NONE :"),
         print(f"FAIL: the copy without \"{name}\" gives {rc}\n{out[-300:]}")
         fail = True
 for ok, what in (
+        ("            g_cr_pro = !ss_passive && g_is_neo > 0;\n" in MAIN and MAIN.index("g_cr_pro = !ss_passive") < MAIN.index("    cr_boot(); "), "a Pro start that is not passive"),
+        (MAIN.count("if (g_pre_size < PRE_FLOOR_PRO) g_pr_short = 1;\n") == 2 and MAIN.count("        pr_on_refuse(one <= PRE_FLOOR_PRO || ") == 1, "both releases of a small reserve, one refusal"),
+        ("static size_t g_pre_floor = 0x800000u;\n" in HOOKS and MAIN.count("g_pre_floor = ") + HOOKS.count("g_pre_floor = ") == 1, "only cr_boot raises the floor"),
         ('return g_canvas_mode && (g_cv_res_memo || VCFG_TITLE_IS(g_title_id, "CUSA05571"));' in HOOKS, "the hook's answer"),
         ("if (st != SS_WRITE_EARLY && cr_on_refuse(why)) return g_ss_refused = 1;" in fn(MAIN, "static int ss_on_refuse("), "frame 120, behind the 8 MB lesson"),
         ("if (cr_on_refuse(g_cv_fail_tag)) return 1;" in fn(MAIN, "static int late60_fallback_write("), "a 60 fps game that starts late"),
