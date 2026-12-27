@@ -148,7 +148,7 @@ static const Supported *sup_for_title(const char *id)
     for (int i = 0; i < NSUP; i++) if (!strcmp(fam, k_sup[i].id)) return &k_sup[i];
     return NULL;
 }
-#define MAPMAX 1024  // plugins.ini sections we manage: the verified table + regional aliases + every game in the list (App.games)
+#define MAPMAX 2048  // plugins.ini sections we manage: the verified table + regional aliases + every game in the list (App.games)
 #define ENGFILE CFGDIR "/vcfg_engines.ini"   // the player's engine choice per game: CUSAxxxxx=<SEL_*>, AUTO not written
 #define BUFFILE CFGDIR "/vcfg_buffers.ini"   // the player's buffer mode choice per game: CUSAxxxxx=<BUF_*>, AUTO not written
 static const char *prx_of(int engine)
@@ -350,15 +350,26 @@ static void load_meta(Game *g)
         snprintf(p, sizeof(p), "%s/user/patch/%s/sce_sys/param.sfo", k_roots[r], g->id);
         if ((b = read_all(p, &n))) { sfo_str(b, n, "APP_VER", g->version, sizeof(g->version)); free(b); break; }
     }
-    for (int r = 0; r < NROOT && !g->icon; r++) {
-        for (int t = 0; t < (int)(sizeof(k_icon_tpl) / sizeof(k_icon_tpl[0])) && !g->icon; t++) {
+    int no_room = 0;   // an icon file exists, but the icons already take all the memory they may
+    for (int r = 0; r < NROOT && !g->icon && !no_room; r++) {
+        for (int t = 0; t < (int)(sizeof(k_icon_tpl) / sizeof(k_icon_tpl[0])) && !g->icon && !no_room; t++) {
             if (r && strstr(k_icon_tpl[t], "system_data")) continue;     // internal only
             snprintf(p, sizeof(p), k_icon_tpl[t], k_roots[r], g->id);
+            if (!icon_room(icon_held)) {   // the file still says that the game is installed
+                FILE *f = fopen(p, "rb");
+                if (f) { fclose(f); g->installed = no_room = 1; }
+                continue;
+            }
             int w, h, ch; unsigned char *img = stbi_load(p, &w, &h, &ch, 4);
-            if (img) { img = icon_fit(img, &w, &h, icon_side(icon_held)); icon_held += (size_t)w * h * 4; g->icon = img; g->iw = w; g->ih = h; g->installed = 1; vlog("game %s icon from %s\n", g->id, p); }
+            if (!img) continue;
+            g->installed = 1;
+            g->icon = icon_take(img, &w, &h, &icon_held);
+            if (g->icon) { g->iw = w; g->ih = h; vlog("game %s icon from %s\n", g->id, p); }
+            else no_room = 1;
         }
     }
-    if (!g->icon) {   // no picture anywhere: record the folder layout for the log (load_meta runs once per title)
+    if (no_room) vlog("game %s icon left out: %zu MB of icons held\n", g->id, icon_held >> 20);
+    else if (!g->icon) {   // no picture anywhere: record the folder layout for the log (load_meta runs once per title)
         for (int r = 0; r < NROOT; r++) {
             char d[160];
             snprintf(d, sizeof(d), "%s/user", k_roots[r]); vlog_dir(d);
@@ -3554,11 +3565,11 @@ static void do_report(App *a)
         char p[96]; size_t n = 0; snprintf(p, sizeof(p), PLUG "%s", k_files[i]);
         unsigned char *d = read_all(p, &n); bprintf(&r, "%s %s %zu bytes\n", p, d ? "present" : "MISSING", n); free(d);
     }
-    bfile(&r, "plugins.ini", INI, 64u << 10);
+    bfile(&r, "plugins.ini", INI, 128u << 10);
     bfile(&r, "launcher settings", CFGDIR "/vcfg_launcher.ini", 8u << 10);
     bfile(&r, "new engine settings", CFGDIR "/vcfg.ini", 8u << 10);
-    bfile(&r, "engine choice per game", ENGFILE, 8u << 10);
-    bfile(&r, "buffer choice per game", BUFFILE, 8u << 10);
+    bfile(&r, "engine choice per game", ENGFILE, 16u << 10);
+    bfile(&r, "buffer choice per game", BUFFILE, 16u << 10);
     for (int i = 0; i < a->ngames; i++) {
         char p[96]; snprintf(p, sizeof(p), CFGDIR "/config-%s.ini", a->games[i].id);
         if (file_exists(p)) bfile(&r, "game settings", p, 8u << 10);
@@ -4661,9 +4672,9 @@ static void upd_health_check(App *a)
     VcfgUpdateEnv env = upd_make_env(a);
     VcfgUpdInfo info;
     if (!vcfg_update_get_info(&env, &info) || !info.is_updated || !info.can_rollback) return;
-    const char *ids[256];
+    static const char *ids[sizeof(a->games) / sizeof(a->games[0])];
     int n = 0;
-    for (int i = 0; i < a->ngames && n < 256; i++) if (a->games[i].installed) ids[n++] = a->games[i].id;
+    for (int i = 0; i < a->ngames; i++) if (a->games[i].installed) ids[n++] = a->games[i].id;
     VcfgUpdHealth h;
     if (!vcfg_update_health(CFGDIR, info.installed_ver, ids, n, &h)) return;
     snprintf(g_upd_health_key, sizeof(g_upd_health_key), "%s %s", info.installed_ver, h.first_bad);

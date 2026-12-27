@@ -156,7 +156,7 @@ class Game(ctypes.Structure):
 
 class App(ctypes.Structure):
     _fields_ = [
-        ("games", Game * 512),
+        ("games", Game * 1024),
         ("ngames", ctypes.c_int),
         ("tab", ctypes.c_int),
         ("sel", ctypes.c_int),
@@ -471,8 +471,12 @@ static int sceKernelMkdir(const char *path, int mode)
 
 static unsigned char *stbi_load(const char *p, int *w, int *h, int *ch, int req)
 {{
-    (void)p; (void)w; (void)h; (void)ch; (void)req;
-    return NULL;
+    (void)ch; (void)req;   // any file is a 512x512 picture
+    FILE *f = test_fopen(p, "rb");
+    if (!f) return NULL;
+    fclose(f);
+    *w = *h = 512;
+    return calloc(512 * 512, 4);
 }}
 
 typedef struct {{
@@ -793,6 +797,7 @@ HARNESS_EXPORT int harness_add_game(App *a, const char *id, int experimental)
 HARNESS_EXPORT void harness_refresh_dev_status(Game *g) {{ refresh_dev_status(g); }}
 HARNESS_EXPORT int  harness_install_key(App *a, uint32_t b) {{ a->tab = TAB_INSTALL; return app_input(a, b); }}
 HARNESS_EXPORT int  harness_key(App *a, uint32_t b) {{ return app_input(a, b); }}
+HARNESS_EXPORT void harness_load_meta(Game *g) {{ load_meta(g); }}
 HARNESS_EXPORT void harness_load_settings(App *a) {{ load_settings(a); }}
 HARNESS_EXPORT void harness_save_settings(App *a) {{ save_settings(a); }}
 HARNESS_EXPORT void harness_do_apply_advice(App *a) {{ do_apply_advice(a); }}
@@ -851,6 +856,8 @@ class LauncherHarness:
         self.lib.harness_add_game.restype = ctypes.c_int
         self.lib.harness_refresh_dev_status.argtypes = [ctypes.POINTER(Game)]
         self.lib.harness_refresh_dev_status.restype = None
+        self.lib.harness_load_meta.argtypes = [ctypes.POINTER(Game)]
+        self.lib.harness_load_meta.restype = None
         self.lib.harness_load_settings.argtypes = [ctypes.POINTER(App)]
         self.lib.harness_load_settings.restype = None
         self.lib.harness_key.argtypes = [ctypes.POINTER(App), ctypes.c_uint32]
@@ -2188,7 +2195,7 @@ def test_plugins_ini_unmap_is_logged_and_undetected_titles_kept(h: LauncherHarne
             assert "plugins.ini: CUSA70001 KEPT, plugin lines truncated\n" in h.lib.harness_ini_events().decode("utf-8")
 
             # more events than the buffer holds: one marker at the end
-            big = "".join(f"[CUSA{80000 + i:05d}]\n{P}vcfg16.prx\n" for i in range(1500))
+            big = "".join(f"[CUSA{80000 + i:05d}]\n{P}vcfg16.prx\n" for i in range(3500))
             h.ini_update(sb.app, big, 1)
             ev = h.lib.harness_ini_events().decode("utf-8")
             assert ev.endswith("plugins.ini: ... more events not logged\n"), ev[-200:]

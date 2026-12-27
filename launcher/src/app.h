@@ -149,7 +149,7 @@ typedef struct {
 } Fonts;
 
 typedef struct {
-    Game games[512]; int ngames;   // verified table + every installed CUSA on the internal drive and ext0..ext3 (512 supports large multi-TB libraries)
+    Game games[1024]; int ngames;   // verified table + every installed CUSA on the internal drive and ext0..ext3 (1024 supports large multi-TB libraries)
     int tab, sel, detail, row;
     Settings defaults;
     int overlay_pos, overlay_detail, overlay_opacity;   // shared overlay style
