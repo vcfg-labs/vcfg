@@ -208,12 +208,16 @@ To use FG anyway, turn on **Force FG** in the in-game menu. The game is then pac
 
 ### I only want the FPS counter
 
-There is no FPS-counter-only mode yet. It is on our list.
+In the app, open tab **03 OVERLAY** and set **With FG off** to **OVERLAY ONLY**. VCFG then stays in your games when FG is off for them, shows the counter and generates nothing.
 
-When you switch FG off for a game in the app, VCFG is not loaded for that game, so there is no overlay either.
-In a game that works with VCFG, you can switch FG off in the in-game menu (**L3+R3**) and keep the overlay on.
+With **NO PLUGIN** (the default), a game with FG off runs without VCFG, so there is no overlay either.
+In a game that works with VCFG, you can also switch FG off in the in-game menu (**L3+R3**) and keep the overlay on.
 
 For a simple FPS counter without frame generation, use the one in GoldHEN 2.3 or newer: **Settings → ★ GoldHEN ★ → Game Overlay**. It works without VCFG.
+
+### I only want sharpening or anti-aliasing
+
+In the app, open tab **03 OVERLAY** and set **With FG off** to **SHARPEN**. A game with FG off then gets **Sharpness** and **Anti-aliasing**, with no generated frames and at its own frame rate. The settings can be changed in the in-game menu. A frame that cannot be sharpened is shown unchanged.
 
 ### I see smearing around fast objects
 

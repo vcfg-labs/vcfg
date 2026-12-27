@@ -53,6 +53,7 @@ static int mr_row_waits(void)   // the selected row wants a new start: 1, and 2 
     fg_config_t c = g_menu_edit;
     opt_state_now(&c, &s);
     int n = opt_menu_rows_cv(c.framegen, c.preset, c.fps_lock, g_canvas_mode, vis);
+    n = opt_menu_add_post(vis, n, s.post);
     n = opt_menu_add_uncap(vis, opt_menu_add_render(vis, n, s.rm), s.uc);
     n = opt_menu_add_upscaler(vis, n, s.us);
     const int sel = opt_menu_index_of(vis, n, g_menu_row);

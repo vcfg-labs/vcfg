@@ -220,12 +220,13 @@ int main(void)
     g_part = "7 the output rate";
     put_file("hz_confirmed.ini", 0);
     waiting(); go(OPT_ROW_HZ); press(PAD_LEFT); press(PAD_CROSS); CHECK(g_out_hz == 120 && g_hz_confirm_until);
-    go(OPT_ROW_RENDER); press(PAD_CROSS); CHECK(!g_calls && ASK == 1 && !g_hz_confirm_until && g_out_hz == 120); io(300);   /* that press was the answer */
+    go(OPT_ROW_RENDER); io(1600); press(PAD_CROSS); CHECK(!g_calls && ASK == 1 && !g_hz_confirm_until && g_out_hz == 120); io(300);   /* that press was the answer */
     const int rev = g_reverts; twice(); CHECK(g_calls == 1 && g_hz_at == 60 && g_reverts == rev + 1 && key("target_hz") == 120 && key("render_mode") == 1);
     io(5000); CHECK(g_out_hz == 60);                                                       /* and it stays at 60 while the game ends */
     put_file("hz_confirmed.ini", 0);
-    waiting(); go(OPT_ROW_HZ); press(PAD_LEFT); go(OPT_ROW_RENDER); press(PAD_CROSS); CHECK(g_out_hz == 120 && g_hz_confirm_until && ASK == 1);              /* picked with it: one question at a time */
-    press(PAD_CROSS); CHECK(!g_calls && !g_hz_confirm_until && ASK == 1); twice(); CHECK(g_calls == 1);
+    waiting(); go(OPT_ROW_HZ); press(PAD_LEFT); for (int i = 0; i < 20 && g_menu_row != OPT_ROW_RENDER; i++) { pad(PAD_DOWN); g_now += 5000; pad(0); g_now += 5000; }
+    CHECK(g_menu_row == OPT_ROW_RENDER && g_out_hz == 60); press(PAD_CROSS); CHECK(g_out_hz == 120 && g_hz_confirm_until && ASK == 1);              /* picked with it: one question at a time */
+    io(1600); press(PAD_CROSS); CHECK(!g_calls && !g_hz_confirm_until && ASK == 1); twice(); CHECK(g_calls == 1);
 
     g_part = "8 refused";
     waiting(); go(OPT_ROW_HZ); press(PAD_LEFT); press(PAD_CROSS); go(OPT_ROW_RENDER); CHECK(g_out_hz == 120);
@@ -289,11 +290,11 @@ int main(void)
     }
     AT120(); g_answer = -1; g_thumb = PAD_CROSS; g_leaked = 0; twice(); CHECK(g_calls == 1 && !g_menu_open && g_out_hz == 120 && !strncmp(g_osd_toast, "RESTART REFUSED", 15) && !g_leaked); g_thumb = 0;   /* the picture is back, and the reason is on it */
     AT120(); g_mount_late = 1u; twice(); CHECK(!g_calls && !g_menu_open && g_out_hz == 120 && !strcmp(g_osd_toast, "SAVING, WAIT") && g_osd_toast_until > g_now + 4000000ull); io(3000); CHECK(!strcmp(g_osd_toast, "SAVING, WAIT"));
-    put_file("hz_confirmed.ini", 0); g_no_edid = 1; g_answer = 0; waiting(); go(OPT_ROW_HZ); press(PAD_LEFT); press(PAD_CROSS); press(PAD_CROSS); go(OPT_ROW_RENDER); CHECK(g_out_hz == 120 && !g_hz_confirm_until);
-    g_answer = -1; press(PAD_CROSS); io(300); pad(PAD_CROSS); io(60); pad(0); CHECK(g_calls == 1 && !g_menu_open && g_out_hz == 120 && g_hz_confirm_until && strncmp(g_osd_toast, "RESTART", 7)); io(100); press(PAD_CROSS); CHECK(!g_hz_confirm_until); g_no_edid = 0;   /* a rate that is asked about again: that question stands */
+    put_file("hz_confirmed.ini", 0); g_no_edid = 1; g_answer = 0; waiting(); go(OPT_ROW_HZ); press(PAD_LEFT); press(PAD_CROSS); io(1600); press(PAD_CROSS); go(OPT_ROW_RENDER); CHECK(g_out_hz == 120 && !g_hz_confirm_until);
+    g_answer = -1; press(PAD_CROSS); io(300); pad(PAD_CROSS); io(60); pad(0); CHECK(g_calls == 1 && !g_menu_open && g_out_hz == 120 && g_hz_confirm_until && strncmp(g_osd_toast, "RESTART", 7)); io(1600); press(PAD_CROSS); CHECK(!g_hz_confirm_until); g_no_edid = 0;   /* a rate that is asked about again: that question stands */
 
-    g_part = "9e a size that is only picked goes with a restart from another row";
-    begin(); g_live = 1; go(OPT_ROW_RENDER); press(PAD_RIGHT); CHECK(rm_waits(g_menu_edit.render_mode) && !g_cfg.render_mode); go(OPT_ROW_UNCAP); press(PAD_RIGHT); io(5000); CHECK(!g_cfg.render_mode && key("render_mode") < 1);
+    g_part = "9e a size that nobody has rested on yet goes with a restart from another row";
+    begin(); g_live = 1; go(OPT_ROW_RENDER); press(PAD_RIGHT); CHECK(rm_waits(g_menu_edit.render_mode) && !g_cfg.render_mode); go(OPT_ROW_UNCAP); press(PAD_RIGHT); CHECK(!g_cfg.render_mode && key("render_mode") < 1);
     twice(); CHECK(g_calls == 1 && key("render_mode") == 1 && key("uncap_auto") == 1); g_live = 0;
 
     g_part = "10 the texts";

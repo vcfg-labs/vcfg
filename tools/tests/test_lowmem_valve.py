@@ -226,6 +226,9 @@ static void safe_refuse(const char *why)
     while (why && why[i] && i < 63) { g_last_safe_refuse[i] = why[i]; i++; }
     g_last_safe_refuse[i] = 0;
 }
+/* pro reserve (canvas_reserve.h, tested in test_canvas_reserve) */
+static int g_pr_short, g_pr_asked, g_pr_fits;
+static void pr_on_refuse(int fits) { g_pr_asked++; g_pr_fits = fits; }
 static int fg_res_supported(uint32_t w, uint32_t h) { return w >= 640 && h >= 360; }
 static int vcfg_in_family(const char *tid, const char *fam) { (void)tid; (void)fam; return 0; }
 static int gv_armed(void) { return 0; }
@@ -1442,6 +1445,13 @@ static void test_runtime_streaming_and_batchmap_guards(void)
             uint32_t hib = g_hibernated_at_flip;
             ASSERT(try_recover_hibernated_work_at(hib + 400u) == 0 && g_pre_work == NULL);
             ASSERT(g_sim_flex_avail == 0x200000u && g_mem_hibernating == 1);
+            {   // the picture ended meanwhile: native for the session, but the gate opens for the menu and the sharpening
+                const int st = g_mbuf_state;
+                g_mbuf_state = -1;
+                ASSERT(try_recover_hibernated_work_at(hib + 100u) == 0 && g_mem_hibernating == 1);
+                ASSERT(try_recover_hibernated_work_at(hib + 400u) == 0 && g_mem_hibernating == 0 && g_pre_work == NULL);
+                g_mbuf_state = st; g_mem_hibernating = 1;
+            }
             // the game frees its real part and 1 MiB more: the work block comes back from DirectMemory
             ASSERT(raw_sceKernelReleaseDirectMemory(p_tail, real_av) == 0);
             ASSERT(raw_sceKernelReleaseDirectMemory(fill_tail, 0x100000u) == 0);
@@ -2806,6 +2816,117 @@ static void test_own_alloc_multithread_and_shave_tail(void)
     ASSERT(g_own_alloc == 0 && g_own_alloc_ovf == 0);
 }
 
+// B3: a PS4 Pro title that has learned the 10 MB floor (canvas_reserve.h). The valve leaves 0xA00000 where it left 8 MB, and goes on to
+// 8 MB when the game cannot have its memory otherwise.
+static void test_pro_floor(void)
+{
+    static const struct { size_t floor, second, flex, keep; int shaves; } c[] = {
+        {0x800000u,  0x1F400000u, 0x10000000u, 0x800000u, 0},    // as before
+        {0xA00000u,  0x1F400000u, 0x10000000u, 0xA00000u, 0},    // 10 MB left beside the game
+        {0xA00000u,  0x1F800000u, 0u,          0x800000u, 0},    // 2 MB missing, nothing to shave with: the old 8 MB
+        {0x800000u,  0x1F800000u, 0u,          0x800000u, 0},
+        {0xA00000u,  0x1F800000u, 0x10000000u, 0xA00000u, 1},    // 2 MB missing: the tail in FlexibleMemory, the picture stays
+    };
+    for (unsigned i = 0; i < sizeof(c) / sizeof(c[0]); i++) {
+        sim_reset(0x40000000u);
+        reset_shave_state();
+        setup_early_buffers_top_first();
+        g_pre_floor = c[i].floor;
+        g_sim_flex_avail = c[i].flex;
+        long p1 = 0, p2 = 0;
+        ASSERT(sceKernelAllocateDirectMemory(0, 0x40000000L, 0x20000000u, 0x200000u, 3, &p1) == 0);
+        ASSERT(sceKernelAllocateDirectMemory(0, 0x40000000L, c[i].second, 0x200000u, 3, &p2) == 0);
+        ASSERT(g_pre_mem != NULL && g_pre_size == c[i].keep && g_shave_n == c[i].shaves);
+    }
+    // a pool over the whole of the reserve: it moves out of the way with 10 MB, with 8 MB where only 8 MB are free
+    for (int tight = 0; tight < 2; tight++) {
+        sim_reset(0x40000000u);
+        reset_shave_state();
+        setup_early_buffers_top_first();
+        g_pre_floor = 0xA00000u;
+        if (tight) {
+            long fill = 0;
+            release_early_gpu(); release_early_work();
+            own_alloc_inc();
+            ASSERT(raw_sceKernelAllocateDirectMemory(0x800000L, 0x3C000000L, 0x3B800000u, 0x200000u, 3, &fill) == 0);
+            own_alloc_dec();
+        }
+        long top = 0;
+        ASSERT(sceKernelAllocateDirectMemory(0x3C000000L, 0x40000000L, 0x4000000u, 0x200000u, 3, &top) == 0 && top == 0x3C000000L);
+        ASSERT(g_pre_mem != NULL && g_pre_size == (tight ? 0x800000u : 0xA00000u) && g_pre_mem_phys + (long)g_pre_size <= 0x3C000000L);
+    }
+    // shave_mode 2: the answer to the free size and the late claim
+    sim_reset(0x40000000u);
+    reset_shave_state();
+    g_cfg.shave_mode = 2;
+    off_t av_start = 0;
+    size_t av_sz = 0;
+    ASSERT(sceKernelAvailableDirectMemorySize(0, 0x40000000L, 0x200000u, &av_start, &av_sz) == 0 && av_sz == 0x3F600000u);
+    sim_reset(0x40000000u);
+    reset_shave_state();
+    g_cfg.shave_mode = 2;
+    long c0 = 0, c1 = 0;
+    ASSERT(sceKernelAllocateDirectMemory(0, 0x40000000L, 0x20000000u, 0x200000u, 3, &c0) == 0);
+    ASSERT(sceKernelAllocateDirectMemory(0, 0x40000000L, 0x20000000u, 0x200000u, 3, &c1) == 0);
+    ASSERT(g_pre_mem != NULL && g_pre_size == 0xA00000u && g_shave_n == 1 && g_shaves[0].real_len == 0x1F600000u);
+    g_cfg.shave_mode = 0;
+    g_pre_floor = 0x800000u;
+}
+
+// B3: frame 120 on a PS4 Pro, a 3200x1800 game whose native picture (0x1700000) no longer fits the reserve: the 1920x1080 one goes into it
+// before it is given back
+static void test_pro_mid_in_reserve(void)
+{
+    static const struct { int neo, flag, canvas; size_t reserve, dm_free; int mid, in_reserve; const char *refuse; int is_short, fits; } c[] = {
+        {1, 1, 0, 0xA00000u,  0x200000u,  1, 1, "", 0, 0},
+        {1, 1, 0, 0x1000000u, 0x200000u,  1, 1, "", 0, 0},                 // cut to what the picture takes
+        {1, 1, 0, 0x800000u,  0x200000u,  0, 0, "NO DISPLAY MEM", 1, 1},   // the lesson
+        {1, 0, 0, 0xA00000u,  0x200000u,  0, 0, "NO DISPLAY MEM", 0, 0},   // mid1080 off: 10 MB hold none of its pictures
+        {1, 0, 0, 0x800000u,  0x200000u,  0, 0, "NO DISPLAY MEM", 1, 0},
+        {1, 1, 0, 0xA00000u,  0x1800000u, 0, 0, "", 0, 0},                 // released: the native picture fits then
+        {0, 1, 0, 0xA00000u,  0x200000u,  0, 0, "NO DISPLAY MEM", 0, 1},   // base PS4: as before
+    };
+    const uint32_t flips = g_flips;
+    for (unsigned i = 0; i < sizeof(c) / sizeof(c[0]); i++) {
+        sim_reset(0x40000000u);
+        reset_shave_state();
+        g_flips = INJECT_AFTER_FLIPS;
+        g_safe_done = 0; g_safe_active = 0; g_last_safe_refuse[0] = 0; g_mbuf_state = 0;
+        g_pre_gpu = NULL; g_pre_work = NULL; g_pbuf = NULL; g_pbuf_sz = 0; g_pcopy_avail = 0;
+        g_valve_work_yielded = 0; g_valve_flex_work = 0; g_vo_slots = 1u; g_vo_log_n = 0; g_vo_fail_count = 0;
+        g_bw = 3200; g_bh = 1800; g_pitch = 3200;
+        g_attr.width = g_bw; g_attr.height = g_bh; g_attr.pitchInPixel = g_pitch;
+        g_fmt_supported = 1; g_ngame = 2; g_game_idx_hi = 2;
+        memset(g_buf, 0, sizeof(g_buf));
+        g_buf[0] = 0x100000000ULL; g_buf[1] = 0x101700000ULL;
+        const long top = 0x40000000L - (long)c[i].reserve;
+        long fill = 0;
+        own_alloc_inc();
+        ASSERT(raw_sceKernelAllocateDirectMemory(top, 0x40000000L, c[i].reserve, 0x200000u, 3, &g_pre_mem_phys) == 0);
+        ASSERT(raw_sceKernelMapDirectMemory(&g_pre_mem, c[i].reserve, 0x33, 0, g_pre_mem_phys, 0x200000u) == 0);
+        ASSERT(raw_sceKernelAllocateDirectMemory(0, top - (long)c[i].dm_free, (size_t)top - c[i].dm_free, 0x10000u, 3, &fill) == 0);
+        own_alloc_dec();
+        g_pre_size = c[i].reserve;
+        g_sim_flex_avail = 0x10000000u;
+        g_t_is_neo = c[i].neo; g_mid1080_on = c[i].flag; g_mid1080 = 0; g_canvas_mode = c[i].canvas;
+        g_pr_short = 0; g_pr_asked = 0; g_pr_fits = 0;
+        safe_try_activate(1u);
+        g_canvas_mode = 0;
+        ASSERT(strcmp(g_last_safe_refuse, c[i].refuse) == 0);
+        ASSERT(g_mid1080 == c[i].mid && g_pr_short == c[i].is_short);
+        ASSERT(g_pr_asked == (c[i].refuse[0] != 0) && g_pr_fits == c[i].fits);
+        if (c[i].refuse[0]) {
+            ASSERT(g_safe_active == 0 && g_vo_log_n == 0 && (g_pre_mem == NULL) == (c[i].neo != 0));
+            continue;
+        }
+        ASSERT(g_safe_active == 1 && g_mbuf_state == 1 && g_vo_log_n == 1 && (g_pre_mem != NULL) == c[i].in_reserve);
+        ASSERT(g_vo_attr.width == (c[i].mid ? 1920u : 3200u) && g_ext_one == (c[i].mid ? 0x880000u : 0x1700000u));
+        if (c[i].in_reserve) ASSERT(g_pre_mem_phys == 0x40000000L - 0xA00000L && g_pre_size == 0xA00000u && g_ext_va[0] == g_pre_mem);
+    }
+    g_t_is_neo = 0; g_mid1080_on = 1; g_mid1080 = 0; g_flips = flips;
+    g_bw = 1920; g_bh = 1080; g_pitch = 1920;
+}
+
 int main(void)
 {
     test_flex_gpu_fallback_and_alignment();
@@ -2824,7 +2945,9 @@ int main(void)
     test_release_over_two_shaves();
     test_cusa01967_cache_probe_passthrough();
     test_own_alloc_multithread_and_shave_tail();
-    printf("lowmem valve & alloc_flex_gpu unit tests: all 15 suites passed\n");
+    test_pro_floor();
+    test_pro_mid_in_reserve();
+    printf("lowmem valve & alloc_flex_gpu unit tests: all 18 suites passed\n");
     return 0;
 }
 """

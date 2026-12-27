@@ -7,6 +7,7 @@
    and the last row (7: pipeline control / theme) are offered, with FG on or off.
 3. No path writes those fields into g_cfg past cfg_slim.
 """
+import json
 import pathlib
 import re
 import subprocess
@@ -15,7 +16,7 @@ import sys
 ROOT = pathlib.Path(__file__).resolve().parents[2]
 MAIN = (ROOT / "classic" / "source" / "main.c").read_text(encoding="utf-8")
 APP = (ROOT / "launcher" / "src" / "app.c").read_text(encoding="utf-8")
-LLVM = pathlib.Path("E:/Documents/ps4-framegen/llvm/bin")
+LLVM = pathlib.Path(json.loads((ROOT / "config.json").read_text(encoding="utf-8"))["llvm_bin"])
 
 
 def func(src: str, head: str) -> str:
@@ -46,11 +47,14 @@ int main(void)
         int want = (1 << 0) | (1 << 4) | (1 << 8) | (1 << 10) | (fg ? ((1 << 7) | (1 << 9)) : 0);
         for (int own = 0; own < 3; own++) for (int ver = 0; ver < 3; ver++) {   /* the defaults; a game; a game without Render scale */
             int flags = lock20 | (own == 0 ? ROWS_DEFAULTS : own == 2 ? ROWS_NO_SCALE : 0), seen = 0;
-            int game = (1 << 11) | (1 << 12) | (1 << 14) | (own == 1 ? 1 << 13 : 0) | (fg ? (1 << 15) | (1 << 17) | (ver != 2 ? 1 << 16 : 0) : 0);
+            int game = (1 << 11) | (1 << 12) | (1 << 14) | (own == 1 ? 1 << 13 : 0) | (fg ? (1 << 15) | (1 << 17) | (1 << 18) | (ver != 2 ? 1 << 16 : 0) : 0);
             s.fg_ver = ver;
-            for (int row = 0; row < 18; row++) if (settings_row_visible(&s, flags, row)) seen |= 1 << row;   /* all of k_row_order */
+            for (int row = 0; row < 19; row++) if (settings_row_visible(&s, flags, row)) seen |= 1 << row;   /* all of k_row_order */
             CHECK(seen == (want | (own ? game : 0)));
             CHECK(!(seen & ((1 << 1) | (1 << 2) | (1 << 3) | (1 << 5) | (1 << 6))));   /* the rows slim fixed off */
+            seen = 0;                                            /* post_only: Sharpness and Anti-aliasing come back, only with FG off */
+            for (int row = 0; row < 19; row++) if (settings_row_visible(&s, flags | ROWS_POST, row)) seen |= 1 << row;
+            CHECK(seen == (want | (own ? game : 0) | (fg ? 0 : (1 << 2) | (1 << 3))));
         }
     }
     printf("slim: OK\n");
@@ -61,7 +65,7 @@ int main(void)
 
 def main() -> int:
     order = re.search(r"k_row_order\[\] = \{([^}]*)\}", APP).group(1)
-    assert sorted(int(x) for x in order.split(",")) == list(range(18)), "a new row: extend the loop and the masks of this test"
+    assert sorted(int(x) for x in order.split(",")) == list(range(19)), "a new row: extend the loop and the masks of this test"
     live = func(MAIN, "static void cfg_apply_live(const fg_config_t *c_in, const char *reason)")
     assert live.index("cfg_slim(&slim);") < live.index("g_cfg = *c;"), "cfg_apply_live applies cfg_slim before g_cfg"
     for f in ("preset", "sharpness", "upscale", "below30", "shallow_queue"):
@@ -87,7 +91,7 @@ def main() -> int:
         "no other write of the new engine's three options"
     launcher = (ROOT / "launcher" / "src" / "main.c").read_text(encoding="utf-8")
     save = func(launcher, "static void save_settings(App *a)")
-    assert save.index("settings_slim(&a->defaults);") < save.index("write_all(") and "settings_slim(&a->games[i].s)" in save, \
+    assert save.index("settings_slim(&a->defaults, a->post_only);") < save.index("write_all(") and "settings_slim(&a->games[i].s, a->post_only)" in save, \
         "the app writes the five options as off before anything is saved"
     init = re.search(r"static volatile fg_config_t g_cfg = \{ 1, 8, 0, 0 /\* SLIM: no sharpening \*/, 0,", MAIN)
     assert init, "the built-in config starts with sharpness 0 and Enhance 0"

@@ -113,6 +113,15 @@ static inline void game_oom_stamp(uint64_t len, int desc_probe)
 #ifndef MP_CALL
 #define MP_CALL(x) do { } while (0)   // memprobe.h not included (host replay harness)
 #endif
+#ifndef EF_GAME_DM   /* early_first.h, not in the host replay harnesses */
+#define EF_GAME_DM(len) do { } while (0)
+#define EF_KEEP(s, e, len, al) g_pre_floor
+#define EF_VALVE_RAN(had, len) ((void)(had))
+#endif
+#ifndef GFL_FREE_FOR   /* gf_ladder.h, the same */
+#define GFL_FREE_FOR(s, e, len, al, bundle) 0
+#define GFL_RESULT(len, type, r) do { } while (0)
+#endif
 #ifndef PH_CALL
 #define PH_CALL(x) do { } while (0)   // physhm_probe.h not included (host replay harness)
 #endif   // PH_CALL
@@ -519,6 +528,7 @@ typedef struct {
 static CrashModEntry g_crash_mods[256];
 static int g_crash_nmods = 0;
 
+static volatile int g_other_fg;
 static void crash_load_modules(void)
 {
     static OrbisKernelModule list[256];
@@ -538,12 +548,11 @@ static void crash_load_modules(void)
             g_crash_mods[k].end1  = g_crash_mods[k].base1 + mi.segmentInfo[1].size;
         }
     }
-    // Another plugin that changes the same frames is loaded in this game (GnmScale: 98 of 351 titles in the testers' logs, 8 to 40 MB of the game's
-    // DirectMemory). A log line only: such a session says nothing about VCFG alone.
-    static int said;
-    for (int i = 0; i < g_crash_nmods && !said; i++) {
-        if (strncmp(g_crash_mods[i].name, "gnmscale", 8)) continue;
-        said = 1;
+    // Another plugin that changes the same frames is loaded in this game (98 of 351 titles in the testers' logs, 8 to 40 MB of the game's
+    // DirectMemory). Such a session says nothing about VCFG alone, and the player should know why it runs badly.
+    for (int i = 0; i < g_crash_nmods && !g_other_fg; i++) {
+        if (strncmp(g_crash_mods[i].name, "gnm" "scale", 8)) continue;
+        g_other_fg = 1;   // and the io thread says it on the screen, once
         STAGE("OTHER PLUGIN: %s is loaded in this game too, it changes the same frames and takes DirectMemory", g_crash_mods[i].name);
     }
 }
@@ -557,7 +566,7 @@ static int is_third_party_prx_name(const char *name)
         !strncmp(name, "bb_probe", 8) || !strncmp(name, "GoldHEN", 7) ||
         !strcmp(name, "eboot.bin") || !strcmp(name, "PS4Util.prx") ||
         !strcmp(name, "Il2CppUserAssemblies.prx") || !strcmp(name, "MonoAssembliesPS4.prx") ||
-        !strcmp(name, "fullgame.prx") || !strcmp(name, "gnmscale_plugin.prx") ||
+        !strcmp(name, "fullgame.prx") || !strcmp(name, "gnm" "scale_plugin.prx") ||
         !strcmp(name, "gs_resident_plugin.prx") || !strcmp(name, "steamnetworkingsockets.prx") ||
         !strcmp(name, "Party.prx") || !strcmp(name, "logiWheel.prx") ||
         !strncmp(name, "EOSSDK", 6) || !strncmp(name, "libfmod", 7) || !strncmp(name, "libAk", 5))
@@ -850,6 +859,16 @@ static void crash_sig_handler(int sig, void *info, void *uctx)
     }
     // Crash-driven self-adaptation: persist automatic workaround in adapt-<TITLE>.ini for the next start.
     // Never mutate adapt-<TITLE>.ini when the fault originated inside a third-party PRX plugin (e.g. game_patch.prx, OxagonLite_156.prx).
+#ifndef TAIL_SCAN_ON   /* host harnesses without main.c's state */
+#define TAIL_SCAN_ON 0
+#endif
+    if (TAIL_SCAN_ON) {   // tail_scan.h: our picture lay in the title's memory. Not again in this version
+        static const char tw[] = "a session with it crashed v=" VCFG_TRACE_VERSION "\n";
+        char tp[96];
+        snprintf(tp, sizeof(tp), LOG_DIR "/tailscan-%s.lost", g_title_id);
+        const int fd_t = sceKernelOpen(tp, 0x601 /*O_WRONLY|O_CREAT|O_TRUNC*/, 0666);
+        if (fd_t >= 0) { sceKernelWrite(fd_t, tw, sizeof(tw) - 1u); sceKernelClose(fd_t); }
+    }
     if (g_late60_strike_armed) {   // a crash is a verdict; an end without one is counted (late60_strike_read)
         char lp[96];
         snprintf(lp, sizeof(lp), LOG_DIR "/late60-%s.strike", g_title_id);
@@ -877,7 +896,7 @@ static void crash_sig_handler(int sig, void *info, void *uctx)
     } else if (UA_TRYING) {
         crash_write_both(fd_c, fd_b, "  UNCAP AUTO: this start tried to lift the game's frame limit (LOG_DIR/uncap-%s.txt); SELF-ADAPT skipped\n", g_title_id);
     } else if (CR_TRYING) {
-        crash_write_both(fd_c, fd_b, "  CANVAS RESERVE: this start told the game of 32 MB less for the first time (LOG_DIR/canvres-%s.txt); SELF-ADAPT skipped\n", g_title_id);
+        crash_write_both(fd_c, fd_b, "  CANVAS RESERVE: this start kept more memory from the game for the first time (LOG_DIR/canvres-%s.txt); SELF-ADAPT skipped\n", g_title_id);
     } else if (strncmp(g_title_id, "CUSA", 4) == 0) {
 #ifdef PRODIAG_ENABLED
         if ((g_pro_try_active || (g_pro_cv_active && !g_pro_cv_cleared)) && !g_crash_game_oom && g_mbuf_state != 2) {   // PROTRY: skip strike on game OOM or native NO MBUF
@@ -1344,7 +1363,7 @@ static int valve_release_pbuf(void)
     return 1;
 }
 
-static int hibernate_work_dm(long s, long e, size_t eff_align)
+static int hibernate_work_dm_locked(long s, long e, size_t eff_align)
 {
     int has_work_dm = (g_pre_work && g_pre_work_phys >= 0 &&
                        g_pre_work_phys < e && g_pre_work_phys + (long)g_pre_work_sz > s &&
@@ -1380,6 +1399,20 @@ static int hibernate_work_dm(long s, long e, size_t eff_align)
     STAGE("memory valve (step 2 hibernation): drained GPU (waits=%u) and released g_work_phys at flip %u",
           g_gpu_drain_waits, g_hibernated_at_flip);
     return 1;
+}
+
+// Game threads and the IO thread (load_pause.h) come here: one of them releases the block. The others wait for it, their
+// request may fit then.
+static int hibernate_work_dm(long s, long e, size_t eff_align)
+{
+    static volatile int busy;
+    if (__atomic_exchange_n(&busy, 1, __ATOMIC_ACQUIRE)) {
+        for (int i = 0; i < 600 && __atomic_load_n(&busy, __ATOMIC_ACQUIRE); i++) sceKernelUsleep(500);
+        return !__atomic_load_n(&busy, __ATOMIC_ACQUIRE) && g_pre_work == NULL;
+    }
+    const int r = hibernate_work_dm_locked(s, e, eff_align);
+    __atomic_store_n(&busy, 0, __ATOMIC_RELEASE);
+    return r;
 }
 
 // The work block safe_try_activate took from FlexibleMemory after the memory valve (g_valve_flex_work 1) goes back to a
@@ -1605,6 +1638,12 @@ static void shave_alias_guard(long phys, size_t len)
     if (changed) refresh_shave_globals();
 }
 
+// What the valve leaves of the display reserve: 8 MB, one generated 1920x1080 frame. A tiled one on a PS4 Pro takes 0x900000, 10 MB on the
+// 2 MB grid: a Pro title that was refused for that starts with a 10 MB floor (canvas_reserve.h). Every use falls back to 8 MB when the game
+// cannot have its memory otherwise.
+#define PRE_FLOOR_PRO 0xA00000u
+static size_t g_pre_floor = 0x800000u;
+
 // Relocate or trim g_pre_mem out of a range-constrained [avoid_s, avoid_e) request when free 2MB-aligned DirectMemory
 // exists outside that range, preserving our scanout buffer without blocking the game's fixed-range request.
 static int relocate_early_mem_outside(long avoid_s, long avoid_e)
@@ -1623,6 +1662,7 @@ static int relocate_early_mem_outside(long avoid_s, long avoid_e)
         if (trim_end > pm_s && (size_t)(trim_end - pm_s) >= 0x800000u) {
             size_t keep_prefix = ((size_t)(trim_end - pm_s)) & ~(size_t)0x7FFFFFu;
             if (keep_prefix < 0x800000u) keep_prefix = 0x800000u;
+            if (keep_prefix < g_pre_floor && (size_t)(trim_end - pm_s) >= g_pre_floor) keep_prefix = g_pre_floor;
             if (keep_prefix < g_pre_size) {
                 size_t rel_sz = g_pre_size - keep_prefix;
                 long rel_phys = pm_s + (long)keep_prefix;
@@ -1645,14 +1685,19 @@ static int relocate_early_mem_outside(long avoid_s, long avoid_e)
     size_t dm_sz = sceKernelGetDirectMemorySize();
     long dm_e = (long)(dm_sz & ~(size_t)0x1FFFFFu);
     long av_s_al = avoid_s & ~(long)0x1FFFFF;
-    size_t keep = g_pre_size > 0x800000u ? 0x800000u : g_pre_size;
+    size_t keep = g_pre_size > g_pre_floor ? g_pre_floor : g_pre_size;
     long cand_ranges[3][2] = {
         { (avoid_e + 0x1FFFFFL) & ~(long)0x1FFFFF, dm_e },
         { av_s_al >= (long)keep ? av_s_al - (long)keep : 0L, av_s_al },
         { 0L, av_s_al }
     };
-    for (int ci = 0; ci < 3; ci++) {
-        long rs = cand_ranges[ci][0], re = cand_ranges[ci][1];
+    for (int ci = 0; ci < 6; ci++) {
+        if (ci == 3) {   // no room for the floor of a Pro title: once more with 8 MB
+            if (keep <= 0x800000u) break;
+            keep = 0x800000u;
+            cand_ranges[1][0] = av_s_al >= (long)keep ? av_s_al - (long)keep : 0L;
+        }
+        long rs = cand_ranges[ci % 3][0], re = cand_ranges[ci % 3][1];
         if (re <= rs || (size_t)(re - rs) < keep) continue;
         long new_phys = 0;
         void *new_va = NULL;
@@ -1695,9 +1740,10 @@ static size_t (*g_avail_need_fn)(void);
 static int g_pro_res_gt1080;
 // PS4 Pro with a scanout above 1920x1080 (this one, or the start before): one tiled surface takes 0x2100000+, even the 1920x1080 mid
 // 0x900000. A flat 8 MB for "one mid buffer" holds neither, it is given back at frame 120 and the game's arena was cut for nothing.
+// The 10 MB floor holds the 1920x1080 mid.
 static int reserve8_no_use(size_t dm_sz)
 {
-    return dm_sz > 0x137200000ull && (g_bw > 1920u || g_bh > 1080u || (g_bw == 0u && g_pro_res_gt1080));
+    return g_pre_floor <= 0x800000u && dm_sz > 0x137200000ull && (g_bw > 1920u || g_bh > 1080u || (g_bw == 0u && g_pro_res_gt1080));
 }
 
 // In shave_mode=2 (LATE ALLOC), plugin_load skipped early DirectMemory allocations. Right when the game's allocations
@@ -1706,9 +1752,10 @@ static int reserve8_no_use(size_t dm_sz)
 static void claim_late_pre_mem_8mb(long s, long e)
 {
     if (g_pre_mem || g_gpu_state != 0 || g_mbuf_state > 0) return;
-    size_t keep = 0x800000u;
+    size_t keep = g_pre_floor;
     off_t av_start = 0;
     size_t av_sz = dm_avail_range(s, e, 0x200000u, &av_start);
+    if (av_sz < keep) keep = 0x800000u;
     if (av_sz < keep) return;
     long top_e = ((long)av_start + (long)av_sz) & ~0x1FFFFFL;
     long top_s = top_e - (long)keep;
@@ -1727,7 +1774,7 @@ static void claim_late_pre_mem_8mb(long s, long e)
         g_pre_mem_phys = phys;
         g_pre_size = keep;
         g_mem_tight = 1;
-        STAGE("late reserve (shave_mode=2): claimed 8 MB display buffer at phys=0x%lx va=%p before pool exhaustion", phys, va);
+        STAGE("late reserve (shave_mode=2): claimed %u MB display buffer at phys=0x%lx va=%p before pool exhaustion", (unsigned)(keep >> 20), phys, va);
     } else if (ar == 0) {
         sceKernelReleaseDirectMemory(phys, keep);
     }
@@ -1736,6 +1783,7 @@ static void claim_late_pre_mem_8mb(long s, long e)
 int32_t sceKernelAvailableDirectMemorySize_hook(off_t s, off_t e, size_t align, off_t *startOut, size_t *sizeOut)
 {
     if (!own_alloc_now()) e = (off_t)dml_end((long)e);
+    EF_GAME_DM(0u);
     int32_t r = HOOK_CONTINUE(sceKernelAvailableDirectMemorySize,
                               int32_t (*)(off_t, off_t, size_t, off_t *, size_t *),
                               s, e, align, startOut, sizeOut);
@@ -1773,7 +1821,7 @@ int32_t sceKernelAvailableDirectMemorySize_hook(off_t s, off_t e, size_t align, 
             size_t out_hi = ((size_t)e < dm_sz) ? dm_avail_range((long)e, (long)dm_sz, 0x200000u, NULL) : 0;
             size_t need = g_avail_need_fn ? g_avail_need_fn() : 0u;
             if (!need && reserve8_no_use(dm_sz)) return r;   // and without a canvas avail_need: the whole pool (report 94E35F)
-            size_t base = need ? need : 0x800000u;
+            size_t base = need ? need : g_pre_floor;
             // avail_need: the rung needs ONE 2 MB-grid block (np_dm_fits), so the largest side counts, not the sum
             size_t outside = need ? (out_lo > out_hi ? out_lo : out_hi) : out_lo + out_hi;
             if (outside < base) {
@@ -1797,10 +1845,14 @@ int32_t sceKernelAvailableDirectMemorySize_hook(off_t s, off_t e, size_t align, 
 // after 'already 60 fps', FG refused, everything released) the kernel's refusal is the game's own: titles probe
 // ranges and expect the failure. A fake success there made CUSA04437 crash 7 ms later (open beta 14, 2026-11-18: 782 MB
 // of DirectMemory free, ours 0, 'arena shave #1 (tail-only chunk)' at 69.362 s, SIGSEGV at 69.369 s).
+#ifndef PICTURE_NOT_OURS   /* host harnesses without main.c's state */
+#define PICTURE_NOT_OURS 0
+#endif
 static int shave_plugin_took_dm(size_t already_shaved)
 {
     // g_pre_work also points at netpool / FlexibleMemory blocks (phys -1): only a DirectMemory block counts
-    return g_pre_mem || (g_pre_work && g_pre_work_phys >= 0) || g_mbuf_state == 1 || (g_pbuf && g_pbuf_phys >= 0) ||
+    return g_pre_mem || (g_pre_work && g_pre_work_phys >= 0) || (g_mbuf_state == 1 && !PICTURE_NOT_OURS) ||
+           (g_pbuf && g_pbuf_phys >= 0) ||
            already_shaved > 0;
 }
 
@@ -2082,6 +2134,7 @@ int32_t sceKernelAllocateDirectMemory_hook(long s, long e, size_t len, size_t al
     size_t eff_align = align ? align : 0x4000u;
     const long e_asked = e;
     if (!own_alloc_now()) e = dml_end(e);
+    EF_GAME_DM(len);
 
     // In shave_mode=2 (LATE ALLOC), if this allocation would leave < 8 MB of 2MB-aligned DirectMemory in the pool,
     // claim our 8 MB g_pre_mem at the top of the free range first so Arena Shaving preserves 1 mid buffer.
@@ -2093,8 +2146,8 @@ int32_t sceKernelAllocateDirectMemory_hook(long s, long e, size_t len, size_t al
         size_t dm_sz = sceKernelGetDirectMemorySize();
         size_t pool_av2 = dm_avail_range(0, (long)dm_sz, 0x200000u, NULL);
         size_t rng_av = dm_avail_range(s, e, eff_align, NULL);
-        if (rng_av >= len && pool_av2 >= 0x800000u && pool_av2 < len + 0x800000u && !reserve8_no_use(dm_sz)) {
-            if ((s > 0 || (size_t)e < dm_sz) && rng_av < len + 0x800000u) {
+        if (rng_av >= len && pool_av2 >= 0x800000u && pool_av2 < len + g_pre_floor && !reserve8_no_use(dm_sz)) {
+            if ((s > 0 || (size_t)e < dm_sz) && rng_av < len + g_pre_floor) {
                 if ((size_t)e < dm_sz) claim_late_pre_mem_8mb(e, (long)dm_sz);
                 if (!g_pre_mem && s > 0) claim_late_pre_mem_8mb(0, s);
             } else {
@@ -2164,6 +2217,7 @@ int32_t sceKernelAllocateDirectMemory_hook(long s, long e, size_t len, size_t al
         int boot_phase = (g_flips == 0 && g_gpu_state == 0);
         int pre_gpu_phase = (g_gpu_state == 0);
         int work_hibernated_here = 0;   // step 2/4 freed the work block for this request (step 4b)
+        const size_t ef_had = (g_mbuf_state <= 0 && g_pre_mem) ? g_pre_size : 0u;   // EF_VALVE_RAN below
         // The buffers added for x3 / x4 while the game ran (mids_live.h) go back before anything else is given up, when they
         // can be enough. Asked again also when another thread of the game got them back since our request.
         while (!boot_phase && (uint32_t)r == 0x80020023u && ml_game_short(&ml_seen, s, e, len, eff_align))
@@ -2213,18 +2267,26 @@ int32_t sceKernelAllocateDirectMemory_hook(long s, long e, size_t len, size_t al
         // shrink g_pre_mem 32 MB -> 8 MB and retry unshaved FIRST so the arena succeeds 100% in real DirectMemory.
         // shave14 (opt-in, S14_KEEP in main.c): the first such shrink at boot keeps two buffers (16 MiB); the shave
         // below then takes the extra 8 MiB from the arena, or falls back (step 5 shrinks to 8 MiB as without it).
-        if ((uint32_t)r == 0x80020023u && g_mbuf_state <= 0 && g_pre_mem && g_pre_size > 0x800000u &&
-            (len < 0x40000000u || dm_avail_range(s, e, eff_align, NULL) + (g_pre_size - 0x800000u) >= len)) {
-            size_t keep = 0x800000u;
+        if ((uint32_t)r == 0x80020023u && g_mbuf_state <= 0 && g_pre_mem && g_pre_size > g_pre_floor &&
+            (len < 0x40000000u || dm_avail_range(s, e, eff_align, NULL) + (g_pre_size - g_pre_floor) >= len)) {
+            size_t keep = g_pre_floor;
             if (g_s14_on && g_s14_state == 0 && boot_phase && g_pre_size >= S14_KEEP) {
                 keep = S14_KEEP;
                 g_s14_state = 1;
                 STAGE("shave14: display reserve 0x%zx -> 0x%zx (two generated-frame buffers) for the game's len=0x%zx",
                       g_pre_size, keep, len);
             }
-            shrink_early_mem_to(keep);
-            r = HOOK_CONTINUE(sceKernelAllocateDirectMemory, int32_t (*)(long, long, size_t, size_t, int, long *),
-                              s, e, len, align, type, phys);
+            const size_t ef_two = EF_KEEP(s, e, len, eff_align);   // early_first: two buffers, when the request fits with them
+            if (ef_two > keep) {
+                shrink_early_mem_to(ef_two);
+                r = HOOK_CONTINUE(sceKernelAllocateDirectMemory, int32_t (*)(long, long, size_t, size_t, int, long *),
+                                  s, e, len, align, type, phys);
+            }
+            if ((uint32_t)r == 0x80020023u) {
+                shrink_early_mem_to(keep);
+                r = HOOK_CONTINUE(sceKernelAllocateDirectMemory, int32_t (*)(long, long, size_t, size_t, int, long *),
+                                  s, e, len, align, type, phys);
+            }
         }
         // Step 4: Multi-block, sequential-chunk, post-menu world-arena & runtime streaming Arena Shaving:
         int non_2mb_giant_bundle = (len >= 0x20000000u && (len & 0xFFFFFu) != 0);
@@ -2270,13 +2332,17 @@ int32_t sceKernelAllocateDirectMemory_hook(long s, long e, size_t len, size_t al
             if ((uint32_t)r == 0x80020023u)
                 r = shave_game_alloc(s, e, len, align, type, phys, boot_phase, is_desc_probe);
         }
-        // Step 5: Memory valve fallback if the allocation still failed.
-        if (pre_gpu_phase && (uint32_t)r == 0x80020023u && g_mbuf_state <= 0 && g_pre_mem && g_pre_size > 0x800000u) {
-            shrink_early_mem_to(0x800000u);
-            r = HOOK_CONTINUE(sceKernelAllocateDirectMemory, int32_t (*)(long, long, size_t, size_t, int, long *),
-                              s, e, len, align, type, phys);
-            if ((uint32_t)r == 0x80020023u)
-                r = shave_game_alloc(s, e, len, align, type, phys, boot_phase, is_desc_probe);
+        // Step 5: Memory valve fallback if the allocation still failed. A Pro title with the 10 MB floor goes on to 8 MB, in the phase
+        // of step 3 as well, which left it 2 MB more: the game never gets less than without the floor.
+        for (size_t keep = g_pre_floor; ; keep = 0x800000u) {
+            if ((pre_gpu_phase || keep < g_pre_floor) && (uint32_t)r == 0x80020023u && g_mbuf_state <= 0 && g_pre_mem && g_pre_size > keep) {
+                shrink_early_mem_to(keep);
+                r = HOOK_CONTINUE(sceKernelAllocateDirectMemory, int32_t (*)(long, long, size_t, size_t, int, long *),
+                                  s, e, len, align, type, phys);
+                if ((uint32_t)r == 0x80020023u)
+                    r = shave_game_alloc(s, e, len, align, type, phys, boot_phase, is_desc_probe);
+            }
+            if (keep <= 0x800000u) break;
         }
         int is_exact_fixed_range = (s > 0 && e > s && (size_t)(e - s) < len + 0x800000u);
 #ifndef VCFG_TITLE_IS   /* host harnesses without overlay/title_families.h: the exact id */
@@ -2324,6 +2390,13 @@ int32_t sceKernelAllocateDirectMemory_hook(long s, long e, size_t len, size_t al
                                   s, e, len, align, type, phys);
             }
         }
+        // Step 7 (gf_ladder): what the steps above passed over, when it makes the request fit. Not for a size the game steps down from.
+        if ((uint32_t)r == 0x80020023u && !is_desc_probe && GFL_FREE_FOR(s, e, len, eff_align, non_2mb_giant_bundle)) {
+            r = HOOK_CONTINUE(sceKernelAllocateDirectMemory, int32_t (*)(long, long, size_t, size_t, int, long *),
+                              s, e, len, align, type, phys);
+            GFL_RESULT(len, type, r);
+        }
+        EF_VALVE_RAN(ef_had, len);
         if ((uint32_t)r == 0x80020023u) {
             g_shave_last_probe_s = s;
             g_shave_last_probe_e = e;

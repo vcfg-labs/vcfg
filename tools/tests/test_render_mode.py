@@ -599,7 +599,7 @@ static void g_reader(void)
         CHECK(now().pick == 0 && (now().ok & (1 << m | 1)) == (1 << m | 1) && !g_rm_trying && row_ok(m, size[m]), "mode %d: %s", m, fs_get(REC));
     }
     start(3); CHECK(reads() == pct[3] && !g_rm_trying && row_ok(3, "it works: the game draws 1280x720") && g_rm.n == 1, "proven: %s", fs_get(REC));
-    CHECK(row_ok(1, "press x to use it now") && row_ok(0, "restart the game to switch it off"), "another size: now; off: the game's own value is not known yet");
+    CHECK(row_ok(1, "changes in a moment") && row_ok(0, "restart the game to switch it off"), "another size: now; off: the game's own value is not known yet");
     g_cfg.render_mode = 1; CHECK(row_ok(1, "changes in the running game"), "with cross; until 2026-12-23 it changed as soon as it was picked"); g_cfg.render_mode = 3;
     start(0); CHECK(!touched() && row(0) == OPT_RM_OPEN, "off");
 
@@ -616,6 +616,19 @@ static void g_reader(void)
     start(3); CHECK(!touched(), "two in a row are not");
 
     /* the scene stays at 1080p */
+    /* "no effect so far" in a busy menu that keeps its size, then the scene behind it kills the game: learnt at the first crash (review of 2026-12-25: 12 of 12 starts died) */
+    for (int how = 0; how < 3; how++) {   /* 0 it dies, 1 it is closed, 2 it is closed and the scene comes in the sixth start */
+        int used = 0; reader_image();
+        for (int i = 0; i < 6; i++) {
+            start(3); if (reads() == 0.0f) continue;
+            used++; g_ups.own_w = 1920; g_ups.own_h = 1080; g_tw = 1920; g_th = 1080; g_td = 900; for (int j = 0; j < 45; j++) sec(30);
+            CHECK(g_rm.result == 0 && !g_rm_trying && g_rm_left && now().seen == 4 && now().open >= 0, "how %d, start %d: %s", how, i, fs_get(REC));
+            if (how == 0) fs_put(CRASH, "report");
+        }
+        CHECK(used == (how ? 6 : 1), "how %d: used in %d starts: %s", how, used, fs_get(REC));
+        if (how == 1) { start(3); for (int j = 0; j < 3; j++) sec(0); start(3); CHECK(reads() != 0.0f, "closed before a frame after that: %s", fs_get(REC)); }
+        if (how == 2) { uplay(60, 0, 0); CHECK(g_rm.result == 1 && now().seen == 1 && now().pick >= 0, "the scene after all: %s", fs_get(REC)); }
+    }
     reader_image(); start(3); uplay(60, 0, 1);
     CHECK(now().pick == -1 && row_ok(3, "no effect so far, play on or set Off"), "no effect: %s", fs_get(REC));
     CHECK(!now().ntried && !now().none, "it may have been a menu: nothing is held against it: %s", fs_get(REC));
@@ -845,10 +858,10 @@ static void rate_play(int s, volatile float *v, int follows)
     }
     g_sz = g_tz = 0;
 }
-/* the open menu: Left / Right only pick a size. The first pick has the running game looked at, cross (g_cfg) gives it the size */
+/* the open menu: Left / Right only pick a size. The first pick has the running game looked at, a second of rest or cross (g_cfg) gives it the size */
 static void l_menu(void)
 {
-    static const char *look = "one moment, looking at the game", *pick = "press x to use it now", *off = "press x to switch it off now", *soon = "changes in the running game";
+    static const char *look = "one moment, looking at the game", *pick = "changes in a moment", *off = "goes off in a moment", *soon = "changes in the running game";
     static uint8_t img[sizeof(g_img)];
     for (int k = 0; k < 4; k++) {   /* Unreal by its code, by its variable, a render rate, any other engine */
         volatile float *v = 0;
@@ -859,11 +872,11 @@ static void l_menu(void)
         for (int i = 0; i < 5; i++) sec(30);
         g_menu_open = 1; g_menu_edit.render_mode = 0; sec(30); CHECK(!g_modlists && row_ok(0, "") && !rm_waits(0), "engine %d: an open menu alone looks at nothing", k);
         memcpy(img, g_img, sizeof(img));
-        g_menu_edit.render_mode = 3; CHECK(row_ok(3, look) && rm_waits(3), "engine %d: picked", k);
+        g_menu_edit.render_mode = 3; CHECK(row_ok(3, look) && rm_waits(3) && rm_looks(3), "engine %d: picked", k);
         for (int i = 0; i < 9; i++) sec(30);
         CHECK(!memcmp(img, g_img, sizeof(img)) && !g_mprotect && !rm_now(), "engine %d: nothing is changed by a pick", k);
         if (k == 3) { CHECK(row_ok(3, "restart the game to use it") && !rm_waits(3), "any other engine: the next start"); g_menu_open = 0; continue; }
-        CHECK(row_ok(3, pick) && rm_waits(3) && row_ok(0, "") && !rm_waits(0), "engine %d: the running game would take it", k);
+        CHECK(row_ok(3, pick) && rm_waits(3) && !rm_looks(3) && row_ok(0, "") && !rm_waits(0), "engine %d: the running game would take it", k);
         g_cfg.render_mode = 3; CHECK(!rm_waits(3), "in force"); if (k != 1) CHECK(row_ok(3, soon), "engine %d: said at once", k);
         sec(30); sec(30); CHECK(k == 0 ? code_reads() > 66.0f && code_reads() < 67.0f : k == 1 ? *v == 67.0f : *v == 0.6667f, "engine %d: cross gives it to the game", k);
         g_menu_edit.render_mode = 1; CHECK(row_ok(1, pick) && rm_waits(1), "engine %d: another one", k); for (int i = 0; i < 5; i++) sec(30);
@@ -1277,7 +1290,11 @@ for name, a, b in (
     ("other_dead", "if ((r->ok & 0x1E) && mode < 3) why &= ~(1 << 3);", ""),
     ("other_none", "if (mode != RM_HALF && r->pick == k && (r->ok & 1) &&", "if (0 &&"),
     ("menu_watch", "(g_rm.result < 0 || !firm)", "(g_rm.result < 0)"),
-    ("menu_fault", "if (r->open >= 0) g_rm_trying = !firm;", ""),
+    ("menu_fault", "if (r->open >= 0 && r->seen != RM_NOEFF) g_rm_trying = !firm;", ""),
+    ("noeff_mark", "r->open = k; r->seen = RM_NOEFF; r->again = 0;", "r->open = -1; r->again = 0;"),
+    ("noeff_held", "(proven || r->seen == RM_NOEFF)", "(proven)"),
+    ("noeff_trial", "if (r->open >= 0 && r->seen != RM_NOEFF) g_rm_trying", "if (r->open >= 0) g_rm_trying"),
+    ("noeff_after", "    if (good && r->seen == RM_NOEFF) r->seen = 1;\n", ""),
     ("menu_two", ": firm ? 2 : *died ? 1 : 3)", ": proven ? 2 : *died ? 1 : 3)"),
     ("early_dies", "const int early = !crash && !r->seen;", "const int early = 0;"),
     ("early_ever", "(early ? proven ? 3 : 2 :", "(early ? 99 :"),

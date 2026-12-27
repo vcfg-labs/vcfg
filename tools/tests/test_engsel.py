@@ -428,7 +428,7 @@ check("C: OK" in run_c("engsel_c", CC), "C: launcher round trip")
 ls = func(LMAIN, "static void load_settings(App *a)")
 check("a->fg_path = fg_path_from_ini(t);" in ls, "C: load_settings")
 ss = func(LMAIN, "static void save_settings(App *a)")
-check(ss.count("fg_path_append(buf, sizeof(buf), a->fg_path);") == 2, "C: save_settings writes both files")
+check(ss.count("fg_path_append(buf, sizeof(buf), a->fg_path);") == 1 and ss.count("fg_path_append(buf, sizeof(buf), fgp);") == 1, "C: save_settings writes both files")
 check("if (b & PAD_R2) return ACT_FG_PATH_CYCLE;" in func(LAPP, "int app_input(App *a, uint32_t b)"), "C: R2 on 06 BETA")
 check("else if (act == ACT_FG_PATH_CYCLE) do_fg_path_cycle(a);" in LMAIN, "C: dispatched")
 check("fg_path_next(a->fg_path)" in func(LMAIN, "static void do_fg_path_cycle(App *a)"), "C: cycles")
@@ -527,7 +527,7 @@ static int ss_boot_step(int en, int memo, int fail) { (void)en; (void)memo; (voi
 static int ss_seed_title(void) { return 0; }
 static int ss_memo_read(void) { return 0; }
 static int cr_read(void) { return 0; }   /* its own test: test_canvas_reserve.py */
-static int g_cr_may;
+static int g_cr_may, g_cr_pro;
 static int ss_seed_stamp_read(void) { return 0; }
 static int ss_seed_stamp_write(void) { return 0; }
 static void ss_memo_write(const char *t) { (void)t; }
@@ -769,12 +769,14 @@ static void canvas_lite_drop(void) {}
 static void safe_state_write(int s) { (void)s; }
 static void own_unused(void) {}
 static void ladder_enter_scan_only(void) { g_inject_on = 0; }
+static int np_loader_gone(void) { return 0; }
 static int late60_can_start(void) { return g_late60_flag && g_canvas_mode; }
 static int late60_scope_ok(int neo, uint32_t w, uint32_t h, int f, uint32_t d, uint32_t s) { (void)neo; (void)w; (void)h; (void)f; (void)d; (void)s; return 1; }
 static int late60_gate(int flag, int scope) { return flag && scope; }
 ''' + "".join(func(s, h) + "\n}\n" for s, h in (
     (LIVE_H, "static inline int cv_dfmt_ok(uint32_t dfmt, uint32_t fmt)"),
     (MAIN_C, "static inline int hfr_allows_60fps_fg(void)"), (MAIN_C, "static inline int native60_blocks_fg(void)"),
+    (MAIN_C, "static const char *memo_next_name(void)"), (MAIN_C, "static void memo_next_notice(uint32_t a, uint32_t fmt, const char *cf)"),
     (MAIN_C, "static void safe_refuse(const char *why)"), (MAIN_C, "static void ladder_memo_classic_step4(const char *why)"),
     (MAIN_C, "static void ladder_finish_frame120(uint32_t handle)"))) + r'''
 static void frame120_gate(void)

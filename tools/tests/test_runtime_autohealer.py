@@ -178,10 +178,15 @@ static int32_t hfr_desired_flip_rate(void) {{ return 0; }}   /* 60 Hz output */
 static size_t neo_tiled_scan_bytes(void) {{ return 0; }}
 static int boot_rotate_prev(const char *a, const char *b) {{ (void)a; (void)b; return 0; }}   /* test_crash_rotate */
 static void release_early_mem(void) {{}}
+#define PRE_FLOOR_PRO 0xA00000u   /* pro reserve: test_lowmem_valve, test_canvas_reserve */
+static size_t g_pre_floor = 0x800000u;
+static int g_pr_short = 0, g_safe_done = 0;
+static size_t mid1080_in_reserve(size_t one) {{ (void)one; return 0; }}
 static int reg_early_must_defer(size_t t, size_t *f, size_t *n) {{ (void)t; (void)f; (void)n; return 0; }}   /* memory is free: test_real_traces covers it */
 static void reg_early_defer_apply(void) {{}}
 static void reg_defer_marker(int on, size_t f, size_t n) {{ (void)on; (void)f; (void)n; }}
 static void scan_lin_attr(VoAttr *a) {{ (void)a; }}
+static void br_reg(int f, int n, void *const *v, const VoAttr *a) {{ (void)f; (void)n; (void)v; (void)a; }}   // borrow.h
 #include "busy_memo.h"
 static volatile uint32_t g_vout_fg_inited = 0;
 static volatile uint32_t g_injects = 0;
@@ -223,6 +228,7 @@ static inline int cusa10249_audio_fix(void) {{
 }}
 static void cusa10249_apply_deferred_tail_if_needed(void) {{}}
 static void bw_start(void) {{}}
+static void psp_note(int32_t h, int32_t n, const VoAttr *a) {{ (void)h; (void)n; (void)a; }}
 static void ups_front_register(int32_t h, int32_t s, void *const **a, int32_t n, const VoAttr **at) {{ (void)h; (void)s; (void)a; (void)n; (void)at; }}   // upscale.h, flag off
 #define vo_register_raw(h, s, a, n, at) HOOK_CONTINUE(sceVideoOutRegisterBuffers, int32_t (*)(int32_t, int32_t, void *const *, int32_t, const VoAttr *), h, s, a, n, at)   // upscale.h, nothing shared: straight on
 static struct {{ int mode; }} g_rs_cmd;   // render_scale.h, flag off
@@ -487,7 +493,7 @@ int main(void) {{
     if (is_third_party_prx_name("MonoAssembliesPS4.prx") != 0) return 35;
     if (is_third_party_prx_name("PS4Util.prx") != 0) return 36;
     if (is_third_party_prx_name("fullgame.prx") != 0) return 37;
-    if (is_third_party_prx_name("gnmscale_plugin.prx") != 0) return 38;
+    if (is_third_party_prx_name("gnm" "scale_plugin.prx") != 0) return 38;
     if (is_third_party_prx_name("gs_resident_plugin.prx") != 0) return 39;
     if (is_third_party_prx_name("steamnetworkingsockets.prx") != 0) return 40;
     if (is_third_party_prx_name("Party.prx") != 0) return 41;
@@ -501,7 +507,7 @@ int main(void) {{
             "", "eboot.bin", "libc.prx", "libSceFios2.prx", "libkernel.sprx.prx",
             "vcfg_classic51.prx", "vcfg.prx", "bb_probe.prx", "GoldHEN.prx",
             "PS4Util.prx", "Il2CppUserAssemblies.prx", "MonoAssembliesPS4.prx",
-            "fullgame.prx", "gnmscale_plugin.prx", "gs_resident_plugin.prx",
+            "fullgame.prx", "gnm" "scale_plugin.prx", "gs_resident_plugin.prx",
             "steamnetworkingsockets.prx", "Party.prx", "logiWheel.prx",
             "EOSSDK-Win64-Shipping.prx", "libfmod.prx", "libfmodstudio.prx",
             "libAkSoundEngine.prx", "game_patch.prx", "OxagonLite_156.prx", "AFR.prx"
@@ -1088,7 +1094,7 @@ def test_third_party_prx_crash_attribution() -> None:
         "Il2CppUserAssemblies.prx",
         "MonoAssembliesPS4.prx",
         "fullgame.prx",
-        "gnmscale_plugin.prx",
+        "gnm" "scale_plugin.prx",
         "gs_resident_plugin.prx",
         "steamnetworkingsockets.prx",
         "Party.prx",

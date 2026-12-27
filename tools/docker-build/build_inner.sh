@@ -59,7 +59,10 @@ classic_objs() {
   local f o xf; OBJS=()
   while IFS= read -r f; do
     o=$1/$(basename "$f" .c).o
-    case "$(basename "$f" .c)" in pm4scan|draw_guard|camcb|gvfit|gvcal|vov) xf=(-O2 -fno-strict-aliasing);; *) xf=();; esac   # as in classic/build.ps1
+    case "$(basename "$f" .c)" in pm4scan|draw_guard|camcb|gvfit|gvcal|vov) xf=(-O2 -fno-strict-aliasing);;   # as in classic/build.ps1
+      profile|profile_pairs|scanlog|gvwide|vnotify|probe_guard|evpack_rounds|plugin_common) xf=(-O2 -fno-strict-aliasing -fno-builtin-bcmp);;
+      gv) xf=(-O2 -fno-strict-aliasing -fno-builtin-bcmp -fno-builtin-printf);;
+      *) xf=();; esac
     clang "${FL[@]}" "-DVCFG_DEV_REMOTE=$2" "${xf[@]}" -c "$f" -o "$o"; OBJS+=("$o")
   done < <(lsort "$H"/source/*.c; echo "$R/overlay/vov.c")
 }
@@ -128,8 +131,9 @@ cp "$SAMPLE/sce_sys/about/right.sprx" "$ST/sce_sys/about/"
 cp "$L/assets/icon0.png" "$ST/sce_sys/icon0.png"
 CID=IV0000-VCFG00001_00-VCFGINSTALLER000
 SFO=$ST/sce_sys/param.sfo
-# SFO APP_VER/VERSION max 8 bytes XX.YY (build_pkg.ps1).
-if [[ $PKGVER =~ ^([0-9]+\.[0-9]+) ]]; then SFOVER=${BASH_REMATCH[1]}; else echo "PKG version $PKGVER does not start with XX.YY (needed for SFO APP_VER/VERSION)" >&2; exit 1; fi
+# SFO APP_VER/VERSION: launcher/pkg_versions.txt, a number that rises with every public PKG (as in build_pkg.ps1).
+SFOVER=$(tr -d '\r' < launcher/pkg_versions.txt | awk -v v="$PKGVER" '!/^#/ && NF == 2 { last = $2; if ($1 == v) hit = $2 } END { print hit ? hit : (v ~ /^[0-9]+\.[0-9]+(\.[0-9]+)?(-(beta|rc)[0-9]+)?$/ ? "" : last) }')
+[[ $SFOVER =~ ^[0-9]\.[0-9][0-9]$ ]] || { echo "PKG version $PKGVER has no number in launcher/pkg_versions.txt: add a line with the next one" >&2; exit 1; }
 "$PKGTOOL" sfo_new "$SFO"
 while read -r k t m v; do "$PKGTOOL" sfo_setentry "$SFO" "$k" --type "$t" --maxsize "$m" --value "$v"; done <<EOF
 APP_TYPE Integer 4 1

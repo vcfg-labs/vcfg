@@ -773,7 +773,11 @@ class Shave14CallSites(unittest.TestCase):
         self.assertLess(step3, hook.index("shrink_early_mem_to(keep);"))
         self.assertLess(hook.index("shrink_early_mem_to(keep);"), hook.index("// Step 4:"))
         step5 = hook[hook.index("// Step 5:"):]
-        self.assertIn("shrink_early_mem_to(0x800000u);", step5[:400])
+        # the floor (8 MB; 10 MB for a Pro title that has learned it), and 8 MB in the end
+        self.assertIn("for (size_t keep = g_pre_floor; ; keep = 0x800000u) {", step5[:500])
+        self.assertIn("shrink_early_mem_to(keep);", step5[:800])
+        self.assertIn("if (keep <= 0x800000u) break;", step5[:1400])
+        self.assertIn("static size_t g_pre_floor = 0x800000u;", HOOKS_H)
 
     def test_shave_budget(self):
         shave = extract_function(HOOKS_H, "static int32_t shave_game_alloc(")

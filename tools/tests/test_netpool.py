@@ -69,10 +69,16 @@ PRELUDE = r"""
 #include <stddef.h>
 #include <stdarg.h>
 extern int printf(const char *, ...);
+#ifdef _WIN32
 extern int _vsnprintf(char *, size_t, const char *, va_list);
+#else
+extern int vsnprintf(char *, size_t, const char *, va_list);  // glibc has no _vsnprintf; the host shim retargets off _WIN32
+#endif
 extern void *malloc(size_t);
 extern void free(void *);
+#ifdef _WIN32
 #define vsnprintf _vsnprintf
+#endif
 extern void *memcpy(void *, const void *, size_t);
 extern void *memset(void *, int, size_t);
 extern int strcmp(const char *, const char *);

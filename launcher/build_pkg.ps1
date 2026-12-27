@@ -57,8 +57,13 @@ Copy-Item "$sample\sce_module\libc.prx", "$sample\sce_module\libSceFios2.prx" "$
 Copy-Item "$sample\sce_sys\about\right.sprx" "$stage\sce_sys\about\"
 Copy-Item "$PSScriptRoot\assets\icon0.png" "$stage\sce_sys\icon0.png"
 
-# 4. param.sfo (same title id as the 1.x installer, so this installs as an update; SFO APP_VER/VERSION max 8 bytes XX.YY).
-$sfoVer = if ($Version -match '^(\d+\.\d+)') { $Matches[1] } else { '2.37' }
+# 4. param.sfo (same title id as the 1.x installer, so this installs as an update). APP_VER/VERSION: pkg_versions.txt, a number that rises with every public PKG.
+$sfoVer = $null; $lastVer = $null
+foreach ($line in Get-Content "$PSScriptRoot\pkg_versions.txt") {
+    if ($line -match '^([^#\s]\S*)\s+(\d\.\d\d)\s*$') { $lastVer = $Matches[2]; if ($Matches[1] -eq $Version) { $sfoVer = $lastVer } }
+}
+if (-not $sfoVer -and $Version -notmatch '^\d+\.\d+(\.\d+)?(-(beta|rc)\d+)?$') { $sfoVer = $lastVer }
+if (-not $sfoVer) { throw "PKG version $Version has no number in launcher/pkg_versions.txt: add a line with the next one" }
 $contentId = 'IV0000-VCFG00001_00-VCFGINSTALLER000'
 $sfo = "$stage\sce_sys\param.sfo"
 Run $pkgTool @('sfo_new', $sfo)

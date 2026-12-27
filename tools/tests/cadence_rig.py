@@ -148,7 +148,7 @@ static struct { int framegen, uncap_auto, fps_lock, fg_mult, target_hz, pace_ord
 static uint64_t g_freq = 1000000000ull;
 static volatile int g_out_hz = 60;
 static struct { int on, lock, route; } g_ff;   /* Force FG: the lock is set for it, the player's own values are kept here */
-static int g_fg_off, g_canvas_mode = 1, g_nmid = 1, g_ov_only, g_boot_fg_off, g_cls60_native, g_auto_route = 1, g_mbase = 4, g_ngame = 3, g_nbuf = 16;
+static int g_fg_off, g_canvas_mode = 1, g_nmid = 1, g_ov_only, g_boot_fg_off, g_cls60_native, g_fg_inert_rate, g_auto_route = 1, g_mbase = 4, g_ngame = 3, g_nbuf = 16;
 static volatile uint32_t g_eff_mult = 2u, g_last_sub_mult = 1u;
 static volatile int g_hfr_60_regime;
 static volatile uint32_t g_hfr_60_probe;
@@ -352,6 +352,8 @@ static uint32_t tile_idx_now(void) { return 0u; }
 static void cvmap_note(uint32_t r, uint32_t i, uint32_t m, uint32_t t, uint32_t s, uint32_t n) { (void)r; (void)i; (void)m; (void)t; (void)s; (void)n; }
 static int fgs_canvas_why_now(void) { return 0; }
 static void fgs_note(int w) { (void)w; }
+enum { FGW_NO_ROOM };
+static void fgs_pass(int w, int vout, const char *what) { (void)w; (void)vout; (void)what; }
 static int cv_osd_pipeline_ok(void) { return 0; }
 typedef struct { uint64_t va; uint32_t w, h, pitch; } OsdPic;
 static OsdPic osd_picture(int32_t handle, uint32_t idx) { (void)handle; (void)idx; OsdPic p = { 0 }; return p; }

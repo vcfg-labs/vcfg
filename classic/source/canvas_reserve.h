@@ -9,6 +9,8 @@
 // What dies on trial is the reserve's fault and nobody else's: the other self-healers forget that start (rm_blame) and the crash handler adapts nothing.
 // Where it has worked, only two starts in a row that crash end it. One thing on trial at a time: it waits for a render size or a frame limit
 // (render_mode.h, uncap_auto.h), three starts at most; where both were on trial all the same, their judgement comes first and this start says nothing here.
+// PS4 Pro, the classic path: the same file and the same trial for another lesson. The valve had left 8 MB of the display reserve, a tiled 1920x1080 picture
+// takes 0x900000, and frame 120 was refused: the next start leaves 10 MB (g_pre_floor). Given up, it is 8 MB again.
 #ifndef VCFG_CANVAS_RESERVE_H
 #define VCFG_CANVAS_RESERVE_H
 #define CR_SURE_US 60000000ull
@@ -21,8 +23,11 @@ typedef struct {
     int seen, bad, open;             // frame 120 came; crashes in a row where it has worked; a start with it has begun
     long long crash;                 // the report that was there then
 } CrMemo;
+static int g_cr_next = 0;   // a refusal of this start was left to the next one (cr_on_refuse returned 1)
 static CrMemo g_cr;
 static int g_cr_may;                 // plugin_load: this start is no passive and no classic one by its settings
+static int g_cr_pro;                 // the same on a PS4 Pro, where the classic path is the one that learns
+static int g_pr_short;               // a Pro gave a reserve back that was too small for its picture
 static int g_cr_over;                // this start has nothing more to say
 static void rm_blame(void);          // render_mode.h
 /* canvas reserve core */
@@ -79,7 +84,7 @@ static int cr_put(const char *end, const char *t, int n)   // 1 = on the disk, w
 {
     char p[64], tmp[64];
     cr_path(p, sizeof(p), end);
-    cr_path(tmp, sizeof(tmp), "tmp");
+    snprintf(tmp, sizeof(tmp), "%s.tmp", p);   // one for each: the game's thread may write the .lost while the io thread writes the .txt
     const int fd = sceKernelOpen(tmp, 0x601 /*O_WRONLY|O_CREAT|O_TRUNC*/, 0666);
     if (fd < 0) return 0;
     const long w = (long)sceKernelWrite(fd, t, (size_t)n);
@@ -109,15 +114,29 @@ static int cr_on_refuse(const char *why)
         STAGE("canvas reserve: frame %u refused %s with 0x%x bytes less told to the game (%u answers) -> not again in this version", g_flips, why, CV_BOOT_RESERVE, g_cv_boot_reserve_n);
     } else if (st == CR_WAIT) {
         STAGE("canvas reserve: frame %u refused %s, this start did without the room -> the next one keeps it", g_flips, why);
-        return 1;
+        return g_cr_next = 1;
     } else if (st == CR_WRITE) {
         const CrMemo m = { 0 };
         if (!cr_save(&m)) return 0;
         STAGE("canvas reserve: frame %u refused %s, the game took all but the 8 MB it was not told of (%u answers) -> canvres-%s.txt: the next start keeps 0x%x for the canvas",
               g_flips, why, g_avail_reserve_n, g_title_id, CV_BOOT_RESERVE);
-        return 1;
+        return g_cr_next = 1;
     }
     return 0;
+}
+// PS4 Pro, classic, no display memory at frame 120. fits: 10 MB would have held a picture
+static void pr_on_refuse(int fits)
+{
+    const int st = cr_refuse_step(g_is_neo > 0 && !g_canvas_mode, 1, g_cv_res_memo, cr_read(), g_pr_short && fits, cr_lost_read());
+    if (st == CR_DROP) {
+        cr_drop("no display memory with the 10 MB reserve either");
+        STAGE("pro reserve: frame %u refused with the 0x%zx floor -> 8 MB again, not again in this version", g_flips, g_pre_floor);
+    } else if (st == CR_WRITE) {
+        const CrMemo m = { 0 };
+        if (cr_save(&m))
+            STAGE("pro reserve: frame %u refused, the 8 MB left of the display reserve hold no tiled picture -> canvres-%s.txt: the next start keeps 0x%x",
+                  g_flips, g_title_id, PRE_FLOOR_PRO);
+    }
 }
 // The crash report that is there, the last one or the one before it: RETRY in the launcher and frame 120 move a report to .prev, with its time and size.
 static long long cr_sig(void)
@@ -134,8 +153,8 @@ static long long cr_sig(void)
 static void cr_last_start(void)   // plugin_load, after rm_last_start and before the other self-healers look at the last start
 {
     if (!cr_load(&g_cr) || !g_cr.open) return;
-    const long long sig = cr_sig();
-    const int crash = sig && sig != g_cr.crash, tried = !g_cr.ok, seen = g_cr.seen, drop = cr_settle(&g_cr, crash, g_rm_blamed);
+    const long long sig = cr_sig();   // newer than the one that was there (its low half is the time): the launcher may have deleted that, and .prev is older
+    const int crash = (uint32_t)sig > (uint32_t)g_cr.crash, tried = !g_cr.ok, seen = g_cr.seen, drop = cr_settle(&g_cr, crash, g_rm_blamed);
     STAGE("canvas reserve: the last start with it (%s): %s%s -> %s", tried ? "on trial" : "it has worked",
           crash ? "crash report" : seen || !tried ? "frames shown" : "ended before frame 120", g_rm_blamed ? ", something else was on trial" : "",
           drop ? "not again in this version" : "kept");
@@ -146,7 +165,9 @@ static void cr_last_start(void)   // plugin_load, after rm_last_start and before
 static void cr_boot(void)   // the end of plugin_load, before the game asks for memory
 {
     CrMemo m;
-    if (!g_cr_may || !g_canvas_mode || !g_ss_enabled || g_is_neo > 0 || !cr_load(&m)) return;
+    const int pro = g_is_neo > 0;
+    if (pro ? !g_cr_pro || g_canvas_mode : !g_cr_may || !g_canvas_mode || !g_ss_enabled) return;
+    if (!cr_load(&m)) return;
     if (!m.ok && m.waits < CR_WAITS && (g_rm_trying || g_ua_trying)) {
         m.waits++;
         cr_save(&m);
@@ -160,7 +181,15 @@ static void cr_boot(void)   // the end of plugin_load, before the game asks for 
     g_cr = m;
     g_cv_res_memo = 1;
     g_cr_trying = !m.ok;
-    STAGE("canvas reserve: canvres-%s.txt -> a canvas start tells the game of less memory (%s)", g_title_id, m.ok ? "it has worked" : "on trial");
+    if (pro) g_pre_floor = PRE_FLOOR_PRO;
+    STAGE("canvas reserve: canvres-%s.txt -> %s (%s)", g_title_id, pro ? "the valve leaves 10 MB of the display reserve" : "a canvas start tells the game of less memory", m.ok ? "it has worked" : "on trial");
+}
+// The player restarts the game from the menu: a start on trial says nothing then. on 0: the system refused the restart, the game goes on.
+static void cr_wanted(int on)
+{
+    if (!g_cv_res_memo || g_cr_over || g_cr.ok || g_cr.open == !on) return;
+    g_cr.open = !on;
+    cr_save(&g_cr);
 }
 static void cr_io(uint64_t now)   // io thread, from frame 120 on, once a second
 {
