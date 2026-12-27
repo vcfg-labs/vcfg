@@ -23,11 +23,11 @@ SRC = ROOT / "classic" / "source"
 BETA_ON = ["load_gate", "np_slim", "ring_auto", "scan_tail",
            "sysflex_probe", "sysflex", "early_first", "gf_ladder", "res_plan",
            "borrow", "acq_probe", "load_pause", "pool_log",
-           "np720", "valve_flex", "gov_depth", "flip64",
+           "np720", "valve_flex", "gov_depth", "flip64", "post_only",
            "post_budget", "late_tail", "fade_hi"]
-INI_KEYS = BETA_ON[17:]
+INI_KEYS = BETA_ON[18:]
 MEM_ITEMS = BETA_ON[4:13]
-ZERO_OFF = ("gov_depth", "valve_flex", "flip64")   # their readers make "0" / "off" off in a release too
+ZERO_OFF = ("gov_depth", "valve_flex", "flip64", "post_only")   # their readers make "0" / "off" off in a release too
 # BETAHEAL global beta_default reads; -DBETA_EXP_OFF=1 = this title's beta defaults were healed off
 HEAL_GLOBAL = "#ifndef BETA_EXP_OFF\n#define BETA_EXP_OFF 0\n#endif\nstatic int g_beta_exp_off = BETA_EXP_OFF;\n"
 

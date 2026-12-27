@@ -111,14 +111,20 @@ regenerates `classic/source/shaders.h` on every build.
      moves (a dark fade with noisy motion vectors is no longer warped with them). `fade_hi:` line in `probe.log`,
      `fade_hi frames` on the `FRAMES` lines.
    The app keeps these keys (`= 1` and `= 0`) and `force_fg` when it saves the game's settings.
-5. **Overlay only** (FPS counter with FG off): in the app, **03 OVERLAY → With FG off** switches between
-   `NO PLUGIN` (default, the game runs without VCFG) and `OVERLAY ONLY` (`overlay_only = 0|1` in
+5. **Overlay only / sharpen only** (with FG off): in the app, **03 OVERLAY → With FG off** switches between
+   `NO PLUGIN` (default, the game runs without VCFG), `SHARPEN` (below) and `OVERLAY ONLY` (`overlay_only = 0|1` in
    `vcfg_launcher.ini`, default 0). With `OVERLAY ONLY`, a game whose FG is off and whose overlay is on keeps the
    classic plugin mapped (also for new-engine games); the app writes `overlay_only = 1` to
    `/data/bb_probe/config-<TITLE>.ini`. The plugin then sets up no frame generation: no FG buffers, no early memory
    reserve, no flip-rate change. It only draws the counter and the menu (~0.9 MB). FG switched on in the in-game menu
    comes with the next start of the game; the menu offers that restart (Cross, and Cross again). `probe.log` gets an `overlay_only:` line
    at start. The game card shows `OVERLAY ONLY`.
+   The third value, `SHARPEN` (`post_only = 1`, default 0), includes `OVERLAY ONLY` and also keeps the plugin for a game
+   whose FG is off and whose Sharpness or Anti-aliasing is on: the game's own frame is sharpened in place, with no generated
+   frames, no FG buffers and the game's own flip rate. The launcher and the in-game menu show the Sharpness and Anti-aliasing rows only then,
+   and the menu changes them live. A frame that cannot be
+   sharpened goes out untouched, with one `post_only` line in the log. `/data/bb_probe/post_only` with `0` switches it off for
+   every game; a beta start that crashed switches it off for that game.
 
 **Disable / clean reset:** in **04 PLUGIN**, Square twice (**TURN OFF**) and R2 twice (**WIPE ALL**) both remove
 VCFG plugin files, VCFG `plugins.ini` entries/backups, and VCFG settings, adaptation and profiles. They keep logs in

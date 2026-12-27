@@ -169,6 +169,9 @@ static int hz_sanitize(int h) { return (h == 100 || h == 120) ? h : 60; }
 static int mult_sanitize(int m) { return (m >= 3 && m <= MULT_AUTO) ? m : 2; }
 static int fg_ver_sanitize(int v) { return v == 2 ? 2 : 1; }
 static int ov_only(const App *a, const Game *g) { return a->overlay_only && g && !g->testing && !g->s.fg && g->s.overlay > 0; }
+// "With FG off" on SHARPEN: a game with FG off and Sharpness or Anti-aliasing on stays mapped too, and its file says post_only=1:
+// the plugin sharpens the game's own frame. It includes OVERLAY ONLY, so the row sets both keys.
+static int post_only(const App *a, const Game *g) { return a->post_only && g && !g->testing && !g->s.fg && (g->s.sharp > 0 || g->s.enhance > 0); }
 // The same without the counter: the output rate, or FG switched off in the game's own menu (config-<TITLE>.ini as the plugin saves it,
 // MENU_SAVED, or menu_off=1 once the app has rewritten it). Without the plugin that menu would be gone, and with it the way back.
 // Switched off here, in the app, the game is taken out of plugins.ini as ever.
@@ -492,7 +495,7 @@ static size_t opt_append(char *buf, size_t cap, const GameOpt *o)
 /* end game opt core */
 /* keep rest core */
 // Every other key of the old file (mode, upscale_factor, a row a newer plugin added, ...) is carried as written: the app
-// rewrites only what it has a row for. Not carried: what the app leaves out on purpose (overlay_only, menu_off) and
+// rewrites only what it has a row for. Not carried: what the app leaves out on purpose (overlay_only, post_only, menu_off) and
 // upscale, the plugin's second name for enhance.
 static int ini_line_key(const char *p, const char *e, char *key, size_t cap, const char **val)
 {
@@ -526,7 +529,7 @@ static size_t keep_rest_append(char *buf, size_t cap, const char *old)
     for (const char *p = old; *p; ) {
         const char *e = p; while (*e && *e != '\r' && *e != '\n') e++;
         char k[32]; const char *v;
-        if (ini_line_key(p, e, k, sizeof(k), &v) && strcmp(k, "overlay_only") && strcmp(k, "menu_off") && strcmp(k, "upscale") &&
+        if (ini_line_key(p, e, k, sizeof(k), &v) && strcmp(k, "overlay_only") && strcmp(k, "post_only") && strcmp(k, "menu_off") && strcmp(k, "upscale") &&
             !ini_has_key(buf, n0, k)) {
             const char *ve = e; while (ve > v && (ve[-1] == ' ' || ve[-1] == '\t')) ve--;
             size_t need = strlen(k) + (size_t)(ve - v) + 2u;
@@ -1619,6 +1622,7 @@ static void load_settings(App *a)
                               fg_ver_sanitize(ini_int(t, "fg_ver", 0)), hz_sanitize(ini_int(t, "target_hz", 60)), mult_sanitize(ini_int(t, "fg_mult", 2)) };
     a->overlay_pos = ini_int(t, "overlay_pos", 4); a->overlay_opacity = ini_int(t, "overlay_opacity", 80);
     a->overlay_only = ini_int(t, "overlay_only", 0) != 0;
+    a->post_only = ini_int(t, "post_only", 0) != 0;
     a->menu_combo = menu_combo_sanitize((uint32_t)ini_int(t, "menu_combo", (int)MENU_COMBO_DEFAULT));   // preset or recorded mask, else L3 + R3
     a->dark_theme = ini_int(t, "dark_theme", 1);
     a->pro_try = pro_try_from_ini(t);   // PROTRY switch (06 BETA, L2)
@@ -1756,9 +1760,11 @@ static void load_settings(App *a)
 // SLIM (owner, 2026-11-18; second review, B): the five options the app no longer offers are written as off, whatever
 // an old vcfg_launcher.ini / config file brought in - CROSS on Defaults, the advisor's R2 and a plain overlay change
 // all save the whole profile, and the bundled new-engine plugin reads preset / sharp / enhance from that file itself.
-static void settings_slim(Settings *s)
+// post: "With FG off" is on SHARPEN, which keeps Sharpness and Anti-aliasing where frame generation is off (main.c cfg_slim).
+static void settings_slim(Settings *s, int post)
 {
-    s->preset = 0; s->sharp = 0; s->enhance = 0; s->b30 = 0; s->shq = 0;
+    s->preset = 0; s->b30 = 0; s->shq = 0;
+    if (!post || s->fg) { s->sharp = 0; s->enhance = 0; }
     s->fg_ver = fg_ver_sanitize(s->fg_ver);
     s->target_hz = hz_sanitize(s->target_hz);
     s->fg_mult = mult_sanitize(s->fg_mult);
@@ -1776,8 +1782,8 @@ static int pro_strikes_clear(const char *id)
 static void save_settings(App *a)
 {
     char buf[2048], path[96];
-    settings_slim(&a->defaults);
-    for (int i = 0; i < a->ngames; i++) settings_slim(&a->games[i].s);
+    settings_slim(&a->defaults, a->post_only);
+    for (int i = 0; i < a->ngames; i++) settings_slim(&a->games[i].s, a->post_only);
     if (file_exists(CFGDIR "/vcfg_off")) {
         a->turned_off = 1;
         snprintf(a->status, sizeof(a->status), "VCFG IS TURNED OFF - PRESS CROSS ON 04 PLUGIN TO ENABLE");
@@ -1790,12 +1796,12 @@ static void save_settings(App *a)
     snprintf(buf, sizeof(buf),
              "fg=%d\npreset=%d\nsharp=%d\nenhance=%d\noverlay=%d\nbelow30=%d\nshallow_queue=%d\n"
              "fg_ver=%d\ntarget_hz=%d\nfg_mult=%d\n"
-             "overlay_pos=%d\noverlay_opacity=%d\noverlay_only=%d\nmenu_combo=%u\n"
+             "overlay_pos=%d\noverlay_opacity=%d\noverlay_only=%d\npost_only=%d\nmenu_combo=%u\n"
              "dark_theme=%d\nauto_send=%d\ntelemetry_host=%s\ntelemetry_port=%d\n"
              "update_never_check=%d\nupdate_host=%s\nupdate_port=%d\nupdate_path=%s\n",
              a->defaults.fg, a->defaults.preset, a->defaults.sharp, a->defaults.enhance, a->defaults.overlay,
              a->defaults.b30, a->defaults.shq, a->defaults.fg_ver, a->defaults.target_hz, a->defaults.fg_mult,
-             a->overlay_pos, a->overlay_opacity, a->overlay_only ? 1 : 0, combo, a->dark_theme,
+             a->overlay_pos, a->overlay_opacity, a->overlay_only ? 1 : 0, a->post_only ? 1 : 0, combo, a->dark_theme,
              a->net_telemetry, a->telemetry_host, a->telemetry_port > 0 ? a->telemetry_port : 8765,
              a->update_never_check ? 1 : 0,
              a->update_host[0] ? a->update_host : "SERVER",
@@ -1839,7 +1845,7 @@ static void save_settings(App *a)
                      s->fg, s->preset, s->sharp, s->enhance, s->overlay, a->overlay_opacity, combo, s->fg_ver, s->target_hz, s->fg_mult);
             write_all(CFGDIR "/vcfg.ini", buf, strlen(buf));
         }
-        if (!uses_vcfg_ini(g) || ov_only(a, g) || hz_only(g)) {   // overlay/hz-only also writes config-<TITLE>.ini for the classic engine
+        if (!uses_vcfg_ini(g) || ov_only(a, g) || post_only(a, g) || hz_only(g)) {   // overlay/hz-only also writes config-<TITLE>.ini for the classic engine
             int bmode = game_buf(g);
             int pcopy = d->manual_mode ? ((g->buf_sel == BUF_2BUF) ? 1 : (g->buf_sel == BUF_STD) ? 2 : 0) : 0;
             int sm = d->manual_mode ? d->shave_mode : 0;
@@ -1882,6 +1888,7 @@ static void save_settings(App *a)
             const int turned_on = s->fg && cb && !ini_int((const char *)cb, "framegen", 1);
             free(cb);
             if (ov_only(a, g)) { size_t bl = strlen(buf); snprintf(buf + bl, sizeof(buf) - bl, "overlay_only=1\n"); }
+            if (post_only(a, g)) { size_t bl = strlen(buf); snprintf(buf + bl, sizeof(buf) - bl, "post_only=1\n"); }
             if (!s->fg && g->menu_off) { size_t bl = strlen(buf); snprintf(buf + bl, sizeof(buf) - bl, "menu_off=%d\n", g->menu_off); }   // for the app's next start; the plugin does not read it
             write_all(path, buf, strlen(buf));
             snprintf(path, sizeof(path), CFGDIR "/tile_%s", g->id);
@@ -2078,7 +2085,7 @@ static void build_map(const App *a)
         if (dup) continue;
         Map *m = &g_map[g_nmap++]; snprintf(m->id, sizeof(m->id), "%s", k_sup[t].id);
         const Game *g = find_game(a, k_sup[t].id);   // the player's engine choice, if the game is listed
-        m->prx = testing_blocks(k_sup[t].testing) ? NULL : (ov_only(a, g) || hz_only(g)) ? ov_prx(g) : (g && !g->s.fg) ? NULL : g ? prx_of(game_engine(g)) : k_sup[t].prx;
+        m->prx = testing_blocks(k_sup[t].testing) ? NULL : (ov_only(a, g) || post_only(a, g) || hz_only(g)) ? ov_prx(g) : (g && !g->s.fg) ? NULL : g ? prx_of(game_engine(g)) : k_sup[t].prx;
         m->why = testing_blocks(k_sup[t].testing) ? "testing" : "fg off";
     }
     for (unsigned ai = 0; ai < sizeof(k_vcfg_title_aliases) / sizeof(k_vcfg_title_aliases[0]) && g_nmap < MAPMAX; ai++) {
@@ -2092,7 +2099,7 @@ static void build_map(const App *a)
         Map *m = &g_map[g_nmap++]; snprintf(m->id, sizeof(m->id), "%s", id);
         const Game *g = find_game(a, id);
         if (!g) g = find_game(a, sup->id);
-        m->prx = testing_blocks(sup->testing) ? NULL : (ov_only(a, g) || hz_only(g)) ? ov_prx(g) : (g && !g->s.fg) ? NULL : g ? prx_of(game_engine(g)) : sup->prx;
+        m->prx = testing_blocks(sup->testing) ? NULL : (ov_only(a, g) || post_only(a, g) || hz_only(g)) ? ov_prx(g) : (g && !g->s.fg) ? NULL : g ? prx_of(game_engine(g)) : sup->prx;
         m->why = testing_blocks(sup->testing) ? "testing" : "fg off";
     }
     for (int i = 0; i < a->ngames && g_nmap < MAPMAX; i++) {
@@ -2102,7 +2109,7 @@ static void build_map(const App *a)
         for (int k = 0; k < g_nmap; k++) if (!strcmp(g_map[k].id, g->id)) { dup = 1; break; }
         if (dup) continue;
         Map *m = &g_map[g_nmap++]; snprintf(m->id, sizeof(m->id), "%s", g->id);
-        m->prx = (!testing_blocks(g->testing) && g->s.fg) ? prx_of(game_engine(g)) : (ov_only(a, g) || hz_only(g)) ? ov_prx(g) : NULL;
+        m->prx = (!testing_blocks(g->testing) && g->s.fg) ? prx_of(game_engine(g)) : (ov_only(a, g) || post_only(a, g) || hz_only(g)) ? ov_prx(g) : NULL;
         m->why = testing_blocks(g->testing) ? "testing" : "fg off";
     }
 }
@@ -2711,7 +2718,7 @@ static uint64_t exp_sig(const App *a)
         for (const char *c = a->games[i].id; *c; c++) { h ^= (uint64_t)(unsigned char)*c; h *= 1099511628211ull; }
         h ^= (uint64_t)(a->games[i].s.fg != 0) + (uint64_t)i * 31u; h *= 1099511628211ull;
         h ^= (uint64_t)a->games[i].eng_sel * 7u + (uint64_t)i * 131u; h *= 1099511628211ull;   // engine choice changes the mapping
-        h ^= (uint64_t)(ov_only(a, &a->games[i]) || hz_only(&a->games[i])) * 13u + (uint64_t)i * 257u; h *= 1099511628211ull;   // overlay/hz-only keeps a FG-off game mapped
+        h ^= (uint64_t)(ov_only(a, &a->games[i]) || post_only(a, &a->games[i]) || hz_only(&a->games[i])) * 13u + (uint64_t)i * 257u; h *= 1099511628211ull;   // overlay/hz-only keeps a FG-off game mapped
     }
     return h;
 }

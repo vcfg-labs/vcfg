@@ -87,7 +87,7 @@ def main() -> int:
         "no other write of the new engine's three options"
     launcher = (ROOT / "launcher" / "src" / "main.c").read_text(encoding="utf-8")
     save = func(launcher, "static void save_settings(App *a)")
-    assert save.index("settings_slim(&a->defaults);") < save.index("write_all(") and "settings_slim(&a->games[i].s)" in save, \
+    assert save.index("settings_slim(&a->defaults, a->post_only);") < save.index("write_all(") and "settings_slim(&a->games[i].s, a->post_only)" in save, \
         "the app writes the five options as off before anything is saved"
     init = re.search(r"static volatile fg_config_t g_cfg = \{ 1, 8, 0, 0 /\* SLIM: no sharpening \*/, 0,", MAIN)
     assert init, "the built-in config starts with sharpness 0 and Enhance 0"

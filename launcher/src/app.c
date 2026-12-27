@@ -328,6 +328,7 @@ static void draw_card(Canvas *c, App *a, Game *g, int idx, int x, int y, int w, 
     else if (a->turned_off) cat(lab, "VCFG TURNED OFF");
     else if (g->testing == TESTING_NO_MEMORY) cat(lab, no_memory_text(NM_CARD));   // the game takes the whole DirectMemory pool
     else if (g->testing) cat(lab, "UNSTABLE, OFF");
+    else if (!g->s.fg && a->post_only && (g->s.sharp > 0 || g->s.enhance > 0)) cat(lab, "FG OFF/SHARPEN");   // main.c post_only
     else if (!g->s.fg && a->overlay_only && g->s.overlay > 0) cat(lab, "OVERLAY ONLY");   // main.c ov_only: classic, counter only
     else if (!g->s.fg && (g->s.target_hz == 100 || g->s.target_hz == 120)) cat(lab, g->s.target_hz == 120 ? "120 HZ IN GAME" : "100 HZ IN GAME");
     else if (!g->s.fg && g->menu_off) cat(lab, "FG OFF/PLUGIN ON");
@@ -413,11 +414,11 @@ static void draw_rows(Canvas *c, App *a, int x, int y, int w, const char *head, 
     }
 }
 // Rows 0..9 of the settings panel, plus Row 10 (Pipeline control / Theme). SLIM keeps Mode (1), Sharpness (2),
-// Anti-aliasing (3), Below 30 FPS (5) and Low latency (6) hidden and fixed off. FG version (7) and Multiplier (9)
+// Anti-aliasing (3), Below 30 FPS (5) and Low latency (6) hidden and fixed off, but 2 and 3 with ROWS_POST and FG off. FG version (7) and Multiplier (9)
 // appear when FG is on; Refresh rate (8, applied inside launched games only) and Row 10 are always shown.
 // Rows 11..17 are a game's own (GameOpt), as in the menu in the game: 11 FPS lock, 12 Render scale, 13 Upscaler (with a render scale),
 // 14 Unlock FPS; with FG on 15 HUD protection, 16 Game vectors (L3), 17 Force FG. Not in the defaults and not for the new engine.
-enum { ROWS_DEFAULTS = 4, ROWS_NO_SCALE = 8 };   // lock20 flags: the panel has no game; Render scale is off
+enum { ROWS_DEFAULTS = 4, ROWS_NO_SCALE = 8, ROWS_POST = 16 };   // lock20 flags: the panel has no game; Render scale is off; With FG off = SHARPEN
 static const int k_row_order[] = { 0, 7, 8, 9, 1, 2, 3, 4, 16, 15, 11, 17, 18, 5, 6, 12, 14, 13, 10 };   // as the menu in the game, which has no 18
 #define ROWS_ALL ((int)(sizeof(k_row_order) / sizeof(k_row_order[0])))
 static int settings_row_visible(const Settings *s, int lock20, int row)
@@ -429,6 +430,7 @@ static int settings_row_visible(const Settings *s, int lock20, int row)
         return row == 16 ? s->fg && s->fg_ver != 2 : row <= 14 || s->fg;
     }
     if (row == 7 || row == 9) return s->fg != 0;
+    if (row == 2 || row == 3) return (lock20 & ROWS_POST) && !s->fg;
     return row == 0 || row == 4 || row == 8 || row == 10;
 }
 static int settings_lock20(const App *a, const Game *g)
@@ -438,6 +440,7 @@ static int settings_lock20(const App *a, const Game *g)
     if (a->tab == TAB_GAMES && g && uses_vcfg_ini(g)) flags |= 2;
     if (a->tab != TAB_GAMES || !g) flags |= ROWS_DEFAULTS;
     else if (!g->opt.rscale) flags |= ROWS_NO_SCALE;
+    if (a->post_only) flags |= ROWS_POST;
     return flags;
 }
 // Next visible row from row in direction dir (wraps, in the order they are drawn).
@@ -498,7 +501,7 @@ static const char *settings_row_guide(int row, int game)
     switch (row) {
     case 0: return "FRAME GENERATION: generates intermediate frames between game frames (30 -> 60/90/100/120 FPS).";
     case 1: return "MODE: QUALITY best image, SHARP crisper, FAST: Lower input lag, holds 60 below 30 FPS.";
-    case 2: return "SHARPNESS: sharpens the generated frame. 0 = off.";
+    case 2: return "SHARPNESS: 0 = off. Without FG it needs 03 OVERLAY > With FG off > SHARPEN.";
     case 3: return "ANTI-ALIASING: smooths jagged edges. OFF, LIGHT or STRONG.";
     case 4: return "PERFORMANCE OVERLAY: FPS counter and its corner.";
     case 5: return "BELOW 30 FPS: two generated frames when the game drops under 30 FPS (QUALITY or SHARP, needs spare memory).";
@@ -559,13 +562,14 @@ static void draw_detail(Canvas *c, App *a, int top, Game *g, Settings *s, const 
     int sel_i = n - 1;   // a->row is a row number (0..10): highlight where it is drawn
     for (int i = 0; i < n; i++) if (ids[i] == a->row) sel_i = i;
     int ovo = g && !g->testing && !s->fg && a->overlay_only && s->overlay > 0;   // main.c ov_only: mapped, counter only
+    int pso = g && !g->testing && !s->fg && a->post_only && (s->sharp > 0 || s->enhance > 0);   // main.c post_only: mapped, the game's frame sharpened
     int hzo = g && !g->testing && !s->fg && (s->target_hz == 100 || s->target_hz == 120);
     int alone = g && !g->testing && !s->fg && g->menu_off;   // FG off, the plugin stays for the game's menu and the rows that work without FG
-    int noplug = g && g->installed && (testing_blocks(g->testing) || !s->fg) && !ovo && !hzo && !alone;   // the card's rule: plugins.ini maps no plugin for it
+    int noplug = g && g->installed && (testing_blocks(g->testing) || !s->fg) && !ovo && !pso && !hzo && !alone;   // the card's rule: plugins.ini maps no plugin for it
     int nm = g && g->installed && g->testing == TESTING_NO_MEMORY;
     const char *hz_sub = s->target_hz == 120 ? (s->fg ? "IF THE GAME MAKES 30 (120 HZ IN GAME)" : "NATIVE, 120 HZ IN GAME")
                        : s->target_hz == 100 ? (s->fg ? "IF THE GAME MAKES 30 (100 HZ IN GAME)" : "NATIVE, 100 HZ IN GAME")
-                       : (s->fg ? "IF THE GAME MAKES 30" : ovo ? "NATIVE, OVERLAY ONLY" : alone ? "FG OFF, PLUGIN ON" : "NATIVE");
+                       : (s->fg ? "IF THE GAME MAKES 30" : pso ? "NATIVE, SHARPENED" : ovo ? "NATIVE, OVERLAY ONLY" : alone ? "FG OFF, PLUGIN ON" : "NATIVE");
     const char *sub = nm ? no_memory_text(NM_SUB) : noplug ? "NATIVE, PLUGIN NOT LOADED" : hz_sub;
     draw_rows(c, a, M + left, y, c->w - 2 * M - left, head, (g && uses_vcfg_ini(g) && s->fg && !noplug && !nm) ? "60" : target_fps_str(s, s->fg && !noplug && !nm), sub, r, n, sel_i);
     int crash = g && dv_note(&g->dev, 1);   // its lines use that space
@@ -1176,7 +1180,7 @@ void app_draw(Canvas *c, App *a)
             else for (int i = 0; i < 6; i++) if (a->rec_peak & k_menu_combo_bits[i]) { if (r[3].value[0]) cat(r[3].value, "+"); cat(r[3].value, k_menu_combo_btn[i]); }
         }
         else menu_combo_name(a->menu_combo, r[3].value, (int)sizeof(r[3].value));
-        r[4] = (Row){ "With FG off", "", 0, 0 }; cat(r[4].value, a->overlay_only ? "OVERLAY ONLY" : "NO PLUGIN");
+        r[4] = (Row){ "With FG off", "", 0, 0 }; cat(r[4].value, a->post_only ? "SHARPEN" : a->overlay_only ? "OVERLAY ONLY" : "NO PLUGIN");
         (void)s;
         draw_rows(c, a, M + 520, top + 58, c->w - 2 * M - 520, "PERFORMANCE OVERLAY", "60", "GAME 30 / GPU 1.7 MS", r, 5, a->row);
         draw_text(c, &a->f->mono, M, top + 120, "SHOWS GAME FPS,", th.ink, 1);
@@ -1408,7 +1412,11 @@ int app_input(App *a, uint32_t b)
                     if (a->games[i].s.overlay > 0) a->games[i].s.overlay = corner * 2 + ((a->games[i].s.overlay - 1) & 1) + 1;
             }
             else if (a->row == 1) { step(&a->overlay_opacity, dir * 10, 20, 100, 0); a->opacity_dirty = 1; }
-            else if (a->row == 4) a->overlay_only = !a->overlay_only;   // issue #41: FG-off games keep the counter
+            else if (a->row == 4) {   // NO PLUGIN, OVERLAY ONLY (issue #41: FG-off games keep the counter), SHARPEN (that and the sharpening)
+                int v = a->post_only ? 2 : a->overlay_only;
+                step(&v, dir, 0, 2, 1);
+                a->overlay_only = v > 0; a->post_only = v == 2;
+            }
             else if (a->row == 3) {   // presets; a recorded combination continues from the start / the end of the list
                 int i = menu_combo_index(a->menu_combo); if (i < 0) i = dir > 0 ? -1 : MENU_COMBO_COUNT;
                 step(&i, dir, 0, MENU_COMBO_COUNT - 1, 1); a->menu_combo = menu_combo_from_index(i); set_msg(a, "");

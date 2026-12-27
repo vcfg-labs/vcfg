@@ -90,6 +90,7 @@ typedef struct {
     int force_fg;        // 0 = off (default), 1 = FG even on a game that runs a stable native 60 (paced to 30, forcefg core)
     int audio_fix_ini;   // 1 = audio_fix set in config.ini / config-<TITLE>.ini (the user's): wins over the adapt audio_fix_off latch
     int overlay_only;    // 0 = off (default), 1 = with framegen=0 and overlay>0: only the counter overlay, no FG set-up (issue #41)
+    int post_only;       // 0 = off (default), 1 = with framegen=0: sharpness / enhance on the game's own frame, in place (post_on)
     // BETADEF: the post_budget / late_tail / fade_hi of this load (cfg_defaults, then the files); they reach the globals
     // g_post_budget / g_late_tail / g_fade_hi / g_beta_ini_set only through beta_ini_commit, once after the parse
     int beta_ini_set;    // the k_beta_ini keys a config file set (post_budget 1, late_tail 2, fade_hi 4)
@@ -2432,6 +2433,31 @@ static int osd_fits(void)   // a picture the overlay can be drawn on
 {
     return g_fmt_supported && g_bw >= 640u && g_bh >= 360u && g_bw <= 3840u && g_bh <= 2160u;
 }
+// post_only: a start without frame generation sharpens the game's own frame in place, on the path the overlay takes (osd_only).
+// Off after two early crashes too, which is what heals a title in a release build, where BETAHEAL does not run.
+static int g_post_ok = 0;   // plugin_load: the gate LOG_DIR/post_only, "0" = off, off on a healed title
+static int post_on(void)
+{
+    return g_cfg.post_only && g_post_ok && g_boot_fg_off == 1 && !g_safe_never && !adapt_fg_forced_off() && osd_alone() &&
+           (g_cfg.sharpness > 0 || g_cfg.upscale > 0);
+}
+// Ask for the GPU block on one frame in 600 and at most ten times: every refused allocation writes to the log.
+static int post_try(void)
+{
+    static uint32_t frames;
+    return post_on() && frames < 6000u && frames++ % 600u == 0;
+}
+// 1: post_only is on and this frame cannot be sharpened (said once per reason). A list of more than GV_MAXE - 2 command
+// buffers (count, 0 on SubmitFlip) stays the game's own; the visible overlay still draws there, as without post_only.
+static int post_stop(int vout, uint32_t count)
+{
+    if (!post_on()) return 0;
+    const uint32_t why = !g_fmt_supported ? FGW_FORMAT : !osd_fits() ? FGW_RESOLUTION
+                         : __atomic_load_n(&g_gpu_state, __ATOMIC_ACQUIRE) != 1 ? FGW_GPU_NOT_READY : !g_sh8_ok ? FGW_SHADER
+                         : count > GV_MAXE - 2u && !cv_osd_want() ? FGW_TOO_MANY_DCB : FGW_NONE;
+    if (why) fgs_pass(why, vout, why == FGW_GPU_NOT_READY ? "post_only: no memory for the GPU block" : "post_only: not sharpened");
+    return why != FGW_NONE;
+}
 static int cv_osd_pipeline_ok(void)
 {
     return (g_inject_on == 8 || osd_alone()) && __atomic_load_n(&g_gpu_state, __ATOMIC_ACQUIRE) == 1 && g_sh8_ok && g_sh8_off[15] != 0 && osd_fits() &&
@@ -2579,6 +2605,7 @@ static void osd_build_slot(uint8_t *osd_mem, uint32_t *xy_out, uint32_t *wh_out,
         // inert gets its live state (ACTIVE / READY / INERT / LIMITED) and, when selected, its reason in the header line.
         OptState os; opt_state_now(&c, &os);
         int vis[OPT_ROW_N], nvis = opt_menu_rows_cv(c.framegen, c.preset, c.fps_lock, g_canvas_mode, vis);
+        nvis = opt_menu_add_post(vis, nvis, os.post);
         nvis = opt_menu_add_render(vis, nvis, os.rm);
         nvis = opt_menu_add_uncap(vis, nvis, os.uc);
 #ifdef OPT_ROW_UPSCALER
@@ -3725,6 +3752,7 @@ static void cfg_defaults(fg_config_t *c)
     c->force_fg       = 0;
     c->audio_fix_ini  = 0;
     c->overlay_only   = 0;
+    c->post_only      = 0;
     c->fg_ver         = 1;
     c->target_hz      = 60;
     c->fg_mult        = 2;
@@ -3821,6 +3849,7 @@ static int parse_ini_file_ex(const char *path, fg_config_t *c, uint32_t *hash_io
                 else if (strcmp(key, "menu_opacity") == 0) c->menu_opacity = val < 20 ? 20 : (val > 100 ? 100 : val);
                 else if (strcmp(key, "overlay") == 0) c->overlay = val < 0 ? 0 : (val > 8 ? 8 : val);
                 else if (strcmp(key, "overlay_only") == 0) c->overlay_only = (val != 0);
+                else if (strcmp(key, "post_only") == 0) c->post_only = (val != 0);
                 else if (strcmp(key, "menu_combo") == 0) c->menu_combo = menu_combo_sanitize((uint32_t)val);   // table only, else L3+R3
             }
         }
@@ -4033,11 +4062,14 @@ static int save_adapt_ini(void)
 // frame generation are fixed here, whatever an old config file, the launcher or the in-game menu says: no sharpening
 // (RCAS), no Enhance AA, the Quality 2x preset only (no Fast pulldown, no Sharp cubic), no below-30 mode, no shallow
 // queue. One place, so the passes behind them never run; their code is removed step by step after the console runs.
+// The one exception (owner, 2026-12-18): post_only without frame generation, which is there for the player's Sharpness and AA.
 static void cfg_slim(fg_config_t *c)
 {
     c->preset = 0;
-    c->sharpness = 0;
-    c->upscale = 0;
+    if (!c->post_only || c->framegen) {
+        c->sharpness = 0;
+        c->upscale = 0;
+    }
     c->below30 = 0;
     c->shallow_queue = 0;
 }
@@ -4411,6 +4443,7 @@ static void load_early_adapt_cfg(void)
     g_cfg.uncap_auto    = c.uncap_auto;
     g_cfg.upscaler      = c.upscaler;
     g_cfg.overlay_only  = c.overlay_only;
+    g_cfg.post_only     = c.post_only;
     g_boot_preset      = 0;   // SLIM (cfg_slim): Quality only; an old 'preset = 1' no longer makes shave14 keep 16 MiB (second review, B)
     g_ov_only          = c.overlay_only && !c.framegen && c.overlay > 0;
     if (!c.framegen && c.target_hz > 60) g_ov_only = 1;
@@ -4547,7 +4580,7 @@ static int g_beta_exp_off = 0;
 static const char *const k_beta_on[] = {"load_gate", "np_slim", "ring_auto", "scan_tail",
                                         "sysflex_probe", "sysflex", "early_first", "gf_ladder", "res_plan",
                                         "borrow", "acq_probe", "load_pause", "pool_log",
-                                        "np720", "valve_flex", "gov_depth", "flip64",
+                                        "np720", "valve_flex", "gov_depth", "flip64", "post_only",
                                         "post_budget", "late_tail", "fade_hi"};
 // the k_beta_on names that are config-<TITLE>.ini keys, not flag files; index i = bit (1 << i) of g_beta_ini_set
 static const char *const k_beta_ini[] = {"post_budget", "late_tail", "fade_hi"};
@@ -4614,7 +4647,8 @@ static int beta_flag_fd(int fd, const char *name, int zero_off)
 // (hung after the steady mark, then closed or killed); or no steady mark for the second start in a row (hung or killed
 // early twice). One quit before the steady mark (title screen) and any quit while the game still flips do not count.
 // Pure (string.h / stdint.h only); host-tested by tools/tests/test_beta_heal.py.
-#define BETA_EXP_KEYS_CAP 200
+#define BETA_EXP_KEYS_CAP 320                          // every k_beta_on name joined with '+' (test_post_only.py measures it)
+#define BETA_EXP_TEXT_CAP (BETA_EXP_KEYS_CAP + 320)   // the whole state file
 #define BETA_EXP_STALL_TICKS 10   // seconds without a flip that count as a hang while something is on trial (render_mode.h, uncap_auto.h)
 #define BETA_EXP_HANG_TICKS 25    // and for the beta defaults: a level load takes 13 to 22 s (the 5 marks in 341 starts of 2026-12-24, all of them loads)
 typedef struct { int exp, run, steady, stall, early, off; long long crash_sec; char keys[BETA_EXP_KEYS_CAP]; } BetaExpState;
@@ -4911,12 +4945,12 @@ static void flags_note(void)
     }
 }
 // the flag's own reader makes "0" / "off" off in a release too (beta_flag_fd's zero_off)
-static int beta_zero_off(const char *name) { return strcmp(name, "gov_depth") == 0 || strcmp(name, "valve_flex") == 0 || strcmp(name, "flip64") == 0; }
+static int beta_zero_off(const char *name) { return strcmp(name, "gov_depth") == 0 || strcmp(name, "valve_flex") == 0 || strcmp(name, "flip64") == 0 || strcmp(name, "post_only") == 0; }
 // BETADEF: one boot line with the effective state of each k_beta_on flag and oom_adapt, and where it comes from
 // (file / default); the flags' own readers decide the same way (beta_flag_fd, load_gate_eff, boot_flag_read)
 static void beta_defaults_note(void)
 {
-    char line[256];
+    char line[384];
     int k = snprintf(line, sizeof(line), "beta defaults: %s build (" VCFG_TRACE_VERSION "):",
                      !(VCFG_IS_BETA) ? "release" : g_beta_exp_off ? "beta, healed off" : "beta");
     for (size_t i = 0; i < sizeof(k_beta_on) / sizeof(k_beta_on[0]) && k > 0 && (size_t)k < sizeof(line); i++) {
@@ -4925,7 +4959,7 @@ static void beta_defaults_note(void)
         if (beta_ini_bit(nm)) continue;        // the config keys too (beta_ini_note)
         char path[64], t[8];
         snprintf(path, sizeof(path), LOG_DIR "/%s", nm);
-        int has = flag_fd_text(sceKernelOpen(path, 0, 0), t, sizeof(t)), def = beta_default(nm);
+        int has = flag_fd_text(sceKernelOpen(path, 0, 0), t, sizeof(t)), def = strcmp(nm, "post_only") == 0 ? !g_beta_exp_off : beta_default(nm);
         int on = strcmp(nm, "load_gate") == 0
                      ? load_gate_eff(has ? t : NULL, vcfg_in_family(g_title_id, ISSUE81_FAMILY), def)
                      : beta_flag_eff(has ? t : NULL, def, beta_zero_off(nm));
@@ -5449,7 +5483,7 @@ static int warm_may(const fg_config_t *c)
     char p[96], t[8];
     int on = WARM_DEFAULT;
     if (mem_read_text(LOG_DIR "/warm_off", t, sizeof(t))) on = t[0] != '0';
-    if (!on || c->overlay_only || adapt_fg_forced_off() || !g_title_id[0]) return 0;
+    if (!on || c->overlay_only || c->post_only || adapt_fg_forced_off() || !g_title_id[0]) return 0;
     snprintf(p, sizeof(p), LOG_DIR "/crash-%s.txt", g_title_id);
     const int crashed = warm_there(p);
     warm_path(p, sizeof(p));
@@ -5706,7 +5740,7 @@ static uint64_t g_bx_w_t = 0;
 // 1 = the state file holds g_bx; 0 = it could not be written (open or write refused)
 static int beta_exp_write(void)
 {
-    char sp[64], t[384];
+    char sp[64], t[BETA_EXP_TEXT_CAP];
     snprintf(sp, sizeof(sp), LOG_DIR "/betaexp-%s.ini", g_title_id);
     int n = beta_exp_format(t, sizeof(t), &g_bx, g_title_id);
     if (n <= 0) return 0;
@@ -5723,7 +5757,7 @@ static int beta_exp_write(void)
 static void beta_exp_heal(void)
 {
     if (!(VCFG_IS_BETA) || strncmp(g_title_id, "CUSA", 4) != 0 || g_bench_enabled) return;
-    static char sp[64], cp[64], t[512];
+    static char sp[64], cp[64], t[BETA_EXP_TEXT_CAP];
     snprintf(sp, sizeof(sp), LOG_DIR "/betaexp-%s.ini", g_title_id);
     snprintf(cp, sizeof(cp), LOG_DIR "/crash-%s.txt", g_title_id);
     if (mem_read_text(sp, t, sizeof(t))) beta_exp_parse(t, &g_bx);
@@ -10028,6 +10062,7 @@ static void opt_state_now(const fg_config_t *c, OptState *s)
     s->mult_cap = cv_gov_nm_cap != 0u;
     s->auto_want = (int)__atomic_load_n(&g_am.mult, __ATOMIC_RELAXED); s->room = (int)__atomic_load_n(&g_am.room, __ATOMIC_RELAXED);
     s->render_mode = c->render_mode;
+    s->post = c->post_only && !c->framegen && g_post_ok && g_boot_fg_off == 1;
     s->rm = rm_row(c->render_mode, &s->rm_boot);
     rm_words(s->rm_text, sizeof(s->rm_text), c->render_mode, s->rm_boot);
     s->uncap_auto = c->uncap_auto;
@@ -10250,6 +10285,7 @@ static void cfg_save_game_ini(void)
     fprintf(f, "upscaler = %d\n", c.upscaler ? 1 : 0);
 #endif
     if (c.overlay_only) fprintf(f, "overlay_only = 1\n");             // issue #41: kept by a menu save
+    if (c.post_only) fprintf(f, "post_only = 1\n");                   // the same for the launcher's "sharpen" choice
     if (c.audio_fix_ini) fprintf(f, "audio_fix = %d\n", c.audio_fix);   // the user's audio_fix: a menu save must not drop it (the adapt latch would turn it off)
     int bad = fflush(f) != 0 || ferror(f);
     bad |= fclose(f) != 0;
@@ -14008,6 +14044,7 @@ static uint32_t fgs_gate_why_now(void)
 // flips: of this path. The first frames after the set-up starts only wait for the buffers, so the line comes later.
 static void fgs_pass_gpu(int vout, uint32_t flips)
 {
+    if (post_stop(vout, 0)) return;
     const uint32_t why = fgs_gpu_why(fgs_gate_now());
     if (g_gpu_state < 0 || flips >= INJECT_AFTER_FLIPS + 180u)
         fgs_pass(why, vout, g_gpu_state < 0 ? "the GPU block failed to start" : "the GPU block has not started");
@@ -14034,7 +14071,7 @@ static void fg_slot_reused(uint32_t slot)
 
 static void gpu_init_step(uint32_t handle)
 {
-    if (g_gpu_state == 0 ? mbufs_ready(handle) || (osd_alone() && osd_fits() && cv_osd_want()) : g_gpu_menu && mbufs_ready(handle)) gpu_init();
+    if (g_gpu_state == 0 ? mbufs_ready(handle) || (osd_alone() && osd_fits() && (cv_osd_want() || post_try())) : g_gpu_menu && mbufs_ready(handle)) gpu_init();
 }
 static OsdPic osd_picture(int32_t handle, uint32_t idx)
 {
@@ -14186,7 +14223,7 @@ static int32_t flip_inner_ex(int has_wl, uint32_t workload, uint32_t count, void
     }
 
     menu_rest();
-    const int osd_only = g_inject_on == 0 && osd_alone() && cv_osd_want();   // MENU: the overlay on the game's frame, nothing else
+    const int osd_only = g_inject_on == 0 && osd_alone() && (cv_osd_want() || post_on());   // MENU: the overlay on the game's frame, nothing else
     if ((g_inject_on || osd_only) && g_flips >= INJECT_AFTER_FLIPS && count > flip_dcb_max()) {   // no generation and no overlay on this flip: say so once
         fgs_note(FGW_TOO_MANY_DCB);
         static int many_dcb_logged = 0;
@@ -14709,7 +14746,7 @@ static int32_t flip_inner_ex(int has_wl, uint32_t workload, uint32_t count, void
                     }
                     flip_idx = mi1;
                     second_flip = 1;
-                } else if (!g_canvas_mode && (g_inject_on == 8 || osd_only) && g_sh8_ok && osd_fits()) {
+                } else if (!g_canvas_mode && (g_inject_on == 8 || osd_only) && !post_stop(0, count) && g_sh8_ok && osd_fits()) {
                     // 1.4: Native / Post-only path (FG off in menu, or 60fps game): draw OSD menu/overlay + RCAS/Enhance on cur.
                     OsdPic o = osd_picture((int32_t)handle, index);
                     uint32_t tidx = tile_idx_now();
@@ -15456,7 +15493,7 @@ int32_t sceVideoOutSubmitFlip_hook(int32_t handle, int32_t index, uint32_t mode,
     }
 
     menu_rest();
-    const int osd_only = g_inject_on == 0 && osd_alone() && cv_osd_want();   // MENU: as in flip_inner_ex
+    const int osd_only = g_inject_on == 0 && osd_alone() && (cv_osd_want() || post_on());   // MENU: as in flip_inner_ex
     if ((g_inject_on || osd_only) && (vf >= INJECT_AFTER_FLIPS || g_flips >= INJECT_AFTER_FLIPS || g_vout_fg_inited) && u_idx < (uint32_t)g_nbuf) {
         if (!hib_skip) gpu_init_step((uint32_t)handle);
         if (g_gpu_state == 1) {
@@ -15619,7 +15656,7 @@ int32_t sceVideoOutSubmitFlip_hook(int32_t handle, int32_t index, uint32_t mode,
                 }
                 flip_idx = mi1;
                 second_flip = 1;
-            } else if (!g_canvas_mode && (g_inject_on == 8 || osd_only) && g_sh8_ok && osd_fits()) {
+            } else if (!g_canvas_mode && (g_inject_on == 8 || osd_only) && !post_stop(1, 0) && g_sh8_ok && osd_fits()) {
                 OsdPic o = osd_picture(handle, u_idx);
                 uint32_t tidx = tile_idx_now();
                 n = build_dcb_post8(mine, o.va, o.w, o.h, o.pitch, tidx, pic_flush_bytes(o.pitch, o.h, tidx), slot, vf, k_nop64_pkt);
@@ -17424,6 +17461,7 @@ static void pad_menu_real(const PadDataRaw *latest)
     // settings); Left/Right change the row it points at, and the selection stays on that row when others appear or hide.
     int vis[OPT_ROW_N], nvis = opt_menu_rows_cv(g_menu_edit.framegen, g_menu_edit.preset, g_menu_edit.fps_lock, g_canvas_mode, vis);
     OptState os; opt_state_now(&g_menu_edit, &os);   // "Render scale" is there or not, as osd_build_slot shows it
+    nvis = opt_menu_add_post(vis, nvis, os.post);
     nvis = opt_menu_add_render(vis, nvis, os.rm);
     nvis = opt_menu_add_uncap(vis, nvis, os.uc);
 #ifdef OPT_ROW_UPSCALER
@@ -17441,6 +17479,7 @@ static void pad_menu_real(const PadDataRaw *latest)
         { fg_config_t e = g_menu_edit; cfg_slim(&e); g_menu_edit = e; }   // SLIM: the menu shows what is applied, not a value the plugin drops (second review, B)
         nvis = opt_menu_rows_cv(g_menu_edit.framegen, g_menu_edit.preset, g_menu_edit.fps_lock, g_canvas_mode, vis);
         opt_state_now(&g_menu_edit, &os);
+        nvis = opt_menu_add_post(vis, nvis, os.post);
         nvis = opt_menu_add_render(vis, nvis, os.rm);
         nvis = opt_menu_add_uncap(vis, nvis, os.uc);
 #ifdef OPT_ROW_UPSCALER
@@ -17474,7 +17513,7 @@ static void pad_menu_real(const PadDataRaw *latest)
         // Frame generation that is on stays on: its default is 0 for a title outside the list and in a menu that runs at 60,
         // and that 0 went into the title's file. The launcher's keys without a row here stay too.
         if (had.framegen) g_menu_edit.framegen = 1;
-        g_menu_edit.pro_try = had.pro_try; g_menu_edit.fg_path = had.fg_path; g_menu_edit.overlay_only = had.overlay_only;
+        g_menu_edit.pro_try = had.pro_try; g_menu_edit.fg_path = had.fg_path; g_menu_edit.overlay_only = had.overlay_only; g_menu_edit.post_only = had.post_only;
         g_menu_edit.menu_hold_ms = had.menu_hold_ms; g_menu_edit.two_buffer = had.two_buffer; g_menu_edit.manual_mode = had.manual_mode;
         if (had.manual_mode) { g_menu_edit.pace_order = had.pace_order; g_menu_edit.shave_mode = had.shave_mode; g_menu_edit.reg_mode = had.reg_mode; g_menu_edit.post_mid = had.post_mid; }
         g_menu_edit.menu_combo = g_cfg.menu_combo;   // the hotkey is not a visible setting: defaults must not change it
@@ -17487,6 +17526,7 @@ static void pad_menu_real(const PadDataRaw *latest)
         const int row = vis[g_menu_sel];
         nvis = opt_menu_rows_cv(g_menu_edit.framegen, g_menu_edit.preset, g_menu_edit.fps_lock, g_canvas_mode, vis);
         opt_state_now(&g_menu_edit, &os);
+        nvis = opt_menu_add_post(vis, nvis, os.post);
         nvis = opt_menu_add_render(vis, nvis, os.rm);
         nvis = opt_menu_add_uncap(vis, nvis, os.uc);
 #ifdef OPT_ROW_UPSCALER
@@ -17838,6 +17878,12 @@ s32 attr_public __attribute__((force_align_arg_pointer)) plugin_load(s32 argc, c
     // flip_rate_own (flip_own_tick): LOG_DIR/flip_rate_own, no file or "0" = off
     g_flip_own = beta_flag_fd(sceKernelOpen(LOG_DIR "/flip_rate_own", 0, 0), "flip_rate_own", 1);
     if (g_flip_own) STAGE("flip_rate_own: ON");
+    {   // the gate of post_only: open without a file in every build (the player's key decides), closed on a healed title
+        char pt[8];
+        int has = flag_fd_text(sceKernelOpen(LOG_DIR "/post_only", 0, 0), pt, sizeof(pt));
+        g_post_ok = beta_flag_eff(has ? pt : NULL, !g_beta_exp_off, 1);
+        if (g_cfg.post_only) STAGE("post_only: %s", g_post_ok ? "ON (framegen=0: the game's own frame is sharpened)" : has ? "off by " LOG_DIR "/post_only" : "off, this title is healed");
+    }
 #endif
 #ifdef VCFG_NETPOOL
     // pool_fallback (on in every build; "0" in LOG_DIR/pool_fallback = off): the in-process pool after an armed pool whose creator
