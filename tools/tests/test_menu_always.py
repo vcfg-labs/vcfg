@@ -62,6 +62,7 @@ static void flip(uint32_t index)
     uint32_t handle = 1u, count = 1u, dcbSz[1] = {{ sizeof(game) }}, tail64[64] = {{ 0 }};
     void *dcb[1] = {{ game }};
     int hib_skip = 0, dcb_valid = 1;
+    const int big = -1;                      /* no slot for a flip of 24 or more command buffers: one here */
     g_out_n = 0u;
     g_flips++;
     g_now_us += 33366u;

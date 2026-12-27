@@ -145,6 +145,28 @@ static void gv_sub_scr_rel(int slot)
 {
     if (slot >= 0 && slot < 8) __atomic_store_n(&g_sub_scr[slot].busy, 0, __ATOMIC_RELEASE);
 }
+// FLIP64: how many command buffers of the game one flip may carry and still get generated frames and the overlay. Issue
+// #11: a game that sends 47-51 with every flip. GV_MAXE stays the limit where we put buffers between the game's own.
+#define FLIP_MAXE 64u
+static int g_flip64_on = 0;   // LOG_DIR/flip64 or the beta default, read once in plugin_load
+static struct {
+    volatile int busy;
+    void *d[FLIP_MAXE + 1u];      // + 1: ours goes behind the game's last one when that holds more than the flip packet
+    uint32_t s[FLIP_MAXE + 1u];
+    void *c[FLIP_MAXE + 1u];
+    uint32_t cs[FLIP_MAXE + 1u];
+} g_flip_big[4];
+static uint32_t flip_dcb_max(void) { return g_flip64_on ? FLIP_MAXE : GV_MAXE - 1u; }
+static int flip_big_acq(void)
+{
+    for (int i = 0; i < 4; i++)
+        if (!__atomic_exchange_n(&g_flip_big[i].busy, 1, __ATOMIC_ACQUIRE)) return i;
+    return -1;
+}
+static void flip_big_rel(const int *slot)   // cleanup of flip_inner_ex: every way out of the flip gives it back
+{
+    if (*slot >= 0) __atomic_store_n(&g_flip_big[*slot].busy, 0, __ATOMIC_RELEASE);
+}
 static volatile int g_out_hz = 60, g_hz_last_err = 0, g_hz_apply_req = 0;
 #define HZ_ASKED 4      // g_hz_apply_req: the player asks for the output rate in the menu; without it: a start, or another setting
 #define HZ_NOT_HERE 2   // g_hz_last_err: a start did not ask this display for the rate (1: it refused)
@@ -4503,6 +4525,7 @@ static int ss_flag_text(const char *t)   // the file's text: on unless its first
 // by BETAHEAL: a start of a title with the beta defaults on that crashes, hangs after the steady mark (flip watchdog),
 // or ends before the steady mark twice in a row, turns every beta default off for that title from the next start
 // (g_beta_exp_off, beta_exp_heal).
+// flip64 (FLIP_MAXE): generation for flips of 24 to 64 command buffers; titles that were native before start to generate.
 // post_budget, late_tail and fade_hi are beta defaults too, but they are config-<TITLE>.ini keys, not flag files
 // (k_beta_ini): cfg_defaults takes beta_default, a key in the file decides ("= 0" = off), beta_ini_note fixes the
 // defaults of this start after BETAHEAL.
@@ -4518,7 +4541,7 @@ static int g_beta_exp_off = 0;
 static const char *const k_beta_on[] = {"load_gate", "np_slim", "ring_auto", "scan_tail",
                                         "sysflex_probe", "sysflex", "early_first", "gf_ladder", "res_plan",
                                         "borrow", "acq_probe", "load_pause", "pool_log",
-                                        "np720", "valve_flex", "gov_depth",
+                                        "np720", "valve_flex", "gov_depth", "flip64",
                                         "post_budget", "late_tail", "fade_hi"};
 // the k_beta_on names that are config-<TITLE>.ini keys, not flag files; index i = bit (1 << i) of g_beta_ini_set
 static const char *const k_beta_ini[] = {"post_budget", "late_tail", "fade_hi"};
@@ -4882,7 +4905,7 @@ static void flags_note(void)
     }
 }
 // the flag's own reader makes "0" / "off" off in a release too (beta_flag_fd's zero_off)
-static int beta_zero_off(const char *name) { return strcmp(name, "gov_depth") == 0 || strcmp(name, "valve_flex") == 0; }
+static int beta_zero_off(const char *name) { return strcmp(name, "gov_depth") == 0 || strcmp(name, "valve_flex") == 0 || strcmp(name, "flip64") == 0; }
 // BETADEF: one boot line with the effective state of each k_beta_on flag and oom_adapt, and where it comes from
 // (file / default); the flags' own readers decide the same way (beta_flag_fd, load_gate_eff, boot_flag_read)
 static void beta_defaults_note(void)
@@ -13990,6 +14013,7 @@ static int32_t flip_inner_ex(int has_wl, uint32_t workload, uint32_t count, void
 {
     RS_HOOK_SCOPE(1);
     __attribute__((cleanup(gnm_flip_out), unused)) const int in = __atomic_add_fetch(&g_gnm_flip_in, 1, __ATOMIC_SEQ_CST);
+    __attribute__((cleanup(flip_big_rel))) int big = -1;   // g_flip_big slot of a flip with GV_MAXE or more command buffers
     void **own_d = dcb; const uint32_t *own_s = dcbSz, own_n = count;   // the game's lists as they came
     if (owed_again((int32_t)handle, (int32_t)index, flipArg, count, dcb, dcbSz)) {
         void *d[1] = { g_owed.fb };
@@ -14097,18 +14121,19 @@ static int32_t flip_inner_ex(int has_wl, uint32_t workload, uint32_t count, void
 
     menu_rest();
     const int osd_only = g_inject_on == 0 && osd_alone() && cv_osd_want();   // MENU: the overlay on the game's frame, nothing else
-    if ((g_inject_on || osd_only) && g_flips >= INJECT_AFTER_FLIPS && count > GV_MAXE - 1u) {   // no generation and no overlay on this flip: say so once
+    if ((g_inject_on || osd_only) && g_flips >= INJECT_AFTER_FLIPS && count > flip_dcb_max()) {   // no generation and no overlay on this flip: say so once
         fgs_note(FGW_TOO_MANY_DCB);
         static int many_dcb_logged = 0;
         if (!many_dcb_logged) {
             many_dcb_logged = 1;
-            lg("fallback: %u command buffers in one flip, limit %u -> passing original SubmitAndFlip unchanged\n", count, GV_MAXE - 1u);
+            lg("fallback: %u command buffers in one flip, limit %u -> passing original SubmitAndFlip unchanged\n", count, flip_dcb_max());
         }
     } else if (g_flips >= INJECT_AFTER_FLIPS && (g_inject_on || osd_only)) {
         if (!count || !dcb || !dcbSz) fgs_pass(FGW_BAD_DCB, 0, "no command buffers in the flip");
         else if (index >= (uint32_t)g_nbuf) fgs_pass(FGW_BUFFER_INDEX, 0, "the flip shows no registered buffer");
+        else if (count >= GV_MAXE && (big = flip_big_acq()) < 0) fgs_pass(FGW_NO_SCRATCH, 0, "all large command buffer lists are in use");
     }
-    if ((g_inject_on || osd_only) && g_flips >= INJECT_AFTER_FLIPS && count >= 1 && count <= (GV_MAXE - 1u) && dcb && dcbSz && index < (uint32_t)g_nbuf) {
+    if ((g_inject_on || osd_only) && g_flips >= INJECT_AFTER_FLIPS && count >= 1 && (count <= (GV_MAXE - 1u) || big >= 0) && dcb && dcbSz && index < (uint32_t)g_nbuf) {
         int dcb_valid = 1;
         for (uint32_t i = 0; i < count; i++) {
             if (!dcb[i] || !dcbSz[i] || (dcbSz[i] & 3u) || dcbSz[i] > (16u << 20) || !dcb_mem_ok((uintptr_t)dcb[i], dcbSz[i])) {
@@ -14680,14 +14705,14 @@ static int32_t flip_inner_ex(int has_wl, uint32_t workload, uint32_t count, void
 
                 static gv_sub_scratch_t s_flip_scr[4];
                 int fss = -1;
-                for (int fi_s = 0; fi_s < 4; fi_s++) {
+                for (int fi_s = 0; big < 0 && fi_s < 4; fi_s++) {
                     if (!__atomic_exchange_n(&s_flip_scr[fi_s].busy, 1, __ATOMIC_ACQUIRE)) { fss = fi_s; break; }
                 }
                 void *ld2[GV_MAXE]; uint32_t ls2[GV_MAXE]; void *lc2[GV_MAXE]; uint32_t lcs2[GV_MAXE];
-                void **d2 = fss >= 0 ? s_flip_scr[fss].d : ld2;
-                uint32_t *s2 = fss >= 0 ? s_flip_scr[fss].s : ls2;
-                void **c2 = fss >= 0 ? s_flip_scr[fss].c : lc2;
-                uint32_t *cs2 = fss >= 0 ? s_flip_scr[fss].cs : lcs2;
+                void **d2 = big >= 0 ? g_flip_big[big].d : fss >= 0 ? s_flip_scr[fss].d : ld2;
+                uint32_t *s2 = big >= 0 ? g_flip_big[big].s : fss >= 0 ? s_flip_scr[fss].s : ls2;
+                void **c2 = big >= 0 ? g_flip_big[big].c : fss >= 0 ? s_flip_scr[fss].c : lc2;
+                uint32_t *cs2 = big >= 0 ? g_flip_big[big].cs : fss >= 0 ? s_flip_scr[fss].cs : lcs2;
                 if (n * 4u > (cv_built ? (CV_DCB_END - CV_DCB) : (dcb8 ? DCB8_SZ : 0x800u))) {
                     static int warned = 0;
                     if (!warned) { warned = 1; lg("ERROR: our DCB is %u dwords, memory layout overlap\n", n); }
@@ -18169,6 +18194,10 @@ s32 attr_public __attribute__((force_align_arg_pointer)) plugin_load(s32 argc, c
         if (g_valve_flex_on)
             STAGE("valve_flex: ON (" LOG_DIR "/valve_flex or the beta default): after the memory valve the work block may come from "
                   "FlexibleMemory without the 8 MB headroom");
+        // FLIP64 (flip_inner_ex): present = on, "0" / "off" = off; a beta: on without a file (BETADEF, BETAHEAL)
+        g_flip64_on = beta_flag_fd(sceKernelOpen(LOG_DIR "/flip64", 0, 0), "flip64", 1);
+        if (g_flip64_on)
+            STAGE("flip64: ON (" LOG_DIR "/flip64 or the beta default): flips of up to %u command buffers get generated frames", FLIP_MAXE);
         // mid1080 (safe_try_activate): one 1920x1080 mid when a large-buffer title's native mids do not fit. Default on in
         // every build; "0" / "off" in the file = off (NO MBUF as before)
         {

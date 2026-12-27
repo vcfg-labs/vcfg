@@ -94,6 +94,7 @@ int main(void)
     g.fmt = 0; CHECK(fgs_gpu_why(g) == FGW_FORMAT);
     g.det60_kept = 1; CHECK(fgs_gpu_why(g) == FGW_GAME_60FPS);
     CHECK(strcmp(fgs_why_name(FGW_TOO_MANY_DCB), "too_many_dcb") == 0);
+    CHECK(strcmp(fgs_why_name(FGW_NO_SCRATCH), "no_scratch") == 0);
     CHECK(strcmp(fgs_why_name(FGW_BAD_DCB), "bad_dcb") == 0);
     CHECK(strcmp(fgs_why_name(FGW_NO_FLIP_PACKET), "no_flip_packet") == 0);
     CHECK(strcmp(fgs_why_name(FGW_GPU_NOT_READY), "gpu_not_ready") == 0);

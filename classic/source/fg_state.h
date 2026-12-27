@@ -32,6 +32,7 @@ enum {
     FGW_CANVAS_STOP,    // canvas: scanout changed / pool not ready (cv_stop_why)
     FGW_CANVAS_SKIP,    // canvas: built nothing this frame for another reason (previous frame still on the GPU, ...)
     FGW_TOO_MANY_DCB,   // more command buffers in one flip than the flip path takes
+    FGW_NO_SCRATCH,     // too many for the usual list, and every large list is taken by another flip
     FGW_BAD_DCB,        // the game's command buffer list is empty, or one of them cannot be read
     FGW_NO_FLIP_PACKET, // no flip packet at the end of the last command buffer
     FGW_GPU_NOT_READY,  // our GPU block is not set up (gpu_init not run yet, or it failed)
@@ -48,7 +49,7 @@ static inline const char *fgs_why_name(uint32_t w)
     static const char *const k[FGW_N] = {
         "none", "hibernation", "safe_mode", "inert", "config_off", "fg_off", "game_60fps", "fg60_hold", "not_mode8",
         "no_work", "shader", "format", "resolution", "buffer_index", "mid_buffers", "gov_busy", "canvas_fault",
-        "canvas_stop", "canvas_skip", "too_many_dcb", "bad_dcb", "no_flip_packet", "gpu_not_ready", "upscale_pass",
+        "canvas_stop", "canvas_skip", "too_many_dcb", "no_scratch", "bad_dcb", "no_flip_packet", "gpu_not_ready", "upscale_pass",
         "no_room", "native_path", "no_flips", "not_shown" };
     return w < FGW_N ? k[w] : "?";
 }
