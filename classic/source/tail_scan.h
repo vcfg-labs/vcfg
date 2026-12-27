@@ -92,6 +92,17 @@ static uint64_t tail_find(size_t one)
     g_tail_twin = at[twin]; g_tail_len = len; g_tail_buf0 = g_buf[0];
     return at[pick];
 }
+static uint64_t g_tail_stop;         // the scan-out there that must not be used any more (IO thread -> tail_flip)
+static void tail_native(void)           // IO thread: native for the session
+{
+    __atomic_store_n(&g_tail_stop, g_cv_np_scan, __ATOMIC_RELEASE);
+    __atomic_store_n(&cv_fault, 1, __ATOMIC_RELEASE);   // stops a canvas start only
+}
+static void tail_flip(void)          // top of both flip hooks: stops a classic start, also after a set-up that turns it on again
+{
+    const uint64_t s = __atomic_load_n(&g_tail_stop, __ATOMIC_ACQUIRE);
+    if (s && !g_canvas_mode && g_np_mem && g_cv_np_scan == s && g_mbuf_state == 1) { g_mbuf_state = -1; g_mid1080 = 0; }
+}
 static void tail_io(uint64_t now)
 {
     static uint64_t next;
@@ -101,7 +112,7 @@ static void tail_io(uint64_t now)
     if (g_buf[0] != g_tail_buf0) {
         g_tail_scan = 0;
         STAGE("TAILSCAN: the title shows other buffers now, the old block may go: generation ends for this session");
-        __atomic_store_n(&cv_fault, 1, __ATOMIC_RELEASE);
+        tail_native();
         return;
     }
     const uint64_t u = tail_used(g_tail_twin, g_tail_len, turn++ & 15u, 16u);
@@ -109,5 +120,5 @@ static void tail_io(uint64_t now)
     g_tail_scan = 0;
     STAGE("TAILSCAN: the title has written to 0x%llx, behind its other display buffer", (unsigned long long)u);
     tail_lost("the title uses the memory behind its display buffers");
-    __atomic_store_n(&cv_fault, 1, __ATOMIC_RELEASE);   // native for the session
+    tail_native();
 }

@@ -29,7 +29,7 @@ T = r"""
 static int is_beta;
 #define VCFG_IS_BETA is_beta
 typedef struct { uint64_t start, end; int prot, type, flex, direct, pooled, committed; } MppVq;
-static int bad, g_is_neo, g_np_mem = 1, g_ngame = 2, cv_fault, flag = 1; static uint64_t g_buf[16]; static char g_title_id[16] = "CUSA00001", lost[128], logt[4096];
+static int bad, g_is_neo, g_np_mem = 1, g_ngame = 2, cv_fault, flag = 1, g_canvas_mode, g_mbuf_state = 1, g_mid1080 = 1; static uint64_t g_cv_np_scan = 7; static uint64_t g_buf[16]; static char g_title_id[16] = "CUSA00001", lost[128], logt[4096];
 #define STAGE(...) do { size_t n = strlen(logt); snprintf(logt + n, sizeof(logt) - n, __VA_ARGS__); strcat(logt, "\n"); } while (0)
 static uint64_t bs, step, tail_end, dirty[4]; static int tail_direct, tail_pooled, tail_prot, gone, one_block, heap_pooled; static uint64_t longer;
 static int mpp_ps4_vq(uint64_t v, MppVq *q)
@@ -93,6 +93,9 @@ int main(void)
     dirty[1] = 0x4000000000ull + 0xC00000; for (int i = 0; i < 16; i++) tail_io(300000000 + i * 1000000ull); CHECK(cv_fault == 1 && lost[0] && !tail_on() && !g_tail_scan);
     strcpy(lost, "old v=8\n"); CHECK(tail_on()); lost[0] = 0;
     cv_fault = 0; lay(FHD, 0x1000000, 0x1000000); g_tail_scan = tail_find(FHD) != 0; g_buf[0] += 0x40000000; tail_io(400000000); CHECK(cv_fault == 1 && !lost[0] && !g_tail_scan);   /* other buffers */
+    g_mbuf_state = 1; g_canvas_mode = 1; tail_flip(); CHECK(g_mbuf_state == 1);                      /* a canvas start: cv_fault stops it */
+    g_canvas_mode = 0; tail_flip(); CHECK(g_mbuf_state == -1 && !g_mid1080); g_mbuf_state = 1; tail_flip(); CHECK(g_mbuf_state == -1);   /* classic, also after a new set-up */
+    g_cv_np_scan = 8; g_mbuf_state = 1; tail_flip(); CHECK(g_mbuf_state == 1);                       /* a picture elsewhere is not touched */
     printf("%d failures\n", bad);
     return bad != 0;
 }
@@ -128,6 +131,7 @@ def main() -> int:
                      (MAIN.index("if (!m && !g_canvas_mode && !g_scan_lin && dm_avail(0x200000) < one && tail_on()) {") < MAIN.index('safe_refuse("NO DISPLAY MEM");'), "the classic path asks before it refuses"),
                      ("!in.have_reserve && !g_is_neo && one != CV_720_SURFACE && tail_on()" in MAIN, "the canvas on a base console only"),
                      ("tail_io(sceKernelGetProcessTime());" in MAIN, "the twin is watched"),
+                     (MAIN.count("tail_flip();") == 2, "both flip hooks stop a classic start"),
                      (MAIN.index("tail_find(one) : 0;") < MAIN.index("form = np_fit_scan(pl, &in, va, size, one);"), "before the pool scan-out"),
                      (not re.search(r"Munmap|ReleaseDirect|memset\(\(void|MapDirect", HDR), "the title's memory is never changed or given back")):
         if not ok:
