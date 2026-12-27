@@ -291,7 +291,9 @@ def static_checks():
                      ("                // scanout_share: the scanout part of the budget is already held (g_pre_mem), only the rest is reported\n", ""),
                      # dm_less.h (2026-12-24): the end the title was told stands for the true one after the way back; without
                      # the flag dml_end returns what it gets (test_dm_less.py)
-                     ("    if (!own_alloc_now()) e = (off_t)dml_end((long)e);\n", "")):
+                     ("    if (!own_alloc_now()) e = (off_t)dml_end((long)e);\n", ""),
+                     # early_first.h: returns at once without the flag (test_early_first.py)
+                     ("    EF_GAME_DM(0u);\n", "")):
         assert off.count(new) == 1, new
         off = off.replace(new, old)
     off = off.replace("if (!own_alloc_now())", "if (!g_own_alloc)").replace("if (!own_alloc_now() &&", "if (!g_own_alloc &&")

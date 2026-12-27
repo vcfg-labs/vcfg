@@ -997,6 +997,16 @@ static inline void __attribute__((unused)) scan_lin_forget_pre_mem(void)
 }
 #define VCFG_HAS_SCAN_LIN_FORGET_PRE_MEM 1
 
+static void ef_game_dm(size_t len);   // early_first.h
+static size_t ef_keep(long s, long e, size_t len, size_t align);
+static void ef_valve_ran(size_t had, size_t len);
+#define EF_GAME_DM(len) ef_game_dm(len)
+#define EF_KEEP(s, e, len, al) ef_keep(s, e, len, al)
+#define EF_VALVE_RAN(had, len) ef_valve_ran(had, len)
+static int gfl_free_for(long s, long e, size_t len, size_t align, int bundle);   // gf_ladder.h
+static void gfl_result(size_t len, int type, int32_t r);
+#define GFL_FREE_FOR(s, e, len, al, bundle) gfl_free_for(s, e, len, al, bundle)
+#define GFL_RESULT(len, type, r) gfl_result(len, type, r)
 #define FLEX_GPU_MAX 8
 #ifndef VCFG_HAS_RESET_MBUF_ON_EARLY_RELEASE
 static inline void __attribute__((unused)) reset_mbuf_on_early_release(void) {}
@@ -5560,6 +5570,8 @@ static void mem_defaults_note(void)
     }
     STAGE("%s", line);
 }
+#include "early_first.h"     // the boot display reserve sized at the game's first DirectMemory call
+#include "gf_ladder.h"       // the last step of the memory valve
 #include "sysflex_probe.h"   // beta21 item 1a: sysflex probe, once per console (sysflex.ok), io thread only
 #include "sysflex.h"         // beta21 items 1b/1c/4: canvas pool placement (DM / sysflex / physhm / 720p tier)
 
@@ -10686,6 +10698,7 @@ static void *io_thread(void *arg)
         IOP(6);
         rs_io_tick(sceKernelGetProcessTime());   // render_scale.h, once a second: the verdict of a render mode start, Unreal 4's percentage
         tail_io(sceKernelGetProcessTime());      // tail_scan.h: does the game write to such places?
+        ef_io(sceKernelGetProcessTime());        // early_first.h: the size of the boot reserve this title could keep
         cr_io(sceKernelGetProcessTime());        // canvas_reserve.h: has the game run for a minute with less memory?
         uc_io_tick(sceKernelGetProcessTime());   // uncap.h: the game's own frame limit (flag LOG_DIR/uncap)
         neo_io_tick(sceKernelGetProcessTime());  // neomap.h: the places that ask "is this a Pro?" (flag LOG_DIR/neomap)
@@ -18323,6 +18336,7 @@ s32 attr_public __attribute__((force_align_arg_pointer)) plugin_load(s32 argc, c
         int late_alloc = g_canvas_mode || g_pro_cls_off || (!g_bench_enabled &&
                           (g_cfg.shave_mode == 2 || (g_cfg.shave_mode == 1 && g_cfg.reg_mode == 2)));
         if (!g_canvas_mode && !g_pro_cls_off) s14_decide(m);
+        g_gfl_on = mem_on(MEM_GF_LADDER) && !g_bench_enabled;
         if (late_alloc) {
             STAGE("dev override: late_alloc active (shave_mode=%d reg_mode=%d) -> skipping all early DirectMemory allocations in plugin_load",
                   g_cfg.shave_mode, g_cfg.reg_mode);
@@ -18408,6 +18422,7 @@ s32 attr_public __attribute__((force_align_arg_pointer)) plugin_load(s32 argc, c
                 }
             }
             klog("[bb_probe] early display-buffer memory: %s (size=0x%zx, r=0x%08x)\n", g_pre_mem ? "ok" : "FAILED", g_pre_size, (unsigned)r);
+            if (start_ti == 0) ef_start();
         }
         if (m >= 1 && m <= 8 && !late_alloc) {
             g_gpu_sz = gv_armed() ? GPU_SZ : GPU_SZ_BASE;
