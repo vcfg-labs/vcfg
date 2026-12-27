@@ -10,8 +10,6 @@
 - **Fixes**: Render scale on a PS4 Pro uses only sizes the console accepts (in beta2 it could crash a game at its start), 100/120 Hz stays only when the display runs it, and more memory goes back to the game when it needs it.
 - **VCFG app**: up to 1024 games in the list, clearer notices.
 
-[Full list of changes](https://github.com/vcfg-labs/vcfg/blob/stable/docs/releases/v2.38-beta3/CHANGELOG.en.md)
-
 ## Please test these games
 CUSA57220, CUSA28261, CUSA33151, CUSA08600, CUSA09665, CUSA04295, CUSA04294, CUSA00496, CUSA00003: frame generation could not start in them before. **Look for flicker, a doubled HUD or slowdowns, and send a log and a photo, also when everything is fine.** To switch only this off, put a file named `flip64` with `0` in it into `/data/bb_probe/`.
 
@@ -40,8 +38,6 @@ CUSA13801, CUSA10249, CUSA18723 and CUSA08519 on a PS4 Slim, CUSA13801 and CUSA0
 We pay for the subscriptions and servers behind VCFG ourselves. Donations are open and voluntary: <https://boosty.to/melnikow/donate>. VCFG is free and stays free for everyone.
 
 ## Contributors
-**[@pavivin](https://github.com/pavivin)** and **[@Melnikoff07](https://github.com/Melnikoff07)** wrote the changes in this beta.
-
-[All contributors](https://github.com/vcfg-labs/vcfg/blob/main/CONTRIBUTORS.md)
+**[@pavivin](https://github.com/pavivin)** and **[@Melnikoff07](https://github.com/Melnikoff07)** wrote the changes in this beta. [All contributors](https://github.com/vcfg-labs/vcfg/blob/main/CONTRIBUTORS.md)
 
 SHA-256 of the PKG: `{{PKG_SHA256}}`
