@@ -1,0 +1,123 @@
+name: Release
+
+# stable: X.Y[.Z]-betaN / -rcN as a pre-release. main: X.Y[.Z] as the latest release. See docs/RELEASING.md.
+on:
+  push:
+    branches: [main, stable]
+  workflow_dispatch:
+    inputs:
+      dry_run:
+        description: Build and show the release texts, publish nothing
+        type: boolean
+        default: true
+
+permissions: {}
+
+# One real run at a time per branch. Dry runs have their own group, so they never replace a waiting release.
+concurrency:
+  group: release-${{ github.ref }}-${{ inputs.dry_run && 'dry' || 'publish' }}
+  cancel-in-progress: false
+
+jobs:
+  plan:
+    name: Decide and check the changelog
+    if: github.repository == 'vcfg-labs/vcfg'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: read
+    outputs:
+      action: ${{ steps.plan.outputs.action }}
+      version: ${{ steps.plan.outputs.version }}
+      tag: ${{ steps.plan.outputs.tag }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Unit tests of the release scripts
+        run: python3 tools/release/test_release.py
+      - name: Plan
+        id: plan
+        env:
+          GH_TOKEN: ${{ github.token }}
+          BRANCH: ${{ github.ref_type == 'branch' && github.ref_name || 'a tag' }}
+          DRY_RUN: ${{ inputs.dry_run && '--dry-run' || '' }}
+        run: python3 tools/release/release.py plan "$BRANCH" "$GITHUB_SHA" ${DRY_RUN:+"$DRY_RUN"}
+
+  build:
+    name: Build and test the PKG
+    needs: plan
+    if: needs.plan.outputs.action == 'release' || needs.plan.outputs.action == 'dry-run'
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    permissions:
+      contents: read
+    env:
+      VERSION: ${{ needs.plan.outputs.version }}
+      VCFG_IMAGE: vcfg-build:oo054-llvm18
+      VCFG_DOCKER_LIMITS: --cpus=4 --memory=4g --memory-swap=4g
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Build image
+        run: |
+          tools/docker-build/fetch-deps.sh "$RUNNER_TEMP/dl"
+          docker build --platform linux/amd64 --target base -t "$VCFG_IMAGE" \
+            -f tools/docker-build/build.Dockerfile "$RUNNER_TEMP/dl"
+      - name: Build the PKG and run the tests
+        run: tools/docker-build/build_all.sh . "$RUNNER_TEMP/out" "$VERSION" --run-tests
+      - name: Release title, body and Discord message
+        run: python3 tools/release/release.py preview "$RUNNER_TEMP/out/VCFG_v$VERSION.pkg" "$RUNNER_TEMP/preview"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: pkg
+          path: ${{ runner.temp }}/out/VCFG_v${{ needs.plan.outputs.version }}.pkg
+          if-no-files-found: error
+          overwrite: true
+          retention-days: 14
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: preview
+          path: ${{ runner.temp }}/preview
+          if-no-files-found: error
+          overwrite: true
+          retention-days: 14
+
+  publish:
+    name: Publish the GitHub release
+    needs: [plan, build]
+    if: needs.plan.outputs.action == 'release'
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: write # the release and its tag; nothing here commits or changes a branch
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: pkg
+          path: ${{ runner.temp }}/pkg
+      - name: Draft, upload, check, publish
+        env:
+          GH_TOKEN: ${{ github.token }}
+          VERSION: ${{ needs.plan.outputs.version }}
+        run: python3 tools/release/release.py publish "$GITHUB_SHA" "$RUNNER_TEMP/pkg/VCFG_v$VERSION.pkg"
+
+  # A release made with the workflow token starts no other workflow, so the announcement is called from here.
+  announce:
+    name: Announce
+    needs: [plan, publish]
+    if: >-
+      !cancelled() && (needs.publish.result == 'success'
+      || (needs.publish.result == 'skipped' && needs.plan.outputs.action == 'announce'))
+    permissions:
+      contents: read
+      statuses: write
+    uses: ./.github/workflows/discord-release.yml
+    with:
+      tag: ${{ needs.plan.outputs.tag }}
+    secrets:
+      DISCORD_RELEASE_WEBHOOK: ${{ secrets.DISCORD_RELEASE_WEBHOOK }}
