@@ -17,6 +17,8 @@ OUT = ROOT / "build" / "tests" / "abs_jump_hook"
 CFG = json.loads((ROOT / "config.json").read_text(encoding="utf-8"))
 CLANG = shutil.which("clang") or shutil.which("gcc")
 SDK = pathlib.Path(CFG["goldhen_sdk"])
+if not SDK.is_dir():
+    SDK = pathlib.Path("/opt/goldhen-sdk")   # the build image; its config.json is the example one
 
 HARNESS = r"""
 #include <stdint.h>
