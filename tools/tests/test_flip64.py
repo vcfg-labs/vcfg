@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
-"""FLIP64 (issue #11): a flip of 24 to 64 command buffers gets generated frames when flip64 is on.
+"""FLIP64 (issue #11): a flip of 24 to 192 command buffers gets generated frames when flip64 is on.
 
 Compiles the real pieces of main.c on the PC with AddressSanitizer: the pool, the limit, the gate of flip_inner_ex and
-its list builder. Every count from 0 to 70 goes through, with the flag on and off, with our buffer in place of the last
+its list builder. Every count from 0 to 198 goes through, with the flag on and off, with our buffer in place of the last
 entry and behind it, and with the pool empty; four threads then share the pool.
 Source checks: the slot is given back on every way out, and the code that puts buffers between the game's own keeps
 GV_MAXE as its limit.
@@ -84,7 +84,7 @@ static uint32_t flip(uint32_t count, int whole, int hold)
 static void *worker(void *a)
 {
     for (uint32_t i = 0; i < 20000; i++) {
-        uint32_t count = 1u + (i * 7u + (uint32_t)(uintptr_t)a) % 64u;
+        uint32_t count = 1u + (i * 7u + (uint32_t)(uintptr_t)a) % 192u;
         CHECK(flip(count, (int)(i & 1u), 1));
     }
     return NULL;
@@ -93,9 +93,9 @@ int main(void)
 {
     uint32_t count = 0;
     for (g_flip64_on = 0; g_flip64_on < 2; g_flip64_on++)
-        for (count = 0; count <= 70; count++)
+        for (count = 0; count <= 198; count++)
             for (int whole = 0; whole < 2; whole++) {
-                const uint32_t max = g_flip64_on ? 64u : 23u, out = flip(count, whole, 0);
+                const uint32_t max = g_flip64_on ? 192u : 23u, out = flip(count, whole, 0);
                 CHECK(out == (count && count <= max ? count + (whole ? 0u : 1u) : 0u));
                 CHECK(t_why == (!count ? FGW_BAD_DCB : count > max ? FGW_TOO_MANY_DCB : FGW_NONE));
                 for (int i = 0; i < 4; i++) CHECK(!g_flip_big[i].busy);

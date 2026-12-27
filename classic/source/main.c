@@ -148,8 +148,9 @@ static void gv_sub_scr_rel(int slot)
     if (slot >= 0 && slot < 8) __atomic_store_n(&g_sub_scr[slot].busy, 0, __ATOMIC_RELEASE);
 }
 // FLIP64: how many command buffers of the game one flip may carry and still get generated frames and the overlay. Issue
-// #11: a game that sends 47-51 with every flip. GV_MAXE stays the limit where we put buffers between the game's own.
-#define FLIP_MAXE 64u
+// #11: a game that sends 47-51 with every flip; beta 2 logs show eight titles with 67-176 (CUSA57220: 83). GV_MAXE stays
+// the limit where we put buffers between the game's own.
+#define FLIP_MAXE 192u
 static int g_flip64_on = 0;   // LOG_DIR/flip64 or the beta default, read once in plugin_load
 static struct {
     volatile int busy;
@@ -4580,7 +4581,7 @@ static int ss_flag_text(const char *t)   // the file's text: on unless its first
 // by BETAHEAL: a start of a title with the beta defaults on that crashes, hangs after the steady mark (flip watchdog),
 // or ends before the steady mark twice in a row, turns every beta default off for that title from the next start
 // (g_beta_exp_off, beta_exp_heal).
-// flip64 (FLIP_MAXE): generation for flips of 24 to 64 command buffers; titles that were native before start to generate.
+// flip64 (FLIP_MAXE): generation for flips of 24 to 192 command buffers; titles that were native before start to generate.
 // post_budget, late_tail and fade_hi are beta defaults too, but they are config-<TITLE>.ini keys, not flag files
 // (k_beta_ini): cfg_defaults takes beta_default, a key in the file decides ("= 0" = off), beta_ini_note fixes the
 // defaults of this start after BETAHEAL.
