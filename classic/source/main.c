@@ -5567,7 +5567,7 @@ static void warm_tick(uint64_t now)   // io thread: once a second until the proo
     warm_path(p, sizeof(p));
     if (was < 0) was = mem_read_text(p, t, sizeof(t)) ? t[0] : 0;
     if (was == '2' || was == '3') { done = 1; return; }
-    const int held = g_warm_held;
+    const int held = g_warm_held && __atomic_load_n(&g_out_hz, __ATOMIC_RELAXED) < 100;   // from 100 Hz on nobody looks at the length of the pairs
     if (held && !g_pair_late) well++;
     else if (held || was != '1') poor++;     // a "1" is judged by what it speaks of: a game that is held
     if (well < WARM_PROOF_S && poor < WARM_PROOF_S) return;
@@ -12551,7 +12551,7 @@ static void pace_spare_sent(uint32_t slot, uint32_t seq)
 static int pace_way(void)
 {
     const int f = __atomic_load_n(&g_pacefix, __ATOMIC_ACQUIRE);
-    return f >= 0 ? f : g_pace_first.first ? 2 : 0;
+    return f >= 0 ? f : g_pace_first.first && g_last_submit_enter_t >= g_vo_last_submit_enter_t ? 2 : 0;   // a start can go from the one hook to the other
 }
 // Way 2. The pair is with the GPU, its two flips wait behind those of the pair before: three left = that one's generated frame is on the screen. Read from
 // VideoOut, not counted: a frame that was dropped, refused or not seen changes nothing here, and a late game (fewer than three wait) is not held at all.

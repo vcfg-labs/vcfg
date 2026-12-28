@@ -31,6 +31,7 @@ static char g_title_id[16] = "CUSA00001";
 static int g_adapt_early_crashes, g_adapt_oom_fg_off, g_fg_off, g_boot_fg_off;
 static volatile int g_st_fg_on, g_warm_held, g_pair_late;
 static uint32_t g_flips, g_vo_submit_flips;
+static volatile int g_out_hz = 60;
 static int adapt_fg_forced_off(void) { return g_adapt_early_crashes >= 2 || g_adapt_oom_fg_off; }
 /* the disk */
 static struct { char name[96], text[8]; int there; } F[8];
@@ -86,7 +87,9 @@ assert C3.count("g_warm_held = 1") == 1 and "30 s, held" in C3 and "nothing held
 C4 = C3.replace("g_warm_held = 1;", "g_warm_held = g_pair_late = 1;", 1).replace('"3\\n") && warm_held() == \'3\', "30 s, held"', '"2\\n") && !warm_held(), "30 s, held and late"')
 # late for a while (a level appears), then on time: 30 s of these first
 C5 = C3.replace("g_warm_held = 1; secs(29);", "g_warm_held = g_pair_late = 1; secs(20); g_pair_late = 0; secs(29);", 1)
-assert "held and late" in C4 and "secs(20); g_pair_late = 0" in C5
+# from 100 Hz on nobody looks at the length of the pairs: nothing is said of the hold, and an old "1" is not judged
+C6 = C3.replace("g_warm_held = 1; secs(29);", "g_warm_held = 1; g_out_hz = 120; secs(29);", 1).replace('"3\\n") && warm_held() == \'3\', "30 s, held"', '"2\\n") && !warm_held(), "30 s, held at 120 Hz"')
+assert "held at 120 Hz" in C6 and "held and late" in C4 and "secs(20); g_pair_late = 0" in C5
 
 
 def old(then, expect):
@@ -100,9 +103,10 @@ def old(then, expect):
 OLD = [old("g_warm_held = 1; secs(29); CHECK(!writes, \"29 s\"); secs(1);", "writes == 1 && warm_held() == '3' && warm_may(&off)"),          # it earns it again
        old("g_warm_held = g_pair_late = 1; secs(30);", "writes == 1 && !warm_held() && warm_may(&off)"),                                       # 20 fps under the hold
        old("g_warm_held = 0; g_pair_late = 1; secs(100); g_warm_held = 1; g_pair_late = 0; secs(30);", "writes == 1 && warm_held() == '3'")]   # a slow scene that nothing held says nothing
+OLD.append(old("g_warm_held = 1; g_out_hz = 120; secs(100); CHECK(!writes, \"120 Hz\"); g_out_hz = 60; secs(30);", "writes == 1 && warm_held() == '3'"))
 assert all(OLD)
 with tempfile.TemporaryDirectory() as d:
-    for i, src in enumerate((C, C2, C3, C4, C5, *OLD)):
+    for i, src in enumerate((C, C2, C3, C4, C5, C6, *OLD)):
         f, exe = Path(d, f"t{i}.c"), Path(d, f"t{i}.exe")
         f.write_text(src, encoding="utf-8")
         subprocess.run([CLANG, "-O1", "-Wall", "-Wno-unused", str(f), "-o", str(exe)], check=True)

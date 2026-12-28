@@ -777,6 +777,7 @@ int main(int argc, char **argv)
         @F60_SWITCH@
         if (k == (int)A("off_from", -1)) { gov_off = 1; cv_gov_tier = CV_GOV_OFF; }
         if (k == (int)A("off_to", -1)) { gov_off = 0; cv_gov_tier = 0u; }
+        if (k == (int)A("vout_at", -1)) vout = 1;                         /* the game goes on with VideoOut's own flips */
         if (k == (int)A("way_at", -1)) g_pacefix = (int)A("way_to", 0);   /* the file pacefix, while the game runs */
         if (k == (int)A("ask_at", -1)) cv_gov_pace_ask = 1;               /* the governor asks the pacer for its other way */
         if (fg_from > 0) fg_on = k >= fg_from;   /* off until this frame */

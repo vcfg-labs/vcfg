@@ -9,6 +9,7 @@ On the cadence rig, the real code of both hooks:
   - over the whole range no case is slower or shows fewer pictures than before, and hardly one is later on the screen;
   - a game whose work fits keeps the hold where it was, line for line, 45 ms frames now and then included;
   - nothing else changes: 100 / 120 Hz, no generation, the classic engine, the timer pacer, VideoOut's own flips, submit_hold "0";
+  - a start that goes from SubmitAndFlip to VideoOut's own flips: the rule stays behind with the first hook;
   - the file while the game runs, the governor's question, and the way the log says it.
 The rule by itself, and PairWatch, in C.
 """
@@ -185,6 +186,16 @@ class TestSubmitFirst(unittest.TestCase):
                 kw2 = {**kw, "limit_us": rnd.choice((0, 33366)), "nbuf": rnd.choice((2, 3))}
                 a, b = self.play(cpu, gpu, **kw2), self.play(cpu, gpu, pacefix=0, **kw2)
                 self.assertEqual((a.way, a.shown, a.game), (0, b.shown, b.game), kw2)
+
+    def test_a_start_that_changes_the_hook(self):
+        """The rule has switched, then the game goes on with VideoOut's own flips: they are held before the submit, as in a start that has nothing but them."""
+        for nbuf in (2, 3):
+            for cpu, gpu, gpu2 in ((24, 19.6, 4), (24, 19.6, 6), (26, 21.6, 6)):
+                tr = [(cpu * 1e3, gpu * 1e3)] * 400 + [(8e3, gpu2 * 1e3)] * 500
+                a, b = (self.play(0, 0, trace=tr, first=550, last=870, nbuf=nbuf, vout_at=400, **k) for k in (dict(pacefix=0), {}))
+                self.assertEqual((a.way, b.way), (0, 1))
+                self.assertAlmostEqual(b.fps, a.fps, delta=.3, msg=(nbuf, gpu2))
+                self.assertAlmostEqual(b.gen, a.gen, delta=.03, msg=(nbuf, gpu2))
 
     def test_the_file_and_the_governor(self):
         # "1" and "2" still say it for every game; "0" is the way of before
