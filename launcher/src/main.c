@@ -2251,7 +2251,7 @@ static int payload_server_off(void)
     if (d) closedir(d);
     size_t n = 0;
     char *b = best[0] ? (char *)read_all(best, &n) : NULL;
-    const int off = b && strstr(b, "NP-NO-CREATOR") != NULL;
+    const int off = b && strstr(b, "AUTOSTART SEND FAILED rc -2") != NULL;   // NP-NO-CREATOR stands there too when the server was on and its answer took over 6 s
     free(b);
     return off;
 }
