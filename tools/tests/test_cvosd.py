@@ -14,7 +14,7 @@ fg8_table.h, opt_status.h, canvas_live.h, c236tier.h, and overlay/vov.c on the h
      ("canvas mode") while keeping 2.36 (canvas_mode=0) unchanged; cfg_apply_live + want_fg
      stops and resumes canvas generation in the same session.
   5. Static source checks: both submit paths wired, canvas_live.h untouched, shaders untouched except warp8 / warp8g,
-     which are proven equal to their b903226 version when mid1080 is not used.
+     which are proven equal to their 9dfb76f4 version when mid1080 is not used.
 """
 import hashlib
 import json
@@ -24,6 +24,8 @@ import re
 import shutil
 import subprocess
 import sys
+
+import host_cc
 
 HERE = pathlib.Path(__file__).resolve().parent
 ROOT = pathlib.Path(os.environ.get("VCFG_TEST_ROOT", str(HERE.parents[1]))).resolve()
@@ -875,7 +877,7 @@ WARP_BLOCK_SHA = {
 
 
 def git_show(path: str) -> str:
-    r = subprocess.run(["git", "-C", str(ROOT), "show", f"b903226:{path}"], capture_output=True, check=True)
+    r = subprocess.run(["git", "-C", str(ROOT), "show", f"9dfb76f4:{path}"], capture_output=True, check=True)
     return r.stdout.decode("utf-8").replace("\r\n", "\n")
 
 
@@ -908,11 +910,11 @@ def optimized_ir(name: str, ir: str) -> str:
 
 
 def check_warp_baseline() -> None:
-    """warp8 / warp8g with mid1080 not used are the b903226 shaders.
+    """warp8 / warp8g with mid1080 not used are the 9dfb76f4 shaders.
 
     Outside mid1080 every table gives T#out the W and H of T#cur (checked on the source first), and the shader reads only
     W-1 and H-1 of that dword. Reading them from T#out again must make the optimiser drop the whole mid1080 mapping and
-    leave the b903226 shader, instruction for instruction. warp8g also rebuilds the store coordinate from the lane number:
+    leave the 9dfb76f4 shader, instruction for instruction. warp8g also rebuilds the store coordinate from the lane number:
     the dispatch is 64 x 1 x 1 threads in one wave64, so the lane is the thread id."""
     flow = extract_func(MAIN_C, "static uint32_t build_dcb_flow8(")
     assert "fill_table8_wh(tb, P, C, M1, g_bw, g_bh, pitch, tidx," in flow
@@ -950,23 +952,23 @@ def check_warp_baseline() -> None:
         for a, b in swaps:
             assert ir.count(a) == 1, f"{name}: {a.strip()}"
             ir = ir.replace(a, b)
-        assert optimized_ir(f"{name}_same_size", ir) == base, f"{name}: not the b903226 shader when mid1080 is not used"
+        assert optimized_ir(f"{name}_same_size", ir) == base, f"{name}: not the 9dfb76f4 shader when mid1080 is not used"
 
-    # feat120 UPS: ups4 (the upscaler) is a new shader and is taken out first; all others must be the ones of b903226
+    # feat120 UPS: ups4 (the upscaler) is a new shader and is taken out first; all others must be the ones of 9dfb76f4
     text = re.sub(r"#define UPS4_RSRC1 .*?\n\};\n\n?", "", (SRC / "shaders.h").read_text(encoding="utf-8").replace("\r\n", "\n"), flags=re.S)
     cur = shader_blocks(text)
     was = shader_blocks(git_show("classic/source/shaders.h"))
     assert cur.keys() == was.keys()
     diff = {k for k in cur if cur[k] != was[k]}
     # #35 fade_hi: me1 and me1c read a new flag bit; with it off they keep the old thresholds
-    assert diff <= set(WARP_BLOCK_SHA) | {"me1", "me1c", "osd8"}, f"shaders.h: other shaders changed vs b903226: {diff}"
+    assert diff <= set(WARP_BLOCK_SHA) | {"me1", "me1c", "osd8"}, f"shaders.h: other shaders changed vs 9dfb76f4: {diff}"
     print("5a warp_baseline: OK")
 
 
 def find_llc() -> "str | None":
-    """llc 22.1.8, the one shaders.h is generated with (VCFG_LLC, PATH or the LLVM 22 package); another version makes
+    """llc 22.1.8, the one shaders.h is generated with (VCFG_LLC, config.json, PATH or the LLVM 22 package); another version makes
     other code for the same .ll, so it cannot check the header."""
-    for llc in (os.environ.get("VCFG_LLC"), shutil.which("llc"), shutil.which("llc-22"), "/usr/lib/llvm-22/bin/llc"):
+    for llc in (os.environ.get("VCFG_LLC"), host_cc.llvm("llc"), shutil.which("llc"), "/usr/lib/llvm-22/bin/llc"):
         if llc and pathlib.Path(llc).exists():
             ver = subprocess.run([llc, "--version"], capture_output=True, text=True).stdout
             if re.search(r"LLVM version 22\.1\.8\b", ver):
@@ -983,7 +985,7 @@ def check_warp_blocks() -> None:
     print("5b warp_blocks pinned: OK")
     llc = find_llc()
     if not llc:
-        print("5c warp_blocks rebuild: NOT RUN (no llc 22.1.8 here)")
+        print("SKIPPED: shaders.h against what llc makes of warp8.ll and warp8g.ll, needs llc 22.1.8 (VCFG_LLC, or llc_gfx700 in config.json)")
         return
     ll_dir = OUT / "warp_ll"
     shutil.rmtree(ll_dir, ignore_errors=True)
@@ -1010,26 +1012,26 @@ def check_static_invariants() -> None:
     assert "if (!g_canvas_mode || cv_built)" in MAIN_C
     assert "int dm_try = !is_cusa06782() && !g_canvas_mode;" in MAIN_C
     assert "if (g_canvas_mode && __atomic_exchange_n(&g_vov_req, 0, __ATOMIC_ACQ_REL))" in MAIN_C
-    # No shaders modified relative to commit b903226 (when present in git), except warp8 / warp8g, which mid1080 changed
-    # (2bc964e3): check_warp_baseline proves those two equal b903226 when T#out has the size of T#cur. shot_live.h left
+    # No shaders modified relative to commit 9dfb76f4 (when present in git), except warp8 / warp8g, which mid1080 changed
+    # (2bc964e3): check_warp_baseline proves those two equal 9dfb76f4 when T#out has the size of T#cur. shot_live.h left
     # the list when the shot capture learned the Neo alt_tile footprint; canvas_live.h is checked by its epilogue
     # layout below (gvtrust changed the vector check in canvas_harvest, not the list builder)
-    chk = subprocess.run(["git", "-C", str(ROOT), "cat-file", "-e", "b903226^{commit}"], capture_output=True)
+    chk = subprocess.run(["git", "-C", str(ROOT), "cat-file", "-e", "9dfb76f4^{commit}"], capture_output=True)
     if chk.returncode == 0:
         d = subprocess.run(
-            ["git", "-C", str(ROOT), "diff", "--name-only", "b903226", "--",
+            ["git", "-C", str(ROOT), "diff", "--name-only", "9dfb76f4", "--",
              "classic/shaders", "classic/source/shaders.h", "classic/gen_shaders.py"],
             capture_output=True, text=True, check=True,
         ).stdout.split()
         # beta21 #35: me1 / me1c gain the fade_hi branch (consts.flags bit 13, test_me1_fade_hi); the bit is clear unless
-        # the option sets it, so their output is b903226's by default
+        # the option sets it, so their output is 9dfb76f4's by default
         # feat120 UPS: ups4.ll is a new shader of its own stage (flag upscale); no classic pass uses it
         assert set(d) <= {"classic/shaders/ups4.ll", "classic/shaders/warp8.ll", "classic/shaders/warp8g.ll", "classic/source/shaders.h",
                           "classic/shaders/me1.ll", "classic/shaders/me1c.ll", "classic/shaders/osd8.ll"}, \
-            f"unexpected shader diff vs b903226: {d}"
+            f"unexpected shader diff vs 9dfb76f4: {d}"
         check_warp_baseline()
     else:
-        print("5a warp_baseline: NOT RUN (commit b903226 is not in this clone)")
+        print("SKIPPED: warp8 / warp8g and the other shaders against 9dfb76f4, needs the whole git history (git fetch --unshallow)")
     check_warp_blocks()
     # Verify canvas_live.h epilogue layout still matches CV_OSD_EPI_DW (6 + 7 + 7 + 64 = 84 dwords)
     live_h = (SRC / "canvas_live.h").read_text(encoding="utf-8")

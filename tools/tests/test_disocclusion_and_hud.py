@@ -14,7 +14,6 @@ Tests:
 """
 import pathlib
 import re
-import shutil
 import subprocess
 import sys
 import tempfile
@@ -25,6 +24,7 @@ ROOT = pathlib.Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / "tools" / "bench"))
 sys.path.insert(0, str(ROOT / "tools" / "tests"))
 
+import host_cc
 import vcfg_ref as vref
 import vcfg_motion as vm
 import vcfg_warp as vw
@@ -310,16 +310,9 @@ class DisocclusionAndHudTest(unittest.TestCase):
         (a) suppresses w_mov/fgkill flips on a character contour over fast sky during frame-to-frame vm_c dips;
         (b) limiter guard: does not raise w_vel on static/sub-threshold background or degrade static HUD strokes.
         """
-        def find_tool(name: str) -> str:
-            for cand in (f"/usr/bin/{name}-22", shutil.which(f"{name}-22"), shutil.which(name)):
-                if cand and pathlib.Path(cand).exists():
-                    return str(cand)
-            return ""
-
-        clang_bin = find_tool("clang")
-        link_bin = find_tool("llvm-link")
-        lli_bin = find_tool("lli")
+        clang_bin, link_bin, lli_bin = (host_cc.llvm(n) for n in ("clang", "llvm-link", "lli"))
         if not (clang_bin and link_bin and lli_bin):
+            print("SKIPPED: warp8.ll on the CPU, needs clang, llvm-link and lli of LLVM 22")
             self.skipTest("clang-22, llvm-link-22, and lli-22 required")
 
         target_triple = "x86_64-pc-windows-msvc" if sys.platform == "win32" else "aarch64-unknown-linux-gnu"
@@ -483,7 +476,7 @@ int main(void) {
     memset(tbl, 0, sizeof(tbl));
     tbl[0] = 1;  // T#prev
     tbl[8] = 2;  // T#cur
-    tbl[18] = (uint32_t)((1920 - 1) | ((1080 - 1) << 14));
+    tbl[10] = tbl[18] = (uint32_t)((1920 - 1) | ((1080 - 1) << 14));   /* T#cur and T#out: the same size without mid1080 */
     tbl[64] = 1; // V#F
     tbl[68] = 2; // V#F_prev
 

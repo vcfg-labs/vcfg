@@ -59,6 +59,22 @@ python -I tools/console.py set CUSA07439 build/vcfg/vcfg.prx
 python -I tools/console.py logs
 ```
 
+## Tests
+
+```powershell
+python tools/tests/run_all.py                    # every test file, about 20 minutes
+python tools/tests/run_all.py test_real_traces   # some of them
+```
+
+They need `config.json` and Python with NumPy and Pillow, no console. **0 red is the expected result.** There is no list of
+known failures: a red file is a fault of your change until you have shown otherwise, and a test that is out of date is
+repaired in the same pull request, with the reason. What a test cannot check on your machine it says in a line
+`SKIPPED: <what>, needs <what>`; the run repeats these lines at the end. Two of them go away with a build:
+`test_beta3_early_boot` reads the linked plugins, so run it after both builds when you touch `plugin_load` or anything it calls.
+
+A test that compares with an older version of a file takes it from `tools/tests/fixtures/history.tar.xz`
+(`tools/tests/history_files.py`), not from `git show`.
+
 ## Contributing
 
 The most useful contribution right now is a reproducible current-version report with `vcfg_report.txt`.

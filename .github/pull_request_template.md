@@ -15,7 +15,7 @@
 
 - [ ] `python tools/tests/test_lowmem_valve.py`
 - [ ] `python tools/tests/test_real_traces.py`
-- [ ] Other host tests for the changed area (list them):
+- [ ] Other host tests for the changed area (list them), or all: `python tools/tests/run_all.py` (0 red)
 - [ ] Build: `build.ps1`, `classic/build.ps1` or the Docker build (`tools/docker-build/`)
 
 ## Checklist

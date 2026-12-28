@@ -46,8 +46,8 @@ Each result is classified against `l0/baseline.txt`:
 | SKIP       | listed in `l0/windows_only.txt`: not run             | no                 |
 | FAIL       | fails and is not listed                              | yes                |
 
-The baseline records the failures that exist on beta16, each with a cause comment. The first section holds the
-known gate failures; the second holds tests that fail for environment reasons (Windows paths, the MSVC CRT, PIL,
+The baseline records the failures that exist on beta16, each with a cause comment. The first section holds
+tests that were repaired on Windows and have not run in the image since; the second holds tests that fail for environment reasons (Windows paths, the MSVC CRT, PIL,
 missing commits) or are stale. SKIP marks a test that can only run on Windows (it needs the MSVC CRT or a Windows LLVM path). The decision comes
 only from the explicit list `l0/windows_only.txt` (`<test>[@msvc]  # reason`, passed as `--windows-only`), never from
 failure text. A listed test is not run, is not in the baseline and does not stop the pipeline. Run it on Windows.
