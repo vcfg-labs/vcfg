@@ -953,7 +953,11 @@ static void crash_sig_handler(int sig, void *info, void *uctx)
         const int fd_t = sceKernelOpen(tp, 0x601 /*O_WRONLY|O_CREAT|O_TRUNC*/, 0666);
         if (fd_t >= 0) { sceKernelWrite(fd_t, tw, sizeof(tw) - 1u); sceKernelClose(fd_t); }
     }
-    if (g_late60_strike_armed) {   // a crash is a verdict; an end without one is counted (late60_strike_read)
+#ifndef LEFT_ALONE   /* the same without full_rate.h */
+#define LEFT_ALONE() 0
+#endif
+    const int left_alone = LEFT_ALONE();   // FULL RATE: the game runs without generated frames, a crash there says nothing about them
+    if (g_late60_strike_armed && !left_alone) {   // a crash is a verdict; an end without one is counted (late60_strike_read)
         char lp[96];
         snprintf(lp, sizeof(lp), LOG_DIR "/late60-%s.strike", g_title_id);
         int fd_l = sceKernelOpen(lp, 0x601 /*O_WRONLY|O_CREAT|O_TRUNC*/, 0666);
@@ -983,7 +987,7 @@ static void crash_sig_handler(int sig, void *info, void *uctx)
         crash_write_both(fd_c, fd_b, "  CANVAS RESERVE: this start kept more memory from the game for the first time (LOG_DIR/canvres-%s.txt); SELF-ADAPT skipped\n", g_title_id);
     } else if (strncmp(g_title_id, "CUSA", 4) == 0) {
 #ifdef PRODIAG_ENABLED
-        if ((g_pro_try_active || (g_pro_cv_active && !g_pro_cv_cleared)) && !g_crash_game_oom && g_mbuf_state != 2) {   // PROTRY: skip strike on game OOM or native NO MBUF
+        if ((g_pro_try_active || (g_pro_cv_active && !g_pro_cv_cleared)) && !g_crash_game_oom && g_mbuf_state != 2 && !left_alone) {   // PROTRY: skip strike on game OOM or native NO MBUF
             char sp[96], sb[64];
             snprintf(sp, sizeof(sp), LOG_DIR "/%s-%s.strike", g_pro_strike_kind, g_title_id);   // PROPATH: pro_try / pro_cls
             int sn = snprintf(sb, sizeof(sb), "crash sig=%d flips=%u\n", sig, g_flips);

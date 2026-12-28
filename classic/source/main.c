@@ -1482,6 +1482,8 @@ static inline void late60_note_game_alloc(void)
 #undef LATE60_NOTE_GAME_ALLOC
 #define LATE60_NOTE_GAME_ALLOC() late60_note_game_alloc()
 
+static int full_state(void) __attribute__((unused));
+#define LEFT_ALONE() (full_state() == 1)   /* debug_hooks.h: no generated frames in this stretch */
 #include "debug_hooks.h"
 #include "updnotice.h"   // once-a-day "VCFG update may be available" hint (io_thread only; after debug_hooks.h: ph_syscall6)
 #include "mem_fit.h"     // beta21 fit margins for new plugin allocations after boot (MemAvail, mem_avail_now)
@@ -11066,7 +11068,7 @@ static void *io_thread(void *arg)
         IOP(9);
         if (g_inject_on == 8 || gv_scan_only_on()) {
             // canvas: no depth / vector scans while the canvas cannot use them (review item 5)
-            if (g_canvas_mode && g_inject_on == 8) gv_probe_idle(!g_cfg.cv_gv || cv_fault == 1 || g_fg_off || native60_blocks_fg());
+            if (g_canvas_mode && g_inject_on == 8) gv_probe_idle(!g_cfg.cv_gv || cv_fault == 1 || g_fg_off || native60_blocks_fg() || full_state() == 1);   // left alone (FULL RATE): no canvas could confirm a find, and a scan costs the game refreshes
             // gv_scan (gv.h): a scan-mode title makes no new scan while FG is inert / switched off or the canvas stopped
             // scan2 (review F2): also while memory is hibernated (loading), the work pool is not there, the mid buffers
             // are not ready or the canvas is faulted (native for the session, or a submit failure waiting for its retry)
