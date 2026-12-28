@@ -664,7 +664,8 @@ int main(void)
         self.assertEqual(len(re.findall(r"fr = free60_frame\(", m)), 2)     # both hooks
         self.assertEqual(len(re.findall(r"if \(fr >= 0 && cv_built\) free60_pace\(fifo_wait_us\);", m)), 2)
         self.assertEqual(len(re.findall(r"if \(fr >= 0 && cv_built\) free60_sent\(second_flip\);", m)), 2)
-        self.assertEqual(len(re.findall(r"free60_sent\(second_flip\);\n +else if \(cv_built\) free60_pair_sent\(\);", m)), 2)   # and a pair of today is timed
+        self.assertEqual(len(re.findall(r"free60_sent\(second_flip\);\n(?: +else if \(cv_built && second_flip && phase60_run\(\)\) phase60_sent\(\);\n)? +else if \(cv_built\) free60_pair_sent\(\);", m)), 2)   # and a pair of today is timed
+        self.assertIn("free60_sent(1);", rig.func(m, "static void phase60_sent(void)\n{"))   # PHASE60's too
         hook = m[m.index("static int32_t flip_inner_ex("):]                 # the other wait for the queue stays out: it would come behind the plan
         self.assertRegex(hook[:hook.index("int shq_on = shq_step(")], r"\n +if \(fr >= 0\) shq_ok = 0;")
         self.assertEqual(len(re.findall(r"if \(fr > 0 && cv_built && second_flip(?: && vr1 == 0)?\) free60_shown\(\);", m)), 2)   # what was refused is none

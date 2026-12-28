@@ -87,12 +87,13 @@ static int hw_rate;                          /* sceVideoOutSetFlipRate: the last
 static int rate_works;                       /* 0, as every console trace at 120 Hz shows it: rate 1 changes nothing, a flip lasts one refresh */
 
 /* ---- VideoOut ---- */
-typedef struct { int buf, frame, kind, ready; uint32_t t_q16; } Flip;   /* kind: 1.. = generated frame, 0 = the real one */
+typedef struct { int buf, frame, kind, ready; uint32_t t_q16; int64_t at; } Flip;   /* kind: 1.. = generated frame, 0 = the real one */
 #define QMAX 64
 static Flip q[QMAX];
 static int qn, qpeak;
 static int on_screen = -1;
 static int64_t last_flip_vb = -100, flip_count, flip_time;
+static int64_t latch_ns;                     /* a flip has to be ready so long before its refresh; 0: right at it */
 static int64_t still_t0 = -1, still_t1, still_gap;      /* the display stands still from .. to: nothing leaves the queue */
 static int64_t hz2_t = -1;                   /* 120 -> 60 Hz from here on; the plugin notes it 300 ms later */
 static volatile int g_fg_submitting, g_mem_hibernating;
@@ -142,7 +143,7 @@ static void gpu_step(int64_t dt)
             if (j->left > 0) return;
             if (j->part == 3) front_done = j->frame;
             if (j->part == 1 || j->part == 3) { jr++; continue; }
-            for (int i = 0; i < qn; i++) if (q[i].frame == j->frame) q[i].ready = 1;
+            for (int i = 0; i < qn; i++) if (q[i].frame == j->frame) { q[i].ready = 1; q[i].at = T; }
             if (j->lbl) *j->lbl = j->seq;            /* the label behind the canvas */
             gpu_done_frame = j->frame;
             done_t[j->frame & 0xFFFF] = T;
@@ -176,6 +177,7 @@ static volatile uint32_t cv_gov_nm_cap;
 static volatile uint32_t cv_gov_planned; static volatile uint64_t cv_rm_due[32];
 static int cv_gov_lock_free(void) { return 0; }
 static volatile uint32_t cv_gov_vb_us = 16683u, cv_gov_n_mids = 1u, cv_gov_pair_slots = 2u, cv_gov_hold_now;
+static volatile int g_mon_fine;              /* PHASE60 */
 static volatile int cv_gov_pace_ask, cv_gov_pace_can; static volatile uint64_t cv_gov_pace_t;
 static volatile uint32_t cv_gov_own60;   /* HFR60T (canvas_live.h): the hooks tell the governor the 60 -> 120 regime */
 static uint32_t g_pll_shortened, g_ema_frame_us = 33366u, g_cpu_ema_us, g_dt_ring[3] = { 33366u, 33366u, 33366u };
@@ -274,7 +276,7 @@ static int64_t mon_next(void)
     if (!@EVENTS@) return 130000 + ((next_poll - 130000) / POLL_NS + 1) * POLL_NS;   /* on its own beat, whenever it began to poll */
     @MON_NEXT@
 }
-static void cc_mon_kick(void) { if (@EVENTS@ && g_out_hz >= 100 && next_poll > T + 60000) next_poll = T + 60000; }
+static void cc_mon_kick(void) { if (@EVENTS@ && (g_out_hz >= 100 || g_mon_fine) && next_poll > T + 60000) next_poll = T + 60000; }
 static void advance_to(int64_t t)
 {
     while (T < t) {
@@ -294,7 +296,7 @@ static void advance_to(int64_t t)
             if (hz2_t >= 0 && T >= hz2_t && vb_ns_num < 12000000000ll) { vb_ns_num = 16683333333ll; vb_phase = T - vb_n * vb_ns_num / 1000; }
             int still = T >= still_t0 && T < still_t1;
             if (still && still_gap && T >= still_t0 + still_gap) { still = 0; still_gap = 0; }      /* one flip gets through */
-            if (qn && q[0].ready && !still && vb_n - last_flip_vb >= (rate_works ? hw_rate : 0) + 1) {
+            if (qn && q[0].ready && T - q[0].at >= latch_ns && !still && vb_n - last_flip_vb >= (rate_works ? hw_rate : 0) + 1) {
                 int again = nshown && on_screen == q[0].buf && shown[nshown - 1].frame == q[0].frame;   /* the same picture: it stays */
                 on_screen = q[0].buf; last_flip_vb = vb_n; flip_count++; flip_time = T;
                 if (!again && nshown < (1 << 17)) { shown[nshown].frame = q[0].frame; shown[nshown].kind = q[0].kind;
@@ -552,6 +554,7 @@ static int push_flip(int buf, int ready)     /* a full queue refuses it */
     Flip f; f.buf = buf; f.frame = cur_frame; f.ready = ready;
     f.kind = is_mid(buf) ? ++cur_kind : 0;
     f.t_q16 = is_mid(buf) && !cur_cold ? mid_phase(cur_slot, buf) : 65536u;
+    f.at = T;
     q[qn++] = f;
     if (qn > qpeak) qpeak = qn;
     return 0;
@@ -717,7 +720,8 @@ int main(int argc, char **argv)
     @SETUP@
     g_submit_free = 2 * (int)A("submit_free", 0); g_submit_own = (int)A("submit_own", 0) & 1; @THERE@   /* 1: own pace, 3: and the wait for the display */
     g_pacefix = (int)A("pacefix", @WAY@);
-    use_c236 = (uint32_t)A("c236", 0);
+    use_c236 = (uint32_t)A("c236", 0); latch_ns = (int64_t)(A("latch", 0) * 1000);
+    @P60_ARG@
     @TWO_ARG@
     const int64_t front_ns = (int64_t)(A("front", 0) * 1000); copy_ns = (int64_t)(A("copy", 0) * 1000);
     no_vec = (int)A("no_vec", (double)use_c236);
@@ -792,6 +796,7 @@ int main(int argc, char **argv)
         @F60_SWITCH@
         if (k == (int)A("ff_on", -1) && !g_ff.on) { g_cfg.force_fg = g_ff.on = 1; g_ff.lock = g_cfg.fps_lock; g_ff.route = g_auto_route; g_cfg.fps_lock = 30; g_auto_route = 0; }   /* forcefg_sync: the menu row */
         if (k == (int)A("ff_off", -1) && g_ff.on) { g_cfg.force_fg = g_ff.on = 0; g_cfg.fps_lock = g_ff.lock; g_auto_route = g_ff.route; }
+        @P60_SW@
         if (k == (int)A("off_from", -1)) { gov_off = 1; cv_gov_tier = CV_GOV_OFF; }
         if (k == (int)A("off_to", -1)) { gov_off = 0; cv_gov_tier = 0u; if (k > 24) { cv_gov_nofg_us = (uint32_t)((T - handed[k - 24]) / 24000); cv_gov_nofg_t = (uint64_t)(T / 1000); } }
         if (k == (int)A("vout_at", -1)) vout = 1;                         /* the game goes on with VideoOut's own flips */
@@ -837,6 +842,7 @@ int main(int argc, char **argv)
         }
         @F60_LOG@
         @F60_READY@
+        if (@P60_ON@) { @P60_LOG@ }
         due_log[k] = cur_nm ? cv_rm_due[cur_mid_buf[0] & 31] : 0;
     }
     advance_to((T > still_t1 ? T : still_t1) + 200000000);
@@ -868,6 +874,7 @@ def source(root: pathlib.Path = ROOT, say: bool = False) -> str:
     vo = m.index("int32_t sceVideoOutSubmitFlip_hook(")
     f60 = "static int free60_frame(" in m                                   # FREE60
     qd = "static int queue_drain(" in m                                      # QUEUE DRAIN
+    p60 = "static int phase60_run(void)" in m                              # PHASE60
     two = (s / "two_canvas.h").exists()
     names = ["static uint32_t refresh_period_q8(void)\n{", "static uint32_t fg_eff_mult_now(void)\n{",
              "static int uncap_flip(void)", *(x for x in ("static int32_t lock_flip_rate(void)\n{", "static int32_t native_flip_rate(void)\n{") if x in m), "static int32_t hfr_desired_flip_rate(void)\n{", "static uint32_t hfr_pair_nvb(uint32_t em)\n{",
@@ -898,6 +905,8 @@ def source(root: pathlib.Path = ROOT, say: bool = False) -> str:
     fns += [func(m, x) for x in ("static int pace_way(void)\n{", "static void pace_behind(void)\n{", "static void pace_held(") if x in m]   # SUBMIT FIRST
     fns.append(func(m, "static int pacefix_pre_auto(void)\n{"))
     fns.insert(0, "static int player_lock(void);")
+    if p60:
+        fns.insert(0, "static int phase60_run(void); static void phase60_sent(void); static void phase60_behind(void);")
     if f60:
         fns.insert(0, "static int free60_want(void);" + (" static int free60_may(void); static int free60_run(void); static int free60_trying(void);" if "static int free60_trying(void)" in m else ""))
     lock = "static void lock_hold(int32_t handle, uint32_t flips)" in m      # LOCK60: the player's FPS lock, at the end of both hooks
@@ -917,6 +926,8 @@ def source(root: pathlib.Path = ROOT, say: bool = False) -> str:
         i = fns.index(func(m, "static int player_lock(void)"))
         fns[i + 1:i + 1] = [func(m, f"static int {x}(void)" + chr(10)) if x == "free60_sw" else func(m, f"static int {x}(void)") for x in ("free60_sw", "free60_want", "free60_may") if f"static int {x}(void)" in m]
         fns.append(between(m, "// ---- FREE60 (free60.h)", "// Multiplier Auto: one real frame"))
+    if p60:
+        fns += [func(m, x) for x in ("static void phase60_sent(void)\n{", "static void phase60_behind(void)\n{")]
     fns.insert(0, between(m, "/* hfr60 regime core */", "/* end hfr60 regime core */"))
     gnm_canvas = between(m, "                if (g_canvas_mode) {\n                    if (can_fg8 && want_fg) {",
                          "                } else if (can_fg8 && want_fg) {", fi)
@@ -934,6 +945,7 @@ def source(root: pathlib.Path = ROOT, say: bool = False) -> str:
     native = between(cl, "canvas_scene_texture(t + 16, n_mids_out == 3u", ";") + ";"
     am = '#include "auto_mult.h"\n' if (s / "auto_mult.h").exists() else ""
     am += '#include "queue_drain.h"\nstatic QDrain g_qd;\nstatic uint32_t refresh_period_q8(void);\n' if qd else ""
+    am += '#include "phase60.h"\n' if p60 else ""
     am += '#include "free60.h"\nstatic volatile int g_free60; static int g_cv_lite;\n' if f60 else ""
     am += "static Free60 g_f60; static int free60_on(void);\n" if f60 and "static int free60_on(void)" in m else ""
     am += "static F60Rest g_f60_rest;\n" if "static F60Rest g_f60_rest;" in m else ""
@@ -948,8 +960,8 @@ def source(root: pathlib.Path = ROOT, say: bool = False) -> str:
          "@WAKE@": str(int(os.environ.get("RIG_LAT", "150")) * 1000),
         "@MON_DECL@": "" if not has else between(cost, "#define CC_MON_EV_TIMEOUT_US", "#define CC_IO_BUSY_US") + func(cost, "static inline uint32_t cc_mon_timeout_us(") +
                       "\nstatic uint64_t cc_mon_pair(uint32_t *ready_us);",
-        "@MON_NEXT@": "return T + 20000000;" if not has else "uint32_t ready = 0u;\n    const uint64_t sub = g_out_hz >= 100 ? cc_mon_pair(&ready) : 0ull;\n"
-                      "    return T + 1000ll * cc_mon_timeout_us(g_out_hz, (uint64_t)(T / 1000), g_vblank_t_us, (refresh_period_q8() + 128u) >> 8, sub, ready);",
+        "@MON_NEXT@": "return T + 20000000;" if not has else "uint32_t ready = 0u;\n    const int hz = g_mon_fine ? 100 : g_out_hz;\n    const uint64_t sub = hz >= 100 ? cc_mon_pair(&ready) : 0ull;\n"
+                      "    return T + 1000ll * cc_mon_timeout_us(hz, (uint64_t)(T / 1000), g_vblank_t_us, (refresh_period_q8() + 128u) >> 8, sub, ready);",
         "@INCLUDES@": f'#include "slot_plan.h"\n{am}#define FG_MULT_AUTO {_defs(_read(s / "opt_status.h"), "FG_MULT_AUTO")}' if (s / "slot_plan.h").exists() else "",
         "@WAIT_SCREEN@": "(g_out_hz >= 100 ? 33366000 : 16683000)" if "< 12500u ? 33366u : 16683u" in cl else "16683000",
         "@PLL_LEAD@": _defs(m, "PLL_LEAD_US"), "@PLL_LATCH@": _defs(m, "PLL_LATCH_US"),
@@ -980,6 +992,10 @@ def source(root: pathlib.Path = ROOT, say: bool = False) -> str:
             }""" if (s / "submit_hold.h").exists() else "",
         "@WAY@": "-1" if "static int pace_way(void)" in m else "0", "@FIRST@": "(uint32_t)g_pace_first.first" if "static int pace_way(void)" in m else "0u",
         "@FIRST_LOOK@": "pace_first_look(&g_pace_first, sceKernelGetProcessTime(), vblank_period_us());" if m.count("    pace_first_look(&g_pace_first, t_hook_in, vblank_period_us());\n") == 2 else "",
+        "@P60_ARG@": 'g_phase60 = (int)A("phase60", 0); if (A("p60_run", 0)) g_p60.run = (uint32_t)A("p60_run", 0);' if p60 else "",
+        "@P60_ON@": "g_phase60 && g_p60.lead" if p60 else "0",
+        "@P60_SW@": 'if (k == (int)A("p60_at", -1)) g_phase60 = (int)A("p60_to", 1);' if p60 else "",
+        "@P60_LOG@": "f60_log[k][0] = g_p60.lead; f60_log[k][1] = g_p60.fails;" if p60 else "",
         "@TIGHT@": "g_lk.tight" if lock and "tight" in m else "0u",
         "@LOCK_HOLD@": "if (!vout) lock_hold(1, g_flips);" if lock else "", "@LOCK_VO@": "lock_hold(handle, vf);" if lock else "",
         "@GNM_NATIVE@": "if (g_canvas_mode || !want_fg) {\n" + block(m, "                if (n == 0) {\n", fi).replace("return rc0;", "{ game_rc = rc0; return; }") + "\n    }",
