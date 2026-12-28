@@ -14,9 +14,7 @@ import re
 import subprocess
 import sys
 import tempfile
-import os
 import unittest
-from unittest import mock
 
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
 import cadence_rig as rig   # noqa: E402
@@ -51,7 +49,7 @@ def row(name, m):
 class TestFree60(unittest.TestCase):
     @classmethod
     def setUpClass(cls) -> None:
-        cls.exe = rig.build()
+        cls.exe, cls.say = rig.build(), rig.build(say=True)
 
     def play(self, *a, **kw):
         return play(self.exe, *a, **kw)
@@ -216,16 +214,14 @@ class TestFree60(unittest.TestCase):
         self.assertLess(m["step"], 1.5)
 
     def test_off_and_at_120_hz_nothing_changes(self) -> None:
-        with mock.patch.dict(os.environ, RIG_MON="poll"):   # the flag brings the monitor's poll with it (cc_read_cuts): the same monitor on both sides
-            poll = rig.build()
         for name, hz, one, kw in pinned.SCENES:                             # off: test_cadence_table has the table
             if hz >= 100:
                 tr = [one] * 300
-                self.assertTrue(rig.run(poll, hz, tr, **kw).shown == rig.run(self.exe, hz, tr, **kw, free60=1).shown, name)
+                self.assertTrue(rig.run(self.exe, hz, tr, **kw).shown == rig.run(self.exe, hz, tr, **kw, free60=1).shown, name)
 
         for hz in (100, 120):
             for mult in (2, 3):
-                a, b = (play(exe, load(45), hz=hz, mult=mult, nmid=3, c2=8500, free60=on)["run"].shown for exe, on in ((poll, 0), (self.exe, 1)))
+                a, b = (play(self.exe, load(45), hz=hz, mult=mult, nmid=3, c2=8500, free60=on)["run"].shown for on in (0, 1))
                 self.assertTrue(a == b, (hz, mult))
 
     def test_switched_off_in_play(self) -> None:
@@ -420,6 +416,142 @@ int main(void)
         self.assertLessEqual(max(n[9], n[11]), 3 + 60 // 8, out)
         self.assertIn("no more tries", out[12])
 
+    # ---- a game that makes 60 by itself loses nothing ----
+    def screen(self, r, s0, s1):
+        """Frames a second on the screen between two seconds of the run: the game's, generated ones, refreshes without a new picture."""
+        at = [(x[2] * r.vb_us / 1e6, x) for x in r.shown]
+        v = [x for a, x in at if at[0][0] + s0 <= a < at[0][0] + s1]
+        d = (v[-1][2] - v[0][2]) * r.vb_us / 1e6
+        return sum(x[1] == 0 for x in v) / d, sum(x[1] > 0 for x in v) / d, sum(b[2] - a[2] - 1 for a, b in zip(v, v[1:])) / d
+
+    def sixty(self, cpu, gpu, n=1300, **kw):
+        t = kw.pop("trace", None) or load(1000 / gpu, cpu=cpu, n=n)
+        return rig.run(self.exe, 60, t, **{**BASE, "c1": 3000, "w1": 900, "keep": 1000, "move": 0, "free60": 1, "clock_lag": 1, **kw})
+
+    def test_a_light_game_of_60_keeps_its_60(self) -> None:
+        """CUSA02532: two buffers, 2 ms of GPU work, the next frame waits for the last one. It made 43 for as long as a generated frame lay in the queue."""
+        for cpu, gpu in ((16.4, 3), (3, 1.7), (3, 11), (3, 13.5)):
+            for nbuf in (2, 3, 4):
+                for infl in (1, 2) if gpu < 5 and cpu < 5 else (2,):
+                    what, r = (cpu, gpu, nbuf, infl), self.sixty(cpu, gpu, nbuf=nbuf, inflight=infl)
+                    real, gen, rep = self.screen(r, 1.9, 2.9)                # the pairs of the start end after 0.8 s
+                    self.assertGreater(real, 57.5, what)
+                    real, gen, rep = self.screen(r, 4, 20)
+                    self.assertGreater(real, 59.5, what); self.assertLess(gen, .3, what); self.assertLess(rep, .3, what)
+
+    def test_nothing_brings_the_loop_back(self) -> None:
+        for infl in (1, 2):
+            kw = dict(nbuf=2, inflight=infl)
+            for what, more in (("the governor's window", dict(off_from=500, off_to=548)), ("off for 5 s, then a probe", dict(off_from=500, off_to=800)), ("refused flips", dict(drop=60))):
+                r = self.sixty(3, 1.7, **kw, **more)
+                self.assertGreater(min(self.screen(r, x, x + 1)[0] for x in range(3, 19)), 58.0, (what, infl))
+            t = load(600, cpu=3, n=1300); t[600] = (300e3, t[600][1])        # a gap: pairs for 24 frames, as at any start, then 60
+            r = self.sixty(3, 1.7, trace=t, **kw)
+            k = next(x[2] for x in r.shown if x[0] == 601) - r.shown[0][2]
+            self.assertGreater(self.screen(r, k * r.vb_us / 1e6 + 1.0, k * r.vb_us / 1e6 + 6)[0], 58.5)
+
+    def test_an_uneven_game_of_60_keeps_its_60(self) -> None:
+        r = random.Random(3)
+        uneven = lambda cpu, sd, ms=0, every=1 << 30: [(max(1.0, ms if k % every == every - 1 else r.gauss(cpu, sd)) * 1e3, max(1.0, r.gauss(3, .3)) * 1e3) for k in range(1500)]
+        for what, t, least in (("15.5 +- 1", uneven(15.5, 1), 59.5), ("10 +- 2", uneven(10, 2), 59.0), ("14 +- 2", uneven(14, 2), 58.0), ("3, and 25 every 2 s", uneven(3, .3, 25, 120), 59.0), ("14, and 30 every second", uneven(14, .3, 30, 60), 58.0)):
+            for nbuf in (2, 3):
+                self.assertGreater(self.screen(self.sixty(0, 1, trace=t, nbuf=nbuf), 4, 22)[0], least, (what, nbuf))
+
+    def test_the_beat_costs_no_frames(self) -> None:
+        """A CPU part of about a refresh: 32.5 of 55 with a beat that waits for the next refresh at once."""
+        for cpu, own, least in ((18, 125, 44), (17.5, 55, 40.5), (16, 55, 44), (20, 125, 38)):
+            m = self.play(load(own, cpu=cpu, n=1800), free60=1, clock_lag=1)
+            self.assertGreater(m["real"], least, cpu); self.assertGreater(m["real"] + m["gen"], 59.3, cpu); self.assertLess(m["step"], 3.0, cpu)
+
+    # ---- Force FG at 60 Hz ----
+    def force(self, t, **kw):
+        return rig.run(self.say, 60, t, **{**BASE, "force_fg": 1, "clock_lag": 1, **kw})
+
+    @staticmethod
+    def words(r):
+        return [x[9:] for _, x in r.said if x.startswith("FORCEFG: ")]
+
+    def test_force_fg_fills_what_the_game_misses(self) -> None:
+        for own, real in ((55, 43), (45, 37)):
+            r = self.force(load(own, n=1300))
+            a = self.screen(r, 6, 20)
+            self.assertGreater(a[0], real, own); self.assertGreater(a[0] + a[1], 59.3, own)
+            self.assertEqual(len(self.words(r)), 2, self.words(r))           # the look, and what it found
+            self.assertRegex(self.words(r)[1], rf"^the game makes ({own}|{own - 1})\.\d fps by itself: FG on")
+        r = self.force(load(32, n=900))                                      # no room: the pairs of today, tried once
+        self.assertLessEqual(len(self.turns(r)), 2)
+        r = self.force(load(100, cpu=8, n=6000), limit_us=33333)             # a limiter is seen as what it is: no try in 2 minutes
+        a = self.screen(r, 5, 100)
+        self.assertEqual([x for x in self.turns(r) if x[0] < 120], [])
+        self.assertAlmostEqual(a[0], 30, delta=.2); self.assertAlmostEqual(a[1], 30, delta=.2)
+
+    def test_force_fg_leaves_a_true_60_alone(self) -> None:
+        for cpu, gpu, nbuf in ((3, 3, 2), (3, 13.5, 2), (15.5, 3, 3), (3, 15, 3)):
+            r = self.force(load(1000 / gpu, cpu=cpu, n=2400), nbuf=nbuf)
+            real, gen, rep = self.screen(r, 1.5, 38)
+            self.assertGreater(real, 59.7, (cpu, gpu)); self.assertEqual(gen, 0, (cpu, gpu)); self.assertLess(rep, .1)
+            self.assertEqual(len(self.words(r)), 1, self.words(r))           # one look, and no coming and going
+        t = load(300, cpu=3, n=600) + load(50, n=700) + load(300, cpu=3, n=700)   # a menu, play, the menu
+        r = self.force(t)
+        at = lambda k: (next(x[2] for x in r.shown if x[0] >= k) - r.shown[0][2]) * r.vb_us / 1e6
+        self.assertEqual(self.screen(r, 2, at(590))[1], 0)
+        a = self.screen(r, at(600) + 5, at(1290))
+        self.assertGreater(a[0], 38.5); self.assertGreater(a[0] + a[1], 59.0)
+        self.assertGreater(self.screen(r, at(1300) + 4, at(1990))[0], 59.5)
+        self.assertRegex(" | ".join(self.words(r)), r"^a look[^|]*\| the game makes (49|50)\.\d fps by itself now: FG on[^|]*\| the game makes 60 by itself: it is left alone[^|]*$")
+
+    def test_force_fg_where_the_free_way_cannot_run(self) -> None:
+        """As before it: 30 + 30. (Byte by byte against the tree before: same.py of the report.)"""
+        for what, kw in (("one buffer", dict(nmid=1)), ("asked for 30", dict(game_rate=1)), ("a canvas without a history", dict(cv_lite=2)), ("a Pro", dict(neo=1)), ("VideoOut", dict(vout=1, early=0)), ("a lock of 30", dict(fps_lock=30))):
+            t = load(250, cpu=5, n=900) if "vout" in kw else load(100, cpu=8, n=900)
+            r = self.force(t, **kw)
+            a = self.screen(r, 2, 25)
+            self.assertAlmostEqual(a[0], 30, delta=.2, msg=what); self.assertAlmostEqual(a[1], 30, delta=.2, msg=what)
+            self.assertEqual((self.words(r), self.turns(r)), ([], []), what)
+
+    def test_force_fg_with_a_lock_a_clock_and_the_menu_row(self) -> None:
+        a = self.screen(self.force(load(100, cpu=8, n=900), fps_lock=40), 3, 20)   # the player's lock is the rate he wants, there is no 60 to look for
+        self.assertAlmostEqual(a[0], 40, delta=.3); self.assertAlmostEqual(a[1], 20, delta=.3)
+        r = self.force(load(55, n=6000), clock_mean=4)
+        self.assertEqual(len(self.turns(r)), 2, self.turns(r))               # an averaged clock: asked again after a minute, then the pairs to the end
+        a = self.screen(r, 90, 150)
+        self.assertAlmostEqual(a[0], 30, delta=.2); self.assertAlmostEqual(a[1], 30, delta=.2)
+        for own, on in ((50, (39, 59.3)), (300, (59.5, 59.5))):              # switched on and off in the menu
+            r = rig.run(self.say, 60, load(own, cpu=3, n=2600), **{**BASE, "clock_lag": 1, "ff_on": 300, "ff_off": 1400})
+            at = lambda k: (next(x[2] for x in r.shown if x[0] >= k) - r.shown[0][2]) * r.vb_us / 1e6
+            a, b, c = self.screen(r, 2, at(300)), self.screen(r, at(300) + 6, at(1390)), self.screen(r, at(1400) + 2, at(1400) + 20)
+            self.assertAlmostEqual(a[0], 30, delta=.4); self.assertAlmostEqual(c[0], 30, delta=.4)
+            self.assertGreater(b[0], on[0], own); self.assertGreater(b[0] + b[1], on[1], own)
+        a = self.screen(self.force(load(50, n=1300), drop=60), 6, 20)        # refused flips
+        self.assertGreater(a[0], 38.0); self.assertGreater(a[0] + a[1], 57.5)
+
+    def test_the_look_at_the_game_alone(self) -> None:
+        """f60_rest: half a second at a time."""
+        code = """#include <stdio.h>
+#include "free60.h"
+static F60Rest r;
+static int go(int n, int can, uint32_t fps10, int skip, uint32_t alone10) { int i = 0, was = r.rest; for (; i < n; i++) { F60RestIn in = { can, skip, fps10, alone10 }; if (f60_rest(&r, &in) != was) break; } return i; }
+int main(void)
+{
+#define GO(...) printf("%d ", go(__VA_ARGS__))
+    GO(9, 1, 300, 0, 0); GO(9, 1, 480, 0, 0); printf("%u ", r.own10);   /* the look begins at once; half a window counts for nothing, two do */
+    GO(99, 1, 440, 0, 0); GO(99, 1, 440, 0, 581);                       /* it generates, until a window of the governor says 58.1 */
+    GO(99, 1, 599, 0, 0);                                               /* it makes 60 and is left alone */
+    GO(99, 1, 300, 1, 0);                                               /* a loading says nothing */
+    GO(99, 1, 560, 0, 0);                                               /* under 57 for 3 s */
+    GO(99, 1, 599, 0, 0); GO(99, 1, 500, 0, 0);                         /* 60 with FG for 2 s: it had not lasted, so 6 s now */
+    GO(99, 1, 5990, 0, 0);                                              /* a loading that spins is no 60 */
+    GO(99, 1, 599, 0, 0); GO(99, 0, 599, 0, 0); printf("%d", r.run);    /* it cannot run any more: let go at once */
+    return 0;
+}
+"""
+        with tempfile.TemporaryDirectory() as td:
+            c, exe = pathlib.Path(td) / "r.c", pathlib.Path(td) / "r.exe"
+            c.write_text(code)
+            subprocess.run(["clang", "-O1", "-Wall", "-Werror", "-Wno-unused-function", "-D_CRT_SECURE_NO_WARNINGS", "-I" + str(SRC), str(c), "-o", str(exe)], check=True)
+            out = subprocess.run([str(exe)], capture_output=True, text=True).stdout
+        self.assertEqual(out, "0 2 480 99 0 99 99 5 3 12 99 3 0 0")
+
     def test_the_log_says_why(self) -> None:
         exe, t = rig.build(say=True), load(100, cpu=8, n=2400)
         for what, want in ((dict(nmid=1), "ONE buffer"), (dict(game_rate=1), "asked VideoOut for 30"), (dict(limit_us=33367), "as slow as its pairs"), (dict(limit_us=33333), "a pause after the last try")):
@@ -437,17 +569,22 @@ int main(void)
         """free60_not() names what free60_run() asks for."""
         m = rig._read(SRC / "main.c")
         code = """#include <stdio.h>
-static volatile int g_free60 = 1, g_out_hz; static struct { int framegen; } g_cfg;
-static int g_submit_free, g_canvas_mode, lock, g_fg_off, g_ov_only, g_nmid, g_game_flip_rate, g_cv_lite;
+#include <stdint.h>
+static volatile int g_free60 = 1, g_out_hz; static struct { int framegen, force_fg; } g_cfg; enum { F60_OFF, F60_BEAT };
+static int g_submit_free, g_canvas_mode, lock, g_fg_off, g_ov_only, g_nmid, g_game_flip_rate, g_cv_lite, g_sh_stop, g_is_neo; static uint32_t g_vo_submit_flips, g_flips;
 static int player_lock(void) { return lock; }
-""" + rig.func(m, "static int free60_want(void)") + "\n" + rig.func(m, "static int free60_run(void)\n{") + "\n" + rig.func(m, "static const char *free60_not(void)") + """
+""" + "\n".join(rig.func(m, f"static int {x}(void)" + e) for x, e in (("free60_sw", "\n"), ("free60_want", ""), ("free60_may", ""))) + "\n" + rig.func(m, "static int free60_run(void)\n{") + "\n" + rig.func(m, "static const char *free60_not(void)") + """
 int main(void)
 {
     int bad = 0, can = 0;
-    for (int i = 0; i < 1 << 12; i++) {
-        g_submit_free = (i & 1) * 2 + (i >> 1 & 1) * (i & 1 ? 0 : 1); g_canvas_mode = i >> 2 & 1; lock = i >> 3 & 1 ? 60 : 30; g_out_hz = i >> 4 & 1 ? 120 : 60; g_cfg.framegen = i >> 5 & 1;
+    for (int i = 0; i < 1 << 13; i++) {
+        g_sh_stop = i >> 12; g_submit_free = (i & 1) * 2 + (i >> 1 & 1) * (i & 1 ? 0 : 1); g_canvas_mode = i >> 2 & 1; lock = i >> 3 & 1 ? 60 : 30; g_out_hz = i >> 4 & 1 ? 120 : 60; g_cfg.framegen = i >> 5 & 1;
         g_fg_off = i >> 6 & 1; g_ov_only = i >> 7 & 1; g_nmid = 1 + (i >> 8 & 1); g_game_flip_rate = i >> 9 & 1; g_cv_lite = (i >> 10 & 3) + 1;
         bad += !free60_not() != !!free60_run(); can += free60_run();
+    }
+    for (int i = 0; i < 1 << 7; i++) {   /* the file decides when there is one; without it Force FG does, not on a Pro and not in a game that flips by VideoOut */
+        g_free60 = (i & 1) - 1; g_cfg.force_fg = i >> 1 & 1; g_is_neo = (i >> 2 & 1) - (i >> 3 & 1); g_flips = i >> 4 & 1 ? 900 : 0; g_vo_submit_flips = (i >> 5 & 1) * 2 + (i >> 6 & 1) * 1000;
+        bad += free60_sw() != (g_free60 >= 0 ? 0 : g_cfg.force_fg && g_is_neo <= 0 && g_flips >= g_vo_submit_flips);
     }
     printf("%d %d", bad, can > 0);
     return 0;

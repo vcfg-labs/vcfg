@@ -362,7 +362,7 @@ M = [   # broken copies: (name, file, what, instead)
     ("frame 120 decides", "main.c", "g_game_flip_rate <= 0 && !lock_keeps60(1u)) {", "g_game_flip_rate <= 0) {"),
     ("the native 60 is not taken again", "main.c", "    if (was && !on && !fg_forced() && native60_take())", "    if (0)"),
     ("taken under force", "main.c", "    if (was && !on && !fg_forced() && native60_take())", "    if (was && !on && (g_forcefg_seen = g_forcefg_seen ? g_forcefg_seen : 1u, g_detected_60fps = 1))"),
-    ("blocks do not count", "main.c", "    if ((player_lock() >= FPS_LOCK_MAX && !free60_want()) || !forcefg_free()) return 0;", "    if (player_lock() >= FPS_LOCK_MAX && !free60_want()) return 0;"),
+    ("blocks do not count", "main.c", "    if ((player_lock() >= FPS_LOCK_MAX && (g_cfg.force_fg || !free60_want())) || !forcefg_free()) return 0;", "    if (player_lock() >= FPS_LOCK_MAX && !free60_want()) return 0;"),
     ("the off verdict comes and goes", "main.c", "    if (!g_cfg.force_fg && (plk <= 0 || plk >= FPS_LOCK_MAX))", "    if (!g_cfg.force_fg)"),
     ("an old 30 is a choice", "main.c", "(raw_lock == 30 && !lock_rule)", "0"),
     ("a new 30 is not", "main.c", "(raw_lock == 30 && !lock_rule)", "raw_lock == 30"),

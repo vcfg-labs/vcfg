@@ -175,6 +175,7 @@ static struct {{ int ladder; uint32_t rate_changes; }} g_vs;
 static int g_menu_open;
 #define VCFG_DEV_REMOTE 0
 static void forcefg_fg60_seen(int b, uint32_t s, uint32_t c, double r, uint32_t n) {{ (void)b; (void)s; (void)c; (void)r; (void)n; }}
+static void free60_rest(uint32_t r, uint32_t n) {{ (void)r; (void)n; }}   /* test_free60 */
 static int fg_forced(void) {{ return 0; }}
 static int hfr_allows_60fps_fg(void) {{ return 0; }}   /* 60 Hz output */
 static void ss_miss_drop(void) {{}}
