@@ -277,7 +277,9 @@ def main() -> int:
     pl = MAIN[MAIN.index("s32 attr_public __attribute__((force_align_arg_pointer)) plugin_load("):]
     assert "start_run()" in pl and pl.index("check_title_version_upgrade();") < pl.index("int struck = pro_try_strike_read(")
     sr = fn(MAIN, "static unsigned start_run(void)\n{")
-    assert sr.index("asked = 1;") < sr.index("hz_priv_enter(&jb, 0)") < sr.index("hz_priv_leave(&jb, had)") and "!asked" in sr
+    assert sr.index("asked = 1;") < sr.index("hz_priv_enter(&jb, 0)") < sr.index("hz_priv_back(&jb, had)") and "!asked" in sr
+    back = MAIN[MAIN.index("static int hz_priv_back("):MAIN.index("static void hz_priv_leave(")]
+    assert " lg(" not in back.split("{", 1)[1], "start_run runs in plugin_load, where stdio is not ready"
     f120 = fn(MAIN, "static void prodiag_log_frame120(uint32_t handle)\n{")
     assert f120.index("if (g_is_neo <= 0) return;") < f120.index("pro_front_note(sceKernelGetProcessTime());")
     io = fn(MAIN, "static void *io_thread(void *arg)\n{")

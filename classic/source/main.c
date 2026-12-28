@@ -9434,19 +9434,24 @@ static int hz_priv_enter(struct jailbreak_backup *jb_orig, int full_fs)
     return 1;
 }
 
+static int hz_priv_back(struct jailbreak_backup *jb_orig, int active)   // 0, or the error. No lg() in here: start_run calls it in plugin_load, where stdio is not ready
+{
+    if (!active) return 0;
+    int urc = sys_sdk_unjailbreak(jb_orig);
+    if (urc != 0) urc = sys_sdk_unjailbreak(jb_orig);
+    if (urc != 0) {
+        __atomic_store_n(&g_hz_priv_broken, 1, __ATOMIC_RELEASE);
+        STAGE("hz priv: credential restore failed (rc=%d) -> Hz switching disabled", urc);
+    }
+    __atomic_store_n(&g_hz_in_priv, 0, __ATOMIC_RELEASE);
+    __atomic_store_n(&g_hz_priv_lock, 0, __ATOMIC_RELEASE);
+    return urc;
+}
+
 static void hz_priv_leave(struct jailbreak_backup *jb_orig, int active)
 {
-    if (active) {
-        int urc = sys_sdk_unjailbreak(jb_orig);
-        if (urc != 0) urc = sys_sdk_unjailbreak(jb_orig);
-        if (urc != 0) {
-            __atomic_store_n(&g_hz_priv_broken, 1, __ATOMIC_RELEASE);
-            lg("hz priv: ERROR credential restore failed (rc=%d), locking out Hz switches for session\n", urc);
-            STAGE("hz priv: credential restore failed (rc=%d) -> Hz switching disabled", urc);
-        }
-        __atomic_store_n(&g_hz_in_priv, 0, __ATOMIC_RELEASE);
-        __atomic_store_n(&g_hz_priv_lock, 0, __ATOMIC_RELEASE);
-    }
+    const int urc = hz_priv_back(jb_orig, active);
+    if (urc != 0) lg("hz priv: ERROR credential restore failed (rc=%d), locking out Hz switches for session\n", urc);
 }
 
 // The same number for a mark of a start (start_mark.h). Asked for once, in plugin_load: the game has not started yet, so nobody looks for a
@@ -9458,7 +9463,7 @@ static unsigned start_run(void)
         struct jailbreak_backup jb;
         asked = 1;
         const int had = hz_priv_enter(&jb, 0);
-        hz_priv_leave(&jb, had);
+        hz_priv_back(&jb, had);
     }
     return g_hz_kern;
 }
