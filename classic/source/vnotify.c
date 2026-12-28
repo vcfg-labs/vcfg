@@ -131,7 +131,7 @@ size_t vn_format(char *out, size_t cap, uint32_t kind, uint32_t a, uint32_t b, c
     switch (kind) {
     case VN_INERT_LOWMEM:  snprintf(t, sizeof(t), "VCFG: FG off - low memory"); break;
     case VN_INERT_FORMAT:  snprintf(t, sizeof(t), "VCFG: FG off - unsupported frame format"); break;
-    case VN_INERT_60:      snprintf(t, sizeof(t), "VCFG: FG off - runs at 60 fps by itself (in the menu: Force FG)"); break;
+    case VN_INERT_60:      snprintf(t, sizeof(t), s && !strcmp(s, "FORCE FG") ? "VCFG: FG off - nearly 60 fps by itself (in the menu: Force FG)" : "VCFG: FG off - already running at 60 fps"); break;
     case VN_INERT_RES:     snprintf(t, sizeof(t), "VCFG: FG off - unsupported resolution"); break;
     case VN_INERT_OTHER:
         if (s && !strncmp(s, "HOLD ", 5)) snprintf(t, sizeof(t), "VCFG: FG is off - hold %.40s for the menu", s + 5);

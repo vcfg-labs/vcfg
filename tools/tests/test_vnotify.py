@@ -118,6 +118,12 @@ int main(void)
     ASSERT(vn_inert_kind("INERT: SAFE CANVAS FORMAT") == VN_INERT_FORMAT);
     ASSERT(vn_inert_kind("INERT: HDR/FMT 0x88060000") == VN_INERT_FORMAT);
     ASSERT(vn_inert_kind("60FPS NATIVE (FG OFF)") == VN_INERT_60);
+    {   /* Force FG is named only where it would fill the game's own frames (main.c free60_would says so), not to every player of a 60 fps game */
+        char v[VN_LEN];
+        vn_format(v, sizeof(v), VN_INERT_60, 0, 0, "60FPS NATIVE (FG OFF)"); ASSERT(!strcmp(v, "VCFG: FG off - already running at 60 fps"));
+        vn_format(v, sizeof(v), VN_INERT_60, 0, 0, 0); ASSERT(!strstr(v, "Force FG"));
+        vn_format(v, sizeof(v), VN_INERT_60, 0, 0, "FORCE FG"); ASSERT(strstr(v, "in the menu: Force FG") && strlen(v) <= 80);
+    }
     ASSERT(vn_inert_kind("INERT: RES 1280x720") == VN_INERT_RES);
     ASSERT(vn_inert_kind("INERT: NO GNM FLIP") == VN_INERT_OTHER);
     {

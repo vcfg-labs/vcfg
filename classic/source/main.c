@@ -10986,6 +10986,12 @@ static void wm_tick(uint64_t now);      // waitmap.h
 #else
 #define IOP(k) ((void)0)
 #endif
+// For the words of a notice: would Force FG bring it here? Only what is sure, so the second buffer is there already, and the game misses frames: a steady 60 gets nothing
+static int free60_would(void)
+{
+    return g_free60 < 0 && g_is_neo <= 0 && g_vo_submit_flips <= g_flips && g_canvas_mode && player_lock() > 30 && g_game_flip_rate <= 0 && g_cv_lite != 2 && g_cv_lite != 4 && !g_sh_stop &&
+           __atomic_load_n(&g_out_hz, __ATOMIC_RELAXED) < 100 && g_submit_free < 2 && g_mbuf_state == 1 && g_nmid >= 2 && __atomic_load_n(&g_osd_real_fps_x10, __ATOMIC_RELAXED) < F60_LESS;
+}
 static void *io_thread(void *arg)
 {
     (void)arg;
@@ -11216,7 +11222,7 @@ static void *io_thread(void *arg)
                 char hold[40] = "HOLD ";
                 if (fg_next_start()) menu_combo_name(menu_combo_sanitize(g_cfg.menu_combo), hold + 5, sizeof(hold) - 5u);
                 if (!g_ladder_notified)
-                    vn_event_s((uint32_t)ik, fg_next_start() ? hold : strncmp(ir, "INERT: ", 7) == 0 ? ir + 7 : ir);
+                    vn_event_s((uint32_t)ik, fg_next_start() ? hold : ik == VN_INERT_60 && free60_would() ? "FORCE FG" : strncmp(ir, "INERT: ", 7) == 0 ? ir + 7 : ir);
                 slog_printf("INERT held 5 s: '%s' | DM free 2M-aligned 0x%zx, 4K 0x%zx | framegen %d fg_off %d 60fps %d "
                             "fmt_ok %d mbuf %d canvas %d", ir, dm_avail(0x200000), dm_avail(0x4000), g_cfg.framegen,
                             g_fg_off, g_detected_60fps, g_fmt_supported, g_mbuf_state, g_canvas_mode);
@@ -12247,10 +12253,15 @@ static int free60_trying(void)
 static void free60_rest(uint32_t raw10, uint32_t n)
 {
     static uint64_t alone_t;                               // the governor's last window without FG
+    static int loads;
+    const uint64_t now_us = sceKernelGetProcessTime();
     F60RestIn in = { 0 };
     in.can = n > INJECT_AFTER_FLIPS && g_free60 < 0 && free60_run() && player_lock() >= FPS_LOCK_MAX && g_inject_on == 8 && g_mbuf_state == 1;
     in.skip = gv_loading_now() || __atomic_load_n(&g_mem_hibernating, __ATOMIC_ACQUIRE);
     in.fps10 = raw10;
+    if (loads >= 2 && !in.skip && in.can) { g_f60.load_us = 0; f60_news(&g_f60, now_us); }   // a loading of a second or more is over, a film can look like one: always at once
+    loads = in.skip ? loads + 1 : 0;
+    in.due = in.can && !in.skip && !g_f60_rest.rest && f60_look_due(&g_f60, now_us, vblank_period_us());
     if (cv_gov_nofg_t != alone_t) { alone_t = cv_gov_nofg_t; in.alone10 = cv_gov_nofg_us ? 10000000u / cv_gov_nofg_us : 0u; }
     const int was = g_f60_rest.rest, look = g_f60_rest.look, now = f60_rest(&g_f60_rest, &in);
     if (was == now) return;
@@ -12308,7 +12319,7 @@ static int free60_frame(int32_t handle, uint32_t seq, uint32_t dt_us, uint32_t *
         if (read_flip_status(handle, &fs) == 0 && fs.flipPendingNum > 0) own.queued = (uint32_t)fs.flipPendingNum;
         own.dt_us = dt_us; own.held_us = __atomic_load_n(&g_last_pace_us, __ATOMIC_RELAXED); own.vb_us = vb_us;
         own.gpu_us = __atomic_load_n(&g_cv_ready_us[1], __ATOMIC_ACQUIRE); own.wait_us = __atomic_load_n(&cv_lp_fence_us, __ATOMIC_RELAXED);
-        own.inside = g_vo_last_submit_enter_t > g_last_submit_enter_t;
+        own.inside = g_vo_last_submit_enter_t > g_last_submit_enter_t; own.asks = g_free60 < 0;
         if (!can) f60_own(&g_f60, &own);                   // for the log
     }
     if (!can || !f60_regime(&g_f60, t0, &own)) {

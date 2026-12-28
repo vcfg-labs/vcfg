@@ -741,12 +741,12 @@ int main(int argc, char **argv)
     const int64_t own_ns = (int64_t)(A("own", 400) * 1000), stall_ns_in = (int64_t)(A("stall_us", 0) * 1000);   /* one long stay in the hook: the set-up */
     inject_at = (uint32_t)A("inject", 0);
     for (int k = 0; k < frames; k++) {
+        rig_load = (int)A("load", 0) && k >= fast_at && k < fast_to;   /* that stretch is a loading screen */
         if (sub) {
             int64_t s = k ? p_ready[k - 1] : T;
             if (k >= depth && h_end[k - depth] > s) s = h_end[k - depth];     /* the queue is full */
             while (k - inflight >= 0 && gpu_done_frame < (k - inflight > sent_f ? sent_f : k - inflight)) { advance_to(T + STEP_NS); if (T > s) s = T; }
             lim = k >= fast_at && k < fast_to ? fast_ns : lim_was;
-            rig_load = (int)A("load", 0) && k >= fast_at && k < fast_to;   /* that stretch is a loading screen */
             if (lim) { if (s < grid + lim) s = grid + lim; grid = (s - (grid + lim) < late_ok) ? grid + lim : s; }
             @PLACE@
             p_start[k] = began[k] = content[k] = s; p_ready[k] = s + (int64_t)(cpu_us[k] * 1000);
@@ -754,7 +754,7 @@ int main(int argc, char **argv)
             took[k] = T;
             advance_to(T + own_ns);
         } else {
-        if (lim && k >= limit_from) { if (T < grid + lim) advance_to(grid + lim); grid = (T - (grid + lim) < late_ok) ? grid + lim : T; }
+        if (lim && k >= limit_from && k < (int)A("limit_to", 1 << 30)) { if (T < grid + lim) advance_to(grid + lim); grid = (T - (grid + lim) < late_ok) ? grid + lim : T; }
         for (int64_t t0 = T; k - inflight >= 0 && gpu_done_frame < (k - inflight > sent_f ? sent_f : k - inflight); advance_to(T + STEP_NS)) {   /* frames in flight */
             if (still_t1 - still_t0 > 500000000000ll && T - t0 > 60000000000ll) { frames = k; goto stopped; }   /* the display never moves again: the game waits for its GPU */
             if (T - t0 > 1000000000 + (still_t1 - still_t0)) { printf("ERR the GPU hangs at frame %d\n", k); return 5; }
