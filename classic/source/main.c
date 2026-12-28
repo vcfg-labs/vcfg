@@ -8479,18 +8479,20 @@ static const char *memo_next_name(void)
 // refused like this. In the players' reports of 2.38 generation ran in 50 of 139 starts right behind a first refusal and in 4 of 35 behind a second one; in 147
 // of 290 games on a console that second start was never made: "low memory" read like the last word in the first one already.
 // lowmem-<TITLE>.txt: the last start was refused for memory, in this version. Gone as soon as generation runs, and with the launcher's RETRY.
+// The settings that decide how much memory is asked for stand in it: with another set a refusal is a first one again.
 static int g_mem_next = -1;   // -1: not refused for memory in this start
 static void lowmem_path(char *p, size_t n) { snprintf(p, n, LOG_DIR "/lowmem-%s.txt", g_title_id); }
 static int mem_next(int left)
 {
     if (g_mem_next >= 0) return g_mem_next;   // one start, one word
-    char p[64], t[64];
+    char p[64], t[128], now[128];
     lowmem_path(p, sizeof(p));
-    const int again = flag_fd_text(sceKernelOpen(p, 0, 0), t, sizeof(t)) && mark_holds(t, VCFG_TRACE_VERSION);
-    const int n = snprintf(t, sizeof(t), "refused for memory v=%s\n", VCFG_TRACE_VERSION);
+    const int n = snprintf(now, sizeof(now), "refused for memory: upscaling %d, x%d, %d Hz v=%s\n", g_cfg.render_mode, g_cfg.fg_mult, g_cfg.target_hz, VCFG_TRACE_VERSION);
+    const int again = flag_fd_text(sceKernelOpen(p, 0, 0), t, sizeof(t)) && !strcmp(t, now);
     const int fd = sceKernelOpen(p, 0x601 /*O_WRONLY|O_CREAT|O_TRUNC*/, 0666);
-    if (fd >= 0) { sceKernelWrite(fd, t, (size_t)n); sceKernelClose(fd); }
-    g_mem_next = left && !again;
+    const int noted = fd >= 0 && (long)sceKernelWrite(fd, now, (size_t)n) == n;
+    if (fd >= 0) sceKernelClose(fd);
+    g_mem_next = left && !again && noted;   // what cannot be noted would be promised at every start
     STAGE("MEMORY: refused %s, %s for the next start -> the player is told %s", again ? "in the second start in a row" : "for the first time",
           left ? "something is left" : "nothing is left", g_mem_next ? "to start the game once more" : "that this game leaves no memory");
     return g_mem_next;

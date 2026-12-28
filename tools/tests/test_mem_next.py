@@ -54,7 +54,8 @@ static char g_said[400];
 #define STAGE(...) snprintf(g_said, sizeof(g_said), __VA_ARGS__)
 static const char *g_title_id = "CUSA00001";
 static int g_ladder_wrote_memo, g_memo_boots, g_cr_next, g_ss_refused = -1, g_ss_enabled = 1, g_canvas_mode = 1, g_bench_enabled, g_memo_canvas_next, g_early, g_nopool;
-static struct { int shave_mode, reg_mode; } g_cfg;
+static struct { int shave_mode, reg_mode, render_mode, fg_mult, target_hz; } g_cfg = { .fg_mult = 2, .target_hz = 60 };
+static int g_full;                                    /* no room on the disk */
 static struct { int forced; } g_np;
 static const char *g_ladder_tag_last = "none";
 static int ss_memo_read(void) { return g_early; }
@@ -115,6 +116,17 @@ int main(void)
     fresh(); CHECK(refuse(CANVRES) == 1, "1"); start(); mem_next_over(); CHECK(!find("/d/lowmem-CUSA00001.txt") && g_mem_next == -1, "forgotten"); CHECK(refuse(EARLY) == 1, "a first one again");
     /* a mark of another version is no second start */
     fresh(); refuse(MEMO_); strcpy(g_ver, "9.10"); CHECK(refuse(CANVRES) == 1, "another version: %s", g_toast); CHECK(refuse(CANVRES) == 0, "%s", g_toast);
+    /* with another Upscaling, multiplier or output rate a refusal is a first one again: twice short with x3 says nothing about x2. Back to the old set: the same */
+    for (int k = 0; k < 3; k++) {
+        int *v = k == 0 ? &g_cfg.render_mode : k == 1 ? &g_cfg.fg_mult : &g_cfg.target_hz, keep = *v;
+        fresh(); *v = k == 2 ? 120 : 3; CHECK(refuse(MEMO_) == 1 && refuse(CANVRES) == 0, "setting %d: %s", k, g_toast); *v = keep; CHECK(refuse(EARLY) == 1, "setting %d changed: %s", k, g_toast); CHECK(refuse(EARLY) == 0, "%s", g_toast);
+    }
+    /* it cannot be noted: nothing is promised, or every start would promise it */
+    fresh(); g_full = 1; for (int k = 0; k < 3; k++) CHECK(refuse(MEMO_) == 0, "disk full: %s", g_toast); g_full = 0;
+    /* CHECK-UP: the last word goes when Upscaling or the rate has changed in the app since */
+    { CuIn in; memset(&in, 0, sizeof(in)); in.last.have = in.fg = in.fg_ver = 1; in.last.hz = 120; in.last.own = 300; in.last.secs = in.last.play = 60; in.last.ups = in.ups = 2; in.last.lock = in.lock = 60; in.hz = 120; strcpy(in.last.why, "memory");
+      cu_judge(&in, &g_cu); CHECK(!strcmp(g_cu.say, "This game leaves no memory for generated frames."), "%s", g_cu.say);
+      in.ups = 0; cu_judge(&in, &g_cu); CHECK(strstr(g_cu.say, "start the game once more"), "%s", g_cu.say); in.ups = 2; in.hz = 60; cu_judge(&in, &g_cu); CHECK(strstr(g_cu.say, "start the game once more"), "%s", g_cu.say); }
     /* one start, one word: refused at frame 120 and again when the game drops to 30 */
     fresh(); refuse(MEMO_); CHECK(mem_next(1) == 1 && mem_next(0) == 1, "the same start"); fresh(); refuse(NOTHING); CHECK(mem_next(1) == 0, "the same start");
     /* the lesson is of no use to the next start: the memo that nobody reads (FG path NEW), the reserve that this profile does not take */
@@ -132,7 +144,7 @@ int main(void)
 def real(main: str) -> str:
     rule = cut(main, "static int g_mem_next = -1;", "// BETAFIX4 A (busy_memo.h gbm_late_decide)")
     want = fn(main, "static int ss_want(int flag, int canvas,")
-    text = fn(main, "static int flag_fd_text(") + fn(MEMO, "static inline int mark_holds(")
+    text = fn(main, "static int flag_fd_text(") + "#define sceKernelWrite(fd, b, n) (g_full ? -1 : sceKernelWrite(fd, b, n))\n"
     nxt = cut(LAST, "    x.next = ", "\n")
     why = fn(LAST, "static inline const char *lr_why_word(")
     return FS + C.replace("@REAL@", text + want + rule).replace("@NEXT@", nxt).replace("@WHY@", why)
@@ -148,9 +160,12 @@ def run(name: str, main: str) -> tuple[int, str]:
 
 
 BROKEN = (
-    ("the second time invites too", "g_mem_next = left && !again;", "g_mem_next = left;"),
-    ("nothing left invites", "g_mem_next = left && !again;", "g_mem_next = !again;"),
-    ("no mark", "    if (fd >= 0) { sceKernelWrite(fd, t, (size_t)n); sceKernelClose(fd); }\n    g_mem_next", "    if (fd >= 0) sceKernelClose(fd);\n    g_mem_next"),
+    ("the second time invites too", "g_mem_next = left && !again && noted;", "g_mem_next = left && noted;"),
+    ("nothing left invites", "g_mem_next = left && !again && noted;", "g_mem_next = !again && noted;"),
+    ("no mark", "&& (long)sceKernelWrite(fd, now, (size_t)n) == n;", ";"),
+    ("promised without a mark", "left && !again && noted;", "left && !again;"),
+    ("only the version", "&& !strcmp(t, now);", "&& strstr(t, \" v=9.9\") != 0;"),
+    ("no Upscaling in it", "g_cfg.render_mode, g_cfg.fg_mult, g_cfg.target_hz, VCFG_TRACE_VERSION);\n    const int again", "0, g_cfg.fg_mult, g_cfg.target_hz, VCFG_TRACE_VERSION);\n    const int again"),
     ("never forgotten", "    sceKernelUnlink(p);\n    g_mem_next = -1;", "    g_mem_next = -1;"),
     ("asked twice", "    if (g_mem_next >= 0) return g_mem_next;   // one start, one word\n", ""),
     ("the canvas reserve is no lesson", " || g_cr_next) return 1;", ") return 1;"),
