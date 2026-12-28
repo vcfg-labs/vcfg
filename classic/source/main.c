@@ -722,6 +722,7 @@ static uint64_t g_cv_np_scan;   /* poolbig: our scanout in the pool (NP_FIT_SCAN
 static int tail_on(void);         /* tail_scan.h: our picture behind the title's own display buffer */
 static uint64_t tail_find(size_t one);
 static void tail_lost(const char *why);
+static const char *picture_place(void);   // for last_run.h
 static uint64_t br_find(size_t one);   /* borrow.h: an idle display buffer of the title */
 static int br_refused(int32_t rc);
 static uint64_t spare_find(size_t one);   /* spare.h: physical memory the title owns and has not mapped */
@@ -16532,6 +16533,13 @@ static void rm_answer(int32_t rc, const VoAttr *a) { if (rc == (int32_t)0x802900
 #include "tail_scan.h"      // TAILSCAN: our picture behind the game's own display buffer (flag LOG_DIR/tail_scan, off without it)
 #include "borrow.h"         // BORROW: a display buffer the game never shows as the target of the generated frame (flag LOG_DIR/borrow)
 #include "spare.h"          // SPARE: memory the title owns and has not mapped (flag LOG_DIR/spare)
+// The memory of the title that has held our picture in this start, also after generation has ended there; "" = none. A report about wrong graphics is read with it
+static const char *picture_place(void)
+{
+    if (g_arena.p.len) return "display_block";   // in the block of its display buffers
+    if (g_tail_len) return "behind_buffer";      // behind one display buffer
+    return g_unmapped.len || g_unmapped.stops ? "unmapped" : "";
+}
 #include "mem_note.h"       // MEMNOTE: the title's memory in the log after a refusal for want of memory
 #include "pool_scanout.h"   // POOLSCAN: would VideoOut take a picture out of the game's own kernel memory pool? (flag LOG_DIR/mempool_scanout, once)
 #include "uncap_auto.h"     // UNCAP AUTO: the menu row "Unlock FPS" on top of it (config key uncap_auto, off by default)
