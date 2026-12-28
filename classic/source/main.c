@@ -1445,8 +1445,8 @@ static volatile int g_ua_trying __attribute__((unused)) = 0;   // uncap_auto.h: 
 #define UA_TRYING g_ua_trying
 static volatile int g_cr_trying __attribute__((unused)) = 0;   // canvas_reserve.h: this start tells the game of 32 MB less for the first time
 #define CR_TRYING g_cr_trying
-static void pro_front_put(char f) __attribute__((unused));
-#define PRO_END_KNOWN() do { if (__atomic_load_n(&g_pro_try_strike_armed, __ATOMIC_ACQUIRE)) pro_front_put(SM_LEFT); } while (0)   // start_mark.h: this start has told how it ends
+static int pro_front_put(char f) __attribute__((unused));
+#define PRO_END_KNOWN() do { if (__atomic_load_n(&g_pro_try_strike_armed, __ATOMIC_ACQUIRE)) (void)pro_front_put(SM_LEFT); } while (0)   // start_mark.h: this start has told how it ends
 static int g_rm_blamed __attribute__((unused)) = 0;            // the last start died of something on trial (rm_blame)
 // adapt key audio_fix_off: a CUSA04529-family start (not CUSA10249) crashed early after the audio_fix pre-shave. Kept by
 // every adapt writer until the user deletes adapt-<TITLE>.ini or a new plugin version unlinks it
@@ -7646,6 +7646,7 @@ static int g_pro_quiet = 0;
 static int pro_quiet_bit(void) { return strcmp(g_pro_strike_kind, "pro_cls") == 0 ? 2 : 1; }
 static unsigned start_run(void);          // which run of the console this is, 0 = not known (at g_hz_kern)
 static volatile char g_pro_front = SM_NOT_KNOWN;   // what the mark of this start says
+static SmLook g_pro_look;                          // and what that comes from (io thread)
 
 static int pro_strike_put(const char *b, size_t len)
 {
@@ -7689,6 +7690,7 @@ static int pro_try_strike_read(char *reason, size_t cap)
         return 0;
     }
     if (j == SM_OPEN && !missed) {
+        if (b[SM_FRONT_AT] == SM_IN_FRONT) (void)pro_front_put(SM_STILL);   // it stays on the disk when this start writes none: not a stand-still after the console was off
         g_pro_quiet |= pro_quiet_bit();
         STAGE("PROTRY: %s says '%s': one start ended early without a crash -> tried once more", p, b);
         return 0;
@@ -7709,21 +7711,24 @@ static int pro_try_strike_write(const char *why)
     int n;
     if (why && strncmp(why, "armed: ", 7) == 0) {
         g_pro_front = SM_NOT_KNOWN;
+        memset(&g_pro_look, 0, sizeof(g_pro_look));
         n = sm_text(b, sizeof(b), start_run(), g_pro_quiet & pro_quiet_bit(), why + 7);
     } else n = snprintf(b, sizeof(b), "%s\n", (why && why[0]) ? why : "strike");
     return pro_strike_put(b, (n > 0) ? ((size_t)n < sizeof(b) ? (size_t)n : sizeof(b) - 1u) : 0u);
 }
 // Who was in front goes into the mark in its place, not by a new file: a mark that has been taken away meanwhile stays away, and a verdict
 // that has taken its place stays one.
-static void pro_front_put(char f)
+static int pro_front_put(char f)   // 1: written
 {
     char p[96];
+    g_pro_front = f;   // also when it cannot be written: that is not tried again four times a second
     pro_try_strike_path(p, sizeof(p));
     const int fd = sceKernelOpen(p, 1 /*O_WRONLY*/, 0);
-    if (fd < 0) return;
-    if (sceKernelLseek(fd, SM_FRONT_AT, 0 /*SEEK_SET*/) == SM_FRONT_AT && sceKernelWrite(fd, &f, 1) == 1) g_pro_front = f;
+    if (fd < 0) return 0;
+    const int ok = sceKernelLseek(fd, SM_FRONT_AT, 0 /*SEEK_SET*/) == SM_FRONT_AT && sceKernelWrite(fd, &f, 1) == 1;
     sceKernelFsync(fd);
     sceKernelClose(fd);
+    return ok;
 }
 
 static void pro_try_strike_clear(void)
@@ -9337,8 +9342,8 @@ static int g_hz_need_full_jb = 0;
 static volatile int g_hz_priv_lock = 0;
 static volatile int g_hz_priv_broken = 0;
 // Which run of the console this is: the upper half of an address in the kernel's own memory. The kernel puts that memory somewhere else at
-// every start and leaves it there, whatever the clock does and also while the console rests: in the kernel logs of three weeks one value per
-// start, nine different ones, and every address of a start within 1.5 GB behind it. 0: not known.
+// every start and leaves it there, whatever the clock does and also while the console rests. It is not one number, the memory crosses the border between
+// two of them: compared by start_mark.h sm_same_run only. 0: not known.
 static unsigned g_hz_kern = 0;
 
 static void hz_live_marker_clear(void)
@@ -9799,7 +9804,7 @@ static int hz_try_hung(uint32_t crc, int hz)   // 0: ask. 1: the console did not
     const int there = hz_try_read(&t, crc, hz);
     if (hz_try_died(there ? &t : NULL)) return 3;
     if (!there) return 0;
-    if (!t.open || !t.kern || !g_hz_kern || t.kern == g_hz_kern) return t.hung > 1 ? 2 : 0;
+    if (!t.open || !t.kern || !g_hz_kern || sm_same_run(t.kern, g_hz_kern)) return t.hung > 1 ? 2 : 0;
     t.open = 0;
     t.hung++;
     hz_try_write(&t);
@@ -11066,16 +11071,24 @@ static char start_front(void)
     if (((int32_t (*)(void *))(void *)sceSystemServiceGetStatus)(&st) != 0) return SM_NOT_KNOWN;
     return st.s.overlaid || st.s.background ? SM_LEFT : SM_IN_FRONT;
 }
-static void pro_front_note(void)   // frame 120, then the io thread four times a second while a mark of this start is on the disk
+static char pro_front_look(SmLook *l, uint64_t now)   // SM_*: what the mark has to say now
+{
+    VoFlipStatus fs;
+    memset(&fs, 0, sizeof(fs));
+    const int queued = l->still >= SM_STILL_US - SM_STEP_US && g_handle >= 0 && read_flip_status(g_handle, &fs) == 0 && (fs.flipPendingNum > 0 || fs.gcQueueNum > 0);
+    return sm_look(l, now, g_flips + g_vo_submit_flips, g_vs.fg_hits, queued, start_front());
+}
+static void pro_front_note(uint64_t now)   // frame 120, then the io thread four times a second while a mark of this start is on the disk
 {
     if (g_is_neo <= 0 || !__atomic_load_n(&g_pro_try_strike_armed, __ATOMIC_ACQUIRE) || __atomic_load_n(&g_in_crash, __ATOMIC_ACQUIRE)) return;
-    const char f = start_front();
+    const char f = pro_front_look(&g_pro_look, now);
     if (f == g_pro_front) return;
-    pro_front_put(f);
-    STAGE("PROTRY: %s, noted in the mark of this start", f == SM_IN_FRONT ? "the game is in front" : f == SM_LEFT ? "the PS menu is open" : "who is in front is not known");
+    const int ok = pro_front_put(f);
+    STAGE("PROTRY: %s, %s", f == SM_IN_FRONT ? "the game is in front" : f == SM_LEFT ? "the PS menu is open" : f == SM_STILL ? "the picture stands still" :
+          g_pro_look.idle >= SM_IDLE_US ? "nothing generated for a minute" : "who is in front is not known", ok ? "noted in the mark of this start" : "but the mark of this start cannot be written");
 }
 #if VCFG_DEV_REMOTE
-static int g_mark_probe;   // LOG_DIR/mark_probe (dev): the two answers a mark stands on, in the log of any console
+static int g_mark_probe;   // LOG_DIR/mark_probe (dev): what a mark would say, in the log of any console
 #endif
 static void pro_front_tick(uint64_t now)
 {
@@ -11083,11 +11096,12 @@ static void pro_front_tick(uint64_t now)
     if (now < next) return;
     next = now + 250000ull;
 #if VCFG_DEV_REMOTE
+    static SmLook look;
     static char was;
-    const char f = g_mark_probe ? start_front() : 0;
-    if (f != was) { was = f; STAGE("mark probe: front %c, run of the console %08x", f, g_hz_kern); }
+    const char f = g_mark_probe ? pro_front_look(&look, now) : 0;
+    if (f != was) { was = f; STAGE("mark probe: front %c, run of the console %08x, still %u ms, flips %u", f, g_hz_kern, (unsigned)(look.still / 1000u), look.flips); }
 #endif
-    pro_front_note();
+    pro_front_note(now);
 }
 #if VCFG_DEV_REMOTE
 static void wm_tick(uint64_t now);      // waitmap.h
@@ -13800,7 +13814,7 @@ static void prodiag_log_reg(int32_t handle, int32_t startIndex, int32_t bufferNu
 static void prodiag_log_frame120(uint32_t handle)
 {
     if (g_is_neo <= 0) return;
-    pro_front_note();   // before the first generated frame: that is where a console can stand still
+    pro_front_note(sceKernelGetProcessTime());   // before the first generated frame: that is where a console can stand still
     VoResStatus rs;
     memset(&rs, 0, sizeof(rs));
     if (sceVideoOutGetResolutionStatus((int32_t)handle, &rs) == 0 && rs.width > 0u && rs.height > 0u) {

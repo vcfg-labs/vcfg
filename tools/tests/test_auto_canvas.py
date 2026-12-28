@@ -1740,7 +1740,7 @@ int main(int argc, char **argv) {{
             ASSERT(run_frame120_flow() == 1 && g_mbuf_state == 1);
         }}
         vfs_put("/data/bb_probe/pro_cls-CUSA10249.strike", "armed: 1 run 1a2b3c4d missed 0, classic\\n");
-        g_sim_run = 0x1a2b3c4eu;
+        g_sim_run = 0x1a2c3c4du;
         reset_launch(k_traces[t10249_pro].dm, k_traces[t10249_pro].low, "CUSA10249", 0);
         ASSERT(g_canvas_mode == 0 && g_pro_cls_off == 1 && g_safe == 1);
         g_sim_run = 0;

@@ -50,7 +50,7 @@ static int g_pro_quiet, g_late60_leftover, g_camvec_leftover, g_ladder_wrote_mem
 static const char *g_pro_strike_kind = "pro_try";
 static struct { int armed_cleared; } g_pro_wd;
 static BetaExpState g_bx;
-static unsigned g_hz_kern = 77;
+static unsigned g_hz_kern = 0xffff0077u;
 static unsigned start_run(void) { return 0; }         /* not known */
 static int g_wanted = -1, g_told;                     /* the two that have tests of their own (test_render_mode, test_uncap_auto) */
 static void rm_wanted(int on) { g_wanted = on; }
@@ -139,7 +139,7 @@ int main(void)
     start_wanted(1); start_wanted(0); CHECK(same() && g_pad_tries == 1, "pad refused"); g_pad_tries = -1; CHECK(padhook_may() && g_pad_tries == 2, "a death counts");
     clean(); pad_note(-1); keep(); start_wanted(1); start_wanted(0); CHECK(same(), "it has held");
     /* an output rate: counts when the console itself was started again */
-    clean(); hz_try_mark(0x1234u, 120); g_hz_kern = 78; keep(); CHECK(hz_try_hung(0x1234u, 120) == 1, "a hang"); clean(); g_hz_kern = 77; hz_try_mark(0x1234u, 120); start_wanted(1); g_hz_kern = 78; CHECK(!hz_try_hung(0x1234u, 120), "wanted");
+    clean(); hz_try_mark(0x1234u, 120); g_hz_kern = 0xffff0178u; keep(); CHECK(hz_try_hung(0x1234u, 120) == 1, "a hang"); clean(); g_hz_kern = 0xffff0077u; hz_try_mark(0x1234u, 120); start_wanted(1); g_hz_kern = 0xffff0178u; CHECK(!hz_try_hung(0x1234u, 120), "wanted");
     puts(bad ? "FAILED" : "ok");
     return bad != 0;
 }
@@ -165,7 +165,7 @@ def real(wanted: str) -> str:
     gbm = cut(MEMO, "#define GBM_WAIT_MAX", "    return n > 0 && (size_t)n < cap;\n}") + "    return n > 0 && (size_t)n < cap;\n}\n"
     text = "".join(fn(m, h) for h in ("static int flag_fd_text(", "static int mem_read_text(", "static int beta_exp_write("))
     text += fn(MEMO, "static inline int mark_holds(")
-    text += read("start_mark.h").replace("#pragma once\n", "") + cut(m, "static volatile char g_pro_front", "\n") + "\n"
+    text += read("start_mark.h").replace("#pragma once\n", "") + cut(m, "static volatile char g_pro_front", "\n") + "\nstatic SmLook g_pro_look;\nstatic int pro_front_put(char f) { (void)f; return 1; }\n"
     code = C.replace("@REAL@", text + cut(MEMO, "#define GBM_WHY", "\n") + "\n" + gbm + body + defs + pad + wanted)
     return FS + beta + code
 

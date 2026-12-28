@@ -403,6 +403,7 @@ static int g_beta_exp_off = 0;
 #include "fgpath.h"
 #include "prodiag.h"
 #include "start_mark.h"
+static int pro_front_put(char f);
 static unsigned start_run(void) {{ return 0; }}   /* the PS4 Pro mark (test_start_mark.py): not used here */
 static int sceKernelFsync(int fd) {{ (void)fd; return 0; }}
 static long sceKernelLseek(int fd, long at, int how) {{ (void)fd; (void)how; return at; }}
