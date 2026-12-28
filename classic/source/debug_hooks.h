@@ -1365,7 +1365,7 @@ int32_t sceVideoOutClose_hook(int32_t h)
     if (g_pbuf && fg_gpu_drain()) release_pbuf();
     STAGE("game VideoOutClose(handle=%d)", h);
     int32_t r = HOOK_CONTINUE(sceVideoOutClose, int32_t (*)(int32_t), h);
-    if (r == 0) ml_closed(h);
+    if (r == 0) { ml_closed(h); spare_closed(h); }
     api_ring_push("VideoOutClose(h=%d) = 0x%08x", h, (unsigned)r);
     STAGE("game VideoOutClose done = 0x%08x", (unsigned)r);
     return r;
@@ -1931,6 +1931,11 @@ int32_t sceKernelAvailableDirectMemorySize_hook(off_t s, off_t e, size_t align, 
 // after 'already 60 fps', FG refused, everything released) the kernel's refusal is the game's own: titles probe
 // ranges and expect the failure. A fake success there made CUSA04437 crash 7 ms later (open beta 14, 2026-11-18: 782 MB
 // of DirectMemory free, ours 0, 'arena shave #1 (tail-only chunk)' at 69.362 s, SIGSEGV at 69.369 s).
+#ifndef SPARE_GAME_MEM   /* host harnesses without main.c's state */
+#define SPARE_GAME_MEM(phys, len) ((void)(phys), (void)(len))
+#define SPARE_GAME_REL(phys, len) ((void)(phys), (void)(len))
+#define SPARE_CALL(ours) ((void)(ours))
+#endif
 #ifndef PICTURE_NOT_OURS   /* host harnesses without main.c's state */
 #define PICTURE_NOT_OURS 0
 #endif
@@ -2937,6 +2942,8 @@ static int32_t handle_game_map_inner(void **addr, size_t len, int type, int prot
 static int32_t handle_game_map(void **addr, size_t len, int type, int prot, int flags, long dmStart, size_t maxPageSize,
                                const char *name, int map_kind, void *caller)
 {
+    SPARE_CALL(own_alloc_now());
+    if (!own_alloc_now()) SPARE_GAME_MEM(dmStart, len);
     int tid = scePthreadGetthreadid();
     int slot = tid_guard_enter(g_in_map_tids, tid);
     int32_t r = handle_game_map_inner(addr, len, type, prot, flags, dmStart, maxPageSize, name, map_kind, caller);
@@ -3065,6 +3072,8 @@ static inline int32_t __attribute__((unused)) fallback_raw_checked_release_dm(of
 
 static int32_t handle_release_dm_common(off_t start, size_t len, int is_checked, void *caller)
 {
+    SPARE_CALL(own_alloc_now());
+    if (!own_alloc_now()) SPARE_GAME_REL(start, len);
     if (!own_alloc_now() && g_shave_n > 0) {
         long rel_s = (long)start;
         long rel_e = rel_s + (long)len;
@@ -3260,6 +3269,10 @@ static int32_t handle_game_batch_map(void *entries, int numEntries, int *numOut,
     int tid = scePthreadGetthreadid();
     int slot = tid_guard_enter(g_in_batch_tids, tid);
     OrbisBatchMapEntry *ent = (OrbisBatchMapEntry *)entries;
+    SPARE_CALL(own_alloc_now());
+    if (!own_alloc_now() && ent)
+        for (int i = 0; i < numEntries; i++)
+            if (ent[i].operation == 0 /*ORBIS_KERNEL_MAP_OP_MAP_DIRECT*/) SPARE_GAME_MEM(ent[i].offset, ent[i].length);
     int has_shave_hit = 0;
     if (!own_alloc_now() && g_shave_n > 0 && ent && numEntries > 0 && numEntries <= 4096) {
         for (int i = 0; i < numEntries; i++) {

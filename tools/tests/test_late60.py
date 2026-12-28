@@ -133,7 +133,7 @@ def build_common_harness(root: pathlib.Path) -> tuple[str, dict[str, bool]]:
         "g_hfr_60_probe", "g_cv_np_scan", "g_np_mem", "g_ss_enabled", "g_ss_miss_new", "g_ss_memo_boot", "g_ss_refused",
         "g_valve_work_yielded", "g_valve_flex_work", "g_np_slim", "g_classic_lean", "g_scan_lin", "g_fg_decided")
     pro_state = between(main_c, "static volatile int g_pro_try __attribute__", '#include "post_budget.h"')
-    small_fns = (AC.fn(main_c, "static inline int hfr_allows_60fps_fg(void)") + "static int g_auto_route;\n" + "static uint64_t br_find(size_t one) { (void)one; return 0; } static int br_refused(int32_t rc) { (void)rc; return 0; } static int tail_on(void) { return 0; } static uint64_t tail_find(size_t one) { (void)one; return 0; } static void tail_lost(const char *why) { (void)why; } static int g_tail_scan;   /* tail_scan.h, its own test */\n" +
+    small_fns = (AC.fn(main_c, "static inline int hfr_allows_60fps_fg(void)") + "static int g_auto_route;\n" + "static uint64_t br_find(size_t one) { (void)one; return 0; } static uint64_t spare_find(size_t one) { (void)one; return 0; }\n#define SPARE_GAME_MEM(phys, len) ((void)0)\n#define SPARE_CALL(ours) ((void)0)\n static int br_refused(int32_t rc) { (void)rc; return 0; } static int tail_on(void) { return 0; } static uint64_t tail_find(size_t one) { (void)one; return 0; } static void tail_lost(const char *why) { (void)why; } static void spare_busy(int on) { (void)on; } static int g_tail_scan;   /* tail_scan.h, its own test */\n" +
                  AC.fn(main_c, "static inline int native60_blocks_fg(void)") + AC.fn(main_c, "static uint32_t tile_idx_now(void)") +
                  between(main_c, "static int g_mid1080_on = 1;", "// generated frames can be written: the game still scans out") +
                  AC.fn(main_c, "static int uncap_flip(void)") + "\n" + "static int32_t native_flip_rate(void) { return !uncap_flip() && g_game_flip_rate >= 0 ? g_game_flip_rate : 0; }\n" + AC.fn(main_c, "static int32_t hfr_desired_flip_rate(void)"))
@@ -152,7 +152,7 @@ def build_common_harness(root: pathlib.Path) -> tuple[str, dict[str, bool]]:
     ladder_part = AC.fn(main_c, "static int late60_can_start(void)") + AC.without(
         between(main_c, "#define AUTO_CANVAS_FILE ", "// Shared FG context initializer"),
         "static int camvec_scope_now(", "static void camvec_boot(void)", "static void prodiag_log_reg(",
-        "static void prodiag_log_frame120(", "static void prodiag_wd_poll(", "static int crash_rotate_stale(void)")
+        "static void prodiag_log_frame120(", "static void prodiag_wd_poll(", "static void prodiag_wd_look(", "static int crash_rotate_stale(void)")
     vout_fn = extract_fn(main_c, r"^static void vout_fg_ctx_init\(uint32_t handle, int from_vout\)\n\{")
     late60_fn = extract_fn(main_c, r"^static void late60_flip_step\(uint32_t handle, int from_vout\)\n\{")
     gnm_hook_slice = between(main_c, "#ifdef VCFG_NETPOOL\n    // netpool: the frame-120 set-up",

@@ -134,6 +134,7 @@ static void bw_start(void) {}
 static void pyr_cache_invalidate(void) {}
 static void br_reg(int f, int n, void *const *v, const VoAttr *a) { (void)f; (void)n; (void)v; (void)a; }
 static void psp_note(int32_t h, int32_t n, const VoAttr *a) { (void)h; (void)n; (void)a; }
+static int spare_rereg(void) { return 1; } static void spare_reg_end(int *on) { (void)on; }
 static void ups_front_register(int32_t h, int32_t s, void *const **a, int32_t n, const VoAttr **at) { (void)h; (void)s; (void)a; (void)n; (void)at; }
 static void vov_set_format(uint32_t f) { (void)f; }
 static void scan_lin_attr(VoAttr *a) { (void)a; }

@@ -157,14 +157,16 @@ static inline int pro_gate(int neo, int try_on, int struck, uint32_t w, uint32_t
     return PRO_G_OK;
 }
 
-// #84: RegisterBuffers of a Pro canvas try under FG PATH AUTO, before the game's first flip. A primary scanout set the
-// canvas cannot take only for its size (PRO_G_RES) but classic 2.36 can (res_ok, 2..8 buffers) starts classic in this
+// #84: RegisterBuffers of a Pro canvas try under FG PATH AUTO, or NEW without a classic strike (may_cls), before the game's first flip. A primary scanout set the
+// canvas cannot take only for its size (PRO_G_RES, PRO_G_RES_HDR) but classic 2.36 can (res_ok, 2..8 buffers) starts classic in this
 // launch; without it frame 120 refuses (CANVAS RES) and only the next launch gets classic from classic-<CUSA>.auto.
-static inline int pro_res_to_classic(int neo, int pro_auto, int cv_try, int canvas_boot, int pro_try, uint32_t flips,
+// In HDR PQ too: that memo sends every later launch to classic anyway, SDR or HDR (CUSA08308, 3840x2160 PQ).
+static inline int pro_res_to_classic(int neo, int may_cls, int cv_try, int canvas_boot, int pro_try, uint32_t flips,
                                      uint32_t w, uint32_t h, uint32_t dfmt, uint32_t fmt, int res_ok, int nbuf)
 {
-    return neo > 0 && pro_auto && cv_try && canvas_boot && !pro_try && flips == 0u && dfmt != 0u &&
-           pro_gate_output(w, h, dfmt, fmt) == PRO_G_RES && res_ok && nbuf >= 2 && nbuf <= 8;
+    const int o = pro_gate_output(w, h, dfmt, fmt);
+    return neo > 0 && may_cls && cv_try && canvas_boot && !pro_try && flips == 0u && dfmt != 0u &&
+           (o == PRO_G_RES || o == PRO_G_RES_HDR) && res_ok && nbuf >= 2 && nbuf <= 8;
 }
 
 // the refusal tag (g_inert_reason "INERT: SAFE <tag>", the ladder line, PROTRY line); NULL for BASE / OK

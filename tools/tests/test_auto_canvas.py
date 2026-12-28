@@ -198,7 +198,7 @@ def build_ladder_harness(tmpdir: pathlib.Path) -> str:
         # not the ladder: the camvec / PRODIAG log lines and the pro watchdog, the crash file rotation
         between(main_c, "#define AUTO_CANVAS_FILE ", "// Shared FG context initializer"),
         "static int camvec_scope_now(", "static void camvec_boot(void)", "static void prodiag_log_reg(",
-        "static void prodiag_log_frame120(", "static void prodiag_wd_poll(", "static int crash_rotate_stale(void)")
+        "static void prodiag_log_frame120(", "static void prodiag_wd_poll(", "static void prodiag_wd_look(", "static int crash_rotate_stale(void)")
     boot_snip = between(main_c, "        g_auto_canvas = g_bench_enabled ? 0 : auto_canvas_read_flag();",
                         "        if (m == 8 && !g_bench_enabled && !g_canvas_mode)\n")
 
@@ -255,6 +255,12 @@ def build_ladder_harness(tmpdir: pathlib.Path) -> str:
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+static int spare_enter(void) {{ return 1; }}
+static void spare_left(void) {{}}
+static void spare_closed(int32_t h) {{ (void)h; }}
+static void spare_busy(int on) {{ (void)on; }}
+static void spare_seen(void) {{}}
+static int spare_held(void) {{ return 0; }}
 
 #define VN_HOST 1
 #define SLOG_HOST 1
@@ -861,7 +867,7 @@ static int g_checked_rel_hooked = 1;
 {live_tenbit}
 {cv_np_state}
 static uint64_t g_cv_np_scan;   // poolbig (main.c state block; canvas_live.h has none)
-static uint64_t br_find(size_t one) {{ (void)one; return 0; }} static int br_refused(int32_t rc) {{ (void)rc; return 0; }} static int tail_on(void) {{ return 0; }} static uint64_t tail_find(size_t one) {{ (void)one; return 0; }} static void tail_lost(const char *why) {{ (void)why; }} static int g_tail_scan;   /* tail_scan.h, its own test */
+static uint64_t br_find(size_t one) {{ (void)one; return 0; }} static uint64_t spare_find(size_t one) {{ (void)one; return 0; }} static int br_refused(int32_t rc) {{ (void)rc; return 0; }} static int tail_on(void) {{ return 0; }} static uint64_t tail_find(size_t one) {{ (void)one; return 0; }} static void tail_lost(const char *why) {{ (void)why; }} static int g_tail_scan;   /* tail_scan.h, its own test */
 static int g_np_mem;
 static int g_ups_pool_want; static uint64_t g_ups_pool_va;   // UPSCALE front, SHARED: test_upscale_stage.py part G
 

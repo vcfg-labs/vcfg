@@ -32,16 +32,18 @@ T = r"""
 static int is_beta;
 #define VCFG_IS_BETA is_beta
 typedef struct { uint64_t start, end; int prot, type, flex, direct, pooled, committed; } MppVq;
+static uint32_t g_flips = 9; static int g_st_fg_on;
 static int bad, g_is_neo, g_np_mem = 1, g_ngame = 2, cv_fault, flag = 1, g_canvas_mode, g_mbuf_state = 1, g_mid1080 = 1; static uint64_t g_cv_np_scan = 7; static uint64_t g_buf[16]; static char g_title_id[16] = "CUSA00001", lost[128], logt[4096];
 #define STAGE(...) do { size_t n = strlen(logt); snprintf(logt + n, sizeof(logt) - n, __VA_ARGS__); strcat(logt, "\n"); } while (0)
 static uint64_t bs, step, tail_end, dirty[4]; static int tail_direct, tail_pooled, tail_prot, gone, one_block, heap_pooled; static uint64_t longer, block_end = 0x4040000000ull;
 typedef struct { int complete; uint64_t pool_committed, direct; } MppWalk;
 #define MPP_WALK_MAX 20000u
 static int arena_flag, walk_ok = 1; static uint64_t pool, direct; static size_t stride = 0x800000;
-static size_t safe_surface_stride(void) { return stride; }
+static size_t scan_surface_stride(void) { return stride; }
 static int mpp_ps4_vq(uint64_t v, MppVq *q)
 {
     const uint64_t i = (v - 0x4000000000ull) / step, b = 0x4000000000ull + i * step;
+    if (one_block && i >= 2 && v < block_end) { memset(q, 0, sizeof(*q)); q->start = 0x4000000000ull + step + bs; q->end = block_end; q->direct = 1; q->committed = 1; q->prot = 0x33; return 0; }
     if (i >= 2) return -1;
     q->type = 3; q->committed = 1;
     if (v < b + bs) { q->start = b; q->end = b + bs; q->direct = 1; q->prot = 0x33; return 0; }
@@ -128,11 +130,19 @@ static void arena(void)
       block(FHD, 0x800000, 128); block_end = fit; direct = fit - base; CHECK(take(0x800000) == fit - 0x810000);
       block(FHD, 0x800000, 128); block_end = fit - 0x10000; direct = block_end - base; CHECK(!take(0x800000) && strstr(logt, "no room")); }
     /* off, and what is no arena */
-    block(FHD, 0x800000, 128); arena_flag = 0; CHECK(!take(0x800000) && !strstr(logt, "arena")); arena_flag = 2; CHECK(!take(0x800000) && !strstr(logt, "arena"));
+    block(FHD, 0x800000, 128); arena_flag = 0; is_beta = 0; CHECK(!take(0x800000) && !strstr(logt, "arena")); is_beta = 1; CHECK(take(0x800000) == at);
+    block(FHD, 0x800000, 128); arena_flag = 2; CHECK(!take(0x800000) && !strstr(logt, "arena"));
     block(FHD, 0x800000, 128); pool = 0; CHECK(!take(0x800000) && strstr(logt, "no kernel pool"));
     block(FHD, 0x800000, 128); direct = 2286 * MB; CHECK(!take(0x800000) && strstr(logt, "other direct memory"));    /* CUSA08308: a heap */
     block(FHD, 0x800000, 128); direct += MB; CHECK(!take(0x800000)); direct--; CHECK(take(0x800000)); direct = 127 * MB; CHECK(!take(0x800000));
     block(FHD, 0x800000, 128); walk_ok = 0; CHECK(!take(0x800000)); walk_ok = 1; g_ngame = 1; CHECK(!take(0x800000)); g_ngame = 2; heap_pooled = 1; CHECK(!take(0x800000));
+    /* the watch of the io thread: a line on a change only, every 5 s, our own pages do not count once pictures are generated, at most 40 lines */
+    { uint64_t t = 1000000000000ull; int n = 0;
+      #define WATCH() (logt[0] = 0, arena_watch(t += 5000001ull), strstr(logt, "arena watch") != NULL)
+      block(FHD, 0x800000, 128); CHECK(!WATCH()); take(0x800000); CHECK(WATCH() && strstr(logt, "in it 0 of")); CHECK(!WATCH());
+      dirty[0] = at + 0x5000; CHECK(WATCH() && strstr(logt, "in it 1 of")); g_st_fg_on = 1; CHECK(WATCH() && strstr(logt, "in it not looked at")); g_st_fg_on = 0;
+      dirty[0] = at + 0x800000; CHECK(WATCH() && strstr(logt, "behind it")); logt[0] = 0; dirty[0] = 0; arena_watch(t + 1u); CHECK(!logt[0] && !cv_fault);
+      for (int i = 0; i < 100; i++) { dirty[0] = i & 1 ? at + 0x800000 : 0; n += WATCH(); } CHECK(n == 36); }
     /* something lies there: in the picture, at its edges, between the buffer and it */
     { const uint64_t d[] = { at, at + 0x7FF000, at + 0x123000, at - 0x10000, at - 0x1000, at + 0x800000, at + 0x80F000, at - 0x400000 };
       for (int i = 0; i < 8; i++) { block(FHD, 0x800000, 128); dirty[0] = d[i]; CHECK(!take(0x800000) && strstr(logt, "the title uses it")); } }
@@ -203,7 +213,7 @@ def main() -> int:
             fail = True
     for ok, what in ((re.search(r"g_np_mem = 1;", MAIN) and "g_cv_np_scan = t; g_tail_scan = 1;" in MAIN, "taken as a picture that is not ours to release"),
                      ("if (g_tail_scan) { g_tail_scan = 0; tail_lost(" in MAIN, "a refusal costs this title only"),
-                     (MAIN.index("if (!m && !g_canvas_mode && !g_scan_lin && dm_avail(0x200000) < one && tail_on()) {") < MAIN.index('safe_refuse("NO DISPLAY MEM");'), "the classic path asks before it refuses"),
+                     (MAIN.index("if (!m && !g_canvas_mode && dm_avail(0x200000) < one && tail_on()) {") < MAIN.index('safe_refuse("NO DISPLAY MEM");'), "the classic path asks before it refuses"),
                      ("!in.have_reserve && !g_is_neo && one != CV_720_SURFACE && tail_on()" in MAIN, "the canvas on a base console only"),
                      ("tail_io(sceKernelGetProcessTime());" in MAIN, "the twin is watched"),
                      (MAIN.count("tail_flip();") == 2, "both flip hooks stop a classic start"),

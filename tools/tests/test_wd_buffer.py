@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""The Pro picture watchdog reads only what is still there (main.c prodiag_wd_keep, prodiag_wd_poll).
+"""The Pro picture watchdog reads only what is still there (main.c prodiag_wd_look, prodiag_wd_keep, prodiag_wd_poll).
 
 Two players' consoles (2.38-beta2, PS4 Pro) crashed inside the plugin at the same address: the game had gone from 3840x2160 buffers to
 1920x1080 ones, ours had shrunk with them (0x2000000 -> 0x1200000), and the watchdog still looked for 16 points of a 4K picture. The
@@ -21,12 +21,12 @@ def hook_lines(f: str, count: str) -> str:
     """Every line of the hook that touches the watchdog before the frame is decided."""
     h = fn(M, f)
     ls = [l.strip() for l in h[:h.index("int can_fg8 =")].splitlines() if "prodiag_wd_" in l]
-    assert ls and f"prodiag_wd_poll({count});" in ls[-1], ls
+    assert ls and f"prodiag_wd_look({count});" in ls[-1], ls
     return "\n    ".join(ls)
 
 
 GNM, VO = hook_lines("static int32_t flip_inner_ex(", "g_flips"), hook_lines("int32_t sceVideoOutSubmitFlip_hook(", "vf")
-KEEP = [fn(M, s) for s in ("static int wd_mid_here(", "static void prodiag_wd_keep(void)") if s in M]
+KEEP = [fn(M, s) for s in ("static int wd_mid_here(", "static void prodiag_wd_keep(void)", "static void prodiag_wd_look(uint32_t cur_flip)")]
 DROP = re.search(r"^static inline void pro_wd_pend_drop\(uint32_t slot\) \{[^\n]*\n", M, re.M)[0]
 # the size a picture is sent with, as both hooks write it
 BYTES = "wd_bytes = g_mid1080 ? g_ext_one : (size_t)px * 4u;"
@@ -154,6 +154,13 @@ int main(void)
         g_mbuf_state = -1; mem_sz = 0u; for (int i = 0; i < 9; i++) frame(0);
         CK(g_reads == 0);
 
+        what = "the picture is unmapped for the title, everything else as it was";
+        start(); regs(1920u, 1080u, 0x900000u, 0x1200000u); frame(1);
+        taken = 1; mem_sz = 0u; for (int i = 0; i < 9; i++) frame(0);
+        CK(g_reads == 0 && !g_pro_wd_last_seq && !g_pro_wd_pend_seq);
+        taken = 0; mem_sz = 0x1200000u; seen = 0; for (int i = 0; i < 40; i++) frame(1);
+        CK(g_reads >= 39 * 16 && !g_outside && seen == 40);
+
         what = "it is on its way back";
         start(); regs(1920u, 1080u, 0x900000u, 0x1200000u); frame(1);
         g_mem_hibernating = 1; mem_sz = 0u; frame(0);
@@ -190,7 +197,7 @@ int main(void)
 
 
 def main() -> int:
-    parts = DROP + fn(M, "static void prodiag_wd_poll(uint32_t cur_flip)") + "\n" + fn(M, "static void prodiag_wd_note_submit(") + "\n" + fn(M, "static void prodiag_wd_pair(int sent") + "\n" + "\n".join(KEEP)
+    parts = "static int taken, seen;\nstatic int spare_enter(void) { return !taken; }\nstatic void spare_seen(void) { seen++; }\n" + DROP + fn(M, "static void prodiag_wd_poll(uint32_t cur_flip)") + "\n" + fn(M, "static void prodiag_wd_note_submit(") + "\n" + fn(M, "static void prodiag_wd_pair(int sent") + "\n" + "\n".join(KEEP)
     code = CODE.replace("@PARTS@", parts).replace("@GNM@", GNM).replace("@VO@", VO).replace("@BYTES@", BYTES)
     try:
         out = C.run_c("wd_buffer", code)

@@ -15,8 +15,9 @@
 //    session and the picture is not put there again in this version (tailscan-<title>.lost). The same after a refusal by VideoOut and after a crash of a
 //    session with it (debug_hooks.h). Registers the title its buffers elsewhere, generation ends for the session.
 //
-// ARENA: the same for a title that keeps its buffers in one block set aside for them. On with the file LOG_DIR/tail_arena ("0" = off), only where TAILSCAN
-// is on; no build has it on by itself. No console has run it. Testers' logs of 2.38-beta2: 12 of the 21 consoles without memory for the picture.
+// ARENA: the same for a title that keeps its buffers in one block set aside for them. On in a beta build, off in a release without the file
+// LOG_DIR/tail_arena ("0" = off), only where TAILSCAN is on. Testers' logs of December 2026, 26 titles with a kernel pool and no memory for the picture:
+// 8 have room for TAILSCAN, 16 for this, 2 have none (CUSA08025, CUSA12529: a block of 16 MB).
 //  * What it is: the title has a kernel pool, and ALL the direct memory of the process is the one block with the display buffers (64, 128 or 512 MB). Where the
 //    pool is missing or there is other direct memory (CUSA08308, CUSA17761), what lies behind the buffers is the title's heap: never taken.
 //  * The picture goes to the end of the first 64 MB behind the last buffer, the part mempool_probe.h looks at in every log. All of its pages, 64 KB on
@@ -25,8 +26,7 @@
 //    looks at both edges of the picture and at the title's buffers before anything of ours is built. The first page that is not 0 ends generation for
 //    the session, and the place is not used again in this version.
 //  * What that cannot see: a block of the title that lies inside our picture and touches neither edge. One that crosses an edge is seen at the next flip once
-//    it holds something there; until then the generated frames go over it. That is why it is off.
-//  * A PS4 Pro at 1080p shows a linear picture of ours and does not ask here: it needs the file LOG_DIR/scan_tiled as well (scan_lin_want, main.c).
+//    it holds something there; until then the generated frames go over it. A crash of such a session ends the use of the place in this version.
 //  * With the file or without, in every start with such a pool: the line "arena: would take .." (arena_note), three times in the first six minutes.
 #pragma once
 /* tail scan core (pure: tools/tests/test_tail_scan.py) */
@@ -114,7 +114,7 @@ static struct { ArenaPlace p; uint64_t buf[8]; volatile uint64_t hit; volatile i
 static int arena_on(void)
 {
     char t[16];
-    return flag_fd_text(sceKernelOpen(LOG_DIR "/tail_arena", 0, 0), t, sizeof(t)) && t[0] != '0';
+    return flag_fd_text(sceKernelOpen(LOG_DIR "/tail_arena", 0, 0), t, sizeof(t)) ? t[0] != '0' : VCFG_IS_BETA;
 }
 typedef struct { uint32_t free, looked; uint64_t first; } ArenaSeen;   // first: the first page that is not 0
 static void arena_pages(uint64_t at, uint64_t len, uint32_t step, ArenaSeen *s)
@@ -179,13 +179,39 @@ static void arena_note(void)   // io thread, mempool_probe.h, a title without Di
     ArenaPlace p;
     ArenaSeen s;
     if (g_tail_scan) return;   // a picture of ours is there
-    const size_t one = safe_surface_stride();
+    const size_t one = scan_surface_stride();
     if (one < TAIL_GRID) return;
     arena_regions(vb, vt);
     const char *no = arena_look(vb, vt, one, &w, &p, &s);
     if (no) STAGE("arena: would take nothing: %s (pooled %llu MB, direct %llu MB)", no, (unsigned long long)(w.pool_committed >> 20), (unsigned long long)(w.direct >> 20));
     else STAGE("arena: would take 0x%llx (free %u of %u looked at, first in use 0x%llx), 0x%llx bytes, free from 0x%llx on", (unsigned long long)p.at, s.free, s.looked,
                (unsigned long long)s.first, (unsigned long long)p.len, (unsigned long long)p.lo);
+}
+// io thread, with a picture of ours in the arena: who uses the block of the display buffers from there to its end. One page in 64 KB, inside our picture all
+// pages until the first generated frame. A line when the count has changed, 40 in a session. Reads and logs, decides nothing
+static void arena_watch(uint64_t now)
+{
+    static uint64_t next;
+    static uint32_t said = ~0u, lines;
+    static int ours;
+    if (!g_arena.p.len || lines >= 40u) return;
+    if (__atomic_load_n(&g_st_fg_on, __ATOMIC_RELAXED)) ours = 1;
+    if (now < next) return;
+    next = now + 5000000ull;
+    MppVq q;
+    memset(&q, 0, sizeof(q));
+    if (mpp_ps4_vq(g_arena.p.at, &q) != 0 || q.start > g_arena.p.at ||   /* the query finds the next region too */ mpp_ps4_vq(g_arena.p.at + g_arena.p.len, &q) != 0) { STAGE("arena watch: the block is GONE"); lines = 40u; return; }
+    const uint64_t in = g_arena.p.at, out = in + g_arena.p.len;
+    ArenaSeen a = { 0 }, b = { 0 }, c = { 0 };
+    arena_pages(g_arena.p.lo, in - g_arena.p.lo, 16, &a);
+    if (!ours) arena_pages(in, out - in, 1, &b);
+    if (q.end > out) arena_pages(out, q.end - out, 16, &c);
+    const uint32_t used = (a.looked - a.free) + (b.looked - b.free) + (c.looked - c.free);
+    if (used == said) return;
+    said = used; lines++;
+    STAGE("arena watch f=%u: used before our picture %u of %u (first 0x%llx), %s %u of %u (first 0x%llx), behind it up to 0x%llx %u of %u (first 0x%llx)", g_flips, a.looked - a.free, a.looked,
+          (unsigned long long)a.first, ours ? "in it not looked at:" : "in it", b.looked - b.free, b.looked, (unsigned long long)b.first, (unsigned long long)q.end,
+          c.looked - c.free, c.looked, (unsigned long long)c.first);
 }
 static uint64_t tail_find(size_t one)
 {
@@ -235,6 +261,7 @@ static void tail_io(uint64_t now)
 {
     static uint64_t next;
     static uint32_t turn;
+    arena_watch(now);
     if (g_arena.hit && !g_arena.out) {
         g_arena.out = 1;
         g_tail_scan = 0;
