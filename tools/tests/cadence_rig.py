@@ -935,6 +935,7 @@ def source(root: pathlib.Path = ROOT, say: bool = False) -> str:
     am = '#include "auto_mult.h"\n' if (s / "auto_mult.h").exists() else ""
     am += '#include "queue_drain.h"\nstatic QDrain g_qd;\nstatic uint32_t refresh_period_q8(void);\n' if qd else ""
     am += '#include "free60.h"\nstatic volatile int g_free60; static int g_cv_lite;\n' if f60 else ""
+    am += "static Free60 g_f60; static int free60_on(void);\n" if f60 and "static int free60_on(void)" in m else ""
     am += "static F60Rest g_f60_rest;\n" if "static F60Rest g_f60_rest;" in m else ""
     am += '#include "full_rate.h"\n' if full else ""
     cost = _read(s / "cpu_cost.h")

@@ -8758,6 +8758,7 @@ static int cc_mon_attach(int32_t h)
 }
 // Monitor wait: 1 when a vblank event woke it (the vblank status then belongs to the vblank that just happened).
 static int free60_run(void);
+static int free60_on(void);   // it runs now: what waits then is its beat, no hold of a pair
 static int free60_trying(void);
 static int cc_mon_wait(void)
 {
@@ -9262,7 +9263,7 @@ static void lock_hold(int32_t handle, uint32_t flips)
         let_go = own;
     }
     if (paired && !g_submit_free && __atomic_load_n(&g_last_pace_us, __ATOMIC_RELAXED) > 1000u) { g_sh_held_kind = 1; g_sh_held_at = sceKernelGetProcessTime(); }   // the pacers before the submit
-    g_warm_held = !g_own_pace.own && g_sh_held_at && sceKernelGetProcessTime() - g_sh_held_at < SH_STOP_US;
+    g_warm_held = !g_own_pace.own && !free60_on() && g_sh_held_at && sceKernelGetProcessTime() - g_sh_held_at < SH_STOP_US;
     if (g_lk.want && !paired) g_lk.tight = 60u;
     else if (n == 1u && g_lk.tight) g_lk.tight--;   // no pairs are asked for: over after 60 frames
     if (own) g_lk.tight = 0u;
@@ -11295,7 +11296,7 @@ static void *io_thread(void *arg)
         IOP(9);
         if (g_inject_on == 8 || gv_scan_only_on()) {
             // canvas: no depth / vector scans while the canvas cannot use them (review item 5)
-            if (g_canvas_mode && g_inject_on == 8) gv_probe_idle(!g_cfg.cv_gv || cv_fault == 1 || g_fg_off || native60_blocks_fg());
+            if (g_canvas_mode && g_inject_on == 8) gv_probe_idle(!g_cfg.cv_gv || cv_fault == 1 || g_fg_off || native60_blocks_fg() || (g_f60_rest.rest && !g_f60_rest.look));   // left alone (Force FG at 60 Hz): no canvas could confirm a find, and a scan costs the game refreshes
             // gv_scan (gv.h): a scan-mode title makes no new scan while FG is inert / switched off or the canvas stopped
             // scan2 (review F2): also while memory is hibernated (loading), the work pool is not there, the mid buffers
             // are not ready or the canvas is faulted (native for the session, or a submit failure waiting for its retry)
@@ -12444,6 +12445,7 @@ static uint32_t pll_adaptive_hold_us(int32_t handle, uint64_t now_us, uint64_t d
 
 // ---- FREE60 (free60.h): a 60 Hz output, and the game keeps its own rate ----
 static Free60 g_f60 = { .lag = 1u };                       // the thread that flips. Until it is measured: a game with a render thread
+static int free60_on(void) { return g_f60.on; }
 static uint32_t g_f60_seq;                                 // the last frame that came to free60_frame
 static uint64_t g_f60_lock;                                // the player's lock under it (fps_lock_due)
 static uint32_t g_f60_gens;                                // generated frames sent
@@ -12891,10 +12893,10 @@ static void pace_behind(void)
 }
 // Behind each wait of pace_vblank_ex: does it still fit? Not where the file or the title's own order (pace_order 1: also what SELF-ADAPT writes after an early
 // crash) says where to wait, and not where FREE60 can run: that reads the flips in the queue as it takes over from these pairs, and lets a game that
-// is faster than they are run free.
+// is faster than they are run free. Under Force FG it can run in every game with two buffers, also where it has given up: there it is out only while it is on.
 static void pace_held(uint32_t frame, uint64_t t0, int pre)
 {
-    const int may = !g_submit_free && g_canvas_mode && !g_cfg.dbg_rec_shift && g_cfg.pace_order != 1 && __atomic_load_n(&g_pacefix, __ATOMIC_ACQUIRE) < 0 && !free60_run();
+    const int may = !g_submit_free && g_canvas_mode && !g_cfg.dbg_rec_shift && g_cfg.pace_order != 1 && __atomic_load_n(&g_pacefix, __ATOMIC_ACQUIRE) < 0 && (!free60_run() || (g_free60 < 0 && !g_f60.on));
     __atomic_store_n(&cv_gov_pace_can, may && !g_pace_first.first, __ATOMIC_RELEASE);
     if (!may) return;
     const uint64_t now = sceKernelGetProcessTime(), was = g_pace_first.rel_us;
