@@ -18,6 +18,8 @@
 // NOT covered: calls from another module of the game, the event before a vblank, the flip counter (it has our generated flips in it at
 // 60 Hz as well), and the flip rate: SetFlipRate(1) means 60 pictures at 120 Hz where the game wanted 30.
 //
+// Not a part of the FPS lock 120 (pace_policy.h FPS_LOCK_FREE): a game that waits for the display with these calls is held at 60 by this file again.
+//
 // Only while VCFG raised the output by itself (the rate of the output is the one of the menu when it changes). A game that sets 120 Hz
 // itself, or a console that does, is told the truth. The count never goes back and never jumps when the rate changes: it goes on from
 // where it was, at the new pace. A new video output handle starts with the count the game has seen on it.

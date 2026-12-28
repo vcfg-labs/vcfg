@@ -114,7 +114,18 @@ static int32_t sceGnmSubmitDone(void) { return 0; }
 static int32_t sceVideoOutGetVblankStatus(int32_t h, VoVblankStatus *s) { (void)h; s->count = 1; return 0; }
 static int32_t sceGnmInsertWaitFlipDone(uint32_t *p, uint32_t n, int32_t h, uint32_t i) { (void)p; (void)n; (void)h; (void)i; return 0; }
 static void padhook_hex(uintptr_t fn, char *s, size_t n) { (void)fn; snprintf(s, n, "55"); }
-static int padhook_prologue_bad(const uint8_t *p, size_t need, size_t *len, size_t *at) { (void)p; (void)need; *len = 17; *at = 0; return 0; }
+static uintptr_t g_refused;   // the first bytes of this one cannot be moved
+static int padhook_prologue_bad(const uint8_t *p, size_t need, size_t *len, size_t *at) { (void)need; *len = 17; *at = 0; return (uintptr_t)p == g_refused ? 3 : 0; }
+// game_imports.h and render_scale.h: an image with one import slot, that of g_refused (0: it does not call it)
+typedef struct { uintptr_t fn, slot; } GiImp;
+static uintptr_t g_slot;
+static int rs_image(OrbisKernelModuleInfo *mi) { mi->segmentInfo[0].address = &g_slot; mi->segmentInfo[0].size = 0x1000u; return 1; }
+static int vcfg_va_readable(uintptr_t va, size_t n) { (void)va; (void)n; return 1; }
+static size_t rs_readable(uintptr_t va, size_t n, int (*f)(uintptr_t, size_t)) { return f(va, n) ? n : 0; }
+static uint32_t gi_slots(GiImp *im, uint32_t n, const uint8_t *lo, const uint8_t *hi, int (*f)(uintptr_t, size_t), uint32_t *stubs)
+{ (void)lo; (void)hi; (void)f; *stubs = 1; for (uint32_t i = 0; i < n; i++) if (g_slot == im[i].fn) { im[i].slot = (uintptr_t)&g_slot; return 1; } return 0; }
+static int gi_prot(const OrbisKernelModuleInfo *mi, uintptr_t at) { (void)mi; (void)at; return 3; }
+static int gi_put(uintptr_t at, const void *b, size_t n, int prot) { (void)prot; memcpy((void *)at, b, n); return 1; }
 static int vcfg_can_patch_pi14(uint64_t f, const char *n, size_t *z) { (void)f; (void)n; (void)z; return 0; }
 static struct { char name[40]; void *hk; } g_hk[32];
 static int g_nhk;
@@ -210,7 +221,20 @@ static void clocked(int kind, uint32_t work_us, int on)
 }
 int main(int argc, char **argv)
 {
-    (void)argv;
+    if (argc > 1 && !strcmp(argv[1], "slots")) {   // sceKernelUsleep cannot be hooked: the game's import slot, if it has one
+        const int has = argv[2][0] == '1';
+        g_flag = LOG_DIR "/waitmap";
+        g_refused = (uintptr_t)sceKernelUsleep;
+        g_slot = has ? g_refused : 1u;
+        wm_install();
+        printf("SLOTS hooks %d, slot %s\n%s", g_nhk, !has ? "none" : g_slot == (uintptr_t)&wm_usleep_hook ? "ours" : "as it was", strstr(g_out, "WAITMAP: sceKernelUsleep:")); g_out[0] = 0;
+        if (!has) return 0;
+        wm_tick(g_t);
+        for (int f = 0; f < 400; f++) { ((int32_t (*)(uint32_t))g_slot)(14000); g_t += 2583; wm_flip(); }   // 14.1 ms and its work
+        wm_tick(g_t);
+        printf("%s", g_out);
+        return 0;
+    }
     if (argc > 2) {
         g_flag = LOG_DIR "/waitmap";
         wm_install();
@@ -310,6 +334,15 @@ class Host(unittest.TestCase):
                 self.assertEqual((fps, longest), (g[(kind, work, 0)][0], g[(kind, work, 0)][2]) if work < 33333 else (fps, longest), k)
             if kind != 1 and work < 33333:
                 self.assertAlmostEqual(after, g[(kind, work, 0)][1], delta=0.1, msg=str(k))
+
+    def test_import_slots(self):
+        out = self.run_c("slots", "1")
+        self.assertEqual(out[:3], ["SLOTS hooks 13, slot ours", "WAITMAP: sceKernelUsleep: at the game's import slot", out[2]])
+        self.assertRegex(out[2], r"^WAITMAP: on, 14 of 14 calls hooked")
+        self.assertRegex(out[3], r"^WAITMAP flip\+main Render 16\.7 ms x400: wait 14\.1 cpu 0\.0 vcfg 0\.0 rest 2\.6 \| usleep 1\.00/f 14\.1ms ask 14000us \+[0-9a-f]+$")
+        out = self.run_c("slots", "0")
+        self.assertEqual(out[:2], ["SLOTS hooks 13, slot none", "WAITMAP: sceKernelUsleep: the game's image does not call it"])
+        self.assertRegex(out[2], r"^WAITMAP: on, 13 of 14 calls hooked")
 
     def test_census(self):
         out = self.run_c()

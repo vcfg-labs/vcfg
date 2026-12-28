@@ -64,7 +64,7 @@ typedef struct {
     int upscale_factor;  // 50..100
     int hud_protect;     // 0 = off, 1 = conservative, 2 = aggressive + hud file
     int game_vectors;    // 0 = off (safe default), 1 = on
-    int fps_lock;        // 20..60: the most frames per second the game makes itself (pace_policy.h)
+    int fps_lock;        // 20..60, 120: the most frames per second the game makes itself (pace_policy.h; 120 counts at 100 / 120 Hz only: player_lock)
     int menu_hold_ms;    // hold L3+R3 in ms to open menu (default 3000)
     int menu_opacity;    // 0..100 (default 80)
     int overlay;         // 0 = off, 1..2 = TL (Small/Detail), 3..4 = TR, 5..6 = BR, 7..8 = BL
@@ -924,6 +924,7 @@ static int fa_held(void) { return fa_on(&g_fa) && !g_fo_on; }        // this gam
 #include "slot_plan.h"
 #include "auto_mult.h"
 #include "free60.h"
+#include "full_rate.h"
 #include "opt_status.h"
 #include "prodiag.h"
 #include "start_mark.h"      // what a start that ended before its good frames says at the next one
@@ -1278,7 +1279,7 @@ static int g_cls_auto __attribute__((unused)) = 0;     /* BETAFIX5: classic 2.36
 static int g_pro_auto __attribute__((unused)) = 0;     /* PROPATH: a Pro start under FG PATH AUTO (canvas first, classic 2.36 its fallback) */
 static int g_pro_res_cls __attribute__((unused)) = 0;  /* a Pro start that may go to classic 2.36 at a picture above 1080p: AUTO, and NEW while classic has not failed here */
 static int g_fg60_left __attribute__((unused)) = 0;   /* fg60 left FG for native 60: FG returns only after 8 s at 30 */
-static volatile int g_fg60_hold __attribute__((unused)) = 0;   /* fg60 HOLD: no generated frames, the game's own rate watched. Bit 0: fg60, bit 1: a pause of uncap_auto.h, bit 2: cls60; each changes only its own */
+static volatile int g_fg60_hold __attribute__((unused)) = 0;   /* fg60 HOLD: no generated frames, the game's own rate watched. Bit 0: fg60, bit 1: a pause of uncap_auto.h, bit 2: cls60, bit 3: free60_rest, bit 4: full_rate.h; each changes only its own */
 static volatile uint32_t g_io_gate __attribute__((unused)) = 0;
 static volatile int g_mem_hibernating;
 #ifndef LATE60_NOW_US
@@ -2698,7 +2699,7 @@ static void osd_build_slot(uint8_t *osd_mem, uint32_t *xy_out, uint32_t *wh_out,
         vov_row(&m, "FPS counter", VOV_TEXT, 0, 0, overlay_label(c.overlay));
         if (VIS(OPT_ROW_GV)) vov_row(&m, "Game vectors", VOV_TOGGLE, menu_gv_canvas() ? c.cv_gv : c.game_vectors, 0, "");
         if (VIS(OPT_ROW_HUD)) vov_row(&m, "HUD protection", VOV_TOGGLE, c.hud_protect > 0, 0, "");
-        char lock[16]; snprintf(lock, sizeof(lock), "%d", c.fps_lock);
+        char lock[16]; snprintf(lock, sizeof(lock), "%d", fps_lock_shown(c.fps_lock, opt_lock_hfr(&os)));
         vov_row(&m, "FPS lock", VOV_TEXT, 0, 0, lock);
         if (VIS(OPT_ROW_FORCE)) vov_row(&m, "Force FG", VOV_TOGGLE, c.force_fg, 0, "");
         if (VIS(OPT_ROW_B30)) vov_row(&m, "Below 30 FPS", VOV_TOGGLE, c.below30, 0, "");
@@ -2983,10 +2984,14 @@ static int fg_forced(void)
 {
     return forcefg_active(g_cfg.force_fg, !forcefg_free());
 }
-/* the player's FPS lock: Force FG sets one of its own for its time (g_ff), files of old and tests know 0 */
+/* the player's FPS lock: Force FG sets one of its own for its time (g_ff), files of old and tests know 0. 120 (FPS_LOCK_FREE) is 60 while the output
+   is at 60 Hz, and in a game that asked VideoOut for 30 as long as "Unlock FPS" is off: with frame generation on VideoOut does not hear that, and
+   the game would run at four times the rate it counts on */
+static int32_t g_game_flip_rate;
 static int player_lock(void)
 {
     int lock = g_submit_free > 1 ? 0 : g_ff.on ? g_ff.lock : g_cfg.fps_lock;
+    if (lock > FPS_LOCK_MAX && (__atomic_load_n(&g_out_hz, __ATOMIC_RELAXED) < 100 || (g_game_flip_rate >= 1 && !g_cfg.uncap_auto))) lock = FPS_LOCK_MAX;
     return lock > 0 ? lock : FPS_LOCK_MAX;
 }
 /* FREE60: at a 60 Hz output the game keeps its own rate and only the refreshes it leaves empty get a generated frame. The player's lock
@@ -3943,7 +3948,7 @@ static int parse_ini_file_ex(const char *path, fg_config_t *c, uint32_t *hash_io
     }
     // lock_rule: the file was written under today's meaning of fps_lock (pace_policy.h). Before it 0 was "auto" and 30 the
     // default that every saved file carried, chosen or not: both are the default of today.
-    if (has_lock) c->fps_lock = raw_lock <= 0 || raw_lock > 60 || (raw_lock == 30 && !lock_rule) ? 60 : raw_lock < 20 ? 20 : raw_lock;
+    if (has_lock) c->fps_lock = raw_lock == 120 ? 120 : raw_lock <= 0 || raw_lock > 60 || (raw_lock == 30 && !lock_rule) ? 60 : raw_lock < 20 ? 20 : raw_lock;
     if (is_adapt) {
         g_adapt_early_crashes = raw_early_crashes;
         g_adapt_audio_fix_off = raw_audio_fix_off;
@@ -10411,6 +10416,7 @@ static int fg_stopped(void)
 }
 // The canvas shows native frames because the game has turned to HDR after the start (canvas_stop_note 1): no reason is in g_inert_reason then either.
 static int canvas_hdr_stop(void) { return g_canvas_mode && __atomic_load_n(&cv_stop_why, __ATOMIC_RELAXED) == 1u && g_cv_scanout_fmt == 0x88740000u; }
+static int full_state(void);   // FULL RATE: OptState.full
 // Option status (opt_status.h) from the settings c and the state the flip hooks copied (g_st_*) or keep anyway.
 static void opt_state_now(const fg_config_t *c, OptState *s)
 {
@@ -10436,6 +10442,8 @@ static void opt_state_now(const fg_config_t *c, OptState *s)
     s->lock_late = g_lock_late > 0 && g_lock_late < LOCK_LATE_WINS;
     s->lock_off = g_sh_stop > 1 && !lock_flip_rate();
     s->hz_live = g_start_hz >= 100 ? 0 : g_late_can ? 2 : 1;
+    s->full = full_state();
+    s->asks30 = g_game_flip_rate >= 1 && !c->uncap_auto;
     s->force_fg = c->force_fg;
     s->forced60 = __atomic_load_n(&g_forcefg_seen, __ATOMIC_RELAXED) != 0;   // FORCEFG: a native-60 decision overridden
     s->mode8 = g_inject_on == 8;
@@ -11144,7 +11152,8 @@ static char pro_front_look(SmLook *l, uint64_t now)   // SM_*: what the mark has
     VoFlipStatus fs;
     memset(&fs, 0, sizeof(fs));
     const int queued = l->still >= SM_STILL_US - SM_STEP_US && g_handle >= 0 && read_flip_status(g_handle, &fs) == 0 && (fs.flipPendingNum > 0 || fs.gcQueueNum > 0);
-    return sm_look(l, now, g_flips + g_vo_submit_flips, g_vs.fg_hits, queued, start_front());
+    // FULL RATE: a game that is left alone runs without us, and its good frames would never come: the end of such a start says nothing
+    return sm_look(l, now, g_flips + g_vo_submit_flips, g_vs.fg_hits, queued, full_state() == 1 ? SM_LEFT : start_front());
 }
 static void pro_front_note(uint64_t now)   // frame 120, then the io thread four times a second while a mark of this start is on the disk
 {
@@ -11152,7 +11161,7 @@ static void pro_front_note(uint64_t now)   // frame 120, then the io thread four
     const char f = pro_front_look(&g_pro_look, now);
     if (f == g_pro_front) return;
     const int ok = pro_front_put(f);
-    STAGE("PROTRY: %s, %s", f == SM_IN_FRONT ? "the game is in front" : f == SM_LEFT ? "the PS menu is open" : f == SM_STILL ? "the picture stands still" :
+    STAGE("PROTRY: %s, %s", f == SM_IN_FRONT ? "the game is in front" : f == SM_LEFT ? full_state() == 1 ? "no generated frames are needed" : "the PS menu is open" : f == SM_STILL ? "the picture stands still" :
           g_pro_look.idle >= SM_IDLE_US ? "nothing generated for a minute" : "who is in front is not known", ok ? "noted in the mark of this start" : "but the mark of this start cannot be written");
 }
 #if VCFG_DEV_REMOTE
@@ -13272,8 +13281,10 @@ static void lock60_sync(void)
     if (wins < LOCK_LATE_WINS || !late) busy = !quiet;
     __atomic_store_n(&g_lock_late, wins, __ATOMIC_RELEASE);
     uint32_t own = __atomic_load_n(&g_osd_real_fps_x10, __ATOMIC_ACQUIRE);
+    // FPS lock 120: nothing holds it at 60 then, and one that makes the display's rate needs no generated frames. Under Force FG the player wants them all the same
+    const uint32_t most = player_lock() <= FPS_LOCK_MAX ? 750u : g_cfg.force_fg ? ~0u : (uint32_t)__atomic_load_n(&g_out_hz, __ATOMIC_RELAXED) * FULL_OUT / 10u;
     int hz = can && __atomic_load_n(&g_out_hz, __ATOMIC_RELAXED) >= 100 && !__atomic_load_n(&g_hz_confirm_until, __ATOMIC_ACQUIRE);
-    fast = hz && quiet && own >= 480u && own <= 750u ? fast + 1 : 0;
+    fast = hz && quiet && own >= 480u && own <= most ? fast + 1 : 0;
     if (fast >= LATE60_MIN_30_WINS && __atomic_exchange_n(&g_late60_done, 1, __ATOMIC_ACQ_REL) == 0) {
         __atomic_store_n(&g_late60_req, 1, __ATOMIC_RELEASE);
         lg("LADDER: native 60 (%u.%u fps) and the output is at %d Hz now -> starting late canvas ladder\n", own / 10u, own % 10u, __atomic_load_n(&g_out_hz, __ATOMIC_RELAXED));
@@ -13345,6 +13356,38 @@ static void post_budget_window(double secs)
         lg("post budget: level %d -> %d (%s): %s\n", e.from, e.to, lv,
            e.why == PB_SETTINGS ? "Sharpness / Enhance AA changed" :
            (!in.enabled ? "option post_budget = 0" : "frames not generated, menu, canvas, FG Fast, Sharp or below 30"));
+}
+
+// FULL RATE (full_rate.h), once a rate window. raw10: the game's own frames in it, a second x 10. Not under Force FG: there the player asks for generated
+// frames in a game that needs none. Not in a game that asked VideoOut for 30, where the lock is 60 (player_lock). Not in one that flips by VideoOut: pairs
+// that begin behind frames without them can get stuck there in a scene that fills the GPU (cadence_rig.py, fg_from: 10 fps), and it goes on as ever.
+#define FULL_HOLD_BIT 16   // bit of g_fg60_hold
+static FullRate g_full;
+static void full_rate_tick(uint32_t raw10, uint32_t n)
+{
+    FullIn in;
+    in.hz = (uint32_t)__atomic_load_n(&g_out_hz, __ATOMIC_RELAXED);
+    in.can = player_lock() > FPS_LOCK_MAX && !g_cfg.force_fg && n > INJECT_AFTER_FLIPS && g_cfg.framegen && !g_fg_off && !g_ov_only && g_inject_on == 8 && g_mbuf_state == 1 &&
+             g_vo_submit_flips <= g_flips;
+    if (!in.can && !g_full.run) return;
+    in.skip = gv_loading_now() || __atomic_load_n(&g_mem_hibernating, __ATOMIC_ACQUIRE);
+    in.fps10 = raw10;
+    in.alone_us = g_canvas_mode && !slotplan_on() ? g_am.alone_us : g_cpu_ema_us;
+    const int was = g_full.alone, look = g_full.look, now = full_rate_step(&g_full, &in);
+    if (now == was && g_full.look == look) return;
+    if (now) __atomic_fetch_or(&g_fg60_hold, FULL_HOLD_BIT, __ATOMIC_ACQ_REL);
+    else __atomic_fetch_and(&g_fg60_hold, ~FULL_HOLD_BIT, __ATOMIC_ACQ_REL);
+    g_am.alone_us = 0u;   // measured again with the next pairs
+    if (!in.can) lg("FULL RATE: off, generated frames as set (flip %u)\n", n);
+    else if (now && g_full.look) lg("FULL RATE: a look at the game without generated frames at %u Hz (flip %u)\n", in.hz, n);
+    else if (now) lg("FULL RATE: the game makes %u.%u fps by itself at %u Hz: no generated frames (flip %u)\n", raw10 / 10u, raw10 % 10u, in.hz, n);
+    else lg("FULL RATE: the game makes %u.%u fps by itself at %u Hz: generated frames, the next look in %u s at the earliest (flip %u)\n", g_full.own10 / 10u, g_full.own10 % 10u, in.hz, g_full.pause / 2u, n);
+}
+// For the rows: 1 the game makes the display's rate and is left alone (also when generation was not set up at the start and is not needed now), 2 a look
+static int full_state(void)
+{
+    if (g_full.alone) return g_full.look ? 2 : 1;
+    return g_late_can && !g_cfg.force_fg && player_lock() > FPS_LOCK_MAX && !full_no_more(__atomic_load_n(&g_osd_real_fps_x10, __ATOMIC_ACQUIRE), (uint32_t)__atomic_load_n(&g_out_hz, __ATOMIC_RELAXED));
 }
 
 #define C60_HOLD_BIT 4   // bit of g_fg60_hold
@@ -13455,6 +13498,7 @@ static void tick(uint32_t n, uint32_t handle, uint32_t index, uint32_t mode)
         vs_window(sm_rfps);
         forcefg_sync();   // FORCEFG: a safety block that appeared since ends the force before the native-60 decisions
         lock60_sync();
+        full_rate_tick(cur_rfps, n);
         flip_own_tick();
         // 1.4: Auto-detect 60 fps games during warmup (flips 60..120) before FG pacing begins.
         // Ignore uncapped loading spin-loops (> 75 fps, e.g. CUSA15090 at 754 fps) and games that explicitly set flipRate >= 1.
@@ -13947,7 +13991,7 @@ static void camvec_note_good_fg_frame(void)   // the flip paths, next to late60_
 // gv's IO thread: FG live on the canvas (fg_live_now), and unless forced late60's default scope (base PS4 1920x1080 SDR)
 static int camvec_scope_now(int forced)
 {
-    if (fg_live_now() != 1 || !g_canvas_mode) return 0;
+    if (fg_live_now() != 1 || !g_canvas_mode || full_state() || g_f60_rest.rest) return 0;   // FULL RATE, and Force FG at 60 Hz: a game that gets no generated frames would never clear the guard's mark. It asks again
     if (forced) return 1;
     uint32_t lf = g_cv_scanout_fmt ? g_cv_scanout_fmt : g_attr.format;
     return late60_scope_ok(g_is_neo > 0, g_bw, g_bh, g_fmt_supported, g_t_dfmt, lf);
@@ -18252,7 +18296,7 @@ static void menu_adjust_row(fg_config_t *c, int row, int dir)
     case OPT_ROW_COUNTER: c->overlay = (c->overlay + (dir > 0 ? 1 : 8)) % 9; break;
     case OPT_ROW_GV: if (menu_gv_canvas()) c->cv_gv = !c->cv_gv; else c->game_vectors = !c->game_vectors; break;
     case OPT_ROW_HUD: c->hud_protect = !(c->hud_protect > 0); break;
-    case OPT_ROW_LOCK: c->fps_lock = fps_lock_next(c->fps_lock, dir); break;
+    case OPT_ROW_LOCK: c->fps_lock = fps_lock_step(c->fps_lock, dir, c->target_hz >= 100 || __atomic_load_n(&g_out_hz, __ATOMIC_RELAXED) >= 100); break;
     case OPT_ROW_FORCE:   // FORCEFG: FG on a native 60 fps game, paced to 30 (the player's lock path: forcefg_sync in
         c->force_fg = !c->force_fg;   // cfg_apply_live sets it and gives the player's lock and route back on Off)
         break;
@@ -18429,7 +18473,9 @@ static void pad_menu_real(const PadDataRaw *latest)
                 snprintf(g_osd_toast, sizeof(g_osd_toast), "FG: NOT RUNNING");
             } else if (g_cfg.framegen) {
                 int av_t = !g_canvas_mode ? 2 : (__atomic_load_n(&cv_last_used_c236, __ATOMIC_RELAXED) ? 2 : 1);
-                snprintf(g_osd_toast, sizeof(g_osd_toast), "FG:%s X%u %dHZ",
+                OptState ot; opt_state_now(&g_menu_edit, &ot);
+                if (ot.full == 1 || ot.rest == 1) snprintf(g_osd_toast, sizeof(g_osd_toast), "FG: NOT NEEDED %dHZ", ohz_t > 0 ? ohz_t : 60);   // FULL RATE; Force FG at 60 Hz
+                else snprintf(g_osd_toast, sizeof(g_osd_toast), "FG:%s X%u %dHZ",
                          opt_fg_mode_name(av_t), (unsigned)fg_eff_mult_now(), ohz_t > 0 ? ohz_t : 60);
             } else {
                 snprintf(g_osd_toast, sizeof(g_osd_toast), "FG:OFF %dHZ", ohz_t > 0 ? ohz_t : 60);

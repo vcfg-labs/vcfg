@@ -187,6 +187,9 @@ static void cases(void)
     }
     fresh(); g_rights_fail = 1; for (int k = 0; k < 4; k++) { CHECK(!start(), "the menu is enough: %d", k); close_it(5); again(); }
     fresh(); g_out_hz = 120; for (int k = 0; k < 4; k++) { CHECK(!start(), "120 Hz, the console went on: %d", k); run(5); }
+    /* FULL RATE: left alone at 120 Hz, where nobody says who is in front, and the console off each time: nothing of ours runs, so it says nothing. A look, or pairs again: as before */
+    fresh(); g_out_hz = 120; for (int k = 0; k < 4; k++) { CHECK(!start(), "left alone, %d: %s", k, g_why); run(3); g_alone = 1; g_native = 1; run(k & 1 ? 5 : 90); CHECK(mark()[SM_FRONT_AT] == SM_LEFT, "%s", mark()); again(); g_alone = 0; }
+    for (int back = 0; back < 2; back++) { fresh(); g_out_hz = 120; for (int k = 0; k < 3; k++) { const int s = start(); CHECK(s == (k > 1), "%d %d: %s", back, k, g_why); if (s) break; run(3); g_alone = 1; run(5); g_alone = back ? 0 : 2; run(2); CHECK(mark()[SM_FRONT_AT] == SM_NOT_KNOWN, "%s", mark()); again(); g_alone = 0; } }
     /* words of versions before: no proof, taken away once; a verdict with one stays */
     static const char *const old[] = { "armed again: classic did not reach the good-frame mark\n", "armed\n", "black_allzero\n" };
     for (int i = 0; i < 3; i++) { fresh(); pro_strike_put(old[i], strlen(old[i])); CHECK(!start(), "%s", old[i]); }
@@ -213,7 +216,7 @@ int main(void)
 
 def real(mark: str, main: str) -> str:
     body = "".join(fn(main, h) for h in ("static void pro_try_strike_path(", "static int pro_quiet_bit("))
-    body = "static int g_pro_quiet = 0;\n" + body + cut(main, "static volatile char g_pro_front", "\n") + "\nstatic SmLook g_pro_look;\nstatic int pro_front_put(char f);\n"
+    body = "static int g_pro_quiet = 0, g_alone; static int full_state(void) { return g_alone; }   /* FULL RATE: 1 the game is left alone */\n" + body + cut(main, "static volatile char g_pro_front", "\n") + "\nstatic SmLook g_pro_look;\nstatic int pro_front_put(char f);\n"
     body += "".join(fn(main, h) for h in ("static int pro_strike_put(", "static int pro_try_strike_read(", "static int pro_try_strike_write(", "static int pro_front_put(char f)   // 1: written\n{",
                                           "static void pro_try_strike_clear(", "static char start_front(", "static char pro_front_look(", "static void pro_front_note(", "static void pro_front_tick("))
     body += cut(main, "#define PRO_END_KNOWN()", "\n") + "\n"
@@ -256,6 +259,8 @@ BROKEN = (   # which file, what, instead
     ("not synced", 1, "    sceKernelFsync(fd);   // what it is about can end", "    // what it is about can end"),
     ("the note makes a file", 1, "sceKernelOpen(p, 1 /*O_WRONLY*/, 0)", "sceKernelOpen(p, 0x201, 0)"),
     ("120 Hz is trusted", 1, "    if (__atomic_load_n(&g_out_hz, __ATOMIC_ACQUIRE) >= 100) return SM_NOT_KNOWN;\n", ""),
+    ("left alone is not known", 1, "full_state() == 1 ? SM_LEFT : start_front()", "start_front()"),
+    ("a look is as good", 1, "full_state() == 1 ? SM_LEFT : start_front()", "full_state() ? SM_LEFT : start_front()"),
     ("only the overlay", 1, "st.s.overlaid || st.s.background", "st.s.overlaid"),
     ("the crash is not told", 1, "(void)pro_front_put(SM_LEFT); } while (0)", "(void)0; } while (0)"),
 )

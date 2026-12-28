@@ -75,6 +75,7 @@ static int stage_n = 0; static char stage_last[300];
 #define STAGE(...) do { snprintf(stage_last, sizeof(stage_last), __VA_ARGS__); stage_n++; } while (0)
 static int fg_live = 1;
 static int fg_live_now(void) { return fg_live; }
+static int full; static int full_state(void) { return full; } static struct { int rest; } g_f60_rest;   /* FULL RATE: 1 the game is left alone, 2 looked at */
 /* a one-file disk */
 static char disk_name[96]; static int disk_has = 0, disk_fail = 0, fd_open = 0;
 static char disk_txt[256], strike_txt[64]; static int camvec_file = 0;
@@ -156,6 +157,8 @@ int main(void)
     g_t_dfmt = 9u; g_cv_scanout_fmt = 0x88740000u; ASSERT(!scope_got(0));   /* HDR10 PQ */
     g_cv_scanout_fmt = 0x88000000u; ASSERT(scope_got(0)); g_t_dfmt = 10u; g_cv_scanout_fmt = 0u;
     fg_live = 0; ASSERT(!scope_got(0) && !scope_got(1)); fg_live = 1;
+    for (full = 1; full < 3; full++) ASSERT(!scope_got(0) && !scope_got(1));   /* nothing is generated: no guard, its 600 frames would never come */
+    full = 0; ASSERT(scope_got(0)); g_f60_rest.rest = 1; ASSERT(!scope_got(0) && !scope_got(1)); g_f60_rest.rest = 0; ASSERT(scope_got(0));   /* Force FG at 60 Hz: the same */
     g_canvas_mode = 0; ASSERT(!scope_got(1)); g_canvas_mode = 1;
     printf("B main.c: flag absent -> default, '0' -> off, '1' / CUSA / '2' -> forced, list without the title -> off; "
            "strike written by gv before the set-up (count 1); one leftover -> tried again, count 2; two in a row -> off; "

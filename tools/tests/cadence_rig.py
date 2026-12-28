@@ -605,6 +605,7 @@ static void tick_block(uint32_t n)
     double dt = (double)(T - (int64_t)tick_last) / 1e6;
     tick_last = (uint64_t)T;
     @TICK@
+    @FULL_TICK@
 }
 
 static void hook_gnm(uint32_t index, uint64_t raw_dt_us)
@@ -907,6 +908,9 @@ def source(root: pathlib.Path = ROOT, say: bool = False) -> str:
         fns.append(between(m, "// The player's FPS lock (pace_policy.h), at the end of both flip hooks", '#include "mids_live.h"'))
     if "static void auto_mult_frame(" in m:                                 # multiplier Auto
         fns.append(func(m, "static void auto_mult_frame("))
+    full = "static void full_rate_tick(" in m                                # FULL RATE: the game without pairs under the FPS lock 120
+    if full:
+        fns.append("#define FULL_HOLD_BIT 16\nstatic FullRate g_full;\n" + func(m, "static void full_rate_tick("))
     if f60:
         fns.insert(fns.index(func(m, "static uint32_t slotplan_mid(")), func(m, "static uint32_t slotplan_mid(").split("{")[0] + ";")
         i = fns.index(func(m, "static int player_lock(void)"))
@@ -931,6 +935,7 @@ def source(root: pathlib.Path = ROOT, say: bool = False) -> str:
     am += '#include "queue_drain.h"\nstatic QDrain g_qd;\nstatic uint32_t refresh_period_q8(void);\n' if qd else ""
     am += '#include "free60.h"\nstatic volatile int g_free60; static int g_cv_lite;\n' if f60 else ""
     am += "static F60Rest g_f60_rest;\n" if "static F60Rest g_f60_rest;" in m else ""
+    am += '#include "full_rate.h"\n' if full else ""
     cost = _read(s / "cpu_cost.h")
     has = "cc_mon_timeout_us(" in cost and canvas_pair                       # monev by default, with looks of its own at 100 Hz and more
     events = {"poll": False, "events": True}.get(os.environ.get("RIG_MON", ""), has)
@@ -983,6 +988,7 @@ def source(root: pathlib.Path = ROOT, say: bool = False) -> str:
         "@OWED_VO@": block(m, "    if (owed_again(handle, index, arg").replace("return vr;", "game_rc = vr; return;") if "static int owed_again(" in m else "",
         "@NATIVE_ROOM@": "if (can_fg8 && want_fg) pair_room(handle);" if "static int pair_room(" in m else "",
         "@MID_LAST@": "if (r == 0) g_mid_last = 0;" if "static int g_mid_last;" in m else "", "@MID_WANT@": (" && !g_mid_last" if m.count("if (osd_only || g_mid_last) want_fg = 0;") == 2 else "") + " && !g_fg60_hold",
+        "@FULL_TICK@": "{ static int64_t t0; static uint32_t c; if (!t0) t0 = T; c++; if (T - t0 >= 500000000) { full_rate_tick((uint32_t)(c * 1e10 / (double)(T - t0) + 0.5), n); t0 = T; c = 0u; } }" if full else "",
         "@QD_LOOK@": "{ uint32_t r = 0; for (int i = 0; i < qn; i++) r += q[i].ready != 0; qd_look(&g_qd, (uint64_t)vb_n, vt, (uint64_t)(T / 1000), (refresh_period_q8() + 128u) >> 8, r); }" if qd else "",
         "@QD_N@": "g_qd.dropped" if qd else "0u",
         # TWO CANVASES: canvas_live.h cv_two_ask, a canvas behind one that still waits (two=1)

@@ -200,6 +200,8 @@ typedef struct {
         slotplan,        // the slot planner's flag file: 0 absent, else the largest multiplier it allows
         free60,          // 60 Hz: 1 the game may keep its own rate (free60.h), 2 and that is 60 now; f60_text says what is shown
         rest,            // Force FG at 60 Hz (free60.h f60_rest): 1 the game makes 60 by itself and gets no generated frames, 2 it is looked at
+        full,            // FPS lock 120 (full_rate.h): 1 the game makes the display's rate by itself and gets no generated frames, 2 it is looked at
+        asks30,          // the game asked VideoOut for 30 and "Unlock FPS" is off: 120 is 60 there (main.c player_lock)
         gov_off,         // the budget governor has switched generation off: 1 a pair costs more than it shows here, else 1 + CV_GOV_WHY_: 2 the game's own frames were under 25 with FG, 3 all pairs were copies, 4 the game alone shows more
         mult_cap,        // ... or lets x3 / x4 run as x2 (cv_gov_nm_cap)
         auto_want, room, // auto_mult.h: what Auto asks for, 2..4; the smaller multiplier the game has room for, 0 none
@@ -245,6 +247,7 @@ static inline OptStat opt_fg(const OptState *s)
     if (s->fg_next) return opt_stat(OPT_READY, s->fg_next == 2 ? "crashed before, play on a minute" : "restart the game to use it");
     if (s->fg_retry) return opt_stat(OPT_LIMITED, "failed twice, restart to try again");
     if (s->lock_late) return opt_stat(OPT_READY, "starts in about 10 seconds");
+    if (s->full) return opt_stat(OPT_READY, s->full == 2 ? "looking at the game's own rate" : s->out_hz >= 120 ? "not needed, the game makes 120" : "not needed, the game makes 100");
     if (strstr(s->fg_why, "60fps native")) {   // refused at frame 120, or taken later
         if (hfr_ok && s->hz_live) return opt_stat(OPT_READY, s->hz_live == 2 ? "starts in about 10 seconds" : "restart the game to use it");
         return opt_stat(OPT_INERT, hfr_ok ? "60 fps game" : "60 fps game: set 120 Hz");
@@ -270,7 +273,7 @@ static inline OptStat opt_fg_row(const OptState *s)
     return f;
 }
 static inline int opt_fg_running(const OptState *s) { return opt_fg(s).st == OPT_ACTIVE; }
-static inline const char *opt_fg_word(const OptState *s, OptStat fg) { return fg.st != OPT_READY ? "fg inert" : s->gov_off || s->rest ? "fg paused" : "fg starting"; }   // for the rows that need it
+static inline const char *opt_fg_word(const OptState *s, OptStat fg) { return fg.st != OPT_READY ? "fg inert" : s->gov_off || s->rest || s->full ? "fg paused" : "fg starting"; }   // for the rows that need it
 
 // Mode: Fast shows the number of generated frames per pair it can show (2 needs the 2nd buffer); Sharp is active while FG runs.
 static inline OptStat opt_mode(const OptState *s)
@@ -395,7 +398,9 @@ static inline OptStat opt_force(const OptState *s)
     return opt_stat(OPT_ACTIVE, s->f60_text[0] ? "fills the game's rate to 60" : s->forced60 ? "60 fps game: fg forced" : "fg forced");
 }
 // FPS lock: the most frames the game makes itself. While frames are generated the display can ask for fewer (output rate /
-// multiplier), and the row says the number that counts.
+// multiplier), and the row says the number that counts. 120 is there with an output of 100 / 120 Hz only, and the row says what
+// it can do to a game: one that takes each frame for 1/60 s runs too fast. Nothing the plugin sees tells such a game from another.
+static inline int opt_lock_hfr(const OptState *s) { return s->target_hz >= 100 || s->out_hz >= 100; }
 static inline OptStat opt_lock(const OptState *s)
 {
     static const char *const now[3][3] = { { "30 now: 60 Hz with x2" },   // no x3 / x4 there
@@ -404,10 +409,14 @@ static inline OptStat opt_lock(const OptState *s)
     static const uint32_t hz[3] = { 60u, 100u, 120u };
     int o = s->out_hz >= 120 ? 2 : s->out_hz >= 100, m = !o || s->eff_mult < 2 ? 2 : s->eff_mult > 4 ? 4 : s->eff_mult;
     if (s->slotplan && s->fg_mult == FG_MULT_AUTO) m = 2;   // the planner takes fewer generated frames for a faster game
-    if (s->lock_off && s->fps_lock < FPS_LOCK_MAX) return opt_stat(OPT_INERT, "crashed with it: RETRY in the app");
+    const int lock = s->fps_lock > FPS_LOCK_MAX && (!o || s->asks30) ? FPS_LOCK_MAX : s->fps_lock;   // as main.c player_lock
+    if (s->lock_off && lock < FPS_LOCK_MAX) return opt_stat(OPT_INERT, "crashed with it: RETRY in the app");
     if (s->lock_late) return opt_stat(OPT_READY, "30 now, until FG starts");
-    if (!s->free60 && opt_fg_running(s) && (int)fps_own_max(hz[o], (uint32_t)m, 0) < s->fps_lock) return opt_stat(OPT_LIMITED, now[o][m - 2]);
-    if (s->fps_lock < FPS_LOCK_MAX) return opt_stat(OPT_ACTIVE, "limits the game's own frames");
+    if (!s->free60 && opt_fg_running(s) && (int)fps_own_max(hz[o], (uint32_t)m, 0) < lock) return opt_stat(OPT_LIMITED, now[o][m - 2]);
+    if (lock < FPS_LOCK_MAX) return opt_stat(OPT_ACTIVE, "limits the game's own frames");
+    if (lock > FPS_LOCK_MAX) return opt_stat(OPT_ACTIVE, "no limit. Too fast? Set 60");
+    if (s->fps_lock > FPS_LOCK_MAX && o) return opt_stat(OPT_LIMITED, "60 here: needs Unlock FPS");
+    if (s->fps_lock > FPS_LOCK_MAX && s->target_hz >= 100) return opt_stat(OPT_READY, "60 now, the output is 60 Hz");
     return o && !opt_fg_running(s) ? opt_stat(OPT_ACTIVE, "caps the game at 60") : opt_stat(OPT_OFF, "");   // the display would show more (main.c lock_hold)
 }
 
@@ -545,7 +554,7 @@ static inline OptStat opt_uncap(const OptState *s)
     case OPT_UC_NEXT: return opt_stat(OPT_READY, "restart the game for the next test");
     case OPT_UC_WAIT: return opt_stat(OPT_READY, "waits for the Render scale test");
     case OPT_UC_FULL: return opt_stat(OPT_READY, "GPU is full: try a lower Render scale");
-    case OPT_UC_ON: return opt_stat(OPT_ACTIVE, "it works: the limit is now 60 fps");
+    case OPT_UC_ON: return opt_stat(OPT_ACTIVE, s->fps_lock > FPS_LOCK_MAX && s->out_hz >= 100 ? "it works: the limit is off" : "it works: the limit is now 60 fps");
     case OPT_UC_ON_FULL: return opt_stat(OPT_LIMITED, "limit is off, but now the GPU is full");
     case OPT_UC_STAY: return opt_stat(OPT_LIMITED, "limit is off, the game stays at 30");
     default: return opt_stat(OPT_READY, "restart the game to use it");

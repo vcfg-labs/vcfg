@@ -127,7 +127,7 @@ static int part_random(int n)
     while (n--) {
         base();
         S.framegen = rn(8) != 0; S.fg_ver = rn(3); S.target_hz = hz[rn(3)]; S.out_hz = rn(3) ? S.target_hz : hz[rn(3)]; S.fg_mult = 2 + rn(4); S.eff_mult = S.out_hz < 100 ? 2 : 2 + rn(3);
-        S.game_vectors = rn(4) != 0; S.cv_gv_state = rn(5); S.hud_protect = rn(4) != 0; S.hud_rect = !rn(4); S.fps_lock = rn(2) ? 60 : 20 + 5 * rn(9); S.force_fg = !rn(3); S.forced60 = !rn(3);
+        S.game_vectors = rn(4) != 0; S.cv_gv_state = rn(5); S.hud_protect = rn(4) != 0; S.hud_rect = !rn(4); S.fps_lock = rn(2) ? 60 : 20 + 5 * rn(9); if (!rn(4)) S.fps_lock = 120; S.full = rn(8) ? 0 : 1 + rn(2); S.asks30 = !rn(8); S.force_fg = !rn(3); S.forced60 = !rn(3);
         S.render_mode = rn(5); S.rm = rn(OPT_RM_PICK + 1); S.rm_boot = rn(2) ? S.render_mode : rn(5); S.uncap_auto = rn(2); S.uc = rn(OPT_UC_SEEK + 1); S.uc_boot = rn(2); S.upscaler = rn(2); S.us = rn(OPT_US_FILE + 1); S.ask = rn(3);
         if (!rn(6)) snprintf(S.rm_text, sizeof(S.rm_text), S.render_mode == S.rm_boot ? "it works: 2880x1620 -> 4K" : "restart for 2560x1440 -> 4K");
         S.fg_next = rn(10) ? 0 : rn(4); S.fg_retry = !rn(12); S.lock_late = !rn(12); S.detected_60fps = !rn(4); S.native60 = !rn(10); S.crisis_native = !rn(12); S.started = rn(10) != 0; S.gov_off = !rn(10); S.fg_path = rn(10) != 0;
@@ -171,6 +171,9 @@ static int part_hand(void)
     g_hz_confirm_until = 0; message("RESTART REFUSED: CLOSE + START GAME", 1001); draw(); CK(has("RESTART REFUSED: CLOSE + START GAME") && !has(OPT_HINTS)); g_osd_toast_until = 1000; draw(); CK(!nR);
     g_menu_open = 2; message("RESTARTING THE GAME", 1001); draw(); CK(has("RESTARTING THE GAME") && !has(OPT_HINTS) && row_y("Opacity") < 0); g_menu_open = 0;   /* the program is about to end: the message in place of the menu */
     g_part = "2 one number"; base(); rows(OPT_ROW_LOCK); draw(); CK(has("120") && has("FROM 40")); g_osd_out_fps_x10 = g_osd_real_fps_x10 = 299; draw(); CK(has("30") && !has("FROM 30"));
+    g_part = "2 FPS lock 120"; base(); S.fps_lock = 120; S.framegen = 0; rows(OPT_ROW_LOCK); draw(); CK(has("60") && !has("120"));      /* 60 Hz: it is 60, and the row says so */
+    S.target_hz = S.out_hz = 120; rows(OPT_ROW_LOCK); draw(); CK(has("120") && has("FPS LOCK: NO LIMIT. TOO FAST? SET 60"));
+    S.framegen = 1; S.full = 1; rows(OPT_ROW_FG); draw(); CK(has("FG: NOT NEEDED, THE GAME MAKES 120"));
     g_part = "2 the name";
     static const char *const nm[][2] = { { "Example Game", "EXAMPLE GAME" }, { "The Longest Road: Part Two - Complete Edition", "THE LONGEST ROAD: PART TWO" }, { "A Name With Just About Thirty Ch", "A NAME WITH JUST ABOUT THIRTY" }, { "Incomprehensibilitiesincomprehensibilities", "INCOMPREHENSIBILITIESINCOMPREH" } };
     for (int i = 0; i < 4; i++) { snprintf(g_vov_title, sizeof(g_vov_title), "%s", nm[i][0]); draw(); CK(has(nm[i][1]) && has("VCFG \xc2\xb7 ") == !i); }
