@@ -18565,6 +18565,9 @@ s32 attr_public __attribute__((force_align_arg_pointer)) plugin_load(s32 argc, c
     // from60 (from60.h): LOG_DIR/from60, no file or "0" = off
     g_from60 = beta_flag_fd(sceKernelOpen(LOG_DIR "/from60", 0, 0), "from60", 1);
     if (g_from60) STAGE("from60: ON: a game that starts at 60 and plays under 48 fps gets its pairs, and they ask whether it makes 60 again");
+    // gov_most (canvas_live.h MOST): LOG_DIR/gov_most, no file or "0" = off
+    cv_gov_most_on = beta_flag_fd(sceKernelOpen(LOG_DIR "/gov_most", 0, 0), "gov_most", 1);
+    if (cv_gov_most_on) STAGE("gov_most: ON: x2 at 60 Hz: the lighter tier stays when it gives the game back half of what generation costs it");
     if (g_lock_rate) STAGE("lock_rate: ON (an FPS lock of 30 or 20 at 60 Hz is made by the display when no pairs are)");
     {   // the gate of post_only: open without a file in every build (the player's key decides), closed on a healed title
         char pt[8];
