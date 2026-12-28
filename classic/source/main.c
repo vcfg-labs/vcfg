@@ -1120,6 +1120,7 @@ static uint64_t g_late60_wait_t_us __attribute__((unused)) = 0;
 static int g_late60_30_wins __attribute__((unused)) = 0;
 static volatile int g_late60_strike_armed __attribute__((unused)) = 0;
 static volatile uint32_t g_late60_fg_good __attribute__((unused)) = 0;
+static volatile uint32_t g_fmn_low __attribute__((unused)), g_fmn_all __attribute__((unused));   /* fast menu (busy_memo.h): windows of 0.5 s of a start refused as a native 60, under 48 fps / all; tick */
 #if VCFG_DEV_REMOTE
 static int g_late60_test = 0;   // dev build only: LOG_DIR/late60_test (plugin_load reads it; see there)
 #endif
@@ -10790,6 +10791,49 @@ static void hdr_memo_io(uint64_t now)
     }
 }
 
+// io thread: what frame 120 would have said about the picture if the menu had not run at 60 (busy_memo.h, fast menu core). NULL: the canvas takes it, or
+// classic does not either. g_fmn_low / g_fmn_all: tick
+static const char *fast_menu_why(void)
+{
+    const uint32_t lf = g_cv_scanout_fmt ? g_cv_scanout_fmt : g_attr.format;
+    if (!g_fmt_supported || !fg_res_supported(g_bw, g_bh) || g_ngame < 2 || g_ngame > 8 || late60_scope_ok(0, g_bw, g_bh, 1, g_t_dfmt, lf)) return NULL;
+    return g_bw != 1920u || g_bh != 1080u ? "CANVAS RES" : lf == 0x88740000u ? HDM_WHY : "CANVAS FORMAT";
+}
+static void fast_menu_io(void)
+{
+    static FastMenu m;
+    static int nopool;
+    // as the HDR memo: only where the next start reads it and classic would generate
+    if (!g_ladder_native60 || !g_memo_boots || !g_cfg.framegen || g_fg_off || g_adapt_early_crashes >= 2 || __atomic_load_n(&g_late60_active, __ATOMIC_ACQUIRE)) return;
+    const char *why = fast_menu_why();
+    if (!why && !m.wrote) return;
+    const uint32_t low = __atomic_load_n(&g_fmn_low, __ATOMIC_ACQUIRE), all = __atomic_load_n(&g_fmn_all, __ATOMIC_ACQUIRE);
+    const int d = fmn_step(&m, low, all);
+    if (d == FMN_WRITE) {
+        const uint32_t lf = g_cv_scanout_fmt ? g_cv_scanout_fmt : g_attr.format;
+        g_cv_fail_need = g_cv_fail_free = g_cv_fail_short = 0;
+        g_cv_short_10th_mb = 0u;
+        classic_memo_write(why, lf);
+#ifdef VCFG_NETPOOL
+        if (g_np.on && g_np.forced) { np_strike_write(why); nopool = 1; }   // a listed title boots classic only with it, as behind safe_refuse
+#endif
+        STAGE("auto_canvas: refused as a game of 60, and under 48 fps for %u of %u s since: %s -> wrote classic-%s.auto%s: classic 2.36 from the next start",
+              low / 2u, all / 2u, why, g_title_id, nopool ? " and its .nopool" : "");
+        lg("fast menu: under 48 fps for %u of %u s (%s, %ux%u fmt=0x%x) -> classic-%s.auto written, classic 2.36 from the next start\n", low / 2u, all / 2u, why,
+           g_bw, g_bh, lf, g_title_id);
+        if (g_bw != 1920u || g_bh != 1080u) vn_event_full(VN_LADDER_CLASSIC, g_bw, g_bh, why);
+        else vn_event_full(VN_LADDER_CLASSIC, 0u, lf, why);
+    } else if (d == FMN_UNDO) {
+        char p[96];
+        classic_memo_path(p, sizeof(p));
+        int r = sceKernelUnlink(p);
+#ifdef VCFG_NETPOOL
+        if (nopool) { np_strike_path(p, sizeof(p)); sceKernelUnlink(p); }
+#endif
+        STAGE("auto_canvas: a game of 60 after all (under 48 fps for %u of %u s) -> classic-%s.auto deleted (ret 0x%x)", low / 2u, all / 2u, g_title_id, (unsigned)r);
+    }
+}
+
 static volatile int g_pad_in;   // the menu's thread is inside the pad library (pad_poll_thread)
 // Stall detector, one step per 2 s window (monitor thread, or the io thread when the monitor is off).
 static void stall_step(stall_t *s, uint32_t cur_flips, const VoFlipStatus *fs, const char *src)
@@ -11055,6 +11099,7 @@ static void *io_thread(void *arg)
         np_loader_notice();
 #endif
         hdr_memo_io(sceKernelGetProcessTime());
+        fast_menu_io();
         IOP(9);
         if (g_inject_on == 8 || gv_scan_only_on()) {
             // canvas: no depth / vector scans while the canvas cannot use them (review item 5)
@@ -13174,6 +13219,10 @@ static void tick(uint32_t n, uint32_t handle, uint32_t index, uint32_t mode)
                 if (rate_class) g_vs.rate_changes++;
                 if (rate_class) lg("rate change: %d -> %d fps class at flip %u (%.1f fps, detected_60=%d)\n", rate_class, cls, n, rfps, g_detected_60fps);
                 rate_class = cls;
+            }
+            if (g_ladder_native60 && g_inject_on == 0 && n > INJECT_AFTER_FLIPS && sm_rfps >= 120u && sm_rfps <= 750u) {   // not a loading that stands or spins
+                if (sm_rfps < 480u) __atomic_fetch_add(&g_fmn_low, 1u, __ATOMIC_RELEASE);
+                __atomic_fetch_add(&g_fmn_all, 1u, __ATOMIC_RELEASE);
             }
             if (__atomic_load_n(&g_late60_active, __ATOMIC_ACQUIRE) && !g_detected_60fps && cls == 60 && g_game_flip_rate <= 0 && !hfr_allows_60fps_fg() && !lock_keeps60(2u)) {
                 if (fg_forced()) forcefg_note(2u, "late60 at 60 class", rfps, n);
