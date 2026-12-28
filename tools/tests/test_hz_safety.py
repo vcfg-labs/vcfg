@@ -30,7 +30,7 @@ def extract_func(src: str, sig: str) -> str:
 
 
 fn_priv_enter = next(l for l in (ROOT / "classic" / "source" / "start_mark.h").read_text(encoding="utf-8").splitlines() if l.startswith("static inline int sm_same_run(")) + "\n" + extract_func(MAIN_C, "static int hz_priv_enter(")
-fn_priv_leave = extract_func(MAIN_C, "static void hz_priv_leave(")
+fn_priv_leave = extract_func(MAIN_C, "static int hz_priv_back(") + "\n" + extract_func(MAIN_C, "static void hz_priv_leave(")
 fn_live_read = extract_func(MAIN_C, "static int hz_live_marker_read(")
 fn_live_write = extract_func(MAIN_C, "static void hz_live_marker(")
 fn_live_clear = extract_func(MAIN_C, "static void hz_live_marker_clear(")
