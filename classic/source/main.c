@@ -12997,8 +12997,9 @@ static void post_budget_window(double secs)
 }
 
 // FULL RATE (full_rate.h), once a rate window. raw10: the game's own frames in it, a second x 10. Not under Force FG: there the player asks for generated
-// frames in a game that needs none. Not in a game that asked VideoOut for 30, where the lock is 60 (player_lock). Not in one that flips by VideoOut: pairs
-// that begin behind frames without them can get stuck there in a scene that fills the GPU (cadence_rig.py, fg_from: 10 fps), and it goes on as ever.
+// frames in a game that needs none. Not in a game that asked VideoOut for 30, where the lock is 60 (player_lock). Not in one that flips by VideoOut: in
+// some of these no canvas is finished in time (the list of the game's next frame lies in front of it and waits for the very flip that waits for the canvas),
+// so what a game makes under its pairs says nothing there. It goes on as ever.
 #define FULL_HOLD_BIT 16   // bit of g_fg60_hold
 static FullRate g_full;
 static void full_rate_tick(uint32_t raw10, uint32_t n)
