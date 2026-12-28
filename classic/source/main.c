@@ -514,7 +514,8 @@ static int32_t vo_submit_flip_raw(int32_t handle, int32_t index, uint32_t mode, 
 
 // q-cpucost cuts (cpu_cost.h), one opt-in file each, read once by cc_read_cuts when the io thread starts.
 static int g_cc_monev = 0, g_cc_iolazy = 0, g_cc_nospin = 0, g_cc_quiet = 0;
-static int g_cls60 = 0;   // flag file cls60_<CUSA> (cls60.h)
+static int g_cls60 = 0;   // cls60.h: bit 0 the flag file cls60_<CUSA>, bit 1 this start was a native 60 once and LOG_DIR/from60 is there (from60.h)
+static int g_from60 = 0;  // LOG_DIR/from60
 static int g_cls60_native = 0;   // cls60 gave the game its native 60: VideoOut hears the game's own flip rate until the pairs are back
 static int g_flip_own = 0;       // flip_rate_own: opt-in file LOG_DIR/flip_rate_own
 static int g_fg_inert_rate = 0;  // flip_rate_own: this start makes no generated frames, VideoOut hears the game's own flip rate (flip_own_tick)
@@ -13033,6 +13034,16 @@ static void post_budget_window(double secs)
 
 #define C60_HOLD_BIT 4   // bit of g_fg60_hold
 #include "cls60.h"
+#include "from60.h"
+static void late60_strike_clear(void);
+static int from60_on(void) { return g_from60 && !hfr_allows_60fps_fg(); }   // at 100 / 120 Hz a game of 60 has its pairs
+// A native 60 without pairs: these, if they come, ask from time to time whether it is one again. And one that is left alone before its 600 generated frames would keep
+// the mark of the late start for good: nothing takes it away any more, and two such sessions read as two crashes.
+static void from60_native(void)
+{
+    g_cls60 |= 2;
+    if (g_inject_on == 8 && __atomic_exchange_n(&g_late60_strike_armed, 0, __ATOMIC_ACQ_REL) == 1) late60_strike_clear();
+}
 // cls60.h on the live state, once a rate window. The way back from native 60 is fg60's (g_fg60_left in tick).
 // A game that asked VideoOut for 30 keeps its 30: only the pairs hold it there, and it may count on that rate.
 static void cls60_tick(double rfps, uint32_t cur_rfps, uint32_t n)
@@ -13046,11 +13057,12 @@ static void cls60_tick(double rfps, uint32_t cur_rfps, uint32_t n)
         hz_sync_flip_rate_hw();
     }
     int hold = __atomic_load_n(&g_fg60_hold, __ATOMIC_ACQUIRE);
-    int setup = g_inject_on == 8 && !g_canvas_mode && g_mbuf_state == 1 && g_cfg.framegen && !g_fg_off && !g_menu_open &&
+    int setup = g_inject_on == 8 && (!g_canvas_mode || (g_cls60 & 2)) && g_mbuf_state == 1 && g_cfg.framegen && !g_fg_off && !g_menu_open &&
                 !g_detected_60fps && !hfr_allows_60fps_fg() && __atomic_load_n(&g_out_hz, __ATOMIC_RELAXED) < 100 &&
                 !__atomic_load_n(&g_mem_hibernating, __ATOMIC_ACQUIRE) && g_auto_route && !fg_forced() && !lock_keeps60(0u) &&
                 rate <= 0 && !(hold & ~C60_HOLD_BIT);
     int a = cls60_step(&s, setup, __atomic_load_n(&g_st_fg_on, __ATOMIC_RELAXED), cur_rfps, g_cpu_ema_us, ask);
+    if (a == C60_BACK && (g_cls60 & 2) && cur_rfps > FR60_FREE_X10 && s.wait > 2u * C60_GAP_MIN) s.wait = 2u * C60_GAP_MIN;   // from60.h: no limiter of 30, its rate goes with the scene
     if (ask > 0) lg("cls60: the game went from 30 to 60 at VideoOut (flip %u) -> one try once the pairs are steady\n", n);
     if (a == C60_NONE) return;
     if (a == C60_PAUSE || a == C60_WATCH) {
@@ -13214,7 +13226,12 @@ static void tick(uint32_t n, uint32_t handle, uint32_t index, uint32_t mode)
             int cls = (sm_rfps >= 480u && sm_rfps <= 750u) ? 60 : (sm_rfps >= 120u && sm_rfps < 400u ? 30 : 0);
             if (cls == 30) low_fps_wins++;
             else if (cls == 60) low_fps_wins = 0;
+            const int row = g_late60_30_wins;
             g_late60_30_wins = late60_win(g_late60_30_wins, cls, rfps);
+            if (from60_on()) {   // from60.h: 40 to 47 fps are no 60 either
+                g_late60_30_wins = fr60_win(row, sm_rfps, cur_rfps);
+                if (g_late60_30_wins >= LATE60_MIN_30_WINS && low_fps_wins < 2) low_fps_wins = 2;
+            }
             if (n >= 30 && cls && cls != rate_class) {
                 if (rate_class) g_vs.rate_changes++;
                 if (rate_class) lg("rate change: %d -> %d fps class at flip %u (%.1f fps, detected_60=%d)\n", rate_class, cls, n, rfps, g_detected_60fps);
@@ -13310,6 +13327,7 @@ static void tick(uint32_t n, uint32_t handle, uint32_t index, uint32_t mode)
             }
         }
         g_fps_win_t = now;
+        if (g_from60 && native60_blocks_fg()) from60_native();
         if (g_cls60 && n > INJECT_AFTER_FLIPS) cls60_tick(rfps, cur_rfps, n);
         g_fps_win_n = 0;
     }
@@ -18544,6 +18562,9 @@ s32 attr_public __attribute__((force_align_arg_pointer)) plugin_load(s32 argc, c
     g_flip_own = beta_flag_fd(sceKernelOpen(LOG_DIR "/flip_rate_own", 0, 0), "flip_rate_own", 1);
     if (g_flip_own) STAGE("flip_rate_own: ON");
     g_lock_rate = beta_flag_fd(sceKernelOpen(LOG_DIR "/lock_rate", 0, 0), "lock_rate", 1);
+    // from60 (from60.h): LOG_DIR/from60, no file or "0" = off
+    g_from60 = beta_flag_fd(sceKernelOpen(LOG_DIR "/from60", 0, 0), "from60", 1);
+    if (g_from60) STAGE("from60: ON: a game that starts at 60 and plays under 48 fps gets its pairs, and they ask whether it makes 60 again");
     if (g_lock_rate) STAGE("lock_rate: ON (an FPS lock of 30 or 20 at 60 Hz is made by the display when no pairs are)");
     {   // the gate of post_only: open without a file in every build (the player's key decides), closed on a healed title
         char pt[8];

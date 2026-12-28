@@ -177,6 +177,7 @@ static int g_menu_open;
 static void forcefg_fg60_seen(int b, uint32_t s, uint32_t c, double r, uint32_t n) {{ (void)b; (void)s; (void)c; (void)r; (void)n; }}
 static int fg_forced(void) {{ return 0; }}
 static int hfr_allows_60fps_fg(void) {{ return 0; }}   /* 60 Hz output */
+static int from60_on(void) {{ return 0; }} static int fr60_win(int w, uint32_t s, uint32_t r) {{ (void)w; (void)s; (void)r; return 0; }}   /* test_from60 */
 static void ss_miss_drop(void) {{}}
 static int classic_memo_res_check(void) {{ return 0; }}
 static int crash_rotate_stale(void) {{ return 0; }}
