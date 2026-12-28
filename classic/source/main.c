@@ -901,6 +901,8 @@ static int fa_held(void) { return fa_on(&g_fa) && !g_fo_on; }        // this gam
 #include "pace_policy.h"
 #include "submit_hold.h"
 #include "vout_letgo.h"
+#define VL_HOLD_BIT 8          // of g_fg60_hold
+static VoLetgo g_vl;           // the generated frames in front of a VideoOut flip (flip thread; others read .dark)
 #include "slot_plan.h"
 #include "auto_mult.h"
 #include "free60.h"
@@ -1256,7 +1258,7 @@ static int g_auto_route __attribute__((unused)) = 0;   /* BETAFIX5: fg_path AUTO
 static int g_cls_auto __attribute__((unused)) = 0;     /* BETAFIX5: classic 2.36 reached by AUTO (memo / classic list) */
 static int g_pro_auto __attribute__((unused)) = 0;     /* PROPATH: a Pro start under FG PATH AUTO (canvas first, classic 2.36 its fallback) */
 static int g_fg60_left __attribute__((unused)) = 0;   /* fg60 left FG for native 60: FG returns only after 8 s at 30 */
-static volatile int g_fg60_hold __attribute__((unused)) = 0;   /* fg60 HOLD: no generated frames, the game's own rate watched. Bit 0: fg60, bit 1: a pause of uncap_auto.h, bit 2: cls60; each changes only its own */
+static volatile int g_fg60_hold __attribute__((unused)) = 0;   /* fg60 HOLD: no generated frames, the game's own rate watched. Bit 0: fg60, bit 1: a pause of uncap_auto.h, bit 2: cls60, bit 3: vout_letgo.h; each changes only its own */
 static volatile uint32_t g_io_gate __attribute__((unused)) = 0;
 static volatile int g_mem_hibernating;
 #ifndef LATE60_NOW_US
@@ -9751,7 +9753,7 @@ static void flip_own_tick(void)
 #ifdef VCFG_FLIP_ARGS
     if (fa_held()) inert = 1;
 #endif
-    g_fg_inert_rate = inert && (own || lock_flip_rate());
+    g_fg_inert_rate = (g_fg_inert_rate & 2) | (inert && (own || lock_flip_rate()));   // 2: vout_letgo.h's
     hz_sync_flip_rate_hw();
 }
 // plugin_unload, after g_hooks_installed = 0: nothing of ours sets the rate again
@@ -10291,6 +10293,7 @@ static void opt_state_now(const fg_config_t *c, OptState *s)
     s->fg_mult = (c->fg_mult >= 3 && c->fg_mult <= FG_MULT_AUTO) ? c->fg_mult : 2;
     s->slotplan = __atomic_load_n(&g_slotplan, __ATOMIC_RELAXED);
     s->gov_off = g_canvas_mode && cv_gov_tier > CV_GOV_CHEAP && !cv_gov_meas ? 1 + (int)cv_gov_off_why : 0;
+    s->vo_late = g_vl.dark;
     s->mult_cap = cv_gov_nm_cap != 0u;
     s->auto_want = (int)__atomic_load_n(&g_am.mult, __ATOMIC_RELAXED); s->room = (int)__atomic_load_n(&g_am.room, __ATOMIC_RELAXED);
     s->render_mode = c->render_mode;
@@ -10909,7 +10912,7 @@ static void ses_collect(VcfgSession *s, uint64_t now_us)
     s->pace = c.pace_order;
     int hold = __atomic_load_n(&g_fg60_hold, __ATOMIC_ACQUIRE), on = __atomic_load_n(&g_st_fg_on, __ATOMIC_RELAXED);
     vs_str(s->fg_state, sizeof(s->fg_state), hold ? "hold" : on ? "on" : "off");
-    if (!on) vs_str(s->fg_reason, sizeof(s->fg_reason), hold ? "FG60 HOLD" : inert[0] ? inert : opt_fg_plain(opt_stopped(fg_stopped())));
+    if (!on) vs_str(s->fg_reason, sizeof(s->fg_reason), hold & VL_HOLD_BIT ? "VOUT TOO LATE" : hold ? "FG60 HOLD" : inert[0] ? inert : opt_fg_plain(opt_stopped(fg_stopped())));
     // apply_reason (session-v1.md "Apply reasons"): the first rule that holds; none: the launcher's token (vs_fill_rt)
     char ar[33] = "";
     if (!g_known_game && !c.framegen) vs_str(ar, sizeof(ar), "UNSUPPORTED_TITLE");
@@ -11112,7 +11115,7 @@ static void *io_thread(void *arg)
             uint32_t dn = __atomic_load_n(&cv_gov_depth_off_n, __ATOMIC_ACQUIRE);
             if (dn != s_depth_off_seen) { if (!s_busy_off_seen && !s_depth_off_seen) vn_event_s(VN_INERT_OTHER, "GPU too busy"); s_depth_off_seen = dn; }
             if (n != s_busy_off_seen) { if (!s_busy_off_seen && !s_depth_off_seen) vn_event_s(VN_INERT_OTHER, "GPU too busy"); s_busy_off_seen = n; }
-            classic_memo_busy_poll(sceKernelGetProcessTime(), n + dn, g_safe_active && g_cfg.framegen && !g_fg_off && cv_gov_tier < CV_GOV_OFF);
+            classic_memo_busy_poll(sceKernelGetProcessTime(), n + dn, g_safe_active && g_cfg.framegen && !g_fg_off && cv_gov_tier < CV_GOV_OFF && !g_vl.dark);
             // GOVBUSY3: the second busy OFF (the first probe up failed the same way): classic 2.36 from the next start
             const char *skip = 0;
             int d = gbm_decide(n, s_busy_memo, g_is_neo > 0 && !g_pro_auto, g_bench_enabled, __atomic_load_n(&g_late60_active, __ATOMIC_ACQUIRE),
@@ -14489,7 +14492,7 @@ static FgsGate fgs_gate_now(void)
         g_fg_off && !(!g_canvas_mode && g_ab_x_flag), g_cfg.framegen,
         native60_blocks_fg(), __atomic_load_n(&g_fg60_hold, __ATOMIC_ACQUIRE),
         g_inject_on == 8, g_work != NULL, g_sh8_ok, g_fmt_supported, fg_res_supported(g_bw, g_bh) && mid1080_res_ok(),
-        g_prev_idx < game_idx_end(), g_mbuf_state == 1 };
+        g_prev_idx < game_idx_end(), g_mbuf_state == 1, (__atomic_load_n(&g_fg60_hold, __ATOMIC_ACQUIRE) & VL_HOLD_BIT) != 0 };
 }
 static uint32_t fgs_gate_why_now(void)
 {
@@ -15902,6 +15905,61 @@ static void osd_vout_wait(uint64_t t0)   // t0: when it was sent
            g_vl_osd.slow ? "it takes the game's time, so the counter rests" : "it is not waited for", (uint32_t)((g_vl_osd.until - now) / 1000000ull));
 }
 
+// The generated frames of such a flip, from the canvas or with a present copy: both are waited for (canvas_wait_screen). When they are never in
+// time they stop, all of them: by a bit of g_fg60_hold, so nothing is built and the budget governor sees no frame. What it has counted in the row
+// is taken back: it would have given up after 20 windows of copies, called the GPU full, and written the memo that starts the game on the
+// classic engine, where the same happens. VideoOut hears the game's own flip rate in a long pause, as with generation off in the menu.
+static struct { uint32_t subs, least, most, flips, late, sent, pauses; uint64_t age_us, said; } g_vl_log;
+static void vl_hold(int on)
+{
+    if (on) __atomic_fetch_or(&g_fg60_hold, VL_HOLD_BIT, __ATOMIC_ACQ_REL);
+    else __atomic_fetch_and(&g_fg60_hold, ~VL_HOLD_BIT, __ATOMIC_ACQ_REL);   // the canvas sees the gap: its next frame is cold
+    g_fg_inert_rate = on && g_vl.dark ? g_fg_inert_rate | 2 : g_fg_inert_rate & ~2;   // not for the second of a first pause
+    hz_sync_flip_rate_hw();
+}
+static void vout_letgo_flip(uint32_t vf, uint64_t t_in)   // every flip of the game, in front of our part
+{
+    static int hz;
+    const int ohz = __atomic_load_n(&g_out_hz, __ATOMIC_RELAXED);
+    // the lists the game has sent: one more in all than it has flipped = the list of its next frame is in the ring at the flip
+    const uint32_t subs = __atomic_load_n(&g_vo_sub_w, __ATOMIC_ACQUIRE), d = subs - g_vl_log.subs;
+    const uint64_t at = subs ? g_vo_sub_ring[(subs - 1u) % VO_SUB_RING_N].ts_us : 0ull;
+    g_vl_log.subs = subs;
+    if (!g_vl_log.flips || d < g_vl_log.least) g_vl_log.least = d;
+    if (!g_vl_log.flips || d > g_vl_log.most) g_vl_log.most = d;
+    g_vl_log.flips++;
+    g_vl_log.age_us += at && t_in > at ? t_in - at : 0ull;
+    if (vf == INJECT_AFTER_FLIPS || (vf > INJECT_AFTER_FLIPS && t_in - g_vl_log.said >= 10000000ull)) {
+        g_vl_log.said = t_in;
+        lgd("VOUT: %d display buffers | %u..%u submits of the game since its last flip, %u in all for %u flips, the last one %.1f ms before the flip | %u of %u generated frames too late, %u pauses\n",
+            g_ngame, g_vl_log.least, g_vl_log.most, subs, vf, (double)g_vl_log.age_us / 1000.0 / g_vl_log.flips, g_vl_log.late, g_vl_log.sent, g_vl_log.pauses);
+        g_vl_log.flips = g_vl_log.late = g_vl_log.sent = 0u;
+        g_vl_log.age_us = 0ull;
+    }
+    if (g_fg_off || ohz != hz) {   // the player has switched generation off, or another output rate: what was found is forgotten
+        hz = ohz;
+        if (vl_paused(&g_vl)) vl_hold(0);
+        g_vl = (VoLetgo){ 0 };
+    } else if (vl_over(&g_vl, t_in)) {
+        vl_hold(0);
+        if (g_vl.dark) lg("VOUT LETGO: generated frames are tried again\n");
+    }
+}
+static void vout_letgo_pair(uint64_t t0, uint32_t slot, uint32_t seq, int in_time)   // t0: before it was sent
+{
+    const uint64_t now = sceKernelGetProcessTime();
+    const uint32_t row = g_vl.row + 1u, lost = g_vl.lost_us + (uint32_t)(now - t0);
+    g_vl_log.sent++;
+    g_vl_log.late += !in_time;
+    if (!vl_waited(&g_vl, now, (uint32_t)(now - t0), in_time, !gv_loading_now(), g_canvas_mode ? cv_gov_tier : 0u)) return;
+    g_vl_log.pauses++;
+    vl_hold(1);
+    cv_gov_not_ours();
+    lg("VOUT LETGO: %u generated frames in a row were not ready for their flip, the game was held for %u ms (the GPU had %s the last one; %d display buffers, %u lists of the game for %u flips): "
+       "none for %u s\n", row, lost / 1000u, *(volatile uint32_t *)(g_gpu + SLOT0 + slot * SLOT_SZ + 0x908u) == seq ? "begun" : "not begun", g_ngame,
+       __atomic_load_n(&g_vo_sub_w, __ATOMIC_ACQUIRE), g_vo_submit_flips, (uint32_t)((g_vl.until - now) / 1000000ull));
+}
+
 // Full FrameGen + OSD/RCAS pipeline for games that separate sceGnmSubmitCommandBuffers and sceVideoOutSubmitFlip.
 int32_t sceVideoOutSubmitFlip_hook(int32_t handle, int32_t index, uint32_t mode, int64_t arg)
 {
@@ -15959,6 +16017,7 @@ int32_t sceVideoOutSubmitFlip_hook(int32_t handle, int32_t index, uint32_t mode,
     fa_flip(arg, u_idx, vf);
 #endif
     free60_start(vf);
+    vout_letgo_flip(vf, t_hook_in);
     if (g_pace_spare) pace_spare_enter(&g_spare, t_hook_in, g_rel_t && t_hook_in - g_rel_t < 1000000u ? (uint32_t)(t_hook_in - g_rel_t) : 1000000u);
     if (g_rel_t) {
         uint64_t us = t_hook_in - g_rel_t;
@@ -16296,6 +16355,7 @@ int32_t sceVideoOutSubmitFlip_hook(int32_t handle, int32_t index, uint32_t mode,
                 if (cv_built && s_rc != 0) canvas_submit_error(s_rc);
                 prodiag_wd_pair(s_rc == 0, wd_mid, slot, vf, wd_bytes);
                 if (alone && s_rc == 0) osd_vout_wait(vo_t_s1);
+                const int asked = s_rc == 0 && !gpu_flip && second_flip && !cv_no_wait && (cv_built || (!g_canvas_mode && show_idx != u_idx));   // one of the two waits below
                 if (cv_built && !gpu_flip && second_flip && (s_rc != 0 || !canvas_wait_screen(slot, vf))) {
                     flip_idx = u_idx;
                     second_flip = 0;
@@ -16309,6 +16369,7 @@ int32_t sceVideoOutSubmitFlip_hook(int32_t handle, int32_t index, uint32_t mode,
                     flip_idx = show_idx = u_idx;
                     second_flip = third_flip = 0;
                 }
+                if (asked) vout_letgo_pair(vo_t_s1, slot, vf, second_flip);
                 int mid_again = second_flip && !third_flip && hfr_mid_refreshes() == 2u;
                 if (mid_again) mid2_flip_idx = flip_idx;
                 __atomic_store_n(&g_last_sub_mult, fourth_flip ? 4u : (third_flip || mid_again ? 3u : (second_flip ? 2u : 1u)), __ATOMIC_RELEASE);

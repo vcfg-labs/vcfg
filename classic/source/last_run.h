@@ -140,7 +140,7 @@ static inline const char *lr_why_word(const char *why)
         { "strike", "paused" }, { "given up", "paused" }, { "safe mode", "paused" }, { "pro_try", "paused" }, { "restart the game to use", "restart" }, { "stopped", "stopped" },
         { "hdr/fmt", "format" }, { "88740000", "hdr" }, { "hdr", "hdr" }, { "lowmem", "memory" }, { "play mem", "memory" }, { "work mem", "memory" },
         { "gpu mem", "memory" }, { "display mem", "memory" }, { "budget", "memory" }, { "pool", "memory" }, { "no mbuf", "memory" }, { "crisis", "memory" }, { "low memory", "memory" },
-        { "own fps under", "slow" }, { "alone shows more", "alone" }, { "gpu busy", "gpu" }, { "gpu is full", "gpu" }, { "no gpu time", "gpu" },
+        { "own fps under", "slow" }, { "alone shows more", "alone" }, { "gpu busy", "gpu" }, { "gpu is full", "gpu" }, { "no gpu time", "gpu" }, { "too late", "late" },
         { "fmt", "format" }, { "format", "format" }, { "canvas res", "size" }, { "pro res", "size" }, { "res ", "size" }, { "starts in", "starting" }, { "starting", "starting" }, { "no gnm flip", "no_frames" }, { "no flip", "no_frames" },
         { "allocating", "restart" }, { "hibernating", "restart" }, { "no gnm", "unable" }, { "indices", "unable" }, { "buffers", "unable" }, { "surface", "unable" }, { "register", "unable" } };
     char low[64];
@@ -184,6 +184,7 @@ static const char *lr_why(const OptState *s)
     case FGW_HIBERNATION: return "loading";
     case FGW_GAME_60FPS: case FGW_FG60_HOLD: return "native60";
     case FGW_GOV_BUSY: return "gpu";
+    case FGW_VOUT_LATE: return "late";
     case FGW_FORMAT: return "format";
     case FGW_RESOLUTION: return "size";
     case FGW_CANVAS_FAULT: case FGW_CANVAS_STOP: return "stopped";

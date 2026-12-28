@@ -13,7 +13,7 @@ frames and hands them to a queue of `depth`, a thread of its own takes them out,
 when the main loop began it, handed it over, when the thread took it, came to the hook, was back from it.
 eop=1 (vout=1): the game a VideoOut title really is. Its main loop sends the GPU work of a frame and goes on, `depth` frames ahead at most (it
 begins frame j when the flip call of frame j - depth has returned), and another thread flips a frame when the GPU is through with it: the next
-frame's work can be in the ring by then, and ours lies behind it. plate=1: the counter is on, in us what its pass takes.
+frame's work can be in the ring by then, and ours lies behind it. plate: the counter is on, in us what its pass takes.
 
 Used by test_cadence_table.py (the pinned default cadence) and test_slot_plan.py. `build(root)` takes another source
 tree, so the same rig runs the code of an older commit.
@@ -97,6 +97,7 @@ static volatile int g_fg_submitting, g_mem_hibernating;
 static int64_t sect, sect_max;               /* the longest stay in the submit section: the memory valve gives up after 80 ms */
 
 /* ---- GPU: one ring ---- */
+static void rig_sent(void);
 typedef struct { int frame, game_buf, nm, mids[3], stage, part, plate; int64_t game_ns, canvas_ns, write_ns, left, stall; } Job;   /* write_ns: the passes that write the generated frames, the last ones */
 #define JMAX 64
 static Job jq[JMAX];
@@ -130,6 +131,7 @@ static void eop_step(void)                   /* the game's main loop */
         memset(j, 0, sizeof(*j));
         j->frame = eop_next; j->game_buf = eop_next % nbuf_game; j->part = 1; j->game_ns = (int64_t)(eop_gpu[eop_next] * 1000);
         eop_next++; eop_making = 0;
+        @EOP_SENT@
     }
 }
 static void gpu_step(int64_t dt)
@@ -615,6 +617,7 @@ static int canvas_wait_screen(uint32_t slot, uint32_t seq)
 /* ---- main.c ---- */
 static int32_t hfr_desired_flip_rate(void);
 @VOUT_LETGO@
+static void rig_sent(void) { @RIG_SENT@ }
 @MAIN_FUNCS@
 static void hz_sync_flip_rate_hw(void) { hw_rate = hfr_desired_flip_rate(); g_hw_flip_rate_applied = hw_rate; }
 static void rig_canvas_done(uint64_t done_us) { (void)done_us; @CANVAS_DONE@ }
@@ -673,7 +676,8 @@ static void hook_vout(uint32_t u_idx, uint64_t raw_dt_us)
     uint64_t t_hook_in = sceKernelGetProcessTime();
     uint64_t dt_enter_us = g_vo_last_submit_enter_t ? (t_hook_in - g_vo_last_submit_enter_t) : 33366ull;
     static uint32_t prev = 0, prev2 = 0;
-    const int can_fg8 = 1, want_fg = fg_on@MID_WANT@, fg_now = want_fg, hib_skip = 0, dcb8 = 1; const int32_t handle = 1, index = (int32_t)u_idx; const uint32_t mode = 1;
+    @VL_FLIP@
+    const int can_fg8 = 1, want_fg = fg_on@MID_WANT@@VL_WANT@, fg_now = want_fg, hib_skip = 0, dcb8 = 1; const int32_t handle = 1, index = (int32_t)u_idx; const uint32_t mode = 1;
     const int64_t arg = 0;
     @OWED_VO@
     uint32_t vf = g_vo_submit_flips, slot = vf & 3u, n = 0, flip_idx = u_idx, show_idx = u_idx, mid2_flip_idx = 0, mid3_flip_idx = 0;
@@ -862,8 +866,8 @@ stopped:
     for (int k = 0; k < frames; k++)
         printf("G %d %lld %lld %lld %u %u %u %llu %lld %lld\n", k, (long long)content[k], (long long)handed[k], (long long)done_t[k],
                plan_log[k][0], plan_log[k][1], plan_log[k][2], (unsigned long long)due_log[k], (long long)f60_log[k][0], (long long)f60_log[k][1]);
-    printf("E stall_us %llu qpeak %d over %u regime %d busy %u c236 %u c236_in %u gov %u reg_changes %u sub %u tight %u lost %u miss %u section_us %u copies %u twice %u orphan %u fault %u again %u dup %u given %u hook_us %u blank %u keep %u lag %u known %u on %u gen10 %u pend_bad %u drained %u behind %u left %u full %u plate_late %u\n", (unsigned long long)(stall_ns / 1000), qpeak,
-           over_n, g_hfr_60_regime, busy_skips, c236_n, c236_in, gov_changes, reg_changes, g_last_sub_mult, @TIGHT@, lost_n, miss_n, (uint32_t)(sect_max / 1000), copies_n, twice_n, orphan_n, fault_n, again_n, dup_n, given_n, (uint32_t)(hook_max / 1000), blank_n, keep_n, @F60_END@, @QD_N@, @TWO_N@, plate_late);
+    printf("E stall_us %llu qpeak %d over %u regime %d busy %u c236 %u c236_in %u gov %u reg_changes %u sub %u tight %u lost %u miss %u section_us %u copies %u twice %u orphan %u fault %u again %u dup %u given %u hook_us %u blank %u keep %u lag %u known %u on %u gen10 %u pend_bad %u drained %u behind %u left %u full %u plate_late %u letgo %u\n", (unsigned long long)(stall_ns / 1000), qpeak,
+           over_n, g_hfr_60_regime, busy_skips, c236_n, c236_in, gov_changes, reg_changes, g_last_sub_mult, @TIGHT@, lost_n, miss_n, (uint32_t)(sect_max / 1000), copies_n, twice_n, orphan_n, fault_n, again_n, dup_n, given_n, (uint32_t)(hook_max / 1000), blank_n, keep_n, @F60_END@, @QD_N@, @TWO_N@, plate_late, @VL_N@);
     return 0;
 }
 """
@@ -883,6 +887,7 @@ def source(root: pathlib.Path = ROOT) -> str:
     f60 = "static int free60_frame(" in m                                   # FREE60
     qd = "static int queue_drain(" in m                                      # QUEUE DRAIN
     two = (s / "two_canvas.h").exists()
+    letgo = "static void vout_letgo_pair(" in m                              # VOUT LETGO: pairs that are never in time stop
     names = ["static uint32_t refresh_period_q8(void)\n{", "static uint32_t fg_eff_mult_now(void)\n{",
              "static int uncap_flip(void)", *(x for x in ("static int32_t lock_flip_rate(void)\n{", "static int32_t native_flip_rate(void)\n{") if x in m), "static int32_t hfr_desired_flip_rate(void)\n{", "static uint32_t hfr_pair_nvb(uint32_t em)\n{",
              "static void vblank_pll_update(uint64_t vb_cnt, uint64_t vb_time_us)\n{",
@@ -1004,7 +1009,19 @@ static int two, two_behind, cv_two_free; static TwoCanvas tc; static struct { in
         "@TWO_ARG@": 'two = (int)A("two", 0);' if two else "", "@TWO_N@": "tc.sent, tc.left, tc.full" if two else "0u, 0u, 0u",
         "@GUARD_DECL@": "static int flip_room(int32_t handle, int gen);" if "static uint64_t g_pair_t;" in m else "",
         "@GUARD@": "if (!g_fg_submitting && sceKernelGetProcessTime() - g_pair_t < 100000ull) flip_room((int32_t)h, 1);" if "static uint64_t g_pair_t;" in m else "(void)h;",
-        "@VOUT_LETGO@": '#include "vout_letgo.h"\n' + between(m, "#define OSD_VOUT_US", "\n// Full FrameGen + OSD/RCAS") if (s / "vout_letgo.h").exists() else "",
+        "@EOP_SENT@": "rig_sent();" if letgo else "",
+        "@RIG_SENT@": "g_vo_sub_ring[g_vo_sub_w++ % VO_SUB_RING_N].ts_us = (uint64_t)T / 1000;" if letgo else "",
+        "@VL_N@": "g_vl_log.pauses" if letgo else "0u",
+        "@VL_FLIP@": "vout_letgo_flip(g_vo_submit_flips, t_hook_in);" if letgo else "", "@VL_WANT@": " && !g_fg60_hold" if letgo else "",
+        "@VOUT_LETGO@": ('#include "vout_letgo.h"\n' + ("""#define VL_HOLD_BIT 8
+#define VO_SUB_RING_N 8
+static volatile int g_fg60_hold;             /* only vout_letgo.h's bit here */
+static VoLetgo g_vl;
+static volatile uint32_t g_vo_sub_w; static struct { uint64_t ts_us; } g_vo_sub_ring[VO_SUB_RING_N];
+static int cv_no_wait;
+static void cv_gov_not_ours(void) {}
+static void hz_sync_flip_rate_hw(void);
+""" if letgo else "")) + between(m, "#define OSD_VOUT_US", "\n// Full FrameGen + OSD/RCAS") if (s / "vout_letgo.h").exists() else "",
         "@VO_CANVAS@": vo_canvas, "@VO_TAIL@": vo_tail, "@FIFO@": "6",
     }
     out = HARNESS

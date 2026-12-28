@@ -8,8 +8,10 @@
 // drawn nothing in time: no generated frame was ever shown, and a game of 30 ran at 20 (players' logs, CUSA09665 and CUSA08600). With
 // three buffers and a GPU that is behind there is no circle, but the pass stands behind a whole frame of the game, which is as good as never.
 //
-// So: a row of passes that all missed their deadline, with none in time between them, and the hook sends no more of them for a minute, then
-// for two and for four. In 131 starts of 47 games the longest row was one pass wherever pairs reach the screen at all, and tens to thousands where they do not.
+// So: a row of passes that all missed their deadline, with none in time between them, and the hook sends no more of them for a second. One long
+// frame can begin the circle in a game where pairs are in time otherwise, and a few frames without a pass end it. When the same comes again before
+// passes have been in time for 10 s, the pause is a minute, then two, then four. Players' logs tell the fate of 280 000 frames one by one: where pairs reach the screen no row was longer than two, where
+// they never do it was 51 to thousands in every start.
 //
 // Never a flip by the GPU behind the pass instead: it has no deadline, and the circle then holds the game and the GPU for good.
 #pragma once
@@ -18,18 +20,20 @@
 #define VL_ROW 8u              // so many in a row
 #define VL_SLOW_ROW 3u         // or so many that have held the game for ...
 #define VL_SLOW_US 1000000u    // ... so long: in some games already the sending takes half a second each time (CUSA01069: 1.9 fps)
-#define VL_PAUSE_US 60000000ull   // the first pause; also how long passes have to be in time for the next pause to be the first one again
-#define VL_DOUBLED 2u          // 60, 120, 240, 240 ... s
+#define VL_BREAK_US 1000000ull    // the first pause
+#define VL_PAUSE_US 60000000ull   // the second; then 120, 240, 240 ... s
+#define VL_PAUSES 3u
+#define VL_GOOD_US 10000000ull    // passes in time for so long: the next pause is a first one again
 
 typedef struct {
     uint32_t row;              // passes in a row that came too late
     uint32_t lost_us;          // what waiting for them has cost
     uint32_t tier;             // the lightest tier among them: a lighter one gets a row of its own
-    uint32_t pauses;           // pauses in a row, at most VL_DOUBLED
+    uint32_t pauses;           // pauses in a row, at most VL_PAUSES
     uint64_t until;            // nothing is sent until then; 0 = sent
     uint64_t good;             // since when passes have been in time; 0 = none has been since the last pause
     int slow;                  // the pause of now came from the time they took (VL_SLOW_US), not from their number
-    int dark;                  // it has paused, and no pass has been in time since: the words of the menu stay while it tries again
+    int dark;                  // a long pause, and no pass has been in time since: the words of the menu stay while it tries again
 } VoLetgo;
 
 static inline int vl_paused(const VoLetgo *s) { return s->until != 0ull; }
@@ -49,12 +53,12 @@ static inline int vl_waited(VoLetgo *s, uint64_t now, uint32_t us, int in_time, 
     s->lost_us += us < 0xFFFFFFFFu - s->lost_us ? us : 0xFFFFFFFFu - s->lost_us;
     s->slow = s->row >= VL_SLOW_ROW && s->lost_us >= VL_SLOW_US;
     if (s->row < VL_ROW && !s->slow) return 0;
-    if (s->good && now - s->good >= VL_PAUSE_US) s->pauses = 0u;
-    s->until = now + (VL_PAUSE_US << s->pauses);
-    if (s->pauses < VL_DOUBLED) s->pauses++;
+    if (s->good && now - s->good >= VL_GOOD_US) s->pauses = 0u;
+    s->until = now + (s->pauses ? VL_PAUSE_US << (s->pauses - 1u) : VL_BREAK_US);
+    s->dark = s->pauses != 0u;
+    if (s->pauses < VL_PAUSES) s->pauses++;
     s->row = s->lost_us = s->tier = 0u;
     s->good = 0ull;
-    s->dark = 1;
     return 1;
 }
 // Once a flip. 1 = the pause is over: sent again from this frame on.

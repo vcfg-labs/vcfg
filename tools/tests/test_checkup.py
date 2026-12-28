@@ -134,6 +134,8 @@ def test_sentences_and_suggestions(h: LauncherHarness) -> None:
         ("memory", last(fg=0, why="memory"), c(), {}, "This game left no memory for generated frames.", CUS_NONE),
         ("memory, the next start", last(fg=0, why="memory", next=1), c(), {}, "Close the game and start it again.", CUS_NONE),
         ("gpu", last(fg=0, why="gpu", own_fps=24), c(), {}, "The GPU is full: the game makes 24, and VCFG added nothing.", CUS_NONE),
+        ("late, a VideoOut title", last(fg=0, why="late", own_fps=30), c(), {}, "Generated frames come too late for this game, so VCFG adds none.", CUS_NONE),
+        ("late, and off", last(fg=0, why="late", own_fps=30), c().replace("framegen=1", "framegen=0"), {}, "Frame generation is off: you switched it off", CUS_NONE),
         ("slow, nobody has measured the GPU", last(own_fps=24, shown_fps=48, room_ms=None, engine="classic"), c(), {}, "The game is slow here: it makes 24, you see 48.", CUS_NONE),
         ("only a title screen", last(fg=0, why="noplay", own_fps=None, shown_fps=None, real_pct=None, last_s=0, play_s=0), c(), {}, "The last start showed only a menu or a still picture.", CUS_NONE),
         ("60 already, and a restart", last(fg=0, why="restart", next=1, own_fps=59.9, shown_fps=59.9), c(), {}, "This game already makes 60.", CUS_NONE),

@@ -6,6 +6,10 @@ The cadence rig with such a game (eop=1) and the code of this tree:
   1. the counter alone (a frame without a generated one): the game goes on. 2.38-beta3 and beta4 let the GPU flip behind the counter's pass, and
      the game stood still for good at the first such frame (players' logs: CUSA00035 at flip 326, CUSA01069 at flip 122).
   2. vout_letgo.h by itself: what is a row, what ends it, how long the pauses are.
+  3. generated frames that are never ready for their flip stop after eight, and the game runs as it does without us (it was held at 20 of 30 and 29
+     of 52 fps for minutes); tried again after a minute, then after two; VideoOut hears the game's own flip rate meanwhile. A game whose pairs
+     reach the screen gets every one of them.
+  4. the words: the menu's row, the log, CHECK-UP's file.
 """
 import pathlib
 import random
@@ -15,6 +19,7 @@ import sys
 import tempfile
 
 import cadence_rig as rig
+import host_cc
 
 ROOT = pathlib.Path(__file__).resolve().parents[2]
 bad = 0
@@ -78,7 +83,8 @@ static int late(VoLetgo *s, int n, uint32_t us) { int r = 0; for (int i = 0; i <
 int main(void)
 {
     VoLetgo s = { 0 };
-    CHECK(!late(&s, 7, 16700) && !vl_paused(&s) && late(&s, 1, 16700) == 1 && vl_paused(&s) && s.dark && !s.slow);   /* eight in a row */
+    CHECK(!late(&s, 7, 16700) && !vl_paused(&s) && late(&s, 1, 16700) == 1 && vl_paused(&s) && !s.dark && !s.slow && s.until == now + 1 * S);   /* eight in a row: a second */
+    now = s.until; CHECK(vl_over(&s, now) && !late(&s, 7, 16700) && late(&s, 1, 16700) == 1 && s.dark);     /* and at once again: a minute, and the menu says so */
     uint64_t t = now;
     CHECK(!late(&s, 50, 0) && s.until == t + 60 * S);                                    /* nothing counts in a pause */
     CHECK(!vl_over(&s, t + 60 * S - 1) && vl_over(&s, t + 60 * S) && !vl_paused(&s) && s.dark && !vl_over(&s, t + 61 * S));
@@ -87,9 +93,9 @@ int main(void)
         now = s.until; CHECK(vl_over(&s, now));
     }
     CHECK(!vl_waited(&s, now, 900, 1, 1, 0u) && !s.dark);                                /* one in time: the words go */
-    CHECK(late(&s, 8, 16700) == 1 && s.until - now == 240 * S);                          /* ... in time for less than a minute: the long pause stays */
-    now = s.until; vl_over(&s, now); vl_waited(&s, now, 900, 1, 1, 0u); now += 60 * S;
-    CHECK(late(&s, 8, 16700) == 1 && s.until - now == 60 * S);                           /* for a minute: from the first one again */
+    now += 9 * S; CHECK(late(&s, 8, 16700) == 1 && s.until - now == 240 * S);            /* ... in time for less than 10 s: the long pause stays */
+    now = s.until; vl_over(&s, now); vl_waited(&s, now, 900, 1, 1, 0u); now += 10 * S;
+    CHECK(late(&s, 8, 16700) == 1 && s.until - now == 1 * S && !s.dark);                 /* for longer: from the first one again */
     s = (VoLetgo){ 0 };
     for (int i = 0; i < 1000; i++) { CHECK(!late(&s, 7, 16700)); vl_waited(&s, now, 5000, 1, 1, 0u); }   /* never eight in a row */
     s = (VoLetgo){ 0 };
@@ -118,9 +124,82 @@ def rule():
     check(r.returncode == 0, "the rule: " + r.stdout.strip())
 
 
+def letgo(exe):
+    for hz in (60, 120):
+        for nbuf, depth, cpu, gpu, lim, _ in GAMES:
+            t = load(1500, cpu, gpu)
+            kw = dict(depth=depth, limit_us=lim, nbuf=nbuf)
+            alone, r = play(exe, hz, t, fg=0, **kw), play(exe, hz, t, **kw)
+            what = f"{hz} Hz, {nbuf} buffers, {depth} ahead, CPU {cpu / 1000:.0f} GPU {gpu / 1000:.0f} limit {lim / 1000:.0f}"
+            if not r.end["miss"]:
+                check(rate(r, hz)[1] > 29 and not r.end["letgo"], what + ": pairs reach the screen, nothing is let go")
+                continue
+            a, (b, mids) = rate(alone, hz)[0], rate(r, hz)
+            check(b > a - 0.5 and not mids, f"{what}: {b:.1f} fps, {a:.1f} without us")
+            check(r.end["letgo"] <= 3 and r.end["miss"] == 8 * r.end["letgo"], f"{what}: {r.end['miss']} frames were tried, {r.end['letgo']} pauses")
+    # a second, a minute, two, four: rows at 0, 2, 62 and 183 s; and the flip rate the game asked for (1: 30 a second) in the long ones, 0 while pairs are tried
+    t = load(30 * 200, 8000, 22000)
+    r = play(exe, 60, t, depth=2, limit_us=33366, nbuf=2, game_rate=1)
+    check(r.end["letgo"] == 4 and r.end["miss"] == 32, f"200 s: {r.end['letgo']} pauses, {r.end['miss']} frames tried")
+    own = [g[5] for g in r.game]
+    turns = [round((r.game[i][1] - r.game[0][1]) / 1e6) for i in range(1, len(own)) if own[i] != own[i - 1]]
+    check(set(own) == {0, 1} and own[0] == 0 and own[-1] == 1 and len(turns) == 5, f"VideoOut's flip rate changed at {turns} s")
+    check(all(abs(a - b) <= 2 for a, b in zip(turns, (2, 62, 63, 183, 184))), "tried again after a second, 60 s, then after 120 s")
+    # a frame takes the GPU 45 ms now and then. With two buffers that begins the circle in a game whose pairs are in time otherwise: a second without them ends it
+    for nbuf, every, least in ((2, 150, 26), (3, 150, 28), (3, 30, 27)):
+        t = [(c, 45000 if i % every == every - 1 else g) for i, (c, g) in enumerate(load(3000, 8000, 14000))]
+        r = play(exe, 60, t, depth=2, limit_us=33366, nbuf=nbuf)
+        own, mids = rate(r, 60)
+        check(r.end["miss"] >= 3000 // every - 1 and own > 29.5 and mids > least and (nbuf == 2 or not r.end["letgo"]),
+              f"{nbuf} buffers, one frame of {every} is long: {r.end['miss']} late, {r.end['letgo']} pauses, {own:.1f} + {mids:.1f} a second")
+    # pairs that are ready for their flip: never a pause, whatever the load of the game
+    for hz, nbuf, depth, (cpu, gpu, lim) in ((h, n, d, g) for h in (60, 120) for n in (2, 3) for d in (1, 2) for g in ((8000, 3000, 33366), (8000, 14000, 33366), (8000, 22000, 33366))):
+        r = play(exe, hz, load(600, cpu, gpu), depth=depth, limit_us=lim, nbuf=nbuf)
+        if not r.end["miss"]:
+            own, mids = rate(r, hz)
+            check(not r.end["letgo"] and mids > own - 0.5 > 24, f"{hz} Hz, {nbuf} buffers, {depth} ahead, GPU {gpu / 1000:.0f}: {own:.0f} + {mids:.0f} a second")
+
+
+WORDS = r"""
+#include <stdio.h>
+#include <string.h>
+#include "vcfg_session.h"
+#define LR_CORE_ONLY
+#include "opt_status.h"
+#include "fg_state.h"
+#include "last_run.h"
+int main(void)
+{
+    OptState s; char d[128];
+    memset(&s, 0, sizeof(s));
+    s.framegen = s.started = s.mode8 = s.canvas_mode = s.fg_path = 1; s.nmid = 1; s.out_hz = 60; s.vo_late = 1;
+    opt_row_detail(d, sizeof(d), OPT_ROW_FG, opt_fg(&s));
+    printf("%s|%s|%s|", d, lr_why_word(opt_fg(&s).why), opt_fg_word(&s, opt_fg(&s)));
+    FgsGate g = { 0, 0, 1, 0, 8, 1, 1, 1, 1, 1, 1, 1, 1 };
+    printf("%s|", fgs_why_name(fgs_gate_why(&g)));
+    g.vout_late = 0; printf("%s|", fgs_why_name(fgs_gate_why(&g)));
+    s.vo_late = 0; printf("%d\n", opt_fg(&s).st == OPT_ACTIVE);
+    return 0;
+}
+"""
+
+
+def words():
+    with tempfile.TemporaryDirectory() as d:
+        c, exe = pathlib.Path(d, "w.c"), pathlib.Path(d, "w.exe")
+        c.write_text(WORDS, encoding="utf-8")
+        inc = [f"-I{ROOT / x}" for x in ("classic/source", "overlay")]
+        subprocess.run(host_cc.cmd("-O1", "-w", *inc, str(c), "-o", str(exe), posix=True), check=True)
+        out = subprocess.run([str(exe)], capture_output=True, text=True, check=True).stdout.strip().split("|")
+    check(out == ["FG: paused, frames come too late here", "late", "fg paused", "vout_late", "fg60_hold", "1"], "the words: " + " | ".join(out))
+    check(len(out[0]) <= 38, "they fit the menu's line")
+
+
 if __name__ == "__main__":
     rule()
     exe = rig.build()
     counter(exe)
+    letgo(exe)
+    words()
     print("FAILED: %d" % bad if bad else "PASS test_vout_letgo")
     sys.exit(bad != 0)
