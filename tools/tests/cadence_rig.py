@@ -352,6 +352,7 @@ typedef struct { int busy; } Scr;
 static Scr s_flip_scr[4];
 static int fg_submit_try_enter(int a, int b) { (void)a; (void)b; g_fg_submitting++; return 1; }
 static void fg_submit_leave(void) { g_fg_submitting--; }
+static int spare_enter(void) { return 1; }   // spare.h, its own test
 static void pyr_cache_invalidate(void) {}
 static void lat_fifo_push(uint32_t b, int64_t a, uint64_t t, uint64_t s, uint64_t p) { (void)b; (void)a; (void)t; (void)s; (void)p; }
 static void rec_shift_note_event(const char *w) { (void)w; }
@@ -390,6 +391,9 @@ static int g_vt_hooked; static uint32_t g_vt_n;
 #define VT_N 1u
 static void vt_dump(void) {}
 static int vout_gpu_flip_title(void) { return 0; }
+#ifndef STAGE
+#define STAGE(...) ((void)0)
+#endif
 static void vout_prepare_flip_tail(uint32_t *t) { (void)t; }
 static int32_t vout_submit_and_flip(uint32_t *m, uint32_t n, int32_t h, uint32_t i, uint32_t mode, int64_t a)
 { (void)m; (void)n; (void)h; (void)i; (void)mode; (void)a; return -1; }

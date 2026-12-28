@@ -76,6 +76,9 @@ HARNESS = r"""
 #define off_t int64_t   /* 32 bits on Windows */
 #include "title_families.h"
 #define ASSERT(c) do { if (!(c)) { printf("ASSERT FAILED line %d: %s\n", __LINE__, #c); exit(1); } } while (0)
+#define SPARE_GAME_MEM(phys, len) ((void)0)
+#define SPARE_GAME_REL(phys, len) ((void)0)
+#define SPARE_CALL(ours) ((void)0)
 #define SHAVE_MAX 512
 static char g_title_id[16] = "CUSA00000";
 static struct { int audio_fix; } g_cfg;

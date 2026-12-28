@@ -132,6 +132,12 @@ FN_VOUT_FG_CTX_INIT = f"static void sim_vout_fg_ctx_init(uint32_t handle, int fr
 HARNESS_C = f"""
 #include <stdint.h>
 #include <stddef.h>
+static int spare_enter(void) {{ return 1; }}
+static void spare_left(void) {{}}
+static void spare_closed(int32_t h) {{ (void)h; }}
+static void spare_busy(int on) {{ (void)on; }}
+static void spare_seen(void) {{}}
+static int spare_held(void) {{ return 0; }}
 
 typedef int64_t off_t;
 typedef struct {{ void *FunctionPtr; }} Detour;

@@ -200,7 +200,7 @@ def states(lines: list[str]) -> list[str]:
 
 
 ALL_KEYS = ("load_gate+np_slim+ring_auto+scan_tail+sysflex_probe+sysflex+early_first+gf_ladder+res_plan+"
-            "load_pause+pool_log+np720+valve_flex+gov_depth+flip64+post_only+two_canvas+lock_rate+post_budget+late_tail+fade_hi")
+            "load_pause+pool_log+np720+valve_flex+gov_depth+flip64+post_only+two_canvas+lock_rate+spare+tail_arena+post_budget+late_tail+fade_hi")
 
 
 @unittest.skipUnless(cc(), "no host C compiler")
@@ -385,11 +385,11 @@ class TestBetaHealRuns(unittest.TestCase):
     memset(&s, 0, sizeof(s));
     s.exp = 1; s.run = 1; s.steady = 1; s.stall = 1; s.early = 3; s.off = 2; s.crash_sec = 4503601362037587LL;
     snprintf(s.keys, sizeof(s.keys), "%s", "load_gate+np_slim+ring_auto+scan_tail+sysflex_probe+sysflex+early_first+"
-             "gf_ladder+res_plan+load_pause+pool_log+np720+valve_flex+gov_depth+flip64+post_only+two_canvas+lock_rate+post_budget+late_tail+fade_hi");
-    char t[384];
+             "gf_ladder+res_plan+load_pause+pool_log+np720+valve_flex+gov_depth+flip64+post_only+two_canvas+lock_rate+spare+tail_arena+post_budget+late_tail+fade_hi");
+    char t[BETA_EXP_TEXT_CAP];
     int n = beta_exp_format(t, sizeof(t), &s, "CUSA00512");
     beta_exp_parse(t, &r);
-    printf("RT %d %d %d %d %d %d %lld %d\n", r.exp, r.run, r.steady, r.stall, r.early, r.off, r.crash_sec, n < 384 && !strcmp(r.keys, s.keys));
+    printf("RT %d %d %d %d %d %d %lld %d\n", r.exp, r.run, r.steady, r.stall, r.early, r.off, r.crash_sec, n < (int)sizeof(t) && !strcmp(r.keys, s.keys));
     beta_exp_parse("exp = 1\r\nrun = 0\r\nkeys = a+b\r\n", &r);
     printf("CRLF %d %d %s\n", r.exp, r.run, r.keys);
     beta_exp_parse(NULL, &r);

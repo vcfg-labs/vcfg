@@ -652,12 +652,17 @@ def test_base_invariance_static_audit() -> None:
 
     # 2. Every prodiag_* runtime call in main.c and gv.c must be guarded by g_is_neo > 0 / g_gv_neo > 0
     main_lines = MAIN_C.splitlines()
-    for fn in ("prodiag_log_reg(", "prodiag_log_frame120(", "prodiag_wd_poll(", "prodiag_wd_note_submit(", "pro_fps_record(", "pro_try_read_flag("):
+    for fn in ("prodiag_log_reg(", "prodiag_log_frame120(", "prodiag_wd_look(", "prodiag_wd_note_submit(", "pro_fps_record(", "pro_try_read_flag("):
         hits = [(idx, ln) for idx, ln in enumerate(main_lines) if fn in ln and not ln.strip().startswith("static ")]
         assert hits, f"missing call to {fn} in main.c"
         for idx, ln in hits:
             ctx = "\n".join(main_lines[max(0, idx - 8):idx + 1])
             assert "g_is_neo > 0" in ctx, f"un-guarded {fn} at main.c:{idx + 1}:\n{ctx}"
+
+    # the poll has one caller, prodiag_wd_look(), whose own calls are checked above
+    polls = [idx for idx, ln in enumerate(main_lines) if "prodiag_wd_poll(" in ln and not ln.strip().startswith("static ")]
+    look = next(idx for idx, ln in enumerate(main_lines) if ln.startswith("static void prodiag_wd_look("))
+    assert len(polls) == 1 and look < polls[0] < main_lines.index("}", look), "prodiag_wd_poll( is called outside prodiag_wd_look()"
 
     gv_hits = [ln for ln in GV_C.splitlines() if "gv_prodiag_scan_log(" in ln and not ln.strip().startswith("static ")]
     assert gv_hits, "missing call to gv_prodiag_scan_log in gv.c"

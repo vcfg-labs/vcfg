@@ -505,7 +505,7 @@ static struct { int fg_path, manual_mode, shave_mode, reg_mode, present_copy, pr
 static int g_is_neo, g_bench_enabled, g_safe, g_safe_never, g_vq_on, g_canvas_mode, g_auto_canvas = 1, g_auto_route, g_cls_auto;
 static int g_ss_enabled, g_ss_prev_fail, g_ss_prev_took, g_ss_memo_boot, g_ss_miss_new, g_ss_load_measured;
 static size_t g_ss_load_free_2m;
-static int g_pro_try, g_pro_try_active, g_pro_try_strike_armed, g_pro_cv_try, g_pro_auto, g_pro_cv_struck, g_pro_cls, g_pro_cls_off;
+static int g_pro_try, g_pro_try_active, g_pro_try_strike_armed, g_pro_cv_try, g_pro_auto, g_pro_res_cls, g_pro_cv_struck, g_pro_cls, g_pro_cls_off;
 static const char *g_pro_cls_why, *g_pro_strike_kind;
 static struct { int x; } g_pro_wd;
 static uint64_t g_pro_wd_last_mid_va; static int g_pro_wd_last_slot, g_pro_wd_last_seq, g_pro_wd_last_bytes, g_pro_wd_pend_seq;
@@ -575,7 +575,7 @@ static void boot(void)
     int pro_cv_struck = get(LOG_DIR "/pro_try-%s.strike") != NULL, pro_cls_struck = get(LOG_DIR "/pro_cls-%s.strike") != NULL;
     boot_log[0] = 0; done = forced = 0; np_reset_state(); g_memo_retry = g_np_retry = g_memo_busy_try = g_safe_active = 0;
     g_canvas_mode = g_safe = g_ladder_canvas_boot = g_ladder_classic_boot = g_ladder_memo_boot = g_ladder_wrote_memo = 0;
-    g_pro_try = g_pro_cv_try = g_pro_auto = g_pro_cls = g_pro_cls_off = 0; g_ladder_memo_line[0] = g_cv_fail_tag[0] = 0;
+    g_pro_try = g_pro_cv_try = g_pro_auto = g_pro_res_cls = g_pro_cls = g_pro_cls_off = 0; g_ladder_memo_line[0] = g_cv_fail_tag[0] = 0;
     g_pro_cls_why = 0; g_pro_strike_kind = "pro_try";
 @BLOCK@
     if (g_canvas_mode) g_safe = 1;

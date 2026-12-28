@@ -148,6 +148,9 @@ HOOKS_VQUERY = extract_between(
 HARNESS_C = r"""
 #include <stdint.h>
 #include <stddef.h>
+static int spare_enter(void) { return 1; }
+static void spare_left(void) {}
+static void spare_closed(int32_t h) { (void)h; }
 
 typedef int64_t off_t;
 typedef struct { void *FunctionPtr; } Detour;

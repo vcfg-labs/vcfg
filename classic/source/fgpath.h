@@ -17,7 +17,8 @@
 // by itself"): fgp_pro_start below. AUTO = the canvas try first (prodiag.h pro_gate, 1080p SDR), classic 2.36 when
 // the canvas could not serve the title before (its strike pro_try-<title>.strike, or classic-<title>.auto written by
 // a canvas refusal / the busy or late LOWMEM rules), FG off when classic failed too (pro_cls-<title>.strike).
-// NEW = the canvas try only (a struck title is refused, paused). CLASSIC = classic 2.36 (FG off after its strike).
+// NEW = the canvas try only (a struck title is refused, paused); on a Pro a picture above 1080p goes to classic 2.36 at
+// RegisterBuffers unless classic has failed here (prodiag.h pro_res_to_classic). CLASSIC = classic 2.36 (FG off after its strike).
 #pragma once
 
 enum { FGP_AUTO = 0, FGP_NEW = 1, FGP_CLASSIC = 2 };

@@ -233,6 +233,7 @@ static inline int cusa10249_audio_fix(void) {{
 static void cusa10249_apply_deferred_tail_if_needed(void) {{}}
 static void bw_start(void) {{}}
 static void psp_note(int32_t h, int32_t n, const VoAttr *a) {{ (void)h; (void)n; (void)a; }}
+static int spare_rereg(void) {{ return 1; }} static void spare_reg_end(int *on) {{ (void)on; }}
 static void ups_front_register(int32_t h, int32_t s, void *const **a, int32_t n, const VoAttr **at) {{ (void)h; (void)s; (void)a; (void)n; (void)at; }}   // upscale.h, flag off
 #define vo_register_raw(h, s, a, n, at) HOOK_CONTINUE(sceVideoOutRegisterBuffers, int32_t (*)(int32_t, int32_t, void *const *, int32_t, const VoAttr *), h, s, a, n, at)   // upscale.h, nothing shared: straight on
 #define rm_answer(rc, a) ((void)(rc), (void)(a))
