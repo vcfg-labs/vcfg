@@ -10,14 +10,24 @@
 //  - Frame n shows the time frame n - lag began. A game with a render thread is one frame behind (lag 1). It is measured: on the
 //    beat the intervals are 1 : 2, and the picture changes by as much as its own interval is long (f60_motion).
 //  - A frame is due `lat` after its time. lat is what the slowest frames of the last seconds needed (f60_need), so nothing is accumulated.
-//  - The free way runs only while it brings more than today's 30 + 30 (f60_regime): a game with a 30 fps limiter of its own never
-//    enters it, one that cannot make 31.5 fps goes back.
+//  - The free way runs only while it brings more than today's 30 + 30 (f60_regime): a game that cannot make 31.5 fps goes back.
+//  - When it starts is a measure first (f60_own): what a frame of the game takes, less the waits that are there only because of the
+//    pairs. It can be wrong both ways: a game may wait for a buffer of its own on the display, where nobody sees it, and the hold of
+//    the pairs may hide a limiter of 30 fps. So every start is a try. It is judged when the queue the pairs have left is used up, and
+//    one that brought no frames makes the next one rare (f60_left).
 #define F60_RING    16u
 #define F60_SPARE   2000        // us the slowest frame is finished before its refresh
 #define F60_SPAN    64u         // frames; the slowest of the last one to two spans counts
 #define F60_GAP     250000u     // us between two frames: the game has stood still, or was away; f60_need takes a shorter hitch
 #define F60_MOVES   .02f        // change of the picture (canvas_live.h, luminance distance) that says the camera moves
+#define F60_ROOM    24u         // frames in a row with room under the pairs, then it is tried
+#define F60_BLIND   120u        // the same when its own time is not known, or it is lighter than all scenes that were tried in vain: 4 s, no cut or hitch lasts so long
+#define F60_DEEP    3u          // flips waiting at the hand-over: where the pacer holds the game it leaves 2 (console logs, 85 % of the time), with 3 the display holds it
+#define F60_VAIN    3u          // tries in a row that brought no frames: a limiter, or a game that cannot. No more of them by time
+#define F60_PROOF   120u        // frames faster than the pairs: the game has shown that it can
+#define F60_MINUTE  60000000ull // us; as for multiplier Auto: what lasted so long was right
 enum { F60_OFF = 0, F60_BEAT = 1, F60_LOOSE = 2 };   // the switch: 2 = the start of the game's frames is never moved
+enum { F60_GO = 0, F60_SOON, F60_SLOW, F60_HIDDEN, F60_PAUSE, F60_NEVER };   // why the pairs run (f60_said)
 typedef struct {
     uint64_t start[F60_RING];        // when frame n of the game began (n mod 16), us; 0 = not known
     int64_t lat;                     // a frame's time -> its refresh, us; 0 = start
@@ -27,11 +37,26 @@ typedef struct {
     uint32_t lag, known;             // see above; known: 1 measured, 2 the engine averages its clock: no beat helps
     float xy[3], yy[3], xx, last_m;  // the measurement for lag 0, 1, 2
     uint32_t last_seq;
-    int on;                          // the free way runs
-    uint32_t own_us, per_us, row;    // the game's own time per frame while it is held; its time per frame on the free way
-    uint32_t good, back;             // frames that were faster than the pairs of today since it was entered; tries in vain in a row
+    int on, fresh, quick;            // the free way runs; lat is still what the pairs left; and is given back quickly
+    uint32_t own_us, per_us, row;    // the game's time per frame without what the plugin held it; from frame to frame; frames in a row that ask for the other way
+    uint32_t good, back;             // frames that were faster than the pairs of today since it was entered; averaged clocks found in a row
     uint64_t next_us, seen_us;       // not entered before; the last frame
+    uint32_t gpu_us, wait_us, est_us;   // f60_own: from the submit to the finished pair, the canvas's wait in it, and what comes of it
+    uint32_t slow, hid, light;       // frames in a row without room; held by the display; lighter than the scene of the last try in vain
+    uint32_t from_us, tried_us, busy_us, free_us;   // own_us, est_us and gpu_us when it was entered; own_us when it was left
+    int blind;                       // it was entered without knowing the game's time
+    uint32_t brief, vain;            // stays in a row under a minute; tries in a row that brought nothing
+    uint32_t lim_us, lim_gpu;        // a scene of at most this est_us or gpu_us is lighter than all of theirs
+    uint32_t blinds;                 // vain for the blind ones
+    uint64_t on_us, off_us, blind_us, load_us;   // entered; left; no blind try before; no loading asks again before
+    int why;                         // F60_GO ..
 } Free60;
+typedef struct {                     // one real frame
+    uint32_t dt_us, held_us;         // since the one before; how long the plugin held the game in it
+    uint32_t gpu_us, wait_us;        // the pairs of today: from the submit to the finished canvas (0: not known); of it the canvas waited for a buffer on screen
+    uint32_t queued, vb_us;          // flips waiting at the hand-over; the refresh
+    int inside;                      // the hook waits for the finished canvas itself (VideoOut's own flips)
+} F60Own;
 typedef struct {
     uint64_t now, real, done;        // now; the refresh that shows the frame before, and when the GPU was through with it (0 = not known)
     uint32_t vb_us, ready[2];        // submit -> finished for a frame without / with a generated one
@@ -39,12 +64,14 @@ typedef struct {
 
 static inline uint64_t f60_start(const Free60 *f, uint32_t n) { return f->start[n % F60_RING]; }
 static inline void f60_fresh(Free60 *f) { f->lat = 0; for (int i = 0; i < 2; i++) f->most[i] = 0; f->span = 0u; }
-// Another setting: what was found out counts no more, and the free way may be tried at once.
+// Another setting: what the tries have found out counts no more, and the free way may be tried at once. Another switch: neither does the clock.
+static inline void f60_forget(Free60 *f) { f->brief = f->vain = f->blinds = f->lim_us = f->lim_gpu = 0u; f->next_us = f->blind_us = f->load_us = 0; }
 static inline void f60_again(Free60 *f)
 {
     for (int h = 0; h < 3; h++) f->xy[h] = f->yy[h] = 0.f;
     f->xx = 0.f;
-    f->known = f->back = 0u; f->next_us = 0;
+    f->known = f->back = 0u;
+    f60_forget(f);
     f60_fresh(f);
 }
 // The first refresh at or after t.
@@ -55,6 +82,8 @@ static inline uint64_t f60_refresh(uint64_t vblank, uint32_t vb_us, uint64_t t)
 }
 // The frame n - 1 took until `done`: what it needed from its time to its refresh. A gap of two wants its generated frame a refresh earlier.
 // One very slow frame (a load) counts for half a refresh only, a scene that has become slower gets there in a few frames.
+// The start: the pairs leave up to 5 flips in the queue, and a game with three buffers gets none of them back before it is shown. So it goes on making
+// 30 (console, 2026-12-28: a menu of 60 fps took 14 s to get there, a scene was given up after 2 s). That queue goes four times as fast, a refresh a second.
 static inline void f60_need(Free60 *f, uint32_t n, uint64_t done, uint32_t vb_us)
 {
     if (f->over) { f->over--; return; }
@@ -62,9 +91,10 @@ static inline void f60_need(Free60 *f, uint32_t n, uint64_t done, uint32_t vb_us
     if (!f->lat || !done || !c || !p || done < c || c < p) return;
     int64_t need = (int64_t)(done - c) + F60_SPARE + (f->m || c - p > vb_us + vb_us / 4u ? vb_us : 0u);
     if (need > f->lat + vb_us / 2u) need = f->lat + vb_us / 2u;
-    if (++f->span > F60_SPAN) { f->span = 1u; f->most[1] = f->most[0]; f->most[0] = 0; }
+    if (++f->span > (f->quick ? F60_SPAN / 4u : F60_SPAN)) { f->span = 1u; f->most[1] = f->most[0]; f->most[0] = 0; }
     if (need > f->most[0]) f->most[0] = need;
-    int64_t most = f->most[0] > f->most[1] ? f->most[0] : f->most[1], up = vb_us / 8u, down = vb_us / 128u;
+    int64_t most = f->most[0] > f->most[1] ? f->most[0] : f->most[1], up = vb_us / 8u, down = vb_us / (f->quick ? 32u : 128u);
+    if (f->most[1] && most >= f->lat - down) f->fresh = f->quick = 0;
     if (f->most[1] || most > f->lat) f->lat += most > f->lat + up ? up : most < f->lat - down ? -down : most - f->lat;
 }
 // Frame n was handed over: 1 = a generated frame goes in front of it, 0 = it comes right after the one before.
@@ -121,34 +151,102 @@ static inline int f60_motion(Free60 *f, uint32_t n, float m)
     if (f->lag != was_lag) f60_fresh(f);
     return f->lag != was_lag || f->known != was;                         // something to say in the log
 }
-// Once per real frame: dt since the frame before, held: how long the plugin held the game in it. Returns 1 while the game runs free.
-static inline int f60_regime(Free60 *f, uint64_t now, uint32_t dt_us, uint32_t held_us, uint32_t vb_us)
+// What a frame of the game takes without the pairs, as multiplier Auto measures it (auto_mult.h): the longer one of its way from the release to the
+// next frame, less the canvas's wait for a buffer when it waits for the GPU, and of the GPU's part.
+static inline void f60_own(Free60 *f, const F60Own *in)
 {
+    uint32_t own = in->dt_us > in->held_us ? in->dt_us - in->held_us : 0u;
+    f->own_us = f->own_us ? (f->own_us * 7u + own) / 8u : own;
+    f->per_us = f->per_us ? (f->per_us * 15u + in->dt_us) / 16u : in->dt_us;
+    f->wait_us = (f->wait_us * 7u + in->wait_us) / 8u;
+    if (in->gpu_us) f->gpu_us = f->gpu_us ? (f->gpu_us * 31u + in->gpu_us) / 32u : in->gpu_us;   // slow: near the limit it swings between 10 and 30 ms
+    uint32_t gpu = f->gpu_us > f->wait_us ? f->gpu_us - f->wait_us : 0u;
+    int full = f->gpu_us && (in->inside || f->gpu_us * 8u >= f->own_us * 7u);   // the frame waits for the GPU: the canvas's wait is in its time too
+    f->est_us = full && f->own_us > f->wait_us ? f->own_us - f->wait_us : f->own_us;
+    if (gpu > f->est_us) f->est_us = gpu;
+}
+// The free way ends. When may it be tried again?
+//  * It had worked: at once after a minute or more. After less (a scene at the limit) in 20 s, 40 s .. 160 s, or as soon as the measure sees a slow
+//    scene, a film or a loading: then it is right about the next one too.
+//  * It brought no frames: in 20 s, then in 2 minutes, then no more by time. Only when the scene has become lighter, by what was missing
+//    and an eighth, which is how much the measure swings; and behind a loading, once in 8 minutes.
+static inline uint64_t f60_pause(uint64_t now, uint32_t vain) { return vain >= F60_VAIN ? ~0ull : now + (vain == 1u ? F60_MINUTE / 3u : 2u * F60_MINUTE); }
+static inline void f60_left(Free60 *f, uint64_t now, uint32_t vb_us)
+{
+    uint32_t want = 2u * vb_us - vb_us / 8u, miss = f->per_us > want ? f->per_us - want : 0u;
+    uint64_t stay = now - f->on_us;
+    f->on = f->fresh = f->quick = 0; f->free_us = f->own_us; f->own_us = f->gpu_us = f->row = f->slow = f->hid = f->light = 0u;
+    f->off_us = now; f->why = F60_PAUSE;
+    if (f->known == 2u) f->next_us = now + (30000000ull << (f->back < 4u ? ++f->back : 4u));   // 1 .. 8 minutes
+    else if (f->good == F60_PROOF) {
+        uint32_t brief = stay >= F60_MINUTE ? 0u : f->brief < 4u ? f->brief + 1u : 4u;
+        f60_forget(f);
+        f->brief = brief;
+        f->next_us = f->brief && f->per_us < 2u * vb_us + vb_us / 8u ? now + (10000000ull << f->brief) : 0ull;   // slower than the pairs: seen here already
+    } else if (f->blind) f->blind_us = f60_pause(now, ++f->blinds);
+    else {
+        f->next_us = f60_pause(now, ++f->vain);
+        uint32_t t = f->tried_us - f->tried_us / 8u, g = f->busy_us - f->busy_us / 8u;
+        t = t > miss ? t - miss : 0u; g = g > miss ? g - miss : 0u;
+        f->lim_us = f->vain > 1u && f->lim_us < t ? f->lim_us : t;      // lighter than every scene that was tried
+        f->lim_gpu = f->vain > 1u && f->lim_gpu < g ? f->lim_gpu : g;
+    }
+}
+// Once per real frame. Returns 1 while the game runs free.
+static inline int f60_regime(Free60 *f, uint64_t now, const F60Own *in)
+{
+    const uint32_t vb_us = in->vb_us, pair = 2u * vb_us;
     uint64_t gap = now - f->seen_us;
     f->seen_us = now;
     if (gap > F60_GAP) {   // a pause, a loading, the menu of the console: as the first start. By the time it runs again every start[] is a new one
-        f->on = 0; f->own_us = f->row = 0u;
-        if (f->known != 2u || f->back < 2u) f->next_us = 0;            // a clock that was found averaged twice is the engine's own
+        if (f->on) f->free_us = f->own_us;
+        f->on = f->fresh = f->quick = 0; f->own_us = f->per_us = f->row = f->slow = f->hid = f->light = 0u; f->why = F60_SOON;
+        const int never = f->vain >= F60_VAIN || f->blinds >= F60_VAIN, again = now >= f->load_us;
+        if (never && again) f->load_us = now + 8u * F60_MINUTE;        // so many tries in vain: a loading asks again, but once in 8 minutes
+        if (f->known == 2u ? f->back < 2u : f->vain < F60_VAIN || again) f->next_us = 0;   // a clock that was found averaged twice is the engine's own
+        if (f->blinds < F60_VAIN || again) f->blind_us = 0;
         return 0;
     }
     if (gap > 4u * vb_us) f->over = f->lag + 2u;
     if (!f->on) {
-        uint32_t own = dt_us > held_us ? dt_us - held_us : 0u;
-        f->own_us = f->own_us ? (f->own_us * 7u + own) / 8u : own;
-        f->row = f->own_us + vb_us / 8u < 2u * vb_us ? f->row + 1u : 0u;    // 2 ms of room under the pairs of today
-        if (f->row < 24u || now < f->next_us) return 0;
+        f60_own(f, in);
+        int room = f->est_us + vb_us / 8u < pair, blind;               // 2 ms of room under the pairs of today
+        f->row = room ? f->row + 1u : 0u;
+        f->slow = room ? 0u : f->slow + 1u;
+        f->hid = !room && in->queued >= F60_DEEP && f->per_us < pair + vb_us / 32u ? f->hid + 1u : 0u;   // it keeps the rate of the pairs, and is ahead of them
+        f->light = room && f->vain && (f->est_us <= f->lim_us || f->gpu_us <= f->lim_gpu) ? f->light + 1u : 0u;
+        if (f->slow == F60_ROOM && f->known != 2u && !f->vain) f->next_us = 0;   // the measure sees this scene: what it says about the next one counts
+        blind = f->hid >= F60_BLIND && f->known != 2u && !f->vain;
+        if (f->row < F60_ROOM && !blind) { f->why = room ? F60_SOON : f->hid ? F60_HIDDEN : F60_SLOW; return 0; }
+        if (now < (blind ? f->blind_us : f->next_us) && (blind || f->light < F60_BLIND || now - f->off_us < F60_MINUTE / 3u)) {
+            f->why = (blind ? f->blinds : f->vain) >= F60_VAIN ? F60_NEVER : F60_PAUSE;
+            return 0;
+        }
         if (f->known == 2u) { uint32_t b = f->back; f60_again(f); f->back = b; }   // measured again
-        f->on = 1; f->per_us = f->row = f->good = 0u;
+        f->on = f->fresh = 1; f->blind = blind; f->on_us = now; f->why = F60_GO;
+        f->from_us = f->own_us; f->tried_us = f->est_us; f->busy_us = f->gpu_us;
+        f->own_us = f->per_us = f->row = f->good = 0u;
         f60_fresh(f);
         return 1;
     }
-    f->per_us = f->per_us ? (f->per_us * 15u + dt_us) / 16u : dt_us;
-    f->row = f->per_us > 2u * vb_us - vb_us / 10u || f->known == 2u ? f->row + 1u : 0u;   // under 31.5 fps: nothing won
-    f->good += !f->row && f->good < 2u * 60u;
+    uint32_t own = in->dt_us > in->held_us ? in->dt_us - in->held_us : 0u, fast = pair - vb_us / 10u;   // 31.5 fps: under it nothing is won
+    f->own_us = f->own_us ? (f->own_us * 7u + own) / 8u : own;
+    f->per_us = f->per_us ? (f->per_us * 15u + in->dt_us) / 16u : in->dt_us;
+    int waits = f->blind || f->own_us > f->from_us + vb_us / 8u;       // longer than under the pairs: that is no work of its own, the queue holds it
+    f->good += f->per_us <= fast && f->good < F60_PROOF;
+    f->quick = f->fresh && (waits || f->per_us <= fast);
+    // A game that has shown its speed stays down to 30.4 fps: its pictures are at least as even as in the pairs there, and going to and fro is what is seen.
+    // Not lower: at 30 a film or a menu with a limiter begins, and that fits the pairs better than the beat
+    f->row = f->per_us > (f->good == F60_PROOF ? pair - vb_us / 32u : fast) || f->known == 2u ? f->row + 1u : 0u;
+    if (f->fresh && waits && f->known != 2u && now - f->on_us < 10000000ull) f->row = 0u;   // judged when that queue is gone, 5 flips are 4 s
     if (f->row < 60u) return 1;
-    if (f->known == 2u) f->next_us = now + (30000000ull << (f->back < 4u ? ++f->back : 4u));   // 1 .. 8 minutes
-    else if (f->good == 2u * 60u) { f->back = 0u; f->next_us = 0; }     // it had worked: another scene now, a film, a loading
-    else f->next_us = now + (10000000ull << (f->back = f->back ? 2u : 1u));   // tried in vain: 20 s, 40 s
-    f->on = 0; f->own_us = f->row = 0u;
+    f60_left(f, now, vb_us);
     return 0;
+}
+// The verdict for the log.
+static inline const char *f60_said(const Free60 *f)
+{
+    static const char *const say[] = { "free", "soon free", "as slow as its pairs", "held by the display, its own time is not known",
+                                       "a pause after the last try", "no more tries, the last ones brought no frames" };
+    return say[f->why];
 }

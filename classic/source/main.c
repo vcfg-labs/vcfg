@@ -12200,6 +12200,7 @@ static uint32_t g_f60_seq;                                 // the last frame tha
 static uint64_t g_f60_lock;                                // the player's lock under it (fps_lock_due)
 static uint32_t g_f60_gens;                                // generated frames sent
 static volatile uint32_t g_f60_kinds;                      // the last flips, newest in bit 0: 1 = a generated frame
+static int g_f60_time;                                     // this frame gets a pair of today, and the time of it is asked for. 0 while the switch is off
 static int32_t free60_pending(int32_t p, int gen_shown)    // two_buffer_test.h: how many of p waiting flips are the game's; -1: pairs of today
 {
     if (!__atomic_load_n(&cv_fill60, __ATOMIC_RELAXED)) return -1;
@@ -12214,11 +12215,35 @@ static void free60_start(uint32_t seq)                     // both hooks, before
     g_f60.on = 0; cv_fill60 = cv_keep_only = 0u;
     __atomic_store_n(&g_f60_real_x10, 0u, __ATOMIC_RELAXED);
 }
+// Why it cannot run at all: free60_run() in words, 0 = it can.
+static const char *free60_not(void)
+{
+    if (g_submit_free > 1) return "nothing of ours holds this game (submit_hold)";
+    if (!g_canvas_mode) return "not the canvas";
+    if (player_lock() <= 30) return "the player's lock asks for the pairs";
+    if (__atomic_load_n(&g_out_hz, __ATOMIC_RELAXED) >= 100) return "the output is faster than 60 Hz";
+    if (!g_cfg.framegen || g_fg_off || g_ov_only) return "generation is off";
+    if (g_nmid < 2) return "ONE buffer for generated frames, it takes two (no memory for more: MIDS LIVE)";
+    if (g_game_flip_rate > 0) return "the game asked VideoOut for 30";
+    return g_cv_lite == 2 || g_cv_lite == 4 ? "a canvas without a history of its own" : 0;
+}
+// Once in 10 s under the pairs: what was measured, and why they run.
+static void free60_say(uint64_t now, uint32_t queued)
+{
+    static uint64_t last;
+    if (!last) last = now - 8000000ull;                    // the first one 2 s after the start, there is something to say then
+    if (now - last < 10000000ull) return;
+    last = now;
+    const char *no = free60_not();
+    lg("FREE60: pairs, %s | %.1f ms a frame: its own %.1f, submit -> done %.1f with %.1f of waiting for a buffer = %.1f without the pairs | %u flips waiting | in vain %u + %u\n",
+       no ? no : f60_said(&g_f60), g_f60.per_us / 1000.0, g_f60.own_us / 1000.0, g_f60.gpu_us / 1000.0, g_f60.wait_us / 1000.0, g_f60.est_us / 1000.0,
+       queued, g_f60.vain, g_f60.blinds);
+}
 // One real frame, before its canvas is built: -1 = today's pair of two refreshes, else the generated frames in front of it, 0 or 1.
 // waited: as hfr_fifo_wait returns it, the canvas of the frame before is finished then.
 static int free60_frame(int32_t handle, uint32_t seq, uint32_t dt_us, uint32_t *waited)
 {
-    static int stuck, sw_was;                              // the canvas or the queue stood still: no more waiting until it moves again
+    static int stuck, sw_was, set_was;                     // the canvas or the queue stood still: no more waiting until it moves again
     static struct { uint64_t t; uint32_t n, gens; int64_t lat; } w;   // since the last log line; gens: g_f60_gens at its start
     const int sw = __atomic_load_n(&g_free60, __ATOMIC_RELAXED);
     uint32_t vb_us = vblank_period_us(), pend = 0u, r0, r1;
@@ -12226,16 +12251,37 @@ static int free60_frame(int32_t handle, uint32_t seq, uint32_t dt_us, uint32_t *
     int was = g_f60.on, can = free60_run();
     g_f60_seq = seq;
     if (sw != sw_was) { sw_was = sw; f60_again(&g_f60); }
+    if (sw && set_was != g_cfg.fps_lock + 1024 * g_cfg.render_mode) { set_was = g_cfg.fps_lock + 1024 * g_cfg.render_mode; f60_forget(&g_f60); }
     if (!can) g_f60.on = 0;
-    if (!can || !f60_regime(&g_f60, t0, dt_us, __atomic_load_n(&g_last_pace_us, __ATOMIC_RELAXED), vb_us)) {
-        if (was) { g_pair_next = 0ull; lg("FREE60: off, pairs of two refreshes (%u us per frame%s)\n", g_f60.per_us, g_f60.known == 2u ? ", the game averages its clock" : ""); }
+    F60Own own = { 0 };
+    g_f60_time = 0;
+    if (sw && free60_want()) {
+        VoFlipStatus fs;
+        memset(&fs, 0, sizeof(fs));
+        if (read_flip_status(handle, &fs) == 0 && fs.flipPendingNum > 0) own.queued = (uint32_t)fs.flipPendingNum;
+        own.dt_us = dt_us; own.held_us = __atomic_load_n(&g_last_pace_us, __ATOMIC_RELAXED); own.vb_us = vb_us;
+        own.gpu_us = __atomic_load_n(&g_cv_ready_us[1], __ATOMIC_ACQUIRE); own.wait_us = __atomic_load_n(&cv_lp_fence_us, __ATOMIC_RELAXED);
+        own.inside = g_vo_last_submit_enter_t > g_last_submit_enter_t;
+        if (!can) f60_own(&g_f60, &own);                   // for the log
+    }
+    if (!can || !f60_regime(&g_f60, t0, &own)) {
+        if (was) { g_pair_next = 0ull; lg("FREE60: off, pairs of two refreshes (%u us per frame%s) after %u ms, its own %u -> %u us, tries in vain %u + %u\n", g_f60.per_us, g_f60.known == 2u ? ", the game averages its clock" : "",
+                                          (uint32_t)((t0 - g_f60.on_us) / 1000u), g_f60.from_us, g_f60.free_us, g_f60.vain, g_f60.blinds); }
+        if (sw) {
+            g_f60_time = free60_want() && !g_submit_free && __atomic_load_n(&g_out_hz, __ATOMIC_RELAXED) < 100;
+            free60_say(t0, own.queued);
+        }
         cv_fill60 = cv_keep_only = 0u;
         __atomic_store_n(&g_f60_real_x10, 0u, __ATOMIC_RELAXED);
         w.n = 0u;
         return -1;
     }
     if (!was) __atomic_store_n(&g_f60_kinds, __atomic_load_n(&g_last_sub_mult, __ATOMIC_RELAXED) > 1u ? 0xAAAAAAAAu : 0u, __ATOMIC_RELAXED);   // what still waits are pairs of today
-    if (!was) { g_f60_lock = 0ull; lg("FREE60: on, the game keeps its own rate (%u us per frame of its own)\n", g_f60.own_us); }
+    if (!was) {
+        g_f60_lock = 0ull;
+        lg("FREE60: on, the game keeps its own rate (%u us per frame of its own%s; from release to frame %u, submit -> done %u, of it waiting %u)\n", g_f60.tried_us,
+           g_f60.blind ? ", not sure: held by the display" : "", g_f60.from_us, g_f60.gpu_us, g_f60.wait_us);
+    }
     if (sw != F60_LOOSE && cv_moved_seq != g_f60.last_seq && f60_motion(&g_f60, cv_moved_seq, cv_moved))
         lg("FREE60: the picture shows the time frame n - %u began%s (fit %.2f %.2f %.2f)\n", g_f60.lag, g_f60.known == 2u ? ": no, a mean of its last frames" : "",
            (double)(g_f60.xy[0] / g_f60.yy[0]), (double)(g_f60.xy[1] / g_f60.yy[1]), (double)(g_f60.xy[2] / g_f60.yy[2]));
@@ -12275,6 +12321,11 @@ static void free60_sent(int gen)
     __atomic_store_n(&g_cv_pair_m, gen != 0, __ATOMIC_RELAXED);
     __atomic_store_n(&g_cv_pair_sub_us, sceKernelGetProcessTime(), __ATOMIC_RELEASE);
     cc_mon_kick();
+}
+// A pair of today, right before its submit: timed in the same way, so that the free way knows when to start (f60_own).
+static void free60_pair_sent(void)
+{
+    if (g_f60_time) free60_sent(1);
 }
 // The generated frame of this pair waits for its refresh.
 static void free60_shown(void)
@@ -15458,6 +15509,7 @@ static int32_t flip_inner_ex(int has_wl, uint32_t workload, uint32_t count, void
                 if (hfr_out && cv_built && raw_dt_us <= 66667ull)
                     pll_canvas_pair((int32_t)handle, sceKernelGetProcessTime(), dt_enter_us, slot, g_flips, fourth_flip ? 3u : (third_flip ? 2u : 1u));
                 if (fr >= 0 && cv_built) free60_sent(second_flip);
+                else if (cv_built) free60_pair_sent();
                 int32_t rc = gnm_submit_and_flip_raw(has_wl, workload, ncount, d2, s2, ccb ? c2 : ccb, ccbSz ? cs2 : ccbSz, handle, flip_idx, flipMode, flipArg);
                 flst_sent(own_n, rc, second_flip);
                 if (fss >= 0) __atomic_store_n(&s_flip_scr[fss].busy, 0, __ATOMIC_RELEASE);
@@ -16264,6 +16316,7 @@ int32_t sceVideoOutSubmitFlip_hook(int32_t handle, int32_t index, uint32_t mode,
                 if (vo_hfr && cv_built && raw_dt_us <= 66667ull)
                     pll_canvas_pair(handle, sceKernelGetProcessTime(), dt_enter_us, slot, vf, fourth_flip ? 3u : (third_flip ? 2u : 1u));
                 if (fr >= 0 && cv_built) free60_sent(second_flip);
+                else if (cv_built) free60_pair_sent();
                 if (!gpu_flip) s_rc = vout_submit_dcb(mine, n);
                 if (s_rc != 0) fg_sent_undo(done_was, seq_was);
                 if (cv_built && s_rc != 0) canvas_submit_error(s_rc);
