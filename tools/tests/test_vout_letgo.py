@@ -10,6 +10,7 @@ The cadence rig with such a game (eop=1) and the code of this tree:
      of 52 fps for minutes); tried again after a minute, then after two; VideoOut hears the game's own flip rate meanwhile. A game whose pairs
      reach the screen gets every one of them.
   4. the words: the menu's row, the log, CHECK-UP's file.
+  5. Upscaling and Sharpness (upscale.h) send a pass of their own there and waited 40 ms for it, every frame: the same rule.
 """
 import pathlib
 import random
@@ -195,11 +196,70 @@ def words():
     check(len(out[0]) <= 38, "they fit the menu's line")
 
 
+UPS = r"""
+#include <stdint.h>
+#include <stdio.h>
+#include "vout_letgo.h"
+static uint64_t now = 1000000;
+static uint64_t sceKernelGetProcessTime(void) { return now; }
+static void sceKernelUsleep(uint32_t us) { now += us; }
+#define lg(...) ((void)0)
+static struct { int32_t handle; uint32_t fn, missed; } g_ups = { 7, 2, 0 };
+static struct { int in; uint64_t at; uint32_t done; } g_shp;
+static uint32_t g_flips, g_vo_submit_flips, sent; static uint64_t stamp[4], takes; static int never, refused;
+static void ups_place(void) {}
+static int ups_idle(void) { return 0; }
+static int shp_can(int32_t h, uint32_t i) { (void)h; (void)i; return 1; }
+static uint64_t shp_room(uint32_t f) { (void)f; return 1; }
+static volatile uint64_t *ups_send(uint32_t i) { (void)i; if (refused) return 0; sent++; stamp[3] = !never; return stamp; }
+@FUNCS@
+static int bad;
+#define CHECK(c) do { if (!(c)) { bad++; printf("line %d: %s\n", __LINE__, #c); } } while (0)
+static uint64_t run(int (*f)(int32_t, uint32_t), int frames, int *minus)   /* how long the game was held in so many frames of 33 ms */
+{
+    uint64_t held = 0; *minus = 0;
+    for (int i = 0; i < frames; i++) { uint64_t t = now; int r = f(7, (uint32_t)i & 1u); *minus += r < 0; held += now - t; now += 33366; }
+    return held;
+}
+int main(void)
+{
+    int m;
+    for (int k = 0; k < 2; k++) {
+        int (*f)(int32_t, uint32_t) = k ? shp_vout : ups_front_vout;
+        g_vl_ups = (VoLetgo){ 0 }; sent = never = 0;
+        CHECK(!run(f, 3000, &m) && !m && sent == 3000);                      /* through at once: nothing changes */
+        never = 1; sent = 0;
+        uint64_t held = run(f, 1800, &m);                                    /* a minute of never: two rows of eight, 40 ms each, not 1800 times */
+        CHECK(held >= 640000 && held < 660000);
+        CHECK(k ? sent == 16 && m == 16 : sent == 1800 && m == 1800);        /* Sharpness: the game's frame as it is. Upscaling: its picture is the one on the screen, so the pass goes out all the same */
+        never = 0; now += 240000000ull; sent = 0;
+        CHECK(!run(f, 100, &m) && !m && sent == 100);                        /* back when it is in time again */
+        refused = 1; CHECK(!run(f, 100, &m) && m == (k ? 0 : 100)); refused = 0;   /* not sent: as before */
+    }
+    CHECK(ups_front_vout(8, 0) == 0 && ups_front_vout(7, 2) == 0);
+    printf(bad ? "%d wrong\n" : "all right\n", bad);
+    return bad != 0;
+}
+"""
+
+
+def upscaling():
+    s = (ROOT / "classic/source/upscale.h").read_text(encoding="utf-8").replace("\r\n", "\n")
+    code = rig.between(s, "static VoLetgo g_vl_ups;", "// The 2 MB for the changes") + rig.func(s, "static int shp_vout(")
+    with tempfile.TemporaryDirectory() as d:
+        c, exe = pathlib.Path(d, "u.c"), pathlib.Path(d, "u.exe")
+        c.write_text(UPS.replace("@FUNCS@", code), encoding="utf-8")
+        subprocess.run([shutil.which("clang") or shutil.which("cc"), "-O1", "-Wall", "-Werror", "-Wno-unused", "-I" + str(ROOT / "classic/source"), str(c), "-o", str(exe)], check=True)
+        r = subprocess.run([str(exe)], capture_output=True, text=True)
+    check(r.returncode == 0, "Upscaling and Sharpness: " + r.stdout.strip())
+
+
 if __name__ == "__main__":
     rule()
     exe = rig.build()
     counter(exe)
     letgo(exe)
     words()
+    upscaling()
     print("FAILED: %d" % bad if bad else "PASS test_vout_letgo")
     sys.exit(bad != 0)

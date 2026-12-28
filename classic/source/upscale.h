@@ -51,6 +51,7 @@
 // memory the refusal reaches the game, which dies of it: g_ups.half says beforehand, in a start at a larger size, whether there is
 // enough (render_mode.h).
 #pragma once
+#include "vout_letgo.h"
 
 #define UPS_OUT_W 1920u
 #define UPS_OUT_H 1080u
@@ -596,14 +597,27 @@ static void ups_late(uint32_t idx)
 // FRONT for a game that flips with sceVideoOutSubmitFlip, i.e. after it saw its frame finished: our pass goes out as a buffer
 // of its own (the buffer has left the screen: the game drew the next frame for it) and is waited for (it takes under half a
 // millisecond on a free GPU), at most 40 ms, then the flip goes on. -1 = not finished: as in ups_front_take.
+// A game that has the list of its next frame in the ring by then (vout_letgo.h) lost those 40 ms with every frame: for a pause nobody waits.
+static VoLetgo g_vl_ups;
+static int ups_vout_wait(volatile uint64_t *ts, uint64_t t0)   // t0: before it was sent. 1 = through
+{
+    const uint64_t t1 = sceKernelGetProcessTime();
+    uint64_t now = t1;
+    while ((uint32_t)ts[3] == 0u && !vl_paused(&g_vl_ups) && now - t1 < 40000u) { sceKernelUsleep(100); now = sceKernelGetProcessTime(); }
+    const int through = (uint32_t)ts[3] != 0u;
+    if (vl_waited(&g_vl_ups, now, (uint32_t)(now - t0), through, 1, 0u))
+        lg("UPSCALE: our pass was never through before the flip (VideoOut): %s for %u s\n", g_ups.fn ? "nobody waits for it" : "the picture is not sharpened", (uint32_t)((g_vl_ups.until - now) / 1000000ull));
+    return through;
+}
 static int ups_front_vout(int32_t handle, uint32_t idx)
 {
     if (handle != g_ups.handle || idx >= g_ups.fn) return 0;
     ups_place();
     if (ups_idle()) return 0;
+    const uint64_t t0 = sceKernelGetProcessTime();
+    vl_over(&g_vl_ups, t0);
     volatile uint64_t *ts = ups_send(idx);
-    for (uint64_t t0 = sceKernelGetProcessTime(); ts && (uint32_t)ts[3] == 0u && sceKernelGetProcessTime() - t0 < 40000u;) sceKernelUsleep(100);
-    if (ts && (uint32_t)ts[3] != 0u) return 0;
+    if (ts && ups_vout_wait(ts, t0)) return 0;
     g_ups.missed++;
     return -1;
 }
@@ -649,13 +663,15 @@ static int shp_vout(int32_t handle, uint32_t idx)
 {
     if (!shp_can(handle, idx)) return 0;
     const uint32_t flips = g_flips + g_vo_submit_flips;
+    const uint64_t t0 = sceKernelGetProcessTime();
+    vl_over(&g_vl_ups, t0);
+    if (vl_paused(&g_vl_ups)) return 0;            // the game's frame as it is
     volatile uint64_t *ts = NULL;
     __atomic_store_n(&g_shp.in, 1, __ATOMIC_SEQ_CST);
     if ((g_shp.at = shp_room(flips)) != 0) ts = ups_send(idx);
     __atomic_store_n(&g_shp.in, 0, __ATOMIC_SEQ_CST);
-    for (uint64_t t0 = sceKernelGetProcessTime(); ts && (uint32_t)ts[3] == 0u && sceKernelGetProcessTime() - t0 < 40000u;) sceKernelUsleep(100);
     if (ts) g_shp.done = flips;
-    if (!ts || (uint32_t)ts[3] != 0u) return 0;   // not sent: the game's frame as it is
+    if (!ts || ups_vout_wait(ts, t0)) return 0;    // not sent: the game's frame as it is
     g_ups.missed++;
     return -1;                                     // still writing: as in ups_front_vout
 }
