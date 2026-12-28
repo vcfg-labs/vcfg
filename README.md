@@ -132,7 +132,7 @@ Not finished: x3 / x4 do not fit into every game's memory; Upscaling needs a res
 ## New in v2.37
 
 - **Two engines.** The new engine sits next to CLASSIC, the engine from 2.36. `FG PATH` in the app selects AUTO, NEW or CLASSIC for each game.
-- **Force FG** keeps generation on in native 60 FPS games: the game runs at 30 and FG makes 60.
+- **Force FG** is for games that run near 60 FPS by themselves. Since beta5, at 60 Hz the game keeps its own frames and FG fills the ones it misses. A game that holds 60 gets no generated frames. Up to beta4, on a PS4 Pro and where memory is short, the game runs at 30 and FG makes 60.
 - **Recovery after out-of-memory crashes.** The next launch uses a lighter memory mode.
 - **Plugin updates from the app.** They are installed only after you confirm. You can restore the previous version.
 
@@ -224,7 +224,7 @@ If the game drops to 25, you see about 50. VCFG does not add a variable number o
 ### Does it work with 60 fps patches?
 
 Not by default: when a game already runs at 60 fps, VCFG normally does not generate frames.
-To use FG anyway, turn on **Force FG** in the in-game menu. The game is then paced to 30 fps and FG generates up to 60. Safety checks can still turn FG off.
+If the game does not hold 60 and stutters, turn on **Force FG** in the in-game menu. Since 2.38-beta5 the game keeps its own frames and FG fills the missing ones; up to beta4 the game is paced to 30 fps and FG generates up to 60. Safety checks can still turn FG off.
 
 ### I only want the FPS counter
 

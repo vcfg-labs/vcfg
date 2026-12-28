@@ -469,6 +469,7 @@ static int fg_forced(void) {{ return 0; }}           // FORCEFG (force_fg = 0): 
 static int lock_keeps60(uint32_t b) {{ return 0; }}
 static void lock60_sync(void) {{}}
 static void forcefg_fg60_seen(int base, uint32_t sm, uint32_t raw, double rfps, uint32_t n) {{}}
+static void free60_rest(uint32_t raw, uint32_t n) {{}}   // Force FG at 60 Hz: test_free60
 static int np_loader_gone(void) {{ return 0; }}
 static int crash_rotate_stale(void) {{ return 1; }}
 static void prodiag_log_frame120(uint32_t handle) {{ (void)handle; }}

@@ -456,7 +456,7 @@ static const char *settings_row_guide(int row)
     case 14: return "UNLOCK FPS: a game that holds itself at 30 may run faster, with FG on or off. From the next game start.";
     case 15: return "HUD PROTECTION: keeps text, bars and the compass still in generated frames.";
     case 16: return "GAME VECTORS: FG mode QUALITY takes the motion from the game itself when it can. Cleaner frames.";
-    case 17: return "FORCE FG: generates in a native 60 FPS game too, 30 + 30 at 60 Hz.";
+    case 17: return "FORCE FG: generates in a 60 FPS game too. At 60 Hz it fills the frames the game misses.";
     case 18: return "FG PATH: for this game only, or as on 06 BETA. Broken picture: CLASSIC 2.36. From the next game start.";
     default: return "THEME: dark or light app theme.";
     }

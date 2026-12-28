@@ -199,6 +199,7 @@ typedef struct {
         neo,             // a PS4 Pro
         slotplan,        // the slot planner's flag file: 0 absent, else the largest multiplier it allows
         free60,          // 60 Hz: 1 the game may keep its own rate (free60.h), 2 and that is 60 now; f60_text says what is shown
+        rest,            // Force FG at 60 Hz (free60.h f60_rest): 1 the game makes 60 by itself and gets no generated frames, 2 it is looked at
         gov_off,         // the budget governor has switched generation off: 1 a pair costs more than it shows here, else 1 + CV_GOV_WHY_: 2 the game's own frames were under 25 with FG, 3 all pairs were copies, 4 the game alone shows more
         mult_cap,        // ... or lets x3 / x4 run as x2 (cv_gov_nm_cap)
         auto_want, room, // auto_mult.h: what Auto asks for, 2..4; the smaller multiplier the game has room for, 0 none
@@ -255,6 +256,7 @@ static inline OptStat opt_fg(const OptState *s)
     if (!s->started) return opt_stat(OPT_READY, "starting");
     if (s->gov_off) return opt_stat(OPT_READY, s->free60 == 2 ? "not needed, the game makes 60" : s->gov_off == 2 ? "paused, own fps under 25" :
                                                s->gov_off == 3 ? "paused, no GPU time for a picture" : s->gov_off == 4 ? "paused, the game alone shows more" : "paused, the GPU is full here");
+    if (s->rest) return opt_stat(OPT_READY, s->rest == 2 ? "looking at the game's rate" : "not needed, the game makes 60");
     if (!s->fg_path) return opt_stat(OPT_READY, "waiting for buffers");
     if (s->detected_60fps && hfr_ok && s->fps_lock >= FPS_LOCK_MAX) return opt_stat(OPT_ACTIVE, s->out_hz >= 120 ? "60 -> 120 fps" : "50 -> 100 fps");
     return opt_stat(OPT_ACTIVE, !s->forced60 || s->free60 ? s->small ? "720p frames, low memory" : "" : s->force_fg ? "forced on 60 fps game" : "60 fps game held for pairs");
@@ -268,7 +270,7 @@ static inline OptStat opt_fg_row(const OptState *s)
     return f;
 }
 static inline int opt_fg_running(const OptState *s) { return opt_fg(s).st == OPT_ACTIVE; }
-static inline const char *opt_fg_word(const OptState *s, OptStat fg) { return fg.st != OPT_READY ? "fg inert" : s->gov_off ? "fg paused" : "fg starting"; }   // for the rows that need it
+static inline const char *opt_fg_word(const OptState *s, OptStat fg) { return fg.st != OPT_READY ? "fg inert" : s->gov_off || s->rest ? "fg paused" : "fg starting"; }   // for the rows that need it
 
 // Mode: Fast shows the number of generated frames per pair it can show (2 needs the 2nd buffer); Sharp is active while FG runs.
 static inline OptStat opt_mode(const OptState *s)
@@ -381,15 +383,16 @@ static inline OptStat opt_hud(const OptState *s)
         return s->game_vectors && s->cv_gv_state ? opt_stat(OPT_READY, "acts once game vectors are found") : opt_stat(OPT_INERT, "works only with game vectors");
     return opt_stat(OPT_ACTIVE, s->hud_rect ? "static + hud rect" : "static ui guard");
 }
-// Force FG (force_fg): FG also on a game that runs a native 60, paced to 30. Active: FG runs; "60 fps game: fg forced"
-// once a native-60 decision was overridden.
+// Force FG (force_fg): FG also on a game that runs a native 60. At 60 Hz it keeps its own rate and FG fills the frames it misses, one that misses
+// none is left alone; where that cannot run (free60.h) it is paced to 30. Active: FG runs; "60 fps game: fg forced" once a native-60 decision was overridden.
 static inline OptStat opt_force(const OptState *s)
 {
     if (!s->force_fg) return opt_stat(OPT_OFF, "");
     if (!s->framegen) return opt_stat(OPT_INERT, "fg off");
     OptStat f = opt_fg(s);
+    if (s->rest && f.st == OPT_READY) return s->rest == 2 ? f : opt_stat(OPT_READY, "not needed, game makes 60");   // 38 letters with the name
     if (f.st != OPT_ACTIVE) return opt_stat(f.st == OPT_READY ? OPT_READY : OPT_INERT, opt_fg_word(s, f));
-    return opt_stat(OPT_ACTIVE, s->forced60 ? "60 fps game: fg forced" : "fg forced");
+    return opt_stat(OPT_ACTIVE, s->f60_text[0] ? "fills the game's rate to 60" : s->forced60 ? "60 fps game: fg forced" : "fg forced");
 }
 // FPS lock: the most frames the game makes itself. While frames are generated the display can ask for fewer (output rate /
 // multiplier), and the row says the number that counts.

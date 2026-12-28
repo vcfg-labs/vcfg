@@ -1003,7 +1003,7 @@ def main():
         + "static volatile int g_slotplan; static volatile uint32_t g_sp_mult = 2u;\n"
         + re.sub(r"#include [^\n]*\n|#pragma once\n", "", (SRC / "auto_mult.h").read_text(encoding="utf-8")) + "static AutoMult g_am; static volatile uint32_t g_am_most = 2u;\n"
         + "static int player_lock(void) { return g_cfg.fps_lock > 0 ? g_cfg.fps_lock : 60; }\n"
-        + "static int t_free60; static int free60_want(void) { return t_free60 && g_canvas_mode && player_lock() > 30; }\n"
+        + "static int t_free60; static int free60_may(void) { return t_free60 && g_canvas_mode && player_lock() > 30; }\n"
         + "static int free60_frame(int32_t h, uint32_t seq, uint32_t dt, uint32_t *w) { (void)h; (void)seq; (void)dt; (void)w; return -1; }\n"
         + fn(MAIN, "static int slotplan_on(void)\n{") + fn(MAIN, "static uint32_t fg_eff_mult_now(void)\n{")
         + fn(MAIN, "static uint32_t slotplan_mid(uint32_t j)\n{") + fn(MAIN, "static void slotplan_built(const uint32_t *mids_i, uint32_t n)\n{")

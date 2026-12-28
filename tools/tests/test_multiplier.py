@@ -69,6 +69,15 @@ int main(void)
         ok = ok && !strcmp(d, "x2: 45 + 15 fps now") && !strstr(e, "held");
         s.fps_lock = 45; ok = ok && !strcmp(opt_lock(&s).why, "limits the game's own frames");
         s.free60 = 2; s.gov_off = 1; opt_row_detail(e, sizeof(e), OPT_ROW_FG, opt_fg(&s)); ok = ok && !strcmp(e, "FG: not needed, the game makes 60") && strlen(e) <= 38;
+        s.gov_off = 0; s.force_fg = 1; s.free60 = 1;                                                                    /* Force FG: what it does, or why it does nothing */
+        opt_row_detail(e, sizeof(e), OPT_ROW_FORCE, opt_force(&s)); ok = ok && !strcmp(e, "FORCE FG: fills the game's rate to 60") && strlen(e) <= 38;
+        s.f60_text[0] = 0; ok = ok && !strcmp(opt_force(&s).why, "60 fps game: fg forced");                              /* the pairs run */
+        for (int r = 1; r <= 2; r++) {
+            s.rest = r; opt_row_detail(d, sizeof(d), OPT_ROW_FG, opt_fg(&s)); opt_row_detail(e, sizeof(e), OPT_ROW_FORCE, opt_force(&s));
+            ok = ok && strlen(d) <= 38 && strlen(e) <= 38 && opt_fg(&s).st == OPT_READY && opt_force(&s).st == OPT_READY && !strcmp(opt_fg_word(&s, opt_fg(&s)), "fg paused")
+                 && !strcmp(d, r == 1 ? "FG: not needed, the game makes 60" : "FG: looking at the game's rate") && !strcmp(e, r == 1 ? "FORCE FG: not needed, game makes 60" : "FORCE FG: looking at the game's rate");
+        }
+        s.rest = s.force_fg = 0; s.free60 = 2; s.gov_off = 1;
         strcpy(s.f60_text, "x2: 60 fps of the game, no gaps"); ok = ok && strlen(s.f60_text) <= 38 && opt_mult(&s).st == OPT_OFF;
         if (!ok) { bad++; printf("FREE60 rows: \"%s\" \"%s\" \"%s\"\n", d, e, opt_lock(&s).why); }
         n++;
