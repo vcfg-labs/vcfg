@@ -97,7 +97,7 @@ DMDEF=(); PKGFILE=VCFG_v$PKGVER.pkg
 if [ "$DMDIAG" = 1 ]; then DMDEF=(-DVCFG_DM_DIAG=1); PKGFILE=VCFG_v$PKGVER-dmdiag.pkg; fi
 log "launcher: build/launcher/$PKGFILE ${DMDEF[*]}"
 L=$R/launcher; B=$R/build/launcher; ST=$B/pkgroot
-rm -rf "$ST"; mkdir -p "$ST/sce_sys/about" "$ST/sce_module" "$ST/plugins" "$ST/assets/fonts"
+rm -rf "$ST"; mkdir -p "$ST/sce_sys/about" "$ST/sce_module" "$ST/plugins" "$ST/bb_probe" "$ST/assets/fonts"
 # Public PKG gate (build_pkg.ps1): fail fast if the update public key is all-zero or Monocypher is missing.
 KEYCHECK=(-I "$R/tools/update/check_pkg_keys.py" --keys-header "$L/src/update_keys.h" --third-party "$L/third_party")
 $PY "${KEYCHECK[@]}"
@@ -125,6 +125,11 @@ cp "$R/build/vcfg/vcfg.prx" "$ST/plugins/vcfg16.prx"
 cp "$R/build/$CLS/vcfg_classic.prx" "$ST/plugins/vcfg_classic51.prx"
 cp "$R/build/$CLS/vcfg_classic.prx" "$ST/plugins/vcfg_alt_16.prx"
 cp "$L"/assets/fonts/* "$ST/assets/fonts/"
+# The kit the app copies to /data/bb_probe (k_bb_kit in main.c): the memory pool, the search for game vectors, the notes for them. The PKG of
+# 2.38-beta3 went out without it: a new player got no pool and no vectors, and only the app's own log said so. A file that is missing here ends the build.
+cp "$L"/assets/bb_probe/* "$ST/bb_probe/"
+KIT=$($PY -I "$R/tools/tests/test_pkg_kit.py" --names "$L/src/main.c" | tr -d '\r')
+for k in $KIT; do [ -s "$ST/bb_probe/$k" ] || { echo "PKG: bb_probe/$k is in k_bb_kit but not in launcher/assets/bb_probe" >&2; exit 1; }; done
 SAMPLE=$TC/samples/hello_world; [ -f "$SAMPLE/sce_module/libc.prx" ] || SAMPLE=$TC/samples/audio-wav
 cp "$SAMPLE/sce_module/libc.prx" "$SAMPLE/sce_module/libSceFios2.prx" "$ST/sce_module/"
 cp "$SAMPLE/sce_sys/about/right.sprx" "$ST/sce_sys/about/"
@@ -149,6 +154,7 @@ VERSION Utf8 8 $SFOVER
 EOF
 FILES=(eboot.bin sce_sys/param.sfo sce_sys/icon0.png sce_sys/about/right.sprx sce_module/libc.prx sce_module/libSceFios2.prx
        plugins/vcfg16.prx plugins/vcfg_classic51.prx plugins/vcfg_alt_16.prx)
+while IFS= read -r f; do FILES+=("bb_probe/$(basename "$f")"); done < <(lsort "$ST"/bb_probe/*)
 while IFS= read -r f; do FILES+=("assets/fonts/$(basename "$f")"); done < <(lsort "$ST"/assets/fonts/*)
 FX=""; for f in "${FILES[@]}"; do FX+="${FX:+$'\n'}  <file targ_path=\"$f\" orig_path=\"$f\" />"; done
 cat > "$ST/pkg.gp4" <<EOF
@@ -160,7 +166,7 @@ cat > "$ST/pkg.gp4" <<EOF
  <files img_no="0">
 $FX
  </files>
- <rootdir><dir targ_name="sce_sys"><dir targ_name="about" /></dir><dir targ_name="sce_module" /><dir targ_name="plugins" /><dir targ_name="assets"><dir targ_name="fonts" /></dir></rootdir>
+ <rootdir><dir targ_name="sce_sys"><dir targ_name="about" /></dir><dir targ_name="sce_module" /><dir targ_name="plugins" /><dir targ_name="bb_probe" /><dir targ_name="assets"><dir targ_name="fonts" /></dir></rootdir>
 </psproject>
 EOF
 (cd "$ST" && "$PKGTOOL" pkg_build pkg.gp4 "$B")
