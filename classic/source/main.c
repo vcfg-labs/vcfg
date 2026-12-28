@@ -12919,8 +12919,8 @@ static void lock60_sync(void)
     if (wins < LOCK_LATE_WINS || !late) busy = !quiet;
     __atomic_store_n(&g_lock_late, wins, __ATOMIC_RELEASE);
     uint32_t own = __atomic_load_n(&g_osd_real_fps_x10, __ATOMIC_ACQUIRE);
-    // FPS lock 120: nothing holds it at 60 then, and one that makes the display's rate needs no generated frames
-    const uint32_t most = player_lock() > FPS_LOCK_MAX ? (uint32_t)__atomic_load_n(&g_out_hz, __ATOMIC_RELAXED) * FULL_OUT / 10u : 750u;
+    // FPS lock 120: nothing holds it at 60 then, and one that makes the display's rate needs no generated frames. Under Force FG the player wants them all the same
+    const uint32_t most = player_lock() <= FPS_LOCK_MAX ? 750u : g_cfg.force_fg ? ~0u : (uint32_t)__atomic_load_n(&g_out_hz, __ATOMIC_RELAXED) * FULL_OUT / 10u;
     int hz = can && __atomic_load_n(&g_out_hz, __ATOMIC_RELAXED) >= 100 && !__atomic_load_n(&g_hz_confirm_until, __ATOMIC_ACQUIRE);
     fast = hz && quiet && own >= 480u && own <= most ? fast + 1 : 0;
     if (fast >= LATE60_MIN_30_WINS && __atomic_exchange_n(&g_late60_done, 1, __ATOMIC_ACQ_REL) == 0) {
@@ -13025,7 +13025,7 @@ static void full_rate_tick(uint32_t raw10, uint32_t n)
 static int full_state(void)
 {
     if (g_full.alone) return g_full.look ? 2 : 1;
-    return g_late_can && player_lock() > FPS_LOCK_MAX && !full_no_more(__atomic_load_n(&g_osd_real_fps_x10, __ATOMIC_ACQUIRE), (uint32_t)__atomic_load_n(&g_out_hz, __ATOMIC_RELAXED));
+    return g_late_can && !g_cfg.force_fg && player_lock() > FPS_LOCK_MAX && !full_no_more(__atomic_load_n(&g_osd_real_fps_x10, __ATOMIC_ACQUIRE), (uint32_t)__atomic_load_n(&g_out_hz, __ATOMIC_RELAXED));
 }
 
 #define C60_HOLD_BIT 4   // bit of g_fg60_hold
@@ -13628,7 +13628,7 @@ static void camvec_note_good_fg_frame(void)   // the flip paths, next to late60_
 // gv's IO thread: FG live on the canvas (fg_live_now), and unless forced late60's default scope (base PS4 1920x1080 SDR)
 static int camvec_scope_now(int forced)
 {
-    if (fg_live_now() != 1 || !g_canvas_mode) return 0;
+    if (fg_live_now() != 1 || !g_canvas_mode || full_state()) return 0;   // FULL RATE: a game that gets no generated frames would never clear the guard's mark. It asks again
     if (forced) return 1;
     uint32_t lf = g_cv_scanout_fmt ? g_cv_scanout_fmt : g_attr.format;
     return late60_scope_ok(g_is_neo > 0, g_bw, g_bh, g_fmt_supported, g_t_dfmt, lf);

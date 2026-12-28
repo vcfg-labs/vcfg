@@ -152,6 +152,7 @@ int main(void)
         put(120, 1); frame120(59.9, 100); g_inject_on = 0; g_mbuf_state = 0; g_detected_60fps = 1; g_ladder_native60 = 1; g_t_late_ok = 1; g_late60_done = g_late60_req = 0; strcpy(g_inert_reason, "INERT: SAFE 60FPS NATIVE");
         g_out_hz = g_cfg.target_hz = 120; g_osd_real_fps_x10 = own[c]; for (int i = 0; i < 40; i++) lock60_sync();
         ASSERT(g_late60_req == (c < 3) && !g_lock_late);
+        g_cfg.force_fg = 1; g_late60_done = g_late60_req = 0; for (int i = 0; i < 40; i++) lock60_sync(); ASSERT(g_late60_req == (c < 5)); g_cfg.force_fg = 0;   /* Force FG: pairs for that one too */
         set(60); g_late60_done = g_late60_req = 0; for (int i = 0; i < 40; i++) lock60_sync(); ASSERT(g_late60_req == (c == 0));   /* 60: as it was */
     }
     printf("5b the late start: again after the game has gone quiet, the way back to 60, the output at 120 Hz\n");
