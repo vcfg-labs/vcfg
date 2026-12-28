@@ -262,6 +262,7 @@ static int fg_res_supported(uint32_t w, uint32_t h) {{ return w == 1920u && h ==
 static int lock_keeps60(uint32_t b) {{ (void)b; return 0; }}
 static void lock60_sync(void) {{}}
 static void full_rate_tick(uint32_t a, uint32_t n) {{ (void)a; (void)n; }}
+static int full_state(void) {{ return 0; }}
 static void gv_set_letters(uint32_t l) {{ (void)l; }}
 static uint32_t g_gv_letters_base = 0;
 static void gv_start(int on) {{ if (on) sim_gv_starts++; }}
