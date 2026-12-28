@@ -11,6 +11,9 @@ ring: the game's work, the wait for the generated buffers, our passes), the moni
 (CPU work, GPU work, its own limiter, 2 or 3 buffers, two frames in flight). With sub=1 the game has two threads: its main loop makes the
 frames and hands them to a queue of `depth`, a thread of its own takes them out, works `own` us and flips. Run.lag then has, per frame in ms:
 when the main loop began it, handed it over, when the thread took it, came to the hook, was back from it.
+eop=1 (vout=1): the game a VideoOut title really is. Its main loop sends the GPU work of a frame and goes on, `depth` frames ahead at most (it
+begins frame j when the flip call of frame j - depth has returned), and another thread flips a frame when the GPU is through with it: the next
+frame's work can be in the ring by then, and ours lies behind it. plate=1: the counter is on, in us what its pass takes.
 
 Used by test_cadence_table.py (the pinned default cadence) and test_slot_plan.py. `build(root)` takes another source
 tree, so the same rig runs the code of an older commit.
@@ -94,7 +97,7 @@ static volatile int g_fg_submitting, g_mem_hibernating;
 static int64_t sect, sect_max;               /* the longest stay in the submit section: the memory valve gives up after 80 ms */
 
 /* ---- GPU: one ring ---- */
-typedef struct { int frame, game_buf, nm, mids[3], stage, part; int64_t game_ns, canvas_ns, write_ns, left, stall; } Job;   /* write_ns: the passes that write the generated frames, the last ones */
+typedef struct { int frame, game_buf, nm, mids[3], stage, part, plate; int64_t game_ns, canvas_ns, write_ns, left, stall; } Job;   /* write_ns: the passes that write the generated frames, the last ones */
 #define JMAX 64
 static Job jq[JMAX];
 static int jr, jw;
@@ -109,6 +112,25 @@ static int buf_busy(int b, int frame)         /* WaitFlipDone in frame's DCB: on
     if (b == on_screen) return 1;
     for (int i = 0; i < qn; i++) if (q[i].buf == b && q[i].frame < frame) return 1;
     return 0;
+}
+static int eop, eop_depth, eop_next, eop_making, eop_frames, eop_flipped = -1, eop_done = -1, nbuf_game = 3;
+static int64_t eop_ready_at, eop_lim, eop_grid, began[1 << 16], content[1 << 16];   /* when a frame of the game began, and the time its picture shows */
+static double *eop_cpu, *eop_gpu;
+static uint32_t osd_label, plate_late;       /* the counter's pass writes it; flips that went out before that */
+static void eop_step(void)                   /* the game's main loop */
+{
+    while (eop && eop_next < eop_frames) {
+        if (!eop_making) {
+            if (eop_next - eop_depth > eop_flipped || (eop_lim && T < eop_grid + eop_lim)) return;
+            eop_grid = eop_lim && T - (eop_grid + eop_lim) < 1000000 ? eop_grid + eop_lim : T;
+            began[eop_next] = content[eop_next] = T; eop_ready_at = T + (int64_t)(eop_cpu[eop_next] * 1000); eop_making = 1;
+        }
+        if (T < eop_ready_at) return;
+        Job *j = &jq[jw++ % JMAX];
+        memset(j, 0, sizeof(*j));
+        j->frame = eop_next; j->game_buf = eop_next % nbuf_game; j->part = 1; j->game_ns = (int64_t)(eop_gpu[eop_next] * 1000);
+        eop_next++; eop_making = 0;
+    }
 }
 static void gpu_step(int64_t dt)
 {
@@ -136,6 +158,8 @@ static void gpu_step(int64_t dt)
             j->left -= u; dt -= u;
             if (j->left > 0) return;
             if (j->part == 3) front_done = j->frame;
+            if (j->part == 1) eop_done = j->frame;
+            if (j->plate) osd_label = (uint32_t)j->frame + 1u;
             if (j->part == 1 || j->part == 3) { jr++; continue; }
             for (int i = 0; i < qn; i++) if (q[i].frame == j->frame) q[i].ready = 1;
             gpu_done_frame = j->frame;
@@ -213,7 +237,6 @@ static uint8_t *g_gpu = (uint8_t *)gpu_mem;
 /* ---- the game that runs now ---- */
 static int cur_frame, cur_nm, first_flip, cur_mid_buf[3];
 static int64_t cur_game_ns, cost_ns[4], write_ns[4];
-static int nbuf_game = 3;
 
 static int64_t tick_ns;                      /* what one look at the clock takes, 0: the time stands still in the code */
 static void advance_to(int64_t t);
@@ -277,7 +300,7 @@ static void advance_to(int64_t t)
         T = n;
         sect = g_fg_submitting ? sect + dt : 0;
         if (sect > sect_max) sect_max = sect;
-        gpu_step(dt);
+        eop_step(); gpu_step(dt);
         if (hz2_t >= 0 && T >= hz2_t + 300000000) { g_out_hz = 60; g_last_hz_x10 = 599u; }
         if (T >= v) {
             vb_n++;
@@ -335,7 +358,6 @@ static float cv_moved, move_px;              /* move: how much the picture chang
 static int film_at, film_to;                 /* between these frames it changes by chance: cuts and flashes */
 static int clock_lag, clock_mean;            /* the picture of frame n shows the time frame n - clock_lag began; or its clock is a mean of so many intervals */
 static int gov_off; static uint32_t pend_bad;    /* pend_bad: the game was told another number of waiting flips than its own */
-static int64_t began[1 << 16], content[1 << 16];   /* when a frame of the game began, and the time its picture shows */
 static MidLru g_mid_lru;
 
 /* ---- the rest of the hook: nothing here decides about time ---- */
@@ -361,7 +383,10 @@ static int fgs_canvas_why_now(void) { return 0; }
 static void fgs_note(int w) { (void)w; }
 enum { FGW_NO_ROOM };
 static void fgs_pass(int w, int vout, const char *what) { (void)w; (void)vout; (void)what; }
-static int cv_osd_pipeline_ok(void) { return 0; }
+static int plate_us;                         /* > 0: the counter is on */
+static int cv_osd_pipeline_ok(void) { return plate_us > 0; }
+static volatile uint32_t *g_osd_done; static uint32_t g_osd_done_seq;
+static volatile int g_menu_open; static volatile uint64_t g_osd_toast_until, g_menu_ask;
 typedef struct { uint64_t va; uint32_t w, h, pitch; } OsdPic;
 static OsdPic osd_picture(int32_t handle, uint32_t idx) { (void)handle; (void)idx; OsdPic p = { 0 }; return p; }
 static void osd_real_set(int32_t handle, uint32_t idx) { (void)handle; (void)idx; }
@@ -370,7 +395,9 @@ static uint32_t pic_flush_bytes(uint32_t p, uint32_t h, uint32_t t) { (void)t; r
 static uint64_t wd_mid; static size_t wd_bytes;
 static void prodiag_wd_pair(int sent, uint64_t mid, uint32_t slot, uint32_t seq, size_t n) { (void)sent; (void)mid; (void)slot; (void)seq; (void)n; }
 static uint32_t build_dcb_canvas_osd(uint32_t **m, uint64_t b, uint32_t w, uint32_t h, uint32_t p, uint32_t t, uint32_t s, uint32_t sl, uint32_t sq, const uint32_t *tail)
-{ (void)m; (void)b; (void)w; (void)h; (void)p; (void)t; (void)s; (void)sl; (void)sq; (void)tail; return 0u; }
+{ (void)m; (void)b; (void)w; (void)h; (void)p; (void)t; (void)s; (void)sl; (void)sq; (void)tail;
+  if (plate_us <= 0) return 0u;
+  g_osd_done = &osd_label; g_osd_done_seq = (uint32_t)cur_frame + 1u; return 100u; }
 static uint32_t cv_osd_splice_canvas_dcb(uint32_t *m, uint32_t n, uint64_t b, uint64_t mid, uint32_t p, uint32_t t, uint32_t s, uint32_t f)
 { (void)m; (void)b; (void)mid; (void)p; (void)t; (void)s; (void)f; return n; }
 static uint32_t cv_osd_splice_canvas_dcb_multi(uint32_t *m, uint32_t n, uint64_t b, const uint64_t *mid, uint32_t nm, uint32_t p, uint32_t t, uint32_t s, uint32_t f)
@@ -382,10 +409,9 @@ static int g_vt_hooked; static uint32_t g_vt_n;
 static void vt_dump(void) {}
 static int vout_gpu_flip_title(void) { return 0; }
 static void vout_prepare_flip_tail(uint32_t *t) { (void)t; }
-static int32_t vout_submit_and_flip(uint32_t *m, uint32_t n, int32_t h, uint32_t i, uint32_t mode, int64_t a)
-{ (void)m; (void)n; (void)h; (void)i; (void)mode; (void)a; return -1; }
+static int32_t vout_submit_and_flip(uint32_t *m, uint32_t n, int32_t h, uint32_t i, uint32_t mode, int64_t a);
 static const uint32_t k_nop64_pkt[64] = { 0xC03E1000u };
-static uint32_t dummy_dcb[4096];
+static uint32_t dummy_dcb[4096];             /* a list of ours: 100 dwords, with plate the last 64 are the place for a flip */
 
 /* ---- the canvas table of a slot: which phase each generated frame is made for ---- */
 #define CV_FT_CTRL @FT_CTRL@
@@ -502,6 +528,7 @@ static void push_job(int game_buf)   /* cur_nm 0: a native frame */
     j->write_ns = write_ns[cur_nm] && write_ns[cur_nm] < j->canvas_ns ? write_ns[cur_nm] : j->canvas_ns;
     if (copy_ns && cur_nm && cur_cold) j->canvas_ns = j->write_ns = copy_ns;
     if (cur_keep) { j->canvas_ns = keep_ns; j->write_ns = 0; }
+    if (plate_us > 0 && !cur_nm && !cur_keep) { j->plate = 1; j->canvas_ns = j->write_ns = (int64_t)plate_us * 1000; }
     if (early) { j->part = 2; j->game_ns = 0; }
 }
 static void push_game_job(int game_buf)
@@ -565,7 +592,16 @@ static int32_t vo_submit_flip_raw(int32_t h, int32_t index, uint32_t mode, int64
     (void)mode; (void)a;
     @GUARD@
     if (drop && is_mid(index) && cur_frame % drop == 0) return -1;
+    if (plate_us > 0 && !cur_nm && sent_f == cur_frame && osd_label != (uint32_t)cur_frame + 1u) plate_late++;
     int32_t r = push_flip((int)index, 1); @MID_LAST@ return r;
+}
+static int32_t vout_submit_and_flip(uint32_t *m, uint32_t n, int32_t h, uint32_t i, uint32_t mode, int64_t a)   /* a flip of the GPU, behind our list in the ring */
+{
+    (void)m; (void)n; (void)h; (void)mode; (void)a;
+    if (plate_us <= 0) return -1;
+    if (qn >= @FIFO@) { over_n++; return (int32_t)0x80290012; }
+    push_job(cur_buf);
+    return push_flip((int)i, 0);
 }
 static int canvas_wait_screen(uint32_t slot, uint32_t seq)
 {
@@ -578,6 +614,7 @@ static int canvas_wait_screen(uint32_t slot, uint32_t seq)
 
 /* ---- main.c ---- */
 static int32_t hfr_desired_flip_rate(void);
+@VOUT_LETGO@
 @MAIN_FUNCS@
 static void hz_sync_flip_rate_hw(void) { hw_rate = hfr_desired_flip_rate(); g_hw_flip_rate_applied = hw_rate; }
 static void rig_canvas_done(uint64_t done_us) { (void)done_us; @CANVAS_DONE@ }
@@ -726,12 +763,18 @@ int main(int argc, char **argv)
     int reg_seen = 0;
     const int fg_until = (int)A("fg_until", -1), fg_from = (int)A("fg_from", 0), still_at = (int)A("still_at", -1), hz2_at = (int)A("hz2_at", -1), tries = (int)A("tries", 100000);
     T = 1000000;
+    eop = (int)A("eop", 0); eop_depth = (int)A("depth", 2); eop_cpu = cpu_us; eop_gpu = gpu_us; eop_frames = frames; eop_lim = lim;
+    if (eop) early = 1;
+    plate_us = (int)A("plate", 0);
+    if (plate_us > 0) dummy_dcb[100 - 64] = k_nop64_pkt[0];
     static int64_t p_start[1 << 16], p_ready[1 << 16], took[1 << 16], h_end[1 << 16];
     const int sub = (int)A("sub", 0), depth = (int)A("depth", 3), place = (int)A("place", 0), stall_at = (int)A("stall_at", -1);
     const int64_t own_ns = (int64_t)(A("own", 400) * 1000), stall_ns_in = (int64_t)(A("stall_us", 0) * 1000);   /* one long stay in the hook: the set-up */
     inject_at = (uint32_t)A("inject", 0);
     for (int k = 0; k < frames; k++) {
-        if (sub) {
+        if (eop) {                                                            /* the thread that flips */
+            for (int64_t t0 = T; eop_done < k; advance_to(T + STEP_NS)) if (T - t0 > 2000000000) { printf("ERR the GPU hangs at frame %d\n", k); return 5; }
+        } else if (sub) {
             int64_t s = k ? p_ready[k - 1] : T;
             if (k >= depth && h_end[k - depth] > s) s = h_end[k - depth];     /* the queue is full */
             while (k - inflight >= 0 && gpu_done_frame < (k - inflight > sent_f ? sent_f : k - inflight)) { advance_to(T + STEP_NS); if (T > s) s = T; }
@@ -778,7 +821,7 @@ int main(int argc, char **argv)
         if (k == fg_until) fg_on = 0;            /* generation goes off, the output and the lock stay */
         cur_buf = (int)((uint32_t)k - given_n) % nbuf_game;      /* the buffer of a frame it gave up is free again */
         cur_frame = k; cur_game_ns = (int64_t)(gpu_us[k] * 1000);
-        if (early) push_game_job(cur_buf);
+        if (early && !eop) push_game_job(cur_buf);
         if (vout) g_vo_submit_flips++; else g_flips++;
         tick_block((uint32_t)k + 1u);
         uint64_t raw = last_hook ? (uint64_t)(T - last_hook) / 1000ull : 33366ull;
@@ -792,6 +835,7 @@ int main(int argc, char **argv)
             if (T - in > hook_max) hook_max = T - in;
             if (!game_rc) break;
         }
+        eop_flipped = k;
         lost_n += !game_rc && real_f != k;
         given_n += game_rc != 0;
         @LOCK_HOLD@
@@ -818,8 +862,8 @@ stopped:
     for (int k = 0; k < frames; k++)
         printf("G %d %lld %lld %lld %u %u %u %llu %lld %lld\n", k, (long long)content[k], (long long)handed[k], (long long)done_t[k],
                plan_log[k][0], plan_log[k][1], plan_log[k][2], (unsigned long long)due_log[k], (long long)f60_log[k][0], (long long)f60_log[k][1]);
-    printf("E stall_us %llu qpeak %d over %u regime %d busy %u c236 %u c236_in %u gov %u reg_changes %u sub %u tight %u lost %u miss %u section_us %u copies %u twice %u orphan %u fault %u again %u dup %u given %u hook_us %u blank %u keep %u lag %u known %u on %u gen10 %u pend_bad %u drained %u behind %u left %u full %u\n", (unsigned long long)(stall_ns / 1000), qpeak,
-           over_n, g_hfr_60_regime, busy_skips, c236_n, c236_in, gov_changes, reg_changes, g_last_sub_mult, @TIGHT@, lost_n, miss_n, (uint32_t)(sect_max / 1000), copies_n, twice_n, orphan_n, fault_n, again_n, dup_n, given_n, (uint32_t)(hook_max / 1000), blank_n, keep_n, @F60_END@, @QD_N@, @TWO_N@);
+    printf("E stall_us %llu qpeak %d over %u regime %d busy %u c236 %u c236_in %u gov %u reg_changes %u sub %u tight %u lost %u miss %u section_us %u copies %u twice %u orphan %u fault %u again %u dup %u given %u hook_us %u blank %u keep %u lag %u known %u on %u gen10 %u pend_bad %u drained %u behind %u left %u full %u plate_late %u\n", (unsigned long long)(stall_ns / 1000), qpeak,
+           over_n, g_hfr_60_regime, busy_skips, c236_n, c236_in, gov_changes, reg_changes, g_last_sub_mult, @TIGHT@, lost_n, miss_n, (uint32_t)(sect_max / 1000), copies_n, twice_n, orphan_n, fault_n, again_n, dup_n, given_n, (uint32_t)(hook_max / 1000), blank_n, keep_n, @F60_END@, @QD_N@, @TWO_N@, plate_late);
     return 0;
 }
 """
@@ -960,6 +1004,7 @@ static int two, two_behind, cv_two_free; static TwoCanvas tc; static struct { in
         "@TWO_ARG@": 'two = (int)A("two", 0);' if two else "", "@TWO_N@": "tc.sent, tc.left, tc.full" if two else "0u, 0u, 0u",
         "@GUARD_DECL@": "static int flip_room(int32_t handle, int gen);" if "static uint64_t g_pair_t;" in m else "",
         "@GUARD@": "if (!g_fg_submitting && sceKernelGetProcessTime() - g_pair_t < 100000ull) flip_room((int32_t)h, 1);" if "static uint64_t g_pair_t;" in m else "(void)h;",
+        "@VOUT_LETGO@": '#include "vout_letgo.h"\n' + between(m, "#define OSD_VOUT_US", "\n// Full FrameGen + OSD/RCAS") if (s / "vout_letgo.h").exists() else "",
         "@VO_CANVAS@": vo_canvas, "@VO_TAIL@": vo_tail, "@FIFO@": "6",
     }
     out = HARNESS

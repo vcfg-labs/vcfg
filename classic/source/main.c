@@ -900,6 +900,7 @@ static int fa_held(void) { return fa_on(&g_fa) && !g_fo_on; }        // this gam
 #include "two_buffer_test.h"
 #include "pace_policy.h"
 #include "submit_hold.h"
+#include "vout_letgo.h"
 #include "slot_plan.h"
 #include "auto_mult.h"
 #include "free60.h"
@@ -15874,6 +15875,33 @@ static int32_t vout_submit_and_flip(uint32_t *dcb, uint32_t n_dwords, int32_t ha
     return rc;
 }
 
+// The counter, the menu or the post pass alone in front of such a flip. The pass is waited for, 4 ms at most: on a GPU that is through with the
+// game's frame it takes a fraction of one. The flip never goes behind it on the GPU (2.38-beta3 and beta4 did that, so that no frame came on the
+// screen before the counter was drawn on it): with the game's next list in the ring already and two display buffers that list waits for this flip,
+// the flip lies behind the list, and the game stands still for good (players' logs: CUSA00035 at flip 326, CUSA01069 at flip 122, the first
+// frame each that had the counter and no generated frame). In a game where the pass is late every time (vout_letgo.h) nobody waits for
+// it: the counter can flicker there, as up to beta2. Where already the sending holds the game (CUSA01069, half a second each time) the
+// counter rests, and only the menu and messages are drawn.
+#define OSD_VOUT_US 4000u
+static VoLetgo g_vl_osd;
+static int osd_vout_go(void)   // may the pass go out?
+{
+    const uint64_t now = sceKernelGetProcessTime();
+    vl_over(&g_vl_osd, now);
+    return !vl_paused(&g_vl_osd) || !g_vl_osd.slow || g_menu_open || now < g_osd_toast_until || now < g_menu_ask;
+}
+static void osd_vout_wait(uint64_t t0)   // t0: when it was sent
+{
+    volatile uint32_t *const label = g_osd_done;
+    if (!label || vl_paused(&g_vl_osd)) return;
+    const uint64_t t1 = sceKernelGetProcessTime();
+    uint64_t now = t1;
+    while (*label != g_osd_done_seq && now - t1 < OSD_VOUT_US) { sceKernelUsleep(50); now = sceKernelGetProcessTime(); }
+    if (vl_waited(&g_vl_osd, now, (uint32_t)(now - t0), *label == g_osd_done_seq, 1, 0u))
+        lg("overlay: drawn too late for its flip each time (VideoOut, %d display buffers): %s for %u s\n", g_ngame,
+           g_vl_osd.slow ? "it takes the game's time, so the counter rests" : "it is not waited for", (uint32_t)((g_vl_osd.until - now) / 1000000ull));
+}
+
 // Full FrameGen + OSD/RCAS pipeline for games that separate sceGnmSubmitCommandBuffers and sceVideoOutSubmitFlip.
 int32_t sceVideoOutSubmitFlip_hook(int32_t handle, int32_t index, uint32_t mode, int64_t arg)
 {
@@ -16089,7 +16117,7 @@ int32_t sceVideoOutSubmitFlip_hook(int32_t handle, int32_t index, uint32_t mode,
                 if (!cv_built && cv_osd_pipeline_ok()) {
                     OsdPic o = osd_picture(handle, u_idx);
                     uint32_t tidx = tile_idx_now();
-                    n = build_dcb_canvas_osd(&mine, o.va, o.w, o.h, o.pitch, tidx, pic_flush_bytes(o.pitch, o.h, tidx), slot, vf, k_nop64_pkt);
+                    if (osd_vout_go()) n = build_dcb_canvas_osd(&mine, o.va, o.w, o.h, o.pitch, tidx, pic_flush_bytes(o.pitch, o.h, tidx), slot, vf, k_nop64_pkt);
                 }
             } else if (can_fg8 && want_fg) {
                 g_inert_reason[0] = 0;
@@ -16168,7 +16196,8 @@ int32_t sceVideoOutSubmitFlip_hook(int32_t handle, int32_t index, uint32_t mode,
             } else if (!g_canvas_mode && (g_inject_on == 8 || osd_only) && !post_stop(1, 0) && g_sh8_ok && osd_fits()) {
                 OsdPic o = osd_picture(handle, u_idx);
                 uint32_t tidx = tile_idx_now();
-                n = build_dcb_post8(mine, o.va, o.w, o.h, o.pitch, tidx, pic_flush_bytes(o.pitch, o.h, tidx), slot, vf, k_nop64_pkt);
+                if (osd_vout_go()) n = build_dcb_post8(mine, o.va, o.w, o.h, o.pitch, tidx, pic_flush_bytes(o.pitch, o.h, tidx), slot, vf, k_nop64_pkt);
+                else pyr_cache_invalidate();
             } else {
                 pyr_cache_invalidate();
             }
@@ -16247,9 +16276,7 @@ int32_t sceVideoOutSubmitFlip_hook(int32_t handle, int32_t index, uint32_t mode,
                 // (the gnm path keeps its copied flip tail there too)
                 int gpu_flip = vout_gpu_flip_title() && !g_canvas_mode && dcb8 && g_pcopy_on && second_flip && !third_flip &&
                                show_idx != u_idx && n > 64u && mine[n - 64u] == k_nop64_pkt[0];
-                // The overlay / post pass alone: the flip goes behind it on the GPU. A CPU flip shows the frame before the pass has drawn on it whenever
-                // the ring still holds other work, the game's next frame for one (review of 2026-12-25; the counter flickers with FG off).
-                if (!second_flip && !cv_built && n > 64u && mine[n - 64u] == k_nop64_pkt[0]) gpu_flip = 1;
+                const int alone = !second_flip && !cv_built;   // the overlay / post pass: waited for below, never flipped by the GPU
                 if (g_submit_free > 1 && second_flip && !third_flip && dcb8 && n > 64u && mine[n - 64u] == k_nop64_pkt[0]) gpu_flip = 1;
                 int32_t s_rc = 0, vr1 = 0;
                 if (gpu_flip) {
@@ -16268,6 +16295,7 @@ int32_t sceVideoOutSubmitFlip_hook(int32_t handle, int32_t index, uint32_t mode,
                 if (s_rc != 0) fg_sent_undo(done_was, seq_was);
                 if (cv_built && s_rc != 0) canvas_submit_error(s_rc);
                 prodiag_wd_pair(s_rc == 0, wd_mid, slot, vf, wd_bytes);
+                if (alone && s_rc == 0) osd_vout_wait(vo_t_s1);
                 if (cv_built && !gpu_flip && second_flip && (s_rc != 0 || !canvas_wait_screen(slot, vf))) {
                     flip_idx = u_idx;
                     second_flip = 0;
