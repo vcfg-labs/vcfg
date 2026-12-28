@@ -6,7 +6,7 @@
 **This update does not come by itself. If you use 2.38-beta3, please install beta4 now.** The beta3 package was not complete.
 1. Download `VCFG_v2.38-beta4.pkg` below and copy it to a USB stick.
 2. On the PS4: GoldHEN > Debug Settings > Package Installer. Choose the file.
-3. The console says that it is already installed? Choose **Yes**. If it refuses: delete the VCFG app on the home screen and install again. Your settings stay.
+3. The console says "already installed"? Choose **Yes**. If that does not work: delete the VCFG app on the home screen and install the file again. Your settings stay.
 4. **Open the VCFG app once** and wait until you see your games. Done.
 
 ## Fixed since 2.38-beta3
@@ -17,7 +17,7 @@
 
 ## Good to know
 - **New game installed? Open the VCFG app once.** Until then there is no frame generation in it.
-- Uncharted 4 still crashes with frame generation on. The repair comes with the next beta. Until then switch frame generation off for this game.
+- Uncharted 4 still crashes with frame generation on. The repair comes with the next beta. Until then switch frame generation off for this one game: VCFG app, tab **01 GAMES**, press X on the game.
 - A game crashed? Just start it again and send the log: VCFG app, tab **06 BETA**. Do not press TURN OFF or WIPE ALL before that.
 
 ## Support
