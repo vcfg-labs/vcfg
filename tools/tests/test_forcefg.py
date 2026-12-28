@@ -105,6 +105,7 @@ static int sceKernelClose(int fd) { (void)fd; return 0; }
 @FORCEFG@
 static forcefg_t g_ff;
 static char g_ff_spin;
+static int g_submit_free;   /* SUBMIT HOLD: main.c */
 static int fg_next_start(void) { return 0; }   /* MENU: not a start with FG off in the file */
 static int menu_gv_canvas(void) { return g_canvas_mode; }
 @F60DECL@

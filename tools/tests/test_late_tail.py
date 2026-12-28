@@ -511,7 +511,7 @@ class TestLateTail(unittest.TestCase):
         i_d3 = flip.index("void *d3[1] = { fb };")
         sub = flip[i_d3:flip.index("int32_t r2 = gnm_submit_and_flip_raw(", i_d3)]
         self.assertIn("uint32_t *q = mine + LT_DCB2_DW;", sub)
-        self.assertIn("q[lt_n + i] = tail[i];", sub)
+        self.assertIn("q[lt_n + i] = fb[i];", sub)   # the packet without the game's label (test_flip_label.py)
         self.assertIn("s3[0] = (lt_n + tail_dw) * 4u;", sub)
         # the memory valve waits for DCB1 (g_done) and for DCB2 (g_lt_done, fg_gpu_done in debug_hooks.h: test_lowmem_valve). DCB2's
         # label is set only when it was sent, and before the submit section is left: with DCB1's alone the history could be

@@ -3,6 +3,9 @@
 Locks the hardware fix for the present-copy deadlock at frame 122 (CPU flips of our mid/copy reached the screen before
 the GPU wrote them; the copy's WaitFlipDone then waited forever): only CUSA06381 takes the SubmitAndFlip path, the
 placeholder it builds is the prepareFlip tail the gnm path already recognizes, and every failure falls back to CPU flips.
+
+And the plate with frame generation off: when our pass alone goes out, the flip goes behind it on the GPU in every title. A CPU
+flip showed the frame before the counter was drawn on it whenever the ring still held other work.
 Requires the configured LLVM tools; no console or plugin execution is involved.
 """
 import json
@@ -43,6 +46,12 @@ i = text.index('if (!g_canvas_mode && !gpu_flip && second_flip && show_idx != u_
 if not text.index('if (!gpu_flip) s_rc = vout_submit_dcb(mine, n);') < i < text.index('if (!gpu_flip) vr1 = vo_submit_flip_raw('):
     raise SystemExit('vout gpu flip: the wait is not between the submit and the first CPU flip')
 wait_block = text[i:text.index('\n                }', i) + len('\n                }')]
+# From the choice of the flip to the submit by the CPU: the real lines of the hook
+i = text.index('int gpu_flip = vout_gpu_flip_title()')
+j = text.index('if (vo_hfr && cv_built && raw_dt_us', i)
+k = text.index('if (!gpu_flip) s_rc = vout_submit_dcb(mine, n);', j)
+m = text.index('if (!gpu_flip) vr1 = vo_submit_flip_raw(handle, (int32_t)flip_idx, mode, arg);', k)
+send_block = text[i:j] + '\n' + ''.join(text[x:text.index('\n', x) + 1] for x in (k, m))
 # The gnm path recognizes game flip tails with this predicate; our placeholder must satisfy it.
 require(r"t64\[0\] == 0xC03E1000u && \(t64\[1\] >> 8\) == 0x687507u", 'gnm-path prepareFlip tail predicate')
 
@@ -56,6 +65,7 @@ extern int strcmp(const char *, const char *);
 extern char *strcpy(char *, const char *);
 #define PKT3(op, nbody, st) (0xC0000000u | (((uint32_t)(nbody) - 1u) << 16) | ((uint32_t)(op) << 8) | ((uint32_t)(st) << 1))
 static char g_title_id[16] = "CUSA00000";
+static int g_submit_free;
 ''' + k_nop + '\n' + function('vout_gpu_flip_title') + '\n' + function('vout_prepare_flip_tail') + '''
 static int waits, on_time;
 static int canvas_wait_screen(uint32_t slot, uint32_t seq) { (void)slot; (void)seq; waits++; return on_time; }
@@ -69,8 +79,40 @@ static int shown(int canvas, int gpu, int copy, int rc)
     if (!second_flip) return flip_idx == 0u && show_idx == 0u && !third_flip ? 0 : -1;
     return flip_idx != 5u ? -1 : show_idx == 7u ? 1 : 2;
 }
+/* one frame of a title that is not CUSA06381: what goes out, in its order. S our list by the CPU, F the CPU flip, G our list with the flip behind it */
+static char sent[8]; static int nsent, gpu_refuses;
+static void put(char c) { sent[nsent++] = c; sent[nsent] = 0; }
+static int32_t vout_submit_dcb(uint32_t *l, uint32_t n) { (void)l; (void)n; put('S'); return 0; }
+static int32_t vo_submit_flip_raw(int32_t h, int32_t i, uint32_t m, int64_t a) { (void)h; (void)m; (void)a; put(i == 3 ? 'F' : '?'); return 0; }
+static int32_t vout_submit_and_flip(uint32_t *l, uint32_t n, int32_t h, uint32_t i, uint32_t m, int64_t a)
+{
+    (void)h; (void)m; (void)a;
+    put(i == 3u && l[n - 64u] == 0xC03E1000u && l[n - 63u] == 0x68750777u ? 'G' : '?');   /* the driver looks for the tail at the end of the list */
+    return gpu_refuses ? -5 : 0;
+}
+#define lg(...) ((void)0)
+static const char *frame(int canvas, int pair, int built, int tail)
+{
+    static uint32_t list[200];
+    const int g_canvas_mode = canvas, cv_built = built, second_flip = pair, third_flip = 0, g_pcopy_on = 0; const void *dcb8 = list; uint32_t *mine = list;
+    const uint32_t n = tail ? 164u : 100u, u_idx = 3u, show_idx = 3u, flip_idx = 3u, mode = 1u; const int32_t handle = 1; const int64_t arg = 7;
+    for (int i = 0; i < 200; i++) list[i] = 0x11u;
+    if (tail) for (int i = 0; i < 64; i++) list[100 + i] = k_nop64_pkt[i];
+    nsent = 0; sent[0] = 0;
+    ''' + send_block + '''
+    (void)s_rc; (void)vr1; (void)g_pcopy_on; (void)dcb8; (void)show_idx; (void)u_idx;
+    return sent;
+}
 int main(void)
 {
+    if (strcmp(frame(0, 0, 0, 1), "G") || strcmp(frame(1, 0, 0, 1), "G")) return 20;     // the plate alone, classic and canvas: the flip behind it
+    if (strcmp(frame(0, 1, 0, 1), "SF") || strcmp(frame(1, 1, 1, 1), "SF")) return 21;   // a pair: as before, the CPU waits for it (below)
+    if (strcmp(frame(1, 0, 1, 1), "SF") || strcmp(frame(0, 0, 0, 0), "SF")) return 22;   // a canvas list, or one without our placeholder
+    g_submit_free = 2;                                                                   // submit_hold 0: nobody waits, so the pair's flip goes behind the list too
+    if (strcmp(frame(0, 1, 0, 1), "G") || strcmp(frame(1, 1, 1, 1), "G") || strcmp(frame(1, 1, 1, 0), "SF")) return 24;
+    g_submit_free = 0;
+    gpu_refuses = 1; if (strcmp(frame(0, 0, 0, 1), "GSF")) return 23;                    // refused: list and flip by the CPU, no frame is lost
+    gpu_refuses = 0;
     on_time = 1; if (shown(0, 0, 1, 0) != 1 || waits != 1) return 10;           // written in time: the pair as before
     on_time = 0; if (shown(0, 0, 1, 0) != 0 || waits != 1) return 11;           // late: neither the mid nor the copy
     if (shown(0, 0, 1, -1) != 0 || waits != 0) return 12;                      // refused by the GPU queue: nothing was written
@@ -98,4 +140,4 @@ llvm = pathlib.Path(cfg['llvm_bin'])
 subprocess.run([str(llvm / 'clang.exe'), '--target=x86_64-pc-windows-msvc', '-O0', '-fno-builtin',
                 '-emit-llvm', '-c', str(source), '-o', str(bitcode)], check=True)
 subprocess.run([str(llvm / 'lli.exe'), '--dlopen=msvcrt.dll', str(bitcode)], check=True)
-print('vout gpu flip: CUSA06381-only gate, prepareFlip placeholder and CPU fallbacks passed')
+print('vout gpu flip: CUSA06381-only gate, prepareFlip placeholder, CPU fallbacks and the flip behind the plate passed')

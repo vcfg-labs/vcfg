@@ -47,7 +47,7 @@ def check(h: LauncherHarness) -> None:
         for i in (0, N - 1):
             sb.app.sel = i
             for detail in (0, 1):
-                assert sb.app.games[i].id.decode() in h.draw_screen(sb.app, 0, detail=detail, dev_expand=0), (i, detail)
+                assert sb.app.games[i].id.decode() in h.draw_screen(sb.app, 0, detail=detail), (i, detail)
         print("2 the first and the last game are drawn, with and without an icon")
 
         p = h.lib.harness_ini_update(app, b"", 1)
@@ -63,12 +63,12 @@ def check(h: LauncherHarness) -> None:
         print(f"3 every title has one section in plugins.ini ({len(ini)} bytes)")
 
         last = sb.app.games[N - 1]
-        last.dev.manual_mode, last.eng_sel, last.buf_sel = 1, 1, 1
+        last.fgp_sel, last.dev.fps_lock, last.opt.changed = 2, 3, 1
         h.lib.harness_save_settings(app)
-        last.eng_sel = last.buf_sel = 0
+        last.fgp_sel = last.dev.fps_lock = 0
         h.lib.harness_load_settings(app)
         last = sb.app.games[N - 1]
-        assert (last.eng_sel, last.buf_sel) == (1, 1), (last.eng_sel, last.buf_sel)
+        assert (last.fgp_sel, last.dev.fps_lock) == (2, 3), (last.fgp_sel, last.dev.fps_lock)
         print("4 the choices of the last title survive a save and a load")
 
 

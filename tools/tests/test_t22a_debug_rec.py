@@ -381,6 +381,7 @@ static volatile uint64_t g_rel_t = 0;
 static volatile uint32_t g_pll_period_q8 = (16683u << 8) | 85u;
 static uint64_t g_freq = 1000000ull;
 static uint64_t g_pair_next = 0;
+static int g_submit_free;
 static QDrain g_qd;
 
 /* Discrete-event simulation clock & hardware VBlank flip queue */

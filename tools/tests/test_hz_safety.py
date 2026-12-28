@@ -308,6 +308,16 @@ static int hz_query_active(int vo) { (void)vo; g_mock_query_calls++; return g_mo
 static void hz_sync_timing_for_out(int hz) { __atomic_store_n(&g_out_hz, hz, __ATOMIC_RELEASE); }
 static void hz_sync_flip_rate_hw(void) { g_mock_flip_rate_syncs++; }
 static int file_exists(const char *p) { FILE *f = fopen(p, "rb"); if (!f) return 0; fclose(f); return 1; }
+typedef struct { struct { long long tv_sec; } st_mtim; } Ps4Stat;   /* the time is the first number the case has written for it */
+static struct { char p[200]; long long t; } g_mock_mtime[4];
+static int ps4_stat(const char *p, Ps4Stat *st) {
+    if (!file_exists(p)) return -1;
+    for (int i = 0; i < 4; i++) if (!strcmp(g_mock_mtime[i].p, p)) { st->st_mtim.tv_sec = g_mock_mtime[i].t; return 0; }
+    st->st_mtim.tv_sec = 0; return 0;
+}
+static void put(int i, const char *p, long long t) { if (!file_exists(p)) { FILE *f = fopen(p, "wb"); fputs("x", f); fclose(f); } snprintf(g_mock_mtime[i].p, sizeof(g_mock_mtime[i].p), "%s", p); g_mock_mtime[i].t = t; }
+#define VCFG_TRACE_VERSION "9.9"
+''' + extract_func(BUSY_H, "static inline int mark_holds(") + "\n" + extract_func(MAIN_C, "static int flag_fd_text(") + r'''
 static unsigned char *read_all(const char *p, size_t *len) {
     FILE *f = fopen(p, "rb");
     if (!f) { *len = 0; return NULL; }
@@ -1012,6 +1022,42 @@ static int case_no_is_no(void) {
     { static int32_t a[8]; a[0] = NO; a[1] = BUSY; g_mock_blind_after = 1; int r = apply(a, 0); g_mock_blind_after = 0; ASSERT(r == -1 && !strcmp(g_mock_chg3_flags, "08")); }
     return 0;
 }
+/* a game that crashes inside the change is not put through it again at every start */
+static void fresh(void);
+static int case_a_crash_in_the_change(void) {
+    static const char *const rep[2] = { LOG_DIR "/crash-CUSA00001.txt", LOG_DIR "/crash-CUSA00001.prev.txt" };
+#define CLEAN() (sceKernelUnlink(LOG_DIR "/hz_try"), sceKernelUnlink(rep[0]), sceKernelUnlink(rep[1]), sceKernelUnlink(LOG_DIR "/hz_died-CUSA00001"))
+#define TICK1() hz_io_tick_5(g_mock_now)
+    sceKernelUnlink(LOG_DIR "/hz_confirmed.ini"); CLEAN(); fresh(); hz_init_edid(); hz_confirm_save(g_edid_crc, 120);
+    for (int prev = 0; prev < 2; prev++) for (int d = -1; d <= 5; d++) {   /* the report: d s after the mark, where frame 120 has left it */
+        CLEAN(); fresh(); TICK1(); ASSERT(g_out_hz == 120 && file_exists(LOG_DIR "/hz_try"));
+        put(0, LOG_DIR "/hz_try", 1000); put(1, rep[prev], 1000 + d);
+        fresh(); TICK1();
+        const int in = d >= 0 && d <= 3;
+        ASSERT(in == !g_mock_chg3_flags[0] && in == file_exists(LOG_DIR "/hz_died-CUSA00001"));
+        if (!in) continue;
+        ASSERT(g_out_hz == 60 && !strcmp(g_osd_toast, "120 HZ CRASHED: PICK IT IN MENU") && strlen(g_osd_toast) < 32);
+        for (int i = 0; i < 3; i++) { sceKernelUnlink(rep[prev]); fresh(); TICK1(); ASSERT(!g_mock_chg3_flags[0]); }     /* the good starts since do not bring it back */
+        strcpy(g_title_id, "CUSA00002"); fresh(); TICK1(); ASSERT(g_out_hz == 120); strcpy(g_title_id, "CUSA00001");      /* another game has nothing to do with it */
+        g_mock_now += 11000000ull; g_flips += 60; TICK1(); fresh(); TICK1(); ASSERT(!g_mock_chg3_flags[0]);                /* nor does its good end clear this one */
+        fresh(); g_hz_apply_req = HZ_ASKED; TICK1(); ASSERT(g_out_hz == 120 && !file_exists(LOG_DIR "/hz_died-CUSA00001"));   /* the player asks */
+        g_hz_confirm_until = 0; g_mock_now += 11000000ull; g_flips += 60; TICK1(); fresh(); TICK1(); ASSERT(g_out_hz == 120);
+        CLEAN(); fresh(); TICK1(); put(0, LOG_DIR "/hz_try", 1000); put(1, rep[prev], 1000 + d); fresh(); TICK1(); ASSERT(!g_mock_chg3_flags[0]);
+        sceKernelUnlink(LOG_DIR "/hz_died-CUSA00001"); put(0, LOG_DIR "/hz_try", 1000); put(1, rep[1], 1000 + d);   /* RETRY: the note goes, the report is kept as .prev */
+        fresh(); TICK1(); ASSERT(g_out_hz == 120);
+        { FILE *f = fopen(LOG_DIR "/hz_died-CUSA00001", "wb"); fputs("crashed 1 s into the change to 120 Hz v=9.8\n", f); fclose(f); }
+        put(0, LOG_DIR "/hz_try", 2000);   /* the mark of the start before, long after that report */
+        fresh(); TICK1(); ASSERT(g_out_hz == 120);                                                                       /* another version tries again */
+    }
+    /* the game that crashed is not the next one that asks: its note is written before the mark of this one takes the place of its mark */
+    CLEAN(); fresh(); TICK1(); put(0, LOG_DIR "/hz_try", 1000); put(1, rep[0], 1001);
+    strcpy(g_title_id, "CUSA00002"); fresh(); TICK1(); ASSERT(g_out_hz == 120 && file_exists(LOG_DIR "/hz_died-CUSA00001") && !file_exists(LOG_DIR "/hz_died-CUSA00002"));
+    strcpy(g_title_id, "CUSA00001"); fresh(); TICK1(); ASSERT(!g_mock_chg3_flags[0] && !strcmp(g_osd_toast, "120 HZ CRASHED: PICK IT IN MENU"));
+    /* a report of another game's crash, or the mark of another game, is not ours */
+    CLEAN(); strcpy(g_title_id, "CUSA00002"); fresh(); TICK1(); strcpy(g_title_id, "CUSA00001"); put(0, LOG_DIR "/hz_try", 1000); put(1, rep[0], 1001); fresh(); TICK1(); ASSERT(g_out_hz == 120);
+    CLEAN(); memset(g_mock_mtime, 0, sizeof(g_mock_mtime)); sceKernelUnlink(LOG_DIR "/hz_confirmed.ini");
+    return 0;
+}
 /* what a start asks, and what the player asks in the menu */
 static void fresh(void) {
     g_cfg.target_hz = 120; g_hz_last_err = 0; g_hz_confirm_until = 0; g_mock_follow = 1; g_mock_chg3_rc = 0; g_mock_chg3_answers = NULL; g_hz_try_t = 0;
@@ -1143,6 +1189,7 @@ int main(void) {
         { "hz5_c236_toggle_while_draining", case_hz5_c236_toggle_while_draining },
         { "no_is_no", case_no_is_no },
         { "a_start_asks_only_what_it_knows", case_a_start_asks_only_what_it_knows },
+        { "a_crash_in_the_change", case_a_crash_in_the_change },
     };
     int bad = 0;
     for (unsigned i = 0; i < sizeof(cases) / sizeof(cases[0]); i++) {

@@ -57,6 +57,8 @@ class Kernels:
         lib.rt_set_texture.argtypes = [ctypes.c_uint32, ctypes.c_void_p] + [ctypes.c_uint32] * 4
         self.kern = {n: ctypes.cast(getattr(lib, 'k_' + n), ctypes.c_void_p).value for n in names}
         self.steps = {s['name']: s for s in self.man['steps']}
+        for n, x, y in re.findall(r'\{ "(\w+_720(?:_y)?)", \w+, \d+u, \w+, \w+, (\d+)u, (\d+)u, ', plan):
+            self.steps[n] = dict(gx=int(x), gy=int(y))
         self.pool_bytes = self.man['pool_bytes']
         self.pool = np.zeros(self.pool_bytes + 64, np.uint8)
         ctypes.c_void_p.in_dll(lib, 'g_pool').value = self.pool.ctypes.data
@@ -123,7 +125,7 @@ class Kernels:
         return arr
 
     def run(self, name):
-        s = self.steps[BASE_OF.get(name, name)]
+        s = self.steps.get(name) or self.steps[BASE_OF[name]]
         before = self.oob.value
         assert self.lib.rt_run(self.kern[name], s['gx'], s['gy'], int(name in FIBERS)) == 0, name
         assert self.oob.value == before or self.lax, (name, self.oob.value - before)

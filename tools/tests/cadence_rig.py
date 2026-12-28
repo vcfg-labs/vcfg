@@ -8,7 +8,9 @@ the pre-submit pacer to the last flip; from canvas_live.h the code that writes t
 
 What is simulated: VideoOut (a FIFO of flips, at most one latched per vblank, the hardware flip rate), the GPU (one
 ring: the game's work, the wait for the generated buffers, our passes), the monitor thread (a 500 us poll) and a game
-(CPU work, GPU work, its own limiter, 2 or 3 buffers, two frames in flight).
+(CPU work, GPU work, its own limiter, 2 or 3 buffers, two frames in flight). With sub=1 the game has two threads: its main loop makes the
+frames and hands them to a queue of `depth`, a thread of its own takes them out, works `own` us and flips. Run.lag then has, per frame in ms:
+when the main loop began it, handed it over, when the thread took it, came to the hook, was back from it.
 
 Used by test_cadence_table.py (the pinned default cadence) and test_slot_plan.py. `build(root)` takes another source
 tree, so the same rig runs the code of an older commit.
@@ -98,6 +100,7 @@ static Job jq[JMAX];
 static int jr, jw;
 static int64_t gpu_done_frame = -1, front_done = -1;
 static int64_t done_t[1 << 16];
+static uint32_t wait_us[1 << 16];            /* and how long its canvas waited for the generated buffers */
 static uint64_t stall_ns;                    /* our WaitFlipDone held the ring */
 static volatile uint32_t cv_lp_frame_us, cv_lp_fence_us;   /* canvas_harvest: the last finished canvas frame */
 
@@ -137,6 +140,7 @@ static void gpu_step(int64_t dt)
             for (int i = 0; i < qn; i++) if (q[i].frame == j->frame) q[i].ready = 1;
             gpu_done_frame = j->frame;
             done_t[j->frame & 0xFFFF] = T;
+            wait_us[j->frame & 0xFFFF] = (uint32_t)(j->stall / 1000);
             if (j->nm) { cv_lp_frame_us = (uint32_t)(j->canvas_ns / 1000); cv_lp_fence_us = (uint32_t)(j->stall / 1000); }
             jr++;
         }
@@ -144,7 +148,9 @@ static void gpu_step(int64_t dt)
 }
 
 /* ---- state of main.c the extracted code reads ---- */
-static struct { int framegen, uncap_auto, fps_lock, fg_mult, target_hz, pace_order, dbg_rec_shift, present_copy, preset, render_mode; } g_cfg;
+static struct { int framegen, uncap_auto, fps_lock, fg_mult, target_hz, pace_order, dbg_rec_shift, present_copy, preset, render_mode, below30; } g_cfg;
+static int g_submit_free;                    /* SUBMIT HOLD: 2 = nothing of ours waits on the thread that flips, 1 = not in this frame */
+@OWN_PACE@
 static uint64_t g_freq = 1000000000ull;
 static volatile int g_out_hz = 60;
 static struct { int on, lock, route; } g_ff;   /* Force FG: the lock is set for it, the player's own values are kept here */
@@ -152,7 +158,7 @@ static int g_fg_off, g_canvas_mode = 1, g_nmid = 1, g_ov_only, g_boot_fg_off, g_
 static volatile uint32_t g_eff_mult = 2u, g_last_sub_mult = 1u;
 static volatile int g_hfr_60_regime;
 static volatile uint32_t g_hfr_60_probe;
-static int32_t g_game_flip_rate = 0;
+static int32_t g_game_flip_rate = 0; static int g_lock_rate, g_lock_rate_set; static volatile int32_t g_hw_flip_rate_applied = -1; static int32_t lock_flip_rate(void);
 static volatile uint32_t g_vb_win_q8;
 static volatile uint32_t g_last_hz_x10 = 599u;
 static volatile uint64_t g_vblank_t_us, g_vblank_cnt, g_pll_phi_us, g_pll_vb_cnt, g_pll_last_real_vb_us;
@@ -189,7 +195,8 @@ static void fg_sent_undo(volatile uint32_t *done, uint32_t seq) { g_done = done;
 static void fg_slot_reused(uint32_t slot) { (void)slot; }
 static uint32_t g_lt_n[4];
 #define VCFG_2BUF_TEST 0
-#define INJECT_AFTER_FLIPS 0u
+static uint32_t inject_at;                   /* so many flips before anything of ours counts */
+#define INJECT_AFTER_FLIPS inject_at
 #define SLOT0 0u
 #define SLOT_SZ 0x1000u
 #define SLOT_TB2_OFF 0x800u
@@ -395,6 +402,7 @@ static int cur_cold, mid_f = -1;
 static int cur_keep; static int64_t keep_ns;     /* FREE60: this frame only keeps the canvas going; what that costs */
 static uint32_t again_n;                     /* a pair made for a frame whose generated frame is out already */
 static uint32_t busy_skips, copies_n, last_canvas_seq;
+@TWO_DECL@
 static int64_t copy_ns;                      /* > 0: the canvas time of a hitch or cold pair (copies of the real frame); 0: hitches are not looked at */
 static uint32_t cv_last_dt, cv_dt_seen[2];
 @HITCH_FN@
@@ -444,7 +452,9 @@ static uint32_t canvas_build_multi(uint32_t **out, uint64_t B, const uint64_t *m
     (void)out; (void)B; (void)pitch; (void)tile; (void)seq; (void)dt_us; (void)route; (void)handle; (void)tail;
     /* canvas_build_locked: the frame before is still on the GPU -> a native frame; the frame after a gap is cold (the
        generated frames are copies of the new real one) */
+    @TWO@
     if (last_canvas >= 0 && gpu_done_frame < last_canvas) { busy_skips++; return 0u; }
+    @TWO_LABEL@
     if (gov_off) return 0u;                  /* off_from .. off_to: the governor is on tier OFF */
     if (last_canvas > 0) {
         cv_moved = (float)((double)(content[last_canvas] - content[last_canvas - 1]) / 1e6 * move_px);
@@ -460,6 +470,7 @@ static uint32_t canvas_build_multi(uint32_t **out, uint64_t B, const uint64_t *m
         if (hitch || cur_cold) { cur_cold = 1; copies_n++; cv_last_dt = 0; }   /* canvas_harvest: a copy forgets it, before the next build */
     }
     last_canvas = cur_frame;
+    @TWO_SENT@
     if (cv_keep_only) { keep_n++; cur_nm = 0; cur_keep = 1; return 100u; }
     slot_nm[slot] = n_mids_out;
     cv_pend_c236 = use_c236 && n_mids_out == 1u && !cv_plan_multi;
@@ -517,6 +528,8 @@ static int dcb_mem_ok(uintptr_t a, size_t n) { (void)a; (void)n; return 1; }
 #include "flip_stats.h"   /* the real counters of large flips */
 static uint32_t game_list[64];               /* the game's command list: the same memory for every frame, other contents */
 static int drop, drop_f = -1;                /* every so many frames the first flip is refused, once */
+static int ups; static void ups_late(uint32_t i) { (void)i; }
+static void **rig_own;                       /* the lists of the game as they came: a second call with them carries its work again */
 static int push_flip(int buf, int ready)     /* a full queue refuses it */
 {
     if (qn >= @FIFO@) { over_n++; return (int32_t)0x80290012; }      /* what VideoOut says then */
@@ -535,9 +548,9 @@ static int32_t gnm_submit_and_flip_raw(int wl, uint32_t w, uint32_t c, void **d,
 {
     (void)wl; (void)w; (void)c; (void)d; (void)s; (void)cc; (void)cs; (void)h; (void)m; (void)a;
     @GUARD@
-    if (first_flip) {
+    if (first_flip || (d == rig_own && refused_f == cur_frame)) {
         first_flip = 0; refused_f = -1;
-        if (drop && cur_frame % drop == 0 && drop_f != cur_frame) { drop_f = refused_f = cur_frame; return -1; }
+        if (drop && cur_frame % drop == 0 && drop_f != cur_frame) { drop_f = refused_f = cur_frame; return (int32_t)0x8029001c; }
         if (qn >= @FIFO@) { refused_f = cur_frame; over_n++; return (int32_t)0x80290012; }
         twice_n += sent_f == cur_frame; sent_f = cur_frame;
         push_job(cur_buf);
@@ -566,7 +579,7 @@ static int canvas_wait_screen(uint32_t slot, uint32_t seq)
 /* ---- main.c ---- */
 static int32_t hfr_desired_flip_rate(void);
 @MAIN_FUNCS@
-static void hz_sync_flip_rate_hw(void) { hw_rate = hfr_desired_flip_rate(); }
+static void hz_sync_flip_rate_hw(void) { hw_rate = hfr_desired_flip_rate(); g_hw_flip_rate_applied = hw_rate; }
 static void rig_canvas_done(uint64_t done_us) { (void)done_us; @CANVAS_DONE@ }
 @MAIN_EXTRA@
 
@@ -588,7 +601,8 @@ static void hook_gnm(uint32_t index, uint64_t raw_dt_us)
     const int64_t flipArg = 0; const uint32_t tail_dw = 64; const uint32_t *tail64 = k_nop64_pkt, *tail = k_nop64_pkt;
     void *gl[1] = { game_list }; uint32_t gs[1] = { sizeof(game_list) };
     void **dcb = gl, **ccb = NULL, **d2 = NULL, **c2 = NULL; uint32_t *dcbSz = gs, *ccbSz = NULL, *s2 = NULL, *cs2 = NULL;
-    void **own_d = dcb; const uint32_t *own_s = dcbSz, own_n = count; (void)own_d; (void)own_s; (void)own_n;
+    void **own_d = dcb, **own_c = ccb; uint32_t *own_s = dcbSz, *own_cs = ccbSz; const uint32_t own_n = count; (void)own_d; (void)own_s; (void)own_n; (void)own_c; (void)own_cs;
+    rig_own = own_d;
     game_list[1] = (uint32_t)cur_frame;
     @OWED_GNM@
     uint32_t *mine = dummy_dcb, *fb = dummy_dcb, *fb2 = dummy_dcb, *fb3 = dummy_dcb;
@@ -671,18 +685,22 @@ int main(int argc, char **argv)
     g_auto_route = (int)A("auto", 1);
     if ((int)A("force_fg", 0)) { g_ff.on = 1; g_ff.lock = g_cfg.fps_lock; g_ff.route = g_auto_route; g_cfg.fps_lock = 30; g_auto_route = 0; }
     g_nmid = (int)A("nmid", 1); g_canvas_mode = (int)A("canvas", 1);
-    g_game_flip_rate = (int)A("game_rate", 0); pace_timer_cfg = (int)A("timer", 0); g_cfg.pace_order = (int)A("pace_order", 0);
+    g_game_flip_rate = (int)A("game_rate", 0); g_lock_rate = (int)A("lock_rate", 0); pace_timer_cfg = (int)A("timer", 0); g_cfg.pace_order = (int)A("pace_order", 0);
     nbuf_game = g_ngame = (int)A("nbuf", 3);
     if (nbuf_game > g_mbase) g_mbase = nbuf_game;   /* ours lie behind the game's */
     int inflight = (int)A("inflight", 2);
     int64_t lim = (int64_t)(A("limit_us", 0) * 1000);
+    const int fast_at = (int)A("fast_at", -1), fast_to = (int)A("fast_to", -1);   /* sub=1: a load or a menu without the limiter of the game */
+    const int64_t lim_was = lim, fast_ns = (int64_t)(A("fast_us", 0) * 1000);
     const int64_t late_ok = (int64_t)(A("limit_catch", 1000) * 1000);   /* a frame up to this late keeps the limiter's beat: the next one catches up */
     cost_ns[1] = (int64_t)(A("c1", 5200) * 1000); cost_ns[2] = (int64_t)(A("c2", 4000) * 1000); cost_ns[3] = (int64_t)(A("c3", 8300) * 1000);
     /* w1..w3: how much of c1..c3 waits for the buffers; 0 = all of it */
     write_ns[1] = (int64_t)(A("w1", 0) * 1000); write_ns[2] = (int64_t)(A("w2", 0) * 1000); write_ns[3] = (int64_t)(A("w3", 0) * 1000);
     for (int i = 0; i < 16; i++) g_buf[i] = 0x100000ull * (uint64_t)(i + 1);
     @SETUP@
+    g_submit_free = 2 * (int)A("submit_free", 0); g_submit_own = (int)A("submit_own", 0) & 1; @THERE@   /* 1: own pace, 3: and the wait for the display */
     use_c236 = (uint32_t)A("c236", 0);
+    @TWO_ARG@
     const int64_t front_ns = (int64_t)(A("front", 0) * 1000); copy_ns = (int64_t)(A("copy", 0) * 1000);
     no_vec = (int)A("no_vec", (double)use_c236);
     tick_ns = (int64_t)(A("tick_us", 0) * 1000);
@@ -708,7 +726,24 @@ int main(int argc, char **argv)
     int reg_seen = 0;
     const int fg_until = (int)A("fg_until", -1), fg_from = (int)A("fg_from", 0), still_at = (int)A("still_at", -1), hz2_at = (int)A("hz2_at", -1), tries = (int)A("tries", 100000);
     T = 1000000;
+    static int64_t p_start[1 << 16], p_ready[1 << 16], took[1 << 16], h_end[1 << 16];
+    const int sub = (int)A("sub", 0), depth = (int)A("depth", 3), place = (int)A("place", 0), stall_at = (int)A("stall_at", -1);
+    const int64_t own_ns = (int64_t)(A("own", 400) * 1000), stall_ns_in = (int64_t)(A("stall_us", 0) * 1000);   /* one long stay in the hook: the set-up */
+    inject_at = (uint32_t)A("inject", 0);
     for (int k = 0; k < frames; k++) {
+        if (sub) {
+            int64_t s = k ? p_ready[k - 1] : T;
+            if (k >= depth && h_end[k - depth] > s) s = h_end[k - depth];     /* the queue is full */
+            while (k - inflight >= 0 && gpu_done_frame < (k - inflight > sent_f ? sent_f : k - inflight)) { advance_to(T + STEP_NS); if (T > s) s = T; }
+            lim = k >= fast_at && k < fast_to ? fast_ns : lim_was;
+            rig_load = (int)A("load", 0) && k >= fast_at && k < fast_to;   /* that stretch is a loading screen */
+            if (lim) { if (s < grid + lim) s = grid + lim; grid = (s - (grid + lim) < late_ok) ? grid + lim : s; }
+            @PLACE@
+            p_start[k] = began[k] = content[k] = s; p_ready[k] = s + (int64_t)(cpu_us[k] * 1000);
+            if (T < p_ready[k]) advance_to(p_ready[k]);                       /* the thread waits for the frame, or the frame has waited for the thread */
+            took[k] = T;
+            advance_to(T + own_ns);
+        } else {
         if (lim && k >= limit_from) { if (T < grid + lim) advance_to(grid + lim); grid = (T - (grid + lim) < late_ok) ? grid + lim : T; }
         for (int64_t t0 = T; k - inflight >= 0 && gpu_done_frame < (k - inflight > sent_f ? sent_f : k - inflight); advance_to(T + STEP_NS)) {   /* frames in flight */
             if (still_t1 - still_t0 > 500000000000ll && T - t0 > 60000000000ll) { frames = k; goto stopped; }   /* the display never moves again: the game waits for its GPU */
@@ -725,6 +760,7 @@ int main(int argc, char **argv)
             content[k] = clock_mean && a ? content[k - 1] + (began[k] - began[k - a]) / a : s;
         }
         advance_to(T + (int64_t)(cpu_us[k] * 1000));
+        }
         @F60_START@
         if (g_rel_t) {   /* flip_inner_ex: the game's own time release -> hand-over */
             uint64_t us = sceKernelGetProcessTime() - g_rel_t;
@@ -751,6 +787,7 @@ int main(int argc, char **argv)
             if (again) advance_to(T + 16000000);
             game_rc = 0;
             int64_t in = T;
+            if (k == stall_at) advance_to(T + stall_ns_in);
             if (vout) hook_vout((uint32_t)cur_buf, raw); else hook_gnm((uint32_t)cur_buf, raw);
             if (T - in > hook_max) hook_max = T - in;
             if (!game_rc) break;
@@ -758,6 +795,7 @@ int main(int argc, char **argv)
         lost_n += !game_rc && real_f != k;
         given_n += game_rc != 0;
         @LOCK_HOLD@
+        h_end[k] = T;
         gov_changes += k && (gov_seen[0] != cv_gov_n_mids || gov_seen[1] != cv_gov_pair_slots);   /* cv_gov_sample: its windows start again */
         gov_seen[0] = cv_gov_n_mids; gov_seen[1] = cv_gov_pair_slots;
         reg_changes += k && reg_seen != g_hfr_60_regime; reg_seen = g_hfr_60_regime;
@@ -774,13 +812,14 @@ int main(int argc, char **argv)
     }
     advance_to((T > still_t1 ? T : still_t1) + 200000000);
 stopped:
+    for (int k = 0; sub && k < frames; k++) printf("L %lld %lld %lld %lld %lld\n", (long long)p_start[k], (long long)p_ready[k], (long long)took[k], (long long)handed[k], (long long)h_end[k]);
     for (int i = 0; i < nshown; i++)
         printf("S %d %d %lld %u\n", shown[i].frame, shown[i].kind, (long long)shown[i].vb, shown[i].t_q16);
     for (int k = 0; k < frames; k++)
         printf("G %d %lld %lld %lld %u %u %u %llu %lld %lld\n", k, (long long)content[k], (long long)handed[k], (long long)done_t[k],
                plan_log[k][0], plan_log[k][1], plan_log[k][2], (unsigned long long)due_log[k], (long long)f60_log[k][0], (long long)f60_log[k][1]);
-    printf("E stall_us %llu qpeak %d over %u regime %d busy %u c236 %u c236_in %u gov %u reg_changes %u sub %u tight %u lost %u miss %u section_us %u copies %u twice %u orphan %u fault %u again %u dup %u given %u hook_us %u blank %u keep %u lag %u known %u on %u gen10 %u pend_bad %u drained %u\n", (unsigned long long)(stall_ns / 1000), qpeak,
-           over_n, g_hfr_60_regime, busy_skips, c236_n, c236_in, gov_changes, reg_changes, g_last_sub_mult, @TIGHT@, lost_n, miss_n, (uint32_t)(sect_max / 1000), copies_n, twice_n, orphan_n, fault_n, again_n, dup_n, given_n, (uint32_t)(hook_max / 1000), blank_n, keep_n, @F60_END@, @QD_N@);
+    printf("E stall_us %llu qpeak %d over %u regime %d busy %u c236 %u c236_in %u gov %u reg_changes %u sub %u tight %u lost %u miss %u section_us %u copies %u twice %u orphan %u fault %u again %u dup %u given %u hook_us %u blank %u keep %u lag %u known %u on %u gen10 %u pend_bad %u drained %u behind %u left %u full %u\n", (unsigned long long)(stall_ns / 1000), qpeak,
+           over_n, g_hfr_60_regime, busy_skips, c236_n, c236_in, gov_changes, reg_changes, g_last_sub_mult, @TIGHT@, lost_n, miss_n, (uint32_t)(sect_max / 1000), copies_n, twice_n, orphan_n, fault_n, again_n, dup_n, given_n, (uint32_t)(hook_max / 1000), blank_n, keep_n, @F60_END@, @QD_N@, @TWO_N@);
     return 0;
 }
 """
@@ -799,8 +838,9 @@ def source(root: pathlib.Path = ROOT) -> str:
     vo = m.index("int32_t sceVideoOutSubmitFlip_hook(")
     f60 = "static int free60_frame(" in m                                   # FREE60
     qd = "static int queue_drain(" in m                                      # QUEUE DRAIN
+    two = (s / "two_canvas.h").exists()
     names = ["static uint32_t refresh_period_q8(void)\n{", "static uint32_t fg_eff_mult_now(void)\n{",
-             "static int uncap_flip(void)", "static int32_t hfr_desired_flip_rate(void)\n{", "static uint32_t hfr_pair_nvb(uint32_t em)\n{",
+             "static int uncap_flip(void)", *(x for x in ("static int32_t lock_flip_rate(void)\n{", "static int32_t native_flip_rate(void)\n{") if x in m), "static int32_t hfr_desired_flip_rate(void)\n{", "static uint32_t hfr_pair_nvb(uint32_t em)\n{",
              "static void vblank_pll_update(uint64_t vb_cnt, uint64_t vb_time_us)\n{",
              "static uint32_t vblank_period_us(void)\n{", "static uint32_t vblank_to_next_edge_us(",
              "static uint32_t pll_predict_t_interp_q16(", "static void pll_commit_frame_vblank(",
@@ -885,6 +925,13 @@ def source(root: pathlib.Path = ROOT) -> str:
         "@F60_LOG@": """f60_log[k][0] = g_f60.on; f60_log[k][1] = g_f60.lat;
         if (cv_fill60) { int own = 0; for (int i = 0; i < qn; i++) own += !q[i].kind; pend_bad += free60_pending(qn, is_mid(on_screen)) != own - (is_mid(on_screen) && own); }""" if f60 else "",
         "@LOCK_DEFAULT@": "60" if lock else "30",             # what a config without the key means in that tree
+        "@OWN_PACE@": '#include "submit_hold.h"\nstatic SubmitHold g_sh;\nstatic int scePthreadGetthreadid(void) { return 1; }\nstatic int rig_load; static int gv_loading_now(void) { return rig_load; }' if (s / "submit_hold.h").exists() else "static int g_submit_own, rig_load;",
+        "@THERE@": 'g_submit_there = (int)A("submit_own", 0) == 3;' if "g_submit_there" in m else "",
+        "@PLACE@": """if (place) {   /* the main loop has just got an event of the display. 1: submit_hold_ps4.h holds it, 2: another thread that nobody waits for */
+                uint64_t due = sh_wake(&g_sh, (uint64_t)s);
+                g_sh.held_us = due > (uint64_t)s ? (uint32_t)((due - (uint64_t)s) / 1000u) : 0u;
+                if (due > (uint64_t)s && place == 1) s = (int64_t)due;
+            }""" if (s / "submit_hold.h").exists() else "",
         "@TIGHT@": "g_lk.tight" if lock and "tight" in m else "0u",
         "@LOCK_HOLD@": "if (!vout) lock_hold(1, g_flips);" if lock else "", "@LOCK_VO@": "lock_hold(handle, vf);" if lock else "",
         "@GNM_NATIVE@": "if (g_canvas_mode || !want_fg) {\n" + block(m, "                if (n == 0) {\n", fi).replace("return rc0;", "{ game_rc = rc0; return; }") + "\n    }",
@@ -897,6 +944,20 @@ def source(root: pathlib.Path = ROOT) -> str:
         "@MID_LAST@": "if (r == 0) g_mid_last = 0;" if "static int g_mid_last;" in m else "", "@MID_WANT@": " && !g_mid_last" if m.count("if (osd_only || g_mid_last) want_fg = 0;") == 2 else "",
         "@QD_LOOK@": "{ uint32_t r = 0; for (int i = 0; i < qn; i++) r += q[i].ready != 0; qd_look(&g_qd, (uint64_t)vb_n, vt, (uint64_t)(T / 1000), (refresh_period_q8() + 128u) >> 8, r); }" if qd else "",
         "@QD_N@": "g_qd.dropped" if qd else "0u",
+        # TWO CANVASES: canvas_live.h cv_two_ask, a canvas behind one that still waits (two=1)
+        "@TWO_DECL@": """#include "two_canvas.h"
+static uint32_t vblank_period_us(void);
+static int two, two_behind, cv_two_free; static TwoCanvas tc; static struct { int64_t f; uint32_t behind, dt; } cvq[8]; static uint32_t cvq_r, cvq_w;""" if two else "",
+        "@TWO@": """for (; cvq_r != cvq_w && cvq[cvq_r & 7u].f <= gpu_done_frame; cvq_r++) tc_done(&tc, cvq[cvq_r & 7u].behind, wait_us[cvq[cvq_r & 7u].f & 0xFFFF], cvq[cvq_r & 7u].dt);
+    two_behind = 0;
+    if (two && cvq_r != cvq_w) {
+        int go = !cv_two_free || cvq_w - cvq_r > 1u || n_mids_out != 1u || route != 1u || g_out_hz >= 100 || cv_plan_multi || cv_fill60 || cv_keep_only ? TC_ONE : tc_ask(&tc, (uint64_t)(T / 1000), 2u * vblank_period_us());
+        if (go == TC_LEAVE) return 0u;
+        if (go == TC_GO) { two_behind = 1; goto sent; }
+    }""" if two else "",
+        "@TWO_LABEL@": "sent:" if two else "",
+        "@TWO_SENT@": "if (two) { cvq[cvq_w & 7u].f = cur_frame; cvq[cvq_w & 7u].dt = dt_us; cvq[cvq_w++ & 7u].behind = (uint32_t)two_behind; }" if two else "",
+        "@TWO_ARG@": 'two = (int)A("two", 0);' if two else "", "@TWO_N@": "tc.sent, tc.left, tc.full" if two else "0u, 0u, 0u",
         "@GUARD_DECL@": "static int flip_room(int32_t handle, int gen);" if "static uint64_t g_pair_t;" in m else "",
         "@GUARD@": "if (!g_fg_submitting && sceKernelGetProcessTime() - g_pair_t < 100000ull) flip_room((int32_t)h, 1);" if "static uint64_t g_pair_t;" in m else "(void)h;",
         "@VO_CANVAS@": vo_canvas, "@VO_TAIL@": vo_tail, "@FIFO@": "6",
@@ -934,6 +995,7 @@ class Run:
     vb_us: float
     due: list         # per frame: the refresh its first generated frame is planned for, us (slot planner; else 0)
     free: list        # per frame, FREE60: (it runs, a frame's time to its refresh, us)
+    lag: list = None  # per frame, sub=1: ms, see above
 
 
 def run(exe: pathlib.Path, hz: int, trace, **kw) -> Run:
@@ -942,7 +1004,7 @@ def run(exe: pathlib.Path, hz: int, trace, **kw) -> Run:
     args = [f"{k}={v}" for k, v in dict(hz=hz, vb_us=vb, frames=len(trace), **kw).items()]
     out = subprocess.run([str(exe), *args], input="\n".join(f"{c:.3f} {g:.3f}" for c, g in trace), text=True,
                          capture_output=True, check=True, timeout=120).stdout
-    sh, ga, due, free, end = [], [], [], [], {}
+    sh, ga, due, free, end, lag = [], [], [], [], {}, []
     for line in out.splitlines():
         f = line.split()
         if f[0] == "S":
@@ -951,11 +1013,13 @@ def run(exe: pathlib.Path, hz: int, trace, **kw) -> Run:
             ga.append((int(f[2]) / 1e3, int(f[3]) / 1e3, int(f[4]) / 1e3, int(f[5]), int(f[6]), int(f[7])))
             due.append(int(f[8]))
             free.append((int(f[9]), int(f[10])))
+        elif f[0] == "L":
+            lag.append(tuple(int(x) / 1e6 for x in f[1:]))
         elif f[0] == "E":
             end = {f[i]: int(f[i + 1]) for i in range(1, len(f), 2)}
         else:
             raise RuntimeError(line)
-    return Run(sh, ga, end, vb, due, free)
+    return Run(sh, ga, end, vb, due, free, lag)
 
 
 def pairs(r: Run, first: int, last: int) -> list:

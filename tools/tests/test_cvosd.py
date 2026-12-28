@@ -108,7 +108,8 @@ def build_runtime_harness() -> str:
     fn_cv_splice_multi = extract_func(MAIN_C, "static uint32_t cv_osd_splice_canvas_dcb_multi(")
     fn_cv_splice = extract_func(MAIN_C, "static uint32_t cv_osd_splice_canvas_dcb(")
     co = MAIN_C.index("static uint32_t g_co_tag[4]")   # its places
-    fn_cv_native = MAIN_C[co:MAIN_C.index("static uint32_t build_dcb_canvas_osd(", co)] + extract_func(MAIN_C, "static uint32_t build_dcb_canvas_osd(")
+    live = (SRC / "canvas_live.h").read_text(encoding="utf-8")
+    fn_cv_native = extract_func(live, "static int canvas_slot_open(uint32_t slot)") + "\n" + MAIN_C[co:MAIN_C.index("static uint32_t build_dcb_canvas_osd(", co)] + extract_func(MAIN_C, "static uint32_t build_dcb_canvas_osd(")
     fn_cfg_slim = extract_func(MAIN_C, "static void cfg_slim(fg_config_t *c)")
     keep = (SRC / "pad_keep.h").read_text(encoding="utf-8")
     fn_pad_keep = keep[keep.index("#define PAD_ALIVE_US"):keep.index("/* end pad keep core */")]
@@ -273,6 +274,11 @@ static fg_config_t g_cfg, g_menu_edit;
 
 static volatile uint32_t cv_pending_seq = 0;
 static uint32_t cv_pending_slot = 0;
+static uint32_t cv_next_seq = 0, cv_next_slot = 0;   /* two_canvas: the one behind it */
+static int cv_two_on = 0;
+static volatile uint32_t cv_label_mem[2], *cv_label = cv_label_mem, *cv_next_label = cv_label_mem + 1;
+static int cv_next_open(void) { return cv_next_seq && *cv_next_label != cv_next_seq; }
+static uint32_t cv_dcb_end = CV_DCB_END;
 static uint32_t cv_last_dfmt = 10u;
 static uint32_t cv_gov_pend_cold = 0u, cv_keep_only = 0u;   /* cv_keep_only: FREE60, no generated frame in front of this one */
 static int g_cv_720 = 0;
@@ -738,6 +744,22 @@ int main(void)
     uint32_t *tb_alt = (uint32_t *)(slotb_alt + SLOT_TB2_OFF);
     CHECK((tb_alt[139] >> 24) == 2u);
     CHECK(((tb_alt[9] >> 20) & 63u) == 9u);
+    /* two_canvas: a second canvas behind it, its place is passed over as well */
+    cv_next_seq = 400u; cv_next_slot = (slot + 1u) & 3u; memset(g_co_tag, 0, sizeof(g_co_tag));
+    CHECK(build_dcb_canvas_osd(&out_m, B_VA, 1920u, 1080u, 1920u, 10u, 1920u * 1088u * 4u, slot, 401u, nop64) > 64u);
+    CHECK(out_m == (uint32_t *)(g_gpu + DCB8_OFF + ((slot + 2u) & 3u) * DCB8_SZ));
+    /* FG off, both through and left for good: their places are free again; the older one alone through: only its own */
+    static const struct { int older, newer; uint32_t place; } gone[3] = { { 0, 0, 2u }, { 1, 0, 0u }, { 1, 1, 0u } };
+    for (int i = 0; i < 3; i++) {
+        cv_two_on = 1; cv_label_mem[0] = gone[i].older ? cv_pending_seq : 0u; cv_label_mem[1] = gone[i].newer ? cv_next_seq : 0u; memset(g_co_tag, 0, sizeof(g_co_tag));
+        CHECK(build_dcb_canvas_osd(&out_m, B_VA, 1920u, 1080u, 1920u, 10u, 1920u * 1088u * 4u, slot, 401u, nop64) > 64u);
+        CHECK(out_m == (uint32_t *)(g_gpu + DCB8_OFF + ((slot + gone[i].place) & 3u) * DCB8_SZ));
+        memset(g_co_tag, 0, sizeof(g_co_tag));
+        CHECK(build_dcb_canvas_osd(&out_m, B_VA, 1920u, 1080u, 1920u, 10u, 1920u * 1088u * 4u, slot + 1u, 402u, nop64) > 64u);
+        CHECK(out_m == (uint32_t *)(g_gpu + DCB8_OFF + ((slot + (gone[i].newer ? 1u : 2u)) & 3u) * DCB8_SZ));
+    }
+    cv_two_on = 0;
+    cv_next_seq = 0; memset(g_co_tag, 0, sizeof(g_co_tag));
     cv_pending_seq = 0; g_t_dfmt = 10u;
 
     /* 3c: FG off / hibernation (no g_work) with tail64 -> still draws cur-only overlay, slotb+0x900 preserved */
@@ -823,7 +845,7 @@ int main(void)
         char det[64];
         CHECK(opt_row_detail(det, sizeof(det), inert_rows[i], r) != 0);
         CHECK(strlen(det) <= 38u);
-        if (inert_rows[i] == OPT_ROW_MODE) CHECK(strcmp(det, "MODE: canvas mode") == 0);
+        if (inert_rows[i] == OPT_ROW_MODE) CHECK(strcmp(det, "CLASSIC MODE: canvas mode") == 0);
     }
     /* Classic 2.36 (canvas_mode == 0): rows behave as before */
     g_canvas_mode = 0;
@@ -984,7 +1006,7 @@ def check_static_invariants() -> None:
     assert MAIN_C.count("build_dcb_canvas_osd(") >= 3, "expected def + 2 submit call sites for build_dcb_canvas_osd"
     assert "if (cv_built && rc != 0) canvas_submit_error(rc == (int32_t)0x80290012 ? 0 : rc);" in MAIN_C   # 0 since 23.12: refused by a full flip queue, never sent
     assert "if (cv_built && s_rc != 0) canvas_submit_error(s_rc);" in MAIN_C
-    assert "if (cv_built && second_flip && (s_rc != 0 || !canvas_wait_screen(slot, vf)))" in MAIN_C   # FREE60: a frame without a generated one waits for nothing
+    assert "if (cv_built && !gpu_flip && second_flip && (s_rc != 0 || !canvas_wait_screen(slot, vf)))" in MAIN_C   # FREE60: a frame without a generated one waits for nothing
     assert "if (!g_canvas_mode || cv_built)" in MAIN_C
     assert "int dm_try = !is_cusa06782() && !g_canvas_mode;" in MAIN_C
     assert "if (g_canvas_mode && __atomic_exchange_n(&g_vov_req, 0, __ATOMIC_ACQ_REL))" in MAIN_C

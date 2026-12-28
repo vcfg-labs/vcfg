@@ -9,6 +9,8 @@ state, and every piece of text that is drawn is looked at.
    message without the menu, a game that sees the buttons, one number when nothing is generated, long names of games, why frame
    generation is off in the player's words, for a row that has nothing to say itself too.
 3. A row of no use stays until the menu is closed. The buffers for messages are as long as the longest one.
+4. The FPS counter with every badge ("QUALITY X4 120HZ"), at 1280x720 and 1920x1080, in all four corners: whole, and on the screen.
+Nowhere a word of the old names (L3, 2.37, Render scale, Upscaler, FG version): they are for the log.
 Broken copies fail.
 """
 import pathlib
@@ -63,7 +65,7 @@ static const uint8_t *g_vov_pal, *g_vov_pix;
 #define vov_wh(w, h, a, f) ((w) << 16 | (h))
 static uint64_t sceKernelGetProcessTime(void) { return 1000; }
 static int vov_ready(void) { return 1; }
-static uint32_t fg_eff_mult_now(void) { return 2; }
+static uint32_t g_em = 2; static uint32_t fg_eff_mult_now(void) { return g_em; }
 static int menu_gv_canvas(void) { return 1; }
 static int g_bad; static const char *g_part = "";
 #define BAD(...) do { if (g_bad++ < 12) { printf("%s: ", g_part); printf(__VA_ARGS__); printf("\n"); } } while (0)
@@ -84,7 +86,13 @@ static void see(const VovFont *f, int x, int y, const char *s, int track, int ma
     if (nR < 64) { R[nR].x = x; R[nR].y = y; R[nR].x2 = x + w; snprintf(R[nR++].s, 80, "%s", s); }
 }
 static unsigned g_h;
-static void draw(void) { uint32_t xy, wh; nR = 0; for (int i = 0; i < (int)VOV_NBUF; i++) g_hash[i] = 0; osd_build_slot(0, &xy, &wh, 3); g_h = wh & 0xFFFFu; }
+static uint32_t g_xy, g_w;
+static void draw(void)
+{
+    static const char *const old[] = { "L3", "2.37", "Render scale", "RENDER SCALE", "FG version", "FG VERSION", "Upscaler", "UPSCALER" };
+    uint32_t xy = 0, wh = 0; nR = 0; for (int i = 0; i < (int)VOV_NBUF; i++) g_hash[i] = 0; osd_build_slot(0, &xy, &wh, 3); g_h = wh & 0xFFFFu; g_w = wh >> 16; g_xy = xy;
+    for (int i = 0; i < nR; i++) for (unsigned k = 0; k < sizeof(old) / sizeof(old[0]); k++) if (strstr(R[i].s, old[k])) BAD("an old name on the screen: %s", R[i].s);
+}
 static int has(const char *s) { for (int i = 0; i < nR; i++) if (!strcmp(R[i].s, s)) return 1; return 0; }
 static int row_y(const char *label) { for (int i = 0; i < nR; i++) if (!strcmp(R[i].s, label)) return R[i].y; return -1; }
 static void base(void)
@@ -105,11 +113,11 @@ static void rows(int row)      /* the rows show the edited settings, the states 
     if (row >= 0) { g_menu_row = row; g_menu_sel = opt_menu_index_of(g_vis, g_nvis, row); }
 }
 static uint32_t rs = 12345; static int rn(int n) { rs ^= rs << 13; rs ^= rs >> 17; rs ^= rs << 5; return (int)(rs % (uint32_t)n); }
-static const char *const why[] = { "", "", "", "", "", "", "SAFE CANVAS LOWMEM", "SAFE CANVAS FORMAT", "SAFE CANVAS RES", "SAFE CANVAS DISPLAY BUDGET", "SAFE CANVAS POOL", "SAFE NO DISPLAY MEM", "SAFE NO WORK MEM",
+static const char *const why[] = { "", "", "", "", "", "", "SAFE CANVAS LOWMEM", "SAFE CANVAS FORMAT", "SAFE CANVAS RES", "SAFE CANVAS HDR PQ", "SAFE PRO HDR PQ", "SAFE CANVAS DISPLAY BUDGET", "SAFE CANVAS POOL", "SAFE NO DISPLAY MEM", "SAFE NO WORK MEM",
     "SAFE NO GPU MEM", "SAFE NO INDICES", "SAFE REGISTER FAILED", "SAFE GAME ALLOCATING", "SAFE MEM HIBERNATING", "SAFE MODE", "SAFE BUFFERS", "SAFE SURFACE SIZE", "SAFE PRO CLASSIC STRIKE",
     "SAFE PRO_TRY STRIKE IO", "SAFE FMT 0x88740000", "SAFE FMT 0x80020000", "SAFE RES 3840x2160", "SAFE GIVEN UP", "SAFE 60FPS NATIVE", "60FPS NATIVE (FG OFF)", "INERT: NO GNM FLIP", "INERT: NO FLIP TAIL",
     "INERT: HDR/FMT 0x88740000", "INERT: RES 3840x2160", "INERT: NO MBUF (3)", "FG OFF (CONFIG)", "OVERLAY ONLY", "INERT: DUAL PLUGIN CONFLICT" };
-static const char *const label[] = { "Frame generation", "FG version", "Refresh rate", "Multiplier", "Mode", "Sharpness", "Anti-aliasing", "FPS counter", "Game vectors", "HUD protection", "FPS lock", "Force FG",
+static const char *const label[] = { "Frame generation", "FG mode", "Refresh rate", "Multiplier", "Classic mode", "Sharpness", "Anti-aliasing", "FPS counter", "Game vectors", "HUD protection", "FPS lock", "Force FG",
     "Below 30 FPS", "Low latency", "Opacity", OPT_RENDER_LABEL, OPT_UNCAP_LABEL, OPT_UPSCALER_LABEL };
 static int part_random(int n)
 {
@@ -168,6 +176,7 @@ static int part_hand(void)
     for (int i = 0; i < 4; i++) { snprintf(g_vov_title, sizeof(g_vov_title), "%s", nm[i][0]); draw(); CK(has(nm[i][1]) && has("VCFG \xc2\xb7 ") == !i); }
     g_part = "2 why frame generation is off";
     static const char *const w[][2] = { { "SAFE CANVAS LOWMEM", "FG: NO FREE MEMORY IN THIS GAME" }, { "SAFE NO DISPLAY MEM", "FG: NO FREE MEMORY IN THIS GAME" }, { "INERT: NO MBUF (3)", "FG: NO FREE MEMORY IN THIS GAME" }, { "INERT: HDR/FMT 0x88740000", "FG: SWITCH HDR OFF FOR THIS GAME" },
+        { "INERT: SAFE CANVAS HDR PQ", "FG: SWITCH HDR OFF FOR THIS GAME" }, { "INERT: SAFE PRO HDR PQ", "FG: SWITCH HDR OFF FOR THIS GAME" }, { "INERT: SAFE PRO RES HDR", "FG: NOT FOR THIS PICTURE SIZE" },
         { "SAFE FMT 0x80020000", "FG: NOT FOR THIS PICTURE FORMAT" }, { "SAFE RES 3840x2160", "FG: NOT FOR THIS PICTURE SIZE" }, { "SAFE GAME ALLOCATING", "FG: THE GAME WAS BUSY AT THE START" }, { "SAFE PRO CLASSIC STRIKE", "FG: FAILED BEFORE: RETRY IN THE APP" },
         { "INERT: DUAL PLUGIN CONFLICT", "FG: TWO VCFG PLUGINS, KEEP ONE" }, { "INERT: NO GNM FLIP", "FG: NOT POSSIBLE IN THIS GAME" }, { "60FPS NATIVE (FG OFF)", "FG: 60 FPS GAME: SET 120 HZ" } };
     for (int i = 0; i < 11; i++) for (int k = 0; k < 2; k++) { base(); opt_norm_reason(S.fg_why, sizeof(S.fg_why), w[i][0]); S.fg_path = 0; rows(k ? OPT_ROW_COUNTER : OPT_ROW_FG); draw(); CK(has(w[i][1])); if (!has(w[i][1])) printf("   %s\n", w[i][0]); }
@@ -188,7 +197,23 @@ static int part_keep(void)
     IS(0, OPT_RM_NONE, OPT_UC_NONE, OPT_RM_NONE, OPT_UC_NONE); IS(0, 0, 0, 0, 0); IS(1, 0, 0, 0, 0); IS(1, OPT_RM_NONE, 0, OPT_RM_NONE, 0); IS(1, 0, OPT_UC_ON, OPT_RM_OPEN, OPT_UC_ON); IS(1, 0, 0, OPT_RM_OPEN, OPT_UC_OPEN); IS(0, 0, 0, 0, 0); IS(1, 0, 0, 0, 0);
     return g_bad;
 }
-int main(int argc, char **argv) { vov_init(mem); return part_random(atoi(argv[1])) || part_hand() || part_keep() ? 1 : 0; }
+static int part_counter(void)
+{
+    static const uint32_t ms[] = { 81, 167, 1249, 999, 13370 }, fps[] = { 299, 600, 1200 }; static const int hz[] = { 60, 100, 120 };
+    g_part = "4 the counter"; base(); g_menu_open = 0; g_cfg.framegen = 1; g_inert_reason[0] = 0; g_st_fg_on = 1; cv_last_seq = 1;
+    for (int hd = 0; hd < 2; hd++) for (int corner = 0; corner < 4; corner++) for (int v = 1; v <= 2; v++) for (uint32_t em = 2; em <= 4; em++) for (int h = 0; h < 3; h++) for (int t = 0; t < 5; t++) for (int f = 0; f < 3; f++) {
+        g_bw = hd ? 1280 : 1920; g_bh = hd ? 720 : 1080; g_cfg.overlay = 2 + 2 * corner; cv_last_used_c236 = v == 2; g_em = em; g_out_hz = hz[h]; g_last_gpu_ms_x100 = ms[t] * 10u; g_osd_out_fps_x10 = fps[f];
+        char want[64], n[8]; int k = snprintf(want, sizeof(want), "%s", v == 2 ? "PERF" : "QUALITY");
+        if (hz[h] > 60 || em > 2) k += snprintf(want + k, sizeof(want) - (size_t)k, " X%u %dHZ", em, hz[h]);
+        snprintf(want + k, sizeof(want) - (size_t)k, " \xc2\xb7 %u.%u MS", ms[t] / 10u, ms[t] % 10u); snprintf(n, sizeof(n), "%u", (fps[f] + 5) / 10);
+        draw(); if (!has(want) || !has(n) || nR != 2) BAD("%s | %s is not there", want, n);
+        const uint32_t x = g_xy & 0xFFFu, y = g_xy >> 16; const int right = corner == 1 || corner == 2, low = corner >= 2;
+        if (g_w > VOV_W || (right ? x + g_w + 32 != g_bw : x != 32) || (low ? y + g_h + 32 != g_bh : y != 32)) BAD("%s: %ux%u at %u, %u of %ux%u", want, g_w, g_h, x, y, g_bw, g_bh);
+    }
+    g_cfg.overlay = 2; g_canvas_mode = 0; cv_last_used_c236 = 0; g_em = 2; g_out_hz = 60; draw(); CK(has("PERF \xc2\xb7 1337.0 MS"));   /* the classic engine */
+    return g_bad;
+}
+int main(int argc, char **argv) { vov_init(mem); return part_random(atoi(argv[1])) || part_hand() || part_keep() || part_counter() ? 1 : 0; }
 """
 
 
@@ -227,6 +252,9 @@ M = [   # (name, file, old, new)
     ("a longer bottom line", "o", "RESTART, UNSAVED LOST   ", "RESTART NOW, UNSAVED PROGRESS LOST   "),
     ("the rows move", "v", "m->status[0] || m->nrows ? 168 : 152", "m->status[0] ? 168 : 152"),
     ("a name is cut", "v", "        else fit_words(t, room);", "        else (void)0;"),
+    ("the log's words on the screen", "o", "opt_new_words(t.why)", "t.why"),
+    ("the old name on the counter", "o", '"PERF" : "QUALITY"', '"2.37" : "L3"'),
+    ("a badge that is too long", "o", '"PERF" : "QUALITY"', '"PERFORMANCE" : "QUALITY"'),
     ("two numbers for one", "v", "if (key.out_fps_x10 != key.game_fps_x10) ", ""),
 ]
 SETS = {"m": MAIN, "o": OPT, "v": VOV}

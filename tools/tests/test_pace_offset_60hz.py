@@ -28,7 +28,7 @@ typedef struct { int32_t currentBuffer; } VoFlipStatus;
 static double midT[MAXN], realT[MAXN], now;
 static uint64_t shown;
 static int N, lost, g_mon_on = 1, g_opt_early, g_ngame = 3, g_handle = 5, g_last_real_buf = -1, g_mbase = 100;
-static int g_rec_shift_applied;
+static int g_rec_shift_applied, g_submit_free;
 static volatile int g_pacefix;
 static volatile int g_out_hz = 60;
 static const char *g_rec_shift_reason;

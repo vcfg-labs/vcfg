@@ -474,7 +474,7 @@ def main() -> int:
             dc = main_c[i0:main_c.index("static uint64_t exp_sig(", i0)]
             rb_fn = main_c[main_c.index("static void do_update_rollback(App *a)"):]
             rb_fn = rb_fn[:rb_fn.index("\n}\n")]
-            check("M2 TURN OFF / WIPE ALL also removes the update backup and records",
+            check("M2 WIPE ALL also removes the update backup and records",
                   "vcfg_update_on_pkg_reinstall" in dc)
             check("M2 no rollback while VCFG is turned off", "is_off()" in rb_fn)
             env_fn = main_c[main_c.index("static VcfgUpdateEnv upd_make_env("):]

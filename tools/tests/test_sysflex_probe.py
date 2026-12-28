@@ -57,6 +57,8 @@ static char g_ok[128] = "", g_tf[256] = "";
 static int g_has_ok = 0;
 typedef struct { void *va, *raw; uint64_t len; int prot; int charged; } Blk;
 static Blk g_b[16];
+static uint64_t g_over, g_over_n;   /* "overmap": the game maps 2 MiB of its own over the block of the size try */
+static int g_over_hit, g_over_parts;
 static uint64_t c_code, c_pool, c_out, c_lbl; static uint32_t c_pool_sz, c_out_sz, c_seq;
 
 static int f_resolve(int *rc) { g_resolves++; *rc = mode("api_missing") ? (int)0x80020002 : 0; return !mode("api_missing"); }
@@ -75,7 +77,9 @@ static int f_map(void **va, uint64_t len, int prot, uint64_t hint)
         g_b[i].charged = (mode("charge_trial") && len == SF_TRIAL) || (mode("charge_big") && len > 40 * MB);
         if (g_b[i].charged) g_flex -= (int64_t)len;
         if (mode("noise") && g_noise_left > 0) { g_noise_left--; g_flex -= 2 * MB; }
-        g_used += len; g_maps++; *va = p; return 0;
+        g_used += len; g_maps++; *va = p;
+        if (mode("overmap") && len > 40 * MB && !g_over) { g_over = (uint64_t)(uintptr_t)p + 8 * MB; g_over_n = 2 * MB; }
+        return 0;
     }
     return -1;
 }
@@ -88,6 +92,12 @@ static int f_mprotect(void *va, uint64_t len, int prot)
 }
 static int f_unmap(void *va, uint64_t len)
 {
+    const uint64_t a = (uint64_t)(uintptr_t)va;
+    if (g_over && a < g_over + g_over_n && a + len > g_over) { g_over_hit = 1; printf("ERR the game's piece is unmapped\n"); return -1; }
+    for (int i = 0; g_over && i < 16; i++) if (g_b[i].va && a >= (uint64_t)(uintptr_t)g_b[i].va && a + len <= (uint64_t)(uintptr_t)g_b[i].va + g_b[i].len && len < g_b[i].len) {
+        if (++g_over_parts == 2) { g_used -= g_b[i].len; free(g_b[i].raw); g_b[i].va = NULL; }
+        return 0;
+    }
     for (int i = 0; i < 16; i++) if (g_b[i].va == va) {
         if (g_b[i].len != len) printf("ERR unmap len\n");
         if (g_b[i].charged) g_flex += (int64_t)len;
@@ -102,15 +112,21 @@ static int64_t f_dm(void) { return g_dm; }
 /* fake address space: game GPU mappings low, the pool blocks wherever the host heap put them */
 static int f_vq(uint64_t va, int next, SfVq *q)
 {
-    static const uint64_t game[3][3] = { { 0x400000, 0x800000, 0x05 }, { 0x200000000ull, 0x240000000ull, 0x33 },
-                                         { 0x900000000ull, 0x900400000ull, 0x03 } };
+    static uint64_t game[4][3] = { { 0x400000, 0x800000, 0x05 }, { 0x200000000ull, 0x240000000ull, 0x33 },
+                                   { 0x900000000ull, 0x900400000ull, 0x03 }, { 0x400000, 0x800000, 0x05 } };
+    if (mode("hightop")) { game[3][0] = 0xE800000000ull; game[3][1] = 0xE840000000ull; game[3][2] = 0x33; }        /* no room above it */
+    if (mode("busy")) { game[2][0] = 0x3100000000ull; game[2][1] = 0x3100004000ull; }                              /* and something near the next place */
     uint64_t best_lo = ~0ull, best_hi = 0; int best_prot = 0; const char *nm = "";
-    for (int i = 0; i < 3; i++) {
+    for (int i = 0; i < 4; i++) {
         uint64_t lo = game[i][0], hi = game[i][1];
         if ((next ? hi > va : (lo <= va && va < hi)) && lo < best_lo) { best_lo = lo; best_hi = hi; best_prot = (int)game[i][2]; nm = "game"; }
     }
     for (int i = 0; i < 16; i++) if (g_b[i].va) {
         uint64_t lo = (uint64_t)(uintptr_t)g_b[i].va, hi = lo + g_b[i].len;
+        if (g_over && lo < g_over && hi > g_over) {   /* three pieces: ours, the game's, ours */
+            const uint64_t e = g_over + g_over_n;
+            if (va < g_over) hi = g_over; else if (va < e) { if (g_over < best_lo) { best_lo = g_over; best_hi = e; best_prot = 0x33; nm = "game"; } continue; } else lo = e;
+        }
         if ((next ? hi > va : (lo <= va && va < hi)) && lo < best_lo) { best_lo = lo; best_hi = hi; best_prot = g_b[i].prot; nm = SF_NAME; }
         if (mode("near") && g_b[i].len == SF_TRIAL) {   /* another GPU mapping 1 MiB above the block */
             uint64_t nlo = hi + MB, nhi = nlo + MB;
@@ -211,9 +227,9 @@ int main(int argc, char **argv)
     printf("RES line=%s\n", r.line);
     printf("RES ok=%s", g_ok[0] ? g_ok : "-\n");
     printf("RES tf=%s", g_tf[0] ? g_tf : "-\n");
-    printf("RES maps=%d unmaps=%d left=%d resolves=%d own=%d own_freed=%d stage=%d max_stage=%d leaked=%d gpu_runs=%d "
+    printf("RES over_parts=%d maps=%d unmaps=%d left=%d resolves=%d own=%d own_freed=%d stage=%d max_stage=%d leaked=%d gpu_runs=%d "
            "marker_first=%d hint=0x%llx flips_label=%u flips_free=%u flex=%lld best=%llu cached=%d\n",
-           g_maps, g_unmaps, left, g_resolves, g_own_alloc, g_own_freed, g_stage, g_max_stage, r.leaked, g_gpu_runs,
+           g_over_parts, g_maps, g_unmaps, left, g_resolves, g_own_alloc, g_own_freed, g_stage, g_max_stage, r.leaked, g_gpu_runs,
            g_marker_before_map, (unsigned long long)g_hint, g_flips_at_label, g_flips_at_free, (long long)g_flex,
            (unsigned long long)r.best_mb, r.cached);
     /* a second boot reads the stored result */
@@ -280,7 +296,7 @@ def main():
         check(r["left"] == "0" and r["own"] == "1" and r["own_freed"] == "1", f"pass frees all: {r}")
         check(r["stage"] == "0" and r["max_stage"] == "8", f"pass stages: {r['stage']} {r['max_stage']}")
         check(r["marker_first"] == "1", "RUNNING written before the first map")
-        check(int(r["hint"], 16) >= 0x240000000 + 0x4000000, f"hint above the highest game GPU mapping + 64M: {r['hint']}")
+        check(int(r["hint"], 16) == 0x240000000 + 0x1000000000, f"hint 64 GiB above the highest game GPU mapping: {r['hint']}")
         check(int(r["flips_free"]) - int(r["flips_label"]) >= 4, f"freed after label + 4 flips: {r}")
         for p in ("SYSFLEX probe start: title=CUSA00512 flips=150 flex=", "SYSFLEX api: map=found (rc=0)",
                   "SYSFLEX trial: 4096K prot=0x33 via=direct va=0x", "SYSFLEX gpu: PASS match=4096/4096 gpu_us=812",
@@ -292,6 +308,15 @@ def main():
               "a VA ending in ...8000 passes (alignment logged only)")
         check(r["second_cached"] == "1" and r["second_maps"] == "0" and r["second_gpu"] == "0", "no second run")
         check(not r["err"], f"fake errors: {r['err']}")
+
+        for m, want in (("hightop", 0x3000000000), ("hightop,busy", 0x6000000000)):
+            r = run(exe, m)
+            check(int(r["hint"], 16) == want and r["line"].startswith("PASS"), f"{m}: {r['hint']} {r['line']}")
+
+        # RE Engine, 4 reports: the game puts its next piece over our block. Only what is still ours goes away
+        r = run(exe, "overmap")
+        check(not r["err"] and r["over_parts"] == "2" and r["left"] == "0", f"overmap: {r['err']} {r['over_parts']} {r['left']}")
+        check(len(logs(r, "SYSFLEX: somebody has mapped over the block of the size try")) == 1, "overmap is logged")
 
         r = run(exe, "viaprot")
         check(r["line"].startswith("PASS api=1 prot=2 "), f"mprotect path: {r['line']}")

@@ -759,7 +759,7 @@ def verify_beta_zip_active_plugin_version(san_dir: pathlib.Path | None) -> None:
         i = src.index(sig)
         return src[i:src.index("\n}\n", i)] + "\n}\n"
     # the pack filters its text files with the log bundle's line filter
-    filt = "\n".join([fn("static void bput("), fn("static int bundle_line_private("),
+    filt = "\n".join([fn("static int file_stat("), fn("static void bput("), fn("static int bundle_line_private("),
                       "static int bundle_digit(char c) { return c >= '0' && c <= '9'; }",
                       fn("static void bundle_mask_ipv4("), fn("static int bundle_filter_put(")])
     c_code = r'''
@@ -769,7 +769,7 @@ def verify_beta_zip_active_plugin_version(san_dir: pathlib.Path | None) -> None:
 #include <string.h>
 #include <stdarg.h>
 #include <time.h>
-#include <sys/stat.h>
+#include "host_ps4_stat.h"
 #ifdef _WIN32
 #include <windows.h>
 #include <io.h>
@@ -883,7 +883,7 @@ int main(int argc, char **argv)
     subprocess.run([
         CLANG, *TARGET_ARGS, *san_flags,
         "-Wall", "-Wno-deprecated-declarations", "-Wno-unused-function",
-        str(bz_c), "-o", str(bz_exe),
+        "-I", str(pathlib.Path(__file__).resolve().parent), str(bz_c), "-o", str(bz_exe),
     ], check=True)
 
     with tempfile.TemporaryDirectory() as td:

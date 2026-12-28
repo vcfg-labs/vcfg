@@ -614,8 +614,9 @@ def main():
     print("ok  " if row else "FAIL", "main.c: the menu's key is known before the first frame, Sharp without one")
     ok = ok and row
     # a missed pass: in both hooks the frame goes out alone before anything (canvas, 2.36, OSD) can read our buffer, and the
-    # next frame has no partner; the driver's answer to every submit frees the slot of a refused pass
-    miss = MAIN_C.count("if (ups < 0) {") == 2 and MAIN_C.count("ups_late(") == 1 and MAIN_C.count("if (r != 0) ups_refused(count, dcb);") == 1
+    # next frame has no partner; the driver's answer to every submit frees the slot of a refused pass. The second ups_late: a refused pair, whose
+    # frame is sent again without the pass (test_refused_pair.py)
+    miss = MAIN_C.count("if (ups < 0) {") == 2 and MAIN_C.count("ups_late(") == 2 and MAIN_C.count("if (ups > 0 && rc == 0) ups_late(index);") == 1 and MAIN_C.count("if (r != 0) ups_refused(count, dcb);") == 1
     for name, raw in (("static int32_t flip_inner_ex(", "gnm_submit_and_flip_raw("), ("int32_t sceVideoOutSubmitFlip_hook(", "vo_submit_flip_raw(")):
         body = func(MAIN_C, name)
         i = body.find("if (ups < 0) {")

@@ -155,7 +155,7 @@ def part_c4() -> None:
         assert t.upper().startswith("VCFG: TURN ON PAYLOAD SERVER in GoldHEN".upper()), "the action first, the name of the current GoldHEN"
     assert all("(if on: off, on)" in t for t in mm.groups()[1:])   # the tick stays on when the server is gone
     assert "Then restart game" in mm.group(2)
-    assert "05 DEV > R3 RETRY" in mm.group(1) and "restart" not in mm.group(1)
+    assert "05 CHECK-UP > R3 RETRY" in mm.group(1) and "restart" not in mm.group(1)
     assert "k == VN_NP_OFF" not in vn[vn.index("static int vn_once("):vn.index("static uint64_t vn_gap(")], "main.c counts: general, then no FG"
     code = re.sub(r"//[^\n]*", "", m)
     holds = re.findall(r"[^\n]*\bNP_HOLD\(\)[^\n]*", code)

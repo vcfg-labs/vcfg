@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
-"""Native host test harness for VCFG launcher (Advisor, settings, plugins.ini, uninstall).
+"""Native host test harness for VCFG launcher (settings, plugins.ini, uninstall; 05 CHECK-UP: test_checkup.py).
 
-Compiles the file/config/Advisor/install/uninstall logic from launcher/src/main.c
+Compiles the file/config/check-up/install/uninstall logic from launcher/src/main.c
 into a native shared library using the configured LLVM clang toolchain, redirecting
 console paths (/data/..., /app0/...) into an isolated temporary directory per test.
 """
@@ -17,6 +17,8 @@ import shutil
 import subprocess
 import sys
 import tempfile
+
+from test_other_fg import OTHER_FG_PRX
 
 ROOT = Path(__file__).resolve().parents[2]
 MAIN_C = ROOT / "launcher" / "src" / "main.c"
@@ -34,9 +36,6 @@ ENGINE_CLASSIC_ALT = 3
 
 SEL_AUTO = 0
 SEL_CLASSIC = 1
-SEL_ALT = 2
-SEL_NEW = 3
-
 BUF_AUTO = 0
 BUF_2BUF = 1
 BUF_STD = 2
@@ -45,7 +44,7 @@ TAB_GAMES = 0
 TAB_DEFAULTS = 1
 TAB_OVERLAY = 2
 TAB_INSTALL = 3
-TAB_DEV = 4
+TAB_CHECK = 4
 TAB_BETA = 5
 TAB_COUNT = 6
 
@@ -57,20 +56,13 @@ ACT_SAVE = 4
 ACT_DEBUG = 5
 ACT_REPORT = 6
 ACT_CLEAN = 7
-ACT_RESET_DEV = 8
+ACT_SUGGEST = 8
 ACT_LAUNCH = 9
-ACT_APPLY_ADVICE = 10
+ACT_CLEAN_LOOK = 10
 ACT_TELEMETRY_TOGGLE = 11
 ACT_BETA_SEND = 12
 
-DIAG_NONE = 0
-DIAG_OK = 1
-DIAG_OOM_BOOT = 2
-DIAG_REG_CONFLICT = 3
-DIAG_2BUF_NEEDED = 4
-DIAG_FLIP_STALL = 5
-DIAG_BOOT_EARLY = 6
-DIAG_INERT = 7
+CUS_NONE, CUS_FG, CUS_PERF, CUS_SCALE, CUS_HZ, CUS_UNLOCK = range(6)
 
 
 class Settings(ctypes.Structure):
@@ -89,43 +81,32 @@ class Settings(ctypes.Structure):
 
 
 class DevCfg(ctypes.Structure):
-    _fields_ = [
-        ("manual_mode", ctypes.c_int),
-        ("shave_mode", ctypes.c_int),
-        ("reg_mode", ctypes.c_int),
-        ("pace_order", ctypes.c_int),
-        ("post_mid", ctypes.c_int),
-        ("fps_lock", ctypes.c_int),
-        ("tile_mode", ctypes.c_int),
-        ("safe_state", ctypes.c_int),
-        ("has_adapt", ctypes.c_int),
-        ("has_crash", ctypes.c_int),
-        ("reg_deferred", ctypes.c_int),
-        ("diag_kind", ctypes.c_int),
-        ("rec_row", ctypes.c_int),
-        ("rec_mask", ctypes.c_int),
-        ("rec_applied", ctypes.c_int),
-        ("dv_state", ctypes.c_int),
-        ("can_retry", ctypes.c_int),
-        ("rec_manual", ctypes.c_int),
-        ("rec_eng_sel", ctypes.c_int),
-        ("rec_buf_sel", ctypes.c_int),
-        ("rec_shave_mode", ctypes.c_int),
-        ("rec_reg_mode", ctypes.c_int),
-        ("rec_pace_order", ctypes.c_int),
-        ("rec_post_mid", ctypes.c_int),
-        ("rec_fps_lock", ctypes.c_int),
-        ("rec_tile_mode", ctypes.c_int),
-        ("diag_cause", ctypes.c_char * 64),
-        ("diag_stage", ctypes.c_char * 64),
-        ("diag_advice", ctypes.c_char * 64),
-        ("diag_detail", ctypes.c_char * 192),
-        ("step1", ctypes.c_char * 64),
-        ("step2", ctypes.c_char * 64),
-        ("step3", ctypes.c_char * 64),
-        ("log_tail", (ctypes.c_char * 80) * 4),
-        ("n_tail", ctypes.c_int),
-    ]
+    _fields_ = [(n, ctypes.c_int) for n in ("fps_lock", "safe_state", "has_crash", "dv_state")]
+
+
+class LastRun(ctypes.Structure):   # launcher/src/checkup.h
+    _fields_ = [("have", ctypes.c_int), ("boot", ctypes.c_uint)] + [(n, ctypes.c_int) for n in (
+        "fg", "next", "canvas", "mode", "ran", "hz", "mult", "pct", "all", "tier", "w", "h", "hdr", "lock", "ups", "unlock", "mem", "play", "secs", "pro",
+        "own", "shown", "gpu", "room", "lat")] + [("version", ctypes.c_char * 24), ("why", ctypes.c_char * 12), ("rung", ctypes.c_char * 8), ("vec", ctypes.c_char * 12),
+                                                  ("ups_got", ctypes.c_char * 10), ("unlock_got", ctypes.c_char * 10)]
+
+
+class CuIn(ctypes.Structure):
+    _fields_ = [("last", LastRun)] + [(n, ctypes.c_int) for n in ("off", "testing", "fg", "fg_ver", "hz", "ups", "unlock", "lock", "classic", "old_engine", "newer", "crash", "crash_s", "crash_fg",
+                                                                  "crash_other")] + [("crash_mod", ctypes.c_char * 40), ("ok120", ctypes.c_int), ("ups_no", ctypes.c_int),
+                                                                                     ("unlock_seen", ctypes.c_int), ("paused", ctypes.c_uint)]
+
+
+class CuOut(ctypes.Structure):
+    _fields_ = [("kind", ctypes.c_int), ("sug", ctypes.c_int), ("say", ctypes.c_char * 128), ("small", ctypes.c_char * 176), ("note", ctypes.c_char * 128)]
+
+
+class CheckUp(ctypes.Structure):
+    _fields_ = [("in_", CuIn), ("out", CuOut), ("done", ctypes.c_int), ("was", ctypes.c_int), ("was_off", ctypes.c_int)]
+
+
+class CleanRow(ctypes.Structure):
+    _fields_ = [("id", ctypes.c_char * 12), ("gone", ctypes.c_int), ("files", ctypes.c_int), ("kb", ctypes.c_uint32)]
 
 
 class GameOpt(ctypes.Structure):
@@ -143,7 +124,6 @@ class Game(ctypes.Structure):
         ("testing", ctypes.c_int),
         ("experimental", ctypes.c_int),
         ("eng_sel", ctypes.c_int),
-        ("buf_sel", ctypes.c_int),
         ("icon", ctypes.c_void_p),
         ("iw", ctypes.c_int),
         ("ih", ctypes.c_int),
@@ -152,6 +132,7 @@ class Game(ctypes.Structure):
         ("opt", GameOpt),
         ("menu_off", ctypes.c_int),
         ("fgp_sel", ctypes.c_int),
+        ("cu", CheckUp),
     ]
 
 
@@ -180,7 +161,6 @@ class App(ctypes.Structure):
         ("telemetry_host", ctypes.c_char * 64),
         ("telemetry_port", ctypes.c_int),
         ("dark_theme", ctypes.c_int),
-        ("dev_expand", ctypes.c_int),
         ("version", ctypes.c_char * 16),
         ("status", ctypes.c_char * 128),
         ("log", (ctypes.c_char * 96) * 6),
@@ -209,6 +189,20 @@ class App(ctypes.Structure):
         ("upd_prev_ver", ctypes.c_char * 32),
         ("pro_try", ctypes.c_int),
         ("fg_path", ctypes.c_int),
+        ("opacity_dirty", ctypes.c_int),
+        ("notify", ctypes.c_int),
+        ("old_recipes", ctypes.c_int),
+        ("inst", (ctypes.c_char * 120) * 4),
+        ("ninst", ctypes.c_int),
+        ("inst_bad", ctypes.c_int),
+        ("clean_open", ctypes.c_int),
+        ("clean_state", ctypes.c_int),
+        ("clean_top", ctypes.c_int),
+        ("clean", CleanRow * 256),
+        ("nclean", ctypes.c_int),
+        ("clean_files", ctypes.c_int),
+        ("clean_kb", ctypes.c_uint32),
+        ("clean_msg", ctypes.c_char * 96),
         ("console_id", ctypes.c_char * 12),
     ]
 
@@ -244,6 +238,12 @@ def _extract_launcher_core_c() -> str:
     if sum_start < 0 or sum_end < 0:
         raise RuntimeError("Failed to slice summarize block from launcher/src/main.c")
     summarize_slice = src[sum_start:sum_end]
+
+    toggle_start = src.index("static void do_debug_toggle(App *a)")
+    toggle_slice = src[toggle_start:src.index("\n}\n", toggle_start) + 3]
+    traces_slice = src[sum_end:src.index("static uint32_t fnv1a_buf(", sum_end)]
+    rep_start = src.index("// The text of a bug report.", sum_end)
+    report_slice = src[rep_start:src.index("static void present(const uint32_t *px);", rep_start)]
 
     net_start = src.find("// ---- resilient HTTP uploader ----", e_idx)
     net_end = src.find("// ---- end resilient HTTP uploader ----", net_start)
@@ -422,11 +422,20 @@ static FILE *test_fopen(const char *path, const char *mode)
     return fopen(mpath, mode);
 }}
 
-// path_state (is a file there, or proven absent) must look at the sandbox too
+static const char *test_stat_path(const char *path)
+{{
+    static char buf[1024];
+    return test_map_path(path, buf, sizeof(buf));
+}}
+#define HOST_STAT_PATH(p) test_stat_path(p)
+#include "{(ROOT / 'tools' / 'tests' / 'host_ps4_stat.h').as_posix()}"
+// path_state (is a file there, or proven absent) must look at the sandbox too. The fields read as on the console through the toolchain's struct:
+// no time, blocks for the size. Code that takes them from here fails its test (file_stat is the way).
 static int test_stat(const char *path, struct stat *sb)
 {{
-    char buf[1024];
-    return stat(test_map_path(path, buf, sizeof(buf)), sb);
+    int rc = stat(test_stat_path(path), sb);
+    if (rc == 0) {{ sb->st_mtime = 0; sb->st_size = (sb->st_size + 511) / 512; }}
+    return rc;
 }}
 
 static int test_remove(const char *path)
@@ -491,17 +500,6 @@ static int sceKernelGetSystemSwVersion(OrbisKernelSwVersion *sw)
 {{
     if (!sw) return -1;
     snprintf(sw->VersionString, sizeof(sw->VersionString), "11.00");
-    return 0;
-}}
-
-#define VCFG_FILE_STAT_OVERRIDE 1
-static int beta_file_stat(const char *path, int64_t *out_mtime, size_t *out_size)
-{{
-    char buf[1024];
-    struct stat st;
-    if (stat(test_map_path(path, buf, sizeof(buf)), &st) != 0) return -1;
-    if (out_mtime) *out_mtime = (int64_t)st.st_mtime;
-    if (out_size) *out_size = st.st_size > 0 ? (size_t)st.st_size : 0u;
     return 0;
 }}
 
@@ -615,7 +613,7 @@ static void present(const uint32_t *px)
 #define rename test_rename
 #define opendir test_opendir
 
-#define VCFG_VERSION "{(ROOT / 'VERSION').read_text(encoding='utf-8').strip()}"
+#define VCFG_VER {(ROOT / 'VERSION').read_text(encoding='utf-8').strip()}
 static uint32_t fnv1a_buf(const void *data, size_t len)
 {{
     const uint8_t *p = (const uint8_t *)data;
@@ -653,9 +651,14 @@ HARNESS_EXPORT int harness_build_beta_zip(const char *cid, const char *out_zip_p
 
 HARNESS_EXPORT void harness_sync_bb_kit(App *a) {{ sync_bb_kit(a); }}
 
-static void do_debug_toggle(App *a) {{ (void)a; }}
+{toggle_slice}
 static void do_telemetry_toggle(App *a) {{ (void)a; }}
-static void do_report(App *a) {{ (void)a; }}
+struct jailbreak_backup {{ int x; }};
+static int sys_sdk_jailbreak(struct jailbreak_backup *b) {{ (void)b; return 0; }}
+static int sys_sdk_unjailbreak(struct jailbreak_backup *b) {{ (void)b; return 0; }}
+{traces_slice}
+{report_slice}
+HARNESS_EXPORT void harness_do_report(App *a) {{ do_report(a); }}
 
 HARNESS_EXPORT void harness_startup(App *a)
 {{
@@ -718,7 +721,7 @@ HARNESS_EXPORT const char *harness_prog_log(void) {{ return g_prog_log; }}
 HARNESS_EXPORT uint64_t harness_net_elapsed_ms(void) {{ return g_mnet.now_ms >= 1000ULL ? (g_mnet.now_ms - 1000ULL) : 0ULL; }}
 HARNESS_EXPORT int harness_net_nonblock_set(void) {{ return g_mnet.nonblock_set; }}
 
-HARNESS_EXPORT const char *harness_draw_screen(App *a, int tab, int detail, int dev_expand)
+HARNESS_EXPORT const char *harness_draw_screen(App *a, int tab, int detail, int clean_open)
 {{
     g_test_fonts.logo.px = 124;
     g_test_fonts.title.px = 37;
@@ -728,7 +731,8 @@ HARNESS_EXPORT const char *harness_draw_screen(App *a, int tab, int detail, int 
     a->f = &g_test_fonts;
     a->tab = tab;
     a->detail = detail;
-    a->dev_expand = dev_expand;
+    a->clean_open = clean_open;
+    if (a->ngames) checkup_judge(a, &a->games[a->sel]);   // the loop of main() does that before it draws
     g_drawn_len = 0;
     g_drawn_texts[0] = 0;
     Canvas c = {{ NULL, 1920, 1080, 1920 }};
@@ -755,6 +759,7 @@ HARNESS_EXPORT void harness_init_app(App *a)
     a->overlay_opacity = 80;
     a->menu_combo = MENU_COMBO_DEFAULT;
     a->dark_theme = 1;
+    a->notify = 1;
     a->net_telemetry = 1;
     snprintf(a->telemetry_host, sizeof(a->telemetry_host), "62.60.230.108");
     a->telemetry_port = 8765;
@@ -803,8 +808,15 @@ HARNESS_EXPORT int  harness_key(App *a, uint32_t b) {{ return app_input(a, b); }
 HARNESS_EXPORT void harness_load_meta(Game *g) {{ load_meta(g); }}
 HARNESS_EXPORT void harness_load_settings(App *a) {{ load_settings(a); }}
 HARNESS_EXPORT void harness_save_settings(App *a) {{ save_settings(a); }}
-HARNESS_EXPORT void harness_do_apply_advice(App *a) {{ do_apply_advice(a); }}
-HARNESS_EXPORT void harness_do_reset_dev(App *a) {{ do_reset_dev(a); }}
+HARNESS_EXPORT size_t harness_sizeof(void) {{ return sizeof(App); }}
+HARNESS_EXPORT void harness_judge(App *a) {{ checkup_judge(a, &a->games[a->sel]); }}
+HARNESS_EXPORT void harness_do_suggest(App *a) {{ do_suggest(a); }}
+HARNESS_EXPORT void harness_do_retry(App *a) {{ do_retry_game(a); }}
+HARNESS_EXPORT void harness_clean_old(App *a, int del) {{ do_clean_old(a, del); }}
+HARNESS_EXPORT void harness_inst_check(App *a) {{ inst_check(a); }}
+HARNESS_EXPORT void harness_seen_at(const char *id, int where) {{ seen_at(id, where); }}
+HARNESS_EXPORT int  harness_drive_away(void) {{ return drive_away(); }}
+HARNESS_EXPORT void harness_recipes_reset(void) {{ g_recipes_done = 0; }}
 HARNESS_EXPORT void harness_do_install(App *a) {{ do_install(a); }}
 HARNESS_EXPORT void harness_do_clean(App *a) {{ do_clean(a); }}
 HARNESS_EXPORT int  harness_do_ini(App *a, int install) {{ return do_ini(a, install); }}
@@ -819,7 +831,7 @@ HARNESS_EXPORT char *harness_ini_update(App *a, const char *old_ini, int install
     return ini_update(old_ini, install, &outn);
 }}
 
-HARNESS_EXPORT void harness_seen_reset(int ok) {{ g_nseen = 0; g_seen_full = 0; g_seen_ok = ok ? 7 : 0; }}
+HARNESS_EXPORT void harness_seen_reset(int ok) {{ memset(g_seen_at, 0, sizeof(g_seen_at)); g_nseen = 0; g_seen_full = 0; g_seen_ok = ok ? 7 : 0; }}
 HARNESS_EXPORT void harness_seen_listing(int which, int listed, int err) {{ seen_listing(which, listed, err); }}
 HARNESS_EXPORT void harness_seen_add(const char *id) {{ seen_add(id); }}
 HARNESS_EXPORT const char *harness_ini_events(void) {{ return g_ini_ev; }}
@@ -849,6 +861,8 @@ class LauncherHarness:
         cmd += [str(c_path), "-o", str(so_path)]
         subprocess.run(cmd, check=True)
         self.lib = ctypes.CDLL(str(so_path))
+        self.lib.harness_sizeof.restype = ctypes.c_size_t
+        assert self.lib.harness_sizeof() == ctypes.sizeof(App), "App here and in app.h differ"
         self.lib.harness_set_root.argtypes = [ctypes.c_char_p]
         self.lib.harness_set_root.restype = None
         self.lib.harness_outside_removed.argtypes = []
@@ -867,12 +881,18 @@ class LauncherHarness:
         self.lib.harness_key.restype = ctypes.c_int
         self.lib.harness_save_settings.argtypes = [ctypes.POINTER(App)]
         self.lib.harness_save_settings.restype = None
-        self.lib.harness_do_apply_advice.argtypes = [ctypes.POINTER(App)]
-        self.lib.harness_do_apply_advice.restype = None
-        self.lib.harness_do_reset_dev.argtypes = [ctypes.POINTER(App)]
-        self.lib.harness_do_reset_dev.restype = None
+        for fn in ("judge", "do_suggest", "do_retry", "inst_check"):
+            getattr(self.lib, "harness_" + fn).argtypes = [ctypes.POINTER(App)]
+            getattr(self.lib, "harness_" + fn).restype = None
+        self.lib.harness_clean_old.argtypes = [ctypes.POINTER(App), ctypes.c_int]
+        self.lib.harness_clean_old.restype = None
+        self.lib.harness_seen_at.argtypes = [ctypes.c_char_p, ctypes.c_int]
+        self.lib.harness_seen_at.restype = None
+        self.lib.harness_recipes_reset.restype = None
         self.lib.harness_do_install.argtypes = [ctypes.POINTER(App)]
         self.lib.harness_do_install.restype = None
+        self.lib.harness_do_report.argtypes = [ctypes.POINTER(App)]
+        self.lib.harness_do_report.restype = None
         self.lib.harness_do_clean.argtypes = [ctypes.POINTER(App)]
         self.lib.harness_do_clean.restype = None
         self.lib.harness_do_ini.argtypes = [ctypes.POINTER(App), ctypes.c_int]
@@ -946,8 +966,8 @@ class LauncherHarness:
         )
         return raw.decode("utf-8", errors="replace") if raw else ""
 
-    def draw_screen(self, app: App, tab: int, detail: int = 0, dev_expand: int = 0) -> str:
-        raw = self.lib.harness_draw_screen(ctypes.byref(app), tab, detail, dev_expand)
+    def draw_screen(self, app: App, tab: int, detail: int = 0, clean_open: int = 0) -> str:
+        raw = self.lib.harness_draw_screen(ctypes.byref(app), tab, detail, clean_open)
         return raw.decode("utf-8", errors="replace") if raw else ""
 
     def close(self) -> None:
@@ -1020,9 +1040,8 @@ def test_harness_baseline(h: LauncherHarness) -> None:
     with Sandbox(h) as sb:
         g = sb.select_game("CUSA06548", experimental=False)
         h.lib.harness_refresh_dev_status(ctypes.byref(g))
-        assert g.dev.diag_kind == DIAG_NONE, g.dev.diag_kind
-        assert g.dev.rec_manual == 0, g.dev.rec_manual
-        assert b"NO CRASH RECORDED" in g.dev.diag_cause, g.dev.diag_cause
+        h.lib.harness_judge(ctypes.byref(sb.app))
+        assert not g.dev.has_crash and not g.cu.in_.paused and g.cu.out.say == b"Play this game for a minute, then look here.", g.cu.out.say
 
         # Install populates /data/GoldHEN/plugins and /data/GoldHEN/plugins.ini
         h.lib.harness_do_install(ctypes.byref(sb.app))
@@ -1031,418 +1050,36 @@ def test_harness_baseline(h: LauncherHarness) -> None:
         assert "[CUSA06548]\n/data/GoldHEN/plugins/vcfg_classic51.prx" in ini_text
 
 
-def test_shave2_never_recommended_after_shave2_crash_or_failed(h: LauncherHarness) -> None:
-    # Case 1: CUSA06548 (log 01c316fb35) — crash at flips=531 with shave_mode=2, alloc_fail=1
-    with Sandbox(h) as sb:
-        g = sb.select_game("CUSA06548", experimental=False)
-        sb.write_cfg(
-            "crash-CUSA06548.txt",
-            "==== VCFG CRASH REPORT v2.34 (CUSA06548, classic-3buf) ====\n"
-            "SIGNAL: 11 (SIGSEGV) si_code=1 fault_addr=0x20\n"
-            "STAGE:  flips=531 in_submit=0 reg=1 gv=0 alloc_fail=1 shave=0\n"
-            "CFG_STATE: fg=1 mode=0 preset=0 shave_mode=2 reg_mode=1 pace_order=2\n"
-            "SELF-ADAPT: crash (flips=531, alloc_fail=1, reg=0) -> wrote shave_mode=0 reg_mode=1 pace_order=2 (rollback shave2_failed=1)\n",
-        )
-        sb.write_cfg(
-            "boot-CUSA06548.txt",
-            "0.00 [BOOT] 0.00 s (+0.00 s): plugin_load enter: CUSA06548 v2.34 (classic-3buf) fg=1 shave_mode=2 reg_mode=1 pace_order=2\n"
-            "11.61 [BOOT] 11.61 s (+0.23 s): AllocateDirectMemory FAIL: size=53248KB align=64KB type=3 rc=0x8002000c (ENOMEM)\n",
-        )
-        sb.write_cfg(
-            "adapt-CUSA06548.ini",
-            "shave_mode = 0\nreg_mode = 1\npace_order = 2\nshave2_failed = 1\nadapt_ver = 234\n",
-        )
-        h.lib.harness_refresh_dev_status(ctypes.byref(g))
-        assert g.dev.diag_kind == DIAG_OOM_BOOT, g.dev.diag_kind
-        assert g.dev.rec_shave_mode == 0, f"CUSA06548 expected rec_shave_mode=0, got {g.dev.rec_shave_mode}"
-        assert g.dev.rec_reg_mode == 1, f"CUSA06548 expected rec_reg_mode=1, got {g.dev.rec_reg_mode}"
+def test_a_fault_in_another_plugin_is_named(h: LauncherHarness) -> None:
+    """The plugin's report marks a fault inside a module of somebody else; a module that is only loaded, or only on the stack, is not blamed."""
+    def note(text: str) -> tuple[bytes, bytes]:
+        with Sandbox(h) as sb:
+            g = sb.select_game("CUSA06548", experimental=False)
+            sb.write_cfg("crash-CUSA06548.txt", text)
+            h.lib.harness_refresh_dev_status(ctypes.byref(g))
+            h.lib.harness_judge(ctypes.byref(sb.app))
+            return g.cu.out.say, g.cu.out.note
 
-    # Case 2: CUSA39420 (log bb7cd7aa3c) — crash at flips=482 with shave_mode=2, alloc_fail=1
-    # Even if boot-<TITLE>.txt was rotated/truncated so only CFG_STATE in crash-<TITLE>.txt has shave_mode=2:
-    with Sandbox(h) as sb:
-        g = sb.select_game("CUSA39420", experimental=True)
-        sb.write_cfg(
-            "crash-CUSA39420.txt",
-            "==== VCFG CRASH REPORT v2.34 (CUSA39420, classic-3buf) ====\n"
-            "SIGNAL: 11 (SIGSEGV) si_code=1 fault_addr=0x28\n"
-            "STAGE:  flips=482 in_submit=0 reg=1 gv=0 alloc_fail=1 shave=0\n"
-            "CFG_STATE: fg=1 mode=0 preset=0 shave_mode=2 reg_mode=1 pace_order=2\n"
-            "SELF-ADAPT: crash (flips=482, alloc_fail=1, reg=0) -> wrote shave_mode=0 reg_mode=1 pace_order=2 (rollback shave2_failed=1)\n",
-        )
-        sb.write_cfg(
-            "boot-CUSA39420.txt",
-            "14.11 [BOOT] 14.11 s (+0.23 s): AllocateDirectMemory FAIL: size=16384KB align=64KB type=3 rc=0x8002000c (ENOMEM)\n"
-            "SELF-ADAPT: crash (flips=482, alloc_fail=1, reg=0) -> wrote shave_mode=0 reg_mode=1 pace_order=2 (rollback shave2_failed=1)\n",
-        )
-        h.lib.harness_refresh_dev_status(ctypes.byref(g))
-        assert g.dev.diag_kind == DIAG_OOM_BOOT, g.dev.diag_kind
-        assert g.dev.rec_shave_mode == 0, f"CUSA39420 expected rec_shave_mode=0, got {g.dev.rec_shave_mode}"
-
-    # Case 3: CUSA25651 (log 2f560542e0) — adapt-CUSA25651.ini has shave2_failed=1, subsequent crash at shave_mode=0
-    with Sandbox(h) as sb:
-        g = sb.select_game("CUSA25651", experimental=True)
-        sb.write_cfg(
-            "adapt-CUSA25651.ini",
-            "shave_mode = 0\nreg_mode = 1\npace_order = 2\nshave2_failed = 1\nadapt_ver = 234\n",
-        )
-        sb.write_cfg(
-            "crash-CUSA25651.txt",
-            "==== VCFG CRASH REPORT v2.34 (CUSA25651, classic-3buf) ====\n"
-            "SIGNAL: 11 (SIGSEGV) si_code=1 fault_addr=0x0\n"
-            "STAGE:  flips=380 in_submit=0 reg=1 gv=0 alloc_fail=1 shave=0\n"
-            "CFG_STATE: fg=1 mode=0 preset=0 shave_mode=0 reg_mode=1 pace_order=2\n",
-        )
-        h.lib.harness_refresh_dev_status(ctypes.byref(g))
-        assert g.dev.rec_shave_mode != 2, f"CUSA25651 with shave2_failed=1 must not recommend shave_mode=2, got {g.dev.rec_shave_mode}"
-
-    # Case 4: load_settings — adapt-<TITLE>.ini has shave2_failed=1, config-<TITLE>.ini has manual_mode=1 and shave_mode=2
-    with Sandbox(h) as sb:
-        g = sb.select_game("CUSA06548", experimental=False)
-        sb.write_cfg(
-            "adapt-CUSA06548.ini",
-            "shave_mode = 0\nreg_mode = 1\npace_order = 2\nshave2_failed = 1\nadapt_ver = 234\n",
-        )
-        sb.write_cfg(
-            "config-CUSA06548.ini",
-            "framegen=1\nmanual_mode=1\nshave_mode=2\nreg_mode=1\npace_order=2\n",
-        )
-        h.lib.harness_load_settings(ctypes.byref(sb.app))
-        assert g.dev.shave_mode == 0, f"load_settings let config-CUSA06548.ini override shave2_failed=1 with shave_mode={g.dev.shave_mode}"
-
-
-def test_has_shave_log_matches_real_boot_and_crash_strings(h: LauncherHarness) -> None:
-    # Case 1: boot log has "arena shave #1 OK:" (as in real log 01c316fb35:234 / bb7cd7aa3c:248), crash log has "shave=1"
-    with Sandbox(h) as sb:
-        g = sb.select_game("CUSA18000", experimental=True)
-        sb.write_cfg(
-            "boot-CUSA18000.txt",
-            "0.00 [BOOT] 0.00 s (+0.00 s): plugin_load enter: CUSA18000 v2.34 (classic-3buf) fg=1 shave_mode=0 reg_mode=1 pace_order=2\n"
-            "0.00 [BOOT] 0.00 s (+0.00 s): arena shave #1 OK: addr=0x226800000 orig=256MB -> 208MB (shaved=48MB, total_shaved=48MB, swaps=1)\n"
-            "5.91 [BOOT] 5.91 s (+0.04 s): AllocateDirectMemory FAIL: size=53248KB align=64KB type=3 rc=0x8002000c (ENOMEM)\n",
-        )
-        sb.write_cfg(
-            "crash-CUSA18000.txt",
-            "==== VCFG CRASH REPORT v2.34 (CUSA18000, classic-3buf) ====\n"
-            "SIGNAL: 11 (SIGSEGV) si_code=1 fault_addr=0x20\n"
-            "STAGE:  flips=57 in_submit=0 reg=1 gv=1 alloc_fail=1 shave=1\n"
-            "CFG_STATE: fg=1 mode=0 preset=0 shave_mode=0 reg_mode=1 pace_order=2\n",
-        )
-        h.lib.harness_refresh_dev_status(ctypes.byref(g))
-        assert g.dev.diag_kind == DIAG_OOM_BOOT, g.dev.diag_kind
-        assert g.dev.rec_shave_mode == 1, f"CUSA18000 with arena shave #1 OK expected rec_shave_mode=1, got {g.dev.rec_shave_mode}"
-
-    # Case 2: crash log with multi-shave count (e.g. shave=12 in real log bb7cd7aa3c:13,295) and tail-only chunk (bb7cd7aa3c:260)
-    with Sandbox(h) as sb:
-        g = sb.select_game("CUSA07408", experimental=True)
-        sb.write_cfg(
-            "boot-CUSA07408.txt",
-            "0.00 [BOOT] 0.00 s (+0.00 s): arena shave #2 (tail-only chunk) OK: orig=128MB -> 96MB + tail=16MB\n",
-        )
-        sb.write_cfg(
-            "crash-CUSA07408.txt",
-            "SIGNAL: 11 (SIGSEGV) si_code=1 fault_addr=0x0\n"
-            "STAGE:  flips=14 in_submit=0 reg=1 gv=0 alloc_fail=2 shave=12\n"
-            "CFG_STATE: fg=1 mode=0 preset=0 shave_mode=0 reg_mode=1 pace_order=2\n",
-        )
-        h.lib.harness_refresh_dev_status(ctypes.byref(g))
-        assert g.dev.rec_shave_mode == 1, f"CUSA07408 with shave=12 expected rec_shave_mode=1, got {g.dev.rec_shave_mode}"
-
-
-def test_alloc_dm_retry_recovered_is_not_oom(h: LauncherHarness) -> None:
-    # Real boot log (CUSA18723, PS4 base, 2.34-custom): the first range near the display
-    # reserve fails, the full-range retry succeeds and gpu_init completes. That is not OOM.
-    retry_lines = (
-        "8.890 [t:104643 f:120] gpu_init enter pre_gpu=0 pre_work=0\n"
-        "8.890 [t:104643 f:120] alloc_dm FAILED at allocate: len=0x20000 align=0x20000 type=0 range=0x127600000..0x127800000 r=0x80020023 largest free=0x1c0000\n"
-        "8.890 [t:104643 f:120] alloc_dm ok: len=0x20000 align=0x20000 type=0 range=0x0..0x128000000 phys=0x40000 va=881120000\n"
-        "8.891 [t:104643 f:120] alloc_dm FAILED at allocate: len=0x190000 align=0x10000 type=3 range=0x127600000..0x127800000 r=0x80020023 largest free=0x1a0000\n"
-        "8.891 [t:104643 f:120] alloc_dm ok: len=0x190000 align=0x10000 type=3 range=0x0..0x128000000 phys=0x60000 va=882200000\n"
-    )
-    with Sandbox(h) as sb:
-        g = sb.select_game("CUSA18723", experimental=True)
-        sb.write_cfg("boot-CUSA18723.txt", retry_lines + "8.891 [t:104643 f:120] gpu_init ok at 881120000 work 882200000\n")
-        h.lib.harness_refresh_dev_status(ctypes.byref(g))
-        assert g.dev.diag_kind != DIAG_OOM_BOOT, "recovered alloc_dm retry reported as OOM"
-
-    # Same lines without gpu_init ok: the allocation never recovered, so it stays OOM.
-    with Sandbox(h) as sb:
-        g = sb.select_game("CUSA18723", experimental=True)
-        sb.write_cfg("boot-CUSA18723.txt", retry_lines.split("8.890 [t:104643 f:120] alloc_dm ok")[0])
-        h.lib.harness_refresh_dev_status(ctypes.byref(g))
-        assert g.dev.diag_kind == DIAG_OOM_BOOT, g.dev.diag_kind
-
-
-def test_do_apply_advice_removes_adapt_ini_on_manual_mode(h: LauncherHarness) -> None:
-    # CUSA07408 (real log 0a1690ad06:110-112): stale adapt-CUSA07408.ini has shave_mode=2, reg_mode=2,
-    # while Advisor recommends manual_mode=1, shave_mode=1, reg_mode=1.
-    with Sandbox(h) as sb:
-        g = sb.select_game("CUSA07408", experimental=True)
-        adapt_path = sb.write_cfg(
-            "adapt-CUSA07408.ini",
-            "shave_mode = 2\nreg_mode = 2\npace_order = 2\nadapt_ver = 234\n",
-        )
-        sb.write_cfg(
-            "boot-CUSA07408.txt",
-            "0.00 [BOOT] 0.00 s (+0.00 s): plugin_load enter: CUSA07408 v2.34 (classic-3buf) fg=1 shave_mode=0 reg_mode=1 pace_order=2\n"
-            "0.00 [BOOT] 0.00 s (+0.00 s): arena shave #1 OK: addr=0x226800000 orig=256MB -> 208MB\n",
-        )
-        sb.write_cfg(
-            "crash-CUSA07408.txt",
-            "SIGNAL: 11 (SIGSEGV) si_code=1 fault_addr=0x0\n"
-            "STAGE:  flips=14 in_submit=0 reg=1 gv=0 alloc_fail=2 shave=12\n"
-            "CFG_STATE: fg=1 mode=0 preset=0 shave_mode=0 reg_mode=1 pace_order=2\n",
-        )
-        h.lib.harness_do_apply_advice(ctypes.byref(sb.app))
-        assert g.dev.manual_mode == 1
-        assert g.dev.shave_mode == 1
-        assert g.dev.reg_mode == 1
-        assert not adapt_path.exists(), "do_apply_advice must remove adapt-CUSA07408.ini even when manual_mode=1"
-        cfg_text = (sb.cfgdir / "config-CUSA07408.ini").read_text(encoding="utf-8")
-        assert "manual_mode=1\n" in cfg_text
-        assert "shave_mode=1\n" in cfg_text
-        assert "reg_mode=1\n" in cfg_text
-
-
-def test_inert_checked_before_safe_state_and_safe_no_work_mem(h: LauncherHarness) -> None:
-    # Case 1: CUSA13323 (synthetic v2.34 safe_refuse("NO WORK MEM") at frame 120 based on classic/source/main.c:2140-2177
-    # and multi_reg >= 2 from real log 38c675bb1d:541,554,561) writes safe-CUSA13323.state=1.
-    # Must NOT diagnose "PREVIOUS BOOT STOPPED EARLY" and must recommend rec_shave_mode=0 (not 1 or 2).
-    with Sandbox(h) as sb:
-        g = sb.select_game("CUSA13323", experimental=True)
-        sb.write_cfg("safe-CUSA13323.state", "1\n")
-        sb.write_cfg(
-            "boot-CUSA13323.txt",
-            "0.00 [BOOT] 0.00 s (+0.00 s): plugin_load enter: CUSA13323 v2.34 (classic-3buf) fg=1 shave_mode=2 reg_mode=2 pace_order=2\n"
-            "0.04 [BOOT] 0.04 s (+0.04 s): RegisterBuffers enter: handle=1309737216 start=0 num=3\n"
-            "4.12 [BOOT] 4.12 s (+4.08 s): RegisterBuffers enter: handle=1309737216 start=0 num=3\n"
-            "6.50 [BOOT] 6.50 s (+2.38 s): safe mode frame 120: refused (NO WORK MEM) -> the game stays native\n",
-        )
-        sb.write_cfg(
-            "trace-CUSA13323.txt",
-            "6.50 safe mode: refused at frame 120 (NO WORK MEM)\n"
-            "6.50 injection mode 8 (late=1, safe=1, inert='INERT: SAFE NO WORK MEM')\n",
-        )
-        h.lib.harness_refresh_dev_status(ctypes.byref(g))
-        assert b"PREVIOUS BOOT STOPPED EARLY" not in g.dev.diag_cause, g.dev.diag_cause
-        assert g.dev.rec_shave_mode == 0, f"CUSA13323 INERT: SAFE NO WORK MEM expected rec_shave_mode=0, got {g.dev.rec_shave_mode}"
-        assert g.dev.rec_reg_mode == 1, f"CUSA13323 expected rec_reg_mode=1, got {g.dev.rec_reg_mode}"
-
-    # Case 2: synthetic v2.34 INERT: SAFE NO WORK MEM with safe_state=0 (classic/source/main.c:2177)
-    with Sandbox(h) as sb:
-        g = sb.select_game("CUSA03694", experimental=True)
-        sb.write_cfg(
-            "boot-CUSA03694.txt",
-            "0.00 [BOOT] 0.00 s (+0.00 s): plugin_load enter: CUSA03694 v2.34 (classic-3buf) fg=1 shave_mode=2 reg_mode=2 pace_order=2\n"
-            "5.20 [BOOT] 5.20 s (+5.20 s): safe mode frame 120: refused (NO WORK MEM) -> the game stays native\n",
-        )
-        sb.write_cfg(
-            "trace-CUSA03694.txt",
-            "5.20 safe mode: refused at frame 120 (NO WORK MEM)\n"
-            "5.20 injection mode 8 (late=1, safe=1, inert='INERT: SAFE NO WORK MEM')\n",
-        )
-        h.lib.harness_refresh_dev_status(ctypes.byref(g))
-        assert g.dev.rec_shave_mode == 0, f"CUSA03694 INERT: SAFE NO WORK MEM expected rec_shave_mode=0, got {g.dev.rec_shave_mode}"
-        assert g.dev.rec_reg_mode == 1
-
-    # Case 3: INERT: HDR/FMT in log while safe_state=1 is present on disk
-    with Sandbox(h) as sb:
-        g = sb.select_game("CUSA06548", experimental=False)
-        sb.write_cfg("safe-CUSA06548.state", "1\n")
-        sb.write_cfg("boot-CUSA06548.txt", "0.00 [BOOT] 0.00 s: INERT: HDR/FMT 0x88740000\n")
-        sb.write_cfg("trace-CUSA06548.txt", "0.10 inert='INERT: HDR/FMT'\n")
-        h.lib.harness_refresh_dev_status(ctypes.byref(g))
-        assert g.dev.diag_kind == DIAG_INERT, g.dev.diag_kind
-        assert b"HDR10" in g.dev.diag_cause, g.dev.diag_cause
-
-
-def test_no_false_is_2b_log_on_3buf_games_with_splash_num2(h: LauncherHarness) -> None:
-    # Case 1: CUSA00341 (log cfabd8b5f6) — splash RegisterBuffers num=2 at 0.00s, then num=3 at 17.29s, ngame=3
-    with Sandbox(h) as sb:
-        g = sb.select_game("CUSA00341", experimental=True)
-        sb.write_cfg(
-            "boot-CUSA00341.prev.txt",
-            "17.29 [BOOT] 17.29 s (+0.02 s): RegisterBuffers enter: handle=1309737216 start=0 num=3\n",
-        )
-        sb.write_cfg(
-            "trace-CUSA00341.txt",
-            "0.00 RegisterBuffers handle=1309737216 start=0 num=2\n"
-            "0.02 first SubmitAndFlip: count=2 handle=1309737216 index=0 flipMode=1\n"
-            "17.29 RegisterBuffers handle=1309737216 start=0 num=3\n",
-        )
-        sb.write_cfg(
-            "crash-CUSA00341.txt",
-            "SIGNAL: 11 (SIGSEGV) si_code=1 fault_addr=0x0\n"
-            "STAGE:  flips=574 in_submit=1 reg=1 gv=1 alloc_fail=0 shave=1\n"
-            "FG_STATE: active=1 vout_fg=0 two_buffer=0 pcopy=0 ngame=3 nmid=1\n"
-            "CFG_STATE: fg=1 mode=0 preset=0 shave_mode=1 reg_mode=1 pace_order=1\n",
-        )
-        h.lib.harness_refresh_dev_status(ctypes.byref(g))
-        assert g.dev.rec_buf_sel == BUF_AUTO, f"CUSA00341 3-buf game got false rec_buf_sel={g.dev.rec_buf_sel}"
-        assert g.dev.rec_pace_order == 2, f"CUSA00341 3-buf game got false rec_pace_order={g.dev.rec_pace_order}"
-
-    # Case 2: CUSA00918 (log 05a65b3c50) — RegisterBuffers num=2 at 0.00s then num=3 at 14.12s
-    with Sandbox(h) as sb:
-        g = sb.select_game("CUSA00918", experimental=False)
-        sb.write_cfg(
-            "boot-CUSA00918.txt",
-            "0.00 [BOOT] 0.00 s: RegisterBuffers enter: handle=1 start=0 num=2\n"
-            "14.12 [BOOT] 14.12 s: RegisterBuffers enter: handle=1 start=0 num=3\n",
-        )
-        sb.write_cfg(
-            "crash-CUSA00918.txt",
-            "SIGNAL: 11 (SIGSEGV) si_code=1 fault_addr=0x0\n"
-            "STAGE:  flips=52 in_submit=0 reg=1 gv=0 alloc_fail=1 shave=1\n"
-            "CFG_STATE: fg=1 mode=0 preset=0 shave_mode=0 reg_mode=1 pace_order=2\n",
-        )
-        h.lib.harness_refresh_dev_status(ctypes.byref(g))
-        assert g.dev.rec_buf_sel == BUF_AUTO, f"CUSA00918 3-buf game got false rec_buf_sel={g.dev.rec_buf_sel}"
-        assert g.dev.rec_pace_order == 2, f"CUSA00918 3-buf game got false rec_pace_order={g.dev.rec_pace_order}"
-
-    # Case 2: CUSA10249 (log 472b1bc8fb) — RegisterBuffers num=2 at 0.00s then num=3 at 16.40s, SubmitAndFlip count=2
-    with Sandbox(h) as sb:
-        g = sb.select_game("CUSA10249", experimental=True)
-        sb.write_cfg(
-            "boot-CUSA10249.txt",
-            "0.00 [BOOT] 0.00 s: RegisterBuffers enter: handle=1 start=0 num=2\n"
-            "16.40 [BOOT] 16.40 s: RegisterBuffers enter: handle=1 start=0 num=3\n",
-        )
-        sb.write_cfg(
-            "trace-CUSA10249.txt",
-            "0.00 RegisterBuffers handle=1 start=0 num=2\n"
-            "0.02 first SubmitAndFlip: count=2 handle=1 index=0 flipMode=1\n"
-            "16.40 RegisterBuffers handle=1 start=0 num=3\n",
-        )
-        sb.write_cfg(
-            "crash-CUSA10249.txt",
-            "SIGNAL: 11 (SIGSEGV) si_code=1 fault_addr=0x0\n"
-            "STAGE:  flips=48 in_submit=0 reg=1 gv=0 alloc_fail=1 shave=1\n"
-            "CFG_STATE: fg=1 mode=0 preset=0 shave_mode=0 reg_mode=1 pace_order=2\n",
-        )
-        h.lib.harness_refresh_dev_status(ctypes.byref(g))
-        assert g.dev.rec_buf_sel == BUF_AUTO, f"CUSA10249 3-buf game got false rec_buf_sel={g.dev.rec_buf_sel}"
-        assert g.dev.rec_pace_order == 2, f"CUSA10249 3-buf game got false rec_pace_order={g.dev.rec_pace_order}"
-
-    # Case 3: Genuine 2-buffer game log (only num=2, no num=3/4) still gets BUF_2BUF
-    with Sandbox(h) as sb:
-        g = sb.select_game("CUSA90002", experimental=True)
-        sb.write_cfg("boot-CUSA90002.txt", "0.00 [BOOT] 0.00 s: RegisterBuffers enter: handle=1 start=0 num=2\n")
-        sb.write_cfg("trace-CUSA90002.txt", "0.10 inert: no mid buffers\n")
-        h.lib.harness_refresh_dev_status(ctypes.byref(g))
-        assert g.dev.diag_kind == DIAG_2BUF_NEEDED, g.dev.diag_kind
-        assert g.dev.rec_buf_sel == BUF_2BUF, g.dev.rec_buf_sel
-
-
-def test_advisor_ui_labels_for_zero_shave_and_reg_mode(h: LauncherHarness) -> None:
-    # Case 1: DIAG_OOM_BOOT at flips=0 with shave_mode=2 -> rec_shave_mode=0, rec_reg_mode=0
-    with Sandbox(h) as sb:
-        g = sb.select_game("CUSA06548", experimental=False)
-        sb.write_cfg(
-            "crash-CUSA06548.txt",
-            "SIGNAL: 11 (SIGSEGV) si_code=1 fault_addr=0x20\n"
-            "STAGE:  flips=0 in_submit=0 reg=1 gv=0 alloc_fail=1 shave=0\n"
-            "CFG_STATE: fg=1 mode=0 preset=0 shave_mode=2 reg_mode=2 pace_order=2\n",
-        )
-        h.lib.harness_refresh_dev_status(ctypes.byref(g))
-        assert g.dev.diag_kind == DIAG_OOM_BOOT
-        assert g.dev.rec_shave_mode == 0 and g.dev.rec_reg_mode == 0
-        assert b"EARLIEST" in g.dev.diag_advice, f"Expected EARLIEST in diag_advice, got {g.dev.diag_advice!r}"
-        assert b"ALL BUFFERS" in g.dev.diag_advice, f"Expected ALL BUFFERS in diag_advice, got {g.dev.diag_advice!r}"
-        assert b"LATE (F120)" not in g.dev.diag_advice, g.dev.diag_advice
-        assert b"DEFER REG" not in g.dev.diag_advice, g.dev.diag_advice
-        assert b"EARLIEST" in g.dev.diag_detail and b"ALL BUFFERS" in g.dev.diag_detail, g.dev.diag_detail
-        assert b"EARLIEST" in g.dev.step2 and b"ALL BUFFERS" in g.dev.step2, g.dev.step2
-
-    # Case 2: DIAG_BOOT_EARLY at flips=0 with shave_mode=2, alloc_fail=0 -> rec_shave_mode=0, rec_reg_mode=0
-    with Sandbox(h) as sb:
-        g = sb.select_game("CUSA07408", experimental=True)
-        sb.write_cfg(
-            "crash-CUSA07408.txt",
-            "SIGNAL: 11 (SIGSEGV) si_code=1 fault_addr=0x10\n"
-            "STAGE:  flips=0 in_submit=0 reg=1 gv=0 alloc_fail=0 shave=0\n"
-            "CFG_STATE: fg=1 mode=0 preset=0 shave_mode=2 reg_mode=2 pace_order=2\n",
-        )
-        h.lib.harness_refresh_dev_status(ctypes.byref(g))
-        assert g.dev.diag_kind == DIAG_BOOT_EARLY
-        assert g.dev.rec_shave_mode == 0 and g.dev.rec_reg_mode == 0
-        assert b"EARLIEST" in g.dev.diag_advice and b"ALL BUFFERS" in g.dev.diag_advice, g.dev.diag_advice
-        assert b"VALVE ONLY" not in g.dev.diag_advice and b"TOP GROUP" not in g.dev.diag_advice, g.dev.diag_advice
-        assert b"EARLIEST" in g.dev.diag_detail and b"ALL BUFFERS" in g.dev.diag_detail, g.dev.diag_detail
-        assert b"EARLIEST" in g.dev.step2 and b"ALL BUFFERS" in g.dev.step2, g.dev.step2
-
-
-def test_third_party_prx_fault_any_module_and_nonzero_afail(h: LauncherHarness) -> None:
-    # Case 1: CUSA18534 (log 8a95f0180a) — v2.33 stack trace has (OxagonLite_156.prx+0x87329), exact module name preserved
-    with Sandbox(h) as sb:
-        g = sb.select_game("CUSA18534", experimental=False)
-        sb.write_cfg(
-            "crash-CUSA18534.txt",
-            "==== VCFG CRASH REPORT v2.33 (CUSA18534, classic-3buf) ====\n"
-            "SIGNAL: 11 (SIGSEGV) si_code=1 fault_addr=0x0\n"
-            "STAGE:  flips=12 in_submit=0 reg=1 gv=0 alloc_fail=0 shave=1\n"
-            "STACK BACKTRACE (RSP):\n"
-            "  [rsp+0x10] = 0x12345678 (OxagonLite_156.prx+0x87329)\n",
-        )
-        h.lib.harness_refresh_dev_status(ctypes.byref(g))
-        assert g.dev.rec_manual == 0, g.dev.rec_manual
-        assert b"OxagonLite_156.prx" in g.dev.diag_cause, f"Expected OxagonLite_156.prx in diag_cause, got {g.dev.diag_cause!r}"
-        assert b"OxagonLite_156.prx" in g.dev.diag_advice, g.dev.diag_advice
-
-    # Case 2: THIRD_PARTY_PRX_FAULT: module='CustomCheat.prx' with alloc_fail=1 (afail != 0)
-    with Sandbox(h) as sb:
-        g = sb.select_game("CUSA06548", experimental=False)
-        sb.write_cfg(
-            "crash-CUSA06548.txt",
-            "SIGNAL: 11 (SIGSEGV) si_code=1 fault_addr=0xdeadbeef\n"
-            "STAGE:  flips=40 in_submit=0 reg=1 gv=0 alloc_fail=1 shave=1\n"
-            "THIRD_PARTY_PRX_FAULT: module='CustomCheat.prx' -> SELF-ADAPT skipped (not a VCFG fault)\n",
-        )
-        h.lib.harness_refresh_dev_status(ctypes.byref(g))
-        assert g.dev.diag_kind == DIAG_BOOT_EARLY, f"Expected third-party PRX fault even with alloc_fail=1, got {g.dev.diag_kind}"
-        assert g.dev.rec_manual == 0, g.dev.rec_manual
-        assert b"CustomCheat.prx" in g.dev.diag_cause, g.dev.diag_cause
-        assert b"CustomCheat.prx" in g.dev.diag_advice, g.dev.diag_advice
-        assert b"CustomCheat.prx" in g.dev.diag_detail, g.dev.diag_detail
-
-    # Case 3: Unlisted third-party PRX in FAULT_ADDR / stack without THIRD_PARTY_PRX_FAULT marker and with alloc_fail=2
-    with Sandbox(h) as sb:
-        g = sb.select_game("CUSA07408", experimental=True)
-        sb.write_cfg(
-            "crash-CUSA07408.txt",
-            "SIGNAL: 11 (SIGSEGV) si_code=1 fault_addr=0x90001234\n"
-            "STAGE:  flips=5 in_submit=0 reg=1 gv=0 alloc_fail=2 shave=0\n"
-            "FAULT_ADDR: 0x90001234 -> FpsUnlockerMod.prx+0x1234 [seg0 base=0x90000000]\n"
-            "  [rsp+0x00] = 0x80001000 (libkernel.sprx+0x1000)\n"
-            "  [rsp+0x08] = 0x81002000 (vcfg_classic51.prx+0x2000)\n",
-        )
-        h.lib.harness_refresh_dev_status(ctypes.byref(g))
-        assert g.dev.rec_manual == 0, g.dev.rec_manual
-        assert b"FpsUnlockerMod.prx" in g.dev.diag_cause, g.dev.diag_cause
-        assert b"FpsUnlockerMod.prx" in g.dev.diag_advice, g.dev.diag_advice
-
-    # Case 4: Real crash dump (CUSA06548 log 01c316fb35 / CUSA00341 log cfabd8b5f6) with LOADED MODULES listing
-    # PS4Util.prx / Il2CppUserAssemblies.prx / game_patch.prx while the fault is in eboot.bin must NOT false-positive
-    with Sandbox(h) as sb:
-        g = sb.select_game("CUSA06548", experimental=False)
-        sb.write_cfg(
-            "crash-CUSA06548.txt",
-            "=== CRASH SIGSEGV (sig=11 code=1) at 31.690s | flips=531 vo_flips=1061 in_submit=0 alloc_fail=1 shave=21 tight=1 ===\n"
-            "  FAULT_ADDR: si_addr=0x0000000000000020 (?)\n"
-            "  CFG_STATE: fg=1 mode=8 preset=0 shave_mode=2 reg_mode=1 pace_order=2 pcopy_cfg=0 two_buf=0 gv=1\n"
-            "  UCONTEXT QWORDS (0..35):\n"
-            "    uc[28] (+0x0e0) = 0x000000000462ef87  -> eboot.bin+0x422ef87 (seg0)\n"
-            "  STACK BACKTRACE (from RSP=0x7efa5bd20):\n"
-            "    [rsp+0x008] 0x0000000004610abc (eboot.bin+0x4210abc (seg0))\n"
-            "    [rsp+0x010] 0x0000000802b41100 (PS4Util.prx+0x1100 (seg0))\n"
-            "  LOADED MODULES (33):\n"
-            "    [ 0] eboot.bin                    seg0=0x400000..0x6ef0000 seg1=0x6ef0000..0xb8f4000\n"
-            "    [ 3] PS4Util.prx                  seg0=0x802b4000..0x802b8000 seg1=0x806b4000..0x806b8000\n"
-            "    [ 4] Il2CppUserAssemblies.prx     seg0=0x80a00000..0x84000000 seg1=0x84000000..0x85000000\n"
-            "    [31] game_patch.prx               seg0=0x8009a8000..0x8009b8000 seg1=0x8009c4000..0x8009c8000\n",
-        )
-        h.lib.harness_refresh_dev_status(ctypes.byref(g))
-        assert g.dev.diag_kind == DIAG_OOM_BOOT, f"Expected DIAG_OOM_BOOT, got {g.dev.diag_kind} ({g.dev.diag_cause!r})"
-        assert g.dev.rec_manual == 1
-        assert g.dev.rec_shave_mode == 0
+    say, n = note("=== CRASH SIGSEGV (sig=11 code=1) at 12.250s | flips=40 vo_flips=0 in_submit=0 alloc_fail=1 ===\n"
+                  "  THIRD_PARTY_PRX_FAULT: module='CustomCheat.prx' (external plugin crash; SELF-ADAPT skipped)\n")
+    assert say == b"The game crashed after 12 seconds." and b"CustomCheat.prx" in n, (say, n)
+    # a dump as the plugin writes it (CUSA06548): PS4Util.prx on the stack, game_patch.prx in the list, the fault in eboot.bin
+    real = (
+        "=== CRASH SIGSEGV (sig=11 code=1) at 31.690s | flips=531 vo_flips=1061 in_submit=0 alloc_fail=1 shave=21 tight=1 ===\n"
+        "  FAULT_ADDR: si_addr=0x0000000000000020 (?)\n"
+        "  CFG_STATE: fg=1 mode=8 preset=0 shave_mode=2 reg_mode=1 pace_order=2 pcopy_cfg=0 two_buf=0 gv=1\n"
+        "    uc[28] (+0x0e0) = 0x000000000462ef87  -> eboot.bin+0x422ef87 (seg0)\n"
+        "  STACK BACKTRACE (from RSP=0x7efa5bd20):\n"
+        "    [rsp+0x010] 0x0000000802b41100 (PS4Util.prx+0x1100 (seg0))\n"
+        "  LOADED MODULES (33):\n"
+        "    [ 0] eboot.bin                    seg0=0x400000..0x6ef0000 seg1=0x6ef0000..0xb8f4000\n"
+        "    [31] game_patch.prx               seg0=0x8009a8000..0x8009b8000 seg1=0x8009c4000..0x8009c8000\n")
+    say, n = note(real)
+    assert say == b"The game crashed after 31 seconds." and b".prx" not in n and b"Send the logs" in n, (say, n)
+    say, n = note(real + f"    [32] {OTHER_FG_PRX}          seg0=0x8009d8000..0x8009e8000 seg1=0x8009f4000..0x8009f8000\n")
+    assert b"Another frame generation plugin" in n, n
+    say, n = note(real.replace("fg=1", "fg=0").replace("31.690s", "720.1s"))
+    assert say == b"The game crashed after 12 minutes." and b"VCFG made no frames in that start" in n, (say, n)
 
 
 def test_uninstall_and_plugins_ini_preserves_logs_and_foreign_plugins(h: LauncherHarness) -> None:
@@ -1585,7 +1222,6 @@ def test_uninstall_and_plugins_ini_preserves_logs_and_foreign_plugins(h: Launche
         # Verify plugin_state() is 0 (NOT INSTALLED) and turned-off marker is set
         assert h.lib.harness_plugin_state() == 0
         assert h.lib.harness_is_off() == 1
-        assert g1.dev.manual_mode == 0
 
         # Verify sync_bb_kit at next launcher startup restores all 10 kit files automatically!
         h.lib.harness_sync_bb_kit(ctypes.byref(sb.app))
@@ -1630,25 +1266,29 @@ def test_turned_off_banner_and_no_save_while_off(h: LauncherHarness) -> None:
         for prx in ("vcfg16.prx", "vcfg_classic51.prx", "vcfg_alt_16.prx"):
             assert not (sb.goldhen / "plugins" / prx).exists()
 
-        # 3. Prominent "VCFG IS TURNED OFF" banner must be drawn on ALL tabs (01 GAMES, 02 DEFAULTS, 03 OVERLAY, 04 PLUGIN, 05 DEV)
-        for tab, detail, dev_exp in [
+        # 3. Prominent "VCFG IS TURNED OFF" banner must be drawn on ALL tabs (01 GAMES, 02 DEFAULTS, 03 OVERLAY, 04 PLUGIN, 05 CHECK-UP)
+        for tab, detail, clean in [
             (TAB_GAMES, 0, 0),
             (TAB_GAMES, 1, 0),
             (TAB_DEFAULTS, 0, 0),
             (TAB_OVERLAY, 0, 0),
             (TAB_INSTALL, 0, 0),
-            (TAB_DEV, 0, 0),
-            (TAB_DEV, 0, 1),
+            (TAB_CHECK, 0, 0),
+            (TAB_CHECK, 0, 1),
         ]:
-            drawn = h.draw_screen(fresh_app, tab, detail, dev_exp)
+            drawn = h.draw_screen(fresh_app, tab, detail, clean)
             assert "VCFG IS TURNED OFF" in drawn and "PLUGIN" in drawn, (
-                f"Tab {tab} (detail={detail}, dev_expand={dev_exp}) missing turned-off banner:\n{drawn}"
+                f"Tab {tab} (detail={detail}, clean_open={clean}) missing turned-off banner:\n{drawn}"
             )
 
-        # 4. Triggering ACT_SAVE (or save_settings / do_apply_advice / do_reset_dev) while off must NOT write game configs
+        # 4. Triggering ACT_SAVE (or the suggestion of 05 CHECK-UP, or its clean-up) while off must NOT write game configs
         h.lib.harness_dispatch_act(ctypes.byref(fresh_app), ACT_SAVE)
-        h.lib.harness_do_apply_advice(ctypes.byref(fresh_app))
-        h.lib.harness_do_reset_dev(ctypes.byref(fresh_app))
+        fresh_app.sel = 5
+        fresh_app.games[5].s.fg = 0
+        h.lib.harness_do_suggest(ctypes.byref(fresh_app))
+        assert fresh_app.games[5].s.fg == 0
+        fresh_app.games[5].s.fg = 1
+        h.lib.harness_clean_old(ctypes.byref(fresh_app), 1)
         assert not (sb.cfgdir / "vcfg_launcher.ini").exists(), "vcfg_launcher.ini was written while VCFG is turned off!"
         assert not (sb.cfgdir / "config-CUSA06548.ini").exists(), "config-CUSA06548.ini was written while VCFG is turned off!"
         assert not (sb.cfgdir / "vcfg.ini").exists(), "vcfg.ini was written while VCFG is turned off!"
@@ -1666,8 +1306,251 @@ def test_turned_off_banner_and_no_save_while_off(h: LauncherHarness) -> None:
         assert "VCFG IS TURNED OFF" not in drawn_after, f"Banner still shown after ACT_INSTALL:\n{drawn_after}"
 
 
+def test_turn_off_keeps_everything_and_cross_brings_it_back(h: LauncherHarness) -> None:
+    """TURN OFF takes VCFG out of plugins.ini and sets the marker, no more; Cross puts the lines back and leaves the rest. A newer package that finds the
+    marker does nothing until Cross and then updates as at any start."""
+    P = "/data/GoldHEN/plugins/"
+    cid = "CUSA08519"
+    foreign = f"[default]\n{P}game_patch.prx\n[CUSA00411]\n{P}AFR.prx\n"
+    with Sandbox(h) as sb:
+        def start(tab: int = TAB_INSTALL) -> App:
+            sb.app = App()
+            h.lib.harness_init_app(ctypes.byref(sb.app))
+            sb.app.ngames = 0
+            sb.select_game(cid, experimental=False)
+            h.lib.harness_seen_reset(1)
+            h.lib.harness_seen_add(cid.encode())
+            h.lib.harness_startup(ctypes.byref(sb.app))
+            sb.app.tab = tab
+            return sb.app
+
+        def act(n: int) -> None:
+            h.lib.harness_dispatch_act(ctypes.byref(sb.app), n)
+
+        def files() -> dict[str, tuple[bytes, int]]:
+            root = sb.root / "data"
+            skip = ("vcfg_off", "plugin_reason", "launcher_build")
+            return {p.relative_to(root).as_posix(): (p.read_bytes(), p.stat().st_mtime_ns) for p in root.rglob("*")
+                    if p.is_file() and p.name not in skip and not p.name.startswith("plugins.ini")}
+
+        try:
+            ini = sb.goldhen / "plugins.ini"
+            ini.write_text(foreign, encoding="utf-8")
+            app = start()
+            g = app.games[0]
+            g.s.overlay = 2
+            act(ACT_SAVE)
+            for n in ("trace", "crash", "boot"):
+                sb.write_cfg(f"{n}-{cid}.txt", "log\n")
+            sb.write_cfg(f"adapt-{cid}.ini", "shave_mode = 1\n")
+            sb.write_cfg("sessions/session-1.json", "{}")
+            (sb.goldhen / "plugins" / "vcfg16.prx.old").write_bytes(b"the version before the update")
+            on, was = ini.read_text(encoding="utf-8"), files()
+            assert on == foreign + f"[{cid}]\n{P}vcfg_classic51.prx\n", on
+
+            act(ACT_REMOVE)
+            assert h.lib.harness_is_off() == 1 and ini.read_text(encoding="utf-8") == foreign
+            assert files() == was, "TURN OFF touched a file"
+            assert b"SETTINGS AND LOGS ARE KEPT" in app.status, app.status
+            assert h.lib.harness_install_key(ctypes.byref(app), 0x8000) == ACT_NONE and h.lib.harness_install_key(ctypes.byref(app), 0x8000) == ACT_NONE
+            assert b"ALREADY TURNED OFF" in app.status, app.status
+
+            app = start()   # the app again: still off, nothing changed, and the tab says so
+            assert app.turned_off == 1 and files() == was and ini.read_text(encoding="utf-8") == foreign
+            d = h.draw_screen(app, TAB_INSTALL)
+            assert "TURNED OFF" in d and "TURN ON" in d and "UP TO DATE" not in d and "NOT INSTALLED" not in d, d
+            act(ACT_SAVE)
+            assert files() == was
+
+            act(ACT_INSTALL)
+            assert h.lib.harness_is_off() == 0 and ini.read_text(encoding="utf-8") == on
+            now = files()
+            assert now == was, "Cross after TURN OFF changed: " + repr({k: (was.get(k), now.get(k)) for k in was.keys() | now.keys() if was.get(k) != now.get(k)})
+            assert app.turned_off == 0 and app.plugin_state == 1, (app.turned_off, app.plugin_state)
+            assert app.status == b"VCFG IS ON AGAIN.", app.status
+            assert "TURN ON" not in h.draw_screen(app, TAB_INSTALL)
+
+            # a setting moved while off is saved by Cross; one moved just before TURN OFF is not lost either
+            app.games[0].s.overlay = 3
+            app.dirty = 1
+            act(ACT_REMOVE)
+            assert "overlay=3" in (sb.cfgdir / f"config-{cid}.ini").read_text(encoding="utf-8")
+            app.games[0].s.overlay = 4
+            app.dirty = 1
+            act(ACT_SAVE)
+            assert app.dirty == 1, "a change made while off is forgotten"
+            act(ACT_INSTALL)
+            assert "overlay=4" in (sb.cfgdir / f"config-{cid}.ini").read_text(encoding="utf-8")
+
+            # plugins.ini cannot be written: the marker alone keeps the plugin idle, and the status says it
+            block = sb.goldhen / "plugins.ini.vcfg_tmp"
+            block.mkdir()
+            (block / "x").write_text("x")
+            act(ACT_REMOVE)
+            assert h.lib.harness_is_off() == 1 and ini.read_text(encoding="utf-8") == on and b"PLUGINS.INI IS UNCHANGED" in app.status, app.status
+            (block / "x").unlink()
+            block.rmdir()
+
+            # a newer package finds the marker
+            for prx in ("vcfg16.prx", "vcfg_classic51.prx", "vcfg_alt_16.prx"):
+                (sb.root / "app0" / "plugins" / prx).write_bytes(f"NEW_{prx}".encode() * 8)
+            old = (sb.goldhen / "plugins" / "vcfg16.prx").read_bytes()
+            app = start()
+            assert app.turned_off == 1 and (sb.goldhen / "plugins" / "vcfg16.prx").read_bytes() == old
+            act(ACT_INSTALL)
+            assert (sb.goldhen / "plugins" / "vcfg16.prx").read_bytes().startswith(b"NEW_") and app.plugin_state == 1
+            assert cid in ini.read_text(encoding="utf-8")
+        finally:
+            h.lib.harness_seen_reset(0)
+
+
+def test_wipe_leaves_a_report_that_can_still_be_sent(h: LauncherHarness) -> None:
+    """WIPE ALL deletes the logs; the report made just before it stays in /data, REPORT sends it with its own title until a game has run again."""
+    cid = "CUSA06548"
+    ok = b"HTTP/1.1 200 OK\r\nConnection: close\r\n\r\nOK #abcdef\n"
+    with Sandbox(h) as sb:
+        sb.app.ngames = 0
+        sb.select_game("CUSA08519", experimental=False)
+        sb.select_game(cid, experimental=False)
+        sb.app.sel = 0   # another row than the game that ran
+        h.lib.harness_do_install(ctypes.byref(sb.app))
+        kept, report = sb.root / "data" / "vcfg_report_before_wipe.txt", sb.root / "data" / "vcfg_report.txt"
+
+        def wipe() -> None:
+            h.lib.harness_dispatch_act(ctypes.byref(sb.app), ACT_CLEAN)
+            assert not [p for p in sb.cfgdir.iterdir() if p.name != "vcfg_off"], "the wipe left something"
+
+        def sent() -> bytes:
+            h.lib.harness_mock_net_reset(4096, 0, 0, 0, 40, 4096, ok)
+            h.lib.harness_do_report(ctypes.byref(sb.app))
+            assert b"REPORT SENT" in sb.app.status, sb.app.status
+            return ctypes.string_at(h.lib.harness_tx_data(), h.lib.harness_tx_len())
+
+        wipe()
+        assert not kept.exists(), "no log, no report"
+        for n, text in ((f"trace-{cid}.txt", "TRACE_LINE\n"), (f"crash-{cid}.txt", "CRASH_LINE\n"), ("probe.log", "PROBE_LINE\n")):
+            sb.write_cfg(n, text)
+        wipe()
+        text = kept.read_bytes().decode("utf-8")
+        assert text.startswith("VCFG bug report\n") and all(x in text for x in ("TRACE_LINE", "CRASH_LINE", "PROBE_LINE", f"filed under: {cid}\n")), text[:400]
+        assert b"CIRCLE SENDS IT" in b"".join(x.value for x in sb.app.log)
+        wipe()
+        assert kept.read_bytes().decode("utf-8") == text, "a second wipe, with nothing to lose, writes over the logs"
+        for _ in range(2):
+            tx = sent()
+            body = tx[tx.index(b"\r\n\r\n") + 4:].decode("utf-8")
+            assert body.startswith(text) and body.count("VCFG bug report\n") == 2, body[:300]
+            assert f"X-VCFG-Title: {cid}\r\n".encode() in tx[:tx.index(b"\r\n\r\n") + 2], tx[:400]
+            assert report.read_bytes().decode("utf-8") == body
+
+        # a game has run again: its report is about that alone
+        sb.write_cfg("trace-CUSA08519.txt", "NEW_TRACE\n")
+        tx = sent()
+        assert b"NEW_TRACE" in tx and b"TRACE_LINE" not in tx
+        # no room: the wipe goes through, the log says it, the earlier file stays whole
+        block = sb.root / "data" / "vcfg_report_before_wipe.txt.vcfg_tmp"
+        block.mkdir()
+        (block / "x").write_text("x")
+        wipe()
+        assert b"NO ROOM TO KEEP THE LOGS" in b"".join(x.value for x in sb.app.log) and kept.read_bytes().decode("utf-8") == text
+
+
+def test_a_failed_scan_forgets_no_choice(h: LauncherHarness) -> None:
+    """The engine of a first-engine title and the FG path of a game that is not in the list at this start stay in their files; a game in the list has its present value."""
+    names = ("vcfg_engines.ini", "vcfg_fgpaths.ini")
+    with Sandbox(h) as sb:
+        sb.app.ngames = 0
+        for i, cid in enumerate(("CUSA07439", "CUSA03388", "CUSA06548")):   # the first is of the first engine, on the classic file
+            g = sb.select_game(cid, experimental=False)
+            g.eng_sel, g.fgp_sel = int(i == 0), 1 + i
+        h.lib.harness_save_settings(ctypes.byref(sb.app))
+        full = {n: (sb.cfgdir / n).read_text(encoding="utf-8") for n in names}
+        assert full == {"vcfg_engines.ini": "CUSA07439=1\n", "vcfg_fgpaths.ini": "CUSA07439=1\nCUSA03388=2\nCUSA06548=3\n"}, full
+        for ngames in (0, 1):   # no game found; one of three found
+            sb.app.ngames = ngames
+            for _ in range(2):
+                h.lib.harness_save_settings(ctypes.byref(sb.app))
+            now = {n: (sb.cfgdir / n).read_text(encoding="utf-8") for n in names}
+            assert {n: sorted(t.split()) for n, t in now.items()} == {n: sorted(t.split()) for n, t in full.items()}, (ngames, now)
+        # the game that is here goes back to the table: its lines go, the others' stay; broken lines are not carried along
+        g = sb.app.games[0]
+        g.eng_sel, g.fgp_sel = 0, 0
+        with open(sb.cfgdir / "vcfg_fgpaths.ini", "a", encoding="utf-8") as f:
+            f.write("CUSA1234=2\nCUSA00001\nnonsense=1\nCUSA00002=" + "9" * 40 + "\n")
+        h.lib.harness_save_settings(ctypes.byref(sb.app))
+        assert not (sb.cfgdir / "vcfg_engines.ini").exists()
+        assert (sb.cfgdir / "vcfg_fgpaths.ini").read_text(encoding="utf-8") == "CUSA03388=2\nCUSA06548=3\n"
+
+
+def test_backups_of_plugins_ini_are_five_at_most(h: LauncherHarness) -> None:
+    """A backup before each change of plugins.ini and none without one; the last five stay, and only files with the app's own name are deleted."""
+    with Sandbox(h) as sb:
+        sb.app.ngames = 0
+        g = sb.select_game("CUSA06548", experimental=False)
+        h.lib.harness_seen_reset(1)   # a scan that worked: the file holds this one game
+        h.lib.harness_seen_add(b"CUSA06548")
+        ini = sb.goldhen / "plugins.ini"
+        backups = lambda: sorted(int(p.name.rsplit("_", 1)[1]) for p in sb.goldhen.glob("plugins.ini.vcfg_backup_*") if p.name.rsplit("_", 1)[1].isdigit())
+        others = ("plugins.ini.vcfg_backup_mine", "plugins.ini.vcfg_backup_1700000000.txt", "plugins.ini.vcfg_backup_", "plugins.ini.bak", "plugins.ini_1700000001")
+        for n in others:
+            (sb.goldhen / n).write_text("the player's", encoding="utf-8")
+        write = lambda on: h.lib.harness_do_ini(ctypes.byref(sb.app), on)
+        assert write(1) == 0 and backups() == [], "there was no file to back up"
+        for _ in range(3):
+            assert write(1) == 0
+        assert backups() == [], "a backup although nothing changes"
+
+        texts = [ini.read_text(encoding="utf-8")]
+        for i in range(3):   # a change each time, all in the same second or two
+            g.s.fg = i % 2
+            assert write(1) == 0
+            texts.append(ini.read_text(encoding="utf-8"))
+        assert len(backups()) == 3 and len(set(texts)) == 2, (backups(), texts)
+        for i in range(40):   # what an older version has left
+            (sb.goldhen / f"plugins.ini.vcfg_backup_{1_700_000_000 + i}").write_text(str(i), encoding="utf-8")
+        (sb.goldhen / "plugins.ini.vcfg_backup_9999999999").write_text("from a console whose clock was wrong", encoding="utf-8")
+        was, had = ini.read_text(encoding="utf-8"), backups()
+        g.s.fg = 1 - g.s.fg
+        assert write(1) == 0
+        left = backups()
+        new = [t for t in left if t not in had]
+        assert len(left) == 5 and len(new) == 1 and left[-1] == 9_999_999_999 and min(left) > 1_700_000_100, (left, new)
+        assert (sb.goldhen / f"plugins.ini.vcfg_backup_{new[0]}").read_text(encoding="utf-8") == was
+        assert all((sb.goldhen / n).read_text(encoding="utf-8") == "the player's" for n in others)
+        assert write(0) == 0 and write(0) == 0 and len(backups()) == 5
+        h.lib.harness_seen_reset(0)
+
+
+def test_debug_log_off_survives_the_next_start(h: LauncherHarness) -> None:
+    """The kit puts debug_log back at every start; the player's OFF has to win, also over an install, until ON or WIPE ALL."""
+    with Sandbox(h) as sb:
+        sb.app.ngames = 0
+        sb.select_game("CUSA06548", experimental=False)
+        flag = sb.cfgdir / "debug_log"
+
+        def start() -> int:   # main(): the kit first, then the switch is read
+            h.lib.harness_sync_bb_kit(ctypes.byref(sb.app))
+            h.lib.harness_startup(ctypes.byref(sb.app))
+            assert flag.exists() == bool(sb.app.debug_log)
+            return sb.app.debug_log
+
+        toggle = lambda: h.lib.harness_dispatch_act(ctypes.byref(sb.app), ACT_DEBUG)
+        assert start() == 1, "the beta's default is on"
+        toggle()
+        assert sb.app.debug_log == 0 and not flag.exists()
+        assert start() == 0 and start() == 0
+        h.lib.harness_dispatch_act(ctypes.byref(sb.app), ACT_INSTALL)
+        assert sb.app.debug_log == 0 and not flag.exists()
+        toggle()
+        assert sb.app.debug_log == 1 and start() == 1
+        toggle()
+        h.lib.harness_dispatch_act(ctypes.byref(sb.app), ACT_CLEAN)
+        h.lib.harness_dispatch_act(ctypes.byref(sb.app), ACT_INSTALL)
+        assert start() == 1, "WIPE ALL forgets the choice"
+
+
 def test_app_keeps_the_games_menu_settings(h: LauncherHarness) -> None:
-    """A save, 05 DEV AUTO and the advisor keep what the game's menu (or a newer plugin) wrote to config-<TITLE>.ini."""
+    """A save keeps what the game's menu (or a newer plugin) wrote to config-<TITLE>.ini."""
     menu = (
         "[bb_probe]\n; per-game profile for CUSA06548 (saved from L3+R3 menu)\n"
         "framegen = 1\nmanual_mode = 0\nfps_lock = 40\nlock_rule = 1\nrender_mode = 2\nuncap_auto = 1\n"
@@ -1679,23 +1562,15 @@ def test_app_keeps_the_games_menu_settings(h: LauncherHarness) -> None:
     with Sandbox(h) as sb:
         g = sb.select_game("CUSA06548", experimental=False)
         cfg = sb.cfgdir / "config-CUSA06548.ini"
-        for act in (h.lib.harness_save_settings, h.lib.harness_do_reset_dev):
-            sb.write_cfg("config-CUSA06548.ini", menu + "post_mid = 3\n")
-            h.lib.harness_load_settings(ctypes.byref(sb.app))
-            act(ctypes.byref(sb.app))
-            text = cfg.read_text(encoding="utf-8")
-            lines = text.splitlines()
-            for k in kept:
-                assert lines.count(k) == 1, (k, text)
-            assert not any(x.startswith(("upscale ", "upscale=", "overlay_only")) for x in lines), text
-        assert "post_mid=0" in lines, text   # reset: the pipeline keys are gone
-        # FPS lock set in the game, then another 05 DEV row turns the manual profile on: the lock stays
-        sb.write_cfg("config-CUSA06548.ini", menu)
+        sb.write_cfg("config-CUSA06548.ini", menu + "post_mid = 3\n")
         h.lib.harness_load_settings(ctypes.byref(sb.app))
-        g.dev.manual_mode = 1
-        g.dev.shave_mode = 1
         h.lib.harness_save_settings(ctypes.byref(sb.app))
-        assert "fps_lock=40" in cfg.read_text(encoding="utf-8").splitlines(), cfg.read_text(encoding="utf-8")
+        text = cfg.read_text(encoding="utf-8")
+        lines = text.splitlines()
+        for k in (*kept, "post_mid=3", "manual_mode=0", "shave_mode=0"):
+            assert lines.count(k) == 1, (k, text)
+        assert not any(x.startswith(("upscale ", "upscale=", "overlay_only")) for x in lines), text
+        assert g.dev.fps_lock == 5, g.dev.fps_lock   # 40 of k_dev_locks: the row shows it
 
 
 def test_save_keeps_safe_mode_of_games_not_switched_on(h: LauncherHarness) -> None:
@@ -1752,7 +1627,10 @@ def test_square_on_plugin_tab_asks_twice(h: LauncherHarness) -> None:
         assert key(square) == ACT_REMOVE
         assert key(square) == ACT_NONE   # armed again from nothing
         assert key(r2) == ACT_NONE, "SQUARE then R2 must not confirm the wipe"
-        assert key(square) == ACT_NONE, "R2 then SQUARE must not confirm the removal"
+        assert key(square) == ACT_NONE, "R2 then SQUARE must not turn VCFG off"
+        assert b"SETTINGS AND LOGS STAY" in sb.app.status and b"DELETE" not in sb.app.status, sb.app.status
+        assert key(r2) == ACT_NONE and b"DELETE EVERY VCFG FILE" in sb.app.status, sb.app.status
+        assert key(r2) == ACT_CLEAN
 
 
 def test_failed_save_leaves_the_old_file(h: LauncherHarness) -> None:
@@ -1777,67 +1655,17 @@ def test_endpoint_line_fits_the_longest_host(h: LauncherHarness) -> None:
     assert len(sizes) == 2 and all(n >= need for n in sizes), (sizes, need)
 
 
-def test_reset_and_advice_clear_b30_shq_and_auto_preserves_post_mid_3(h: LauncherHarness) -> None:
-    """Task T5.3 (Risk 2):
-    - do_reset_dev and do_apply_advice must reset below30 (b30) and shallow_queue (shq).
-    - save_settings in AUTO mode (manual_mode=0) must not overwrite post_mid=3 set in config-<TITLE>.ini.
-    """
+def test_auto_preserves_post_mid_3(h: LauncherHarness) -> None:
+    """Task T5.3 (Risk 2): save_settings must not overwrite post_mid=3 set in config-<TITLE>.ini (manual_mode=0)."""
     with Sandbox(h) as sb:
         g = sb.select_game("CUSA06548", experimental=False)
-        g.s.b30 = 1
-        g.s.shq = 1
-        g.dev.manual_mode = 1
-        g.dev.shave_mode = 1
-        h.lib.harness_do_reset_dev(ctypes.byref(sb.app))
-        assert g.s.b30 == 0 and g.s.shq == 0, f"do_reset_dev did not clear b30/shq: b30={g.s.b30}, shq={g.s.shq}"
-        cfg_txt = (sb.cfgdir / "config-CUSA06548.ini").read_text(encoding="utf-8")
-        assert "below30=0\n" in cfg_txt and "shallow_queue=0\n" in cfg_txt, cfg_txt
-
-        # do_apply_advice on a crash log with b30=1, shq=1
-        g.s.b30 = 1
-        g.s.shq = 1
-        sb.write_cfg(
-            "crash-CUSA06548.txt",
-            "SIGNAL: 11 (SIGSEGV) si_code=1 fault_addr=0x20\n"
-            "STAGE:  flips=50 in_submit=1 reg=1 gv=0 alloc_fail=0 shave=0\n",
-        )
-        h.lib.harness_do_apply_advice(ctypes.byref(sb.app))
-        assert g.s.b30 == 0 and g.s.shq == 0, f"do_apply_advice did not clear b30/shq: b30={g.s.b30}, shq={g.s.shq}"
-        cfg_txt = (sb.cfgdir / "config-CUSA06548.ini").read_text(encoding="utf-8")
-        assert "below30=0\n" in cfg_txt and "shallow_queue=0\n" in cfg_txt, cfg_txt
-
-        # do_apply_advice when rec_applied is already 1, but b30/shq was enabled
-        (sb.cfgdir / "crash-CUSA06548.txt").unlink()
-        h.lib.harness_do_reset_dev(ctypes.byref(sb.app))
-        g.s.b30 = 1
-        g.s.shq = 1
-        h.lib.harness_do_apply_advice(ctypes.byref(sb.app))
-        assert g.s.b30 == 0 and g.s.shq == 0, f"do_apply_advice skipped clearing b30/shq when rec_applied=1"
-
-        # post_mid=3 set manually in config-<TITLE>.ini with manual_mode=0 must survive load_settings + save_settings
-        sb.write_cfg(
-            "config-CUSA06548.ini",
-            "framegen=1\npreset=0\nsharpness=40\nenhance=1\noverlay=0\nmanual_mode=0\npost_mid=3\n",
-        )
+        sb.write_cfg("config-CUSA06548.ini", "framegen=1\npreset=0\nsharpness=40\nenhance=1\noverlay=0\nmanual_mode=0\npost_mid=3\n")
         h.lib.harness_load_settings(ctypes.byref(sb.app))
-        assert g.dev.manual_mode == 0, g.dev.manual_mode
-        assert g.dev.post_mid == 3, f"load_settings dropped post_mid=3 in AUTO mode: got {g.dev.post_mid}"
         g.s.sharp = 30
-        h.lib.harness_save_settings(ctypes.byref(sb.app))
-        cfg_txt = (sb.cfgdir / "config-CUSA06548.ini").read_text(encoding="utf-8")
-        assert "manual_mode=0\n" in cfg_txt and "post_mid=3\n" in cfg_txt, (
-            f"save_settings in AUTO mode clobbered post_mid=3:\n{cfg_txt}"
-        )
-
-        # Even if post_mid=3 was written to config-<TITLE>.ini on disk while g.dev.post_mid==0 in RAM, save_settings in AUTO preserves it
-        g.dev.post_mid = 0
-        sb.write_cfg(
-            "config-CUSA06548.ini",
-            "framegen=1\npreset=0\nsharpness=30\nenhance=1\noverlay=0\nmanual_mode=0\npost_mid=3\n",
-        )
-        h.lib.harness_save_settings(ctypes.byref(sb.app))
-        cfg_txt = (sb.cfgdir / "config-CUSA06548.ini").read_text(encoding="utf-8")
-        assert "post_mid=3\n" in cfg_txt, f"save_settings overwrote disk post_mid=3:\n{cfg_txt}"
+        for _ in range(2):
+            h.lib.harness_save_settings(ctypes.byref(sb.app))
+            cfg_txt = (sb.cfgdir / "config-CUSA06548.ini").read_text(encoding="utf-8")
+            assert "manual_mode=0\n" in cfg_txt and cfg_txt.count("post_mid=") == 1 and "post_mid=3\n" in cfg_txt, cfg_txt
 
 
 def test_do_install_clears_t4_markers_while_normal_startup_keeps_them(h: LauncherHarness) -> None:
@@ -1877,42 +1705,6 @@ def test_do_install_clears_t4_markers_while_normal_startup_keeps_them(h: Launche
             assert (sb.cfgdir / m).exists(), f"Normal startup unexpectedly deleted user opt-in marker {m}"
 
 
-def test_advisor_quietlog_without_cadence_does_not_claim_healthy(h: LauncherHarness) -> None:
-    """Task T5.5 (Risk 1):
-    When trace-<TITLE>.txt has no CADENCE line (e.g. under quietlog), Advisor must not silently report DIAG_OK
-    ("LAST SESSION RAN NORMALLY"), and instead show that the trace log is truncated (quietlog).
-    When CADENCE is present and healthy, DIAG_OK is still reported.
-    """
-    with Sandbox(h) as sb:
-        g = sb.select_game("CUSA06548", experimental=False)
-        sb.write_cfg(
-            "trace-CUSA06548.txt",
-            "VCFG trace\nversion: 2.35\nengine: classic\ntitle: CUSA06548\n"
-            "---- first lines ----\n"
-            "0.50 cpu cuts: monev=0 iolazy=0 nospin=0 tracelite=0 quietlog=1\n"
-            "5.00 mode4 #1: flip submitted\n"
-            "---- end of trace ----\n",
-        )
-        h.lib.harness_refresh_dev_status(ctypes.byref(g))
-        assert g.dev.diag_kind != DIAG_OK, f"Expected non-DIAG_OK when CADENCE is absent (quietlog), got {g.dev.diag_kind} ({g.dev.diag_cause!r})"
-        assert b"QUIETLOG" in g.dev.diag_cause.upper() or b"QUIETLOG" in g.dev.diag_detail.upper(), (
-            f"Expected quietlog notice, got cause={g.dev.diag_cause!r} detail={g.dev.diag_detail!r}"
-        )
-
-        # With CADENCE present and healthy, DIAG_OK is reported as usual:
-        sb.write_cfg(
-            "trace-CUSA06548.txt",
-            "VCFG trace\nversion: 2.35\nengine: classic\ntitle: CUSA06548\n"
-            "---- first lines ----\n"
-            "5.00 mode4 #1: flip submitted\n"
-            "10.00 CADENCE: 300 real, 300 mids shown | pace timeouts 0, missed 0\n"
-            "---- end of trace ----\n",
-        )
-        h.lib.harness_refresh_dev_status(ctypes.byref(g))
-        assert g.dev.diag_kind == DIAG_OK, f"Expected DIAG_OK when CADENCE is present, got {g.dev.diag_kind}"
-        assert b"LAST SESSION RAN NORMALLY" in g.dev.diag_cause, g.dev.diag_cause
-
-
 def test_summarize_strips_trailing_spaces_on_tracelite_header(h: LauncherHarness) -> None:
     """Task T5.6 (Risk 5):
     summarize() must strip trailing spaces from fixed-width tracelite header fields ("seconds since start: %-10llu").
@@ -1935,35 +1727,9 @@ def test_summarize_strips_trailing_spaces_on_tracelite_header(h: LauncherHarness
     assert "| seconds since start: 42 | first frame yes" in out, f"Trailing spaces not stripped in summarize():\n{out!r}"
 
 
-def test_options_effective_inert_does_not_false_positive_advisor_or_summarize(h: LauncherHarness) -> None:
-    """PR #29 integration check:
-    1. 'options effective:' lines with non-FG inert tokens (e.g. below30=on(inert: no 2nd buffer) or
-       shallow_queue=on(inert: no timer pacing)) must NOT trigger DIAG_2BUF_NEEDED in refresh_dev_status()
-       or mark FG frames as 'no' / emit a false 'reason?' line in summarize().
-    2. When 'options effective:' explicitly has 'framegen=on(inert: ...)', both Advisor and summarize()
-       still treat framegen as inert.
-    """
-    with Sandbox(h) as sb:
-        g = sb.select_game("CUSA90003", experimental=True)
-        sb.write_cfg("boot-CUSA90003.txt", "0.00 [BOOT] 0.00 s: RegisterBuffers enter: handle=1 start=0 num=2\n")
-        sb.write_cfg(
-            "trace-CUSA90003.txt",
-            "0.01 options effective: framegen=on(ready: starting) preset=quality below30=on(inert: no 2nd buffer) "
-            "shallow_queue=on(inert: no timer pacing) game_vectors=on(ready: fg starting) hud_protect=1(ready: fg starting) | init\n",
-        )
-        h.lib.harness_refresh_dev_status(ctypes.byref(g))
-        assert g.dev.diag_kind != DIAG_2BUF_NEEDED, (
-            f"Non-FG inert token on options effective line falsely triggered DIAG_2BUF_NEEDED: {g.dev.diag_cause!r}"
-        )
-
-        # If framegen itself is inert on options effective line, DIAG_2BUF_NEEDED does trigger on 2-buf log:
-        sb.write_cfg(
-            "trace-CUSA90003.txt",
-            "2.00 options effective: framegen=on(inert: no mbuf) preset=quality | frame 120\n",
-        )
-        h.lib.harness_refresh_dev_status(ctypes.byref(g))
-        assert g.dev.diag_kind == DIAG_2BUF_NEEDED, f"Expected DIAG_2BUF_NEEDED when framegen=on(inert: ...), got {g.dev.diag_kind}"
-
+def test_options_effective_inert_does_not_false_positive_summarize(h: LauncherHarness) -> None:
+    """A non-FG inert token on the 'options effective:' line (below30=on(inert: no 2nd buffer)) must not mark FG frames as 'no' or give a false
+    'reason?' line in summarize(); 'framegen=on(inert: ...)' still does."""
     # Check summarize() on Mode 8 trace with non-FG inert options on options effective line:
     mode8_active_trace = (
         "VCFG trace\n"
@@ -1990,7 +1756,7 @@ def test_default_mapping_all_games_and_beta_zip_server_roundtrip(h: LauncherHarn
     """Verify:
     1. Experimental installed games default to fg=1 and get explicit [CUSAxxxxx] sections;
        [default] is NEVER written (GoldHEN loads [default] into non-games AND on top of [CUSAxxxxx]),
-       and any stale beta2 VCFG line inside [default] triggers plugin_state()==2 and is stripped cleanly.
+       and any stale beta2 VCFG line inside [default] triggers plugin_state()==3 (repair plugins.ini) and is stripped cleanly.
     2. Switching an installed game OFF removes its [CUSAxxxxx] section without leaving empty headers.
     3. BETA: send logs builds a valid Deflate .zip excluding pairs-*.bin and .old/.prev,
        and tools/telemetry_server/vcfg_server.py accepts & stores the binary .zip per console_id.
@@ -2014,13 +1780,14 @@ def test_default_mapping_all_games_and_beta_zip_server_roundtrip(h: LauncherHarn
         assert ini_on.count("[CUSA08519]\n/data/GoldHEN/plugins/vcfg_classic51.prx\n") == 1, ini_on
         assert h.lib.harness_plugin_state() == 1
 
-        # Simulate leftover beta2 [default] with vcfg_classic51.prx -> plugin_state() must report 2 (NEEDS UPDATE)
+        # Simulate leftover beta2 [default] with vcfg_classic51.prx -> plugin_state() must not report 1, so that the next start acts.
+        # (Written with 2, when "install again" was the only thing a start could do; the files are right here, so it is 3, the ini alone.)
         # and ini_update / do_install must strip it and drop empty [default], while keeping foreign [default] lines.
         (sb.goldhen / "plugins.ini").write_text(
             ini_on + "[default]\n/data/GoldHEN/plugins/vcfg_classic51.prx\n",
             encoding="utf-8",
         )
-        assert h.lib.harness_plugin_state() == 2, "Stale VCFG in [default] must trigger plugin_state()==2"
+        assert h.lib.harness_plugin_state() == 3, "Stale VCFG in [default] must trigger the repair of plugins.ini"
         migrated = h.ini_update(sb.app, (sb.goldhen / "plugins.ini").read_text(encoding="utf-8"), 1)
         assert "[default]" not in migrated, f"Empty stale [default] was not dropped:\n{migrated}"
         assert migrated.count("[CUSA91234]\n") == 1, migrated
@@ -2181,7 +1948,7 @@ def test_plugins_ini_holds_only_games_of_this_console(h: LauncherHarness) -> Non
             assert "vcfg16.prx" not in text and text.count("vcfg_classic51.prx") == len(here), text
             assert h.lib.harness_plugin_state() == 1, h.lib.harness_plugin_state()
             (sb.goldhen / "plugins.ini").write_text(f"[default]\n{P}game_patch.prx\n", encoding="utf-8")
-            assert h.lib.harness_plugin_state() == 2, "games are there and none has its line"
+            assert h.lib.harness_plugin_state() == 3, "games are there and none has its line"
             sb.app.ngames = 0
             h.lib.harness_seen_reset(1)
             h.lib.harness_do_install(ctypes.byref(sb.app))
@@ -2305,6 +2072,36 @@ def _check_card_labels_fit() -> None:
     assert "int p = 22" in card and "w = 403" in app_src, "card geometry changed: update this check"
     labels = sorted(set(re.findall(r'cat\(lab, "([^"]+)"\)', card)))
     assert "FG OFF/NO PLUGIN" in labels, labels
+    num, *widths = _real_widths(("InterDisplay-Medium.ttf", 80, -3, "30"), *(("JetBrainsMono-Medium.ttf", 25, 1, x) for x in labels))
+    room = 403 - 2 * 22 - num - 8   # card width, both paddings, the number, a gap
+    for lab, wid in zip(labels, widths):
+        assert wid <= room, f"card label {lab!r} is {wid} px, only {room} px fit"
+
+
+def test_plugin_tab_texts_fit(h: LauncherHarness) -> None:
+    """04 PLUGIN draws its lines, the status line and the footer without a limit: each has to end inside the screen."""
+    import re
+    app_src, main_src = APP_C.read_text(encoding="utf-8"), MAIN_C.read_text(encoding="utf-8")
+    assert "#define M 77 " in app_src and "face_init(&fonts.title, text, 37, &arena)" in main_src and "face_init(&fonts.mono, mono, 25, &arena)" in main_src
+    tab = app_src[app_src.index("static void draw_install("):app_src.index("// ---- beta tab")]
+    lines = re.findall(r'draw_text\(c, &f->title, M, ly[^"]*"([^"]+)"', tab)
+    assert len(lines) == 4 and any("Square twice" in x for x in lines), lines
+    inp = app_src[app_src.index("    if (a->tab == TAB_INSTALL) {\n        if (b & PAD_R2)"):]
+    states = re.findall(r'cat\(a->status, "([^"]+)"\)', inp[:inp.index("return ACT_REPORT;")])
+    off = main_src[main_src.index("static void do_turn_off("):main_src.index("// ---- 05 CHECK-UP: clean-up and installation")]
+    logged = re.findall(r'"([A-Z][^"]{10,})"', "\n".join(x.split("//")[0] for x in off.splitlines()))
+    assert len(states) == 3 and len(logged) == 4, (states, logged)
+    assert all(len(t) < 128 for t in states) and all(len(t) < 96 for t in logged), (states, logged)   # App.status, a line of App.log
+    states += logged
+    texts = [("Inter-Medium.ttf", 37, 0, x) for x in lines] + [("JetBrainsMono-Medium.ttf", 25, 1, x) for x in states]
+    for (_, _, _, t), wid in zip(texts, _real_widths(*texts)):
+        assert wid <= 1920 - 2 * 77, f"{t!r} is {wid} px wide"
+    a, b = _real_widths(("JetBrainsMono-Medium.ttf", 25, 1, "TURN ON"), ("JetBrainsMono-Medium.ttf", 25, 1, "INSTALL"))
+    assert a <= b, "the footer gets wider while off"
+
+
+def _real_widths(*texts: tuple[str, int, int, str]) -> list[int]:
+    """Widths in px of (font file, size, tracking, text), measured with the real fonts and ui.c."""
     fonts = ROOT / "launcher" / "assets" / "fonts"
     with tempfile.TemporaryDirectory(prefix="vcfg_tw_") as td:
         c = Path(td) / "tw.c"
@@ -2313,11 +2110,10 @@ def _check_card_labels_fit() -> None:
             "static unsigned char *rd(const char *p) { FILE *f = fopen(p, \"rb\"); if (!f) return 0; fseek(f, 0, 2);"
             " long n = ftell(f); rewind(f); unsigned char *b = malloc((size_t)n);"
             " if (fread(b, 1, (size_t)n, f) != (size_t)n) b = 0; fclose(f); return b; }\n"
-            "int main(int argc, char **argv) { Arena ar = { malloc(8 << 20), 8 << 20, 0 }; Face mono, num;\n"
-            " unsigned char *m = rd(argv[1]), *d = rd(argv[2]);\n"
-            " if (!m || !d || !face_init(&mono, m, 25, &ar) || !face_init(&num, d, 80, &ar)) return 2;\n"
-            ' printf("%d\\n", text_width(&num, "30", -3));\n'
-            ' for (int i = 3; i < argc; i++) printf("%d\\n", text_width(&mono, argv[i], 1));\n return 0; }\n',
+            "int main(int argc, char **argv) { char *mem = malloc(8 << 20);\n"
+            " for (int i = 1; i + 3 < argc; i += 4) { Arena ar = { mem, 8 << 20, 0 }; Face f; unsigned char *d = rd(argv[i]);\n"
+            "  if (!d || !face_init(&f, d, atoi(argv[i + 1]), &ar)) return 2;\n"
+            '  printf("%d\\n", text_width(&f, argv[i + 3], atoi(argv[i + 2]))); free(d); }\n return 0; }\n',
             encoding="utf-8")
         exe = Path(td) / ("tw.exe" if os.name == "nt" else "tw")
         cmd = [_find_clang(), "-O1", "-w", "-I", str(ROOT / "launcher" / "src"), str(c), str(ROOT / "launcher" / "src" / "ui.c"), "-o", str(exe)]
@@ -2326,11 +2122,10 @@ def _check_card_labels_fit() -> None:
         else:
             cmd += ["-lm"]
         subprocess.run(cmd, check=True)
-        out = subprocess.run([str(exe), str(fonts / "JetBrainsMono-Medium.ttf"), str(fonts / "InterDisplay-Medium.ttf"), *labels],
-                             check=True, capture_output=True, text=True).stdout.split()
-    room = 403 - 2 * 22 - int(out[0]) - 8   # card width, both paddings, the number, a gap
-    for lab, wid in zip(labels, out[1:]):
-        assert int(wid) <= room, f"card label {lab!r} is {wid} px, only {room} px fit"
+        args = [x for f, size, track, t in texts for x in (str(fonts / f), str(size), str(track), t)]
+        out = subprocess.run([str(exe), *args], check=True, capture_output=True, text=True).stdout.split()
+    assert len(out) == len(texts), out
+    return [int(x) for x in out]
 
 
 def test_beta_upload_retry_eagain_partial_progress_and_archive_pruning(h: LauncherHarness) -> None:
@@ -2461,85 +2256,101 @@ def test_beta_upload_retry_eagain_partial_progress_and_archive_pruning(h: Launch
         assert 180_000 <= elapsed_ms <= 183_000, f"Expected 180s overall deadline, got {elapsed_ms} ms"
 
 
-def test_advisor_explains_the_plugins_frame120_verdict(h: LauncherHarness) -> None:
-    """2.37+: the last 'LADDER step' line of the boot log is explained in the player's terms; no DEV profile is
-    recommended for what is not a fault. The lines are the ones open beta 14 consoles sent (2026-11-18)."""
-    tail = " | DM free 64K=0x0 2M=0x0 ours=0x0 flex=0x10c00000 pool=32MB fmt=0x80000000\n"
-    head = "    3.445 [t:1 f:0] plugin_load enter: title=%s (family=%s) version=2.37-beta16 engine=classic neo=0\n"
-    cases = [
-        # (title, LADDER text, kind, words the cause / advice must carry)
-        ("CUSA07187", "LADDER step 5 (scan_only): FG impossible (CANVAS LOWMEM: need=0x1b10000 free=0x0 short=0x1b10000 27.1MB, "
-                      "fmt=0x80000000) -> native + scan-only; the player is told a restart retries FG",
-         DIAG_INERT, b"DISPLAY MEMORY", b"START IT AGAIN"),
-        ("CUSA15081", "LADDER step 5 (scan_only): FG impossible (CANVAS LOWMEM: need=0x1b10000 free=0x600000 short=0x1510000 21.1MB, "
-                      "fmt=0x80000000) -> native + scan-only",
-         DIAG_INERT, b"NOT ENOUGH MEMORY", b"NOTHING TO CHANGE"),
-        ("CUSA10326", "LADDER step 4 (classic_memo): canvas failed (CANVAS NEO: fmt=0x80000000 2560x1440 neo=1) -> "
-                      "classic-CUSA10326.auto written; native + scan-only this launch",
-         DIAG_INERT, b"PS4 PRO", b"START IT AGAIN"),
-        ("CUSA00900", "LADDER step 4 (classic_memo): canvas failed (CANVAS RES: 1280x720 fmt=0x80000000) -> "
-                      "classic-CUSA00900.auto written; native + scan-only this launch",
-         DIAG_INERT, b"RESOLUTION", b"START IT AGAIN"),
-        ("CUSA04437", "LADDER step 5 (native_60fps): game already ~60 fps -> native + scan-only",
-         DIAG_OK, b"60 FPS", b"SET OUTPUT HZ TO 100/120 FOR 2X FG"),
-        ("CUSA02412", "LADDER step 2 (netpool): canvas in the external pool",
-         DIAG_OK, b"FRAME GENERATION RAN", b"NOTHING TO CHANGE"),
-    ]
-    for title, ladder, kind, cause, advice in cases:
-        with Sandbox(h) as sb:
-            g = sb.select_game(title, experimental=False)
-            sb.write_cfg(f"boot-{title}.txt", head % (title, title) + "  120.000 [t:1 f:120] " + ladder + tail)
-            h.lib.harness_refresh_dev_status(ctypes.byref(g))
-            assert g.dev.diag_kind == kind, (title, g.dev.diag_kind)
-            assert g.dev.rec_manual == 0, (title, "a verdict is not a fault: no DEV profile")
-            assert cause in g.dev.diag_cause, (title, g.dev.diag_cause)
-            assert advice in g.dev.diag_advice, (title, g.dev.diag_advice)
-    # the LAST verdict counts (a boot log is appended to), and a crash file still comes first
+def test_file_times_as_the_console_gives_them(h: LauncherHarness) -> None:
+    """The harness's stat() reads as on the console through the toolchain's struct (no time, blocks for the size); file_stat has the real bytes.
+    What hangs on file times: an old crash report clears after a later good start, R3 then keeps what works, the log archive has the profile of the
+    game played last even when that session was long."""
+    import zipfile
+
+    t0 = 1_760_000_000
     with Sandbox(h) as sb:
-        g = sb.select_game("CUSA07187", experimental=False)
-        sb.write_cfg("boot-CUSA07187.txt", head % ("CUSA07187", "CUSA07187") + "  120.0 [t:1 f:120] " + cases[0][1] + tail +
-                     "  120.0 [t:1 f:120] " + cases[5][1] + tail)
-        h.lib.harness_refresh_dev_status(ctypes.byref(g))
-        assert g.dev.diag_kind == DIAG_OK and b"FRAME GENERATION RAN" in g.dev.diag_cause, g.dev.diag_cause
-        sb.write_cfg("crash-CUSA07187.txt",
-                     "\n=== CRASH SIGSEGV (sig=11 code=1) at 31.690s | flips=531 vo_flips=0 in_submit=0 alloc_fail=0 shave=0 tight=0 | tid=1 'eboot.bin' ===\n")
-        h.lib.harness_refresh_dev_status(ctypes.byref(g))
-        assert b"FRAME GENERATION RAN" not in g.dev.diag_cause, "a crash is explained before the frame-120 verdict"
-    # HDR keeps its own advice (turn HDR off): the verdict line alone does not replace it
-    with Sandbox(h) as sb:
-        g = sb.select_game("CUSA10249", experimental=False)
-        sb.write_cfg("boot-CUSA10249.txt", head % ("CUSA10249", "CUSA10249") +
-                     "  120.0 [t:1 f:120] LADDER step 4 (classic_memo): canvas failed (CANVAS HDR PQ: fmt=0x88740000) -> classic-CUSA10249.auto written" + tail)
-        h.lib.harness_refresh_dev_status(ctypes.byref(g))
-        assert b"CLASSIC ENGINE IS USED" not in g.dev.diag_cause, g.dev.diag_cause
-    # NO MBUF (#40): classic from plugin_load was refused for display memory. The verdict is "not enough memory",
-    # not the DEV-profile advice of the safe-mode NO DISPLAY MEM line that is in the same boot log.
-    for ladder in ("LADDER step 5 (classic_refused): classic 2.36 from plugin_load also refused (SAFE NO DISPLAY MEM) "
-                   "-> native + scan-only",
-                   "LADDER step 5 (classic_refused): classic 2.36 from plugin_load also refused (NO MBUF (3)) -> native"):
-        with Sandbox(h) as sb:
-            g = sb.select_game("CUSA20133", experimental=False)
-            sb.write_cfg("boot-CUSA20133.txt", head % ("CUSA20133", "CUSA20133") +
-                         "  120.0 [t:1 f:120] NO MBUF: not enough display memory for FG on this title: need=0xc00000 "
-                         "largest free 2M=0x0 64K=0x0 surface=0x7f8000 1920x1080\n"
-                         "  120.0 [t:1 f:120] safe mode frame 120: refused (NO DISPLAY MEM) -> the game stays native\n"
-                         "  120.0 [t:1 f:120] " + ladder + tail)
+        cid = "CUSA06548"
+        g = sb.select_game(cid, experimental=False)
+
+        def put(name: str, text: str | bytes, t: int) -> None:
+            os.utime(sb.write_cfg(name, text), (t, t))
+
+        def crash_is_live() -> int:
             h.lib.harness_refresh_dev_status(ctypes.byref(g))
-            assert g.dev.diag_kind == DIAG_INERT, (ladder, g.dev.diag_kind)
-            assert g.dev.rec_manual == 0, (ladder, "not enough memory is not a fault: no DEV profile")
-            assert b"NOT ENOUGH MEMORY FOR FRAME GENERATION" in g.dev.diag_cause, g.dev.diag_cause
-            assert b"NOTHING TO CHANGE" in g.dev.diag_advice, g.dev.diag_advice
+            return g.dev.has_crash
+
+        good = f"0.00 [BOOT] 0.00 s (+0.00 s): plugin_load enter: {cid} v2.38 (classic-3buf)\n  9.0 [t:1 f:600] LADDER step 2\n"
+        put(f"crash-{cid}.txt", f"==== VCFG CRASH REPORT v2.38 ({cid}, classic-3buf) ====\nsignal 11\n", t0)
+        put(f"trace-{cid}.txt", good, t0 + 3)
+        assert crash_is_live() == 1, "the crashing start's own trace, flushed a moment later, is no proof"
+        put(f"trace-{cid}.txt", good, t0 + 600)
+        assert crash_is_live() == 0, "a later start past frame 120 makes the crash old news"
+        put(f"trace-{cid}.txt", good.replace("f:600] LADDER step 2", "f:60] still loading"), t0 + 600)
+        assert crash_is_live() == 1, "a start that did not get far proves nothing"
+        put(f"trace-{cid}.txt", good, t0 - 600)
+        assert crash_is_live() == 1, "a good start before the crash proves nothing"
+
+        # the size in the app log is the file's, not its number of blocks
+        for prx in ("vcfg16.prx", "vcfg_classic51.prx", "vcfg_alt_16.prx"):
+            (sb.root / "app0" / "plugins" / prx).write_bytes(b"\x4f" * (300 << 10))
+        h.lib.harness_do_install(ctypes.byref(sb.app))
+        logs = b"\n".join(bytes(x.value if hasattr(x, "value") else x) for x in sb.app.log)
+        assert b"(300 KB)" in logs, logs
+
+    with Sandbox(h) as sb:   # a session of three hours: the profile was written in its first minutes; another game's is younger than that
+        for name, text, t in (("probe.log", "VCFG boot CUSA00207 v2.38\n" + "frame ok\n" * 64, t0), ("scan-CUSA00207.txt", "scan ok\n" * 40, t0),
+                              ("profile-CUSA00207-01.09.bin", b"\x01" * 4096, t0 - 10800), ("profile-CUSA00207-01.00.bin", b"\x02" * 4096, t0 - 90000),
+                              ("profile-CUSA08519-01.00.bin", b"\x03" * 4096, t0 - 7200)):
+            os.utime(sb.write_cfg(name, text), (t, t))
+        diag, csv, name = ctypes.c_int(0), ctypes.create_string_buffer(512), ctypes.create_string_buffer(256)
+        rc = h.lib.harness_build_beta_zip(b"a1b2c3d4", b"/data/a.zip", ctypes.byref(diag), csv, 512, name, 256)
+        assert rc == 0, rc
+        out = sb.root / "data" / "a.zip"
+        members = {m for m in zipfile.ZipFile(out).namelist() if m.startswith("profile-")}
+        assert members == {"profile-CUSA00207-01.09.bin"}, members
+
+
+def test_lost_ini_lines_are_repaired_without_an_install(h: LauncherHarness) -> None:
+    """Our lines gone or changed in plugins.ini (another program wrote the file, "=true" behind the path) while the plugin files are right: the next start
+    writes the lines and writes no plugin file again."""
+    P = "/data/GoldHEN/plugins/"
+    cid = "CUSA08519"
+    with Sandbox(h) as sb:
+        try:
+            def start() -> App:
+                sb.app = App()
+                h.lib.harness_init_app(ctypes.byref(sb.app))
+                sb.app.ngames = 0
+                sb.select_game(cid, experimental=False)
+                h.lib.harness_seen_reset(1)
+                h.lib.harness_seen_add(cid.encode())
+                h.lib.harness_startup(ctypes.byref(sb.app))
+                return sb.app
+
+            app = start()
+            h.lib.harness_dispatch_act(ctypes.byref(app), ACT_SAVE)
+            ini = sb.goldhen / "plugins.ini"
+            line = f"[{cid}]\n{P}vcfg_classic51.prx\n"
+            assert ini.read_text(encoding="utf-8") == line
+            stamp = {p.name: p.stat().st_mtime_ns for p in (sb.goldhen / "plugins").iterdir()}
+            foreign = f"[default]\n{P}game_patch.prx\n"
+            for text in (line.replace(".prx", ".prx=true"), foreign, foreign + line.replace(cid, "default"), f"{foreign}[{cid}]\n;{P}vcfg_classic51.prx\n", None):
+                if text is None:
+                    ini.unlink()
+                else:
+                    ini.write_text(text, encoding="utf-8")
+                assert h.lib.harness_plugin_state() == 3, text
+                app = start()
+                now = ini.read_text(encoding="utf-8")
+                assert now == (foreign if text and foreign in text else "") + line, (text, now)
+                assert app.plugin_state == 1, text
+                assert stamp == {p.name: p.stat().st_mtime_ns for p in (sb.goldhen / "plugins").iterdir()}, "the plugin files were written again"
+            (sb.goldhen / "plugins" / "vcfg16.prx").write_bytes(b"damaged")
+            ini.write_text(foreign, encoding="utf-8")
+            assert h.lib.harness_plugin_state() == 2, "a wrong file is still a reason to install"
+        finally:
+            h.lib.harness_seen_reset(0)
 
 
 def main() -> int:
     h = LauncherHarness()
     try:
         test_harness_baseline(h)
-        test_advisor_explains_the_plugins_frame120_verdict(h)
-        test_shave2_never_recommended_after_shave2_crash_or_failed(h)
-        test_has_shave_log_matches_real_boot_and_crash_strings(h)
-        test_alloc_dm_retry_recovered_is_not_oom(h)
-        test_do_apply_advice_removes_adapt_ini_on_manual_mode(h)
         test_app_keeps_the_games_menu_settings(h)
         test_save_keeps_safe_mode_of_games_not_switched_on(h)
         test_square_on_plugin_tab_asks_twice(h)
@@ -2547,21 +2358,25 @@ def main() -> int:
         test_endpoint_line_fits_the_longest_host(h)
         test_plugins_ini_foreign_sections_are_never_split_or_cut(h)
         test_unreadable_plugins_ini_is_not_replaced(h)
-        test_inert_checked_before_safe_state_and_safe_no_work_mem(h)
-        test_no_false_is_2b_log_on_3buf_games_with_splash_num2(h)
-        test_advisor_ui_labels_for_zero_shave_and_reg_mode(h)
-        test_third_party_prx_fault_any_module_and_nonzero_afail(h)
+        test_a_fault_in_another_plugin_is_named(h)
         test_uninstall_and_plugins_ini_preserves_logs_and_foreign_plugins(h)
         test_turned_off_banner_and_no_save_while_off(h)
-        test_reset_and_advice_clear_b30_shq_and_auto_preserves_post_mid_3(h)
+        test_turn_off_keeps_everything_and_cross_brings_it_back(h)
+        test_plugin_tab_texts_fit(h)
+        test_wipe_leaves_a_report_that_can_still_be_sent(h)
+        test_a_failed_scan_forgets_no_choice(h)
+        test_backups_of_plugins_ini_are_five_at_most(h)
+        test_debug_log_off_survives_the_next_start(h)
+        test_auto_preserves_post_mid_3(h)
         test_do_install_clears_t4_markers_while_normal_startup_keeps_them(h)
-        test_advisor_quietlog_without_cadence_does_not_claim_healthy(h)
         test_summarize_strips_trailing_spaces_on_tracelite_header(h)
-        test_options_effective_inert_does_not_false_positive_advisor_or_summarize(h)
+        test_options_effective_inert_does_not_false_positive_summarize(h)
         test_default_mapping_all_games_and_beta_zip_server_roundtrip(h)
         test_plugins_ini_unmap_is_logged_and_undetected_titles_kept(h)
         test_plugins_ini_holds_only_games_of_this_console(h)
         test_beta_upload_retry_eagain_partial_progress_and_archive_pruning(h)
+        test_file_times_as_the_console_gives_them(h)
+        test_lost_ini_lines_are_repaired_without_an_install(h)
     finally:
         h.close()
     print("OK: launcher test harness checks passed")

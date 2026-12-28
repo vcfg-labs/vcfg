@@ -358,8 +358,9 @@ def _vel_n(k, s, pts, scale):
 def _texel(k, w, px, py):
     """gmv_splat_w's texel of display pixel p: floor((p + .5) * size / display) clamped to [0, size - 1]; trunc in place of
     floor (equal after the clamp: only (-1, 0) differs and goes to 0 both ways)"""
-    fx = k.fm(k.fa(k.cf(px), f(.5)), w['sx'])
-    fy = k.fm(k.fa(k.cf(py), f(.5)), w['sy'])
+    whole = lambda p: k.cast('sitofp', p, 'i32', 'float')  # noqa: E731  (not cf: the 720p variants too read the vector of a pixel)
+    fx = k.fm(k.fa(whole(px), f(.5)), w['sx'])
+    fy = k.fm(k.fa(whole(py), f(.5)), w['sy'])
     return (k.clip(k.cast('fptosi', fx, 'float', 'i32'), 0, w['hx']),
             k.clip(k.cast('fptosi', fy, 'float', 'i32'), 0, w['hy']))
 
@@ -429,6 +430,13 @@ def _rgb(k, name, X, Y):
     return [_q8(k, k.channel(c, j)) for j in range(3)]
 
 
+def _uv_at(k, px, py, X, Y):
+    """texture coordinate of pixel p = (X, Y); the 720p variants have it already (one pair of registers, not two)"""
+    if px in k.at720:
+        return k.at720[px][1], k.at720[py][1]
+    return k.fa(k.fm(X, f(1 / FW)), f(.5 / FW)), k.fa(k.fm(Y, f(1 / FH)), f(.5 / FH))
+
+
 def _rgb_uv(k, name, u, v):
     from emit import TEXTURES
     if name == 'a' and getattr(k, 'ay', False):
@@ -439,6 +447,8 @@ def _rgb_uv(k, name, u, v):
 
 
 def _rgb_at(k, name, px, py):
+    if px in k.at720:                                # 720p variant: the place lies between the pixels (emit.IR.grid720)
+        return _rgb_uv(k, name, k.at720[px][1], k.at720[py][1])
     from emit import TEXTURES
     if name == 'a' and getattr(k, 'ay', False):
         c = k.tex('a', px, py)
@@ -521,8 +531,7 @@ def stream(k, s, px, py, X, Y, g, sink, cf=None):
     """sample the candidates in STREAM order, sink(name, rgb) after each; cf: corrected_flow at p if the caller
     sampled it already (pc_out HUDFIX)"""
     from emit import TEXTURES
-    u0 = k.fa(k.fm(X, f(1 / FW)), f(.5 / FW))
-    v0 = k.fa(k.fm(Y, f(1 / FH)), f(.5 / FH))
+    u0, v0 = _uv_at(k, px, py, X, Y)
     if cf is None:
         cf = _img_sample(k, k.desc(TEXTURES['corrected'], 8), u0, v0)
     # corrected_flow is in quarter cells: x 4 px, / W -> one v_mad per coordinate
@@ -1598,8 +1607,7 @@ def pc_out(k, s):
         # (A.3); the dropped weight goes to rem. Nothing dropped: the same weights bit for bit (select of the
         # original value) and rem = 0 exactly (tot - 0 = tot)
         from emit import TEXTURES
-        cf = _img_sample(k, k.desc(TEXTURES['corrected'], 8), k.fa(k.fm(X, f(1 / FW)), f(.5 / FW)),
-                         k.fa(k.fm(Y, f(1 / FH)), f(.5 / FH)))
+        cf = _img_sample(k, k.desc(TEXTURES['corrected'], 8), *_uv_at(k, x, y, X, Y))
         pts = dict(WB1=g['q1'], WB2=g['q2'], WAB1=g['b1'], WAB2=g['b2'], WA1=g['a1'],
                    SA=(k.fa(X, k.fm(k.channel(cf, 0), f(4))), k.fa(Y, k.fm(k.channel(cf, 1), f(4)))),
                    SB=(k.fs(X, k.fm(k.channel(cf, 0), f(4))), k.fs(Y, k.fm(k.channel(cf, 1), f(4)))),
@@ -2047,9 +2055,12 @@ def pc_out_t(k, s):
     scale = _setup(k, s, vel=True)
     k.decls = k.decls + ''.join(l_ + '\n' for l_ in FT_DECLS.splitlines() if l_ and l_ not in k.decls)
     # 8x8 pixels per wave, the layout of the textures (as gather_t): a wave reads a quarter of the cache lines of a 64x1 one
-    k.gx, k.gy = (FW // 8) * (FH // 8), 1
-    x = k.op('add', k.op('shl', k.op('urem', '%gx', FW // 8), 3), k.op('and', '%tid', 7))
-    y = k.op('add', k.op('shl', k.op('udiv', '%gx', FW // 8), 3), k.op('lshr', '%tid', 3))
+    if k.mid720:
+        x, y = k.grid720()
+    else:
+        k.gx, k.gy = (FW // 8) * (FH // 8), 1
+        x = k.op('add', k.op('shl', k.op('urem', '%gx', FW // 8), 3), k.op('and', '%tid', 7))
+        y = k.op('add', k.op('shl', k.op('udiv', '%gx', FW // 8), 3), k.op('lshr', '%tid', 3))
     t, _, _, _ = _ft_flags(k, s)
     t1 = k.fs(f(1), t)
     near_a = k.compare('olt', t, f(.5), 'float')

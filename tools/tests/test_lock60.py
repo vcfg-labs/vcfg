@@ -166,6 +166,8 @@ int main(void)
         if (opt_row_detail(d, sizeof(d), OPT_ROW_LOCK, t)) ASSERT(strlen(d) <= 38);
     }
     OptState s; fg_on(&s); s.fps_lock = 45; s.lock_late = 1; ASSERT(atoi(opt_lock(&s).why) == 30 && opt_fg(&s).st == OPT_READY);
+    /* the last start stopped under the lock: this one runs without it, and the row says so and what brings it back */
+    fg_on(&s); s.fps_lock = 45; s.lock_off = 1; ASSERT(opt_lock(&s).st == OPT_INERT && strstr(opt_lock(&s).why, "RETRY")); s.fps_lock = 60; ASSERT(opt_lock(&s).st != OPT_INERT);
     /* frame 120 refused the game, then the output went to 120 Hz: what comes next (a tester, 2026-12-25) */
     for (int h = 0; h < 2; h++) for (int l = 0; l < 3; l++) {
         fg_on(&s); s.out_hz = h ? 120 : 60; s.hz_live = l; s.native60 = !h; s.fg_path = 0; strcpy(s.fg_why, "safe 60fps native"); const OptStat t = opt_fg(&s);
@@ -181,9 +183,7 @@ LAUNCH = r"""
 #include <stdlib.h>
 #include <string.h>
 #define CHECK(c) do { if (!(c)) { printf("FAIL launcher line %d: %s\n", __LINE__, #c); return 1; } } while (0)
-typedef struct { int shave_mode, reg_mode, pace_order, post_mid, fps_lock, tile_mode; } DevCfg;
-static void cat(char *d, const char *s) { strcat(d, s); }
-static void itoa_(int v, char *b) { sprintf(b, "%d", v); }
+typedef struct { int fps_lock; } DevCfg;
 static void step(int *v, int dir, int lo, int hi, int wrap) { *v += dir; if (*v < lo) *v = wrap ? hi : lo; if (*v > hi) *v = wrap ? lo : hi; }
 @FUNCS@
 int main(void)
@@ -195,11 +195,10 @@ int main(void)
     DevCfg d; memset(&d, 0, sizeof(d));
     int seen = 0, was = 0;
     for (int i = 0; i < DEV_LOCKS; i++) {
-        int v = k_dev_locks[d.fps_lock]; char want[16], rc[64];
+        int v = k_dev_locks[d.fps_lock]; char want[16];
         seen |= 1 << (v / 5); CHECK(i == 0 ? v == 60 : v == was + 5 || (was == 60 && v == 20)); was = v;
         CHECK(lock_to_dev(v) == d.fps_lock && lock_to_dev(v - 3 < 20 ? 20 : v - 3) == (v == 20 ? 1 : d.fps_lock));
         sprintf(want, "%d FPS", v); CHECK(!strcmp(want, fps_lock_name(d.fps_lock)));
-        format_recipe(&d, rc); sprintf(want, "-F%d-", v); CHECK(strstr(rc, want));
         @STEP@
     }
     CHECK(d.fps_lock == 0 && seen == 0x1FF0);
@@ -260,15 +259,14 @@ def run_rules(name: str, text: str, headers: dict) -> tuple[int, str]:
 def launcher() -> None:
     m, a = LAUNCHER
     cut = lambda s, x, y: s[s.index(x):s.index(y, s.index(x))]          # noqa: E731
-    f = "\n".join(cut(*x) for x in ((m, "static int ini_int(", "\nstatic void ini_str("), (m, "#define DEV_LOCKS 9", "static const int k_dev_tiles"),
-                                    (m, "static int lock_from_ini(", "\nstatic int tile_to_dev("), (a, "static const char *fps_lock_name(", "static const char *tile_mode_name("),
-                                    (a, "static void format_recipe(", "\nstatic int row_needs_fix(")))
-    st = re.search(r"step\(&d->fps_lock, dir, 0, 8, 1\);", a)
+    f = "\n".join(cut(*x) for x in ((m, "static int ini_int(", "\nstatic void ini_str("), (m, "#define DEV_LOCKS 9", "// The lock a config file means"),
+                                    (m, "static int lock_from_ini(", "// Finds key in t;"), (a, "static const char *fps_lock_name(", "// ---- header: logo plate")))
+    st = re.search(r"step\(&g->dev\.fps_lock, dir, 0, 8, 1\);", a)
     assert st, "the row of the launcher"
-    rc, out = clang("launcher", LAUNCH.replace("@FUNCS@", f).replace("@STEP@", st[0].replace("d->", "d.").replace("dir", "1")), [])
+    rc, out = clang("launcher", LAUNCH.replace("@FUNCS@", f).replace("@STEP@", st[0].replace("g->dev.", "d.").replace("dir", "1")), [])
     assert rc == 0, out
-    assert "g->dev.fps_lock   = lock_to_dev(lock_from_ini(s));" in m and "d->rec_fps_lock   = lock_to_dev(30);" in m
-    save = m[m.index("int lk = d->manual_mode"):][:300]
+    assert "g->dev.fps_lock = lock_to_dev(lock_from_ini(s));" in m
+    save = m[m.index("int lk = (g->opt.changed & OPTB_LOCK)"):][:300]
     assert ': lock_from_ini(cb ? (const char *)cb : "");' in save, "a value set in the game's menu is kept"
     print("9 launcher: the same values, default, files and key")
 
@@ -386,7 +384,7 @@ P = [   # of the pacing
     ("for ever", "main.c", "    else if (n == 1u && g_lk.tight) g_lk.tight--;   // no pairs are asked for: over after 60 frames\n", ""),
     ("a freeze is learnt", "main.c", "    if (own > g_lk.next - at) return;", ""),
     ("frames without a pair", "main.c", "    if (g_lk.want && !paired) g_lk.tight = 60u;\n", "    if (0) g_lk.tight = 60u;\n"),
-    ("no place on the grid", "main.c", "        if (ready) g_lk.next +=", "        if (0) g_lk.next +="),
+    ("no place on the grid", "main.c", "        if (ready) move +=", "        if (0) move +="),
     ("an uneven game shows it", "main.c", "    if (own < e && at + e + e / 8u < g_lk.next) cc_wait_until(at + e);\n", ""),
     ("nothing gives way", "pace_policy.h", "    if (due > now && due - now < period / 16u) {", "    if (0) {"),
 ]

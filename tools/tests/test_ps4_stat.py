@@ -118,7 +118,7 @@ class TestPs4StatSource(unittest.TestCase):
     def test_no_direct_kernel_stat(self) -> None:
         # every stat result is read through ps4_stat / ps4_fstat (Ps4Stat), never through OrbisKernelStat
         bad = []
-        for d in ("classic/source", "overlay", "plugin/source", "plugin/common"):
+        for d in ("classic/source", "overlay", "plugin/source", "plugin/common", "launcher/src"):
             base = ROOT / d
             if not base.is_dir():
                 continue
@@ -130,6 +130,15 @@ class TestPs4StatSource(unittest.TestCase):
                     if re.search(r"\bsceKernelF?stat\s*\(|\bOrbisKernelStat\b", code):
                         bad.append(f"{f.relative_to(ROOT)}:{n}: {ln.strip()}")
         self.assertEqual(bad, [])
+
+    def test_launcher_reads_no_field_of_struct_stat(self) -> None:
+        # The launcher calls libc's stat(), which hands out the same kernel bytes: up to 2.38-beta4 every file time was 0 there and sizes were
+        # blocks (field reports: "last start file 0", "COPIED vcfg_classic51.prx (14 KB)"). It may ask whether a file is there, no more.
+        src = (ROOT / "launcher/src/main.c").read_text(encoding="utf-8")
+        i = src.index("static int file_stat(")
+        rest = src[:i] + src[src.index("\n}\n", i):]
+        self.assertEqual([ln.strip() for ln in rest.splitlines() if re.search(r"\bst_(mtime|mtim|size|ctime|blocks)\b", ln.split("//")[0])], [])
+        self.assertIn("ps4_stat(path, &st)", src[i:i + 300])
 
 
 if __name__ == "__main__":

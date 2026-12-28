@@ -668,7 +668,10 @@ static inline void vs_window(uint32_t window_x10)
 static inline void vs_note_stage(const char *msg)
 {
     size_t i = 0;
-    for (; msg && msg[i] && msg[i] != ':' && msg[i] != '\n' && i < sizeof(g_vs.boot_stage) - 1u; i++) g_vs.boot_stage[i] = msg[i];
+    size_t n = 0;
+    while (msg && msg[n] && msg[n] != ':' && msg[n] != '\n') n++;
+    // too long for the field: the end counts as much as the start, an error code stands there ("first flip refused with 0x8029001c")
+    for (const size_t cap = sizeof(g_vs.boot_stage) - 1u; i < n && i < cap; i++) g_vs.boot_stage[i] = msg[n <= cap || i < 20u ? i : n - cap + i];
     g_vs.boot_stage[i] = 0;
 }
 

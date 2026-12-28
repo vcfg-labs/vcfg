@@ -68,6 +68,7 @@ int main(int argc, char **argv)
 
 TIMER = r"""
 static uint64_t g_freq = 1000000, g_pair_next = 0;
+static int g_submit_free;
 static struct { uint32_t wait_us; } g_qd;
 static struct { uint32_t x; } unused_cfg;
 static uint32_t refresh_period_q8(void) { return 16683u * 256u; }

@@ -7,13 +7,13 @@ static void cpy(char *d, const char *s, int n) { int i = 0; for (; s[i] && i < n
 __declspec(dllexport) int vov_preview(uint8_t *mem, int scene, const uint8_t **pal, const uint8_t **pix, unsigned *w, unsigned *h)
 {
     if (scene == 4) vov_init_size(mem, 0x48000); else vov_init(mem);
-    vov_set_hdr(scene == 5);
+    vov_set_format(scene == 5 ? 0x88740000u : 0x80000000u);
     if (scene == 1) { VovCounter k = { 600, 167, 1 }; return vov_counter(&k, pal, pix, w, h); }
     if (scene == 2) { VovCounter k = { 598, 167, 0 }; return vov_counter(&k, pal, pix, w, h); }
     VovMenu m = {0};
     cpy(m.title, "Example Game\xe2\x84\xa2 Title", 40); m.out_fps_x10 = 598; m.game_fps_x10 = 301; m.sel = 0;
     // the classic engine's 11 rows (classic/source/main.c osd_build_slot)
-    const char *lab[] = { "Frame generation", "Mode", "Sharpness", "Anti-aliasing", "FPS counter", "Game vectors", "HUD protection",
+    const char *lab[] = { "Frame generation", "Classic mode", "Sharpness", "Anti-aliasing", "FPS counter", "Game vectors", "HUD protection",
                           "FPS lock", "Below 30 FPS", "Low latency", "Opacity" };
     for (int i = 0; i < 11; i++) cpy(m.rows[i].label, lab[i], 28);
     m.rows[0].kind = VOV_TOGGLE; m.rows[0].on = 1;

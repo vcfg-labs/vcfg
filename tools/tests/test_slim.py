@@ -44,10 +44,11 @@ int main(void)
     CHECK(memcmp(&a, &b, sizeof(a)) == 0);                       /* nothing else changed */
     for (int fg = 0; fg < 2; fg++) for (int preset = 0; preset < 3; preset++) for (int lock20 = 0; lock20 < 2; lock20++) {
         Settings s = { fg, preset, 40, 1, 0, 1, 1, 0, 60, 2 };
-        int want = (1 << 0) | (1 << 4) | (1 << 8) | (1 << 10) | (fg ? ((1 << 7) | (1 << 9)) : 0);
+        int want0 = (1 << 0) | (1 << 4) | (1 << 8) | (fg ? ((1 << 7) | (1 << 9)) : 0);
         for (int own = 0; own < 3; own++) for (int ver = 0; ver < 3; ver++) {   /* the defaults; a game; a game without Render scale */
             int flags = lock20 | (own == 0 ? ROWS_DEFAULTS : own == 2 ? ROWS_NO_SCALE : 0), seen = 0;
             int game = (1 << 11) | (1 << 12) | (1 << 14) | (own == 1 ? 1 << 13 : 0) | (fg ? (1 << 15) | (1 << 17) | (1 << 18) | (ver != 2 ? 1 << 16 : 0) : 0);
+            const int want = want0 | (own ? 0 : 1 << 10);        /* the Theme, in the defaults only */
             s.fg_ver = ver;
             for (int row = 0; row < 19; row++) if (settings_row_visible(&s, flags, row)) seen |= 1 << row;   /* all of k_row_order */
             CHECK(seen == (want | (own ? game : 0)));

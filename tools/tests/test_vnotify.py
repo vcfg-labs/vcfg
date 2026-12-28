@@ -127,7 +127,8 @@ int main(void)
         vn_format(lt, sizeof(lt), VN_LADDER_CLASSIC, 172, 0x80000000u, "CANVAS LOWMEM");
         ASSERT(strstr(lt, "17.2 MB") && strstr(lt, NEXT) && vn_utf8_chars(lt) <= 80);
         vn_format(lt, sizeof(lt), VN_LADDER_CLASSIC, 0, 0x88740000u, "CANVAS HDR PQ");
-        ASSERT(strstr(lt, "HDR PQ") && strstr(lt, "0x88740000") && strstr(lt, NEXT) && vn_utf8_chars(lt) <= 80);
+        /* 2026-12-28: "HDR PQ (0x88740000)" told the player nothing he could do about it; the format is in the LADDER line of the log */
+        ASSERT(strstr(lt, "HDR is on") && strstr(lt, "turn HDR off") && strstr(lt, NEXT) && vn_utf8_chars(lt) <= 80);
         vn_format(lt, sizeof(lt), VN_LADDER_CLASSIC, 0, 0x80000000u, "CANVAS NEO");
         ASSERT(strstr(lt, "PS4 Pro") && strstr(lt, NEXT) && vn_utf8_chars(lt) <= 80);
         vn_format(lt, sizeof(lt), VN_LADDER_CLASSIC, 3840, 2160, "CANVAS RES");
@@ -144,7 +145,9 @@ int main(void)
         vn_format(lt, sizeof(lt), VN_LADDER_SCAN_ONLY, 271, 0x80000000u, "CANVAS LOWMEM RESTART");
         ASSERT(strstr(lt, "restart the game") && !strstr(lt, "scanning vectors") && vn_utf8_chars(lt) <= 80);
         vn_format(lt, sizeof(lt), VN_LADDER_SCAN_ONLY, 0, 0x88740000u, "CANVAS HDR PQ");
-        ASSERT(strstr(lt, "HDR PQ") && strstr(lt, "0x88740000") && strstr(lt, "scanning vectors") && vn_utf8_chars(lt) <= 80);
+        ASSERT(strstr(lt, "HDR is on - turn it off") && strstr(lt, "restart the game") && !strstr(lt, "scanning vectors") && vn_utf8_chars(lt) <= 80);
+        vn_format(lt, sizeof(lt), VN_LADDER_SCAN_ONLY, 0, 0x88740000u, "CANVAS HDR PQ RESTART");   /* memo_next_notice: it was "low memory" */
+        ASSERT(strstr(lt, "HDR is on - turn it off") && !strstr(lt, "low memory") && vn_utf8_chars(lt) <= 80);
         vn_format(lt, sizeof(lt), VN_LADDER_CV_POOL, 10, 0, 0);
         ASSERT(strstr(lt, "10-bit") && strstr(lt, "pool"));
         vn_format(lt, sizeof(lt), VN_LADDER_CV_10BIT, 0, 0, 0);

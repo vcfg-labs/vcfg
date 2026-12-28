@@ -11,13 +11,12 @@ typedef struct {
     long proof_t;         // mtime of a current boot/trace log that shows a start past frame 120, 0 = none
     int safe_state;       // safe-<id>.state, 0..2
     int fail_memo;        // strike / nopool / state-ini / adapt "FG off" failure memo present
-    int hint_diag;        // diagnosis is a memory refusal, 2-buffer need or pacing stall
     const char *crash_ver; // plugin version in the crash file ("" if none)
     const char *game_ver;  // vcfg_ver_<id> ("" if none)
     const char *inst_ver;  // installed plugin version ("" if unknown)
 } DevVerdictIn;
 
-typedef struct { int crash_live; int state; int can_retry; } DevVerdict;
+typedef struct { int crash_live; int state; } DevVerdict;
 
 // "" and "dev" mean the version is not known
 static inline int dv_ver_known(const char *v) { return v && v[0] && strcmp(v, "dev") != 0; }
@@ -50,8 +49,7 @@ static inline DevVerdict dev_verdict(const DevVerdictIn *in)
     int failed = v.crash_live || in->safe_state > 0 || in->fail_memo;
     const char *fv = (v.crash_live && dv_ver_known(in->crash_ver)) ? in->crash_ver : in->game_ver;
     int newver = failed && dv_ver_known(fv) && dv_ver_known(in->inst_ver) && dv_ver_newer(in->inst_ver, fv);
-    v.state = newver ? DV_NEWVER : v.crash_live ? DV_CRASH : (in->safe_state > 0 || in->hint_diag) ? DV_HINT : DV_NONE;
-    v.can_retry = failed || in->has_crash;   // a diagnosis alone is read from the logs: nothing to forget, the button would do nothing
+    v.state = newver ? DV_NEWVER : v.crash_live ? DV_CRASH : in->safe_state > 0 ? DV_HINT : DV_NONE;
     return v;
 }
 

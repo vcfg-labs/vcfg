@@ -39,6 +39,13 @@ static void shot_on_submit_error(void);
 #else
 #define CV_SFENCE() __atomic_thread_fence(__ATOMIC_RELEASE)
 #endif
+/* two_canvas: what the CPU reads of a finished canvas lies in the pool, and the next canvas writes it again. With the flag the GPU copies
+   it here at the end of every canvas, into the end of the slot's list area: the reset flag, the 2.36 tier's camera model, the vector check. No
+   list is that long; one that is keeps its room, and nothing goes behind that frame. */
+#define CV_EV_OFF 0x6180u
+#define CV_EV_ZCM (CV_EV_OFF + 0x20u)    /* 64 bytes, and zc8's tile count behind them */
+#define CV_EV_STATS (CV_EV_OFF + 0x80u)
+_Static_assert(CV_EV_OFF > CV_DCB && !(CV_EV_OFF & 63u), "two_canvas: the copies lie in the list area");
 _Static_assert(CV_TABLE_BYTES <= CV_STAMPS, "canvas descriptor region");
 _Static_assert(CV_STAMPS + (CV_COUNT + 2u) * 8u <= CV_DCB, "canvas timestamp region");
 _Static_assert(CV_DCB + (80u + CV_COUNT * 32u + 128u + 160u) * 4u <= CV_DCB_END, "canvas DCB region (+ cam_mv / egomo)");
@@ -550,12 +557,44 @@ static int canvas_ring_a(uint32_t b_index)
     return (int)g_flip_ring_hist[(c - 2u) & 7u];
 }
 
+#include "two_canvas.h"
 static uint8_t *cv_ctl;
 static long cv_ctl_phys;
 static uint8_t *cv_initialized_pool;
 static void *cv_initialized_flex;
 static volatile uint32_t *cv_label;
 static uint32_t cv_pending_seq, cv_pending_slot, cv_last_seq, cv_last_route;
+/* TWO CANVASES (flag LOG_DIR/two_canvas, "1"; two_canvas.h): a canvas may be sent behind one that still waits on the GPU. cv_pending_* and
+   all the cv_pend_* are the older of the two then, the newer one lies in cv_next_* until the older is harvested. Other threads read these: the
+   newer is asked first, it moves up before cv_next_seq is cleared, and the ring is in order, so when it is through both are. */
+static int cv_two_on;
+static int cv_two_free;                  /* main.c, before each build: nothing of ours holds the game's submit thread in this frame */
+static int cv_two_was;                   /* the game was not held for a frame at least: a second canvas can go here (cv_gov_pics) */
+static TwoCanvas cv_tc;
+static uint32_t cv_tc_tier;              /* the governor's tier cv_tc was found on */
+static volatile uint32_t *cv_next_label;
+static uint32_t cv_next_seq, cv_next_slot;
+static volatile uint32_t cv_want_idle;   /* somebody asked whether the GPU is through with us and heard no: nothing goes behind for so many frames, until the answer is yes */
+static uint32_t cv_dcb_end = CV_DCB_END; /* the end of the room for the last built list (main.c, overlay passes) */
+/* and of a pending canvas: sent behind another one / nothing may go behind it / a copy of the real frame, as the CPU knows it / the tier it ran on /
+   cold behind a skip (PICTURES) */
+static uint32_t cv_pend_behind, cv_pend_alone, cv_pend_rep, cv_pend_tier, cv_pend_lost;
+static inline int cv_next_open(void)     /* the newer of two is not through */
+{
+    uint32_t seq = __atomic_load_n(&cv_next_seq, __ATOMIC_ACQUIRE);
+    return seq && *cv_next_label != seq;
+}
+static inline int cv_next_begun(void)    /* its first stamp: from then on it writes the pool */
+{
+    return *(cv_next_label + 2) == cv_next_seq;
+}
+static int canvas_slot_open(uint32_t slot)   /* flip thread: a canvas in flight has its tables there */
+{
+    if (cv_two_on)   /* FG off: nobody harvests the two that are left, and two of four places would be gone for good. Their labels lie apart */
+        return (__atomic_load_n(&cv_pending_seq, __ATOMIC_ACQUIRE) && slot == cv_pending_slot && *cv_label != cv_pending_seq) || (slot == cv_next_slot && cv_next_open());
+    return (__atomic_load_n(&cv_pending_seq, __ATOMIC_ACQUIRE) && slot == cv_pending_slot) ||
+           (__atomic_load_n(&cv_next_seq, __ATOMIC_ACQUIRE) && slot == cv_next_slot);
+}
 /* LOOP line (loop_probe.h): submit time of the canvas frame cv_lp_sub_seq, and the last window's canvas GPU time */
 static volatile uint64_t cv_lp_sub_t;
 static volatile uint32_t cv_lp_sub_seq, cv_lp_canvas_us;
@@ -604,6 +643,7 @@ static uint32_t cv_run_passed, cv_lost_n;   /* cv_run_passed: cv_gpu_passed at t
 static uint64_t cv_cpu, cv_first_cpu, cv_first_gpu, cv_last_gpu, cv_last_cpu;
 static uint64_t cv_pass_ticks[CV_COUNT], cv_fence_ticks;
 static uint32_t cv_samples, cv_copies, cv_rate;
+static volatile uint32_t cv_lr_done, cv_lr_still, cv_lr_copies;   /* last_run.h: canvas frames finished; still pictures and loads; other copies of the game's frame */
 
 /* Unified GPU budget governor: selects the synthesis tier {0: FULL, 1: LITE, 2: CHEAP, 3: OFF} for all modes.
    GOVFULL (2026-11-27): the top tier is the default and sticky; a step down needs harm that generation causes and that
@@ -788,6 +828,19 @@ static volatile uint32_t cv_fill60;
 static uint32_t cv_keep_only;
 static uint32_t cv_moved_seq; static float cv_moved;   /* how much the picture of that frame differs from the one before (canvas_harvest) */
 static uint32_t cv_gov_holdr[CV_GOV_WIN], cv_gov_hblk[CV_GOV_LONG];
+/* PICTURES (with two_canvas, 2026-12-28): TENTH is about the pictures per second the player gets, not only about the game's frames. A frame
+   that finds our canvas still on the GPU has no generated picture, and the canvas behind it is cold, a copy of the real frame: one skip costs two
+   pictures. Nothing counted them (console 2026-12-28 CUSA04529: up to half of all pairs without one, tier 0 all the time: gov_depth keeps the skips of
+   a canvas under a quarter of the period from the busy rule). Such frames are in the blocks now, marked, with their own period: a block is 24
+   frames of the game however many are lost. cv_gov_lose says what they are worth in lateness, for FULL against LITE alone: OFF goes by the game's own
+   frames, the class of the game by the frames with a picture. Only where a second canvas may be sent (x2 at 60 Hz) */
+static uint32_t cv_gov_lostr[CV_GOV_WIN], cv_gov_lblk[CV_GOV_LONG];
+static uint32_t cv_gov_lost_n;     /* such frames since the last TWO CANVASES line */
+static uint32_t cv_gov_lost;       /* 1: the frame cv_gov_sample is given has no picture of ours */
+static uint32_t cv_lost_seq;       /* the last frame that was skipped for load */
+static uint32_t cv_still;          /* the last canvas that could tell: the picture stands still (or a loading screen): no picture is lost there */
+static int32_t cv_gov_from_x, cv_gov_base_x, cv_gov_verdict_x;   /* that lateness of the tier a trial or a probe came from, and at the verdict */
+static uint64_t cv_gov_from_xv, cv_gov_base_xv;
 /* PACEFIX: FG came back after a window without it (or a probe up from off): the first CV_GOV_SETTLE_US are not
    judged - without FG there is no pacing, the flip queue drains and the pacer re-locks into its regime */
 #define CV_GOV_SETTLE_US 2000000ull
@@ -963,6 +1016,19 @@ static uint32_t cv_gov_med24(const uint32_t *in, uint32_t *p25_out)
     if (p25_out) *p25_out = s[CV_GOV_WIN / 4u];
     return (s[CV_GOV_WIN / 2u - 1u] + s[CV_GOV_WIN / 2u]) / 2u;
 }
+/* PICTURES: the class is read from the frames with a picture, as ever. The one behind a skip comes early (the GPU had less to do), 24 and 43 ms in turn
+   are no game of 60 */
+static uint32_t cv_gov_p25_ours(uint32_t all)
+{
+    uint32_t s[CV_GOV_WIN], n = 0u;
+    for (uint32_t i = 0; i < CV_GOV_WIN; ++i) {
+        if (cv_gov_lostr[i]) continue;
+        uint32_t j = n++;
+        for (; j && s[j - 1u] > cv_gov_dt[i]; --j) s[j] = s[j - 1u];
+        s[j] = cv_gov_dt[i];
+    }
+    return n >= 4u ? s[n / 4u] : cv_gov_is60 ? all : 0xFFFFFFFFu;
+}
 static void cv_gov_clear_win(void)
 {
     cv_gov_n = cv_gov_pos = cv_gov_hold = cv_gov_busy = cv_gov_nblk = 0u; cv_gov_ok_us = 0ull;
@@ -979,7 +1045,7 @@ static void cv_gov_give_up(const char *why)
 }
 static volatile uint32_t cv_gov_nm_cap;   /* MULTCAP, below: 0: none, 1: x2 */
 /* what the governor found on each motion source (cv_gov_route); the running one is in the variables themselves */
-typedef struct { uint32_t tier, bound, backoff, meas_backoff, kept_up, ceil, gap_tier; int32_t verdict, ceil_off; uint64_t gap_us; } cv_gov_src_t;
+typedef struct { uint32_t tier, bound, backoff, meas_backoff, kept_up, ceil, gap_tier; int32_t verdict, ceil_off; uint64_t gap_us; int32_t verdict_x; } cv_gov_src_t;
 #define CV_GOV_SRC_NEW { .tier = CV_GOV_FULL, .kept_up = 4u, .ceil = 4u, .gap_tier = 4u }
 static cv_gov_src_t cv_gov_srcs[2] = { CV_GOV_SRC_NEW, CV_GOV_SRC_NEW };
 static uint32_t cv_gov_said;       /* KNOWN: "not tried" is in the log, until a trial or a reset */
@@ -1009,6 +1075,7 @@ static void cv_gov_reset(void)
     cv_gov_trial = cv_gov_trial_from = 0u;
     cv_gov_before = cv_gov_off_ex = cv_gov_base = cv_gov_verdict = cv_gov_from_ex = 0;
     cv_gov_before_v = cv_gov_off_v = cv_gov_base_v = cv_gov_from_v = 0u; cv_gov_susp_t = 0ull; cv_gov_settle_t = 0ull;
+    cv_gov_from_x = cv_gov_base_x = cv_gov_verdict_x = 0; cv_gov_from_xv = cv_gov_base_xv = 0u;
     cv_gov_c236_dear = 0u; cv_gov_off_all = cv_gov_dear = 0u; cv_gov_free = 0u;
     cv_gov_busy_clear();
     /* GOVBUSY5: generation goes on (or starts again) here, on the full tier. With 0 the minute it had held was forgotten: a busy OFF, half
@@ -1095,14 +1162,37 @@ static int cv_gov_buys(int32_t full, int32_t lite, uint32_t t_nat, uint64_t var)
     int64_t d = (int64_t)full - lite - ((int64_t)t_nat + lite) / CV_GOV_BUYS;
     return (uint64_t)(d * d) < 4u * var ? 0 : d > 0 ? 1 : -1;
 }
+/* PICTURES: does it count here? */
+static int cv_gov_pics(void)
+{
+    return cv_two_on && cv_two_was && cv_gov_tenth() && cv_gov_n_mids == 1u && cv_gov_vb_us >= 12500u && !cv_plan_multi && !cv_fill60;
+}
+/* What the pictures lost in the last nb blocks are worth as lateness of the game (us): of n frames l without one make 2n - l pictures in n periods,
+   as many per second as a game that much later would show with all of them. *var: its variance (us^2), each frame a throw of its own (the model of
+   test_two_canvas_gov.py: a skip and the copy behind it come as two, but the skips at even distances: 0.3 to 1.1 of that) */
+static int32_t cv_gov_lose(uint32_t nb, uint32_t t_nat, int32_t ex, uint64_t *var)
+{
+    uint64_t n = (uint64_t)nb * CV_GOV_WIN, l = 0u, own = (uint64_t)((int64_t)t_nat + ex);
+    for (uint32_t i = 0; i < nb; ++i) l += cv_gov_lblk[(cv_gov_nblk - 1u - i) % CV_GOV_LONG];
+    uint64_t d = 2u * n - l, slope = 2u * n * own / d;   /* us per lost frame, x d */
+    *var = slope * slope * l * (n - l) / n / (d * d);
+    return (int32_t)(own * l / d);
+}
+/* LOWOWN (with PICTURES, 2026-12-28): FG goes off under 25 of the game's own frames, so near that line they count more than the net. A FULL
+   under 27, beyond the noise, gives way to a LITE that is faster beyond the noise, a tenth or not: at 36 ms of the game's own GPU work FULL made
+   23.9 fps and LITE 25.9, and the tenth kept FULL */
+static int cv_gov_low_own(int32_t ex, uint32_t t_nat, uint64_t var)
+{
+    return cv_gov_pics() && !cv_gov_is60 && cv_gov_harm((int32_t)t_nat + ex - (int32_t)CV_GOV_OWN27_US, 1, var, 0u);
+}
 /* KNOWN: the lighter tier can take off no more than cv_gov_save tells (before a trial has told: all of FULL's canvas) and no more than `most`,
    and that is no tenth: no trial, the player would see one with a known end */
-static int cv_gov_known_no(uint64_t now, int32_t ex, uint32_t t_nat, int32_t most, uint32_t gpu_us)
+static int cv_gov_known_no(uint64_t now, int32_t ex, uint32_t t_nat, int32_t most, uint32_t gpu_us, int32_t lose)   /* lose: and all the lost pictures */
 {
     uint32_t s = now - cv_gov_save_t < CV_GOV_GAP_MAX_US ? cv_gov_save[cv_gov_route_id][cv_gov_n_mids & 3u] : 0u;
     if (!s) s = cv_rate ? gpu_us : 0x7FFFFFFFu;   /* no measured time: nothing is known */
     if (s > (uint32_t)(most > 0 ? most : 0)) s = (uint32_t)(most > 0 ? most : 0);
-    return cv_gov_tenth() && (int64_t)s * (CV_GOV_BUYS + 1) < (int64_t)t_nat + ex;
+    return cv_gov_tenth() && ((int64_t)s + lose) * (CV_GOV_BUYS + 1) < (int64_t)t_nat + ex + lose;
 }
 /* ALONE: how late the game is without FG (us), as long as that is known: the verdict of that window stands, the game is as late as it was at
    the verdict (within felt), five minutes at most. 0: not known. The number itself stays behind for the log and for GOVFREE. It was believed
@@ -1160,10 +1250,10 @@ static void cv_gov_src_swap(void)
     if (cv_gov_probing) cv_gov_tier = cv_gov_trial_from;
     cv_gov_probing = cv_gov_src_n = 0u;
     *was = (cv_gov_src_t){ cv_gov_tier, cv_gov_bound, cv_gov_backoff, cv_gov_meas_backoff, cv_gov_kept_up, cv_gov_ceil, cv_gov_gap_tier,
-                           cv_gov_verdict, cv_gov_ceil_off, cv_gov_gap_us };
+                           cv_gov_verdict, cv_gov_ceil_off, cv_gov_gap_us, cv_gov_verdict_x };
     cv_gov_bound = own->bound; cv_gov_backoff = own->backoff; cv_gov_meas_backoff = own->meas_backoff; cv_gov_kept_up = own->kept_up;
     cv_gov_ceil = own->ceil; cv_gov_gap_tier = own->gap_tier; cv_gov_verdict = own->verdict; cv_gov_ceil_off = own->ceil_off;
-    cv_gov_gap_us = own->gap_us;
+    cv_gov_gap_us = own->gap_us; cv_gov_verdict_x = own->verdict_x;
     cv_gov_tier = own->tier;
     cv_gov_down(cv_gov_rule_tier(), sceKernelGetProcessTime());
     if (cv_gov_tier != t0)
@@ -1233,6 +1323,13 @@ static uint32_t cv_gov_isqrt(uint64_t v)   /* for the log */
     uint64_t r = v, x = v ? (v >> 1) + 1u : 0u;
     while (x < r) { r = x; x = (x + v / x) >> 1; }
     return (uint32_t)r;
+}
+/* PICTURES for the log: two tiers weighed, pictures per second of x2 (period and the lateness of the lost ones) */
+static uint32_t cv_gov_fps10(int32_t ex, uint32_t t_nat);
+static void cv_gov_lose_say(uint32_t t_nat, uint32_t a, int32_t ex_a, uint32_t b, int32_t ex_b)
+{
+    uint32_t pa = 2u * cv_gov_fps10(ex_a, t_nat), pb = 2u * cv_gov_fps10(ex_b, t_nat);
+    lg("CANVAS: budget governor: pictures: %u.%u a second on tier %u, %u.%u on tier %u\n", pa / 10u, pa % 10u, a, pb / 10u, pb % 10u, b);
 }
 /* fps of a mean period excess, x10, for the log */
 static uint32_t cv_gov_fps10(int32_t ex, uint32_t t_nat)
@@ -1421,14 +1518,16 @@ static void cv_gov_sample(uint64_t now, uint32_t dt_us, uint32_t gpu_us, uint32_
     }
     if (dt_us < 4000u || dt_us > 100000u) return;
     if (cv_gov_src_n && cv_gov_tier != CV_GOV_OFF) return;   /* cv_gov_route: a frame of the other motion source */
-    cv_gov_dt[cv_gov_pos] = dt_us; cv_gov_gpu[cv_gov_pos] = gpu_us; cv_gov_slack[cv_gov_pos] = slack_us;
+    cv_gov_dt[cv_gov_pos] = dt_us; cv_gov_gpu[cv_gov_pos] = gpu_us; cv_gov_slack[cv_gov_pos] = slack_us; cv_gov_lostr[cv_gov_pos] = cv_gov_lost;
     cv_gov_holdr[cv_gov_pos] = cv_gov_tier == CV_GOV_OFF ? 0u : __atomic_load_n(&cv_gov_hold_now, __ATOMIC_RELAXED);
     cv_gov_pos = (cv_gov_pos + 1u) % CV_GOV_WIN;
     if (cv_gov_n < CV_GOV_WIN) cv_gov_n++;
     if (cv_gov_room_step(now, 0u)) return;    /* ROOM60: nothing outside the 60 -> 120 regime */
     if (++cv_gov_hold < CV_GOV_WIN) return;   /* a block of 24 frames: the whole ring */
     cv_gov_hold = 0u;
-    uint32_t p25 = 0u, med = cv_gov_med24(cv_gov_dt, &p25), gpu_med = cv_gov_med24(cv_gov_gpu, 0);
+    uint32_t p25 = 0u, med = cv_gov_med24(cv_gov_dt, &p25), gpu_med = cv_gov_med24(cv_gov_gpu, 0), lost_n = 0u;
+    for (uint32_t i = 0; i < CV_GOV_WIN; ++i) lost_n += cv_gov_lostr[i];
+    if (lost_n) p25 = cv_gov_p25_ours(p25);
     uint32_t vb_us = __atomic_load_n(&cv_gov_vb_us, __ATOMIC_RELAXED);
     uint32_t nm_gov = __atomic_load_n(&cv_gov_n_mids, __ATOMIC_RELAXED);
     uint32_t ps_gov = __atomic_load_n(&cv_gov_pair_slots, __ATOMIC_RELAXED);
@@ -1517,6 +1616,7 @@ static void cv_gov_sample(uint64_t now, uint32_t dt_us, uint32_t gpu_us, uint32_
     cv_gov_blk[cv_gov_nblk % CV_GOV_LONG] = sum; cv_gov_sq[cv_gov_nblk % CV_GOV_LONG] = sq;
     cv_gov_dbl[cv_gov_nblk % CV_GOV_LONG] = dbl; cv_gov_slk[cv_gov_nblk % CV_GOV_LONG] = cv_gov_med24(cv_gov_slack, 0);
     cv_gov_hblk[cv_gov_nblk % CV_GOV_LONG] = cv_gov_med24(cv_gov_holdr, 0);
+    cv_gov_lblk[cv_gov_nblk % CV_GOV_LONG] = lost_n;
     if (cv_gov_room_step(now, gpu_med) || cv_gov_cap_fast(now, nm_gov, sum, t_nat, gpu_med)) return;
     cv_gov_nblk++;   /* 32 bits: 4e9 blocks; a saturated count froze the ring (review RR2: after ~14.5 h at 30 fps) */
     /* the GPU time is an estimate until the timestamps are calibrated: it is only logged, never decides anything */
@@ -1556,7 +1656,7 @@ static void cv_gov_sample(uint64_t now, uint32_t dt_us, uint32_t gpu_us, uint32_
             }
             else {
                 cv_gov_tier = cv_gov_trial_from; cv_gov_bound = 1u;
-                cv_gov_verdict = cv_gov_dear_ex > cv_gov_from_ex ? cv_gov_dear_ex : cv_gov_from_ex;
+                cv_gov_verdict = cv_gov_dear_ex > cv_gov_from_ex ? cv_gov_dear_ex : cv_gov_from_ex; cv_gov_verdict_x = cv_gov_from_x;
                 if (cv_gov_meas_backoff < 3u) cv_gov_meas_backoff++;
                 __atomic_store_n(&cv_need_cold, 1, __ATOMIC_RELEASE);
             }
@@ -1612,17 +1712,25 @@ static void cv_gov_sample(uint64_t now, uint32_t dt_us, uint32_t gpu_us, uint32_
     int freed = cv_gov_free && cv_gov_is60;   /* GOVFREE: against the last window without FG */
     uint32_t off_own = cv_gov_off_us ? cv_gov_off_us : (uint32_t)((int32_t)t_nat + cv_gov_off_ex);
     int late = freed ? !cv_gov_worth((uint32_t)((int32_t)t_nat + ex), off_own, nm_gov + 1u, vb_us) : ex >= felt;
+    /* PICTURES: lx: what the lost ones are worth; shorted: to have them back would be a tenth more by itself, beyond the noise */
+    uint64_t lxv = 0u;
+    int32_t lx = cv_gov_pics() && !cv_gov_is60 && cv_gov_tier != CV_GOV_OFF ? cv_gov_lose(nb, t_nat, ex, &lxv) : 0;
+    int shorted = lx && cv_gov_tier == CV_GOV_FULL && cv_gov_buys(ex + lx, ex, t_nat, lxv) > 0;
     if (cv_gov_probing) {   /* the probe against the tier below it: back as soon as the harm is significant */
         uint32_t up = cv_gov_tier;
         int full = up == CV_GOV_FULL && cv_gov_tenth();
         int own30 = cv_gov_trial_from == CV_GOV_OFF && nm_gov == 1u && cv_gov_by25();   /* OWN25: kept over 27 fps, or when the game alone is no faster */
         int back = own30 ? nb >= CV_GOV_OFFW && t_nat + ex > cv_gov_back_line() && cv_gov_harm(ex - cv_gov_base, felt, vm, cv_gov_base_v) :
-                   late && (full ? cv_gov_buys(ex, cv_gov_base, t_nat, vm + cv_gov_base_v) > 0 :
+                   (late || (full && lx && ex + lx >= felt)) && (full ? cv_gov_buys(ex + lx, cv_gov_base + cv_gov_base_x, t_nat, vm + lxv + cv_gov_base_v + cv_gov_base_xv) > 0 ||
+                                   (cv_gov_low_own(ex, t_nat, vm) && cv_gov_harm(ex - cv_gov_base, felt, vm, cv_gov_base_v)) :
                             cv_gov_harm(ex - cv_gov_base, felt, vm, cv_gov_base_v) &&
                    !(cv_gov_trial_from == CV_GOV_OFF && cv_gov_off_us && cv_gov_worth_on((uint32_t)((int32_t)t_nat + ex), cv_gov_off_us, mult, vb_us)));
         if (!back && nb < CV_GOV_LONG) return;
         cv_gov_probing = 0u;
-        if (back) { cv_gov_tier = cv_gov_trial_from; if (cv_gov_backoff < 4u) cv_gov_backoff++; cv_gov_kept_up = 4u; }
+        if (back) {
+            cv_gov_tier = cv_gov_trial_from; if (cv_gov_backoff < 4u) cv_gov_backoff++; cv_gov_kept_up = 4u;
+            if (lx) { cv_gov_busy_guard = CV_GOV_BUSY_GUARD; cv_gov_busy_stepped = 1u; }
+        }
         else {
             if (cv_gov_backoff) cv_gov_backoff--;
             cv_gov_kept_up = up;
@@ -1630,10 +1738,11 @@ static void cv_gov_sample(uint64_t now, uint32_t dt_us, uint32_t gpu_us, uint32_
                FULL stays for the pause of a verdict, a minute (longer each time it goes to and fro), unless the scene does get heavier: later
                by felt than it is now, or than felt */
             cv_gov_meas_t = cv_gov_susp_t = now;
-            if (full) { cv_gov_verdict = ex > felt ? ex : felt; if (cv_gov_meas_backoff < 3u) cv_gov_meas_backoff++; }
+            if (full) { cv_gov_verdict = ex > felt ? ex : felt; cv_gov_verdict_x = lx; if (cv_gov_meas_backoff < 3u) cv_gov_meas_backoff++; }
             if (cv_gov_trial_from == CV_GOV_OFF) cv_gov_gen_t = now;   /* GOVBUSY5: generation held after a busy OFF */
         }
         cv_gov_down_t = now; cv_gov_clear_win();
+        if (full && (lx || cv_gov_base_x)) cv_gov_lose_say(t_nat, up, ex + lx, cv_gov_trial_from, cv_gov_base + cv_gov_base_x);
         if (back && cv_gov_tier == CV_GOV_OFF) __atomic_store_n(&cv_need_cold, 1, __ATOMIC_RELEASE);
         lg("CANVAS: budget governor: probe of tier %u: %u.%u fps (%u of %u shown twice, gpu %u us%s) against %u.%u fps on "
            "tier %u: %s, tier %u\n", up, fps / 10u, fps % 10u, nd, nb * CV_GOV_WIN, gpu_med, gpu_est,
@@ -1655,7 +1764,10 @@ static void cv_gov_sample(uint64_t now, uint32_t dt_us, uint32_t gpu_us, uint32_
         int wait_gain = kind == 2u && next == t && gain >= felt && !helped;
         /* GOVGOAL: the cheaper tier holds the goal and no frame is shown twice: kept at once. And no OFF while the pairs still
            show a quarter more frames than the game alone: only the step to a cheaper tier is judged against the goal */
-        int tenth = kind == 2u && cv_gov_tenth(), buys = tenth ? cv_gov_buys(cv_gov_from_ex, ex, t_nat, cv_gov_from_v + vm) : 0;
+        int tenth = kind == 2u && cv_gov_tenth(), buys = tenth ? cv_gov_buys(cv_gov_from_ex + cv_gov_from_x, ex + lx, t_nat, cv_gov_from_v + cv_gov_from_xv + vm + lxv) : 0;
+        int low = tenth && cv_gov_low_own(cv_gov_from_ex, t_nat, cv_gov_from_v);
+        if (low && helped) buys = 1;
+        else if (low && buys < 0 && !cv_gov_harm(felt - gain, 1, cv_gov_from_v, vm)) buys = 0;   /* no clear no yet */
         int held = kind == 2u && cv_gov_off_us && ex < felt / 2 && !nd && nb >= CV_GOV_OFFW && (!tenth || buys > 0);
         /* PICKED: the player asked for x3 / x4. A cheaper tier is tried, but the last step is not "off" while the pairs show more
            (console 2026-12-22: 23 + 69 against 30, tier 1 no help, and FG was off for the session). MULTCAP has x2 for it */
@@ -1676,6 +1788,7 @@ static void cv_gov_sample(uint64_t now, uint32_t dt_us, uint32_t gpu_us, uint32_
         int lost = buys < 0 && (!ours || (next == t && harm <= 4 * felt));
         if (nb < CV_GOV_LONG && !held && !lost && (!(ours && nb >= CV_GOV_OFFW) || wait_gain)) return;
         cv_gov_trial = 0u;
+        if (tenth && (lx || cv_gov_from_x)) cv_gov_lose_say(t_nat, t, ex + lx, cv_gov_trial_from, cv_gov_from_ex + cv_gov_from_x);
         /* PACEFIX: the period stretched while our pacer held the game half of it in the hook: the game waited for us
            on the CPU, not for our GPU work - a pacing cost. Logged, no step (a trial down goes back up: the cheaper
            tier cannot shorten it); measured again like the game's own load */
@@ -1689,7 +1802,7 @@ static void cv_gov_sample(uint64_t now, uint32_t dt_us, uint32_t gpu_us, uint32_
            frames). Above it the normal "our cost" path runs as before PACEFIX */
         if (ours && hold_w >= t_nat / 2u && harm <= 4 * felt) {
             if (kind == 2u) cv_gov_tier = cv_gov_trial_from;
-            cv_gov_bound = 1u; cv_gov_verdict = ex; cv_gov_down_t = now;
+            cv_gov_bound = 1u; cv_gov_verdict = ex; cv_gov_verdict_x = lx; cv_gov_down_t = now;
             if (cv_gov_meas_backoff < 3u) cv_gov_meas_backoff++;
             cv_gov_clear_win();
             lg("CANVAS: budget governor: %s tier %u: %u.%u fps with FG, %u.%u fps without FG: the period is %d us longer "
@@ -1715,7 +1828,8 @@ static void cv_gov_sample(uint64_t now, uint32_t dt_us, uint32_t gpu_us, uint32_
         }
         /* KNOWN: our cost, and the tier below buys no tenth: it cannot take off more than FG costs at all. Not when every tier may be too dear
            (all_dear): the trial decides that. ex: the fresh window, as in the trial */
-        int known = ours && kind == 3u && next != t && !cv_gov_is60 && harm <= 4 * felt && cv_gov_known_no(now, ex, t_nat, ex - cv_gov_off_ex, gpu_med);
+        int known = ours && kind == 3u && next != t && !cv_gov_is60 && harm <= 4 * felt && !cv_gov_low_own(ex, t_nat, vm) &&
+                    cv_gov_known_no(now, ex, t_nat, ex - cv_gov_off_ex, gpu_med, lx);
         if (known) ours = 0;
         int keep = helped && !tenth;
         int fits = kind == 2u && !ours && (tenth ? buys > 0 : harm < felt || keep);
@@ -1728,7 +1842,7 @@ static void cv_gov_sample(uint64_t now, uint32_t dt_us, uint32_t gpu_us, uint32_
         }
         if (ours && next != t) {
             if (kind == 3u || keep) { cv_gov_trial_from = t; cv_gov_from_ex = with; cv_gov_from_v = with_v; }
-            if (cv_gov_tenth()) { cv_gov_from_ex = ex; cv_gov_from_v = vm; }   /* TENTH is about now: the window before can hold frames of a lighter scene */
+            if (cv_gov_tenth()) { cv_gov_from_ex = ex; cv_gov_from_v = vm; cv_gov_from_x = lx; cv_gov_from_xv = lxv; }   /* TENTH is about now: the window before can hold frames of a lighter scene */
             cv_gov_tier = next; cv_gov_bound = 0u; cv_gov_down_t = now; cv_gov_busy_clear();
             if (next != CV_GOV_OFF) cv_gov_trial = 2u;
             else { cv_gov_bound = 2u; cv_gov_meas_backoff = 0u; cv_gov_off_why = why; }
@@ -1738,11 +1852,11 @@ static void cv_gov_sample(uint64_t now, uint32_t dt_us, uint32_t gpu_us, uint32_
             cv_gov_measure(now, ex, vm); cv_gov_busy_clear();
         } else if (revert) {
             cv_gov_tier = cv_gov_trial_from; cv_gov_bound = 1u;
-            cv_gov_verdict = ex > cv_gov_from_ex ? ex : cv_gov_from_ex;
+            cv_gov_verdict = ex > cv_gov_from_ex ? ex : cv_gov_from_ex; cv_gov_verdict_x = lx > cv_gov_from_x ? lx : cv_gov_from_x;
             if (cv_gov_meas_backoff < 3u) cv_gov_meas_backoff++;
             cv_gov_down_t = now; cv_gov_busy_clear();
         } else if (ours || kind == 3u) {   /* a verdict that changes nothing: the next measurement waits longer */
-            cv_gov_bound = ours ? 2u : 1u; cv_gov_verdict = ex;
+            cv_gov_bound = ours ? 2u : 1u; cv_gov_verdict = ex; cv_gov_verdict_x = lx;
             if (cv_gov_meas_backoff < 3u) cv_gov_meas_backoff++;
             /* the game's own load on a cheaper tier: the dearer tier costs the player nothing more while the game is
                late by itself - the normal probe up runs while this verdict holds (review S2: a tier stepped down for
@@ -1771,7 +1885,7 @@ static void cv_gov_sample(uint64_t now, uint32_t dt_us, uint32_t gpu_us, uint32_
                "%d us of the period (felt from %d us, noise %u us): %s, tier %u\n", kind == 3u ? "measured" : "trial of", t,
                fps / 10u, fps % 10u, nd, nb * CV_GOV_WIN, cv_gov_off10(t_nat) / 10u,
                cv_gov_off10(t_nat) % 10u, cv_gov_off_goal ? "are its pairs made for" : "without FG", harm, felt, cv_gov_isqrt(4u * (vm + cv_gov_off_v)),
-               fits ? "fits" : line ? own30 ? "our cost, but the pairs show more than the game alone: FG stays on" : "on the line of what is felt: no reason for FG off" : known ? "our cost, and one tier down buys less than a tenth more frames (no step)" : pays && !ours && harm >= felt ? "kept, the pairs show a quarter more frames than the game alone" : !ours ? (cv_gov_dearer(t) != t
+               fits && low ? "kept, on the full tier the game's own frames were under 27" : fits ? "fits" : line ? own30 ? "our cost, but the pairs show more than the game alone: FG stays on" : "on the line of what is felt: no reason for FG off" : known ? "our cost, and one tier down buys less than a tenth more frames (no step)" : pays && !ours && harm >= felt ? "kept, the pairs show a quarter more frames than the game alone" : !ours ? (cv_gov_dearer(t) != t
                         ? "the game's own load (probe one tier up after the pause)" : "the game's own load (no step)") :
                cv_gov_trial ? "our cost (one tier down, judged by its first long window)" :
                cv_gov_tier == CV_GOV_OFF ? why == CV_GOV_WHY_25 ? "our cost, the game's own fps are under 25 on the cheapest tier (off)" :
@@ -1779,7 +1893,7 @@ static void cv_gov_sample(uint64_t now, uint32_t dt_us, uint32_t gpu_us, uint32_
         return;
     }
     if (nb < CV_GOV_LONG) return;
-    if (cv_gov_bound == 1u && ex < felt / 2) {   /* the game is on time again: its verdict ends (the pause stays) */
+    if (cv_gov_bound == 1u && ex + lx < felt / 2) {   /* the game is on time again: its verdict ends (the pause stays) */
         cv_gov_bound = 0u;
         lg("CANVAS: budget governor: on time again (%u.%u fps) on tier %u: the game's own load is over\n", fps / 10u,
            fps % 10u, cv_gov_tier);
@@ -1791,20 +1905,23 @@ static void cv_gov_sample(uint64_t now, uint32_t dt_us, uint32_t gpu_us, uint32_
     for (uint32_t i = 0; i < CV_GOV_LONG; ++i) if (cv_gov_slk[i] > slk_max) slk_max = cv_gov_slk[i];
     /* on the lighter tier there is nothing below to ask for: FULL again after its pause */
     int light = cv_gov_tier == cv_gov_cheapest() && cv_gov_tier != CV_GOV_FULL && !cv_gov_is60 && cv_gov_tenth();
-    if (late && cv_gov_tier != CV_GOV_OFF && slk_max < 5000u && !light) {
+    if ((late || shorted) && cv_gov_tier != CV_GOV_OFF && slk_max < 5000u && !light) {
         if (cv_gov_bound != 1u) cv_gov_ok_us = 0ull;
         if (cv_gov_more == 1u) return;
         cv_gov_susp_t = now;
         uint64_t pause = cv_gov_meas_backoff ? CV_GOV_HOLD_US << (cv_gov_meas_backoff - 1u) : CV_GOV_MEAS_GAP_US;
-        int go = since >= (cv_gov_gap_us ? cv_gov_gap_us : CV_GOV_MEAS_GAP_US) &&
-                 (since >= pause || (cv_gov_meas_backoff && ex >= cv_gov_verdict + felt));
+        int32_t more = ex + lx - cv_gov_verdict - cv_gov_verdict_x;   /* later than at the verdict, and fewer pictures */
+        /* the 30 s between two questions are for windows without FG; lost pictures need none, FULL has the time LITE has before a probe */
+        int go = (since >= (cv_gov_gap_us ? cv_gov_gap_us : CV_GOV_MEAS_GAP_US) || (shorted && since >= CV_GOV_PROBE_US)) &&
+                 (since >= pause || (cv_gov_meas_backoff && more >= felt && (uint64_t)((int64_t)more * more) >= 4u * lxv));
         /* KNOWN: nothing to ask for. Also a game that is late by less than a tenth: the lighter tier can only bring it back on time, or to what
            the game makes alone. The first window without FG stays: it tells that rate (a game of 60 with FG at 28 is 6 % late, in the wrong
            class) */
         int32_t alone = cv_gov_alone(now, ex, felt);
         int asked = (picked && !cv_gov_hfr60_on) || cv_gov_meas_t, cheap = ex - alone <= 4 * felt;
         int sane = picked && !cv_gov_hfr60_on ? cv_gov_shows((uint32_t)((int32_t)t_nat + ex), t_nat, mult, vb_us) : cheap;   /* else every tier may be too dear */
-        if (go && asked && sane && cv_gov_tier == CV_GOV_FULL && !cv_gov_is60 && cv_gov_known_no(now, ex, t_nat, ex - alone, gpu_med)) {
+        if (go && asked && sane && cv_gov_tier == CV_GOV_FULL && !cv_gov_is60 && !cv_gov_low_own(ex, t_nat, vm) &&
+            cv_gov_known_no(now, ex, t_nat, ex - alone, gpu_med, lx)) {
             if (!cv_gov_said) lg("CANVAS: budget governor: %u.%u fps on tier 0 at x%u (gpu %u us), its pairs are made for %u.%u: tier 1 would buy less than a tenth "
                "more frames, not tried\n", fps / 10u, fps % 10u, nm_gov + 1u, gpu_med, 10000000u / t_nat / 10u, 10000000u / t_nat % 10u);
             cv_gov_said = 1u;
@@ -1812,20 +1929,27 @@ static void cv_gov_sample(uint64_t now, uint32_t dt_us, uint32_t gpu_us, uint32_
         }
         /* DIRECT: at x2 too, once the tier below has had its trial there: whose load it is matters no more, it buys a tenth or not. The window
            without FG is for the first time and where every tier may be too dear */
-        int direct = cv_gov_tenth() && !cv_gov_is60 && cheap && cv_gov_save[cv_gov_route_id][nm_gov & 3u];
+        int direct = cv_gov_tenth() && !cv_gov_is60 && cheap && (cv_gov_save[cv_gov_route_id][nm_gov & 3u] || shorted);   /* a skip is our load: nothing to measure */
         if (go && ((picked && !cv_gov_hfr60_on) || direct)) {
             /* PICKED: "off" is no answer here, so a window without FG has nothing to tell: the cheaper tier shows at once whether it helps.
                It stays when it buys a tenth (TENTH) */
             uint32_t next = cv_gov_cheaper(cv_gov_tier);
             if (next == cv_gov_tier || next == CV_GOV_OFF) return;
+            if (lx) {
+                uint32_t p = 2u * cv_gov_fps10(ex + lx, t_nat);
+                lg("CANVAS: budget governor: pictures: %u.%u a second on tier %u, the others are lost while the GPU is not through with ours\n", p / 10u, p % 10u, cv_gov_tier);
+            }
             lg("CANVAS: budget governor: %u.%u fps on tier %u for %u frames at x%u (gpu %u us%s), its pairs are made for %u.%u: tier %u is tried\n",
                fps / 10u, fps % 10u, cv_gov_tier, CV_GOV_LONG * CV_GOV_WIN, nm_gov + 1u, gpu_med, gpu_est, 10000000u / t_nat / 10u,
                10000000u / t_nat % 10u, next);
             cv_gov_said = 0u;
             cv_gov_trial = 2u; cv_gov_trial_from = cv_gov_tier;
             cv_gov_from_ex = cv_gov_ex(CV_GOV_OFFW, t_nat, &cv_gov_from_v);   /* its last half: the first one can hold frames of a lighter scene */
+            cv_gov_from_xv = 0u; cv_gov_from_x = lx ? cv_gov_lose(CV_GOV_OFFW, t_nat, cv_gov_from_ex, &cv_gov_from_xv) : 0;
+            if (shorted) { cv_gov_from_ex = ex; cv_gov_from_v = vm; cv_gov_from_x = lx; cv_gov_from_xv = lxv; }   /* half of it is too few to tell */
             cv_gov_off_ex = 0; cv_gov_off_v = 0u; cv_gov_off_us = 0u; cv_gov_off_goal = 1u;
             cv_gov_tier = next; cv_gov_bound = 0u; cv_gov_meas_t = cv_gov_down_t = now; cv_gov_clear_win(); cv_gov_busy_clear();
+            if (lx) { cv_gov_busy_guard = CV_GOV_BUSY_GUARD; cv_gov_busy_stepped = 1u; }   /* GOVBUSY5: as behind a busy step */
             return;
         }
         if (go) {
@@ -1862,7 +1986,7 @@ static void cv_gov_sample(uint64_t now, uint32_t dt_us, uint32_t gpu_us, uint32_
         if (cv_gov_ok_us >= need && now >= cv_gov_down_t && now - cv_gov_down_t >= need) {
             uint32_t prev = cv_gov_tier;
             cv_gov_tier = cv_gov_dearer(prev); if (cv_gov_bound == 2u) cv_gov_bound = 0u;
-            cv_gov_probing = 1u; cv_gov_trial_from = prev; cv_gov_base = ex; cv_gov_base_v = vm;
+            cv_gov_probing = 1u; cv_gov_trial_from = prev; cv_gov_base = ex; cv_gov_base_v = vm; cv_gov_base_x = lx; cv_gov_base_xv = lxv;
             if (prev == CV_GOV_OFF) {
                 cv_gov_off_all = 0u;
                 (void)cv_gov_goal_cut(ex, t_nat, goal_us, mult);   /* cv_gov_off_us for the end of the probe */
@@ -1876,6 +2000,17 @@ static void cv_gov_sample(uint64_t now, uint32_t dt_us, uint32_t gpu_us, uint32_
                fps % 10u, (uint32_t)(need / 1000000ull));
         }
     } else if (late || by_room) cv_gov_ok_us = 0ull;
+}
+/* PICTURES: a frame of the game without a picture of ours, by our canvas on this tier. gpu, slack: as of the last frame that had one */
+static void cv_gov_lose_frame(uint32_t dt_us)
+{
+    if (!cv_gov_pics() || cv_gov_tier == CV_GOV_OFF || cv_gov_busy_guard || dt_us > 66667u) return;
+    uint32_t last = (cv_gov_pos + CV_GOV_WIN - 1u) % CV_GOV_WIN, t0 = cv_gov_tier;
+    cv_gov_lost_n++;
+    cv_gov_lost = 1u;
+    cv_gov_sample(sceKernelGetProcessTime(), dt_us, cv_gov_gpu[last], cv_gov_slack[last]);
+    cv_gov_lost = 0u;
+    cv_gov_c236_track(t0);
 }
 #ifndef CV_DEPTH_FG
 #define CV_DEPTH_FG 0u
@@ -2568,8 +2703,11 @@ static int canvas_release_blocked(void)
     if (__atomic_load_n(&cv_c2_loading, __ATOMIC_SEQ_CST)) return 1;
 #endif
     if (__atomic_load_n(&cv_busy, __ATOMIC_SEQ_CST)) return 1;
+    uint32_t next = __atomic_load_n(&cv_next_seq, __ATOMIC_ACQUIRE);
     uint32_t seq = __atomic_load_n(&cv_pending_seq, __ATOMIC_ACQUIRE);
-    return seq && cv_label && *cv_label != seq;
+    int open = next ? *cv_next_label != next : seq && cv_label && *cv_label != seq;
+    if (cv_two_on) __atomic_store_n(&cv_want_idle, open ? 150u : 0u, __ATOMIC_RELAXED);
+    return open;
 }
 
 static void canvas_invalidate(void)
@@ -2619,8 +2757,10 @@ static void canvas_forget_pool(void)
     cv_mv_fb = cv_mv_fb_run = cv_mv_id_good = cv_mv_id_bad = cv_mv_fb_bad = 0u;
     cv_mv_fb_gen = 0xffffffffu;
 #endif
+    __atomic_store_n(&cv_next_seq, 0, __ATOMIC_RELEASE);
     __atomic_store_n(&cv_pending_seq, 0, __ATOMIC_RELEASE);
     cv_label = NULL;
+    tc_again(&cv_tc);
     canvas_invalidate();
 }
 
@@ -2669,7 +2809,7 @@ static __attribute__((unused)) void canvas_c2_io_tick(void)
                 break;
             if (!__atomic_load_n(&cv_busy, __ATOMIC_SEQ_CST)) {
                 uint32_t ps = __atomic_load_n(&cv_pending_seq, __ATOMIC_ACQUIRE);
-                if (!ps || !cv_label || *cv_label == ps) { drained = 1; break; }
+                if (!cv_next_open() && (!ps || !cv_label || *cv_label == ps)) { drained = 1; break; }
             }
             sceKernelUsleep(200);
         }
@@ -2766,8 +2906,8 @@ static void canvas_stop_note(uint32_t why, uint32_t pitch)
 static void canvas_retry_check(void)
 {
     if (sceKernelGetProcessTime() - cv_fault_t < (2000000ull << cv_retries)) return;
-    uint32_t ps = cv_pending_seq;
-    if (!ps || (cv_label && *cv_label == ps)) {
+    uint32_t ps = cv_next_seq ? cv_next_seq : cv_pending_seq;   /* the last one sent */
+    if (!ps || (cv_next_seq ? !cv_next_open() : cv_label && *cv_label == ps)) {
         int two = 2;
         if (!__atomic_compare_exchange_n(&cv_fault, &two, 0, 0, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) return;   // 1 meanwhile: an own pool is going back
         cv_retries++;
@@ -3217,12 +3357,19 @@ static void cv_gov_copies_window(void)
 static void canvas_harvest(void)
 {
     if (!cv_pending_seq || !cv_label || *cv_label != cv_pending_seq) return;
+    const int late = cv_next_seq != 0u;   /* two_canvas: another one was built and sent behind it, and may be writing the pool now */
+    const uint8_t *ev = cv_ctl + cv_pending_slot * CV_SLOT_BYTES;
+    const uint8_t *ev_reset = late ? ev + CV_EV_OFF : g_work + CV_O(RESET);
+#if CV_MV_FG
+    const float *ev_stats = (const float *)(late ? ev + CV_EV_STATS : g_work + CV_O(GMV_STATS));
+#endif
     volatile uint64_t *t = (volatile uint64_t *)(cv_ctl + cv_pending_slot * CV_SLOT_BYTES + CV_STAMPS);
     /* stamp k + 1 follows the k-th dispatched pass (cv_pend_order[k], or pass k) */
     if (t[cv_pend_count] <= t[0]) return;
     uint64_t before_gather = t[CV_COUNT + 1u];
     uint64_t fence = before_gather > t[cv_pend_wait] ? before_gather - t[cv_pend_wait] : 0;
     cv_fence_ticks += fence;
+    if (cv_two_on && cv_rate) tc_done(&cv_tc, cv_pend_behind, (uint32_t)((fence * 1000ull) / cv_rate), cv_pending_dt);
 #if CV_C236
     if (cv_pend_c236) cv_c236_harvest(t, before_gather, fence);   /* its own pass list, not the net's passes */
     else
@@ -3274,6 +3421,7 @@ static void canvas_harvest(void)
             if (zpl > 0) gv_zfg_good();   /* gvcache: confirmation */
         } else {
             cv_zn_bad++;
+            if (cv_zok_seq == cv_pending_seq) cv_zok_seq = 0u;   /* two_canvas: taken as good before it was looked at (cv_two_assume) */
         }
         uint32_t zrun = cv_zcheck(zpl, cv_zpend_gen);
 #ifdef GV_HAS_ZSTALE
@@ -3287,8 +3435,8 @@ static void canvas_harvest(void)
         cv_zpend_read = 0;
     }
 #endif
-    cv_np_fresh(g_work + CV_O(RESET), 12u);
-    float reason = *(volatile float *)(g_work + CV_O(RESET));
+    cv_np_fresh(ev_reset, 12u);
+    float reason = *(const volatile float *)ev_reset;
 #if CV_C236
     if (cv_pend_c236) reason = cv_pend_c236 == 2u ? 1.f : 0.f;   /* the net did not run: its reset flag is from before */
 #endif
@@ -3297,7 +3445,7 @@ static void canvas_harvest(void)
 #if CV_C236
         cv_pend_c236 ? cv_c236_moved(cv_pending_slot) :
 #endif
-        *((const volatile float *)(g_work + CV_O(RESET)) + 2);
+        *((const volatile float *)ev_reset + 2);
     cv_moved_seq = cv_pending_seq;
 #endif
 #if CV_EDGE_HISTORY && defined(GV_HAS_NOTE_MOTION)
@@ -3307,7 +3455,7 @@ static void canvas_harvest(void)
 #if CV_C236
         (cv_pend_c236 ? cv_c236_moving(cv_pending_slot) :
 #endif
-        *((const volatile float *)(g_work + CV_O(RESET)) + 2) >= .02f
+        *((const volatile float *)ev_reset + 2) >= .02f
 #if CV_C236
         )
 #endif
@@ -3319,11 +3467,11 @@ static void canvas_harvest(void)
     cv_c2_pend = 0u;
 #endif
 #if CV_MV_FG
-    if (cv_mv_pend) cv_np_fresh(g_work + CV_O(GMV_STATS), CV_GMV_STATS_BYTES);
+    if (cv_mv_pend) cv_np_fresh(ev_stats, CV_GMV_STATS_BYTES);
 #if CV_CAMMV
     if (cv_cam_pend) {   /* a camera frame: its own trust (canvas_cam_judge), none of the game-vector state below */
         if (reason == 0.f) {
-            const float *cst = (const float *)(g_work + CV_O(GMV_STATS));
+            const float *cst = ev_stats;
             int r = canvas_mv_check(cst);
             if (r == 0 && cv_cam_spend && gv_cam_mv_static() >= CV_CAM_STATIC_N && canvas_cam_frozen(cst)) {
                 r = -1; cv_cam_frozen++;   /* CAMNET-b Z1 / F1 */
@@ -3343,7 +3491,7 @@ static void canvas_harvest(void)
             const uint8_t *es = (const uint8_t *)cv_ego_buf + ((cv_ego_spar ^ 1u) ? 0x158000u : 0x148000u);
             cv_np_fresh(es, CV_EGO_SAMP_BYTES);
             gv_egomo_submit_samples(es, cv_ego_pseq);
-            const float *cst = (const float *)(g_work + CV_O(GMV_STATS));
+            const float *cst = ev_stats;
             canvas_ego_judge(canvas_mv_check(cst));
         }
         volatile uint64_t *es = (volatile uint64_t *)(cv_ctl + cv_pending_slot * CV_SLOT_BYTES + CV_EGO_STAMP);
@@ -3368,7 +3516,7 @@ static void canvas_harvest(void)
     }
 #endif
     if (cv_mv_pend && reason == 0.f) {
-        const float *mst = (const float *)(g_work + CV_O(GMV_STATS));
+        const float *mst = ev_stats;
         int r = canvas_mv_check(mst);
 #if CV_WIDE && CV_TRUST && defined(GV_HAS_FIT)
         if (r > 0 && cv_mv_wpstrict) r = canvas_mv_check_k(mst, .5f);
@@ -3511,6 +3659,7 @@ static void canvas_harvest(void)
     cv_mv_pend = 0;
 #endif
 #ifdef CV_OTABLE
+    if (late) cv_own_pend_active = 0u;   /* cv_two_assume has done the rest, and the newer canvas went on from there */
     if (cv_own_pend_active) {
         cv_own_enc_stale = (cv_own_pend_tier == 2u) ? 1u : 0u;
         cv_own_zev_stale = (cv_own_pend_tier > 0u) ? 1u : 0u;
@@ -3518,7 +3667,7 @@ static void canvas_harvest(void)
         cv_own_pend_active = 0u;
     }
 #endif
-    if (reason == 0.f && !cv_gov_pend_cold
+    if (reason == 0.f && !cv_gov_pend_cold && (!cv_two_on || cv_pend_tier == cv_gov_tier)   /* two_canvas: a step may lie between */
 #if CV_C236
         && !cv_pend_c236x   /* a shadow check on the 2.36 tier's ladder: not the tier's cost */
 #endif
@@ -3552,11 +3701,23 @@ static void canvas_harvest(void)
         cv_gov_sample(sceKernelGetProcessTime(), cv_pending_dt, gpu_us, slk_us);
         cv_gov_c236_track(gt0);
     }
-    if (reason == 1.f || (reason != 0.f && cv_pending_load)) cv_copies_static++;   /* GOVBUSY4: static-scene and menu/loading-gate (#81) copies are intentional, not failed generation */
+    if (cv_pend_lost) {   /* PICTURES: the copy behind a skip. cut_pause compares it with the last canvas all the same */
+        cv_still = 0u;
+#if CV_EDGE_HISTORY
+        cv_still = *((const volatile float *)ev_reset + 2) == 0.f;
+#if CV_C236
+        if (cv_pend_c236) cv_still = 0u;   /* the net did not run */
+#endif
+#endif
+        if (!cv_still && cv_pend_tier == cv_gov_tier) cv_gov_lose_frame(cv_pending_dt);
+    } else if (!cv_gov_pend_cold && (reason <= 1.f || cv_pending_load)) cv_still = reason != 0.f;
+    cv_lr_done++;
+    if (reason == 1.f || (reason != 0.f && cv_pending_load)) { cv_copies_static++; cv_lr_still++; }   /* GOVBUSY4: static-scene and menu/loading-gate (#81) copies are intentional, not failed generation */
+    else if (reason != 0.f) cv_lr_copies++;
     if (reason != 0.f) {
         __atomic_add_fetch(&cv_np_gpu_copies, 1u, __ATOMIC_RELAXED);
         cv_copies++;
-        cv_last_dt = 0;
+        if (!late) cv_last_dt = 0;
         if (cv_copies == 1 || (cv_pending_seq % CV_WINDOW) == 0)
             lg("CANVAS: real B copied to mid, reset=%u seq=%u\n", (unsigned)reason, cv_pending_seq);
     } else if (!cv_reported_mid) {
@@ -3593,6 +3754,10 @@ static void canvas_harvest(void)
        g_cv_lite == 2 ? "lite ring (weights+code in flex)" : g_cv_lite == 3 ? "pc-lite Y + CoCg history (DirectMemory)" :
        "pc-lite ring (DirectMemory)", cv_busy_skips, cv_gov_tier, cv_gov_is60, cv_gov_free, cv_gov_bound, cv_gov_calls, cv_gov_nblk, cv_stuck_n);
     cv_gov_calls = 0u;
+    if (cv_two_on)
+        lg("TWO CANVASES: %u went behind another one, %u pairs left out for a queue too long, %u times a full GPU, %u labels lost, %u frames without a picture of ours\n",
+           cv_tc.sent, cv_tc.left, cv_tc.full, cv_tc.lost, cv_gov_lost_n);
+    cv_gov_lost_n = 0u;
 #if CV_MV_FG
     if (cv_mvn_used || cv_mvn_bad || cv_mvn_sure)
         lg("CANVAS: game vectors used %u frames (check good %u, no evidence %u, failed %u), own flow %u (of %u), sure %u\n",
@@ -3765,7 +3930,8 @@ static uint32_t *canvas_net_phases(uint32_t *p, uint64_t gb, uint32_t n_mids, in
             else SET_PASS(cv_pass[CV_PC_OUT_T_PASS].offset, cv_pass[CV_PC_OUT_T_PASS].r1, cv_pass[CV_PC_OUT_T_PASS].r2);
         }
         *p++ = PKT3(0x76, 2, 1); *p++ = 0x242; *p++ = m;
-        *p++ = PKT3(0x15, 4, 1); *p++ = cv_pass[CV_PC_OUT_T_PASS].gx; *p++ = cv_pass[CV_PC_OUT_T_PASS].gy; *p++ = 1; *p++ = 1;
+        *p++ = PKT3(0x15, 4, 1); *p++ = v < CV_720_COUNT ? cv_pass720[v].gx : cv_pass[CV_PC_OUT_T_PASS].gx;
+        *p++ = v < CV_720_COUNT ? cv_pass720[v].gy : cv_pass[CV_PC_OUT_T_PASS].gy; *p++ = 1; *p++ = 1;
         PASS_BARRIER();
     }
     return p;
@@ -3797,12 +3963,183 @@ static void canvas_stuck_check(void)
        cv_pending_seq, cv_busy_run, cv_label ? *cv_label : 0u, cv_stuck_n);
     cv_busy_run = 0;
     cv_gov_busy = 0u;   /* a lost frame says nothing about GPU load */
+    __atomic_store_n(&cv_next_seq, 0, __ATOMIC_RELEASE);   /* the GPU is past both */
     canvas_submit_error(0);
     if (++cv_lost_n == CV_LOST_MAX) {   /* it keeps happening: each time costs seconds of FG, so stop trying */
         lg("CANVAS: %u canvas frames never reported back: native only for this session\n", cv_lost_n);
         __atomic_store_n(&cv_fault, 1, __ATOMIC_RELEASE);
     }
 }
+
+/* TWO CANVASES: what a pending canvas leaves for its harvest. All of it is written at the end of a build and by the 2.36 tier's emit, read by
+   the harvest, and by the next build as "the frame before". */
+#define CV_PEND_CORE(X) X(cv_pending_mid) X(cv_pending_dt) X(cv_pending_load) X(cv_gov_pend_cold) X(cv_pend_order) X(cv_pend_count) \
+    X(cv_pend_wait) X(cv_cpu) X(cv_pend_behind) X(cv_pend_alone) X(cv_pend_rep) X(cv_pend_tier) \
+    X(cv_pend_lost)
+#if CV_C236
+#define CV_PEND_C236(X) X(cv_pend_c236) X(cv_pend_c236x) X(cv_c236_ordp) X(cv_c236_zcp) X(cv_c236_tb_fc) X(cv_c236_tb_fp) X(cv_c236_tb_sent)
+#if CV_CAMCAP
+#define CV_PEND_CAMCAP(X) X(cv_c236_cv_pend) X(cv_c236_cvv_seq) X(cv_c236_cvv_gen) X(cv_c236_cr_seq) X(cv_c236_cr_l2) X(cv_c236_cr_l2p) \
+    X(cv_c236_cr_fc) X(cv_c236_cr_zb)
+#else
+#define CV_PEND_CAMCAP(X)
+#endif
+#else
+#define CV_PEND_C236(X)
+#define CV_PEND_CAMCAP(X)
+#endif
+#ifdef CV_OTABLE
+#define CV_PEND_OWN(X) X(cv_own_pend_active) X(cv_own_pend_tier)
+#else
+#define CV_PEND_OWN(X)
+#endif
+#if CV_MV_FG
+#define CV_PEND_MV(X) X(cv_mv_pend)
+#if CV_TRUST
+#define CV_PEND_TRUST(X) X(cv_mv_spend) X(cv_mv_pid) X(cv_mv_pgen)
+#else
+#define CV_PEND_TRUST(X)
+#endif
+#if CV_WIDE
+#define CV_PEND_WIDE(X) X(cv_mv_wpend) X(cv_mv_wpgen)
+#else
+#define CV_PEND_WIDE(X)
+#endif
+#if CV_WIDE && defined(GV_HAS_FIT)
+#define CV_PEND_FIT(X) X(cv_mv_wpstrict)
+#else
+#define CV_PEND_FIT(X)
+#endif
+#else
+#define CV_PEND_MV(X)
+#define CV_PEND_TRUST(X)
+#define CV_PEND_WIDE(X)
+#define CV_PEND_FIT(X)
+#endif
+#if CV_CAMMV
+#define CV_PEND_CAM(X) X(cv_cam_pend) X(cv_cam_spend)
+#else
+#define CV_PEND_CAM(X)
+#endif
+#if CV_EGOMO
+#define CV_PEND_EGO(X) X(cv_ego_pend) X(cv_ego_spend) X(cv_ego_pprobe) X(cv_ego_pseq) X(cv_ego_spar)
+#else
+#define CV_PEND_EGO(X)
+#endif
+#if CV_DEPTH_FG
+#define CV_PEND_Z(X) X(cv_zpend_read) X(cv_zpend_slot) X(cv_zpend_gen) X(cv_zpend_flat) X(cv_zpend_look)
+#else
+#define CV_PEND_Z(X)
+#endif
+#if CV_C2
+#define CV_PEND_C2(X) X(cv_c2_pend)
+#else
+#define CV_PEND_C2(X)
+#endif
+#define CV_PEND_ALL(X) CV_PEND_CORE(X) CV_PEND_C236(X) CV_PEND_CAMCAP(X) CV_PEND_OWN(X) CV_PEND_MV(X) CV_PEND_TRUST(X) CV_PEND_WIDE(X) \
+    CV_PEND_FIT(X) CV_PEND_CAM(X) CV_PEND_EGO(X) CV_PEND_Z(X) CV_PEND_C2(X)
+#define CV_PEND_FIELD(v) __typeof__(v) v;
+typedef struct { CV_PEND_ALL(CV_PEND_FIELD) } CvPend;
+#undef CV_PEND_FIELD
+static CvPend cv_next, cv_older;   /* the newer canvas; the older one while the newer is built */
+static int cv_two_behind;          /* this build goes behind a canvas that still waits */
+static void cv_pend_save(CvPend *r)
+{
+#define X(v) r->v = v;
+    CV_PEND_ALL(X)
+#undef X
+}
+static void cv_pend_load(const CvPend *r)
+{
+#define X(v) v = r->v;
+    CV_PEND_ALL(X)
+#undef X
+}
+
+/* The older canvas is through, or lost: the newer one takes its place. */
+static void canvas_harvest_two(void)
+{
+    canvas_harvest();
+    uint32_t seq = cv_next_seq;
+    if (!seq) return;
+    if (cv_pending_seq) {
+        if (cv_next_open()) return;
+        /* the ring is in order: the newer one is through, so the GPU is past the older one, whose label or stamps never came */
+        if (++cv_tc.lost <= 20u)
+            lg("CANVAS: canvas frame seq %u never reported back, the one behind it (seq %u) did: dropped\n", cv_pending_seq, seq);
+        canvas_invalidate();
+    }
+    cv_pend_load(&cv_next);
+    cv_label = cv_next_label;
+    cv_pending_slot = cv_next_slot;
+    __atomic_store_n(&cv_pending_seq, seq, __ATOMIC_RELEASE);
+    __atomic_store_n(&cv_next_seq, 0, __ATOMIC_RELEASE);
+    canvas_harvest();
+}
+
+/* May this frame go behind the canvas that still waits? TC_GO: yes. TC_ONE: native, as without the flag. TC_LEAVE: native, the queue is too long. */
+static int cv_two_ask(uint32_t slot, uint32_t n_mids, uint32_t route)
+{
+    uint32_t vb_us = __atomic_load_n(&cv_gov_vb_us, __ATOMIC_RELAXED), idle = __atomic_load_n(&cv_want_idle, __ATOMIC_RELAXED);
+    if (!cv_two_on) return TC_ONE;
+    if (idle) { __atomic_store_n(&cv_want_idle, idle - 1u, __ATOMIC_RELAXED); return TC_ONE; }
+    /* x2 at 60 Hz, flips on the GPU: with VideoOut's own flips the hook waits a refresh for the canvas, from 100 Hz on it waits for a finished one.
+       A held game: the hold is measured from the pair before and never lets a longer queue get short again (cadence rig: 59.9 -> 49 pictures/s) */
+    if (!cv_two_free || cv_next_seq || cv_pend_alone || slot == cv_pending_slot || n_mids != 1u || route != 1u || vb_us < 12500u || cv_plan_multi || cv_fill60 ||
+        cv_keep_only || cv_gov_tier == CV_GOV_OFF) return TC_ONE;
+#if CV_C2
+    if (canvas_c2_active()) return TC_ONE;   /* its next frame starts from what the harvest finds */
+#endif
+#if CV_DEPTH_FG && defined(GV_HAS_ZLOOKING)
+    if (gv_zfg_looking()) return TC_ONE;     /* canvas_look writes into the depth of the frame before */
+#endif
+    if (cv_tc_tier != cv_gov_tier) { cv_tc_tier = cv_gov_tier; tc_again(&cv_tc); }
+    return tc_ask(&cv_tc, sceKernelGetProcessTime(), 2u * vb_us);
+}
+
+/* The frame before is not harvested yet: what its harvest leaves for this one, as far as the CPU knows it. */
+static void cv_two_assume(void)
+{
+    if (cv_pend_rep) cv_last_dt = 0;
+#ifdef CV_OTABLE
+    if (cv_own_pend_active) {
+        cv_own_enc_stale = cv_own_pend_tier == 2u;
+        cv_own_zev_stale = cv_own_pend_tier > 0u;
+        cv_own_pyr_seq = 0u;   /* a picture that stood still has built none: it is built again */
+    }
+#endif
+#if CV_DEPTH_FG
+    /* its depth is as good as the one before it, or the net would never see two in a row. When it is not, the harvest takes that back */
+    if (cv_zpend_read && cv_zok_seq && cv_zok_gen == cv_zpend_gen && cv_pending_seq - cv_zok_seq <= 2u) cv_zok_seq = cv_pending_seq;
+#endif
+}
+
+/* The end of a canvas that may get one behind it: what its harvest reads out of the pool goes into the slot. *kept: it is there. */
+static uint32_t *cv_two_keep(uint32_t *p, uint8_t *page, uint64_t pool, int stats, uint64_t zcm, uint32_t *kept)
+{
+    const struct { uint64_t from; uint32_t to, bytes; } c[4] = {
+        { pool + CV_O(RESET), CV_EV_OFF, 12u },
+#if CV_MV_FG
+        { stats ? pool + CV_O(GMV_STATS) : 0u, CV_EV_STATS, CV_GMV_STATS_BYTES },
+#endif
+        { zcm, CV_EV_ZCM, 64u },
+        { zcm ? zcm + 0x88F00u : 0u, CV_EV_ZCM + 64u, 4u },
+    };
+    (void)stats;
+    /* 7 + 4 x 7 for this, 84 for the end of the list, 4 x 33 for the overlay's passes (main.c) */
+    *kept = (uint32_t)((uint8_t *)p - page) + (35u + 84u + 132u) * 4u <= CV_EV_OFF;
+    if (!*kept) return p;
+    *p++ = PKT3(0x58, 6, 0); *p++ = 0x80c40000u; *p++ = 1; *p++ = 0; *p++ = 0; *p++ = 0; *p++ = 0x0au;   /* L2 to memory: the CP reads there */
+    for (uint32_t i = 0; i < 4u; ++i) {
+        if (!c[i].from) continue;
+        uint64_t to = (uint64_t)(uintptr_t)(page + c[i].to);
+        *p++ = PKT3(0x50, 6, 0);   /* DMA_DATA, memory to memory */
+        *p++ = 0x80000000u; *p++ = (uint32_t)c[i].from; *p++ = (uint32_t)(c[i].from >> 32) & 0xFFFFu;
+        *p++ = (uint32_t)to; *p++ = (uint32_t)(to >> 32) & 0xFFFFu; *p++ = 0x40000000u | c[i].bytes;
+    }
+    return p;
+}
+_Static_assert(CV_GMV_STATS_BYTES <= CV_DCB_END - CV_EV_STATS, "two_canvas: the vector check fits");
 
 static uint32_t canvas_build_locked(uint32_t **out, uint64_t B, const uint64_t *mid_addrs, uint32_t n_mids_out,
                                     uint32_t pitch, uint32_t tile, uint32_t slot, uint32_t seq, uint32_t dt_us,
@@ -3828,13 +4165,22 @@ static uint32_t canvas_build_locked(uint32_t **out, uint64_t B, const uint64_t *
         lg("CANVAS: running again after %u native frames (%s)\n", cv_stop_n, canvas_stop_name(cv_stop_why));
         cv_stop_why = 0;
     }
-    canvas_harvest();
+    canvas_harvest_two();
     cv_gov_own60_step(sceKernelGetProcessTime());
 #if CV_C2
     if (__atomic_load_n(&cv_c2_loading, __ATOMIC_SEQ_CST)) return 0;
 #endif
     if (cv_gov_tier != CV_GOV_OFF) cv_gov_own_note(dt_us);   /* OWN30: every frame of the game, skipped ones and copies too */
-    if (cv_pending_seq) {   /* the previous canvas frame is still on the GPU: native frame, the next one is cold */
+    if (cv_two_free && route == 1u) cv_two_was = 1;
+    int two = cv_pending_seq ? cv_two_ask(slot, n_mids_out, route) : TC_ONE;
+    if (two == TC_GO) {
+        cv_pend_save(&cv_older);
+        cv_two_behind = 1;
+        cv_two_assume();
+    } else if (two == TC_LEAVE) {   /* no sign of load */
+        cv_busy_seq = seq;
+        return 0;
+    } else if (cv_pending_seq) {   /* the previous canvas frame is still on the GPU: native frame, the next one is cold */
         cv_busy_skips++;
         cv_busy_seq = seq;
         /* one tier cheaper, by the same list of tiers as the late-frame rule (review: pc-lite stepped to LITE here) */
@@ -3858,6 +4204,8 @@ static uint32_t canvas_build_locked(uint32_t **out, uint64_t B, const uint64_t *
         uint32_t passed = __atomic_load_n(&cv_gpu_passed, __ATOMIC_ACQUIRE);
         if (!cv_busy_run) cv_run_passed = passed;
         if (passed - cv_run_passed >= 2u) busy_counts = 0;   /* the GPU is past our frame: it is lost, not slow */
+        /* PICTURES: a frame lost to the load of this tier: not to a label that never came, a canvas of the tier before, or somebody who wants the GPU quiet */
+        int busy_loss = passed - cv_run_passed < 2u && cv_pend_tier == cv_gov_tier && !__atomic_load_n(&cv_want_idle, __ATOMIC_RELAXED);
         if (!cv_gov_busy_guard && busy_counts) {
             if (cv_gov_busy_stepped && !cv_gov_probing && cv_gov_tier < CV_GOV_OFF) cv_gov_busy_skips++;
             if (busy_ok) cv_gov_busy += 2u;   /* GOVBUSY5/7: not during the guard or before the new tier's windows */
@@ -3886,6 +4234,10 @@ static uint32_t canvas_build_locked(uint32_t **out, uint64_t B, const uint64_t *
                cv_gov_tier == CV_GOV_OFF ? " (the cheapest tier still cannot finish before the next flip: FG off, a "
                                            "probe up after the pause)" : "");
             cv_gov_busy = 0u;   /* the cheaper tier gets its own evidence */
+        }
+        if (cv_two_on && busy_loss) {
+            cv_lost_seq = seq;
+            if (!cv_still) cv_gov_lose_frame(dt_us);
         }
         if (++cv_busy_run >= CV_STUCK_FRAMES) canvas_stuck_check();
         return 0;
@@ -3925,7 +4277,7 @@ static uint32_t canvas_build_locked(uint32_t **out, uint64_t B, const uint64_t *
     uint64_t history = cv_addr(CV_HISTORY_OFFSET);
     int ringm = g_cv_lite == 2 || g_cv_lite == 4;
     int ring_a = ringm ? canvas_ring_a(b_index) : -1;
-    int cold = __atomic_exchange_n(&cv_need_cold, 0, __ATOMIC_ACQ_REL) || cv_last_seq + 1u != seq ||
+    int need = __atomic_exchange_n(&cv_need_cold, 0, __ATOMIC_ACQ_REL), cold = need || cv_last_seq + 1u != seq ||
                cv_last_route != route || cv_last_handle != (uint32_t)handle || cv_last_dfmt != dfmt ||
                (ringm && ring_a < 0);
     const uint32_t dt_pace = cv_dt_seen[0], dt_prev = cv_dt_seen[1];
@@ -4206,6 +4558,7 @@ static uint32_t canvas_build_locked(uint32_t **out, uint64_t B, const uint64_t *
         uint32_t ego_src = !mvmode ? 0u : egomode ? 3u : cammode ? 2u : 1u;
         if (ego_src != cv_ego_last_src) {
             if (cv_ego_last_src == 3u || ego_src == 3u) {
+                if (cv_two_behind) return 0;   /* not under a canvas that reads them: native, the next frame does it */
                 canvas_ego_clear_targets();   /* GPU idle after canvas_harvest: zero 480x270 targets + pose on switch */
 #if CV_PC
                 if (cv_ego_last_src && ego_src) { cv_pc_vseq = 0u; cv_pc_vgen = 0u; }
@@ -5112,6 +5465,30 @@ static uint32_t canvas_build_locked(uint32_t **out, uint64_t B, const uint64_t *
 #if defined(VCFG_DEV_REMOTE) && VCFG_DEV_REMOTE
     if (shot_active) p = shot_emit_post(p, shot_dcb_end, &shot_fi, &shot_active);
 #endif
+    uint32_t alone = 1u;   /* two_canvas: nothing may go behind this one */
+    if (cv_two_on) {
+        uint32_t kept = 0u;
+        int stats = 0;
+        uint64_t zcm = 0u;
+#if CV_MV_FG
+        stats = mvmode != 0u;
+#endif
+#if CV_C236
+        if (c236 && cv_c236_zcp) zcm = (uint64_t)(uintptr_t)cv_c236_work + CV_C236_ZCM;   /* the tier's work: there while one of its frames is made */
+#endif
+        p = cv_two_keep(p, page, pool, stats, zcm, &kept);
+        cv_dcb_end = kept ? CV_EV_OFF : CV_DCB_END;
+        alone = !kept || n_mids_out != 1u;
+#if CV_DEPTH_FG
+        alone |= zlook != 0;
+#endif
+#if CV_C236 && CV_CAMCAP
+        alone |= cv_c236_cvv_seq == seq || gv_camraw_on();   /* the CPU reads whole pictures of it */
+#endif
+#if defined(VCFG_DEV_REMOTE) && VCFG_DEV_REMOTE
+        alone |= shot_entered != 0;
+#endif
+    }
     p = canvas_stamp(p, label, 0, seq);
     *p++ = PKT3(0x3C, 6, 0); *p++ = 0x13u; *p++ = (uint32_t)label; *p++ = (uint32_t)(label >> 32);
     *p++ = seq; *p++ = 0xffffffffu; *p++ = 0x0au;
@@ -5134,8 +5511,11 @@ static uint32_t canvas_build_locked(uint32_t **out, uint64_t B, const uint64_t *
     *(volatile uint64_t *)(slotb + 0x900u) = 0;
     *(volatile uint64_t *)(slotb + 0x908u) = 0;
     CV_SFENCE();
-    cv_label = (volatile uint32_t *)(uintptr_t)label;
-    cv_pending_slot = slot;
+    if (!cv_two_behind) {
+        cv_label = (volatile uint32_t *)(uintptr_t)label;
+        cv_pending_slot = slot;
+    }
+    cv_pend_behind = (uint32_t)cv_two_behind; cv_pend_alone = alone; cv_pend_rep = t[60]; cv_pend_tier = cv_gov_tier;
     cv_pending_mid = mid_index;
     cv_last_seq = seq;
     cv_last_route = route;
@@ -5145,10 +5525,12 @@ static uint32_t canvas_build_locked(uint32_t **out, uint64_t B, const uint64_t *
     cv_pending_dt = dt_us;
     cv_pending_load = (uint32_t)load;
     cv_gov_pend_cold = t[61];
+    cv_pend_lost = cold && !need && !hitch && !load && cv_lost_seq && cv_lost_seq + 1u == seq;   /* PICTURES */
     cv_pend_order = order; cv_pend_count = count; cv_pend_wait = wait;
 #if CV_C236
     cv_pend_c236 = c236 ? (c236_rep ? 2u : 1u) : 0u;
     cv_pend_c236x = (uint32_t)c236_shx;
+    if (cv_pend_c236 == 2u) cv_pend_rep = 1u;
     if (c236 || c236_exc) { cv_c236_pseq = seq; cv_c236_par = c236_par; }
     cv_c236_keep = c236_exc ? cv_c236_keep + 1u : 0u;
     cv_c236_prev = (uint32_t)c236;
@@ -5198,9 +5580,15 @@ static uint32_t canvas_build_locked(uint32_t **out, uint64_t B, const uint64_t *
     cv_cpu = sceKernelGetProcessTime();
     __atomic_store_n(&cv_lp_sub_t, cv_cpu, __ATOMIC_RELAXED);
     __atomic_store_n(&cv_lp_sub_seq, seq, __ATOMIC_RELEASE);
-    __atomic_store_n(&cv_pending_seq, seq, __ATOMIC_RELEASE);
+    if (cv_two_behind) {   /* the older one keeps its place, this one waits for its harvest */
+        cv_pend_save(&cv_next);
+        cv_pend_load(&cv_older);
+        cv_next_label = (volatile uint32_t *)(uintptr_t)label;
+        cv_next_slot = slot;
+        __atomic_store_n(&cv_next_seq, seq, __ATOMIC_RELEASE);
+    } else __atomic_store_n(&cv_pending_seq, seq, __ATOMIC_RELEASE);
 #if defined(VCFG_DEV_REMOTE) && VCFG_DEV_REMOTE
-    if (shot_entered) shot_on_submit(seq, cv_label, shot_active);
+    if (shot_entered) shot_on_submit(seq, (volatile uint32_t *)(uintptr_t)label, shot_active);
 #endif
     *out = start;
     return (uint32_t)(p - start);
@@ -5239,8 +5627,10 @@ static uint32_t canvas_build_multi(uint32_t **out, uint64_t B, const uint64_t *m
                                    uint32_t route, int32_t handle, const uint32_t *mid_indices, const uint32_t *tail)
 {
     if (__atomic_exchange_n(&cv_busy, 1, __ATOMIC_SEQ_CST)) return 0;
+    cv_two_behind = 0;
     uint32_t n = canvas_build_locked(out, B, mid_addrs, n_mids_out, pitch, tile, slot, seq, dt_us, route, handle,
                                      mid_indices, tail);
+    if (!n && cv_two_behind) cv_pend_load(&cv_older);   /* given up on the way: the one before is still there to be harvested */
     __atomic_store_n(&cv_busy, 0, __ATOMIC_SEQ_CST);
     return n;
 }
@@ -5261,8 +5651,8 @@ static void canvas_submit_error(int32_t status)
     /* An ambiguous API failure can leave work in the ring. Keep its allocation. A retry (canvas_retry_check) only
        after the failed canvas frame finished on the GPU, at most CV_RETRY_MAX times per session. */
     int fcur = __atomic_load_n(&cv_fault, __ATOMIC_RELAXED);
-    if (!status) {
-        __atomic_store_n(&cv_pending_seq, 0, __ATOMIC_RELEASE);
+    if (!status) {   /* the one built last; an older one is on the GPU all the same */
+        __atomic_store_n(cv_next_seq ? &cv_next_seq : &cv_pending_seq, 0, __ATOMIC_RELEASE);
     } else if (fcur == 1) {   /* already native for the session: the log at most every 300 failures */
         if (errs % 300u == 1u) lg("CANVAS: submit failed 0x%08x, native only (%u failures)\n", (unsigned)status, errs);
     } else if (fcur == 2) {   /* another failure while the retry waits: wait again, quietly */
@@ -5283,13 +5673,14 @@ static void canvas_submit_error(int32_t status)
 #endif
 }
 
+static int cv_no_wait;   /* SUBMIT HOLD 0 (main.c g_submit_free): the label is looked at once, nobody waits for it */
 static int canvas_wait_screen(uint32_t slot, uint32_t seq)
 {
     volatile uint32_t *label = (volatile uint32_t *)(g_gpu + SLOT0 + slot * SLOT_SZ + 0x900u);
     /* VideoOut's own flips (no flip packet the GPU waits for): one refresh of 60 Hz. At 100 / 120 Hz x3 and x4 are made for games that take longer
        than that: one refresh there was a real frame alone every time the game's GPU work and the canvas passed 16.7 ms together */
     uint64_t deadline = sceKernelGetProcessTime() + (__atomic_load_n(&cv_gov_vb_us, __ATOMIC_RELAXED) < 12500u ? 33366u : 16683u);
-    while (*label != seq && sceKernelGetProcessTime() < deadline) sceKernelUsleep(50);
+    while (*label != seq && !cv_no_wait && sceKernelGetProcessTime() < deadline) sceKernelUsleep(50);
     if (*label == seq) return 1;
     canvas_invalidate();
     if (seq % CV_WINDOW == 0) lg("CANVAS: missed screen deadline, showing real B\n");

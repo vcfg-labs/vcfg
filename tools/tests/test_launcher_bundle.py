@@ -94,7 +94,7 @@ def check_report(t):
     assert "(2 private lines left out)" in t and "host xxx.xxx.x.xx up" in t, "IPv4 masked"
     src = read(LAU)
     assert "bfile_ex" not in src and "int priv" not in fn(src, "static void bfile("), "no unfiltered reader left"
-    assert 'bfile(&r, "plugin log, last game start"' in fn(src, "static void do_report(App *a)")
+    assert 'bfile(&r, "plugin log, last game start"' in fn(src, "static int report_build(App *a, Buf *out, char tid[16])")
     i = src.index('bprintf(&b, "VCFG AUTO CRASH REPORT')
     crash = src[i:src.index("net_send_report(", i)]
     assert crash.count("bfile(&b, ") == 8, "crash upload reads its logs through the filter"

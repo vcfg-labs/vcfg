@@ -11,10 +11,11 @@ from __future__ import annotations
 
 import pathlib
 import re
-import shutil
 import subprocess
 import tempfile
 import unittest
+
+import host_cc
 
 SRC = pathlib.Path(__file__).resolve().parents[2] / "classic" / "source"
 
@@ -43,8 +44,12 @@ HARNESS = r"""
 @MAXE@
 @SCRATCH@
 @POOL@
-static int g_inject_on = 8, g_nbuf = 3;
-static uint32_t g_flips = 500;
+static int g_inject_on = 8;
+static uint32_t g_flips = 500, g_pitch = 1920;
+static uint64_t g_buf[16] = { 1, 1, 1 };
+static uint16_t g_buf_pitch[16];
+static uint32_t g_prev_idx, g_prev2_idx;
+@IDX@
 static __thread uint32_t t_why;
 static void lg(const char *f, ...) { (void)f; }
 static void fgs_note(uint32_t w) { t_why = w; }
@@ -147,13 +152,12 @@ int main(void)
 
 class Flip64(unittest.TestCase):
     def test_every_count(self) -> None:
-        cc = next((shutil.which(c) for c in ("cc", "gcc", "clang") if shutil.which(c)), None)
-        assert cc is not None, "no host C compiler"
         gate = between(GNM, "    if ((g_inject_on || osd_only) && g_flips >= INJECT_AFTER_FLIPS && count > flip_dcb_max())", "        int dcb_valid = 1;\n")
         src = (HARNESS.replace("@MAXE@", re.search(r"^#define GV_MAXE .*$", read("gv.h"), re.M)[0])
                .replace("@SCRATCH@", between(M, "typedef struct {\n    volatile int busy;", "static gv_sub_scratch_t g_sub_scr"))
                .replace("@POOL@", between(M, "#define FLIP_MAXE", "static volatile int g_out_hz"))
                .replace("@BIG@", re.search(r"^ *__attribute__\(\(cleanup\(flip_big_rel\)\)\) int big = -1;", GNM, re.M)[0])
+               .replace("@IDX@", between(M, "static int flip_idx_ok(uint32_t i)\n", "static void *g_pre_mem = NULL;"))
                .replace("@NOTE@", re.search(r"^ *flst_note\(.*$", GNM, re.M)[0])
                .replace("@GATE@", gate)
                .replace("@LISTS@", between(GNM, "                static gv_sub_scratch_t s_flip_scr[4];", "                if (n * 4u >")
@@ -161,8 +165,8 @@ class Flip64(unittest.TestCase):
         with tempfile.TemporaryDirectory() as d:
             c, exe = pathlib.Path(d) / "t.c", pathlib.Path(d) / "t"
             c.write_text(src, encoding="utf-8")
-            r = subprocess.run([cc, "-std=gnu11", "-O1", "-g", "-Wall", "-Werror", "-Wno-unused", "-fsanitize=address,undefined", "-fno-sanitize-recover",
-                                "-I", str(SRC), str(c), "-o", str(exe), "-lpthread"], capture_output=True, text=True)
+            r = subprocess.run(host_cc.cmd("-std=gnu11", "-O1", "-g", "-Wall", "-Werror", "-Wno-unused", "-fsanitize=address,undefined", "-fno-sanitize-recover",
+                                "-I", str(SRC), str(c), "-o", str(exe), "-pthread", posix=True, cc=host_cc.find("cc", "gcc", "clang")), capture_output=True, text=True)
             self.assertEqual(r.returncode, 0, r.stderr)
             r = subprocess.run([str(exe)], capture_output=True, text=True, timeout=120)
             self.assertEqual((r.returncode, r.stdout), (0, "ok\n"), r.stdout + r.stderr[:2000])

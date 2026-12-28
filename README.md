@@ -55,7 +55,7 @@
 
 **Current release: [v2.37](https://github.com/vcfg-labs/vcfg/releases/tag/v2.37).** For install and update details, read the release notes of the version you install.
 
-**Test version: [v2.38-beta4](https://github.com/vcfg-labs/vcfg/releases/tag/v2.38-beta4).** This branch holds its code.
+**Test version: [v2.38-beta4](https://github.com/vcfg-labs/vcfg/releases/tag/v2.38-beta4).** This branch holds the code of the next one, 2.38-beta5.
 
 ## What VCFG does
 
@@ -94,11 +94,19 @@ To remove VCFG, see [Turn off or remove VCFG](#turn-off-or-remove-vcfg).
 
 ### What the menu shows
 
-- Options that cannot work with your other settings are hidden, in the menu and in the app. For example, **Below 30 FPS** needs Quality or Sharp.
+- Options that cannot work with your other settings are hidden, in the menu and in the app. For example, **Below 30 FPS** needs **Classic mode** Quality or Sharp (up to 2.38-beta4 this row is called **Mode**).
 - Some options show what they do right now: **ACTIVE**, **READY**, **INERT** or **LIMITED**. The header gives the reason for the selected row.
 - `probe.log` gets an `options effective:` line at start, at each change and when a state changes.
 
 ## New in v2.38 (test version)
+
+New in beta5 (not released yet):
+
+- **New names, same settings**: **FG mode** Quality / Performance was "FG version" L3 / 2.37, **Upscaling** was "Render scale", **Upscale filter** was "Upscaler", **Classic mode** was "Mode". Your saved settings stay.
+- **Tab 05 CHECK-UP** in the place of 05 DEV: one sentence on how the last start of a game went, and at most one thing to change. Cross does it, cross again takes it back. If VCFG has given something up in that game after a failure, R3 (**RETRY**) makes it try again. Triangle deletes old recordings and logs.
+- **Notifications can be switched off**: 03 OVERLAY > Notifications, for all games, from the next start of a game.
+- **TURN OFF only turns VCFG off.** Your settings and logs stay, and cross (**TURN ON**) brings everything back.
+- **Fewer crashes**: Uncharted 4 no longer crashes a few seconds after frame generation starts, and several causes of crashes in other games are gone.
 
 New in beta3:
 
@@ -110,8 +118,8 @@ New in beta3:
 Since beta1:
 
 - **120 Hz output**: on a display that takes 1080p at 120 Hz, a game of 30 to 60 fps gets one, two or three generated frames per real one (x2, x3, x4, Auto). 60 Hz works as before.
-- **The neural path (L3) is the standard** where it can run. Other games use the 2.37 engine by themselves.
-- **Render scale**: the game draws a smaller picture, VCFG makes the full size, and the GPU has room for more real frames.
+- **The neural path (L3, since beta5 FG mode Quality) is the standard** where it can run. Other games use the 2.37 engine by themselves.
+- **Render scale** (since beta5 **Upscaling**): the game draws a smaller picture, VCFG makes the full size, and the GPU has room for more real frames.
 - **Unlock FPS / FPS lock**: a game that limits itself to 30 can run free, with or without frame generation.
 - **Generation stays on** down to 25 real frames, unless the game alone would show more.
 - **Fewer restarts**: generation can be switched on in the running game once it has worked there.
@@ -119,7 +127,7 @@ Since beta1:
 
 About 120 Hz: this is a PS4 on its normal system software, no Linux and no PS VR, just HDMI into a monitor. As far as we know, nobody has shown this before. If you have seen it earlier, tell us and we will correct this.
 
-Not finished: x3 / x4 do not fit into every game's memory; Render scale needs a restart in most games; the very first fast turn in a game can show a double image; 4K with L3 on a PS4 Pro is untested.
+Not finished: x3 / x4 do not fit into every game's memory; Upscaling needs a restart in most games; the very first fast turn in a game can show a double image; 4K with FG mode Quality on a PS4 Pro is not possible yet.
 
 ## New in v2.37
 
@@ -178,6 +186,8 @@ So a report shows where a game start stopped, even when the debug log was off.
 
 ## FAQ and troubleshooting
 
+More short answers: [common questions](docs/FAQ.md).
+
 ### The game crashes at start
 
 Turn VCFG off for that game: select the game in the app and press cross to switch FG off. Then start the game again.
@@ -204,7 +214,7 @@ To do it again, press cross (**INSTALL**) in **04 PLUGIN**. Then fully restart t
 - Plugin log: `/data/bb_probe/probe.log`.
 - Flight recorder: `/data/bb_probe/trace-<TITLE>.txt`.
 
-These logs stay on the console when you turn off or wipe VCFG in the app.
+**WIPE ALL** deletes these logs. Up to 2.38-beta4 **TURN OFF** deletes them too, so save a report first.
 
 ### Will a 30 fps game run at a steady 60?
 
@@ -233,13 +243,21 @@ In the app, open tab **03 OVERLAY** and set **With FG off** to **SHARPEN**. A ga
 
 Some smearing at the edges of fast motion is a known limit of generated frames.
 
-Try another mode: Quality, Fast or Sharp. If it is still bad, send a [report](#report-a-bug) and a short video.
+Try another **Classic mode** (up to 2.38-beta4: **Mode**): Quality, Fast or Sharp. If it is still bad, send a [report](#report-a-bug) and a short video.
 
 ### The overlay says FG is on, but the game does not look smoother
 
 Some games stop frame generation after a cutscene or a load, for example when the game sends more work per frame than VCFG can handle.
 
 Send `probe.log` from that session. The log tells us why FG stopped.
+
+### What did VCFG do in the last start of my game?
+
+Play the game for a minute, close it and open tab **05 CHECK-UP** in the app (since 2.38-beta5). It says in one sentence what the last start did, with the numbers.
+
+### Can I switch off the messages in the corner?
+
+Yes, since 2.38-beta5: tab **03 OVERLAY**, **Notifications**, **OFF**. It works for all games from the next start of a game. The in-game menu and the counter stay.
 
 ### The app keeps VCFG off for my game
 
@@ -249,19 +267,21 @@ In the [compatibility table](docs/COMPATIBILITY_PLAYERS.md), these games have th
 
 ## Turn off or remove VCFG
 
-In the app, open tab **04 PLUGIN**. Press square (**TURN OFF**), or press R2 twice (**WIPE ALL**).
+In the app, open tab **04 PLUGIN**.
 
-Both buttons remove:
+Square twice (**TURN OFF**) takes VCFG out of `plugins.ini`. The plugin files, your settings and the logs stay, and cross (**TURN ON**) brings everything back as it was.
+
+R2 twice (**WIPE ALL**) removes VCFG:
 
 - the VCFG plugin files;
 - the VCFG entries in `plugins.ini` and the backups of that file;
-- the VCFG settings, adaptation data and profiles.
+- everything in `/data/bb_probe/`: settings, adaptation data, profiles and logs.
 
-Both buttons keep the logs in `/data/bb_probe/` and your other plugins.
+When there were logs, WIPE ALL leaves one report of them, `/data/vcfg_report_before_wipe.txt`. Neither button touches your other plugins.
 
-Do you need a report to share? Save it before you clean.
+**Up to 2.38-beta4, TURN OFF did the same as WIPE ALL**, and no report was left. Do you need a report to share? Save it first.
 
-After you turn VCFG off or on, fully restart the game. The app shows a red **VCFG IS TURNED OFF** banner until you press cross (**INSTALL**) in **04 PLUGIN**.
+After you turn VCFG off or on, fully restart the game. The app shows a red **VCFG IS TURNED OFF** banner until you press cross in **04 PLUGIN**.
 
 ## For developers
 

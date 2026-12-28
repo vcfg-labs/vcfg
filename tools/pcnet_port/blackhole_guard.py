@@ -76,11 +76,15 @@ def stand_scenes():
     return still_A8, u8(A), u8(B)
 
 
-def decimate720(rgb8):
-    """Exact 3:2 decimation matching emit.IR.mid720 (keep x % 3 != 2, y % 3 != 2)."""
-    keep_y = (np.arange(FH) % 3) != 2
-    keep_x = (np.arange(FW) % 3) != 2
-    return rgb8[np.ix_(keep_y, keep_x)]
+def at_720(rgb8):
+    """The picture at the pixels of the 1280x720 surface (emit.IR.grid720): bilinear at 1.5 i + .25."""
+    m = rgb8.astype(np.float32)
+    for ax, n in ((0, H720), (1, W720)):
+        i = np.arange(n)
+        k, w = (3 * i + 1) // 2 - i % 2, np.where(i % 2, .75, .25).astype(np.float32)
+        w = w.reshape((-1, 1, 1) if ax == 0 else (1, -1, 1))
+        m = np.take(m, k, ax) * (1 - w) + np.take(m, k + 1, ax) * w
+    return m
 
 
 def hole_fraction(mid_chw, A8, B8):
@@ -98,6 +102,8 @@ def run_guard(gen, work):
     d = {k: int(v) for k, v in re.findall(r'#define (CV_\w+) (\d+)u', plan_text)}
     steps = man['steps']
     step_by_name = {s['name']: s for s in steps}
+    for n, x, y in re.findall(r'\{ "(\w+_720)", \w+, \d+u, \w+, \w+, (\d+)u, (\d+)u, ', plan_text):
+        step_by_name[n] = dict(gx=int(x), gy=int(y))
 
     base_count = int(re.search(r'#define CV_BASE_COUNT (\d+)u', plan_text).group(1))
     mv_ord = [int(x) for x in re.search(r'cv_mv_order\[\] = \{ ([^}]+) \}', plan_text).group(1).split(',')]
@@ -216,7 +222,7 @@ def run_guard(gen, work):
         lib.rt_set_texture(tid, dst.ctypes.data, w, h, w, 1)
 
     def run_step(name, gx=None, gy=None):
-        s = step_by_name.get(name) or step_by_name[name.removesuffix('_720')]
+        s = step_by_name[name]
         before = oob.value
         st = lib.rt_run(kern[name], gx or s['gx'], gy or s['gy'], int(barrier[name]))
         assert st == 0, f'{name}: barrier status {st}'
@@ -323,7 +329,7 @@ def run_guard(gen, work):
         run_frame(mode, still_A8, still_A8, v0, cold=True, gflags=gf, out720=o720, skip_pause=True)
         nan_stores.value = 0
         m_st = run_frame(mode, still_A8, still_A8, v0, cold=False, gflags=gf, out720=o720, skip_pause=True)
-        ref_st = decimate720(still_A8) if o720 else still_A8
+        ref_st = at_720(still_A8) if o720 else still_A8
         f_st, n_st = hole_fraction(m_st, ref_st, ref_st)
         ns_st = nan_stores.value
 
@@ -333,8 +339,8 @@ def run_guard(gen, work):
         run_frame(mode, pan_A8, pan_B8, v120, cold=True, gflags=gf, out720=o720, skip_pause=False)
         nan_stores.value = 0
         m_pn = run_frame(mode, pan_A8, pan_B8, v120, cold=False, gflags=gf, out720=o720, skip_pause=False)
-        ref_a = decimate720(pan_A8) if o720 else pan_A8
-        ref_b = decimate720(pan_B8) if o720 else pan_B8
+        ref_a = at_720(pan_A8) if o720 else pan_A8
+        ref_b = at_720(pan_B8) if o720 else pan_B8
         f_pn, n_pn = hole_fraction(m_pn, ref_a, ref_b)
         ns_pn = nan_stores.value
 

@@ -69,7 +69,7 @@ REG_START0_RESET = extract_between(
 REG_FMT_BLOCK = extract_between(
     REG_HOOK_SRC,
     "uint32_t fam = attr->format >> 24",
-    "vov_set_hdr(",
+    "vov_set_format(",
 )
 # The LATENCY "FG" token is "off" whenever FG is not set up (lat_fg_set); with it set up the token comes from the
 # generated frames on screen (fg_state.h, tools/tests/test_fg_state.py). The sim checks the set-up term.

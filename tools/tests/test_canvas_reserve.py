@@ -241,7 +241,7 @@ for ok, what in (
         ("    g_rm_blamed = 1;\n" in fn(RMODE, "static void rm_blame("), "who was on trial"),
         ("        cr_io(sceKernelGetProcessTime());" in MAIN and "#define CR_TRYING g_cr_trying\n" in MAIN and "} else if (CR_TRYING) {" in HOOKS, "the minute, the crash handler"),
         ('"canvres-%s.lost"' in fn(APP, "static void do_retry_game("), "RETRY forgets it"),
-        ('"/canvres-%s.lost"' in fn(APP, "static int menu_row_gave_up("), "RETRY is offered")):
+        ('"canvres-%s.lost"' in fn(APP, "static unsigned game_paused("), "RETRY is offered")):
     if not ok:
         print("FAIL: wiring:", what)
         fail = True

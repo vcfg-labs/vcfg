@@ -19,9 +19,13 @@ static uint32_t g_tick;
 static void bset(void *d, int v, size_t n) { uint8_t *p = (uint8_t *)d; while (n--) *p++ = (uint8_t)v; }
 static size_t slen(const char *s) { size_t n = 0; while (s[n]) n++; return n; }
 
-// Scanout buffers are BGRA in memory and osd8 maps byte 0 to component 0, so each entry is stored as B, G, R, A.
+// osd8 writes byte 0 of an entry to component 0 of the picture. Most VideoOut formats keep blue there (A8R8G8B8 0x80000000, the 10-bit
+// A2R10G10B10 0x88000000 / 0x88060000 / 0x88740000): an entry is B, G, R, A. The 0x2200 ones (A8B8G8R8 0x80002200) keep red there: R, G, B, A.
+#define VOV_FMT_PQ(f)      ((f) == 0x88740000u)
+#define VOV_FMT_RED_LOW(f) (((f) & 0xFF00u) == 0x2200u)
+static uint32_t g_fmt_want;       // the game's thread (RegisterBuffers) writes it, the drawing thread takes it (fmt_sync)
+static int g_hdr, g_red_low;      // what the bitmaps are drawn for
 // ---- HDR10 output (scanout 0x88740000: BT.2020 primaries, PQ): palette colours are re-encoded on the CPU ----
-static int g_hdr;
 static float vf_log2(float x)          // x > 0; ~1e-4 accuracy is plenty for 8-bit palette entries
 {
     union { float f; uint32_t u; } v = { x };
@@ -61,9 +65,21 @@ static uint32_t to_hdr(uint32_t rgb)   // sRGB (BT.709) -> BT.2020 linear, UI wh
     }
     return out;
 }
-void vov_set_hdr(int on) { g_hdr = on; for (unsigned i = 0; i < VOV_NBUF; i++) g_hash[i] = 0; }   // redraw with the other encoding
+void vov_set_format(uint32_t scanout_fmt) { __atomic_store_n(&g_fmt_want, scanout_fmt, __ATOMIC_RELEASE); }
+static void fmt_sync(void)   // first thing in vov_menu / vov_counter: another colour coding draws every bitmap anew
+{
+    uint32_t f = __atomic_load_n(&g_fmt_want, __ATOMIC_ACQUIRE);
+    if (VOV_FMT_PQ(f) == g_hdr && VOV_FMT_RED_LOW(f) == g_red_low) return;
+    g_hdr = VOV_FMT_PQ(f); g_red_low = VOV_FMT_RED_LOW(f);
+    for (unsigned i = 0; i < VOV_NBUF; i++) g_hash[i] = 0;
+}
 
-static uint32_t pack(uint32_t rgb, unsigned a) { return ((g_hdr ? to_hdr(rgb) : rgb) & 0xFFFFFFu) | (uint32_t)a << 24; }
+static uint32_t pack(uint32_t rgb, unsigned a)
+{
+    if (g_hdr) rgb = to_hdr(rgb);
+    if (g_red_low) rgb = (rgb & 0x00FF00u) | (rgb >> 16 & 255u) | (rgb & 255u) << 16;
+    return (rgb & 0xFFFFFFu) | (uint32_t)a << 24;
+}
 
 static uint32_t mix(uint32_t a, uint32_t b, unsigned t) // t 0..15
 {
@@ -274,6 +290,7 @@ static int row_value_x(const VovRow *r, int W, int PAD)
 int vov_menu(const VovMenu *m, const uint8_t **pal, const uint8_t **pix, unsigned *w, unsigned *h)
 {
     if (!g_mem) return 0;
+    fmt_sync();
     const int W = (int)VOV_W, PAD = 24, HEAD = m->status[0] || m->nrows ? 168 : 152 /* the rows of a menu stay where they are, whatever its line says */, FOOT = m->note[0] ? 84 : 56;
     int total = m->nrows > 16 ? 16 : m->nrows;
     int nrows = total, ROW = 58;
@@ -367,6 +384,7 @@ int vov_menu(const VovMenu *m, const uint8_t **pal, const uint8_t **pix, unsigne
 int vov_counter(const VovCounter *k, const uint8_t **pal, const uint8_t **pix, unsigned *w, unsigned *h)
 {
     if (!g_mem) return 0;
+    fmt_sync();
     char num[12], raw_ms[16], ms[48];
     fmt_x10(num, (k->out_fps_x10 + 5) / 10 * 10, 0);
     fmt_x10(raw_ms, k->frame_ms_x10, 1);

@@ -98,6 +98,7 @@ static int tail_on(void) { return 0; } static uint64_t tail_find(size_t one) { (
 static void np_logf(const char *f, ...) { (void)f; }
 static int vcfg_in_family(const char *a, const char *b) { (void)a; (void)b; return 0; }
 static int np_720_flag(void) { return 1; }                 /* np720 is a beta default */
+static int cv_720_can(void) { return 1; }
 static int np_scan_refused(void) { return scan_refused_v; }
 static int np_scan_claim(uint64_t end) { (void)end; return 1; }
 static void canvas_np_c236(const NpPlan *pl, uint64_t va, uint64_t size) { (void)pl; (void)va; (void)size; }

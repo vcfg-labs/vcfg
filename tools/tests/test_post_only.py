@@ -12,6 +12,7 @@ The real flip-hook lines, gpu_init, build_dcb_post8 and frame-120 code, in the h
    k_beta_on name; the wiring of the second flip hook.
 5. the launcher: "With FG off" = SHARPEN, its two rows, what it writes and maps.
 """
+import os
 import re
 import sys
 
@@ -237,7 +238,7 @@ def launcher() -> None:
                 R.go(h, sb, 4)
                 R.key(h, sb, R.RIGHT)
                 assert (sb.app.overlay_only, sb.app.post_only) == want, want
-            assert "SHARPEN" in h.draw_screen(sb.app, 2, detail=0, dev_expand=0)
+            assert "SHARPEN" in h.draw_screen(sb.app, 2, detail=0)
             assert not R.mapped(h, sb), "both strengths are 0: nothing to do"
             sb.app.tab = 0
             R.key(h, sb, R.TRIANGLE)
@@ -264,7 +265,9 @@ def launcher() -> None:
 
 def main() -> int:
     bad = 0
-    for case, name in enumerate(NAMES):
+    if os.name == "nt":   # each start is a fork(), so that it begins with the statics of a new process
+        print(f"SKIP {len(NAMES)} starts: they need fork(), run them on Linux")
+    for case, name in enumerate(NAMES if os.name != "nt" else ()):
         try:
             C.run_c("post_only", program(case))
             print("ok  ", name)

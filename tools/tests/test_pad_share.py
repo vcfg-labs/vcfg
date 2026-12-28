@@ -49,6 +49,8 @@ static int pthread_join(pthread_t t, void **r) { (void)r; WaitForSingleObject(t,
 static uint64_t g_now = 5000000;
 static uint64_t sceKernelGetProcessTime(void) { return g_now; }
 static volatile int g_pad_in;
+static int pad_turn_take(void) { return 1; }   /* a title that gives core 6; the others: test_pad_turn.py */
+static void pad_turn_give(void) {}
 #define lg(...) ((void)0)
 static PadDataRaw g_q[64], g_new; static int g_nq, g_stolen, g_own;
 static int32_t scePadReadState(int32_t h, void *d) { (void)h; memcpy(d, &g_new, sizeof(g_new)); g_stolen += g_nq; g_nq = 0; g_own++; return 0; }

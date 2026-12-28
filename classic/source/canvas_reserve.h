@@ -11,6 +11,7 @@
 // (render_mode.h, uncap_auto.h), three starts at most; where both were on trial all the same, their judgement comes first and this start says nothing here.
 // PS4 Pro, the classic path: the same file and the same trial for another lesson. The valve had left 8 MB of the display reserve, a tiled 1920x1080 picture
 // takes 0x900000, and frame 120 was refused: the next start leaves 10 MB (g_pre_floor). Given up, it is 8 MB again.
+// The same for a title whose reserve is 8 MB from the start (CUSA10249: cr_pro_asks, 10 MB are taken then) and for a start that held none (late_alloc).
 #ifndef VCFG_CANVAS_RESERVE_H
 #define VCFG_CANVAS_RESERVE_H
 #define CR_SURE_US 60000000ull
@@ -27,7 +28,7 @@ static int g_cr_next = 0;   // a refusal of this start was left to the next one 
 static CrMemo g_cr;
 static int g_cr_may;                 // plugin_load: this start is no passive and no classic one by its settings
 static int g_cr_pro;                 // the same on a PS4 Pro, where the classic path is the one that learns
-static int g_pr_short;               // a Pro gave a reserve back that was too small for its picture
+static int g_pr_short;               // a Pro gave a reserve back that was too small for its picture, or held none in this start
 static int g_cr_over;                // this start has nothing more to say
 static void rm_blame(void);          // render_mode.h
 /* canvas reserve core */
@@ -162,6 +163,9 @@ static void cr_last_start(void)   // plugin_load, after rm_last_start and before
     if (drop) cr_drop(crash ? "starts with the reserve crashed" : "starts with the reserve ended early");
     else cr_save(&g_cr);
 }
+// plugin_load, before the display reserve is taken; cr_boot comes after it. 1 = the file asks for 10 MB. Whether it is this start's turn is known in
+// cr_boot only: where it is not, the reserve goes down to 8 MB behind it, still before the game asks for memory
+static int cr_pro_asks(void) { return g_is_neo > 0 && g_cr_pro && !g_canvas_mode && cr_read(); }
 static void cr_boot(void)   // the end of plugin_load, before the game asks for memory
 {
     CrMemo m;

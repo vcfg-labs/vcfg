@@ -639,11 +639,14 @@ def tr_mix_mask(k, s):
 
 def tr_gather_fast(k, s):
     """Fast 1080p (and 720p V720) gather: 8x8 2D wave tiles, bilinear field+mask, %owners stationary gate, hud.x guard."""
-    k.gx, k.gy = (FULL_W // 8) * (FULL_H // 8), 1
-    tx = k.op('urem', '%gx', FULL_W // 8)
-    ty = k.op('udiv', '%gx', FULL_W // 8)
-    x = k.op('add', k.op('shl', tx, 3), k.op('and', '%tid', 7))
-    y = k.op('add', k.op('shl', ty, 3), k.op('lshr', '%tid', 3))
+    if k.mid720:
+        x, y = k.grid720()
+    else:
+        k.gx, k.gy = (FULL_W // 8) * (FULL_H // 8), 1
+        tx = k.op('urem', '%gx', FULL_W // 8)
+        ty = k.op('udiv', '%gx', FULL_W // 8)
+        x = k.op('add', k.op('shl', tx, 3), k.op('and', '%tid', 7))
+        y = k.op('add', k.op('shl', ty, 3), k.op('lshr', '%tid', 3))
     reset = k.read('reset_flag', 0)
     paused = k.compare('une', reset, f(0), 'float')
     k.e(f'  br i1 {paused},label %copy,label %infer')
@@ -709,7 +712,7 @@ def tr_gather_fast(k, s):
             k.e(f'  br i1 {run_sf},label %sf_conf,label %sf_conf_done')
             k.e('sf_conf:')
             da_f, db_f = subfix_lean_hf_drop(k, au, av, bu, bv, ac, bc, dab, sa, sb, w_a, w_b)
-            sd_q = k.channel(k.tex('hud', k.op('lshr', x, 2), k.op('lshr', y, 2), mask=15), 2)
+            sd_q = k.channel(k.tex('hud', k.cell(x), k.cell(y), mask=15), 2)
             still = k.cast('fptosi', k.fm(k.fa(sd_q, f(2)), f(.25)), 'float', 'i32')      # 1: at the source of A, 2: of B
             sd_q = k.fs(sd_q, k.fm(k.cf(still), f(4)))
             da_f = k.sel(k.compare('ne', k.op('and', still, 1), 0), da_f, f(0))
@@ -753,7 +756,7 @@ def tr_gather_fast(k, s):
     if subfix is not None:
         k.e(f'  br i1 {subfix},label %sf_dest_chk,label %sf_dest_done')
         k.e('sf_dest_chk:')
-        nt_d = k.channel(k.tex('hud', k.op('lshr', x, 2), k.op('lshr', y, 2), mask=15), 3)
+        nt_d = k.channel(k.tex('hud', k.cell(x), k.cell(y), mask=15), 3)
         k.e(f'  br i1 {k.compare("ogt", nt_d, f(0), "float")},label %sf_dest_pre,label %sf_dest_done')
         k.e('sf_dest_pre:')
         o_sf, o_lbl = subfix_lean_dest_core(k, x, y, out, nt_d, 'sf_dest_pre')
