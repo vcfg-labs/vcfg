@@ -463,6 +463,7 @@ static uint64_t g_freq = 1000000ull, g_t0 = 0;
 static int fg_forced(void) {{ return 0; }}           // FORCEFG (force_fg = 0): test_forcefg
 static int lock_keeps60(uint32_t b) {{ return 0; }}
 static void lock60_sync(void) {{}}
+static void full_rate_tick(uint32_t a, uint32_t n) {{ (void)a; (void)n; }}
 static void forcefg_fg60_seen(int base, uint32_t sm, uint32_t raw, double rfps, uint32_t n) {{}}
 static int np_loader_gone(void) {{ return 0; }}
 static int crash_rotate_stale(void) {{ return 1; }}

@@ -49,15 +49,30 @@ static inline uint32_t vb_per_frame(uint32_t hz, uint32_t period_q8)
 // ---- the player's FPS lock ----
 // "The game makes at most this many frames of its own": 20..60 in steps of 5, 60 is the default. Generated frames do not
 // count, no value turns frame generation off, none makes a game faster.
+// FPS_LOCK_FREE is the step above 60, for an output of 100 / 120 Hz: the game may go as fast as the display. Everywhere else it is
+// the same as 60 (main.c player_lock), so "no lock of the player" is still FPS_LOCK_MAX and more.
 #define FPS_LOCK_MIN  20
 #define FPS_LOCK_MAX  60
 #define FPS_LOCK_STEP 5
+#define FPS_LOCK_FREE 120
 // The menu row: the next step to the left or right, the ends stay.
 static inline int fps_lock_next(int v, int dir)
 {
     v = dir > 0 ? v / FPS_LOCK_STEP * FPS_LOCK_STEP + FPS_LOCK_STEP : (v - 1) / FPS_LOCK_STEP * FPS_LOCK_STEP;
     return v < FPS_LOCK_MIN ? FPS_LOCK_MIN : v > FPS_LOCK_MAX ? FPS_LOCK_MAX : v;
 }
+// ... and with the step above 60: hfr = the output is at 100 / 120 Hz, or is to be. Without it the row shows a chosen 120 as the 60 it is, and keeps it.
+static inline int fps_lock_step(int v, int dir, int hfr)
+{
+    if (dir > 0 && v >= FPS_LOCK_MAX) return hfr ? FPS_LOCK_FREE : v;
+    return fps_lock_next(v > FPS_LOCK_MAX && !hfr ? FPS_LOCK_MAX : v, dir);
+}
+static inline int fps_lock_shown(int v, int hfr) { return v > FPS_LOCK_MAX && !hfr ? FPS_LOCK_MAX : v; }
+// A game makes the display's rate from FULL_IN per cent of it on, and does not any more under FULL_OUT (full_rate.h). fps x 10
+#define FULL_IN  92u
+#define FULL_OUT 85u
+static inline int full_enough(uint32_t fps10, uint32_t hz) { return fps10 * 10u >= hz * FULL_IN; }
+static inline int full_no_more(uint32_t fps10, uint32_t hz) { return fps10 * 10u < hz * FULL_OUT; }
 // The most frames per second the game itself can make: the lock, and with frame generation what leaves room for the
 // generated frames on the display (output rate / multiplier; mult 1 = no generation).
 static inline uint32_t fps_own_max(uint32_t out_hz, uint32_t mult, int lock)

@@ -599,20 +599,22 @@ static int fg_path_next(int v) { return (v == 0) ? 1 : (v == 1) ? 2 : 0; }
 /* end pro try core */
 // FPS lock: the most frames the game makes itself (the plugin's pace_policy.h, the same steps and default). 60 comes first
 // (index 0 = default everywhere here), so the row counts up from 20 and goes round as the other rows do.
-#define DEV_LOCKS 9
-static const int k_dev_locks[DEV_LOCKS] = { 60, 20, 25, 30, 35, 40, 45, 50, 55 };
+// 120 is the last one: as fast as the display, at 100 / 120 Hz only.
+#define DEV_LOCKS 10
+static const int k_dev_locks[DEV_LOCKS] = { 60, 20, 25, 30, 35, 40, 45, 50, 55, 120 };
 // The lock a config file means (parse_ini_file_ex of the plugin): before the key lock_rule 0 was "unlocked" and 30 the default that
 // every saved file carried, chosen or not.
 static int lock_from_ini(const char *t)
 {
     int v = ini_int(t, "fps_lock", 60);
+    if (v == 120) return v;
     if (v <= 0 || v > 60 || (v == 30 && !ini_int(t, "lock_rule", 0))) return 60;
     return v < 20 ? 20 : v;
 }
 static int lock_to_dev(int lk)   // a value between two steps: the next one
 {
     int i = (lk + 4) / 5 - 3;
-    return i >= 1 && i < DEV_LOCKS ? i : 0;
+    return lk == 120 ? LOCK_FREE : i >= 1 && i < LOCK_FREE ? i : 0;
 }
 // Finds key in t; for "inert" / "inert:", ignores matches on "options effective:" lines unless framegen itself is inert.
 static const char *strstr_trace_key(const char *t, const char *key)

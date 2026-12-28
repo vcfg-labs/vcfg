@@ -99,7 +99,7 @@ int main(int argc, char **argv)
 # opt_status.h opt_fg and the plugin's inert texts -> the word
 WHY = {
     "flip count": "counts", "60 fps game, set 120 Hz first": "native60", "60 fps game: set 120 Hz": "native60", "60 fps game": "native60",
-    "not needed, the game makes 60": "native60", "crashed again: RETRY in the app": "crashed", "crashed before, play on a minute": "crashed",
+    "not needed, the game makes 60": "native60", "not needed, the game makes 120": "native60", "not needed, the game makes 100": "native60", "looking at the game's own rate": "starting", "crashed again: RETRY in the app": "crashed", "crashed before, play on a minute": "crashed",
     "failed twice, restart to try again": "crashed", "restart the game to use it": "restart", "starts in about 10 seconds": "starting", "starting": "starting",
     "stopped, restart the game": "stopped", "crisis": "memory", "native: memory crisis": "memory", "paused, own fps under 25": "slow",
     "paused, no GPU time for a picture": "gpu", "paused, the game alone shows more": "alone", "paused, the GPU is full here": "gpu",

@@ -68,6 +68,16 @@ int main(void)
     c.fps_lock = 33; menu_adjust_row(&c, OPT_ROW_LOCK, 1); ASSERT(c.fps_lock == 35);
     c.fps_lock = 33; menu_adjust_row(&c, OPT_ROW_LOCK, -1); ASSERT(c.fps_lock == 30);
     printf("1 row: 20..60 in steps of 5, the ends stay\n");
+    /* 120 is one step above 60, and there only with an output of 100 / 120 Hz, or one that is to be */
+    for (int k = 0; k < 4; k++) {
+        const int hz = k & 1 ? 120 : 100; c.target_hz = k < 2 ? hz : 60; g_out_hz = k < 2 ? 60 : hz; c.fps_lock = 55;
+        menu_adjust_row(&c, OPT_ROW_LOCK, 1); ASSERT(c.fps_lock == 60); menu_adjust_row(&c, OPT_ROW_LOCK, 1); ASSERT(c.fps_lock == 120);
+        menu_adjust_row(&c, OPT_ROW_LOCK, 1); ASSERT(c.fps_lock == 120); menu_adjust_row(&c, OPT_ROW_LOCK, -1); ASSERT(c.fps_lock == 60);
+    }
+    c.target_hz = g_out_hz = 60; c.fps_lock = 120;                      /* chosen, then back to 60 Hz: the row shows 60 and goes on from there, the choice stays */
+    ASSERT(fps_lock_shown(120, 0) == 60 && fps_lock_shown(120, 1) == 120 && fps_lock_shown(45, 0) == 45 && fps_lock_shown(45, 1) == 45);
+    menu_adjust_row(&c, OPT_ROW_LOCK, 1); ASSERT(c.fps_lock == 120); menu_adjust_row(&c, OPT_ROW_LOCK, -1); ASSERT(c.fps_lock == 55);
+    printf("1b 120: behind 60 at 100 / 120 Hz, nowhere else\n");
     /* files */
     ASSERT(file("framegen = 1\n") == 60 && file("fps_lock = 0\n") == 60 && file("fps_lock = 30\n") == 60 && file("fps_lock = 20\n") == 20 && file("fps_lock = 60\n") == 60);
     ASSERT(file("fps_lock=30\nlock_rule=1\n") == 30 && file("lock_rule = 1\nfps_lock = 30\n") == 30 && file("fps_lock=0\nlock_rule=1\n") == 60);
@@ -76,6 +86,8 @@ int main(void)
         char b[96] = ""; snprintf(b, sizeof(b), @SAVED_LOCK@ @SAVED_RULE@, v); ASSERT(file(b) == v);
         snprintf(b, sizeof(b), "post_mid=0\n" @LAUNCHER_LOCK@ "tile_idx=-1\n", v); ASSERT(file(b) == v);
     }
+    ASSERT(file("fps_lock=120\nlock_rule=1\n") == 120 && file("fps_lock = 120\n") == 120 && file("fps_lock=119\nlock_rule=1\n") == 60 && file("fps_lock=100\nlock_rule=1\n") == 60 && file("fps_lock=240\n") == 60);
+    { char b[96] = ""; snprintf(b, sizeof(b), @SAVED_LOCK@ @SAVED_RULE@, 120); ASSERT(file(b) == 120); }
     cfg_defaults(&c); c.fps_lock = 45; input = "preset=0\n"; parse_ini_file("title", &c, 0); ASSERT(c.fps_lock == 45);   /* no key: the general file's stays */
     printf("2 files: an old 30 or 0 is the default, 20 stays, today's are read as they are\n");
     /* a game that makes 60 by itself, 60 Hz output, from the start */
@@ -85,6 +97,16 @@ int main(void)
         put(lock, route); g_fg_off = 1; g_cfg.framegen = 0; lock60_sync(); frame120(59.9, 100); ASSERT(!wants());   /* FG off: only the cap */
         put(lock, route); g_mbuf_state = -1; lock60_sync(); frame120(59.9, 100); ASSERT(g_detected_60fps == 1 && wants() == !route + (route && lock < 60));
     }
+    /* 120: what the plugin goes by is 60 at 60 Hz, and in a game that asked VideoOut for 30 while "Unlock FPS" is off */
+    for (int hz = 60; hz <= 120; hz += 20) for (int rate = -1; rate <= 2; rate++) for (int un = 0; un < 2; un++) for (int lock = 20; lock <= 120; lock += lock == 60 ? 60 : 5) {
+        put(lock, 1); g_out_hz = hz; g_game_flip_rate = rate; g_cfg.uncap_auto = un;
+        ASSERT(player_lock() == (lock < 120 ? lock : hz >= 100 && (rate < 1 || un) ? 120 : 60));
+    }
+    g_game_flip_rate = 0; g_cfg.uncap_auto = 0;
+    for (int route = 0; route < 2; route++) {                            /* so a native 60 at 60 Hz is what it is with 60 */
+        put(120, route); lock60_sync(); frame120(59.9, 100); lock60_sync(); ASSERT(wants() == !route && g_cfg.fps_lock == 120 && !g_lock_late);
+    }
+    put(60, 1); frame120(59.9, 100); set(120); ASSERT(!wants() && g_detected_60fps); set(45); ASSERT(wants()); set(120); ASSERT(!wants() && g_detected_60fps);
     printf("3 a native 60 at 60 Hz: pairs with a lock below 60 or a path chosen by hand, today's native 60 otherwise\n");
     /* live, the canvas still set up: 60 -> 45 -> 60 */
     put(60, 1); frame120(59.9, 100); lock60_sync(); ASSERT(!wants() && !strcmp(g_inert_reason, "60FPS NATIVE (FG OFF)"));
@@ -123,6 +145,14 @@ int main(void)
         g_hz_confirm_until = 0; g_t_quiet = 1; if (!g_late60_req) continue;
         g_late60_req = 0; for (int i = 0; i < 99; i++) lock60_sync(); ASSERT(!g_late60_req);                            /* once */
         COME(); lock60_sync(); ASSERT(wants()); g_out_hz = g_cfg.target_hz = 60; lock60_sync(); ASSERT(wants() == (c == 5)); set(60); ASSERT(!wants() && g_detected_60fps);
+    }
+    /* with 120 nothing holds that game at 60 any more: the start comes for one that is slower than the display, whatever it makes, and not for one that makes its rate */
+    for (int c = 0; c < 6; c++) {
+        static const uint32_t own[6] = { 599, 900, 1010, 1030, 1190, 300 };
+        put(120, 1); frame120(59.9, 100); g_inject_on = 0; g_mbuf_state = 0; g_detected_60fps = 1; g_ladder_native60 = 1; g_t_late_ok = 1; g_late60_done = g_late60_req = 0; strcpy(g_inert_reason, "INERT: SAFE 60FPS NATIVE");
+        g_out_hz = g_cfg.target_hz = 120; g_osd_real_fps_x10 = own[c]; for (int i = 0; i < 40; i++) lock60_sync();
+        ASSERT(g_late60_req == (c < 3) && !g_lock_late);
+        set(60); g_late60_done = g_late60_req = 0; for (int i = 0; i < 40; i++) lock60_sync(); ASSERT(g_late60_req == (c == 0));   /* 60: as it was */
     }
     printf("5b the late start: again after the game has gone quiet, the way back to 60, the output at 120 Hz\n");
     /* Force FG over a lock, and off again */
@@ -165,6 +195,17 @@ int main(void)
         char d[64]; if (own < lock) { snprintf(d, sizeof(d), "%d now: %d Hz with x%d", own, hz[h], m); ASSERT(!strcmp(d, t.why)); }
         if (opt_row_detail(d, sizeof(d), OPT_ROW_LOCK, t)) ASSERT(strlen(d) <= 38);
     }
+    /* 120: what counts now, and what it can do to a game */
+    static const struct { int out, target, fg, mult, asks30, full, st; const char *why; } t120[] = {
+        { 120, 120, 0, 2, 0, 0, OPT_ACTIVE, "no limit. Too fast? Set 60" }, { 100, 100, 0, 2, 0, 0, OPT_ACTIVE, "no limit. Too fast? Set 60" },
+        { 120, 120, 1, 2, 0, 0, OPT_LIMITED, "60 now: 120 Hz with x2" }, { 120, 120, 1, 3, 0, 0, OPT_LIMITED, "40 now: 120 Hz with x3" }, { 100, 100, 1, 2, 0, 0, OPT_LIMITED, "50 now: 100 Hz with x2" },
+        { 120, 120, 1, 2, 0, 1, OPT_ACTIVE, "no limit. Too fast? Set 60" }, { 120, 120, 0, 2, 1, 0, OPT_LIMITED, "60 here: needs Unlock FPS" },
+        { 60, 120, 0, 2, 0, 0, OPT_READY, "60 now, the output is 60 Hz" }, { 60, 120, 1, 2, 0, 0, OPT_LIMITED, "30 now: 60 Hz with x2" }, { 60, 60, 0, 2, 0, 0, OPT_OFF, "" }, { 60, 60, 1, 2, 0, 0, OPT_LIMITED, "30 now: 60 Hz with x2" } };
+    for (int i = 0; i < 11; i++) {
+        OptState s; fg_on(&s); s.framegen = t120[i].fg; s.out_hz = t120[i].out; s.target_hz = t120[i].target; s.eff_mult = t120[i].mult; s.fps_lock = 120; s.canvas_mode = 1; s.asks30 = t120[i].asks30; s.full = t120[i].full;
+        const OptStat t = opt_lock(&s); char d[64]; ASSERT(t.st == t120[i].st && !strcmp(t.why, t120[i].why));
+        ASSERT(!opt_row_detail(d, sizeof(d), OPT_ROW_LOCK, t) || strlen(d) <= 38);
+    }
     OptState s; fg_on(&s); s.fps_lock = 45; s.lock_late = 1; ASSERT(atoi(opt_lock(&s).why) == 30 && opt_fg(&s).st == OPT_READY);
     /* the last start stopped under the lock: this one runs without it, and the row says so and what brings it back */
     fg_on(&s); s.fps_lock = 45; s.lock_off = 1; ASSERT(opt_lock(&s).st == OPT_INERT && strstr(opt_lock(&s).why, "RETRY")); s.fps_lock = 60; ASSERT(opt_lock(&s).st != OPT_INERT);
@@ -183,25 +224,35 @@ LAUNCH = r"""
 #include <stdlib.h>
 #include <string.h>
 #define CHECK(c) do { if (!(c)) { printf("FAIL launcher line %d: %s\n", __LINE__, #c); return 1; } } while (0)
+#define LOCK_FREE 9
 typedef struct { int fps_lock; } DevCfg;
-static void step(int *v, int dir, int lo, int hi, int wrap) { *v += dir; if (*v < lo) *v = wrap ? hi : lo; if (*v > hi) *v = wrap ? lo : hi; }
+typedef struct { int target_hz; } Settings;
 @FUNCS@
 int main(void)
 {
     static const struct { const char *t; int v; } f[] = { { "", 60 }, { "fps_lock=30\n", 60 }, { "fps_lock = 0\n", 60 }, { "fps_lock=20\n", 20 }, { "fps_lock=60\n", 60 },
-        { "fps_lock=30\nlock_rule=1\n", 30 }, { "lock_rule = 1\nfps_lock = 45\n", 45 }, { "fps_lock=99\nlock_rule=1\n", 60 }, { "fps_lock=5\nlock_rule=1\n", 20 } };
-    for (int i = 0; i < 9; i++) CHECK(lock_from_ini(f[i].t) == f[i].v);
-    CHECK(DEV_LOCKS == 9 && k_dev_locks[0] == 60);
+        { "fps_lock=30\nlock_rule=1\n", 30 }, { "lock_rule = 1\nfps_lock = 45\n", 45 }, { "fps_lock=99\nlock_rule=1\n", 60 }, { "fps_lock=5\nlock_rule=1\n", 20 },
+        { "fps_lock=120\nlock_rule=1\n", 120 }, { "fps_lock=121\nlock_rule=1\n", 60 } };
+    for (int i = 0; i < 11; i++) CHECK(lock_from_ini(f[i].t) == f[i].v);
+    CHECK(DEV_LOCKS == 10 && k_dev_locks[0] == 60 && k_dev_locks[LOCK_FREE] == 120 && lock_to_dev(120) == LOCK_FREE && !strcmp(fps_lock_name(LOCK_FREE), "120 FPS"));
     DevCfg d; memset(&d, 0, sizeof(d));
     int seen = 0, was = 0;
-    for (int i = 0; i < DEV_LOCKS; i++) {
-        int v = k_dev_locks[d.fps_lock]; char want[16];
+    for (int i = 0; i < DEV_LOCKS - 1; i++) {   /* an output of 60 Hz: the nine of before */
+        const int hfr = 0; int v = k_dev_locks[d.fps_lock]; char want[16];
         seen |= 1 << (v / 5); CHECK(i == 0 ? v == 60 : v == was + 5 || (was == 60 && v == 20)); was = v;
         CHECK(lock_to_dev(v) == d.fps_lock && lock_to_dev(v - 3 < 20 ? 20 : v - 3) == (v == 20 ? 1 : d.fps_lock));
         sprintf(want, "%d FPS", v); CHECK(!strcmp(want, fps_lock_name(d.fps_lock)));
         @STEP@
     }
     CHECK(d.fps_lock == 0 && seen == 0x1FF0);
+    for (int dir = 1; dir >= -1; dir -= 2) {   /* 100 / 120 Hz: 120 lies between 60 and 20, both ways round */
+        const int up[10] = { 60, 120, 20, 25, 30, 35, 40, 45, 50, 55 };
+        d.fps_lock = 0;
+        for (int i = 0; i < 20; i++) { CHECK(k_dev_locks[d.fps_lock] == up[(dir * i + 20) % 10]); lock_step(&d.fps_lock, dir, 1); }
+    }
+    Settings s60 = { 60 }, s100 = { 100 };     /* chosen, and the output back at 60 Hz: shown as 60, and the row goes on from there */
+    CHECK(lock_shown(LOCK_FREE, &s60) == 0 && lock_shown(LOCK_FREE, &s100) == LOCK_FREE && lock_shown(5, &s60) == 5);
+    d.fps_lock = LOCK_FREE; lock_step(&d.fps_lock, 1, 0); CHECK(k_dev_locks[d.fps_lock] == 20); d.fps_lock = LOCK_FREE; lock_step(&d.fps_lock, -1, 0); CHECK(k_dev_locks[d.fps_lock] == 55);
     return 0;
 }
 """
@@ -259,11 +310,12 @@ def run_rules(name: str, text: str, headers: dict) -> tuple[int, str]:
 def launcher() -> None:
     m, a = LAUNCHER
     cut = lambda s, x, y: s[s.index(x):s.index(y, s.index(x))]          # noqa: E731
-    f = "\n".join(cut(*x) for x in ((m, "static int ini_int(", "\nstatic void ini_str("), (m, "#define DEV_LOCKS 9", "// The lock a config file means"),
-                                    (m, "static int lock_from_ini(", "// Finds key in t;"), (a, "static const char *fps_lock_name(", "// ---- header: logo plate")))
-    st = re.search(r"step\(&g->dev\.fps_lock, dir, 0, 8, 1\);", a)
+    f = "\n".join(cut(*x) for x in ((m, "static int ini_int(", "\nstatic void ini_str("), (m, "#define DEV_LOCKS 10", "// The lock a config file means"),
+                                    (m, "static int lock_from_ini(", "// Finds key in t;"), (a, "static const char *fps_lock_name(", "// ---- header: logo plate"),
+                                    (a, "static void lock_step(", "// Rows 11..17: the game's own.")))
+    st = re.search(r"lock_step\(&g->dev\.fps_lock, dir, g->s\.target_hz >= 100\);", a)
     assert st, "the row of the launcher"
-    rc, out = clang("launcher", LAUNCH.replace("@FUNCS@", f).replace("@STEP@", st[0].replace("g->dev.", "d.").replace("dir", "1")), [])
+    rc, out = clang("launcher", LAUNCH.replace("@FUNCS@", f).replace("@STEP@", st[0].replace("g->dev.", "d.").replace("dir", "1").replace("g->s.target_hz >= 100", "hfr")), [])
     assert rc == 0, out
     assert "g->dev.fps_lock = lock_to_dev(lock_from_ini(s));" in m
     save = m[m.index("int lk = (g->opt.changed & OPTB_LOCK)"):][:300]
@@ -364,6 +416,13 @@ M = [   # broken copies: (name, file, what, instead)
     ("taken under force", "main.c", "    if (was && !on && !fg_forced() && native60_take())", "    if (was && !on && (g_forcefg_seen = g_forcefg_seen ? g_forcefg_seen : 1u, g_detected_60fps = 1))"),
     ("blocks do not count", "main.c", "    if ((player_lock() >= FPS_LOCK_MAX && !free60_want()) || !forcefg_free()) return 0;", "    if (player_lock() >= FPS_LOCK_MAX && !free60_want()) return 0;"),
     ("the off verdict comes and goes", "main.c", "    if (!g_cfg.force_fg && (plk <= 0 || plk >= FPS_LOCK_MAX))", "    if (!g_cfg.force_fg)"),
+    ("120 in a file is 60", "main.c", "raw_lock == 120 ? 120 : ", ""),
+    ("120 at 60 Hz too", "main.c", "(__atomic_load_n(&g_out_hz, __ATOMIC_RELAXED) < 100 || (g_game_flip_rate >= 1 && !g_cfg.uncap_auto))) lock = FPS_LOCK_MAX;", "(g_game_flip_rate >= 1 && !g_cfg.uncap_auto)) lock = FPS_LOCK_MAX;"),
+    ("a game of 30 at 120", "main.c", " || (g_game_flip_rate >= 1 && !g_cfg.uncap_auto))) lock = FPS_LOCK_MAX;", ")) lock = FPS_LOCK_MAX;"),
+    ("no late start above 75", "main.c", "own <= most ? fast + 1 : 0;", "own <= 750u ? fast + 1 : 0;"),
+    ("a late start for a game that needs none", "main.c", "own <= most ? fast + 1 : 0;", "own <= (most > 750u ? 9999u : most) ? fast + 1 : 0;"),
+    ("the row offers 120 at 60 Hz", "pace_policy.h", "return hfr ? FPS_LOCK_FREE : v;", "return FPS_LOCK_FREE;"),
+    ("no word about the speed", "opt_status.h", "    if (lock > FPS_LOCK_MAX) return opt_stat(OPT_ACTIVE, \"no limit. Too fast? Set 60\");\n", ""),
     ("an old 30 is a choice", "main.c", "(raw_lock == 30 && !lock_rule)", "0"),
     ("a new 30 is not", "main.c", "(raw_lock == 30 && !lock_rule)", "raw_lock == 30"),
     ("the refusal is a safety block", "main.c", "int late = can && player_lock() < FPS_LOCK_MAX &&", "int late = can && on &&"),

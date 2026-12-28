@@ -29,6 +29,7 @@ typedef struct {
     uint32_t fails;              // smaller multipliers in a row that did not last
     uint32_t est_us, lim_us;     // time per frame expected when the last one was tried; at most this ends the pause early
     uint32_t from_us;            // the pair's length before that try
+    uint32_t alone_us;           // the time per frame the game would need without generated frames, smoothed (full_rate.h goes by it, nothing here does)
     uint64_t t, up_t;            // the last change; the last change to a smaller one, 0 = it has lasted
 } AutoMult;
 typedef struct {
@@ -46,10 +47,18 @@ static inline void am_look_again(AutoMult *a) { a->n = a->sum_us = a->own_sum = 
 static inline void am_go(AutoMult *a, uint32_t mult, uint64_t now) { a->mult = mult; a->late = a->calm = a->room = a->ask = 0u; a->t = now; am_look_again(a); }
 static inline uint32_t am_pause_us(const AutoMult *a) { return a->fails ? AM_TRY_US << (a->fails - 1u) : AM_FIRST_US; }
 
+// The game's own part, or its GPU work without the canvas and its waits, whichever is longer. Under x2 a game that makes 120 alone shows 5.8 to 7.8 ms there
+// (console). One that waits for its GPU work before the next frame shows more than it needs, above all at x3 / x4: it is taken for slower than it is.
+static inline void am_alone(AutoMult *a, const AutoIn *in)
+{
+    const uint32_t less = in->canvas_us + in->wait_us, gpu = in->gpu_us > less ? in->gpu_us - less : 0u, us = in->own_us > gpu ? in->own_us : gpu;
+    a->alone_us = a->alone_us ? (a->alone_us * 15u + us + 8u) / 16u : us;
+}
 // One real frame with a pair. picked: only watch. Returns 1 when a->mult changed.
 static inline int auto_mult_step(AutoMult *a, const AutoIn *in, int picked)
 {
     uint32_t run = in->run < 2u ? 2u : in->run > 4u ? 4u : in->run, max = in->max < 2u ? 2u : in->max > 4u ? 4u : in->max;
+    if (in->dt_us <= 100000u) am_alone(a, in);
     if (!a->mult || picked) a->mult = run;
     if (a->mult > max) a->mult = max;                                    // the output went from 120 to 100 Hz
     if (!picked && a->mult < in->least && a->mult < max) { am_go(a, in->least < max ? in->least : max, in->now_us); return 1; }   // known, not found out

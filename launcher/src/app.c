@@ -65,9 +65,10 @@ static const char *corner_name(int ov)
 }
 static const char *fps_lock_name(int v)
 {
-    static const char *n[9] = { "60 FPS", "20 FPS", "25 FPS", "30 FPS", "35 FPS", "40 FPS", "45 FPS", "50 FPS", "55 FPS" };   // k_dev_locks
-    return (v >= 0 && v <= 8) ? n[v] : n[0];
+    static const char *n[LOCK_FREE + 1] = { "60 FPS", "20 FPS", "25 FPS", "30 FPS", "35 FPS", "40 FPS", "45 FPS", "50 FPS", "55 FPS", "120 FPS" };   // k_dev_locks
+    return (v >= 0 && v <= LOCK_FREE) ? n[v] : n[0];
 }
+static int lock_shown(int v, const Settings *s) { return v == LOCK_FREE && s->target_hz < 100 ? 0 : v; }   // 120 is 60 there, and it stays chosen for 100 / 120 Hz
 // ---- header: logo plate, subtitle, tabs ----
 static int draw_header(Canvas *c, App *a)
 {
@@ -400,7 +401,7 @@ static const char *rscale_name(int v)   // opt_status.h opt_render_name
     static const char *n[5] = { "OFF", "QUALITY", "BALANCED", "PERFORMANCE", "ULTRA PERF." };
     return (v >= 0 && v <= 4) ? n[v] : n[0];
 }
-static int opt_works_alone(const Game *g) { return g->opt.rscale > 0 || g->opt.uncap || g->dev.fps_lock > 0; }   // these act with FG off too
+static int opt_works_alone(const Game *g) { return g->opt.rscale > 0 || g->opt.uncap || (g->dev.fps_lock > 0 && g->dev.fps_lock != LOCK_FREE); }   // these act with FG off too; 120 FPS takes no lock of ours, the output rate loads the plugin
 // Visible rows into r; ids[i] = the row number of r[i]. g: the game of the panel, 0 in the defaults.
 static int settings_rows(const App *a, Settings *s, const Game *g, int lock20, Row *r, int *ids)
 {
@@ -418,7 +419,7 @@ static int settings_rows(const App *a, Settings *s, const Game *g, int lock20, R
     all[9] = (Row){ "Multiplier", "", 0, 0 }; cat(all[9].value, mult_name(s->fg_mult));
     if (g) {
         const GameOpt *o = &g->opt;
-        all[11] = (Row){ "FPS lock", "", 0, 0 }; cat(all[11].value, fps_lock_name(g->dev.fps_lock));
+        all[11] = (Row){ "FPS lock", "", 0, 0 }; cat(all[11].value, fps_lock_name(lock_shown(g->dev.fps_lock, s)));
         all[12] = (Row){ "Upscaling", "", 0, 0 }; cat(all[12].value, rscale_name(o->rscale));
         all[13] = (Row){ "Upscale filter", "", 0, 0 }; cat(all[13].value, o->ups ? "SHARP" : "SOFT");
         all[14] = (Row){ "Unlock FPS", "", 1, o->uncap }; cat(all[14].value, o->uncap ? "ON" : "OFF");
@@ -450,7 +451,7 @@ static const char *settings_row_guide(int row)
     case 7: return "FG MODE: QUALITY = big neural network, best picture. PERFORMANCE = light, less GPU load. It takes over by itself where QUALITY cannot run.";
     case 8: return "REFRESH RATE: 60, 100 or 120 Hz HDMI output. Applied in game only (15 s auto-revert if unsupported).";
     case 9: return "MULTIPLIER: X2 (60), X3 (90/100), X4 (120 FPS) or AUTO. X3 and X4 always run in FG mode QUALITY.";
-    case 11: return "FPS LOCK: the most frames the game may make itself. 60 = no lock. Works with FG off too.";
+    case 11: return "FPS LOCK: the most frames the game may make itself, FG on or off. 120 (100 / 120 Hz only) = no limit. Game too fast? Set 60, or 60 Hz.";
     case 12: return "UPSCALING: the game draws a smaller picture, it is enlarged to full size, like DLSS or FSR on PC. More real FPS. From the next game start.";
     case 13: return "UPSCALE FILTER: how Upscaling fills the screen. SHARP = more detail, SOFT = without it.";
     case 14: return "UNLOCK FPS: a game that holds itself at 30 may run faster, with FG on or off. From the next game start.";
@@ -1014,12 +1015,19 @@ static void change(Settings *s, int row, int dir)
     }
     }
 }
+// The FPS lock counts up from 20, and 120 comes behind 60 when the game gets 100 / 120 Hz
+static void lock_step(int *v, int dir, int hfr)
+{
+    int n = hfr ? LOCK_FREE + 1 : LOCK_FREE, at = *v == LOCK_FREE && hfr ? LOCK_FREE : *v >= 1 && *v < LOCK_FREE ? *v - 1 : LOCK_FREE - 1;   // 0..7 = 20..55, 8 = 60, 9 = 120
+    at = (at + dir + n) % n;
+    *v = at == LOCK_FREE ? LOCK_FREE : at == LOCK_FREE - 1 ? 0 : at + 1;
+}
 // Rows 11..17: the game's own. With FG off the plugin is mapped as long as one of the rows that work without it is set.
 static void change_opt(Game *g, int row, int dir)
 {
     GameOpt *o = &g->opt;
     switch (row) {
-    case 11: step(&g->dev.fps_lock, dir, 0, 8, 1); o->changed |= OPTB_LOCK; break;
+    case 11: lock_step(&g->dev.fps_lock, dir, g->s.target_hz >= 100); o->changed |= OPTB_LOCK; break;
     case 12: step(&o->rscale, dir, 0, 4, 1); o->changed |= OPTB_RSCALE; break;
     case 13: o->ups = !o->ups; o->changed |= OPTB_UPS; break;
     case 14: o->uncap = !o->uncap; o->changed |= OPTB_UNCAP; break;
