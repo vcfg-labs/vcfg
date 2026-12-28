@@ -114,7 +114,7 @@ static struct { ArenaPlace p; uint64_t buf[8]; volatile uint64_t hit; volatile i
 static int arena_on(void)
 {
     char t[16];
-    return flag_fd_text(sceKernelOpen(LOG_DIR "/tail_arena", 0, 0), t, sizeof(t)) ? t[0] != '0' : VCFG_IS_BETA;
+    return flag_fd_text(sceKernelOpen(LOG_DIR "/tail_arena", 0, 0), t, sizeof(t)) ? t[0] != '0' : beta_default("tail_arena");
 }
 typedef struct { uint32_t free, looked; uint64_t first; } ArenaSeen;   // first: the first page that is not 0
 static void arena_pages(uint64_t at, uint64_t len, uint32_t step, ArenaSeen *s)

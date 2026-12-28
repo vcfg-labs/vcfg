@@ -79,10 +79,20 @@ static const char *spare_walk(SpMap *m, int type, int past_pool);
 static int spare_free(uint64_t at, uint64_t need);
 static int spare_clear(void) { return __atomic_load_n(&g_unmapped.near, __ATOMIC_SEQ_CST) == __atomic_load_n(&g_unmapped.clear, __ATOMIC_SEQ_CST); }
 
+static void spare_lost_path(char *p, size_t n) { snprintf(p, n, LOG_DIR "/spare-%s.lost", g_title_id); }
 static int spare_on(void)
 {
-    char t[16];
-    return flag_fd_text(sceKernelOpen(LOG_DIR "/spare", 0, 0), t, sizeof(t)) ? t[0] != '0' : VCFG_IS_BETA;
+    char p[64], t[96];
+    if (!(flag_fd_text(sceKernelOpen(LOG_DIR "/spare", 0, 0), t, sizeof(t)) ? t[0] != '0' : beta_default("spare"))) return 0;
+    spare_lost_path(p, sizeof(p));
+    return !(flag_fd_text(sceKernelOpen(p, 0, 0), t, sizeof(t)) && mark_holds(t, VCFG_TRACE_VERSION));
+}
+static void spare_lost(const char *why)   // not again in this version. Also called by the crash handler: no lock, no log
+{
+    char p[64], t[128];
+    spare_lost_path(p, sizeof(p));
+    const int n = snprintf(t, sizeof(t), "%.60s v=%s\n", why, VCFG_TRACE_VERSION), fd = sceKernelOpen(p, 0x601, 0666);
+    if (fd >= 0) { sceKernelWrite(fd, t, (size_t)n); sceKernelClose(fd); }
 }
 
 // Up while a set-up or a RegisterBuffers call of the title is running: the piece, the slot and g_ext_va belong together only afterwards,
@@ -223,6 +233,12 @@ static int sp_quiet(void)
     return 1;
 }
 static int spare_used(void) { return __atomic_load_n(&g_unmapped.va, __ATOMIC_ACQUIRE) != 0; }   // mids_live.h
+static int spare_crashed(void)   // the crash handler: our picture lay in the title's memory, or a call of the title came too late for it
+{
+    if (!spare_used() && !g_unmapped.late && !g_unmapped.lates) return 0;
+    spare_lost("a session with it crashed");
+    return 1;
+}
 // Around the submit of a frame that writes to our picture: 0 = the title has come near it since the frame was built.
 static int spare_enter(void)
 {
@@ -282,8 +298,11 @@ static void spare_io(void)
         g_unmapped.told = g_unmapped.tries = 0;
         return;
     }
-    if (__atomic_exchange_n(&g_unmapped.late, 0u, __ATOMIC_RELAXED) && g_unmapped.lates++ < 20u) SP_SAY("SPARE: our picture was still mapped after %u ms (sending %u, GPU done %d, unregister 0x%08x), the title's call went on",
+    if (__atomic_exchange_n(&g_unmapped.late, 0u, __ATOMIC_RELAXED)) {
+        if (!g_unmapped.lates) spare_lost("a call of the title found our picture still mapped");
+        if (g_unmapped.lates++ < 20u) SP_SAY("SPARE: our picture was still mapped after %u ms (sending %u, GPU done %d, unregister 0x%08x), the title's call went on",
         (unsigned)(SP_GPU_US / 1000u), g_unmapped.in, fg_gpu_done(), (unsigned)g_unmapped.rc);
+    }
     const uint64_t now = sceKernelGetProcessTime();
     if (!g_unmapped.told) {
         g_unmapped.told = 1;

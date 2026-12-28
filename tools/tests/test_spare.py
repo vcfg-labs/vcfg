@@ -27,7 +27,8 @@ T = r"""
 #include <stdlib.h>
 #include <sys/types.h>
 #define LOG_DIR "/d"
-#define VCFG_IS_BETA is_beta
+#define off_t int64_t   /* 32 bits on Windows */
+#define VCFG_TRACE_VERSION "2.38-beta5"
 #define MPP_WALK_MAX 20000u
 #define STAGE(...) snprintf(logt, sizeof(logt), __VA_ARGS__)
 static char said[4096];
@@ -55,8 +56,13 @@ typedef int32_t (*MppStatsFn)(MppStats *, size_t);
 typedef struct { uint64_t s, e; int v; } R;          // allocations: v = type; mappings: v = pooled
 static R al[8], mp[8]; static int nal, nmp, dmq_rc, vq_rc, stats_blocks;
 #define VA 0x240000000ull
-static int sceKernelOpen(const char *p, int f, int m) { return flag ? 3 : -1; }
-static int flag_fd_text(int fd, char *t, size_t c) { if (fd < 0) return 0; strcpy(t, flag == 1 ? "0" : "1"); return 1; }
+static int beta_default(const char *n) { (void)n; return is_beta; }
+static char lost[128]; static const char g_title_id[] = "CUSA00001";
+static int sceKernelOpen(const char *p, int f, int m) { return !strcmp(p, "/d/spare-CUSA00001.lost") ? (f || lost[0] ? 5 : -1) : flag ? 3 : -1; }
+static long sceKernelWrite(int fd, const void *b, size_t n) { if (fd == 5 && n < sizeof(lost)) { memcpy(lost, b, n); lost[n] = 0; } return (long)n; }
+static int sceKernelClose(int fd) { return 0; }
+static int mark_holds(const char *t, const char *v) { const char *p = strstr(t, " v="); return p && !strncmp(p + 3, v, strlen(v)); }
+static int flag_fd_text(int fd, char *t, size_t c) { if (fd < 0) return 0; strcpy(t, fd == 5 ? lost : flag == 1 ? "0" : "1"); return 1; }
 static uint64_t sceKernelGetProcessTime(void) { return now_us; }
 static void spare_left(void); static uint64_t leave_at, busy_at;
 static uint64_t call_at; static void call_lands(void);
@@ -141,7 +147,7 @@ static int frame(void)       // one flip: 1 = a generated frame was sent
 }
 static void reset(void)      // frame 120 of CUSA08308
 {
-    memset(&g_unmapped, 0, sizeof(g_unmapped)); g_sp_busy = 0; unmaps = waits = regs = unregs = unreg_rc = reg_rc = moved = shown = ebusy = gpu_busy = 0; ours_va = 0; g_ext_attr_slot = -1; g_mbuf_state = 0; map_rc = hit_in_map = flag = dmq_rc = vq_rc = stats_blocks = 0; is_beta = 1;
+    memset(&g_unmapped, 0, sizeof(g_unmapped)); g_sp_busy = 0; lost[0] = 0; unmaps = waits = regs = unregs = unreg_rc = reg_rc = moved = shown = ebusy = gpu_busy = 0; ours_va = 0; g_ext_attr_slot = -1; g_mbuf_state = 0; map_rc = hit_in_map = flag = dmq_rc = vq_rc = stats_blocks = 0; is_beta = 1;
     nal = 3; al[0] = (R){ 0, 0x67c80000, 0 }; al[1] = (R){ 0x67d00000, 0x6be00000, 3 }; al[2] = (R){ 0x6be64000, 0x167c90000, 3 };
     nmp = 4; mp[0] = (R){ 0, 0x21880000, 0 }; mp[1] = (R){ 0x67d00000, 0x6be00000, 0 }; mp[2] = (R){ 0x6be64000, 0xc60e0000, 0 }; mp[3] = (R){ 0x167c80000, 0x167c90000, 0 };
 }
@@ -213,7 +219,7 @@ int main(void)
     CHECK(spare_enter()); t0 = now_us;                                 // one that never gets out: waited for once, not per call, and never unmapped
     unmaps = 0; for (int i = 0; i < 50; i++) spare_game_mem(mapped_at, 0x4000, 0);
     CHECK(now_us < t0 + SP_GPU_US + 5000 && !unmaps && g_unmapped.late); spare_left();
-    logt[0] = 0; spare_io(); CHECK(!g_unmapped.late && g_unmapped.told);
+    logt[0] = 0; spare_io(); CHECK(!g_unmapped.late && g_unmapped.told && strstr(lost, "still mapped v=2.38-beta5"));
     now_us += SP_DRAIN_US; CHECK(!frame() && unmaps == 1);             // the next flip gives it back
     now_us += 90000000; spare_io(); spare_io(); CHECK(frame());
 
@@ -295,6 +301,12 @@ int main(void)
     for (int i = 0; i < 30; i++) { now_us += 90000000; spare_io(); }
     CHECK(g_unmapped.gone && g_unmapped.tries == SP_TRIES && strstr(said, "could not be mapped 8 times")); map_rc = 0;
     reset(); set_up(); CHECK(spare_used()); g_unmapped.near_us = now_us + 5; sp_lock(); CHECK(sp_give() && !g_unmapped.gave_us); sp_unlock();
+    /* a crash with our picture in the title's memory, or after a call that came too late: not again in this version */
+    lost[0] = 0; reset(); CHECK(!spare_crashed() && !lost[0]); set_up(); CHECK(spare_used() && spare_crashed() && strstr(lost, "crashed v=2.38-beta5"));
+    reset(); strcpy(lost, "a session with it crashed v=2.38-beta5\n"); CHECK(!spare_on() && !spare_find(ONE)); flag = 2; CHECK(!spare_on()); flag = 0;
+    strcpy(lost, "a session with it crashed v=2.38-beta4\n"); CHECK(spare_on());
+    lost[0] = 0; reset(); g_unmapped.late = 1; CHECK(spare_crashed() && lost[0]);
+    lost[0] = 0; reset(); g_unmapped.lates = 1; CHECK(spare_crashed() && lost[0]); lost[0] = 0;
     puts(bad ? "FAIL" : "PASS");
     return bad;
 }
@@ -308,6 +320,8 @@ def body(src, head):
 
 def main():
     bad = []
+    if not 0 < HOOKS.find("const int spare_hit = SPARE_CRASHED();") < HOOKS.find("!spare_hit && !g_crash_game_oom") < HOOKS.find('"/%s-%s.strike", g_pro_strike_kind'):
+        bad.append("debug_hooks.h: a crash with our picture is not marked before the Pro strike")
     b = body(HOOKS, "static int32_t handle_game_batch_map(")
     if not 0 < b.find("SPARE_GAME_MEM(ent[i]") < b.find("call_orig_batch_map("):
         bad.append("BatchMap: the title's mapping is not compared before the call")

@@ -58,6 +58,7 @@ static int vcfg_probe_copy(void *d, const void *s, size_t n)
     for (int i = 0; i < 4; i++) if (dirty[i] && a <= dirty[i] && dirty[i] < a + 0x1000) memset(d, 7, n);
     return !gone;
 }
+static int beta_default(const char *n) { (void)n; return is_beta; }
 static int sceKernelOpen(const char *p, int f, int m) { return strstr(p, ".lost") ? (f || lost[0] ? 5 : -1) : strstr(p, "/tail_arena") ? (arena_flag ? 7 : -1) : flag ? 6 : -1; }
 static int flag_fd_text(int fd, char *t, size_t c) { if (fd < 0) return 0; strcpy(t, fd == 5 ? lost : (fd == 7 ? arena_flag : flag) == 2 ? "0" : "1"); return 1; }
 static long sceKernelWrite(int fd, const void *b, size_t n) { memcpy(lost, b, n); lost[n] = 0; return (long)n; }

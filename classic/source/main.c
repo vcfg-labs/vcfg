@@ -742,6 +742,8 @@ static void spare_call_end(int *on);
 #define SPARE_CALL(ours) int sp_on __attribute__((cleanup(spare_call_end))) = spare_call(ours)
 static int spare_used(void);
 #define SPARE_USED() spare_used()   /* mids_live.h */
+static int spare_crashed(void);
+#define SPARE_CRASHED() spare_crashed()   /* debug_hooks.h */
 static int g_tail_scan;
 #define PICTURE_NOT_OURS g_np_mem   /* debug_hooks.h reads both */
 #define TAIL_SCAN_ON g_tail_scan
@@ -4650,6 +4652,7 @@ static const char *const k_beta_on[] = {"load_gate", "np_slim", "ring_auto", "sc
                                         "sysflex_probe", "sysflex", "early_first", "gf_ladder", "res_plan",
                                         "load_pause", "pool_log",
                                         "np720", "valve_flex", "gov_depth", "flip64", "post_only", "two_canvas", "lock_rate",
+                                        "spare", "tail_arena",
                                         "post_budget", "late_tail", "fade_hi"};
 // the k_beta_on names that are config-<TITLE>.ini keys, not flag files; index i = bit (1 << i) of g_beta_ini_set
 static const char *const k_beta_ini[] = {"post_budget", "late_tail", "fade_hi"};
