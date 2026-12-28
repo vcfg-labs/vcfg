@@ -2130,6 +2130,67 @@ def test_default_mapping_all_games_and_beta_zip_server_roundtrip(h: LauncherHarn
         assert (saved_zips[0].parent / (saved_zips[0].name + ".meta.txt")).exists()
 
 
+def test_plugins_ini_holds_only_games_of_this_console(h: LauncherHarness) -> None:
+    """The title tables are no reason for a section: GoldHEN reads the whole file at the start of every app. A game that
+    is not on the console gets none and loses the one an older version wrote; lines of other plugins stay. While the
+    scan could not list the folders nothing is confirmed, so nothing is taken away."""
+    P = "/data/GoldHEN/plugins/"
+    here = ["CUSA08519", "CUSA03041", "CUSA91234"]   # a table title, a regional id of it, a game outside the table
+    with Sandbox(h) as sb:
+        h.lib.harness_seen_reset(0)
+        full = h.ini_update(sb.app, f"[default]\n{P}game_patch.prx\n[CUSA00411]\n{P}AFR.prx\n", 1)   # what 2.38-beta3 wrote
+        nfull = full.count("[CUSA")
+        assert nfull > 150, nfull
+        sb.app.ngames = 0
+        for t in here:
+            sb.select_game(t, experimental=t == "CUSA91234")
+        try:
+            assert h.ini_update(sb.app, full, 1).count("[CUSA") >= nfull, "nothing is confirmed: nothing may go"
+            h.lib.harness_seen_reset(1)
+            for t in here:
+                h.lib.harness_seen_add(t.encode())
+            for old in (full, f"[default]\n{P}game_patch.prx\n[CUSA00411]\n{P}AFR.prx\n"):   # an update, a first install
+                out = h.ini_update(sb.app, old, 1)
+                heads = [x[1:10] for x in out.splitlines() if x.startswith("[CUSA")]
+                assert sorted(heads) == sorted(here + ["CUSA00411"]), heads
+                assert f"[CUSA00411]\n{P}AFR.prx\n" in out and f"[default]\n{P}game_patch.prx\n" in out, out
+                assert out.count(P + "vcfg") == len(here), out
+                assert h.ini_update(sb.app, out, 1) == out, "a second write changes the file"
+            # a start whose scan fails (the jailbreak did not work): the short file stays as it is, the table does not come back; a file without
+            # any line of ours gets the table, since no game is known then
+            h.lib.harness_seen_reset(0)
+            assert h.ini_update(sb.app, out, 1) == out, "a failed scan writes the table back"
+            n = sb.app.ngames
+            sb.app.ngames = 0
+            assert h.ini_update(sb.app, out, 1) == out, "a failed scan without a game in the list changes the file"
+            assert h.ini_update(sb.app, f"[default]\n{P}game_patch.prx\n", 1).count("[CUSA") > 150
+            sb.app.ngames = n
+            h.lib.harness_seen_reset(1)
+            for t in here:
+                h.lib.harness_seen_add(t.encode())
+            # a folder the scan saw although the game's data could not be read: the table title keeps its section
+            h.lib.harness_seen_add(b"CUSA00207")
+            assert "[CUSA00207]" in h.ini_update(sb.app, out, 1)
+
+            # one engine on the whole console, and no game at all: both are a finished installation, not a reason to install again
+            h.lib.harness_seen_reset(1)
+            for t in here:
+                h.lib.harness_seen_add(t.encode())
+            h.lib.harness_do_install(ctypes.byref(sb.app))
+            text = (sb.goldhen / "plugins.ini").read_text(encoding="utf-8")
+            assert "vcfg16.prx" not in text and text.count("vcfg_classic51.prx") == len(here), text
+            assert h.lib.harness_plugin_state() == 1, h.lib.harness_plugin_state()
+            (sb.goldhen / "plugins.ini").write_text(f"[default]\n{P}game_patch.prx\n", encoding="utf-8")
+            assert h.lib.harness_plugin_state() == 2, "games are there and none has its line"
+            sb.app.ngames = 0
+            h.lib.harness_seen_reset(1)
+            h.lib.harness_do_install(ctypes.byref(sb.app))
+            assert "vcfg" not in (sb.goldhen / "plugins.ini").read_text(encoding="utf-8")
+            assert h.lib.harness_plugin_state() == 1, h.lib.harness_plugin_state()
+        finally:
+            h.lib.harness_seen_reset(0)
+
+
 def test_plugins_ini_unmap_is_logged_and_undetected_titles_kept(h: LauncherHarness) -> None:
     """FG off still unmaps a title, but each section a plugins.ini write adds or removes is logged with its reason,
     and the GAMES tab says the plugin will not load. A title outside k_sup / the games list keeps its section while
@@ -2499,6 +2560,7 @@ def main() -> int:
         test_options_effective_inert_does_not_false_positive_advisor_or_summarize(h)
         test_default_mapping_all_games_and_beta_zip_server_roundtrip(h)
         test_plugins_ini_unmap_is_logged_and_undetected_titles_kept(h)
+        test_plugins_ini_holds_only_games_of_this_console(h)
         test_beta_upload_retry_eagain_partial_progress_and_archive_pruning(h)
     finally:
         h.close()

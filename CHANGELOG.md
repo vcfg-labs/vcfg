@@ -4,6 +4,7 @@ The full notes for each version are on its GitHub release page.
 
 | Version | Date | Main changes |
 |---|---|---|
+| [v2.38-beta4](https://github.com/vcfg-labs/vcfg/releases/tag/v2.38-beta4) (test) | 2026-12-28 | Repairs beta3: the missing files are back, some games no longer crash, a clean `plugins.ini`. Please install it by hand |
 | [v2.38-beta3](https://github.com/vcfg-labs/vcfg/releases/tag/v2.38-beta3) (test) | 2026-12-27 | The refresh rate and Render scale apply by themselves, FG path per game, sharpening and anti-aliasing without frame generation, more games can get generated frames |
 | [v2.38-beta2](https://github.com/vcfg-labs/vcfg/releases/tag/v2.38-beta2) (test) | 2026-12-25 | Generation comes back after a lost frame, every row of the in-game menu is in the VCFG app, no lost button presses, less input lag at 60 Hz |
 | [v2.38-beta1](https://github.com/vcfg-labs/vcfg/releases/tag/v2.38-beta1) (test) | 2026-12-25 | 120 Hz output with x2 / x3 / x4, neural path as the standard, Render scale, Unlock FPS, generation stays on down to 25 fps |

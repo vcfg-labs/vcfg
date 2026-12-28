@@ -55,7 +55,7 @@
 
 **Current release: [v2.37](https://github.com/vcfg-labs/vcfg/releases/tag/v2.37).** For install and update details, read the release notes of the version you install.
 
-**Test version: [v2.38-beta3](https://github.com/vcfg-labs/vcfg/releases/tag/v2.38-beta3).** This branch holds its code.
+**Test version: [v2.38-beta4](https://github.com/vcfg-labs/vcfg/releases/tag/v2.38-beta4).** This branch holds its code.
 
 ## What VCFG does
 

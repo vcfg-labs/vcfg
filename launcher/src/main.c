@@ -956,6 +956,18 @@ static int advisor_ladder(DevCfg *d, const char *id, const char *bs, const char 
         snprintf(d->step2, sizeof(d->step2), now ? "2. Press SQUARE to play." : "2. Press SQUARE to start it again.");
         snprintf(d->step3, sizeof(d->step3), "3. A problem in the game? Send the logs (06 BETA).");
         is = 1;
+    } else if (TAG("flip_count")) {
+        // the plugin keeps generated frames out of this game (classic/source/flip_args.h); the same reason as on screen
+        d->diag_kind = DIAG_INERT;
+        snprintf(d->diag_cause, sizeof(d->diag_cause), "FRAME GENERATION WOULD CRASH THIS GAME");
+        snprintf(d->diag_stage, sizeof(d->diag_stage), "THE GAME RUNS WITHOUT IT");
+        snprintf(d->diag_advice, sizeof(d->diag_advice), "NOTHING TO CHANGE: WAIT FOR AN UPDATE");
+        snprintf(d->diag_detail, sizeof(d->diag_detail),
+                 "%s counts its own frames and runs out of memory when frames are added, so VCFG keeps frame generation off here. The menu, the counter, 120 Hz and the FPS lock work.", id);
+        snprintf(d->step1, sizeof(d->step1), "1. Nothing to set: no option changes this.");
+        snprintf(d->step2, sizeof(d->step2), "2. A later version of VCFG may switch it on.");
+        snprintf(d->step3, sizeof(d->step3), "3. Press SQUARE to play.");
+        is = 1;
     } else if (TAG("native_60fps")) {
         d->diag_kind = DIAG_OK;
         snprintf(d->diag_cause, sizeof(d->diag_cause), "THE GAME ALREADY RUNS AT 60 FPS");
@@ -2045,14 +2057,16 @@ static void do_apply_advice(App *a)
 
 // ---- plugins.ini: point each installed/verified CUSAxxxxx at its own section; never use [default]; keep foreign lines ----
 // GoldHEN loads [default] into EVERY launched process AND in addition to [CUSAxxxxx] (causing double PRX loads / non-game crashes).
-// Instead, VCFG maps every verified + installed CUSAxxxxx title explicitly and strips any stale VCFG entry from [default].
+// Instead, VCFG maps every installed CUSAxxxxx title explicitly and strips any stale VCFG entry from [default].
+// Only titles that are on this console: GoldHEN reads the whole file at the start of every app, into the heap of that app and without a
+// check of what malloc returns (plugin_loader/source/config.c), and the full table is about 190 sections on a console with a few games.
 static int is_cusa_id(const char *s)
 {
     if (!s || strlen(s) != 9 || strncmp(s, "CUSA", 4) != 0) return 0;
     for (int i = 4; i < 9; i++) if (s[i] < '0' || s[i] > '9') return 0;
     return 1;
 }
-typedef struct { char id[12]; const char *prx; const char *why; } Map;   // why: the reason prx is NULL, for the log
+typedef struct { char id[12]; const char *prx; const char *why; int guess; } Map;   // why: the reason prx is NULL, for the log; guess: see build_map
 static Map g_map[MAPMAX]; static int g_nmap;
 // CUSA folder names the startup scan saw under any user/app or appmeta listing, installed or not. A section of ours
 // for a title outside g_map is dropped only when the title was seen in no listing and the internal listings that
@@ -2071,12 +2085,17 @@ static void seen_add(const char *id)
     for (int i = 0; i < g_nseen; i++) if (!strcmp(g_seen[i], id)) return;
     if (g_nseen < MAPMAX) snprintf(g_seen[g_nseen++], sizeof(g_seen[0]), "%s", id); else g_seen_full = 1;
 }
-static int seen_gone(const char *id)
+static int seen_here(const char *id)
 {
-    if (g_seen_ok != 7 || g_seen_full) return 0;
-    for (int i = 0; i < g_nseen; i++) if (!strcmp(g_seen[i], id)) return 0;
-    return 1;
+    for (int i = 0; i < g_nseen; i++) if (!strcmp(g_seen[i], id)) return 1;
+    return 0;
 }
+static int seen_gone(const char *id)   // confirmed: this title is not on the console
+{
+    return g_seen_ok == 7 && !g_seen_full && !seen_here(id);
+}
+// guess: a table title that nothing shows on this console, in the map only because a listing failed (the jailbreak did not work this time). Its section
+// stays when it has one; ini_update writes a new one only into a file without any line of ours, where the table is all there is to go by.
 static void build_map(const App *a)
 {
     g_nmap = 0;
@@ -2084,8 +2103,9 @@ static void build_map(const App *a)
         int dup = 0;
         for (int k = 0; k < g_nmap; k++) if (!strcmp(g_map[k].id, k_sup[t].id)) { dup = 1; break; }
         if (dup) continue;
-        Map *m = &g_map[g_nmap++]; snprintf(m->id, sizeof(m->id), "%s", k_sup[t].id);
         const Game *g = find_game(a, k_sup[t].id);   // the player's engine choice, if the game is listed
+        if (!g && seen_gone(k_sup[t].id)) continue;   // no section for a game that is not here
+        Map *m = &g_map[g_nmap++]; snprintf(m->id, sizeof(m->id), "%s", k_sup[t].id); m->guess = !g && !seen_here(m->id);
         m->prx = testing_blocks(k_sup[t].testing) ? NULL : (ov_only(a, g) || post_only(a, g) || hz_only(g)) ? ov_prx(g) : (g && !g->s.fg) ? NULL : g ? prx_of(game_engine(g)) : k_sup[t].prx;
         m->why = testing_blocks(k_sup[t].testing) ? "testing" : "fg off";
     }
@@ -2097,8 +2117,9 @@ static void build_map(const App *a)
         int dup = 0;
         for (int k = 0; k < g_nmap; k++) if (!strcmp(g_map[k].id, id)) { dup = 1; break; }
         if (dup) continue;
-        Map *m = &g_map[g_nmap++]; snprintf(m->id, sizeof(m->id), "%s", id);
         const Game *g = find_game(a, id);
+        if (!g && seen_gone(id)) continue;
+        Map *m = &g_map[g_nmap++]; snprintf(m->id, sizeof(m->id), "%s", id); m->guess = !g && !seen_here(id);
         if (!g) g = find_game(a, sup->id);
         m->prx = testing_blocks(sup->testing) ? NULL : (ov_only(a, g) || post_only(a, g) || hz_only(g)) ? ov_prx(g) : (g && !g->s.fg) ? NULL : g ? prx_of(game_engine(g)) : sup->prx;
         m->why = testing_blocks(sup->testing) ? "testing" : "fg off";
@@ -2109,10 +2130,17 @@ static void build_map(const App *a)
         int dup = 0;
         for (int k = 0; k < g_nmap; k++) if (!strcmp(g_map[k].id, g->id)) { dup = 1; break; }
         if (dup) continue;
-        Map *m = &g_map[g_nmap++]; snprintf(m->id, sizeof(m->id), "%s", g->id);
+        Map *m = &g_map[g_nmap++]; snprintf(m->id, sizeof(m->id), "%s", g->id); m->guess = 0;
         m->prx = (!testing_blocks(g->testing) && g->s.fg) ? prx_of(game_engine(g)) : (ov_only(a, g) || post_only(a, g) || hz_only(g)) ? ov_prx(g) : NULL;
         m->why = testing_blocks(g->testing) ? "testing" : "fg off";
     }
+}
+// How many titles of the map get a plugin line: 0 on a console without a game VCFG can load into
+static int map_lines(void)
+{
+    int n = 0;
+    for (int t = 0; t < g_nmap; t++) n += g_map[t].prx != NULL;
+    return n;
 }
 /* ini state core */
 static int ours(const char *l) { return strstr(l, PLUG "vcfg") || strstr(l, PLUG "bb_probe"); }
@@ -2157,11 +2185,16 @@ static int ini_active_entry(const char *ini, const char *path)
     }
     return 0;
 }
-// plugin_state's ini rule: both plugin files mapped by an active line of a game section, nothing of ours in [default]
-static int ini_state_ok(const char *ini)
+static int ini_any_ours(const char *ini)
 {
-    return ini && ini_active_entry(ini, PLUG "vcfg16.prx") && ini_active_entry(ini, PLUG "vcfg_classic51.prx")
-        && !ini_has_ours_in_default(ini);
+    return ini_active_entry(ini, PLUG "vcfg16.prx") || ini_active_entry(ini, PLUG "vcfg_classic51.prx") || ini_active_entry(ini, PLUG "vcfg_alt_16.prx");
+}
+// plugin_state's ini rule: a plugin file of ours in an active line of a game section when there is a game to map (mapped: map_lines),
+// nothing of ours in [default]. Which files are there depends on the games of this console, one engine may be missing; a single title
+// without its line is put right by remap_if_changed.
+static int ini_state_ok(const char *ini, int mapped)
+{
+    return ini && !ini_has_ours_in_default(ini) && (!mapped || ini_any_ours(ini));
 }
 /* end ini state core */
 static int map_of(const char *hdr)
@@ -2234,6 +2267,7 @@ static void sec_add(Section *s, const char *line)
     size_t l = strlen(line); if (s->bn + l + 1 < sizeof(s->body)) { memcpy(s->body + s->bn, line, l); s->bn += l; s->body[s->bn++] = '\n'; }
     else s->cut = 1;   // a line that does not fit fails the whole rewrite: another plugin's line is never dropped
 }
+static int g_ini_had;   // the file ini_update works on had a line of ours for a game
 // Writes the buffered section: header + kept foreign lines (+ our line for enabled CUSAxxxxx); drops empty VCFG sections and stale [default].
 static void sec_flush(Out *w, Section *s, int install, int *done)
 {
@@ -2245,7 +2279,7 @@ static void sec_flush(Out *w, Section *s, int install, int *done)
             int dup = s->cur >= 0 && done[s->cur];
             char id[12] = "";
             if (s->cur >= 0) snprintf(id, sizeof(id), "%s", g_map[s->cur].id); else hdr_id(s->hdr, id);
-            if (s->cur >= 0 && install && g_map[s->cur].prx && !dup) {
+            if (s->cur >= 0 && install && g_map[s->cur].prx && !dup && !(g_ini_had && g_map[s->cur].guess && !s->had_ours)) {
                 char b[96]; snprintf(b, sizeof(b), PLUG "%s", g_map[s->cur].prx); sec_add(s, b);
                 char nl[100]; snprintf(nl, sizeof(nl), "\n%s\n", b);
                 if (!s->mn || !strstr(s->mine, nl)) { char m[64]; snprintf(m, sizeof(m), "MAPPED %s", g_map[s->cur].prx); ini_ev(id, m, NULL); }
@@ -2271,6 +2305,7 @@ static char *ini_update(const char *old, int install, size_t *outn)
     Out w = { malloc(cap), 0, cap, 0 }; if (!w.o) return NULL;
     static Section sec; memset(&sec, 0, sizeof(sec)); sec.cur = -1;
     static int done[MAPMAX]; memset(done, 0, sizeof(done)); char line[512];
+    g_ini_had = ini_any_ours(old);
     g_ini_evn = 0; g_ini_ev[0] = 0; g_ini_ev_cut = 0;
     for (const char *p = old; *p; ) {
         size_t L = strcspn(p, "\r\n");
@@ -2296,7 +2331,7 @@ static char *ini_update(const char *old, int install, size_t *outn)
     }
     sec_flush(&w, &sec, install, done);
     if (install) {
-        for (int t = 0; t < g_nmap; t++) if (!done[t]) emit_new(&w, t);
+        for (int t = 0; t < g_nmap; t++) if (!done[t] && !(g_ini_had && g_map[t].guess)) emit_new(&w, t);
     }
     if (w.bad || sec.cut) { free(w.o); return NULL; }
     w.o[w.n] = 0; *outn = w.n; return w.o;
@@ -2438,7 +2473,7 @@ static int upd_active_set_ok(int dev)
     return 0;
 #endif
 }
-static int plugin_state(void)
+static int plugin_state(void)   // after build_map
 {
     int st = 1, unknown = 0, dev = g_dev_state = dev_plugins_state();
     int upd_ok = upd_active_set_ok(dev);   // 0 unless dev == 0 (a pushed set is not hashed against the records)
@@ -2453,8 +2488,8 @@ static int plugin_state(void)
         if (!st) break;
     }
     size_t n; unsigned char *ini = read_all(INI, &n);
-    if (st == 1 && !ini_state_ok((char *)ini)) st = dev == 1 ? 3 : 2;
-    if (st == 2 && upd_ok && dev == 0 && !ini_state_ok((char *)ini)) st = 3;
+    if (st == 1 && !ini_state_ok((char *)ini, map_lines())) st = dev == 1 ? 3 : 2;
+    if (st == 2 && upd_ok && dev == 0 && !ini_state_ok((char *)ini, map_lines())) st = 3;
     free(ini);
     if ((dev == -2 || unknown) && st) st = 4;
     return st;
@@ -4925,8 +4960,8 @@ int main(void)
     }
     layout_snapshot();
     if (jrc == 0) vlog("unjailbreak rc=%d\n", sys_sdk_unjailbreak(&jb));
-    // Hide games that are not installed. build_map still maps every k_sup title; any other title's section stays in
-    // plugins.ini until the scan confirms the title uninstalled (seen_gone).
+    // Hide games that are not installed. A title's section stays in plugins.ini until the scan confirms the title
+    // uninstalled (seen_gone); a table title gets a new one only while that is not confirmed.
     { int k = 0; for (int i = 0; i < a->ngames; i++) if (a->games[i].installed) a->games[k++] = a->games[i]; a->ngames = k; }
     // Installed games first, keep the table order otherwise.
 #define RANK(g) ((g).installed * 2 + !(g).experimental)   // verified first, installed first
@@ -4940,6 +4975,7 @@ int main(void)
     load_settings(a);
     a->debug_log = file_exists(CFGDIR "/debug_log");
     g_exp_written = exp_sig(a);
+    build_map(a);
     a->plugin_state = plugin_state();
     // diagnostics only (rollback beta18 -> beta17 seen in the field): plugin_state's own answer and OTA line (one
     // hashing of the live plugins, inside plugin_state), the dev_plugins marker always named

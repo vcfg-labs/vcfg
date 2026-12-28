@@ -140,6 +140,7 @@ From the engine (classic checks every rule; Pro checks the crash guard, the unsu
 | `SAFE_GIVEN_UP` | classic safe state 2: VCFG never touches the game |
 | `PRO_CLASSIC_STRIKE` | classic on a PS4 Pro: classic 2.36 failed on this title before, FG off |
 | `RES_REJECT_<W>X<H>` | no FG for this output size, e.g. `RES_REJECT_3360X1890` (#84). `RES_REJECT` when the size is unknown |
+| `FLIP_COUNT` | the game numbers its flips from 1 << 32 and a generated flip would crash it (classic/source/flip_args.h) |
 | `PRO_RES_TO_CLASSIC` | classic on a PS4 Pro: the new mode cannot take this size, the start went to classic 2.36 |
 | `FG_PIN_CLASSIC` | classic on a PS4 Pro: `fg_path` NEW was asked, the title is pinned to classic 2.36 |
 | `FG_BASE_CLASSIC` | only up to 2.37-beta21: classic on a base PS4, FG running: `fg_path` AUTO, the title starts classic 2.36 by default (CUSA18723, CUSA08519 and CUSA17419 families, CUSA16490, CUSA16596); a not-running reason wins |

@@ -231,6 +231,7 @@ static inline OptStat opt_fg(const OptState *s)
 {
     int hfr_ok = s->out_hz >= 100;
     if (!s->framegen) return opt_stat(OPT_OFF, (s->detected_60fps && !hfr_ok) ? "60 fps game" : "");
+    if (strstr(s->fg_why, "flip count")) return opt_stat(OPT_INERT, s->fg_why);   // flip_args.h: no restart and no other setting brings it
     if (s->fg_next && s->detected_60fps && !hfr_ok && s->target_hz < 100 && s->fps_lock >= FPS_LOCK_MAX) return opt_stat(OPT_INERT, "60 fps game, set 120 Hz first");
     if (s->fg_next == 3) return opt_stat(OPT_INERT, "crashed again: RETRY in the app");
     if (s->fg_next) return opt_stat(OPT_READY, s->fg_next == 2 ? "crashed before, play on a minute" : "restart the game to use it");
@@ -623,7 +624,7 @@ static inline const char *opt_word(OptStat t, int applied)
 static inline const char *opt_fg_plain(const char *why)
 {
     static const char *const k[][2] = {
-        { "crisis", "the game took its memory back" }, { "strike", "failed before: RETRY in the app" }, { "given up", "failed before: RETRY in the app" }, { "conflict", "two VCFG plugins, keep one" },
+        { "flip count", "not yet: this game would crash" }, { "crisis", "the game took its memory back" }, { "strike", "failed before: RETRY in the app" }, { "given up", "failed before: RETRY in the app" }, { "conflict", "two VCFG plugins, keep one" },
         { "88740000", "switch HDR off for this game" }, { "lowmem", "no free memory in this game" }, { "play mem", "no free memory in this game" },
         { "work mem", "no free memory in this game" }, { "gpu mem", "no free memory in this game" }, { "budget", "no free memory in this game" },
         { "pool", "no free memory in this game" }, { "no mbuf", "no free memory in this game" }, { "gpu busy", "the GPU is full in this game" },
