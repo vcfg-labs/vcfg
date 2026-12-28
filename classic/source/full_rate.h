@@ -6,7 +6,7 @@
 //   it makes the rate   the game is left alone, until it stays under FULL_OUT for 3 s: then the pairs come, as ever
 //   it does not         pairs, as ever
 //   the next look       when the time the game needs per frame without our work (auto_mult.h alone_us) has fitted into one refresh for 2 s, and not
-//                       before a pause is over: 4 s behind the first look, or behind 10 s and more alone. A look for nothing, or a short
+//                       before a pause is over: 4 s behind the first look, or behind a minute and more alone. A look for nothing, or a short
 //                       stretch alone: 30 s, then 1, 2, 4, 8 minutes. 8 at once when the game made no more than half the display's
 //                       rate alone: it has a limit of its own, and no measure under the pairs shows that
 // So a menu at 120 and play at 45 cost one change each way, and a game with a limit at 60 a look of 1.5 s in 8 minutes.
@@ -16,7 +16,7 @@
 #define FULL_LOW    6u          // windows of half a second
 #define FULL_LOOK   3u          // the first one began with pairs, the next two are the measure
 #define FULL_ROOM   4u
-#define FULL_STAY   20u         // a stretch alone that lasted so long was right
+#define FULL_STAY   120u        // a stretch alone that lasted so long was right: a minute. With 10 s a scene around the two lines went to and fro for ever
 #define FULL_SOON   8u
 #define FULL_WAIT   60u
 #define FULL_MOST   960u

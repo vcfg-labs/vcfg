@@ -12,6 +12,7 @@ Then broken copies have to fail.
 """
 import collections
 import concurrent.futures
+import math
 import pathlib
 import random
 import shutil
@@ -122,6 +123,12 @@ def rule(exe) -> list:
         return state[period]
     worst = max(nasty(p) for p in (3, 4, 5, 6, 8, 10, 15))
     check(worst <= 40, f"to and fro: {state} changes in an hour")
+    # stretches at the rate that last 12 to 45 s, as a scene that swings around the two lines has them: longer pauses there too
+    state.clear()
+    for p in (20, 30, 45, 60, 75):
+        state[p] = changes(r.play(3600, lambda t: 120 if t % p < p * 0.6 else 80, needs=lambda t: 5000))
+    state["swing"] = changes(r.play(3600, lambda t: 110 + 15 * math.sin(t * 2 * math.pi / 20), needs=lambda t: 8000))
+    check(max(state.values()) <= 40, f"a scene around the lines: {state} changes in an hour")
     return bad
 
 
@@ -204,6 +211,7 @@ CORE_BROKEN = [
     ("one window is enough", "#define FULL_LOOK   3u", "#define FULL_LOOK   2u"),
     ("gone with the first slow window", "#define FULL_LOW    6u", "#define FULL_LOW    1u"),
     ("no pause", "f->wait = f->pause;", "f->wait = 0u;"),
+    ("10 s alone were right", "#define FULL_STAY   120u", "#define FULL_STAY   20u"),
     ("a limit of its own is looked at for ever", "f->pause = FULL_MOST;  // half", "f->pause = FULL_SOON;  // half"),
     ("the pause does not grow", "f->pause * 2u < FULL_MOST ? f->pause * 2u : FULL_MOST;\n    } else {", "FULL_WAIT;\n    } else {"),
     ("a loading counts", "    if (in->skip) return f->alone;\n", ""),
@@ -250,6 +258,9 @@ def main() -> None:
                     fails.append(f"the broken copy \"{name}\" passes")
     if MAIN.count("!__atomic_load_n(&g_fg60_hold, __ATOMIC_ACQUIRE);") != 2 or MAIN.count("full_rate_tick(cur_rfps, n);") != 1:
         fails.append("main.c: both hooks ask for the hold, tick() makes it")
+    hooks = (SRC / "debug_hooks.h").read_text(encoding="utf-8")
+    if MAIN.count("#define LEFT_ALONE() (full_state() == 1)") != 1 or hooks.count("&& !left_alone) {") != 2 or MAIN.count("native60_blocks_fg() || full_state() == 1") != 1:
+        fails.append("left alone: a crash is not charged to the late start or the Pro try, and nothing is searched")
     if not fails:
         fails += pacing(rig.build(ROOT))
     if not fails:
