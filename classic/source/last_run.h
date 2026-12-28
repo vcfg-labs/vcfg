@@ -81,6 +81,7 @@ typedef struct {
     const char *version, *engine, *why, *mode, *ran, *rung, *vectors, *ups_got, *unlock_got;   // "" or 0: no line
     uint32_t boot;
     int hz, mult, tier, hdr, w, h, lock, ups, unlock, next, mem_mb, pro;   // -1: no line
+    const char *picture;   // where our picture lies when it is in memory of the title; "" or 0: no line
 } LrNow;
 
 static inline const char *lr_ups_name(int m) { return m == 1 ? "quality" : m == 2 ? "balanced" : m == 3 ? "performance" : m == 4 ? "ultra" : "off"; }
@@ -125,6 +126,7 @@ static inline int lr_format(char *b, size_t cap, const LrRing *r, const LrNow *x
     LR_PUT("lock=%d\nupscaling=%s/%s\nunlock=%d/%s\n", x->lock, lr_ups_name(x->ups), x->ups_got ? x->ups_got : "", x->unlock > 0, x->unlock_got ? x->unlock_got : "");
     if (x->mem_mb >= 0) LR_PUT("mem_free_mb=%d\n", x->mem_mb);
     if (x->pro > 0) LR_PUT("pro=1\n");
+    if (x->picture && x->picture[0]) LR_PUT("picture=%s\n", x->picture);
     LR_PUT("last_s=%u\nplay_s=%u\nend=%s\n", (unsigned)lr_held(r), (unsigned)r->n, clean ? "clean" : "unknown");
 #undef LR_X10
 #undef LR_PUT
@@ -237,6 +239,7 @@ static int lr_write(int clean)
     x.rung = !g_canvas_mode ? "" : g_cv_720 ? "720" : g_cv_lite ? "lite" : "1080";
     x.vectors = !g_canvas_mode ? "" : s.cv_gv_state == 3 ? "game" : s.cv_gv_state == 4 ? "camera" : s.cv_gv_state ? "searching" : "own";
     x.pro = g_is_neo > 0;
+    x.picture = picture_place();
     x.w = (int)g_bw; x.h = (int)g_bh; x.hdr = g_attr.format == 0x88740000u;
     x.lock = s.fps_lock;
     x.ups = s.render_mode; x.ups_got = s.render_mode ? lr_rm_got(s.rm) : "off";
