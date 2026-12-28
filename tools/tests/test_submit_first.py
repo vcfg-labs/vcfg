@@ -10,7 +10,7 @@ On the cadence rig, the real code of both hooks:
   - a game whose work fits keeps the hold where it was, line for line, 45 ms frames now and then included;
   - nothing else changes: 100 / 120 Hz, no generation, the classic engine, the timer pacer, VideoOut's own flips, submit_hold "0";
   - the file while the game runs, and the way the log says it.
-The rule by itself, in C.
+The rule by itself, and PairWatch, in C.
 """
 import pathlib
 import random
@@ -68,6 +68,23 @@ int main(void)
     CHECK(!pair(&p, 10000, 40050, 20000, 0) && pair(&p, 10000, 40050, 20000, 0));
     memset(&p, 0, sizeof(p));
     for (int i = 0; i < 100; i++) { f++; t += 33366; CHECK(!pair(&p, 10000, 23366, 12400, 1)); }   /* every second frame has no pair: 4 refreshes, and none is late */
+    /* what is known of the work goes with the next pair: seen, or at least so long */
+    memset(&p, 0, sizeof(p)); (void)pair(&p, 10000, 23366, 9000, 1); (void)pair(&p, 10000, 23366, 0, 1); CHECK(p.last_us == 9000u);
+    (void)pair(&p, 10000, 23366, 9000, 1); CHECK(p.last_us == 33366u);
+    /* PairWatch: windows of 64, late from 2.1 refreshes on, a line at most every 30 s and only when it says something about us */
+    PairWatch w; PairWindow o; int win = 0, late = 0, say = 0;
+    memset(&w, 0, sizeof(w)); memset(&o, 0, sizeof(o));
+    #define RUN(n, us, every, extra, held, work) do { win = late = say = 0; for (int i = 0; i < (n); i++) { t += (us) + (i % (every) == 0 ? (extra) : 0); \
+        if (pair_watch_step(&w, &o, t, 1, 2u * VB, held, work)) { win++; late += o.late; say += o.say; } } } while (0)
+    RUN(6401, 33366, 1, 0, 12000, 9000); CHECK(win == 100 && !late && !say && o.held_us == 12000u && o.work_us == 9000u && o.us == 33366u);
+    RUN(6400, 33366, 16, 16683, 12000, 9000); CHECK(win == 100 && !late);                       /* one in sixteen */
+    RUN(6400, 33366, 8, 16683, 12000, 9000); CHECK(late == 100 && say >= 7 && say <= 9);        /* one in eight, 230 s */
+    memset(&w, 0, sizeof(w)); RUN(640, 50049, 1, 0, 0, 0); CHECK(late && !say);                 /* a slow game: nothing of ours */
+    memset(&w, 0, sizeof(w)); RUN(640, 50049, 1, 0, 0, 40000); CHECK(late && !say);
+    memset(&w, 0, sizeof(w)); RUN(640, 50049, 1, 0, 0, 20000); CHECK(late && say == 1 + (win * 64 * 50 > 30000));   /* it had the time */
+    memset(&w, 0, sizeof(w)); win = 0;                                                          /* every second frame without a pair */
+    for (int i = 0; i < 1280; i++) { t += 33366; if (pair_watch_step(&w, &o, t, i & 1, 2u * VB, 5000, 0)) { win++; CHECK(!o.late && o.us == 33366u); } }
+    CHECK(win == 10);
     return 0;
 }
 """
@@ -202,9 +219,9 @@ class TestSubmitFirst(unittest.TestCase):
         self.assertEqual(len(re.findall(r"\bpace_held\(", MAIN)), 3)
         self.assertEqual(MAIN.count("if (pace_way() == 2) pace_behind();"), 2)
         self.assertEqual(MAIN.count("pace_first_look(&g_pace_first, t_hook_in, vblank_period_us());"), 2)
-        # the line of the log
+        # the line of the log, at the decision and for windows of late pairs (at most every 30 s, PairWatch)
         lines = re.findall(r'"PACE: held %\.1f ms, work behind the release [^"]*', MAIN)
-        self.assertEqual(len(lines), 1)
+        self.assertEqual(len(lines), 2)
         self.assertTrue(all("pair %.2f refreshes" in l for l in lines))
 
 

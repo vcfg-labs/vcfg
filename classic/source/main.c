@@ -9032,6 +9032,7 @@ static struct { uint64_t next, at, even; uint32_t pair, want, tight, hold_us; in
 static int g_submit_own;          // LOG_DIR/submit_hold "1" (the default), "3": a game that keeps the pairs' pace by itself is not held to it (pace_policy.h OwnPace)
 static int g_submit_there;        // "3" only: a hold that is needed goes to the game's own wait for the display (submit_hold.h)
 static OwnPace g_own_pace;
+static PairWatch g_pair_watch;    // pace_resync.h
 static SubmitHold g_sh;           // submit_hold.h
 static volatile int g_sh_flip_tid;
 #define LOCK_LATE_WINS 60
@@ -9088,6 +9089,10 @@ static void lock_hold(int32_t handle, uint32_t flips)
     const int gnm = g_submit_own && g_last_submit_enter_t >= g_vo_last_submit_enter_t && (!fits || ohz < 100u), was_free = g_submit_free;
     const uint32_t asked_us = fits ? (uint32_t)(((uint64_t)q8 * (n > 1u ? n : 2u)) >> 8) : (uint32_t)(((uint64_t)q8 * ohz / lock) >> 8);
     int own = 0, there = 0;
+    PairWindow pw;
+    if (ohz < 100u && pair_watch_step(&g_pair_watch, &pw, sceKernelGetProcessTime(), paired, asked_us, __atomic_load_n(&g_last_pace_us, __ATOMIC_RELAXED) + g_lk.hold_us, g_pace_first.last_us)) {   // hold_us: behind the frame before
+        if (pw.say) lg("PACE: held %.1f ms, work behind the release %.1f ms, pair %.2f refreshes (means of %u pairs, flip %u)\n", pw.held_us / 1000.0, pw.work_us / 1000.0, pw.us * 256.0 / q8, PAIR_WATCH_N, flips);
+    }
     if (g_submit_own) {
         const int was_own = g_own_pace.own;
         static int let_go;   // the frame before was not held: this one shows the pace of the game, also with a pair at 100 / 120 Hz

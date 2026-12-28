@@ -174,7 +174,7 @@ typedef struct {
     volatile uint32_t *lbl;       // the label of the pair handed over last until it was seen, 0: none
     uint32_t seq, held;           // the label's value when the GPU is done; how long that pair was held before its submit
     uint64_t sub_us, rel_us;      // its submit; the end of the last hold
-    uint32_t work_us;             // submit -> done, no later than this; 0: not seen yet
+    uint32_t work_us, last_us;    // submit -> done, no later than this; 0: not seen yet. last_us: of the pair before
     uint32_t tight;               // still on the GPU at the limit
     uint32_t calm, frame;         // pairs since the last one of the two kinds above; the frame the last hold was for
     int first;
@@ -189,6 +189,7 @@ static inline void pace_first_look(PaceFirst *p, uint64_t now_us, uint32_t vb_us
 }
 static inline void pace_first_sent(PaceFirst *p, volatile uint32_t *lbl, uint32_t seq, uint64_t now_us, uint32_t held_us)   // a pair has just been handed over
 {
+    p->last_us = p->lbl ? (uint32_t)(now_us - p->sub_us) : p->work_us;   // still not done: at least so long
     p->lbl = lbl; p->seq = seq; p->sub_us = now_us; p->held = held_us; p->work_us = p->tight = 0u;
 }
 // The end of a hold. rel_us: now, held_us: how long it was, pre: it was before the submit. Returns 1 when it has just decided. A frame in between without
@@ -205,6 +206,28 @@ static inline int pace_first_step(PaceFirst *p, uint32_t frame, uint64_t rel_us,
     if (p->calm < PACE_FIRST_RUN) return p->first = 1;
     p->calm = 0u;
     return 0;
+}
+
+// How long the pairs are, with what we do about it: for the log, and for what the next start may believe (main.c, WARM OFF). Every frame of the game comes
+// here; one without a pair counts nothing, and the pair behind it counts from there.
+#define PAIR_WATCH_N 64u          // pairs of a window, 2 s
+typedef struct { uint64_t last_us, said_us; uint32_t n, dt, held, asked, work, works; } PairWatch;
+typedef struct { uint32_t us, held_us, work_us; int late, say; } PairWindow;   // means; work 0: not known; late: 2.1 refreshes instead of 2, one pair in ten takes a refresh more
+static inline int pair_watch_step(PairWatch *w, PairWindow *o, uint64_t now_us, int pair, uint32_t asked_us, uint32_t held_us, uint32_t work_us)
+{
+    const uint64_t dt = w->last_us ? now_us - w->last_us : 0u;
+    w->last_us = now_us;
+    if (!pair || !dt || dt > PACE_FIRST_GAP) return 0;
+    w->dt += (uint32_t)dt; w->held += held_us; w->asked += asked_us;
+    if (work_us) { w->work += work_us; w->works++; }
+    if (++w->n < PAIR_WATCH_N) return 0;
+    o->us = w->dt / w->n; o->held_us = w->held / w->n; o->work_us = w->works ? w->work / w->works : 0u;
+    o->late = w->dt / 21u > w->asked / 20u;
+    // worth a line: our hold was in it, or the work would have had the time
+    o->say = o->late && (o->held_us > PACE_HELD_US || (o->work_us && o->work_us < w->asked / w->n)) && (!w->said_us || now_us - w->said_us >= 30000000u);
+    if (o->say) w->said_us = now_us;
+    w->n = w->dt = w->held = w->asked = w->work = w->works = 0u;
+    return 1;
 }
 
 // A step was given back: how much earlier the next release comes.
