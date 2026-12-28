@@ -3,6 +3,8 @@ import subprocess
 import tempfile
 from pathlib import Path
 
+import host_cc
+
 ROOT = Path(__file__).resolve().parents[2]
 SRC = r'''
 #include <assert.h>
@@ -55,8 +57,8 @@ def main():
     with tempfile.TemporaryDirectory() as d:
         c, exe = Path(d) / "t.c", Path(d) / "t"
         c.write_text(SRC)
-        subprocess.run(["cc", "-std=c11", "-Wall", "-Wextra", "-Werror", "-fsanitize=address,undefined",
-                        f"-I{ROOT / 'launcher/src'}", str(c), "-o", str(exe)], check=True)
+        subprocess.run(host_cc.cmd("-std=c11", "-Wall", "-Wextra", "-Werror", "-fsanitize=address,undefined",
+                                   f"-I{ROOT / 'launcher/src'}", str(c), "-o", str(exe), cc=host_cc.find("cc", "gcc", "clang")), check=True)
         subprocess.run([str(exe)], check=True)
     main_c = (ROOT / "launcher/src/main.c").read_text(encoding="utf-8")
     load = main_c.index("stbi_load(p, &w, &h, &ch, 4)")

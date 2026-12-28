@@ -769,6 +769,8 @@ B22_NEW_DEFS = {
 # depth_near renewed: a cell with a word outside 0..1 is marked with 1
 # pc_l5 added: the logits minus the penalties of pc_layer (strength 0: the same bits, test_net_layer)
 # gmv_resolve renewed, pc_resolve and depth_mbs added: their unrolled searches are loops now, 11 KB less code, the same bits
+# the 720p variants renewed (all of them, and only them): they walk the 1280x720 surface, each pixel made for the place it is shown at
+# (emit.IR.grid720), instead of making 1080p pixels and storing 4 of 9
 B22_CHANGED_SHADERS = {
     "block0_down0": "98d915691397", "block1_down0": "eea61093fcc4", "block1_down1": "08be4514d2eb",
     "block1_head": "57c1b1b9a31a", "block1_res0": "25737bf73af3", "block1_res1": "70304b394c7d",
@@ -781,13 +783,13 @@ B22_CHANGED_SHADERS = {
     "block3_res0": "b7b19438bf85", "block3_res1": "0a56d9d0d43e", "block3_res2": "cae106839a9f",
     "block3_res3": "39783ffcd4d8", "block3_res4": "87449f008c87", "block3_res5": "a2c2a24ba98b",
     "block3_res6": "883717a19301", "block3_res7": "9480f4dacc4d", "c2_out": "a61fcac3063d",
-    "c2_out_720": "7430ae9d9ce4", "depth_mbs": "7b25dce2b79d", "depth_near": "c59a0a52866a", "gmv_gather": "a41bcbb15adb",
-    "gmv_gather_720": "17d2653decb7", "gmv_resolve": "278370b2f7b9", "gmv_splat": "f4e9063af35d",
+    "c2_out_720": "ed641980c1bf", "depth_mbs": "7b25dce2b79d", "depth_near": "c59a0a52866a", "gmv_gather": "a41bcbb15adb",
+    "gmv_gather_720": "3520eba8ddb1", "gmv_resolve": "278370b2f7b9", "gmv_splat": "f4e9063af35d",
     "gmv_splat_w": "c8a14c9c0081", "hud_anchor": "708abc945646", "pc_cell": "4b88e96f4c01", "pc_feat": "8cd6c8795c71",
     "pc_feat_y": "fc47e693937e", "pc_l5": "791931d738db", "pc_resolve": "4f54262db030",
-    "pc_out": "52ecbae9d857", "pc_out_720": "702333bb917b",
-    "pc_out_720_y": "bd40824328c0", "pc_out_y": "100608b8cedd", "screen_gather": "c232e8ed938b",
-    "screen_gather_720": "4eb7f5182ef1", "tr_gather_fast": "90f6b0deb7ad", "tr_gather_fast_720": "6a54e95c08c2",
+    "pc_out": "52ecbae9d857", "pc_out_720": "1f3d9745d7bb",
+    "pc_out_720_y": "0611746d241c", "pc_out_y": "100608b8cedd", "screen_gather": "c232e8ed938b",
+    "screen_gather_720": "ba9057ab9895", "tr_gather_fast": "90f6b0deb7ad", "tr_gather_fast_720": "c7a0cc168373",
     "retain_b": "632a7e2b5ce4",   # the walk in squares of 8x8 (2.38-beta2), as in the other full screen passes
     "retain_b_y": "363d9d21cc25",   # the walk in squares of 8x8 (2.38-beta2), as in the other full screen passes
     "tr_mix_mask": "4cce7d2127c3", "zero_q": "802bd74a048c",

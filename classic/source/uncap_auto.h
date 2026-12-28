@@ -599,7 +599,7 @@ static int ua_flip_row(int want)   // -1: the rest of this file knows more
 {
     if (g_game_flip_rate < 1 || g_ua.k >= 0) return -1;
     const int alone = g_is_neo > 0 || g_ua.st == OPT_UC_NONE || g_ua.st == OPT_UC_FREE;   // no other limit is looked for
-    if (!want) return alone ? OPT_UC_OPEN : -1;
+    if (!want) return alone || g_ua.st == OPT_UC_HIDDEN ? OPT_UC_OPEN : -1;   // HIDDEN: a start with the row off. What is known about other limits (none left to try) is not about this one
     if (g_ua_flips10 > UA_FREE) return OPT_UC_ON;
     if (!alone) return -1;
     const int held = ua_held(300);

@@ -29,7 +29,7 @@ typedef struct { int framegen, overlay_only, post_only; } fg_config_t;
 static fg_config_t g_cfg;
 static char g_title_id[16] = "CUSA00001";
 static int g_adapt_early_crashes, g_adapt_oom_fg_off, g_fg_off, g_boot_fg_off;
-static volatile int g_st_fg_on;
+static volatile int g_st_fg_on, g_warm_held;
 static uint32_t g_flips, g_vo_submit_flips;
 static int adapt_fg_forced_off(void) { return g_adapt_early_crashes >= 2 || g_adapt_oom_fg_off; }
 /* the disk */
@@ -69,6 +69,7 @@ int main(void)
     secs(22); CHECK(g_flips < 720 && !writes, "too early"); secs(28); CHECK(!writes, "28 s after frame 720");
     g_st_fg_on = 0; secs(3); g_st_fg_on = 1; secs(29); CHECK(!writes, "a loading screen between: from the beginning");
     g_fg_off = 1; secs(40); CHECK(!writes, "switched off: no proof"); g_fg_off = 0;
+    CHECK(!warm_held(), "no proof: not held as ever");
     readonly = 1; secs(31); CHECK(!writes, "cannot be written");
     const int o = ops; secs(600); CHECK(ops == o, "and is not tried in every second after that");
     printf("%d wrong\n", bad);
@@ -77,8 +78,12 @@ int main(void)
 """
 C2 = C.replace("    readonly = 1; secs(31); CHECK(!writes, \"cannot be written\");\n", "    secs(29); CHECK(!writes, \"29 s\"); secs(1); CHECK(writes == 1 && at(PROOF) >= 0 && warm_may(&off), \"30 s\");\n")
 assert C2 != C
+# the proof says whether the flip thread was held in that start: only then the next one is held as ever (SUBMIT HOLD)
+C2 = C2.replace('warm_may(&off), "30 s");', 'warm_may(&off) && !strcmp(F[at(PROOF)].text, "2\\n") && !warm_held(), "30 s, nothing held it");')
+C3 = C2.replace("secs(29);", "g_warm_held = 1; secs(29);", 1).replace('"2\\n") && !warm_held(), "30 s, nothing held it"', '"1\\n") && warm_held(), "30 s, held"')
+assert C3.count("g_warm_held = 1") == 1 and "30 s, held" in C3 and "nothing held it" in C2
 with tempfile.TemporaryDirectory() as d:
-    for i, src in enumerate((C, C2)):
+    for i, src in enumerate((C, C2, C3)):
         f, exe = Path(d, f"t{i}.c"), Path(d, f"t{i}.exe")
         f.write_text(src, encoding="utf-8")
         subprocess.run([CLANG, "-O1", "-Wall", "-Wno-unused", str(f), "-o", str(exe)], check=True)

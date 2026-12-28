@@ -69,6 +69,7 @@ classic_objs() {
 classic_objs "$B" 0
 ld.lld "$SDK/build/crtprx.o" "${OBJS[@]}" -o "$B/vcfg_classic.elf" -m elf_x86_64 -pie -e _init --script "$TC/link.x" \
   --eh-frame-hdr "-L$TC/lib" "-L$SDK" "${PRXLIBS[@]}"
+$PY -I "$R/tools/stack_depth.py" "$B/vcfg_classic.elf" --check   # as in classic/build.ps1
 (cd "$B" && "$BIN/create-fself" -in=vcfg_classic.elf -out=vcfg_classic.oelf -lib=vcfg_classic.prx --paid 0x3800000000000011)
 
 # 2b. Dev classic (classic/build.ps1 -DevRemote): the same flags with -DVCFG_DEV_REMOTE=1, into build/classic-dev.
@@ -79,6 +80,7 @@ if [ "$DEV" = 1 ]; then
   classic_objs "$BD" 1
   ld.lld "$SDK/build/crtprx.o" "${OBJS[@]}" -o "$BD/vcfg_classic.elf" -m elf_x86_64 -pie -e _init --script "$TC/link.x" \
     --eh-frame-hdr "-L$TC/lib" "-L$SDK" "${PRXLIBS[@]}"
+  $PY -I "$R/tools/stack_depth.py" "$BD/vcfg_classic.elf" --check
   (cd "$BD" && "$BIN/create-fself" -in=vcfg_classic.elf -out=vcfg_classic.oelf -lib=vcfg_classic.prx --paid 0x3800000000000011)
 fi
 

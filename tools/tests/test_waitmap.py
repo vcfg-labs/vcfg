@@ -266,7 +266,7 @@ class Host(unittest.TestCase):
             c, exe = pathlib.Path(d) / "w.c", pathlib.Path(d) / "w.exe"
             c.write_text(HARNESS, encoding="utf-8")
             subprocess.run(host_cc.cmd("-O0", "-Wall", "-Werror", "-Wno-unused-function", "-I", str(SRC), str(c), "-o", str(exe)), check=True)
-            return subprocess.run([str(exe), *args], check=True, capture_output=True, text=True).stdout.splitlines()
+            return subprocess.run([str(exe), *args], check=True, capture_output=True, text=True, timeout=60).stdout.splitlines()   # a waiting loop that never ends is a failure, not a process that spins for days
 
     def test_vblank_lever(self):
         out = self.run_c("vblank")

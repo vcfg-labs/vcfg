@@ -93,6 +93,16 @@ _Static_assert(0x100u+sizeof(probe_code)<A20_SLOT_BASE,"A18 shader overflow");
 void sceVideoOutSetBufferAttribute(void *,uint32_t,uint32_t,uint32_t,uint32_t,uint32_t,uint32_t);
 int32_t sceVideoOutUnregisterBuffers(int32_t,int32_t);
 int32_t sceVideoOutDeleteFlipEvent(OrbisKernelEqueue,int32_t);
+// The player's switch "Notifications" in the app: /data/bb_probe/notify with "off" in it, as classic/source/vnotify.c reads it.
+static void a20_note(const char *text)
+{
+    char b[32];
+    int n=0,fd=sceKernelOpen("/data/bb_probe/notify",0,0);
+    if (fd>=0) { n=(int)sceKernelRead(fd,b,sizeof(b)-1u);sceKernelClose(fd); }
+    b[n>0?n:0]=0;
+    for (int i=0;b[i];i++) if ((b[i]|32)=='o' && (b[i+1]|32)=='f' && (b[i+2]|32)=='f') return;
+    NotifyStatic(TEX_ICON_SYSTEM,text);
+}
 static int a20_state; // 0=new 1=init 2=copy 3=quiesce 4=done/retained
 static uint8_t *a20_gpu,*a20_image;
 static long a20_phys,a20_low_phys;
@@ -896,7 +906,7 @@ static void a20_init(void)
     __atomic_store_n(&a20_state,2,__ATOMIC_RELEASE);
     lg("A20_READY continuous=1 menu=L3_R3_3sec toggle=CROSS off_by_default=1 synthesis=A13_exact_shader_arrays menu=enabled\n");
     {char note[96],cname[32];menu_combo_name(A20_COMBO(),cname,sizeof(cname));snprintf(note,sizeof(note),"VCFG REF ready. Hold %s for 3 seconds to open menu.",cname);
-     NotifyStatic(TEX_ICON_SYSTEM,note);}
+     a20_note(note);}
     return;
 unused_failure:
     // None of these resources have been submitted to GPU or selected for scanout.
@@ -1638,7 +1648,7 @@ static void a20_worker_tick(void)
     }
     if (state==4 && !stopped_notified) {
         stopped_notified=1;
-        NotifyStatic(TEX_ICON_SYSTEM,__atomic_load_n(&a20_valve_requested,__ATOMIC_ACQUIRE)?
+        a20_note(__atomic_load_n(&a20_valve_requested,__ATOMIC_ACQUIRE)?
             (A21_PREF_SPLIT?"VCFG paused for this session: memory needed by game. Setting kept for next start.":
                             "VCFG disabled: memory needed by game. Restart REF to enable again."):
             "VCFG unavailable in this session. Restart REF to try again.");

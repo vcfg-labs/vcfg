@@ -63,7 +63,7 @@ def check(h: LauncherHarness) -> None:
         raise AssertionError("the FG path row is not reached")
 
     def shown(sb):
-        return h.draw_screen(sb.app, 0, detail=1, dev_expand=0)
+        return h.draw_screen(sb.app, 0, detail=1)
 
     with Sandbox(h) as sb:                                                    # 1
         g = start(sb, 1)

@@ -168,7 +168,7 @@ def main():
     check("form == NP_FIT_NONE && mp_scan_pool_ok(g_sfp.src) &&" in m and "mem_on" not in
           m[m.find("mp_scan_pool_ok(g_sfp.src)"):m.find("mp_scan_pool_ok(g_sfp.src)") + 120],
           "poolbig off only for a sysflex pool (physhm titles as HEAD)")
-    check("int rp720 = !np_720_flag() && mem_on(MEM_RES_PLAN);" in m, "np720 rung under res_plan")
+    check("int rp720 = !np_720_flag() && mem_on(MEM_RES_PLAN) && cv_720_can();" in m, "np720 rung under res_plan")
     check("a->sysflex = sfp_avail();" in m, "mem_avail_now reports the sysflex budget")
     scan = m[m.find("for (int n = want; !m && n >= 1;"):]
     scan = scan[:scan.find('safe_refuse("NO DISPLAY MEM");')]

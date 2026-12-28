@@ -7,6 +7,8 @@ import pathlib
 import subprocess
 import sys
 
+import host_cc
+
 ROOT = pathlib.Path(__file__).resolve().parents[2]
 SRC = ROOT / "classic" / "source"
 LLVM = pathlib.Path(json.loads((ROOT / "config.json").read_text(encoding="utf-8"))["llvm_bin"])
@@ -149,7 +151,7 @@ def run(name, hdr):
     (d / "hdr.h").write_text(hdr, encoding="utf-8", newline="\n")
     (d / "t.c").write_text(T.replace('"HDR"', '"hdr.h"'), encoding="utf-8", newline="\n")
     exe = d / "t.exe"
-    c = subprocess.run([str(LLVM / "clang.exe"), "-std=gnu11", "-O1", "-Wall", "-Wextra", "-Werror", "-o", str(exe), str(d / "t.c")], capture_output=True, text=True)
+    c = subprocess.run(host_cc.cmd("-std=gnu11", "-O1", "-Wall", "-Wextra", "-Werror", "-o", str(exe), str(d / "t.c"), cc=host_cc.find(str(LLVM / "clang.exe"), "clang", "cc", "gcc")), capture_output=True, text=True)
     if c.returncode:
         return 2, c.stderr
     r = subprocess.run([str(exe)], capture_output=True, text=True, timeout=60)

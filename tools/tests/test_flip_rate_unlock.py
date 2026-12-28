@@ -24,7 +24,10 @@ C = r"""
 static struct { int framegen, uncap_auto; } g_cfg;
 static int g_fg_off, g_ov_only, g_boot_fg_off, g_cls60_native, g_safe = 1, g_safe_active, g_bench_enabled, g_dbg_hooks, g_hooks_installed = 1, g_handle = 5;
 static int g_flip_own, g_fg_inert_rate, g_fg_decided, g_inject_on = 8, g_mbuf_state = 1, g_fmt_supported = 1, native60;
-static uint32_t g_bw = 1920, g_bh = 1080;
+static uint32_t g_bw = 1920, g_bh = 1080, g_flips = 500, g_vo_submit_flips;
+#define INJECT_AFTER_FLIPS 120u
+static int g_lock_rate, g_lock_rate_set, the_lock = 60;
+static int player_lock(void) { return the_lock; }
 static int fg_res_supported(uint32_t w, uint32_t h) { return w == 1920 && h == 1080; }
 static int native60_blocks_fg(void) { return native60; }
 static int32_t g_game_flip_rate = -1;
@@ -42,7 +45,7 @@ static int read_mode_raw(void) { return mode_raw; }
 static int vcfg_in_family(const char *t, const char *f) { (void)t; (void)f; return 0; }
 #define lg(...) ((void)0)
 #define STAGE(...) ((void)0)
-""" + "".join(fn(h) for h in ("static int uncap_flip(void)", "static int32_t hfr_desired_flip_rate(void)", "static void hz_sync_flip_rate_hw(void)",
+""" + "".join(fn(h) for h in ("static int uncap_flip(void)", "static int32_t lock_flip_rate(void)", "static int32_t native_flip_rate(void)", "static int32_t hfr_desired_flip_rate(void)", "static void hz_sync_flip_rate_hw(void)",
                               "static void flip_own_tick(void)", "static void flip_own_unload(void)",
                               "int32_t sceVideoOutSetFlipRate_hook(int32_t handle, int32_t rate)")) + r"""
 static int bad;
@@ -51,7 +54,7 @@ static void start(int fg, int row, int active)   /* active: frame 120 has set fr
 {
     g_cfg.framegen = fg; g_cfg.uncap_auto = row; g_safe_active = active; g_ov_only = g_fg_off = g_boot_fg_off = g_cls60_native = g_bench_enabled = 0;
     g_flip_own = g_fg_inert_rate = g_fg_decided = native60 = 0; g_inject_on = 8; g_mbuf_state = g_fmt_supported = g_hooks_installed = 1; g_bw = 1920; g_out_hz = 60;
-    g_game_flip_rate = -1; g_hw_flip_rate_applied = -1; calls = 0; got = -9;
+    g_game_flip_rate = -1; g_hw_flip_rate_applied = -1; calls = 0; got = -9; g_lock_rate = g_lock_rate_set = 0; the_lock = 60;
 }
 int main(void)
 {
@@ -83,6 +86,22 @@ int main(void)
     start(0, 1, 0); g_bench_enabled = 1; sceVideoOutSetFlipRate_hook(5, 1); CHECK(got == 1, "the bench"); hz_sync_flip_rate_hw(); CHECK(calls == 1, "the bench");
     start(0, 1, 0); g_game_flip_rate = 1; g_handle = -1; hz_sync_flip_rate_hw(); CHECK(!calls, "no handle"); g_handle = 5;
     start(0, 1, 0); CHECK(!sceVideoOutSetFlipRate_hook(5, 7) && !calls && g_game_flip_rate == -1, "a bad rate");
+    /* lock_rate: the display makes the player's lock where it is a whole part of the output rate and no pairs are made */
+    for (int asks = -1; asks < 2; asks++) for (int ov = 0; ov < 2; ov++) for (int k = 0; k < 5; k++) {
+        static const int lk[5] = { 30, 20, 60, 40, 45 }, hz[5] = { 60, 60, 120, 120, 60 }, r[5] = { 1, 2, 1, 2, 0 };
+        start(0, 0, 0); g_ov_only = ov; g_lock_rate = 1; the_lock = lk[k]; g_out_hz = hz[k];
+        if (asks >= 0) sceVideoOutSetFlipRate_hook(5, asks);
+        const int own = asks > 0 ? asks : 0, want = own > r[k] ? own : r[k];
+        flip_own_tick(); if (want || asks >= 0) CHECK(got == want, "lock %d at %d, asked %d: %d, not %d", lk[k], hz[k], asks, got, want); else CHECK(!calls, "a lock it cannot make: no call");
+        if (asks >= 0) { sceVideoOutSetFlipRate_hook(5, asks); CHECK(got == want, "the game asks again: %d", got); }
+        int c = calls; flip_own_tick(); CHECK(calls == c, "once");
+        the_lock = 60; if (hz[k] == 60) { flip_own_tick(); CHECK(asks < 0 && !r[k] ? !calls : got == own, "the lock is off: %d", got); }
+    }
+    start(1, 0, 1); g_lock_rate = 1; the_lock = 30; sceVideoOutSetFlipRate_hook(5, 0); g_fg_decided = 1; flip_own_tick(); CHECK(got == 0, "pairs of 30 + 30 are the lock: %d", got);
+    g_mbuf_state = -1; flip_own_tick(); CHECK(got == 1, "no pairs in this start: %d", got); the_lock = 60; flip_own_tick(); CHECK(got == 0, "the lock is off: %d", got);
+    start(1, 0, 1); g_lock_rate = 1; the_lock = 30; sceVideoOutSetFlipRate_hook(5, 0); g_cfg.framegen = 0; flip_own_tick(); CHECK(got == 1, "generation off in the game: %d", got);
+    g_cfg.framegen = 1; flip_own_tick(); CHECK(got == 0, "and on"); g_cfg.framegen = 0; flip_own_tick(); g_hooks_installed = 0; flip_own_unload(); CHECK(got == 0, "unload: the game's own again, %d", got);
+    start(0, 0, 0); the_lock = 30; flip_own_tick(); CHECK(!calls, "switched off");
     /* flip_rate_own: a start that ends without generated frames gives the game its rate back, and takes it again with the pairs */
     for (int hz = 60; hz <= 120; hz += 60) for (int rate = 1; rate < 3; rate++) for (int why = 0; why < 6; why++) {
         start(1, 0, 1); g_flip_own = 1; g_out_hz = hz; sceVideoOutSetFlipRate_hook(5, rate);

@@ -136,7 +136,7 @@ def build_common_harness(root: pathlib.Path) -> tuple[str, dict[str, bool]]:
     small_fns = (AC.fn(main_c, "static inline int hfr_allows_60fps_fg(void)") + "static int g_auto_route;\n" + "static uint64_t br_find(size_t one) { (void)one; return 0; } static int br_refused(int32_t rc) { (void)rc; return 0; } static int tail_on(void) { return 0; } static uint64_t tail_find(size_t one) { (void)one; return 0; } static void tail_lost(const char *why) { (void)why; } static int g_tail_scan;   /* tail_scan.h, its own test */\n" +
                  AC.fn(main_c, "static inline int native60_blocks_fg(void)") + AC.fn(main_c, "static uint32_t tile_idx_now(void)") +
                  between(main_c, "static int g_mid1080_on = 1;", "// generated frames can be written: the game still scans out") +
-                 AC.fn(main_c, "static int uncap_flip(void)") + "\n" + AC.fn(main_c, "static int32_t hfr_desired_flip_rate(void)"))
+                 AC.fn(main_c, "static int uncap_flip(void)") + "\n" + "static int32_t native_flip_rate(void) { return !uncap_flip() && g_game_flip_rate >= 0 ? g_game_flip_rate : 0; }\n" + AC.fn(main_c, "static int32_t hfr_desired_flip_rate(void)"))
     beta_flags = (between(main_c, "#ifndef VCFG_IS_BETA", "#endif") + "#endif\n" + between(main_c, "static const char *const k_beta_on[] = {", "/* beta heal core */") +
                   between(main_c, "/* mem gate core */", "/* end mem gate core */") +
                   between(main_c, "static int g_mem_flag[MEM_N];", "// small text file -> t"))
@@ -561,6 +561,7 @@ static void canvas_close(void) {{
 static int canvas_ring_listed(void) {{ return 0; }}
 static int canvas_ring_ok(void) {{ return 0; }}
 static int np_720_flag(void) {{ return 0; }}
+static int cv_720_can(void) {{ return 1; }}
 static int scan_lin_want(void) {{ return 0; }}
 static size_t scan_surface_stride(void) {{ return 0x7F8000u; }}
 static size_t scan_margin(void) {{ return 0x400000u; }}

@@ -41,6 +41,7 @@ typedef struct { uint64_t count, processTime, tsc; int64_t flipArg; uint64_t sub
                  int32_t gcQueueNum, flipPendingNum, currentBuffer; uint32_t reserved1; } VoFlipStatus;
 typedef struct { int used, start, n; VoAttr at; } VoSlot;
 static uint64_t T = 1000000;                 /* us */
+static int g_submit_free;
 static VoSlot vo_s[4];
 static uint64_t vo_va[16]; static int vo_of[16];     /* index -> address and slot; 0 = free */
 static struct { int idx; uint64_t gpu; } vo_q[64];
@@ -186,6 +187,7 @@ extern int strncmp(const char *, const char *, size_t);
 static int g_dbg_hooks, g_bench_enabled, g_safe = 1, g_boot_preset, g_status_hooked, g_cv_720;
 static uint32_t g_prev2_idx, g_cv_scanout_fmt;
 static uint32_t g_prev_idx;
+static uint16_t g_buf_pitch[16];
 static struct { int mode; } g_rs_cmd;
 static const VoAttr *rs_scanout_note(const VoAttr *a, VoAttr *f) { (void)f; return a; }
 static void crash_handlers_install(void) {}
@@ -195,7 +197,7 @@ static void psp_note(int32_t h, int32_t n, const VoAttr *a) { (void)h; (void)n; 
 static void ups_front_register(int32_t h, int32_t s, void *const **a, int32_t n, const VoAttr **at) { (void)h; (void)s; (void)a; (void)n; (void)at; }
 #define vo_register_raw raw_sceVideoOutRegisterBuffers
 #define rm_answer(rc, a) ((void)(rc), (void)(a))
-static void vov_set_hdr(int h) { (void)h; }
+static void vov_set_format(uint32_t f) { (void)f; }
 static int read_present_copy_raw(void) { return 2; }
 static int read_mode_raw(void) { return 8; }
 static void gv_set_display(const uint64_t *b, int n, uint32_t w, uint32_t h) { (void)b; (void)n; (void)w; (void)h; }
@@ -984,6 +986,7 @@ def main():
         + "static int g_canvas_mode = 1, g_is_neo;\nstatic unsigned g_t_dfmt = 10;\n"
         + "static int g_valve_flex_work;\n"
         + "#define CV_C2 0\nstatic int cv_busy, cv_need_cold; static uint32_t cv_pending_seq, cv_dt_seen[2]; static volatile uint32_t *cv_label;\n"
+        + "static int cv_two_on; static uint32_t cv_next_seq; static volatile uint32_t *cv_next_label, cv_want_idle;\n"
         + fn(LIVE, "static int canvas_release_blocked(void)\n{")
         + re.sub(r"#ifdef CV_OTABLE.*?#endif\n", "", re.sub(r"#if CV_C2.*?#endif\n", "", fn(LIVE, "static void canvas_invalidate(void)\n{"), flags=re.S), flags=re.S)
         + "#define CV_RETRY_MAX 3u\nstatic int cv_fault; static uint32_t cv_retries; static uint64_t cv_fault_t;\n"
@@ -1008,7 +1011,7 @@ def main():
         + "static int sceKernelOpen(const char *p, int a, int b) { (void)a; (void)b; return f_text && strstr(p, \"mids_live\") ? 3 : -1; }\n"
         + "static long sceKernelRead(int fd, void *b, size_t n) { (void)fd; size_t k = strlen(f_text); if (k > n) k = n; memcpy(b, f_text, k); return (long)k; }\n"
         + "static int sceKernelClose(int fd) { (void)fd; return 0; }\n"
-        + "#define VCFG_DEV_REMOTE 1\n" + ML + "#undef VCFG_DEV_REMOTE\n" + HOOK_STUBS + P["hook"] + sub(sub(TESTS, "@RING@", P["ring"]), "@GUARD@", P["guard"])
+        + "#define VCFG_DEV_REMOTE 1\n" + ML + "#undef VCFG_DEV_REMOTE\n" + HOOK_STUBS + fn(MAIN, "static void ours_leave(int32_t handle)") + P["hook"] + sub(sub(TESTS, "@RING@", P["ring"]), "@GUARD@", P["guard"])
     )
     out = ROOT / "build" / "tests"
     out.mkdir(parents=True, exist_ok=True)

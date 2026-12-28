@@ -36,6 +36,7 @@ VALVE = r"""
 #define lg(...) (void)snprintf(line, sizeof(line), __VA_ARGS__)
 #define STAGE(...) ((void)0)
 typedef struct { uint64_t count; int32_t flipPendingNum; } VoFlipStatus;
+static int g_submit_free;
 static char line[256];
 static volatile int g_fg_submitting, g_mem_hibernating;
 static int32_t g_handle = 1;

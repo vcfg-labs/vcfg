@@ -54,6 +54,8 @@ Run "$ll/ld.lld.exe" (@("$sdk/build/crtprx.o") + $objects + @('-o', "$out/vcfg_c
     '-pie', '-e', '_init', '--script', "$tc/link.x", '--eh-frame-hdr', "-L$tc/lib", "-L$sdk",
     '-lSceLibcInternal', '-lSceGnmDriver', '-lSceVideoOut', '-lScePad', '-lGoldHEN_Hook', '-lkernel',
     '-lSceSysmodule', '-lSceSystemService', '-lSceUserService'))
+# The deepest call chain of the flip and submit hooks against what own_stack.h allows for it: a game may call them on a small stack.
+Run $cfg.python @('-I', "$root/tools/stack_depth.py", "$out/vcfg_classic.elf", '--objdump', "$ll/llvm-objdump.exe", '--check')
 Push-Location $out
 try {
     Run "$tc/bin/windows/create-fself.exe" @('-in=vcfg_classic.elf', '-out=vcfg_classic.oelf', '-lib=vcfg_classic.prx', '--paid', '0x3800000000000011')

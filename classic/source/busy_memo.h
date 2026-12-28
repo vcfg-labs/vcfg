@@ -136,3 +136,25 @@ static inline int gbm_wait_line(char *out, size_t cap, const char *memo, unsigne
     int n = snprintf(out, cap, "%.*s left=%u next=%u%s", (int)(head - memo), memo, left, next, tail);
     return n > 0 && (size_t)n < cap;
 }
+
+/* hdr memo core (pure: tools/tests/test_hdr_memo.py) */
+// "CANVAS HDR PQ": the canvas takes no HDR10 picture, classic 2.36 does, so such a game starts classic. Frame 120 cannot tell whether a game is one:
+// in the logs the switch to HDR10 comes at flip 94 to 1607, and in one game at 116 in one start and at 125 in the next (CUSA24705). So the memo
+//   - goes only after HDM_SDR_FLIPS flips of a start without HDR10 (the player has turned HDR off);
+//   - is written also by a canvas start that shows native frames for HDM_STOP_US because the game has turned to HDR10;
+//   - comes back when HDR10 follows after all in the start that took it away.
+#define HDM_SDR_FLIPS 3600u
+#define HDM_STOP_US   5000000ull   // a game may pass through HDR10 while it sets its display up
+enum { HDM_NONE = 0, HDM_WRITE = 1, HDM_JUDGE = 2 };
+typedef struct { uint64_t stop_t; int pq, wrote, judged, gone; } HdrMemo;   // gone: the caller has taken the memo away
+// pq: the game's buffers are HDR10 now; stop: the canvas runs, shows native frames because of that, and the next start would read the memo
+static inline int hdm_step(HdrMemo *m, uint64_t now, uint32_t flips, int pq, int stop)
+{
+    if (pq) m->pq = 1;
+    if (!stop) m->stop_t = 0u;
+    else if (!m->stop_t) m->stop_t = now ? now : 1u;
+    if (!m->wrote && ((stop && now - m->stop_t >= HDM_STOP_US) || (m->gone && pq))) { m->wrote = 1; return HDM_WRITE; }
+    if (!m->judged && !m->pq && flips >= HDM_SDR_FLIPS) { m->judged = 1; return HDM_JUDGE; }
+    return HDM_NONE;
+}
+/* end hdr memo core */

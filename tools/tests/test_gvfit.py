@@ -575,7 +575,9 @@ def part_d() -> None:
     gmv = (ROOT / "classic" / "canvas" / "gmv.py").read_text(encoding="utf-8")
     bld = (ROOT / "classic" / "canvas" / "build.py").read_text(encoding="utf-8")
     # the canvas reads gmv_stats once (mst, 3e86c65) for the check, the strict check and the fit
-    assert "const float *mst = (const float *)(g_work + CV_O(GMV_STATS));" in cl
+    # (from the pool, or with another canvas behind it from the copy of this frame's: two_canvas)
+    assert cl.count("const float *mst = ev_stats;") == 1
+    assert "const float *ev_stats = (const float *)(late ? ev + CV_EV_STATS : g_work + CV_O(GMV_STATS));" in cl
     hook = re.search(r"#if CV_TRUST && CV_WIDE && defined\(GV_HAS_FIT\)\n\s*if \(cv_mv_spend && cv_mv_wpend\) "
                      r"gv_mvfg_fit\(mst, cv_mv_wpgen\);", cl)
     assert hook, "the fit gets the shadow frames of a wide target only"

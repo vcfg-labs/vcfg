@@ -6689,6 +6689,7 @@ int gv_zfg_look(uint32_t t[2][8], int *zrev)
     g_zlook_a = i ? a : a0;
     return i ? 2 : 1;
 }
+int gv_zfg_looking(void) { return __atomic_load_n(&g_znoise, __ATOMIC_ACQUIRE) != 0u; }
 // the answer of the canvas about the surface in question (the copy, or the drawn one alone): plausible depth, how many of its 64 cells hold a
 // word that is none (drawn_marks: of the drawn one; when that holds depth itself it comes before every copy). And the drawn one against the
 // copy (looked at, or in use): cells it is readable in, and those with the same words

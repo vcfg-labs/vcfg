@@ -67,6 +67,8 @@ static int ps4_stat(const char *p, Ps4Stat *st)
     return 0;
 }
 static void lg_drain(void) { g_drained++; }
+static int g_last_run;                                                      /* last_run.h: written while the game still runs, before the call */
+static void lr_now(void) { g_last_run = g_calls ? -1 : g_last_run + 1; }
 /* the game while the io thread waits: a flip every 33 ms, shown two refreshes later, until its thread is held; the GPU; a slow display */
 typedef struct { int flipPendingNum, gcQueueNum; } VoFlipStatus;
 static volatile uint64_t g_mr_hold_until;
@@ -137,7 +139,7 @@ static void begin(void)
     g_rm = OPT_RM_OPEN; g_uc = OPT_UC_OPEN; g_boot = 0; g_answer = 0; g_look = 0;
     start(PROFILE);
     g_mr_hold_until = 0; g_inject_on = 8; g_mbuf_state = 1; g_valve = g_gpu_busy = g_no_flips = g_stuck_flip = g_status_rc = g_pending = 0; g_hz_ok_t = g_hz_bad_t = 0; g_shown = 0; g_hz_bad = -1;
-    g_calls = g_drained = g_hz_at = g_saved_at = g_told = g_wanted = g_wanted_at = 0; g_mounts = g_dirs = g_mount_late = 0; g_root = 1;
+    g_calls = g_last_run = g_drained = g_hz_at = g_saved_at = g_told = g_wanted = g_wanted_at = 0; g_mounts = g_dirs = g_mount_late = 0; g_root = 1;
     open_menu();
 }
 static void waiting(void) { begin(); go(OPT_ROW_RENDER); press(PAD_RIGHT); }   /* "restart the game" is on the row */
@@ -252,7 +254,7 @@ int main(void)
         CHECK(!g_calls && !g_told && !g_menu_open && !strcmp(g_osd_toast, "SAVING, WAIT") && g_osd_toast_until > g_now && key("render_mode") == 1); twice(); CHECK(!g_calls);
         g_mounts = 0; io(5000); CHECK(!g_calls); open_menu(); go(OPT_ROW_RENDER); twice(); CHECK(g_calls == 1 && g_told == 1 && !strcmp(g_osd_toast, "RESTARTING THE GAME"));
     }
-    waiting(); g_dirs = 0xFFFFu; twice(); CHECK(g_calls == 1);                              /* the folders stay behind, empty */
+    waiting(); g_dirs = 0xFFFFu; twice(); CHECK(g_calls == 1 && g_last_run == 1);                              /* the folders stay behind, empty */
     waiting(); g_dirs = 0xFFFFu; g_mounts = 4u; twice(); CHECK(!g_calls);
     waiting(); g_root = 0; twice(); CHECK(g_calls == 1); waiting(); g_root = 0; g_mounts = 1u; twice(); CHECK(!g_calls);
     waiting(); go(OPT_ROW_HZ); press(PAD_LEFT); press(PAD_CROSS); go(OPT_ROW_RENDER); CHECK(g_out_hz == 120);
@@ -309,7 +311,7 @@ int main(void)
     /* a new start is asked for exactly where one changes something, and every other text of the two rows says something else */
     for (int st = OPT_RM_HIDDEN; st <= OPT_RM_PICK; st++) for (int m = 0; m < 5; m++) for (int b = 0; b < 5; b++) {   /* to the end of the list: it stopped at NOHALF before */
         OptState o; memset(&o, 0, sizeof(o)); o.render_mode = m; o.rm = st; o.rm_boot = b;
-        const int live = st == OPT_RM_HIDDEN || st == OPT_RM_FILE || st == OPT_RM_LIVE || st == OPT_RM_WAIT || st == OPT_RM_SOON || st == OPT_RM_LOOK || st == OPT_RM_PICK || (m && st == OPT_RM_NONE);
+        const int live = st == OPT_RM_HIDDEN || st == OPT_RM_FILE || st == OPT_RM_LIVE || st == OPT_RM_WAIT || st == OPT_RM_SOON || st == OPT_RM_LOOK || st == OPT_RM_PICK || (m && (st == OPT_RM_NONE || st == OPT_RM_CRASHED));
         const int want = !live && (m != b || (m && (st == OPT_RM_NEXT || st == OPT_RM_OPEN || st == OPT_RM_STEP)));
         if (opt_wants_restart(opt_render(&o)) != want) { printf("render %d %d %d: %s\n", st, m, b, opt_render(&o).why); return 1; }
         CHECK(!m || st == OPT_RM_HIDDEN || opt_render(&o).why[0]);
@@ -374,6 +376,7 @@ M = [
     ("nothing is said, the menu stays", '    snprintf(g_osd_toast, sizeof(g_osd_toast), "RESTARTING THE GAME");   // not mr_say: the menu does not close in between\n', ""),
     ("a refusal is not said", '    else mr_say(saving ? "SAVING, WAIT" : "RESTART REFUSED: CLOSE + START GAME");\n', "    else g_menu_open = 0;\n"),
     ("120 Hz in the game that ends", "r < 0 && hz > 60 ? HZ_ASKED : 0", "hz > 60 ? HZ_ASKED : 0"),
+    ("what the start did is not written", "    lr_now();   // last_run.h\n", ""),
     ("a start that died", "    start_wanted(1);", "    ;"),   # with it all of start_wanted.h, "Unlock FPS" too, which had a call of its own
     ("a refusal", "    start_wanted(0);\n", ""),
     ("the menu can be opened meanwhile", "    __atomic_store_n(&g_menu_open, 2, __ATOMIC_RELEASE);\n", ""),

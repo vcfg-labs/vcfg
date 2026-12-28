@@ -581,6 +581,7 @@ static int slotplan_on(void) {{ return 0; }}
 static int g_fg_off;
 static uint32_t fg_eff_mult_now(void) {{ return 2u; }}
 {fn(main_c, "static int uncap_flip(void)")}
+static int32_t native_flip_rate(void) {{ return !uncap_flip() && g_game_flip_rate >= 0 ? g_game_flip_rate : 0; }}   /* the lock by the display: test_flip_rate_unlock.py */
 {fn(main_c, "static int32_t hfr_desired_flip_rate(void)")}
 static int32_t raw_sceVideoOutSubmitFlip(int32_t h, int32_t idx, uint32_t mode, int64_t arg);
 static int32_t vo_submit_flip_raw(int32_t h, int32_t idx, uint32_t mode, int64_t arg) {{ return raw_sceVideoOutSubmitFlip(h, idx, mode, arg); }}
@@ -1617,7 +1618,7 @@ int main(int argc, char **argv) {{
         ASSERT(g_safe_active == 0 && g_cv_10bit == 0 && sim_ours_in_kernel() == 0 && g_sim_scan_only_starts == 1);
         ASSERT(vfs_get("/data/bb_probe/classic-CUSA08519.auto") != NULL);
         ASSERT(strstr(g_lg_history, "LADDER step 4 (classic_memo):") != NULL && strstr(g_lg_history, "CANVAS HDR PQ") != NULL);
-        ASSERT(g_vn_sent_n == 1 && strstr(g_vn_sent[0], "HDR PQ (0x88740000)") != NULL &&
+        ASSERT(g_vn_sent_n == 1 && strstr(g_vn_sent[0], "HDR is on") != NULL &&
                strstr(g_vn_sent[0], "restart the game for FG (classic 2.36)") != NULL);
 
         // Launch 2 of CUSA08519 with classic-CUSA08519.auto: starts classic from plugin_load!

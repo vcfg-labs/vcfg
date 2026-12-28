@@ -935,7 +935,7 @@ static void cv_c236_harvest(volatile uint64_t *t, uint64_t before_gather, uint64
     }
     cv_c236_win += sum;
 #if CV_CAMCAP
-    if (cv_c236_zcp && cv_c236_work && gv_camvec_allowed() && (cv_c236_n & 7u) == 0u) {   /* camcap R7: every 8th tier frame, */
+    if (!cv_next_seq && cv_c236_zcp && cv_c236_work && gv_camvec_allowed() && (cv_c236_n & 7u) == 0u) {   /* camcap R7: every 8th tier frame, */
         const volatile float *zsm = (const volatile float *)(cv_c236_work + CV_C236_ZSAMP);   /* the most-moving one kept */
         cv_np_fresh(zsm, 3600u * 16u);
         gv_camcap_check(zsm, 3600u, 80u, 24.f);
@@ -990,7 +990,8 @@ static void cv_c236_harvest(volatile uint64_t *t, uint64_t before_gather, uint64
         }
         uint32_t acc = 0u, med = 0u;
         for (; med < 127u; ++med) { acc += hist[med]; if (acc > 4080u) break; }
-        cv_c236_tb_on = med >= __atomic_load_n(&cv_c236_tb_thr, __ATOMIC_ACQUIRE);
+        if (!cv_next_seq || !cv_next_begun())   /* two_canvas: else the next frame has written over F prev, the last answer holds */
+            cv_c236_tb_on = med >= __atomic_load_n(&cv_c236_tb_thr, __ATOMIC_ACQUIRE);
         cv_c236_tb_n++; cv_c236_tb_sum += med; if (med > cv_c236_tb_max) cv_c236_tb_max = med;
         if (cv_c236_tb_sent) cv_c236_tb_blend++;
     }
@@ -1005,12 +1006,12 @@ static void cv_c236_harvest(volatile uint64_t *t, uint64_t before_gather, uint64
             a = t[CV_C236_ZST + 3u]; b = t[CV_C236_ZST + 6u];
             cv_c236_zc_ticks[6] += b >= a ? b - a : 0;
             cv_c236_zc_ticks[0]++;
-            const volatile uint32_t *zt = (const volatile uint32_t *)(cv_c236_work + CV_C236_ZCM + 0x88F00u);
+            const volatile uint32_t *zt = (const volatile uint32_t *)(cv_next_seq ? cv_ctl + cv_pending_slot * CV_SLOT_BYTES + CV_EV_ZCM + 64u : cv_c236_work + CV_C236_ZCM + 0x88F00u);
             cv_np_fresh(zt, 4u);
             uint32_t nt = *zt;
             cv_c236_zc_tsum += nt; if (nt > cv_c236_zc_tmax) cv_c236_zc_tmax = nt; if (nt > 2048u) cv_c236_zc_tcap++;
         }
-        const volatile float *zm = (const volatile float *)(cv_c236_work + CV_C236_ZCM);
+        const volatile float *zm = (const volatile float *)(cv_next_seq ? cv_ctl + cv_pending_slot * CV_SLOT_BYTES + CV_EV_ZCM : cv_c236_work + CV_C236_ZCM);
         cv_np_fresh(zm, 64u);
         float inl = zm[13];
         cv_c236_zc_okprev = zm[14] > 0.5f;

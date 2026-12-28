@@ -59,6 +59,8 @@ void gv_zfg_invalid(uint32_t gen);
 void gv_zfg_noise(uint32_t gen);   // its words are no depth: gv_zfg_target hands out a flat depth for them, the vectors run on
 int  gv_zfg_flat(void);            // 1 = the T# handed out last is a flat depth
 int  gv_zfg_look(uint32_t t[2][8], int *zrev);  // canvas_look shall read these in this frame (not for the picture): 1 the drawn surface, 2 + a copy
+#define GV_HAS_ZLOOKING 1
+int  gv_zfg_looking(void);                      // the depth target holds noise or none: such looks are going on
 void gv_zfg_looked(int depth, uint32_t marks, uint32_t drawn_marks, uint32_t real, uint32_t equal);   // its answer
 #define GV_HAS_ZSTALE 1
 void gv_zfg_stale(uint32_t gen, int on);   // DEPTHFIX-b: a proven depth implausible for 90 frames

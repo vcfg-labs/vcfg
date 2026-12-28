@@ -59,6 +59,7 @@ static int g_dbg_hooks;
 static int g_dm_hooks;
 #include "own_alloc.h"
 #include "../../overlay/other_fg.h"
+#include "own_stack.h"      // OWN STACK: the flip and submit hooks when the game calls them from a fiber
 static volatile uint32_t g_dbg_allocs;
 static volatile uint32_t g_dbg_maps;
 static volatile uint32_t g_dbg_alloc_fail;  // the game's own refused requests (after valve/shaving): one input of the safe-mode check
@@ -118,6 +119,18 @@ static inline void game_oom_stamp(uint64_t len, int desc_probe)
 #define EF_GAME_DM(len) do { } while (0)
 #define EF_KEEP(s, e, len, al) g_pre_floor
 #define EF_VALVE_RAN(had, len) ((void)(had))
+#endif
+#ifndef CF_REPORT   /* crash_facts.h, the same */
+#define CF_GAME_ALLOC(len) do { } while (0)
+#define CF_GAME_FREE(len) do { } while (0)
+#define CF_REPORT(c, b, us) do { } while (0)
+#define CF_REPORT_TEXT(c, b, rip) do { } while (0)
+#endif
+#ifndef OP_CALLER   /* other_plugin.h, the same */
+#define OP_HOOKED(fn) do { } while (0)
+#define OP_IMAGE(s, e) do { } while (0)
+#define OP_CALLER(c) do { } while (0)
+#define OP_REPORT(c, b) do { } while (0)
 #endif
 #ifndef GFL_FREE_FOR   /* gf_ladder.h, the same */
 #define GFL_FREE_FOR(s, e, len, al, bundle) 0
@@ -650,6 +663,60 @@ static int crash_addr_readable(uintptr_t addr, size_t len)
     if ((uintptr_t)vq.unk02 < addr + len) return 0;
     return (vq.unk04 & 1) != 0;
 }
+// ... and nobody writes there: addr lies in the first segment (code and constants) of the module that `code` is in, and its page is not
+// writable for the CPU or the GPU. What a game has put together itself, a name for one, is never in such a place.
+static int crash_constant(uintptr_t addr, size_t len, uintptr_t code)
+{
+    for (int i = 0; i < g_crash_nmods; i++) {
+        const uintptr_t lo = g_crash_mods[i].base0, hi = g_crash_mods[i].end0;
+        if (code < lo || code >= hi) continue;
+        if (addr < lo || addr >= hi || len > hi - addr) return 0;
+        OrbisKernelVirtualQueryInfo vq;
+        memset(&vq, 0, sizeof(vq));
+        return sceKernelVirtualQuery((const void *)addr, 0, &vq, sizeof(vq)) == 0 && (uintptr_t)vq.unk02 >= addr + len && (vq.unk04 & 0x33) == (vq.unk04 & 0x11) && (vq.unk04 & 1);
+    }
+    return 0;
+}
+
+// What lies around the address of the fault: up to four mappings below it, the one it hits, four above. Who took a page away from under the game shows
+// there (a piece of ours beside a hole). Behind the lines a start reads back (submit_hold.h looks at the first 4 KB only).
+#define CMAP_BELOW 0x1000000u   // 1024 pages of 16 KB at most
+static void crash_map_around(int fd_c, int fd_b, uintptr_t addr)
+{
+    OrbisKernelVirtualQueryInfo q[8];
+    uint32_t n = 0, above = 0;
+    uintptr_t at = addr > CMAP_BELOW ? addr - CMAP_BELOW : 0;
+    if (addr < 0x10000u || addr >> 47) return;
+    for (int i = 0; i < 4096 && above < 4u; i++) {
+        OrbisKernelVirtualQueryInfo *v = &q[n % 8u];
+        memset(v, 0, sizeof(*v));
+        if (sceKernelVirtualQuery((const void *)at, 1, v, sizeof(*v)) != 0 || (uintptr_t)v->unk02 <= at) break;
+        above += (uintptr_t)v->unk01 > addr;
+        at = (uintptr_t)v->unk02;
+        n++;
+    }
+    crash_write_both(fd_c, fd_b, "  MAP around the fault address:\n");
+    for (uint32_t i = n > 8u ? n - 8u : 0u; i < n; i++) {
+        const OrbisKernelVirtualQueryInfo *v = &q[i % 8u];
+        const uintptr_t lo = (uintptr_t)v->unk01, hi = (uintptr_t)v->unk02;
+        crash_write_both(fd_c, fd_b, "    %c 0x%llx..0x%llx %lluK prot=0x%x %s '%.31s'\n", lo <= addr && addr < hi ? '*' : lo > addr ? '+' : '-', (unsigned long long)lo, (unsigned long long)hi,
+                         (unsigned long long)((hi - lo) >> 10), (unsigned)v->unk04, v->isFlexibleMemory ? "flex" : v->isDirectMemory ? "dm" : "other", v->name);
+    }
+}
+
+// SIGTRAP with the code TRAP_TRACE: the CPU has stepped or has met a debug register. That is the trace of a debugger or of a loader, never a fault of the
+// game: nexHEN leaves its breakpoint at the entry of the game armed (CUSA07408, 2 ms behind plugin_load), and the game goes on behind it. So no report,
+// which would switch things off in the next start. RF lets the instruction pass this time, TF ends the stepping. 64 are let go, then it is a report after all.
+#define TRAP_LET 64u
+static volatile uint32_t g_trap_n;
+static int crash_is_trace(int sig, const void *info, void *uctx)
+{
+    if (sig != 5 || !info || !uctx || *(const int *)((const uint8_t *)info + 8) != 2) return 0;
+    if (__atomic_fetch_add(&g_trap_n, 1u, __ATOMIC_ACQ_REL) >= TRAP_LET) return 0;
+    uint64_t *fl = &((uint64_t *)uctx)[30];   // RFLAGS
+    *fl = (*fl & ~0x100ull) | 0x10000ull;
+    return 1;
+}
 
 static volatile int g_crash_tid = 0;    // the thread that writes the report
 static volatile int g_crash_done = 0;   // it is written
@@ -677,6 +744,7 @@ static void crash_sig_handler(int sig, void *info, void *uctx)
     // lives. Any other fault (unguarded, another thread, si_addr in the NULL page or in the plugin's own module) falls
     // through to the normal report below.
     vcfg_probe_recover(sig, info, uctx);
+    if (crash_is_trace(sig, info, uctx)) return;
     if (__atomic_exchange_n(&g_in_crash, 1, __ATOMIC_ACQ_REL) != 0) { crash_again(sig, scePthreadGetthreadid()); return; }
     g_crash_tid = scePthreadGetthreadid();
     flush_map_run();
@@ -758,20 +826,25 @@ static void crash_sig_handler(int sig, void *info, void *uctx)
         size_t dm_4k = dm_avail_range(0, (long)dm_tot, 0x4000u, NULL);
         crash_write_both(fd_c, fd_b,
             "  MEM_STATE: dm_total=0x%zx free_2mb=0x%zx free_16kb=0x%zx | pre_mem=%p(phys=0x%lx sz=0x%zx) pre_work=%p(phys=0x%lx sz=0x%zx) pre_gpu=%p(phys=0x%lx sz=0x%zx)\n"
-            "  API_COUNTS: allocs=%u(fail=%u) maps=%u releases=%u batch_maps=%u(fail=%u) shaves=%d(shaved_bytes=0x%zx)\n"
-            "  FG_STATE: res=%ux%u pitch=%u fmt=0x%x(sup=%d) ngame=%d nmid=%d mbase=%d nbuf=%d mbuf_state=%d gpu_state=%d pcopy=%d/%d safe=%d/%d\n"
-            "  CFG_STATE: fg=%d mode=%d preset=%d shave_mode=%d reg_mode=%d pace_order=%d pcopy_cfg=%d two_buf=%d gv=%d\n",
+            "  API_COUNTS: allocs=%u(fail=%u) maps=%u releases=%u batch_maps=%u(fail=%u) shaves=%d(shaved_bytes=0x%zx)\n",
             dm_tot, dm_2m, dm_4k,
             g_pre_mem, g_pre_mem_phys, g_pre_size,
             g_pre_work, g_pre_work_phys, g_pre_work_sz,
             g_pre_gpu, g_pre_gpu_phys, (size_t)g_gpu_sz,
             g_dbg_allocs, g_dbg_alloc_fail, g_dbg_maps, g_dbg_releases, g_dbg_batch_maps, g_dbg_batch_fail,
-            g_shave_n, total_shaved_bytes(),
+            g_shave_n, total_shaved_bytes());
+        crash_write_both(fd_c, fd_b,   // a call of its own: the four lines together are longer than its buffer
+            "  FG_STATE: res=%ux%u pitch=%u fmt=0x%x(sup=%d) ngame=%d nmid=%d mbase=%d nbuf=%d mbuf_state=%d gpu_state=%d pcopy=%d/%d safe=%d/%d\n"
+            "  CFG_STATE: fg=%d mode=%d preset=%d shave_mode=%d reg_mode=%d pace_order=%d pcopy_cfg=%d two_buf=%d gv=%d\n",
             g_bw, g_bh, g_pitch, g_attr.format, g_fmt_supported,
             g_ngame, g_nmid, g_mbase, g_nbuf, g_mbuf_state, g_gpu_state, g_pcopy_avail, g_pcopy_on, g_safe, g_safe_active,
             g_cfg.framegen, g_cfg.mode, g_cfg.preset, g_cfg.shave_mode, g_cfg.reg_mode, g_cfg.pace_order,
             g_cfg.present_copy, g_cfg.two_buffer, g_cfg.game_vectors);
+        CF_REPORT(fd_c, fd_b, us);
+        OP_REPORT(fd_c, fd_b);
     }
+    if (uctx) CF_REPORT_TEXT(fd_c, fd_b, (uintptr_t)((const uint64_t *)uctx)[28]);
+    if (sig != 5) crash_map_around(fd_c, fd_b, si_addr);
 
     if (si_addr >= 32 && crash_addr_readable(si_addr - 32, 64)) {
         const uint8_t *ip = (const uint8_t *)(si_addr - 32);
@@ -810,9 +883,16 @@ static void crash_sig_handler(int sig, void *info, void *uctx)
                 if (!best_rsp || i == 31) best_rsp = v;
             }
         }
-        if (best_rsp) {
-            const uintptr_t *sp = (const uintptr_t *)best_rsp;
-            crash_write_both(fd_c, fd_b, "  STACK BACKTRACE (from RSP=0x%lx):\n", (unsigned long)best_rsp);
+        // The stack pointer itself first: a fiber's stack is game memory, not at 0x7.... What was found there is then the thread's own stack.
+        const uintptr_t rsp = (uintptr_t)uc[31], real = rsp && crash_addr_readable(rsp, 128) ? rsp : 0;
+        const uintptr_t from[3] = { real, os_from(real), best_rsp == real ? 0 : best_rsp };
+        if (g_os_runs || g_os_without)
+            crash_write_both(fd_c, fd_b, "  OWN STACK: %u calls on a stack of ours, %u without one, now %s (caller 0x%lx)\n", g_os_runs, g_os_without,
+                             from[1] ? "on ours" : "not on ours", (unsigned long)from[1]);
+        for (int k = 0; k < 3; k++) {
+            if (!from[k] || !crash_addr_readable(from[k], 128)) continue;
+            const uintptr_t *sp = (const uintptr_t *)from[k];
+            crash_write_both(fd_c, fd_b, "  STACK BACKTRACE (from RSP=0x%lx):\n", (unsigned long)from[k]);
             int hits = 0;
             for (int i = 0; i < 96 && hits < 24; i++) {
                 if (!crash_addr_readable((uintptr_t)&sp[i], 8)) break;
@@ -1207,6 +1287,8 @@ static void crash_handler_watch(uint64_t now_us)
 {
     static uint64_t t_next;
     static int logged;
+    static uint32_t traps;
+    if (g_trap_n != traps) { traps = g_trap_n; lg("SIGTRAP of a debugger or a loader: %u let go, no crash\n", traps); }
     if (logged || !g_dbg_hooks || now_us < t_next) return;
     t_next = now_us + 5000000ull;
     OrbisSigaction cur;
@@ -1982,7 +2064,12 @@ static int32_t shave_game_alloc(long s, long e, size_t len, size_t align, int ty
                          (boot_phase || post_menu_world_arena || shave_plugin_holds_dm_in(s, e)) &&
                          !(cusa04529_audio_fix() && len == AUDIO_FIX_TAIL && type == 0) &&
                          !(is_desc_probe && len > 0x400000u && shave_av >= 0x40000u);
-        int tail_only = !real_shave && shave_av == 0 && shave_plugin_took_dm(already_shaved) &&
+        // A request that leaves the kernel ONE place (the range is its own length) below the top of the pool comes from a game that counts the
+        // addresses itself and maps there whatever the answer says. An address above the pool sends it into our own block: 0x80020010, dead within
+        // 0.1 s (CUSA05486 and the others of that engine, 12 reports). At the top about 40 titles ask like that and take the answer.
+        const int one_place = (size_t)(e - s) < len + eff_align && e < (long)(sceKernelGetDirectMemorySize() & ~(size_t)0x1FFFFF) &&
+                              dm_avail_range(0, (long)sceKernelGetDirectMemorySize(), eff_align, NULL) >= len;
+        int tail_only = !one_place && !real_shave && shave_av == 0 && shave_plugin_took_dm(already_shaved) &&
                         !cusa04529_audio_fix() && (!boot_phase || g_mbuf_state == 1 || len >= 0x100000u) &&
                         (g_pre_mem || g_mbuf_state == 1 || !boot_phase || has_large_arena_shave) &&
                         ((g_pre_mem && len <= g_pre_size && already_shaved + len <= g_pre_size) ||
@@ -2173,8 +2260,8 @@ int32_t sceKernelAllocateDirectMemory_hook(long s, long e, size_t len, size_t al
         e > s && (size_t)(e - s) >= len) {
         size_t need_tail = AUDIO_FIX_TAIL;
         size_t real_len = len - need_tail;
-        if (g_pre_mem && g_pre_size > 0x800000u)
-            shrink_early_mem_to(0x800000u);
+        if (g_pre_mem && g_pre_size > g_pre_floor)
+            shrink_early_mem_to(g_pre_floor);
         int32_t sr = HOOK_CONTINUE(sceKernelAllocateDirectMemory,
                                    int32_t (*)(long, long, size_t, size_t, int, long *),
                                    s, e, real_len, align, type, phys);
@@ -2183,6 +2270,12 @@ int32_t sceKernelAllocateDirectMemory_hook(long s, long e, size_t len, size_t al
         if ((uint32_t)sr == 0x80020023u && yield_early_dm_in_range(s, e, eff_align))
             sr = HOOK_CONTINUE(sceKernelAllocateDirectMemory, int32_t (*)(long, long, size_t, size_t, int, long *),
                                s, e, real_len, align, type, phys);
+        // the 10 MB floor of a Pro title: the title's sound comes before our 2 MB more
+        if ((uint32_t)sr == 0x80020023u && g_pre_floor > 0x800000u && g_pre_mem && g_pre_size > 0x800000u) {
+            shrink_early_mem_to(0x800000u);
+            sr = HOOK_CONTINUE(sceKernelAllocateDirectMemory, int32_t (*)(long, long, size_t, size_t, int, long *),
+                               s, e, real_len, align, type, phys);
+        }
         if (sr == 0 && phys) {
             LATE60_NOTE_GAME_ALLOC();
             record_shave_entry(*phys, real_len, len, type);
@@ -2426,6 +2519,8 @@ int32_t sceKernelAllocateDirectMemory_hook(long s, long e, size_t len, size_t al
             game_oom_stamp(len, desc_probe);
         }
         MP_CALL(mp_on_alloc(r, (r == 0 && phys) ? *phys : 0L, s, e, len, align, type, caller));
+        if (r == 0) CF_GAME_ALLOC(len);
+        OP_CALLER(caller);
         int early_boot = (g_flips < INJECT_AFTER_FLIPS && g_vo_submit_flips < INJECT_AFTER_FLIPS);
         if (r != 0 || (early_boot && (len >= 0x100000u || acnt <= 48u)))
             STAGE("game AllocateDirectMemory(len=0x%zx align=0x%zx type=%d range=0x%lx..0x%lx) = 0x%08x phys=0x%lx caller=%p",
@@ -3077,6 +3172,7 @@ static int32_t handle_release_dm_common(off_t start, size_t len, int is_checked,
         uint32_t rcnt = __atomic_add_fetch(&g_dbg_releases, 1u, __ATOMIC_ACQ_REL);
         api_ring_push("ReleaseDM(phys=0x%lx len=0x%zx) = 0x%08x c=%p", (long)start, len, (unsigned)r, caller);
         MP_CALL(mp_on_release((long)start, len, r));
+        if (r == 0) CF_GAME_FREE(len);
         int early_boot = (g_flips < INJECT_AFTER_FLIPS && g_vo_submit_flips < INJECT_AFTER_FLIPS);
         if (r != 0 || (early_boot && (len >= 0x100000u || rcnt <= 32u)))
             STAGE("game ReleaseDirectMemory(phys=0x%lx len=0x%zx) = 0x%08x caller=%p", (long)start, len, (unsigned)r, caller);
@@ -3336,11 +3432,14 @@ int32_t sceKernelVirtualQuery_hook(const void *addr, int flags, OrbisKernelVirtu
 static void debug_hooks_install(void)
 {
     HOOK32(sceKernelAllocateDirectMemory);
+    OP_HOOKED(sceKernelAllocateDirectMemory);
     HOOK32(sceKernelAvailableDirectMemorySize);
     HOOK32(sceKernelMapDirectMemory);
     HOOK32(sceKernelMapNamedDirectMemory);
     g_dm_hooks = 1;
     crash_load_modules();
+    for (int i = 0; i < g_crash_nmods; i++)
+        if (!strcmp(g_crash_mods[i].name, "eboot.bin")) { OP_IMAGE(g_crash_mods[i].base0, g_crash_mods[i].end0); break; }
     for (int i = 0; i < g_crash_nmods; i++) {   // the plugin's own text: callers inside it are the plugin's requests
         uintptr_t self = (uintptr_t)&debug_hooks_install;
         if (self >= g_crash_mods[i].base0 && self < g_crash_mods[i].end0) {

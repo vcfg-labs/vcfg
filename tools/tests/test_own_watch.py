@@ -112,7 +112,7 @@ def main() -> int:
     OUT.mkdir(parents=True, exist_ok=True)
     code = (B[B.index("/* mark core"):B.index("/* end mark core */")] + cut("#define MP_OWN_SPARE", "/* own pool held")
             + cut("#define MP_OWN_LOW", "\n\n") + "\n" + cut("static void own_mark_path(", "static void *sfp_thread(void *arg)")
-            + M[M.index("static int fg_stopped(void)"):M.index("// Option status (opt_status.h) from the settings c")])
+            + M[M.index("static int fg_stopped(void)"):M.index("// The canvas shows native frames because the game has turned to HDR")])
     c, exe = OUT / "t.c", OUT / "t.exe"
     c.write_text(C.replace("@CODE@", code), encoding="utf-8")
     subprocess.run(host_cc.cmd("-std=gnu11", "-O1", "-Wall", "-Wno-unused-but-set-variable", "-Wno-unused-but-set-global", "-Werror", str(c), "-o", str(exe)), check=True)

@@ -20,7 +20,7 @@ B. Static: plugin_load uses the helpers exactly in that order and form (so the m
    writes nothing under NEW; the LADDER line names a non-AUTO choice; cfg_defaults sets fg_path / pro_try; the key is
    parsed, copied at start and kept by the in-game menu save.
 C. Launcher: fg_path round trip vcfg_launcher.ini -> App -> config-<CUSA>.ini -> the plugin's own key parser; R2 on 06 BETA
-   cycles AUTO -> NEW -> CLASSIC -> AUTO; save writes it to both files; the advisor names a CLASSIC choice.
+   cycles AUTO -> NEW -> CLASSIC -> AUTO; save writes it to both files.
 D. The real decision block of plugin_load, compiled unchanged, plays starts of one title on files held in memory: under
    AUTO a memo boots classic for every fg_ver / target_hz / fg_mult, with and without the pool flag, base PS4 and Pro.
    The CUSA09171 case is replayed with the real frame-120 gate, refusal and ladder: memo, toast, classic at the next start.
@@ -432,7 +432,6 @@ check(ss.count("fg_path_append(buf, sizeof(buf), a->fg_path);") == 1 and ss.coun
 check("if (b & PAD_R2) return ACT_FG_PATH_CYCLE;" in func(LAPP, "int app_input(App *a, uint32_t b)"), "C: R2 on 06 BETA")
 check("else if (act == ACT_FG_PATH_CYCLE) do_fg_path_cycle(a);" in LMAIN, "C: dispatched")
 check("fg_path_next(a->fg_path)" in func(LMAIN, "static void do_fg_path_cycle(App *a)"), "C: cycles")
-check('strstr(line, "[fg_path CLASSIC honoured]")' in LMAIN and '"[fg_path %s %s%s] "' in MAIN_C, "C: advisor reads the plugin's tag")
 
 # ---------------------------------------------------------------------------------------------------------------- D
 # The engine decision block of plugin_load, compiled unchanged (from the fg_path line to the end of the ladder flags) with the

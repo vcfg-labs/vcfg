@@ -409,6 +409,8 @@ def _c2_rgb_uv(k, name, u, v):
 
 
 def _c2_rgb_at(k, name, px, py):
+    if px in k.at720:                                # 720p variant: the place lies between the pixels (emit.IR.grid720)
+        return _c2_rgb_uv(k, name, k.at720[px][1], k.at720[py][1])
     c = PC._img_load(k, k.desc(TEXTURES[name], 8), px, py, 7)
     return [_c2_q8(k, k.channel(c, j)) for j in range(3)]
 

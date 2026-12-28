@@ -6,7 +6,7 @@
 2. Plugin INI (compiled from main.c with host clang): an old config-<TITLE>.ini without the two keys loads the
    defaults 0 / 1; the menu toggles them; the menu save (cfg_save_game_ini) writes them and they read back.
 3. App (launcher/src, compiled with host clang): the game settings panel toggles the two fields with Left/Right
-   (Pipeline control moved to the last row), an old ini without the keys loads the defaults, and both files the app
+   (a game has no Pipeline control any more: 05 CHECK-UP), an old ini without the keys loads the defaults, and both files the app
    writes carry them.
 """
 import pathlib
@@ -169,7 +169,7 @@ int main(void) {
     a->tab = TAB_GAMES; a->detail = 1; a->row = 0;
     Settings *s = &a->games[0].s;
     printf("default %d %d\n", s->b30, s->shq);
-    for (int i = 0; i < 5; i++) app_input(a, PAD_DOWN);   // 0 -> 4 -> 10 -> 0 -> 4 -> 10
+    for (int i = 0; i < 5; i++) app_input(a, PAD_DOWN);   // 0 -> 4 -> 0 -> 4 -> 0 -> 4
     app_input(a, PAD_RIGHT);
     app_input(a, PAD_DOWN); app_input(a, PAD_LEFT);
     printf("toggled %d %d row %d dirty %d\n", s->b30, s->shq, a->row, a->dirty);
@@ -177,9 +177,6 @@ int main(void) {
     app_input(a, PAD_DOWN); int wrap = a->row;
     app_input(a, PAD_UP);
     printf("last %d wrap %d now %d\n", r7, wrap, a->row);
-    a->row = 10; a->games[0].dev.manual_mode = 0;
-    int act = app_input(a, PAD_RIGHT);               // Pipeline control: CUSTOM
-    printf("pipeline %d act %d\n", a->games[0].dev.manual_mode, act);
     a->tab = TAB_DEFAULTS; a->row = 10; a->dark_theme = 1; app_input(a, PAD_RIGHT);
     printf("theme %d\n", a->dark_theme);
     a->tab = TAB_GAMES; a->detail = 1; a->row = 4; a->games[0].s.fg = 0; a->games[0].menu_off = 1;
@@ -199,10 +196,9 @@ int main(void) {
             out = subprocess.run([str(exe)], capture_output=True, text=True).stdout.splitlines()
         self.assertIn("default 0 0", out)
         # rows of today: 5 and 6 (Below 30, Low latency) are never shown (d0b3e79 slim), 7..9 not for this engine (5043112),
-        # 10 is Pipeline control / Theme (it was 7)
+        # 10 is the Theme, in the defaults only (Pipeline control was there in a game until 2.38-beta5)
         self.assertIn("toggled 0 0 row 0 dirty 1", out)
-        self.assertIn("last 4 wrap 10 now 4", out)
-        self.assertIn("pipeline 1 act 0", out)
+        self.assertIn("last 4 wrap 0 now 4", out)
         self.assertIn("theme 0", out)
         self.assertIn("menu_off 1 0 fg 0", out)   # Off chosen in the app takes the game out of plugins.ini, as ever
 
@@ -269,7 +265,7 @@ int main(void) {
         save = function(APP_MAIN, "save_settings")
         self.assertEqual(save.count('below30=%d\\nshallow_queue=%d\\n'), 2)   # launcher ini + config-<TITLE>.ini
         self.assertIn("a->defaults.b30, a->defaults.shq,", save)
-        self.assertIn("lk, ti, s->b30, s->shq,", save)
+        self.assertIn("lk, s->b30, s->shq,", save)
         self.assertIn("#define SETTINGS_DEFAULT ((Settings){ 1, 0, 40, 1, 0, 0, 0, 1, 60, 2 })", (ROOT / "launcher" / "src" / "app.h").read_text())
 
 

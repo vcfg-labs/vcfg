@@ -24,7 +24,8 @@ One JSON object per game launch, one file per launch.
    - The whole upload has a time budget of 5 s, because it runs before `video_init` (on a black screen). The launcher
      checks the budget before each file, and the same limit cuts the connect, send and read waits of the POST in
      progress. When the budget runs out, it stops and keeps the remaining files for the next start.
-   - It skips the session that is still live, where `end` is `"running"` and mtime is under 60 s old.
+   - It sends a file whose `end` is `"running"` like any other: the launcher and a game never run at the same time, so no session is live then.
+     (Up to 2.38-beta4 a file younger than 60 s was to wait; every file time read as 0 on a console, so none ever did.)
 3. The server accepts only the keys listed below.
    - It drops unknown keys and logs a count of them.
    - It drops an optional key whose value has a wrong type, length or format, stores the rest of the session, and
@@ -156,7 +157,7 @@ A start that changes nothing removes the file.
 |---|---|
 | `PLUGIN_INSTALL` | no plugins were installed; the package's are installed |
 | `PKG_OVER_LIVE` | the live plugins were neither the package's nor a verified OTA set; the package's replace them (an older PKG over an OTA update looks like this) |
-| `PLUGIN_INI_REPAIR` | a pushed set is kept, `plugins.ini` is repaired |
+| `PLUGIN_INI_REPAIR` | the plugin files are right and stay, only `plugins.ini` is repaired (up to 2.38-beta4: for a pushed or an OTA set only) |
 | `PLUGIN_UNCHECKED` | the plugins could not be checked; nothing is changed |
 | `DEV_PUSH` | a set pushed from the PC is kept |
 | `DEV_PUSH_BAD` | a pushed set does not match its list; the package's plugins are installed |

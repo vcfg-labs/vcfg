@@ -998,6 +998,10 @@ static void l_flip(void)
     for (int neo = 0; neo < 2; neo++) {
         clean(0, 0); g_is_neo = neo; g_game_flip_rate = 1; g_out_hz = 60; g_st_fg_on = 0; start2(0, 0); secs(20, 30); CHECK(row(0) == OPT_UC_OPEN, "neo %d: the row", neo);
         g_cfg.uncap_auto = 1; secs(9, 46); CHECK(row_ok(1, ON), "neo %d: live", neo);
+        /* it was on once, the record says that no other limit can be lifted, and it was switched off again: the row stays (25.12, it was gone in the game and still there in the app) */
+        clean(0, 0); g_is_neo = neo; g_game_flip_rate = 1; g_out_hz = 60; g_st_fg_on = 0; start(); secs(20, 46); CHECK(neo || now().none, "none left to try: %s", fs_get(REC));
+        start2(0, 0); secs(20, 30); CHECK(row(0) == OPT_UC_OPEN, "neo %d: off again, the row is still there", neo);
+        g_game_flip_rate = 0; CHECK(row(0) == OPT_UC_HIDDEN, "neo %d: nothing to lift at all: no row", neo);
     }
     /* places to search as well: that goes on as before, and "it works" is only said above 33.5 */
     clean(3, 1); g_game_flip_rate = 1; start(); secs(9, 30); CHECK(row_ok(1, "measuring the game, play on a minute"), "the search"); play(60); start(); CHECK(told() == 1, "and its trial"); secs(9, 60); CHECK(g_ua_trying && row_ok(1, "testing, play on for about a minute"), "60 fps in a menu is no verdict"); play(60); CHECK(now().pick == 0 && row_ok(1, ON), "%s", fs_get(REC));
@@ -1166,6 +1170,7 @@ M = (
     ("no_frames", "u", "return rm && rm < us ? rm : us;", "return rm;"),
     ("flip_live", "u", "if (was >= 0 && on != was) hz_sync_flip_rate_hw();", ";"),
     ("flip_proof", "u", "if (g_ua_flips10 > UA_FREE) return OPT_UC_ON;", "return OPT_UC_ON;"),
+    ("flip_row_off", "u", "return alone || g_ua.st == OPT_UC_HIDDEN ? OPT_UC_OPEN : -1;", "return alone ? OPT_UC_OPEN : -1;"),
     ("flip_over_trial", "u", "if (g_game_flip_rate < 1 || g_ua.k >= 0) return -1;", "if (g_game_flip_rate < 1) return -1;"),
     ("hand", "u", 'if (g_neo_census || ps4_stat(LOG_DIR "/uncap", &st) == 0) {', "if (0) {"),
     ("pro", "u", "if (!g_ua.want || g_is_neo > 0) return;", "if (!g_ua.want) return;"),

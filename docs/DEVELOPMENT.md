@@ -14,7 +14,7 @@ See [compatibility and known issues](COMPATIBILITY.md) before enabling FG for a 
 
 1. **Observe and admit.** Inspect game buffers, pixel format, command submissions and available DirectMemory before enabling generation.
 2. **Generate.** GPU motion estimation and warping synthesize an intermediate image from consecutive game frames. Memory and presentation paths depend on the engine and title profile.
-3. **Present.** Quality, Fast and Sharp choose different pacing or sharpening behavior. When a runtime safety gate rejects a frame, it falls back to native presentation.
+3. **Present.** The classic engine's modes (Quality, Fast, Sharp) choose different pacing or sharpening behavior. When a runtime safety gate rejects a frame, it falls back to native presentation.
 
 Details: [ARCHITECTURE.md](ARCHITECTURE.md).
 

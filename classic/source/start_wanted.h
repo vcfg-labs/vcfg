@@ -9,7 +9,7 @@
 //   classic-<TITLE>.auto                 a start that tries the canvas once more has a longer pause in it already
 //   pad-<TITLE>.txt                      the pad hook, before the game has read its pad for 5 s
 //   hz_try                               an output rate that the console has not outlived yet
-// Not here: safe-<TITLE>.boot and dm_less-<TITLE>.try are gone at frame 120, before there is a menu; memstrike-, adapt- and early- are about
+// Not here: safe-<TITLE>.boot and dm_less-<TITLE>.try are gone at frame 120, before there is a menu; memstrike-, adapt-, early- and hz_died- are about
 // crashes only; .nopool, .lost, .low, .refused and .miss say what a start has seen, however it ends.
 // on = 0: the system has refused. The start goes on, and what still guards it is put back.
 static void start_wanted(int on)

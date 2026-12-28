@@ -22,10 +22,11 @@ HAVE = '#include "flip_args.h"' in M
 
 SEQ = r"""
 /* the numbers a game gives its flips, f = 1, 2, 3 ... */
-enum { COUNT, COUNT_AFTER_2, COUNT_REFUSED, COUNT_AGAIN, COUNT_AT_118, COUNT_LAST,     /* from 1 << 32: held back */
-       NONE = COUNT_LAST, ZERO, FROM_0, FROM_1, BUFFER, CLOCK, UPPER, FLAG, POINTER, FROM_1_32_BY_2, NEAR, SEQ_N };
+enum { COUNT, COUNT_AFTER_2, COUNT_REFUSED, COUNT_AGAIN, COUNT_AT_118, OTHER_AT_2, OTHER_OLDER, OTHER_ALWAYS, OTHER_TWO, COUNT_LAST,     /* from 1 << 32: held back */
+       NONE = COUNT_LAST, ZERO, FROM_0, FROM_1, BUFFER, CLOCK, UPPER, FLAG, POINTER, FROM_1_32_BY_2, NEAR, GAPS, SEQ_N };
 static const char *const k_seq[] = { "count", "count after two other flips", "count, flips refused and sent again", "count that begins again", "count from flip 118",
-    "-1", "0", "from 0", "from 1", "the buffer", "a clock below the frame", "the frame in the upper half", "always 1 << 32", "a pointer", "from 1 << 32 in twos", "1 << 32 once" };
+    "count, flip 2 is another plugin's with 0", "count, flip 2 and 120 with an older number", "count, every second flip another plugin's", "count, two in a row another plugin's",
+    "-1", "0", "from 0", "from 1", "the buffer", "a clock below the frame", "the frame in the upper half", "always 1 << 32", "a pointer", "from 1 << 32 in twos", "1 << 32 once", "1 << 32, then three others before each next one" };
 static int64_t seq_arg(int s, uint32_t f)
 {
     const int64_t K = 1ll << 32;
@@ -35,6 +36,12 @@ static int64_t seq_arg(int s, uint32_t f)
     case COUNT_REFUSED: return K + (f <= 3 ? 0 : f <= 60 ? f - 3 : f <= 66 ? 57 : f - 9);
     case COUNT_AGAIN: return K + (f <= 90 ? f - 1 : f <= 300 ? f - 91 : f - 301);
     case COUNT_AT_118: return f < 118 ? (int64_t)f : K + f - 118;
+    /* The flips of another FG plugin come through the same hooks. Seen: index 14 is flip 2 and flip 120, the number at 120 is the one before the last (CUSA56425: 117, 116, 118) */
+    case OTHER_AT_2: return f == 1 ? K : f == 2 ? 0 : K + f - 2;
+    case OTHER_OLDER: return f == 1 ? K : f == 2 ? K - 1 : f < 120 ? K + f - 2 : f == 120 ? K + 116 : K + f - 3;
+    case OTHER_ALWAYS: return f & 1 ? K + (f - 1) / 2 : K + f / 2 - 2;
+    case OTHER_TWO: return f == 1 ? K : f < 4 ? -1 : f < 9 ? K + f - 3 : f < 11 ? K + 1 : K + f - 5;
+    case GAPS: return f % 4 == 1 ? K + f / 4 : f;
     case NONE: return -1;
     case ZERO: return 0;
     case FROM_0: return f - 1;
@@ -184,10 +191,10 @@ def program(with_counter: bool) -> str:
     hook = A.fn(M, "static int32_t flip_inner_ex(")
     note = gate = funcs = ""
     if with_counter:
-        note = re.search(r"^#ifdef VCFG_FLIP_ARGS\n *fa_flip\(flipArg, g_flips\);\n#endif\n", hook, re.M)[0]
-        gate = re.search(r"^#ifdef VCFG_FLIP_ARGS\n *if \(fa_on\(&g_fa\)\) want_fg = 0;.*\n#endif\n", hook, re.M)[0]
-        funcs = "#define VCFG_FLIP_ARGS 1\n#include \"flip_args.h\"\nstatic FlipArgs g_fa;\n" + "\n".join(
-            A.fn(M, s) for s in ("static void fa_own_rate(void)", "static void fa_refuse(void)", "static void fa_refused(void)", "static void fa_flip(int64_t arg, uint32_t flips)"))
+        note = re.search(r"^#ifdef VCFG_FLIP_ARGS\n *fa_flip\(flipArg, index, g_flips\);\n#endif\n", hook, re.M)[0]
+        gate = re.search(r"^#ifdef VCFG_FLIP_ARGS\n *if \(fa_held\(\)\) want_fg = 0;.*\n#endif\n", hook, re.M)[0]
+        funcs = "#define VCFG_FLIP_ARGS 1\n#include \"flip_args.h\"\nstatic FlipArgs g_fa;\n#include \"flip_once.h\"\nstatic FlipOnce g_fo;\nstatic volatile int g_fo_on;\n" + A.fn(M, "static int fa_held(void)") + "\n" + "\n".join(
+            A.fn(M, s) for s in ("static void fa_own_rate(void)", "static void fa_refuse(void)", "static void fa_refused(void)", "static void fa_flip(int64_t arg, uint32_t index, uint32_t flips)"))
     head = "static void vout_fg_ctx_init(uint32_t handle, int from_vout)\n{"
     assert p.count(head) == 1
     p = p.replace(head, STUBS + funcs + "\n" + head)
@@ -233,7 +240,7 @@ def main() -> int:
         print("the numbers:", r.stdout.strip())
         bad += r.returncode != 0
     seqs = SEQ[SEQ.index("static const char *const k_seq[]"):].split("};")[0].count('"') // 2
-    held = 5
+    held = SEQ[SEQ.index("enum { COUNT"):SEQ.index("COUNT_LAST,")].count(",")      # the kinds in front of COUNT_LAST
     starts = RUN[:RUN.index("#define STARTS")].count('    { "')
     exe = build("flip_args_new", program(HAVE))
     counting = [s * seqs + q for s in range(starts) for q in {0, 1 + s % (held - 1)}]
@@ -261,10 +268,10 @@ def main() -> int:
 
 def hooks() -> int:
     """The harness has one hook; the real two have the same lines, in this order, and nothing between the gate and the pair asks again."""
-    for f, note, arg in (("static int32_t flip_inner_ex(", "fa_flip(flipArg, g_flips);", "flipArg"), ("int32_t sceVideoOutSubmitFlip_hook(", "fa_flip(arg, vf);", "arg")):
+    for f, note, arg in (("static int32_t flip_inner_ex(", "fa_flip(flipArg, index, g_flips);", "flipArg"), ("int32_t sceVideoOutSubmitFlip_hook(", "fa_flip(arg, u_idx, vf);", "arg")):
         h = A.fn(M, f)
-        assert h.count(note) == 1 and h.count("if (fa_on(&g_fa)) want_fg = 0;") == 1, f
-        at, gate = h.index(note), h.index("if (fa_on(&g_fa)) want_fg = 0;")
+        assert h.count(note) == 1 and h.count("if (fa_held()) want_fg = 0;") == 1, f
+        at, gate = h.index(note), h.index("if (fa_held()) want_fg = 0;")
         assert at < h.index("vout_fg_ctx_init("), "the flip that decides frame 120 is counted"
         assert at < re.search(r"\n    tick\(", h).start(), "and the monitor's part of this flip knows it"
         assert gate > h.index("int want_fg =") and not re.search(r"\bwant_fg = (?!0;)", h[gate:]), "nothing puts it back"
@@ -278,7 +285,7 @@ def hooks() -> int:
     # a refusal that is not about memory teaches the next start nothing about memory
     ref = A.fn(M, "static void safe_refuse(const char *why)\n{")
     assert ref.count('strcmp(why, "FLIP COUNT") != 0') == 1 and "g_ss_refused = 0;" in A.fn(M, "static void fa_refuse(void)") and "if (g_ss_refused >= 0) return g_ss_refused;" in M and '#define FA_TAG   "FLIP COUNT"' in (C.SRC / "flip_args.h").read_text(encoding="utf-8")
-    assert 'if (fa_sure(&g_fa)) snprintf(why, sizeof(why), "INERT: SAFE " FA_TAG);' in A.fn(M, "static void opt_state_now(const fg_config_t *c, OptState *s)\n{")
+    assert 'if (fa_sure(&g_fa) && fa_held()) snprintf(why, sizeof(why), "INERT: SAFE " FA_TAG);' in A.fn(M, "static void opt_state_now(const fg_config_t *c, OptState *s)\n{")
     return 0
 
 
@@ -286,14 +293,11 @@ def texts() -> int:
     """On the screen, and in the app: whole, and no name of a game or an engine."""
     v = (C.SRC / "vnotify.c").read_text(encoding="utf-8").replace("\r\n", "\n")
     assert v.count('"VCFG: FG off - this game would crash with it"') == 2
-    app = (C.ROOT / "launcher/src/main.c").read_text(encoding="utf-8").replace("\r\n", "\n")
-    b = app[app.index('} else if (TAG("flip_count")) {'):]
-    b = b[:b.index("is = 1;")]
-    size = {"diag_cause": 64, "diag_stage": 64, "diag_advice": 64, "diag_detail": 192, "step1": 64, "step2": 64, "step3": 64}
-    got = {k: t.replace("%s", "CUSA00000") for k, t in re.findall(r'snprintf\(d->(\w+), sizeof\(d->\1\),\s*"([^"]*)"', b)}
-    assert set(got) == set(size) and all(len(t) < size[k] for k, t in got.items()), {k: len(t) for k, t in got.items()}
-    assert not re.search(r"unity|engine", " ".join(got.values()), re.I)
-    assert "DIAG_INERT" in b and 'STAGE("LADDER step 5 (flip_count)' in M and 'lg("LADDER step 5 (flip_count)' in M
+    app = (C.ROOT / "launcher/src/checkup.h").read_text(encoding="utf-8").replace("\r\n", "\n")   # 05 CHECK-UP: last_run.h writes why=counts
+    say = re.search(r'!strcmp\(r->why, "counts"\)\) SAY\(\w+, "([^"]*)"\)', app).group(1)
+    assert len(say) < 128 and "crash" in say and not re.search(r"unity|engine", say, re.I), say
+    assert '{ "flip count", "counts" }' in (C.SRC / "last_run.h").read_text(encoding="utf-8")
+    assert 'STAGE("LADDER step 5 (flip_count)' in M and 'lg("LADDER step 5 (flip_count)' in M
     return 0
 
 

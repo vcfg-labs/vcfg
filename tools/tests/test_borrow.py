@@ -2,9 +2,10 @@
 """borrow (classic/source/borrow.h): a display buffer the game never shows as the target of the generated frame. The real header runs
 here on a fake game: which buffer counts as idle, every reason not to take one, and every reason to give it back before the next flip."""
 import pathlib
-import shutil
 import subprocess
 import tempfile
+
+import host_cc
 
 ROOT = pathlib.Path(__file__).resolve().parents[2]
 SRC = ROOT / "classic" / "source"
@@ -20,6 +21,10 @@ T = r"""
 #include <stdint.h>
 #include <stdlib.h>
 #include <string.h>
+#ifdef _WIN32
+#include <malloc.h>
+#define aligned_alloc(a, n) _aligned_malloc(n, a)
+#endif
 #define VCFG_NETPOOL 1
 #define LOG_DIR "/x"
 #define VCFG_TRACE_VERSION "9.9"
@@ -135,15 +140,14 @@ int main(void)   // without the flag: the count only
 
 
 def build(hdr, t=T):
-    cc = next(c for c in ("cc", "gcc", "clang") if shutil.which(c))
     with tempfile.TemporaryDirectory() as d:
         p = pathlib.Path(d)
         (p / "h.h").write_text(hdr, encoding="utf-8")
         (p / "t.c").write_text(t, encoding="utf-8")
-        r = subprocess.run([cc, "-std=gnu11", "-Wall", "-Wextra", "-Werror", "-Wno-unused-function", "-Wno-format-truncation", str(p / "t.c"), "-o", str(p / "t")],
+        r = subprocess.run(host_cc.cmd("-std=gnu11", "-Wall", "-Wextra", "-Werror", "-Wno-unused-function", "-Wno-format-truncation", "-Wno-unknown-warning-option", "-Wno-unused-but-set-global", str(p / "t.c"), "-o", str(p / "t.exe"), cc=host_cc.find("cc", "gcc", "clang")),
                            capture_output=True, text=True)
         assert r.returncode == 0, r.stderr
-        r = subprocess.run([str(p / "t")], capture_output=True, text=True, timeout=30)
+        r = subprocess.run([str(p / "t.exe")], capture_output=True, text=True, timeout=30)
         return r.returncode, r.stdout
 
 

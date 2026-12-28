@@ -116,6 +116,61 @@ static inline int32_t fps_lock_steer(uint64_t ready_at_us, uint64_t vblank_us, u
     return ((int32_t)(vb_us / 2u) - (int32_t)d) / 16;
 }
 
+// OWN PACE: how fast the game is when nothing of ours holds it. A game may hand its frames to a thread of its own for the submits: when we
+// hold that thread at the very pace the game keeps by itself (30 + 30 in a game made for 30), a frame that waits for the thread once waits for
+// ever, the thread stays behind by all the frames the game may queue, and the memory of a frame can be taken back under it (CUSA04529: dead
+// some seconds after such a hold began). So a game that needs the asked time by itself is not held to it.
+// Measured over frames in a row that nothing held: those without a generated frame (the first ones of every start), and those of a game that
+// is let go. A pair that is held proves nothing, the display paces it. A stall (our set-up, a load) is where the frames begin to wait, and
+// they come in a row behind it: from there on the game is let go until it has been measured again.
+#define OWN_PACE_N     32u         // frames of a window
+#define OWN_PACE_SKIP  8u          // frames after a stall that do not count: more than a game queues
+#define OWN_PACE_US    100000u     // so long is a stall in any game
+#define OWN_PACE_AGAIN 20000000u   // between two such looks, us
+// A game that is made for 30 leaves that pace now and then: a load, a save, a black screen. Held to its pairs just there, it dies of the same
+// (CUSA04529: 30 for two minutes, 45 behind the save dialog, held, dead 5 s later). So a game that was seen to keep 30 by itself, on the
+// display's own grid, is its own master from there on: a frame of a fast stretch that finds no place in the flip queue goes without
+// its generated one. A game that was faster before has to show it longer: it may be a menu at 30 in a game without a limit.
+#define OWN_PACE_VB    16683u      // a refresh, if nobody says it
+#define OWN_PACE_EVEN  28u         // frames of a window that take whole refreshes
+#define OWN_PACE_CALM  4u          // windows in a row
+#define OWN_PACE_CALM2 16u         // the same behind a faster window
+#define OWN_PACE_QUICK 30u         // faster windows in a row (16 to 30 s) take it back, and two more for each one at 30 before: a game in play, not a save dialog.
+                                   // Logos at 30 say nothing about the game, and a loading screen says nothing either way (CUSA04529 loads 44 s at 46 fps)
+typedef struct { uint64_t last, look; uint32_t n, sum, skip, go, us, vb, even, calm, quick, at30; int fast, own, load, loaded; } OwnPace;   // go: frames it is let go to be measured; us: time per frame, 0 = not known; vb: a refresh at 60; own: see above; load: the game shows a loading screen now, loaded: some of this window was one
+static inline void own_pace_step(OwnPace *p, uint64_t now_us, int counts)          // one real frame, at the end of the hook; counts: nothing held it, see above
+{
+    const uint64_t dt = p->last ? now_us - p->last : 0u;
+    p->last = now_us;
+    if (p->go) p->go--;
+    if (!dt || dt > OWN_PACE_US) {
+        p->n = p->sum = p->even = 0u;
+        p->skip = OWN_PACE_SKIP;
+        if (!p->us || now_us - p->look > OWN_PACE_AGAIN) { p->look = now_us; p->go = OWN_PACE_SKIP + OWN_PACE_N; }
+        return;
+    }
+    if (!counts) { p->n = p->sum = p->even = 0u; p->loaded = 0; return; }
+    if (p->skip) { p->skip--; return; }
+    const uint32_t vb = p->vb ? p->vb : OWN_PACE_VB, d = (uint32_t)dt, k = (d + vb / 2u) / vb, off = d > k * vb ? d - k * vb : k * vb - d;
+    p->even += k >= 2u && off <= vb / 6u;
+    p->loaded |= p->load;
+    p->sum += d;
+    if (++p->n < OWN_PACE_N) return;
+    p->us = p->sum / OWN_PACE_N;
+    const int slow = p->us >= 2u * vb - vb / 32u;
+    if (!slow) p->fast = 1;
+    p->calm = slow && p->even >= OWN_PACE_EVEN ? p->calm + 1u : 0u;
+    p->at30 += p->calm != 0u;
+    if (slow) p->quick = 0u; else if (!p->loaded) p->quick++;
+    if (p->quick >= OWN_PACE_QUICK + 2u * p->at30) p->own = 0;
+    if (p->calm >= (p->fast ? OWN_PACE_CALM2 : OWN_PACE_CALM)) p->own = 1;
+    p->n = p->sum = p->go = p->even = 0u;
+    p->loaded = 0;
+}
+static inline int own_pace_keeps(const OwnPace *p, uint32_t asked_us) { return p->go || (p->us && p->us >= asked_us - asked_us / 64u); }
+// Not slower than 30 + 30: a lock of the player below that is not the pace of the game.
+static inline int own_pace_master(const OwnPace *p, uint32_t asked_us) { const uint32_t vb = p->vb ? p->vb : OWN_PACE_VB; return p->own && asked_us <= 2u * vb + vb / 8u; }
+
 // PAIR PHASE: a pair of 2 refreshes at >= 100 Hz has a place in the flip queue (mid_us: its generated frame comes up). A game
 // that is faster than its pairs hands them over too early: the queue holds it before the submit, or it waits by itself for a
 // buffer on screen, and all that is latency. So the player's lock holds it, after the submit, and its grid moves until

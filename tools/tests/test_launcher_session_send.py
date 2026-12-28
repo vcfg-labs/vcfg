@@ -23,12 +23,18 @@ def main() -> int:
 
     gate = "if (!a->net_telemetry || !a->telemetry_host[0]) return;"
     assert gate in crash, "crash gate changed"
-    assert sess.lstrip().split("\n", 1)[1].lstrip().startswith(gate) or gate in sess.split("opendir")[0], \
+    assert gate in sess.split("opendir")[0], \
         "session gate differs from crash gate"
 
+    # turned off (04 PLUGIN): neither goes, and the switch cannot be moved, since it could not be saved
+    for name, fn in (("crash", crash), ("session", sess)):
+        assert fn.lstrip().startswith("if (a->turned_off) return;"), name + " upload while off"
+    assert func_body(src, "do_telemetry_toggle").lstrip().startswith("if (say_off(a)) return;")
     assert '#define SESSION_MAX_SEND 50' in src and "tried < SESSION_MAX_SEND" in sess, "cap 50"
     assert '#define SESSION_MAX_BYTES 8192' in src and "n > SESSION_MAX_BYTES" in sess, "8 KB limit"
-    assert '"\\"end\\":\\"running\\""' in sess and "SESSION_LIVE_SECS" in sess and "#define SESSION_LIVE_SECS 60" in src, "live skip"
+    # A file that says "running" is not held back. The guard of 60 s was written for a session that is still live; the launcher is an app of its own
+    # (CATEGORY gd), so none is, and with real file times it would hold back the game the player closed a moment ago.
+    assert "SESSION_LIVE_SECS" not in src and "time(NULL)" not in sess, "a young session waits"
     assert '"session"' in sess and "net_send_payload(" in sess and "application/json" in sess, "kind/send"
 
     # delete only: on rc == 0 (200), on a definite 400/413 refusal, or an empty / oversize file

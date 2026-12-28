@@ -6,6 +6,8 @@
 #include <stdlib.h>
 __declspec(dllimport) unsigned long __stdcall WaitForSingleObject(void *h, unsigned long ms);
 __declspec(dllimport) int __stdcall CloseHandle(void *h);
+__declspec(dllimport) int __stdcall SwitchToThread(void);
+#define sched_yield() SwitchToThread()
 typedef struct host_thread { void *(*fn)(void *); void *arg, *ret; uintptr_t h; } *pthread_t;
 static __attribute__((unused)) unsigned __stdcall host_thread_main(void *p)
 {

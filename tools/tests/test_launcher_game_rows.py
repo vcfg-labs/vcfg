@@ -1,13 +1,14 @@
 #!/usr/bin/env python3
-"""A game's own rows in the app (01 GAMES, TRIANGLE): FPS lock, Render scale, Upscaler, Unlock FPS, HUD protection, Game vectors, Force FG, FG path.
+"""A game's own rows in the app (01 GAMES, TRIANGLE): FPS lock, Upscaling, Upscale filter, Unlock FPS, HUD protection, Game vectors, Force FG, FG path.
 
 They were only in the menu in the game (owner, 2026-12-25). The real app.c and main.c run on the host, driven by the pad and by files:
  1. every row is reached with the pad, in the order of the menu in the game, shows the file's value and writes the plugin's key and value;
  2. a save writes only the rows moved in the app: what the running game wrote meanwhile stays, and nothing is written for a game without a file;
- 3. Upscaler needs a render scale, Game vectors L3, HUD protection / Game vectors / Force FG frame generation; the defaults and the new engine have none;
- 4. with FG off FPS lock, Render scale and Unlock FPS keep the plugin mapped, through a save and a load; off on the card it is not mapped;
+ 3. Upscale filter needs Upscaling, Game vectors FG mode Quality, HUD protection / Game vectors / Force FG frame generation; the defaults and the new engine have none;
+ 4. with FG off FPS lock, Upscaling and Unlock FPS keep the plugin mapped, through a save and a load; off on the card it is not mapped;
  5. each key is there once, and the plugin's parser has it with that range;
- 6. the rows show what the file has after a reset, an install, the advisor and a wipe; FG switched off in the game's own menu keeps the plugin whatever a row does.
+ 6. the rows show what the file has after a reset, an install, the advisor and a wipe; FG switched off in the game's own menu keeps the plugin whatever a row does;
+ 7. the help text of each row fits its five lines whole, a card's label its place beside the number, and nothing the player reads has the old names.
 """
 from __future__ import annotations
 
@@ -17,12 +18,12 @@ import sys
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from test_launcher_advisor_uninstall import LauncherHarness, Sandbox  # noqa: E402
+from test_launcher_advisor_uninstall import LauncherHarness, Sandbox, _real_widths  # noqa: E402
 
 ROOT = Path(__file__).resolve().parents[2]
 UP, RIGHT, DOWN, LEFT, TRIANGLE, CIRCLE, CROSS = 0x10, 0x20, 0x40, 0x80, 0x1000, 0x2000, 0x4000
 T = "CUSA06548"
-ORDER = [0, 7, 8, 9, 4, 16, 15, 11, 17, 18, 12, 14, 13, 10]      # all rows of a game with FG on, L3 and a render scale
+ORDER = [0, 7, 8, 9, 4, 16, 15, 11, 17, 18, 12, 14, 13]      # all rows of a game with FG on, FG mode Quality and Upscaling
 
 
 def key(h, sb, *b):
@@ -104,8 +105,8 @@ def check(h: LauncherHarness) -> None:
             L = saved(h, sb)
             assert L.count(f"{k}={want}") == 1 and sum(x.split("=")[0] == k for x in L) == 1, (row, k, want, L)
             assert g.opt.changed == 0
-        drawn = h.draw_screen(sb.app, 0, detail=1, dev_expand=0)
-        for w in ("Render scale", "PERFORMANCE", "Upscaler", "SHARP", "Unlock FPS", "HUD protection", "Game vectors", "Force FG", "FPS lock", "40 FPS"):
+        drawn = h.draw_screen(sb.app, 0, detail=1)
+        for w in ("FG mode", "QUALITY", "Upscaling", "PERFORMANCE", "Upscale filter", "SHARP", "Unlock FPS", "HUD protection", "Game vectors", "Force FG", "FPS lock", "40 FPS"):
             assert w in drawn, (w, drawn[:1500])
     print("1 seven rows: reached with the pad, drawn, written with the plugin's keys")
 
@@ -131,9 +132,9 @@ def check(h: LauncherHarness) -> None:
         g.s.fg_ver = 2
         assert walk(h, sb) == [r for r in ORDER if r not in (13, 16)]
         g.s.fg = 0
-        assert walk(h, sb) == [0, 8, 4, 11, 12, 14, 10]
+        assert walk(h, sb) == [0, 8, 4, 11, 12, 14]
         g.opt.rscale = 1
-        assert walk(h, sb) == [0, 8, 4, 11, 12, 14, 13, 10]
+        assert walk(h, sb) == [0, 8, 4, 11, 12, 14, 13]
         key(h, sb, CIRCLE)
         sb.app.tab, sb.app.row = 1, 0
         assert walk(h, sb) == [0, 7, 8, 9, 4, 10], "the defaults are as they were"
@@ -142,10 +143,10 @@ def check(h: LauncherHarness) -> None:
     with Sandbox(h) as sb:                                                    # 4
         for row, back in ((14, RIGHT), (12, LEFT), (11, LEFT)):
             g = opened(h, sb, "framegen=0\n")
-            assert not mapped(h, sb) and "PLUGIN NOT LOADED" in h.draw_screen(sb.app, 0, detail=1, dev_expand=0)
+            assert not mapped(h, sb) and "PLUGIN NOT LOADED" in h.draw_screen(sb.app, 0, detail=1)
             go(h, sb, row)
             key(h, sb, RIGHT)
-            assert mapped(h, sb) and g.menu_off and "FG OFF, PLUGIN ON" in h.draw_screen(sb.app, 0, detail=1, dev_expand=0), row
+            assert mapped(h, sb) and g.menu_off and "FG OFF, PLUGIN ON" in h.draw_screen(sb.app, 0, detail=1), row
             assert "framegen=0" in saved(h, sb)
             h.lib.harness_load_settings(ctypes.byref(sb.app))
             assert mapped(h, sb), (row, "lost by a load")
@@ -160,17 +161,13 @@ def check(h: LauncherHarness) -> None:
         key(h, sb, CIRCLE)
         key(h, sb, CROSS)
         assert not g.s.fg and not mapped(h, sb), "off on the card: no plugin"
-        assert "FG OFF/NO PLUGIN" in h.draw_screen(sb.app, 0, detail=0, dev_expand=0)
+        assert "FG OFF/NO PLUGIN" in h.draw_screen(sb.app, 0, detail=0)
     print("4 FG off: the rows that work without it keep the plugin, the card switches all off")
 
     lock = lambda g: (60, 20, 25, 30, 35, 40, 45, 50, 55)[g.dev.fps_lock]  # noqa: E731                 # 6
-    for name in ("harness_do_reset_dev", "harness_do_install", "harness_do_apply_advice"):
+    for name in ("harness_do_retry", "harness_do_install"):
         with Sandbox(h) as sb:
             g = opened(h, sb, full)
-            if name == "harness_do_apply_advice":
-                sb.write_cfg(f"adapt-{T}.ini", "shave_mode = 0\nreg_mode = 1\npace_order = 2\nadapt_ver = 238\n")
-                h.lib.harness_load_settings(ctypes.byref(sb.app))
-                assert not g.dev.rec_manual
             getattr(h.lib, name)(ctypes.byref(sb.app))
             L = saved(h, sb)
             assert "fps_lock=40" in L and lock(g) == 40, (name, lock(g), L)
@@ -196,7 +193,7 @@ def check(h: LauncherHarness) -> None:
                 assert mapped(h, sb) and "menu_off=1" in saved(h, sb), (row, "the game's own menu needs the plugin to come back")
                 h.lib.harness_load_settings(ctypes.byref(sb.app))
                 assert mapped(h, sb), row
-    print("6 the rows show the file after a reset, an install, the advisor, a wipe; the menu in the game keeps the plugin")
+    print("6 the rows show the file after RETRY, an install, a wipe; the menu in the game keeps the plugin")
 
     main_c = (ROOT / "classic" / "source" / "main.c").read_text(encoding="utf-8")      # 5
     for k in ("render_mode", "uncap_auto", "upscaler", "hud_protect", "cv_gv", "force_fg", "fps_lock"):
@@ -209,6 +206,36 @@ def check(h: LauncherHarness) -> None:
     theirs = re.findall(r'"([^"]+)"', names)
     assert [x.upper() for x in theirs[-1:] + theirs[:-1]] == ours, (theirs, ours)
     print("5 the keys and the names are the plugin's")
+
+    guide = app_c[app_c.index("static const char *settings_row_guide("):app_c.index("static void draw_detail(")]                # 7
+    texts = re.findall(r'"([A-Z][^"]+)"', guide)
+    m = re.search(r"draw_wrapped\(c, &f->mono, M, c->h - FOOT - 156, 34, left - 60, (\d), guide, th.dim, 0\);", app_c)
+    assert len(texts) == 19 and m and "int y = top + 58, left = 520;" in app_c, len(texts)
+    one, thirty = _real_widths(("JetBrainsMono-Medium.ttf", 25, 0, "0"), ("JetBrainsMono-Medium.ttf", 25, 0, "0" * 30))
+    assert thirty == 30 * one                                                  # one width for every letter
+
+    def wrapped(t, room):                                                      # draw_wrapped
+        lines = [""]
+        for w in t.split(" "):
+            if lines[-1] and (len(lines[-1]) + 1 + len(w)) * one > room:
+                lines.append(w)
+            else:
+                lines[-1] = (lines[-1] + " " + w).strip()
+        return lines
+    for t in texts:
+        lines = wrapped(t, 520 - 60)
+        assert len(lines) <= int(m[1]), (len(lines), lines)
+        assert 1080 - 72 - 156 + 34 * (len(lines) - 1) <= 1080 - 72 - 16, "in the footer"
+    assert "#define FOOT 72" in app_c
+    assert 'cat(lab, g->s.fg_ver == 2 ? "PERF" : "QUALITY");' in app_c and '{ cat(lab, "/"); cat(lab, hz_name(g->s.target_hz)); }' in app_c
+    for hz in ("", "/100 HZ", "/120 HZ"):
+        num, *lab = _real_widths(("InterDisplay-Medium.ttf", 80, -3, "120" if hz else "60"), *(("JetBrainsMono-Medium.ttf", 25, 1, w + hz) for w in ("QUALITY", "PERF")))
+        assert max(lab) + 8 <= 403 - 2 * 22 - num, (hz, lab, num)
+    for f in ("app.c", "main.c", "checkup.h"):   # checkup.h: its sentences are measured by test_checkup.py
+        for ln in (ROOT / "launcher" / "src" / f).read_text(encoding="utf-8").splitlines():
+            for w in re.findall(r'"((?:[^"\\\\]|\\\\.)*)"', re.split(r"(?:^|\s)// ", ln)[0]):
+                assert not re.search(r"\bL3\b(?! ?\+ ?R3| R3)|\b2\.37\b|render scale|\bupscaler\b(?!$)|fg version", w, re.I), (f, w)
+    print("7 the texts fit, no old names")
 
 
 if __name__ == "__main__":

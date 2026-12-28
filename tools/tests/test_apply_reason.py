@@ -155,8 +155,11 @@ def test_launcher(tmp):
         assert TOKEN.match(tok), tok
     assert '#define REASONFILE CFGDIR "/plugin_reason"' in src
     assert '#define VS_REASON_PATH "/data/bb_probe/plugin_reason"' in read(HDR)
-    start = src[src.index("    a->turned_off = is_off();\n"):src.index("check_auto_send_crashes(a);\n    send_pending_sessions(a);")]
-    assert "plugin_reason_set(plugin_reason_of(a->turned_off, a->plugin_state, g_dev_state, g_dev_other));" in start
+    # off: no reason (nothing was changed); on, at a start as well as by Cross after TURN OFF: settle_plugins names it before it acts
+    start = src[src.index("    if (a->turned_off) {\n        plugin_reason_set(NULL);\n"):src.index("check_auto_send_crashes(a);\n    send_pending_sessions(a);")]
+    assert "} else settle_plugins(a);" in start
+    settle = body(src, "static void settle_plugins(App *a)")
+    assert settle.index("plugin_reason_set(plugin_reason_of(0, a->plugin_state, g_dev_state, g_dev_other));") < settle.index("do_install(a);")
     assert 'plugin_reason_set("OTA_UPDATED");' in body(src, "static void do_update_install(App *a, Canvas *c, uint32_t *back)")
     assert 'plugin_reason_set("ROLLBACK_USER");' in body(src, "static void do_update_rollback(App *a)")
     assert 'plugin_reason_set("UPDATE_HEALTH_BAD");' in body(src, "static void upd_health_check(App *a)")

@@ -8,7 +8,7 @@
 4. Reopen VCFG, **04 PLUGIN → Circle → save report**.
 5. Attach `vcfg_report.txt` from USB or `/data/vcfg_report.txt` over FTP to a [bug report](https://github.com/vcfg-labs/vcfg/issues/new?template=bug.yml).
 
-Include VCFG version, CUSA ID and game update, console/firmware/GoldHEN, output resolution/HDR, Quality/Fast/Sharp and settings, reproduction steps, other plugins and whether it also happens with FG disabled. Use CUSA IDs rather than game names. A video helps for visual artifacts. Save a report before wiping settings.
+Include VCFG version, CUSA ID and game update, console/firmware/GoldHEN, output resolution/HDR, FG mode (2.38: Quality / Performance; up to 2.37: Quality / Fast / Sharp), Upscaling and other settings, reproduction steps, other plugins and whether it also happens with FG disabled. Use CUSA IDs rather than game names. A video helps for visual artifacts. Save a report before wiping settings.
 
 ## Reporting and triage
 
