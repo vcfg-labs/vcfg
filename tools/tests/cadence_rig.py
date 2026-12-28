@@ -171,6 +171,7 @@ static volatile uint32_t cv_gov_nm_cap;
 static volatile uint32_t cv_gov_planned; static volatile uint64_t cv_rm_due[32];
 static int cv_gov_lock_free(void) { return 0; }
 static volatile uint32_t cv_gov_vb_us = 16683u, cv_gov_n_mids = 1u, cv_gov_pair_slots = 2u, cv_gov_hold_now;
+static volatile int cv_gov_pace_ask, cv_gov_pace_can; static volatile uint64_t cv_gov_pace_t;
 static volatile uint32_t cv_gov_own60;   /* HFR60T (canvas_live.h): the hooks tell the governor the 60 -> 120 regime */
 static uint32_t g_pll_shortened, g_ema_frame_us = 33366u, g_cpu_ema_us, g_dt_ring[3] = { 33366u, 33366u, 33366u };
 static uint64_t g_pair_next, g_pace_next, g_dbl_frames;
@@ -777,6 +778,7 @@ int main(int argc, char **argv)
         if (k == (int)A("off_from", -1)) { gov_off = 1; cv_gov_tier = CV_GOV_OFF; }
         if (k == (int)A("off_to", -1)) { gov_off = 0; cv_gov_tier = 0u; }
         if (k == (int)A("way_at", -1)) g_pacefix = (int)A("way_to", 0);   /* the file pacefix, while the game runs */
+        if (k == (int)A("ask_at", -1)) cv_gov_pace_ask = 1;               /* the governor asks the pacer for its other way */
         if (fg_from > 0) fg_on = k >= fg_from;   /* off until this frame */
         if (k == (int)A("mult_at", -1)) g_cfg.fg_mult = (int)A("mult_to", 2);   /* the player picks another multiplier */
         if (k == fg_until) fg_on = 0;            /* generation goes off, the output and the lock stay */

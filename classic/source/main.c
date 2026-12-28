@@ -12568,16 +12568,23 @@ static void pace_behind(void)
     g_pace_off = (int64_t)g_reals_shown - ((int64_t)g_dbl_frames - 1);   // counted on, so that way 0 can begin again (the file)
     g_rel_t = sceKernelGetProcessTime();
 }
-// Behind each wait of pace_vblank_ex: does it still fit? Not where FREE60 can run: that reads the flips in the queue as it takes over from these
-// pairs, and lets a game that is faster than they are run free.
+// Behind each wait of pace_vblank_ex: does it still fit? Not where the file or the title's own order (pace_order 1: also what SELF-ADAPT writes after an early
+// crash) says where to wait, and not where FREE60 can run: that reads the flips in the queue as it takes over from these pairs, and lets a game that
+// is faster than they are run free.
 static void pace_held(uint32_t frame, uint64_t t0, int pre)
 {
-    if (g_submit_free || !g_canvas_mode || g_cfg.dbg_rec_shift || g_cfg.pace_order == 1 || __atomic_load_n(&g_pacefix, __ATOMIC_ACQUIRE) >= 0 || free60_run()) return;
+    const int may = !g_submit_free && g_canvas_mode && !g_cfg.dbg_rec_shift && g_cfg.pace_order != 1 && __atomic_load_n(&g_pacefix, __ATOMIC_ACQUIRE) < 0 && !free60_run();
+    __atomic_store_n(&cv_gov_pace_can, may && !g_pace_first.first, __ATOMIC_RELEASE);
+    if (!may) return;
     const uint64_t now = sceKernelGetProcessTime(), was = g_pace_first.rel_us;
     const uint32_t vb_us = vblank_period_us(), held = (uint32_t)(now - t0), work = g_pace_first.work_us, n = frame - g_pace_first.frame;   // frames since the last hold
+    if (__atomic_exchange_n(&cv_gov_pace_ask, 0, __ATOMIC_ACQ_REL)) g_pace_first.ask = 1;
     if (!pace_first_step(&g_pace_first, frame, now, held, vb_us, pre)) return;
-    lg("PACE: held %.1f ms, work behind the release %s%.1f ms, pair %.2f refreshes: the GPU needs both of them, from flip %u on the frame goes to it before the wait\n", held / 1000.0,
-       work ? "" : "over ", (work ? work : (uint32_t)(now - g_pace_first.sub_us)) / 1000.0, was && n ? (double)(now - was) / vb_us / n : 0.0, frame);
+    __atomic_store_n(&cv_gov_pace_can, 0, __ATOMIC_RELEASE);
+    __atomic_store_n(&cv_gov_pace_t, now, __ATOMIC_RELEASE);
+    lg("PACE: held %.1f ms, work behind the release %s%.1f ms, pair %.2f refreshes: %s, from flip %u on the frame goes to the GPU before the wait\n", held / 1000.0,
+       work ? "" : "over ", (work ? work : (uint32_t)(now - g_pace_first.sub_us)) / 1000.0, was && n ? (double)(now - was) / vb_us / n : 0.0,
+       g_pace_first.ask ? "the governor finds a loss the canvas cannot cause" : "the GPU needs both refreshes of the pair", frame);
 }
 static void pace_vblank(int prev2_real, int prev_real, int cur_real)
 {

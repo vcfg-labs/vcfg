@@ -178,6 +178,7 @@ typedef struct {
     uint32_t tight;               // still on the GPU at the limit
     uint32_t calm, frame;         // pairs since the last one of the two kinds above; the frame the last hold was for
     int first;
+    int ask;                      // the governor: the pairs lose more than the canvas can cost, and the game is held
 } PaceFirst;
 static PaceFirst g_pace_first;
 static inline void pace_first_look(PaceFirst *p, uint64_t now_us, uint32_t vb_us)   // on the way into the hook, and in the wait
@@ -200,6 +201,7 @@ static inline int pace_first_step(PaceFirst *p, uint32_t frame, uint64_t rel_us,
     const int next = frame == p->frame + 1u;
     p->rel_us = rel_us; p->frame = frame;
     if (p->first) return 0;
+    if (p->ask) return p->first = 1;
     if (!dt || dt > PACE_FIRST_GAP) { p->calm = PACE_FIRST_RUN; return 0; }
     const int late = next && held_us > PACE_HELD_US && dt > 2u * vb_us + vb_us / 2u && dt - held_us <= 2u * vb_us;
     if (!late && !(pre && p->tight && p->held > PACE_HELD_US)) { p->calm += p->calm < PACE_FIRST_RUN; return 0; }

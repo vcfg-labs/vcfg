@@ -9,7 +9,7 @@ On the cadence rig, the real code of both hooks:
   - over the whole range no case is slower or shows fewer pictures than before, and hardly one is later on the screen;
   - a game whose work fits keeps the hold where it was, line for line, 45 ms frames now and then included;
   - nothing else changes: 100 / 120 Hz, no generation, the classic engine, the timer pacer, VideoOut's own flips, submit_hold "0";
-  - the file while the game runs, and the way the log says it.
+  - the file while the game runs, the governor's question, and the way the log says it.
 The rule by itself, and PairWatch, in C.
 """
 import pathlib
@@ -68,6 +68,7 @@ int main(void)
     CHECK(!pair(&p, 10000, 40050, 20000, 0) && pair(&p, 10000, 40050, 20000, 0));
     memset(&p, 0, sizeof(p));
     for (int i = 0; i < 100; i++) { f++; t += 33366; CHECK(!pair(&p, 10000, 23366, 12400, 1)); }   /* every second frame has no pair: 4 refreshes, and none is late */
+    p.ask = 1; CHECK(pair(&p, 10000, 23366, 12400, 1) && p.first);                              /* the governor */
     /* what is known of the work goes with the next pair: seen, or at least so long */
     memset(&p, 0, sizeof(p)); (void)pair(&p, 10000, 23366, 9000, 1); (void)pair(&p, 10000, 23366, 0, 1); CHECK(p.last_us == 9000u);
     (void)pair(&p, 10000, 23366, 9000, 1); CHECK(p.last_us == 33366u);
@@ -185,7 +186,7 @@ class TestSubmitFirst(unittest.TestCase):
                 a, b = self.play(cpu, gpu, **kw2), self.play(cpu, gpu, pacefix=0, **kw2)
                 self.assertEqual((a.way, a.shown, a.game), (0, b.shown, b.game), kw2)
 
-    def test_the_file(self):
+    def test_the_file_and_the_governor(self):
         # "1" and "2" still say it for every game; "0" is the way of before
         self.assertLess(self.play(24, 19.6, pacefix=0).fps, 21)
         self.assertGreater(self.play(24, 19.6, pacefix=2).fps, 29.6)
@@ -195,6 +196,11 @@ class TestSubmitFirst(unittest.TestCase):
             r = self.play(20, 5, first=500, pacefix=a, way_at=400, way_to=b)
             self.assertAlmostEqual(r.fps, 30.0, delta=.3)      # the queue gives its extra pair back
             self.assertLess(r.end["hook_us"], 45000)
+        # the governor finds a loss that is not the canvas: the other way, though the rule itself sees nothing
+        r = self.play(20, 5, first=500, ask_at=400)
+        self.assertEqual(r.way, 1)
+        self.assertAlmostEqual(r.fps, 30.0, delta=.3)
+        self.assertGreater(r.gen, .97)                         # one frame in sixty comes before its canvas can write the one buffer: lock_hold's count
 
     def test_the_submit_thread(self):
         """A game with a thread of its own for the submits (test_submit_hold.py): it waits no longer than with the way of before."""
@@ -219,6 +225,11 @@ class TestSubmitFirst(unittest.TestCase):
         self.assertEqual(len(re.findall(r"\bpace_held\(", MAIN)), 3)
         self.assertEqual(MAIN.count("if (pace_way() == 2) pace_behind();"), 2)
         self.assertEqual(MAIN.count("pace_first_look(&g_pace_first, t_hook_in, vblank_period_us());"), 2)
+        # the governor hears whether there is another way, and when it was taken (test_gpu_governor.py 10b2)
+        held = fn("static void pace_held(")
+        self.assertTrue("!free60_run()" in held and "g_free60" not in held)                      # whether it can run here, not what its file says
+        self.assertLess(held.index("__atomic_store_n(&cv_gov_pace_can, may && !g_pace_first.first"), held.index("if (!may) return;"))
+        self.assertLess(held.index("if (!pace_first_step("), held.index("__atomic_store_n(&cv_gov_pace_t, now"))
         # the line of the log, at the decision and for windows of late pairs (at most every 30 s, PairWatch)
         lines = re.findall(r'"PACE: held %\.1f ms, work behind the release [^"]*', MAIN)
         self.assertEqual(len(lines), 2)
