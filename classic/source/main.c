@@ -2685,7 +2685,7 @@ static void osd_build_slot(uint8_t *osd_mem, uint32_t *xy_out, uint32_t *wh_out,
         if (VIS(OPT_ROW_UPSCALER)) vov_row(&m, OPT_UPSCALER_LABEL, VOV_TEXT, 0, 0, c.upscaler ? "Sharp" : "Soft");
         vov_row(&m, "Opacity", VOV_SEGMENTS, 0, c.menu_opacity, "");
 #undef VIS
-        OptStat cur = opt_stat(OPT_OFF, ""), fg = opt_fg(&os);
+        OptStat cur = opt_stat(OPT_OFF, ""), fg = opt_fg_row(&os);
         char d[48];
         if ((fg.st == OPT_INERT || fg.st == OPT_LIMITED) && opt_row_detail(d, sizeof(d), OPT_ROW_FG, fg)) vov_cpy(m.status, d, sizeof(m.status));   // for a row that has nothing to say itself
         for (int i = 0; i < m.nrows && i < nvis; i++) {
@@ -8470,8 +8470,51 @@ static const char *memo_next_name(void)
 {
     return g_memo_canvas_next > 0 ? "canvas once more" : "classic 2.36";
 }
+// Refused for want of memory: one more start, or is that the last word? 1 where this refusal has left something that the next start uses, and the start before was not
+// refused like this. In the players' reports of 2.38 generation ran in 50 of 139 starts right behind a first refusal and in 4 of 35 behind a second one; in 147
+// of 290 games on a console that second start was never made: "low memory" read like the last word in the first one already.
+// lowmem-<TITLE>.txt: the last start was refused for memory, in this version. Gone as soon as generation runs, and with the launcher's RETRY.
+static int g_mem_next = -1;   // -1: not refused for memory in this start
+static void lowmem_path(char *p, size_t n) { snprintf(p, n, LOG_DIR "/lowmem-%s.txt", g_title_id); }
+static int mem_next(int left)
+{
+    if (g_mem_next >= 0) return g_mem_next;   // one start, one word
+    char p[64], t[64];
+    lowmem_path(p, sizeof(p));
+    const int again = flag_fd_text(sceKernelOpen(p, 0, 0), t, sizeof(t)) && mark_holds(t, VCFG_TRACE_VERSION);
+    const int n = snprintf(t, sizeof(t), "refused for memory v=%s\n", VCFG_TRACE_VERSION);
+    const int fd = sceKernelOpen(p, 0x601 /*O_WRONLY|O_CREAT|O_TRUNC*/, 0666);
+    if (fd >= 0) { sceKernelWrite(fd, t, (size_t)n); sceKernelClose(fd); }
+    g_mem_next = left && !again;
+    STAGE("MEMORY: refused %s, %s for the next start -> the player is told %s", again ? "in the second start in a row" : "for the first time",
+          left ? "something is left" : "nothing is left", g_mem_next ? "to start the game once more" : "that this game leaves no memory");
+    return g_mem_next;
+}
+static void mem_next_over(void)   // generation runs
+{
+    char p[64];
+    lowmem_path(p, sizeof(p));
+    sceKernelUnlink(p);
+    g_mem_next = -1;
+}
+// What a refusal at frame 120 leaves for the next start: classic 2.36 or the canvas once more, more memory kept from the game, the early display reserve (when the
+// profile lets plugin_load take it: ss_want, not shave_mode 2, not 1 with reg_mode 2), or no pool for a title that starts classic without one
+static int mem_left(void)
+{
+    if ((g_ladder_wrote_memo && g_memo_boots) || g_cr_next) return 1;
+#ifdef VCFG_NETPOOL
+    if (g_np.forced && np_strike_read()) return 1;
+#endif
+    return g_ss_refused == 1 && ss_memo_read() && ss_want(g_ss_enabled, g_canvas_mode, 1, g_bench_enabled, g_cfg.shave_mode, g_cfg.reg_mode, 0, 0);
+}
 static void memo_next_notice(uint32_t a, uint32_t fmt, const char *cf)
 {
+    if (vn_low_memory(cf)) {
+        char m[96];
+        snprintf(m, sizeof(m), "%s%s", cf, mem_next(1) ? " RESTART" : "");
+        vn_event_full(VN_LADDER_SCAN_ONLY, a, fmt, m);
+        return;
+    }
     if (g_memo_canvas_next <= 0) { vn_event_full(VN_LADDER_CLASSIC, a, fmt, cf); return; }
     char r[96];
     snprintf(r, sizeof(r), "%s RESTART", cf);
@@ -10316,6 +10359,7 @@ static void opt_state_now(const fg_config_t *c, OptState *s)
     s->detected_60fps = g_detected_60fps;
     s->native60 = native60_blocks_fg();
     s->fg_next = fg_next_start() ? adapt_fg_forced_off() ? g_early_final ? 3 : 2 : 1 : 0;
+    s->mem_next = g_mem_next == 1;
     s->fg_retry = g_safe_never && g_boot_fg_off != 1;
     s->lock_late = g_lock_late > 0 && g_lock_late < LOCK_LATE_WINS;
     s->lock_off = g_sh_stop > 1 && !lock_flip_rate();
@@ -14022,6 +14066,7 @@ static void ladder_finish_frame120(uint32_t handle)
     why_buf[0] = 0;
     int memo_next = 0;   // 1: this start's canvas refusal wrote the memo and the next start reads it; 2: also late60 armed
     int late_start = __atomic_load_n(&g_late60_active, __ATOMIC_ACQUIRE);   // the late set-up (late60_flip_step)
+    if (fg_live) mem_next_over();
     if (fg_live && g_canvas_mode) {
         int tb10 = (g_auto_10bit_used || g_t_dfmt == 9u);
         if (on_pool) {
@@ -14106,22 +14151,18 @@ static void ladder_finish_frame120(uint32_t handle)
             step = 5;
             tag = "scan_only";
             __atomic_store_n(&g_prof_fg_none, 1, __ATOMIC_RELEASE);   // FG inert this boot: the profile copier stops
+            // The player is told to restart only when the next start will really try something else, and only once in a row
+            const int learned = vn_low_memory(cf) && mem_next(mem_left());
+            char cfr[80];
+            snprintf(cfr, sizeof(cfr), "%s%s", cf, learned ? " RESTART" : "");
             if (g_cv_fail_short > 0u) {
-                // The player is told to restart only when the next start will really TRY the early display reserve: the
-                // memo is on the disk (a failed write leaves none, though g_ss_refused is 1) and the profile lets
-                // plugin_load take it (ss_want: not shave_mode 2, not 1 with reg_mode 2). It is a try, not a promise:
-                // the reserved start can be refused again (review 2026-11-18, A3), so the text says "retry".
-                int learned = (g_ss_refused == 1) && (cr_read() || (ss_memo_read() &&
-                              ss_want(g_ss_enabled, g_canvas_mode, 1, g_bench_enabled, g_cfg.shave_mode, g_cfg.reg_mode, 0, 0)));
-                char cfr[80];
-                snprintf(cfr, sizeof(cfr), "%s%s", cf, learned ? " RESTART" : "");
                 snprintf(why_buf, sizeof(why_buf),
                          "%s (%s: need=0x%zx free=0x%zx short=0x%zx %u.%uMB, fmt=0x%x) -> native + scan-only%s",
                          late_start ? "late60 failed" : "FG impossible",
                          cf, g_cv_fail_need, g_cv_fail_free, g_cv_fail_short,
                          g_cv_short_10th_mb / 10u, g_cv_short_10th_mb % 10u, fmt,
                          learned ? "; the player is told a restart retries FG" : "");
-                if (late_start) vn_event_full(VN_LADDER_LATE60, 0u, 0u, cf);
+                if (late_start && !learned) vn_event_full(VN_LADDER_LATE60, 0u, 0u, cf);
                 else if (!g_pro_gate_said) vn_event_full(VN_LADDER_SCAN_ONLY, g_cv_short_10th_mb, fmt, cfr);
             } else if (strstr(cf, "RES")) {
                 snprintf(why_buf, sizeof(why_buf),
@@ -14133,8 +14174,8 @@ static void ladder_finish_frame120(uint32_t handle)
                 snprintf(why_buf, sizeof(why_buf),
                          "%s (%s: fmt=0x%x, %s) -> native + scan-only", late_start ? "late60 failed" : "FG impossible",
                          cf, fmt, cw);
-                if (late_start) vn_event_full(VN_LADDER_LATE60, 0u, 0u, cf);
-                else if (!g_pro_gate_said) vn_event_full(VN_LADDER_SCAN_ONLY, g_cv_short_10th_mb, fmt, cf);
+                if (late_start && !learned) vn_event_full(VN_LADDER_LATE60, 0u, 0u, cf);
+                else if (!g_pro_gate_said) vn_event_full(VN_LADDER_SCAN_ONLY, g_cv_short_10th_mb, fmt, cfr);
             }
         }
         why = why_buf;
@@ -14144,6 +14185,11 @@ static void ladder_finish_frame120(uint32_t handle)
         if (!g_detected_60fps && g_mbuf_state != 1) {
             ladder_enter_scan_only();
             const char *cw = strncmp(g_inert_reason, "INERT: ", 7) == 0 ? g_inert_reason + 7 : g_inert_reason;
+            if (vn_low_memory(cw) && strncmp(cw, "NO MBUF", 7) != 0) {   // that one can pass within seconds: the io thread says it when it stays
+                vn_event_full(VN_LADDER_SCAN_ONLY, 0u, fmt, mem_next(mem_left()) ? "LOWMEM RESTART" : "LOWMEM");
+                g_ladder_notified = 1;
+                g_ladder_inert_ik = vn_inert_kind(g_inert_reason);
+            }
             snprintf(why_buf, sizeof(why_buf), "classic 2.36 from plugin_load also refused (%s) -> native + scan-only",
                      cw[0] ? cw : "NO MBUF");
             step = 5;

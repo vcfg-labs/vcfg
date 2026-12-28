@@ -205,7 +205,7 @@ OTHER = {
     "reserve-%s.flag",                                                                 # early_first: a learned size, nothing about a crash
     "safe-%s.boot", "dm_less-%s.try",                                                  # gone at frame 120, before there is a menu
     "memstrike-%s.ini", "adapt-%s.ini", "early-%s.strike", "crash-%s.txt", "crash-%s.prev.txt", "hz_died-%s",   # about crashes
-    "fgok-%s", "flex120-%s", "safe-%s.state", "borrow-%s.lost", "netpool-%s.nopool", "netpool_scan-%s.refused", "ownpool-%s.low", "scanout-%s.early", "scanout-%s.lost", "scanout-%s.miss", "scanout-%s.seeded", "tailscan-%s.lost",   # what was seen
+    "fgok-%s", "flex120-%s", "safe-%s.state", "borrow-%s.lost", "netpool-%s.nopool", "netpool_scan-%s.refused", "ownpool-%s.low", "scanout-%s.early", "scanout-%s.lost", "scanout-%s.miss", "scanout-%s.seeded", "tailscan-%s.lost", "lowmem-%s.txt",   # what was seen
     "config-%s.ini", "regdefer-%s", "ring_deny-%s", "rmsize-%s.txt", "rplace-%s.bin", "route-%s.bin", "state-%s.ini",      # settings, found places, a label, an old name
     "boot-%s.txt", "boot-%s.prev.txt", "mem-%s.txt", "netpool-%s.txt", "novec-%s.txt", "physhm-%s.txt", "rscale-%s.txt", "safe-%s.txt", "scan-%s.txt", "scan-%s.old.txt", "sysflex-%s.txt", "voutrace-%s.txt",   # logs
 }

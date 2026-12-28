@@ -132,9 +132,11 @@ static void pr_on_refuse(int fits)
     if (st == CR_DROP) {
         cr_drop("no display memory with the 10 MB reserve either");
         STAGE("pro reserve: frame %u refused with the 0x%zx floor -> 8 MB again, not again in this version", g_flips, g_pre_floor);
+    } else if (st == CR_WAIT) {
+        g_cr_next = 1;   // this start did without it
     } else if (st == CR_WRITE) {
         const CrMemo m = { 0 };
-        if (cr_save(&m))
+        if ((g_cr_next = cr_save(&m)) != 0)
             STAGE("pro reserve: frame %u refused, the 8 MB left of the display reserve hold no tiled picture -> canvres-%s.txt: the next start keeps 0x%x",
                   g_flips, g_title_id, PRE_FLOOR_PRO);
     }

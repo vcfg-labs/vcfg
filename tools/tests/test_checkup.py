@@ -131,8 +131,8 @@ def test_sentences_and_suggestions(h: LauncherHarness) -> None:
         ("on a Pro", last(hz=120, room_ms=9.0, pro=1), c(hz=120), {}, "Works", CUS_NONE),
         # no frames, and why
         ("hdr", last(fg=0, why="hdr", hdr=1), c(), {}, "HDR is on. VCFG needs it off.", CUS_NONE),
-        ("memory", last(fg=0, why="memory"), c(), {}, "This game left no memory for generated frames.", CUS_NONE),
-        ("memory, the next start", last(fg=0, why="memory", next=1), c(), {}, "Close the game and start it again.", CUS_NONE),
+        ("memory", last(fg=0, why="memory"), c(), {}, "This game leaves no memory for generated frames.", CUS_NONE),
+        ("memory, the next start", last(fg=0, why="memory", next=1), c(), {}, "One more start is needed: close the game and start it again.", CUS_NONE),
         ("gpu", last(fg=0, why="gpu", own_fps=24), c(), {}, "The GPU is full: the game makes 24, and VCFG added nothing.", CUS_NONE),
         ("slow, nobody has measured the GPU", last(own_fps=24, shown_fps=48, room_ms=None, engine="classic"), c(), {}, "The game is slow here: it makes 24, you see 48.", CUS_NONE),
         ("only a title screen", last(fg=0, why="noplay", own_fps=None, shown_fps=None, real_pct=None, last_s=0, play_s=0), c(), {}, "The last start showed only a menu or a still picture.", CUS_NONE),

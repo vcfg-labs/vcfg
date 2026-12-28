@@ -180,6 +180,7 @@ typedef struct {
         native60,        // a native 60 fps game that gets no generated frames (main.c native60_blocks_fg)
         fg_next,         // the game was started with frame generation off: it comes with the next start (main.c fg_next_start). 2 = the
                          // crash guard had switched it off, and lifts that when this start has run for a while, 3 = it does not any more (early-<TITLE>.strike)
+        mem_next,        // refused for want of memory, and the next start can do better (main.c mem_next)
         fg_retry,        // two starts did not arrive with it, so it is no longer tried: the restart of the menu tries once more
         forced60,        // force_fg or a lock below 60 overrode a native-60 decision this boot (main.c g_forcefg_seen)
         hz_live,         // 1: this start began below 100 Hz, so frame 120 refused a 60 fps game that the output rate of now allows. 2: and its generated
@@ -257,6 +258,14 @@ static inline OptStat opt_fg(const OptState *s)
     if (!s->fg_path) return opt_stat(OPT_READY, "waiting for buffers");
     if (s->detected_60fps && hfr_ok && s->fps_lock >= FPS_LOCK_MAX) return opt_stat(OPT_ACTIVE, s->out_hz >= 120 ? "60 -> 120 fps" : "50 -> 100 fps");
     return opt_stat(OPT_ACTIVE, !s->forced60 || s->free60 ? s->small ? "720p frames, low memory" : "" : s->force_fg ? "forced on 60 fps game" : "60 fps game held for pairs");
+}
+// The same on the screen: after a refusal for memory that the next start can do without, the row says so and the menu offers that start. The log keeps the
+// plugin's own word.
+static inline OptStat opt_fg_row(const OptState *s)
+{
+    OptStat f = opt_fg(s);
+    if (s->mem_next && f.st == OPT_INERT && f.why == s->fg_why) f.why = "low memory, restart the game";
+    return f;
 }
 static inline int opt_fg_running(const OptState *s) { return opt_fg(s).st == OPT_ACTIVE; }
 static inline const char *opt_fg_word(const OptState *s, OptStat fg) { return fg.st != OPT_READY ? "fg inert" : s->gov_off ? "fg paused" : "fg starting"; }   // for the rows that need it
@@ -601,7 +610,7 @@ static inline OptStat opt_row_stat(const OptState *s, int row)
         return f.st != OPT_READY ? opt_stat(OPT_INERT, "fg inert") : opt_stat(OPT_READY, opt_wants_restart(f) ? "fg needs a restart" : "fg comes later");
     }
     switch (row) {
-    case OPT_ROW_FG: return opt_fg(s);
+    case OPT_ROW_FG: return opt_fg_row(s);
     case OPT_ROW_FG_VER: return opt_fg_ver(s);
     case OPT_ROW_HZ: return opt_hz(s);
     case OPT_ROW_MULT: return opt_mult(s);

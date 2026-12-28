@@ -181,6 +181,10 @@ static int part_hand(void)
         { "INERT: DUAL PLUGIN CONFLICT", "FG: TWO VCFG PLUGINS, KEEP ONE" }, { "INERT: NO GNM FLIP", "FG: NOT POSSIBLE IN THIS GAME" }, { "60FPS NATIVE (FG OFF)", "FG: 60 FPS GAME: SET 120 HZ" } };
     for (int i = 0; i < 11; i++) for (int k = 0; k < 2; k++) { base(); opt_norm_reason(S.fg_why, sizeof(S.fg_why), w[i][0]); S.fg_path = 0; rows(k ? OPT_ROW_COUNTER : OPT_ROW_FG); draw(); CK(has(w[i][1])); if (!has(w[i][1])) printf("   %s\n", w[i][0]); }
     for (unsigned i = 0; i < sizeof(why) / sizeof(why[0]); i++) { char r[32]; opt_norm_reason(r, sizeof(r), why[i]); const char *p = opt_fg_plain(r); if (*r && (strstr(p, "0x") || strstr(p, "mem ") || strstr(p, "canvas") || !strncmp(p, "safe", 4))) BAD("not the player's words: %s", p); }
+    for (int next = 0; next < 2; next++) for (int ask = 0; ask < 2; ask++) {   /* refused for memory: the last word, or one more start, which cross then offers */
+        base(); opt_norm_reason(S.fg_why, sizeof(S.fg_why), "SAFE CANVAS LOWMEM"); S.fg_path = 0; S.mem_next = next; S.ask = ask; rows(OPT_ROW_FG); draw();
+        CK(has("FG: LOW MEMORY, RESTART THE GAME") == next && has("FG: NO FREE MEMORY IN THIS GAME") == !next && has(OPT_HINTS_RESTART) == (next && ask) && !strcmp(opt_fg(&S).why, "safe canvas lowmem"));
+    }
     CK(!strcmp(opt_fg_plain("waiting for buffers"), "waiting for buffers") && !strcmp(opt_fg_plain("60 fps game, set 120 Hz first"), "60 fps game, set 120 Hz first"));
     base(); S.fg_next = 1; S.fg_path = 0; rows(OPT_ROW_COUNTER); draw(); CK(!has("FG: RESTART THE GAME TO USE IT"));                      /* that is the row's own to say */
     return g_bad;
