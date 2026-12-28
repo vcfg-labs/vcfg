@@ -515,7 +515,8 @@ static int32_t vo_submit_flip_raw(int32_t handle, int32_t index, uint32_t mode, 
 
 // q-cpucost cuts (cpu_cost.h), one opt-in file each, read once by cc_read_cuts when the io thread starts.
 static int g_cc_monev = 0, g_cc_iolazy = 0, g_cc_nospin = 0, g_cc_quiet = 0;
-static int g_cls60 = 0;   // flag file cls60_<CUSA> (cls60.h)
+static int g_cls60 = 0;   // cls60.h: bit 0 the flag file cls60_<CUSA>, bit 1 this start was a native 60 once and LOG_DIR/from60 is there (from60.h)
+static int g_from60 = 0;  // LOG_DIR/from60
 static int g_cls60_native = 0;   // cls60 gave the game its native 60: VideoOut hears the game's own flip rate until the pairs are back
 static int g_flip_own = 0;       // flip_rate_own: opt-in file LOG_DIR/flip_rate_own
 static int g_fg_inert_rate = 0;  // flip_rate_own: this start makes no generated frames, VideoOut hears the game's own flip rate (flip_own_tick)
@@ -1145,6 +1146,7 @@ static uint64_t g_late60_wait_t_us __attribute__((unused)) = 0;
 static int g_late60_30_wins __attribute__((unused)) = 0;
 static volatile int g_late60_strike_armed __attribute__((unused)) = 0;
 static volatile uint32_t g_late60_fg_good __attribute__((unused)) = 0;
+static volatile uint32_t g_fmn_low __attribute__((unused)), g_fmn_all __attribute__((unused));   /* fast menu (busy_memo.h): windows of 0.5 s of a start refused as a native 60, under 48 fps / all; tick */
 #if VCFG_DEV_REMOTE
 static int g_late60_test = 0;   // dev build only: LOG_DIR/late60_test (plugin_load reads it; see there)
 #endif
@@ -11091,6 +11093,49 @@ static void hdr_memo_io(uint64_t now)
     }
 }
 
+// io thread: what frame 120 would have said about the picture if the menu had not run at 60 (busy_memo.h, fast menu core). NULL: the canvas takes it, or
+// classic does not either. g_fmn_low / g_fmn_all: tick
+static const char *fast_menu_why(void)
+{
+    const uint32_t lf = g_cv_scanout_fmt ? g_cv_scanout_fmt : g_attr.format;
+    if (!g_fmt_supported || !fg_res_supported(g_bw, g_bh) || g_ngame < 2 || g_ngame > 8 || late60_scope_ok(0, g_bw, g_bh, 1, g_t_dfmt, lf)) return NULL;
+    return g_bw != 1920u || g_bh != 1080u ? "CANVAS RES" : lf == 0x88740000u ? HDM_WHY : "CANVAS FORMAT";
+}
+static void fast_menu_io(void)
+{
+    static FastMenu m;
+    static int nopool;
+    // as the HDR memo: only where the next start reads it and classic would generate
+    if (!g_ladder_native60 || !g_memo_boots || !g_cfg.framegen || g_fg_off || g_adapt_early_crashes >= 2 || __atomic_load_n(&g_late60_active, __ATOMIC_ACQUIRE)) return;
+    const char *why = fast_menu_why();
+    if (!why && !m.wrote) return;
+    const uint32_t low = __atomic_load_n(&g_fmn_low, __ATOMIC_ACQUIRE), all = __atomic_load_n(&g_fmn_all, __ATOMIC_ACQUIRE);
+    const int d = fmn_step(&m, low, all);
+    if (d == FMN_WRITE) {
+        const uint32_t lf = g_cv_scanout_fmt ? g_cv_scanout_fmt : g_attr.format;
+        g_cv_fail_need = g_cv_fail_free = g_cv_fail_short = 0;
+        g_cv_short_10th_mb = 0u;
+        classic_memo_write(why, lf);
+#ifdef VCFG_NETPOOL
+        if (g_np.on && g_np.forced) { np_strike_write(why); nopool = 1; }   // a listed title boots classic only with it, as behind safe_refuse
+#endif
+        STAGE("auto_canvas: refused as a game of 60, and under 48 fps for %u of %u s since: %s -> wrote classic-%s.auto%s: classic 2.36 from the next start",
+              low / 2u, all / 2u, why, g_title_id, nopool ? " and its .nopool" : "");
+        lg("fast menu: under 48 fps for %u of %u s (%s, %ux%u fmt=0x%x) -> classic-%s.auto written, classic 2.36 from the next start\n", low / 2u, all / 2u, why,
+           g_bw, g_bh, lf, g_title_id);
+        if (g_bw != 1920u || g_bh != 1080u) vn_event_full(VN_LADDER_CLASSIC, g_bw, g_bh, why);
+        else vn_event_full(VN_LADDER_CLASSIC, 0u, lf, why);
+    } else if (d == FMN_UNDO) {
+        char p[96];
+        classic_memo_path(p, sizeof(p));
+        int r = sceKernelUnlink(p);
+#ifdef VCFG_NETPOOL
+        if (nopool) { np_strike_path(p, sizeof(p)); sceKernelUnlink(p); }
+#endif
+        STAGE("auto_canvas: a game of 60 after all (under 48 fps for %u of %u s) -> classic-%s.auto deleted (ret 0x%x)", low / 2u, all / 2u, g_title_id, (unsigned)r);
+    }
+}
+
 static volatile int g_pad_in;   // the menu's thread is inside the pad library (pad_poll_thread)
 // Stall detector, one step per 2 s window (monitor thread, or the io thread when the monitor is off).
 static void stall_step(stall_t *s, uint32_t cur_flips, const VoFlipStatus *fs, const char *src)
@@ -11409,6 +11454,7 @@ static void *io_thread(void *arg)
         np_loader_notice();
 #endif
         hdr_memo_io(sceKernelGetProcessTime());
+        fast_menu_io();
         IOP(9);
         if (g_inject_on == 8 || gv_scan_only_on()) {
             // canvas: no depth / vector scans while the canvas cannot use them (review item 5)
@@ -13544,6 +13590,16 @@ static int full_state(void)
 
 #define C60_HOLD_BIT 4   // bit of g_fg60_hold
 #include "cls60.h"
+#include "from60.h"
+static void late60_strike_clear(void);
+static int from60_on(void) { return g_from60 && !hfr_allows_60fps_fg(); }   // at 100 / 120 Hz a game of 60 has its pairs
+// A native 60 without pairs: these, if they come, ask from time to time whether it is one again. And one that is left alone before its 600 generated frames would keep
+// the mark of the late start for good: nothing takes it away any more, and two such sessions read as two crashes.
+static void from60_native(void)
+{
+    g_cls60 |= 2;
+    if (g_inject_on == 8 && __atomic_exchange_n(&g_late60_strike_armed, 0, __ATOMIC_ACQ_REL) == 1) late60_strike_clear();
+}
 // cls60.h on the live state, once a rate window. The way back from native 60 is fg60's (g_fg60_left in tick).
 // A game that asked VideoOut for 30 keeps its 30: only the pairs hold it there, and it may count on that rate.
 static void cls60_tick(double rfps, uint32_t cur_rfps, uint32_t n)
@@ -13557,11 +13613,12 @@ static void cls60_tick(double rfps, uint32_t cur_rfps, uint32_t n)
         hz_sync_flip_rate_hw();
     }
     int hold = __atomic_load_n(&g_fg60_hold, __ATOMIC_ACQUIRE);
-    int setup = g_inject_on == 8 && !g_canvas_mode && g_mbuf_state == 1 && g_cfg.framegen && !g_fg_off && !g_menu_open &&
+    int setup = g_inject_on == 8 && (!g_canvas_mode || (g_cls60 & 2)) && g_mbuf_state == 1 && g_cfg.framegen && !g_fg_off && !g_menu_open &&
                 !g_detected_60fps && !hfr_allows_60fps_fg() && __atomic_load_n(&g_out_hz, __ATOMIC_RELAXED) < 100 &&
                 !__atomic_load_n(&g_mem_hibernating, __ATOMIC_ACQUIRE) && g_auto_route && !fg_forced() && !lock_keeps60(0u) &&
                 rate <= 0 && !(hold & ~C60_HOLD_BIT);
     int a = cls60_step(&s, setup, __atomic_load_n(&g_st_fg_on, __ATOMIC_RELAXED), cur_rfps, g_cpu_ema_us, ask);
+    if (a == C60_BACK && (g_cls60 & 2) && cur_rfps > FR60_FREE_X10 && s.wait > 2u * C60_GAP_MIN) s.wait = 2u * C60_GAP_MIN;   // from60.h: no limiter of 30, its rate goes with the scene
     if (ask > 0) lg("cls60: the game went from 30 to 60 at VideoOut (flip %u) -> one try once the pairs are steady\n", n);
     if (a == C60_NONE) return;
     if (a == C60_PAUSE || a == C60_WATCH) {
@@ -13727,11 +13784,20 @@ static void tick(uint32_t n, uint32_t handle, uint32_t index, uint32_t mode)
             int cls = (sm_rfps >= 480u && sm_rfps <= 750u) ? 60 : (sm_rfps >= 120u && sm_rfps < 400u ? 30 : 0);
             if (cls == 30) low_fps_wins++;
             else if (cls == 60) low_fps_wins = 0;
+            const int row = g_late60_30_wins;
             g_late60_30_wins = late60_win(g_late60_30_wins, cls, rfps);
+            if (from60_on()) {   // from60.h: 40 to 47 fps are no 60 either
+                g_late60_30_wins = fr60_win(row, sm_rfps, cur_rfps);
+                if (g_late60_30_wins >= LATE60_MIN_30_WINS && low_fps_wins < 2) low_fps_wins = 2;
+            }
             if (n >= 30 && cls && cls != rate_class) {
                 if (rate_class) g_vs.rate_changes++;
                 if (rate_class) lg("rate change: %d -> %d fps class at flip %u (%.1f fps, detected_60=%d)\n", rate_class, cls, n, rfps, g_detected_60fps);
                 rate_class = cls;
+            }
+            if (g_ladder_native60 && g_inject_on == 0 && n > INJECT_AFTER_FLIPS && sm_rfps >= 120u && sm_rfps <= 750u) {   // not a loading that stands or spins
+                if (sm_rfps < 480u) __atomic_fetch_add(&g_fmn_low, 1u, __ATOMIC_RELEASE);
+                __atomic_fetch_add(&g_fmn_all, 1u, __ATOMIC_RELEASE);
             }
             if (__atomic_load_n(&g_late60_active, __ATOMIC_ACQUIRE) && !g_detected_60fps && cls == 60 && g_game_flip_rate <= 0 && !hfr_allows_60fps_fg() && !lock_keeps60(2u)) {
                 if (fg_forced()) forcefg_note(2u, "late60 at 60 class", rfps, n);
@@ -13819,6 +13885,7 @@ static void tick(uint32_t n, uint32_t handle, uint32_t index, uint32_t mode)
             }
         }
         g_fps_win_t = now;
+        if (g_from60 && native60_blocks_fg()) from60_native();
         if (g_cls60 && n > INJECT_AFTER_FLIPS) cls60_tick(rfps, cur_rfps, n);
         g_fps_win_n = 0;
     }
@@ -19108,6 +19175,12 @@ s32 attr_public __attribute__((force_align_arg_pointer)) plugin_load(s32 argc, c
     g_flip_own = beta_flag_fd(sceKernelOpen(LOG_DIR "/flip_rate_own", 0, 0), "flip_rate_own", 1);
     if (g_flip_own) STAGE("flip_rate_own: ON");
     g_lock_rate = beta_flag_fd(sceKernelOpen(LOG_DIR "/lock_rate", 0, 0), "lock_rate", 1);
+    // from60 (from60.h): LOG_DIR/from60, no file or "0" = off
+    g_from60 = beta_flag_fd(sceKernelOpen(LOG_DIR "/from60", 0, 0), "from60", 1);
+    if (g_from60) STAGE("from60: ON: a game that starts at 60 and plays under 48 fps gets its pairs, and they ask whether it makes 60 again");
+    // gov_most (canvas_live.h MOST): LOG_DIR/gov_most, no file or "0" = off
+    cv_gov_most_on = beta_flag_fd(sceKernelOpen(LOG_DIR "/gov_most", 0, 0), "gov_most", 1);
+    if (cv_gov_most_on) STAGE("gov_most: ON: x2 at 60 Hz: the lighter tier stays when it gives the game back half of what generation costs it");
     if (g_lock_rate) STAGE("lock_rate: ON (an FPS lock of 30 or 20 at 60 Hz is made by the display when no pairs are)");
     {   // the gate of post_only: open without a file in every build (the player's key decides), closed on a healed title
         char pt[8];
