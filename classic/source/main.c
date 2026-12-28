@@ -5518,20 +5518,22 @@ static int mem_read_text(const char *path, char *t, size_t cap)
 #define WARM_DEFAULT 1          // without the flag file LOG_DIR/warm_off ("0" = off, anything else = on). Console 2026-12-24: four titles, on / off / on in play
 #define WARM_PROOF_S 30         // generated frames for so many seconds in a row, past the steady mark: it runs well here
 static void warm_path(char *p, size_t n) { snprintf(p, n, LOG_DIR "/fgok-%s", g_title_id); }
-// What the file says: "1" it ran well while we held its flip thread to the pace of its pairs (all builds before 2.38-beta5 did), "2" while
-// nothing held it. SUBMIT HOLD: only a game with "1" is held as ever. One that has died of the hold (CUSA04529) has none, and gets none.
+// What the file says: "3" it ran well while we held its flip thread to the pace of its pairs, and the pairs were on time, "2" nothing held it, or they
+// were not. SUBMIT HOLD: only a game with "3" is held as ever. One that has died of the hold (CUSA04529) gets a "2". "1" is of an older version: it
+// generated for 30 s under a hold, and that may have been at 20 fps (players' logs: 12 consoles of 2.38). So such a game is held on trial: 30 s with its
+// pairs on time make it a "3", 30 s of late ones a "2". That generation runs in it (warm_may) is true of all three.
 static void warm_write(const char *p, int held)
 {
     const int fd = sceKernelOpen(p, 0x601 /*O_WRONLY|O_CREAT|O_TRUNC*/, 0666);
     if (fd < 0) return;
-    sceKernelWrite(fd, held ? "1\n" : "2\n", 2);
+    sceKernelWrite(fd, held ? "3\n" : "2\n", 2);
     sceKernelClose(fd);
 }
-static int warm_held(void)   // plugin_load
+static int warm_held(void)   // plugin_load: '3' proven, '1' an older version says so, 0 no
 {
     char p[96], t[8];
     warm_path(p, sizeof(p));
-    return mem_read_text(p, t, sizeof(t)) && t[0] == '1';
+    return mem_read_text(p, t, sizeof(t)) && (t[0] == '1' || t[0] == '3') ? t[0] : 0;
 }
 static int warm_there(const char *p)
 {
@@ -5557,15 +5559,20 @@ static int warm_may(const fg_config_t *c)
 static void warm_tick(uint64_t now)   // io thread: once a second until the proof is on the disk
 {
     static uint64_t next;
-    static int n, done;
+    static int well, poor, done, was = -1;   // seconds held with the pairs on time, the others; what the file said
     if (done || now < next) return;
     next = now + 1000000ull;
-    n = g_cfg.framegen && !g_fg_off && __atomic_load_n(&g_st_fg_on, __ATOMIC_RELAXED) && g_flips + g_vo_submit_flips >= INJECT_AFTER_FLIPS + 600u ? n + 1 : 0;
-    if (n < WARM_PROOF_S) return;
-    char p[96];
-    done = 1;
+    if (!(g_cfg.framegen && !g_fg_off && __atomic_load_n(&g_st_fg_on, __ATOMIC_RELAXED) && g_flips + g_vo_submit_flips >= INJECT_AFTER_FLIPS + 600u)) { well = poor = 0; return; }
+    char p[96], t[8];
     warm_path(p, sizeof(p));
-    if (!warm_there(p)) warm_write(p, g_warm_held);
+    if (was < 0) was = mem_read_text(p, t, sizeof(t)) ? t[0] : 0;
+    if (was == '2' || was == '3') { done = 1; return; }
+    const int held = g_warm_held;
+    if (held && !g_pair_late) well++;
+    else if (held || was != '1') poor++;     // a "1" is judged by what it speaks of: a game that is held
+    if (well < WARM_PROOF_S && poor < WARM_PROOF_S) return;
+    done = 1;
+    warm_write(p, well >= WARM_PROOF_S);
 }
 /* end warm off core */
 static int mlr_read(const char *p, char *t, size_t n) { return mem_read_text(p, t, n); }
@@ -9091,6 +9098,7 @@ static void lock_hold(int32_t handle, uint32_t flips)
     int own = 0, there = 0;
     PairWindow pw;
     if (ohz < 100u && pair_watch_step(&g_pair_watch, &pw, sceKernelGetProcessTime(), paired, asked_us, __atomic_load_n(&g_last_pace_us, __ATOMIC_RELAXED) + g_lk.hold_us, g_pace_first.last_us)) {   // hold_us: behind the frame before
+        g_pair_late = pw.late;
         if (pw.say) lg("PACE: held %.1f ms, work behind the release %.1f ms, pair %.2f refreshes (means of %u pairs, flip %u)\n", pw.held_us / 1000.0, pw.work_us / 1000.0, pw.us * 256.0 / q8, PAIR_WATCH_N, flips);
     }
     if (g_submit_own) {
@@ -18504,14 +18512,16 @@ s32 attr_public __attribute__((force_align_arg_pointer)) plugin_load(s32 argc, c
     g_free60 = free60_read();
     if (g_free60) STAGE("free60: %d", g_free60);
     {   // SUBMIT HOLD: LOG_DIR/submit_hold, "0" = no wait of ours on the game's submit thread, "1" = OwnPace, "2" = held as in 2.38-beta4. No file: "2" in a
-        // game that has run well like that (held, some show their frames 10 ms earlier: CUSA05571), else "1". A stop under a hold ends the "2" for good
+        // game that has run well like that (held, some show their frames 10 ms earlier: CUSA05571), or may have by the word of an older version (warm_held),
+        // else "1". A stop under a hold ends the "2" for good
         char t[8];
         const int stop = sh_stop_last();
         if (!flag_fd_text(sceKernelOpen(LOG_DIR "/submit_hold", 0, 0), t, sizeof(t)) || !t[0]) {
             const int well = warm_held();
             t[0] = well && !stop ? '2' : '1';
             if (well && stop) { char p[96]; warm_path(p, sizeof(p)); warm_write(p, 0); }
-            if (well) STAGE("submit_hold: this game has run well when it was held%s", stop ? ", but then it stopped there: no longer" : ": as ever");
+            if (well) STAGE("submit_hold: this game has run well when it was held%s%s", well == '1' ? " (an older version, that did not look at the length of its pairs)" : "",
+                            stop ? ", but then it stopped there: no longer" : well == '1' ? ": on trial" : ": as ever");
         }
         cv_no_wait = t[0] == '0';
         g_submit_free = cv_no_wait ? 2 : 0;
