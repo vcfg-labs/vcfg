@@ -959,6 +959,10 @@ static void crash_sig_handler(int sig, void *info, void *uctx)
         int fd_l = sceKernelOpen(lp, 0x601 /*O_WRONLY|O_CREAT|O_TRUNC*/, 0666);
         if (fd_l >= 0) { sceKernelWrite(fd_l, "late60 2\n", 9); sceKernelClose(fd_l); }
     }
+#ifndef PRO_END_KNOWN   /* host harnesses without main.c's PS4 Pro guard */
+#define PRO_END_KNOWN() ((void)0)
+#endif
+    PRO_END_KNOWN();   // before the branches: where none of them writes the strike, the crash was not ours, and the mark must not read as a stand-still
     char tp_mod[64] = "";
     uintptr_t rip_check = uctx ? (uintptr_t)((const uint64_t *)uctx)[28] : 0;
     int is_tp_fault = crash_resolve_third_party_mod(rip_check, tp_mod, sizeof(tp_mod)) ||

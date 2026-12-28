@@ -516,6 +516,10 @@ static char g_inert_reason[64];
 
 static struct {{ int ladder; }} g_vs;   // the session summary (vcfg_session.h): only the ladder step is written here
 static int sceKernelIsNeoMode(void) {{ return g_is_neo; }}
+#include "start_mark.h"
+static unsigned g_sim_run = 0;   // which run of the console, 0 = not known (main.c start_run)
+static unsigned start_run(void) {{ return g_sim_run; }}
+static long sceKernelLseek(int fd, long at, int how) {{ (void)fd; (void)how; return at; }}   // for the io thread's note, which does not run here
 {state}
 static uint64_t g_scan_lin_lo = 0, g_scan_lin_hi = 0;
 #include "fgpath.h"
@@ -1707,11 +1711,26 @@ int main(int argc, char **argv) {{
         // Launch 3 with that strike still there (classic never reached its good frames, no crash: the player may have closed
         // the game in its first seconds): tried once more, and the strike says so. Launch 4 after the same: FG off, no memory taken
         reset_launch(k_traces[t10249_pro].dm, k_traces[t10249_pro].low, "CUSA10249", 0);
-        ASSERT(g_canvas_mode == 0 && g_pro_cls_off == 0 && strstr(vfs_get("/data/bb_probe/pro_cls-CUSA10249.strike"), "armed again:") != NULL);
+        ASSERT(g_canvas_mode == 0 && g_pro_cls_off == 0 && strstr(vfs_get("/data/bb_probe/pro_cls-CUSA10249.strike"), "armed: 0 run 00000000 missed 1, classic") != NULL);
         replay_trace_idx(t10249_pro);
         ASSERT(run_frame120_flow() == 1 && g_mbuf_state == 1);
         reset_launch(k_traces[t10249_pro].dm, k_traces[t10249_pro].low, "CUSA10249", 0);
         ASSERT(g_canvas_mode == 0 && g_pro_cls_off == 1 && g_safe == 1);
+        // the same where the console tells which run of it this is: a start that was closed says nothing, however often. One that had the game in
+        // front when the console was started again counts at once
+        vfs_del("/data/bb_probe/pro_cls-CUSA10249.strike");
+        g_sim_run = 0x1a2b3c4du;
+        for (int closed = 0; closed < 4; closed++) {{
+            reset_launch(k_traces[t10249_pro].dm, k_traces[t10249_pro].low, "CUSA10249", 0);
+            ASSERT(g_canvas_mode == 0 && g_pro_cls_off == 0 && strstr(vfs_get("/data/bb_probe/pro_cls-CUSA10249.strike"), "armed: 0 run 1a2b3c4d missed 0, classic") != NULL);
+            replay_trace_idx(t10249_pro);
+            ASSERT(run_frame120_flow() == 1 && g_mbuf_state == 1);
+        }}
+        vfs_put("/data/bb_probe/pro_cls-CUSA10249.strike", "armed: 1 run 1a2b3c4d missed 0, classic\\n");
+        g_sim_run = 0x1a2b3c4eu;
+        reset_launch(k_traces[t10249_pro].dm, k_traces[t10249_pro].low, "CUSA10249", 0);
+        ASSERT(g_canvas_mode == 0 && g_pro_cls_off == 1 && g_safe == 1);
+        g_sim_run = 0;
 
         // with an external pool the canvas groups go there (step 2) and the Pro start runs the canvas
         vfs_clear();

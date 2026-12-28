@@ -51,6 +51,7 @@ static const char *g_pro_strike_kind = "pro_try";
 static struct { int armed_cleared; } g_pro_wd;
 static BetaExpState g_bx;
 static unsigned g_hz_kern = 77;
+static unsigned start_run(void) { return 0; }         /* not known */
 static int g_wanted = -1, g_told;                     /* the two that have tests of their own (test_render_mode, test_uncap_auto) */
 static void rm_wanted(int on) { g_wanted = on; }
 static int g_cr_wanted; static void cr_wanted(int on) { g_cr_wanted = on; }
@@ -84,12 +85,13 @@ static int guarded(char *w, size_t n) { return pro_try_strike_read(w, n) || (g_p
 int main(void)
 {
     char why[64];
-    /* the player closes the game with the PS button in its first seconds: once is forgiven, twice in a row is not, a crash never */
+    /* a start ends in its first seconds and nothing says why (test_start_mark.py has the cases where it is known): once is forgiven, twice in a row is not, a crash never */
     for (int k = 0; k < 2; k++) {
         clean(); g_pro_strike_kind = k ? "pro_cls" : "pro_try"; g_pro_quiet = 0;
         CHECK(pro_try_strike_read(why, sizeof(why)) == 0 && pro_try_strike_write("armed: not there yet"), "the first start");
         CHECK(pro_try_strike_read(why, sizeof(why)) == 0, "one quiet end: %s", why);
-        CHECK(pro_try_strike_write("armed: not there yet") && pro_try_strike_read(why, sizeof(why)) == 1 && !strcmp(why, "armed again: not there yet"), "two in a row: %s", why);
+        CHECK(pro_try_strike_write("armed: not there yet") && pro_try_strike_read(why, sizeof(why)) == 1 && !strcmp(why, "two starts in a row ended early"), "two in a row: %s", why);
+        CHECK(pro_try_strike_read(why, sizeof(why)) == 1 && !strcmp(why, "two starts in a row ended early"), "and stays: %s", why);
         pro_try_strike_clear(); CHECK(!guarded(why, sizeof(why)), "good frames");
         pro_try_strike_write("armed: not there yet"); CHECK(pro_try_strike_read(why, sizeof(why)) == 0, "starts from zero after them");
         pro_try_strike_write("crash sig=11 flips=300"); CHECK(pro_try_strike_read(why, sizeof(why)) == 1, "a crash counts at once");
@@ -148,7 +150,7 @@ def real(wanted: str) -> str:
     m = MAIN
     beta = cut(m, "/* beta heal core */", "/* end beta heal core */")
     heads = ("static void classic_memo_path(", "static int classic_memo_read(", "static int classic_memo_put(", "static int classic_memo_mark(", "static int classic_memo_wait_put(",
-             "static void classic_memo_wait_check(", "static int pro_quiet_bit(", "static void pro_try_strike_path(", "static int pro_try_strike_read(", "static int pro_try_strike_write(", "static void pro_try_strike_clear(",
+             "static void classic_memo_wait_check(", "static int pro_quiet_bit(", "static void pro_try_strike_path(", "static int pro_strike_put(", "static int pro_try_strike_read(", "static int pro_try_strike_write(", "static void pro_try_strike_clear(",
              "static void __attribute__((unused)) late60_strike_path(", "static int __attribute__((unused)) late60_strike_read(", "static int __attribute__((unused)) late60_strike_write(",
              "static void __attribute__((unused)) late60_strike_clear(", "static void vstrike_path(", "static int vstrike_count(", "static int vstrike_read(", "static int vstrike_write(", "static void vstrike_clear(")
     globs = ("static int g_memo_retry = 0;   //", "static int g_memo_wait = 0;    //", "static int g_memo_busy_try = 0;   //", "static char g_memo_line[192];")
@@ -163,6 +165,7 @@ def real(wanted: str) -> str:
     gbm = cut(MEMO, "#define GBM_WAIT_MAX", "    return n > 0 && (size_t)n < cap;\n}") + "    return n > 0 && (size_t)n < cap;\n}\n"
     text = "".join(fn(m, h) for h in ("static int flag_fd_text(", "static int mem_read_text(", "static int beta_exp_write("))
     text += fn(MEMO, "static inline int mark_holds(")
+    text += read("start_mark.h").replace("#pragma once\n", "") + cut(m, "static volatile char g_pro_front", "\n") + "\n"
     code = C.replace("@REAL@", text + cut(MEMO, "#define GBM_WHY", "\n") + "\n" + gbm + body + defs + pad + wanted)
     return FS + beta + code
 
