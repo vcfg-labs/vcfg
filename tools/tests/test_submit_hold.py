@@ -145,7 +145,7 @@ class TestSubmitHold(unittest.TestCase):
                 for jitter in (.5, 2.0):
                     for own in (33333.0, 33366.7, 33396.0):
                         kw = dict(gpu=gpu, jitter=jitter, seed=seed, own=own)
-                        a, b = self.play(**kw), self.play(submit_own=1, **kw)
+                        a, b = self.play(pacefix=0, **kw), self.play(submit_own=1, **kw)      # held as in beta 4: with SUBMIT FIRST the held game is as even as this one
                         self.assertLess(b.late, .1, kw)
                         self.assertLess(b.hold, .1, kw)
                         self.assertEqual((b.over, b.end["over"], b.end["lost"]), (0, 0, 0), kw)

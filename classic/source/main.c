@@ -120,7 +120,7 @@ volatile int g_gv_cal_locked = 0;
 static volatile int g_last_pace_pre = 1;
 static void pacefix_io(void);   // PACEFIX test switch (defined next to the pacers)
 static void ups_io(uint64_t now);   // UPSCALE switch and GPU time line (upscale.h)
-static volatile int g_pacefix;  // PACEFIX mode: 0 off, 1 post-submit vblank pacing, 2 + release one refresh earlier
+static volatile int g_pacefix = -1;  // PACEFIX, the file: 0 the wait before the submit, 1 behind it, 2 behind it and one refresh shorter; -1 no file: SUBMIT FIRST decides (pace_way)
 static volatile int g_menu_open = 0, g_menu_sel = 0, g_menu_row = 0, g_cfg_save_req = 0;   // the row (OPT_ROW_*) is what is selected, g_menu_sel its place
 static volatile uint64_t g_osd_toast_until = 0;
 static char g_osd_toast[40] = "READY";   // as VovMenu.status
@@ -12423,10 +12423,7 @@ static void pace_vblank_ex(int prev2_real, int prev_real, int cur_real, int32_t 
 {
     if (!g_mon_on) { pace_30(); return; }
     g_dbl_frames++;
-    // PACEFIX mode 2 (post-submit only): release the game when the previous pair's generated frame is on screen, one
-    // refresh before its real (the early-release counter): the game's CPU work gets that refresh back
-    volatile uint64_t *cnt = (g_opt_early || (!pace_pre && __atomic_load_n(&g_pacefix, __ATOMIC_ACQUIRE) == 2))
-                             ? &g_mids_shown : &g_reals_shown;
+    volatile uint64_t *cnt = g_opt_early ? &g_mids_shown : &g_reals_shown;
     // Present copy (2-buffer games): release the game when the frame before the previous one is on screen, so its CPU
     // work overlaps the GPU of the previous frame (waiting for the previous one serialised them: 26 + 26 ms, 24 fps).
     int64_t step = pace_pcopy() ? 2 : 1;
@@ -12483,6 +12480,7 @@ static void pace_vblank_ex(int prev2_real, int prev_real, int cur_real, int32_t 
             do_rec_shift = 0;
             break;
         }
+        pace_first_look(&g_pace_first, t0 + el, vblank_period_us());
         sceKernelUsleep(200);
     }
     {
@@ -12532,6 +12530,41 @@ static void pace_vblank_ex(int prev2_real, int prev_real, int cur_real, int32_t 
 static void pace_spare_sent(uint32_t slot, uint32_t seq)
 {
     if (g_pace_spare && g_gpu) pace_spare_pair(&g_spare, (volatile uint32_t *)(g_gpu + SLOT0 + slot * SLOT_SZ + 0x900u), seq, sceKernelGetProcessTime());
+}
+// SUBMIT FIRST (pace_resync.h): where vblank pacing at 60 Hz waits. 0: before the submit, for the last real frame, 1: behind it, for the same, 2: behind it,
+// for the generated frame before. LOG_DIR/pacefix says it, or the rule: 0 until it does not fit. VideoOut's own flips stay at 0: the hook waits a refresh for
+// the finished canvas there, and the GPU gets the time for the game's work in front of it only while the game is held (cadence rig: a game of 60 loses all its
+// generated frames otherwise). So only the other hook calls pace_held. Timer pacing is not held for a real frame and has no part in this.
+static int pace_way(void)
+{
+    const int f = __atomic_load_n(&g_pacefix, __ATOMIC_ACQUIRE);
+    return f >= 0 ? f : g_pace_first.first ? 2 : 0;
+}
+// Way 2. The pair is with the GPU, its two flips wait behind those of the pair before: three left = that one's generated frame is on the screen. Read from
+// VideoOut, not counted: a frame that was dropped, refused or not seen changes nothing here, and a late game (fewer than three wait) is not held at all.
+static void pace_behind(void)
+{
+    const uint64_t t0 = sceKernelGetProcessTime();
+    g_dbl_frames++;
+    while (!g_submit_free && cc_pending_flips() > 3u) {
+        const uint64_t now = sceKernelGetProcessTime();
+        if (now - t0 > 60000ull) { g_pace_timeouts++; break; }   // the display stands still
+        pace_first_look(&g_pace_first, now, vblank_period_us());
+        sceKernelUsleep(200);
+    }
+    g_pace_off = (int64_t)g_reals_shown - ((int64_t)g_dbl_frames - 1);   // counted on, so that way 0 can begin again (the file)
+    g_rel_t = sceKernelGetProcessTime();
+}
+// Behind each wait of pace_vblank_ex: does it still fit? Not where FREE60 can run: that reads the flips in the queue as it takes over from these
+// pairs, and lets a game that is faster than they are run free.
+static void pace_held(uint32_t frame, uint64_t t0, int pre)
+{
+    if (g_submit_free || !g_canvas_mode || g_cfg.dbg_rec_shift || g_cfg.pace_order == 1 || __atomic_load_n(&g_pacefix, __ATOMIC_ACQUIRE) >= 0 || free60_run()) return;
+    const uint64_t now = sceKernelGetProcessTime(), was = g_pace_first.rel_us;
+    const uint32_t vb_us = vblank_period_us(), held = (uint32_t)(now - t0), work = g_pace_first.work_us, n = frame - g_pace_first.frame;   // frames since the last hold
+    if (!pace_first_step(&g_pace_first, frame, now, held, vb_us, pre)) return;
+    lg("PACE: held %.1f ms, work behind the release %s%.1f ms, pair %.2f refreshes: the GPU needs both of them, from flip %u on the frame goes to it before the wait\n", held / 1000.0,
+       work ? "" : "over ", (work ? work : (uint32_t)(now - g_pace_first.sub_us)) / 1000.0, was && n ? (double)(now - was) / vb_us / n : 0.0, frame);
 }
 static void pace_vblank(int prev2_real, int prev_real, int cur_real)
 {
@@ -12676,7 +12709,7 @@ static int pace_timer_on(void)
     return g_pace_timer;
 }
 
-// PACEFIX (live test switch /data/bb_probe/pacefix, read every 2 s by the io thread; absent = the old behaviour): with
+// PACEFIX (live switch /data/bb_probe/pacefix, read every 2 s by the io thread; absent = SUBMIT FIRST decides, pace_way; "0" = before the submit): with
 // the automatic pacing order (pace_order 0) and vblank pacing, the game's frame is submitted at hand-over and the pacer
 // waits after the submit (the post-submit order, pace_order = 2, already used for CUSA16734, CUSA11260, ...), instead
 // of holding the game's finished command buffers in the hook until its previous real frame is on screen. Pre-submit
@@ -12684,7 +12717,7 @@ static int pace_timer_on(void)
 // next generated frame's vblank (console 2026-11-27 CUSA08519, OURS regime: pace 24 ms, 6.5 % of the reals shown twice,
 // 29.0 fps). The frame reaches the screen on the same vblank either way; the GPU only starts earlier. Timer pacing
 // is not changed.
-// Mode 2 (file content "2"; empty or "1" = mode 1): as mode 1, and the post-submit wait ends when the previous pair's
+// Mode 2 (file content "2"; empty or anything but "0" = mode 1): as mode 1, and the post-submit wait ends when the previous pair's
 // generated frame is on screen instead of its real one (one refresh earlier). Console 2026-11-27 (auto-20261127-204823,
 // mode 1): 3.3 % of the reals still shown twice, all of them before a frame whose game time after the release was
 // >= 8 ms (19.5 % of those vs 0 % after < 3 ms): the release at "previous real on screen" left the game's CPU work
@@ -12696,13 +12729,14 @@ static void pacefix_io(void)
     if (g_pacefix_t && now - g_pacefix_t < 2000000ull) return;
     g_pacefix_t = now;
     FILE *f = fopen(LOG_DIR "/pacefix", "r");
-    int on = 0;
-    if (f) { int c = fgetc(f); on = c == '2' ? 2 : 1; fclose(f); }
+    int on = -1;
+    if (f) { int c = fgetc(f); on = c == '2' ? 2 : c == '0' ? 0 : 1; fclose(f); }
     if (on != __atomic_load_n(&g_pacefix, __ATOMIC_ACQUIRE)) {
         __atomic_store_n(&g_pacefix, on, __ATOMIC_RELEASE);
-        lg("pacing: pacefix %s mode %d (" LOG_DIR "/pacefix): %s\n", on ? "ON" : "OFF", on,
+        lg("pacing: pacefix %s mode %d (" LOG_DIR "/pacefix): %s\n", on > 0 ? "ON" : "OFF", on,
            on == 2 ? "post-submit vblank pacing, the game released when the previous generated frame is on screen"
-           : on ? "post-submit vblank pacing (the game's frame goes to the GPU at hand-over)" : "the automatic order");
+           : on == 1 ? "post-submit vblank pacing (the game's frame goes to the GPU at hand-over)"
+           : on == 0 ? "vblank pacing before the submit, always" : "the automatic order");
     }
 }
 // The slot planner's switch, live: LOG_DIR/slotplan, read every 2 s by the io thread (see slotplan_on).
@@ -12744,7 +12778,7 @@ static int pacefix_pre_auto(void)
 {
     if (slotplan_on()) return 0;   // the pair enters the flip queue at once, the game is held after it
     if (pace_pcopy()) return 0;
-    return !(__atomic_load_n(&g_pacefix, __ATOMIC_ACQUIRE) && !pace_timer_on());
+    return !(pace_way() && !pace_timer_on());
 }
 
 // The below-30 regime's buffer order and feed state, set up once on the game thread (never in plugin_load).
@@ -14625,6 +14659,7 @@ static int32_t flip_inner_ex(int has_wl, uint32_t workload, uint32_t count, void
     }
     free60_start(g_flips);
     if (g_pace_spare) pace_spare_enter(&g_spare, t_hook_in, g_rel_t && t_hook_in - g_rel_t < 1000000u ? (uint32_t)(t_hook_in - g_rel_t) : 1000000u);
+    pace_first_look(&g_pace_first, t_hook_in, vblank_period_us());
     if (g_rel_t) {
         uint64_t us = sceKernelGetProcessTime() - g_rel_t;
         ft_own_us = us;
@@ -15394,6 +15429,7 @@ static int32_t flip_inner_ex(int has_wl, uint32_t workload, uint32_t count, void
                         int shown = (int)show_idx, pp1 = show_idx != index ? last_show : pace_p1;
                         pace_vblank_ex(show_idx != index ? -1 : pace_p2, pp1, shown, (int32_t)handle, dt_enter_us, 1);
                         last_show = shown;
+                        pace_held(g_flips, t_p0, 1);
                     }
                     else if (second_flip) pace_30();
                     if (hold_mid_us > 0) {
@@ -15531,7 +15567,7 @@ static int32_t flip_inner_ex(int has_wl, uint32_t workload, uint32_t count, void
                     if (r2 != 0) { owe_flip((int32_t)handle, (int32_t)index, flipArg, own_n, own_d, own_s, fb, tail, tail_dw); rc = r2; }
                 }
                 fg_submit_leave();
-                if (second_flip) g_pair_t = sceKernelGetProcessTime();
+                if (second_flip) { g_pair_t = sceKernelGetProcessTime(); pace_first_sent(&g_pace_first, g_done, g_last_seq, t_s1, (uint32_t)(t_p1 - t_p0)); }
                 if (fr >= 0 && cv_built) free60_pace(fifo_wait_us);
                 else if (!pace_pre) {
                     if (sp_on) slotplan_pace();
@@ -15539,7 +15575,8 @@ static int32_t flip_inner_ex(int has_wl, uint32_t workload, uint32_t count, void
                     else if (g_inject_on == 8 && second_flip && (pace_timer_on() || hfr_out)) { pace_spare_sent(slot, g_flips); pace_pair_ex((int32_t)handle, dt_enter_us, 0, hfr_out ? g_pair_slots : b30_pace_nvb(g_pair_slots)); }
                     else if (g_inject_on >= 7 && second_flip) {
                         int shown = (int)show_idx, pp1 = show_idx != index ? last_show : pace_p1;
-                        pace_vblank_ex(show_idx != index ? -1 : pace_p2, pp1, shown, (int32_t)handle, dt_enter_us, 0);
+                        if (pace_way() == 2) pace_behind();
+                        else { pace_vblank_ex(show_idx != index ? -1 : pace_p2, pp1, shown, (int32_t)handle, dt_enter_us, 0); pace_held(g_flips, t_s2e, 0); }
                         last_show = shown;
                     }
                     else if (second_flip) pace_30();
@@ -15932,6 +15969,7 @@ int32_t sceVideoOutSubmitFlip_hook(int32_t handle, int32_t index, uint32_t mode,
 #endif
     free60_start(vf);
     if (g_pace_spare) pace_spare_enter(&g_spare, t_hook_in, g_rel_t && t_hook_in - g_rel_t < 1000000u ? (uint32_t)(t_hook_in - g_rel_t) : 1000000u);
+    pace_first_look(&g_pace_first, t_hook_in, vblank_period_us());
     if (g_rel_t) {
         uint64_t us = t_hook_in - g_rel_t;
         g_rel_t = 0;
@@ -16334,7 +16372,7 @@ int32_t sceVideoOutSubmitFlip_hook(int32_t handle, int32_t index, uint32_t mode,
                     vr1 = vr2;   // the game asked for this flip, not for the generated one
                 }
                 fg_submit_leave();
-                if (second_flip) g_pair_t = sceKernelGetProcessTime();
+                if (second_flip) { g_pair_t = sceKernelGetProcessTime(); pace_first_sent(&g_pace_first, g_done, g_last_seq, vo_t_s1, (uint32_t)(vo_t_p1 - vo_t_p0)); }
                 gv_frame_end();
                 if (fr >= 0 && cv_built) free60_pace(fifo_wait_us);
                 else if (!pace_pre) {
@@ -16343,7 +16381,8 @@ int32_t sceVideoOutSubmitFlip_hook(int32_t handle, int32_t index, uint32_t mode,
                     else if (g_inject_on == 8 && second_flip && (pace_timer_on() || vo_hfr)) { pace_spare_sent(slot, vf); pace_pair_ex(handle, dt_enter_us, 0, vo_hfr ? g_pair_slots : 2u); }
                     else if (g_inject_on >= 7 && second_flip) {
                         int shown = (int)show_idx, pp1 = show_idx != u_idx ? vo_last_show : pace_p1;
-                        pace_vblank_ex(show_idx != u_idx ? -1 : pace_p2, pp1, shown, handle, dt_enter_us, 0);
+                        if (pace_way() == 2) pace_behind();
+                        else pace_vblank_ex(show_idx != u_idx ? -1 : pace_p2, pp1, shown, handle, dt_enter_us, 0);
                         vo_last_show = shown;
                     } else if (second_flip) {
                         pace_30();

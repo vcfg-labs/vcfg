@@ -158,6 +158,55 @@ static inline int pace_spare_step(PaceSpare *s, uint32_t max, int waited, uint32
     else if (s->run < PACE_SPARE_RUN_MAX && ++s->run == PACE_SPARE_RUN_MAX) s->need = PACE_SPARE_RUN;
     return s->on != was;
 }
+// SUBMIT FIRST. A game that is faster than its pairs is held at 60 Hz until the last real frame is on the screen, and its next frame lies in the hook
+// for so long, BEFORE the submit: the GPU has one of the pair's two refreshes for the game's work and the canvas. Players' logs (2026-12-28, 1588
+// windows of 2 s with held games): 91 % at 30 fps with under 12 ms of that work, 74 % with 12 to 16, 6 % with 18 to 33, and 77 % of these at exactly 20.
+// Behind the submit, and let go when the generated frame before is on the screen, the GPU has both refreshes: at 30 up to 33 ms (cadence rig).
+// That costs a game with little work up to a refresh of latency, so the hold stays before the submit as long as it fits: until two pairs of
+// PACE_FIRST_RUN, a second, either
+//   were a refresh late although the game had its frame ready in time (our hold was all that was missing), or
+//   had their canvas still on the GPU a quarter of a refresh before the refresh they are due on (12.5 ms behind the submit: where the logs begin to be late).
+// One alone is a single long frame. From then on the submit comes first, to the end of the start: no going to and fro.
+#define PACE_FIRST_RUN   32u      // pairs, as many as OwnPace looks at
+#define PACE_HELD_US     1000u    // under it the game was not held
+#define PACE_FIRST_GAP   100000u  // us: a stall, nothing is read from it
+typedef struct {
+    volatile uint32_t *lbl;       // the label of the pair handed over last until it was seen, 0: none
+    uint32_t seq, held;           // the label's value when the GPU is done; how long that pair was held before its submit
+    uint64_t sub_us, rel_us;      // its submit; the end of the last hold
+    uint32_t work_us;             // submit -> done, no later than this; 0: not seen yet
+    uint32_t tight;               // still on the GPU at the limit
+    uint32_t calm, frame;         // pairs since the last one of the two kinds above; the frame the last hold was for
+    int first;
+} PaceFirst;
+static PaceFirst g_pace_first;
+static inline void pace_first_look(PaceFirst *p, uint64_t now_us, uint32_t vb_us)   // on the way into the hook, and in the wait
+{
+    if (!p->lbl) return;
+    const uint32_t us = now_us > p->sub_us ? (uint32_t)(now_us - p->sub_us) : 1u;
+    if (*p->lbl == p->seq) { p->work_us = us; p->lbl = 0; }
+    else if (us >= vb_us - vb_us / 4u) p->tight = 1u;
+}
+static inline void pace_first_sent(PaceFirst *p, volatile uint32_t *lbl, uint32_t seq, uint64_t now_us, uint32_t held_us)   // a pair has just been handed over
+{
+    p->lbl = lbl; p->seq = seq; p->sub_us = now_us; p->held = held_us; p->work_us = p->tight = 0u;
+}
+// The end of a hold. rel_us: now, held_us: how long it was, pre: it was before the submit. Returns 1 when it has just decided. A frame in between without
+// a pair (its canvas found the one before still on the GPU), or one that nothing of ours could hold, does not come here: across it no pair is late.
+static inline int pace_first_step(PaceFirst *p, uint32_t frame, uint64_t rel_us, uint32_t held_us, uint32_t vb_us, int pre)
+{
+    const uint64_t dt = p->rel_us ? rel_us - p->rel_us : 0u;
+    const int next = frame == p->frame + 1u;
+    p->rel_us = rel_us; p->frame = frame;
+    if (p->first) return 0;
+    if (!dt || dt > PACE_FIRST_GAP) { p->calm = PACE_FIRST_RUN; return 0; }
+    const int late = next && held_us > PACE_HELD_US && dt > 2u * vb_us + vb_us / 2u && dt - held_us <= 2u * vb_us;
+    if (!late && !(pre && p->tight && p->held > PACE_HELD_US)) { p->calm += p->calm < PACE_FIRST_RUN; return 0; }
+    if (p->calm < PACE_FIRST_RUN) return p->first = 1;
+    p->calm = 0u;
+    return 0;
+}
+
 // A step was given back: how much earlier the next release comes.
 static inline uint32_t pace_spare_give(PaceSpare *s, uint32_t steps, uint32_t vb_us)
 {

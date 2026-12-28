@@ -94,7 +94,7 @@ static volatile int g_fg_submitting, g_mem_hibernating;
 static int64_t sect, sect_max;               /* the longest stay in the submit section: the memory valve gives up after 80 ms */
 
 /* ---- GPU: one ring ---- */
-typedef struct { int frame, game_buf, nm, mids[3], stage, part; int64_t game_ns, canvas_ns, write_ns, left, stall; } Job;   /* write_ns: the passes that write the generated frames, the last ones */
+typedef struct { int frame, game_buf, nm, mids[3], stage, part; int64_t game_ns, canvas_ns, write_ns, left, stall; volatile uint32_t *lbl; uint32_t seq; } Job;   /* write_ns: the passes that write the generated frames, the last ones */
 #define JMAX 64
 static Job jq[JMAX];
 static int jr, jw;
@@ -138,6 +138,7 @@ static void gpu_step(int64_t dt)
             if (j->part == 3) front_done = j->frame;
             if (j->part == 1 || j->part == 3) { jr++; continue; }
             for (int i = 0; i < qn; i++) if (q[i].frame == j->frame) q[i].ready = 1;
+            if (j->lbl) *j->lbl = j->seq;            /* the label behind the canvas */
             gpu_done_frame = j->frame;
             done_t[j->frame & 0xFFFF] = T;
             wait_us[j->frame & 0xFFFF] = (uint32_t)(j->stall / 1000);
@@ -498,6 +499,7 @@ static void push_job(int game_buf)   /* cur_nm 0: a native frame */
     memset(j, 0, sizeof(*j));
     j->frame = cur_frame; j->game_buf = game_buf; j->nm = cur_nm;
     for (int i = 0; i < cur_nm; i++) j->mids[i] = cur_mid_buf[i];
+    if (cur_nm) { j->lbl = g_done; j->seq = g_last_seq; }
     j->game_ns = cur_game_ns; j->canvas_ns = (int64_t)(cost_ns[cur_nm] * (lite > 0 && cv_gov_tier ? lite : 1.0));
     j->write_ns = write_ns[cur_nm] && write_ns[cur_nm] < j->canvas_ns ? write_ns[cur_nm] : j->canvas_ns;
     if (copy_ns && cur_nm && cur_cold) j->canvas_ns = j->write_ns = copy_ns;
@@ -699,6 +701,7 @@ int main(int argc, char **argv)
     for (int i = 0; i < 16; i++) g_buf[i] = 0x100000ull * (uint64_t)(i + 1);
     @SETUP@
     g_submit_free = 2 * (int)A("submit_free", 0); g_submit_own = (int)A("submit_own", 0) & 1; @THERE@   /* 1: own pace, 3: and the wait for the display */
+    g_pacefix = (int)A("pacefix", @WAY@);
     use_c236 = (uint32_t)A("c236", 0);
     @TWO_ARG@
     const int64_t front_ns = (int64_t)(A("front", 0) * 1000); copy_ns = (int64_t)(A("copy", 0) * 1000);
@@ -773,6 +776,7 @@ int main(int argc, char **argv)
         @F60_SWITCH@
         if (k == (int)A("off_from", -1)) { gov_off = 1; cv_gov_tier = CV_GOV_OFF; }
         if (k == (int)A("off_to", -1)) { gov_off = 0; cv_gov_tier = 0u; }
+        if (k == (int)A("way_at", -1)) g_pacefix = (int)A("way_to", 0);   /* the file pacefix, while the game runs */
         if (fg_from > 0) fg_on = k >= fg_from;   /* off until this frame */
         if (k == (int)A("mult_at", -1)) g_cfg.fg_mult = (int)A("mult_to", 2);   /* the player picks another multiplier */
         if (k == fg_until) fg_on = 0;            /* generation goes off, the output and the lock stay */
@@ -783,6 +787,7 @@ int main(int argc, char **argv)
         tick_block((uint32_t)k + 1u);
         uint64_t raw = last_hook ? (uint64_t)(T - last_hook) / 1000ull : 33366ull;
         last_hook = T;
+        @FIRST_LOOK@
         for (int again = 0; again < tries; again++) {    /* refused, the game looks at its events and sends the frame again */
             if (again) advance_to(T + 16000000);
             game_rc = 0;
@@ -818,8 +823,8 @@ stopped:
     for (int k = 0; k < frames; k++)
         printf("G %d %lld %lld %lld %u %u %u %llu %lld %lld\n", k, (long long)content[k], (long long)handed[k], (long long)done_t[k],
                plan_log[k][0], plan_log[k][1], plan_log[k][2], (unsigned long long)due_log[k], (long long)f60_log[k][0], (long long)f60_log[k][1]);
-    printf("E stall_us %llu qpeak %d over %u regime %d busy %u c236 %u c236_in %u gov %u reg_changes %u sub %u tight %u lost %u miss %u section_us %u copies %u twice %u orphan %u fault %u again %u dup %u given %u hook_us %u blank %u keep %u lag %u known %u on %u gen10 %u pend_bad %u drained %u behind %u left %u full %u\n", (unsigned long long)(stall_ns / 1000), qpeak,
-           over_n, g_hfr_60_regime, busy_skips, c236_n, c236_in, gov_changes, reg_changes, g_last_sub_mult, @TIGHT@, lost_n, miss_n, (uint32_t)(sect_max / 1000), copies_n, twice_n, orphan_n, fault_n, again_n, dup_n, given_n, (uint32_t)(hook_max / 1000), blank_n, keep_n, @F60_END@, @QD_N@, @TWO_N@);
+    printf("E stall_us %llu qpeak %d over %u regime %d busy %u c236 %u c236_in %u gov %u reg_changes %u sub %u tight %u lost %u miss %u section_us %u copies %u twice %u orphan %u fault %u again %u dup %u given %u hook_us %u blank %u keep %u lag %u known %u on %u gen10 %u pend_bad %u drained %u behind %u left %u full %u first %u\n", (unsigned long long)(stall_ns / 1000), qpeak,
+           over_n, g_hfr_60_regime, busy_skips, c236_n, c236_in, gov_changes, reg_changes, g_last_sub_mult, @TIGHT@, lost_n, miss_n, (uint32_t)(sect_max / 1000), copies_n, twice_n, orphan_n, fault_n, again_n, dup_n, given_n, (uint32_t)(hook_max / 1000), blank_n, keep_n, @F60_END@, @QD_N@, @TWO_N@, @FIRST@);
     return 0;
 }
 """
@@ -865,6 +870,7 @@ def source(root: pathlib.Path = ROOT) -> str:
                    between(m, "// ---- slot planner (slot_plan.h) ----", "static uint32_t fg_eff_mult_now(void)\n{"))
         fns += [func(m, x) for x in ("static uint32_t slotplan_pair(", "static uint32_t slotplan_mid(",
                                      "static void slotplan_built(", "static void slotplan_pace(")]
+    fns += [func(m, x) for x in ("static int pace_way(void)\n{", "static void pace_behind(void)\n{", "static void pace_held(") if x in m]   # SUBMIT FIRST
     fns.append(func(m, "static int pacefix_pre_auto(void)\n{"))
     fns.insert(0, "static int player_lock(void);")
     if f60:
@@ -932,6 +938,8 @@ def source(root: pathlib.Path = ROOT) -> str:
                 g_sh.held_us = due > (uint64_t)s ? (uint32_t)((due - (uint64_t)s) / 1000u) : 0u;
                 if (due > (uint64_t)s && place == 1) s = (int64_t)due;
             }""" if (s / "submit_hold.h").exists() else "",
+        "@WAY@": "-1" if "static int pace_way(void)" in m else "0", "@FIRST@": "(uint32_t)g_pace_first.first" if "static int pace_way(void)" in m else "0u",
+        "@FIRST_LOOK@": "pace_first_look(&g_pace_first, sceKernelGetProcessTime(), vblank_period_us());" if m.count("    pace_first_look(&g_pace_first, t_hook_in, vblank_period_us());\n") == 2 else "",
         "@TIGHT@": "g_lk.tight" if lock and "tight" in m else "0u",
         "@LOCK_HOLD@": "if (!vout) lock_hold(1, g_flips);" if lock else "", "@LOCK_VO@": "lock_hold(handle, vf);" if lock else "",
         "@GNM_NATIVE@": "if (g_canvas_mode || !want_fg) {\n" + block(m, "                if (n == 0) {\n", fi).replace("return rc0;", "{ game_rc = rc0; return; }") + "\n    }",

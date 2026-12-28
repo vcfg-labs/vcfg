@@ -59,7 +59,7 @@ class TestFree60(unittest.TestCase):
         for own, least in ((40, 33), (45, 37), (50, 39), (55, 43), (62, 48)):
             for early in (0, 1):
                 t = load(own)
-                a, b = self.play(t, early=early), self.play(t, early=early, free60=1)
+                a, b = self.play(t, early=early, pacefix=0), self.play(t, early=early, free60=1)      # pacefix 0: the pairs these numbers were made with (SUBMIT FIRST can bring them on the screen earlier)
                 what = f"{own} fps alone, early {early}"
                 self.assertGreater(b["fps"], least, what)
                 self.assertGreater(b["real"] + b["gen"], 59.5, what)
