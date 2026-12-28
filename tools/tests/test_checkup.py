@@ -516,8 +516,9 @@ def test_installation_and_reports(h: LauncherHarness) -> None:
             h.lib.harness_startup(ctypes.byref(a))
             assert say(a) == ["Installed right: the plugins are in place, and plugins.ini names 2 games."] and not a.inst_bad, say(a)
             # Payload Server: what the newest netpool file says, not an older one
-            NO, YES = "NETPOOL RESULT NP-NO-CREATOR (the creator was not sent)\n", "AUTOSTART SENT 28680 bytes\nphyshm_open -> 27\n"
-            for old, new, off in ((YES, NO, True), (NO, YES, False)):
+            NO, YES = "AUTOSTART SEND FAILED rc -2 at connect (98) errno 61\nNETPOOL RESULT NP-NO-CREATOR (the creator was not sent)\n", "AUTOSTART SENT 28680 bytes\nphyshm_open -> 27\n"
+            SLOW = "AUTOSTART SENT 28680 bytes\nNETPOOL RESULT NP-NO-CREATOR (no ready file from the creator; nothing was taken)\n"   # the server was on
+            for old, new, off in ((YES, NO, True), (NO, YES, False), (NO, SLOW, False)):
                 for i, (n, t) in enumerate((("CUSA08519", old), (CID, new))):
                     os.utime(sb.write_cfg(f"netpool-{n}.txt", t), (1000 + i, 1000 + i))
                 sb.write_cfg("netpool", "*\n")
