@@ -4623,12 +4623,12 @@ static int ss_flag_text(const char *t)   // the file's text: on unless its first
 // BETAHEAL: 1 = this title's last beta-default start crashed or hung: no beta default this start (the release rules,
 // files still decide). Set once in plugin_load (beta_exp_heal) before any flag reader runs.
 static int g_beta_exp_off = 0;
-// beta21: the memory item flags (mem gate core below) are beta defaults too, except acq_probe (a diagnostic) and borrow
-// (nothing proves that the game stays off the buffer): their files turn them on; mem_stage is a number, not a flag.
+// beta21: the memory item flags (mem gate core below) are beta defaults too, except acq_probe (a diagnostic), load_pause
+// (no game took the memory it was given) and borrow (nothing proves that the game stays off the buffer): their files turn them on; mem_stage is a number, not a flag.
 // Each reader takes its default from beta_default(name), so BETAHEAL covers it.
 static const char *const k_beta_on[] = {"load_gate", "np_slim", "ring_auto", "scan_tail",
                                         "sysflex_probe", "sysflex", "early_first", "gf_ladder", "res_plan",
-                                        "load_pause", "pool_log",
+                                        "pool_log",
                                         "np720", "valve_flex", "gov_depth", "flip64", "post_only", "two_canvas", "lock_rate",
                                         "post_budget", "late_tail", "fade_hi"};
 // the k_beta_on names that are config-<TITLE>.ini keys, not flag files; index i = bit (1 << i) of g_beta_ini_set
