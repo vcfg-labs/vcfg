@@ -632,6 +632,35 @@ int main(void) {
         printf("FAIL 1g control lit planes: tripped=%d wr=%d why=%s\n", g_pro_try_tripped, g_strike_writes, g_last_why);
         bad = 1;
     }
+    /* 1k: a long black loading screen of the game (600 and 3000 generated frames), then a lit picture. A good generated one: no strike, and the
+     * armed one goes after its 180 frames; a black one: black_frame after 30. The dark frames alone say nothing, one line in the log */
+    for (uint32_t dark = 600u; dark <= 3000u; dark += 2400u) for (int good = 0; good < 2; good++) {
+        reset_wd();
+        int waits = 0;
+        uint32_t f = 300u, lit = 0u;
+        for (; f < 300u + dark; f++) {
+            *slot_lbl(f & 3u) = f;
+            prodiag_wd_note_submit((uint64_t)(uintptr_t)fake_mid, f & 3u, f, sizeof(fake_mid));
+            prodiag_wd_poll(f);
+            waits += strstr(g_last_stage, "waiting for a lit one") != NULL;
+        }
+        if (g_pro_try_tripped || g_strike_writes != 0 || g_strike_clears != 0 || !g_pro_try_active || !g_pro_try_strike_armed || g_inert_reason[0] || (dark == 600u && !good && !waits)) {
+            printf("FAIL 1k %u dark: tripped=%d wr=%d inert=%s\n", dark, g_pro_try_tripped, g_strike_writes, g_inert_reason);
+            bad = 1;
+        }
+        set_luma(PRO_WD_LUMA_MIN + 5000u);
+        for (int i = 0; i < 1024; i++) fake_mid[i] = good ? 0x00112233u : 0u;
+        for (; lit < 300u && !g_pro_try_tripped && g_pro_try_strike_armed; lit++, f++) {
+            *slot_lbl(f & 3u) = f;
+            prodiag_wd_note_submit((uint64_t)(uintptr_t)fake_mid, f & 3u, f, sizeof(fake_mid));
+            prodiag_wd_poll(f);
+        }
+        if (good ? (g_pro_try_tripped || g_strike_writes != 0 || g_strike_clears != 1 || lit != PRO_WD_GOOD_CLEAR)
+                 : (!g_pro_try_tripped || g_strike_writes != 1 || strcmp(g_last_why, "black_frame") != 0 || lit != PRO_WD_BLACK_CONSEC)) {
+            printf("FAIL 1k %u dark, then good=%d: tripped=%d wr=%d why=%s clears=%d after %u\n", dark, good, g_pro_try_tripped, g_strike_writes, g_last_why, g_strike_clears, lit);
+            bad = 1;
+        }
+    }
     printf(bad ? "E1: FAILED\n" : "E1: OK\n");
     return bad;
 }

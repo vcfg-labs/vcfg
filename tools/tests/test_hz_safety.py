@@ -29,7 +29,7 @@ def extract_func(src: str, sig: str) -> str:
     raise RuntimeError(f"Unclosed function: {sig}")
 
 
-fn_priv_enter = extract_func(MAIN_C, "static int hz_priv_enter(")
+fn_priv_enter = next(l for l in (ROOT / "classic" / "source" / "start_mark.h").read_text(encoding="utf-8").splitlines() if l.startswith("static inline int sm_same_run(")) + "\n" + extract_func(MAIN_C, "static int hz_priv_enter(")
 fn_priv_leave = extract_func(MAIN_C, "static void hz_priv_leave(")
 fn_live_read = extract_func(MAIN_C, "static int hz_live_marker_read(")
 fn_live_write = extract_func(MAIN_C, "static void hz_live_marker(")
@@ -1101,6 +1101,8 @@ static int case_a_start_asks_only_what_it_knows(void) {
     fresh(); g_hz_apply_req = HZ_ASKED; TICK(); g_mock_now += 11000000ull; g_flips += 60; TICK(); ASSERT(!file_exists(LOG_DIR "/hz_try"));
     fresh(); TICK(); ASSERT(g_out_hz == 120);                                             /* outlived: as before */
     g_mock_root = (g_mock_root >> 32 << 32) + 0x0429eee8u; fresh(); TICK(); ASSERT(g_out_hz == 120);          /* another node of the same kernel, whatever the clock says or how long it rested */
+    /* the same run of the console has two numbers, 2 apart: closed early, not a console that stood still */
+    for (int i = 0; i < 6; i++) { g_mock_root ^= 2ull << 32; fresh(); TICK(); ASSERT(g_out_hz == 120 && !g_hz_last_err); }
     /* nobody can tell which run of the console it is: closed, so it is asked for; what is known of before still counts */
     static const uint64_t dark[] = { 0, 0xffffffff82201f00ull, 0x0000000812340000ull };
     for (int i = 0; i < 3; i++) { const uint64_t keep = g_mock_root; g_hz_kern = 0; g_mock_root = dark[i]; fresh(); TICK(); ASSERT(g_out_hz == 120 && !g_hz_last_err && !g_hz_kern); g_mock_root = keep; REBOOT(); fresh(); TICK(); ASSERT(g_out_hz == 120); }

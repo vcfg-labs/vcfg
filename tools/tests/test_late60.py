@@ -402,6 +402,11 @@ static int ps4_stat(const char *path, Ps4Stat *st) {{ memset(st, 0, sizeof(*st))
 static int g_beta_exp_off = 0;
 #include "fgpath.h"
 #include "prodiag.h"
+#include "start_mark.h"
+static int pro_front_put(char f);
+static unsigned start_run(void) {{ return 0; }}   /* the PS4 Pro mark (test_start_mark.py): not used here */
+static int sceKernelFsync(int fd) {{ (void)fd; return 0; }}
+static long sceKernelLseek(int fd, long at, int how) {{ (void)fd; (void)how; return at; }}
 #include "late_tail.h"
 #include "busy_memo.h"
 #define MP_HOST_ONLY 1
@@ -569,6 +574,7 @@ static void scan_lin_attr(VoAttr *a) {{ (void)a; }}
 // scanout_share (test_scanout_share, test_auto_canvas): off here
 static int ss_on_refuse(const char *why) {{ (void)why; return 0; }}
 static int ss_memo_read(void) {{ return 0; }}
+static int g_cr_next = 0;
 static int cr_on_refuse(const char *why) {{ (void)why; return 0; }}   /* its own test: test_canvas_reserve.py */
 static int cr_read(void) {{ return 0; }}
 static int ss_want(int en, int cv, int memo, int bench, int shave, int reg, int fail, int neo) {{ return 0; }}
@@ -727,7 +733,7 @@ static void cfg_apply_live(const fg_config_t *c, const char *reason) {{
 {np_step2_slice}
 {safe_slice}
 {AC.fn(main_c, "static const char *memo_next_name(")}
-{AC.fn(main_c, "static void memo_next_notice(")}
+{AC.between(main_c, "static int g_mem_next = -1;", "// BETAFIX4 A (busy_memo.h gbm_late_decide)")}
 {AC.fn(main_c, "static int late60_fallback_write(")}
 {ladder_part}
 {vout_fn}
@@ -1020,14 +1026,14 @@ int main(void) {
     {
         char nm[160] = {0};
         g_sim_now += 4000000ull;
-        /* Pop frame-120 VN_LADDER_NATIVE_60 first, then the refusal: its shortfall in MB and what the player can do */
+        /* Pop frame-120 VN_LADDER_NATIVE_60 first, then the refusal: what the player can do (the shortfall in MB is in the LADDER line) */
         ASSERT(vn_io_tick(g_sim_now, nm, sizeof(nm)) == 1);
         int seen = 0;
         for (int k = 0; k < 4; k++) {
             g_sim_now += 4000000ull;
             nm[0] = 0;
             if (vn_io_tick(g_sim_now, nm, sizeof(nm)) == 1) fprintf(stderr, "NOTE %s|\\n", nm);
-            seen += strstr(nm, "VCFG: canvas short ") && strstr(nm, " MB - restart the game for FG (classic 2.36)");
+            seen += !strcmp(nm, "VCFG: FG needs one more start - close the game and start it again");
         }
         ASSERT(seen == 1);
     }

@@ -772,6 +772,9 @@ static int np_loader_gone(void) { return 0; }
 static int late60_can_start(void) { return g_late60_flag && g_canvas_mode; }
 static int late60_scope_ok(int neo, uint32_t w, uint32_t h, int f, uint32_t d, uint32_t s) { (void)neo; (void)w; (void)h; (void)f; (void)d; (void)s; return 1; }
 static int late60_gate(int flag, int scope) { return flag && scope; }
+static int mem_next(int left) { return left; }   /* test_mem_next.py */
+static void mem_next_over(void) {}
+static int mem_left(void) { return 0; }
 ''' + "".join(func(s, h) + "\n}\n" for s, h in (
     (LIVE_H, "static inline int cv_dfmt_ok(uint32_t dfmt, uint32_t fmt)"),
     (MAIN_C, "static inline int hfr_allows_60fps_fg(void)"), (MAIN_C, "static inline int native60_blocks_fg(void)"),

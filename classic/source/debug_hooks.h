@@ -959,6 +959,10 @@ static void crash_sig_handler(int sig, void *info, void *uctx)
         int fd_l = sceKernelOpen(lp, 0x601 /*O_WRONLY|O_CREAT|O_TRUNC*/, 0666);
         if (fd_l >= 0) { sceKernelWrite(fd_l, "late60 2\n", 9); sceKernelClose(fd_l); }
     }
+#ifndef PRO_END_KNOWN   /* host harnesses without main.c's PS4 Pro guard */
+#define PRO_END_KNOWN() ((void)0)
+#endif
+    int pro_struck = 0;
     char tp_mod[64] = "";
     uintptr_t rip_check = uctx ? (uintptr_t)((const uint64_t *)uctx)[28] : 0;
     int is_tp_fault = crash_resolve_third_party_mod(rip_check, tp_mod, sizeof(tp_mod)) ||
@@ -992,6 +996,7 @@ static void crash_sig_handler(int sig, void *info, void *uctx)
                 sceKernelWrite(fd_p, sb, (size_t)sn < sizeof(sb) ? (size_t)sn : sizeof(sb) - 1u);
                 sceKernelClose(fd_p);
             }
+            pro_struck = 1;
             crash_write_both(fd_c, fd_b,
                 "  PRODIAG watchdog: crash during pro_try (sig=%d flips=%u) -> wrote %s (disables pro_try for %s)\n",
                 sig, g_flips, sp, g_title_id);
@@ -1233,6 +1238,7 @@ static void crash_sig_handler(int sig, void *info, void *uctx)
 
     if (fd_c >= 0) sceKernelClose(fd_c);
     if (fd_b >= 0) sceKernelClose(fd_b);
+    if (!pro_struck) PRO_END_KNOWN();   // no strike above: the crash is not ours, and the mark says so. A handler that dies before this leaves it as it is
     vcfg_trace_crash_flush();   // the ring lines the IO thread has not written yet (raw syscalls, bounded lock tries)
     {   // session summary, end "crash", after the trace flush (the report and trace come first): integer snprintf into
         // static buffers and raw kernel I/O only, as this report above

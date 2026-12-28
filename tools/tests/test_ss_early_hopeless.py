@@ -56,8 +56,9 @@ def check_sources() -> None:
     assert 0 < ld.find("if (ss_on_refuse(") < ld.find("classic_memo_write(g_cv_fail_tag, fmt);")
     rf = between(MAIN, "static void safe_refuse(const char *why)", "\n}\n")
     assert "!ss_early) {" in rf
-    # "the player is told a restart retries FG" only with .early on the disk, written by this refusal
-    assert "int learned = (g_ss_refused == 1) && (cr_read() || (ss_memo_read() &&" in MAIN
+    # "the player is told a restart retries FG" only with .early on the disk, written by this refusal (2026-12-28: in mem_left, test_mem_next.py)
+    left = between(MAIN, "static int mem_left(void)\n{", "\n}\n")
+    assert "return g_ss_refused == 1 && ss_memo_read() && ss_want(" in left and "const int learned = vn_low_memory(cf) && mem_next(mem_left());" in MAIN
 
 
 C_MAIN = r"""

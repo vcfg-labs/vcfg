@@ -150,7 +150,8 @@ def test_1_ladder_exits_and_60to30(root: pathlib.Path, tmpdir: pathlib.Path) -> 
     ladder_part = ladder_part.replace("alloc_gv_dm_only", "0")   # an allocator that is only passed on
     ladder_part = ladder_part[:ladder_part.index("static void crash_old_snapshot(")]   # crash reports: test_crash_rotate
     native60 = extract_fn(main_c, r"^static inline int native60_blocks_fg\(void\)\n\{")
-    memo_next = "".join(extract_fn(main_c, p) for p in (r"^static const char \*memo_next_name\(void\)\n\{", r"^static void memo_next_notice\([^)]*\)\n\{"))
+    memo_next = "static int vn_low_memory(const char *s) { return s && strstr(s, \"LOWMEM\") != NULL; }\nstatic int mem_next(int left) { return left; }\nstatic void mem_next_over(void) {}\nstatic int mem_left(void) { return 0; }\n"   # test_mem_next.py
+    memo_next += "".join(extract_fn(main_c, p) for p in (r"^static const char \*memo_next_name\(void\)\n\{", r"^static void memo_next_notice\([^)]*\)\n\{"))
     has_sr_helper = "ladder_safe_refuse_scan_only" in ladder_part
 
     c_src = f"""

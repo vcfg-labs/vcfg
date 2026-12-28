@@ -1267,7 +1267,7 @@ static void do_retry_game(App *a)
         "safe-%s.state", "safe-%s.boot", "regdefer-%s", "state-%s.ini", "classic-%s.auto",
         "late60-%s.strike", "camvec-%s.strike", "pro_try-%s.strike", "pro_cls-%s.strike", "netpool-%s.nopool",
         "netpool_scan-%s.refused", "scanout-%s.miss", "scanout-%s.lost", "canvres-%s.lost", "ownpool-%s.low", "early-%s.strike",
-        "hz_died-%s" };
+        "hz_died-%s", "lowmem-%s.txt" };
     Game *g = &a->games[a->sel];
     char path[128], fmt[64], prev[128];
     const int died = g->dev.has_crash || g->dev.safe_state >= 2;

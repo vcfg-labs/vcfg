@@ -101,7 +101,7 @@ WHY = {
     "flip count": "counts", "60 fps game, set 120 Hz first": "native60", "60 fps game: set 120 Hz": "native60", "60 fps game": "native60",
     "not needed, the game makes 60": "native60", "crashed again: RETRY in the app": "crashed", "crashed before, play on a minute": "crashed",
     "failed twice, restart to try again": "crashed", "restart the game to use it": "restart", "starts in about 10 seconds": "starting", "starting": "starting",
-    "stopped, restart the game": "stopped", "crisis": "memory", "native: memory crisis": "memory", "paused, own fps under 25": "slow",
+    "stopped, restart the game": "stopped", "crisis": "memory", "native: memory crisis": "memory", "low memory, restart the game": "memory", "paused, own fps under 25": "slow",
     "paused, no GPU time for a picture": "gpu", "paused, the game alone shows more": "alone", "paused, the GPU is full here": "gpu",
     "safe canvas lowmem": "memory", "safe no display mem": "memory", "no mbuf (3)": "memory", "safe canvas hdr pq": "hdr", "hdr/fmt": "format", "fmt 0x88740000": "hdr",
     "res 3840x2160": "size", "canvas res": "size", "safe pro res hdr": "hdr", "safe canvas format": "format", "safe pro classic strike": "paused", "safe mode": "paused",

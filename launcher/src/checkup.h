@@ -237,8 +237,10 @@ static inline void cu_judge(const CuIn *in, CuOut *o)
         else if (r->hz < 100 && known && own < 55) NOTE("It made %d at the end. If that is its rate, set FPS lock to 30 in 01 GAMES.", own);
     } else if (!strcmp(r->why, "hdr")) { SAY(CUK_IDLE, "HDR is on. VCFG needs it off."); NOTE("PS4 Settings > Sound and Screen > Video Output Settings > HDR."); }
     else if (r->next && known && own >= 55 && r->hz < 100) SAY(CUK_IDLE, "This game already makes 60. On a 120 Hz TV VCFG can show 120.");
-    else if (r->next || !strcmp(r->why, "restart")) { SAY(CUK_IDLE, "Close the game and start it again."); NOTE("%s", !strcmp(r->why, "memory") ? "It took all the memory first. The next start takes ours earlier." : "Frame generation tries another way in the next start."); }
-    else if (!strcmp(r->why, "memory")) { SAY(CUK_IDLE, "This game left no memory for generated frames."); NOTE("It runs as it does without VCFG."); }
+    else if (r->next && !strcmp(r->why, "memory")) { SAY(CUK_IDLE, "One more start is needed: close the game and start it again."); NOTE("The game took all the memory first. The next start keeps some for VCFG, and frames are expected then."); }
+    else if (r->next || !strcmp(r->why, "restart")) { SAY(CUK_IDLE, "Close the game and start it again."); NOTE("Frame generation tries another way in the next start."); }
+    else if (!strcmp(r->why, "memory") && (r->ups != in->ups || (r->hz >= 100 && in->hz < 100))) { SAY(CUK_IDLE, "A setting has changed since the last start: start the game once more."); NOTE("The game left no memory for generated frames then."); }
+    else if (!strcmp(r->why, "memory")) { SAY(CUK_IDLE, "This game leaves no memory for generated frames."); NOTE("It runs as it does without VCFG."); }
     else if (!strcmp(r->why, "gpu") || !strcmp(r->why, "slow") || !strcmp(r->why, "alone")) { SAY(CUK_FULL, "The GPU is full: the game makes %d, and VCFG added nothing.", known ? own : 0); if (!known) SAY(CUK_FULL, "The GPU is full: VCFG added nothing."); }
     else if (!strcmp(r->why, "format") || !strcmp(r->why, "size")) SAY(CUK_IDLE, "VCFG cannot read the picture of this game yet.");
     else if (!strcmp(r->why, "path")) SAY(CUK_IDLE, "The game showed its picture in a way VCFG cannot add frames to.");

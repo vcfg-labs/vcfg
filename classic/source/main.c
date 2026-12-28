@@ -905,6 +905,7 @@ static int fa_held(void) { return fa_on(&g_fa) && !g_fo_on; }        // this gam
 #include "free60.h"
 #include "opt_status.h"
 #include "prodiag.h"
+#include "start_mark.h"      // what a start that ended before its good frames says at the next one
 int32_t sceVideoOutGetResolutionStatus(int32_t handle, VoResStatus *status);
 static volatile int g_pro_try __attribute__((unused)) = 0;
 static volatile int g_pro_try_active __attribute__((unused)) = 0;
@@ -1444,6 +1445,8 @@ static volatile int g_ua_trying __attribute__((unused)) = 0;   // uncap_auto.h: 
 #define UA_TRYING g_ua_trying
 static volatile int g_cr_trying __attribute__((unused)) = 0;   // canvas_reserve.h: this start tells the game of 32 MB less for the first time
 #define CR_TRYING g_cr_trying
+static int pro_front_put(char f) __attribute__((unused));
+#define PRO_END_KNOWN() do { if (__atomic_load_n(&g_pro_try_strike_armed, __ATOMIC_ACQUIRE)) (void)pro_front_put(SM_LEFT); } while (0)   // start_mark.h: this start has told how it ends
 static int g_rm_blamed __attribute__((unused)) = 0;            // the last start died of something on trial (rm_blame)
 // adapt key audio_fix_off: a CUSA04529-family start (not CUSA10249) crashed early after the audio_fix pre-shave. Kept by
 // every adapt writer until the user deletes adapt-<TITLE>.ini or a new plugin version unlinks it
@@ -2682,7 +2685,7 @@ static void osd_build_slot(uint8_t *osd_mem, uint32_t *xy_out, uint32_t *wh_out,
         if (VIS(OPT_ROW_UPSCALER)) vov_row(&m, OPT_UPSCALER_LABEL, VOV_TEXT, 0, 0, c.upscaler ? "Sharp" : "Soft");
         vov_row(&m, "Opacity", VOV_SEGMENTS, 0, c.menu_opacity, "");
 #undef VIS
-        OptStat cur = opt_stat(OPT_OFF, ""), fg = opt_fg(&os);
+        OptStat cur = opt_stat(OPT_OFF, ""), fg = opt_fg_row(&os);
         char d[48];
         if ((fg.st == OPT_INERT || fg.st == OPT_LIMITED) && opt_row_detail(d, sizeof(d), OPT_ROW_FG, fg)) vov_cpy(m.status, d, sizeof(m.status));   // for a row that has nothing to say itself
         for (int i = 0; i < m.nrows && i < nvis; i++) {
@@ -7636,11 +7639,33 @@ static void pro_try_strike_path(char *out, size_t cap)
     snprintf(out, cap, LOG_DIR "/%s-%s.strike", g_pro_strike_kind, g_title_id);   // PROPATH: pro_try / pro_cls
 }
 
-// A file that still says "armed:" is a start that ended without a verdict: killed, or simply closed by the player in its
-// first seconds. One such end is forgiven (as camvec's CAMPUB2 rule): this start tries again and arms it as "armed again:",
-// which counts. A crash, the watchdog and a write of any other reason count at once. g_pro_quiet: bit 0 pro_try, bit 1 pro_cls.
+// A file that still says "armed:" is a start that ended without a verdict. start_mark.h tells a closed game from a console that stood
+// still; where that is not known one such end is forgiven, and the next mark says so ("missed 1"). A crash, the watchdog and a write of any
+// other reason count at once. g_pro_quiet, the forgiven ones: bit 0 pro_try, bit 1 pro_cls.
 static int g_pro_quiet = 0;
 static int pro_quiet_bit(void) { return strcmp(g_pro_strike_kind, "pro_cls") == 0 ? 2 : 1; }
+static unsigned start_run(void);          // which run of the console this is, 0 = not known (at g_hz_kern)
+static volatile char g_pro_front = SM_NOT_KNOWN;   // what the mark of this start says
+static SmLook g_pro_look;                          // and what that comes from (io thread)
+
+static int pro_strike_put(const char *b, size_t len)
+{
+    char p[96];
+    pro_try_strike_path(p, sizeof(p));
+    int fd = sceKernelOpen(p, 0x601 /*O_WRONLY|O_CREAT|O_TRUNC*/, 0666);
+    if (fd < 0 || !len) {
+        if (fd >= 0) sceKernelClose(fd);
+        return 0;
+    }
+    long wr = (long)sceKernelWrite(fd, b, len);
+    sceKernelFsync(fd);   // what it is about can end with the power switch: it has to be there after it
+    int cr = sceKernelClose(fd);
+    if (wr != (long)len || cr < 0) {
+        sceKernelUnlink(p);
+        return 0;
+    }
+    return 1;
+}
 
 static int pro_try_strike_read(char *reason, size_t cap)
 {
@@ -7657,33 +7682,53 @@ static int pro_try_strike_read(char *reason, size_t cap)
     b[n] = 0;
     while (n > 0 && (b[n - 1] == '\n' || b[n - 1] == '\r')) b[--n] = 0;
     if (reason && cap) snprintf(reason, cap, "%s", b[0] ? b : "strike");
-    if (strncmp(b, "armed:", 6) == 0) {
+    int missed;
+    const int j = sm_judge(b, start_run(), &missed);
+    if (j == SM_CLOSED || (j == SM_VERDICT && sm_no_proof(b))) {   // told once: after the next start of the console the same mark would read as a stand-still
+        STAGE("PROTRY: %s says '%s': %s -> it says nothing, taken away", p, b, j == SM_CLOSED ? "that start was closed" : "an older version's word, without a crash");
+        sceKernelUnlink(p);
+        return 0;
+    }
+    if (j == SM_OPEN && !missed) {
+        if (b[SM_FRONT_AT] == SM_IN_FRONT) (void)pro_front_put(SM_STILL);   // it stays on the disk when this start writes none: not a stand-still after the console was off
         g_pro_quiet |= pro_quiet_bit();
         STAGE("PROTRY: %s says '%s': one start ended early without a crash -> tried once more", p, b);
         return 0;
+    }
+    if (j != SM_VERDICT) {
+        char v[64];
+        const int k = snprintf(v, sizeof(v), "%s\n", j == SM_STOOD ? "the console was started again in that start" : "two starts in a row ended early");
+        STAGE("PROTRY: %s says '%s': %s", p, b, j == SM_STOOD ? "the console stood still or lost its power with the game in front -> it counts" : "the second one in a row, and why is not known -> it counts");
+        pro_strike_put(v, (size_t)k);
+        if (reason && cap) snprintf(reason, cap, "%.*s", k - 1, v);
     }
     return 1;
 }
 
 static int pro_try_strike_write(const char *why)
 {
-    char p[96], b[80];
+    char b[96];
+    int n;
+    if (why && strncmp(why, "armed: ", 7) == 0) {
+        g_pro_front = SM_NOT_KNOWN;
+        memset(&g_pro_look, 0, sizeof(g_pro_look));
+        n = sm_text(b, sizeof(b), start_run(), g_pro_quiet & pro_quiet_bit(), why + 7);
+    } else n = snprintf(b, sizeof(b), "%s\n", (why && why[0]) ? why : "strike");
+    return pro_strike_put(b, (n > 0) ? ((size_t)n < sizeof(b) ? (size_t)n : sizeof(b) - 1u) : 0u);
+}
+// Who was in front goes into the mark in its place, not by a new file: a mark that has been taken away meanwhile stays away, and a verdict
+// that has taken its place stays one.
+static int pro_front_put(char f)   // 1: written
+{
+    char p[96];
+    g_pro_front = f;   // also when it cannot be written: that is not tried again four times a second
     pro_try_strike_path(p, sizeof(p));
-    int again = why && strncmp(why, "armed:", 6) == 0 && (g_pro_quiet & pro_quiet_bit());
-    int n = snprintf(b, sizeof(b), "%s%s\n", again ? "armed again" : "", again ? why + 5 : (why && why[0]) ? why : "strike");
-    size_t len = (n > 0) ? ((size_t)n < sizeof(b) ? (size_t)n : sizeof(b) - 1u) : 0u;
-    int fd = sceKernelOpen(p, 0x601 /*O_WRONLY|O_CREAT|O_TRUNC*/, 0666);
-    if (fd < 0 || !len) {
-        if (fd >= 0) sceKernelClose(fd);
-        return 0;
-    }
-    long wr = (long)sceKernelWrite(fd, b, len);
-    int cr = sceKernelClose(fd);
-    if (wr != (long)len || cr < 0) {
-        sceKernelUnlink(p);
-        return 0;
-    }
-    return 1;
+    const int fd = sceKernelOpen(p, 1 /*O_WRONLY*/, 0);
+    if (fd < 0) return 0;
+    const int ok = sceKernelLseek(fd, SM_FRONT_AT, 0 /*SEEK_SET*/) == SM_FRONT_AT && sceKernelWrite(fd, &f, 1) == 1;
+    sceKernelFsync(fd);
+    sceKernelClose(fd);
+    return ok;
 }
 
 static void pro_try_strike_clear(void)
@@ -7953,7 +7998,7 @@ static void safe_try_activate(uint32_t handle)
             safe_refuse("60FPS NATIVE");
             return;
         }
-        if (!pro_try_strike_write("armed")) {
+        if (!pro_try_strike_write("armed: the trial did not reach the good-frame mark")) {
             safe_refuse("PRO_TRY STRIKE IO");
             return;
         }
@@ -7979,9 +8024,9 @@ static void safe_try_activate(uint32_t handle)
     if (g_is_neo > 0 && g_canvas_mode && pro_cv_ok) {
         // PROTRY strike guard (the pro_try strike file of the classic trial): written before the canvas takes the
         // screen, removed after PRO_CV_GOOD_FRAMES generated frames shown (pro_cv_note_good_fg_frame). A start that
-        // ends earlier - crash, hang, the player closing it - leaves it, and the next start of this title is refused
-        // (PRO TRY STRIKE) until the switch is turned off and on again (the launcher deletes the file) or a new
-        // plugin version starts (check_title_version_upgrade). A later refusal of this start clears it (safe_refuse).
+        // ends earlier leaves it, and the next one tells what that was (start_mark.h): closed says nothing; after a crash or a
+        // console that stood still this title is refused (PRO TRY STRIKE) until the player asks for it again (the launcher
+        // deletes the file) or a new plugin version starts (check_title_version_upgrade). A later refusal of this start clears it (safe_refuse).
         if (!pro_try_strike_write("armed: canvas try did not reach 600 generated frames")) {
             safe_refuse("PRO TRY STRIKE IO");
             return;
@@ -8430,8 +8475,53 @@ static const char *memo_next_name(void)
 {
     return g_memo_canvas_next > 0 ? "canvas once more" : "classic 2.36";
 }
+// Refused for want of memory: one more start, or is that the last word? 1 where this refusal has left something that the next start uses, and the start before was not
+// refused like this. In the players' reports of 2.38 generation ran in 50 of 139 starts right behind a first refusal and in 4 of 35 behind a second one; in 147
+// of 290 games on a console that second start was never made: "low memory" read like the last word in the first one already.
+// lowmem-<TITLE>.txt: the last start was refused for memory, in this version. Gone as soon as generation runs, and with the launcher's RETRY.
+// The settings that decide how much memory is asked for stand in it: with another set a refusal is a first one again.
+static int g_mem_next = -1;   // -1: not refused for memory in this start
+static void lowmem_path(char *p, size_t n) { snprintf(p, n, LOG_DIR "/lowmem-%s.txt", g_title_id); }
+static int mem_next(int left)
+{
+    if (g_mem_next >= 0) return g_mem_next;   // one start, one word
+    char p[64], t[128], now[128];
+    lowmem_path(p, sizeof(p));
+    const int n = snprintf(now, sizeof(now), "refused for memory: upscaling %d, x%d, %d Hz v=%s\n", g_cfg.render_mode, g_cfg.fg_mult, g_cfg.target_hz, VCFG_TRACE_VERSION);
+    const int again = flag_fd_text(sceKernelOpen(p, 0, 0), t, sizeof(t)) && !strcmp(t, now);
+    const int fd = sceKernelOpen(p, 0x601 /*O_WRONLY|O_CREAT|O_TRUNC*/, 0666);
+    const int noted = fd >= 0 && (long)sceKernelWrite(fd, now, (size_t)n) == n;
+    if (fd >= 0) sceKernelClose(fd);
+    g_mem_next = left && !again && noted;   // what cannot be noted would be promised at every start
+    STAGE("MEMORY: refused %s, %s for the next start -> the player is told %s", again ? "in the second start in a row" : "for the first time",
+          left ? "something is left" : "nothing is left", g_mem_next ? "to start the game once more" : "that this game leaves no memory");
+    return g_mem_next;
+}
+static void mem_next_over(void)   // generation runs
+{
+    char p[64];
+    lowmem_path(p, sizeof(p));
+    sceKernelUnlink(p);
+    g_mem_next = -1;
+}
+// What a refusal at frame 120 leaves for the next start: classic 2.36 or the canvas once more, more memory kept from the game, the early display reserve (when the
+// profile lets plugin_load take it: ss_want, not shave_mode 2, not 1 with reg_mode 2), or no pool for a title that starts classic without one
+static int mem_left(void)
+{
+    if ((g_ladder_wrote_memo && g_memo_boots) || g_cr_next) return 1;
+#ifdef VCFG_NETPOOL
+    if (g_np.forced && np_strike_read()) return 1;
+#endif
+    return g_ss_refused == 1 && ss_memo_read() && ss_want(g_ss_enabled, g_canvas_mode, 1, g_bench_enabled, g_cfg.shave_mode, g_cfg.reg_mode, 0, 0);
+}
 static void memo_next_notice(uint32_t a, uint32_t fmt, const char *cf)
 {
+    if (vn_low_memory(cf)) {
+        char m[96];
+        snprintf(m, sizeof(m), "%s%s", cf, mem_next(1) ? " RESTART" : "");
+        vn_event_full(VN_LADDER_SCAN_ONLY, a, fmt, m);
+        return;
+    }
     if (g_memo_canvas_next <= 0) { vn_event_full(VN_LADDER_CLASSIC, a, fmt, cf); return; }
     char r[96];
     snprintf(r, sizeof(r), "%s RESTART", cf);
@@ -9254,8 +9344,8 @@ static int g_hz_need_full_jb = 0;
 static volatile int g_hz_priv_lock = 0;
 static volatile int g_hz_priv_broken = 0;
 // Which run of the console this is: the upper half of an address in the kernel's own memory. The kernel puts that memory somewhere else at
-// every start and leaves it there, whatever the clock does and also while the console rests: in the kernel logs of three weeks one value per
-// start, nine different ones, and every address of a start within 1.5 GB behind it. 0: not known.
+// every start and leaves it there, whatever the clock does and also while the console rests. It is not one number, the memory crosses the border between
+// two of them: compared by start_mark.h sm_same_run only. 0: not known.
 static unsigned g_hz_kern = 0;
 
 static void hz_live_marker_clear(void)
@@ -9357,6 +9447,20 @@ static void hz_priv_leave(struct jailbreak_backup *jb_orig, int active)
         __atomic_store_n(&g_hz_in_priv, 0, __ATOMIC_RELEASE);
         __atomic_store_n(&g_hz_priv_lock, 0, __ATOMIC_RELEASE);
     }
+}
+
+// The same number for a mark of a start (start_mark.h). Asked for once, in plugin_load: the game has not started yet, so nobody looks for a
+// file while the process has another root folder for some microseconds. 0: not known, and it stays so until a change of the rate tells it.
+static unsigned start_run(void)
+{
+    static int asked;
+    if (!g_hz_kern && !asked) {
+        struct jailbreak_backup jb;
+        asked = 1;
+        const int had = hz_priv_enter(&jb, 0);
+        hz_priv_leave(&jb, had);
+    }
+    return g_hz_kern;
 }
 
 static int hz_try_load_sprx(const char *base_name, const char *probe_sym)
@@ -9702,7 +9806,7 @@ static int hz_try_hung(uint32_t crc, int hz)   // 0: ask. 1: the console did not
     const int there = hz_try_read(&t, crc, hz);
     if (hz_try_died(there ? &t : NULL)) return 3;
     if (!there) return 0;
-    if (!t.open || !t.kern || !g_hz_kern || t.kern == g_hz_kern) return t.hung > 1 ? 2 : 0;
+    if (!t.open || !t.kern || !g_hz_kern || sm_same_run(t.kern, g_hz_kern)) return t.hung > 1 ? 2 : 0;
     t.open = 0;
     t.hung++;
     hz_try_write(&t);
@@ -10262,6 +10366,7 @@ static void opt_state_now(const fg_config_t *c, OptState *s)
     s->detected_60fps = g_detected_60fps;
     s->native60 = native60_blocks_fg();
     s->fg_next = fg_next_start() ? adapt_fg_forced_off() ? g_early_final ? 3 : 2 : 1 : 0;
+    s->mem_next = g_mem_next == 1;
     s->fg_retry = g_safe_never && g_boot_fg_off != 1;
     s->lock_late = g_lock_late > 0 && g_lock_late < LOCK_LATE_WINS;
     s->lock_off = g_sh_stop > 1 && !lock_flip_rate();
@@ -10957,6 +11062,49 @@ static void br_flip(int idx);
 static void tail_flip(void);             // tail_scan.h
 static void ua_io_tick(uint64_t now);   // uncap_auto.h
 static void neo_flip(void);
+// start_mark.h: is the game in front? The PS menu over it, or the game in the background, is on the way to every end in order (kernel logs of six
+// weeks: as a rule 1.4 s and more before a game is closed by hand). At 100 / 120 Hz the system suspends the game within a tenth of a second: not known.
+void sceSystemServiceGetStatus();   // OpenOrbis has no type for its answer; the room is larger than any version's
+static char start_front(void)
+{
+    union { struct { int32_t events; uint8_t overlaid, background; } s; uint8_t room[256]; } st;
+    if (__atomic_load_n(&g_out_hz, __ATOMIC_ACQUIRE) >= 100) return SM_NOT_KNOWN;
+    memset(&st, 0, sizeof(st));
+    if (((int32_t (*)(void *))(void *)sceSystemServiceGetStatus)(&st) != 0) return SM_NOT_KNOWN;
+    return st.s.overlaid || st.s.background ? SM_LEFT : SM_IN_FRONT;
+}
+static char pro_front_look(SmLook *l, uint64_t now)   // SM_*: what the mark has to say now
+{
+    VoFlipStatus fs;
+    memset(&fs, 0, sizeof(fs));
+    const int queued = l->still >= SM_STILL_US - SM_STEP_US && g_handle >= 0 && read_flip_status(g_handle, &fs) == 0 && (fs.flipPendingNum > 0 || fs.gcQueueNum > 0);
+    return sm_look(l, now, g_flips + g_vo_submit_flips, g_vs.fg_hits, queued, start_front());
+}
+static void pro_front_note(uint64_t now)   // frame 120, then the io thread four times a second while a mark of this start is on the disk
+{
+    if (g_is_neo <= 0 || !__atomic_load_n(&g_pro_try_strike_armed, __ATOMIC_ACQUIRE) || __atomic_load_n(&g_in_crash, __ATOMIC_ACQUIRE)) return;
+    const char f = pro_front_look(&g_pro_look, now);
+    if (f == g_pro_front) return;
+    const int ok = pro_front_put(f);
+    STAGE("PROTRY: %s, %s", f == SM_IN_FRONT ? "the game is in front" : f == SM_LEFT ? "the PS menu is open" : f == SM_STILL ? "the picture stands still" :
+          g_pro_look.idle >= SM_IDLE_US ? "nothing generated for a minute" : "who is in front is not known", ok ? "noted in the mark of this start" : "but the mark of this start cannot be written");
+}
+#if VCFG_DEV_REMOTE
+static int g_mark_probe;   // LOG_DIR/mark_probe (dev): what a mark would say, in the log of any console
+#endif
+static void pro_front_tick(uint64_t now)
+{
+    static uint64_t next;
+    if (now < next) return;
+    next = now + 250000ull;
+#if VCFG_DEV_REMOTE
+    static SmLook look;
+    static char was;
+    const char f = g_mark_probe ? pro_front_look(&look, now) : 0;
+    if (f != was) { was = f; STAGE("mark probe: front %c, run of the console %08x, still %u ms, flips %u", f, g_hz_kern, (unsigned)(look.still / 1000u), look.flips); }
+#endif
+    pro_front_note(now);
+}
 #if VCFG_DEV_REMOTE
 static void wm_tick(uint64_t now);      // waitmap.h
 #endif
@@ -11009,6 +11157,7 @@ static void *io_thread(void *arg)
             char fl[320];
             if (flst_line(sceKernelGetProcessTime(), flip_dcb_max(), fl, sizeof(fl))) lg("%s\n", fl);
         }
+        pro_front_tick(sceKernelGetProcessTime());   // start_mark.h: a PS4 Pro start that is not proven yet, is the game in front?
         IOP(3);
         warm_tick(sceKernelGetProcessTime());   // WARM OFF: generation runs well in this title
         vs_io_tick(sceKernelGetProcessTime(), ses_collect);   // session summary: at once, then every 30 s
@@ -13667,6 +13816,7 @@ static void prodiag_log_reg(int32_t handle, int32_t startIndex, int32_t bufferNu
 static void prodiag_log_frame120(uint32_t handle)
 {
     if (g_is_neo <= 0) return;
+    pro_front_note(sceKernelGetProcessTime());   // before the first generated frame: that is where a console can stand still
     VoResStatus rs;
     memset(&rs, 0, sizeof(rs));
     if (sceVideoOutGetResolutionStatus((int32_t)handle, &rs) == 0 && rs.width > 0u && rs.height > 0u) {
@@ -13785,6 +13935,11 @@ static void prodiag_wd_poll(uint32_t cur_flip)
                 }
             }
             ev = pro_wd_step(&g_pro_wd, 1, luma, src_nz, nz);
+            static int s_dark_said;
+            if (g_pro_wd.dark_consec >= PRO_WD_DARK_SAY && !s_dark_said) {
+                s_dark_said = 1;
+                STAGE("PRODIAG watchdog: the game's own picture has been dark for %u generated frames (flip %u) -> waiting for a lit one", (unsigned)PRO_WD_DARK_SAY, cur_flip);
+            }
         } else {
             ev = pro_wd_late_good(&g_pro_wd);   // finished late: no sampling (mid/L3 moved on), credit a good frame
         }
@@ -13927,6 +14082,7 @@ static void ladder_finish_frame120(uint32_t handle)
     why_buf[0] = 0;
     int memo_next = 0;   // 1: this start's canvas refusal wrote the memo and the next start reads it; 2: also late60 armed
     int late_start = __atomic_load_n(&g_late60_active, __ATOMIC_ACQUIRE);   // the late set-up (late60_flip_step)
+    if (fg_live) mem_next_over();
     if (fg_live && g_canvas_mode) {
         int tb10 = (g_auto_10bit_used || g_t_dfmt == 9u);
         if (on_pool) {
@@ -14011,22 +14167,18 @@ static void ladder_finish_frame120(uint32_t handle)
             step = 5;
             tag = "scan_only";
             __atomic_store_n(&g_prof_fg_none, 1, __ATOMIC_RELEASE);   // FG inert this boot: the profile copier stops
+            // The player is told to restart only when the next start will really try something else, and only once in a row
+            const int learned = vn_low_memory(cf) && mem_next(mem_left());
+            char cfr[80];
+            snprintf(cfr, sizeof(cfr), "%s%s", cf, learned ? " RESTART" : "");
             if (g_cv_fail_short > 0u) {
-                // The player is told to restart only when the next start will really TRY the early display reserve: the
-                // memo is on the disk (a failed write leaves none, though g_ss_refused is 1) and the profile lets
-                // plugin_load take it (ss_want: not shave_mode 2, not 1 with reg_mode 2). It is a try, not a promise:
-                // the reserved start can be refused again (review 2026-11-18, A3), so the text says "retry".
-                int learned = (g_ss_refused == 1) && (cr_read() || (ss_memo_read() &&
-                              ss_want(g_ss_enabled, g_canvas_mode, 1, g_bench_enabled, g_cfg.shave_mode, g_cfg.reg_mode, 0, 0)));
-                char cfr[80];
-                snprintf(cfr, sizeof(cfr), "%s%s", cf, learned ? " RESTART" : "");
                 snprintf(why_buf, sizeof(why_buf),
                          "%s (%s: need=0x%zx free=0x%zx short=0x%zx %u.%uMB, fmt=0x%x) -> native + scan-only%s",
                          late_start ? "late60 failed" : "FG impossible",
                          cf, g_cv_fail_need, g_cv_fail_free, g_cv_fail_short,
                          g_cv_short_10th_mb / 10u, g_cv_short_10th_mb % 10u, fmt,
                          learned ? "; the player is told a restart retries FG" : "");
-                if (late_start) vn_event_full(VN_LADDER_LATE60, 0u, 0u, cf);
+                if (late_start && !learned) vn_event_full(VN_LADDER_LATE60, 0u, 0u, cf);
                 else if (!g_pro_gate_said) vn_event_full(VN_LADDER_SCAN_ONLY, g_cv_short_10th_mb, fmt, cfr);
             } else if (strstr(cf, "RES")) {
                 snprintf(why_buf, sizeof(why_buf),
@@ -14038,8 +14190,8 @@ static void ladder_finish_frame120(uint32_t handle)
                 snprintf(why_buf, sizeof(why_buf),
                          "%s (%s: fmt=0x%x, %s) -> native + scan-only", late_start ? "late60 failed" : "FG impossible",
                          cf, fmt, cw);
-                if (late_start) vn_event_full(VN_LADDER_LATE60, 0u, 0u, cf);
-                else if (!g_pro_gate_said) vn_event_full(VN_LADDER_SCAN_ONLY, g_cv_short_10th_mb, fmt, cf);
+                if (late_start && !learned) vn_event_full(VN_LADDER_LATE60, 0u, 0u, cf);
+                else if (!g_pro_gate_said) vn_event_full(VN_LADDER_SCAN_ONLY, g_cv_short_10th_mb, fmt, cfr);
             }
         }
         why = why_buf;
@@ -14049,6 +14201,11 @@ static void ladder_finish_frame120(uint32_t handle)
         if (!g_detected_60fps && g_mbuf_state != 1) {
             ladder_enter_scan_only();
             const char *cw = strncmp(g_inert_reason, "INERT: ", 7) == 0 ? g_inert_reason + 7 : g_inert_reason;
+            if (vn_low_memory(cw) && strncmp(cw, "NO MBUF", 7) != 0) {   // that one can pass within seconds: the io thread says it when it stays
+                vn_event_full(VN_LADDER_SCAN_ONLY, 0u, fmt, mem_next(mem_left()) ? "LOWMEM RESTART" : "LOWMEM");
+                g_ladder_notified = 1;
+                g_ladder_inert_ik = vn_inert_kind(g_inert_reason);
+            }
             snprintf(why_buf, sizeof(why_buf), "classic 2.36 from plugin_load also refused (%s) -> native + scan-only",
                      cw[0] ? cw : "NO MBUF");
             step = 5;
@@ -18409,6 +18566,12 @@ s32 attr_public __attribute__((force_align_arg_pointer)) plugin_load(s32 argc, c
     g_is_neo = sceKernelIsNeoMode() ? 1 : 0;
     g_t_is_neo = (uint32_t)g_is_neo;
     check_title_version_upgrade();
+#if VCFG_DEV_REMOTE
+    {
+        const int fd = sceKernelOpen(LOG_DIR "/mark_probe", 0, 0);
+        if (fd >= 0) { sceKernelClose(fd); g_mark_probe = 1; STAGE("mark probe: run of the console %08x, read in plugin_load", start_run()); }
+    }
+#endif
     gv_half_wide = g_is_neo;              // render_mode.h: checkerboard scenes
     crash_old_snapshot();
     load_early_adapt_cfg();
@@ -18646,7 +18809,7 @@ s32 attr_public __attribute__((force_align_arg_pointer)) plugin_load(s32 argc, c
             ((int32_t (*)(size_t *))(void *)sceKernelAvailableFlexibleMemorySize)(&flex_b);
             STAGE("PRODIAG boot: neo=1 dm_tot=0x%zx dm_free64=0x%zx dm_free2m=0x%zx flex=0x%zx pro_try=%d want=%d strike=%d(%s)",
                   dm_tot_b, dm64_b, dm2m_b, flex_b, (int)g_pro_try, want_try, struck, struck ? strike_why : "none");
-            STAGE("PROTRY boot: canvas strike %s%s%s, classic strike %s%s%s%s",
+            STAGE("PROTRY boot: run of the console %08x, canvas strike %s%s%s, classic strike %s%s%s%s", start_run(),
                   struck ? "on (" : "none", struck ? strike_why : "", struck ? ")" : "",
                   pro_cls_struck ? "on (" : "none", pro_cls_struck ? cls_why : "", pro_cls_struck ? ")" : "",
                   fmode == 2 ? ", flag: conservative classic trial" : "");
@@ -18806,10 +18969,10 @@ s32 attr_public __attribute__((force_align_arg_pointer)) plugin_load(s32 argc, c
                 STAGE("PRODIAG pro_try: enabled for %s -> conservative classic 2.36 late-alloc (shave=2 reg=2 pcopy=2 preset=0, 1 mid, watchdog)", g_title_id);
             } else if (g_pro_cls) {
                 // PROPATH: classic 2.36 on a Pro, the normal config as 2.36 ran it (Neo T# bit, CUSA10249 reg path),
-                // guarded like the classic trial: pro_cls-<CUSA>.strike from here (a crash anywhere in this start
-                // leaves it), removed after PRO_WD_GOOD_CLEAR good non-black generated frames (prodiag_wd_poll) or at
-                // frame 120 when the game runs at 60 fps (BETAFIX5: nothing generated); black / all-zero output or a
-                // GPU hang trips the watchdog (FG off, strike). The strike on the disk: FG off from the next start.
+                // guarded like the classic trial: pro_cls-<CUSA>.strike from here, removed after PRO_WD_GOOD_CLEAR good
+                // non-black generated frames (prodiag_wd_poll) or at frame 120 when the game runs at 60 fps (BETAFIX5:
+                // nothing generated); a black picture of ours over a lit one of the game, or a GPU hang, trips the watchdog
+                // (FG off, strike). A strike that counts (start_mark.h: not one of a closed start): FG off from the next start.
                 g_canvas_mode = 0;
                 g_ss_memo_boot = 0;
                 has_memo = 0;

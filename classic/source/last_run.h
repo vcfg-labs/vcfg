@@ -228,7 +228,8 @@ static int lr_write(int clean)
     x.boot = vcfg_boot_nonce();
     x.engine = g_canvas_mode ? "canvas" : g_mbuf_state == 1 ? "classic" : "off";
     x.why = lr_why(&s);
-    x.next = s.fg_next == 1 || g_ss_refused == 1 || !strcmp(g_ladder_tag_last, "classic_memo");   // noted for the next start: it tries another way
+    // noted for the next start: it tries another way. Refused for memory: only where that is not the second start in a row (mem_next)
+    x.next = s.fg_next == 1 || (g_mem_next >= 0 ? g_mem_next : g_ss_refused == 1 || !strcmp(g_ladder_tag_last, "classic_memo"));
     x.mode = s.fg_ver == 2 ? "performance" : "quality";
     x.ran = s.active_ver == 2 ? "performance" : "quality";
     x.hz = s.out_hz; x.mult = s.eff_mult;
