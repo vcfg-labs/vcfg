@@ -197,7 +197,7 @@ def build_ladder_harness(tmpdir: pathlib.Path) -> str:
     ladder_part = fn(main_c, "static int late60_can_start(void)") + without(
         # not the ladder: the camvec / PRODIAG log lines and the pro watchdog, the crash file rotation
         between(main_c, "#define AUTO_CANVAS_FILE ", "// Shared FG context initializer"),
-        "static int camvec_scope_now(", "static void camvec_boot(void)", "static void prodiag_log_reg(",
+        "static void camvec_rest_io(uint64_t now)", "static int camvec_scope_now(", "static void camvec_boot(void)", "static void prodiag_log_reg(",
         "static void prodiag_log_frame120(", "static void prodiag_wd_poll(", "static void prodiag_wd_look(", "static int crash_rotate_stale(void)")
     boot_snip = between(main_c, "        g_auto_canvas = g_bench_enabled ? 0 : auto_canvas_read_flag();",
                         "        if (m == 8 && !g_bench_enabled && !g_canvas_mode)\n")

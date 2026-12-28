@@ -75,7 +75,8 @@ static int stage_n = 0; static char stage_last[300];
 #define STAGE(...) do { snprintf(stage_last, sizeof(stage_last), __VA_ARGS__); stage_n++; } while (0)
 static int fg_live = 1;
 static int fg_live_now(void) { return fg_live; }
-static int full; static int full_state(void) { return full; } static struct { int rest; } g_f60_rest;   /* FULL RATE: 1 the game is left alone, 2 looked at */
+static int full; static int full_state(void) { return full; } static struct { int rest, look; } g_f60_rest;   /* FULL RATE: 1 the game is left alone, 2 looked at */
+static void lg(const char *f, ...) { (void)f; }
 /* a one-file disk */
 static char disk_name[96]; static int disk_has = 0, disk_fail = 0, fd_open = 0;
 static char disk_txt[256], strike_txt[64]; static int camvec_file = 0;
@@ -160,6 +161,30 @@ int main(void)
     for (full = 1; full < 3; full++) ASSERT(!scope_got(0) && !scope_got(1));   /* nothing is generated: no guard, its 600 frames would never come */
     full = 0; ASSERT(scope_got(0)); g_f60_rest.rest = 1; ASSERT(!scope_got(0) && !scope_got(1)); g_f60_rest.rest = 0; ASSERT(scope_got(0));   /* Force FG at 60 Hz: the same */
     g_canvas_mode = 0; ASSERT(!scope_got(1)); g_canvas_mode = 1;
+    /* armed under pairs, then the game is left alone before 600 of them: a start that is closed then leaves the file as it has found it, twice in a row too */
+    uint64_t t = 1000000;
+#define REST(f, r, l) do { full = f; g_f60_rest.rest = r; g_f60_rest.look = l; camvec_rest_io(t += 1000000); } while (0)
+    for (int way = 0; way < 2; way++) for (int left = 0; left < 2; left++) {
+        const char *with = left ? "camvec 2\n" : "camvec 1\n";
+#define ALONE() REST(!way, way, 0)
+#define LOOK() REST(way ? 0 : 2, way, way)
+#define AS_FOUND() (left ? disk_has && !strcmp(strike_txt, "camvec 1\n") : !disk_has)
+        g_camvec_strike_armed = 0; disk_has = 0; if (left) put_strike("camvec 1\n");
+        boot(NULL); ASSERT(g_camvec_leftover == left && struck_got == 0 && arm_got() == 1 && !strcmp(strike_txt, with));
+        for (int i = 0; i < 400; i++) camvec_note_good_fg_frame();
+        LOOK(); ASSERT(disk_has && !strcmp(strike_txt, with));                 /* a look: 1.5 s */
+        ALONE(); ASSERT(AS_FOUND());
+        for (int i = 0; i < 700; i++) camvec_note_good_fg_frame();
+        ASSERT(AS_FOUND() && g_camvec_fg_good == 400u);                        /* nothing counts while nobody guards */
+        LOOK(); ASSERT(AS_FOUND()); ALONE(); ASSERT(AS_FOUND());
+        REST(0, 0, 0); ASSERT(disk_has && !strcmp(strike_txt, with) && g_camvec_strike_armed == 1);   /* pairs again: guarded again */
+        for (int i = 0; i < 199; i++) camvec_note_good_fg_frame();
+        ASSERT(disk_has); camvec_note_good_fg_frame(); ASSERT(!disk_has && !g_camvec_strike_armed);
+        ALONE(); REST(0, 0, 0); ASSERT(!disk_has);                             /* proven: over */
+        /* the disk is full when the pairs come back: asked again; a set-up that is refused meanwhile needs no guard */
+        ASSERT(arm_got() == 1); ALONE(); disk_fail = 1; REST(0, 0, 0); ASSERT(g_camvec_strike_armed == 2); disk_fail = 0; REST(0, 0, 0); ASSERT(g_camvec_strike_armed == 1 && disk_has);
+        ALONE(); drop_got(); REST(0, 0, 0); ASSERT(!g_camvec_strike_armed && AS_FOUND());
+    }
     printf("B main.c: flag absent -> default, '0' -> off, '1' / CUSA / '2' -> forced, list without the title -> off; "
            "strike written by gv before the set-up (count 1); one leftover -> tried again, count 2; two in a row -> off; "
            "old-format text = 1; removed after 600 good FG frames "

@@ -10449,6 +10449,7 @@ static int fg_stopped(void)
 // The canvas shows native frames because the game has turned to HDR after the start (canvas_stop_note 1): no reason is in g_inert_reason then either.
 static int canvas_hdr_stop(void) { return g_canvas_mode && __atomic_load_n(&cv_stop_why, __ATOMIC_RELAXED) == 1u && g_cv_scanout_fmt == 0x88740000u; }
 static int full_state(void);   // FULL RATE: OptState.full
+static void camvec_rest_io(uint64_t now);
 // Option status (opt_status.h) from the settings c and the state the flip hooks copied (g_st_*) or keep anyway.
 static void opt_state_now(const fg_config_t *c, OptState *s)
 {
@@ -11271,6 +11272,7 @@ static void *io_thread(void *arg)
             if (flst_line(sceKernelGetProcessTime(), flip_dcb_max(), fl, sizeof(fl))) lg("%s\n", fl);
         }
         pro_front_tick(sceKernelGetProcessTime());   // start_mark.h: a PS4 Pro start that is not proven yet, is the game in front?
+        camvec_rest_io(sceKernelGetProcessTime());   // the camera path's guard, while the game is left alone
         IOP(3);
         warm_tick(sceKernelGetProcessTime());   // WARM OFF: generation runs well in this title
         vs_io_tick(sceKernelGetProcessTime(), ses_collect);   // session summary: at once, then every 30 s
@@ -13990,7 +13992,7 @@ static int camvec_decide(const char *txt, const char *title)
     }
     return late60_decide(txt, title);
 }
-static volatile int g_camvec_strike_armed = 0;
+static volatile int g_camvec_strike_armed = 0;   // 1: the mark is on the disk; 2: taken away while the game is left alone (camvec_rest_io)
 static volatile uint32_t g_camvec_fg_good = 0;
 static int g_camvec_leftover = 0;   // CAMPUB2: the strike counter found at plugin load (0 none, 1 one earlier session)
 static int camvec_strike_arm(void)   // gv's IO thread, before the camera path's set-up (the write stays before the map)
@@ -14011,7 +14013,7 @@ static void camvec_strike_drop(void)   // the set-up was refused: nothing runs, 
 }
 static void camvec_note_good_fg_frame(void)   // the flip paths, next to late60_note_good_fg_frame
 {
-    if (!__atomic_load_n(&g_camvec_strike_armed, __ATOMIC_RELAXED)) return;
+    if (__atomic_load_n(&g_camvec_strike_armed, __ATOMIC_RELAXED) != 1) return;
     if (__atomic_load_n(&g_mem_hibernating, __ATOMIC_ACQUIRE)) return;
 #ifdef CV_WINDOW
     if (g_canvas_mode && __atomic_load_n(&cv_fault, __ATOMIC_ACQUIRE) != 0) return;
@@ -14020,6 +14022,25 @@ static void camvec_note_good_fg_frame(void)   // the flip paths, next to late60_
     if (n >= LATE60_GOOD_FG_FRAMES && __atomic_exchange_n(&g_camvec_strike_armed, 0, __ATOMIC_ACQ_REL) == 1) {
         vstrike_clear("camvec");
         STAGE("camvec: %u good FG frames with the camera path -> removed " LOG_DIR "/camvec-%s.strike", n, g_title_id);
+    }
+}
+// io thread: the game makes the display's rate and is left alone (FULL RATE, Force FG at 60 Hz). No generated frame comes that would take the mark away, and
+// a start that is closed then would leave it: two in a row, and the camera path was off for this version. So the file goes back to what this start has
+// found, and is there again as soon as pairs come back. A look, open for 1.5 s, changes nothing.
+static void camvec_rest_io(uint64_t now)
+{
+    static uint64_t next;
+    const int is = __atomic_load_n(&g_camvec_strike_armed, __ATOMIC_ACQUIRE);
+    if (!is || now < next) return;
+    next = now + 250000ull;
+    const int alone = full_state() == 1 || (g_f60_rest.rest && !g_f60_rest.look), look = full_state() == 2 || (g_f60_rest.rest && g_f60_rest.look);
+    int want = is;
+    if (is == 1 && alone) {
+        if (!__atomic_compare_exchange_n(&g_camvec_strike_armed, &want, 2, 0, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) return;   // its 600th frame, just now
+        if (g_camvec_leftover) vstrike_write("camvec", g_camvec_leftover); else vstrike_clear("camvec");
+        lg("camvec: the game is left alone: the crash guard waits\n");
+    } else if (is == 2 && !alone && !look && vstrike_write("camvec", g_camvec_leftover + 1)) {
+        if (!__atomic_compare_exchange_n(&g_camvec_strike_armed, &want, 1, 0, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) vstrike_clear("camvec");   // the set-up was refused meanwhile
     }
 }
 // gv's IO thread: FG live on the canvas (fg_live_now), and unless forced late60's default scope (base PS4 1920x1080 SDR)
