@@ -848,9 +848,9 @@ static uint64_t cv_gov_from_xv, cv_gov_base_xv;
    ours, it is a refresh that is waited for: by our pacer, or by the game for its own frame behind our generated one. Players' logs, 60 Hz, games of 30: of
    267 measurements with a loss the 100 over twice the canvas time hold all 76 losses of a whole refresh (15 to 18 ms, canvas 2.4 to 7), and no trial of a
    cheaper tier among them won 2 ms. Yet 26 of the 30 "off for its cost" are there. So such a loss is no reason for a cheaper tier, and none for OFF, while
-   something of ours is left to change: the pacer holds the game and has another way (it is asked for it, once), or it has changed its way within the last
-   two long windows. The tier stays then, and the loss is measured again after the shortest pause. Is nothing left and the loss is still there, the game
-   waits by itself, for its own frame behind our generated one. 20 + 20 is less than 30 alone: the game's own frames are what the hand feels. Then the
+   something of ours is left to change: the pacer holds the game and has another way (it is asked for it, once), or it has changed its way since the window
+   that is judged began. There is no verdict then: the tier takes a fresh window, against the same frames without FG. Is nothing left and the loss is
+   still there, or the pacer did not answer (a game that has left the hook that asks for it), the game waits by itself, for its own frame behind our generated one. 20 + 20 is less than 30 alone: the game's own frames are what the hand feels. Then the
    rules go on as for any other cost, down to OFF, and the log says why. Only for pairs of 2 refreshes in a game of 30: a game of 60 loses its
    frames to the length of the pairs, and at 100 / 120 Hz there are 3 consoles, too few to tell. The time has to be measured (cv_rate), an estimate
    decides nothing */
@@ -860,12 +860,15 @@ static int cv_gov_not_canvas(int32_t harm, uint32_t gpu_us)
     return cv_rate && gpu_us && cv_gov_last_vb_us == 60u && cv_gov_last_nm == 1u && !cv_gov_is60 && harm > (int32_t)(CV_GOV_CANVAS_MAX * gpu_us);
 }
 #define CV_GOV_HELD_US 1000u                                            /* pace_resync.h PACE_HELD_US: under it the game was not held */
-#define CV_GOV_PACE_NEW_US (2ull * CV_GOV_LONG * CV_GOV_WIN * 50000ull)   /* two long windows at 20 fps, 9.6 s: frames from before the change are in one that ends earlier */
 static uint32_t cv_gov_dear_hold;                                       /* the hold in the trial that cv_gov_dear confirms */
-static int cv_gov_pace_left(uint64_t now, uint32_t hold_us)
+static uint64_t cv_gov_judge_t;                                         /* the window of the running trial began then */
+static int cv_gov_pace_asks(uint32_t hold_us)
 {
-    uint64_t t = __atomic_load_n(&cv_gov_pace_t, __ATOMIC_ACQUIRE);
-    return (hold_us > CV_GOV_HELD_US && __atomic_load_n(&cv_gov_pace_can, __ATOMIC_ACQUIRE)) || (t && now - t < CV_GOV_PACE_NEW_US);
+    return hold_us > CV_GOV_HELD_US && __atomic_load_n(&cv_gov_pace_can, __ATOMIC_ACQUIRE) && !__atomic_load_n(&cv_gov_pace_ask, __ATOMIC_ACQUIRE);
+}
+static int cv_gov_pace_left(uint32_t hold_us)
+{
+    return cv_gov_pace_asks(hold_us) || __atomic_load_n(&cv_gov_pace_t, __ATOMIC_ACQUIRE) > cv_gov_judge_t;
 }
 /* PACEFIX: FG came back after a window without it (or a probe up from off): the first CV_GOV_SETTLE_US are not
    judged - without FG there is no pacing, the flip queue drains and the pacer re-locks into its regime */
@@ -1138,6 +1141,14 @@ static void cv_gov_measure(uint64_t now, int32_t before, uint64_t before_v)
     cv_gov_meas = 1u; cv_gov_off_goal = 0u; cv_gov_meas_tier = cv_gov_tier; cv_gov_before = before; cv_gov_before_v = before_v; cv_gov_meas_n++;
     cv_gov_meas_tnat = cv_gov_cur_tnat;
     cv_gov_tier = CV_GOV_OFF; cv_gov_trial = 0u; cv_gov_meas_t = now; cv_gov_clear_win();
+}
+static int cv_gov_pace_again(uint64_t now, uint32_t tier, uint32_t hold_us)   /* PACING: a fresh window with FG, with the pacer's other way. 1: it was asked for it */
+{
+    int ask = cv_gov_pace_asks(hold_us);
+    if (ask) __atomic_store_n(&cv_gov_pace_ask, 1, __ATOMIC_RELEASE);
+    cv_gov_tier = cv_gov_trial_from = tier; cv_gov_trial = 3u; cv_gov_down_t = now; cv_gov_clear_win();
+    cv_gov_settle_t = cv_gov_judge_t = now + CV_GOV_SETTLE_US;
+    return ask;
 }
 static uint32_t cv_gov_down(uint32_t next, uint64_t now)
 {
@@ -1668,7 +1679,7 @@ static void cv_gov_sample(uint64_t now, uint32_t dt_us, uint32_t gpu_us, uint32_
             cv_gov_gap_us = 0ull; cv_gov_gap_tier = 4u;
             uint32_t t = cv_gov_meas_tier, f = cv_gov_fps10(cv_gov_dear_ex, mt);
             int32_t harm = cv_gov_dear_ex - cv_gov_off_ex;
-            int waits = cv_gov_not_canvas(harm, cv_gov_dear_gpu), pacing = waits && cv_gov_pace_left(now, cv_gov_dear_hold);
+            int waits = cv_gov_not_canvas(harm, cv_gov_dear_gpu), pacing = waits && cv_gov_pace_left(cv_gov_dear_hold);
             int dear = cv_gov_harm(harm, felt, cv_gov_dear_v, cv_gov_off_v) && harm > 4 * felt && !pacing;
             int low = !cv_gov_by25() || cv_gov_at_line(mt + cv_gov_dear_ex, cv_gov_dear_v), all = dear && low;
             cv_gov_dear = 0u; cv_gov_clear_win(); cv_gov_down_t = now;
@@ -1680,6 +1691,11 @@ static void cv_gov_sample(uint64_t now, uint32_t dt_us, uint32_t gpu_us, uint32_
                 cv_gov_tier = CV_GOV_OFF; cv_gov_off_all = !cv_gov_off_us; cv_gov_bound = 2u;
                 cv_gov_off_why = cv_gov_by25() ? cv_gov_at_line(mt + cv_gov_dear_ex, cv_gov_dear_v) : CV_GOV_WHY_COST;
                 if (cv_gov_off_all && cv_gov_backoff < 3u) cv_gov_backoff = 3u;
+            }
+            else if (pacing) {
+                cv_gov_before = cv_gov_dear_ex; cv_gov_before_v = cv_gov_dear_v;
+                (void)cv_gov_pace_again(now, cv_gov_trial_from, cv_gov_dear_hold);
+                __atomic_store_n(&cv_need_cold, 1, __ATOMIC_RELEASE);
             }
             else {
                 cv_gov_tier = cv_gov_trial_from; cv_gov_bound = 1u;
@@ -1694,7 +1710,7 @@ static void cv_gov_sample(uint64_t now, uint32_t dt_us, uint32_t gpu_us, uint32_
                cap ? "every tier costs the game's frame rate at this multiplier: x2" :
                all && cv_gov_off_us ? "every tier costs the game's frame rate: off" :
                all ? "every tier costs the game's frame rate: FG off, asked again after 2 minutes" :
-               pacing ? "more than twice the canvas time: pacing, back" :
+               pacing ? "more than twice the canvas time: pacing, back for a fresh window of the pacer's other way" :
                dear ? "our cost, but the pairs show more than the game alone: FG stays on, back" : "not confirmed (the game got slower by itself), back", cv_gov_tier);
             if (all && waits)
                 lg("CANVAS: budget governor: %s, %u + %u against %u alone (%d us longer, the canvas takes %u us of the GPU, our pacer held the game %u us)\n",
@@ -1711,7 +1727,7 @@ static void cv_gov_sample(uint64_t now, uint32_t dt_us, uint32_t gpu_us, uint32_
         }
         cv_gov_tier = cv_gov_meas_tier;
         cv_gov_trial = 3u; cv_gov_trial_from = cv_gov_meas_tier; cv_gov_clear_win();
-        cv_gov_settle_t = now + CV_GOV_SETTLE_US;
+        cv_gov_settle_t = cv_gov_judge_t = now + CV_GOV_SETTLE_US;
         __atomic_store_n(&cv_need_cold, 1, __ATOMIC_RELEASE);
         lg("CANVAS: budget governor: without FG %u frames: %u.%u fps (%u shown twice), with FG on tier %u before: %u.%u "
            "fps: back on tier %u for its own fresh window\n", CV_GOV_OFFW * CV_GOV_WIN,
@@ -1833,23 +1849,20 @@ static void cv_gov_sample(uint64_t now, uint32_t dt_us, uint32_t gpu_us, uint32_
            (t_nat / 6: 5.56 ms at 30 fps = a third of the pairs one refresh longer; 2.78 ms at 60 fps = a third of the
            frames). Above it the normal "our cost" path runs as before PACEFIX */
         uint32_t canvas_us = cv_gov_full_gpu > gpu_med ? cv_gov_full_gpu : gpu_med;   /* a trial: what the tier it came from takes */
-        int pacing = ours && cv_gov_not_canvas(harm, canvas_us) && cv_gov_pace_left(now, hold_w);
-        if (pacing || (ours && hold_w >= t_nat / 2u && harm <= 4 * felt)) {
+        if (ours && cv_gov_not_canvas(harm, canvas_us) && cv_gov_pace_left(hold_w)) {
+            int ask = cv_gov_pace_again(now, kind == 2u ? cv_gov_trial_from : t, hold_w);
+            lg("CANVAS: budget governor: %s tier %u: %u.%u fps with FG, %u.%u fps without FG: the period is %d us longer "
+               "while our pacer holds the game %u us per frame and the canvas takes %u us of the GPU: pacing, not the canvas, %s: "
+               "a fresh window, tier %u\n", kind == 3u ? "measured" : "trial of", t, fps / 10u, fps % 10u,
+               cv_gov_off10(t_nat) / 10u, cv_gov_off10(t_nat) % 10u, harm, hold_w, canvas_us,
+               ask ? "the pacer is asked for its other way" : "the pacer has just changed its way", cv_gov_tier);
+            return;
+        }
+        if (ours && hold_w >= t_nat / 2u && harm <= 4 * felt) {
             if (kind == 2u) cv_gov_tier = cv_gov_trial_from;
             cv_gov_bound = 1u; cv_gov_verdict = ex; cv_gov_verdict_x = lx; cv_gov_down_t = now;
             if (cv_gov_meas_backoff < 3u) cv_gov_meas_backoff++;
             cv_gov_clear_win();
-            if (pacing) {   /* to be measured again soon: 20 + 20 is not to last */
-                int ask = hold_w > CV_GOV_HELD_US && __atomic_load_n(&cv_gov_pace_can, __ATOMIC_ACQUIRE);
-                cv_gov_meas_backoff = 0u; cv_gov_gap_us = 0ull; cv_gov_gap_tier = 4u;
-                if (ask) __atomic_store_n(&cv_gov_pace_ask, 1, __ATOMIC_RELEASE);
-                lg("CANVAS: budget governor: %s tier %u: %u.%u fps with FG, %u.%u fps without FG: the period is %d us longer "
-                   "while our pacer holds the game %u us per frame and the canvas takes %u us of the GPU: pacing, not the canvas%s: "
-                   "no step, tier %u\n", kind == 3u ? "measured" : "trial of", t, fps / 10u, fps % 10u,
-                   cv_gov_off10(t_nat) / 10u, cv_gov_off10(t_nat) % 10u, harm, hold_w, canvas_us,
-                   ask ? ", the pacer is asked for its other way" : ", its new way has not been measured yet", cv_gov_tier);
-                return;
-            }
             lg("CANVAS: budget governor: %s tier %u: %u.%u fps with FG, %u.%u fps without FG: the period is %d us longer "
                "while our pacer holds the game %u us per frame: pacing cost, not GPU (a cheaper tier cannot shorten it): "
                "no step, tier %u\n", kind == 3u ? "measured" : "trial of", t, fps / 10u, fps % 10u,
@@ -1889,7 +1902,7 @@ static void cv_gov_sample(uint64_t now, uint32_t dt_us, uint32_t gpu_us, uint32_
             if (kind == 3u || keep) { cv_gov_trial_from = t; cv_gov_from_ex = with; cv_gov_from_v = with_v; }
             if (cv_gov_tenth()) { cv_gov_from_ex = ex; cv_gov_from_v = vm; cv_gov_from_x = lx; cv_gov_from_xv = lxv; }   /* TENTH is about now: the window before can hold frames of a lighter scene */
             cv_gov_tier = next; cv_gov_bound = 0u; cv_gov_down_t = now; cv_gov_busy_clear();
-            if (next != CV_GOV_OFF) cv_gov_trial = 2u;
+            if (next != CV_GOV_OFF) { cv_gov_trial = 2u; cv_gov_judge_t = now; }
             else { cv_gov_bound = 2u; cv_gov_meas_backoff = 0u; cv_gov_off_why = why; }
         } else if (all_dear) {
             cv_gov_dear = 1u; cv_gov_dear_ex = ex; cv_gov_dear_v = vm; cv_gov_dear_gain = gain; cv_gov_dear_gpu = cv_gov_full_gpu > gpu_med ? cv_gov_full_gpu : gpu_med; cv_gov_dear_hold = hold_w;
@@ -1988,7 +2001,7 @@ static void cv_gov_sample(uint64_t now, uint32_t dt_us, uint32_t gpu_us, uint32_
                fps / 10u, fps % 10u, cv_gov_tier, CV_GOV_LONG * CV_GOV_WIN, nm_gov + 1u, gpu_med, gpu_est, 10000000u / t_nat / 10u,
                10000000u / t_nat % 10u, next);
             cv_gov_said = 0u;
-            cv_gov_trial = 2u; cv_gov_trial_from = cv_gov_tier;
+            cv_gov_trial = 2u; cv_gov_trial_from = cv_gov_tier; cv_gov_judge_t = now;
             cv_gov_from_ex = cv_gov_ex(CV_GOV_OFFW, t_nat, &cv_gov_from_v);   /* its last half: the first one can hold frames of a lighter scene */
             cv_gov_from_xv = 0u; cv_gov_from_x = lx ? cv_gov_lose(CV_GOV_OFFW, t_nat, cv_gov_from_ex, &cv_gov_from_xv) : 0;
             if (shorted) { cv_gov_from_ex = ex; cv_gov_from_v = vm; cv_gov_from_x = lx; cv_gov_from_xv = lxv; }   /* half of it is too few to tell */
