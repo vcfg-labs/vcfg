@@ -134,6 +134,7 @@ size_t vn_format(char *out, size_t cap, uint32_t kind, uint32_t a, uint32_t b, c
     case VN_INERT_RES:     snprintf(t, sizeof(t), "VCFG: FG off - unsupported resolution"); break;
     case VN_INERT_OTHER:
         if (s && !strncmp(s, "HOLD ", 5)) snprintf(t, sizeof(t), "VCFG: FG is off - hold %.40s for the menu", s + 5);
+        else if (s && strstr(s, "FLIP COUNT")) snprintf(t, sizeof(t), "VCFG: FG off - this game would crash with it");   // flip_args.h
         else snprintf(t, sizeof(t), "VCFG: FG off (%.40s)", s ? s : "?");
         break;
     case VN_CACHE:         snprintf(t, sizeof(t), "VCFG: cached vectors - verifying..."); break;
@@ -192,7 +193,9 @@ size_t vn_format(char *out, size_t cap, uint32_t kind, uint32_t a, uint32_t b, c
         // "... RESTART": this launch learned that the next one must reserve display memory before the game's arenas
         // (scanout-<title>.early written). The player can act on it; "native, scanning vectors" told him nothing and
         // nobody in open beta 14 started such a title a second time (4 titles, 2026-11-18).
-        if (s && strstr(s, "RESTART")) {
+        if (s && strstr(s, "FLIP COUNT")) {
+            snprintf(t, sizeof(t), "VCFG: FG off - this game would crash with it");   // flip_args.h
+        } else if (s && strstr(s, "RESTART")) {
             snprintf(t, sizeof(t), "VCFG: low memory - restart the game to retry FG");
         } else if (s && (strstr(s, "LOWMEM") || strstr(s, "DISPLAY MEM") || strstr(s, "WORK MEM") ||
                   strstr(s, "GPU MEM") || strstr(s, "POOL") || strstr(s, "BUDGET")) && a > 0u) {
