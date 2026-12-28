@@ -180,6 +180,18 @@ int main(void)
         lock60_sync(); ASSERT(!g_ff.gov_end && wants() && g_ff.on == (c == 1 || c == 2) && player_lock() == (c > 1 ? 50 : 45));
     }
     printf("6 Force FG: keeps the pairs whatever the lock does, the player's lock counts\n");
+    /* FROM60: the lock stays at 60, there is no file, and the free way can run: no native 60 as long as it can. When it goes, what the game made alone decides */
+    g_free60 = -1; put(60, 1); lock60_sync(); frame120(59.9, 100); lock60_sync(); ASSERT(!wants() && g_detected_60fps);          /* it cannot: as ever */
+    for (int c = 0; c < 3; c++) {
+        t_fill = 1; g_fg60_left = 1; lock60_sync(); ASSERT(wants() && !g_detected_60fps && !g_inert_reason[0] && !g_fg60_left);
+        g_f60_rest.own10 = c == 1 ? 440u : 510u;
+        if (c == 2) { fg_config_t e = menu_open(); e.framegen = 0; apply(e); lock60_sync(); ASSERT(!g_detected_60fps); e.framegen = 1; apply(e); lock60_sync(); ASSERT(wants() && g_auto_route == 1); }
+        t_fill = 0; lock60_sync(); ASSERT(wants() == (c == 1) && g_detected_60fps == (c != 1) && g_fg60_left == (c != 1));
+        if (c == 1) { g_detected_60fps = 1; snprintf(g_inert_reason, sizeof(g_inert_reason), "60FPS NATIVE (FG OFF)"); }
+    }
+    put(60, 1); g_f60_rest.own10 = 510u; t_fill = 1; lock60_sync(); ASSERT(wants()); t_fill = 0; lock60_sync(); ASSERT(!wants() && g_fg60_left);   /* a late start: nothing had been overridden */
+    g_free60 = 1; g_f60_rest.own10 = 0; g_forcefg_seen = 0;
+    printf("6 FROM60: no native 60 while the free way can run, one again when it goes and pairs are no good for the game\n");
     /* 120 Hz: a native 60 keeps its frames, nothing is taken for inert */
     put(45, 1); g_out_hz = g_cfg.target_hz = 120; frame120(59.9, 100); lock60_sync(); ASSERT(wants() && !g_detected_60fps);
     put(60, 1); g_out_hz = g_cfg.target_hz = 120; frame120(59.9, 100); lock60_sync(); ASSERT(wants() && g_detected_60fps && g_hfr_60_regime == 1);
@@ -413,9 +425,12 @@ M = [   # broken copies: (name, file, what, instead)
     ("off for the session whatever is chosen", "main.c", "    if (ask != g_ff.ask) {", "    if (0) {"),
     ("the off verdict ends by itself", "main.c", "    if (ask != g_ff.ask) {", "    if (1) {"),
     ("frame 120 decides", "main.c", "g_game_flip_rate <= 0 && !lock_keeps60(1u)) {", "g_game_flip_rate <= 0) {"),
-    ("the native 60 is not taken again", "main.c", "    if (was && !on && !fg_forced() && native60_take())", "    if (0)"),
-    ("taken under force", "main.c", "    if (was && !on && !fg_forced() && native60_take())", "    if (was && !on && (g_forcefg_seen = g_forcefg_seen ? g_forcefg_seen : 1u, g_detected_60fps = 1))"),
-    ("blocks do not count", "main.c", "    if ((player_lock() >= FPS_LOCK_MAX && (g_cfg.force_fg || !free60_want())) || !forcefg_free()) return 0;", "    if (player_lock() >= FPS_LOCK_MAX && !free60_want()) return 0;"),
+    ("the native 60 is not taken again", "main.c", "    if (was && !on && !fg_forced() && (was < 2 ||", "    if (0 && (was < 2 ||"),
+    ("FROM60: a game of 44 loses its pairs", "main.c", "g_cfg.framegen && g_f60_rest.own10 >= FR60_LINE_X10)", "g_cfg.framegen)"),
+    ("FROM60: the player's own OFF is a verdict", "main.c", "(!g_fg_off && g_cfg.framegen && g_f60_rest.own10", "(g_f60_rest.own10"),
+    ("FROM60: it stays a native 60", "main.c", "    if (on == 2) __atomic_fetch_or(&g_forcefg_seen, 4u, __ATOMIC_ACQ_REL);", ""),
+    ("taken under force", "main.c", "    if (was && !on && !fg_forced() && (was < 2 || (!g_fg_off && g_cfg.framegen && g_f60_rest.own10 >= FR60_LINE_X10)) && native60_take())", "    if (was && !on && (g_forcefg_seen = g_forcefg_seen ? g_forcefg_seen : 1u, g_detected_60fps = 1))"),
+    ("blocks do not count", "main.c", "    if ((player_lock() >= FPS_LOCK_MAX && (g_cfg.force_fg || !(g_free60 < 0 ? free60_run() : free60_want()))) || !forcefg_free()) return 0;", "    if (player_lock() >= FPS_LOCK_MAX && !free60_want()) return 0;"),
     ("the off verdict comes and goes", "main.c", "    if (!g_cfg.force_fg && (plk <= 0 || plk >= FPS_LOCK_MAX))", "    if (!g_cfg.force_fg)"),
     ("120 in a file is 60", "main.c", "raw_lock == 120 ? 120 : ", ""),
     ("120 at 60 Hz too", "main.c", "(__atomic_load_n(&g_out_hz, __ATOMIC_RELAXED) < 100 || (g_game_flip_rate >= 1 && !g_cfg.uncap_auto))) lock = FPS_LOCK_MAX;", "(g_game_flip_rate >= 1 && !g_cfg.uncap_auto)) lock = FPS_LOCK_MAX;"),

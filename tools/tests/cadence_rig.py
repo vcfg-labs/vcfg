@@ -924,7 +924,7 @@ def source(root: pathlib.Path = ROOT, say: bool = False) -> str:
     if f60:
         fns.insert(fns.index(func(m, "static uint32_t slotplan_mid(")), func(m, "static uint32_t slotplan_mid(").split("{")[0] + ";")
         i = fns.index(func(m, "static int player_lock(void)"))
-        fns[i + 1:i + 1] = [func(m, f"static int {x}(void)" + chr(10)) if x == "free60_sw" else func(m, f"static int {x}(void)") for x in ("free60_sw", "free60_want", "free60_may") if f"static int {x}(void)" in m]
+        fns[i + 1:i + 1] = [func(m, f"static int {x}(void)" + chr(10)) if x == "free60_sw" else func(m, f"static int {x}(void)") for x in ("from60_free", "free60_sw", "free60_want", "free60_may") if f"static int {x}(void)" in m]
         fns.append(between(m, "// ---- FREE60 (free60.h)", "// Multiplier Auto: one real frame"))
     if p60:
         fns += [func(m, x) for x in ("static void phase60_sent(void)\n{", "static void phase60_behind(void)\n{")]
@@ -949,12 +949,14 @@ def source(root: pathlib.Path = ROOT, say: bool = False) -> str:
     am += '#include "free60.h"\nstatic volatile int g_free60; static int g_cv_lite;\n' if f60 else ""
     am += "static Free60 g_f60; static int free60_on(void);\n" if f60 and "static int free60_on(void)" in m else ""
     am += "static F60Rest g_f60_rest;\n" if "static F60Rest g_f60_rest;" in m else ""
+    f6 = "static int from60_free(void)" in m                              # FROM60: a native 60 that plays under it has the free way without Force FG
+    am += '#include "from60.h"\nstatic int g_cls60;\nstatic volatile int g_out_hz;\nstatic int hfr_allows_60fps_fg(void) { return g_out_hz >= 100; }\n' if f6 else ""
     am += '#include "full_rate.h"\n' if full else ""
     cost = _read(s / "cpu_cost.h")
     has = "cc_mon_timeout_us(" in cost and canvas_pair                       # monev by default, with looks of its own at 100 Hz and more
     events = {"poll": False, "events": True}.get(os.environ.get("RIG_MON", ""), has)
     rep = {
-        "@POLLS@": "static int polls; if (!polls) polls = g_flips > INJECT_AFTER_FLIPS && free60_run(); return polls;" if "static int free60_sw(void)" in m else "return 0;",   # cc_mon_wait
+        "@POLLS@": "static int polls; if (!polls) polls = g_flips > INJECT_AFTER_FLIPS && " + ("free60_times" if "static int free60_times(void)" in m else "free60_run") + "(); return polls;" if "static int free60_sw(void)" in m else "return 0;",   # cc_mon_wait
         "@LG@": "say(__VA_ARGS__)" if say else "((void)0)",
         "@EVENTS@": ("!rig_polls()" if "static int free60_sw(void)" in m else "!g_free60" if f60 else "1") if events else "0",   # FREE60 polls (cc_read_cuts)
          "@WAKE@": str(int(os.environ.get("RIG_LAT", "150")) * 1000),
@@ -969,7 +971,7 @@ def source(root: pathlib.Path = ROOT, say: bool = False) -> str:
         "@PHASE_FUNCS@": func(cl, "static void canvas_set_phases(") if canvas_pair else "",
         "@CANVAS_DONE@": "pll_canvas_done(done_us);" if canvas_pair else "", "@NATIVE_MID@": native, "@PHASE_CODE@": tables + phase,
         "@MAIN_FUNCS@": "\n".join(fns), "@MAIN_EXTRA@": "", "@TICK@": tick,
-        "@SETUP@": ('g_slotplan = (int)A("slotplan", 0);' if canvas_pair and planner else "") + ((' g_free60 = (int)A("free60", -1);' if "static int free60_sw(void)" in m else ' g_free60 = (int)A("free60", 0);') if f60 else ""),
+        "@SETUP@": ('g_slotplan = (int)A("slotplan", 0);' if canvas_pair and planner else "") + ((' g_free60 = (int)A("free60", -1);' if "static int free60_sw(void)" in m else ' g_free60 = (int)A("free60", 0);') if f60 else "") + (' if ((int)A("from60", 0)) g_cls60 = 6;' if f6 else ""),
         "@F60_SWITCH@": 'if (k == (int)A("sw_off", -1)) g_free60 = 0; if (k == (int)A("sw_on", -1)) g_free60 = (int)A("sw_to", 1);' if f60 else "",
         "@LITE@": 'g_cv_lite = (int)A("cv_lite", 0);' if f60 else "",
         "@F60_REST@": """{   /* tick(): the window of half a second */

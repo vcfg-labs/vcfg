@@ -86,7 +86,7 @@ class DevCfg(ctypes.Structure):
 
 class LastRun(ctypes.Structure):   # launcher/src/checkup.h
     _fields_ = [("have", ctypes.c_int), ("boot", ctypes.c_uint)] + [(n, ctypes.c_int) for n in (
-        "fg", "next", "canvas", "mode", "ran", "hz", "mult", "pct", "all", "tier", "w", "h", "hdr", "lock", "ups", "unlock", "mem", "play", "secs", "pro",
+        "fg", "next", "canvas", "fill", "mode", "ran", "hz", "mult", "pct", "all", "tier", "w", "h", "hdr", "lock", "ups", "unlock", "mem", "play", "secs", "pro",
         "own", "shown", "gpu", "room", "lat")] + [("version", ctypes.c_char * 24), ("why", ctypes.c_char * 12), ("rung", ctypes.c_char * 8), ("vec", ctypes.c_char * 12),
                                                   ("ups_got", ctypes.c_char * 10), ("unlock_got", ctypes.c_char * 10)]
 

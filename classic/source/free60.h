@@ -356,11 +356,13 @@ typedef struct {
     int run, rest, look;             // it is asked; the game is left alone now; that is a look: 1 the first one, 2 one from under the pairs
     uint32_t n, low, up, ran;        // windows alone; those under 57 count two, the others take one back; in a row at 60 with FG; of generation since it began
     uint32_t need, calm, own10;      // so many under 57 bring generation back; so many at 60 end it; what the game made alone, fps x 10
+    uint32_t line;                   // it is left alone from here on, fps x 10
 } F60Rest;
 typedef struct {
     int can, skip;                   // the free way can run; this window says nothing: a loading
     uint32_t fps10, alone10;         // the game's frames in this window; in a window without FG the governor has just made, 0: none
     int due;                         // a look is due (f60_look_due)
+    uint32_t line10;                 // FROM60: the rate at which it is left alone, 0: 57.5
 } F60RestIn;
 #define F60_FULL    575u             // fps x 10 that count as 60
 #define F60_LESS    570u
@@ -368,14 +370,15 @@ static inline int f60_rest(F60Rest *r, const F60RestIn *in)
 {
     if (!in->can) { *r = (F60Rest){ 0 }; return 0; }
     if (!r->run) { r->run = r->rest = r->look = 1; r->need = 6u; r->calm = 4u; r->n = 0u; return 1; }
-    int full = in->fps10 >= F60_FULL && in->fps10 <= 750u;             // over 75: a loading that spins
+    const uint32_t line = r->line = in->line10 ? in->line10 : F60_FULL;
+    int full = in->fps10 >= line && in->fps10 <= 750u;                 // over 75: a loading that spins
     if (r->rest) {
         if (in->skip || in->fps10 > 750u) return 1;
         if (++r->n < 2u && !(r->look == 2 && in->fps10 <= 320u)) return 1;   // half of that window was with FG. 30 in it: nothing held the game, that is all it makes
-        r->low = in->fps10 < F60_LESS ? r->low + 2u : r->low ? r->low - 1u : 0u;
+        r->low = in->fps10 < line - (F60_FULL - F60_LESS) ? r->low + 2u : r->low ? r->low - 1u : 0u;
         r->own10 = r->n <= 2u ? in->fps10 : (r->own10 + in->fps10) / 2u;
         if (r->look == 1 && r->n < 3u) return 1;
-        if (r->look && r->own10 >= F60_FULL) { r->look = 0; return 1; }
+        if (r->look && r->own10 >= line) { r->look = 0; return 1; }
         if (!r->look && r->low < 2u * r->need) return 1;
         if (!r->look) r->calm = r->n >= 120u ? 4u : r->calm < 60u ? r->calm * 2u : 120u;   // 2 s. Rest that did not last a minute: twice as long, a minute at most
         r->rest = r->look = 0; r->ran = r->up = 0u;
@@ -384,7 +387,7 @@ static inline int f60_rest(F60Rest *r, const F60RestIn *in)
     r->ran++;
     r->up = full ? r->up + 1u : 0u;
     // FG costs it its 60: not again for 3 s, twice as long when generation did not last ten seconds, 24 s at most
-    if (in->alone10 >= F60_FULL) r->need = r->ran >= 20u ? 6u : r->need < 48u ? r->need * 2u : 48u;
+    if (in->alone10 >= line) r->need = r->ran >= 20u ? 6u : r->need < 48u ? r->need * 2u : 48u;
     else if (r->up >= r->calm) r->need = 6u;
     else if (in->due) r->look = 2;
     else return 0;

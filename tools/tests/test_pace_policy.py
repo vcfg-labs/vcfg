@@ -398,7 +398,10 @@ static int g_ladder_classic_boot, g_fgp, g_fgp_want;
 static const char *g_ladder_tag_last = "none";
 static char g_said[300]; static int g_said_n;
 static uint32_t g_fmn_low, g_fmn_all;   /* test_fast_menu */
-static uint32_t cur_rfps; static int from60_on(void) { return 0; } static int fr60_win(int w, uint32_t s, uint32_t r) { (void)w; (void)s; (void)r; return 0; }   /* test_from60 */
+static uint32_t cur_rfps; static int from60_on(void) { return 0; } static int from60_fills(void) { return 0; } static void from60_ask(void) {} static int g_fr60_wait; static int fr60_win(int w, uint32_t s, uint32_t r, uint32_t l) { (void)w; (void)s; (void)r; (void)l; return 0; }
+#define FR60_LINE_X10 480u
+#define FR60_FILL_X10 520u
+   /* test_from60 */
 static int late60_can_start(void) { return 0; }
 static int late60_alloc_quiet_now(void) { return 1; }
 static int fg_forced(void) { return 0; }                          /* force_fg = 0 */

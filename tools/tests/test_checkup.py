@@ -111,6 +111,10 @@ def test_sentences_and_suggestions(h: LauncherHarness) -> None:
         ("a probe that has lost count", last(own_fps=25, shown_fps=50, room_ms=104.0), c(), {}, "The GPU is full", CUS_PERF),
         ("45 at 60 Hz", last(own_fps=45, shown_fps=52, real_pct=20), c(), {}, "The game makes 45 by itself", CUS_NONE),
         ("45 at 60 Hz, 120 is there", last(own_fps=45, shown_fps=52, real_pct=20), c(), HZ, "The game makes 45 by itself", CUS_HZ),
+        ("45 at 60 Hz, the gaps are filled", last(own_fps=45, shown_fps=60, real_pct=33, fill=1), c(), {}, "Works: the game makes 45, you see 60.", CUS_NONE),
+        ("45, filled, 120 is there", last(own_fps=45, shown_fps=60, real_pct=33, fill=1), c(), HZ, "Works: the game makes 45, you see 60.", CUS_HZ),
+        ("26, filled", last(own_fps=26, shown_fps=50, real_pct=90, fill=1), c(), {}, "The GPU is full", CUS_PERF),
+        ("50, better alone", last(fg=0, why="better", own_fps=50, shown_fps=50, real_pct=0), c(), {}, "This game makes 50 by itself. Generated frames would cost it more than they add.", CUS_NONE),
         ("32 at 60 Hz, every frame has its picture", last(own_fps=32, shown_fps=63), c(), HZ, "Works: the game makes 32, you see 63.", CUS_NONE),
         # changed since: the numbers are not those of the next start
         ("mode changed since", last(own_fps=26), c(2), {}, "The GPU is full", CUS_NONE),
