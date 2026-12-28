@@ -9,6 +9,7 @@
 //   classic-<TITLE>.auto                 a start that tries the canvas once more has a longer pause in it already
 //   pad-<TITLE>.txt                      the pad hook, before the game has read its pad for 5 s
 //   hz_try                               an output rate that the console has not outlived yet
+//   flex120-<TITLE>                      "open": a start that took memory for x3 / x4 on the word of the note
 // Not here: safe-<TITLE>.boot and dm_less-<TITLE>.try are gone at frame 120, before there is a menu; memstrike-, adapt-, early- and hz_died- are about
 // crashes only; .nopool, .lost, .low, .refused and .miss say what a start has seen, however it ends.
 // on = 0: the system has refused. The start goes on, and what still guards it is put back.
@@ -18,6 +19,7 @@ static void start_wanted(int on)
     static char memo[sizeof(g_memo_line)];
     rm_wanted(on);
     cr_wanted(on);   // canvas_reserve.h
+    xl_wanted(on);   // x3_least.h
     if (on) {
         ua_restarts();   // these two are not put back: frames were shown, and the rate is asked for again with a mark of its own
         hz_try_clear();

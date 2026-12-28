@@ -3223,6 +3223,7 @@ typedef struct {
     int16_t reserved;
     int32_t operation;
 } OrbisBatchMapEntry;
+static volatile int g_xl_refused __attribute__((unused));   // x3_least.h: the game asked for FlexibleMemory in a call that comes through a hook, and got none
 _Static_assert(sizeof(OrbisBatchMapEntry) == 0x20, "OrbisBatchMapEntry must be 32 bytes");
 
 static Detour Detour_sceKernelBatchMap;
@@ -3385,6 +3386,7 @@ static int32_t handle_game_batch_map(void *entries, int numEntries, int *numOut,
             }
         }
         if (has_flex_op) LATE60_NOTE_GAME_ALLOC();
+        if (has_flex_op && r != 0) g_xl_refused = 1;
         if (r != 0) __atomic_add_fetch(&g_dbg_batch_fail, 1u, __ATOMIC_RELAXED);
         uint32_t bcnt = __atomic_add_fetch(&g_dbg_batch_maps, 1u, __ATOMIC_RELAXED);
         int n_done = numOut ? *numOut : total_done;

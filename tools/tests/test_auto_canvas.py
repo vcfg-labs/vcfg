@@ -958,6 +958,8 @@ static struct {{ int src, own, physhm_after, tried; }} g_sfp;
 static void own_unused(void) {{}}
 static int sfp_slow_asked(void) {{ return 0; }}
 static int own_marked(void) {{ return 0; }}
+static uint64_t xl_pool_spare(size_t flex);   /* x3_least.h comes with the scanout_share part below; its flag file is not there (test_x3_least.py) */
+static void xl_pool_taken(const MpIn *in) {{ (void)in; }}
 static int sfp_ok_read(void) {{ return 0; }}
 static size_t sfp_avail(void) {{ return 0; }}
 static void *sfp_thread(void *arg) {{ return arg; }}
@@ -984,6 +986,8 @@ static int32_t sceKernelAvailableDirectMemorySize(off_t s, off_t e, size_t a, of
 static int mlr_on(void) {{ return 0; }}   /* X3 RESERVE: test_x3_reserve.py */
 static int mlr_read(const char *p, char *t, size_t n) {{ (void)p; (void)t; (void)n; return 0; }}
 static size_t mlr_ups_bytes(void) {{ return 0; }}
+static size_t xl_pool_bytes(void) {{ return 0; }}
+static volatile int g_menu_open, g_xl_refused;
 {ss_fn}
 {mem_gate}
 {fn(main_c, "static int classic_memo_res_stale(")}

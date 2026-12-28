@@ -5382,19 +5382,28 @@ static int mlr_count(int more, size_t flex, int scaled)   // how many of them; s
     while (more > 0 && flex < taken + (size_t)more * SS_RESERVE) more--;
     return more;
 }
-static void mlr_note(void)   // frame 120, the display reserve is held
+static int mlr_write(const char *p, const char *t)
 {
-    char p[96], t[24], was[24];
-    size_t flex = 0;
-    if (!g_ss_held || ((int32_t (*)(size_t *))(void *)sceKernelAvailableFlexibleMemorySize)(&flex) != 0) return;
-    const unsigned mb = (unsigned)((flex + total_shaved_bytes() + mlr_ups_bytes()) >> 20);
-    snprintf(t, sizeof(t), "%u MB\n", mb);
-    mlr_path(p, sizeof(p));
-    if (mlr_read(p, was, sizeof(was)) && !strcmp(was, t)) return;
     const int fd = sceKernelOpen(p, 0x601 /*O_WRONLY|O_CREAT|O_TRUNC*/, 0666);
-    if (fd < 0) return;
+    if (fd < 0) return 0;
     sceKernelWrite(fd, t, strlen(t));
     sceKernelClose(fd);
+    return 1;
+}
+#include "x3_least.h"         // the least of it over a whole start, in the same note (flag LOG_DIR/x3_least)
+static void mlr_note(void)   // frame 120, the display reserve is held
+{
+    char p[96], t[96], was[96];
+    size_t flex = 0;
+    if (!g_ss_held || ((int32_t (*)(size_t *))(void *)sceKernelAvailableFlexibleMemorySize)(&flex) != 0) return;
+    const unsigned mb = (unsigned)((flex + (g_xl_on ? xl_ours() : total_shaved_bytes() + mlr_ups_bytes())) >> 20);
+    g_xl_note.at120 = mb;
+    if (g_xl_on) xl_format(t, sizeof(t), &g_xl_note, VCFG_TRACE_VERSION);
+    else snprintf(t, sizeof(t), "%u MB\n", mb);
+    mlr_path(p, sizeof(p));
+    if (mlr_read(p, was, sizeof(was)) && !strcmp(was, t)) return;
+    if (!mlr_write(p, t)) return;
+    g_xl_disk = g_xl_note;
     STAGE("X3 RESERVE: %u MB of FlexibleMemory at frame 120 without what is ours, noted for the next start", mb);
 }
 static void mlr_take(void)
@@ -5402,7 +5411,8 @@ static void mlr_take(void)
     char p[96], t[24];
     size_t flex = 0;
     int more = g_cfg.fg_mult == 3 ? 1 : g_cfg.fg_mult == 4 ? 2 : 0;
-    if (!g_ss_held || !more || g_cfg.target_hz < 120 || !g_cfg.framegen || !mlr_on()) return;
+    if (!g_ss_held || !more || g_cfg.target_hz < (g_xl_on ? 100 : 120) || !g_cfg.framegen || !mlr_on()) return;
+    if (g_cfg.target_hz < 120) more = 1;   // ml_want: at 100 Hz x3 is the most there is
     const int asked = more;
     mlr_path(p, sizeof(p));
     if (mlr_read(p, t, sizeof(t))) for (const char *c = t; *c >= '0' && *c <= '9'; c++) flex = flex * 10u + (size_t)(*c - '0');
@@ -5410,6 +5420,7 @@ static void mlr_take(void)
     more = mlr_count(more, flex, g_cfg.render_mode != 0);
     STAGE("X3 RESERVE: %d of %d buffer(s): 0x%zx of FlexibleMemory at frame 120%s, 0x%x has to stay for the game%s", more, asked, flex, flex ? "" : " (not known yet, the next start knows)",
           MLR_FLEX_LEFT, g_cfg.render_mode ? ", 0x1800000 for the upscaler" : "");
+    more = xl_take(asked, more);
     if (!more) return;
     const size_t sz = (size_t)more * SS_RESERVE;
     long phys = 0;
@@ -5726,6 +5737,20 @@ static void mem_defaults_note(void)
 #include "acq_probe.h"
 #include "load_pause.h"      // beta21: the canvas work pool goes to the game while it loads (IO thread)
 #include "sysflex.h"         // beta21 items 1b/1c/4: canvas pool placement (DM / sysflex / physhm / 720p tier)
+#ifdef VCFG_NETPOOL
+static size_t xl_pool_bytes(void) { return g_sfp.src && g_sfp.own && !g_sfp.back && g_np.vg ? (size_t)SFP_BYTES : 0u; }   // x3_least.h: the title's FlexibleMemory pays for it
+_Static_assert(MP_OWN_SPARE == (uint64_t)XL_POOL_OLD << 20 && MP_OWN_LOW == (uint64_t)XL_POOL_LOW << 20, "x3_least.h goes by the numbers of sysflex.h");
+static void xl_pool_taken(const MpIn *in)   // an own pool is on its way: by the rule of the title's note?
+{
+    if (!in->own_spare) return;
+    sff_keep = in->own_spare;   // it is asked once more when the pool is made
+    if (!own_room(in->avail.flex, in->need)) g_xl_trial = 1;
+    STAGE("X3 LEAST: own pool with %zu MB free, %u MB have to stay beside it, %u MB were the least of an earlier start", (size_t)in->avail.flex >> 20,
+          (unsigned)(in->own_spare >> 20), g_xl_note.least);
+}
+#else
+static size_t xl_pool_bytes(void) { return 0; }
+#endif
 
 // What the plugin learned about a title (LOG_DIR/safe-<TITLE>.state, one digit; raw kernel calls, stdio faults in plugin_load):
 // 0/none = observe, then try to take memory late; 1 = the late set-up found no free memory (a game that claims the whole
@@ -7358,10 +7383,11 @@ static int mem_pool_step2(void)
     in.physhm = !lost && !nopool && np_pool_present();
     in.own_on = g_np_fb && !nopool && !((g_mem_struck >> MEM_SYSFLEX) & 1u) && !own_marked();
     in.slow_ok = in.sf_on && sfp_slow_asked();
+    if (!in.physhm) in.own_spare = xl_pool_spare((size_t)in.avail.flex);   // x3_least.h
     MpOut o = mp_place(&in);
     if (g_np_fb && o.where != MP_OWN && o.where != MP_PHYSHM && !nopool)
         STAGE("safe mode frame %u: no fast pool for %s: the creator did not come, FlexibleMemory %zu MB of the %u + %u MB an own pool needs%s",
-              g_flips, g_title_id, (size_t)in.avail.flex >> 20, (unsigned)(SFP_BYTES >> 20), (unsigned)(MP_OWN_SPARE >> 20),
+              g_flips, g_title_id, (size_t)in.avail.flex >> 20, (unsigned)(SFP_BYTES >> 20), (unsigned)((in.own_spare ? in.own_spare : MP_OWN_SPARE) >> 20),
               in.own_on ? "" : " (not again: an earlier start crashed or ran low with it)");
     if (o.where != MP_SYSFLEX && o.where != MP_OWN) {   // the physhm pool or none: HEAD's step 2 with its STAGE lines
         if (!np_auto_step2_defer()) return 0;
@@ -7370,6 +7396,7 @@ static int mem_pool_step2(void)
     }
     g_sfp.src = g_sfp.tried = 1;
     g_sfp.own = o.where == MP_OWN;
+    if (g_sfp.own) xl_pool_taken(&in);
     g_sfp.physhm_after = in.physhm;
     g_np_thread_fn = sfp_thread;   // g_mem_plan_str = "sysflex" only once sfp_open has the pool
     if (lost) np_rearm();
@@ -11258,6 +11285,7 @@ static void *io_thread(void *arg)
 #endif
         IOP(5);
         ml_io_tick(sceKernelGetProcessTime());   // mids_live.h: the buffers x3 / x4 need, taken while the game runs
+        xl_io(sceKernelGetProcessTime());        // x3_least.h: what the game leaves of its FlexibleMemory at the least
         gv_look_io(sceKernelGetProcessTime(), ua_looking(rm_looking()));   // gvlook.h: frames for the verdict of a render mode or "Unlock FPS" start
         IOP(6);
         rs_io_tick(sceKernelGetProcessTime());   // render_scale.h, once a second: the verdict of a render mode start, Unreal 4's percentage
@@ -15067,6 +15095,7 @@ static int32_t flip_inner_ex(int has_wl, uint32_t workload, uint32_t count, void
     if (g_flips == 300) mid1080_probe((int32_t)handle);   // diagnostic: /data/bb_probe/mid1080_probe, runs once until mid1080_probe.armed is deleted
     if (g_flips > INJECT_AFTER_FLIPS) og2_tick((int32_t)handle);   // one display group: a temporary group still to drop
     ml_flip((int32_t)handle);   // mids_live.h: buffers for x3 / x4 join between two pairs
+    if (g_xl_on && !g_xl_io) xl_tick(t_hook_in);   // x3_least.h: from the first flip on
     uint64_t raw_dt_us = (prev_flip_t && g_freq) ? ((g_last - prev_flip_t) * 1000000ull / g_freq) : 33366ull;
 #if VCFG_BENCH
     if (g_bench_enabled) return bench_flip(count, dcb, dcbSz, ccb, ccbSz, handle, index, flipMode, flipArg, t_hook_in);
@@ -16351,6 +16380,7 @@ int32_t sceVideoOutSubmitFlip_hook(int32_t handle, int32_t index, uint32_t mode,
     tb_on_game_submit();
     og2_tick(handle);   // one display group: a temporary group still to drop (returns at once otherwise)
     ml_flip(handle);    // mids_live.h: buffers for x3 / x4 join between two pairs
+    if (g_xl_on && !g_xl_io) xl_tick(t_hook_in);   // x3_least.h: from the first flip on
 
     if (vf == 1) {
 #ifdef VCFG_NETPOOL
@@ -18655,6 +18685,7 @@ static void *pad_poll_thread(void *arg)
             if (pad_link(&st, look, g_pad_calls[0], g_pad_calls[1], lk, sizeof(lk))) lg("pad poll: %s\n", lk);
             REM_REC(REM_POLL, &st, 1);
             __atomic_store_n(&g_pad_menu_t, sceKernelGetProcessTime(), __ATOMIC_RELEASE);
+            xl_pad(st.connected, st.buttons, st.lx, st.ly, st.rx, st.ry);   // x3_least.h: is the game being played?
             if (g_menu_open != 2) pad_menu_real(&st);   // 2: the game is being started again (menu_restart.h), no button works anything
         } else if (++errs > 60) {
             lg("pad poll: read error 0x%08x, re-acquiring handle\n", (unsigned)r);
@@ -19465,6 +19496,7 @@ s32 attr_public __attribute__((force_align_arg_pointer)) plugin_load(s32 argc, c
             if (g_is_neo > 0 && g_cfg.shave_mode != 1 && g_cfg.shave_mode != 3) g_pr_short = 1;
         }
         if (!g_bench_enabled) dml_start(m == 8 && g_canvas_mode && !g_safe_never);   // before the reserve below: it takes none then
+        if (m == 8 && !g_bench_enabled && g_canvas_mode) xl_boot();   // x3_least.h: before mlr_take
         {
             int ss_flag = (m == 8 && !g_bench_enabled && g_canvas_mode && g_ss_memo_boot) ? g_ss_enabled : 0;
             int ss_np = 1;   // the memo is the pool's evidence (it may be armed only at frame 120, auto step 2)

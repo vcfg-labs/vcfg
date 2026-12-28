@@ -587,6 +587,8 @@ static struct {{ int src, own, physhm_after, tried; }} g_sfp;
 static void own_unused(void) {{}}
 static int sfp_slow_asked(void) {{ return 0; }}
 static int own_marked(void) {{ return 0; }}
+static uint64_t xl_pool_spare(size_t flex) {{ (void)flex; return 0; }}   /* x3_least.h, off: test_x3_least.py */
+static void xl_pool_taken(const MpIn *in) {{ (void)in; }}
 static size_t np_flex_avail(void) {{ return 0; }}
 static int sfp_ok_read(void) {{ return 0; }}
 static size_t sfp_avail(void) {{ return 0; }}
