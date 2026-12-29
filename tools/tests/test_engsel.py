@@ -727,6 +727,7 @@ static uint64_t vn_clock = 1;
 uint64_t vn_now(void) { return vn_clock; }
 void vn_host_send(const char *t) { (void)t; }
 int vn_host_flag(char *b, int cap) { (void)b; (void)cap; return 0; }
+static void spare_refused(void) {}   /* spare.h, its own test */
 static char trace[4096];
 static void lg(const char *f, ...)
 {

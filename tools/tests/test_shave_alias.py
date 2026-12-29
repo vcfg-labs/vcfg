@@ -79,6 +79,7 @@ HARNESS = r"""
 #define SPARE_GAME_MEM(phys, len) ((void)0)
 #define SPARE_GAME_REL(phys, len) ((void)0)
 #define SPARE_CALL(ours) ((void)0)
+#define SPARE_SWAP_REL(phys, len, checked) ((void)0)
 #define SHAVE_MAX 512
 static char g_title_id[16] = "CUSA00000";
 static struct { int audio_fix; } g_cfg;

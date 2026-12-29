@@ -19,6 +19,20 @@ def read(n):
 
 
 HDR, MAIN, HOOKS = read("spare.h"), read("main.c"), read("debug_hooks.h")
+SWAP_OFF = r"""// spare_swap.h off (test_spare_swap.py has it on)
+static void sw_arm(int t) { (void)t; }
+static void sw_go(void) {}
+static void sw_off(void) {}
+static int sw_armed(void) { return 0; }
+static int sw_ready(void) { return 0; }
+static int sw_crashed(void) { return 0; }
+static int sw_held(void) { return 0; }
+static const char *sw_walk(SpMap *m, int t, int p) { return sp_walk(m, t, p); }
+static void sw_place(uint64_t at, uint64_t len) { __atomic_store_n(&g_unmapped.at, at, __ATOMIC_SEQ_CST); __atomic_store_n(&g_unmapped.len, len, __ATOMIC_SEQ_CST); }
+static void sw_hold(uint64_t at) { (void)at; }
+static void sw_hold_end(void) {}
+static void sw_io(void) {}
+"""
 T = r"""
 #include <stdio.h>
 #include <stdint.h>
@@ -360,7 +374,7 @@ def main():
     if "prodiag_wd_poll(" in body(MAIN, "static int32_t flip_inner_ex(") + body(MAIN, "int32_t sceVideoOutSubmitFlip_hook("):
         bad.append("main.c: a flip hook reads the generated picture without spare_enter")
     OUT.mkdir(parents=True, exist_ok=True)
-    (OUT / "t.c").write_text(T.replace("@HDR@", HDR), encoding="utf-8")
+    (OUT / "t.c").write_text(T.replace("@HDR@", HDR + SWAP_OFF), encoding="utf-8")
     subprocess.run(host_cc.cmd("-std=gnu11", "-O1", "-g", "-fsanitize=address,undefined", "-Wall", "-Wno-unused", "-o", str(OUT / "t"), str(OUT / "t.c")), check=True)
     r = subprocess.run([str(OUT / "t")], capture_output=True, text=True, env={"ASAN_OPTIONS": "detect_leaks=0"})
     print(r.stdout + r.stderr[-1500:], *bad, sep="\n")

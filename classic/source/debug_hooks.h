@@ -1940,6 +1940,13 @@ int32_t sceKernelAvailableDirectMemorySize_hook(off_t s, off_t e, size_t align, 
 #define SPARE_GAME_REL(phys, len) ((void)(phys), (void)(len))
 #define SPARE_CALL(ours) ((void)(ours))
 #endif
+#ifndef SPARE_SWAP_ON
+#define SPARE_SWAP_ON() 0
+#define SPARE_SWAP_MAP(...) 0
+#define SPARE_SWAP_BATCH(...) 0
+#define SPARE_SWAP_REL(phys, len, checked) ((void)0)
+#define SPARE_SWAP_QUERY(addr, info) ((void)0)
+#endif
 #ifndef PICTURE_NOT_OURS   /* host harnesses without main.c's state */
 #define PICTURE_NOT_OURS 0
 #endif
@@ -2618,6 +2625,7 @@ static int tid_guard_active(volatile int *slots, int tid)
 static int32_t call_orig_map(void **addr, size_t len, int type, int prot, int flags, long dmStart, size_t maxPageSize,
                              const char *name, int map_kind)
 {
+    if (SPARE_SWAP_ON()) return SPARE_SWAP_MAP(addr, len, type, prot, flags, dmStart, maxPageSize, name, map_kind);   // comes back here
     if (map_kind == 1)
         return HOOK_CONTINUE(sceKernelMapNamedDirectMemory,
                              int32_t (*)(void **, size_t, int, int, long, size_t, const char *),
@@ -3078,6 +3086,7 @@ static int32_t handle_release_dm_common(off_t start, size_t len, int is_checked,
 {
     SPARE_CALL(own_alloc_now());
     if (!own_alloc_now()) SPARE_GAME_REL(start, len);
+    SPARE_SWAP_REL(start, len, is_checked);
     if (!own_alloc_now() && g_shave_n > 0) {
         long rel_s = (long)start;
         long rel_e = rel_s + (long)len;
@@ -3226,6 +3235,7 @@ static int g_batch_map2_hooked = 0;
 
 static int32_t call_orig_batch_map(void *entries, int numEntries, int *numOut, int flags, int is_bm2)
 {
+    if (SPARE_SWAP_ON()) return SPARE_SWAP_BATCH(entries, numEntries, numOut, flags, is_bm2);   // comes back here
     if (is_bm2 && g_batch_map2_hooked)
         return HOOK_CONTINUE(sceKernelBatchMap2, int32_t (*)(void *, int, int *, int), entries, numEntries, numOut, flags);
     if (!is_bm2 && g_batch_map_hooked)
@@ -3425,6 +3435,7 @@ int32_t sceKernelVirtualQuery_hook(const void *addr, int flags, OrbisKernelVirtu
     if (r == 0 && !g_in_crash && !own_alloc_now() && info && infoSize >= sizeof(OrbisKernelVirtualQueryInfo)) {
         uintptr_t q_va = (uintptr_t)addr;
         if ((flags & 1 /*VQ_FIND_NEXT*/) && q_va < (uintptr_t)info->unk01) q_va = (uintptr_t)info->unk01;   // the answer is about the next mapping, not about addr
+        SPARE_SWAP_QUERY(q_va, info);
         uint32_t fn = __atomic_load_n(&g_flex_vmap_n, __ATOMIC_ACQUIRE);
         for (uint32_t i = 0; i < fn && i < FLEX_VMAP_MAX; i++) {
             if (g_flex_vmap[i].phys_start < 0) continue; // skip internal alloc_flex_gpu buffers
