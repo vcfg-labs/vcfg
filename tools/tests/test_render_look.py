@@ -100,6 +100,11 @@ static void race(int i) { void (*f)(void) = g_race[i]; g_race[i] = 0; if (f) f()
 typedef struct { struct { uintptr_t s, e; int32_t prot; } e[GV_MC_MAX]; uint32_t n; } mcache_t;
 static uint64_t g_own[16]; static volatile uint32_t g_nown, g_own_read, g_own_looks;
 #define GV_OWN_LOOKS 18u
+/* velfind.h: not here */
+#define VF_ON 0
+static struct { uint32_t seq; } g_vf;
+static void vf_look(const pm4_frame_t *f, uint32_t n, uint32_t seq, int whole) { (void)f; (void)n; (void)seq; (void)whole; }
+static uint32_t vf_io(uint64_t now) { (void)now; return 0; }
 static int mem_okc(mcache_t *c, uintptr_t a, size_t n, int need);
 static int g_go_on; static void gv_look_flip(uint32_t shown);   /* so many frames of the game go by during a walk */
 static uint64_t pm4_clock(void *u) { (void)u; for (; g_go_on; g_go_on--) gv_look_flip(0); return g_now += (uint64_t)g_cost; }
@@ -108,11 +113,6 @@ static uint32_t rm_looking(void);
 T = T[:T.index("/* the scan-out stays 1920x1080 and the scene alone gets the size")] + r"""
 static uint32_t brief[2];                 /* a list of two dwords, and the most that was read of it */
 static size_t g_brief;
-/* velfind.h: not here */
-#define VF_ON 0
-static struct { uint32_t seq; } g_vf;
-static void vf_look(const pm4_frame_t *f, uint32_t n, uint32_t seq, int whole) { (void)f; (void)n; (void)seq; (void)whole; }
-static uint32_t vf_io(uint64_t now) { (void)now; return 0; }
 static int mem_okc(mcache_t *c, uintptr_t a, size_t n, int need) { (void)need; c->n++; if (a == (uintptr_t)brief && n > g_brief) g_brief = n; return a >= 0x10000000u /* 0x200000: a list that is gone; a table holds other small numbers that look like addresses */ && !(g_gone && a >= (uintptr_t)cmd && a < (uintptr_t)cmd + sizeof(cmd)); }
 static void frames(int s, uint32_t w, uint32_t h, uint32_t ow, uint32_t oh, uint32_t n) { g_tw = w; g_th = h; g_scene_w = ow; g_scene_h = oh; g_td = n; for (int i = 0; i < s; i++) sec(30); }
 static void begin(int m)
@@ -390,7 +390,7 @@ for ok, what in (
     ("gv_look_io(sceKernelGetProcessTime(), ogl_io(ua_looking(rm_looking())));" in MAIN and "gv_look_" not in MAIN.replace("gv_look_io(", "").replace("gv_look_submit(count, dcb, dcbSz);", "").replace("gv_look_flip(index);", "").replace("gv_look_flip((uint32_t)index);", ""), "one place asks"),
     # the search and its vectors: not a word about them, no lock
     (not re.search(r"\b(g_scan\w*|g_search\w*|g_live|g_probe|g_lock\w*|g_mcw|g_mcc|P|V|Z|S|R|gvc_\w+|gvs_\w+|mv_\w+|\w*[mM]utex\w*)\b", code), "the look knows nothing of the search"),
-    (sorted(set(re.findall(r"\bg_\w+", code))) == ["g_look", "g_look_pair", "g_main_h", "g_main_w", "g_nown", "g_own", "g_own_looks", "g_own_read"], "its only globals")   # g_own..: the question of upscale.h, answered here where no search runs,
+    (sorted(set(re.findall(r"\bg_\w+", code))) == ["g_look", "g_look_pair", "g_main_h", "g_main_w", "g_nown", "g_own", "g_own_looks", "g_own_read", "g_vf"], "its only globals")   # g_own..: the question of upscale.h, answered here where no search runs,
 ):
     if not ok:
         print("FAIL:", what)
