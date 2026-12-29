@@ -105,6 +105,9 @@ int main(void)
     CHECK(va_judge(&s, VA_RIGHT, 1) && va_judge(&s, VA_FAR, 1) && s.st == VA_GO && !va_judge(&s, VA_RIGHT, 0) && s.st == VA_GO);
     CHECK(!va_judge(&s, VA_MORE_LISTS, 1) && s.st == VA_SHADOW && va_need(&s) == 120);
     for (int i = 0; i < 6; i++) { s.st = VA_GO; CHECK(!va_judge(&s, VA_MORE_LISTS, 1)); } CHECK(va_need(&s) == 960);
+    s = (VoAhead){ .st = VA_GO };                                                                                  /* late now and then is right, late every time is another order */
+    for (int i = 0; i < 40; i++) { const int f = i % 8 != 7, k = frame(&s, 1, i & 1, f ? 5000 : 30, 7); CHECK(i < 2 || (k == (f ? VA_FAR : VA_RIGHT) && va_judge(&s, k, 1))); s.st = VA_GO; }
+    int n = 0; while (n < 20 && va_judge(&s, frame(&s, 1, n & 1, 5000, 7), 1)) n++; CHECK(n == (int)VA_FAR_ROW - 1 && s.st == VA_SHADOW);
     s.st = VA_GO; CHECK(!va_judge(&s, VA_WRONG, 0) && s.st == VA_SHADOW);                                         /* nothing was sent: no harm */
     s.st = VA_GO; CHECK(!va_judge(&s, VA_WRONG, 1) && s.st == VA_ENDED); s.st = VA_GO; CHECK(!va_judge(&s, VA_THREADS, 1) && s.st == VA_ENDED);
     static uint64_t stack[4096]; uint64_t want = 1;
@@ -149,7 +152,9 @@ def odd_things(exe):
     t, out = load(1200, 8000, 20000), []
     for what, kw, st, least in (
             ("the flip shows the other buffer", dict(odd=600), 2, 530), ("two lists in front of a flip", dict(odd_lists=600), 0, 1000), ("the flip comes 5 ms behind the list", dict(odd_wait=600), 0, 1130),
-            ("another thread sends lists from there on", dict(other=600), 2, 530), ("a flip of ours is refused now and then", dict(drop=50), 0, 1130),
+            ("another thread sends lists from there on", dict(other=600), 2, 530), ("another handle", dict(odd_handle=600), 0, 1000),
+            ("another thread flips between list and flip", dict(odd_thread=600), 2, 530), ("a SubmitAndFlip between them", dict(gnm_flip=600), 0, 1000), ("other buffers or work memory between them", dict(odd_work=600), 0, 1000),
+            ("the memory gate closes between them", dict(odd_hib=600), 0, 1000), ("the list ahead of our pass draws another buffer", dict(look_go=2), 2, 0), ("a flip of ours is refused now and then", dict(drop=50), 0, 1130),
             ("the display stands still for 0.4 s", dict(still_at=600, still_us=400000), 0, 1100), ("the counter is on", dict(plate=300), 0, 1130),
             ("nothing is generated from there on", dict(fg_until=600), 0, 530)):
         r = play(exe, t, ahead=1, **kw)
@@ -157,18 +162,24 @@ def odd_things(exe):
             out.append((False, what + ": stands still"))
             continue
         e = r.end
-        k = kw.get("odd", kw.get("odd_lists", kw.get("other", -1)))
+        k = next((v for n, v in kw.items() if n in ("odd", "odd_lists", "other", "odd_handle", "odd_thread", "gnm_flip", "odd_work", "odd_hib")), -1)
         kinds = [kind for f, kind, _, _ in r.shown if f == k]
         said = " ".join(x for _, x in r.said)
-        out.append((e["ah_st"] == st and e["ah_shown"] >= least and not e["wrong"] and rate(r)[0] > 29 and not e["lost"] and not e["dup"], f"{what}: {e['ah_shown']} pairs ahead, state {e['ah_st']}, {e['wrong']} of another picture, {rate(r)[0]:.1f} fps"))
+        out.append((e["ah_st"] == st and e["ah_shown"] >= least and not e["wrong"] and not e["stale"] and not e["held"] and e["slots"] == (st != 2) and rate(r)[0] > 28.5 and not e["lost"] and not e["dup"], f"{what}: {e['ah_shown']} pairs ahead, state {e['ah_st']}, {e['wrong']} of another picture, {rate(r)[0]:.1f} fps"))
         if k >= 0:
-            out.append((kinds == [0] and ("given up for this start" in said) == (st == 2), f"... frame {k} is shown by itself{', and that was the end of it' if st == 2 else ''}"))
-    for what, kw in (("the look saw the shown buffer in the list", dict(look=0x30100)), ("no looks yet", dict(look=0)), ("another thread from the beginning", dict(other=0)), ("the file says s", dict(ahead=2)),
+            # cancelled: the hook of the flip itself may make a pair of this frame (the rig's label tells the frame, not the pass, so its canvas counts as finished)
+            own = [[0]] + [[1, 0]] * any(n in kw for n in ("odd_handle", "odd_thread", "gnm_flip", "odd_work"))
+            out.append((kinds in own and ("given up for this start" in said) == (st == 2), f"... frame {k} is shown by itself{', and that was the end of it' if st == 2 else ''}"))
+    for what, kw in (("the look saw the shown buffer in the list", dict(look=0x103)), ("no looks yet", dict(look=0)), ("looks that could not say", dict(look=0x90002)), ("another thread from the beginning", dict(other=0)), ("the file says s", dict(ahead=2)),
                      ("three buffers", dict(nbuf=3))):
         r = play(exe, t, **{**dict(ahead=1), **kw})
         out.append((r is not None and not r.end["ah_sent"] and rate(r)[0] > 28, f"{what}: nothing goes ahead"))
+    r = play(exe, t, ahead=1, turn=600, limit_us=0)
+    out.append((r is not None and not r.end["wrong"] and r.end["stale"] <= 7 and rate(r, 25)[0] > 25, f"from frame 600 on it sends a list, waits, and flips that frame: {r.end['stale'] if r else '?'} canvases of an unfinished picture before it is noticed"))
     r = play(exe, t, ahead=1, c1=24000, w1=3000, limit_us=0)
     out.append((r is not None and r.end["ah_st"] == 2 and not r.end["wrong"] and rate(r, 25)[0] > 29, f"a canvas of 24 ms: late in front of the list too, given up after {r.end['ah_late'] if r else 0}"))
+    r = play(exe, load(2400, 8000, 20000), ahead=1, c1=24000, w1=3000, limit_us=0, odd_lists=140)
+    out.append((r is not None and r.end["ah_st"] == 2, "... also when a hiccup sends it back to the shadow in between"))
     r = play(exe, [(c, 60000 if i % 60 == 59 else g) for i, (c, g) in enumerate(t)], ahead=1)
     out.append((r is not None and rate(r)[1] > 28 and not r.end["wrong"], f"every 60th frame takes the GPU 60 ms: {rate(r)[1] if r else 0:.1f} generated a second"))
     return out
@@ -177,7 +188,7 @@ def odd_things(exe):
 def without(exe):
     """The harness with the calls taken out, against the one of this tree without the file."""
     s = rig.source(ROOT)
-    for a in ("ahead_list();", "if (g_va.on && ahead_flip(handle, index, mode, arg, &rc)) return rc;", "if (g_ahead_front) ahead_raw(&index, &mode, &a);", "    ahead_paused(slot);\n", "if (!g_ahead_ended) "):
+    for a in ("ahead_list();", "if (g_va.on && ahead_flip(handle, index, mode, arg, &rc)) return rc;", "if ((g_ahead_front || g_ahead_cancel) && !ahead_raw(&index, &mode, &a)) return 0;", "    ahead_paused(slot);\n", "if (!g_ahead_ended) "):
         assert a in s, a
         s = s.replace(a, "")
     s, n = re.subn(r" *if \(ahead_wait\(&index, &mode, &arg\)\) \{.*?\n                \}\n", "", s, flags=re.S)
@@ -206,12 +217,15 @@ int main(void)
     static const uint64_t b[2] = { 0x1000, 0x2000 };
     int bad = 0;
 #define CHECK(c) do { if (!(c)) { bad++; printf("line %d: %s\n", __LINE__, #c); } } while (0)
-    gv_look_pair(b, 2u); CHECK(g_look_pair.n == 2u && g_look_pair.buf[1] == 0x2000);
+    gv_look_pair(b, 2u, 1000u); CHECK(g_look_pair.n == 2u && g_look_pair.buf[1] == 0x2000 && g_look_pair.every == 1000u);
+    look_pair_done(1u, 1u); CHECK(!gv_look_pair_got());                                     /* the first look may be of a frame before */
+    gv_look_pair(b, 2u, 1000u);                                                             /* the same question: nothing is forgotten */
     look_pair_done(2u, 1u); look_pair_done(2u, 1u); CHECK(gv_look_pair_got() == 2u);       /* another one, twice */
     look_pair_done(0u, 1u); look_pair_done(3u, 1u); CHECK(gv_look_pair_got() == (2u | 2u << 16));   /* neither, both: nothing said */
     look_pair_done(1u, 1u); CHECK(gv_look_pair_got() == 0x100u);                             /* the shown one: all before is worth nothing */
     look_pair_done(1u, 2u); CHECK(gv_look_pair_got() == 1u);
-    gv_look_pair(0, 2u); CHECK(!g_look_pair.n);
+    gv_look_pair(b, 2u, 5000u); CHECK(!gv_look_pair_got() && g_look_pair.skip); look_pair_done(1u, 1u); look_pair_done(1u, 1u); CHECK(gv_look_pair_got() == 0x100u);
+    gv_look_pair(b + 0, 1u, 5000u); CHECK(!gv_look_pair_got()); gv_look_pair(0, 0u, 0u); CHECK(!g_look_pair.n);
     printf(bad ? "%d wrong\n" : "all right\n", bad);
     return bad != 0;
 }
@@ -236,7 +250,7 @@ def places():
     check(v.index("s_rc = vout_submit_dcb(mine, n);") < v.index("if (ahead_wait(&index, &mode, &arg))") < v.index("osd_vout_wait(vo_t_s1)") < v.index("canvas_wait_screen(slot, vf)") < v.index("vr1 = vo_submit_flip_raw("), "the game's flip is awaited between our list and its deadline")
     check(len(re.findall(r"\bgv_frame_end\(\);", v)) == v.count("if (!g_ahead_ended) gv_frame_end();") == 2, "the scanner's frame is ended once")
     f = rig.func(m, "static int32_t vo_submit_flip_raw(int32_t handle")
-    check(f.index("if (g_ahead_front) ahead_raw(&index, &mode, &arg);") < f.index("flip_room("), "no flip goes out before the game has called for it")
+    check(f.index("if ((g_ahead_front || g_ahead_cancel) && !ahead_raw(&index, &mode, &arg)) return 0;") < f.index("flip_room("), "no flip goes out before the game has called for it")
     check("vout_submit_and_flip" not in read("vout_ahead_ps4.h") and "WaitFlipDone" not in read("vout_ahead_ps4.h"), "nothing here flips by the GPU or waits for a flip on it")
     check(re.findall(r"g_va\.on\s*=[^=].*", m + read("vout_ahead_ps4.h")) == ["g_va.on = 1;"] and m.index('LOG_DIR "/vout_ahead"') < m.index("g_va.on = 1;"), "only the file switches it on")
 
@@ -252,9 +266,16 @@ BROKEN = [
     ("vout_ahead_ps4.h", "        if (looks >> 8 & 0xFFu) return", "        if (0) return"),
     ("vout_ahead_ps4.h", "        if (!g_ah.proof) return", "        if (1) return"),
     ("vout_ahead_ps4.h", "        if (g_va.only_look) return", "        if (0) return"),
-    ("vout_ahead_ps4.h", "vl_paused(&g_vl) && g_vl.pauses >= 3u", "0"),
+    ("vout_ahead_ps4.h", "g_ah.pauses >= 3u", "0"),
     ("vout_ahead_ps4.h", "        vl_forget(&g_vl);\n        vl_hold(0);\n", ""),
-    ("vout_ahead_ps4.h", "    if (!ahead_here()) return;\n    ahead_leave();", "    return;\n    ahead_leave();"),   # a flip in front of the game's
+    ("vout_ahead_ps4.h", "    if (!ahead_here()) return 1;\n    if (g_ahead_front) {", "    if (!ahead_here()) return 1;\n    if (0) {"),   # a flip in front of the game's
+    ("vout_ahead_ps4.h", "    fg_submit_leave();                      //", "    __atomic_add_fetch(&g_fg_submitting, 1, __ATOMIC_SEQ_CST); __atomic_sub_fetch(&g_fg_submitting, 1, __ATOMIC_SEQ_CST);   //"),   # the memory valve waits for the flip
+    ("vout_ahead_ps4.h", "        if (g_ah.strange || !same || handle != g_ah.f.handle ||", "        if ("),
+    ("vout_ahead_ps4.h", "    return !g_ahead_cancel;", "    return 1;"),                                           # a flip nobody has called for
+    ("vout_ahead_ps4.h", "            return 0;\n        }\n        const int same", "        }\n        const int same"),   # another thread on that stack
+    ("vout_ahead_ps4.h", "    if (g_va.st == VA_GO && (looks & 0xFFu) >= 2u) {", "    if (0) {"),
+    ("vout_ahead_ps4.h", " && !__atomic_load_n(&g_mem_hibernating, __ATOMIC_SEQ_CST)) return 0;", ") return 0;"),
+    ("vout_ahead_ps4.h", "{ os_give(g_ah.slot); g_ah.stack = NULL;", "{"),
     ("rig", "if (ahead_wait(&index, &mode, &arg)) {", "if (0) {"),                                             # not awaited behind the sending
     ("rig", "    second_flip = third_flip = fourth_flip = 0;\n                }\n                if (alone", "\n                }\n                if (alone"),
 ]

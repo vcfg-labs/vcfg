@@ -496,8 +496,8 @@ static uint64_t g_pair_t;
 static volatile int g_fg_submitting;
 static int flip_room(int32_t handle, int gen);
 // vout_ahead_ps4.h: the flip hook runs before the game has called its flip; and the scanner's frame has been ended for it
-static int g_ahead_front, g_ahead_ended;
-static void ahead_raw(int32_t *index, uint32_t *mode, int64_t *arg);
+static int g_ahead_front, g_ahead_ended, g_ahead_cancel;   // the last: its flip will not come, the hook only runs to its end
+static int ahead_raw(int32_t *index, uint32_t *mode, int64_t *arg);
 // SUBMIT HOLD: LOG_DIR/submit_hold "0" = nothing of ours waits on the thread that calls the flip hooks. Some games hand their frames to a
 // thread of their own for the submits and take the memory of a frame back by the clock, not when that thread is through (CUSA04529: dead 3 to
 // 7 s after the first hold, with the FPS lock alone too). The flips of a pair go out back to back and VideoOut shows one per refresh; a pair
@@ -507,7 +507,7 @@ static int g_submit_free;     // 0: hold as ever, 1: this frame not, the game ke
 static volatile uint32_t g_vo_raw_n;   // flips of the CPU, counted before and behind the call: no look of the monitor falls between the count and the flip (cv_passed_look)
 static int32_t vo_submit_flip_raw(int32_t handle, int32_t index, uint32_t mode, int64_t arg)
 {
-    if (g_ahead_front) ahead_raw(&index, &mode, &arg);
+    if ((g_ahead_front || g_ahead_cancel) && !ahead_raw(&index, &mode, &arg)) return 0;
     if (!g_fg_submitting && sceKernelGetProcessTime() - g_pair_t < 100000ull) flip_room(handle, 1);
     uint64_t t0 = sceKernelGetProcessTimeCounter();
     g_raw_enter_t = t0;
@@ -949,6 +949,7 @@ static int fa_held(void) { return fa_on(&g_fa) && !g_fo_on; }        // this gam
 #include "vout_ahead.h"
 static VoAhead g_va;
 static void ahead_list(void);
+static void ahead_cancel(void);
 static void ahead_paused(uint32_t slot);
 #define VL_HOLD_BIT 64         // of g_fg60_hold
 static VoLetgo g_vl;           // the generated frames in front of a VideoOut flip (flip thread; others read .dark)
@@ -15709,6 +15710,7 @@ static int32_t flip_inner_ex(int has_wl, uint32_t workload, uint32_t count, void
     if (g_flips == 300) mid1080_probe((int32_t)handle);   // diagnostic: /data/bb_probe/mid1080_probe, runs once until mid1080_probe.armed is deleted
     if (g_flips > INJECT_AFTER_FLIPS) og2_tick((int32_t)handle);   // one display group: a temporary group still to drop
     ml_flip((int32_t)handle);   // mids_live.h: buffers for x3 / x4 join between two pairs
+    ahead_cancel();   // the game goes on with this way of flipping: no flip will come for what vout_ahead.h has begun
     vout_letgo_gnm();
     if (g_xl_watch && !g_xl_io) xl_tick(t_hook_in);   // x3_least.h: from the first flip on
     uint64_t raw_dt_us = (prev_flip_t && g_freq) ? ((g_last - prev_flip_t) * 1000000ull / g_freq) : 33366ull;
@@ -16972,6 +16974,9 @@ static const char *ahead_not(uint64_t now)
     if (g_submit_free > 1 || free60_trying()) return "another way of pacing";
     if (__atomic_load_n(&g_mem_hibernating, __ATOMIC_ACQUIRE) || __atomic_load_n(&g_late60_active, __ATOMIC_ACQUIRE)) return "the memory is being changed";
     if (g_owed.on || g_mid_last) return "a flip was refused";
+#ifdef VCFG_FLIP_ARGS
+    if (fa_on(&g_fa)) return "the game numbers its flips";   // the number of the flip would be a guess too
+#endif
     return NULL;
 }
 static int ahead_begun(uint32_t slot)   // the GPU has written the first time stamp of this canvas

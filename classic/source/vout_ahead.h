@@ -14,6 +14,8 @@
 
 #define VA_ROW 60u              // so many right ones in a row before the first pass goes ahead
 #define VA_ROW_MOST 960u        // twice as many each time that a pass had to be dropped, up to this
+#define VA_FAR_ROW 8u            // while passes go ahead the flip may come later now and then (up to 6 ms, 39 of 300 on a console), not every time: then it waits for
+                                // the list, and that is the one it shows
 #define VA_BEHIND_US 2000u      // "right behind the list". Where the flip waits for the GPU first it is the GPU's work of a frame
 enum { VA_SHADOW, VA_GO, VA_ENDED };
 enum { VA_RIGHT, VA_FAR, VA_NO_LIST, VA_MORE_LISTS, VA_NO_GUESS, VA_THREADS, VA_WRONG, VA_KINDS };
@@ -28,6 +30,7 @@ typedef struct {
     uint32_t lists;             // lists since the last flip
     uint64_t list_at;           // when the last one came
     uint32_t row, need;         // right ones in a row, and how many it takes; 0 = VA_ROW
+    uint32_t far;               // flips far behind their list in a row
 } VoAhead;
 
 static inline uint32_t va_need(const VoAhead *s) { return s->need ? s->need : VA_ROW; }
@@ -57,12 +60,13 @@ static inline int va_flip_in(VoAhead *s, uint64_t now, int tid, int index)
     s->before = s->last; s->last = index + 1;
     s->lists = 0u; s->guess = -1;
     s->row = r == VA_RIGHT ? s->row + 1u : 0u;
+    s->far = r == VA_FAR ? s->far + 1u : 0u;
     return r;
 }
 // The flip came for which a pass had been sent (sent) or not. 1: the pass may be shown. A flip that comes late behind the one list is the right one too.
 static inline int va_judge(VoAhead *s, int r, int sent)
 {
-    if (s->st != VA_GO || r == VA_RIGHT || (sent && r == VA_FAR)) return sent;
+    if (s->st != VA_GO || r == VA_RIGHT || (sent && r == VA_FAR && s->far < VA_FAR_ROW)) return sent;
     s->st = VA_SHADOW;
     s->row = 0u;
     if (!sent) return 0;

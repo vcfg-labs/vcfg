@@ -33,13 +33,18 @@ static struct {
     mcache_t mc, fresh;           // what the kernel said about an address: for one walk, for one question
     pm4_frame_t f;
 } g_look;
-static struct { uint64_t buf[4]; volatile uint32_t n, other, shown, none; uint32_t now; } g_look_pair;   // now: this walk is for it
-void gv_look_pair(const uint64_t *bufs, uint32_t n)
+static struct { uint64_t buf[4]; volatile uint32_t n, other, shown, none, every, skip; uint32_t now; } g_look_pair;   // now: this walk is for it; skip: the next one may be of a frame before
+void gv_look_pair(const uint64_t *bufs, uint32_t n, uint32_t every)
 {
-    if (bufs && n <= 4u && !g_look_pair.n) {
-        for (uint32_t i = 0; i < n; i++) g_look_pair.buf[i] = bufs[i];
-        __atomic_store_n(&g_look_pair.n, n, __ATOMIC_RELEASE);
-    } else if (!bufs && g_look_pair.n) __atomic_store_n(&g_look_pair.n, 0u, __ATOMIC_RELEASE);
+    if (!bufs || n > 4u) { if (g_look_pair.n) __atomic_store_n(&g_look_pair.n, 0u, __ATOMIC_RELEASE); return; }
+    int same = g_look_pair.n == n && g_look_pair.every == every;
+    for (uint32_t i = 0; same && i < n; i++) same = g_look_pair.buf[i] == bufs[i];
+    if (same) return;
+    __atomic_store_n(&g_look_pair.n, 0u, __ATOMIC_RELEASE);
+    for (uint32_t i = 0; i < n; i++) g_look_pair.buf[i] = bufs[i];
+    g_look_pair.other = g_look_pair.shown = g_look_pair.none = 0u;
+    g_look_pair.every = every; g_look_pair.skip = 1u;
+    __atomic_store_n(&g_look_pair.n, n, __ATOMIC_RELEASE);
 }
 uint32_t gv_look_pair_got(void)
 {
@@ -49,6 +54,7 @@ uint32_t gv_look_pair_got(void)
 static void look_pair_done(uint32_t drawn, uint32_t me)
 {
     const int mine = (drawn & me) != 0u, other = (drawn & ~me) != 0u;
+    if (g_look_pair.skip) { g_look_pair.skip = 0u; return; }
     if (mine == other) { g_look_pair.none++; return; }
     if (mine) { g_look_pair.shown++; g_look_pair.other = 0u; } else { g_look_pair.other++; g_look_pair.shown = 0u; }
     g_look_pair.none = 0u;
@@ -150,7 +156,7 @@ void gv_look_io(uint64_t now, uint32_t every)
     }
     const uint32_t left = g_nown && !g_own_read ? g_own_looks : 0u, own = !left ? 0u : g_look.hits ? 3000000u : 3000000u << (GV_OWN_LOOKS - left) / 3u;
     if (own && (!every || own < every)) every = own;
-    if (__atomic_load_n(&g_look_pair.n, __ATOMIC_ACQUIRE) && (!every || every > 1000000u)) every = 1000000u;
+    if (__atomic_load_n(&g_look_pair.n, __ATOMIC_ACQUIRE) && (!every || every > g_look_pair.every)) every = g_look_pair.every;
     int idle = LOOK_IDLE;
     if (every && now - asked >= every && __atomic_compare_exchange_n(&g_look.st, &idle, LOOK_ASKED, 0, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) asked = now;
 }
