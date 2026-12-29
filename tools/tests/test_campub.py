@@ -20,6 +20,8 @@
     GV_SET_DM_ONLY still the dev arming at load, nothing of the path at plugin load in a public build, the CAMPROD gates
     unchanged (g_camrun && gvcam_no_vectors()), the vote's mailbox off .bss, the strike deleted by a new version.
 """
+import contextlib
+import io
 import pathlib
 import sys
 
@@ -185,6 +187,22 @@ int main(void)
         ASSERT(arm_got() == 1); ALONE(); disk_fail = 1; REST(0, 0, 0); ASSERT(g_camvec_strike_armed == 2); disk_fail = 0; REST(0, 0, 0); ASSERT(g_camvec_strike_armed == 1 && disk_has);
         ALONE(); drop_got(); REST(0, 0, 0); ASSERT(!g_camvec_strike_armed && AS_FOUND());
     }
+    /* ten starts of a title that dies at one moment: 0 under the pairs, 1 while it is left alone, 2 a tenth of a second behind the return of the pairs. The path is off from the third
+       start on. 3: it does not die, the player closes it while it is left alone: that never counts */
+    for (int when = 0; when < 4; when++) {
+        int ran = 0; disk_has = 0;
+        for (int i = 0; i < 10; i++) {
+            g_camvec_strike_armed = 0; full = 0; g_f60_rest.rest = g_f60_rest.look = 0;
+            boot(NULL); if (struck_got) continue;
+            ASSERT(arm_got() == 1); ran++;
+#define GO(ms, pairs) for (int k = 0; k < (ms) / 16; k++) { t += 16000; if (pairs) camvec_note_good_fg_frame(); camvec_rest_io(t); }
+            GO(5000, 1); if (!when) { camvec_crashed(); continue; }
+            full = 1; GO(3000, 0); if (when == 3) continue; if (when == 1) { camvec_crashed(); continue; }
+            full = 0; GO(100, 1); camvec_crashed();
+        }
+        ASSERT(ran == (when == 3 ? 10 : 2));
+    }
+    full = 0; g_camvec_strike_armed = 0; disk_has = 0; camvec_crashed(); ASSERT(!disk_has);   /* no camera path in this start */
     printf("B main.c: flag absent -> default, '0' -> off, '1' / CUSA / '2' -> forced, list without the title -> off; "
            "strike written by gv before the set-up (count 1); one leftover -> tried again, count 2; two in a row -> off; "
            "old-format text = 1; removed after 600 good FG frames "
@@ -210,6 +228,17 @@ def part_b() -> None:
            T.cut(MAIN_C, "static int __attribute__((unused)) late60_decide("))
     assert "LATE60_GOOD_FG_FRAMES 600u" in MAIN_C
     print(T.run_c("campub_b", T.PRE + B_PRE + l60 + core + boot + B_MAIN), end="")
+    mark = 'if (__atomic_load_n(&g_camvec_strike_armed, __ATOMIC_ACQUIRE) == 2) vstrike_write("camvec", g_camvec_leftover + 1);'
+    for name, bad in (("a crash behind the back of the guard is let go", ""), ("the crash of any start counts", 'vstrike_write("camvec", g_camvec_leftover + 1);'), ("it never adds up", mark.replace(" + 1", ""))):
+        assert core.count(mark) == 1
+        try:
+            with contextlib.redirect_stdout(io.StringIO()):
+                T.run_c("campub_b_broken", T.PRE + B_PRE + l60 + core.replace(mark, bad) + boot + B_MAIN)
+        except AssertionError:
+            continue
+        raise SystemExit("NOT caught: " + name)
+    hooks = (SRC / "debug_hooks.h").read_text(encoding="utf-8")
+    assert hooks.count("    CAMVEC_CRASHED();") == 1 and "#define CAMVEC_CRASHED() camvec_crashed()" in MAIN_C   # the crash handler asks
 
 
 C_PRE = r"""

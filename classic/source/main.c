@@ -1474,6 +1474,8 @@ static volatile int g_ua_trying __attribute__((unused)) = 0;   // uncap_auto.h: 
 #define UA_TRYING g_ua_trying
 static volatile int g_cr_trying __attribute__((unused)) = 0;   // canvas_reserve.h: this start tells the game of 32 MB less for the first time
 #define CR_TRYING g_cr_trying
+static void camvec_crashed(void) __attribute__((unused));      // the camera path's guard, taken away while the game is left alone
+#define CAMVEC_CRASHED() camvec_crashed()
 static int pro_front_put(char f) __attribute__((unused));
 #define PRO_END_KNOWN() do { if (__atomic_load_n(&g_pro_try_strike_armed, __ATOMIC_ACQUIRE)) (void)pro_front_put(SM_LEFT); } while (0)   // start_mark.h: this start has told how it ends
 static int g_rm_blamed __attribute__((unused)) = 0;            // the last start died of something on trial (rm_blame)
@@ -14329,6 +14331,11 @@ static void camvec_rest_io(uint64_t now)
     } else if (is == 2 && !alone && !look && vstrike_write("camvec", g_camvec_leftover + 1)) {
         if (!__atomic_compare_exchange_n(&g_camvec_strike_armed, &want, 1, 0, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) vstrike_clear("camvec");   // the set-up was refused meanwhile
     }
+}
+// The crash handler: the mark is away while the game is left alone and for a moment behind it. The path runs on then (it follows the camera in every frame)
+static void camvec_crashed(void)
+{
+    if (__atomic_load_n(&g_camvec_strike_armed, __ATOMIC_ACQUIRE) == 2) vstrike_write("camvec", g_camvec_leftover + 1);
 }
 // gv's IO thread: FG live on the canvas (fg_live_now), and unless forced late60's default scope (base PS4 1920x1080 SDR)
 static int camvec_scope_now(int forced)

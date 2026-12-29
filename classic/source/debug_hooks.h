@@ -956,6 +956,10 @@ static void crash_sig_handler(int sig, void *info, void *uctx)
 #ifndef SPARE_CRASHED   /* the same without spare.h */
 #define SPARE_CRASHED() 0
 #endif
+#ifndef CAMVEC_CRASHED   /* the same without the camera path */
+#define CAMVEC_CRASHED() ((void)0)
+#endif
+    CAMVEC_CRASHED();   // its guard, where the mark is not on the disk just now
     const int spare_hit = SPARE_CRASHED();   // spare.h: the mark spare-<title>.lost says it, the Pro path keeps its try
 #ifndef LEFT_ALONE   /* the same without full_rate.h */
 #define LEFT_ALONE() 0

@@ -55,7 +55,6 @@ static unsigned start_run(void) { return 0; }         /* not known */
 static int g_wanted = -1, g_told;                     /* the two that have tests of their own (test_render_mode, test_uncap_auto) */
 static void rm_wanted(int on) { g_wanted = on; }
 static int g_cr_wanted; static void cr_wanted(int on) { g_cr_wanted = on; }
-static int g_xl_wanted = -1; static void xl_wanted(int on) { g_xl_wanted = on; }   /* test_x3_least */
 static void ua_restarts(void) { g_told++; }
 #define VCFG_TRACE_VERSION "9.9"
 @REAL@
@@ -102,8 +101,8 @@ int main(void)
         clean(); g_pro_strike_kind = k ? "pro_cls" : "pro_try"; g_pro_quiet = 0;
         CHECK(pro_try_strike_write("armed: not there yet"), "written"); g_pro_try_strike_armed = 1; keep();
         CHECK(guarded(why, sizeof(why)), "a death: counted");
-        start_wanted(1); CHECK(!guarded(why, sizeof(why)) && !g_pro_try_strike_armed && g_wanted == 1 && g_xl_wanted == 1 && g_told == 1, "wanted: %s", g_said);
-        start_wanted(0); CHECK(guarded(why, sizeof(why)) && !strncmp(why, "armed", 5) && g_pro_try_strike_armed == 1 && g_wanted == 0 && g_xl_wanted == 0, "refused: guarded again, %s", why);
+        start_wanted(1); CHECK(!guarded(why, sizeof(why)) && !g_pro_try_strike_armed && g_wanted == 1 && g_told == 1, "wanted: %s", g_said);
+        start_wanted(0); CHECK(guarded(why, sizeof(why)) && !strncmp(why, "armed", 5) && g_pro_try_strike_armed == 1 && g_wanted == 0, "refused: guarded again, %s", why);
         /* its good frames came while the game was on its way out: nothing would ever take a new one back */
         start_wanted(1); g_pro_wd.armed_cleared = 1; start_wanted(0); CHECK(!guarded(why, sizeof(why)) && !g_pro_try_strike_armed, "good meanwhile");
         /* the watchdog's word, or no strike of this start: stays */
@@ -201,12 +200,12 @@ BROKEN = (
 )
 
 # every file per title: what start_wanted.h takes back, and what is no mark of a start that is still running
-TAKEN = {"rmode-%s.txt", "uncap-%s.txt", "pro_try-%s.strike", "pro_cls-%s.strike", "late60-%s.strike", "camvec-%s.strike", "betaexp-%s.ini", "classic-%s.auto", "pad-%s.txt", "flex120-%s"}
+TAKEN = {"rmode-%s.txt", "uncap-%s.txt", "pro_try-%s.strike", "pro_cls-%s.strike", "late60-%s.strike", "camvec-%s.strike", "betaexp-%s.ini", "classic-%s.auto", "pad-%s.txt"}
 OTHER = {
     "reserve-%s.flag",                                                                 # early_first: a learned size, nothing about a crash
     "safe-%s.boot", "dm_less-%s.try",                                                  # gone at frame 120, before there is a menu
     "memstrike-%s.ini", "adapt-%s.ini", "early-%s.strike", "crash-%s.txt", "crash-%s.prev.txt", "hz_died-%s",   # about crashes
-    "fgok-%s", "safe-%s.state", "borrow-%s.lost", "netpool-%s.nopool", "netpool_scan-%s.refused", "ownpool-%s.low", "scanout-%s.early", "scanout-%s.lost", "scanout-%s.miss", "scanout-%s.seeded", "tailscan-%s.lost", "lowmem-%s.txt", "spare-%s.lost",   # what was seen
+    "fgok-%s", "flex120-%s", "safe-%s.state", "borrow-%s.lost", "netpool-%s.nopool", "netpool_scan-%s.refused", "ownpool-%s.low", "scanout-%s.early", "scanout-%s.lost", "scanout-%s.miss", "scanout-%s.seeded", "tailscan-%s.lost", "lowmem-%s.txt", "spare-%s.lost",   # what was seen
     "config-%s.ini", "regdefer-%s", "ring_deny-%s", "rmsize-%s.txt", "rplace-%s.bin", "route-%s.bin", "state-%s.ini",      # settings, found places, a label, an old name
     "boot-%s.txt", "boot-%s.prev.txt", "mem-%s.txt", "netpool-%s.txt", "novec-%s.txt", "physhm-%s.txt", "rscale-%s.txt", "safe-%s.txt", "scan-%s.txt", "scan-%s.old.txt", "sysflex-%s.txt", "voutrace-%s.txt",   # logs
 }
