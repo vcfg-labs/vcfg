@@ -1543,8 +1543,14 @@ static void rt_area(pm4_rt_t *r, const tgt_t *t)
 {
     if (r->w && r->w == t->w && r->h == t->h) { r->vote++; return; }
     if (r->w && (t->w < 320u || t->h < 180u || ((r->flags & PM4RT_SAMPLED) && r->w < t->w))) return;
-    if (r->vote && (--r->vote || (r->w < r->d.pitch && t->w == r->d.pitch))) return;   // even: a part of the allocation, not all of it (a clear)
-    r->w = t->w; r->h = t->h; r->vote = 1u;
+    // the others vote among themselves: eighty small boxes of as many sizes (lights) are no size, and used to wear the true one down
+    if (r->w2 == t->w && r->h2 == t->h) r->vote2++;
+    else if (r->vote2 > 1u) { r->vote2--; return; }
+    else { r->w2 = (uint16_t)t->w; r->h2 = (uint16_t)t->h; r->vote2 = 1u; }
+    if (r->vote2 < r->vote || (r->vote2 == r->vote && r->w < r->d.pitch && t->w == r->d.pitch)) return;   // even: a part of the allocation, not all of it (a clear)
+    const uint32_t w = r->w, h = r->h, n = r->vote;
+    r->w = t->w; r->h = t->h; r->vote = r->vote2;
+    r->w2 = (uint16_t)w; r->h2 = (uint16_t)h; r->vote2 = n;
 }
 
 // light walk, not yet at the place of the last piece: the registers `bits` still are those of that place

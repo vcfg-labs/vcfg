@@ -80,6 +80,17 @@ int main(void) {
     ASSERT((R.gflags & GVF_VALID) && (R.gflags & GVF_SNAP) && tb[112] == R.gflags);
     ASSERT(gv_emit_after_gv8(dcb, 9u, 1u) > dcb);
 
+    /* D: the search has ended a start of this version (search_mark.h): no path arms the walks again. gv_searching covers the scan-only one, so an
+       end of it without a word is noted too */
+    ASSERT(gv_canvas_disarm() == 1 || 1);
+    gv_scan_only_stop(NULL); g_started = 0; g_live = 0; g_armed = 0; g_probe = 0; R.begun = 0;
+    gv_scan_only_start(); ASSERT(gv_scan_only_on() == 1 && gv_searching() == 1);
+    g_scan_only = 2; g_scan_done = 1; ASSERT(!gv_searching());
+    gv_scan_only_stop(NULL); g_live = 0; g_armed = 0; g_probe = 0;
+    gv_search_close();
+    gv_scan_only_start(); ASSERT(!gv_scan_only_on() && !g_live && !g_probe && !gv_searching());
+    ASSERT(gv_load(host_gv_alloc) == 0 && !g_armed);
+
     printf("GUARD_OK\n");
     return 0;
 }

@@ -74,6 +74,8 @@ int main(void)
     /* the start without a search dies too: it was not the search, and that crash counts; from then on early ones count, the search goes on, a walk still answers */
     OK(crash(0, 1) == 0 && !strncmp(file, "cleared", 7));
     boot(); OK(!closed && crash(0, 1) == 0); boot(); OK(!closed && crash(1, 1) == 1); boot(); OK(closed);
+    /* a crash in a walk clears nothing, also where no walk should have been: that one counts, and the search stays off */
+    fresh(); boot(); crash(1, 0); boot(); OK(closed && crash(1, 1) == 0 && mark_holds(file, "2.38-beta5") && strncmp(file, "cleared", 7)); boot(); OK(closed);
     /* ... but not a later crash of it */
     fresh(); boot(); crash(0, 1); boot(); OK(crash(0, 0) == 0); boot(); OK(closed);
     /* memory was refused, or the game runs for long, or the search is over: not ours, and no mark stays that would count */
@@ -105,7 +107,8 @@ int main(void)
 BROKEN = [
     ("a walk is no reason", "return in_walk || (searching && early && !refused);", "return searching && early && !refused;"),
     ("refused memory is the search's fault", "(searching && early && !refused)", "(searching && early)"),
-    ("the start without a search clears nothing", 'if (early) sh_put("cleared', 'if (0) sh_put("cleared'),
+    ("the start without a search clears nothing", 'if (early && !walk) sh_put("cleared', 'if (0) sh_put("cleared'),
+    ("a walk clears the mark", "if (early && !walk) sh_put", "if (early) sh_put"),
     ("a closed game counts", "j == SM_VERDICT || j == SM_CLOSED ||", "j == SM_VERDICT ||"),
     ("nobody knows who was in front, and it counts", "b[SM_FRONT_AT] == SM_NOT_KNOWN", "0"),
     ("the first end without a word counts", "return missed ? SH_COUNT : SH_AGAIN;", "return SH_COUNT;"),
@@ -140,8 +143,11 @@ def main() -> int:
     # the mark is there before the first walk, and read before the search can start
     if not MAIN.index("search_mark_io(sceKernelGetProcessTime());") < MAIN.index("            gv_io_tick();\n"):
         bad.append("main.c: a walk may run before its mark is written")
-    if not MAIN.index("gv_probe_load(alloc_gv_dm); gv_cam_load") < MAIN.index(" search_mark_load();") < MAIN.index("camvec_boot();   // CAMPUB"):
+    if not MAIN.index("gv_probe_load(alloc_gv_dm); gv_cam_load") < MAIN.index("g_pro_try)) search_mark_load();") < MAIN.index("camvec_boot();   // CAMPUB"):
         bad.append("main.c: the mark is read at the wrong place")
+    # a classic start walks the same lists: its mark is read before gv_load arms them, and nothing else arms them past gv_search_close
+    if not MAIN.index("!g_pro_cls_off) search_mark_load();") < MAIN.index("!g_pro_try && !g_pro_cls_off) gv_load(alloc_gv_dm);"):
+        bad.append("main.c: a classic start does not read the mark")
     if "    search_wanted(on);\n" not in read("start_wanted.h"):
         bad.append("start_wanted.h: a restart from the menu leaves the mark")
     if '"search-%s.lost"' not in (ROOT / "launcher" / "src" / "main.c").read_text(encoding="utf-8"):

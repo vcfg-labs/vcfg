@@ -122,7 +122,7 @@ static void fs_put(const char *p, const char *t)
     ASSERT(i >= 0 && strlen(t) < sizeof(fs_data[0]));
     fs_used[i] = 1; strcpy(fs_name[i], p); strcpy(fs_data[i], t);
     /* a record of this plugin and search, as gvc_store ends it; fs_raw: the text as it is */
-    if (!fs_raw && !strncmp(t, "gvcache 2\n", 10) && !strstr(t, "\nsearch ")) memcpy(fs_data[i] + strlen(t), "search dev 3\n", 14u);
+    if (!fs_raw && !strncmp(t, "gvcache 2\n", 10) && !strstr(t, "\nsearch ")) memcpy(fs_data[i] + strlen(t), "search dev 4\n", 14u);
 }
 static const char *fs_get(const char *p) { int i = fs_find(p); return i < 0 ? 0 : fs_data[i]; }
 static void fs_reset(void) { memset(fs_used, 0, sizeof(fs_used)); fs_reads = fs_writes = fs_unlinks = 0; }
@@ -413,7 +413,7 @@ int main(void)
         #define HD "gvcache 2\ntitle CUSA08519\nver 01.32\nfails 0\n"
         const char *old[] = { good, HD "vfails 2\nvfttl 3\n", HD "vfails 3\n", HD "ban 08c2610000 3\nban 08c5120000 2\n",
                                      HD "scene 1280\nlast 1\n", HD "vfails 1\nban 08c2610000 3\nlast 1280\n" };
-        static const char *end[] = { "", "search 2.38-beta4 3\n", "search dev 2\n", "search dev 4\n", "search dev 33\n", "search dev 3", "search dev 3\nlast 1280\n" };
+        static const char *end[] = { "", "search 2.38-beta4 3\n", "search dev 3\n", "search dev 5\n", "search dev 43\n", "search dev 4", "search dev 4\nlast 1280\n" };
         static char f[1200]; int n = 0;
         #define FRESH() do { session("CUSA08519", "01.32", 1, 1); g_mvw_gaveup = 0; g_mvw_ndead = 0; g_mvw_dead_gvc = 0; fs_writes = 0; tick(); tick(); } while (0)
         #define NOTHING() (!V.ok && !Z.ok && !GC.v.ok && !GC.z.ok && !GC.fails && !GC.vfails && !GC.vfttl && !GC.nban && !GC.sp && !GC.last && !GC.size && !GC.file && !g_mvw_gaveup && !g_mvw_ndead && !fs_writes)
@@ -476,7 +476,7 @@ def main() -> None:
     # copies with one check less, each caught by part 8
     for what, old, new in (("any file is taken", "    if (!gvc_ours(text)) {", "    if (0) {"),
                            ("the start of the line is enough", "return n > k && text[n - k - 1u] == '\\n' && !memcmp(text + n - k, GVC_STAMP, k);",
-                            "return n > k && strstr(text, \"\\nsearch dev 3\") != NULL;"),
+                            "return n > k && strstr(text, \"\\nsearch dev 4\") != NULL;"),
                            ("a record without the line", 'snprintf(text + k, sizeof(text) - k, "%s", GVC_STAMP) <', 'snprintf(text + k, sizeof(text) - k, "%s", "") <')):
         assert body.count(old) == 1, what
         src.write_text(body.replace(old, new), encoding="utf-8")

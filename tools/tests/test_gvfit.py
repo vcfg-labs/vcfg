@@ -593,7 +593,7 @@ def part_d() -> None:
     assert pt.index("mvinv_tick();") < pt.index("gvf_tick();"), "a failed target generation is dropped before the fit"
     run = re.search(r"if \(cv_mv_pgen != cv_mv_bgen\) \{([^}]*)\}", cl)
     assert run and "cv_mv_bgen = cv_mv_pgen;" in run.group(1) and re.search(r"cv_mv_bad = [^;]*\b0u?;", run.group(1))
-    assert "if (r > 0 && cv_mv_wpstrict) r = canvas_mv_check_k(mst, .5f);" in cl
+    assert "if (r > 0 && (cv_mv_wpstrict & 1u)) r = canvas_mv_check_k(mst, .5f);" in cl
     assert cl.count("gv_mvfg_invalid_gen(cv_mv_pgen);") == len(re.findall(r"\bgv_mvfg_invalid_gen\(", cl)) >= 1
     assert "#define GVF_FREE_FIT 0" in (SRC / "gvfit.c").read_text(encoding="utf-8")
     floats = int(re.search(r"#define GVF_STATS_FLOATS (\d+)u", gh).group(1))

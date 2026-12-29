@@ -19165,6 +19165,13 @@ static void menu_short_press(uint32_t combo, uint64_t held_us, uint64_t now)
 }
 
 // The menu's thread: one read of the pad. What the game gets of it: pad_keep.h.
+static int pad_stick_out(const PadDataRaw *p)   // held out for the game: not while the system or our menu has the pad
+{
+    if (!p->connected || (p->buttons & 0x80000000u) || g_menu_open) return 0;
+    const uint8_t s[4] = { p->lx, p->ly, p->rx, p->ry };
+    for (int i = 0; i < 4; i++) if (s[i] < 0x38 || s[i] > 0xC8) return 1;
+    return 0;
+}
 static void pad_menu_real(const PadDataRaw *latest)
 {
     static uint32_t open_at;   // frames when the menu was opened
@@ -19474,6 +19481,7 @@ static void *pad_poll_thread(void *arg)
             REM_REC(REM_POLL, &st, 1);
             __atomic_store_n(&g_pad_menu_t, sceKernelGetProcessTime(), __ATOMIC_RELEASE);
             xl_pad(st.connected, st.buttons, st.lx, st.ly, st.rx, st.ry);   // x3_least.h: is the game being played?
+            if (pad_stick_out(&st)) gv_stick(look);   // gv.c: the same, for a search that finds nothing
             if (g_menu_open != 2) pad_menu_real(&st);   // 2: the game is being started again (menu_restart.h), no button works anything
         } else if (++errs > 60) {
             lg("pad poll: read error 0x%08x, re-acquiring handle\n", (unsigned)r);
@@ -20325,6 +20333,7 @@ s32 attr_public __attribute__((force_align_arg_pointer)) plugin_load(s32 argc, c
 #ifdef PRODIAG_ENABLED
         g_gv_boot_m8 = m == 8 && !g_bench_enabled;   // pro_res_classic_now re-arms gv for classic with it
 #endif
+        if (m == 8 && !g_bench_enabled && !g_canvas_mode && !g_pro_try && !g_pro_cls_off) search_mark_load();   // a classic start walks the same lists
         if (m == 8 && !g_bench_enabled && !g_canvas_mode && !g_pro_try && !g_pro_cls_off) gv_load(alloc_gv_dm);
         if (m == 8 && (g_canvas_mode || g_pro_try)) vn_fg_hold();   // the search messages wait for the frame-120 decision
         if (m == 8 && (g_canvas_mode || g_pro_try)) { GV_SET_DM_ONLY(); gv_probe_load(alloc_gv_dm); gv_cam_load(alloc_gv_dm); gv_cam_mv_load(); gv_egomo_load(alloc_gv_dm); gv_camcap_load(); gv_camraw_load(); }   // diagnostics / cam_cb / egomo / camcap (dev)

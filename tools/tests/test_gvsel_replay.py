@@ -1187,7 +1187,12 @@ static void run_scan2_review_cases(void) {{
     emit_depth_wh(dcb, &n, Z_SHAD, 2048u, 2048u);
     emit_draws(dcb, &n, 80);
     run_one_scan_dcb(dcb, n, 0);
-    ASSERT(Z.ok == 1 && Z.addr == Z_SHAD && Z.w == 2048u);
+    ASSERT(!Z.ok);   /* a square shadow map is no scene, however alone it is */
+    n = 0;
+    emit_depth_wh(dcb, &n, Z_SHAD, 1920u, 817u);   /* a picture, but none the canvas can read */
+    emit_draws(dcb, &n, 80);
+    run_one_scan_dcb(dcb, n, 0);
+    ASSERT(Z.ok == 1 && Z.addr == Z_SHAD && Z.h != 1080u);
     n = 0;
     emit_depth_wh(dcb, &n, Z_A, 1920u, 1080u);
     emit_draws(dcb, &n, 300);

@@ -1278,6 +1278,39 @@ static void save_settings(App *a)
     for (int i = 0; i < a->ngames; i++) if (a->games[i].installed) a->games[i].opt.changed = 0u;
     vlog("settings saved\n");
 }
+// RETRY: the plugin searches a game for motion vectors again that it has given up on. What it has found stays; the files are one for each scene
+// size (gvcache-<id>.txt, -full, -<pitch>), and the last line, the plugin's stamp, has to stay the last. Returns how many could not be changed.
+static int vectors_ask_again(const char *id)
+{
+    char names[16][64], start[32];
+    int n = 0, left = 0;
+    snprintf(start, sizeof(start), "gvcache-%s", id);
+    DIR *d = opendir(CFGDIR);
+    struct dirent *e;
+    while (d && n < 16 && (e = readdir(d))) {
+        const size_t l = strlen(start), all = strlen(e->d_name);
+        if (all >= sizeof(names[0]) || all < l + 4 || strncmp(e->d_name, start, l) || (e->d_name[l] != '.' && e->d_name[l] != '-') || strcmp(e->d_name + all - 4, ".txt")) continue;
+        snprintf(names[n++], sizeof(names[0]), "%s", e->d_name);
+    }
+    if (d) closedir(d);
+    for (int i = 0; i < n; i++) {
+        char path[128];
+        size_t len = 0, o = 0;
+        snprintf(path, sizeof(path), CFGDIR "/%s", names[i]);
+        char *b = (char *)read_all(path, &len);
+        if (!b) continue;
+        for (size_t p = 0; p < len;) {
+            size_t q = p;
+            while (q < len && b[q] != '\n') q++;
+            if (q < len) q++;
+            if (strncmp(b + p, "none ", 5) && strncmp(b + p, "vfails ", 7) && strncmp(b + p, "vfttl ", 6)) { memmove(b + o, b + p, q - p); o += q - p; }
+            p = q;
+        }
+        if (o < len && write_all(path, b, o) != 0) left++;
+        free(b);
+    }
+    return left;
+}
 // R3: forget the plugin's failure notes of the selected game so it tries again. Settings (config-, tile_) stay. So does what the plugin has
 // found and what works (Render scale, Unlock FPS, the healed start), unless the last start crashed or ended too early: then it may be the reason.
 // A search for a render size that is not over goes on where it was (size_ask_again).
@@ -1308,6 +1341,7 @@ static void do_retry_game(App *a)
     }
     for (int i = 0; i < NOTE_N; i++)
         if ((note_gave_up(i, g->id, path, sizeof(path)) || died) && file_exists(path) && !(!i && size_ask_again(g->id, path, report)) && remove(path) != 0) left++;
+    left += vectors_ask_again(g->id);
     snprintf(path, sizeof(path), CFGDIR "/crash-%s.txt", g->id);
     snprintf(prev, sizeof(prev), CFGDIR "/crash-%s.prev.txt", g->id);
     if (file_exists(path)) { remove(prev); if (rename(path, prev) != 0) left++; }
