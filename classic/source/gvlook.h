@@ -33,6 +33,26 @@ static struct {
     mcache_t mc, fresh;           // what the kernel said about an address: for one walk, for one question
     pm4_frame_t f;
 } g_look;
+static struct { uint64_t buf[4]; volatile uint32_t n, other, shown, none; uint32_t now; } g_look_pair;   // now: this walk is for it
+void gv_look_pair(const uint64_t *bufs, uint32_t n)
+{
+    if (bufs && n <= 4u && !g_look_pair.n) {
+        for (uint32_t i = 0; i < n; i++) g_look_pair.buf[i] = bufs[i];
+        __atomic_store_n(&g_look_pair.n, n, __ATOMIC_RELEASE);
+    } else if (!bufs && g_look_pair.n) __atomic_store_n(&g_look_pair.n, 0u, __ATOMIC_RELEASE);
+}
+uint32_t gv_look_pair_got(void)
+{
+    const uint32_t o = g_look_pair.other, s = g_look_pair.shown, u = g_look_pair.none;
+    return (o < 255u ? o : 255u) | (s < 255u ? s : 255u) << 8 | (u < 255u ? u : 255u) << 16;
+}
+static void look_pair_done(uint32_t drawn, uint32_t me)
+{
+    const int mine = (drawn & me) != 0u, other = (drawn & ~me) != 0u;
+    if (mine == other) { g_look_pair.none++; return; }
+    if (mine) { g_look_pair.shown++; g_look_pair.other = 0u; } else { g_look_pair.other++; g_look_pair.shown = 0u; }
+    g_look_pair.none = 0u;
+}
 
 static int look_readable(const void *p, size_t n, void *u) { (void)u; return mem_okc(&g_look.mc, (uintptr_t)p, n, PROT_CPU_READ); }
 static int look_fresh(const void *p, size_t n, void *u) { (void)u; g_look.fresh.n = 0; return mem_okc(&g_look.fresh, (uintptr_t)p, n, PROT_CPU_READ); }
@@ -52,6 +72,9 @@ static void look_walk(void)
     f->readable = look_readable; f->readable_fresh = look_fresh; f->region_end = look_region_end; f->clock = pm4_clock;
     f->nown = __atomic_load_n(&g_own_looks, __ATOMIC_ACQUIRE) ? __atomic_load_n(&g_nown, __ATOMIC_ACQUIRE) : 0u;
     for (uint32_t i = 0; i < f->nown; i++) f->own[i] = g_own[i];
+    const uint32_t np = f->nown ? 0u : __atomic_load_n(&g_look_pair.n, __ATOMIC_ACQUIRE);
+    for (uint32_t i = 0; i < np; i++) f->own[i] = g_look_pair.buf[i];
+    if ((g_look_pair.now = np) != 0u) f->nown = np;
     f->mode = PM4_SIZES; f->budget_us = GV_LOOK_US << g_look.cut; f->budget_fine = 1; f->max_dwords = 8u << 20;
     pm4_frame_begin(f);           // the registers stay: a game may set some of them once
     pm4_call_begin(f);
@@ -104,7 +127,9 @@ void gv_look_io(uint64_t now, uint32_t every)
         const pm4_frame_t *f = &g_look.f;
         const uint32_t age = __atomic_load_n(&g_look.age, __ATOMIC_ACQUIRE);   // over 0: the end of the walk may have read the next frame but one
         const int full = !f->abort && !g_look.lost;   // half a frame, or one with a list gone, can say yes, not no
-        if (f->nown) {   // every look counts, a whole one of the scene as three, a menu or one that came too late as one: there is always an end
+        if (g_look_pair.now) {
+            if (!age) look_pair_done(f->own_drawn ? f->own_drawn : f->own_cs, g_look.shown < f->nown ? 1u << g_look.shown : 0u);
+        } else if (f->nown) {   // every look counts, a whole one of the scene as three, a menu or one that came too late as one: there is always an end
             const uint32_t me = g_look.shown < f->nown ? 1u << g_look.shown : 0u, left = g_own_looks, cost = age || f->draws < 64u ? 1u : 3u;
             const int read = !age && !(f->own_drawn & ~me) && ((f->own_drawn | f->own_cs) & me) && ((f->own_drawn ? f->own_seen : f->own_read) & ~me);
             uint32_t next = left > cost ? left - cost : 0u;
@@ -125,6 +150,7 @@ void gv_look_io(uint64_t now, uint32_t every)
     }
     const uint32_t left = g_nown && !g_own_read ? g_own_looks : 0u, own = !left ? 0u : g_look.hits ? 3000000u : 3000000u << (GV_OWN_LOOKS - left) / 3u;
     if (own && (!every || own < every)) every = own;
+    if (__atomic_load_n(&g_look_pair.n, __ATOMIC_ACQUIRE) && (!every || every > 1000000u)) every = 1000000u;
     int idle = LOOK_IDLE;
     if (every && now - asked >= every && __atomic_compare_exchange_n(&g_look.st, &idle, LOOK_ASKED, 0, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) asked = now;
 }

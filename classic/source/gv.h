@@ -219,6 +219,10 @@ uint32_t gv_target_scans(void);
 void gv_look_submit(uint32_t count, void *const *dcb, const uint32_t *bytes);
 void gv_look_flip(uint32_t shown);
 void gv_look_io(uint64_t now, uint32_t every);
+// vout_ahead.h: does the list in front of a flip draw the buffer that this flip shows, or another one of the game's n? A look a second as long as
+// bufs is given, NULL ends it. Got: looks in a row that saw another one | the shown one << 8 | could not say, since the last that could << 16
+void gv_look_pair(const uint64_t *bufs, uint32_t n);
+uint32_t gv_look_pair_got(void);
 // main.c's measured GPU timestamp rate (ticks per second), for the GPU budget watchdog
 void gv_set_gpu_rate(double ticks_per_s);
 // shader code / RSRC of the new passes (from shaders.h, set by main.c)

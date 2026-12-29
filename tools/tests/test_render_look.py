@@ -385,7 +385,7 @@ for ok, what in (
     ("gv_look_io(sceKernelGetProcessTime(), ua_looking(rm_looking()));" in MAIN and "gv_look_" not in MAIN.replace("gv_look_io(", "").replace("gv_look_submit(count, dcb, dcbSz);", "").replace("gv_look_flip(index);", "").replace("gv_look_flip((uint32_t)index);", ""), "one place asks"),
     # the search and its vectors: not a word about them, no lock
     (not re.search(r"\b(g_scan\w*|g_search\w*|g_live|g_probe|g_lock\w*|g_mcw|g_mcc|P|V|Z|S|R|gvc_\w+|gvs_\w+|mv_\w+|\w*[mM]utex\w*)\b", code), "the look knows nothing of the search"),
-    (sorted(set(re.findall(r"\bg_\w+", code))) == ["g_look", "g_main_h", "g_main_w", "g_nown", "g_own", "g_own_looks", "g_own_read"], "its only globals")   # g_own..: the question of upscale.h, answered here where no search runs,
+    (sorted(set(re.findall(r"\bg_\w+", code))) == ["g_look", "g_look_pair", "g_main_h", "g_main_w", "g_nown", "g_own", "g_own_looks", "g_own_read"], "its only globals")   # g_own..: the question of upscale.h, answered here where no search runs,
 ):
     if not ok:
         print("FAIL:", what)
