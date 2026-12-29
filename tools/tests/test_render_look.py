@@ -101,10 +101,10 @@ typedef struct { struct { uintptr_t s, e; int32_t prot; } e[GV_MC_MAX]; uint32_t
 static uint64_t g_own[16]; static volatile uint32_t g_nown, g_own_read, g_own_looks;
 #define GV_OWN_LOOKS 18u
 /* velfind.h: not here */
-#define VF_ON 0
 static struct { uint32_t seq; } g_vf;
 static void vf_look(const pm4_frame_t *f, uint32_t n, uint32_t seq, int whole) { (void)f; (void)n; (void)seq; (void)whole; }
 static uint32_t vf_io(uint64_t now) { (void)now; return 0; }
+static void vf_submit(uint32_t n, void *const *d, const uint32_t *z) { (void)n; (void)d; (void)z; }
 static int mem_okc(mcache_t *c, uintptr_t a, size_t n, int need);
 static int g_go_on; static void gv_look_flip(uint32_t shown);   /* so many frames of the game go by during a walk */
 static uint64_t pm4_clock(void *u) { (void)u; for (; g_go_on; g_go_on--) gv_look_flip(0); return g_now += (uint64_t)g_cost; }

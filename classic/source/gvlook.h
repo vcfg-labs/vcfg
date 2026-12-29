@@ -82,7 +82,7 @@ static void look_walk(void)
     const uint32_t np = f->nown ? 0u : __atomic_load_n(&g_look_pair.n, __ATOMIC_ACQUIRE);
     for (uint32_t i = 0; i < np; i++) f->own[i] = g_look_pair.buf[i];
     if ((g_look_pair.now = np) != 0u) f->nown = np;
-    f->uv_on = VF_ON;             // velfind.h
+    f->uv_on = 1;                 // velfind.h
     f->mode = PM4_SIZES; f->budget_us = GV_LOOK_US << g_look.cut; f->budget_fine = 1; f->max_dwords = 8u << 20;
     pm4_frame_begin(f);           // the registers stay: a game may set some of them once
     pm4_call_begin(f);
@@ -95,6 +95,7 @@ static void look_walk(void)
 // every submit of the game, before the driver has it
 void gv_look_submit(uint32_t count, void *const *dcb, const uint32_t *bytes)
 {
+    vf_submit(count, dcb, bytes); // velfind.h: also the calls gv_rewrite does not see
     if (__atomic_load_n(&g_look.st, __ATOMIC_ACQUIRE) == LOOK_OPEN && dcb && bytes) {
         __atomic_fetch_add(&g_look.busy, 1u, __ATOMIC_SEQ_CST);
         uint32_t at = __atomic_fetch_add(&g_look.n, count, __ATOMIC_ACQ_REL);

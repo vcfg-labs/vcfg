@@ -582,6 +582,10 @@ static uint64_t g_taa_depth = 0;                        // depthfix: depth the l
 // command list says when (pm4_whole): overwritten only before that pass, it is whole when the canvas runs and becomes such
 // a candidate too (mv_cand_t.whole); overwritten behind it, it needs a copy right after the pass, which there is not: a line.
 #define V4_TAA      3u                                  // mv_cand_t.taa of such a candidate
+// (4) velfind.h: a 16_16 UINT / SINT target of a depth pass, placed anew in every frame. V.addr and mv_cand_t.base hold a name instead of the
+// address, the same in every start (the slot and the number type are in it); gv_mvfg_target asks g_uv_now where it lies in the frame at hand
+#define UV_TAA      4u
+static uint64_t (*g_uv_now)(void) = NULL;               // 0 = the pass is not in this frame
 #define V4_DEAD_US  120000000u                          // every decode failed: not picked again for so long (addresses move here)
 #define V4_CACHED   3u                                  // scans without a candidate before a title with stored 16_16 vectors gets a light walk
 static int g_heavy = 1;
@@ -2348,7 +2352,6 @@ uint32_t gv_rewrite(uint32_t count, void *dcb[], uint32_t *dcbSz, void *ccb[], u
                     void **od, uint32_t *os, void **oc, uint32_t *ocs, int is_flip)
 {
     vcfg_probe_selftest_submit();   // dev builds: the probe-guard self-test, once, on this (the game's submit) thread
-    vf_submit(count, dcb, dcbSz);
     if (!__atomic_load_n(&g_search_locked, __ATOMIC_RELAXED) && count && dcb && dcbSz) {
         prof_submit(count, dcb, dcbSz);   // profile: (pointer, size) per entry, statistics
         evp_submit(count, dcb, dcbSz);    // evidence pack, part A rounds only (one flag test otherwise)
@@ -3377,7 +3380,7 @@ static int v4_trial(void)
 {
     if (!V.ok || !V.wide || V.seeded || __atomic_load_n(&V.id, __ATOMIC_ACQUIRE)) return 0;
     for (int k = 0; k < g_mvc_n; k++) if (g_mvc[k].base == V.addr && g_mvc[k].whole) return 1;
-    return V.d.fmt == 12u;
+    return V.d.fmt == 12u || uv_is(V.addr);
 }
 // the ALIASED target the temporal pass of this scan reads: is it whole when the canvas runs? For mv_collect
 static void whole_scan(const pm4_frame_t *f)
@@ -3447,7 +3450,7 @@ static void v4_scan(pm4_frame_t *f)
 }
 static int mv_score(const mv_cand_t *c)
 {
-    if (c->taa == V4_TAA) return GVW_MIN_SCORE;
+    if (c->taa == V4_TAA || c->taa == UV_TAA) return GVW_MIN_SCORE;
     uint32_t sw, sh;
     scene_size(&sw, &sh);
     int s = c->d.num == 7 ? 30 : c->d.num == 1 ? 20 : c->d.num == 0 ? 15 : 0;
@@ -3473,7 +3476,7 @@ static void mv_collect(const pm4_frame_t *f)
                     && g_scan_rs.result <= 1
 #endif
                     ;
-    if (full_scan && V.ok && __atomic_load_n(&V.id, __ATOMIC_ACQUIRE)) {
+    if (full_scan && V.ok && !uv_is(V.addr) && __atomic_load_n(&V.id, __ATOMIC_ACQUIRE)) {
         // identity: the same address with another descriptor is a different surface at once; an address absent from
         // the frame needs two complete game scans in a row. Another 2-channel target in the frame is no evidence about
         // this one (review: one frame with an unrelated 16_16 target revoked the identification after a single scan)
@@ -3585,7 +3588,7 @@ static void mv_collect(const pm4_frame_t *f)
 // ---- gv_wide: IO thread (mvfg_pick when the standard gate found nothing, gv_mvfg_invalid of a wide target)
 // a candidate that was refused out of hand before scan_heavy: below every other one, whatever its score, and a trial that
 // ends nothing (v4_failed)
-static int mvc_weak(const mv_cand_t *c) { return c->taa == V4_TAA || c->whole; }
+static int mvc_weak(const mv_cand_t *c) { return c->taa == V4_TAA || c->taa == UV_TAA || c->whole; }
 static int mvc_rank(const mv_cand_t *c) { return mvc_weak(c) ? c->score - 100000 : c->score; }
 // a four-channel target seen before under another address: the decode proven there is tried first (and proven again)
 static int v4_known_first(uint32_t num, uint32_t w, uint32_t h, gvw_dec_t *o, int n, int max)
@@ -3779,6 +3782,7 @@ static int mvw_all_banned_retry_tick(void)
 }
 // a weak candidate (mvc_weak) whose every decode failed: out of the list, and nothing else ends with it (no give-up, no ban in
 // gvcache). After a static scene it may come back with the next scan
+static uint32_t g_uv_fails = 0;
 static void v4_failed(int k, uint64_t now)
 {
     uint64_t base = g_mvc[k].base;
@@ -3786,7 +3790,8 @@ static void v4_failed(int k, uint64_t now)
     int moved = mvw_mov_ok(base, &mov);
     for (uint32_t i = 1; i < 4u; i++) if (g_v4_dead[i].until < g_v4_dead[j].until) j = i;
     if (moved) { g_v4_dead[j].base = base; g_v4_dead[j].until = now + V4_DEAD_US; }
-    lg("GVW %010llx: every decode of the %s target failed (%u moving frames): %s\n", (unsigned long long)base, g_mvc[k].whole ? "once aliased" : "four-channel", mov,
+    if (moved && uv_is(base) && ++g_uv_fails >= 2u) g_v4_dead[j].until = ~0ull;   // it goes in front of others (mvfg_pick_wide): twice is enough
+    lg("GVW %010llx: every decode of the %s target failed (%u moving frames): %s\n", (unsigned long long)base, g_mvc[k].whole ? "once aliased" : g_mvc[k].taa == UV_TAA ? "integer" : "four-channel", mov,
        moved ? "not the vectors, set aside for 120 s" : "a static scene, the next scan may take it again");
     gvw_note("V4 DONE %010llx: every decode failed (%u moving frames)\n", (unsigned long long)base, mov);
     v4_forget(k);
@@ -3826,6 +3831,10 @@ static int mvfg_pick_wide(uint64_t now)
             if (c->wdraws || mvc_weak(c)) { if (b < 0 || mvc_rank(c) > mvc_rank(&g_mvc[b])) b = k; }
             else if (u < 0 || c->score > g_mvc[u].score) u = k;
         }
+        // one of velfind.h has its turn behind the two likeliest decodes of any other candidate: its own have to be proven as strictly as ever,
+        // and all fifteen of a wrong candidate took minutes (CUSA08609)
+        if (b >= 0 && !mvc_weak(&g_mvc[b]) && mvw_hyp(g_mvc[b].base) >= 2)
+            for (int k = 0; k < g_mvc_n; k++) if (g_mvc[k].taa == UV_TAA && g_mvc[k].wdraws && !mvw_banned(g_mvc[k].base, now)) b = k;
         if (b < 0 && u < 0 && paused) {   // every candidate left is only paused: the next round
             for (int i = 0; i < MVFG_BAN_N; i++)
                 if (g_mvban[i].soft) { g_mvban[i].base = 0; g_mvban[i].until = 0; g_mvban[i].soft = 0; }
@@ -3899,7 +3908,7 @@ static int mvfg_pick_wide(uint64_t now)
             int other = 0;   // another eligible candidate (known writer, or writer unknown with its own rules)?
             for (int k = 0; k < g_mvc_n && !other; k++) {
                 const mv_cand_t *o = &g_mvc[k];
-                if (o->base == c->base || mvc_weak(o) || mvw_dead(o->base)) continue;
+                if (o->base == c->base || (mvc_weak(o) && o->taa != UV_TAA) || mvw_dead(o->base)) continue;
                 int r = g_gvwide_ext ? gvw_eligible_ext(o->d.depth, o->d.fmt, o->d.num, o->w, o->h, o->flags, o->score, sw, sh, (int)o->taa)
                                      : gvw_eligible(o->d.depth, o->d.fmt, o->d.num, o->w, o->h, o->flags, o->score, sw, sh);
                 if (r == GVW_OK && !o->wdraws && !(g_taa_boost && o->taa)) r = gvw_unknown_ok(o->d.fmt, o->d.num, o->w, o->h, o->flags, (int)o->late, sw, sh);
@@ -4257,7 +4266,7 @@ static void gvf_tick(void)
     else if (g_mvw_gaveup) gvf_skip(6u);
     if (!(g0 & 1u) && g0 == g_gvf_box.gen && V.ok && V.wide && !V.seeded && !g_mvw_gaveup) {
         if (V.addr != g_gvf_addr || V.d.num != g_gvf_num) {
-            if (g_gvwide_ext) gvfit_init_sz(&g_gvf, V.d.fmt, V.d.num, V.w, V.h, g_dw, g_dh);
+            if (g_gvwide_ext) gvfit_init_sz(&g_gvf, V.d.fmt, V.d.num == 4u || V.d.num == 5u ? V.d.num - 4u : V.d.num, V.w, V.h, g_dw, g_dh);
             else gvfit_init(&g_gvf, V.d.num, g_dw, g_dh);
             g_gvf_addr = V.addr; g_gvf_num = V.d.num; g_gvf_seen = 0; g_gvf_inf_log = 0;
             memset(g_gvf_why, 0, sizeof(g_gvf_why)); g_gvf_state_n = 0;
@@ -5485,6 +5494,7 @@ static int gvc_ent_ok(const gvc_ent_t *e, int depth)
             ok = g_gvwide_ext ? gvw_target_ok_ext(0, e->fmt, e->num, e->w, e->h, e->pitch, e->alloch, 1920u / k, 1080u / k)
                               : gvw_target_ok(0, e->fmt, e->num, e->w, e->h, e->pitch, e->alloch, 1920u / k, 1080u / k);
         if (!ok) return 0;
+        if (uv_is(e->addr) != (e->fmt == 5u && (e->num == 4u || e->num == 5u))) return 0;
         return e->tile <= 31u && e->addr && !(e->addr & 0xFFu) && e->addr < (1ull << 44);
     }
     if (depth) {
@@ -5880,7 +5890,7 @@ static void gvc_seed_v(void)
         mvw_reset_cand(GC.v.addr);
 #endif
         __atomic_add_fetch(&V.gen, 1u, __ATOMIC_ACQ_REL);
-        V.d = d; V.addr = GC.v.addr; V.w = GC.v.w; V.h = GC.v.h; V.scale = 1.0f; V.wide = 1; V.weak = GC.v.weak || GC.v.fmt == 12u; V.hyp = 0; V.nhyp = 1;
+        V.d = d; V.addr = GC.v.addr; V.w = GC.v.w; V.h = GC.v.h; V.scale = 1.0f; V.wide = 1; V.weak = GC.v.weak || GC.v.fmt == 12u || uv_is(GC.v.addr); V.hyp = 0; V.nhyp = 1;
         memset(&V.dec, 0, sizeof(V.dec));
         V.dec.ax = GC.v.dx[0]; V.dec.ay = GC.v.dx[1]; V.dec.bx = GC.v.dx[2]; V.dec.by = GC.v.dx[3];
         memcpy(V.dec.name, GC.v.dname, sizeof(V.dec.name) - 1u);
@@ -7548,6 +7558,7 @@ static int mvw_target(uint32_t t[8], uint64_t *addr, uint32_t *bytes, uint32_t *
     int tok = g_gvwide_ext ? gvw_target_ok_ext(d.depth, d.fmt, d.num, w, h, d.pitch, d.alloc_h, sw, sh)
                            : gvw_target_ok(d.depth, d.fmt, d.num, w, h, d.pitch, d.alloc_h, sw, sh);
     if (!tok) return 0;
+    if (uv_is(a) && !(a = g_uv_now ? g_uv_now() : 0u)) return 0;
     uint32_t bpp = g_gvwide_ext ? gvw_bpp_ext(d.fmt, d.num) : gvw_bpp(d.fmt, d.num);
     uint64_t size = (uint64_t)d.pitch * d.alloc_h * bpp;   // mv32 / rgba16: 8 bytes for 32_32 or 16_16_16_16
     if (__atomic_load_n(&V.mem_addr, __ATOMIC_RELAXED) != a || ++V.mem_frames >= 60u) {
@@ -7560,6 +7571,7 @@ static int mvw_target(uint32_t t[8], uint64_t *addr, uint32_t *bytes, uint32_t *
         if (V.seeded) __atomic_or_fetch(&g_gvc_req, GVC_REQ_V_UNREADABLE, __ATOMIC_ACQ_REL);   // gvcache: unseed
         return 0;
     }
+    if (d.num == 4u || d.num == 5u) d.num -= 4u;   // the same bits as UNORM / SNORM: image_load gives floats (gvw_hyps knows)
     if (!mk_t_target(t, a, &d, w, h)) return 0;
     *addr = a; *bytes = (uint32_t)size; *gen = g0; *scale = 1.0f;
     g_mvw_dec[0] = dec->ax; g_mvw_dec[1] = dec->ay; g_mvw_dec[2] = dec->bx; g_mvw_dec[3] = dec->by;
@@ -7854,6 +7866,7 @@ int gv_canvas_disarm(void)
 // CAMNET-b Z2: a VideoOut flip that ends without gv_frame_end (FG skipped this frame): the follow's list is spent too
 void gv_cam_mv_flip(void)
 {
+    vf_frame_end();
     if (g_camcap || g_camrun) camcap_skip();
     if (g_camraw) camraw_skip();
     if (CF_RUN()) camfol_frame_end();

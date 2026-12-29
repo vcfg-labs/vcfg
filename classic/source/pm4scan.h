@@ -249,6 +249,9 @@ typedef struct {
     uint32_t rd_ps, rd_cs, rd_last;              // passes over the screen and dispatches that bind it, the draw count at the last one
     uint64_t cs; uint32_t cs_draw;               // the first dispatch behind `last` that binds another texture in its memory (it may write it)
 } pm4_uv_t;
+// what gv.c calls such a target instead of by its address, which is another one in the next frame: no address of a game is that high
+#define UV_NAME(slot, num) (0xE0000000000ull | (uint64_t)(num) << 12 | (uint64_t)(slot) << 8)
+static inline int uv_is(uint64_t a) { return a >> 20 == 0xE00000u; }
 typedef struct {
     // ---- configuration (set before pm4_frame_begin) ----
     uint32_t mode;              // PM4_FULL | PM4_TRACK

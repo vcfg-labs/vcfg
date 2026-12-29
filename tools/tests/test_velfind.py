@@ -5,9 +5,11 @@ A. pm4_find_cb on small lists: the register write alone, split over packets, in 
    and looping lists; the time limit
 B. pm4_uv_t on a small frame: the target of a pass with depth, not one without; overwritten behind its last draw by a colour target, a depth target, a
    DMA; written before it; drawn again behind the other one; a dispatch that binds a texture in its memory; read
-C. the real velfind.h: the address of every frame over two layouts, the list first that had it the last time, a frame without it, lists that come and go
+C. the whole gv.c: a look makes the target a candidate behind every other one, under a name; the canvas gets the address of the frame at hand, over two
+   layouts, and nothing in a frame without the pass; its decode; one that is overwritten is none; gvcache keeps it and the next start has it at once; it
+   stays while scans do not see its name, and goes when three looks do not show it; when every decode has failed the search goes on
 D. recorded lists, when VCFG_ATLAS_DUMP names the folder with their .npz files (needs numpy): found in every capture that holds the pass
-Broken copies of the source fail A to C."""
+Broken copies of pm4scan.c fail A or B."""
 import json
 import os
 import pathlib
@@ -126,52 +128,6 @@ static void part_b(void)
         OK((u->cs != 0) == (kind == CS)); OK(u->rd_cs == (kind == READ));
     }
 }
-/* ---- part C: the real velfind.h */
-#define VF_ON 1
-typedef struct { uint32_t n; } mcache_t;
-static int mem_okc(mcache_t *c, uintptr_t a, size_t n, int32_t need) { (void)c; (void)need; return rd((const void *)a, n, NULL); }
-#define PROT_CPU_READ 1
-static uint64_t pm4_clock(void *u) { return clk(u); }
-static volatile uintptr_t g_walk_sp;
-static char out[1 << 16];
-static void lg(const char *fmt, ...) { va_list a; va_start(a, fmt); size_t n = strlen(out); vsnprintf(out + n, sizeof(out) - n, fmt, a); va_end(a); }
-#include "velfind.h"
-static void look(int kind, uint64_t uv, int whole)
-{
-    static pm4_frame_t f;
-    frame(kind, uv);
-    f.mode = PM4_SIZES; f.uv_on = 1; f.readable = rd; f.readable_fresh = rd; f.clock = clk; f.budget_us = 1000000u; f.max_dwords = 8u << 20;
-    pm4_frame_begin(&f); pm4_call_begin(&f); pm4_walk_entry(&f, m, at, 0);
-    out[0] = 0; vf_look(&f, 1, g_vf.seq, whole);
-}
-static void part_c(void)
-{
-    void *l[6]; uint32_t z[6];
-    vf_frame_end(); OK(!g_vf.seq);
-    look(PLAIN, UV0, 1); OK(strstr(out, "VELUINT look 1: 08da3b0000 16_16 UINT 1742x980 pitch 1792 rows 1024") && strstr(out, "| whole: no draw") && strstr(out, "VELFIND the lists of every frame"));
-    OK(g_vf.on && g_vf.k.slot == 3);
-    look(COLOUR, UV0, 1); OK(strstr(out, "overwritten by colour target 8_8_8_8 UNORM 1742x980 at 08da4b0000") && strstr(out, "at draw 22 of 24"));
-    look(PLAIN, UV0, 0); OK(strstr(out, "NOT KNOWN"));
-    look(CS, UV0, 1); OK(strstr(out, "it may write there"));
-    /* 200 frames of six lists, the pass in the fourth, later in the third; two layouts */
-    for (int i = 0; i < 200; i++) {
-        const uint64_t uv = i % 7 < 4 ? UV0 : UV1;
-        at = 0;
-        const int has = i < 100 ? 3 : 2;
-        for (int k = 0; k < 6; k++) { l[k] = m + at; uint32_t s = at; for (int q = 0; q < 200; q++) nop(20); if (k == has && i != 50) cb(3, uv, 5, 4); nop(9); z[k] = (at - s) * 4u; }
-        vf_submit(4, l, z); vf_submit(2, l + 4, z + 4);
-        vf_frame_end();
-        OK(g_vf.base[g_vf.seq % VF_RING] == (i == 50 ? 0 : uv)); OK(!g_vf.dq.n && !g_walk_sp);
-    }
-    OK(g_vf.frames == 200 && g_vf.found == 199 && g_vf.first >= 197 && g_vf.nset == 2 && g_vf.dw < 200u * 6000u);
-    out[0] = 0; OK(vf_io(20000000u) == VF_LOOK); printf("%s", out);
-    OK(strstr(out, "VELFIND 200 frames: found in 199") && strstr(out, "a=08da3b0000") && strstr(out, "b=08da5f0000"));
-    /* the look and the search of one frame agree */
-    look(PLAIN, UV1, 1); OK(strstr(out, "the search of that frame: 08da5f0000, the same") || strstr(out, "ANOTHER"));
-    /* frames that never end */
-    for (int i = 0; i < 100; i++) vf_submit(6, l, z);
-    OK(g_vf.full && g_vf.dq.n);
-}
 int main(int argc, char **argv)
 {
     if (argc > 1) {   /* part D: list files, each: address, dwords, words */
@@ -183,11 +139,153 @@ int main(int argc, char **argv)
         if (hit) printf("%010llx in list %d behind %u dwords\n", (unsigned long long)k.base, hit, k.dw); else printf("none\n");
         return 0;
     }
-    part_a(); part_b(); part_c();
+    part_a(); part_b();
     printf("%s\n", bad ? "FAIL" : "ok");
     return bad != 0;
 }
 """
+
+GV_MAIN = r"""
+#define PITCH 1792u
+#define ROWS  1024u
+#define UV0 0x8da3b0000ull
+#define UV1 0x8da5f0000ull
+static uint32_t xm[1 << 17], xn;
+static void x_ctx(uint32_t r, const uint32_t *v, uint32_t n) { xm[xn++] = 3u << 30 | n << 16 | 0x69u << 8; xm[xn++] = r; for (uint32_t i = 0; i < n; i++) xm[xn++] = v[i]; }
+static void x_nop(uint32_t n) { xm[xn++] = 3u << 30 | (n - 1u) << 16 | 0x10u << 8; for (uint32_t i = 0; i < n; i++) xm[xn++] = 0; }
+static uint32_t g_num = 4u;
+// the lists of a frame, six in two calls, the pass in list `in` (6: in none)
+static void lists(uint64_t uv, int in)
+{
+    void *l[6]; uint32_t z[6];
+    xn = 0;
+    for (int k = 0; k < 6; k++) {
+        l[k] = xm + xn; const uint32_t s = xn;
+        for (int q = 0; q < 200; q++) x_nop(20);
+        if (k == in) { const uint32_t v[14] = { (uint32_t)(uv >> 8), 0xDF0000u | (PITCH / 8u - 1u), PITCH * ROWS / 64u - 1u, 0, 5u << 2 | g_num << 8, 14u }; x_ctx(0x345u, v, 14); }
+        x_nop(9);
+        z[k] = (xn - s) * 4u;
+    }
+    vf_submit(4, l, z); vf_submit(2, l + 4, z + 4);
+}
+static pm4_frame_t g_lf;
+static const pm4_uv_t *look(uint32_t draws, int has, int over, int whole)
+{
+    memset(&g_lf, 0, sizeof(g_lf));
+    g_lf.draws = draws; g_lf.nuv = (uint32_t)has;
+    pm4_uv_t *u = &g_lf.uv[0];
+    u->base = UV0; u->size = (uint64_t)PITCH * ROWS * 4u; u->d.fmt = 5; u->d.num = g_num; u->d.pitch = PITCH; u->d.alloc_h = ROWS; u->d.tile = 14; u->w = 1742; u->h = 980;
+    u->slot = 3; u->ncol = 4; u->cb_pitch = 0xDF0000u | (PITCH / 8u - 1u); u->cb_slice = PITCH * ROWS / 64u - 1u; u->draws = 142; u->last = 900; u->rd_ps = 2;
+    if (over) { u->by = UV0 + 0x100000; u->by_size = 0x700000; u->by_kind = 10; u->by_draw = 1000; }
+    g_now += 100000u;
+    vf_look(&g_lf, 6, g_vf.seq, whole);
+    (void)vf_io(g_now);
+    return u;
+}
+static void fresh(const char *t) { memset(&g_vf, 0, sizeof(g_vf)); g_uv_now = NULL; memset(g_v4_dead, 0, sizeof(g_v4_dead)); start(t); g_host_lo1 = (uintptr_t)xm; g_host_hi1 = (uintptr_t)xm + sizeof(xm); }
+static void scene(int other)   // a complete scan of a scene of 1742x980 without vectors; other: a 16_16 FLOAT target is there too
+{
+    frame_new(900u, 40u);
+    row_t z = Row(0x0a00000000ull, 1, 3, 7, 1742u, 980u, PITCH, ROWS, 300u, PM4RT_SAMPLED), c = Row(0x0a04000000ull, 0, 12, 7, 1742u, 980u, PITCH, ROWS, 300u, PM4RT_SAMPLED),
+          v = Row(0x0a08000000ull, 0, 5, 7, 1742u, 980u, PITCH, ROWS, 300u, PM4RT_SAMPLED);
+    one_row(&z, 940u); one_row(&c, 940u); if (other) one_row(&v, 940u);
+    scan_done();
+}
+static int target(uint64_t *a, uint32_t t[8], float d[4]) { uint32_t b, g; float s; return gv_mvfg_target(t, a, &b, &g, &s) && gv_mvfg_wide(d) && b == PITCH * ROWS * 4u; }
+int main(int argc, char **argv)
+{
+    uint64_t a; uint32_t t[8]; float d[4];
+    snprintf(g_bb_dir, sizeof(g_bb_dir), "%s", argv[1]);
+    memset(g_keep_p, 0, sizeof(g_keep_p));
+    // overwritten, not read to the end, or a menu: no candidate
+    fresh("CUSA00001\n"); scene(0);
+    look(2200, 1, 1, 1); look(2200, 1, 0, 0); look(90, 1, 0, 1); ASSERT(!V.ok && !g_mvc_n && log_seen("overwritten by colour target 8_8_8_8 UNORM"));
+    // whole: a candidate, weak, and nothing for the canvas before the lists of a frame are known
+    look(2200, 1, 0, 1);
+    ASSERT(V.ok && V.wide && V.weak && V.addr == UV_NAME(3u, 4u) && V.w == 1742u && V.h == 980u && !strcmp(V.dec.name, "i-uv") && v4_trial() && g_vf.on);
+    ASSERT(!target(&a, t, d));
+    uint32_t gen = V.gen;
+    for (int i = 0; i < 200; i++) {
+        const uint64_t uv = i % 7 < 4 ? UV0 : UV1;
+        const int in = i == 50 ? 6 : i < 100 ? 3 : 2;
+        lists(uv, in);
+        const int got = target(&a, t, d);
+        ASSERT(got == (in != 6));
+        if (got) {
+            ASSERT(a == uv && t[0] == (uint32_t)(uv >> 8) && ((t[1] >> 20) & 63u) == 5u && ((t[1] >> 26) & 15u) == 0u && (t[2] & 0x3FFFu) == 1741u && ((t[2] >> 14) & 0x3FFFu) == 979u &&
+                   (t[4] >> 13) == PITCH - 1u && gv_mvfg_wide_strict() == 2);
+            ASSERT(target(&a, t, d) && a == uv);
+        }
+        if (i % 3 == 0) { gv_frame_end(); ASSERT(target(&a, t, d) == got && (!got || a == uv)); }   // built behind the end of the frame (vout_ahead)
+        else gv_frame_end();
+        ASSERT(!g_vf.n && !g_walk_sp && g_vf.base[g_vf.seq % VF_RING] == (got ? uv : 0u));
+    }
+    ASSERT(g_vf.frames == 200u && g_vf.found == 199u && g_vf.first >= 197u && g_vf.nset == 2u && g_vf.dw < 200u * 6000u && V.gen == gen);
+    log_clear(); g_now += 200000000u; (void)vf_io(g_now);
+    printf("%s", strstr(g_log, "VELFIND 200"));
+    ASSERT(log_seen("found in 199") && log_seen("a=08da3b0000") && log_seen("b=08da5f0000"));
+    ASSERT(log_seen("USED in"));
+    // the next frame has begun: neither its address, before its pass is there, nor the old one
+    { void *l[1] = { xm }; uint32_t z[1] = { 21u * 4u }; lists(UV0, 3); ASSERT(target(&a, t, d) && a == UV0); gv_frame_end(); vf_submit(1, l, z); ASSERT(!target(&a, t, d)); gv_frame_end(); }
+    // a frame that ends without gv_frame_end (no generation in it) leaves nothing behind
+    lists(UV0, 3); gv_cam_mv_flip(); lists(UV1, 6); ASSERT(!target(&a, t, d)); gv_frame_end();
+    // more lists than fit: not known, so not used; the next frame is
+    for (int i = 0; i < 50; i++) lists(UV0, i ? 6 : 3);
+    ASSERT(g_vf.lost && !target(&a, t, d)); gv_frame_end(); ASSERT(g_vf.full == 1u);
+    lists(UV1, 3); ASSERT(target(&a, t, d) && a == UV1); gv_frame_end();
+    // the decode: 32767 stands still, 65535 is one picture to the previous one
+    #define DEC(k, raw) (d[k] * ((raw) / 65535.f) + d[k + 2])
+    lists(UV0, 3); ASSERT(target(&a, t, d));
+    ASSERT(DEC(0, 32767.f) > -.001f && DEC(0, 32767.f) < .001f && DEC(1, 32767.f) > -.001f && DEC(1, 32767.f) < .001f);
+    ASSERT(DEC(0, 65535.f) > 1919.9f && DEC(0, 65535.f) < 1920.1f && DEC(1, 32768.f) > .032f && DEC(1, 32768.f) < .034f);
+    // proven by the canvas: stored, and it stays although no scan ever names it
+    goods();
+    for (int i = 0; i < 40; i++) gv_mvfg_good();
+    V.id = 1; gen = V.gen;
+    for (int i = 0; i < 4; i++) scene(0);
+    ASSERT(V.ok && V.gen == gen && has(GMAIN, "mv e0000004300 fmt 5 num 4 w 1742 h 980 pitch 1792 alloch 1024 tile 14") && has(GMAIN, " weak 1"));
+    for (int i = 0; i < 5; i++) look(2200, 0, 0, 0);
+    look(2200, 0, 0, 1); look(2200, 0, 0, 1); look(2200, 1, 0, 1); look(2200, 0, 0, 1); look(2200, 0, 0, 1);
+    ASSERT(V.ok && V.gen == gen);                                        // two looks in a row without it
+    look(2200, 0, 0, 1); ASSERT(!V.ok && !V.id && log_seen("in none of the last three looks"));
+    // the next start has it before any look
+    {
+        char keep[1024]; snprintf(keep, sizeof(keep), "%s", text_of(GMAIN));
+        strcpy(g_keep_p[0], GMAIN); strcpy(g_keep_t[0], keep);
+        fresh("CUSA00001\n"); memset(g_keep_p, 0, sizeof(g_keep_p));
+        idle(); (void)vf_io(g_now);
+        ASSERT(V.ok && V.seeded && V.weak && V.addr == UV_NAME(3u, 4u) && g_vf.on && g_vf.k.slot == 3u && g_vf.k.num == 4u);
+        lists(UV1, 2); ASSERT(target(&a, t, d) && a == UV1);
+        // the record of an address that is no name of this kind, or of a name with another format, is none
+        char *q = strstr(keep, "mv e0000004300"); memcpy(q, "mv 08da3b0000 ", 14);
+        strcpy(g_keep_p[0], GMAIN); strcpy(g_keep_t[0], keep); fresh("CUSA00001\n"); memset(g_keep_p, 0, sizeof(g_keep_p));
+        idle(); ASSERT(!V.ok);
+    }
+    // any other candidate is tried before it
+    fresh("CUSA00001\n"); scene(1); ASSERT(V.ok && V.addr == 0x0a08000000ull);
+    look(2200, 1, 0, 1); ASSERT(V.ok && V.addr == 0x0a08000000ull && g_mvc_n == 2);
+    // two decodes of the other one fail: this one has its turn; all of this one fail: back to the third of the other. The search does not end
+    #define FAIL_ONE() do { g_mv_why = 1u | 0x8000u | 600u << 16; gv_mvfg_invalid_gen(V.gen); g_now += 1000u; gv_io_tick(); g_scan_state = 0; } while (0)
+    int first = 0;
+    for (; first < 40 && V.ok && V.addr != UV_NAME(3u, 4u); first++) FAIL_ONE();
+    ASSERT(first == 2 && V.ok && V.addr == UV_NAME(3u, 4u) && !g_mvw_gaveup);
+    int n = 0; char seen[200] = "";
+    for (; n < 40 && V.ok && V.addr == UV_NAME(3u, 4u); n++) { strcat(seen, " "); strcat(seen, V.dec.name); FAIL_ONE(); }
+    printf("decodes:%s\n", seen);
+    ASSERT(n == 6 && !g_mvw_gaveup && !g_mv_done);
+    ASSERT(V.ok && V.addr == 0x0a08000000ull && V.hyp == 2);
+    look(2200, 1, 0, 1); FAIL_ONE(); ASSERT(V.addr == 0x0a08000000ull && V.hyp == 3);     // set aside for two minutes, and once more; then for good
+    g_now += 200000000u; look(2200, 1, 0, 1); FAIL_ONE(); ASSERT(V.addr == UV_NAME(3u, 4u) && V.hyp == 0);
+    for (n = 0; n < 40 && V.addr == UV_NAME(3u, 4u); n++) FAIL_ONE();
+    g_now += 2000000000u; look(2200, 1, 0, 1); FAIL_ONE(); ASSERT(V.addr != UV_NAME(3u, 4u));
+    // SINT: as SNORM
+    g_num = 5u; fresh("CUSA00001\n"); scene(0); look(2200, 1, 0, 1); lists(UV0, 3);
+    ASSERT(V.ok && V.addr == UV_NAME(3u, 5u) && target(&a, t, d) && ((t[1] >> 26) & 15u) == 1u && !strcmp(V.dec.name, "uv") && d[0] == 1920.f && d[2] == 0.f);
+    printf("all checks passed\n");
+    return 0;
+}
+"""
+
 
 BROKEN = [
     ("pm4scan.c", "any number format", "|| ((k->reg[CB_INFO] >> 8) & 7u) != k->num ||", "||"),
@@ -197,15 +295,13 @@ BROKEN = [
     ("pm4scan.c", "what was written before the pass counts", "u->draws++; u->last = f->draws; u->by_draw = 0;", "u->draws++; u->last = f->draws;"),
     ("pm4scan.c", "a pass without depth", "ncb >= 2 && zon && t[i].w", "ncb >= 2 && t[i].w"),
     ("pm4scan.c", "a DMA is no write", "if (f->uv_on) uv_wrote(f, dst, nbytes, ~0u, 0, 0, -1);", ""),
-    ("velfind.h", "always from the first list on", "(at + i) % n", "i % n"),
-    ("velfind.h", "the lists stay", "        pm4_defer_reset(q);\n", ""),
 ]
 
 
 def build(name: str, edits=()) -> pathlib.Path:
     d = OUT / name
     d.mkdir(parents=True, exist_ok=True)
-    for fn in ("pm4scan.c", "velfind.h"):
+    for fn in ("pm4scan.c",):
         t = (SRC / fn).read_text(encoding="utf-8", errors="replace")
         for f, _, old, new in edits:
             if f == fn:
@@ -259,6 +355,11 @@ def main() -> int:
         if rc == 0:
             print(f"FAIL: broken copy '{e[1]}' passes")
             ok = False
+    import test_scene_size as sz
+    row = sz.MAIN[sz.MAIN.index("static row_t Row("):sz.MAIN.index("// a scene of w x h in pitch")]
+    keep = sz.MAIN[sz.MAIN.index("#define GMAIN "):sz.MAIN.index("// the size changes in the running game")]
+    frames = json.loads(sz.FRAMES.read_text(encoding="utf-8"))[:1]
+    print(sz.driver(ROOT, "velfind", sz.c_frames(frames) + sz.FEED + row + keep + GV_MAIN).strip()[-900:])
     recorded(exe)
     print("test_velfind:", f"OK, {len(BROKEN)} broken copies fail" if ok else "FAIL")
     return not ok

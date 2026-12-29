@@ -474,7 +474,7 @@ static void gvp_plan(int full, int hunt)
         c->zrev = (uint32_t)S.zrev;
         for (int i = 0; i < GQ.nzf; i++) if (GQ.zf[i].base == S.zaddr) c->rtflags = GQ.zf[i].flags;
     }
-    if (V.ok && V.addr && !V.d.depth && (V.d.fmt == 5u || V.d.fmt == 12u)) {   // gv's own velocity target first
+    if (V.ok && V.addr && !uv_is(V.addr) && !V.d.depth && (V.d.fmt == 5u || V.d.fmt == 12u)) {   // gv's own velocity target first
         int k = -1;
         for (int i = 0; i < GQ.nvc; i++) if (GQ.vc[i].base == V.addr) k = i;
         if (k < 0) {

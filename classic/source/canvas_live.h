@@ -2487,6 +2487,7 @@ static uint32_t cv_mv_why;
 static uint32_t cv_pc_vseq, cv_pc_vgen, cv_pcn_used, cv_pcn_noa, cv_pc_logged = 2u;
 #endif
 static uint32_t cv_mvn_used, cv_mvn_good, cv_mvn_neutral, cv_mvn_bad, cv_mvn_sure;
+static uint32_t cv_mv_gen_log;   /* velfind.h: a target of one generation may lie at another address in every frame: said once */
 static uint64_t cv_mv_addr_log;
 /* gvwalk round 2 (gv.h GV_HAS_TRUST): an unconfirmed velocity target runs in the shadow: the DCB is the net order
    (the middle frame from the own flow, as without vectors) and, after screen_gather and before retain_b, gmv_clear /
@@ -5035,12 +5036,12 @@ static uint32_t canvas_build_locked(uint32_t **out, uint64_t B, const uint64_t *
             else if (cv_mv_logged == 1u) cv_mv_logged = 0u;
         } else
 #endif
-        if (maddr != cv_mv_addr_log || cv_mv_logged != 1u + (uint32_t)(shadow && !v_id)) {
+        if ((maddr != cv_mv_addr_log && mgen != cv_mv_gen_log) || cv_mv_logged != 1u + (uint32_t)(shadow && !v_id)) {
             lg((shadow && !v_id) ? "CANVAS: game vectors %010llx (%u bytes, scale %.3f) NOT confirmed yet: checked in the shadow, the "
                                    "middle frame from the own flow\n"
                                  : "CANVAS: game vectors %010llx (%u bytes, scale %.3f) -> gmv passes instead of the net\n",
                (unsigned long long)maddr, mbytes, (double)mscale);
-            cv_mv_addr_log = maddr; cv_mv_logged = 1u + (uint32_t)(shadow && !v_id);
+            cv_mv_addr_log = maddr; cv_mv_gen_log = mgen; cv_mv_logged = 1u + (uint32_t)(shadow && !v_id);
         }
 #if CV_TRUST
         if (shadow) {
