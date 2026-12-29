@@ -106,6 +106,7 @@ static int32_t sceKernelDirectMemoryQuery(off_t p, int fl, void *o, size_t n)
     return 0;
 }
 static void (*meanwhile)(void);  // what the title does at the end of a walk, once
+static uint64_t gone_f; static void come_back(void) { gone[gone_f] = 0; }
 static void (*at_look)(void);    // what it does right before one address is looked up, once
 static int mun_fail;             // this many calls of munmap fail
 static int32_t sceKernelVirtualQuery(const void *a, int fl, OrbisKernelVirtualQueryInfo *v, size_t n)
@@ -291,8 +292,17 @@ static uint64_t set_up(void)      // a new title with our picture in its memory
 #define G 0x200000ull
 static uint64_t there;
 static void maps_it(void) { CHECK(bmap(VA0, there, G) == 0); }
+static void part_goes(void) { vmap[0] = -1; }
 static void maps_other(void) { k_map(VA0, G, 300u * G); }
 static void frees_it(void) { CHECK(title_rel(there, G) == 0); }
+static int walk_n;
+static uint64_t newer_at;
+static void newer_walk(void)     // the title maps something past our hooks, and a whole walk sees it, while an older one ends
+{
+    SpMap m;
+    newer_at = 9u * GP; k_map(VA0 + 9u * G, PG, 400u * G);
+    walk_n++; CHECK(!sw_walk(&m, 3, 0));
+}
 static void (*between)(void);     // the same between the two walks of the way back
 static void cases(void)
 {
@@ -378,6 +388,12 @@ static void cases(void)
     // another thread has put other memory there after the walk saw the address: it stays
     CHECK(set_up()); CHECK(bmap(VA0, g_unmapped.at, G) == 0); at_look = maps_other;
     CHECK(title_rel(g_unmapped.at, G) == 0 && !at_look && vmap[0] == (int32_t)(300u * GP));
+    // another thread unmaps a part of it at that moment: the rest is still mapped, its memory is not lent again
+    CHECK(set_up()); { const uint64_t h = g_unmapped.at; CHECK(bmap(VA0, h, G) == 0); const uint64_t f = sw_real(h / SP_GRID); at_look = part_goes;
+        CHECK(title_rel(h, G) == 0 && !at_look && vmap[1] == (int32_t)(f * GP + 1u) && (sp_bit(g_sw.used, f) || sp_bit(g_sw.fresh, f)) && !sw_idle(f, 0)); }
+    // a call that waits in vain while our picture is out already: the next picture is ours, and is wiped as usual
+    CHECK(set_up()); { const uint64_t h = g_unmapped.at; sp_come(h, 1, 1); CHECK(ours < 0 && g_unmapped.out); g_sw.hold = 1; g_unmapped.vain = 1; g_unmapped.va = 1;
+        sp_come(h, 1, 1); CHECK(g_unmapped.late && !g_unmapped.theirs); g_sw.hold = 0; g_unmapped.va = 0; g_unmapped.vain = g_unmapped.late = 0; }
     // armed, but not on yet: a walk under way does not bring back what is released
     CHECK(set_up()); g_sw.ready = 0; there = 301u * G; meanwhile = frees_it; sw_refresh(); CHECK(!meanwhile && !sp_bit(g_sw.own, 301u) && !g_sw.lock); g_sw.ready = 1;
     // a crash after the last swap is over counts as well; a piece that never became our picture switches off only what has done nothing
@@ -589,9 +605,24 @@ static void fine_cases(void)   // units of 128 KB, as in the plugin
     sw_big = ~0ull;
     // the type of lent memory has changed: no more of it
     CHECK(set_up()); { const uint64_t h = g_unmapped.at; CHECK(bmap(VA0, h, PG) == 0); const uint64_t f = sw_real(h / PG);
-        gone[f] = 1; sw_refresh(); gone[f] = 0; CHECK(g_sw.typed && ours >= 0);                                             // the model: no longer in the list of this type
+        gone_f = f; gone[f] = 1; meanwhile = come_back; sw_refresh(); CHECK(!gone[f] && !g_sw.typed);                       // the list was old: asked again, it is of our type
+        gone[f] = 1; sw_refresh(); gone[f] = 0; CHECK(g_sw.typed && g_sw.got == -1 && ours >= 0);                                             // the model: no longer in the list of this type
         sw_io(); CHECK(strstr(said, "changed the type") != NULL);
         CHECK(bmap(VA0 + G, h + G, PG) == 0 && ours < 0 && g_sw.gives == 1u && !g_sw.large && vmap[GP] == (int32_t)(h / PG + GP)); }
+    // the title has unmapped what it had instead of our picture: that does not bind a call that needs one run
+    for (int one = 0; one < 2; one++) {
+        CHECK(set_up()); const uint64_t h = g_unmapped.at; sw_big = 4u * G;
+        for (uint64_t i = 0; i < 4u * GP; i += 2u) CHECK(bmap(VA0 + i * PG, h + i * PG, PG) == 0);
+        CHECK(g_sw.active == 2u * GP); for (uint64_t i = 0; i < 4u * GP; i += 2u) vmap[i] = -1;
+        take_null = one; CHECK(bmap(one ? 0 : VA0 + 8u * G, h, 4u * G) == 0 && ours >= 0 && !g_sw.gives && !g_sw.cut && !g_sw.split && g_sw.lost == 2u * GP); sw_big = ~0ull; }
+    // released while it is lent, but not mapped any more: the kernel has it at once
+    CHECK(set_up()); { const uint64_t h = g_unmapped.at; CHECK(bmap(VA0, h, PG) == 0); const uint64_t f = sw_real(h / PG); vmap[0] = -1;
+        CHECK(title_rel(f * PG, PG) == 0 && gone[f] && !g_sw.owed && !g_sw.sub[h / PG]); gone[f] = 0; }
+    // of two walks the one that began last counts, whichever ends first
+    CHECK(set_up()); { const uint64_t h = g_unmapped.at; CHECK(bmap(VA0, h, PG) == 0); SpMap m;
+        meanwhile = newer_walk; CHECK(!sw_walk(&m, 3, 0)); CHECK(walk_n == 1 && vmap[newer_at] >= 0 && sp_bit(g_sw.used, vmap[newer_at]) && !g_sw.walk); }
+    // no place for a walk: not for ever
+    CHECK(set_up()); { SpMap m; for (int i = 0; i < (int)SW_WALKS; i++) g_sw_map_in[i] = 1; CHECK(sw_walk(&m, 3, 0) != NULL && !strcmp(marks, "/d/spare_swap-CUSA00001.lost")); for (int i = 0; i < (int)SW_WALKS; i++) g_sw_map_in[i] = 0; CHECK(!sw_walk(&m, 3, 0)); }
     // lent memory that the title has released is not of another type
     CHECK(set_up()); { const uint64_t h = g_unmapped.at; CHECK(bmap(VA0, h, PG) == 0); const uint64_t f = sw_real(h / PG);
         sw_set(g_sw.freed, f, f + 1u); gone[f] = 1; sw_refresh(); gone[f] = 0; CHECK(!g_sw.typed); }

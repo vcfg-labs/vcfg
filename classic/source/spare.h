@@ -43,6 +43,7 @@ static void sp_used(SpMap *m, uint64_t s, uint64_t e) { if (e > s) sp_set(m->use
 #ifndef SW_UNIT
 #define SW_UNIT 0x20000ull
 #endif
+#define SW_WALK_MAX 65536u            // regions of the address space that a walk reads: the swap makes more of them
 #define SW_UNITS ((uint32_t)((SP_BITS - (SW_UNIT < SP_GRID)) * (SP_GRID / SW_UNIT)))
 typedef struct { uint8_t own[SW_UNITS / 8], used[SW_UNITS / 8]; } SwMap;
 static void sw_set(uint8_t *b, uint64_t s, uint64_t e)   // units [s, e)
@@ -437,7 +438,7 @@ static const char *sp_walk_fine(SpMap *m, int type, int past_pool, SwMap *w)   /
     sp_own(m, s, e);
     if (w) sw_set(w->own, (s + SW_UNIT - 1u) / SW_UNIT, e / SW_UNIT);
     uint64_t va = 0;
-    for (i = 0; i < MPP_WALK_MAX; i++) {
+    for (i = 0; i < SW_WALK_MAX; i++) {
         OrbisKernelVirtualQueryInfo v;
         memset(&v, 0, sizeof(v));
         r = sp_vq(va, 1, &v);
