@@ -18,6 +18,8 @@ drv_hold (vout=1): the driver keeps a list of ours back until the GPU is idle, s
 their flip; drv_always=1: all of that time, an idle GPU too. pair236=1 (vout=1, canvas=0): pairs of the 2.36 engine without a present copy, which nobody waits for. gnm_from, gnm_to: between
 these frames the game flips with SubmitAndFlip.
 
+cpu_wait=1: the game waits for its picture buffer before it begins a frame. rate_from: the canvas's times are known from that frame on. hz50=1: refreshes
+of 20 ms, and the plugin takes the output for 60 Hz. p60_mid: the file phase60 changes in the middle of that frame (p60_to). two_at: another thread is in PHASE60's hold.
 mon_lag_in, mon_lag: one look of the monitor thread in so many comes up to that many us late. free_from, free_to: the governor lets the game go.
 End of a run: hold_us the longest hold behind a hook, spin_us what the timed waits have spun, aside PHASE60 (how often, 9 for good).
 
@@ -118,6 +120,7 @@ static int64_t gpu_done_frame = -1, front_done = -1;
 static int64_t done_t[1 << 16];
 static uint32_t wait_us[1 << 16];            /* and how long its canvas waited for the generated buffers */
 static uint64_t stall_ns;                    /* our WaitFlipDone held the ring */
+static uint32_t cv_rate = 1u, cv_stop_why; static int cv_fault;
 static volatile uint32_t cv_lp_frame_us, cv_lp_fence_us;   /* canvas_harvest: the last finished canvas frame */
 
 static int buf_busy(int b, int frame)         /* WaitFlipDone in frame's DCB: only flips queued before it count */
@@ -180,7 +183,7 @@ static void gpu_step(int64_t dt)
             gpu_done_frame = j->frame;
             done_t[j->frame & 0xFFFF] = T;
             wait_us[j->frame & 0xFFFF] = (uint32_t)(j->stall / 1000);
-            if (j->nm) { cv_lp_frame_us = (uint32_t)(j->canvas_ns / 1000); cv_lp_fence_us = (uint32_t)(j->stall / 1000); }
+            if (j->nm) { cv_lp_frame_us = (uint32_t)(j->canvas_ns / 1000); cv_lp_fence_us = cv_rate ? (uint32_t)(j->stall / 1000) : 0u; }
             jr++;
         }
     }
@@ -773,7 +776,7 @@ static double arg_d(int argc, char **argv, const char *k, double d)
 int main(int argc, char **argv)
 {
     int hz = (int)A("hz", 60), vout = (int)A("vout", 0), gnm_from = (int)A("gnm_from", -1), gnm_to = (int)A("gnm_to", -1), frames = (int)A("frames", 600);
-    double vb_us = A("vb_us", 16683.333);
+    double vb_us = A("hz50", 0) ? 20000.0 : A("vb_us", 16683.333);
     vb_ns_num = (int64_t)(vb_us * 1e6 + 0.5);
     vb_phase = (int64_t)(A("phase_us", 3000) * 1000);
     vb_n = -1;
@@ -802,6 +805,8 @@ int main(int argc, char **argv)
     g_pacefix = (int)A("pacefix", @WAY@);
     use_c236 = (uint32_t)A("c236", 0); latch_ns = (int64_t)(A("latch", 0) * 1000);
     @P60_ARG@
+    if (A("hz50", 0)) g_pll_period_q8 = 20000u << 8;
+    const int cpu_wait = (int)A("cpu_wait", 0), rate_from = (int)A("rate_from", 0);
     @TWO_ARG@
     const int64_t front_ns = (int64_t)(A("front", 0) * 1000); copy_ns = (int64_t)(A("copy", 0) * 1000);
     no_vec = (int)A("no_vec", (double)use_c236);
@@ -859,6 +864,8 @@ int main(int argc, char **argv)
             if (still_t1 - still_t0 > 500000000000ll && T - t0 > 60000000000ll) { frames = k; goto stopped; }   /* the display never moves again: the game waits for its GPU */
             if (T - t0 > 1000000000 + (still_t1 - still_t0)) { printf("ERR the GPU hangs at frame %d\n", k); return 5; }
         }
+        cv_rate = k >= rate_from; cv_stop_why = k >= (int)A("stop_from", 1 << 30);
+        while (cpu_wait && buf_busy(k % nbuf_game, k)) advance_to(T + STEP_NS);
         if (front_ns) {
             while (front_done < k - 1) advance_to(T + STEP_NS);
             push_front_job(k, front_ns);
@@ -885,6 +892,7 @@ int main(int argc, char **argv)
         if (k == (int)A("ff_on", -1) && !g_ff.on) { g_cfg.force_fg = g_ff.on = 1; g_ff.lock = g_cfg.fps_lock; g_ff.route = g_auto_route; g_cfg.fps_lock = 30; g_auto_route = 0; }   /* forcefg_sync: the menu row */
         if (k == (int)A("ff_off", -1) && g_ff.on) { g_cfg.force_fg = g_ff.on = 0; g_cfg.fps_lock = g_ff.lock; g_auto_route = g_ff.route; }
         @P60_SW@
+        @P60_LATCH@
         if (k == (int)A("off_from", -1)) { gov_off = 1; cv_gov_tier = CV_GOV_OFF; }
         if (k == (int)A("off_to", -1)) { gov_off = 0; cv_gov_tier = 0u; if (k > 24) { cv_gov_nofg_us = (uint32_t)((T - handed[k - 24]) / 24000); cv_gov_nofg_t = (uint64_t)(T / 1000); } }
         if (k == (int)A("vout_at", -1)) vout = 1;                         /* the game goes on with VideoOut's own flips */
@@ -918,6 +926,7 @@ int main(int argc, char **argv)
         eop_flipped = k;
         lost_n += !game_rc && real_f != k;
         given_n += game_rc != 0;
+        @P60_MID@
         { const int64_t in = T; @LOCK_HOLD@ if (T - in > hold_max) hold_max = T - in; }
         h_end[k] = T;
         gov_changes += k && (gov_seen[0] != cv_gov_n_mids || gov_seen[1] != cv_gov_pair_slots);   /* cv_gov_sample: its windows start again */
@@ -1087,9 +1096,11 @@ def source(root: pathlib.Path = ROOT, say: bool = False) -> str:
         "@WAY@": "-1" if "static int pace_way(void)" in m else "0", "@FIRST@": "(uint32_t)g_pace_first.first" if "static int pace_way(void)" in m else "0u",
         "@FIRST_LOOK@": "pace_first_look(&g_pace_first, sceKernelGetProcessTime(), vblank_period_us());" if m.count("    pace_first_look(&g_pace_first, t_hook_in, vblank_period_us());\n") == 2 else "",
         "@P60_ARG@": 'g_phase60 = (int)A("phase60", 0); if (A("p60_run", 0)) g_p60.run = (uint32_t)A("p60_run", 0);' if p60 else "",
+        "@P60_MID@": 'if (k == (int)A("p60_mid", -1)) g_phase60 = (int)A("p60_to", 1);' + (' if (k == (int)A("two_at", -1)) g_p60w.in = 1;' if "volatile int in;" in m else "") if p60 else "",
+        "@P60_LATCH@": ('phase60_frame();' if "static void phase60_frame(void)" in m else "") if p60 else "",
         "@P60_ON@": "g_phase60 && g_p60.lead" if p60 else "0",
         "@P60_SW@": 'if (k == (int)A("p60_at", -1)) g_phase60 = (int)A("p60_to", 1);' if p60 else "",
-        "@P60_OWN@": "g_p60w.us = (uint32_t)us;" if p60 and " slow, us; } g_p60w;" in m else "",
+        "@P60_OWN@": "g_p60w.us = (uint32_t)us;" if p60 and " slow, us;" in m else "",
         "@P60_ASIDE@": "g_p60.aside == ~0ull ? 9u : g_p60.tries" if p60 and "uint64_t aside;" in _read(s / "phase60.h") else "0u",
         "@P60_LOG@": "f60_log[k][0] = g_p60.lead; f60_log[k][1] = g_p60.fails;" if p60 else "",
         "@TIGHT@": "g_lk.tight" if lock and "tight" in m else "0u",

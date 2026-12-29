@@ -30,8 +30,9 @@
 //    and that thread is the one we hold. A later release makes nothing younger there, the frames only wait longer (p60_no_use).
 // Such a thread has another trouble with a hold: what has gathered in front of it in a stall never gets through at the pace of the display. 30 to 50 ms more
 // until a frame is seen, and the state in which such a game dies of a hold (pace_policy.h OWN PACE). So behind a stall the next frames go out as they come,
-// alone, or the queue of the display would hold them. Were two and more ready at once, or one in less than a millisecond, which is no frame's work, and the
-// ones behind them come at 30 with nothing left in that queue, then this is such a game: aside (p60_let). Without a stall they gather too, when that limiter is a little faster than the display (1/30 s against 33.37 ms):
+// alone, or the queue of the display would hold them. Were two and more ready at once, and the ones behind them come at 30 with nothing left in that queue,
+// then this is such a game: aside to the end of the start (p60_let). Was it one alone, but in less than a millisecond, hardly a frame's work, it may be a menu
+// too: aside for 30 s, twice as long each time, and looked at again behind it. Without a stall they gather too, when that limiter is a little faster than the display (1/30 s against 33.37 ms):
 // the time from our release to the hand-over falls to next to nothing over a minute. Where it has done that the first frames are let go once more, two
 // minutes after the last time, then four, eight and sixteen.
 #define P60_LATCH  1550u        // us, main.c PLL_LATCH_US: a flip has to be ready so long before its refresh
@@ -71,7 +72,7 @@ typedef struct {
     uint32_t slow, tries;           // up by P60_LONG for each pair of three refreshes, down by one for each other; how often it was aside
     uint32_t let, quick, beat, blind;   // so many frames to come are not held; those that were ready at once; those at 30 behind them; so many are not measured
     uint64_t handed;                // the hand-over of the frame before
-    int nowork, ask;                // one of the first came in less than P60_NOWORK; a stall or a loading screen: that is to be done as soon as it is over
+    int nowork, maybe, ask;         // one of the first came in less than P60_NOWORK; that has put it aside once, the next look comes after 30 s; a stall or a loading screen: that is to be done as soon as it is over
     int32_t own, own_top; uint32_t since, looks;   // release -> hand-over, smoothed; its longest since the last look with p60_let; frames since then; such looks without a stall
     int32_t mark_own; int64_t mark; uint32_t idle;   // p60_no_use: that time and the head start at the last step; steps in a row
 } Phase60;
@@ -132,18 +133,22 @@ static inline void p60_slipped(Phase60 *p, uint32_t vb_us)
     p->extra = p->extra + vb_us / 16u < vb_us / 4u ? p->extra + vb_us / 16u : vb_us / 4u;
     p60_fail(p);
 }
+static inline void p60_aside(Phase60 *p, uint64_t now_us)
+{
+    p->aside = now_us + (P60_ASIDE_US << p->tries);
+    if (p->tries < 3u) p->tries++;
+}
 // The real frame of a pair has come a refresh late behind a wait for a canvas, or not. Returns 1 when that is too often: aside from now_us on.
 static inline int p60_long(Phase60 *p, int late, uint64_t now_us)
 {
     p->slow = late ? p->slow + P60_LONG : p->slow - (p->slow != 0u);
     if (p->slow < P60_ASIDE) return 0;
     p->slow = 0u;
-    p->aside = now_us + (P60_ASIDE_US << p->tries);
-    if (p->tries < 3u) p->tries++;
+    p60_aside(p, now_us);
     return 1;
 }
 // Once a frame: own_us from our release to its hand-over, empty: the real frame before it is on the screen or next. p->let is set where the next one is
-// not to be held. Returns 1: a game that limits itself, and its frames have been waiting for the thread that flips.
+// not to be held. Returns 2: a game that limits itself, and its frames have been waiting for the thread that flips, 1: it may be one.
 static inline int p60_let(Phase60 *p, int stall, int load, uint64_t handed_us, uint32_t own_us, int empty, uint32_t vb_us)
 {
     const uint64_t dt = handed_us - p->handed;
@@ -156,10 +161,10 @@ static inline int p60_let(Phase60 *p, int stall, int load, uint64_t handed_us, u
         else if (!p->quick) p->let = 0u;                       // the first one was not ready: nothing has waited
         else {
             p->beat = empty && dt + vb_us / 4u > 2u * vb_us && dt < 2u * vb_us + vb_us / 4u ? p->beat + 1u : 0u;
-            if (p->beat >= P60_BEAT) { p->let = 0u; queue = p->quick >= 2u || p->nowork; }
+            if (p->beat >= P60_BEAT) { p->let = 0u; queue = p->quick >= 2u ? 2 : p->nowork; p->maybe |= queue; }
         }
     }
-    if (++p->since >= P60_AGAIN << p->looks && p->own < (int32_t)P60_THIN && p->own_top - p->own > (int32_t)(vb_us / 4u)) { p->ask = 1; p->looks += p->looks < 3u; }
+    if (++p->since >= (p->maybe ? PACE_SPARE_RUN : P60_AGAIN << p->looks) && p->own < (int32_t)P60_THIN && p->own_top - p->own > (int32_t)(vb_us / 4u)) { p->ask = 1; p->looks += p->looks < 3u; }
     if (load) p->let = 0u;
     else if (p->ask) { p->ask = 0; p->let = P60_LET; p->quick = p->beat = p->since = 0u; p->own_top = p->nowork = 0; }
     if (p->let) p->blind = P60_BLIND + 1u;
@@ -169,15 +174,22 @@ static inline int p60_let(Phase60 *p, int stall, int load, uint64_t handed_us, u
 // While the head start comes down: does the time from our release to the hand-over fall with it? Then the frame starts by something else than our release (the
 // limiter of a main loop, the display) and has only waited less for this thread. In any other game the two have nothing to do with each other, but a scene that
 // gets lighter takes both down, so it has to be seen in three steps of a quarter of a refresh, one behind the other: half of the way each time.
+// Not over two refreshes: a game of two buffers waits for one of them to leave the screen, and there our release only begins to count.
 static inline int p60_no_use(Phase60 *p, uint32_t own_us, uint32_t vb_us)
 {
     p->own = p->own ? p->own + ((int32_t)own_us - p->own) / 16 : (int32_t)own_us;
     if (p->own > p->own_top) p->own_top = p->own;
-    if (!p->mark || p->lead > p->mark) { p->mark = p->lead; p->mark_own = p->own; p->idle = 0u; return 0; }
+    if (!p->mark || p->lead > p->mark || p->lead > 2 * (int64_t)vb_us) { p->mark = p->lead; p->mark_own = p->own; p->idle = 0u; return 0; }
     if (p->mark - p->lead < (int64_t)(vb_us / 4u)) return 0;
     p->idle = 2 * (int64_t)(p->mark_own - p->own) >= p->mark - p->lead ? p->idle + 1u : 0u;
     p->mark = p->lead; p->mark_own = p->own;
     return p->idle >= 3u;
+}
+// The measure begins again, as at the start. What was learnt about the game itself stays (aside, how long is remembered).
+static inline void p60_forget(Phase60 *p)
+{
+    p->lead = p->mark = 0; p->n = p->part = p->seen = p->over = p->behind = p->slow = p->let = 0u; p->heavy = p->own = p->own_top = 0; p->shown = 0ull;
+    for (uint32_t i = 0; i < P60_PARTS; i++) p->most[i] = 0;
 }
 // Once a frame: the head start goes to what is wanted, up at once, down slowly.
 static inline void p60_step(Phase60 *p, uint64_t dt_us, uint32_t vb_us)
