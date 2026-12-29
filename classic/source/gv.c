@@ -5696,8 +5696,8 @@ static void gvc_failed(uint64_t now, int depth)
         if (depth) GC.z_retry = now + GVC_RETRY_US;
         else GC.v_retry = now + GVC_RETRY_US;
         lg("gvcache: seeded %s target failed the canvas check outside the game (no good frame and no game scan since "
-           "the seed): not counted (%u of %u this session; failures %u of %u), seeded again in %u s\n",
-           depth ? "depth" : "velocity", *unc, GVC_UNCOUNTED_MAX, GC.fails, GVC_FAIL_MAX, GVC_RETRY_US / 1000000u);
+           "the seed): not counted (%u this session%s; failures %u of %u), seeded again in %u s\n",
+           depth ? "depth" : "velocity", *unc, depth ? "" : ", at most 3", GC.fails, GVC_FAIL_MAX, GVC_RETRY_US / 1000000u);
         return;
     }
     uint32_t retry_us = (!depth && GC.v_f0) ? GVC_RETRY_US : MVFG_BAN_US;

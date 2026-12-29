@@ -392,7 +392,7 @@ int main(void)
         sim_now += 1000000u;
     }
     ASSERT(!fs_get(F08519) && fs_unlinks == 1 && GC.v_unc == 3 && episodes == 5 && seeds == 5);
-    ASSERT(seen("not counted (3 of 3 this session") && seen("gvcache dropped " F08519));
+    ASSERT(seen("not counted (3 this session, at most 3") && seen("gvcache dropped " F08519));
     sim_now += 300000000u; tick(); tick();
     ASSERT(!V.ok);                                   /* no seeding after the drop */
     /* the scanner picks a target: not seeded any more */
