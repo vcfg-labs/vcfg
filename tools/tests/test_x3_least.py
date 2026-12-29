@@ -51,6 +51,7 @@ static int32_t sceKernelAvailableFlexibleMemorySize(size_t *n) { size_t o = m_sh
 typedef struct { void *unk01, *unk02; int isFlexibleMemory; } OrbisKernelVirtualQueryInfo;
 static int sceKernelVirtualQuery(const void *a, int f, OrbisKernelVirtualQueryInfo *v, size_t n)
 { (void)f; (void)n; if ((uintptr_t)a != 0x880000000ull || !m_save) return -1; v->unk01 = (void *)a; v->unk02 = (char *)a + m_save; v->isFlexibleMemory = 1; return 0; }
+static size_t m_due; static size_t shave_tails_unmapped(void) { return m_due; }
 static size_t total_shaved_bytes(void) { return m_shaved; }
 static size_t mlr_ups_bytes(void) { return m_ups; }
 static size_t xl_pool_bytes(void);
@@ -86,6 +87,7 @@ static void *g_mlr_va; static long g_mlr_phys; static volatile size_t g_mlr_sz; 
 
 TEST = r"""
 static size_t xl_pool_bytes(void) { return m_pool; }
+static int m_lost; static int xl_pool_lost(void) { return m_lost; }
 static int bad;
 #define CHECK(c, ...) do { if (!(c)) { if (bad++ < 25) { printf("FAIL line %d: ", __LINE__); printf(__VA_ARGS__); printf(" | note '%s'\n", g_have ? g_file : "none"); } } } while (0)
 enum { SAYS, ENDS, CRASHES };                       /* what a refused piece does to the game */
@@ -104,7 +106,7 @@ static void fresh(void)     /* a new process: every static back */
     memset(&g_xl_note, 0, sizeof(g_xl_note)); memset(&g_xl_disk, 0, sizeof(g_xl_disk)); memset(&g_xl_w, 0, sizeof(g_xl_w));
     g_xl = g_xl_blind = g_xl_pool = g_xl_watch = g_xl_other = g_xl_dry = g_xl_dry_how = g_xl_over = 0; g_rm_blamed = g_rm_trying = 0;
     g_xl_refused = g_xl_trial = g_xl_io = g_xl_stick = 0; g_mlr_sz = 0; g_flips = 0; g_said[0] = 0; g_syncs = 0;
-    m_shaved = m_ups = m_pool = m_save = 0; XL_STATICS
+    m_shaved = m_ups = m_pool = m_save = m_due = 0; m_lost = 0; g_xl_in = 0; XL_STATICS
 }
 static uint64_t T;
 static Start run(const Title *t, const Player *p)
@@ -207,7 +209,7 @@ int main(void)
         Title t = before ? A : A2; t.how = how;
         CHECK(starts("50 MB\n74 MB least, step" G V, &t, k ? &stays : &p, 1, 10, 0) == 1, "how %d, before frame 120 %d, he stays %d: one start", how, before, k);
         CHECK(!m_guard, "the display reserve is not blamed");
-        CHECK(m_blamed == (before && how != SAYS), "a start that ended before frame 120 is told to the others: %d", m_blamed);
+        CHECK(m_blamed == (how == CRASHES || (before && how != SAYS)), "a start that ended before frame 120, or crashed, is told to the others: %d", m_blamed);
         CHECK(strstr(g_file, how == CRASHES ? "45 MB least, step" G ", failed 2" V : "45 MB least, step" G ", failed 1, anew" V), "how %d", how);
       } }
     /* the same twice: over for this version, whatever is learned. Written by hand again: the number is right by itself behind the first one */
@@ -315,6 +317,26 @@ int main(void)
     { fresh(); g_xl_watch = 1; xl_pad(1, 0, 0x60, 0x90, 0x80, 0x80); CHECK(!g_xl_stick, "drift"); xl_pad(0, 0, 0, 0, 0, 0); CHECK(!g_xl_stick, "gone"); xl_pad(1, 0x80000000u, 0, 0x80, 0x80, 0x80); CHECK(!g_xl_stick, "the system has it");
       g_menu_open = 1; xl_pad(1, 0, 0, 0x80, 0x80, 0x80); CHECK(!g_xl_stick, "our menu"); g_menu_open = 0;
       for (int i = 0; i < 4; i++) { g_xl_stick = 0; xl_pad(1, 0, i == 0 ? 0 : 0x80, i == 1 ? 0xFF : 0x80, i == 2 ? 0x10 : 0x80, i == 3 ? 0xF0 : 0x80); CHECK(g_xl_stick, "axis %d", i); } }
+    {   /* a review of 29.12 */
+        static const char good[] = "74 MB\n45 MB least, step" G V;
+        note(good); fresh(); xl_last_start(); g_ss_held = 1;   /* a tail of the arena that the game has not mapped costs nothing yet: neither in the least nor a step when it goes */
+        g_xl_watch = 1; m_shaved = MB(40); m_due = MB(40); m_title = MB(74 + 40); g_flips = 200;   // the model takes all that is shaved from the free amount
+        for (int i = 0; i < 40; i++) xl_io(T += 100000);
+        CHECK(g_xl_w.least >> 10 <= 74, "an unmapped tail is counted as free: %u", g_xl_w.least >> 10);
+        m_due = 0; m_title -= MB(40); for (int i = 0; i < 5; i++) xl_io(T += 100000); CHECK(!g_xl_w.step, "the tail is a step");
+        /* two threads: a time from before a wait is older than the last look */
+        { const uint64_t t = g_xl_w.t, r = g_xl_w.ref_t; xl_tick(t - 40000); CHECK(g_xl_w.t == t && g_xl_w.ref_t == r, "an old time starts the watch again"); }
+        /* a crash behind frame 120 in a trial: the word is on the disk, nobody writes behind it, and the beta defaults are not blamed */
+        note("45 MB\n45 MB least, step" G V); fresh(); g_cfg.fg_mult = 4; g_cfg.target_hz = 120; g_cfg.framegen = 1; g_cfg.render_mode = 0; xl_last_start(); g_ss_held = 1; mlr_take(); xl_ready();
+        CHECK(g_xl_trial && xl_trying(), "a trial"); g_flips = 500; xl_crashed();
+        { XlNote n = g_xl_note; n.failed = 0; CHECK(!xl_put(&n, 0) && strstr(g_file, ", failed 2"), "written behind a crash"); }
+        fresh(); m_marker = 0; m_blamed = 0; xl_last_start(); CHECK(m_blamed == 1, "the defaults are blamed for a crash of a trial");
+        CHECK(strstr(g_file, ", failed 2") && !strstr(g_file, ", taken"), "over");
+        /* what says that a start went wrong is synced */
+        note("74 MB\n45 MB least, step" G ", taken, failed 1, anew" V); fresh(); xl_last_start(); g_ss_held = 1; xl_ready(); g_xl_note.at120 = 1; g_flips = 200; g_syncs = 0; m_title = MB(74); xl_io(T += 100000); CHECK(g_syncs, "not synced");
+        /* a pool that could not be made */
+        note("45 MB\n45 MB least, step" G V); fresh(); g_cfg.fg_mult = 4; g_cfg.target_hz = 120; g_cfg.framegen = 1; g_cfg.render_mode = 0; xl_last_start(); g_ss_held = 1; mlr_take(); xl_ready(); CHECK(g_xl_trial, "a trial"); g_flips = 200; m_lost = 1; xl_io(T += 200000); CHECK(!g_xl_trial && !strstr(g_file, ", taken"), "no pool, and the mark stays");
+    }
     printf("%d wrong\n", bad);
     return bad != 0;
 }
@@ -332,7 +354,7 @@ def program(xl: str) -> str:
     return (PRE + "#include \"mem_fit.h\"\n" + core + BUSY[BUSY.index("/* mark core"):BUSY.index("/* end mark core */")] + "\n"
             + re.search(r"#define MLR_FLEX_LEFT [^\n]*\n", MAIN)[0] + re.search(r"static void mlr_path[^\n]*\n", MAIN)[0]
             + fn(MAIN, "static int mlr_count(int more, size_t flex, int scaled)") + fn(MAIN, "static int mlr_write(const char *p, const char *t, int sync)")
-            + names + xl + fn(MAIN, "static void mlr_note(void)") + fn(MAIN, "static void mlr_take(void)\n{")
+            + names + xl + re.search(r"static int xl_trying\(void\) \{[^\n]*\n", MAIN)[0] + fn(MAIN, "static void mlr_note(void)") + fn(MAIN, "static void mlr_take(void)\n{")
             + TEST.replace("XL_STATICS", "next = wrote = 0; said = told = 0;"))
 
 
@@ -359,8 +381,14 @@ BROKEN = (   # what must not go unnoticed
     ("believed again at once", "    n->again = 0;\n}", "    n->again = 1;\n}"),
     ("never believed again", "    if (w->step && n->failed && n->failed < XL_LOST) n->again = 1;\n", ""),
     ("a second failure is forgiven", "    if (w->step && n->failed && n->failed < XL_LOST) n->again = 1;\n", "    if (w->step && n->failed) n->again = 1;\n"),
-    ("the others are not told", "        if (early && !excused) rm_blame();\n", ""),
-    ("the others are told of every failure", "if (early && !excused) rm_blame();", "if (!excused) rm_blame();"),
+    ("the others are not told", "        if ((early || crashed) && !excused) rm_blame();   // not the fault of the beta defaults either\n", ""),
+    ("a crash behind frame 120 is the fault of the defaults", "if ((early || crashed) &&", "if (early &&"),
+    ("a tail that is not mapped counts", "return all > due ? all - due : 0u;", "return all;"),
+    ("written behind a crash", "if (!sync && g_xl_over) return 0;", ""),
+    ("an older time", "now >= g_xl_w.t + XL_LOOK_US &&", "now - g_xl_w.t >= XL_LOOK_US &&"),
+    ("a pool that was not made", "    if (xl_pool_lost()) xl_none();\n", ""),
+    ("a failure is not synced", "xl_put(&n, n.taken || n.failed) &&", "xl_put(&n, 0) &&"),
+    ("the others are told of every failure", "if ((early || crashed) && !excused) rm_blame();", "if (!excused) rm_blame();"),
     ("what has the blame already counts here too", "    if (excused) return;\n", ""),
     ("a crash is let go", "    g_xl_note.failed = XL_LOST;\n", ""),
     ("a crash of an ordinary start counts", "    if (!g_xl_trial || RM_TRYING", "    if (RM_TRYING"),
@@ -384,7 +412,7 @@ BROKEN = (   # what must not go unnoticed
     ("a title without the reserve is looked at", "g_xl_watch = g_ss_held || g_xl_pool;", "g_xl_watch = 1;"),
     ("the pool without its flag file", "    if (!g_xl_pool) return 0;\n", ""),
     ("the pool forgets what is to come", "more = mb > n->least ? mb - n->least : 0u;", "more = 0u;"),
-    ("the upscaler is not taken out", "total_shaved_bytes() + mlr_ups_bytes() + xl_pool_bytes(); }", "total_shaved_bytes() + xl_pool_bytes(); }"),
+    ("the upscaler is not taken out", "return xl_tails() + mlr_ups_bytes() + xl_pool_bytes(); }", "return xl_tails() + xl_pool_bytes(); }"),
 )
 
 
@@ -406,7 +434,7 @@ def main() -> int:
     assert MAIN.count("if (g_xl_watch && !g_xl_io) xl_tick(t_hook_in);") == 2 and MAIN.count("        xl_io(sceKernelGetProcessTime());") == 1
     pool = fn(MAIN, "static int mem_pool_step2(void)\n{")
     assert "if (o.where == MP_OWN && !xl_pool_taken(&in)) { in.own_spare = 0; o = mp_place(&in); }" in pool and "if (!in.physhm) in.own_spare = xl_pool_spare(" in pool
-    assert "!own_room(in->avail.flex, in->need) && !xl_pool_mark()) return 0;" in MAIN and "sff_keep = in->own_spare;" in MAIN and "SFF_PIECE ? sff_keep :" in FAST
+    assert re.search(r"if \(own_room\(in->avail\.flex, in->need\)\) return 1;[^\n]*\n    if \(!xl_pool_mark\(\)\) return 0;\n    sff_keep = ", MAIN) and "sff_keep = in->own_spare;" in MAIN and "SFF_PIECE ? sff_keep :" in FAST
     crash = HOOKS[HOOKS.index("static int g_crash_game_oom") if "static int g_crash_game_oom" in HOOKS else 0:]
     assert crash.index("    XL_CRASHED();") < crash.index("const int spare_hit = SPARE_CRASHED();") and "} else if (XL_TRYING) {" in crash
     assert "#define XL_CRASHED() xl_crashed()" in MAIN and MAIN.index("#define XL_CRASHED()") < MAIN.index('#include "debug_hooks.h"')

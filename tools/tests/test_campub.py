@@ -187,6 +187,9 @@ int main(void)
         ASSERT(arm_got() == 1); ALONE(); disk_fail = 1; REST(0, 0, 0); ASSERT(g_camvec_strike_armed == 2); disk_fail = 0; REST(0, 0, 0); ASSERT(g_camvec_strike_armed == 1 && disk_has);
         ALONE(); drop_got(); REST(0, 0, 0); ASSERT(!g_camvec_strike_armed && AS_FOUND());
     }
+    /* generation is switched off while the game is left alone: no pair will come, so no mark either. It comes with the pairs */
+    { disk_has = 0; g_camvec_strike_armed = 0; full = 0; g_f60_rest.rest = g_f60_rest.look = 0; boot(NULL); ASSERT(arm_got() == 1); REST(1, 0, 0); const int was = fg_live;
+      fg_live = 0; REST(0, 0, 0); ASSERT(!disk_has && g_camvec_strike_armed == 2); fg_live = 1; REST(0, 0, 0); ASSERT(disk_has && g_camvec_strike_armed == 1); fg_live = was; drop_got(); }
     /* ten starts of a title that dies at one moment: 0 under the pairs, 1 while it is left alone, 2 a tenth of a second behind the return of the pairs. The path is off from the third
        start on. 3: it does not die, the player closes it while it is left alone: that never counts */
     for (int when = 0; when < 4; when++) {

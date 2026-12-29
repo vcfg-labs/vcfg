@@ -30,6 +30,7 @@ static struct { int fg_mult, target_hz, framegen, render_mode; } g_cfg;
 static size_t flexmem, shaved, upsb;
 static int32_t sceKernelAvailableFlexibleMemorySize(size_t *n) { *n = flexmem; return 0; }
 static size_t total_shaved_bytes(void) { return shaved; }
+static size_t shave_tails_unmapped(void) { return 0; }
 static size_t mlr_ups_bytes(void) { return upsb; }
 #define LOG_DIR "/d"
 static char g_title_id[16] = "CUSA00001", file[96]; static int have, wrote;

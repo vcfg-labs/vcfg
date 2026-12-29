@@ -176,7 +176,9 @@ static XlNote g_xl_note, g_xl_disk;  // as it is now, and as it is in the file
 static XlWatch g_xl_w;
 static int safe_marker(int op);
 static size_t xl_pool_bytes(void);   // an own pool that is held (main.c, behind sysflex.h)
-static size_t xl_ours(void) { return total_shaved_bytes() + mlr_ups_bytes() + xl_pool_bytes(); }   // as in mlr_note, and the pool
+static size_t xl_tails(void) { const size_t all = total_shaved_bytes(), due = shave_tails_unmapped(); return all > due ? all - due : 0u; }   // a tail costs FlexibleMemory from its map on
+static size_t xl_ours(void) { return xl_tails() + mlr_ups_bytes() + xl_pool_bytes(); }
+static int xl_pool_lost(void);       // the own pool of this start could not be made (main.c)
 #define XL_SAY(fmt, ...) do { STAGE(fmt, __VA_ARGS__); lg(fmt "\n", __VA_ARGS__); } while (0)   // while the game runs: the boot log may be full
 
 // For the log: MB of FlexibleMemory where libSceSaveData puts the memory for a save (its own words, "mmapAddr=880000000"). 0: none there
@@ -190,6 +192,7 @@ static unsigned xl_save_mem(void)
 static int xl_put(const XlNote *n, int sync)
 {
     char p[96], t[XL_TEXT];
+    if (!sync && g_xl_over) return 0;   // the crash handler has the last word
     mlr_path(p, sizeof(p));
     xl_format(t, sizeof(t), n, VCFG_TRACE_VERSION);
     if (!mlr_write(p, t, sync)) return 0;
@@ -208,12 +211,12 @@ static void xl_last_start(void)   // plugin_load, after cr_last_start and before
     if (mlr_read(p, t, sizeof(t))) xl_parse(t, &g_xl_note, VCFG_TRACE_VERSION);
     g_xl_disk = g_xl_note;
     if (g_xl_note.taken) {
-        const int early = safe_marker(0) != 0, excused = g_rm_blamed;   // the marker is taken away at frame 120
+        const int early = safe_marker(0) != 0, crashed = g_xl_note.failed >= XL_LOST, excused = g_rm_blamed;   // the marker is taken away at frame 120. No start has "taken" and XL_LOST but one that xl_crashed has written
         xl_settle(&g_xl_note, excused);
         STAGE("X3 LEAST: the last start took memory on the word of the note and %s%s -> %s", early ? "ended before frame 120" : "the memory for the save was not seen to go",
               excused ? ", something else was on trial" : "", excused ? "it says nothing" : g_xl_note.failed >= XL_LOST ? "not again in this version" : "40 MB stay until it is learned anew");
         xl_put(&g_xl_note, 1);
-        if (early && !excused) rm_blame();
+        if ((early || crashed) && !excused) rm_blame();   // not the fault of the beta defaults either
     }
     if (g_xl_note.game[0] && strcmp(g_xl_note.game, g_game_ver)) {
         STAGE("X3 LEAST: the note is of version %s of the game, this is %s: not known", g_xl_note.game, g_game_ver);
@@ -262,14 +265,15 @@ static void xl_ready(void)   // plugin_load, behind the reserve
     else STAGE("X3 LEAST: %s, %u MB were the least of an earlier start (%s%s), %u at frame 120", g_xl == 1 ? "dry run, no more than by the old rule" : "on", n->least, how,
                n->failed >= XL_LOST ? ", not again in this version" : n->failed && !n->again ? ", not believed until learned anew" : "", n->at120);
 }
+static volatile int g_xl_in;
 static void xl_tick(uint64_t now)   // the threads that flip, until the io thread runs; then that one
 {
-    static volatile int in;
-    if (!g_xl_watch || now - g_xl_w.t < XL_LOOK_US || __atomic_exchange_n(&in, 1, __ATOMIC_ACQUIRE)) return;
+    if (!g_xl_watch || __atomic_exchange_n(&g_xl_in, 1, __ATOMIC_ACQUIRE)) return;
     size_t f = 0;
-    if (((int32_t (*)(size_t *))(void *)sceKernelAvailableFlexibleMemorySize)(&f) == 0) xl_look(&g_xl_w, now, f, xl_ours());
+    if (now >= g_xl_w.t + XL_LOOK_US &&   // two threads: a time from before a wait can be older than the last look
+        ((int32_t (*)(size_t *))(void *)sceKernelAvailableFlexibleMemorySize)(&f) == 0) xl_look(&g_xl_w, now, f, xl_ours());
     if (g_xl_blind) g_xl_w.step = 0;
-    __atomic_store_n(&in, 0, __ATOMIC_RELEASE);
+    __atomic_store_n(&g_xl_in, 0, __ATOMIC_RELEASE);
 }
 static void xl_pad(int connected, uint32_t buttons, uint8_t lx, uint8_t ly, uint8_t rx, uint8_t ry)   // the pad's thread, every look of it
 {
@@ -297,6 +301,8 @@ static void xl_io(uint64_t now)   // io thread
     next = now + XL_LOOK_US;
     g_xl_io = 1;
     xl_tick(now);
+    if (__atomic_load_n(&g_xl_in, __ATOMIC_ACQUIRE)) return;   // a flip thread is still at its last look
+    if (xl_pool_lost()) xl_none();
     if (g_flips + g_vo_submit_flips < INJECT_AFTER_FLIPS) return;
     if (!g_xl_w.from) g_xl_w.from = now;
     if (__atomic_exchange_n(&g_xl_stick, 0, __ATOMIC_ACQ_REL)) g_xl_w.held++;
@@ -311,7 +317,7 @@ static void xl_io(uint64_t now)   // io thread
     if (!memcmp(&n, &g_xl_disk, sizeof(n)) || (n.taken == g_xl_disk.taken && wrote && now - wrote < 10000000ull)) return;
     if (!g_ss_held && !g_xl_trial && !g_xl_pool) return;   // a title this is not for
     wrote = now;
-    if (xl_put(&n, 0) && n.how)
+    if (xl_put(&n, n.taken || n.failed) && n.how)   // what says that a start went wrong has to outlive the power switch
         XL_SAY("X3 LEAST: %u MB of FlexibleMemory is the least without what is ours (%s%s), noted for the next start", n.least, n.how == 's' ? "step" : "play", n.taken ? ", taken" : "");
 }
 // The crash handler, a start that has taken memory on the word of the note: over for this version. No lock, no log
@@ -327,7 +333,7 @@ static void xl_crashed(void)
 static uint64_t xl_pool_spare(size_t flex)   // frame 120, no creator: bytes that have to stay beside an own pool, 0 = the old rule
 {
     if (!g_xl_pool) return 0;
-    return (uint64_t)xl_spare(&g_xl_note, (unsigned)((flex + total_shaved_bytes() + mlr_ups_bytes()) >> 20)) << 20;
+    return (uint64_t)xl_spare(&g_xl_note, (unsigned)((flex + xl_tails() + mlr_ups_bytes()) >> 20)) << 20;
 }
 static int xl_pool_mark(void)   // before a pool that the old rule would refuse. 0: the note cannot be written
 {

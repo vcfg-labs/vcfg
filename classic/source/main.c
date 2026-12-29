@@ -1481,7 +1481,8 @@ static volatile int g_cr_trying __attribute__((unused)) = 0;   // canvas_reserve
 static int g_xl_trial __attribute__((unused)) = 0;             // x3_least.h: this start has taken more memory for x3 / x4 (or a pool) on the word of the title's note
 static void xl_crashed(void) __attribute__((unused));
 #define XL_CRASHED() xl_crashed()
-#define XL_TRYING (g_xl_trial && g_flips < INJECT_AFTER_FLIPS && g_vo_submit_flips < INJECT_AFTER_FLIPS)
+static int xl_trying(void) __attribute__((unused));
+#define XL_TRYING xl_trying()
 static void camvec_crashed(void) __attribute__((unused));      // the camera path's guard, taken away while the game is left alone
 #define CAMVEC_CRASHED() camvec_crashed()
 static int pro_front_put(char f) __attribute__((unused));
@@ -5418,6 +5419,7 @@ static int mlr_write(const char *p, const char *t, int sync)   // sync: it has t
     return ok;
 }
 #include "x3_least.h"         // the least of it over a whole start, in the same note (flag LOG_DIR/x3_least; without it a dry run)
+static int xl_trying(void) { return g_xl_trial && g_xl_note.taken; }   // the crash handler: until the memory for the save was seen to go
 static void mlr_note(void)   // frame 120, the display reserve is held
 {
     char p[96], t[XL_TEXT], was[XL_TEXT];
@@ -5430,7 +5432,7 @@ static void mlr_note(void)   // frame 120, the display reserve is held
     else snprintf(t, sizeof(t), "%u MB\n", mb);
     mlr_path(p, sizeof(p));
     if (mlr_read(p, was, sizeof(was)) && !strcmp(was, t)) return;
-    if (!mlr_write(p, t, 0)) return;
+    if (!mlr_write(p, t, n.taken || n.failed)) return;
     g_xl_disk = n;
     STAGE("X3 RESERVE: %u MB of FlexibleMemory at frame 120 without what is ours, noted for the next start", mb);
 }
@@ -5771,14 +5773,17 @@ _Static_assert(MP_OWN_SPARE == (uint64_t)XL_POOL_OLD << 20 && MP_OWN_LOW == (uin
 static int xl_pool_taken(const MpIn *in)   // an own pool is on its way: by the rule of the title's note? 0: not this one, the note cannot be written
 {
     if (!in->own_spare) return 1;
-    if (!own_room(in->avail.flex, in->need) && !xl_pool_mark()) return 0;
+    if (own_room(in->avail.flex, in->need)) return 1;   // the old rule gives it too, and is asked again when the pool is made
+    if (!xl_pool_mark()) return 0;
     sff_keep = in->own_spare;   // it is asked once more when the pool is made
     STAGE("X3 LEAST: own pool with %zu MB free, %u MB have to stay beside it, %u MB were the least of an earlier start", (size_t)in->avail.flex >> 20,
           (unsigned)(in->own_spare >> 20), g_xl_note.least);
     return 1;
 }
+static int xl_pool_lost(void) { return g_xl_trial && !g_mlr_sz && g_sfp.own && __atomic_load_n(&g_np.st, __ATOMIC_ACQUIRE) == NP_FAILED; }
 #else
 static size_t xl_pool_bytes(void) { return 0; }
+static int xl_pool_lost(void) { return 0; }
 #endif
 
 // What the plugin learned about a title (LOG_DIR/safe-<TITLE>.state, one digit; raw kernel calls, stdio faults in plugin_load):
@@ -14359,14 +14364,15 @@ static void camvec_note_good_fg_frame(void)   // the flip paths, next to late60_
     if (g_canvas_mode && __atomic_load_n(&cv_fault, __ATOMIC_ACQUIRE) != 0) return;
 #endif
     uint32_t n = __atomic_add_fetch(&g_camvec_fg_good, 1u, __ATOMIC_ACQ_REL);
-    if (n >= LATE60_GOOD_FG_FRAMES && __atomic_exchange_n(&g_camvec_strike_armed, 0, __ATOMIC_ACQ_REL) == 1) {
+    int one = 1;   // 2: the io thread has just taken the mark away, and writes. It comes back with the next pairs and goes here
+    if (n >= LATE60_GOOD_FG_FRAMES && __atomic_compare_exchange_n(&g_camvec_strike_armed, &one, 0, 0, __ATOMIC_ACQ_REL, __ATOMIC_RELAXED)) {
         vstrike_clear("camvec");
         STAGE("camvec: %u good FG frames with the camera path -> removed " LOG_DIR "/camvec-%s.strike", n, g_title_id);
     }
 }
 // io thread: the game makes the display's rate and is left alone (FULL RATE, Force FG at 60 Hz). No generated frame comes that would take the mark away, and
 // a start that is closed then would leave it: two in a row, and the camera path was off for this version. So the file goes back to what this start has
-// found, and is there again as soon as pairs come back. A look, open for 1.5 s, changes nothing.
+// found, and is there again as soon as pairs come back (not when generation is switched off meanwhile). A look, open for 1.5 s, changes nothing.
 static void camvec_rest_io(uint64_t now)
 {
     static uint64_t next;
@@ -14379,7 +14385,7 @@ static void camvec_rest_io(uint64_t now)
         if (!__atomic_compare_exchange_n(&g_camvec_strike_armed, &want, 2, 0, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) return;   // its 600th frame, just now
         if (g_camvec_leftover) vstrike_write("camvec", g_camvec_leftover); else vstrike_clear("camvec");
         lg("camvec: the game is left alone: the crash guard waits\n");
-    } else if (is == 2 && !alone && !look && vstrike_write("camvec", g_camvec_leftover + 1)) {
+    } else if (is == 2 && !alone && !look && fg_live_now() == 1 && vstrike_write("camvec", g_camvec_leftover + 1)) {
         if (!__atomic_compare_exchange_n(&g_camvec_strike_armed, &want, 1, 0, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) vstrike_clear("camvec");   // the set-up was refused meanwhile
     }
 }

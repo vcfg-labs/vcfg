@@ -1603,11 +1603,10 @@ static size_t total_shaved_bytes(void)
 }
 
 // Tail bytes the game was given and has not mapped yet (they take FlexibleMemory only then): what later shaves must leave
-// free. CUSA24705 (2.37, f:2452): 35 shaves in a row, each looked only at the free amount of the moment, 25 tails found none.
+// free (shave_tails_due). CUSA24705 (2.37, f:2452): 35 shaves in a row, each looked only at the free amount of the moment, 25 tails found none.
 // audio_fix keeps such tails unmapped on purpose.
-static size_t shave_tails_due(void)
+static size_t shave_tails_unmapped(void)
 {
-    if (cusa04529_audio_fix()) return 0;
     size_t due = total_shaved_bytes(), got = 0;
     uint32_t fn = __atomic_load_n(&g_flex_vmap_n, __ATOMIC_ACQUIRE);
     for (uint32_t i = 0; i < fn && i < FLEX_VMAP_MAX; i++) {
@@ -1622,6 +1621,7 @@ static size_t shave_tails_due(void)
     }
     return due > got ? due - got : 0;
 }
+static size_t shave_tails_due(void) { return cusa04529_audio_fix() ? 0 : shave_tails_unmapped(); }
 
 // Several streaming threads of a game allocate, map and release at the same time. This lock is held for the few stores into
 // g_shaves / g_shave_n only (never around a kernel call); readers walk the table without it: orig_len is written last.
