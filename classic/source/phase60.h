@@ -14,24 +14,49 @@
 //    slowest one and a little more is a safe lead.
 //  - The slowest of the last PACE_SPARE_RUN pairs (30 s) counts, and nothing gets shorter before so many have been seen: with fewer a long frame now and
 //    then is forgotten before the next one comes (pace_resync.h PaceSpare, 150 made-up games of 10 minutes).
-//  - It is never longer than the way of before was, 3 refreshes, or a rough game would be later on the screen for a few late pairs less. A frame that needs
-//    more is late either way and says nothing; where more than one in ten does, the scene is heavy, and the head start goes up to what SUBMIT FIRST gives, 4.
+//  - It is never longer than 2.75 refreshes: the way of before gave 3 at the most, and a rough game would be later on the screen for a few late pairs less.
+//    A frame that needs more than that is late either way and says nothing; where more than one in ten does, the scene is heavy, and the head start goes up
+//    to what SUBMIT FIRST gives, 4.
 //  - A pair that is late, and would have been in time without our hold, is a loss of ours. The head start covers it at once, and what counts is twice as long from
 //    there on, up to PACE_SPARE_RUN_MAX pairs. So many without one, and without one that only the long memory has caught, and it is 30 s again.
 //  - It gets shorter by a quarter of a refresh in a second: a frame of the game takes 0.14 ms longer then, which nobody sees. The pairs stay on their
 //    refreshes all the while.
+//  - The screen has the last word: a pair it has shown in time was done in time, whoever saw it late (the monitor thread wakes up to 16 ms late in some games).
+// Where it steps aside, and the game has the way of before:
+//  - Every frame waits for the canvas before it here, so every frame pays for one. With 33 to 37 ms on the GPU that is 20 + 20, where the way of before
+//    leaves every second canvas out and the game keeps its 30. More than one pair in 20 that has waited for a canvas and takes three refreshes: aside for 30 s,
+//    twice as long each time.
+//  - The frames of a game may start by something else than our release: a main loop with a limiter of its own that hands them to a thread for the submits,
+//    and that thread is the one we hold. A later release makes nothing younger there, the frames only wait longer (p60_no_use).
+// Such a thread has another trouble with a hold: what has gathered in front of it in a stall never gets through at the pace of the display. 30 to 50 ms more
+// until a frame is seen, and the state in which such a game dies of a hold (pace_policy.h OWN PACE). So behind a stall the next frames go out as they come,
+// alone, or the queue of the display would hold them. Were two and more ready at once, or one in less than a millisecond, which is no frame's work, and the
+// ones behind them come at 30 with nothing left in that queue, then this is such a game: aside (p60_let). Without a stall they gather too, when that limiter is a little faster than the display (1/30 s against 33.37 ms):
+// the time from our release to the hand-over falls to next to nothing over a minute. Where it has done that the first frames are let go once more, two
+// minutes after the last time, then four, eight and sixteen.
 #define P60_LATCH  1550u        // us, main.c PLL_LATCH_US: a flip has to be ready so long before its refresh
 #define P60_PARTS  8u           // the slowest frame of each eighth of the pairs that count
-#define P60_OLD    3u           // refreshes from the start of a frame to its generated one with the hold before the submit
-#define P60_MOST   4u           // ... and with SUBMIT FIRST. A frame that needs more cannot make 30, nothing holds it
+#define P60_STOP   3u           // refreshes: no wait of ours is longer
+#define P60_TOP4   11u          // the longest head start, in quarters of a refresh
+#define P60_MOST   4u           // ... and in a heavy scene, refreshes: that of SUBMIT FIRST. A frame that needs more cannot make 30, nothing holds it
 #define P60_TENTH  10u          // one frame in ten ...
 #define P60_HEAVY  30u          // ... and three times that: a heavy scene
+#define P60_LONG   20u          // one pair in 20 of three refreshes ...
+#define P60_ASIDE  120u         // ... and six times that: aside
+#define P60_ASIDE_US 30000000ull
+#define P60_LET    11u          // frames that are not held behind a stall: what a game queues, the time its flips take, and ...
+#define P60_NOWORK 1000u        // us
+#define P60_BEAT   3u           // ... so many at 30 show its limiter
+#define P60_FAST   5u           // so many that were ready at once: more than a game queues, nothing of its own holds this one
+#define P60_THIN   2000u        // us
+#define P60_AGAIN  3600u        // frames, 2 minutes: 34 us in each of them are more than two frames that wait. Sooner it would find one, and that proves nothing
+#define P60_BLIND  4u           // so many behind them say nothing about the need: the flips of those are still in the queue
 typedef struct {
     int64_t lead;                   // us; 0: not started
     int64_t most[P60_PARTS];        // the longest need of each eighth
     uint32_t n, part, seen, run;    // pairs in the running eighth, which one; pairs seen, up to a run; how many count
     uint32_t fails, calm;           // our losses; pairs since the last one
-    uint32_t over; int heavy;       // frames that need more than P60_OLD: up by P60_TENTH for each, down by one for each other
+    uint32_t over; int heavy;       // frames that need more than P60_TOP4: up by P60_TENTH for each, down by one for each other
     uint32_t behind;                // so many frames to come wait for such a one: their need is its own
     int64_t extra;                  // us more, for pairs that were done in time by our measure and came late all the same
     // the frame under way
@@ -40,12 +65,22 @@ typedef struct {
     int64_t room;                   // from its start to the refresh of its generated frame
     uint32_t held, held_was, frame; // how long we held the next one before its start; this one
     int in_time;                    // the pair before was done in time
+    uint64_t done, due;             // its canvas, as the thread that flips has seen it, 0: not yet; when the frame under way was to start
+    // aside
+    uint64_t aside;                 // until then the way of before has the game, ~0: to the end of the start
+    uint32_t slow, tries;           // up by P60_LONG for each pair of three refreshes, down by one for each other; how often it was aside
+    uint32_t let, quick, beat, blind;   // so many frames to come are not held; those that were ready at once; those at 30 behind them; so many are not measured
+    uint64_t handed;                // the hand-over of the frame before
+    int nowork, ask;                // one of the first came in less than P60_NOWORK; a stall or a loading screen: that is to be done as soon as it is over
+    int32_t own, own_top; uint32_t since, looks;   // release -> hand-over, smoothed; its longest since the last look with p60_let; frames since then; such looks without a stall
+    int32_t mark_own; int64_t mark; uint32_t idle;   // p60_no_use: that time and the head start at the last step; steps in a row
 } Phase60;
+static inline int64_t p60_top(const Phase60 *p, uint32_t vb_us) { return p->heavy ? (int64_t)P60_MOST * vb_us : (int64_t)P60_TOP4 * vb_us / 4; }
 static inline int64_t p60_want(const Phase60 *p, uint32_t vb_us)   // an eighth of a refresh is what PaceSpare leaves as well
 {
     int64_t m = 0;
     for (uint32_t i = 0; i < P60_PARTS; i++) if (p->most[i] > m) m = p->most[i];
-    const int64_t max = (p->heavy ? P60_MOST : P60_OLD) * vb_us;
+    const int64_t max = p60_top(p, vb_us);
     m += vb_us / 8u + p->extra;
     return m < max ? m : max;
 }
@@ -67,7 +102,7 @@ static inline void p60_fail(Phase60 *p)
 static inline int p60_note(Phase60 *p, uint64_t done_us, uint32_t waits_us, uint32_t vb_us)
 {
     const int64_t all = (int64_t)(done_us + P60_LATCH - p->rel_was), over = all - p->room, need = all > (int64_t)waits_us ? all - waits_us : 0;
-    const int old = need <= (int64_t)(P60_OLD * vb_us);
+    const int old = need <= (int64_t)(P60_TOP4 * vb_us / 4u);   // no more than the way of before had for it
     p->sub = 0u;
     p->in_time = over <= 0;
     if (!p->run) p->run = PACE_SPARE_RUN;
@@ -81,13 +116,13 @@ static inline int p60_note(Phase60 *p, uint64_t done_us, uint32_t waits_us, uint
     if (need > p->most[p->part]) p->most[p->part] = need;
     p->seen += p->seen < PACE_SPARE_RUN;
     if (old && over > 0 && over <= (int64_t)p->held_was) { p60_fail(p); return 1; }
-    if (++p->calm >= PACE_SPARE_RUN_MAX) { p->calm = 0u; p->run = PACE_SPARE_RUN; p->extra = 0; }
+    if (++p->calm >= PACE_SPARE_RUN_MAX) { p->calm = p->tries = 0u; p->run = PACE_SPARE_RUN; p->extra = 0; }
     return 0;
 }
 // Its canvas has been seen done, or not yet at `now`, in the wait behind it: is it late, the head start covers that at once. The next hook has the whole measure.
 static inline void p60_early_look(Phase60 *p, uint64_t now_us, uint32_t vb_us)
 {
-    const int64_t all = (int64_t)(now_us + P60_LATCH - p->rel_was), max = (p->heavy ? P60_MOST : P60_OLD) * vb_us;
+    const int64_t all = (int64_t)(now_us + P60_LATCH - p->rel_was), max = p60_top(p, vb_us);
     if (all <= p->room || all > max) return;
     if (all + (int64_t)(vb_us / 8u) > p->lead) p->lead = all + vb_us / 8u < max ? all + vb_us / 8u : max;
 }
@@ -96,6 +131,53 @@ static inline void p60_slipped(Phase60 *p, uint32_t vb_us)
 {
     p->extra = p->extra + vb_us / 16u < vb_us / 4u ? p->extra + vb_us / 16u : vb_us / 4u;
     p60_fail(p);
+}
+// The real frame of a pair has come a refresh late behind a wait for a canvas, or not. Returns 1 when that is too often: aside from now_us on.
+static inline int p60_long(Phase60 *p, int late, uint64_t now_us)
+{
+    p->slow = late ? p->slow + P60_LONG : p->slow - (p->slow != 0u);
+    if (p->slow < P60_ASIDE) return 0;
+    p->slow = 0u;
+    p->aside = now_us + (P60_ASIDE_US << p->tries);
+    if (p->tries < 3u) p->tries++;
+    return 1;
+}
+// Once a frame: own_us from our release to its hand-over, empty: the real frame before it is on the screen or next. p->let is set where the next one is
+// not to be held. Returns 1: a game that limits itself, and its frames have been waiting for the thread that flips.
+static inline int p60_let(Phase60 *p, int stall, int load, uint64_t handed_us, uint32_t own_us, int empty, uint32_t vb_us)
+{
+    const uint64_t dt = handed_us - p->handed;
+    int queue = 0;
+    p->handed = handed_us;
+    p->ask |= stall || load;
+    if (p->let) {
+        p->let--;
+        if (own_us < vb_us) { p->beat = 0u; p->nowork |= own_us < P60_NOWORK; if (++p->quick >= P60_FAST) p->let = 0u; }
+        else if (!p->quick) p->let = 0u;                       // the first one was not ready: nothing has waited
+        else {
+            p->beat = empty && dt + vb_us / 4u > 2u * vb_us && dt < 2u * vb_us + vb_us / 4u ? p->beat + 1u : 0u;
+            if (p->beat >= P60_BEAT) { p->let = 0u; queue = p->quick >= 2u || p->nowork; }
+        }
+    }
+    if (++p->since >= P60_AGAIN << p->looks && p->own < (int32_t)P60_THIN && p->own_top - p->own > (int32_t)(vb_us / 4u)) { p->ask = 1; p->looks += p->looks < 3u; }
+    if (load) p->let = 0u;
+    else if (p->ask) { p->ask = 0; p->let = P60_LET; p->quick = p->beat = p->since = 0u; p->own_top = p->nowork = 0; }
+    if (p->let) p->blind = P60_BLIND + 1u;
+    else if (p->blind) p->blind--;
+    return queue;
+}
+// While the head start comes down: does the time from our release to the hand-over fall with it? Then the frame starts by something else than our release (the
+// limiter of a main loop, the display) and has only waited less for this thread. In any other game the two have nothing to do with each other, but a scene that
+// gets lighter takes both down, so it has to be seen in three steps of a quarter of a refresh, one behind the other: half of the way each time.
+static inline int p60_no_use(Phase60 *p, uint32_t own_us, uint32_t vb_us)
+{
+    p->own = p->own ? p->own + ((int32_t)own_us - p->own) / 16 : (int32_t)own_us;
+    if (p->own > p->own_top) p->own_top = p->own;
+    if (!p->mark || p->lead > p->mark) { p->mark = p->lead; p->mark_own = p->own; p->idle = 0u; return 0; }
+    if (p->mark - p->lead < (int64_t)(vb_us / 4u)) return 0;
+    p->idle = 2 * (int64_t)(p->mark_own - p->own) >= p->mark - p->lead ? p->idle + 1u : 0u;
+    p->mark = p->lead; p->mark_own = p->own;
+    return p->idle >= 3u;
 }
 // Once a frame: the head start goes to what is wanted, up at once, down slowly.
 static inline void p60_step(Phase60 *p, uint64_t dt_us, uint32_t vb_us)

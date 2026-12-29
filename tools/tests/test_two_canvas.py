@@ -741,7 +741,7 @@ class TestTwoCanvas(unittest.TestCase):
         self.assertIn('cv_two_on = beta_flag_eff(two ? t : NULL, g_is_neo <= 0 && beta_default("two_canvas"), 1);', MAIN)
         self.assertEqual(len(re.findall(r"\bcv_two_on = ", MAIN + LIVE)), 1)
         # said before the canvas of each frame is built, in the only hook that uses it (route 1)
-        self.assertRegex(MAIN, r"cv_two_free = g_submit_free != 0 && !g_own_pace\.go;[^\n]*\s+if \(nm_out > 1u\)\s+n = canvas_build_multi\(&mine, g_buf\[index\]")
+        self.assertRegex(MAIN, r"cv_two_free = g_submit_free != 0 && !g_own_pace\.go;[^\n]*\s+if \(alone\) n = 0u;\s+else if \(nm_out > 1u\)\s+n = canvas_build_multi\(&mine, g_buf\[index\]")
         self.assertEqual(MAIN.count("cv_two_free = "), 1)
         # who looks at a canvas in flight looks at both
         self.assertIn("if (canvas_slot_open(osd_slot)) continue;", MAIN)

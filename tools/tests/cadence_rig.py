@@ -18,6 +18,9 @@ drv_hold (vout=1): the driver keeps a list of ours back until the GPU is idle, s
 their flip; drv_always=1: all of that time, an idle GPU too. pair236=1 (vout=1, canvas=0): pairs of the 2.36 engine without a present copy, which nobody waits for. gnm_from, gnm_to: between
 these frames the game flips with SubmitAndFlip.
 
+mon_lag_in, mon_lag: one look of the monitor thread in so many comes up to that many us late. free_from, free_to: the governor lets the game go.
+End of a run: hold_us the longest hold behind a hook, spin_us what the timed waits have spun, aside PHASE60 (how often, 9 for good).
+
 deep_at, deep: from that frame on the pacer is so many real frames behind, as hitches leave it: the flip queue stays that much fuller.
 
 Used by test_cadence_table.py (the pinned default cadence) and test_slot_plan.py. `build(root)` takes another source
@@ -202,9 +205,11 @@ static volatile uint32_t g_pll_period_q8 = (16683u << 8) | 85u, g_pll_t_interp_q
 static volatile uint32_t g_pair_slots = 2u, g_pll_t_permille = 500u, g_pll_lock;
 static volatile uint32_t g_last_pace_us, g_unpaced_frame_us = 33366u, g_osd_frame_ms_x10;
 /* REACH, flag hfr60_tier off in this rig: no x2 cap, the 30 fps lock stays */
+static uint32_t g_flips;
 static volatile uint32_t cv_gov_nm_cap;
 static volatile uint32_t cv_gov_planned; static volatile uint64_t cv_rm_due[32];
-static int cv_gov_lock_free(void) { return 0; }
+static int free_from = -1, free_to;          /* the governor lets the game go in these frames (FREE30) */
+static int cv_gov_lock_free(void) { return free_to && (int)g_flips - 1 >= free_from && (int)g_flips - 1 < free_to; }
 static volatile uint32_t cv_gov_vb_us = 16683u, cv_gov_n_mids = 1u, cv_gov_pair_slots = 2u, cv_gov_hold_now;
 static volatile int g_mon_fine;              /* PHASE60 */
 static volatile int cv_gov_pace_ask, cv_gov_pace_can; static volatile uint64_t cv_gov_pace_t;
@@ -212,7 +217,7 @@ static volatile uint32_t cv_gov_own60;   /* HFR60T (canvas_live.h): the hooks te
 static uint32_t g_pll_shortened, g_ema_frame_us = 33366u, g_cpu_ema_us, g_dt_ring[3] = { 33366u, 33366u, 33366u };
 static uint64_t g_pair_next, g_pace_next, g_dbl_frames;
 static int64_t g_pace_off;
-static uint32_t g_pace_gap_run, g_pace_timeouts, g_pace_resync, g_pace_fix, g_flips, g_vo_submit_flips;
+static uint32_t g_pace_gap_run, g_pace_timeouts, g_pace_resync, g_pace_fix, g_vo_submit_flips;
 static volatile uint64_t g_reals_shown, g_mids_shown, g_rel_t;
 static volatile uint32_t g_cur_pending_flips;
 static volatile int g_last_real_buf = -1;
@@ -293,6 +298,18 @@ static void mon_poll(void)
 #define STEP_NS 10000
 #define POLL_NS 500000
 static int64_t next_poll = 130000, looks;
+static int mon_lag_in; static int64_t mon_lag_ns, mon_until;     /* one look of the monitor in so many comes up to this late: the game has the cores */
+static int mon_late(void)
+{
+    static uint32_t s = 7u;
+    if (!mon_lag_in || mon_until) { if (T < mon_until) next_poll = mon_until; return T < mon_until; }
+    s = s * 1103515245u + 12345u;
+    mon_until = 1;
+    if ((s >> 8) % (uint32_t)mon_lag_in) return 0;
+    s = s * 1103515245u + 12345u;
+    next_poll = mon_until = T + 1 + (int64_t)((s >> 8) % 1000u) * mon_lag_ns / 1000;
+    return 1;
+}
 /* The monitor thread, main.c cc_mon_wait: with monev (the default since 2.38-beta2) it wakes at a vblank, when a canvas goes out and after the
    time of the real cc_mon_timeout_us, each a little late; without, every 500 us. RIG_MON=poll / events picks one, else what the tree does. */
 #define WAKE_NS @WAKE@
@@ -332,22 +349,29 @@ static void advance_to(int64_t t)
                 memmove(q, q + 1, sizeof(q[0]) * (size_t)(--qn));
             }
         }
-        if (T >= next_poll) { mon_poll(); next_poll = mon_next(); }
+        if (T >= next_poll && !mon_late()) { mon_poll(); mon_until = 0; next_poll = mon_next(); }
     }
 }
 static void sceKernelUsleep(uint32_t us) { advance_to(T + (int64_t)us * 1000 + 20000); }
-static void cc_wait_until(uint64_t target) { advance_to((int64_t)target); }
+static int64_t spin_ns;                      /* what the real one does not sleep (cpu_cost.h cc_spin_sleep_us) */
+static void cc_wait_until(uint64_t target)
+{
+    const int64_t d = (int64_t)target - T;
+    if (d > 0) spin_ns += d > 1500000 ? 1000000 : d;
+    advance_to((int64_t)target);
+}
 static int32_t sceVideoOutGetVblankStatus(int32_t h, VoVblankStatus *s)
 {
     (void)h; s->count = (uint64_t)vb_n; s->processTime = (uint64_t)(vb_at(vb_n) / 1000); return 0;
 }
-static int mute_at = -1;                     /* VideoOut gives no status in this frame */
+static int mute_at = -1, ahead_at = -1;      /* VideoOut gives no status in this frame; its time is 0.3 s ahead */
 static int32_t read_flip_status(int32_t h, VoFlipStatus *s)
 {
     (void)h; memset(s, 0, sizeof(*s));
     s->count = (uint64_t)flip_count; s->processTime = (uint64_t)(flip_time / 1000);
     s->currentBuffer = on_screen; s->flipPendingNum = qn;
     if (cur_frame == mute_at) return -1;
+    if (cur_frame == ahead_at) s->processTime += 300000u;
     return 0;
 }
 static uint32_t cc_pending_flips(void) { return @EVENTS@ ? (uint32_t)qn : g_cur_pending_flips; }
@@ -570,7 +594,7 @@ static uint32_t over_n, lost_n, miss_n;      /* flips into a full queue; frames 
 static uint32_t twice_n, orphan_n;           /* the game's work sent a second time; flips of a frame whose work was refused */
 static uint32_t blank_n;                     /* shown though its work never went to the GPU */
 static uint32_t dup_n, given_n;              /* a frame of the game taken twice; frames it gave up after `tries` refusals */
-static int64_t hook_max;                     /* the longest stay of the game's thread in one call */
+static int64_t hook_max, hold_max;           /* the longest stay of the game's thread in one call, and in the hold behind it */
 static int refused_f = -1, real_f = -1, game_rc;
 static int dcb_mem_ok(uintptr_t a, size_t n) { (void)a; (void)n; return 1; }
 #include "flip_stats.h"   /* the real counters of large flips */
@@ -787,7 +811,8 @@ int main(int argc, char **argv)
     fg_on = (int)A("fg", 1);
     if (!fg_on) { g_cfg.framegen = 0; g_fg_off = 1; }
     int limit_from = (int)A("limit_from", 0);   /* the game's limiter begins at this frame */
-    early = (int)A("early", 0); drop = (int)A("drop", 0); mute_at = (int)A("mute_at", -1);
+    early = (int)A("early", 0); drop = (int)A("drop", 0); mute_at = (int)A("mute_at", -1); ahead_at = (int)A("ahead_at", -1);
+    free_from = (int)A("free_from", -1); free_to = (int)A("free_to", 0); mon_lag_in = (int)A("mon_lag_in", 0); mon_lag_ns = (int64_t)(A("mon_lag", 0) * 1000);
     cv_gov_tier = (uint32_t)A("tier", 0);
     lite = A("lite", 0); net = (int)A("net", 0);
     if ((int)A("native60", 0)) { g_detected_60fps = 1; g_hfr_60_regime = hz >= 100; }   /* the frame-120 auto-detect */
@@ -850,6 +875,7 @@ int main(int argc, char **argv)
         if (g_rel_t) {   /* flip_inner_ex: the game's own time release -> hand-over */
             uint64_t us = sceKernelGetProcessTime() - g_rel_t;
             g_rel_t = 0;
+            @P60_OWN@
             g_cpu_ema_us = g_cpu_ema_us ? (g_cpu_ema_us * 7u + (uint32_t)us) / 8u : (uint32_t)us;
         }
         handed[k] = T;
@@ -892,7 +918,7 @@ int main(int argc, char **argv)
         eop_flipped = k;
         lost_n += !game_rc && real_f != k;
         given_n += game_rc != 0;
-        @LOCK_HOLD@
+        { const int64_t in = T; @LOCK_HOLD@ if (T - in > hold_max) hold_max = T - in; }
         h_end[k] = T;
         gov_changes += k && (gov_seen[0] != cv_gov_n_mids || gov_seen[1] != cv_gov_pair_slots);   /* cv_gov_sample: its windows start again */
         gov_seen[0] = cv_gov_n_mids; gov_seen[1] = cv_gov_pair_slots;
@@ -919,8 +945,8 @@ stopped:
         printf("G %d %lld %lld %lld %u %u %u %llu %lld %lld %u %u %u %u %u\n", k, (long long)content[k], (long long)handed[k], (long long)done_t[k],
                plan_log[k][0], plan_log[k][1], plan_log[k][2], (unsigned long long)due_log[k], (long long)f60_log[k][0], (long long)f60_log[k][1],
                in_log[k][0], in_log[k][1], in_log[k][2], in_log[k][3], in_log[k][4]);
-    printf("E stall_us %llu qpeak %d over %u regime %d busy %u c236 %u c236_in %u gov %u reg_changes %u sub %u tight %u lost %u miss %u section_us %u copies %u twice %u orphan %u fault %u again %u dup %u given %u hook_us %u blank %u keep %u lag %u known %u on %u gen10 %u pend_bad %u drained %u behind %u left %u full %u first %u plate_late %u letgo %u\n", (unsigned long long)(stall_ns / 1000), qpeak,
-           over_n, g_hfr_60_regime, busy_skips, c236_n, c236_in, gov_changes, reg_changes, g_last_sub_mult, @TIGHT@, lost_n, miss_n, (uint32_t)(sect_max / 1000), copies_n, twice_n, orphan_n, fault_n, again_n, dup_n, given_n, (uint32_t)(hook_max / 1000), blank_n, keep_n, @F60_END@, @QD_N@, @TWO_N@, @FIRST@, plate_late, @VL_N@);
+    printf("E stall_us %llu qpeak %d over %u regime %d busy %u c236 %u c236_in %u gov %u reg_changes %u sub %u tight %u lost %u miss %u section_us %u copies %u twice %u orphan %u fault %u again %u dup %u given %u hook_us %u blank %u keep %u lag %u known %u on %u gen10 %u pend_bad %u drained %u behind %u left %u full %u first %u plate_late %u letgo %u hold_us %u spin_us %u aside %u\n", (unsigned long long)(stall_ns / 1000), qpeak,
+           over_n, g_hfr_60_regime, busy_skips, c236_n, c236_in, gov_changes, reg_changes, g_last_sub_mult, @TIGHT@, lost_n, miss_n, (uint32_t)(sect_max / 1000), copies_n, twice_n, orphan_n, fault_n, again_n, dup_n, given_n, (uint32_t)(hook_max / 1000), blank_n, keep_n, @F60_END@, @QD_N@, @TWO_N@, @FIRST@, plate_late, @VL_N@, (uint32_t)(hold_max / 1000), (uint32_t)(spin_ns / 1000), @P60_ASIDE@);
     return 0;
 }
 """
@@ -1063,6 +1089,8 @@ def source(root: pathlib.Path = ROOT, say: bool = False) -> str:
         "@P60_ARG@": 'g_phase60 = (int)A("phase60", 0); if (A("p60_run", 0)) g_p60.run = (uint32_t)A("p60_run", 0);' if p60 else "",
         "@P60_ON@": "g_phase60 && g_p60.lead" if p60 else "0",
         "@P60_SW@": 'if (k == (int)A("p60_at", -1)) g_phase60 = (int)A("p60_to", 1);' if p60 else "",
+        "@P60_OWN@": "g_p60w.us = (uint32_t)us;" if p60 and " slow, us; } g_p60w;" in m else "",
+        "@P60_ASIDE@": "g_p60.aside == ~0ull ? 9u : g_p60.tries" if p60 and "uint64_t aside;" in _read(s / "phase60.h") else "0u",
         "@P60_LOG@": "f60_log[k][0] = g_p60.lead; f60_log[k][1] = g_p60.fails;" if p60 else "",
         "@TIGHT@": "g_lk.tight" if lock and "tight" in m else "0u",
         "@LOCK_HOLD@": "if (!vout) lock_hold(1, g_flips);" if lock else "", "@LOCK_VO@": "lock_hold(handle, vf);" if lock else "",
