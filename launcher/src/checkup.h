@@ -149,7 +149,7 @@ static inline int cu_hopeless(const CuIn *in)
 {
     const LastRun *r = &in->last;
     if (r->have && !r->fg && !cu_later(r) && !strcmp(r->why, "native60") && r->hz < 100 && in->hz < 100) return 2;
-    return r->have && !r->fg && !r->next && (!strcmp(r->why, "memory") || !strcmp(r->why, "counts") || !strcmp(r->why, "unable") || !strcmp(r->why, "stall") || !strcmp(r->why, "format") || !strcmp(r->why, "size"));
+    return r->have && !r->fg && !r->next && (!strcmp(r->why, "memory") || !strcmp(r->why, "counts") || !strcmp(r->why, "unable") || !strcmp(r->why, "late") || !strcmp(r->why, "stall") || !strcmp(r->why, "format") || !strcmp(r->why, "size"));
 }
 static inline int cu_suggest(const CuIn *in)
 {

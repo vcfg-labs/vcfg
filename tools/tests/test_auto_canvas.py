@@ -197,7 +197,7 @@ def build_ladder_harness(tmpdir: pathlib.Path) -> str:
     ladder_part = fn(main_c, "static int late60_can_start(void)") + without(
         # not the ladder: the camvec / PRODIAG log lines and the pro watchdog, the crash file rotation
         between(main_c, "#define AUTO_CANVAS_FILE ", "// Shared FG context initializer"),
-        "static int camvec_scope_now(", "static void camvec_boot(void)", "static void prodiag_log_reg(",
+        "static void camvec_rest_io(uint64_t now)", "static int camvec_scope_now(", "static void camvec_boot(void)", "static void prodiag_log_reg(",
         "static void prodiag_log_frame120(", "static void prodiag_wd_poll(", "static void prodiag_wd_look(", "static int crash_rotate_stale(void)")
     boot_snip = between(main_c, "        g_auto_canvas = g_bench_enabled ? 0 : auto_canvas_read_flag();",
                         "        if (m == 8 && !g_bench_enabled && !g_canvas_mode)\n")
@@ -958,6 +958,8 @@ static struct {{ int src, own, physhm_after, tried; }} g_sfp;
 static void own_unused(void) {{}}
 static int sfp_slow_asked(void) {{ return 0; }}
 static int own_marked(void) {{ return 0; }}
+static uint64_t xl_pool_spare(size_t flex);   /* x3_least.h comes with the scanout_share part below; its flag file is not there (test_x3_least.py) */
+static int xl_pool_taken(const MpIn *in) {{ (void)in; return 1; }}
 static int sfp_ok_read(void) {{ return 0; }}
 static size_t sfp_avail(void) {{ return 0; }}
 static void *sfp_thread(void *arg) {{ return arg; }}
@@ -984,6 +986,9 @@ static int32_t sceKernelAvailableDirectMemorySize(off_t s, off_t e, size_t a, of
 static int mlr_on(void) {{ return 0; }}   /* X3 RESERVE: test_x3_reserve.py */
 static int mlr_read(const char *p, char *t, size_t n) {{ (void)p; (void)t; (void)n; return 0; }}
 static size_t mlr_ups_bytes(void) {{ return 0; }}
+static size_t xl_pool_bytes(void) {{ return 0; }}
+static volatile int g_menu_open, g_xl_refused;
+static char g_game_ver[8] = "?"; static int g_xl_trial;
 {ss_fn}
 {mem_gate}
 {fn(main_c, "static int classic_memo_res_stale(")}

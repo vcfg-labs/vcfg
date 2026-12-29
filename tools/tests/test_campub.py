@@ -20,6 +20,8 @@
     GV_SET_DM_ONLY still the dev arming at load, nothing of the path at plugin load in a public build, the CAMPROD gates
     unchanged (g_camrun && gvcam_no_vectors()), the vote's mailbox off .bss, the strike deleted by a new version.
 """
+import contextlib
+import io
 import pathlib
 import sys
 
@@ -75,7 +77,8 @@ static int stage_n = 0; static char stage_last[300];
 #define STAGE(...) do { snprintf(stage_last, sizeof(stage_last), __VA_ARGS__); stage_n++; } while (0)
 static int fg_live = 1;
 static int fg_live_now(void) { return fg_live; }
-static int full; static int full_state(void) { return full; } static struct { int rest; } g_f60_rest;   /* FULL RATE: 1 the game is left alone, 2 looked at */
+static int full; static int full_state(void) { return full; } static struct { int rest, look; } g_f60_rest;   /* FULL RATE: 1 the game is left alone, 2 looked at */
+static void lg(const char *f, ...) { (void)f; }
 /* a one-file disk */
 static char disk_name[96]; static int disk_has = 0, disk_fail = 0, fd_open = 0;
 static char disk_txt[256], strike_txt[64]; static int camvec_file = 0;
@@ -160,6 +163,46 @@ int main(void)
     for (full = 1; full < 3; full++) ASSERT(!scope_got(0) && !scope_got(1));   /* nothing is generated: no guard, its 600 frames would never come */
     full = 0; ASSERT(scope_got(0)); g_f60_rest.rest = 1; ASSERT(!scope_got(0) && !scope_got(1)); g_f60_rest.rest = 0; ASSERT(scope_got(0));   /* Force FG at 60 Hz: the same */
     g_canvas_mode = 0; ASSERT(!scope_got(1)); g_canvas_mode = 1;
+    /* armed under pairs, then the game is left alone before 600 of them: a start that is closed then leaves the file as it has found it, twice in a row too */
+    uint64_t t = 1000000;
+#define REST(f, r, l) do { full = f; g_f60_rest.rest = r; g_f60_rest.look = l; camvec_rest_io(t += 1000000); } while (0)
+    for (int way = 0; way < 2; way++) for (int left = 0; left < 2; left++) {
+        const char *with = left ? "camvec 2\n" : "camvec 1\n";
+#define ALONE() REST(!way, way, 0)
+#define LOOK() REST(way ? 0 : 2, way, way)
+#define AS_FOUND() (left ? disk_has && !strcmp(strike_txt, "camvec 1\n") : !disk_has)
+        g_camvec_strike_armed = 0; disk_has = 0; if (left) put_strike("camvec 1\n");
+        boot(NULL); ASSERT(g_camvec_leftover == left && struck_got == 0 && arm_got() == 1 && !strcmp(strike_txt, with));
+        for (int i = 0; i < 400; i++) camvec_note_good_fg_frame();
+        LOOK(); ASSERT(disk_has && !strcmp(strike_txt, with));                 /* a look: 1.5 s */
+        ALONE(); ASSERT(AS_FOUND());
+        for (int i = 0; i < 700; i++) camvec_note_good_fg_frame();
+        ASSERT(AS_FOUND() && g_camvec_fg_good == 400u);                        /* nothing counts while nobody guards */
+        LOOK(); ASSERT(AS_FOUND()); ALONE(); ASSERT(AS_FOUND());
+        REST(0, 0, 0); ASSERT(disk_has && !strcmp(strike_txt, with) && g_camvec_strike_armed == 1);   /* pairs again: guarded again */
+        for (int i = 0; i < 199; i++) camvec_note_good_fg_frame();
+        ASSERT(disk_has); camvec_note_good_fg_frame(); ASSERT(!disk_has && !g_camvec_strike_armed);
+        ALONE(); REST(0, 0, 0); ASSERT(!disk_has);                             /* proven: over */
+        /* the disk is full when the pairs come back: asked again; a set-up that is refused meanwhile needs no guard */
+        ASSERT(arm_got() == 1); ALONE(); disk_fail = 1; REST(0, 0, 0); ASSERT(g_camvec_strike_armed == 2); disk_fail = 0; REST(0, 0, 0); ASSERT(g_camvec_strike_armed == 1 && disk_has);
+        ALONE(); drop_got(); REST(0, 0, 0); ASSERT(!g_camvec_strike_armed && AS_FOUND());
+    }
+    /* ten starts of a title that dies at one moment: 0 under the pairs, 1 while it is left alone, 2 a tenth of a second behind the return of the pairs. The path is off from the third
+       start on. 3: it does not die, the player closes it while it is left alone: that never counts */
+    for (int when = 0; when < 4; when++) {
+        int ran = 0; disk_has = 0;
+        for (int i = 0; i < 10; i++) {
+            g_camvec_strike_armed = 0; full = 0; g_f60_rest.rest = g_f60_rest.look = 0;
+            boot(NULL); if (struck_got) continue;
+            ASSERT(arm_got() == 1); ran++;
+#define GO(ms, pairs) for (int k = 0; k < (ms) / 16; k++) { t += 16000; if (pairs) camvec_note_good_fg_frame(); camvec_rest_io(t); }
+            GO(5000, 1); if (!when) { camvec_crashed(); continue; }
+            full = 1; GO(3000, 0); if (when == 3) continue; if (when == 1) { camvec_crashed(); continue; }
+            full = 0; GO(100, 1); camvec_crashed();
+        }
+        ASSERT(ran == (when == 3 ? 10 : 2));
+    }
+    full = 0; g_camvec_strike_armed = 0; disk_has = 0; camvec_crashed(); ASSERT(!disk_has);   /* no camera path in this start */
     printf("B main.c: flag absent -> default, '0' -> off, '1' / CUSA / '2' -> forced, list without the title -> off; "
            "strike written by gv before the set-up (count 1); one leftover -> tried again, count 2; two in a row -> off; "
            "old-format text = 1; removed after 600 good FG frames "
@@ -185,6 +228,17 @@ def part_b() -> None:
            T.cut(MAIN_C, "static int __attribute__((unused)) late60_decide("))
     assert "LATE60_GOOD_FG_FRAMES 600u" in MAIN_C
     print(T.run_c("campub_b", T.PRE + B_PRE + l60 + core + boot + B_MAIN), end="")
+    mark = 'if (__atomic_load_n(&g_camvec_strike_armed, __ATOMIC_ACQUIRE) == 2) vstrike_write("camvec", g_camvec_leftover + 1);'
+    for name, bad in (("a crash behind the back of the guard is let go", ""), ("the crash of any start counts", 'vstrike_write("camvec", g_camvec_leftover + 1);'), ("it never adds up", mark.replace(" + 1", ""))):
+        assert core.count(mark) == 1
+        try:
+            with contextlib.redirect_stdout(io.StringIO()):
+                T.run_c("campub_b_broken", T.PRE + B_PRE + l60 + core.replace(mark, bad) + boot + B_MAIN)
+        except AssertionError:
+            continue
+        raise SystemExit("NOT caught: " + name)
+    hooks = (SRC / "debug_hooks.h").read_text(encoding="utf-8")
+    assert hooks.count("    CAMVEC_CRASHED();") == 1 and "#define CAMVEC_CRASHED() camvec_crashed()" in MAIN_C   # the crash handler asks
 
 
 C_PRE = r"""

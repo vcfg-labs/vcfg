@@ -956,6 +956,14 @@ static void crash_sig_handler(int sig, void *info, void *uctx)
 #ifndef SPARE_CRASHED   /* the same without spare.h */
 #define SPARE_CRASHED() 0
 #endif
+#ifndef XL_CRASHED   /* the same without x3_least.h */
+#define XL_CRASHED() ((void)0)
+#endif
+    XL_CRASHED();   // x3_least.h: a start with memory on the word of the title's note. Not again in this version
+#ifndef CAMVEC_CRASHED   /* the same without the camera path */
+#define CAMVEC_CRASHED() ((void)0)
+#endif
+    CAMVEC_CRASHED();   // its guard, where the mark is not on the disk just now
     const int spare_hit = SPARE_CRASHED();   // spare.h: the mark spare-<title>.lost says it, the Pro path keeps its try
 #ifndef LEFT_ALONE   /* the same without full_rate.h */
 #define LEFT_ALONE() 0
@@ -987,12 +995,17 @@ static void crash_sig_handler(int sig, void *info, void *uctx)
 #ifndef CR_TRYING   /* the same without canvas_reserve.h */
 #define CR_TRYING 0
 #endif
+#ifndef XL_TRYING   /* the same without x3_least.h */
+#define XL_TRYING 0
+#endif
     } else if (RM_TRYING) {
         crash_write_both(fd_c, fd_b, "  RENDER MODE: this start tried a new render size (LOG_DIR/rmode-%s.txt); SELF-ADAPT skipped\n", g_title_id);
     } else if (UA_TRYING) {
         crash_write_both(fd_c, fd_b, "  UNCAP AUTO: this start tried to lift the game's frame limit (LOG_DIR/uncap-%s.txt); SELF-ADAPT skipped\n", g_title_id);
     } else if (CR_TRYING) {
         crash_write_both(fd_c, fd_b, "  CANVAS RESERVE: this start kept more memory from the game for the first time (LOG_DIR/canvres-%s.txt); SELF-ADAPT skipped\n", g_title_id);
+    } else if (XL_TRYING) {
+        crash_write_both(fd_c, fd_b, "  X3 LEAST: this start took more memory for x3 / x4 (LOG_DIR/flex120-%s); SELF-ADAPT skipped\n", g_title_id);
     } else if (strncmp(g_title_id, "CUSA", 4) == 0) {
 #ifdef PRODIAG_ENABLED
         if ((g_pro_try_active || (g_pro_cv_active && !g_pro_cv_cleared)) && !spare_hit && !g_crash_game_oom && g_mbuf_state != 2 && !left_alone) {   // PROTRY: skip strike on game OOM or native NO MBUF
@@ -3227,6 +3240,7 @@ typedef struct {
     int16_t reserved;
     int32_t operation;
 } OrbisBatchMapEntry;
+static volatile int g_xl_refused __attribute__((unused));   // x3_least.h: the game asked for FlexibleMemory in a call that comes through a hook, and got none
 _Static_assert(sizeof(OrbisBatchMapEntry) == 0x20, "OrbisBatchMapEntry must be 32 bytes");
 
 static Detour Detour_sceKernelBatchMap;
@@ -3389,6 +3403,7 @@ static int32_t handle_game_batch_map(void *entries, int numEntries, int *numOut,
             }
         }
         if (has_flex_op) LATE60_NOTE_GAME_ALLOC();
+        if (has_flex_op && r != 0) g_xl_refused = 1;
         if (r != 0) __atomic_add_fetch(&g_dbg_batch_fail, 1u, __ATOMIC_RELAXED);
         uint32_t bcnt = __atomic_add_fetch(&g_dbg_batch_maps, 1u, __ATOMIC_RELAXED);
         int n_done = numOut ? *numOut : total_done;

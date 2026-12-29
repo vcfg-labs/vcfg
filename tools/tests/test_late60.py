@@ -151,7 +151,7 @@ def build_common_harness(root: pathlib.Path) -> tuple[str, dict[str, bool]]:
                       "        g_fps_win_t = now;")
     ladder_part = AC.fn(main_c, "static int late60_can_start(void)") + AC.without(
         between(main_c, "#define AUTO_CANVAS_FILE ", "// Shared FG context initializer"),
-        "static int camvec_scope_now(", "static void camvec_boot(void)", "static void prodiag_log_reg(",
+        "static void camvec_rest_io(uint64_t now)", "static int camvec_scope_now(", "static void camvec_boot(void)", "static void prodiag_log_reg(",
         "static void prodiag_log_frame120(", "static void prodiag_wd_poll(", "static void prodiag_wd_look(", "static int crash_rotate_stale(void)")
     vout_fn = extract_fn(main_c, r"^static void vout_fg_ctx_init\(uint32_t handle, int from_vout\)\n\{")
     late60_fn = extract_fn(main_c, r"^static void late60_flip_step\(uint32_t handle, int from_vout\)\n\{")
@@ -587,6 +587,8 @@ static struct {{ int src, own, physhm_after, tried; }} g_sfp;
 static void own_unused(void) {{}}
 static int sfp_slow_asked(void) {{ return 0; }}
 static int own_marked(void) {{ return 0; }}
+static uint64_t xl_pool_spare(size_t flex) {{ (void)flex; return 0; }}   /* x3_least.h, off: test_x3_least.py */
+static int xl_pool_taken(const MpIn *in) {{ (void)in; return 1; }}
 static size_t np_flex_avail(void) {{ return 0; }}
 static int sfp_ok_read(void) {{ return 0; }}
 static size_t sfp_avail(void) {{ return 0; }}

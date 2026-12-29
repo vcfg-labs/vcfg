@@ -45,7 +45,7 @@ int main(int argc, char **argv)
     int v[7], own, slow;
     unsigned long long need, sys, flex;
     while (scanf("%d %d %d %d %d %d %d %llu %llu %d %d %llu", &v[0], &v[1], &v[2], &v[3], &v[4], &v[5], &v[6], &need, &sys, &own, &slow, &flex) == 12) {
-        MpIn in = { v[0], v[1], v[2], v[3], v[4], v[5], v[6], (size_t)need, { 0, 0, (size_t)flex, (size_t)sys }, own, slow };
+        MpIn in = { v[0], v[1], v[2], v[3], v[4], v[5], v[6], (size_t)need, { 0, 0, (size_t)flex, (size_t)sys }, own, slow, 0 };
         MpOut o = mp_place(&in);
         printf("%s|%s\n", mp_name(o.where), o.why);
     }

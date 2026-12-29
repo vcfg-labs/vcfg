@@ -2,7 +2,7 @@
 """X3 RESERVE: DirectMemory for the 2nd and 3rd generated frame, set aside before a title claims the whole pool.
 
 Runs mlr_take and mlr_free on a small model of the pool: when it is taken, how much and where, that it is given back once and
-whole, and that whoever is first (the game's allocation or mids_live.h) gets it, never both.
+whole, and that whoever is first (the game's allocation or mids_live.h) gets it, never both. With x3_least.h in it and its flag file away (test_x3_least.py has the rest).
 """
 import json, re, subprocess, tempfile
 from pathlib import Path
@@ -10,7 +10,7 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[2]
 CLANG = str(Path(json.loads((ROOT / "config.json").read_text(encoding="utf-8"))["llvm_bin"]) / "clang.exe")
 rd = lambda n: (ROOT / "classic/source" / n).read_text(encoding="utf-8").replace("\r\n", "\n")
-MAIN, HOOKS, ML = rd("main.c"), rd("debug_hooks.h"), rd("mids_live.h")
+MAIN, HOOKS, ML, XL, BUSY = rd("main.c"), rd("debug_hooks.h"), rd("mids_live.h"), rd("x3_least.h"), rd("busy_memo.h")
 
 
 def fn(s, head):
@@ -32,7 +32,7 @@ static int32_t sceKernelAvailableFlexibleMemorySize(size_t *n) { *n = flexmem; r
 static size_t total_shaved_bytes(void) { return shaved; }
 static size_t mlr_ups_bytes(void) { return upsb; }
 #define LOG_DIR "/d"
-static char g_title_id[16] = "CUSA00001", file[24]; static int have, wrote;
+static char g_title_id[16] = "CUSA00001", file[96]; static int have, wrote;
 static int mlr_read(const char *p, char *t, size_t n) { if (strcmp(p, "/d/flex120-CUSA00001")) abort(); if (have) snprintf(t, n, "%s", file); return have; }
 static int sceKernelOpen(const char *p, int f, int m) { (void)f; (void)m; if (strcmp(p, "/d/flex120-CUSA00001")) abort(); return 3; }
 static long sceKernelWrite(int fd, const void *b, size_t n) { (void)fd; memcpy(file, b, n); file[n] = 0; have = 1; wrote++; return (long)n; }
@@ -48,7 +48,16 @@ static int sceKernelMapDirectMemory(void **a, size_t n, int pr, int f, long p, s
 static int sceKernelMunmap(void *a, size_t n) { if (a != B.va || n != B.sz || !B.maps || own != 1) abort(); free(a); B.maps = 0; return 0; }
 static int sceKernelReleaseDirectMemory(long p, size_t n) { if (p != B.phys || n != B.sz || B.maps) abort(); frees++; return 0; }
 static void *g_mlr_va; static long g_mlr_phys; static volatile size_t g_mlr_sz;
-""" + fn(HOOKS, "static int __attribute__((unused)) mlr_free(const char *why)") + "#define MLR_FLEX_LEFT 0x2800000u\n" + re.search(r"static void mlr_path[^\n]*\n", MAIN)[0] + fn(MAIN, "static int mlr_count(int more, size_t flex, int scaled)") + fn(MAIN, "static void mlr_note(void)") + fn(MAIN, "static void mlr_take(void)\n{") + r"""
+#define VCFG_TRACE_VERSION "9.9"
+#define INJECT_AFTER_FLIPS 120
+static uint32_t g_flips, g_vo_submit_flips; static volatile int g_menu_open, g_xl_refused;
+static char g_game_ver[8] = "01.00"; static int g_xl_trial, g_rm_blamed; static void rm_blame(void) { abort(); } static void lg(const char *f, ...) { (void)f; }
+#define RM_TRYING 0
+#define UA_TRYING 0
+#define CR_TRYING 0
+static int safe_marker(int op) { (void)op; abort(); return 0; } static int sceKernelFsync(int fd) { (void)fd; return 0; }
+typedef struct { void *unk01, *unk02; int isFlexibleMemory; } OrbisKernelVirtualQueryInfo; static int sceKernelVirtualQuery(const void *a, int f, void *v, size_t n) { (void)a; (void)f; (void)v; (void)n; return -1; }
+""" + BUSY[BUSY.index("/* mark core"):BUSY.index("/* end mark core */")] + "\n" + fn(HOOKS, "static int __attribute__((unused)) mlr_free(const char *why)") + "#define MLR_FLEX_LEFT 0x2800000u\n" + re.search(r"static void mlr_path[^\n]*\n", MAIN)[0] + fn(MAIN, "static int mlr_count(int more, size_t flex, int scaled)") + fn(MAIN, "static int mlr_write(const char *p, const char *t, int sync)") + XL + "static size_t xl_pool_bytes(void) { return 0; }\n" + fn(MAIN, "static void mlr_note(void)") + fn(MAIN, "static void mlr_take(void)\n{") + r"""
 static int bad;
 #define CHECK(c, ...) do { if (!(c)) { bad++; printf("FAIL line %d: ", __LINE__); printf(__VA_ARGS__); printf("\n"); } } while (0)
 static void set(int m, int hz, int fg, int held, int fl) { g_cfg.fg_mult = m; g_cfg.target_hz = hz; g_cfg.framegen = fg; g_ss_held = held; flag = fl; g_pre_mem_phys = 0x127800000L; allocs = frees = refuse = nomap = 0; }

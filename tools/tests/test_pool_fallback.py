@@ -111,6 +111,8 @@ static struct { int src, own, physhm_after, tried; } g_sfp;
 static int slow_v; static uint32_t g_mem_struck;
 static int sfp_slow_asked(void) { return slow_v; }
 static int low_v; static int own_marked(void) { return low_v; }
+static uint64_t xl_pool_spare(size_t flex) { (void)flex; return 0; }   /* x3_least.h, off: test_x3_least.py */
+#define xl_pool_taken(in) ((void)(in), 1)
 static int sfp_ok_read(void) { return sf_pass_v; }
 static size_t sfp_avail(void) { return (size_t)96 << 20; }
 /* one-directory file system: the memo, the strike and "the creator is installed" */

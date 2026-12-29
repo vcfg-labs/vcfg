@@ -105,6 +105,7 @@ typedef struct {
 } fg_config_t;
 
 static char g_title_id[16] = "UNKNOWN";
+static char g_game_ver[8] = "?";   // the version of the game, "01.24"
 static int g_known_game = 0;
 static int g_is_game_proc = 0;
 static int g_hooks_installed = 0;
@@ -1477,6 +1478,12 @@ static volatile int g_ua_trying __attribute__((unused)) = 0;   // uncap_auto.h: 
 #define UA_TRYING g_ua_trying
 static volatile int g_cr_trying __attribute__((unused)) = 0;   // canvas_reserve.h: this start tells the game of 32 MB less for the first time
 #define CR_TRYING g_cr_trying
+static int g_xl_trial __attribute__((unused)) = 0;             // x3_least.h: this start has taken more memory for x3 / x4 (or a pool) on the word of the title's note
+static void xl_crashed(void) __attribute__((unused));
+#define XL_CRASHED() xl_crashed()
+#define XL_TRYING (g_xl_trial && g_flips < INJECT_AFTER_FLIPS && g_vo_submit_flips < INJECT_AFTER_FLIPS)
+static void camvec_crashed(void) __attribute__((unused));      // the camera path's guard, taken away while the game is left alone
+#define CAMVEC_CRASHED() camvec_crashed()
 static int pro_front_put(char f) __attribute__((unused));
 #define PRO_END_KNOWN() do { if (__atomic_load_n(&g_pro_try_strike_armed, __ATOMIC_ACQUIRE)) (void)pro_front_put(SM_LEFT); } while (0)   // start_mark.h: this start has told how it ends
 static int g_rm_blamed __attribute__((unused)) = 0;            // the last start died of something on trial (rm_blame)
@@ -3739,6 +3746,9 @@ static void init_title_id(void)
             if (!((c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9'))) ok = 0;
         }
         if (ok) { memcpy(g_title_id, pi.titleid, 15); g_title_id[15] = 0; }
+        int n = 0;
+        for (; n < 6 && ((pi.version[n] >= '0' && pi.version[n] <= '9') || pi.version[n] == '.'); n++) g_game_ver[n] = pi.version[n];
+        if (n) g_game_ver[n] = 0;
     }
     g_known_game = vcfg_is_verified_family(g_title_id);
     // Strict game filter: attach ONLY to verified 9-char CUSA[0-9]{5} game processes; never SceShell*/NPXS*/VCFG*/RemotePlay
@@ -5397,19 +5407,31 @@ static int mlr_count(int more, size_t flex, int scaled)   // how many of them; s
     while (more > 0 && flex < taken + (size_t)more * SS_RESERVE) more--;
     return more;
 }
+static int mlr_write(const char *p, const char *t, int sync)   // sync: it has to outlive the power switch
+{
+    const int fd = sceKernelOpen(p, 0x601 /*O_WRONLY|O_CREAT|O_TRUNC*/, 0666);
+    if (fd < 0) return 0;
+    const long n = (long)strlen(t);
+    int ok = (long)sceKernelWrite(fd, t, (size_t)n) == n;
+    if (sync && sceKernelFsync(fd) < 0) ok = 0;
+    sceKernelClose(fd);
+    return ok;
+}
+#include "x3_least.h"         // the least of it over a whole start, in the same note (flag LOG_DIR/x3_least; without it a dry run)
 static void mlr_note(void)   // frame 120, the display reserve is held
 {
-    char p[96], t[24], was[24];
+    char p[96], t[XL_TEXT], was[XL_TEXT];
     size_t flex = 0;
     if (!g_ss_held || ((int32_t (*)(size_t *))(void *)sceKernelAvailableFlexibleMemorySize)(&flex) != 0) return;
-    const unsigned mb = (unsigned)((flex + total_shaved_bytes() + mlr_ups_bytes()) >> 20);
-    snprintf(t, sizeof(t), "%u MB\n", mb);
+    const unsigned mb = (unsigned)((flex + (g_xl == 2 ? xl_ours() : total_shaved_bytes() + mlr_ups_bytes())) >> 20);
+    g_xl_note.at120 = mb;
+    const XlNote n = g_xl_note;
+    if (g_xl) xl_format(t, sizeof(t), &n, VCFG_TRACE_VERSION);
+    else snprintf(t, sizeof(t), "%u MB\n", mb);
     mlr_path(p, sizeof(p));
     if (mlr_read(p, was, sizeof(was)) && !strcmp(was, t)) return;
-    const int fd = sceKernelOpen(p, 0x601 /*O_WRONLY|O_CREAT|O_TRUNC*/, 0666);
-    if (fd < 0) return;
-    sceKernelWrite(fd, t, strlen(t));
-    sceKernelClose(fd);
+    if (!mlr_write(p, t, 0)) return;
+    g_xl_disk = n;
     STAGE("X3 RESERVE: %u MB of FlexibleMemory at frame 120 without what is ours, noted for the next start", mb);
 }
 static void mlr_take(void)
@@ -5417,7 +5439,8 @@ static void mlr_take(void)
     char p[96], t[24];
     size_t flex = 0;
     int more = g_cfg.fg_mult == 3 ? 1 : g_cfg.fg_mult == 4 ? 2 : 0;
-    if (!g_ss_held || !more || g_cfg.target_hz < 120 || !g_cfg.framegen || !mlr_on()) return;
+    if (!g_ss_held || !more || g_cfg.target_hz < (g_xl == 2 ? 100 : 120) || !g_cfg.framegen || !mlr_on()) return;
+    if (g_cfg.target_hz < 120) more = 1;   // ml_want: at 100 Hz x3 is the most there is
     const int asked = more;
     mlr_path(p, sizeof(p));
     if (mlr_read(p, t, sizeof(t))) for (const char *c = t; *c >= '0' && *c <= '9'; c++) flex = flex * 10u + (size_t)(*c - '0');
@@ -5425,6 +5448,7 @@ static void mlr_take(void)
     more = mlr_count(more, flex, g_cfg.render_mode != 0);
     STAGE("X3 RESERVE: %d of %d buffer(s): 0x%zx of FlexibleMemory at frame 120%s, 0x%x has to stay for the game%s", more, asked, flex, flex ? "" : " (not known yet, the next start knows)",
           MLR_FLEX_LEFT, g_cfg.render_mode ? ", 0x1800000 for the upscaler" : "");
+    more = xl_take(asked, more);
     if (!more) return;
     const size_t sz = (size_t)more * SS_RESERVE;
     long phys = 0;
@@ -5440,7 +5464,7 @@ static void mlr_take(void)
         memset(addr, 0, sz);
         g_mlr_va = addr; g_mlr_phys = phys;
         __atomic_store_n(&g_mlr_sz, sz, __ATOMIC_RELEASE);
-    }
+    } else xl_none();
     STAGE("X3 RESERVE: 0x%zx for x%d: r=0x%08x phys=0x%lx; free DirectMemory after: 2M 0x%zx", sz, g_cfg.fg_mult, (unsigned)r, phys, dm_avail(0x200000u));
 }
 
@@ -5741,6 +5765,21 @@ static void mem_defaults_note(void)
 #include "acq_probe.h"
 #include "load_pause.h"      // beta21: the canvas work pool goes to the game while it loads (IO thread)
 #include "sysflex.h"         // beta21 items 1b/1c/4: canvas pool placement (DM / sysflex / physhm / 720p tier)
+#ifdef VCFG_NETPOOL
+static size_t xl_pool_bytes(void) { return g_sfp.src && g_sfp.own && !g_sfp.back && g_np.vg ? (size_t)SFP_BYTES : 0u; }   // x3_least.h: the title's FlexibleMemory pays for it
+_Static_assert(MP_OWN_SPARE == (uint64_t)XL_POOL_OLD << 20 && MP_OWN_LOW == (uint64_t)XL_POOL_LOW << 20, "x3_least.h goes by the numbers of sysflex.h");
+static int xl_pool_taken(const MpIn *in)   // an own pool is on its way: by the rule of the title's note? 0: not this one, the note cannot be written
+{
+    if (!in->own_spare) return 1;
+    if (!own_room(in->avail.flex, in->need) && !xl_pool_mark()) return 0;
+    sff_keep = in->own_spare;   // it is asked once more when the pool is made
+    STAGE("X3 LEAST: own pool with %zu MB free, %u MB have to stay beside it, %u MB were the least of an earlier start", (size_t)in->avail.flex >> 20,
+          (unsigned)(in->own_spare >> 20), g_xl_note.least);
+    return 1;
+}
+#else
+static size_t xl_pool_bytes(void) { return 0; }
+#endif
 
 // What the plugin learned about a title (LOG_DIR/safe-<TITLE>.state, one digit; raw kernel calls, stdio faults in plugin_load):
 // 0/none = observe, then try to take memory late; 1 = the late set-up found no free memory (a game that claims the whole
@@ -7373,10 +7412,12 @@ static int mem_pool_step2(void)
     in.physhm = !lost && !nopool && np_pool_present();
     in.own_on = g_np_fb && !nopool && !((g_mem_struck >> MEM_SYSFLEX) & 1u) && !own_marked();
     in.slow_ok = in.sf_on && sfp_slow_asked();
+    if (!in.physhm) in.own_spare = xl_pool_spare((size_t)in.avail.flex);   // x3_least.h
     MpOut o = mp_place(&in);
+    if (o.where == MP_OWN && !xl_pool_taken(&in)) { in.own_spare = 0; o = mp_place(&in); }
     if (g_np_fb && o.where != MP_OWN && o.where != MP_PHYSHM && !nopool)
         STAGE("safe mode frame %u: no fast pool for %s: the creator did not come, FlexibleMemory %zu MB of the %u + %u MB an own pool needs%s",
-              g_flips, g_title_id, (size_t)in.avail.flex >> 20, (unsigned)(SFP_BYTES >> 20), (unsigned)(MP_OWN_SPARE >> 20),
+              g_flips, g_title_id, (size_t)in.avail.flex >> 20, (unsigned)(SFP_BYTES >> 20), (unsigned)((in.own_spare ? in.own_spare : MP_OWN_SPARE) >> 20),
               in.own_on ? "" : " (not again: an earlier start crashed or ran low with it)");
     if (o.where != MP_SYSFLEX && o.where != MP_OWN) {   // the physhm pool or none: HEAD's step 2 with its STAGE lines
         if (!np_auto_step2_defer()) return 0;
@@ -10569,6 +10610,7 @@ static int fg_stopped(void)
 // The canvas shows native frames because the game has turned to HDR after the start (canvas_stop_note 1): no reason is in g_inert_reason then either.
 static int canvas_hdr_stop(void) { return g_canvas_mode && __atomic_load_n(&cv_stop_why, __ATOMIC_RELAXED) == 1u && g_cv_scanout_fmt == 0x88740000u; }
 static int full_state(void);   // FULL RATE: OptState.full
+static void camvec_rest_io(uint64_t now);
 // Option status (opt_status.h) from the settings c and the state the flip hooks copied (g_st_*) or keep anyway.
 static void opt_state_now(const fg_config_t *c, OptState *s)
 {
@@ -11438,6 +11480,7 @@ static void *io_thread(void *arg)
             if (flst_line(sceKernelGetProcessTime(), flip_dcb_max(), fl, sizeof(fl))) lg("%s\n", fl);
         }
         pro_front_tick(sceKernelGetProcessTime());   // start_mark.h: a PS4 Pro start that is not proven yet, is the game in front?
+        camvec_rest_io(sceKernelGetProcessTime());   // the camera path's guard, while the game is left alone
         IOP(3);
         warm_tick(sceKernelGetProcessTime());   // WARM OFF: generation runs well in this title
         vs_io_tick(sceKernelGetProcessTime(), ses_collect);   // session summary: at once, then every 30 s
@@ -11452,6 +11495,7 @@ static void *io_thread(void *arg)
 #endif
         IOP(5);
         ml_io_tick(sceKernelGetProcessTime());   // mids_live.h: the buffers x3 / x4 need, taken while the game runs
+        xl_io(sceKernelGetProcessTime());        // x3_least.h: what the game leaves of its FlexibleMemory at the least
         gv_look_io(sceKernelGetProcessTime(), ua_looking(rm_looking()));   // gvlook.h: frames for the verdict of a render mode or "Unlock FPS" start
         IOP(6);
         rs_io_tick(sceKernelGetProcessTime());   // render_scale.h, once a second: the verdict of a render mode start, Unreal 4's percentage
@@ -14288,7 +14332,7 @@ static int camvec_decide(const char *txt, const char *title)
     }
     return late60_decide(txt, title);
 }
-static volatile int g_camvec_strike_armed = 0;
+static volatile int g_camvec_strike_armed = 0;   // 1: the mark is on the disk; 2: taken away while the game is left alone (camvec_rest_io)
 static volatile uint32_t g_camvec_fg_good = 0;
 static int g_camvec_leftover = 0;   // CAMPUB2: the strike counter found at plugin load (0 none, 1 one earlier session)
 static int camvec_strike_arm(void)   // gv's IO thread, before the camera path's set-up (the write stays before the map)
@@ -14309,7 +14353,7 @@ static void camvec_strike_drop(void)   // the set-up was refused: nothing runs, 
 }
 static void camvec_note_good_fg_frame(void)   // the flip paths, next to late60_note_good_fg_frame
 {
-    if (!__atomic_load_n(&g_camvec_strike_armed, __ATOMIC_RELAXED)) return;
+    if (__atomic_load_n(&g_camvec_strike_armed, __ATOMIC_RELAXED) != 1) return;
     if (__atomic_load_n(&g_mem_hibernating, __ATOMIC_ACQUIRE)) return;
 #ifdef CV_WINDOW
     if (g_canvas_mode && __atomic_load_n(&cv_fault, __ATOMIC_ACQUIRE) != 0) return;
@@ -14319,6 +14363,30 @@ static void camvec_note_good_fg_frame(void)   // the flip paths, next to late60_
         vstrike_clear("camvec");
         STAGE("camvec: %u good FG frames with the camera path -> removed " LOG_DIR "/camvec-%s.strike", n, g_title_id);
     }
+}
+// io thread: the game makes the display's rate and is left alone (FULL RATE, Force FG at 60 Hz). No generated frame comes that would take the mark away, and
+// a start that is closed then would leave it: two in a row, and the camera path was off for this version. So the file goes back to what this start has
+// found, and is there again as soon as pairs come back. A look, open for 1.5 s, changes nothing.
+static void camvec_rest_io(uint64_t now)
+{
+    static uint64_t next;
+    const int is = __atomic_load_n(&g_camvec_strike_armed, __ATOMIC_ACQUIRE);
+    if (!is || now < next) return;
+    next = now + 250000ull;
+    const int alone = full_state() == 1 || (g_f60_rest.rest && !g_f60_rest.look), look = full_state() == 2 || (g_f60_rest.rest && g_f60_rest.look);
+    int want = is;
+    if (is == 1 && alone) {
+        if (!__atomic_compare_exchange_n(&g_camvec_strike_armed, &want, 2, 0, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) return;   // its 600th frame, just now
+        if (g_camvec_leftover) vstrike_write("camvec", g_camvec_leftover); else vstrike_clear("camvec");
+        lg("camvec: the game is left alone: the crash guard waits\n");
+    } else if (is == 2 && !alone && !look && vstrike_write("camvec", g_camvec_leftover + 1)) {
+        if (!__atomic_compare_exchange_n(&g_camvec_strike_armed, &want, 1, 0, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) vstrike_clear("camvec");   // the set-up was refused meanwhile
+    }
+}
+// The crash handler: the mark is away while the game is left alone and for a moment behind it. The path runs on then (it follows the camera in every frame)
+static void camvec_crashed(void)
+{
+    if (__atomic_load_n(&g_camvec_strike_armed, __ATOMIC_ACQUIRE) == 2) vstrike_write("camvec", g_camvec_leftover + 1);
 }
 // gv's IO thread: FG live on the canvas (fg_live_now), and unless forced late60's default scope (base PS4 1920x1080 SDR)
 static int camvec_scope_now(int forced)
@@ -15396,6 +15464,7 @@ static int32_t flip_inner_ex(int has_wl, uint32_t workload, uint32_t count, void
     if (g_flips > INJECT_AFTER_FLIPS) og2_tick((int32_t)handle);   // one display group: a temporary group still to drop
     ml_flip((int32_t)handle);   // mids_live.h: buffers for x3 / x4 join between two pairs
     vout_letgo_gnm();
+    if (g_xl_watch && !g_xl_io) xl_tick(t_hook_in);   // x3_least.h: from the first flip on
     uint64_t raw_dt_us = (prev_flip_t && g_freq) ? ((g_last - prev_flip_t) * 1000000ull / g_freq) : 33366ull;
 #if VCFG_BENCH
     if (g_bench_enabled) return bench_flip(count, dcb, dcbSz, ccb, ccbSz, handle, index, flipMode, flipArg, t_hook_in);
@@ -16780,6 +16849,7 @@ int32_t sceVideoOutSubmitFlip_hook(int32_t handle, int32_t index, uint32_t mode,
     tb_on_game_submit();
     og2_tick(handle);   // one display group: a temporary group still to drop (returns at once otherwise)
     ml_flip(handle);    // mids_live.h: buffers for x3 / x4 join between two pairs
+    if (g_xl_watch && !g_xl_io) xl_tick(t_hook_in);   // x3_least.h: from the first flip on
 
     if (vf == 1) {
 #ifdef VCFG_NETPOOL
@@ -19088,6 +19158,7 @@ static void *pad_poll_thread(void *arg)
             if (pad_link(&st, look, g_pad_calls[0], g_pad_calls[1], lk, sizeof(lk))) lg("pad poll: %s\n", lk);
             REM_REC(REM_POLL, &st, 1);
             __atomic_store_n(&g_pad_menu_t, sceKernelGetProcessTime(), __ATOMIC_RELEASE);
+            xl_pad(st.connected, st.buttons, st.lx, st.ly, st.rx, st.ry);   // x3_least.h: is the game being played?
             if (g_menu_open != 2) pad_menu_real(&st);   // 2: the game is being started again (menu_restart.h), no button works anything
         } else if (++errs > 60) {
             lg("pad poll: read error 0x%08x, re-acquiring handle\n", (unsigned)r);
@@ -19332,6 +19403,7 @@ s32 attr_public __attribute__((force_align_arg_pointer)) plugin_load(s32 argc, c
     ua_last_start();                      // UNCAP AUTO: did the last start die of a "yes, a Pro" on trial? Before the next line, which would blame the render size
     rm_last_start();                      // RENDER MODE: did the last start die of a changed constant? Before the next line judges it
     cr_last_start();                      // canvas_reserve.h: the same for a start that told the game of less memory
+    xl_last_start();                      // x3_least.h: the same for one that took memory for x3 / x4 on the word of the title's note
     beta_exp_heal();                      // BETAHEAL: beta defaults off after a crashed / hung start (before any flag reader)
     flags_note();                         // FLAGLINE: "FLAG <name>=<value> read" per k_boot_flags file present
     beta_defaults_note();                 // BETADEF: "beta defaults: ..." effective state + source of the beta default flags
@@ -19920,6 +19992,7 @@ s32 attr_public __attribute__((force_align_arg_pointer)) plugin_load(s32 argc, c
                 if (want) mlr_take();
                 if (g_ss_held) safe_marker(3);   // the next start counts a failure of this one against the reserve
             }
+            if (m == 8 && !g_bench_enabled && g_canvas_mode) xl_ready();   // x3_least.h: what this start looks at
         }
 #ifdef PRODIAG_ENABLED
         g_gv_boot_m8 = m == 8 && !g_bench_enabled;   // pro_res_classic_now re-arms gv for classic with it
