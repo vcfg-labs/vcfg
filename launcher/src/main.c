@@ -786,7 +786,7 @@ static unsigned game_paused(const char *id, int safe_state)
     snprintf(path, sizeof(path), CFGDIR "/state-%s.ini", id);
     size_t n = 0;
     unsigned char *b = read_all(path, &n);
-    if (b && (ini_int((const char *)b, "boot_pending", 0) > 0 || ini_int((const char *)b, "fail_count", 0) > 0)) p |= CUP_START;
+    if (b && ini_int((const char *)b, "boot_pending", 0) > 0 && ini_int((const char *)b, "fail_count", 0) > 0) p |= CUP_START;   // the second start in a row that did not arrive (plugin/source/main.c crash_guard): the next one is without us
     free(b);
     if (has_note("netpool-%s.nopool", id)) p |= CUP_POOL;
     if (has_note("classic-%s.auto", id)) p |= CUP_CLASSIC;   // the plugin's low-memory notice sends the player to RETRY too
