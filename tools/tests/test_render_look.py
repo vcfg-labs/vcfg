@@ -382,7 +382,7 @@ for ok, what in (
     (all(("gv_look_submit(count, dcb, dcbSz);" in s) == h.startswith("sceGnm") and bool(re.search(r"gv_look_flip\((\(uint32_t\))?index\);", s)) == ("Flip" in h) for h, s in hook.items()), "every submit, every flip"),
     (all("Flip" not in h or s.index("gv_look_submit(") < s.index("gv_look_flip(") < s.index("gv_rewrite(") for h, s in hook.items() if h.startswith("sceGnm")), "noted before the frame ends, and before anything changes the lists"),
     ("if (vcfg_in_submit_get()" in hook["sceVideoOutSubmitFlip_hook"].split("gv_look_flip")[0], "a flip nested in a submit counts once"),
-    ("gv_look_io(sceKernelGetProcessTime(), ua_looking(rm_looking()));" in MAIN and "gv_look_" not in MAIN.replace("gv_look_io(", "").replace("gv_look_submit(count, dcb, dcbSz);", "").replace("gv_look_flip(index);", "").replace("gv_look_flip((uint32_t)index);", ""), "one place asks"),
+    ("gv_look_io(sceKernelGetProcessTime(), ogl_io(ua_looking(rm_looking())));" in MAIN and "gv_look_" not in MAIN.replace("gv_look_io(", "").replace("gv_look_submit(count, dcb, dcbSz);", "").replace("gv_look_flip(index);", "").replace("gv_look_flip((uint32_t)index);", ""), "one place asks"),
     # the search and its vectors: not a word about them, no lock
     (not re.search(r"\b(g_scan\w*|g_search\w*|g_live|g_probe|g_lock\w*|g_mcw|g_mcc|P|V|Z|S|R|gvc_\w+|gvs_\w+|mv_\w+|\w*[mM]utex\w*)\b", code), "the look knows nothing of the search"),
     (sorted(set(re.findall(r"\bg_\w+", code))) == ["g_look", "g_look_pair", "g_main_h", "g_main_w", "g_nown", "g_own", "g_own_looks", "g_own_read"], "its only globals")   # g_own..: the question of upscale.h, answered here where no search runs,

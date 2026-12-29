@@ -882,6 +882,14 @@ static void ups_front_register(int32_t handle, int32_t start, void *const **addr
     *addresses = g_ups.fdst;
     *attr = &at;
 }
+#ifdef OSD_GAME_LINE
+// For the counter: our filter while Upscaling is at work. Sharp only when its pass has run in the last two seconds or so
+static int ups_by(void)
+{
+    const uint32_t flips = g_flips + g_vo_submit_flips;
+    return g_cfg.upscaler && (g_ups.fn ? !g_ups.undo || (g_uns_verdict == 2 && g_ups.undo_soft < 0) : g_shp.done && flips - g_shp.done < 120u) ? OGL_SHARP : OGL_SOFT;
+}
+#endif
 #ifdef OPT_ROW_UPSCALER   // a host harness without opt_status.h has no menu
 // The state of the menu row "Upscaler". Of "Render scale": the mode in the menu, the one of this start, its state.
 static int ups_row(int want, int boot, int rm)

@@ -1217,7 +1217,7 @@ for ok, what in (
     ("#define UA_TRYING g_ua_trying" in MAIN, "the crash handler sees the flag"),
     ('"uncap_auto"' in (ROOT / "launcher/src/main.c").read_text(encoding="utf-8", errors="replace"), "the app keeps the key"),
     (not re.search(r"CUSA\d", UAUTO), "no title in the code"),
-    ("gv_look_io(sceKernelGetProcessTime(), ua_looking(rm_looking()));" in MAIN, "frames are asked for"),
+    ("gv_look_io(sceKernelGetProcessTime(), ogl_io(ua_looking(rm_looking())));" in MAIN, "frames are asked for"),
     (MAIN.count("!__atomic_load_n(&g_fg60_hold, __ATOMIC_ACQUIRE);") == 2, "both hooks stop generating in a pause"),
     (len(re.findall(r"    const uint32_t subs = __atomic_load_n\(&g_vo_sub_w, __ATOMIC_ACQUIRE\);\n    vcfg_in_submit_inc\(\);\n    int32_t rc = flip_inner_ex\([01], (?:.*\n){1,8}?    __atomic_store_n\(&g_sub_flip, subs, __ATOMIC_RELEASE\);\n", MAIN)) == 2, "a flip closes the submits in front of it"),
     (all(f"**{label}" in (ROOT / f).read_text(encoding="utf-8") for f in ("README.md", "README_RU.md")), f"both READMEs name the row {label}"),
