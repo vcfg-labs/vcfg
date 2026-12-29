@@ -2642,7 +2642,7 @@ static void vov_row(VovMenu *m, const char *label, int kind, int on, int pct, co
 static int g_cv_c236;
 static uint32_t cv_last_seq;
 static volatile uint32_t cv_last_used_c236;
-static volatile int cv_c236_user_off;
+static volatile int cv_c236_user_off, cv_c236_low;
 static volatile int g_cv_c236_oom;
 // out_flags: 3u = write both mid & cur (when FG is active), 2u = write cur only (native/post-only mode).
 static void osd_build_slot(uint8_t *osd_mem, uint32_t *xy_out, uint32_t *wh_out, uint32_t out_flags)
@@ -11763,7 +11763,7 @@ static void *io_thread(void *arg)
         }
 #if defined(CV_C236) && CV_C236
         if (g_canvas_mode && g_inject_on == 8 &&
-            !__atomic_load_n(&cv_c236_user_off, __ATOMIC_ACQUIRE) &&
+            (!__atomic_load_n(&cv_c236_user_off, __ATOMIC_ACQUIRE) || __atomic_load_n(&cv_c236_low, __ATOMIC_ACQUIRE)) &&
             (__atomic_load_n(&g_cv_c236, __ATOMIC_ACQUIRE) == 3 || __atomic_load_n(&g_cv_c236, __ATOMIC_ACQUIRE) == 1) &&
             g_safe_active && g_mbuf_state == 1 && g_work && !__atomic_load_n(&g_mem_hibernating, __ATOMIC_ACQUIRE) &&
             __atomic_load_n(&cv_fault, __ATOMIC_ACQUIRE) != 1 &&   // 1: no frame uses it any more, and an own pool is going back
@@ -11773,7 +11773,7 @@ static void *io_thread(void *arg)
             static int s_c236_idle_l3 = 0;
             static int s_c236_draining_l3 = 0;
             int st_c = __atomic_load_n(&g_cv_c236, __ATOMIC_ACQUIRE);
-            int uoff = __atomic_load_n(&cv_c236_user_off, __ATOMIC_ACQUIRE);
+            int uoff = __atomic_load_n(&cv_c236_user_off, __ATOMIC_ACQUIRE) && !__atomic_load_n(&cv_c236_low, __ATOMIC_ACQUIRE);
             if (g_canvas_mode && s_c236_draining_l3) {
                 if (!uoff && cv_c236_work) {
                     __atomic_store_n(&g_cv_c236, 2, __ATOMIC_RELEASE);
@@ -19740,6 +19740,11 @@ s32 attr_public __attribute__((force_align_arg_pointer)) plugin_load(s32 argc, c
             g_va.on = 1;
             g_va.only_look = t[0] == 's';
             STAGE("vout_ahead: on (" LOG_DIR "/vout_ahead)%s", g_va.only_look ? ": shadow only, nothing is sent ahead" : "");
+        }
+        // STEP (canvas_live.h): LOG_DIR/gov_step, no file = only while vout_ahead.h sends passes ahead, "1" = in every game, "0" = never
+        if (flag_fd_text(sceKernelOpen(LOG_DIR "/gov_step", 0, 0), t, sizeof(t)) && (t[0] == '0' || t[0] == '1')) {
+            cv_gov_step_file = t[0] == '1' ? 1 : -1;
+            STAGE("gov_step: %s", t[0] == '1' ? "on in this game too" : "off");
         }
         // TWO CANVASES (two_canvas.h): a canvas may go behind one that still waits on the GPU. A beta default since beta 5 (CUSA04529 with a full GPU: 78 %
         // of its frames got a generated one of their own, 61 without; 4 ms more latency), LOG_DIR/two_canvas "0" = off. PS4 Pro: only with "1", not tried there

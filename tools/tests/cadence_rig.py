@@ -1033,6 +1033,7 @@ stopped:
 
 AHEAD = r"""#include "vout_ahead.h"
 static VoAhead g_va;
+static volatile int cv_gov_step_ahead;
 static uint32_t g_prev_idx; static uint64_t g_hook_enter_t, g_raw_acc_t, look_says;
 #define OS_SLOT 0x40000u
 static uint32_t slots_out;

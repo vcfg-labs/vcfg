@@ -123,6 +123,7 @@ static void ahead_end(const char *why)
 {
     if (g_va.st == VA_GO || g_ah.pauses) g_vl.pauses = g_ah.was_pauses > g_vl.pauses ? g_ah.was_pauses : g_vl.pauses;   // vout_letgo.h goes on where it was
     g_va.st = VA_ENDED;
+    cv_gov_step_ahead = 0;
     lg("VOUT AHEAD: given up for this start: %s. %u pairs were shown, %u came too late; pauses as without the file from here on\n", why, g_ah.all_shown, g_ah.all_late);
 }
 static uint8_t *ahead_stack(void)
@@ -153,6 +154,7 @@ static const char *ahead_why_not(uint64_t now)
         if (g_va.only_look) return "the file says shadow only";
         if (!ahead_stack()) return "no memory for its stack";
         g_va.st = VA_GO;
+        cv_gov_step_ahead = 1;                 // with two buffers a missed refresh costs the game a whole one: the governor may go all the way down
         lg("VOUT AHEAD: GO: %u right in a row, the list draws another buffer than the flip shows (%u looks). Passes go in front of the game's list from now on\n", g_va.row, looks & 0xFFu);
         if (g_vl.pauses > g_ah.was_pauses) g_ah.was_pauses = g_vl.pauses;
         vl_forget(&g_vl);
