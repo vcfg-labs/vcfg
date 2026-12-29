@@ -9232,13 +9232,13 @@ static void submit_hold_said(int own, int there, uint32_t pair_us)
                                  g_own_pace.us, pair_us);
 }
 // ---- PHASE60 (phase60.h), LOG_DIR/phase60: off without the file ----
-static volatile int g_phase60;    // the file, read every 2 s by the io thread
+static volatile int g_phase60;    // the file, or what a beta makes of none; read every 2 s by the io thread
 static Phase60 g_p60;             // the thread that flips
-static struct { uint64_t t, said, sub, lat, hold, rooms, own; uint32_t room, n, late, slow; } g_p60w;   // sub: the submit of the last pair, room: phase60_room of it; the rest: since the last log line
+static struct { uint64_t t, said, sub, lat, hold, rooms, own; uint32_t room, n, late, slow, us; } g_p60w;   // sub: the submit of the last pair, room: phase60_room of it, us: from our release to the hand-over of this frame; the rest: since the last log line
 static volatile uint64_t g_cv_done_us;
 static int phase60_run(void)      // pairs of two refreshes at 60 Hz from SubmitAndFlip, and nothing says where to wait: neither the title's order nor the file pacefix nor a lock of the player's under 30
 {
-    return __atomic_load_n(&g_phase60, __ATOMIC_RELAXED) && __atomic_load_n(&g_out_hz, __ATOMIC_RELAXED) < 100 && g_canvas_mode && g_inject_on == 8 && g_cfg.framegen && !g_fg_off &&
+    return __atomic_load_n(&g_phase60, __ATOMIC_RELAXED) && g_submit_free < 2 && sceKernelGetProcessTime() >= g_p60.aside && __atomic_load_n(&g_out_hz, __ATOMIC_RELAXED) < 100 && g_canvas_mode && g_inject_on == 8 && g_cfg.framegen && !g_fg_off &&
            !g_ov_only && !g_cfg.dbg_rec_shift && g_cfg.pace_order != 1 && __atomic_load_n(&g_pacefix, __ATOMIC_ACQUIRE) < 0 && !free60_run() && player_lock() >= 30 &&
            g_last_submit_enter_t > g_vo_last_submit_enter_t;
 }
@@ -9264,6 +9264,8 @@ static uint32_t phase60_room(void)
     for (; canvas_release_blocked() && now - t0 < 2u * vb_us; now = sceKernelGetProcessTime()) sceKernelUsleep(200);
     return g_p60w.room = (uint32_t)(now - t0);
 }
+// This frame goes out as it comes, without a pair (p60_let). Only right behind a hold of ours that has said so: where none comes, nothing would count it down.
+static int phase60_alone(void) { return g_p60.let && g_flips == g_p60.frame + 1u && phase60_run(); }
 static void phase60_log(const Phase60 *p, uint64_t now, uint32_t vb_us)   // every 2 s with the debug log, every 30 s without
 {
     if (!g_p60w.t) g_p60w.t = now;
@@ -9282,44 +9284,61 @@ static void phase60_log(const Phase60 *p, uint64_t now, uint32_t vb_us)   // eve
 static uint32_t phase60_hold(int32_t handle, uint32_t flips, int paired, uint32_t vb_us)
 {
     Phase60 *p = &g_p60;
-    const uint64_t t0 = sceKernelGetProcessTime();
-    const int next = flips == p->frame + 1u && p->rel && t0 - p->rel < PACE_FIRST_GAP && !gv_loading_now();
+    const uint64_t t0 = sceKernelGetProcessTime(), was_due = p->due, stop = t0 + P60_STOP * vb_us;   // stop: no longer than this, whatever VideoOut says
+    const int load = gv_loading_now(), stall = !p->rel || t0 - p->rel >= PACE_FIRST_GAP, next = flips == p->frame + 1u && !stall && !load;
     uint64_t was = 0ull, x, real = phase60_real(handle, vb_us, paired ? 2u : 1u, &was), now = t0, done = 0ull;   // was: the refresh of the real frame before
     const uint64_t first = real;
     const uint32_t fails = p->fails;
+    const uint32_t own = g_p60w.us ? g_p60w.us : vb_us;        // 0: nobody has taken the time, that is no sign of anything
     static uint32_t room;                                      // phase60_room of the pair before
     if (next && real) {
+        const int late = p->shown && was > p->shown + vb_us / 2u;
+        if (p60_long(p, late && (room > PACE_HELD_US || g_p60w.room > PACE_HELD_US), t0))   // a frame of it has waited for a canvas; a long one of the game's own is no reason
+            lg("PHASE60: too many pairs of three refreshes (frame %u), the GPU has no room for a canvas in every frame: the way of before for %llu s\n", flips, (unsigned long long)(p->aside - t0) / 1000000u);
         if (p->sub) {                                          // the pair before was not seen done until its frame started: at the latest when this one was sent
             done = __atomic_load_n(&g_cv_done_us, __ATOMIC_ACQUIRE);
+            if (p->done && (done <= p->sub || p->done < done)) done = p->done;
             if (done <= p->sub || (paired && done > g_p60w.sub)) done = paired ? g_p60w.sub : t0;
+            if (!late && (int64_t)(done + P60_LATCH - p->rel_was) > p->room) done = (uint64_t)((int64_t)p->rel_was + p->room) - P60_LATCH;   // the screen has shown it in time
             g_p60w.late += (uint32_t)p60_note(p, done, room + (paired ? __atomic_load_n(&cv_lp_fence_us, __ATOMIC_RELAXED) : 0u), vb_us);   // paired: that canvas has been harvested
         }
-        if (p->in_time && was > p->shown + vb_us / 2u) { p60_slipped(p, vb_us); g_p60w.slow++; }
+        if (p->in_time && late) { p60_slipped(p, vb_us); g_p60w.slow++; }
     }
     if (p->fails != fails && fails < 20u)
         lg("PHASE60: a pair came late %s (frame %u, it had %.1f ms, it was held %.1f): %u pairs count from here on\n", p->in_time ? "though it was done in time" : "by our hold", flips - 1u,
            p->room / 1000.0, p->held_was / 1000.0, p->run);
     if (next && real && paired) { g_p60w.n++; g_p60w.lat += was + 2u * vb_us - p->rel; g_p60w.hold += p->held; g_p60w.rooms += g_p60w.room; g_p60w.own += g_p60w.sub - p->rel - g_p60w.room; }
-    room = g_p60w.room; g_p60w.room = 0u;
+    const int queue = p60_let(p, stall, load, p->rel + own, own, was <= t0 + vb_us, vb_us);
+    if (queue || (next && real && paired && !p->blind && p60_no_use(p, own, vb_us))) {
+        p->aside = ~0ull;
+        lg("PHASE60: the frames of this game wait for the thread that flips (frame %u), a later start makes them no younger: the way of before to the end of this start\n", flips);
+    }
+    room = g_p60w.room; g_p60w.room = g_p60w.us = 0u;
     p->in_time = 0;
-    p->sub = next && real && paired ? g_p60w.sub : 0ull;
+    p->done = p->due = 0ull;
+    p->sub = next && real && paired && !p->blind ? g_p60w.sub : 0ull;
     int open = p->sub != 0ull;
     p->room = (int64_t)(was + vb_us) - (int64_t)p->rel;
-    p->shown = was + 2u * vb_us;
+    p->shown = p->blind ? 0ull : was + 2u * vb_us;
     p->rel_was = p->rel;
     p->held_was = p->held;
-    if (!p->lead && real) p->lead = P60_OLD * vb_us;           // it begins with what the hold of before gave
+    if (!p->lead && real) p->lead = p60_top(p, vb_us);         // it begins with about what the hold of before gave
     p60_step(p, t0 - p->rel + p->held, vb_us);                 // since the end of the last hook but for our own wait, and that
-    while (real) {
-        if (open) {
+    while (real && !p->let) {
+        if (open) {                                            // the monitor may see it later than we do here
             done = __atomic_load_n(&g_cv_done_us, __ATOMIC_ACQUIRE);
+            if (done <= p->sub && !canvas_release_blocked()) done = now;
             open = done <= p->sub;
+            if (!open) p->done = done;
             p60_early_look(p, open ? now : done, vb_us);
         }
-        const uint64_t due = (uint64_t)((int64_t)(real + (paired ? 1u : 2u) * vb_us) - p->lead);   // a frame without its generated one stays for two (the governor's window, a skip)
-        if (now + 100u >= due || now - t0 > 3u * vb_us) break;
-        if (open) sceKernelUsleep(due - now < 500u ? (uint32_t)(due - now) : 500u);
-        else cc_wait_until(sceKernelGetProcessTimeCounter() + (real > first && due - now > 1000u ? 1000u : due - now) * g_freq / 1000000ull);   // the display is behind: looked at again soon
+        uint64_t due = (uint64_t)((int64_t)(real + (paired ? 1u : 2u) * vb_us) - p->lead);   // a frame without its generated one stays for two (the governor's window, a skip) ...
+        if (!paired && due < was_due + 2u * vb_us) due = was_due + 2u * vb_us;   // ... but nothing of ours is in between: with a head start of more than that it would come after one
+        if (due > stop) due = stop;
+        p->due = due;
+        if (now + 100u >= due) break;
+        if (open || real > first) sceKernelUsleep(due - now < 500u ? (uint32_t)(due - now) : 500u);   // real > first: the display is behind, looked at again soon
+        else cc_wait_until(sceKernelGetProcessTimeCounter() + (due - now) * g_freq / 1000000ull);
         now = sceKernelGetProcessTime();
         real = phase60_real(handle, vb_us, 1u, &x);
     }
@@ -13260,14 +13279,14 @@ static void pacefix_io(void)
            : on == 0 ? "vblank pacing before the submit, always" : "the automatic order");
     }
 }
-static void phase60_io(void)   // PHASE60's switch, live: LOG_DIR/phase60, no file or "0" = off
+static void phase60_io(void)   // PHASE60's switch, live: LOG_DIR/phase60, "0" = off. No file: off, until its name is in k_beta_on (then BETAHEAL takes it back after a crash); never on a PS4 Pro then, nobody has tried it there
 {
     static uint64_t last;
     const uint64_t now = sceKernelGetProcessTime();
     char t[4];
     if (last && now - last < 2000000ull) return;
     last = now;
-    const int on = flag_fd_text(sceKernelOpen(LOG_DIR "/phase60", 0, 0), t, sizeof(t)) && t[0] != '0';
+    const int has = flag_fd_text(sceKernelOpen(LOG_DIR "/phase60", 0, 0), t, sizeof(t)), on = beta_flag_eff(has ? t : NULL, g_is_neo <= 0 && beta_default("phase60"), 1);
     if (on == __atomic_load_n(&g_phase60, __ATOMIC_ACQUIRE)) return;
     __atomic_store_n(&g_phase60, on, __ATOMIC_RELEASE);
     lg("PHASE60: %s (" LOG_DIR "/phase60)\n", on ? "on, a held game waits behind the submit and starts as late as it safely can" : "off");
@@ -15272,6 +15291,7 @@ static int32_t flip_inner_ex(int has_wl, uint32_t workload, uint32_t count, void
     if (g_rel_t) {
         uint64_t us = sceKernelGetProcessTime() - g_rel_t;
         ft_own_us = us;
+        g_p60w.us = us < 1000000u ? (uint32_t)us : 0u;
         g_rel_t = 0;
         if (us < 1000000) { g_cpu_n++; g_cpu_sum_us += (uint32_t)us; if (us > g_cpu_max_us) g_cpu_max_us = (uint32_t)us;
                             g_cpu_ema_us = g_cpu_ema_us ? (g_cpu_ema_us * 7u + (uint32_t)us) / 8u : (uint32_t)us; }
@@ -15627,7 +15647,8 @@ static int32_t flip_inner_ex(int has_wl, uint32_t workload, uint32_t count, void
                         if ((int)nm_out > g_nmid) nm_out = g_nmid > 0 ? (uint32_t)g_nmid : 1u;
                         sp_on = slotplan_on();
                         fifo_wait_us = hfr_fifo_wait((int32_t)handle, nm_out, sp_on, 0);
-                        if (!g_submit_free && phase60_run()) fifo_wait_us = phase60_room();
+                        const int alone = phase60_alone();
+                        if (!g_submit_free && !alone && phase60_run()) fifo_wait_us = phase60_room();
                         if (sp_on) nm_out = slotplan_pair((int32_t)handle);
                         else cv_plan_multi = 0u;
                         fr = free60_frame((int32_t)handle, g_flips, (uint32_t)raw_dt_us, &fifo_wait_us);
@@ -15649,7 +15670,8 @@ static int32_t flip_inner_ex(int has_wl, uint32_t workload, uint32_t count, void
                         __atomic_store_n(&cv_gov_pair_slots, sp_on ? SP_M_MAX + 1u : __atomic_load_n(&g_pair_slots, __ATOMIC_RELAXED), __ATOMIC_RELAXED);
                         uint32_t mid = mids_i[0];
                         cv_two_free = g_submit_free != 0 && !g_own_pace.go;   // not while its own pace is measured: a longer queue makes it look slower
-                        if (nm_out > 1u)
+                        if (alone) n = 0u;
+                        else if (nm_out > 1u)
                             n = canvas_build_multi(&mine, g_buf[index], mids_va, nm_out, g_pitch, tidx,
                                                    slot, g_flips, (uint32_t)raw_dt_us, 1u, (int32_t)handle, mids_i, tail64);
                         else
