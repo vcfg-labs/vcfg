@@ -136,6 +136,9 @@ static inline int cu_perf_helps(const LastRun *r)
 {
     return r->canvas && r->ran == 1 && r->mult <= 2 && !r->pro && strcmp(r->vec, "game") && strcmp(r->vec, "camera");
 }
+// The first start behind an update looks for the game's vectors anew: what it costs and which mode fits is known once that is over.
+// Ten minutes at the most: in some games the word stays for ever
+static inline int cu_searching(const LastRun *r) { return r->canvas && r->ran != 2 && !strcmp(r->vec, "searching") && r->play < 600; }
 // The settings are no longer those of that start: what it says is no advice for the next one
 static inline int cu_changed(const CuIn *in)
 {
@@ -158,6 +161,7 @@ static inline int cu_suggest(const CuIn *in)
     if (!in->fg) return cu_hopeless(in) ? CUS_NONE : CUS_FG;
     if (!r->have || in->newer || in->paused & CUP_START || cu_changed(in)) return CUS_NONE;
     if (cu_full(r)) {
+        if (cu_searching(r)) return CUS_NONE;
         if (in->fg_ver != 2 && cu_perf_helps(r)) return CUS_PERF;
         return r->room >= 0 && !in->ups && !in->ups_no ? CUS_SCALE : CUS_NONE;   // a game that is slow by itself gains nothing
     }
@@ -228,7 +232,8 @@ static inline void cu_judge(const CuIn *in, CuOut *o)
         else SAY(CUK_GOOD, "Works: the game makes %d, you see %d.", own, shown);
         if (cu_fast(r)) return;
         if (r->fill) { if (o->kind == CUK_GOOD) NOTE("It runs at its own rate, and VCFG adds the frames it misses."); return; }
-        if (!strcmp(r->rung, "720")) NOTE("Generated frames are 720p: the game is short of memory. That is normal.");
+        if (o->kind == CUK_FULL && cu_searching(r)) NOTE("VCFG was still learning this game. Play it some minutes more, then look here.");
+        else if (!strcmp(r->rung, "720")) NOTE("Generated frames are 720p: the game is short of memory. That is normal.");
         else if (r->pct >= 0 && r->pct < CU_PCT_FULL) NOTE("%d of 100 frames got a generated one of their own, the others were shown twice.", r->pct);
         else if (r->mode == 1 && r->ran == 2 && !r->canvas && !in->classic) NOTE("Quality cannot run in this game, so VCFG uses Performance by itself.");
         else if (cu_held(r) && r->lock * (r->mult > 1 ? r->mult : 2) < r->hz) NOTE("Your FPS lock holds the game at %d.", r->lock);

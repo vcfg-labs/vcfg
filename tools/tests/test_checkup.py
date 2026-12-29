@@ -98,6 +98,8 @@ def test_sentences_and_suggestions(h: LauncherHarness) -> None:
         ("enough of them", last(real_pct=80), c(), {}, "Works", CUS_NONE),
         # Performance changes nothing where the game's own vectors make the frames, at x3 / x4, on a Pro and on the classic path
         ("full, game vectors", last(own_fps=26, vectors="game"), c(), {}, "The GPU is full", CUS_SCALE),
+        ("full, still searching", last(own_fps=26, vectors="searching", play_s=599), c(), {}, "The GPU is full", CUS_NONE),
+        ("full, searching for ever", last(own_fps=26, vectors="searching", play_s=600), c(), {}, "The GPU is full", CUS_PERF),
         ("full, camera", last(own_fps=26, vectors="camera"), c(), {}, "The GPU is full", CUS_SCALE),
         ("full, x3", last(own_fps=26, mult=3), c(), {}, "The GPU is full", CUS_SCALE),
         ("full, Pro", last(own_fps=26, pro=1), c(), {}, "The GPU is full", CUS_SCALE),
