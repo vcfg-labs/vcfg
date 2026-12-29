@@ -297,7 +297,7 @@ def part_d() -> None:
     assert "vn_fg_hold();" in main and "g_fg_decided, 1, __ATOMIC_RELEASE" in main
     assert re.search(r"vn_event\(VN_LADDER_CV_POOL, [^;]*g_mem_tight", main), "pool text must carry the memory check"
     assert "g_memo_boots = classic_memo_boots(" in main and "has_memo = g_memo_boots ? classic_memo_read(" in main
-    assert main.count("if (g_ladder_wrote_memo && g_memo_boots)") == 2 and main.count("memo_next = ") == 3, \
+    assert main.count("if (g_ladder_wrote_memo && g_memo_boots)") == 2 and len(re.findall(r"(?<!->)\bmemo_next = ", main)) == 3, \
         "'restart the game for FG' only when the next launch reads the memo (at 30 and at 60 fps)"
     print("F main.c: FG gate fed by fg_live_now in io_thread; pool text from g_mem_tight; memo forecast = plugin_load rule")
 

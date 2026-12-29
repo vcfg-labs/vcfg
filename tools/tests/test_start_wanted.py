@@ -158,7 +158,9 @@ def real(wanted: str) -> str:
     for h in heads:
         i = m.index(h)
         line = m[i:m.index("\n", i)]
-        body += line + "\n" if line.endswith("}") else fn(m, h)
+        while line.endswith(";"):   # a declaration, the function itself comes later
+            i = m.index(h, i + 1); line = m[i:m.index("\n", i)]
+        body += line + "\n" if line.endswith("}") else fn(m[i:], h)
     body += cut(m, "#define HZ_TRY_US", "static void hz_try_over(")
     pad = cut(PAD, "/* pad note core", "/* end pad note core */")
     defs = "".join(cut(PAD, f"#define {d} ", "\n") + "\n" for d in ("PAD_HOLDS_US", "PAD_TRIES", "PAD_UNREAD_US"))
