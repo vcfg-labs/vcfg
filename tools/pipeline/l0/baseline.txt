@@ -5,19 +5,22 @@
 # A listed test that fails is KNOWN-FAIL (does not stop the pipeline); a listed test that passes is FIXED
 # (remove its line); a failing test that is NOT listed is FAIL and stops the pipeline.
 # Format: <test>[@msvc]  # cause. Remove lines as tests get repaired; never add a line to hide a new regression.
+# This list is for the Linux image only. On Windows (tools/tests/run_all.py) nothing is known to fail: 0 red is expected.
 
-# --- stale pin: the test looks for text or numbers that a later change moved ---
-test_t19_part_b                          # needs a commit that no longer exists; its byte pins of main.c / pace_policy.h are obsolete
+# --- repaired on Windows on 2026-12-29, not run in the image since: remove the line when it says FIXED ---
+test_t19_part_b
+test_c2port
+test_boot_ab
+test_ps4ctl_shot
+test_beta3_early_boot
 
 # --- environment ---
-test_c2port                              # needs VCFG_NONVEC_DIR and a c2_r1.fp16 in the weight order of 5043112 (the known file is older, same size)
 test_t6_head_hole_fix                    # Windows: clang -fPIC refused for the msvc target, /usr/bin/llc-22; image: re-pinned to 2bc964e, not re-run there
 test_t7_warp8_subcorner_fast_layer       # Windows: /usr/bin/llc-22 is hard-coded; on beta16 in the image: assertion fails, not looked at
 test_t13_fast_thin_sub8_guard            # Windows only: clang -fPIC refused for the msvc target
 test_t22c_f2_mf8                         # Windows only: clang -fPIC refused for the msvc target
 
 # --- Linux image only: rc 0 on Windows (2026-12-22), red in the image on 2026-12-05, not re-run there ---
-test_beta3_early_boot                    # image: an input file the test expects is missing
 test_betafix_g                           # image: a clang/lli step of the test exits non-zero
 test_campub                              # image: assertion fails, not looked at
 test_depthflap                           # image: assertion fails, not looked at
@@ -27,7 +30,3 @@ test_profile_cb                          # image: a clang/lli step of the test e
 test_shot                                # image: part 2 needs clang in llvm_bin, shim/host has none
 test_update_safety                       # image: a clang/lli step of the test exits non-zero
 test_updnotice                           # image: a clang/lli step of the test exits non-zero
-
-# --- Needs a private part of the project ---
-test_boot_ab                             # tools/shot/boot_ab.py imports the state module of L3, which is not public
-test_ps4ctl_shot                         # tools/shot/run_cycle.py imports the gameplay module of L3, which is not public

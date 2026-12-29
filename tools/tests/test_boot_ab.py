@@ -19,7 +19,12 @@ import numpy as np
 from PIL import Image
 
 ROOT = Path(os.environ.get("VCFG_TEST_ROOT", str(Path(__file__).resolve().parents[2]))).resolve()
-sys.path.insert(0, str(ROOT / "tools" / "shot"))
+sys.path[:0] = [str(ROOT / "tools" / "shot"), str(Path(__file__).resolve().parent)]
+import l3_standin   # noqa: E402
+
+NO_STAND = l3_standin.install(ROOT)
+if NO_STAND:
+    print("SKIPPED: two checks of the list of what a stand lacks, needs tools/pipeline/l3/stand_queue.py (not public)", flush=True)
 import boot_ab as B   # noqa: E402
 
 T = "CUSA18723"
@@ -729,6 +734,7 @@ class Cli(Base):
         with contextlib.redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):
             self.main("--max-starts", "99")
 
+    @unittest.skipIf(NO_STAND, "needs stand_queue.py")
     def test_missing_lab_is_refused_with_everything_else(self):
         (self.d / "A" / "VERSION").unlink()
         (self.d / "B" / "build/vcfg/vcfg.prx").unlink()
@@ -757,6 +763,7 @@ class Cli(Base):
         self.assertEqual(rc, 2)
         self.assertIn("no route", text)
 
+    @unittest.skipIf(NO_STAND, "needs stand_queue.py")
     def test_stand_files_and_config(self):
         import ps4ctl
         stand = self.d / "stand"

@@ -15,8 +15,8 @@ arenas, as classic 2.36 does (boot-CUSA10249.prev.txt: pre_mem 0x800000 @0x136a0
 3. First-start seed (ss_seed_step, issue #81): truth table, and the LAUNCH model with the seed (refused -> classic memo,
    no reseed; silent end twice -> demotion path); static check that the seed runs before ss_boot_step.
 4. Source guards: the reserve only with the memo, the learning before .nopool and the classic memo, g_ss_held reset on
-   release, the flag read with sceKernelOpen; the debug hook reduces to the 571903c expression when g_ss_held is 0.
-SS_REV=<rev> runs 1 + 2 against that revision (571903c: no core; 4e2a6fc: no memo steps -> both FAIL).
+   release, the flag read with sceKernelOpen; the debug hook reduces to the 79bf04d4 expression when g_ss_held is 0.
+SS_REV=<rev> runs 1 + 2 against main.c and netpool.h of that revision in fixtures/history.tar.xz (one without the core: FAIL).
 """
 import os
 import subprocess
@@ -28,7 +28,7 @@ import test_netpool as tn  # noqa: E402
 import test_poolbig as tp  # noqa: E402
 
 ROOT = tn.ROOT
-BASE = "571903c"
+BASE_HOOK = pathlib.Path(__file__).resolve().parent / "fixtures" / "avail_dm_hook_79bf04d4.txt"   # that hook of debug_hooks.h in 79bf04d4
 
 TEST = r"""
 #define MB 0x100000ull
@@ -280,7 +280,7 @@ def static_checks():
     assert "sceKernelOpen(SS_FILE, 0, 0)" in rd and "fopen" not in rd
     assert "g_safe_active = 1;\n    if (g_canvas_mode && g_ss_memo_boot)" in m, "success line keeps the memo"
     h = (tn.SRC / "debug_hooks.h").read_text(encoding="utf-8")
-    base_h = tp.show(BASE, "classic/source/debug_hooks.h")
+    base_h = BASE_HOOK.read_text(encoding="utf-8")
     # With g_ss_held == 0 the canvas reserve is the base expression. Compared: the hook from its first line to the end of
     # the canvas branch. The rest of the file moved on since BASE for other features, so there g_ss_held must not occur.
     hook = ("int32_t sceKernelAvailableDirectMemorySize_hook(", "        // If g_pre_mem is not yet held (e.g. shave_mode=2")

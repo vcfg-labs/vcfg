@@ -24,6 +24,7 @@ Include VCFG version, CUSA ID and game update, console/firmware/GoldHEN, output 
 
 - Keep changes focused and distinguish trace/host results from PS4 validation.
 - Follow `AGENTS.md`: before committing, both `python tools/tests/test_lowmem_valve.py` and `python tools/tests/test_real_traces.py` must pass.
+- Before a pull request, run `python tools/tests/run_all.py`: 0 red is the expected result ([how the tests work](DEVELOPMENT.md#tests)).
 - Shader changes go through IR → generated arrays; run `python tools/elf_arrays.py`.
 - Do not text-replace generated shader machine code or overwrite a PRX that a running title may have loaded.
 - Memory release/unregistration requires proof that GPU, command and scanout work have retired.

@@ -54,6 +54,7 @@ Trace elapsed time below is time since startup in the strongest positive trace, 
 | CUSA18676 | **CRASH LOGGED** | Base/Slim; resolution unknown | crash marker in boot/trace; causality unproven | #752535 |
 | CUSA18723 | **CRASH LOGGED** | Pro; 3200x1800 | crash marker in boot/trace; causality unproven | #997848 |
 | CUSA18740 | **CRASH LOGGED** | Base/Slim/Pro; 1920x1080/3840x2160 | crash marker in boot/trace; causality unproven; inert/safe/off observation | #3CF4F3, #761D46, #96A3F4 |
+| CUSA19035 | **UNSUPPORTED** | unknown; unknown | disabled in the launcher; crashes 3/3 starts inside the hook trampoline ~10s after the first VideoOutOpen, also in passive safe state 2 | - |
 | CUSA24705 | **SHORT FG TRACE** | Pro; 3200x1800 | FG logged; trace reaches 37s | #F52488 |
 | CUSA26347 | **SHORT FG TRACE** | Base/Slim; 1920x1080 | FG logged; trace reaches 25s | #682E90, #9586BB |
 | CUSA26506 | **SHORT FG TRACE** | Base/Slim; 1920x1080 | FG logged; trace reaches 39s | #19A88A |
@@ -200,6 +201,7 @@ These games made generated frames, and the game ran for at least 120 seconds, in
 ## Known release limitations
 
 - **CUSA10237 remains unsupported:** disable VCFG for it. The release reports native 60 FPS and a crash with VCFG on base PS4; short generated-frame traces do not establish a working gameplay session.
+- **CUSA19035 is unsupported:** disable VCFG for it (the launcher keeps it off). It crashed 3 of 3 starts inside the hook trampoline about 10 s after the first VideoOutOpen, also in passive safe state 2 (hooks only observe).
 - Keep only one VCFG plugin active. Other VCFG PRX files or frame-rate/scaler plugins can cause crashes.
 - Repeating-texture shimmer, thin-object flicker and bright-sky character halos are reduced, not eliminated.
 - Fast timer pacing is excluded for the CUSA01439 family.

@@ -47,8 +47,8 @@ def check(ok, what):
 OUT.mkdir(parents=True, exist_ok=True)
 gen = OUT / "gen"
 r = subprocess.run([sys.executable, str(ROOT / "classic" / "canvas" / "build.py"), "--llc",
-                    "C:/vcfg-work/toolchain_22_1_8_codex/llvm-amd/bin/llc.exe", "--weights",
-                    "E:/ngfg/review23/final_generated/weights.fp16", "--out", str(gen), "--thin-mid", "--stationary", "--edge-history",
+                    json.loads((ROOT / "config.json").read_text(encoding="utf-8"))["llc_gfx700"], "--weights",
+                    str(ROOT / "classic" / "source" / "canvas_weights.h"), "--out", str(gen), "--thin-mid", "--stationary", "--edge-history",
                     "--depth-fg", "--mv-fg", "--pcnet", "--pcfeat-geom1", "--pcfeat-batch"], capture_output=True, text=True)
 assert r.returncode == 0, r.stdout[-2000:] + r.stderr[-2000:]
 for h in ("canvas_shaders.h", "canvas_plan.h"):

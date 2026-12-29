@@ -20,11 +20,12 @@ import sys
 
 HERE = pathlib.Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
+import history_files  # noqa: E402
 import test_searchmode as SM  # noqa: E402
 
 ROOT = SM.ROOT
 OUT = ROOT / "build" / "tests" / "scene_size"
-BASE = "6b1ea29"          # the last commit without scene.h
+BASE = "f6ab6109"         # the last commit without scene.h
 FRAMES = pathlib.Path(os.environ.get("VCFG_SCENE_FRAMES", str(HERE / "scene_frames.json")))
 FMT = {"Z16": 1, "Z24": 2, "Z32F": 3, "INV": 0, "8": 1, "16": 2, "8_8": 3, "32": 4, "16_16": 5, "10_11_11": 6,
        "11_11_10": 7, "10_10_10_2": 8, "2_10_10_10": 9, "8_8_8_8": 10, "32_32": 11, "16_16_16_16": 12,
@@ -674,14 +675,8 @@ def driver(tree: pathlib.Path, name: str, body: str):
 
 
 def base_tree() -> pathlib.Path:
-    import io
-    import tarfile
     d = OUT / ("base_" + BASE)
-    if not (d / "done").exists():
-        t = subprocess.run(["git", "archive", BASE, "classic/source", "overlay"], cwd=ROOT, capture_output=True, check=True)
-        with tarfile.open(fileobj=io.BytesIO(t.stdout)) as a:
-            a.extractall(d, filter="data")
-        (d / "done").write_text("")
+    history_files.extract(BASE, d)
     return d
 
 

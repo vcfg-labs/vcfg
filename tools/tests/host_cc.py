@@ -9,6 +9,7 @@ holds small stand-ins for Windows.
     import host_cc
     subprocess.run(host_cc.cmd("-O1", "-Wall", "-Werror", str(c), "-o", str(exe)), check=True)
 """
+import json
 import os
 import pathlib
 import shutil
@@ -22,6 +23,17 @@ _NOT_ON_WINDOWS = ("-fPIC", "-lm", "-pthread")
 def find(*names: str) -> str | None:
     """The first compiler of `names` (default clang, cc, gcc) that is installed."""
     return next((p for p in map(shutil.which, names or ("clang", "cc", "gcc")) if p), None)
+
+
+def llvm(name: str) -> str:
+    """An LLVM 22 tool by its Linux name (clang-22, lli-22, llvm-link-22, llc-22), on Windows the one of config.json; "" = not here."""
+    cfg = pathlib.Path(__file__).resolve().parents[2] / "config.json"
+    if os.name == "nt" and cfg.exists():
+        c = json.loads(cfg.read_text(encoding="utf-8"))
+        exe = pathlib.Path(c["llc_gfx700"]) if name == "llc" else pathlib.Path(c["llvm_bin"]) / f"{name}.exe"
+        if exe.exists():
+            return str(exe)
+    return shutil.which(f"{name}-22", path=os.environ.get("PATH", "") + os.pathsep + "/usr/bin") or shutil.which(name) or ""
 
 
 def cmd(*args: str, posix: bool = False, cc: str | None = None) -> list[str]:

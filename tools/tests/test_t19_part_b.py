@@ -9,9 +9,11 @@ Verifies:
   on 33-40 ms frame sequences with GPU-serialized 3-slot overhead.
 - B3: b30_two is not disabled for preset == 1 (int b30_two = two_mids && !tb_fast;).
 - B4: All safety gates preserved (g_nmid >= 2, !stream_3buf via g_nmid, !pcopy, pace_timer_on(),
-  !(g_mem_tight && g_s14_state != 2), fps_lock != 20) and zero changes to RegisterBuffers / alloc_mbufs / shave14.
-- B5: below30=1 in INI remains compatible across presets; Quality (preset=0) and Sharp (preset=2)
-  pacing is bit-for-bit identical to release-236 (8504e70).
+  !(g_mem_tight && g_s14_state != 2), fps_lock != 20). The regime costs no memory: alloc_mbufs is the one of release 2.36,
+  and RegisterBuffers, which has got other features since, still does not ask what the pacing wants.
+- B5: below30=1 in INI remains compatible across presets; Quality (preset=0) and Sharp (preset=2) pace as in release 2.36:
+  their block has got two statements for 100 / 120 Hz since, and pace_policy.h may gain functions, but none of 2.36 changes
+  what it answers.
 - B7: Launcher settings_row_guide and OSD plugin (classic opt_status.h and vcfg16 a20_copy_impl.h)
   describe Fast as keeping 60 Hz when the game is below 30 FPS.
 """
@@ -24,12 +26,16 @@ import tempfile
 import unittest
 
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
+import history_files  # noqa: E402
 from test_pace_policy import ROOT, compile_and_run, extract_function  # noqa: E402
 
 MAIN_C = (ROOT / "classic" / "source" / "main.c").read_text(encoding="utf-8", errors="replace")
 OPT_H = (ROOT / "classic" / "source" / "opt_status.h").read_text(encoding="utf-8", errors="replace")
 A20_H = (ROOT / "plugin" / "source" / "a20_copy_impl.h").read_text(encoding="utf-8", errors="replace")
 APP_C = (ROOT / "launcher" / "src" / "app.c").read_text(encoding="utf-8", errors="replace")
+BASE = "v2.36"
+BASE_MAIN = history_files.text(BASE, "classic/source/main.c").replace("\r\n", "\n")
+BASE_PACE = history_files.text(BASE, "classic/source/pace_policy.h").replace("\r\n", "\n")
 CC = shutil.which("clang-22") or shutil.which("clang") or shutil.which("cc")
 
 
@@ -137,36 +143,57 @@ int main(void) {
         self.assertIn("b30_available(1, g_nmid, g_mem_tight && g_s14_state != 2, 0, g_fg_off, pace_timer_on(), g_cfg.fps_lock)", fast_blk)
         # And when pcopy runs, two_mids is cleared
         self.assertIn("if (!tb_fast) { two_mids = 0; third_flip = 0; }", fn)
-        # RegisterBuffers and alloc_mbufs untouched vs release-236 (8504e70)
-        reg_now = MAIN_C[MAIN_C.index("int32_t sceVideoOutRegisterBuffers_hook("):MAIN_C.index("// ---- in-game L3+R3 (3s) menu")]
+        # The memory: alloc_mbufs is the one of 2.36 (the count of our own allocations became two functions since)
         alloc_now = extract_function(MAIN_C, "static void *alloc_mbufs(")
-        base_main = subprocess.run(
-            ["git", "show", "8504e70:classic/source/main.c"],
-            cwd=str(ROOT), check=True, capture_output=True, text=True
-        ).stdout
-        reg_base = base_main[base_main.index("int32_t sceVideoOutRegisterBuffers_hook("):base_main.index("// ---- in-game L3+R3 (3s) menu")]
-        alloc_base = extract_function(base_main, "static void *alloc_mbufs(")
-        self.assertEqual(reg_now, reg_base)
-        self.assertEqual(alloc_now, alloc_base)
+        self.assertEqual(alloc_now.replace("own_alloc_inc()", "g_own_alloc++").replace("own_alloc_dec()", "g_own_alloc--"),
+                         extract_function(BASE_MAIN, "static void *alloc_mbufs("))
+        # RegisterBuffers: how many buffers there are does not depend on the pacing, neither in 2.36 nor now
+        for src in (BASE_MAIN, MAIN_C):
+            reg = src[src.index("int32_t sceVideoOutRegisterBuffers_hook("):src.index("// ---- in-game L3+R3 (3s) menu")]
+            self.assertGreater(len(reg), 20000)
+            self.assertEqual(re.findall(r".*(?:b30|below30|g_pair_slots|preset|two_mids).*", reg), [])
 
-    def test_b5_below30_ini_compat_and_quality_sharp_pacing_bit_exact_vs_release236(self):
-        fn = self.FLIP
-        qual_now = fn[fn.index("// 1.1 FG Quality (strict 2x)"):fn.index("// 3-slot pair of the below-30 regime")]
-        base_main = subprocess.run(
-            ["git", "show", "8504e70:classic/source/main.c"],
-            cwd=str(ROOT), check=True, capture_output=True, text=True
-        ).stdout
-        fn_base = extract_function(base_main, "static int32_t flip_inner_ex(")
-        qual_base = fn_base[fn_base.index("// 1.1 FG Quality (strict 2x)"):fn_base.index("// 3-slot pair of the below-30 regime")]
-        self.assertEqual(qual_now, qual_base)
+    def test_b5_below30_ini_compat_and_quality_sharp_pacing_as_in_release236(self):
+        def quality(fn):
+            return fn[fn.index("// 1.1 FG Quality (strict 2x)"):fn.index("// 3-slot pair of the below-30 regime")]
 
-        # pace_policy.h must be bit-for-bit identical to release-236 (8504e70)
+        # The block of Quality and Sharp: every line of 2.36 is there, and what was added since works from 100 Hz on
+        qual_now = quality(self.FLIP)
+        for hfr in ("""                    if (__atomic_load_n(&g_out_hz, __ATOMIC_RELAXED) >= 100 && !two_mids)
+                        __atomic_store_n(&g_pair_slots, hfr_pair_nvb(2u), __ATOMIC_RELEASE);
+""", "                    fifo_wait_us = hfr_fifo_wait((int32_t)handle, two_mids ? 2u : 1u, 0, 0);\n"):
+            self.assertEqual(qual_now.count(hfr), 1)
+            qual_now = qual_now.replace(hfr, "")
+        self.assertEqual(qual_now, quality(extract_function(BASE_MAIN, "static int32_t flip_inner_ex(")))
+        wait = extract_function(MAIN_C, "static uint32_t hfr_fifo_wait(")
+        first = next(x.strip() for x in wait.splitlines()[1:] if x.strip() not in ("", "{") and not x.strip().startswith("static "))
+        self.assertEqual(first, "if (__atomic_load_n(&g_out_hz, __ATOMIC_RELAXED) < 100) return 0u;")
+
+        # pace_policy.h: every number, type and function of 2.36 is there unchanged. One function has left (an FPS lock of 60
+        # does not switch generation off any more), and the phases are asked of slot_phase_q16
         pace_now = (ROOT / "classic" / "source" / "pace_policy.h").read_text(encoding="utf-8")
-        pace_base = subprocess.run(
-            ["git", "show", "8504e70:classic/source/pace_policy.h"],
-            cwd=str(ROOT), check=True, capture_output=True, text=True
-        ).stdout
-        self.assertEqual(pace_now, pace_base)
+        for what in (r"(?m)^#define .*$", r"(?ms)^typedef struct \{.*?\} \w+;"):
+            old = re.findall(what, BASE_PACE)
+            self.assertGreater(len(old), 3)
+            self.assertEqual([x for x in old if x not in pace_now], [])
+        names = re.findall(r"^static inline [\w ]+?\*?(\w+)\(", BASE_PACE, re.M)
+        self.assertEqual(len(names), BASE_PACE.count("\nstatic inline "))
+        changed = [n for n in names if f" {n}(" not in pace_now or extract_function(BASE_PACE, f" {n}(") != extract_function(pace_now, f" {n}(")]
+        self.assertEqual(changed, ["fg_auto_reenable_allowed", "pll_slot_phases_q16"])
+        # ... which gives the same numbers
+        body = r"""
+    for (uint32_t p = 0; p < 10u; p++) for (uint32_t c = 0; c < 10u; c++) {
+        uint32_t t1 = 0, t2 = 0;
+        pll_slot_phases_q16(p, c, &t1, &t2);
+        printf("%u %u %u %u\n", p, c, t1, t2);
+    }
+    return 0;
+}
+"""
+        head = "#include <stdint.h>\n#include <stdio.h>\n#include <string.h>\n"
+        now, was = (compile_and_run(head + inc + "int main(void)\n{" + body) for inc in ('#include "pace_policy.h"\n', BASE_PACE.replace("#pragma once", "")))
+        self.assertEqual(now.count("\n"), 100)
+        self.assertEqual(now, was)
 
     @unittest.skipUnless(CC, "no host C compiler")
     def test_b7_launcher_and_osd_fast_description(self):

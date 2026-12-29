@@ -1,0 +1,30 @@
+int32_t sceKernelAvailableDirectMemorySize_hook(off_t s, off_t e, size_t align, off_t *startOut, size_t *sizeOut)
+{
+    int32_t r = HOOK_CONTINUE(sceKernelAvailableDirectMemorySize,
+                              int32_t (*)(off_t, off_t, size_t, off_t *, size_t *),
+                              s, e, align, startOut, sizeOut);
+    if (!g_own_alloc)
+        MP_CALL(mp_on_avail(r, s, e, align, startOut ? *startOut : 0, sizeOut ? *sizeOut : 0, __builtin_return_address(0)));
+    if (!g_own_alloc && !g_safe_never && !g_fg_off && r == 0 && sizeOut &&
+        g_gpu_state == 0 && g_mbuf_state <= 0) {
+        // Canvas boot reserve (cv_boot_reserve_title): the canvas takes all of its memory at frame 120, so the game is told
+        // about the whole canvas budget. Reported, not held, and not "tight": a real shortage later (arena shave) still
+        // marks it and frame 120 refuses as before.
+        // Only while the canvas activation is pending (g_cv_reserve_off: frame-120 check done) and, like the 8 MB branch
+        // (>= 16 MB), only on an answer >= CV_BOOT_RESERVE + 16 MB: a smaller or fragmented range is answered unchanged
+        // and frame 120 decides.
+        if (!g_pre_mem && g_cfg.shave_mode != 1 && g_cfg.shave_mode != 3 && cv_boot_reserve_title()) {
+            if (g_cv_reserve_off || *sizeOut < CV_BOOT_RESERVE + 0x1000000u) return r;
+            size_t dm_sz = sceKernelGetDirectMemorySize();
+            size_t out_lo = (s > 0) ? dm_avail_range(0, (long)s, 0x200000u, NULL) : 0;
+            size_t out_hi = ((size_t)e < dm_sz) ? dm_avail_range((long)e, (long)dm_sz, 0x200000u, NULL) : 0;
+            if (out_lo + out_hi < CV_BOOT_RESERVE) {
+                size_t keep = CV_BOOT_RESERVE;
+                if (align > 0x4000u && !(align & (align - 1u))) keep = (keep + align - 1u) & ~(align - 1u);
+                size_t was = *sizeOut;
+                *sizeOut = was > keep ? was - keep : 0;
+                g_cv_boot_reserve_n++;
+                STAGE("AvailableDirectMemorySize canvas reserve: reported 0x%zx of 0x%zx (reserved 0x%zx for the canvas in range 0x%lx..0x%lx)",
+                      *sizeOut, was, keep, (long)s, (long)e);
+            }
+        // If g_pre_mem is not yet held (e.g. shave_mode=2 LATE ALLOC) and the game queries the remaining pool,

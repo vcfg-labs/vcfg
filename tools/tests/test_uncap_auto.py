@@ -1202,6 +1202,7 @@ if rc == 0 and len(sys.argv) == 1:
 load = MAIN[MAIN.index("load_early_adapt_cfg();"):]
 order = [load.index(x) for x in ("ua_last_start();", "rm_last_start();", "beta_exp_heal();", "safe_marker(0)", "rs_boot();", "uc_boot();", "neo_boot();", "ua_boot();")]
 hooks = read("debug_hooks.h")
+label = re.search(r'#define OPT_UNCAP_LABEL "([^"]+)"', read("opt_status.h")).group(1)   # the READMEs speak to players: the row's name, not the key
 for ok, what in (
     (order == sorted(order), "plugin_load: the last start is settled before the self-healers, the game changed after them and after the other three"),
     (MAIN.count("ua_boot();") == 1 and MAIN.count("ua_last_start();") == 1 and MAIN.count("ua_io_tick(") == 2, "one call of each"),
@@ -1219,7 +1220,7 @@ for ok, what in (
     ("gv_look_io(sceKernelGetProcessTime(), ua_looking(rm_looking()));" in MAIN, "frames are asked for"),
     (MAIN.count("!__atomic_load_n(&g_fg60_hold, __ATOMIC_ACQUIRE);") == 2, "both hooks stop generating in a pause"),
     (len(re.findall(r"    const uint32_t subs = __atomic_load_n\(&g_vo_sub_w, __ATOMIC_ACQUIRE\);\n    vcfg_in_submit_inc\(\);\n    int32_t rc = flip_inner_ex\([01], (?:.*\n){1,8}?    __atomic_store_n\(&g_sub_flip, subs, __ATOMIC_RELEASE\);\n", MAIN)) == 2, "a flip closes the submits in front of it"),
-    (all("`uncap_auto`" in (ROOT / f).read_text(encoding="utf-8") for f in ("README.md", "README_RU.md")), "both READMEs"),
+    (all(f"**{label}" in (ROOT / f).read_text(encoding="utf-8") for f in ("README.md", "README_RU.md")), f"both READMEs name the row {label}"),
 ):
     if not ok:
         print("FAIL:", what)
