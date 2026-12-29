@@ -111,6 +111,10 @@ def test_sentences_and_suggestions(h: LauncherHarness) -> None:
         ("a probe that has lost count", last(own_fps=25, shown_fps=50, room_ms=104.0), c(), {}, "The GPU is full", CUS_PERF),
         ("45 at 60 Hz", last(own_fps=45, shown_fps=52, real_pct=20), c(), {}, "The game makes 45 by itself", CUS_NONE),
         ("45 at 60 Hz, 120 is there", last(own_fps=45, shown_fps=52, real_pct=20), c(), HZ, "The game makes 45 by itself", CUS_HZ),
+        ("45 at 60 Hz, the gaps are filled", last(own_fps=45, shown_fps=60, real_pct=33, fill=1), c(), {}, "Works: the game makes 45, you see 60.", CUS_NONE),
+        ("45, filled, 120 is there", last(own_fps=45, shown_fps=60, real_pct=33, fill=1), c(), HZ, "Works: the game makes 45, you see 60.", CUS_HZ),
+        ("26, filled", last(own_fps=26, shown_fps=50, real_pct=90, fill=1), c(), {}, "The GPU is full", CUS_PERF),
+        ("50, better alone", last(fg=0, why="better", own_fps=50, shown_fps=50, real_pct=0), c(), {}, "This game makes 50 by itself. Generated frames would cost it more than they add.", CUS_NONE),
         ("32 at 60 Hz, every frame has its picture", last(own_fps=32, shown_fps=63), c(), HZ, "Works: the game makes 32, you see 63.", CUS_NONE),
         # changed since: the numbers are not those of the next start
         ("mode changed since", last(own_fps=26), c(2), {}, "The GPU is full", CUS_NONE),
@@ -516,8 +520,9 @@ def test_installation_and_reports(h: LauncherHarness) -> None:
             h.lib.harness_startup(ctypes.byref(a))
             assert say(a) == ["Installed right: the plugins are in place, and plugins.ini names 2 games."] and not a.inst_bad, say(a)
             # Payload Server: what the newest netpool file says, not an older one
-            NO, YES = "NETPOOL RESULT NP-NO-CREATOR (the creator was not sent)\n", "AUTOSTART SENT 28680 bytes\nphyshm_open -> 27\n"
-            for old, new, off in ((YES, NO, True), (NO, YES, False)):
+            NO, YES = "AUTOSTART SEND FAILED rc -2 at connect (98) errno 61\nNETPOOL RESULT NP-NO-CREATOR (the creator was not sent)\n", "AUTOSTART SENT 28680 bytes\nphyshm_open -> 27\n"
+            SLOW = "AUTOSTART SENT 28680 bytes\nNETPOOL RESULT NP-NO-CREATOR (no ready file from the creator; nothing was taken)\n"   # the server was on
+            for old, new, off in ((YES, NO, True), (NO, YES, False), (NO, SLOW, False)):
                 for i, (n, t) in enumerate((("CUSA08519", old), (CID, new))):
                     os.utime(sb.write_cfg(f"netpool-{n}.txt", t), (1000 + i, 1000 + i))
                 sb.write_cfg("netpool", "*\n")

@@ -743,6 +743,8 @@ static void cfg_apply_live(const fg_config_t *c, const char *reason) {{
 {vout_fn}
 {late60_fn}
 {fg_note_fn}
+#include "from60.h"
+static int from60_on(void) {{ return 0; }} static int from60_fills(void) {{ return 0; }} static void from60_ask(void) {{}} static int g_fr60_wait;   // FROM60 (flag file): test_from60
 
 static void sim_tick_win(uint32_t n, uint32_t sm_rfps, uint32_t handle) {{
     double rfps = (double)sm_rfps / 10.0;

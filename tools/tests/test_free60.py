@@ -579,12 +579,51 @@ int main(void)
         a = self.screen(self.force(load(50, n=1300), drop=60), 6, 20)        # refused flips
         self.assertGreater(a[0], 38.0); self.assertGreater(a[0] + a[1], 57.5)
 
+    # ---- FROM60: the same without Force FG, for a game that was taken for a native 60 (from60.h; its rules window by window: test_from60.py) ----
+    def from60(self, t, **kw):
+        return rig.run(self.say, 60, t, **{**BASE, "from60": 1, "clock_lag": 1, **kw})
+
+    @staticmethod
+    def words60(r):
+        return [x[8:] for _, x in r.said if x.startswith("FROM60: ")]
+
+    def test_from60_a_game_nobody_asked_for(self) -> None:
+        for own, real in ((51, 43.5), (45, 37), (40, 33)):                   # its own frames, and the gaps filled
+            r = self.from60(load(own, n=1200))
+            a = self.screen(r, 6, 20)
+            self.assertGreater(a[0], real, own); self.assertGreater(a[0] + a[1], 59.3, own)
+            self.assertEqual(len(self.words60(r)), 2, self.words60(r))
+        for cpu, gpu, nbuf in ((3, 1.7, 2), (3, 13.5, 2), (15.5, 3, 3), (3, 15, 3), (3, 1000 / 57, 3), (3, 1000 / 54, 3), (18.4, 8, 3)):   # a true 60 is left alone, and one that is near it: it would lose more than it gains
+            r = self.from60(load(1000 / gpu, cpu=cpu, n=1500), nbuf=nbuf)
+            real, gen, rep = self.screen(r, 1.5, 22)
+            alone = 1000 / max(gpu, cpu, 1000 / 60)
+            self.assertGreater(real, alone - .4, (cpu, gpu)); self.assertEqual(gen, 0, (cpu, gpu))
+            self.assertRegex(" | ".join(self.words60(r)), r"^a look[^|]*\| the game makes [^|]*: it is left alone[^|]*$")
+
+    def test_from60_has_to_pay(self) -> None:
+        two = dict(nbuf=2)
+        r = self.force(load(125, cpu=20, n=1500), **two)                   # two buffers, 50 alone, held by its CPU: 35 + 6 for the player who wants it so
+        self.assertLess(sum(self.screen(r, 6, 20)[:2]), 45)
+        for what, t, kw in (("two buffers", load(125, cpu=20, n=1500), two), ("an averaged clock", load(50, n=1500), dict(clock_mean=4)), ("a limiter of 50 in the frame", load(100, cpu=8, n=1500), dict(limit_us=20000))):
+            r = self.from60(t, **kw)
+            self.assertGreater(self.screen(r, 13, 25)[0], 49.5, what); self.assertEqual(self.screen(r, 13, 25)[1], 0, what)
+            self.assertIn("too many of them: it is left alone", self.words60(r)[-1], what)
+        r = self.from60(load(45, n=1500), clock_mean=4)                      # under 48 pairs show more than the game alone
+        a = self.screen(r, 13, 25)
+        self.assertAlmostEqual(a[0], 30, delta=.2); self.assertAlmostEqual(a[1], 30, delta=.2)
+
+    def test_the_monitor_polls_only_for_generated_frames(self) -> None:
+        """Events cost the console less than looks every half a millisecond: a game that is left alone from its first look on keeps them."""
+        m = rig._read(SRC / "main.c")
+        self.assertIn("return free60_run() && (g_f60.on || g_f60_time);", rig.func(m, "static int free60_times(void) {"))
+        self.assertIn("if (g_cc_monev && g_flips > INJECT_AFTER_FLIPS && free60_times()) {", rig.func(m, "static int cc_mon_wait(void)"))
+
     def test_the_look_at_the_game_alone(self) -> None:
         """f60_rest: half a second at a time."""
         code = """#include <stdio.h>
 #include "free60.h"
-static F60Rest r;
-static int go(int n, int can, uint32_t fps10, int skip, uint32_t alone10) { int i = 0, was = r.rest; for (; i < n; i++) { F60RestIn in = { can, skip, fps10, alone10 }; if (f60_rest(&r, &in) != was) break; } return i; }
+static F60Rest r; static uint32_t line;
+static int go(int n, int can, uint32_t fps10, int skip, uint32_t alone10) { int i = 0, was = r.rest; for (; i < n; i++) { F60RestIn in = { can, skip, fps10, alone10, 0, line }; if (f60_rest(&r, &in) != was) break; } return i; }
 int main(void)
 {
 #define GO(...) printf("%d ", go(__VA_ARGS__))
@@ -596,6 +635,8 @@ int main(void)
     GO(99, 1, 599, 0, 0); GO(99, 1, 500, 0, 0);                         /* 60 with FG for 4 s, as it had been left alone for less than a minute; 3 s under 57 again */
     GO(99, 1, 5990, 0, 0);                                              /* a loading that spins is no 60 */
     GO(99, 1, 599, 0, 0); GO(99, 0, 599, 0, 0); printf("%d", r.run);    /* it cannot run any more: let go at once */
+    printf(" | "); line = 480u; go(1, 1, 500, 0, 0); GO(3, 1, 500, 0, 0); printf("%d ", r.look); GO(99, 1, 476, 0, 0); GO(99, 1, 470, 0, 0);   /* another line: 50 is enough, 47 for 3 s is not */
+    GO(99, 1, 481, 0, 0); printf("%d", r.line == 480u);
     return 0;
 }
 """
@@ -604,7 +645,7 @@ int main(void)
             c.write_text(code)
             subprocess.run(["clang", "-O1", "-Wall", "-Werror", "-Wno-unused-function", "-D_CRT_SECURE_NO_WARNINGS", "-I" + str(SRC), str(c), "-o", str(exe)], check=True)
             out = subprocess.run([str(exe)], capture_output=True, text=True).stdout
-        self.assertEqual(out, "0 2 480 99 0 99 99 5 7 6 99 15 0 0")
+        self.assertEqual(out, "0 2 480 99 0 99 99 5 7 6 99 15 0 0 | 3 0 99 5 7 1")
 
     def test_the_log_says_why(self) -> None:
         exe, t = rig.build(say=True), load(100, cpu=8, n=2400)
@@ -625,8 +666,9 @@ int main(void)
         code = """#include <stdio.h>
 #include <stdint.h>
 static volatile int g_free60 = 1, g_out_hz; static struct { int framegen, force_fg; } g_cfg; enum { F60_OFF, F60_BEAT };
-static int g_submit_free, g_canvas_mode, lock, g_fg_off, g_ov_only, g_nmid, g_game_flip_rate, g_cv_lite, g_sh_stop, g_is_neo, g_mbuf_state; static uint32_t g_vo_submit_flips, g_flips, g_osd_real_fps_x10;
+static int g_from60, t_from60, g_submit_free, g_canvas_mode, lock, g_fg_off, g_ov_only, g_nmid, g_game_flip_rate, g_cv_lite, g_sh_stop, g_is_neo, g_mbuf_state; static uint32_t g_vo_submit_flips, g_flips, g_osd_real_fps_x10;
 static int player_lock(void) { return lock; }
+static int from60_free(void) { return t_from60; }   /* FROM60: a native 60 that plays under it */
 """ + "\n".join(rig.func(m, f"static int {x}(void)" + e) for x, e in (("free60_sw", "\n"), ("free60_want", ""), ("free60_may", ""))) + "\n" + rig.func(m, "static int free60_run(void)\n{") + "\n#define F60_LESS 570u\n" + rig.func(m, "static int free60_would(void)") + "\n" + rig.func(m, "static const char *free60_not(void)") + """
 int main(void)
 {
@@ -638,8 +680,9 @@ int main(void)
     }
     for (int i = 0; i < 1 << 7; i++) {   /* the file decides when there is one; without it Force FG does, not on a Pro and not in a game that flips by VideoOut */
         g_free60 = (i & 1) - 1; g_cfg.force_fg = i >> 1 & 1; g_is_neo = (i >> 2 & 1) - (i >> 3 & 1); g_flips = i >> 4 & 1 ? 900 : 0; g_vo_submit_flips = (i >> 5 & 1) * 2 + (i >> 6 & 1) * 1000;
-        bad += free60_sw() != (g_free60 >= 0 ? 0 : g_cfg.force_fg && g_is_neo <= 0 && g_flips >= g_vo_submit_flips);
+        for (int k = 1; k >= 0; k--) t_from60 = k, bad += free60_sw() != (g_free60 >= 0 ? 0 : (g_cfg.force_fg || t_from60) && g_is_neo <= 0 && g_flips >= g_vo_submit_flips);
     }
+    g_from60 = 1; bad += free60_would(); g_from60 = 0;   /* nobody has to be told about Force FG where that comes by itself */
     int told = 0;                        /* the notice names Force FG: then it really runs with it, and the game misses frames */
     for (int i = 0; i < 1 << 14; i++) {
         g_free60 = -(i & 1); g_is_neo = i >> 1 & 1; g_vo_submit_flips = (i >> 2 & 1) * 1000; g_flips = 900; g_canvas_mode = i >> 3 & 1; lock = i >> 4 & 1 ? 60 : 30; g_out_hz = i >> 5 & 1 ? 120 : 60;
@@ -664,7 +707,8 @@ int main(void)
         self.assertEqual(len(re.findall(r"fr = free60_frame\(", m)), 2)     # both hooks
         self.assertEqual(len(re.findall(r"if \(fr >= 0 && cv_built\) free60_pace\(fifo_wait_us\);", m)), 2)
         self.assertEqual(len(re.findall(r"if \(fr >= 0 && cv_built\) free60_sent\(second_flip\);", m)), 2)
-        self.assertEqual(len(re.findall(r"free60_sent\(second_flip\);\n +else if \(cv_built\) free60_pair_sent\(\);", m)), 2)   # and a pair of today is timed
+        self.assertEqual(len(re.findall(r"free60_sent\(second_flip\);\n(?: +else if \(cv_built && second_flip && phase60_run\(\)\) phase60_sent\(\);\n)? +else if \(cv_built\) free60_pair_sent\(\);", m)), 2)   # and a pair of today is timed
+        self.assertIn("free60_sent(1);", rig.func(m, "static void phase60_sent(void)\n{"))   # PHASE60's too
         hook = m[m.index("static int32_t flip_inner_ex("):]                 # the other wait for the queue stays out: it would come behind the plan
         self.assertRegex(hook[:hook.index("int shq_on = shq_step(")], r"\n +if \(fr >= 0\) shq_ok = 0;")
         self.assertEqual(len(re.findall(r"if \(fr > 0 && cv_built && second_flip(?: && vr1 == 0)?\) free60_shown\(\);", m)), 2)   # what was refused is none

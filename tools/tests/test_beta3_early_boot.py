@@ -13,6 +13,9 @@ Verifies:
      and ignores modules loaded at or after self_pc.
    - ini_overrides_with_new_engine() streams >32 KB plugins.ini without truncation, returning 1
      only when [CUSAxxxxx] selects vcfg16 without classic/alt.
+3. The linked plugins: no stdio in anything plugin_load reaches, tail calls included. This one needs a build
+   (classic/build.ps1, build.ps1) and is skipped without one. Whoever touches plugin_load, or a function it calls, builds first.
+   lg() keeps off stdio by itself while plugin_load runs (PL_SCOPE in main.c). The rule does not count on it: no path at all.
 """
 
 from __future__ import annotations
@@ -295,7 +298,9 @@ int main(void)
 FORBIDDEN_EARLY_SYMS = (
     "fopen", "fread", "fgets", "fclose", "fprintf", "fputs", "fflush", "fseek", "ftell",
     "sscanf", "fscanf", "vsscanf", "strtod", "strtof",
+    "fwrite", "fputc", "putc", "vfprintf", "freopen", "setvbuf", "atof",   # the compiler makes fwrite and fputc out of fprintf
 )
+JUMP = r"\b(?:callq?|jmpq?)\s+(?:0x)?([0-9a-f]+)\s+<([^>]+)>"   # a call as the last thing of a function is a jump
 
 
 def inspect_elf_early_boot(elf_path: Path, objdump: Path) -> None:
@@ -329,7 +334,7 @@ def inspect_elf_early_boot(elf_path: Path, objdump: Path) -> None:
     while queue:
         fk = queue.pop(0)
         for ins in funcs[fk]:
-            mc = re.search(r"\bcallq?\s+(?:0x)?([0-9a-f]+)\s+<([^>]+)>", ins)
+            mc = re.search(JUMP, ins)
             if not mc:
                 continue
             caddr = int(mc.group(1), 16)
@@ -362,7 +367,7 @@ def inspect_elf_early_boot(elf_path: Path, objdump: Path) -> None:
                 assert sz <= 1024, (
                     f"{elf_path.name}: stack frame {sz} B > 1024 B in {fk} reachable from plugin_load ({ins.strip()})"
                 )
-            mc = re.search(r"\bcallq?\s+(?:0x)?([0-9a-f]+)\s+<([^>]+)>", ins)
+            mc = re.search(JUMP, ins)
             if not mc:
                 continue
             cal = mc.group(2)
@@ -412,12 +417,31 @@ def test_float_vararg_rule() -> None:
         assert got == caught, f"AL={al} to {callee}: caught={got}"
     print("OK: float vararg rule (functions with '...' and imports only)")
 
+    # stdio one call down: called, and as the last thing of a function (a jump)
+    for ins, caught in (("callq 0x5000 <fwrite@plt>", True), ("jmp 0x5000 <fputs@plt>", True), ("jmp 0x3004 <list_has_title+0x4>", False)):
+        text = listing(0, "3000 <list_has_title>").replace("callq 0x4000 <sceKernelOpen@plt>", ins).replace("callq 0x3000", "jmp 0x3000")
+        with mock.patch.object(subprocess, "check_output", return_value=text):
+            try:
+                inspect_elf_early_boot(Path(__file__), Path("llvm-objdump"))
+                got = False
+            except AssertionError as e:
+                assert "forbidden libc call" in str(e), e
+                got = True
+        assert got == caught, f"{ins}: caught={got}"
+    print("OK: stdio behind a call and behind a tail call is found")
+
 
 def test_elf_early_boot_graph() -> None:
     cfg = json.loads((ROOT / "config.json").read_text(encoding="utf-8"))
     objdump = Path(cfg["llvm_bin"]) / ("llvm-objdump.exe" if sys.platform == "win32" else "llvm-objdump")
-    for rel in ("build/classic/vcfg_classic.elf", "build/vcfg/vcfg.elf"):
-        inspect_elf_early_boot(ROOT / rel, objdump)
+    for rel, src, how in (("build/classic/vcfg_classic.elf", "classic/source", "classic/build.ps1"), ("build/vcfg/vcfg.elf", "plugin/source", "build.ps1")):
+        elf = ROOT / rel
+        if not elf.exists():
+            print(f"SKIPPED: what plugin_load calls in the linked plugin, needs {rel} ({how})")
+            continue
+        inspect_elf_early_boot(elf, objdump)
+        if elf.stat().st_mtime < max(p.stat().st_mtime for p in (ROOT / src).iterdir()):
+            print(f"NOTE: {rel} is older than {src}: that was the check of the last build, not of these sources")
 
 
 def main() -> int:

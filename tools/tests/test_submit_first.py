@@ -197,6 +197,13 @@ class TestSubmitFirst(unittest.TestCase):
                 self.assertAlmostEqual(b.fps, a.fps, delta=.3, msg=(nbuf, gpu2))
                 self.assertAlmostEqual(b.gen, a.gen, delta=.03, msg=(nbuf, gpu2))
 
+    def test_under_force_fg(self):
+        """Force FG lets FREE60 run in every game with two buffers. One it has given up on, and that our hold makes late, keeps its 30 all the same."""
+        for lim, nbuf, cpu, gpu, ph in ((0, 3, 24, 19.6, 0), (0, 3, 30, 25, 6000), (33366, 2, 24, 14, 6000), (33366, 2, 30, 25, 0), (33366, 3, 24, 19.6, 6000)):
+            r = rig.run(self.exe, 60, [(cpu * 1e3, gpu * 1e3)] * 2000, **BASE, nmid=2, keep=1500, off_from=300, off_to=348, force_fg=1, limit_us=lim, nbuf=nbuf, phase_us=ph)
+            slow = [i for i in range(420, 1900, 60) if (r.game[i + 60][1] - r.game[i][1]) / 60 > 1e6 / 27]
+            self.assertEqual(slow, [], (lim, nbuf, cpu, gpu, ph))
+
     def test_the_file_and_the_governor(self):
         # "1" and "2" still say it for every game; "0" is the way of before
         self.assertLess(self.play(24, 19.6, pacefix=0).fps, 21)
@@ -238,7 +245,9 @@ class TestSubmitFirst(unittest.TestCase):
         self.assertEqual(MAIN.count("pace_first_look(&g_pace_first, t_hook_in, vblank_period_us());"), 2)
         # the governor hears whether there is another way, and when it was taken (test_gpu_governor.py 10b2)
         held = fn("static void pace_held(")
-        self.assertTrue("!free60_run()" in held and "g_free60" not in held)                      # whether it can run here, not what its file says
+        # whether FREE60 can run here, not what its file says; without a file (Force FG) it stays out only while FREE60 is on: it can run in every game there
+        self.assertIn("&& (!free60_run() || (g_free60 < 0 && !g_f60.on));", held)
+        self.assertEqual(held.count("g_free60"), 1)
         self.assertLess(held.index("__atomic_store_n(&cv_gov_pace_can, may && !g_pace_first.first"), held.index("if (!may) return;"))
         self.assertLess(held.index("if (!pace_first_step("), held.index("__atomic_store_n(&cv_gov_pace_t, now"))
         # the line of the log, at the decision and for windows of late pairs (at most every 30 s, PairWatch)

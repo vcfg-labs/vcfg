@@ -21,7 +21,7 @@
 #define LR_QUIET_US 3000000ull  // no frame of the game for so long: it is in the background, or about to end
 #define LR_MAX 1024
 
-typedef struct { uint32_t us, frames, made, shown_x10, gpu_us, lat_us, lat_n, room_us, room_n; } LrSec;   // one second of play
+typedef struct { uint32_t us, frames, made, shown_x10, gpu_us, lat_us, lat_n, room_us, room_n, fill; } LrSec;   // one second of play. fill: only the gaps between the game's frames were filled (free60.h)
 typedef struct {
     LrSec s[LR_SECS];
     uint32_t n;                 // seconds of play so far; s[] keeps the last LR_SECS of them
@@ -85,9 +85,17 @@ typedef struct {
 } LrNow;
 
 static inline const char *lr_ups_name(int m) { return m == 1 ? "quality" : m == 2 ? "balanced" : m == 3 ? "performance" : m == 4 ? "ultra" : "off"; }
+// At 60 Hz a game may keep its own rate, and a generated frame fills each gap (free60.h): then few of them are no lack.
+static inline int lr_fill(const LrRing *r)
+{
+    uint32_t n = 0;
+    for (uint32_t i = 0; i < lr_held(r); i++) n += lr_at(r, i)->fill != 0u;
+    return n && n * 2u >= lr_held(r);
+}
 // Does the start make frames? One in ten is enough to say so: how many of them is a line of its own.
 static inline int lr_fg(const LrRing *r)
 {
+    if (lr_fill(r)) return 1;
     uint64_t f = 0, m = 0;
     for (uint32_t i = 0; i < lr_held(r); i++) { f += lr_at(r, i)->frames; m += lr_at(r, i)->made; }
     return f && m * 10ull >= f;
@@ -114,6 +122,7 @@ static inline int lr_format(char *b, size_t cap, const LrRing *r, const LrNow *x
     if (fg && x->ran && x->ran[0]) LR_PUT("ran=%s\n", x->ran);
     if (x->hz > 0) LR_PUT("hz=%d\n", x->hz);
     if (fg && x->mult > 0) LR_PUT("mult=%d\n", x->mult);
+    if (lr_fill(r)) LR_PUT("fill=1\n");
     if (lr_held(r)) { LR_X10("own_fps", lr_mid(r, 0)); LR_X10("shown_fps", lr_mid(r, 1)); }
     if (f) LR_PUT("real_pct=%d\nall_pct=%d\n", lr_pct(m, f), lr_pct(r->made, r->frames));
     if (fg && gn) LR_X10("gpu_ms", (g / gn + 50u) / 100u);
@@ -142,7 +151,7 @@ static inline const char *lr_why_word(const char *why)
         { "strike", "paused" }, { "given up", "paused" }, { "safe mode", "paused" }, { "pro_try", "paused" }, { "restart the game to use", "restart" }, { "stopped", "stopped" },
         { "hdr/fmt", "format" }, { "88740000", "hdr" }, { "hdr", "hdr" }, { "lowmem", "memory" }, { "play mem", "memory" }, { "work mem", "memory" },
         { "gpu mem", "memory" }, { "display mem", "memory" }, { "budget", "memory" }, { "pool", "memory" }, { "no mbuf", "memory" }, { "crisis", "memory" }, { "low memory", "memory" },
-        { "own fps under", "slow" }, { "alone shows more", "alone" }, { "gpu busy", "gpu" }, { "gpu is full", "gpu" }, { "no gpu time", "gpu" },
+        { "own fps under", "slow" }, { "alone shows more", "alone" }, { "does better alone", "better" }, { "gpu busy", "gpu" }, { "gpu is full", "gpu" }, { "no gpu time", "gpu" },
         { "fmt", "format" }, { "format", "format" }, { "canvas res", "size" }, { "pro res", "size" }, { "res ", "size" }, { "starts in", "starting" }, { "starting", "starting" }, { "looking at", "starting" }, { "no gnm flip", "no_frames" }, { "no flip", "no_frames" },
         { "allocating", "restart" }, { "hibernating", "restart" }, { "no gnm", "unable" }, { "indices", "unable" }, { "buffers", "unable" }, { "surface", "unable" }, { "register", "unable" } };
     char low[64];
@@ -270,6 +279,7 @@ static void lr_io_tick(uint64_t now)
     s.lat_us = (uint32_t)(lu - lat_us); s.lat_n = (uint32_t)(ln - lat_n);
     s.room_us = (uint32_t)(ru - room_us); s.room_n = (uint32_t)(rn - room_n);
     s.gpu_us = s.made ? __atomic_load_n(&g_last_gpu_ms_x100, __ATOMIC_RELAXED) * 10u : 0u;
+    s.fill = s.made && free60_on();
     s.shown_x10 = s.made && g_mon_on ? __atomic_load_n(&g_osd_out_fps_x10, __ATOMIC_RELAXED) : s.us ? (uint32_t)((uint64_t)s.frames * 10000000ull / s.us) : 0u;   // the counter's rule
     lr_settings(&g_lr, (uint32_t)__atomic_load_n(&g_out_hz, __ATOMIC_RELAXED) + 128u * ((uint32_t)(g_cfg.framegen != 0) + 2u * (uint32_t)(g_cfg.fg_ver == 2) + 4u * ((uint32_t)g_cfg.fg_mult & 7u) +
                 32u * ((uint32_t)g_cfg.fps_lock & 63u) + 2048u * ((uint32_t)g_cfg.render_mode & 7u) + 16384u * (uint32_t)(g_cfg.uncap_auto != 0)));

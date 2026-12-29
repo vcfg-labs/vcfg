@@ -39,6 +39,7 @@ import numpy as np
 ROOT = pathlib.Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / "tools" / "bench"))
 sys.path.insert(0, str(ROOT / "tools" / "tests"))
+import host_cc  # noqa: E402
 import vcfg_warp as vw  # noqa: E402
 from test_pace_policy import extract_function  # noqa: E402
 
@@ -48,7 +49,7 @@ A20_H = (ROOT / "plugin" / "source" / "a20_copy_impl.h").read_text(encoding="utf
 APP_C = (ROOT / "launcher" / "src" / "app.c").read_text(encoding="utf-8")
 RCAS_LL = (ROOT / "classic" / "shaders" / "rcas8.ll").read_text(encoding="utf-8")
 CC = shutil.which("clang-22") or shutil.which("clang") or shutil.which("cc")
-LLC = shutil.which("llc-22") or shutil.which("llc")
+LLC = host_cc.llvm("llc")
 F32 = np.float32
 
 

@@ -1222,6 +1222,24 @@ static int cv_gov_low_own(int32_t ex, uint32_t t_nat, uint64_t var)
 {
     return cv_gov_pics() && !cv_gov_is60 && cv_gov_harm((int32_t)t_nat + ex - (int32_t)CV_GOV_OWN27_US, 1, var, 0u);
 }
+/* MOST (LOG_DIR/gov_most, off without the file). The tenth was found at x3 and x4 on a 120 Hz output: 29.0 fps instead of 27.6 were doubled pictures there,
+   and a pair that is late stands for one short refresh longer. At x2 on 60 Hz a late pair stands for 50 ms instead of 33, and the lighter tier can save 2.9 ms
+   of 33.4: a tenth is 3.3, so the answer was no by construction (players' logs of 2.38: CUSA16596 27.0 fps on FULL, 29.9 on LITE, 30.2 alone; CUSA03041 27.4,
+   29.7, 30.5). There the question is what generation costs the game: LITE stays when it is faster by what is felt, beyond the noise, and gives back half of
+   that cost, or holds the rate. The tenth is as before for the net on the game's vectors: LITE has no net, that is another picture */
+static int cv_gov_most_on;
+static int32_t cv_gov_most_off;   /* how late the game is without FG (us), as the running trial and the probe behind it take it; 0: its goal */
+static int cv_gov_most(void)
+{
+    return cv_gov_most_on && cv_gov_tenth() && cv_gov_n_mids == 1u && cv_gov_vb_us >= 12500u && !cv_gov_is60 && !cv_plan_multi && !cv_fill60 && !cv_gov_net_lost();
+}
+/* 1: it stays, -1: it does not, as sure (its gain is under what is felt, beyond the noise), 0: open. lateness: of FULL, of LITE, without FG */
+static int cv_gov_gives(int32_t full, int32_t lite, int32_t off, int32_t felt, uint64_t var)
+{
+    int32_t gain = full - lite;
+    if (cv_gov_harm(felt - gain, 1, var, 0u)) return -1;
+    return cv_gov_harm(gain, felt, var, 0u) && (lite < felt || 2 * gain >= full - off);
+}
 /* KNOWN: the lighter tier can take off no more than cv_gov_save tells (before a trial has told: all of FULL's canvas) and no more than `most`,
    and that is no tenth: no trial, the player would see one with a known end */
 static int cv_gov_known_no(uint64_t now, int32_t ex, uint32_t t_nat, int32_t most, uint32_t gpu_us, int32_t lose)   /* lose: and all the lost pictures */
@@ -1229,6 +1247,8 @@ static int cv_gov_known_no(uint64_t now, int32_t ex, uint32_t t_nat, int32_t mos
     uint32_t s = now - cv_gov_save_t < CV_GOV_GAP_MAX_US ? cv_gov_save[cv_gov_route_id][cv_gov_n_mids & 3u] : 0u;
     if (!s) s = cv_rate ? gpu_us : 0x7FFFFFFFu;   /* no measured time: nothing is known */
     if (s > (uint32_t)(most > 0 ? most : 0)) s = (uint32_t)(most > 0 ? most : 0);
+    int32_t felt = (int32_t)(t_nat / CV_GOV_FELT_DIV);
+    if (cv_gov_most() && (int32_t)s >= felt && (2 * (int32_t)s >= most || ex - (int32_t)s < felt)) return 0;
     return cv_gov_tenth() && ((int64_t)s + lose) * (CV_GOV_BUYS + 1) < (int64_t)t_nat + ex + lose;
 }
 /* ALONE: how late the game is without FG (us), as long as that is known: the verdict of that window stands, the game is as late as it was at
@@ -1770,7 +1790,8 @@ static void cv_gov_sample(uint64_t now, uint32_t dt_us, uint32_t gpu_us, uint32_
         int own30 = cv_gov_trial_from == CV_GOV_OFF && nm_gov == 1u && cv_gov_by25();   /* OWN25: kept over 27 fps, or when the game alone is no faster */
         int back = own30 ? nb >= CV_GOV_OFFW && t_nat + ex > cv_gov_back_line() && cv_gov_harm(ex - cv_gov_base, felt, vm, cv_gov_base_v) :
                    (late || (full && lx && ex + lx >= felt)) && (full ? cv_gov_buys(ex + lx, cv_gov_base + cv_gov_base_x, t_nat, vm + lxv + cv_gov_base_v + cv_gov_base_xv) > 0 ||
-                                   (cv_gov_low_own(ex, t_nat, vm) && cv_gov_harm(ex - cv_gov_base, felt, vm, cv_gov_base_v)) :
+                                   (cv_gov_low_own(ex, t_nat, vm) && cv_gov_harm(ex - cv_gov_base, felt, vm, cv_gov_base_v)) ||
+                                   (cv_gov_most() && cv_gov_gives(ex, cv_gov_base, cv_gov_most_off, felt, vm + cv_gov_base_v) > 0) :
                             cv_gov_harm(ex - cv_gov_base, felt, vm, cv_gov_base_v) &&
                    !(cv_gov_trial_from == CV_GOV_OFF && cv_gov_off_us && cv_gov_worth_on((uint32_t)((int32_t)t_nat + ex), cv_gov_off_us, mult, vb_us)));
         if (!back && nb < CV_GOV_LONG) return;
@@ -1816,6 +1837,13 @@ static void cv_gov_sample(uint64_t now, uint32_t dt_us, uint32_t gpu_us, uint32_
         int low = tenth && cv_gov_low_own(cv_gov_from_ex, t_nat, cv_gov_from_v);
         if (low && helped) buys = 1;
         else if (low && buys < 0 && !cv_gov_harm(felt - gain, 1, cv_gov_from_v, vm)) buys = 0;   /* no clear no yet */
+        int gives = 0;
+        if (tenth && cv_gov_most()) {
+            if (!cv_gov_off_goal) cv_gov_most_off = cv_gov_off_ex;
+            gives = cv_gov_gives(cv_gov_from_ex, ex, cv_gov_most_off, felt, cv_gov_from_v + vm);
+            if (gives > 0) buys = 1;
+            else if (buys < 0 && !gives) buys = 0;
+        }
         int held = kind == 2u && cv_gov_off_us && ex < felt / 2 && !nd && nb >= CV_GOV_OFFW && (!tenth || buys > 0);
         /* PICKED: the player asked for x3 / x4. A cheaper tier is tried, but the last step is not "off" while the pairs show more
            (console 2026-12-22: 23 + 69 against 30, tier 1 no help, and FG was off for the session). MULTCAP has x2 for it */
@@ -1943,7 +1971,7 @@ static void cv_gov_sample(uint64_t now, uint32_t dt_us, uint32_t gpu_us, uint32_
                "%d us of the period (felt from %d us, noise %u us): %s, tier %u\n", kind == 3u ? "measured" : "trial of", t,
                fps / 10u, fps % 10u, nd, nb * CV_GOV_WIN, cv_gov_off10(t_nat) / 10u,
                cv_gov_off10(t_nat) % 10u, cv_gov_off_goal ? "are its pairs made for" : "without FG", harm, felt, cv_gov_isqrt(4u * (vm + cv_gov_off_v)),
-               fits && low ? "kept, on the full tier the game's own frames were under 27" : fits ? "fits" : line ? own30 ? "our cost, but the pairs show more than the game alone: FG stays on" : "on the line of what is felt: no reason for FG off" : known ? "our cost, and one tier down buys less than a tenth more frames (no step)" : pays && !ours && harm >= felt ? "kept, the pairs show a quarter more frames than the game alone" : !ours ? (cv_gov_dearer(t) != t
+               fits && gives > 0 ? "kept, it gives the game back most of what the full tier costs it" : fits && low ? "kept, on the full tier the game's own frames were under 27" : fits ? "fits" : line ? own30 ? "our cost, but the pairs show more than the game alone: FG stays on" : "on the line of what is felt: no reason for FG off" : known ? "our cost, and one tier down buys less than a tenth more frames (no step)" : pays && !ours && harm >= felt ? "kept, the pairs show a quarter more frames than the game alone" : !ours ? (cv_gov_dearer(t) != t
                         ? "the game's own load (probe one tier up after the pause)" : "the game's own load (no step)") :
                cv_gov_trial ? "our cost (one tier down, judged by its first long window)" :
                cv_gov_tier == CV_GOV_OFF ? why == CV_GOV_WHY_25 ? "our cost, the game's own fps are under 25 on the cheapest tier (off)" :
@@ -2006,6 +2034,7 @@ static void cv_gov_sample(uint64_t now, uint32_t dt_us, uint32_t gpu_us, uint32_
             cv_gov_from_xv = 0u; cv_gov_from_x = lx ? cv_gov_lose(CV_GOV_OFFW, t_nat, cv_gov_from_ex, &cv_gov_from_xv) : 0;
             if (shorted) { cv_gov_from_ex = ex; cv_gov_from_v = vm; cv_gov_from_x = lx; cv_gov_from_xv = lxv; }   /* half of it is too few to tell */
             cv_gov_off_ex = 0; cv_gov_off_v = 0u; cv_gov_off_us = 0u; cv_gov_off_goal = 1u;
+            cv_gov_most_off = alone;
             cv_gov_tier = next; cv_gov_bound = 0u; cv_gov_meas_t = cv_gov_down_t = now; cv_gov_clear_win(); cv_gov_busy_clear();
             if (lx) { cv_gov_busy_guard = CV_GOV_BUSY_GUARD; cv_gov_busy_stepped = 1u; }   /* GOVBUSY5: as behind a busy step */
             return;

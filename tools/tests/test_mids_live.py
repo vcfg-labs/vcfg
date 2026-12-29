@@ -180,6 +180,8 @@ static int plan_n = 3;
 static uint32_t slotplan_pair(int32_t h) { (void)h; return (uint32_t)plan_n; }
 static void (*g_in_fifo_wait)(void), (*g_before_build)(void);
 static uint32_t hfr_fifo_wait(int32_t h, uint32_t n, int sp, int vout) { (void)h; (void)n; (void)sp; (void)vout; if (g_in_fifo_wait) g_in_fifo_wait(); return 0u; }
+static int phase60_run(void) { return 0; }
+static uint32_t phase60_room(void) { return 0u; }
 """
 
 HOOK_STUBS = r"""

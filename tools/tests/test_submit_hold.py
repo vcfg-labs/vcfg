@@ -279,7 +279,7 @@ class TestSubmitHold(unittest.TestCase):
         self.assertIn("if (g_submit_own && (g_sh_stop = stop)) {\n            g_own_pace.own = 1;", MAIN)
         facts = (SRC / "crash_facts.h").read_text(encoding="utf-8")
         self.assertIn("sh_stop_kind(scePthreadGetthreadid() == g_cf_flip_tid, g_sh_held_at, us, g_sh_held_kind, g_sh_stop)", facts)
-        self.assertEqual(len(re.findall(r"g_sh_held_at = ", MAIN)), 2)
+        self.assertEqual(len(re.findall(r"g_sh_held_at = ", MAIN)), 3)      # the pacers before the submit, the lock, PHASE60
         self.assertLess(load.index("g_submit_own = "), load.index("sh_boot();"))
         self.assertLess(load.index("hzw_boot();"), load.index("fo_boot();"))
         self.assertLess(load.index("fo_boot();"), load.index("sh_boot();"))                  # the last one in the slot calls the one before

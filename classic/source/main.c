@@ -119,6 +119,7 @@ volatile int g_gv_cal_winner = -1;
 volatile int g_gv_cal_locked = 0;
 static volatile int g_last_pace_pre = 1;
 static void pacefix_io(void);   // PACEFIX test switch (defined next to the pacers)
+static void phase60_io(void);   // PHASE60's switch
 static void ups_io(uint64_t now);   // UPSCALE switch and GPU time line (upscale.h)
 static volatile int g_pacefix = -1;  // PACEFIX, the file: 0 the wait before the submit, 1 behind it, 2 behind it and one refresh shorter; -1 no file: SUBMIT FIRST decides (pace_way)
 static volatile int g_menu_open = 0, g_menu_sel = 0, g_menu_row = 0, g_cfg_save_req = 0;   // the row (OPT_ROW_*) is what is selected, g_menu_sel its place
@@ -514,7 +515,9 @@ static int32_t vo_submit_flip_raw(int32_t handle, int32_t index, uint32_t mode, 
 
 // q-cpucost cuts (cpu_cost.h), one opt-in file each, read once by cc_read_cuts when the io thread starts.
 static int g_cc_monev = 0, g_cc_iolazy = 0, g_cc_nospin = 0, g_cc_quiet = 0;
-static int g_cls60 = 0;   // flag file cls60_<CUSA> (cls60.h)
+static int g_cls60 = 0;   // cls60.h: bit 0 the flag file cls60_<CUSA>. from60.h, with LOG_DIR/from60: bit 1 this start was a native 60 once, bit 2 and has played under 52 for 8 s
+static int g_from60 = 0;  // LOG_DIR/from60
+static int g_fr60_wait;   // from60_tick: windows in which generation still waits for the second buffer
 static int g_cls60_native = 0;   // cls60 gave the game its native 60: VideoOut hears the game's own flip rate until the pairs are back
 static int g_flip_own = 0;       // flip_rate_own: opt-in file LOG_DIR/flip_rate_own
 static int g_fg_inert_rate = 0;  // flip_rate_own: this start makes no generated frames, VideoOut hears the game's own flip rate (flip_own_tick)
@@ -924,6 +927,7 @@ static int fa_held(void) { return fa_on(&g_fa) && !g_fo_on; }        // this gam
 #include "slot_plan.h"
 #include "auto_mult.h"
 #include "free60.h"
+#include "from60.h"
 #include "full_rate.h"
 #include "opt_status.h"
 #include "prodiag.h"
@@ -1014,6 +1018,7 @@ static uint32_t g_ft_r, g_ft_prev_h;      // io thread: next record to print, ha
 #include "bench_state.h"
 #include "boot_stage.h"
 #include "pace_resync.h"
+#include "phase60.h"
 #include "queue_drain.h"
 #include "crash_facts.h"   // what a crash report says of the game's memory, its flips and the text of an assert
 #include "other_plugin.h"  // a second plugin in front of sceKernelAllocateDirectMemory
@@ -1143,6 +1148,7 @@ static uint64_t g_late60_wait_t_us __attribute__((unused)) = 0;
 static int g_late60_30_wins __attribute__((unused)) = 0;
 static volatile int g_late60_strike_armed __attribute__((unused)) = 0;
 static volatile uint32_t g_late60_fg_good __attribute__((unused)) = 0;
+static volatile uint32_t g_fmn_low __attribute__((unused)), g_fmn_all __attribute__((unused));   /* fast menu (busy_memo.h): windows of 0.5 s of a start refused as a native 60, under 48 fps / all; tick */
 #if VCFG_DEV_REMOTE
 static int g_late60_test = 0;   // dev build only: LOG_DIR/late60_test (plugin_load reads it; see there)
 #endif
@@ -1279,7 +1285,7 @@ static int g_cls_auto __attribute__((unused)) = 0;     /* BETAFIX5: classic 2.36
 static int g_pro_auto __attribute__((unused)) = 0;     /* PROPATH: a Pro start under FG PATH AUTO (canvas first, classic 2.36 its fallback) */
 static int g_pro_res_cls __attribute__((unused)) = 0;  /* a Pro start that may go to classic 2.36 at a picture above 1080p: AUTO, and NEW while classic has not failed here */
 static int g_fg60_left __attribute__((unused)) = 0;   /* fg60 left FG for native 60: FG returns only after 8 s at 30 */
-static volatile int g_fg60_hold __attribute__((unused)) = 0;   /* fg60 HOLD: no generated frames, the game's own rate watched. Bit 0: fg60, bit 1: a pause of uncap_auto.h, bit 2: cls60, bit 3: free60_rest, bit 4: full_rate.h; each changes only its own */
+static volatile int g_fg60_hold __attribute__((unused)) = 0;   /* fg60 HOLD: no generated frames, the game's own rate watched. Bit 0: fg60, bit 1: a pause of uncap_auto.h, bit 2: cls60, bit 3: free60_rest, bit 4: full_rate.h, bit 5: from60_tick; each changes only its own */
 static volatile uint32_t g_io_gate __attribute__((unused)) = 0;
 static volatile int g_mem_hibernating;
 #ifndef LATE60_NOW_US
@@ -1507,6 +1513,9 @@ static inline void late60_note_game_alloc(void)
 #undef LATE60_NOTE_GAME_ALLOC
 #define LATE60_NOTE_GAME_ALLOC() late60_note_game_alloc()
 
+static int full_state(void) __attribute__((unused));
+static int free60_rests(void) __attribute__((unused));
+#define LEFT_ALONE() (full_state() == 1 || free60_rests())   /* debug_hooks.h: no generated frames in this stretch */
 #include "debug_hooks.h"
 #include "updnotice.h"   // once-a-day "VCFG update may be available" hint (io_thread only; after debug_hooks.h: ph_syscall6)
 #include "mem_fit.h"     // beta21 fit margins for new plugin allocations after boot (MemAvail, mem_avail_now)
@@ -2999,12 +3008,14 @@ static int player_lock(void)
 static int32_t g_game_flip_rate;
 static int g_cv_lite;
 /* Its switch: the file when there is one, else Force FG. The player asks there for generated frames in a game that makes 60, or nearly, by
-   itself: at 60 Hz it keeps its own frames then, instead of being held to 30. Not on a PS4 Pro, it was never tried there. Not in a game that
+   itself: at 60 Hz it keeps its own frames then, instead of being held to 30. FROM60 asks for the same in a game that was taken for a native 60 and
+   plays under it. Not on a PS4 Pro, it was never tried there. Not in a game that
    flips by VideoOut (one uses one of the two ways): a frame without a generated one goes out before our overlay is drawn on it, and the menu flickers */
+static int from60_free(void) { return (g_cls60 & 4) && !hfr_allows_60fps_fg(); }
 static int free60_sw(void)
 {
     const int file = __atomic_load_n(&g_free60, __ATOMIC_RELAXED);
-    return file >= 0 ? file : g_cfg.force_fg && g_is_neo <= 0 && g_vo_submit_flips <= g_flips ? F60_BEAT : F60_OFF;
+    return file >= 0 ? file : (g_cfg.force_fg || from60_free()) && g_is_neo <= 0 && g_vo_submit_flips <= g_flips ? F60_BEAT : F60_OFF;
 }
 static int free60_want(void) { return free60_sw() && g_canvas_mode && player_lock() > 30; }
 /* ... and nothing about this game stands against it: one that asked VideoOut for 30 may count on it, a canvas of these two forms has no history of
@@ -3012,10 +3023,11 @@ static int free60_want(void) { return free60_sw() && g_canvas_mode && player_loc
 static int free60_may(void) { return free60_want() && g_game_flip_rate <= 0 && g_cv_lite != 2 && g_cv_lite != 4 && !g_sh_stop; }
 /* FPS LOCK: a lock below 60 asks for pairs on a game that makes 60 by itself as well (30 + 30 at 60 Hz). So the native-60
    decisions of tick leave FG on, as under Force FG and with the same safety blocks. bit: the decision that was to be
-   taken (g_forcefg_seen), 0 = only asking. */
+   taken (g_forcefg_seen), 0 = only asking. FREE60 as well: without its file only where it can run, or nobody would ask whether the pairs hold a true 60 */
+static int free60_run(void);
 static int lock_keeps60(uint32_t bit)
 {
-    if ((player_lock() >= FPS_LOCK_MAX && (g_cfg.force_fg || !free60_want())) || !forcefg_free()) return 0;   /* Force FG has its own way, fg_forced */
+    if ((player_lock() >= FPS_LOCK_MAX && (g_cfg.force_fg || !(g_free60 < 0 ? free60_run() : free60_want()))) || !forcefg_free()) return 0;   /* Force FG has its own way, fg_forced */
     __atomic_fetch_or(&g_forcefg_seen, bit, __ATOMIC_ACQ_REL);
     return 1;
 }
@@ -4667,12 +4679,12 @@ static int ss_flag_text(const char *t)   // the file's text: on unless its first
 // BETAHEAL: 1 = this title's last beta-default start crashed or hung: no beta default this start (the release rules,
 // files still decide). Set once in plugin_load (beta_exp_heal) before any flag reader runs.
 static int g_beta_exp_off = 0;
-// beta21: the memory item flags (mem gate core below) are beta defaults too, except acq_probe (a diagnostic) and borrow
-// (nothing proves that the game stays off the buffer): their files turn them on; mem_stage is a number, not a flag.
+// beta21: the memory item flags (mem gate core below) are beta defaults too, except acq_probe (a diagnostic), load_pause
+// (no game took the memory it was given) and borrow (nothing proves that the game stays off the buffer): their files turn them on; mem_stage is a number, not a flag.
 // Each reader takes its default from beta_default(name), so BETAHEAL covers it.
 static const char *const k_beta_on[] = {"load_gate", "np_slim", "ring_auto", "scan_tail",
                                         "sysflex_probe", "sysflex", "early_first", "gf_ladder", "res_plan",
-                                        "load_pause", "pool_log",
+                                        "pool_log",
                                         "np720", "valve_flex", "gov_depth", "flip64", "post_only", "two_canvas", "lock_rate",
                                         "spare", "tail_arena",
                                         "post_budget", "late_tail", "fade_hi"};
@@ -8756,6 +8768,7 @@ static OrbisKernelEqueue g_cc_eq;
 static int g_cc_eq_made = 0, g_cc_eq_vb = 0;
 static volatile int g_cc_eq_pair = 0;   // cc_mon_kick can wake the monitor
 static uint64_t cc_mon_pair(uint32_t *ready_us);
+static volatile int g_mon_fine;           // phase60_run, from the thread that flips
 static volatile uint64_t g_vblank_t_us;
 static volatile uint64_t g_vblank_cnt;
 static int32_t g_cc_eq_h = -1;
@@ -8784,18 +8797,19 @@ static int cc_mon_attach(int32_t h)
     return g_cc_eq_vb;
 }
 // Monitor wait: 1 when a vblank event woke it (the vblank status then belongs to the vblank that just happened).
-static int free60_run(void);
+static int free60_times(void);
+static int free60_on(void);   // it runs now: what waits then is its beat, no hold of a pair
 static int free60_trying(void);
 static int cc_mon_wait(void)
 {
-    if (g_cc_monev && g_flips > INJECT_AFTER_FLIPS && free60_run()) {   // FREE60 plans by the moment a canvas is finished: it was made with the poll
+    if (g_cc_monev && g_flips > INJECT_AFTER_FLIPS && free60_times()) {   // FREE60 plans by the moment a canvas is finished: it was made with the poll
         lg("monitor events: FREE60 -> polling to the end of this start\n");
         g_cc_monev = 0;
     }
     if (g_cc_monev && g_handle >= 0 && cc_mon_attach(g_handle)) {
         OrbisKernelEvent ev[4];
         int32_t n = 0, vb = 0;
-        const int hz = __atomic_load_n(&g_out_hz, __ATOMIC_RELAXED);
+        const int hz = __atomic_load_n(&g_mon_fine, __ATOMIC_RELAXED) ? 100 : __atomic_load_n(&g_out_hz, __ATOMIC_RELAXED);   // PHASE60: the end of the canvas counts at 60 Hz too
         uint32_t ready = 0u;
         const uint64_t sub = hz >= 100 ? cc_mon_pair(&ready) : 0ull;
         OrbisKernelUseconds to = hz >= 100 && !g_cc_eq_pair ? CC_MON_POLL_US
@@ -8825,7 +8839,7 @@ static int cc_mon_wait(void)
 // Hook: a canvas has just gone out. The monitor may be asleep until the next vblank.
 static void cc_mon_kick(void)
 {
-    if (g_cc_monev && __atomic_load_n(&g_cc_eq_pair, __ATOMIC_ACQUIRE) && __atomic_load_n(&g_out_hz, __ATOMIC_RELAXED) >= 100)
+    if (g_cc_monev && __atomic_load_n(&g_cc_eq_pair, __ATOMIC_ACQUIRE) && (__atomic_load_n(&g_out_hz, __ATOMIC_RELAXED) >= 100 || __atomic_load_n(&g_mon_fine, __ATOMIC_RELAXED)))
         sceKernelTriggerUserEvent(g_cc_eq, CC_EV_PAIR_ID, CC_EV_PAIR);
 }
 static void cc_mon_vblank_latency(uint64_t vb_t)
@@ -9250,6 +9264,105 @@ static void submit_hold_said(int own, int there, uint32_t pair_us)
                                  there ? "the game waits for the display on another thread, that one is held" : own ? (g_own_pace.own ? "a game of 30 by itself, its own master in this start" : "the game keeps the pace by itself") : "the game is faster, or its own pace is not known",
                                  g_own_pace.us, pair_us);
 }
+// ---- PHASE60 (phase60.h), LOG_DIR/phase60: off without the file ----
+static volatile int g_phase60;    // the file, read every 2 s by the io thread
+static Phase60 g_p60;             // the thread that flips
+static struct { uint64_t t, said, sub, lat, hold, rooms, own; uint32_t room, n, late, slow; } g_p60w;   // sub: the submit of the last pair, room: phase60_room of it; the rest: since the last log line
+static volatile uint64_t g_cv_done_us;
+static int phase60_run(void)      // pairs of two refreshes at 60 Hz from SubmitAndFlip, and nothing says where to wait: neither the title's order nor the file pacefix nor a lock of the player's under 30
+{
+    return __atomic_load_n(&g_phase60, __ATOMIC_RELAXED) && __atomic_load_n(&g_out_hz, __ATOMIC_RELAXED) < 100 && g_canvas_mode && g_inject_on == 8 && g_cfg.framegen && !g_fg_off &&
+           !g_ov_only && !g_cfg.dbg_rec_shift && g_cfg.pace_order != 1 && __atomic_load_n(&g_pacefix, __ATOMIC_ACQUIRE) < 0 && !free60_run() && player_lock() >= 30 &&
+           g_last_submit_enter_t > g_vo_last_submit_enter_t;
+}
+// The refresh that shows the last flip in the queue. A picture that has stood for longer than a refresh had nothing ready behind it: what waits comes from
+// the next refresh on. 1 ms: the status is a little behind the display.
+static uint64_t phase60_real(int32_t handle, uint32_t vb_us, uint32_t mine, uint64_t *before)   // before: the same without the last `mine` flips
+{
+    VoFlipStatus fs;
+    memset(&fs, 0, sizeof(fs));
+    if (read_flip_status(handle, &fs) != 0 || fs.currentBuffer < 0 || !fs.processTime || fs.flipPendingNum < 0) return 0ull;
+    const uint64_t now = sceKernelGetProcessTime(), up = fs.flipPendingNum && now > fs.processTime + 1000u ? (now - fs.processTime - 1000u) / vb_us : 0u;
+    const uint32_t pend = (uint32_t)fs.flipPendingNum;
+    *before = pend > mine ? fs.processTime + (up + pend - mine) * vb_us : fs.processTime - (uint64_t)(mine - pend) * vb_us;
+    return fs.processTime + (up + pend) * vb_us;
+}
+// Before a pair is built. A frame that started early for its slower sisters finds the canvas before it still waiting for the generated buffer on the screen,
+// and would go without a generated one. The GPU works in order: a wait for that canvas costs it nothing. A pair's length at most. Returns the time, us.
+static uint32_t phase60_room(void)
+{
+    const uint32_t vb_us = refresh_period_q8() >> 8;
+    const uint64_t t0 = sceKernelGetProcessTime();
+    uint64_t now = t0;
+    for (; canvas_release_blocked() && now - t0 < 2u * vb_us; now = sceKernelGetProcessTime()) sceKernelUsleep(200);
+    return g_p60w.room = (uint32_t)(now - t0);
+}
+static void phase60_log(const Phase60 *p, uint64_t now, uint32_t vb_us)   // every 2 s with the debug log, every 30 s without
+{
+    if (!g_p60w.t) g_p60w.t = now;
+    if (now - g_p60w.t < 2000000u || !g_p60w.n) return;
+    const double k = 1.0 / 1000.0 / g_p60w.n;
+    char t[512];
+    snprintf(t, sizeof(t), "PHASE60: a frame starts %.1f ms before its generated one is due (wanted %.1f, %u of %u pairs seen, %u count%s) | start -> real frame on screen %.1f ms | "
+             "the game's own %.1f, held %.1f behind the submit, %.1f for the canvas before | late by our hold %u, late though done in time %u, both since the start %u",
+             p->lead / 1000.0, p60_want(p, vb_us) / 1000.0, p->seen, PACE_SPARE_RUN, p->run, p->heavy ? ", a heavy scene" : "", g_p60w.lat * k, g_p60w.own * k, g_p60w.hold * k, g_p60w.rooms * k,
+             g_p60w.late, g_p60w.slow, p->fails);
+    if (now - g_p60w.said < 30000000u) lgd("%s\n", t);
+    else { g_p60w.said = now; lg("%s\n", t); }
+    g_p60w.t = now; g_p60w.lat = g_p60w.own = g_p60w.hold = g_p60w.rooms = 0ull; g_p60w.n = g_p60w.late = g_p60w.slow = 0u;
+}
+// The end of the hook, all flips of frame `flips` are in the queue: the next one starts `lead` before the refresh of its generated frame. Returns how long that took.
+static uint32_t phase60_hold(int32_t handle, uint32_t flips, int paired, uint32_t vb_us)
+{
+    Phase60 *p = &g_p60;
+    const uint64_t t0 = sceKernelGetProcessTime();
+    const int next = flips == p->frame + 1u && p->rel && t0 - p->rel < PACE_FIRST_GAP && !gv_loading_now();
+    uint64_t was = 0ull, x, real = phase60_real(handle, vb_us, paired ? 2u : 1u, &was), now = t0, done = 0ull;   // was: the refresh of the real frame before
+    const uint64_t first = real;
+    const uint32_t fails = p->fails;
+    static uint32_t room;                                      // phase60_room of the pair before
+    if (next && real) {
+        if (p->sub) {                                          // the pair before was not seen done until its frame started: at the latest when this one was sent
+            done = __atomic_load_n(&g_cv_done_us, __ATOMIC_ACQUIRE);
+            if (done <= p->sub || (paired && done > g_p60w.sub)) done = paired ? g_p60w.sub : t0;
+            g_p60w.late += (uint32_t)p60_note(p, done, room + (paired ? __atomic_load_n(&cv_lp_fence_us, __ATOMIC_RELAXED) : 0u), vb_us);   // paired: that canvas has been harvested
+        }
+        if (p->in_time && was > p->shown + vb_us / 2u) { p60_slipped(p, vb_us); g_p60w.slow++; }
+    }
+    if (p->fails != fails && fails < 20u)
+        lg("PHASE60: a pair came late %s (frame %u, it had %.1f ms, it was held %.1f): %u pairs count from here on\n", p->in_time ? "though it was done in time" : "by our hold", flips - 1u,
+           p->room / 1000.0, p->held_was / 1000.0, p->run);
+    if (next && real && paired) { g_p60w.n++; g_p60w.lat += was + 2u * vb_us - p->rel; g_p60w.hold += p->held; g_p60w.rooms += g_p60w.room; g_p60w.own += g_p60w.sub - p->rel - g_p60w.room; }
+    room = g_p60w.room; g_p60w.room = 0u;
+    p->in_time = 0;
+    p->sub = next && real && paired ? g_p60w.sub : 0ull;
+    int open = p->sub != 0ull;
+    p->room = (int64_t)(was + vb_us) - (int64_t)p->rel;
+    p->shown = was + 2u * vb_us;
+    p->rel_was = p->rel;
+    p->held_was = p->held;
+    if (!p->lead && real) p->lead = P60_OLD * vb_us;           // it begins with what the hold of before gave
+    p60_step(p, t0 - p->rel + p->held, vb_us);                 // since the end of the last hook but for our own wait, and that
+    while (real) {
+        if (open) {
+            done = __atomic_load_n(&g_cv_done_us, __ATOMIC_ACQUIRE);
+            open = done <= p->sub;
+            p60_early_look(p, open ? now : done, vb_us);
+        }
+        const uint64_t due = (uint64_t)((int64_t)(real + (paired ? 1u : 2u) * vb_us) - p->lead);   // a frame without its generated one stays for two (the governor's window, a skip)
+        if (now + 100u >= due || now - t0 > 3u * vb_us) break;
+        if (open) sceKernelUsleep(due - now < 500u ? (uint32_t)(due - now) : 500u);
+        else cc_wait_until(sceKernelGetProcessTimeCounter() + (real > first && due - now > 1000u ? 1000u : due - now) * g_freq / 1000000ull);   // the display is behind: looked at again soon
+        now = sceKernelGetProcessTime();
+        real = phase60_real(handle, vb_us, 1u, &x);
+    }
+    now = sceKernelGetProcessTime();
+    p->held = (uint32_t)(now - t0);
+    p->rel = now;
+    p->frame = flips;
+    phase60_log(p, now, vb_us);
+    return p->held;
+}
 static void lock_hold(int32_t handle, uint32_t flips)
 {
     mr_flip_wait();   // the program ends behind it, whatever submit_hold says
@@ -9289,7 +9402,7 @@ static void lock_hold(int32_t handle, uint32_t flips)
         let_go = own;
     }
     if (paired && !g_submit_free && __atomic_load_n(&g_last_pace_us, __ATOMIC_RELAXED) > 1000u) { g_sh_held_kind = 1; g_sh_held_at = sceKernelGetProcessTime(); }   // the pacers before the submit
-    g_warm_held = !g_own_pace.own && g_sh_held_at && sceKernelGetProcessTime() - g_sh_held_at < SH_STOP_US;
+    g_warm_held = !g_own_pace.own && !free60_on() && g_sh_held_at && sceKernelGetProcessTime() - g_sh_held_at < SH_STOP_US;
     if (g_lk.want && !paired) g_lk.tight = 60u;
     else if (n == 1u && g_lk.tight) g_lk.tight--;   // no pairs are asked for: over after 60 frames
     if (own) g_lk.tight = 0u;
@@ -9309,6 +9422,18 @@ static void lock_hold(int32_t handle, uint32_t flips)
         there = g_submit_there && sh_frame(&g_sh, sceKernelGetProcessTimeCounter(), gnm ? per : 0ull);   // the game's own wait for the display takes the hold
         g_submit_free = (own || there) && ohz < 100u && !free60_trying();
         if (g_submit_free != was_free) submit_hold_said(own, there, asked_us);
+    }
+    const int p60 = n == 2u && fits && ohz < 100u && !own && !there && g_freq && flips > INJECT_AFTER_FLIPS && phase60_run();
+    __atomic_store_n(&g_mon_fine, p60, __ATOMIC_RELAXED);
+    if (p60) {
+        const uint32_t h = phase60_hold(handle, flips, paired, q8 >> 8);
+        g_lk.next = 0ull; g_lk.tight = 0u;
+        g_lk.hold_us = h;
+        if (h > PACE_HELD_US) { g_sh_held_kind = 1; g_sh_held_at = sceKernelGetProcessTime(); }
+        __atomic_store_n(&g_last_pace_us, h, __ATOMIC_RELAXED);
+        __atomic_store_n(&cv_gov_hold_now, h, __ATOMIC_RELAXED);
+        if (g_rel_t) g_rel_t = sceKernelGetProcessTime();
+        return;
     }
     if (free_run) { g_lk.next = 0ull; return; }
     if (g_lk.tight) g_lk.tight--;
@@ -10519,7 +10644,7 @@ static void opt_state_now(const fg_config_t *c, OptState *s)
     s->out_hz = __atomic_load_n(&g_out_hz, __ATOMIC_ACQUIRE);
     s->eff_mult = (int)fg_eff_mult_now();
     uint32_t fr = __atomic_load_n(&g_f60_real_x10, __ATOMIC_RELAXED), fg = __atomic_load_n(&g_f60_gen_x10, __ATOMIC_RELAXED);
-    s->rest = g_f60_rest.rest ? g_f60_rest.look ? 2 : 1 : 0;
+    s->rest = g_f60_rest.rest ? g_f60_rest.look ? 2 : g_f60_rest.own10 < F60_LESS && g_f60_rest.line < F60_LESS ? 3 : 1 : g_fr60_wait ? 2 : 0;
     s->free60 = !free60_run() ? 0 : __atomic_load_n(&g_osd_real_fps_x10, __ATOMIC_RELAXED) >= 570u ? 2 : 1;
     if (s->free60 && fr) snprintf(s->f60_text, sizeof(s->f60_text), fg < 5u ? "x2: %u fps of the game, no gaps" : "x2: %u + %u fps now", (fr + 5u) / 10u, (fg + 5u) / 10u);
     if (g_canvas_mode) {
@@ -11002,6 +11127,49 @@ static void hdr_memo_io(uint64_t now)
     }
 }
 
+// io thread: what frame 120 would have said about the picture if the menu had not run at 60 (busy_memo.h, fast menu core). NULL: the canvas takes it, or
+// classic does not either. g_fmn_low / g_fmn_all: tick
+static const char *fast_menu_why(void)
+{
+    const uint32_t lf = g_cv_scanout_fmt ? g_cv_scanout_fmt : g_attr.format;
+    if (!g_fmt_supported || !fg_res_supported(g_bw, g_bh) || g_ngame < 2 || g_ngame > 8 || late60_scope_ok(0, g_bw, g_bh, 1, g_t_dfmt, lf)) return NULL;
+    return g_bw != 1920u || g_bh != 1080u ? "CANVAS RES" : lf == 0x88740000u ? HDM_WHY : "CANVAS FORMAT";
+}
+static void fast_menu_io(void)
+{
+    static FastMenu m;
+    static int nopool;
+    // as the HDR memo: only where the next start reads it and classic would generate
+    if (!g_ladder_native60 || !g_memo_boots || !g_cfg.framegen || g_fg_off || g_adapt_early_crashes >= 2 || __atomic_load_n(&g_late60_active, __ATOMIC_ACQUIRE)) return;
+    const char *why = fast_menu_why();
+    if (!why && !m.wrote) return;
+    const uint32_t low = __atomic_load_n(&g_fmn_low, __ATOMIC_ACQUIRE), all = __atomic_load_n(&g_fmn_all, __ATOMIC_ACQUIRE);
+    const int d = fmn_step(&m, low, all);
+    if (d == FMN_WRITE) {
+        const uint32_t lf = g_cv_scanout_fmt ? g_cv_scanout_fmt : g_attr.format;
+        g_cv_fail_need = g_cv_fail_free = g_cv_fail_short = 0;
+        g_cv_short_10th_mb = 0u;
+        classic_memo_write(why, lf);
+#ifdef VCFG_NETPOOL
+        if (g_np.on && g_np.forced) { np_strike_write(why); nopool = 1; }   // a listed title boots classic only with it, as behind safe_refuse
+#endif
+        STAGE("auto_canvas: refused as a game of 60, and under 48 fps for %u of %u s since: %s -> wrote classic-%s.auto%s: classic 2.36 from the next start",
+              low / 2u, all / 2u, why, g_title_id, nopool ? " and its .nopool" : "");
+        lg("fast menu: under 48 fps for %u of %u s (%s, %ux%u fmt=0x%x) -> classic-%s.auto written, classic 2.36 from the next start\n", low / 2u, all / 2u, why,
+           g_bw, g_bh, lf, g_title_id);
+        if (g_bw != 1920u || g_bh != 1080u) vn_event_full(VN_LADDER_CLASSIC, g_bw, g_bh, why);
+        else vn_event_full(VN_LADDER_CLASSIC, 0u, lf, why);
+    } else if (d == FMN_UNDO) {
+        char p[96];
+        classic_memo_path(p, sizeof(p));
+        int r = sceKernelUnlink(p);
+#ifdef VCFG_NETPOOL
+        if (nopool) { np_strike_path(p, sizeof(p)); sceKernelUnlink(p); }
+#endif
+        STAGE("auto_canvas: a game of 60 after all (under 48 fps for %u of %u s) -> classic-%s.auto deleted (ret 0x%x)", low / 2u, all / 2u, g_title_id, (unsigned)r);
+    }
+}
+
 static volatile int g_pad_in;   // the menu's thread is inside the pad library (pad_poll_thread)
 // Stall detector, one step per 2 s window (monitor thread, or the io thread when the monitor is off).
 static void stall_step(stall_t *s, uint32_t cur_flips, const VoFlipStatus *fs, const char *src)
@@ -11225,7 +11393,7 @@ static void wm_tick(uint64_t now);      // waitmap.h
 // For the words of a notice: would Force FG bring it here? Only what is sure, so the second buffer is there already, and the game misses frames: a steady 60 gets nothing
 static int free60_would(void)
 {
-    return g_free60 < 0 && g_is_neo <= 0 && g_vo_submit_flips <= g_flips && g_canvas_mode && player_lock() > 30 && g_game_flip_rate <= 0 && g_cv_lite != 2 && g_cv_lite != 4 && !g_sh_stop &&
+    return g_free60 < 0 && !g_from60 && g_is_neo <= 0 && g_vo_submit_flips <= g_flips && g_canvas_mode && player_lock() > 30 && g_game_flip_rate <= 0 && g_cv_lite != 2 && g_cv_lite != 4 && !g_sh_stop &&
            __atomic_load_n(&g_out_hz, __ATOMIC_RELAXED) < 100 && g_submit_free < 2 && g_mbuf_state == 1 && g_nmid >= 2 && __atomic_load_n(&g_osd_real_fps_x10, __ATOMIC_RELAXED) < F60_LESS;
 }
 static void *io_thread(void *arg)
@@ -11322,10 +11490,11 @@ static void *io_thread(void *arg)
         np_loader_notice();
 #endif
         hdr_memo_io(sceKernelGetProcessTime());
+        fast_menu_io();
         IOP(9);
         if (g_inject_on == 8 || gv_scan_only_on()) {
             // canvas: no depth / vector scans while the canvas cannot use them (review item 5)
-            if (g_canvas_mode && g_inject_on == 8) gv_probe_idle(!g_cfg.cv_gv || cv_fault == 1 || g_fg_off || native60_blocks_fg());
+            if (g_canvas_mode && g_inject_on == 8) gv_probe_idle(!g_cfg.cv_gv || cv_fault == 1 || g_fg_off || native60_blocks_fg() || full_state() == 1 || (g_f60_rest.rest && !g_f60_rest.look));   // left alone (FULL RATE, Force FG at 60 Hz): no canvas could confirm a find, and a scan costs the game refreshes
             // gv_scan (gv.h): a scan-mode title makes no new scan while FG is inert / switched off or the canvas stopped
             // scan2 (review F2): also while memory is hibernated (loading), the work pool is not there, the mid buffers
             // are not ready or the canvas is faulted (native for the session, or a submit failure waiting for its retry)
@@ -11366,6 +11535,7 @@ static void *io_thread(void *arg)
         if (g_canvas_mode) cv_gov_pin_io();   // test switch /data/bb_probe/govpin (the governor held on tier 0)
         cv_gov_lock_fps = player_lock() < FPS_LOCK_MAX ? (uint32_t)player_lock() : 0u;   // GOVGOAL: the rate the pairs are paced to
         pacefix_io();                         // test switch /data/bb_probe/pacefix (post-submit vblank pacing)
+        phase60_io();
         free60_io();                          // switch /data/bb_probe/free60 (free60.h)
         slotplan_io();                        // switch /data/bb_probe/slotplan (the slot planner, multiplier Auto)
         ups_io(sceKernelGetProcessTime());    // switch /data/bb_probe/upscale (upscale.h)
@@ -12474,6 +12644,7 @@ static uint32_t pll_adaptive_hold_us(int32_t handle, uint64_t now_us, uint64_t d
 
 // ---- FREE60 (free60.h): a 60 Hz output, and the game keeps its own rate ----
 static Free60 g_f60 = { .lag = 1u };                       // the thread that flips. Until it is measured: a game with a render thread
+static int free60_on(void) { return g_f60.on; }
 static uint32_t g_f60_seq;                                 // the last frame that came to free60_frame
 static uint64_t g_f60_lock;                                // the player's lock under it (fps_lock_due)
 static uint32_t g_f60_gens;                                // generated frames sent
@@ -12502,10 +12673,15 @@ static int free60_trying(void)
 // Force FG at 60 Hz, once in a window of half a second: the game alone is what tells whether it needs FG (f60_rest). Not for the file, which is for tests of
 // the free way itself; not under a lock of the player, a rate he has chosen.
 #define F60_HOLD_BIT 8   // bit of g_fg60_hold
+static int free60_rests(void) { return g_f60_rest.rest && !g_f60_rest.look; }   // it is left alone
+static int free60_times(void) { return free60_run() && (g_f60.on || g_f60_time); }   // the moment a canvas is finished counts. Not for a game that is left alone from its first look on
 static void free60_rest(uint32_t raw10, uint32_t n)
 {
     static uint64_t alone_t;                               // the governor's last window without FG
     static int loads;
+    static uint32_t fails;                                 // FROM60: tries that have brought nothing,
+    static int ask, costs;                                 // and one more is there, not looked at yet; it runs and does not pay
+    static Fr60Pay pay;
     const uint64_t now_us = sceKernelGetProcessTime();
     F60RestIn in = { 0 };
     in.can = n > INJECT_AFTER_FLIPS && g_free60 < 0 && free60_run() && player_lock() >= FPS_LOCK_MAX && g_inject_on == 8 && g_mbuf_state == 1;
@@ -12514,15 +12690,33 @@ static void free60_rest(uint32_t raw10, uint32_t n)
     if (loads >= 2 && !in.skip && in.can) { g_f60.load_us = 0; f60_news(&g_f60, now_us); }   // a loading of a second or more is over, a film can look like one: always at once
     loads = in.skip ? loads + 1 : 0;
     in.due = in.can && !in.skip && !g_f60_rest.rest && f60_look_due(&g_f60, now_us, vblank_period_us());
+    if (from60_free() && !g_cfg.force_fg) {   // nobody has asked for generated frames here, so they have to pay. Between tries in vain there are only pairs
+        const uint32_t f = g_f60.vain + g_f60.blinds + (g_f60.known == 2u ? g_f60.back : 0u);
+        const int only = f && !g_f60.on && (now_us < g_f60.next_us || (g_f60.known == 2u ? g_f60.back >= 2u : g_f60.vain >= F60_VAIN));
+        if (!in.can) costs = 0;
+        if (g_f60_rest.rest || in.skip || !in.can || !g_f60.on) pay.n = 0u;
+        else if (g_f60_rest.ran < 14u) {
+            const int p = fr60_pays(&pay, g_f60_rest.own10, raw10, g_f60_gens);
+            if (p) costs = p < 0;
+            ask |= p < 0;
+        }
+        ask = in.can && (ask || f > fails);
+        fails = f;
+        in.line10 = only || costs ? FR60_LINE_X10 : FR60_FILL_X10 + F60_FULL - F60_LESS;
+        if (ask && !in.skip && !g_f60_rest.rest && (only || costs)) { ask = 0; in.due |= g_f60_rest.own10 >= FR60_LINE_X10; }
+    }
     if (cv_gov_nofg_t != alone_t) { alone_t = cv_gov_nofg_t; in.alone10 = cv_gov_nofg_us ? 10000000u / cv_gov_nofg_us : 0u; }
     const int was = g_f60_rest.rest, look = g_f60_rest.look, now = f60_rest(&g_f60_rest, &in);
-    if (was == now) return;
-    const uint32_t own10 = g_f60_rest.own10;
+    const int left = now && !g_f60_rest.look && (!was || (look && !g_cfg.force_fg));   // FROM60 says it behind a look too
+    if (was == now && !left) return;
+    const uint32_t own10 = !left || was ? g_f60_rest.own10 : in.alone10 ? in.alone10 : raw10;
     if (now) __atomic_fetch_or(&g_fg60_hold, F60_HOLD_BIT, __ATOMIC_ACQ_REL);
     else __atomic_fetch_and(&g_fg60_hold, ~F60_HOLD_BIT, __ATOMIC_ACQ_REL);
     g_f60.seen = !now && in.can && own10 ? 10000000u / own10 : 0u;
-    if (now) lg("FORCEFG: %s (flip %u)\n", g_f60_rest.look ? "a look at the game without FG" : "the game makes 60 by itself: it is left alone", n);
-    else if (in.can) lg("FORCEFG: the game makes %u.%u fps by itself%s: FG on (flip %u)\n", own10 / 10u, own10 % 10u, look ? "" : " now", n);
+    const char *who = g_cfg.force_fg ? "FORCEFG" : "FROM60";
+    if (left && own10 < F60_LESS && g_f60_rest.line < F60_LESS) lg("%s: the game makes %u.%u fps by itself, generated ones would cost it too many of them: it is left alone (flip %u)\n", who, own10 / 10u, own10 % 10u, n);
+    else if (now) lg("%s: %s (flip %u)\n", who, g_f60_rest.look ? "a look at the game without FG" : "the game makes 60 by itself: it is left alone", n);
+    else if (in.can) lg("%s: the game makes %u.%u fps by itself%s: FG on (flip %u)\n", who, own10 / 10u, own10 % 10u, look ? "" : " now", n);
 }
 // Why it cannot run at all: free60_run() in words, 0 = it can.
 static const char *free60_not(void)
@@ -12919,12 +13113,27 @@ static void pace_behind(void)
     g_pace_off = (int64_t)g_reals_shown - ((int64_t)g_dbl_frames - 1);   // counted on, so that way 0 can begin again (the file)
     g_rel_t = sceKernelGetProcessTime();
 }
+// Right before the submit of a pair: the monitor looks for the end of its canvas from here on, as at 100 Hz (g_mon_fine).
+static void phase60_sent(void)
+{
+    g_p60w.sub = sceKernelGetProcessTime();
+    free60_sent(1);
+}
+// Where a pacer would wait. Nothing does here, their counts go on for when the file is taken away.
+static void phase60_behind(void)
+{
+    g_dbl_frames++;
+    g_pace_off = (int64_t)g_reals_shown - ((int64_t)g_dbl_frames - 1);
+    g_pair_next = 0ull;
+    __atomic_store_n(&cv_gov_pace_can, 0, __ATOMIC_RELEASE);
+    g_rel_t = sceKernelGetProcessTime();
+}
 // Behind each wait of pace_vblank_ex: does it still fit? Not where the file or the title's own order (pace_order 1: also what SELF-ADAPT writes after an early
 // crash) says where to wait, and not where FREE60 can run: that reads the flips in the queue as it takes over from these pairs, and lets a game that
-// is faster than they are run free.
+// is faster than they are run free. Under Force FG it can run in every game with two buffers, also where it has given up: there it is out only while it is on.
 static void pace_held(uint32_t frame, uint64_t t0, int pre)
 {
-    const int may = !g_submit_free && g_canvas_mode && !g_cfg.dbg_rec_shift && g_cfg.pace_order != 1 && __atomic_load_n(&g_pacefix, __ATOMIC_ACQUIRE) < 0 && !free60_run();
+    const int may = !g_submit_free && g_canvas_mode && !g_cfg.dbg_rec_shift && g_cfg.pace_order != 1 && __atomic_load_n(&g_pacefix, __ATOMIC_ACQUIRE) < 0 && (!free60_run() || (g_free60 < 0 && !g_f60.on));
     __atomic_store_n(&cv_gov_pace_can, may && !g_pace_first.first, __ATOMIC_RELEASE);
     if (!may) return;
     const uint64_t now = sceKernelGetProcessTime(), was = g_pace_first.rel_us;
@@ -13110,6 +13319,18 @@ static void pacefix_io(void)
            : on == 0 ? "vblank pacing before the submit, always" : "the automatic order");
     }
 }
+static void phase60_io(void)   // PHASE60's switch, live: LOG_DIR/phase60, no file or "0" = off
+{
+    static uint64_t last;
+    const uint64_t now = sceKernelGetProcessTime();
+    char t[4];
+    if (last && now - last < 2000000ull) return;
+    last = now;
+    const int on = flag_fd_text(sceKernelOpen(LOG_DIR "/phase60", 0, 0), t, sizeof(t)) && t[0] != '0';
+    if (on == __atomic_load_n(&g_phase60, __ATOMIC_ACQUIRE)) return;
+    __atomic_store_n(&g_phase60, on, __ATOMIC_RELEASE);
+    lg("PHASE60: %s (" LOG_DIR "/phase60)\n", on ? "on, a held game waits behind the submit and starts as late as it safely can" : "off");
+}
 // The slot planner's switch, live: LOG_DIR/slotplan, read every 2 s by the io thread (see slotplan_on).
 static uint64_t g_slotplan_t;
 static void slotplan_io(void)
@@ -13147,7 +13368,7 @@ static void free60_io(void)
 // vblank pacing
 static int pacefix_pre_auto(void)
 {
-    if (slotplan_on()) return 0;   // the pair enters the flip queue at once, the game is held after it
+    if (slotplan_on() || phase60_run()) return 0;   // the pair enters the flip queue at once, the game is held after it
     if (pace_pcopy()) return 0;
     return !(pace_way() && !pace_timer_on());
 }
@@ -13295,15 +13516,18 @@ static int late60_can_start(void)
 static void lock60_sync(void)
 {
     static int was, started, busy, fast;   // started: a late start was asked for here
-    int on = lock_keeps60(0u);
-    if (was && !on && !fg_forced() && native60_take()) lg("FPS LOCK: %d: the native 60 fps are taken again -> FrameGen off\n", player_lock());
+    // FROM60: 2. When the free way goes (the game took the buffer back) it is a native 60 again, if pairs are no good for it. Not when the player has just switched generation off
+    int on = lock_keeps60(0u) ? player_lock() >= FPS_LOCK_MAX && g_free60 < 0 ? 2 : 1 : 0;
+    if (on == 2) __atomic_fetch_or(&g_forcefg_seen, 4u, __ATOMIC_ACQ_REL);
+    if (was && !on && !fg_forced() && (was < 2 || (!g_fg_off && g_cfg.framegen && g_f60_rest.own10 >= FR60_LINE_X10)) && native60_take()) lg("FPS LOCK: %d: the native 60 fps are taken again -> FrameGen off\n", player_lock());
     was = on;
     if ((on || fg_forced()) && g_detected_60fps && g_inject_on == 8 && g_mbuf_state == 1 && !hfr_allows_60fps_fg()) {
         g_detected_60fps = 0;
         g_fg60_left = 0;
         if (strncmp(g_inert_reason, "60FPS NATIVE", 12) == 0) g_inert_reason[0] = 0;
         __atomic_fetch_or(&g_forcefg_seen, 4u, __ATOMIC_ACQ_REL);
-        lg("FPS LOCK: %d%s on a native 60 fps game -> FrameGen on, pairs of %u + %u fps\n", player_lock(), on ? "" : " and Force FG", fps_own_max(60u, 2u, player_lock()), fps_own_max(60u, 2u, player_lock()));
+        if (on == 2) lg("FROM60: the free way can run -> the native 60 fps game is looked at again\n");
+        else lg("FPS LOCK: %d%s on a native 60 fps game -> FrameGen on, pairs of %u + %u fps\n", player_lock(), on ? "" : " and Force FG", fps_own_max(60u, 2u, player_lock()), fps_own_max(60u, 2u, player_lock()));
     }
     uint32_t lf = g_cv_scanout_fmt ? g_cv_scanout_fmt : g_attr.format;
     // not "on": the reason frame 120 leaves in this state begins with INERT as well, and is no safety block
@@ -13428,6 +13652,56 @@ static int full_state(void)
 
 #define C60_HOLD_BIT 4   // bit of g_fg60_hold
 #include "cls60.h"
+static int late60_strike_write(void);
+static void late60_strike_clear(void);
+static int from60_on(void) { return g_from60 && !hfr_allows_60fps_fg(); }   // at 100 / 120 Hz a game of 60 has its pairs
+#define FR60_HOLD_BIT 32   // bit of g_fg60_hold
+_Static_assert(FR60_KEEP_X10 == FG60_KEEP_X10, "one rate that says 60");
+static int g_fr60_none;    // there was no memory for the second buffer
+// Can the free way be expected for this native 60? What free60_may() asks for, as far as it is known before the set-up
+static int from60_fills(void)
+{
+    return g_free60 < 0 && g_is_neo <= 0 && g_vo_submit_flips <= g_flips && player_lock() >= FPS_LOCK_MAX && g_game_flip_rate <= 0 && !g_sh_stop && g_submit_free < 2 &&
+           (g_inject_on != 8 || (g_canvas_mode && g_cv_lite != 2 && g_cv_lite != 4)) && (g_nmid >= 2 || !g_fr60_none);
+}
+// The late start, or the way back from native 60, of a game that plays under the line: the free way is asked for, and nothing is generated until it is known whether it can run.
+static void from60_ask(void)
+{
+    if (!from60_on() || !from60_fills()) return;
+    g_cls60 |= 4;
+    g_fr60_wait = FR60_WAIT_WINS;
+    __atomic_fetch_or(&g_fg60_hold, FR60_HOLD_BIT, __ATOMIC_ACQ_REL);
+}
+// A late start whose game is left alone before its 600 generated frames would keep the mark of its crash guard for good: nothing takes it away, and two such sessions
+// read as two crashes. So it goes, and comes back with the first generated frames.
+static void from60_mark(int alone)
+{
+    static int owed;
+    if (g_inject_on != 8) { owed = 0; return; }
+    if (alone && __atomic_exchange_n(&g_late60_strike_armed, 0, __ATOMIC_ACQ_REL) == 1) { late60_strike_clear(); owed = 1; }
+    if (alone || !owed || __atomic_load_n(&g_fg60_hold, __ATOMIC_ACQUIRE)) return;
+    owed = 0;
+    if (late60_strike_write()) __atomic_store_n(&g_late60_strike_armed, 1, __ATOMIC_RELEASE);
+}
+// Once a window of half a second.
+static void from60_tick(uint32_t sm_rfps, uint32_t n)
+{
+    const int up = g_inject_on == 8 && g_mbuf_state == 1;
+    if (native60_blocks_fg()) g_cls60 |= 2;
+    from60_mark(native60_blocks_fg() || free60_rests());
+    if (!g_fr60_wait || __atomic_load_n(&g_late60_req, __ATOMIC_ACQUIRE) || __atomic_load_n(&g_late60_active, __ATOMIC_ACQUIRE) ||
+        (up && (g_fg_off || !g_cfg.framegen || __atomic_load_n(&g_mem_hibernating, __ATOMIC_ACQUIRE)))) return;
+    const int row = g_ml_row, a = fr60_wait(&g_fr60_wait, up && free60_run(), !up || !g_canvas_mode || row == OPT_ML_NOMEM || row == OPT_ML_RESTART || row == OPT_ML_GAME, sm_rfps);
+    if (a == FR60_WAIT) return;
+    if (up && a != FR60_FREE) g_fr60_none = 1;
+    if (up && a == FR60_ALONE) {   // before the hold ends: no pair in between
+        __atomic_fetch_or(&g_forcefg_seen, 4u, __ATOMIC_ACQ_REL);
+        native60_take();
+    }
+    if (up) lg("FROM60: %d generated-frame buffer(s) at flip %u, the game makes %u.%u fps: %s\n", g_nmid, n, sm_rfps / 10u, sm_rfps % 10u,
+               a == FR60_FREE ? "it keeps its own frames, generated ones fill the gaps" : a == FR60_PAIRS ? "no second one, pairs of 30 + 30" : "no second one, and pairs would take too many of its own: native 60 again");
+    __atomic_fetch_and(&g_fg60_hold, ~FR60_HOLD_BIT, __ATOMIC_ACQ_REL);
+}
 // cls60.h on the live state, once a rate window. The way back from native 60 is fg60's (g_fg60_left in tick).
 // A game that asked VideoOut for 30 keeps its 30: only the pairs hold it there, and it may count on that rate.
 static void cls60_tick(double rfps, uint32_t cur_rfps, uint32_t n)
@@ -13441,11 +13715,12 @@ static void cls60_tick(double rfps, uint32_t cur_rfps, uint32_t n)
         hz_sync_flip_rate_hw();
     }
     int hold = __atomic_load_n(&g_fg60_hold, __ATOMIC_ACQUIRE);
-    int setup = g_inject_on == 8 && !g_canvas_mode && g_mbuf_state == 1 && g_cfg.framegen && !g_fg_off && !g_menu_open &&
+    int setup = g_inject_on == 8 && (!g_canvas_mode || (g_cls60 & 2)) && g_mbuf_state == 1 && g_cfg.framegen && !g_fg_off && !g_menu_open &&
                 !g_detected_60fps && !hfr_allows_60fps_fg() && __atomic_load_n(&g_out_hz, __ATOMIC_RELAXED) < 100 &&
                 !__atomic_load_n(&g_mem_hibernating, __ATOMIC_ACQUIRE) && g_auto_route && !fg_forced() && !lock_keeps60(0u) &&
                 rate <= 0 && !(hold & ~C60_HOLD_BIT);
     int a = cls60_step(&s, setup, __atomic_load_n(&g_st_fg_on, __ATOMIC_RELAXED), cur_rfps, g_cpu_ema_us, ask);
+    if (a == C60_BACK && (g_cls60 & 2) && cur_rfps > FR60_FREE_X10 && s.wait > 2u * C60_GAP_MIN) s.wait = 2u * C60_GAP_MIN;   // from60.h: no limiter of 30, its rate goes with the scene
     if (ask > 0) lg("cls60: the game went from 30 to 60 at VideoOut (flip %u) -> one try once the pairs are steady\n", n);
     if (a == C60_NONE) return;
     if (a == C60_PAUSE || a == C60_WATCH) {
@@ -13557,7 +13832,7 @@ static void tick(uint32_t n, uint32_t handle, uint32_t index, uint32_t mode)
             int base = g_inject_on == 8 && g_canvas_mode && g_mbuf_state == 1 && !g_detected_60fps &&
                        !hfr_allows_60fps_fg() &&
                        !__atomic_load_n(&g_late60_active, __ATOMIC_ACQUIRE) && !__atomic_load_n(&g_mem_hibernating, __ATOMIC_ACQUIRE);
-            int setup = base && g_auto_route && !lock_keeps60(0u), forced = fg_forced();
+            int setup = base && g_auto_route && !g_fr60_wait && !lock_keeps60(0u), forced = fg_forced();
             forcefg_fg60_seen(forced ? base : 0, sm_rfps, cur_rfps, rfps, n);   // FORCEFG: fg60's shadow, taken when the force ends
             setup = forcefg_fg60_setup(setup, forced);   // FORCEFG: no HOLD, no LEAVE
             int fa = fg60_step(&f60, setup, sm_rfps, cur_rfps);   // START on the smoothed rate, KEEP on the raw one
@@ -13611,11 +13886,20 @@ static void tick(uint32_t n, uint32_t handle, uint32_t index, uint32_t mode)
             int cls = (sm_rfps >= 480u && sm_rfps <= 750u) ? 60 : (sm_rfps >= 120u && sm_rfps < 400u ? 30 : 0);
             if (cls == 30) low_fps_wins++;
             else if (cls == 60) low_fps_wins = 0;
+            const int row = g_late60_30_wins;
             g_late60_30_wins = late60_win(g_late60_30_wins, cls, rfps);
+            if (from60_on()) {   // from60.h: 40 to 51 fps are no 60 either
+                g_late60_30_wins = fr60_win(row, sm_rfps, cur_rfps, from60_fills() ? FR60_FILL_X10 : FR60_LINE_X10);
+                if (g_late60_30_wins >= LATE60_MIN_30_WINS && low_fps_wins < 2) low_fps_wins = 2;
+            }
             if (n >= 30 && cls && cls != rate_class) {
                 if (rate_class) g_vs.rate_changes++;
                 if (rate_class) lg("rate change: %d -> %d fps class at flip %u (%.1f fps, detected_60=%d)\n", rate_class, cls, n, rfps, g_detected_60fps);
                 rate_class = cls;
+            }
+            if (g_ladder_native60 && g_inject_on == 0 && n > INJECT_AFTER_FLIPS && sm_rfps >= 120u && sm_rfps <= 750u) {   // not a loading that stands or spins
+                if (sm_rfps < 480u) __atomic_fetch_add(&g_fmn_low, 1u, __ATOMIC_RELEASE);
+                __atomic_fetch_add(&g_fmn_all, 1u, __ATOMIC_RELEASE);
             }
             if (__atomic_load_n(&g_late60_active, __ATOMIC_ACQUIRE) && !g_detected_60fps && cls == 60 && g_game_flip_rate <= 0 && !hfr_allows_60fps_fg() && !lock_keeps60(2u)) {
                 if (fg_forced()) forcefg_note(2u, "late60 at 60 class", rfps, n);
@@ -13642,6 +13926,7 @@ static void tick(uint32_t n, uint32_t handle, uint32_t index, uint32_t mode)
                         } else if (l60 == L60_FIRE || l60 == L60_WAIT) {
                             if (l60 == L60_FIRE) {
                                 if (__atomic_exchange_n(&g_late60_done, 1, __ATOMIC_ACQ_REL) == 0) {
+                                    from60_ask();
                                     __atomic_store_n(&g_late60_req, 1, __ATOMIC_RELEASE);
                                     g_ladder_60to30_logged = 1;
                                     lg("LADDER: 60->30 sustained >=8s at flip %u (%.1f fps, wins=%d, title %s) -> starting late canvas ladder\n",
@@ -13683,6 +13968,7 @@ static void tick(uint32_t n, uint32_t handle, uint32_t index, uint32_t mode)
                     // fg60 left FG for native 60: back only after the late start's 8 s at 12..40 fps (hysteresis)
                 } else {
                     if (g_fg60_left) lg("fg60: %d windows at 12..40 fps after native 60 -> FG back\n", g_late60_30_wins);
+                    from60_ask();
                     g_fg60_left = 0;
                     g_detected_60fps = 0;
                     g_inert_reason[0] = 0;
@@ -13703,6 +13989,7 @@ static void tick(uint32_t n, uint32_t handle, uint32_t index, uint32_t mode)
             }
         }
         g_fps_win_t = now;
+        if (g_from60) from60_tick(sm_rfps, n);
         if (g_cls60 && n > INJECT_AFTER_FLIPS) cls60_tick(rfps, cur_rfps, n);
         g_fps_win_n = 0;
     }
@@ -15464,6 +15751,7 @@ static int32_t flip_inner_ex(int has_wl, uint32_t workload, uint32_t count, void
                         if ((int)nm_out > g_nmid) nm_out = g_nmid > 0 ? (uint32_t)g_nmid : 1u;
                         sp_on = slotplan_on();
                         fifo_wait_us = hfr_fifo_wait((int32_t)handle, nm_out, sp_on, 0);
+                        if (!g_submit_free && phase60_run()) fifo_wait_us = phase60_room();
                         if (sp_on) nm_out = slotplan_pair((int32_t)handle);
                         else cv_plan_multi = 0u;
                         fr = free60_frame((int32_t)handle, g_flips, (uint32_t)raw_dt_us, &fifo_wait_us);
@@ -15940,6 +16228,7 @@ static int32_t flip_inner_ex(int has_wl, uint32_t workload, uint32_t count, void
                 if (hfr_out && cv_built && raw_dt_us <= 66667ull)
                     pll_canvas_pair((int32_t)handle, sceKernelGetProcessTime(), dt_enter_us, slot, g_flips, fourth_flip ? 3u : (third_flip ? 2u : 1u));
                 if (fr >= 0 && cv_built) free60_sent(second_flip);
+                else if (cv_built && second_flip && phase60_run()) phase60_sent();
                 else if (cv_built) free60_pair_sent();
                 int32_t rc = gnm_submit_and_flip_raw(has_wl, workload, ncount, d2, s2, ccb ? c2 : ccb, ccbSz ? cs2 : ccbSz, handle, flip_idx, flipMode, flipArg);
                 flst_sent(own_n, rc, second_flip);
@@ -16018,6 +16307,7 @@ static int32_t flip_inner_ex(int has_wl, uint32_t workload, uint32_t count, void
                 if (fr >= 0 && cv_built) free60_pace(fifo_wait_us);
                 else if (!pace_pre) {
                     if (sp_on) slotplan_pace();
+                    else if (second_flip && phase60_run()) phase60_behind();
                     else if (g_inject_on == 8 && second_flip && fifo_wait_us) { g_pair_next = 0ull; g_rel_t = t_s2e; }   // the queue held the game: the timer starts again, no pacer notes the release
                     else if (g_inject_on == 8 && second_flip && (pace_timer_on() || hfr_out)) { pace_spare_sent(slot, g_flips); pace_pair_ex((int32_t)handle, dt_enter_us, 0, hfr_out ? g_pair_slots : b30_pace_nvb(g_pair_slots)); }
                     else if (g_inject_on >= 7 && second_flip) {
@@ -19011,6 +19301,12 @@ s32 attr_public __attribute__((force_align_arg_pointer)) plugin_load(s32 argc, c
     g_flip_own = beta_flag_fd(sceKernelOpen(LOG_DIR "/flip_rate_own", 0, 0), "flip_rate_own", 1);
     if (g_flip_own) STAGE("flip_rate_own: ON");
     g_lock_rate = beta_flag_fd(sceKernelOpen(LOG_DIR "/lock_rate", 0, 0), "lock_rate", 1);
+    // from60 (from60.h): LOG_DIR/from60, no file or "0" = off
+    g_from60 = beta_flag_fd(sceKernelOpen(LOG_DIR "/from60", 0, 0), "from60", 1);
+    if (g_from60) STAGE("from60: ON: a game that starts at 60 and plays under 52 fps gets the frames it misses, where that cannot run pairs under 48");
+    // gov_most (canvas_live.h MOST): LOG_DIR/gov_most, no file or "0" = off
+    cv_gov_most_on = beta_flag_fd(sceKernelOpen(LOG_DIR "/gov_most", 0, 0), "gov_most", 1);
+    if (cv_gov_most_on) STAGE("gov_most: ON: x2 at 60 Hz: the lighter tier stays when it gives the game back half of what generation costs it");
     if (g_lock_rate) STAGE("lock_rate: ON (an FPS lock of 30 or 20 at 60 Hz is made by the display when no pairs are)");
     {   // the gate of post_only: open without a file in every build (the player's key decides), closed on a healed title
         char pt[8];
