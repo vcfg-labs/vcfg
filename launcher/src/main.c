@@ -3882,9 +3882,16 @@ static int video_init(void)
     ready = 1;
     return 0;
 }
+#include "../../overlay/season.h"
+#if VCFG_NEW_YEAR
+#include "newyear_loop.h"
+#endif
 static void present(const uint32_t *px)
 {
     memcpy(g_fb[g_cur], px, (size_t)W * H * 4);
+#if VCFG_NEW_YEAR
+    ny_presented(px);
+#endif
     sceVideoOutSubmitFlip(g_vo, g_cur, 1, 0);
     OrbisKernelEvent ev; int n = 0; OrbisKernelUseconds to = 100000; sceKernelWaitEqueue(g_q, &ev, 1, &n, &to);
     g_cur ^= 1;
@@ -4661,6 +4668,10 @@ int main(void)
             }
         }
         if (redraw && a->ngames) checkup_judge(a, &a->games[a->sel]);   // with the settings as they are now
+#if VCFG_NEW_YEAR
+        if (redraw) ny_flakes_on(a->dark_theme);     // the next present() draws the flakes into the new picture
+        else if (ny_turn(back, &redraw)) continue;   // a step of the snow took the place of the sleep
+#endif
         if (redraw) { app_draw(&c, a); present(back); redraw = 0; }
         else sceKernelUsleep(16000);
     }

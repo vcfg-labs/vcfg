@@ -1,10 +1,14 @@
 // VCFG in-game overlay renderer (see vov.h). Layout follows the approved in-game menu design.
 #include "vov.h"
 #include "vov_fonts.h"
+#include "season.h"
 
 // Palette: 0 transparent, 1..7 solid colours, 16.. text blends (16 coverage levels per fg/bg pair).
 enum { C_NONE, C_CREAM, C_INK, C_YELLOW, C_RED, C_BLUE, C_GREY, C_SEL, C_N };
 static const uint32_t k_rgb[C_N] = { 0, 0xefeee8, 0x0b0b0b, 0xf5d23a, 0xf2502e, 0x4f86e6, 0x8c8a82, 0xe2e0d6 };
+#if VCFG_NEW_YEAR
+#include "newyear_menu.h"   // k_rgb means the table of what is drawn: the menu's festive one, or the one above for the counter
+#endif
 
 typedef struct { uint8_t *pix; uint32_t *pal; unsigned w, h; int npairs; uint8_t pf[15], pb[15]; } Canvas;
 
@@ -120,7 +124,11 @@ static int pair(Canvas *c, int fg, int bg)
     for (int i = 0; i < c->npairs; i++) if (c->pf[i] == fg && c->pb[i] == bg) return i;
     if (c->npairs == 15) return 0;
     int i = c->npairs++; c->pf[i] = (uint8_t)fg; c->pb[i] = (uint8_t)bg;
-    for (unsigned t = 0; t < 16; t++) c->pal[16 + i * 16 + t] = pack(mix(k_rgb[bg], k_rgb[fg], t), 255);
+    uint32_t ink = k_rgb[fg];
+#if VCFG_NEW_YEAR
+    ink = ny_ink(fg, bg);
+#endif
+    for (unsigned t = 0; t < 16; t++) c->pal[16 + i * 16 + t] = pack(mix(k_rgb[bg], ink, t), 255);
     return i;
 }
 
@@ -291,6 +299,9 @@ int vov_menu(const VovMenu *m, const uint8_t **pal, const uint8_t **pix, unsigne
 {
     if (!g_mem) return 0;
     fmt_sync();
+#if VCFG_NEW_YEAR
+    ny_rgb = ny_menu_rgb;
+#endif
     const int W = (int)VOV_W, PAD = 24, HEAD = m->status[0] || m->nrows ? 168 : 152 /* the rows of a menu stay where they are, whatever its line says */, FOOT = m->note[0] ? 84 : 56;
     int total = m->nrows > 16 ? 16 : m->nrows;
     int nrows = total, ROW = 58;
@@ -324,6 +335,9 @@ int vov_menu(const VovMenu *m, const uint8_t **pal, const uint8_t **pix, unsigne
         else fit_words(t, room);   // the game's name alone, as many words of it as there is room for
         text(&c, &vov_mono20, x, 40, t, C_INK, C_YELLOW, 1, W - PAD - 70);
         mark(&c, W - PAD - 56, 22, 14);
+#if VCFG_NEW_YEAR
+        NY_FIR(&c, W - PAD - 56, 64);
+#endif
         fmt_x10(line, (m->out_fps_x10 + 5) / 10 * 10, 0);
         x = text(&c, &vov_big84, PAD - 4, 134, line, C_INK, C_YELLOW, -2, 0);
         char from[24] = "FROM "; fmt_x10(from + 5, (m->game_fps_x10 + 5) / 10 * 10, 0);
@@ -385,6 +399,9 @@ int vov_counter(const VovCounter *k, const uint8_t **pal, const uint8_t **pix, u
 {
     if (!g_mem) return 0;
     fmt_sync();
+#if VCFG_NEW_YEAR
+    ny_rgb = ny_plain_rgb;
+#endif
     char num[12], raw_ms[16], ms[48];
     fmt_x10(num, (k->out_fps_x10 + 5) / 10 * 10, 0);
     fmt_x10(raw_ms, k->frame_ms_x10, 1);

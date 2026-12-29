@@ -19,6 +19,8 @@ __declspec(dllexport) int vcfg_preview(uint32_t *px, int w, int h, const uint8_t
                                        uint8_t *mem, size_t memsize, int scene, int ngames, const char **titles, const char **ids,
                                        const uint8_t **icons, const int *iw, const int *ih)
 {
+    const int light = scene >= 100;   // scene + 100: the same screen in the light theme
+    scene %= 100;
     g_arena = (Arena){ mem, memsize, 0 };
     if (!face_init(&g_fonts.logo, logo, 124, &g_arena) || !face_init(&g_fonts.title, text, 37, &g_arena) ||
         !face_init(&g_fonts.mono, mono, 25, &g_arena) || !face_init(&g_fonts.num, logo, 80, &g_arena) ||
@@ -86,6 +88,19 @@ __declspec(dllexport) int vcfg_preview(uint32_t *px, int w, int h, const uint8_t
         }
     }
     if (scene == 4) { a->debug_log = 1; a->net_telemetry = 1; ui_memcpy(a->telemetry_host, "192.168.1.100", 14); a->telemetry_port = 8765; a->nlog = 2; ui_memcpy(a->log[0], "COPIED VCFG.PRX (395 KB)", 25); ui_memcpy(a->log[1], "PLUGINS.INI BACKED UP, 4 GAMES MAPPED", 38); }
+    if (scene >= 21 && scene <= 28) a->tab = TAB_GAMES;
+    if (scene == 21) { a->turned_off = 1; }                                            // the screens that are seldom seen: turned off, a crash, a hotkey, errors, updates
+    if (scene == 22 && ngames > 2) { a->games[0].dev.has_crash = a->games[1].dev.has_crash = a->games[2].dev.has_crash = 1; a->sel = 1; }
+    if (scene == 23) { a->tab = TAB_OVERLAY; a->rec = 1; a->row = 3; ui_memcpy(a->rec_msg, "NOT SAVED: PRESS AT LEAST TWO", 30); }
+    if (scene == 24) { a->tab = TAB_BETA; a->beta_state = -1; ui_memcpy(a->beta_msg, "NET ERR 3", 10); ui_memcpy(a->status, "SEND ERROR (ERR 3)", 19); }
+    if (scene == 25) { a->tab = TAB_BETA; a->beta_state = 1; ui_memcpy(a->beta_msg, "ID #A1B2C3", 11); }
+    if (scene >= 26 && scene <= 28) {
+        a->upd_prompt = scene == 26 ? 1 : scene == 27 ? 2 : 0; a->upd_busy = scene == 28; a->upd_pct = 40; a->upd_size_kb = 2311;
+        ui_memcpy(a->upd_cur_ver, "2.37", 5); ui_memcpy(a->upd_new_ver, "2.38", 5); ui_memcpy(a->upd_prev_ver, "2.36", 5);
+        ui_memcpy(a->upd_changelog_en, "Steadier frames after a loading screen.", 40);
+    }
+    if (scene == 29) { a->tab = TAB_INSTALL; a->plugin_state = 2; }
+    if (light) a->dark_theme = 0;
     Canvas c = { px, w, h, w };
     app_draw(&c, a);
     return (int)g_arena.used;
