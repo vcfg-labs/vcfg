@@ -232,19 +232,32 @@ class TestBetaHealRuns(unittest.TestCase):
         self.assertFalse(any("BETA EXPERIMENTS OFF" in ln for ln in out))
 
     def test_two_early_ends_turn_off(self) -> None:
-        # hung (or killed) before the steady mark on two starts in a row: off from the third start, for good
+        # hung (or killed) before the steady mark on two starts in a row: off from the third start, until one without them has run
         out = run("boot(); boot(); boot(); boot(); steady(); boot();")
         self.assertEqual(states(out), [self.ON, "FILE exp=1 run=1 off=0 early=0",
                                        self.ON, "FILE exp=1 run=1 off=0 early=1",
                                        self.HEALED, "FILE exp=0 run=0 off=1 early=0",
                                        self.HEALED, "FILE exp=0 run=0 off=1 early=0",
-                                       self.HEALED, "FILE exp=0 run=0 off=1 early=0"])
+                                       self.ON, "FILE exp=1 run=1 off=0 early=0"])
         off = [ln for ln in out if "BETA EXPERIMENTS OFF after crash #" in ln]
         self.assertEqual(len(off), 1)
         self.assertIn("after crash #1 (the second start in a row that ended before the steady mark", off[0])
         self.assertIn("STAGE BETA EXPERIMENTS OFF: that start ran with " + ALL_KEYS, out)
         self.assertEqual(out.count("KEYS " + ALL_KEYS), 5)   # the healed state keeps the keys of the bad start
         self.assertEqual(sum("flip watchdog armed" in ln for ln in out), 0)   # not armed while off
+
+    def test_two_early_ends_come_back_once(self) -> None:
+        # a player who closed the game twice on its first screens leaves the same: the first start without them that runs brings them back
+        out = run("boot(); boot(); boot(); steady(); boot(); steady(); boot(); boot(); boot(); steady(); boot();")
+        self.assertEqual([ln[:5] for ln in out if ln.startswith("OFF ")], ["OFF 0", "OFF 0", "OFF 1", "OFF 0", "OFF 0", "OFF 0", "OFF 1", "OFF 0"])
+        # a game that hangs early with them: tried again once, then off for good
+        out = run("boot(); boot(); boot(); steady(); boot(); boot(); boot(); steady(); boot(); steady(); boot();")
+        self.assertEqual([ln[:5] for ln in out if ln.startswith("OFF ")], ["OFF 0", "OFF 0", "OFF 1", "OFF 0", "OFF 0", "OFF 1", "OFF 1", "OFF 1"])
+
+    def test_crash_and_late_hang_stay_off(self) -> None:
+        for bad in ("boot(); crash();", "boot(); steady(); play(3); hang(30);"):
+            out = run(bad + " boot(); steady(); boot(); steady(); boot();")
+            self.assertEqual([ln[:5] for ln in out if ln.startswith("OFF ")], ["OFF 0", "OFF 1", "OFF 1", "OFF 1"], bad)
 
     def test_late_hang_turns_off(self) -> None:
         # review HIGH 1: a hang long after the steady mark (no crash report), then the user closes the game
