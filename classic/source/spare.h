@@ -80,7 +80,7 @@ static SpMap g_sp_map;
 static struct {
     uint64_t at, len, va, hit, near_us, sent_us;   // hit: the last call near it, sent_us: our last frame that writes to it was sent
     uint64_t gave_us;                              // how long the title's call or the stop has waited for the unmapping
-    uint32_t near, clear, stops, told, tries, lates, held, gone, rel, in, vain, late, out, lock;   // gone: VideoOut has refused the picture; rel: the last call was a Release; in: such a frame is being sent now, vain: a call has waited in vain; late: a call went on with our picture still mapped; out: unregistered and unmapped
+    uint32_t near, clear, stops, told, tries, lates, held, gone, rel, in, vain, late, theirs, out, lock;   // gone: VideoOut has refused the picture; rel: the last call was a Release; in: such a frame is being sent now, vain: a call has waited in vain; late: a call went on with our picture still mapped; theirs: so the title may have its data there by now; out: unregistered and unmapped
     int32_t rc;                                    // the last answer of UnregisterBuffers
     int type;
 } g_unmapped;
@@ -145,6 +145,9 @@ static int sp_give(void)
         if (g_unmapped.rc != 0 && g_unmapped.rc != (int32_t)0x8029000A && g_unmapped.rc != (int32_t)0x8029000B) return 0;   // no such slot, handle: the title has done it
         g_ext_attr_slot = -1;
     }
+    // The title gets this memory as if nobody had written to it. The call that is about to map it waits for the lock meanwhile.
+    if (!g_unmapped.theirs) memset((void *)(uintptr_t)g_unmapped.va, 0, g_unmapped.len);
+    g_unmapped.theirs = 0;
     sp_unmap(g_unmapped.va);
     const uint64_t gone_at = sceKernelGetProcessTime(), from = g_unmapped.near_us;
     g_unmapped.gave_us = gone_at > from ? gone_at - from : 0;   // another call may have come in the meantime
@@ -224,9 +227,11 @@ static void sp_come(uint64_t phys, int release, int on_it)
     for (;;) {
         sp_lock();
         const int ok = sp_give() && !sw_held();
+        const int over = !ok && (__atomic_load_n(&g_unmapped.vain, __ATOMIC_RELAXED) || sceKernelGetProcessTime() >= t0 + (__atomic_load_n(&g_sp_busy, __ATOMIC_SEQ_CST) ? SP_SETUP_US : SP_GPU_US));
+        if (over && !g_unmapped.out) g_unmapped.theirs = 1;   // with the lock: a flip that gives the picture back right after this does not wipe the title's data
         sp_unlock();
         if (ok) return;
-        if (__atomic_load_n(&g_unmapped.vain, __ATOMIC_RELAXED) || sceKernelGetProcessTime() >= t0 + (__atomic_load_n(&g_sp_busy, __ATOMIC_SEQ_CST) ? SP_SETUP_US : SP_GPU_US)) {
+        if (over) {
             __atomic_store_n(&g_unmapped.vain, 1u, __ATOMIC_RELAXED);
             __atomic_store_n(&g_unmapped.late, 1u, __ATOMIC_RELAXED);   // said by spare_io
             return;
