@@ -8,6 +8,7 @@
 //   betaexp-<TITLE>.ini                  the run marker: two ends in a row before frame 720, or no flip for 10 s
 //   classic-<TITLE>.auto                 a start that tries the canvas once more has a longer pause in it already
 //   pad-<TITLE>.txt                      the pad hook, before the game has read its pad for 5 s
+//   search-<TITLE>.lost                  "armed:" while the search for vectors runs (search_mark.h); its verdict stays
 //   hz_try                               an output rate that the console has not outlived yet
 // Not here: safe-<TITLE>.boot and dm_less-<TITLE>.try are gone at frame 120, before there is a menu; memstrike-, adapt-, early- and hz_died- are about
 // crashes only; .nopool, .lost, .low, .refused and .miss say what a start has seen, however it ends.
@@ -19,6 +20,7 @@ static void start_wanted(int on)
     static char memo[sizeof(g_memo_line)];
     rm_wanted(on);
     cr_wanted(on);   // canvas_reserve.h
+    search_wanted(on);
     if (on) {
         ua_restarts();   // these two are not put back: frames were shown, and the rate is asked for again with a mark of its own
         hz_try_clear();

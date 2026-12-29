@@ -775,9 +775,10 @@ static int strike_off(const char *fmt, const char *id)
     free(b);
     return off;
 }
-// Ways to a picture of ours in memory of the title that a crash or a hang has closed (classic/source/tail_scan.h, spare.h, spare_swap.h, borrow.h):
+// Ways to a picture of ours in memory of the title that a crash or a hang has closed (classic/source/tail_scan.h, spare.h, spare_swap.h, borrow.h), and
+// the search for a game's vectors (search_mark.h):
 // "<why> v=<version>", and for that version only (busy_memo.h mark_holds), so a mark of an older one is no pause
-static const char *const k_lost[] = { "tailscan-%s.lost", "spare-%s.lost", "spare_swap-%s.lost", "borrow-%s.lost" };
+static const char *const k_lost[] = { "tailscan-%s.lost", "spare-%s.lost", "spare_swap-%s.lost", "borrow-%s.lost", "search-%s.lost" };
 #define LOST_N (sizeof(k_lost) / sizeof(k_lost[0]))
 static int lost_now(const char *fmt, const char *id)
 {
@@ -789,7 +790,7 @@ static int lost_now(const char *fmt, const char *id)
     if (!b) return 0;
     const char *ver = g_plugin_ver[0] ? g_plugin_ver : VCFG_VERSION, *at = NULL;
     for (const char *p = b; (p = strstr(p, " v=")) != NULL; p += 3) at = p + 3;
-    const int now = at && strcspn(at, " \r\n") == strlen(ver) && !strncmp(at, ver, strlen(ver));
+    const int now = at && strncmp(b, "cleared", 7) && strcspn(at, " \r\n") == strlen(ver) && !strncmp(at, ver, strlen(ver));
     free(b);
     return now;
 }

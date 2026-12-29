@@ -152,7 +152,7 @@ static void fs_put(const char *p, const char *t)
     ASSERT(i >= 0 && strlen(t) < sizeof(fs_data[0]));
     fs_used[i] = 1; strcpy(fs_name[i], p); strcpy(fs_data[i], t);
     /* a record of this plugin and search, as gvc_store ends it; fs_raw: the text as it is */
-    if (!fs_raw && !strncmp(t, "gvcache 2\n", 10) && !strstr(t, "\nsearch ")) memcpy(fs_data[i] + strlen(t), "search dev 2\n", 14u);
+    if (!fs_raw && !strncmp(t, "gvcache 2\n", 10) && !strstr(t, "\nsearch ")) memcpy(fs_data[i] + strlen(t), "search dev 3\n", 14u);
 }
 static const char *fs_get(const char *p) { int i = fs_find(p); return i < 0 ? 0 : fs_data[i]; }
 static void fs_reset(void) { memset(fs_used, 0, sizeof(fs_used)); fs_reads = fs_writes = fs_unlinks = 0; }

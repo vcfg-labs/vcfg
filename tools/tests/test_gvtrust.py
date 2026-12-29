@@ -315,7 +315,27 @@ int main(void)
     ASSERT(V.ok && !V.seeded && !gv_mvfg_known(V.gen)); FRAMES(1, 29); ASSERT(cv_mvn_used == 0u);
     printf("4c the record's decode at another address leads, another decode or one with bad checks does not\n");
 
-    printf("test_gvtrust: ALL 4 SUITES PASSED\n");
+    /* =========================================================================
+       5. A target of scan_heavy (weak: four channels, or once aliased) may hold normals or light. Checks that pass at .75 but are not
+          sure do not count for it; sure ones make it trusted as fast as any other. Trusted, it goes after 90 checks of which most failed.
+       ========================================================================= */
+    for (int weak = 1; weak >= 0; weak--) {
+        fs_reset(); reset_gvtrust("02.19", 1); arm_z_direct(); scan_cusa13323(1); io_tick();
+        V.weak = weak; for (int k = 0; k < g_mvc_n; k++) g_mvc[k].whole = (uint32_t)weak;
+        for (int i = 0; i < 60; i++) run_frame_ex(2, 1, 0.f);
+        ASSERT(gv_mvfg_trusted(V.gen) == !weak && GC.vconf == !weak);
+        fs_reset(); reset_gvtrust("02.19", 1); arm_z_direct(); scan_cusa13323(1); io_tick();
+        V.weak = weak; for (int k = 0; k < g_mvc_n; k++) g_mvc[k].whole = (uint32_t)weak; cv_mv_id_good = cv_mv_id_bad = 0u;
+        for (int i = 0; i < 31; i++) run_frame_ex(1, 1, 0.f);
+        ASSERT(gv_mvfg_trusted(V.gen) == 1 && V.id == 1);
+        uint32_t g0 = V.gen;
+        cv_mv_id_good = cv_mv_id_bad = 0u;
+        for (int i = 0; i < 120 && V.gen == g0; i++) run_frame_ex(i % 7 ? -1 : 1, 1, 0.f);   /* 15 % good */
+        ASSERT((V.gen != g0) == weak);
+    }
+    printf("5 a target of scan_heavy: 60 checks that are not sure make no trust and no record, 30 sure ones do; 15 %% good over 90 checks revoke it, others stay\n");
+
+    printf("test_gvtrust: ALL 5 SUITES PASSED\n");
     return 0;
 }
 """
