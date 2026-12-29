@@ -302,6 +302,8 @@ int main(void)
     reset(); set_up(); CHECK(frame() && spare_enter()); title_maps(mapped_at, 0x4000); CHECK(ebusy == 1 && g_unmapped.vain); spare_left();   // a call has waited in vain,
     now_us += SP_DRAIN_US; CHECK(!frame() && unmaps == 1 && !g_unmapped.vain);                                                                // a flip gives the picture back:
     now_us += 90000000; spare_io(); spare_io(); CHECK(frame());
+    { const int u = unmaps; now_us += SP_DRAIN_US; sp_lock(); CHECK(sp_give()); sp_unlock(); CHECK(unmaps == u + 1 && !frame()); }                                         // a call that was counted before the way back gets the lock after it
+    now_us += 90000000; spare_io(); spare_io(); CHECK(frame());
     ebusy = 0; title_maps(mapped_at, 0x4000); CHECK(!ebusy && !ours_va);                                                                      // the call of the next stop waits again
 
     reset(); set_up(); CHECK(frame()); const uint64_t old = mapped_at; title_maps(old, 0x4000); mp[4] = mp[3]; mp[3] = (R){ old, old + 0x4000, 0 }; nmp = 5; spare_io();
