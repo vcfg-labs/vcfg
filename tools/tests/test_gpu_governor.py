@@ -57,8 +57,16 @@ static uint8_t *fixed_alloc(uint64_t want, size_t n)
     return (uint8_t *)p;
 }
 #else
-#include <stdlib.h>
-static uint8_t *fixed_alloc(uint64_t want, size_t n) { (void)want; uint8_t *p = calloc(1, n); ASSERT(p); return p; }
+#include <sys/mman.h>
+#ifndef MAP_FIXED_NOREPLACE
+#define MAP_FIXED_NOREPLACE 0x100000
+#endif
+static uint8_t *fixed_alloc(uint64_t want, size_t n)
+{
+    void *p = mmap((void *)(uintptr_t)want, n, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED_NOREPLACE, -1, 0);
+    ASSERT(p == (void *)(uintptr_t)want);   /* an older kernel takes the address as a hint only */
+    return (uint8_t *)p;
+}
 #endif
 
 static uint8_t *egoflex;
