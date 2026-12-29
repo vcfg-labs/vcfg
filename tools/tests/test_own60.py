@@ -1,0 +1,99 @@
+#!/usr/bin/env python3
+"""A game of 60 that loaded slowly is not held at 30 for the whole session (own60, main.c).
+
+Frame 120 decides once whether a game makes 60 by itself. LOG_DIR/own60-<TITLE> remembers a title that was seen at 60; there the pairs pause for a second and the
+game's own rate decides (cls60.h). The real own60_*, cls60_tick and fg60_step of main.c against a model game, one step per window of half a second.
+
+  python tools/tests/test_own60.py
+"""
+import pathlib
+import subprocess
+import tempfile
+import unittest
+
+import test_beta_heal as B
+
+M = B.read("main.c")
+SRC_DIR = B.ROOT / "classic" / "source" if hasattr(B, "ROOT") else pathlib.Path(__file__).resolve().parents[2] / "classic" / "source"
+OWN = B.between(M, "#define OWN60_LOOKS", "static int from60_on(void)")
+TICK = B.between(M, "static void cls60_tick(", "static void tick(uint32_t n, uint32_t handle")
+FG60 = B.between(M, "#define FG60_START_X10", "/* end fg60 core */")
+
+SRC = B.STUBS.replace("static int g_beta_exp_off = 0;", "") + r"""
+#include <stdlib.h>
+#define INJECT_AFTER_FLIPS 120
+#define VN_LADDER_NATIVE_60 0
+#define FR60_FREE_X10 480u
+#define C60_HOLD_BIT 4
+#define vn_event(...) ((void)0)
+static char g_log_[8192];
+#define lg(...) snprintf(g_log_ + strlen(g_log_), sizeof(g_log_) - strlen(g_log_), __VA_ARGS__)
+""" + FG60 + r"""
+#include "cls60.h"
+static int g_cls60, g_cls60_native, g_detected_60fps, g_inject_on = 8, g_canvas_mode = 1, g_mbuf_state = 1, g_fg_off, g_menu_open, g_auto_route = 1, g_game_flip_rate;
+static int g_fg60_hold, g_out_hz = 60, g_mem_hibernating, g_st_fg_on, g_forcefg_seen;
+static struct { int framegen; } g_cfg = { 1 };
+static uint32_t g_cpu_ema_us = 1000u, g_osd_real_fps_x10;
+static int hfr_allows_60fps_fg(void) { return 0; }
+static int fg_forced(void) { return 0; }
+static int lock_keeps60(uint32_t w) { (void)w; return 0; }
+static void hz_sync_flip_rate_hw(void) {}
+static int native60_blocks_fg(void) { return g_detected_60fps; }
+static int native60_take(void) { g_detected_60fps = 1; return 1; }
+""" + OWN + TICK + r"""
+static int g_looks;
+static void game(uint32_t own10, int from, int to)      /* windows; own10: what the game makes alone */
+{
+    for (int i = from; i < to; i++) {
+        const int pairs = !g_detected_60fps && !g_fg60_hold;
+        const uint32_t r = pairs && own10 > 300u ? 300u : own10, n = 121u + (uint32_t)i * 20u;
+        g_st_fg_on = pairs; g_osd_real_fps_x10 = r;
+        const int was = g_fg60_hold;
+        if (g_cls60 && n > INJECT_AFTER_FLIPS) cls60_tick(r / 10.0, r, n);
+        own60_note(n);
+        g_looks += !was && g_fg60_hold;
+    }
+}
+static void load(void) { if (own60_file(0)) g_cls60 |= 8; }
+int main(void) { SCENARIO; printf("60=%d looks=%d note=%d hold=%d\n", g_detected_60fps, g_looks, own60_file(0), g_fg60_hold); return 0; }
+"""
+
+
+def run(sc: str) -> str:
+    with tempfile.TemporaryDirectory() as d:
+        c = pathlib.Path(d) / "t.c"
+        c.write_text(SRC.replace("SCENARIO", sc), encoding="utf-8")
+        exe = pathlib.Path(d) / "t"
+        r = subprocess.run([B.cc(), "-std=gnu11", "-Wall", "-Wextra", "-Werror", "-Wno-unused", "-I", str(B.OVERLAY), "-I", str(SRC_DIR), str(c), "-o", str(exe)],
+                           capture_output=True, text=True)
+        assert r.returncode == 0, r.stderr
+        return subprocess.run([str(exe)], capture_output=True, text=True, timeout=30).stdout.strip()
+
+
+class TestOwn60(unittest.TestCase):
+    def test_a_native_start_is_remembered(self) -> None:
+        self.assertEqual(run("load(); g_detected_60fps = 1; game(599u, 0, 100)"), "60=1 looks=0 note=1 hold=0")
+
+    def test_not_before_600_frames_and_not_a_slow_one(self) -> None:
+        self.assertEqual(run("g_detected_60fps = 1; game(599u, 0, 20)"), "60=1 looks=0 note=0 hold=0")
+        self.assertEqual(run("g_detected_60fps = 1; game(450u, 0, 200)"), "60=1 looks=0 note=0 hold=0")
+
+    def test_a_slow_load_does_not_keep_it_at_30(self) -> None:
+        self.assertEqual(run("own60_file(1); load(); game(599u, 0, 30)"), "60=1 looks=1 note=1 hold=0")
+
+    def test_without_the_note_nobody_asks(self) -> None:
+        self.assertEqual(run("load(); game(599u, 0, 2400)"), "60=0 looks=0 note=0 hold=0")
+
+    def test_a_game_that_makes_60_in_its_menu_only(self) -> None:   # 43 in play: two looks in 20 minutes, then the pairs stay
+        self.assertEqual(run("own60_file(1); load(); game(430u, 0, 2400)"), "60=0 looks=2 note=1 hold=0")
+
+    def test_a_busy_game_is_not_asked(self) -> None:
+        self.assertEqual(run("own60_file(1); load(); g_cpu_ema_us = 30000u; game(599u, 0, 2400)"), "60=0 looks=0 note=1 hold=0")
+
+    def test_wiring(self) -> None:
+        self.assertIn("if (own60_file(0)) { g_cls60 |= 8;", M)
+        self.assertEqual(M.count("        own60_note(n);\r\n") + M.count("        own60_note(n);\n"), 1)
+
+
+if __name__ == "__main__":
+    unittest.main()

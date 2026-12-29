@@ -517,7 +517,8 @@ static int32_t vo_submit_flip_raw(int32_t handle, int32_t index, uint32_t mode, 
 
 // q-cpucost cuts (cpu_cost.h), one opt-in file each, read once by cc_read_cuts when the io thread starts.
 static int g_cc_monev = 0, g_cc_iolazy = 0, g_cc_nospin = 0, g_cc_quiet = 0;
-static int g_cls60 = 0;   // cls60.h: bit 0 the flag file cls60_<CUSA>. from60.h, with LOG_DIR/from60: bit 1 this start was a native 60 once, bit 2 and has played under 52 for 8 s
+static int own60_file(int write);
+static int g_cls60 = 0;   // cls60.h: bit 0 the flag file cls60_<CUSA>. from60.h, with LOG_DIR/from60: bit 3 (8) LOG_DIR/own60-<TITLE>: an earlier start was one; bit 1 this start was a native 60 once, bit 2 and has played under 52 for 8 s
 static int g_from60 = 0;  // LOG_DIR/from60
 static int g_fr60_wait;   // from60_tick: windows in which generation still waits for the second buffer
 static int g_cls60_native = 0;   // cls60 gave the game its native 60: VideoOut hears the game's own flip rate until the pairs are back
@@ -5962,6 +5963,7 @@ static void oom_fg_off_expire(void)
 // address 0x10, so the OOMADAPT crash path runs on a console without a game that runs out of memory. Every start crashes
 // while the file exists; remove it to see the clean start that clears oom_fg_off.
 static int g_oom_adapt_test = 0;
+static int g_slow60_test = 0;   // LOG_DIR/slow60_test: the start does not see a game of 60 before frame 120, as behind a slow load (own60)
 #endif
 // BETAHEAL (beta heal core above): the state of this start, kept for beta_exp_steady and the flip watchdog.
 // Writers: beta_exp_heal (plugin_load), beta_exp_steady (the flip thread, once), then only the IO thread
@@ -8790,6 +8792,7 @@ static void cc_read_cuts(void)
     g_cc_quiet = cc_file("quietlog");
     g_cls60 = cc_file("cls60");
     if (g_cls60) lg("cls60: on, classic pairs at 30 pause to see the game's own rate\n");
+    if (own60_file(0)) { g_cls60 |= 8; lg("own60: this game has run at 60 before, pairs at 30 are asked once more\n"); }
     lg("cpu cuts: monev=%d iolazy=%d nospin=%d tracelite=%d quietlog=%d (files " LOG_DIR "/<cut>_%s)\n",
        g_cc_monev, g_cc_iolazy, g_cc_nospin, g_tr_lite, g_cc_quiet, g_title_id);
     g_fast_pace = cc_file("fastpace");
@@ -13802,6 +13805,27 @@ static int vstrike_write(const char *kind, int count);
 static void vstrike_clear(const char *kind);
 static volatile int g_camvec_strike_armed;
 static int g_camvec_leftover;
+// Frame 120 decides once whether a game makes 60 by itself. A start that loads slowly reads as 30 there, and then the pairs hold a game of 60 at 30 until it is
+// closed (CUSA20499, 29.12.2026: 7.6 s to frame 120 and native 60, 11.3 s and 30 + 30, its own work 1 ms a frame). So LOG_DIR/own60-<TITLE> remembers a game that was seen
+// at 60, and in such a title cls60.h may ask on the canvas path too: OWN60_LOOKS times a start, a second each. A title without the note is never asked.
+#define OWN60_LOOKS 2
+static int own60_file(int write)
+{
+    char p[96];
+    snprintf(p, sizeof(p), LOG_DIR "/own60-%s", g_title_id);
+    int fd = sceKernelOpen(p, write ? 0x601 /*O_WRONLY|O_CREAT|O_TRUNC*/ : 0, 0666);
+    if (fd < 0) return 0;
+    if (write) sceKernelWrite(fd, "1", 1);
+    sceKernelClose(fd);
+    return 1;
+}
+static void own60_note(uint32_t n)   // once a window; the game has been left at its 60 for 600 frames
+{
+    static int done;
+    if (done || n < INJECT_AFTER_FLIPS + 600 || !native60_blocks_fg() || __atomic_load_n(&g_osd_real_fps_x10, __ATOMIC_RELAXED) < 530u) return;
+    done = 1;
+    if (!own60_file(0)) own60_file(1);
+}
 static int from60_on(void) { return g_from60 && !hfr_allows_60fps_fg(); }   // at 100 / 120 Hz a game of 60 has its pairs
 #define FR60_HOLD_BIT 32   // bit of g_fg60_hold
 _Static_assert(FR60_KEEP_X10 == FG60_KEEP_X10, "one rate that says 60");
@@ -13868,7 +13892,7 @@ static void cls60_tick(double rfps, uint32_t cur_rfps, uint32_t n)
         hz_sync_flip_rate_hw();
     }
     int hold = __atomic_load_n(&g_fg60_hold, __ATOMIC_ACQUIRE);
-    int setup = g_inject_on == 8 && (!g_canvas_mode || (g_cls60 & 2)) && g_mbuf_state == 1 && g_cfg.framegen && !g_fg_off && !g_menu_open &&
+    int setup = g_inject_on == 8 && (!g_canvas_mode || (g_cls60 & 10)) && g_mbuf_state == 1 && g_cfg.framegen && !g_fg_off && !g_menu_open &&
                 !g_detected_60fps && !hfr_allows_60fps_fg() && __atomic_load_n(&g_out_hz, __ATOMIC_RELAXED) < 100 &&
                 !__atomic_load_n(&g_mem_hibernating, __ATOMIC_ACQUIRE) && g_auto_route && !fg_forced() && !lock_keeps60(0u) &&
                 rate <= 0 && !(hold & ~C60_HOLD_BIT);
@@ -13889,7 +13913,11 @@ static void cls60_tick(double rfps, uint32_t cur_rfps, uint32_t n)
             vn_event(VN_LADDER_NATIVE_60, 1u, 0);
             lg("cls60: game held >= 53 fps for 5 s (flip %u) -> native 60 (FG off)\n", n);
         }
-    } else lg("cls60: game at %.1f fps of its own (flip %u) -> pairs again, next try in %u s at the earliest\n", rfps, n, s.wait / 2u);
+    } else {
+        static int looks;
+        if (g_canvas_mode && (g_cls60 & 8) && ++looks >= OWN60_LOOKS) g_cls60 &= ~8;   // it was at 60 in a menu then
+        lg("cls60: game at %.1f fps of its own (flip %u) -> pairs again, next try in %u s at the earliest\n", rfps, n, s.wait / 2u);
+    }
     __atomic_fetch_and(&g_fg60_hold, ~C60_HOLD_BIT, __ATOMIC_ACQ_REL);
 }
 static void tick(uint32_t n, uint32_t handle, uint32_t index, uint32_t mode)
@@ -13979,6 +14007,9 @@ static void tick(uint32_t n, uint32_t handle, uint32_t index, uint32_t mode)
                 lg("auto-detect: game runs at %.1f fps (48..75 fps) -> FrameGen auto-disabled (60 Hz output limit)\n", rfps);
             }
         }
+#if defined(VCFG_DEV_REMOTE) && VCFG_DEV_REMOTE
+        if (g_slow60_test && n <= INJECT_AFTER_FLIPS && g_detected_60fps) { g_detected_60fps = 0; g_inert_reason[0] = 0; lg("slow60_test: frame %u, the native 60 is not seen\n", n); }
+#endif
         free60_rest(cur_rfps, n);   // FORCEFG at 60 Hz: no generated frames for a game that makes 60
         if (n > INJECT_AFTER_FLIPS) {   // fg60: FG set up on a title whose own rate is 60 (fg60 core)
             static fg60_t f60;
@@ -14144,6 +14175,7 @@ static void tick(uint32_t n, uint32_t handle, uint32_t index, uint32_t mode)
         g_fps_win_t = now;
         if (g_from60) from60_tick(sm_rfps, n);
         if (g_cls60 && n > INJECT_AFTER_FLIPS) cls60_tick(rfps, cur_rfps, n);
+        own60_note(n);
         g_fps_win_n = 0;
     }
 
@@ -20011,6 +20043,7 @@ s32 attr_public __attribute__((force_align_arg_pointer)) plugin_load(s32 argc, c
 #if defined(VCFG_DEV_REMOTE) && VCFG_DEV_REMOTE
         // OOMADAPT test (oom_adapt_flip, dev builds only): opt-in, present = on; forces the crash path at frame
         // INJECT_AFTER_FLIPS + 180
+        g_slow60_test = boot_flag_on(LOG_DIR "/slow60_test");
         g_oom_adapt_test = boot_flag_on(LOG_DIR "/oom_adapt_test");
         if (g_oom_adapt_test)
             STAGE("oom_adapt_test: ON (" LOG_DIR "/oom_adapt_test): this start records %u refused AllocDM of 16 MB+ and "
