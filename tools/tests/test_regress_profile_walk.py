@@ -1095,7 +1095,11 @@ def run_replay(built, blob: pathlib.Path, flags_tsv: pathlib.Path, title: str, v
         cmd = [lli, "--dlopen=msvcrt.dll", "--dlopen=kernel32.dll", str(target), *args]
     else:
         cmd = [str(target), *args]
-    r = subprocess.run(cmd, capture_output=True, text=True, timeout=60)
+    for _ in range(5):
+        r = subprocess.run(cmd, capture_output=True, text=True, timeout=60)
+        # the console's addresses are mapped as they are; now and then the system has put something of its own there
+        if r.returncode != 3 or "map_fixed_rw failed at" not in r.stderr:
+            break
     if r.returncode != 0:
         raise AssertionError(f"replay failed ({title}, rc={r.returncode}):\n{r.stdout[-2000:]}\n{r.stderr[-2000:]}")
     for line in r.stdout.splitlines():
