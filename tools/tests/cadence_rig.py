@@ -665,7 +665,7 @@ static int32_t vout_submit_dcb(uint32_t *m, uint32_t n)
     for (int64_t end = T + drv_hold; (jr != jw || drv_always) && T < end;) advance_to(T + STEP_NS);
     push_job(cur_buf); return 0;
 }
-static int g_ahead_front, g_ahead_ended; static void ahead_gnm(void); static void ahead_raw(int32_t *index, uint32_t *mode, int64_t *arg);
+static int g_ahead_front, g_ahead_ended; static uint64_t g_ahead_gap, g_last; static void ahead_gnm(void); static void ahead_raw(int32_t *index, uint32_t *mode, int64_t *arg);
 static int32_t vo_submit_flip_raw(int32_t h, int32_t index, uint32_t mode, int64_t a)
 {
     (void)mode; (void)a;
@@ -970,7 +970,7 @@ int main(int argc, char **argv)
                 if (other_from >= 0 && k >= other_from) { rig_tid = 2; @AHEAD_LIST@ rig_tid = 1; }
                 push_list(k + 1);
             }
-            advance_to(T + 30000 + (k == (int)A("odd_wait", -1) ? 5000000 : 0));
+            advance_to(T + 30000 + (A("odd_wait", -1) >= 0 && k >= (int)A("odd_wait", -1) && k < (int)A("odd_wait", -1) + (int)A("odd_waits", 1) ? (int64_t)(A("odd_wait_us", 5000) * 1000) : 0));
             @AHEAD_ODD@
             game_handle = k == (int)A("odd_handle", -1) ? 2 : 1;
             game_rc = sceVideoOutSubmitFlip_hook(game_handle, cur_buf, 1u, 0);
@@ -1237,7 +1237,7 @@ static int two, two_behind, cv_two_free; static TwoCanvas tc; static struct { in
         "@AHEAD_ODD@": """if (k == (int)A("odd_thread", -1)) { rig_tid = 2; const uint32_t n = g_vo_submit_flips, d = dup_n; const int f = real_f;   /* it goes to VideoOut as it is, not into the hook */
                 sceVideoOutSubmitFlip_hook(1, cur_buf, 1u, 0); wrong_n += g_vo_submit_flips != n || g_ah.pending != 2; qn--; dup_n = d; real_f = f; rig_tid = 1; }
             if (k == (int)A("gnm_flip", -1)) { const uint32_t p = g_ah.was.prev, r = g_ah.was.ring, u = unshown; ahead_gnm();   /* all as if it had not begun, and nothing kept */
-                wrong_n += g_ah.pending || g_ah.stack || slots_out || looking || cv_gov_step_ahead || g_prev_idx != p || g_flip_ring_cnt != r || unshown != u + 1u; }
+                wrong_n += g_ah.pending || g_ah.stack || slots_out || looking || cv_gov_step_ahead || g_prev_idx != p || g_flip_ring_cnt != r || g_vo_last_submit_enter_t != g_ah.was.enter || g_vo_last_submit_enter_t >= g_va.list_at || unshown != u + 1u; }
             if (k == (int)A("odd_work", -1)) g_work++;
             if (k == (int)A("odd_format", -1)) g_cv_scanout_fmt++;
             if (k == (int)A("odd_hib", -1)) g_mem_hibernating = 1; else if (k == (int)A("odd_hib", -1) + 1) g_mem_hibernating = 0;""" if ahead else "",

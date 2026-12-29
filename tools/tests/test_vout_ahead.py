@@ -174,6 +174,10 @@ def odd_things(exe):
                      ("three buffers", dict(nbuf=3))):
         r = play(exe, t, **{**dict(ahead=1), **kw})
         out.append((r is not None and not r.end["ah_sent"] and rate(r)[0] > 28, f"{what}: nothing goes ahead"))
+    for what, kw in (("five hitches of 334 ms", dict(odd_waits=5, odd_wait_us=334000)), ("the same with generation off and the counter on: they", dict(odd_waits=5, odd_wait_us=334000, plate=300, fg_until=590))):
+        r = play(exe, t, ahead=1, odd_wait=600, **kw)
+        out.append((r is not None and r.end["letgo"] <= 2 and not r.end["ah_late"] and not r.end["ah_st"] and not any("counter" in x for _, x in r.said),
+                    f"{what} between list and flip are the game's own time: {r.end['ah_late'] if r else '?'} pairs late, {r.end['letgo'] if r else '?'} pauses, both from before"))
     r = play(exe, t, ahead=1, turn=600, limit_us=0)
     out.append((r is not None and not r.end["wrong"] and r.end["stale"] <= 7 and rate(r, 25)[0] > 25, f"from frame 600 on it sends a list, waits, and flips that frame: {r.end['stale'] if r else '?'} canvases of an unfinished picture before it is noticed"))
     r = play(exe, t, ahead=1, c1=24000, w1=3000, limit_us=0)
@@ -247,7 +251,7 @@ def places():
     v = m[m.index("int32_t sceVideoOutSubmitFlip_hook(int32_t handle, int32_t index, uint32_t mode, int64_t arg)\n{"):]
     v = v[:v.index("static void OS_ABI os_again")]
     check(v.index("OS_HERE(") < v.index("ahead_flip(handle, index, mode, arg, &ahead_rc)") < v.index("RS_HOOK_SCOPE("), "a flip that was begun at the list goes on there and nowhere else")
-    check(v.index("s_rc = vout_submit_dcb(mine, n);") < v.index("if (ahead_wait(&index, &mode, &arg))") < v.index("osd_vout_wait(vo_t_s1)") < v.index("canvas_wait_screen(slot, vf)") < v.index("vr1 = vo_submit_flip_raw("), "the game's flip is awaited between our list and its deadline")
+    check(v.index("s_rc = vout_submit_dcb(mine, n);") < v.index("if (ahead_wait(&index, &mode, &arg))") < v.index("const uint64_t vo_t_own = vo_t_s1 + g_ahead_gap;") < v.index("osd_vout_wait(vo_t_own)") < v.index("canvas_wait_screen(slot, vf)") < v.index("vr1 = vo_submit_flip_raw("), "the game's flip is awaited between our list and its deadline")
     check(all(x.startswith("if (!g_ahead_ended") for x in re.findall(r"^ *(.*(?:prof_flip|gv_scan_only_flip|gv_cam_mv_flip)\(\);)", v, re.M)) and "gv_frame_end();\n    g_ahead_ended = 1;" in rig.func(read("vout_ahead_ps4.h"), "static __attribute__((noinline)) void ahead_leave(void)"), "... whatever way the hook leaves: in front of the next list, not behind it")
     check(len(re.findall(r"\bgv_frame_end\(\);", v)) == v.count("if (!g_ahead_ended) gv_frame_end();") == 2, "the scanner's frame is ended once")
     f = rig.func(m, "static int32_t vo_submit_flip_raw(int32_t handle")
@@ -273,6 +277,8 @@ BROKEN = [
     ("vout_ahead_ps4.h", "    fg_submit_leave();                      //", "    __atomic_add_fetch(&g_fg_submitting, 1, __ATOMIC_SEQ_CST); __atomic_sub_fetch(&g_fg_submitting, 1, __ATOMIC_SEQ_CST);   //"),   # the memory valve waits for the flip
     ("vout_ahead_ps4.h", "        if (g_ah.strange || !same || handle != g_ah.f.handle ||", "        if ("),
     ("vout_ahead_ps4.h", "g_flip_ring_cnt = g_ah.was.ring;", ""),
+    ("vout_ahead_ps4.h", "g_vo_last_submit_enter_t = g_ah.was.enter;", ""),
+    ("rig", "const uint64_t vo_t_own = vo_t_s1 + g_ahead_gap;", "const uint64_t vo_t_own = vo_t_s1;"),
     ("vout_ahead_ps4.h", " && g_ah.at.sfmt == g_cv_scanout_fmt", ""),
     ("vout_ahead_ps4.h", " && !(g_va.st == VA_GO && vl_paused(&g_vl))", ""),
     ("vout_ahead_ps4.h", "    if (g_ah.stack && !g_ah.pending) { os_give(g_ah.slot); g_ah.stack = NULL; }\n", ""),
@@ -281,7 +287,7 @@ BROKEN = [
     ("vout_ahead_ps4.h", " && !__atomic_load_n(&g_mem_hibernating, __ATOMIC_SEQ_CST)) return 0;", ") return 0;"),
     ("vout_ahead_ps4.h", "    if (g_ah.passed) canvas_unshown();\n", ""),
     ("rig", "if (ahead_wait(&index, &mode, &arg)) {", "if (0) {"),                                             # not awaited behind the sending
-    ("rig", "    second_flip = third_flip = fourth_flip = 0;\n                }\n                if (alone", "\n                }\n                if (alone"),
+    ("rig", "    second_flip = third_flip = fourth_flip = 0;\n                }\n                const uint64_t vo_t_own", "\n                }\n                const uint64_t vo_t_own"),
 ]
 
 
