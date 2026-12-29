@@ -1348,7 +1348,7 @@ int main(void) {
     snprintf(gvc_file_buf, sizeof(gvc_file_buf),
              "gvcache 2\ntitle CUSA00207\nver 01.09\nfails 0\n"
              "z 1100000000 fmt 3 num 7 w 1920 h 1080 pitch 1920 alloch 1088 tile 2 zrev 1\n"
-             "cam 08c8d62430 bytes 512 st vs ud 2 dw 8 kind 0 lay 0 z 2 off 16 prev -1 sc 200\n");
+             "cam 08c8d62430 bytes 512 st vs ud 2 dw 8 kind 0 lay 0 z 2 off 16 prev -1 sc 200\n" GVC_STAMP);
     gvc_has_file = 1;
     snprintf(g_gvc_cam, sizeof(g_gvc_cam), "UNTOUCHED");
     gvc_load();
@@ -1511,6 +1511,15 @@ int main(void) {
     char cline[160];
     ASSERT(cam_cache_format(&ce, cline, sizeof(cline)));
     snprintf(gvc_file_buf, sizeof(gvc_file_buf), "gvcache 2\ntitle CUSA00207\nver 01.09\nfails 0\n%s\n", cline);
+    // the camera alone in a file of the plugin before an update: not taken
+    gvc_has_file = 1;
+    memset(&GC, 0, sizeof(GC));
+    memset(&GCAM, 0, sizeof(GCAM));
+    g_gvc_cam[0] = 0;
+    gvc_tick(tnow);
+    gvcam_tick(tnow, GC.init);
+    ASSERT(!g_gvc_cam[0] && !GC.file && (GCAM.ncand == 0 || !GCAM.cand[0].seeded));
+    snprintf(gvc_file_buf, sizeof(gvc_file_buf), "gvcache 2\ntitle CUSA00207\nver 01.09\nfails 0\n%s\n" GVC_STAMP, cline);
     gvc_has_file = 1;
     memset(&GC, 0, sizeof(GC));
     memset(&GCAM, 0, sizeof(GCAM));

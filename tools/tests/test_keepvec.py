@@ -144,12 +144,15 @@ static pm4_frame_t g_scan;
 static char fs_name[FS_N][96], fs_data[FS_N][600];
 static int fs_used[FS_N], fs_reads = 0, fs_writes = 0, fs_unlinks = 0;
 static int fs_find(const char *p) { for (int i = 0; i < FS_N; i++) if (fs_used[i] && !strcmp(fs_name[i], p)) return i; return -1; }
+static int fs_raw = 0;
 static void fs_put(const char *p, const char *t)
 {
     int i = fs_find(p);
     for (int k = 0; i < 0 && k < FS_N; k++) if (!fs_used[k]) i = k;
     ASSERT(i >= 0 && strlen(t) < sizeof(fs_data[0]));
     fs_used[i] = 1; strcpy(fs_name[i], p); strcpy(fs_data[i], t);
+    /* a record of this plugin and search, as gvc_store ends it; fs_raw: the text as it is */
+    if (!fs_raw && !strncmp(t, "gvcache 2\n", 10) && !strstr(t, "\nsearch ")) memcpy(fs_data[i] + strlen(t), "search dev 2\n", 14u);
 }
 static const char *fs_get(const char *p) { int i = fs_find(p); return i < 0 ? 0 : fs_data[i]; }
 static void fs_reset(void) { memset(fs_used, 0, sizeof(fs_used)); fs_reads = fs_writes = fs_unlinks = 0; }
