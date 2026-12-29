@@ -616,6 +616,9 @@ def test_3_early_verdict_checkpoints(root: pathlib.Path, tmpdir: pathlib.Path) -
     decls = between(gv_c, "#define PD_SLOTS", "// descriptors (same encodings")
     pstruct = between(gv_c, "#define PD_DIR", "static const char *pdz_name")
     gvc_block = between(gv_c, "// ---- gvcache: IO thread", "// ---- gvcache end")
+    pick_part = ("static void mvw_set_hyp(uint64_t base, int hyp) { (void)base; (void)hyp; }\n"   # the pick itself is not in here
+)
+    zero_end = "static volatile uint32_t g_lock;\n" + extract_fn(gv_c, r"^static void zero_slow_end\(void\)[^\n]*\n\{")
     gvs_block = between(gv_c, "// ---- gv_scan and the SUMMARY lines", "// gv_mvfg_target for a wide target")
     probe_zero_snip = between(gv_c, "    if ((uint32_t)g_mvc_n > g_sum_cmax) g_sum_cmax = (uint32_t)g_mvc_n;",
                               "    if (g_gvwide) mvw_scan_log(f);")
@@ -708,6 +711,7 @@ static int mk_t_target(uint32_t t[8], uint64_t a, const pm4_desc_t *d, uint32_t 
     return 1;
 }}
 static int mv_score(const mv_cand_t *c) {{ (void)c; return 0; }}
+{pick_part}
 {gvc_block}
 static volatile uint32_t g_tr_gen = 0, g_tr_ok = 0, g_lock = 0;
 static int g_scan_state = 0;
@@ -716,6 +720,7 @@ void pm4_resume_abort(pm4_resume_t *r) {{ (void)r; }}
 void pm4_resume_policy(pm4_resume_t *r, uint32_t p, uint32_t g) {{ (void)r; (void)p; (void)g; }}
 {gvs_block}
 
+{zero_end}
 static void sim_probe_zero_check(pm4_frame_t *f) {{
 {probe_zero_snip}
 }}

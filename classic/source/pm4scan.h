@@ -216,6 +216,20 @@ typedef struct {
     uint32_t ev, ev_d, hits;    // first event (draws + dispatches), draws before it, events with this velocity / history
 } pm4_taa_t;
 
+// ---- velocity in a four-channel target (scan_heavy; v4_on, set by gv.c together with taa_on) ----
+// 16_16_16_16 FLOAT is the usual format of colour, so the format says nothing (taa_class: TAA_COLOR) and the frame has to:
+// the target is one of three or more colour targets a depth-tested draw writes (a G-buffer), and ONE full-screen event (a
+// dispatch, or a draw of 1..2 colour targets without depth) binds it next to a depth texture of its size and two textures
+// of one format and size, not smaller than it, that no draw of the frame wrote (the history the event reads and the one it writes). An event
+// that binds a two-channel velocity is the detector's above, one that binds two such G-buffer targets names neither. As
+// with every candidate this only says what goes to the canvas check; the check decides.
+#define PM4_V4_RT      16u    // four-channel FLOAT targets of G-buffer draws
+#define PM4_V4_WR      160u   // targets any draw or DMA wrote (more: nothing is claimed)
+#define PM4_MAX_V4     4u
+#define PM4_V4_DRAWS   16u    // G-buffer draws that must have written the target
+typedef struct { uint64_t base; uint32_t draws; } pm4_v4_rt_t;
+typedef struct { uint64_t base, size; uint32_t kind, last; } pm4_wr_t;   // kind: format | number type << 8 | depth << 16, ~0u DMA; last: the last draw
+
 #define PM4_MAX_ZOP    32u
 #define PM4_MAX_CSCOPY 16u
 typedef struct { uint64_t base; uint32_t pitch, fmt, ndec; uint8_t has_c, end_c; } pm4_zop_t;
@@ -356,6 +370,19 @@ typedef struct {
     uint32_t ntaa_src, taa_tbl_miss; uint64_t taa_src[4][2];
     pm4_taa_tex_t taa_ev[PM4_TAA_EVT];
     pm4_taa_t taa[PM4_MAX_TAA];
+    // four-channel velocity (above). The pieces of one scan hand these on (pm4_v4_carry), so an event is judged against
+    // every draw walked before it, also those of an earlier piece
+    uint32_t v4_on, v4_nrt, v4_nwr, v4_wr_over, nv4;
+    pm4_v4_rt_t v4_rt[PM4_V4_RT]; pm4_wr_t v4_wr[PM4_V4_WR]; pm4_taa_t v4[PM4_MAX_V4];
+    uint32_t v4_cur[9], v4_ncur;   // the entries of v4_wr bound now
+    // ---- light walk (scan_heavy; pm4_resume_t.light): the whole frame, but descriptor tables only of dispatches and of
+    // draws of 1..2 colour targets without depth, the events a velocity is read by. It resumes by the place in the chain of
+    // linked buffers: rs_lpos / rs_ltot = dwords from the start of each level's list / of the whole list at the stop point.
+    // An engine that cuts its list anew each frame moves the cuts, not the packets, so the place holds, buffer numbers do not
+    // A later piece starts a little before the place with the registers of the place itself: until it is well past it (lt_until,
+    // in f->dwords) only what was bound in this piece counts (lt_set: bits 0..7 colour slots, then LT_SET_*)
+    uint32_t lt_until, lt_set;
+    uint32_t light, stop_pos[PM4_MAX_DEPTH + 1], stop_tot[PM4_MAX_DEPTH + 1], rs_lpos[PM4_MAX_DEPTH + 1], rs_ltot[PM4_MAX_DEPTH + 1];
     uint32_t own_drawn, own_read, own_cs, own_seen;   // bit i: the frame drew into own[i]; a draw bound it as a texture before that,
                                 // i.e. an older picture; a compute shader bound it, to read or to write; anything bound it
     pm4_pro_disp_t pro_disp;    // read-only snapshot of game CB/T# targeting PM4RT_DISPLAY (logged on Pro only)
@@ -427,6 +454,8 @@ typedef struct {
     uint32_t jiboff, jibsz;           // ... inside its first-level IB (0 = top level)
     uint32_t jd_stk, jch[PM4_MAX_DEPTH + 1], jdoff_s[PM4_MAX_DEPTH + 1], jdsz_s[PM4_MAX_DEPTH + 1];
     uint32_t jdhdr[PM4_MAX_DEPTH + 1]; uint64_t jdbase[PM4_MAX_DEPTH + 1];
+    uint32_t light;                   // the scan is a light walk (set by the caller while no scan is active)
+    uint32_t lpos[PM4_MAX_DEPTH + 1], ltot[PM4_MAX_DEPTH + 1];   // its stop point, see pm4_frame_t.rs_lpos
     uint32_t stuck_same;              // jump pieces that ended at the same stop point (no progress)
     uint32_t jumps, nojump;           // pieces that jumped / could not find a packet start (ended OTHER)
     uint32_t call, cd, cdisp, cpass, cpev0; uint64_t cset, cdset, dset;   // the cursor's call start (xcall) / dset (weak)
@@ -463,6 +492,15 @@ void pm4_rank(pm4_frame_t *f, uint32_t screen_w, uint32_t screen_h);
 // TAA detector: confirm the 'written later' histories against the frame's targets (after the walk / the merge of the
 // pieces); returns the index of the best confirmed record (the velocity with the most confirmed events, then the largest) or -1
 int pm4_taa_finalize(pm4_frame_t *f);
+// four-channel velocity: after pm4_frame_begin of a later piece, what the earlier pieces (acc) saw; after the scan, the
+// record whose target goes to the canvas check (most events, then the latest; `skip` = 1 for an address to leave out) or -1
+void pm4_v4_carry(pm4_frame_t *cur, const pm4_frame_t *acc);
+int pm4_v4_pick(pm4_frame_t *f, int (*skip)(uint64_t base));
+// an ALIASED target a pass reads after `evd` draws of the frame: is it still whole at the end of the frame, when the canvas reads it? 1 = nothing
+// was written over it since, only before (its memory was used twice, and it came last); 0 = *by was written over it later: it could
+// only be used through a copy right behind that pass; -1 = not known (more targets than v4_wr holds). Writes of compute
+// shaders are in no command: as for every target the check of the canvas has the last word
+int pm4_whole(const pm4_frame_t *f, uint64_t base, uint64_t size, uint32_t fmt, uint32_t num, uint32_t evd, pm4_wr_t *by);
 const char *pm4_fmt_name(uint32_t depth, uint32_t fmt);
 const char *pm4_num_name(uint32_t num);
 int pm4_desc_eq(const pm4_desc_t *a, const pm4_desc_t *b);
