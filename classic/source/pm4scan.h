@@ -118,6 +118,7 @@ typedef struct {
     uint32_t decomp;            // depth probe: decompress / copy draws over it (see PM4RT_DECOMP)
     uint32_t wdraws, wzdraws;   // real CB/DB draws (without the T#-only placeholders, see PM4RT_TSONLY)
     uint32_t samp_last;         // the last draw / dispatch index (samp_draw numbering) that bound it as a texture (0 none)
+    uint32_t vote;              // how far w x h leads among the sizes its draws had (rt_area)
 } pm4_rt_t;
 
 // what the frame tracker found for the tracked target in one submit call
@@ -379,9 +380,10 @@ typedef struct {
     // draws of 1..2 colour targets without depth, the events a velocity is read by. It resumes by the place in the chain of
     // linked buffers: rs_lpos / rs_ltot = dwords from the start of each level's list / of the whole list at the stop point.
     // An engine that cuts its list anew each frame moves the cuts, not the packets, so the place holds, buffer numbers do not
-    // A later piece starts a little before the place with the registers of the place itself: until it is well past it (lt_until,
+    // A later piece starts a little before the place with the registers of the place itself: until it is there (lt_until,
     // in f->dwords) only what was bound in this piece counts (lt_set: bits 0..7 colour slots, then LT_SET_*)
     uint32_t lt_until, lt_set;
+    uint64_t lt_t0; uint32_t lt_us, lt_out, lt_n;   // a look along the list: since when, how long it may take, 1 = it took too long
     uint32_t light, stop_pos[PM4_MAX_DEPTH + 1], stop_tot[PM4_MAX_DEPTH + 1], rs_lpos[PM4_MAX_DEPTH + 1], rs_ltot[PM4_MAX_DEPTH + 1];
     uint32_t own_drawn, own_read, own_cs, own_seen;   // bit i: the frame drew into own[i]; a draw bound it as a texture before that,
                                 // i.e. an older picture; a compute shader bound it, to read or to write; anything bound it
@@ -497,10 +499,10 @@ int pm4_taa_finalize(pm4_frame_t *f);
 void pm4_v4_carry(pm4_frame_t *cur, const pm4_frame_t *acc);
 int pm4_v4_pick(pm4_frame_t *f, int (*skip)(uint64_t base));
 // an ALIASED target a pass reads after `evd` draws of the frame: is it still whole at the end of the frame, when the canvas reads it? 1 = nothing
-// was written over it since, only before (its memory was used twice, and it came last); 0 = *by was written over it later: it could
+// was written over it since, only before (its memory was used twice, and it came last); 0 = *by was written over it since: it could
 // only be used through a copy right behind that pass; -1 = not known (more targets than v4_wr holds). Writes of compute
 // shaders are in no command: as for every target the check of the canvas has the last word
-int pm4_whole(const pm4_frame_t *f, uint64_t base, uint64_t size, uint32_t fmt, uint32_t num, uint32_t evd, pm4_wr_t *by);
+int pm4_whole(const pm4_frame_t *f, uint64_t base, uint64_t size, uint32_t evd, pm4_wr_t *by);
 const char *pm4_fmt_name(uint32_t depth, uint32_t fmt);
 const char *pm4_num_name(uint32_t num);
 int pm4_desc_eq(const pm4_desc_t *a, const pm4_desc_t *b);

@@ -233,8 +233,10 @@ static void active_area(const pm4_frame_t *f, uint32_t pitch, uint32_t ah, uint3
     const uint16_t r[4] = { CTX_PA_SC_SCREEN_SCISSOR_BR, CTX_PA_SC_WINDOW_SCISSOR_BR, CTX_PA_SC_GENERIC_SCISSOR_BR,
                             CTX_PA_SC_VPORT_SCISSOR_0_BR };
     uint32_t mw = pitch, mh = ah;
+    const float vx = bits_f32(f->ctx[CTX_PA_CL_VPORT_XSCALE]), vy = bits_f32(f->ctx[CTX_PA_CL_VPORT_YSCALE]);
+    const int vp = vx >= 160.0f && vx <= 4096.0f && vy >= 90.0f && vy <= 4096.0f;   // the viewport below says it, the window cut into it (a light, a portal) does not
     for (int i = 0; i < 4; i++) {
-        if (i == 3 && !(f->ctx[CTX_PA_SC_MODE_CNTL_0] & 2u)) continue;   // VPORT_SCISSOR_ENABLE (PA_SC_MODE_CNTL_0 bit 1)
+        if (i == 3 && (vp || !(f->ctx[CTX_PA_SC_MODE_CNTL_0] & 2u))) continue;   // VPORT_SCISSOR_ENABLE (PA_SC_MODE_CNTL_0 bit 1)
         uint32_t v = f->ctx[r[i]], x = br_x(v), y = br_y(v);
         if (x >= 8 && x < mw) mw = x;   // scissors that are "wide open" (0x4000) are clamped to the surface
         if (y >= 8 && y < mh) mh = y;
@@ -318,6 +320,7 @@ static int bound_targets(pm4_frame_t *f, tgt_t *t, uint32_t *zfunc_out, int *zon
     return n;
 }
 
+#define RT_VOTE_T 0x10000u   // rt_area: the game's own T# says the size, no number of draws does it better
 static pm4_rt_t *find_rt(pm4_frame_t *f, const tgt_t *t, int add)
 {
     for (uint32_t i = 0; i < f->nrt; i++)
@@ -531,12 +534,11 @@ static void v4_draw(pm4_frame_t *f, const tgt_t *t, int n, int ncb, int zon, int
     }
     for (uint32_t i = 0; i < f->v4_ncur; i++) f->v4_wr[f->v4_cur[i]].last = f->draws;
 }
-int pm4_whole(const pm4_frame_t *f, uint64_t base, uint64_t size, uint32_t fmt, uint32_t num, uint32_t evd, pm4_wr_t *by)
+int pm4_whole(const pm4_frame_t *f, uint64_t base, uint64_t size, uint32_t evd, pm4_wr_t *by)
 {
     for (uint32_t i = 0; i < f->v4_nwr; i++) {
         const pm4_wr_t *w = &f->v4_wr[i];
         if (w->last <= evd || !ranges_overlap(w->base, w->size, base, size)) continue;
-        if (w->base == base && w->kind == (fmt | num << 8)) continue;       // it was drawn into again: still the same target
         if (by) *by = *w;
         return 0;
     }
@@ -817,7 +819,7 @@ static void tsharp_match(pm4_frame_t *f, const uint32_t *t, int cs)
             uint32_t tw = (t[2] & 0x3FFFu) + 1u, th = unpad_alloc_h(tw, ((t[2] >> 14) & 0x3FFFu) + 1u);
             if (tw >= 320u && tw <= r->d.pitch && th >= 180u && th <= r->d.alloc_h &&
                 (tw <= r->w && th <= r->h) && (tw < r->w || th < r->h)) {
-                r->w = tw; r->h = th;
+                r->w = tw; r->h = th; r->vote = RT_VOTE_T;
             }
         }
         f->tsharp_hits++;
@@ -1534,18 +1536,18 @@ void pm4_resume_cursor(const pm4_frame_t *f, uint32_t *pass, uint64_t *set, uint
     *off = f->draws + f->dispatches - f->pass_ev0 + 1u;
 }
 
-// what the draws make of a target's size
+// What the draws make of a target's size: the one most of them have. A game with dynamic resolution draws the whole scene at one size
+// of the frame; one draw through a smaller window (a light, a portal, a shadow in a corner) says nothing about the target. The last
+// draw used to decide, and a target of 1920x817 was 1882x627 in the next scan: another size, so another target, and a scale of 1080 / 627
 static void rt_area(pm4_rt_t *r, const tgt_t *t)
 {
-    if (!r->w || (t->w >= 320u && t->h >= 180u &&
-                  !((r->flags & PM4RT_SAMPLED) && r->w < t->w) &&
-                  !(r->w >= 640u && r->h >= 360u && r->w < r->d.pitch && t->w == r->d.pitch) &&
-                  !(r->wdraws > 64u && (uint64_t)t->w * t->h * 2u < (uint64_t)r->w * r->h))) {
-        r->w = t->w; r->h = t->h;
-    }
+    if (r->w && r->w == t->w && r->h == t->h) { r->vote++; return; }
+    if (r->w && (t->w < 320u || t->h < 180u || ((r->flags & PM4RT_SAMPLED) && r->w < t->w))) return;
+    if (r->vote && (--r->vote || (r->w < r->d.pitch && t->w == r->d.pitch))) return;   // even: a part of the allocation, not all of it (a clear)
+    r->w = t->w; r->h = t->h; r->vote = 1u;
 }
 
-// light walk, not yet past the place of the last piece: the registers `bits` still are those of that place
+// light walk, not yet at the place of the last piece: the registers `bits` still are those of that place
 #define LT_SET_MASK 0x100u
 #define LT_SET_Z    0x200u
 #define LT_SET_PS   0x400u
@@ -1934,17 +1936,28 @@ static int pm4_jump_level_ok(const pm4_frame_t *f, int d, const uint32_t *base, 
 #define LT_MARGIN  2048u   // a later piece starts this many dwords before the place: a frame that lost packets there skips nothing
 #define LT_FAR     4096u   // farther than this inside one buffer: a packet start near the place, else the buffer's first packet
 #define LT_HOPS    4096u
+// These looks run on the game's thread, outside the budget check of the walk: they get a time of their own. Out of it, a piece
+// that cannot tell where to go on ends as "another frame", and a stop point without the length of the list keeps its place alone
+static int lt_late(pm4_frame_t *f)
+{
+    if (!(++f->lt_n & 15u) && !f->lt_out && f->lt_us && f->clock && f->clock(f->user) - f->lt_t0 > f->lt_us) f->lt_out = 1u;
+    return (int)f->lt_out;
+}
+static void lt_time(pm4_frame_t *f, uint32_t us) { f->lt_t0 = f->clock ? f->clock(f->user) : 0u; f->lt_us = f->budget_us ? us : 0u; f->lt_out = 0u; }
 // the buffer after b (its own packets before the link: *used dwords). A chained buffer ends with its link, so the last four
 // dwords tell; else the packets from `from` on are followed. 0 = the last buffer
 static int lt_next(pm4_frame_t *f, const uint32_t *b, uint32_t sz, uint32_t from, const uint32_t **nb, uint32_t *nsz, uint32_t *used)
 {
-    uint32_t q = ~0u;
+    uint32_t q = ~0u, left = 1024u;
+    *used = sz;
+    if (lt_late(f)) return 0;
     if (sz >= 4u && (b[sz - 4u] & 0xFFFFFF00u) == PKT3H_CHAIN && ((b[sz - 1u] >> 20) & 1u)) q = sz - 4u;
     for (uint32_t i = from; q == ~0u && i < sz; ) {
         uint32_t h = b[i], t = PKT_TYPE(h), n;
         if (t == 2u) { i++; continue; }
         n = (t == 3u && PKT_OP(h) == OP_NOP && PKT_COUNT(h) == 0x3FFFu) ? 1u : PKT_COUNT(h) + 2u;
         if (t == 1u || n > sz - i) break;
+        if (!--left) { f->lt_n = 15u; if (lt_late(f)) return 0; left = 1024u; }
         if (t == 3u && PKT_OP(h) == OP_INDIRECT_BUFFER && n >= 4u && ((b[i + 3u] >> 20) & 1u)) q = i;
         i += n;
     }
@@ -1982,10 +1995,11 @@ static lt_buf_t lt_seek(pm4_frame_t *f, const uint32_t *b, uint32_t sz, uint32_t
     return o;
 }
 static uint32_t lt_diff(uint32_t a, uint32_t b) { return a > b ? a - b : b - a; }
-static int lt_alike(uint32_t a, uint32_t b) { return lt_diff(a, b) <= b / 4u + 1024u; }   // two lists of one kind of frame
+static int lt_alike(uint32_t a, uint32_t b) { return !b || lt_diff(a, b) <= b / 4u + 1024u; }   // 0: its length is not known   // two lists of one kind of frame
 // the place of the stop point in a list of tot dwords: packets came or went before it or behind it, the earlier of the two holds
 static uint32_t lt_place(uint32_t pos, uint32_t was, uint32_t tot)
 {
+    if (!was) return pos;
     uint32_t left = was > pos ? was - pos : 0u, e = tot > left ? tot - left : 0u;
     return e < pos ? e : pos;
 }
@@ -2004,6 +2018,7 @@ static uint32_t lt_call(pm4_frame_t *f, const lt_buf_t *o, uint32_t place, uint3
             const uint32_t *ib = (const uint32_t *)(uintptr_t)a;
             if (sz && a >= 0x100000ull && a < (1ull << 47) && lt_diff(o->at + i, place) < bd && f->readable(ib, (size_t)sz * 4u, f->user)) {
                 uint32_t len = lt_total(f, ib, sz, 0), df = lt_diff(o->at + i, place) + lt_diff(len, was);
+                if (f->lt_out) return ~0u;
                 if (lt_alike(len, was) && df < bd) { best = i; bd = df; }
             }
         }
@@ -2040,13 +2055,14 @@ static int pm4_walk_entry_raw(pm4_frame_t *f, const uint32_t *dcb, uint32_t ndw,
     if (jump_entry && f->light) {
         int same = (uint32_t)entry == f->rs_jentry && f->rs_jesz;   // else: this call has fewer entries, all of this one is new
         uint32_t at = 0, goal = 0;
+        lt_time(f, f->budget_us / 2u);
         for (uint32_t k = 0; same && k <= f->rs_jd_stk && k < PM4_MAX_DEPTH; k++) {
             uint32_t tot = lt_total(f, st[k].base, (uint32_t)(st[k].end - st[k].base), 0);
             uint32_t place = lt_place(f->rs_lpos[k], f->rs_ltot[k], tot), last = k == f->rs_jd_stk;
             uint32_t want = !last ? place : place > LT_MARGIN ? place - LT_MARGIN : 0u;
             lt_buf_t o = lt_seek(f, st[k].base, (uint32_t)(st[k].end - st[k].base), want);
             uint32_t call = last ? 0u : lt_call(f, &o, place, f->rs_ltot[k + 1u]);
-            if (!lt_alike(tot, f->rs_ltot[k]) || call == ~0u) {
+            if (f->lt_out || !lt_alike(tot, f->rs_ltot[k]) || call == ~0u) {
                 f->rs_mismatch = 1; f->abort = PM4_ABORT_RESYNC; f->abort_at_dw = f->dwords;
                 f->us += f->clock ? (uint32_t)(f->clock(f->user) - f->t_start) : 0u;
                 return f->abort;
@@ -2054,7 +2070,7 @@ static int pm4_walk_entry_raw(pm4_frame_t *f, const uint32_t *dcb, uint32_t ndw,
             if (k == 0u && o.at) { f->top_chained = 1; f->top_chain_off = 0; }
             st[k].base = o.b; st[k].end = o.b + o.sz; lv_dw[k] = o.at; d = (int)k;
             if (last) {
-                goal = place + LT_MARGIN;   // the frame may have grown: well past the place, not just at it
+                goal = place;
                 at = want > o.at + LT_FAR ? pm4_sync(o.b, o.used, want - o.at, 1024u, 8u) : 0u;
                 if (at == ~0u) at = 0;
                 st[k].p = o.b + at;
@@ -2283,6 +2299,7 @@ static int pm4_walk_entry_raw(pm4_frame_t *f, const uint32_t *dcb, uint32_t ndw,
             f->stop_iboff = (uint32_t)(st[1].p - st[1].base); f->stop_ibsz = (uint32_t)(st[1].end - st[1].base);
         }
         uint32_t sd = d >= 0 ? (uint32_t)d : 0u;
+        if (f->light) lt_time(f, PM4_LT_END_US);
         f->stop_d = sd;
         for (uint32_t k = 0; k <= sd && k <= PM4_MAX_DEPTH; k++) {
             uint32_t lsz = (uint32_t)(st[k].end - st[k].base);
@@ -2291,6 +2308,7 @@ static int pm4_walk_entry_raw(pm4_frame_t *f, const uint32_t *dcb, uint32_t ndw,
             if (f->light) {
                 f->stop_pos[k] = lv_dw[k] + pkt_off[k];
                 f->stop_tot[k] = f->abort == PM4_ABORT_TIME ? lv_dw[k] + lt_total(f, st[k].base, lsz, pkt_off[k]) : 0u;
+                if (f->lt_out) f->stop_tot[k] = 0u;
             } else f->stop_dsz[k] = pm4_eff_chunk_sz(st[k].base, lsz);
             f->stop_dhdr[k] = pkt_off[k] < lsz ? st[k].base[pkt_off[k]] : 0u;
             f->stop_dbase[k] = (uint64_t)(uintptr_t)st[k].base;
@@ -2536,7 +2554,7 @@ void pm4_merge_add(pm4_frame_t *cur, const pm4_frame_t *acc)
         } else {
             uint32_t pa = a->draws - a->wdraws, pr = r->draws - r->wdraws;          // T#-only placeholders
             uint32_t za = a->zdraws - a->wzdraws, zr = r->zdraws - r->wzdraws;
-            uint32_t written_cur = r->wdraws + r->wzdraws, cw = r->wdraws;
+            uint32_t written_cur = r->wdraws + r->wzdraws;
             r->draws = (pa > pr ? pa : pr) + a->wdraws + r->wdraws;
             r->zdraws = (za > zr ? za : zr) + a->wzdraws + r->wzdraws;
             r->wdraws += a->wdraws; r->wzdraws += a->wzdraws;
@@ -2562,11 +2580,11 @@ void pm4_merge_add(pm4_frame_t *cur, const pm4_frame_t *acc)
             }
             if (a->samp_last > r->samp_last) r->samp_last = a->samp_last;
             r->samp_ps += a->samp_ps; r->samp_cs += a->samp_cs;
-            if (!written_cur) { r->w = a->w; r->h = a->h; }   // the size of its last write / its entry (acc's)
+            if (!written_cur) { r->w = a->w; r->h = a->h; r->vote = a->vote; }   // the size of its last write / its entry (acc's)
             else if (!r->w || !r->h) { r->w = a->w; r->h = a->h; }
-            else if (r->wdraws > 64u && cw <= 64u && (uint64_t)r->w * r->h * 2u < (uint64_t)a->w * a->h) {
-                r->w = a->w; r->h = a->h;
-            }
+            else if (r->w == a->w && r->h == a->h) r->vote += a->vote;
+            else if (a->vote > r->vote) { r->w = a->w; r->h = a->h; r->vote = a->vote - r->vote; }
+            else r->vote -= a->vote < r->vote ? a->vote : r->vote;
             if (!written_cur) { r->clear_word[0] = a->clear_word[0]; r->clear_word[1] = a->clear_word[1]; }
         }
         for (uint32_t j = 0; j < n0; j++) {   // cur's T#-only sightings of this target: its sampling
@@ -2580,7 +2598,7 @@ void pm4_merge_add(pm4_frame_t *cur, const pm4_frame_t *acc)
             r->samp_ps += s->samp_ps; r->samp_cs += s->samp_cs;
             r->flags |= s->flags & PM4RT_SAMPLED;
             if (s->w && s->h && s->w <= r->d.pitch && s->h <= r->d.alloc_h && s->w <= r->w && s->h <= r->h &&
-                (s->w < r->w || s->h < r->h)) { r->w = s->w; r->h = s->h; }   // tsharp_match's refinement
+                (s->w < r->w || s->h < r->h)) { r->w = s->w; r->h = s->h; r->vote = RT_VOTE_T; }   // tsharp_match's refinement
             gone[j] = 1;
         }
         // an older row that cur did not write: a surface cur wrote over its memory (later) aliases it

@@ -1511,6 +1511,10 @@ static int xl_trying(void) __attribute__((unused));
 #define XL_TRYING xl_trying()
 static void camvec_crashed(void) __attribute__((unused));      // the camera path's guard, taken away while the game is left alone
 #define CAMVEC_CRASHED() camvec_crashed()
+static volatile int g_search_hit __attribute__((unused)) = 0;   // search_mark.h: the search for vectors answers for this crash
+#define SEARCH_HIT g_search_hit
+static int search_crashed(const void *uctx, int early) __attribute__((unused));
+#define SEARCH_CRASHED(u, e) (g_search_hit = search_crashed(u, e))
 static int pro_front_put(char f) __attribute__((unused));
 #define PRO_END_KNOWN() do { if (__atomic_load_n(&g_pro_try_strike_armed, __ATOMIC_ACQUIRE)) (void)pro_front_put(SM_LEFT); } while (0)   // start_mark.h: this start has told how it ends
 static int g_rm_blamed __attribute__((unused)) = 0;            // the last start died of something on trial (rm_blame)
@@ -11536,6 +11540,7 @@ static char pro_front_look(SmLook *l, uint64_t now)   // SM_*: what the mark has
     // FULL RATE: a game that is left alone runs without us, and its good frames would never come: the end of such a start says nothing
     return sm_look(l, now, g_flips + g_vo_submit_flips, g_vs.fg_hits, queued, full_state() == 1 || native60_blocks_fg() ? SM_LEFT : start_front());
 }
+#include "search_mark.h"
 static void pro_front_note(uint64_t now)   // frame 120, then the io thread four times a second while a mark of this start is on the disk
 {
     if (g_is_neo <= 0 || !__atomic_load_n(&g_pro_try_strike_armed, __ATOMIC_ACQUIRE) || __atomic_load_n(&g_in_crash, __ATOMIC_ACQUIRE)) return;
@@ -11725,6 +11730,7 @@ static void *io_thread(void *arg)
                 }
             }
 #endif
+            search_mark_io(sceKernelGetProcessTime());
             gv_io_tick();
         }
         // C236T2: a frame could run on the 2.36 tier and the tier has no work (the first one, or the canvas pool came back
@@ -20303,6 +20309,7 @@ s32 attr_public __attribute__((force_align_arg_pointer)) plugin_load(s32 argc, c
         if (m == 8 && !g_bench_enabled && !g_canvas_mode && !g_pro_try && !g_pro_cls_off) gv_load(alloc_gv_dm);
         if (m == 8 && (g_canvas_mode || g_pro_try)) vn_fg_hold();   // the search messages wait for the frame-120 decision
         if (m == 8 && (g_canvas_mode || g_pro_try)) { GV_SET_DM_ONLY(); gv_probe_load(alloc_gv_dm); gv_cam_load(alloc_gv_dm); gv_cam_mv_load(); gv_egomo_load(alloc_gv_dm); gv_camcap_load(); gv_camraw_load(); }   // diagnostics / cam_cb / egomo / camcap (dev)
+        if (m == 8 && (g_canvas_mode || g_pro_try)) search_mark_load();   // has an earlier start ended in the search for vectors?
         if (m == 8 && (g_canvas_mode || g_pro_try)) camvec_boot();   // CAMPUB: the camera path's flag + strike (nothing mapped)
 #if VCFG_BENCH
         // capture memory (~50 MB) is taken later, from bench_flip once the game runs: taking it here crashed the game (run d, 2026-10-20)

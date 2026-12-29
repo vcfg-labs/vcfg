@@ -119,7 +119,7 @@ void gv_mvfg_fit(const float *st, uint32_t gen);
 // the canvas check failed target generation gen (gv drops it on the IO thread, only if still current); 1 = the wide
 // decode is a px scale (px*2 / px/2): the canvas check asks for sv <= 0.5 s0 instead of 0.75
 void gv_mvfg_invalid_gen(uint32_t gen);
-int  gv_mvfg_wide_strict(void);
+int  gv_mvfg_wide_strict(void);   // 2: a target of scan_heavy, only a check that is sure counts for it (canvas_mv_sure)
 int  gv_mvfg_moving(const float *st);
 #define GV_HAS_NOTE_MOTION 1
 void gv_mvfg_note_motion(uint32_t dt_us);
@@ -143,6 +143,10 @@ void gv_mv_gate_diag(uint32_t *zw, uint32_t *zh, uint32_t *zfmt, int *zok, uint3
 int  gv_zfg_mbs(void);
 void gv_mvfg_fail_why(uint32_t why);
 void gv_scan_gate(int blocked);
+// search_mark.h: the search for vectors has ended a start of this title: none in this version. Called behind gv_probe_load
+void gv_search_close(void);
+int  gv_searching(void);              // 1: scans may run and no target is trusted yet
+int  gv_in_walk(uintptr_t sp);        // crash handler: the thread with this stack pointer was in a walk of the game's lists
 // frame-120 ladder step 5 (native <=30 fps when FG was refused): PM4 walk + profile without canvas, 0 bytes DirectMemory,
 // stops after GV_SCAN_ONLY_GAMES complete game scans
 void gv_scan_only_start(void);
