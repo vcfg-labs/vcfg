@@ -256,7 +256,7 @@ def test_cross_does_it_and_takes_it_back(h: LauncherHarness) -> None:
 def test_retry_only_when_something_is_given_up(h: LauncherHarness) -> None:
     notes = {
         "safe_T__state": ("2\n", CUP_START), "late60_T__strike": ("late60 2\n", CUP_START), "pro_try_T__strike": ("x\n", CUP_START),
-        "pro_cls_T__strike": ("x\n", CUP_START), "state_T__ini": ("fail_count = 1\n", CUP_START), "adapt_T__ini": ("framegen = 0\n", CUP_START), "netpool_T__nopool": ("x\n", CUP_POOL),
+        "pro_cls_T__strike": ("x\n", CUP_START), "state_T__ini": ("boot_pending=1\nfail_count=1\n", CUP_START), "adapt_T__ini": ("framegen = 0\n", CUP_START), "netpool_T__nopool": ("x\n", CUP_POOL),
         "classic_T__auto": ("CANVAS LOWMEM\n", CUP_CLASSIC), "scanout_T__lost": ("x\n", CUP_SMALL), "ownpool_T__low": ("x\n", CUP_SMALL), "canvres_T__lost": ("x\n", CUP_SMALL),
         "camvec_T__strike": ("camvec 2\n", CUP_PART), "memstrike_T__ini": ("sysflex_off = 1\n", CUP_PART), "betaexp_T__ini": ("off = 1\n", CUP_PART),
         "rmode_T__txt": ("01.00 none 1 end\n", CUP_SCALE), "uncap_T__txt": ("01.00 none 1 end\n", CUP_UNLOCK), "pad_T__txt": ("01.00 none 1 end\n", CUP_PAD),
