@@ -121,14 +121,14 @@ int main(void)
         CHECK(!FRAME(400000, 1, 0, 1)); CHECK(!FRAME(1400, 0, 0, 0)); if (c != 3) CHECK(!FRAME(1400, 0, 0, 0)); CHECK(!FRAME(20600, 0, 0, 0));
         int got = 0;
         for (int i = 0; i < 9; i++) got |= FRAME(c == 2 ? 24000 : 33366 + (i & 1 ? 2000 : -2000), 0, 0, c != 1);
-        CHECK(got == (c == 0) && !p.let);
+        CHECK(got == (c == 0 ? 2 : 0) && !p.let);
     }
-    /* one that came in less than a millisecond proves it alone */
-    CHECK(!FRAME(400000, 1, 0, 1)); CHECK(!FRAME(400, 0, 0, 1)); { int got = 0; for (int i = 0; i < 4; i++) got |= FRAME(33366, 0, 0, 1); CHECK(got); }
+    /* one that came at once proves nothing. In less than a millisecond it is worth a pause, no more: a menu with its own limiter does it too */
     CHECK(!FRAME(400000, 1, 0, 1)); CHECK(!FRAME(4000, 0, 0, 1)); { int got = 0; for (int i = 0; i < 4; i++) got |= FRAME(33366, 0, 0, 1); CHECK(!got); }
+    CHECK(!FRAME(400000, 1, 0, 1)); CHECK(!FRAME(400, 0, 0, 1)); { int got = 0; for (int i = 0; i < 4; i++) got |= FRAME(33366, 0, 0, 1); CHECK(got == 1); }
     /* without a stall: again after two minutes, where the own time has fallen to next to nothing */
     for (int c = 0; c < 2; c++) {
-        p.own_top = 20000; p.own = c ? 1500 : 5000; p.since = p.looks = 0; p.let = 0;
+        p.own_top = 20000; p.own = c ? 1500 : 5000; p.since = p.looks = 0; p.let = 0; p.maybe = 0;   /* behind a pause it would be 30 s */
         for (uint32_t i = 1; i < P60_AGAIN; i++) CHECK(!FRAME(5000, 0, 0, 1) && !p.let);
         CHECK(!FRAME(5000, 0, 0, 1) && (p.let == P60_LET) == c && p.looks == (uint32_t)c);   /* twice as long until the next time */
         p.let = 0;
@@ -138,12 +138,17 @@ int main(void)
     CHECK(!FRAME(5000, 0, 0, 1) && p.let == P60_LET);
     /* own time and head start: 0 fall together, 1 the own time stays, 2 it falls once, with a scene that gets lighter */
     for (int c = 0; c < 3; c++) {
-        memset(&p, 0, sizeof(p)); p.lead = 45000;
+        memset(&p, 0, sizeof(p)); p.lead = 33000;
         int got = 0;
         for (int i = 0; i < 100; i++) got |= p60_no_use(&p, 25000, VB);
         for (int i = 0; i < 200; i++) { p.lead -= 140; got |= p60_no_use(&p, c == 0 ? 25000u - 140u * (uint32_t)(i < 170 ? i : 170) : c == 2 && i > 60 ? 12000 : 25000, VB); }
         CHECK(got == (c == 0));
     }
+    /* over two refreshes it says nothing: a game that waits for its buffer to leave the screen looks the same there */
+    memset(&p, 0, sizeof(p)); p.lead = 46000;
+    for (int i = 0; i < 90; i++) { p.lead -= 140; CHECK(!p60_no_use(&p, (uint32_t)p.lead - 20000u, VB)); }
+    /* it begins again, and keeps what it knows of the game */
+    p.aside = 5; p.run = 1800; p60_forget(&p); CHECK(!p.lead && !p.seen && !p.mark && p.aside == 5 && p.run == 1800);
     return 0;
 }
 """
@@ -261,14 +266,16 @@ class TestPhase60(unittest.TestCase):
     def test_wiring(self):
         fn = lambda sig: rig.func(MAIN, sig)
         io = fn("static void phase60_io(void)   // PHASE60's switch, live")
-        self.assertIn('LOG_DIR "/phase60"', io)
+        self.assertIn("phase60_read()", io)
+        self.assertIn('LOG_DIR "/phase60"', fn("static int phase60_read(void)     // no stdio"))
+        self.assertIn("if ((g_phase60 = phase60_read()) != 0) STAGE(", MAIN)       # known before the first frame
         self.assertRegex(MAIN, r"static volatile int g_phase60; ")
         self.assertEqual(re.search(r"#define PLL_LATCH_US (\d+)u", MAIN)[1], re.search(r"#define P60_LATCH\s+(\d+)u", (SRC / "phase60.h").read_text(encoding="utf-8"))[1])
         hold = fn("static void lock_hold(int32_t handle, uint32_t flips)\n")
         self.assertRegex(hold, r"const int p60 = n == 2u && fits && ohz < 100u && !own && !there && ")   # never a game that is let go, nor one the player has locked below 30
         self.assertLess(hold.index("submit_hold_said(own, there, asked_us);"), hold.index("const int p60 ="))
         self.assertLess(hold.index("const int p60 ="), hold.index("if (free_run) {"))
-        run = fn("static int phase60_run(void)")
+        run = fn("static int phase60_can(void)") + fn("static int phase60_run(void)")
         for x in ("g_submit_free < 2", "g_pacefix", "pace_order != 1", "!free60_run()", "g_last_submit_enter_t > g_vo_last_submit_enter_t", "player_lock() >= 30"): self.assertIn(x, run)
 
 
@@ -359,7 +366,7 @@ class TestRepairs(unittest.TestCase):
 
     def test_a_limiter_a_little_faster_than_the_display(self):
         """1/30 s against 33.37 ms, no stall in the whole start: the queue fills by itself, two minutes until it is seen. For ever without the second look."""
-        bad = self.bad(("phase60.h", "    if (++p->since >= P60_AGAIN << p->looks && ", "    if (0 && "))
+        bad = self.bad(("phase60.h", "    if (++p->since >= (p->maybe ? PACE_SPARE_RUN : P60_AGAIN << p->looks) && ", "    if (0 && "))
         k = dict(sub=1, inject=120, nmid=1, inflight=3, depth=3, limit_us=33333., n=6500, first=5000, canvas=3.5)
         new, was = (self.go(e, 12, 8, **k) for e in (self.exe, bad))
         self.assertEqual((new.end["aside"], was.end["aside"]), (9, 0))
@@ -370,9 +377,9 @@ class TestRepairs(unittest.TestCase):
     def test_a_later_start_that_makes_nothing_younger(self):
         """The same game without a stall: its queue is empty, the frames come by its own limiter, and every step of the head start only makes them wait longer."""
         bad = self.bad(("phase60.h", "    return p->idle >= 3u;\n", "    return 0;\n"))
-        held = lambda r: statistics.mean(x[4] - x[3] for x in r.lag[3000:4100])      # the thread in our hook, ms
-        for phase in (3500, 6000, 8500):
-            new, was = (self.go(e, 12, 8, n=4200, first=3000, seed=3, phase_us=phase, canvas=3.5, sub=1, inject=120, nmid=1, depth=3, limit_us=33366.7) for e in (self.exe, bad))
+        held = lambda r: statistics.mean(x[4] - x[3] for x in r.lag[8000:8900])      # the thread in our hook, ms
+        for phase in (1300,):                                                       # it takes a head start under two refreshes, so not every start shows it
+            new, was = (self.go(e, 12, 8, n=9000, first=8000, seed=1, phase_us=phase, canvas=3.5, sub=1, inject=120, nmid=1, inflight=3, depth=3, limit_us=33366.7) for e in (self.exe, bad))
             self.assertEqual((new.end["aside"], was.end["aside"]), (9, 0))
             self.assertLess(abs(new.lat - was.lat), 1.0)                            # it was no gain
             self.assertLess(held(new), 1)                                          # and the thread is held for nothing
@@ -418,7 +425,7 @@ class TestRepairs(unittest.TestCase):
         bad = self.bad(("main.c", "        if (due > stop) due = stop;\n", ""))
         new, was = (self.go(e, 6, 5, ahead_at=1500, nbuf=3) for e in (self.exe, bad))
         self.assertLess(new.end["hold_us"], 50700)
-        self.assertGreater(was.end["hold_us"], 250000)
+        self.assertGreater(was.end["hold_us"], 80000)
 
     def test_a_display_that_is_behind_is_waited_for_asleep(self):
         bad = self.bad(("main.c", "        if (open || real > first) sceKernelUsleep(due - now < 500u ? (uint32_t)(due - now) : 500u);", "        if (open) sceKernelUsleep(due - now < 500u ? (uint32_t)(due - now) : 500u);\n        else if (real > first) cc_wait_until(sceKernelGetProcessTimeCounter() + (due - now > 1000u ? 1000u : due - now) * g_freq / 1000000ull);"))
@@ -441,9 +448,77 @@ class TestRepairs(unittest.TestCase):
         self.assertGreater(new.gen, .95)
         self.assertEqual(was.gen, 0)
 
+    def test_the_plugins_own_default(self):
+        """submit_hold "1" (OWN PACE), what a player has: a game of 30 with a queue is let go, no frame waits. A fast one is held again behind a stall, with its pairs."""
+        r = self.go(self.exe, 12, 8, n=3000, first=2000, canvas=3.5, sub=1, inject=120, nmid=1, inflight=3, depth=3, limit_us=33366.7, submit_own=1, stall_at=120, stall_us=380000)
+        self.assertLess(sum(x[2] - x[1] > 20 for x in r.lag[2000:2900]), 9)
+        bad = self.bad(("main.c", "    if (g_submit_free) g_p60w.stall = 0; ", "    if (0) ; "))
+        new, was = (self.go(e, 5, 4, n=1840, first=1501, submit_own=1, inject=120, stall_at=1500, stall_us=400000) for e in (self.exe, bad))
+        self.assertGreater(new.gen, was.gen)                                       # OWN PACE has let it go already: not once more
+        self.assertGreater(new.gen, .92)
+
+    def test_a_menu_with_a_limiter(self):
+        """One thread, 0.4 ms a frame, 30 by its own limiter, a stall: aside for half a minute, not for good. Behind it the game itself is played with PHASE60."""
+        tr = [((.4 if i < 1500 else 8) * 1e3, 3e3) for i in range(5200)]
+        r = self.go(self.exe, 0, 0, tr=tr, first=4200, stall_at=1200, stall_us=400000, limit_us=33366.7, limit_to=1500, canvas=3.5)
+        self.assertEqual((r.end["aside"], r.late), (1, 0))
+        self.assertLess(r.lat, 40)
+
+    def test_a_game_that_waits_for_its_buffer(self):
+        """Two buffers, and the processor waits until one leaves the screen: down to two refreshes the own time falls with the head start. Under them the gain begins."""
+        bad = self.bad(("phase60.h", " || p->lead > 2 * (int64_t)vb_us) {", ") {"))
+        new, was = (self.go(e, 4, 3, n=3600, first=2600, cpu_wait=1, canvas=3.5) for e in (self.exe, bad))
+        self.assertEqual((new.end["aside"], was.end["aside"]), (0, 9))
+        self.assertLess(new.lat, was.lat - 10)
+
+    def test_a_picture_that_stood_longer(self):
+        """A game of 14 fps: what is due is counted from the refresh the flips get, not from the picture before, which has stood for up to five. Seen in the log."""
+        bad = self.bad(("main.c", "g_p60w.lat += real > p->rel ? real - p->rel : 0u;", "g_p60w.lat += was + 2u * vb_us - p->rel;"))
+        def log(root):
+            r = rig.run(rig.build(root, keep=self.dirs[0] / ("say" + root.name), say=True), 60, [(70e3, 4e3)] * 900, c1=3500, copy=1000, inject=0, latch=1.55, nbuf=2, phase_us=2500, phase60=1)
+            vb = {f: v for f, k, v, _ in r.shown if k == 0}
+            real = statistics.mean(2500 + vb[f] * r.vb_us - r.game[f][0] for f in range(500, 850)) / 1e3
+            return [abs(float(m[1]) - real) for _, l in r.said for m in [re.search(r"on screen ([\d.]+) ms \|", l)] if m][-1]
+        self.assertLess(log(rig.ROOT), 9)
+        self.assertGreater(log(self.dirs[-1]), 15)
+
+    def test_a_display_of_50(self):
+        """The plugin takes it for 60 Hz: PHASE60 is out, the same pictures as without the file."""
+        bad = self.bad(("main.c", "refresh_period_q8() < 18000u << 8 && ", ""))
+        k = dict(n=1500, sub=1, inject=120, nmid=1, inflight=3, depth=3, limit_us=33333.3, stall_at=120, stall_us=380000, hz50=1)
+        old, new, was = self.go(self.exe, 12, 8, phase60=0, **k), self.go(self.exe, 12, 8, **k), self.go(bad, 12, 8, **k)
+        self.assertEqual(old.shown, new.shown)
+        self.assertNotEqual(old.shown, was.shown)
+
+    def test_back_from_another_way(self):
+        """The governor had the game for 200 frames: no stall, so every frame behind it has its pair. And a canvas that has stopped (HDR): held at 30 across a hitch."""
+        bad = self.bad(("main.c", "stall = g_p60w.stall ||", "stall = !p->rel || t0 - p->rel >= PACE_FIRST_GAP ||"))
+        new, was = (self.go(e, 5, 4, n=1300, first=1201, free_from=1000, free_to=1200, off_from=1000, off_to=1200) for e in (self.exe, bad))
+        self.assertGreater(new.gen, was.gen + .03)
+        self.assertGreater(new.gen, .98)
+        bad = self.bad(("main.c", "&& !cv_stop_why && !cv_fault ", ""))
+        fps = lambda e: (lambda r: 6e6 / (r.game[1307][1] - r.game[1301][1]))(self.go(e, 5, 4, n=1500, off_from=900, off_to=9999, stop_from=900, stall_at=1300, stall_us=300000))
+        self.assertLess(fps(self.exe), 31)
+        self.assertGreater(fps(bad), 40)
+
+    def test_flips_from_two_threads(self):
+        bad = self.bad(("main.c", "if (other) g_p60w.two = 1; else", "if (!other)"), ("main.c", "g_p60w.in, __ATOMIC_ACQUIRE)) g_p60w.two = 1;", "g_p60w.in, __ATOMIC_ACQUIRE)) g_p60w.at = 0ull;"))
+        old, new, was = self.go(self.exe, 5, 4, two_at=1200, first=1400, phase60=0), self.go(self.exe, 5, 4, two_at=1200, first=1400), self.go(bad, 5, 4, two_at=1200, first=1400)
+        self.assertGreater(new.free[1100][0], 0)
+        self.assertEqual(len({x[0] for x in new.free[1400:]}), 1)                   # the head start stands still: nothing of it runs any more
+        self.assertAlmostEqual(new.fps, old.fps, delta=.2)
+        self.assertGreater(was.end["hold_us"], 0)
+
+    def test_the_file_in_the_middle_of_a_frame(self):
+        """The way is asked once a frame. Else the old one has not held this frame any more, and the new one does not either."""
+        bad = self.bad(("main.c", "{ return g_p60w.on && g_submit_free < 2", "{ return phase60_can() && g_submit_free < 2"))
+        dt = lambda e: (lambda r: (r.game[1201][1] - r.game[1200][1]) / 1e3)(self.go(e, 5, 4, p60_mid=1200, p60_to=0))
+        self.assertGreater(dt(self.exe), 25)
+        self.assertLess(dt(bad), 15)
+
     def test_the_switch(self):
         """No file: off, and on as a beta default once its name is in the list, which BETAHEAL empties after a crash. Then never on a PS4 Pro. The file decides."""
-        fn = rig.func(MAIN, "static void phase60_io(void)   // PHASE60's switch, live")
+        fn = rig.func(MAIN, "static int phase60_read(void)     // no stdio") + "\n" + rig.func(MAIN, "static void phase60_io(void)   // PHASE60's switch, live")
         main = SWITCH + "\nstatic int beta_flag_eff(const char *t, int def, int zero_off)\n" + rig.block(MAIN, "static int beta_flag_eff(const char *t, int def, int zero_off)\n{").split("\n", 1)[1] + "\n" + fn + r"""
 int main(void)
 {
