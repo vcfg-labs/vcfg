@@ -203,7 +203,8 @@ typedef struct {
         full,            // FPS lock 120 (full_rate.h): 1 the game makes the display's rate by itself and gets no generated frames, 2 it is looked at
         asks30,          // the game asked VideoOut for 30 and "Unlock FPS" is off: 120 is 60 there (main.c player_lock)
         gov_off,         // the budget governor has switched generation off: 1 a pair costs more than it shows here, else 1 + CV_GOV_WHY_: 2 the game's own frames were under 25 with FG, 3 all pairs were copies, 4 the game alone shows more
-        mult_cap,        // ... or lets x3 / x4 run as x2 (cv_gov_nm_cap)
+        vo_late,         // vout_letgo.h: the game flips by VideoOut and generated frames were never ready for it: 1 none for a while, then another try, 2 none in this start any more (each held the game for half a second)
+        mult_cap,        // the governor lets x3 / x4 run as x2 (cv_gov_nm_cap)
         auto_want, room, // auto_mult.h: what Auto asks for, 2..4; the smaller multiplier the game has room for, 0 none
         render_mode,     // "Render scale" as set: 0 off, 1..4
         post,            // main.c post_only acts in this start: the Sharpness and AA rows are there
@@ -260,6 +261,7 @@ static inline OptStat opt_fg(const OptState *s)
     if (s->gov_off) return opt_stat(OPT_READY, s->free60 == 2 ? "not needed, the game makes 60" : s->gov_off == 2 ? "paused, own fps under 25" :
                                                s->gov_off == 3 ? "paused, no GPU time for a picture" : s->gov_off == 4 ? "paused, the game alone shows more" : "paused, the GPU is full here");
     if (s->rest) return opt_stat(OPT_READY, s->rest == 2 ? "looking at the game's rate" : s->rest == 3 ? "paused, the game does better alone" : "not needed, the game makes 60");
+    if (s->vo_late) return s->vo_late == 2 ? opt_stat(OPT_INERT, "off till restart: the game stalled") : opt_stat(OPT_READY, "paused, frames come too late here");
     if (!s->fg_path) return opt_stat(OPT_READY, "waiting for buffers");
     if (s->detected_60fps && hfr_ok && s->fps_lock >= FPS_LOCK_MAX) return opt_stat(OPT_ACTIVE, s->out_hz >= 120 ? "60 -> 120 fps" : "50 -> 100 fps");
     return opt_stat(OPT_ACTIVE, !s->forced60 || s->free60 ? s->small ? "720p frames, low memory" : "" : s->force_fg ? "forced on 60 fps game" : "60 fps game held for pairs");
@@ -273,7 +275,7 @@ static inline OptStat opt_fg_row(const OptState *s)
     return f;
 }
 static inline int opt_fg_running(const OptState *s) { return opt_fg(s).st == OPT_ACTIVE; }
-static inline const char *opt_fg_word(const OptState *s, OptStat fg) { return fg.st != OPT_READY ? "fg inert" : s->gov_off || s->rest || s->full ? "fg paused" : "fg starting"; }   // for the rows that need it
+static inline const char *opt_fg_word(const OptState *s, OptStat fg) { return fg.st != OPT_READY ? "fg inert" : s->gov_off || s->rest || s->full || s->vo_late ? "fg paused" : "fg starting"; }   // for the rows that need it
 
 // Mode: Fast shows the number of generated frames per pair it can show (2 needs the 2nd buffer); Sharp is active while FG runs.
 static inline OptStat opt_mode(const OptState *s)
