@@ -107,7 +107,7 @@ int main(void)
     }
     /* behind a stall: frames that come at once for ever are a fast game, held again after five */
     uint64_t h = 1000000;
-#define FRAME(own, stall, load, empty) p60_let(&p, stall, load, h += (own), own, empty, VB)
+#define FRAME(own, stall, load, empty) p60_let(&p, stall, h += (own), own, empty, VB)
     memset(&p, 0, sizeof(p));
     CHECK(!FRAME(400000, 1, 0, 1) && p.let == P60_LET);
     for (int i = 0; i < 4; i++) CHECK(!FRAME(5000, 0, 0, 1) && p.let && p.blind);
@@ -133,9 +133,6 @@ int main(void)
         CHECK(!FRAME(5000, 0, 0, 1) && (p.let == P60_LET) == c && p.looks == (uint32_t)c);   /* twice as long until the next time */
         p.let = 0;
     }
-    /* a loading screen: held as ever, looked at when it is over */
-    CHECK(!FRAME(400000, 1, 1, 1) && !p.let); for (int i = 0; i < 50; i++) CHECK(!FRAME(5000, 0, 1, 1) && !p.let);
-    CHECK(!FRAME(5000, 0, 0, 1) && p.let == P60_LET);
     /* own time and head start: 0 fall together, 1 the own time stays, 2 it falls once, with a scene that gets lighter */
     for (int c = 0; c < 3; c++) {
         memset(&p, 0, sizeof(p)); p.lead = 33000;
@@ -351,7 +348,7 @@ class TestRepairs(unittest.TestCase):
         """A main loop with a limiter of 30 and a queue in front of the thread that flips. What a stall leaves in the queue stays there under a hold: every frame
         waits 55 ms for its thread, and is seen 50 ms later. The first frames behind the stall show such a game, and it has the way of before."""
         late = lambda r: sum(x[2] - x[1] > 20 for x in r.lag[2000:2900]) / 900
-        bad = self.bad(("phase60.h", "    else if (p->ask) {", "    else if (0) {"))
+        bad = self.bad(("phase60.h", "    if (p->ask) {", "    if (0) {"))
         for seed in (1, 2, 3):
             new, was, old = self.threads(self.exe, seed, stall_at=120, stall_us=380000), self.threads(bad, seed, stall_at=120, stall_us=380000), self.threads(self.exe, seed, stall_at=120, stall_us=380000, phase60=0)
             self.assertEqual((new.end["aside"], late(new)), (9, 0))
@@ -435,7 +432,7 @@ class TestRepairs(unittest.TestCase):
 
     def test_a_refused_pair_is_no_stall(self):
         """One pair in 50 is refused: nothing steps aside, and the frame behind it is held as ever."""
-        bad = self.bad(("main.c", "p60_let(p, stall, load,", "p60_let(p, !next, load,"))
+        bad = self.bad(("main.c", "p60_let(p, stall,", "p60_let(p, !next,"))
         new, was = (self.go(e, 3, 2, drop=50, n=3000, first=1800, canvas=2.0, jitter=(.3, .2)) for e in (self.exe, bad))
         self.assertEqual((new.late, new.end["aside"], new.end["lost"]), (0, 0, 0))
         self.assertLess(new.lat, 31)
@@ -463,6 +460,26 @@ class TestRepairs(unittest.TestCase):
         r = self.go(self.exe, 0, 0, tr=tr, first=4200, stall_at=1200, stall_us=400000, limit_us=33366.7, limit_to=1500, canvas=3.5)
         self.assertEqual((r.end["aside"], r.late), (1, 0))
         self.assertLess(r.lat, 40)
+
+    def test_a_scene_of_few_draws(self):
+        """The loading detector is on for all of it (console: a menu of two draws a frame). The game is held, so it has to be measured: with that detector asked the
+        head start stood at its longest to the end, 60 ms from the hand-over to the screen in every start, and the log said nothing."""
+        bad = self.bad(("main.c", "p->rel && t0 - p->rel < PACE_FIRST_GAP;", "p->rel && t0 - p->rel < PACE_FIRST_GAP && !gv_loading_now();"))
+        k = dict(n=2600, first=1700, inject=120, load=1, fast_at=0, fast_to=99999, stall_at=120, stall_us=700000, canvas=1.5, timer=1)
+        new, was = (self.go(e, 6.5, 3, **k) for e in (self.exe, bad))
+        self.assertLess(new.lat, 38)
+        self.assertGreater(was.lat, 60)
+        self.assertEqual((new.late, round(new.gen, 2)), (0, 1.0))
+
+    def test_it_says_why_it_does_not_hold(self):
+        exe = rig.build(keep=self.dirs[0] / "sayall" if self.dirs else None, say=True)
+        for k, want in (({}, "it holds the game"), (dict(submit_own=1, limit_us=33366.7), "keeps the pace by itself"), (dict(stop_from=600), "the canvas has stopped"), (dict(hz50=1), "50 Hz"),
+                        (dict(two_at=600), "two threads"), (dict(pacefix=0), "is fixed"), (dict(fps_lock=20), "a lock under 30"), (dict(off_from=500, off_to=900, free_from=500, free_to=900), "no pairs are asked for")):
+            r = rig.run(exe, 60, [(8e3, 5e3)] * 1200, **{**dict(c1=3500, copy=1000, inject=0, latch=1.55, nbuf=2, phase_us=2500, phase60=1), **k})
+            said = [l for _, l in r.said if "PHASE60: " in l and "(frame" in l]
+            self.assertTrue(any(want in l for l in said), (k, said))
+            self.assertLess(len(said), 9, k)
+        self.assertFalse([l for _, l in rig.run(exe, 60, [(8e3, 5e3)] * 300, c1=3500, copy=1000, inject=0).said if "PHASE60" in l])
 
     def test_a_game_that_waits_for_its_buffer(self):
         """Two buffers, and the processor waits until one leaves the screen: down to two refreshes the own time falls with the head start. Under them the gain begins."""

@@ -9369,7 +9369,8 @@ static uint32_t phase60_hold(int32_t handle, uint32_t flips, int paired, uint32_
 {
     Phase60 *p = &g_p60;
     const uint64_t t0 = sceKernelGetProcessTime(), was_due = p->due, stop = t0 + P60_STOP * vb_us;   // stop: no longer than this, whatever VideoOut says
-    const int load = gv_loading_now(), stall = g_p60w.stall || t0 - g_p60w.at >= PACE_FIRST_GAP, next = flips == p->frame + 1u && p->rel && t0 - p->rel < PACE_FIRST_GAP && !load;
+    // Not asked: gv_loading_now. It takes every scene of few draws for a loading screen, menus and 2D games for as long as they last, and nothing would be learnt there.
+    const int stall = g_p60w.stall || t0 - g_p60w.at >= PACE_FIRST_GAP, next = flips == p->frame + 1u && p->rel && t0 - p->rel < PACE_FIRST_GAP;
     if (flips != p->frame + 1u && t0 - p->rel > 20000000u) p60_forget(p);   // another way had the game: what it needed then says nothing
     g_p60w.stall = 0;
     if (stall) g_p60w.at = t0;                                 // one in this hook (our set-up) is not one before the next as well
@@ -9395,7 +9396,7 @@ static uint32_t phase60_hold(int32_t handle, uint32_t flips, int paired, uint32_
         lg("PHASE60: a pair came late %s (frame %u, it had %.1f ms, it was held %.1f): %u pairs count from here on\n", p->in_time ? "though it was done in time" : "by our hold", flips - 1u,
            p->room / 1000.0, p->held_was / 1000.0, p->run);
     if (next && real && paired) { g_p60w.n++; g_p60w.lat += real > p->rel ? real - p->rel : 0u; g_p60w.hold += p->held; g_p60w.rooms += g_p60w.room; g_p60w.own += g_p60w.sub - p->rel - g_p60w.room; }
-    const int queue = p60_let(p, stall, load, p->rel + own, own, was <= t0 + vb_us, vb_us);
+    const int queue = p60_let(p, stall, p->rel + own, own, was <= t0 + vb_us, vb_us);
     if (queue == 1) {
         p60_aside(p, t0);
         p->ask = 1;                                            // and looked at again first of all
@@ -9439,6 +9440,20 @@ static uint32_t phase60_hold(int32_t handle, uint32_t flips, int paired, uint32_
     p->frame = flips;
     phase60_log(p, now, vb_us);
     return p->held;
+}
+// With the file: why PHASE60 does not hold this game, or that it does. A line for each change, 40 in a start.
+static void phase60_say(int runs, int own, int there, int pairs, uint32_t flips)
+{
+    static const char *was;
+    static uint32_t said;
+    if (!__atomic_load_n(&g_phase60, __ATOMIC_RELAXED) || flips <= INJECT_AFTER_FLIPS) return;
+    const char *why = runs ? "it holds the game" : !g_cfg.framegen || g_fg_off || g_ov_only ? "generation is off" : cv_fault || cv_stop_why ? "the canvas has stopped" :
+        g_p60w.two ? "two threads send flips at a time" : sceKernelGetProcessTime() < g_p60.aside ? "it has stepped aside" : __atomic_load_n(&g_out_hz, __ATOMIC_RELAXED) >= 100 ? "the output is faster than 60 Hz" :
+        refresh_period_q8() >= 18000u << 8 ? "the display runs at 50 Hz" : !g_canvas_mode ? "not the canvas" : g_last_submit_enter_t <= g_vo_last_submit_enter_t ? "the game flips with VideoOut's own call" :
+        free60_run() ? "FREE60 may run" : player_lock() < 30 ? "a lock under 30" : own ? "the game keeps the pace by itself, it is not held" : there ? "another thread is held" : !pairs ? "no pairs are asked for" : "the order of the pacer is fixed, or the switch has just changed";
+    if (why == was || said >= 40u) return;
+    was = why; said++;
+    lg("PHASE60: %s (frame %u)\n", why, flips);
 }
 static void lock_hold(int32_t handle, uint32_t flips)
 {
@@ -9502,6 +9517,7 @@ static void lock_hold(int32_t handle, uint32_t flips)
     }
     const int p60 = n == 2u && fits && ohz < 100u && !own && !there && g_freq && flips > INJECT_AFTER_FLIPS && phase60_run();
     __atomic_store_n(&g_mon_fine, p60, __ATOMIC_RELAXED);
+    phase60_say(p60, own, there, n == 2u, flips);
     if (p60) {
         const int other = __atomic_exchange_n(&g_p60w.in, 1, __ATOMIC_ACQ_REL);
         const uint32_t h = other ? 0u : phase60_hold(handle, flips, paired, q8 >> 8);
