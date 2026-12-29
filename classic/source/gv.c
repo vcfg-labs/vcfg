@@ -594,7 +594,9 @@ static uint64_t g_v4_vel = 0;                           // IO thread: the four-c
 static struct { uint64_t base, until; } g_v4_dead[4];
 static struct { gvw_dec_t d; uint32_t num, w, h; } g_v4_known;   // IO thread: the decode proven on such a target, w 0 = none
 static void v4_forget(int k);                           // g_mvc[k] and the decodes tried there
-#define GVS_PLAY_SCANS 12u
+// Two starts have to say it (GC.none, GVC_FAIL_MAX), so a dozen scans in all. 12 in one start was too many: CUSA03173 on a PS4 Pro had 11 in
+// six minutes of play behind two of logos and menus, and would have searched at every start for ever
+#define GVS_PLAY_SCANS 6u
 static uint32_t g_play_scans = 0;                       // IO thread: scans of the game in play, its depth proven by the canvas. A menu has none and proves nothing
 static uint32_t g_taa_found = 0, g_taa_none = 0, g_taa_cand = 0, g_taa_said_none = 0, g_taa_skip_req = 0;
 static struct { int n; mv_cand_t c[MV_MAX]; } MVD;            // frozen at dump start (published by g_pd_want)
