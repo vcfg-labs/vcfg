@@ -5186,6 +5186,14 @@ static uint32_t canvas_build_locked(uint32_t **out, uint64_t B, const uint64_t *
             c236_fresh = c236_cold || !cont;   /* a real entry: the field history of an older episode is cleared */
             c236_rep = c236_fresh || dt_us > 66667u || load;   /* the classic repeat guard; a warm return after an excursion is not one */
         }
+        {   /* 5.5 MB of FlexibleMemory. Once the vectors have held for 120 frames they go back, unless a frame of the tier has run: then it is a game that has both
+               kinds, and the work stays as ever */
+            static uint32_t s_ran, s_held;
+            if (__atomic_load_n(&g_cv_c236, __ATOMIC_ACQUIRE) != 2) s_ran = 0u;
+            else if (cv_c236_prev) s_ran = 1u;
+            s_held = vec == 1u ? s_held + (s_held < 120u) : 0u;
+            __atomic_store_n(&cv_c236_idle, s_held >= 120u && !s_ran, __ATOMIC_RELEASE);
+        }
         if (c236 && c236_fresh) {   /* every real switch, with its frame number (excursions are counted, not logged).
                                        GOVBUSY: a cold re-entry right after a busy skip (a strict alternation re-enters
                                        every second frame) is logged once per C236 window; the rest are counted in the

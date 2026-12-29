@@ -193,6 +193,7 @@ static int g_cv_c236;          /* 0 off, 1 on, memory when a frame asks, 2 on wi
                                   with the canvas pool (the io thread takes it again) */
 static volatile int cv_c236_user_off; /* 1: FG version L3 selected live in main.c -> bypass 2.36 tier */
 static volatile int cv_c236_low;      /* STEP (canvas_live.h): 1: the governor takes the tier although the player's mode is the net; 2: the net is probed, the work stays */
+static volatile int cv_c236_idle;     /* the work was taken for a check of vectors only, and they are confirmed: the io thread gives it back */
 static volatile uint32_t cv_c236_ask; /* 1: a frame would have run on the tier if it had its work */
 static volatile int g_cv_c236_oom;    /* 1: 2.36 tier FlexibleMemory alloc failed (menu status) */
 static uint8_t *cv_c236_work;  /* the tier's own 2.36 work memory */

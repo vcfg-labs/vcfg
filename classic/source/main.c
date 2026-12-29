@@ -11767,13 +11767,16 @@ static void *io_thread(void *arg)
             (__atomic_load_n(&g_cv_c236, __ATOMIC_ACQUIRE) == 3 || __atomic_load_n(&g_cv_c236, __ATOMIC_ACQUIRE) == 1) &&
             g_safe_active && g_mbuf_state == 1 && g_work && !__atomic_load_n(&g_mem_hibernating, __ATOMIC_ACQUIRE) &&
             __atomic_load_n(&cv_fault, __ATOMIC_ACQUIRE) != 1 &&   // 1: no frame uses it any more, and an own pool is going back
+            !__atomic_load_n(&cv_c236_idle, __ATOMIC_ACQUIRE) &&   // else what a check had asked for before comes back at once
             __atomic_exchange_n(&cv_c236_ask, 0u, __ATOMIC_ACQ_REL))
             canvas_c236_setup("a frame asks for it (io thread)");
         {
             static int s_c236_idle_l3 = 0;
             static int s_c236_draining_l3 = 0;
             int st_c = __atomic_load_n(&g_cv_c236, __ATOMIC_ACQUIRE);
-            int uoff = __atomic_load_n(&cv_c236_user_off, __ATOMIC_ACQUIRE) && !__atomic_load_n(&cv_c236_low, __ATOMIC_ACQUIRE);
+            /* given back too when only a check of vectors had asked for it and the vectors are the game's (cv_c236_idle) */
+            const int idle = __atomic_load_n(&cv_c236_idle, __ATOMIC_ACQUIRE);
+            int uoff = idle || (__atomic_load_n(&cv_c236_user_off, __ATOMIC_ACQUIRE) && !__atomic_load_n(&cv_c236_low, __ATOMIC_ACQUIRE));
             if (g_canvas_mode && s_c236_draining_l3) {
                 if (!uoff && cv_c236_work) {
                     __atomic_store_n(&g_cv_c236, 2, __ATOMIC_RELEASE);
@@ -11783,7 +11786,8 @@ static void *io_thread(void *arg)
                     s_c236_draining_l3 = 0;
                 } else if (!__atomic_load_n(&cv_last_used_c236, __ATOMIC_ACQUIRE) && !canvas_release_blocked()) {
                     s_c236_draining_l3 = 0;
-                    cv_c236_release_ex("switched to L3", 1);
+                    cv_c236_release_ex(idle ? "the game's vectors are confirmed, nothing else had used it" : "switched to L3", 1);
+                    if (idle) __atomic_store_n(&g_cv_c236, 1, __ATOMIC_RELEASE);   // on as before: a frame without vectors asks again
                 }
             } else if (g_canvas_mode && uoff == 1 && st_c == 2 && cv_c236_flex &&
                        __atomic_load_n(&cv_last_used_c236, __ATOMIC_ACQUIRE) == 0u) {
