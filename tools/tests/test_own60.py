@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
 """A game of 60 that loaded slowly is not held at 30 for the whole session (own60, main.c).
 
-Frame 120 decides once whether a game makes 60 by itself. LOG_DIR/own60-<TITLE> remembers a title that was seen at 60; there the pairs pause for a second and the
-game's own rate decides (cls60.h). The real own60_*, cls60_tick and fg60_step of main.c against a model game, one step per window of half a second.
+Frame 120 decides once whether a game makes 60 by itself. LOG_DIR/own60-<TITLE> keeps the answer of a pause of the pairs, a second long, in which
+the game's own rate decides (cls60.h). The real own60 functions, cls60_tick and fg60_step of main.c against a model game, one step per window of half a second.
 
   python tools/tests/test_own60.py
 """
@@ -54,8 +54,8 @@ static void game(uint32_t own10, int from, int to)      /* windows; own10: what 
         g_looks += !was && g_fg60_hold;
     }
 }
-static void load(void) { if (own60_file(0)) g_cls60 |= 8; }
-int main(void) { SCENARIO; printf("60=%d looks=%d note=%d hold=%d\n", g_detected_60fps, g_looks, own60_file(0), g_fg60_hold); return 0; }
+static void load(void) { if (own60_read()) g_cls60 |= 8; }
+int main(void) { SCENARIO; printf("60=%d looks=%d note=%d hold=%d\n", g_detected_60fps, g_looks, own60_read(), g_fg60_hold); return 0; }
 """
 
 
@@ -75,23 +75,38 @@ class TestOwn60(unittest.TestCase):
         self.assertEqual(run("load(); g_detected_60fps = 1; game(599u, 0, 100)"), "60=1 looks=0 note=1 hold=0")
 
     def test_not_before_600_frames_and_not_a_slow_one(self) -> None:
-        self.assertEqual(run("g_detected_60fps = 1; game(599u, 0, 20)"), "60=1 looks=0 note=0 hold=0")
-        self.assertEqual(run("g_detected_60fps = 1; game(450u, 0, 200)"), "60=1 looks=0 note=0 hold=0")
+        self.assertEqual(run("g_detected_60fps = 1; game(599u, 0, 20)"), "60=1 looks=0 note=-1 hold=0")
+        self.assertEqual(run("g_detected_60fps = 1; game(450u, 0, 200)"), "60=1 looks=0 note=-1 hold=0")
 
     def test_a_slow_load_does_not_keep_it_at_30(self) -> None:
-        self.assertEqual(run("own60_file(1); load(); game(599u, 0, 30)"), "60=1 looks=1 note=1 hold=0")
+        self.assertEqual(run("own60_write('1'); load(); game(599u, 0, 30)"), "60=1 looks=1 note=1 hold=0")
 
-    def test_without_the_note_nobody_asks(self) -> None:
-        self.assertEqual(run("load(); game(599u, 0, 2400)"), "60=0 looks=0 note=0 hold=0")
+    def test_a_title_that_always_loads_slowly(self) -> None:   # nothing is known: asked all the same, and remembered
+        self.assertEqual(run("load(); game(599u, 0, 100)"), "60=1 looks=1 note=1 hold=0")
+
+    def test_a_game_of_30_is_asked_twice_in_its_life(self) -> None:
+        for own in ("300u", "430u"):
+            self.assertEqual(run(f"load(); game({own}, 0, 2400)"), "60=0 looks=2 note=0 hold=0")
+        self.assertEqual(run("own60_write('0'); load(); game(599u, 0, 2400)"), "60=0 looks=0 note=0 hold=0")
+
+    def test_a_loading_scene_is_no_answer(self) -> None:
+        self.assertEqual(run("load(); game(300u, 0, 9); game(100u, 9, 14); game(599u, 14, 400)"), "60=1 looks=2 note=1 hold=0")
+
+    def test_seen_at_60_after_all(self) -> None:
+        self.assertEqual(run("own60_write('0'); load(); g_detected_60fps = 1; game(599u, 0, 100)"), "60=1 looks=0 note=1 hold=0")
 
     def test_a_game_that_makes_60_in_its_menu_only(self) -> None:   # 43 in play: two looks in 20 minutes, then the pairs stay
-        self.assertEqual(run("own60_file(1); load(); game(430u, 0, 2400)"), "60=0 looks=2 note=1 hold=0")
+        self.assertEqual(run("own60_write('1'); load(); game(430u, 0, 2400)"), "60=0 looks=2 note=1 hold=0")
 
     def test_a_busy_game_is_not_asked(self) -> None:
-        self.assertEqual(run("own60_file(1); load(); g_cpu_ema_us = 30000u; game(599u, 0, 2400)"), "60=0 looks=0 note=1 hold=0")
+        self.assertEqual(run("own60_write('1'); load(); g_cpu_ema_us = 30000u; game(599u, 0, 2400)"), "60=0 looks=0 note=1 hold=0")
+
+    def test_the_classic_path_too(self) -> None:
+        self.assertEqual(run("g_canvas_mode = 0; load(); game(599u, 0, 100)"), "60=1 looks=1 note=1 hold=0")
+        self.assertEqual(run("g_canvas_mode = 0; load(); game(300u, 0, 2400)"), "60=0 looks=2 note=0 hold=0")
 
     def test_wiring(self) -> None:
-        self.assertIn("if (own60_file(0)) { g_cls60 |= 8;", M)
+        self.assertIn("if (own60) g_cls60 |= 8;", M)
         self.assertEqual(M.count("        own60_note(n);\r\n") + M.count("        own60_note(n);\n"), 1)
 
 

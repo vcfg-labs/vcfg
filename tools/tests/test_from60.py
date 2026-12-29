@@ -331,7 +331,7 @@ def main() -> None:
         ("the line at 40", "#define FR60_LINE_X10 450u", "#define FR60_LINE_X10 400u", 1),
         ("a window over the line does not break the row", "raw10 < top", "raw10 < 700u", 1),
         ("no line of its own for the free way", "from60_fills() ? FR60_FILL_X10 : FR60_LINE_X10", "FR60_LINE_X10", 0),
-        ("no pauses on the canvas", "(!g_canvas_mode || (g_cls60 & 10))", "!g_canvas_mode", 0),
+        ("no pauses on the canvas", "(g_cls60 & (g_canvas_mode ? 10 : 9))", "(!g_canvas_mode)", 0),
         ("the strike file stays", "{ late60_strike_clear(); owed = 1; }", "{ }", 0),
         ("and does not come back", "    if (owed && late60_strike_write()) __atomic_store_n(&g_late60_strike_armed, 1, __ATOMIC_RELEASE);\n", "", 0),
         ("at 120 Hz too", "return g_from60 && !hfr_allows_60fps_fg();", "return g_from60;", 0),

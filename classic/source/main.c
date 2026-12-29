@@ -517,7 +517,7 @@ static int32_t vo_submit_flip_raw(int32_t handle, int32_t index, uint32_t mode, 
 
 // q-cpucost cuts (cpu_cost.h), one opt-in file each, read once by cc_read_cuts when the io thread starts.
 static int g_cc_monev = 0, g_cc_iolazy = 0, g_cc_nospin = 0, g_cc_quiet = 0;
-static int own60_file(int write);
+static int own60_read(void);
 static int g_cls60 = 0;   // cls60.h: bit 0 the flag file cls60_<CUSA>. from60.h, with LOG_DIR/from60: bit 3 (8) LOG_DIR/own60-<TITLE>: an earlier start was one; bit 1 this start was a native 60 once, bit 2 and has played under 52 for 8 s
 static int g_from60 = 0;  // LOG_DIR/from60
 static int g_fr60_wait;   // from60_tick: windows in which generation still waits for the second buffer
@@ -8792,7 +8792,9 @@ static void cc_read_cuts(void)
     g_cc_quiet = cc_file("quietlog");
     g_cls60 = cc_file("cls60");
     if (g_cls60) lg("cls60: on, classic pairs at 30 pause to see the game's own rate\n");
-    if (own60_file(0)) { g_cls60 |= 8; lg("own60: this game has run at 60 before, pairs at 30 are asked once more\n"); }
+    const int own60 = own60_read();
+    if (own60) g_cls60 |= 8;
+    lg("own60: %s\n", own60 > 0 ? "this game has run at 60 before, pairs at 30 are asked" : own60 ? "pairs at 30 are asked, nothing is known yet" : "this game makes no 60 by itself, it is not asked");
     lg("cpu cuts: monev=%d iolazy=%d nospin=%d tracelite=%d quietlog=%d (files " LOG_DIR "/<cut>_%s)\n",
        g_cc_monev, g_cc_iolazy, g_cc_nospin, g_tr_lite, g_cc_quiet, g_title_id);
     g_fast_pace = cc_file("fastpace");
@@ -13806,25 +13808,35 @@ static void vstrike_clear(const char *kind);
 static volatile int g_camvec_strike_armed;
 static int g_camvec_leftover;
 // Frame 120 decides once whether a game makes 60 by itself. A start that loads slowly reads as 30 there, and then the pairs hold a game of 60 at 30 until it is
-// closed (CUSA20499, 29.12.2026: 7.6 s to frame 120 and native 60, 11.3 s and 30 + 30, its own work 1 ms a frame). So LOG_DIR/own60-<TITLE> remembers a game that was seen
-// at 60, and in such a title cls60.h may ask on the canvas path too: OWN60_LOOKS times a start, a second each. A title without the note is never asked.
+// closed (CUSA20499 and CUSA04022, 29.12.2026: 7.6 s to frame 120 and native 60, 11.3 s and 30 + 30, its own work 1 ms a frame). So cls60.h may ask without
+// its flag file, OWN60_LOOKS times a start, a second each, and LOG_DIR/own60-<TITLE> keeps the answer: '1' it was seen at 60, asked in every start that reads as 30;
+// '0' it had room and made less than 48 alone each time, never asked again (until it is seen at 60 after all). A game without room is not asked and gets no note.
 #define OWN60_LOOKS 2
-static int own60_file(int write)
+static int own60_read(void)   // -1 nothing known
+{
+    char p[96], c = 0;
+    snprintf(p, sizeof(p), LOG_DIR "/own60-%s", g_title_id);
+    int fd = sceKernelOpen(p, 0, 0);
+    if (fd < 0) return -1;
+    const long k = (long)sceKernelRead(fd, &c, 1);
+    sceKernelClose(fd);
+    return k == 1 && c == '1' ? 1 : k == 1 && c == '0' ? 0 : -1;
+}
+static void own60_write(char c)
 {
     char p[96];
     snprintf(p, sizeof(p), LOG_DIR "/own60-%s", g_title_id);
-    int fd = sceKernelOpen(p, write ? 0x601 /*O_WRONLY|O_CREAT|O_TRUNC*/ : 0, 0666);
-    if (fd < 0) return 0;
-    if (write) sceKernelWrite(fd, "1", 1);
+    int fd = sceKernelOpen(p, 0x601 /*O_WRONLY|O_CREAT|O_TRUNC*/, 0666);
+    if (fd < 0) return;
+    sceKernelWrite(fd, &c, 1);
     sceKernelClose(fd);
-    return 1;
 }
 static void own60_note(uint32_t n)   // once a window; the game has been left at its 60 for 600 frames
 {
     static int done;
     if (done || n < INJECT_AFTER_FLIPS + 600 || !native60_blocks_fg() || __atomic_load_n(&g_osd_real_fps_x10, __ATOMIC_RELAXED) < 530u) return;
     done = 1;
-    if (!own60_file(0)) own60_file(1);
+    if (own60_read() != 1) own60_write('1');
 }
 static int from60_on(void) { return g_from60 && !hfr_allows_60fps_fg(); }   // at 100 / 120 Hz a game of 60 has its pairs
 #define FR60_HOLD_BIT 32   // bit of g_fg60_hold
@@ -13892,7 +13904,7 @@ static void cls60_tick(double rfps, uint32_t cur_rfps, uint32_t n)
         hz_sync_flip_rate_hw();
     }
     int hold = __atomic_load_n(&g_fg60_hold, __ATOMIC_ACQUIRE);
-    int setup = g_inject_on == 8 && (!g_canvas_mode || (g_cls60 & 10)) && g_mbuf_state == 1 && g_cfg.framegen && !g_fg_off && !g_menu_open &&
+    int setup = g_inject_on == 8 && (g_cls60 & (g_canvas_mode ? 10 : 9)) && g_mbuf_state == 1 && g_cfg.framegen && !g_fg_off && !g_menu_open &&
                 !g_detected_60fps && !hfr_allows_60fps_fg() && __atomic_load_n(&g_out_hz, __ATOMIC_RELAXED) < 100 &&
                 !__atomic_load_n(&g_mem_hibernating, __ATOMIC_ACQUIRE) && g_auto_route && !fg_forced() && !lock_keeps60(0u) &&
                 rate <= 0 && !(hold & ~C60_HOLD_BIT);
@@ -13915,7 +13927,10 @@ static void cls60_tick(double rfps, uint32_t cur_rfps, uint32_t n)
         }
     } else {
         static int looks;
-        if (g_canvas_mode && (g_cls60 & 8) && ++looks >= OWN60_LOOKS) g_cls60 &= ~8;   // it was at 60 in a menu then
+        if ((g_cls60 & 8) && setup && cur_rfps >= 250u && ++looks >= OWN60_LOOKS) {   // a look into a loading scene or one cut short says nothing
+            g_cls60 &= ~8;
+            if (own60_read() < 0) own60_write('0');   // seen at 60 before: in a menu then, the note stays
+        }
         lg("cls60: game at %.1f fps of its own (flip %u) -> pairs again, next try in %u s at the earliest\n", rfps, n, s.wait / 2u);
     }
     __atomic_fetch_and(&g_fg60_hold, ~C60_HOLD_BIT, __ATOMIC_ACQ_REL);
