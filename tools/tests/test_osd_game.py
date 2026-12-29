@@ -63,7 +63,7 @@ int main(void)
 main = (SRC / "main.c").read_text(encoding="utf-8", errors="replace").replace("\r\n", "\n")
 io = main[main.index("static uint32_t ogl_io(uint32_t every)"):]
 io = io[:io.index("\n}\n")]
-assert "if (!ogl_on()) return every;" in io, "no look when the line is not on the screen"
+assert "if (g_cfg.overlay <= 0 || (g_cfg.overlay & 1)) return every;" in io, "no look when the line is not on the screen"
 assert main.count("ogl_io(ua_looking(rm_looking()))") == 1
 with tempfile.TemporaryDirectory() as d:
     for ny in (0, 1):

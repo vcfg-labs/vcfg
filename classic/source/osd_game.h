@@ -6,6 +6,7 @@
 // The size is that of the target with the most depth tested draws (gv.c gv_scene_target), from the scanner or, once that rests, from one
 // frame every OGL_LOOK_US (gvlook.h, io thread), and only while DETAIL is on the screen.
 #pragma once
+#define OSD_GAME_LINE 1         // a host harness that cuts the counter out of main.c does without it
 #include <stdint.h>
 #include <stdio.h>
 
