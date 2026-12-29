@@ -4778,6 +4778,8 @@ static int beta_flag_fd(int fd, const char *name, int zero_off)
 //   why = N    what turned them off, the numbers of beta_exp_bad. 3 = two early ends without a report, which is also what a player
 //              leaves who closes the game twice on its first screens: the first start with them off that reaches the steady mark
 //              turns them on again, once
+//   left = 1   the picture moved until the PS menu came over the game, and that is how it stands: a start that ends so before the steady mark was closed
+//              by its player. It is no early end, and it does not take back one that was
 //   again = 1  that has been done; a start with them on that reaches the steady mark takes it off
 //   crash = S  the signature (beta_crash_sig: size + mtime, never 0) of the crash-<TITLE>.txt this file has already
 //              seen (the crash handler rewrites that file); 0 = there was none. Builds up to 6dfb10f8 stored the
@@ -4791,7 +4793,7 @@ static int beta_flag_fd(int fd, const char *name, int zero_off)
 #define BETA_EXP_TEXT_CAP (BETA_EXP_KEYS_CAP + 320)   // the whole state file
 #define BETA_EXP_STALL_TICKS 10   // seconds without a flip that count as a hang while something is on trial (render_mode.h, uncap_auto.h)
 #define BETA_EXP_HANG_TICKS 25    // and for the beta defaults: a level load takes 13 to 22 s (the 5 marks in 341 starts of 2026-12-24, all of them loads)
-typedef struct { int exp, run, steady, stall, early, off, why, again; long long crash_sec; char keys[BETA_EXP_KEYS_CAP]; } BetaExpState;
+typedef struct { int exp, run, steady, stall, early, off, why, again, left; long long crash_sec; char keys[BETA_EXP_KEYS_CAP]; } BetaExpState;
 static void beta_exp_parse(const char *t, BetaExpState *s)
 {
     memset(s, 0, sizeof(*s));
@@ -4816,6 +4818,7 @@ static void beta_exp_parse(const char *t, BetaExpState *s)
             else if (strncmp(t, "off = ", 6) == 0) { v = t + 6; dst = &s->off; }
             else if (strncmp(t, "why = ", 6) == 0) { v = t + 6; dst = &s->why; }
             else if (strncmp(t, "again = ", 8) == 0) { v = t + 8; dst = &s->again; }
+            else if (strncmp(t, "left = ", 7) == 0) { v = t + 7; dst = &s->left; }
             else if (strncmp(t, "crash = ", 8) == 0) v = t + 8;
             if (v) {
                 for (const char *q = v; q < e && *q >= '0' && *q <= '9' && x < 100000000000000000LL; q++) x = x * 10 + (*q - '0');
@@ -4848,20 +4851,21 @@ static int beta_exp_bad(const BetaExpState *s, long long crash_sig, long long cr
         return 1;
     if (!s->run) return 0;
     if (s->stall) return 2;
-    return !s->steady && s->early >= 1 ? 3 : 0;
+    return !s->steady && !s->left && s->early >= 1 ? 3 : 0;
 }
 // the early count of this start's state when beta_exp_bad said 0: one more after a start without the steady mark,
 // 0 after one that reached it
 static int beta_exp_early_next(const BetaExpState *s)
 {
     if (!s->exp || !s->run || s->steady) return 0;
+    if (s->left) return s->early;
     return s->early < 98 ? s->early + 1 : 99;
 }
 static int beta_exp_format(char *out, size_t cap, const BetaExpState *s, const char *title)
 {
     return snprintf(out, cap, "; VCFG beta experiments auto-heal for %s (deleted on a new version)\n"
-                    "exp = %d\nrun = %d\nsteady = %d\nstall = %d\nearly = %d\noff = %d\nwhy = %d\nagain = %d\ncrash = %lld\nkeys = %s\n",
-                    title, s->exp, s->run, s->steady, s->stall, s->early, s->off, s->why, s->again, s->crash_sec,
+                    "exp = %d\nrun = %d\nsteady = %d\nstall = %d\nearly = %d\noff = %d\nwhy = %d\nagain = %d\nleft = %d\ncrash = %lld\nkeys = %s\n",
+                    title, s->exp, s->run, s->steady, s->stall, s->early, s->off, s->why, s->again, s->left, s->crash_sec,
                     s->keys[0] ? s->keys : "none");
 }
 // a start with the beta defaults off reached the steady mark: 1 = they come back with the next start (s is that state now)
@@ -6028,6 +6032,7 @@ static void beta_exp_heal(void)
     }
     g_beta_exp_off = g_bx.off > 0;
     g_bx.steady = 0;
+    g_bx.left = 0;
     g_bx.stall = 0;
     g_bx.early = early;
     if (g_beta_exp_off) {
@@ -6067,6 +6072,15 @@ static void beta_exp_heal(void)
               "kept (release defaults, flag files still decide)", g_title_id);
     }
 }
+// io thread, before the steady mark (pro_front_tick): the player has opened the PS menu over a game that moved, or is back. The flip thread writes the same file
+// at the steady mark: who comes second waits for its turn (the flip thread) or for the next look (this one).
+static int g_bx_file;
+static void beta_exp_left(int left)
+{
+    if (!g_bx_armed || g_bx.left == left || __atomic_load_n(&g_bx_steady, __ATOMIC_ACQUIRE) || __atomic_exchange_n(&g_bx_file, 1, __ATOMIC_ACQUIRE)) return;
+    if (!__atomic_load_n(&g_bx_steady, __ATOMIC_ACQUIRE)) { g_bx.left = left; beta_exp_write(); }
+    __atomic_store_n(&g_bx_file, 0, __ATOMIC_RELEASE);
+}
 // the steady mark (oom_adapt_flip, once per boot): the run marker stays (see the core), steady = 1 so a quit from here
 // on is not an early end; the flip watchdog (beta_exp_io_tick) takes the file over from here
 static void beta_exp_steady(void)
@@ -6076,10 +6090,13 @@ static void beta_exp_steady(void)
         if (beta_exp_lift(&g_bx) && beta_exp_write()) STAGE("beta experiments: this start runs well without them -> on again at the next start, once");
         return;
     }
+    while (__atomic_exchange_n(&g_bx_file, 1, __ATOMIC_ACQUIRE)) sceKernelUsleep(100);
     g_bx.steady = 1;
     g_bx.early = 0;
     g_bx.again = 0;
+    g_bx.left = 0;
     beta_exp_write();
+    __atomic_store_n(&g_bx_file, 0, __ATOMIC_RELEASE);
     __atomic_store_n(&g_bx_watch, 1, __ATOMIC_RELEASE);
     STAGE("beta experiments: %u flips -> steady, the run marker stays for the session, flip watchdog armed (%d s)",
           (unsigned)(INJECT_AFTER_FLIPS + 600), BETA_EXP_HANG_TICKS);
@@ -11520,6 +11537,10 @@ static void pro_front_tick(uint64_t now)
     const uint32_t flips = g_flips + g_vo_submit_flips;
     const int left = flips == shown && start_front() == SM_LEFT;   // asked while the picture stands only
     shown = flips;
+    if (g_bx_armed && !g_bx_steady) {
+        static SmLook early;
+        beta_exp_left(pro_front_look(&early, now) == SM_LEFT);
+    }
     if (left != g_game_left) { g_game_left = left; lg("the game is %s\n", left ? "behind the PS menu: a picture that stands still there is no hang" : "in front again"); }
 #if VCFG_DEV_REMOTE
     static SmLook look;

@@ -105,6 +105,7 @@ static long sceKernelWrite(int fd, const void *b, size_t n)
     f->mtime = ++g_now;
     return (long)n;
 }
+static int sceKernelUsleep(unsigned us) { (void)us; return 0; }
 static int sceKernelClose(int fd) { g_fd[fd].used = 0; return 0; }
 static int sceKernelMkdir(const char *p, int m) { (void)p; (void)m; return 0; }
 static int sceKernelStat(const char *p, OrbisKernelStat *st)
@@ -265,6 +266,14 @@ class TestBetaHealRuns(unittest.TestCase):
         self.assertEqual(states(run(away + "g_game_left = 0; play(5); boot();"))[2], self.ON)               # or played on
         self.assertEqual(states(run(away + "g_game_left = 0; hang(30); boot();"))[2], self.HEALED)          # it hangs when it is in front again
         self.assertEqual(states(run("boot(); steady(); hang(30); g_game_left = 1; hang(9); boot();"))[2], self.HEALED)   # hung first, then closed in the menu
+
+    def test_closed_in_the_ps_menu_is_no_early_end(self) -> None:
+        offs = lambda sc: [ln[:5] for ln in run(sc) if ln.startswith("OFF ")]
+        self.assertEqual(offs("boot(); beta_exp_left(1); boot(); beta_exp_left(1); boot(); beta_exp_left(1); boot();"), ["OFF 0"] * 4)
+        self.assertEqual(offs("boot(); beta_exp_left(1); beta_exp_left(0); boot(); boot();"), ["OFF 0", "OFF 0", "OFF 1"])      # back in the game, and then it ended
+        self.assertEqual(offs("boot(); boot(); beta_exp_left(1); boot(); boot();"), ["OFF 0", "OFF 0", "OFF 0", "OFF 1"])       # it does not take back an early end before it
+        self.assertEqual(offs("boot(); steady(); beta_exp_left(1); hang(30); boot();"), ["OFF 0", "OFF 1"])                       # behind the steady mark it says nothing
+        self.assertEqual(offs("boot(); beta_exp_left(1); crash(); boot();"), ["OFF 0", "OFF 1"])                                 # a crash is a crash
 
     def test_late_hang_turns_off(self) -> None:
         # review HIGH 1: a hang long after the steady mark (no crash report), then the user closes the game
