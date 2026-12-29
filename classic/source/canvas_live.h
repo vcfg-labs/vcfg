@@ -3621,8 +3621,8 @@ static void canvas_rect_io(void)
     tried = 1;
     uint8_t *m = alloc_gv_dm_only(CV_RECT_MEM, 0x10000u, 3 /* WC_GARLIC */);   /* 256 MB have to stay free */
     size_t fa = 0;
-    if (!m && ((int32_t (*)(size_t *))(void *)sceKernelAvailableFlexibleMemorySize)(&fa) == 0 && fa >= CV_RECT_MEM + (32u << 20)) m = alloc_flex_gpu(CV_RECT_MEM, 0x10000u);
-    if (!m) { lg("CANVAS: scene rectangle: no 0x%x bytes free enough: velocity and depth over the whole picture, as before\n", CV_RECT_MEM); return; }
+    if (!m && ((int32_t (*)(size_t *))(void *)sceKernelAvailableFlexibleMemorySize)(&fa) == 0 && fa >= CV_RECT_MEM + (16u << 20)) m = alloc_flex_gpu(CV_RECT_MEM, 0x10000u);   /* as cv_c236_alloc leaves it. CUSA08609 has 34 MB, and no other place */
+    if (!m) { lg("CANVAS: scene rectangle: no 0x%x bytes free enough (FlexibleMemory 0x%zx): velocity and depth over the whole picture, as before\n", CV_RECT_MEM, fa); return; }
     memset(m, 0, CV_RECT_Z);
     memcpy(m + CV_RECT_IN, rin8_code, sizeof(rin8_code));
     memcpy(m + CV_RECT_OUT, rout8_code, sizeof(rout8_code));
