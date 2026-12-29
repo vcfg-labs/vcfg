@@ -25,7 +25,7 @@ End of a run: hold_us the longest hold behind a hook, spin_us what the timed wai
 
 eop=2 (vout=1): the order of CUSA00076 and CUSA08609. One thread: the CPU work of frame k + 1, a wait until the GPU is through with frame k, the list of
 k + 1, and right behind it the flip of k. ahead=1: LOG_DIR/vout_ahead is there (vout_ahead.h), 2: "s". odd: in that frame the game shows its other buffer
-(and the list sent with it waits for none), odd_lists: it sends its list in two, odd_handle, odd_thread, odd_work, odd_hib, gnm_flip: another handle, a flip of another thread, new work memory, the memory gate,
+(and the list sent with it waits for none), odd_lists: it sends its list in two, odd_handle, odd_thread, odd_work, odd_format, odd_hib, gnm_flip: another handle, a flip of another thread, new work memory, another scan-out format, the memory gate,
 a SubmitAndFlip between list and flip, turn: from there on it sends a list, waits for the GPU and flips that very frame, other: another thread sends lists as well from there on; look: what a look at the list says (gv_look_pair_got). End of a run: ah_st the
 state, ah_sent the hooks begun at a list, ah_shown and ah_late their pairs, wrong the
 generated frames shown for another buffer than they were made of, flips of another buffer than the game's, and flips before the game called; stale the canvases begun
@@ -431,7 +431,7 @@ static void camvec_note_good_fg_frame(void) {}
 static void pro_cv_note_good_fg_frame(void) {}
 static int tb_title(void) { return 0; }
 static int64_t tb_tag_real_arg(int64_t a) { return a; }
-static void on_flip_2buf_track(uint32_t i) { (void)i; }
+static void rig_track(uint32_t i); static void on_flip_2buf_track(uint32_t i) { rig_track(i); }
 static uint32_t tile_idx_now(void) { return 0u; }
 static void cvmap_note(uint32_t r, uint32_t i, uint32_t m, uint32_t t, uint32_t s, uint32_t n) { (void)r; (void)i; (void)m; (void)t; (void)s; (void)n; }
 static int fgs_canvas_why_now(void) { return 0; }
@@ -573,6 +573,7 @@ static uint32_t canvas_build(uint32_t **out, uint64_t B, uint64_t mid, uint32_t 
     return canvas_build_multi(out, B, &mid, 1u, pitch, tile, slot, seq, dt_us, route, handle, &mid_index, tail);
 }
 static int cur_buf;
+@TRACK@
 static int sent_f = -1;                      /* the last frame whose work the GPU has */
 static uint32_t cur_slot;
 static int early;                            /* 1: the game's own command buffers reach the GPU before the flip hook, 0: with the flip */
@@ -664,7 +665,7 @@ static int32_t vout_submit_dcb(uint32_t *m, uint32_t n)
     for (int64_t end = T + drv_hold; (jr != jw || drv_always) && T < end;) advance_to(T + STEP_NS);
     push_job(cur_buf); return 0;
 }
-static int g_ahead_front, g_ahead_ended, g_ahead_cancel; static void ahead_cancel(void); static int ahead_raw(int32_t *index, uint32_t *mode, int64_t *arg);
+static int g_ahead_front, g_ahead_ended; static void ahead_gnm(void); static void ahead_raw(int32_t *index, uint32_t *mode, int64_t *arg);
 static int32_t vo_submit_flip_raw(int32_t h, int32_t index, uint32_t mode, int64_t a)
 {
     (void)mode; (void)a;
@@ -974,6 +975,8 @@ int main(int argc, char **argv)
             game_handle = k == (int)A("odd_handle", -1) ? 2 : 1;
             game_rc = sceVideoOutSubmitFlip_hook(game_handle, cur_buf, 1u, 0);
             slots_n = @SLOTS@;
+            wrong_n += k == (int)A("odd_format", -1) && !@CANCELS@;            /* what was begun has to be forgotten */
+            wrong_n += @LOOK_PAUSE@;                                           /* a look in a pause would see the next list */
             if (T - in > hook_max) hook_max = T - in;
             goto flipped;
         }
@@ -1041,7 +1044,9 @@ static void os_caller(int slot, uintptr_t sp) { (void)slot; (void)sp; }
 static void os_give(int slot) { (void)slot; slots_out--; }
 static uint8_t *os_keep(int *slot) { static uint8_t room[2 * OS_SLOT]; *slot = 0; slots_out++; return (uint8_t *)(((uintptr_t)room + OS_SLOT) & ~(uintptr_t)15); }
 static void canvas_invalidate(void) { last_canvas = -100; }
-static uint32_t look_go = 0x500u, looking; static uint8_t *g_work; static uint32_t g_flip_ring_hist[8], g_flip_ring_cnt;
+static uint32_t unshown, g_prev2_idx, g_t_dfmt, g_cv_scanout_fmt; static void canvas_unshown(void) { unshown++; }
+static int mbufs_ready(uint32_t h) { (void)h; return 1; }
+static uint32_t look_go = 0x500u, looking; static uint8_t *g_work;
 static void gv_look_pair(const uint64_t *b, uint32_t n, uint32_t every) { (void)n; looking = b ? every : 0u; }
 static uint32_t gv_look_pair_got(void) { return g_va.st == VA_GO ? look_go : (uint32_t)look_says; }
 static const char *ahead_not(uint64_t now) { (void)now; return g_ngame != 2 ? "buffers" : g_fg_off || g_out_hz >= 100 || g_mid_last ? "off" : NULL; }
@@ -1227,12 +1232,18 @@ static int two, two_behind, cv_two_free; static TwoCanvas tc; static struct { in
         "@VL_N@": "g_vl_log.pauses" if letgo else "0u",
         "@VL_GNM@": "vout_letgo_gnm();" if "static void vout_letgo_gnm(" in m else "",
         "@VL_FLIP@": "vout_letgo_flip(g_vo_submit_flips, t_hook_in);" if letgo else "",
-        "@AHEAD_RAW@": "if ((g_ahead_front || g_ahead_cancel) && !ahead_raw(&index, &mode, &a)) return 0;" if ahead else "",
+        "@AHEAD_RAW@": "if (g_ahead_front) ahead_raw(&index, &mode, &a);" if ahead else "",
         "@AHEAD_LIST@": "ahead_list();" if ahead else "",
-        "@AHEAD_ODD@": """if (k == (int)A("odd_thread", -1)) { rig_tid = 2; int32_t rc; if (ahead_flip(1, cur_buf, 1u, 0, &rc)) wrong_n++; rig_tid = 1; }
-            if (k == (int)A("gnm_flip", -1)) { ahead_cancel(); wrong_n += g_ah.pending != 0; }
+        "@AHEAD_ODD@": """if (k == (int)A("odd_thread", -1)) { rig_tid = 2; const uint32_t n = g_vo_submit_flips, d = dup_n; const int f = real_f;   /* it goes to VideoOut as it is, not into the hook */
+                sceVideoOutSubmitFlip_hook(1, cur_buf, 1u, 0); wrong_n += g_vo_submit_flips != n || g_ah.pending != 2; qn--; dup_n = d; real_f = f; rig_tid = 1; }
+            if (k == (int)A("gnm_flip", -1)) { const uint32_t p = g_ah.was.prev, r = g_ah.was.ring, u = unshown; ahead_gnm();   /* all as if it had not begun, and nothing kept */
+                wrong_n += g_ah.pending || g_ah.stack || slots_out || looking || cv_gov_step_ahead || g_prev_idx != p || g_flip_ring_cnt != r || unshown != u + 1u; }
             if (k == (int)A("odd_work", -1)) g_work++;
+            if (k == (int)A("odd_format", -1)) g_cv_scanout_fmt++;
             if (k == (int)A("odd_hib", -1)) g_mem_hibernating = 1; else if (k == (int)A("odd_hib", -1) + 1) g_mem_hibernating = 0;""" if ahead else "",
+        "@TRACK@": "static uint32_t g_flip_ring_hist[8], g_flip_ring_cnt; static void rig_track(uint32_t i) { g_flip_ring_hist[g_flip_ring_cnt++ & 7u] = i; }",
+        "@CANCELS@": "g_ah.cancels" if ahead else "1",
+        "@LOOK_PAUSE@": "looking && g_va.st == VA_GO && vl_paused(&g_vl)" if ahead else "0u",
         "@SLOTS@": "slots_out" if ahead else "0u",
         "@AHEAD_FLIP@": "int32_t rc;\n    if (g_va.on && ahead_flip(handle, index, mode, arg, &rc)) return rc;\n    begun_ahead += ahead_here();" if ahead else "",
         "@AHEAD_ARG@": 'g_va.on = (int)A("ahead", 0); g_va.only_look = g_va.on == 2; look_says = (uint32_t)A("look", 3); look_go = (uint32_t)A("look_go", 0x500);' if ahead else "",

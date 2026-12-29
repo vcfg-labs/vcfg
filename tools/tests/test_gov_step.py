@@ -65,19 +65,29 @@ MAIN = r"""
     NEW(0u); RUN(6, 28500); RUN(200, 24000); ASSERT(!cv_c236_low);
 
     /* vectors: there tier 1 is the way down; and where the other passes get no memory */
-    NEW(1u); RUN(8, 28500); ASSERT(downs == 1u && !cv_c236_low && cv_gov_tier == CV_GOV_LITE); RUN(600, 28500); printf("vectors, 10 minutes: %.1f s at 20\n", slow / 1e6); ASSERT(slow < 12000000ull);
-    NEW(0u); g_cv_c236_oom = 1; RUN(8, 28500); ASSERT(downs == 1u && !cv_c236_low && cv_gov_tier == CV_GOV_LITE); g_cv_c236_oom = 0;
+    NEW(1u); RUN(8, 28500); ASSERT(!downs && !cv_c236_low && cv_gov_tier == CV_GOV_LITE); RUN(600, 28500); printf("vectors, 10 minutes: %.1f s at 20\n", slow / 1e6); ASSERT(slow < 12000000ull);
+    NEW(0u); g_cv_c236_oom = 1; RUN(8, 28500); ASSERT(!downs && !cv_c236_low && cv_gov_tier == CV_GOV_LITE); g_cv_c236_oom = 0;
+    /* there tier 1 does not help: FULL stays, not a minute of the one and seconds of the other for ever */
+    NEW(1u); { RUN(20, 31500); uint32_t was = cv_gov_tier, n = 0; uint64_t lt = 0, e = sim_now + 900000000ull; while (sim_now < e) { FRAME(31500); if (cv_gov_tier != was) { n++; was = cv_gov_tier; } if (cv_gov_tier == CV_GOV_LITE) lt += 50000u; }
+      printf("vectors, tier 1 does not help: %u changes and %.0f s of it in 15 minutes\n", n, lt / 1e6); ASSERT(n <= 30u && lt < 60000000ull); }
     NEW(0u); RUN(8, 28500); ASSERT(cv_c236_low == 1); g_cv_c236_oom = 1; RUN(2, 28500); ASSERT(!cv_c236_low && cv_gov_tier == CV_GOV_LITE); g_cv_c236_oom = 0;
     /* the Performance passes do not fit either: 31 ms of the game's own */
     for (int mine = 0; mine < 2; mine++) {
-        NEW(0u); cv_c236_user_off = !mine; RUN(20, 31200);
-        printf("%s, 31.2 ms: tier %u after 20 s, %.1f s at 20, tier 1 for %.1f s\n", mine ? "FG mode Performance" : "from the net", cv_gov_tier, slow / 1e6, lite_t / 1e6);
-        ASSERT(!lite_t && cv_gov_tier == CV_GOV_OFF);
+        NEW(0u); cv_c236_user_off = !mine; RUN(26, 31200);
+        printf("%s, 31.2 ms: tier %u after 26 s, %.1f s at 20, tier 1 for %.1f s\n", mine ? "FG mode Performance" : "from the net", cv_gov_tier, slow / 1e6, lite_t / 1e6);
+        ASSERT(!lite_t && none_t > 4000000ull);
         RUN(600, 31200); printf("... 10 minutes: %.1f s at 20\n", slow / 1e6); ASSERT(!lite_t && slow < 30000000ull);
         RUN(300, 29000); ASSERT(cv_gov_tier == CV_GOV_FULL && (mine || cv_c236_low == 1) && !lite_t);     /* room again: the passes are back */
     }
+    /* Performance, on time alone a minute ago; now a scene of 4 s that is as slow without us: generation does not go off for it */
+    NEW(0u); cv_c236_user_off = 0; RUN(20, 30500); RUN(40, 24000); { uint64_t o = 0; for (int i = 0; i < 6; i++) { RUN(5, 45000); o += none_t; RUN(40, 24000); o += none_t; }
+      printf("six scenes of 5 s, slow by themselves: %.1f s without generation\n", o / 1e6); ASSERT(o < 15000000ull); }
+    /* 29 fps down there is on time enough to ask */
+    NEW(0u); RUN(8, 28500); { uint32_t k = 0; uint64_t e = sim_now + 90000000ull; probes = 0; while (sim_now < e) FRAME(++k % 16u ? 26000 : 34000); ASSERT(probes); }
+    /* the player picks another mode while it is down */
+    NEW(0u); RUN(8, 28500); ASSERT(cv_c236_low == 1); cv_gov_step_forget(); ASSERT(!cv_c236_low && !cv_gov_step_n);
     /* tier 1 measured as the shorter one: then it is the way down */
-    NEW(0u); lite_c = 2000u; cv_gov_way_us[1] = 2000u; cv_gov_way_seen[1] = 1u; RUN(8, 30500); ASSERT(downs == 1u && !cv_c236_low && cv_gov_tier == CV_GOV_LITE);
+    NEW(0u); lite_c = 2000u; cv_gov_way_us[1] = 2000u; cv_gov_way_seen[1] = 1u; RUN(8, 30500); ASSERT(!downs && !cv_c236_low && cv_gov_tier == CV_GOV_LITE);
     /* another setting, FG off and on: forgotten */
     NEW(0u); RUN(8, 28500); ASSERT(cv_c236_low == 1); cv_gov_reset(); ASSERT(!cv_c236_low && !cv_gov_step_n);
     /* only in x2 at 60 Hz */
@@ -115,7 +125,9 @@ BROKEN = [
     ("the first probe at once", "cv_gov_step_ok < CV_GOV_STEP_US << cv_gov_step_bo", "cv_gov_step_ok < 1u"),
     ("the pause never grows", "if (back) { cv_gov_tier = CV_GOV_FULL; if (cv_gov_step_bo < 3u) cv_gov_step_bo++; }", "if (back) cv_gov_tier = CV_GOV_FULL;"),
     ("a game late by itself counts", "return alone < felt && cv_gov_harm(", "return cv_gov_harm("),
-    ("one tier only", "    int c236 = cv_gov_step_236();\n", "    int c236 = 0;\n"),
+    ("one tier only", "            if (cv_gov_step_236()) cv_gov_step_down(", "            if (0) cv_gov_step_down("),
+    ("the old answer for a new scene", "cv_gov_tier == CV_GOV_FULL && !cv_gov_step_low() && !cv_gov_236_least();", "cv_gov_tier == CV_GOV_FULL && !cv_gov_step_low();"),
+    ("stuck at 29", "        if (ex >= felt) return 0;\n        cv_gov_step_ok", "        if (ex >= felt / 2) return 0;\n        cv_gov_step_ok"),
     ("never up again", "        cv_gov_step_set(2);\n", "        return 0;\n"),
     ("in every game", "static int cv_gov_step_on(void) { return cv_gov_step_file > 0 || (!cv_gov_step_file && cv_gov_step_ahead); }", "static int cv_gov_step_on(void) { return 1; }"),
     ("found anew each time", "    if (cv_gov_step_n && cv_gov_nofg_t", "    if (0 && cv_gov_nofg_t"),

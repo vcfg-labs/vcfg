@@ -496,8 +496,8 @@ static uint64_t g_pair_t;
 static volatile int g_fg_submitting;
 static int flip_room(int32_t handle, int gen);
 // vout_ahead_ps4.h: the flip hook runs before the game has called its flip; and the scanner's frame has been ended for it
-static int g_ahead_front, g_ahead_ended, g_ahead_cancel;   // the last: its flip will not come, the hook only runs to its end
-static int ahead_raw(int32_t *index, uint32_t *mode, int64_t *arg);
+static int g_ahead_front, g_ahead_ended;
+static void ahead_raw(int32_t *index, uint32_t *mode, int64_t *arg);
 // SUBMIT HOLD: LOG_DIR/submit_hold "0" = nothing of ours waits on the thread that calls the flip hooks. Some games hand their frames to a
 // thread of their own for the submits and take the memory of a frame back by the clock, not when that thread is through (CUSA04529: dead 3 to
 // 7 s after the first hold, with the FPS lock alone too). The flips of a pair go out back to back and VideoOut shows one per refresh; a pair
@@ -507,7 +507,7 @@ static int g_submit_free;     // 0: hold as ever, 1: this frame not, the game ke
 static volatile uint32_t g_vo_raw_n;   // flips of the CPU, counted before and behind the call: no look of the monitor falls between the count and the flip (cv_passed_look)
 static int32_t vo_submit_flip_raw(int32_t handle, int32_t index, uint32_t mode, int64_t arg)
 {
-    if ((g_ahead_front || g_ahead_cancel) && !ahead_raw(&index, &mode, &arg)) return 0;
+    if (g_ahead_front) ahead_raw(&index, &mode, &arg);
     if (!g_fg_submitting && sceKernelGetProcessTime() - g_pair_t < 100000ull) flip_room(handle, 1);
     uint64_t t0 = sceKernelGetProcessTimeCounter();
     g_raw_enter_t = t0;
@@ -949,7 +949,7 @@ static int fa_held(void) { return fa_on(&g_fa) && !g_fo_on; }        // this gam
 #include "vout_ahead.h"
 static VoAhead g_va;
 static void ahead_list(void);
-static void ahead_cancel(void);
+static void ahead_gnm(void);
 static void ahead_paused(uint32_t slot);
 #define VL_HOLD_BIT 64         // of g_fg60_hold
 static VoLetgo g_vl;           // the generated frames in front of a VideoOut flip (flip thread; others read .dark)
@@ -11767,13 +11767,16 @@ static void *io_thread(void *arg)
             (__atomic_load_n(&g_cv_c236, __ATOMIC_ACQUIRE) == 3 || __atomic_load_n(&g_cv_c236, __ATOMIC_ACQUIRE) == 1) &&
             g_safe_active && g_mbuf_state == 1 && g_work && !__atomic_load_n(&g_mem_hibernating, __ATOMIC_ACQUIRE) &&
             __atomic_load_n(&cv_fault, __ATOMIC_ACQUIRE) != 1 &&   // 1: no frame uses it any more, and an own pool is going back
+            !__atomic_load_n(&cv_c236_idle, __ATOMIC_ACQUIRE) &&   // else what a check had asked for before comes back at once
             __atomic_exchange_n(&cv_c236_ask, 0u, __ATOMIC_ACQ_REL))
             canvas_c236_setup("a frame asks for it (io thread)");
         {
             static int s_c236_idle_l3 = 0;
             static int s_c236_draining_l3 = 0;
             int st_c = __atomic_load_n(&g_cv_c236, __ATOMIC_ACQUIRE);
-            int uoff = __atomic_load_n(&cv_c236_user_off, __ATOMIC_ACQUIRE) && !__atomic_load_n(&cv_c236_low, __ATOMIC_ACQUIRE);
+            /* given back too when only a check of vectors had asked for it and the vectors are the game's (cv_c236_idle) */
+            const int idle = __atomic_load_n(&cv_c236_idle, __ATOMIC_ACQUIRE);
+            int uoff = idle || (__atomic_load_n(&cv_c236_user_off, __ATOMIC_ACQUIRE) && !__atomic_load_n(&cv_c236_low, __ATOMIC_ACQUIRE));
             if (g_canvas_mode && s_c236_draining_l3) {
                 if (!uoff && cv_c236_work) {
                     __atomic_store_n(&g_cv_c236, 2, __ATOMIC_RELEASE);
@@ -11783,7 +11786,8 @@ static void *io_thread(void *arg)
                     s_c236_draining_l3 = 0;
                 } else if (!__atomic_load_n(&cv_last_used_c236, __ATOMIC_ACQUIRE) && !canvas_release_blocked()) {
                     s_c236_draining_l3 = 0;
-                    cv_c236_release_ex("switched to L3", 1);
+                    cv_c236_release_ex(idle ? "the game's vectors are confirmed, nothing else had used it" : "switched to L3", 1);
+                    if (idle) __atomic_store_n(&g_cv_c236, 1, __ATOMIC_RELEASE);   // on as before: a frame without vectors asks again
                 }
             } else if (g_canvas_mode && uoff == 1 && st_c == 2 && cv_c236_flex &&
                        __atomic_load_n(&cv_last_used_c236, __ATOMIC_ACQUIRE) == 0u) {
@@ -15710,7 +15714,7 @@ static int32_t flip_inner_ex(int has_wl, uint32_t workload, uint32_t count, void
     if (g_flips == 300) mid1080_probe((int32_t)handle);   // diagnostic: /data/bb_probe/mid1080_probe, runs once until mid1080_probe.armed is deleted
     if (g_flips > INJECT_AFTER_FLIPS) og2_tick((int32_t)handle);   // one display group: a temporary group still to drop
     ml_flip((int32_t)handle);   // mids_live.h: buffers for x3 / x4 join between two pairs
-    ahead_cancel();   // the game goes on with this way of flipping: no flip will come for what vout_ahead.h has begun
+    ahead_gnm();   // no flip will come for what vout_ahead.h has begun
     vout_letgo_gnm();
     if (g_xl_watch && !g_xl_io) xl_tick(t_hook_in);   // x3_least.h: from the first flip on
     uint64_t raw_dt_us = (prev_flip_t && g_freq) ? ((g_last - prev_flip_t) * 1000000ull / g_freq) : 33366ull;
@@ -17183,7 +17187,7 @@ int32_t sceVideoOutSubmitFlip_hook(int32_t handle, int32_t index, uint32_t mode,
             g_vo_last_submit_enter_t = vo_t_hib;
             lat_fifo_push(u_idx, arg, t_hook_in, vo_t_hib, 0ull);
             int32_t vr_hib = vo_submit_flip_raw(handle, index, mode, arg);
-            if (!gv_search_locked()) prof_flip();
+            if (!g_ahead_ended && !gv_search_locked()) prof_flip();
             if (g_vt_hooked && g_vt_n >= VT_N) vt_dump();
             lock_hold(handle, vf);
             return vr_hib;
@@ -17197,7 +17201,7 @@ int32_t sceVideoOutSubmitFlip_hook(int32_t handle, int32_t index, uint32_t mode,
         g_vo_last_submit_enter_t = vo_t_ups;
         lat_fifo_push(u_idx, arg, t_hook_in, vo_t_ups, 0ull);
         int32_t vr_ups = vo_submit_flip_raw(handle, index, mode, arg);
-        if (!gv_search_locked()) prof_flip();
+        if (!g_ahead_ended && !gv_search_locked()) prof_flip();
         if (g_vt_hooked && g_vt_n >= VT_N) vt_dump();
         lock_hold(handle, vf);
         return vr_ups;
@@ -17597,9 +17601,9 @@ int32_t sceVideoOutSubmitFlip_hook(int32_t handle, int32_t index, uint32_t mode,
     __atomic_store_n(&g_last_sub_mult, 1u, __ATOMIC_RELEASE);
     if (fg_now) pair_room(handle);   // as the gnm path
     int32_t vr = vo_submit_flip_raw(handle, index, mode, arg);
-    if (!gv_search_locked()) prof_flip();
-    if (gv_scan_only_on()) gv_scan_only_flip();
-    gv_cam_mv_flip();   // CAMNET-b Z2: no gv_frame_end on this path
+    if (!g_ahead_ended && !gv_search_locked()) prof_flip();
+    if (!g_ahead_ended && gv_scan_only_on()) gv_scan_only_flip();
+    if (!g_ahead_ended) gv_cam_mv_flip();   // CAMNET-b Z2: no gv_frame_end on this path
     lock_hold(handle, vf);
     if (g_vt_hooked && g_vt_n >= VT_N) vt_dump();
     return vr;

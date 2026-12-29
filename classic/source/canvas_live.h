@@ -1096,6 +1096,11 @@ static int cv_gov_step_low(void)
     return 0;
 #endif
 }
+static void cv_gov_step_set(int low);
+static void cv_gov_step_forget(void)
+{
+    cv_gov_step_set(0); cv_gov_step_n = cv_gov_step_bo = 0u; cv_gov_step_ok = cv_gov_step_up = 0ull;
+}
 static void cv_gov_step_set(int low)
 {
 #if CV_C236
@@ -1133,7 +1138,7 @@ static void cv_gov_reset(void)
     cv_gov_before_v = cv_gov_off_v = cv_gov_base_v = cv_gov_from_v = 0u; cv_gov_susp_t = 0ull; cv_gov_settle_t = 0ull;
     cv_gov_from_x = cv_gov_base_x = cv_gov_verdict_x = 0; cv_gov_from_xv = cv_gov_base_xv = 0u;
     cv_gov_c236_dear = 0u; cv_gov_off_all = cv_gov_dear = 0u; cv_gov_free = 0u;
-    cv_gov_step_set(0); cv_gov_step_n = cv_gov_step_bo = 0u; cv_gov_step_ok = cv_gov_step_up = 0ull;
+    cv_gov_step_forget();
     cv_gov_busy_clear();
     /* GOVBUSY5: generation goes on (or starts again) here, on the full tier. With 0 the minute it had held was forgotten: a busy OFF, half
        an hour of generation, a menu or a loading screen, and the next busy OFF counted as the second in a row (classic for the next starts) */
@@ -1313,10 +1318,9 @@ static uint32_t cv_gov_cheapest(void);
    20 at once, 16 ms (console 2026-12-29, CUSA08609, the passes of vout_ahead.h; the game alone 29.7, the net 20.1, the lighter net 26 to 29, FG mode
    Performance 30.0). The rules above ask how much a tier buys for its picture, one tier at a time, and wait half a minute and more between two questions. Here the answer
    is known as soon as the game is seen without us: on time alone, a refresh late with us. Then it goes down in one step as far as we have: without game
-   vectors to the 2.36 passes, which are FG mode Performance (cv_c236_low; from there on the governor runs as in that mode), with them to tier 1.
-   Up again: after 30 s on time a probe of the net, back within 24 frames when the game is late by such a step, within 48 when it is felt. Each probe
-   that fails, and each step down within two minutes of a probe that was kept, doubles the pause, to 4 minutes at most. From tier 1 the usual probe asks, its
-   pause a minute at least.
+   vectors to the 2.36 passes, which are FG mode Performance (cv_c236_low; from there on the governor runs as in that mode), with them, or without
+   memory for those, tier 1 is tried at once and stays when it buys a tenth, as ever. Up again: after 30 s on time a probe of the net, back within 24 frames when the game is late by such a step, within 48 when it is felt. Each probe
+   that fails, and each step down within two minutes of a probe that was kept, doubles the pause, to 4 minutes at most. From tier 1 the usual probe asks.
    x2 at 60 Hz, a game of 30. cv_gov_step_file: LOG_DIR/gov_step, 1 in every game, -1 never; else only while passes go ahead of the game's list */
 #define CV_GOV_STEP_US 30000000ull
 static int cv_gov_236_least(void);
@@ -1360,7 +1364,6 @@ static uint32_t cv_gov_step_pause(void) { return (uint32_t)((CV_GOV_STEP_US << c
 static void cv_gov_step_down(uint64_t now, int32_t with, uint32_t t_nat)
 {
     uint32_t p = (uint32_t)((int32_t)t_nat + with), f = p ? 10000000u / p : 0u;
-    int c236 = cv_gov_step_236();
     if (cv_gov_step_up) {
         if (now - cv_gov_step_up < 120000000ull) { if (cv_gov_step_bo < 3u) cv_gov_step_bo++; }
         else cv_gov_step_bo = 0u;
@@ -1368,20 +1371,13 @@ static void cv_gov_step_down(uint64_t now, int32_t with, uint32_t t_nat)
     cv_gov_step_n++; cv_gov_step_up = cv_gov_step_ok = 0ull;
     cv_gov_trial = cv_gov_meas = cv_gov_probing = cv_gov_bound = cv_gov_dear = 0u; cv_gov_settle_t = 0ull;
     cv_gov_meas_t = cv_gov_down_t = now; cv_gov_clear_win(); cv_gov_busy_clear();
+    cv_gov_tier = CV_GOV_FULL; cv_gov_c236_dear = 0u;
+    cv_gov_step_set(1);
 #if CV_C236
-    if (c236) {
-        int off = 0;
-        cv_gov_tier = CV_GOV_FULL; cv_gov_c236_dear = 0u;
-        cv_gov_step_set(1);
-        __atomic_compare_exchange_n(&g_cv_c236, &off, 1, 0, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE);   /* its work is taken when the next frame asks */
-    } else
+    int off = 0;
+    __atomic_compare_exchange_n(&g_cv_c236, &off, 1, 0, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE);   /* its work is taken when the next frame asks */
 #endif
-    {
-        cv_gov_tier = CV_GOV_LITE;
-        if (cv_gov_backoff < 2u) cv_gov_backoff = 2u;
-    }
-    lg("CANVAS: budget governor: %u.%u fps with FG, the game alone is on time: our canvas costs it a whole refresh: down to %s in one step (%u)\n", f / 10u, f % 10u,
-       c236 ? "the passes of FG mode Performance" : "tier 1", cv_gov_step_n);
+    lg("CANVAS: budget governor: %u.%u fps with FG, the game alone is on time: our canvas costs it a whole refresh: down to the passes of FG mode Performance in one step (%u)\n", f / 10u, f % 10u, cv_gov_step_n);
 }
 /* The block of 24 frames is in. 1: nothing else is to be judged with it */
 static int cv_gov_step_block(uint64_t now, uint32_t t_nat, int32_t felt, uint32_t vb_cls, uint32_t nm, uint32_t sum)
@@ -1413,17 +1409,14 @@ static int cv_gov_step_block(uint64_t now, uint32_t t_nat, int32_t felt, uint32_
         lg("CANVAS: budget governor: probe of the net: %u.%u fps for %u frames: %s\n", f / 10u, f % 10u, nb * CV_GOV_WIN, back ? "our cost, back to the passes of FG mode Performance" : "kept");
         return 1;
     }
-    if (cv_gov_step_least(vb_cls, nm) && !cv_gov_meas && !cv_gov_trial && !cv_gov_probing && nb >= CV_GOV_LONG) {
-        int32_t ex = cv_gov_ex(nb, t_nat, &v);
-        if (cv_gov_step_late(ex, v, 0, 0u, felt) && t_nat + ex >= cv_gov_own_line()) {
-            if (cv_gov_nofg_t && now - cv_gov_nofg_t < 120000000ull && cv_gov_nofg_us < t_nat + (uint32_t)felt) return cv_gov_step_off(now, ex, t_nat);
-            if (!cv_gov_meas_t || now - cv_gov_meas_t >= CV_GOV_PROBE_US) { cv_gov_measure(now, ex, v); return 1; }
-        }
+    if (cv_gov_step_least(vb_cls, nm) && !cv_gov_meas && !cv_gov_trial && !cv_gov_probing && nb >= CV_GOV_LONG && (!cv_gov_meas_t || now - cv_gov_meas_t >= CV_GOV_PROBE_US)) {
+        int32_t ex = cv_gov_ex(nb, t_nat, &v);   /* whose load it is has to be seen now, it may be another scene than when the game was on time alone */
+        if (cv_gov_step_late(ex, v, 0, 0u, felt) && t_nat + ex >= cv_gov_own_line()) { cv_gov_measure(now, ex, v); return 1; }
     }
     if (low == 1) {
         if (cv_gov_meas || cv_gov_trial || cv_gov_probing || cv_gov_tier != CV_GOV_FULL || nb < CV_GOV_LONG) return 0;
         int32_t ex = cv_gov_ex(nb, t_nat, &v);
-        if (ex >= felt / 2) return 0;
+        if (ex >= felt) return 0;
         cv_gov_step_ok += sum;
         if (cv_gov_step_ok < CV_GOV_STEP_US << cv_gov_step_bo) return 0;
         cv_gov_step_base = ex; cv_gov_step_base_v = v;
@@ -1435,7 +1428,7 @@ static int cv_gov_step_block(uint64_t now, uint32_t t_nat, int32_t felt, uint32_
     /* once found, it is found again in 48 frames: the game was on time alone within the last two minutes */
     if (!cv_gov_step_here(vb_cls, nm) || cv_gov_meas || cv_gov_trial || cv_gov_probing || nb < CV_GOV_OFFW) return 0;
     int32_t ex = cv_gov_ex(CV_GOV_OFFW, t_nat, &v);
-    if (!cv_gov_step_late(ex, v, 0, 0u, felt)) return 0;
+    if (!cv_gov_step_late(ex, v, 0, 0u, felt) || (cv_gov_meas_t && !cv_gov_step_236())) return 0;
     if (cv_gov_step_n && cv_gov_nofg_t && now - cv_gov_nofg_t < 120000000ull && cv_gov_nofg_us < t_nat + (uint32_t)felt) cv_gov_step_down(now, ex, t_nat);
     else if (!cv_gov_meas_t || now - cv_gov_meas_t >= CV_GOV_PROBE_US) {
         lg("CANVAS: budget governor: %u frames in a row a refresh late: one window without FG tells whose they are\n", CV_GOV_OFFW * CV_GOV_WIN);
@@ -1941,7 +1934,12 @@ static void cv_gov_sample(uint64_t now, uint32_t dt_us, uint32_t gpu_us, uint32_
         cv_gov_tier = cv_gov_meas_tier;
         if (cv_gov_step_here(vb_cls, nm_gov) && mt == t_nat && cv_gov_step_late(cv_gov_before, cv_gov_before_v, cv_gov_off_ex, cv_gov_off_v, felt)) {
             __atomic_store_n(&cv_need_cold, 1, __ATOMIC_RELEASE);
-            cv_gov_step_down(now, cv_gov_before, t_nat);
+            if (cv_gov_step_236()) cv_gov_step_down(now, cv_gov_before, t_nat);
+            else {   /* tier 1 at once, without a second look at the full one: the trial tells whether it buys anything, and FULL is back if not */
+                cv_gov_trial = 2u; cv_gov_trial_from = cv_gov_tier; cv_gov_from_ex = cv_gov_before; cv_gov_from_v = cv_gov_before_v; cv_gov_from_x = 0; cv_gov_from_xv = 0u;
+                cv_gov_tier = CV_GOV_LITE; cv_gov_bound = 0u; cv_gov_meas_t = cv_gov_down_t = cv_gov_judge_t = now; cv_gov_clear_win(); cv_gov_busy_clear();
+                lg("CANVAS: budget governor: the game alone is on time, our canvas costs it a whole refresh: tier 1 is tried\n");
+            }
             return;
         }
         if (cv_gov_step_least(vb_cls, nm_gov) && mt == t_nat && cv_gov_step_late(cv_gov_before, cv_gov_before_v, cv_gov_off_ex, cv_gov_off_v, felt) &&
@@ -3650,6 +3648,16 @@ static void cv_gov_copies_window(void)
        cv_copies_static, prev);
 }
 
+static void __attribute__((unused)) canvas_unshown(void)   /* vout_ahead_ps4.h: the canvas under way was made of another picture than the game shows: it is no evidence about vectors, depth or cost */
+{
+    cv_gov_pend_cold = 1u;
+#if CV_MV_FG
+    cv_mv_pend = 0u;
+#endif
+#if CV_DEPTH_FG
+    cv_zpend_read = 0u;
+#endif
+}
 static void canvas_harvest(void)
 {
     if (!cv_pending_seq || !cv_label || *cv_label != cv_pending_seq) return;
@@ -5155,7 +5163,10 @@ static uint32_t canvas_build_locked(uint32_t **out, uint64_t B, const uint64_t *
     uint32_t c236_zd = 0u;
     uint32_t c236_par = 0u;
     {
-        static int s_c236_uoff_prev = -1;
+        static int s_c236_uoff_prev = -1, s_user = -1;
+        int user = __atomic_load_n(&cv_c236_user_off, __ATOMIC_ACQUIRE);
+        if (s_user >= 0 && user != s_user) cv_gov_step_forget();   /* STEP: the player has chosen another mode */
+        s_user = user;
         int uoff_now = __atomic_load_n(&cv_c236_user_off, __ATOMIC_ACQUIRE) && __atomic_load_n(&cv_c236_low, __ATOMIC_ACQUIRE) != 1;
         if (s_c236_uoff_prev == 1 && uoff_now == 0 && !cv_gov_c236_dear && cv_gov_no_vec() &&
             cv_gov_tier != CV_GOV_FULL && cv_gov_tier != CV_GOV_OFF) {
@@ -5175,6 +5186,14 @@ static uint32_t canvas_build_locked(uint32_t **out, uint64_t B, const uint64_t *
            the net: 6.0 ms of the GPU instead of 3 (console 2026-12-29: 35 s until the candidate was dropped) */
         if (n_mids_out == 1u && !cv_plan_multi && vec != 1u && !c2 && cv_gov_tier == CV_GOV_FULL)
             __atomic_store_n(&cv_c236_ask, 1u, __ATOMIC_RELEASE);
+        {   /* 5.5 MB of FlexibleMemory. Once the vectors have held for 120 frames they go back, unless a frame of the tier has run: then it is a game that has both
+               kinds, and the work stays as ever */
+            static uint32_t s_ran, s_held;
+            if (__atomic_load_n(&g_cv_c236, __ATOMIC_ACQUIRE) != 2) s_ran = 0u;
+            else if (cv_c236_prev) s_ran = 1u;
+            s_held = vec == 1u ? s_held + (s_held < 120u) : 0u;
+            __atomic_store_n(&cv_c236_idle, s_held >= 120u && !s_ran, __ATOMIC_RELEASE);
+        }
         int ok = (n_mids_out == 1u) && !cv_plan_multi && cv_c236_frame_ok();
         c236_ladder = ok && cv_gov_tier == CV_GOV_FULL;
         c236 = !vec && !c2 && c236_ladder;
