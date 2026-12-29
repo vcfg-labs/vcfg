@@ -148,7 +148,7 @@ void pm4_frame_begin(pm4_frame_t *f)
     f->taa_in = f->taa_nev = f->ntaa = f->taa_drop = 0;
     f->taa_n3232 = f->ntaa_pyr = 0;
     f->ntaa_src = f->taa_tbl_miss = 0;
-    f->v4_nrt = f->v4_nwr = f->v4_wr_over = f->nv4 = 0;
+    f->v4_nrt = f->v4_nwr = f->v4_wr_over = f->nv4 = f->v4_ncur = 0;
     f->lt_until = f->lt_set = 0;
     if (f->taa_on) memset(taa_tc, 0, sizeof(taa_tc));
     for (uint32_t w = 0; w < f->ncam_watch && w < PM4_MAX_CAM_WATCH; w++) {
@@ -415,7 +415,7 @@ static void taa_note(pm4_frame_t *f, const uint32_t *t, uint64_t base)
 }
 static int v4_written(const pm4_frame_t *f, uint64_t b)
 {
-    for (uint32_t i = 0; i < f->v4_nwr; i++) if (f->v4_wr[i] == b) return 1;
+    for (uint32_t i = 0; i < f->v4_nwr; i++) if (f->v4_wr[i].base == b && f->v4_wr[i].kind != ~0u) return 1;
     return 0;
 }
 static int taa_written(const pm4_frame_t *f, uint64_t b)   // a CB / DB write of it was walked already this frame
@@ -501,6 +501,17 @@ static int v4_big(const pm4_frame_t *f, const tgt_t *t)
 {
     return 2u * t->d.pitch >= (f->taa_sw ? f->taa_sw : 1920u) && 2u * t->d.alloc_h >= (f->taa_sh ? f->taa_sh : 1080u);
 }
+static void v4_wrote(pm4_frame_t *f, uint64_t base, uint64_t size, uint32_t kind)
+{
+    uint32_t j = 0;
+    while (j < f->v4_nwr && !(f->v4_wr[j].base == base && f->v4_wr[j].kind == kind && f->v4_wr[j].size == size)) j++;
+    if (j == f->v4_nwr) {
+        if (j >= PM4_V4_WR) { f->v4_wr_over = 1; return; }
+        f->v4_wr[j].base = base; f->v4_wr[j].size = size; f->v4_wr[j].kind = kind; f->v4_nwr++;
+    }
+    f->v4_wr[j].last = f->draws + (kind == ~0u);                            // a DMA between two draws: in doubt later
+    if (kind != ~0u && f->v4_ncur < 9u) f->v4_cur[f->v4_ncur++] = j;
+}
 static void v4_draw(pm4_frame_t *f, const tgt_t *t, int n, int ncb, int zon, int newpass)
 {
     if (ncb >= 3 && zon)
@@ -514,12 +525,22 @@ static void v4_draw(pm4_frame_t *f, const tgt_t *t, int n, int ncb, int zon, int
             }
             f->v4_rt[j].draws++;
         }
-    if (newpass)
-        for (int i = 0; i < n; i++) {
-            if (!v4_big(f, &t[i]) || v4_written(f, t[i].base)) continue;
-            if (f->v4_nwr >= PM4_V4_WR) { f->v4_wr_over = 1; continue; }
-            f->v4_wr[f->v4_nwr++] = t[i].base;
-        }
+    if (newpass) {
+        f->v4_ncur = 0;
+        for (int i = 0; i < n; i++) v4_wrote(f, t[i].base, t[i].size, t[i].d.fmt | t[i].d.num << 8 | t[i].d.depth << 16);
+    }
+    for (uint32_t i = 0; i < f->v4_ncur; i++) f->v4_wr[f->v4_cur[i]].last = f->draws;
+}
+int pm4_whole(const pm4_frame_t *f, uint64_t base, uint64_t size, uint32_t fmt, uint32_t num, uint32_t evd, pm4_wr_t *by)
+{
+    for (uint32_t i = 0; i < f->v4_nwr; i++) {
+        const pm4_wr_t *w = &f->v4_wr[i];
+        if (w->last <= evd || !ranges_overlap(w->base, w->size, base, size)) continue;
+        if (w->base == base && w->kind == (fmt | num << 8)) continue;       // it was drawn into again: still the same target
+        if (by) *by = *w;
+        return 0;
+    }
+    return f->v4_wr_over ? -1 : 1;
 }
 static const pm4_v4_rt_t *v4_target(const pm4_frame_t *f, uint64_t b)
 {
@@ -1712,6 +1733,7 @@ static void on_dma(pm4_frame_t *f, const uint32_t *b, uint32_t nb)
     uint64_t dst = (uint64_t)b[3] | ((uint64_t)(b[4] & 0xFFFFu) << 32);
     uint64_t nbytes = b[5] & 0x1FFFFFu;
     if ((f->mode & PM4_FULL) && !(f->rs_skip && (f->rs_xcall || f->rs_jump))) {
+        if (f->v4_on && nbytes >= 0x10000u) v4_wrote(f, dst, nbytes, ~0u);   // labels and small constants lie in no target
         for (uint32_t i = 0; i < f->nrt; i++) {
             pm4_rt_t *r = &f->rt[i];
             if (!ranges_overlap(r->base, r->size, dst, nbytes)) continue;

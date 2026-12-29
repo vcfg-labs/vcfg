@@ -517,7 +517,7 @@ static int gv_same_title(const char *a, const char *b)
 }
 typedef struct { uint64_t base; pm4_desc_t d, cap; uint32_t w, h, ord, draws, zdraws, flags, samp_ps, samp_cs, slots,
                  seen, scan, tok; int score;
-                 uint32_t wdraws, late, fdraws, fscan, wscan, taa; } mv_cand_t;   // real CB writes seen (0 = writer unknown, T#-only);
+                 uint32_t wdraws, late, fdraws, fscan, wscan, taa, whole; } mv_cand_t;   // real CB writes seen (0 = writer unknown, T#-only);
                                                                 // sampled late; most draws of a scan frame that saw it
 static mv_cand_t g_mvc[MV_NC]; static int g_mvc_n = 0;       // IO thread
 // the size the game draws its scene at (scene.h), next to the scan-out size g_dw x g_dh. IO thread: scene_note (a
@@ -578,12 +578,17 @@ static uint64_t g_taa_depth = 0;                        // depthfix: depth the l
 // before the next scan, at most GVS_30FPS_WALK_US a frame. (2) A 16_16_16_16 target the frame itself shows to be the
 // velocity (pm4_v4_rt_t) becomes a candidate below every 16_16 one: it never takes a trial from them, the scans go on at
 // the pace of a search without a target, and its failure ends nothing.
+// (3) A 16_16 target the temporal pass reads whose memory another target has used: refused as ALIASED until now. The
+// command list says when (pm4_whole): overwritten only before that pass, it is whole when the canvas runs and becomes such
+// a candidate too (mv_cand_t.whole); overwritten behind it, it needs a copy right after the pass, which there is not: a line.
 #define V4_TAA      3u                                  // mv_cand_t.taa of such a candidate
 #define V4_DEAD_US  120000000u                          // every decode failed: not picked again for so long (addresses move here)
 #define V4_CACHED   3u                                  // scans without a candidate before a title with stored 16_16 vectors gets a light walk
 static int g_heavy = 1;
 static volatile int g_light_scan = 0;                   // the scan under way (g_scan_state) is a light walk
 static uint32_t g_light_on = 0, g_light_miss = 0;       // IO thread: light walks this session; scans without a candidate in a row
+static uint64_t g_whole_vel = 0; static uint32_t g_whole_is = 0;   // IO thread: whole_scan
+static uint32_t g_taa_evd = 0, g_whole_said = 0;        // IO thread: draws before the temporal pass of this scan; the last line said
 static uint64_t g_v4_vel = 0;                           // IO thread: the four-channel velocity the last scan saw
 static struct { uint64_t base, until; } g_v4_dead[4];
 static struct { gvw_dec_t d; uint32_t num, w, h; } g_v4_known;   // IO thread: the decode proven on such a target, w 0 = none
@@ -3186,7 +3191,7 @@ static void taa_reset(void)
     g_taa_vel = g_taa_hist = 0; g_taa_depth = 0;
     g_taa_found = g_taa_none = g_taa_cand = g_taa_said_none = g_taa_skip_req = 0;
     g_taa_src = 0; g_taa_skip_vscan = 0;
-    g_light_scan = 0; g_light_on = g_light_miss = 0; g_v4_vel = 0;
+    g_light_scan = 0; g_light_on = g_light_miss = 0; g_v4_vel = 0; g_whole_said = 0;
     memset(g_v4_dead, 0, sizeof(g_v4_dead));
 }
 static void heavy_load(void)
@@ -3240,7 +3245,7 @@ static void taa_scan(pm4_frame_t *f)
                a->how[a->ok - 1] == 1u ? "written later" : a->how[a->ok - 1] == 2u ? "ping-pong" : "CS pair",
                (unsigned long long)a->depth, (unsigned long long)a->cur, g_taa_boost ? " | boost" : " | shadow",
                a->depth && g_taa_boost ? " | depth choice: this depth first" : "");
-        g_taa_vel = a->vel; g_taa_hist = h;
+        g_taa_vel = a->vel; g_taa_hist = h; g_taa_evd = a->ev_d;
         {   // taa2: the TAA velocity is composed by one draw from a geometry velocity (>= 8 depth-tested draws wrote
             // it): that one goes first, the composed one right after (CUSA13801 wave5b: TAA reads 094c688000, made
             // from 0932328000 + depth + the previous composed one; 0932328000 is the one the canvas trusted)
@@ -3283,12 +3288,41 @@ static int v4_dead(uint64_t base)
 // the target in the check is one, and nothing has proven it yet
 static int v4_trial(void)
 {
-    return V.ok && V.wide && !V.seeded && V.d.fmt == 12u && !__atomic_load_n(&V.id, __ATOMIC_ACQUIRE);
+    if (!V.ok || !V.wide || V.seeded || __atomic_load_n(&V.id, __ATOMIC_ACQUIRE)) return 0;
+    for (int k = 0; k < g_mvc_n; k++) if (g_mvc[k].base == V.addr && g_mvc[k].whole) return 1;
+    return V.d.fmt == 12u;
+}
+// the ALIASED target the temporal pass of this scan reads: is it whole when the canvas runs? For mv_collect
+static void whole_scan(const pm4_frame_t *f)
+{
+    pm4_wr_t by = { 0, 0, 0, 0 };
+    const pm4_rt_t *r = NULL;
+    int seen = 0;
+    g_whole_vel = 0;
+    if (!f->v4_on || !g_taa_boost || !g_taa_vel || v4_dead(g_taa_vel)) return;
+    for (uint32_t i = 0; i < f->ntaa; i++) seen |= f->taa[i].ok && f->taa[i].vel == g_taa_vel;   // the pass is in this scan
+    for (uint32_t i = 0; i < f->nrt; i++) if (f->rt[i].base == g_taa_vel && f->rt[i].d.fmt != 12u && !f->rt[i].d.depth && (f->rt[i].flags & PM4RT_ALIASED)) r = &f->rt[i];
+    if (!seen || !r) return;
+    int w = pm4_whole(f, r->base, r->size, r->d.fmt, r->d.num, g_taa_evd, &by);
+    uint32_t say = 1u + (uint32_t)(w + 1) + (uint32_t)(r->base >> 8 & 0xFFFFFFu) * 4u;
+    if (say != g_whole_said) {
+        g_whole_said = say;
+        if (w > 0)
+            lg("GVW %010llx is ALIASED, but nothing is written over it after the temporal pass (draw %u): whole at the end of the frame, a candidate\n",
+               (unsigned long long)r->base, g_taa_evd);
+        else if (!w)
+            lg("GVW %010llx is ALIASED: %s %010llx (%llu bytes) is written over it up to draw %u, after the temporal pass (draw %u): it needs a copy "
+               "right behind that pass, not taken\n", (unsigned long long)r->base, by.kind == ~0u ? "a DMA to" : (by.kind >> 16) ? "depth target" : "colour target",
+               (unsigned long long)by.base, (unsigned long long)by.size, by.last, g_taa_evd);
+        else lg("GVW %010llx is ALIASED, and the frame has too many targets to tell when: not taken\n", (unsigned long long)r->base);
+    }
+    g_whole_vel = r->base; g_whole_is = w > 0;
 }
 static void v4_scan(pm4_frame_t *f)
 {
     uint64_t was = g_v4_vel;
     g_v4_vel = 0;
+    whole_scan(f);
     if (!f->v4_on) return;
     for (uint32_t i = 0; i < f->ntaa; i++) if (f->taa[i].ok) return;   // this frame has a two-channel one
     int b = pm4_v4_pick(f, v4_dead);
@@ -3394,6 +3428,9 @@ static void mv_collect(const pm4_frame_t *f)
             c->tok = 1; c->cap.tile = tt; c->cap.pitch = tp;   // the T# the game samples it with (post-process scan)
         }
         uint32_t rf = r->flags;
+        if (!(rf & PM4RT_ALIASED)) c->whole = 0;
+        else if (g_whole_vel == r->base && r->d.fmt != 12u) c->whole = g_whole_is;   // whole_scan; a scan without the pass says nothing
+        if (c->whole) { rf &= ~PM4RT_ALIASED; c->flags &= ~PM4RT_ALIASED; }
         if (g_gvwide) {   // gv_wide: ALIASED as the latest game-size scan saw it (not sticky; small frames do not count
                           // once a game frame saw the candidate: memory is reused differently in menus / loading)
             int game = f->draws >= GVW_GAME_DRAWS, known = c->fdraws >= GVW_GAME_DRAWS;
@@ -3430,12 +3467,15 @@ static void mv_collect(const pm4_frame_t *f)
            (unsigned long long)c->base, c->d.fmt == 12u ? "16_16_16_16" : c->d.fmt == 11u ? "32_32" : "16_16", pm4_num_name(c->d.num), c->w, c->h, c->d.pitch,
            c->d.alloc_h, c->d.tile, c->tok ? "game" : "CB", c->cap.pitch, c->cap.tile, c->draws, c->zdraws, c->slots, c->flags, c->samp_ps,
            c->samp_cs, c->ord, c->seen, c->scan, c->score, g_gvwide && !c->wdraws ? " | writer unknown (T#-only)" : "",
-           g_gvwide && c->late ? " | sampled late" : "", c->taa == V4_TAA ? " | four-channel velocity" : g_taa_boost && c->taa ? (c->taa == 2u ? " | TAA velocity source" : " | TAA velocity") : "");
+           g_gvwide && c->late ? " | sampled late" : "", c->whole ? " | aliased before the temporal pass only" : c->taa == V4_TAA ? " | four-channel velocity" : g_taa_boost && c->taa ? (c->taa == 2u ? " | TAA velocity source" : " | TAA velocity") : "");
     }
 }
 
 // ---- gv_wide: IO thread (mvfg_pick when the standard gate found nothing, gv_mvfg_invalid of a wide target)
-static int mvc_rank(const mv_cand_t *c) { return 2 * c->score - (c->taa == V4_TAA); }   // below a 16_16 one of the same score
+// a candidate that was refused out of hand before scan_heavy: below every other one, whatever its score, and a trial that
+// ends nothing (v4_failed)
+static int mvc_weak(const mv_cand_t *c) { return c->taa == V4_TAA || c->whole; }
+static int mvc_rank(const mv_cand_t *c) { return mvc_weak(c) ? c->score - 100000 : c->score; }
 // a four-channel target seen before under another address: the decode proven there is tried first (and proven again)
 static int v4_known_first(uint32_t num, uint32_t w, uint32_t h, gvw_dec_t *o, int n, int max)
 {
@@ -3626,7 +3666,7 @@ static int mvw_all_banned_retry_tick(void)
     gvw_note("RETRY all banned: clearing bans after 60 s of real motion for one retry round\n");
     return 1;
 }
-// a four-channel candidate whose every decode failed: out of the list, and nothing else ends with it (no give-up, no ban in
+// a weak candidate (mvc_weak) whose every decode failed: out of the list, and nothing else ends with it (no give-up, no ban in
 // gvcache). After a static scene it may come back with the next scan
 static void v4_failed(int k, uint64_t now)
 {
@@ -3635,7 +3675,7 @@ static void v4_failed(int k, uint64_t now)
     int moved = mvw_mov_ok(base, &mov);
     for (uint32_t i = 1; i < 4u; i++) if (g_v4_dead[i].until < g_v4_dead[j].until) j = i;
     if (moved) { g_v4_dead[j].base = base; g_v4_dead[j].until = now + V4_DEAD_US; }
-    lg("GVW %010llx: every decode of the four-channel target failed (%u moving frames): %s\n", (unsigned long long)base, mov,
+    lg("GVW %010llx: every decode of the %s target failed (%u moving frames): %s\n", (unsigned long long)base, g_mvc[k].whole ? "once aliased" : "four-channel", mov,
        moved ? "not the vectors, set aside for 120 s" : "a static scene, the next scan may take it again");
     gvw_note("V4 DONE %010llx: every decode failed (%u moving frames)\n", (unsigned long long)base, mov);
     v4_forget(k);
@@ -3672,7 +3712,7 @@ static int mvfg_pick_wide(uint64_t now)
             if (mvw_dead(c->base)) { dead++; continue; }             // all its decodes failed (or pre-banned in gvcache)
             int bn = mvw_banned(c->base, now);
             if (bn) { banned++; paused += bn == 2; continue; }
-            if (c->wdraws || c->taa == V4_TAA) { if (b < 0 || mvc_rank(c) > mvc_rank(&g_mvc[b])) b = k; }
+            if (c->wdraws || mvc_weak(c)) { if (b < 0 || mvc_rank(c) > mvc_rank(&g_mvc[b])) b = k; }
             else if (u < 0 || c->score > g_mvc[u].score) u = k;
         }
         if (b < 0 && u < 0 && paused) {   // every candidate left is only paused: the next round
@@ -3691,7 +3731,7 @@ static int mvfg_pick_wide(uint64_t now)
         }
         // writer unknown: only when no candidate with a known writer scores >= 90, a new address at most every
         // GVW_UNK_GAP_US and GVW_UNK_MAX times per session (the next decode of the same address is not a new one)
-        if (u >= 0 && (b < 0 || (g_mvc[b].score < MVFG_MIN_SCORE && mvc_rank(&g_mvc[u]) > mvc_rank(&g_mvc[b])) ||
+        if (u >= 0 && (b < 0 || ((g_mvc[b].score < MVFG_MIN_SCORE || mvc_weak(&g_mvc[b])) && mvc_rank(&g_mvc[u]) > mvc_rank(&g_mvc[b])) ||
                        (g_taa_boost && g_mvc[u].taa && !g_mvc[b].taa))) {
             const mv_cand_t *x = &g_mvc[u];
             if (x->base == g_mvw_unk_addr) b = u;
@@ -3727,7 +3767,7 @@ static int mvfg_pick_wide(uint64_t now)
 #endif
         int hi = mvw_hyp(c->base);
         if (hi >= nh || nh < 1) {   // every decode failed the canvas check: ban only if tested on real motion
-            if (c->taa == V4_TAA) { v4_failed(b, now); continue; }
+            if (mvc_weak(c)) { v4_failed(b, now); continue; }
             uint32_t cmov = 0u;
             int mov_ok = nh < 1 || mvw_mov_ok(c->base, &cmov);
             mvw_ban(c->base, now);
@@ -3748,7 +3788,7 @@ static int mvfg_pick_wide(uint64_t now)
             int other = 0;   // another eligible candidate (known writer, or writer unknown with its own rules)?
             for (int k = 0; k < g_mvc_n && !other; k++) {
                 const mv_cand_t *o = &g_mvc[k];
-                if (o->base == c->base || o->taa == V4_TAA || mvw_dead(o->base)) continue;
+                if (o->base == c->base || mvc_weak(o) || mvw_dead(o->base)) continue;
                 int r = g_gvwide_ext ? gvw_eligible_ext(o->d.depth, o->d.fmt, o->d.num, o->w, o->h, o->flags, o->score, sw, sh, (int)o->taa)
                                      : gvw_eligible(o->d.depth, o->d.fmt, o->d.num, o->w, o->h, o->flags, o->score, sw, sh);
                 if (r == GVW_OK && !o->wdraws && !(g_taa_boost && o->taa)) r = gvw_unknown_ok(o->d.fmt, o->d.num, o->w, o->h, o->flags, (int)o->late, sw, sh);
@@ -3822,7 +3862,7 @@ static int mvw_other(uint64_t base, uint64_t now)
     scene_size(&sw, &sh);
     for (int k = 0; k < g_mvc_n; k++) {
         const mv_cand_t *o = &g_mvc[k];
-        if (o->base == base || o->taa == V4_TAA || mvw_dead(o->base) || mvw_banned(o->base, now) == 1) continue;
+        if (o->base == base || mvc_weak(o) || mvw_dead(o->base) || mvw_banned(o->base, now) == 1) continue;
         int r = g_gvwide_ext ? gvw_eligible_ext(o->d.depth, o->d.fmt, o->d.num, o->w, o->h, o->flags, o->score, sw, sh, (int)o->taa)
                              : gvw_eligible(o->d.depth, o->d.fmt, o->d.num, o->w, o->h, o->flags, o->score, sw, sh);
         if (r == GVW_OK && !o->wdraws && !(g_taa_boost && o->taa)) r = gvw_unknown_ok(o->d.fmt, o->d.num, o->w, o->h, o->flags, (int)o->late, sw, sh);
@@ -4431,10 +4471,27 @@ static void zero_slow_end(void)   // the search was slowed down for want of cand
     __atomic_store_n(&g_lock, 0u, __ATOMIC_RELEASE);
 }
 // ---- light walk (scan_heavy, see g_heavy) ----
+// Players' reports say with one line how often a scan of this session was cut short: at the 1st, 4th, 16th .. one
+static uint32_t g_cut[4], g_cut_all, g_light_ok, g_light_n;   // IO thread: structure changed, no progress, piece limit, another end; scans of game size; light walks
+static void cut_note(const pm4_frame_t *f)
+{
+    if (2u * f->draws < GVW_GAME_DRAWS) return;
+    g_cut_all++;
+    int r = g_scan_rs.result;
+    if (!f->abort && r <= 1) return;
+    g_cut[r == PM4_RS_CHANGED ? 0 : r == PM4_RS_STUCK ? 1 : r == PM4_RS_LIMIT ? 2 : 3]++;
+    uint32_t n = g_cut[0] + g_cut[1] + g_cut[2] + g_cut[3];
+    if ((n & (n - 1u)) || !(n & 0x55555555u)) return;
+    lg("GVS CUT: %u of %u scans did not reach the end of the frame (changed %u, no progress %u, limit %u, other %u; last: %u draws seen, abort %d at dw %u); "
+       "light walks %u, complete %u\n", n, g_cut_all, g_cut[0], g_cut[1], g_cut[2], g_cut[3], f->draws, f->abort, f->abort_at_dw, g_light_n, g_light_ok);
+    gvw_note("CUT %u of %u scans (changed %u, no progress %u, limit %u, other %u), light walks %u, complete %u\n", n, g_cut_all, g_cut[0], g_cut[1],
+             g_cut[2], g_cut[3], g_light_n, g_light_ok);
+}
 // after a normal scan: 1 = a light walk goes out in the pause before the next one
 static int light_want(void)
 {
     const pm4_frame_t *f = &g_scan;
+    cut_note(f);
     if (!g_heavy || g_scan_state || !g_mvsearch || !g_gvwide_fg || g_scan_only || g_cam_only_scan || g_scan_done || g_probe_idle || g_scan_blocked) return 0;
     if (g_mvw_gaveup || __atomic_load_n(&g_mv_done, __ATOMIC_RELAXED) || __atomic_load_n(&g_search_locked, __ATOMIC_RELAXED)) return 0;
     if (V.ok && !v4_trial()) return 0;
@@ -4442,7 +4499,7 @@ static int light_want(void)
         if (f->draws < GVW_GAME_DRAWS || f->tables_read < 200u) return 0;   // a small frame, or all of it was seen (seen_tbl holds 256 tables)
     } else if (2u * f->draws < GVW_GAME_DRAWS) return 0;                   // cut short: the part that was seen says less than the frame has
     int other = 0;                                                               // a candidate the normal scans have found
-    for (int k = 0; k < g_mvc_n; k++) other |= g_mvc[k].taa != V4_TAA;
+    for (int k = 0; k < g_mvc_n; k++) other |= !mvc_weak(&g_mvc[k]);
     if (other && !g_light_on) { g_light_miss = 0; return 0; }
     g_light_miss++;
     if (!g_light_on && gvc_has_v() && gvc_v_fmt() != 12u && g_light_miss < V4_CACHED) return 0;
@@ -4458,6 +4515,7 @@ static void light_done(void)
     pm4_frame_t *f = &g_scan;
     const pm4_resume_t *rs = &g_scan_rs;
     P.scans++;
+    g_light_n++; g_light_ok += !f->abort && rs->result <= 1;
     pm4_rank(f, g_dw, g_dh);
     lg("GVP light scan %u: %u dw, %u IBs, %u draws, %u dispatches, %u targets, %u pieces, walk %u us (tables %u: %u us), result %d, abort %d\n", P.scans,
        f->dwords, f->ibs, f->draws, f->dispatches, f->nrt, rs->pieces, f->us, f->tables_read, f->tables_us, rs->result, f->abort);

@@ -224,10 +224,11 @@ typedef struct {
 // that binds a two-channel velocity is the detector's above, one that binds two such G-buffer targets names neither. As
 // with every candidate this only says what goes to the canvas check; the check decides.
 #define PM4_V4_RT      16u    // four-channel FLOAT targets of G-buffer draws
-#define PM4_V4_WR      96u    // targets of at least half the display any draw wrote (more: nothing is claimed)
+#define PM4_V4_WR      160u   // targets any draw or DMA wrote (more: nothing is claimed)
 #define PM4_MAX_V4     4u
 #define PM4_V4_DRAWS   16u    // G-buffer draws that must have written the target
 typedef struct { uint64_t base; uint32_t draws; } pm4_v4_rt_t;
+typedef struct { uint64_t base, size; uint32_t kind, last; } pm4_wr_t;   // kind: format | number type << 8 | depth << 16, ~0u DMA; last: the last draw
 
 #define PM4_MAX_ZOP    32u
 #define PM4_MAX_CSCOPY 16u
@@ -372,7 +373,8 @@ typedef struct {
     // four-channel velocity (above). The pieces of one scan hand these on (pm4_v4_carry), so an event is judged against
     // every draw walked before it, also those of an earlier piece
     uint32_t v4_on, v4_nrt, v4_nwr, v4_wr_over, nv4;
-    pm4_v4_rt_t v4_rt[PM4_V4_RT]; uint64_t v4_wr[PM4_V4_WR]; pm4_taa_t v4[PM4_MAX_V4];
+    pm4_v4_rt_t v4_rt[PM4_V4_RT]; pm4_wr_t v4_wr[PM4_V4_WR]; pm4_taa_t v4[PM4_MAX_V4];
+    uint32_t v4_cur[9], v4_ncur;   // the entries of v4_wr bound now
     // ---- light walk (scan_heavy; pm4_resume_t.light): the whole frame, but descriptor tables only of dispatches and of
     // draws of 1..2 colour targets without depth, the events a velocity is read by. It resumes by the place in the chain of
     // linked buffers: rs_lpos / rs_ltot = dwords from the start of each level's list / of the whole list at the stop point.
@@ -494,6 +496,11 @@ int pm4_taa_finalize(pm4_frame_t *f);
 // record whose target goes to the canvas check (most events, then the latest; `skip` = 1 for an address to leave out) or -1
 void pm4_v4_carry(pm4_frame_t *cur, const pm4_frame_t *acc);
 int pm4_v4_pick(pm4_frame_t *f, int (*skip)(uint64_t base));
+// an ALIASED target a pass reads after `evd` draws of the frame: is it still whole at the end of the frame, when the canvas reads it? 1 = nothing
+// was written over it since, only before (its memory was used twice, and it came last); 0 = *by was written over it later: it could
+// only be used through a copy right behind that pass; -1 = not known (more targets than v4_wr holds). Writes of compute
+// shaders are in no command: as for every target the check of the canvas has the last word
+int pm4_whole(const pm4_frame_t *f, uint64_t base, uint64_t size, uint32_t fmt, uint32_t num, uint32_t evd, pm4_wr_t *by);
 const char *pm4_fmt_name(uint32_t depth, uint32_t fmt);
 const char *pm4_num_name(uint32_t num);
 int pm4_desc_eq(const pm4_desc_t *a, const pm4_desc_t *b);

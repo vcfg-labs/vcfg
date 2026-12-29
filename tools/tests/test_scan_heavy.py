@@ -11,6 +11,7 @@ A. pm4scan.c
    A2 the light walk ends DONE in a few pieces, no piece over the budget of today, the velocity found in every run; the list
       at the top, as a nested list beside another one, in the second submit call, as one buffer of 160k dwords
    A3 what looks alike is refused; a two-channel velocity in the event leaves it to the detector of before; a resolve draw
+   A7 a 16_16 velocity whose memory another target uses too: whole at the end only when nothing is written over it behind the pass
    A4 a frame of another kind at the resume: the scan starts over and ends
    A5 the switches off: the walk is the one of before, row by row and in its cost
    A6 broken copies of pm4scan.c, each caught by A2 / A3
@@ -20,6 +21,7 @@ B. gv.c, whole: probe_tick, the walk at the flip, the candidates, the pick (driv
    B3 a title with a 16_16 velocity: the log and the decisions with and without the file are the same
    (H4) a 16_16 candidate that comes later takes the trial from the four-channel one at once, the scans keep their pace
    (H5) every decode of the four-channel target fails: no give-up, no ban in gvcache, the search goes on
+   (H7, H8) ALIASED: overwritten behind the temporal pass = a line and no candidate, only before it = a candidate
    (H6) its address moves: the next light walk follows; the decode proven before is tried first
 C. the recorded frame itself, when VCFG_FRAME_DUMP names the folder that holds it
 """
@@ -118,6 +120,9 @@ static const char *kname[NKIND] = { "the frame", "two four-channel G-buffer targ
     "no depth in the event", "depth of another size", "one history", "histories smaller than the target", "written with two colour targets",
     "written without a depth test", "written by four draws", "a 16_16 velocity in the event", "read by a G-buffer draw only", "a resolve draw" };
 static int kind = 0, drift = 0;
+/* who else uses the memory of the 16_16 velocity, and when: before the G-buffer, behind the temporal pass, there a DMA, the velocity itself again */
+enum { O_NONE = 0, O_BEFORE, O_BEHIND, O_DMA, O_ITSELF, NOVER };
+static int over = 0;
 static uint32_t cnt(uint32_t n) { uint32_t k = drift ? n / (uint32_t)drift : 0u; return n - k + rnd(2u * k); }   /* n -+ 1 / drift */
 static void mat(uint32_t r) { uint32_t *t = table(); ts(t, MATT + ((uint64_t)ntb << 16), 10, 0, 1024, 1024); ts(t + 8, MATT + ((uint64_t)ntb << 16) + 0x8000, 10, 0, 1024, 1024); ud(r, t); }
 static void frame(void)
@@ -130,6 +135,8 @@ static void frame(void)
     n = cnt(1370); for (uint32_t i = 0; i < n; i++) { if (i % 3u == 0u) mat(0x0C); nop(44); draw(); }
     for (int i = 0; i < 40; i++) { mat(0x240); nop(60); disp(); }
     zb(Z0, 0, 0, 1920); mask(0xF); cb(0, COL, 12, 7); { uint32_t *t = table(); ts(t, Z0, 4, 7, 1920, 1080); ud(0x0C, t); } draw();
+    if (over) { uint32_t *q = table(); ts(q, VEL2, 5, 7, 1920, 1080); ud(0x240, q); disp();   /* the frame before is read here: the row is there before the overwrite */
+        zb(Z0, 0, 0, 1920); mask(0xF); cb(0, VEL2 + 0x100000, 10, 0); mat(0x0C); draw(); draw(); }
     /* the G-buffer */
     mask(kind == TWO_CT ? 0xF00Fu : 0xFFFFFF);
     cb(0, GB(0), 12, 4); cb(1, GB(1), 12, 4); cb(2, GB(2), 1, 4); cb(3, VEL4, 12, 7); cb(4, GB(4), kind == TWO_G ? 12 : 6, 7); cb(5, GB(5), 6, 7);
@@ -155,6 +162,9 @@ static void frame(void)
     mask(0xFF); cb(0, COL, 12, 7); cb(1, VEL4, 12, 7); zb(Z0, 1, 0, 1920);
     for (int i = 0; i < 7; i++) { mat(0x0C); nop(40); draw(); }
     if (kind == HIST_LATER) { zb(Z0, 0, 0, 1920); mask(0xF); cb(0, H0, 12, 7); mat(0x0C); draw(); }
+    if (over == O_BEHIND) { zb(Z0, 0, 0, 1920); mask(0xF); cb(0, VEL2 + 0x100000, 10, 0); mat(0x0C); draw(); }
+    if (over == O_ITSELF) { zb(Z0, 0, 0, 1920); mask(0xF); cb(0, VEL2, 5, 7); mat(0x0C); draw(); }
+    if (over == O_DMA) { uint64_t d = VEL2 + 0x200000; pkt(); lin[nlin++] = P3(0x50, 5); lin[nlin++] = 2u << 29; lin[nlin++] = 0; lin[nlin++] = 0; lin[nlin++] = (uint32_t)d; lin[nlin++] = (uint32_t)(d >> 32); lin[nlin++] = 0x40000u; }
     zb(Z0, 0, 0, 1920); mask(0xF); cb(0, UIT, 10, 0);
     { uint32_t *q = table(); ts(q, VEL4, 12, 7, 1920, 1080); ts(q + 8, Z0, 4, 7, 1920, 1080); ts(q + 16, H0, 12, 7, 1920, 1080); ud(0x0C, q); draw(); }   /* motion blur */
     n = cnt(90); for (uint32_t i = 0; i < n; i++) { nop(30); draw(); }
@@ -289,6 +299,28 @@ int main(int argc, char **argv)
         ASSERT(!bad);
         return 0;
     }
+    if (!strcmp(part, "A7")) {
+        static const int want[NOVER] = { 1, 1, 0, 0, 1 };
+        static const char *on[NOVER] = { "nobody", "a target before the G-buffer", "a target behind the temporal pass", "a DMA behind it", "the velocity itself behind it" };
+        kind = WITH_2CH;
+        for (over = 0; over < NOVER; over++) {
+            int yes[2] = { 0, 0 }, alias = 0;
+            for (int i = 0; i < 6; i++) {
+                sd = 31u * (uint32_t)i + 7u;
+                for (int whole = 0; whole < 2; whole++) {   /* in pieces, and one walk of everything */
+                    if (whole) { memset(&ACC, 0, sizeof(ACC)); ACC.taa_on = ACC.v4_on = 1; walk(&ACC, 0, TOP, 0); }
+                    else { run_t r = scan(1, TOP, 0); ASSERT(r.res == PM4_RS_DONE); }
+                    int b = pm4_taa_finalize(&ACC); ASSERT(b >= 0 && ACC.taa[b].vel == VEL2);
+                    yes[whole] += pm4_whole(&ACC, VEL2, 1920ull * 1080u * 4u, 5, 7, ACC.taa[b].ev_d, NULL) == 1;
+                    for (uint32_t k = 0; !whole && k < ACC.nrt; k++) if (ACC.rt[k].base == VEL2 && ACC.rt[k].d.fmt == 5u) alias += (ACC.rt[k].flags & PM4RT_ALIASED) != 0;
+                }
+            }
+            printf("A7 the memory of the 16_16 velocity is also used by %s: whole at the end in %d and %d of 6 (ALIASED in %d)\n", on[over], yes[0], yes[1], alias);
+            bad += yes[0] != 6 * want[over] || yes[1] != 6 * want[over];
+        }
+        ASSERT(!bad);
+        return 0;
+    }
     if (!strcmp(part, "A4")) {
         run_t r = scan(1, TOP, 1);
         printf("A4 a menu frame in the middle: result %d, %u pieces, %u restarts, found %d\n", r.res, r.pieces, r.restarts, r.best >= 0);
@@ -326,6 +358,9 @@ BROKEN = [
     ("histories of any size", "|| x->w < v->w || x->h < v->h ||", "||", "A3"),
     ("depth of any size", "== TAA_DEPTH && f->taa_ev[i].w == v->w && f->taa_ev[i].h == v->h", "== TAA_DEPTH", "A3"),
     ("the first of two targets", "if (vi >= 0) return;  ", "if (vi >= 0) continue;", "A3"),
+    ("an overwrite behind the pass is not seen", "if (w->last <= evd ||", "if (w->last <= evd + 100000u ||", "A7"),
+    ("any overwrite counts", "if (w->last <= evd ||", "if (", "A7"),
+    ("a DMA is no write", "v4_wrote(f, dst, nbytes, ~0u);", "(void)0;", "A7"),
     ("one draw is enough", "t->draws >= PM4_V4_DRAWS", "t->draws >= 1u", "A3"),
 ]
 
@@ -425,6 +460,16 @@ int main(int argc, char **argv)
         printf("H6 at the new address after %.2f s\n", (double)(g_now - t0) / 1e6);
         ASSERT(V.ok && V.addr == h_vel && V.hyp == 0 && !strcmp(V.dec.name, "uv") && V.nhyp >= 11 && g_mvc_n == 1);
         gv_mvfg_invalid_gen(V.gen); h_run(1, 0); ASSERT(!strcmp(V.dec.name, "px"));
+    } else if (!strcmp(only, "H7") || !strcmp(only, "H8")) {   /* a 16_16 velocity whose memory another target used before / behind the pass */
+        h_start(NULL);
+        h_kind = WITH_2CH; h_over = only[1] == '7' ? O_BEHIND : O_DMA;
+        h_run(300, 0);
+        ASSERT(!V.ok && !g_mvw_gaveup && strstr(g_log, "needs a copy right behind that pass, not taken") && (strstr(g_log, "a DMA to") != NULL) == (only[1] == '8'));
+        log_clear();
+        h_over = O_BEFORE; h_run(600, 1);
+        ASSERT(V.ok && V.addr == VEL2 && V.d.fmt == 5u);
+        int whole = 0; for (int k = 0; k < g_mvc_n; k++) whole |= g_mvc[k].base == VEL2 && g_mvc[k].whole;
+        ASSERT(whole && v4_trial());
     }
     h_say(only);
     return 0;
@@ -452,7 +497,7 @@ def part_b() -> None:
         gen = gen[:i] + ("static uint32_t sd = 1;\n" + gen[gen.index(cut_out[1]):] if cut_out[1] else "")
     gen = gen.replace("#define VEL4   GB(3)", "#define VEL4   h_vel").replace("cb(0, GB(0)", "cb(0, GB(0)")
     for w in ("lin", "nlin", "pk", "npk", "arena", "top", "side", "tb", "ntb", "sd", "rnd", "pkt", "ctx", "nop", "ud", "draw", "disp", "cb", "mask", "zb",
-              "table", "ts", "kname", "kind", "drift", "cnt", "mat", "frame", "nbuf", "lead", "call2", "ib", "cut", "sname"):
+              "table", "ts", "kname", "kind", "drift", "over", "cnt", "mat", "frame", "nbuf", "lead", "call2", "ib", "cut", "sname"):
         gen = re.sub(rf"\b{w}\b(?!\")", f"h_{w}", gen)
     main_c = taa.GV_MAIN[:taa.GV_MAIN.index("static void scans(")] + B_C.replace("/*FRAME*/", gen)
     sm.DRIVER_C = plain.replace(hook, hook + '\n    if (g_heavy_txt) fs_set(GV_DIR "/scan_heavy", g_heavy_txt);').replace(
@@ -462,7 +507,7 @@ def part_b() -> None:
         drv = taa.gv_driver(ROOT, True, sm, "gv_heavy")
     finally:
         taa.GV_MAIN = keep
-    for sub in ("H1", "H2", "H4", "H5", "H6"):
+    for sub in ("H1", "H2", "H4", "H5", "H6", "H7", "H8"):
         out = taa.gv_run(drv, sub)
         dec, log = taa.split(out, sub)
         print("B " + dec[7:])
@@ -470,7 +515,10 @@ def part_b() -> None:
             if x.startswith(sub + " "):
                 print("    " + x)
         text = "\n".join(log)
-        if sub == "H2":
+        assert "GVS CUT: " in text or sub in ("H7", "H8"), f"{sub}: nothing says that scans were cut"
+        if sub in ("H7", "H8"):
+            assert "whole at the end of the frame, a candidate" in text and "aliased before the temporal pass only" in text, sub
+        elif sub == "H2":
             assert "GVP light scan" not in text and "16_16_16_16 FLOAT 1920x1080 hist" not in text
         else:
             for want in ("GVS the scan does not get through this frame", "GVP light scan", "16_16_16_16 FLOAT 1920x1080 hist=", "| four-channel velocity"):
@@ -599,7 +647,7 @@ def good(r: subprocess.CompletedProcess) -> str:
 
 def part_a() -> None:
     bc = build("pm4", A_C, [SRC])
-    for p in ("A1", "A2", "A3", "A4", "A5"):
+    for p in ("A1", "A2", "A3", "A7", "A4", "A5"):
         print(good(run(bc, p)), end="")
     text = (SRC / "pm4scan.c").read_text(encoding="utf-8")
     for i, (what, old, new, part) in enumerate(BROKEN):
