@@ -7,6 +7,8 @@ canvas as measured in CUSA08609 (console 2026-12-29): the net 6.0 ms, the lighte
  - it goes back to the net when the game has room for it, and not to and fro: the pause of the probe doubles to 4 minutes
  - with game vectors, or with no memory for these passes, the step goes to tier 1
  - a game that has the room, one that is late by itself, one that loses a few frames a second: as without the rule
+ - from the passes of FG mode Performance, chosen by the player or by this rule, no step goes to tier 1, which takes longer: under 25 frames of its own the
+   game is left alone, and asked again; where tier 1 was measured as the shorter one it is the step
  - not switched on: the same tiers and the same log line for line as without the rule in the code
 Broken copies fail.
 """
@@ -25,18 +27,18 @@ import test_gov_picture as P  # noqa: E402
 
 MAIN = r"""
     #define VB 16683u
-    static uint32_t downs, probes, ups; static uint64_t slow, all, net_t, none_t; static uint32_t own; static uint64_t hash;
+    static uint32_t downs, probes, ups; static uint64_t slow, all, net_t, none_t; static uint32_t own, lite_c = 3600u; static uint64_t hash, lite_t;
     #define NOISE(n) (int32_t)((rnd = rnd * 1103515245u + 12345u) >> 16 & 0x7fffu) % (2 * (n) + 1) - (n)
     /* one frame of the game: own GPU time, our canvas, the next refresh */
     #define FRAME(gpu_us) do { \
-        uint32_t q = cv_gov_tier, c = q == 3u ? 0u : cv_c236_low == 1 && q == 0u && cv_gov_route_id == 0u ? 2800u : q ? 3600u : 6000u; \
+        uint32_t q = cv_gov_tier, c = q == 3u ? 0u : cv_c236_frame_ok() && q == 0u && cv_gov_route_id == 0u ? 2800u : q ? lite_c : 6000u; \
         uint32_t w = (uint32_t)((int32_t)(gpu_us) + (int32_t)c + NOISE(250)), n = (w + VB - 1u) / VB, d = (n < 2u ? 2u : n) * VB + NOISE(120); \
-        log_clear(); sim_now += d; all += d; if (d > 45000u) slow += d; if (c == 6000u) net_t += d; if (!c) none_t += d; \
+        log_clear(); sim_now += d; all += d; if (d > 45000u) slow += d; if (c == 6000u) net_t += d; if (!c) none_t += d; if (q == 1u) lite_t += d; \
         cv_gov_sample(sim_now, d, c, 10u); \
         downs += seen("in one step"); probes += seen("the net is probed"); ups += seen("probe of the net") && seen("kept"); \
         hash = (hash ^ (d + 7u * cv_gov_tier)) * 1099511628211ull; } while (0)
-    #define RUN(s, gpu_us) do { uint64_t e_ = sim_now + (uint64_t)(s) * 1000000ull; downs = probes = ups = 0u; slow = all = net_t = none_t = 0ull; while (sim_now < e_) FRAME(gpu_us); } while (0)
-    #define NEW(route) do { fresh(1u, route, 0u); cv_gov_vb_us = VB; cv_gov_pair_slots = 2u; cv_gov_step_file = 1; cv_c236_user_off = 1; g_cv_c236_oom = 0; rnd = 7919u; } while (0)
+    #define RUN(s, gpu_us) do { uint64_t e_ = sim_now + (uint64_t)(s) * 1000000ull; downs = probes = ups = 0u; slow = all = net_t = none_t = lite_t = 0ull; while (sim_now < e_) FRAME(gpu_us); } while (0)
+    #define NEW(route) do { fresh(1u, route, 0u); cv_gov_vb_us = VB; cv_gov_pair_slots = 2u; cv_gov_step_file = 1; cv_c236_user_off = 1; g_cv_c236_oom = 0; rnd = 7919u; lite_c = 3600u; cv_gov_way_us[0] = 2900u; cv_gov_way_us[1] = 3600u; cv_gov_way_seen[0] = cv_gov_way_seen[1] = 0u; } while (0)
     (void)own; (void)hash;
 
     NEW(0u); RUN(8, 28500); ASSERT(downs == 1u && cv_c236_low == 1 && cv_gov_tier == CV_GOV_FULL && g_cv_c236 != 0);
@@ -65,7 +67,17 @@ MAIN = r"""
     /* vectors: there tier 1 is the way down; and where the other passes get no memory */
     NEW(1u); RUN(8, 28500); ASSERT(downs == 1u && !cv_c236_low && cv_gov_tier == CV_GOV_LITE); RUN(600, 28500); printf("vectors, 10 minutes: %.1f s at 20\n", slow / 1e6); ASSERT(slow < 12000000ull);
     NEW(0u); g_cv_c236_oom = 1; RUN(8, 28500); ASSERT(downs == 1u && !cv_c236_low && cv_gov_tier == CV_GOV_LITE); g_cv_c236_oom = 0;
-    /* the player has FG mode Performance already: the governor as it is */
+    NEW(0u); RUN(8, 28500); ASSERT(cv_c236_low == 1); g_cv_c236_oom = 1; RUN(2, 28500); ASSERT(!cv_c236_low && cv_gov_tier == CV_GOV_LITE); g_cv_c236_oom = 0;
+    /* the Performance passes do not fit either: 31 ms of the game's own */
+    for (int mine = 0; mine < 2; mine++) {
+        NEW(0u); cv_c236_user_off = !mine; RUN(20, 31200);
+        printf("%s, 31.2 ms: tier %u after 20 s, %.1f s at 20, tier 1 for %.1f s\n", mine ? "FG mode Performance" : "from the net", cv_gov_tier, slow / 1e6, lite_t / 1e6);
+        ASSERT(!lite_t && cv_gov_tier == CV_GOV_OFF);
+        RUN(600, 31200); printf("... 10 minutes: %.1f s at 20\n", slow / 1e6); ASSERT(!lite_t && slow < 30000000ull);
+        RUN(300, 29000); ASSERT(cv_gov_tier == CV_GOV_FULL && (mine || cv_c236_low == 1) && !lite_t);     /* room again: the passes are back */
+    }
+    /* tier 1 measured as the shorter one: then it is the way down */
+    NEW(0u); lite_c = 2000u; cv_gov_way_us[1] = 2000u; cv_gov_way_seen[1] = 1u; RUN(8, 30500); ASSERT(downs == 1u && !cv_c236_low && cv_gov_tier == CV_GOV_LITE);
     /* another setting, FG off and on: forgotten */
     NEW(0u); RUN(8, 28500); ASSERT(cv_c236_low == 1); cv_gov_reset(); ASSERT(!cv_c236_low && !cv_gov_step_n);
     /* only in x2 at 60 Hz */
@@ -98,6 +110,8 @@ def run() -> subprocess.CompletedProcess:
 
 
 BROKEN = [
+    ("a step to what takes longer", "    if (cv_gov_236_least()) return CV_GOV_FULL;\n", ""),
+    ("by number, not by time", "cv_gov_c236_route() && cv_gov_way_us[0] <= cv_gov_way_us[1];", "cv_gov_c236_route() && cv_gov_way_us[0] > cv_gov_way_us[1];"),
     ("the first probe at once", "cv_gov_step_ok < CV_GOV_STEP_US << cv_gov_step_bo", "cv_gov_step_ok < 1u"),
     ("the pause never grows", "if (back) { cv_gov_tier = CV_GOV_FULL; if (cv_gov_step_bo < 3u) cv_gov_step_bo++; }", "if (back) cv_gov_tier = CV_GOV_FULL;"),
     ("a game late by itself counts", "return alone < felt && cv_gov_harm(", "return cv_gov_harm("),
@@ -131,7 +145,7 @@ def main() -> None:
             assert build(live.replace(x, y)).returncode or name == "never", f"a broken copy passes: {name}"
         # nothing of the rule in the code: the scenes by chance alone
         i, j = live.index(CALL), live.index("        if (cv_gov_step_here(vb_cls, nm_gov) && mt == t_nat")
-        k = live.index("        }\n", j) + 10
+        k = live.index("            cv_gov_step_off(now, cv_gov_before, t_nat)) return;\n", j) + len("            cv_gov_step_off(now, cv_gov_before, t_nat)) return;\n")
         bare = live[:j] + live[k:]
         bare = bare[:i] + bare[i + len(CALL):]
         T.C_BODY = body[:a] + P.HELP + body[a:b] + MAIN[:MAIN.index("    NEW(0u); RUN(8, 28500); ASSERT(downs == 1u && cv_c236_low == 1 && cv_gov_tier")] + MAIN[MAIN.index("    /* switched off: scenes"):]
