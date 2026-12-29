@@ -6,7 +6,8 @@
 ; velocity's bits are copied as they are (the canvas reads them through a T# of the game's number format and decodes them as ever).
 ; Outside: the bits that decode to no motion, and the farthest depth.
 ; table: +0x00 T# depth, +0x20 T# velocity as UINT, +0x40 V# depth out (4 B), +0x50 V# velocity out (4 B), +0x60 rectangle {x0, y0, 1 / w, 1 / h},
-; +0x70 {bit 0 depth is there, bit 1 reversed Z; the bits of no motion; far depth; 0}, +0x80 S#, +0x90 depth size {w, h}, velocity size {w, h}
+; +0x70 {bit 0 depth is there, bit 1 reversed Z; the bits of no motion; far depth; 0}, +0x80 S#, +0x90 depth size {w, h}, velocity size {w, h},
+; +0xA0 {1 / w, 1 / h} of the depth
 target triple = "amdgcn--"
 declare <4 x i32> @llvm.amdgcn.image.load.2d.v4i32.i32(i32 immarg, i32, i32, <8 x i32>, i32 immarg, i32 immarg)
 declare <4 x float> @llvm.amdgcn.image.gather4.lz.2d.v4f32.f32(i32 immarg, float, float, <8 x i32>, <4 x i32>, i1 immarg, i32 immarg, i32 immarg)
@@ -41,6 +42,10 @@ entry:
   %sm = load <4 x i32>, ptr addrspace(4) %p6, align 16, !invariant.load !0
   %p7 = getelementptr i8, ptr addrspace(4) %tbl, i64 144
   %dm = load <4 x float>, ptr addrspace(4) %p7, align 16, !invariant.load !0
+  %p8 = getelementptr i8, ptr addrspace(4) %tbl, i64 160
+  %rd = load <2 x float>, ptr addrspace(4) %p8, align 16, !invariant.load !0
+  %rzw = extractelement <2 x float> %rd, i32 0
+  %rzh = extractelement <2 x float> %rd, i32 1
   %f0 = extractelement <4 x i32> %fl, i32 0
   %none = extractelement <4 x i32> %fl, i32 1
   %far = extractelement <4 x i32> %fl, i32 2
@@ -126,8 +131,6 @@ deep:
   %cy0 = fadd float %jc, 0.5
   %cx = fadd float %fx, %cx0
   %cy = fadd float %fy, %cy0
-  %rzw = fdiv arcp afn float 1.0, %zw
-  %rzh = fdiv arcp afn float 1.0, %zh
   %ud = fmul float %cx, %rzw
   %vd = fmul float %cy, %rzh
   %zi = bitcast float %zc to i32

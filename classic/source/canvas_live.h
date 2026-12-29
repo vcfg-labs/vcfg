@@ -5563,6 +5563,7 @@ static uint32_t canvas_build_locked(uint32_t **out, uint64_t B, const uint64_t *
             const uint32_t s2 = (j ? rt[10] : zt[2]);
             const float wh[2] = { (float)((s2 & 16383u) + 1u), (float)(((s2 >> 14) & 16383u) + 1u) };
             memcpy(rt + 36 + 2 * j, wh, 8u);
+            if (!j) { const float i[2] = { 1.f / wh[0], 1.f / wh[1] }; memcpy(rt + 40, i, 8u); }
         }
         *p++ = PKT3(0x76, 3, 1); *p++ = 0x240; *p++ = (uint32_t)ra; *p++ = (uint32_t)(ra >> 32);
         *p++ = PKT3(0x76, 3, 1); *p++ = 0x20C; *p++ = (uint32_t)(rc >> 8); *p++ = (uint32_t)(rc >> 40);

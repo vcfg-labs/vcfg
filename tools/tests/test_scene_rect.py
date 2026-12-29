@@ -146,7 +146,7 @@ static void rin(float x, float y, float w, float h, int zread, int rev, uint32_t
 {
     memset(tab, 0, sizeof(tab)); tab[0] = 0; tab[8] = 1; tab[16] = 0; tab[20] = 1;
     tf(24, x); tf(25, y); tf(26, 1.f / w); tf(27, 1.f / h); tab[28] = (uint32_t)(zread | rev << 1); tab[29] = none; tf(30, rev ? 0.f : 1.f);
-    tf(36, (float)im[0].w); tf(37, (float)im[0].h); tf(38, (float)im[1].w); tf(39, (float)im[1].h);
+    tf(36, (float)im[0].w); tf(37, (float)im[0].h); tf(38, (float)im[1].w); tf(39, (float)im[1].h); tf(40, 1.f / (float)im[0].w); tf(41, 1.f / (float)im[0].h);
     for (int gy = 0; gy < 68; gy++) for (int gx = 0; gx < 120; gx++) for (int i = 0; i < 64; i++) rin8_main(tab, gx, gy, i);
 }
 static uint16_t *vel; static float *z, *A, *B, *M;

@@ -1014,6 +1014,7 @@ static void gvw_note_put(const char *s)
         int gvw_k_ = snprintf(gvw_b_, sizeof(gvw_b_), "%9.2f ", (double)sceKernelGetProcessTime() / 1e6); \
         if (gvw_k_ < 0 || gvw_k_ >= (int)sizeof(gvw_b_)) gvw_k_ = 0; \
         snprintf(gvw_b_ + gvw_k_, sizeof(gvw_b_) - (size_t)gvw_k_, __VA_ARGS__); gvw_note_put(gvw_b_); } while (0)
+static char g_mvw_name[sizeof(((gvw_dec_t *)0)->name)];    // submit thread: the name of that decode
 static int g_mvw_cur = 0; static float g_mvw_dec[4];     // submit thread: the last gv_mvfg_target was a wide one
 // measured decode per title: value in display pixels times `scale` = displacement current -> previous (B -> A)
 typedef struct { const char *title; float scale; const char *note; } mv_profile_t;
@@ -3651,7 +3652,6 @@ static int gvf_hyps(uint64_t base, gvw_dec_t *h, int nh, int max)
 // the old decode's checks
 static volatile uint32_t g_mvinv_req = 0;
 static int g_mvinv_apply = 0;            // IO thread: gv_mvfg_invalid runs the drop itself
-static char g_mvw_name[sizeof(((gvw_dec_t *)0)->name)];   // submit thread: that decode's name
 static int g_mvw_strict = 0;             // submit thread: the last wide target's decode is a px scale (px*2, px/2): 1; weak: 2
 void gv_mvfg_invalid(void);
 static void mvinv_tick(void)
@@ -6227,7 +6227,7 @@ int gv_scene_rect(float r[4], uint32_t *ser)
 {
     const int st = __atomic_load_n(&g_sr.st, __ATOMIC_ACQUIRE);
     const uint32_t s = g_sr.ser, xy = g_sr.xy, wh = g_sr.wh;
-    if (st == SR_NONE || !wh) return 0;
+    if (st == SR_NONE || !wh || g_dw != 1920u || g_dh != 1080u) return 0;   // the canvas works at that size
     if (st == SR_MOVES) return -1;
     r[0] = (float)(xy >> 16); r[1] = (float)(xy & 0xFFFFu); r[2] = (float)(wh >> 16); r[3] = (float)(wh & 0xFFFFu);
     *ser = s;
