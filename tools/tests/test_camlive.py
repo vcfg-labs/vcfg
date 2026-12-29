@@ -1133,6 +1133,8 @@ def part_m() -> None:
     snip = gv[gv.index("    if ((uint32_t)g_mvc_n > g_sum_cmax) g_sum_cmax = (uint32_t)g_mvc_n;"):
               gv.index("    if (g_gvwide) mvw_scan_log(f);")]
     z_snip = new_z_block(gv)
+    zend = gv[gv.index("static void zero_slow_end(void)"):]
+    zend = zend[:zend.index("\n}\n") + 3]
     i0 = gv.index("\nstatic void gvs_tick(uint64_t now)\n") + 1
     tick_head = gv[i0:gv.index("    const char *why = NULL;", i0)] + "}\n"
     code = INC + '#include "pm4scan.h"\n' + f"""
@@ -1182,7 +1184,7 @@ static int z_noise(uint64_t a) {{ (void)a; return 0; }}
 static void z_noise_leave(uint64_t a) {{ (void)a; }}
 static uint32_t z_write_begin(void) {{ return ++Z.gen; }}
 static void z_write_end(uint32_t g) {{ Z.gen = g + 1u; }}
-static void step_scan(pm4_frame_t *f)
+{zend}static void step_scan(pm4_frame_t *f)
 {{
 {snip}
 }}
