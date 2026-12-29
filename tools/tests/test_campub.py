@@ -339,7 +339,9 @@ def part_e() -> None:
     up = mc.index('LOG_DIR "/late60-%s.strike", g_title_id);   // late60 crash guard: a new version retries')
     assert 0 < mc.index('LOG_DIR "/camvec-%s.strike", g_title_id);   // CAMPUB crash guard') - up < 200, 'deleted by a new version'
     assert 'vstrike_write("camvec", g_camvec_leftover + 1)' in mc and 'int struck = left >= 2;' in mc
-    assert mc.count("camvec_note_good_fg_frame();") == 2 and mc.count("late60_note_good_fg_frame();") == 2
+    assert mc.count("camvec_note_good_fg_frame();") == 3 and mc.count("late60_note_good_fg_frame();") == 3
+    pace = mc[mc.index("static void free60_pace("):]   # both flip paths, and a frame that only keeps the canvas going
+    assert "if (!g_f60.m) { late60_note_good_fg_frame(); camvec_note_good_fg_frame(); }" in pace[:pace.index("\n}")]
     # nothing at plugin load in a public build: gv_campub_set only stores and logs
     st = T.cut(cc, "void gv_campub_set(")
     for bad in ("camprod_prealloc", "g_gv_dm_only", "g_camrun", "arm(", "g_zfg"):

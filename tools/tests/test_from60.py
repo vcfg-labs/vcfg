@@ -15,15 +15,18 @@ No memory for the second buffer, so pairs:
  8. at 120 Hz, under Force FG or a lock and for a game that asks VideoOut for 30 nothing changes
 With it, the free way:
  9. play at 44 and at 51 keeps its own frames after 8 s, not one pair before; at 54 nothing is set up at all
-10. a game of 60 is never held at 30, whatever its scenes do, and is left alone again
-11. it has to pay: a game with two buffers or an averaged clock goes on alone from 48 on
-12. the buffer goes back to the game: pairs under 48, a native 60 over it; generation switched off and on by the player
-13. the crash mark: away while the game is left alone, back with the first generated frames
+10. a game of 60 is never held at 30, whatever its scenes do, and is left alone again. Also one near its GPU limit, which makes 51 with a canvas in every frame, and one with
+    two buffers, whose gaps stay open; the real governor beside it (canvas_live.h cv_gov_sample), whose own window without FG does not tell
+11. it has to pay: a game with two buffers or an averaged clock goes on alone from 45 on
+12. the buffer goes back to the game: pairs under 45, a native 60 over it; generation switched off and on by the player
+13. the crash marks of the late start and of the camera path: away while the game is left alone, back with the first generated frames
 14. a true 60 that has the canvas set up is not asked for a second buffer
 Broken copies of the rules fail.
 """
 import pathlib
 import re
+import shutil
+import subprocess
 import sys
 import tempfile
 
@@ -35,14 +38,15 @@ ROOT = HERE.parents[1]
 MAIN = (ROOT / "classic" / "source" / "main.c").read_text(encoding="utf-8").replace("\r\n", "\n")
 
 LOOP = r"""
-static int g_wins, g_pair_wins, g_true60_held, g_free_wins, t_ml, t_avg, t_two, t_ml_left, t_on, t_room, t_row;
+static int g_wins, g_pair_wins, g_true60_held, g_free_wins, t_ml, t_avg, t_two, t_near, t_ml_left, t_on, t_room, t_row;
 static uint32_t g_prev10, g_real_sum;
 static int pairs(void) { return g_inject_on == 8 && g_mbuf_state == 1 && !g_fg_off && !native60_blocks_fg() && !g_fg60_hold; }
 /* the game's frames x 10 under the free way: a game held by its GPU with a canvas of 5.7 ms (cadence rig) */
 static uint32_t way(uint32_t own)
 {
     static const uint32_t at[][2] = { { 0, 0 }, { 330, 300 }, { 400, 336 }, { 440, 373 }, { 480, 416 }, { 520, 451 }, { 570, 452 }, { 595, 595 }, { 9999, 9999 } };
-    if (t_two && own < 590u) return own * 68u / 100u;
+    if (t_two && (own < 590u || t_near)) return own * 68u / 100u;
+    if (t_near && own >= 520u) return own < 585u ? 452u : 511u;               /* GPU 16 ms */
     for (int i = 1; ; i++) if (own <= at[i][0]) return at[i - 1][1] + (own - at[i - 1][0]) * (at[i][1] - at[i - 1][1]) / (at[i][0] - at[i - 1][0]);
 }
 /* f60_regime as far as the windows see it: under 34 fps there is no room for it, a second with room behind that and it runs; an engine with an averaged clock is found out after 4 s,
@@ -83,15 +87,16 @@ static void start_at(int file, int classic, int ml, uint32_t menu)
 {
     vfs_clear(); vfs_set(LOG_DIR "/config-CUSA34386.ini", "framegen=1 fps_lock=60");
     reset_session("CUSA34386", 0x80000000u, 10u, 0x10000000ull, classic);
-    static cls60_t zero; g_c60 = zero; static Free60 f; g_f60 = f; static F60Rest r; g_f60_rest = r; static Fr60Pay p; t_pay = p; t_costs = t_ask = 0; t_fails = 0u;
+    static cls60_t zero; g_c60 = zero; static Free60 f; g_f60 = f; static F60Rest r; g_f60_rest = r; static Fr60Pay p; t_pay = p; static Fr60Again ag; t_again = ag; t_cam = g_camvec_strike_armed = 0; t_costs = t_ask = 0; t_fails = 0u;
     g_from60 = file; g_cls60 = 0; g_cls60_native = 0; g_fg60_hold = 0; g_fg60_left = 0; g_prev10 = 0; g_wins = g_pair_wins = g_true60_held = g_free_wins = 0; g_cpu_ema_us = 9000u; g_real_sum = 0u;
-    g_fr60_wait = g_fr60_none = g_ml_row = t_room = t_row = t_owed = t_was = t_avg = t_two = g_submit_free = 0; g_nmid = 1; t_ml = ml; g_f60_gens = 0u; g_forcefg_seen = 0u; t_lock = 60;
+    g_fr60_wait = g_fr60_none = g_ml_row = t_room = t_row = t_owed = t_was = t_avg = t_two = t_near = g_submit_free = 0; g_nmid = 1; t_ml = ml; g_f60_gens = 0u; g_forcefg_seen = 0u; t_lock = 60;
     g_cls_auto = classic; g_menu_open = 0; g_out_hz = 60; g_cfg.target_hz = 0; g_forced = 0; g_late60_strike_armed = 0; g_late60_30_wins = 0; g_late60_last_alloc_us = 0;
     for (int i = 0; i < 4; i++) { g_flips = 60u + 15u * i; __atomic_store_n(&g_osd_real_fps_x10, menu, __ATOMIC_RELEASE); real_window(g_flips, menu, menu); }
     g_prev10 = menu; g_flips = 120; sim_gnm_flip_hook(1u);
 }
 static void start(int file, int classic) { start_at(file, classic, 0, 599u); ASSERT(g_detected_60fps && !pairs() && (classic || g_inject_on == 0)); }
 static void start2(void) { start_at(1, 0, 1, 599u); ASSERT(g_detected_60fps && !pairs() && g_inject_on == 0); }
+static int cam_mark(void) { return vfs_find(LOG_DIR "/camvec-CUSA34386.strike") != NULL; }
 static int strike(void) { return vfs_find(LOG_DIR "/late60-CUSA34386.strike") != NULL; }
 @MORE@
 int main(void)
@@ -105,7 +110,7 @@ int main(void)
     /* 2 */
     start(1, 0); for (int i = 0; i < 200; i++) { play(20, 599u); play(6, i & 1 ? 420u : 80u); play(1, 1200u); } ASSERT(!g_pair_wins && g_inject_on == 0);
     /* 3 */
-    for (int f = 0; f < 2; f++) for (int heavy = 330; heavy <= 450; heavy += 120) {
+    for (int f = 0; f < 2; f++) for (int heavy = 330; heavy <= 440; heavy += 110) {
         start(f, 0); play(30, 599u); play(20, heavy); play(600, 599u);
         printf("3 a scene of 20 s at %d.0, then 10 minutes at 60, file %d: %d s of the 60 held at 30\n", heavy / 10, f, g_true60_held / 2);
         if (f) ASSERT(g_pair_wins && !pairs() && g_detected_60fps && g_true60_held <= 2 * 60 && !strike());
@@ -136,8 +141,8 @@ int main(void)
     printf("5 an hour at a limiter of 30: %d\n", off); ASSERT(off > 4 && off <= 24);
     start(1, 0); g_cpu_ema_us = 33000u; play(600, 300u); ASSERT(g_wins - g_pair_wins <= 18);      /* a limiter of 30 inside the frame: never asked */
     /* 6 */
-    start(1, 0); play(11, 320u); ASSERT(pairs()); play(120, 599u); ASSERT(!pairs() && g_fg60_left); int p0 = g_pair_wins; play(7, 460u); ASSERT(g_pair_wins == p0); play(3, 460u); ASSERT(pairs());
-    for (int f = 0; f < 2; f++) { start(f, 1); play(10, 599u); play(60, 450u); ASSERT((g_pair_wins > 0) == f); play(200, 599u); ASSERT(pairs() == 0); }
+    start(1, 0); play(11, 320u); ASSERT(pairs()); play(120, 599u); ASSERT(!pairs() && g_fg60_left); int p0 = g_pair_wins; play(7, 440u); ASSERT(g_pair_wins == p0); play(3, 440u); ASSERT(pairs());
+    for (int f = 0; f < 2; f++) { start(f, 1); play(10, 599u); play(60, 440u); ASSERT((g_pair_wins > 0) == f); play(200, 599u); ASSERT(pairs() == 0); }
     start(0, 1); play(20, 330u); ASSERT(pairs());                                                 /* under 40 as ever */
     /* 7 */
     start(1, 0); play(9, 440u); ASSERT(strike()); while (!g_detected_60fps && g_wins < 60) window(599u); ASSERT(g_detected_60fps && !strike() && !g_late60_strike_armed && g_pair_wins < 40);
@@ -159,8 +164,12 @@ int main(void)
         start2(); play(30, 599u); play(20, heavy); play(3, 599u); ASSERT(!pairs() && free60_rests()); int f0 = g_free_wins; play(600, 599u);
         ASSERT((heavy < 340 ? g_true60_held <= 2 : !g_pair_wins) && g_free_wins == f0 && !g_detected_60fps && !strike());
     }
-    start2(); play(20, 440u); int f0 = g_free_wins; play(600, 540u);                              /* and a 54 behind it: at 54 it does not pay, but only a look could tell, and nothing asks for one */
-    printf("10 left alone at 60 at once; behind a scene of 44 a 54 keeps the free way for %d of 1200 windows\n", g_free_wins - f0);
+    for (int two = 0; two < 2; two++) for (int secs = 14; secs <= 62; secs += 16) {                /* near its GPU limit: back at 60 within 20 s of the scene's end, and it stays there */
+        start2(); t_near = 1; t_two = two; play(30, 599u); play(secs, 440u); int f1 = g_free_wins; ASSERT(f1); play(20, 599u); ASSERT(free60_rests() && !pairs()); f1 = g_free_wins; play(600, 599u); ASSERT(g_free_wins == f1);
+    }
+    start2(); int w0 = g_wins; play(3600, 505u); w0 = g_wins - w0 - g_free_wins; start2(); int w1 = g_wins; play(3600, 440u); w1 = g_wins - w1 - g_free_wins;
+    printf("10 left alone at 60; an hour at 50 / at 44: %d / %d windows without the free way behind the start\n", w0 - 24, w1 - 24); ASSERT(w0 < 30 && w1 < 30);   /* no looks where it runs well */
+    start2(); play(20, 440u); int f0 = g_free_wins; play(600, 540u); printf("10 behind a scene of 44 a 54 keeps the free way for %d of 1200 windows\n", g_free_wins - f0);   /* 45 + 15, as a 51 makes: nothing tells */
     /* 11 */
     start2(); t_two = 1; play(600, 510u); printf("11 two buffers, 51 alone: the free way for %d of %d windows, %u.%u fps of its own on average\n", g_free_wins, g_wins, g_real_sum / g_wins / 10, g_real_sum / g_wins % 10);
     ASSERT(g_free_wins < 20 && !g_pair_wins && free60_rests() && g_f60_rest.line == FR60_LINE_X10); play(20, 440u); ASSERT(pairs());
@@ -173,6 +182,8 @@ int main(void)
     start2(); play(30, 510u); g_fg_off = 1; g_cfg.framegen = 0; play(10, 510u); ASSERT(!pairs() && !g_detected_60fps); g_fg_off = 0; g_cfg.framegen = 1; play(10, 510u); ASSERT(pairs() && g_f60.on && !g_pair_wins && g_auto_route);
     /* 13 */
     start2(); play(10, 440u); ASSERT(strike()); play(20, 599u); ASSERT(free60_rests() && !strike() && !g_late60_strike_armed); play(5, 440u); ASSERT(strike() && g_late60_strike_armed); play(40, 440u); ASSERT(!strike());
+    start2(); play(20, 440u); ASSERT(vstrike_write("camvec", 1)); g_camvec_strike_armed = 1; play(10, 599u); ASSERT(free60_rests() && !cam_mark() && !g_camvec_strike_armed); play(5, 440u); ASSERT(cam_mark() && g_camvec_strike_armed);
+    g_camvec_strike_armed = 0; vstrike_clear("camvec"); play(10, 599u); play(5, 440u); ASSERT(!cam_mark());   /* the guard has had its 600 frames */
     /* 14 */
     start_at(1, 0, 1, 330u); ASSERT(pairs()); for (int i = 0; i < 30; i++) { g_flips += 30u; g_sim_now += 500000ull; real_window(g_flips, 599u, 599u); }   /* nothing held it for 15 s */
     ASSERT(!pairs() && g_fg60_left && g_detected_60fps); play(300, 599u); ASSERT(!free60_may() && g_nmid == 1 && !(g_cls60 & 4));
@@ -198,18 +209,18 @@ def build(main: str, hdr: str, more: str = "", first: str = "") -> str:
     assert core.split("\n")[0] in prefix, "the harness has the fg60 core"
     static = lambda f, names: [f := f.replace(a, "") for a in names][-1]     # statics a new start has to clear stand outside
     glue = L.between(main, "#define C60_HOLD_BIT 4", "static void tick(uint32_t n,").replace("static int g_fr60_none;    // there was no memory for the second buffer\n", "")
-    glue = static(glue, ("    static cls60_t s;\n", "    static int owed;\n")).replace("static void cls60_tick(", "static cls60_t g_c60;\n#define s g_c60\nstatic void cls60_tick(", 1) + "#undef s\n"
-    glue = "#define owed t_owed\n" + glue + "#undef owed\n"
+    glue = static(glue, ("    static cls60_t s;\n", "    static int owed, cam;\n")).replace("static void cls60_tick(", "static cls60_t g_c60;\n#define s g_c60\nstatic void cls60_tick(", 1) + "#undef s\n"
+    glue = "#define owed t_owed\n#define cam t_cam\n" + glue + "#undef owed\n#undef cam\n"
     rest = L.between(main, "#define F60_HOLD_BIT 8", "static void free60_rest(") + static(cut("static void free60_rest(uint32_t raw10, uint32_t n)\n{"), (
         "    static uint32_t fails;                                 // FROM60: tries that have brought nothing,\n",
-        "    static int ask, costs;                                 // and one more is there, not looked at yet; it runs and does not pay\n", "    static Fr60Pay pay;\n"))
-    rest = "#define fails t_fails\n#define ask t_ask\n#define costs t_costs\n#define pay t_pay\n" + rest + "#undef fails\n#undef ask\n#undef costs\n#undef pay\n"
+        "    static int ask, costs;                                 // and one more is there, not looked at yet; it runs and does not pay\n", "    static Fr60Pay pay;\n", "    static Fr60Again again;\n"))
+    rest = "#define fails t_fails\n#define ask t_ask\n#define costs t_costs\n#define pay t_pay\n#define again t_again\n" + rest + "#undef again\n#undef fails\n#undef ask\n#undef costs\n#undef pay\n"
     seen = ("""/* native60_take, as main.c without a force or a lock */
 static int native60_take(void) { uint32_t x = g_forcefg_seen; g_forcefg_seen = 0u; if (!x || g_detected_60fps) return 0; g_detected_60fps = 1;
  if (!g_inert_reason[0]) snprintf(g_inert_reason, sizeof(g_inert_reason), "60FPS NATIVE (FG OFF)");
  if (x & 4u) { g_fg60_left = 1; g_late60_30_wins = 0; __atomic_fetch_and(&g_fg60_hold, ~1, __ATOMIC_ACQ_REL); } return 1; }
 static uint32_t g_cpu_ema_us; static void hz_sync_flip_rate_hw(void) {}
-static int t_lock = 60, t_owed, t_was, t_ask, t_costs, g_fr60_none, g_fr60_wait, g_submit_free, g_sh_stop, g_ml_row, g_f60_time;
+static int t_lock = 60, t_owed, t_cam, t_was, t_ask, t_costs, g_fr60_none, g_fr60_wait, g_submit_free, g_sh_stop, g_ml_row, g_f60_time;
 static uint32_t t_fails, g_f60_gens, cv_gov_nofg_us; static uint64_t cv_gov_nofg_t;
 static int player_lock(void) { return t_lock; }
 static int forcefg_free(void) { return !g_fg_off && g_cfg.framegen && g_mbuf_state == 1 && strncmp(g_inert_reason, "INERT", 5) != 0; }
@@ -218,7 +229,7 @@ enum { T_ML_NONE, OPT_ML_WAIT, OPT_ML_NOMEM, OPT_ML_RESTART, OPT_ML_GAME };
 #define OPT_ML_NONE 0
 #include "free60.h"
 static volatile int g_free60 = -1; static Free60 g_f60; static F60Rest g_f60_rest;
-""" + hdr + "static Fr60Pay t_pay;\n" + "\n".join(cut(f"static int {x}(void)\n{{") if y else L.between(main, f"static int {x}(void) {{", "\n") + "\n" for x, y in (
+""" + hdr + "static Fr60Pay t_pay; static Fr60Again t_again;\n" + "\n".join(cut(f"static int {x}(void)\n{{") if y else L.between(main, f"static int {x}(void) {{", "\n") + "\n" for x, y in (
         ("from60_free", 0), ("free60_sw", 1), ("free60_want", 0), ("free60_may", 0), ("free60_run", 1))) + cut("static int lock_keeps60(uint32_t bit)\n{") + rest)
     sync = L.between(cut("static void lock60_sync(void)\n{"), "    // FROM60: 2.", "    uint32_t lf = ")
     sync = "static void lock60_sync(void)\n{\n#define was t_was\n" + sync + "#undef was\n}\n"
@@ -236,16 +247,93 @@ def run(main: str, hdr: str, more: str = "", first: str = "") -> str:
         return L.run_c(ROOT, pathlib.Path(d), "from60", build(main, hdr, more, first))
 
 
+GOV = r"""
+#include "free60.h"
+@HDR@
+static volatile int g_free60 = -1; static Free60 g_f60; static F60Rest g_f60_rest; static uint32_t g_f60_gens, g_looks;
+static struct { int force_fg; } g_cfg; static int g_mbuf_state = 1, g_f60_time; static volatile int g_fg60_hold;
+#define INJECT_AFTER_FLIPS 120u
+#undef lg
+#define lg(f, ...) (g_looks += strstr(f, "%s: %s (flip") != 0)
+static int from60_free(void) { return 1; } static int free60_run(void) { return 1; } static int player_lock(void) { return 60; }
+static uint32_t vblank_period_us(void) { return 16683u; }
+#define FPS_LOCK_MAX 60
+#define sceKernelGetProcessTime() sim_now
+@REST@
+#undef sceKernelGetProcessTime
+/* a game of 60 that needs own_us of the GPU: alone it keeps its refreshes, with the free way a frame takes with_us and gens generated ones a second stand between them */
+static double release(uint32_t route, uint32_t heavy_s, uint32_t alone_us, uint32_t with_us, uint32_t gens, uint32_t seed, uint32_t *told)
+{
+    fresh(1u, route, route ? 90u : 0u); cv_gov_vb_us = 16683u; cv_gov_pair_slots = 2u; cv_two_on = cv_two_was = 1; rnd = seed * 7919u; cv_fill60 = 1u;
+    memset(&g_f60, 0, sizeof(g_f60)); memset(&g_f60_rest, 0, sizeof(g_f60_rest)); g_f60_gens = 0u; g_fg60_hold = 0; free60_rest(0u, 0u);
+    uint64_t t0 = sim_now, win = sim_now, nt = cv_gov_nofg_t, end = t0 + heavy_s * 1000000ull, free_at = 0; uint32_t n = 0u, all = 200u; double g = 0.; *told = 0u;
+    while (sim_now < end + 300000000ull) {
+        const int heavy = sim_now < end, held = g_fg60_hold != 0, off = held || cv_gov_tier == CV_GOV_OFF;
+        g_f60.on = !held;
+        int32_t p = heavy ? off ? 22700 : 26800 : (int32_t)(off ? alone_us : with_us);
+        rnd = rnd * 1103515245u + 12345u; if (heavy || !off) p += (int32_t)((rnd >> 16 & 0x7fffu) % 2001u) - 1000;
+        sim_now += p; n++; all++;
+        if (!off) g += p * (heavy ? 22.7 : gens) / 1e6;
+        g_f60_gens = (uint32_t)g;
+        if (!held) cv_gov_sample(sim_now, (uint32_t)p, off ? 0u : 5300u, 10u);        /* no canvas, no sample */
+        if (cv_gov_nofg_t != nt) { nt = cv_gov_nofg_t; *told += cv_gov_nofg_us && cv_gov_nofg_us < 17400u; }
+        if (sim_now - win >= 500000ull) { free60_rest((uint32_t)(n * 1e7 / (double)(sim_now - win) + .5), all); win = sim_now; n = 0u; }
+        if (!heavy && free60_rests()) { if (!free_at) free_at = sim_now; } else free_at = 0;
+    }
+    cv_fill60 = 0u;
+    return free_at ? (double)(free_at - end) / 1e6 : 1e9;
+}
+"""
+GOV_MAIN = r"""
+    static const struct { const char *name; uint32_t alone, with, gens; } c[] = { { "3 buffers, 16 ms", 16683u, 19600u, 9u }, { "2 buffers, 15 ms", 16683u, 24700u, 8u } };
+    uint32_t told = 0u, n;
+    for (int i = 0; i < 2; i++) for (uint32_t route = 0; route < 2u; route++) {
+        double worst = 0.;
+        for (uint32_t seed = 1; seed <= 3u; seed++) for (uint32_t s = 9; s <= 90u; s += 27u) { double d = release(route, s, c[i].alone, c[i].with, c[i].gens, seed, &n); told += n; if (d > worst) worst = d; }
+        printf("GOV %s, vectors %u: alone again %.0f s behind the heavy scene at the latest\n", c[i].name, route, worst); ASSERT(worst < 20.);
+    }
+    printf("GOV the governor's own window without FG told it %u times\n", told); ASSERT(!told);
+    return 0;
+}
+"""
+
+
+def governor(main: str, hdr: str) -> str:
+    """The real cv_gov_sample and the real free60_rest side by side, frame by frame (the harness of test_gpu_governor.py)."""
+    import test_gpu_governor as G   # noqa: E402
+    import test_gov_picture as P   # noqa: E402
+    body = G.C_BODY
+    a, b = body.index("int main(int argc, char **argv)"), body.index("    /* Optional CLI replay mode")
+    rest = L.between(main, "#define F60_HOLD_BIT 8", "static void free60_rest(") + L.extract_fn(main, r"^static void free60_rest\(uint32_t raw10, uint32_t n\)\n\{")
+    G.OUT = pathlib.Path(tempfile.mkdtemp(prefix="from60_gov_"))
+    try:
+        G.C_BODY = body[:a] + P.HELP + GOV.replace("@HDR@", hdr).replace("@REST@", rest) + body[a:b] + GOV_MAIN
+        r = subprocess.run([str(G.LLVM / "lli.exe"), "--dlopen=msvcrt.dll", str(G.build_bin())], capture_output=True, text=True, timeout=300)
+    finally:
+        G.C_BODY = body
+        shutil.rmtree(G.OUT, ignore_errors=True)
+    if r.returncode:
+        raise AssertionError(r.stdout[-1500:] + r.stderr[-1500:])
+    return "\n".join(x[4:] for x in r.stdout.splitlines() if x.startswith("GOV "))
+
+
 def main() -> None:
     hdr = (ROOT / "classic" / "source" / "from60.h").read_text(encoding="utf-8")
     print(run(MAIN, hdr), end="")
+    print(governor(MAIN, hdr))
+    try:
+        governor(MAIN.replace("        if (!in.skip) in.due |= fr60_again(", "        if (0) in.due |= fr60_again("), hdr)
+    except AssertionError:
+        pass
+    else:
+        raise SystemExit("a broken copy passes: the governor lets a 60 go by itself")
     for name, a, b, f in (
-        ("the line at 40", "#define FR60_LINE_X10 480u", "#define FR60_LINE_X10 400u", 1),
+        ("the line at 40", "#define FR60_LINE_X10 450u", "#define FR60_LINE_X10 400u", 1),
         ("a window over the line does not break the row", "raw10 < top", "raw10 < 700u", 1),
         ("no line of its own for the free way", "from60_fills() ? FR60_FILL_X10 : FR60_LINE_X10", "FR60_LINE_X10", 0),
         ("no pauses on the canvas", "(!g_canvas_mode || (g_cls60 & 2))", "!g_canvas_mode", 0),
         ("the strike file stays", "{ late60_strike_clear(); owed = 1; }", "{ }", 0),
-        ("and does not come back", "    if (late60_strike_write()) __atomic_store_n(&g_late60_strike_armed, 1, __ATOMIC_RELEASE);\n", "", 0),
+        ("and does not come back", "    if (owed && late60_strike_write()) __atomic_store_n(&g_late60_strike_armed, 1, __ATOMIC_RELEASE);\n", "", 0),
         ("at 120 Hz too", "return g_from60 && !hfr_allows_60fps_fg();", "return g_from60;", 0),
         ("pairs until the buffer is there", "    g_fr60_wait = FR60_WAIT_WINS;\n", "", 0),
         ("no second buffer, pairs at 50 too", "smooth10 < FR60_LINE_X10 ? FR60_PAIRS : FR60_ALONE", "smooth10 < FR60_FILL_X10 ? FR60_PAIRS : FR60_ALONE", 1),
@@ -253,6 +341,11 @@ def main() -> None:
         ("a true 60 gives memory for it", "    if (native60_blocks_fg()) g_cls60 |= 2;", "    if (native60_blocks_fg()) g_cls60 |= 6;", 0),
         ("fg60 asks while it waits", "g_auto_route && !g_fr60_wait && !lock_keeps60(0u)", "g_auto_route && !lock_keeps60(0u)", 0),
         ("it need not pay", "            if (p) costs = p < 0;\n            ask |= p < 0;\n", "", 0),
+        ("no look behind a heavy scene", "        if (!in.skip) in.due |= fr60_again(", "        if (0) in.due |= fr60_again(", 0),
+        ("open gaps are no sign", "(a->real < FR60_NEAR_X10 && a->all >= FR60_OPEN_X10)", "a->real < FR60_NEAR_X10", 1),
+        ("a scene that has become light waits", "(ran < a->wait && a->real * 4u < a->low * 5u)", "ran < a->wait", 1),
+        ("the camera path's mark stays", '{ vstrike_clear("camvec"); cam = 1; }', "{ }", 0),
+        ("and that does not come back", "if (cam && !__atomic_load_n(&g_camvec_strike_armed", "if (0 && !__atomic_load_n(&g_camvec_strike_armed", 0),
         ("an averaged clock gets pairs at 50", "in.line10 = only || costs ?", "in.line10 = costs ?", 0),
     ):
         src = [MAIN, hdr]

@@ -228,6 +228,7 @@ int main(void)
         ASSERT(!strcmp(t.why, !h ? "60 fps game: set 120 Hz" : l == 2 ? "starts in about 10 seconds" : l ? "restart the game to use it" : "60 fps game"));
         ASSERT(opt_wants_restart(t) == (h && l == 1) && t.st == (h && l ? OPT_READY : OPT_INERT));
     }
+    fg_on(&s); s.native60 = s.memo_next = 1; s.fg_path = 0; strcpy(s.fg_why, "safe 60fps native"); ASSERT(opt_wants_restart(opt_fg(&s)));   /* classic is noted for the next start: the row says what the notice said */
     printf("8 texts: the number the game is held at, wherever it is not the one chosen\n");
     return 0;
 }

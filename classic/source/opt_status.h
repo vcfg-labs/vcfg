@@ -181,6 +181,7 @@ typedef struct {
         fg_next,         // the game was started with frame generation off: it comes with the next start (main.c fg_next_start). 2 = the
                          // crash guard had switched it off, and lifts that when this start has run for a while, 3 = it does not any more (early-<TITLE>.strike)
         mem_next,        // refused for want of memory, and the next start can do better (main.c mem_next)
+        memo_next,       // taken for a game of 60, slow all the same, and classic is noted for the next start (busy_memo.h, fast menu)
         fg_retry,        // two starts did not arrive with it, so it is no longer tried: the restart of the menu tries once more
         forced60,        // force_fg or a lock below 60 overrode a native-60 decision this boot (main.c g_forcefg_seen)
         hz_live,         // 1: this start began below 100 Hz, so frame 120 refused a 60 fps game that the output rate of now allows. 2: and its generated
@@ -199,7 +200,7 @@ typedef struct {
         neo,             // a PS4 Pro
         slotplan,        // the slot planner's flag file: 0 absent, else the largest multiplier it allows
         free60,          // 60 Hz: 1 the game may keep its own rate (free60.h), 2 and that is 60 now; f60_text says what is shown
-        rest,            // Force FG at 60 Hz (free60.h f60_rest): 1 the game makes 60 by itself and gets no generated frames, 2 it is looked at, 3 it makes 48 and more, and that is better than with them (from60.h)
+        rest,            // Force FG at 60 Hz (free60.h f60_rest): 1 the game makes 60 by itself and gets no generated frames, 2 it is looked at, 3 it makes 45 and more, and that is better than with them (from60.h)
         full,            // FPS lock 120 (full_rate.h): 1 the game makes the display's rate by itself and gets no generated frames, 2 it is looked at
         asks30,          // the game asked VideoOut for 30 and "Unlock FPS" is off: 120 is 60 there (main.c player_lock)
         gov_off,         // the budget governor has switched generation off: 1 a pair costs more than it shows here, else 1 + CV_GOV_WHY_: 2 the game's own frames were under 25 with FG, 3 all pairs were copies, 4 the game alone shows more
@@ -248,6 +249,7 @@ static inline OptStat opt_fg(const OptState *s)
     if (s->fg_retry) return opt_stat(OPT_LIMITED, "failed twice, restart to try again");
     if (s->lock_late) return opt_stat(OPT_READY, "starts in about 10 seconds");
     if (s->full) return opt_stat(OPT_READY, s->full == 2 ? "looking at the game's own rate" : s->out_hz >= 120 ? "not needed, the game makes 120" : "not needed, the game makes 100");
+    if (s->memo_next) return opt_stat(OPT_READY, "restart the game to use it");
     if (strstr(s->fg_why, "60fps native")) {   // refused at frame 120, or taken later
         if (hfr_ok && s->hz_live) return opt_stat(OPT_READY, s->hz_live == 2 ? "starts in about 10 seconds" : "restart the game to use it");
         return opt_stat(OPT_INERT, hfr_ok ? "60 fps game" : "60 fps game: set 120 Hz");

@@ -142,11 +142,13 @@ static inline int cu_changed(const CuIn *in)
     const LastRun *r = &in->last;
     return (r->mode && r->mode != (in->fg_ver == 2 ? 2 : 1)) || r->ups != in->ups || r->unlock != (in->unlock != 0) || r->lock != in->lock;
 }
+// It looked like a game of 60 and was slow in play: the next start does better
+static inline int cu_later(const LastRun *r) { return r->next && r->own >= 0 && r->own < 550; }
 // The last start asked for frames, and nothing that the player can set brings them. 2: the game makes 60, and the output stays at 60 Hz
 static inline int cu_hopeless(const CuIn *in)
 {
     const LastRun *r = &in->last;
-    if (r->have && !r->fg && !strcmp(r->why, "native60") && r->hz < 100 && in->hz < 100) return 2;
+    if (r->have && !r->fg && !cu_later(r) && !strcmp(r->why, "native60") && r->hz < 100 && in->hz < 100) return 2;
     return r->have && !r->fg && !r->next && (!strcmp(r->why, "memory") || !strcmp(r->why, "counts") || !strcmp(r->why, "unable") || !strcmp(r->why, "format") || !strcmp(r->why, "size"));
 }
 static inline int cu_suggest(const CuIn *in)
@@ -225,14 +227,14 @@ static inline void cu_judge(const CuIn *in, CuOut *o)
         else if (cu_full(r)) SAY(CUK_FULL, r->room < 0 ? "The game is slow here: it makes %d, you see %d." : "The GPU is full: the game makes %d, you see %d.", own, shown);   // room: measured on the canvas path only
         else SAY(CUK_GOOD, "Works: the game makes %d, you see %d.", own, shown);
         if (cu_fast(r)) return;
-        if (r->fill) { if (o->kind == CUK_GOOD) NOTE("It keeps its own frames, and VCFG adds the ones it misses."); return; }
+        if (r->fill) { if (o->kind == CUK_GOOD) NOTE("It runs at its own rate, and VCFG adds the frames it misses."); return; }
         if (!strcmp(r->rung, "720")) NOTE("Generated frames are 720p: the game is short of memory. That is normal.");
         else if (r->pct >= 0 && r->pct < CU_PCT_FULL) NOTE("%d of 100 frames got a generated one of their own, the others were shown twice.", r->pct);
         else if (r->mode == 1 && r->ran == 2 && !r->canvas && !in->classic) NOTE("Quality cannot run in this game, so VCFG uses Performance by itself.");
         else if (cu_held(r) && r->lock * (r->mult > 1 ? r->mult : 2) < r->hz) NOTE("Your FPS lock holds the game at %d.", r->lock);
         else if (o->kind == CUK_GOOD && r->all >= 0 && r->all < 50) NOTE("Only %d of 100 frames of the whole start had a generated one: menus, loading, or a full GPU.", r->all);
     } else if (!strcmp(r->why, "off")) SAY(CUK_IDLE, "Frame generation was off in the last start. It is on now.");
-    else if (!strcmp(r->why, "native60")) {
+    else if (!strcmp(r->why, "native60") && !cu_later(r)) {
         if (r->hz >= 100) SAY(CUK_IDLE, "This game makes %d by itself. VCFG added nothing.", known ? own : 60);
         else SAY(CUK_IDLE, "This game already makes 60. On a 120 Hz TV VCFG can show 120.");
         if (r->hz < 100 && in->hz >= 100) NOTE("120 Hz is set, but the TV ran at 60. In the game: menu, Refresh rate.");
@@ -244,7 +246,7 @@ static inline void cu_judge(const CuIn *in, CuOut *o)
     else if (!strcmp(r->why, "memory") && (r->ups != in->ups || (r->hz >= 100 && in->hz < 100))) { SAY(CUK_IDLE, "A setting has changed since the last start: start the game once more."); NOTE("The game left no memory for generated frames then."); }
     else if (!strcmp(r->why, "memory")) { SAY(CUK_IDLE, "This game leaves no memory for generated frames."); NOTE("It runs as it does without VCFG."); }
     else if (!strcmp(r->why, "gpu") || !strcmp(r->why, "slow") || !strcmp(r->why, "alone")) { SAY(CUK_FULL, "The GPU is full: the game makes %d, and VCFG added nothing.", known ? own : 0); if (!known) SAY(CUK_FULL, "The GPU is full: VCFG added nothing."); }
-    else if (!strcmp(r->why, "better")) { SAY(CUK_IDLE, "This game makes %d by itself. Generated frames would cost it more than they add.", known ? own : 50); NOTE("They come when it is slower. On a 120 Hz TV VCFG can double every frame."); }
+    else if (!strcmp(r->why, "better")) { if (known) SAY(CUK_IDLE, "This game makes %d by itself. Generated frames would cost it more than they add.", own); else SAY(CUK_IDLE, "This game does better without generated frames."); NOTE("They come when it is slower. On a 120 Hz TV VCFG can double every frame."); }
     else if (!strcmp(r->why, "format") || !strcmp(r->why, "size")) SAY(CUK_IDLE, "VCFG cannot read the picture of this game yet.");
     else if (!strcmp(r->why, "path")) SAY(CUK_IDLE, "The game showed its picture in a way VCFG cannot add frames to.");
     else if (!strcmp(r->why, "unable")) SAY(CUK_IDLE, "VCFG cannot add frames to this game yet.");

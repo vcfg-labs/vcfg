@@ -612,6 +612,21 @@ int main(void)
         a = self.screen(r, 13, 25)
         self.assertAlmostEqual(a[0], 30, delta=.2); self.assertAlmostEqual(a[1], 30, delta=.2)
 
+    def test_from60_lets_a_60_near_its_limit_go(self) -> None:
+        """16 ms of its own and a canvas in every frame are no refresh: behind a heavy scene it stood at 51 + 9 for good, with two buffers at 41 + 9."""
+        for own, cpu, nbuf, heavy in ((16, 10, 3, 20.8), (16, 10, 3, 26), (15.6, 10, 3, 24), (15, 3, 2, 20.8), (14.5, 3, 2, 26)):
+            t = load(1000 / own, cpu=cpu, n=300) + load(1000 / heavy, cpu=cpu, n=int(12000 / heavy)) + load(1000 / own, cpu=cpu, n=2400)
+            r = self.from60(t, nbuf=nbuf)
+            k = 300 + int(12000 / heavy)
+            at = {x[0]: x[2] * r.vb_us / 1e6 for x in r.shown if x[1] == 0}
+            back = next(at[j] for j in range(k, k + 60) if j in at) - r.shown[0][2] * r.vb_us / 1e6
+            self.assertGreater(self.screen(r, back - 5, back - 1)[1], 9, (own, nbuf))       # it was filled in the scene
+            real, gen, _ = self.screen(r, back + 16, back + 34)
+            self.assertGreater(real, 59.4, (own, nbuf, heavy)); self.assertEqual(gen, 0, (own, nbuf, heavy))
+        for own in (50, 45, 40):                                             # and where the free way runs well nothing is asked again
+            w = self.words60(self.from60(load(own, n=own * 100)))
+            self.assertEqual(len(w), 2, w)
+
     def test_the_monitor_polls_only_for_generated_frames(self) -> None:
         """Events cost the console less than looks every half a millisecond: a game that is left alone from its first look on keeps them."""
         m = rig._read(SRC / "main.c")

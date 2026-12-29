@@ -1148,7 +1148,7 @@ static uint64_t g_late60_wait_t_us __attribute__((unused)) = 0;
 static int g_late60_30_wins __attribute__((unused)) = 0;
 static volatile int g_late60_strike_armed __attribute__((unused)) = 0;
 static volatile uint32_t g_late60_fg_good __attribute__((unused)) = 0;
-static volatile uint32_t g_fmn_low __attribute__((unused)), g_fmn_all __attribute__((unused));   /* fast menu (busy_memo.h): windows of 0.5 s of a start refused as a native 60, under 48 fps / all; tick */
+static volatile uint32_t g_fmn_low __attribute__((unused)), g_fmn_all __attribute__((unused));   /* fast menu (busy_memo.h): windows of 0.5 s of a start refused as a native 60, slow ones / all; tick */
 #if VCFG_DEV_REMOTE
 static int g_late60_test = 0;   // dev build only: LOG_DIR/late60_test (plugin_load reads it; see there)
 #endif
@@ -10568,6 +10568,7 @@ static void opt_state_now(const fg_config_t *c, OptState *s)
     s->native60 = native60_blocks_fg();
     s->fg_next = fg_next_start() ? adapt_fg_forced_off() ? g_early_final ? 3 : 2 : 1 : 0;
     s->mem_next = g_mem_next == 1;
+    s->memo_next = g_ladder_native60 && !strcmp(g_ladder_tag_last, "classic_memo");
     s->fg_retry = g_safe_never && g_boot_fg_off != 1;
     s->lock_late = g_lock_late > 0 && g_lock_late < LOCK_LATE_WINS;
     s->lock_off = g_sh_stop > 1 && !lock_flip_rate();
@@ -11125,9 +11126,10 @@ static void fast_menu_io(void)
 #ifdef VCFG_NETPOOL
         if (g_np.on && g_np.forced) { np_strike_write(why); nopool = 1; }   // a listed title boots classic only with it, as behind safe_refuse
 #endif
-        STAGE("auto_canvas: refused as a game of 60, and under 48 fps for %u of %u s since: %s -> wrote classic-%s.auto%s: classic 2.36 from the next start",
+        g_ladder_tag_last = "classic_memo";   // the menu and the app's CHECK-UP say it too: start the game again
+        STAGE("auto_canvas: refused as a game of 60, and slow for %u of %u s since: %s -> wrote classic-%s.auto%s: classic 2.36 from the next start",
               low / 2u, all / 2u, why, g_title_id, nopool ? " and its .nopool" : "");
-        lg("fast menu: under 48 fps for %u of %u s (%s, %ux%u fmt=0x%x) -> classic-%s.auto written, classic 2.36 from the next start\n", low / 2u, all / 2u, why,
+        lg("fast menu: slow for %u of %u s (%s, %ux%u fmt=0x%x) -> classic-%s.auto written, classic 2.36 from the next start\n", low / 2u, all / 2u, why,
            g_bw, g_bh, lf, g_title_id);
         if (g_bw != 1920u || g_bh != 1080u) vn_event_full(VN_LADDER_CLASSIC, g_bw, g_bh, why);
         else vn_event_full(VN_LADDER_CLASSIC, 0u, lf, why);
@@ -11138,7 +11140,8 @@ static void fast_menu_io(void)
 #ifdef VCFG_NETPOOL
         if (nopool) { np_strike_path(p, sizeof(p)); sceKernelUnlink(p); }
 #endif
-        STAGE("auto_canvas: a game of 60 after all (under 48 fps for %u of %u s) -> classic-%s.auto deleted (ret 0x%x)", low / 2u, all / 2u, g_title_id, (unsigned)r);
+        g_ladder_tag_last = "native_60fps";
+        STAGE("auto_canvas: a game of 60 after all (slow for %u of %u s) -> classic-%s.auto deleted (ret 0x%x)", low / 2u, all / 2u, g_title_id, (unsigned)r);
     }
 }
 
@@ -12652,6 +12655,7 @@ static void free60_rest(uint32_t raw10, uint32_t n)
     static uint32_t fails;                                 // FROM60: tries that have brought nothing,
     static int ask, costs;                                 // and one more is there, not looked at yet; it runs and does not pay
     static Fr60Pay pay;
+    static Fr60Again again;
     const uint64_t now_us = sceKernelGetProcessTime();
     F60RestIn in = { 0 };
     in.can = n > INJECT_AFTER_FLIPS && g_free60 < 0 && free60_run() && player_lock() >= FPS_LOCK_MAX && g_inject_on == 8 && g_mbuf_state == 1;
@@ -12674,6 +12678,7 @@ static void free60_rest(uint32_t raw10, uint32_t n)
         fails = f;
         in.line10 = only || costs ? FR60_LINE_X10 : FR60_FILL_X10 + F60_FULL - F60_LESS;
         if (ask && !in.skip && !g_f60_rest.rest && (only || costs)) { ask = 0; in.due |= g_f60_rest.own10 >= FR60_LINE_X10; }
+        if (!in.skip) in.due |= fr60_again(&again, in.can && !g_f60_rest.rest && g_f60.on, !in.can || free60_rests(), g_f60_rest.ran, raw10, g_f60_gens);
     }
     if (cv_gov_nofg_t != alone_t) { alone_t = cv_gov_nofg_t; in.alone10 = cv_gov_nofg_us ? 10000000u / cv_gov_nofg_us : 0u; }
     const int was = g_f60_rest.rest, look = g_f60_rest.look, now = f60_rest(&g_f60_rest, &in);
@@ -12811,8 +12816,10 @@ static void free60_shown(void)
     __atomic_store_n(&g_f60_kinds, g_f60_kinds << 1 | 2u, __ATOMIC_RELAXED);   // it goes in front of the flip free60_frame has noted
 }
 // After the last flip: the game's next frame begins on the display's beat, no earlier than the player's lock lets it.
+static void (late60_note_good_fg_frame)(void), (camvec_note_good_fg_frame)(void);   // below
 static void free60_pace(uint32_t waited)
 {
+    if (!g_f60.m) { late60_note_good_fg_frame(); camvec_note_good_fg_frame(); }   // the canvas ran for this frame too: at 45 + 15 the crash guards would wait 40 s for their 600 instead of 20
     uint64_t t0 = sceKernelGetProcessTime(), c0 = sceKernelGetProcessTimeCounter(), until = t0;
     uint32_t vb_us = vblank_period_us(), lock = (uint32_t)player_lock();
     if (!g_freq) return;
@@ -13624,6 +13631,10 @@ static int full_state(void)
 #include "cls60.h"
 static int late60_strike_write(void);
 static void late60_strike_clear(void);
+static int vstrike_write(const char *kind, int count);
+static void vstrike_clear(const char *kind);
+static volatile int g_camvec_strike_armed;
+static int g_camvec_leftover;
 static int from60_on(void) { return g_from60 && !hfr_allows_60fps_fg(); }   // at 100 / 120 Hz a game of 60 has its pairs
 #define FR60_HOLD_BIT 32   // bit of g_fg60_hold
 _Static_assert(FR60_KEEP_X10 == FG60_KEEP_X10, "one rate that says 60");
@@ -13643,15 +13654,20 @@ static void from60_ask(void)
     __atomic_fetch_or(&g_fg60_hold, FR60_HOLD_BIT, __ATOMIC_ACQ_REL);
 }
 // A late start whose game is left alone before its 600 generated frames would keep the mark of its crash guard for good: nothing takes it away, and two such sessions
-// read as two crashes. So it goes, and comes back with the first generated frames.
+// read as two crashes. So it goes, and comes back with the first generated frames. The camera path's (camvec_strike_arm) in the same way.
 static void from60_mark(int alone)
 {
-    static int owed;
-    if (g_inject_on != 8) { owed = 0; return; }
-    if (alone && __atomic_exchange_n(&g_late60_strike_armed, 0, __ATOMIC_ACQ_REL) == 1) { late60_strike_clear(); owed = 1; }
-    if (alone || !owed || __atomic_load_n(&g_fg60_hold, __ATOMIC_ACQUIRE)) return;
-    owed = 0;
-    if (late60_strike_write()) __atomic_store_n(&g_late60_strike_armed, 1, __ATOMIC_RELEASE);
+    static int owed, cam;
+    if (g_inject_on != 8) { owed = cam = 0; return; }
+    if (alone) {
+        if (__atomic_exchange_n(&g_late60_strike_armed, 0, __ATOMIC_ACQ_REL) == 1) { late60_strike_clear(); owed = 1; }
+        if (__atomic_exchange_n(&g_camvec_strike_armed, 0, __ATOMIC_ACQ_REL) == 1) { vstrike_clear("camvec"); cam = 1; }
+        return;
+    }
+    if (!(owed | cam) || __atomic_load_n(&g_fg60_hold, __ATOMIC_ACQUIRE)) return;
+    if (owed && late60_strike_write()) __atomic_store_n(&g_late60_strike_armed, 1, __ATOMIC_RELEASE);
+    if (cam && !__atomic_load_n(&g_camvec_strike_armed, __ATOMIC_ACQUIRE) && vstrike_write("camvec", g_camvec_leftover + 1)) __atomic_store_n(&g_camvec_strike_armed, 1, __ATOMIC_RELEASE);
+    owed = cam = 0;
 }
 // Once a window of half a second.
 static void from60_tick(uint32_t sm_rfps, uint32_t n)
@@ -13868,7 +13884,7 @@ static void tick(uint32_t n, uint32_t handle, uint32_t index, uint32_t mode)
                 rate_class = cls;
             }
             if (g_ladder_native60 && g_inject_on == 0 && n > INJECT_AFTER_FLIPS && sm_rfps >= 120u && sm_rfps <= 750u) {   // not a loading that stands or spins
-                if (sm_rfps < 480u) __atomic_fetch_add(&g_fmn_low, 1u, __ATOMIC_RELEASE);
+                if (sm_rfps < (g_from60 ? FR60_LINE_X10 : 400u)) __atomic_fetch_add(&g_fmn_low, 1u, __ATOMIC_RELEASE);   // what classic would make frames for in the next start
                 __atomic_fetch_add(&g_fmn_all, 1u, __ATOMIC_RELEASE);
             }
             if (__atomic_load_n(&g_late60_active, __ATOMIC_ACQUIRE) && !g_detected_60fps && cls == 60 && g_game_flip_rate <= 0 && !hfr_allows_60fps_fg() && !lock_keeps60(2u)) {
@@ -19251,7 +19267,7 @@ s32 attr_public __attribute__((force_align_arg_pointer)) plugin_load(s32 argc, c
     g_lock_rate = beta_flag_fd(sceKernelOpen(LOG_DIR "/lock_rate", 0, 0), "lock_rate", 1);
     // from60 (from60.h): LOG_DIR/from60, no file or "0" = off
     g_from60 = beta_flag_fd(sceKernelOpen(LOG_DIR "/from60", 0, 0), "from60", 1);
-    if (g_from60) STAGE("from60: ON: a game that starts at 60 and plays under 52 fps gets the frames it misses, where that cannot run pairs under 48");
+    if (g_from60) STAGE("from60: ON: a game that starts at 60 and plays under 52 fps gets the frames it misses, where that cannot run pairs under 45");
     // gov_most (canvas_live.h MOST): LOG_DIR/gov_most, no file or "0" = off
     cv_gov_most_on = beta_flag_fd(sceKernelOpen(LOG_DIR "/gov_most", 0, 0), "gov_most", 1);
     if (cv_gov_most_on) STAGE("gov_most: ON: x2 at 60 Hz: the lighter tier stays when it gives the game back half of what generation costs it");
