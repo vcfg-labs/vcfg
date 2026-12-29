@@ -87,7 +87,7 @@ static int sceKernelDlsym(int h, const char *n, void **f) { *f = (void *)stats; 
 static uint64_t mapped_at, ours_va;                 // ours_va: our mapping, 0 = none
 static int ebusy;
 static void spare_game_mem(uint64_t phys, uint64_t len, int release);
-static int gpu_busy, hit_in_wipe, in_wipe;
+static int gpu_busy, hit_in_wipe, in_wipe, left;       // left: what is in our picture when it is unmapped
 static int fg_gpu_done(void) { return !gpu_busy; }
 static void *wipe(void *p, int c, size_t n);
 static int32_t sceKernelDirectMemoryQuery(off_t p, int fl, void *o, size_t n)
@@ -142,7 +142,7 @@ static void title_maps(uint64_t phys, uint64_t len)
     spare_game_mem(phys, len, 0);
     if (ours_va && phys < mapped_at + 0x2000000 && phys + len > mapped_at) ebusy++;
 }
-static int sceKernelMunmap(void *a, size_t n) { if (own != 1 || n != 0x2000000 || (uint64_t)(uintptr_t)a != ours_va || g_ext_attr_slot > 0) { bad = 1; printf("FAIL: unmap\n"); } ours_va = 0; unmaps++; return 0; }
+static int sceKernelMunmap(void *a, size_t n) { if (own != 1 || n != 0x2000000 || (uint64_t)(uintptr_t)a != ours_va || g_ext_attr_slot > 0) { bad = 1; printf("FAIL: unmap\n"); } left = ((uint8_t *)a)[0] | ((uint8_t *)a)[n - 1]; ours_va = 0; unmaps++; return 0; }
 #define memset(p, c, n) wipe(p, c, n)
 @HDR@
 #undef memset
@@ -321,6 +321,13 @@ int main(void)
     lost[0] = 0; reset(); CHECK(!spare_crashed() && !lost[0]); set_up(); CHECK(spare_used() && spare_crashed() && strstr(lost, "crashed v=2.38-beta5"));
     reset(); strcpy(lost, "a session with it crashed v=2.38-beta5\n"); CHECK(!spare_on() && !spare_find(ONE)); flag = 2; CHECK(!spare_on()); flag = 0;
     strcpy(lost, "a session with it crashed v=2.38-beta4\n"); CHECK(spare_on());
+    /* the title gets the memory without our pixels, and keeps what it has written there itself */
+#define PAINT(v) (((uint8_t *)(uintptr_t)ours_va)[0] = ((uint8_t *)(uintptr_t)ours_va)[ONE - 1] = (v))
+    reset(); set_up(); CHECK(frame()); PAINT(9); title_maps(mapped_at, 0x4000); CHECK(!ours_va && !left);
+    reset(); set_up(); CHECK(frame()); PAINT(9); title_maps(mapped_at - SP_ZONE, 0x20000); now_us += SP_DRAIN_US; CHECK(!frame() && unmaps == 1 && !left);   // at a flip
+    reset(); set_up(); CHECK(frame() && spare_enter()); title_maps(mapped_at, 0x4000); CHECK(ebusy == 1); PAINT(5); spare_left();                          // the call went on: title data
+    spare_io(); now_us += SP_DRAIN_US; CHECK(!frame() && unmaps == 1 && left == 5 && !g_unmapped.theirs);
+    now_us += 90000000; spare_io(); spare_io(); CHECK(frame()); PAINT(9); title_maps(mapped_at, 0x4000); CHECK(!ours_va && !left);                         // the next time it is ours again
     lost[0] = 0; reset(); g_unmapped.late = 1; CHECK(spare_crashed() && lost[0]);
     lost[0] = 0; reset(); g_unmapped.lates = 1; CHECK(spare_crashed() && lost[0]); lost[0] = 0;
     puts(bad ? "FAIL" : "PASS");

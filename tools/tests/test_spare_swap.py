@@ -390,6 +390,9 @@ static void cases(void)
     // another thread unmaps a part of it at that moment: the rest is still mapped, its memory is not lent again
     CHECK(set_up()); { const uint64_t h = g_unmapped.at; CHECK(bmap(VA0, h, G) == 0); const uint64_t f = sw_real(h / SP_GRID); at_look = part_goes;
         CHECK(title_rel(h, G) == 0 && !at_look && vmap[1] == (int32_t)(f * GP + 1u) && (sp_bit(g_sw.used, f) || sp_bit(g_sw.fresh, f)) && !sw_idle(f, 0)); }
+    // a call that waits in vain while our picture is out already: the next picture is ours, and is wiped as usual
+    CHECK(set_up()); { const uint64_t h = g_unmapped.at; sp_come(h, 1, 1); CHECK(ours < 0 && g_unmapped.out); g_sw.hold = 1; g_unmapped.vain = 1; g_unmapped.va = 1;
+        sp_come(h, 1, 1); CHECK(g_unmapped.late && !g_unmapped.theirs); g_sw.hold = 0; g_unmapped.va = 0; g_unmapped.vain = g_unmapped.late = 0; }
     // armed, but not on yet: a walk under way does not bring back what is released
     CHECK(set_up()); g_sw.ready = 0; there = 301u * G; meanwhile = frees_it; sw_refresh(); CHECK(!meanwhile && !sp_bit(g_sw.own, 301u) && !g_sw.lock); g_sw.ready = 1;
     // a crash after the last swap is over counts as well; a piece that never became our picture switches off only what has done nothing

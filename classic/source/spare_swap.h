@@ -17,13 +17,14 @@
 //    memory in one physical run (VideoOut wants that), or after the title has changed the type of memory that is lent.
 //    The same for a batch entry without an address, which cannot be split.
 //  * No memory for a swap although our picture is gone: the call is refused (EBUSY). It never gets a unit that is lent.
-// Known limits: a mapping of 8 MB or more over units that are lent, away from our picture, is split: as a display buffer VideoOut would
-// refuse it (counted). A title that changes the type of lent memory loses that real unit for later swaps, so EBUSY comes earlier. A
-// unit of a swap that the title releases in two parts stays allocated. A unit that is released while it is lent and still mapped cannot
-// be allocated again before the later release. Lent memory has the type of the piece, whatever type the call asks for. A mapping that fails half-way leaves a
-// hole where the title had reserved the addresses. A thread that unmaps memory while another one releases it may lose what it maps
-// there at that moment. An address space of more than 65536 regions is not read to its end: no swap then. A thread that is suspended in a call with a swap stops the title's other calls: after three seconds the mark is
-// written (sw_lock).
+// Known limits: a mapping of 8 MB or more over units that are lent, away from our picture, is split: as a display buffer VideoOut
+// would refuse it (counted). A title that changes the type of lent memory loses that real unit for later swaps, so EBUSY comes
+// earlier. A unit of a swap that the title releases in two parts stays allocated. A unit that is released while it is lent and still
+// mapped cannot be allocated again before the later release. Lent memory has the type of the piece, whatever type the call asks for. A
+// mapping that fails half-way leaves a hole where the title had reserved the addresses. A thread that unmaps memory while another one
+// releases it may lose what it maps there at that moment. An address space of more than 65536 regions is not read to its end: no swap
+// then. A thread that is suspended in a call with a swap stops the title's other calls: after three seconds the mark is written
+// (sw_lock).
 // Host-tested: tools/tests/test_spare_swap.py (threads, random calls, compared with a title without the swap).
 #define SW_BATCH 24u                  // entries in one call to the kernel, on the title's stack
 #define SW_BUSY ((int32_t)0x80020010)
