@@ -203,7 +203,7 @@ BROKEN = (
 
 # every file per title: what start_wanted.h takes back, and what is no mark of a start that is still running
 TAKEN = {"rmode-%s.txt", "uncap-%s.txt", "pro_try-%s.strike", "pro_cls-%s.strike", "late60-%s.strike", "camvec-%s.strike", "betaexp-%s.ini", "classic-%s.auto", "pad-%s.txt"}
-OTHER = {
+OTHER = {"own60-%s", 
     "reserve-%s.flag",                                                                 # early_first: a learned size, nothing about a crash
     "safe-%s.boot", "dm_less-%s.try",                                                  # gone at frame 120, before there is a menu
     "memstrike-%s.ini", "adapt-%s.ini", "early-%s.strike", "crash-%s.txt", "crash-%s.prev.txt", "hz_died-%s",   # about crashes
