@@ -419,7 +419,9 @@ int vov_counter(const VovCounter *k, const uint8_t **pal, const uint8_t **pix, u
         ms[i] = 0;
     }
     size_t n = slen(ms);
-    int nw = text_w(&vov_big40, num, -1) + 32, mw = k->detailed ? text_w(&vov_mono20, ms, 1) + 36 : 0;
+    const char *const game = k->game;
+    const int gw = k->detailed && game[0] ? text_w(&vov_mono20, game, 1) : 0, sw = text_w(&vov_mono20, ms, 1);
+    int nw = text_w(&vov_big40, num, -1) + 32, mw = k->detailed ? (gw > sw ? gw : sw) + 36 : 0;
     unsigned W = ((unsigned)(nw + mw) + 15u) & ~15u, H = 64;
     if (W > VOV_W) W = VOV_W;
     VovCounter key = *k; key.out_fps_x10 = (k->out_fps_x10 + 5) / 10 * 10;
@@ -429,7 +431,8 @@ int vov_counter(const VovCounter *k, const uint8_t **pal, const uint8_t **pix, u
         Canvas c; canvas_begin(&c, buf, W, H);
         int split = (int)W > nw ? (int)W - nw : 0;
         if (!mw) rect(&c, 0, 0, split, (int)H, C_NONE);
-        if (mw) { rect(&c, 0, 0, split, (int)H, C_INK); text(&c, &vov_mono20, 18, 40, ms, C_YELLOW, C_INK, 1, split - 8); }
+        if (mw) { rect(&c, 0, 0, split, (int)H, C_INK); text(&c, &vov_mono20, 18, gw ? 54 : 40, ms, C_YELLOW, C_INK, 1, split - 8); }
+        if (gw) text(&c, &vov_mono20, 18, 27, game, C_CREAM, C_INK, 1, split - 8);
         rect(&c, split, 0, nw, (int)H, C_YELLOW);
         text(&c, &vov_big40, split + 16, 47, num, C_INK, C_YELLOW, -1, 0);
         round_corners(&c, 0, 0, (int)W, (int)H, 10);
