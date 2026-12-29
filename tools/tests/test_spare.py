@@ -22,6 +22,7 @@ HDR, MAIN, HOOKS = read("spare.h"), read("main.c"), read("debug_hooks.h")
 SWAP_OFF = r"""// spare_swap.h off (test_spare_swap.py has it on)
 static void sw_arm(int t) { (void)t; }
 static void sw_go(void) {}
+static void sw_off(void) {}
 static int sw_armed(void) { return 0; }
 static int sw_ready(void) { return 0; }
 static int sw_crashed(void) { return 0; }

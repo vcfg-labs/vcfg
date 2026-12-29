@@ -77,7 +77,7 @@ static struct {
 static const char *spare_walk(SpMap *m, int type, int past_pool);
 // spare_swap.h: the title gets other memory instead of the piece. Off: nothing below changes anything.
 static void sw_arm(int type);
-static void sw_go(void);
+static void sw_go(void), sw_off(void);
 static int sw_armed(void), sw_ready(void), sw_crashed(void), sw_held(void);
 static const char *sw_walk(SpMap *m, int type, int past_pool);
 static void sw_place(uint64_t at, uint64_t len), sw_hold(uint64_t at), sw_hold_end(void), sw_io(void);
@@ -445,6 +445,7 @@ static void spare_drop(void)   // a piece that never became the scan-out
     __atomic_store_n(&g_unmapped.va, 0, __ATOMIC_SEQ_CST);
     __atomic_store_n(&g_unmapped.len, 0, __ATOMIC_SEQ_CST);
     sp_unlock();
+    sw_off();
 }
 
 // The piece is black at first. in is up meanwhile, so a call of the title on the piece waits, and it ends the work here.
