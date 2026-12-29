@@ -163,9 +163,10 @@ static inline int hdm_step(HdrMemo *m, uint64_t now, uint32_t flips, int pq, int
 // Frame 120 refuses a start for the first thing in its way. A menu of 60 fps is asked for before the picture (HDR10, another size than 1920x1080), so a
 // game with such a menu never heard that the canvas cannot take its picture and classic 2.36 can: no classic-<title>.auto, no generated frame in any start,
 // whatever it plays at. Players' logs of 2.38, CUSA13186 at 1600x900: two starts behind a menu of 60 without one, the third had a slower menu and wrote the
-// memo, the two after it had FG. So a start that has been under 48 fps for two minutes and for half of its time writes the memo of frame 120 after all, and
-// takes it away again if it goes on as a game of 60.
-#define FMN_LOW 240u   // windows of 0.5 s
+// memo, the two after it had FG. So a start that has been slow for five minutes and for half of its time writes the memo of frame 120 after all, and
+// takes it away again if it goes on as a game of 60. Slow is what classic makes frames for (main.c tick). Five minutes, not two: classic has nothing that
+// lets a true 60 go, and a film at 30 behind the menu would send one there for good.
+#define FMN_LOW 600u   // windows of 0.5 s
 enum { FMN_NONE = 0, FMN_WRITE = 1, FMN_UNDO = 2 };
 typedef struct { int wrote; } FastMenu;   // 2: taken away, once is enough
 static inline int fmn_step(FastMenu *m, uint32_t low, uint32_t all)

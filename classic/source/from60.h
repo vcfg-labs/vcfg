@@ -14,10 +14,10 @@
 //   by its GPU     11.9/2.9  10.1/4.9  8.1/6.9   7.0/7.9   6.4/9.9   6.5/11.9  6.8/15.9
 //   by its CPU     6.3/2.9   9.0/4.9   10.9/6.9  12.0/7.9  10.1/9.9  12.9/11.9 14.1/15.9
 // A game with two buffers can lose more than that (51 alone: 34.7 + 5.8). So the first seconds are compared with the look before them (fr60_pays), and one
-// that loses more than it gains is left alone from 48 on.
+// that loses more than it gains is left alone from 45 on.
 //
 // Generation waits for that buffer (fr60_wait). In 9 of 26 late starts of players there was no memory for it. Then only pairs are left:
-//  - 48 is the line for them. Under it 30 + 30 show a quarter more frames than the game alone, over it a game loses too many of its own.
+//  - 45 is the line for them, by the same count: at 45 alone 30 + 30 cost 15 of the game's own frames and show 15 more, at 47 it is 17 for 13.
 //  - They hold a game at 30, and nothing tells that it could make 60 again: a heavy scene of 8 s kept a true 60 at 30 + 30 to the end of the start.
 //    So the pairs of a start that was a native 60 once pause for a second, as cls60.h does it for the classic engine: after 4 s, a minute later, then
 //    after twice the time each, 8 minutes at most, 2 for a game that has shown more than 33 fps, no limiter. One that makes 53 is let go by the rules
@@ -27,7 +27,7 @@
 #define FROM60_H
 #include <stdint.h>
 
-#define FR60_LINE_X10 480u     // for pairs
+#define FR60_LINE_X10 450u     // for pairs
 #define FR60_FILL_X10 520u     // for the free way
 #define FR60_FREE_X10 330u
 #define FR60_KEEP_X10 530u     // main.c FG60_KEEP_X10: at this rate fg60 calls it a 60
@@ -57,5 +57,28 @@ static inline int fr60_pays(Fr60Pay *p, uint32_t own10, uint32_t raw10, uint32_t
     const uint32_t real10 = p->real / 8u, shown10 = real10 + (gens - p->gens) * 10u / 4u;
     p->n = 4u; p->real = 0u; p->gens = gens;
     return own10 > real10 && shown10 + real10 + 5u < 2u * own10 ? -1 : 1;   // lost: own - real, gained: shown - own
+}
+// Is it a 60 again? The rule there is waits for 52.5 fps with a canvas in every frame, and a 60 near its GPU limit does not get there: 16 ms of its own and 1.3 ms of the
+// canvas are no refresh any more, so behind a heavy scene it stood at 51 + 9 to the end of the start (cadence rig; with two buffers at 41 + 9, from 14.5 ms on). The governor does
+// not tell: it looks at the game without FG once, in the scene that began it. More than 46 with FG is what games of 54 and more make, and gaps that stay open are the sign
+// with two buffers: then a look, 10 s behind the start of generation at the earliest, behind twice the time after each that changed nothing, 4 minutes at most, and at once when the
+// game has become a quarter faster since.
+#define FR60_NEAR_X10 465u
+#define FR60_OPEN_X10 565u
+#define FR60_LOOK_WINS 20u
+typedef struct { uint32_t wait, gens, real, all, low; } Fr60Again;   // low: the slowest since the last look
+static inline int fr60_again(Fr60Again *a, int on, int anew, uint32_t ran, uint32_t raw10, uint32_t gens)   // once a window; ran: windows since generation began; anew: it is left alone, or cannot run
+{
+    const uint32_t made10 = (gens - a->gens) * 20u;
+    a->gens = gens;
+    if (anew || !a->wait) { a->wait = FR60_LOOK_WINS; a->low = 0u; }
+    if (!on) { a->real = a->all = 0u; return 0; }
+    a->real = a->real ? (a->real * 7u + raw10) / 8u : raw10;
+    a->all = a->all ? (a->all * 7u + raw10 + made10) / 8u : raw10 + made10;
+    if (!a->low || a->real < a->low) a->low = a->real;
+    if (ran < FR60_LOOK_WINS || (a->real < FR60_NEAR_X10 && a->all >= FR60_OPEN_X10) || (ran < a->wait && a->real * 4u < a->low * 5u)) return 0;
+    a->wait = a->wait < 240u ? a->wait * 2u : 480u;
+    a->low = a->real;
+    return 1;
 }
 #endif

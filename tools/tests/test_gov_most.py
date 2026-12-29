@@ -8,11 +8,16 @@ and 2.38: the game's own frames on the full tier, on the lighter one and without
  - without it, at 120 Hz, at x3 and for the net on the game's vectors the tenth decides as before
  - on the line the tiers do not go to and fro: the pause of the probe doubles as for every tier
  - the probe of FULL goes by the same number for "without generation" as the trial that kept LITE
+ - heavy and light scenes in turn: LITE is not in a light one, which FULL holds, for more than a good minute, and for 20 s where its own lateness tells; a trial does not
+   begin while the scene changes; a game under 25 on FULL (LOWOWN) is as without the file
+Broken copies of the two rules fail.
 """
 import os
 import pathlib
+import shutil
 import subprocess
 import sys
+import tempfile
 
 HERE = pathlib.Path(__file__).resolve().parent
 os.environ.setdefault("VCFG_TEST_OUT", str(HERE.parents[1] / "build" / "tests" / "gov_most"))
@@ -82,10 +87,37 @@ MAIN = r"""
     /* nothing of ours is asked in a game that is late by itself */
     fresh(1u, 0u, 0u); cv_gov_vb_us = 16683u; cv_gov_pair_slots = 2u; cv_gov_most_on = 1;
     scene(42000u, 41000u, 0u, 41700u); play(20); play(270); ASSERT(at[1] == 0);
+    /* scenes of 2 to 10 minutes in turn; heavy: FULL / LITE / alone, light: FULL holds the 30 */
+    static const struct { uint32_t f, l, o, longest; } s[] = { { 37000u, 33420u, 33367u, 75u }, { 38000u, 34500u, 33400u, 25u }, { 41500u, 38600u, 37500u, 999u } };
+    double low[2] = { 0., 0. };
+    for (uint32_t k = 0; k < 4u; k++) {
+        const uint32_t i = k < 2u ? k : 2u, on = k < 3u; uint64_t heavy = 0, hl = 0, run = 0, worst = 0; uint32_t back = 0;
+        for (uint32_t seed = 1; seed <= 8u; seed++) {
+            fresh(1u, 0u, 0u); cv_gov_vb_us = 16683u; cv_gov_pair_slots = 2u; cv_two_on = cv_two_was = 1; cv_gov_most_on = on; rnd = seed * 7919u;
+            uint64_t end = sim_now + 3600000000ull, next = sim_now; int is_h = 0;
+            while (sim_now < end) {
+                if (sim_now >= next) { is_h ^= 1; rnd = rnd * 1103515245u + 12345u; next = sim_now + (120u + (rnd >> 16 & 0x7fffu) % 480u) * 1000000ull; run = 0; }
+                uint32_t q = cv_gov_tier, p = !is_h ? 33367u : q == 0u ? s[i].f : q == 3u ? s[i].o : s[i].l;
+                rnd = rnd * 1103515245u + 12345u; int32_t nz = (int32_t)((rnd >> 16 & 0x7fffu) % 3001u) - 1500; uint32_t d = (uint32_t)((int32_t)p + (is_h ? nz : nz / 4));
+                sim_now += d; if (is_h) { heavy += d; hl += q == 1u ? d : 0u; } else if (q == 1u) { run += d; if (run > worst) worst = run; }
+                log_clear(); cv_gov_sample(sim_now, d, q ? 2400u : 5300u, 10u);
+                back += seen("trial of tier 1") && cv_gov_tier == 0u;
+            }
+        }
+        double pc = 100.0 * hl / heavy; if (k >= 2u) low[k - 2u] = pc;
+        printf("scenes in turn, %.1f / %.1f, %s: LITE %.0f %% of the heavy ones, at most %.0f s of a light one, %u trials sent back\n", 1e6 / s[i].f, 1e6 / s[i].l, on ? "gov_most" : "off", pc, worst / 1e6, back);
+        ASSERT(worst / 1000000ull < s[i].longest && (k == 3u || pc > 90.) && back < 5u);
+    }
+    ASSERT(low[0] > low[1] - 3.);
+    cv_two_on = cv_two_was = 0;
     printf("test_gov_most: PASS\n");
     return 0;
 }
 """
+
+
+def run() -> subprocess.CompletedProcess:
+    return subprocess.run([str(T.LLVM / "lli.exe"), "--dlopen=msvcrt.dll", str(T.build_bin())], capture_output=True, text=True, timeout=300)
 
 
 def main() -> None:
@@ -93,12 +125,23 @@ def main() -> None:
     b = T.C_BODY.index("    /* Optional CLI replay mode")
     assert a < b
     T.C_BODY = T.C_BODY[:a] + P.HELP + T.C_BODY[a:b] + MAIN
-    bc = T.build_bin()
-    r = subprocess.run([str(T.LLVM / "lli.exe"), "--dlopen=msvcrt.dll", str(bc)], capture_output=True, text=True, timeout=300)
+    r = run()
     print(r.stdout[-9000:])
     if r.returncode:
         print(r.stderr[-1500:])
         raise SystemExit(1)
+    real, live = T.SRC, (T.SRC / "canvas_live.h").read_text(encoding="utf-8")
+    with tempfile.TemporaryDirectory() as d:
+        T.SRC = pathlib.Path(d)
+        for h in [*real.glob("*.h"), *real.glob("*.c")]:
+            shutil.copy(h, d)
+        for name, a, b in (("a trial while the scene changes", "cv_gov_most() && cv_gov_even(t_nat, ex, felt) && ", "cv_gov_most() && "),
+                           ("LITE for four minutes", "(full_up && cv_gov_most() ? cv_gov_most_pause(ex, felt) : cv_gov_backoff)", "cv_gov_backoff")):
+            assert live.count(a) == 1, name
+            (T.SRC / "canvas_live.h").write_text(live.replace(a, b), encoding="utf-8")
+            assert run().returncode, f"a broken copy passes: {name}"
+        T.SRC = real
+    print("broken copies fail")
     src = (HERE.parents[1] / "classic" / "source" / "main.c").read_text(encoding="utf-8", errors="replace")
     assert 'cv_gov_most_on = beta_flag_fd(sceKernelOpen(LOG_DIR "/gov_most", 0, 0), "gov_most", 1);' in src
     on = src[src.index("k_beta_on[]"):]

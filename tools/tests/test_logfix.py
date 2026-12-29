@@ -180,7 +180,7 @@ static void free60_rest(uint32_t r, uint32_t n) {{ (void)r; (void)n; }}   /* tes
 static int fg_forced(void) {{ return 0; }}
 static int hfr_allows_60fps_fg(void) {{ return 0; }}   /* 60 Hz output */
 #include "from60.h"
-static int from60_on(void) {{ return 0; }} static int from60_fills(void) {{ return 0; }} static void from60_ask(void) {{}} static int g_fr60_wait;   /* test_from60 */
+static int from60_on(void) {{ return 0; }} static int from60_fills(void) {{ return 0; }} static void from60_ask(void) {{}} static int g_fr60_wait, g_from60;   /* test_from60 */
 static void ss_miss_drop(void) {{}}
 static int classic_memo_res_check(void) {{ return 0; }}
 static int crash_rotate_stale(void) {{ return 0; }}

@@ -812,6 +812,7 @@ static uint32_t cv_gov_trial, cv_gov_trial_from;
 static uint32_t cv_gov_blk[CV_GOV_LONG], cv_gov_dbl[CV_GOV_LONG], cv_gov_nblk;
 static uint64_t cv_gov_sq[CV_GOV_LONG];   /* the sums of the squared periods of the blocks */
 static uint32_t cv_gov_slk[CV_GOV_LONG];  /* the median GPU slack of the blocks (us) */
+static int32_t cv_gov_most_was;           /* MOST: how late LITE was before the last probe of FULL that failed */
 /* mean excess over the period (us): the long window that raised the suspicion, the window without generation, the
    tier below a probe, the game's own load at its verdict, the tier a trial stepped from; *_v: variance (us^2) */
 static int32_t cv_gov_before, cv_gov_off_ex, cv_gov_base, cv_gov_verdict, cv_gov_from_ex;
@@ -1100,7 +1101,7 @@ static void cv_gov_reset(void)
         cv_gov_own60_backoff = cv_gov_backoff; cv_gov_own60_t = sceKernelGetProcessTime();
     }
     cv_gov_clear_win(); cv_gov_tier = cv_gov_is60 = cv_gov_bound = 0u;
-    cv_gov_backoff = cv_gov_probing = cv_gov_pend_cold = 0u; cv_gov_down_t = 0ull; cv_gov_kept_up = 4u; cv_gov_ceil = 4u; cv_gov_ceil_off = 0;
+    cv_gov_most_was = 0; cv_gov_backoff = cv_gov_probing = cv_gov_pend_cold = 0u; cv_gov_down_t = 0ull; cv_gov_kept_up = 4u; cv_gov_ceil = 4u; cv_gov_ceil_off = 0;
     cv_gov_meas = cv_gov_meas_backoff = cv_gov_meas_tier = 0u; cv_gov_meas_t = 0ull;
     cv_gov_gap_us = 0ull; cv_gov_gap_tier = 4u;
     cv_gov_trial = cv_gov_trial_from = 0u;
@@ -1235,12 +1236,29 @@ static int cv_gov_most(void)
 {
     return cv_gov_most_on && cv_gov_tenth() && cv_gov_n_mids == 1u && cv_gov_vb_us >= 12500u && !cv_gov_is60 && !cv_plan_multi && !cv_fill60 && !cv_gov_net_lost();
 }
+/* How often FULL is asked for again (15 s, doubled so many times). The pause of the other tiers doubles to 4 minutes, and LITE stood for so long in scenes FULL holds. What tells is
+   how late LITE was before the probe that failed: no more by half of what is felt, and the scene is a lighter one. A LITE that held the rate there has nothing to tell: a minute.
+   Not where FULL made under 25 or LITE under 27.7 (LOWOWN): every early return costs half a minute of that FULL */
+static uint32_t cv_gov_most_pause(int32_t ex, int32_t felt)
+{
+    if (cv_gov_most_was >= 2 * felt) return cv_gov_backoff;
+    if (cv_gov_backoff && cv_gov_most_was - ex > felt / 2) return 0u;
+    return cv_gov_most_was < felt / 2 && cv_gov_backoff > 2u ? 2u : cv_gov_backoff;
+}
 /* 1: it stays, -1: it does not, as sure (its gain is under what is felt, beyond the noise), 0: open. lateness: of FULL, of LITE, without FG */
 static int cv_gov_gives(int32_t full, int32_t lite, int32_t off, int32_t felt, uint64_t var)
 {
     int32_t gain = full - lite;
     if (cv_gov_harm(felt - gain, 1, var, 0u)) return -1;
     return cv_gov_harm(gain, felt, var, 0u) && (lite < felt || 2 * gain >= full - off);
+}
+/* 0: the scene is just changing, the two halves of the window are not alike: a trial would weigh LITE against frames of the lighter scene, come out "no faster" and
+   be over for a minute and more. LOWOWN, which asks without this, had 98 % of its heavy scenes on LITE, and 80 % with gov_most on (model, scenes of 2 to 10 minutes) */
+static int cv_gov_even(uint32_t t_nat, int32_t ex, int32_t felt)
+{
+    uint64_t v = 0u;
+    int32_t d = cv_gov_nblk >= CV_GOV_LONG ? cv_gov_ex(CV_GOV_OFFW, t_nat, &v) - ex : 0;
+    return d < felt / 3 && -d < felt / 3;
 }
 /* KNOWN: the lighter tier can take off no more than cv_gov_save tells (before a trial has told: all of FULL's canvas) and no more than `most`,
    and that is no tenth: no trial, the player would see one with a known end */
@@ -1250,7 +1268,7 @@ static int cv_gov_known_no(uint64_t now, int32_t ex, uint32_t t_nat, int32_t mos
     if (!s) s = cv_rate ? gpu_us : 0x7FFFFFFFu;   /* no measured time: nothing is known */
     if (s > (uint32_t)(most > 0 ? most : 0)) s = (uint32_t)(most > 0 ? most : 0);
     int32_t felt = (int32_t)(t_nat / CV_GOV_FELT_DIV);
-    if (cv_gov_most() && (int32_t)s >= felt && (2 * (int32_t)s >= most || ex - (int32_t)s < felt)) return 0;
+    if (cv_gov_most() && cv_gov_even(t_nat, ex, felt) && (int32_t)s >= felt && (2 * (int32_t)s >= most || ex - (int32_t)s < felt)) return 0;
     return cv_gov_tenth() && ((int64_t)s + lose) * (CV_GOV_BUYS + 1) < (int64_t)t_nat + ex + lose;
 }
 /* ALONE: how late the game is without FG (us), as long as that is known: the verdict of that window stands, the game is as late as it was at
@@ -1800,6 +1818,7 @@ static void cv_gov_sample(uint64_t now, uint32_t dt_us, uint32_t gpu_us, uint32_
         cv_gov_probing = 0u;
         if (back) {
             cv_gov_tier = cv_gov_trial_from; if (cv_gov_backoff < 4u) cv_gov_backoff++; cv_gov_kept_up = 4u;
+            if (full) cv_gov_most_was = t_nat + ex >= cv_gov_own_line() ? (int32_t)t_nat : cv_gov_base;
             if (lx) { cv_gov_busy_guard = CV_GOV_BUSY_GUARD; cv_gov_busy_stepped = 1u; }
         }
         else {
@@ -2071,7 +2090,7 @@ static void cv_gov_sample(uint64_t now, uint32_t dt_us, uint32_t gpu_us, uint32_
         /* the time on time counts, not an unbroken row of it: a block between the two lines adds nothing and takes nothing (console 2026-12-24:
            one window 80 us over the line after 11 of 15 s, one after 8, and the net was not asked for again). Late starts anew */
         cv_gov_ok_us += sum;
-        uint64_t need = (freed ? CV_GOV_PROBE_US / 3u : CV_GOV_PROBE_US) << cv_gov_backoff;   /* GOVFREE: its load follows the scene */
+        uint64_t need = (freed ? CV_GOV_PROBE_US / 3u : CV_GOV_PROBE_US) << (full_up && cv_gov_most() ? cv_gov_most_pause(ex, felt) : cv_gov_backoff);   /* GOVFREE: its load follows the scene */
         if (cv_gov_ok_us >= need && now >= cv_gov_down_t && now - cv_gov_down_t >= need) {
             uint32_t prev = cv_gov_tier;
             cv_gov_tier = cv_gov_dearer(prev); if (cv_gov_bound == 2u) cv_gov_bound = 0u;
