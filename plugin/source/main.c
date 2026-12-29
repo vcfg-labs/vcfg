@@ -1471,6 +1471,11 @@ static void crash_guard_check_on_load(void)
     if (pending) {
         fails++;
         g_crash_fail_count = fails;
+    }
+    // One start that ended before 300 flips is, as a rule, a game closed on its first screens: only the second in a row starts without us. The app says
+    // "paused" by the same rule (launcher/src/main.c game_paused).
+    if (pending && fails < 2) lg("crash_guard: %s ended before 300 flips once -> as ever, the second time in a row starts without frame generation\n", g_title_id);
+    if (pending && fails >= 2) {
         g_passive_mode = 1;
         g_known_game = 0;
         snprintf(g_inert_reason, sizeof(g_inert_reason), "SAFE MODE (CRASH #%d)", fails);
@@ -2109,7 +2114,7 @@ static void *io_thread(void *arg)
             g_activation_done = 1;
         }
         if (__atomic_exchange_n(&g_boot_pending_dirty, 0, __ATOMIC_ACQ_REL)) {
-            crash_guard_io_write(1, g_crash_fail_count);
+            crash_guard_io_write(1, g_crash_fail_count);   // the count of the starts before, one more when this one does not get there
         }
         if (!crash_cleared && g_flips >= 300) {
             crash_cleared = 1;
