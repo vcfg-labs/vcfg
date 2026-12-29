@@ -175,6 +175,7 @@ static const char *gv_appver(void) { return g_app; }
 static uint32_t g_tw, g_th, g_td;
 static uint32_t g_scene_w, g_scene_h;   /* another target of the same frame */
 #define PM4RT_TSONLY 0x1000u
+static int sr_size(uint32_t w, uint32_t h) { (void)w; (void)h; return 0; }   /* scene_rect.h: no rectangle */
 typedef struct { uint32_t w, h, draws, flags, zdraws; } pm4_rt_t;
 static uint32_t g_tz, g_sz;             /* depth tested draws of the two */
 typedef struct { pm4_rt_t rt[64]; uint32_t nrt, draws; } pm4_frame_t;

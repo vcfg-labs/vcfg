@@ -474,6 +474,7 @@ static void lg(const char *fmt, ...) {{
 #define GVC_REQ_Z_UNREADABLE 8u
 static volatile uint32_t g_gvc_req = 0;
 static int g_zfg = 1, g_mvfg = 1, g_scan_done = 0, g_gv_neo = 0;
+#include "scene_rect.h"
 static uint32_t g_dw = 1920, g_dh = 1080;
 static struct {{ volatile uint32_t gen; int ok, zrev, seeded, mem_good; uint64_t addr, mem_addr; uint32_t w, h, mem_frames; volatile uint32_t drs_seq; pm4_desc_t d; }} Z;
 static struct {{ volatile uint32_t gen; int ok, wide, seeded; uint64_t addr; uint32_t w, h; pm4_desc_t d; }} V;

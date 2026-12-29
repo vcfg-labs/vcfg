@@ -23,11 +23,16 @@ typedef struct { int kind; uint32_t w, h, pitch, alloc_h, zn, cn; } scene_t;   /
 #define SCENE_DRAWS 16u   // draws a main target needs
 
 static int scene_near(uint32_t a, uint32_t b) { return a + SCENE_TOL - b <= 2u * SCENE_TOL; }
+static uint32_t scene_rect_wh;   // scene_rect.h: the rectangle of the picture the scene fills, w << 16 | h, 0 = all of it: its shape is one too
 // 1 = the shape of the scan-out (10 %), 2 = half its width, 0 = another one (a shadow map, a post-process level)
 static int scene_shape(uint32_t w, uint32_t h, uint32_t dw, uint32_t dh)
 {
     uint64_t x = (uint64_t)w * dh, y = (uint64_t)h * dw;
     if (w < 320u || h < 180u) return 0;
+    if (scene_rect_wh) {
+        const uint64_t p = (uint64_t)w * (scene_rect_wh & 0xFFFFu), q = (uint64_t)h * (scene_rect_wh >> 16);
+        if ((p > q ? p - q : q - p) * 50u <= q) return 1;
+    }
     if ((x > y ? x - y : y - x) * 10u <= y) return 1;
     return (2u * x > y ? 2u * x - y : y - 2u * x) * 10u <= y ? 2 : 0;
 }

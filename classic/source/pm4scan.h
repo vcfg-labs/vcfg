@@ -243,6 +243,25 @@ typedef struct {
 } pm4_pro_disp_t;
 
 typedef struct {
+    uint64_t base, size; pm4_desc_t d; uint32_t w, h, slot, ncol, cb_pitch, cb_slice;
+    uint32_t draws, last, entry, dw;             // draws that wrote it, the last of them (f->draws), the list and the dword of the first
+    uint64_t by, by_size; uint32_t by_kind, by_w, by_h, by_draw;   // the first write into its memory behind `last`: fmt | num << 8 | depth << 16, ~0 a DMA
+    uint32_t rd_ps, rd_cs, rd_last;              // passes over the screen and dispatches that bind it, the draw count at the last one
+    uint64_t cs; uint32_t cs_draw;               // the first dispatch behind `last` that binds another texture in its memory (it may write it)
+} pm4_uv_t;
+// ---- draws that put a picture on a target of the size of the scan-out (scene_rect.h) ----
+#define PM4_MAX_BLIT  12u
+#define PM4_BLIT_LOOK 96u     // so many of a frame are looked at: the scene comes in front of the HUD
+typedef struct {
+    int32_t x, y, w, h;                          // viewport
+    uint32_t sx, sy, scissor, verts, draw, disp; // the scissor's far corner, whether it is on; vertices or indices, 0 = not known; a display buffer
+    uint64_t base, tex; uint32_t tex_w, tex_h;   // the target; the largest texture it samples, or the one of the size of the scene
+    uint32_t scene;                              // ... which it is
+} pm4_blit_t;
+// what gv.c calls such a target instead of by its address, which is another one in the next frame: no address of a game is that high
+#define UV_NAME(slot, num) (0xE0000000000ull | (uint64_t)(num) << 12 | (uint64_t)(slot) << 8)
+static inline int uv_is(uint64_t a) { return a >> 20 == 0xE00000u; }
+typedef struct {
     // ---- configuration (set before pm4_frame_begin) ----
     uint32_t mode;              // PM4_FULL | PM4_TRACK
     pm4_readable_fn readable; pm4_clock_us_fn clock; void *user;
@@ -386,6 +405,10 @@ typedef struct {
     uint32_t lt_until, lt_set;
     uint64_t lt_t0; uint32_t lt_us, lt_out, lt_n;   // a look along the list: since when, how long it may take, 1 = it took too long
     uint32_t light, stop_pos[PM4_MAX_DEPTH + 1], stop_tot[PM4_MAX_DEPTH + 1], rs_lpos[PM4_MAX_DEPTH + 1], rs_ltot[PM4_MAX_DEPTH + 1];
+    // 16_16 UINT / SINT targets of draws with depth and two or more colour targets (uv_on, with PM4_SIZES only: one frame, one walk). What else
+    // the frame does with their memory behind their last draw
+    uint32_t uv_on, nuv; pm4_uv_t uv[4];
+    uint32_t pic_w, pic_h, nblit, blit_all, blit_cur, draw_n; pm4_blit_t blit[PM4_MAX_BLIT];   // pic_w 0: not asked for (PM4_SIZES only)
     uint32_t own_drawn, own_read, own_cs, own_seen;   // bit i: the frame drew into own[i]; a draw bound it as a texture before that,
                                 // i.e. an older picture; a compute shader bound it, to read or to write; anything bound it
     pm4_pro_disp_t pro_disp;    // read-only snapshot of game CB/T# targeting PM4RT_DISPLAY (logged on Pro only)
@@ -399,6 +422,17 @@ static inline uint32_t pm4_own_old(const pm4_frame_t *f)
     return f->own_read | (f->own_drawn ? c & ~f->own_drawn : c & (c - 1u) ? c : 0u);
 }
 void pm4_frame_begin(pm4_frame_t *f);
+// ---- velocity in an integer target (velfind.h) ----
+// Where a frame's lists set colour slot `slot` to a target of this format, pitch and size: packets are hopped over, nothing is decoded, no
+// state is kept but the slot's own five registers. The caller sets the key, reg_n = 0 at the start of a frame, and hands it one list after another
+typedef struct {
+    uint32_t slot, fmt, num, pitch, slice;       // key: CB_COLOR_PITCH / _SLICE as the game sets them
+    int (*readable)(const void *p, size_t n, void *user);
+    uint64_t (*clock)(void *user); void *user; uint64_t until;   // 0: no limit
+    uint32_t reg[5], have;                       // the slot's registers of this frame
+    uint64_t base; uint32_t dw, late;            // found: the address; dwords gone over in this frame; out of time
+} pm4_find_t;
+int pm4_find_cb(pm4_find_t *k, const uint32_t *dcb, uint32_t ndw);   // 1 = found, 0 = not in this list
 // start of one sceGnmSubmit* call (the tracker's entry indices are per call)
 void pm4_call_begin(pm4_frame_t *f);
 // walk one top-level entry (entry = its index in the current call). Returns PM4_OK or an abort code; after an

@@ -122,7 +122,7 @@ void pm4_frame_begin(pm4_frame_t *f)
     f->us = 0; f->abort = 0; f->abort_at_dw = 0;
     f->badpkt = f->bad_hdr = f->bad_at_dw = 0;
     f->nrt = 0; f->nmark = 0; f->cur_mark = 0;
-    f->own_drawn = f->own_read = f->own_cs = f->own_seen = 0;
+    f->own_drawn = f->own_read = f->own_cs = f->own_seen = 0; f->nuv = 0; f->nblit = f->blit_all = f->blit_cur = f->draw_n = 0;
     memset(&f->trk, 0, sizeof(f->trk));
     f->trk.lw_entry = -1; f->trk.al_entry = -1;
     f->last_set = 0; f->pending_tsharp = 0;
@@ -732,6 +732,78 @@ static void taa_merge(pm4_frame_t *cur, const pm4_frame_t *acc)   // pieces: the
     }
 }
 
+// ---- integer velocity (pm4_uv_t, pm4_find_cb) ----
+static void uv_wrote(pm4_frame_t *f, uint64_t base, uint64_t size, uint32_t kind, uint32_t w, uint32_t h, int skip)
+{
+    for (uint32_t i = 0; i < f->nuv; i++) {
+        pm4_uv_t *u = &f->uv[i];
+        if ((int)i == skip || u->by_draw || !ranges_overlap(u->base, u->size, base, size)) continue;
+        u->by = base; u->by_size = size; u->by_kind = kind; u->by_w = w; u->by_h = h; u->by_draw = f->draws;
+    }
+}
+static void uv_draw(pm4_frame_t *f, const tgt_t *t, int n, int zon)
+{
+    int ncb = 0;
+    for (int i = 0; i < n; i++) ncb += t[i].slot < 8u;
+    for (int i = 0; i < n; i++) {
+        const int in = t[i].slot < 8u && t[i].d.fmt == 5u && (t[i].d.num == 4u || t[i].d.num == 5u) && !(t[i].flags & PM4RT_MSAA);
+        uint32_t j = 0;
+        while (in && j < f->nuv && !(f->uv[j].base == t[i].base && f->uv[j].d.num == t[i].d.num && f->uv[j].d.pitch == t[i].d.pitch)) j++;
+        if (in && j == f->nuv && j < 4u && ncb >= 2 && zon && t[i].w >= 640u && t[i].h >= 360u) {
+            pm4_uv_t *u = &f->uv[f->nuv++];
+            const uint32_t *cb = f->ctx + CTX_CB_COLOR0_BASE + CB_STRIDE * t[i].slot;
+            memset(u, 0, sizeof(*u));
+            u->base = t[i].base; u->size = t[i].size; u->d = t[i].d; u->w = t[i].w; u->h = t[i].h; u->slot = t[i].slot; u->ncol = (uint32_t)ncb;
+            u->cb_pitch = cb[CB_PITCH]; u->cb_slice = cb[CB_SLICE]; u->entry = (uint32_t)f->cur_entry; u->dw = f->dwords;
+        }
+        const int me = in && j < f->nuv ? (int)j : -1;
+        if (me >= 0) { pm4_uv_t *u = &f->uv[me]; u->draws++; u->last = f->draws; u->by_draw = 0; }
+        uv_wrote(f, t[i].base, t[i].size, t[i].d.fmt | t[i].d.num << 8 | t[i].d.depth << 16, t[i].w, t[i].h, me);
+    }
+}
+static void uv_tex(pm4_frame_t *f, const uint32_t *t, uint64_t base, int cs)
+{
+    const uint32_t bpp = pm4_cb_bpp((t[1] >> 20) & 0x3Fu);
+    const uint64_t size = (uint64_t)(((t[4] >> 13) & 0x3FFFu) + 1u) * (((t[2] >> 14) & 0x3FFFu) + 1u) * (bpp ? bpp : 4u);
+    for (uint32_t i = 0; i < f->nuv; i++) {
+        pm4_uv_t *u = &f->uv[i];
+        if (u->base == base) { if (cs) u->rd_cs++; else u->rd_ps++; u->rd_last = f->draws; }
+        else if (cs && !u->cs && f->draws >= u->last && ranges_overlap(u->base, u->size, base, size)) { u->cs = base; u->cs_draw = f->draws; }
+    }
+}
+// ---- pm4_blit_t ----
+static void blit_tex(pm4_frame_t *f, const uint32_t *t, uint64_t base)
+{
+    pm4_blit_t *b = &f->blit[f->blit_cur - 1u];
+    const uint32_t w = (t[2] & 0x3FFFu) + 1u, h = ((t[2] >> 14) & 0x3FFFu) + 1u;
+    if (base == b->base || b->scene) return;
+    const pm4_rt_t *z = NULL;
+    for (uint32_t i = 0; i < f->nrt; i++) if (f->rt[i].d.depth && f->rt[i].zdraws >= 16u && (!z || f->rt[i].zdraws > z->zdraws)) z = &f->rt[i];
+    #define NEAR16(a, c) ((a) + 16u - (c) <= 32u)
+    const uint32_t s = z && ((NEAR16(w, z->w) && NEAR16(h, z->h)) || (w == z->d.pitch && h == z->d.alloc_h));
+    #undef NEAR16
+    if (!s && (uint64_t)w * h <= (uint64_t)b->tex_w * b->tex_h) return;
+    b->tex = base; b->tex_w = w; b->tex_h = h; b->scene = s;
+    if (s && w == z->d.pitch && h == z->d.alloc_h) { b->tex_w = z->w; b->tex_h = z->h; }   // the whole allocation is bound, a part of it is the scene
+}
+static void blit_begin(pm4_frame_t *f, const tgt_t *t)
+{
+    const float xs = bits_f32(f->ctx[CTX_PA_CL_VPORT_XSCALE]), xo = bits_f32(f->ctx[CTX_PA_CL_VPORT_XOFFSET]);
+    const float ysr = bits_f32(f->ctx[CTX_PA_CL_VPORT_YSCALE]), ys = ysr < 0.f ? -ysr : ysr, yo = bits_f32(f->ctx[CTX_PA_CL_VPORT_YOFFSET]);
+    f->blit_cur = 0;
+    if (t->d.pitch < f->pic_w || t->d.alloc_h < f->pic_h || t->d.alloc_h > f->pic_h + 128u || f->blit_all >= PM4_BLIT_LOOK) return;
+    if (!(xs >= .25f * (float)f->pic_w && xs <= 4096.f && ys >= .25f * (float)f->pic_h && ys <= 4096.f && xo >= -4096.f && xo <= 8192.f && yo >= -4096.f && yo <= 8192.f)) return;   // half the picture at least
+    f->blit_all++;
+    pm4_blit_t *b = &f->blit[f->nblit < PM4_MAX_BLIT ? f->nblit : PM4_MAX_BLIT - 1u];
+    if (f->nblit < PM4_MAX_BLIT) f->nblit++;
+    else if (b->scene) return;                   // the last place goes to the last draw, but not from the scene's
+    memset(b, 0, sizeof(*b));
+    b->x = (int32_t)(xo - xs + 4096.5f) - 4096; b->y = (int32_t)(yo - ys + 4096.5f) - 4096; b->w = (int32_t)(2.f * xs + .5f); b->h = (int32_t)(2.f * ys + .5f);
+    b->sx = br_x(f->ctx[CTX_PA_SC_VPORT_SCISSOR_0_BR]); b->sy = br_y(f->ctx[CTX_PA_SC_VPORT_SCISSOR_0_BR]); b->scissor = (f->ctx[CTX_PA_SC_MODE_CNTL_0] >> 1) & 1u;
+    b->verts = f->draw_n; b->draw = f->draws; b->base = t->base;
+    for (uint32_t i = 0; i < f->ndisplay; i++) b->disp |= f->display[i] == t->base;
+    f->blit_cur = f->nblit;
+}
 static int tsharp_is_surface_candidate(const uint32_t *t, uint64_t base, tgt_t *out)
 {
     uint32_t dfmt = (t[1] >> 20) & 0x3Fu, nfmt = (t[1] >> 26) & 0xFu;
@@ -784,6 +856,8 @@ static void tsharp_match(pm4_frame_t *f, const uint32_t *t, int cs)
     uint64_t base = ((uint64_t)t[0] << 8) | ((uint64_t)(t[1] & 0x3Fu) << 40);
     if (base < 0x100000ull || base >= (1ull << 44) || ((t[1] >> 8) & 0xFFFu) != 0u) return;
     if (f->taa_in) taa_note(f, t, base);
+    if (f->nuv) uv_tex(f, t, base, cs);
+    if (f->blit_cur) blit_tex(f, t, base);
     for (uint32_t i = 0; i < f->nown; i++) {
         if (f->own[i] != base) continue;
         f->own_seen |= 1u << i;
@@ -1574,9 +1648,13 @@ static void on_draw(pm4_frame_t *f)
             if (r) { r->draws++; r->wdraws++; rt_area(r, &t[i]); }
             if (r && zon) { r->zdraws++; r->wzdraws++; }
         }
-        if (f->nown) {   // an older picture is read by a pass over the whole screen: no depth, one or two targets
+        if (f->uv_on) uv_draw(f, t, n, zon);
+        f->blit_cur = 0;
+        if (f->pic_w && !zon && n && n <= 2 && !t[0].d.depth) blit_begin(f, &t[0]);
+        if (f->nown || f->nuv || f->blit_cur) {   // an older picture is read by a pass over the whole screen: no depth, one or two targets
             if (!zon && n && n <= 2) { scan_user_data(f, f->sh + SH_USER_DATA_PS_0, 1u, -1); scan_user_data(f, f->sh + SH_USER_DATA_VS_0, 0u, -1); }
             for (int i = 0; i < n; i++) for (uint32_t k = 0; k < f->nown; k++) if (f->own[k] == t[i].base && !t[i].d.depth) f->own_drawn |= 1u << k;
+            f->blit_cur = 0;
         }
         return;
     }
@@ -1713,7 +1791,7 @@ static void on_dispatch(pm4_frame_t *f)
     if (f->ncam_watch) cam_watch_step(f, 2u, f->sh + SH_COMPUTE_USER_DATA_0);
     if (lt_stale(f, LT_SET_CS)) return;
     if (rs_before(f, 0)) return;   // resumable walk: before the cursor (or the frame changed)
-    if (f->mode == PM4_SIZES && f->nown) scan_user_data(f, f->sh + SH_COMPUTE_USER_DATA_0, 2u, -1);
+    if (f->mode == PM4_SIZES && (f->nown || f->nuv)) scan_user_data(f, f->sh + SH_COMPUTE_USER_DATA_0, 2u, -1);
     if (f->mode & PM4_FULL) {
         uint32_t th0 = f->tsharp_hits;
         uint32_t ev_id = f->draws + f->dispatches;
@@ -1749,6 +1827,7 @@ static void on_dma(pm4_frame_t *f, const uint32_t *b, uint32_t nb)
             if (r->draws) r->flags |= PM4RT_ALIASED;
         }
     }
+    if (f->uv_on) uv_wrote(f, dst, nbytes, ~0u, 0, 0, -1);
     track_alias(f, dst, nbytes);
 }
 
@@ -2209,6 +2288,7 @@ static int pm4_walk_entry_raw(pm4_frame_t *f, const uint32_t *dcb, uint32_t ndw,
         case OP_DRAW_INDEX_AUTO: case OP_DRAW_INDEX_IMMD: case OP_DRAW_INDEX_MULTI_AUTO: case OP_DRAW_INDEX_OFFSET_2:
         case OP_DRAW_INDEX_INDIRECT_MULTI: case OP_DRAW_INDIRECT_COUNT_MULTI: case OP_DRAW_INDEX_INDIRECT_COUNT_MULTI:
             if (jump_stk) jump_stk = 0;
+            { const uint32_t o = PKT_OP(h), at = o == OP_DRAW_INDEX_AUTO ? 0u : o == OP_DRAW_INDEX_2 ? 3u : o == OP_DRAW_INDEX_OFFSET_2 ? 2u : ~0u; f->draw_n = at < nb ? b[at] : 0u; }
             on_draw(f);
             break;
         case OP_DISPATCH_DIRECT: case OP_DISPATCH_INDIRECT:
@@ -2374,6 +2454,45 @@ int pm4_defer_walk(pm4_frame_t *f, pm4_defer_t *q)
     }
     q->n = 0; q->calls = 0;
     return f->abort;
+}
+
+int pm4_find_cb(pm4_find_t *k, const uint32_t *dcb, uint32_t ndw)
+{
+    struct { const uint32_t *p, *end; } st[4];
+    const uint32_t r0 = CTX_CB_COLOR0_BASE + CB_STRIDE * k->slot;
+    uint32_t left = 256u;
+    int d = 0;
+    if (!dcb || ((uintptr_t)dcb & 3u) || !k->readable(dcb, (size_t)ndw * 4u, k->user)) return 0;
+    st[0].p = dcb; st[0].end = dcb + ndw;
+    while (d >= 0) {
+        const uint32_t *p = st[d].p;
+        if (p >= st[d].end) { d--; continue; }
+        const uint32_t h = *p, type = PKT_TYPE(h);
+        if (type == 2u) { st[d].p++; k->dw++; continue; }
+        const uint32_t n = type == 3u && PKT_OP(h) == OP_NOP && PKT_COUNT(h) == 0x3FFFu ? 1u : PKT_COUNT(h) + 2u;
+        if (type == 1u || n > (uint32_t)(st[d].end - p)) { d--; continue; }
+        st[d].p += n; k->dw += n;
+        if (!--left) { left = 256u; if (k->until && k->clock(k->user) > k->until) { k->late = 1u; return 0; } }
+        if (type != 3u) continue;
+        if (PKT_OP(h) == OP_SET_CONTEXT_REG && n > 2u) {
+            const uint32_t r = p[1] & 0xFFFFu, e = r + n - 2u;
+            if (r > r0 + 4u || e <= r0) continue;
+            for (uint32_t i = 0; i < 5u; i++) if (r0 + i >= r && r0 + i < e) { k->reg[i] = p[2u + r0 + i - r]; k->have |= 1u << i; }
+            if ((k->have & 0x17u) != 0x17u || !k->reg[CB_BASE] || ((k->reg[CB_INFO] >> 2) & 0x1Fu) != k->fmt || ((k->reg[CB_INFO] >> 8) & 7u) != k->num ||
+                ((k->reg[CB_PITCH] ^ k->pitch) & 0x7FFu) || ((k->reg[CB_SLICE] ^ k->slice) & 0x3FFFFFu)) continue;   // the other bits are those of the FMASK
+            k->base = (uint64_t)k->reg[CB_BASE] << 8;
+            return 1;
+        }
+        if (PKT_OP(h) == OP_INDIRECT_BUFFER && n >= 4u) {
+            const uint64_t a = (uint64_t)(p[1] & ~3u) | ((uint64_t)(p[2] & 0xFFFFu) << 32);
+            const uint32_t sz = p[3] & 0xFFFFFu, chain = (p[3] >> 20) & 1u;
+            if (!sz || a < 0x100000ull || a >= (1ull << 47) || (!chain && d == 3) || !k->readable((const void *)(uintptr_t)a, (size_t)sz * 4u, k->user)) { if (chain) d--; continue; }
+            if (!chain) d++;
+            st[d].p = (const uint32_t *)(uintptr_t)a; st[d].end = st[d].p + sz;
+            if (k->dw > (8u << 20)) return 0;   // a chain that leads back to itself
+        }
+    }
+    return 0;
 }
 
 uint32_t pm4_top_count(const uint32_t *p, uint32_t ndw, uint32_t *ibs, uint32_t *draws)
