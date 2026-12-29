@@ -164,6 +164,7 @@ static unsigned char *read_all(const char *p, size_t *n)
 }
 static int write_all(const char *p, const void *d, size_t n) { FILE *f = fopen(p, "wb"); if (!f) return -1; fwrite(d, 1, n, f); fclose(f); return 0; }
 @BODY@
+@X int paused(const char *id) { return (int)game_paused(id, 0); }
 @X int gave_up(const char *id) { return game_paused(id, 0) != 0; }
 @X void run_retry(const char *id, int *turned_off, int *refreshed)
 {
@@ -189,7 +190,7 @@ class TestRetryAction(unittest.TestCase):
         parts = []
         for head in (r"static int ini_int\(", r"static int say_off\(App \*a\)\n", r"static const char \*const k_note\[\]", r"enum \{ NOTE_ADAPT",
                      r"static int size_refused\(const char \*rec, const char \*id\)\n", r"static int size_crashes\(",   # with size_ask_again behind it
-                     r"static int note_gave_up\(int i, const char \*id, char \*path, size_t cap\)\n", r"static int has_note\(", r"static int strike_off\(", r"static int crash_hold\(", r"static unsigned game_paused\("):
+                     r"static int note_gave_up\(int i, const char \*id, char \*path, size_t cap\)\n", r"static int has_note\(", r"static int strike_off\(", r"static int crash_hold\(", r"static const char \*const k_lost\[\]", r"static unsigned game_paused\("):
             p = re.search(head + (r"[^\n]*\n" if "k_note" in head or "NOTE_" in head else r".*?\n\}\n"), src, re.S)
             assert p, head + " not found"
             parts.append(p.group(0))
@@ -237,6 +238,28 @@ class TestRetryAction(unittest.TestCase):
             self.assertFalse((self.cfg / n.replace("<id>", self.ID)).exists(), n)
         for n in kept:
             self.assertTrue((self.cfg / n.replace("<id>", self.ID)).exists(), n)
+
+    def test_a_way_to_memory_closed_by_a_crash_is_shown_and_retried(self) -> None:
+        # until 2026-12-29 neither CHECK-UP nor RETRY knew these marks: the picture in the title's memory stayed off for the whole version
+        for name in ("tailscan", "spare", "spare_swap", "borrow"):
+            f = self.cfg / f"{name}-{self.ID}.lost"
+            f.write_text("a session with it crashed v=0.0-other\n")
+            self.assertEqual(self.lib.paused(self.ID.encode()), 0, name)
+            f.write_text("a session with it crashed v=dev\n")
+            self.assertEqual(self.lib.paused(self.ID.encode()), 16, name)   # CUP_PART
+            self.run_retry()
+            self.assertFalse(f.exists(), name)
+            self.assertEqual(self.lib.paused(self.ID.encode()), 0, name)
+
+    def test_retry_knows_every_mark_of_the_plugin(self) -> None:
+        # a new part of the plugin that can give up in a game has to be told to the app too
+        marks = set()
+        for p in (SRC.parents[1] / "classic" / "source").glob("*.[ch]"):
+            marks |= set(re.findall(r'"/([a-z0-9_]+-%s\.(?:lost|strike|nopool|refused|low|auto|miss|state))\b', p.read_text(encoding="utf-8", errors="replace")))
+        self.assertGreater(len(marks), 12)
+        src = (SRC / "main.c").read_text(encoding="utf-8")
+        known = set(re.findall(r'"([a-z0-9_]+-%s[^"]*)"', src[src.index("*const k_lost[]"):src.index("#define LOST_N")] + self.body))
+        self.assertEqual(sorted(marks - known), [])
 
     def test_a_refused_render_size_can_be_retried(self) -> None:
         # the place works, a start at this size failed: "not at this size, choose another one", and nothing brought it back (review of 2026-12-25)

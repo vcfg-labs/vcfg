@@ -775,6 +775,24 @@ static int strike_off(const char *fmt, const char *id)
     free(b);
     return off;
 }
+// Ways to a picture of ours in memory of the title that a crash or a hang has closed (classic/source/tail_scan.h, spare.h, spare_swap.h, borrow.h):
+// "<why> v=<version>", and for that version only (busy_memo.h mark_holds), so a mark of an older one is no pause
+static const char *const k_lost[] = { "tailscan-%s.lost", "spare-%s.lost", "spare_swap-%s.lost", "borrow-%s.lost" };
+#define LOST_N (sizeof(k_lost) / sizeof(k_lost[0]))
+static int lost_now(const char *fmt, const char *id)
+{
+    char f[64], path[112];
+    size_t n = 0;
+    snprintf(f, sizeof(f), CFGDIR "/%s", fmt);
+    snprintf(path, sizeof(path), f, id);
+    char *b = (char *)read_all(path, &n);
+    if (!b) return 0;
+    const char *ver = g_plugin_ver[0] ? g_plugin_ver : VCFG_VERSION, *at = NULL;
+    for (const char *p = b; (p = strstr(p, " v=")) != NULL; p += 3) at = p + 3;
+    const int now = at && strcspn(at, " \r\n") == strlen(ver) && !strncmp(at, ver, strlen(ver));
+    free(b);
+    return now;
+}
 // What the plugin has given up in this game, CUP_*: do_retry_game takes these files away. Strikes, a state file that still says "failed" and an adapt file that has
 // switched generation off are failed starts; the others are a part that is off in a game that runs.
 static unsigned game_paused(const char *id, int safe_state)
@@ -792,6 +810,7 @@ static unsigned game_paused(const char *id, int safe_state)
     if (has_note("classic-%s.auto", id)) p |= CUP_CLASSIC;   // the plugin's low-memory notice sends the player to RETRY too
     if (has_note("scanout-%s.lost", id) || has_note("ownpool-%s.low", id) || has_note("canvres-%s.lost", id)) p |= CUP_SMALL;
     if (strike_off("camvec-%s.strike", id) || crash_hold(id, 0) == 2) p |= CUP_PART;   // 2: the FPS lock is off
+    for (size_t i = 0; i < LOST_N; i++) if (lost_now(k_lost[i], id)) p |= CUP_PART;
     static const unsigned k_bit[NOTE_N] = { CUP_SCALE, CUP_UNLOCK, CUP_PAD, CUP_START, CUP_PART, CUP_PART };   // k_note
     for (int i = 0; i < NOTE_N; i++) if (note_gave_up(i, id, path, sizeof(path))) p |= k_bit[i];
     return p;
@@ -1278,6 +1297,11 @@ static void do_retry_game(App *a)
     const int report = file_exists(prev);
     for (size_t i = 0; i < sizeof(k_gone) / sizeof(k_gone[0]); i++) {
         snprintf(fmt, sizeof(fmt), CFGDIR "/%s", k_gone[i]);
+        snprintf(path, sizeof(path), fmt, g->id);
+        if (file_exists(path) && remove(path) != 0) left++;
+    }
+    for (size_t i = 0; i < LOST_N; i++) {
+        snprintf(fmt, sizeof(fmt), CFGDIR "/%s", k_lost[i]);
         snprintf(path, sizeof(path), fmt, g->id);
         if (file_exists(path) && remove(path) != 0) left++;
     }
