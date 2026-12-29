@@ -32,6 +32,7 @@ T = r"""
 #include <time.h>
 #include <unistd.h>
 #include <sys/types.h>
+#define off_t int64_t             // 32 bits on Windows
 #define LOG_DIR "/d"
 #define VCFG_TRACE_VERSION "2.38-beta5"
 #define MPP_WALK_MAX 200000u
@@ -55,6 +56,7 @@ static uint8_t gone[NP];          // released
 static int64_t ours = -1;         // first page of our picture while it is mapped
 static uint64_t dm_size = NP * PG;
 static int fail_at, kcalls;       // the n-th entry from now fails
+static int take_null;             // the kernel chooses an address for an entry without one
 static int32_t v_ok(uint64_t v) { return v >= VA0 && v < VA0 + VP * PG; }
 static uint64_t g_buf[16] = { 0x1000 };
 static int g_mbuf_state, g_mid1080, g_mbase = 15, g_ext_attr_slot = -1, g_nbuf, g_ext_nm = 1, g_handle = 7, g_np_mem, g_shave_n;
@@ -81,7 +83,7 @@ static int mark_holds(const char *t, const char *v) { return strstr(t, v) != NUL
 static int flag_fd_text(int fd, char *t, size_t c) { (void)c; if (fd < 0) return 0; strcpy(t, sw_flag); return 1; }
 static uint64_t passed;           // time that the model lets go by
 static uint64_t sceKernelGetProcessTime(void) { struct timespec t; clock_gettime(CLOCK_MONOTONIC, &t); return ((uint64_t)t.tv_sec * 1000000u + (uint64_t)t.tv_nsec / 1000u) * FASTER + __atomic_load_n(&passed, __ATOMIC_RELAXED); }
-static int sceKernelUsleep(unsigned u) { return usleep(u / FASTER + 1u); }
+static int sceKernelUsleep(unsigned u) { usleep(u / FASTER + 1u); return 0; }
 static size_t sceKernelGetDirectMemorySize(void) { return dm_size; }
 static __thread int own; static __thread int my_tid; static int tids;
 static int scePthreadGetthreadid(void) { if (!my_tid) my_tid = __atomic_add_fetch(&tids, 1, __ATOMIC_RELAXED); return my_tid; }
@@ -201,6 +203,7 @@ static int32_t call_orig_batch_map(void *en, int num, int *out, int flags, int b
     int i = 0; int32_t r = 0;
     if (!e || num <= 0) r = (int32_t)0x80020016;
     for (; r == 0 && i < num; i++) {
+        if (take_null && !e[i].start) { take_null = 0; e[i].start = (void *)(VA0 + 7u * PG); }
         if (e[i].operation == 0) r = k_map((uint64_t)(uintptr_t)e[i].start, e[i].length, (uint64_t)e[i].offset);
         else if (e[i].operation == 1) sceKernelMunmap(e[i].start, e[i].length);
         else if (e[i].operation > 4) r = (int32_t)0x80020016;
@@ -328,18 +331,18 @@ static void cases(void)
     CHECK(batch(NULL, 0, &n) != 0 && !g_sw.lock);
     a = 0; fail_at = 2; CHECK(map2(&a, w - G, 3 * G, 0) == (int32_t)0x8002000C && a == 0 && !g_sw.lock);
     for (uint32_t i = 40000u; i < VP - 1u; i++) CHECK(vmap[i] == -1);           // and nothing of it stays
-    // no address given: one part goes, several are refused without a call to the kernel
+    // no address given: one part goes; what would need several gets our picture
     CHECK(set_up()); { const uint64_t h = g_unmapped.at; const int k = kcalls;
-        CHECK(bmap(0, h - G, 2 * G) == SW_BUSY && kcalls == k);
-        CHECK(bmap(0, h + 4u * G, 2 * G) != 0 && kcalls == k + 1 && ours >= 0 && !g_sw.lock); }
+        CHECK(bmap(0, h + 4u * G, 2 * G) != 0 && kcalls == k + 1 && ours >= 0 && !g_sw.lock);
+        take_null = 1; CHECK(bmap(0, h - G, 2 * G) == 0 && ours < 0 && g_sw.gives == 1u && !g_sw.large && !g_sw.failed && !g_sw.lock && vmap[7] == (int32_t)((h - G) / PG)); take_null = 0; }
     // the only free granules lie in the range of the call itself: those that the call does not use are taken
     CHECK(set_up()); { const uint64_t h = g_unmapped.at / SP_GRID;
         CHECK(bmap(VA0, h * SP_GRID, 16u * G) == 0); fill(VA0, 16u * G, 1000); unmap(VA0, 16u * G); sw_refresh();
         for (uint64_t g = 0; g < SP_BITS; g++) if (g < h || g >= h + 20u) sp_clr(g_sw.own, g);
         sw_lock(); for (uint64_t g = h; g < h + 16u; g++) if (g_sw.sub[g]) sw_drop(g); sw_unlock();
         for (uint64_t g = h + 16u; g < h + 20u; g++) { g_sw.sub[g] = (uint16_t)(700u + g - h); g_sw.who[699u + g - h] = (uint16_t)(g + 1u); g_sw.active++; }
-        sw_lock(); CHECK(sw_assign(h * SP_GRID, 20u * G) == 0); for (uint64_t g = h; g < h + 16u; g++) CHECK(!g_sw.sub[g]);
-        g_unmapped.len = 4u * G; CHECK(sw_assign(h * SP_GRID, 20u * G) == 1 && sw_real(h) == h + 16u); g_unmapped.len = 16u * G; sw_unlock(); }
+        sw_lock(); CHECK(sw_assign(h * SP_GRID, 20u * G, 0) == 0); for (uint64_t g = h; g < h + 16u; g++) CHECK(!g_sw.sub[g]);
+        g_unmapped.len = 4u * G; CHECK(sw_assign(h * SP_GRID, 20u * G, 0) == 1 && sw_real(h) == h + 16u); g_unmapped.len = 16u * G; sw_unlock(); }
     // nothing free at all: a lent granule never goes to the title twice
     CHECK(set_up()); { const uint64_t h = g_unmapped.at;
         CHECK(bmap(VA0, h, G) == 0); fill(VA0, G, 7); const uint64_t f = sw_real(h / SP_GRID) * SP_GRID;
@@ -359,19 +362,18 @@ static void cases(void)
         const uint64_t f = sw_real(h / SP_GRID), f2 = sw_real(h / SP_GRID + 1u);
         CHECK(title_rel(f * SP_GRID, G) == 0 && !gone[f * GP] && same(VA0, 2 * G, 7) && g_sw.owed == 1u);        // lent
         CHECK(title_rel(f * SP_GRID, G) == (int32_t)0x80020002 && g_sw.owed == 1u);                               // twice
-        CHECK(title_rel(h, 2 * G) == 0 && vmap[0] == -1 && vmap[GP] == -1 && vmap[9u * GP] == -1 && ours >= 0 && !g_sw.active);   // without an unmap before
-        CHECK(!gone[h / PG] && g_sw.owed == 3u && !sp_bit(g_sw.own, h / SP_GRID));
-        sw_refresh(); CHECK(gone[f * GP] && !gone[f2 * GP] && g_sw.owed == 2u);
+        CHECK(title_rel(h, 2 * G) == 0 && vmap[0] == -1 && vmap[GP] == -1 && vmap[9u * GP] == -1 && ours < 0 && !g_sw.active);   // without an unmap before; our picture goes
+        CHECK(gone[h / PG] && gone[h / PG + 2u * GP - 1u] && !gone[h / PG + 2u * GP] && g_sw.owed == 1u && !sp_bit(g_sw.own, h / SP_GRID));
+        sw_refresh(); CHECK(gone[f * GP] && !gone[f2 * GP] && !g_sw.owed);
         for (int i = 0; i < 16; i++) gone[f * GP + i] = 0;                                                        // allocated again
-        sw_refresh(); CHECK(sp_bit(g_sw.own, f) && !sp_bit(g_sw.freed, f) && bmap(VA0, f * SP_GRID, G) == 0 && vmap[0] == (int32_t)(f * GP));
-        sp_come(h, 1, 1); CHECK(ours < 0); sw_refresh(); CHECK(gone[h / PG] && gone[h / PG + 2u * GP - 1u] && !g_sw.owed && !gone[h / PG + 2u * GP]); }
+        sw_refresh(); CHECK(sp_bit(g_sw.own, f) && !sp_bit(g_sw.freed, f) && bmap(VA0, f * SP_GRID, G) == 0 && vmap[0] == (int32_t)(f * GP)); }
     // a release that the kernel refuses changes nothing
     CHECK(set_up()); { const uint64_t h = g_unmapped.at; CHECK(bmap(VA0, h, G) == 0); fill(VA0, G, 7);
         CHECK(title_rel(h - 2u * G, G) == 0 && title_rel(h - 2u * G, 3u * G) == (int32_t)0x80020002 && same(VA0, G, 7) && g_sw.active == 1u && !gone[h / PG - 1u] && !g_sw.owed); }
     // a mapping that does not go away: its memory is not lent again before a walk has seen that it is free
     CHECK(set_up()); { const uint64_t h = g_unmapped.at; CHECK(bmap(VA0, h, G) == 0); const uint64_t f = sw_real(h / SP_GRID);
-        mun_fail = 1; CHECK(title_rel(h, G) == 0 && !mun_fail && vmap[0] == (int32_t)(f * GP) && (sp_bit(g_sw.used, f) || sp_bit(g_sw.fresh, f)));
-        CHECK(bmap(VA0 + 9u * G, h + G, G) == 0 && sw_real(h / SP_GRID + 1u) != f); }
+        sp_come(h, 1, 1); mun_fail = 1; CHECK(title_rel(h, G) == 0 && !mun_fail && vmap[0] == (int32_t)(f * GP) && (sp_bit(g_sw.used, f) || sp_bit(g_sw.fresh, f)));
+        CHECK(!sw_idle(f, 0) && !g_sw.active); unmap(VA0, G); sw_refresh(); sw_refresh(); CHECK(sw_idle(f, 0)); }
     // another thread has put other memory there after the walk saw the address: it stays
     CHECK(set_up()); CHECK(bmap(VA0, g_unmapped.at, G) == 0); at_look = maps_other;
     CHECK(title_rel(g_unmapped.at, G) == 0 && !at_look && vmap[0] == (int32_t)(300u * GP));
@@ -381,12 +383,13 @@ static void cases(void)
     CHECK(set_up()); CHECK(bmap(VA0, g_unmapped.at, G) == 0); unmap(VA0, G); sw_refresh(); sw_lock(); sw_reclaim(0, 0); sw_unlock();
     CHECK(!g_sw.active && spare_crashed() == 1 && !strcmp(marks, "/d/spare_swap-CUSA00001.lost"));
     spare_drop(); CHECK(sw_armed() && sw_ready());
-    CHECK(set_up()); spare_drop(); CHECK(!sw_armed() && !sw_ready() && !g_sw.lock); marks[0] = 0; g_unmapped.va = 1; CHECK(spare_crashed() == 1 && !strcmp(marks, "/d/spare-CUSA00001.lost"));
+    CHECK(set_up()); spare_refused(); g_mbuf_state = -1; spare_refused(); CHECK(sw_armed() && ours >= 0); g_ext_va[0] = NULL; g_mbuf_state = 1; spare_refused(); CHECK(ours >= 0);
+    g_mbuf_state = -1; spare_refused(); CHECK(ours < 0 && !sw_armed() && !sw_ready() && !g_sw.lock); marks[0] = 0; g_unmapped.va = 1; CHECK(spare_crashed() == 1 && !strcmp(marks, "/d/spare-CUSA00001.lost"));
     // release: a part of a swap stays allocated, the rest goes; all of it with our picture on it goes as well
     CHECK(set_up()); const uint64_t z = g_unmapped.at;
     CHECK(bmap(VA0, z, G) == 0); fill(VA0, G, 7); const uint64_t zf = sw_real(z / SP_GRID);
     CHECK(title_rel(zf * SP_GRID - G, 2 * G) == 0 && gone[(zf - 1u) * GP] && !gone[zf * GP] && same(VA0, G, 7));
-    CHECK(title_rel(z - G, 2 * G) == 0 && gone[z / PG - 1u] && !gone[z / PG] && ours >= 0);
+    CHECK(title_rel(z - G, 2 * G) == 0 && gone[z / PG - 1u] && gone[z / PG] && ours < 0);
     CHECK(!sp_bit(g_sw.own, z / SP_GRID - 1u) && !g_sw.lock);
     CHECK(set_up()); CHECK(bmap(VA0, g_unmapped.at, G) == 0); CHECK(title_rel(0, dm_size) == 0 && ours < 0 && !g_sw.active && gone[0] && gone[NP - 1u]);
     // everything is mapped: the title gets the piece, the kernel refuses nothing
@@ -530,20 +533,98 @@ static void run(uint32_t seed, uint32_t np, uint32_t limit, unsigned ms)   // np
     for (uint32_t i = 0; i < TH + 2u; i++) pthread_join(t[i], NULL);
     if (from0) CHECK(same(rest, from0 * PG, 5));
     CHECK(!takes_over && !g_sw.lock && !g_unmapped.lock && !g_sw.walk && !g_sp_calls);
-    uint32_t act = 0; for (uint32_t i = 0; i < SP_BITS; i++) if (g_sw.sub[i]) { act++; CHECK(g_sw.who[g_sw.sub[i] - 1u] == i + 1u); }
-    uint32_t owed = 0; for (uint32_t i = 0; i < SP_BITS; i++) owed += sp_bit(g_sw.freed, i) != 0;
+    uint32_t act = 0; for (uint32_t i = 0; i < SW_UNITS; i++) if (g_sw.sub[i]) { act++; CHECK(g_sw.who[g_sw.sub[i] - 1u] == i + 1u); }
+    uint32_t owed = 0; for (uint32_t i = 0; i < SW_UNITS; i++) owed += sp_bit(g_sw.freed, i) != 0;
     CHECK(act == g_sw.active && owed == g_sw.owed && again);
     printf("seed %u pages %u limit %u: maps %u, frames %u, swapped %u, split %u, taken back %u, given %u, back %d, late %u, no memory %u, allocated again %u\n", seed, np, limit, maps, frames, g_sw.moved, g_sw.split, g_sw.lost, g_sw.gives, regs, g_unmapped.lates, g_sw.failed, again);
     if (np != NP && regs < 2) printf("near %u clear %u out %u tries %u gone %u | %.1500s\n", g_unmapped.near, g_unmapped.clear, g_unmapped.out, g_unmapped.tries, g_unmapped.gone, said);
     if (np != NP) CHECK(g_sw.gives > 1u && regs > 1);
     CHECK(maps > 100u && g_sw.moved && !g_sw.failed && !g_unmapped.lates);
-    if (np == NP) CHECK(!g_sw.gives && frames > 100u);
+    if (np == NP) CHECK(g_sw.gives < 3u && frames > 100u);   // a walk that loses the processor for long finds every unit touched since, and gives the picture
+}
+static int hold_call;                                                     // a call of another thread that stays in the kernel
+static void *held_call(void *a)
+{
+    (void)a;
+    sw_lock(); sw_fresh(400u * G, PG); const uint32_t way = sw_out(0); CHECK(way && !spare_swap_on());
+    __atomic_store_n(&hold_call, 2, __ATOMIC_RELEASE);
+    while (__atomic_load_n(&hold_call, __ATOMIC_ACQUIRE) != 3) usleep(100);
+    k_map(VA0, PG, 400u * G);
+    sw_in(way);
+    return NULL;
+}
+static void *waits(void *a) { (void)a; sw_lock(); sw_unlock(); return NULL; }
+static void fine_cases(void)   // units of 128 KB, as in the plugin
+{
+    OrbisKernelVirtualQueryInfo v;
+    CHECK(SW_UNIT == PG);
+    // no free granule of 2 MB, one free unit in each: the title gets those
+    CHECK(set_up()); { const uint64_t h = g_unmapped.at;
+        for (uint64_t g = 0; g < NG; g++) if (g < h / G || g >= h / G + 16u) CHECK(bmap(VA0 + g * G, g * G, G - PG) == 0);
+        sw_refresh(); SpMap m; CHECK(!sw_walk(&m, 3, 0)); for (uint64_t g = 0; g < NG; g++) CHECK((g >= h / G && g < h / G + 16u) || sp_bit(m.used, g));
+        const uint64_t va = VA0 + 1100u * G;
+        CHECK(bmap(va, h, 2u * G) == 0 && ours >= 0 && !g_sw.gives && g_sw.active == 2u * GP && g_sw.split == 1u); fill(va, 2u * G, 500);
+        for (uint64_t i = 0; i < 2u * GP; i++) CHECK(vmap[(va - VA0) / PG + i] % (int32_t)GP == (int32_t)GP - 1);
+        vq(va + G, 0, &v); CHECK((uint64_t)(uintptr_t)v.unk01 == va && (uint64_t)(uintptr_t)v.unk02 == va + 2u * G && (uint64_t)v.offset == h);
+        CHECK(same(va, 2u * G, 500)); }
+    // large enough for a display buffer: one physical run, or our picture is given back
+    CHECK(set_up()); { const uint64_t h = g_unmapped.at; sw_big = 4u * G;
+        CHECK(bmap(VA0, h, 4u * G) == 0 && ours >= 0 && !g_sw.split && !g_sw.gives); fill(VA0, 4u * G, 9);
+        for (uint64_t i = 1; i < 4u * GP; i++) CHECK(vmap[i] == vmap[0] + (int32_t)i);
+        CHECK(bmap(VA0 + 8u * G, h - G, 4u * G) == 0 && ours >= 0 && !g_sw.gives); }                                       // on what it has already
+    CHECK(set_up()); { const uint64_t h = g_unmapped.at; const uint32_t act = g_sw.active;
+        CHECK(bmap(VA0 + 8u * G, h - 2u * G, 4u * G) == 0 && ours < 0 && g_sw.gives == 1u && g_sw.large == 1u && g_sw.active == act && vmap[8u * GP] == (int32_t)((h - 2u * G) / PG) && vmap[11u * GP] == (int32_t)((h + G) / PG)); }
+    // the only run that is long enough was used before: a call for a display buffer takes it, any other call takes what is new, in parts
+    for (int large = 0; large < 2; large++) {
+        CHECK(set_up()); const uint64_t h = g_unmapped.at; sw_big = large ? 4u * G : ~0ull;
+        for (uint32_t u = 0, v = 30000u; u < SW_UNITS && u < NP; u++)   // every second granule is in use, but for five of them
+            if (u % (2u * GP) < GP && (u < 300u * GP || u >= 305u * GP) && (u < h / PG || u >= h / PG + 16u * GP)) vmap[v++] = (int32_t)u;
+        sw_set(g_sw.ever, 300u * GP, 305u * GP); sw_refresh();
+        CHECK(bmap(VA0, h, 4u * G) == 0 && ours >= 0 && !g_sw.gives && !g_sw.cut && g_sw.split == !large && !g_sw.stale == !large); }
+    // over a unit that is lent, away from our picture: split, and counted
+    CHECK(set_up()); { const uint64_t h = g_unmapped.at; sw_big = 4u * G; CHECK(bmap(VA0, h, PG) == 0); const uint64_t f = sw_real(h / PG);
+        const int k = kcalls; CHECK(bmap(0, (f / GP - 3u) * G, 4u * G) == SW_BUSY && kcalls == k && g_sw.failed == 1u && ours >= 0 && !g_sw.lock);   // without an address there is no way to split
+        CHECK(bmap(VA0 + 8u * G, (f / GP - 3u) * G, 4u * G) == 0 && ours >= 0 && !g_sw.gives && g_sw.cut == 1u && g_sw.split == 1u); }
+    sw_big = ~0ull;
+    // the type of lent memory has changed: no more of it
+    CHECK(set_up()); { const uint64_t h = g_unmapped.at; CHECK(bmap(VA0, h, PG) == 0); const uint64_t f = sw_real(h / PG);
+        gone[f] = 1; sw_refresh(); gone[f] = 0; CHECK(g_sw.typed && ours >= 0);                                             // the model: no longer in the list of this type
+        sw_io(); CHECK(strstr(said, "changed the type") != NULL);
+        CHECK(bmap(VA0 + G, h + G, PG) == 0 && ours < 0 && g_sw.gives == 1u && !g_sw.large && vmap[GP] == (int32_t)(h / PG + GP)); }
+    // lent memory that the title has released is not of another type
+    CHECK(set_up()); { const uint64_t h = g_unmapped.at; CHECK(bmap(VA0, h, PG) == 0); const uint64_t f = sw_real(h / PG);
+        sw_set(g_sw.freed, f, f + 1u); gone[f] = 1; sw_refresh(); gone[f] = 0; CHECK(!g_sw.typed); }
+    // no address given: the title's own entry is used, and is as before afterwards
+    CHECK(set_up()); { const uint64_t h = g_unmapped.at; OrbisBatchMapEntry e = { NULL, (off_t)h, PG, 0x33, 3, 0, 0 };
+        take_null = 1; CHECK(batch(&e, 1, NULL) == 0 && !take_null && e.start == (void *)(VA0 + 7u * PG) && e.offset == (off_t)h && e.length == PG && vmap[7] == (int32_t)sw_real(h / PG)); }
+    // a call without a swap works in the kernel while a walk begins and ends: what it maps later is not lent
+    CHECK(set_up()); { pthread_t t; hold_call = 1; pthread_create(&t, NULL, held_call, NULL);
+        while (__atomic_load_n(&hold_call, __ATOMIC_ACQUIRE) != 2) usleep(100);
+        const uint64_t u = 400u * GP; CHECK(!g_sw.lock && spare_swap_on());
+        sw_refresh(); sw_refresh(); CHECK(!sw_idle(u, 0) && bmap(VA0 + G, 401u * G, PG) == 0);                                // others go on
+        __atomic_store_n(&hold_call, 3, __ATOMIC_RELEASE); pthread_join(t, NULL);
+        sw_refresh(); CHECK(sp_bit(g_sw.used, u) && !sw_idle(u, 0)); unmap(VA0, PG); sw_refresh(); sw_refresh(); CHECK(sw_idle(u, 0)); }
+    // a release is with the kernel while a walk begins and ends: the walk may have seen the memory before it went
+    CHECK(set_up()); { const uint64_t u = 400u * GP; sw_refresh(); CHECK(sp_bit(g_sw.own, u));
+        sw_lock(); sp_clr(g_sw.own, u); const uint32_t way = sw_out(1); CHECK(way); sw_refresh(); CHECK(!sp_bit(g_sw.own, u));
+        sw_in(way); sw_refresh(); CHECK(sp_bit(g_sw.own, u)); }
+    // the list of such calls is full: the lock stays with the call
+    CHECK(set_up()); for (uint32_t i = 0; i < SW_CALLS; i++) g_sw_out[i].who = 1000 + (int)i;
+    CHECK(bmap(VA0, 0, G) == 0 && !g_sw.lock && title_rel(2u * G, G) == 0 && !g_sw.lock); memset(g_sw_out, 0, sizeof(g_sw_out));
+    // an empty call goes to the kernel once
+    { int n = -1; CHECK(batch(NULL, 0, &n) == (int32_t)0x80020016 && !g_sw.lock); }
+    // a call that never comes back leaves the mark, once; a slow title does not
+    CHECK(set_up()); { pthread_t t; sw_lock(); pthread_create(&t, NULL, waits, NULL);
+        for (int i = 0; i < 400; i++) { usleep(1000); __atomic_add_fetch(&g_sw.turns, 1u, __ATOMIC_RELAXED); } CHECK(!marks[0]);
+        for (int i = 0; i < 20000 && !marks[0]; i++) usleep(1000);
+        sw_unlock(); pthread_join(t, NULL); CHECK(!strcmp(marks, "/d/spare_swap-CUSA00001.lost")); }
 }
 int main(int argc, char **argv)
 {
     setvbuf(stdout, NULL, _IONBF, 0);
     const uint32_t seed = argc > 1 ? (uint32_t)atoi(argv[1]) : 1u;
-    cases();
+    if (SW_UNIT == SP_GRID) cases();
+    else fine_cases();
     if (!bad) run(seed, NP, 3000u, 2000);
     if (!bad) run(seed + 100u, 1280u, 320u, 4000);   // 80 granules, 16 of them are the picture's
     printf(bad ? "BAD %d\n" : "ok\n", bad);
@@ -576,11 +657,20 @@ def main():
     if spare.count(hold) != 1:
         bad.append("the way back does not hold the place")
     spare = spare.replace(hold, "{ void (*f)(void) = between; between = NULL; if (f) f(); } " + hold)
+    big = "#define SW_BIG 0x7E0000ull "
+    swap = read("spare_swap.h")
+    if swap.count(big) != 1:
+        bad.append("the size of a display buffer")
+    swap = swap.replace(big, "static uint64_t sw_big = ~0ull;\n#define SW_BIG sw_big ")   # only fine_cases asks for one physical run
     OUT.mkdir(parents=True, exist_ok=True)
-    (OUT / "t.c").write_text(T.replace("@GLUE@", glue).replace("@HDR@", spare + read("spare_swap.h")), encoding="utf-8")
-    subprocess.run(host_cc.cmd("-std=gnu11", "-O1", "-g", "-fsanitize=address,undefined", "-Wall", "-Wextra", "-Wno-unused", "-Wno-sign-compare", "-pthread",
-                               "-o", str(OUT / "t"), str(OUT / "t.c")), check=True)
-    ps = [subprocess.Popen([str(OUT / "t"), str(s)], stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True) for s in (sys.argv[1:] or ["1", "2"])]
+    text = T.replace("@GLUE@", glue).replace("@HDR@", spare + swap)
+    text = re.sub(r"\blong phys\b", "int64_t phys", text).replace("(long)", "(int64_t)")   # long has 32 bits on Windows
+    (OUT / "t.c").write_text(text, encoding="utf-8")
+    ps = []
+    for exe, unit in (("t", "0x200000ull"), ("fine", "0x20000ull")):   # the cases by hand count in units of 2 MB; the plugin has 128 KB
+        subprocess.run(host_cc.cmd("-std=gnu11", "-O1", "-g", "-fsanitize=address,undefined", "-Wall", "-Wextra", "-Wno-unused", "-Wno-sign-compare", "-pthread",
+                                   "-DSW_UNIT=" + unit, "-DSW_HANG=500u", "-o", str(OUT / exe), str(OUT / "t.c"), posix=True), check=True)
+        ps += [subprocess.Popen([str(OUT / exe), str(s)], stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True) for s in (sys.argv[1:] or ["1", "2"])]
     for p in ps:
         out = p.communicate(timeout=90)[0]
         print(out.strip())

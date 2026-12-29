@@ -39,6 +39,16 @@ static void sp_set(uint8_t *b, uint64_t s, uint64_t e)   // granules [s, e)
 }
 static void sp_own(SpMap *m, uint64_t s, uint64_t e) { sp_set(m->own, (s + SP_GRID - 1u) / SP_GRID, e / SP_GRID); }     // whole granules only
 static void sp_used(SpMap *m, uint64_t s, uint64_t e) { if (e > s) sp_set(m->used, s / SP_GRID, (e + SP_GRID - 1u) / SP_GRID); }
+// The same in the units of spare_swap.h. One granule less than SP_BITS: a unit + 1 has 16 bits there.
+#ifndef SW_UNIT
+#define SW_UNIT 0x20000ull
+#endif
+#define SW_UNITS ((uint32_t)((SP_BITS - (SW_UNIT < SP_GRID)) * (SP_GRID / SW_UNIT)))
+typedef struct { uint8_t own[SW_UNITS / 8], used[SW_UNITS / 8]; } SwMap;
+static void sw_set(uint8_t *b, uint64_t s, uint64_t e)   // units [s, e)
+{
+    for (uint64_t i = s; i < e && i < SW_UNITS; i++) b[i >> 3] |= (uint8_t)(1u << (i & 7u));
+}
 static int sp_near(uint64_t at, uint64_t len, uint64_t s, uint64_t n, uint64_t zone)   // does [s, s + n) come within zone of the piece?
 {
     return n && s < at + len + zone && at < s + n + zone;
@@ -75,6 +85,7 @@ static struct {
     int type;
 } g_unmapped;
 static const char *spare_walk(SpMap *m, int type, int past_pool);
+static uint32_t g_sw_calls[3];                 // for the log: mappings of the title of less than 2 MB, 2 MB, more
 // spare_swap.h: the title gets other memory instead of the piece. Off: nothing below changes anything.
 static void sw_arm(int type);
 static void sw_go(void), sw_off(void);
@@ -394,9 +405,10 @@ static int32_t sp_vq(uint64_t va, int flags, OrbisKernelVirtualQueryInfo *v)   /
                                  (const void *)(uintptr_t)va, flags, v, sizeof(*v))
                            : sceKernelVirtualQuery((const void *)(uintptr_t)va, flags, v, sizeof(*v));
 }
-static const char *sp_walk(SpMap *m, int type, int past_pool)   // fills m, NULL = whole. past_pool: goes on where the title has a kernel pool
+static const char *sp_walk_fine(SpMap *m, int type, int past_pool, SwMap *w)   // fills m, and w if there is one. NULL = whole. past_pool: goes on where the title has a kernel pool
 {
     memset(m, 0, sizeof(*m));
+    if (w) memset(w, 0, sizeof(*w));
     const uint64_t dm = sceKernelGetDirectMemorySize();
     if (dm > SP_BITS * SP_GRID) return "more memory than the map holds";
     uint64_t s = 0, e = 0, pos = 0;
@@ -409,11 +421,16 @@ static const char *sp_walk(SpMap *m, int type, int past_pool)   // fills m, NULL
         if (q.end <= pos || q.start < pos || q.start >= q.end || q.end > dm) return "the list of allocations is not readable";
         pos = q.end;
         if (q.type != type) continue;
-        if (q.start != e) { sp_own(m, s, e); s = q.start; }
+        if (q.start != e) {
+            sp_own(m, s, e);
+            if (w) sw_set(w->own, (s + SW_UNIT - 1u) / SW_UNIT, e / SW_UNIT);
+            s = q.start;
+        }
         e = q.end;
     }
     if (pos < dm && (uint32_t)r != 0x8002000Du) return "the list of allocations is not whole";   // EACCES: nothing at or above
     sp_own(m, s, e);
+    if (w) sw_set(w->own, (s + SW_UNIT - 1u) / SW_UNIT, e / SW_UNIT);
     uint64_t va = 0;
     for (i = 0; i < MPP_WALK_MAX; i++) {
         OrbisKernelVirtualQueryInfo v;
@@ -426,10 +443,13 @@ static const char *sp_walk(SpMap *m, int type, int past_pool)   // fills m, NULL
         if (v.isPooledMemory && past_pool) continue;
         if (v.isPooledMemory) return "the title has a kernel memory pool";
         if (g_unmapped.va && !g_unmapped.out && b >= g_unmapped.va && t <= g_unmapped.va + g_unmapped.len) continue;   // our own mapping
-        if (v.isDirectMemory) sp_used(m, (uint64_t)v.offset, (uint64_t)v.offset + (t - b));
+        if (!v.isDirectMemory) continue;
+        sp_used(m, (uint64_t)v.offset, (uint64_t)v.offset + (t - b));
+        if (w) sw_set(w->used, (uint64_t)v.offset / SW_UNIT, ((uint64_t)v.offset + (t - b) + SW_UNIT - 1u) / SW_UNIT);
     }
     return "the address space has too many regions";
 }
+static const char *sp_walk(SpMap *m, int type, int past_pool) { return sp_walk_fine(m, type, past_pool, NULL); }
 static const char *spare_walk(SpMap *m, int type, int past_pool) { return sw_armed() ? sw_walk(m, type, past_pool) : sp_walk(m, type, past_pool); }
 
 static int spare_free(uint64_t at, uint64_t need)
@@ -447,6 +467,10 @@ static void spare_drop(void)   // a piece that never became the scan-out
     __atomic_store_n(&g_unmapped.len, 0, __ATOMIC_SEQ_CST);
     sp_unlock();
     sw_off();
+}
+static void spare_refused(void)   // a start without generation: the piece is the title's again, unless VideoOut may still show it
+{
+    if (g_mbuf_state != 1 && (uint64_t)(uintptr_t)g_ext_va[0] != g_unmapped.va) spare_drop();
 }
 
 // The piece is black at first. in is up meanwhile, so a call of the title on the piece waits, and it ends the work here.

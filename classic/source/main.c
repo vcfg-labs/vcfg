@@ -727,6 +727,7 @@ static uint64_t br_find(size_t one);   /* borrow.h: an idle display buffer of th
 static int br_refused(int32_t rc);
 static uint64_t spare_find(size_t one);   /* spare.h: physical memory the title owns and has not mapped */
 static void spare_io(void);
+static void spare_refused(void);
 static void memnote_io(uint64_t now);
 static void spare_flip(void);
 static int spare_enter(void);
@@ -744,13 +745,13 @@ static void spare_call_end(int *on);
 static int spare_swap_on(void);   /* spare_swap.h: the title gets other memory instead of the piece */
 static int32_t spare_swap_map(void **addr, size_t len, int type, int prot, int flags, long phys, size_t align, const char *name, int kind);
 static int32_t spare_swap_batch(void *entries, int num, int *out, int flags, int is_bm2);
-typedef struct { int held; int32_t r; } SwRel;
+typedef struct { int held; int32_t r; uint32_t way; } SwRel;
 static int spare_swap_rel(uint64_t phys, uint64_t len, int checked, SwRel *rel);
 static void spare_swap_rel_end(SwRel *rel);
 #define SPARE_SWAP_ON() spare_swap_on()
 #define SPARE_SWAP_MAP(...) spare_swap_map(__VA_ARGS__)
 #define SPARE_SWAP_BATCH(...) spare_swap_batch(__VA_ARGS__)
-#define SPARE_SWAP_REL(phys, len, checked) SwRel sw_rel __attribute__((cleanup(spare_swap_rel_end))) = { 0, 0 }; \
+#define SPARE_SWAP_REL(phys, len, checked) SwRel sw_rel __attribute__((cleanup(spare_swap_rel_end))) = { 0, 0, 0 }; \
     if (spare_swap_rel((uint64_t)(phys), (uint64_t)(len), checked, &sw_rel)) return sw_rel.r
 #define SPARE_SWAP_QUERY(addr, info) spare_swap_query(addr, info)
 static void spare_swap_query(uint64_t addr, OrbisKernelVirtualQueryInfo *v);
@@ -5999,6 +6000,7 @@ static void safe_refuse(const char *why)
     snprintf(g_inert_reason, sizeof(g_inert_reason), "INERT: SAFE %s", why);
     STAGE("safe mode frame %u: refused (%s) -> the game stays native", g_flips, why);
     lg("safe mode: refused at frame %u (%s)\n", g_flips, why);
+    spare_refused();
 #ifdef PRODIAG_ENABLED
     if (g_is_neo > 0 && __atomic_load_n(&g_pro_try_strike_armed, __ATOMIC_ACQUIRE) && g_mbuf_state != 1) {
         char sp[96];
