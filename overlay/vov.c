@@ -13,6 +13,7 @@ static const uint32_t k_rgb[C_N] = { 0, 0xefeee8, 0x0b0b0b, 0xf5d23a, 0xf2502e, 
 typedef struct { uint8_t *pix; uint32_t *pal; unsigned w, h; int npairs; uint8_t pf[15], pb[15]; } Canvas;
 
 static uint8_t *g_mem;
+static unsigned g_cnt_w[2];            // the widest counter so far: SMALL, DETAIL
 static size_t g_buf_sz = VOV_BUF_SZ;   // bytes per buffer
 static unsigned g_nbuf = VOV_NBUF, g_max_h = VOV_MAX_H;
 static int g_cur;                 // buffer drawn last
@@ -229,6 +230,7 @@ static uint32_t hash(const void *p, size_t n)
 static const uint8_t *g_last;
 void vov_init(uint8_t *mem)
 {
+    g_cnt_w[0] = g_cnt_w[1] = 0;
     g_mem = mem; g_buf_sz = VOV_BUF_SZ; g_nbuf = VOV_NBUF; g_max_h = VOV_MAX_H; g_cur = 0; g_tick = 0; g_last = 0;
     for (unsigned i = 0; i < VOV_NBUF; i++) { g_hash[i] = 0; g_used[i] = 0; }
 }
@@ -424,8 +426,11 @@ int vov_counter(const VovCounter *k, const uint8_t **pal, const uint8_t **pix, u
     int nw = text_w(&vov_big40, num, -1) + 32, mw = k->detailed ? (gw > sw ? gw : sw) + 36 : 0;
     unsigned W = ((unsigned)(nw + mw) + 15u) & ~15u, H = 64;
     if (W > VOV_W) W = VOV_W;
+    // Never narrower again: a game that does not clear the edge of its picture (CUSA08609, 5 % on each side) keeps what stood beside the new panel
+    if (W < g_cnt_w[k->detailed != 0]) W = g_cnt_w[k->detailed != 0]; else g_cnt_w[k->detailed != 0] = W;
+    if (!mw) nw = (int)W;
     VovCounter key = *k; key.out_fps_x10 = (k->out_fps_x10 + 5) / 10 * 10;
-    uint32_t hs = hash(&key, sizeof(key)) ^ hash(ms, n) ^ 0x434E5452u;
+    uint32_t hs = hash(&key, sizeof(key)) ^ hash(ms, n) ^ 0x434E5452u ^ W << 8;
     int buf = pick(hs);
     if (!g_hash[buf]) {
         Canvas c; canvas_begin(&c, buf, W, H);
@@ -434,7 +439,7 @@ int vov_counter(const VovCounter *k, const uint8_t **pal, const uint8_t **pix, u
         if (mw) { rect(&c, 0, 0, split, (int)H, C_INK); text(&c, &vov_mono20, 18, gw ? 54 : 40, ms, C_YELLOW, C_INK, 1, split - 8); }
         if (gw) text(&c, &vov_mono20, 18, 27, game, C_CREAM, C_INK, 1, split - 8);
         rect(&c, split, 0, nw, (int)H, C_YELLOW);
-        text(&c, &vov_big40, split + 16, 47, num, C_INK, C_YELLOW, -1, 0);
+        text(&c, &vov_big40, split + (mw ? 16 : (nw - text_w(&vov_big40, num, -1)) / 2), 47, num, C_INK, C_YELLOW, -1, 0);
         round_corners(&c, 0, 0, (int)W, (int)H, 10);
         vov_commit(&c, buf);
         g_hash[buf] = hs;

@@ -12,18 +12,20 @@
 
 /* osd game line core (tools/tests/test_osd_game.py) */
 #define OGL_LOOK_US  5000000u   // one frame is looked at so often
+#define OGL_FLIPS    900u       // not before (as RM_FLIPS of render_mode.h)
 #define OGL_DRAWS    64u        // depth tested draws that make a scene: a menu with one turning thing in it says nothing
 #define OGL_GLYPHS   29         // as wide as "PERFORMANCE X4 120HZ · 10.2 MS", the longest line below it
 enum { OGL_GAME, OGL_SOFT, OGL_SHARP };   // who enlarges: the game (or nobody), our filter
 
-typedef struct { uint32_t scans, mode, wh; } OglSize;   // io thread: frames seen at the last change; the render mode then; what is shown
+typedef struct { uint32_t scans, mode, wh, none; } OglSize;   // io thread: frames seen at the last change; the render mode then; what is shown; frames without a scene since
 // Every io turn that DETAIL is on. scans, w, h, zdraws: gv_target_scans, gv_scene_target. mode: the render mode of now. Returns width << 16 | height, 0 = not known
 static inline uint32_t ogl_size(OglSize *s, uint32_t scans, uint32_t w, uint32_t h, uint32_t zdraws, uint32_t mode)
 {
     if (mode != s->mode) { s->mode = mode; s->scans = scans; s->wh = 0; }   // another size was asked for: the old frames do not count
     if (scans == s->scans) return s->wh;
     s->scans = scans;
-    if (zdraws >= OGL_DRAWS && w >= 320u && h >= 180u && w <= 0x7FFFu && h <= 0x7FFFu) s->wh = w << 16 | h;
+    if (zdraws >= OGL_DRAWS && w >= 320u && h >= 180u && w <= 0x7FFFu && h <= 0x7FFFu) { s->wh = w << 16 | h; s->none = 0; }
+    else if (++s->none >= 2u) s->wh = 0;   // a film or a flat menu: the size of the game before it is not that of now
     return s->wh;
 }
 static inline void ogl_dim(char *b, size_t n, uint32_t w, uint32_t h)   // 16:9 by its height, as everybody calls it
@@ -42,6 +44,7 @@ static inline void ogl_line(char *out, size_t cap, uint32_t own_x10, uint32_t sc
     const char *f = !z[0] || by == OGL_GAME ? "" : by == OGL_SHARP ? " SHARP" : " SOFT";
     const int len = (int)strlen(g) + (g[0] && a[0] ? 3 : 0) + (int)strlen(a) + (z[0] ? 3 + (int)strlen(z) : 0);
     if (len + (int)strlen(f) > OGL_GLYPHS) f = "";
+    if (len > OGL_GLYPHS) z[0] = 0;        // two sizes that are not 16:9: the game's own is the one nobody else says
     snprintf(out, cap, "%s%s%s%s%s%s", g, g[0] && a[0] ? " \xc2\xb7 " : "", a, z[0] ? " \xe2\x86\x92 " : "", z, f);
 }
 /* end osd game line core */

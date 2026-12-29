@@ -29,6 +29,7 @@ static struct {
     const uint32_t *volatile p[GV_LOOK_N];
     uint32_t bytes[GV_LOOK_N];
     volatile uint32_t busy;      // threads that are writing their lists down
+    int own;                     // this look counts for own[]: its time had come, it was not asked for by somebody else only
     uint32_t lost, cut, hits, more;   // hits: frames in a row that read an older picture; more: looks were added for that
     mcache_t mc, fresh;           // what the kernel said about an address: for one walk, for one question
     pm4_frame_t f;
@@ -76,7 +77,7 @@ static void look_walk(void)
     uint32_t n = __atomic_load_n(&g_look.n, __ATOMIC_ACQUIRE);
     g_look.mc.n = g_look.lost = 0;
     f->readable = look_readable; f->readable_fresh = look_fresh; f->region_end = look_region_end; f->clock = pm4_clock;
-    f->nown = __atomic_load_n(&g_own_looks, __ATOMIC_ACQUIRE) ? __atomic_load_n(&g_nown, __ATOMIC_ACQUIRE) : 0u;
+    f->nown = g_look.own && __atomic_load_n(&g_own_looks, __ATOMIC_ACQUIRE) ? __atomic_load_n(&g_nown, __ATOMIC_ACQUIRE) : 0u;
     for (uint32_t i = 0; i < f->nown; i++) f->own[i] = g_own[i];
     const uint32_t np = f->nown ? 0u : __atomic_load_n(&g_look_pair.n, __ATOMIC_ACQUIRE);
     for (uint32_t i = 0; i < np; i++) f->own[i] = g_look_pair.buf[i];
@@ -120,7 +121,7 @@ void gv_look_flip(uint32_t shown)
 // io thread: walks a frame that is noted down, and asks for the next one `every` microseconds after the last. 0 = no more
 void gv_look_io(uint64_t now, uint32_t every)
 {
-    static uint64_t asked;
+    static uint64_t asked, asked_own;
     static uint32_t looks;
     int st = LOOK_SHUT;
     if (__atomic_compare_exchange_n(&g_look.st, &st, LOOK_WALK, 0, __ATOMIC_SEQ_CST, __ATOMIC_ACQUIRE)) {
@@ -158,5 +159,8 @@ void gv_look_io(uint64_t now, uint32_t every)
     if (own && (!every || own < every)) every = own;
     if (__atomic_load_n(&g_look_pair.n, __ATOMIC_ACQUIRE) && (!every || every > g_look_pair.every)) every = g_look_pair.every;
     int idle = LOOK_IDLE;
-    if (every && now - asked >= every && __atomic_compare_exchange_n(&g_look.st, &idle, LOOK_ASKED, 0, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) asked = now;
+    if (every && now - asked >= every && __atomic_compare_exchange_n(&g_look.st, &idle, LOOK_ASKED, 0, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
+        asked = now;
+        if ((g_look.own = own && now - asked_own >= own) != 0) asked_own = now;
+    }
 }

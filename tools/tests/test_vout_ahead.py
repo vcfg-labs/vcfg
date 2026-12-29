@@ -241,7 +241,7 @@ def places():
     rc, out = run_c(LOOK.replace("@PART@", rig.between(look, "static struct { uint64_t buf[4];", "static int look_readable(")))
     check(rc == 0, "what a look says: " + out)
     walk = rig.func(look, "static void look_walk(void)")
-    check(walk.index("f->nown = __atomic_load_n(&g_own_looks") < walk.index("const uint32_t np = f->nown ? 0u :") < walk.index("pm4_frame_begin(f)"), "the looks of Upscaling come first, and are as they were")
+    check(walk.index("f->nown = g_look.own && __atomic_load_n(&g_own_looks") < walk.index("const uint32_t np = f->nown ? 0u :") < walk.index("pm4_frame_begin(f)"), "the looks of Upscaling come first, and are as they were")
     m = read("main.c")
     for name in ("sceGnmSubmitCommandBuffers_hook", "sceGnmSubmitCommandBuffersForWorkload_hook"):
         h = rig.func(m, f"int32_t {name}(uint32_t")

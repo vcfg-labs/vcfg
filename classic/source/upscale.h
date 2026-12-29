@@ -887,7 +887,7 @@ static void ups_front_register(int32_t handle, int32_t start, void *const **addr
 static int ups_by(void)
 {
     const uint32_t flips = g_flips + g_vo_submit_flips;
-    return g_cfg.upscaler && (g_ups.fn ? !g_ups.undo || (g_uns_verdict == 2 && g_ups.undo_soft < 0) : g_shp.done && flips - g_shp.done < 120u) ? OGL_SHARP : OGL_SOFT;
+    return g_cfg.upscaler && !(g_ups.fn && g_ups.shared && !ups_pre_now()) && (g_ups.fn ? !g_ups.undo || (g_uns_verdict == 2 && g_ups.undo_soft < 0) : g_shp.done && flips - g_shp.done < 120u) ? OGL_SHARP : OGL_SOFT;
 }
 #endif
 #ifdef OPT_ROW_UPSCALER   // a host harness without opt_status.h has no menu

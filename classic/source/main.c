@@ -2705,7 +2705,7 @@ static void osd_build_slot(uint8_t *osd_mem, uint32_t *xy_out, uint32_t *wh_out,
                     snprintf(k.badge, sizeof(k.badge), "%s", opt_fg_mode_badge(av));
             }
 #ifdef OSD_GAME_LINE
-            const uint32_t own = ofps > rfps + 20u ? rfps : 0u;
+            const uint32_t own = __atomic_load_n(&g_st_fg_on, __ATOMIC_RELAXED) && ofps > rfps + 20u ? rfps : 0u;   // right behind a pause the mean of what was shown still falls
             ogl_line(k.game, sizeof(k.game), own, __atomic_load_n(&g_ogl_wh, __ATOMIC_ACQUIRE), g_bw, g_bh, (int)__atomic_load_n(&g_ogl_by, __ATOMIC_ACQUIRE));
 #endif
         }
@@ -11522,7 +11522,7 @@ static uint32_t ogl_io(uint32_t every)
 {
     static OglSize s;
     uint32_t w = 0, h = 0;
-    if (g_cfg.overlay <= 0 || (g_cfg.overlay & 1)) return every;   // not DETAIL
+    if (g_cfg.overlay <= 0 || (g_cfg.overlay & 1) || g_flips + g_vo_submit_flips < OGL_FLIPS) return every;   // not DETAIL; the first menus say nothing, to rm_size_note either
     const uint32_t z = gv_scene_target(&w, &h), mode = (uint32_t)rm_now();
     __atomic_store_n(&g_ogl_wh, ogl_size(&s, gv_target_scans(), w, h, z, mode), __ATOMIC_RELEASE);
     __atomic_store_n(&g_ogl_by, mode ? (uint32_t)ups_by() : OGL_GAME, __ATOMIC_RELEASE);
