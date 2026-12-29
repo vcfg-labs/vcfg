@@ -599,7 +599,7 @@ def part_c() -> None:
     # R.rs: wait / active are written only by pm4_resume_step / that memset (and the memset of R), so they stay 0 without
     # a resumable walk; gv.c itself sets the walk options (xcall .. jump) and the piece count of the long search
     writes = re.findall(r"R\.rs\.[a-z_]+\s*(?:=|\+\+|--|\+=|-=)(?!=)|R\.rs\.wait--", GV)
-    assert [w for w in writes if not re.match(r"R\.rs\.(xcall|weak|fine|jump|pieces) =", w)] == ["R.rs.wait--"], writes
+    assert [w for w in writes if not re.match(r"R\.rs\.(xcall|weak|fine|jump|light|pieces) =", w)] == ["R.rs.wait--"], writes
     assert "if (scan && R.rs.wait) { R.rs.wait--; scan = 0; }" in fb
     # the static init + the decision + the disarm, and the two fallbacks of a pin that no scan sees (search again)
     assert sorted(re.findall(r"g_mvsearch\s*= (\w+);", GV)) == ["0", "0", "1", "1", "wide"]

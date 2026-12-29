@@ -572,6 +572,22 @@ static uint64_t g_taa_src = 0;                          // IO thread: geometry v
 static uint32_t g_taa_skip_vscan = 0;                   // taa2-b: last scan count gvs_tick saw a target in the check
 static uint64_t g_taa_vel = 0, g_taa_hist = 0;          // IO thread: velocity / history of the last confirmed pass
 static uint64_t g_taa_depth = 0;                        // depthfix: depth the last confirmed TAA pass reads (0 = none)
+// scan_heavy: a frame of thousands of draws and a velocity in a four-channel target. On by default, both parts only where
+// a title has no vectors today; the file scan_heavy with the word 'off' turns them off. (1) After a scan that did not get
+// through a game frame and left no 16_16 candidate, a light walk (pm4_frame_t.light) of the whole frame runs in the pause
+// before the next scan, at most GVS_30FPS_WALK_US a frame. (2) A 16_16_16_16 target the frame itself shows to be the
+// velocity (pm4_v4_rt_t) becomes a candidate below every 16_16 one: it never takes a trial from them, the scans go on at
+// the pace of a search without a target, and its failure ends nothing.
+#define V4_TAA      3u                                  // mv_cand_t.taa of such a candidate
+#define V4_DEAD_US  120000000u                          // every decode failed: not picked again for so long (addresses move here)
+#define V4_CACHED   3u                                  // scans without a candidate before a title with stored 16_16 vectors gets a light walk
+static int g_heavy = 1;
+static volatile int g_light_scan = 0;                   // the scan under way (g_scan_state) is a light walk
+static uint32_t g_light_on = 0, g_light_miss = 0;       // IO thread: light walks this session; scans without a candidate in a row
+static uint64_t g_v4_vel = 0;                           // IO thread: the four-channel velocity the last scan saw
+static struct { uint64_t base, until; } g_v4_dead[4];
+static struct { gvw_dec_t d; uint32_t num, w, h; } g_v4_known;   // IO thread: the decode proven on such a target, w 0 = none
+static void v4_forget(int k);                           // g_mvc[k] and the decodes tried there
 static uint32_t g_taa_found = 0, g_taa_none = 0, g_taa_cand = 0, g_taa_said_none = 0, g_taa_skip_req = 0;
 static struct { int n; mv_cand_t c[MV_MAX]; } MVD;            // frozen at dump start (published by g_pd_want)
 static int g_probe = 0;                         // armed for this title by the depth_probe file
@@ -919,6 +935,7 @@ static int g_zero_slow = 0;                                // g_search_slow came
 static uint64_t g_zero_slow_z = 0;                         // depth address when g_zero_slow armed
 static volatile uint32_t g_verdict_req = 0;                // early checkpoint flush: 1 V+Z, 2 3x0-cand, 4 give-up, 8 slow
 static int gvc_has_v(void);
+static uint32_t gvc_v_fmt(void);
 #define MVW_N 8
 #define MVW_BAN_MOV_MIN 24u   // minimum real moving frames across a candidate's decodes before session / gvcache ban
 static struct { uint64_t base; int hyp; uint32_t mov; int mov_seen; uint32_t sil, sil_scan; } g_mvw[MVW_N];   // IO thread: current decode & motion per address
@@ -1790,6 +1807,7 @@ static void gvs_init_walk(int notify)
 static void gvcam_load_with_probe(void);
 static void taa_reset(void);
 static void taa_load(void);
+static void heavy_load(void);
 // canvas build: /data/bb_probe/depth_probe (diagnostics, dumps) and /data/bb_probe/depth_fg (the frame generator reads
 // the game's depth, see gv_zfg_target) both arm the scanner part of gv for the titles they list (or '*').
 static volatile int g_depthless_gv_flag;
@@ -1867,6 +1885,7 @@ int gv_probe_load(void *(*alloc)(size_t, size_t, int))
     g_mvw_ndead = 0; g_mvw_dead_gvc = 0; g_mvw_mov_us = 0; g_mvw_retry_mov0 = 0; g_mvw_retry_pend = 0; g_mvw_retry_done = 0;
     taa_reset();   // TAA resolve pass detector: state + the gv_taa flag file
     taa_load();
+    heavy_load();
     memset(&R, 0, sizeof(R));
     R.pf.readable = pm4_readable; R.pf.readable_fresh = pm4_readable_fresh; R.pf.region_end = pm4_region_end; R.pf.clock = pm4_clock;
     R.pf.budget_us = 10000; R.pf.max_dwords = 8u << 20;
@@ -2141,7 +2160,7 @@ static void frame_begin(void)
         if (fdt2 >= GVS_SLOW_FRAME_DT_US && R.pf.budget_us > GVS_30FPS_WALK_US)
             R.pf.budget_us = GVS_30FPS_WALK_US;
     }
-    if (R.mode == PM4_FULL && g_probe && gv_resumable_walk() && g_walk_stuck_boost &&
+    if (R.mode == PM4_FULL && g_probe && gv_resumable_walk() && g_walk_stuck_boost && !g_light_scan &&
         !g_scan_only && !g_cam_only_scan && !g_walk_stuck_capped &&
         !__atomic_load_n(&g_search_slow, __ATOMIC_RELAXED) &&
         !__atomic_load_n(&g_search_locked, __ATOMIC_RELAXED) &&
@@ -2162,17 +2181,22 @@ static void frame_begin(void)
             }
         }
     }
+    int light = R.mode == PM4_FULL && g_probe && g_light_scan && gv_resumable_walk();
+    if (light && R.pf.budget_us > GVS_30FPS_WALK_US) R.pf.budget_us = GVS_30FPS_WALK_US;
+    if (!R.rs.active) R.rs.light = (uint32_t)light;
     if (R.mode == PM4_FULL) g_last_scan_budget_us = R.pf.budget_us;
-    R.pf.rs_on = 0; R.pf.rs_xcall = 0; R.pf.rs_weak = 0; R.pf.budget_fine = 0;   // pm4_resume_arm sets them for a scan
+    R.pf.light = 0; R.pf.rs_on = 0; R.pf.rs_xcall = 0; R.pf.rs_weak = 0; R.pf.budget_fine = 0;   // pm4_resume_arm sets them for a scan
     if (R.mode == PM4_FULL && g_probe && gv_resumable_walk()) pm4_resume_arm(&R.rs, &R.pf);
-    R.pf.cam_on = (uint32_t)(gvcam_active() && !GCAM.off && !GCAM.stuck);
+    R.pf.cam_on = (uint32_t)(gvcam_active() && !GCAM.off && !GCAM.stuck && !R.pf.light);
     // TAA detector (taa_scan): scan walks of the velocity SEARCH only; nothing once LOCKED, after the vector search
     // ended (g_mv_done) or in the cam-only scans
     R.pf.taa_on = R.mode == PM4_FULL && g_probe && (g_mvfg || g_gvwide) && !g_cam_only_scan && !g_scan_only &&
                   !__atomic_load_n(&g_mv_done, __ATOMIC_RELAXED) && !__atomic_load_n(&g_search_locked, __ATOMIC_RELAXED);
+    R.pf.v4_on = R.pf.taa_on && g_heavy;
     scene_size(&R.pf.taa_sw, &R.pf.taa_sh);
     if (g_camcb) gvcam_frame_begin();
     pm4_frame_begin(&R.pf);
+    if (R.pf.v4_on && R.pf.rs_on) pm4_v4_carry(&R.pf, &g_scan);
     R.m0_calls = g_mc_calls; R.m0_q = g_mq; R.m0_gap = g_mq_gap; R.m0_us = g_mq_us;
     R.frames++;
 }
@@ -3162,6 +3186,20 @@ static void taa_reset(void)
     g_taa_vel = g_taa_hist = 0; g_taa_depth = 0;
     g_taa_found = g_taa_none = g_taa_cand = g_taa_said_none = g_taa_skip_req = 0;
     g_taa_src = 0; g_taa_skip_vscan = 0;
+    g_light_scan = 0; g_light_on = g_light_miss = 0; g_v4_vel = 0;
+    memset(g_v4_dead, 0, sizeof(g_v4_dead));
+}
+static void heavy_load(void)
+{
+    char b[16];
+    int fd = sceKernelOpen(GV_DIR "/scan_heavy", 0, 0);
+    g_heavy = 1;
+    if (fd < 0) return;
+    long n = (long)sceKernelRead(fd, b, sizeof(b) - 1);
+    sceKernelClose(fd);
+    b[n > 0 ? n : 0] = 0;
+    g_heavy = strncmp(b, "off", 3) != 0;
+    klog("[bb_probe] scan_heavy: %s\n", g_heavy ? "on" : "off (no light walk, no four-channel velocity)");
 }
 static void taa_load(void)
 {
@@ -3235,8 +3273,40 @@ static void taa_scan(pm4_frame_t *f)
     if (g_taa_skip && !gvc_has_v()) g_taa_skip_req = 1;   // gvs_tick: taken only with no V / pin / trusted target
 }
 
+// the four-channel velocity of this scan (after taa_scan, before mv_collect)
+static int v4_dead(uint64_t base)
+{
+    uint64_t now = sceKernelGetProcessTime();
+    for (uint32_t i = 0; i < 4u; i++) if (g_v4_dead[i].base == base && now < g_v4_dead[i].until) return 1;
+    return 0;
+}
+// the target in the check is one, and nothing has proven it yet
+static int v4_trial(void)
+{
+    return V.ok && V.wide && !V.seeded && V.d.fmt == 12u && !__atomic_load_n(&V.id, __ATOMIC_ACQUIRE);
+}
+static void v4_scan(pm4_frame_t *f)
+{
+    uint64_t was = g_v4_vel;
+    g_v4_vel = 0;
+    if (!f->v4_on) return;
+    for (uint32_t i = 0; i < f->ntaa; i++) if (f->taa[i].ok) return;   // this frame has a two-channel one
+    int b = pm4_v4_pick(f, v4_dead);
+    if (b < 0) return;
+    const pm4_taa_t *a = &f->v4[b];
+    g_v4_vel = a->vel;
+    for (int k = g_mvc_n - 1; k >= 0; k--)                             // the target moved: its old address holds something else
+        if (g_mvc[k].taa == V4_TAA && g_mvc[k].base != a->vel) v4_forget(k);
+    if (a->vel == was) return;
+    lg("GV TAA pass: scan %u, %s event %u (%u events), vel=%010llx 16_16_16_16 FLOAT %ux%u hist=%010llx + %010llx depth=%010llx | four "
+       "channels, a G-buffer target: a candidate below the 16_16 ones\n", P.scans, a->cs ? "CS" : "PS", a->ev, a->hits, (unsigned long long)a->vel,
+       a->vel_w, a->vel_h, (unsigned long long)a->hist[0], (unsigned long long)a->hist[1], (unsigned long long)a->depth);
+    gvw_note("V4 %010llx 16_16_16_16 FLOAT %ux%u: the velocity by the frame's structure (%s event %u)\n", (unsigned long long)a->vel,
+             a->vel_w, a->vel_h, a->cs ? "CS" : "PS", a->ev);
+}
 static int mv_score(const mv_cand_t *c)
 {
+    if (c->taa == V4_TAA) return GVW_MIN_SCORE;
     uint32_t sw, sh;
     scene_size(&sw, &sh);
     int s = c->d.num == 7 ? 30 : c->d.num == 1 ? 20 : c->d.num == 0 ? 15 : 0;
@@ -3293,13 +3363,15 @@ static void mv_collect(const pm4_frame_t *f)
     for (uint32_t i = 0; i < f->nrt; i++) {
         const pm4_rt_t *r = &f->rt[i];
         if (r->d.depth || (r->flags & (PM4RT_DISPLAY | PM4RT_MSAA))) continue;
-        // mv32: 2 x 32-bit FLOAT or 16_16_16_16 when a confirmed TAA resolve pass reads it (taa_scan); 16_16 as before
+        // mv32: 2 x 32-bit FLOAT when a confirmed TAA resolve pass reads it (taa_scan), 16_16_16_16 FLOAT by v4_scan; 16_16 as before
         if (r->d.fmt != 5u &&
             !((r->d.fmt == 11u && r->d.num == 7u) && g_taa_vel && r->base == g_taa_vel) &&
-            !(r->d.fmt == 12u && (r->d.num == 7u || r->d.num == 1u || r->d.num == 0u) && g_taa_vel && r->base == g_taa_vel)) continue;
+            !(r->d.fmt == 12u && (r->d.num == 7u || r->d.num == 1u || r->d.num == 0u) && g_taa_vel && r->base == g_taa_vel) &&
+            !(r->d.fmt == 12u && r->d.num == 7u && g_v4_vel && r->base == g_v4_vel)) continue;
         if (r->w < sw / 2u || r->h < sh / 2u) continue;
         int j = -1;
         for (int k = 0; k < g_mvc_n; k++) if (g_mvc[k].base == r->base) { j = k; break; }
+        if (j >= 0 && g_mvc[j].d.fmt == 12u && r->d.fmt != 12u) { v4_forget(j); j = -1; }   // a 16_16 target lies there now
         int fresh = j < 0;
         if (fresh) {
             if (g_mvc_n < MV_NC) j = g_mvc_n++;
@@ -3345,8 +3417,9 @@ static void mv_collect(const pm4_frame_t *f)
         if (r->samp_cs > c->samp_cs) c->samp_cs = r->samp_cs;
         c->seen++; c->scan = P.scans;
         if (f->draws > c->fdraws) c->fdraws = f->draws;
-        if (g_taa_vel && c->base == g_taa_vel && c->taa != 2u) c->taa = 1;   // read by a confirmed TAA pass (sticky)
+        if (g_taa_vel && c->base == g_taa_vel && c->taa != 2u && c->taa != V4_TAA) c->taa = 1;   // read by a confirmed TAA pass (sticky)
         if (g_taa_src && c->base == g_taa_src) c->taa = 2u;                   // taa2: its geometry source (sticky)
+        else if (g_v4_vel && c->base == g_v4_vel && r->d.fmt == 12u) c->taa = V4_TAA;
         else if (g_taa_src && c->taa == 2u) c->taa = 0;   // taa2-b: an older source, replaced by another one
     }
     for (int k = 0; k < g_mvc_n; k++) g_mvc[k].score = mv_score(&g_mvc[k]);
@@ -3354,14 +3427,31 @@ static void mv_collect(const pm4_frame_t *f)
         const mv_cand_t *c = &g_mvc[k];
         lg("GVP mv cand %d: %010llx %s %s %ux%u pitch %u allocH %u tile %u (capture T#: %s pitch %u tile %u) | draws %u "
            "zdraws %u slots %03x flags %04x sampled ps %u cs %u | ord %u seen %u last scan %u | score %d%s%s%s\n", k,
-           (unsigned long long)c->base, c->d.fmt == 11u ? "32_32" : "16_16", pm4_num_name(c->d.num), c->w, c->h, c->d.pitch,
+           (unsigned long long)c->base, c->d.fmt == 12u ? "16_16_16_16" : c->d.fmt == 11u ? "32_32" : "16_16", pm4_num_name(c->d.num), c->w, c->h, c->d.pitch,
            c->d.alloc_h, c->d.tile, c->tok ? "game" : "CB", c->cap.pitch, c->cap.tile, c->draws, c->zdraws, c->slots, c->flags, c->samp_ps,
            c->samp_cs, c->ord, c->seen, c->scan, c->score, g_gvwide && !c->wdraws ? " | writer unknown (T#-only)" : "",
-           g_gvwide && c->late ? " | sampled late" : "", g_taa_boost && c->taa ? (c->taa == 2u ? " | TAA velocity source" : " | TAA velocity") : "");
+           g_gvwide && c->late ? " | sampled late" : "", c->taa == V4_TAA ? " | four-channel velocity" : g_taa_boost && c->taa ? (c->taa == 2u ? " | TAA velocity source" : " | TAA velocity") : "");
     }
 }
 
 // ---- gv_wide: IO thread (mvfg_pick when the standard gate found nothing, gv_mvfg_invalid of a wide target)
+static int mvc_rank(const mv_cand_t *c) { return 2 * c->score - (c->taa == V4_TAA); }   // below a 16_16 one of the same score
+// a four-channel target seen before under another address: the decode proven there is tried first (and proven again)
+static int v4_known_first(uint32_t num, uint32_t w, uint32_t h, gvw_dec_t *o, int n, int max)
+{
+    if (!g_v4_known.w || g_v4_known.num != num || g_v4_known.w != w || g_v4_known.h != h) return n;
+    const gvw_dec_t *k = &g_v4_known.d;
+    int i = 0;
+    while (i < n && !(o[i].ax == k->ax && o[i].ay == k->ay && o[i].bx == k->bx && o[i].by == k->by)) i++;
+    if (i == n) {
+        if (n >= max) return n;
+        o[n++] = *k;
+    }
+    gvw_dec_t d = o[i];
+    for (; i > 0; i--) o[i] = o[i - 1];
+    o[0] = d;
+    return n;
+}
 static int g_gvwide_ext = 1;
 #if GV_FIT
 // gvfit (gvfit.h): the canvas thread hands one gmv_stats frame of the shadow to the IO thread (one slot, dropped while
@@ -3466,6 +3556,11 @@ static void mvw_reset_cand(uint64_t base)
     if (g_gvf_addr == base) g_gvf_addr = 0;
 #endif
 }
+static void v4_forget(int k)
+{
+    mvw_reset_cand(g_mvc[k].base);
+    for (g_mvc_n--; k < g_mvc_n; k++) g_mvc[k] = g_mvc[k + 1];
+}
 // the same ban as mvfg_pick's (MVFG_BAN_US)
 static void mvw_ban(uint64_t base, uint64_t now)
 {
@@ -3531,6 +3626,20 @@ static int mvw_all_banned_retry_tick(void)
     gvw_note("RETRY all banned: clearing bans after 60 s of real motion for one retry round\n");
     return 1;
 }
+// a four-channel candidate whose every decode failed: out of the list, and nothing else ends with it (no give-up, no ban in
+// gvcache). After a static scene it may come back with the next scan
+static void v4_failed(int k, uint64_t now)
+{
+    uint64_t base = g_mvc[k].base;
+    uint32_t mov = 0, j = 0;
+    int moved = mvw_mov_ok(base, &mov);
+    for (uint32_t i = 1; i < 4u; i++) if (g_v4_dead[i].until < g_v4_dead[j].until) j = i;
+    if (moved) { g_v4_dead[j].base = base; g_v4_dead[j].until = now + V4_DEAD_US; }
+    lg("GVW %010llx: every decode of the four-channel target failed (%u moving frames): %s\n", (unsigned long long)base, mov,
+       moved ? "not the vectors, set aside for 120 s" : "a static scene, the next scan may take it again");
+    gvw_note("V4 DONE %010llx: every decode failed (%u moving frames)\n", (unsigned long long)base, mov);
+    v4_forget(k);
+}
 // 1 = a wide target is cached (V.wide), 0 = none (FG without game vectors)
 static int mvfg_pick_wide(uint64_t now)
 {
@@ -3563,7 +3672,7 @@ static int mvfg_pick_wide(uint64_t now)
             if (mvw_dead(c->base)) { dead++; continue; }             // all its decodes failed (or pre-banned in gvcache)
             int bn = mvw_banned(c->base, now);
             if (bn) { banned++; paused += bn == 2; continue; }
-            if (c->wdraws) { if (b < 0 || c->score > g_mvc[b].score) b = k; }
+            if (c->wdraws || c->taa == V4_TAA) { if (b < 0 || mvc_rank(c) > mvc_rank(&g_mvc[b])) b = k; }
             else if (u < 0 || c->score > g_mvc[u].score) u = k;
         }
         if (b < 0 && u < 0 && paused) {   // every candidate left is only paused: the next round
@@ -3582,7 +3691,7 @@ static int mvfg_pick_wide(uint64_t now)
         }
         // writer unknown: only when no candidate with a known writer scores >= 90, a new address at most every
         // GVW_UNK_GAP_US and GVW_UNK_MAX times per session (the next decode of the same address is not a new one)
-        if (u >= 0 && (b < 0 || (g_mvc[b].score < MVFG_MIN_SCORE && g_mvc[u].score > g_mvc[b].score) ||
+        if (u >= 0 && (b < 0 || (g_mvc[b].score < MVFG_MIN_SCORE && mvc_rank(&g_mvc[u]) > mvc_rank(&g_mvc[b])) ||
                        (g_taa_boost && g_mvc[u].taa && !g_mvc[b].taa))) {
             const mv_cand_t *x = &g_mvc[u];
             if (x->base == g_mvw_unk_addr) b = u;
@@ -3612,11 +3721,13 @@ static int mvfg_pick_wide(uint64_t now)
         gvw_dec_t h[GVW_HMAX];
         int nh = g_gvwide_ext ? gvw_hyps_ext(&g_gvwc, c->d.fmt, c->d.num, c->d.pitch, c->w, c->h, g_dw, g_dh, h, GVW_MAXH_EXT)
                               : gvw_hyps_sz(&g_gvwc, c->d.fmt, c->d.num, c->d.pitch, c->w, c->h, g_dw, g_dh, h, GVW_MAXH);
+        if (c->taa == V4_TAA) nh = v4_known_first(c->d.num, c->w, c->h, h, nh, GVW_HMAX);
 #if GV_FIT
         nh = gvf_hyps(c->base, h, nh, GVW_HMAX);   // the fit's decode at the index it was found at
 #endif
         int hi = mvw_hyp(c->base);
         if (hi >= nh || nh < 1) {   // every decode failed the canvas check: ban only if tested on real motion
+            if (c->taa == V4_TAA) { v4_failed(b, now); continue; }
             uint32_t cmov = 0u;
             int mov_ok = nh < 1 || mvw_mov_ok(c->base, &cmov);
             mvw_ban(c->base, now);
@@ -3637,7 +3748,7 @@ static int mvfg_pick_wide(uint64_t now)
             int other = 0;   // another eligible candidate (known writer, or writer unknown with its own rules)?
             for (int k = 0; k < g_mvc_n && !other; k++) {
                 const mv_cand_t *o = &g_mvc[k];
-                if (o->base == c->base || mvw_dead(o->base)) continue;
+                if (o->base == c->base || o->taa == V4_TAA || mvw_dead(o->base)) continue;
                 int r = g_gvwide_ext ? gvw_eligible_ext(o->d.depth, o->d.fmt, o->d.num, o->w, o->h, o->flags, o->score, sw, sh, (int)o->taa)
                                      : gvw_eligible(o->d.depth, o->d.fmt, o->d.num, o->w, o->h, o->flags, o->score, sw, sh);
                 if (r == GVW_OK && !o->wdraws && !(g_taa_boost && o->taa)) r = gvw_unknown_ok(o->d.fmt, o->d.num, o->w, o->h, o->flags, (int)o->late, sw, sh);
@@ -3671,7 +3782,7 @@ static int mvfg_pick_wide(uint64_t now)
             return 0;
         }
         int same = V.ok && V.wide && V.hyp == hi && V.addr == c->base && V.d.pitch == c->cap.pitch &&
-                   V.d.tile == c->cap.tile && V.w == c->w && V.h == c->h;
+                   V.d.tile == c->cap.tile && V.w == c->w && V.h == c->h && (V.d.fmt == 12u) == (c->d.fmt == 12u);
 #if GV_FIT
         same = same && !memcmp(&V.dec, &h[hi], sizeof(V.dec));   // the fit put another decode at this index // NOLINT(bugprone-suspicious-memory-comparison,cert-exp42-c,cert-flp37-c): false positive: gvw_dec_t compared bytewise on purpose
 #endif
@@ -3690,13 +3801,13 @@ static int mvfg_pick_wide(uint64_t now)
         if (!same) gvs_try(c->base, c->d.num, c->w, c->h, c->score, !c->wdraws, nh);
         if (!same) vn_event(VN_CAND, c->w, c->h);   // notify: at most every 15 s
         if (!same)
-            gvw_note("TRY %010llx 16_16 %s %ux%u decode %d/%d '%s' (ax %.5g ay %.5g bx %.4g by %.4g), score %d, writer %s\n",
-                     (unsigned long long)c->base, pm4_num_name(c->d.num), c->w, c->h, hi + 1, nh, h[hi].name,
+            gvw_note("TRY %010llx %s %s %ux%u decode %d/%d '%s' (ax %.5g ay %.5g bx %.4g by %.4g), score %d, writer %s\n",
+                     (unsigned long long)c->base, c->d.fmt == 12u ? "16_16_16_16" : "16_16", pm4_num_name(c->d.num), c->w, c->h, hi + 1, nh, h[hi].name,
                      (double)h[hi].ax, (double)h[hi].ay, (double)h[hi].bx, (double)h[hi].by, c->score,
                      c->wdraws ? "known" : "unknown");
-        lg("GVW velocity target %s: %010llx 16_16 %s %ux%u pitch %u allocH %u tile %u (%s T#), draws %u zdraws %u, score %d, "
+        lg("GVW velocity target %s: %010llx %s %s %ux%u pitch %u allocH %u tile %u (%s T#), draws %u zdraws %u, score %d, "
            "decode %d/%d '%s': flow x = %.5g * raw + %.4g, y = %.5g * raw + %.4g (display px, current -> previous) "
-           "(found %u, lost %u)\n", same ? "confirmed" : "cached", (unsigned long long)c->base, pm4_num_name(c->d.num),
+           "(found %u, lost %u)\n", same ? "confirmed" : "cached", (unsigned long long)c->base, c->d.fmt == 12u ? "16_16_16_16" : "16_16", pm4_num_name(c->d.num),
            c->w, c->h, c->cap.pitch, c->d.alloc_h, c->cap.tile, c->tok ? "game" : "CB", c->draws, c->zdraws, c->score,
            hi + 1, nh, h[hi].name, (double)h[hi].ax, (double)h[hi].bx, (double)h[hi].ay, (double)h[hi].by, V.found, V.lost);
         return 1;
@@ -3711,7 +3822,7 @@ static int mvw_other(uint64_t base, uint64_t now)
     scene_size(&sw, &sh);
     for (int k = 0; k < g_mvc_n; k++) {
         const mv_cand_t *o = &g_mvc[k];
-        if (o->base == base || mvw_dead(o->base) || mvw_banned(o->base, now) == 1) continue;
+        if (o->base == base || o->taa == V4_TAA || mvw_dead(o->base) || mvw_banned(o->base, now) == 1) continue;
         int r = g_gvwide_ext ? gvw_eligible_ext(o->d.depth, o->d.fmt, o->d.num, o->w, o->h, o->flags, o->score, sw, sh, (int)o->taa)
                              : gvw_eligible(o->d.depth, o->d.fmt, o->d.num, o->w, o->h, o->flags, o->score, sw, sh);
         if (r == GVW_OK && !o->wdraws && !(g_taa_boost && o->taa)) r = gvw_unknown_ok(o->d.fmt, o->d.num, o->w, o->h, o->flags, (int)o->late, sw, sh);
@@ -4004,6 +4115,7 @@ static void gvf_tick(void)
                 gvw_dec_t hh[GVW_HMAX];
                 int nh = g_gvwide_ext ? gvw_hyps_ext(&g_gvwc, V.d.fmt, V.d.num, V.d.pitch, V.w, V.h, g_dw, g_dh, hh, GVW_MAXH_EXT)
                                       : gvw_hyps_sz(&g_gvwc, V.d.fmt, V.d.num, V.d.pitch, V.w, V.h, g_dw, g_dh, hh, GVW_MAXH);
+                if (V.d.fmt == 12u) nh = v4_known_first(V.d.num, V.w, V.h, hh, nh, GVW_HMAX);   // as in the pick
                 nh = gvf_hyps(V.addr, hh, nh, GVW_HMAX);
                 for (int i = 0; i < V.hyp && i < nh; i++) gvfit_exclude(&g_gvf, &hh[i]);
             }
@@ -4309,6 +4421,57 @@ static void scene_note(const pm4_frame_t *f)
         lg("GVM the scene is not at the scan-out size: the mv= pin does not apply, %s\n", pin_to_search()
            ? "gv_wide searches the velocity target" : "but the gmv_splat_w code slot is not staged: no velocity target");
 }
+static void zero_slow_end(void)   // the search was slowed down for want of candidates, and now there is one
+{
+    if (!g_zero_slow || g_mvc_n <= 0) return;
+    g_zero_slow = 0; g_zero_cand_gp = 0;
+    while (__atomic_exchange_n(&g_lock, 1u, __ATOMIC_ACQUIRE)) {}
+    __atomic_store_n(&g_search_slow, 0, __ATOMIC_RELEASE);
+    if (g_mvsearch && !g_scan_only) pm4_resume_policy(&R.rs, PM4_RS_PIECES_MAX, GVS_SEARCH_GAP);
+    __atomic_store_n(&g_lock, 0u, __ATOMIC_RELEASE);
+}
+// ---- light walk (scan_heavy, see g_heavy) ----
+// after a normal scan: 1 = a light walk goes out in the pause before the next one
+static int light_want(void)
+{
+    const pm4_frame_t *f = &g_scan;
+    if (!g_heavy || g_scan_state || !g_mvsearch || !g_gvwide_fg || g_scan_only || g_cam_only_scan || g_scan_done || g_probe_idle || g_scan_blocked) return 0;
+    if (g_mvw_gaveup || __atomic_load_n(&g_mv_done, __ATOMIC_RELAXED) || __atomic_load_n(&g_search_locked, __ATOMIC_RELAXED)) return 0;
+    if (V.ok && !v4_trial()) return 0;
+    if (!f->abort && g_scan_rs.result <= 1) {
+        if (f->draws < GVW_GAME_DRAWS || f->tables_read < 200u) return 0;   // a small frame, or all of it was seen (seen_tbl holds 256 tables)
+    } else if (2u * f->draws < GVW_GAME_DRAWS) return 0;                   // cut short: the part that was seen says less than the frame has
+    int other = 0;                                                               // a candidate the normal scans have found
+    for (int k = 0; k < g_mvc_n; k++) other |= g_mvc[k].taa != V4_TAA;
+    if (other && !g_light_on) { g_light_miss = 0; return 0; }
+    g_light_miss++;
+    if (!g_light_on && gvc_has_v() && gvc_v_fmt() != 12u && g_light_miss < V4_CACHED) return 0;
+    if (!g_light_on)
+        lg("GVS the scan does not get through this frame (%u of its draws, %u tables): light walks of the whole frame between the scans\n",
+           f->draws, f->tables_read);
+    g_light_on++;
+    g_light_scan = 1; g_scan_state = 1;
+    return 1;
+}
+static void light_done(void)
+{
+    pm4_frame_t *f = &g_scan;
+    const pm4_resume_t *rs = &g_scan_rs;
+    P.scans++;
+    pm4_rank(f, g_dw, g_dh);
+    lg("GVP light scan %u: %u dw, %u IBs, %u draws, %u dispatches, %u targets, %u pieces, walk %u us (tables %u: %u us), result %d, abort %d\n", P.scans,
+       f->dwords, f->ibs, f->draws, f->dispatches, f->nrt, rs->pieces, f->us, f->tables_read, f->tables_us, rs->result, f->abort);
+    slog_printf("LIGHT scan %u frame %u: %u IBs, %u draws, %u dispatches, %u targets, %u pieces, walk %u us, tables %u (%u us), four-channel targets %u, "
+                "events %u, result %d, abort %d", P.scans, R.frames, f->ibs, f->draws, f->dispatches, f->nrt, rs->pieces, f->us, f->tables_read,
+                f->tables_us, f->v4_nrt, f->nv4, rs->result, f->abort);
+    walk_log(rs);
+    if ((V.ok && !v4_trial()) || __atomic_load_n(&g_mv_done, __ATOMIC_RELAXED) || f->draws < GVW_GAME_DRAWS) return;
+    taa_scan(f);
+    v4_scan(f);
+    mv_collect(f);
+    zero_slow_end();
+    if (g_mvc_n > 0) mvfg_pick();
+}
 static void probe_scan(void)
 {
     late_report();
@@ -4399,6 +4562,7 @@ static void probe_scan(void)
     if (pm4_own_old(f)) __atomic_store_n(&g_own_read, 1u, __ATOMIC_RELEASE);
     taa_scan(f);
     GE.taa_vel = g_taa_vel; GE.taa_hist = g_taa_hist; GE.taa_depth = g_taa_depth;   // EVPACK-b: this scan's pick for gvp_scan
+    v4_scan(f);
     if (!g_mv_done && (g_mv || g_mvfg || g_gvwide)) mv_collect(f);
     if (!g_cam_only_scan || evp_wants_scan()) gvp_scan(f);   // motion pairs: velocity candidates + depth flags (evpack too)
     if ((uint32_t)g_mvc_n > g_sum_cmax) g_sum_cmax = (uint32_t)g_mvc_n;   // SUMMARY
@@ -4418,13 +4582,7 @@ static void probe_scan(void)
             g_zero_cand_gp = 0;
         }
     }
-    if (g_zero_slow && g_mvc_n > 0) {
-        g_zero_slow = 0; g_zero_cand_gp = 0;
-        while (__atomic_exchange_n(&g_lock, 1u, __ATOMIC_ACQUIRE)) {}
-        __atomic_store_n(&g_search_slow, 0, __ATOMIC_RELEASE);
-        if (g_mvsearch && !g_scan_only) pm4_resume_policy(&R.rs, PM4_RS_PIECES_MAX, GVS_SEARCH_GAP);
-        __atomic_store_n(&g_lock, 0u, __ATOMIC_RELEASE);
-    }
+    zero_slow_end();
     if (g_gvwide) mvw_scan_log(f);
     if (g_gv_neo > 0) gv_prodiag_scan_log(f);
     if (!g_cam_only_scan && f->draws >= GVW_GAME_DRAWS) {   // profile: gameplay seen; candidate targets (16_16 / full-size depth) to sample
@@ -4786,11 +4944,12 @@ static void probe_tick(void)
     if (g_gvwide_fg && g_scan_state != 2) gvf_tick();   // gvfit: the canvas' shadow frame (may switch the decode)
 #endif
     if (!P.t_stat) { P.t_stat = now; P.t_trig = now; }
+    if (g_scan_state == 2 && g_light_scan) { g_scan_state = 0; g_light_scan = 0; light_done(); }
     if (g_scan_state == 2) {
         g_scan_state = 0; probe_scan();
         if (g_scan_state == 0 && !g_probe_diag) {   // a complete scan (not a walker retry): count it if it found nothing
             if ((g_scan_only && g_gvc_game_n > 0) ||
-                (z_have() && (!g_mvfg || V.ok || g_mvw_gaveup || g_mv_done))) P.empty = 0;
+                (z_have() && (!g_mvfg || (V.ok && !v4_trial()) || g_mvw_gaveup || g_mv_done))) P.empty = 0;
             else if (z_have() && g_mvfg && g_mvfg_only_banned) {}   // the target is known, only banned for now
             else if (P.empty < 64u) {
                 P.empty++;
@@ -4801,6 +4960,7 @@ static void probe_tick(void)
                        (unsigned)(probe_pause_us(want) / 1000000u));
             }
         }
+        (void)light_want();
     }
     if (g_scan_only == 1 && g_scan_state == 0) {
         uint64_t walk_us = __atomic_load_n(&g_scan_walk_us, __ATOMIC_RELAXED);
@@ -4829,12 +4989,12 @@ static void probe_tick(void)
         uint64_t every = g_scan_only ? probe_pause_us(0) : g_probe_diag ? PD_TABLE_US
                        : (g_cam_only_scan || cam_need) ? GVS_CAM_ONLY_US
                        : (!z_have() || z_stale_now() || v_stale_now() ||
-                          (g_mvfg && (!V.ok || v_unconf_want) && !g_mvw_gaveup && !__atomic_load_n(&g_mv_done, __ATOMIC_RELAXED)))
+                          (g_mvfg && (!V.ok || v_unconf_want || v4_trial()) && !g_mvw_gaveup && !__atomic_load_n(&g_mv_done, __ATOMIC_RELAXED)))
                        ? probe_pause_us(want) : ZFG_REFRESH_US;
         if (g_cam_only_scan && g_camcb && GCAM.scans_seen >= 2u && GCAM.ncand >= 4) every = ZFG_RESCAN_US;
         uint64_t small_pause = g_scan_only || g_probe_diag ? 0u : scan_small_pause_us(P.small);
         if (every < small_pause) every = small_pause;
-        if (!P.t_scan || now - P.t_scan > every) { P.t_scan = now; g_scan_state = 1; }
+        if (!P.t_scan || now - P.t_scan > every) { P.t_scan = now; g_light_scan = 0; g_scan_state = 1; }
     }
     if (!__atomic_load_n(&g_search_locked, __ATOMIC_RELAXED) && now - P.t_stat > 4000000u) {
         P.t_stat = now;
@@ -4967,6 +5127,14 @@ static struct {
     uint32_t held;                                // 1 = a confirmed target was not stored (gvc_hold): looked at again later
 } GC;
 static int gvc_has_v(void) { return GC.v.ok; }
+static uint32_t gvc_v_fmt(void) { return GC.v.ok ? GC.v.fmt : 0u; }
+static void gvc_v4_known(void)
+{
+    if (!GC.v.ok || !GC.v.dec || GC.v.fmt != 12u) return;
+    g_v4_known.d.ax = GC.v.dx[0]; g_v4_known.d.ay = GC.v.dx[1]; g_v4_known.d.bx = GC.v.dx[2]; g_v4_known.d.by = GC.v.dx[3];
+    snprintf(g_v4_known.d.name, sizeof(g_v4_known.d.name), "%s", GC.v.dname);
+    g_v4_known.num = GC.v.num; g_v4_known.w = GC.v.w; g_v4_known.h = GC.v.h;
+}
 static int gvc_ban_set(uint64_t a, uint32_t ttl)
 {
     if (!a || (a & 0xFFu) || a >= (1ull << 44) || !ttl) return 0;
@@ -5340,6 +5508,7 @@ static void gvc_load(void)
         vn_event(VN_NONE_CACHE, 0, 0);
         g_sum_gaveup = "gvcache: the search gave up in earlier sessions (vfails; delete the gvcache file to search again)";
     }
+    gvc_v4_known();
     lg("gvcache loaded %s: title %s ver %s, velocity %s%s%s%s, depth %s, fails %u/%u\n", GC.path, g_title, g_appver,
        GC.v.ok ? "yes" : "no", GC.v.ok && GC.v.dec ? " (gv_wide decode '" : "", GC.v.ok && GC.v.dec ? GC.v.dname : "",
        GC.v.ok && GC.v.dec ? "')" : "", GC.z.ok ? "yes" : "no", GC.fails, GVC_FAIL_MAX);
@@ -5595,6 +5764,7 @@ static void gvc_confirm(void)
                     dirty = 1;
                 GC.v = e;
                 GC.v_f0 = GC.v_dec = 1;
+                if (e.fmt == 12u) gvc_v4_known(), mvw_set_hyp(e.addr, 0);   // its decode is the first of the list now (v4_known_first)
             }
         }
     }
@@ -7314,7 +7484,7 @@ void gv_scan_only_start(void)
     g_probe = 1; g_armed = 1; g_started = 1;
     P.t_scan = sceKernelGetProcessTime();
     g_scan_only_t0 = P.t_scan;
-    g_scan_state = 1;
+    g_light_scan = 0; g_scan_state = 1;
     g_scan_only = 1;
     g_live = 1;
     lg("GVS scan-only start: title %s ver %s (PM4 walk + profile without canvas, 0 bytes DirectMemory, max %u game scans)\n",

@@ -314,7 +314,8 @@ def main() -> None:
     # names probe_tick has got since: z_have (2e0fa0f: a depth target the canvas cannot read is not found),
     # scan_small_pause_us (0b0e871), the camera state GCAM (1f10060; no camera here), g_gv_neo (073f274; not a Pro)
     names = ("static int g_gv_neo = 0;\nstatic struct { int off, stuck, trusted_any, done, scans_seen, ncand; } GCAM;\n"
-             + fn("z_have") + fn("scan_small_pause_us"))
+             + fn("z_have") + fn("scan_small_pause_us") + fn("v4_trial")   # scan_heavy; its light walks: test_scan_heavy.py
+             + "static int light_want(void) { return 0; }\nstatic void light_done(void) {}\n")
     funcs = (names + fn("probe_pause_us", optional=True) + fn("mv_score") + fn("mv_collect") + WIDE + fn("mvfg_pick"))
     common = HARNESS + DECLS + PSTRUCT + funcs + fn("gv_zfg_invalid") + fn("gv_mvfg_invalid") + SIM + fn("probe_tick")
     failed = []
