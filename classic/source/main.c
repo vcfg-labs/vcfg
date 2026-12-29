@@ -497,6 +497,7 @@ static volatile int g_fg_submitting;
 static int flip_room(int32_t handle, int gen);
 // vout_ahead_ps4.h: the flip hook runs before the game has called its flip; and the scanner's frame has been ended for it
 static int g_ahead_front, g_ahead_ended;
+static uint64_t g_ahead_gap;   // and how long the game took from there to its flip, us; 0: it did not begin that way
 static void ahead_raw(int32_t *index, uint32_t *mode, int64_t *arg);
 // SUBMIT HOLD: LOG_DIR/submit_hold "0" = nothing of ours waits on the thread that calls the flip hooks. Some games hand their frames to a
 // thread of their own for the submits and take the memory of a frame back by the clock, not when that thread is through (CUSA04529: dead 3 to
@@ -17488,9 +17489,10 @@ int32_t sceVideoOutSubmitFlip_hook(int32_t handle, int32_t index, uint32_t mode,
                     flip_idx = show_idx = u_idx = (uint32_t)index;
                     second_flip = third_flip = fourth_flip = 0;
                 }
-                if (alone && s_rc == 0) osd_vout_wait(vo_t_s1);
+                const uint64_t vo_t_own = vo_t_s1 + g_ahead_gap;   // the hold below is counted from here: the game's own time between its list and its flip is none of it
+                if (alone && s_rc == 0) osd_vout_wait(vo_t_own);
                 // a pair, waited for below or not (2.36 without a present copy): the sending alone can hold the game, and then it was late in any case
-                const int pair = s_rc == 0 && !gpu_flip && second_flip && !cv_no_wait, held = sceKernelGetProcessTime() - vo_t_s1 >= VL_HELD_US;
+                const int pair = s_rc == 0 && !gpu_flip && second_flip && !cv_no_wait, held = sceKernelGetProcessTime() - vo_t_own >= VL_HELD_US;
                 if (cv_built && !gpu_flip && second_flip && (s_rc != 0 || !canvas_wait_screen(slot, vf))) {
                     flip_idx = u_idx;
                     second_flip = 0;
@@ -17504,7 +17506,7 @@ int32_t sceVideoOutSubmitFlip_hook(int32_t handle, int32_t index, uint32_t mode,
                     flip_idx = show_idx = u_idx;
                     second_flip = third_flip = 0;
                 }
-                if (pair) vout_letgo_pair(vo_t_s1, slot, vf, second_flip && !held);
+                if (pair) vout_letgo_pair(vo_t_own, slot, vf, second_flip && !held);
                 int mid_again = second_flip && !third_flip && hfr_mid_refreshes() == 2u;
                 if (mid_again) mid2_flip_idx = flip_idx;
                 __atomic_store_n(&g_last_sub_mult, fourth_flip ? 4u : (third_flip || mid_again ? 3u : (second_flip ? 2u : 1u)), __ATOMIC_RELEASE);

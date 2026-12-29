@@ -52,7 +52,7 @@ i = text.index('int gpu_flip = vout_gpu_flip_title()')
 j = text.index('if (vo_hfr && cv_built && raw_dt_us', i)
 k = text.index('if (!gpu_flip) s_rc = vout_submit_dcb(mine, n);', j)
 m = text.index('if (!gpu_flip) vr1 = vo_submit_flip_raw(handle, (int32_t)flip_idx, mode, arg);', k)
-if not k < text.index('if (alone && s_rc == 0) osd_vout_wait(vo_t_s1);', k) < m:
+if not k < text.index('if (alone && s_rc == 0) osd_vout_wait(vo_t_own);', k) < m:
     raise SystemExit('vout gpu flip: the plate is not waited for between its submit and the flip')
 send_block = text[i:j] + '\n' + ''.join(text[x:text.index('\n', x) + 1] for x in (k, m))
 # The gnm path recognizes game flip tails with this predicate; our placeholder must satisfy it.

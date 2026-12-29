@@ -26,7 +26,7 @@ static struct {
     int dropped;                            // what it has sent is for another buffer
     int passed;                             // our pass was sent in the first half
     struct { void *work; int mbase, ngame; uint64_t buf, mid; uint32_t dfmt, sfmt; } at;   // what it was made with
-    struct { uint32_t prev, prev2, ring; } was;   // as the first half found it
+    struct { uint32_t prev, prev2, ring; uint64_t last, enter; } was;   // as the first half found it
     struct { int32_t handle, index; uint32_t mode; int64_t arg; } f, last;   // the flip under way; the last one of the game
     int64_t step;                           // what the game adds to the argument each time
     int32_t rc;
@@ -61,17 +61,18 @@ static void ahead_go_there(void)            // to the hook's stack and back
     os_caller(g_ah.slot, 0);
     g_ahead_front = 0;
     if (g_ah.pending) g_ah.pending = 2;
-    else g_ahead_ended = 0;
+    else { g_ahead_ended = 0; g_ahead_gap = 0ull; }
 }
 // The first half is through: back to the game until its flip comes. The scanner's frame ends here, in front of the next list, as in every other game.
 static __attribute__((noinline)) void ahead_leave(void)
 {
     gv_frame_end();
     g_ahead_ended = 1;
-    const uint64_t t0 = sceKernelGetProcessTimeCounter(), in = g_hook_enter_t;
+    const uint64_t t0 = sceKernelGetProcessTimeCounter(), us = sceKernelGetProcessTime(), in = g_hook_enter_t;
     g_hook_enter_t = 0;
     va_switch(&g_ah.sp_hook, g_ah.sp_game);
     g_hook_enter_t = in;
+    g_ahead_gap = sceKernelGetProcessTime() - us;
     __atomic_fetch_add(&g_raw_acc_t, sceKernelGetProcessTimeCounter() - t0, __ATOMIC_RELAXED);   // the time in between is not ours
 }
 static void ahead_unshown(void)             // nobody will see our pass, or it was made of another picture: the next one begins anew, and this one proves nothing
@@ -121,6 +122,7 @@ static void ahead_undo(void)
     g_ah.sp_hook = va_begin(g_ah.stack, ahead_run);
     g_ah.pending = g_ah.strange = g_ahead_ended = 0;
     g_prev_idx = g_ah.was.prev; g_prev2_idx = g_ah.was.prev2; g_flip_ring_cnt = g_ah.was.ring;
+    g_last = g_ah.was.last; g_vo_last_submit_enter_t = g_ah.was.enter;   // the hook of the flip measures the whole frame. g_vo_submit_flips stays: the pass on the GPU has that number and place
     ahead_unshown();
     g_ah.cancels++;
     if (g_va.st == VA_ENDED) ahead_rest();
@@ -198,7 +200,7 @@ static void ahead_list(void)
     g_ah.f.arg += g_ah.step;
     g_ah.dropped = g_ah.passed = 0;
     g_ah.owner = tid;
-    g_ah.was.prev = g_prev_idx; g_ah.was.prev2 = g_prev2_idx; g_ah.was.ring = g_flip_ring_cnt;
+    g_ah.was.prev = g_prev_idx; g_ah.was.prev2 = g_prev2_idx; g_ah.was.ring = g_flip_ring_cnt; g_ah.was.last = g_last; g_ah.was.enter = g_vo_last_submit_enter_t;
     g_ah.at.work = g_work; g_ah.at.mbase = g_mbase; g_ah.at.ngame = g_ngame; g_ah.at.buf = g_buf[g_ah.f.index]; g_ah.at.mid = g_buf[g_mbase]; g_ah.at.dfmt = g_t_dfmt; g_ah.at.sfmt = g_cv_scanout_fmt;
     g_ah.pending = g_ahead_front = 1;
     ahead_go_there();
