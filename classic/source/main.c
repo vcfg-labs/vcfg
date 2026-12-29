@@ -2544,6 +2544,9 @@ static int vov_ready(void)
     return 1;
 }
 
+#include "osd_game.h"
+static volatile uint32_t g_ogl_wh, g_ogl_by;   // io thread: the scene's size, 0 = not known; OGL_*
+static int ogl_on(void) { return g_cfg.overlay > 0 && !(g_cfg.overlay & 1); }   // DETAIL
 static int cv_osd_want(void)
 {
     if (g_menu_open || g_cfg.overlay > 0) return 1;
@@ -2686,7 +2689,7 @@ static void osd_build_slot(uint8_t *osd_mem, uint32_t *xy_out, uint32_t *wh_out,
 
     if (!g_menu_open && !toast) {   // corner counter
         if (!g_cfg.framegen || g_inert_reason[0]) ofps = rfps;
-        VovCounter k = { ofps, (__atomic_load_n(&g_last_gpu_ms_x100, __ATOMIC_ACQUIRE) + 5u) / 10u, (ov & 1) == 0, {0} };
+        VovCounter k = { ofps, (__atomic_load_n(&g_last_gpu_ms_x100, __ATOMIC_ACQUIRE) + 5u) / 10u, (ov & 1) == 0, {0}, {0} };
         if (k.detailed) {
             int ohz = __atomic_load_n(&g_out_hz, __ATOMIC_ACQUIRE);
             if (!g_cfg.framegen || g_inert_reason[0] || !__atomic_load_n(&g_st_fg_on, __ATOMIC_RELAXED)) {   // also when nothing is generated now: paused by the governor, a menu
@@ -2702,6 +2705,8 @@ static void osd_build_slot(uint8_t *osd_mem, uint32_t *xy_out, uint32_t *wh_out,
                 else
                     snprintf(k.badge, sizeof(k.badge), "%s", opt_fg_mode_badge(av));
             }
+            const uint32_t own = ofps > rfps + 20u ? rfps : 0u;
+            ogl_line(k.game, sizeof(k.game), own, __atomic_load_n(&g_ogl_wh, __ATOMIC_ACQUIRE), g_bw, g_bh, (int)__atomic_load_n(&g_ogl_by, __ATOMIC_ACQUIRE));
         }
         if (!vov_counter(&k, &g_vov_pal, &g_vov_pix, &w, &h)) return;
         int corner = (ov - 1) / 2;   // 0=TL, 1=TR, 2=BR, 3=BL
@@ -11509,6 +11514,19 @@ static void lpk_io(uint64_t now);           // live_poke.h
 static void rs_io_tick(uint64_t now);   // render_scale.h
 static uint32_t rm_looking(void);       // render_mode.h
 static uint32_t ua_looking(uint32_t rm);   // uncap_auto.h
+static int rm_now(void);
+static int ups_by(void);                // upscale.h
+// io thread: the size for the counter's line. every: the look somebody else has asked for, 0 = none
+static uint32_t ogl_io(uint32_t every)
+{
+    static OglSize s;
+    uint32_t w = 0, h = 0;
+    if (!ogl_on()) return every;
+    const uint32_t z = gv_scene_target(&w, &h), mode = (uint32_t)rm_now();
+    __atomic_store_n(&g_ogl_wh, ogl_size(&s, gv_target_scans(), w, h, z, mode), __ATOMIC_RELEASE);
+    __atomic_store_n(&g_ogl_by, mode ? (uint32_t)ups_by() : OGL_GAME, __ATOMIC_RELEASE);
+    return every && every < OGL_LOOK_US ? every : OGL_LOOK_US;
+}
 static void menu_restart_io(uint64_t now);
 static void uc_io_tick(uint64_t now);   // uncap.h
 static void neo_io_tick(uint64_t now);  // neomap.h
@@ -11659,7 +11677,7 @@ static void *io_thread(void *arg)
         IOP(5);
         ml_io_tick(sceKernelGetProcessTime());   // mids_live.h: the buffers x3 / x4 need, taken while the game runs
         xl_io(sceKernelGetProcessTime());        // x3_least.h: what the game leaves of its FlexibleMemory at the least
-        gv_look_io(sceKernelGetProcessTime(), ua_looking(rm_looking()));   // gvlook.h: frames for the verdict of a render mode or "Unlock FPS" start
+        gv_look_io(sceKernelGetProcessTime(), ogl_io(ua_looking(rm_looking())));   // gvlook.h: frames for the verdict of a render mode or "Unlock FPS" start, or for the counter
         IOP(6);
         rs_io_tick(sceKernelGetProcessTime());   // render_scale.h, once a second: the verdict of a render mode start, Unreal 4's percentage
         tail_io(sceKernelGetProcessTime());      // tail_scan.h: does the game write to such places?
