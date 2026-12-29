@@ -446,7 +446,7 @@ class TestOverlayLayout(unittest.TestCase):
         with tempfile.TemporaryDirectory() as td:
             t = pathlib.Path(td)
             (t / "h.c").write_text(VOV_HARNESS.replace("PADX", "24"))
-            r = subprocess.run([CLANG, "-O1", "-w", "-I", str(ROOT / "overlay"), str(t / "h.c"), "-o", str(t / "h")],
+            r = subprocess.run([CLANG, "-O1", "-w", "-DVCFG_NEW_YEAR=0", "-I", str(ROOT / "overlay"), str(t / "h.c"), "-o", str(t / "h")],   # the everyday colours (overlay/season.h)
                                capture_output=True, text=True)
             self.assertEqual(r.returncode, 0, r.stderr[-3000:])
             out = subprocess.run([str(t / "h"), str(t)], capture_output=True, text=True, check=True).stdout

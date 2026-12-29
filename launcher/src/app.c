@@ -1,5 +1,6 @@
 #include "app.h"
 #include "../../overlay/menu_combo.h"
+#include "../../overlay/season.h"
 
 // Palette (approved design: variant 2 colours, horizontal card row + dark theme).
 #define CREAM 0xFFEFEEE8u
@@ -38,6 +39,10 @@ static Theme theme_of(const App *a)
         CREAM, CREAM, CREAM, INK, DIM, INK, INK, CREAM, INK, CREAM, YEL
     };
 }
+
+#if VCFG_NEW_YEAR
+#include "newyear.h"   // the colours above, theme_of and the drawing calls mean the theme's from here on
+#endif
 
 static void itoa_(int v, char *o) { char t[12]; int n = 0, neg = v < 0; if (neg) v = -v; do { t[n++] = (char)('0' + v % 10); v /= 10; } while (v); int k = 0; if (neg) o[k++] = '-'; while (n) o[k++] = t[--n]; o[k] = 0; }
 static void cat(char *d, const char *s) { while (*d) d++; while (*s) *d++ = *s++; *d = 0; }

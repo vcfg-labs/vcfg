@@ -273,6 +273,7 @@ def _extract_launcher_core_c() -> str:
         APP_C.read_text(encoding="utf-8")
         .replace('#include "app.h"', "")
         .replace('#include "../../overlay/menu_combo.h"', "")
+        .replace('#include "../../overlay/season.h"', "")   # without it: the app without the New Year theme
     )
     return f"""
 #include <stdint.h>
