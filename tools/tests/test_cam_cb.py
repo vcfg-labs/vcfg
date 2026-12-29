@@ -952,7 +952,8 @@ static int map_fail_at = -1;   // R1 test: fail the Nth FlexibleMemory map
 static void (*map_hook)(void) = NULL;   // R1 test: sees what is published at the moment of the failing map
 static void *map_raw[64], *map_al[64];
 /* A GPU command keeps 44 address bits (gv.c mk_v), so test memory the GPU sees stays below 1 << 44. Linux: fixed low
-   mappings here, -no-pie for the static arrays. Never unmapped: the driver is a short-lived process. */
+   mappings here, -no-pie for the static arrays. Never unmapped and never reused: the driver is a short-lived process,
+   so the bump only grows the address range by the few MB the driver maps. */
 #ifdef __linux__
 #include <sys/mman.h>
 #ifndef MAP_FIXED_NOREPLACE
@@ -962,6 +963,7 @@ static void *low_calloc(size_t n)
 {
     static uintptr_t at = 0x3000000000ull;
     n = (n + 0xFFFFu) & ~(size_t)0xFFFFu;
+    ASSERT(at + n <= (1ull << 44));
     void *p = mmap((void *)at, n, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED_NOREPLACE, -1, 0);
     ASSERT(p == (void *)at);
     at += n;
