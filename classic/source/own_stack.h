@@ -133,6 +133,14 @@ static __attribute__((noinline)) int os_run(OsCall *c, uintptr_t sp)
     __atomic_add_fetch(&g_os_without, 1u, __ATOMIC_RELAXED);
     return 0;
 }
+// One of the stacks for good (vout_ahead_ps4.h): its top, a multiple of 16. NULL: none is free.
+static uint8_t *os_keep(void)
+{
+    uint8_t *pool = os_stacks();
+    for (int i = 0; pool && i < OS_SLOTS; i++)
+        if (!__atomic_exchange_n(&g_os_busy[i], 1, __ATOMIC_ACQUIRE)) return pool + (size_t)(i + 1) * OS_SLOT;
+    return NULL;
+}
 // The caller's stack pointer when sp is on a stack of ours, else 0 (crash handler).
 static uintptr_t os_from(uintptr_t sp)
 {

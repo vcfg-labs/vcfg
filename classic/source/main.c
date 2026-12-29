@@ -495,6 +495,9 @@ static int g_mid_last;
 static uint64_t g_pair_t;
 static volatile int g_fg_submitting;
 static int flip_room(int32_t handle, int gen);
+// vout_ahead_ps4.h: the flip hook runs before the game has called its flip; and the scanner's frame has been ended for it
+static int g_ahead_front, g_ahead_ended;
+static void ahead_raw(int32_t *index, uint32_t *mode, int64_t *arg);
 // SUBMIT HOLD: LOG_DIR/submit_hold "0" = nothing of ours waits on the thread that calls the flip hooks. Some games hand their frames to a
 // thread of their own for the submits and take the memory of a frame back by the clock, not when that thread is through (CUSA04529: dead 3 to
 // 7 s after the first hold, with the FPS lock alone too). The flips of a pair go out back to back and VideoOut shows one per refresh; a pair
@@ -504,6 +507,7 @@ static int g_submit_free;     // 0: hold as ever, 1: this frame not, the game ke
 static volatile uint32_t g_vo_raw_n;   // flips of the CPU, counted before and behind the call: no look of the monitor falls between the count and the flip (cv_passed_look)
 static int32_t vo_submit_flip_raw(int32_t handle, int32_t index, uint32_t mode, int64_t arg)
 {
+    if (g_ahead_front) ahead_raw(&index, &mode, &arg);
     if (!g_fg_submitting && sceKernelGetProcessTime() - g_pair_t < 100000ull) flip_room(handle, 1);
     uint64_t t0 = sceKernelGetProcessTimeCounter();
     g_raw_enter_t = t0;
@@ -942,6 +946,10 @@ static int fa_held(void) { return fa_on(&g_fa) && !g_fo_on; }        // this gam
 #include "pace_policy.h"
 #include "submit_hold.h"
 #include "vout_letgo.h"
+#include "vout_ahead.h"
+static VoAhead g_va;
+static void ahead_list(void);
+static void ahead_paused(uint32_t slot);
 #define VL_HOLD_BIT 64         // of g_fg60_hold
 static VoLetgo g_vl;           // the generated frames in front of a VideoOut flip (flip thread; others read .dark)
 #include "slot_plan.h"
@@ -16770,6 +16778,7 @@ int32_t sceGnmSubmitCommandBuffers_hook(uint32_t count, void *dcb[], uint32_t *d
         return HOOK_CONTINUE(sceGnmSubmitCommandBuffers, int32_t (*)(uint32_t, void **, uint32_t *, void **, uint32_t *),
                              count, dcb, dcbSz, ccb, ccbSz);
     }
+    ahead_list();   // vout_ahead_ps4.h: our pass for the frame before goes in front of this list
     DG_SUBMIT(count, dcb, dcbSz);   // before anything of ours and the driver
     int ss = gv_sub_scr_acq();
     void *ld[GV_MAXE]; uint32_t ls[GV_MAXE]; void *lc[GV_MAXE]; uint32_t lcs[GV_MAXE];
@@ -16821,6 +16830,7 @@ int32_t sceGnmSubmitCommandBuffersForWorkload_hook(uint32_t workload, uint32_t c
                              int32_t (*)(uint32_t, uint32_t, void **, uint32_t *, void **, uint32_t *),
                              workload, count, dcb, dcbSz, ccb, ccbSz);
     }
+    ahead_list();   // vout_ahead_ps4.h: our pass for the frame before goes in front of this list
     DG_SUBMIT(count, dcb, dcbSz);   // before anything of ours and the driver
     int ss = gv_sub_scr_acq();
     void *ld[GV_MAXE]; uint32_t ls[GV_MAXE]; void *lc[GV_MAXE]; uint32_t lcs[GV_MAXE];
@@ -16949,6 +16959,26 @@ static int32_t vout_submit_and_flip(uint32_t *dcb, uint32_t n_dwords, int32_t ha
     return rc;
 }
 
+// vout_ahead_ps4.h: why no pass of ours goes in front of the game's list, whatever the rule says about the game. NULL: nothing speaks against it.
+static const char *ahead_not(uint64_t now)
+{
+    if (g_ngame != 2) return "not two display buffers";
+    if (g_is_neo > 0) return "PS4 Pro";
+    if (__atomic_load_n(&g_out_hz, __ATOMIC_RELAXED) >= 100) return "the output is not 60 Hz";
+    if (g_flips && now - g_last_submit_enter_t < 250000ull) return "the game flips with SubmitAndFlip";
+    if (!g_canvas_mode || g_inject_on != 8 || !g_vout_fg_inited || g_gpu_state != 1 || g_vo_submit_flips <= INJECT_AFTER_FLIPS) return "the canvas is not there";
+    if (g_ups.fn || shp_mode()) return "Upscaling or Sharpness is on";
+    if (g_fg_off || (__atomic_load_n(&g_fg60_hold, __ATOMIC_ACQUIRE) & ~VL_HOLD_BIT)) return "generation is off or held";
+    if (g_submit_free > 1 || free60_trying()) return "another way of pacing";
+    if (__atomic_load_n(&g_mem_hibernating, __ATOMIC_ACQUIRE) || __atomic_load_n(&g_late60_active, __ATOMIC_ACQUIRE)) return "the memory is being changed";
+    if (g_owed.on || g_mid_last) return "a flip was refused";
+    return NULL;
+}
+static int ahead_begun(uint32_t slot)   // the GPU has written the first time stamp of this canvas
+{
+    return cv_ctl && *(volatile uint64_t *)(cv_ctl + slot * CV_SLOT_BYTES + CV_STAMPS) != 0ull;
+}
+
 // The counter, the menu or the post pass alone in front of such a flip. The pass is waited for, 4 ms at most: on a GPU that is through with the
 // game's frame it takes a fraction of one. (The sending comes on top: some games make the driver keep our list back until the GPU is idle, 4 to 14 ms in
 // CUSA01113 with every version.) The flip never goes behind it on the GPU (2.38-beta3 and beta4 did that, so that no frame came on the
@@ -17037,6 +17067,7 @@ static void vout_letgo_pair(uint64_t t0, uint32_t slot, uint32_t seq, int in_tim
     g_vl_log.sent++;
     g_vl_log.late += !in_time;
     if (!vl_waited(&g_vl, now, (uint32_t)(now - t0), in_time, !gv_loading_now(), g_canvas_mode ? cv_gov_tier : 0u)) return;
+    ahead_paused(slot);
     g_vl_log.pauses++;   // the hold comes with the next flip, in front of its pair: vout_letgo_flip
     cv_gov_not_ours();
     char how[24];
@@ -17044,10 +17075,14 @@ static void vout_letgo_pair(uint64_t t0, uint32_t slot, uint32_t seq, int in_tim
        "no more %s\n", row, lost / 1000u, *(volatile uint32_t *)(g_gpu + SLOT0 + slot * SLOT_SZ + 0x908u) == seq ? "begun" : "not begun", g_ngame, (double)g_vl_log.age / 1000.0, vl_how(&g_vl, now, how, sizeof(how)));
 }
 
+#include "vout_ahead_ps4.h"
+
 // Full FrameGen + OSD/RCAS pipeline for games that separate sceGnmSubmitCommandBuffers and sceVideoOutSubmitFlip.
 int32_t sceVideoOutSubmitFlip_hook(int32_t handle, int32_t index, uint32_t mode, int64_t arg)
 {
     OS_HERE(OS_VO_FLIP, 0, 0, NULL, NULL, NULL, NULL, (uint32_t)handle, (uint32_t)index, mode, arg);
+    int32_t ahead_rc;
+    if (g_va.on && !vcfg_in_submit_get() && ahead_flip(handle, index, mode, arg, &ahead_rc)) return ahead_rc;   // begun at the game's list
     RS_HOOK_SCOPE(!vcfg_in_submit_get());   // nested in a gnm hook: counted there
     if (!vcfg_in_submit_get()) { br_flip(index); tail_flip(); spare_flip(); }   // borrow.h, tail_scan.h, spare.h
     if (g_vt_hooked && !vcfg_in_submit_get()) {
@@ -17394,7 +17429,7 @@ int32_t sceVideoOutSubmitFlip_hook(int32_t handle, int32_t index, uint32_t mode,
                     lat_fifo_push(u_idx, arg, t_hook_in, vo_t_hib, pace_pre ? (vo_t_p1 - vo_t_p0) : 0ull);
                     int32_t vr_hib = vo_submit_flip_raw(handle, index, mode, arg);
                     gv_note_flip_dt(t_hook_in);
-                    gv_frame_end();
+                    if (!g_ahead_ended) gv_frame_end();
                     if (g_vt_hooked && g_vt_n >= VT_N) vt_dump();
                     lock_hold(handle, vf);
                     return vr_hib;
@@ -17440,6 +17475,10 @@ int32_t sceVideoOutSubmitFlip_hook(int32_t handle, int32_t index, uint32_t mode,
                 if (s_rc != 0) fg_sent_undo(done_was, seq_was);
                 if (cv_built && s_rc != 0) canvas_submit_error(s_rc);
                 prodiag_wd_pair(s_rc == 0, wd_mid, slot, vf, wd_bytes);
+                if (ahead_wait(&index, &mode, &arg)) {   // begun at the game's list: here its flip is awaited. It shows another buffer: only that
+                    flip_idx = show_idx = u_idx = (uint32_t)index;
+                    second_flip = third_flip = fourth_flip = 0;
+                }
                 if (alone && s_rc == 0) osd_vout_wait(vo_t_s1);
                 // a pair, waited for below or not (2.36 without a present copy): the sending alone can hold the game, and then it was late in any case
                 const int pair = s_rc == 0 && !gpu_flip && second_flip && !cv_no_wait, held = sceKernelGetProcessTime() - vo_t_s1 >= VL_HELD_US;
@@ -17511,7 +17550,7 @@ int32_t sceVideoOutSubmitFlip_hook(int32_t handle, int32_t index, uint32_t mode,
                 }
                 fg_submit_leave();
                 if (second_flip) { g_pair_t = sceKernelGetProcessTime(); pace_first_sent(&g_pace_first, g_done, g_last_seq, vo_t_s1, (uint32_t)(vo_t_p1 - vo_t_p0)); }
-                gv_frame_end();
+                if (!g_ahead_ended) gv_frame_end();
                 if (fr >= 0 && cv_built) free60_pace(fifo_wait_us);
                 else if (!pace_pre) {
                     if (sp_on) slotplan_pace();
@@ -19691,6 +19730,12 @@ s32 attr_public __attribute__((force_align_arg_pointer)) plugin_load(s32 argc, c
                   g_sh_stop > 1 ? "no hold for the pairs and no FPS lock" : "no hold for the pairs");
         }
         if (g_submit_free) STAGE("submit_hold: 0 (" LOG_DIR "/submit_hold): no pacer, no FPS lock, no Force FG, the flips of a pair go out back to back");
+        // vout_ahead.h: LOG_DIR/vout_ahead, no file or "0" = off, "s" = it only says what it would do
+        if (flag_fd_text(sceKernelOpen(LOG_DIR "/vout_ahead", 0, 0), t, sizeof(t)) && t[0] != '0') {
+            g_va.on = 1;
+            g_va.only_look = t[0] == 's';
+            STAGE("vout_ahead: on (" LOG_DIR "/vout_ahead)%s", g_va.only_look ? ": shadow only, nothing is sent ahead" : "");
+        }
         // TWO CANVASES (two_canvas.h): a canvas may go behind one that still waits on the GPU. A beta default since beta 5 (CUSA04529 with a full GPU: 78 %
         // of its frames got a generated one of their own, 61 without; 4 ms more latency), LOG_DIR/two_canvas "0" = off. PS4 Pro: only with "1", not tried there
         const int two = flag_fd_text(sceKernelOpen(LOG_DIR "/two_canvas", 0, 0), t, sizeof(t));
