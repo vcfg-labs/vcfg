@@ -133,6 +133,16 @@ static __attribute__((noinline)) int os_run(OsCall *c, uintptr_t sp)
     __atomic_add_fetch(&g_os_without, 1u, __ATOMIC_RELAXED);
     return 0;
 }
+// One of the stacks for longer than a call (vout_ahead_ps4.h): its top, a multiple of 16. NULL: none is free.
+static uint8_t *os_keep(int *slot)
+{
+    uint8_t *pool = os_stacks();
+    for (int i = 0; pool && i < OS_SLOTS; i++)
+        if (!__atomic_exchange_n(&g_os_busy[i], 1, __ATOMIC_ACQUIRE)) { *slot = i; return pool + (size_t)(i + 1) * OS_SLOT; }
+    return NULL;
+}
+static void os_caller(int slot, uintptr_t sp) { g_os_from[slot] = sp; }   // who waits for the code that runs there, 0: nobody
+static void os_give(int slot) { g_os_from[slot] = 0; __atomic_store_n(&g_os_busy[slot], 0, __ATOMIC_RELEASE); }
 // The caller's stack pointer when sp is on a stack of ours, else 0 (crash handler).
 static uintptr_t os_from(uintptr_t sp)
 {

@@ -68,7 +68,7 @@ TIER_H = (ROOT / "classic" / "source" / "c236tier.h").read_text(encoding="utf-8"
 fn_c236_alloc = extract_func(TIER_H, "static int cv_c236_alloc(")
 c236_copies = re.findall(r"memcpy\(w \+ (\w+), (\w+), (\w+) \* 4u\);", fn_c236_alloc)
 assert len(c236_copies) >= 20
-_i = MAIN_C.index("        if (g_canvas_mode && g_inject_on == 8 &&\n            !__atomic_load_n(&cv_c236_user_off")
+_i = MAIN_C.index("        if (g_canvas_mode && g_inject_on == 8 &&\n            (!__atomic_load_n(&cv_c236_user_off")
 _j = MAIN_C.index("        // c236fix: the live A/B toggle of the tier's arbiter", _i)
 c236_code = "\n".join([
     *(f"#define {at} 0u\n#define {n} 1u\nstatic const uint32_t {code}[1] = {{ 0u }};" for at, code, n in c236_copies),
@@ -188,7 +188,7 @@ static size_t g_cv_fail_need = 0, g_cv_fail_free = 0, g_cv_fail_short = 0;
 #define CV_SFENCE() ((void)0)
 static int g_canvas_mode = 0, g_inject_on = 8, g_mbuf_state = 1, g_mem_hibernating = 0, g_c236_file_present = 0, g_c236_file_on = 0;
 static int g_cv_c236 = 0, g_cv_lite = 0, g_cv_720 = 0, g_cv_np = 0, g_cv_hist = 0;
-static volatile int g_safe_active = 1, cv_c236_user_off = 0, g_cv_c236_oom = 0;
+static volatile int g_safe_active = 1, cv_c236_user_off = 0, cv_c236_low = 0, g_cv_c236_oom = 0;
 static uint8_t g_work_mem[16], *g_work = g_work_mem, *cv_c236_work = NULL;
 static uint32_t cv_c236_flex = 0, cv_c236_prev = 0, cv_c236_keep = 0, cv_c236_zc_seq = 0, cv_c236_pm_seq = 0, cv_c236_ep_seq = 0;
 static uint32_t cv_last_used_c236 = 0;

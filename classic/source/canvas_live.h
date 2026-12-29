@@ -89,6 +89,7 @@ static uint32_t cv_cam_drops, cv_cam_frozen, cv_cam_spend;   /* cv_cam_spend: th
 #if CV_C236
 static int cv_c236_frame_ok(void);
 static void cv_c236_release(const char *why);
+static int g_cv_c236; static volatile int cv_c236_user_off, cv_c236_low, g_cv_c236_oom;   /* c236tier.h, for the governor */
 #endif
 #ifndef CV_EGOMO
 #define CV_EGOMO 0
@@ -1080,6 +1081,29 @@ static volatile uint32_t cv_gov_nm_cap;   /* MULTCAP, below: 0: none, 1: x2 */
 typedef struct { uint32_t tier, bound, backoff, meas_backoff, kept_up, ceil, gap_tier; int32_t verdict, ceil_off; uint64_t gap_us; int32_t verdict_x; } cv_gov_src_t;
 #define CV_GOV_SRC_NEW { .tier = CV_GOV_FULL, .kept_up = 4u, .ceil = 4u, .gap_tier = 4u }
 static cv_gov_src_t cv_gov_srcs[2] = { CV_GOV_SRC_NEW, CV_GOV_SRC_NEW };
+/* STEP, see cv_gov_step_late */
+static int cv_gov_step_file;
+static volatile int cv_gov_step_ahead;
+static uint32_t cv_gov_step_n, cv_gov_step_bo;     /* steps down since the reset; the pause, doubled so many times */
+static uint64_t cv_gov_step_ok, cv_gov_step_up;    /* time on time down there; when a probe was kept */
+static int32_t cv_gov_step_base; static uint64_t cv_gov_step_base_v;
+static int cv_gov_step_on(void) { return cv_gov_step_file > 0 || (!cv_gov_step_file && cv_gov_step_ahead); }
+static int cv_gov_step_low(void)
+{
+#if CV_C236
+    return __atomic_load_n(&cv_c236_low, __ATOMIC_ACQUIRE);
+#else
+    return 0;
+#endif
+}
+static void cv_gov_step_set(int low)
+{
+#if CV_C236
+    __atomic_store_n(&cv_c236_low, low, __ATOMIC_RELEASE);
+#else
+    (void)low;
+#endif
+}
 static uint32_t cv_gov_said;       /* KNOWN: "not tried" is in the log, until a trial or a reset */
 /* KNOWN: what the tier below FULL can take off the period at most, by motion source and generated frames (us): the canvas time it saved
    or the gain its trial measured with the noise on top, the larger one. 0: no trial has told. It dies with what it was measured under
@@ -1109,6 +1133,7 @@ static void cv_gov_reset(void)
     cv_gov_before_v = cv_gov_off_v = cv_gov_base_v = cv_gov_from_v = 0u; cv_gov_susp_t = 0ull; cv_gov_settle_t = 0ull;
     cv_gov_from_x = cv_gov_base_x = cv_gov_verdict_x = 0; cv_gov_from_xv = cv_gov_base_xv = 0u;
     cv_gov_c236_dear = 0u; cv_gov_off_all = cv_gov_dear = 0u; cv_gov_free = 0u;
+    cv_gov_step_set(0); cv_gov_step_n = cv_gov_step_bo = 0u; cv_gov_step_ok = cv_gov_step_up = 0ull;
     cv_gov_busy_clear();
     /* GOVBUSY5: generation goes on (or starts again) here, on the full tier. With 0 the minute it had held was forgotten: a busy OFF, half
        an hour of generation, a menu or a loading screen, and the next busy OFF counted as the second in a row (classic for the next starts) */
@@ -1283,8 +1308,161 @@ static int32_t cv_gov_alone(uint64_t now, int32_t ex, int32_t felt)
    0 -> 1 -> off, and off is a tier for the late-frame rule only at 60 fps / pc-lite. ONETIER: tier 2 is the own flow's CHEAP
    (ROOM60 only). On the game's vectors it runs the passes of tier 1 (canvas_build: gov_gather, F1q on both): a second trial of
    the same thing, 4.8 s without the net where 0.8 tell (console 2026-12-24, x3) */
+static uint32_t cv_gov_cheapest(void);
+/* STEP. In a game with two display buffers a frame that misses its refresh takes the next one: our canvas costs 6 ms and the game falls from 30 to
+   20 at once, 16 ms (console 2026-12-29, CUSA08609, the passes of vout_ahead.h; the game alone 29.7, the net 20.1, the lighter net 26 to 29, FG mode
+   Performance 30.0). The rules above ask how much a tier buys for its picture, one tier at a time, and wait half a minute and more between two questions. Here the answer
+   is known as soon as the game is seen without us: on time alone, a refresh late with us. Then it goes down in one step as far as we have: without game
+   vectors to the 2.36 passes, which are FG mode Performance (cv_c236_low; from there on the governor runs as in that mode), with them to tier 1.
+   Up again: after 30 s on time a probe of the net, back within 24 frames when the game is late by such a step, within 48 when it is felt. Each probe
+   that fails, and each step down within two minutes of a probe that was kept, doubles the pause, to 4 minutes at most. From tier 1 the usual probe asks, its
+   pause a minute at least.
+   x2 at 60 Hz, a game of 30. cv_gov_step_file: LOG_DIR/gov_step, 1 in every game, -1 never; else only while passes go ahead of the game's list */
+#define CV_GOV_STEP_US 30000000ull
+static int cv_gov_236_least(void);
+static int cv_gov_step_here(uint32_t vb_cls, uint32_t nm)   /* the kind of game and pairs it is about, and a tier above what it would take */
+{
+    return cv_gov_step_on() && vb_cls == 60u && nm == 1u && !cv_gov_is60 && !cv_plan_multi && !cv_fill60 && g_cv_lite < 3 && cv_gov_tier == CV_GOV_FULL && !cv_gov_step_low() && !cv_gov_236_least();
+}
+/* with FG later than alone by more than a third of the way to the next refresh (4 x felt, 5.6 of 16.7 ms), beyond the noise, and alone on time */
+static int cv_gov_step_late(int32_t with, uint64_t with_v, int32_t alone, uint64_t alone_v, int32_t felt)
+{
+    return alone < felt && cv_gov_harm(with - alone, 4 * felt, with_v, alone_v);
+}
+static uint32_t cv_gov_way_us[2];
+static int cv_gov_step_least(uint32_t vb_cls, uint32_t nm)   /* the cheapest way there is, and it runs */
+{
+    return cv_gov_tier == CV_GOV_FULL && vb_cls == 60u && nm == 1u && !cv_gov_is60 && !cv_plan_multi && !cv_fill60 && cv_gov_236_least();
+}
+static int cv_gov_step_236(void)   /* is FG mode Performance another way down here? */
+{
+#if CV_C236
+    return cv_gov_no_vec() && __atomic_load_n(&cv_c236_user_off, __ATOMIC_ACQUIRE) && g_is_neo <= 0 && g_cv_lite <= 1 && !g_cv_720 && g_sh8_ok && !__atomic_load_n(&g_cv_c236_oom, __ATOMIC_ACQUIRE) &&
+           cv_gov_way_us[0] <= cv_gov_way_us[1];
+#else
+    return 0;
+#endif
+}
+/* A refresh late on the cheapest way too, and under 25 of the game's own frames: no generation, asked again by the usual probe of OFF */
+static int cv_gov_step_off(uint64_t now, int32_t with, uint32_t t_nat)
+{
+    uint32_t p = (uint32_t)((int32_t)t_nat + with), f = p ? 10000000u / p : 0u;
+    if (p < cv_gov_own_line()) return 0;
+    cv_gov_trial = cv_gov_dear = 0u; cv_gov_settle_t = 0ull;
+    (void)cv_gov_down(CV_GOV_OFF, now);
+    cv_gov_bound = 2u; cv_gov_meas_backoff = 0u; cv_gov_off_why = CV_GOV_WHY_25; cv_gov_meas_t = now;
+    __atomic_store_n(&cv_need_cold, 1, __ATOMIC_RELEASE);
+    lg("CANVAS: budget governor: %u.%u fps with the cheapest way there is (%u us of the GPU, tier 1 takes %u), the game alone is on time: generation rests\n", f / 10u, f % 10u,
+       cv_gov_way_us[0], cv_gov_way_us[1]);
+    return 1;
+}
+static uint32_t cv_gov_step_pause(void) { return (uint32_t)((CV_GOV_STEP_US << cv_gov_step_bo) / 1000000ull); }
+static void cv_gov_step_down(uint64_t now, int32_t with, uint32_t t_nat)
+{
+    uint32_t p = (uint32_t)((int32_t)t_nat + with), f = p ? 10000000u / p : 0u;
+    int c236 = cv_gov_step_236();
+    if (cv_gov_step_up) {
+        if (now - cv_gov_step_up < 120000000ull) { if (cv_gov_step_bo < 3u) cv_gov_step_bo++; }
+        else cv_gov_step_bo = 0u;
+    }
+    cv_gov_step_n++; cv_gov_step_up = cv_gov_step_ok = 0ull;
+    cv_gov_trial = cv_gov_meas = cv_gov_probing = cv_gov_bound = cv_gov_dear = 0u; cv_gov_settle_t = 0ull;
+    cv_gov_meas_t = cv_gov_down_t = now; cv_gov_clear_win(); cv_gov_busy_clear();
+#if CV_C236
+    if (c236) {
+        int off = 0;
+        cv_gov_tier = CV_GOV_FULL; cv_gov_c236_dear = 0u;
+        cv_gov_step_set(1);
+        __atomic_compare_exchange_n(&g_cv_c236, &off, 1, 0, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE);   /* its work is taken when the next frame asks */
+    } else
+#endif
+    {
+        cv_gov_tier = CV_GOV_LITE;
+        if (cv_gov_backoff < 2u) cv_gov_backoff = 2u;
+    }
+    lg("CANVAS: budget governor: %u.%u fps with FG, the game alone is on time: our canvas costs it a whole refresh: down to %s in one step (%u)\n", f / 10u, f % 10u,
+       c236 ? "the passes of FG mode Performance" : "tier 1", cv_gov_step_n);
+}
+/* The block of 24 frames is in. 1: nothing else is to be judged with it */
+static int cv_gov_step_block(uint64_t now, uint32_t t_nat, int32_t felt, uint32_t vb_cls, uint32_t nm, uint32_t sum)
+{
+    uint64_t v = 0u;
+    uint32_t nb = cv_gov_nblk < CV_GOV_LONG ? cv_gov_nblk : CV_GOV_LONG;
+    int low = cv_gov_step_low();
+    if (low && (!cv_gov_step_on() || vb_cls != 60u || nm != 1u || cv_gov_is60 || !cv_gov_no_vec())) {   /* another game than the one it was found in */
+        cv_gov_step_set(0); cv_gov_clear_win();
+        return 1;
+    }
+#if CV_C236
+    if (low && __atomic_load_n(&g_cv_c236_oom, __ATOMIC_ACQUIRE)) {   /* no memory for those passes after all: tier 1 */
+        cv_gov_step_set(0); cv_gov_down(CV_GOV_LITE, now);
+        if (cv_gov_backoff < 2u) cv_gov_backoff = 2u;
+        lg("CANVAS: budget governor: no memory for the passes of FG mode Performance: tier 1\n");
+        return 1;
+    }
+#endif
+    if (low == 2) {
+        int32_t ex = cv_gov_ex(nb, t_nat, &v);
+        int back = cv_gov_tier != CV_GOV_FULL || cv_gov_step_late(ex, v, cv_gov_step_base, cv_gov_step_base_v, felt) ||
+                   (nb >= CV_GOV_OFFW && ex >= felt && cv_gov_harm(ex - cv_gov_step_base, felt, v, cv_gov_step_base_v));
+        if (!back && nb < CV_GOV_LONG) return 1;
+        if (back) { cv_gov_tier = CV_GOV_FULL; if (cv_gov_step_bo < 3u) cv_gov_step_bo++; } else cv_gov_step_up = now;
+        cv_gov_step_set(back ? 1 : 0);
+        cv_gov_step_ok = 0ull; cv_gov_bound = 0u; cv_gov_meas_t = cv_gov_down_t = now; cv_gov_clear_win(); cv_gov_busy_clear();
+        uint32_t p = (uint32_t)((int32_t)t_nat + ex), f = p ? 10000000u / p : 0u;
+        lg("CANVAS: budget governor: probe of the net: %u.%u fps for %u frames: %s\n", f / 10u, f % 10u, nb * CV_GOV_WIN, back ? "our cost, back to the passes of FG mode Performance" : "kept");
+        return 1;
+    }
+    if (cv_gov_step_least(vb_cls, nm) && !cv_gov_meas && !cv_gov_trial && !cv_gov_probing && nb >= CV_GOV_LONG) {
+        int32_t ex = cv_gov_ex(nb, t_nat, &v);
+        if (cv_gov_step_late(ex, v, 0, 0u, felt) && t_nat + ex >= cv_gov_own_line()) {
+            if (cv_gov_nofg_t && now - cv_gov_nofg_t < 120000000ull && cv_gov_nofg_us < t_nat + (uint32_t)felt) return cv_gov_step_off(now, ex, t_nat);
+            if (!cv_gov_meas_t || now - cv_gov_meas_t >= CV_GOV_PROBE_US) { cv_gov_measure(now, ex, v); return 1; }
+        }
+    }
+    if (low == 1) {
+        if (cv_gov_meas || cv_gov_trial || cv_gov_probing || cv_gov_tier != CV_GOV_FULL || nb < CV_GOV_LONG) return 0;
+        int32_t ex = cv_gov_ex(nb, t_nat, &v);
+        if (ex >= felt / 2) return 0;
+        cv_gov_step_ok += sum;
+        if (cv_gov_step_ok < CV_GOV_STEP_US << cv_gov_step_bo) return 0;
+        cv_gov_step_base = ex; cv_gov_step_base_v = v;
+        cv_gov_step_set(2);
+        cv_gov_clear_win(); cv_gov_busy_clear();
+        lg("CANVAS: budget governor: on time for %u s with the passes of FG mode Performance: the net is probed\n", cv_gov_step_pause());
+        return 1;
+    }
+    /* once found, it is found again in 48 frames: the game was on time alone within the last two minutes */
+    if (!cv_gov_step_here(vb_cls, nm) || cv_gov_meas || cv_gov_trial || cv_gov_probing || nb < CV_GOV_OFFW) return 0;
+    int32_t ex = cv_gov_ex(CV_GOV_OFFW, t_nat, &v);
+    if (!cv_gov_step_late(ex, v, 0, 0u, felt)) return 0;
+    if (cv_gov_step_n && cv_gov_nofg_t && now - cv_gov_nofg_t < 120000000ull && cv_gov_nofg_us < t_nat + (uint32_t)felt) cv_gov_step_down(now, ex, t_nat);
+    else if (!cv_gov_meas_t || now - cv_gov_meas_t >= CV_GOV_PROBE_US) {
+        lg("CANVAS: budget governor: %u frames in a row a refresh late: one window without FG tells whose they are\n", CV_GOV_OFFW * CV_GOV_WIN);
+        cv_gov_measure(now, ex, v);
+    } else return 0;
+    return 1;
+}
+/* What a way takes of the GPU here (us): the lowest block median seen, a heavy scene makes both of them longer. Until then as in CUSA08609.
+   0: the 2.36 passes, 1: tier 1 of the own flow */
+static uint32_t cv_gov_way_us[2] = { 2900u, 3600u }; static uint32_t cv_gov_way_seen[2];
+static void cv_gov_way_note(uint32_t gpu_med)
+{
+    uint32_t w = cv_gov_tier == CV_GOV_LITE ? 1u : 0u;
+    if (!cv_rate || gpu_med < 500u || cv_gov_tier > CV_GOV_LITE || !cv_gov_no_vec() || (!w && !cv_gov_c236_route())) return;
+    if (!cv_gov_way_seen[w] || gpu_med < cv_gov_way_us[w]) cv_gov_way_us[w] = gpu_med;
+    cv_gov_way_seen[w] = 1u;
+}
+/* No step "down" to what takes longer: tier 1 is the lighter one for the net only. From the 2.36 passes (3.0 ms) it went to the own flow (3.3 to 4.9 ms), was
+   as late, and generation was off for two minutes (console 2026-12-29). Where they are the cheapest way the next step is no generation, by the
+   rules for the last tier. With STEP only */
+static int cv_gov_236_least(void)
+{
+    return cv_gov_step_on() && !cv_gov_own60_was && cv_gov_c236_route() && cv_gov_way_us[0] <= cv_gov_way_us[1];
+}
 static uint32_t cv_gov_cheapest(void)
 {
+    if (cv_gov_236_least()) return CV_GOV_FULL;
     return g_cv_lite >= 3 ? CV_GOV_FULL : !cv_gov_own60_was ? CV_GOV_LITE : CV_GOV_CHEAP;
 }
 static uint32_t cv_gov_cheaper(uint32_t t)
@@ -1696,6 +1874,8 @@ static void cv_gov_sample(uint64_t now, uint32_t dt_us, uint32_t gpu_us, uint32_
     cv_gov_lblk[cv_gov_nblk % CV_GOV_LONG] = lost_n;
     if (cv_gov_room_step(now, gpu_med) || cv_gov_cap_fast(now, nm_gov, sum, t_nat, gpu_med)) return;
     cv_gov_nblk++;   /* 32 bits: 4e9 blocks; a saturated count froze the ring (review RR2: after ~14.5 h at 30 fps) */
+    cv_gov_way_note(gpu_med);
+    if (cv_gov_step_block(now, t_nat, felt, vb_cls, nm_gov, sum)) return;
     /* the GPU time is an estimate until the timestamps are calibrated: it is only logged, never decides anything */
     const char *gpu_est = cv_rate ? "" : " estimated";
     if (cv_gov_meas) {   /* the window without generation */
@@ -1758,6 +1938,14 @@ static void cv_gov_sample(uint64_t now, uint32_t dt_us, uint32_t gpu_us, uint32_
                    (f + 5u) / 10u, (f + 5u) / 10u, (cv_gov_off10(mt) + 5u) / 10u, harm, cv_gov_dear_gpu, cv_gov_dear_hold);
             return;
         }
+        cv_gov_tier = cv_gov_meas_tier;
+        if (cv_gov_step_here(vb_cls, nm_gov) && mt == t_nat && cv_gov_step_late(cv_gov_before, cv_gov_before_v, cv_gov_off_ex, cv_gov_off_v, felt)) {
+            __atomic_store_n(&cv_need_cold, 1, __ATOMIC_RELEASE);
+            cv_gov_step_down(now, cv_gov_before, t_nat);
+            return;
+        }
+        if (cv_gov_step_least(vb_cls, nm_gov) && mt == t_nat && cv_gov_step_late(cv_gov_before, cv_gov_before_v, cv_gov_off_ex, cv_gov_off_v, felt) &&
+            cv_gov_step_off(now, cv_gov_before, t_nat)) return;
         {
             uint64_t gap = cv_gov_gap_next(cv_gov_gap_us, cv_gov_gap_tier == cv_gov_meas_tier);
             if (gap != cv_gov_gap_us && gap != CV_GOV_MEAS_GAP_US)
@@ -4968,7 +5156,7 @@ static uint32_t canvas_build_locked(uint32_t **out, uint64_t B, const uint64_t *
     uint32_t c236_par = 0u;
     {
         static int s_c236_uoff_prev = -1;
-        int uoff_now = __atomic_load_n(&cv_c236_user_off, __ATOMIC_ACQUIRE);
+        int uoff_now = __atomic_load_n(&cv_c236_user_off, __ATOMIC_ACQUIRE) && __atomic_load_n(&cv_c236_low, __ATOMIC_ACQUIRE) != 1;
         if (s_c236_uoff_prev == 1 && uoff_now == 0 && !cv_gov_c236_dear && cv_gov_no_vec() &&
             cv_gov_tier != CV_GOV_FULL && cv_gov_tier != CV_GOV_OFF) {
             cv_gov_tier = CV_GOV_FULL;
@@ -4982,8 +5170,11 @@ static uint32_t canvas_build_locked(uint32_t **out, uint64_t B, const uint64_t *
 #if CV_C2
         c2 = (uint32_t)c2mode;
 #endif
-        if (n_mids_out == 1u && !cv_plan_multi && !vec && !c2 && cv_gov_tier == CV_GOV_FULL)
-            __atomic_store_n(&cv_c236_ask, 1u, __ATOMIC_RELEASE);   /* main.c io thread: the tier's work is taken now, if it has none */
+        /* main.c io thread: the tier's work is taken now, if it has none. A frame that only checks vectors counts too: it runs on the tier's ladder when
+           the work is there. A candidate without evidence is checked for minutes, every frame of them, and all that time FG mode Performance ran
+           the net: 6.0 ms of the GPU instead of 3 (console 2026-12-29: 35 s until the candidate was dropped) */
+        if (n_mids_out == 1u && !cv_plan_multi && vec != 1u && !c2 && cv_gov_tier == CV_GOV_FULL)
+            __atomic_store_n(&cv_c236_ask, 1u, __ATOMIC_RELEASE);
         int ok = (n_mids_out == 1u) && !cv_plan_multi && cv_c236_frame_ok();
         c236_ladder = ok && cv_gov_tier == CV_GOV_FULL;
         c236 = !vec && !c2 && c236_ladder;
