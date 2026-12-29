@@ -152,7 +152,7 @@ class Cls60(unittest.TestCase):
         self.assertIn('g_cls60 = cc_file("cls60");', MAIN)
         self.assertEqual(MAIN.count("!__atomic_load_n(&g_fg60_hold, __ATOMIC_ACQUIRE);   // fg60: watching"), 2)
         body = MAIN[MAIN.index("static void cls60_tick("):MAIN.index("static void tick(")]
-        for need in ("!g_canvas_mode", "!fg_forced()", "!lock_keeps60(0u)", "< 100", "g_auto_route",
+        for need in ("g_canvas_mode ? 10 : 9", "!fg_forced()", "!lock_keeps60(0u)", "< 100", "g_auto_route",
                      "rate <= 0", "ask = rate >= 1 ? -1 : last_rate >= 1", "if (native60_take())"):
             self.assertIn(need, body)
         self.assertLess(body.index("if (native60_take())"), body.index("fetch_and(&g_fg60_hold"))
