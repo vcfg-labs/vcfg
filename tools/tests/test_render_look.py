@@ -108,6 +108,11 @@ static uint32_t rm_looking(void);
 T = T[:T.index("/* the scan-out stays 1920x1080 and the scene alone gets the size")] + r"""
 static uint32_t brief[2];                 /* a list of two dwords, and the most that was read of it */
 static size_t g_brief;
+/* velfind.h: not here */
+#define VF_ON 0
+static struct { uint32_t seq; } g_vf;
+static void vf_look(const pm4_frame_t *f, uint32_t n, uint32_t seq, int whole) { (void)f; (void)n; (void)seq; (void)whole; }
+static uint32_t vf_io(uint64_t now) { (void)now; return 0; }
 static int mem_okc(mcache_t *c, uintptr_t a, size_t n, int need) { (void)need; c->n++; if (a == (uintptr_t)brief && n > g_brief) g_brief = n; return a >= 0x10000000u /* 0x200000: a list that is gone; a table holds other small numbers that look like addresses */ && !(g_gone && a >= (uintptr_t)cmd && a < (uintptr_t)cmd + sizeof(cmd)); }
 static void frames(int s, uint32_t w, uint32_t h, uint32_t ow, uint32_t oh, uint32_t n) { g_tw = w; g_th = h; g_scene_w = ow; g_scene_h = oh; g_td = n; for (int i = 0; i < s; i++) sec(30); }
 static void begin(int m)

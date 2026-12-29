@@ -2151,6 +2151,8 @@ static void camcap_offset_eval(int bank, int ci, uint32_t gw, uint32_t gh, int z
 static void camcap_pair_log(int bank, int w, int ci, const cam_vp_t *pv, const cam_vp_t *cv, double rot);
 #include "gvcam.h"     // Stage 1 camera CB observation: uses the statics + gvpairs above
 #include "camfollow.h" // camnet: cam_mv follow of the trusted camera CB (inert without /data/bb_probe/cam_mv)
+static volatile uintptr_t g_walk_sp = 0;   // stack of the walk under way (gv_in_walk), 0 = none
+#include "velfind.h"   // the velocity in an integer target that moves from frame to frame (dev builds: looks only)
 #undef gvp_map            // CAMPROD R9b: the routing above ends with gvcam.h / camfollow.h
 #undef sceKernelMunmap
 #include "camcap.h"    // camcap: dev switch, the capture on a title with vectors + its self-check (inert without the file)
@@ -2158,7 +2160,6 @@ static void camcap_pair_log(int bank, int w, int ci, const cam_vp_t *pv, const c
 
 // ---------------------------------------------------------------------------------------------------------------
 // submit thread
-static volatile uintptr_t g_walk_sp = 0;   // stack of the walk under way (gv_in_walk), 0 = none
 static int walk_deferred(void)
 {
     volatile char here = 0;
@@ -2347,6 +2348,7 @@ uint32_t gv_rewrite(uint32_t count, void *dcb[], uint32_t *dcbSz, void *ccb[], u
                     void **od, uint32_t *os, void **oc, uint32_t *ocs, int is_flip)
 {
     vcfg_probe_selftest_submit();   // dev builds: the probe-guard self-test, once, on this (the game's submit) thread
+    vf_submit(count, dcb, dcbSz);
     if (!__atomic_load_n(&g_search_locked, __ATOMIC_RELAXED) && count && dcb && dcbSz) {
         prof_submit(count, dcb, dcbSz);   // profile: (pointer, size) per entry, statistics
         evp_submit(count, dcb, dcbSz);    // evidence pack, part A rounds only (one flag test otherwise)
@@ -2639,6 +2641,7 @@ static void gv_frame_end_walk(void);
 
 void gv_frame_end(void)
 {
+    vf_frame_end();
     if (!__atomic_load_n(&g_search_locked, __ATOMIC_RELAXED)) {
         prof_flip();   // profile: publish this frame's entry list (a capture is armed), per-frame statistics
         evp_flip();    // evidence pack, part A rounds only
