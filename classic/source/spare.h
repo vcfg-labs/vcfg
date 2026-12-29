@@ -112,6 +112,7 @@ static int sp_give(void)
 {
     if (__atomic_load_n(&g_sp_busy, __ATOMIC_SEQ_CST)) return 0;
     if (g_unmapped.out || !g_unmapped.va) return 1;
+    if (spare_clear()) __atomic_add_fetch(&g_unmapped.near, 1u, __ATOMIC_SEQ_CST);   // the way back has overtaken the call that waits here
     if (__atomic_load_n(&g_unmapped.in, __ATOMIC_SEQ_CST)) return 0;
     const uint64_t sent = __atomic_load_n(&g_unmapped.sent_us, __ATOMIC_SEQ_CST), now = sceKernelGetProcessTime();
     if (sent && (now < sent + SP_DRAIN_US || !fg_gpu_done())) return 0;
@@ -336,6 +337,7 @@ static void spare_io(void)
         if (!why) {
             sp_lock();
             back = sp_take(near);
+            if (back) __atomic_store_n(&g_unmapped.clear, near, __ATOMIC_SEQ_CST);   // a call since the walk began has counted near up: no way back yet
             sp_unlock();
             if (!back) {
                 why = "the picture cannot be mapped there";
@@ -348,7 +350,6 @@ static void spare_io(void)
     }
     if (back) {
         if (at) SP_SAY("SPARE: our picture moves from 0x%llx to 0x%llx, unmapped run 0x%llx..0x%llx", (unsigned long long)old, (unsigned long long)at, (unsigned long long)run[0], (unsigned long long)run[1]);
-        __atomic_store_n(&g_unmapped.clear, near, __ATOMIC_SEQ_CST);   // a call since the walk began has counted near up: no way back yet
     } else if (g_unmapped.told < 3u) {
         g_unmapped.told = 3;
         SP_SAY("SPARE: no way back yet: %s, largest unmapped run 0x%llx..0x%llx", why, (unsigned long long)run[0], (unsigned long long)run[1]);
