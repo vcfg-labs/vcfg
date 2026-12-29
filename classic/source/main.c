@@ -4773,7 +4773,11 @@ static int beta_flag_fd(int fd, const char *name, int zero_off)
 //              watchdog, beta_watch_tick; back to 0 when the flips resume): the start was hung when it ended
 //   early = N  beta-default starts in a row that ended before the steady mark without a crash report
 //   off = N    the beta defaults are off for this title: N bad starts (stays until a new version; no retry, since a
-//              hang may need a power cycle)
+//              hang may need a power cycle; the one exception is why = 3)
+//   why = N    what turned them off, the numbers of beta_exp_bad. 3 = two early ends without a report, which is also what a player
+//              leaves who closes the game twice on its first screens: the first start with them off that reaches the steady mark
+//              turns them on again, once
+//   again = 1  that has been done; a start with them on that reaches the steady mark takes it off
 //   crash = S  the signature (beta_crash_sig: size + mtime, never 0) of the crash-<TITLE>.txt this file has already
 //              seen (the crash handler rewrites that file); 0 = there was none. Builds up to 6dfb10f8 stored the
 //              plain mtime seconds, also accepted as seen.
@@ -4786,7 +4790,7 @@ static int beta_flag_fd(int fd, const char *name, int zero_off)
 #define BETA_EXP_TEXT_CAP (BETA_EXP_KEYS_CAP + 320)   // the whole state file
 #define BETA_EXP_STALL_TICKS 10   // seconds without a flip that count as a hang while something is on trial (render_mode.h, uncap_auto.h)
 #define BETA_EXP_HANG_TICKS 25    // and for the beta defaults: a level load takes 13 to 22 s (the 5 marks in 341 starts of 2026-12-24, all of them loads)
-typedef struct { int exp, run, steady, stall, early, off; long long crash_sec; char keys[BETA_EXP_KEYS_CAP]; } BetaExpState;
+typedef struct { int exp, run, steady, stall, early, off, why, again; long long crash_sec; char keys[BETA_EXP_KEYS_CAP]; } BetaExpState;
 static void beta_exp_parse(const char *t, BetaExpState *s)
 {
     memset(s, 0, sizeof(*s));
@@ -4809,6 +4813,8 @@ static void beta_exp_parse(const char *t, BetaExpState *s)
             else if (strncmp(t, "stall = ", 8) == 0) { v = t + 8; dst = &s->stall; }
             else if (strncmp(t, "early = ", 8) == 0) { v = t + 8; dst = &s->early; }
             else if (strncmp(t, "off = ", 6) == 0) { v = t + 6; dst = &s->off; }
+            else if (strncmp(t, "why = ", 6) == 0) { v = t + 6; dst = &s->why; }
+            else if (strncmp(t, "again = ", 8) == 0) { v = t + 8; dst = &s->again; }
             else if (strncmp(t, "crash = ", 8) == 0) v = t + 8;
             if (v) {
                 for (const char *q = v; q < e && *q >= '0' && *q <= '9' && x < 100000000000000000LL; q++) x = x * 10 + (*q - '0');
@@ -4853,9 +4859,17 @@ static int beta_exp_early_next(const BetaExpState *s)
 static int beta_exp_format(char *out, size_t cap, const BetaExpState *s, const char *title)
 {
     return snprintf(out, cap, "; VCFG beta experiments auto-heal for %s (deleted on a new version)\n"
-                    "exp = %d\nrun = %d\nsteady = %d\nstall = %d\nearly = %d\noff = %d\ncrash = %lld\nkeys = %s\n",
-                    title, s->exp, s->run, s->steady, s->stall, s->early, s->off, s->crash_sec,
+                    "exp = %d\nrun = %d\nsteady = %d\nstall = %d\nearly = %d\noff = %d\nwhy = %d\nagain = %d\ncrash = %lld\nkeys = %s\n",
+                    title, s->exp, s->run, s->steady, s->stall, s->early, s->off, s->why, s->again, s->crash_sec,
                     s->keys[0] ? s->keys : "none");
+}
+// a start with the beta defaults off reached the steady mark: 1 = they come back with the next start (s is that state now)
+static int beta_exp_lift(BetaExpState *s)
+{
+    if (!s->off || s->why != 3 || s->again) return 0;
+    s->off = s->why = s->early = 0;
+    s->again = 1;
+    return 1;
 }
 // the flip watchdog, one call per second after the steady mark; seq = the flip count now. Seconds are calls, not clock
 // time, so a rest-mode suspension (no thread runs) is one second, not a stall. Returns the new stall state (0 / 1)
@@ -5807,28 +5821,35 @@ static int xl_pool_lost(void) { return 0; }
 // reach frame INJECT_AFTER_FLIPS (LOG_DIR/safe-<TITLE>.boot marker left behind), so this title only gets observed.
 // A player who closes the game on its first screens leaves the same marker as a start that died. So state 1 becomes 2 only
 // when two starts IN A ROW did not arrive: an 'm' behind the digit says that the last one did not, frame 120 takes it off.
+// And state 2 has an end: two closed starts look like two dead ones, and it took frame generation from the title until the next
+// version (60 titles on players' consoles, 38 hours). The first start in it that runs (safe_offer) puts it back to 1, once: the 'a' says so, and only a
+// start that arrives takes it off. A game that really cannot start with it fails two more times and stays at 2.
 static void safe_path(char *buf, size_t n, const char *ext) { snprintf(buf, n, LOG_DIR "/safe-%s.%s", g_title_id, ext); }
-static int g_safe_missed = 0;   // the state file has the 'm'
+enum { SAFE_M = 1, SAFE_A = 2 };
+static int g_safe_missed = 0;   // the letters behind the digit: SAFE_M 'm', SAFE_A 'a'
 static int safe_state_read(void)
 {
     g_safe_missed = 0;
     if (strcmp(g_title_id, "CUSA07820") == 0 && g_adapt_early_crashes < 2 && !g_adapt_oom_fg_off) return 0;
-    char p[64], c[2] = { '0', 0 };
+    char p[64], c[3] = { '0', 0, 0 };
     safe_path(p, sizeof(p), "state");
     int fd = sceKernelOpen(p, 0, 0);
     if (fd < 0) return 0;
-    if ((long)sceKernelRead(fd, c, 2) < 1) c[0] = '0';
+    if ((long)sceKernelRead(fd, c, 3) < 1) c[0] = '0';
     sceKernelClose(fd);
-    g_safe_missed = c[1] == 'm';
+    for (int i = 1; i < 3; i++) g_safe_missed |= c[i] == 'm' ? SAFE_M : c[i] == 'a' ? SAFE_A : 0;
     return c[0] == '1' ? 1 : c[0] == '2' ? 2 : 0;
 }
 static void safe_state_write(int st)
 {
-    char p[64], c[2] = { (char)('0' + st), 'm' };
+    char p[64], c[3] = { (char)('0' + st) };
+    size_t n = 1;
+    if (g_safe_missed & SAFE_M) c[n++] = 'm';
+    if (g_safe_missed & SAFE_A) c[n++] = 'a';
     safe_path(p, sizeof(p), "state");
     int fd = sceKernelOpen(p, 0x601 /*O_WRONLY|O_CREAT|O_TRUNC*/, 0666);
     if (fd < 0) return;
-    sceKernelWrite(fd, c, g_safe_missed ? 2 : 1);
+    sceKernelWrite(fd, c, n);
     sceKernelClose(fd);
 }
 static void safe_arrived(void)   // frame 120: the starts that did not arrive are no longer in a row
@@ -5836,6 +5857,14 @@ static void safe_arrived(void)   // frame 120: the starts that did not arrive ar
     if (!g_safe_missed) return;
     g_safe_missed = 0;
     safe_state_write(1);
+}
+static void safe_offer(void)   // INJECT_AFTER_FLIPS + 600 flips of a start in state 2: the game runs, so the next start tries again (the crash counts have their own end)
+{
+    if (!g_safe_never || (g_safe_missed & SAFE_A) || g_adapt_oom_fg_off || g_adapt_early_crashes >= 2) return;
+    if (__atomic_fetch_or(&g_safe_missed, SAFE_A, __ATOMIC_ACQ_REL) & SAFE_A) return;   // both flip counters call it
+    __atomic_and_fetch(&g_safe_missed, ~SAFE_M, __ATOMIC_ACQ_REL);
+    safe_state_write(1);
+    STAGE("safe mode: %u flips without us -> frame generation is tried again at the next start, once", (unsigned)(INJECT_AFTER_FLIPS + 600));
 }
 // The marker's one byte says what the start did: '1' = armed, 'R' = it also took the scanout_share display reserve. It
 // lives and dies with the marker, so the next start of any FG path reads it once, and a frame-120 start removes it.
@@ -5981,11 +6010,12 @@ static void beta_exp_heal(void)
     g_bx.crash_sec = csig;
     if (why) {
         g_bx.off++;
-        STAGE("BETA EXPERIMENTS OFF after crash #%d (%s) for %s: the beta defaults stay off for this title until a new "
-              "VCFG version, nothing to change in the menu", g_bx.off,
+        g_bx.why = why;
+        STAGE("BETA EXPERIMENTS OFF after crash #%d (%s) for %s: the beta defaults stay off for this title until %s, nothing to "
+              "change in the menu", g_bx.off,
               why == 1 ? "crash report" : why == 2 ? "the last start stopped flipping after the steady mark: hung"
                                                    : "the second start in a row that ended before the steady mark: hung or killed",
-              g_title_id);
+              g_title_id, why == 3 && !g_bx.again ? "a start has run well without them" : "a new VCFG version");
         STAGE("BETA EXPERIMENTS OFF: that start ran with %s", g_bx.keys[0] ? g_bx.keys : "none");
     } else if (early) {
         STAGE("beta experiments: the last start ended before the steady mark (%d in a row; one quit at the title screen "
@@ -6036,9 +6066,14 @@ static void beta_exp_heal(void)
 // on is not an early end; the flip watchdog (beta_exp_io_tick) takes the file over from here
 static void beta_exp_steady(void)
 {
-    if (!g_bx_armed || __atomic_exchange_n(&g_bx_steady, 1, __ATOMIC_ACQ_REL)) return;
+    if ((!g_bx_armed && !g_bx.off) || __atomic_exchange_n(&g_bx_steady, 1, __ATOMIC_ACQ_REL)) return;
+    if (!g_bx_armed) {
+        if (beta_exp_lift(&g_bx) && beta_exp_write()) STAGE("beta experiments: this start runs well without them -> on again at the next start, once");
+        return;
+    }
     g_bx.steady = 1;
     g_bx.early = 0;
+    g_bx.again = 0;
     beta_exp_write();
     __atomic_store_n(&g_bx_watch, 1, __ATOMIC_RELEASE);
     STAGE("beta experiments: %u flips -> steady, the run marker stays for the session, flip watchdog armed (%d s)",
@@ -6064,6 +6099,7 @@ static void beta_exp_io_tick(uint64_t now, uint32_t flips)
 // once per boot from both flip counters: n = that counter after this flip
 static void oom_adapt_flip(uint32_t n)
 {
+    if (n == INJECT_AFTER_FLIPS + 600) safe_offer();   // before the next line, which ends the crash counts it asks for
     if (n == INJECT_AFTER_FLIPS + 600) oom_fg_off_expire();
     if (n == INJECT_AFTER_FLIPS + 600 && g_adapt_early_crashes == 1 && g_inject_on == 8 && g_cfg.framegen) {   // the start after it, with FG on: good
         char ep[96];
@@ -19611,8 +19647,8 @@ s32 attr_public __attribute__((force_align_arg_pointer)) plugin_load(s32 argc, c
                     }
                 }
                 safe_marker(2);
-                st = st == 1 && !g_safe_missed ? 1 : (st < 2) ? (st + 1) : 2;
-                g_safe_missed = st == 1;
+                st = st == 1 && !(g_safe_missed & SAFE_M) ? 1 : (st < 2) ? (st + 1) : 2;
+                g_safe_missed = (g_safe_missed & SAFE_A) | (st == 1 ? SAFE_M : 0);
                 safe_state_write(st);
                 STAGE("safe mode: previous start did not reach frame %d -> advancing state to %d", INJECT_AFTER_FLIPS, st);
             }
