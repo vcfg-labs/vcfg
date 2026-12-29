@@ -19,10 +19,10 @@
 //  * No memory for a swap although our picture is gone: the call is refused (EBUSY). It never gets a unit that is lent.
 // Known limits: a mapping of 8 MB or more over units that are lent, away from our picture, is split: as a display buffer VideoOut would
 // refuse it (counted). A title that changes the type of lent memory loses that real unit for later swaps, so EBUSY comes earlier. A
-// unit of a swap that the title releases in two parts stays allocated. Between a release and the later one the title cannot allocate
-// the kept unit again. Lent memory has the type of the piece, whatever type the call asks for. A mapping that fails half-way leaves a
+// unit of a swap that the title releases in two parts stays allocated. A unit that is released while it is lent and still mapped cannot
+// be allocated again before the later release. Lent memory has the type of the piece, whatever type the call asks for. A mapping that fails half-way leaves a
 // hole where the title had reserved the addresses. A thread that unmaps memory while another one releases it may lose what it maps
-// there at that moment. A thread that is suspended in a call with a swap stops the title's other calls: after three seconds the mark is
+// there at that moment. An address space of more than 65536 regions is not read to its end: no swap then. A thread that is suspended in a call with a swap stops the title's other calls: after three seconds the mark is
 // written (sw_lock).
 // Host-tested: tools/tests/test_spare_swap.py (threads, random calls, compared with a title without the swap).
 #define SW_BATCH 24u                  // entries in one call to the kernel, on the title's stack
@@ -40,9 +40,11 @@ static struct {
     uint8_t freed[SW_UNITS / 8];                                // the title has released it, the kernel has not yet
     uint32_t on, ready, hold, lock, walk, active;              // hold: the piece counts as taken although our picture is away; walk: walks under way
     uint32_t turns, typed;                                     // turns: how often the lock was taken; typed: lent memory has another type now
+    uint32_t hung;                                             // the mark of sw_hangs is written
+    uint32_t begun, seen;                                      // walks: the number of the last one that began, and of the newest one whose list is in own and used
     int owner;                                                 // the thread that has the lock: the kernel library may call a hooked function again
     uint32_t moved, split, stale, gives, lost, kept, owed, failed, unknown, odd, large, cut;   // counters for the log
-    int type;                                                  // the memory type of the piece: only such memory is lent
+    int type, got;                                             // got: the type that lent memory has now. type: the memory type of the piece: only such memory is lent
     uint64_t next;
 } g_sw;
 static struct { int who; uint32_t rel; } g_sw_out[SW_CALLS];   // who: the thread of a call without a swap that is with the kernel, 0 = free
@@ -54,8 +56,7 @@ static void sp_clr(uint8_t *b, uint64_t i) { b[i >> 3] &= (uint8_t)~(1u << (i & 
 static void sw_lost_path(char *p, size_t n) { snprintf(p, n, LOG_DIR "/spare_swap-%s.lost", g_title_id); }
 static void sw_hangs(void)   // one call has the lock for seconds: not again in this version, if the title does not come out of it
 {
-    static uint32_t once;
-    if (__atomic_exchange_n(&once, 1u, __ATOMIC_RELAXED)) return;
+    if (__atomic_exchange_n(&g_sw.hung, 1u, __ATOMIC_RELAXED)) return;
     char p[72];
     sw_lost_path(p, sizeof(p));
     sp_mark(p, "the title's memory calls stood still");
@@ -248,14 +249,25 @@ static void sw_settle(void)   // what the title has released and nobody uses any
         sw_free(t, t + 1u, 0, ~0ull, 0);
     }
 }
+static int sw_other_type(uint64_t u)   // the list says that lent unit u is not of our type: ask for this one, the list may be old by now
+{
+    struct { uint64_t start, end; int32_t type; uint32_t pad; } q;
+    memset(&q, 0, sizeof(q));
+    if (sceKernelDirectMemoryQuery((off_t)(u * SW_UNIT), 0, (void *)&q, sizeof(q)) != 0 || q.start > u * SW_UNIT || q.end <= u * SW_UNIT) q.type = -1;   // not allocated at all
+    if (q.type == g_sw.type) return 0;
+    g_sw.got = q.type;
+    return 1;
+}
 // The walk of spare.h with the swap on. What the title maps meanwhile is in fresh, what is lent counts as used for the caller. fresh
 // starts anew only when no other walk needs it and no call is on its way to the kernel: this walk may not see what that one maps.
 static const char *sw_walk(SpMap *m, int type, int past_pool)
 {
-    uint32_t rel = 0, out, k = 0;
+    uint32_t rel = 0, out, k = 0, turns = 0;
     while (__atomic_exchange_n(&g_sw_map_in[k], 1u, __ATOMIC_ACQUIRE)) {
         k = (k + 1u) % SW_WALKS;
-        if (!k) sceKernelUsleep(200);
+        if (k) continue;
+        if (++turns >= SW_HANG) { sw_hangs(); return "the walks before it do not end"; }
+        sceKernelUsleep(200);
     }
     SwMap *w = &g_sw_map[k];
     sw_lock();   // no new call starts
@@ -267,12 +279,15 @@ static const char *sw_walk(SpMap *m, int type, int past_pool)
         if (anew) g_sw.fresh[i] = 0;
     }
     g_sw.walk++;
-    const uint32_t gone = g_sw.kept;
+    const uint32_t gone = g_sw.kept, nr = ++g_sw.begun;
     sw_unlock();
     const char *why = sp_walk_fine(m, type, past_pool, w);
     sw_lock();
-    for (uint64_t u = 0; !why && u < SW_UNITS; u++) if (g_sw.who[u] && !sp_bit(w->own, u) && !sp_bit(g_sw.freed, u)) g_sw.typed = 1;
-    for (uint32_t i = 0; !why && i < SW_UNITS / 8u; i++) {
+    const int late = (int32_t)(nr - g_sw.seen) < 0;   // a walk that began after this one has ended before it: its list is the newer one
+    if (!why && !late) g_sw.seen = nr;
+    for (uint64_t u = 0; !why && !late && !g_sw.typed && u < SW_UNITS; u++)
+        if (g_sw.who[u] && !sp_bit(w->own, u) && !sp_bit(g_sw.freed, u)) g_sw.typed = (uint32_t)sw_other_type(u);
+    for (uint32_t i = 0; !why && !late && i < SW_UNITS / 8u; i++) {
         g_sw.used[i] = w->used[i] | g_sw.fresh[i];
         g_sw.own[i] = gone == g_sw.kept && !rel ? w->own[i] : w->own[i] & g_sw.own[i];   // the title has released something in between
         g_sw.own[i] &= (uint8_t)~g_sw.freed[i];
@@ -307,19 +322,31 @@ static int sw_on_piece(uint64_t phys, uint64_t len)   // to our picture, where t
     for (uint64_t g = phys / SW_UNIT; g < sw_end(phys, len) && g < SW_UNITS; g++) if (!g_sw.sub[g] && sw_piece(g)) return 1;
     return 0;
 }
+static void sw_forget(uint64_t phys, uint64_t len)   // a call that needs one run: entries in it whose memory is not mapped do not bind it
+{
+    uint64_t first;
+    if (sw_end(phys, len) > SW_UNITS || sw_run(phys, phys + len, &first) == len) return;
+    for (uint64_t t = phys / SW_UNIT; t < sw_end(phys, len); t++) {
+        const uint64_t f = sw_real(t);
+        if (!g_sw.sub[t] || sp_bit(g_sw.used, f) || sp_bit(g_sw.fresh, f)) continue;
+        sw_drop(t);
+        g_sw.lost++;
+    }
+}
 // Memory for a call of the title that needs a swap. The lock is let go meanwhile. 0 = there is none, the call must not go to the kernel.
 static int sw_prepare(uint64_t phys, uint64_t len, int one)   // one: the call cannot be split
 {
-    const int on = sw_on_piece(phys, len), give = on && g_sw.typed, large = on && (one || len >= SW_BIG);
+    const int give = g_sw.typed && sw_on_piece(phys, len), large = one || len >= SW_BIG;
     for (int step = give; ; step++) {
         const int here = !(give && step == 1), whole = large && step < 2;   // whole: until our picture is given back
+        if (large && step) sw_forget(phys, len);
         if (here && sw_assign(phys, len, whole)) return 1;
         if (here && step && !whole) {
             sw_reclaim(phys, len);
             if (sw_assign(phys, len, 0)) return 1;
         }
         if (step == 3) { g_sw.failed++; return 0; }
-        const int there = g_unmapped.len && (!g_unmapped.out || g_sw.hold);
+        const int there = g_unmapped.len && (!g_unmapped.out || g_sw.hold) && (!large || sw_on_piece(phys, len));   // large: is it our picture that is in the way?
         sw_unlock();
         if (step == 1 && there) {   // everything is in use, or the swap will not do: the title gets the piece itself
             __atomic_add_fetch(&g_sw.gives, 1u, __ATOMIC_RELAXED);
@@ -478,7 +505,7 @@ static int sw_unmap(uint64_t phys, uint64_t len)   // the title's mappings of it
 {
     uint64_t va = 0;
     int all = 1;
-    for (uint32_t i = 0; i < MPP_WALK_MAX; i++) {
+    for (uint32_t i = 0; i < SW_WALK_MAX; i++) {
         OrbisKernelVirtualQueryInfo v;
         memset(&v, 0, sizeof(v));
         const int32_t r = sp_vq(va, 1, &v);
@@ -494,7 +521,7 @@ static int sw_unmap(uint64_t phys, uint64_t len)   // the title's mappings of it
             OrbisKernelVirtualQueryInfo now;
             memset(&now, 0, sizeof(now));
             const uint64_t at = b + (lo - p);
-            if (sp_vq(at, 0, &now) != 0 || !now.isDirectMemory || (uint64_t)now.offset + (at - (uint64_t)(uintptr_t)now.unk01) != lo) continue;
+            if (sp_vq(at, 0, &now) != 0 || !now.isDirectMemory || (uint64_t)now.offset + (at - (uint64_t)(uintptr_t)now.unk01) != lo) { all = 0; continue; }   // the rest of the unit may still be mapped
             if (!sw_undo(at, hi - lo)) all = 0;
         }
     }
@@ -515,7 +542,18 @@ static int spare_swap_rel(uint64_t phys, uint64_t len, int checked, SwRel *rel)
         sp_come(phys, 1, 1);
         sw_lock();
     }
-    int mine = 0, subs = 0;
+    int mine = 0, subs = 0, lent = 0;
+    for (uint64_t g = s; g < e; g++) lent |= g_sw.who[g] != 0;
+    if (sw_ready() && lent) {   // what is lent in it and not mapped any more goes now: the title may allocate it anew at once
+        sw_unlock();
+        sw_refresh();
+        sw_lock();
+        for (uint64_t g = s; g < e; g++) {
+            if (!g_sw.who[g] || sp_bit(g_sw.used, g) || sp_bit(g_sw.fresh, g)) continue;
+            sw_drop(g_sw.who[g] - 1u);
+            g_sw.lost++;
+        }
+    }
     for (uint64_t g = s; g < e; g++) {
         mine |= g_sw.sub[g] || sw_taken(g) || sp_bit(g_sw.freed, g);
         subs |= g_sw.sub[g] != 0;
@@ -653,7 +691,7 @@ static void sw_io(void)   // the worker: keeps the list of used memory new and s
     if (g_sw.unknown && !odd) { odd = 1; SP_SAY("SPARE SWAP: a batch entry of a kind that is not known (%u), passed on as it is", g_sw.odd); }
     static uint64_t next;
     static uint32_t typed;
-    if (g_sw.typed && !typed) { typed = 1; SP_SAY("SPARE SWAP: the title has changed the type of memory that it got instead of its own (%u pieces now): no more of it, our picture is given back instead", sw_active()); }
+    if (g_sw.typed && !typed) { typed = 1; SP_SAY("SPARE SWAP: the title has changed the type of memory that it got instead of its own (%u pieces now, type %d instead of %d): no more of it, our picture is given back instead", sw_active(), g_sw.got, g_sw.type); }
     const uint32_t sum = g_sw.moved + g_sw.gives + g_sw.failed + g_sw.lost;
     if (sum == said || now < next) return;
     if (!said && g_sw.moved) STAGE("SPARE SWAP: the title came to our picture at 0x%llx and got other memory, generation goes on", (unsigned long long)g_unmapped.at);
