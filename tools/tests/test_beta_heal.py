@@ -266,6 +266,7 @@ class TestBetaHealRuns(unittest.TestCase):
         self.assertEqual(states(run(away + "g_game_left = 0; play(5); boot();"))[2], self.ON)               # or played on
         self.assertEqual(states(run(away + "g_game_left = 0; hang(30); boot();"))[2], self.HEALED)          # it hangs when it is in front again
         self.assertEqual(states(run("boot(); steady(); hang(30); g_game_left = 1; hang(9); boot();"))[2], self.HEALED)   # hung first, then closed in the menu
+        self.assertEqual(states(run("boot(); steady(); play(3); hang(4); g_game_left = 1; hang(30); boot();"))[2], self.HEALED)   # the menu came 4 s behind the hang
 
     def test_closed_in_the_ps_menu_is_no_early_end(self) -> None:
         offs = lambda sc: [ln[:5] for ln in run(sc) if ln.startswith("OFF ")]

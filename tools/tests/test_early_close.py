@@ -34,7 +34,7 @@ static void start(int flips)      /* one start of the game that ends after so ma
     g_safe_never = st == 2;
     if (!g_safe_never) safe_marker(1);
     if (flips >= 120 && !g_safe_never) { safe_marker(2); safe_arrived(); }
-    if (flips >= 720) { safe_offer(); safe_offer(); }
+    if (flips >= 720) { safe_offer(); if (!g_safe_never) safe_offer_done(); }
     F *f = fs_find(LOG_DIR "/safe-CUSA00512.state");
     printf("%s %.*s\n", g_safe_never ? "off" : "on", f ? (int)f->n : 1, f ? f->data : "-");
 }
@@ -69,6 +69,9 @@ class TestEarlyClose(unittest.TestCase):
         self.assertEqual(run("start(0); start(0); start(5000); start(0); start(0); start(5000); start(5000);"),
                          ["on -", "on 1m", "off 1a", "on 1a", "on 1ma", "off 2a", "off 2a"])
 
+    def test_a_hang_behind_frame_120(self) -> None:   # the display is set up there: frame 120 alone does not take the letter
+        self.assertEqual(run("start(0); start(0); start(900); start(120); start(0); start(0); start(900);")[-1], "off 2a")
+
     def test_arrival_forgives_it_all(self) -> None:   # the offer was used well: a year later two closes count anew
         self.assertEqual(run("start(0); start(0); start(900); start(900); start(0); start(0); start(900); start(900);"),
                          ["on -", "on 1m", "off 1a", "on 1", "on 1", "on 1m", "off 1a", "on 1"])
@@ -79,6 +82,7 @@ class TestEarlyClose(unittest.TestCase):
 
     def test_asked_before_the_crash_counts_end(self) -> None:
         self.assertLess(FLIP.index("safe_offer();"), FLIP.index("oom_fg_off_expire();"))
+        self.assertIn("!__atomic_exchange_n(&asked, 1, __ATOMIC_ACQ_REL)", FLIP)      # one verdict a start, two counters
 
 
 if __name__ == "__main__":

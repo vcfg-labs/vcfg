@@ -73,7 +73,7 @@ static char g_said[600]; static int g_lines;
 static void STAGE(const char *f, ...) { va_list a; va_start(a, f); vsnprintf(g_said, sizeof(g_said), f, a); va_end(a); g_lines++; if (strlen(g_said) > 255) { printf("FAIL a line of %zu\n", strlen(g_said)); exit(1); } }
 static const char *g_title_id = "CUSA00001";
 static const char *volatile g_pro_strike_kind = "pro_try";
-static volatile int g_pro_try_strike_armed, g_in_crash, g_out_hz = 60; static volatile int g_game_left; static int g_bx_armed, g_bx_steady; static void beta_exp_left(int l) { (void)l; }
+static volatile int g_pro_try_strike_armed, g_in_crash, g_out_hz = 60; static volatile int g_game_left; static int g_bx_armed, g_bx_steady; static void beta_exp_left(int l) { (void)l; } static int native60_blocks_fg(void) { return 0; } static void own60_io(void) {}
 #define lg(...) ((void)0)
 static int g_is_neo = 1, g_handle = 1;
 static uint32_t g_flips, g_vo_submit_flips;
@@ -260,8 +260,8 @@ BROKEN = (   # which file, what, instead
     ("not synced", 1, "    sceKernelFsync(fd);   // what it is about can end", "    // what it is about can end"),
     ("the note makes a file", 1, "sceKernelOpen(p, 1 /*O_WRONLY*/, 0)", "sceKernelOpen(p, 0x201, 0)"),
     ("120 Hz is trusted", 1, "    if (__atomic_load_n(&g_out_hz, __ATOMIC_ACQUIRE) >= 100) return SM_NOT_KNOWN;\n", ""),
-    ("left alone is not known", 1, "full_state() == 1 ? SM_LEFT : start_front()", "start_front()"),
-    ("a look is as good", 1, "full_state() == 1 ? SM_LEFT : start_front()", "full_state() ? SM_LEFT : start_front()"),
+    ("left alone is not known", 1, "full_state() == 1 || native60_blocks_fg() ? SM_LEFT : start_front()", "start_front()"),
+    ("a look is as good", 1, "full_state() == 1 || native60_blocks_fg() ? SM_LEFT : start_front()", "full_state() ? SM_LEFT : start_front()"),
     ("only the overlay", 1, "st.s.overlaid || st.s.background", "st.s.overlaid"),
     ("the crash is not told", 1, "(void)pro_front_put(SM_LEFT); } while (0)", "(void)0; } while (0)"),
 )
