@@ -2,10 +2,10 @@
 // "screen size" setting). Part of gv.c. The canvas lays velocity and depth over the whole picture; where the scene does not fill it, both have to go
 // through this rectangle (canvas_live.h CV_RECT, rin8.ll, rout8.ll).
 //
-// It is read from the frame: a draw without depth onto a target of the size of the picture (a display buffer, or a last one before it) that samples a
-// texture of the size of the SCENE (the depth target with the most depth tested draws), through a viewport that is smaller than the picture, in its
-// middle and of the shape of that texture (pm4scan.c blit_*). The HUD goes through the same viewport in some games, but it samples pictures of its own:
-// letters, icons, never a texture of the size of the scene. A menu or a map without the scene has no such draw and says nothing.
+// It is read from the frame, backwards from the display buffer: a triangle or a quad on it that samples a target of the size of the picture, or the scene
+// itself; then what made that target, down to the draw that samples a texture of the size of the SCENE (the depth target with the most depth tested
+// draws, no shadow map). The viewports of the steps are put into one another (sr_follow). The HUD goes through the same viewport in some games, but it
+// samples pictures of its own, letters and icons. A menu or a map without the scene has no such way and says nothing.
 // Bars that are made by the corners of a quad, with a viewport over all of the picture, are not seen here: such a frame says "whole picture".
 //
 // Three whole looks (gvlook.h) that agree settle it; a stored one (gvcache) needs one. While a settled rectangle is in use and a look says something
@@ -52,20 +52,49 @@ static void sr_stored(uint32_t xy, uint32_t wh)  // gvcache: one look has to agr
     if (g_sr.st != SR_NONE || !wh) return;
     g_sr.cxy = xy; g_sr.cwh = wh; g_sr.n = SR_NEED - 1u;
 }
+static int sr_16(uint32_t a, uint32_t b) { return a + 16u - b <= 32u; }
+// The picture is followed backwards from a display buffer: the draw i samples a target, the draw before it that made this target samples another .. to the
+// one that samples the scene. xy / wh: where that one puts it, in the target's pixels, through all the steps. A step that does not tell its source (39.2 of
+// CUSA08609: its table is not read) ends the way too, if it covers all of a target of the picture's size and the scene has been put up before it
+static int sr_follow(const pm4_frame_t *f, uint32_t i, float r[4], const pm4_blit_t **scene)
+{
+    r[0] = r[1] = 0.f; r[2] = (float)f->pic_w; r[3] = (float)f->pic_h;
+    for (uint32_t steps = 0; steps < PM4_MAX_BLIT; steps++) {
+        const pm4_blit_t *b = &f->blit[i];
+        // what this step fills of its target, seen through the ones behind it
+        const float kx = r[2] / (float)f->pic_w, ky = r[3] / (float)f->pic_h;
+        r[0] += (float)b->x * kx; r[1] += (float)b->y * ky; r[2] = (float)b->w * kx; r[3] = (float)b->h * ky;
+        if (b->scene) { *scene = b; return 1; }
+        uint32_t k = i;
+        if (b->tex_w) {
+            if (!sr_16(b->tex_w, f->pic_w) || !sr_16(b->tex_h, f->pic_h)) return 0;   // an atlas, a level of a bloom
+            while (k && f->blit[k - 1u].base != b->tex) k--;
+            if (!k) return 0;                                                         // nobody has made it in this frame
+            i = k - 1u;
+            continue;
+        }
+        if (!steps || b->x > 1 || b->y > 1 || b->x < -1 || b->y < -1 || b->w + 4 < (int)f->pic_w || b->h + 4 < (int)f->pic_h) return 0;
+        while (k && !f->blit[k - 1u].scene) k--;
+        if (!k) return 0;
+        i = k - 1u;
+    }
+    return 0;
+}
 // what one frame says. 0 nothing, 1 xy / wh (wh 0: the whole picture)
 static int sr_read(const pm4_frame_t *f, uint32_t *xy, uint32_t *wh)
 {
-    int got = 0;
     for (uint32_t i = 0; i < f->nblit && i < PM4_MAX_BLIT; i++) {
-        const pm4_blit_t *b = &f->blit[i];
-        if (!b->scene) continue;
-        if (b->w + 4 >= (int)f->pic_w && b->h + 4 >= (int)f->pic_h) { if (!got) { *xy = *wh = 0; got = 1; } continue; }
-        const int ex = 2 * b->x + b->w - (int)f->pic_w, ey = 2 * b->y + b->h - (int)f->pic_h;
-        const uint64_t p = (uint64_t)b->w * b->tex_h, q = (uint64_t)b->h * b->tex_w;
-        if (b->x < 0 || b->y < 0 || ex > 4 || ex < -4 || ey > 4 || ey < -4 || (p > q ? p - q : q - p) * 50u > q) continue;
-        if (b->w * 10 < (int)f->pic_w * 6 || b->h * 10 < (int)f->pic_h * 6) continue;
-        *xy = (uint32_t)b->x << 16 | (uint32_t)b->y; *wh = (uint32_t)b->w << 16 | (uint32_t)b->h;
-        got = 1;   // the last one: what comes in front of it goes on to it
+        const pm4_blit_t *s = NULL;
+        float r[4];
+        if (!f->blit[i].disp || !sr_follow(f, i, r, &s)) continue;   // the first one that leads to the scene: a HUD of its own comes on top of it
+        const int x = (int)(r[0] + .5f), y = (int)(r[1] + .5f), w = (int)(r[2] + .5f), h = (int)(r[3] + .5f);
+        if (w + 4 >= (int)f->pic_w && h + 4 >= (int)f->pic_h) { *xy = *wh = 0; return 1; }
+        const int ex = 2 * x + w - (int)f->pic_w, ey = 2 * y + h - (int)f->pic_h;
+        const uint64_t p = (uint64_t)w * s->tex_h, q = (uint64_t)h * s->tex_w;
+        if (r[0] < 0.f || r[1] < 0.f || ex > 4 || ex < -4 || ey > 4 || ey < -4 || (p > q ? p - q : q - p) * 50u > q) continue;
+        if (w * 10 < (int)f->pic_w * 6 || h * 10 < (int)f->pic_h * 6) continue;
+        *xy = (uint32_t)x << 16 | (uint32_t)y; *wh = (uint32_t)w << 16 | (uint32_t)h;
+        return 1;
     }
-    return got;
+    return 0;
 }

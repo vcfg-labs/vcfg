@@ -253,19 +253,25 @@ static uint32_t vf_io(uint64_t now)
 static void sr_look(const pm4_frame_t *f, int whole)
 {
     static uint32_t said;
-    uint32_t xy = 0, wh = 0, key = f->nblit;
+    uint32_t xy = 0, wh = 0, key = 1u;
     if (f->draws < 64u) return;
-    for (uint32_t i = 0; i < f->nblit && i < PM4_MAX_BLIT; i++) key = key * 31u + (uint32_t)(f->blit[i].x * 7 + f->blit[i].y * 5 + f->blit[i].w * 3 + f->blit[i].h) + f->blit[i].tex_w * 11u + f->blit[i].tex_h * 13u;
+    #define SR_TELL(b) ((b)->scene || !(b)->tex_w || 2u * (b)->tex_w >= f->pic_w)   // not the icons
+    for (uint32_t i = 0; i < f->nblit && i < PM4_MAX_BLIT; i++) if (SR_TELL(&f->blit[i])) key = key * 31u + (uint32_t)(f->blit[i].x * 7 + f->blit[i].y * 5 + f->blit[i].w * 3 + f->blit[i].h) + f->blit[i].tex_w * 11u + f->blit[i].tex_h * 13u;
     if (VF_SAY && key != said && g_sr.looks < 40u)   // dev builds: every draw that may be the one, also where none is
         for (uint32_t i = 0; i < f->nblit && i < PM4_MAX_BLIT; i++) {
             const pm4_blit_t *b = &f->blit[i];
+            if (!SR_TELL(b)) continue;
             lg("SCENE -> DISPLAY %u.%u: draw %u of %u, %s %010llx, viewport %d %d %dx%d, scissor %s %ux%u, %u vertices, samples %010llx %ux%u%s\n", g_sr.looks, i, b->draw, f->draws,
                b->disp ? "display buffer" : "a target of its size", (unsigned long long)b->base, (int)b->x, (int)b->y, (int)b->w, (int)b->h, b->scissor ? "to" : "off", b->sx, b->sy,
                b->verts, (unsigned long long)b->tex, b->tex_w, b->tex_h, b->scene ? " = THE SCENE" : "");
         }
+    const int got = sr_read(f, &xy, &wh);
+    if (VF_SAY && key != said && g_sr.looks < 40u) lg("SCENE -> DISPLAY %u: %s %ux%u at (%u, %u)%s\n", g_sr.looks, got ? "this frame says" : "no way from the display to the scene,", wh >> 16, wh & 0xFFFFu, xy >> 16, xy & 0xFFFFu,
+                                                              got && !wh ? " = the whole picture" : "");
+    #undef SR_TELL
     said = key;
     g_sr.looks++;
-    if (!sr_read(f, &xy, &wh) || (!whole && !wh)) return;   // half a frame can show the rectangle, not that there is none
+    if (!got || (!whole && !wh)) return;   // half a frame can show the rectangle, not that there is none
     const int was = g_sr.st;
     if (sr_vote(xy, wh)) lg("SCENE RECT %ux%u at (%u, %u) of %ux%u: settled%s\n", wh ? wh >> 16 : g_dw, wh ? wh & 0xFFFFu : g_dh, xy >> 16, xy & 0xFFFFu, g_dw, g_dh, wh ? "" : ", the whole picture");
     else if (was != g_sr.st) lg("SCENE RECT %s\n", g_sr.st == SR_MOVES ? "a look shows another one: no vectors until three agree" : "as before");
