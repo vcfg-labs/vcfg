@@ -588,6 +588,11 @@ BOOT_CFG = r"""
 #include <stdio.h>
 #include <stdint.h>
 #include <string.h>
+static int spare_enter(void) { return 1; }
+static void spare_left(void) {}
+static void spare_closed(int32_t h) { (void)h; }
+static void spare_busy(int on) { (void)on; }
+static void spare_seen(void) {}
 #define LOG_DIR "/data/bb_probe"
 __MENU_COMBO__
 __FAMILIES__

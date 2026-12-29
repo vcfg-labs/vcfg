@@ -616,7 +616,7 @@ static void draw_beta(Canvas *c, App *a, int top)
     // the PS4 Pro follows the same setting (the old L2 Pro item is gone; pro_try in old files is ignored)
     static const char *const fgp_line[3] = {
         "[R2] FG PATH: AUTO  -  the plugin picks per game (new canvas path, classic 2.36 after a canvas failure)",
-        "[R2] FG PATH: NEW  -  always the new canvas path; no switch to classic 2.36 (low memory: FG off)",
+        "[R2] FG PATH: NEW  -  the new canvas path; classic 2.36 only on a Pro above 1080p (low memory: FG off)",
         "[R2] FG PATH: CLASSIC 2.36  -  classic 2.36 on every game where it can start" };
     int fgp = (a->fg_path >= 0 && a->fg_path <= 2) ? a->fg_path : 0;
     draw_text_clip(c, &f->mono, M, uy + 158, w, fgp_line[fgp], fgp ? (a->dark_theme ? YEL : RED) : th.dim, 1);

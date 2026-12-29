@@ -214,6 +214,7 @@ static void canvas_lite_drop(void) {}
 static void canvas_close(void) {}
 static void safe_refuse(const char *why) { snprintf(g_inert_reason, sizeof(g_inert_reason), "INERT: SAFE %s", why); }
 /* the outcomes of the real one; its ways to them are test_auto_canvas.py's and test_late60.py's */
+static void spare_busy(int on) { (void)on; }
 static void safe_try_activate(uint32_t handle)
 {
     (void)handle;

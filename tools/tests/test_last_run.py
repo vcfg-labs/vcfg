@@ -48,6 +48,9 @@ int main(int argc, char **argv)
     for (int i = 0; i < 12; i++) sec(60, 0, 60);      /* a menu of the game at its own 60 */
     sec(3, 0, 3);
     show("menu", &x, 1);
+    x.picture = "display_block";
+    show("picture", &x, 1);
+    x.picture = "";
     memset(&r, 0, sizeof(r));
     for (int i = 0; i < 70; i++) sec(27, i < 10 ? 27 : 1, 30);
     show("copies", &x, 0);
@@ -151,6 +154,7 @@ def main() -> None:
                  "last_s": "60", "play_s": "90", "end": "unknown"}, w
     print("A works:", len(d["works"][1]), "bytes")
     m = fields(d["menu"][1])
+    assert fields(d["picture"][1])["picture"] == "display_block" and "picture" not in m and "picture" not in w, "said only when it lies in memory of the title"
     assert (m["own_fps"], m["shown_fps"], m["play_s"], m["end"]) == ("30.0", "60.0", "103", "clean") and int(m["real_pct"]) < 100, m
     c = fields(d["copies"][1])
     assert c["fg"] == "0" and c["why"] == "gpu" and int(c["real_pct"]) == 4 and int(c["all_pct"]) == 17, c

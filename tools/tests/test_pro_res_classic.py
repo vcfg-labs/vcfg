@@ -6,6 +6,7 @@ A. prodiag.h pro_res_to_classic against an independent spec over Pro x AUTO x ca
    flips x output (1080p / 1440p / 1800p / 2160p / HDR PQ / 10-bit / unknown format / 3360x1890) x buffer count, with
    res_ok from the real fg_res.h fg_res_supported. The beta17 cases: CUSA11454 (2560x1440 8_8_8_8, 3 buffers) switches;
    CUSA03745 (3360x1890, a size neither engine serves) does not.
+   HDR PQ above 1080p switches as well (CUSA08308, 3840x2160 PQ); at 1080p it does not.
 B. main.c wiring: the RegisterBuffers hook calls it for a primary set (startIndex == 0) under PRODIAG_ENABLED with the
    hook's own dfmt; pro_res_classic_now makes this start the classic ladder start of plugin_load (flags, deferred to
    frame 120 by reg_early_defer_apply, memo, strike + watchdog, FG off when the strike cannot be armed); np_start
@@ -65,8 +66,7 @@ OUTS = [  # name, w, h, dfmt, fmt, fg_res_supported
 
 def spec(neo, auto, cv_try, boot, pro_try, flips, w, h, d, f, res_ok, nbuf):
     above = (w, h) != (1920, 1080)
-    sdr = f != 0x88740000
-    return int(neo > 0 and auto and cv_try and boot and not pro_try and flips == 0 and d != 0 and above and sdr and
+    return int(neo > 0 and auto and cv_try and boot and not pro_try and flips == 0 and d != 0 and above and
                res_ok and 2 <= nbuf <= 8)
 
 
@@ -119,9 +119,11 @@ def func(src, sig):
 
 hook = func(MAIN_C, "int32_t sceVideoOutRegisterBuffers_hook(")
 call = re.search(r"if \(g_is_neo > 0\) prodiag_log_reg\(handle, startIndex, bufferNum, addresses, attr\);\s*"
-                 r"if \(startIndex == 0 &&\s*pro_res_to_classic\(g_is_neo, g_pro_auto, g_pro_cv_try, g_canvas_mode && "
+                 r"if \(startIndex == 0 &&\s*pro_res_to_classic\(g_is_neo, g_pro_res_cls, g_pro_cv_try, g_canvas_mode && "
                  r"g_ladder_canvas_boot, g_pro_try, g_flips,\s*g_bw, g_bh, dfmt, attr->format, fg_res_supported\(g_bw, g_bh\), "
                  r"bufferNum\)\)\s*pro_res_classic_now\(attr->format\);\s*#endif", hook)
+check("g_pro_res_cls = fp == FGP_AUTO || (fp == FGP_NEW && !pro_cls_struck);" in MAIN_C and MAIN_C.count("g_pro_res_cls = ") == 2,
+      "B: AUTO may go to classic at a large picture, NEW too while classic has no strike here")
 check(call is not None, "B: the hook calls pro_res_to_classic for a primary set, Pro only, under PRODIAG_ENABLED")
 check(hook.index("pro_res_classic_now(") < hook.index("if (g_safe && attr && startIndex == 0"), "B: decided before g_ngame and the non-safe extension path")
 fn = func(MAIN_C, "static void pro_res_classic_now(uint32_t fmt)")

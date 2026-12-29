@@ -277,6 +277,10 @@ static size_t ml_not_ours(long start, size_t len)
 
 // One look at the settings and the memory, under the lock. quiet: the game asked for no DirectMemory for a while.
 // Returns the time until the next look.
+#ifndef SPARE_USED   /* host harnesses without spare.h */
+#define SPARE_USED() 0
+#endif
+// spare.h gives its picture back and takes it again as the first and only buffer of the slot: no more are added to it.
 static uint32_t ml_step_io(uint32_t flips, uint64_t now, int quiet)
 {
     static int told, want_was;
@@ -307,7 +311,7 @@ static uint32_t ml_step_io(uint32_t flips, uint64_t now, int quiet)
     }
     // slot -1: ours are in the game's own group, only a start can add to it; fewer mids than buffers: present copy
     // a start that was made for as many already: the next one gets no more
-    if (g_ml_no >= ML_NO || g_ext_attr_slot < 0 || g_ext_nm != g_nmid) { g_ml_row = g_ml_asked >= want ? OPT_ML_NONE : OPT_ML_RESTART; return 100000u; }
+    if (g_ml_no >= ML_NO || g_ext_attr_slot < 0 || g_ext_nm != g_nmid || SPARE_USED()) { g_ml_row = g_ml_asked >= want ? OPT_ML_NONE : OPT_ML_RESTART; return 100000u; }
     if (g_ml_backs > 1 || (g_ml_backs && now - g_ml_back_t < ML_AGAIN_US)) { g_ml_row = OPT_ML_GAME; return 100000u; }
     if (g_ml_step != ML_STEADY || __atomic_load_n(&g_mem_hibernating, __ATOMIC_ACQUIRE) || now - want_t < ML_STAND_US) {
         g_ml_row = OPT_ML_WAIT;
