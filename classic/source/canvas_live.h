@@ -3823,12 +3823,12 @@ static void canvas_harvest(void)
         const float *mst = ev_stats;
         int r = canvas_mv_check(mst);
 #if CV_WIDE && CV_TRUST && defined(GV_HAS_FIT)
-        if (r > 0 && cv_mv_wpstrict) r = canvas_mv_check_k(mst, .5f);
+        if (r > 0 && (cv_mv_wpstrict & 1u)) r = canvas_mv_check_k(mst, .5f);
 #endif
 #if CV_TRUST
         int sure = r > 0 && canvas_mv_sure(mst);
 #if CV_WIDE && defined(GV_HAS_FIT)
-        const int weak = cv_mv_wpstrict == 2u;
+        const int weak = (cv_mv_wpstrict & 2u) != 0u;   /* gv_mvfg_wide_strict: 1 a px scale, 2 weak */
 #else
         const int weak = 0;
 #endif

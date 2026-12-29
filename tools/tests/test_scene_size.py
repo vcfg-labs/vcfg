@@ -15,6 +15,7 @@ without titles) as finished scans:
 import json
 import os
 import pathlib
+import re
 import subprocess
 import sys
 
@@ -630,11 +631,122 @@ static void part7(void)
     printf("7 the file of another scene size was open first: the stored decode takes the place of a guess, and a refused guess does not wipe it\n");
 }
 
+// "none 2": two starts of this version searched to the end of their time in play. That holds for the scene size they had
+#define NONE2(size) "gvcache 2\ntitle CUSA00001\nver 01.00\nfails 0\nnone 2\n" size GVC_STAMP
+static void none_file(const char *text)
+{
+    memset(g_keep_p, 0, sizeof(g_keep_p));
+    strcpy(g_keep_p[0], GMAIN); strcpy(g_keep_t[0], text);
+    g_cut_all = 0;
+    start("CUSA00001\n");
+    memset(g_keep_p, 0, sizeof(g_keep_p));
+    idle(); idle();
+    ASSERT(GC.none == 2u && !g_mvw_gaveup && !g_mv_done && !log_seen("not searched again"));   // nobody knows the size yet
+}
+static void shadow_rows(void)   // the depth of a scene load: shadow maps with many draws
+{
+    row_t s[3] = { Row(0x0d00000000ull, 1, 3, 7, 256u, 256u, 256u, 256u, 365u, PM4RT_SAMPLED), Row(0x0d04000000ull, 1, 3, 7, 1440u, 1440u, 1440u, 1440u, 447u, PM4RT_SAMPLED),
+                   Row(0x0d08000000ull, 1, 3, 7, 2048u, 1024u, 2048u, 1024u, 500u, PM4RT_SAMPLED) };
+    for (int i = 0; i < 3; i++) { one_row(&s[i], 2000u); g_scan.rt[g_scan.nrt - 1u].score = 90; }
+}
+static void part8(void)
+{
+    uint32_t w, h; float d[4];
+    // the same size: the first complete scan tells it, and the search is over
+    none_file(NONE2(""));
+    feed("h-same-1920x1080"); idle();
+    ASSERT(g_mvw_gaveup && g_mv_done && !V.ok && log_seen("not searched again until the next version"));
+    // the game changes its size later on: that one is searched
+    frame_new(600u, 40u);
+    for (int i = 0; i < 2; i++) feed("h-scaled-1280x720");
+    idle(); feed("h-scaled-1280x720");
+    ASSERT(g_scene.kind == SCENE_SCALED && GC.size == 1280u && !g_mvw_gaveup && !g_mv_done && canvas_v(&w, &h, d) && w == 1280u && log_seen("was said of another scene size"));
+    ASSERT(has(GMAIN, "none 2\n"));
+    // another size from the start, and the other way round
+    none_file(NONE2(""));
+    feed("h-scaled-1280x720"); idle(); feed("h-scaled-1280x720");
+    ASSERT(GC.size == 1280u && !g_mvw_gaveup && !g_mv_done && canvas_v(&w, &h, d) && w == 1280u && !log_seen("not searched again") && has(GMAIN, "none 2\n"));
+    none_file(NONE2("scene 1280\n"));
+    feed("h-same-1920x1080"); idle(); feed("h-same-1920x1080");
+    ASSERT(GC.size == 1u && !g_mv_done && canvas_v(&w, &h, d) && w == 1920u && !log_seen("not searched again"));
+    none_file(NONE2("scene 1280\n"));
+    feed("h-scaled-1280x720"); idle();
+    ASSERT(g_mv_done && log_seen("not searched again"));
+    // a game no scan gets through never tells its size: four such scans are enough
+    none_file(NONE2(""));
+    for (int i = 0; i < 10; i++) {   // every other one is a light walk
+        ASSERT(g_cut_all >= 4u || !g_mv_done);
+        frame_new(600u, 40u); g_scan.abort = PM4_ABORT_TIME;
+        scan_done();
+    }
+    ASSERT(g_scene.kind == SCENE_NONE && g_mv_done);
+
+    // an opening film has the depth and the draws of the play behind it, but nobody holds a stick
+    memset(g_keep_p, 0, sizeof(g_keep_p));
+    start("CUSA00001\n");
+    feed("h-same-1920x1080"); goods(); idle();
+    ASSERT(ZP.ok && ZP.addr == Z.addr);
+    load_tab(tab("h-same-1920x1080"));
+    g_play_scans = 0; g_stick_used = g_stick_n;
+    for (int i = 0; i < 20; i++) cut_note(&g_scan);
+    ASSERT(!g_play_scans);
+    uint64_t t = 5000000u;
+    for (int i = 0; i < 100; i++) { t += 16000u; gv_stick(t); }   // 1.6 s, looked at every 16 ms
+    cut_note(&g_scan); ASSERT(!g_play_scans);
+    for (int s = 0; s < 6; s++) { for (int i = 0; i < 180; i++) { t += 16000u; gv_stick(t); } cut_note(&g_scan); cut_note(&g_scan); }
+    ASSERT(g_play_scans >= 6u && g_play_scans <= 9u);
+
+    // shadow maps are no picture, alone or beside the scene; half width and a letterboxed scene are
+    start("CUSA00001\n");
+    frame_new(900u, 40u); shadow_rows(); ASSERT(z_pick(&g_scan) < 0);
+    row_t z = Row(0x0e00000000ull, 1, 3, 7, 1920u, 817u, 1920u, 832u, 60u, PM4RT_SAMPLED), hw = Row(0x0e00000000ull, 1, 3, 7, 960u, 1080u, 1024u, 1088u, 60u, PM4RT_SAMPLED);
+    one_row(&z, 2000u); ASSERT(z_pick(&g_scan) == 3);
+    frame_new(900u, 40u); shadow_rows(); one_row(&hw, 2000u); ASSERT(z_pick(&g_scan) == 3);
+
+    // dynamic resolution: the identified target keeps its generation and its trust at every step
+    start("CUSA00001\n");
+    row_t sc = Row(0x0b00000000ull, 1, 3, 7, 1920u, 1080u, 1920u, 1088u, 300u, PM4RT_SAMPLED), v = Row(0x0b08000000ull, 0, 5, 7, 1920u, 1080u, 1920u, 1088u, 300u, PM4RT_SAMPLED);
+    for (int i = 0; i < 2; i++) { frame_new(600u, 40u); one_row(&sc, 2000u); one_row(&v, 2000u); scan_done(); }
+    ASSERT(V.ok && V.wide && V.addr == v.base);
+    V.id = 1;
+    const uint32_t g0 = V.gen, lost = V.lost;
+    static const uint16_t step[5][2] = { { 1600, 900 }, { 1536, 864 }, { 1728, 972 }, { 1600, 900 }, { 1920, 1080 } };
+    for (int i = 0; i < 5; i++) {
+        frame_new(600u, 40u); v.w = step[i][0]; v.h = step[i][1];
+        one_row(&v, 2000u); mv_collect(&g_scan); (void)mvfg_pick();
+        ASSERT(V.ok && V.id && V.gen == g0 && V.lost == lost && !(V.drs_seq & 1u) && canvas_v(&w, &h, d) && w == v.w && h == v.h);
+    }
+    // another allocation, another format, or a decode made for the size: another surface, as before
+    for (int k = 0; k < 3; k++) {
+        const typeof(V) keep = V;
+        row_t o = v; o.w = 1600u; o.h = 900u;
+        if (k == 0) o.pitch = 1664u; else if (k == 1) o.num = 0u; else strcpy(V.dec.name, "px*s");
+        frame_new(600u, 40u); one_row(&o, 2000u); mv_collect(&g_scan);
+        ASSERT(!V.ok && !V.id && V.lost == lost + 1u);
+        V = keep; g_mvc_n = 0;
+    }
+
+    // two targets at one address: the one drawn last lies there. The other one, seen first and with more draws, says nothing about it
+    for (int order = 0; order < 2; order++) {
+        start("CUSA00001\n");
+        row_t old = Row(0x0b08000000ull, 0, 5, 0, 1920u, 1080u, 1920u, 1088u, 90u, PM4RT_SAMPLED | PM4RT_ALIASED), now = Row(0x0b08000000ull, 0, 5, 7, 1920u, 1080u, 1920u, 1088u, 60u, PM4RT_SAMPLED);
+        now.first = 100u; now.last = 150u;
+        frame_new(600u, 40u); P.scans = 1;
+        one_row(order ? &now : &old, 2000u); mv_collect(&g_scan);   // the other one alone first: a scan cut short
+        ASSERT(g_mvc_n == 1);
+        frame_new(600u, 40u); P.scans = 2;
+        one_row(order ? &now : &old, 2000u); one_row(order ? &old : &now, 2000u); mv_collect(&g_scan);
+        ASSERT(g_mvc_n == 1 && g_mvc[0].d.num == 7u && !(g_mvc[0].flags & PM4RT_ALIASED) && !g_mvc[0].whole);
+    }
+    printf("8 'none' ends the search of its own scene size only; a film is no play; shadow maps are no scene depth; dynamic resolution keeps the target; the last "
+           "of two targets at an address counts\n");
+}
+
 int main(int argc, char **argv)
 {
     snprintf(g_bb_dir, sizeof(g_bb_dir), "%s", argv[1]);
     part1(); part2(); part4(); part4b(); part5();
-    part6(); part7();
+    part6(); part7(); part8();
     printf("all checks passed\n");
     return 0;
 }
@@ -687,15 +799,21 @@ def part_same(frames: list) -> None:
     new, old = driver(ROOT, "same_new", body), driver(base_tree(), "same_base", body)
     a, b = new.split("== ")[1:], old.split("== ")[1:]
     assert len(a) == len(b) == 3 * len(full)
+    square = 0
     for x, y in zip(a, b):
-        if x != y:
+        p, q = x.splitlines()[0], y.splitlines()[0]
+        m = re.search(r" \| Z 1 [0-9a-f]+ (\d+)x\1$", q)   # a frame without a scene: the base took a shadow map for the depth, which the canvas cannot read
+        if m:
+            assert p.split(" | ")[0] == q.split(" | ")[0] and p.endswith(" | Z 0 0000000000 0x0"), (p, q)
+            square += 1
+        elif x != y:
             for p, q in zip(x.splitlines(), y.splitlines()):
                 if p != q:
                     raise SystemExit(f"{x.splitlines()[0]}\n new  {p}\n base {q}")
             raise SystemExit(f"{x.splitlines()[0]}: one log is longer")
     v = sum(" V 1 " in x.splitlines()[0] for x in a)
     print(f"3 {len(full)} frames of a 1920x1080 scene (or none) x 3 pin cases: log and decisions identical to {BASE} "
-          f"({v} with a velocity target)")
+          f"({v} with a velocity target), but for {square} whose only depth is a square shadow map: none now")
 
 
 def main() -> None:

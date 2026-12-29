@@ -145,6 +145,7 @@ void gv_mvfg_fail_why(uint32_t why);
 void gv_scan_gate(int blocked);
 // search_mark.h: the search for vectors has ended a start of this title: none in this version. Called behind gv_probe_load
 void gv_search_close(void);
+void gv_stick(uint64_t now);          // pad thread: a stick is held out, somebody plays
 int  gv_searching(void);              // 1: scans may run and no target is trusted yet
 int  gv_in_walk(uintptr_t sp);        // crash handler: the thread with this stack pointer was in a walk of the game's lists
 // frame-120 ladder step 5 (native <=30 fps when FG was refused): PM4 walk + profile without canvas, 0 bytes DirectMemory,

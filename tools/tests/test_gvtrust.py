@@ -53,8 +53,8 @@ static void run_frame_ex(int res, int moving, float reset)
     float *st = (float *)(g_work + CV_GMV_STATS_OFFSET);
     memset(st, 0, CV_GMV_STATS_BYTES);
     for (uint32_t j = 0; j < 64u; j++) {
-        if (res > 0) {   /* 1: sure, 2: passes at .75, half of the difference is not gone (vectors half as long) */
-            st[4u * j + 0u] = res == 2 ? 0.07f : 0.02f; st[4u * j + 1u] = 0.10f; st[4u * j + 2u] = 4.0f; st[4u * j + 3u] = 0.5f;
+        if (res > 0) {   /* 1: sure, 3: sure, and .6 of the difference left in all, 2: passes at .75, half of the difference is not gone (vectors half as long) */
+            st[4u * j + 0u] = res == 2 ? 0.07f : res == 3 ? (j % 3u ? 0.04f : 0.10f) : 0.02f; st[4u * j + 1u] = 0.10f; st[4u * j + 2u] = 4.0f; st[4u * j + 3u] = 0.5f;
             st[256u + 4u * j + 2u] = 0.01f * (float)(j & 7u); st[256u + 4u * j + 3u] = 0.01f;
         } else if (res < 0) {
             st[4u * j + 0u] = 0.12f; st[4u * j + 1u] = 0.10f; st[4u * j + 2u] = 4.0f; st[4u * j + 3u] = 0.5f;
@@ -328,10 +328,22 @@ int main(void)
         V.weak = weak; for (int k = 0; k < g_mvc_n; k++) g_mvc[k].whole = (uint32_t)weak; cv_mv_id_good = cv_mv_id_bad = 0u;
         for (int i = 0; i < 31; i++) run_frame_ex(1, 1, 0.f);
         ASSERT(gv_mvfg_trusted(V.gen) == 1 && V.id == 1);
+        const char *rec = fs_get(FCACHE);
+        ASSERT(rec && (strstr(rec, " weak 1\n") != NULL) == weak && GC.v.weak == weak);
         uint32_t g0 = V.gen;
         cv_mv_id_good = cv_mv_id_bad = 0u;
         for (int i = 0; i < 120 && V.gen == g0; i++) run_frame_ex(i % 7 ? -1 : 1, 1, 0.f);   /* 15 % good */
         ASSERT((V.gen != g0) == weak);
+        /* right vectors of a game that moves much: two blocks of three explain the picture, .6 of the difference stays. Good for both */
+        fs_reset(); reset_gvtrust("02.19", 1); arm_z_direct(); scan_cusa13323(1); io_tick();
+        V.weak = weak; for (int k = 0; k < g_mvc_n; k++) g_mvc[k].whole = (uint32_t)weak;
+        const uint32_t bad0 = cv_mvn_bad;
+        for (int i = 0; i < 31; i++) run_frame_ex(3, 1, 0.f);
+        ASSERT(cv_mvn_bad == bad0 && gv_mvfg_trusted(V.gen) == 1 && V.id == 1);
+        /* the next start: what the record says of a 16_16 target holds from the first frame */
+        char keep[1024]; snprintf(keep, sizeof(keep), "%s", fs_get(FCACHE));
+        SEED(keep, "02.19", 0);
+        ASSERT(V.ok && V.seeded && V.d.fmt == 5u && V.weak == weak);
     }
     printf("5 a target of scan_heavy: 60 checks that are not sure make no trust and no record, 30 sure ones do; 15 %% good over 90 checks revoke it, others stay\n");
 

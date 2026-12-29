@@ -98,7 +98,8 @@ static void cb(int s, uint64_t b, uint32_t f, uint32_t n)
     uint32_t o = 0x318u + 15u * (uint32_t)s;
     ctx(o, (uint32_t)(b >> 8)); ctx(o + 1, 239u); ctx(o + 2, 1920u * 1088u / 64u - 1u); ctx(o + 4, (f << 2) | (n << 8)); ctx(o + 5, 14u);
 }
-static void mask(uint32_t m) { ctx(0x202, 1u << 4); ctx(0x08E, m); ctx(0x08F, m); }
+static int once = 0;   /* CB_COLOR_CONTROL at the start of the frame only */
+static void mask(uint32_t m) { if (!once || !nlin) ctx(0x202, 1u << 4); ctx(0x08E, m); ctx(0x08F, m); }
 static void zb(uint64_t b, int test, int write, uint32_t pitch)
 {
     ctx(0x010, test ? 3u : 0u); ctx(0x014, (uint32_t)(b >> 8)); ctx(0x016, (pitch / 8u - 1u) | (135u << 11)); ctx(0x200, (test ? 2u | (3u << 4) : 0u) | (write ? 4u : 0u));
@@ -362,6 +363,8 @@ int main(int argc, char **argv)
             { "dynamic resolution behind a clear of the whole target", 1920, 1088, { { 1920, 1080, 0, 0, 2 }, { 1768, 992, 0, 0, 90 } }, 1768, 992 },
             { "one clear and one draw of dynamic resolution", 1920, 1088, { { 1920, 1080, 0, 0, 1 }, { 1688, 952, 0, 0, 1 } }, 1688, 952 },
             { "dynamic resolution, then one draw over all of it", 1920, 1088, { { 1688, 952, 0, 0, 1 }, { 1920, 1080, 0, 0, 1 } }, 1688, 952 },
+            { "a full scene, then 162 lights of as many sizes", 1920, 1088, { { 1920, 1080, 0, 0, 80 }, { 400, 300, 0, 0, -162 } }, 1920, 1080 },
+            { "the same behind dynamic resolution", 1920, 1088, { { 1920, 1080, 0, 0, 1 }, { 1600, 900, 0, 0, 80 }, { 400, 300, 0, 0, -162 } }, 1600, 900 },
             { "small draws only behind the scene", 1920, 1088, { { 1920, 1080, 0, 0, 40 }, { 256, 256, 0, 0, 300 } }, 1920, 1080 },
         };
         for (unsigned k = 0; k < sizeof(c) / sizeof(c[0]); k++)
@@ -372,8 +375,9 @@ int main(int argc, char **argv)
                 for (int i = 0; i < 5; i++) {
                     const dr_t *d = &c[k].d[i];
                     if (split && i == 2) f = &b;
-                    for (int n = 0; n < d->n; n++) {
-                        union { float f; uint32_t u; } x = { d->w * .5f }, y = { d->h * .5f };
+                    for (int n = 0; n < (d->n < 0 ? -d->n : d->n); n++) {   /* below 0: every one of another size */
+                        const uint32_t grow = d->n < 0 ? 2u * (uint32_t)n : 0u;
+                        union { float f; uint32_t u; } x = { (d->w + grow) * .5f }, y = { (d->h + grow) * .5f };
                         memset(f->ctx, 0, sizeof(f->ctx));
                         f->ctx[0x10F] = f->ctx[0x110] = x.u; f->ctx[0x111] = f->ctx[0x112] = y.u;
                         if (d->sw) { f->ctx[CTX_PA_SC_MODE_CNTL_0] = 2u; f->ctx[CTX_PA_SC_VPORT_SCISSOR_0_BR] = d->sw | d->sh << 16; }
@@ -405,6 +409,19 @@ int main(int argc, char **argv)
             }
         }
         ASSERT(!bad);
+        return 0;
+    }
+    if (!strcmp(part, "AA")) {
+        /* a register the frame sets once, at its start: the pieces go on with the registers of the place they stopped at */
+        int miss = 0; uint32_t mp = 0;
+        for (int i = 0; i < 25; i++) {
+            once = 1; sd = 77u * (uint32_t)i + 5u;
+            run_t r = scan(1, i % 2 ? NESTED : TOP, 0);
+            miss += !(r.res == PM4_RS_DONE && r.best >= 0 && ACC.v4[r.best].vel == VEL4);
+            if (r.pieces > mp) mp = r.pieces;
+        }
+        printf("AA CB_COLOR_CONTROL only at the start of the frame, %u pieces: 25 scans, %d without the velocity\n", mp, miss);
+        ASSERT(!miss && mp >= 2u);
         return 0;
     }
     if (!strcmp(part, "A4")) {
@@ -447,7 +464,9 @@ BROKEN = [
     ("an overwrite behind the pass is not seen", "if (w->last <= evd ||", "if (w->last <= evd + 100000u ||", "A7"),
     ("any overwrite counts", "if (w->last <= evd ||", "if (", "A7"),
     ("a DMA is no write", "v4_wrote(f, dst, nbytes, ~0u);", "(void)0;", "A7"),
-    ("the last draw says the size", "    if (r->vote && (--r->vote ||", "    if (0 && (--r->vote ||", "A9"),
+    ("the last draw says the size", "    if (r->vote2 < r->vote || (", "    if (0 && (", "A9"),
+    ("boxes of many sizes wear the true one down", "    else if (r->vote2 > 1u) { r->vote2--; return; }", "    else if (r->vote > 1u) { r->vote--; return; }", "A9"),
+    ("the registers of the last piece are lost", "    f->lt_until = f->lt_set = 0;", "    f->lt_until = f->lt_set = 0; if (f->light) f->ctx[CTX_CB_COLOR_CONTROL] = 0;", "AA"),
     ("a window in the viewport is the size", "if (i == 3 && (vp || !", "if (i == 3 && (!", "A9"),
     ("looks along the list without an end", "f->clock(f->user) - f->lt_t0 > f->lt_us) f->lt_out = 1u;", "0) f->lt_out = 1u;", "A8"),
     ("one draw is enough", "t->draws >= PM4_V4_DRAWS", "t->draws >= 1u", "A3"),
@@ -603,7 +622,12 @@ int main(int argc, char **argv)
             if (keep[0]) fs_set(GV_DIR "/gvcache-CUSA10249.txt", keep);
             GC.init = 0;
             h_light = 0; h_kind = NO_Z;                        /* a frame without anything to find */
+            const uint32_t cut0 = g_cut_all; const uint64_t t0 = g_now; g_cut_all = 0;
             h_run(3, 0);
+            ASSERT(!g_mvw_gaveup);                              /* the size is not known: 'none' may be of another one */
+            for (int i = 0; s == 3 && i < 900 && !g_mvw_gaveup; i++) h_run(1, 0);
+            if (s == 3) printf("HC start 4: the search ended after %.1f s, %u scans\n", (double)(g_now - t0) / 1e6, g_cut_all);
+            g_cut_all += cut0;
             ASSERT(g_mvw_gaveup == (s == 3));
             if (s == 3) break;
             g_play_scans = s ? GVS_PLAY_SCANS : 2u;
@@ -793,7 +817,7 @@ def good(r: subprocess.CompletedProcess) -> str:
 
 def part_a() -> None:
     bc = build("pm4", A_C, [SRC])
-    for p in ("A1", "A2", "A3", "A7", "A8", "A9", "A4", "A5"):
+    for p in ("A1", "A2", "A3", "A7", "A8", "A9", "AA", "A4", "A5"):
         print(good(run(bc, p)), end="")
     text = (SRC / "pm4scan.c").read_text(encoding="utf-8")
     for i, (what, old, new, part) in enumerate(BROKEN):

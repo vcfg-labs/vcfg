@@ -118,7 +118,8 @@ typedef struct {
     uint32_t decomp;            // depth probe: decompress / copy draws over it (see PM4RT_DECOMP)
     uint32_t wdraws, wzdraws;   // real CB/DB draws (without the T#-only placeholders, see PM4RT_TSONLY)
     uint32_t samp_last;         // the last draw / dispatch index (samp_draw numbering) that bound it as a texture (0 none)
-    uint32_t vote;              // how far w x h leads among the sizes its draws had (rt_area)
+    uint32_t vote;              // draws of the size w x h (rt_area)
+    uint32_t vote2; uint16_t w2, h2;   // ... and how far the size w2 x h2 leads among all the others
 } pm4_rt_t;
 
 // what the frame tracker found for the tracked target in one submit call

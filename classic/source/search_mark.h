@@ -4,6 +4,7 @@
 //   a crash in a walk, or early in a start that is searching (and no memory was refused): no search in this version, and nothing else is
 //   adapted. The next start runs without one; if it dies early too, the search was not it: that crash and all later
 //   ones outside a walk count as ever.
+//   "No search" holds for every walk: the canvas', the scan-only one behind a refusal, and those of a classic start (gv_search_close).
 //   an end without a word (a game with a signal handler of its own, a console that stands still): start_mark.h, as for the PS4 Pro guards.
 //   A game that was closed says nothing, nor does one of which nobody knows who was in front.
 // "<why> v=<version>" is a pause (busy_memo.h mark_holds, the launcher's CHECK-UP and RETRY), "armed: .." is a start that has not told yet.
@@ -77,8 +78,8 @@ static void search_wanted(int on)   // start_wanted.h: the player asks for a new
 static int search_crashed(const void *uctx, int early)
 {
     const uintptr_t sp = uctx ? (uintptr_t)((const uint64_t *)uctx)[31] : 0;   // uc[31] = RSP, [28] = RIP
-    if (g_smk.closed) { if (early) sh_put("cleared: a start without a search crashed too v=" VCFG_TRACE_VERSION "\n"); return 0; }
     const int walk = sp && gv_in_walk(sp);
+    if (g_smk.closed) { if (early && !walk) sh_put("cleared: a start without a search crashed too v=" VCFG_TRACE_VERSION "\n"); return 0; }
     if (!sh_blame(walk, g_smk.armed && !RM_TRYING && !UA_TRYING && !CR_TRYING && !XL_TRYING, early, g_dbg_alloc_fail > 0 || g_crash_game_oom)) {
         if (g_smk.armed) sh_drop();
         return 0;
