@@ -5,7 +5,9 @@ The layouts seen: two 4K buffers 64 MB apart, two at 1080p 16 MB and 8 MB apart,
 and its twin are empty; the title writes to the twin later: generation ends and the place is not used again in this version.
 ARENA (flag LOG_DIR/tail_arena, off without it): a pool title with all its direct memory in the one block with the display buffers. The layouts are those of
 testers' logs of 2.38-beta2 (CUSA24899, 12824, 12529, 14650 on a Pro, 08308). The older checks run twice: with the flag and no pool, and without the flag in a
-pool title. Neither may change one of them."""
+pool title. Neither may change one of them.
+The classic order of main.c (TAILSCAN with ARENA in it, BORROW, SPARE) runs as it stands there: a PS4 Pro at 1080p with the linear scan-out
+(CUSA14650, CUSA18886: 0x790000 behind buffer 0, a 0x800000 picture) gets the arena only where it would refuse, and not after a strike."""
 import json
 import pathlib
 import re
@@ -23,6 +25,8 @@ def read(n):
 
 
 HDR, MAIN = read("tail_scan.h"), read("main.c")
+CL0 = "    if (!m && !g_canvas_mode && dm_avail(0x200000) < one && tail_on()) {"
+CLASSIC = MAIN[MAIN.index(CL0):MAIN.index("#endif", MAIN.index(CL0))]   # TAILSCAN, BORROW, SPARE of safe_try_activate
 T = r"""
 #include <stdio.h>
 #include <stdint.h>
@@ -170,23 +174,64 @@ static void arena(void)
     pool = 0; logt[0] = 0; arena_note(); CHECK(strstr(logt, "would take nothing: the title has no kernel pool (pooled 0 MB, direct 128 MB)"));
     block(FHD, 0x800000, 128); take(0x800000); logt[0] = 0; arena_note(); CHECK(!logt[0]);                           /* not over our own picture */
 }
+/* the classic order after mid1080 (main.c, safe_try_activate), its text as it is there: TAILSCAN (ARENA in it), BORROW, SPARE */
+static int g_scan_lin, g_cv_720, g_mem_tight, br_calls, spare_calls; static size_t dm_free;
+enum { MEM_BORROW = 1 };
+static size_t dm_avail(size_t al) { (void)al; return dm_free; }
+static int mem_on(int k) { (void)k; return 1; }
+static uint64_t br_find(size_t one) { (void)one; br_calls++; return 0; }
+static uint64_t spare_find(size_t one) { (void)one; spare_calls++; return 0; }
+static uint64_t classic_pick(size_t one)   /* 0 = the start refuses with NO DISPLAY MEM */
+{
+    uint8_t *m = NULL; int nm = 0;
+    g_tail_scan = 0; g_np_mem = 0; g_cv_np_scan = 0; br_calls = spare_calls = 0;
+/*CLASSIC*/
+    (void)nm; (void)spare;
+    return (uint64_t)(uintptr_t)m;
+}
+static void classic(void)
+{
+    const uint64_t base = 0x4000000000ull, b1 = base + 0x1000000;
+    uint64_t a;
+    T0 += 5000000000ull; is_beta = 1; dm_free = 0;
+    /* a Pro at 1080p, linear scan-out (CUSA14650, CUSA18886): 16 MB apart in a 128 MB block, 0x790000 behind buffer 0, less than the 0x800000 picture */
+    g_is_neo = 1; g_scan_lin = 1;
+    block(0x870000, 0x1000000, 128); a = classic_pick(0x800000);
+    CHECK(a && a == g_arena.p.at && g_arena.p.len == 0x800000 && !(a & 0xFFFF) && a >= b1 + 0x870000 + MB && a + 0x810000 <= base + 128 * MB);
+    CHECK(g_tail_scan && g_np_mem && g_cv_np_scan == a && strstr(logt, "TAILSCAN buffer 0") && strstr(logt, "-> 0x0 no room") && !br_calls && !spare_calls);
+    /* struck: a crash or a refusal of this version, the title in the place, the flag off -> the start refuses as before */
+    block(0x870000, 0x1000000, 128); strcpy(lost, "a crash v=9\n"); CHECK(!classic_pick(0x800000) && !g_tail_scan && !g_np_mem && !g_arena.p.len && !br_calls && spare_calls == 1);
+    block(0x870000, 0x1000000, 128); dirty[0] = base + 0x5000000; CHECK(!classic_pick(0x800000) && !g_tail_scan && strstr(logt, "the title uses it"));
+    block(0x870000, 0x1000000, 128); arena_flag = 2; CHECK(!classic_pick(0x800000) && !g_tail_scan && !strstr(logt, "arena"));
+    /* the last resort only: with DirectMemory for the picture neither is asked; a place behind the twin comes before the arena */
+    block(0x870000, 0x1000000, 128); dm_free = 0x800000; CHECK(!classic_pick(0x800000) && !strstr(logt, "TAILSCAN") && !g_arena.p.len); dm_free = 0;
+    lay(FHD, 0x1000000, 0x1000000); one_block = 0; fresh(); CHECK(classic_pick(0x800000) == b1 + 0x800000 && !g_arena.p.len && g_tail_scan);
+    /* the tiled scan-out of a Pro (0x900000) as before */
+    g_scan_lin = 0; block(0x870000, 0x1000000, 128); a = classic_pick(0x900000); CHECK(a && a == g_arena.p.at && g_arena.p.len == 0x900000);
+    /* a base console: unchanged, BORROW after it where there is no arena */
+    g_is_neo = 0; g_scan_lin = 0;
+    block(FHD, 0x800000, 128); a = classic_pick(0x800000); CHECK(a == ((base + 0x800000 + FHD + 64 * MB) & ~0xFFFFull) - 0x10000 - 0x800000 && g_tail_scan && !br_calls);
+    block(FHD, 0x800000, 128); pool = 0; CHECK(!classic_pick(0x800000) && br_calls == 1 && spare_calls == 1);
+    block(FHD, 0x800000, 128); strcpy(lost, "a crash v=9\n"); CHECK(!classic_pick(0x800000) && !g_tail_scan && br_calls == 1);
+}
 int main(void)
 {
     arena_flag = 1; pool = 0; direct = 128 * MB; old();                    /* the flag, and a heap: as before it */
     arena_flag = 0; pool = 800 * MB; old();                                /* an arena without the flag: as before it */
     arena();
+    classic();
     printf("%d failures\n", bad);
     return bad != 0;
 }
 """
 
 
-def run(name, hdr):
+def run(name, hdr, classic=CLASSIC):
     d = OUT / name
     d.mkdir(parents=True, exist_ok=True)
     (d / "tail_scan.h").write_text(hdr, encoding="utf-8")
     c, bc = d / "t.c", d / "t.bc"
-    c.write_text(T, encoding="utf-8", newline="\n")
+    c.write_text(T.replace("/*CLASSIC*/", classic), encoding="utf-8", newline="\n")
     subprocess.run([str(LLVM / "clang.exe"), "--target=x86_64-pc-windows-msvc", "-O0", "-w", "-I", str(d), "-emit-llvm", "-c", str(c), "-o", str(bc)], check=True)
     try:
         r = subprocess.run([str(LLVM / "lli.exe"), "--dlopen=msvcrt.dll", str(bc)], capture_output=True, text=True, timeout=60)
@@ -211,6 +256,13 @@ def main() -> int:
         rc, out = run("m_" + name, HDR.replace(a, b))
         if rc != 1:
             print(f"FAIL: the copy without \"{name}\" gives {rc}\n{out}")
+            fail = True
+    for name, a, b in (("cl_linear", CL0, CL0.replace("!g_canvas_mode && ", "!g_canvas_mode && !g_scan_lin && ")), ("cl_pro", CL0, CL0.replace("!g_canvas_mode && ", "!g_canvas_mode && !g_is_neo && ")),
+                       ("cl_last", "dm_avail(0x200000) < one && tail_on()", "tail_on()")):
+        assert CLASSIC.count(a) == 1, name
+        rc, out = run("m_" + name, HDR, CLASSIC.replace(a, b))
+        if rc != 1:
+            print(f"FAIL: the classic order with \"{name}\" changed gives {rc}\n{out}")
             fail = True
     for ok, what in ((re.search(r"g_np_mem = 1;", MAIN) and "g_cv_np_scan = t; g_tail_scan = 1;" in MAIN, "taken as a picture that is not ours to release"),
                      ("if (g_tail_scan) { g_tail_scan = 0; tail_lost(" in MAIN, "a refusal costs this title only"),

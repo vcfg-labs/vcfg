@@ -6,6 +6,9 @@
 //  * CUSA23978, seven minutes, a level loaded and walked (a tester, 2026-12-25): only the first 0x50000 bytes behind each buffer are used, always the same.
 //  * Asked at frame 120, where the title has no memory for the picture: with the whole canvas in the pool on a base console (canvas_np_choose, main.c),
 //    and on the classic path before it refuses with NO DISPLAY MEM (safe_try_activate; the way of a PS4 Pro).
+//  * A PS4 Pro at 1080p with the linear scan-out (scan_lin_want) asks on the classic path too: the picture is 0x800000 bytes then, not the tiled 0x900000
+//    (CUSA14650, CUSA18886: 0x790000 behind buffer 0, so ARENA). Until 2.38-beta2 a linear start did not ask. The canvas path stays a base console's:
+//    on a Pro its refusal writes the classic memo, and that start may still find DirectMemory of its own; it is no start that would refuse.
 //  * The END of the block behind the last display buffer, on the 64 KB grid: the start holds the padding of the tiled picture and what belongs to it.
 //    The block has to be one of its own: less than a second picture behind the first, and the same behind every buffer. A large block behind
 //    the last buffer alone (8.03 MB behind buffer 0, 104 MB behind buffer 1: CUSA14835, CUSA14655) counts only up to the distance of the buffers, which
