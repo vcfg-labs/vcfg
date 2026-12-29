@@ -259,6 +259,13 @@ class TestBetaHealRuns(unittest.TestCase):
             out = run(bad + " boot(); steady(); boot(); steady(); boot();")
             self.assertEqual([ln[:5] for ln in out if ln.startswith("OFF ")], ["OFF 0", "OFF 1", "OFF 1", "OFF 1"], bad)
 
+    def test_left_on_the_home_screen_is_no_hang(self) -> None:
+        away = "boot(); steady(); play(3); g_game_left = 1; hang(300); "
+        self.assertEqual(states(run(away + "boot();"))[2], self.ON)                                         # closed there
+        self.assertEqual(states(run(away + "g_game_left = 0; play(5); boot();"))[2], self.ON)               # or played on
+        self.assertEqual(states(run(away + "g_game_left = 0; hang(30); boot();"))[2], self.HEALED)          # it hangs when it is in front again
+        self.assertEqual(states(run("boot(); steady(); hang(30); g_game_left = 1; hang(9); boot();"))[2], self.HEALED)   # hung first, then closed in the menu
+
     def test_late_hang_turns_off(self) -> None:
         # review HIGH 1: a hang long after the steady mark (no crash report), then the user closes the game
         out = run("boot(); steady(); play(1800); hang(25); dump(); boot(); boot();")

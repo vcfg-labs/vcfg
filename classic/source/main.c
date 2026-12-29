@@ -4874,7 +4874,9 @@ static int beta_exp_lift(BetaExpState *s)
 }
 // the flip watchdog, one call per second after the steady mark; seq = the flip count now. Seconds are calls, not clock
 // time, so a rest-mode suspension (no thread runs) is one second, not a stall. Returns the new stall state (0 / 1)
-// when it changes, -1 when it stays.
+// when it changes, -1 when it stays. A second in which the PS menu or the home screen is over the game is none: many games stop there, and who left one for
+// 25 s and then closed it lost the beta defaults of that title (PS4 Pro, 29.12.2026).
+static volatile int g_game_left;   // the io thread, four times a second while no flip comes (pro_front_tick)
 typedef struct { uint32_t seq; int idle, stall, limit; } BetaWatch;   // limit: seconds, 0 = BETA_EXP_STALL_TICKS
 static int beta_watch_tick(BetaWatch *w, uint32_t seq)
 {
@@ -4885,6 +4887,7 @@ static int beta_watch_tick(BetaWatch *w, uint32_t seq)
         w->stall = 0;
         return 0;
     }
+    if (g_game_left) return -1;
     const int limit = w->limit ? w->limit : BETA_EXP_STALL_TICKS;
     if (w->idle < limit) w->idle++;
     if (w->idle < limit || w->stall) return -1;
@@ -11513,6 +11516,11 @@ static void pro_front_tick(uint64_t now)
     static uint64_t next;
     if (now < next) return;
     next = now + 250000ull;
+    static uint32_t shown;
+    const uint32_t flips = g_flips + g_vo_submit_flips;
+    const int left = flips == shown && start_front() == SM_LEFT;   // asked while the picture stands only
+    shown = flips;
+    if (left != g_game_left) { g_game_left = left; lg("the game is %s\n", left ? "behind the PS menu: a picture that stands still there is no hang" : "in front again"); }
 #if VCFG_DEV_REMOTE
     static SmLook look;
     static char was;

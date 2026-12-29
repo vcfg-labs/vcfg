@@ -73,7 +73,8 @@ static char g_said[600]; static int g_lines;
 static void STAGE(const char *f, ...) { va_list a; va_start(a, f); vsnprintf(g_said, sizeof(g_said), f, a); va_end(a); g_lines++; if (strlen(g_said) > 255) { printf("FAIL a line of %zu\n", strlen(g_said)); exit(1); } }
 static const char *g_title_id = "CUSA00001";
 static const char *volatile g_pro_strike_kind = "pro_try";
-static volatile int g_pro_try_strike_armed, g_in_crash, g_out_hz = 60;
+static volatile int g_pro_try_strike_armed, g_in_crash, g_out_hz = 60; static volatile int g_game_left;
+#define lg(...) ((void)0)
 static int g_is_neo = 1, g_handle = 1;
 static uint32_t g_flips, g_vo_submit_flips;
 static struct { uint64_t fg_hits; } g_vs;
