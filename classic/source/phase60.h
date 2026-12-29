@@ -72,7 +72,7 @@ typedef struct {
     uint32_t slow, tries;           // up by P60_LONG for each pair of three refreshes, down by one for each other; how often it was aside
     uint32_t let, quick, beat, blind;   // so many frames to come are not held; those that were ready at once; those at 30 behind them; so many are not measured
     uint64_t handed;                // the hand-over of the frame before
-    int nowork, maybe, ask;         // one of the first came in less than P60_NOWORK; that has put it aside once, the next look comes after 30 s; a stall or a loading screen: that is to be done as soon as it is over
+    int nowork, maybe, ask;         // one of the first came in less than P60_NOWORK; that has put it aside once, the next look comes after 30 s; a stall: that is to be done
     int32_t own, own_top; uint32_t since, looks;   // release -> hand-over, smoothed; its longest since the last look with p60_let; frames since then; such looks without a stall
     int32_t mark_own; int64_t mark; uint32_t idle;   // p60_no_use: that time and the head start at the last step; steps in a row
 } Phase60;
@@ -149,12 +149,12 @@ static inline int p60_long(Phase60 *p, int late, uint64_t now_us)
 }
 // Once a frame: own_us from our release to its hand-over, empty: the real frame before it is on the screen or next. p->let is set where the next one is
 // not to be held. Returns 2: a game that limits itself, and its frames have been waiting for the thread that flips, 1: it may be one.
-static inline int p60_let(Phase60 *p, int stall, int load, uint64_t handed_us, uint32_t own_us, int empty, uint32_t vb_us)
+static inline int p60_let(Phase60 *p, int stall, uint64_t handed_us, uint32_t own_us, int empty, uint32_t vb_us)
 {
     const uint64_t dt = handed_us - p->handed;
     int queue = 0;
     p->handed = handed_us;
-    p->ask |= stall || load;
+    p->ask |= stall;
     if (p->let) {
         p->let--;
         if (own_us < vb_us) { p->beat = 0u; p->nowork |= own_us < P60_NOWORK; if (++p->quick >= P60_FAST) p->let = 0u; }
@@ -165,8 +165,7 @@ static inline int p60_let(Phase60 *p, int stall, int load, uint64_t handed_us, u
         }
     }
     if (++p->since >= (p->maybe ? PACE_SPARE_RUN : P60_AGAIN << p->looks) && p->own < (int32_t)P60_THIN && p->own_top - p->own > (int32_t)(vb_us / 4u)) { p->ask = 1; p->looks += p->looks < 3u; }
-    if (load) p->let = 0u;
-    else if (p->ask) { p->ask = 0; p->let = P60_LET; p->quick = p->beat = p->since = 0u; p->own_top = p->nowork = 0; }
+    if (p->ask) { p->ask = 0; p->let = P60_LET; p->quick = p->beat = p->since = 0u; p->own_top = p->nowork = 0; }
     if (p->let) p->blind = P60_BLIND + 1u;
     else if (p->blind) p->blind--;
     return queue;
