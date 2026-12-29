@@ -74,7 +74,7 @@ int main(void)
     g = all_ok(); g.fg_off_kept = 1; g.framegen = 0; CHECK(fgs_gate_why(&g) == FGW_CONFIG_OFF);
     g = all_ok(); g.det60_kept = 1; CHECK(fgs_gate_why(&g) == FGW_GAME_60FPS);
     g = all_ok(); g.fg60_hold = 1; CHECK(fgs_gate_why(&g) == FGW_FG60_HOLD);
-    g = all_ok(); g.fg60_hold = 8; g.vout_late = 1; CHECK(fgs_gate_why(&g) == FGW_VOUT_LATE);   /* a hold too, with a name of its own */
+    g = all_ok(); g.fg60_hold = 64; g.vout_late = 1; CHECK(fgs_gate_why(&g) == FGW_VOUT_LATE);   /* a hold too, with a name of its own */
     g = all_ok(); g.mode8 = 0; CHECK(fgs_gate_why(&g) == FGW_NOT_MODE8);
     g = all_ok(); g.work = 0; CHECK(fgs_gate_why(&g) == FGW_NO_WORK);
     g = all_ok(); g.sh8 = 0; CHECK(fgs_gate_why(&g) == FGW_SHADER);

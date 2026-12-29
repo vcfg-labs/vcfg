@@ -103,6 +103,7 @@ WHY = {
     "failed twice, restart to try again": "crashed", "restart the game to use it": "restart", "starts in about 10 seconds": "starting", "starting": "starting",
     "stopped, restart the game": "stopped", "crisis": "memory", "native: memory crisis": "memory", "paused, own fps under 25": "slow",
     "paused, no GPU time for a picture": "gpu", "paused, the game alone shows more": "alone", "paused, the GPU is full here": "gpu", "paused, frames come too late here": "late",
+    "off till restart: the game stalled": "stall",
     "safe canvas lowmem": "memory", "safe no display mem": "memory", "no mbuf (3)": "memory", "safe canvas hdr pq": "hdr", "hdr/fmt": "format", "fmt 0x88740000": "hdr",
     "res 3840x2160": "size", "canvas res": "size", "safe pro res hdr": "hdr", "safe canvas format": "format", "safe pro classic strike": "paused", "safe mode": "paused",
     "no gnm flip": "no_frames", "INERT: SAFE CANVAS GPU BUSY": "gpu", "safe vcfg conflict": "two_vcfg", "safe register failed": "unable", "pro_try gpu_timeout": "paused",

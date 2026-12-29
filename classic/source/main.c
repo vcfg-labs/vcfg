@@ -901,7 +901,7 @@ static int fa_held(void) { return fa_on(&g_fa) && !g_fo_on; }        // this gam
 #include "pace_policy.h"
 #include "submit_hold.h"
 #include "vout_letgo.h"
-#define VL_HOLD_BIT 8          // of g_fg60_hold
+#define VL_HOLD_BIT 64         // of g_fg60_hold
 static VoLetgo g_vl;           // the generated frames in front of a VideoOut flip (flip thread; others read .dark)
 #include "slot_plan.h"
 #include "auto_mult.h"
@@ -1258,7 +1258,7 @@ static int g_auto_route __attribute__((unused)) = 0;   /* BETAFIX5: fg_path AUTO
 static int g_cls_auto __attribute__((unused)) = 0;     /* BETAFIX5: classic 2.36 reached by AUTO (memo / classic list) */
 static int g_pro_auto __attribute__((unused)) = 0;     /* PROPATH: a Pro start under FG PATH AUTO (canvas first, classic 2.36 its fallback) */
 static int g_fg60_left __attribute__((unused)) = 0;   /* fg60 left FG for native 60: FG returns only after 8 s at 30 */
-static volatile int g_fg60_hold __attribute__((unused)) = 0;   /* fg60 HOLD: no generated frames, the game's own rate watched. Bit 0: fg60, bit 1: a pause of uncap_auto.h, bit 2: cls60, bit 3: vout_letgo.h; each changes only its own */
+static volatile int g_fg60_hold __attribute__((unused)) = 0;   /* fg60 HOLD: no generated frames, the game's own rate watched. Bit 0: fg60, bit 1: a pause of uncap_auto.h, bit 2: cls60, bit 6: vout_letgo.h; each changes only its own */
 static volatile uint32_t g_io_gate __attribute__((unused)) = 0;
 static volatile int g_mem_hibernating;
 #ifndef LATE60_NOW_US
@@ -10293,7 +10293,7 @@ static void opt_state_now(const fg_config_t *c, OptState *s)
     s->fg_mult = (c->fg_mult >= 3 && c->fg_mult <= FG_MULT_AUTO) ? c->fg_mult : 2;
     s->slotplan = __atomic_load_n(&g_slotplan, __ATOMIC_RELAXED);
     s->gov_off = g_canvas_mode && cv_gov_tier > CV_GOV_CHEAP && !cv_gov_meas ? 1 + (int)cv_gov_off_why : 0;
-    s->vo_late = g_vl.dark;
+    s->vo_late = !g_vl.dark ? 0 : vl_ended(&g_vl) ? 2 : 1;
     s->mult_cap = cv_gov_nm_cap != 0u;
     s->auto_want = (int)__atomic_load_n(&g_am.mult, __ATOMIC_RELAXED); s->room = (int)__atomic_load_n(&g_am.room, __ATOMIC_RELAXED);
     s->render_mode = c->render_mode;
@@ -14570,6 +14570,7 @@ static int32_t gnm_submit_and_flip_raw(int has_wl, uint32_t workload, uint32_t c
 // full flip queue).
 static volatile int g_gnm_flip_in;
 static void gnm_flip_out(const int *in) { (void)in; __atomic_sub_fetch(&g_gnm_flip_in, 1, __ATOMIC_SEQ_CST); }
+static void vout_letgo_gnm(void);
 static int32_t flip_inner_ex(int has_wl, uint32_t workload, uint32_t count, void *dcb[], uint32_t *dcbSz, void *ccb[], uint32_t *ccbSz, uint32_t handle, uint32_t index, uint32_t flipMode, int64_t flipArg)
 {
     RS_HOOK_SCOPE(1);
@@ -14640,6 +14641,7 @@ static int32_t flip_inner_ex(int has_wl, uint32_t workload, uint32_t count, void
     if (g_flips == 300) mid1080_probe((int32_t)handle);   // diagnostic: /data/bb_probe/mid1080_probe, runs once until mid1080_probe.armed is deleted
     if (g_flips > INJECT_AFTER_FLIPS) og2_tick((int32_t)handle);   // one display group: a temporary group still to drop
     ml_flip((int32_t)handle);   // mids_live.h: buffers for x3 / x4 join between two pairs
+    vout_letgo_gnm();
     uint64_t raw_dt_us = (prev_flip_t && g_freq) ? ((g_last - prev_flip_t) * 1000000ull / g_freq) : 33366ull;
 #if VCFG_BENCH
     if (g_bench_enabled) return bench_flip(count, dcb, dcbSz, ccb, ccbSz, handle, index, flipMode, flipArg, t_hook_in);
@@ -15879,7 +15881,8 @@ static int32_t vout_submit_and_flip(uint32_t *dcb, uint32_t n_dwords, int32_t ha
 }
 
 // The counter, the menu or the post pass alone in front of such a flip. The pass is waited for, 4 ms at most: on a GPU that is through with the
-// game's frame it takes a fraction of one. The flip never goes behind it on the GPU (2.38-beta3 and beta4 did that, so that no frame came on the
+// game's frame it takes a fraction of one. (The sending comes on top: some games make the driver keep our list back until the GPU is idle, 4 to 14 ms in
+// CUSA01113 with every version.) The flip never goes behind it on the GPU (2.38-beta3 and beta4 did that, so that no frame came on the
 // screen before the counter was drawn on it): with the game's next list in the ring already and two display buffers that list waits for this flip,
 // the flip lies behind the list, and the game stands still for good (players' logs: CUSA00035 at flip 326, CUSA01069 at flip 122, the first
 // frame each that had the counter and no generated frame). In a game where the pass is late every time (vout_letgo.h) nobody waits for
@@ -15899,17 +15902,18 @@ static void osd_vout_wait(uint64_t t0)   // t0: when it was sent
     if (!label || vl_paused(&g_vl_osd)) return;
     const uint64_t t1 = sceKernelGetProcessTime();
     uint64_t now = t1;
+    char how[24];
     while (*label != g_osd_done_seq && now - t1 < OSD_VOUT_US) { sceKernelUsleep(50); now = sceKernelGetProcessTime(); }
-    if (vl_waited(&g_vl_osd, now, (uint32_t)(now - t0), *label == g_osd_done_seq, 1, 0u))
-        lg("overlay: drawn too late for its flip each time (VideoOut, %d display buffers): %s for %u s\n", g_ngame,
-           g_vl_osd.slow ? "it takes the game's time, so the counter rests" : "it is not waited for", (uint32_t)((g_vl_osd.until - now) / 1000000ull));
+    if (vl_waited(&g_vl_osd, now, (uint32_t)(now - t0), *label == g_osd_done_seq && t1 - t0 < VL_HELD_US, 1, 0u))
+        lg("overlay: drawn too late for its flip each time (VideoOut, %d display buffers): %s %s\n", g_ngame,
+           g_vl_osd.slow ? "it takes the game's time, no counter" : "nobody waits for it", vl_how(&g_vl_osd, now, how, sizeof(how)));
 }
 
 // The generated frames of such a flip, from the canvas or with a present copy: both are waited for (canvas_wait_screen). When they are never in
 // time they stop, all of them: by a bit of g_fg60_hold, so nothing is built and the budget governor sees no frame. What it has counted in the row
 // is taken back: it would have given up after 20 windows of copies, called the GPU full, and written the memo that starts the game on the
 // classic engine, where the same happens. VideoOut hears the game's own flip rate in a long pause, as with generation off in the menu.
-static struct { uint32_t subs, least, most, flips, late, sent, pauses; uint64_t age_us, said; } g_vl_log;
+static struct { uint32_t subs, least, most, flips, late, sent, pauses; uint64_t age, age_us, age_least, said; } g_vl_log;
 static void vl_hold(int on)
 {
     if (on) __atomic_fetch_or(&g_fg60_hold, VL_HOLD_BIT, __ATOMIC_ACQ_REL);
@@ -15917,33 +15921,45 @@ static void vl_hold(int on)
     g_fg_inert_rate = on && g_vl.dark ? g_fg_inert_rate | 2 : g_fg_inert_rate & ~2;   // not for the second of a first pause
     hz_sync_flip_rate_hw();
 }
+// SubmitAndFlip: that flip lies in the ring behind our passes, nothing is late for it. Many games show their films and menus by VideoOut and the play
+// this way: a pause that began there would have no end, its clock is looked at in the other hook only.
+static void vout_letgo_gnm(void)
+{
+    if (!vl_paused(&g_vl) && !g_vl.dark) return;   // dark: the words of the menu, they would stay as well
+    vl_forget(&g_vl);
+    vl_hold(0);
+}
 static void vout_letgo_flip(uint32_t vf, uint64_t t_in)   // every flip of the game, in front of our part
 {
     static int hz;
     const int ohz = __atomic_load_n(&g_out_hz, __ATOMIC_RELAXED);
-    // the lists the game has sent: one more in all than it has flipped = the list of its next frame is in the ring at the flip
+    // When did the game send its last list? The games this rule is for send one and call the flip right behind it, 0.04 to 0.6 ms (order traces of
+    // CUSA00076, 02218): it lies in front of whatever we send then. Where the flip waits for the GPU it is the GPU's work of a frame, 2 to 30 ms. How many lists there are
+    // for a flip says nothing about that: one for one in both kinds
     const uint32_t subs = __atomic_load_n(&g_vo_sub_w, __ATOMIC_ACQUIRE), d = subs - g_vl_log.subs;
     const uint64_t at = subs ? g_vo_sub_ring[(subs - 1u) % VO_SUB_RING_N].ts_us : 0ull;
     g_vl_log.subs = subs;
     if (!g_vl_log.flips || d < g_vl_log.least) g_vl_log.least = d;
     if (!g_vl_log.flips || d > g_vl_log.most) g_vl_log.most = d;
+    g_vl_log.age = at && t_in > at ? t_in - at : 0ull;
+    if (!g_vl_log.flips || g_vl_log.age < g_vl_log.age_least) g_vl_log.age_least = g_vl_log.age;
     g_vl_log.flips++;
-    g_vl_log.age_us += at && t_in > at ? t_in - at : 0ull;
+    g_vl_log.age_us += g_vl_log.age;
     if (vf == INJECT_AFTER_FLIPS || (vf > INJECT_AFTER_FLIPS && t_in - g_vl_log.said >= 10000000ull)) {
         g_vl_log.said = t_in;
-        lgd("VOUT: %d display buffers | %u..%u submits of the game since its last flip, %u in all for %u flips, the last one %.1f ms before the flip | %u of %u generated frames too late, %u pauses\n",
-            g_ngame, g_vl_log.least, g_vl_log.most, subs, vf, (double)g_vl_log.age_us / 1000.0 / g_vl_log.flips, g_vl_log.late, g_vl_log.sent, g_vl_log.pauses);
+        lgd("VOUT: %d display buffers | the game's last list %.2f ms before its flip (at least %.2f), %u..%u lists a flip | %u of %u generated frames too late, %u pauses%s\n",
+            g_ngame, (double)g_vl_log.age_us / 1000.0 / g_vl_log.flips, (double)g_vl_log.age_least / 1000.0, g_vl_log.least, g_vl_log.most, g_vl_log.late, g_vl_log.sent, g_vl_log.pauses,
+            vl_ended(&g_vl) ? ", no more tries" : "");
         g_vl_log.flips = g_vl_log.late = g_vl_log.sent = 0u;
         g_vl_log.age_us = 0ull;
     }
-    if (g_fg_off || ohz != hz) {   // the player has switched generation off, or another output rate: what was found is forgotten
+    if (g_fg_off || ohz != hz) {   // the player has switched generation off, or another output rate
         hz = ohz;
-        if (vl_paused(&g_vl)) vl_hold(0);
-        g_vl = (VoLetgo){ 0 };
-    } else if (vl_over(&g_vl, t_in)) {
-        vl_hold(0);
-        if (g_vl.dark) lg("VOUT LETGO: generated frames are tried again\n");
+        vl_forget(&g_vl);
     }
+    if (!g_fg_off && vl_over(&g_vl, t_in) && g_vl.dark) lg("VOUT LETGO: generated frames are tried again\n");
+    const int pause = vl_paused(&g_vl);
+    if (pause != ((__atomic_load_n(&g_fg60_hold, __ATOMIC_ACQUIRE) & VL_HOLD_BIT) != 0)) vl_hold(pause);
 }
 static void vout_letgo_pair(uint64_t t0, uint32_t slot, uint32_t seq, int in_time)   // t0: before it was sent
 {
@@ -15952,12 +15968,11 @@ static void vout_letgo_pair(uint64_t t0, uint32_t slot, uint32_t seq, int in_tim
     g_vl_log.sent++;
     g_vl_log.late += !in_time;
     if (!vl_waited(&g_vl, now, (uint32_t)(now - t0), in_time, !gv_loading_now(), g_canvas_mode ? cv_gov_tier : 0u)) return;
-    g_vl_log.pauses++;
-    vl_hold(1);
+    g_vl_log.pauses++;   // the hold comes with the next flip, in front of its pair: vout_letgo_flip
     cv_gov_not_ours();
-    lg("VOUT LETGO: %u generated frames in a row were not ready for their flip, the game was held for %u ms (the GPU had %s the last one; %d display buffers, %u lists of the game for %u flips): "
-       "none for %u s\n", row, lost / 1000u, *(volatile uint32_t *)(g_gpu + SLOT0 + slot * SLOT_SZ + 0x908u) == seq ? "begun" : "not begun", g_ngame,
-       __atomic_load_n(&g_vo_sub_w, __ATOMIC_ACQUIRE), g_vo_submit_flips, (uint32_t)((g_vl.until - now) / 1000000ull));
+    char how[24];
+    lg("VOUT LETGO: %u generated frames in a row were late for their flip, the game was held for %u ms (the GPU had %s the last one; %d display buffers, the game's last list %.2f ms before the flip): "
+       "no more %s\n", row, lost / 1000u, *(volatile uint32_t *)(g_gpu + SLOT0 + slot * SLOT_SZ + 0x908u) == seq ? "begun" : "not begun", g_ngame, (double)g_vl_log.age / 1000.0, vl_how(&g_vl, now, how, sizeof(how)));
 }
 
 // Full FrameGen + OSD/RCAS pipeline for games that separate sceGnmSubmitCommandBuffers and sceVideoOutSubmitFlip.
@@ -16355,7 +16370,8 @@ int32_t sceVideoOutSubmitFlip_hook(int32_t handle, int32_t index, uint32_t mode,
                 if (cv_built && s_rc != 0) canvas_submit_error(s_rc);
                 prodiag_wd_pair(s_rc == 0, wd_mid, slot, vf, wd_bytes);
                 if (alone && s_rc == 0) osd_vout_wait(vo_t_s1);
-                const int asked = s_rc == 0 && !gpu_flip && second_flip && !cv_no_wait && (cv_built || (!g_canvas_mode && show_idx != u_idx));   // one of the two waits below
+                // a pair, waited for below or not (2.36 without a present copy): the sending alone can hold the game, and then it was late in any case
+                const int pair = s_rc == 0 && !gpu_flip && second_flip && !cv_no_wait, held = sceKernelGetProcessTime() - vo_t_s1 >= VL_HELD_US;
                 if (cv_built && !gpu_flip && second_flip && (s_rc != 0 || !canvas_wait_screen(slot, vf))) {
                     flip_idx = u_idx;
                     second_flip = 0;
@@ -16369,7 +16385,7 @@ int32_t sceVideoOutSubmitFlip_hook(int32_t handle, int32_t index, uint32_t mode,
                     flip_idx = show_idx = u_idx;
                     second_flip = third_flip = 0;
                 }
-                if (asked) vout_letgo_pair(vo_t_s1, slot, vf, second_flip);
+                if (pair) vout_letgo_pair(vo_t_s1, slot, vf, second_flip && !held);
                 int mid_again = second_flip && !third_flip && hfr_mid_refreshes() == 2u;
                 if (mid_again) mid2_flip_idx = flip_idx;
                 __atomic_store_n(&g_last_sub_mult, fourth_flip ? 4u : (third_flip || mid_again ? 3u : (second_flip ? 2u : 1u)), __ATOMIC_RELEASE);

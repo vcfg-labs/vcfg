@@ -603,10 +603,11 @@ static int ups_vout_wait(volatile uint64_t *ts, uint64_t t0)   // t0: before it 
 {
     const uint64_t t1 = sceKernelGetProcessTime();
     uint64_t now = t1;
+    char how[24];
     while ((uint32_t)ts[3] == 0u && !vl_paused(&g_vl_ups) && now - t1 < 40000u) { sceKernelUsleep(100); now = sceKernelGetProcessTime(); }
     const int through = (uint32_t)ts[3] != 0u;
-    if (vl_waited(&g_vl_ups, now, (uint32_t)(now - t0), through, 1, 0u))
-        lg("UPSCALE: our pass was never through before the flip (VideoOut): %s for %u s\n", g_ups.fn ? "nobody waits for it" : "the picture is not sharpened", (uint32_t)((g_vl_ups.until - now) / 1000000ull));
+    if (vl_waited(&g_vl_ups, now, (uint32_t)(now - t0), through && t1 - t0 < VL_HELD_US, 1, 0u))
+        lg("UPSCALE: our pass was never through before the flip (VideoOut): %s %s\n", g_ups.fn ? "nobody waits for it" : "the picture is not sharpened", vl_how(&g_vl_ups, now, how, sizeof(how)));
     return through;
 }
 static int ups_front_vout(int32_t handle, uint32_t idx)
