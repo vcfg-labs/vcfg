@@ -436,6 +436,7 @@ static void part5(void)
         feed("h-same-1920x1080"); goods();
         ASSERT(has(GMAIN, "mv 08c2610000 ") && !has(GMAIN, "scene ") && !has(GMAIN, "last ") && !fs_get(GSIZE));
         snprintf(full, sizeof(full), "%s", text_of(GMAIN));
+        full[strlen(full) - strlen(GVC_STAMP)] = 0;   // the last line of every record
         // session 2 at 1280x720: seeded from it; the canvas fails the targets, nothing is counted, the file is kept
         restart(list);
         idle();
@@ -447,7 +448,7 @@ static void part5(void)
         ASSERT(V.ok && !V.seeded && V.addr == 0x08bdc30000ull && Z.ok && Z.w == 1280u);
         goods();
         ASSERT(has(GSIZE, "mv 08bdc30000 fmt 5 num 7 w 1280 h 720 ") && has(GSIZE, " dec 1.5:1.5:0:0 dn px*s"));
-        ASSERT(!strncmp(text_of(GMAIN), full, strlen(full)) && !strcmp(text_of(GMAIN) + strlen(full), "last 1280\n"));
+        ASSERT(!strncmp(text_of(GMAIN), full, strlen(full)) && !strcmp(text_of(GMAIN) + strlen(full), "last 1280\n" GVC_STAMP));
         snprintf(small, sizeof(small), "%s", text_of(GSIZE));
         // session 3 at 1280x720: its own record from the start (a pinned title: the depth; the first scan has the rest)
         restart(list);
@@ -461,7 +462,7 @@ static void part5(void)
         ASSERT(log_seen("before the scene size is known: not counted"));
         feed("h-same-1920x1080"); idle(); feed("h-same-1920x1080"); goods();
         ASSERT(GC.size == 0u && V.ok && V.addr == 0x08c2610000ull && Z.w == 1920u);
-        ASSERT(!strncmp(text_of(GMAIN), full, strlen(full)) && !strcmp(text_of(GMAIN) + strlen(full), "last 1\n"));
+        ASSERT(!strncmp(text_of(GMAIN), full, strlen(full)) && !strcmp(text_of(GMAIN) + strlen(full), "last 1\n" GVC_STAMP));
         ASSERT(!strcmp(text_of(GSIZE), small));
         // session 5 at 1920x1080: the first file at once
         restart(list);
@@ -475,7 +476,7 @@ static void part5(void)
         start("CUSA00001\n");
         feed("h-same-1920x1080"); goods();
         restart("CUSA00001\n");
-        if (sized) fs_set(GMAIN, strcat(strcpy(small, text_of(GMAIN)), "last 1\n"));
+        if (sized) { strcpy(small, text_of(GMAIN)); strcpy(small + strlen(small) - strlen(GVC_STAMP), "last 1\n" GVC_STAMP); fs_set(GMAIN, small); }
         idle();
         ASSERT(V.seeded && Z.seeded && Z.w == 1920u);
         if (sized) {   // records of two sizes: the scans go on although both targets are seeded
@@ -552,7 +553,7 @@ static void part5(void)
     ASSERT(has(GMAIN, "z ") && has(GMAIN, "scene 1792\n") && !has(GMAIN, "last "));
     char old[1024];
     snprintf(old, sizeof(old), "%s", text_of(GMAIN));
-    *strstr(old, "scene 1792") = 0;
+    strcpy(strstr(old, "scene 1792"), GVC_STAMP);
     fs_set(GMAIN, old);
     restart("CUSA00001\n");
     idle();

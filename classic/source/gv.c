@@ -5066,7 +5066,7 @@ static int gvc_fs_write(const char *path, const char *text)   // atomic: a tempo
 {
     char tmp[112];
     snprintf(tmp, sizeof(tmp), "%s.tmp", path);
-    FILE *f = fopen(tmp, "w");
+    FILE *f = fopen(tmp, "wb");
     if (!f) return 0;
     size_t n = strlen(text);
     int ok = fwrite(text, 1, n, f) == n;
@@ -5093,12 +5093,23 @@ static void gvc_fs_unlink(const char *path) { sceKernelUnlink(path); }
 // another one, that file is left alone (nothing is counted against it) and the record of this scene is in
 // gvcache-<CUSA>-<pitch>.txt (the pitch of the scene's depth target: it stays when the size inside it moves; '-full' for
 // the scan-out size). The first file then says in 'last' which one the last session used: that one is seeded next time.
+// An update searches anew: the last line of every file, whatever its name, is GVC_STAMP, the version of the plugin and the
+// number of its search. A file without exactly that end was written by another plugin or cut short, and nothing of it is
+// taken: no target, no decode, no ban, no give-up, no camera, no scene. The next record replaces it.
 #define GVC_CONFIRM    30u
 #define GVC_FAIL_MAX   2u
 #define GVC_BAN_TTL    3u
 #define GVC_RETRY_US   10000000u
 #define GVC_UNREAD_MAX 30u
 #define GVC_UNCOUNTED_MAX 3u
+#define GVC_SEARCH "2"   // raise it with every change of the search that should make a start behind it search anew: test builds share a version
+#define GVC_STR_(x) #x
+#define GVC_STR(x)  GVC_STR_(x)
+#ifdef VCFG_VER   // classic/build.ps1, as VCFG_TRACE_VERSION
+#define GVC_STAMP "search " GVC_STR(VCFG_VER) " " GVC_SEARCH "\n"
+#else
+#define GVC_STAMP "search dev " GVC_SEARCH "\n"
+#endif
 typedef struct { int ok; uint64_t addr; uint32_t fmt, num, w, h, pitch, alloch, tile; int score, zrev; char src[8];
                  int dec; float dx[4]; char dname[12];   // dec: a gv_wide decode (flow = a * raw + b)
                  uint64_t not_a; } gvc_ent_t;            // depth: the address refused before this one was taken (z_noise)
@@ -5130,10 +5141,12 @@ static int gvc_has_v(void) { return GC.v.ok; }
 static uint32_t gvc_v_fmt(void) { return GC.v.ok ? GC.v.fmt : 0u; }
 static void gvc_v4_known(void)
 {
+#ifdef V4_TAA
     if (!GC.v.ok || !GC.v.dec || GC.v.fmt != 12u) return;
     g_v4_known.d.ax = GC.v.dx[0]; g_v4_known.d.ay = GC.v.dx[1]; g_v4_known.d.bx = GC.v.dx[2]; g_v4_known.d.by = GC.v.dx[3];
     snprintf(g_v4_known.d.name, sizeof(g_v4_known.d.name), "%s", GC.v.dname);
     g_v4_known.num = GC.v.num; g_v4_known.w = GC.v.w; g_v4_known.h = GC.v.h;
+#endif
 }
 static int gvc_ban_set(uint64_t a, uint32_t ttl)
 {
@@ -5375,7 +5388,7 @@ static int gvc_format(char *o, size_t n, const char *title, const char *ver, con
 }
 static void gvc_store(const char *why)
 {
-    char text[768];
+    char text[1024];
     if (!GC.v.ok && !GC.z.ok && !GC.vfails && !GC.nban && !(g_camcb && g_gvc_cam[0])) return;
     int ok = gvc_format(text, sizeof(text), g_title, g_appver, &GC.v, &GC.z, GC.fails);
     size_t k = strlen(text);
@@ -5397,6 +5410,8 @@ static void gvc_store(const char *why)
     if (ok && !GC.size && GC.last) ok = snprintf(text + k, sizeof(text) - k, "last %u\n", GC.last) < (int)(sizeof(text) - k);
     k = strlen(text);
     if (ok && g_camcb && g_gvc_cam[0]) ok = snprintf(text + k, sizeof(text) - k, "%s\n", g_gvc_cam) < (int)(sizeof(text) - k);
+    k = strlen(text);
+    if (ok) ok = snprintf(text + k, sizeof(text) - k, "%s", GVC_STAMP) < (int)(sizeof(text) - k);
     if (!ok || !gvc_fs_write(GC.path, text)) {
         lg("gvcache store FAILED %s (%s)\n", GC.path, why);
         return;
@@ -5422,14 +5437,25 @@ static int gvc_same_dec(float ax, float ay, float bx, float by)
     if (!GC.v.dec) return ax == 1.f && ay == 1.f && bx == 0.f && by == 0.f;   // stored without a decode: plain pixels
     return ax == GC.v.dx[0] && ay == GC.v.dx[1] && bx == GC.v.dx[2] && by == GC.v.dx[3];
 }
+// 1 = the text is whole and written by this search
+static int gvc_ours(const char *text)
+{
+    size_t n = strlen(text), k = sizeof(GVC_STAMP) - 1u;
+    return n > k && text[n - k - 1u] == '\n' && !memcmp(text + n - k, GVC_STAMP, k);
+}
 static void gvc_load(void)
 {
-    char text[768];
+    char text[1024];
     if (!GC.size) snprintf(GC.path, sizeof(GC.path), GV_DIR "/gvcache-%s.txt", g_title);
     else if (GC.size == 1u) snprintf(GC.path, sizeof(GC.path), GV_DIR "/gvcache-%s-full.txt", g_title);
     else snprintf(GC.path, sizeof(GC.path), GV_DIR "/gvcache-%s-%u.txt", g_title, GC.size);
     int n = gvc_fs_read(GC.path, text, (int)sizeof(text));
     if (n < 0) { lg("gvcache: no %s yet (a target the canvas confirms is stored there)\n", GC.path); return; }
+    if (!gvc_ours(text)) {
+        if (g_camcb) g_gvc_cam[0] = 0;
+        lg("gvcache %s not used: not of this plugin and search (\"%.*s\"), or cut short: everything is searched anew\n", GC.path, (int)sizeof(GVC_STAMP) - 2, GVC_STAMP);
+        return;
+    }
     const char *why = "";
     uint64_t vf = 0, vft = 0, sp = 0, last = 0;
     int ban_seen = 0, ban_aged = 0, vft_seen = 0;
@@ -5764,7 +5790,9 @@ static void gvc_confirm(void)
                     dirty = 1;
                 GC.v = e;
                 GC.v_f0 = GC.v_dec = 1;
-                if (e.fmt == 12u) gvc_v4_known(), mvw_set_hyp(e.addr, 0);   // its decode is the first of the list now (v4_known_first)
+#ifdef V4_TAA
+                if (e.fmt == 12u) { gvc_v4_known(); mvw_set_hyp(e.addr, 0); }   // its decode is the first of the list now (v4_known_first)
+#endif
             }
         }
     }
