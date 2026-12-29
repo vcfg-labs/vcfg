@@ -51,7 +51,13 @@ static void *g_mlr_va; static long g_mlr_phys; static volatile size_t g_mlr_sz;
 #define VCFG_TRACE_VERSION "9.9"
 #define INJECT_AFTER_FLIPS 120
 static uint32_t g_flips, g_vo_submit_flips; static volatile int g_menu_open, g_xl_refused;
-""" + BUSY[BUSY.index("/* mark core"):BUSY.index("/* end mark core */")] + "\n" + fn(HOOKS, "static int __attribute__((unused)) mlr_free(const char *why)") + "#define MLR_FLEX_LEFT 0x2800000u\n" + re.search(r"static void mlr_path[^\n]*\n", MAIN)[0] + fn(MAIN, "static int mlr_count(int more, size_t flex, int scaled)") + fn(MAIN, "static int mlr_write(const char *p, const char *t)\n{") + XL + "static size_t xl_pool_bytes(void) { return 0; }\n" + fn(MAIN, "static void mlr_note(void)") + fn(MAIN, "static void mlr_take(void)\n{") + r"""
+static char g_game_ver[8] = "01.00"; static int g_xl_trial, g_rm_blamed; static void rm_blame(void) { abort(); } static void lg(const char *f, ...) { (void)f; }
+#define RM_TRYING 0
+#define UA_TRYING 0
+#define CR_TRYING 0
+static int safe_marker(int op) { (void)op; abort(); return 0; } static int sceKernelFsync(int fd) { (void)fd; return 0; }
+typedef struct { void *unk01, *unk02; int isFlexibleMemory; } OrbisKernelVirtualQueryInfo; static int sceKernelVirtualQuery(const void *a, int f, void *v, size_t n) { (void)a; (void)f; (void)v; (void)n; return -1; }
+""" + BUSY[BUSY.index("/* mark core"):BUSY.index("/* end mark core */")] + "\n" + fn(HOOKS, "static int __attribute__((unused)) mlr_free(const char *why)") + "#define MLR_FLEX_LEFT 0x2800000u\n" + re.search(r"static void mlr_path[^\n]*\n", MAIN)[0] + fn(MAIN, "static int mlr_count(int more, size_t flex, int scaled)") + fn(MAIN, "static int mlr_write(const char *p, const char *t, int sync)") + XL + "static size_t xl_pool_bytes(void) { return 0; }\n" + fn(MAIN, "static void mlr_note(void)") + fn(MAIN, "static void mlr_take(void)\n{") + r"""
 static int bad;
 #define CHECK(c, ...) do { if (!(c)) { bad++; printf("FAIL line %d: ", __LINE__); printf(__VA_ARGS__); printf("\n"); } } while (0)
 static void set(int m, int hz, int fg, int held, int fl) { g_cfg.fg_mult = m; g_cfg.target_hz = hz; g_cfg.framegen = fg; g_ss_held = held; flag = fl; g_pre_mem_phys = 0x127800000L; allocs = frees = refuse = nomap = 0; }

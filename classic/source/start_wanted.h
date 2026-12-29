@@ -11,6 +11,7 @@
 //   hz_try                               an output rate that the console has not outlived yet
 // Not here: safe-<TITLE>.boot and dm_less-<TITLE>.try are gone at frame 120, before there is a menu; memstrike-, adapt-, early- and hz_died- are about
 // crashes only; .nopool, .lost, .low, .refused and .miss say what a start has seen, however it ends.
+// "taken" in flex120-<TITLE> (x3_least.h) stays as well: it is gone seconds after the start, or something is wrong with that start.
 // on = 0: the system has refused. The start goes on, and what still guards it is put back.
 static void start_wanted(int on)
 {
