@@ -3827,6 +3827,12 @@ static void canvas_harvest(void)
 #endif
 #if CV_TRUST
         int sure = r > 0 && canvas_mv_sure(mst);
+#if CV_WIDE && defined(GV_HAS_FIT)
+        const int weak = cv_mv_wpstrict == 2u;
+#else
+        const int weak = 0;
+#endif
+        if (weak && r > 0 && !sure) r = 0;   /* a target of scan_heavy may hold normals or light: 98 % of the checks of right vectors are sure, 5 % of another buffer's */
         cv_mvn_sure += (uint32_t)sure;
         if (cv_mv_pid || gv_mvfg_trusted(cv_mv_pgen)) {
             /* Identified target: photometric check decides ONLY for this frame (bad -> fallback next frame).
@@ -3846,7 +3852,7 @@ static void canvas_harvest(void)
             if (cv_mv_fb_run == 90u) gv_mvfg_stale(cv_mv_pgen, 1);
 #endif
             if (cv_mv_id_good >= cv_mv_id_bad && cv_mv_id_good >= 15u) cv_mv_id_good = cv_mv_id_bad = 0u;
-            else if (cv_mv_id_good + cv_mv_id_bad >= 360u && cv_mv_id_good * 9u < cv_mv_id_bad) {
+            else if (cv_mv_id_good + cv_mv_id_bad >= (weak ? 90u : 360u) && cv_mv_id_good * (weak ? 1u : 9u) < cv_mv_id_bad) {
                 lg("CANVAS: identified game vectors incompatible over %u checks (good %u, bad %u): revoking identification\n",
                    cv_mv_id_good + cv_mv_id_bad, cv_mv_id_good, cv_mv_id_bad);
                 cv_mv_id_good = cv_mv_id_bad = cv_mv_fb = cv_mv_fb_run = cv_mv_fb_bad = 0u;
@@ -5879,7 +5885,7 @@ static uint32_t canvas_build_locked(uint32_t **out, uint64_t B, const uint64_t *
     cv_mv_wpend = mvmode && cv_mv_wide && !cammode && !egomode;   /* cam_mv / egomo: no gv_wide calibration / fit */
     cv_mv_wpgen = mgen;
 #if defined(GV_HAS_FIT)
-    cv_mv_wpstrict = cv_mv_wpend && gv_mvfg_wide_strict();
+    cv_mv_wpstrict = cv_mv_wpend ? (uint32_t)gv_mvfg_wide_strict() : 0u;
 #endif
 #endif
 #endif

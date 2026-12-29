@@ -55,6 +55,7 @@ static unsigned start_run(void) { return 0; }         /* not known */
 static int g_wanted = -1, g_told;                     /* the two that have tests of their own (test_render_mode, test_uncap_auto) */
 static void rm_wanted(int on) { g_wanted = on; }
 static int g_cr_wanted; static void cr_wanted(int on) { g_cr_wanted = on; }
+static int g_search_wanted; static void search_wanted(int on) { g_search_wanted = on; }
 static void ua_restarts(void) { g_told++; }
 #define VCFG_TRACE_VERSION "9.9"
 @REAL@
@@ -202,7 +203,7 @@ BROKEN = (
 )
 
 # every file per title: what start_wanted.h takes back, and what is no mark of a start that is still running
-TAKEN = {"rmode-%s.txt", "uncap-%s.txt", "pro_try-%s.strike", "pro_cls-%s.strike", "late60-%s.strike", "camvec-%s.strike", "betaexp-%s.ini", "classic-%s.auto", "pad-%s.txt"}
+TAKEN = {"rmode-%s.txt", "uncap-%s.txt", "pro_try-%s.strike", "pro_cls-%s.strike", "late60-%s.strike", "camvec-%s.strike", "betaexp-%s.ini", "classic-%s.auto", "pad-%s.txt", "search-%s.lost"}
 OTHER = {"own60-%s", 
     "reserve-%s.flag",                                                                 # early_first: a learned size, nothing about a crash
     "safe-%s.boot", "dm_less-%s.try",                                                  # gone at frame 120, before there is a menu

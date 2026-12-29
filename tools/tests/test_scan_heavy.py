@@ -12,6 +12,8 @@ A. pm4scan.c
       at the top, as a nested list beside another one, in the second submit call, as one buffer of 160k dwords
    A3 what looks alike is refused; a two-channel velocity in the event leaves it to the detector of before; a resolve draw
    A7 a 16_16 velocity whose memory another target uses too: whole at the end only when nothing is written over it behind the pass
+   A8 the looks along the list at the start and the end of a piece have a time of their own
+   A9 the size of a target: windows and single smaller draws do not change it, dynamic resolution does
    A4 a frame of another kind at the resume: the scan starts over and ends
    A5 the switches off: the walk is the one of before, row by row and in its cost
    A6 broken copies of pm4scan.c, each caught by A2 / A3
@@ -22,6 +24,9 @@ B. gv.c, whole: probe_tick, the walk at the flip, the candidates, the pick (driv
    (H4) a 16_16 candidate that comes later takes the trial from the four-channel one at once, the scans keep their pace
    (H5) every decode of the four-channel target fails: no give-up, no ban in gvcache, the search goes on
    (H7, H8) ALIASED: overwritten behind the temporal pass = a line and no candidate, only before it = a candidate
+   (H9) overwritten since its own last draw = refused; the last of two targets at one address counts
+   (HA) no light walk where a normal scan has a candidate; (HB) an address that never stays gets no trial
+   (HC) a search that ran out twice in play is over for this version, one in a menu does not count
    (H6) its address moves: the next light walk follows; the decode proven before is tried first
 C. the recorded frame itself, when VCFG_FRAME_DUMP names the folder that holds it
 """
@@ -120,8 +125,9 @@ static const char *kname[NKIND] = { "the frame", "two four-channel G-buffer targ
     "no depth in the event", "depth of another size", "one history", "histories smaller than the target", "written with two colour targets",
     "written without a depth test", "written by four draws", "a 16_16 velocity in the event", "read by a G-buffer draw only", "a resolve draw" };
 static int kind = 0, drift = 0;
-/* who else uses the memory of the 16_16 velocity, and when: before the G-buffer, behind the temporal pass, there a DMA, the velocity itself again */
-enum { O_NONE = 0, O_BEFORE, O_BEHIND, O_DMA, O_ITSELF, NOVER };
+/* who else uses the memory of the 16_16 velocity, and when: before the G-buffer, behind the temporal pass, there a DMA; the velocity is drawn first and
+   overwritten before the pass, which still has it in its table; it is drawn last, after the other one */
+enum { O_NONE = 0, O_BEFORE, O_BEHIND, O_DMA, O_STALE, O_DRAWN, NOVER };
 static int over = 0;
 static uint32_t cnt(uint32_t n) { uint32_t k = drift ? n / (uint32_t)drift : 0u; return n - k + rnd(2u * k); }   /* n -+ 1 / drift */
 static void mat(uint32_t r) { uint32_t *t = table(); ts(t, MATT + ((uint64_t)ntb << 16), 10, 0, 1024, 1024); ts(t + 8, MATT + ((uint64_t)ntb << 16) + 0x8000, 10, 0, 1024, 1024); ud(r, t); }
@@ -136,7 +142,9 @@ static void frame(void)
     for (int i = 0; i < 40; i++) { mat(0x240); nop(60); disp(); }
     zb(Z0, 0, 0, 1920); mask(0xF); cb(0, COL, 12, 7); { uint32_t *t = table(); ts(t, Z0, 4, 7, 1920, 1080); ud(0x0C, t); } draw();
     if (over) { uint32_t *q = table(); ts(q, VEL2, 5, 7, 1920, 1080); ud(0x240, q); disp();   /* the frame before is read here: the row is there before the overwrite */
-        zb(Z0, 0, 0, 1920); mask(0xF); cb(0, VEL2 + 0x100000, 10, 0); mat(0x0C); draw(); draw(); }
+        if (over == O_STALE) { zb(Z0, 0, 0, 1920); mask(0xF); cb(0, VEL2, 5, 7); mat(0x0C); draw(); draw(); }
+        zb(Z0, 0, 0, 1920); mask(0xF); cb(0, VEL2 + (over == O_DRAWN ? 0 : 0x100000), over == O_DRAWN ? 5 : 10, 0); mat(0x0C); draw(); draw();
+        if (over == O_DRAWN) { cb(0, VEL2 + 0x100000, 10, 0); mat(0x0C); draw(); cb(0, VEL2, 5, 7); mat(0x0C); draw(); draw(); } }
     /* the G-buffer */
     mask(kind == TWO_CT ? 0xF00Fu : 0xFFFFFF);
     cb(0, GB(0), 12, 4); cb(1, GB(1), 12, 4); cb(2, GB(2), 1, 4); cb(3, VEL4, 12, 7); cb(4, GB(4), kind == TWO_G ? 12 : 6, 7); cb(5, GB(5), 6, 7);
@@ -163,7 +171,6 @@ static void frame(void)
     for (int i = 0; i < 7; i++) { mat(0x0C); nop(40); draw(); }
     if (kind == HIST_LATER) { zb(Z0, 0, 0, 1920); mask(0xF); cb(0, H0, 12, 7); mat(0x0C); draw(); }
     if (over == O_BEHIND) { zb(Z0, 0, 0, 1920); mask(0xF); cb(0, VEL2 + 0x100000, 10, 0); mat(0x0C); draw(); }
-    if (over == O_ITSELF) { zb(Z0, 0, 0, 1920); mask(0xF); cb(0, VEL2, 5, 7); mat(0x0C); draw(); }
     if (over == O_DMA) { uint64_t d = VEL2 + 0x200000; pkt(); lin[nlin++] = P3(0x50, 5); lin[nlin++] = 2u << 29; lin[nlin++] = 0; lin[nlin++] = 0; lin[nlin++] = (uint32_t)d; lin[nlin++] = (uint32_t)(d >> 32); lin[nlin++] = 0x40000u; }
     zb(Z0, 0, 0, 1920); mask(0xF); cb(0, UIT, 10, 0);
     { uint32_t *q = table(); ts(q, VEL4, 12, 7, 1920, 1080); ts(q + 8, Z0, 4, 7, 1920, 1080); ts(q + 16, H0, 12, 7, 1920, 1080); ud(0x0C, q); draw(); }   /* motion blur */
@@ -300,23 +307,102 @@ int main(int argc, char **argv)
         return 0;
     }
     if (!strcmp(part, "A7")) {
-        static const int want[NOVER] = { 1, 1, 0, 0, 1 };
-        static const char *on[NOVER] = { "nobody", "a target before the G-buffer", "a target behind the temporal pass", "a DMA behind it", "the velocity itself behind it" };
+        static const int want[NOVER] = { 1, 1, 0, 0, 0, 1 };
+        static const char *on[NOVER] = { "nobody", "a target before the G-buffer", "a target behind the temporal pass", "a DMA behind it" };
         kind = WITH_2CH;
-        for (over = 0; over < NOVER; over++) {
-            int yes[2] = { 0, 0 }, alias = 0;
+        for (over = 0; over < O_STALE; over++) {                 /* the two others need the table of targets: part B, H9 */
+            int yes[2] = { 0, 0 };
             for (int i = 0; i < 6; i++) {
                 sd = 31u * (uint32_t)i + 7u;
                 for (int whole = 0; whole < 2; whole++) {   /* in pieces, and one walk of everything */
                     if (whole) { memset(&ACC, 0, sizeof(ACC)); ACC.taa_on = ACC.v4_on = 1; walk(&ACC, 0, TOP, 0); }
                     else { run_t r = scan(1, TOP, 0); ASSERT(r.res == PM4_RS_DONE); }
                     int b = pm4_taa_finalize(&ACC); ASSERT(b >= 0 && ACC.taa[b].vel == VEL2);
-                    yes[whole] += pm4_whole(&ACC, VEL2, 1920ull * 1080u * 4u, 5, 7, ACC.taa[b].ev_d, NULL) == 1;
-                    for (uint32_t k = 0; !whole && k < ACC.nrt; k++) if (ACC.rt[k].base == VEL2 && ACC.rt[k].d.fmt == 5u) alias += (ACC.rt[k].flags & PM4RT_ALIASED) != 0;
+                    yes[whole] += pm4_whole(&ACC, VEL2, 1920ull * 1080u * 4u, ACC.taa[b].ev_d, NULL) == 1;
                 }
             }
-            printf("A7 the memory of the 16_16 velocity is also used by %s: whole at the end in %d and %d of 6 (ALIASED in %d)\n", on[over], yes[0], yes[1], alias);
+            printf("A7 the memory of the 16_16 velocity is also used by %s: whole at the end in %d and %d of 6\n", on[over], yes[0], yes[1]);
             bad += yes[0] != 6 * want[over] || yes[1] != 6 * want[over];
+        }
+        ASSERT(!bad);
+        return 0;
+    }
+    if (!strcmp(part, "A8")) {
+        /* looks along the list have a time of their own: 400 nested lists of 32 buffers each, the link not in the last dwords */
+        uint32_t *big = arena, *sub = arena + 2000;
+        for (int i = 0; i < 32; i++) {
+            uint32_t *b = sub + 100 * i;
+            for (int k = 0; k < 100; k++) b[k] = 0xFFFF1000u;
+            if (i < 31) ib(b + 50, sub + 100 * (i + 1), 100, 1);
+        }
+        for (int i = 0; i < 400; i++) ib(big + 4 * i, sub, 100, 0);
+        memset(&F, 0, sizeof(F)); cur = &F;
+        F.mode = PM4_FULL; F.readable = rd; F.clock = clk; F.budget_us = 5000; F.light = 1;
+        for (int stop = 0; stop < 2; stop++) {
+            ntab = nchk = 0;
+            uint64_t t0 = clk(NULL);
+            lt_time(&F, stop ? PM4_LT_END_US : F.budget_us / 2u);
+            lt_buf_t o = { big, 1600, 1600, 0 };
+            uint32_t at = stop ? lt_total(&F, big, 1600, 0) : lt_call(&F, &o, 1590, 800);
+            uint32_t us = (uint32_t)(clk(NULL) - t0);
+            printf("A8 400 nested lists of 32 buffers, %s: %u us, out of time %u\n", stop ? "the length at the stop" : "the call to go on in", us, F.lt_out);
+            ASSERT(us <= (stop ? PM4_LT_END_US : 2500u) + 50u && (stop || F.lt_out)); (void)at;
+        }
+        ASSERT(lt_alike(77, 0) && lt_place(500, 0, 9000) == 500u);   /* a length nobody had the time for is no reason to start over */
+        return 0;
+    }
+    if (!strcmp(part, "A9")) {
+        /* the size of a target: what most of its draws have */
+        typedef struct { uint32_t w, h, sw, sh; int n; } dr_t;   /* viewport, the window cut into it (0 none), draws */
+        static const struct { const char *what; uint32_t pitch, ah; dr_t d[5]; uint32_t w, h; } c[] = {
+            { "a letterboxed scene, lights through windows, the last one 1882x627", 1920, 832, { { 1920, 832, 0, 0, 1 }, { 1920, 817, 0, 0, 30 }, { 1920, 817, 1788, 773, 3 }, { 1920, 817, 1882, 627, 5 } }, 1920, 817 },
+            { "nearly every draw through some window", 1920, 832, { { 1920, 817, 0, 0, 3 }, { 1920, 817, 1788, 773, 20 }, { 1920, 817, 1882, 627, 25 } }, 1920, 817 },
+            { "the same with viewports of that size", 1920, 832, { { 1920, 832, 0, 0, 1 }, { 1920, 817, 0, 0, 30 }, { 1788, 773, 0, 0, 3 }, { 1882, 627, 0, 0, 5 } }, 1920, 817 },
+            { "a full scene, the last draw 1920x965", 1920, 1088, { { 1920, 1080, 0, 0, 60 }, { 1920, 965, 0, 0, 1 } }, 1920, 1080 },
+            { "dynamic resolution behind a clear of the whole target", 1920, 1088, { { 1920, 1080, 0, 0, 2 }, { 1768, 992, 0, 0, 90 } }, 1768, 992 },
+            { "one clear and one draw of dynamic resolution", 1920, 1088, { { 1920, 1080, 0, 0, 1 }, { 1688, 952, 0, 0, 1 } }, 1688, 952 },
+            { "dynamic resolution, then one draw over all of it", 1920, 1088, { { 1688, 952, 0, 0, 1 }, { 1920, 1080, 0, 0, 1 } }, 1688, 952 },
+            { "small draws only behind the scene", 1920, 1088, { { 1920, 1080, 0, 0, 40 }, { 256, 256, 0, 0, 300 } }, 1920, 1080 },
+        };
+        for (unsigned k = 0; k < sizeof(c) / sizeof(c[0]); k++)
+            for (int split = 0; split < 2; split++) {            /* one walk, and two pieces put together behind the second group */
+                static pm4_frame_t a, b;
+                memset(&a, 0, sizeof(a)); memset(&b, 0, sizeof(b));
+                pm4_frame_t *f = &a;
+                for (int i = 0; i < 5; i++) {
+                    const dr_t *d = &c[k].d[i];
+                    if (split && i == 2) f = &b;
+                    for (int n = 0; n < d->n; n++) {
+                        union { float f; uint32_t u; } x = { d->w * .5f }, y = { d->h * .5f };
+                        memset(f->ctx, 0, sizeof(f->ctx));
+                        f->ctx[0x10F] = f->ctx[0x110] = x.u; f->ctx[0x111] = f->ctx[0x112] = y.u;
+                        if (d->sw) { f->ctx[CTX_PA_SC_MODE_CNTL_0] = 2u; f->ctx[CTX_PA_SC_VPORT_SCISSOR_0_BR] = d->sw | d->sh << 16; }
+                        tgt_t t; memset(&t, 0, sizeof(t)); t.base = VEL2; t.d.fmt = 5; t.d.num = 7; t.d.pitch = c[k].pitch; t.d.alloc_h = c[k].ah; t.bpp = 4;
+                        t.size = (uint64_t)t.d.pitch * t.d.alloc_h * 4u;
+                        active_area(f, t.d.pitch, t.d.alloc_h, &t.w, &t.h);
+                        f->draws++;
+                        pm4_rt_t *r = find_rt(f, &t, 1); r->draws++; r->wdraws++; r->last_draw = f->draws; rt_area(r, &t);
+                    }
+                }
+                if (split && b.nrt) pm4_merge_add(&b, &a); else if (split) continue;
+                const pm4_rt_t *r = split ? &b.rt[0] : &a.rt[0];
+                int ok = r->w == c[k].w && r->h == c[k].h;
+                printf("A9 %s%s: %ux%u%s\n", c[k].what, split ? ", in two pieces" : "", r->w, r->h, ok ? "" : "  WRONG");
+                bad += !ok;
+            }
+        {   /* a small draw behind the scene in the next piece, the target sampled there; and a T# that says less than the draws */
+            static pm4_frame_t a, b;
+            tgt_t t; memset(&t, 0, sizeof(t)); t.base = VEL2; t.d.fmt = 5; t.d.num = 7; t.d.pitch = 2048; t.d.alloc_h = 1152; t.bpp = 4; t.size = 2048u * 1152u * 4u;
+            for (int ts_ = 0; ts_ < 2; ts_++) {
+                memset(&a, 0, sizeof(a)); memset(&b, 0, sizeof(b));
+                t.w = 1920; t.h = 1080; for (int n = 0; n < 70; n++) { pm4_rt_t *r = find_rt(&a, &t, 1); r->draws++; r->wdraws++; rt_area(r, &t); }
+                t.w = 375; t.h = 1027; for (int n = 0; n < 3; n++) { pm4_rt_t *r = find_rt(&b, &t, 1); r->draws++; r->wdraws++; rt_area(r, &t); }
+                if (ts_) { uint32_t q[8] = { 0 }; ts(q, VEL2, 5, 7, 1600, 900); q[4] = 2047u << 13; t.w = 1920; t.h = 1080; rt_area(&b.rt[0], &t); rt_area(&b.rt[0], &t); rt_area(&b.rt[0], &t); rt_area(&b.rt[0], &t); tsharp_match(&b, q, 0); }
+                b.rt[0].flags |= PM4RT_SAMPLED;
+                pm4_merge_add(&b, &a);
+                printf("A9 a piece with small draws only%s: %ux%u\n", ts_ ? ", and the game's T# says 1600x900" : "", b.rt[0].w, b.rt[0].h);
+                bad += b.rt[0].w != (ts_ ? 1600u : 1920u);
+            }
         }
         ASSERT(!bad);
         return 0;
@@ -350,7 +436,7 @@ BROKEN = [
     ("pieces that do not hand on what they saw", "    cur->v4_nrt = acc->v4_nrt; cur->v4_nwr", "    return;\n    cur->v4_nrt = acc->v4_nrt; cur->v4_nwr", "A2"),
     ("tables of every draw", "if (lt_stale(f, LT_SET_PS) || ncb < 1 || ncb > 2 || ncb != n || (zon && zfunc != 7u)) return;", "if (lt_stale(f, LT_SET_PS)) return;", "A2"),
     ("the registers of the last place in the part before it", "return f->dwords <= f->lt_until && (f->lt_set & bits) != bits;", "return 0;", "A3"),
-    ("the nearest nested list, whatever its length", "+ lt_diff(len, was);\n                if (lt_alike(len, was) && df < bd)", ";\n                if (df < bd)", "A2"),
+    ("the nearest nested list, whatever its length", "+ lt_diff(len, was);\n                if (f->lt_out) return ~0u;\n                if (lt_alike(len, was) && df < bd)", ";\n                if (df < bd)", "A2"),
     ("no packet start inside one long buffer", "want > o.at + LT_FAR ?", "0 ?", "A2"),
     ("two colour targets are enough", "if (ncb >= 3 && zon)", "if (ncb >= 2 && zon)", "A3"),
     ("no depth test asked", "if (ncb >= 3 && zon)", "if (ncb >= 3)", "A3"),
@@ -361,6 +447,9 @@ BROKEN = [
     ("an overwrite behind the pass is not seen", "if (w->last <= evd ||", "if (w->last <= evd + 100000u ||", "A7"),
     ("any overwrite counts", "if (w->last <= evd ||", "if (", "A7"),
     ("a DMA is no write", "v4_wrote(f, dst, nbytes, ~0u);", "(void)0;", "A7"),
+    ("the last draw says the size", "    if (r->vote && (--r->vote ||", "    if (0 && (--r->vote ||", "A9"),
+    ("a window in the viewport is the size", "if (i == 3 && (vp || !", "if (i == 3 && (!", "A9"),
+    ("looks along the list without an end", "f->clock(f->user) - f->lt_t0 > f->lt_us) f->lt_out = 1u;", "0) f->lt_out = 1u;", "A8"),
     ("one draw is enough", "t->draws >= PM4_V4_DRAWS", "t->draws >= 1u", "A3"),
 ]
 
@@ -399,6 +488,7 @@ static void h_start(const char *heavy)
     for (int i = 1; i < 4; i++) { if (a[i] < g_host_lo1) g_host_lo1 = a[i]; if (a[i] + n[i] > g_host_hi1) g_host_hi1 = a[i] + n[i]; }
     g_heavy_txt = heavy;
     reset_runtime("CUSA10249", "01.09", "* min=30\n", NULL, NULL);
+    memset((void *)&g_play_scans, 0, sizeof(g_play_scans)); h_over = 0;
     h_drift = 30; h_most = h_mostl = 0; g_flip_dt_us = 33333u; h_light = 0; h_kind = 0; h_vel = SIM_VEL_ADDR;
 }
 static void h_say(const char *name)
@@ -471,6 +561,60 @@ int main(int argc, char **argv)
         int whole = 0; for (int k = 0; k < g_mvc_n; k++) whole |= g_mvc[k].base == VEL2 && g_mvc[k].whole;
         ASSERT(whole && v4_trial());
     }
+    if (!strcmp(only, "H9")) {
+        /* drawn, overwritten, and still in the table of the pass: not taken. Drawn last at an address another 16_16 target had before: taken */
+        h_start(NULL);
+        h_kind = WITH_2CH; h_over = O_STALE;
+        h_run(300, 0);
+        ASSERT(!V.ok && strstr(g_log, "written over after its own last draw"));
+        h_over = O_DRAWN; h_run(600, 1);
+        ASSERT(V.ok && V.addr == VEL2 && V.d.fmt == 5u);
+    } else if (!strcmp(only, "HA")) {
+        /* a normal scan has found a 16_16 candidate: no light walk, whatever came before */
+        h_start(NULL);
+        h_run(600, 1); ASSERT(v4_trial() && g_light_on);
+        h_light = 1; h_run(120, 0); ASSERT(V.ok && V.d.fmt == 5u);
+        __atomic_store_n(&V.ok, 0, __ATOMIC_RELEASE);
+        g_scan.draws = 900u; g_scan.abort = PM4_ABORT_TIME; g_scan_state = 0;
+        for (int k = 0; k < g_mvc_n; k++) g_mvc[k].scan = P.scans;
+        ASSERT(!light_want() && !g_light_scan);
+        /* one only a light walk has seen needs the next one too */
+        for (int k = 0; k < g_mvc_n; k++) { g_mvc[k].scan = 0; g_mvc[k].norm = 0; }
+        ASSERT(light_want() && g_light_scan); g_scan_state = 0; g_light_scan = 0;
+    } else if (!strcmp(only, "HB")) {
+        /* another address in every scan: no trial; one that stays: taken */
+        h_start(NULL);
+        uint32_t trials = 0;
+        for (int i = 0; i < 900; i++) {
+            static uint32_t at = ~0u;
+            if (g_light_on != at) { at = g_light_on; h_vel = SIM_VEL_ADDR + ((uint64_t)(at % 7u) << 20); }
+            uint64_t was = V.ok ? V.addr : 0;
+            h_run(1, 0);
+            if (i > 450 && V.ok && V.addr != was) trials++;
+        }
+        ASSERT(!trials && strstr(g_log, "lies at another address in every scan"));
+        uint64_t stay = h_vel; h_run(300, 0);
+        ASSERT(V.ok && V.addr == stay && V.d.fmt == 12u);
+    } else if (!strcmp(only, "HC")) {
+        /* a search that ran out in play counts, twice and it is over for this version; one that ran out in a menu does not */
+        for (int s = 0; s < 4; s++) {
+            char keep[1024]; const char *t = fs_get(GV_DIR "/gvcache-CUSA10249.txt"); snprintf(keep, sizeof(keep), "%s", t ? t : "");
+            h_start(NULL);
+            if (keep[0]) fs_set(GV_DIR "/gvcache-CUSA10249.txt", keep);
+            GC.init = 0;
+            h_light = 0; h_kind = NO_Z;                        /* a frame without anything to find */
+            h_run(3, 0);
+            ASSERT(g_mvw_gaveup == (s == 3));
+            if (s == 3) break;
+            g_play_scans = s ? GVS_PLAY_SCANS : 2u;
+            g_scan_act_us = (uint64_t)g_scan_min * 60000000u;
+            h_run(3, 0);
+            ASSERT(g_mv_done == 1);
+            t = fs_get(GV_DIR "/gvcache-CUSA10249.txt");
+            printf("HC start %d, %u scans in play: %s\n", s + 1, s ? GVS_PLAY_SCANS : 2u, t && strstr(t, "none ") ? strstr(t, "none 2") ? "none 2" : "none 1" : "nothing written");
+            ASSERT((t && strstr(t, "none ")) == (s > 0));
+        }
+    }
     h_say(only);
     return 0;
 }
@@ -507,7 +651,7 @@ def part_b() -> None:
         drv = taa.gv_driver(ROOT, True, sm, "gv_heavy")
     finally:
         taa.GV_MAIN = keep
-    for sub in ("H1", "H2", "H4", "H5", "H6", "H7", "H8"):
+    for sub in ("H1", "H2", "H4", "H5", "H6", "H7", "H8", "H9", "HA", "HB", "HC"):
         out = taa.gv_run(drv, sub)
         dec, log = taa.split(out, sub)
         print("B " + dec[7:])
@@ -515,6 +659,8 @@ def part_b() -> None:
             if x.startswith(sub + " "):
                 print("    " + x)
         text = "\n".join(log)
+        if sub in ("H9", "HA", "HB", "HC"):
+            continue
         assert "GVS CUT: " in text or sub in ("H7", "H8"), f"{sub}: nothing says that scans were cut"
         if sub in ("H7", "H8"):
             assert "whole at the end of the frame, a candidate" in text and "aliased before the temporal pass only" in text, sub
@@ -647,7 +793,7 @@ def good(r: subprocess.CompletedProcess) -> str:
 
 def part_a() -> None:
     bc = build("pm4", A_C, [SRC])
-    for p in ("A1", "A2", "A3", "A7", "A4", "A5"):
+    for p in ("A1", "A2", "A3", "A7", "A8", "A9", "A4", "A5"):
         print(good(run(bc, p)), end="")
     text = (SRC / "pm4scan.c").read_text(encoding="utf-8")
     for i, (what, old, new, part) in enumerate(BROKEN):

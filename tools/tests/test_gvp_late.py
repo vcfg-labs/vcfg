@@ -329,11 +329,11 @@ def static_checks() -> None:
     assert d < rw.index("pm4_call_begin(&R.pf);"), "deferral before the walk of this call"
     blk = rw[d:rw.index("pm4_call_begin(&R.pf);")]
     assert "if (!is_flip && !R.dq_off)" in blk and "pm4_defer_call(&R.dq, count, dcb, dcbSz)" in blk and "goto out;" in blk
-    assert "pm4_defer_walk(&R.pf, &R.dq)" in blk, "the flip call walks the kept calls first"
+    assert "walk_deferred()" in blk, "the flip call walks the kept calls first"
     assert rw.index("if (!R.mode || R.pf.abort || g_freeze) goto out;") < d
     fe = between("void gv_frame_end(void)", "\nvoid gv_slot_stats(")
-    assert re.search(r"R\.begun && R\.mode == PM4_FULL && R\.dq\.n\).*?pm4_defer_walk\(&R\.pf, &R\.dq\)", fe, re.S)
-    assert fe.index("pm4_defer_walk") < fe.index("memcpy(&g_scan, &R.pf, sizeof(g_scan));"), "walk before the scan copy"
+    assert re.search(r"R\.begun && R\.mode == PM4_FULL && R\.dq\.n\).*?walk_deferred\(\)", fe, re.S)
+    assert fe.index("walk_deferred()") < fe.index("memcpy(&g_scan, &R.pf, sizeof(g_scan));"), "walk before the scan copy"
     fb = between("static void frame_begin(void)", "\nstatic void cs_now(")
     assert "pm4_defer_reset(&R.dq); R.dq_off = 0;" in fb
     assert "late_report();" in between("static void probe_scan(void)", "\n}\n") and "late_report();" in between("static void process_scan(void)", "\n}\n")

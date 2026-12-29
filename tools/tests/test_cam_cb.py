@@ -996,7 +996,7 @@ static void *(*g_gv_alloc)(size_t, size_t, int) = NULL;
 static struct { uint32_t frames; pm4_frame_t pf; gv_cfg_t cfg; } R;
 static struct { int depth_ok; pm4_desc_t zcap, zd; uint64_t zaddr; uint32_t zw, zh; int zrev; gv_cfg_t cfg; } S;
 typedef struct { float ax, ay, bx, by; char name[12]; } dec_stub_t;
-static struct { volatile uint32_t gen; volatile int ok, id; int seeded, pinned, wide, hyp, nhyp; pm4_desc_t d; uint64_t addr; uint32_t w, h, found, lost, id_miss, good0; int want_scan; float scale; dec_stub_t dec; } V;
+static struct { volatile uint32_t gen; volatile int ok, id; int seeded, weak, pinned, wide, hyp, nhyp; pm4_desc_t d; uint64_t addr; uint32_t w, h, found, lost, id_miss, good0; int want_scan; float scale; dec_stub_t dec; } V;
 static struct { volatile uint32_t gen; volatile int ok, id; int seeded, zrev, want_scan; pm4_desc_t d; uint64_t addr; uint32_t w, h, found, lost, id_miss, drs_w, drs_h, drs_n; } Z;
 static uint64_t g_disp[8]; static int g_ndisp = 2;
 static uint32_t g_dw = 1920, g_dh = 1080;
