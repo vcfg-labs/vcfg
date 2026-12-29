@@ -741,6 +741,19 @@ static void spare_game_mem(uint64_t phys, uint64_t len, int release);
 static int spare_call(int ours);
 static void spare_call_end(int *on);
 #define SPARE_CALL(ours) int sp_on __attribute__((cleanup(spare_call_end))) = spare_call(ours)
+static int spare_swap_on(void);   /* spare_swap.h: the title gets other memory instead of the piece */
+static int32_t spare_swap_map(void **addr, size_t len, int type, int prot, int flags, long phys, size_t align, const char *name, int kind);
+static int32_t spare_swap_batch(void *entries, int num, int *out, int flags, int is_bm2);
+typedef struct { int held; int32_t r; } SwRel;
+static int spare_swap_rel(uint64_t phys, uint64_t len, int checked, SwRel *rel);
+static void spare_swap_rel_end(SwRel *rel);
+#define SPARE_SWAP_ON() spare_swap_on()
+#define SPARE_SWAP_MAP(...) spare_swap_map(__VA_ARGS__)
+#define SPARE_SWAP_BATCH(...) spare_swap_batch(__VA_ARGS__)
+#define SPARE_SWAP_REL(phys, len, checked) SwRel sw_rel __attribute__((cleanup(spare_swap_rel_end))) = { 0, 0 }; \
+    if (spare_swap_rel((uint64_t)(phys), (uint64_t)(len), checked, &sw_rel)) return sw_rel.r
+#define SPARE_SWAP_QUERY(addr, info) spare_swap_query(addr, info)
+static void spare_swap_query(uint64_t addr, OrbisKernelVirtualQueryInfo *v);
 static int spare_used(void);
 #define SPARE_USED() spare_used()   /* mids_live.h */
 static int spare_crashed(void);
@@ -16533,11 +16546,13 @@ static void rm_answer(int32_t rc, const VoAttr *a) { if (rc == (int32_t)0x802900
 #include "tail_scan.h"      // TAILSCAN: our picture behind the game's own display buffer (flag LOG_DIR/tail_scan, off without it)
 #include "borrow.h"         // BORROW: a display buffer the game never shows as the target of the generated frame (flag LOG_DIR/borrow)
 #include "spare.h"          // SPARE: memory the title owns and has not mapped (flag LOG_DIR/spare)
+#include "spare_swap.h"     // SPARE SWAP: other memory for the title when it comes to that place (flag LOG_DIR/spare_swap, off by default)
 // The memory of the title that has held our picture in this start, also after generation has ended there; "" = none. A report about wrong graphics is read with it
 static const char *picture_place(void)
 {
     if (g_arena.p.len) return "display_block";   // in the block of its display buffers
     if (g_tail_len) return "behind_buffer";      // behind one display buffer
+    if (g_sw.moved) return "unmapped_swap";      // and the title has got other memory instead of it
     return g_unmapped.len || g_unmapped.stops ? "unmapped" : "";
 }
 #include "mem_note.h"       // MEMNOTE: the title's memory in the log after a refusal for want of memory

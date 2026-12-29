@@ -75,7 +75,7 @@ static int vq3(uint64_t va, MppVq *q) { OrbisKernelVirtualQueryInfo v; memset(&v
 #define mpp_ps4_vq vq3
 """
     OUT.mkdir(parents=True, exist_ok=True)
-    (OUT / "t.c").write_text(T.replace("@HDR@", sp.HDR).replace("@NOTE@", vq + note), encoding="utf-8")
+    (OUT / "t.c").write_text(T.replace("@HDR@", sp.HDR + sp.SWAP_OFF).replace("@NOTE@", vq + note), encoding="utf-8")
     subprocess.run(host_cc.cmd("-std=gnu11", "-O1", "-g", "-fsanitize=address,undefined", "-Wall", "-Wno-unused", "-o", str(OUT / "t"), str(OUT / "t.c")), check=True)
     r = subprocess.run([str(OUT / "t")], capture_output=True, text=True, env={"ASAN_OPTIONS": "detect_leaks=0"})
     print(r.stdout[-3000:] + r.stderr[-1500:], *bad, sep="\n")
