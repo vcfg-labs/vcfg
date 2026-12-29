@@ -760,6 +760,8 @@ static void cv_gov_busy_off_count(uint64_t now)
     cv_gov_gen_t = 0ull;
 }
 static uint32_t cv_copies_static, cv_win_stall, cv_gov_copies_run, cv_gov_copies_tier;
+/* main.c vout_letgo_pair: the skips and copies of these frames came from their place in the ring, not from what a pair costs */
+static void __attribute__((unused)) cv_gov_not_ours(void) { cv_gov_busy = cv_gov_copies_run = 0u; cv_gov_busy_clear(); }
 /* GOVDEPTH (stability 2026-12-10, console CUSA04865): a game that keeps 2 frames in flight leaves our label pending at
    its next submit, so every second frame is a busy skip although the canvas costs 0.861 ms of a 33.3 ms period (PASSES
    gpu_busy_skips 89 of 90, LOOP game GPU done +42.6 ms): the leaky count reached 8, FG went off and the second busy

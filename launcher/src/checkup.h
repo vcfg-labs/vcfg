@@ -147,7 +147,7 @@ static inline int cu_hopeless(const CuIn *in)
 {
     const LastRun *r = &in->last;
     if (r->have && !r->fg && !strcmp(r->why, "native60") && r->hz < 100 && in->hz < 100) return 2;
-    return r->have && !r->fg && !r->next && (!strcmp(r->why, "memory") || !strcmp(r->why, "counts") || !strcmp(r->why, "unable") || !strcmp(r->why, "format") || !strcmp(r->why, "size"));
+    return r->have && !r->fg && !r->next && (!strcmp(r->why, "memory") || !strcmp(r->why, "counts") || !strcmp(r->why, "unable") || !strcmp(r->why, "late") || !strcmp(r->why, "stall") || !strcmp(r->why, "format") || !strcmp(r->why, "size"));
 }
 static inline int cu_suggest(const CuIn *in)
 {
@@ -248,6 +248,9 @@ static inline void cu_judge(const CuIn *in, CuOut *o)
     else if (!strcmp(r->why, "format") || !strcmp(r->why, "size")) SAY(CUK_IDLE, "VCFG cannot read the picture of this game yet.");
     else if (!strcmp(r->why, "path")) SAY(CUK_IDLE, "The game showed its picture in a way VCFG cannot add frames to.");
     else if (!strcmp(r->why, "unable")) SAY(CUK_IDLE, "VCFG cannot add frames to this game yet.");
+    else if (!strcmp(r->why, "late") && r->all >= 5) SAY(CUK_IDLE, "At the end, generated frames came too late for this game.");   // the last minute only: below, how many it had before
+    else if (!strcmp(r->why, "late")) { SAY(CUK_IDLE, "Generated frames come too late for this game, so VCFG adds none."); NOTE("The game keeps its own rate. VCFG tries again every few minutes."); }
+    else if (!strcmp(r->why, "stall")) { SAY(CUK_IDLE, "Each generated frame stopped this game for half a second, so VCFG makes none."); NOTE("The game keeps its own rate. The next start tries again."); }
     else if (!strcmp(r->why, "counts")) SAY(CUK_IDLE, "This game would crash with generated frames, so VCFG adds none.");
     else if (!strcmp(r->why, "two_vcfg")) SAY(CUK_IDLE, "Two VCFG plugins are on in this game. Keep one.");
     else if (!strcmp(r->why, "paused") || !strcmp(r->why, "crashed")) SAY(CUK_IDLE, "Frame generation is held back here after a failure.");
