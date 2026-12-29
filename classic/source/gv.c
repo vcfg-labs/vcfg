@@ -4626,7 +4626,7 @@ static void probe_scan(void)
     if (f->draws >= GVW_GAME_DRAWS) g_gvc_game_n++;   // a game frame (NP11: a 36-draw menu counted as one)
     if (f->draws >= GVW_GAME_DRAWS && !g_sum_t_game0) {
         g_sum_t_game0 = sceKernelGetProcessTime();   // SUMMARY
-        if (!g_scan_only && g_mvsearch && !V.seeded && !g_scan_done && !(g_sum_said & 1)) vn_event(VN_SEARCH, 0, 0);   // notify
+        if (!g_scan_only && g_mvsearch && !V.seeded && !g_scan_done && !g_mvw_gaveup && !(g_sum_said & 1)) vn_event(VN_SEARCH, 0, 0);   // notify
     }
     if (g_mvsearch && !(g_sum_said & 1) && !g_scan_done && f->draws >= GVW_GAME_DRAWS &&
         (g_scan_rs.result == PM4_RS_STUCK || g_scan_rs.result == PM4_RS_CHANGED))   // notify, once per session
