@@ -166,6 +166,7 @@ static volatile int g_fg_off = 0;
 static volatile uint32_t g_mem_hibernate_count = 0, g_lp_pauses = 0;
 static volatile int g_adapt_shave2_failed = 0;
 static volatile int g_adapt_early_crashes = 0;
+enum {{ SAFE_M = 1, SAFE_A = 2 }};
 static int g_safe_missed = 0;
 static volatile int g_adapt_audio_fix_off = 0, g_adapt_oom_adapt = 0;
 static int g_af_adapt_overridden = 0;
