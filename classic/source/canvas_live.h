@@ -3598,6 +3598,67 @@ static void canvas_scene_texture(uint32_t *t, uint64_t a, uint32_t w, uint32_t h
     t[1] = (t[1] & ~(63u << 20)) | (dfmt << 20);
 }
 
+#ifdef CV_RECT
+/* A scene that fills a rectangle of the picture only (scene_rect.h). rin8 lays the game's velocity and depth out as the whole picture, 960x540 texels in
+   memory of ours, in front of the canvas, which reads them like any target of half the size; its own shaders are the same. rout8 mends the
+   generated frames behind it: the border, and a band of CV_RECT_BAND pixels inside where a source may lie outside. No rectangle: not a word of the
+   list is another one. Memory: tables (0x400 a slot), code, depth, velocity. Taken once, by the io thread, when a title shows a rectangle */
+#define CV_RECT_BAND 64
+#define CV_RECT_IN  0x4000u
+#define CV_RECT_OUT 0x4800u
+#define CV_RECT_Z   0x10000u
+#define CV_RECT_V   0x210000u
+#define CV_RECT_MEM 0x410000u
+#define CV_RECT_PX  (960u * 540u)
+_Static_assert(CV_RECT_IN + sizeof(rin8_code) <= CV_RECT_OUT && CV_RECT_OUT + sizeof(rout8_code) <= CV_RECT_Z, "scene rectangle: code");
+_Static_assert(CV_RECT_Z + CV_RECT_PX * 4u <= CV_RECT_V && CV_RECT_V + CV_RECT_PX * 4u <= CV_RECT_MEM, "scene rectangle: targets");
+static uint8_t *volatile cv_rect_mem;
+static uint32_t cv_rect_ser, cv_rect_used, cv_rect_mids[8];   /* mids: tables of rout8 written for a slot (canvas_set_phases) */
+static void canvas_rect_io(void)
+{
+    static int tried;
+    if (tried || !gv_scene_rect_wanted()) return;
+    tried = 1;
+    uint8_t *m = alloc_gv_dm_only(CV_RECT_MEM, 0x10000u, 3 /* WC_GARLIC */);   /* 256 MB have to stay free */
+    size_t fa = 0;
+    if (!m && ((int32_t (*)(size_t *))(void *)sceKernelAvailableFlexibleMemorySize)(&fa) == 0 && fa >= CV_RECT_MEM + (32u << 20)) m = alloc_flex_gpu(CV_RECT_MEM, 0x10000u);
+    if (!m) { lg("CANVAS: scene rectangle: no 0x%x bytes free enough: velocity and depth over the whole picture, as before\n", CV_RECT_MEM); return; }
+    memset(m, 0, CV_RECT_Z);
+    memcpy(m + CV_RECT_IN, rin8_code, sizeof(rin8_code));
+    memcpy(m + CV_RECT_OUT, rout8_code, sizeof(rout8_code));
+    CV_SFENCE();
+    __atomic_store_n(&cv_rect_mem, m, __ATOMIC_RELEASE);
+    gv_scene_rect_ready(1);
+    lg("CANVAS: scene rectangle: 0x%x bytes at %p (%s), velocity and depth go through it from now on\n", CV_RECT_MEM, (void *)m, fa ? "FlexibleMemory" : "Garlic");
+}
+/* the bits of a 16_16 value that decode to no motion */
+static uint32_t cv_rect_raw0(uint32_t nfmt, const float d[4])
+{
+    uint32_t o = 0u;
+    for (int i = 0; i < 2; ++i) {
+        const float r = d[i] != 0.f ? -d[2 + i] / d[i] : 0.f;
+        uint32_t v = 0u;
+        if (nfmt == 0u) v = (uint32_t)((r < 0.f ? 0.f : r > 1.f ? 1.f : r) * 65535.f + .5f);
+        else if (nfmt == 1u) { const float q = (r < -1.f ? -1.f : r > 1.f ? 1.f : r) * 32767.f; v = (uint32_t)(int32_t)(q < 0.f ? q - .5f : q + .5f) & 0xffffu; }
+        o |= v << (16 * i);       /* FLOAT: every decode of one goes through zero */
+    }
+    return o;
+}
+/* the strips rout8 runs over, in groups of 8x8: {x, y, groups x, groups y}. band 0: the border alone */
+static uint32_t cv_rect_strips(const float r[4], int band, uint32_t o[4][4])
+{
+    const int x0 = (int)r[0], y0 = (int)r[1], x1 = x0 + (int)r[2], y1 = y0 + (int)r[3];
+    const int top = y0 > 0 ? (y0 + band + 7) & ~7 : 0, bot = y1 < 1080 ? (y1 - band) & ~7 : 1080;
+    uint32_t n = 0u;
+    if (top) { o[n][0] = o[n][1] = 0u; o[n][2] = 240u; o[n++][3] = (uint32_t)top / 8u; }
+    if (bot < 1080) { o[n][0] = 0u; o[n][1] = (uint32_t)bot; o[n][2] = 240u; o[n++][3] = (uint32_t)(1087 - bot) / 8u; }
+    const int h = (bot - top + 7) / 8;
+    if (x0 > 0) { o[n][0] = 0u; o[n][1] = (uint32_t)top; o[n][2] = (uint32_t)(x0 + band + 7) / 8u; o[n++][3] = (uint32_t)h; }
+    if (x1 < 1920) { const int l = (x1 - band) & ~7; o[n][0] = (uint32_t)l; o[n][1] = (uint32_t)top; o[n][2] = (uint32_t)(1920 - l) / 8u; o[n++][3] = (uint32_t)h; }
+    return n;
+}
+#endif
+
 static uint32_t *canvas_stamp(uint32_t *p, uint64_t addr, int counter, uint32_t value)
 {
     *p++ = PKT3(0x47, 5, 0);
@@ -3608,6 +3669,43 @@ static uint32_t *canvas_stamp(uint32_t *p, uint64_t addr, int counter, uint32_t 
     *p++ = 0;
     return p;
 }
+
+#ifdef CV_RECT
+/* rout8 behind the generated frames of this list. a_there: the history still is A (retain_b, the last pass, makes it B) */
+typedef struct { const uint32_t *t; uint8_t *mem; const uint64_t *mids; const float *r, *dec; uint32_t slot, n, pitch, tile, dfmt, nf, band; } cv_rect_out_t;
+static uint32_t *canvas_rect_out(uint32_t *p, const cv_rect_out_t *o, uint32_t a_there)
+{
+    uint32_t st[4][4];
+    const uint32_t ns = cv_rect_strips(o->r, o->band ? CV_RECT_BAND : 0, st);
+    const uint64_t rc = (uint64_t)(uintptr_t)o->mem + CV_RECT_OUT, table = (uint64_t)(uintptr_t)o->t;
+    const float edge[4] = { o->r[0], o->r[1], o->r[0] + o->r[2], o->r[1] + o->r[3] };
+    *p++ = PKT3(0x76, 3, 1); *p++ = 0x20C; *p++ = (uint32_t)(rc >> 8); *p++ = (uint32_t)(rc >> 40);
+    *p++ = PKT3(0x76, 3, 1); *p++ = 0x212; *p++ = ROUT8_RSRC1; *p++ = ROUT8_RSRC2;
+    for (uint32_t m = 0u; m < o->n && m < 3u; ++m) {
+        uint32_t *rt = (uint32_t *)(o->mem + (o->slot & 7u) * 0x400u + 0x100u * (m + 1u));
+        const uint64_t ra = (uint64_t)(uintptr_t)rt;
+        const float ph = (float)(m + 1u) / (float)(o->n + 1u);
+        memcpy(rt, o->t, 64u);                             /* A, B */
+        canvas_scene_texture(rt + 16, o->mids[m], 1920u, 1080u, o->pitch, o->tile, o->dfmt);
+        canvas_float_texture(rt + 24, (uint64_t)(uintptr_t)o->mem + CV_RECT_V, 960u, 540u, 960u, 5u);
+        rt[25] = (rt[25] & ~(15u << 26)) | (o->nf << 26);
+        memcpy(rt + 32, o->dec, 16u);
+        memcpy(rt + 36, edge, 16u);
+        memcpy(rt + 40, &ph, 4u); rt[41] = (a_there ? 1u : 0u) | (o->band ? 2u : 0u); rt[42] = rt[43] = 0u;
+        memcpy(rt + 44, o->t + 56, 16u);
+        *p++ = PKT3(0x76, 3, 1); *p++ = 0x240; *p++ = (uint32_t)ra; *p++ = (uint32_t)(ra >> 32);
+        for (uint32_t j = 0u; j < ns; ++j) {
+            *p++ = PKT3(0x76, 3, 1); *p++ = 0x242; *p++ = st[j][0]; *p++ = st[j][1];
+            *p++ = PKT3(0x15, 4, 1); *p++ = st[j][2]; *p++ = st[j][3]; *p++ = 1; *p++ = 1;
+        }
+    }
+    PASS_BARRIER();
+    cv_rect_mids[o->slot & 7u] = o->n;
+    *p++ = PKT3(0x76, 3, 1); *p++ = 0x240; *p++ = (uint32_t)table; *p++ = (uint32_t)(table >> 32);
+    return p;
+}
+#endif
+
 
 #if CV_C236
 #include "c236tier.h"
@@ -4664,6 +4762,19 @@ static uint32_t canvas_build_locked(uint32_t **out, uint64_t B, const uint64_t *
     if (n_mids_out > 1u) make_v(t + CV_FT_VBUF / 4u, pool + CV_O(GMV_VEC), CV_FT_BUF_BYTES);
 #endif
     int z1080 = 0;
+#ifdef CV_RECT
+    float rr[4] = { 0.f, 0.f, 0.f, 0.f }, rdec[4] = { 1.f, 1.f, 0.f, 0.f };
+    uint32_t rser = 0u, rzt[8], rvt[8], rnone = 0u, rvel = 0u;
+    uint8_t *const rmem = __atomic_load_n(&cv_rect_mem, __ATOMIC_ACQUIRE);
+    int rect = rmem && !g_cv_720 ? gv_scene_rect(rr, &rser) : 0;
+    if (rect <= 0) rser = 0u;
+    if (rser != cv_rect_ser) {   /* what the last frame left (depth and vectors of A) lies in another rectangle */
+        cv_rect_ser = rser; cv_zok_seq = 0u;
+#if CV_PC && CV_MV_FG
+        cv_pc_vseq = 0u;
+#endif
+    }
+#endif
 #if CV_DEPTH_FG
     uint64_t zaddr = 0;
     uint32_t zbytes = 0, zgen = 0, zread = 0, zuse = 0, zslot = cv_zpar ? CV_DEPTH_B_OFFSET : CV_DEPTH_A_OFFSET;
@@ -4674,8 +4785,15 @@ static uint32_t canvas_build_locked(uint32_t **out, uint64_t B, const uint64_t *
 #ifdef CV_LAYER
     memset(t + CV_LAYER / 4u, 0, 16u);   /* off in every order but the net's (C2 runs pc_l5 too) */
 #endif
-    if (gv_zfg_on() && gv_zfg_target(t + CV_ZTEX / 4u, &zaddr, &zbytes, &zrev, &zgen)) {
+    if (gv_zfg_on() &&
+#ifdef CV_RECT
+        rect >= 0 &&
+#endif
+        gv_zfg_target(t + CV_ZTEX / 4u, &zaddr, &zbytes, &zrev, &zgen)) {
         uint32_t c2prev = 0u;
+#ifdef CV_RECT
+        if (rect > 0) { memcpy(rzt, t + CV_ZTEX / 4u, 32u); canvas_float_texture(t + CV_ZTEX / 4u, (uint64_t)(uintptr_t)rmem + CV_RECT_Z, 960u, 540u, 960u, 4u); }
+#endif
 #if CV_C2
         c2prev = cv_c2_prev;
 #endif
@@ -4685,6 +4803,9 @@ static uint32_t canvas_build_locked(uint32_t **out, uint64_t B, const uint64_t *
 #ifdef GV_HAS_ZNOISE
         zflat = gv_zfg_flat();
         zlook = gv_zfg_look(look_t, &look_rev);
+#ifdef CV_RECT
+        if (rect > 0) zlook = 0;   /* it compares with the game's own depth, texel by texel */
+#endif
 #endif
         make_v(t + CV_BUFFER_BASE / 4u + CV_DEPTH_B_INDEX * 4u, cv_addr(zslot), CV_DEPTH_BYTES);
         make_v(t + CV_BUFFER_BASE / 4u + CV_DEPTH_A_INDEX * 4u,
@@ -4712,6 +4833,9 @@ static uint32_t canvas_build_locked(uint32_t **out, uint64_t B, const uint64_t *
     gf[0] = gf[1] = gf[2] = gf[3] = 0;
     int cv_gv_allow = __atomic_load_n(&g_cv_gv_on, __ATOMIC_ACQUIRE);
     int cv_hud_allow = __atomic_load_n(&g_cv_hud_on, __ATOMIC_ACQUIRE);
+#ifdef CV_RECT
+    if (rect < 0) cv_gv_allow = 0;
+#endif
 #ifdef CV_GFLAGS2
     {
         uint32_t *g2 = t + CV_GFLAGS2 / 4u;
@@ -4909,6 +5033,22 @@ static uint32_t canvas_build_locked(uint32_t **out, uint64_t B, const uint64_t *
             __atomic_store_n(&cv_mvg_mvmode, 0u, __ATOMIC_RELAXED);
             __atomic_store_n(&cv_mvg_vtgt, 0u, __ATOMIC_RELAXED);
         }
+#ifdef CV_RECT
+        if (rect > 0 && mvmode && !cammode && !egomode) {   /* the velocity comes from rin8: half the size, the game's bits */
+            uint32_t *vt = t + (CV_GTABLE + 32u) / 4u;
+            const uint32_t df = (vt[1] >> 20) & 63u, nf = (vt[1] >> 26) & 15u;
+            if ((df == 5u || df == 12u) && (nf == 0u || nf == 1u || nf == 7u) && cv_passw_staged) {
+                const float k[2] = { rr[2] * (1.f / 1920.f), rr[3] * (1.f / 1080.f) };
+                const int px = cv_mv_wide ? gv_mvfg_wide_px() : 0;
+                if (!cv_mv_wide) { wd[0] = wd[1] = mscale; wd[2] = wd[3] = 0.f; cv_mv_wide = 1u; }
+                for (int j = 0; j < 4 && !px; ++j) wd[j] *= k[j & 1];
+                memcpy(rvt, vt, 32u); memcpy(rdec, wd, sizeof(rdec));
+                rnone = cv_rect_raw0(nf, wd); rvel = 1u;
+                canvas_float_texture(vt, (uint64_t)(uintptr_t)rmem + CV_RECT_V, 960u, 540u, 960u, 5u);
+                vt[1] = (vt[1] & ~(15u << 26)) | (nf << 26);
+            } else { mvmode = 0u; vtgt = 0; shadow = 0; cv_mv_wide = 0u; }   /* 2 x 32 bits: the own flow */
+        }
+#endif
         if (cv_mv_wide) memcpy(t + CV_GWIDE / 4u, wd, sizeof(wd));
     }
 #endif
@@ -5405,6 +5545,35 @@ static uint32_t canvas_build_locked(uint32_t **out, uint64_t B, const uint64_t *
     }
 #endif
     *p++ = PKT3(0x76, 4, 1); *p++ = 0x207; *p++ = 64; *p++ = 1; *p++ = 1;
+#ifdef CV_RECT
+    if (rect > 0 && (zread || rvel)) {
+        uint32_t *rt = (uint32_t *)(rmem + (slot & 7u) * 0x400u);
+        const uint64_t ra = (uint64_t)(uintptr_t)rt, rc = (uint64_t)(uintptr_t)rmem + CV_RECT_IN;
+        const uint32_t *zt = zread ? rzt : rvt;
+        const float c[4] = { rr[0], rr[1], 1.f / rr[2], 1.f / rr[3] }, far = zrev ? 0.f : 1.f;
+        memcpy(rt, zt, 32u);
+        memcpy(rt + 8, rvel ? rvt : rzt, 32u);
+        rt[9] = (rt[9] & ~(15u << 26)) | (4u << 26);          /* UINT: the bits */
+        make_v(rt + 16, (uint64_t)(uintptr_t)rmem + CV_RECT_Z, CV_RECT_PX * 4u);
+        make_v(rt + 20, (uint64_t)(uintptr_t)rmem + CV_RECT_V, CV_RECT_PX * 4u);
+        memcpy(rt + 24, c, 16u);
+        rt[28] = zread | (uint32_t)(zrev != 0) << 1; rt[29] = rnone; memcpy(rt + 30, &far, 4u); rt[31] = 0u;
+        memcpy(rt + 32, t + 56, 16u);
+        for (int j = 0; j < 2; ++j) {
+            const uint32_t s2 = (j ? rt[10] : zt[2]);
+            const float wh[2] = { (float)((s2 & 16383u) + 1u), (float)(((s2 >> 14) & 16383u) + 1u) };
+            memcpy(rt + 36 + 2 * j, wh, 8u);
+        }
+        *p++ = PKT3(0x76, 3, 1); *p++ = 0x240; *p++ = (uint32_t)ra; *p++ = (uint32_t)(ra >> 32);
+        *p++ = PKT3(0x76, 3, 1); *p++ = 0x20C; *p++ = (uint32_t)(rc >> 8); *p++ = (uint32_t)(rc >> 40);
+        *p++ = PKT3(0x76, 3, 1); *p++ = 0x212; *p++ = RIN8_RSRC1; *p++ = RIN8_RSRC2;
+        *p++ = PKT3(0x15, 4, 1); *p++ = 120u; *p++ = 68u; *p++ = 1; *p++ = 1;
+        PASS_BARRIER();
+        if (rvel && ++cv_rect_used == 1u)
+            lg("CANVAS: RECT USED: the scene %ux%u lies at (%u, %u) %ux%u of the picture, decode x %.4f * raw %+.4f, y %.4f * raw %+.4f\n", (rvt[2] & 16383u) + 1u, ((rvt[2] >> 14) & 16383u) + 1u,
+               (unsigned)rr[0], (unsigned)rr[1], (unsigned)rr[2], (unsigned)rr[3], (double)rdec[0], (double)rdec[2], (double)rdec[1], (double)rdec[3]);
+    }
+#endif
 #if CV_CAMMV && CV_MV_FG
     if (cammode) {   /* xcam8: the camera vectors of this frame (its own table; the canvas table is set right after) */
         uint32_t *ct = (uint32_t *)(page + CV_CAM_TAB);
@@ -5651,6 +5820,11 @@ static uint32_t canvas_build_locked(uint32_t **out, uint64_t B, const uint64_t *
 #endif
     }
 #endif
+#ifdef CV_RECT
+    int rout = 0;
+    const cv_rect_out_t ro = { t, rmem, mid_addrs, rr, rdec, slot, n_mids_out, pitch, tile, dfmt, rvel ? (rvt[1] >> 26) & 15u : 7u, rvel && !shadow && !t[60] };
+    cv_rect_mids[slot & 7u] = 0u;
+#endif
     uint32_t keep_to = wait;   /* cv_keep_only: from here to the pass that writes the generated frame nothing is dispatched */
 #if CV_MV_FG && CV_PC
     if (order == cv_pc_order || order == cv_mv_order)   /* with game vectors: from the first pass that only one of the two has */
@@ -5662,6 +5836,9 @@ static uint32_t canvas_build_locked(uint32_t **out, uint64_t B, const uint64_t *
     for (uint32_t k = 0; k < count; ++k) {
 #endif
         uint32_t i = order ? order[k] : k;
+#ifdef CV_RECT
+        if (rect > 0 && !cv_keep_only && k == wait + 1u) { p = canvas_rect_out(p, &ro, g_cv_lite != 3 && !cold); rout = 1; }
+#endif
         if (k == wait || (k == 0u && g_cv_fence0)) {   /* cv_fence0: also before the first pass (stamp rewritten at wait) */
             uint32_t nw = cv_keep_only ? 0u : (k == wait && n_mids_out > 1u) ? n_mids_out : 1u;
             for (uint32_t wi = 0u; wi < nw; ++wi) {
@@ -5781,6 +5958,9 @@ static uint32_t canvas_build_locked(uint32_t **out, uint64_t B, const uint64_t *
 #endif
         p = canvas_stamp(p, ts + (k + 1u) * 8u, 1, 0);
     }
+#ifdef CV_RECT
+    if (rect > 0 && !cv_keep_only && !rout) p = canvas_rect_out(p, &ro, 0);   /* the 2.36 tier, or nothing behind the generated frame: A may be B by now */
+#endif
 #if CV_DEPTH_FG && defined(GV_HAS_ZNOISE)
     if (zread && zlook) p = canvas_look(p, page, t, look_t, zlook, look_rev, zslot, pool + CV_O(GMV_KEY), gb);
 #endif
@@ -5926,6 +6106,12 @@ static uint32_t canvas_build_locked(uint32_t **out, uint64_t B, const uint64_t *
    limits 1/4..3/4), not on a repeat (its t is 0). */
 static void canvas_set_phases(uint32_t slot, const uint32_t *t_q16, uint32_t n_mids)
 {
+#ifdef CV_RECT
+    for (uint32_t m = 0u; n_mids >= 2u && m < n_mids && m < 3u && cv_rect_mids[slot & 7u] == n_mids; ++m) {
+        const float ph = (float)(t_q16[m] & 0xFFFFu) * (1.f / 65536.f);
+        memcpy(cv_rect_mem + (slot & 7u) * 0x400u + 0x100u * (m + 1u) + 160u, &ph, 4u);
+    }
+#endif
 #if CV_C236
     if (cv_pend_c236) {
         uint32_t *tb = (uint32_t *)(g_gpu + SLOT0 + slot * SLOT_SZ + 0xB00u);

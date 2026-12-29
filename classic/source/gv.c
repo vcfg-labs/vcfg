@@ -523,6 +523,7 @@ static mv_cand_t g_mvc[MV_NC]; static int g_mvc_n = 0;       // IO thread
 // the size the game draws its scene at (scene.h), next to the scan-out size g_dw x g_dh. IO thread: scene_note (a
 // complete game scan). SCENE_NONE = not known yet: everything works as at the scan-out size
 #include "scene.h"
+#include "scene_rect.h"
 static scene_t g_scene, g_scene_next;
 static volatile uint32_t g_scene_wh = 0;   // width << 16 | height of a scaled scene, 0 = the scan-out size (any thread)
 static uint64_t g_own[16];
@@ -561,6 +562,7 @@ static int z_size_usable(uint32_t w, uint32_t h)
 {
     uint64_t a = (uint64_t)w * 9u, b = (uint64_t)h * 16u;
     uint32_t s = __atomic_load_n(&g_scene_wh, __ATOMIC_ACQUIRE);
+    if (g_sr.ready && sr_size(w, h)) return 1;   // the canvas reads it through the rectangle
     if (w > 3840u || h > 2160u || (a >= b ? a - b : b - a) * 10u > b) return 0;
     return (w >= 1280u && h >= 720u) || (s && scene_near(w, s >> 16) && scene_near(h, s & 0xFFFFu));
 }
@@ -2971,7 +2973,7 @@ static void main_target_note(const pm4_frame_t *f)
     for (uint32_t i = 0; i < f->nrt; i++) {
         const pm4_rt_t *r = &f->rt[i];
         const uint32_t w = gv_half_wide && r->w < r->h ? 2u * r->w : r->w;
-        if ((r->flags & PM4RT_TSONLY) || !r->draws || w * 9u < r->h * 15u || w * 9u > r->h * 17u) continue;
+        if ((r->flags & PM4RT_TSONLY) || !r->draws || ((w * 9u < r->h * 15u || w * 9u > r->h * 17u) && !sr_size(r->w, r->h))) continue;
         const uint32_t size = r->w << 16 | r->h;
         uint32_t j = 0;
         while (j < n && g_main_sizes[j] != size) j++;
@@ -3649,6 +3651,7 @@ static int gvf_hyps(uint64_t base, gvw_dec_t *h, int nh, int max)
 // the old decode's checks
 static volatile uint32_t g_mvinv_req = 0;
 static int g_mvinv_apply = 0;            // IO thread: gv_mvfg_invalid runs the drop itself
+static char g_mvw_name[sizeof(((gvw_dec_t *)0)->name)];   // submit thread: that decode's name
 static int g_mvw_strict = 0;             // submit thread: the last wide target's decode is a px scale (px*2, px/2): 1; weak: 2
 void gv_mvfg_invalid(void);
 static void mvinv_tick(void)
@@ -5501,7 +5504,7 @@ static int gvc_ent_ok(const gvc_ent_t *e, int depth)
         if (e->fmt < 1u || e->fmt > 3u) return 0;
         // 960x540: stored only when it was the scene (z_size_usable), read only then too
         uint64_t a = (uint64_t)e->w * 9u, b = (uint64_t)e->h * 16u;
-        if (e->w < 960u || e->w > 3840u || e->h < 540u || e->h > 2160u || (a >= b ? a - b : b - a) * 10u > b) return 0;
+        if (e->w < 960u || e->w > 3840u || e->h < 540u || e->h > 2160u || ((a >= b ? a - b : b - a) * 10u > b && !sr_size(e->w, e->h))) return 0;
     } else if (e->fmt != 5u || e->num != 7u || e->w != 1920u || e->h != 1080u) {
         return 0;
     }
@@ -5617,6 +5620,8 @@ static void gvc_store(const char *why)
         ok = snprintf(text + k, sizeof(text) - k, "ban %010llx %u\n", (unsigned long long)GC.ban[i], ttl) < (int)(sizeof(text) - k);
         k = strlen(text);
     }
+    if (ok && g_sr.st != SR_NONE && g_sr.wh) ok = snprintf(text + k, sizeof(text) - k, "rect %x in %x\n", g_sr.wh, g_sr.xy) < (int)(sizeof(text) - k);
+    k = strlen(text);
     if (ok && !GC.size && GC.sp) ok = snprintf(text + k, sizeof(text) - k, "scene %u\n", GC.sp) < (int)(sizeof(text) - k);
     k = strlen(text);
     if (ok && !GC.size && GC.last) ok = snprintf(text + k, sizeof(text) - k, "last %u\n", GC.last) < (int)(sizeof(text) - k);
@@ -5670,7 +5675,7 @@ static void gvc_load(void)
         return;
     }
     const char *why = "";
-    uint64_t vf = 0, vft = 0, sp = 0, last = 0, none = 0;
+    uint64_t vf = 0, vft = 0, sp = 0, last = 0, none = 0, rect = 0, rin = 0;
     int ban_seen = 0, ban_aged = 0, vft_seen = 0;
     GC.nban = 0; GC.vfttl = 0;
     if (g_camcb) g_gvc_cam[0] = 0;
@@ -5680,6 +5685,7 @@ static void gvc_load(void)
         else if (!strncmp(l, "vfttl ", 6) && gvc_kv(l, "vfttl", 0, &vft)) vft_seen = 1;
         else if (!strncmp(l, "none ", 5)) gvc_kv(l, "none", 0, &none);
         else if (!strncmp(l, "scene ", 6)) gvc_kv(l, "scene", 0, &sp);
+        else if (!strncmp(l, "rect ", 5) && gvc_kv(l, "rect", 1, &rect)) (void)gvc_kv(l, "in", 1, &rin);
         else if (!strncmp(l, "last ", 5)) gvc_kv(l, "last", 0, &last);
         else if (!strncmp(l, "ban ", 4) && gvc_kv(l, "ban", 1, &ba)) {
             const char *q = l + 4;
@@ -5715,6 +5721,7 @@ static void gvc_load(void)
         return;
     }
     GC.file = 1;
+    sr_stored((uint32_t)rin, (uint32_t)rect);
     if (!GC.size) { GC.sp = sp > 16384u ? 0u : (uint32_t)sp; GC.last = last > 16384u ? 0u : (uint32_t)last; }
     GC.v_f0 = GC.v_dec = GC.v.ok && GC.fails == 0;
     if (GC.v.ok && gvc_ban_del(GC.v.addr)) ban_aged = 1;
@@ -6197,6 +6204,43 @@ static void gvc_tick(uint64_t now)
         !(Z.drs_n && GC.z.addr == Z.addr) && !gvc_odd(GC.z.w, GC.z.pitch)) gvc_seed_z();   // not the old size of a depth dropped because its size changes
 }
 // ---- gvcache end
+// another rectangle: a target in the check begins with its first decode again (it was judged at the wrong places), one the canvas has proven stays
+static void sr_tick(void)
+{
+    static uint32_t seen; static int ready;
+    __atomic_store_n(&scene_rect_wh, g_sr.st != SR_NONE ? g_sr.wh : 0u, __ATOMIC_RELEASE);
+    if (g_sr.dirty) {
+        g_sr.dirty = 0;
+        if (GC.file) gvc_store("the scene's place in the picture");
+    }
+    if (g_sr.ser == seen && g_sr.ready == ready) return;
+    seen = g_sr.ser; ready = g_sr.ready;
+    if (!ready || !V.ok || __atomic_load_n(&V.id, __ATOMIC_ACQUIRE)) return;
+    mvw_set_hyp(V.addr, 0);
+    __atomic_add_fetch(&V.gen, 1u, __ATOMIC_ACQ_REL);
+    __atomic_store_n(&V.ok, 0, __ATOMIC_RELEASE);
+    __atomic_add_fetch(&V.gen, 1u, __ATOMIC_ACQ_REL);
+    if (V.seeded) V.seeded = 0; else if (g_mvc_n > 0) mvfg_pick();
+}
+// canvas (submit thread). 1: r = {x, y, w, h} of the scene in the picture; 0: it fills it, or nobody knows; -1: between two rectangles, no vectors now
+int gv_scene_rect(float r[4], uint32_t *ser)
+{
+    const int st = __atomic_load_n(&g_sr.st, __ATOMIC_ACQUIRE);
+    const uint32_t s = g_sr.ser, xy = g_sr.xy, wh = g_sr.wh;
+    if (st == SR_NONE || !wh) return 0;
+    if (st == SR_MOVES) return -1;
+    r[0] = (float)(xy >> 16); r[1] = (float)(xy & 0xFFFFu); r[2] = (float)(wh >> 16); r[3] = (float)(wh & 0xFFFFu);
+    *ser = s;
+    return __atomic_load_n(&g_sr.st, __ATOMIC_ACQUIRE) == SR_SET && g_sr.ser == s ? 1 : -1;
+}
+int gv_scene_rect_wanted(void) { return sr_known() && g_mvfg && !g_scan_only; }
+void gv_scene_rect_ready(int on) { __atomic_store_n(&g_sr.ready, on, __ATOMIC_RELEASE); }
+// the decode of the last wide target gives pixels of the scene as it lies in the picture (1), or a share of its size (0: times the rectangle's)
+int gv_mvfg_wide_px(void)
+{
+    const char *n = g_mvw_name[0] == '-' ? g_mvw_name + 1 : g_mvw_name;
+    return (!strncmp(n, "px", 2) && !strstr(n, "*s")) || !strncmp(n, "fit", 3);
+}
 
 // ---- depthfix: depth target choice (IO thread, probe_scan)
 // z-tested draws (LESS / LEQUAL / GREATER / GEQUAL) or a CS depth copy: the game wrote this depth with geometry in the
@@ -6770,6 +6814,7 @@ void gv_io_tick(void)
             scene_moved_tick(io_now);
             gvc_tick(io_now);
             none_reopen();
+            sr_tick();
             if (!locked && mv_confirmed_holding()) {
                 if (gv_resumable_walk() || g_sum_found_req || g_verdict_req || g_cam_only_scan) gvs_tick(io_now);
                 searchmode_tick(io_now);
@@ -7022,7 +7067,7 @@ int gv_zfg_target(uint32_t t[8], uint64_t *addr, uint32_t *bytes, int *zrev, uin
 #ifdef SCENE_TOL
     if (small) small = !z_size_usable(w, h);   // a smaller one only as the scene itself (scene.h)
 #endif
-    if (small || w > 3840u || h > 2160u || (za >= zb ? za - zb : zb - za) * 10u > zb ||
+    if (small || w > 3840u || h > 2160u || ((za >= zb ? za - zb : zb - za) * 10u > zb && !(g_sr.ready && sr_size(w, h))) ||
         (d.fmt < 1u || d.fmt > 3u)) return 0;    // ~16:9 1280..3840x720..2160 Z32F / Z24 / Z16 (depth_near scales texels)
     uint64_t size = (uint64_t)d.pitch * d.alloc_h * (d.fmt == 1u ? 2u : 4u);
     if (!size || size > 0x4000000u) return 0;
@@ -7574,6 +7619,7 @@ static int mvw_target(uint32_t t[8], uint64_t *addr, uint32_t *bytes, uint32_t *
     if (d.num == 4u || d.num == 5u) d.num -= 4u;   // the same bits as UNORM / SNORM: image_load gives floats (gvw_hyps knows)
     if (!mk_t_target(t, a, &d, w, h)) return 0;
     *addr = a; *bytes = (uint32_t)size; *gen = g0; *scale = 1.0f;
+    memcpy(g_mvw_name, dec->name, sizeof(g_mvw_name));
     g_mvw_dec[0] = dec->ax; g_mvw_dec[1] = dec->ay; g_mvw_dec[2] = dec->bx; g_mvw_dec[3] = dec->by;
 #if GV_FIT
     g_mvw_strict = !strcmp(dec->name, "px*2") || !strcmp(dec->name, "-px*2") || !strcmp(dec->name, "px/2") ||

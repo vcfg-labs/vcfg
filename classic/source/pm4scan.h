@@ -249,6 +249,15 @@ typedef struct {
     uint32_t rd_ps, rd_cs, rd_last;              // passes over the screen and dispatches that bind it, the draw count at the last one
     uint64_t cs; uint32_t cs_draw;               // the first dispatch behind `last` that binds another texture in its memory (it may write it)
 } pm4_uv_t;
+// ---- draws that put a picture on a target of the size of the scan-out (scene_rect.h) ----
+#define PM4_MAX_BLIT  12u
+#define PM4_BLIT_LOOK 96u     // so many of a frame are looked at: the scene comes in front of the HUD
+typedef struct {
+    int32_t x, y, w, h;                          // viewport
+    uint32_t sx, sy, scissor, verts, draw, disp; // the scissor's far corner, whether it is on; vertices or indices, 0 = not known; a display buffer
+    uint64_t base, tex; uint32_t tex_w, tex_h;   // the target; the largest texture it samples, or the one of the size of the scene
+    uint32_t scene;                              // ... which it is
+} pm4_blit_t;
 // what gv.c calls such a target instead of by its address, which is another one in the next frame: no address of a game is that high
 #define UV_NAME(slot, num) (0xE0000000000ull | (uint64_t)(num) << 12 | (uint64_t)(slot) << 8)
 static inline int uv_is(uint64_t a) { return a >> 20 == 0xE00000u; }
@@ -399,6 +408,7 @@ typedef struct {
     // 16_16 UINT / SINT targets of draws with depth and two or more colour targets (uv_on, with PM4_SIZES only: one frame, one walk). What else
     // the frame does with their memory behind their last draw
     uint32_t uv_on, nuv; pm4_uv_t uv[4];
+    uint32_t pic_w, pic_h, nblit, blit_all, blit_cur, draw_n; pm4_blit_t blit[PM4_MAX_BLIT];   // pic_w 0: not asked for (PM4_SIZES only)
     uint32_t own_drawn, own_read, own_cs, own_seen;   // bit i: the frame drew into own[i]; a draw bound it as a texture before that,
                                 // i.e. an older picture; a compute shader bound it, to read or to write; anything bound it
     pm4_pro_disp_t pro_disp;    // read-only snapshot of game CB/T# targeting PM4RT_DISPLAY (logged on Pro only)

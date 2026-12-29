@@ -70,6 +70,10 @@ void gv_zfg_stale(uint32_t gen, int on);   // DEPTHFIX-b: a proven depth implaus
 int  gv_mvfg_on(void);
 #define GV_HAS_CANVAS_VEC_STATE 1
 int  gv_canvas_vec_state(void);
+int  gv_scene_rect(float r[4], uint32_t *ser);   // scene_rect.h
+int  gv_scene_rect_wanted(void);
+void gv_scene_rect_ready(int on);
+int  gv_mvfg_wide_px(void);
 int  gv_mvfg_target(uint32_t t[8], uint64_t *addr, uint32_t *bytes, uint32_t *gen, float *scale);
 void gv_mvfg_invalid(void);
 // gvcache (/data/bb_probe/gvcache-<CUSA>.txt): the canvas reports one good check of the velocity target / one plausible

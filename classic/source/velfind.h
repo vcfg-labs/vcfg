@@ -248,3 +248,32 @@ static uint32_t vf_io(uint64_t now)
     return g_mvfg && g_mvsearch && g_gvwide_fg && !g_scan_only && !g_scan_done && !g_mvw_gaveup && !g_none_wait && g_gvc_game_n && !__atomic_load_n(&g_mv_done, __ATOMIC_ACQUIRE) &&
            !__atomic_load_n(&V.id, __ATOMIC_ACQUIRE) && !__atomic_load_n(&g_search_locked, __ATOMIC_ACQUIRE) ? VF_LOOK : 0u;
 }
+
+// ---- scene_rect.h: what a look says of the scene's place in the picture ----
+static void sr_look(const pm4_frame_t *f, int whole)
+{
+    static uint32_t said;
+    uint32_t xy = 0, wh = 0, key = f->nblit;
+    if (f->draws < 64u) return;
+    for (uint32_t i = 0; i < f->nblit && i < PM4_MAX_BLIT; i++) key = key * 31u + (uint32_t)(f->blit[i].x * 7 + f->blit[i].y * 5 + f->blit[i].w * 3 + f->blit[i].h) + f->blit[i].tex_w * 11u + f->blit[i].tex_h * 13u;
+    if (VF_SAY && key != said && g_sr.looks < 40u)   // dev builds: every draw that may be the one, also where none is
+        for (uint32_t i = 0; i < f->nblit && i < PM4_MAX_BLIT; i++) {
+            const pm4_blit_t *b = &f->blit[i];
+            lg("SCENE -> DISPLAY %u.%u: draw %u of %u, %s %010llx, viewport %d %d %dx%d, scissor %s %ux%u, %u vertices, samples %010llx %ux%u%s\n", g_sr.looks, i, b->draw, f->draws,
+               b->disp ? "display buffer" : "a target of its size", (unsigned long long)b->base, (int)b->x, (int)b->y, (int)b->w, (int)b->h, b->scissor ? "to" : "off", b->sx, b->sy,
+               b->verts, (unsigned long long)b->tex, b->tex_w, b->tex_h, b->scene ? " = THE SCENE" : "");
+        }
+    said = key;
+    g_sr.looks++;
+    if (!sr_read(f, &xy, &wh) || (!whole && !wh)) return;   // half a frame can show the rectangle, not that there is none
+    const int was = g_sr.st;
+    if (sr_vote(xy, wh)) lg("SCENE RECT %ux%u at (%u, %u) of %ux%u: settled%s\n", wh ? wh >> 16 : g_dw, wh ? wh & 0xFFFFu : g_dh, xy >> 16, xy & 0xFFFFu, g_dw, g_dh, wh ? "" : ", the whole picture");
+    else if (was != g_sr.st) lg("SCENE RECT %s\n", g_sr.st == SR_MOVES ? "a look shows another one: no vectors until three agree" : "as before");
+}
+static uint32_t sr_every(void)   // time to the next look
+{
+    if (g_sr.st == SR_MOVES) return 1000000u;
+    if (!g_mvfg || g_scan_only || !g_gvc_game_n) return 0u;
+    if (g_sr.st == SR_NONE) return g_sr.looks < 40u ? 3000000u : 0u;
+    return g_sr.wh ? 10000000u : V.ok ? 60000000u : 0u;
+}

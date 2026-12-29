@@ -122,7 +122,7 @@ void pm4_frame_begin(pm4_frame_t *f)
     f->us = 0; f->abort = 0; f->abort_at_dw = 0;
     f->badpkt = f->bad_hdr = f->bad_at_dw = 0;
     f->nrt = 0; f->nmark = 0; f->cur_mark = 0;
-    f->own_drawn = f->own_read = f->own_cs = f->own_seen = 0; f->nuv = 0;
+    f->own_drawn = f->own_read = f->own_cs = f->own_seen = 0; f->nuv = 0; f->nblit = f->blit_all = f->blit_cur = f->draw_n = 0;
     memset(&f->trk, 0, sizeof(f->trk));
     f->trk.lw_entry = -1; f->trk.al_entry = -1;
     f->last_set = 0; f->pending_tsharp = 0;
@@ -771,6 +771,39 @@ static void uv_tex(pm4_frame_t *f, const uint32_t *t, uint64_t base, int cs)
         else if (cs && !u->cs && f->draws >= u->last && ranges_overlap(u->base, u->size, base, size)) { u->cs = base; u->cs_draw = f->draws; }
     }
 }
+// ---- pm4_blit_t ----
+static void blit_tex(pm4_frame_t *f, const uint32_t *t, uint64_t base)
+{
+    pm4_blit_t *b = &f->blit[f->blit_cur - 1u];
+    const uint32_t w = (t[2] & 0x3FFFu) + 1u, h = ((t[2] >> 14) & 0x3FFFu) + 1u;
+    if (base == b->base || b->scene) return;
+    const pm4_rt_t *z = NULL;
+    for (uint32_t i = 0; i < f->nrt; i++) if (f->rt[i].d.depth && f->rt[i].zdraws >= 16u && (!z || f->rt[i].zdraws > z->zdraws)) z = &f->rt[i];
+    #define NEAR16(a, c) ((a) + 16u - (c) <= 32u)
+    const uint32_t s = z && ((NEAR16(w, z->w) && NEAR16(h, z->h)) || (w == z->d.pitch && h == z->d.alloc_h));
+    #undef NEAR16
+    if (!s && (uint64_t)w * h <= (uint64_t)b->tex_w * b->tex_h) return;
+    b->tex = base; b->tex_w = w; b->tex_h = h; b->scene = s;
+    if (s && w == z->d.pitch && h == z->d.alloc_h) { b->tex_w = z->w; b->tex_h = z->h; }   // the whole allocation is bound, a part of it is the scene
+}
+static void blit_begin(pm4_frame_t *f, const tgt_t *t)
+{
+    const float xs = bits_f32(f->ctx[CTX_PA_CL_VPORT_XSCALE]), xo = bits_f32(f->ctx[CTX_PA_CL_VPORT_XOFFSET]);
+    const float ysr = bits_f32(f->ctx[CTX_PA_CL_VPORT_YSCALE]), ys = ysr < 0.f ? -ysr : ysr, yo = bits_f32(f->ctx[CTX_PA_CL_VPORT_YOFFSET]);
+    f->blit_cur = 0;
+    if (t->d.pitch < f->pic_w || t->d.alloc_h < f->pic_h || t->d.alloc_h > f->pic_h + 128u || f->blit_all >= PM4_BLIT_LOOK) return;
+    if (!(xs >= .25f * (float)f->pic_w && xs <= 4096.f && ys >= .25f * (float)f->pic_h && ys <= 4096.f && xo >= -4096.f && xo <= 8192.f && yo >= -4096.f && yo <= 8192.f)) return;   // half the picture at least
+    f->blit_all++;
+    pm4_blit_t *b = &f->blit[f->nblit < PM4_MAX_BLIT ? f->nblit : PM4_MAX_BLIT - 1u];
+    if (f->nblit < PM4_MAX_BLIT) f->nblit++;
+    else if (b->scene) return;                   // the last place goes to the last draw, but not from the scene's
+    memset(b, 0, sizeof(*b));
+    b->x = (int32_t)(xo - xs + 4096.5f) - 4096; b->y = (int32_t)(yo - ys + 4096.5f) - 4096; b->w = (int32_t)(2.f * xs + .5f); b->h = (int32_t)(2.f * ys + .5f);
+    b->sx = br_x(f->ctx[CTX_PA_SC_VPORT_SCISSOR_0_BR]); b->sy = br_y(f->ctx[CTX_PA_SC_VPORT_SCISSOR_0_BR]); b->scissor = (f->ctx[CTX_PA_SC_MODE_CNTL_0] >> 1) & 1u;
+    b->verts = f->draw_n; b->draw = f->draws; b->base = t->base;
+    for (uint32_t i = 0; i < f->ndisplay; i++) b->disp |= f->display[i] == t->base;
+    f->blit_cur = f->nblit;
+}
 static int tsharp_is_surface_candidate(const uint32_t *t, uint64_t base, tgt_t *out)
 {
     uint32_t dfmt = (t[1] >> 20) & 0x3Fu, nfmt = (t[1] >> 26) & 0xFu;
@@ -824,6 +857,7 @@ static void tsharp_match(pm4_frame_t *f, const uint32_t *t, int cs)
     if (base < 0x100000ull || base >= (1ull << 44) || ((t[1] >> 8) & 0xFFFu) != 0u) return;
     if (f->taa_in) taa_note(f, t, base);
     if (f->nuv) uv_tex(f, t, base, cs);
+    if (f->blit_cur) blit_tex(f, t, base);
     for (uint32_t i = 0; i < f->nown; i++) {
         if (f->own[i] != base) continue;
         f->own_seen |= 1u << i;
@@ -1615,9 +1649,12 @@ static void on_draw(pm4_frame_t *f)
             if (r && zon) { r->zdraws++; r->wzdraws++; }
         }
         if (f->uv_on) uv_draw(f, t, n, zon);
-        if (f->nown || f->nuv) {   // an older picture is read by a pass over the whole screen: no depth, one or two targets
+        f->blit_cur = 0;
+        if (f->pic_w && !zon && n && n <= 2 && !t[0].d.depth) blit_begin(f, &t[0]);
+        if (f->nown || f->nuv || f->blit_cur) {   // an older picture is read by a pass over the whole screen: no depth, one or two targets
             if (!zon && n && n <= 2) { scan_user_data(f, f->sh + SH_USER_DATA_PS_0, 1u, -1); scan_user_data(f, f->sh + SH_USER_DATA_VS_0, 0u, -1); }
             for (int i = 0; i < n; i++) for (uint32_t k = 0; k < f->nown; k++) if (f->own[k] == t[i].base && !t[i].d.depth) f->own_drawn |= 1u << k;
+            f->blit_cur = 0;
         }
         return;
     }
@@ -2251,6 +2288,7 @@ static int pm4_walk_entry_raw(pm4_frame_t *f, const uint32_t *dcb, uint32_t ndw,
         case OP_DRAW_INDEX_AUTO: case OP_DRAW_INDEX_IMMD: case OP_DRAW_INDEX_MULTI_AUTO: case OP_DRAW_INDEX_OFFSET_2:
         case OP_DRAW_INDEX_INDIRECT_MULTI: case OP_DRAW_INDIRECT_COUNT_MULTI: case OP_DRAW_INDEX_INDIRECT_COUNT_MULTI:
             if (jump_stk) jump_stk = 0;
+            { const uint32_t o = PKT_OP(h), at = o == OP_DRAW_INDEX_AUTO ? 0u : o == OP_DRAW_INDEX_2 ? 3u : o == OP_DRAW_INDEX_OFFSET_2 ? 2u : ~0u; f->draw_n = at < nb ? b[at] : 0u; }
             on_draw(f);
             break;
         case OP_DISPATCH_DIRECT: case OP_DISPATCH_INDIRECT:

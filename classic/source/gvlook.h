@@ -83,6 +83,8 @@ static void look_walk(void)
     for (uint32_t i = 0; i < np; i++) f->own[i] = g_look_pair.buf[i];
     if ((g_look_pair.now = np) != 0u) f->nown = np;
     f->uv_on = 1;                 // velfind.h
+    f->pic_w = g_dw; f->pic_h = g_dh; f->ndisplay = (uint32_t)g_ndisp;   // scene_rect.h
+    for (int i = 0; i < g_ndisp; i++) f->display[i] = g_disp[i];
     f->mode = PM4_SIZES; f->budget_us = GV_LOOK_US << g_look.cut; f->budget_fine = 1; f->max_dwords = 8u << 20;
     pm4_frame_begin(f);           // the registers stay: a game may set some of them once
     pm4_call_begin(f);
@@ -136,6 +138,7 @@ void gv_look_io(uint64_t now, uint32_t every)
         const pm4_frame_t *f = &g_look.f;
         const uint32_t age = __atomic_load_n(&g_look.age, __ATOMIC_ACQUIRE);   // over 0: the end of the walk may have read the next frame but one
         const int full = !f->abort && !g_look.lost;   // half a frame, or one with a list gone, can say yes, not no
+        sr_look(f, full && !age);
         vf_look(f, g_look.n, g_look.uvseq, full && !age);
         if (g_look_pair.now) {
             if (!age) look_pair_done(f->own_drawn ? f->own_drawn : f->own_cs, g_look.shown < f->nown ? 1u << g_look.shown : 0u);
@@ -161,8 +164,9 @@ void gv_look_io(uint64_t now, uint32_t every)
     const uint32_t left = g_nown && !g_own_read ? g_own_looks : 0u, own = !left ? 0u : g_look.hits ? 3000000u : 3000000u << (GV_OWN_LOOKS - left) / 3u;
     if (own && (!every || own < every)) every = own;
     if (__atomic_load_n(&g_look_pair.n, __ATOMIC_ACQUIRE) && (!every || every > g_look_pair.every)) every = g_look_pair.every;
-    const uint32_t vf = vf_io(now);
+    const uint32_t vf = vf_io(now), sr = sr_every();
     if (vf && (!every || vf < every)) every = vf;
+    if (sr && (!every || sr < every)) every = sr;
     int idle = LOOK_IDLE;
     if (every && now - asked >= every && __atomic_compare_exchange_n(&g_look.st, &idle, LOOK_ASKED, 0, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
         asked = now;
