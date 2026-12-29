@@ -13831,6 +13831,30 @@ static void own60_write(char c)
     sceKernelWrite(fd, &c, 1);
     sceKernelClose(fd);
 }
+static int g_own60_looks, g_own60_asked, g_own60_left, g_own60_low;   // looks that brought nothing; the pause was ours; the game was left at 60 for it; windows under it since
+static void own60_vain(void)
+{
+    if (!(g_cls60 & 8) || ++g_own60_looks < OWN60_LOOKS) return;
+    g_cls60 &= ~8;
+    if (own60_read() < 0) own60_write('0');   // seen at 60 before: in a menu then, the note stays
+}
+// The look may have met a menu: 60 there, 48 and 37 in play (CUSA13801, 29.12.2026), and fg60's own way back asks for 8 s under 40. A game that was left alone because of a look gets
+// its pairs back after 3 s under 52. One second of it in a change of scene is none, and under 25 it loads.
+#define OWN60_LOW_WINS 6
+static void own60_watch(uint32_t cur_rfps, uint32_t n)
+{
+    if (g_own60_left && !g_detected_60fps) { g_own60_left = 0; own60_vain(); }
+    if (g_own60_asked && g_detected_60fps) { g_own60_left = 1; g_own60_asked = g_own60_low = 0; }
+    if (!g_own60_left || cur_rfps < 250u) return;
+    g_own60_low = cur_rfps < 520u ? g_own60_low + 1 : 0;
+    if (g_own60_low < OWN60_LOW_WINS || g_inject_on != 8 || g_mbuf_state != 1 || !g_cfg.framegen || g_fg_off || g_menu_open || hfr_allows_60fps_fg()) return;
+    g_fg60_left = 0;
+    g_late60_30_wins = 0;
+    g_inert_reason[0] = 0;
+    g_detected_60fps = 0;
+    gv_start(1);
+    lg("own60: the game fell to %u.%u fps by itself (flip %u) -> pairs again\n", cur_rfps / 10u, cur_rfps % 10u, n);
+}
 static void own60_note(uint32_t n)   // once a window; the game has been left at its 60 for 600 frames
 {
     static int done;
@@ -13915,6 +13939,7 @@ static void cls60_tick(double rfps, uint32_t cur_rfps, uint32_t n)
     if (a == C60_PAUSE || a == C60_WATCH) {
         if (hold & C60_HOLD_BIT) return;
         __atomic_fetch_or(&g_fg60_hold, C60_HOLD_BIT, __ATOMIC_ACQ_REL);
+        g_own60_asked = !!(g_cls60 & 8);
         lg("cls60: pairs at %.1f fps, game cpu %.1f ms (flip %u) -> FG pauses, watching the game's own rate\n", rfps, g_cpu_ema_us / 1000.0, n);
         return;
     }
@@ -13926,11 +13951,8 @@ static void cls60_tick(double rfps, uint32_t cur_rfps, uint32_t n)
             lg("cls60: game held >= 53 fps for 5 s (flip %u) -> native 60 (FG off)\n", n);
         }
     } else {
-        static int looks;
-        if ((g_cls60 & 8) && setup && cur_rfps >= 250u && ++looks >= OWN60_LOOKS) {   // a look into a loading scene or one cut short says nothing
-            g_cls60 &= ~8;
-            if (own60_read() < 0) own60_write('0');   // seen at 60 before: in a menu then, the note stays
-        }
+        if (setup) g_own60_asked = 0;   // else fg60 has taken the look over
+        if (setup && cur_rfps >= 250u) own60_vain();   // a look into a loading scene or one cut short says nothing
         lg("cls60: game at %.1f fps of its own (flip %u) -> pairs again, next try in %u s at the earliest\n", rfps, n, s.wait / 2u);
     }
     __atomic_fetch_and(&g_fg60_hold, ~C60_HOLD_BIT, __ATOMIC_ACQ_REL);
@@ -14190,6 +14212,7 @@ static void tick(uint32_t n, uint32_t handle, uint32_t index, uint32_t mode)
         g_fps_win_t = now;
         if (g_from60) from60_tick(sm_rfps, n);
         if (g_cls60 && n > INJECT_AFTER_FLIPS) cls60_tick(rfps, cur_rfps, n);
+        own60_watch(cur_rfps, n);
         own60_note(n);
         g_fps_win_n = 0;
     }

@@ -34,6 +34,7 @@ static int g_cls60, g_cls60_native, g_detected_60fps, g_inject_on = 8, g_canvas_
 static int g_fg60_hold, g_out_hz = 60, g_mem_hibernating, g_st_fg_on, g_forcefg_seen;
 static struct { int framegen; } g_cfg = { 1 };
 static uint32_t g_cpu_ema_us = 1000u, g_osd_real_fps_x10;
+static int g_fg60_left, g_late60_30_wins; static char g_inert_reason[64]; static void gv_start(int on) { (void)on; }
 static int hfr_allows_60fps_fg(void) { return 0; }
 static int fg_forced(void) { return 0; }
 static int lock_keeps60(uint32_t w) { (void)w; return 0; }
@@ -50,6 +51,7 @@ static void game(uint32_t own10, int from, int to)      /* windows; own10: what 
         g_st_fg_on = pairs; g_osd_real_fps_x10 = r;
         const int was = g_fg60_hold;
         if (g_cls60 && n > INJECT_AFTER_FLIPS) cls60_tick(r / 10.0, r, n);
+        own60_watch(r, n);
         own60_note(n);
         g_looks += !was && g_fg60_hold;
     }
@@ -101,13 +103,22 @@ class TestOwn60(unittest.TestCase):
     def test_a_busy_game_is_not_asked(self) -> None:
         self.assertEqual(run("own60_write('1'); load(); g_cpu_ema_us = 30000u; game(599u, 0, 2400)"), "60=0 looks=0 note=1 hold=0")
 
+    def test_a_menu_at_60_and_play_below(self) -> None:   # 13801: the pairs are back 3 s behind the menu, and the play is not left at 48 again
+        for own in ("480u", "370u", "300u"):
+            self.assertEqual(run(f"load(); game(599u, 0, 100); game({own}, 100, 107)"), "60=0 looks=1 note=1 hold=0", own)
+            self.assertEqual(run(f"load(); game(599u, 0, 100); game({own}, 100, 2400)"), "60=0 looks=2 note=1 hold=0", own)
+
+    def test_one_slow_second_changes_nothing(self) -> None:
+        self.assertEqual(run("load(); game(599u, 0, 100); game(430u, 100, 104); game(599u, 104, 200); game(100u, 200, 230); game(599u, 230, 240)"), "60=1 looks=1 note=1 hold=0")
+
     def test_the_classic_path_too(self) -> None:
         self.assertEqual(run("g_canvas_mode = 0; load(); game(599u, 0, 100)"), "60=1 looks=1 note=1 hold=0")
         self.assertEqual(run("g_canvas_mode = 0; load(); game(300u, 0, 2400)"), "60=0 looks=2 note=0 hold=0")
 
     def test_wiring(self) -> None:
         self.assertIn("if (own60) g_cls60 |= 8;", M)
-        self.assertEqual(M.count("        own60_note(n);\r\n") + M.count("        own60_note(n);\n"), 1)
+        self.assertEqual(M.count("own60_watch(cur_rfps, n);"), 1)
+        self.assertLess(M.index("cls60_tick(rfps, cur_rfps, n);"), M.index("own60_watch(cur_rfps, n);"))
 
 
 if __name__ == "__main__":
