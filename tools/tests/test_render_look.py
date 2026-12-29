@@ -107,7 +107,7 @@ static uint32_t vf_io(uint64_t now) { (void)now; return 0; }
 static void vf_submit(uint32_t n, void *const *d, const uint32_t *z) { (void)n; (void)d; (void)z; }
 static void sr_look(const pm4_frame_t *f, int whole) { (void)f; (void)whole; }
 static uint32_t sr_every(void) { return 0; }
-static uint64_t g_disp[8]; static int g_ndisp;
+static uint64_t g_disp[8]; static int g_ndisp; static uint32_t g_dw = 1920u, g_dh = 1080u;
 static int mem_okc(mcache_t *c, uintptr_t a, size_t n, int need);
 static int g_go_on; static void gv_look_flip(uint32_t shown);   /* so many frames of the game go by during a walk */
 static uint64_t pm4_clock(void *u) { (void)u; for (; g_go_on; g_go_on--) gv_look_flip(0); return g_now += (uint64_t)g_cost; }
