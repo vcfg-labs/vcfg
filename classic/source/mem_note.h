@@ -31,7 +31,7 @@ static void mn_types(void)
     static const int type[3] = { 0, 3, 10 };   // WB onion, WC garlic, WB garlic
     static SpMap m;
     for (int k = 0; k < 3; k++) {
-        const char *why = spare_walk(&m, type[k], 1);
+        const char *why = sp_walk(&m, type[k], 1);   // not the walk of the swap: that one is for one type
         MnRuns r;
         mn_runs(&m, &r);
         uint32_t own = 0;

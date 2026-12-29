@@ -39,6 +39,16 @@ static void sp_set(uint8_t *b, uint64_t s, uint64_t e)   // granules [s, e)
 }
 static void sp_own(SpMap *m, uint64_t s, uint64_t e) { sp_set(m->own, (s + SP_GRID - 1u) / SP_GRID, e / SP_GRID); }     // whole granules only
 static void sp_used(SpMap *m, uint64_t s, uint64_t e) { if (e > s) sp_set(m->used, s / SP_GRID, (e + SP_GRID - 1u) / SP_GRID); }
+// The same in the units of spare_swap.h. One granule less than SP_BITS: a unit + 1 has 16 bits there.
+#ifndef SW_UNIT
+#define SW_UNIT 0x20000ull
+#endif
+#define SW_UNITS ((uint32_t)((SP_BITS - (SW_UNIT < SP_GRID)) * (SP_GRID / SW_UNIT)))
+typedef struct { uint8_t own[SW_UNITS / 8], used[SW_UNITS / 8]; } SwMap;
+static void sw_set(uint8_t *b, uint64_t s, uint64_t e)   // units [s, e)
+{
+    for (uint64_t i = s; i < e && i < SW_UNITS; i++) b[i >> 3] |= (uint8_t)(1u << (i & 7u));
+}
 static int sp_near(uint64_t at, uint64_t len, uint64_t s, uint64_t n, uint64_t zone)   // does [s, s + n) come within zone of the piece?
 {
     return n && s < at + len + zone && at < s + n + zone;
@@ -75,6 +85,13 @@ static struct {
     int type;
 } g_unmapped;
 static const char *spare_walk(SpMap *m, int type, int past_pool);
+static uint32_t g_sw_calls[3];                 // for the log: mappings of the title of less than 2 MB, 2 MB, more
+// spare_swap.h: the title gets other memory instead of the piece. Off: nothing below changes anything.
+static void sw_arm(int type);
+static void sw_go(void), sw_off(void);
+static int sw_armed(void), sw_ready(void), sw_crashed(void), sw_held(void);
+static const char *sw_walk(SpMap *m, int type, int past_pool);
+static void sw_place(uint64_t at, uint64_t len), sw_hold(uint64_t at), sw_hold_end(void), sw_io(void);
 #define SP_SAY(fmt, ...) do { STAGE(fmt, __VA_ARGS__); lg(fmt "\n", __VA_ARGS__); } while (0)
 static int spare_free(uint64_t at, uint64_t need);
 static int spare_clear(void) { return __atomic_load_n(&g_unmapped.near, __ATOMIC_SEQ_CST) == __atomic_load_n(&g_unmapped.clear, __ATOMIC_SEQ_CST); }
@@ -87,12 +104,17 @@ static int spare_on(void)
     spare_lost_path(p, sizeof(p));
     return !(flag_fd_text(sceKernelOpen(p, 0, 0), t, sizeof(t)) && mark_holds(t, VCFG_TRACE_VERSION));
 }
-static void spare_lost(const char *why)   // not again in this version. Also called by the crash handler: no lock, no log
+static void sp_mark(const char *p, const char *why)   // not again in this version. Also called by the crash handler: no lock, no log
 {
-    char p[64], t[128];
-    spare_lost_path(p, sizeof(p));
+    char t[128];
     const int n = snprintf(t, sizeof(t), "%.60s v=%s\n", why, VCFG_TRACE_VERSION), fd = sceKernelOpen(p, 0x601, 0666);
     if (fd >= 0) { sceKernelWrite(fd, t, (size_t)n); sceKernelClose(fd); }
+}
+static void spare_lost(const char *why)
+{
+    char p[64];
+    spare_lost_path(p, sizeof(p));
+    sp_mark(p, why);
 }
 
 // Up while a set-up or a RegisterBuffers call of the title is running: the piece, the slot and g_ext_va belong together only afterwards,
@@ -189,13 +211,10 @@ static int spare_rereg(void)
     sp_unlock();
     return 1;
 }
-// From the title's Map / BatchMap / Release calls, before the call is made.
-static void spare_game_mem(uint64_t phys, uint64_t len, int release)
+// A call of the title comes near the piece (on_it: to the piece itself, then this waits until it is free).
+static void sp_come(uint64_t phys, int release, int on_it)
 {
-    const uint64_t n = __atomic_load_n(&g_unmapped.len, __ATOMIC_ACQUIRE), at = __atomic_load_n(&g_unmapped.at, __ATOMIC_SEQ_CST);
-    if (!n || !sp_near(at, n, phys, len, SP_ZONE)) return;
     const uint64_t t0 = sceKernelGetProcessTime();
-    const int on_it = sp_near(at, n, phys, len, 0);
     __atomic_store_n(&g_unmapped.rel, (uint32_t)release, __ATOMIC_RELAXED);
     __atomic_store_n(&g_unmapped.near_us, t0, __ATOMIC_SEQ_CST);
     __atomic_store_n(&g_unmapped.hit, phys, __ATOMIC_SEQ_CST);
@@ -204,7 +223,7 @@ static void spare_game_mem(uint64_t phys, uint64_t len, int release)
     // No frame of ours starts from here on (spare_enter). So this waits once, however many calls and batch entries follow.
     for (;;) {
         sp_lock();
-        const int ok = sp_give();
+        const int ok = sp_give() && !sw_held();
         sp_unlock();
         if (ok) return;
         if (__atomic_load_n(&g_unmapped.vain, __ATOMIC_RELAXED) || sceKernelGetProcessTime() >= t0 + (__atomic_load_n(&g_sp_busy, __ATOMIC_SEQ_CST) ? SP_SETUP_US : SP_GPU_US)) {
@@ -214,6 +233,13 @@ static void spare_game_mem(uint64_t phys, uint64_t len, int release)
         }
         sceKernelUsleep(2000);
     }
+}
+// From the title's Map / BatchMap / Release calls, before the call is made.
+static void spare_game_mem(uint64_t phys, uint64_t len, int release)
+{
+    const uint64_t n = __atomic_load_n(&g_unmapped.len, __ATOMIC_ACQUIRE), at = __atomic_load_n(&g_unmapped.at, __ATOMIC_SEQ_CST);
+    if (!n || sw_ready() || !sp_near(at, n, phys, len, SP_ZONE)) return;
+    sp_come(phys, release, sp_near(at, n, phys, len, 0));
 }
 // A Map, BatchMap or Release call of the title, from before spare_game_mem to after the kernel's answer. A call that was compared with
 // the old place, or with none, may still be on its way to the new one: sp_quiet waits for those before the walk that decides.
@@ -236,6 +262,7 @@ static int sp_quiet(void)
 static int spare_used(void) { return __atomic_load_n(&g_unmapped.va, __ATOMIC_ACQUIRE) != 0; }   // mids_live.h
 static int spare_crashed(void)   // the crash handler: our picture lay in the title's memory, or a call of the title came too late for it
 {
+    if (sw_crashed()) return 1;
     if (!spare_used() && !g_unmapped.late && !g_unmapped.lates) return 0;
     spare_lost("a session with it crashed");
     return 1;
@@ -292,6 +319,7 @@ static void spare_io(void)
 {
     static uint64_t next;
     spare_watch();
+    sw_io();
     if (!g_unmapped.va || g_mbuf_state != 1) return;   // not in use: refused by VideoOut, or given back
     const uint32_t near = __atomic_load_n(&g_unmapped.near, __ATOMIC_SEQ_CST);
     if (near == g_unmapped.clear) {
@@ -321,7 +349,7 @@ static void spare_io(void)
     const char *why = spare_walk(&g_sp_map, g_unmapped.type, 0);
     const uint64_t old = g_unmapped.at;
     uint64_t run[2] = { 0, 0 };
-    uint64_t at = why || !g_unmapped.out ? 0 : sp_pick(&g_sp_map, g_unmapped.len, SP_ROOM_BACK, run);
+    uint64_t at = why || !g_unmapped.out ? 0 : sp_pick(&g_sp_map, g_unmapped.len, sw_ready() ? SP_GAP : SP_ROOM_BACK, run);
     if (!why && (!at || at == old)) {
         at = 0;
         if (!spare_free(old, g_unmapped.len)) why = "the title is on it and no other run is large enough";
@@ -329,7 +357,11 @@ static void spare_io(void)
     }
     int back = 0;
     if (!why) {
-        if (at) {   // from here on the title's calls are compared with the new place, and the second walk sees what was mapped before that
+        if (sw_ready()) {   // near does not tell of the title's calls then, so the old place is checked again as well
+            sw_hold(at ? at : old);
+            why = spare_walk(&g_sp_map, g_unmapped.type, 0);
+            if (!why && !spare_free(at ? at : old, g_unmapped.len)) why = "the title has just mapped the place";
+        } else if (at) {   // from here on the title's calls are compared with the new place, and the second walk sees what was mapped before that
             __atomic_store_n(&g_unmapped.at, at, __ATOMIC_SEQ_CST);
             why = sp_quiet() ? spare_walk(&g_sp_map, g_unmapped.type, 0) : "the title's memory calls do not pause";
             if (!why && !spare_free(at, g_unmapped.len)) why = "the title has just mapped the new place";
@@ -347,6 +379,7 @@ static void spare_io(void)
                 }
             }
         }
+        sw_hold_end();
     }
     if (back) {
         if (at) SP_SAY("SPARE: our picture moves from 0x%llx to 0x%llx, unmapped run 0x%llx..0x%llx", (unsigned long long)old, (unsigned long long)at, (unsigned long long)run[0], (unsigned long long)run[1]);
@@ -366,9 +399,16 @@ static const char *spare_pool(void)   // blocks of a kernel memory pool: memory 
     return b[0] || b[1] || b[2] || b[3] ? "the title has a kernel memory pool" : NULL;
 }
 
-static const char *spare_walk(SpMap *m, int type, int past_pool)   // fills m, NULL = whole. past_pool: goes on where the title has a kernel pool
+static int32_t sp_vq(uint64_t va, int flags, OrbisKernelVirtualQueryInfo *v)   // the kernel's own answer
+{
+    return g_vquery_hooked ? ((int32_t (*)(const void *, int, OrbisKernelVirtualQueryInfo *, size_t))Detour_sceKernelVirtualQuery.StubPtr)(
+                                 (const void *)(uintptr_t)va, flags, v, sizeof(*v))
+                           : sceKernelVirtualQuery((const void *)(uintptr_t)va, flags, v, sizeof(*v));
+}
+static const char *sp_walk_fine(SpMap *m, int type, int past_pool, SwMap *w)   // fills m, and w if there is one. NULL = whole. past_pool: goes on where the title has a kernel pool
 {
     memset(m, 0, sizeof(*m));
+    if (w) memset(w, 0, sizeof(*w));
     const uint64_t dm = sceKernelGetDirectMemorySize();
     if (dm > SP_BITS * SP_GRID) return "more memory than the map holds";
     uint64_t s = 0, e = 0, pos = 0;
@@ -381,18 +421,21 @@ static const char *spare_walk(SpMap *m, int type, int past_pool)   // fills m, N
         if (q.end <= pos || q.start < pos || q.start >= q.end || q.end > dm) return "the list of allocations is not readable";
         pos = q.end;
         if (q.type != type) continue;
-        if (q.start != e) { sp_own(m, s, e); s = q.start; }
+        if (q.start != e) {
+            sp_own(m, s, e);
+            if (w) sw_set(w->own, (s + SW_UNIT - 1u) / SW_UNIT, e / SW_UNIT);
+            s = q.start;
+        }
         e = q.end;
     }
     if (pos < dm && (uint32_t)r != 0x8002000Du) return "the list of allocations is not whole";   // EACCES: nothing at or above
     sp_own(m, s, e);
+    if (w) sw_set(w->own, (s + SW_UNIT - 1u) / SW_UNIT, e / SW_UNIT);
     uint64_t va = 0;
     for (i = 0; i < MPP_WALK_MAX; i++) {
         OrbisKernelVirtualQueryInfo v;
         memset(&v, 0, sizeof(v));
-        r = g_vquery_hooked ? ((int32_t (*)(const void *, int, OrbisKernelVirtualQueryInfo *, size_t))Detour_sceKernelVirtualQuery.StubPtr)(
-                                  (const void *)(uintptr_t)va, 1, &v, sizeof(v))
-                            : sceKernelVirtualQuery((const void *)(uintptr_t)va, 1, &v, sizeof(v));
+        r = sp_vq(va, 1, &v);
         if (r != 0) return i && (uint32_t)r == 0x8002000Du ? NULL : "the address space is not readable";
         const uint64_t b = (uint64_t)(uintptr_t)v.unk01, t = (uint64_t)(uintptr_t)v.unk02;
         if (t <= b || t <= va) return "the address space is not readable";
@@ -400,10 +443,14 @@ static const char *spare_walk(SpMap *m, int type, int past_pool)   // fills m, N
         if (v.isPooledMemory && past_pool) continue;
         if (v.isPooledMemory) return "the title has a kernel memory pool";
         if (g_unmapped.va && !g_unmapped.out && b >= g_unmapped.va && t <= g_unmapped.va + g_unmapped.len) continue;   // our own mapping
-        if (v.isDirectMemory) sp_used(m, (uint64_t)v.offset, (uint64_t)v.offset + (t - b));
+        if (!v.isDirectMemory) continue;
+        sp_used(m, (uint64_t)v.offset, (uint64_t)v.offset + (t - b));
+        if (w) sw_set(w->used, (uint64_t)v.offset / SW_UNIT, ((uint64_t)v.offset + (t - b) + SW_UNIT - 1u) / SW_UNIT);
     }
     return "the address space has too many regions";
 }
+static const char *sp_walk(SpMap *m, int type, int past_pool) { return sp_walk_fine(m, type, past_pool, NULL); }
+static const char *spare_walk(SpMap *m, int type, int past_pool) { return sw_armed() ? sw_walk(m, type, past_pool) : sp_walk(m, type, past_pool); }
 
 static int spare_free(uint64_t at, uint64_t need)
 {
@@ -419,6 +466,11 @@ static void spare_drop(void)   // a piece that never became the scan-out
     __atomic_store_n(&g_unmapped.va, 0, __ATOMIC_SEQ_CST);
     __atomic_store_n(&g_unmapped.len, 0, __ATOMIC_SEQ_CST);
     sp_unlock();
+    sw_off();
+}
+static void spare_refused(void)   // a start without generation: the piece is the title's again, unless VideoOut may still show it
+{
+    if (g_mbuf_state != 1 && (uint64_t)(uintptr_t)g_ext_va[0] != g_unmapped.va) spare_drop();
 }
 
 // The piece is black at first. in is up meanwhile, so a call of the title on the piece waits, and it ends the work here.
@@ -463,10 +515,12 @@ static uint64_t spare_find(size_t one)   // our mapping of the piece, 0 = none
 #endif
     if (!why) {
         memset(&g_unmapped, 0, sizeof(g_unmapped));
-        g_unmapped.at = at; g_unmapped.type = q.type;
-        __atomic_store_n(&g_unmapped.len, need, __ATOMIC_SEQ_CST);   // from here on the title's calls are compared with the piece
+        g_unmapped.type = q.type;
+        sw_arm(q.type);
+        sw_place(at, need);   // from here on the title's calls are compared with the piece
         why = sp_quiet() ? spare_walk(&g_sp_map, q.type, 0) : "the title's memory calls do not pause";   // and this sees what was mapped before that
         if (!why && !spare_free(at, need)) why = "the title has just mapped it";
+        if (!why) sw_go();
     }
     if (!why) {
         own_alloc_inc();

@@ -873,7 +873,7 @@ static int g_checked_rel_hooked = 1;
 {live_tenbit}
 {cv_np_state}
 static uint64_t g_cv_np_scan;   // poolbig (main.c state block; canvas_live.h has none)
-static uint64_t br_find(size_t one) {{ (void)one; return 0; }} static uint64_t spare_find(size_t one) {{ (void)one; return 0; }} static int br_refused(int32_t rc) {{ (void)rc; return 0; }} static int tail_on(void) {{ return 0; }} static uint64_t tail_find(size_t one) {{ (void)one; return 0; }} static void tail_lost(const char *why) {{ (void)why; }} static int g_tail_scan;   /* tail_scan.h, its own test */
+static uint64_t br_find(size_t one) {{ (void)one; return 0; }} static uint64_t spare_find(size_t one) {{ (void)one; return 0; }} static void spare_refused(void) {{}} static int br_refused(int32_t rc) {{ (void)rc; return 0; }} static int tail_on(void) {{ return 0; }} static uint64_t tail_find(size_t one) {{ (void)one; return 0; }} static void tail_lost(const char *why) {{ (void)why; }} static int g_tail_scan;   /* tail_scan.h, its own test */
 static int g_np_mem;
 static int g_ups_pool_want; static uint64_t g_ups_pool_va;   // UPSCALE front, SHARED: test_upscale_stage.py part G
 
