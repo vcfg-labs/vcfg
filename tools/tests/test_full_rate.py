@@ -259,7 +259,7 @@ def main() -> None:
     if MAIN.count("!__atomic_load_n(&g_fg60_hold, __ATOMIC_ACQUIRE);") != 2 or MAIN.count("full_rate_tick(cur_rfps, n);") != 1:
         fails.append("main.c: both hooks ask for the hold, tick() makes it")
     hooks = (SRC / "debug_hooks.h").read_text(encoding="utf-8")
-    if MAIN.count("#define LEFT_ALONE() (full_state() == 1)") != 1 or hooks.count("&& !left_alone) {") != 2 or MAIN.count("native60_blocks_fg() || full_state() == 1") != 1:
+    if MAIN.count("#define LEFT_ALONE() (full_state() == 1 || free60_rests())") != 1 or hooks.count("&& !left_alone) {") != 2 or MAIN.count("native60_blocks_fg() || full_state() == 1") != 1:
         fails.append("left alone: a crash is not charged to the late start or the Pro try, and nothing is searched")
     if not fails:
         fails += pacing(rig.build(ROOT))
