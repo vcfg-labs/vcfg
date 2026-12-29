@@ -360,7 +360,7 @@ def main() -> None:
             sys.stderr = sys.__stderr__
         raise SystemExit(f"a broken copy passes: {name}")
     assert MAIN.count('g_from60 = beta_flag_fd(sceKernelOpen(LOG_DIR "/from60", 0, 0), "from60", 1);') == 1
-    assert MAIN.count("#define LEFT_ALONE() (full_state() == 1 || free60_rests() || (vl_paused(&g_vl) && g_vl.dark))") == 1, "a crash of a game that is left alone says nothing about the late start"
+    assert MAIN.count("#define LEFT_ALONE() (full_state() == 1 || native60_blocks_fg() || free60_rests() || (vl_paused(&g_vl) && g_vl.dark))") == 1, "a crash of a game that is left alone says nothing about the late start"
     on = MAIN[MAIN.index("k_beta_on[] = {"):]
     assert '"from60"' not in on[:on.index("};")], "off until it has been seen on a console"
     print("broken copies fail")

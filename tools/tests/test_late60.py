@@ -461,6 +461,7 @@ static int slotplan_on(void) {{ return 0; }}
 {beta_flags}
 static int g_ss_held = 0, g_np_slim_own_flex = 0, g_scan_ex = 0, g_valve_flex_on = 0;
 static uint64_t g_freq = 1000000ull, g_t0 = 0;
+#define game_left_tick(now) ((void)0)
 #define beta_exp_io_tick(now, flips) ((void)0)       // BETAHEAL: test_beta_heal
 {AC.fn(main_c, "static int classic_memo_res_stale(")}
 {AC.fn(main_c, "static int classic_memo_hdr_stale(")}

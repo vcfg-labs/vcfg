@@ -517,7 +517,7 @@ static int32_t vo_submit_flip_raw(int32_t handle, int32_t index, uint32_t mode, 
 
 // q-cpucost cuts (cpu_cost.h), one opt-in file each, read once by cc_read_cuts when the io thread starts.
 static int g_cc_monev = 0, g_cc_iolazy = 0, g_cc_nospin = 0, g_cc_quiet = 0;
-static int own60_read(void);
+static int own60_known(void);
 static int g_cls60 = 0;   // cls60.h: bit 0 the flag file cls60_<CUSA>. from60.h, with LOG_DIR/from60: bit 3 (8) LOG_DIR/own60-<TITLE>: an earlier start was one; bit 1 this start was a native 60 once, bit 2 and has played under 52 for 8 s
 static int g_from60 = 0;  // LOG_DIR/from60
 static int g_fr60_wait;   // from60_tick: windows in which generation still waits for the second buffer
@@ -1542,7 +1542,7 @@ static inline void late60_note_game_alloc(void)
 
 static int full_state(void) __attribute__((unused));
 static int free60_rests(void) __attribute__((unused));
-#define LEFT_ALONE() (full_state() == 1 || free60_rests() || (vl_paused(&g_vl) && g_vl.dark))   /* debug_hooks.h: no generated frames in this stretch. The first pause of vout_letgo.h, a second behind such frames, is none */
+#define LEFT_ALONE() (full_state() == 1 || native60_blocks_fg() || free60_rests() || (vl_paused(&g_vl) && g_vl.dark))   /* debug_hooks.h: no generated frames in this stretch. The first pause of vout_letgo.h, a second behind such frames, is none */
 #include "debug_hooks.h"
 #include "updnotice.h"   // once-a-day "VCFG update may be available" hint (io_thread only; after debug_hooks.h: ph_syscall6)
 #include "mem_fit.h"     // beta21 fit margins for new plugin allocations after boot (MemAvail, mem_avail_now)
@@ -4778,6 +4778,8 @@ static int beta_flag_fd(int fd, const char *name, int zero_off)
 //   why = N    what turned them off, the numbers of beta_exp_bad. 3 = two early ends without a report, which is also what a player
 //              leaves who closes the game twice on its first screens: the first start with them off that reaches the steady mark
 //              turns them on again, once
+//   left = 1   the picture moved until the PS menu came over the game, and that is how it stands: a start that ends so before the steady mark was closed
+//              by its player. It is no early end, and it does not take back one that was
 //   again = 1  that has been done; a start with them on that reaches the steady mark takes it off
 //   crash = S  the signature (beta_crash_sig: size + mtime, never 0) of the crash-<TITLE>.txt this file has already
 //              seen (the crash handler rewrites that file); 0 = there was none. Builds up to 6dfb10f8 stored the
@@ -4791,7 +4793,7 @@ static int beta_flag_fd(int fd, const char *name, int zero_off)
 #define BETA_EXP_TEXT_CAP (BETA_EXP_KEYS_CAP + 320)   // the whole state file
 #define BETA_EXP_STALL_TICKS 10   // seconds without a flip that count as a hang while something is on trial (render_mode.h, uncap_auto.h)
 #define BETA_EXP_HANG_TICKS 25    // and for the beta defaults: a level load takes 13 to 22 s (the 5 marks in 341 starts of 2026-12-24, all of them loads)
-typedef struct { int exp, run, steady, stall, early, off, why, again; long long crash_sec; char keys[BETA_EXP_KEYS_CAP]; } BetaExpState;
+typedef struct { int exp, run, steady, stall, early, off, why, again, left; long long crash_sec; char keys[BETA_EXP_KEYS_CAP]; } BetaExpState;
 static void beta_exp_parse(const char *t, BetaExpState *s)
 {
     memset(s, 0, sizeof(*s));
@@ -4816,6 +4818,7 @@ static void beta_exp_parse(const char *t, BetaExpState *s)
             else if (strncmp(t, "off = ", 6) == 0) { v = t + 6; dst = &s->off; }
             else if (strncmp(t, "why = ", 6) == 0) { v = t + 6; dst = &s->why; }
             else if (strncmp(t, "again = ", 8) == 0) { v = t + 8; dst = &s->again; }
+            else if (strncmp(t, "left = ", 7) == 0) { v = t + 7; dst = &s->left; }
             else if (strncmp(t, "crash = ", 8) == 0) v = t + 8;
             if (v) {
                 for (const char *q = v; q < e && *q >= '0' && *q <= '9' && x < 100000000000000000LL; q++) x = x * 10 + (*q - '0');
@@ -4848,20 +4851,21 @@ static int beta_exp_bad(const BetaExpState *s, long long crash_sig, long long cr
         return 1;
     if (!s->run) return 0;
     if (s->stall) return 2;
-    return !s->steady && s->early >= 1 ? 3 : 0;
+    return !s->steady && !s->left && s->early >= 1 ? 3 : 0;
 }
 // the early count of this start's state when beta_exp_bad said 0: one more after a start without the steady mark,
 // 0 after one that reached it
 static int beta_exp_early_next(const BetaExpState *s)
 {
     if (!s->exp || !s->run || s->steady) return 0;
+    if (s->left) return s->early;
     return s->early < 98 ? s->early + 1 : 99;
 }
 static int beta_exp_format(char *out, size_t cap, const BetaExpState *s, const char *title)
 {
     return snprintf(out, cap, "; VCFG beta experiments auto-heal for %s (deleted on a new version)\n"
-                    "exp = %d\nrun = %d\nsteady = %d\nstall = %d\nearly = %d\noff = %d\nwhy = %d\nagain = %d\ncrash = %lld\nkeys = %s\n",
-                    title, s->exp, s->run, s->steady, s->stall, s->early, s->off, s->why, s->again, s->crash_sec,
+                    "exp = %d\nrun = %d\nsteady = %d\nstall = %d\nearly = %d\noff = %d\nwhy = %d\nagain = %d\nleft = %d\ncrash = %lld\nkeys = %s\n",
+                    title, s->exp, s->run, s->steady, s->stall, s->early, s->off, s->why, s->again, s->left, s->crash_sec,
                     s->keys[0] ? s->keys : "none");
 }
 // a start with the beta defaults off reached the steady mark: 1 = they come back with the next start (s is that state now)
@@ -4887,7 +4891,7 @@ static int beta_watch_tick(BetaWatch *w, uint32_t seq)
         w->stall = 0;
         return 0;
     }
-    if (g_game_left) return -1;
+    if (g_game_left && w->idle < 3) return -1;   // a picture that had stood for 3 s before the menu came is counted on
     const int limit = w->limit ? w->limit : BETA_EXP_STALL_TICKS;
     if (w->idle < limit) w->idle++;
     if (w->idle < limit || w->stall) return -1;
@@ -5827,7 +5831,7 @@ static int xl_pool_lost(void) { return 0; }
 // when two starts IN A ROW did not arrive: an 'm' behind the digit says that the last one did not, frame 120 takes it off.
 // And state 2 has an end: two closed starts look like two dead ones, and it took frame generation from the title until the next
 // version (60 titles on players' consoles, 38 hours). The first start in it that runs (safe_offer) puts it back to 1, once: the 'a' says so, and only a
-// start that arrives takes it off. A game that really cannot start with it fails two more times and stays at 2.
+// start that runs with generated frames for 720 flips takes it off. A game that really cannot start with it fails two more times and stays at 2.
 static void safe_path(char *buf, size_t n, const char *ext) { snprintf(buf, n, LOG_DIR "/safe-%s.%s", g_title_id, ext); }
 enum { SAFE_M = 1, SAFE_A = 2 };
 static int g_safe_missed = 0;   // the letters behind the digit: SAFE_M 'm', SAFE_A 'a'
@@ -5858,8 +5862,13 @@ static void safe_state_write(int st)
 }
 static void safe_arrived(void)   // frame 120: the starts that did not arrive are no longer in a row
 {
-    if (!g_safe_missed) return;
-    g_safe_missed = 0;
+    if (!(g_safe_missed & SAFE_M)) return;
+    g_safe_missed &= ~SAFE_M;
+    safe_state_write(1);
+}
+static void safe_offer_done(void)   // INJECT_AFTER_FLIPS + 600 flips with frame generation: the start that was offered is good. Frame 120 says too little, the display is set up behind it
+{
+    if (g_safe_never || !(__atomic_fetch_and(&g_safe_missed, ~SAFE_A, __ATOMIC_ACQ_REL) & SAFE_A)) return;
     safe_state_write(1);
 }
 static void safe_offer(void)   // INJECT_AFTER_FLIPS + 600 flips of a start in state 2: the game runs, so the next start tries again (the crash counts have their own end)
@@ -5927,6 +5936,7 @@ static void oom_fg_off_expire(void)
     g_adapt_oom_safe_prev = 0;
     if (early) g_adapt_early_crashes = 1;
     if (prev > 0) {
+        if (early) g_safe_missed |= SAFE_A;   // offered again: safe_offer does not do it a second time
         safe_state_write(prev);
     } else {
         char sp[64];
@@ -6028,6 +6038,7 @@ static void beta_exp_heal(void)
     }
     g_beta_exp_off = g_bx.off > 0;
     g_bx.steady = 0;
+    g_bx.left = 0;
     g_bx.stall = 0;
     g_bx.early = early;
     if (g_beta_exp_off) {
@@ -6067,6 +6078,15 @@ static void beta_exp_heal(void)
               "kept (release defaults, flag files still decide)", g_title_id);
     }
 }
+// io thread, before the steady mark (pro_front_tick): the player has opened the PS menu over a game that moved, or is back. The flip thread writes the same file
+// at the steady mark: who comes second waits for its turn (the flip thread) or for the next look (this one).
+static int g_bx_file;
+static void beta_exp_left(int left)
+{
+    if (!g_bx_armed || g_bx.left == left || __atomic_load_n(&g_bx_steady, __ATOMIC_ACQUIRE) || __atomic_exchange_n(&g_bx_file, 1, __ATOMIC_ACQUIRE)) return;
+    if (!__atomic_load_n(&g_bx_steady, __ATOMIC_ACQUIRE)) { g_bx.left = left; beta_exp_write(); }
+    __atomic_store_n(&g_bx_file, 0, __ATOMIC_RELEASE);
+}
 // the steady mark (oom_adapt_flip, once per boot): the run marker stays (see the core), steady = 1 so a quit from here
 // on is not an early end; the flip watchdog (beta_exp_io_tick) takes the file over from here
 static void beta_exp_steady(void)
@@ -6076,10 +6096,13 @@ static void beta_exp_steady(void)
         if (beta_exp_lift(&g_bx) && beta_exp_write()) STAGE("beta experiments: this start runs well without them -> on again at the next start, once");
         return;
     }
+    while (__atomic_exchange_n(&g_bx_file, 1, __ATOMIC_ACQUIRE)) sceKernelUsleep(100);
     g_bx.steady = 1;
     g_bx.early = 0;
     g_bx.again = 0;
+    g_bx.left = 0;
     beta_exp_write();
+    __atomic_store_n(&g_bx_file, 0, __ATOMIC_RELEASE);
     __atomic_store_n(&g_bx_watch, 1, __ATOMIC_RELEASE);
     STAGE("beta experiments: %u flips -> steady, the run marker stays for the session, flip watchdog armed (%d s)",
           (unsigned)(INJECT_AFTER_FLIPS + 600), BETA_EXP_HANG_TICKS);
@@ -6104,7 +6127,11 @@ static void beta_exp_io_tick(uint64_t now, uint32_t flips)
 // once per boot from both flip counters: n = that counter after this flip
 static void oom_adapt_flip(uint32_t n)
 {
-    if (n == INJECT_AFTER_FLIPS + 600) safe_offer();   // before the next line, which ends the crash counts it asks for
+    static int asked;   // both counters may come here, and the second would find the crash counts ended
+    if (n == INJECT_AFTER_FLIPS + 600 && !__atomic_exchange_n(&asked, 1, __ATOMIC_ACQ_REL)) {
+        safe_offer();   // before the next line, which ends the crash counts it asks for
+        if (g_inject_on == 8 && g_mbuf_state == 1 && !g_fg_off && g_cfg.framegen) safe_offer_done();
+    }
     if (n == INJECT_AFTER_FLIPS + 600) oom_fg_off_expire();
     if (n == INJECT_AFTER_FLIPS + 600 && g_adapt_early_crashes == 1 && g_inject_on == 8 && g_cfg.framegen) {   // the start after it, with FG on: good
         char ep[96];
@@ -8795,7 +8822,7 @@ static void cc_read_cuts(void)
     g_cc_quiet = cc_file("quietlog");
     g_cls60 = cc_file("cls60");
     if (g_cls60) lg("cls60: on, classic pairs at 30 pause to see the game's own rate\n");
-    const int own60 = own60_read();
+    const int own60 = own60_known();
     if (own60) g_cls60 |= 8;
     lg("own60: %s\n", own60 > 0 ? "this game has run at 60 before, pairs at 30 are asked" : own60 ? "pairs at 30 are asked, nothing is known yet" : "this game makes no 60 by itself, it is not asked");
     lg("cpu cuts: monev=%d iolazy=%d nospin=%d tracelite=%d quietlog=%d (files " LOG_DIR "/<cut>_%s)\n",
@@ -11497,7 +11524,7 @@ static char pro_front_look(SmLook *l, uint64_t now)   // SM_*: what the mark has
     memset(&fs, 0, sizeof(fs));
     const int queued = l->still >= SM_STILL_US - SM_STEP_US && g_handle >= 0 && read_flip_status(g_handle, &fs) == 0 && (fs.flipPendingNum > 0 || fs.gcQueueNum > 0);
     // FULL RATE: a game that is left alone runs without us, and its good frames would never come: the end of such a start says nothing
-    return sm_look(l, now, g_flips + g_vo_submit_flips, g_vs.fg_hits, queued, full_state() == 1 ? SM_LEFT : start_front());
+    return sm_look(l, now, g_flips + g_vo_submit_flips, g_vs.fg_hits, queued, full_state() == 1 || native60_blocks_fg() ? SM_LEFT : start_front());
 }
 static void pro_front_note(uint64_t now)   // frame 120, then the io thread four times a second while a mark of this start is on the disk
 {
@@ -11511,7 +11538,7 @@ static void pro_front_note(uint64_t now)   // frame 120, then the io thread four
 #if VCFG_DEV_REMOTE
 static int g_mark_probe;   // LOG_DIR/mark_probe (dev): what a mark would say, in the log of any console
 #endif
-static void pro_front_tick(uint64_t now)
+static void game_left_tick(uint64_t now)   // in front of the io gate, as the watchdog that goes by it: a hang may hold the gate
 {
     static uint64_t next;
     if (now < next) return;
@@ -11521,6 +11548,18 @@ static void pro_front_tick(uint64_t now)
     const int left = flips == shown && start_front() == SM_LEFT;   // asked while the picture stands only
     shown = flips;
     if (left != g_game_left) { g_game_left = left; lg("the game is %s\n", left ? "behind the PS menu: a picture that stands still there is no hang" : "in front again"); }
+}
+static void own60_io(void);
+static void pro_front_tick(uint64_t now)
+{
+    static uint64_t next;
+    if (now < next) return;
+    next = now + 250000ull;
+    own60_io();
+    if (g_bx_armed && !g_bx_steady) {
+        static SmLook early;
+        beta_exp_left(pro_front_look(&early, now) == SM_LEFT);
+    }
 #if VCFG_DEV_REMOTE
     static SmLook look;
     static char was;
@@ -11556,6 +11595,7 @@ static void *io_thread(void *arg)
         IOP(0);
         g_cc_io_wakes++;
         busy = 0;
+        game_left_tick(sceKernelGetProcessTime());
         beta_exp_io_tick(sceKernelGetProcessTime(), g_flips + g_vo_submit_flips);   // BETAHEAL flip watchdog (before the gate)
         if (__atomic_exchange_n(&g_io_gate, 1u, __ATOMIC_ACQUIRE)) continue;
         if (g_lgq_r != g_lgq_w) { lg_drain(); busy = 1; }
@@ -13830,8 +13870,20 @@ static int own60_read(void)   // -1 nothing known
     sceKernelClose(fd);
     return k == 1 && c == '1' ? 1 : k == 1 && c == '0' ? 0 : -1;
 }
-static void own60_write(char c)
+// The answer is read once, and the io thread writes it: this runs on the game's flip thread.
+static int g_own60_known = -1;
+static int own60_known(void) { return g_own60_known = own60_read(); }
+static volatile char g_own60_put;
+static void own60_say(int yes)
 {
+    if (g_own60_known == yes) return;
+    g_own60_known = yes;
+    __atomic_store_n(&g_own60_put, yes ? '1' : '0', __ATOMIC_RELEASE);
+}
+static void own60_io(void)
+{
+    const char c = __atomic_exchange_n(&g_own60_put, 0, __ATOMIC_ACQ_REL);
+    if (!c) return;
     char p[96];
     snprintf(p, sizeof(p), LOG_DIR "/own60-%s", g_title_id);
     int fd = sceKernelOpen(p, 0x601 /*O_WRONLY|O_CREAT|O_TRUNC*/, 0666);
@@ -13839,23 +13891,29 @@ static void own60_write(char c)
     sceKernelWrite(fd, &c, 1);
     sceKernelClose(fd);
 }
-static int g_own60_looks, g_own60_asked, g_own60_left, g_own60_low;   // looks that brought nothing; the pause was ours; the game was left at 60 for it; windows under it since
+static int g_own60_looks, g_own60_asked, g_own60_left, g_own60_low;   // looks that brought nothing; a look is on its way; the game was left at 60; windows under it since
 static void own60_vain(void)
 {
     if (!(g_cls60 & 8) || ++g_own60_looks < OWN60_LOOKS) return;
     g_cls60 &= ~8;
-    if (own60_read() < 0) own60_write('0');   // seen at 60 before: in a menu then, the note stays
+    if (g_own60_known < 0) own60_say(0);   // seen at 60 before: in a menu then, the note stays
 }
-// The look may have met a menu: 60 there, 48 and 37 in play (CUSA13801, 29.12.2026), and fg60's own way back asks for 8 s under 40. A game that was left alone because of a look gets
+// The look may have met a menu: 60 there, 48 and 37 in play (CUSA13801, 29.12.2026), and fg60's own way back asks for 8 s under 40. A game that was left alone by a look or by fg60 gets
 // its pairs back after 3 s under 52. One second of it in a change of scene is none, and under 25 it loads.
+// A look ends in three ways: at 60 (g_detected_60fps), with the pairs back, or fg60 has taken it over and holds on as long as the game makes 53: the hold tells the last two.
 #define OWN60_LOW_WINS 6
 static void own60_watch(uint32_t cur_rfps, uint32_t n)
 {
-    if (g_own60_left && !g_detected_60fps) { g_own60_left = 0; own60_vain(); }
-    if (g_own60_asked && g_detected_60fps) { g_own60_left = 1; g_own60_asked = g_own60_low = 0; }
-    if (!g_own60_left || cur_rfps < 250u) return;
-    g_own60_low = cur_rfps < 520u ? g_own60_low + 1 : 0;
-    if (g_own60_low < OWN60_LOW_WINS || g_inject_on != 8 || g_mbuf_state != 1 || !g_cfg.framegen || g_fg_off || g_menu_open || hfr_allows_60fps_fg()) return;
+    const int plays = cur_rfps >= 250u && cur_rfps <= 750u && !g_menu_open && g_cfg.framegen && !g_fg_off && !hfr_allows_60fps_fg();
+    if (g_own60_asked && g_detected_60fps) g_own60_asked = 0;
+    else if (g_own60_asked && !(__atomic_load_n(&g_fg60_hold, __ATOMIC_ACQUIRE) & (1 | C60_HOLD_BIT))) {
+        g_own60_asked = 0;
+        if (plays) own60_vain();   // a loading, or a look that was cut short, says nothing
+    }
+    if (g_own60_left && !g_detected_60fps) { g_own60_left = g_own60_low = 0; own60_vain(); }
+    if (g_detected_60fps && g_fg60_left && !g_from60) g_own60_left = 1;   // from60.h has its own way back, and knows when the pairs cost too much
+    if (!g_own60_left || !plays || cur_rfps >= 520u) { if (cur_rfps >= 520u || !g_own60_left || hfr_allows_60fps_fg()) g_own60_low = 0; return; }
+    if (++g_own60_low < OWN60_LOW_WINS || g_inject_on != 8 || g_mbuf_state != 1) return;
     g_fg60_left = 0;
     g_late60_30_wins = 0;
     g_inert_reason[0] = 0;
@@ -13863,12 +13921,13 @@ static void own60_watch(uint32_t cur_rfps, uint32_t n)
     gv_start(1);
     lg("own60: the game fell to %u.%u fps by itself (flip %u) -> pairs again\n", cur_rfps / 10u, cur_rfps % 10u, n);
 }
-static void own60_note(uint32_t n)   // once a window; the game has been left at its 60 for 600 frames
+#define OWN60_NOTE_WINS 40   // 20 s at 60 without a break
+static void own60_note(void)   // once a window
 {
-    static int done;
-    if (done || n < INJECT_AFTER_FLIPS + 600 || !native60_blocks_fg() || __atomic_load_n(&g_osd_real_fps_x10, __ATOMIC_RELAXED) < 530u) return;
-    done = 1;
-    if (own60_read() != 1) own60_write('1');
+    static int wins;
+    const uint32_t r = __atomic_load_n(&g_osd_real_fps_x10, __ATOMIC_RELAXED);
+    wins = native60_blocks_fg() && r >= 530u && r <= 750u ? wins + 1 : 0;
+    if (wins == OWN60_NOTE_WINS) own60_say(1);
 }
 static int from60_on(void) { return g_from60 && !hfr_allows_60fps_fg(); }   // at 100 / 120 Hz a game of 60 has its pairs
 #define FR60_HOLD_BIT 32   // bit of g_fg60_hold
@@ -13931,7 +13990,7 @@ static void cls60_tick(double rfps, uint32_t cur_rfps, uint32_t n)
     static int last_rate;
     int rate = g_game_flip_rate, ask = rate >= 1 ? -1 : last_rate >= 1;   // 0 = 60 Hz, 1 = 30, 2 = 20
     last_rate = rate;
-    if (g_cls60_native && !g_detected_60fps) {   // the pairs are back and pace the game again
+    if (g_cls60_native && !native60_blocks_fg()) {   // the pairs are back and pace the game again, or came with 120 Hz
         g_cls60_native = 0;
         hz_sync_flip_rate_hw();
     }
@@ -13959,8 +14018,6 @@ static void cls60_tick(double rfps, uint32_t cur_rfps, uint32_t n)
             lg("cls60: game held >= 53 fps for 5 s (flip %u) -> native 60 (FG off)\n", n);
         }
     } else {
-        if (setup) g_own60_asked = 0;   // else fg60 has taken the look over
-        if (setup && cur_rfps >= 250u) own60_vain();   // a look into a loading scene or one cut short says nothing
         lg("cls60: game at %.1f fps of its own (flip %u) -> pairs again, next try in %u s at the earliest\n", rfps, n, s.wait / 2u);
     }
     __atomic_fetch_and(&g_fg60_hold, ~C60_HOLD_BIT, __ATOMIC_ACQ_REL);
@@ -14219,9 +14276,10 @@ static void tick(uint32_t n, uint32_t handle, uint32_t index, uint32_t mode)
         }
         g_fps_win_t = now;
         if (g_from60) from60_tick(sm_rfps, n);
+        else from60_mark(native60_blocks_fg());   // own60: a guard's mark must not stay behind a game that was left at 60
         if (g_cls60 && n > INJECT_AFTER_FLIPS) cls60_tick(rfps, cur_rfps, n);
         own60_watch(cur_rfps, n);
-        own60_note(n);
+        own60_note();
         g_fps_win_n = 0;
     }
 
