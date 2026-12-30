@@ -4,7 +4,7 @@
 A. pm4scan.c: the pixel shader says what a 2_10_10_10 target is. Both layouts of the channels; not without two roots, without the thirds, into another
    target, unpacked, or behind the end of the code; none of our own shaders is taken for one. In a frame's lists: normals of the G-buffer (also with that very shader), HDR
    colour with depth, one that writes the depth and a display buffer are none; objects drawn into it later belong to it. The search tells it
-   from a display buffer of the same format, pitch and size by the tile mode
+   from a display buffer of the same format, pitch and size by the tile mode, and from any other target of the kind by the shader of the draw
 B. the whole gv.c: nothing is offered before the canvas has its memory, nothing at all when there is none; the layout of the shader first, then the
    other; the T# hands sqv8 root x, root y, signs in this order; the address is that of the frame; proven, stored by its name, seeded in the next
    start (not before the memory is there); the search and the looks at odds: out. The fit speaks for the layout in use and proposes nothing
@@ -13,7 +13,7 @@ C. sqv8 on the host, through the T# gv.c makes: a camera's motion packed as the 
 D. canvas_live.h: without such a target the command list and its tables are word for word those of a canvas without the feature; with one there is one dispatch
    more, in front, and the T# of the canvas is 960x540 FLOAT
 E. recorded frames, when VCFG_ATLAS_DUMP names the folders of their .npz files (needs numpy): the look finds the target and nothing else, the search the same
-   address; the unpacked vectors take the picture before to the one shown
+   address, past another target of the kind; the unpacked vectors take the picture before to the one shown, in the order the fences of the frames give
 Broken copies of A, B and C fail."""
 import contextlib
 import importlib.util
@@ -114,11 +114,26 @@ int main(void)
         const int is = k == 0 || k == 1 || k == 7;
         OK(nsq() == (uint32_t)is && f.nuvq == (uint32_t)is); if (bad) { printf("frame %d: %u\n", k, nsq()); break; }
         if (is) { const pm4_uv_t *u = NULL; for (uint32_t i = 0; i < f.nuv; i++) if (f.uv[i].sq) u = &f.uv[i];
-            OK(u->base == VELT && u->sq == (k == 7 ? PM4_SQ_XY : PM4_SQ_YZ) && u->draws == 7u && !u->slot && !u->by_draw && u->w == 1920u && u->h == 1080u && u->d.tile == 14u && u->d.alloc_h == 1088u); }
+            OK(u->base == VELT && u->pc == (k == 7 ? vxy : vel) && u->sq == (k == 7 ? PM4_SQ_XY : PM4_SQ_YZ) && u->draws == 7u && !u->slot && !u->by_draw && u->w == 1920u && u->h == 1080u && u->d.tile == 14u && u->d.alloc_h == 1088u); }
         /* the search: a display buffer in front of it (the end of the frame before, in the list where it begins) has the same key but for the tile mode */
         const uint32_t end = at; at = end; tgt(0, DISPB, 9, 0, 10); draw(); tgt(0, VELT, 9, 0, 14);
         pm4_find_t q; memset(&q, 0, sizeof(q)); q.fmt = 9; q.pitch = 239; q.slice = 1920u * 1088u / 64u - 1u; q.readable = rda; q.clock = clk; q.tile1 = 15;
         OK(pm4_find_cb(&q, m + end, at - end) == 1 && q.base == VELT); q.have = 0; q.tile1 = 0; OK(pm4_find_cb(&q, m + end, at - end) == 1 && q.base == DISPB); q.have = 0; q.tile1 = 9; OK(!pm4_find_cb(&q, m + end, at - end));
+    }
+    /* another target of the kind in front of it, in colour 0 beside three more (CUSA33388): the shader of the draw tells, wherever it is set */
+    for (int k = 0; k < 7; k++) {
+        #define DECOY 0x2007bf0000ull
+        at = 0; vp(1920, 1080); depth(1, 1); mask(0xFFFFu); shp(mat);
+        for (int i = 0; i < 30; i++) { tgt(0, DECOY, 9, 0, 14); tgt(1, N_ALB, 6, 7, 14); nop(9); draw(); }
+        if (k == 1) shp(vel);                                  /* the shader first, then the target */
+        depth(1, 0); mask(0xFu); tgt(0, VELT, 9, 0, 14); if (k == 2) { shp(mat); draw(); }   /* cleared by another shader before */
+        if (k != 1) shp(k == 3 ? col : vel);
+        if (k == 4) { ctx(0x200, 0u); tgt(0, HDR, 9, 7, 14); draw(); tgt(0, VELT, 9, 0, 14); }   /* the same shader into another kind of target */
+        nop(20); if (k != 5) draw(); shp(mat); if (k == 6) { tgt(0, DECOY, 9, 0, 14); } draw();
+        pm4_find_t q; memset(&q, 0, sizeof(q)); q.fmt = 9; q.pitch = 239; q.slice = 1920u * 1088u / 64u - 1u; q.readable = rda; q.clock = clk; q.tile1 = 15; q.pc = vel;
+        const int got = pm4_find_cb(&q, m, at), want = k != 3 && k != 5;
+        OK(got == want && (!got || q.base == VELT));
+        if (got) { const uint32_t place = q.at; q.have = 0; q.dw = 0; q.skip = 0; q.pc = 0; OK(pm4_find_cb(&q, m, at) == 1 && q.base == DECOY && q.at < place); }
     }
     printf("%s\n", bad ? "FAIL" : "ok");
     return bad != 0;
@@ -133,20 +148,28 @@ A_BROKEN = [
     ("literals are read as code", "k += lit;\n            if (op == 0x3Fu)", "\n            if (op == 0x3Fu)"),
     ("the shader is not asked", "&& (!sq || (how = uv_sq(f)) != 0u)) {", "&& (!sq || (how = 1u) != 0u)) {"),
     ("beside others too", "f->nuvq < PM4_MAX_UVQ && n == 1 && !t[i].slot", "f->nuvq < PM4_MAX_UVQ"),
-    ("the tile mode is not looked at", "|| (k->tile1 && (k->reg[CB_ATTRIB] & 0x1Fu) + 1u != k->tile1)", ""),
+    ("the tile mode is not looked at", "&& (!k->tile1 || (k->reg[CB_ATTRIB] & 0x1Fu) + 1u == k->tile1)", ""),
+    ("the shader of the draw is not asked", "if (find_draw(PKT_OP(h)) && ((uint64_t)(k->ps[1] & 0xFFu) << 40 | (uint64_t)k->ps[0] << 8) == k->pc && find_is", "if (find_draw(PKT_OP(h)) && find_is"),
+    ("the write is the hit", "if (k->pc || !find_is(k, need)) continue;", "if (!find_is(k, need)) continue;"),
 ]
 
 B = tv.GV_MAIN[:tv.GV_MAIN.index("int main(")] + r"""
 #define VA 0x0a10000000ull
 #define NM UV_NAMEF(0u, 0u, 9u)
+#define PC0 0x203cb2eb00ull
+static uint64_t g_shp = PC0, g_shp_l = PC0;     // where the look sees the shader; where the lists bind it
+static uint32_t g_front = 60;
+static void x_draw(uint64_t pc) { xm[xn++] = 3u << 30 | 2u << 16 | 0x76u << 8; xm[xn++] = 8u; xm[xn++] = (uint32_t)(pc >> 8); xm[xn++] = (uint32_t)(pc >> 40); xm[xn++] = 3u << 30 | 1u << 16 | 0x2Du << 8; xm[xn++] = 3u; xm[xn++] = 2u; }
+// first: another target of the same kind in front, by another shader. same: by that very shader
+static int g_same;
 static void qlists(uint64_t vel, uint64_t first)
 {
     void *l[1]; uint32_t z[1];
-    xn = 0; l[0] = xm; for (int q = 0; q < 60; q++) x_nop(20);
+    xn = 0; l[0] = xm; for (uint32_t q = 0; q < g_front; q++) x_nop(20);
     for (int k = 0; k < 3; k++) {     // a display buffer, another target like it, the velocity
         const uint64_t b = k == 0 ? 0x2048ff0000ull : k == 1 ? first : vel;
         const uint32_t v[14] = { (uint32_t)(b >> 8), PITCH / 8u - 1u, PITCH * ROWS / 64u - 1u, 0, 9u << 2, k ? 14u : 10u };
-        if (b) x_ctx(0x318u, v, 14); x_nop(20);
+        if (b) { x_ctx(0x318u, v, 14); x_nop(20); x_draw(k == 2 || (k == 1 && g_same) ? g_shp_l : 0x209edf7600ull); }
     }
     z[0] = xn * 4u; vf_submit(1, l, z);
 }
@@ -157,13 +180,13 @@ static void qlook(uint64_t vel, uint32_t how, uint32_t draws, int over, int whol
     if (vel) {
         pm4_uv_t *u = &g_lf.uv[g_lf.nuv++]; g_lf.nuvq++;
         u->base = vel; u->size = (uint64_t)PITCH * ROWS * 4u; u->d.fmt = 9; u->d.pitch = PITCH; u->d.alloc_h = ROWS; u->d.tile = 14; u->w = 1742; u->h = 980; u->ncol = 1;
-        u->cb_pitch = PITCH / 8u - 1u; u->cb_slice = PITCH * ROWS / 64u - 1u; u->draws = 1; u->last = 30; u->sq = how; if (over) { u->by = vel; u->by_draw = 80; u->by_kind = 10; }
+        u->cb_pitch = PITCH / 8u - 1u; u->cb_slice = PITCH * ROWS / 64u - 1u; u->draws = 1; u->last = 30; u->sq = how; u->pc = g_shp; if (over) { u->by = vel; u->by_draw = 80; u->by_kind = 10; }
     }
     g_now += 100000u;
     vf_look(&g_lf, 1, g_vf.seq, whole);
     (void)vf_io(g_now);
 }
-static void qfresh(int mem) { fresh("CUSA00001\n"); memset(&g_sqv, 0, sizeof(g_sqv)); g_uv_fails = 0; memset(g_fv, 0, sizeof(g_fv)); g_fv_trial = -1; memset(&g_gvf, 0, sizeof(g_gvf)); memset(g_gvf_ord, 0, sizeof(g_gvf_ord)); g_gvf_addr = 0; g_gvf_box.full = 0; g_gvf_bk = 0; g_gvf_bk_gen = ~0u; if (mem) gv_packed_ready(mem); }
+static void qfresh(int mem) { g_shp = g_shp_l = PC0; g_same = 0; g_front = 60; fresh("CUSA00001\n"); memset(&g_sqv, 0, sizeof(g_sqv)); g_uv_fails = 0; memset(g_fv, 0, sizeof(g_fv)); g_fv_trial = -1; memset(&g_gvf, 0, sizeof(g_gvf)); memset(g_gvf_ord, 0, sizeof(g_gvf_ord)); g_gvf_addr = 0; g_gvf_box.full = 0; g_gvf_bk = 0; g_gvf_bk_gen = ~0u; if (mem) gv_packed_ready(mem); }
 static int in_mvc(uint64_t a) { for (int k = 0; k < g_mvc_n; k++) if (g_mvc[k].base == a) return 1; return 0; }
 static void goods40(void) { for (int i = 0; i < 40; i++) { (void)gv_mvfg_trusted(V.gen); gv_mvfg_good(); } }
 static uint32_t g_rs = 1;
@@ -228,13 +251,29 @@ int main(int argc, char **argv)
       gvc_ent_parse("mv 0a10000000 fmt 9 num 0 w 1742 h 980 pitch 1792 alloch 1024 tile 14 score 40 src CB dec 960:-540:0:0 dn sq-xy weak 1", 0, &e); ASSERT(!e.ok);
       gvc_ent_parse("mv e0000090000 fmt 9 num 0 w 1742 h 980 pitch 1792 alloch 1024 tile 14 score 40 src CB dec 960:-540:0:0 dn uv weak 1", 0, &e); ASSERT(!e.ok);
       gvc_ent_parse("mv e0000090000 fmt 9 num 7 w 1742 h 980 pitch 1792 alloch 1024 tile 14 score 40 src CB dec 960:-540:0:0 dn sq-xy weak 1", 0, &e); ASSERT(!e.ok); }
-    // another target of that kind is set first in every frame: twice at odds with the look, and it is out, also when it was in use
-    qfresh(1); scene(0); qlook(VA, PM4_SQ_YZ, 230, 0, 1); ASSERT(V.ok);
+    // another target of that kind stands first in every frame (CUSA33388): it is never handed out
+    qfresh(1); scene(0); qlook(VA, PM4_SQ_YZ, 230, 0, 1); ASSERT(V.ok && g_vf.k.pc == PC0);
+    for (int i = 0; i < 60; i++) { g_front = 60u + (uint32_t)(i * 13 % 400); qlists(VA, 0x0a30000000ull); ASSERT(target(&a, t, d) && a == VA); gv_frame_end(); if (i % 6 == 5) { qlook(VA, PM4_SQ_YZ, 230, 0, 1); ASSERT(V.ok && !g_sqv.other); } }
+    // the level is another one and its shader lies elsewhere: no address, no wrong one, looks two seconds apart until one says where; the target stays
+    { const uint32_t gen = V.gen; goods40(); ASSERT(gv_mvfg_trusted(gen)); ASSERT(vf_io(g_now) == VF_WATCH); g_shp_l = 0x2040000000ull;
+      for (int i = 0; i < 31; i++) { qlists(VA, 0x0a30000000ull); ASSERT(!target(&a, t, d)); gv_frame_end(); }
+      ASSERT(vf_io(g_now) == 2000000u); g_shp = g_shp_l; qlook(VA, PM4_SQ_YZ, 230, 0, 1); ASSERT(log_seen("the search goes on with that one"));
+      qlists(VA, 0x0a30000000ull); ASSERT(target(&a, t, d) && a == VA); gv_frame_end(); ASSERT(vf_io(g_now) == VF_WATCH && V.gen == gen && gv_mvfg_trusted(gen));
+      // a film without the pass: the looks that come sooner do not end it, and they do not go on for ever
+      for (int i = 0; i < 40; i++) { qlists(0, 0); gv_frame_end(); }
+      for (int i = 0; i < 9; i++) { ASSERT(vf_io(g_now) == 2000000u); g_now += 2000000u; qlook(0, 0, 230, 0, 1); ASSERT(V.ok && V.gen == gen); } g_now += 2000000u; qlook(0, 0, 230, 0, 1); ASSERT(vf_io(g_now) == VF_LOOK && V.gen == gen); }
+    // a record is not seeded before a look has named the shader: the search would have nothing to go by
+    qfresh(1); scene(0); qlook(VA, PM4_SQ_YZ, 230, 0, 1); goods(); goods40(); idle(); { static char first[1024]; snprintf(first, sizeof(first), "%s", text_of(GMAIN)); strcpy(g_keep_p[0], GMAIN); strcpy(g_keep_t[0], first); qfresh(1); memset(g_keep_p, 0, sizeof(g_keep_p)); }
+    idle(); ASSERT(GC.v.ok && !V.ok && vf_io(g_now) == 2000000u); qlook(VA, PM4_SQ_YZ, 230, 0, 1); ASSERT(V.ok && V.seeded); qlists(VA, 0x0a30000000ull); ASSERT(target(&a, t, d) && a == VA); gv_frame_end();
+    // two targets by that very shader: twice at odds with the look, and it is out; once both agree again, twice, it is back
+    qfresh(1); scene(0); qlook(VA, PM4_SQ_YZ, 230, 0, 1); ASSERT(V.ok); g_same = 1;
     qlists(VA, 0); gv_frame_end(); qlook(VA, PM4_SQ_YZ, 230, 0, 1); ASSERT(V.ok && !g_sqv.other);
-    for (int i = 0; i < 2; i++) { ASSERT(V.ok); qlists(VA, 0x2047000000ull); gv_frame_end(); qlook(VA, PM4_SQ_YZ, 230, 0, 1); }
-    ASSERT(!V.ok && g_sqv.out && !in_mvc(NM)); qlook(VA, PM4_SQ_YZ, 230, 0, 1); ASSERT(!V.ok);
-    // gone from three looks: dropped
-    qfresh(1); scene(0); qlook(VA, PM4_SQ_YZ, 230, 0, 1); ASSERT(V.ok); for (int i = 0; i < 3; i++) { ASSERT(V.ok); qlook(0, 0, 230, 0, 1); } ASSERT(!V.ok && log_seen("was in none of the last three looks"));
+    for (int i = 0; i < 2; i++) { ASSERT(V.ok); qlists(VA, 0x0a30000000ull); gv_frame_end(); qlook(VA, PM4_SQ_YZ, 230, 0, 1); }
+    ASSERT(!V.ok && g_sqv.out && !in_mvc(NM)); for (int i = 0; i < 4; i++) { qlists(VA, 0x0a30000000ull); gv_frame_end(); qlook(VA, PM4_SQ_YZ, 230, 0, 1); ASSERT(!V.ok && g_vf.on); }
+    g_same = 0; qlists(VA, 0x0a30000000ull); gv_frame_end(); qlook(VA, PM4_SQ_YZ, 230, 0, 1); ASSERT(!V.ok);
+    qlists(VA, 0x0a30000000ull); gv_frame_end(); qlook(VA, PM4_SQ_YZ, 230, 0, 1); ASSERT(V.ok && V.addr == NM && !g_sqv.out && log_seen("agree again"));
+    // gone from three looks a while apart: dropped
+    qfresh(1); scene(0); qlook(VA, PM4_SQ_YZ, 230, 0, 1); ASSERT(V.ok); for (int i = 0; i < 3; i++) { ASSERT(V.ok); g_now += 16000000u; qlook(0, 0, 230, 0, 1); } ASSERT(!V.ok && log_seen("was in none of the last three looks"));
     printf("all checks passed\n");
     return 0;
 }
@@ -243,10 +282,13 @@ int main(int argc, char **argv)
 GV_BROKEN = [
     ("velfind.h", "offered without the memory", "if (g_sqv.ready > 0) { uv_candidate(u, f->draws); return; }", "{ uv_candidate(u, f->draws); return; }"),
     ("velfind.h", "the search is not compared", "if (b && whole) g_sqv.other = b == u->base ? 0u : g_sqv.other + 1u;", ""),
-    ("velfind.h", "any tile mode", "V.d.fmt == 9u ? V.d.tile + 1u : 0u);", "0u);"),
+    ("velfind.h", "any tile mode", "V.d.fmt == 9u ? V.d.tile + 1u : 0u, V.d.fmt == 9u ? g_sqv.pc : 0u);", "0u, V.d.fmt == 9u ? g_sqv.pc : 0u);"),
+    ("velfind.h", "any shader", "V.d.fmt == 9u ? V.d.tile + 1u : 0u, V.d.fmt == 9u ? g_sqv.pc : 0u);", "V.d.fmt == 9u ? V.d.tile + 1u : 0u, 0u);"),
+    ("velfind.h", "the shader of the first look stays", "g_sqv.pc = u->pc; g_sqv.other = 0;", "if (!g_sqv.pc) g_sqv.pc = u->pc;"),
+    ("velfind.h", "out for good", "if (g_sqv.agree < 2u) return;", "return;"),
     ("gv.c", "one layout for both", "(strcmp(dec->name, \"sq-xy\") != 0 ? 5u | 6u << 3 : 4u | 5u << 3)", "(5u | 6u << 3)"),
     ("gv.c", "the shader's layout is not heard", "if (c->d.fmt == 9u) sq_order(h, nh);", ""),
-    ("gv.c", "seeded without the memory", "(GC.v.fmt != 9u || g_sqv.ready > 0) &&", ""),
+    ("gv.c", "seeded without the memory", "(GC.v.fmt != 9u || (g_sqv.ready > 0 && g_sqv.pc && !g_sqv.out)) &&", ""),
     ("gv.c", "the points of the other layout stay", "!strcmp(V.dec.name, \"sq-xy\") ? 0x92u : 0x91u;", "0x91u;"),
 ]
 
@@ -467,7 +509,7 @@ def build_c(name: str, edit=None) -> pathlib.Path:
 
 
 REC = r"""
-static uint64_t pg[8192]; static uint8_t *data; static uint32_t npg;
+static uint64_t pg[24576]; static uint8_t *data; static uint32_t npg;
 @MAP@
 static int has(uint64_t p) { uint32_t a = 0, b = npg; while (a < b) { const uint32_t c = (a + b) / 2u; if (pg[c] < p) a = c + 1u; else b = c; } return a < npg && pg[a] == p; }
 static int rrd(const void *p, size_t n, void *u) { (void)u; if (!n) return 1; for (uint64_t q = (uint64_t)(uintptr_t)p >> 14; q <= ((uint64_t)(uintptr_t)p + n - 1u) >> 14; q++) if (!has(q)) return 0; return 1; }
@@ -475,7 +517,7 @@ int main(int argc, char **argv)     /* lists (address, dwords), then the pages w
 {
     static uint8_t b[16384]; uint64_t hd[2], l[64][2]; static pm4_frame_t f;
     FILE *h = fopen(argv[1], "rb");
-    if (!h || fread(hd, 8, 2, h) != 2 || hd[0] > 64u || hd[1] > 8192u || fread(l, 16, hd[0], h) != hd[0]) return 1;
+    if (!h || fread(hd, 8, 2, h) != 2 || hd[0] > 64u || hd[1] > 24576u || fread(l, 16, hd[0], h) != hd[0]) return 1;
     npg = (uint32_t)hd[1]; if (fread(pg, 8, npg, h) != npg) return 1;
     for (uint32_t i = 0; i < npg; i++) if ((!i || pg[i - 1] >> 2 != pg[i] >> 2) && !map_at(pg[i] >> 2 << 16, 65536)) { printf("no room at %llx\n", (unsigned long long)pg[i] << 14); return 2; }
     for (uint32_t i = 0; i < npg; i++) { if (fread(b, 1, 16384, h) != 16384) return 1; memcpy((void *)(uintptr_t)(pg[i] << 14), b, 16384); }
@@ -484,11 +526,23 @@ int main(int argc, char **argv)     /* lists (address, dwords), then the pages w
     pm4_frame_begin(&f); pm4_call_begin(&f);
     for (uint64_t i = 0; i < hd[0]; i++) { pm4_walk_entry(&f, (const uint32_t *)(uintptr_t)l[i][0], (uint32_t)l[i][1], (int32_t)i); f.abort = 0; }
     printf("%u draws\n", f.draws);
+    for (uint32_t i = 0; i < f.nuv; i++) if (f.uv[i].sq) printf("PS %llx\n", (unsigned long long)f.uv[i].pc);
     for (uint32_t i = 0; i < f.nuv; i++) {
         const pm4_uv_t *u = &f.uv[i]; if (!u->sq) continue;
-        pm4_find_t k; memset(&k, 0, sizeof(k)); k.fmt = 9; k.pitch = u->cb_pitch; k.slice = u->cb_slice; k.tile1 = u->d.tile + 1u; k.readable = rrd;
+        pm4_find_t k; memset(&k, 0, sizeof(k)); k.fmt = 9; k.pitch = u->cb_pitch; k.slice = u->cb_slice; k.tile1 = u->d.tile + 1u; k.pc = u->pc; k.readable = rrd;
         int got = 0; for (uint64_t q = 0; q < hd[0] && !got; q++) { k.have = 0; got = pm4_find_cb(&k, (const uint32_t *)(uintptr_t)l[q][0], (uint32_t)l[q][1]); }
         printf("VEL %llx %s %u %u %u %u %u %u %s %llx\n", (unsigned long long)u->base, u->sq == PM4_SQ_XY ? "xy" : "yz", u->w, u->h, u->d.pitch, u->d.alloc_h, u->d.tile, u->draws, u->by_draw ? "over" : "whole", (unsigned long long)(got ? k.base : 0));
+        /* every place of the recorded command memory where colour 0 is set to a target of this key: from there on the search finds the velocity or nothing */
+        uint32_t own = 0, hit = 0, other = 0, wrong = 0, bare = 0;
+        for (uint32_t i = 0; i < npg; i++) for (const uint32_t *p = (const uint32_t *)(uintptr_t)(pg[i] << 14), *e = p + 4096 - 16; p < e; p++) {
+            if (p[0] != 0xC00E6900u || (p[1] & 0xFFFFu) != 0x318u || (p[6] >> 2 & 31u) != 9u || (p[6] >> 8 & 7u) || ((p[3] ^ u->cb_pitch) & 0x7FFu) || ((p[4] ^ u->cb_slice) & 0x3FFFFFu) || (p[7] & 31u) != u->d.tile) continue;
+            uint32_t j = i; while (j + 1u < npg && pg[j + 1u] == pg[j] + 1u && j - i < 3u) j++;
+            const uint64_t b = (uint64_t)p[2] << 8; const uint32_t n = (uint32_t)((const uint32_t *)(uintptr_t)((pg[j] + 1u) << 14) - p);
+            k.have = 0; k.dw = 0; const int g = pm4_find_cb(&k, p, n); wrong += g && k.base != u->base;
+            if (b == u->base) { own++; hit += g && k.dw < 400u; } else other++;
+            k.pc = 0; k.have = 0; bare += pm4_find_cb(&k, p, n) && k.base != u->base; k.pc = u->pc;
+        }
+        printf("MEM %u %u %u %u %u\n", own, hit, other, wrong, bare);
     }
     return 0;
 }
@@ -509,6 +563,36 @@ def detile(np, raw, w, h, pitch, tile):
     return raw[o >> 2]
 
 
+def shown_order(np, z, bufs):
+    """the display buffers in the order of the frames: every frame ends with a fence whose value counts them, behind the pass that draws the buffer"""
+    import collections
+    o = np.argsort(z["pages"])
+    pages, data = z["pages"][o], z["data"].reshape(-1, 16384)[o]
+    fence, drawn = [], []
+    for run in np.split(np.arange(len(pages)), np.nonzero(np.diff(pages) != 1)[0] + 1):
+        w, a = data[run].reshape(-1).view("<u4"), int(pages[run[0]]) << 14
+        for k in np.nonzero((w[:-8] == 0xC0044700) & ((w[1:-7] & 0xFFFF) == 0x504) & (w[3:-5] >> 29 == 1) & (w[5:-3] == 0))[0]:
+            fence.append((a + 4 * int(k), int(w[k + 2]) | (int(w[k + 3]) & 0xFFFF) << 32, int(w[k + 4])))
+        for k in np.nonzero((w[:-16] == 0xC00E6900) & ((w[1:-15] & 0xFFFF) == 0x318))[0]:
+            if int(w[k + 2]) << 8 in bufs:
+                drawn.append((a + 4 * int(k), int(w[k + 2]) << 8))
+    seen = collections.defaultdict(set)
+    for _, a, v in fence:
+        seen[a].add(v)
+    if not seen or len(bufs) != 3:
+        return []
+    label = max(seen, key=lambda a: len(seen[a]))
+    votes = collections.defaultdict(collections.Counter)
+    for at, a, v in fence:
+        before = [b for p, b in drawn if 0 < at - p < 0x3000]
+        if a == label and before:
+            votes[before[-1]][v % 3] += 1
+    first = {b: c.most_common(1)[0] for b, c in votes.items()}
+    if sorted(n for n, _ in first.values()) != [0, 1, 2] or any(c * 2 <= sum(votes[b].values()) for b, (_, c) in first.items()):
+        return []
+    return sorted(first, key=lambda b: first[b][0])
+
+
 def recorded(shader: pathlib.Path) -> bool:
     where = os.environ.get("VCFG_ATLAS_DUMP", "")
     try:
@@ -522,6 +606,7 @@ def recorded(shader: pathlib.Path) -> bool:
     import test_velfloat as vt
     mp = vt.REC[vt.REC.index("#ifdef _WIN32"):vt.REC.index("#endif") + 6]
     exe, ok = build_a("rec", tv.C[:tv.C.index("static pm4_find_t key(void)")] + REC.replace("@MAP@", mp)), True
+    shader_page = {}   # by folder: the page of the shader, for a record made behind it in the same run that left it out
     for fn in files:
         z = np.load(fn)
         r = json.loads(str(z["meta"]))["result"] if "meta" in z.files else {}
@@ -533,6 +618,12 @@ def recorded(shader: pathlib.Path) -> bool:
         o = o[(z["pages"][o] < 1 << 29) & (z["pages"][o] >= 1 << 10)]
         pages, data = z["pages"][o], z["data"].reshape(-1, 16384)
         lists = [s for s in r["subs"] if s[1]]
+        lent = shader_page.get(fn.parent)
+        if lent and lent[0] not in set(pages.tolist()):
+            k = int(np.searchsorted(pages, lent[0]))
+            pages, data, o = np.insert(pages, k, lent[0]), np.concatenate([data, lent[1][None]]), np.insert(o, k, len(data))
+        else:
+            lent = None
         f = OUT / f"{fn.stem}.bin"
         with open(f, "wb") as h:
             np.array([len(lists), len(o)], "<u8").tofile(h)
@@ -543,6 +634,16 @@ def recorded(shader: pathlib.Path) -> bool:
         f.unlink()
         vel = re.findall(r"^VEL (\w+) (\w+) (\d+) (\d+) (\d+) (\d+) (\d+) (\d+) (\w+) (\w+)$", p.stdout, flags=re.M)
         print(f"E {fn.parent.name} {fn.stem}: {p.stdout.splitlines()[0] if p.stdout else 'not read'}, {len(vel)} of the kind {vel}")
+        mm = re.search(r"^MEM (\d+) (\d+) (\d+) (\d+) (\d+)$", p.stdout, flags=re.M)
+        if mm:
+            own, hit, other, wrong, bare = map(int, mm.groups())
+            print(f"  its command memory: {own} settings of colour 0 to it, the search finds it from {hit}; {other} to another target of the same key, taken {wrong} times (without the shader {bare})")
+            ok &= hit * 10 >= own * 8 and not wrong and bare == other
+        for q in re.findall(r"^PS (\w+)$", p.stdout, flags=re.M):
+            if lent:
+                print("  the page of the pixel shader is that of the record before")
+            n = int(q, 16) >> 14
+            shader_page[fn.parent] = n, data[o[int(np.searchsorted(pages, n))]].copy()
         if p.returncode:
             ok = False
             continue
@@ -582,21 +683,25 @@ def recorded(shader: pathlib.Path) -> bool:
         print(f"  {how}, unpacked against the formula: off by at most {e:.3f} px; motion median {np.median(np.hypot(*np.moveaxis(d, -1, 0))):.2f} px, 99 % {np.percentile(np.hypot(*np.moveaxis(d, -1, 0)), 99):.2f} px")
         ok &= e < .5
         pics = {t[0]: t for pair in more.get("pics") or r.get("pics") or [] for t in pair if t[1:5] == [9, 0, 1920, 1080] and t[6] == 10}
-        grey = {a: (surface(a, 1920, 1080, t[5], 1088, 10)[0] >> 10 & 1023).astype(np.float32) / 1023 for a, t in pics.items()}
+        grey = {a: np.log2(np.maximum((surface(a, 1920, 1080, t[5], 1088, 10)[0] >> 10 & 1023) / 1023., 2. ** -10)).astype(np.float32) for a, t in pics.items()}
+        order = shown_order(np, z, sorted(grey))
+        if len(order) != 3 or np.median(np.hypot(*np.moveaxis(d, -1, 0))) < 1:
+            print("  the display buffers: " + ("hardly any motion" if len(order) == 3 else "which one comes after which is not in the record"))
+            continue
+        # The fence at the end of a frame says which buffer follows which. Three buffers hold three frames in a row: two of the steps go one frame on, the third leads
+        # from the newest one back to the oldest, twice as far the other way
         y, x = np.mgrid[0:540, 0:960] * 2 + 1
-        best = None
-        for new, old in ((n, o) for n in grey for o in grey if n != o):   # which of the display buffers was shown before which is not in the record
+        steps = []
+        for k in range(3):
+            old, new = order[k], order[(k + 1) % 3]
             err = {}
-            for name, sx, sy in (("none", 0, 0), ("both", 1, 1), ("x turned", -1, 1), ("y turned", 1, -1), ("both turned", -1, -1)):
-                px, py = x + np.rint(sx * d[..., 0]).astype(int), y + np.rint(sy * d[..., 1]).astype(int)
+            for by in (-2, -1, 0, 1, 2):
+                px, py = x + np.rint(by * d[..., 0]).astype(int), y + np.rint(by * d[..., 1]).astype(int)
                 m = (px >= 0) & (px < 1920) & (py >= 0) & (py < 1080)
-                err[name] = float(np.abs(grey[new][y, x] - grey[old][py.clip(0, 1079), px.clip(0, 1919)])[m].mean())
-            if not best or err["both"] * best[0]["none"] < best[0]["both"] * err["none"]:
-                best = err, new, old
-        if best:
-            err = best[0]
-            print(f"  display buffer {best[2]:x} moved to {best[1]:x}, green: " + ", ".join(f"{k} {a:.4f}" for k, a in err.items()))
-            ok &= err["both"] < .6 * err["none"] and err["both"] == min(err.values())
+                err[by] = float(np.abs(grey[new][y, x] - grey[old][py.clip(0, 1079), px.clip(0, 1919)])[m].mean())
+            steps.append(1 if min(err[1], err[2]) < min(err[-1], err[-2]) else -1)
+            print(f"  {old:x}, a frame later {new:x}: " + ", ".join(f"{by:+d} x v {e:.3f}" for by, e in err.items()))
+        ok &= sorted(steps) == [-1, 1, 1]
     return ok
 
 

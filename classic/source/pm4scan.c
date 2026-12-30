@@ -813,7 +813,7 @@ static void uv_draw(pm4_frame_t *f, const tgt_t *t, int n, int zon)
             const uint32_t *cb = f->ctx + CTX_CB_COLOR0_BASE + CB_STRIDE * t[i].slot;
             memset(u, 0, sizeof(*u));
             u->base = t[i].base; u->size = t[i].size; u->d = t[i].d; u->w = t[i].w; u->h = t[i].h; u->slot = t[i].slot; u->ncol = (uint32_t)ncb;
-            u->sq = how; u->cb_pitch = cb[CB_PITCH]; u->cb_slice = cb[CB_SLICE]; u->entry = (uint32_t)f->cur_entry; u->dw = f->dwords;
+            u->sq = how; u->pc = how ? f->sq_pc : 0u; u->cb_pitch = cb[CB_PITCH]; u->cb_slice = cb[CB_SLICE]; u->entry = (uint32_t)f->cur_entry; u->dw = f->dwords;
         }
         const int me = in && j < f->nuv ? (int)j : -1;
         if (me >= 0) { pm4_uv_t *u = &f->uv[me]; u->draws++; u->last = f->draws; u->by_draw = 0; }
@@ -2521,6 +2521,19 @@ int pm4_defer_walk(pm4_frame_t *f, pm4_defer_t *q)
     return f->abort;
 }
 
+static int find_draw(uint32_t op)
+{
+    switch (op) {
+    case OP_DRAW_INDIRECT: case OP_DRAW_INDEX_INDIRECT: case OP_DRAW_INDEX_2: case OP_DRAW_INDIRECT_MULTI: case OP_DRAW_INDEX_AUTO: case OP_DRAW_INDEX_IMMD: case OP_DRAW_INDEX_MULTI_AUTO:
+    case OP_DRAW_INDEX_OFFSET_2: case OP_DRAW_INDEX_INDIRECT_MULTI: case OP_DRAW_INDIRECT_COUNT_MULTI: case OP_DRAW_INDEX_INDIRECT_COUNT_MULTI: return 1;
+    default: return 0;
+    }
+}
+static int find_is(const pm4_find_t *k, uint32_t need)   // the slot holds the target of the key
+{
+    return (k->have & need) == need && k->reg[CB_BASE] && ((k->reg[CB_INFO] >> 2) & 0x1Fu) == k->fmt && ((k->reg[CB_INFO] >> 8) & 7u) == k->num && !((k->reg[CB_PITCH] ^ k->pitch) & 0x7FFu) &&
+           !((k->reg[CB_SLICE] ^ k->slice) & 0x3FFFFFu) && (!k->tile1 || (k->reg[CB_ATTRIB] & 0x1Fu) + 1u == k->tile1);   // the other bits are those of the FMASK
+}
 int pm4_find_cb(pm4_find_t *k, const uint32_t *dcb, uint32_t ndw)
 {
     struct { const uint32_t *p, *end; } st[4];
@@ -2566,10 +2579,20 @@ int pm4_find_cb(pm4_find_t *k, const uint32_t *dcb, uint32_t ndw)
                 k->base = (uint64_t)b << 8; k->at = FIND_AT();
                 return 1;
             }
-            if (!k->reg[CB_BASE] || ((k->reg[CB_INFO] >> 2) & 0x1Fu) != k->fmt || ((k->reg[CB_INFO] >> 8) & 7u) != k->num ||
-                ((k->reg[CB_PITCH] ^ k->pitch) & 0x7FFu) || ((k->reg[CB_SLICE] ^ k->slice) & 0x3FFFFFu) || (k->tile1 && (k->reg[CB_ATTRIB] & 0x1Fu) + 1u != k->tile1)) continue;   // the other bits are those of the FMASK
+            if (k->pc || !find_is(k, need)) continue;
             k->base = (uint64_t)k->reg[CB_BASE] << 8; k->at = FIND_AT();
             return 1;
+        }
+        if (k->pc) {   // another target of the same kind may come first in the frame: the shader of the draw tells them apart
+            if (PKT_OP(h) == OP_SET_SH_REG && n > 2u) {
+                const uint32_t r = p[1] & 0xFFFFu, e = r + n - 2u;
+                for (uint32_t i = 0; i < 2u; i++) if (SH_PGM_LO_PS + i >= r && SH_PGM_LO_PS + i < e) { k->ps[i] = p[2u + SH_PGM_LO_PS + i - r]; k->have |= 0x100u << i; }
+                continue;
+            }
+            if (find_draw(PKT_OP(h)) && ((uint64_t)(k->ps[1] & 0xFFu) << 40 | (uint64_t)k->ps[0] << 8) == k->pc && find_is(k, need | 0x300u)) {
+                k->base = (uint64_t)k->reg[CB_BASE] << 8; k->at = FIND_AT();
+                return 1;
+            }
         }
         if (PKT_OP(h) == OP_INDIRECT_BUFFER && n >= 4u) {
             const uint64_t a = (uint64_t)(p[1] & ~3u) | ((uint64_t)(p[2] & 0xFFFFu) << 32);

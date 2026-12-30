@@ -1000,7 +1000,7 @@ static int g_gv_neo = 0, g_probe = 0, g_armed = 0, g_probe_diag = 0;
 static int g_zfg = 0, g_mvfg = 0, g_gvwide_fg = 0, g_mvsearch = 0, g_gvscan = 0;
 static int g_mvw_gaveup = 0, g_sum_found_req = 0, g_gvc_vscore = 0, g_gvc_vtok = 0, g_uv_gone = 0;
 static void (*g_zv_start)(const pm4_desc_t *, uint32_t, uint32_t); static int zv_name(const pm4_desc_t *d, uint32_t w, uint32_t h) { return 0; } static int zv_stored(void) { return 0; }
-static struct { volatile int want, ready; } g_sqv;   // velfind.h, 2_10_10_10
+static struct { volatile int want, ready; int out; uint64_t pc; } g_sqv;   // velfind.h, 2_10_10_10
 #define VEL_FMT(f) "16_16"
 static int g_sum_said = 0;                 // night line (logfix): gv_io_tick / gvs gates
 static volatile uint32_t g_verdict_req = 0;

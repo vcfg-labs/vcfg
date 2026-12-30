@@ -21,7 +21,9 @@
 // over the whole screen from the depth and two cameras, then by whatever moves. Colour, normals and display buffers have that format too, so the look reads the
 // pixel shader (pm4_sq_shader): two roots and an alpha of thirds, colour 0 alone, with the scene's depth. Without that word no such target is ever a candidate,
 // and no other title has one. It goes by its name like an integer one, also if it lies still; the key has the tile mode, which the display buffers
-// do not share. The search has to find what the looks find, twice another one and it is out for this start (sq_look). Lines: VELSQRT.
+// do not share, and the address of that shader: another target of the kind stood first in the frames of CUSA33388, in colour 0 beside three more. Every look says the
+// shader anew, and while the search finds nothing the looks come sooner. If it finds another one than the looks twice, the target is out until they agree again,
+// twice in a row (sq_look). Lines: VELSQRT.
 // Lines: VELUINT (the looks) and VELFIND (the search in every frame); dev builds look and search whether anything uses it or not.
 #pragma once
 #ifndef VF_SAY
@@ -49,6 +51,7 @@ static struct {
     pm4_find_t k, kz;
     mcache_t mc;
     uint32_t at, full;                                // the list it was in; frames that lost a list
+    uint32_t gone;                                    // frames in a row in which it was not found
     uint32_t nohit, pos, zat, zpos;                          // and how far into it; the same of the depth target
     uint64_t znow; uint32_t zfound, zlost;            // the depth target of this frame, 0 = not found; frames with and without it, since the last line
     uint32_t tn, tmoved; uint64_t tlast;              // the trial of a FLOAT target: frames, how often it lay elsewhere than in the frame before
@@ -162,6 +165,7 @@ static void vf_frame_end(void)
         g_vf.moved += b && was && was != b;
         if (b) { g_vf.tn++; g_vf.tmoved += g_vf.tlast && g_vf.tlast != b; g_vf.tlast = b; }
         if (g_vf.zon) { if (g_vf.znow && !g_vf.lost) g_vf.zfound++; else g_vf.zlost++; }
+        g_vf.gone = b ? 0u : g_vf.gone + 1u;
         vf_note(b);
         g_vf.base[(g_vf.seq + 1u) % VF_RING] = b;
         g_vf.zbase[(g_vf.seq + 1u) % VF_RING] = g_vf.zon && !g_vf.lost ? g_vf.znow : 0u;
@@ -171,14 +175,14 @@ static void vf_frame_end(void)
     __atomic_store_n(&g_vf.lock, 0u, __ATOMIC_RELEASE);
 }
 // io thread: the write to look for from now on; the registers are those the game sets (low bits: pitch / 8 - 1, pitch * rows / 64 - 1)
-static void vf_key(uint32_t slot, uint32_t num, uint32_t fmt, uint32_t pitch, uint32_t slice, uint32_t tile1)   // tile1: tile mode + 1, 0 = any
+static void vf_key(uint32_t slot, uint32_t num, uint32_t fmt, uint32_t pitch, uint32_t slice, uint32_t tile1, uint64_t pc)   // tile1: tile mode + 1, 0 = any; pc: the pixel shader, 0 = any
 {
-    if (g_vf.on && g_vf.k.tile1 == tile1 && g_vf.k.slot == slot && g_vf.k.num == num && g_vf.k.fmt == fmt && !((g_vf.k.pitch ^ pitch) & 0x7FFu) && !((g_vf.k.slice ^ slice) & 0x3FFFFFu)) return;
+    if (g_vf.on && g_vf.k.pc == pc && g_vf.k.tile1 == tile1 && g_vf.k.slot == slot && g_vf.k.num == num && g_vf.k.fmt == fmt && !((g_vf.k.pitch ^ pitch) & 0x7FFu) && !((g_vf.k.slice ^ slice) & 0x3FFFFFu)) return;
     while (__atomic_exchange_n(&g_vf.lock, 1u, __ATOMIC_ACQUIRE)) {}
     memset(&g_vf.k, 0, sizeof(g_vf.k));
-    g_vf.k.slot = slot; g_vf.k.fmt = fmt; g_vf.k.num = num; g_vf.k.pitch = pitch; g_vf.k.slice = slice; g_vf.k.tile1 = tile1;
+    g_vf.k.slot = slot; g_vf.k.fmt = fmt; g_vf.k.num = num; g_vf.k.pitch = pitch; g_vf.k.slice = slice; g_vf.k.tile1 = tile1; g_vf.k.pc = pc;
     g_vf.k.readable = vf_readable; g_vf.k.clock = pm4_clock;
-    g_vf.n = 0; g_vf.lost = 0; g_vf.done = 0; g_vf.now = 0; g_vf.at = 0; g_vf.pos = 0; g_vf.nohit = 0;
+    g_vf.n = 0; g_vf.lost = 0; g_vf.done = 0; g_vf.now = 0; g_vf.at = 0; g_vf.pos = 0; g_vf.nohit = 0; g_vf.gone = 0;
     g_vf.tn = g_vf.tmoved = 0; g_vf.tlast = 0;
     memset(g_vf.base, 0, sizeof(g_vf.base));
     if (!g_vf.last[0]) { memset(g_vf.last, '.', sizeof(g_vf.last) - 1u); g_vf.last[sizeof(g_vf.last) - 1u] = 0; }
@@ -303,7 +307,7 @@ static const pm4_uv_t *fv_look(const pm4_frame_t *f, uint32_t seq)
         if (v->moves && (!was || was == 2)) { fv_say(v, u, was ? "from frame to frame" : "from look to look"); v->moves = 1; moved = 1; }
         if (!v->moves && d == 2u && !busy && g_fv_trial < 0 && fv_likely(u) && !g_search_shut) {
             g_fv_trial = (int)(v - g_fv); again = 1;
-            vf_key(u->slot, u->d.num, u->d.fmt, u->cb_pitch, u->cb_slice, 0u);
+            vf_key(u->slot, u->d.num, u->d.fmt, u->cb_pitch, u->cb_slice, 0u, 0u);
             g_vf.tn = g_vf.tmoved = 0; g_vf.tlast = 0;
         }
         if (v->moves && !u->by_draw && fv_likely(u) && (!best || u->draws > best->draws)) best = u;
@@ -383,7 +387,7 @@ static void sq_look(const pm4_frame_t *f, uint32_t seq, int whole)
     const pm4_uv_t *u = NULL;
     uint32_t n = 0;
     for (uint32_t i = 0; i < f->nuv; i++) if (f->uv[i].sq) { n++; if (!u) u = &f->uv[i]; }
-    if (!u || g_sqv.out) return;
+    if (!u) return;
     const uint64_t name = uv_name(u), b = g_vf.on && g_vf.k.fmt == 9u && g_vf.seq - seq < VF_RING ? g_vf.base[seq % VF_RING] : 0u;
     if (b && whole) g_sqv.other = b == u->base ? 0u : g_sqv.other + 1u;
     char by[80], end[160];
@@ -394,10 +398,21 @@ static void sq_look(const pm4_frame_t *f, uint32_t seq, int whole)
            "read by %u passes and %u dispatches%s%s\n", g_sqv.looks, (unsigned long long)u->base, u->w, u->h, u->d.pitch, u->d.alloc_h, u->d.tile, u->sq == PM4_SQ_XY ? "x, y" : "y, z",
            u->draws, u->entry, u->dw, end, u->rd_ps, u->rd_cs, n > 1u ? " | TWO of them: not used" : "", !b ? "" : b == u->base ? " | the search found the same" : " | the search found ANOTHER");
     if (VF_SAY && u->cs) lg("VELSQRT a dispatch behind draw %u binds %010llx, which lies in its memory: it may write there\n", u->cs_draw, (unsigned long long)u->cs);
+    if (u->pc != g_sqv.pc) {
+        lg("VELSQRT its pixel shader lies at %010llx%s\n", (unsigned long long)u->pc, g_sqv.pc ? " now: the search goes on with that one" : "");
+        g_sqv.pc = u->pc; g_sqv.other = 0;
+    }
     if (!g_sqv.looks++) g_sqv.xy = u->sq == PM4_SQ_XY;            // the order of the decodes stays from here on
+    if (g_sqv.out) {   // the search goes on for the looks to compare it with
+        if (b && whole) g_sqv.agree = b == u->base ? g_sqv.agree + 1u : 0u;
+        if (!V.ok || !uv_is(V.addr)) vf_key(0u, 0u, 9u, u->cb_pitch, u->cb_slice, u->d.tile + 1u, u->pc);
+        if (g_sqv.agree < 2u) return;
+        g_sqv.out = 0; g_sqv.other = 0;
+        lg("VELSQRT the search and the looks agree again: back to the canvas check\n");
+    }
     if (g_sqv.other >= 2u) {
-        g_sqv.out = 1; g_sqv.pend = 0;
-        lg("VELSQRT the lists set colour 0 to another target like it first: the name does not tell them apart, not used in this start\n");
+        g_sqv.out = 1; g_sqv.pend = 0; g_sqv.agree = 0;
+        lg("VELSQRT the search finds another target than the looks: not used until both agree again\n");
         for (int k = g_mvc_n - 1; k >= 0; k--) if (g_mvc[k].base == name) v4_forget(k);
         if (V.ok && V.addr == name) vf_out("is not the one the looks see");
         return;
@@ -423,9 +438,11 @@ static void vf_look(const pm4_frame_t *f, uint32_t nlists, uint32_t seq, int who
         int here = 0;
         for (uint32_t i = 0; i < f->nuv; i++)
             if (V.addr == uv_name(&f->uv[i]) && V.d.pitch == f->uv[i].d.pitch && V.d.alloc_h == f->uv[i].d.alloc_h) { if (!f->uv[i].sq) u = &f->uv[i]; here = 1; }
-        g_vf.miss = here ? 0u : g_vf.miss + 1u;
+        if (here) g_vf.miss = 0u;
+        else if (V.d.fmt != 9u || at - g_sqv.miss_at >= VF_WATCH / 2u) { g_vf.miss++; g_sqv.miss_at = at; }   // the looks that come sooner do not count
         if (g_vf.miss >= 3u) vf_out("was in none of the last three looks");
     }
+    g_sqv.soon++;
     sq_look(f, seq, whole);
     if (fl && !(u && whole && !u->by_draw && V.ok && V.addr == uv_name(u))) uv_candidate(fl, f->draws);
     if (!u) {
@@ -447,7 +464,7 @@ static void vf_look(const pm4_frame_t *f, uint32_t nlists, uint32_t seq, int who
     said = 1u + u->by_draw;
     if (u->cs) lg("VELUINT look %u: a dispatch behind draw %u binds %010llx, which lies in its memory: it may write there\n", g_vf.looks, u->cs_draw, (unsigned long long)u->cs);
     if (whole && !u->by_draw) uv_candidate(u, f->draws);
-    if (VF_SAY && !g_search_shut && u->draws >= 8u && g_fv_trial < 0 && !(V.ok && uv_is(V.addr) && V.addr != uv_name(u))) vf_key(u->slot, u->d.num, u->d.fmt, u->cb_pitch, u->cb_slice, 0u);
+    if (VF_SAY && !g_search_shut && u->draws >= 8u && g_fv_trial < 0 && !(V.ok && uv_is(V.addr) && V.addr != uv_name(u))) vf_key(u->slot, u->d.num, u->d.fmt, u->cb_pitch, u->cb_slice, 0u, 0u);
 }
 // io thread: a line every 10 s. Returns the time between two looks this part asks for, 0 = none
 static uint32_t vf_io(uint64_t now)
@@ -455,8 +472,9 @@ static uint32_t vf_io(uint64_t now)
     static uint64_t next;
     if (g_sqv.pend && g_sqv.ready > 0) { g_sqv.pend = 0; uv_candidate(&g_sqv.u, g_sqv.draws); }
     const int used = V.ok && uv_is(V.addr);
-    if (used) vf_key((uint32_t)(V.addr >> 8) & 15u, V.d.num, V.d.fmt, V.d.pitch / 8u - 1u, V.d.pitch * V.d.alloc_h / 64u - 1u, V.d.fmt == 9u ? V.d.tile + 1u : 0u);   // picked just now, or stored by an earlier start
-    else if (!VF_SAY && g_vf.on && g_fv_trial < 0) __atomic_store_n(&g_vf.on, 0u, __ATOMIC_RELEASE);
+    if (used && V.d.fmt == 9u && !g_sqv.pc) __atomic_store_n(&g_vf.on, 0u, __ATOMIC_RELEASE);   // no look has named its shader yet
+    else if (used) vf_key((uint32_t)(V.addr >> 8) & 15u, V.d.num, V.d.fmt, V.d.pitch / 8u - 1u, V.d.pitch * V.d.alloc_h / 64u - 1u, V.d.fmt == 9u ? V.d.tile + 1u : 0u, V.d.fmt == 9u ? g_sqv.pc : 0u);   // picked just now, or stored by an earlier start
+    else if (!VF_SAY && g_vf.on && g_fv_trial < 0 && !g_sqv.out) __atomic_store_n(&g_vf.on, 0u, __ATOMIC_RELEASE);
     if ((g_vf.on || g_vf.zon) && now >= next) {
         next = now + (VF_SAY ? 10000000u : 120000000u);
         while (__atomic_exchange_n(&g_vf.lock, 1u, __ATOMIC_ACQUIRE)) {}
@@ -474,6 +492,11 @@ static uint32_t vf_io(uint64_t now)
                "%s in %u passes of the canvas%s | addresses%s | last 40: %s%s\n", fr, found, first, late, us / fr, um, dw / fr, dm, li, full ? ", some frames had more than fit" : "", mv, use ? "USED" : "used", use,
                !used ? "" : gv_mvfg_trusted(V.gen) ? ", trusted" : ", in the check", a, last, z);
         }
+    }
+    // 2_10_10_10: no look has seen its shader yet, or it lies elsewhere now. Ten looks two seconds apart, then the usual pace, until it is found
+    if (used ? V.d.fmt == 9u : gvc_v_fmt() == 9u && uv_record() && !g_sqv.pc && !g_search_shut) {
+        if (g_vf.on && g_vf.gone < 30u) g_sqv.soon = 0;
+        else return g_sqv.soon < 10u ? 2000000u : VF_LOOK;
     }
     if (used) return VF_WATCH;
     if (g_search_shut) return 0u;   // search_mark.h: not one walk for the vectors in this start

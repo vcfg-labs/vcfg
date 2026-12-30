@@ -590,7 +590,7 @@ static uint64_t g_taa_depth = 0;                        // depthfix: depth the l
 static uint64_t (*g_uv_now)(void) = NULL;               // 0 = the pass is not in this frame
 // (5) velfind.h: a velocity packed into 2_10_10_10 UNORM, told from colour and normals by the pixel shader that fills it (pm4_sq_shader). It goes by its
 // name as well. The canvas unpacks it into memory of its own first, so nothing offers or seeds one before that memory is there
-static struct { volatile int want, ready; int xy, pend, out, no; uint32_t draws, other, looks; pm4_uv_t u; } g_sqv;   // xy: the order of the layouts; out: never again in this start
+static struct { volatile int want, ready; int xy, pend, out, no; uint32_t draws, other, agree, looks, soon; uint64_t pc, miss_at; pm4_uv_t u; } g_sqv;   // xy: the order of the layouts; pc: its pixel shader, by the last look; out: until search and looks agree
 static int g_mvw_sq = 0;                                // submit thread: the last gv_mvfg_target was one
 #define VEL_FMT(f) ((f) == 12u ? "16_16_16_16" : (f) == 9u ? "2_10_10_10" : "16_16")
 static int g_uv_gone = 0;                               // IO thread: three looks in a row without it: the one of the record is not seeded again before a look has seen it
@@ -6370,7 +6370,7 @@ static void gvc_tick(uint64_t now)
     if (g_scene_moved || g_scene_ask) return;   // the record may be the one of the old size
 #endif
     if (GC.v.ok && GC.v.fmt == 9u && !g_sqv.want) g_sqv.want = 1;
-    if (g_mvfg && !gvc_mv_done() && GC.v.ok && !V.ok && (GC.v.fmt != 9u || g_sqv.ready > 0) && now >= GC.v_retry && GC.v_unread < GVC_UNREAD_MAX && !(g_uv_gone && uv_is(GC.v.addr))) gvc_seed_v();
+    if (g_mvfg && !gvc_mv_done() && GC.v.ok && !V.ok && (GC.v.fmt != 9u || (g_sqv.ready > 0 && g_sqv.pc && !g_sqv.out)) && now >= GC.v_retry && GC.v_unread < GVC_UNREAD_MAX && !(g_uv_gone && uv_is(GC.v.addr))) gvc_seed_v();
     if (g_zfg && GC.z.ok && !Z.ok && now >= GC.z_retry && GC.z_unread < GVC_UNREAD_MAX &&
         !(Z.drs_n && GC.z.addr == Z.addr) && !gvc_odd(GC.z.w, GC.z.pitch)) gvc_seed_z();   // not the old size of a depth dropped because its size changes
 }

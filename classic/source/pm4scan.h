@@ -250,6 +250,7 @@ typedef struct {
     uint64_t by, by_size; uint32_t by_kind, by_w, by_h, by_draw;   // the first write into its memory behind `last`: fmt | num << 8 | depth << 16, ~0 a DMA
     uint32_t rd_ps, rd_cs, rd_last;              // passes over the screen and dispatches that bind it, the draw count at the last one
     uint64_t cs; uint32_t cs_draw;               // the first dispatch behind `last` that binds another texture in its memory (it may write it)
+    uint64_t pc;                                 // the pixel shader that says so
     uint32_t sq;                                 // a velocity of roots and signs in 2_10_10_10 UNORM (pm4_sq_shader): PM4_SQ_*, 0 = none of that kind
 } pm4_uv_t;
 #define PM4_MAX_UVF 8u
@@ -451,6 +452,8 @@ typedef struct {
     uint32_t reg[8], have;                       // the slot's registers of this frame
     uint64_t base; uint32_t dw, late;            // found: the address; dwords gone over in this frame; out of time
     uint32_t tile1;                              // key: tile mode + 1, 0 = any. A display buffer may have the format, pitch and size of a target of the scene
+    uint64_t pc;                                 // key: the pixel shader of the draw, 0 = the registers alone tell. Then the draw is the hit, not the write of the slot
+    uint32_t ps[2];                              // SPI_SHADER_PGM_LO / _HI_PS, bits 8 and 9 of `have`
     uint32_t skip, stop, at;                     // of the next list: dwords to leave out, to stop at (0 = its end); where it was found or the time was up
 } pm4_find_t;
 int pm4_find_cb(pm4_find_t *k, const uint32_t *dcb, uint32_t ndw);   // 1 = found, 0 = not in this list

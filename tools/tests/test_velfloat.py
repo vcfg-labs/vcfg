@@ -354,7 +354,7 @@ int main(int argc, char **argv)
 """.replace("int main(int argc", tv.GV_MAIN[tv.GV_MAIN.index("    #define FAIL_ONE()"):].split("\n")[0].strip() + "\nint main(int argc", 1)
 
 BROKEN = [
-    ("any size", "((k->reg[CB_PITCH] ^ k->pitch) & 0x7FFu) || ((k->reg[CB_SLICE] ^ k->slice) & 0x3FFFFFu)", "0"),
+    ("any size", "!((k->reg[CB_PITCH] ^ k->pitch) & 0x7FFu) &&\n           !((k->reg[CB_SLICE] ^ k->slice) & 0x3FFFFFu)", "1"),
     ("the place is that of the buffer alone", "#define FIND_AT() (was + (uint32_t)(st[0].p - seg))", "#define FIND_AT() ((uint32_t)(st[0].p - seg))"),
     ("nothing is left out", "if (sz < 4u || was + sz > k->skip) break;", "break;"),
     ("a hop too far", "was + sz > k->skip", "was > k->skip"),

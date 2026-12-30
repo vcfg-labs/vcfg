@@ -336,8 +336,8 @@ int main(int argc, char **argv)
 
 
 BROKEN = [
-    ("pm4scan.c", "any number format", "|| ((k->reg[CB_INFO] >> 8) & 7u) != k->num ||", "||"),
-    ("pm4scan.c", "the bits of the FMASK count", "((k->reg[CB_PITCH] ^ k->pitch) & 0x7FFu)", "k->reg[CB_PITCH] != k->pitch"),
+    ("pm4scan.c", "any number format", "&& ((k->reg[CB_INFO] >> 8) & 7u) == k->num &&", "&&"),
+    ("pm4scan.c", "the bits of the FMASK count", "!((k->reg[CB_PITCH] ^ k->pitch) & 0x7FFu)", "k->reg[CB_PITCH] == k->pitch"),
     ("pm4scan.c", "a nested buffer ends the list", "            if (!chain) d++;", "            if (!chain) (void)0;"),
     ("pm4scan.c", "no end of the time", "k->late = 1u; k->at = FIND_AT(); return 0;", "k->late = 0u;"),
     ("pm4scan.c", "what was written before the pass counts", "u->draws++; u->last = f->draws; u->by_draw = 0;", "u->draws++; u->last = f->draws;"),
