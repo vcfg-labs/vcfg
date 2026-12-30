@@ -538,7 +538,7 @@ def test_installation_and_reports(h: LauncherHarness) -> None:
                     os.utime(sb.write_cfg(f"netpool-{n}.txt", t), (1000 + i, 1000 + i))
                 sb.write_cfg("netpool", "*\n")
                 h.lib.harness_inst_check(ctypes.byref(a))
-                assert ("Payload Server was off" in " ".join(say(a))) == off and say(a)[0].startswith("Installed right") and not a.inst_bad, (off, say(a))
+                assert ("BinLoader (Payload Server) was off" in " ".join(say(a))) == off and say(a)[0].startswith("Installed right") and not a.inst_bad, (off, say(a))
             ini = sb.goldhen / "plugins.ini"
             good = ini.read_text(encoding="utf-8")
 

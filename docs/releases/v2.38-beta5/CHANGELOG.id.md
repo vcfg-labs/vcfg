@@ -6,6 +6,7 @@
 2. Di PS4: GoldHEN > Debug Settings > Package Installer. Pilih file itu.
 3. Konsol menampilkan "already installed" (sudah terpasang)? Pilih **Ya**. Jika itu tidak berhasil: hapus aplikasi VCFG dari layar utama, lalu pasang file itu lagi. Pengaturanmu tetap tersimpan.
 4. **Buka aplikasi VCFG satu kali** dan tunggu sampai game-game kamu terlihat. Selesai. Sekarang jalankan game kamu seperti biasa.
+5. **Nyalakan BinLoader di GoldHEN.** Versi baru menyebutnya **Payload Server**: Settings > GoldHEN > Server Settings. VCFG mendapat memori lewat fitur ini. Jika mati, VCFG sekarang menampilkan jendela. Jendelanya muncul padahal sudah menyala? Matikan lalu nyalakan lagi.
 
 ## Eksperimental: FG untuk game yang tidak menyisakan memori kosong
 Beberapa game mengambil semua memori video saat mulai, sehingga FG tidak menemukan ruang untuk gambarnya dan tetap mati. Beta5 mencoba cara baru: di dalam memori tampilan milik game itu sendiri, dan di memori yang sudah dipesan game tetapi tidak dipakai. Setelah crash, ia mematikan dirinya sendiri untuk game itu.

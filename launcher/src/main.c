@@ -2342,7 +2342,7 @@ static void inst_check(App *a)   // after build_map and plugin_state
     free(ini); free(u);
     if (!list_any_log()) inst_say(a, 0, "No game has run with VCFG yet. If one has: is Plugins on in the GoldHEN menu?");
     if (!a->inst_bad) inst_say(a, 0, "Installed right: the plugins are in place, and plugins.ini names %d game%s.", named, named == 1 ? "" : "s");
-    if (payload_server_off()) inst_say(a, 0, "Payload Server was off when you last played: VCFG had less memory. Turn it on in GoldHEN > Server Settings.");
+    if (payload_server_off()) inst_say(a, 0, "BinLoader (Payload Server) was off in your last game: less memory for VCFG. Turn it on in GoldHEN > Server Settings.");
 }
 // CROSS on 05 CHECK-UP: the one thing that is offered, or back to what it was
 static void do_suggest(App *a)
@@ -2602,6 +2602,26 @@ static void net_set_nonblock(int s, int nb)
 {
     int fl = fcntl(s, F_GETFL, 0);
     if (fl >= 0) fcntl(s, F_SETFL, nb ? (fl | O_NONBLOCK) : (fl & ~O_NONBLOCK));
+}
+
+// Does anybody listen on GoldHEN's payload port? 1 yes, 0 nobody, -1 cannot tell. Never by a connection: one without a payload ends that server.
+// The port is asked for instead: it is refused as "in use" while the server has it, and given back at once when it is free.
+static int payload_port_state(void)
+{
+    struct sockaddr_in sa;
+    memset(&sa, 0, sizeof(sa));
+#if defined(__PS4__) || defined(__FreeBSD__) || defined(__APPLE__)
+    sa.sin_len = sizeof(sa);
+#endif
+    sa.sin_family = AF_INET;
+    sa.sin_port = htons(9090);
+    sa.sin_addr.s_addr = htonl(INADDR_ANY);
+    int s = net_socket_tcp();
+    if (s < 0) return -1;
+    errno = 0;
+    const int rc = bind(s, (struct sockaddr *)&sa, sizeof(sa)), e = errno;
+    net_close_sock(s);
+    return rc == 0 ? 0 : e == EADDRINUSE ? 1 : -1;
 }
 
 static int net_connect_ipv4(int s, const char *host, int port)
@@ -4664,8 +4684,13 @@ int main(void)
         int sm = sceKernelLoadStartModule("/system/common/lib/libSceSystemService.sprx", 0, NULL, 0, NULL, NULL);
         if (sm >= 0) sceKernelDlsym(sm, "sceSystemServiceGetStatus", (void **)&fn_sys_status);
     }
-    uint32_t prev = 0; uint64_t hold_t = 0; int redraw = 1;
+    uint32_t prev = 0; uint64_t hold_t = 0, bin_t = 0; int redraw = 1;
     dirty_since = 0;
+    {
+        const int ps = payload_port_state();
+        vlog("payload server (BinLoader): %s\n", ps == 1 ? "on" : ps == 0 ? "off" : "cannot tell");
+        a->bin_off = ps == 0 && !a->turned_off;
+    }
     for (;;) {
         OrbisPadData d; memset(&d, 0, sizeof(d));
         uint32_t btn = (pad >= 0 && scePadReadState(pad, &d) == 0 && d.connected) ? d.buttons : 0;
@@ -4675,6 +4700,10 @@ int main(void)
         if (edge & dirs) hold_t = now + 380000;
         else if (dirs && now > hold_t) { edge |= dirs; hold_t = now + 110000; }   // key repeat
         prev = btn;
+        if (a->bin_off && now > bin_t) {   // turned on meanwhile: the window goes by itself
+            bin_t = now + 1000000;
+            if (payload_port_state() == 1) { a->bin_off = 0; redraw = 1; snprintf(a->status, sizeof(a->status), "BINLOADER (PAYLOAD SERVER) IS ON."); }
+        }
         if (app_pad(a, btn)) redraw = 1;   // hotkey recording needs the held buttons, not only the presses
         if (edge) {
             int act = app_input(a, edge); redraw = 1;

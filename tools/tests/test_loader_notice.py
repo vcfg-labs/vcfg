@@ -4,8 +4,8 @@ CRT and does not run on Linux; this file does.
 
 C4. main.c: one notice per session on the io thread (inside VCFG_NETPOOL), one log line; the text is ASCII <= 80 and
     names what is off and what to turn on.
-C5. the general advice (a = 0) is not shown when the pool would change nothing: a native 60 fps game, the full canvas in
-    game memory, a frame the canvas cannot take. It stays for a canvas or a multiplier short of memory, and a skipped one
+C5. the general warning (a = 0) is not shown when the pool would change nothing: a native 60 fps game, a frame the canvas
+    cannot take. It comes with every canvas, the full one in game memory too (owner, 2026-12-31), and a skipped one
     does not hold back a later a = 1 / 2. a = 2 (R3 RETRY) only when a classic memo is on the disk: read at the start
     (g_memo_retry) or written by it (g_memo_canvas_next < 0); with no memo the next start tries the canvas (a = 1) and
     R3 RETRY would have nothing to forget. The functions are cut out of main.c and run.
@@ -74,8 +74,8 @@ int main(void)
     native60(); check("native 60 fps, FG not needed", 0, -1);
     full(); g_detected_60fps = 1; check("native 60 fps by the verdict only", 0, -1);
     full(); g_inject_on = 0; g_inert_reason = "60FPS NATIVE (FG OFF)"; check("native 60 fps by the reason only", 0, -1);
-    full(); check("full canvas in game memory", 0, -1);
-    full(); g_ml_row = OPT_ML_WAIT; check("full canvas, x3 / x4 undecided", 0, -1);
+    full(); check("full canvas in game memory", 1, 0);
+    full(); g_ml_row = OPT_ML_WAIT; check("full canvas, x3 / x4 undecided", 1, 0);
     classic("CANVAS HDR PQ"); check("HDR PQ", 0, -1);
     classic("CANVAS RES"); check("not 1920x1080", 0, -1);
     classic("CANVAS FORMAT"); check("format", 0, -1);
@@ -103,8 +103,8 @@ int main(void)
     g_detected_60fps = scan_only = 0; g_inert_reason = ""; g_inject_on = 8; g_mbuf_state = 1; g_cv_lite = 2;
     check("late60: lite canvas", 1, 0);
     lowmem(); check("no FG after the general advice", 2, 1);
-    full(); check("full canvas", 0, -1);
-    g_ml_row = OPT_ML_NOMEM; check("full canvas, then x4 short of memory", 1, 0);
+    full(); check("full canvas", 1, 0);
+    g_ml_row = OPT_ML_NOMEM; check("full canvas, then x4 short of memory: said once", 1, 0);
     return g_fail;
 }
 """
@@ -152,9 +152,9 @@ def part_c4() -> None:
     max_chars = int(re.search(r"#define VN_MAX_CHARS\s+(\d+)u", (src / "vnotify.h").read_text(encoding="utf-8")).group(1))   # the rest is cut off
     for t in mm.groups():
         assert t.startswith("VCFG: ") and len(t) <= max_chars and all(ord(c) < 128 for c in t), (len(t), t)
-        assert t.upper().startswith("VCFG: TURN ON PAYLOAD SERVER in GoldHEN".upper()), "the action first, the name of the current GoldHEN"
-    assert all("(if on: off, on)" in t for t in mm.groups()[1:])   # the tick stays on when the server is gone
-    assert "Then restart game" in mm.group(2)
+        assert t.startswith("VCFG: BINLOADER / PAYLOAD SERVER IS OFF! Turn on"), "what is off, by both names, and what to do"
+    assert "(if on: off, on)" in mm.group(3)   # the tick stays on when the server is gone
+    assert "then restart game" in mm.group(2)
     assert "05 CHECK-UP > R3 RETRY" in mm.group(1) and "restart" not in mm.group(1)
     assert "k == VN_NP_OFF" not in vn[vn.index("static int vn_once("):vn.index("static uint64_t vn_gap(")], "main.c counts: general, then no FG"
     code = re.sub(r"//[^\n]*", "", m)

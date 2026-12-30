@@ -100,6 +100,7 @@ __declspec(dllexport) int vcfg_preview(uint32_t *px, int w, int h, const uint8_t
         ui_memcpy(a->upd_changelog_en, "Steadier frames after a loading screen.", 40);
     }
     if (scene == 29) { a->tab = TAB_INSTALL; a->plugin_state = 2; }
+    if (scene == 30) a->bin_off = 1;
     if (light) a->dark_theme = 0;
     Canvas c = { px, w, h, w };
     app_draw(&c, a);

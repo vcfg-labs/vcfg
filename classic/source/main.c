@@ -11229,10 +11229,7 @@ static int np_pool_needless(void)
     // the canvas cannot take this frame at all, with any amount of memory (the reasons of safe_try_activate / the ladder)
     if (!g_fmt_supported || !fg_res_supported(g_bw, g_bh) || !strcmp(g_cv_fail_tag, "CANVAS HDR PQ") ||
         !strcmp(g_cv_fail_tag, "CANVAS RES") || !strcmp(g_cv_fail_tag, "CANVAS FORMAT")) return 1;
-    // the full canvas is in game memory: no lite / 720p tier, 2.37 got its buffers, x3 / x4 not short of memory (opt_mult_few)
-    int ml = g_ml_row;
-    return g_canvas_mode && g_inject_on == 8 && g_mbuf_state == 1 && !g_cv_lite && !g_cv_720 &&
-           !__atomic_load_n(&g_cv_c236_oom, __ATOMIC_ACQUIRE) && (ml == OPT_ML_NONE || ml == OPT_ML_WAIT);
+    return 0;   // also with the full canvas in game memory: the next scene, x3 or another game needs the server (owner, 2026-12-31)
 }
 static void np_loader_notice(void)
 {

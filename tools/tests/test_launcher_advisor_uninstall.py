@@ -204,6 +204,7 @@ class App(ctypes.Structure):
         ("clean_kb", ctypes.c_uint32),
         ("clean_msg", ctypes.c_char * 96),
         ("console_id", ctypes.c_char * 12),
+        ("bin_off", ctypes.c_int),
     ]
 
 

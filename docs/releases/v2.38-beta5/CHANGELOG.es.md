@@ -6,6 +6,7 @@
 2. En la PS4: GoldHEN > Debug Settings > Package Installer. Elige el archivo.
 3. ¿La consola dice "already installed" (ya está instalado)? Elige **Sí**. Si eso no funciona: borra la app VCFG de la pantalla de inicio y vuelve a instalar el archivo. Tus ajustes se conservan.
 4. **Abre la app VCFG una vez** y espera hasta que veas tus juegos. Listo. Ahora inicia tus juegos como siempre.
+5. **Activa BinLoader en GoldHEN.** Las versiones nuevas lo llaman **Payload Server**: Settings > GoldHEN > Server Settings. VCFG obtiene memoria a través de él. Si está apagado, VCFG ahora muestra una ventana. ¿Dice que está apagado, pero el interruptor está activado? Apágalo y vuelve a encenderlo.
 
 ## Experimental: FG para juegos que no dejan memoria libre
 Algunos juegos ocupan toda la memoria de vídeo al arrancar, así que FG no encontraba sitio para su imagen y se quedaba desactivada. La beta5 prueba formas nuevas: dentro de la propia memoria de pantalla del juego, y en memoria que el juego reservó pero no usa. Después de un cierre, se desactiva sola en ese juego.
