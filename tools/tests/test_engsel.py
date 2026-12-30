@@ -760,6 +760,7 @@ static size_t ladder_ours_dm(void) { return 0; }
 static int32_t sceKernelAvailableFlexibleMemorySize(size_t *f) { *f = 0x2c00000; return 0; }
 static int fg_res_supported(uint32_t w, uint32_t h) { (void)w; (void)h; return 1; }
 static int mbufs_ready(uint32_t h) { (void)h; return g_mbuf_state == 1; }
+#define RM_TRYING 0   /* render_mode.h: no render size on trial */
 static int ss_on_refuse(const char *w) { (void)w; return 0; }
 static int ss_want(int a, int b, int c, int d, int e, int f, int g, int h) { (void)a; (void)b; (void)c; (void)d; (void)e; (void)f; (void)g; (void)h; return 0; }
 static void release_early_mem(void) {}

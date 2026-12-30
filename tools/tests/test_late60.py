@@ -575,6 +575,7 @@ static size_t scan_surface_stride(void) {{ return 0x7F8000u; }}
 static size_t scan_margin(void) {{ return 0x400000u; }}
 static void scan_lin_attr(VoAttr *a) {{ (void)a; }}
 // scanout_share (test_scanout_share, test_auto_canvas): off here
+static int RM_TRYING;   /* render_mode.h: a render size is on trial */
 static int ss_on_refuse(const char *why) {{ (void)why; return 0; }}
 static int ss_memo_read(void) {{ return 0; }}
 static int g_cr_next = 0;
@@ -1550,6 +1551,16 @@ static int check_item4_late_netpool_refuse_no_nopool(void) {{
     g_np.st = NP_FAIL;
     g_flips = 121; sim_gnm_flip_hook(1u);
     CHECK_ITEM(vfs_find(nopool_p) != NULL, 4, "normal frame-120 Step 2 netpool refusal failed to write .nopool");
+    /* 4d: the same refusal while a render size is on trial says nothing about the game: no .nopool */
+    vfs_clear();
+    vfs_set(NP_DIR "/physhm-d.ready", "1");
+    reset_session("CUSA09171", 0x80000000u, 10u, 0x01800000ull, 0);
+    g_flips = 100; sim_tick_win(100, 300u, 1u);
+    g_flips = 120; sim_gnm_flip_hook(1u);
+    RM_TRYING = 1; g_np.st = NP_FAIL;
+    g_flips = 121; sim_gnm_flip_hook(1u);
+    RM_TRYING = 0;
+    CHECK_ITEM(vfs_find(nopool_p) == NULL, 4, "a refusal on a render size trial wrote .nopool");
     return 1;
 }}
 
