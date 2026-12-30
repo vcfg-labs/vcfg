@@ -79,6 +79,10 @@ static int fg_live = 1;
 static int fg_live_now(void) { return fg_live; }
 static int full; static int full_state(void) { return full; } static struct { int rest, look; } g_f60_rest;   /* FULL RATE: 1 the game is left alone, 2 looked at */
 static void lg(const char *f, ...) { (void)f; }
+#include "start_mark.h"
+static int g_in_crash, g_late60_leftover; static volatile int g_late60_strike_armed;   /* the late start's guard goes by the same rule: test_guard_rest.py, with the PS menu */
+static int late60_strike_write(void) { return 1; } static void late60_strike_clear(void) {}
+static char pro_front_look(SmLook *l, uint64_t now) { l->t = now; return SM_IN_FRONT; }
 /* a one-file disk */
 static char disk_name[96]; static int disk_has = 0, disk_fail = 0, fd_open = 0;
 static char disk_txt[256], strike_txt[64]; static int camvec_file = 0;
@@ -165,7 +169,7 @@ int main(void)
     g_canvas_mode = 0; ASSERT(!scope_got(1)); g_canvas_mode = 1;
     /* armed under pairs, then the game is left alone before 600 of them: a start that is closed then leaves the file as it has found it, twice in a row too */
     uint64_t t = 1000000;
-#define REST(f, r, l) do { full = f; g_f60_rest.rest = r; g_f60_rest.look = l; camvec_rest_io(t += 1000000); } while (0)
+#define REST(f, r, l) do { full = f; g_f60_rest.rest = r; g_f60_rest.look = l; guards_rest_io(t += 1000000); } while (0)
     for (int way = 0; way < 2; way++) for (int left = 0; left < 2; left++) {
         const char *with = left ? "camvec 2\n" : "camvec 1\n";
 #define ALONE() REST(!way, way, 0)
@@ -198,7 +202,7 @@ int main(void)
             g_camvec_strike_armed = 0; full = 0; g_f60_rest.rest = g_f60_rest.look = 0;
             boot(NULL); if (struck_got) continue;
             ASSERT(arm_got() == 1); ran++;
-#define GO(ms, pairs) for (int k = 0; k < (ms) / 16; k++) { t += 16000; if (pairs) camvec_note_good_fg_frame(); camvec_rest_io(t); }
+#define GO(ms, pairs) for (int k = 0; k < (ms) / 16; k++) { t += 16000; if (pairs) camvec_note_good_fg_frame(); guards_rest_io(t); }
             GO(5000, 1); if (!when) { camvec_crashed(); continue; }
             full = 1; GO(3000, 0); if (when == 3) continue; if (when == 1) { camvec_crashed(); continue; }
             full = 0; GO(100, 1); camvec_crashed();
