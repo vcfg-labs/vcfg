@@ -2,7 +2,8 @@
 """mon_late.h: a cadence monitor that runs late with events asks once for a better priority and gives it back when that did not help.
 
 The core runs on the numbers seen on the PS4 Pro on 2026-12-25 (CUSA11560: 0.2 ms behind the vblank, 5 to 7 ms with Eagle Vision on). A healthy
-monitor (0.2 to 0.4 ms, the medians of three other titles too), one late vblank and a load that shows few vblanks never ask. Broken copies fail.
+monitor (0.2 to 0.4 ms, the medians of three other titles too), one late vblank and a load that shows few vblanks never ask. Windows out of play
+(FG off) are not counted. Broken copies fail.
 """
 import pathlib
 import re
@@ -22,16 +23,17 @@ HARNESS = r"""
 static MonLate m;
 static uint64_t now;
 static int seen[4];
+static int play;
 /* sec seconds of a screen with hz refreshes, one in "every" of them seen, lat_us late */
 static void run(double sec, int hz, int every, uint64_t lat_us)
 {
     const int n = (int)(sec * hz);
     for (int i = 0; i < n; i++) {
         now += 1000000ull / (unsigned)hz;
-        if (i %% every == 0) seen[mon_late_step(&m, now, lat_us)]++;
+        if (i %% every == 0) seen[mon_late_step(&m, now, lat_us, play)]++;
     }
 }
-static void fresh(void) { memset(&m, 0, sizeof(m)); memset(seen, 0, sizeof(seen)); now = 5000000ull; }
+static void fresh(void) { memset(&m, 0, sizeof(m)); memset(seen, 0, sizeof(seen)); now = 5000000ull; play = 1; }
 #define CHECK(c) do { if (!(c)) { printf("line %%d: %%s (raise %%d keep %%d back %%d)\n", __LINE__, #c, seen[1], seen[2], seen[3]); return 1; } } while (0)
 int main(void)
 {
@@ -52,6 +54,13 @@ int main(void)
     fresh(); run(60, 60, 1, 5000); CHECK(seen[MON_LATE_RAISE] == 1 && seen[MON_LATE_BACK] == 1 && seen[MON_LATE_KEEP] == 0);
     /* a minute without any vblank (rest, load) does not join two halves into one window */
     fresh(); run(1, 60, 1, 5000); now += 60000000ull; run(1, 60, 1, 5000); CHECK(!seen[MON_LATE_RAISE]);
+    /* out of play (menu, load): never asked, however late */
+    fresh(); play = 0; run(60, 60, 1, 6000); CHECK(!seen[MON_LATE_RAISE] && m.state == MON_LATE_WATCH);
+    /* late in play after that stretch: asked */
+    play = 1; run(6, 60, 1, 6000); CHECK(seen[MON_LATE_RAISE] == 1);
+    /* a short stretch out of play starts the window again, the two halves are not joined */
+    fresh(); run(1.5, 60, 1, 5000); play = 0; run(0.1, 60, 1, 5000); play = 1; run(1.5, 60, 1, 5000); CHECK(!seen[MON_LATE_RAISE]);
+    run(1, 60, 1, 5000); CHECK(seen[MON_LATE_RAISE] == 1);
     puts("ok");
     return 0;
 }
@@ -84,13 +93,19 @@ def main():
     broken("avg * 2u <= m->before_us ?", "avg * 2u > m->before_us ?")
     broken("m->state = MON_LATE_DONE;\n    return", "m->state = MON_LATE_WATCH;\n    return")
     broken(" || now_us - m->t0 > 2u * MON_LATE_WIN_US", "")
+    broken("if (!in_play) {", "if (0) {")
+    broken("m->t0 = 0u;\n        return", "return")
     # only a wake by a vblank event measures; the poll keeps its own way (core 6)
     mon = MAIN[MAIN.index("static void *mon_thread(void *arg)"):]
     mon = mon[:mon.index("\n}\n")]
-    assert re.search(r"if \(woke_vb\) \{\s*cc_mon_vblank_latency\(vs\.processTime\);\s*mon_late_look\(vs\.processTime\);\s*\}", mon)
+    assert re.search(r"if \(woke_vb\) \{\s*cc_mon_vblank_latency\(vs\.processTime\);\s*mon_late_look\(vs\.processTime, fgs_trk\.on\);\s*\}", mon)
     assert MAIN.count("mon_late_look(") == 1
     look = SRC[SRC.index("static void mon_late_look"):]
     assert "rs != 0) m.state = MON_LATE_DONE" in look, "a refused priority is not asked for again"
+    best = look[look.index("old_prio <= MON_LATE_PRIO"):]
+    assert re.match(r"old_prio <= MON_LATE_PRIO\) \{[^}]*m\.state = MON_LATE_DONE;\s*return;", best), \
+        "a monitor already at the best priority does not call SetPrio and is done"
+    assert look.index("old_prio <= MON_LATE_PRIO") < look.index("scePthreadSetprio(scePthreadSelf(), MON_LATE_PRIO)")
     print("test_mon_late: OK")
     return 0
 
