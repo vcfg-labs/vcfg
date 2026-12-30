@@ -253,6 +253,8 @@ def check(h: LauncherHarness) -> None:
     for hz in ("", "/100 HZ", "/120 HZ"):
         num, *lab = _real_widths(("InterDisplay-Medium.ttf", 80, -3, "120" if hz else "60"), *(("JetBrainsMono-Medium.ttf", 25, 1, w + hz) for w in ("QUALITY", "PERF")))
         assert max(lab) + 8 <= 403 - 2 * 22 - num, (hz, lab, num)
+    num, *lab = _real_widths(("InterDisplay-Medium.ttf", 80, -3, "120"), *(("JetBrainsMono-Medium.ttf", 25, 1, w) for w in ("120 HZ IN GAME", "100 HZ IN GAME")))
+    assert max(lab) + 8 <= 403 - 2 * 22 - num, ("FG off, 120 FPS", lab, num)
     for f in ("app.c", "main.c", "checkup.h"):   # checkup.h: its sentences are measured by test_checkup.py
         for ln in (ROOT / "launcher" / "src" / f).read_text(encoding="utf-8").splitlines():
             for w in re.findall(r'"((?:[^"\\\\]|\\\\.)*)"', re.split(r"(?:^|\s)// ", ln)[0]):

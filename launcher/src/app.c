@@ -63,6 +63,12 @@ static const char *target_fps_str(const Settings *s, int fg_on)
     if (hz == 100) return m >= 3 ? "100" : "60";
     return m == 4 ? "120" : (m == 3 ? "90" : "60");
 }
+// FG off: 30 stands for "what the game makes"; a game let free to the output (FPS lock 120, 100 / 120 Hz) makes up to that rate
+static const char *native_fps_str(const Settings *s, int fps_lock, int plugin)
+{
+    if (!plugin || fps_lock != LOCK_FREE) return "30";
+    return s->target_hz == 120 ? "120" : s->target_hz == 100 ? "100" : "30";
+}
 static const char *corner_name(int ov)
 {
     static const char *n[9] = { "OFF", "SMALL TL", "DETAIL TL", "SMALL TR", "DETAIL TR", "SMALL BR", "DETAIL BR", "SMALL BL", "DETAIL BL" };
@@ -288,7 +294,7 @@ static void draw_card(Canvas *c, App *a, Game *g, int idx, int x, int y, int w, 
         if (g->s.target_hz == 100 || g->s.target_hz == 120) { cat(lab, "/"); cat(lab, hz_name(g->s.target_hz)); }
     }
     draw_text(c, &f->mono, x + p, y + h - 30, lab, fg_ink, 1);
-    const char *num = (uses_vcfg_ini(g) && fg_on) ? "60" : target_fps_str(&g->s, fg_on);
+    const char *num = (uses_vcfg_ini(g) && fg_on) ? "60" : !fg_on ? native_fps_str(&g->s, g->dev.fps_lock, g->installed && !a->turned_off && !g->testing) : target_fps_str(&g->s, fg_on);
     int nw = text_width(&f->num, num, -3);
     draw_text(c, &f->num, x + w - p - nw, y + h - 26, num, num_col, -3);
 }
@@ -501,7 +507,7 @@ static void draw_detail(Canvas *c, App *a, int top, Game *g, Settings *s, const 
                        : s->target_hz == 100 ? (s->fg ? "IF THE GAME MAKES 30 (100 HZ IN GAME)" : "NATIVE, 100 HZ IN GAME")
                        : (s->fg ? "IF THE GAME MAKES 30" : pso ? "NATIVE, SHARPENED" : ovo ? "NATIVE, OVERLAY ONLY" : alone ? "FG OFF, PLUGIN ON" : "NATIVE");
     const char *sub = nm ? no_memory_text(NM_SUB) : noplug ? "NATIVE, PLUGIN NOT LOADED" : hz_sub;
-    draw_rows(c, a, M + left, y, c->w - 2 * M - left, head, (g && uses_vcfg_ini(g) && s->fg && !noplug && !nm) ? "60" : target_fps_str(s, s->fg && !noplug && !nm), sub, r, n, sel_i);
+    draw_rows(c, a, M + left, y, c->w - 2 * M - left, head, (g && uses_vcfg_ini(g) && s->fg && !noplug && !nm) ? "60" : (g && !s->fg) ? native_fps_str(s, g->dev.fps_lock, !noplug && !nm) : target_fps_str(s, s->fg && !noplug && !nm), sub, r, n, sel_i);
     int crash = g && cu_note(g, 1);   // its line uses that space
     const char *guide = nm ? no_memory_text(NM_GUIDE) : settings_row_guide(a->row);
     if (!crash) draw_wrapped(c, &f->mono, M, c->h - FOOT - 156, 34, left - 60, 5, guide, th.dim, 0);
