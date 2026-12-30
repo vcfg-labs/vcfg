@@ -516,7 +516,7 @@ static int g_mbase = 16, g_nbuf = 2, g_pcopy_avail = 0, g_pcopy_k = 2, g_nmid = 
 static volatile int g_pcopy_on = 0;
 static int g_vq_on = 0, g_runtime_2buf = 0, g_status_hooked = 1;
 static int g_t_prev_half16 = 0, g_pcopy_dst_half16 = 0, g_pcopy_ycocg_mode = 0;
-static int g_canvas_mode = 1, g_is_neo = 0, g_t_is_neo = 0;
+static int g_canvas_mode = 1, g_is_neo = 0, g_t_is_neo = 0, g_title_upgraded = 1;
 static unsigned g_t_dfmt = 10;
 static char g_inert_reason[64];
 

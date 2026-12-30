@@ -505,6 +505,7 @@ static struct { int fg_path, manual_mode, shave_mode, reg_mode, present_copy, pr
 static int g_is_neo, g_bench_enabled, g_safe, g_safe_never, g_vq_on, g_canvas_mode, g_auto_canvas = 1, g_auto_route, g_cls_auto;
 static int g_ss_enabled, g_ss_prev_fail, g_ss_prev_took, g_ss_memo_boot, g_ss_miss_new, g_ss_load_measured;
 static size_t g_ss_load_free_2m;
+static int g_title_upgraded = 1;
 static int g_pro_try, g_pro_try_active, g_pro_try_strike_armed, g_pro_cv_try, g_pro_auto, g_pro_res_cls, g_pro_cv_struck, g_pro_cls, g_pro_cls_off;
 static const char *g_pro_cls_why, *g_pro_strike_kind;
 static struct { int x; } g_pro_wd;
@@ -828,6 +829,16 @@ static void case_09171(void)
     CHECK(!g_canvas_mode && !g_np.on && !native60_blocks_fg());   /* classic, 60 -> 120 allowed */
     printf("D start 2 (120 Hz x4): '%s'\n   %s", t, strstr(trace, "LADDER") ? strstr(trace, "LADDER") : "no LADDER line\n");
     CHECK(strstr(trace, "LADDER step 4 (classic_236): classic 2.36 from plugin_load (memo: CANVAS HDR PQ") && strstr(t, "classic 2.36 active"));
+    /* a PS4 Pro whose canvas cannot take the title: it says so once per version, and nothing else in its place */
+    for (int up = 1; up >= 0; up--) {
+        const int neo = g_is_neo, memo = g_ladder_memo_boot;
+        g_ladder_memo_boot = 0;
+        g_is_neo = g_pro_res_cls = g_pro_cls = 1; g_title_upgraded = up;
+        memset(&g_vn, 0, sizeof(g_vn)); vn_clock += 60000000ull; t[0] = 0;
+        ladder_finish_frame120(1); vn_io_tick(vn_clock, t, sizeof(t));
+        CHECK(up ? !strcmp(t, "VCFG: PS4 Pro - new mode failed here before: classic 2.36") : !t[0]);
+        g_is_neo = neo; g_ladder_memo_boot = memo; g_pro_res_cls = g_pro_cls = 0; g_title_upgraded = 1;
+    }
     /* back to 60 Hz: still classic, inert at 60 fps, FG when the game drops to 30 */
     ini(FGP_AUTO, 0, 60, 2); boot(); frame120(1, t, sizeof(t));
     CHECK(!g_canvas_mode && native60_blocks_fg() && !strcmp(t, "VCFG: already 60 fps - FG starts if it drops to 30"));

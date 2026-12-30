@@ -15081,8 +15081,10 @@ static void ladder_finish_frame120(uint32_t handle)
             else snprintf(why_buf, sizeof(why_buf), "classic 2.36 from plugin_load (%s%s)",
                      g_ladder_cv_denied ? "canvas denied for title" : (cv_classic_title() ? "cv_classic_title" : "AUTO classic"),
                      strike ? ", .nopool" : ", no pool");
-            if (g_is_neo > 0 && g_pro_res_cls && g_pro_cls) vn_event_full(VN_PRO, PRO_N_CLS_AUTO, 0u, NULL);   // PROPATH: AUTO, or NEW above 1080p, fell back to classic
-            else vn_event_full(VN_LADDER_CLASSIC, 0u, fmt, "PLUGIN_LOAD");
+            if (g_is_neo > 0 && g_pro_res_cls && g_pro_cls) {   // PROPATH: AUTO, or NEW above 1080p, fell back to classic
+                // once per version: the refusal stays (classic_memo_keeps_on_upgrade), and the start that met it has said so itself
+                if (g_title_upgraded) vn_event_full(VN_PRO, PRO_N_CLS_AUTO, 0u, NULL);
+            } else vn_event_full(VN_LADDER_CLASSIC, 0u, fmt, "PLUGIN_LOAD");
         }
         why = why_buf;
         g_ladder_notified = 1;
