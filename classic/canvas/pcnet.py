@@ -503,7 +503,8 @@ def va_pixel(k, s, px, py, scale):
     fx, fy = k.fs(sx, k.cf(x0)), k.fs(sy, k.cf(y0))
     x1, y1 = k.clip(k.op('add', x0, 1), 0, QW - 1), k.clip(k.op('add', y0, 1), 0, QH - 1)
     x0, y0 = k.clip(x0, 0, QW - 1), k.clip(y0, 0, QH - 1)
-    v = [_vprev(k, s, k.op('add', k.op('mul', yy, QW), xx), scale) for yy, xx in ((y0, x0), (y0, x1), (y1, x0), (y1, x1))]
+    del x1, scale
+    v = _vprev_rows(k, s, x0, y0, y1)
     gx, gy = k.fs(f(1), fx), k.fs(f(1), fy)
     for c in range(2):
         out.append(k.fa(k.fm(gy, k.fa(k.fm(gx, v[0][c]), k.fm(fx, v[1][c]))),
@@ -564,6 +565,28 @@ def _vprev(k, s, cell, scale):
     b = k.op('shl', cell, 2)
     del scale                      # pc_vcopy stored the cleaned, scaled (gv_wide: decoded) vector
     return _ldh(k, d, b), _ldh(k, d, k.op('add', b, 2))
+
+
+def _vprev_rows(k, s, x0, y0, y1):
+    """vprev at (y0, x0), (y0, x1), (y1, x0), (y1, x1) for the bilinear taps, x1 = min(x0 + 1, QW - 1), x0 clamped to
+    the grid: one 64-bit load per row of the cell pair (min(x0, QW - 2), + 1) instead of a load per cell and half. On
+    the last column (x0 == x1 == QW - 1) both taps take the high cell of the pair, so every tap equals the per-cell load."""
+    d = _vdesc(k, s, 'vprev')
+    xb = k.v(f'call i32 @llvm.smin.i32(i32 {x0},i32 {QW - 2})')
+    edge = k.compare('sgt', x0, QW - 2)
+
+    def half(w, sh):
+        h = k.cast('trunc', k.op('lshr', w, sh) if sh else w, 'i32', 'i16')
+        return k.cast('fpext', k.cast('bitcast', h, 'i16', 'half'), 'half', 'float')
+
+    v = []
+    for yy in (y0, y1):
+        b = k.op('shl', k.op('add', k.op('mul', yy, QW), xb), 2)
+        w = k.v(f'call <2 x i32> @llvm.amdgcn.raw.buffer.load.v2i32(<4 x i32> {d},i32 {b},i32 0,i32 0)')
+        lo, hi = (k.v(f'extractelement <2 x i32> {w},i32 {j}') for j in (0, 1))
+        lo = k.sel(edge, hi, lo, 'i32')
+        v += [(half(lo, 0), half(lo, 16)), (half(hi, 0), half(hi, 16))]
+    return v
 
 
 def _cell(k, x, y, dx, dy, w=QW, h=QH):
@@ -813,7 +836,8 @@ def _va_pixel32(k, s, px, py, scale):
     fx, fy = k.fs(sx, k.cf(x0)), k.fs(sy, k.cf(y0))
     x1, y1 = k.clip(k.op('add', x0, 1), 0, QW - 1), k.clip(k.op('add', y0, 1), 0, QH - 1)
     x0, y0 = k.clip(x0, 0, QW - 1), k.clip(y0, 0, QH - 1)
-    v = [_vprev32(k, s, k.op('add', k.op('mul', yy, QW), xx), scale) for yy, xx in ((y0, x0), (y0, x1), (y1, x0), (y1, x1))]
+    del x1, scale
+    v = _vprev_rows(k, s, x0, y0, y1)
     gx, gy = k.fs(f(1), fx), k.fs(f(1), fy)
     return [k.fa(k.fm(gy, k.fa(k.fm(gx, v[0][c]), k.fm(fx, v[1][c]))),
                  k.fm(fy, k.fa(k.fm(gx, v[2][c]), k.fm(fx, v[3][c])))) for c in range(2)]
