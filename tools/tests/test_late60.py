@@ -151,7 +151,7 @@ def build_common_harness(root: pathlib.Path) -> tuple[str, dict[str, bool]]:
                       "        g_fps_win_t = now;")
     ladder_part = AC.fn(main_c, "static int late60_can_start(void)") + AC.without(
         between(main_c, "#define AUTO_CANVAS_FILE ", "// Shared FG context initializer"),
-        "static void camvec_rest_io(uint64_t now)", "static int camvec_scope_now(", "static void camvec_boot(void)", "static void prodiag_log_reg(",
+        "static int guard_rest(", "static void guards_rest_io(uint64_t now)", "static int camvec_scope_now(", "static void camvec_boot(void)", "static void prodiag_log_reg(",
         "static void prodiag_log_frame120(", "static void prodiag_wd_poll(", "static void prodiag_wd_look(", "static int crash_rotate_stale(void)")
     vout_fn = extract_fn(main_c, r"^static void vout_fg_ctx_init\(uint32_t handle, int from_vout\)\n\{")
     late60_fn = extract_fn(main_c, r"^static void late60_flip_step\(uint32_t handle, int from_vout\)\n\{")

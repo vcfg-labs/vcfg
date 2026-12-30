@@ -10764,7 +10764,7 @@ static int fg_stopped(void)
 // The canvas shows native frames because the game has turned to HDR after the start (canvas_stop_note 1): no reason is in g_inert_reason then either.
 static int canvas_hdr_stop(void) { return g_canvas_mode && __atomic_load_n(&cv_stop_why, __ATOMIC_RELAXED) == 1u && g_cv_scanout_fmt == 0x88740000u; }
 static int full_state(void);   // FULL RATE: OptState.full
-static void camvec_rest_io(uint64_t now);
+static void guards_rest_io(uint64_t now);
 // Option status (opt_status.h) from the settings c and the state the flip hooks copied (g_st_*) or keep anyway.
 static void opt_state_now(const fg_config_t *c, OptState *s)
 {
@@ -11667,7 +11667,7 @@ static void *io_thread(void *arg)
             if (flst_line(sceKernelGetProcessTime(), flip_dcb_max(), fl, sizeof(fl))) lg("%s\n", fl);
         }
         pro_front_tick(sceKernelGetProcessTime());   // start_mark.h: a PS4 Pro start that is not proven yet, is the game in front?
-        camvec_rest_io(sceKernelGetProcessTime());   // the camera path's guard, while the game is left alone
+        guards_rest_io(sceKernelGetProcessTime());   // the guards of the late start and of the camera path, while the game is left alone or behind the PS menu
         IOP(3);
         warm_tick(sceKernelGetProcessTime());   // WARM OFF: generation runs well in this title
         vs_io_tick(sceKernelGetProcessTime(), ses_collect);   // session summary: at once, then every 30 s
@@ -14007,10 +14007,11 @@ static void from60_ask(void)
 static void from60_mark(int alone)
 {
     static int owed, cam;
+    int l = 1, c = 1;   // 2: the io thread has taken it away and brings it back (guards_rest_io)
     if (g_inject_on != 8) { owed = cam = 0; return; }
     if (alone) {
-        if (__atomic_exchange_n(&g_late60_strike_armed, 0, __ATOMIC_ACQ_REL) == 1) { late60_strike_clear(); owed = 1; }
-        if (__atomic_exchange_n(&g_camvec_strike_armed, 0, __ATOMIC_ACQ_REL) == 1) { vstrike_clear("camvec"); cam = 1; }
+        if (__atomic_compare_exchange_n(&g_late60_strike_armed, &l, 0, 0, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) { late60_strike_clear(); owed = 1; }
+        if (__atomic_compare_exchange_n(&g_camvec_strike_armed, &c, 0, 0, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) { vstrike_clear("camvec"); cam = 1; }
         return;
     }
     if (!(owed | cam) || __atomic_load_n(&g_fg60_hold, __ATOMIC_ACQUIRE)) return;
@@ -14515,8 +14516,8 @@ static void __attribute__((unused)) late60_strike_path(char *out, size_t cap)
     snprintf(out, cap, LOG_DIR "/late60-%s.strike", g_title_id);
 }
 
-// "late60 <n>": n starts in a row ended before the good frames (as vstrike below, CAMPUB2). 1 = a player who closed the game
-// inside those ~20 s, or a start that was killed: tried again. 2 = off; a crash in them writes 2 at once (debug_hooks.h).
+// "late60 <n>": n starts in a row ended before the good frames (as vstrike below, CAMPUB2). 1 = an end nobody can explain: tried again. 2 = off;
+// a crash in them writes 2 at once (debug_hooks.h). A game closed in the PS menu leaves what it has found (guards_rest_io).
 static int g_late60_leftover = 0;
 // _read: 0 = no file, else 1 or 2.
 static int __attribute__((unused)) late60_strike_read(void)
@@ -14565,7 +14566,7 @@ static void __attribute__((unused)) late60_strike_clear(void)
 // .strike written before the set-up, removed after LATE60_GOOD_FG_FRAMES good FG frames, deleted by a new plugin version
 // (late60 keeps its own four helpers: test_late60_step compiles them by name; its file has the same counter).
 // CAMPUB2: the file holds a counter, "<kind> <n>": the sessions in a row that set the feature up and ended before the
-// good frames (a crash, or a player who quit inside those ~20 s - both leave the file). An old-format / unreadable text
+// good frames (a crash, or an end nobody can explain; not a game closed in the PS menu, guards_rest_io). An old-format / unreadable text
 // counts as 1. The caller decides what a count means (camvec: 1 = try again and write 2, 2 = off).
 static void vstrike_path(const char *kind, char *out, size_t cap) { snprintf(out, cap, LOG_DIR "/%s-%s.strike", kind, g_title_id); }
 static int vstrike_count(const char *txt)   // "<kind> <n>": n; anything else (old format, garbage) -> 1 (the file exists)
@@ -14623,7 +14624,7 @@ static int camvec_decide(const char *txt, const char *title)
     }
     return late60_decide(txt, title);
 }
-static volatile int g_camvec_strike_armed = 0;   // 1: the mark is on the disk; 2: taken away while the game is left alone (camvec_rest_io)
+static volatile int g_camvec_strike_armed = 0;   // 1: the mark is on the disk; 2: taken away while the game is left alone (guards_rest_io), as g_late60_strike_armed
 static volatile uint32_t g_camvec_fg_good = 0;
 static int g_camvec_leftover = 0;   // CAMPUB2: the strike counter found at plugin load (0 none, 1 one earlier session)
 static int camvec_strike_arm(void)   // gv's IO thread, before the camera path's set-up (the write stays before the map)
@@ -14656,24 +14657,38 @@ static void camvec_note_good_fg_frame(void)   // the flip paths, next to late60_
         STAGE("camvec: %u good FG frames with the camera path -> removed " LOG_DIR "/camvec-%s.strike", n, g_title_id);
     }
 }
-// io thread: the game makes the display's rate and is left alone (FULL RATE, Force FG at 60 Hz). No generated frame comes that would take the mark away, and
-// a start that is closed then would leave it: two in a row, and the camera path was off for this version. So the file goes back to what this start has
-// found, and is there again as soon as pairs come back (not when generation is switched off meanwhile). A look, open for 1.5 s, changes nothing.
-static void camvec_rest_io(uint64_t now)
+// io thread, for both guards (late60, camvec): the player's own end of a game says nothing. Two states in which no generated frame comes that would take the
+// mark away, or in which the game is closed by hand: it makes the display's rate and is left alone (FULL RATE, Force FG at 60 Hz), and the PS menu is open
+// over a picture that moved until then (start_mark.h SM_LEFT). The file goes back to what this start has found, and is there again when the pairs come back
+// (not when generation is switched off meanwhile), and at once when the picture stands still behind the menu. A crash meanwhile counts as ever
+// (camvec_crashed; debug_hooks.h for late60). A look of FULL RATE, open for 1.5 s, changes nothing.
+static void late60_found(void) { if (g_late60_leftover) vstrike_write("late60", 1); else late60_strike_clear(); }
+static void camvec_found(void) { if (g_camvec_leftover) vstrike_write("camvec", g_camvec_leftover); else vstrike_clear("camvec"); }
+static int camvec_put(void) { return vstrike_write("camvec", g_camvec_leftover + 1); }
+static int guard_rest(volatile int *armed, int away, int back, int (*put)(void), void (*found)(void))   // 1: taken away now
+{
+    int want = __atomic_load_n(armed, __ATOMIC_ACQUIRE);
+    if (want == 1 && away) {
+        if (!__atomic_compare_exchange_n(armed, &want, 2, 0, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) return 0;   // its 600th frame, just now
+        found();
+        return 1;
+    }
+    if (want == 2 && back && put() && !__atomic_compare_exchange_n(armed, &want, 1, 0, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) found();   // the set-up was refused meanwhile
+    return 0;
+}
+static void guards_rest_io(uint64_t now)
 {
     static uint64_t next;
-    const int is = __atomic_load_n(&g_camvec_strike_armed, __ATOMIC_ACQUIRE);
-    if (!is || now < next) return;
+    static SmLook look;
+    if (!__atomic_load_n(&g_camvec_strike_armed, __ATOMIC_ACQUIRE) && !__atomic_load_n(&g_late60_strike_armed, __ATOMIC_ACQUIRE)) { if (look.t) memset(&look, 0, sizeof(look)); return; }
+    if (now < next || __atomic_load_n(&g_in_crash, __ATOMIC_ACQUIRE)) return;
     next = now + 250000ull;
-    const int alone = full_state() == 1 || (g_f60_rest.rest && !g_f60_rest.look), look = full_state() == 2 || (g_f60_rest.rest && g_f60_rest.look);
-    int want = is;
-    if (is == 1 && alone) {
-        if (!__atomic_compare_exchange_n(&g_camvec_strike_armed, &want, 2, 0, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) return;   // its 600th frame, just now
-        if (g_camvec_leftover) vstrike_write("camvec", g_camvec_leftover); else vstrike_clear("camvec");
-        lg("camvec: the game is left alone: the crash guard waits\n");
-    } else if (is == 2 && !alone && !look && fg_live_now() == 1 && vstrike_write("camvec", g_camvec_leftover + 1)) {
-        if (!__atomic_compare_exchange_n(&g_camvec_strike_armed, &want, 1, 0, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) vstrike_clear("camvec");   // the set-up was refused meanwhile
-    }
+    const char f = pro_front_look(&look, now);
+    const int alone = full_state() == 1 || (g_f60_rest.rest && !g_f60_rest.look), away = alone || f == SM_LEFT;
+    const int looks = full_state() == 2 || (g_f60_rest.rest && g_f60_rest.look), back = !away && !looks && (f == SM_STILL || fg_live_now() == 1);
+    const int l = guard_rest(&g_late60_strike_armed, away, back, late60_strike_write, late60_found);
+    const int c = guard_rest(&g_camvec_strike_armed, away, back, camvec_put, camvec_found);
+    if (l || c) lg("crash guard of%s%s waits: %s\n", l ? " the late start" : "", c ? " the camera path" : "", alone ? "the game is left alone" : "the PS menu is open");
 }
 // The crash handler: the mark is away while the game is left alone and for a moment behind it. The path runs on then (it follows the camera in every frame)
 static void camvec_crashed(void)
@@ -15486,7 +15501,7 @@ static void late60_flip_step(uint32_t handle, int from_vout)
 #else
     int hold = 0;
 #endif
-    if (!hold && !__atomic_load_n(&g_late60_strike_armed, __ATOMIC_RELAXED)) {
+    if (!hold && __atomic_load_n(&g_late60_strike_armed, __ATOMIC_RELAXED) != 1) {
         if (!late60_strike_write()) {
             if (!first) {
                 g_detected_60fps = 1;
@@ -15569,14 +15584,15 @@ static void pro_cv_note_good_fg_frame(void)
 
 static void late60_note_good_fg_frame(void)
 {
-    if (!__atomic_load_n(&g_late60_strike_armed, __ATOMIC_RELAXED)) return;
+    if (__atomic_load_n(&g_late60_strike_armed, __ATOMIC_RELAXED) != 1) return;   // 2: as the camera path's, the mark comes back and goes here
     if (__atomic_load_n(&g_mem_hibernating, __ATOMIC_ACQUIRE)) return;
 #ifdef CV_WINDOW
     if (g_canvas_mode && __atomic_load_n(&cv_fault, __ATOMIC_ACQUIRE) != 0) return;
 #endif
     uint32_t n = __atomic_add_fetch(&g_late60_fg_good, 1u, __ATOMIC_ACQ_REL);
+    int one = 1;
     if (n >= LATE60_GOOD_FG_FRAMES &&
-        __atomic_exchange_n(&g_late60_strike_armed, 0, __ATOMIC_ACQ_REL) == 1) {
+        __atomic_compare_exchange_n(&g_late60_strike_armed, &one, 0, 0, __ATOMIC_ACQ_REL, __ATOMIC_RELAXED)) {
         late60_strike_clear();
         STAGE("late60: %u good FG frames completed -> removed " LOG_DIR "/late60-%s.strike",
               n, g_title_id);
