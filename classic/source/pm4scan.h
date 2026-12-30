@@ -56,6 +56,8 @@
 #define CB_CLEAR0 11
 #define CB_CLEAR1 12
 // ---- SH register indices: (byte address - 0xB000) / 4 ----
+#define SH_PGM_LO_PS            0x008
+#define SH_PGM_HI_PS            0x009
 #define SH_USER_DATA_PS_0       0x00C
 #define SH_USER_DATA_VS_0       0x04C
 #define SH_COMPUTE_NUM_THREAD_X 0x207
@@ -248,8 +250,17 @@ typedef struct {
     uint64_t by, by_size; uint32_t by_kind, by_w, by_h, by_draw;   // the first write into its memory behind `last`: fmt | num << 8 | depth << 16, ~0 a DMA
     uint32_t rd_ps, rd_cs, rd_last;              // passes over the screen and dispatches that bind it, the draw count at the last one
     uint64_t cs; uint32_t cs_draw;               // the first dispatch behind `last` that binds another texture in its memory (it may write it)
+    uint32_t sq;                                 // a velocity of roots and signs in 2_10_10_10 UNORM (pm4_sq_shader): PM4_SQ_*, 0 = none of that kind
 } pm4_uv_t;
 #define PM4_MAX_UVF 8u
+#define PM4_MAX_UVQ 2u
+// Such a target is colour, normals or HDR to everybody who looks at its format. What it holds is said by the pixel shader of the pass that fills it:
+// the roots of two values, and an alpha that is put together from 1/3 and 2/3, the two signs. n dwords of its code -> which channels hold x and y:
+// where the shader exports the constant 1.0 tells. PM4_SQ_YZ also where that is not seen
+enum { PM4_SQ_NO, PM4_SQ_YZ, PM4_SQ_XY };
+#define PM4_SQ_DW   256u          // so much of the code is read
+#define PM4_SQ_TRY  8u            // so many shaders of a frame are looked at
+uint32_t pm4_sq_shader(const uint32_t *w, uint32_t n);
 // ---- draws that put a picture on a target of the size of the scan-out (scene_rect.h) ----
 #define PM4_MAX_BLIT  24u
 #define PM4_BLIT_VERTS 6u     // a picture is put up by a triangle or a quad; more in one draw are letters and icons
@@ -411,7 +422,7 @@ typedef struct {
     uint32_t light, stop_pos[PM4_MAX_DEPTH + 1], stop_tot[PM4_MAX_DEPTH + 1], rs_lpos[PM4_MAX_DEPTH + 1], rs_ltot[PM4_MAX_DEPTH + 1];
     // 16_16 UINT / SINT targets of draws with depth and two or more colour targets (uv_on, with PM4_SIZES only: one frame, one walk). What else
     // the frame does with their memory behind their last draw. And 16_16 FLOAT, 16_16_16_16 FLOAT with three or more: PM4_MAX_UVF of them, nuvf
-    uint32_t uv_on, nuv, nuvf; pm4_uv_t uv[4u + PM4_MAX_UVF];
+    uint32_t uv_on, nuv, nuvf, nuvq, sq_n; uint64_t sq_pc; pm4_uv_t uv[4u + PM4_MAX_UVF + PM4_MAX_UVQ];   // nuvq: of pm4_sq_shader; a draw with depth into colour 0 alone
     uint32_t pic_w, pic_h, nblit, blit_all, blit_cur, draw_n; pm4_blit_t blit[PM4_MAX_BLIT];   // pic_w 0: not asked for (PM4_SIZES only)
     uint32_t own_drawn, own_read, own_cs, own_seen;   // bit i: the frame drew into own[i]; a draw bound it as a texture before that,
                                 // i.e. an older picture; a compute shader bound it, to read or to write; anything bound it
@@ -439,6 +450,7 @@ typedef struct {
     uint64_t (*clock)(void *user); void *user; uint64_t until;   // 0: no limit
     uint32_t reg[8], have;                       // the slot's registers of this frame
     uint64_t base; uint32_t dw, late;            // found: the address; dwords gone over in this frame; out of time
+    uint32_t tile1;                              // key: tile mode + 1, 0 = any. A display buffer may have the format, pitch and size of a target of the scene
     uint32_t skip, stop, at;                     // of the next list: dwords to leave out, to stop at (0 = its end); where it was found or the time was up
 } pm4_find_t;
 int pm4_find_cb(pm4_find_t *k, const uint32_t *dcb, uint32_t ndw);   // 1 = found, 0 = not in this list

@@ -74,6 +74,11 @@ int  gv_scene_rect(float r[4], uint32_t *ser);   // scene_rect.h
 int  gv_scene_rect_wanted(void);
 void gv_scene_rect_ready(int on);
 int  gv_mvfg_wide_px(void);
+// a velocity packed into 2_10_10_10 (velfind.h): gv_mvfg_packed 1 = the T# of the last gv_mvfg_target is such a one, the canvas unpacks it first (sqv8), the decode
+// is that of the unpacked values. wanted: memory for that is asked for; ready: 1 there it is, -1 there is none
+int  gv_mvfg_packed(void);
+int  gv_packed_wanted(void);
+void gv_packed_ready(int r);
 int  gv_mvfg_target(uint32_t t[8], uint64_t *addr, uint32_t *bytes, uint32_t *gen, float *scale);
 void gv_mvfg_invalid(void);
 // gvcache (/data/bb_probe/gvcache-<CUSA>.txt): the canvas reports one good check of the velocity target / one plausible

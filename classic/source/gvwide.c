@@ -23,6 +23,7 @@ uint32_t gvw_bpp_ext(uint32_t fmt, uint32_t num)
     if (b) return b;
     if (fmt == 12u && gvw_num_ok(num)) return 8u;       // 16_16_16_16 FLOAT / SNORM / UNORM (TAA-confirmed)
     if (fmt == 5u && (num == 4u || num == 5u)) return 4u;   // 16_16 UINT / SINT: velfind.h only, read as UNORM / SNORM
+    if (fmt == 9u && num == 0u) return 4u;                  // 2_10_10_10 UNORM of roots and signs: velfind.h only, unpacked by sqv8
     return 0u;
 }
 
@@ -42,7 +43,7 @@ int gvw_eligible(uint32_t depth, uint32_t fmt, uint32_t num, uint32_t w, uint32_
 int gvw_eligible_ext(uint32_t depth, uint32_t fmt, uint32_t num, uint32_t w, uint32_t h, uint32_t flags, int score,
                      uint32_t dw, uint32_t dh, int taa)
 {
-    if (taa && (fmt == 12u || (fmt == 5u && (num == 4u || num == 5u)))) {
+    if (taa && (fmt == 12u || (fmt == 9u && num == 0u) || (fmt == 5u && (num == 4u || num == 5u)))) {
         if (depth) return GVW_DEPTH;
         if (!gvw_bpp_ext(fmt, num)) return GVW_NUM;
         if (flags & (GVW_F_ALIASED | GVW_F_MSAA | GVW_F_DISPLAY)) return GVW_FLAGS;
@@ -161,6 +162,11 @@ int gvw_hyps_ext(const gvw_cfg_t *c, uint32_t fmt, uint32_t num, uint32_t pitch,
                  uint32_t dh, gvw_dec_t *out, int max)
 {
     if (max < 1) return 0;
+    if (fmt == 9u && !(c && c->forced)) {   // unpacked it is a FLOAT share of half the picture, y up, from the new place to the old one. Two layouts of the channels
+        gvw_set(&out[0], .5f * (float)dw, -.5f * (float)dh, 0.f, 0.f, "sq-yz");
+        if (max > 1) gvw_set(&out[1], .5f * (float)dw, -.5f * (float)dh, 0.f, 0.f, "sq-xy");
+        return max > 1 ? 2 : 1;
+    }
     gvw_dec_t o[GVW_MAXH_EXT + 2];
     int m = gvw_hyps_sz(c, fmt == 12u ? 5u : fmt, num, pitch, tw, th, dw, dh, o, GVW_MAXH + 2);
     if (m < 1 || (c && c->forced)) {

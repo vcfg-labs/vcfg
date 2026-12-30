@@ -954,8 +954,8 @@ def check_warp_baseline() -> None:
             ir = ir.replace(a, b)
         assert optimized_ir(f"{name}_same_size", ir) == base, f"{name}: not the 9dfb76f4 shader when mid1080 is not used"
 
-    # feat120 UPS: ups4 (the upscaler), and rin8 / rout8 (scene_rect.h) are new shaders and are taken out first; all others must be the ones of 9dfb76f4
-    text = re.sub(r"#define (?:UPS4|RIN8|ROUT8)_RSRC1 .*?\n\};\n\n?", "", (SRC / "shaders.h").read_text(encoding="utf-8").replace("\r\n", "\n"), flags=re.S)
+    # feat120 UPS: ups4 (the upscaler), rin8 / rout8 (scene_rect.h) and sqv8 (velfind.h) are new shaders and are taken out first; all others must be the ones of 9dfb76f4
+    text = re.sub(r"#define (?:UPS4|RIN8|ROUT8|SQV8)_RSRC1 .*?\n\};\n\n?", "", (SRC / "shaders.h").read_text(encoding="utf-8").replace("\r\n", "\n"), flags=re.S)
     cur = shader_blocks(text)
     was = shader_blocks(git_show("classic/source/shaders.h"))
     assert cur.keys() == was.keys()
@@ -1028,7 +1028,7 @@ def check_static_invariants() -> None:
         # feat120 UPS: ups4.ll is a new shader of its own stage (flag upscale); no classic pass uses it
         assert set(d) <= {"classic/shaders/ups4.ll", "classic/shaders/warp8.ll", "classic/shaders/warp8g.ll", "classic/source/shaders.h",
                           "classic/shaders/me1.ll", "classic/shaders/me1c.ll", "classic/shaders/osd8.ll",
-                          "classic/shaders/rin8.ll", "classic/shaders/rout8.ll"}, \
+                          "classic/shaders/rin8.ll", "classic/shaders/rout8.ll", "classic/shaders/sqv8.ll"}, \
             f"unexpected shader diff vs 9dfb76f4: {d}"
         check_warp_baseline()
     else:

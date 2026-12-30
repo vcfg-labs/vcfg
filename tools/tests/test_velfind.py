@@ -341,7 +341,7 @@ BROKEN = [
     ("pm4scan.c", "a nested buffer ends the list", "            if (!chain) d++;", "            if (!chain) (void)0;"),
     ("pm4scan.c", "no end of the time", "k->late = 1u; k->at = FIND_AT(); return 0;", "k->late = 0u;"),
     ("pm4scan.c", "what was written before the pass counts", "u->draws++; u->last = f->draws; u->by_draw = 0;", "u->draws++; u->last = f->draws;"),
-    ("pm4scan.c", "a pass without depth", "ncb >= (t[i].d.fmt == 12u ? 3 : 2) && zon && t[i].w", "ncb >= (t[i].d.fmt == 12u ? 3 : 2) && t[i].w"),
+    ("pm4scan.c", "a pass without depth", "            zon && t[i].w >= 640u", "            t[i].w >= 640u"),
     ("pm4scan.c", "a DMA is no write", "if (f->uv_on) uv_wrote(f, dst, nbytes, ~0u, 0, 0, -1);", ""),
 ]
 

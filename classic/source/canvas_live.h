@@ -3687,6 +3687,53 @@ static uint32_t cv_rect_strips(const float r[4], int band, uint32_t o[4][4])
 }
 #endif
 
+#ifdef CV_SQV
+/* A velocity packed into 2_10_10_10 (velfind.h): sqv8 unpacks it in front of the canvas into 960x540 texels of 16_16 FLOAT in memory of ours, and the canvas
+   reads that like any target of half the size; its own shaders have no room for another decode. The texels are those the canvas would have read.
+   Memory: tables (0x100 a slot, two time stamps at 0xC0), code, the texels. Taken by the io thread when a look has found such a target */
+#define CV_SQV_CODE 0x4000u
+#define CV_SQV_V    0x10000u
+#define CV_SQV_MEM  0x210000u
+#define CV_SQV_TRY  5u
+_Static_assert(CV_SQV_CODE + sizeof(sqv8_code) <= CV_SQV_V && CV_SQV_V + 960u * 540u * 4u <= CV_SQV_MEM, "packed velocity: memory");
+static uint8_t *volatile cv_sqv_mem;
+static uint32_t cv_sqv_used, cv_sqv_tn;
+static uint64_t cv_sqv_ticks;
+static void canvas_sqv_io(void)
+{
+    static uint32_t tries; static uint64_t next;
+    const uint64_t now = sceKernelGetProcessTime();
+    if (cv_sqv_mem || !gv_packed_wanted() || now < next) return;
+    uint8_t *m = alloc_gv_dm_only(CV_SQV_MEM, 0x10000u, 3 /* WC_GARLIC */);   /* as canvas_rect_io */
+    size_t fa = 0;
+    if (!m && ((int32_t (*)(size_t *))(void *)sceKernelAvailableFlexibleMemorySize)(&fa) == 0 && fa >= CV_SQV_MEM + (16u << 20)) m = alloc_flex_gpu(CV_SQV_MEM, 0x10000u);
+    if (!m) {
+        next = now + 10000000u;
+        lg("CANVAS: packed velocity: no 0x%x bytes free enough (FlexibleMemory 0x%zx), try %u of %u\n", CV_SQV_MEM, fa, tries + 1u, CV_SQV_TRY);
+        if (++tries >= CV_SQV_TRY) gv_packed_ready(-1);
+        return;
+    }
+    memset(m, 0, CV_SQV_MEM);
+    memcpy(m + CV_SQV_CODE, sqv8_code, sizeof(sqv8_code));
+    CV_SFENCE();
+    __atomic_store_n(&cv_sqv_mem, m, __ATOMIC_RELEASE);
+    gv_packed_ready(1);
+    lg("CANVAS: packed velocity: 0x%x bytes at %p (%s): sqv8 unpacks it in front of the canvas\n", CV_SQV_MEM, (void *)m, fa ? "FlexibleMemory" : "Garlic");
+}
+/* the ticks sqv8 took in the frame of this slot, once */
+static uint64_t canvas_sqv_time(uint32_t slot)
+{
+    uint8_t *m = cv_sqv_mem;
+    if (!m) return 0u;
+    volatile uint64_t *s = (volatile uint64_t *)(m + (slot & 7u) * 0x100u + 0xC0u);
+    const uint64_t a = s[0], b = s[1];
+    if (!a || b <= a) return 0u;
+    s[0] = s[1] = 0u;
+    cv_sqv_ticks += b - a; cv_sqv_tn++;
+    return b - a;
+}
+#endif
+
 static uint32_t *canvas_stamp(uint32_t *p, uint64_t addr, int counter, uint32_t value)
 {
     *p++ = PKT3(0x47, 5, 0);
@@ -3905,6 +3952,9 @@ static void canvas_harvest(void)
     cv_c2_pend = 0u;
 #endif
 #if CV_MV_FG
+#ifdef CV_SQV
+    gov_ticks += canvas_sqv_time(cv_pending_slot);
+#endif
     if (cv_mv_pend) cv_np_fresh(ev_stats, CV_GMV_STATS_BYTES);
 #if CV_CAMMV
     if (cv_cam_pend) {   /* a camera frame: its own trust (canvas_cam_judge), none of the game-vector state below */
@@ -4875,6 +4925,9 @@ static uint32_t canvas_build_locked(uint32_t **out, uint64_t B, const uint64_t *
     }
 #endif
 #if CV_MV_FG
+#ifdef CV_SQV
+    uint8_t *smem = NULL; uint32_t svt[8]; float sdec[4] = { 0.f, 0.f, 0.f, 0.f };
+#endif
     int pcmode = 0;
     int wguard = 0;   /* pcw '0' (gw2 guard): gv_wide target -> no pcnet, the gather (decode); no vprev next frame; pc-lite: native */
     uint32_t mvmode = 0, mbytes = 0, mgen = 0;
@@ -5084,6 +5137,16 @@ static uint32_t canvas_build_locked(uint32_t **out, uint64_t B, const uint64_t *
             __atomic_store_n(&cv_mvg_mvmode, 0u, __ATOMIC_RELAXED);
             __atomic_store_n(&cv_mvg_vtgt, 0u, __ATOMIC_RELAXED);
         }
+#ifdef CV_SQV
+        if (mvmode && !cammode && !egomode && gv_mvfg_packed()) {   /* unpacked by sqv8: half the size, 16_16 FLOAT. The rectangle below reads that one */
+            uint8_t *const sm = __atomic_load_n(&cv_sqv_mem, __ATOMIC_ACQUIRE);
+            if (sm && cv_mv_wide) {
+                memcpy(svt, t + (CV_GTABLE + 32u) / 4u, 32u); smem = sm;
+                canvas_float_texture(t + (CV_GTABLE + 32u) / 4u, (uint64_t)(uintptr_t)sm + CV_SQV_V, 960u, 540u, 960u, 5u);
+                memcpy(sdec, wd, sizeof(sdec));
+            } else { mvmode = 0u; vtgt = 0; shadow = 0; cv_mv_wide = 0u; }
+        }
+#endif
 #ifdef CV_RECT
         if (rect > 0 && mvmode && !cammode && !egomode) {   /* the velocity comes from rin8: half the size, the game's bits */
             uint32_t *vt = t + (CV_GTABLE + 32u) / 4u;
@@ -5611,6 +5674,29 @@ static uint32_t canvas_build_locked(uint32_t **out, uint64_t B, const uint64_t *
     }
 #endif
     *p++ = PKT3(0x76, 4, 1); *p++ = 0x207; *p++ = 64; *p++ = 1; *p++ = 1;
+#if CV_MV_FG && defined(CV_SQV)
+    if (smem && mvmode) {
+        uint32_t *st = (uint32_t *)(smem + (slot & 7u) * 0x100u);
+        const uint64_t sa = (uint64_t)(uintptr_t)st, sc = (uint64_t)(uintptr_t)smem + CV_SQV_CODE;
+        const uint32_t sw = (svt[2] & 16383u) + 1u, sh = ((svt[2] >> 14) & 16383u) + 1u;
+        const float k[2] = { (float)sw * (1.f / 1920.f), (float)sh * (1.f / 1080.f) };
+        memcpy(st, svt, 32u);
+        make_v(st + 8, (uint64_t)(uintptr_t)smem + CV_SQV_V, 960u * 540u * 4u);
+        memcpy(st + 12, k, 8u); st[14] = sw - 1u; st[15] = sh - 1u;
+        p = canvas_stamp(p, sa + 0xC0u, 1, 0);
+        *p++ = PKT3(0x76, 3, 1); *p++ = 0x240; *p++ = (uint32_t)sa; *p++ = (uint32_t)(sa >> 32);
+        *p++ = PKT3(0x76, 3, 1); *p++ = 0x20C; *p++ = (uint32_t)(sc >> 8); *p++ = (uint32_t)(sc >> 40);
+        *p++ = PKT3(0x76, 3, 1); *p++ = 0x212; *p++ = SQV8_RSRC1; *p++ = SQV8_RSRC2;
+        *p++ = PKT3(0x15, 4, 1); *p++ = 120u; *p++ = 68u; *p++ = 1; *p++ = 1;
+        PASS_BARRIER();
+        p = canvas_stamp(p, sa + 0xC8u, 1, 0);
+        const uint32_t un = cv_sqv_used++;
+        if (!un || un == 300u || un % 9000u == 8999u)
+            lg("CANVAS: PACKED VELOCITY USED in %u frames: %010llx %ux%u 2_10_10_10, channels %u %u, decode x %.4f * v, y %.4f * v, %s | sqv8 %u us a frame on the GPU (%u measured)\n", un + 1u,
+               (unsigned long long)maddr, sw, sh, (svt[3] & 7u) - 4u, ((svt[3] >> 3) & 7u) - 4u, (double)sdec[0], (double)sdec[1], shadow ? "in the check" : "for the picture",
+               cv_sqv_tn && cv_rate ? (uint32_t)(cv_sqv_ticks * 1000ull / cv_rate / cv_sqv_tn) : 0u, cv_sqv_tn);
+    }
+#endif
 #ifdef CV_RECT
     if (rect > 0 && (zread || rvel)) {
         uint32_t *rt = (uint32_t *)(rmem + (slot & 7u) * 0x400u);

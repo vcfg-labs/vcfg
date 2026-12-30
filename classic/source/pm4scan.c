@@ -122,7 +122,7 @@ void pm4_frame_begin(pm4_frame_t *f)
     f->us = 0; f->abort = 0; f->abort_at_dw = 0;
     f->badpkt = f->bad_hdr = f->bad_at_dw = 0;
     f->nrt = 0; f->nmark = 0; f->cur_mark = 0;
-    f->own_drawn = f->own_read = f->own_cs = f->own_seen = 0; f->nuv = f->nuvf = 0; f->nblit = f->blit_all = f->blit_cur = f->draw_n = 0;
+    f->own_drawn = f->own_read = f->own_cs = f->own_seen = 0; f->nuv = f->nuvf = f->nuvq = f->sq_n = 0; f->sq_pc = 0; f->nblit = f->blit_all = f->blit_cur = f->draw_n = 0;
     memset(&f->trk, 0, sizeof(f->trk));
     f->trk.lw_entry = -1; f->trk.al_entry = -1;
     f->last_set = 0; f->pending_tsharp = 0;
@@ -741,22 +741,79 @@ static void uv_wrote(pm4_frame_t *f, uint64_t base, uint64_t size, uint32_t kind
         u->by = base; u->by_size = size; u->by_kind = kind; u->by_w = w; u->by_h = h; u->by_draw = f->draws;
     }
 }
+uint32_t pm4_sq_shader(const uint32_t *w, uint32_t n)
+{
+    uint32_t roots = 0, third = 0, one[4], none = 0, i = 0;   // one[]: the registers that hold a packed pair which begins with 1.0
+    while (i < n) {
+        const uint32_t x = w[i], y = i + 1u < n ? w[i + 1u] : 0u, e = x >> 26;
+        uint32_t k = 1u, lit = 0u;
+        if (!(x >> 31)) {                                  // VOP2, VOP1, VOPC
+            const uint32_t op = x >> 25;
+            lit = (x & 511u) == 255u || op == 0x20u || op == 0x21u; k += lit;
+            if (op == 0x3Fu) roots += (x >> 9 & 255u) == 0x33u;
+            if (op == 0x2Fu && (x & 511u) == 242u && none < 4u) one[none++] = x >> 17 & 255u;   // v_cvt_pkrtz_f16_f32 v, 1.0, ..
+        } else if (x >> 30 == 2u) {                        // scalar
+            const uint32_t t = x >> 23;
+            if (t == 0x17Fu) { if ((x >> 16 & 127u) == 1u) break; }   // s_endpgm
+            else if (t == 0x17Du) lit = (x & 255u) == 255u;
+            else if (x >> 28 == 11u && t != 0x17Eu) k += (x >> 23 & 31u) == 21u;
+            else lit = (x & 255u) == 255u || (x >> 8 & 255u) == 255u;
+            k += lit;
+        } else if (x >> 27 == 0x18u) { lit = !(x >> 8 & 1u) && (x & 255u) == 255u; k += lit; lit = 0u; }   // a load; the literal is an offset
+        else if (e != 0x32u) {                             // all others but the interpolation take two dwords
+            k = 2u;
+            if (e == 0x34u) {
+                const uint32_t op = x >> 17 & 511u;
+                roots += op == 0x180u + 0x33u;
+                if (op == 0x100u + 0x2Fu && (y & 511u) == 242u && !(y >> 29) && none < 4u) one[none++] = x & 255u;
+            }
+            if (e == 0x3Eu && !(x >> 4 & 63u)) {           // the export to colour 0, all four channels in two packed pairs
+                if (roots < 2u || third != 3u || (x & 0x40Fu) != 0x40Fu) return PM4_SQ_NO;
+                uint32_t how = PM4_SQ_YZ;
+                for (uint32_t j = 0; j < none; j++) if (one[j] == (y >> 8 & 255u)) how = PM4_SQ_XY;
+                for (uint32_t j = 0; j < none; j++) if (one[j] == (y & 255u)) how = PM4_SQ_YZ;
+                return how;
+            }
+        }
+        if (lit) {   // 1/3 and 2/3, or a little beside: they have to become 1 and 2 of 3
+            if (y >= 0x3EA8F5C3u && y <= 0x3EACCCCDu) third |= 1u;   // .33 .. .3375
+            if (y >= 0x3F28F5C3u && y <= 0x3F2CCCCDu) third |= 2u;   // .66 .. .675
+        }
+        i += k;
+    }
+    return PM4_SQ_NO;
+}
+// the pixel shader bound now
+static uint32_t uv_sq(pm4_frame_t *f)
+{
+    const uint64_t pc = (uint64_t)(f->sh[SH_PGM_HI_PS] & 0xFFu) << 40 | (uint64_t)f->sh[SH_PGM_LO_PS] << 8;
+    uint32_t w[PM4_SQ_DW], n = PM4_SQ_DW;
+    if (pc == f->sq_pc || f->sq_n >= PM4_SQ_TRY || pc < 0x100000ull || pc >= (1ull << 47)) return PM4_SQ_NO;
+    f->sq_pc = pc; f->sq_n++;
+    if (!f->readable((const void *)(uintptr_t)pc, sizeof(w), f->user) || (f->readable_fresh && !f->readable_fresh((const void *)(uintptr_t)pc, sizeof(w), f->user))) return PM4_SQ_NO;
+    memset(w, 0, sizeof(w));
+    pm4_snap_safe(f, w, (const uint32_t *)(uintptr_t)pc, &n);
+    return n ? pm4_sq_shader(w, n) : PM4_SQ_NO;
+}
 static void uv_draw(pm4_frame_t *f, const tgt_t *t, int n, int zon)
 {
     int ncb = 0;
     for (int i = 0; i < n; i++) ncb += t[i].slot < 8u;
     for (int i = 0; i < n; i++) {
         const int fl = t[i].d.num == 7u && (t[i].d.fmt == 5u || t[i].d.fmt == 12u);
-        const int in = t[i].slot < 8u && (fl || (t[i].d.fmt == 5u && (t[i].d.num == 4u || t[i].d.num == 5u))) && !(t[i].flags & PM4RT_MSAA);
+        const int sq = t[i].d.fmt == 9u && t[i].d.num == 0u;
+        const int in = t[i].slot < 8u && (fl || sq || (t[i].d.fmt == 5u && (t[i].d.num == 4u || t[i].d.num == 5u))) && !(t[i].flags & PM4RT_MSAA);
         uint32_t j = 0;
         while (in && j < f->nuv && !(f->uv[j].base == t[i].base && f->uv[j].d.num == t[i].d.num && f->uv[j].d.fmt == t[i].d.fmt && f->uv[j].d.pitch == t[i].d.pitch)) j++;
-        if (in && j == f->nuv && (fl ? f->nuvf < PM4_MAX_UVF : f->nuv - f->nuvf < 4u) && ncb >= (t[i].d.fmt == 12u ? 3 : 2) && zon && t[i].w >= 640u && t[i].h >= 360u) {
-            f->nuvf += (uint32_t)fl;
+        uint32_t how = 0;
+        if (in && j == f->nuv && (sq ? f->nuvq < PM4_MAX_UVQ && n == 1 && !t[i].slot : (fl ? f->nuvf < PM4_MAX_UVF : f->nuv - f->nuvf - f->nuvq < 4u) && ncb >= (t[i].d.fmt == 12u ? 3 : 2)) &&
+            zon && t[i].w >= 640u && t[i].h >= 360u && (!sq || (how = uv_sq(f)) != 0u)) {
+            f->nuvf += (uint32_t)fl; f->nuvq += (uint32_t)sq;
             pm4_uv_t *u = &f->uv[f->nuv++];
             const uint32_t *cb = f->ctx + CTX_CB_COLOR0_BASE + CB_STRIDE * t[i].slot;
             memset(u, 0, sizeof(*u));
             u->base = t[i].base; u->size = t[i].size; u->d = t[i].d; u->w = t[i].w; u->h = t[i].h; u->slot = t[i].slot; u->ncol = (uint32_t)ncb;
-            u->cb_pitch = cb[CB_PITCH]; u->cb_slice = cb[CB_SLICE]; u->entry = (uint32_t)f->cur_entry; u->dw = f->dwords;
+            u->sq = how; u->cb_pitch = cb[CB_PITCH]; u->cb_slice = cb[CB_SLICE]; u->entry = (uint32_t)f->cur_entry; u->dw = f->dwords;
         }
         const int me = in && j < f->nuv ? (int)j : -1;
         if (me >= 0) { pm4_uv_t *u = &f->uv[me]; u->draws++; u->last = f->draws; u->by_draw = 0; }
@@ -2468,8 +2525,8 @@ int pm4_find_cb(pm4_find_t *k, const uint32_t *dcb, uint32_t ndw)
 {
     struct { const uint32_t *p, *end; } st[4];
     const int zk = k->slot == PM4_FIND_Z;
-    const uint32_t r0 = zk ? CTX_DB_Z_INFO : CTX_CB_COLOR0_BASE + CB_STRIDE * k->slot, nr = zk ? CTX_DB_DEPTH_SIZE - CTX_DB_Z_INFO + 1u : 5u;
-    const uint32_t need = zk ? 1u | 1u << (CTX_DB_Z_WRITE_BASE - CTX_DB_Z_INFO) | 1u << (CTX_DB_DEPTH_SIZE - CTX_DB_Z_INFO) : 0x17u;
+    const uint32_t r0 = zk ? CTX_DB_Z_INFO : CTX_CB_COLOR0_BASE + CB_STRIDE * k->slot, nr = zk ? CTX_DB_DEPTH_SIZE - CTX_DB_Z_INFO + 1u : k->tile1 ? 6u : 5u;
+    const uint32_t need = zk ? 1u | 1u << (CTX_DB_Z_WRITE_BASE - CTX_DB_Z_INFO) | 1u << (CTX_DB_DEPTH_SIZE - CTX_DB_Z_INFO) : k->tile1 ? 0x37u : 0x17u;
     uint32_t left = 256u, was = 0u;   // was: dwords of the list in front of the buffer at hand
     int d = 0;
     k->at = 0;
@@ -2510,7 +2567,7 @@ int pm4_find_cb(pm4_find_t *k, const uint32_t *dcb, uint32_t ndw)
                 return 1;
             }
             if (!k->reg[CB_BASE] || ((k->reg[CB_INFO] >> 2) & 0x1Fu) != k->fmt || ((k->reg[CB_INFO] >> 8) & 7u) != k->num ||
-                ((k->reg[CB_PITCH] ^ k->pitch) & 0x7FFu) || ((k->reg[CB_SLICE] ^ k->slice) & 0x3FFFFFu)) continue;   // the other bits are those of the FMASK
+                ((k->reg[CB_PITCH] ^ k->pitch) & 0x7FFu) || ((k->reg[CB_SLICE] ^ k->slice) & 0x3FFFFFu) || (k->tile1 && (k->reg[CB_ATTRIB] & 0x1Fu) + 1u != k->tile1)) continue;   // the other bits are those of the FMASK
             k->base = (uint64_t)k->reg[CB_BASE] << 8; k->at = FIND_AT();
             return 1;
         }

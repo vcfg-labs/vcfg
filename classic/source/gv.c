@@ -588,6 +588,11 @@ static uint64_t g_taa_depth = 0;                        // depthfix: depth the l
 // address, the same in every start (the slot and the number type are in it); gv_mvfg_target asks g_uv_now where it lies in the frame at hand
 #define UV_TAA      4u
 static uint64_t (*g_uv_now)(void) = NULL;               // 0 = the pass is not in this frame
+// (5) velfind.h: a velocity packed into 2_10_10_10 UNORM, told from colour and normals by the pixel shader that fills it (pm4_sq_shader). It goes by its
+// name as well. The canvas unpacks it into memory of its own first, so nothing offers or seeds one before that memory is there
+static struct { volatile int want, ready; int xy, pend, out, no; uint32_t draws, other, looks; pm4_uv_t u; } g_sqv;   // xy: the order of the layouts; out: never again in this start
+static int g_mvw_sq = 0;                                // submit thread: the last gv_mvfg_target was one
+#define VEL_FMT(f) ((f) == 12u ? "16_16_16_16" : (f) == 9u ? "2_10_10_10" : "16_16")
 static int g_uv_gone = 0;                               // IO thread: three looks in a row without it: the one of the record is not seeded again before a look has seen it
 #define V4_DEAD_US  120000000u                          // every decode failed: not picked again for so long (addresses move here)
 #define V4_CACHED   3u                                  // scans without a candidate before a title with stored 16_16 vectors gets a light walk
@@ -3635,6 +3640,11 @@ static void mv_collect(const pm4_frame_t *f)
 // a candidate that was refused out of hand before scan_heavy: below every other one, whatever its score, and a trial that
 // ends nothing (v4_failed)
 static int mvc_weak(const mv_cand_t *c) { return c->taa == V4_TAA || c->taa == UV_TAA || c->whole; }
+// 2_10_10_10: the layout the pixel shader shows first
+static void sq_order(gvw_dec_t *h, int n)
+{
+    if (n == 2 && g_sqv.xy && strcmp(h[0].name, "sq-xy") != 0) { const gvw_dec_t t = h[0]; h[0] = h[1]; h[1] = t; }
+}
 static int mvc_rank(const mv_cand_t *c) { return mvc_weak(c) ? c->score - 100000 : c->score; }
 // a four-channel target seen before under another address: the decode proven there is tried first (and proven again)
 static int v4_known_first(uint32_t num, uint32_t w, uint32_t h, gvw_dec_t *o, int n, int max)
@@ -3853,7 +3863,7 @@ static void v4_failed(int k, uint64_t now)
     for (uint32_t i = 1; i < 4u; i++) if (g_v4_dead[i].until < g_v4_dead[j].until) j = i;
     if (moved) { g_v4_dead[j].base = base; g_v4_dead[j].until = now + V4_DEAD_US; }
     if (moved && uv_is(base) && ++g_uv_fails >= 2u) g_v4_dead[j].until = ~0ull;   // it goes in front of others (mvfg_pick_wide): twice is enough
-    lg("GVW %010llx: every decode of the %s target failed (%u moving frames): %s\n", (unsigned long long)base, g_mvc[k].whole ? "once aliased" : g_mvc[k].taa == UV_TAA ? (g_mvc[k].d.num == 7u ? "moving" : "integer") : "four-channel", mov,
+    lg("GVW %010llx: every decode of the %s target failed (%u moving frames): %s\n", (unsigned long long)base, g_mvc[k].whole ? "once aliased" : g_mvc[k].taa == UV_TAA ? (g_mvc[k].d.num == 7u ? "moving" : g_mvc[k].d.fmt == 9u ? "2_10_10_10" : "integer") : "four-channel", mov,
        moved ? "not the vectors, set aside for 120 s" : "a static scene, the next scan may take it again");
     gvw_note("V4 DONE %010llx: every decode failed (%u moving frames)\n", (unsigned long long)base, mov);
     v4_forget(k);
@@ -3951,6 +3961,7 @@ static int mvfg_pick_wide(uint64_t now)
         int nh = g_gvwide_ext ? gvw_hyps_ext(&g_gvwc, c->d.fmt, c->d.num, c->d.pitch, c->w, c->h, g_dw, g_dh, h, GVW_MAXH_EXT)
                               : gvw_hyps_sz(&g_gvwc, c->d.fmt, c->d.num, c->d.pitch, c->w, c->h, g_dw, g_dh, h, GVW_MAXH);
         if (c->taa == UV_TAA && c->d.num == 7u) fv_order(h, nh);
+        if (c->d.fmt == 9u) sq_order(h, nh);
         if (c->taa == V4_TAA || (c->taa == UV_TAA && c->d.fmt == 12u)) nh = v4_known_first(c->d.num, c->w, c->h, h, nh, GVW_HMAX);
 #if GV_FIT
         nh = gvf_hyps(c->base, h, nh, GVW_HMAX);   // the fit's decode at the index it was found at
@@ -4032,12 +4043,12 @@ static int mvfg_pick_wide(uint64_t now)
         if (!same) vn_event(VN_CAND, c->w, c->h);   // notify: at most every 15 s
         if (!same)
             gvw_note("TRY %010llx %s %s %ux%u decode %d/%d '%s' (ax %.5g ay %.5g bx %.4g by %.4g), score %d, writer %s\n",
-                     (unsigned long long)c->base, c->d.fmt == 12u ? "16_16_16_16" : "16_16", pm4_num_name(c->d.num), c->w, c->h, hi + 1, nh, h[hi].name,
+                     (unsigned long long)c->base, VEL_FMT(c->d.fmt), pm4_num_name(c->d.num), c->w, c->h, hi + 1, nh, h[hi].name,
                      (double)h[hi].ax, (double)h[hi].ay, (double)h[hi].bx, (double)h[hi].by, c->score,
                      c->wdraws ? "known" : "unknown");
         lg("GVW velocity target %s: %010llx %s %s %ux%u pitch %u allocH %u tile %u (%s T#), draws %u zdraws %u, score %d, "
            "decode %d/%d '%s': flow x = %.5g * raw + %.4g, y = %.5g * raw + %.4g (display px, current -> previous) "
-           "(found %u, lost %u)\n", same ? "confirmed" : "cached", (unsigned long long)c->base, c->d.fmt == 12u ? "16_16_16_16" : "16_16", pm4_num_name(c->d.num),
+           "(found %u, lost %u)\n", same ? "confirmed" : "cached", (unsigned long long)c->base, VEL_FMT(c->d.fmt), pm4_num_name(c->d.num),
            c->w, c->h, c->cap.pitch, c->d.alloc_h, c->cap.tile, c->tok ? "game" : "CB", c->draws, c->zdraws, c->score,
            hi + 1, nh, h[hi].name, (double)h[hi].ax, (double)h[hi].bx, (double)h[hi].ay, (double)h[hi].by, V.found, V.lost);
         return 1;
@@ -4392,12 +4403,15 @@ static void gvf_tick(void)
     else if (V.seeded && !uv_is(V.addr)) gvf_skip(5u);
     else if (g_mvw_gaveup) gvf_skip(6u);
     if (!(g0 & 1u) && g0 == g_gvf_box.gen && V.ok && V.wide && (!V.seeded || uv_is(V.addr)) && !g_mvw_gaveup) {
-        if (V.addr != g_gvf_addr || V.d.num != g_gvf_num) {
-            if (g_gvwide_ext) gvfit_init_sz(&g_gvf, V.d.fmt, V.d.num == 4u || V.d.num == 5u ? V.d.num - 4u : V.d.num, V.w, V.h, g_dw, g_dh);
+        // 2_10_10_10: the points of one layout say nothing about the other
+        const uint32_t num = V.d.fmt != 9u ? V.d.num : !strcmp(V.dec.name, "sq-xy") ? 0x92u : 0x91u;
+        if (V.addr != g_gvf_addr || num != g_gvf_num) {
+            if (V.d.fmt == 9u) gvfit_init_sz(&g_gvf, 5u, 7u, V.w, V.h, g_dw, g_dh);   // what the canvas reads is FLOAT
+            else if (g_gvwide_ext) gvfit_init_sz(&g_gvf, V.d.fmt, V.d.num == 4u || V.d.num == 5u ? V.d.num - 4u : V.d.num, V.w, V.h, g_dw, g_dh);
             else gvfit_init(&g_gvf, V.d.num, g_dw, g_dh);
-            g_gvf_addr = V.addr; g_gvf_num = V.d.num; g_gvf_seen = 0; g_gvf_inf_log = 0;
+            g_gvf_addr = V.addr; g_gvf_num = num; g_gvf_seen = 0; g_gvf_inf_log = 0;
             memset(g_gvf_why, 0, sizeof(g_gvf_why)); g_gvf_state_n = 0; memset(&g_gvf_lag, 0, sizeof(g_gvf_lag));
-            {   // back at an address tried before: the decodes before the current index failed there (with the fit's
+            if (V.d.fmt != 9u) {   // back at an address tried before: the decodes before the current index failed there (with the fit's
                 // insertions), never proposed again (review R-GC1)
                 gvw_dec_t hh[GVW_HMAX];
                 int nh = g_gvwide_ext ? gvw_hyps_ext(&g_gvwc, V.d.fmt, V.d.num, V.d.pitch, V.w, V.h, g_dw, g_dh, hh, GVW_MAXH_EXT)
@@ -4407,10 +4421,10 @@ static void gvf_tick(void)
                 nh = gvf_hyps(V.addr, hh, nh, GVW_HMAX);
                 for (int i = 0; i < V.hyp && i < nh; i++) gvfit_exclude(&g_gvf, &hh[i]);
             }
-            lg("GVF fit of %010llx (16_16 %s %ux%u) started: own flow vs raw value on the 64 check cells of the shadow, "
-               "%d snap decodes\n", (unsigned long long)V.addr, pm4_num_name(V.d.num), V.w, V.h, g_gvf.nh);
-            gvw_note("GVF start %010llx 16_16 %s %ux%u, %d snap decodes, at decode %d/%d '%s'\n", (unsigned long long)V.addr,
-                     pm4_num_name(V.d.num), V.w, V.h, g_gvf.nh, V.hyp + 1, V.nhyp, V.dec.name);
+            lg("GVF fit of %010llx (%s %s %ux%u) started: own flow vs raw value on the 64 check cells of the shadow, "
+               "%d snap decodes\n", (unsigned long long)V.addr, VEL_FMT(V.d.fmt), pm4_num_name(V.d.num), V.w, V.h, g_gvf.nh);
+            gvw_note("GVF start %010llx %s %s %ux%u, %d snap decodes, at decode %d/%d '%s'\n", (unsigned long long)V.addr,
+                     VEL_FMT(V.d.fmt), pm4_num_name(V.d.num), V.w, V.h, g_gvf.nh, V.hyp + 1, V.nhyp, V.dec.name);
         }
         g_gvf_seen++;
         gvfit_why(g_gvf_box.st, g_gvf_why);
@@ -4423,6 +4437,7 @@ static void gvf_tick(void)
         __atomic_store_n(&g_gvf_bk, bk, __ATOMIC_RELEASE); __atomic_store_n(&g_gvf_bk_gen, g0, __ATOMIC_RELEASE);
         if (bk) gvf_lag(g_gvf_box.st, g_gvf_box.seq); else g_gvf_lag.mask = 0;
         if (V.seeded) r = 0;           // its decode is the proven one: the fit only speaks for it
+        else if (V.d.fmt == 9u) r = r && gvfit_same(&d, &V.dec);   // it says which layout the canvas unpacks, not another one to try
         else if (!r && !bk) r = gvfit_return(&g_gvf, &d);   // a decode that was ended before the fit had seen enough: back into the check
         if (!r && (g_gvf_seen == 1u || g_gvf_seen % GVF_STATE_EVERY == 0u))
             gvf_state(g_gvf_seen == 1u ? "first frame" : "pending");
@@ -5636,6 +5651,8 @@ static int gvc_ent_ok(const gvc_ent_t *e, int depth)
                               : gvw_target_ok(0, e->fmt, e->num, e->w, e->h, e->pitch, e->alloch, 1920u / k, 1080u / k);
         if (!ok) return 0;
         const int in = e->fmt == 5u && (e->num == 4u || e->num == 5u), fl = e->num == 7u && (e->fmt == 5u || e->fmt == 12u);
+        if (e->fmt == 9u && (e->num || e->addr != UV_NAMEF(0u, 0u, 9u) || strncmp(e->dname, "sq-", 3))) return 0;
+        if (e->fmt == 9u) return e->tile <= 31u;
         if (in ? !uv_is(e->addr) : uv_is(e->addr) && (!fl || e->addr != UV_NAMEF(e->addr >> 8 & 15u, e->num, e->fmt))) return 0;
         return e->tile <= 31u && e->addr && !(e->addr & 0xFFu) && e->addr < (1ull << 44);
     }
@@ -6063,9 +6080,9 @@ static void gvc_seed_v(void)
         GC.vinf0 = __atomic_load_n(&g_tr_inf, __ATOMIC_ACQUIRE);
         GC.vconf = 0; GC.vgame0 = __atomic_load_n(&g_gvc_game_n, __ATOMIC_ACQUIRE);
         vn_event(VN_CACHE, 0, 0);
-        lg("GVM target seeded from gvcache: velocity %010llx 16_16 %s %ux%u pitch %u allocH %u tile %u (%s T#), stored "
+        lg("GVM target seeded from gvcache: velocity %010llx %s %s %ux%u pitch %u allocH %u tile %u (%s T#), stored "
            "score %d, gv_wide decode '%s': flow x = %.5g * raw + %.4g, y = %.5g * raw + %.4g (title %s ver %s, found %u, "
-           "lost %u)\n", (unsigned long long)GC.v.addr, pm4_num_name(GC.v.num), GC.v.w, GC.v.h, GC.v.pitch, GC.v.alloch,
+           "lost %u)\n", (unsigned long long)GC.v.addr, VEL_FMT(GC.v.fmt), pm4_num_name(GC.v.num), GC.v.w, GC.v.h, GC.v.pitch, GC.v.alloch,
            GC.v.tile, GC.v.src[0] ? GC.v.src : "CB", GC.v.score, GC.v.dname, (double)GC.v.dx[0], (double)GC.v.dx[2],
            (double)GC.v.dx[1], (double)GC.v.dx[3], g_title, g_appver, V.found, V.lost);
         return;
@@ -6352,7 +6369,8 @@ static void gvc_tick(uint64_t now)
 #ifdef SCENE_MOVE_US
     if (g_scene_moved || g_scene_ask) return;   // the record may be the one of the old size
 #endif
-    if (g_mvfg && !gvc_mv_done() && GC.v.ok && !V.ok && now >= GC.v_retry && GC.v_unread < GVC_UNREAD_MAX && !(g_uv_gone && uv_is(GC.v.addr))) gvc_seed_v();
+    if (GC.v.ok && GC.v.fmt == 9u && !g_sqv.want) g_sqv.want = 1;
+    if (g_mvfg && !gvc_mv_done() && GC.v.ok && !V.ok && (GC.v.fmt != 9u || g_sqv.ready > 0) && now >= GC.v_retry && GC.v_unread < GVC_UNREAD_MAX && !(g_uv_gone && uv_is(GC.v.addr))) gvc_seed_v();
     if (g_zfg && GC.z.ok && !Z.ok && now >= GC.z_retry && GC.z_unread < GVC_UNREAD_MAX &&
         !(Z.drs_n && GC.z.addr == Z.addr) && !gvc_odd(GC.z.w, GC.z.pitch)) gvc_seed_z();   // not the old size of a depth dropped because its size changes
 }
@@ -6364,7 +6382,7 @@ static int uv_record(void) { return GC.file && GC.v.ok && GC.v.dec && uv_is(GC.v
 // one candidate after the other kept it out for ten minutes (CUSA08609). The other one keeps its decode for its next turn
 static int uv_take(const pm4_uv_t *u, uint64_t name)
 {
-    if (!uv_record() || GC.v.addr != name || GC.v.pitch != u->d.pitch || GC.v.alloch != u->d.alloc_h) return 0;
+    if (!uv_record() || GC.v.addr != name || (GC.v.fmt == 9u && g_sqv.ready <= 0) || GC.v.pitch != u->d.pitch || GC.v.alloch != u->d.alloc_h) return 0;
     g_uv_gone = 0;
     if (g_probe_idle || g_scan_done || gvc_mv_done() || __atomic_load_n(&V.id, __ATOMIC_ACQUIRE) || GC.v_unread >= GVC_UNREAD_MAX ||
         sceKernelGetProcessTime() < GC.v_retry || gvs_trusted_now()) return 0;
@@ -6437,6 +6455,9 @@ int gv_scene_rect(float r[4], uint32_t *ser)
 }
 int gv_scene_rect_wanted(void) { return sr_known() && g_mvfg && !g_scan_only; }
 void gv_scene_rect_ready(int on) { __atomic_store_n(&g_sr.ready, on, __ATOMIC_RELEASE); }
+int gv_mvfg_packed(void) { return g_gvwide_fg && g_mvw_cur && g_mvw_sq; }
+int gv_packed_wanted(void) { return g_sqv.want && !g_sqv.ready && g_mvfg && !g_scan_only && !g_scan_done; }
+void gv_packed_ready(int r) { __atomic_store_n(&g_sqv.ready, r, __ATOMIC_RELEASE); }
 // the decode of the last wide target gives pixels of the scene as it lies in the picture (1), or a share of its size (0: times the rectangle's)
 int gv_mvfg_wide_px(void)
 {
@@ -7811,6 +7832,7 @@ static int mvw_target(uint32_t t[8], uint64_t *addr, uint32_t *bytes, uint32_t *
     int tok = g_gvwide_ext ? gvw_target_ok_ext(d.depth, d.fmt, d.num, w, h, d.pitch, d.alloc_h, sw, sh)
                            : gvw_target_ok(d.depth, d.fmt, d.num, w, h, d.pitch, d.alloc_h, sw, sh);
     if (!tok) return 0;
+    if (d.fmt == 9u && __atomic_load_n(&g_sqv.ready, __ATOMIC_ACQUIRE) <= 0) return 0;
     if (uv_is(a) && !(a = g_uv_now ? g_uv_now() : 0u)) return 0;
     uint32_t bpp = g_gvwide_ext ? gvw_bpp_ext(d.fmt, d.num) : gvw_bpp(d.fmt, d.num);
     uint64_t size = (uint64_t)d.pitch * d.alloc_h * bpp;   // mv32 / rgba16: 8 bytes for 32_32 or 16_16_16_16
@@ -7826,6 +7848,8 @@ static int mvw_target(uint32_t t[8], uint64_t *addr, uint32_t *bytes, uint32_t *
     }
     if (d.num == 4u || d.num == 5u) d.num -= 4u;   // the same bits as UNORM / SNORM: image_load gives floats (gvw_hyps knows)
     if (!mk_t_target(t, a, &d, w, h)) return 0;
+    g_mvw_sq = d.fmt == 9u;
+    if (g_mvw_sq) t[3] = (t[3] & ~0xFFFu) | (strcmp(dec->name, "sq-xy") != 0 ? 5u | 6u << 3 : 4u | 5u << 3) | 7u << 6 | 1u << 9;   // for sqv8: the root of x, that of y, the signs
     *addr = a; *bytes = (uint32_t)size; *gen = g0; *scale = 1.0f;
     memcpy(g_mvw_name, dec->name, sizeof(g_mvw_name));
     g_mvw_dec[0] = dec->ax; g_mvw_dec[1] = dec->ay; g_mvw_dec[2] = dec->bx; g_mvw_dec[3] = dec->by;

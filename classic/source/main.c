@@ -3019,6 +3019,7 @@ static uint32_t fg8_c236_post(uint32_t *tb, uint8_t *slotb)
 // the variable. Base PS4: g_is_neo 0 -> 0, unchanged. Tiling is not affected: the T# Neo bit is g_t_is_neo (fg8_table.h).
 #define VCFG_CV_USER_GATES 1
 #define CV_RECT 1   // scene_rect.h
+#define CV_SQV 1    // velfind.h, 2_10_10_10
 #define CV_PRE_BUDGET_BYTES() ((g_nmid - g_ml_add > 1 && g_pre_size >= (size_t)(g_nmid - g_ml_add) * 0x100000u) ? (g_pre_size / (size_t)(g_nmid - g_ml_add)) : g_pre_size)
 static volatile int g_cv_gv_on = 1, g_cv_hud_on = 1;
 #define g_is_neo (g_is_neo && !g_pro_cv_active)
@@ -11838,6 +11839,7 @@ static void *io_thread(void *arg)
 #if CV_MV_FG && defined(CV_GFLAGS2)
         if (g_canvas_mode && gv_mvfg_on()) canvas_flags_io();
         if (g_canvas_mode) canvas_rect_io();
+        if (g_canvas_mode) canvas_sqv_io();
 #endif
 #if defined(CV_LITE) && CV_C2
         if (g_canvas_mode) canvas_c2_io_tick();
