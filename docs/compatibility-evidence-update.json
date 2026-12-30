@@ -7,7 +7,7 @@
       "chat": "2026-11-02T11:36:35Z"
     },
     "collected_through_utc": "2026-12-13T20:15:52Z",
-    "eligible_versions": "2.36 and 2.37 betas with a runtime version stamp",
+    "eligible_versions": "2.36 and 2.37 betas with a runtime version stamp; maintainer test runs of 2.38-beta5 (commit b5f4e999) on PS4 Pro, 30 December 2026",
     "rules": "Same status rules as COMPATIBILITY.md: FG OBSERVED needs generated frames still seen >= 120 s after start and no crash/inactive observation; telemetry symptom flags are not computed in this update. Crash markers come from boot/trace sections and build-stamped crash dumps. Console model comes only from the runtime neo marker of the same upload. FPS = median game/output rate over FG-on windows, kept only if game >= 10 fps and output >= 1.2x game.",
     "sources": {
       "text_files_read": 1182,
@@ -27,14 +27,14 @@
       "chat_log_attachments": 1,
       "oldest_upload_in_snapshot_utc": "2026-11-28"
     },
-    "title_count": 138,
+    "title_count": 139,
     "status_counts": {
       "FG INACTIVE": 38,
       "MIXED": 19,
-      "FG OBSERVED": 40,
+      "FG OBSERVED": 42,
       "INSUFFICIENT": 5,
       "CRASH LOGGED": 12,
-      "SHORT FG TRACE": 24
+      "SHORT FG TRACE": 23
     },
     "reduced": "Reduced by tools/reduce_compat_update.py to the per CUSA, console and version aggregates that tools/compat_table.py uses."
   },
@@ -586,7 +586,7 @@
     },
     {
       "title_id": "CUSA00512",
-      "status": "SHORT FG TRACE",
+      "status": "FG OBSERVED",
       "entries": [
         {
           "hardware": "Base/Slim",
@@ -615,6 +615,20 @@
           "fps_game": null,
           "fps_output": null,
           "last_upload_date": "2026-12-06"
+        },
+        {
+          "hardware": "Pro",
+          "version": "2.38-beta5",
+          "status": "FG OBSERVED",
+          "observations": 1,
+          "fg_active_s": 157,
+          "crash": false,
+          "first_crash_s": null,
+          "inert": false,
+          "inert_reasons": [],
+          "fps_game": null,
+          "fps_output": null,
+          "last_upload_date": "2026-12-30"
         }
       ]
     },
@@ -1321,6 +1335,20 @@
           "fps_game": null,
           "fps_output": null,
           "last_upload_date": "2026-12-06"
+        },
+        {
+          "hardware": "Pro",
+          "version": "2.38-beta5",
+          "status": "FG OBSERVED",
+          "observations": 1,
+          "fg_active_s": 186,
+          "crash": false,
+          "first_crash_s": null,
+          "inert": false,
+          "inert_reasons": [],
+          "fps_game": null,
+          "fps_output": null,
+          "last_upload_date": "2026-12-30"
         }
       ]
     },
@@ -2058,6 +2086,26 @@
           "fps_game": null,
           "fps_output": null,
           "last_upload_date": "2026-12-13"
+        }
+      ]
+    },
+    {
+      "title_id": "CUSA08308",
+      "status": "FG OBSERVED",
+      "entries": [
+        {
+          "hardware": "Pro",
+          "version": "2.38-beta5",
+          "status": "FG OBSERVED",
+          "observations": 1,
+          "fg_active_s": 194,
+          "crash": false,
+          "first_crash_s": null,
+          "inert": false,
+          "inert_reasons": [],
+          "fps_game": null,
+          "fps_output": null,
+          "last_upload_date": "2026-12-30"
         }
       ]
     },

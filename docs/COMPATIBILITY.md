@@ -194,6 +194,46 @@ These games made generated frames, and the game ran for at least 120 seconds, in
 | CUSA36843 | 2.36 | 324s | #A95DF8 |
 | CUSA57220 | 2.36 | 6580s | #8DD9FE |
 
+## 2.38-beta5 test runs (30 December 2026)
+
+Test runs by the maintainers with the public build of commit b5f4e999. They do not change the v2.36 verdicts above.
+
+**PS4 Pro, game played:** frame generation was on with no missed frame and no crash in CUSA03173 (netpool), CUSA08308 (classic_236, 4K, from the first start) and CUSA00512 (canvas_full). These runs are also in the [update](compatibility-evidence-update.json).
+
+**PS4 Slim, short automatic starts** (60 Hz x2, frame generation setting on): each start took 60 to 125 seconds, mostly logos, title scene and menu. It was not play. The result means: started, no crash, no missed frame. These starts are not in the update file and do not change any status in the player table. Add new rows at the end.
+
+| CUSA | Path | FG | Missed frames |
+|---|---|---|---|
+| CUSA13801 | canvas_full, netpool | yes | 0 |
+| CUSA08519 | canvas_full, netpool | yes | 0 |
+| CUSA18723 | canvas_full, netpool | yes | 0 |
+| CUSA05571 | canvas_full, netpool | yes | 0 |
+| CUSA04529 | canvas, netpool 10 bit | yes | 0 |
+| CUSA08609 | canvas_full, netpool | yes | 0 |
+| CUSA33388 | native 60, FG not needed | no | 0 |
+| CUSA08519 | canvas_full, netpool | yes | 0 |
+| CUSA04529 | canvas, netpool 10 bit | yes | 0 |
+| CUSA10249 | canvas, netpool 10 bit | yes | 0 |
+| CUSA09171 | native 60, FG not needed | no | 0 |
+| CUSA00411 | canvas_full, netpool | yes | 0 |
+| CUSA05571 | canvas_full, netpool | yes | 0 |
+| CUSA18723 | canvas_full, netpool | yes | 0 |
+| CUSA02532 | native 60, FG not needed | no | 0 |
+| CUSA05952 | late start behind a 60 fps menu, then canvas, netpool | yes | 0 |
+| CUSA11751 | native 60, FG not needed | no | 0 |
+| CUSA20499 | native 60, FG not needed | no | 0 |
+| CUSA01113 | native 60, FG not needed | no | 0 |
+| CUSA16799 | native 60, FG not needed | no | 0 |
+| CUSA10416 | native 60, FG not needed | no | 0 |
+| CUSA17419 | canvas_full, netpool | yes | 0 |
+| CUSA17419 | canvas_full, netpool | yes | 0 |
+| CUSA08609 | canvas_full, netpool | yes | 0 |
+| CUSA33388 | native 60, FG not needed | no | 0 |
+
+**PS4 Slim, game motion vectors confirmed in play:** CUSA04529, CUSA08519, CUSA08609, CUSA09171, CUSA10249, CUSA13801, CUSA18723 and CUSA33388. These sessions of a few minutes used development builds of the same code line. This confirms the vectors only; it is not a compatibility verdict. CUSA16799 ran at 120 fps (FPS lock 120) without frame generation.
+
+Seen on the same day, outside these starts: CUSA10249 with Upscaling on crashes while a smaller size is tried. This is a known problem.
+
 ## Additional community evidence
 
 [CUSA18097 report, 1 November](https://discord.com/channels/1561812282273431703/1561812285608034305/1566343015943897168): the author explicitly reports v2.36 on a base console, no crash, and a non-opening overlay hotkey. This is a **PARTIAL community result**, not proof of active FG. The same message labels CUSA24705 as **v2.35**; that complaint is historical and is not reassigned to v2.36. Pre-release development summaries are not counted as user compatibility tests.

@@ -3,7 +3,7 @@
 
 # Game compatibility
 
-**39 works / 30 with issues / 17 crash / 76 need testing / 1 not supported** (163 games)
+**41 works / 30 with issues / 17 crash / 75 need testing / 1 not supported** (164 games)
 
 **Not listed or wrong? Report it with the [game report form](https://github.com/vcfg-labs/vcfg/issues/new?template=game_report.yml) or in [Discord](https://discord.gg/bVuF8YxXMT).**
 
@@ -35,9 +35,11 @@ FPS is the game frame rate before and the output frame rate with frame generatio
 | Assassin's Creed Mirage | CUSA33151 | ✅ Works | ✅ Works | 30 -> 60 | 2.36 (2026-12-13) | - |
 | Assassin's Creed Odyssey | CUSA09303 | ✅ Works | - | 26 -> 52 | 2.36 (2026-12-12) | - |
 | Assassin's Creed Syndicate | CUSA02389 | ✅ Works | - | 30 -> 60 | 2.36 (2026-12-06) | - |
-| Bloodborne | CUSA03173 | ✅ Works | ✅ Works | 30 -> 60 | 2.37-beta19 (2026-12-12) | - |
+| Beyond: Two Souls | CUSA00512 | ❓ Needs testing | ✅ Works | - | 2.38-beta5 (2026-12-30) | Base/Slim: no FG output seen |
+| Bloodborne | CUSA03173 | ✅ Works | ✅ Works | 30 -> 60 | 2.38-beta5 (2026-12-30) | - |
 | Dark Souls III | CUSA03388 | ✅ Works | ❓ Needs testing | 30 -> 60 | 2.36 (2026-12-13) | Pro: no FG output seen |
 | Days Gone | CUSA09176 | ✅ Works | - | 30 -> 60 | 2.36 (2026-12-06) | - |
+| Detroit: Become Human | CUSA08308 | - | ✅ Works | - | 2.38-beta5 (2026-12-30) | - |
 | Driveclub | CUSA00093 | ✅ Works | - | - | 2.37-beta19 (2026-12-10) | - |
 | EA Sports UFC 4 | CUSA14204 | ✅ Works | - | - | 2.36 (2026-12-12) | - |
 | Far Cry 3 Classic Edition | CUSA10326 | - | ✅ Works | - | 2.36 (2026-11-02) | - |
@@ -121,7 +123,6 @@ FPS is the game frame rate before and the output frame rate with frame generatio
 | Assassin's Creed Freedom Cry | CUSA00435 | ❓ Needs testing | - | - | 2.37-beta19 | FG off (safe mode) |
 | Assassin's Creed III Remastered | CUSA11560 | ❓ Needs testing | ❓ Needs testing | - | 2.37-beta16 (2026-12-06) | Base/Slim: short FG run only; Pro: no FG output seen |
 | Assassin's Creed IV Black Flag | CUSA00010 | ❓ Needs testing | - | - | 2.37-beta16 (2026-12-06) | FG off (resolution not supported) |
-| Beyond: Two Souls | CUSA00512 | ❓ Needs testing | ❓ Needs testing | - | 2.37-beta16 (2026-12-06) | Base/Slim: no FG output seen; Pro: short FG run only |
 | Borderlands 3 | CUSA07823 | ❓ Needs testing | ❓ Needs testing | - | 2.37-beta16 (2026-12-06) | FG off (HDR on) |
 | Call of Duty: Modern Warfare 2 Campaign Remastered | CUSA09249 | ❓ Needs testing | - | - | 2.36 (2026-11-02) | FG off |
 | Charon's Staircase | CUSA32328 | ❓ Needs testing | - | - | 2.37-beta19 (2026-12-10) | FG off (safe mode) |
