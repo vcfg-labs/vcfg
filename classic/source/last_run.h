@@ -200,7 +200,7 @@ static const char *lr_why(const OptState *s)
     case FGW_RESOLUTION: return "size";
     case FGW_CANVAS_FAULT: case FGW_CANVAS_STOP: return "stopped";
     case FGW_NATIVE_PATH: return "path";
-    case FGW_NONE: case FGW_NOT_SHOWN: return !s->fg_path ? "other" : lr_held(&g_lr) ? "gpu" : "noplay";   // generated, and next to all of it copies of the game's frame; no second of play: only a title screen so far
+    case FGW_NONE: case FGW_NOT_SHOWN: case FGW_UNSEEN: return !s->fg_path ? "other" : lr_held(&g_lr) ? "gpu" : "noplay";   // generated, and next to all of it copies of the game's frame; no second of play: only a title screen so far
     default: return "other";
     }
 }
