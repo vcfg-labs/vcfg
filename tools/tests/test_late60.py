@@ -422,7 +422,7 @@ static int g_inject_on = 8, g_canvas_mode = 1, g_fg_off = 0, g_detected_60fps = 
 static int g_safe = 1, g_safe_done = 0, g_safe_never = 0, g_safe_early = 0, g_safe_active = 0;
 static int g_adapt_early_crashes = 0, g_known_game = 0, g_menu_open = 0, g_dbg_hooks = 0;
 static int g_mbuf_state = 0, g_ngame = 3, g_nbuf = 3, g_game_idx_hi = 3, g_work_garlic = 1, g_runtime_2buf = 0;
-static int g_is_neo = 0, g_vout_fg_inited = 0, g_fmt_supported = 1, g_game_flip_rate = 0;
+static int g_title_upgraded = 1, g_is_neo = 0, g_vout_fg_inited = 0, g_fmt_supported = 1, g_game_flip_rate = 0;
 static uint32_t g_flips = 0, g_vo_submit_flips = 0;
 static uint32_t g_t_is_neo = 0, g_t_dfmt = 10u, g_bw = 1920u, g_bh = 1080u, g_pitch = 1920u;
 static int32_t g_tile_override = -1, g_tile_sweep = 0;

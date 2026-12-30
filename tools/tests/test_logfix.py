@@ -168,7 +168,7 @@ static int fg_live_now(void) {{ return 0; }}
 #define prodiag_log_frame120(h) ((void)0)
 /* what the ladder reads since, at "not used" values: no Pro (073f274), automatic FG path, no share memo */
 enum {{ FGP_AUTO, FGP_NEW, FGP_CLASSIC }};
-static int g_mem_tight, g_pro_cls, g_pro_res_cls, g_fgp, g_ladder_cv_denied, g_memo_boots, g_prof_fg_none, g_ss_refused = -1, g_ss_enabled;
+static int g_title_upgraded = 1, g_mem_tight, g_pro_cls, g_pro_res_cls, g_fgp, g_ladder_cv_denied, g_memo_boots, g_prof_fg_none, g_ss_refused = -1, g_ss_enabled;
 static const char *g_pro_cls_why = "", *g_fgp_why = "";
 static const char *g_ladder_tag_last;
 static int g_pro_gate_said, g_fgp_want, g_ov_only, g_ss_miss_new, g_fg_decided, g_hz_last_err, g_hfr_60_regime;
