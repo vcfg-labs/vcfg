@@ -37,6 +37,8 @@ ALLOWED_LINKS=
 
 # --- Claude ---
 CLAUDE_MODEL=opus
+# Size limit of one analysis: Claude Code's cost estimate, not a charge. The run uses your subscription login
+# (claude -p), never an API key.
 CLAUDE_MAX_USD=8
 CLAUDE_TIMEOUT_MIN=60
 

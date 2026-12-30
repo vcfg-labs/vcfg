@@ -256,6 +256,9 @@ def _check_gh(settings: Settings, gh) -> str:
 
 
 def _check_claude(settings: Settings, _) -> str:
+    if os.environ.get("ANTHROPIC_API_KEY"):
+        raise TriageError("ANTHROPIC_API_KEY is set; the triage uses only the subscription login and ignores it, "
+                          "unset it to avoid confusion")
     binary = analyse.claude_binary()
     env = analyse.clean_env(dict(os.environ))
     lost = analyse.missing_flags(run_process([binary, "--help"], timeout=60, env=env).out)

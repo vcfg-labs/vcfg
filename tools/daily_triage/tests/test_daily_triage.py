@@ -1172,3 +1172,16 @@ def test_repo_files_hold_no_private_value():
     keys = re.findall(r"^([A-Z_]+)=(.*)$", example, re.MULTILINE)
     assert {k for k, _ in keys} <= known
     assert not [k for k, v in keys if v and k.startswith(("DISCORD_", "SFTP_HOST", "SFTP_USER", "SFTP_KEY", "MAINTAINER"))]
+
+
+def test_claude_never_gets_an_api_key():
+    from daily_triage import analyse
+    env = analyse.clean_env({"ANTHROPIC_API_KEY": "x", "CLAUDE_CODE_OAUTH_TOKEN": "y", "PATH": "/bin"})
+    assert "ANTHROPIC_API_KEY" not in env and env["CLAUDE_CODE_OAUTH_TOKEN"] == "y"
+
+
+def test_doctor_fails_while_an_api_key_is_set(monkeypatch):
+    from daily_triage import daily
+    monkeypatch.setenv("ANTHROPIC_API_KEY", "x")
+    with pytest.raises(daily.TriageError, match="ANTHROPIC_API_KEY"):
+        daily._check_claude(None, None)

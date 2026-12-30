@@ -123,7 +123,7 @@ The first line runs once a day, the second one every 3 hours. Use one of them; a
   hours, counted from 00:30.
 - Two runs never overlap: a run holds a lock file in the data folder, and a second one stops at once. The timers also
   do not start a task that is still running.
-- Every run calls Claude, up to `CLAUDE_MAX_USD` each. More runs cost more.
+- Every run calls `claude -p` with your subscription login and uses part of its usage limits. More runs use more.
 - `install --print` shows what would be installed and changes nothing.
 - The computer must be on and awake. When it was off or asleep at that time, the run starts later. Do not let it go to
   sleep during a run, which can take more than an hour.
@@ -210,7 +210,9 @@ The tool reads `.txt`, `.log` and `.zip` files attached to Discord messages. It 
 - files linked in GitHub issues
 - pull requests, Discussions and private security reports on GitHub
 
-Claude stops at `CLAUDE_MAX_USD` or after `CLAUDE_TIMEOUT_MIN` minutes. Then nothing is posted, and the next run reads
+The tool never uses an API key: `ANTHROPIC_API_KEY` is not passed to Claude, and `doctor` fails while it is set.
+`CLAUDE_MAX_USD` is a size limit, compared with Claude Code's own cost estimate; nothing is charged. Claude stops at
+that limit or after `CLAUDE_TIMEOUT_MIN` minutes. Then nothing is posted, and the next run reads
 the same data again.
 
 ## Single steps
