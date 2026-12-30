@@ -477,6 +477,7 @@ def run_collect(settings: Settings, state: dict, sftp_state: dict, run: Path, *,
     def server() -> None:
         left = reports.refresh_index(sftp, sftp_state, settings.first_run_days, deadline, log, now)
         save_sftp(sftp_state)
+        out["newest_report"] = sftp_state.get("newest")
         quoted: dict[str, set[str]] = {}
         for item in threads + issues:
             for i in item["log_ids"]:

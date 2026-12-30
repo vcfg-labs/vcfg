@@ -188,6 +188,7 @@ def _remember(state: dict, folder: str, entries: list[Entry]) -> None:
         state.setdefault("sizes", {})[rep.path] = e.size
         if rep.stamp >= floor:
             pending[rep.path] = {"size": e.size, "tries": 0}
+            state["newest"] = max(state.get("newest", ""), rep.stamp)
 
 
 def refresh_index(sftp: Sftp, state: dict, first_run_days: int, deadline: Deadline, log,
@@ -246,14 +247,15 @@ def find_quoted(sftp: Sftp, state: dict, quoted: dict[str, set[str]], deadline: 
 
 def download_reports(sftp: Sftp, state: dict, wanted: set[str], target: Path, settings: Settings,
                      deadline: Deadline, log) -> tuple[list[ReportFile], list[dict]]:
-    """Quoted ids first, then crashes, beta archives and manual logs, oldest first. Returns files and skipped items.
+    """Quoted ids first, then crashes, beta archives and manual logs, newest first. Returns files and skipped items.
 
     Nothing leaves `pending` here except files that failed MAX_TRIES times: commit() does that after the analysis.
     """
     target.mkdir(parents=True, exist_ok=True)
     pending, sizes = state.setdefault("pending", {}), state.setdefault("sizes", {})
     files = [f for f in map(parse_path, {*pending, *wanted}) if f]
-    files.sort(key=lambda f: (f.path not in wanted, KIND_ORDER[f.kind], f.stamp, f.path))
+    files.sort(key=lambda f: (f.stamp, f.path), reverse=True)
+    files.sort(key=lambda f: (f.path not in wanted, KIND_ORDER[f.kind]))
     chosen, skipped, total = [], [], 0
     for f in files:
         size = sizes.get(f.path, 0)
@@ -306,3 +308,18 @@ def postpone(state: dict, path: str, reason: str, skipped: list[dict]) -> None:
 def commit(state: dict, paths: list[str]) -> None:
     for path in paths:
         state.get("pending", {}).pop(path, None)
+
+
+def advance(state: dict, newest: str | None) -> int:
+    """After a finished run, the next one reads only reports from `newest` on (the server's own clock).
+
+    Older reports that this run left unread are dropped, so no run works through an old backlog. Returns their count.
+    """
+    if not newest or newest <= state.get("floor", ""):
+        return 0
+    state["floor"] = newest
+    pending = state.get("pending", {})
+    old = [p for p in pending if (f := parse_path(p)) is None or f.stamp < newest]
+    for p in old:
+        pending.pop(p)
+    return len(old)

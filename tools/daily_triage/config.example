@@ -42,7 +42,7 @@ CLAUDE_MODEL=opus
 CLAUDE_MAX_USD=8
 CLAUDE_TIMEOUT_MIN=60
 
-# --- Limits of one run. What does not fit is listed in the report and waits for the next run. ---
+# --- Limits of one run. What does not fit is listed in the report; older server reports are then dropped. ---
 FIRST_RUN_DAYS=3
 MAX_THREADS=60
 MAX_ISSUES=40

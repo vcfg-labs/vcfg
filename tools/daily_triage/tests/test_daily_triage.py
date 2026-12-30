@@ -368,6 +368,28 @@ def test_download_limits_keep_the_rest(home):
     assert [p.split("_")[-1] for p in state["pending"]] == ["2BBB22.zip"]
 
 
+def test_finished_run_saves_the_newest_time_and_drops_older_reports():
+    state = {"floor": "20261228_000000", "pending": {
+        "CUSA00001/20261229_100000_crash_AAAAAA.txt": {"size": 1, "tries": 0},
+        "CUSA00001/20261230_120000_crash_BBBBBB.txt": {"size": 1, "tries": 0},
+        "CUSA00002/20261230_130000_manual_CCCCCC.txt": {"size": 1, "tries": 0}}}
+    assert reports.advance(state, "20261230_120000") == 1
+    assert state["floor"] == "20261230_120000" and len(state["pending"]) == 2
+    assert reports.advance(state, "20261229_000000") == 0 and state["floor"] == "20261230_120000"
+    assert reports.advance(state, None) == 0
+
+
+def test_newest_reports_are_read_first_and_remembered(home):
+    files = {"CUSA00001/20261229_100000_crash_AAAAAA.txt": b"a", "CUSA00001/20261230_100000_crash_BBBBBB.txt": b"b"}
+    server, state = FakeServer(files), {}
+    sftp, settings = make_sftp(home, server), common.load_settings()
+    reports.refresh_index(sftp, state, 3, LONG, QUIET, datetime(2026, 12, 30, 12, tzinfo=UTC))
+    assert state["newest"] == "20261230_100000"
+    settings.max_report_files = 1
+    done, _ = reports.download_reports(sftp, state, set(), home / "raw", settings, LONG, QUIET)
+    assert [f.id for f in done] == ["BBBBBB"]
+
+
 def test_download_with_a_wrong_size_is_refused(home):
     server, state = FakeServer(server_files()), {}
     sftp, settings = make_sftp(home, server), common.load_settings()

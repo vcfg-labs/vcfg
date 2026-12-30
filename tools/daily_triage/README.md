@@ -200,8 +200,10 @@ The run folders hold chat texts and user logs. Do not share them and do not comm
 - A channel that the bot can read but cannot write in gets no answer: the reply is `skipped` in the report and is tried
   again only after new messages. Put such a channel in `DISCORD_EXCLUDE_CHANNEL_IDS` to save the work.
 
-A run downloads at most `MAX_REPORT_FILES` files and `MAX_REPORT_MB` megabytes. The rest is listed in the report and waits
-for the next run. All archives of a run together may unpack to 500 MB. A damaged file is named in the report and does
+A run reads server reports from the newest report time that the last finished run saw (the first run: the last
+`FIRST_RUN_DAYS` days), newest first, and downloads at most `MAX_REPORT_FILES` files and `MAX_REPORT_MB` megabytes.
+Logs quoted in a thread or issue always come first. A finished run saves that time and drops the older reports it left
+unread, so no report is read twice and no run works through an old backlog. A failed run saves nothing. All archives of a run together may unpack to 500 MB. A damaged file is named in the report and does
 not stop the run.
 
 The tool reads `.txt`, `.log` and `.zip` files attached to Discord messages. It does not read:

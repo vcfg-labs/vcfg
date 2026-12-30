@@ -75,6 +75,8 @@ def finish(settings: Settings, state: dict, run: Path, results: list[dict], dry_
     collection = read_json(run / "collection.json")
     sftp_state = read_json(sftp_file(settings), {})
     reports.commit(sftp_state, collection["report_paths"])
+    if dropped := reports.advance(sftp_state, collection.get("newest_report")):
+        log(f"reports: {dropped} older unread reports dropped, the next run starts at {sftp_state['floor']}")
     write_json(sftp_file(settings), sftp_state)
     if dry_run:
         state["dry_run_done"] = True
