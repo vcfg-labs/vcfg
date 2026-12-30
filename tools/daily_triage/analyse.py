@@ -50,7 +50,8 @@ def missing_flags(help_text: str) -> list[str]:
 
 
 def check_flags(binary: str, env: dict[str, str], runner=run_process) -> None:
-    probe = runner([binary, "--help"], timeout=60, env=env)
+    # From the repository: a launcher may refuse other folders ("Claude is limited to ...; start it there").
+    probe = runner([binary, "--help"], timeout=60, env=env, cwd=REPO_ROOT)
     if probe.code != 0 or not probe.out.strip():
         # A wrapper (for example a Docker launcher) that fails under the timer prints nothing on stdout.
         reason = next((line for line in probe.err.splitlines() if line.strip()), "no message")

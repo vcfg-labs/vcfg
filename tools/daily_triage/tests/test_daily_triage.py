@@ -998,6 +998,13 @@ def test_missing_flags():
     assert analyse.missing_flags("--restricted-mode") == list(analyse.NEEDED_FLAGS)
 
 
+def test_claude_is_probed_from_the_repository():
+    seen = []
+    analyse.check_flags("claude", {}, runner=lambda args, **kw: seen.append(kw.get("cwd")) or
+                        common.Result(0, "\n".join(analyse.NEEDED_FLAGS), ""))
+    assert seen == [analyse.REPO_ROOT]
+
+
 def test_a_failing_claude_launcher_shows_its_error():
     failed = common.Result(1, "", "\ncannot connect to the Docker daemon\n")
     with pytest.raises(common.TriageError, match=r"exit 1\): cannot connect to the Docker daemon"):

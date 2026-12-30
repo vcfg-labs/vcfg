@@ -267,7 +267,7 @@ def _check_claude(settings: Settings, _) -> str:
     binary = analyse.claude_binary()
     env = analyse.clean_env(dict(os.environ))
     analyse.check_flags(binary, env)
-    if run_process([binary, "auth", "status"], timeout=60, env=env).code != 0:
+    if run_process([binary, "auth", "status"], timeout=60, env=env, cwd=analyse.REPO_ROOT).code != 0:
         raise TriageError("not logged in: start `claude` once and log in")
     return "installed and logged in"
 
