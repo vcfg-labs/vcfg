@@ -19813,6 +19813,9 @@ s32 attr_public __attribute__((force_align_arg_pointer)) plugin_load(s32 argc, c
         // the same for a game that is held to its pairs (two_canvas.h A HELD GAME): off, only with LOG_DIR/two_held "1" until a console has shown it
         cv_two_held = cv_two_on && flag_fd_text(sceKernelOpen(LOG_DIR "/two_held", 0, 0), t, sizeof(t)) && t[0] == '1';
         if (cv_two_held) STAGE("two_held: on: also in a game that is held, and a pair that is left out hands its vectors on");
+        // LIGHT PASS (light_pass.h): while pairs are lost to a full GPU the frames are made without the net. Off, only with LOG_DIR/light_pass "1" until a console has shown it
+        cv_lt_on = flag_fd_text(sceKernelOpen(LOG_DIR "/light_pass", 0, 0), t, sizeof(t)) && t[0] == '1';
+        if (cv_lt_on) STAGE("light_pass: on: pairs lost to a full GPU: the game's vectors without the net until there is room again (x2, 60 Hz)");
     }
 #ifdef LOG_DIR
     // memo_retry (busy_memo.h): LOG_DIR/memo_retry, no file or "0" = off
