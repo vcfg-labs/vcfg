@@ -1355,7 +1355,8 @@ static void m_crashes(void)
         judged(); if (report) die(); start(2); CHECK(g_rm.k != VAR && now().crashed == report && blamed() == !report, "refused, report %d: %s", report, fs_get(REC));
     }
     /* another version of the plugin, and of the game */
-    clean(); game(VAR, 1 << VAR, 0, 0); start(1); play(60); start(2); play(60); start(3); CHECK(limited(3), "%s", fs_get(REC)); g_title_upgraded = 1; start(3); CHECK(g_rm.k == VAR && !now().crashed && !now().ntried, "a new plugin: %s", fs_get(REC));
+    clean(); game(VAR, 1 << VAR, 0, 0); start(1); play(60); start(2); play(60); start(3); CHECK(limited(3), "%s", fs_get(REC)); g_title_upgraded = 1; start(3); CHECK(limited(3) && now().crashed == 2, "a new plugin does not crash it again: %s", fs_get(REC));
+    clean(); judged(); start(3); die(); g_title_upgraded = 1; start(3); CHECK(g_rm.k == MOVABS && now().crashed == 1, "one crash before the update: its place stays off: %s", fs_get(REC)); g_title_upgraded = 1; play(12); start(3); CHECK(now().crashed == 1 && rm_why(g_rm.r, VAR), "%s", fs_get(REC));
     clean(); start(1); play(60); start(2); play(60); start(3); CHECK(limited(3), "%s", fs_get(REC)); image(1, 1); start(3); CHECK(touched() && !now().crashed, "a new version of the game: %s", fs_get(REC)); image(1, 0); start(3); CHECK(limited(3), "and the old one again: %s", fs_get(REC));
     /* Unreal, and a size changed in the running game */
     reader_image(); start(1); uplay(60, 14, 0); start(2); uplay(60, 14, 0); start(3); CHECK(limited(3) && reads() == 0.0f, "Unreal: %s", fs_get(REC));
@@ -1434,6 +1435,7 @@ for name, a, b in (
     ("black", "g_rm.r->seen = 3; rm_save();", ""),
     ("black_slow", "!was || was == 3 || s == 0", "!was || (was != 3 && s == 0)"),
     ("forget", "for (int i = 0; i < g_rm.n && g_title_upgraded; i++) forgot", "for (int i = 0; i < 0; i++) forgot"),
+    ("forget_crash", "if (r->crashed || dead >= RM_MAX_CRASHED) {", "if (0) {"),
     ("forget_all", "if (r->tried[i].why & 1) { r->tried[n].k", "if (0) { r->tried[n].k"),
     ("menu_pick", "if (!(r->ok & 0x1E)) { r->pick = -1; r->ok = 0; }", ""),
     ("menu_blame", "        proven = rm_firm(r, k, r->mode);\n", ""),
@@ -1516,7 +1518,6 @@ for name, a, b in (
     ("crashed_scene", "    if (seen) r->crashed = 0;\n", ""),
     ("crashed_menu", "    if (seen) r->crashed = 0;\n", "    r->crashed = 0;\n"),
     ("crashed_none", "return r->crashed >= RM_MAX_CRASHED ? OPT_RM_CRASHED : OPT_RM_NOSIZE;", "return OPT_RM_NOSIZE;"),
-    ("crashed_version", "    r->crashed = r->left = 0;\n", ""),
     ("crashed_off", "again = r->retry || (!g_cfg.render_mode && r->crashed >= RM_MAX_CRASHED);", "again = r->retry;"),
     ("crashed_off_live", "if (r && !g_cfg.render_mode && r->crashed >= RM_MAX_CRASHED) {", "if (0) {"),
     ("crashed_retry", "again = r->retry ||", "again ="),
