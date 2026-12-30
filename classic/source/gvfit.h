@@ -52,7 +52,7 @@ int gvfit_add(gvfit_t *f, const float *st, gvw_dec_t *out);
 // the canvas check failed this decode: never proposed again, a later evaluation may decide another one
 void gvfit_exclude(gvfit_t *f, const gvw_dec_t *d);
 // How far the line through the last frames speaks for this decode (whatever was excluded): 0 not, 1 it names it (the thresholds of a decision on both
-// axes), 2 strongly: R2 0.9, 200 points, 60 % of them inliers, slopes within 8 %. Asked anew with every informative frame, so a target whose
+// axes), 2 strongly: R2 0.9, 150 points, 60 % of them inliers, slopes within 8 %. Asked anew with every informative frame, so a target whose
 // memory changes loses it within GVF_FR of them. In the logs of December (12 titles) level 2 was never reached on anything but the velocity
 int gvfit_backs(const gvfit_t *f, const gvw_dec_t *d);
 // 1 = the line through the last frames speaks against this decode: it is a good one with other numbers, or the values move and the motion has nothing to do

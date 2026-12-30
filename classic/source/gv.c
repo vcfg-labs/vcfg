@@ -833,6 +833,10 @@ static int v_stale_now(void)
 static volatile uint32_t g_gvc_req = 0, g_gvc_vgood = 0, g_gvc_vbad = 0, g_gvc_zgood = 0;
 static volatile uint32_t g_gvc_known = 0xffffffffu;   // the target generation an earlier session has confirmed (gv_mvfg_known)
 static volatile uint64_t g_tr_hist = 0;   // recent informative checks (bit 0 = latest: 1 good, 0 bad)
+#define GV_FAST_SURE     10u              // gv.h GV_HAS_SURE: so many are enough when the fit speaks strongly for the decode
+#define GV_FAST_SEEN_US  4000000u         // and a look has seen the game draw at the address so lately, where it has no name
+static volatile uint32_t g_tr_sure = 0;   // monotonic: sure checks
+static volatile uint64_t g_v_seen_a = 0, g_v_seen_at = 0;
 static volatile uint32_t g_tr_inf = 0;    // monotonic informative check count (good + bad)
 #define GV_TRUST_GOOD    30u              // good canvas checks before unconfirmed game vectors make the middle frame
 #define GV_TRUST_WIN     40u              // recent informative check window (30 / 0.80 = 37.5 -> 40; fits in uint64_t)
@@ -3681,7 +3685,11 @@ static void fv_order(gvw_dec_t *h, int n)
 // the current one, puts it at the current index of that address' decode list (GVF_JUMPS per address) and switches to
 // it at once. The canvas check stays the judge (30 good checks to trust, the usual failure rules).
 #define GVF_JUMPS 2
-static struct { volatile uint32_t full; uint32_t gen, seq; float st[GVF_STATS_FLOATS]; } g_gvf_box;
+typedef struct { volatile uint32_t full; uint32_t gen, seq; float st[GVF_STATS_FLOATS]; } gvf_box_t;
+static gvf_box_t g_gvf_box;
+// the io thread may be busy for some frames, with a scan or a look: they wait here (CUSA04529 lost 269 of 629). One writer each: at the canvas, out the io thread
+#define GVF_WAIT 4u
+static gvf_box_t g_gvf_wait[GVF_WAIT]; static volatile uint32_t g_gvf_in = 0, g_gvf_out = 0;
 // what the fit thinks of the decode in the check, for that generation alone: 1 it names it, 2 strongly (gvfit_backs). The canvas then takes more failed checks
 // before it drops the decode (canvas_live.h CV_MV_BACKED), and one bad in three good still is trust. It stays the judge: without good checks there is none
 static volatile uint32_t g_gvf_bk_gen = 0xffffffffu, g_gvf_bk = 0;
@@ -4405,9 +4413,8 @@ static void gvf_lag(const float *st, uint32_t seq)
     #undef LAG_D
     g_gvf_lag.seq = seq; g_gvf_lag.mask = m; memcpy(g_gvf_lag.f, f, sizeof(f)); memcpy(g_gvf_lag.v, v, sizeof(v));
 }
-static void gvf_tick(void)
+static void gvf_frame(void)   // the one in the box
 {
-    if (!__atomic_load_n(&g_gvf_box.full, __ATOMIC_ACQUIRE)) return;
     uint32_t g0 = __atomic_load_n(&V.gen, __ATOMIC_ACQUIRE);
     if (g0 & 1u) gvf_skip(1u);
     else if (g0 != g_gvf_box.gen) gvf_skip(2u);
@@ -4470,6 +4477,20 @@ static void gvf_tick(void)
     }
     __atomic_store_n(&g_gvf_box.full, 0u, __ATOMIC_RELEASE);
 }
+static void gvf_tick(void)
+{
+    for (uint32_t k = 0; k <= GVF_WAIT; k++) {
+        const uint32_t o = g_gvf_out;
+        if (!__atomic_load_n(&g_gvf_box.full, __ATOMIC_ACQUIRE)) {
+            if (o == __atomic_load_n(&g_gvf_in, __ATOMIC_ACQUIRE)) return;
+            const gvf_box_t *w = &g_gvf_wait[o % GVF_WAIT];
+            memcpy(g_gvf_box.st, w->st, sizeof(w->st)); g_gvf_box.gen = w->gen; g_gvf_box.seq = w->seq;
+            __atomic_store_n(&g_gvf_box.full, 1u, __ATOMIC_RELEASE);   // before the place is free: the canvas never finds both empty
+            __atomic_store_n(&g_gvf_out, o + 1u, __ATOMIC_RELEASE);
+        }
+        gvf_frame();
+    }
+}
 #endif
 // canvas thread (canvas_harvest): one gmv_stats frame of an unconfirmed wide target in the shadow, generation gen
 void gv_mvfg_fit(const float *st, uint32_t gen)
@@ -4479,7 +4500,14 @@ void gv_mvfg_fit(const float *st, uint32_t gen)
     seq++;
     if (!g_gvwide_fg) { gvf_skip(0u); return; }
     if (__atomic_load_n(&g_search_locked, __ATOMIC_RELAXED) && __atomic_load_n(&g_hear_gen, __ATOMIC_ACQUIRE) != gen) return;
-    if (__atomic_load_n(&g_gvf_box.full, __ATOMIC_ACQUIRE)) { __atomic_add_fetch(&g_gvf_busy, 1u, __ATOMIC_RELAXED); return; }
+    const uint32_t in = g_gvf_in, wait = in - __atomic_load_n(&g_gvf_out, __ATOMIC_ACQUIRE);
+    if (wait || __atomic_load_n(&g_gvf_box.full, __ATOMIC_ACQUIRE)) {
+        if (wait >= GVF_WAIT) { __atomic_add_fetch(&g_gvf_busy, 1u, __ATOMIC_RELAXED); return; }
+        gvf_box_t *w = &g_gvf_wait[in % GVF_WAIT];
+        memcpy(w->st, st, sizeof(w->st)); w->gen = gen; w->seq = seq;
+        __atomic_store_n(&g_gvf_in, in + 1u, __ATOMIC_RELEASE);
+        return;
+    }
     memcpy(g_gvf_box.st, st, sizeof(g_gvf_box.st));
     g_gvf_box.gen = gen; g_gvf_box.seq = seq;
     __atomic_store_n(&g_gvf_box.full, 1u, __ATOMIC_RELEASE);
@@ -7070,6 +7098,7 @@ static void searchmode_set_locked(int locked)
         if (g_gcc) pm4_defer_reset(&g_gcc->dq);
 #if GV_FIT
         __atomic_store_n(&g_gvf_box.full, 0u, __ATOMIC_RELEASE);
+        __atomic_store_n(&g_gvf_out, __atomic_load_n(&g_gvf_in, __ATOMIC_ACQUIRE), __ATOMIC_RELEASE);
 #endif
         if (g_scan_only == 1) { g_scan_only = 2; g_scan_done = 1; }
         __atomic_store_n(&g_lock, 0u, __ATOMIC_RELEASE);
@@ -7555,7 +7584,8 @@ int gv_mvfg_on(void) { return g_mvfg; }
 int gv_mvfg_seeded(void) { return g_mvfg && V.ok ? V.seeded : 0; }
 int gv_mvfg_known(uint32_t gen) { return g_mvfg && gen == __atomic_load_n(&g_gvc_known, __ATOMIC_ACQUIRE); }
 // gvwalk round 2 (gv.h GV_HAS_TRUST): may the target of generation gen make the middle frame? Submit thread.
-static uint32_t g_tr_gen = 0xffffffffu, g_tr_good0 = 0, g_tr_inf0 = 0; static int g_tr_ok = 0;
+static uint32_t g_tr_gen = 0xffffffffu, g_tr_good0 = 0, g_tr_inf0 = 0, g_tr_sure0 = 0; static int g_tr_ok = 0;
+static volatile int g_tr_fast = 0;   // 1: trusted on 10 sure checks, the 30th is still to come; 2: that was too early for this generation
 int gv_mvfg_trusted(uint32_t gen)
 {
     if (!g_mvfg) return 1;
@@ -7566,8 +7596,21 @@ int gv_mvfg_trusted(uint32_t gen)
         __atomic_store_n(&g_tr_gen, gen, __ATOMIC_RELEASE);
         g_tr_good0 = good;
         g_tr_inf0 = __atomic_load_n(&g_tr_inf, __ATOMIC_ACQUIRE);
+        g_tr_sure0 = __atomic_load_n(&g_tr_sure, __ATOMIC_ACQUIRE); g_tr_fast = 0;
     }
-    if (__atomic_load_n(&g_tr_ok, __ATOMIC_RELAXED)) return 1;
+    const uint32_t ngood = good - g_tr_good0, ninf = __atomic_load_n(&g_tr_inf, __ATOMIC_ACQUIRE) - g_tr_inf0, nbad = ninf > ngood ? ninf - ngood : 0u;
+    if (__atomic_load_n(&g_tr_ok, __ATOMIC_RELAXED)) {
+        if (g_tr_fast != 1) return 1;
+        if (ngood >= GV_TRUST_GOOD) g_tr_fast = 0;
+        if (nbad * 2u <= ngood) return 1;
+        g_tr_fast = 2;
+        __atomic_store_n(&g_tr_ok, 0, __ATOMIC_RELEASE);
+        __atomic_store_n(&V.id, 0, __ATOMIC_RELEASE);
+        g_vn_trust_addr = 0;
+        lg("GVM game vectors %010llx were trusted early, and now %u checks have failed for %u good ones: back into the shadow until %u\n", (unsigned long long)V.addr, nbad, ngood, GV_TRUST_GOOD);
+        gvw_note("EARLY TRUST taken back %010llx: good %u bad %u\n", (unsigned long long)V.addr, ngood, nbad);
+        return 0;
+    }
     // #81: a gvcache target is checked in the shadow like a found one (CUSA18723: a '-uv' entry with 28 of 90 checks
     // bad made the loading frames); it skips only the search, and a bad streak does not drop it (canvas_live.h)
     if (!V.wide && !V.seeded && mv_profile_known()) {
@@ -7582,14 +7625,20 @@ int gv_mvfg_trusted(uint32_t gen)
 #else
     const int backed = 0;
 #endif
-    if (gv_trust_window_is(g_tr_inf0, good - g_tr_good0, backed ? 2u : GV_TRUST_BAD_DIV)) {
+    const int whole = gv_trust_window_is(g_tr_inf0, ngood, backed ? 2u : GV_TRUST_BAD_DIV);
+    const uint32_t nsure = __atomic_load_n(&g_tr_sure, __ATOMIC_ACQUIRE) - g_tr_sure0;
+    int fast = 0;
+    if (!whole && backed && V.wide && g_tr_fast != 2 && nsure >= GV_FAST_SURE && nbad * 3u <= ngood)
+        fast = uv_is(V.addr) || (__atomic_load_n(&g_v_seen_a, __ATOMIC_ACQUIRE) == V.addr && sceKernelGetProcessTime() - __atomic_load_n(&g_v_seen_at, __ATOMIC_ACQUIRE) <= GV_FAST_SEEN_US);
+    if (whole || fast) {
+        g_tr_fast = fast;
         __atomic_store_n(&g_tr_ok, 1, __ATOMIC_RELEASE);
         __atomic_store_n(&V.id, 1, __ATOMIC_RELEASE);
         if (!g_sum_t_trust) g_sum_t_trust = sceKernelGetProcessTime();
-        lg("GVM game vectors %010llx confirmed in the shadow (%u good checks): they make the middle frame from now\n",
-           (unsigned long long)V.addr, good - g_tr_good0);
-        gvw_note("TRUSTED %010llx after %u good checks in the shadow: vectors make the middle frame\n",
-                 (unsigned long long)V.addr, good - g_tr_good0);
+        lg("GVM game vectors %010llx confirmed in the shadow (%u good checks%s): they make the middle frame from now\n",
+           (unsigned long long)V.addr, ngood, fast ? ", and the fit speaks strongly for the decode" : "");
+        gvw_note("TRUSTED %010llx after %u good checks in the shadow: vectors make the middle frame%s\n",
+                 (unsigned long long)V.addr, ngood, fast ? " (early: the fit)" : "");
         g_vn_trust_addr = V.addr; vn_event(VN_TRUST, 0, 0);   // notify (queued; this is the submit thread)
     }
     return __atomic_load_n(&g_tr_ok, __ATOMIC_RELAXED);
@@ -7620,6 +7669,8 @@ void gv_mvfg_window(uint32_t shadow, uint32_t good, uint32_t neutral, uint32_t b
 }
 void gv_mvfg_good(void) { gv_tr_push(1); }
 void gv_mvfg_bad(void) { gv_tr_push(0); }
+void gv_mvfg_sure(void) { __atomic_add_fetch(&g_tr_sure, 1u, __ATOMIC_ACQ_REL); }
+void gv_mvfg_late_bad(void) { if (g_tr_fast == 1) gv_tr_push(0); }
 void gv_zfg_good(void) { if (g_zfg) __atomic_add_fetch(&g_gvc_zgood, 1u, __ATOMIC_RELAXED); }
 
 // ---- gv_scan and the SUMMARY lines (gv.h GV_HAS_SCAN)

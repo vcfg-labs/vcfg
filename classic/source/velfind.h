@@ -461,6 +461,10 @@ static void vf_look(const pm4_frame_t *f, uint32_t nlists, uint32_t seq, int who
     for (uint32_t i = 0; i < f->nuv; i++) if (f->uv[i].d.num != 7u && !f->uv[i].sq && (!u || f->uv[i].draws > u->draws)) u = &f->uv[i];
     const pm4_uv_t *fl = whole && f->draws >= GVW_GAME_DRAWS ? fv_look(f, seq) : NULL;
     if (whole && f->draws >= GVW_GAME_DRAWS && V.ok && V.addr == g_vf.soon_a) g_vf.soon++;
+    for (uint32_t i = 0; whole && V.ok && i < f->nrt; i++) if (f->rt[i].base == V.addr && !f->rt[i].d.depth && f->rt[i].d.fmt == V.d.fmt && f->rt[i].d.pitch == V.d.pitch) {   // gv_mvfg_trusted
+        __atomic_store_n(&g_v_seen_at, sceKernelGetProcessTime(), __ATOMIC_RELEASE); __atomic_store_n(&g_v_seen_a, V.addr, __ATOMIC_RELEASE);
+        break;
+    }
     if (whole && f->draws >= GVW_GAME_DRAWS) { zv_look(f, seq, fl || used); if (g_fv_after) g_fv_after--; }
     static uint64_t counted;
     const uint64_t at = sceKernelGetProcessTime();

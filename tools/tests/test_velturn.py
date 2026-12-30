@@ -106,7 +106,7 @@ int main(void)
     printf("1 trusted at the latest %d frames (%.1f s) behind the start of the drive\n", worst, worst / 30.);
     if (OLD) ASSERT(worst > (OLD == 2 ? 200 : 900));
     /* the integer one alone: the menu does not end it */
-    start(1, 0); frames(1500, MENU); { const int n = until_trust(DRIVE, 3000); printf("1 alone, 50 s of menu: %d frames\n", n); ASSERT(OLD || (n >= 30 && n < 45)); }
+    start(1, 0); frames(1500, MENU); { const int n = until_trust(DRIVE, 3000); printf("1 alone, 50 s of menu: %d frames\n", n); ASSERT(OLD || (n >= 10 && n <= 24));   /* 10 sure ones, the fit speaks strongly */ }
     /* 2 */
     for (int addr = 0; addr < 2; addr++) { start(1, addr); g_ids = 1; const int n = until_trust(DRIVE, 6000); ASSERT(n < 0); }
     start(1, 1); g_ids = 1; g_right = 1; { const int n = until_trust(DRIVE, 6000); printf("2 the right one is by address, ids beside it: %d frames, '%s'\n", n, V.dec.name); ASSERT(n > 0 && n < 200 && V.addr == GARB && !strcmp(V.dec.name, "uv")); }

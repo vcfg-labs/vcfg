@@ -4056,12 +4056,20 @@ static void canvas_harvest(void)
 #endif
         if (weak && r > 0 && !sure) r = 0;   /* a target of scan_heavy may hold normals or light: 98 % of the checks of right vectors are sure, 5 % of another buffer's */
         cv_mvn_sure += (uint32_t)sure;
+#if defined(GV_HAS_SURE)
+        if (sure) gv_mvfg_sure();
+#endif
         if (cv_mv_pid || gv_mvfg_trusted(cv_mv_pgen)) {
             /* Identified target: photometric check decides ONLY for this frame (bad -> fallback next frame).
                Revoked only by identity in scanner or long-term statistical incompatibility (>= 360 checks, < 10% good). */
             if (r > 0) { cv_mvn_good++; gv_mvfg_good(); cv_mv_id_good++; }
             else if (r == 0) cv_mvn_neutral++;
-            else { cv_mvn_bad++; cv_mv_id_bad++; }
+            else {
+                cv_mvn_bad++; cv_mv_id_bad++;
+#if defined(GV_HAS_SURE)
+                gv_mvfg_late_bad();
+#endif
+            }
             int out = 0;
 #if CV_WIDE && defined(GV_HAS_HEAR)
             if (cv_mv_hearing) {

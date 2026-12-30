@@ -181,7 +181,7 @@ static void flook(uint64_t vel, uint64_t dep, uint32_t slot, uint32_t fmt, uint6
 static void ffresh(void) { fresh("CUSA00001\n"); memset(g_gvf_ord, 0, sizeof(g_gvf_ord)); memset(g_fv, 0, sizeof(g_fv)); memset(g_fv_ev, 0, sizeof(g_fv_ev)); g_fv_trial = -1; g_fv_again = g_fv_after = 0; memset(&g_zv, 0, sizeof(g_zv)); g_uv_znow = NULL; }
 static int in_mvc(uint64_t a) { for (int k = 0; k < g_mvc_n; k++) if (g_mvc[k].base == a) return 1; return 0; }
 // one frame of the shadow check: 64 cells with a motion of their own around a camera's, dec of the raw value = that motion, or raw that has nothing to do with it
-static float g_st[GVF_STATS_FLOATS], g_mot[64][2];
+static float g_st[GVF_STATS_FLOATS], g_mot[64][2]; static int g_flat;   // the camera turns to the side alone
 static uint32_t g_rs = 1;
 static float rnd(void) { g_rs = g_rs * 1664525u + 1013904223u; return (float)(g_rs >> 8) / 16777216.f - .5f; }
 enum { RIGHT, FOREIGN, LATE };
@@ -191,7 +191,7 @@ static void motion(int kind, int t)
     const float cx = 60.f * rnd(), cy = 40.f * rnd();
     memset(g_st, 0, sizeof(g_st));
     for (int j = 0; j < 64; j++) {
-        g_mot[j][0] = cx + 12.f * rnd(); g_mot[j][1] = cy + 10.f * rnd();
+        g_mot[j][0] = cx + 12.f * rnd(); g_mot[j][1] = g_flat ? rnd() : cy + 10.f * rnd();
         const float *m = kind == LATE ? was[j] : g_mot[j];
         g_st[4 * j] = .02f; g_st[4 * j + 1] = .1f; g_st[4 * j + 2] = 5.f; g_st[4 * j + 3] = .5f;
         g_st[GVF_B1 + 4 * j] = g_mot[j][0] + rnd(); g_st[GVF_B1 + 4 * j + 1] = g_mot[j][1] + rnd();
@@ -204,6 +204,17 @@ static void fitted(int n, int kind) { for (int i = 0; i < n; i++) { motion(kind,
 static int strict_bits(void) { uint64_t a; uint32_t t[8], b, g; float s; flists(VA, 0, 0, 5, 40); const int ok = gv_mvfg_target(t, &a, &b, &g, &s); const int r = ok ? gv_mvfg_wide_strict() : -1; gv_frame_end(); return r; }
 static void named(void) { ffresh(); scene(0); memset(&g_gvf, 0, sizeof(g_gvf)); memset(g_gvf_ord, 0, sizeof(g_gvf_ord)); g_gvf_addr = 0; g_gvf_box.full = 0; g_gvf_bk = 0; g_gvf_bk_gen = ~0u;
     for (int i = 0; i < 3; i++) flook(VA + (uint64_t)i * 0x200000u, 0, 0, 5, 0); }
+// checks until the trust: of every `of` one has failed, sure or not, with what the fit makes of the frames; -1: not within n
+static int early(int of, int sure, int kind, int n, float dx, float dy)
+{
+    for (int i = 0; i < n; i++) {
+        if (gv_mvfg_trusted(V.gen)) return i;
+        motion(kind, i); for (int j = 0; j < 64; j++) { g_st[GVF_B1 + 4 * j + 2] *= 1920.f / dx; g_st[GVF_B1 + 4 * j + 3] *= 1080.f / dy; }
+        g_now += 33333u; gv_mvfg_fit(g_st, V.gen); gvf_tick();
+        if (of && i % of == of - 1) gv_mvfg_bad(); else { gv_mvfg_good(); if (sure) gv_mvfg_sure(); }
+    }
+    return gv_mvfg_trusted(V.gen) ? n : -1;
+}
 static int trust_with(int good_in, int of, int n) { for (int i = 0; i < n; i++) { (void)gv_mvfg_trusted(V.gen); if (i % of < good_in) gv_mvfg_good(); else gv_mvfg_bad(); } return gv_mvfg_trusted(V.gen); }
 // what the temporal pass reads, no writer seen, half the size: score 970 (CUSA04529)
 #define HALF 0x130a5c8000ull
@@ -303,6 +314,34 @@ int main(int argc, char **argv)
         ASSERT(n > 0 && n <= (menu ? 45 : 100) && !strcmp(V.dec.name, h ? "-h" : "uv"));
     }
     for (int mv = 0; mv < 2; mv++) { const int n = first_search(5u, 300, mv, 0.f, 0.f); ASSERT(n < 0 && !has(GMAIN, "mv e0000")); }   // a colour target that holds something else gets a name, and no proof
+    // gv.h GV_HAS_SURE: 10 sure checks when the fit speaks strongly for the decode, 30 without that, without sure ones, or with more failed ones than one for three
+    { int n;
+      named(); idle(); n = early(0, 1, RIGHT, 60, 1920.f, 1080.f); ASSERT(n == 10 && g_tr_fast == 1 && log_seen("and the fit speaks strongly") && !has(GMAIN, "mv e0000"));
+      idle(); ASSERT(!has(GMAIN, "mv e0000")); for (int i = 0; i < 20; i++) { gv_mvfg_good(); (void)gv_mvfg_trusted(V.gen); } idle(); ASSERT(has(GMAIN, "mv e0000007000") && !g_tr_fast && gv_mvfg_trusted(V.gen));   // the record waits for the 30th
+      named(); n = early(0, 0, RIGHT, 60, 1920.f, 1080.f); ASSERT(n == 30 && !g_tr_fast);
+      named(); n = early(0, 1, FOREIGN, 60, 1920.f, 1080.f); ASSERT(n == 30);
+      named(); n = early(4, 1, RIGHT, 60, 1920.f, 1080.f); ASSERT(n >= 13 && n <= 14 && g_tr_fast == 1);
+      named(); n = early(3, 1, RIGHT, 60, 1920.f, 1080.f); ASSERT(n < 0 || n >= 30);
+      // half of the width for the height (CUSA13801, CUSA18723): what moves sideways passes every check, sure ones too. The fit does not speak for it
+      for (int k = 0; k < 2; k++) {
+          named(); V.dec.ax = -960.f; V.dec.ay = -540.f; strcpy(V.dec.name, "-ndc"); g_flat = k; const uint32_t g0 = V.gen;
+          for (int i = 0; i < 29 && V.gen == g0; i++) { ASSERT(!gv_mvfg_trusted(g0)); ASSERT(early(0, 1, RIGHT, 1, -1080.f, -1080.f) < 0 || V.gen != g0); ASSERT(g_gvf_bk < 2u || V.gen != g0); }
+          ASSERT(V.gen == g0 || !strcmp(V.dec.name, "-h")); g_flat = 0;
+      }
+      // too early after all: failed checks count until the 30th good one. Back into the shadow, and then it takes the whole 30
+      named(); ASSERT(early(0, 1, RIGHT, 60, 1920.f, 1080.f) == 10 && V.id); gen = V.gen; for (n = 0; n < 40 && gv_mvfg_trusted(gen); n++) gv_mvfg_late_bad();
+      ASSERT(n >= 5 && n <= 7 && !V.id && V.gen == gen && g_tr_fast == 2 && log_seen("back into the shadow")); gv_mvfg_late_bad(); ASSERT(early(0, 1, RIGHT, 19, 1920.f, 1080.f) < 0 && early(0, 1, RIGHT, 60, 1920.f, 1080.f) >= 0 && !g_tr_fast);
+      gv_mvfg_late_bad(); ASSERT(gv_mvfg_trusted(gen));
+      // by an address: only when a look has just seen the game draw there
+      for (int k = 0; k < 3; k++) {
+          ffresh(); scene(1); memset(&g_gvf, 0, sizeof(g_gvf)); g_gvf_addr = 0; g_gvf_bk = 0; g_gvf_bk_gen = ~0u; V.dec.ax = 1920.f; V.dec.ay = 1080.f; ASSERT(V.addr == VA); g_v_seen_a = 0;
+          if (k) { flook(0, 0, 0, 5, 0); pm4_rt_t *r = &g_lf.rt[g_lf.nrt++]; memset(r, 0, sizeof(*r)); r->base = VA; r->d.fmt = 5; r->d.num = 7; r->d.pitch = PITCH; r->d.alloc_h = ROWS; r->w = 1742; r->h = 980; vf_look(&g_lf, 2, g_vf.seq, 1); ASSERT(g_v_seen_a == VA); }
+          if (k == 2) g_now += 5000000u;
+          n = early(0, 1, RIGHT, 60, 1920.f, 1080.f); ASSERT(n == (k == 1 ? 10 : 30));
+      }
+      // the io thread was away for some frames: they wait
+      named(); g_gvf_busy = 0; for (int i = 0; i < 6; i++) { motion(RIGHT, i); gv_mvfg_fit(g_st, V.gen); } const uint32_t s0 = g_gvf_seen; gvf_tick(); ASSERT(g_gvf_busy == 1u && (g_gvf_seen == s0 + 5u || g_gvf_seen == 5u) && !g_gvf_box.full);
+    }
     // three places in three looks: by its name, 'uv' first. What was known by an address is out and no scan brings it back
     ffresh(); scene(1); ASSERT(V.addr == VA && !strstr(V.dec.name, "uv"));
     flook(VA, 0, 0, 5, 0); flook(VA + 0x200000u, 0, 0, 5, 0); flook(VA + 0x400000u, 0, 0, 5, 0);
@@ -433,6 +472,11 @@ GV_BROKEN = [
     ("velfind.h", "looks do not count", "if (!v->moves && d >= FV_MOVES) v->moves = 1;", ""),
     ("velfind.h", "two of a kind are taken", "if (two || v->other >= 2u) {", "if (0) {"),
     ("velfind.h", "any four channels", "    if (u->d.fmt == 5u) return 1;", "    return 1;"),
+    ("gv.c", "early without the fit", "if (!whole && backed && V.wide", "if (!whole && V.wide"),
+    ("gv.c", "early at any address", "        fast = uv_is(V.addr) ||", "        fast = 1 ||"),
+    ("gv.c", "early whatever fails", "nsure >= GV_FAST_SURE && nbad * 3u <= ngood)", "nsure >= GV_FAST_SURE)"),
+    ("gv.c", "early for good", "        if (nbad * 2u <= ngood) return 1;", "        return 1;"),
+    ("gv.c", "unsure ones are enough", "nsure >= GV_FAST_SURE", "ngood >= GV_FAST_SURE"),
     ("velfind.h", "what lies still has no name", "if (((mine && b == u->base) || gone) && fv_lift(u, f->draws)) {", "if (0) {"),
     ("velfind.h", "named without the word of the search", "((mine && b == u->base) || gone)", "(mine || gone)"),
     ("velfind.h", "no address when the time is up", "? g_vf.fix : g_vf.now;", "? 0u : g_vf.now;"),

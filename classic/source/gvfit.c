@@ -19,7 +19,7 @@
 #define GVF_FIT_R2    .90f     // both axes for a 'fit' decode
 #define GVF_FIT_BIT   31u
 #define GVF_BACK_R2   .90f     // gvfit_backs 2: both axes
-#define GVF_BACK_PTS  200u
+#define GVF_BACK_PTS  150u     // in the logs of December both axes had R2 0.9 on 137 points and more, and never on anything but a velocity
 #define GVF_BACK_TOL  .08f
 #define GVF_AG_PTS    250u     // gvfit_against: a whole ring of frames and so many points (gv.c GVF_NONE_PTS, GVF_NONE_R2)
 #define GVF_AG_NONE   .05f
