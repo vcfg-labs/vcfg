@@ -432,8 +432,8 @@ int main(void)
     const float *wd = (const float *)(t + CV_GWIDE / 4u);
     printf("C decode x %.2f y %.2f (of 1920 and 1080 that is 0.9)\n", (double)wd[0], (double)wd[1]);
     ASSERT(fabs_(wd[0]) > 1727.f && fabs_(wd[0]) < 1729.f && fabs_(wd[1]) > 971.f && fabs_(wd[1]) < 973.f);
-    /* gmv.py scene_word: for the gather alone (tier 1), with the margin; then the band inside is not mended a second time */
-    ASSERT(t[CV_PTABLE / 4u] == 1u && !t[CV_GFLAGS2 / 4u + 3u] && (rt[64u + 41u] & 2u));
+    /* gmv.py scene_word: the margin, and who makes the frame; the passes end at the edge themselves, so rout8 mends the border alone */
+    ASSERT(t[CV_PTABLE / 4u] == 1u && t[CV_GFLAGS2 / 4u + 3u] == (7u | 96u << 8 | 54u << 20) && !(rt[64u + 41u] & 2u));
     const int tier = cv_gov_tier; cv_gov_tier = CV_GOV_FULL + 1;
     run_frame_ex(1, 1, 0.f); t = (const uint32_t *)(cv_ctl + cv_pending_slot * CV_SLOT_BYTES); rt = (const uint32_t *)(mem + (cv_pending_slot & 7u) * 0x400u);
     printf("C gather: scene word %08x, band %u\n", t[CV_GFLAGS2 / 4u + 3u], rt[64u + 41u] & 2u);
