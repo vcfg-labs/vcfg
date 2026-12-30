@@ -605,7 +605,7 @@ def part_d() -> None:
     # speed3: the own flow is loaded only in the 64 sample cells (own_l under on_grid, phi own), still before the store
     own = [m.start() for m in re.finditer(r"own_l = \[(?:_ldf\(k, cf, |k\.read\('corrected_flow', )", gmv)]
     assert own and "k.e(f'  br i1 {on_grid},label %own_ld,label %own_done')" in gmv
-    assert max(own) < gmv.index("k.store_vector('corrected_flow', i, [ax, ay, bx, by])")
+    assert max(own) < gmv.index("k.store_vector('corrected_flow', i, ab_s)")
     print("D static: canvas hook in the shadow of a wide target, gmv_stats 3 x 64 x 4 floats (block 1 at 256, block 2 "
           "at 512), own flow read before gmv_resolve overwrites it, GV_FIT on in the plugin")
 

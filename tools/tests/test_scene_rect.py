@@ -217,6 +217,7 @@ static void rout(const float r[4], float vx, float vy, float t, int flags, int b
     for (uint32_t i = 0; i < n; i++) { px += (int)(st[i][2] * st[i][3] * 64u); for (uint32_t gy = 0; gy < st[i][3]; gy++) for (uint32_t gx = 0; gx < st[i][2]; gx++) for (int k = 0; k < 64; k++) rout8_main(tab, (int)st[i][0], (int)st[i][1], (int)gx, (int)gy, k); }
     printf("B rout8 over %u strips, %d thousand pixels\n", n, px / 1000);
 }
+#define SIGN(x, y) (k == 0 && (x) >= 130 && (x) < 150 && (y) >= 500 && (y) < 560)
 static float tex_(float x, float y) { return .5f + .2f * sinf(x * .05f) + .2f * sinf(y * .07f); }
 int main(void)
 {
@@ -232,12 +233,13 @@ int main(void)
             float *a = A + (y * 1920 + x) * 4, *b = B + (y * 1920 + x) * 4, *m = M + (y * 1920 + x) * 4;
             b[0] = in ? tex_(X, Y) : 0.f; a[0] = in ? tex_(X - vx, Y - vy) : 0.f;
             if (hud) a[0] = b[0] = 1.f;
+            if (SIGN(x, y)) a[0] = b[0] = (x >> 2) & 1 ? 1.2f : .2f;   /* a sign near the left edge */
             if (bar) { a[0] = .3f; b[0] = .6f; }   /* something in the border that changes */
             for (int i = 1; i < 4; i++) { a[i] = a[0]; b[i] = b[0]; }
             m[0] = m[1] = m[2] = m[3] = -7.f;                                                             /* what the net made: must stay where it may */
         }
         rout(r, vx, vy, t, (cold ? 0 : 1) | 2, 64);
-        int border = 0, touched = 0, dark = 0, off = 0, hudbad = 0, missed = 0, mended = 0;
+        int border = 0, touched = 0, dark = 0, off = 0, hudbad = 0, copy = 0, missed = 0, mended = 0;
         for (int y = 0; y < 1080; y++) for (int x = 0; x < 1920; x++) {
             const float X = x + .5f, Y = y + .5f, g = M[(y * 1920 + x) * 4]; const int in = X >= r[0] && Y >= r[1] && X < r[0] + r[2] && Y < r[1] + r[3];
             if (!in) { border += g != B[(y * 1920 + x) * 4]; continue; }
@@ -247,6 +249,7 @@ int main(void)
             if (g == -7.f) { missed += r[0] > 0.f || ay < r[1] || ay >= r[1] + r[3] || by < r[1] || by >= r[1] + r[3]; continue; }   /* past the edge of the screen: the passes in front of this one see to that */
             mended++;
             if (y < (int)r[1] + 20 && x > 300 && x < 400) { hudbad += !cold && g != 1.f; continue; }
+            if (y >= 440 && y < 620 && x < 260) { copy += !cold && g > 1.f && !SIGN(x, y); continue; }
             if (g < .09f) dark++;
             if ((bi || (ai && !cold)) && x > 520 && fabsf(g - tex_(bx, by)) > .02f && !(y < (int)r[1] + 60)) off++;   /* the picture between the two */
         }
@@ -254,6 +257,8 @@ int main(void)
         OK(hudbad <= 4);   /* the corners of the block */
         if (off * 100 >= mended) printf("off %d of %d\n", off, mended);
         OK(!missed);
+        OK(copy <= 60);    /* of 300 to 600 light pixels: the sign is not seen a second time beside itself */
+        if (copy > 60) printf("copy %d\n", copy);
     }
     printf("%s\n", bad ? "FAIL" : "ok"); return bad != 0;
 }
@@ -280,6 +285,7 @@ B_BROKEN = [
     ("rin8", "motion in the border", "[ %none, %out ]", "[ 0, %out ]"),
     ("rout8", "the border is left as it is", "br i1 %inside, label %scene, label %real", "br i1 true, label %scene, label %real"),
     ("rout8", "the HUD is pulled along", "br i1 %st, label %put, label %place", "br i1 false, label %put, label %place"),
+    ("rout8", "a HUD at the source counts as the picture", "%r = and i1 %a, %c", "%r = and i1 %a, false"),
     ("rout8", "a source in the border on the right counts", "%c = fcmp olt float %x, %x1", "%c = fcmp olt float %x, 4000.0"),
 ]
 
@@ -426,6 +432,13 @@ int main(void)
     const float *wd = (const float *)(t + CV_GWIDE / 4u);
     printf("C decode x %.2f y %.2f (of 1920 and 1080 that is 0.9)\n", (double)wd[0], (double)wd[1]);
     ASSERT(fabs_(wd[0]) > 1727.f && fabs_(wd[0]) < 1729.f && fabs_(wd[1]) > 971.f && fabs_(wd[1]) < 973.f);
+    /* gmv.py scene_word: for the gather alone (tier 1), with the margin; then the band inside is not mended a second time */
+    ASSERT(t[CV_PTABLE / 4u] == 1u && !t[CV_GFLAGS2 / 4u + 3u] && (rt[64u + 41u] & 2u));
+    const int tier = cv_gov_tier; cv_gov_tier = CV_GOV_FULL + 1;
+    run_frame_ex(1, 1, 0.f); t = (const uint32_t *)(cv_ctl + cv_pending_slot * CV_SLOT_BYTES); rt = (const uint32_t *)(mem + (cv_pending_slot & 7u) * 0x400u);
+    printf("C gather: scene word %08x, band %u\n", t[CV_GFLAGS2 / 4u + 3u], rt[64u + 41u] & 2u);
+    ASSERT(!t[CV_PTABLE / 4u] && t[CV_GFLAGS2 / 4u + 3u] == (3u | 96u << 8 | 54u << 20) && !(rt[64u + 41u] & 2u));
+    cv_gov_tier = tier;
     /* between two rectangles: no vectors, no depth; then the new one: A's vectors and depth of the old one are not used */
     t_rect = -1; run_frame_ex(1, 1, 0.f); ASSERT(!in_n && !out_n && !s_mv && !s_z);
     t_rect = 1; t_ser = 2; run_frame_ex(1, 1, 0.f); ASSERT(in_n == 1 && s_mv && s_z && !((const uint32_t *)(cv_ctl + cv_pending_slot * CV_SLOT_BYTES))[CV_ZFLAGS / 4u + 1u]);

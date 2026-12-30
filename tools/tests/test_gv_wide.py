@@ -771,6 +771,8 @@ B22_NEW_DEFS = {
 # gmv_resolve renewed, pc_resolve and depth_mbs added: their unrolled searches are loops now, 11 KB less code, the same bits
 # the 720p variants renewed (all of them, and only them): they walk the 1280x720 surface, each pixel made for the place it is shown at
 # (emit.IR.grid720), instead of making 1080p pixels and storing 4 of 9
+# gmv_splat(_w), gmv_resolve, gmv_gather(_720) renewed: what stands still on the screen while the vectors move (gmv.py still_owner), and the edge of the
+# game's picture (scene_word), test_still_owner
 B22_CHANGED_SHADERS = {
     "block0_down0": "98d915691397", "block1_down0": "eea61093fcc4", "block1_down1": "08be4514d2eb",
     "block1_head": "57c1b1b9a31a", "block1_res0": "25737bf73af3", "block1_res1": "70304b394c7d",
@@ -783,9 +785,9 @@ B22_CHANGED_SHADERS = {
     "block3_res0": "b7b19438bf85", "block3_res1": "0a56d9d0d43e", "block3_res2": "cae106839a9f",
     "block3_res3": "39783ffcd4d8", "block3_res4": "87449f008c87", "block3_res5": "a2c2a24ba98b",
     "block3_res6": "883717a19301", "block3_res7": "9480f4dacc4d", "c2_out": "a61fcac3063d",
-    "c2_out_720": "ed641980c1bf", "depth_mbs": "7b25dce2b79d", "depth_near": "c59a0a52866a", "gmv_gather": "a41bcbb15adb",
-    "gmv_gather_720": "3520eba8ddb1", "gmv_resolve": "278370b2f7b9", "gmv_splat": "f4e9063af35d",
-    "gmv_splat_w": "c8a14c9c0081", "hud_anchor": "708abc945646", "pc_cell": "4b88e96f4c01", "pc_feat": "8cd6c8795c71",
+    "c2_out_720": "ed641980c1bf", "depth_mbs": "7b25dce2b79d", "depth_near": "c59a0a52866a", "gmv_gather": "450e432a08a1",
+    "gmv_gather_720": "f216a0bb98c5", "gmv_resolve": "6801ff1a9c70", "gmv_splat": "33e51197b290",
+    "gmv_splat_w": "31e7043365c1", "hud_anchor": "708abc945646", "pc_cell": "4b88e96f4c01", "pc_feat": "8cd6c8795c71",
     "pc_feat_y": "fc47e693937e", "pc_l5": "791931d738db", "pc_resolve": "4f54262db030",
     "pc_out": "52ecbae9d857", "pc_out_720": "1f3d9745d7bb",
     "pc_out_720_y": "0611746d241c", "pc_out_y": "100608b8cedd", "screen_gather": "c232e8ed938b",
