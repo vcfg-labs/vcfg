@@ -86,10 +86,10 @@ int main(void)
     CHECK(fgs_canvas_why(0, 0, 1, 3) == FGW_GOV_BUSY);
     CHECK(fgs_canvas_why(0, 0, 0, 3) == FGW_CANVAS_STOP);
     CHECK(fgs_canvas_why(0, 0, 0, 0) == FGW_CANVAS_SKIP);
-    CHECK(fgs_window_why(FGW_GOV_BUSY, 0, 1) == FGW_NO_FLIPS);
-    CHECK(fgs_window_why(FGW_GOV_BUSY, 1, 0) == FGW_NATIVE_PATH);
-    CHECK(fgs_window_why(FGW_GOV_BUSY, 1, 1) == FGW_GOV_BUSY);
-    CHECK(fgs_window_why(FGW_NONE, 1, 1) == FGW_NOT_SHOWN);
+    CHECK(fgs_window_why(FGW_GOV_BUSY, 0, 1, 120, 0) == FGW_NO_FLIPS);
+    CHECK(fgs_window_why(FGW_GOV_BUSY, 1, 0, 120, 0) == FGW_NATIVE_PATH);
+    CHECK(fgs_window_why(FGW_GOV_BUSY, 1, 1, 120, 0) == FGW_GOV_BUSY);
+    CHECK(fgs_window_why(FGW_NONE, 1, 1, 120, 0) == FGW_NOT_SHOWN);
     /* the GPU block is down: what it would have set up is no reason of its own, a setting is */
     g = all_ok(); g.work = g.sh8 = g.mbufs = g.idx = 0; CHECK(fgs_gpu_why(g) == FGW_GPU_NOT_READY);
     g.fmt = 0; CHECK(fgs_gpu_why(g) == FGW_FORMAT);
@@ -105,6 +105,30 @@ int main(void)
     CHECK(strcmp(fgs_why_name(FGW_NO_FLIPS), "no_flips") == 0);
     CHECK(strcmp(fgs_why_name(FGW_NOT_SHOWN), "not_shown") == 0);
     printf("reasons: gate terms, canvas build, window fallbacks\n");
+
+    /* 6. a 2 s window of 120 refreshes, real and generated in turn, one flip each. step 2: the monitor sleeps through every
+       second refresh and is in step with the reals. step 1 with mids 0: it sees all of them and no generated one shows */
+    for (int step = 2; step >= 1; step--) {
+        uint64_t last = 0, flips = 0;
+        uint32_t unseen = 0, missed = 0, mids = 0;
+        for (uint64_t vb = 1000; vb <= 1120; vb += (uint64_t)step) {
+            const uint32_t u = fgs_vb_unseen(&last, vb);
+            unseen += u;
+            if (flips) missed += fgs_missed(vb - flips - 1u, u);
+            flips = vb;
+            if (step == 2) mids += (uint32_t)(vb & 1u);   /* 0: every look lands on a real frame */
+        }
+        CHECK(mids == 0 && missed == 0);
+        const uint32_t why = fgs_window_why(FGW_NONE, 1, 1, 120, unseen);
+        if (step == 2) CHECK(unseen == 60 && why == FGW_NONE);      /* counted, no verdict: nothing is paused */
+        else CHECK(unseen == 0 && why == FGW_NOT_SHOWN);           /* all seen: the finding stands */
+    }
+    CHECK(fgs_window_why(FGW_NONE, 1, 1, 120, 30) == FGW_NOT_SHOWN);   /* 75% seen is enough */
+    CHECK(fgs_window_why(FGW_NONE, 1, 1, 120, 31) == FGW_NONE);
+    CHECK(fgs_window_why(FGW_GOV_BUSY, 1, 1, 120, 60) == FGW_GOV_BUSY);   /* a reason the hooks noted stays */
+    CHECK(fgs_missed(3, 1) == 2 && fgs_missed(1, 5) == 0);
+    { uint64_t last = 50; CHECK(fgs_vb_unseen(&last, 10) == 0 && fgs_vb_unseen(&last, 11) == 0); }   /* count restarted */
+    printf("unseen: a monitor on every second refresh gives no not_shown\n");
 
     /* 5. one line per reason and path; the reason is noted on every frame */
     for (int i = 0; i < 50; i++) fgs_pass(FGW_BAD_DCB, 0, "x");
@@ -170,8 +194,11 @@ def main() -> None:
     assert gnm.count("command buffers in one flip, limit") == 1, "the line about too many command buffers stays the only one"
     mon = m[m.index("static FgsTrack fgs_trk;"):m.index('lgd("CADENCE')]
     assert 'lg("FGSTATE on f=%u n=%u\\n"' in mon and 'lg("FGSTATE off reason=%s f=%u n=%u\\n"' in mon
-    assert "fgs_status(lat_fg_b, sizeof(lat_fg_b), lat_fg_set, fgs_mids, fgs_why)" in mon
+    assert "fgs_status(lat_fg_b, sizeof(lat_fg_b), lat_fg_set, fgs_mids || (fgs_blind && lat_fg_set), fgs_why)" in mon
     assert re.search(r"\(unsigned long long\)g_lat_n, lat_fg, g_cfg\.preset, pend_max\);", mon), "LATENCY prints lat_fg"
+    for part in ("fgs_vb_unseen(&seen_vb, vs.count)", "fgs_missed(fs.count - last_count - 1, flip_unseen)",
+                 "vs.count - win_vb, g_mon_unseen)", "if (!fgs_blind && fgs_step(", "| unseen %u\\n"):
+        assert part in m, part
     print("main.c wiring: hibernation / gate / canvas notes in both hooks; FGSTATE and LATENCY in the monitor")
     print("test_fg_state: all checks passed")
 

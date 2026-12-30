@@ -8886,6 +8886,7 @@ static volatile int g_last_real_buf = -1;
 static uint32_t g_hist[2][4];
 static uint32_t g_hist8[2][8];   // the same holds up to 8+ refreshes, for the HOLDS line at 100 / 120 Hz
 static uint32_t g_mon_missed = 0, g_pace_timeouts = 0, g_pace_resync = 0, g_pace_fix = 0, g_mon_gaps = 0;
+static uint32_t g_mon_unseen = 0;   // refreshes the monitor slept through, this window
 static volatile uint64_t g_rel_t = 0;
 static volatile uint64_t g_vblank_t_us = 0;
 static volatile uint64_t g_vblank_cnt = 0;
@@ -11444,6 +11445,8 @@ static void *mon_thread(void *arg)
     uint64_t last_count = 0, last_t = 0, win_t = 0, win_vb = 0, osd_t = 0, osd_fcnt = 0;
     int last_buf = -1, pend_max = 0, gcq_max = 0;
     uint32_t pend_skipped_reals = 0u;
+    uint64_t seen_vb = 0;
+    uint32_t flip_unseen = 0u;   // unseen refreshes since the flip count last moved
     uint32_t ft_mid_nv = 0, ft_real_rec = 0;   // FTRACE: hold of the last generated frame, record of the real on screen
     uint32_t vb_par[2][2] = {{0, 0}, {0, 0}};  // T22a: [0=mid, 1=real][vs.count mod 2] per 2 s window
     int aff_done = 0;
@@ -11477,6 +11480,9 @@ static void *mon_thread(void *arg)
         memset(&vs, 0, sizeof(vs));
         if (read_flip_status(g_handle, &fs) != 0) continue;
         if (sceVideoOutGetVblankStatus(g_handle, &vs) == 0 && vs.processTime) {
+            const uint32_t unseen = fgs_vb_unseen(&seen_vb, vs.count);
+            g_mon_unseen += unseen;
+            flip_unseen += unseen;
             __atomic_store_n(&g_vblank_t_us, vs.processTime, __ATOMIC_RELEASE);
             __atomic_store_n(&g_vblank_cnt, vs.count, __ATOMIC_RELEASE);
             vblank_pll_update(vs.count, vs.processTime);
@@ -11514,7 +11520,7 @@ static void *mon_thread(void *arg)
         if (fs.count != last_count) {
             if (g_mon) { g_mon[1] = (uint32_t)fs.currentBuffer; g_mon[2] = (uint32_t)vs.count; }
             if (last_count) {
-                if (fs.count - last_count > 1) g_mon_missed += (uint32_t)(fs.count - last_count - 1);
+                if (fs.count - last_count > 1) g_mon_missed += fgs_missed(fs.count - last_count - 1, flip_unseen);
                 if (last_buf >= 0 && fs.processTime > last_t) {
                     uint64_t dt = fs.processTime - last_t;
                     uint32_t vb_u = (refresh_period_q8() + 128u) >> 8;
@@ -11603,6 +11609,7 @@ static void *mon_thread(void *arg)
             last_count = fs.count;
             last_t = fs.processTime;
             last_buf = fs.currentBuffer;
+            flip_unseen = 0u;
         }
         if (g_mon) g_mon[0] = (uint32_t)vs.count;
         {
@@ -11662,11 +11669,12 @@ static void *mon_thread(void *arg)
             uint32_t fgs_mids = g_hist[0][0] + g_hist[0][1] + g_hist[0][2] + g_hist[0][3];
             uint32_t fgs_noted = __atomic_load_n(&g_fgs_noted, __ATOMIC_RELAXED), fgs_flips = g_flips + g_vo_submit_flips;
             uint32_t fgs_why = fgs_window_why(__atomic_load_n(&g_fgs_why, __ATOMIC_RELAXED), fgs_flips != fgs_flips0,
-                                              fgs_noted != fgs_noted0);
+                                              fgs_noted != fgs_noted0, vs.count - win_vb, g_mon_unseen);
+            const int fgs_blind = !fgs_mids && fgs_why == FGW_NONE;   // no verdict: state, FGSTATE and the last reason stay
             fgs_noted0 = fgs_noted;
             fgs_flips0 = fgs_flips;
-            if (!fgs_mids) g_lr_gate = fgs_why;
-            if (fgs_step(&fgs_trk, fgs_mids != 0)) {
+            if (!fgs_mids && !fgs_blind) g_lr_gate = fgs_why;
+            if (!fgs_blind && fgs_step(&fgs_trk, fgs_mids != 0)) {
                 if (fgs_trk.on) lg("FGSTATE on f=%u n=%u\n", fgs_flips, fgs_trk.n);
                 else lg("FGSTATE off reason=%s f=%u n=%u\n", fgs_why_name(fgs_why), fgs_flips, fgs_trk.n);
             }
@@ -11675,7 +11683,7 @@ static void *mon_thread(void *arg)
 #endif
             int lat_fg_set = (g_cfg.framegen && !g_fg_off && g_fmt_supported && g_mbuf_state == 1 && !g_inert_reason[0]);
             char lat_fg_b[32];
-            const char *lat_fg = fgs_status(lat_fg_b, sizeof(lat_fg_b), lat_fg_set, fgs_mids, fgs_why);
+            const char *lat_fg = fgs_status(lat_fg_b, sizeof(lat_fg_b), lat_fg_set, fgs_mids || (fgs_blind && lat_fg_set), fgs_why);
             lgd("LATENCY real frame hand-over -> on screen: avg %.1f max %.1f ms (pace %.1f/%.1f vout %.1f/%.1f) (%llu frames) | FG %s preset %d | pending max %d\n",
                g_lat_n ? (double)g_lat_sum / 1000.0 / (double)g_lat_n : 0.0, (double)g_lat_max / 1000.0,
                g_lat_n ? (double)g_lat_pace_sum / 1000.0 / (double)g_lat_n : 0.0, (double)g_lat_pace_max / 1000.0,
@@ -11686,10 +11694,10 @@ static void *mon_thread(void *arg)
             g_lat_sum = g_lat_n = g_lat_max = 0;
             g_lat_pace_sum = g_lat_pace_max = g_lat_vout_sum = g_lat_vout_max = 0;
             lgd("CADENCE (vblanks on screen) mid 1:%u 2:%u 3:%u 4+:%u | real 1:%u 2:%u 3:%u 4+:%u | refresh %.3f Hz | "
-               "pending max %d gcq max %d | missed %u (gaps %u) | pace timeouts %u resync %u fix %u off %lld | game cpu release->submit avg %.1f max %.1f ms\n",
+               "pending max %d gcq max %d | missed %u (gaps %u) | pace timeouts %u resync %u fix %u off %lld | game cpu release->submit avg %.1f max %.1f ms | unseen %u\n",
                g_hist[0][0], g_hist[0][1], g_hist[0][2], g_hist[0][3], g_hist[1][0], g_hist[1][1], g_hist[1][2], g_hist[1][3],
                hz, pend_max, gcq_max, g_mon_missed, g_mon_gaps, g_pace_timeouts, g_pace_resync, g_pace_fix, (long long)g_pace_off,
-               cn_ ? csum_ / 1000.0 / cn_ : 0.0, cmax_ / 1000.0);
+               cn_ ? csum_ / 1000.0 / cn_ : 0.0, cmax_ / 1000.0, g_mon_unseen);
             lgd("VB_PARITY (vs.count mod 2) mid even:%u odd:%u | real even:%u odd:%u | shift=%d(applied=%d) mark=%d\n",
                vb_par[0][0], vb_par[0][1], vb_par[1][0], vb_par[1][1],
                g_cfg.dbg_rec_shift, g_rec_shift_applied, g_cfg.dbg_mark_gen);
@@ -11740,7 +11748,7 @@ static void *mon_thread(void *arg)
                 stall_step(&stall_mon, g_flips + g_vo_submit_flips, &fs, "mon");
             }
             pend_max = gcq_max = 0;
-            g_mon_missed = g_pace_timeouts = g_pace_resync = g_pace_fix = g_mon_gaps = 0;
+            g_mon_missed = g_pace_timeouts = g_pace_resync = g_pace_fix = g_mon_gaps = g_mon_unseen = 0;
             win_t = vs.processTime;
             win_vb = vs.count;
         }

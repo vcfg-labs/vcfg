@@ -93,12 +93,33 @@ static inline uint32_t fgs_canvas_why(int hibernating, int fault, int gov_off, u
          : stop_why ? FGW_CANVAS_STOP : FGW_CANVAS_SKIP;
 }
 
+// Refreshes the monitor slept through since its last look (vb: the driver's vblank count now). What was on screen then
+// is not known: "unseen", never "missed" or "not shown".
+static inline uint32_t fgs_vb_unseen(uint64_t *last, uint64_t vb)
+{
+    const uint64_t prev = *last;
+    *last = vb;
+    return prev && vb > prev + 1u ? (uint32_t)(vb - prev - 1u) : 0u;
+}
+// Flips that really got past a looking monitor: those in refreshes it slept through do not count.
+static inline uint32_t fgs_missed(uint64_t flips_skipped, uint32_t unseen)
+{
+    return flips_skipped > unseen ? (uint32_t)(flips_skipped - unseen) : 0u;
+}
+
+// A monitor that wakes only for every second refresh can be in step with the real frames and see no generated one. Below
+// this share of the window's refreshes seen, "not shown" is not a finding.
+#define FGW_SEEN_MIN_PCT 75u
+
 // The reason for a window without generated frames on screen. noted: the hooks noted a decision in the window.
-static inline uint32_t fgs_window_why(uint32_t last_why, int flips_moved, int noted)
+// FGW_NONE: no verdict, too few of the window's refreshes (total, of which unseen) were seen to say "not shown".
+static inline uint32_t fgs_window_why(uint32_t last_why, int flips_moved, int noted, uint64_t total, uint32_t unseen)
 {
     if (!flips_moved) return FGW_NO_FLIPS;
     if (!noted) return FGW_NATIVE_PATH;
-    return last_why ? last_why : FGW_NOT_SHOWN;
+    if (last_why) return last_why;
+    const uint64_t seen = total > unseen ? total - unseen : 0u;
+    return seen * 100u >= total * FGW_SEEN_MIN_PCT ? FGW_NOT_SHOWN : FGW_NONE;
 }
 
 // The LATENCY "FG" token: "on" with generated frames on screen; "off" when FG is not set up (the old test: framegen,
