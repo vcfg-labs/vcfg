@@ -11247,7 +11247,7 @@ static void np_loader_notice(void)
     // failed): the next start tries the canvas whatever memo_retry says, and R3 RETRY would have nothing to forget
     uint32_t a = !nofg ? 0u : g_ss_refused == 1 || g_cr_next ? 1u : g_memo_retry || g_memo_canvas_next < 0 ? 2u : 1u;
     told = nofg ? 2 : 1;
-    vn_event(VN_NP_OFF, a, 0);
+    vn_event(VN_NP_OFF, a, !__atomic_load_n(&g_ph_d_refused, __ATOMIC_ACQUIRE));   // b = 1: no answer, so "off" is not known
 }
 #endif
 

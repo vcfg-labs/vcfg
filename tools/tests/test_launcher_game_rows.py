@@ -93,6 +93,7 @@ def bin_off_window(h, sb):
         sb.app.bin_off, fg = 1, g.s.fg
         key(h, sb, TRIANGLE, RIGHT, DOWN)
         assert sb.app.bin_off == 1 and sb.app.detail == 0 and g.s.fg == fg
+        assert h.lib.harness_key(ctypes.byref(sb.app), 0x08) != 0 and sb.app.bin_off == 1, "OPTIONS saves and leaves as ever"
         key(h, sb, closes)
         assert sb.app.bin_off == 0 and sb.app.detail == 0 and g.s.fg == fg
     main_c = (ROOT / "launcher" / "src" / "main.c").read_text(encoding="utf-8").replace("\r\n", "\n")
@@ -105,6 +106,8 @@ def bin_off_window(h, sb):
     lines = [t.replace('\\"', '"') for t in re.findall(r'"((?:[1-3]\. |Then )(?:[^"\\]|\\.)*)"', win)]
     assert len(lines) == 4 and "Payload Server" in lines[1] and "BinLoader" in lines[1]
     assert max(_real_widths(*(("Inter-Medium.ttf", 37, 0, t) for t in lines))) <= 1240 - 88
+    says = re.findall(r'"(BinLoader \(Payload Server\)[^"]+)"', main_c)
+    assert len(says) == 3 and max(_real_widths(*(("JetBrainsMono-Medium.ttf", 25, 0, t) for t in says))) <= 1920 - 2 * 77 and max(map(len, says)) < 120, says
     print("8 BinLoader is off: the window, its texts, no connection to the port")
 
 

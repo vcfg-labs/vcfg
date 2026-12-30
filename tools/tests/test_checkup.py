@@ -202,7 +202,7 @@ def test_sentences_and_suggestions(h: LauncherHarness) -> None:
         assert Game(h, sb, last_T__txt=fast).g.cu.out.note.startswith(b"Quality cannot run in this game")
         sb.write_cfg("vcfg_fgpaths.ini", f"{CID}=3\n")
         assert Game(h, sb, last_T__txt=fast).g.cu.out.note == b""
-    NO = "AUTOSTART SEND FAILED rc -2 at connect (98) errno 61\n"   # BinLoader (Payload Server) was off in the start that found no memory
+    NO = "AUTOSTART SEND FAILED rc -2 at connect (98) errno 61\nAUTOSTART HINT: nothing listens on 127.0.0.1:9090\n"   # BinLoader (Payload Server) was off in the start that found no memory
     for what, files, say, note in (
             ("off, no memory", {"netpool_T__txt": NO, "last_T__txt": last(fg=0, why="memory")}, "BinLoader was off: no memory", "Then start the game again."),
             ("off, no memory, given up", {"netpool_T__txt": NO, "last_T__txt": last(fg=0, why="memory"), "netpool_T__nopool": "x\n"}, "BinLoader was off: no memory", "Then press R3 here."),
@@ -547,9 +547,9 @@ def test_installation_and_reports(h: LauncherHarness) -> None:
             h.lib.harness_startup(ctypes.byref(a))
             assert say(a) == ["Installed right: the plugins are in place, and plugins.ini names 2 games."] and not a.inst_bad, say(a)
             # Payload Server: what the newest netpool file says, not an older one
-            NO, YES = "AUTOSTART SEND FAILED rc -2 at connect (98) errno 61\nNETPOOL RESULT NP-NO-CREATOR (the creator was not sent)\n", "AUTOSTART SENT 28680 bytes\nphyshm_open -> 27\n"
+            NO, YES = "AUTOSTART SEND FAILED rc -2 at connect (98) errno 61\nAUTOSTART HINT: nothing listens on 127.0.0.1:9090 (errno 61 = connection refused)\nNETPOOL RESULT NP-NO-CREATOR (the creator was not sent)\n", "AUTOSTART SENT 28680 bytes\nphyshm_open -> 27\n"
             SLOW = "AUTOSTART SENT 28680 bytes\nNETPOOL RESULT NP-NO-CREATOR (no ready file from the creator; nothing was taken)\n"   # the server was on
-            for old, new, off in ((YES, NO, True), (NO, YES, False), (NO, SLOW, False)):
+            for old, new, off in ((YES, NO, True), (NO, YES, False), (NO, SLOW, False), (NO, "AUTOSTART SEND FAILED rc -2 at connect (98) no answer in 2 s\nAUTOSTART HINT: no connection to 127.0.0.1:9090\n", False)):
                 for i, (n, t) in enumerate((("CUSA08519", old), (CID, new))):
                     os.utime(sb.write_cfg(f"netpool-{n}.txt", t), (1000 + i, 1000 + i))
                 sb.write_cfg("netpool", "*\n")

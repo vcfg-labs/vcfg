@@ -260,6 +260,7 @@ int main(void) {
         self.assertEqual(r.stdout.split(), "30 30 30 100 30 30 120 30 30".split())
         self.assertIn("#define LOCK_FREE 9 ", app_h)
         self.assertEqual(app_c.count("native_fps_str("), 3)   # the card and the game's page
+        self.assertEqual(app_c.count("native_plugin(a, g))"), 2)   # by one rule
 
     def test_old_ini_loads_the_defaults_and_both_files_carry_the_keys(self) -> None:
         ini_int = function(APP_MAIN, "ini_int")

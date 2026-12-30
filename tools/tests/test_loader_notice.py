@@ -32,6 +32,7 @@ static struct { int fps_lock; } g_cfg;
 static struct { int src; } g_sfp;
 static int g_fg_off, g_fg_decided, g_inject_on, g_canvas_mode, g_mbuf_state, g_cv_lite, g_cv_720, g_cv_c236_oom, g_ml_row;
 static int g_detected_60fps, g_auto_route, g_late60_active, g_fmt_supported, g_ph_d_noconn, hz120, scan_only;
+static int g_ph_d_refused = 1;
 static int g_memo_retry, g_memo_wait, g_memo_canvas_next, g_ss_refused, g_cr_next, told, logged;
 static uint32_t g_bw, g_bh;
 static const char *g_inert_reason, *g_cv_fail_tag;
@@ -143,7 +144,7 @@ def part_c4() -> None:
     cr = cr[cr.index("static int cr_on_refuse("):]
     cr = cr[:cr.index("\n}\n")]
     assert cr.count("return g_cr_next = 1;") == 2 and "return 1;" not in cr, "every refusal left to the next start is told so"
-    assert fn.count("lg(") == 1 and "if (!logged) lg(" in fn and "player told" not in fn and fn.count("vn_event(VN_NP_OFF, a, 0);") == 1
+    assert fn.count("lg(") == 1 and "if (!logged) lg(" in fn and "player told" not in fn and fn.count("vn_event(VN_NP_OFF, a, !__atomic_load_n(&g_ph_d_refused, __ATOMIC_ACQUIRE));") == 1
     assert "if (!__atomic_load_n(&g_fg_decided, __ATOMIC_ACQUIRE)) return;" in fn, "the text depends on the frame-120 verdict"
     pre = m[:m.index("static void np_loader_notice(void)")]
     assert pre.rstrip().endswith("#ifdef VCFG_NETPOOL") or pre[pre.rindex("#if"):].startswith("#ifdef VCFG_NETPOOL")
@@ -153,6 +154,8 @@ def part_c4() -> None:
     for t in mm.groups():
         assert t.startswith("VCFG: ") and len(t) <= max_chars and all(ord(c) < 128 for c in t), (len(t), t)
         assert t.startswith("VCFG: BINLOADER / PAYLOAD SERVER IS OFF! Turn on"), "what is off, by both names, and what to do"
+    slow = re.search(r'if \(b\) snprintf\(t, sizeof\(t\), "([^"]+)"\);', vn[mm.end():mm.end() + 300])   # no answer: "off" would be a guess
+    assert slow and len(slow.group(1)) <= max_chars and "OFF!" not in slow.group(1) and "BINLOADER / PAYLOAD SERVER" in slow.group(1)
     assert "(if on: off, on)" in mm.group(3)   # the tick stays on when the server is gone
     assert "then restart game" in mm.group(2)
     assert "05 CHECK-UP > R3 RETRY" in mm.group(1) and "restart" not in mm.group(1)
@@ -166,6 +169,7 @@ def part_c4() -> None:
     auto = ph[ph.index("static int ph_d_autostart(const PhOps *o)"):]
     auto = auto[:auto.index("\n}\n")]
     assert "if (r == PH_SEND_NOCONN) __atomic_store_n(&g_ph_d_noconn, 1, __ATOMIC_RELEASE);" in auto
+    assert "if (rc == -2 && ph_conn_refused(m)) __atomic_store_n(&g_ph_d_refused, 1, __ATOMIC_RELEASE);" in ph
     assert "rc == -2 ? PH_SEND_NOCONN" in ph, "NOCONN = send_local -2 (connect refused / SO_ERROR / no answer)"
     print(f"C4 main.c: every frame-120 NP_HOLD() site released by np_loader_gone() ({len(holds)} sites)")
     print(f"C4 main.c: one notice per session on the io thread + one log line; text '{t}' ({len(t)} chars)")

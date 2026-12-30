@@ -2306,7 +2306,7 @@ static int server_refused(const char *netpool)
 {
     size_t n = 0;
     char *b = (char *)read_all(netpool, &n);
-    const int off = b && strstr(b, "AUTOSTART SEND FAILED rc -2") != NULL;   // NP-NO-CREATOR stands there too when the server was on and its answer took over 6 s
+    const int off = b && strstr(b, "nothing listens on ") != NULL;   // refused (errno 61). No answer in time, or NP-NO-CREATOR: the server may have been on
     free(b);
     return off;
 }
@@ -2353,7 +2353,7 @@ static void inst_check(App *a)   // after build_map and plugin_state
     if (!list_any_log()) inst_say(a, 0, "No game has run with VCFG yet. If one has: is Plugins on in the GoldHEN menu?");
     if (!a->inst_bad) inst_say(a, 0, "Installed right: the plugins are in place, and plugins.ini names %d game%s.", named, named == 1 ? "" : "s");
     if (g_payload_state == 0) inst_say(a, 0, "BinLoader (Payload Server) is off: less memory for VCFG. Turn it on in GoldHEN > Server Settings.");
-    else if (payload_server_off()) inst_say(a, 0, g_payload_state == 1 ? "BinLoader (Payload Server) was off in your last game. It is on now: start the game again."
+    else if (payload_server_off()) inst_say(a, 0, g_payload_state == 1 ? "BinLoader (Payload Server) was off in your last game. It is on now: start that game again."
         : "BinLoader (Payload Server) was off in your last game: less memory for VCFG. Turn it on in GoldHEN > Server Settings.");
 }
 // CROSS on 05 CHECK-UP: the one thing that is offered, or back to what it was
@@ -4715,10 +4715,10 @@ int main(void)
         prev = btn;
         if ((a->bin_off || a->tab == TAB_CHECK) && now > bin_t) {   // turned on meanwhile: the window goes by itself, and 05 CHECK-UP says what is so now
             const int ps = payload_port_state();
-            bin_t = now + 1000000;
+            bin_t = now + (a->bin_off ? 1000000 : 5000000);
             if (ps != g_payload_state) {
                 g_payload_state = ps; redraw = 1;
-                if (ps == 1) a->bin_off = 0;
+                if (ps == 1 && a->bin_off) { a->bin_off = 0; snprintf(a->status, sizeof(a->status), "BINLOADER (PAYLOAD SERVER) IS ON."); }
                 inst_check(a);
             }
         }
