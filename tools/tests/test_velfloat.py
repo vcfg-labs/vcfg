@@ -180,6 +180,17 @@ static void flook(uint64_t vel, uint64_t dep, uint32_t slot, uint32_t fmt, uint6
 }
 static void ffresh(void) { fresh("CUSA00001\n"); memset(g_fv, 0, sizeof(g_fv)); memset(g_fv_ev, 0, sizeof(g_fv_ev)); g_fv_trial = -1; g_fv_again = g_fv_after = 0; memset(&g_zv, 0, sizeof(g_zv)); g_uv_znow = NULL; }
 static int in_mvc(uint64_t a) { for (int k = 0; k < g_mvc_n; k++) if (g_mvc[k].base == a) return 1; return 0; }
+// what the temporal pass reads, no writer seen, half the size: score 970 (CUSA04529)
+#define HALF 0x130a5c8000ull
+static void half_size(void)
+{
+    mv_cand_t *c = &g_mvc[g_mvc_n++];
+    memset(c, 0, sizeof(*c));
+    c->base = HALF; c->d.fmt = 5; c->d.num = 7; c->d.pitch = 1024; c->d.alloc_h = 544; c->d.tile = 14; c->cap = c->d; c->w = 960; c->h = 540; c->draws = c->zdraws = 20; c->fdraws = 900;
+    c->taa = 1; c->late = 1; c->tok = 1; c->score = 970; c->flags = PM4RT_SAMPLED;
+    g_taa_boost = 1;
+    mvfg_pick();
+}
 int main(int argc, char **argv)
 {
     uint64_t a; uint32_t t[8]; float d[4];
@@ -243,6 +254,31 @@ int main(int argc, char **argv)
     { pm4_rt_t r; memset(&r, 0, sizeof(r)); r.d.fmt = 12; r.d.num = 7; r.d.pitch = PITCH; r.d.alloc_h = ROWS; r.slot_mask = 0x00Bu; fv_evid(&r); }
     flook(VA, 0, 3, 12, 0); ASSERT(V.ok && V.addr == UV_NAMEF(3u, 7u, 12u) && V.d.fmt == 12u && !strcmp(V.dec.name, "uv"));
     flists(VA + 0x800000u, 0, 3, 12, 900); { uint32_t b, g; float s; ASSERT(gv_mvfg_target(t, &a, &b, &g, &s) && a == VA + 0x800000u && b == PITCH * ROWS * 8u && ((t[1] >> 20) & 63u) == 12u); } gv_frame_end();
+    // the order: it takes the trial from a candidate with any score, at once, and no later pick gives it back; a target that is proven stays
+    ffresh(); scene(0); half_size(); ASSERT(V.ok && V.addr == HALF && !V.id);
+    for (int i = 0; i < 3; i++) flook(VA + (uint64_t)i * 0x200000u, 0, 0, 5, 0);
+    ASSERT(V.ok && V.addr == NM && !strcmp(V.dec.name, "uv") && in_mvc(HALF));
+    gen = V.gen; for (int i = 0; i < 3; i++) { g_now += 30000000u; mvfg_pick(); ASSERT(V.addr == NM && V.gen == gen); }
+    ffresh(); scene(0); half_size(); ASSERT(V.addr == HALF); for (int i = 0; i < 40; i++) { (void)gv_mvfg_trusted(V.gen); gv_mvfg_good(); } ASSERT(V.id);
+    for (int i = 0; i < 5; i++) flook(VA + (uint64_t)i * 0x200000u, 0, 0, 5, 0); ASSERT(V.addr == HALF && gv_mvfg_trusted(V.gen));
+    // values that have nothing to do with the motion: the trial goes to another one that waits, the decode is kept; with none waiting, or a line that explains something, it goes on
+    ffresh(); scene(0); half_size(); ASSERT(V.addr == HALF);
+    g_gvf_addr = V.addr; g_gvf.inf = 150u; g_gvf.npts = 400u; g_gvf.r2[0] = .01f; g_gvf.r2[1] = .02f;
+    ASSERT(!gvf_nothing() && V.ok);
+    ffresh(); scene(1); half_size(); ASSERT(V.ok); { const uint64_t was = V.addr; mvw_set_hyp(was, 2); g_gvf_addr = was; g_gvf.inf = 150u; g_gvf.npts = 400u;
+        g_gvf.r2[0] = .01f; g_gvf.r2[1] = .06f; ASSERT(!gvf_nothing()); g_gvf.r2[1] = .02f; g_gvf.inf = 119u; ASSERT(!gvf_nothing()); g_gvf.inf = 120u;
+        ASSERT(gvf_nothing() && !V.ok); mvfg_pick(); ASSERT(V.ok && V.addr != was && mvw_hyp(was) == 2 && in_mvc(was) && !mvw_dead(was));
+        // and round again when the other one has nothing to say either
+        g_gvf_addr = V.addr; g_gvf.inf = 150u; g_gvf.npts = 400u; g_gvf.r2[0] = g_gvf.r2[1] = 0.f; ASSERT(!gvf_nothing()); g_now += 61000000u; ASSERT(gvf_nothing()); mvfg_pick(); ASSERT(V.addr == was && V.hyp == 2); }
+    // the time is up in one frame: no address there, the target and its proof stay, and the next frame has it again
+    ffresh(); scene(1); for (int i = 0; i < 3; i++) flook(VA + (uint64_t)i * 0x200000u, 0, 0, 5, 0); ASSERT(V.addr == NM);
+    for (int i = 0; i < 40; i++) { (void)gv_mvfg_trusted(V.gen); gv_mvfg_good(); } ASSERT(gv_mvfg_trusted(V.gen)); gen = V.gen;
+    for (int i = 0; i < 20; i++) {
+        flists(VA + (uint64_t)i * 0x100000u, 0, 0, 5, 1000); g_clock_step_per_pkt = i % 5 == 3 ? 600 : 0;
+        const int have = target(&a, t, d); g_clock_step_per_pkt = 0;
+        ASSERT(have == (i % 5 != 3) && (!have || a == VA + (uint64_t)i * 0x100000u)); gv_frame_end();
+    }
+    ASSERT(g_vf.late == 4u && V.gen == gen && gv_mvfg_trusted(gen) && !g_vf.nohit);
     // two of one kind in a frame: which one the search would find is not known
     ffresh(); scene(0); for (int i = 0; i < 6; i++) flook(VA + (uint64_t)i * 0x200000u, 0, 0, 5, VA + 0x3000000u); ASSERT(!V.ok);
     // the depth target of the same frames
@@ -279,6 +315,8 @@ GV_BROKEN = [
     ("velfind.h", "two of a kind are taken", "if (two || v->other >= 2u) {", "if (0) {"),
     ("velfind.h", "any four channels", "    if (u->d.fmt == 5u) return 1;", "    return 1;"),
     ("gv.c", "scans bring the address back", "|| fv_fixed(r->base, &r->d, r->flags & PM4RT_TSONLY ? 0u : r->slot_mask)) continue;", ") continue;"),
+    ("gv.c", "a score comes first", "if (u >= 0 && !named && (b < 0", "if (u >= 0 && (b < 0"),
+    ("velfind.h", "it waits for the trial of another", "if (!V.ok || u->d.num == 7u) mvfg_pick();", "if (!V.ok) mvfg_pick();"),
     ("gv.c", "pixels first", "if (c->taa == UV_TAA && c->d.num == 7u) fv_order(h, nh);", ""),
     ("gv.c", "the depth stays where it was", "if (zv_name(&d, w, h) && !(a = g_uv_znow ? g_uv_znow() : 0u)) return 0;", ""),
 ]

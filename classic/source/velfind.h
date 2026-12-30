@@ -213,7 +213,7 @@ static void uv_candidate(const pm4_uv_t *u, uint32_t draws)
     c->base = name; c->d = u->d; c->cap = u->d; c->w = u->w; c->h = u->h; c->draws = c->zdraws = c->wdraws = u->draws; c->fdraws = draws;
     c->slots = 1u << u->slot; c->taa = UV_TAA; c->seen = 1; c->samp_ps = u->rd_ps; c->samp_cs = u->rd_cs;
     c->score = mv_score(c);
-    if (!V.ok) mvfg_pick();
+    if (!V.ok || u->d.num == 7u) mvfg_pick();   // a FLOAT one also in the place of what is in the check, which nothing has proven (V.id above)
 }
 static const char *vf_kind(uint32_t k, char *o, size_t n)
 {

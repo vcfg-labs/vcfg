@@ -3887,10 +3887,12 @@ static int mvfg_pick_wide(uint64_t now)
             if (c->wdraws || mvc_weak(c)) { if (b < 0 || mvc_rank(c) > mvc_rank(&g_mvc[b])) b = k; }
             else if (u < 0 || c->score > g_mvc[u].score) u = k;
         }
-        // one of velfind.h has its turn behind the two likeliest decodes of any other candidate: its own have to be proven as strictly as ever,
+        // a FLOAT one of velfind.h comes first, whatever the scores and whoever is in the check: written with the scene's depth, and the only one here
+        // that is never read at a stale address. A smaller copy that the temporal pass reads kept it out to the end of a run (CUSA04529)
+        int named = 0;
+        for (int k = 0; b >= 0 && k < g_mvc_n && !named; k++) if (g_mvc[k].taa == UV_TAA && g_mvc[k].d.num == 7u && g_mvc[k].wdraws && !mvw_banned(g_mvc[k].base, now)) { b = k; named = 1; }
+        // an integer one has its turn behind the two likeliest decodes of any other candidate: its own have to be proven as strictly as ever,
         // and all fifteen of a wrong candidate took minutes (CUSA08609)
-        // a FLOAT one comes first: written with the scene's depth, and the only one here that is never read at a stale address
-        for (int k = 0; b >= 0 && k < g_mvc_n; k++) if (g_mvc[k].taa == UV_TAA && g_mvc[k].d.num == 7u && g_mvc[k].wdraws && !mvw_banned(g_mvc[k].base, now)) { b = k; break; }
         if (b >= 0 && !mvc_weak(&g_mvc[b]) && mvw_hyp(g_mvc[b].base) >= 2)
             for (int k = 0; k < g_mvc_n; k++) if (g_mvc[k].taa == UV_TAA && g_mvc[k].wdraws && !mvw_banned(g_mvc[k].base, now)) b = k;
         if (b < 0 && u < 0 && paused) {   // every candidate left is only paused: the next round
@@ -3909,7 +3911,7 @@ static int mvfg_pick_wide(uint64_t now)
         }
         // writer unknown: only when no candidate with a known writer scores >= 90, a new address at most every
         // GVW_UNK_GAP_US and GVW_UNK_MAX times per session (the next decode of the same address is not a new one)
-        if (u >= 0 && (b < 0 || ((g_mvc[b].score < MVFG_MIN_SCORE || mvc_weak(&g_mvc[b])) && mvc_rank(&g_mvc[u]) > mvc_rank(&g_mvc[b])) ||
+        if (u >= 0 && !named && (b < 0 || ((g_mvc[b].score < MVFG_MIN_SCORE || mvc_weak(&g_mvc[b])) && mvc_rank(&g_mvc[u]) > mvc_rank(&g_mvc[b])) ||
                        (g_taa_boost && g_mvc[u].taa && !g_mvc[b].taa))) {
             const mv_cand_t *x = &g_mvc[u];
             if (x->base == g_mvw_unk_addr) b = u;
@@ -4035,13 +4037,15 @@ static int mvfg_pick_wide(uint64_t now)
 }
 
 // 1 = another candidate could take the trial now (eligible, seen in game frames, not dead, not banned for real)
-static int mvw_other(uint64_t base, uint64_t now)
+static int mvw_other_is(uint64_t base, uint64_t now, int paused)   // paused: one that stepped aside counts too
 {
     uint32_t sw, sh;
     scene_size(&sw, &sh);
     for (int k = 0; k < g_mvc_n; k++) {
         const mv_cand_t *o = &g_mvc[k];
-        if (o->base == base || mvc_weak(o) || mvw_dead(o->base) || mvw_banned(o->base, now) == 1) continue;
+        if (o->base == base || mvc_weak(o) || mvw_dead(o->base)) continue;
+        const int bn = mvw_banned(o->base, now);
+        if (bn == 1 || (bn && !paused)) continue;
         int r = g_gvwide_ext ? gvw_eligible_ext(o->d.depth, o->d.fmt, o->d.num, o->w, o->h, o->flags, o->score, sw, sh, (int)o->taa)
                              : gvw_eligible(o->d.depth, o->d.fmt, o->d.num, o->w, o->h, o->flags, o->score, sw, sh);
         if (r == GVW_OK && !o->wdraws && !(g_taa_boost && o->taa)) r = gvw_unknown_ok(o->d.fmt, o->d.num, o->w, o->h, o->flags, (int)o->late, sw, sh);
@@ -4051,6 +4055,7 @@ static int mvw_other(uint64_t base, uint64_t now)
     }
     return 0;
 }
+static int mvw_other(uint64_t base, uint64_t now) { return mvw_other_is(base, now, 1); }
 // gv_mvfg_invalid for a wide target: the next decode of this address (mvfg_pick_wide bans it after the last one)
 static void mvw_invalid(void)
 {
@@ -4313,6 +4318,30 @@ static void gvf_state(const char *when)
              f->nin[0], (double)f->a[1], (double)f->b[1], (double)f->r2[1], (double)f->sd[1], f->nin[1], f->npts,
              f->detx ? "x det" : "x undet", f->dety ? ", y det" : ", y undet");
 }
+// The values of a wrong buffer have nothing to do with the motion, whatever the decode: after 120 frames of motion the lines through them explain under
+// 5 % of it. In the logs of all titles no target that was proven later was ever that low behind 60 frames (the lowest 0.11 and 0.14), and fifteen decodes
+// of fifteen failed checks each took minutes. It steps aside for the others that wait, as a silent buffer does, and nothing is held against it: its decode stays
+#define GVF_NONE_INF 120u
+#define GVF_NONE_PTS 250u
+#define GVF_NONE_R2  .05f
+static int gvf_nothing(void)
+{
+    const gvfit_t *f = &g_gvf;
+    const uint64_t now = sceKernelGetProcessTime(), a = V.addr;
+    if (f->inf < GVF_NONE_INF || f->npts < GVF_NONE_PTS || !(f->r2[0] < GVF_NONE_R2 && f->r2[1] < GVF_NONE_R2) || __atomic_load_n(&V.id, __ATOMIC_ACQUIRE)) return 0;
+    int other = mvw_other_is(a, now, 0);   // not one that has just had its turn
+    for (int k = 0; k < g_mvc_n && !other; k++) other = g_mvc[k].taa == UV_TAA && g_mvc[k].base != a && !mvw_banned(g_mvc[k].base, now);   // a dead one is out of the list (v4_failed)
+    if (!other) return 0;
+    lg("GVF %010llx: %u frames of motion, and its values have nothing to do with it (R2 %.3f, %.3f of %u points): another candidate takes the trial, decode %d/%d is kept\n",
+       (unsigned long long)a, f->inf, (double)f->r2[0], (double)f->r2[1], f->npts, V.hyp + 1, V.nhyp);
+    __atomic_add_fetch(&V.gen, 1u, __ATOMIC_ACQ_REL);
+    __atomic_store_n(&V.ok, 0, __ATOMIC_RELEASE);
+    __atomic_add_fetch(&V.gen, 1u, __ATOMIC_ACQ_REL);
+    mvw_pause(a, now);
+    g_gvf_addr = 0;        // its next turn is measured anew
+    g_mvw_repick = 1; V.want_scan = 1;
+    return 1;
+}
 static void gvf_tick(void)
 {
     if (!__atomic_load_n(&g_gvf_box.full, __ATOMIC_ACQUIRE)) return;
@@ -4350,7 +4379,7 @@ static void gvf_tick(void)
         if (!r && (g_gvf_seen == 1u || g_gvf_seen % GVF_STATE_EVERY == 0u))
             gvf_state(g_gvf_seen == 1u ? "first frame" : "pending");
         if (r) gvf_decided(&d);
-        else if (!g_gvf.decided && g_gvf.inf >= g_gvf_inf_log + 30u) { g_gvf_inf_log = g_gvf.inf; gvf_log("pending"); }
+        else if (!g_gvf.decided && g_gvf.inf >= g_gvf_inf_log + 30u) { g_gvf_inf_log = g_gvf.inf; gvf_log("pending"); (void)gvf_nothing(); }
     }
     __atomic_store_n(&g_gvf_box.full, 0u, __ATOMIC_RELEASE);
 }
