@@ -27,6 +27,7 @@ typedef struct {
     uint32_t frames, inf;             // frames seen, informative frames (>= GVF_MIN_CELLS usable cells)
     gvw_dec_t h[GVF_NH]; int nh; int listed[GVF_NH];
     uint32_t excl;                    // decodes not proposed again (bit i: h[i], bit 31: 'fit')
+    uint32_t spent;                   // of these: failed although the fit was behind them, so gvfit_return leaves them
     int last, stable, decided;        // last answer (-1 none, GVF_NH = fit), repeats, a decision was returned
     gvw_dec_t fit;                    // the 'fit' decode of the last evaluation
     // last evaluation (log)
@@ -50,6 +51,12 @@ void gvfit_why(const float *st, uint32_t c[5]);
 int gvfit_add(gvfit_t *f, const float *st, gvw_dec_t *out);
 // the canvas check failed this decode: never proposed again, a later evaluation may decide another one
 void gvfit_exclude(gvfit_t *f, const gvw_dec_t *d);
+// How far the line through the last frames speaks for this decode (whatever was excluded): 0 not, 1 it names it (the thresholds of a decision on both
+// axes), 2 strongly: R2 0.9, 200 points, 60 % of them inliers, slopes within 8 %. Asked anew with every informative frame, so a target whose
+// memory changes loses it within GVF_FR of them. In the logs of December (12 titles) level 2 was never reached on anything but the velocity
+int gvfit_backs(const gvfit_t *f, const gvw_dec_t *d);
+// 1 = an excluded decode has the strong word of the fit now, and had none when it failed: *out, proposed again
+int gvfit_return(gvfit_t *f, gvw_dec_t *out);
 // robust per-axis fit (exposed for the tests): flow = a raw + b over n points; returns inliers
 uint32_t gvfit_line(const float *r, const float *fl, uint32_t n, float *a, float *b, float *r2, float *sd, float *mr);
 // order of decodes: h[0..n) of gvw_hyps, the current index cur, a decode d from the fit: writes the new list to out

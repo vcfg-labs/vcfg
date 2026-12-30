@@ -289,7 +289,7 @@ class TestRetryAction(unittest.TestCase):
         # "none 2": two starts of this version searched to the end. What was found stays, and the plugin's stamp stays the last line
         head = f"gvcache 2\ntitle {self.ID}\nver 01.00\nfails 0\n"
         z = "z 08a2710000 fmt 3 num 7 w 1920 h 1080 pitch 2048 alloch 1152 tile 0 zrev 1\n"
-        end = "scene 1280\nsearch dev 4\n"
+        end = "scene 1280\nsearch dev 5\n"
         for name in (f"gvcache-{self.ID}.txt", f"gvcache-{self.ID}-full.txt", f"gvcache-{self.ID}-1280.txt"):
             (self.cfg / name).write_bytes((head + z + "vfails 2\nvfttl 3\nnone 2\nban 08c5120000 3\n" + end).encode())
         other = self.cfg / "gvcache-CUSA00001.txt"

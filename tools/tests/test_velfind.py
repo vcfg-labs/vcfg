@@ -214,7 +214,7 @@ int main(int argc, char **argv)
         ASSERT(got == (in != 6));
         if (got) {
             ASSERT(a == uv && t[0] == (uint32_t)(uv >> 8) && ((t[1] >> 20) & 63u) == 5u && ((t[1] >> 26) & 15u) == 0u && (t[2] & 0x3FFFu) == 1741u && ((t[2] >> 14) & 0x3FFFu) == 979u &&
-                   (t[4] >> 13) == PITCH - 1u && gv_mvfg_wide_strict() == 2);
+                   (t[4] >> 13) == PITCH - 1u && gv_mvfg_wide_strict() == 18);
             ASSERT(target(&a, t, d) && a == uv);
         }
         if (i % 3 == 0) { gv_frame_end(); ASSERT(target(&a, t, d) == got && (!got || a == uv)); }   // built behind the end of the frame (vout_ahead)
@@ -273,7 +273,7 @@ int main(int argc, char **argv)
         AGAIN(); ASSERT(IS_UV && V.seeded == 1);
         gen = V.gen;
         scene(1); ASSERT(IS_UV && V.gen == gen && g_mvc_n >= 1);         // a scan finds a 16_16 FLOAT target with 300 draws: it waits
-        lists(UV0, 3); ASSERT(target(&a, t, d) && a == UV0 && gv_mvfg_wide_strict() == 6); gv_frame_end();
+        lists(UV0, 3); ASSERT(target(&a, t, d) && a == UV0 && gv_mvfg_wide_strict() == 22); gv_frame_end();
         EMPTY_FAIL(); ASSERT(V.addr != UV_NAME(3u, 4u) || !V.ok);        // the picture moved, the vectors did not: out for ten seconds, and not counted
         ASSERT(log_seen("not counted") && GC.v.ok && GC.fails == 0u);
         scene(1); ASSERT(V.ok && V.addr == 0x0a08000000ull);

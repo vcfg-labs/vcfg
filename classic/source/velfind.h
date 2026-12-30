@@ -287,6 +287,9 @@ static const pm4_uv_t *fv_look(const pm4_frame_t *f, uint32_t seq)
             continue;
         }
         v->base[v->n++ % FV_RING] = u->base;
+        uint32_t k = 0;
+        while (k < v->nall && k < FV_ALL && v->all[k] != u->base) k++;
+        if (k == v->nall || k == FV_ALL) v->all[v->nall++ % FV_ALL] = u->base;
         if (v->n >= 3u * FV_RING) v->n -= FV_RING;
         const uint32_t d = fv_distinct(v);
         if (!v->moves && fv_known(u)) { v->moves = 1; moved = 1; }
@@ -300,7 +303,8 @@ static const pm4_uv_t *fv_look(const pm4_frame_t *f, uint32_t seq)
         }
         if (v->moves && !u->by_draw && fv_likely(u) && (!best || u->draws > best->draws)) best = u;
     }
-    if (moved) fv_drop_fixed();
+    for (uint32_t i = 0; i < FV_N; i++) moved |= g_fv[i].moves != 0;
+    if (moved) fv_drop_fixed();   // every look: a scan may have brought one back from an address no look had seen yet
     g_fv_again = again || g_fv_trial >= 0;
     return best;
 }

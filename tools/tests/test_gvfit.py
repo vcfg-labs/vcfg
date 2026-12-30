@@ -368,7 +368,8 @@ int main(void)
     feed(40, 0, 0);
     ASSERT(g_gvf_seen == 0 && !strcmp(V.dec.name, "px"));
     printf("C4 ok\n");
-    /* C6: back at an address after the fit was elsewhere: the decodes before the current index (failed) are excluded */
+    /* C6: back at an address after the fit was elsewhere: the decodes before the current index (failed) are excluded, but nobody knows whether the fit was
+       behind one of them: with a strong word it comes back, once (gvfit_return) */
     fsession(1);
     scan_rows(r1, 1);
     gv_mvfg_invalid(); mvinv_tick(); mvfg_pick();           /* 'px' failed: now 'uv' (index 1) */
@@ -376,7 +377,9 @@ int main(void)
     g_gvf_addr = 0x777ull;                                  /* the fit was at another address meanwhile */
     log_clear();
     feed(40, 1, 0);                                         /* raw in display px: would name 'px' */
-    ASSERT(seen("GVF fit of 1524c80000") && !seen("the fit names decode 'px'") && V.hyp == 1);
+    ASSERT(seen("GVF fit of 1524c80000") && seen("the fit names decode 'px'") && V.hyp == 1 && !strcmp(V.dec.name, "px") && g_gvf_bk);
+    gv_mvfg_invalid(); mvinv_tick(); mvfg_pick(); log_clear();
+    { const uint32_t g6 = V.gen; ASSERT(V.ok && strcmp(V.dec.name, "px")); feed(40, 1, 40); ASSERT(!seen("the fit names decode 'px'") && V.gen == g6); }
     printf("C6 ok\n");
     return 0;
 }

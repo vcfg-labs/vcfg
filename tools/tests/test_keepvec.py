@@ -152,7 +152,7 @@ static void fs_put(const char *p, const char *t)
     ASSERT(i >= 0 && strlen(t) < sizeof(fs_data[0]));
     fs_used[i] = 1; strcpy(fs_name[i], p); strcpy(fs_data[i], t);
     /* a record of this plugin and search, as gvc_store ends it; fs_raw: the text as it is */
-    if (!fs_raw && !strncmp(t, "gvcache 2\n", 10) && !strstr(t, "\nsearch ")) memcpy(fs_data[i] + strlen(t), "search dev 4\n", 14u);
+    if (!fs_raw && !strncmp(t, "gvcache 2\n", 10) && !strstr(t, "\nsearch ")) memcpy(fs_data[i] + strlen(t), "search dev 5\n", 14u);
 }
 static const char *fs_get(const char *p) { int i = fs_find(p); return i < 0 ? 0 : fs_data[i]; }
 static void fs_reset(void) { memset(fs_used, 0, sizeof(fs_used)); fs_reads = fs_writes = fs_unlinks = 0; }
@@ -307,12 +307,15 @@ static void run_frame(int kind, float reset)
     t[CV_COUNT + 1u] = t[CV_WAIT_PASS] + 10u;
     float *st = (float *)(g_work + CV_GMV_STATS_OFFSET);
     for (unsigned j = 0; j < 64u; j++) {
-        if (kind == 2) {   /* the picture moves, the vectors stand still: leaves, water */
+        if (kind == 3) {   /* rain: neither the vectors nor the own flow make the difference smaller */
+            st[4 * j] = 0.10f; st[4 * j + 1] = 0.10f; st[4 * j + 2] = 2.0f; st[4 * j + 3] = 0.5f; st[512 + 4 * j] = 0.09f;
+            st[256 + 4 * j + 2] = .5f + .0001f * (float)j; st[256 + 4 * j + 3] = .5f;
+        } else if (kind == 2) {   /* the picture moves, the vectors stand still: leaves, water */
             st[4 * j] = 0.10f; st[4 * j + 1] = 0.10f; st[4 * j + 2] = 0.1f; st[4 * j + 3] = 0.5f;
             st[256 + 4 * j] = 3.f; st[256 + 4 * j + 1] = 0.f; st[256 + 4 * j + 2] = .5f + .0001f * (float)j; st[256 + 4 * j + 3] = .5f; st[512 + 4 * j] = 0.02f;
         } else if (kind > 0) { st[4 * j] = 0.02f; st[4 * j + 1] = 0.10f; st[4 * j + 2] = 2.0f; st[4 * j + 3] = 0.5f; }
         else if (kind == 0) { st[4 * j] = 0.0f; st[4 * j + 1] = 0.0f; st[4 * j + 2] = 0.1f; st[4 * j + 3] = 0.5f; }
-        else { st[4 * j] = 0.10f; st[4 * j + 1] = 0.10f; st[4 * j + 2] = 2.0f; st[4 * j + 3] = 0.5f; }
+        else { st[4 * j] = 0.10f; st[4 * j + 1] = 0.10f; st[4 * j + 2] = 2.0f; st[4 * j + 3] = 0.5f; st[512 + 4 * j] = 0.02f; }   /* the own flow explains it */
     }
     *(float *)(g_work + CV_RESET_OFFSET) = reset;
     *cv_label = seq;
@@ -597,6 +600,30 @@ int main(void)
         ASSERT(uv ? n >= 115 && n <= 130 : n >= 14 && n <= 18);
         ASSERT(!uv || (GC.v.ok && GC.fails == 1u));
         g_uv_now = NULL;
+    }
+    /* 4c: rain in every frame: no word against a target that goes by its name; one at an address fails as ever */
+    for (int uv = 0; uv < 2; uv++) {
+        fs_reset(); fs_put(FCACHE, CACHE_F1); reset_session("02.19", 0); io_tick();
+        if (uv) { V.addr = UV_NAME(3u, 4u); GC.v.addr = V.addr; g_uv_now = uv_here; }
+        int n = 0;
+        for (; n < 60 && V.ok; n++) run_frame(3, 0.f);
+        ASSERT(uv ? V.ok && n == 60 : n >= 14 && n <= 18);
+        g_uv_now = NULL;
+    }
+    /* 4d: the fit names the decode (gvfit_backs): 43 good and 31 failed checks do not end it, but 30 failed ones do, and more
+       failed than good ones. Without the fit 15 in a row end it, or 30 against fewer than 90 good ones */
+    for (int bk = 0; bk < 2; bk++) for (int how = 0; how < 3; how++) {
+        fs_reset(); fs_put(FCACHE, CACHE_F1); reset_session("02.19", 0); io_tick(); ASSERT(V.ok);
+        g_gvf_bk = bk ? 1u : 0u; g_gvf_bk_gen = V.gen;
+        const uint32_t gen = V.gen; int n = 0;
+        if (how == 0) for (; n < 74 && V.ok; n++) run_frame(n % 12 < 7 ? 1 : -1, 0.f);
+        else if (how == 1) for (; n < 200 && V.ok; n++) run_frame(-1, 0.f);
+        else for (; n < 200 && V.ok; n++) run_frame(n % 5 < 2 ? 1 : -1, 0.f);
+        printf("4d %s, %s: %d frames\n", bk ? "the fit names it" : "without the fit", how == 0 ? "7 good of 12" : how == 1 ? "all failed" : "2 good of 5", n);
+        if (how == 0) ASSERT(bk ? V.ok && V.gen == gen : !V.ok || gv_mvfg_trusted(V.gen) == 0);
+        if (how == 1) ASSERT(!V.ok && (bk ? n >= 28 && n <= 48 : n <= 16));
+        if (how == 2) ASSERT(!V.ok);
+        g_gvf_bk = 0; g_gvf_bk_gen = 0xffffffffu;
     }
     printf("4 pre-identification (< 30 good) and gvcache fails 1: fast reject on first 15-bad check preserved\n");
 

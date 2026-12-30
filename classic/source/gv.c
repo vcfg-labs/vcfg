@@ -776,11 +776,12 @@ static struct {
 // FLOAT targets that move and the depth target that does: what velfind.h found out (its looks, on the io thread)
 #define FV_N     8u
 #define FV_RING  6u              // looks
+#define FV_ALL   16u             // the last addresses a look has seen it at
 #define FV_MOVES 3u              // addresses in them
 #define FV_TRIAL 40u             // frames of the search, and so many of them at another address than the frame before
 #define FV_TRIAL_MOVED 8u
 #define FV_AFTER 4u              // looks behind a FLOAT target the canvas has just proven: is it one that moves?
-typedef struct { uint64_t name, base[FV_RING]; uint32_t pitch, rows, n, other; int out, moves; } fv_t;   // out: two of them in a frame, or the search finds another one
+typedef struct { uint64_t name, base[FV_RING], all[FV_ALL]; uint32_t pitch, rows, n, other, nall; int out, moves; } fv_t;   // out: two of them in a frame, or the search finds another one
 static fv_t g_fv[FV_N];
 static struct { uint32_t slots, fmt, pitch, rows; } g_fv_ev[4]; static uint32_t g_fv_nev;   // what the scanner's pass detector took for a four-channel velocity
 static void fv_evid(const pm4_rt_t *r)   // gv.c v4_scan
@@ -789,14 +790,16 @@ static void fv_evid(const pm4_rt_t *r)   // gv.c v4_scan
     const uint32_t i = g_fv_nev++ % 4u;
     g_fv_ev[i].slots = r->slot_mask & 0xFFu; g_fv_ev[i].fmt = r->d.fmt; g_fv_ev[i].pitch = r->d.pitch; g_fv_ev[i].rows = r->d.alloc_h;
 }
-// a target the scanner or gvcache knows by an address: is it one of those that move? slots 0: seen as a texture only
+// a target the scanner or gvcache knows by an address: is it one of those that move? slots 0: seen as a texture only. Its T# may name the rows that are used
+// (1080 of 1088), and a scan that saw a later pass alone knows it in another slot: then the addresses the looks have seen tell (CUSA04529)
 static int fv_fixed(uint64_t base, const pm4_desc_t *d, uint32_t slots)
 {
     if (uv_is(base) || d->depth || d->num != 7u) return 0;
     for (uint32_t i = 0; i < FV_N; i++) {
         const fv_t *v = &g_fv[i];
-        if (!v->moves || v->out || v->pitch != d->pitch || v->rows != d->alloc_h || (v->name >> 16 & 15u) != (d->fmt == 5u ? 0u : d->fmt)) continue;
+        if (!v->moves || v->out || v->pitch != d->pitch || (v->rows > d->alloc_h ? v->rows - d->alloc_h : d->alloc_h - v->rows) > 64u || (v->name >> 16 & 15u) != (d->fmt == 5u ? 0u : d->fmt)) continue;
         if (!(slots & 0xFFu) || (slots >> (v->name >> 8 & 15u) & 1u)) return 1;
+        for (uint32_t k = 0; k < v->nall && k < FV_ALL; k++) if (v->all[k] == base) return 1;
     }
     return 0;
 }
@@ -838,7 +841,7 @@ static inline void gv_tr_push(int good)
     __atomic_store_n(&g_tr_hist, (h << 1) | (good ? 1ull : 0ull), __ATOMIC_RELEASE);
     __atomic_add_fetch(&g_tr_inf, 1u, __ATOMIC_RELEASE);
 }
-static int gv_trust_window_ok(uint32_t inf0, uint32_t good_gen)
+static int gv_trust_window_is(uint32_t inf0, uint32_t good_gen, uint32_t bad_div)   // bad_div: so many good ones for a bad one
 {
     if (good_gen < GV_TRUST_GOOD) return 0;
     uint32_t inf_now = __atomic_load_n(&g_tr_inf, __ATOMIC_ACQUIRE);
@@ -855,8 +858,9 @@ static int gv_trust_window_ok(uint32_t inf0, uint32_t good_gen)
     uint32_t rgood = 0;
     while (m) { m &= m - 1ull; rgood++; }
     uint32_t rbad = n - rgood;
-    return rbad * GV_TRUST_BAD_DIV <= rgood;
+    return rbad * bad_div <= rgood;
 }
+static int gv_trust_window_ok(uint32_t inf0, uint32_t good_gen) { return gv_trust_window_is(inf0, good_gen, GV_TRUST_BAD_DIV); }
 static volatile uint64_t g_gvc_ban_addr = 0;
 static volatile uint64_t g_gvc_drop_addr = 0; static float g_gvc_drop_dec[4];   // written before GVC_REQ_V_DROP is set
 static int g_gvc_vscore = 0, g_gvc_vtok = 0;
@@ -3666,7 +3670,12 @@ static void fv_order(gvw_dec_t *h, int n)
 // the current one, puts it at the current index of that address' decode list (GVF_JUMPS per address) and switches to
 // it at once. The canvas check stays the judge (30 good checks to trust, the usual failure rules).
 #define GVF_JUMPS 2
-static struct { volatile uint32_t full; uint32_t gen; float st[GVF_STATS_FLOATS]; } g_gvf_box;
+static struct { volatile uint32_t full; uint32_t gen, seq; float st[GVF_STATS_FLOATS]; } g_gvf_box;
+// what the fit thinks of the decode in the check, for that generation alone: 1 it names it, 2 strongly (gvfit_backs). The canvas then takes more failed checks
+// before it drops the decode (canvas_live.h CV_MV_BACKED), and one bad in three good still is trust. It stays the judge: without good checks there is none
+static volatile uint32_t g_gvf_bk_gen = 0xffffffffu, g_gvf_bk = 0;
+// is it the buffer of the frame at hand? The own flow of a frame against the vectors of the same one, of the one before and of the one behind
+static struct { uint32_t seq, n; uint64_t mask; float f[64][2], v[64][2]; double e[3]; } g_gvf_lag;
 static gvfit_t g_gvf;
 static uint64_t g_gvf_addr; static uint32_t g_gvf_num = 99u, g_gvf_seen, g_gvf_inf_log;
 // f1x (NP13: no GVF line survived in the trace ring, no FIT in the journal): the fit's state goes to the gvw journal
@@ -4313,6 +4322,8 @@ static void gvf_state(const char *when)
         return;
     }
     gvf_log("state");
+    if (g_gvf_lag.n >= 32u) lg("GVF %010llx frame: %u cells whose motion changed, off by %.1f px with the vectors of the same frame; %.1f if they were those of the frame before, %.1f of the one behind\n",
+        (unsigned long long)g_gvf_addr, g_gvf_lag.n, g_gvf_lag.e[0] / g_gvf_lag.n, g_gvf_lag.e[1] / g_gvf_lag.n, g_gvf_lag.e[2] / g_gvf_lag.n);
     if (note) gvw_note("GVF %010llx x %.5g raw %+.4g R2 %.2f sd %.1f in %u | y %.5g raw %+.4g R2 %.2f sd %.1f in %u | pts %u %s%s\n",
              (unsigned long long)g_gvf_addr, (double)f->a[0], (double)f->b[0], (double)f->r2[0], (double)f->sd[0],
              f->nin[0], (double)f->a[1], (double)f->b[1], (double)f->r2[1], (double)f->sd[1], f->nin[1], f->npts,
@@ -4342,6 +4353,24 @@ static int gvf_nothing(void)
     g_mvw_repick = 1; V.want_scan = 1;
     return 1;
 }
+static void gvf_lag(const float *st, uint32_t seq)
+{
+    uint64_t m = 0;
+    float f[64][2], v[64][2];
+    (void)gvfit_usable(st, &m);
+    for (uint32_t j = 0; j < 64u; j++) {
+        const float *p = st + GVF_B1 + 4u * j;
+        f[j][0] = p[0]; f[j][1] = p[1]; v[j][0] = V.dec.ax * p[2] + V.dec.bx; v[j][1] = V.dec.ay * p[3] + V.dec.by;
+    }
+    #define LAG_D(a, b) (__builtin_fabsf((a)[0] - (b)[0]) + __builtin_fabsf((a)[1] - (b)[1]))
+    for (uint32_t j = 0; j < 64u && seq == g_gvf_lag.seq + 1u; j++) {
+        if (!(m & g_gvf_lag.mask & 1ull << j) || !(LAG_D(v[j], g_gvf_lag.v[j]) >= 2.f)) continue;   // the same motion in both frames says nothing
+        g_gvf_lag.n++;
+        g_gvf_lag.e[0] += LAG_D(f[j], v[j]); g_gvf_lag.e[1] += LAG_D(g_gvf_lag.f[j], v[j]); g_gvf_lag.e[2] += LAG_D(f[j], g_gvf_lag.v[j]);
+    }
+    #undef LAG_D
+    g_gvf_lag.seq = seq; g_gvf_lag.mask = m; memcpy(g_gvf_lag.f, f, sizeof(f)); memcpy(g_gvf_lag.v, v, sizeof(v));
+}
 static void gvf_tick(void)
 {
     if (!__atomic_load_n(&g_gvf_box.full, __ATOMIC_ACQUIRE)) return;
@@ -4350,19 +4379,20 @@ static void gvf_tick(void)
     else if (g0 != g_gvf_box.gen) gvf_skip(2u);
     else if (!V.ok) gvf_skip(3u);
     else if (!V.wide) gvf_skip(4u);
-    else if (V.seeded) gvf_skip(5u);
+    else if (V.seeded && !uv_is(V.addr)) gvf_skip(5u);
     else if (g_mvw_gaveup) gvf_skip(6u);
-    if (!(g0 & 1u) && g0 == g_gvf_box.gen && V.ok && V.wide && !V.seeded && !g_mvw_gaveup) {
+    if (!(g0 & 1u) && g0 == g_gvf_box.gen && V.ok && V.wide && (!V.seeded || uv_is(V.addr)) && !g_mvw_gaveup) {
         if (V.addr != g_gvf_addr || V.d.num != g_gvf_num) {
             if (g_gvwide_ext) gvfit_init_sz(&g_gvf, V.d.fmt, V.d.num == 4u || V.d.num == 5u ? V.d.num - 4u : V.d.num, V.w, V.h, g_dw, g_dh);
             else gvfit_init(&g_gvf, V.d.num, g_dw, g_dh);
             g_gvf_addr = V.addr; g_gvf_num = V.d.num; g_gvf_seen = 0; g_gvf_inf_log = 0;
-            memset(g_gvf_why, 0, sizeof(g_gvf_why)); g_gvf_state_n = 0;
+            memset(g_gvf_why, 0, sizeof(g_gvf_why)); g_gvf_state_n = 0; memset(&g_gvf_lag, 0, sizeof(g_gvf_lag));
             {   // back at an address tried before: the decodes before the current index failed there (with the fit's
                 // insertions), never proposed again (review R-GC1)
                 gvw_dec_t hh[GVW_HMAX];
                 int nh = g_gvwide_ext ? gvw_hyps_ext(&g_gvwc, V.d.fmt, V.d.num, V.d.pitch, V.w, V.h, g_dw, g_dh, hh, GVW_MAXH_EXT)
                                       : gvw_hyps_sz(&g_gvwc, V.d.fmt, V.d.num, V.d.pitch, V.w, V.h, g_dw, g_dh, hh, GVW_MAXH);
+                if (uv_is(V.addr) && V.d.num == 7u) fv_order(hh, nh);
                 if (V.d.fmt == 12u) nh = v4_known_first(V.d.num, V.w, V.h, hh, nh, GVW_HMAX);   // as in the pick
                 nh = gvf_hyps(V.addr, hh, nh, GVW_HMAX);
                 for (int i = 0; i < V.hyp && i < nh; i++) gvfit_exclude(&g_gvf, &hh[i]);
@@ -4376,6 +4406,14 @@ static void gvf_tick(void)
         gvfit_why(g_gvf_box.st, g_gvf_why);
         gvw_dec_t d;
         int r = gvfit_add(&g_gvf, g_gvf_box.st, &d);
+        static uint32_t inf, at;       // frames of motion so far, and the frame of the last one: its word is good for 240 frames without another
+        if (g_gvf.inf != inf || g_gvf_seen < at) { inf = g_gvf.inf; at = g_gvf_seen; }
+        const uint32_t bk = g_gvf_seen - at > 240u ? 0u : (uint32_t)gvfit_backs(&g_gvf, &V.dec);
+        if (bk == 2u && !(g_gvf_bk_gen == g0 && g_gvf_bk == 2u)) gvf_log("speaks strongly for the decode in the check");
+        __atomic_store_n(&g_gvf_bk, bk, __ATOMIC_RELEASE); __atomic_store_n(&g_gvf_bk_gen, g0, __ATOMIC_RELEASE);
+        if (bk) gvf_lag(g_gvf_box.st, g_gvf_box.seq); else g_gvf_lag.mask = 0;
+        if (V.seeded) r = 0;           // its decode is the proven one: the fit only speaks for it
+        else if (!r && !bk) r = gvfit_return(&g_gvf, &d);   // a decode that was ended before the fit had seen enough: back into the check
         if (!r && (g_gvf_seen == 1u || g_gvf_seen % GVF_STATE_EVERY == 0u))
             gvf_state(g_gvf_seen == 1u ? "first frame" : "pending");
         if (r) gvf_decided(&d);
@@ -4388,11 +4426,13 @@ static void gvf_tick(void)
 void gv_mvfg_fit(const float *st, uint32_t gen)
 {
 #if GV_FIT
+    static uint32_t seq;
+    seq++;
     if (!g_gvwide_fg) { gvf_skip(0u); return; }
     if (__atomic_load_n(&g_search_locked, __ATOMIC_RELAXED)) return;
     if (__atomic_load_n(&g_gvf_box.full, __ATOMIC_ACQUIRE)) { __atomic_add_fetch(&g_gvf_busy, 1u, __ATOMIC_RELAXED); return; }
     memcpy(g_gvf_box.st, st, sizeof(g_gvf_box.st));
-    g_gvf_box.gen = gen;
+    g_gvf_box.gen = gen; g_gvf_box.seq = seq;
     __atomic_store_n(&g_gvf_box.full, 1u, __ATOMIC_RELEASE);
 #else
     (void)st; (void)gen;
@@ -5391,7 +5431,7 @@ static void gvc_fs_unlink(const char *path) { sceKernelUnlink(path); }
 #define GVC_RETRY_US   10000000u
 #define GVC_UNREAD_MAX 30u
 #define GVC_UNCOUNTED_MAX 3u
-#define GVC_SEARCH "4"   // raise it with every change of the search that should make a start behind it search anew: test builds share a version
+#define GVC_SEARCH "5"   // raise it with every change of the search that should make a start behind it search anew: test builds share a version
 #define GVC_STR_(x) #x
 #define GVC_STR(x)  GVC_STR_(x)
 #ifdef VCFG_VER   // classic/build.ps1, as VCFG_TRACE_VERSION
@@ -6335,7 +6375,7 @@ static void fv_drop_fixed(void)
     uint32_t n = 0;
     for (int k = g_mvc_n - 1; k >= 0; k--) if (fv_fixed(g_mvc[k].base, &g_mvc[k].d, g_mvc[k].wdraws ? g_mvc[k].slots : 0u)) { v4_forget(k); n++; }
     const int v = V.ok && fv_fixed(V.addr, &V.d, 0u);
-    lg("VELFLOAT out: %u candidates%s%s\n", n, v ? ", the target in use or in the check" : "", GC.v.ok && !uv_is(GC.v.addr) && GC.v.num == 7u ? ", and the record is looked at" : "");
+    if (n || v) lg("VELFLOAT out: %u candidates%s%s\n", n, v ? ", the target in use or in the check" : "", GC.v.ok && !uv_is(GC.v.addr) && GC.v.num == 7u ? ", and the record is looked at" : "");
     if (v) {
         if (g_vn_trust_addr && g_vn_trust_addr == V.addr) { g_vn_trust_addr = 0; vn_event(VN_LOST, 0, 0); }
         __atomic_store_n(&V.id, 0, __ATOMIC_RELEASE);
@@ -7390,7 +7430,12 @@ int gv_mvfg_trusted(uint32_t gen)
         if (g_vn_trust_addr != V.addr) { g_vn_trust_addr = V.addr; vn_event(VN_TRUST, 0, 0); }   // notify (queued)
         return 1;
     }
-    if (gv_trust_window_ok(g_tr_inf0, good - g_tr_good0)) {
+#if GV_FIT
+    const int backed = __atomic_load_n(&g_gvf_bk_gen, __ATOMIC_ACQUIRE) == gen && g_gvf_bk == 2u;
+#else
+    const int backed = 0;
+#endif
+    if (gv_trust_window_is(g_tr_inf0, good - g_tr_good0, backed ? 2u : GV_TRUST_BAD_DIV)) {
         __atomic_store_n(&g_tr_ok, 1, __ATOMIC_RELEASE);
         __atomic_store_n(&V.id, 1, __ATOMIC_RELEASE);
         if (!g_sum_t_trust) g_sum_t_trust = sceKernelGetProcessTime();
@@ -7780,6 +7825,8 @@ static int mvw_target(uint32_t t[8], uint64_t *addr, uint32_t *bytes, uint32_t *
                    !strcmp(dec->name, "px*s-") || !strcmp(dec->name, "-px*s+");
     if (V.weak) g_mvw_strict |= 2;
     if (V.seeded && uv_is(V.addr)) g_mvw_strict |= 4;
+    if (__atomic_load_n(&g_gvf_bk_gen, __ATOMIC_ACQUIRE) == g0 && g_gvf_bk) g_mvw_strict |= 8;
+    if (uv_is(V.addr)) g_mvw_strict |= 16;
 #endif
     g_mvw_cur = 1;
     return 1;

@@ -180,6 +180,31 @@ static void flook(uint64_t vel, uint64_t dep, uint32_t slot, uint32_t fmt, uint6
 }
 static void ffresh(void) { fresh("CUSA00001\n"); memset(g_fv, 0, sizeof(g_fv)); memset(g_fv_ev, 0, sizeof(g_fv_ev)); g_fv_trial = -1; g_fv_again = g_fv_after = 0; memset(&g_zv, 0, sizeof(g_zv)); g_uv_znow = NULL; }
 static int in_mvc(uint64_t a) { for (int k = 0; k < g_mvc_n; k++) if (g_mvc[k].base == a) return 1; return 0; }
+// one frame of the shadow check: 64 cells with a motion of their own around a camera's, dec of the raw value = that motion, or raw that has nothing to do with it
+static float g_st[GVF_STATS_FLOATS], g_mot[64][2];
+static uint32_t g_rs = 1;
+static float rnd(void) { g_rs = g_rs * 1664525u + 1013904223u; return (float)(g_rs >> 8) / 16777216.f - .5f; }
+enum { RIGHT, FOREIGN, LATE };
+static void motion(int kind, int t)
+{
+    float was[64][2]; memcpy(was, g_mot, sizeof(was));
+    const float cx = 60.f * rnd(), cy = 40.f * rnd();
+    memset(g_st, 0, sizeof(g_st));
+    for (int j = 0; j < 64; j++) {
+        g_mot[j][0] = cx + 12.f * rnd(); g_mot[j][1] = cy + 10.f * rnd();
+        const float *m = kind == LATE ? was[j] : g_mot[j];
+        g_st[4 * j] = .02f; g_st[4 * j + 1] = .1f; g_st[4 * j + 2] = 5.f; g_st[4 * j + 3] = .5f;
+        g_st[GVF_B1 + 4 * j] = g_mot[j][0] + rnd(); g_st[GVF_B1 + 4 * j + 1] = g_mot[j][1] + rnd();
+        g_st[GVF_B1 + 4 * j + 2] = kind == FOREIGN ? .05f * rnd() : m[0] / 1920.f; g_st[GVF_B1 + 4 * j + 3] = kind == FOREIGN ? .05f * rnd() : m[1] / 1080.f;
+        g_st[GVF_B2 + 4 * j] = .02f;
+    }
+    (void)t;
+}
+static void fitted(int n, int kind) { for (int i = 0; i < n; i++) { motion(kind, i); g_now += 33333u; gv_mvfg_fit(g_st, V.gen); gvf_tick(); } }
+static int strict_bits(void) { uint64_t a; uint32_t t[8], b, g; float s; flists(VA, 0, 0, 5, 40); const int ok = gv_mvfg_target(t, &a, &b, &g, &s); const int r = ok ? gv_mvfg_wide_strict() : -1; gv_frame_end(); return r; }
+static void named(void) { ffresh(); scene(0); memset(&g_gvf, 0, sizeof(g_gvf)); memset(g_gvf_ord, 0, sizeof(g_gvf_ord)); g_gvf_addr = 0; g_gvf_box.full = 0; g_gvf_bk = 0; g_gvf_bk_gen = ~0u;
+    for (int i = 0; i < 3; i++) flook(VA + (uint64_t)i * 0x200000u, 0, 0, 5, 0); }
+static int trust_with(int good_in, int of, int n) { for (int i = 0; i < n; i++) { (void)gv_mvfg_trusted(V.gen); if (i % of < good_in) gv_mvfg_good(); else gv_mvfg_bad(); } return gv_mvfg_trusted(V.gen); }
 // what the temporal pass reads, no writer seen, half the size: score 970 (CUSA04529)
 #define HALF 0x130a5c8000ull
 static void half_size(void)
@@ -279,6 +304,32 @@ int main(int argc, char **argv)
         ASSERT(have == (i % 5 != 3) && (!have || a == VA + (uint64_t)i * 0x100000u)); gv_frame_end();
     }
     ASSERT(g_vf.late == 4u && V.gen == gen && gv_mvfg_trusted(gen) && !g_vf.nohit);
+    // the fit speaks for a decode: the canvas is told, and two good checks for a bad one are trust; without it they are not, nor is one for one
+    named(); ASSERT(V.addr == NM && !strcmp(V.dec.name, "uv") && strict_bits() == (2 | 16)); ASSERT(!trust_with(3, 4, 80));
+    named(); fitted(12, RIGHT); ASSERT(g_gvf_bk == 2u && g_gvf_bk_gen == V.gen && strict_bits() == (2 | 8 | 16) && !strcmp(V.dec.name, "uv")); ASSERT(trust_with(3, 4, 80));
+    named(); fitted(12, RIGHT); ASSERT(!trust_with(1, 2, 200));
+    ASSERT(g_gvf_lag.n >= 32u && g_gvf_lag.e[0] * 4. < g_gvf_lag.e[1] && g_gvf_lag.e[0] * 4. < g_gvf_lag.e[2]);       // the vectors of the same frame
+    // values that have nothing to do with the motion never get its word, and a target whose memory changes loses it within 32 frames
+    named(); fitted(200, FOREIGN); ASSERT(g_gvf_bk == 0u && strict_bits() == (2 | 16));
+    named(); fitted(40, RIGHT); ASSERT(g_gvf_bk == 2u); fitted(32, FOREIGN); ASSERT(!g_gvf_bk && !(strict_bits() & 8));
+    named(); fitted(40, RIGHT); ASSERT(g_gvf_bk == 2u); memset(g_st, 0, sizeof(g_st)); for (int i = 0; i < 240; i++) { gv_mvfg_fit(g_st, V.gen); gvf_tick(); } ASSERT(g_gvf_bk == 2u); gv_mvfg_fit(g_st, V.gen); gvf_tick(); ASSERT(!g_gvf_bk);
+    // vectors of the frame before: said by the line for it
+    named(); fitted(12, RIGHT); { const uint32_t g0 = V.gen; memset(&g_gvf_lag, 0, sizeof(g_gvf_lag)); for (int i = 0; i < 6; i++) { motion(LATE, i); gvf_lag(g_st, 100u + (uint32_t)i); } ASSERT(V.gen == g0); }
+    ASSERT(g_gvf_lag.n >= 32u && g_gvf_lag.e[1] * 4. < g_gvf_lag.e[0]);
+    // ended before the fit knew it: back, once. Ended with the fit behind it: it stays out
+    named(); ASSERT(!strcmp(V.dec.name, "uv")); FAIL_ONE(); ASSERT(V.addr == NM && !strcmp(V.dec.name, "-uv"));
+    fitted(1, RIGHT); ASSERT(g_gvf_addr == NM && g_gvf.excl); fitted(12, RIGHT); ASSERT(V.ok && V.addr == NM && !strcmp(V.dec.name, "uv") && g_gvf_bk == 2u);
+    FAIL_ONE(); ASSERT(V.ok && strcmp(V.dec.name, "uv")); { const uint32_t g0 = V.gen; fitted(60, RIGHT); ASSERT(V.gen == g0 && strcmp(V.dec.name, "uv")); }
+    // by an address never again: with the rows of its T#, or known in the slot of a later pass alone, also when every decode of the name has failed
+    named(); for (int k = 0; k < 40 && V.ok && V.addr == NM; k++) FAIL_ONE(); ASSERT(!in_mvc(NM));
+    for (int kind = 0; kind < 3; kind++) {
+        frame_new(900u, 40u);
+        row_t z = Row(0x0a00000000ull, 1, 3, 7, 1742u, 980u, PITCH, ROWS, 300u, PM4RT_SAMPLED), v = Row(VA + (uint64_t)kind * 0x200000u, 0, 5, 7, 1742u, 980u, PITCH, kind ? ROWS : ROWS - 44u, 300u, PM4RT_SAMPLED);
+        if (kind == 0) v.flags |= PM4RT_TSONLY; else v.slots = 1u << kind;
+        one_row(&z, 940u); one_row(&v, 940u); scan_done();
+        ASSERT(!in_mvc(v.base) && (!V.ok || V.addr != v.base));
+    }
+    { pm4_desc_t e; memset(&e, 0, sizeof(e)); e.fmt = 5; e.num = 7; e.pitch = PITCH; e.alloc_h = ROWS; ASSERT(!fv_fixed(0x0b00000000ull, &e, 2u)); e.pitch = 1024; ASSERT(!fv_fixed(VA, &e, 0u)); }   // another target is
     // two of one kind in a frame: which one the search would find is not known
     ffresh(); scene(0); for (int i = 0; i < 6; i++) flook(VA + (uint64_t)i * 0x200000u, 0, 0, 5, VA + 0x3000000u); ASSERT(!V.ok);
     // the depth target of the same frames
@@ -317,6 +368,11 @@ GV_BROKEN = [
     ("gv.c", "scans bring the address back", "|| fv_fixed(r->base, &r->d, r->flags & PM4RT_TSONLY ? 0u : r->slot_mask)) continue;", ") continue;"),
     ("gv.c", "a score comes first", "if (u >= 0 && !named && (b < 0", "if (u >= 0 && (b < 0"),
     ("velfind.h", "it waits for the trial of another", "if (!V.ok || u->d.num == 7u) mvfg_pick();", "if (!V.ok) mvfg_pick();"),
+    ("gv.c", "the fit is not heard", "const uint32_t bk = g_gvf_seen - at > 240u ? 0u : (uint32_t)gvfit_backs(&g_gvf, &V.dec);", "const uint32_t bk = 0;"),
+    ("gv.c", "no decode comes back", "else if (!r && !bk) r = gvfit_return(&g_gvf, &d);", ""),
+    ("gvfit.c", "any line speaks for it", "if (!f->detx || !f->dety || f->nin[0] < GVF_MIN_PTS || f->nin[1] < GVF_MIN_PTS) return 0;", "return 2;"),
+    ("gvfit.c", "one that failed with the fit comes back too", "|| (f->spent & (1u << i)) ||", "||"),
+    ("gv.c", "the rows of the T# tell it apart", "> 64u || (v->name", "> 0u || (v->name"),
     ("gv.c", "pixels first", "if (c->taa == UV_TAA && c->d.num == 7u) fv_order(h, nh);", ""),
     ("gv.c", "the depth stays where it was", "if (zv_name(&d, w, h) && !(a = g_uv_znow ? g_uv_znow() : 0u)) return 0;", ""),
 ]

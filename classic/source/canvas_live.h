@@ -2670,7 +2670,24 @@ static uint32_t cv_mv_wide, cv_mv_wpend, cv_mv_wgen, cv_mv_wpgen, cv_mv_wgood, c
 static uint32_t cv_passw_staged, cv_passw_flex_staged, cv_passw_warned;
 #if defined(GV_HAS_FIT)
 static uint32_t cv_mv_wpstrict, cv_mv_bgen = 0xffffffffu;   /* gvfit: px-scale decode pending; generation of cv_mv_bad */
-#define CV_MV_PROVEN (cv_mv_wpstrict & 4u)   /* an integer target proven before: leaves that move without vectors are no word against it */
+#define CV_MV_PROVEN (cv_mv_wpstrict & 12u)   /* a named target proven before, or a decode the fit names: leaves that move without vectors are no word against it */
+#define CV_MV_BACKED (cv_mv_wpstrict & 8u)    /* the fit names this decode, and says so anew with every frame of motion */
+static uint32_t cv_mv_bkrun;
+/* Rain, spray, a dark storm: |A - B| hardly gets smaller along the vectors, nor along the own flow, which is made of these very pixels. Such a frame
+   says nothing about the vectors. 1 = that is so in the cells the check has judged (shadow frames only, there the own flow is measured) */
+static int canvas_mv_own_no_better(const float *st)
+{
+    const int has_es = st[514] == 1.f;
+    float so = 0.f, s0 = 0.f;
+    uint32_t n = 0;
+    for (uint32_t j = 0; j < 64u; ++j) {
+        const float ev = st[4u * j], e0 = st[4u * j + 1u], mag = st[4u * j + 2u], m = st[4u * j + 3u], eo = st[512u + 4u * j];
+        const float es = has_es ? st[512u + 4u * j + 1u] : e0;
+        if (!(ev >= 0.f && ev <= 4.f && e0 >= 0.f && e0 <= 4.f && es >= 0.f && es <= 4.f && mag >= 0.f && mag <= 300.f && m >= 0.f && m <= 1.f && eo >= 0.f && eo <= 4.f)) return 0;
+        if (mag >= .5f && m > .25f && m < .75f && es >= (has_es ? .03f : 0.f)) { so += eo; s0 += e0; n++; }
+    }
+    return n >= 8u && so > .75f * s0;
+}
 static uint32_t cv_mv_subpx, cv_mv_dmov;
 #if CV_GMV_STATS_BYTES >= 3072u
 /* Shadow wide decode: 1 = screen has >= 8 cells of verified multi-pixel own flow (>= 2 px, e_own <= 0.5 e0) while
@@ -2707,9 +2724,12 @@ static int canvas_mv_raw_silent(const float *st)
 #endif
 #else
 #define CV_MV_PROVEN 0
+#define CV_MV_BACKED 0
 #endif
 #else
 #define CV_WIDE 0
+#define CV_MV_PROVEN 0
+#define CV_MV_BACKED 0
 #endif
 /* 1 vectors explain the motion, 0 no evidence (still / flat / few cells), -1 they do not (or garbage) */
 static int canvas_mv_check_k(const float *st, float k);
@@ -3927,6 +3947,7 @@ static void canvas_harvest(void)
         int r = canvas_mv_check(mst);
 #if CV_WIDE && CV_TRUST && defined(GV_HAS_FIT)
         if (r > 0 && (cv_mv_wpstrict & 1u)) r = canvas_mv_check_k(mst, .5f);
+        if (r < 0 && cv_mv_spend && (cv_mv_wpstrict & 24u) && canvas_mv_own_no_better(mst)) r = 0;
 #endif
 #if CV_TRUST
         int sure = r > 0 && canvas_mv_sure(mst);
@@ -4017,11 +4038,11 @@ static void canvas_harvest(void)
             if (cv_mv_pgen != cv_mv_qgen) { cv_mv_qgen = cv_mv_pgen; cv_mv_quiet = 0; cv_mv_sgood = cv_mv_sbad = 0; }
             if (!silent) {   /* a LEAD's frames too, they are no shadow frames */
                 if (r > 0) cv_mv_sgood++;
-                else if (r < 0 && ++cv_mv_sbad >= 30u && cv_mv_sbad * 3u > cv_mv_sgood && cv_mv_bad < 14u)
+                else if (r < 0 && ++cv_mv_sbad >= 30u && cv_mv_sbad * (CV_MV_BACKED ? 1u : 3u) > cv_mv_sgood && cv_mv_bad < 14u)
                     cv_mv_bad = 14u;
             }
             if (r > 0) cv_mv_quiet = 0;
-            else if (r == 0 && !silent && cv_mv_spend && gv_mvfg_moving(mst) && ++cv_mv_quiet >= GV_MV_QUIET_MAX) {
+            else if (r == 0 && !silent && !CV_MV_BACKED && cv_mv_spend && gv_mvfg_moving(mst) && ++cv_mv_quiet >= GV_MV_QUIET_MAX) {
                 lg("CANVAS: unconfirmed game vectors: %u moving frames without one good check: the decode fails\n", cv_mv_quiet);
                 cv_mv_quiet = 0; cv_mv_bad = 14u; r = -1; CV_MV_WHY(2u);
             }
@@ -4039,6 +4060,9 @@ static void canvas_harvest(void)
                 /* #81: a gvcache entry with fails 0 stays in the shadow through a bad streak (CUSA13323: 15 bad in a row
                    on right vectors); the rules above that set cv_mv_bad = 14 still drop it */
                 if (gv_mvfg_seeded() == 1 && cv_mv_bad < 14u) {}
+#if CV_WIDE && CV_TRUST && defined(GV_HAS_FIT)
+                else if (CV_MV_BACKED && cv_mv_bad < 14u && ++cv_mv_bkrun % 3u) {}   /* 45 in a row, not 15 */
+#endif
                 else if (++cv_mv_bad == 15u) {
                     cv_mv_bad = 0;
                     if (!srep) {

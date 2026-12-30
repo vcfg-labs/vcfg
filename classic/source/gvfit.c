@@ -18,6 +18,9 @@
 #define GVF_SLOPE_TOL_Y .35f   // y slope tolerance when x matches and the y line is weaker
 #define GVF_FIT_R2    .90f     // both axes for a 'fit' decode
 #define GVF_FIT_BIT   31u
+#define GVF_BACK_R2   .90f     // gvfit_backs 2: both axes
+#define GVF_BACK_PTS  200u
+#define GVF_BACK_TOL  .08f
 // a free 'fit' decode (fitted numbers when no named decode is near): off. Its intercept b shifts every pixel, a scale
 // error passes the 0.75 canvas check, and a trusted one goes to gvcache (review R-GC1); only the named decodes snap
 #ifndef GVF_FREE_FIT
@@ -265,8 +268,8 @@ int gvfit_add(gvfit_t *f, const float *st, gvw_dec_t *out)
     f->n[fr] = (uint8_t)k;
     f->head = (f->head + 1u) % GVF_FR;
     if (f->stored < GVF_FR) f->stored++;
+    int d = evaluate(f);   // also behind a decision: gvfit_backs
     if (f->decided) return 0;
-    int d = evaluate(f);
     if (d >= 0 && d == f->last) f->stable++;
     else f->stable = d >= 0 ? 1 : 0;
     f->last = d;
@@ -274,6 +277,25 @@ int gvfit_add(gvfit_t *f, const float *st, gvw_dec_t *out)
     f->decided = 1;
     if (out) *out = d == GVF_NH ? f->fit : f->h[d];
     return 1;
+}
+
+int gvfit_backs(const gvfit_t *f, const gvw_dec_t *d)
+{
+    if (!f->detx || !f->dety || f->nin[0] < GVF_MIN_PTS || f->nin[1] < GVF_MIN_PTS) return 0;
+    if (!match1(f->a[0], f->b[0], f->mr[0], d->ax, d->bx, GVF_SLOPE_TOL) || !match1(f->a[1], f->b[1], f->mr[1], d->ay, d->by, GVF_SLOPE_TOL)) return 0;
+    if (f->r2[0] < GVF_BACK_R2 || f->r2[1] < GVF_BACK_R2 || f->npts < GVF_BACK_PTS || f->nin[0] * 10u < f->npts * 6u || f->nin[1] * 10u < f->npts * 6u) return 1;
+    return match1(f->a[0], f->b[0], f->mr[0], d->ax, d->bx, GVF_BACK_TOL) && match1(f->a[1], f->b[1], f->mr[1], d->ay, d->by, GVF_BACK_TOL) ? 2 : 1;
+}
+
+int gvfit_return(gvfit_t *f, gvw_dec_t *out)
+{
+    for (int i = 0; i < f->nh; i++) {
+        if (!(f->excl & (1u << i)) || (f->spent & (1u << i)) || gvfit_backs(f, &f->h[i]) < 2) continue;
+        f->excl &= ~(1u << i);
+        *out = f->h[i];
+        return 1;
+    }
+    return 0;
 }
 
 int gvfit_same(const gvw_dec_t *a, const gvw_dec_t *b)
@@ -289,7 +311,8 @@ int gvfit_same(const gvw_dec_t *a, const gvw_dec_t *b)
 void gvfit_exclude(gvfit_t *f, const gvw_dec_t *d)
 {
     int hit = 0;
-    for (int i = 0; i < f->nh; i++) if (gvfit_same(&f->h[i], d)) { f->excl |= 1u << i; hit = 1; }
+    const uint32_t spent = gvfit_backs(f, d) ? ~0u : 0u;
+    for (int i = 0; i < f->nh; i++) if (gvfit_same(&f->h[i], d)) { f->excl |= 1u << i; f->spent |= spent & (1u << i); hit = 1; }
     if (!hit && !strcmp(d->name, "fit")) f->excl |= 1u << GVF_FIT_BIT;
     f->decided = 0; f->last = -1; f->stable = 0;
 }
