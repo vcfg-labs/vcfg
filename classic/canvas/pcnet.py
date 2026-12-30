@@ -503,7 +503,8 @@ def va_pixel(k, s, px, py, scale):
     fx, fy = k.fs(sx, k.cf(x0)), k.fs(sy, k.cf(y0))
     x1, y1 = k.clip(k.op('add', x0, 1), 0, QW - 1), k.clip(k.op('add', y0, 1), 0, QH - 1)
     x0, y0 = k.clip(x0, 0, QW - 1), k.clip(y0, 0, QH - 1)
-    v = [_vprev(k, s, k.op('add', k.op('mul', yy, QW), xx), scale) for yy, xx in ((y0, x0), (y0, x1), (y1, x0), (y1, x1))]
+    del x1, scale
+    v = _vprev_rows(k, s, x0, y0, y1)
     gx, gy = k.fs(f(1), fx), k.fs(f(1), fy)
     for c in range(2):
         out.append(k.fa(k.fm(gy, k.fa(k.fm(gx, v[0][c]), k.fm(fx, v[1][c]))),
@@ -564,6 +565,28 @@ def _vprev(k, s, cell, scale):
     b = k.op('shl', cell, 2)
     del scale                      # pc_vcopy stored the cleaned, scaled (gv_wide: decoded) vector
     return _ldh(k, d, b), _ldh(k, d, k.op('add', b, 2))
+
+
+def _vprev_rows(k, s, x0, y0, y1):
+    """vprev at (y0, x0), (y0, x1), (y1, x0), (y1, x1) for the bilinear taps, x1 = min(x0 + 1, QW - 1), x0 clamped to
+    the grid: one 64-bit load per row of the cell pair (min(x0, QW - 2), + 1) instead of a load per cell and half. On
+    the last column (x0 == x1 == QW - 1) both taps take the high cell of the pair, so every tap equals the per-cell load."""
+    d = _vdesc(k, s, 'vprev')
+    xb = k.v(f'call i32 @llvm.smin.i32(i32 {x0},i32 {QW - 2})')
+    edge = k.compare('sgt', x0, QW - 2)
+
+    def half(w, sh):
+        h = k.cast('trunc', k.op('lshr', w, sh) if sh else w, 'i32', 'i16')
+        return k.cast('fpext', k.cast('bitcast', h, 'i16', 'half'), 'half', 'float')
+
+    v = []
+    for yy in (y0, y1):
+        b = k.op('shl', k.op('add', k.op('mul', yy, QW), xb), 2)
+        w = k.v(f'call <2 x i32> @llvm.amdgcn.raw.buffer.load.v2i32(<4 x i32> {d},i32 {b},i32 0,i32 0)')
+        lo, hi = (k.v(f'extractelement <2 x i32> {w},i32 {j}') for j in (0, 1))
+        lo = k.sel(edge, hi, lo, 'i32')
+        v += [(half(lo, 0), half(lo, 16)), (half(hi, 0), half(hi, 16))]
+    return v
 
 
 def _cell(k, x, y, dx, dy, w=QW, h=QH):
@@ -813,7 +836,8 @@ def _va_pixel32(k, s, px, py, scale):
     fx, fy = k.fs(sx, k.cf(x0)), k.fs(sy, k.cf(y0))
     x1, y1 = k.clip(k.op('add', x0, 1), 0, QW - 1), k.clip(k.op('add', y0, 1), 0, QH - 1)
     x0, y0 = k.clip(x0, 0, QW - 1), k.clip(y0, 0, QH - 1)
-    v = [_vprev32(k, s, k.op('add', k.op('mul', yy, QW), xx), scale) for yy, xx in ((y0, x0), (y0, x1), (y1, x0), (y1, x1))]
+    del x1, scale
+    v = _vprev_rows(k, s, x0, y0, y1)
     gx, gy = k.fs(f(1), fx), k.fs(f(1), fy)
     return [k.fa(k.fm(gy, k.fa(k.fm(gx, v[0][c]), k.fm(fx, v[1][c]))),
                  k.fm(fy, k.fa(k.fm(gx, v[2][c]), k.fm(fx, v[3][c])))) for c in range(2)]
@@ -1652,6 +1676,9 @@ def pc_out(k, s):
     cell_at = lambda qx, qy: (k.op('lshr', _near(k, qx, FW), 2), k.op('lshr', _near(k, qy, FH), 2))  # noqa: E731
     shA = k.fm(shA, subfix_still(k, *cell_at(b1x, b1y), gone=True))
     shB = k.fm(shB, subfix_still(k, *cell_at(q1x, q1y)))
+    # no still overlay under either source: nothing can be dropped (run_sfc needs max(shA, shB) > 0), skip the fetches
+    k.e(f'  br i1 {k.compare("ogt", _sf_max(k, shA, shB), f(0), "float")},label %sf_pc_still,label %sf_pc_done')
+    k.e('sf_pc_still:')
     c_a1 = _rgb(k, 'a', b1x, b1y)
     c_b1 = _rgb(k, 'b', q1x, q1y)
     dab_pc = _sf_mad3(k, c_a1, c_b1)
@@ -1703,8 +1730,9 @@ def pc_out(k, s):
     k.e('  br label %sf_pc_done')
     k.e('sf_pc_done:')
     for n_k in STREAM:
-        wn[n_k] = k.v(f'phi float [{wn[n_k]},%{sf_in_lbl}],[{wn[n_k]},%sf_pc],[{wn_sf[n_k]},%sf_pc_conf]')
-    tot = k.v(f'phi float [{tot},%{sf_in_lbl}],[{tot},%sf_pc],[{tot_sf},%sf_pc_conf]')
+        wn[n_k] = k.v(f'phi float [{wn[n_k]},%{sf_in_lbl}],[{wn[n_k]},%sf_pc],[{wn[n_k]},%sf_pc_still],'
+                      f'[{wn_sf[n_k]},%sf_pc_conf]')
+    tot = k.v(f'phi float [{tot},%{sf_in_lbl}],[{tot},%sf_pc],[{tot},%sf_pc_still],[{tot_sf},%sf_pc_conf]')
 
     a0_tmp = {}
     d0_st = {}
@@ -1744,7 +1772,7 @@ def pc_out(k, s):
     rgb_d, d_lbl = subfix_dest_core(k, s, u, v, k.channel(cf, 0), k.channel(cf, 1), au_d, av_d, bu_d, bv_d,
                                     rgb, d0_st['v'], b0['c'], sf_mov, 'sf_pc_dest', '_pc', has_box4=False,
                                     still=lambda: subfix_still(k, k.op('lshr', x, 2), k.op('lshr', y, 2)),
-                                    rgb_fn=lambda side, su, sv: _rgb_uv(k, side, su, sv))
+                                    gate_still=True, rgb_fn=lambda side, su, sv: _rgb_uv(k, side, su, sv))
     k.e('  br label %sf_pc_dest_done')
     k.e('sf_pc_dest_done:')
     rgb = [k.v(f'phi float [{rgb[c]},%sf_pc_done],[{rgb_d[c]},%{d_lbl}]') for c in range(3)]

@@ -1804,14 +1804,19 @@ def subfix_lean_dest_core(k,x,y,rgb,nt_q,label_in,tag=''):
     out=[k.v(f'phi float [{rgb[c]},%{label_in}],[{locked[c]},%sf_lcore{tag}]') for c in range(3)]
     return out,f'sf_lcore_done{tag}'
 
-def subfix_dest_core(k,s,u,v,cf0,cf1,au,av,bu,bv,rgb,d0,b0,moving,label_in,tag='',*,has_box4=True,rgb_fn=None,a0=None,still=None):
+def subfix_dest_core(k,s,u,v,cf0,cf1,au,av,bu,bv,rgb,d0,b0,moving,label_in,tag='',*,has_box4=True,rgb_fn=None,a0=None,still=None,gate_still=False):
     """Generalized destination steady core lock (bit 8 subfix), guarded by high-frequency local contrast
     (hf_p), min(df_a,df_b) flow continuity (0 thin-pole FG holes), and opposite-slope symmetric-crossing
     rejection (da_y*db_y >= -1e-4 & da_x*db_x >= -1e-4) so moving periodic planks never crack.
     has_box4=False avoids aliased b4 in pc_out & c2_out via 2-tap +-2px low-pass of b.
-    still(): subfix_still of the cell of p."""
+    still(): subfix_still of the cell of p. gate_still: read it before the core and run the core only where it is > 0
+    (w_core is 0 there anyway, so the colour stays rgb)."""
     dm=_sf_mad3(k,b0,rgb)
     run_c=k.op('and',k.compare('olt',d0,f(.045),'float'),k.compare('ogt',dm,f(.028),'float'),'i1')
+    if still is not None and gate_still:
+        st=still()
+        still=lambda:st  # noqa: E731
+        run_c=k.op('and',run_c,k.compare('ogt',st,f(0),'float'),'i1')
     k.e(f'  br i1 {run_c},label %sf_core{tag},label %sf_core_done{tag}')
     k.e(f'sf_core{tag}:')
     def _srgb(side,su,sv):
