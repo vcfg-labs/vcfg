@@ -319,10 +319,10 @@ static const struct { const char *name; const uint32_t *code; uint32_t bytes, r1
     { "screen_gather", cv_screen_gather, 3072u, 0x002c0249u, 0x00000184u, 32400u, 1u, 161024u },
     { "retain_b", cv_retain_b, 256u, 0x002c0081u, 0x00000184u, 32400u, 1u, 164096u },
     { "gmv_clear", cv_gmv_clear, 256u, 0x002c0080u, 0x00000184u, 2025u, 1u, 164352u },
-    { "gmv_splat", cv_gmv_splat, 1792u, 0x002c0205u, 0x00000184u, 2025u, 1u, 164608u },
-    { "gmv_resolve", cv_gmv_resolve, 6144u, 0x002c030eu, 0x00000184u, 2025u, 1u, 166400u },
+    { "gmv_splat", cv_gmv_splat, 1536u, 0x002c0204u, 0x00000184u, 2025u, 1u, 164608u },
+    { "gmv_resolve", cv_gmv_resolve, 6400u, 0x002c02ceu, 0x00000184u, 2025u, 1u, 166144u },
     { "gmv_post", cv_gmv_post, 256u, 0x002c0080u, 0x00000184u, 2025u, 1u, 172544u },
-    { "gmv_gather", cv_gmv_gather, 7424u, 0x002c030du, 0x00000184u, 32400u, 1u, 172800u },
+    { "gmv_gather", cv_gmv_gather, 7424u, 0x002c030fu, 0x00000184u, 32400u, 1u, 172800u },
     { "pc_cell", cv_pc_cell, 2048u, 0x002c0105u, 0x00010184u, 8100u, 1u, 180224u },
     { "pc_splat", cv_pc_splat, 768u, 0x002c00c1u, 0x00000184u, 2025u, 1u, 182272u },
     { "pc_resolve", cv_pc_resolve, 1024u, 0x002c00c2u, 0x00000184u, 2025u, 1u, 183040u },
@@ -387,7 +387,7 @@ static const struct { const char *name; const uint32_t *code; uint32_t bytes, r1
 #define CV_GWIDE 2896u
 #define CV_W_COUNT 1u
 static const struct { const char *name; const uint32_t *code; uint32_t bytes, r1, r2, gx, gy, offset, of; } cv_passw[] = {
-    { "gmv_splat_w", cv_gmv_splat_w, 1792u, 0x002c0204u, 0x00000184u, 2025u, 1u, 290048u, 90u },
+    { "gmv_splat_w", cv_gmv_splat_w, 1792u, 0x002c0244u, 0x00000184u, 2025u, 1u, 290048u, 90u },
 };
 #define CV_PCL_SCRATCH_BYTES 9371648u
 #define CV_PCL_RESET_OFFSET 0u

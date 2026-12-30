@@ -1391,7 +1391,7 @@ def inside_picture(k,s,*uv):
     hi=[k.fs(f(1),p) for p in lo]
     return [_sf_min(k,_sf_max(k,p,lo[i&1]),hi[i&1]) for i,p in enumerate(uv)]
 
-def cell_pick(k,x,y,u,v,cell,d,mask,label,s=None):
+def cell_pick(k,x,y,u,v,cell,d,mask,label):
     """mv mode: flow + mask of the pixel from ONE quarter cell instead of the bilinear mix of the 4 around it.
     cell 1: the cell of the 4 whose own flow explains the pixel best (min sum |A(x + 4 dA) - B(x + 4 dB)|), only where
     the 4 flows differ by more than 1 display px (elsewhere the bilinear value is kept); cell 2: the nearest cell."""
@@ -1431,7 +1431,6 @@ def cell_pick(k,x,y,u,v,cell,d,mask,label,s=None):
     best=None
     for fl,m in cells:
         at=[k.fa(u,k.fm(fl[0],f(1/QW))),k.fa(v,k.fm(fl[1],f(1/QH))),k.fa(u,k.fm(fl[2],f(1/QW))),k.fa(v,k.fm(fl[3],f(1/QH)))]
-        if s is not None:at=inside_picture(k,s,*at)
         a=k.tex('a',at[0],at[1],True,7)
         b=k.tex('b',at[2],at[3],True,7)
         cost=k.fa(k.fa(k.fn('fabs',k.fs(k.channel(a,0),k.channel(b,0))),k.fn('fabs',k.fs(k.channel(a,1),k.channel(b,1)))),
@@ -1915,7 +1914,7 @@ def gather(k,s,post=None):
             c2=k.v(f'phi float [{c2_old},%infer],[{c2_new},%gfix_dst]')
             support=k.vec([ch[0],c1,c2,ch[3]])
             infer_label='gfix_dst_done'
-        d,mask,infer_label=cell_pick(k,x,y,u,v,cell,d,mask,infer_label,s)
+        d,mask,infer_label=cell_pick(k,x,y,u,v,cell,d,mask,infer_label)
     if s['edge_history']:
         def maximum(a,b):
             return k.v(f'call float @llvm.maxnum.f32(float {a},float {b})')
