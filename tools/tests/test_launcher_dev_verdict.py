@@ -144,6 +144,40 @@ RETRY_STUBS = r'''
 #include <stdio.h>
 #include <string.h>
 #include <stdlib.h>
+#ifdef _WIN32
+#include <io.h>
+#include <stdint.h>
+struct dirent { char d_name[260]; };
+typedef struct { intptr_t h; struct _finddata_t fd; int first; struct dirent ent; } DIR;
+static DIR *opendir(const char *path)
+{
+    char pat[1024];
+    snprintf(pat, sizeof(pat), "%s/*", path);
+    DIR *d = (DIR *)calloc(1, sizeof(DIR));
+    if (!d) return NULL;
+    d->h = _findfirst(pat, &d->fd);
+    if (d->h == -1) { free(d); return NULL; }
+    d->first = 1;
+    return d;
+}
+static struct dirent *readdir(DIR *d)
+{
+    if (!d) return NULL;
+    if (d->first) d->first = 0;
+    else if (_findnext(d->h, &d->fd) != 0) return NULL;
+    snprintf(d->ent.d_name, sizeof(d->ent.d_name), "%s", d->fd.name);
+    return &d->ent;
+}
+static int closedir(DIR *d)
+{
+    if (!d) return -1;
+    _findclose(d->h);
+    free(d);
+    return 0;
+}
+#else
+#include <dirent.h>
+#endif
 #include "checkup.h"
 typedef struct { char id[12]; struct { int has_crash, safe_state; } dev; } Game;
 #define VCFG_VERSION "dev"
@@ -164,6 +198,7 @@ static unsigned char *read_all(const char *p, size_t *n)
 }
 static int write_all(const char *p, const void *d, size_t n) { FILE *f = fopen(p, "wb"); if (!f) return -1; fwrite(d, 1, n, f); fclose(f); return 0; }
 @BODY@
+@X int paused(const char *id) { return (int)game_paused(id, 0); }
 @X int gave_up(const char *id) { return game_paused(id, 0) != 0; }
 @X void run_retry(const char *id, int *turned_off, int *refreshed)
 {
@@ -189,7 +224,7 @@ class TestRetryAction(unittest.TestCase):
         parts = []
         for head in (r"static int ini_int\(", r"static int say_off\(App \*a\)\n", r"static const char \*const k_note\[\]", r"enum \{ NOTE_ADAPT",
                      r"static int size_refused\(const char \*rec, const char \*id\)\n", r"static int size_crashes\(",   # with size_ask_again behind it
-                     r"static int note_gave_up\(int i, const char \*id, char \*path, size_t cap\)\n", r"static int has_note\(", r"static int strike_off\(", r"static int crash_hold\(", r"static unsigned game_paused\("):
+                     r"static int note_gave_up\(int i, const char \*id, char \*path, size_t cap\)\n", r"static int has_note\(", r"static int strike_off\(", r"static int crash_hold\(", r"static int vectors_ask_again\(", r"static const char \*const k_lost\[\]", r"static unsigned game_paused\("):
             p = re.search(head + (r"[^\n]*\n" if "k_note" in head or "NOTE_" in head else r".*?\n\}\n"), src, re.S)
             assert p, head + " not found"
             parts.append(p.group(0))
@@ -237,6 +272,45 @@ class TestRetryAction(unittest.TestCase):
             self.assertFalse((self.cfg / n.replace("<id>", self.ID)).exists(), n)
         for n in kept:
             self.assertTrue((self.cfg / n.replace("<id>", self.ID)).exists(), n)
+
+    def test_a_way_to_memory_closed_by_a_crash_is_shown_and_retried(self) -> None:
+        # until 2026-12-29 neither CHECK-UP nor RETRY knew these marks: the picture in the title's memory stayed off for the whole version
+        for name in ("tailscan", "spare", "spare_swap", "borrow"):
+            f = self.cfg / f"{name}-{self.ID}.lost"
+            f.write_text("a session with it crashed v=0.0-other\n")
+            self.assertEqual(self.lib.paused(self.ID.encode()), 0, name)
+            f.write_text("a session with it crashed v=dev\n")
+            self.assertEqual(self.lib.paused(self.ID.encode()), 16, name)   # CUP_PART
+            self.run_retry()
+            self.assertFalse(f.exists(), name)
+            self.assertEqual(self.lib.paused(self.ID.encode()), 0, name)
+
+    def test_retry_searches_for_vectors_again(self) -> None:
+        # "none 2": two starts of this version searched to the end. What was found stays, and the plugin's stamp stays the last line
+        head = f"gvcache 2\ntitle {self.ID}\nver 01.00\nfails 0\n"
+        z = "z 08a2710000 fmt 3 num 7 w 1920 h 1080 pitch 2048 alloch 1152 tile 0 zrev 1\n"
+        end = "scene 1280\nsearch dev 5\n"
+        for name in (f"gvcache-{self.ID}.txt", f"gvcache-{self.ID}-full.txt", f"gvcache-{self.ID}-1280.txt"):
+            (self.cfg / name).write_bytes((head + z + "vfails 2\nvfttl 3\nnone 2\nban 08c5120000 3\n" + end).encode())
+        other = self.cfg / "gvcache-CUSA00001.txt"
+        other.write_bytes((head + "none 2\n" + end).encode())
+        found = self.cfg / f"gvcache-{self.ID}-1920.txt"
+        found.write_bytes((head + z + end).encode())
+        self.run_retry()
+        for name in (f"gvcache-{self.ID}.txt", f"gvcache-{self.ID}-full.txt", f"gvcache-{self.ID}-1280.txt"):
+            self.assertEqual((self.cfg / name).read_bytes().decode(), head + z + "ban 08c5120000 3\n" + end, name)
+        self.assertIn(b"none 2", other.read_bytes())
+        self.assertEqual(found.read_bytes().decode(), head + z + end)
+
+    def test_retry_knows_every_mark_of_the_plugin(self) -> None:
+        # a new part of the plugin that can give up in a game has to be told to the app too
+        marks = set()
+        for p in (SRC.parents[1] / "classic" / "source").glob("*.[ch]"):
+            marks |= set(re.findall(r'"/([a-z0-9_]+-%s\.(?:lost|strike|nopool|refused|low|auto|miss|state))\b', p.read_text(encoding="utf-8", errors="replace")))
+        self.assertGreater(len(marks), 12)
+        src = (SRC / "main.c").read_text(encoding="utf-8")
+        known = set(re.findall(r'"([a-z0-9_]+-%s[^"]*)"', src[src.index("*const k_lost[]"):src.index("#define LOST_N")] + self.body))
+        self.assertEqual(sorted(marks - known), [])
 
     def test_a_refused_render_size_can_be_retried(self) -> None:
         # the place works, a start at this size failed: "not at this size, choose another one", and nothing brought it back (review of 2026-12-25)

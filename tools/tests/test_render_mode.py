@@ -175,6 +175,7 @@ static const char *gv_appver(void) { return g_app; }
 static uint32_t g_tw, g_th, g_td;
 static uint32_t g_scene_w, g_scene_h;   /* another target of the same frame */
 #define PM4RT_TSONLY 0x1000u
+static int sr_size(uint32_t w, uint32_t h) { (void)w; (void)h; return 0; }   /* scene_rect.h: no rectangle */
 typedef struct { uint32_t w, h, draws, flags, zdraws; } pm4_rt_t;
 static uint32_t g_tz, g_sz;             /* depth tested draws of the two */
 typedef struct { pm4_rt_t rt[64]; uint32_t nrt, draws; } pm4_frame_t;
@@ -1582,6 +1583,10 @@ for ok, what in (
     (MAIN.count("opt_menu_add_render(vis, nvis, os.rm)") == MAIN.count("nvis = opt_menu_rows_cv(") == 4, "the row is drawn and counted the same way"),
     ("if (g_rs_cmd.mode == 2) attr = rs_scanout_note(attr, &rs_attr);" in MAIN, "1440x810 is a size of a tag start too: only that start may change it"),
     ("} else if (RM_TRYING) {" in read("debug_hooks.h"), "a crash on trial adapts nothing"),
+    (read("debug_hooks.h").count("        sceKernelUnlink(LOG_DIR \"/hz_try\");") == 2 and all(re.search(w + r"_TRYING\) \{\n        sceKernelUnlink\(LOG_DIR \"/hz_try\"\);", read("debug_hooks.h")) for w in ("RM", "UA")),
+     "a crash on trial takes no output rate from the game"),
+    ("int ss_early = (RM_TRYING || __atomic_load_n(&g_late60_active" in MAIN and "&& !RM_TRYING &&\n            strcmp(why, \"FLIP COUNT\") != 0" in MAIN,
+     "a refusal at a size on trial leaves the reserve and the pool for the next start"),
     ("    rm_answer(rn, attr);\n" in MAIN[MAIN.index("ml_make_room(\"VideoOut refused the game's buffers\");"):][:260], "a size VideoOut does not take is marked in the game's own registration"),
     ("int32_t rd = vo_register_raw(handle, startIndex, addresses, bufferNum, attr);" in MAIN and "                rm_answer(rd, attr);\n" in MAIN, "the deferred registration: the retry with the exact rows, and the mark"),
     ("        rm_answer(r0, attr);\n        s_slot0_extended = 0;\n" in MAIN, "the game's later buffers: the mark"),

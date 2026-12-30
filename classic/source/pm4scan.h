@@ -56,6 +56,8 @@
 #define CB_CLEAR0 11
 #define CB_CLEAR1 12
 // ---- SH register indices: (byte address - 0xB000) / 4 ----
+#define SH_PGM_LO_PS            0x008
+#define SH_PGM_HI_PS            0x009
 #define SH_USER_DATA_PS_0       0x00C
 #define SH_USER_DATA_VS_0       0x04C
 #define SH_COMPUTE_NUM_THREAD_X 0x207
@@ -118,6 +120,8 @@ typedef struct {
     uint32_t decomp;            // depth probe: decompress / copy draws over it (see PM4RT_DECOMP)
     uint32_t wdraws, wzdraws;   // real CB/DB draws (without the T#-only placeholders, see PM4RT_TSONLY)
     uint32_t samp_last;         // the last draw / dispatch index (samp_draw numbering) that bound it as a texture (0 none)
+    uint32_t vote;              // draws of the size w x h (rt_area)
+    uint32_t vote2; uint16_t w2, h2;   // ... and how far the size w2 x h2 leads among all the others
 } pm4_rt_t;
 
 // what the frame tracker found for the tracked target in one submit call
@@ -216,6 +220,20 @@ typedef struct {
     uint32_t ev, ev_d, hits;    // first event (draws + dispatches), draws before it, events with this velocity / history
 } pm4_taa_t;
 
+// ---- velocity in a four-channel target (scan_heavy; v4_on, set by gv.c together with taa_on) ----
+// 16_16_16_16 FLOAT is the usual format of colour, so the format says nothing (taa_class: TAA_COLOR) and the frame has to:
+// the target is one of three or more colour targets a depth-tested draw writes (a G-buffer), and ONE full-screen event (a
+// dispatch, or a draw of 1..2 colour targets without depth) binds it next to a depth texture of its size and two textures
+// of one format and size, not smaller than it, that no draw of the frame wrote (the history the event reads and the one it writes). An event
+// that binds a two-channel velocity is the detector's above, one that binds two such G-buffer targets names neither. As
+// with every candidate this only says what goes to the canvas check; the check decides.
+#define PM4_V4_RT      16u    // four-channel FLOAT targets of G-buffer draws
+#define PM4_V4_WR      160u   // targets any draw or DMA wrote (more: nothing is claimed)
+#define PM4_MAX_V4     4u
+#define PM4_V4_DRAWS   16u    // G-buffer draws that must have written the target
+typedef struct { uint64_t base; uint32_t draws; } pm4_v4_rt_t;
+typedef struct { uint64_t base, size; uint32_t kind, last; } pm4_wr_t;   // kind: format | number type << 8 | depth << 16, ~0u DMA; last: the last draw
+
 #define PM4_MAX_ZOP    32u
 #define PM4_MAX_CSCOPY 16u
 typedef struct { uint64_t base; uint32_t pitch, fmt, ndec; uint8_t has_c, end_c; } pm4_zop_t;
@@ -226,6 +244,39 @@ typedef struct {
     uint32_t t_tile, t_dfmt, t_nfmt, t_w, t_h, t_pitch, t6;
 } pm4_pro_disp_t;
 
+typedef struct {
+    uint64_t base, size; pm4_desc_t d; uint32_t w, h, slot, ncol, cb_pitch, cb_slice;
+    uint32_t draws, last, entry, dw;             // draws that wrote it, the last of them (f->draws), the list and the dword of the first
+    uint64_t by, by_size; uint32_t by_kind, by_w, by_h, by_draw;   // the first write into its memory behind `last`: fmt | num << 8 | depth << 16, ~0 a DMA
+    uint32_t rd_ps, rd_cs, rd_last;              // passes over the screen and dispatches that bind it, the draw count at the last one
+    uint64_t cs; uint32_t cs_draw;               // the first dispatch behind `last` that binds another texture in its memory (it may write it)
+    uint64_t pc;                                 // the pixel shader that says so
+    uint32_t sq;                                 // a velocity of roots and signs in 2_10_10_10 UNORM (pm4_sq_shader): PM4_SQ_*, 0 = none of that kind
+} pm4_uv_t;
+#define PM4_MAX_UVF 8u
+#define PM4_MAX_UVQ 2u
+// Such a target is colour, normals or HDR to everybody who looks at its format. What it holds is said by the pixel shader of the pass that fills it:
+// the roots of two values, and an alpha that is put together from 1/3 and 2/3, the two signs. n dwords of its code -> which channels hold x and y:
+// where the shader exports the constant 1.0 tells. PM4_SQ_YZ also where that is not seen
+enum { PM4_SQ_NO, PM4_SQ_YZ, PM4_SQ_XY };
+#define PM4_SQ_DW   256u          // so much of the code is read
+#define PM4_SQ_TRY  8u            // so many shaders of a frame are looked at
+uint32_t pm4_sq_shader(const uint32_t *w, uint32_t n);
+// ---- draws that put a picture on a target of the size of the scan-out (scene_rect.h) ----
+#define PM4_MAX_BLIT  24u
+#define PM4_BLIT_VERTS 6u     // a picture is put up by a triangle or a quad; more in one draw are letters and icons
+#define PM4_BLIT_LOOK 96u     // so many of a frame are looked at: the scene comes in front of the HUD
+typedef struct {
+    int32_t x, y, w, h;                          // viewport
+    uint32_t sx, sy, scissor, verts, draw, disp; // the scissor's far corner, whether it is on; vertices or indices, 0 = not known; a display buffer
+    uint64_t base, tex; uint32_t tex_w, tex_h;   // the target; the largest texture it samples, or the one of the size of the scene
+    uint32_t scene;                              // ... which it is
+} pm4_blit_t;
+// what gv.c calls such a target instead of by its address, which is another one in the next frame: no address of a game is that high
+#define UV_NAME(slot, num) (0xE0000000000ull | (uint64_t)(num) << 12 | (uint64_t)(slot) << 8)
+// the same for a FLOAT one (num 7), 16_16 or 16_16_16_16: the integer ones are all 16_16, and their names are in the records of players
+#define UV_NAMEF(slot, num, fmt) (UV_NAME(slot, num) | (uint64_t)((fmt) == 5u ? 0u : (fmt)) << 16)
+static inline int uv_is(uint64_t a) { return a >> 20 == 0xE00000u; }
 typedef struct {
     // ---- configuration (set before pm4_frame_begin) ----
     uint32_t mode;              // PM4_FULL | PM4_TRACK
@@ -356,6 +407,24 @@ typedef struct {
     uint32_t ntaa_src, taa_tbl_miss; uint64_t taa_src[4][2];
     pm4_taa_tex_t taa_ev[PM4_TAA_EVT];
     pm4_taa_t taa[PM4_MAX_TAA];
+    // four-channel velocity (above). The pieces of one scan hand these on (pm4_v4_carry), so an event is judged against
+    // every draw walked before it, also those of an earlier piece
+    uint32_t v4_on, v4_nrt, v4_nwr, v4_wr_over, nv4;
+    pm4_v4_rt_t v4_rt[PM4_V4_RT]; pm4_wr_t v4_wr[PM4_V4_WR]; pm4_taa_t v4[PM4_MAX_V4];
+    uint32_t v4_cur[9], v4_ncur;   // the entries of v4_wr bound now
+    // ---- light walk (scan_heavy; pm4_resume_t.light): the whole frame, but descriptor tables only of dispatches and of
+    // draws of 1..2 colour targets without depth, the events a velocity is read by. It resumes by the place in the chain of
+    // linked buffers: rs_lpos / rs_ltot = dwords from the start of each level's list / of the whole list at the stop point.
+    // An engine that cuts its list anew each frame moves the cuts, not the packets, so the place holds, buffer numbers do not
+    // A later piece starts a little before the place with the registers of the place itself: until it is there (lt_until,
+    // in f->dwords) only what was bound in this piece counts (lt_set: bits 0..7 colour slots, then LT_SET_*)
+    uint32_t lt_until, lt_set;
+    uint64_t lt_t0; uint32_t lt_us, lt_out, lt_n;   // a look along the list: since when, how long it may take, 1 = it took too long
+    uint32_t light, stop_pos[PM4_MAX_DEPTH + 1], stop_tot[PM4_MAX_DEPTH + 1], rs_lpos[PM4_MAX_DEPTH + 1], rs_ltot[PM4_MAX_DEPTH + 1];
+    // 16_16 UINT / SINT targets of draws with depth and two or more colour targets (uv_on, with PM4_SIZES only: one frame, one walk). What else
+    // the frame does with their memory behind their last draw. And 16_16 FLOAT, 16_16_16_16 FLOAT with three or more: PM4_MAX_UVF of them, nuvf
+    uint32_t uv_on, nuv, nuvf, nuvq, sq_n; uint64_t sq_pc; pm4_uv_t uv[4u + PM4_MAX_UVF + PM4_MAX_UVQ];   // nuvq: of pm4_sq_shader; a draw with depth into colour 0 alone
+    uint32_t pic_w, pic_h, nblit, blit_all, blit_cur, draw_n; pm4_blit_t blit[PM4_MAX_BLIT];   // pic_w 0: not asked for (PM4_SIZES only)
     uint32_t own_drawn, own_read, own_cs, own_seen;   // bit i: the frame drew into own[i]; a draw bound it as a texture before that,
                                 // i.e. an older picture; a compute shader bound it, to read or to write; anything bound it
     pm4_pro_disp_t pro_disp;    // read-only snapshot of game CB/T# targeting PM4RT_DISPLAY (logged on Pro only)
@@ -369,6 +438,25 @@ static inline uint32_t pm4_own_old(const pm4_frame_t *f)
     return f->own_read | (f->own_drawn ? c & ~f->own_drawn : c & (c - 1u) ? c : 0u);
 }
 void pm4_frame_begin(pm4_frame_t *f);
+// ---- velocity in a target that moves (velfind.h) ----
+// Where a frame's lists set colour slot `slot` to a target of this format, pitch and size: packets are hopped over, nothing is decoded, no
+// state is kept but the slot's own five registers. The caller sets the key, reg_n = 0 at the start of a frame, and hands it one list after another.
+// slot PM4_FIND_Z: the depth target, by the format of DB_Z_INFO and DB_DEPTH_SIZE (pitch).
+// A list may be a chain of small buffers, 249000 dwords in 177 of them (CUSA10249), and one that is gone over from its front takes longer than there
+// is time. So `skip` dwords of it are left out: the last packet of a buffer is the one that leads to the next, and nothing else of it has to be read
+#define PM4_FIND_Z 8u
+typedef struct {
+    uint32_t slot, fmt, num, pitch, slice;       // key: CB_COLOR_PITCH / _SLICE as the game sets them
+    int (*readable)(const void *p, size_t n, void *user);
+    uint64_t (*clock)(void *user); void *user; uint64_t until;   // 0: no limit
+    uint32_t reg[8], have;                       // the slot's registers of this frame
+    uint64_t base; uint32_t dw, late;            // found: the address; dwords gone over in this frame; out of time
+    uint32_t tile1;                              // key: tile mode + 1, 0 = any. A display buffer may have the format, pitch and size of a target of the scene
+    uint64_t pc;                                 // key: the pixel shader of the draw, 0 = the registers alone tell. Then the draw is the hit, not the write of the slot
+    uint32_t ps[2];                              // SPI_SHADER_PGM_LO / _HI_PS, bits 8 and 9 of `have`
+    uint32_t skip, stop, at;                     // of the next list: dwords to leave out, to stop at (0 = its end); where it was found or the time was up
+} pm4_find_t;
+int pm4_find_cb(pm4_find_t *k, const uint32_t *dcb, uint32_t ndw);   // 1 = found, 0 = not in this list
 // start of one sceGnmSubmit* call (the tracker's entry indices are per call)
 void pm4_call_begin(pm4_frame_t *f);
 // walk one top-level entry (entry = its index in the current call). Returns PM4_OK or an abort code; after an
@@ -427,6 +515,8 @@ typedef struct {
     uint32_t jiboff, jibsz;           // ... inside its first-level IB (0 = top level)
     uint32_t jd_stk, jch[PM4_MAX_DEPTH + 1], jdoff_s[PM4_MAX_DEPTH + 1], jdsz_s[PM4_MAX_DEPTH + 1];
     uint32_t jdhdr[PM4_MAX_DEPTH + 1]; uint64_t jdbase[PM4_MAX_DEPTH + 1];
+    uint32_t light;                   // the scan is a light walk (set by the caller while no scan is active)
+    uint32_t lpos[PM4_MAX_DEPTH + 1], ltot[PM4_MAX_DEPTH + 1];   // its stop point, see pm4_frame_t.rs_lpos
     uint32_t stuck_same;              // jump pieces that ended at the same stop point (no progress)
     uint32_t jumps, nojump;           // pieces that jumped / could not find a packet start (ended OTHER)
     uint32_t call, cd, cdisp, cpass, cpev0; uint64_t cset, cdset, dset;   // the cursor's call start (xcall) / dset (weak)
@@ -463,6 +553,15 @@ void pm4_rank(pm4_frame_t *f, uint32_t screen_w, uint32_t screen_h);
 // TAA detector: confirm the 'written later' histories against the frame's targets (after the walk / the merge of the
 // pieces); returns the index of the best confirmed record (the velocity with the most confirmed events, then the largest) or -1
 int pm4_taa_finalize(pm4_frame_t *f);
+// four-channel velocity: after pm4_frame_begin of a later piece, what the earlier pieces (acc) saw; after the scan, the
+// record whose target goes to the canvas check (most events, then the latest; `skip` = 1 for an address to leave out) or -1
+void pm4_v4_carry(pm4_frame_t *cur, const pm4_frame_t *acc);
+int pm4_v4_pick(pm4_frame_t *f, int (*skip)(uint64_t base));
+// an ALIASED target a pass reads after `evd` draws of the frame: is it still whole at the end of the frame, when the canvas reads it? 1 = nothing
+// was written over it since, only before (its memory was used twice, and it came last); 0 = *by was written over it since: it could
+// only be used through a copy right behind that pass; -1 = not known (more targets than v4_wr holds). Writes of compute
+// shaders are in no command: as for every target the check of the canvas has the last word
+int pm4_whole(const pm4_frame_t *f, uint64_t base, uint64_t size, uint32_t evd, pm4_wr_t *by);
 const char *pm4_fmt_name(uint32_t depth, uint32_t fmt);
 const char *pm4_num_name(uint32_t num);
 int pm4_desc_eq(const pm4_desc_t *a, const pm4_desc_t *b);
@@ -473,4 +572,11 @@ uint32_t pm4_cb_nch(uint32_t fmt);
 // target with, if one was seen and its data format fits the target. Returns 1 and fills *tile / *pitch, else 0.
 // The capture then uses these instead of the CB / DB derived ones when they differ ([HYP 6]: CB tile index == texture
 // tile index; the game's own T# is by construction what reads the surface correctly).
+// A picture is wide (or half as wide, checkerboard): 256x256, 1440x1440 and 2048x1024 are shadow maps, however many draws they have. The one rule
+// for every choice among the depth targets of a frame: one of another shape never wins over one of this shape
+static inline int pm4_picture(uint32_t rw, uint32_t h)
+{
+    const uint32_t w = rw < h ? 2u * rw : rw;
+    return w * 10u >= h * 13u && w * 10u <= h * 28u && ((rw & (rw - 1u)) || (h & (h - 1u)));
+}
 int pm4_rt_game_tsharp(const pm4_rt_t *r, uint32_t *tile, uint32_t *pitch);

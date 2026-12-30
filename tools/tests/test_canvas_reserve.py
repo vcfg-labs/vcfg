@@ -116,7 +116,7 @@ static int start(int game, int how)              /* 1 = the canvas ran */
 static int pro_start(size_t need, int how, int canvas, int passive)
 {
     memset(&g_cr, 0, sizeof(g_cr)); g_pre_floor = 0x800000u; g_pr_short = g_cr_may = g_cr_over = g_cv_res_memo = g_cr_trying = g_rm_blamed = g_rm_trying = 0; g_flips = 0;
-    g_is_neo = 1; cr_last_start(); g_cr_may = g_cr_pro = !passive; g_canvas_mode = canvas; cr_boot();
+    g_cr_next = 0; g_is_neo = 1; cr_last_start(); g_cr_may = g_cr_pro = !passive; g_canvas_mode = canvas; cr_boot();
     if (how == CRASH) { report = ++stamp; return 0; }
     if (how == QUIT) return 0;
     g_flips = 120;
@@ -180,7 +180,7 @@ int main(void)
     works(); full = 1; start(OBEYS, PLAYED); CHECK(memo().ok, "a full disk keeps the old memo"); full = 0;
     clean(); g_canvas_mode = 1; g_avail_reserve_n = 1; g_cv_res_memo = 0; CHECK(!cr_on_refuse("CANVAS FORMAT") && !cr_on_refuse(0) && !cr_read(), "another reason is no lesson");
     /* a Pro, classic */
-    clean(); CHECK(!P(PLAYED) && g_pre_floor == 0x800000u && cr_read(), "pro: the refused start learns");
+    clean(); CHECK(!P(PLAYED) && g_pre_floor == 0x800000u && cr_read() && g_cr_next, "pro: the refused start learns, and the player is told of the next one (main.c mem_left)");
     CHECK(P(PLAYED) && g_pre_floor == 0xA00000u && g_cr_trying == 0 && memo().ok, "pro: 10 MB, a minute of frames"); CHECK(P(PLAYED) && P(PLAYED), "pro: for good");
     P(LATE); CHECK(P(LATE) && memo().ok, "pro: one crash where it worked"); CHECK(!P(PLAYED) && g_pre_floor == 0x800000u && cr_lost_read(), "pro: two in a row: 8 MB");
     clean(); P(PLAYED); P(CRASH); CHECK(g_pre_floor == 0xA00000u && g_cr_trying, "pro: on trial");
@@ -188,9 +188,9 @@ int main(void)
     retry(); P(PLAYED); CHECK(cr_read() && P(PLAYED), "pro: RETRY allows it again");
     clean(); P(PLAYED); P(QUIT); P(QUIT); P(PLAYED); CHECK(g_pre_floor == 0x800000u && cr_lost_read(), "pro: two silent ends");
     clean(); P(PLAYED); for (int i = 0; i < 4; i++) CHECK(P(SHORT), "pro: short %d", i); CHECK(!P(PLAYED) && cr_lost_read(), "pro: four short ones");
-    clean(); pro_start(0xC00000u, PLAYED, 0, 0); CHECK(!cr_read(), "pro: 10 MB would not hold the picture");
+    clean(); pro_start(0xC00000u, PLAYED, 0, 0); CHECK(!cr_read() && !g_cr_next, "pro: 10 MB would not hold the picture");
     clean(); g_cr_pro = 1; g_canvas_mode = g_cv_res_memo = g_pr_short = 0; g_is_neo = 1; pr_on_refuse(1); CHECK(!cr_read(), "pro: no reserve was given back as too small");
-    clean(); P(PLAYED); pro_start(0xC00000u, PLAYED, 0, 0); CHECK(!cr_read() && cr_lost_read(), "pro: refused with 10 MB too");
+    clean(); P(PLAYED); pro_start(0xC00000u, PLAYED, 0, 0); CHECK(!cr_read() && cr_lost_read() && !g_cr_next, "pro: refused with 10 MB too");
     clean(); P(PLAYED); pro_start(0x900000u, PLAYED, 0, 1); CHECK(g_pre_floor == 0x800000u && cr_read(), "pro: a passive start does without");
     clean(); P(PLAYED); pro_start(0x800000u, PLAYED, 1, 0); CHECK(g_pre_floor == 0x800000u && cr_read(), "pro: nor a canvas start");
     works(); CHECK(g_pre_floor == 0x800000u, "a base PS4 keeps 8 MB"); g_canvas_mode = 0; g_pr_short = 1; g_cv_res_memo = 0; clean(); g_pr_short = 1; pr_on_refuse(1); CHECK(!cr_read(), "nor does its classic path learn");

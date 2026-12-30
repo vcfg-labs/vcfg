@@ -17,7 +17,7 @@
 #define TC_RUN_MAX 2048u
 #define TC_WIN 48u               // canvases looked at for a full GPU
 #define TC_FULL_US 1000u         // on average less than this, and frames longer than a pair by 1/64: full
-enum { TC_ONE = 0, TC_GO = 1, TC_LEAVE = 2 };   // as without the flag; send it behind; leave this pair out
+enum { TC_ONE = 0, TC_GO = 1, TC_LEAVE = 2, TC_KEEP = 3 };   // as without the flag; send it behind; leave this pair out; the same, but the next frame gets what it needs (canvas_live.h cv_keep_only)
 typedef struct {
     uint32_t run;                // canvases in a row that went behind one and made the GPU wait TC_SPARE_US or more
     uint32_t need, since;        // that many for a pair left out; canvases since the last such pair
@@ -54,4 +54,66 @@ static inline int tc_ask(TwoCanvas *d, uint64_t now_us, uint32_t pair_us)
     }
     d->sent++;
     return TC_GO;
+}
+
+// A HELD GAME (flag LOG_DIR/two_held). Its frames are let go one per pair, so a GPU that needs a little more than a pair for a frame and a canvas falls
+// behind, and one at a time leaves out every third or fourth pair for it, and the frame behind that one is a copy (console 2026-12-30 CUSA10249: 14 of
+// 60). With a second canvas behind the first all pairs are made, a refresh later; but nothing slows such a game down when the GPU is too full, only the
+// refreshes its own frames miss. So it is reckoned how far the GPU is ahead of the display, in its own time: a canvas that has waited for its buffer
+// began to write a refresh before its own; from there on a frame has a pair's time, and what it takes more is lost. Two frames on, the one that is
+// to be sent would be late: its pair is left out, which gives back the time of a canvas, and the game loses no refresh of its own.
+#define TC_AHEAD_US 2500u        // that much has to be left, a frame of a game is not like the one before
+#define TC_BLIND     2u          // canvases sent behind one without knowing it
+#define TC_BLIND_AGAIN 60u       // ... and so many frames later once more
+#define TC_KEEP_MOST 6u          // pairs left out in a row that hand something on
+#define TC_REST      120u        // so many times one at a time then
+#define TC_WAITED_US 50u         // less is the time between two stamps, not a wait
+typedef struct {
+    int64_t ahead;               // us from the end of the last finished canvas to the refresh of its picture
+    uint64_t end;                // when that was, the GPU's clock, us; 0: none yet
+    uint32_t seq, known, work;   // its frame; ahead is measured; the longest a frame and its canvas took of late, us
+    uint32_t own, blind, row;    // the last canvas with a picture, us; canvases sent while it was not known; pairs left out in a row
+    uint32_t rest;               // one at a time for so many asks
+    uint32_t alone, late;        // the last frame asked for; the last one that began a row
+    uint32_t kept;               // for the log: pairs left out this way
+} TwoHeld;
+// A canvas is through. behind: it went behind another one, so the GPU was never idle. picture: it made one. own_us: what it took without the wait, tail_us: from
+// the end of the wait on.
+static inline void th_done(TwoHeld *h, uint32_t seq, uint64_t end_us, uint32_t wait_us, uint32_t own_us, uint32_t tail_us, int behind, int picture, uint32_t vb_us)
+{
+    const uint32_t n = seq - h->seq;
+    const uint64_t took = end_us - h->end;
+    const int row = h->end && end_us > h->end && n && n <= 4u && took < 200000u;
+    if (picture) h->own = own_us;
+    if (picture && wait_us >= TC_WAITED_US) { h->ahead = (int64_t)vb_us - tail_us; h->known = 1u; }
+    else if (row && h->known) {
+        h->ahead += (int64_t)(2u * n * vb_us) - (int64_t)took;
+        while (h->ahead < 0) h->ahead += vb_us;                  // it came a refresh later, and so do all behind it
+        if (h->ahead > (int64_t)(2u * vb_us)) h->ahead = 2u * vb_us;
+    } else h->known = 0u;
+    if (!h->known && picture && h->late == seq) { h->ahead = vb_us / 2u; h->known = 1u; }
+    if (row && n == 1u && behind && picture) {
+        const uint32_t w = took > wait_us ? (uint32_t)took - wait_us : 0u;
+        h->work = w > h->work ? w : h->work - (h->work - w) / 8u;
+    }
+    h->end = end_us; h->seq = seq;
+}
+// Before a canvas, when the one before still waits: does the GPU get both done in time? kept: that one makes no picture, a quarter of the time is enough for it.
+static inline int th_ask(TwoHeld *h, uint32_t seq, int kept, uint32_t vb_us)
+{
+    const uint32_t less_us = kept ? h->own / 4u * 3u : 0u;
+    if (h->rest) { h->rest--; h->row = 0u; return TC_ONE; }
+    h->row = kept ? h->row + 1u : 0u;
+    if (h->alone != seq - 1u) h->late = seq - 1u;   // nothing was in front of that one, and it has missed its refresh by a little: about one more until the next
+    h->alone = seq;
+    if (h->known && h->work && seq - h->seq == 2u) {
+        h->blind = 0u;
+        if (h->ahead + (int64_t)(4u * vb_us) + less_us - 2 * (int64_t)h->work >= (int64_t)TC_AHEAD_US) return TC_GO;
+    } else if (h->blind < TC_BLIND) {            // the first canvases of a row tell it; a GPU that never waits is too full to tell
+        h->blind++;
+        return TC_GO;
+    } else if (++h->blind >= TC_BLIND_AGAIN) h->blind = 0u;
+    if (h->row >= TC_KEEP_MOST) { h->rest = TC_REST; return TC_ONE; }   // it has no time for any: not for what they hand on either
+    h->kept++;
+    return TC_KEEP;
 }

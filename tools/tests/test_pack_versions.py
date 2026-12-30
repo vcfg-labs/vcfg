@@ -5,6 +5,7 @@ another version'): the real functions, compiled for the host and run on a folder
 Why: of 267 traces in the packs of open beta 14 only 42 were its own (2026-11-18); five of six 'crashes' were files of
 2.35 / 2.36. Only a PROVEN other version is left out: a file whose version cannot be read stays in the pack.
 """
+import json
 import pathlib
 import subprocess
 import sys
@@ -12,7 +13,7 @@ import tempfile
 
 ROOT = pathlib.Path(__file__).resolve().parents[2]
 SRC = (ROOT / "launcher" / "src" / "main.c").read_text(encoding="utf-8")
-LLVM = pathlib.Path("E:/Documents/ps4-framegen/llvm/bin")
+LLVM = pathlib.Path(json.loads((ROOT / "config.json").read_text(encoding="utf-8"))["llvm_bin"])
 
 
 def between(src: str, a: str, b: str) -> str:

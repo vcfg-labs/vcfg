@@ -1382,6 +1382,15 @@ def zero_q(k,s):
         packed=k.fa(packed,k.sel(k.compare('ogt',gb,f(.5),'float'),f(1024),f(0)))
         k.store('edge_guide4',k.op('add',k.op('shl',pos,2),3),packed)
 
+def inside_picture(k,s,*uv):
+    """u, v, u, v .. kept half a pixel inside the game's picture (gmv.scene_word; the whole screen: what the sampler does anyway)"""
+    from gmv import scene_word
+    _,mgx,mgy=scene_word(k,k.desc(s['mvflags']))
+    if mgx==f(0):return list(uv)
+    lo=[k.fm(k.fa(mgx,f(.5)),f(1/FULL_W)),k.fm(k.fa(mgy,f(.5)),f(1/FULL_H))]
+    hi=[k.fs(f(1),p) for p in lo]
+    return [_sf_min(k,_sf_max(k,p,lo[i&1]),hi[i&1]) for i,p in enumerate(uv)]
+
 def cell_pick(k,x,y,u,v,cell,d,mask,label):
     """mv mode: flow + mask of the pixel from ONE quarter cell instead of the bilinear mix of the 4 around it.
     cell 1: the cell of the 4 whose own flow explains the pixel best (min sum |A(x + 4 dA) - B(x + 4 dB)|), only where
@@ -1421,8 +1430,9 @@ def cell_pick(k,x,y,u,v,cell,d,mask,label):
     k.e('cell_best:')
     best=None
     for fl,m in cells:
-        a=k.tex('a',k.fa(u,k.fm(fl[0],f(1/QW))),k.fa(v,k.fm(fl[1],f(1/QH))),True,7)
-        b=k.tex('b',k.fa(u,k.fm(fl[2],f(1/QW))),k.fa(v,k.fm(fl[3],f(1/QH))),True,7)
+        at=[k.fa(u,k.fm(fl[0],f(1/QW))),k.fa(v,k.fm(fl[1],f(1/QH))),k.fa(u,k.fm(fl[2],f(1/QW))),k.fa(v,k.fm(fl[3],f(1/QH)))]
+        a=k.tex('a',at[0],at[1],True,7)
+        b=k.tex('b',at[2],at[3],True,7)
         cost=k.fa(k.fa(k.fn('fabs',k.fs(k.channel(a,0),k.channel(b,0))),k.fn('fabs',k.fs(k.channel(a,1),k.channel(b,1)))),
                   k.fn('fabs',k.fs(k.channel(a,2),k.channel(b,2))))
         vals=fl+[m]
@@ -1794,14 +1804,19 @@ def subfix_lean_dest_core(k,x,y,rgb,nt_q,label_in,tag=''):
     out=[k.v(f'phi float [{rgb[c]},%{label_in}],[{locked[c]},%sf_lcore{tag}]') for c in range(3)]
     return out,f'sf_lcore_done{tag}'
 
-def subfix_dest_core(k,s,u,v,cf0,cf1,au,av,bu,bv,rgb,d0,b0,moving,label_in,tag='',*,has_box4=True,rgb_fn=None,a0=None,still=None):
+def subfix_dest_core(k,s,u,v,cf0,cf1,au,av,bu,bv,rgb,d0,b0,moving,label_in,tag='',*,has_box4=True,rgb_fn=None,a0=None,still=None,gate_still=False):
     """Generalized destination steady core lock (bit 8 subfix), guarded by high-frequency local contrast
     (hf_p), min(df_a,df_b) flow continuity (0 thin-pole FG holes), and opposite-slope symmetric-crossing
     rejection (da_y*db_y >= -1e-4 & da_x*db_x >= -1e-4) so moving periodic planks never crack.
     has_box4=False avoids aliased b4 in pc_out & c2_out via 2-tap +-2px low-pass of b.
-    still(): subfix_still of the cell of p."""
+    still(): subfix_still of the cell of p. gate_still: read it before the core and run the core only where it is > 0
+    (w_core is 0 there anyway, so the colour stays rgb)."""
     dm=_sf_mad3(k,b0,rgb)
     run_c=k.op('and',k.compare('olt',d0,f(.045),'float'),k.compare('ogt',dm,f(.028),'float'),'i1')
+    if still is not None and gate_still:
+        st=still()
+        still=lambda:st  # noqa: E731
+        run_c=k.op('and',run_c,k.compare('ogt',st,f(0),'float'),'i1')
     k.e(f'  br i1 {run_c},label %sf_core{tag},label %sf_core_done{tag}')
     k.e(f'sf_core{tag}:')
     def _srgb(side,su,sv):
@@ -1927,6 +1942,8 @@ def gather(k,s,post=None):
     av=k.fa(v,k.fm(d[1],f(1/QH)))
     bu=k.fa(u,k.fm(d[2],f(1/QW)))
     bv=k.fa(v,k.fm(d[3],f(1/QH)))
+    if gfix is not None:                 # no pixel from outside the game's picture
+        au,av,bu,bv=inside_picture(k,s,au,av,bu,bv)
     sample_label=infer_label
     use_b=None
     if steady:
@@ -1961,9 +1978,12 @@ def gather(k,s,post=None):
             # rectangle border at |v|/2 while keeping pure valid-side warp outside and B(p) when both leave.
             def fmin(p,q):return k.v(f'call float @llvm.minnum.f32(float {p},float {q})')
             def fmax(p,q):return k.v(f'call float @llvm.maxnum.f32(float {p},float {q})')
+            from gmv import scene_word        # the edge of the game's picture, where that does not fill the screen
+            _,mgx,mgy=scene_word(k,k.desc(s['mvflags']))
+            mgu,mgv=k.fm(mgx,f(1/FULL_W)),k.fm(mgy,f(1/FULL_H))
             def edge_fade(su,sv):
-                du=k.fm(fmin(su,k.fs(f(1),su)),f(FULL_W/48.0))
-                dv=k.fm(fmin(sv,k.fs(f(1),sv)),f(FULL_H/48.0))
+                du=k.fm(k.fs(fmin(su,k.fs(f(1),su)),mgu),f(FULL_W/48.0))
+                dv=k.fm(k.fs(fmin(sv,k.fs(f(1),sv)),mgv),f(FULL_H/48.0))
                 t=k.clampf(fmin(du,dv),0,1)
                 return k.fm(k.fm(t,t),k.fs(f(3),k.fm(f(2),t)))
             ea=edge_fade(au,av)
@@ -1976,8 +1996,11 @@ def gather(k,s,post=None):
             se=k.fa(wa_e,wb_e)
             se_ok=k.compare('ogt',se,f(1e-4),'float')
             inv_se=k.fn('amdgcn.rcp',fmax(se,f(1e-4)))
-            ma0=k.sel(se_ok,k.fm(wa_e,inv_se),k.sel(a_in,f(1),f(0)))
-            mb0=k.sel(se_ok,k.fm(wb_e,inv_se),k.sel(b_in,f(1),f(0)))
+            # the side that the mask has dropped does not come back because the other one ends here: that one goes on with its last pixel
+            keep_a=k.op('and',a_in,k.compare('ogt',mask,f(0),'float'),'i1')
+            keep_b=k.op('xor',keep_a,'true','i1')
+            ma0=k.sel(se_ok,k.fm(wa_e,inv_se),k.sel(keep_a,f(1),f(0)))
+            mb0=k.sel(se_ok,k.fm(wb_e,inv_se),k.sel(keep_b,f(1),f(0)))
             # (i) HUD-file source drop (same circle r+1 / rect +1 px geometry as pcnet._hud_drop)
             hudw=k.v(f'extractelement <4 x i32> {k.desc(s["gtable"])},i32 3')
             hlive=k.op('and',s['_hudflag'],k.compare('ne',hudw,0),'i1')
@@ -2569,14 +2592,18 @@ def gather_t(k,s):
     v=k.fm(k.fa(k.cf(y),f(.5)),f(1/FULL_H))
     au,av=k.fa(u,k.fm(oax,f(1/QW))),k.fa(v,k.fm(oay,f(1/QH)))
     bu,bv=k.fa(u,k.fm(obx,f(1/QW))),k.fa(v,k.fm(oby,f(1/QH)))
+    from gmv import scene_word
+    _,mgx,mgy=scene_word(k,k.desc(s['mvflags']))
+    mgu,mgv=k.fm(mgx,f(1/FULL_W)),k.fm(mgy,f(1/FULL_H))
 
     def edge_fade(su,sv):
-        du=k.fm(_sf_min(k,su,k.fs(f(1),su)),f(FULL_W/48.0))
-        dv=k.fm(_sf_min(k,sv,k.fs(f(1),sv)),f(FULL_H/48.0))
+        du=k.fm(k.fs(_sf_min(k,su,k.fs(f(1),su)),mgu),f(FULL_W/48.0))
+        dv=k.fm(k.fs(_sf_min(k,sv,k.fs(f(1),sv)),mgv),f(FULL_H/48.0))
         te=k.clampf(_sf_min(k,du,dv),0,1)
         return k.fm(k.fm(te,te),k.fs(f(3),k.fm(f(2),te)))
 
     ea,eb=edge_fade(au,av),edge_fade(bu,bv)
+    au,av,bu,bv=inside_picture(k,s,au,av,bu,bv)
     has_hud=k.compare('ult',ft_mode,2)
     support=k.tex('hud',u,v,True,15)
     protect=k.sel(has_hud,k.channel(support,0),f(0))

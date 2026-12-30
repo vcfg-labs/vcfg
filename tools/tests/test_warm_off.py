@@ -29,8 +29,9 @@ typedef struct { int framegen, overlay_only, post_only; } fg_config_t;
 static fg_config_t g_cfg;
 static char g_title_id[16] = "CUSA00001";
 static int g_adapt_early_crashes, g_adapt_oom_fg_off, g_fg_off, g_boot_fg_off;
-static volatile int g_st_fg_on, g_warm_held;
+static volatile int g_st_fg_on, g_warm_held, g_pair_late;
 static uint32_t g_flips, g_vo_submit_flips;
+static volatile int g_out_hz = 60;
 static int adapt_fg_forced_off(void) { return g_adapt_early_crashes >= 2 || g_adapt_oom_fg_off; }
 /* the disk */
 static struct { char name[96], text[8]; int there; } F[8];
@@ -80,10 +81,32 @@ C2 = C.replace("    readonly = 1; secs(31); CHECK(!writes, \"cannot be written\"
 assert C2 != C
 # the proof says whether the flip thread was held in that start: only then the next one is held as ever (SUBMIT HOLD)
 C2 = C2.replace('warm_may(&off), "30 s");', 'warm_may(&off) && !strcmp(F[at(PROOF)].text, "2\\n") && !warm_held(), "30 s, nothing held it");')
-C3 = C2.replace("secs(29);", "g_warm_held = 1; secs(29);", 1).replace('"2\\n") && !warm_held(), "30 s, nothing held it"', '"1\\n") && warm_held(), "30 s, held"')
+C3 = C2.replace("secs(29);", "g_warm_held = 1; secs(29);", 1).replace('"2\\n") && !warm_held(), "30 s, nothing held it"', '"3\\n") && warm_held() == \'3\', "30 s, held"')
 assert C3.count("g_warm_held = 1") == 1 and "30 s, held" in C3 and "nothing held it" in C2
+# held, but the pairs were late: generation runs in it (warm_may), the hold did not do well
+C4 = C3.replace("g_warm_held = 1;", "g_warm_held = g_pair_late = 1;", 1).replace('"3\\n") && warm_held() == \'3\', "30 s, held"', '"2\\n") && !warm_held(), "30 s, held and late"')
+# late for a while (a level appears), then on time: 30 s of these first
+C5 = C3.replace("g_warm_held = 1; secs(29);", "g_warm_held = g_pair_late = 1; secs(20); g_pair_late = 0; secs(29);", 1)
+# from 100 Hz on nobody looks at the length of the pairs: nothing is said of the hold, and an old "1" is not judged
+C6 = C3.replace("g_warm_held = 1; secs(29);", "g_warm_held = 1; g_out_hz = 120; secs(29);", 1).replace('"3\\n") && warm_held() == \'3\', "30 s, held"', '"2\\n") && !warm_held(), "30 s, held at 120 Hz"')
+assert "held at 120 Hz" in C6 and "held and late" in C4 and "secs(20); g_pair_late = 0" in C5
+
+
+def old(then, expect):
+    """A "1" of an older version: on trial. The first start sees it, and only what it says of the hold is in doubt."""
+    s = C2.replace("sceKernelUnlink(PROOF); g_cfg.framegen = 1;", 'put(PROOF, "1\\n"); CHECK(warm_held() == \'1\' && warm_may(&off), "on trial"); g_cfg.framegen = 1;')
+    a, b = s.index("    secs(22);"), s.index("    const int o = ops;")
+    s = s[:a] + "    g_flips = 720; " + then + f' CHECK({expect}, "%s", F[at(PROOF)].text);\n' + s[b:]
+    return s if "secs(600)" in s else ""
+
+
+OLD = [old("g_warm_held = 1; secs(29); CHECK(!writes, \"29 s\"); secs(1);", "writes == 1 && warm_held() == '3' && warm_may(&off)"),          # it earns it again
+       old("g_warm_held = g_pair_late = 1; secs(30);", "writes == 1 && !warm_held() && warm_may(&off)"),                                       # 20 fps under the hold
+       old("g_warm_held = 0; g_pair_late = 1; secs(100); g_warm_held = 1; g_pair_late = 0; secs(30);", "writes == 1 && warm_held() == '3'")]   # a slow scene that nothing held says nothing
+OLD.append(old("g_warm_held = 1; g_out_hz = 120; secs(100); CHECK(!writes, \"120 Hz\"); g_out_hz = 60; secs(30);", "writes == 1 && warm_held() == '3'"))
+assert all(OLD)
 with tempfile.TemporaryDirectory() as d:
-    for i, src in enumerate((C, C2, C3)):
+    for i, src in enumerate((C, C2, C3, C4, C5, C6, *OLD)):
         f, exe = Path(d, f"t{i}.c"), Path(d, f"t{i}.exe")
         f.write_text(src, encoding="utf-8")
         subprocess.run([CLANG, "-O1", "-Wall", "-Wno-unused", str(f), "-o", str(exe)], check=True)

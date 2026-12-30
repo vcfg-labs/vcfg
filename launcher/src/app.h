@@ -25,8 +25,9 @@ enum { OPTB_LOCK = 1, OPTB_RSCALE = 2, OPTB_UNCAP = 4, OPTB_UPS = 8, OPTB_HUD = 
 typedef struct { int rscale, uncap, ups, hud, gv, force; unsigned changed; } GameOpt;
 #define GAMEOPT_DEFAULT ((GameOpt){ 0, 0, 1, 1, 1, 0, 0u })
 
+#define LOCK_FREE 9   // DevCfg.fps_lock: 120 FPS, the plugin's FPS_LOCK_FREE
 typedef struct {
-    int fps_lock;     // 0 = 60 FPS (default), 1 = 20 FPS, then steps of 5 up to 8 = 55 FPS (main.c k_dev_locks)
+    int fps_lock;     // 0 = 60 FPS (default), 1 = 20 FPS, then steps of 5 up to 8 = 55 FPS, 9 = LOCK_FREE (main.c k_dev_locks)
     int safe_state;   // safe-<TITLE>.state as it is now: 0 none, 1 deferred (late start), 2 passive (generation paused)
     int has_crash;    // crash-<TITLE>.txt exists and no later good start superseded it (the last start crashed)
     int dv_state;     // DV_* from dev_verdict(): crash / calm hint / new version, try again

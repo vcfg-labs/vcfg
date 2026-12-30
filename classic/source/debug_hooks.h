@@ -956,13 +956,36 @@ static void crash_sig_handler(int sig, void *info, void *uctx)
 #ifndef SPARE_CRASHED   /* the same without spare.h */
 #define SPARE_CRASHED() 0
 #endif
+#ifndef XL_CRASHED   /* the same without x3_least.h */
+#define XL_CRASHED() ((void)0)
+#endif
+    XL_CRASHED();   // x3_least.h: a start with memory on the word of the title's note. Not again in this version
+#ifndef CAMVEC_CRASHED   /* the same without the camera path */
+#define CAMVEC_CRASHED() ((void)0)
+#endif
+    CAMVEC_CRASHED();   // its guard, where the mark is not on the disk just now
+#ifndef SEARCH_CRASHED   /* the same without search_mark.h */
+#define SEARCH_CRASHED(u, e) ((void)0)
+#endif
+#ifndef SEARCH_HIT
+#define SEARCH_HIT 0
+#endif
+    SEARCH_CRASHED(uctx, g_flips < INJECT_AFTER_FLIPS + 600 && g_vo_submit_flips < INJECT_AFTER_FLIPS + 600);
     const int spare_hit = SPARE_CRASHED();   // spare.h: the mark spare-<title>.lost says it, the Pro path keeps its try
-    if (g_late60_strike_armed) {   // a crash is a verdict; an end without one is counted (late60_strike_read)
+#ifndef LEFT_ALONE   /* the same without full_rate.h */
+#define LEFT_ALONE() 0
+#endif
+    const int left_alone = LEFT_ALONE();   // FULL RATE: the game runs without generated frames, a crash there says nothing about them
+    if (g_late60_strike_armed && !SEARCH_HIT && !left_alone) {   // a crash is a verdict; an end without one is counted (late60_strike_read)
         char lp[96];
         snprintf(lp, sizeof(lp), LOG_DIR "/late60-%s.strike", g_title_id);
         int fd_l = sceKernelOpen(lp, 0x601 /*O_WRONLY|O_CREAT|O_TRUNC*/, 0666);
         if (fd_l >= 0) { sceKernelWrite(fd_l, "late60 2\n", 9); sceKernelClose(fd_l); }
     }
+#ifndef PRO_END_KNOWN   /* host harnesses without main.c's PS4 Pro guard */
+#define PRO_END_KNOWN() ((void)0)
+#endif
+    int pro_struck = 0;
     char tp_mod[64] = "";
     uintptr_t rip_check = uctx ? (uintptr_t)((const uint64_t *)uctx)[28] : 0;
     int is_tp_fault = crash_resolve_third_party_mod(rip_check, tp_mod, sizeof(tp_mod)) ||
@@ -979,15 +1002,27 @@ static void crash_sig_handler(int sig, void *info, void *uctx)
 #ifndef CR_TRYING   /* the same without canvas_reserve.h */
 #define CR_TRYING 0
 #endif
+#ifndef XL_TRYING   /* the same without x3_least.h */
+#define XL_TRYING 0
+#endif
+#ifndef SEARCH_HIT  /* the same without search_mark.h */
+#define SEARCH_HIT 0
+#endif
     } else if (RM_TRYING) {
+        sceKernelUnlink(LOG_DIR "/hz_try");   // nor does the change of the output rate pay for it (main.c hz_try_died), when both came in the same second
         crash_write_both(fd_c, fd_b, "  RENDER MODE: this start tried a new render size (LOG_DIR/rmode-%s.txt); SELF-ADAPT skipped\n", g_title_id);
     } else if (UA_TRYING) {
+        sceKernelUnlink(LOG_DIR "/hz_try");
         crash_write_both(fd_c, fd_b, "  UNCAP AUTO: this start tried to lift the game's frame limit (LOG_DIR/uncap-%s.txt); SELF-ADAPT skipped\n", g_title_id);
     } else if (CR_TRYING) {
         crash_write_both(fd_c, fd_b, "  CANVAS RESERVE: this start kept more memory from the game for the first time (LOG_DIR/canvres-%s.txt); SELF-ADAPT skipped\n", g_title_id);
+    } else if (XL_TRYING) {
+        crash_write_both(fd_c, fd_b, "  X3 LEAST: this start took more memory for x3 / x4 (LOG_DIR/flex120-%s); SELF-ADAPT skipped\n", g_title_id);
+    } else if (SEARCH_HIT) {
+        crash_write_both(fd_c, fd_b, "  SEARCH: this start was searching for the game's vectors (LOG_DIR/search-%s.lost): no search in this version; SELF-ADAPT skipped\n", g_title_id);
     } else if (strncmp(g_title_id, "CUSA", 4) == 0) {
 #ifdef PRODIAG_ENABLED
-        if ((g_pro_try_active || (g_pro_cv_active && !g_pro_cv_cleared)) && !spare_hit && !g_crash_game_oom && g_mbuf_state != 2) {   // PROTRY: skip strike on game OOM or native NO MBUF
+        if ((g_pro_try_active || (g_pro_cv_active && !g_pro_cv_cleared)) && !SEARCH_HIT && !spare_hit && !g_crash_game_oom && g_mbuf_state != 2 && !left_alone) {   // PROTRY: skip strike on game OOM or native NO MBUF
             char sp[96], sb[64];
             snprintf(sp, sizeof(sp), LOG_DIR "/%s-%s.strike", g_pro_strike_kind, g_title_id);   // PROPATH: pro_try / pro_cls
             int sn = snprintf(sb, sizeof(sb), "crash sig=%d flips=%u\n", sig, g_flips);
@@ -996,6 +1031,7 @@ static void crash_sig_handler(int sig, void *info, void *uctx)
                 sceKernelWrite(fd_p, sb, (size_t)sn < sizeof(sb) ? (size_t)sn : sizeof(sb) - 1u);
                 sceKernelClose(fd_p);
             }
+            pro_struck = 1;
             crash_write_both(fd_c, fd_b,
                 "  PRODIAG watchdog: crash during pro_try (sig=%d flips=%u) -> wrote %s (disables pro_try for %s)\n",
                 sig, g_flips, sp, g_title_id);
@@ -1237,6 +1273,7 @@ static void crash_sig_handler(int sig, void *info, void *uctx)
 
     if (fd_c >= 0) sceKernelClose(fd_c);
     if (fd_b >= 0) sceKernelClose(fd_b);
+    if (!pro_struck) PRO_END_KNOWN();   // no strike above: the crash is not ours, and the mark says so. A handler that dies before this leaves it as it is
     vcfg_trace_crash_flush();   // the ring lines the IO thread has not written yet (raw syscalls, bounded lock tries)
     {   // session summary, end "crash", after the trace flush (the report and trace come first): integer snprintf into
         // static buffers and raw kernel I/O only, as this report above
@@ -1580,11 +1617,10 @@ static size_t total_shaved_bytes(void)
 }
 
 // Tail bytes the game was given and has not mapped yet (they take FlexibleMemory only then): what later shaves must leave
-// free. CUSA24705 (2.37, f:2452): 35 shaves in a row, each looked only at the free amount of the moment, 25 tails found none.
+// free (shave_tails_due). CUSA24705 (2.37, f:2452): 35 shaves in a row, each looked only at the free amount of the moment, 25 tails found none.
 // audio_fix keeps such tails unmapped on purpose.
-static size_t shave_tails_due(void)
+static size_t shave_tails_unmapped(void)
 {
-    if (cusa04529_audio_fix()) return 0;
     size_t due = total_shaved_bytes(), got = 0;
     uint32_t fn = __atomic_load_n(&g_flex_vmap_n, __ATOMIC_ACQUIRE);
     for (uint32_t i = 0; i < fn && i < FLEX_VMAP_MAX; i++) {
@@ -1599,6 +1635,7 @@ static size_t shave_tails_due(void)
     }
     return due > got ? due - got : 0;
 }
+static size_t shave_tails_due(void) { return cusa04529_audio_fix() ? 0 : shave_tails_unmapped(); }
 
 // Several streaming threads of a game allocate, map and release at the same time. This lock is held for the few stores into
 // g_shaves / g_shave_n only (never around a kernel call); readers walk the table without it: orig_len is written last.
@@ -3226,6 +3263,7 @@ typedef struct {
     int16_t reserved;
     int32_t operation;
 } OrbisBatchMapEntry;
+static volatile int g_xl_refused __attribute__((unused));   // x3_least.h: the game asked for FlexibleMemory in a call that comes through a hook, and got none
 _Static_assert(sizeof(OrbisBatchMapEntry) == 0x20, "OrbisBatchMapEntry must be 32 bytes");
 
 static Detour Detour_sceKernelBatchMap;
@@ -3389,6 +3427,7 @@ static int32_t handle_game_batch_map(void *entries, int numEntries, int *numOut,
             }
         }
         if (has_flex_op) LATE60_NOTE_GAME_ALLOC();
+        if (has_flex_op && r != 0) g_xl_refused = 1;
         if (r != 0) __atomic_add_fetch(&g_dbg_batch_fail, 1u, __ATOMIC_RELAXED);
         uint32_t bcnt = __atomic_add_fetch(&g_dbg_batch_maps, 1u, __ATOMIC_RELAXED);
         int n_done = numOut ? *numOut : total_done;

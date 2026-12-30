@@ -368,7 +368,8 @@ int main(void)
     feed(40, 0, 0);
     ASSERT(g_gvf_seen == 0 && !strcmp(V.dec.name, "px"));
     printf("C4 ok\n");
-    /* C6: back at an address after the fit was elsewhere: the decodes before the current index (failed) are excluded */
+    /* C6: back at an address after the fit was elsewhere: the decodes before the current index (failed) are excluded, but nobody knows whether the fit was
+       behind one of them: with a strong word it comes back, once (gvfit_return) */
     fsession(1);
     scan_rows(r1, 1);
     gv_mvfg_invalid(); mvinv_tick(); mvfg_pick();           /* 'px' failed: now 'uv' (index 1) */
@@ -376,7 +377,9 @@ int main(void)
     g_gvf_addr = 0x777ull;                                  /* the fit was at another address meanwhile */
     log_clear();
     feed(40, 1, 0);                                         /* raw in display px: would name 'px' */
-    ASSERT(seen("GVF fit of 1524c80000") && !seen("the fit names decode 'px'") && V.hyp == 1);
+    ASSERT(seen("GVF fit of 1524c80000") && seen("the fit names decode 'px'") && V.hyp == 1 && !strcmp(V.dec.name, "px") && g_gvf_bk);
+    gv_mvfg_invalid(); mvinv_tick(); mvfg_pick(); log_clear();
+    { const uint32_t g6 = V.gen; ASSERT(V.ok && strcmp(V.dec.name, "px")); feed(40, 1, 40); ASSERT(!seen("the fit names decode 'px'") && V.gen == g6); }
     printf("C6 ok\n");
     return 0;
 }
@@ -593,7 +596,7 @@ def part_d() -> None:
     assert pt.index("mvinv_tick();") < pt.index("gvf_tick();"), "a failed target generation is dropped before the fit"
     run = re.search(r"if \(cv_mv_pgen != cv_mv_bgen\) \{([^}]*)\}", cl)
     assert run and "cv_mv_bgen = cv_mv_pgen;" in run.group(1) and re.search(r"cv_mv_bad = [^;]*\b0u?;", run.group(1))
-    assert "if (r > 0 && cv_mv_wpstrict) r = canvas_mv_check_k(mst, .5f);" in cl
+    assert "if (r > 0 && (cv_mv_wpstrict & 1u)) r = canvas_mv_check_k(mst, .5f);" in cl
     assert cl.count("gv_mvfg_invalid_gen(cv_mv_pgen);") == len(re.findall(r"\bgv_mvfg_invalid_gen\(", cl)) >= 1
     assert "#define GVF_FREE_FIT 0" in (SRC / "gvfit.c").read_text(encoding="utf-8")
     floats = int(re.search(r"#define GVF_STATS_FLOATS (\d+)u", gh).group(1))
@@ -605,7 +608,7 @@ def part_d() -> None:
     # speed3: the own flow is loaded only in the 64 sample cells (own_l under on_grid, phi own), still before the store
     own = [m.start() for m in re.finditer(r"own_l = \[(?:_ldf\(k, cf, |k\.read\('corrected_flow', )", gmv)]
     assert own and "k.e(f'  br i1 {on_grid},label %own_ld,label %own_done')" in gmv
-    assert max(own) < gmv.index("k.store_vector('corrected_flow', i, [ax, ay, bx, by])")
+    assert max(own) < gmv.index("k.store_vector('corrected_flow', i, ab_s)")
     print("D static: canvas hook in the shadow of a wide target, gmv_stats 3 x 64 x 4 floats (block 1 at 256, block 2 "
           "at 512), own flow read before gmv_resolve overwrites it, GV_FIT on in the plugin")
 
@@ -674,19 +677,19 @@ int main(void)
     ASSERT(V.ok && V.wide && !V.seeded && V.hyp == 0 && !strcmp(V.dec.name, "px"));
     /* G1: shadow frames reach the fit; while it cannot decide, the journal says why (before f1x: nothing at all) */
     notes_clear(); log_clear();
-    for (int t = 0; t < 90; t++) {
+    for (int t = 0; t < 86; t++) {
         uint32_t tt[8], b, gen; uint64_t a; float sc;
         ASSERT(gv_mvfg_target(tt, &a, &b, &gen, &sc) == 1);
         mkbad(t);
         gv_mvfg_fit(sst, gen);
-        gv_mvfg_fit(sst, gen);                       /* the box is full: dropped, counted */
+        for (int k = 0; t == 0 && k < 6; k++) gv_mvfg_fit(sst, gen);   /* one in the box, four wait, two are dropped and counted */
         gvf_tick();
     }
     dump_notes();
     ASSERT(seen("GVF fit of 1524c80000 (16_16 FLOAT 1920x1080) started"));
     ASSERT(notes("GVF start 1524c80000 16_16 FLOAT 1920x1080") == 1);
     ASSERT(notes("GVF 1524c80000 first frame 'px': frames 1 inf 0 | cells ok 0 still 0 eown 64 big 0 nan 0") == 1);
-    ASSERT(notes("GVF 1524c80000 pending 'px': frames 90 inf 0 | cells ok 0 still 0 eown 5760 big 0 nan 0 | busy 90 skip 0") == 1);
+    ASSERT(notes("GVF 1524c80000 pending 'px': frames 90 inf 0 | cells ok 0 still 0 eown 5760 big 0 nan 0 | busy 2 skip 0") == 1);
     ASSERT(notes("GVF 1524c80000 no evaluation yet (0 informative frames of 4)") == 2);
     ASSERT(!notes("FIT ") && !g_gvf.decided);
     printf("G1 ok\n");

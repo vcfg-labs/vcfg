@@ -1,14 +1,19 @@
 // VCFG in-game overlay renderer (see vov.h). Layout follows the approved in-game menu design.
 #include "vov.h"
 #include "vov_fonts.h"
+#include "season.h"
 
 // Palette: 0 transparent, 1..7 solid colours, 16.. text blends (16 coverage levels per fg/bg pair).
 enum { C_NONE, C_CREAM, C_INK, C_YELLOW, C_RED, C_BLUE, C_GREY, C_SEL, C_N };
 static const uint32_t k_rgb[C_N] = { 0, 0xefeee8, 0x0b0b0b, 0xf5d23a, 0xf2502e, 0x4f86e6, 0x8c8a82, 0xe2e0d6 };
+#if VCFG_NEW_YEAR
+#include "newyear_menu.h"   // k_rgb means the table of what is drawn: the menu's festive one, or the one above for the counter
+#endif
 
 typedef struct { uint8_t *pix; uint32_t *pal; unsigned w, h; int npairs; uint8_t pf[15], pb[15]; } Canvas;
 
 static uint8_t *g_mem;
+static unsigned g_cnt_w[2];            // the widest counter so far: SMALL, DETAIL
 static size_t g_buf_sz = VOV_BUF_SZ;   // bytes per buffer
 static unsigned g_nbuf = VOV_NBUF, g_max_h = VOV_MAX_H;
 static int g_cur;                 // buffer drawn last
@@ -120,7 +125,11 @@ static int pair(Canvas *c, int fg, int bg)
     for (int i = 0; i < c->npairs; i++) if (c->pf[i] == fg && c->pb[i] == bg) return i;
     if (c->npairs == 15) return 0;
     int i = c->npairs++; c->pf[i] = (uint8_t)fg; c->pb[i] = (uint8_t)bg;
-    for (unsigned t = 0; t < 16; t++) c->pal[16 + i * 16 + t] = pack(mix(k_rgb[bg], k_rgb[fg], t), 255);
+    uint32_t ink = k_rgb[fg];
+#if VCFG_NEW_YEAR
+    ink = ny_ink(fg, bg);
+#endif
+    for (unsigned t = 0; t < 16; t++) c->pal[16 + i * 16 + t] = pack(mix(k_rgb[bg], ink, t), 255);
     return i;
 }
 
@@ -221,6 +230,7 @@ static uint32_t hash(const void *p, size_t n)
 static const uint8_t *g_last;
 void vov_init(uint8_t *mem)
 {
+    g_cnt_w[0] = g_cnt_w[1] = 0;
     g_mem = mem; g_buf_sz = VOV_BUF_SZ; g_nbuf = VOV_NBUF; g_max_h = VOV_MAX_H; g_cur = 0; g_tick = 0; g_last = 0;
     for (unsigned i = 0; i < VOV_NBUF; i++) { g_hash[i] = 0; g_used[i] = 0; }
 }
@@ -291,6 +301,9 @@ int vov_menu(const VovMenu *m, const uint8_t **pal, const uint8_t **pix, unsigne
 {
     if (!g_mem) return 0;
     fmt_sync();
+#if VCFG_NEW_YEAR
+    ny_rgb = ny_menu_rgb;
+#endif
     const int W = (int)VOV_W, PAD = 24, HEAD = m->status[0] || m->nrows ? 168 : 152 /* the rows of a menu stay where they are, whatever its line says */, FOOT = m->note[0] ? 84 : 56;
     int total = m->nrows > 16 ? 16 : m->nrows;
     int nrows = total, ROW = 58;
@@ -324,6 +337,9 @@ int vov_menu(const VovMenu *m, const uint8_t **pal, const uint8_t **pix, unsigne
         else fit_words(t, room);   // the game's name alone, as many words of it as there is room for
         text(&c, &vov_mono20, x, 40, t, C_INK, C_YELLOW, 1, W - PAD - 70);
         mark(&c, W - PAD - 56, 22, 14);
+#if VCFG_NEW_YEAR
+        NY_FIR(&c, W - PAD - 56, 64);
+#endif
         fmt_x10(line, (m->out_fps_x10 + 5) / 10 * 10, 0);
         x = text(&c, &vov_big84, PAD - 4, 134, line, C_INK, C_YELLOW, -2, 0);
         char from[24] = "FROM "; fmt_x10(from + 5, (m->game_fps_x10 + 5) / 10 * 10, 0);
@@ -385,6 +401,9 @@ int vov_counter(const VovCounter *k, const uint8_t **pal, const uint8_t **pix, u
 {
     if (!g_mem) return 0;
     fmt_sync();
+#if VCFG_NEW_YEAR
+    ny_rgb = ny_plain_rgb;
+#endif
     char num[12], raw_ms[16], ms[48];
     fmt_x10(num, (k->out_fps_x10 + 5) / 10 * 10, 0);
     fmt_x10(raw_ms, k->frame_ms_x10, 1);
@@ -402,19 +421,25 @@ int vov_counter(const VovCounter *k, const uint8_t **pal, const uint8_t **pix, u
         ms[i] = 0;
     }
     size_t n = slen(ms);
-    int nw = text_w(&vov_big40, num, -1) + 32, mw = k->detailed ? text_w(&vov_mono20, ms, 1) + 36 : 0;
+    const char *const game = k->game;
+    const int gw = k->detailed && game[0] ? text_w(&vov_mono20, game, 1) : 0, sw = text_w(&vov_mono20, ms, 1);
+    int nw = text_w(&vov_big40, num, -1) + 32, mw = k->detailed ? (gw > sw ? gw : sw) + 36 : 0;
     unsigned W = ((unsigned)(nw + mw) + 15u) & ~15u, H = 64;
     if (W > VOV_W) W = VOV_W;
+    // Never narrower again: a game that does not clear the edge of its picture (CUSA08609, 5 % on each side) keeps what stood beside the new panel
+    if (W < g_cnt_w[k->detailed != 0]) W = g_cnt_w[k->detailed != 0]; else g_cnt_w[k->detailed != 0] = W;
+    if (!mw) nw = (int)W;
     VovCounter key = *k; key.out_fps_x10 = (k->out_fps_x10 + 5) / 10 * 10;
-    uint32_t hs = hash(&key, sizeof(key)) ^ hash(ms, n) ^ 0x434E5452u;
+    uint32_t hs = hash(&key, sizeof(key)) ^ hash(ms, n) ^ 0x434E5452u ^ W << 8;
     int buf = pick(hs);
     if (!g_hash[buf]) {
         Canvas c; canvas_begin(&c, buf, W, H);
         int split = (int)W > nw ? (int)W - nw : 0;
         if (!mw) rect(&c, 0, 0, split, (int)H, C_NONE);
-        if (mw) { rect(&c, 0, 0, split, (int)H, C_INK); text(&c, &vov_mono20, 18, 40, ms, C_YELLOW, C_INK, 1, split - 8); }
+        if (mw) { rect(&c, 0, 0, split, (int)H, C_INK); text(&c, &vov_mono20, 18, gw ? 54 : 40, ms, C_YELLOW, C_INK, 1, split - 8); }
+        if (gw) text(&c, &vov_mono20, 18, 27, game, C_CREAM, C_INK, 1, split - 8);
         rect(&c, split, 0, nw, (int)H, C_YELLOW);
-        text(&c, &vov_big40, split + 16, 47, num, C_INK, C_YELLOW, -1, 0);
+        text(&c, &vov_big40, split + (mw ? 16 : (nw - text_w(&vov_big40, num, -1)) / 2), 47, num, C_INK, C_YELLOW, -1, 0);
         round_corners(&c, 0, 0, (int)W, (int)H, 10);
         vov_commit(&c, buf);
         g_hash[buf] = hs;

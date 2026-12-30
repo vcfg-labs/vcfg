@@ -29,8 +29,8 @@ def extract_func(src: str, sig: str) -> str:
     raise RuntimeError(f"Unclosed function: {sig}")
 
 
-fn_priv_enter = extract_func(MAIN_C, "static int hz_priv_enter(")
-fn_priv_leave = extract_func(MAIN_C, "static void hz_priv_leave(")
+fn_priv_enter = next(l for l in (ROOT / "classic" / "source" / "start_mark.h").read_text(encoding="utf-8").splitlines() if l.startswith("static inline int sm_same_run(")) + "\n" + extract_func(MAIN_C, "static int hz_priv_enter(")
+fn_priv_leave = extract_func(MAIN_C, "static int hz_priv_back(") + "\n" + extract_func(MAIN_C, "static void hz_priv_leave(")
 fn_live_read = extract_func(MAIN_C, "static int hz_live_marker_read(")
 fn_live_write = extract_func(MAIN_C, "static void hz_live_marker(")
 fn_live_clear = extract_func(MAIN_C, "static void hz_live_marker_clear(")
@@ -68,8 +68,11 @@ TIER_H = (ROOT / "classic" / "source" / "c236tier.h").read_text(encoding="utf-8"
 fn_c236_alloc = extract_func(TIER_H, "static int cv_c236_alloc(")
 c236_copies = re.findall(r"memcpy\(w \+ (\w+), (\w+), (\w+) \* 4u\);", fn_c236_alloc)
 assert len(c236_copies) >= 20
-_i = MAIN_C.index("        if (g_canvas_mode && g_inject_on == 8 &&\n            !__atomic_load_n(&cv_c236_user_off")
+_i = MAIN_C.index("        if (g_canvas_mode && g_inject_on == 8 &&\n            (!__atomic_load_n(&cv_c236_user_off")
 _j = MAIN_C.index("        // c236fix: the live A/B toggle of the tier's arbiter", _i)
+_live = (ROOT / "classic" / "source" / "canvas_live.h").read_text(encoding="utf-8").replace("\r\n", "\n")
+_k = _live.index("            static uint32_t s_ran, s_held;")
+IDLE = _live[_k:_live.index("        }\n", _k)]
 c236_code = "\n".join([
     *(f"#define {at} 0u\n#define {n} 1u\nstatic const uint32_t {code}[1] = {{ 0u }};" for at, code, n in c236_copies),
     fn_c236_alloc,
@@ -77,6 +80,7 @@ c236_code = "\n".join([
     extract_func(MAIN_C, "static void canvas_c236_setup("),
     extract_func(MAIN_C, "static void hz_sync_fg_ver("),
     "static void c236_io_tick(void)\n{\n" + MAIN_C[_i:_j] + "}",
+    "static void c236_idle_frame(uint32_t vec)\n{\n" + IDLE + "}",
 ])
 fn_med3 = extract_func(MAIN_C, "static uint32_t med3_u32(")
 hfr60_core = MAIN_C[MAIN_C.index("/* hfr60 regime core */"):MAIN_C.index("/* end hfr60 regime core */")]
@@ -188,7 +192,7 @@ static size_t g_cv_fail_need = 0, g_cv_fail_free = 0, g_cv_fail_short = 0;
 #define CV_SFENCE() ((void)0)
 static int g_canvas_mode = 0, g_inject_on = 8, g_mbuf_state = 1, g_mem_hibernating = 0, g_c236_file_present = 0, g_c236_file_on = 0;
 static int g_cv_c236 = 0, g_cv_lite = 0, g_cv_720 = 0, g_cv_np = 0, g_cv_hist = 0;
-static volatile int g_safe_active = 1, cv_c236_user_off = 0, g_cv_c236_oom = 0;
+static volatile int g_safe_active = 1, cv_c236_user_off = 0, cv_c236_low = 0, cv_c236_idle = 0, g_cv_c236_oom = 0;
 static uint8_t g_work_mem[16], *g_work = g_work_mem, *cv_c236_work = NULL;
 static uint32_t cv_c236_flex = 0, cv_c236_prev = 0, cv_c236_keep = 0, cv_c236_zc_seq = 0, cv_c236_pm_seq = 0, cv_c236_ep_seq = 0;
 static uint32_t cv_last_used_c236 = 0;
@@ -989,6 +993,23 @@ static int case_hz5_c236_toggle_while_draining(void) {
         c236_io_tick();
         ASSERT(g_flex_allocs == 1 && g_flex_frees == 1 && !cv_c236_work && g_cv_c236 == 0);
     }
+    /* 2.37, a check of vectors has asked for the work and the vectors are the game's: 5.5 MB go back, and do not come again for a request from before */
+    g_cfg.fg_ver = 2; hz_sync_fg_ver(); g_flex_allocs = g_flex_frees = 0; g_mock_gpu_busy = 0;
+    cv_c236_ask = 1u; c236_io_tick(); ASSERT(g_cv_c236 == 2 && cv_c236_work);
+    cv_c236_ask = 1u; cv_c236_idle = 1;
+    for (int i = 0; i < 9; i++) c236_io_tick();
+    ASSERT(!cv_c236_work && g_flex_allocs == 1 && g_flex_frees == 1 && g_cv_c236 == 1);
+    cv_c236_idle = 0; c236_io_tick(); ASSERT(g_cv_c236 == 2 && cv_c236_work && g_flex_allocs == 2);   /* the vectors are gone: a frame asks */
+    cv_c236_idle = 1; for (int i = 0; i < 3; i++) { g_mock_gpu_busy = 1; c236_io_tick(); } cv_c236_idle = 0; c236_io_tick();
+    ASSERT(g_cv_c236 == 2 && cv_c236_work && g_flex_frees == 1);                                         /* gone before the GPU let go: it stays */
+    g_cfg.fg_ver = 1; hz_sync_fg_ver(); g_mock_gpu_busy = 0; for (int i = 0; i < 6; i++) c236_io_tick();
+    /* the canvas: when that is so */
+    { uint32_t vec = 2u; g_cv_c236 = 2; cv_c236_prev = 0u;
+      for (int i = 0; i < 300; i++) { c236_idle_frame(vec); ASSERT(!cv_c236_idle); }                     /* being checked */
+      vec = 1u; for (int i = 0; i < 119; i++) { c236_idle_frame(vec); ASSERT(!cv_c236_idle); } c236_idle_frame(vec); ASSERT(cv_c236_idle);
+      c236_idle_frame(0u); ASSERT(!cv_c236_idle); cv_c236_prev = 1u; c236_idle_frame(0u); cv_c236_prev = 0u;
+      for (int i = 0; i < 300; i++) { c236_idle_frame(1u); ASSERT(!cv_c236_idle); }                      /* a frame of the tier has run: kept, as ever */
+      g_cv_c236 = 0; }
     g_canvas_mode = 0; g_cfg.fg_ver = 0;
     return 0;
 }
@@ -1101,6 +1122,8 @@ static int case_a_start_asks_only_what_it_knows(void) {
     fresh(); g_hz_apply_req = HZ_ASKED; TICK(); g_mock_now += 11000000ull; g_flips += 60; TICK(); ASSERT(!file_exists(LOG_DIR "/hz_try"));
     fresh(); TICK(); ASSERT(g_out_hz == 120);                                             /* outlived: as before */
     g_mock_root = (g_mock_root >> 32 << 32) + 0x0429eee8u; fresh(); TICK(); ASSERT(g_out_hz == 120);          /* another node of the same kernel, whatever the clock says or how long it rested */
+    /* the same run of the console has two numbers, 2 apart: closed early, not a console that stood still */
+    for (int i = 0; i < 6; i++) { g_mock_root ^= 2ull << 32; fresh(); TICK(); ASSERT(g_out_hz == 120 && !g_hz_last_err); }
     /* nobody can tell which run of the console it is: closed, so it is asked for; what is known of before still counts */
     static const uint64_t dark[] = { 0, 0xffffffff82201f00ull, 0x0000000812340000ull };
     for (int i = 0; i < 3; i++) { const uint64_t keep = g_mock_root; g_hz_kern = 0; g_mock_root = dark[i]; fresh(); TICK(); ASSERT(g_out_hz == 120 && !g_hz_last_err && !g_hz_kern); g_mock_root = keep; REBOOT(); fresh(); TICK(); ASSERT(g_out_hz == 120); }

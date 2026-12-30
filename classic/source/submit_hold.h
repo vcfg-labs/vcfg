@@ -85,5 +85,6 @@ static inline int sh_stop_read(const char *t, const char *version)
 /* end shold core */
 static volatile uint64_t g_sh_held_at;     // when the flip thread was held last, and by what (sh_stop_kind)
 static volatile int g_sh_held_kind;
-static volatile int g_warm_held;           // the flip thread is being held: what the proof in fgok-<T> says (main.c, WARM OFF)
+static volatile int g_warm_held;           // the flip thread is being held: what the proof in fgok-<T> says (main.c, WARM OFF) ...
+static volatile int g_pair_late;           // ... and the pairs of the last two seconds took longer than theirs (pace_resync.h PairWatch)
 static int g_sh_stop;                      // what the last crash report said: 1 it is not held to its pairs, 2 nor to the player's lock

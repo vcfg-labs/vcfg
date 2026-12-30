@@ -39,6 +39,7 @@ typedef struct {
     unsigned out_fps_x10, frame_ms_x10;
     int detailed;         // 0: number only, 1: frame time + number
     char badge[24];       // optional engine/Hz badge drawn in detailed box (e.g. "QUALITY X4 120HZ")
+    char game[40];        // optional line above it, about the game itself (vov_game_line); the panel stays as high as it was
 } VovCounter;
 
 // mem: VOV_MEM_SZ bytes of CPU-writable, GPU-readable memory.

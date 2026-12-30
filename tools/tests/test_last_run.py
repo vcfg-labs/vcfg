@@ -72,6 +72,11 @@ int main(int argc, char **argv)
     for (int i = 0; i < 60; i++) { LrSec s = { 1u, 0xffffffffu, 0xffffffffu, 0xffffffffu, 0xffffffffu, 0xffffffffu, 1u, 0xffffffffu, 1u }; lr_add(&r, &s); }
     show("widest", &w, 1);
     printf("## small %d\n", lr_format(b, 200, &r, &w, 1));
+    for (int half = 0; half < 2; half++) {             /* free60.h: the gaps alone are filled, 56 + 4; a start that is done with that for more than half of the minute is none of them */
+        memset(&r, 0, sizeof(r));
+        for (int i = 0; i < 60; i++) { LrSec s = { 1000000u, 56u, 4u, 600u, 0u, 0u, 0u, 0u, 0u, half ? i > 31 : 1u }; if (half && !s.fill) s.made = 0u; lr_add(&r, &s); }
+        show(half ? "rested" : "filled", &x, 0);
+    }
 
     printf("## plays %d %d %d %d %d %d\n", lr_plays(1000000u, 30, 30, 0, 0), lr_plays(1000000u, 30, 30, 0, 1), lr_plays(1000000u, 5, 0, 0, 0),
            lr_plays(1000000u, 30, 30, 20, 0), lr_plays(1000000u, 30, 0, 0, 0), lr_plays(0u, 30, 0, 0, 0));
@@ -102,10 +107,12 @@ int main(int argc, char **argv)
 # opt_status.h opt_fg and the plugin's inert texts -> the word
 WHY = {
     "flip count": "counts", "60 fps game, set 120 Hz first": "native60", "60 fps game: set 120 Hz": "native60", "60 fps game": "native60",
-    "not needed, the game makes 60": "native60", "crashed again: RETRY in the app": "crashed", "crashed before, play on a minute": "crashed",
-    "failed twice, restart to try again": "crashed", "restart the game to use it": "restart", "starts in about 10 seconds": "starting", "starting": "starting",
-    "stopped, restart the game": "stopped", "crisis": "memory", "native: memory crisis": "memory", "paused, own fps under 25": "slow",
-    "paused, no GPU time for a picture": "gpu", "paused, the game alone shows more": "alone", "paused, the GPU is full here": "gpu",
+    "not needed, the game makes 60": "native60", "not needed, the game makes 120": "native60", "not needed, the game makes 100": "native60", "looking at the game's own rate": "starting", "paused, the game does better alone": "better",
+    "crashed again: RETRY in the app": "crashed", "crashed before, play on a minute": "crashed",
+    "failed twice, restart to try again": "crashed", "restart the game to use it": "restart", "starts in about 10 seconds": "starting", "looking at the game's rate": "starting", "starting": "starting",
+    "stopped, restart the game": "stopped", "crisis": "memory", "native: memory crisis": "memory", "low memory, restart the game": "memory", "paused, own fps under 25": "slow",
+    "paused, no GPU time for a picture": "gpu", "paused, the game alone shows more": "alone", "paused, the GPU is full here": "gpu", "paused, frames come too late here": "late",
+    "off till restart: the game stalled": "stall",
     "safe canvas lowmem": "memory", "safe no display mem": "memory", "no mbuf (3)": "memory", "safe canvas hdr pq": "hdr", "hdr/fmt": "format", "fmt 0x88740000": "hdr",
     "res 3840x2160": "size", "canvas res": "size", "safe pro res hdr": "hdr", "safe canvas format": "format", "safe pro classic strike": "paused", "safe mode": "paused",
     "no gnm flip": "no_frames", "INERT: SAFE CANVAS GPU BUSY": "gpu", "safe vcfg conflict": "two_vcfg", "safe register failed": "unable", "pro_try gpu_timeout": "paused",
@@ -163,6 +170,8 @@ def main() -> None:
     n = fields(d["none"][1])
     assert (n["fg"], n["why"], n["next"], n["real_pct"], n["shown_fps"]) == ("0", "memory", "1", "0", "30.0"), n
     assert not {"gpu_ms", "room_ms", "mult", "tier", "rung", "vectors", "ran"} & set(n), n   # nothing generated: nothing of that kind to say
+    z, y = fields(d["filled"][1]), fields(d["rested"][1])
+    assert (z["fg"], z["fill"], z["own_fps"], z["shown_fps"], z["real_pct"]) == ("1", "1", "56.0", "60.0", "7") and "fill" not in y and y["fg"] == "0" and "fill" not in w, (z, y)
     e = fields(d["empty"][1])
     assert not {"own_fps", "shown_fps", "real_pct", "hz", "size", "hdr", "mem_free_mb", "lat_ms", "why", "tier"} & set(e) and e["play_s"] == "0", e
     f = fields(d["widest"][1])

@@ -8,7 +8,7 @@ C2 pm4scan.c TAA detector: a CS binding depth + 32_32 FLOAT levels 960x540 / 480
    built that way is confirmed (vel_fmt 11); with 16_16 and 32_32 both read the 16_16 is the velocity
 C3 gv.c (test_searchmode driver): a 32_32 FLOAT 960x540 target read by a TAA pass becomes a candidate, goes to the
    canvas check with decode 'px*s' (ax 2 = display / target), the readability check covers 8 bytes per pixel; the
-   pyramid frame gives no 32_32 candidate. The same scenarios on the base tree (768fdb1): no candidate.
+   pyramid frame gives no 32_32 candidate. The same scenarios on the base tree (4df7ccf7): no candidate.
 """
 import importlib.util
 import pathlib
@@ -18,7 +18,7 @@ import sys
 HERE = pathlib.Path(__file__).resolve().parent
 ROOT = HERE.parents[1]
 SRC = ROOT / "classic" / "source"
-BASE = "768fdb1"
+BASE = "4df7ccf7"
 
 
 def load(name: str):

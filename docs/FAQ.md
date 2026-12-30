@@ -35,8 +35,8 @@ Yes, some: the generated frame is shown before the real one, so the real one wai
 ### 11. Wrong colours, or frame generation does not start
 Turn HDR off in the PS4 video settings and in the game, then restart the game.
 
-### 12. "Low memory", or frame generation stays off
-Some games use up the memory before VCFG can start. Turn on Payload Server, use x2, and restart the game (2.38 beta). Some games cannot run it at all.
+### 12. "FG needs one more start", "this game leaves no memory", or frame generation stays off
+Some games use up the memory before VCFG can start. If VCFG asks for one more start, close the game and start it again: the next start keeps some memory for VCFG. If it says that the game leaves no memory, turn on Payload Server and use x2 (2.38 beta). Some games cannot run it at all.
 
 ### 13. Other apps or games crash at start since I installed VCFG
 Use TURN OFF in 04 PLUGIN and restart the console. To clean by hand, edit /data/GoldHEN/plugins.ini over FTP and find the `[CUSAxxxxx]` headers of games you do not have; where the only line below is a VCFG plugin, delete the header and that line. Keep `[default]` and the lines of other plugins, and keep a copy of the file. Up to 2.38-beta3 the VCFG app writes the entries again when you open it.

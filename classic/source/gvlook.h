@@ -27,12 +27,39 @@ static struct {
     volatile uint32_t shown, age; // the buffer the frame is shown in; how many flips came after its own
     volatile uint32_t n;
     const uint32_t *volatile p[GV_LOOK_N];
-    uint32_t bytes[GV_LOOK_N];
+    uint32_t bytes[GV_LOOK_N], uvseq;
     volatile uint32_t busy;      // threads that are writing their lists down
+    int own;                     // this look counts for own[]: its time had come, it was not asked for by somebody else only
     uint32_t lost, cut, hits, more;   // hits: frames in a row that read an older picture; more: looks were added for that
     mcache_t mc, fresh;           // what the kernel said about an address: for one walk, for one question
     pm4_frame_t f;
 } g_look;
+static struct { uint64_t buf[4]; volatile uint32_t n, other, shown, none, every, skip; uint32_t now; } g_look_pair;   // now: this walk is for it; skip: the next one may be of a frame before
+void gv_look_pair(const uint64_t *bufs, uint32_t n, uint32_t every)
+{
+    if (!bufs || n > 4u) { if (g_look_pair.n) __atomic_store_n(&g_look_pair.n, 0u, __ATOMIC_RELEASE); return; }
+    int same = g_look_pair.n == n && g_look_pair.every == every;
+    for (uint32_t i = 0; same && i < n; i++) same = g_look_pair.buf[i] == bufs[i];
+    if (same) return;
+    __atomic_store_n(&g_look_pair.n, 0u, __ATOMIC_RELEASE);
+    for (uint32_t i = 0; i < n; i++) g_look_pair.buf[i] = bufs[i];
+    g_look_pair.other = g_look_pair.shown = g_look_pair.none = 0u;
+    g_look_pair.every = every; g_look_pair.skip = 1u;
+    __atomic_store_n(&g_look_pair.n, n, __ATOMIC_RELEASE);
+}
+uint32_t gv_look_pair_got(void)
+{
+    const uint32_t o = g_look_pair.other, s = g_look_pair.shown, u = g_look_pair.none;
+    return (o < 255u ? o : 255u) | (s < 255u ? s : 255u) << 8 | (u < 255u ? u : 255u) << 16;
+}
+static void look_pair_done(uint32_t drawn, uint32_t me)
+{
+    const int mine = (drawn & me) != 0u, other = (drawn & ~me) != 0u;
+    if (g_look_pair.skip) { g_look_pair.skip = 0u; return; }
+    if (mine == other) { g_look_pair.none++; return; }
+    if (mine) { g_look_pair.shown++; g_look_pair.other = 0u; } else { g_look_pair.other++; g_look_pair.shown = 0u; }
+    g_look_pair.none = 0u;
+}
 
 static int look_readable(const void *p, size_t n, void *u) { (void)u; return mem_okc(&g_look.mc, (uintptr_t)p, n, PROT_CPU_READ); }
 static int look_fresh(const void *p, size_t n, void *u) { (void)u; g_look.fresh.n = 0; return mem_okc(&g_look.fresh, (uintptr_t)p, n, PROT_CPU_READ); }
@@ -50,8 +77,14 @@ static void look_walk(void)
     uint32_t n = __atomic_load_n(&g_look.n, __ATOMIC_ACQUIRE);
     g_look.mc.n = g_look.lost = 0;
     f->readable = look_readable; f->readable_fresh = look_fresh; f->region_end = look_region_end; f->clock = pm4_clock;
-    f->nown = __atomic_load_n(&g_own_looks, __ATOMIC_ACQUIRE) ? __atomic_load_n(&g_nown, __ATOMIC_ACQUIRE) : 0u;
+    f->nown = g_look.own && __atomic_load_n(&g_own_looks, __ATOMIC_ACQUIRE) ? __atomic_load_n(&g_nown, __ATOMIC_ACQUIRE) : 0u;
     for (uint32_t i = 0; i < f->nown; i++) f->own[i] = g_own[i];
+    const uint32_t np = f->nown ? 0u : __atomic_load_n(&g_look_pair.n, __ATOMIC_ACQUIRE);
+    for (uint32_t i = 0; i < np; i++) f->own[i] = g_look_pair.buf[i];
+    if ((g_look_pair.now = np) != 0u) f->nown = np;
+    f->uv_on = 1;                 // velfind.h
+    f->pic_w = g_dw; f->pic_h = g_dh; f->ndisplay = (uint32_t)g_ndisp;   // scene_rect.h
+    for (int i = 0; i < g_ndisp; i++) f->display[i] = g_disp[i];
     f->mode = PM4_SIZES; f->budget_us = GV_LOOK_US << g_look.cut; f->budget_fine = 1; f->max_dwords = 8u << 20;
     pm4_frame_begin(f);           // the registers stay: a game may set some of them once
     pm4_call_begin(f);
@@ -64,6 +97,7 @@ static void look_walk(void)
 // every submit of the game, before the driver has it
 void gv_look_submit(uint32_t count, void *const *dcb, const uint32_t *bytes)
 {
+    vf_submit(count, dcb, bytes); // velfind.h: also the calls gv_rewrite does not see
     if (__atomic_load_n(&g_look.st, __ATOMIC_ACQUIRE) == LOOK_OPEN && dcb && bytes) {
         __atomic_fetch_add(&g_look.busy, 1u, __ATOMIC_SEQ_CST);
         uint32_t at = __atomic_fetch_add(&g_look.n, count, __ATOMIC_ACQ_REL);
@@ -83,7 +117,7 @@ void gv_look_flip(uint32_t shown)
         g_look.n = 0;
         __atomic_store_n(&g_look.st, LOOK_OPEN, __ATOMIC_RELEASE);
     } else if (st == LOOK_OPEN && __atomic_load_n(&g_look.n, __ATOMIC_ACQUIRE)) {
-        g_look.shown = shown;
+        g_look.shown = shown; g_look.uvseq = __atomic_load_n(&g_vf.seq, __ATOMIC_ACQUIRE) + 1u;   // its end is counted behind this flip
         __atomic_store_n(&g_look.age, 0u, __ATOMIC_RELEASE);
         __atomic_store_n(&g_look.st, LOOK_SHUT, __ATOMIC_RELEASE);
     } else if (st == LOOK_SHUT || st == LOOK_WALK) __atomic_add_fetch(&g_look.age, 1u, __ATOMIC_ACQ_REL);
@@ -91,7 +125,7 @@ void gv_look_flip(uint32_t shown)
 // io thread: walks a frame that is noted down, and asks for the next one `every` microseconds after the last. 0 = no more
 void gv_look_io(uint64_t now, uint32_t every)
 {
-    static uint64_t asked;
+    static uint64_t asked, asked_own;
     static uint32_t looks;
     int st = LOOK_SHUT;
     if (__atomic_compare_exchange_n(&g_look.st, &st, LOOK_WALK, 0, __ATOMIC_SEQ_CST, __ATOMIC_ACQUIRE)) {
@@ -104,7 +138,11 @@ void gv_look_io(uint64_t now, uint32_t every)
         const pm4_frame_t *f = &g_look.f;
         const uint32_t age = __atomic_load_n(&g_look.age, __ATOMIC_ACQUIRE);   // over 0: the end of the walk may have read the next frame but one
         const int full = !f->abort && !g_look.lost;   // half a frame, or one with a list gone, can say yes, not no
-        if (f->nown) {   // every look counts, a whole one of the scene as three, a menu or one that came too late as one: there is always an end
+        sr_look(f, full && !age);
+        vf_look(f, g_look.n, g_look.uvseq, full && !age);
+        if (g_look_pair.now) {
+            if (!age) look_pair_done(f->own_drawn ? f->own_drawn : f->own_cs, g_look.shown < f->nown ? 1u << g_look.shown : 0u);
+        } else if (f->nown) {   // every look counts, a whole one of the scene as three, a menu or one that came too late as one: there is always an end
             const uint32_t me = g_look.shown < f->nown ? 1u << g_look.shown : 0u, left = g_own_looks, cost = age || f->draws < 64u ? 1u : 3u;
             const int read = !age && !(f->own_drawn & ~me) && ((f->own_drawn | f->own_cs) & me) && ((f->own_drawn ? f->own_seen : f->own_read) & ~me);
             uint32_t next = left > cost ? left - cost : 0u;
@@ -125,6 +163,13 @@ void gv_look_io(uint64_t now, uint32_t every)
     }
     const uint32_t left = g_nown && !g_own_read ? g_own_looks : 0u, own = !left ? 0u : g_look.hits ? 3000000u : 3000000u << (GV_OWN_LOOKS - left) / 3u;
     if (own && (!every || own < every)) every = own;
+    if (__atomic_load_n(&g_look_pair.n, __ATOMIC_ACQUIRE) && (!every || every > g_look_pair.every)) every = g_look_pair.every;
+    const uint32_t vf = vf_io(now), sr = sr_every();
+    if (vf && (!every || vf < every)) every = vf;
+    if (sr && (!every || sr < every)) every = sr;
     int idle = LOOK_IDLE;
-    if (every && now - asked >= every && __atomic_compare_exchange_n(&g_look.st, &idle, LOOK_ASKED, 0, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) asked = now;
+    if (every && now - asked >= every && __atomic_compare_exchange_n(&g_look.st, &idle, LOOK_ASKED, 0, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
+        asked = now;
+        if ((g_look.own = own && now - asked_own >= own) != 0) asked_own = now;
+    }
 }

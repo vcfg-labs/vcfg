@@ -83,7 +83,8 @@ static int mark_holds(const char *t, const char *v) { return strstr(t, v) != NUL
 static int flag_fd_text(int fd, char *t, size_t c) { (void)c; if (fd < 0) return 0; strcpy(t, sw_flag); return 1; }
 static uint64_t passed;           // time that the model lets go by
 static uint64_t sceKernelGetProcessTime(void) { struct timespec t; clock_gettime(CLOCK_MONOTONIC, &t); return ((uint64_t)t.tv_sec * 1000000u + (uint64_t)t.tv_nsec / 1000u) * FASTER + __atomic_load_n(&passed, __ATOMIC_RELAXED); }
-static int sceKernelUsleep(unsigned u) { usleep(u / FASTER + 1u); return 0; }
+static int slow_title; static uint32_t *title_turns;   /* a slow title: its turn goes on once in 50 looks of the call that waits, whatever a sleep of the host takes */
+static int sceKernelUsleep(unsigned u) { static uint32_t n; usleep(u / FASTER + 1u); if (__atomic_load_n(&slow_title, __ATOMIC_ACQUIRE) && ++n % 50u == 0) __atomic_add_fetch(title_turns, 1u, __ATOMIC_RELAXED); return 0; }
 static size_t sceKernelGetDirectMemorySize(void) { return dm_size; }
 static __thread int own; static __thread int my_tid; static int tids;
 static int scePthreadGetthreadid(void) { if (!my_tid) my_tid = __atomic_add_fetch(&tids, 1, __ATOMIC_RELAXED); return my_tid; }
@@ -646,8 +647,9 @@ static void fine_cases(void)   // units of 128 KB, as in the plugin
     // an empty call goes to the kernel once
     { int n = -1; CHECK(batch(NULL, 0, &n) == (int32_t)0x80020016 && !g_sw.lock); }
     // a call that never comes back leaves the mark, once; a slow title does not
-    CHECK(set_up()); { pthread_t t; sw_lock(); pthread_create(&t, NULL, waits, NULL);
-        for (int i = 0; i < 400; i++) { usleep(1000); __atomic_add_fetch(&g_sw.turns, 1u, __ATOMIC_RELAXED); } CHECK(!marks[0]);
+    CHECK(set_up()); { pthread_t t; sw_lock(); title_turns = &g_sw.turns; __atomic_store_n(&slow_title, 1, __ATOMIC_RELEASE); pthread_create(&t, NULL, waits, NULL);
+        for (int i = 0; i < 400; i++) usleep(1000);
+        CHECK(!marks[0]); __atomic_store_n(&slow_title, 0, __ATOMIC_RELEASE);
         for (int i = 0; i < 20000 && !marks[0]; i++) usleep(1000);
         sw_unlock(); pthread_join(t, NULL); CHECK(!strcmp(marks, "/d/spare_swap-CUSA00001.lost")); }
 }

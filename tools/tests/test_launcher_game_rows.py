@@ -162,6 +162,28 @@ def check(h: LauncherHarness) -> None:
         key(h, sb, CROSS)
         assert not g.s.fg and not mapped(h, sb), "off on the card: no plugin"
         assert "FG OFF/NO PLUGIN" in h.draw_screen(sb.app, 0, detail=0)
+    with Sandbox(h) as sb:                                                    # 120 FPS: only at 100 / 120 Hz, kept over a time at 60 Hz, and no reason of its own to load the plugin
+        g = opened(h, sb, "framegen=1\ntarget_hz=120\nfps_lock=60\nlock_rule=1\n")
+        go(h, sb, 11)
+        key(h, sb, RIGHT)
+        assert "fps_lock=120" in saved(h, sb) and "120 FPS" in h.draw_screen(sb.app, 0, detail=1)
+        h.lib.harness_load_settings(ctypes.byref(sb.app))
+        sb.app.detail, sb.app.row = 1, 11
+        assert g.dev.fps_lock == 9 and "fps_lock=120" in saved(h, sb), "read back, and a save of something else keeps it"
+        key(h, sb, RIGHT)
+        assert "fps_lock=20" in saved(h, sb)
+        key(h, sb, LEFT, LEFT)
+        assert "fps_lock=60" in saved(h, sb)
+        g = opened(h, sb, "framegen=0\ntarget_hz=120\nfps_lock=120\nlock_rule=1\n")
+        assert mapped(h, sb) and "120 FPS" in h.draw_screen(sb.app, 0, detail=1)
+        go(h, sb, 8)
+        key(h, sb, RIGHT)                                                      # 120 -> 60 Hz
+        assert g.s.target_hz == 60 and not mapped(h, sb), "at 60 Hz it is 60: nothing to load the plugin for"
+        L = saved(h, sb) if (sb.cfgdir / f"config-{T}.ini").exists() else ["fps_lock=120"]
+        assert "fps_lock=120" in L and "120 FPS" not in h.draw_screen(sb.app, 0, detail=1), L
+        go(h, sb, 11)
+        key(h, sb, RIGHT)
+        assert g.dev.fps_lock == 1, "from the 60 it shows to 20"
     print("4 FG off: the rows that work without it keep the plugin, the card switches all off")
 
     lock = lambda g: (60, 20, 25, 30, 35, 40, 45, 50, 55)[g.dev.fps_lock]  # noqa: E731                 # 6

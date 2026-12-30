@@ -11,6 +11,8 @@
 //   2.00/f calls per real frame; the address counts from the start of the game's image (patch files add 0x400000)
 // Kinds: eq-vbl, eq-flip, eq-gpu, eq-user, eq-timer, eq-oth, eq-tmo = sceKernelWaitEqueue by the event it brought (tmo: none).
 // The calls the plugin makes itself, and those a system library makes inside a call counted here, are passed through.
+// A call whose first bytes cannot be moved (firmware 11.02: sceKernelUsleep, sceVideoOutWaitVblank, sceVideoOutGetVblankStatus and three more) is taken at
+// the game's own import slot instead (game_imports.h). Then only the calls of the game's own image are seen, and the sleeps of this plugin are not: "vcfg" is 0.
 // The hooks touch only atomics and the tables, never lg(). They stay in place when the plugin is unloaded, because threads
 // are blocked in them (the same rule as sceKernelWaitEqueue in avtrace_voev.h); with g_wm_on = 0 they pass through.
 #pragma once
@@ -289,6 +291,8 @@ static void wm_tick(uint64_t now)   // io thread, every pass
     if (lost) lg("WAITMAP: %u calls not counted (tables full)\n", lost);
 }
 
+static struct { int i; uintptr_t fn; void *hk; const char *name; } g_wm_late[WM_H_N];   // refused below: wm_slots
+static int g_wm_lates;
 // 1 hooked. The rule of voev_hook, and one case more: a relative call among the first bytes, which vcfg_build_stub moves.
 static int wm_hook(int i, uintptr_t fn, void *hk, const char *name)
 {
@@ -299,7 +303,30 @@ static int wm_hook(int i, uintptr_t fn, void *hk, const char *name)
     if (bad == 2 && ((const uint8_t *)fn)[at] == 0xE8u && vcfg_can_patch_pi14(fn, name, &pi)) bad = 0;
     int ok = !bad && vcfg_hook_install(&g_wm_d[i], (uint64_t)fn, hk, name) != NULL;
     lg("WAITMAP: %s %s (reason %d at +%u, first bytes %s)\n", ok ? "hooked" : "NOT hooked", name, bad, (unsigned)at, hex);
+    if (!ok && fn && g_wm_lates < WM_H_N) { g_wm_late[g_wm_lates].i = i; g_wm_late[g_wm_lates].fn = fn; g_wm_late[g_wm_lates].hk = hk; g_wm_late[g_wm_lates++].name = name; }
     return ok;
+}
+// The refused ones at the import slots of the game's image. How many were there. A slot that hz_world.h or submit_hold_ps4.h has taken is not found: not together with those flags.
+static int wm_slots(void)
+{
+    static OrbisKernelModuleInfo mi;
+    static GiImp im[WM_H_N];
+    uint32_t stubs = 0;
+    int n = 0;
+    memset(&mi, 0, sizeof(mi));
+    if (!g_wm_lates || !rs_image(&mi)) return 0;
+    const uint8_t *text = (const uint8_t *)mi.segmentInfo[0].address;
+    const size_t len = rs_readable((uintptr_t)text, mi.segmentInfo[0].size, vcfg_va_readable);
+    for (int k = 0; k < g_wm_lates; k++) im[k] = (GiImp){ g_wm_late[k].fn, 0 };
+    if (len > 256u) gi_slots(im, (uint32_t)g_wm_lates, text, text + len, vcfg_va_readable, &stubs);
+    for (int k = 0; k < g_wm_lates; k++) {
+        const uintptr_t hk = (uintptr_t)g_wm_late[k].hk;
+        g_wm_d[g_wm_late[k].i].StubPtr = (void *)g_wm_late[k].fn;   // before a call can come through the slot
+        const int ok = im[k].slot && gi_put(im[k].slot, &hk, 8, gi_prot(&mi, im[k].slot));
+        n += ok;
+        lg("WAITMAP: %s: %s\n", g_wm_late[k].name, ok ? "at the game's import slot" : im[k].slot ? "its import slot was NOT written" : "the game's image does not call it");
+    }
+    return n;
 }
 // The code around an address from the memory map: at plugin_load the console's module list holds the game's own modules only
 // (3 of them), neither this plugin nor the system libraries. A hook of ours may have split a library's code into several
@@ -358,6 +385,7 @@ static void wm_install(void)
     n += wm_hook(WM_H_PVBL, (uintptr_t)sceVideoOutGetVblankStatus, (void *)&wm_pvbl_hook, "sceVideoOutGetVblankStatus");
     n += wm_hook(WM_H_PEND, (uintptr_t)sceVideoOutIsFlipPending, (void *)&wm_pend_hook, "sceVideoOutIsFlipPending");
     n += wm_hook(WM_H_GPUWAIT, (uintptr_t)sceGnmInsertWaitFlipDone, (void *)&wm_gpuwait_hook, "sceGnmInsertWaitFlipDone");
+    n += wm_slots();
     __atomic_store_n(&g_wm_on, 1, __ATOMIC_RELEASE);
     lg("WAITMAP: on, %d of %d calls hooked, main thread %d, image %p\n", n, WM_H_N, g_wm_main, (void *)g_wm_img);
 }

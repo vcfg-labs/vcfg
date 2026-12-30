@@ -163,13 +163,20 @@ int main(void) {
     CHECK(w.tripped == 0 && w.black_consec == 0u);
     CHECK(PRO_WD_LUMA_MIN > 139180u && PRO_WD_BLACK_CONSEC >= 30u);
 
-    // 6. pro_wd_step: black loading screen < 20s does NOT trip, >= 600 frames with 0 good DOES trip
-    memset(&w, 0, sizeof(w));
-    for (uint32_t i = 0; i < 300u; i++)
-        CHECK(pro_wd_step(&w, 1, 0u, 0u, 0u) == PRO_WD_NONE);
-    for (uint32_t i = 300u; i < PRO_WD_ALLZERO_CONSEC - 1u; i++)
-        CHECK(pro_wd_step(&w, 1, 0u, 0u, 0u) == PRO_WD_NONE);
-    CHECK(pro_wd_step(&w, 1, 0u, 0u, 0u) == PRO_WD_TRIP_ALLZERO);
+    // 6. pro_wd_step: a black loading screen of the game never trips, however long (it did after 600 frames: 16 of 143 strikes in the players' reports).
+    //    The verdict comes with the first lit picture: a good generated one clears the strike as ever, a black one trips after 30 frames
+    for (uint32_t dark = 600u; dark <= 3000u; dark += 2400u) {
+        for (int good = 0; good < 2; good++) {
+            memset(&w, 0, sizeof(w));
+            for (uint32_t i = 0; i < dark; i++)
+                CHECK(pro_wd_step(&w, 1, 0u, 0u, 0u) == PRO_WD_NONE);
+            CHECK(!w.tripped && w.good_frames == 0u && !w.armed_cleared);
+            const uint32_t n = good ? PRO_WD_GOOD_CLEAR : PRO_WD_BLACK_CONSEC;
+            for (uint32_t i = 0; i < n - 1u; i++)
+                CHECK(pro_wd_step(&w, 1, PRO_WD_LUMA_MIN + 1000u, 16u, good ? 12u : 0u) == PRO_WD_NONE);
+            CHECK(pro_wd_step(&w, 1, PRO_WD_LUMA_MIN + 1000u, 16u, good ? 12u : 0u) == (good ? PRO_WD_CLEAR_ARMED : PRO_WD_TRIP_BLACK));
+        }
+    }
 
     // 7. pro_wd_step: 180 good frames clear armed strike; black loading screen after healthy frame does NOT false-trip;
     //    then genuine 150-frame black_frame still trips!

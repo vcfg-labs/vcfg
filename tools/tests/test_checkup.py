@@ -98,6 +98,8 @@ def test_sentences_and_suggestions(h: LauncherHarness) -> None:
         ("enough of them", last(real_pct=80), c(), {}, "Works", CUS_NONE),
         # Performance changes nothing where the game's own vectors make the frames, at x3 / x4, on a Pro and on the classic path
         ("full, game vectors", last(own_fps=26, vectors="game"), c(), {}, "The GPU is full", CUS_SCALE),
+        ("full, still searching", last(own_fps=26, vectors="searching", play_s=599), c(), {}, "The GPU is full", CUS_NONE),
+        ("full, searching for ever", last(own_fps=26, vectors="searching", play_s=600), c(), {}, "The GPU is full", CUS_PERF),
         ("full, camera", last(own_fps=26, vectors="camera"), c(), {}, "The GPU is full", CUS_SCALE),
         ("full, x3", last(own_fps=26, mult=3), c(), {}, "The GPU is full", CUS_SCALE),
         ("full, Pro", last(own_fps=26, pro=1), c(), {}, "The GPU is full", CUS_SCALE),
@@ -111,6 +113,10 @@ def test_sentences_and_suggestions(h: LauncherHarness) -> None:
         ("a probe that has lost count", last(own_fps=25, shown_fps=50, room_ms=104.0), c(), {}, "The GPU is full", CUS_PERF),
         ("45 at 60 Hz", last(own_fps=45, shown_fps=52, real_pct=20), c(), {}, "The game makes 45 by itself", CUS_NONE),
         ("45 at 60 Hz, 120 is there", last(own_fps=45, shown_fps=52, real_pct=20), c(), HZ, "The game makes 45 by itself", CUS_HZ),
+        ("45 at 60 Hz, the gaps are filled", last(own_fps=45, shown_fps=60, real_pct=33, fill=1), c(), {}, "Works: the game makes 45, you see 60.", CUS_NONE),
+        ("45, filled, 120 is there", last(own_fps=45, shown_fps=60, real_pct=33, fill=1), c(), HZ, "Works: the game makes 45, you see 60.", CUS_HZ),
+        ("26, filled", last(own_fps=26, shown_fps=50, real_pct=90, fill=1), c(), {}, "The GPU is full", CUS_PERF),
+        ("50, better alone", last(fg=0, why="better", own_fps=50, shown_fps=50, real_pct=0), c(), {}, "This game makes 50 by itself. Generated frames would cost it more than they add.", CUS_NONE),
         ("32 at 60 Hz, every frame has its picture", last(own_fps=32, shown_fps=63), c(), HZ, "Works: the game makes 32, you see 63.", CUS_NONE),
         # changed since: the numbers are not those of the next start
         ("mode changed since", last(own_fps=26), c(2), {}, "The GPU is full", CUS_NONE),
@@ -131,11 +137,20 @@ def test_sentences_and_suggestions(h: LauncherHarness) -> None:
         ("on a Pro", last(hz=120, room_ms=9.0, pro=1), c(hz=120), {}, "Works", CUS_NONE),
         # no frames, and why
         ("hdr", last(fg=0, why="hdr", hdr=1), c(), {}, "HDR is on. VCFG needs it off.", CUS_NONE),
-        ("memory", last(fg=0, why="memory"), c(), {}, "This game left no memory for generated frames.", CUS_NONE),
-        ("memory, the next start", last(fg=0, why="memory", next=1), c(), {}, "Close the game and start it again.", CUS_NONE),
+        ("memory", last(fg=0, why="memory"), c(), {}, "This game leaves no memory for generated frames.", CUS_NONE),
+        ("memory, the next start", last(fg=0, why="memory", next=1), c(), {}, "One more start is needed: close the game and start it again.", CUS_NONE),
         ("gpu", last(fg=0, why="gpu", own_fps=24), c(), {}, "The GPU is full: the game makes 24, and VCFG added nothing.", CUS_NONE),
+        ("late, a VideoOut title", last(fg=0, why="late", own_fps=30, all_pct=0), c(), {}, "Generated frames come too late for this game, so VCFG adds none.", CUS_NONE),
+        ("late at the end only", last(fg=0, why="late", own_fps=30, all_pct=80), c(), {}, "At the end, generated frames came too late for this game.", CUS_NONE),
+        ("held for half a second each", last(fg=0, why="stall", own_fps=30, all_pct=0), c(), {}, "Each generated frame stopped this game for half a second, so VCFG makes none.", CUS_NONE),
+        ("that, and off", last(fg=0, why="stall", own_fps=30), c().replace("framegen=1", "framegen=0"), {}, "Frame generation is off: you switched it off", CUS_NONE),
+        ("late, and off", last(fg=0, why="late", own_fps=30), c().replace("framegen=1", "framegen=0"), {}, "Frame generation is off: you switched it off", CUS_NONE),
         ("slow, nobody has measured the GPU", last(own_fps=24, shown_fps=48, room_ms=None, engine="classic"), c(), {}, "The game is slow here: it makes 24, you see 48.", CUS_NONE),
         ("only a title screen", last(fg=0, why="noplay", own_fps=None, shown_fps=None, real_pct=None, last_s=0, play_s=0), c(), {}, "The last start showed only a menu or a still picture.", CUS_NONE),
+        ("a menu of 60, slow in play, the next start is another way", last(fg=0, why="native60", next=1, own_fps=30, shown_fps=30), c(), {}, "Close the game and start it again.", CUS_NONE),
+        ("the same without a next start", last(fg=0, why="native60", own_fps=30, shown_fps=30), c(), {}, "This game already makes 60.", CUS_NONE),
+        ("the same, FG off since", last(fg=0, why="native60", next=1, own_fps=30, shown_fps=30), c().replace("framegen=1", "framegen=0"), {}, "Frame generation is off: you switched it off", CUS_FG),
+        ("better alone, no rate known", last(fg=0, why="better", own_fps=None, shown_fps=None, real_pct=None, last_s=8), c(), {}, "This game does better without generated frames.", CUS_NONE),
         ("60 already, and a restart", last(fg=0, why="restart", next=1, own_fps=59.9, shown_fps=59.9), c(), {}, "This game already makes 60.", CUS_NONE),
         ("off then, on now", last(fg=0, why="off"), c(), {}, "Frame generation was off in the last start. It is on now.", CUS_NONE),
         ("a word of a later plugin", last(fg=0, why="tomorrow"), c(), {}, "No frames were generated, and VCFG does not know why.", CUS_NONE),
@@ -243,7 +258,7 @@ def test_cross_does_it_and_takes_it_back(h: LauncherHarness) -> None:
 def test_retry_only_when_something_is_given_up(h: LauncherHarness) -> None:
     notes = {
         "safe_T__state": ("2\n", CUP_START), "late60_T__strike": ("late60 2\n", CUP_START), "pro_try_T__strike": ("x\n", CUP_START),
-        "pro_cls_T__strike": ("x\n", CUP_START), "state_T__ini": ("fail_count = 1\n", CUP_START), "adapt_T__ini": ("framegen = 0\n", CUP_START), "netpool_T__nopool": ("x\n", CUP_POOL),
+        "pro_cls_T__strike": ("x\n", CUP_START), "state_T__ini": ("boot_pending=1\nfail_count=1\n", CUP_START), "adapt_T__ini": ("framegen = 0\n", CUP_START), "netpool_T__nopool": ("x\n", CUP_POOL),
         "classic_T__auto": ("CANVAS LOWMEM\n", CUP_CLASSIC), "scanout_T__lost": ("x\n", CUP_SMALL), "ownpool_T__low": ("x\n", CUP_SMALL), "canvres_T__lost": ("x\n", CUP_SMALL),
         "camvec_T__strike": ("camvec 2\n", CUP_PART), "memstrike_T__ini": ("sysflex_off = 1\n", CUP_PART), "betaexp_T__ini": ("off = 1\n", CUP_PART),
         "rmode_T__txt": ("01.00 none 1 end\n", CUP_SCALE), "uncap_T__txt": ("01.00 none 1 end\n", CUP_UNLOCK), "pad_T__txt": ("01.00 none 1 end\n", CUP_PAD),
@@ -516,8 +531,9 @@ def test_installation_and_reports(h: LauncherHarness) -> None:
             h.lib.harness_startup(ctypes.byref(a))
             assert say(a) == ["Installed right: the plugins are in place, and plugins.ini names 2 games."] and not a.inst_bad, say(a)
             # Payload Server: what the newest netpool file says, not an older one
-            NO, YES = "NETPOOL RESULT NP-NO-CREATOR (the creator was not sent)\n", "AUTOSTART SENT 28680 bytes\nphyshm_open -> 27\n"
-            for old, new, off in ((YES, NO, True), (NO, YES, False)):
+            NO, YES = "AUTOSTART SEND FAILED rc -2 at connect (98) errno 61\nNETPOOL RESULT NP-NO-CREATOR (the creator was not sent)\n", "AUTOSTART SENT 28680 bytes\nphyshm_open -> 27\n"
+            SLOW = "AUTOSTART SENT 28680 bytes\nNETPOOL RESULT NP-NO-CREATOR (no ready file from the creator; nothing was taken)\n"   # the server was on
+            for old, new, off in ((YES, NO, True), (NO, YES, False), (NO, SLOW, False)):
                 for i, (n, t) in enumerate((("CUSA08519", old), (CID, new))):
                     os.utime(sb.write_cfg(f"netpool-{n}.txt", t), (1000 + i, 1000 + i))
                 sb.write_cfg("netpool", "*\n")

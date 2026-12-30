@@ -145,7 +145,7 @@ class TestSubmitHold(unittest.TestCase):
                 for jitter in (.5, 2.0):
                     for own in (33333.0, 33366.7, 33396.0):
                         kw = dict(gpu=gpu, jitter=jitter, seed=seed, own=own)
-                        a, b = self.play(**kw), self.play(submit_own=1, **kw)
+                        a, b = self.play(pacefix=0, **kw), self.play(submit_own=1, **kw)      # held as in beta 4: with SUBMIT FIRST the held game is as even as this one
                         self.assertLess(b.late, .1, kw)
                         self.assertLess(b.hold, .1, kw)
                         self.assertEqual((b.over, b.end["over"], b.end["lost"]), (0, 0, 0), kw)
@@ -279,7 +279,7 @@ class TestSubmitHold(unittest.TestCase):
         self.assertIn("if (g_submit_own && (g_sh_stop = stop)) {\n            g_own_pace.own = 1;", MAIN)
         facts = (SRC / "crash_facts.h").read_text(encoding="utf-8")
         self.assertIn("sh_stop_kind(scePthreadGetthreadid() == g_cf_flip_tid, g_sh_held_at, us, g_sh_held_kind, g_sh_stop)", facts)
-        self.assertEqual(len(re.findall(r"g_sh_held_at = ", MAIN)), 2)
+        self.assertEqual(len(re.findall(r"g_sh_held_at = ", MAIN)), 3)      # the pacers before the submit, the lock, PHASE60
         self.assertLess(load.index("g_submit_own = "), load.index("sh_boot();"))
         self.assertLess(load.index("hzw_boot();"), load.index("fo_boot();"))
         self.assertLess(load.index("fo_boot();"), load.index("sh_boot();"))                  # the last one in the slot calls the one before

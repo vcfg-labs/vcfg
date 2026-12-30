@@ -41,6 +41,7 @@ enum {
     FGW_NATIVE_PATH,    // real frames flipped but none reached the FG decision, and no exit above took them
     FGW_NO_FLIPS,       // the game did not flip in the window
     FGW_NOT_SHOWN,      // the hooks generated, but no generated frame was seen on screen
+    FGW_VOUT_LATE,      // vout_letgo.h: generated frames were never ready for their VideoOut flip, a pause
     FGW_UNSEEN,         // too few of the window's refreshes were seen to say FGW_NOT_SHOWN
     FGW_N
 };
@@ -51,7 +52,7 @@ static inline const char *fgs_why_name(uint32_t w)
         "none", "hibernation", "safe_mode", "inert", "config_off", "fg_off", "game_60fps", "fg60_hold", "not_mode8",
         "no_work", "shader", "format", "resolution", "buffer_index", "mid_buffers", "gov_busy", "canvas_fault",
         "canvas_stop", "canvas_skip", "too_many_dcb", "no_scratch", "bad_dcb", "no_flip_packet", "gpu_not_ready", "upscale_pass",
-        "no_room", "native_path", "no_flips", "not_shown", "unseen" };
+        "no_room", "native_path", "no_flips", "not_shown", "vout_late", "unseen" };
     return w < FGW_N ? k[w] : "?";
 }
 
@@ -60,6 +61,7 @@ static inline const char *fgs_why_name(uint32_t w)
 typedef struct {
     int inert, fg_off_kept, framegen, det60_kept, fg60_hold;
     int mode8, work, sh8, fmt, res, idx, mbufs;
+    int vout_late;   // of the reasons in fg60_hold
 } FgsGate;
 static inline uint32_t fgs_gate_why(const FgsGate *g)
 {
@@ -67,6 +69,7 @@ static inline uint32_t fgs_gate_why(const FgsGate *g)
     if (g->inert) return FGW_INERT;
     if (g->fg_off_kept) return g->framegen ? FGW_FG_OFF : FGW_CONFIG_OFF;
     if (g->det60_kept) return FGW_GAME_60FPS;
+    if (g->vout_late) return FGW_VOUT_LATE;
     if (g->fg60_hold) return FGW_FG60_HOLD;
     if (!g->mode8) return FGW_NOT_MODE8;
     if (!g->work) return FGW_NO_WORK;

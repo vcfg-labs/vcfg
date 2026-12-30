@@ -70,6 +70,15 @@ void gv_zfg_stale(uint32_t gen, int on);   // DEPTHFIX-b: a proven depth implaus
 int  gv_mvfg_on(void);
 #define GV_HAS_CANVAS_VEC_STATE 1
 int  gv_canvas_vec_state(void);
+int  gv_scene_rect(float r[4], uint32_t *ser);   // scene_rect.h
+int  gv_scene_rect_wanted(void);
+void gv_scene_rect_ready(int on);
+int  gv_mvfg_wide_px(void);
+// a velocity packed into 2_10_10_10 (velfind.h): gv_mvfg_packed 1 = the T# of the last gv_mvfg_target is such a one, the canvas unpacks it first (sqv8), the decode
+// is that of the unpacked values. wanted: memory for that is asked for; ready: 1 there it is, -1 there is none
+int  gv_mvfg_packed(void);
+int  gv_packed_wanted(void);
+void gv_packed_ready(int r);
 int  gv_mvfg_target(uint32_t t[8], uint64_t *addr, uint32_t *bytes, uint32_t *gen, float *scale);
 void gv_mvfg_invalid(void);
 // gvcache (/data/bb_probe/gvcache-<CUSA>.txt): the canvas reports one good check of the velocity target / one plausible
@@ -116,10 +125,24 @@ void gv_mvfg_stale(uint32_t gen, int on);   // identified velocity on fallback f
 // the shadow to gv (target generation gen); the IO thread fits the units and may put the fitted decode next in the walk
 #define GV_HAS_FIT 1
 void gv_mvfg_fit(const float *st, uint32_t gen);
+// 10 sure checks (canvas_mv_sure) in place of 30: the fit speaks strongly for this very decode, at most one check failed for three that passed since the trial
+// began, and the target goes by its name, or a look has just seen the game draw at its address. Until the 30th good check it is on trial all the same: failed
+// checks still count (gv_mvfg_late_bad), and it goes back into the shadow, once and for the whole 30, when more than one fails for two that pass
+#define GV_HAS_SURE 1
+void gv_mvfg_sure(void);
+void gv_mvfg_late_bad(void);
+// A target that goes by its name (its address cannot be stale) and has been proven is not dropped for checks that fail: water, rain, fire move in a way
+// the velocity does not hold. It is heard: the shadow goes on, own flow makes the picture, and the fit says whether the decode is wrong.
+// gv_mvfg_hear: the fit begins anew for generation gen, also while the search is locked; 0 = there is no fit here. gv_mvfg_convicts, with the checks
+// since then: 1 the fit has spoken against the decode in every frame of motion for a while, and more checks failed than passed; 2 it has not named it
+// for as long, and not one check in ten of 360 passed; 0 neither
+#define GV_HAS_HEAR 1
+int  gv_mvfg_hear(uint32_t gen);
+int  gv_mvfg_convicts(uint32_t gen, uint32_t good, uint32_t bad);
 // the canvas check failed target generation gen (gv drops it on the IO thread, only if still current); 1 = the wide
 // decode is a px scale (px*2 / px/2): the canvas check asks for sv <= 0.5 s0 instead of 0.75
 void gv_mvfg_invalid_gen(uint32_t gen);
-int  gv_mvfg_wide_strict(void);
+int  gv_mvfg_wide_strict(void);   // 1: a px scale; 2: a target of scan_heavy, only a check that is sure counts for it (canvas_mv_sure); 4: a named target proven before; 8: the fit names this decode; 16: a target that goes by a name (velfind.h); 32: the raw values are 16-bit UNORM / UINT, 64: SNORM / SINT, or squares of 10 bits
 int  gv_mvfg_moving(const float *st);
 #define GV_HAS_NOTE_MOTION 1
 void gv_mvfg_note_motion(uint32_t dt_us);
@@ -143,6 +166,11 @@ void gv_mv_gate_diag(uint32_t *zw, uint32_t *zh, uint32_t *zfmt, int *zok, uint3
 int  gv_zfg_mbs(void);
 void gv_mvfg_fail_why(uint32_t why);
 void gv_scan_gate(int blocked);
+// search_mark.h: the search for vectors has ended a start of this title: none in this version. Called behind gv_probe_load
+void gv_search_close(void);
+void gv_stick(uint64_t now);          // pad thread: a stick is held out, somebody plays
+int  gv_searching(void);              // 1: scans may run and no target is trusted yet
+int  gv_in_walk(uintptr_t sp);        // crash handler: the thread with this stack pointer was in a walk of the game's lists
 // frame-120 ladder step 5 (native <=30 fps when FG was refused): PM4 walk + profile without canvas, 0 bytes DirectMemory,
 // stops after GV_SCAN_ONLY_GAMES complete game scans
 void gv_scan_only_start(void);
@@ -219,6 +247,11 @@ uint32_t gv_target_scans(void);
 void gv_look_submit(uint32_t count, void *const *dcb, const uint32_t *bytes);
 void gv_look_flip(uint32_t shown);
 void gv_look_io(uint64_t now, uint32_t every);
+// vout_ahead.h: does the list in front of a flip draw the buffer that this flip shows, or another one of the game's n? A look every so many us as long as
+// bufs is given, NULL ends it; other buffers or another time: all looks before are forgotten. Got: looks in a row that saw another one | the shown one << 8 |
+// could not say, since the last that could << 16
+void gv_look_pair(const uint64_t *bufs, uint32_t n, uint32_t every);
+uint32_t gv_look_pair_got(void);
 // main.c's measured GPU timestamp rate (ticks per second), for the GPU budget watchdog
 void gv_set_gpu_rate(double ticks_per_s);
 // shader code / RSRC of the new passes (from shaders.h, set by main.c)

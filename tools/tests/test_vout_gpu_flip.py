@@ -4,8 +4,9 @@ Locks the hardware fix for the present-copy deadlock at frame 122 (CPU flips of 
 the GPU wrote them; the copy's WaitFlipDone then waited forever): only CUSA06381 takes the SubmitAndFlip path, the
 placeholder it builds is the prepareFlip tail the gnm path already recognizes, and every failure falls back to CPU flips.
 
-And the plate with frame generation off: when our pass alone goes out, the flip goes behind it on the GPU in every title. A CPU
-flip showed the frame before the counter was drawn on it whenever the ring still held other work.
+And the plate without a generated frame: our pass goes out by itself, is waited for, and the CPU flips. In 2.38-beta3 and beta4 its flip went
+behind it on the GPU, so that no frame came on the screen before the counter was drawn on it. With the next list of the game in the
+ring in front of it, a list that waits for this flip, two players' games stood still for good (CUSA00035, CUSA01069): test_vout_letgo.py.
 Requires the configured LLVM tools; no console or plugin execution is involved.
 """
 import json
@@ -51,6 +52,8 @@ i = text.index('int gpu_flip = vout_gpu_flip_title()')
 j = text.index('if (vo_hfr && cv_built && raw_dt_us', i)
 k = text.index('if (!gpu_flip) s_rc = vout_submit_dcb(mine, n);', j)
 m = text.index('if (!gpu_flip) vr1 = vo_submit_flip_raw(handle, (int32_t)flip_idx, mode, arg);', k)
+if not k < text.index('if (alone && s_rc == 0) osd_vout_wait(vo_t_own);', k) < m:
+    raise SystemExit('vout gpu flip: the plate is not waited for between its submit and the flip')
 send_block = text[i:j] + '\n' + ''.join(text[x:text.index('\n', x) + 1] for x in (k, m))
 # The gnm path recognizes game flip tails with this predicate; our placeholder must satisfy it.
 require(r"t64\[0\] == 0xC03E1000u && \(t64\[1\] >> 8\) == 0x687507u", 'gnm-path prepareFlip tail predicate')
@@ -105,14 +108,14 @@ static const char *frame(int canvas, int pair, int built, int tail)
 }
 int main(void)
 {
-    if (strcmp(frame(0, 0, 0, 1), "G") || strcmp(frame(1, 0, 0, 1), "G")) return 20;     // the plate alone, classic and canvas: the flip behind it
+    if (strcmp(frame(0, 0, 0, 1), "SF") || strcmp(frame(1, 0, 0, 1), "SF")) return 20;   // the plate alone, classic and canvas: never a flip of the GPU
     if (strcmp(frame(0, 1, 0, 1), "SF") || strcmp(frame(1, 1, 1, 1), "SF")) return 21;   // a pair: as before, the CPU waits for it (below)
     if (strcmp(frame(1, 0, 1, 1), "SF") || strcmp(frame(0, 0, 0, 0), "SF")) return 22;   // a canvas list, or one without our placeholder
     g_submit_free = 2;                                                                   // submit_hold 0: nobody waits, so the pair's flip goes behind the list too
     if (strcmp(frame(0, 1, 0, 1), "G") || strcmp(frame(1, 1, 1, 1), "G") || strcmp(frame(1, 1, 1, 0), "SF")) return 24;
-    g_submit_free = 0;
-    gpu_refuses = 1; if (strcmp(frame(0, 0, 0, 1), "GSF")) return 23;                    // refused: list and flip by the CPU, no frame is lost
-    gpu_refuses = 0;
+    if (strcmp(frame(0, 0, 0, 1), "SF") || strcmp(frame(1, 0, 0, 1), "SF")) return 25;   // the plate alone there as well
+    gpu_refuses = 1; if (strcmp(frame(0, 1, 0, 1), "GSF")) return 23;                    // refused: list and flip by the CPU, no frame is lost
+    g_submit_free = 0; gpu_refuses = 0;
     on_time = 1; if (shown(0, 0, 1, 0) != 1 || waits != 1) return 10;           // written in time: the pair as before
     on_time = 0; if (shown(0, 0, 1, 0) != 0 || waits != 1) return 11;           // late: neither the mid nor the copy
     if (shown(0, 0, 1, -1) != 0 || waits != 0) return 12;                      // refused by the GPU queue: nothing was written
@@ -140,4 +143,4 @@ llvm = pathlib.Path(cfg['llvm_bin'])
 subprocess.run([str(llvm / 'clang.exe'), '--target=x86_64-pc-windows-msvc', '-O0', '-fno-builtin',
                 '-emit-llvm', '-c', str(source), '-o', str(bitcode)], check=True)
 subprocess.run([str(llvm / 'lli.exe'), '--dlopen=msvcrt.dll', str(bitcode)], check=True)
-print('vout gpu flip: CUSA06381-only gate, prepareFlip placeholder, CPU fallbacks and the flip behind the plate passed')
+print('vout gpu flip: CUSA06381-only gate, prepareFlip placeholder, CPU fallbacks and the CPU flip of the plate passed')

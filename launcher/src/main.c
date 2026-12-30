@@ -599,20 +599,22 @@ static int fg_path_next(int v) { return (v == 0) ? 1 : (v == 1) ? 2 : 0; }
 /* end pro try core */
 // FPS lock: the most frames the game makes itself (the plugin's pace_policy.h, the same steps and default). 60 comes first
 // (index 0 = default everywhere here), so the row counts up from 20 and goes round as the other rows do.
-#define DEV_LOCKS 9
-static const int k_dev_locks[DEV_LOCKS] = { 60, 20, 25, 30, 35, 40, 45, 50, 55 };
+// 120 is the last one: as fast as the display, at 100 / 120 Hz only.
+#define DEV_LOCKS 10
+static const int k_dev_locks[DEV_LOCKS] = { 60, 20, 25, 30, 35, 40, 45, 50, 55, 120 };
 // The lock a config file means (parse_ini_file_ex of the plugin): before the key lock_rule 0 was "unlocked" and 30 the default that
 // every saved file carried, chosen or not.
 static int lock_from_ini(const char *t)
 {
     int v = ini_int(t, "fps_lock", 60);
+    if (v == 120) return v;
     if (v <= 0 || v > 60 || (v == 30 && !ini_int(t, "lock_rule", 0))) return 60;
     return v < 20 ? 20 : v;
 }
 static int lock_to_dev(int lk)   // a value between two steps: the next one
 {
     int i = (lk + 4) / 5 - 3;
-    return i >= 1 && i < DEV_LOCKS ? i : 0;
+    return lk == 120 ? LOCK_FREE : i >= 1 && i < LOCK_FREE ? i : 0;
 }
 // Finds key in t; for "inert" / "inert:", ignores matches on "options effective:" lines unless framegen itself is inert.
 static const char *strstr_trace_key(const char *t, const char *key)
@@ -773,6 +775,25 @@ static int strike_off(const char *fmt, const char *id)
     free(b);
     return off;
 }
+// Ways to a picture of ours in memory of the title that a crash or a hang has closed (classic/source/tail_scan.h, spare.h, spare_swap.h, borrow.h), and
+// the search for a game's vectors (search_mark.h):
+// "<why> v=<version>", and for that version only (busy_memo.h mark_holds), so a mark of an older one is no pause
+static const char *const k_lost[] = { "tailscan-%s.lost", "spare-%s.lost", "spare_swap-%s.lost", "borrow-%s.lost", "search-%s.lost" };
+#define LOST_N (sizeof(k_lost) / sizeof(k_lost[0]))
+static int lost_now(const char *fmt, const char *id)
+{
+    char f[64], path[112];
+    size_t n = 0;
+    snprintf(f, sizeof(f), CFGDIR "/%s", fmt);
+    snprintf(path, sizeof(path), f, id);
+    char *b = (char *)read_all(path, &n);
+    if (!b) return 0;
+    const char *ver = g_plugin_ver[0] ? g_plugin_ver : VCFG_VERSION, *at = NULL;
+    for (const char *p = b; (p = strstr(p, " v=")) != NULL; p += 3) at = p + 3;
+    const int now = at && strncmp(b, "cleared", 7) && strcspn(at, " \r\n") == strlen(ver) && !strncmp(at, ver, strlen(ver));
+    free(b);
+    return now;
+}
 // What the plugin has given up in this game, CUP_*: do_retry_game takes these files away. Strikes, a state file that still says "failed" and an adapt file that has
 // switched generation off are failed starts; the others are a part that is off in a game that runs.
 static unsigned game_paused(const char *id, int safe_state)
@@ -784,12 +805,13 @@ static unsigned game_paused(const char *id, int safe_state)
     snprintf(path, sizeof(path), CFGDIR "/state-%s.ini", id);
     size_t n = 0;
     unsigned char *b = read_all(path, &n);
-    if (b && (ini_int((const char *)b, "boot_pending", 0) > 0 || ini_int((const char *)b, "fail_count", 0) > 0)) p |= CUP_START;
+    if (b && ini_int((const char *)b, "boot_pending", 0) > 0 && ini_int((const char *)b, "fail_count", 0) > 0) p |= CUP_START;   // the second start in a row that did not arrive (plugin/source/main.c crash_guard): the next one is without us
     free(b);
     if (has_note("netpool-%s.nopool", id)) p |= CUP_POOL;
     if (has_note("classic-%s.auto", id)) p |= CUP_CLASSIC;   // the plugin's low-memory notice sends the player to RETRY too
     if (has_note("scanout-%s.lost", id) || has_note("ownpool-%s.low", id) || has_note("canvres-%s.lost", id)) p |= CUP_SMALL;
     if (strike_off("camvec-%s.strike", id) || crash_hold(id, 0) == 2) p |= CUP_PART;   // 2: the FPS lock is off
+    for (size_t i = 0; i < LOST_N; i++) if (lost_now(k_lost[i], id)) p |= CUP_PART;
     static const unsigned k_bit[NOTE_N] = { CUP_SCALE, CUP_UNLOCK, CUP_PAD, CUP_START, CUP_PART, CUP_PART };   // k_note
     for (int i = 0; i < NOTE_N; i++) if (note_gave_up(i, id, path, sizeof(path))) p |= k_bit[i];
     return p;
@@ -1256,6 +1278,39 @@ static void save_settings(App *a)
     for (int i = 0; i < a->ngames; i++) if (a->games[i].installed) a->games[i].opt.changed = 0u;
     vlog("settings saved\n");
 }
+// RETRY: the plugin searches a game for motion vectors again that it has given up on. What it has found stays; the files are one for each scene
+// size (gvcache-<id>.txt, -full, -<pitch>), and the last line, the plugin's stamp, has to stay the last. Returns how many could not be changed.
+static int vectors_ask_again(const char *id)
+{
+    char names[16][64], start[32];
+    int n = 0, left = 0;
+    snprintf(start, sizeof(start), "gvcache-%s", id);
+    DIR *d = opendir(CFGDIR);
+    struct dirent *e;
+    while (d && n < 16 && (e = readdir(d))) {
+        const size_t l = strlen(start), all = strlen(e->d_name);
+        if (all >= sizeof(names[0]) || all < l + 4 || strncmp(e->d_name, start, l) || (e->d_name[l] != '.' && e->d_name[l] != '-') || strcmp(e->d_name + all - 4, ".txt")) continue;
+        snprintf(names[n++], sizeof(names[0]), "%s", e->d_name);
+    }
+    if (d) closedir(d);
+    for (int i = 0; i < n; i++) {
+        char path[128];
+        size_t len = 0, o = 0;
+        snprintf(path, sizeof(path), CFGDIR "/%s", names[i]);
+        char *b = (char *)read_all(path, &len);
+        if (!b) continue;
+        for (size_t p = 0; p < len;) {
+            size_t q = p;
+            while (q < len && b[q] != '\n') q++;
+            if (q < len) q++;
+            if (strncmp(b + p, "none ", 5) && strncmp(b + p, "vfails ", 7) && strncmp(b + p, "vfttl ", 6)) { memmove(b + o, b + p, q - p); o += q - p; }
+            p = q;
+        }
+        if (o < len && write_all(path, b, o) != 0) left++;
+        free(b);
+    }
+    return left;
+}
 // R3: forget the plugin's failure notes of the selected game so it tries again. Settings (config-, tile_) stay. So does what the plugin has
 // found and what works (Render scale, Unlock FPS, the healed start), unless the last start crashed or ended too early: then it may be the reason.
 // A search for a render size that is not over goes on where it was (size_ask_again).
@@ -1267,7 +1322,7 @@ static void do_retry_game(App *a)
         "safe-%s.state", "safe-%s.boot", "regdefer-%s", "state-%s.ini", "classic-%s.auto",
         "late60-%s.strike", "camvec-%s.strike", "pro_try-%s.strike", "pro_cls-%s.strike", "netpool-%s.nopool",
         "netpool_scan-%s.refused", "scanout-%s.miss", "scanout-%s.lost", "canvres-%s.lost", "ownpool-%s.low", "early-%s.strike",
-        "hz_died-%s" };
+        "hz_died-%s", "flex120-%s", "lowmem-%s.txt" };
     Game *g = &a->games[a->sel];
     char path[128], fmt[64], prev[128];
     const int died = g->dev.has_crash || g->dev.safe_state >= 2;
@@ -1279,8 +1334,14 @@ static void do_retry_game(App *a)
         snprintf(path, sizeof(path), fmt, g->id);
         if (file_exists(path) && remove(path) != 0) left++;
     }
+    for (size_t i = 0; i < LOST_N; i++) {
+        snprintf(fmt, sizeof(fmt), CFGDIR "/%s", k_lost[i]);
+        snprintf(path, sizeof(path), fmt, g->id);
+        if (file_exists(path) && remove(path) != 0) left++;
+    }
     for (int i = 0; i < NOTE_N; i++)
         if ((note_gave_up(i, g->id, path, sizeof(path)) || died) && file_exists(path) && !(!i && size_ask_again(g->id, path, report)) && remove(path) != 0) left++;
+    left += vectors_ask_again(g->id);
     snprintf(path, sizeof(path), CFGDIR "/crash-%s.txt", g->id);
     snprintf(prev, sizeof(prev), CFGDIR "/crash-%s.prev.txt", g->id);
     if (file_exists(path)) { remove(prev); if (rename(path, prev) != 0) left++; }
@@ -2249,7 +2310,7 @@ static int payload_server_off(void)
     if (d) closedir(d);
     size_t n = 0;
     char *b = best[0] ? (char *)read_all(best, &n) : NULL;
-    const int off = b && strstr(b, "NP-NO-CREATOR") != NULL;
+    const int off = b && strstr(b, "AUTOSTART SEND FAILED rc -2") != NULL;   // NP-NO-CREATOR stands there too when the server was on and its answer took over 6 s
     free(b);
     return off;
 }
@@ -3880,9 +3941,16 @@ static int video_init(void)
     ready = 1;
     return 0;
 }
+#include "../../overlay/season.h"
+#if VCFG_NEW_YEAR
+#include "newyear_loop.h"
+#endif
 static void present(const uint32_t *px)
 {
     memcpy(g_fb[g_cur], px, (size_t)W * H * 4);
+#if VCFG_NEW_YEAR
+    ny_presented(px);
+#endif
     sceVideoOutSubmitFlip(g_vo, g_cur, 1, 0);
     OrbisKernelEvent ev; int n = 0; OrbisKernelUseconds to = 100000; sceKernelWaitEqueue(g_q, &ev, 1, &n, &to);
     g_cur ^= 1;
@@ -4659,6 +4727,10 @@ int main(void)
             }
         }
         if (redraw && a->ngames) checkup_judge(a, &a->games[a->sel]);   // with the settings as they are now
+#if VCFG_NEW_YEAR
+        if (redraw) ny_flakes_on(a->dark_theme);     // the next present() draws the flakes into the new picture
+        else if (ny_turn(back, &redraw)) continue;   // a step of the snow took the place of the sleep
+#endif
         if (redraw) { app_draw(&c, a); present(back); redraw = 0; }
         else sceKernelUsleep(16000);
     }

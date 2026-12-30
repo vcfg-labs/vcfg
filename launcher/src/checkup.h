@@ -10,7 +10,7 @@
 typedef struct {
     int have;                       // the file is there and names a version
     unsigned boot;                  // the number of the start, as in the header of its trace
-    int fg, next, canvas;
+    int fg, next, canvas, fill;     // fill: the game kept its own rate at 60 Hz, and only the gaps got a generated frame
     int mode, ran;                  // 1 Quality, 2 Performance: asked, and what made the frames (0 = the file does not say)
     int hz, mult, pct, all, tier, w, h, hdr, lock, ups, unlock, mem, play, secs, pro;   // secs: seconds behind the numbers, play: of the whole start; -1 = the file does not say (ups 0..4, unlock 0 / 1)
     int own, shown, gpu, room, lat; // x10
@@ -56,6 +56,7 @@ static inline void cu_parse(const char *t, LastRun *r)
     r->boot = cu_str(t, "boot", v, sizeof(v)) ? (unsigned)strtoul(v, NULL, 16) : 0u;
     r->fg = cu_int(t, "fg", 0) == 1;
     r->next = cu_int(t, "next", 0) == 1;
+    r->fill = cu_int(t, "fill", 0) == 1;
     r->canvas = cu_str(t, "engine", v, sizeof(v)) && !strcmp(v, "canvas");
     r->mode = cu_mode(t, "mode"); r->ran = cu_mode(t, "ran");
     r->hz = cu_int(t, "hz", -1); r->mult = cu_int(t, "mult", -1); r->pct = cu_int(t, "real_pct", -1); r->all = cu_int(t, "all_pct", -1);
@@ -122,31 +123,36 @@ typedef struct { int kind, sug; char say[128], small[176], note[128]; } CuOut;
 #define CU_ROOM_MANY 80             // a finished picture waits 8 ms and more for its turn: the GPU has time to spare
 static inline int cu_fps(int x10) { return (x10 + 5) / 10; }
 static inline int cu_held(const LastRun *r) { return r->lock > 0 && r->lock < 60 && r->own >= 0 && r->own + 15 >= r->lock * 10; }   // the player's own lock makes the rate
-static inline int cu_fast(const LastRun *r) { return r->hz > 0 && r->hz < 100 && r->own > 315 && r->pct >= 0 && r->pct < CU_PCT_FULL; }   // more than pairs of 30 + 30 leave room for: frames are added only when it is slower
+static inline int cu_fast(const LastRun *r) { return !r->fill && r->hz > 0 && r->hz < 100 && r->own > 315 && r->pct >= 0 && r->pct < CU_PCT_FULL; }   // more than pairs of 30 + 30 leave room for: frames are added only when it is slower
 static inline int cu_spare(const LastRun *r) { return r->room >= CU_ROOM_MANY && r->room < CU_ROOM_WRONG; }
 static inline int cu_full(const LastRun *r)
 {
     if (!r->have || !r->fg || r->secs < CU_MIN_PLAY || r->own < 0 || cu_fast(r)) return 0;
     if (cu_spare(r)) return 0;
-    return (r->pct >= 0 && r->pct < CU_PCT_FULL) || (r->own < CU_OWN_FULL && !cu_held(r));
+    return (!r->fill && r->pct >= 0 && r->pct < CU_PCT_FULL) || (r->own < CU_OWN_FULL && !cu_held(r));
 }
 // Performance makes its frames without the game's vectors, in pairs and not on a PS4 Pro (classic/source/canvas_live.h, c236): elsewhere Quality runs all the same
 static inline int cu_perf_helps(const LastRun *r)
 {
     return r->canvas && r->ran == 1 && r->mult <= 2 && !r->pro && strcmp(r->vec, "game") && strcmp(r->vec, "camera");
 }
+// The first start behind an update looks for the game's vectors anew: what it costs and which mode fits is known once that is over.
+// Ten minutes at the most: in some games the word stays for ever
+static inline int cu_searching(const LastRun *r) { return r->canvas && r->ran != 2 && !strcmp(r->vec, "searching") && r->play < 600; }
 // The settings are no longer those of that start: what it says is no advice for the next one
 static inline int cu_changed(const CuIn *in)
 {
     const LastRun *r = &in->last;
     return (r->mode && r->mode != (in->fg_ver == 2 ? 2 : 1)) || r->ups != in->ups || r->unlock != (in->unlock != 0) || r->lock != in->lock;
 }
+// It looked like a game of 60 and was slow in play: the next start does better
+static inline int cu_later(const LastRun *r) { return r->next && r->own >= 0 && r->own < 550; }
 // The last start asked for frames, and nothing that the player can set brings them. 2: the game makes 60, and the output stays at 60 Hz
 static inline int cu_hopeless(const CuIn *in)
 {
     const LastRun *r = &in->last;
-    if (r->have && !r->fg && !strcmp(r->why, "native60") && r->hz < 100 && in->hz < 100) return 2;
-    return r->have && !r->fg && !r->next && (!strcmp(r->why, "memory") || !strcmp(r->why, "counts") || !strcmp(r->why, "unable") || !strcmp(r->why, "format") || !strcmp(r->why, "size"));
+    if (r->have && !r->fg && !cu_later(r) && !strcmp(r->why, "native60") && r->hz < 100 && in->hz < 100) return 2;
+    return r->have && !r->fg && !r->next && (!strcmp(r->why, "memory") || !strcmp(r->why, "counts") || !strcmp(r->why, "unable") || !strcmp(r->why, "late") || !strcmp(r->why, "stall") || !strcmp(r->why, "format") || !strcmp(r->why, "size"));
 }
 static inline int cu_suggest(const CuIn *in)
 {
@@ -155,6 +161,7 @@ static inline int cu_suggest(const CuIn *in)
     if (!in->fg) return cu_hopeless(in) ? CUS_NONE : CUS_FG;
     if (!r->have || in->newer || in->paused & CUP_START || cu_changed(in)) return CUS_NONE;
     if (cu_full(r)) {
+        if (cu_searching(r)) return CUS_NONE;
         if (in->fg_ver != 2 && cu_perf_helps(r)) return CUS_PERF;
         return r->room >= 0 && !in->ups && !in->ups_no ? CUS_SCALE : CUS_NONE;   // a game that is slow by itself gains nothing
     }
@@ -224,25 +231,33 @@ static inline void cu_judge(const CuIn *in, CuOut *o)
         else if (cu_full(r)) SAY(CUK_FULL, r->room < 0 ? "The game is slow here: it makes %d, you see %d." : "The GPU is full: the game makes %d, you see %d.", own, shown);   // room: measured on the canvas path only
         else SAY(CUK_GOOD, "Works: the game makes %d, you see %d.", own, shown);
         if (cu_fast(r)) return;
-        if (!strcmp(r->rung, "720")) NOTE("Generated frames are 720p: the game is short of memory. That is normal.");
+        if (r->fill) { if (o->kind == CUK_GOOD) NOTE("It runs at its own rate, and VCFG adds the frames it misses."); return; }
+        if (o->kind == CUK_FULL && cu_searching(r)) NOTE("VCFG was still learning this game. Play it some minutes more, then look here.");
+        else if (!strcmp(r->rung, "720")) NOTE("Generated frames are 720p: the game is short of memory. That is normal.");
         else if (r->pct >= 0 && r->pct < CU_PCT_FULL) NOTE("%d of 100 frames got a generated one of their own, the others were shown twice.", r->pct);
         else if (r->mode == 1 && r->ran == 2 && !r->canvas && !in->classic) NOTE("Quality cannot run in this game, so VCFG uses Performance by itself.");
         else if (cu_held(r) && r->lock * (r->mult > 1 ? r->mult : 2) < r->hz) NOTE("Your FPS lock holds the game at %d.", r->lock);
         else if (o->kind == CUK_GOOD && r->all >= 0 && r->all < 50) NOTE("Only %d of 100 frames of the whole start had a generated one: menus, loading, or a full GPU.", r->all);
     } else if (!strcmp(r->why, "off")) SAY(CUK_IDLE, "Frame generation was off in the last start. It is on now.");
-    else if (!strcmp(r->why, "native60")) {
+    else if (!strcmp(r->why, "native60") && !cu_later(r)) {
         if (r->hz >= 100) SAY(CUK_IDLE, "This game makes %d by itself. VCFG added nothing.", known ? own : 60);
         else SAY(CUK_IDLE, "This game already makes 60. On a 120 Hz TV VCFG can show 120.");
         if (r->hz < 100 && in->hz >= 100) NOTE("120 Hz is set, but the TV ran at 60. In the game: menu, Refresh rate.");
         else if (r->hz < 100 && known && own < 55) NOTE("It made %d at the end. If that is its rate, set FPS lock to 30 in 01 GAMES.", own);
     } else if (!strcmp(r->why, "hdr")) { SAY(CUK_IDLE, "HDR is on. VCFG needs it off."); NOTE("PS4 Settings > Sound and Screen > Video Output Settings > HDR."); }
     else if (r->next && known && own >= 55 && r->hz < 100) SAY(CUK_IDLE, "This game already makes 60. On a 120 Hz TV VCFG can show 120.");
-    else if (r->next || !strcmp(r->why, "restart")) { SAY(CUK_IDLE, "Close the game and start it again."); NOTE("%s", !strcmp(r->why, "memory") ? "It took all the memory first. The next start takes ours earlier." : "Frame generation tries another way in the next start."); }
-    else if (!strcmp(r->why, "memory")) { SAY(CUK_IDLE, "This game left no memory for generated frames."); NOTE("It runs as it does without VCFG."); }
+    else if (r->next && !strcmp(r->why, "memory")) { SAY(CUK_IDLE, "One more start is needed: close the game and start it again."); NOTE("The game took all the memory first. The next start keeps some for VCFG, and frames are expected then."); }
+    else if (r->next || !strcmp(r->why, "restart")) { SAY(CUK_IDLE, "Close the game and start it again."); NOTE("Frame generation tries another way in the next start."); }
+    else if (!strcmp(r->why, "memory") && (r->ups != in->ups || (r->hz >= 100 && in->hz < 100))) { SAY(CUK_IDLE, "A setting has changed since the last start: start the game once more."); NOTE("The game left no memory for generated frames then."); }
+    else if (!strcmp(r->why, "memory")) { SAY(CUK_IDLE, "This game leaves no memory for generated frames."); NOTE("It runs as it does without VCFG."); }
     else if (!strcmp(r->why, "gpu") || !strcmp(r->why, "slow") || !strcmp(r->why, "alone")) { SAY(CUK_FULL, "The GPU is full: the game makes %d, and VCFG added nothing.", known ? own : 0); if (!known) SAY(CUK_FULL, "The GPU is full: VCFG added nothing."); }
+    else if (!strcmp(r->why, "better")) { if (known) SAY(CUK_IDLE, "This game makes %d by itself. Generated frames would cost it more than they add.", own); else SAY(CUK_IDLE, "This game does better without generated frames."); NOTE("They come when it is slower. On a 120 Hz TV VCFG can double every frame."); }
     else if (!strcmp(r->why, "format") || !strcmp(r->why, "size")) SAY(CUK_IDLE, "VCFG cannot read the picture of this game yet.");
     else if (!strcmp(r->why, "path")) SAY(CUK_IDLE, "The game showed its picture in a way VCFG cannot add frames to.");
     else if (!strcmp(r->why, "unable")) SAY(CUK_IDLE, "VCFG cannot add frames to this game yet.");
+    else if (!strcmp(r->why, "late") && r->all >= 5) SAY(CUK_IDLE, "At the end, generated frames came too late for this game.");   // the last minute only: below, how many it had before
+    else if (!strcmp(r->why, "late")) { SAY(CUK_IDLE, "Generated frames come too late for this game, so VCFG adds none."); NOTE("The game keeps its own rate. VCFG tries again every few minutes."); }
+    else if (!strcmp(r->why, "stall")) { SAY(CUK_IDLE, "Each generated frame stopped this game for half a second, so VCFG makes none."); NOTE("The game keeps its own rate. The next start tries again."); }
     else if (!strcmp(r->why, "counts")) SAY(CUK_IDLE, "This game would crash with generated frames, so VCFG adds none.");
     else if (!strcmp(r->why, "two_vcfg")) SAY(CUK_IDLE, "Two VCFG plugins are on in this game. Keep one.");
     else if (!strcmp(r->why, "paused") || !strcmp(r->why, "crashed")) SAY(CUK_IDLE, "Frame generation is held back here after a failure.");

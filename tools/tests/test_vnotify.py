@@ -118,6 +118,12 @@ int main(void)
     ASSERT(vn_inert_kind("INERT: SAFE CANVAS FORMAT") == VN_INERT_FORMAT);
     ASSERT(vn_inert_kind("INERT: HDR/FMT 0x88060000") == VN_INERT_FORMAT);
     ASSERT(vn_inert_kind("60FPS NATIVE (FG OFF)") == VN_INERT_60);
+    {   /* Force FG is named only where it would fill the game's own frames (main.c free60_would says so), not to every player of a 60 fps game */
+        char v[VN_LEN];
+        vn_format(v, sizeof(v), VN_INERT_60, 0, 0, "60FPS NATIVE (FG OFF)"); ASSERT(!strcmp(v, "VCFG: FG off - already running at 60 fps"));
+        vn_format(v, sizeof(v), VN_INERT_60, 0, 0, 0); ASSERT(!strstr(v, "Force FG"));
+        vn_format(v, sizeof(v), VN_INERT_60, 0, 0, "FORCE FG"); ASSERT(strstr(v, "in the menu: Force FG") && strlen(v) <= 80);
+    }
     ASSERT(vn_inert_kind("INERT: RES 1280x720") == VN_INERT_RES);
     ASSERT(vn_inert_kind("INERT: NO GNM FLIP") == VN_INERT_OTHER);
     {
@@ -125,7 +131,10 @@ int main(void)
         /* owner 2026-12-22 (AUTO-2): was "classic next launch"; the player is told what to do */
 #define NEXT "restart the game for FG (classic 2.36)"
         vn_format(lt, sizeof(lt), VN_LADDER_CLASSIC, 172, 0x80000000u, "CANVAS LOWMEM");
-        ASSERT(strstr(lt, "17.2 MB") && strstr(lt, NEXT) && vn_utf8_chars(lt) <= 80);
+        /* 2026-12-28: a refusal for memory has two texts, one more start or the last word (main.c mem_next); the MB are in the LADDER line */
+#define MEM_NEXT "VCFG: FG needs one more start - close the game and start it again"
+#define MEM_NONE "VCFG: FG off - this game leaves no memory for it"
+        ASSERT(!strcmp(lt, MEM_NEXT) && vn_utf8_chars(lt) <= 80);
         vn_format(lt, sizeof(lt), VN_LADDER_CLASSIC, 0, 0x88740000u, "CANVAS HDR PQ");
         /* 2026-12-28: "HDR PQ (0x88740000)" told the player nothing he could do about it; the format is in the LADDER line of the log */
         ASSERT(strstr(lt, "HDR is on") && strstr(lt, "turn HDR off") && strstr(lt, NEXT) && vn_utf8_chars(lt) <= 80);
@@ -137,13 +146,24 @@ int main(void)
         ASSERT(strstr(lt, "classic 2.36") && vn_utf8_chars(lt) <= 80);
         vn_format(lt, sizeof(lt), VN_LADDER_CLASSIC, 1, 0x80000000u, "PLUGIN_LOAD");
         ASSERT(strstr(lt, "classic 2.36") && strstr(lt, "saved from last run") && vn_utf8_chars(lt) <= 80);
-        vn_format(lt, sizeof(lt), VN_LADDER_SCAN_ONLY, 0, 0, "CANVAS LOWMEM");
-        ASSERT(strstr(lt, "low memory") && strstr(lt, "scanning vectors") && vn_utf8_chars(lt) <= 80);
-        vn_format(lt, sizeof(lt), VN_LADDER_SCAN_ONLY, 190, 0x88000000u, "CANVAS LOWMEM");
-        ASSERT(strstr(lt, "19.0 MB") && strstr(lt, "scanning vectors") && vn_utf8_chars(lt) <= 80);
-        /* the launch wrote scanout-<title>.early: the player is told what to do, not what the plugin does */
-        vn_format(lt, sizeof(lt), VN_LADDER_SCAN_ONLY, 271, 0x80000000u, "CANVAS LOWMEM RESTART");
-        ASSERT(strstr(lt, "restart the game") && !strstr(lt, "scanning vectors") && vn_utf8_chars(lt) <= 80);
+        {   /* every refusal for memory: nothing about another start where it brings nothing, in both places that say it */
+            static const char *const why[] = { "CANVAS LOWMEM", "NO DISPLAY MEM", "NO WORK MEM", "NO GPU MEM", "CANVAS POOL", "CANVAS DISPLAY BUDGET", "LOWMEM", "NO DMEM GPU" };
+            for (int i = 0; i < 8; i++) for (int mb = 0; mb < 400; mb += 190) for (int hdr = 0; hdr < 2; hdr++) {
+                char w[64];
+                ASSERT(vn_low_memory(why[i]));
+                vn_format(lt, sizeof(lt), VN_LADDER_SCAN_ONLY, mb, hdr ? 0x88740000u : 0x80000000u, why[i]);
+                ASSERT(!strcmp(lt, MEM_NONE) && !strstr(lt, "start") && vn_utf8_chars(lt) <= 80);
+                snprintf(w, sizeof(w), "%s RESTART", why[i]);
+                vn_format(lt, sizeof(lt), VN_LADDER_SCAN_ONLY, mb, hdr ? 0x88740000u : 0x80000000u, w);
+                ASSERT(!strcmp(lt, MEM_NEXT));
+                snprintf(w, sizeof(w), "SAFE %s", why[i]);
+                vn_format(lt, sizeof(lt), vn_inert_kind(why[i]) == VN_INERT_LOWMEM ? VN_INERT_LOWMEM : VN_INERT_OTHER, 0, 0, w);
+                ASSERT(!strcmp(lt, MEM_NONE));
+            }
+            vn_format(lt, sizeof(lt), VN_INERT_OTHER, 0, 0, "NO MBUF (3)"); ASSERT(!strcmp(lt, MEM_NONE));
+            vn_format(lt, sizeof(lt), VN_LADDER_LATE60, 0, 0, "CANVAS LOWMEM"); ASSERT(!strcmp(lt, "VCFG: 30 fps now - FG could not start (low memory)"));
+            ASSERT(!vn_low_memory(0) && !vn_low_memory("") && !vn_low_memory("CANVAS GPU BUSY") && !vn_low_memory("MEM HIBERNATING") && !vn_low_memory("CANVAS HDR PQ") && !vn_low_memory("NO GNM FLIP") && !vn_low_memory("NO INDICES"));
+        }
         vn_format(lt, sizeof(lt), VN_LADDER_SCAN_ONLY, 0, 0x88740000u, "CANVAS HDR PQ");
         ASSERT(strstr(lt, "HDR is on - turn it off") && strstr(lt, "restart the game") && !strstr(lt, "scanning vectors") && vn_utf8_chars(lt) <= 80);
         vn_format(lt, sizeof(lt), VN_LADDER_SCAN_ONLY, 0, 0x88740000u, "CANVAS HDR PQ RESTART");   /* memo_next_notice: it was "low memory" */
@@ -277,7 +297,7 @@ def part_d() -> None:
     assert "vn_fg_hold();" in main and "g_fg_decided, 1, __ATOMIC_RELEASE" in main
     assert re.search(r"vn_event\(VN_LADDER_CV_POOL, [^;]*g_mem_tight", main), "pool text must carry the memory check"
     assert "g_memo_boots = classic_memo_boots(" in main and "has_memo = g_memo_boots ? classic_memo_read(" in main
-    assert main.count("if (g_ladder_wrote_memo && g_memo_boots)") == 2 and main.count("memo_next = ") == 3, \
+    assert main.count("if (g_ladder_wrote_memo && g_memo_boots)") == 2 and len(re.findall(r"(?<!->)\bmemo_next = ", main)) == 3, \
         "'restart the game for FG' only when the next launch reads the memo (at 30 and at 60 fps)"
     print("F main.c: FG gate fed by fg_live_now in io_thread; pool text from g_mem_tight; memo forecast = plugin_load rule")
 

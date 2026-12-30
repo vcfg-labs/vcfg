@@ -71,7 +71,7 @@ All keys are optional except `v`, `cusa`, `console_id`, `boot` and `end`. Missin
 | `fg` | int | 0/1 |
 | `mode` | int | |
 | `preset` | str | `quality`, `fast` or `sharp` |
-| `sharp`, `enhance`, `overlay`, `fps_lock`, `below30`, `shallow_queue` | int | |
+| `sharp`, `enhance`, `overlay`, `fps_lock`, `below30`, `shallow_queue` | int | `fps_lock` 20 .. 60, or 120: no lock at 100 / 120 Hz, 60 below |
 | `fg_path` | str | `AUTO`, `NEW` or `CLASSIC` |
 | `inert` | str | ≤ 64 chars, why an option has no effect |
 

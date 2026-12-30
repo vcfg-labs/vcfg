@@ -1,12 +1,18 @@
 """Old versions of source files that tests compare the current code with.
 
-fixtures/history.tar.xz holds them as <revision>/<path>. The revisions are short ids of the development history before
-it moved to this repository, so `git show` cannot find them here. The files themselves are unchanged. Three trees
-(3217df0, 2bf78a3, 52676e5) hold only what test_taa compiles.
+fixtures/history.tar.xz holds them as <revision>/<path>, so a test needs neither the whole git history nor a tag. The files
+themselves are unchanged. Where a revision comes from:
+  4df7ccf7, 75f34357, 8b051ed4, f6ab6109 and v2.36 are commits and a tag of this repository;
+  the others are short ids of the development history before it moved here, so `git show` cannot find them.
+A revision holds only the files its test reads or compiles. To add some from a commit of this repository:
+  python tools/tests/history_files.py <revision> <path>...
 """
 import functools
 import io
+import lzma
 import pathlib
+import subprocess
+import sys
 import tarfile
 
 ARCHIVE = pathlib.Path(__file__).resolve().parent / "fixtures" / "history.tar.xz"
@@ -34,3 +40,22 @@ def extract(rev: str, dest: pathlib.Path) -> None:
         out = dest / name.split("/", 1)[1]
         out.parent.mkdir(parents=True, exist_ok=True)
         out.write_bytes(data)
+
+
+def add(rev: str, paths: list[str]) -> None:
+    files = dict(_files())
+    for p in paths:
+        files[f"{rev}/{p}"] = subprocess.run(["git", "-C", str(ARCHIVE.parent), "show", f"{rev}:{p}"], capture_output=True, check=True).stdout
+    tar = io.BytesIO()
+    with tarfile.open(fileobj=tar, mode="w") as t:
+        for name in sorted(files):
+            m = tarfile.TarInfo(name)
+            m.size = len(files[name])
+            t.addfile(m, io.BytesIO(files[name]))
+    ARCHIVE.write_bytes(lzma.compress(tar.getvalue(), preset=9 | lzma.PRESET_EXTREME))
+
+
+if __name__ == "__main__":
+    if len(sys.argv) < 3:
+        sys.exit(__doc__)
+    add(sys.argv[1], sys.argv[2:])

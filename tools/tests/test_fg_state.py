@@ -74,6 +74,7 @@ int main(void)
     g = all_ok(); g.fg_off_kept = 1; g.framegen = 0; CHECK(fgs_gate_why(&g) == FGW_CONFIG_OFF);
     g = all_ok(); g.det60_kept = 1; CHECK(fgs_gate_why(&g) == FGW_GAME_60FPS);
     g = all_ok(); g.fg60_hold = 1; CHECK(fgs_gate_why(&g) == FGW_FG60_HOLD);
+    g = all_ok(); g.fg60_hold = 64; g.vout_late = 1; CHECK(fgs_gate_why(&g) == FGW_VOUT_LATE);   /* a hold too, with a name of its own */
     g = all_ok(); g.mode8 = 0; CHECK(fgs_gate_why(&g) == FGW_NOT_MODE8);
     g = all_ok(); g.work = 0; CHECK(fgs_gate_why(&g) == FGW_NO_WORK);
     g = all_ok(); g.sh8 = 0; CHECK(fgs_gate_why(&g) == FGW_SHADER);
@@ -104,6 +105,7 @@ int main(void)
     CHECK(strcmp(fgs_why_name(FGW_NATIVE_PATH), "native_path") == 0);
     CHECK(strcmp(fgs_why_name(FGW_NO_FLIPS), "no_flips") == 0);
     CHECK(strcmp(fgs_why_name(FGW_NOT_SHOWN), "not_shown") == 0);
+    CHECK(strcmp(fgs_why_name(FGW_VOUT_LATE), "vout_late") == 0);
     printf("reasons: gate terms, canvas build, window fallbacks\n");
 
     /* 3. a 2 s window of 120 refreshes, real (even) and generated (odd) in turn, one flip each. step 2: the monitor wakes on

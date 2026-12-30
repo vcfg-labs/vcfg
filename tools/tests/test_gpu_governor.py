@@ -144,6 +144,8 @@ static uint32_t run_one(uint32_t dt_us, uint32_t gpu_us, uint32_t slack_us, floa
    counts what the governor did: frames without FG, measurements (and the shortest gap between two), tier changes,
    late frames, the first frame on LITE / CHEAP and whether LITE was reached before any measurement */
 static uint32_t gc_dt[4], gc_hitch[4], gc_i;
+static uint32_t gc_gpu[4] = { 5500u, 2800u, 1500u, 0u };   /* the canvas on the GPU, by tier */
+static void gov_gpu(uint32_t full, uint32_t lite, uint32_t cheap) { gc_gpu[0] = full; gc_gpu[1] = lite; gc_gpu[2] = cheap; }
 static uint64_t gs_frames, gs_off, gs_meas, gs_changes, gs_late, gs_lite_at, gs_cheap_at, gs_meas_gap, gs_last_meas, gs_trig;
 static uint32_t gs_seen, gs_lite_unmeasured;
 static void gov_cost(uint32_t full, uint32_t lite, uint32_t cheap, uint32_t off)
@@ -158,9 +160,8 @@ static void gs_clear(void)
 }
 static uint32_t run_cost(void)
 {
-    static const uint32_t gpu_by_tier[4] = { 5500u, 2800u, 1500u, 0u };
     uint32_t t = cv_gov_tier, m0 = cv_gov_meas, dt = (gc_i++ % 24u) < gc_hitch[t] ? 50050u : gc_dt[t];
-    uint32_t n = run_one(dt, gpu_by_tier[t], 10u, 0.f);
+    uint32_t n = run_one(dt, gc_gpu[t], 10u, 0.f);
     gs_frames++;
     if (t == CV_GOV_OFF) gs_off++;
     if (dt > 2u * CV_GOV_VB_US + (CV_GOV_VB_US >> 3)) gs_late++;
@@ -200,6 +201,34 @@ static uint32_t gb_frame(int busy, uint32_t dt)
     seq++;
     if (cv_gov_tier != t0) gb_changes++;
     return n;
+}
+
+/* PACING: a game of 30 that makes 20 with pairs, and main.c's pacer (pace_held). held: us per frame, can: it has another way (2: and nobody answers when
+   it is asked, the game has left the hook that would), mends: that one helps.
+   Returns when generation went off, us, or 0; it runs for `us` at most */
+static uint32_t pc_asked;
+static void arm_ownflow(void);
+static uint64_t run_paced(const uint32_t *c, uint32_t held, int can, int mends, uint64_t us)
+{
+    uint64_t t0 = sim_now;
+    canvas_forget_pool();
+    arm_ownflow();
+    gov_gpu(c[2], c[2] * 7u / 10u, c[2] / 2u);
+    gov_cost(c[0], c[0], c[0], c[1]);
+    gs_clear(); log_clear();
+    cv_gov_hold_now = held; cv_gov_pace_can = can; cv_gov_pace_ask = 0; cv_gov_pace_t = 0ull; pc_asked = 0u;
+    while (sim_now - t0 < us && !cv_gov_off_all) {
+        run_cost();
+        if (cv_gov_pace_ask && !pc_asked) {
+            ASSERT(cv_gov_tier == CV_GOV_FULL);
+            if (can == 2) { pc_asked++; continue; }
+            cv_gov_pace_ask = 0; cv_gov_pace_can = 0; cv_gov_pace_t = sim_now; cv_gov_hold_now = 0u; pc_asked++;
+            if (mends) gov_cost(33400u, 33400u, 33400u, c[1]);
+        }
+    }
+    cv_gov_hold_now = 0u; cv_gov_pace_can = cv_gov_pace_ask = 0; cv_gov_pace_t = 0ull;
+    gov_gpu(5500u, 2800u, 1500u);
+    return cv_gov_off_all ? sim_now - t0 : 0ull;
 }
 
 static void arm_std_mv(void)
@@ -701,6 +730,58 @@ int main(int argc, char **argv)
     for (int i = 0; i < 2 * (int)CV_GOV_WIN; i++) run_cost();
     ASSERT(!cv_gov_off_all && cv_gov_is60 == 1u && seen("rate changed: FG is no longer off"));
     cv_gov_reset();
+
+    /* 10b2. PACING: the loss of 10b is three times its canvas, a refresh that is waited for. While our pacer has something left to change, the tier and FG stay;
+       nobody is left at 20 + 20 who makes 30 alone */
+    {
+        static const uint32_t c[3] = { 50000u, 33670u, 5500u };
+        uint64_t off = run_paced(c, 0u, 0, 0, 200000000ull), plain = off;   /* nothing holds it: as in 10b, and the log says why */
+        ASSERT(off && !pc_asked && !seen("pacing, not the canvas") && seen("FG off, asked again"));
+        ASSERT(seen("the game waits for its own frame behind ours, 20 + 20 against 30 alone"));
+        off = run_paced(c, 24000u, 1, 1, 600000000ull);                     /* held, and the other way helps */
+        ASSERT(!off && pc_asked == 1u && cv_gov_tier == CV_GOV_FULL && !(gs_seen >> CV_GOV_LITE & 1u) && gs_off <= gs_meas * GOV_OFF_F && gs_meas <= 2u);
+        ASSERT(seen("pacing, not the canvas, the pacer is asked for its other way") && !seen("one tier down"));
+        off = run_paced(c, 24000u, 1, 0, 200000000ull);                     /* held, and it does not help: off, soon */
+        printf("gov pacing: off after %.1f s without a hold, %.1f s when the other way did not help", plain / 1e6, off / 1e6);
+        ASSERT(off && off < plain + 8000000ull && pc_asked == 1u && seen("the game waits for its own frame behind ours"));
+        off = run_paced(c, 24000u, 2, 0, 200000000ull);                     /* asked, and nobody answers: once, and off as well */
+        printf(", %.1f s when nobody answered\n", off / 1e6);
+        ASSERT(off && off < plain + 8000000ull && pc_asked == 1u && seen("the game is held and our pacer has no other way here"));
+        off = run_paced(c, 24000u, 0, 0, 200000000ull);                     /* held where nothing can be changed (the timer, VideoOut's own flips, the file) */
+        ASSERT(off && !pc_asked && !seen("pacing, not the canvas") && seen("the game is held and our pacer has no other way here, 20 + 20 against 30 alone"));
+        /* the rule of the pacer changed its way while the governor was measuring: no verdict on that */
+        canvas_forget_pool(); arm_ownflow();
+        gov_cost(50000u, 50000u, 50000u, 33670u);
+        log_clear();
+        { int k = 0; while (cv_gov_trial != 3u) { ASSERT(++k <= 6 * GOV_LONG_F + GOV_SET_F); run_cost(); } }
+        { int k = 0; while (sim_now <= cv_gov_judge_t + 100000ull) { ASSERT(++k <= GOV_SET_F + 8u); run_cost(); } }
+        cv_gov_pace_t = sim_now;
+        { int k = 0; while (!seen("the pacer has just changed its way")) { ASSERT(++k <= GOV_LONG_F + GOV_SET_F); run_cost(); } }
+        ASSERT(cv_gov_tier == CV_GOV_FULL && cv_gov_trial == 3u && !cv_gov_pace_ask && !seen("one tier down"));
+        { int k = 0; while (!cv_gov_off_all) { ASSERT(++k <= 4 * GOV_LONG_F + 2 * GOV_SET_F); run_cost(); } }      /* and that is judged, once */
+        cv_gov_pace_t = 0ull;
+        /* the "off for its cost" of the players' logs with a loss over twice the canvas, games of 30 at 60 Hz: period with FG, without, canvas, us. They
+           stay on when the other way helps, and go off as they did when nothing is left */
+        static const uint32_t p[][3] = {
+            { 44248, 33223, 4624 }, { 49020, 33445, 5755 }, { 49020, 33670, 5421 }, { 49261, 36900, 4781 }, { 49751, 33445, 5010 }, { 49751, 33445, 5503 },
+            { 49751, 33670, 5201 }, { 49751, 34722, 5173 }, { 49751, 40161, 2972 }, { 50000, 33223, 7008 }, { 50000, 33557, 5438 }, { 50000, 33784, 4447 },
+            { 50251, 33223, 3008 }, { 50251, 33223, 5121 }, { 50251, 33223, 6428 }, { 50251, 33223, 6650 }, { 50251, 33557, 5489 }, { 50251, 33670, 2398 },
+            { 50251, 33670, 3272 }, { 50251, 33670, 5228 }, { 50251, 33784, 3222 }, { 50251, 33784, 3233 }, { 50251, 33784, 3698 }, { 50251, 33784, 4530 },
+            { 50251, 33784, 5184 }, { 50251, 33898, 3137 } };
+        for (uint32_t i = 0; i < sizeof(p) / sizeof(p[0]); i++) {
+            ASSERT(!run_paced(p[i], 24000u, 1, 1, 120000000ull) && pc_asked == 1u && cv_gov_tier == CV_GOV_FULL);
+            ASSERT(run_paced(p[i], 0u, 0, 0, 120000000ull) && seen("the game waits for its own frame behind ours"));
+        }
+        /* under twice the canvas it is our cost as ever: one tier down */
+        canvas_forget_pool(); arm_ownflow();
+        gov_cost(43500u, 43500u, 43500u, 33670u);
+        cv_gov_hold_now = 24000u; cv_gov_pace_can = 1;
+        log_clear();
+        { int k = 0; while (!seen("one tier down")) { ASSERT(++k <= 6 * GOV_LONG_F + GOV_SET_F); run_cost(); } }
+        ASSERT(!seen("pacing, not the canvas") && !cv_gov_pace_ask);
+        cv_gov_hold_now = 0u; cv_gov_pace_can = 0;
+        cv_gov_reset();
+    }
 
     /* 10d2. GOVFREE: x2 at 120 Hz, a game without its own limit. After a 60 fps menu the scene runs at 43.8 fps without FG and
        36.4 with it (console 2026-12-22 CUSA05571 at 1600x900): 73 shown frames against 44, so FULL stays, after one window

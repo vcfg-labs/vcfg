@@ -847,7 +847,7 @@ def part_e() -> None:
     mem_slice = gv_src[m0:m1]
     i0 = gv_src.index("#define GVC_CONFIRM")
     i1 = gv_src.index("// ---- gvcache end", i0)
-    gvc_slice = gv_src[i0:i1]
+    gvc_slice = '#include "scene_rect.h"\n' + gv_src[i0:i1]
     noise_slice = gv_src[gv_src.index("#define ZLOOK_N"):gv_src.index("static struct { uint64_t addr; uint32_t fmt, w, h; int zrev; } g_zrej")]
     contended_plan_fn = (
         cut_fn(gvcam_src, "static void gvcam_plan_read(")
@@ -998,7 +998,10 @@ static int sceKernelMunmap(void *a, size_t len) {
 static volatile uint32_t g_lock = 0;
 static int g_gv_neo = 0, g_probe = 0, g_armed = 0, g_probe_diag = 0;
 static int g_zfg = 0, g_mvfg = 0, g_gvwide_fg = 0, g_mvsearch = 0, g_gvscan = 0;
-static int g_mvw_gaveup = 0, g_sum_found_req = 0, g_gvc_vscore = 0, g_gvc_vtok = 0;
+static int g_mvw_gaveup = 0, g_sum_found_req = 0, g_gvc_vscore = 0, g_gvc_vtok = 0, g_uv_gone = 0;
+static void (*g_zv_start)(const pm4_desc_t *, uint32_t, uint32_t); static int zv_name(const pm4_desc_t *d, uint32_t w, uint32_t h) { return 0; } static int zv_stored(void) { return 0; }
+static struct { volatile int want, ready; int out; uint64_t pc; } g_sqv;   // velfind.h, 2_10_10_10
+#define VEL_FMT(f) "16_16"
 static int g_sum_said = 0;                 // night line (logfix): gv_io_tick / gvs gates
 static volatile uint32_t g_verdict_req = 0;
 static volatile int g_scan_blocked = 0, g_scan_done = 0, g_scan_only = 0;
@@ -1019,7 +1022,7 @@ static void *(*g_gv_alloc)(size_t, size_t, int) = NULL;
 static struct { uint32_t frames; pm4_frame_t pf; gv_cfg_t cfg; } R;
 static struct { int depth_ok; pm4_desc_t zcap, zd; uint64_t zaddr; uint32_t zw, zh; int zrev; gv_cfg_t cfg; } S;
 typedef struct { float ax, ay, bx, by; char name[12]; } dec_stub_t;
-static struct { volatile uint32_t gen; volatile int ok, id; int seeded, pinned, wide, hyp, nhyp; pm4_desc_t d; uint64_t addr; uint32_t w, h, found, lost, id_miss, good0; int want_scan; float scale; dec_stub_t dec; } V;
+static struct { volatile uint32_t gen; volatile int ok, id; int seeded, weak, pinned, wide, hyp, nhyp; pm4_desc_t d; uint64_t addr; uint32_t w, h, found, lost, id_miss, good0; int want_scan; float scale; dec_stub_t dec; } V;
 static struct { volatile uint32_t gen; volatile int ok, id; int seeded, zrev, want_scan; pm4_desc_t d; uint64_t addr; uint32_t w, h, found, lost, id_miss, drs_w, drs_h, drs_n; } Z;
 static uint64_t g_disp[8]; static int g_ndisp = 2;
 static uint32_t g_dw = 1920, g_dh = 1080;
@@ -1371,7 +1374,7 @@ int main(void) {
     snprintf(gvc_file_buf, sizeof(gvc_file_buf),
              "gvcache 2\ntitle CUSA00207\nver 01.09\nfails 0\n"
              "z 1100000000 fmt 3 num 7 w 1920 h 1080 pitch 1920 alloch 1088 tile 2 zrev 1\n"
-             "cam 08c8d62430 bytes 512 st vs ud 2 dw 8 kind 0 lay 0 z 2 off 16 prev -1 sc 200\n");
+             "cam 08c8d62430 bytes 512 st vs ud 2 dw 8 kind 0 lay 0 z 2 off 16 prev -1 sc 200\n" GVC_STAMP);
     gvc_has_file = 1;
     snprintf(g_gvc_cam, sizeof(g_gvc_cam), "UNTOUCHED");
     gvc_load();
@@ -1534,6 +1537,15 @@ int main(void) {
     char cline[160];
     ASSERT(cam_cache_format(&ce, cline, sizeof(cline)));
     snprintf(gvc_file_buf, sizeof(gvc_file_buf), "gvcache 2\ntitle CUSA00207\nver 01.09\nfails 0\n%s\n", cline);
+    // the camera alone in a file of the plugin before an update: not taken
+    gvc_has_file = 1;
+    memset(&GC, 0, sizeof(GC));
+    memset(&GCAM, 0, sizeof(GCAM));
+    g_gvc_cam[0] = 0;
+    gvc_tick(tnow);
+    gvcam_tick(tnow, GC.init);
+    ASSERT(!g_gvc_cam[0] && !GC.file && (GCAM.ncand == 0 || !GCAM.cand[0].seeded));
+    snprintf(gvc_file_buf, sizeof(gvc_file_buf), "gvcache 2\ntitle CUSA00207\nver 01.09\nfails 0\n%s\n" GVC_STAMP, cline);
     gvc_has_file = 1;
     memset(&GC, 0, sizeof(GC));
     memset(&GCAM, 0, sizeof(GCAM));

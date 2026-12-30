@@ -22,6 +22,8 @@ uint32_t gvw_bpp_ext(uint32_t fmt, uint32_t num)
     uint32_t b = gvw_bpp(fmt, num);
     if (b) return b;
     if (fmt == 12u && gvw_num_ok(num)) return 8u;       // 16_16_16_16 FLOAT / SNORM / UNORM (TAA-confirmed)
+    if (fmt == 5u && (num == 4u || num == 5u)) return 4u;   // 16_16 UINT / SINT: velfind.h only, read as UNORM / SNORM
+    if (fmt == 9u && num == 0u) return 4u;                  // 2_10_10_10 UNORM of roots and signs: velfind.h only, unpacked by sqv8
     return 0u;
 }
 
@@ -41,7 +43,7 @@ int gvw_eligible(uint32_t depth, uint32_t fmt, uint32_t num, uint32_t w, uint32_
 int gvw_eligible_ext(uint32_t depth, uint32_t fmt, uint32_t num, uint32_t w, uint32_t h, uint32_t flags, int score,
                      uint32_t dw, uint32_t dh, int taa)
 {
-    if (fmt == 12u && taa) {
+    if (taa && (fmt == 12u || (fmt == 9u && num == 0u) || (fmt == 5u && (num == 4u || num == 5u)))) {
         if (depth) return GVW_DEPTH;
         if (!gvw_bpp_ext(fmt, num)) return GVW_NUM;
         if (flags & (GVW_F_ALIASED | GVW_F_MSAA | GVW_F_DISPLAY)) return GVW_FLAGS;
@@ -115,7 +117,7 @@ int gvw_hyps(const gvw_cfg_t *c, uint32_t fmt, uint32_t num, uint32_t pitch, uin
         gvw_set(&h[n++], -W, -H, 0.f, 0.f, "-uv");
         gvw_set(&h[n++], -.5f * W, -.5f * H, 0.f, 0.f, "-ndc");
         gvw_set(&h[n++], .5f * W, -.5f * H, 0.f, 0.f, "+ndc");   // NDC with y up: x * .5W, -y * .5H (mv_13323 5.4 B)
-    } else if (num == 1u) {              // SNORM: |value| <= 1, so UV / NDC units only
+    } else if (num == 1u || num == 5u) { // SNORM, SINT read as such: |value| <= 1, so UV / NDC units only
         gvw_set(&h[n++], W, H, 0.f, 0.f, "uv");
         gvw_set(&h[n++], -W, -H, 0.f, 0.f, "-uv");
         gvw_set(&h[n++], .5f * W, -.5f * H, 0.f, 0.f, "ndc");
@@ -123,6 +125,10 @@ int gvw_hyps(const gvw_cfg_t *c, uint32_t fmt, uint32_t num, uint32_t pitch, uin
     } else if (num == 0u) {              // UNORM: centre 0.5 (uv = 2 raw - 1); scale unknown otherwise (profile / dec=)
         gvw_set(&h[n++], 2.f * W, 2.f * H, -W, -H, "u-uv");
         gvw_set(&h[n++], -2.f * W, -2.f * H, W, H, "u-uv-");
+    } else if (num == 4u) {              // UINT read as UNORM: uv = (raw - 32767) / 32768, raw = 65535 * the value read (CUSA08609, proven by a fit)
+        const float a = 65535.f / 32768.f, b = 32767.f / 32768.f;
+        gvw_set(&h[n++], a * W, a * H, -b * W, -b * H, "i-uv");
+        gvw_set(&h[n++], -a * W, -a * H, b * W, b * H, "i-uv-");
     }
     if (n > max) n = max;
     for (int i = 0; i < n; i++) out[i] = h[i];
@@ -156,6 +162,11 @@ int gvw_hyps_ext(const gvw_cfg_t *c, uint32_t fmt, uint32_t num, uint32_t pitch,
                  uint32_t dh, gvw_dec_t *out, int max)
 {
     if (max < 1) return 0;
+    if (fmt == 9u && !(c && c->forced)) {   // unpacked it is a FLOAT share of half the picture, y up, from the new place to the old one. Two layouts of the channels
+        gvw_set(&out[0], .5f * (float)dw, -.5f * (float)dh, 0.f, 0.f, "sq-yz");
+        if (max > 1) gvw_set(&out[1], .5f * (float)dw, -.5f * (float)dh, 0.f, 0.f, "sq-xy");
+        return max > 1 ? 2 : 1;
+    }
     gvw_dec_t o[GVW_MAXH_EXT + 2];
     int m = gvw_hyps_sz(c, fmt == 12u ? 5u : fmt, num, pitch, tw, th, dw, dh, o, GVW_MAXH + 2);
     if (m < 1 || (c && c->forced)) {
@@ -170,6 +181,13 @@ int gvw_hyps_ext(const gvw_cfg_t *c, uint32_t fmt, uint32_t num, uint32_t pitch,
         if (m < GVW_MAXH_EXT) gvw_set(&o[m++], -2.f * W, 2.f * H, W, -H, "u-ndc-");
         if (m < GVW_MAXH_EXT) gvw_set(&o[m++], W, -H, -.5f * W, .5f * H, "u-hndc");
         if (m < GVW_MAXH_EXT) gvw_set(&o[m++], -W, H, .5f * W, -.5f * H, "u-hndc-");
+    } else if (num == 4u) {
+        const float a = 65535.f / 32768.f, b = 32767.f / 32768.f;
+        for (int k = 0; k < 2; k++) {   // y up; NDC
+            const float s = k ? .5f : 1.f;
+            if (m < GVW_MAXH_EXT) gvw_set(&o[m++], s * a * W, -s * a * H, -s * b * W, s * b * H, k ? "i-ndc" : "i-uv+-");
+            if (m < GVW_MAXH_EXT) gvw_set(&o[m++], -s * a * W, s * a * H, s * b * W, -s * b * H, k ? "i-ndc-" : "i-uv-+");
+        }
     } else if (num == 7u) {
         if (tw && th && (tw != dw || th != dh)) {
             float sx = W / (float)tw, sy = H / (float)th;
@@ -181,7 +199,7 @@ int gvw_hyps_ext(const gvw_cfg_t *c, uint32_t fmt, uint32_t num, uint32_t pitch,
         if (m < GVW_MAXH_EXT) gvw_set(&o[m++], 1.f, -1.f, 0.f, 0.f, "px+-");
         if (m < GVW_MAXH_EXT) gvw_set(&o[m++], -1.f, 1.f, 0.f, 0.f, "-px+");
         if (m < GVW_MAXH_EXT) gvw_set(&o[m++], .5f * W, .5f * H, 0.f, 0.f, "+ndc+");
-    } else if (num == 1u) {
+    } else if (num == 1u || num == 5u) {
         if (m < GVW_MAXH_EXT) gvw_set(&o[m++], W, -H, 0.f, 0.f, "uv+-");
         if (m < GVW_MAXH_EXT) gvw_set(&o[m++], -W, H, 0.f, 0.f, "-uv+");
         if (m < GVW_MAXH_EXT) gvw_set(&o[m++], .5f * W, .5f * H, 0.f, 0.f, "+ndc+");

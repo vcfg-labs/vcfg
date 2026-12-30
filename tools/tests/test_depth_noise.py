@@ -312,9 +312,9 @@ static int has(const char *t) { const char *f = fs_get(GMAIN); return f && strst
 static const char *hex(uint64_t a) { static char b[4][16]; static int n; char *o = b[n = (n + 1) & 3]; snprintf(o, 16, "%010llx", (unsigned long long)a); return o; }
 static void record(uint64_t z, uint64_t not_a, int tile)
 {
-    char r[256], q[32] = "";
+    char r[288], q[32] = "";
     if (not_a) snprintf(q, sizeof(q), " not %s", hex(not_a));
-    snprintf(r, sizeof(r), "gvcache 2\ntitle CUSA00001\nver 01.00\nfails 0\nz %s fmt 3 num 7 w 1920 h 1080 pitch 2048 alloch 1152 tile %d zrev 1%s\n", hex(z), tile, q);
+    snprintf(r, sizeof(r), "gvcache 2\ntitle CUSA00001\nver 01.00\nfails 0\nz %s fmt 3 num 7 w 1920 h 1080 pitch 2048 alloch 1152 tile %d zrev 1%s\n" GVC_STAMP, hex(z), tile, q);
     start("CUSA00001\n"); fs_set(GMAIN, r); restart("CUSA00001\n"); idle();
 }
 static uint64_t g_clean[3];   // the surfaces that hold depth now, all others hold noise

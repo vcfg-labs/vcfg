@@ -150,7 +150,8 @@ def test_1_ladder_exits_and_60to30(root: pathlib.Path, tmpdir: pathlib.Path) -> 
     ladder_part = ladder_part.replace("alloc_gv_dm_only", "0")   # an allocator that is only passed on
     ladder_part = ladder_part[:ladder_part.index("static void crash_old_snapshot(")]   # crash reports: test_crash_rotate
     native60 = extract_fn(main_c, r"^static inline int native60_blocks_fg\(void\)\n\{")
-    memo_next = "".join(extract_fn(main_c, p) for p in (r"^static const char \*memo_next_name\(void\)\n\{", r"^static void memo_next_notice\([^)]*\)\n\{"))
+    memo_next = "static int vn_low_memory(const char *s) { return s && strstr(s, \"LOWMEM\") != NULL; }\nstatic int mem_next(int left) { return left; }\nstatic void mem_next_over(void) {}\nstatic int mem_left(void) { return 0; }\n"   # test_mem_next.py
+    memo_next += "".join(extract_fn(main_c, p) for p in (r"^static const char \*memo_next_name\(void\)\n\{", r"^static void memo_next_notice\([^)]*\)\n\{"))
     has_sr_helper = "ladder_safe_refuse_scan_only" in ladder_part
 
     c_src = f"""
@@ -167,7 +168,7 @@ static int fg_live_now(void) {{ return 0; }}
 #define prodiag_log_frame120(h) ((void)0)
 /* what the ladder reads since, at "not used" values: no Pro (073f274), automatic FG path, no share memo */
 enum {{ FGP_AUTO, FGP_NEW, FGP_CLASSIC }};
-static int g_mem_tight, g_pro_cls, g_pro_res_cls, g_fgp, g_ladder_cv_denied, g_memo_boots, g_prof_fg_none, g_ss_refused = -1, g_ss_enabled;
+static int g_title_upgraded = 1, g_mem_tight, g_pro_cls, g_pro_res_cls, g_fgp, g_ladder_cv_denied, g_memo_boots, g_prof_fg_none, g_ss_refused = -1, g_ss_enabled;
 static const char *g_pro_cls_why = "", *g_fgp_why = "";
 static const char *g_ladder_tag_last;
 static int g_pro_gate_said, g_fgp_want, g_ov_only, g_ss_miss_new, g_fg_decided, g_hz_last_err, g_hfr_60_regime;
@@ -175,8 +176,11 @@ static struct {{ int ladder; uint32_t rate_changes; }} g_vs;
 static int g_menu_open;
 #define VCFG_DEV_REMOTE 0
 static void forcefg_fg60_seen(int b, uint32_t s, uint32_t c, double r, uint32_t n) {{ (void)b; (void)s; (void)c; (void)r; (void)n; }}
+static void free60_rest(uint32_t r, uint32_t n) {{ (void)r; (void)n; }}   /* test_free60 */
 static int fg_forced(void) {{ return 0; }}
 static int hfr_allows_60fps_fg(void) {{ return 0; }}   /* 60 Hz output */
+#include "from60.h"
+static int from60_on(void) {{ return 0; }} static int from60_fills(void) {{ return 0; }} static void from60_ask(void) {{}} static int g_fr60_wait, g_from60;   /* test_from60 */
 static void ss_miss_drop(void) {{}}
 static int classic_memo_res_check(void) {{ return 0; }}
 static int crash_rotate_stale(void) {{ return 0; }}
@@ -259,6 +263,12 @@ static int mbufs_ready(uint32_t h) {{ (void)h; return g_mbuf_state == 1; }}
 static int fg_res_supported(uint32_t w, uint32_t h) {{ return w == 1920u && h == 1080u; }}
 static int lock_keeps60(uint32_t b) {{ (void)b; return 0; }}
 static void lock60_sync(void) {{}}
+static void full_rate_tick(uint32_t a, uint32_t n) {{ (void)a; (void)n; }}
+static int full_state(void) {{ return 0; }}
+static struct {{ int rest, look; }} g_f60_rest;
+#include "start_mark.h"
+static volatile int g_in_crash;
+static char pro_front_look(SmLook *l, uint64_t now) {{ (void)l; (void)now; return SM_IN_FRONT; }}
 static void gv_set_letters(uint32_t l) {{ (void)l; }}
 static uint32_t g_gv_letters_base = 0;
 static void gv_start(int on) {{ if (on) sim_gv_starts++; }}
@@ -467,6 +477,8 @@ static void lg(const char *fmt, ...) {{
 #define GVC_REQ_Z_UNREADABLE 8u
 static volatile uint32_t g_gvc_req = 0;
 static int g_zfg = 1, g_mvfg = 1, g_scan_done = 0, g_gv_neo = 0;
+#include "scene_rect.h"
+static uint64_t (*g_uv_znow)(void); static int zv_name(const pm4_desc_t *d, uint32_t w, uint32_t h) {{ return 0; }}
 static uint32_t g_dw = 1920, g_dh = 1080;
 static struct {{ volatile uint32_t gen; int ok, zrev, seeded, mem_good; uint64_t addr, mem_addr; uint32_t w, h, mem_frames; volatile uint32_t drs_seq; pm4_desc_t d; }} Z;
 static struct {{ volatile uint32_t gen; int ok, wide, seeded; uint64_t addr; uint32_t w, h; pm4_desc_t d; }} V;
@@ -609,6 +621,9 @@ def test_3_early_verdict_checkpoints(root: pathlib.Path, tmpdir: pathlib.Path) -
     decls = between(gv_c, "#define PD_SLOTS", "// descriptors (same encodings")
     pstruct = between(gv_c, "#define PD_DIR", "static const char *pdz_name")
     gvc_block = between(gv_c, "// ---- gvcache: IO thread", "// ---- gvcache end")
+    pick_part = ("static void mvw_set_hyp(uint64_t base, int hyp) { (void)base; (void)hyp; }\n"   # the pick itself is not in here
+)
+    zero_end = "static volatile uint32_t g_lock;\n" + extract_fn(gv_c, r"^static void zero_slow_end\(void\)[^\n]*\n\{")
     gvs_block = between(gv_c, "// ---- gv_scan and the SUMMARY lines", "// gv_mvfg_target for a wide target")
     probe_zero_snip = between(gv_c, "    if ((uint32_t)g_mvc_n > g_sum_cmax) g_sum_cmax = (uint32_t)g_mvc_n;",
                               "    if (g_gvwide) mvw_scan_log(f);")
@@ -701,6 +716,7 @@ static int mk_t_target(uint32_t t[8], uint64_t a, const pm4_desc_t *d, uint32_t 
     return 1;
 }}
 static int mv_score(const mv_cand_t *c) {{ (void)c; return 0; }}
+{pick_part}
 {gvc_block}
 static volatile uint32_t g_tr_gen = 0, g_tr_ok = 0, g_lock = 0;
 static int g_scan_state = 0;
@@ -709,6 +725,7 @@ void pm4_resume_abort(pm4_resume_t *r) {{ (void)r; }}
 void pm4_resume_policy(pm4_resume_t *r, uint32_t p, uint32_t g) {{ (void)r; (void)p; (void)g; }}
 {gvs_block}
 
+{zero_end}
 static void sim_probe_zero_check(pm4_frame_t *f) {{
 {probe_zero_snip}
 }}

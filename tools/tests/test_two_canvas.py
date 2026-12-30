@@ -8,11 +8,14 @@
     is reached, and a canvas that has begun has already written over what the one before left in the pool. Two in flight in order, what the
     harvest reads is its own frame's, the net / the tiers / the 2.36 passes go on as with one at a time, a lost label, a pair never sent,
     the memory gate with two in flight, the governor (waiting is no load; a full GPU: test_two_canvas_gov.py);
-  - without the flag nothing is added to a list; with it only the copies at its end.
+  - without the flag nothing is added to a list; with it only the copies at its end;
+  - a held game (flag two_held): the rule, on the rig (more pictures of their own, no refresh of the game lost, the latency falls back behind the load) and in the
+    real canvas (a pair that is left out hands its vectors and its depth on, the next one is no copy).
 """
 import pathlib
 import random
 import re
+import shutil
 import statistics
 import subprocess
 import tempfile
@@ -69,6 +72,52 @@ int main(void)
     memset(&d, 0, sizeof(d));                                                 /* late, but the GPU waits: the game's own load */
     for (n = 0; n < 200; n++) { tc_done(&d, 1u, n % 2 ? 6000u : 0u, 36000u); CHECK(tc_ask(&d, t += 36000, PAIR) == TC_GO); }
     for (n = 0; n < 200; n++) { tc_done(&d, 1u, 0u, 380000u); CHECK(tc_ask(&d, t += 36000, PAIR) == TC_GO); }    /* stalls say nothing */
+    return 0;
+}
+"""
+
+HELD = r"""
+#include <stdio.h>
+#include <string.h>
+#include "two_canvas.h"
+#define CHECK(c) do { if (!(c)) { printf("line %d: %s\n", __LINE__, #c); return 1; } } while (0)
+#define VB 16683u
+/* a GPU that is never idle: frame n and its canvas take `work` us, a canvas 5000 of them, its picture is written in the last 1500 */
+static uint64_t end; static uint32_t n;
+static void one(TwoHeld *h, uint32_t work, uint32_t wait, int picture) { end += work + wait; th_done(h, ++n, end, wait, picture ? 5000u : 1000u, picture ? 1500u : 100u, 1, picture, VB); }
+int main(void)
+{
+    TwoHeld h; memset(&h, 0, sizeof(h)); end = 1000000u; n = 10u;
+    /* nothing is known: two go, then none */
+    CHECK(th_ask(&h, n + 2u, 0, VB) == TC_GO); one(&h, 34000u, 0u, 1);
+    memset(&h, 0, sizeof(h)); h.alone = 11u;
+    CHECK(th_ask(&h, 12u, 0, VB) == TC_GO && th_ask(&h, 13u, 0, VB) == TC_GO && th_ask(&h, 14u, 0, VB) == TC_KEEP && h.kept == 1u);
+    /* it has waited for its buffer: a refresh less what it wrote is left */
+    memset(&h, 0, sizeof(h)); n = 10u;
+    one(&h, 30000u, 0u, 1); one(&h, 30000u, 3366u, 1);
+    CHECK(h.known && h.ahead == (int64_t)VB - 1500 && h.own == 5000u && h.work == 30000u);
+    CHECK(th_ask(&h, n + 2u, 0, VB) == TC_GO);
+    one(&h, 30000u, 20u, 1); CHECK(h.ahead == 2 * (int64_t)VB - 1500 + 2 * VB - 30020 - (int64_t)VB);   /* 20 us between two stamps are no wait */
+    /* from there on each frame eats 2 ms, until the next but one would be late */
+    int go = 0;
+    memset(&h, 0, sizeof(h)); one(&h, 35366u, 0u, 1); one(&h, 35366u, 500u, 1);
+    while (th_ask(&h, n + 2u, 0, VB) == TC_GO) { one(&h, 35366u, 0u, 1); CHECK(h.ahead > 0); CHECK(++go < 20); }
+    CHECK(go == 5 && h.kept == 1u);                                    /* 15.2 ms, 2 a frame, 4 for the two to come, 2.5 stay */
+    one(&h, 35366u, 0u, 1);
+    CHECK(th_ask(&h, n + 2u, 1, VB) == TC_GO);                         /* the one before it makes no picture: that is enough */
+    /* a frame that was late: the display has gone on by a refresh */
+    h.ahead = 1000; one(&h, 37000u, 0u, 1); CHECK(h.ahead > 0 && h.ahead < (int64_t)VB);
+    /* a gap in the row: nothing is known; the first canvas of a row that was not done when the next frame came was late by a little */
+    n += 9u; one(&h, 33000u, 0u, 1); CHECK(!h.known);
+    CHECK(th_ask(&h, n + 2u, 0, VB) == TC_GO && h.late == n + 1u);
+    one(&h, 33000u, 0u, 1); CHECK(h.known && h.ahead == (int64_t)(VB / 2u));
+    /* no time for any: after some pairs that only hand something on it is one at a time for a while */
+    memset(&h, 0, sizeof(h)); h.known = 1u; h.work = 45000u; h.own = 5000u; n = 100u; h.seq = n;
+    int keep = 0, r;
+    while ((r = th_ask(&h, h.seq + 2u, keep > 0, VB)) == TC_KEEP) { keep++; h.seq++; CHECK(keep < 50); }
+    CHECK(r == TC_ONE && keep == (int)TC_KEEP_MOST);
+    for (uint32_t i = 0; i < TC_REST; i++) CHECK(th_ask(&h, h.seq + 2u, 0, VB) == TC_ONE);
+    h.work = 30000u; h.ahead = 9000; CHECK(th_ask(&h, h.seq + 2u, 0, VB) == TC_GO);
     return 0;
 }
 """
@@ -294,6 +343,53 @@ static void t_net(void)
     ASSERT(frame() && tab()[CV_PTABLE / 4u] == 1u);
     quiet();
     flip_wait_us = 3000u;
+}
+
+/* a held game: a pair is left out, and only that one goes without a picture */
+static void t_held(void)
+{
+    cv_two_on = 1; cv_two_free = 2; cv_two_held = 1;
+    vectors();
+    memset(&cv_th, 0, sizeof(cv_th));
+    flip_wait_us = 500u;
+    behind(4u, 1);
+    ASSERT(cv_th.end && cv_th.work && cv_th.own && cv_th.known && cv_th.ahead > 0);      /* measured by the real stamps */
+    const uint32_t skips = cv_busy_skips, cop = cv_copies, kept = cv_th.kept;
+    ASSERT(frame() && !cv_keep_only && tab()[CV_PTABLE / 4u] == 1u);
+    const uint32_t full = last_n;
+    gpu_frame(); gpu_begin();
+    cv_th.known = 1u; cv_th.ahead = 100; cv_th.work = 40000u;
+    canvas_harvest_two();
+    cv_th.known = 1u; cv_th.ahead = 100; cv_th.work = 40000u;
+    ASSERT(frame() && cv_keep_only && cv_th.kept == kept + 1u && cv_next_seq == last_seq);   /* no picture, but a list that goes behind */
+    ASSERT(last_n < full && !cv_pend_keep && cv_next.cv_pend_keep);
+    uint32_t waits = 0u;
+    for (uint32_t q = 0; q < last_n - 64u; q += ((dcb[q] >> 16) & 0x3fffu) + 2u) waits += ((dcb[q] >> 8) & 255u) == 0x10u;
+    ASSERT(!waits);                                                  /* and that waits for no buffer */
+    gpu_frame(); gpu_begin();
+    cv_th.known = 0u; cv_th.blind = 0u;
+    ASSERT(frame() && !cv_keep_only);
+    ASSERT(tab()[CV_PTABLE / 4u] == 1u && !tab()[60] && !tab()[61]);     /* the net, on that one's vectors and depth, and no copy */
+    gpu_all(); canvas_harvest_two();
+    ASSERT(cv_busy_skips == skips && cv_copies == cop && !cv_pend_keep);
+    /* without the flag: the pair is lost and the next one is a copy */
+    quiet(); cv_two_held = 0; cv_two_free = 0;
+    for (int i = 0; i < 4; i++) { frame(); gpu_frame(); }
+    ASSERT(frame() && !frame() && cv_busy_skips == skips + 1u);
+    gpu_frame();
+    ASSERT(frame() && tab()[60] == 1u && tab()[CV_PTABLE / 4u] == 0u);
+    gpu_frame(); quiet();
+    /* a queue too long in a game that is not held: with the flag that pair hands on as well */
+    cv_two_free = 1; flip_wait_us = 3000u;
+    for (int two = 0; two < 2; two++) {
+        cv_two_held = two; calm(); vectors(); behind(3u, 1);
+        cv_tc.run = 1000u; cv_tc.need = 60u;
+        ASSERT((frame() != 0u) == (two != 0) && cv_keep_only == (uint32_t)two);
+        if (two) { gpu_frame(); gpu_begin(); } else gpu_all();
+        ASSERT(frame() && tab()[61] == (two ? 0u : 1u));
+        quiet();
+    }
+    cv_two_held = 0;
 }
 
 /* the same frames with one at a time and with two: the same tables but for what is said not to be known yet */
@@ -635,7 +731,7 @@ int main(int argc, char **argv)
     cv_two_free = 1;
     const char *w = argc > 1 ? argv[1] : "";
     static const struct { const char *name; void (*fn)(void); } t[] = { { "order", t_order }, { "net", t_net }, { "tiers", t_tiers }, { "hitch", t_hitch }, { "ego", t_ego }, { "c236", t_c236 },
-                                                                       { "lost", t_lost }, { "gate", t_gate }, { "gov", t_gov } };
+                                                                       { "lost", t_lost }, { "gate", t_gate }, { "gov", t_gov }, { "held", t_held } };
     if (!strcmp(w, "stream0") || !strcmp(w, "stream1")) { t_stream(w[6] == '1'); return 0; }
     for (unsigned i = 0; i < sizeof(t) / sizeof(t[0]); i++) if (!strcmp(w, t[i].name)) { t[i].fn(); printf("%s ok\n", w); return 0; }
     printf("no such test: %s\n", w);
@@ -665,6 +761,8 @@ class TestTwoCanvas(unittest.TestCase):
     def test_the_gate_and_lists_never_sent(self): self.real("gate")
     def test_the_governor(self): self.real("gov")
 
+    def test_a_held_game(self): self.real("held")
+
     def test_the_same_lists(self):
         a, b = (C2.run(self.bc, [f"stream{q}"]).strip() for q in (0, 1))
         m = [re.fullmatch(r"STREAM lists (\d+) longest \d+ dwords, (\d+) with copies: (\w+)", x) for x in (a, b)]
@@ -673,10 +771,13 @@ class TestTwoCanvas(unittest.TestCase):
         self.assertEqual((m[0][1], m[0][3]), (m[1][1], m[1][3]))
         self.assertEqual((int(m[0][2]), m[1][2]), (0, m[1][1]))
 
-    def test_core(self):
+    def test_core(self): self.pure(CORE)
+    def test_held_core(self): self.pure(HELD)
+
+    def pure(self, text):
         with tempfile.TemporaryDirectory() as td:
             c, exe = pathlib.Path(td) / "core.c", pathlib.Path(td) / "core.exe"
-            c.write_text(CORE, encoding="utf-8")
+            c.write_text(text, encoding="utf-8")
             subprocess.run(["clang", "-O1", "-Wall", "-Werror", "-Wno-unknown-warning-option", "-Wno-unused-function", "-D_CRT_SECURE_NO_WARNINGS", f"-I{SRC}", str(c), "-o", str(exe)], check=True)
             p = subprocess.run([str(exe)], capture_output=True, text=True, timeout=20)
             self.assertEqual(p.returncode, 0, p.stdout)
@@ -726,6 +827,68 @@ class TestTwoCanvas(unittest.TestCase):
             self.assertGreater(real[1], real[0] + 6, (gpu, real))
             self.assertLess(b.m["step"], a.m["step"] - 2, (gpu, a.m, b.m))
 
+    def held(self, gpu, jitter, on, exe=None, up=0.0, seed=1, **kw):
+        rnd = random.Random(seed)
+        tr = [(1e3 * max(.3, rnd.gauss(8, 1)), 1e3 * max(1, rnd.gauss(gpu + (up if 400 <= i < 520 else 0), jitter))) for i in range(1500)]
+        r = rig.run(exe or self.exe, 60, tr, **{**dict(mult=2, nmid=1, limit_us=33366.7, c1=5300, w1=1500, copy=1500, keep=1100, inject=120, fg_from=120, two=1, held=on), **kw})
+        r.m = rig.metrics(r, 300, 1480)
+        ps = rig.pairs(r, 300, 1480)
+        copies = sum(1 for f, k, _, t in r.shown if k and t >= .999 and 300 <= f < 1480)
+        r.own = 1 - (sum(not m for _, m in ps) + copies) / len(ps)             # the share of pairs with a picture of their own
+        return r
+
+    GAMES = (dict(), dict(sub=1, depth=2), dict(sub=1, depth=3, limit_us=0))
+
+    def test_rig_a_held_game(self):
+        """Frames that are let go one per pair, and a GPU of 27 to 36 ms besides the canvas: CUSA10249, which lost 14 pairs of 60 and had as many copies."""
+        for kw in self.GAMES:
+            for gpu, jitter, more in ((24, 1, 0), (27, 1, .15), (27, 2, .3), (28.5, 1, .4), (30, 1, .15), (32, 1, -.03), (34, 1, -.03), (36, 2, -.03)):
+                a, b = (self.held(gpu, jitter, q, **kw) for q in (0, 1))
+                what = (kw, gpu, jitter, a.own, b.own, a.m, b.m)
+                self.assertGreaterEqual(b.own, a.own + more, what)
+                self.assertGreater(b.m["fps"], a.m["fps"] - .12, what)          # the game's own frames come first
+                self.assertLess(b.m["lat"], a.m["lat"] + 2.4 * 16.7, what)       # one refresh, and what a game with a thread for its submits queues behind it
+                self.assertEqual((b.end["over"], b.end["lost"]), (0, 0), what)
+
+    def test_rig_behind_the_load(self):
+        """Four seconds of it: no pair is missing in them, and the picture is as early behind them as before."""
+        for kw in self.GAMES[1:]:
+            a, b = (self.held(24, .5, q, up=3.5, **kw) for q in (0, 1))
+            load = [rig.pairs(r, 420, 520) for r in (a, b)]
+            self.assertGreater(sum(not m for _, m in load[0]), 10)
+            self.assertLessEqual(sum(not m for _, m in load[1]), 1)
+            before, after = rig.metrics(b, 1000, 1480)["lat"], rig.metrics(a, 1000, 1480)["lat"]
+            self.assertLess(before, after + 9.0, kw)
+
+    def test_rig_held_elsewhere(self):
+        """Two buffers of the game, two of ours, a hold before the submit, 120 Hz, VideoOut's own flips: line for line as without the flag."""
+        for hz, kw in ((60, dict(nbuf=2)), (60, dict(nmid=2)), (60, dict(pacefix=0)), (60, dict(vout=1)), (120, {})):
+            rnd = random.Random(5)
+            tr = [(8e3, 1e3 * rnd.gauss(28, 1)) for _ in range(600)]
+            a, b = (rig.run(self.exe, hz, tr, **{**dict(mult=2, nmid=1, limit_us=33366.7, c1=5300, copy=1500, keep=1100, two=1, held=q), **kw}) for q in (0, 1))
+            self.assertEqual((a.shown, a.game), (b.shown, b.game), (hz, kw))
+
+    def test_broken_copies(self):
+        """Each piece of the rule for a held game taken out: the numbers above have to show it."""
+        broken = (
+            ("two_canvas.h", "nothing is ever left out", "- 2 * (int64_t)h->work >= (int64_t)TC_AHEAD_US) return TC_GO;", ">= 0) return TC_GO;", 30, "fps"),
+            ("two_canvas.h", "every second canvas is left out", "    if (h->known && h->work && seq - h->seq == 2u) {", "    if (vb_us) { h->kept++; return TC_KEEP; }\n    if (h->known && h->work && seq - h->seq == 2u) {", 28.5, "own"),
+            ("two_canvas.h", "it never gives up", "if (h->row >= TC_KEEP_MOST)", "if (0)", 34, "fps"),
+            ("main.c", "a held game is not asked", "2 * (cv_two_held && pace_way()", "0 * (cv_two_held && pace_way()", 28.5, "own"),
+        )
+        for name, what, old, new, gpu, sign in broken:
+            with self.subTest(what), tempfile.TemporaryDirectory() as td:
+                root = pathlib.Path(td)
+                shutil.copytree(SRC, root / "classic" / "source")
+                p = root / "classic" / "source" / name
+                t = p.read_bytes()
+                self.assertEqual(t.count(old.encode()), 1, what)
+                p.write_bytes(t.replace(old.encode(), new.encode()))
+                exe = rig.build(root)
+                a, b = self.held(gpu, 1, 0), self.held(gpu, 1, 1, exe)
+                if sign == "fps": self.assertLess(b.m["fps"], a.m["fps"] - .12, what)
+                else: self.assertLess(b.own, a.own + .4, what)
+
     def test_rig_elsewhere_nothing_changes(self):
         """A held game, 120 Hz, x3, VideoOut's own flips: the same output line for line, on a GPU with time to spare and on a full one."""
         for hz, kw in ((60, {}), (60, dict(sub=1, stall_at=120, stall_us=380000)), (120, dict(submit_own=1)), (120, dict(mult=3, nmid=2)), (60, dict(submit_own=1, vout=1))):
@@ -741,8 +904,13 @@ class TestTwoCanvas(unittest.TestCase):
         self.assertIn('cv_two_on = beta_flag_eff(two ? t : NULL, g_is_neo <= 0 && beta_default("two_canvas"), 1);', MAIN)
         self.assertEqual(len(re.findall(r"\bcv_two_on = ", MAIN + LIVE)), 1)
         # said before the canvas of each frame is built, in the only hook that uses it (route 1)
-        self.assertRegex(MAIN, r"cv_two_free = g_submit_free != 0 && !g_own_pace\.go;[^\n]*\s+if \(nm_out > 1u\)\s+n = canvas_build_multi\(&mine, g_buf\[index\]")
+        self.assertRegex(MAIN, r"cv_two_free = g_submit_free \? !g_own_pace\.go : 2 \* \(cv_two_held && pace_way\(\) && !phase60_run\(\) && g_nmid == 1 && g_ngame > 2\);[^\n]*\s+if \(alone\) n = 0u;\s+else if \(nm_out > 1u\)\s+n = canvas_build_multi\(&mine, g_buf\[index\]")
         self.assertEqual(MAIN.count("cv_two_free = "), 1)
+        # a held game: only with the file; a canvas that leaves its picture out is flipped as a real frame alone, and is held like one
+        self.assertIn('cv_two_held = cv_two_on && flag_fd_text(sceKernelOpen(LOG_DIR "/two_held", 0, 0), t, sizeof(t)) && t[0] == \'1\';', MAIN)
+        self.assertEqual(len(re.findall(r"\bcv_two_held = ", MAIN + LIVE)), 1)
+        self.assertEqual(MAIN.count("second_flip = fr != 0 && !cv_keep_only;"), 1)
+        self.assertIn("if (g_canvas_mode && (!cv_built || (fr < 0 && cv_keep_only)) && !hib_skip &&", MAIN)
         # who looks at a canvas in flight looks at both
         self.assertIn("if (canvas_slot_open(osd_slot)) continue;", MAIN)
         self.assertNotRegex(re.sub(r"//.*", "", MAIN), r"cv_pending_slot|cv_label != ")

@@ -197,7 +197,7 @@ def build_ladder_harness(tmpdir: pathlib.Path) -> str:
     ladder_part = fn(main_c, "static int late60_can_start(void)") + without(
         # not the ladder: the camvec / PRODIAG log lines and the pro watchdog, the crash file rotation
         between(main_c, "#define AUTO_CANVAS_FILE ", "// Shared FG context initializer"),
-        "static int camvec_scope_now(", "static void camvec_boot(void)", "static void prodiag_log_reg(",
+        "static int guard_rest(", "static void guards_rest_io(uint64_t now)", "static int camvec_scope_now(", "static void camvec_boot(void)", "static void prodiag_log_reg(",
         "static void prodiag_log_frame120(", "static void prodiag_wd_poll(", "static void prodiag_wd_look(", "static int crash_rotate_stale(void)")
     boot_snip = between(main_c, "        g_auto_canvas = g_bench_enabled ? 0 : auto_canvas_read_flag();",
                         "        if (m == 8 && !g_bench_enabled && !g_canvas_mode)\n")
@@ -516,12 +516,18 @@ static int g_mbase = 16, g_nbuf = 2, g_pcopy_avail = 0, g_pcopy_k = 2, g_nmid = 
 static volatile int g_pcopy_on = 0;
 static int g_vq_on = 0, g_runtime_2buf = 0, g_status_hooked = 1;
 static int g_t_prev_half16 = 0, g_pcopy_dst_half16 = 0, g_pcopy_ycocg_mode = 0;
-static int g_canvas_mode = 1, g_is_neo = 0, g_t_is_neo = 0;
+static int g_canvas_mode = 1, g_is_neo = 0, g_t_is_neo = 0, g_title_upgraded = 1;
 static unsigned g_t_dfmt = 10;
 static char g_inert_reason[64];
 
 static struct {{ int ladder; }} g_vs;   // the session summary (vcfg_session.h): only the ladder step is written here
 static int sceKernelIsNeoMode(void) {{ return g_is_neo; }}
+#include "start_mark.h"
+#define MEM_NEXT "VCFG: FG needs one more start - close the game and start it again"   /* vnotify.c */
+#define MEM_NONE "VCFG: FG off - this game leaves no memory for it"
+static unsigned g_sim_run = 0;   // which run of the console, 0 = not known (main.c start_run)
+static unsigned start_run(void) {{ return g_sim_run; }}
+static long sceKernelLseek(int fd, long at, int how) {{ (void)fd; (void)how; return at; }}   // for the io thread's note, which does not run here
 {state}
 static uint64_t g_scan_lin_lo = 0, g_scan_lin_hi = 0;
 #include "fgpath.h"
@@ -952,6 +958,8 @@ static struct {{ int src, own, physhm_after, tried; }} g_sfp;
 static void own_unused(void) {{}}
 static int sfp_slow_asked(void) {{ return 0; }}
 static int own_marked(void) {{ return 0; }}
+static uint64_t xl_pool_spare(size_t flex);   /* x3_least.h comes with the scanout_share part below; its flag file is not there (test_x3_least.py) */
+static int xl_pool_taken(const MpIn *in) {{ (void)in; return 1; }}
 static int sfp_ok_read(void) {{ return 0; }}
 static size_t sfp_avail(void) {{ return 0; }}
 static void *sfp_thread(void *arg) {{ return arg; }}
@@ -978,6 +986,9 @@ static int32_t sceKernelAvailableDirectMemorySize(off_t s, off_t e, size_t a, of
 static int mlr_on(void) {{ return 0; }}   /* X3 RESERVE: test_x3_reserve.py */
 static int mlr_read(const char *p, char *t, size_t n) {{ (void)p; (void)t; (void)n; return 0; }}
 static size_t mlr_ups_bytes(void) {{ return 0; }}
+static size_t xl_pool_bytes(void) {{ return 0; }}
+static volatile int g_menu_open, g_xl_refused;
+static char g_game_ver[8] = "?"; static int g_xl_trial;
 {ss_fn}
 {mem_gate}
 {fn(main_c, "static int classic_memo_res_stale(")}
@@ -1006,7 +1017,7 @@ static void canvas_invalidate(void) {{}}
 
 {safe_act_part}
 {fn(main_c, "static const char *memo_next_name(")}
-{fn(main_c, "static void memo_next_notice(")}
+{between(main_c, "static int g_mem_next = -1;", "// BETAFIX4 A (busy_memo.h gbm_late_decide)")}
 {fn(main_c, "static int late60_fallback_write(")}
 {ladder_part}
 
@@ -1125,6 +1136,7 @@ static void reset_launch_ex(size_t dm_sz, size_t pre_occ, const char *tid, int n
     g_inert_reason[0] = 0;
     g_lg_len = 0; g_lg_history[0] = 0;
     g_vn_sent_n = 0;
+    g_mem_next = -1;
 
     g_sim_np_mode = np_mode;
     if (np_mode > 0) vfs_put(NP_DIR "/physhm_creator.bin", "BIN");
@@ -1457,7 +1469,7 @@ int main(int argc, char **argv) {{
 
         // 2d (F2): Creator present, pool fails (np_mode == 2) on CUSA00207 (16 MB free):
         // Launch 1 writes .nopool + classic-CUSA00207.auto, refuses canvas (0 DM + scan-only this launch),
-        // sends "VCFG: canvas short 11.1 MB - restart the game for FG (classic 2.36)";
+        // tells the player to start the game once more (how much was missing is in the LADDER line);
         // Launch 2 reads classic-CUSA00207.auto and starts Classic 2.36 from plugin_load!
         vfs_clear();
         reset_launch(0x120000000ULL, 0ULL, "CUSA00207", 2);
@@ -1471,8 +1483,19 @@ int main(int argc, char **argv) {{
         ASSERT(vfs_get("/data/bb_probe/classic-CUSA00207.auto") != NULL);
         ASSERT(strstr(vfs_get("/data/bb_probe/classic-CUSA00207.auto"), "11.1MB") != NULL);
         ASSERT(strstr(g_lg_history, "LADDER step 4 (classic_memo):") != NULL && strstr(g_lg_history, "11.1MB") != NULL);
-        ASSERT(g_vn_sent_n == 1 && strstr(g_vn_sent[0], "canvas short 11.1 MB") != NULL &&
-               strstr(g_vn_sent[0], "restart the game for FG (classic 2.36)") != NULL);
+        ASSERT(g_vn_sent_n == 1 && strcmp(g_vn_sent[0], MEM_NEXT) == 0);
+
+        // the same refusal in the next start (here: the memo and the .nopool were taken away): the second in a row is the last word (main.c mem_next)
+        ASSERT(vfs_get("/data/bb_probe/lowmem-CUSA00207.txt") != NULL);
+        vfs_del("/data/bb_probe/classic-CUSA00207.auto"); vfs_del("/data/bb_probe/netpool-CUSA00207.nopool");
+        reset_launch(0x120000000ULL, 0ULL, "CUSA00207", 2);
+        g_own_alloc++;
+        ASSERT(raw_sceKernelAllocateDirectMemory(0, 0x120000000LL, 0x120000000ULL - 0x1000000ULL, 0x200000u, 3, &gp) == 0);
+        g_own_alloc--;
+        g_sim_dm[0].ours = 0;
+        run_frame120_flow();
+        ASSERT(g_safe_active == 0 && strstr(g_lg_history, "LADDER step 4 (classic_memo):") != NULL && g_vn_sent_n == 1 && strcmp(g_vn_sent[0], MEM_NONE) == 0);
+        ASSERT(vfs_get("/data/bb_probe/classic-CUSA00207.auto") != NULL && vfs_get("/data/bb_probe/lowmem-CUSA00207.txt") != NULL);
 
         // Launch 2 of CUSA00207: starts classic from plugin_load (early g_pre_mem, s14_decide, gv_load, RegisterBuffers classic)
         reset_launch(0x120000000ULL, 0ULL, "CUSA00207", 2);
@@ -1483,6 +1506,7 @@ int main(int argc, char **argv) {{
         ASSERT(passes == 1 && g_np_started_once == 0 && g_mbuf_state == 1 && g_inject_on == 8 && g_sim_scan_only_starts == 0);
         ASSERT(strstr(g_lg_history, "LADDER step 4 (classic_236):") != NULL);
         ASSERT(g_vn_sent_n == 1 && strstr(g_vn_sent[0], "classic 2.36 active") != NULL);
+        ASSERT(vfs_get("/data/bb_probe/lowmem-CUSA00207.txt") == NULL);   // generation runs: a refusal later is a first one again
 
         // 2e-x (scan_exact, switched on, 2026-12-24): exactly 8 MB free and the 32 MB pool: the scanout takes them, the
         // canvas runs on launch 1 at 1080p, control + base in FlexibleMemory, no memo, no .nopool, no .early
@@ -1531,8 +1555,7 @@ int main(int argc, char **argv) {{
         ASSERT(vfs_get("/data/bb_probe/classic-CUSA07820.auto") != NULL);
         ASSERT(g_safe_state_writes == 0 && sim_ours_in_kernel() == 0 && ladder_ours_dm() == 0 && g_sim_scan_only_starts == 1);
         ASSERT(strstr(g_lg_history, "LADDER step 4 (classic_memo):") != NULL && strstr(g_lg_history, "19.1MB") != NULL);
-        ASSERT(g_vn_sent_n == 1 && strstr(g_vn_sent[0], "canvas short 19.1 MB") != NULL &&
-               strstr(g_vn_sent[0], "restart the game for FG (classic 2.36)") != NULL);
+        ASSERT(g_vn_sent_n == 1 && strcmp(g_vn_sent[0], MEM_NEXT) == 0);
 
         // Launch 2 of CUSA07820: reads classic-CUSA07820.auto -> starts classic from plugin_load (skips netpool)
         reset_launch(0x120000000ULL, 0ULL, "CUSA07820", 1);
@@ -1679,8 +1702,7 @@ int main(int argc, char **argv) {{
         ASSERT(vfs_get("/data/bb_probe/netpool-CUSA00341.nopool") == NULL);
         ASSERT(vfs_get("/data/bb_probe/classic-CUSA00341.auto") != NULL);
         ASSERT(strstr(g_lg_history, "LADDER step 4 (classic_memo):") != NULL && strstr(g_lg_history, "13.1MB") != NULL);
-        ASSERT(g_vn_sent_n == 1 && strstr(g_vn_sent[0], "canvas short 13.1 MB") != NULL &&
-               strstr(g_vn_sent[0], "restart the game for FG (classic 2.36)") != NULL);
+        ASSERT(g_vn_sent_n == 1 && strcmp(g_vn_sent[0], MEM_NEXT) == 0);
 
         reset_launch(k_traces[t00341].dm, k_traces[t00341].low, k_traces[t00341].tid, 0);
         ASSERT(g_canvas_mode == 0 && g_ladder_classic_boot == 1 && g_ladder_memo_boot == 1);
@@ -1713,11 +1735,26 @@ int main(int argc, char **argv) {{
         // Launch 3 with that strike still there (classic never reached its good frames, no crash: the player may have closed
         // the game in its first seconds): tried once more, and the strike says so. Launch 4 after the same: FG off, no memory taken
         reset_launch(k_traces[t10249_pro].dm, k_traces[t10249_pro].low, "CUSA10249", 0);
-        ASSERT(g_canvas_mode == 0 && g_pro_cls_off == 0 && strstr(vfs_get("/data/bb_probe/pro_cls-CUSA10249.strike"), "armed again:") != NULL);
+        ASSERT(g_canvas_mode == 0 && g_pro_cls_off == 0 && strstr(vfs_get("/data/bb_probe/pro_cls-CUSA10249.strike"), "armed: 0 run 00000000 missed 1, classic") != NULL);
         replay_trace_idx(t10249_pro);
         ASSERT(run_frame120_flow() == 1 && g_mbuf_state == 1);
         reset_launch(k_traces[t10249_pro].dm, k_traces[t10249_pro].low, "CUSA10249", 0);
         ASSERT(g_canvas_mode == 0 && g_pro_cls_off == 1 && g_safe == 1);
+        // the same where the console tells which run of it this is: a start that was closed says nothing, however often. One that had the game in
+        // front when the console was started again counts at once
+        vfs_del("/data/bb_probe/pro_cls-CUSA10249.strike");
+        g_sim_run = 0x1a2b3c4du;
+        for (int closed = 0; closed < 4; closed++) {{
+            reset_launch(k_traces[t10249_pro].dm, k_traces[t10249_pro].low, "CUSA10249", 0);
+            ASSERT(g_canvas_mode == 0 && g_pro_cls_off == 0 && strstr(vfs_get("/data/bb_probe/pro_cls-CUSA10249.strike"), "armed: 0 run 1a2b3c4d missed 0, classic") != NULL);
+            replay_trace_idx(t10249_pro);
+            ASSERT(run_frame120_flow() == 1 && g_mbuf_state == 1);
+        }}
+        vfs_put("/data/bb_probe/pro_cls-CUSA10249.strike", "armed: 1 run 1a2b3c4d missed 0, classic\\n");
+        g_sim_run = 0x1a2c3c4du;
+        reset_launch(k_traces[t10249_pro].dm, k_traces[t10249_pro].low, "CUSA10249", 0);
+        ASSERT(g_canvas_mode == 0 && g_pro_cls_off == 1 && g_safe == 1);
+        g_sim_run = 0;
 
         // with an external pool the canvas groups go there (step 2) and the Pro start runs the canvas
         vfs_clear();
@@ -1737,8 +1774,7 @@ int main(int argc, char **argv) {{
         run_frame120_flow();
         ASSERT(vfs_get("/data/bb_probe/netpool-CUSA10249.nopool") != NULL);
         ASSERT(vfs_get("/data/bb_probe/classic-CUSA10249.auto") != NULL);
-        ASSERT(g_vn_sent_n == 1 && strstr(g_vn_sent[0], "canvas short 13.1 MB") != NULL &&
-               strstr(g_vn_sent[0], "restart the game for FG (classic 2.36)") != NULL);
+        ASSERT(g_vn_sent_n == 1 && strcmp(g_vn_sent[0], MEM_NEXT) == 0);
         reset_launch(k_traces[t10249_pro].dm, k_traces[t10249_pro].low, "CUSA10249", 2);
         ASSERT(g_canvas_mode == 0 && g_ladder_classic_boot == 1 && g_pre_mem != NULL);
         replay_trace_idx(t10249_pro);
@@ -1910,16 +1946,9 @@ int main(int argc, char **argv) {{
         ASSERT(vfs_get("/data/bb_probe/netpool-CUSA10249.nopool") != NULL);
         ASSERT(vfs_get("/data/bb_probe/classic-CUSA10249.auto") != NULL);
         ASSERT(sim_ours_in_kernel() == 0 && ladder_ours_dm() == 0 && g_sim_scan_only_starts == 1);
-        ASSERT(strstr(g_lg_history, "24.0MB") != NULL && g_vn_sent_n == 1 && strstr(g_vn_sent[0], "24.0 MB") != NULL);
-        // OPEN (DEV_TFIX report): the next start of a classic-by-default title is classic 2.36 with FG (.nopool, checked
-        // right below), but classic_memo_boots() is 0 for it (main.c, !cls_title), so the ladder says step 5 "native,
-        // scanning vectors" and the player is not told to restart (AUTO-2, 2fd36ec, does it for every other title)
-        if (strstr(g_lg_history, "LADDER step 4 (classic_memo):") != NULL &&
-            strstr(g_vn_sent[0], "restart the game for FG (classic 2.36)") != NULL)
-            printf("XPASS 5a-2: a classic-by-default title whose pool failed is told to restart for classic 2.36\\n");
-        else
-            printf("XFAIL 5a-2: a classic-by-default title whose pool failed is not told to restart for classic 2.36: %s\\n",
-                   g_vn_sent[0]);
+        // the next start of a classic-by-default title is classic 2.36 with FG (.nopool, checked right below). The ladder says step 5 for it
+        // (classic_memo_boots() is 0, !cls_title), and the player is told to start the game once more like everybody else (main.c mem_left)
+        ASSERT(strstr(g_lg_history, "24.0MB") != NULL && g_vn_sent_n == 1 && strcmp(g_vn_sent[0], MEM_NEXT) == 0);
 
         reset_launch(k_traces[t10249].dm, k_traces[t10249].low, "CUSA10249", 1);
         ASSERT(g_canvas_mode == 0 && g_ladder_classic_boot == 1 && g_pre_mem != NULL && g_pre_size == 0x800000u);

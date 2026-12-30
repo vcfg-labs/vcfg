@@ -192,6 +192,8 @@ _Static_assert(CV_C236_N < CV_COUNT, "2.36 stamps fit the canvas stamp page (the
 static int g_cv_c236;          /* 0 off, 1 on, memory when a frame asks, 2 on with its work, 3 on, the work given back
                                   with the canvas pool (the io thread takes it again) */
 static volatile int cv_c236_user_off; /* 1: FG version L3 selected live in main.c -> bypass 2.36 tier */
+static volatile int cv_c236_low;      /* STEP (canvas_live.h): 1: the governor takes the tier although the player's mode is the net; 2: the net is probed, the work stays */
+static volatile int cv_c236_idle;     /* the work was taken for a check of vectors only, and they are confirmed: the io thread gives it back */
 static volatile uint32_t cv_c236_ask; /* 1: a frame would have run on the tier if it had its work */
 static volatile int g_cv_c236_oom;    /* 1: 2.36 tier FlexibleMemory alloc failed (menu status) */
 static uint8_t *cv_c236_work;  /* the tier's own 2.36 work memory */
@@ -570,7 +572,7 @@ static void cv_c236_release(const char *why) { cv_c236_release_ex(why, 0); }
 /* may this frame run the tier (the caller decided: no vectors / shadow / c2, the governor's top tier) */
 static int cv_c236_frame_ok(void)
 {
-    return !__atomic_load_n(&cv_c236_user_off, __ATOMIC_ACQUIRE) &&
+    return (!__atomic_load_n(&cv_c236_user_off, __ATOMIC_ACQUIRE) || __atomic_load_n(&cv_c236_low, __ATOMIC_ACQUIRE) == 1) &&
            __atomic_load_n(&g_cv_c236, __ATOMIC_ACQUIRE) == 2 && cv_c236_work && (g_cv_lite == 0 || g_cv_lite == 1) &&
            !g_cv_720 && g_sh8_ok && g_sh8_off[0] && g_sh8_off[9] && g_sh8_off[5];
 }
