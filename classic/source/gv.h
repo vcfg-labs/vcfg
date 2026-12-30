@@ -125,6 +125,14 @@ void gv_mvfg_stale(uint32_t gen, int on);   // identified velocity on fallback f
 // the shadow to gv (target generation gen); the IO thread fits the units and may put the fitted decode next in the walk
 #define GV_HAS_FIT 1
 void gv_mvfg_fit(const float *st, uint32_t gen);
+// A target that goes by its name (its address cannot be stale) and has been proven is not dropped for checks that fail: water, rain, fire move in a way
+// the velocity does not hold. It is heard: the shadow goes on, own flow makes the picture, and the fit says whether the decode is wrong.
+// gv_mvfg_hear: the fit begins anew for generation gen, also while the search is locked; 0 = there is no fit here. gv_mvfg_convicts, with the checks
+// since then: 1 the fit has spoken against the decode in every frame of motion for a while, and more checks failed than passed; 2 it has not named it
+// for as long, and not one check in ten of 360 passed; 0 neither
+#define GV_HAS_HEAR 1
+int  gv_mvfg_hear(uint32_t gen);
+int  gv_mvfg_convicts(uint32_t gen, uint32_t good, uint32_t bad);
 // the canvas check failed target generation gen (gv drops it on the IO thread, only if still current); 1 = the wide
 // decode is a px scale (px*2 / px/2): the canvas check asks for sv <= 0.5 s0 instead of 0.75
 void gv_mvfg_invalid_gen(uint32_t gen);

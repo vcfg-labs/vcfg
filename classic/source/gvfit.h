@@ -31,7 +31,7 @@ typedef struct {
     int last, stable, decided;        // last answer (-1 none, GVF_NH = fit), repeats, a decision was returned
     gvw_dec_t fit;                    // the 'fit' decode of the last evaluation
     // last evaluation (log)
-    float a[2], b[2], r2[2], sd[2], mr[2];
+    float a[2], b[2], r2[2], sd[2], mr[2], rs[2];   // rs: spread of the raw values
     uint32_t nin[2], npts;
     int detx, dety;
 } gvfit_t;
@@ -55,6 +55,9 @@ void gvfit_exclude(gvfit_t *f, const gvw_dec_t *d);
 // axes), 2 strongly: R2 0.9, 200 points, 60 % of them inliers, slopes within 8 %. Asked anew with every informative frame, so a target whose
 // memory changes loses it within GVF_FR of them. In the logs of December (12 titles) level 2 was never reached on anything but the velocity
 int gvfit_backs(const gvfit_t *f, const gvw_dec_t *d);
+// 1 = the line through the last frames speaks against this decode: it is a good one with other numbers, or the values move and the motion has nothing to do
+// with them. Values that do not move at all (a still camera over water) say nothing, and neither does a line that is merely poor
+int gvfit_against(const gvfit_t *f, const gvw_dec_t *d);
 // 1 = an excluded decode has the strong word of the fit now, and had none when it failed: *out, proposed again
 int gvfit_return(gvfit_t *f, gvw_dec_t *out);
 // robust per-axis fit (exposed for the tests): flow = a raw + b over n points; returns inliers

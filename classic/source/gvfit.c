@@ -21,6 +21,8 @@
 #define GVF_BACK_R2   .90f     // gvfit_backs 2: both axes
 #define GVF_BACK_PTS  200u
 #define GVF_BACK_TOL  .08f
+#define GVF_AG_PTS    250u     // gvfit_against: a whole ring of frames and so many points (gv.c GVF_NONE_PTS, GVF_NONE_R2)
+#define GVF_AG_NONE   .05f
 // a free 'fit' decode (fitted numbers when no named decode is near): off. Its intercept b shifts every pixel, a scale
 // error passes the 0.75 canvas check, and a trusted one goes to gvcache (review R-GC1); only the named decodes snap
 #ifndef GVF_FREE_FIT
@@ -213,8 +215,12 @@ static int evaluate(gvfit_t *f)
         }
     }
     f->npts = n;
-    for (int ax = 0; ax < 2; ax++)
+    for (int ax = 0; ax < 2; ax++) {
         f->nin[ax] = gvfit_line(g_r[ax], g_f[ax], n, &f->a[ax], &f->b[ax], &f->r2[ax], &f->sd[ax], &f->mr[ax]);
+        double v = 0.0;
+        for (uint32_t i = 0; i < n && f->nin[ax]; i++) if (g_keep[i]) { const double e = (double)g_r[ax][i] - f->mr[ax]; v += e * e; }
+        f->rs[ax] = f->nin[ax] ? sqrt_((float)(v / f->nin[ax])) : 0.0f;
+    }
     f->detx = f->dety = 0;
     if (f->nin[0] < GVF_MIN_PTS) return -1;
     f->detx = f->r2[0] >= GVF_R2_MIN && f->sd[0] >= GVF_STD_MIN && f->nin[0] * 2u >= n;
@@ -285,6 +291,14 @@ int gvfit_backs(const gvfit_t *f, const gvw_dec_t *d)
     if (!match1(f->a[0], f->b[0], f->mr[0], d->ax, d->bx, GVF_SLOPE_TOL) || !match1(f->a[1], f->b[1], f->mr[1], d->ay, d->by, GVF_SLOPE_TOL)) return 0;
     if (f->r2[0] < GVF_BACK_R2 || f->r2[1] < GVF_BACK_R2 || f->npts < GVF_BACK_PTS || f->nin[0] * 10u < f->npts * 6u || f->nin[1] * 10u < f->npts * 6u) return 1;
     return match1(f->a[0], f->b[0], f->mr[0], d->ax, d->bx, GVF_BACK_TOL) && match1(f->a[1], f->b[1], f->mr[1], d->ay, d->by, GVF_BACK_TOL) ? 2 : 1;
+}
+
+int gvfit_against(const gvfit_t *f, const gvw_dec_t *d)
+{
+    if (f->stored < GVF_FR || f->npts < GVF_AG_PTS || gvfit_backs(f, d)) return 0;
+    if (f->detx && f->dety && f->r2[0] >= GVF_BACK_R2 && f->r2[1] >= GVF_BACK_R2 && f->nin[0] * 10u >= f->npts * 6u && f->nin[1] * 10u >= f->npts * 6u)
+        return !match1(f->a[0], f->b[0], f->mr[0], d->ax, d->bx, GVF_SLOPE_TOL_Y) || !match1(f->a[1], f->b[1], f->mr[1], d->ay, d->by, GVF_SLOPE_TOL_Y);
+    return f->r2[0] < GVF_AG_NONE && f->r2[1] < GVF_AG_NONE && (fabs_(d->ax) * f->rs[0] >= GVF_STD_MIN || fabs_(d->ay) * f->rs[1] >= GVF_STD_MIN);
 }
 
 int gvfit_return(gvfit_t *f, gvw_dec_t *out)

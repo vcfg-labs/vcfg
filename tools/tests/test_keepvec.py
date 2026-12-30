@@ -589,7 +589,7 @@ int main(void)
     ASSERT(!V.ok && !fs_get(FCACHE) && fs_unlinks == 1);
     ASSERT(seen("dropped (not picked again for 60 s)"));
     /* 4b: the picture moves where the vectors do not: 15 frames end the trial of a stored address, not that of a stored integer target, whose address is
-       known by its pass (velfind.h); 120 end that too, and failed checks as ever */
+       known by its pass (velfind.h): that one waits in the shadow (test_veltrust.py) */
     for (int uv = 0; uv < 2; uv++) {
         fs_reset(); fs_put(FCACHE, CACHE_F1); reset_session("02.19", 0); io_tick();
         ASSERT(V.ok && V.seeded == 2);
@@ -597,7 +597,7 @@ int main(void)
         int n = 0;
         for (; n < 400 && V.ok; n++) run_frame(2, 0.f);
         printf("4b %s: dropped after %d frames\n", uv ? "integer target" : "stored address", n);
-        ASSERT(uv ? n >= 115 && n <= 130 : n >= 14 && n <= 18);
+        ASSERT(uv ? V.ok && n == 400 : n >= 14 && n <= 18);
         ASSERT(!uv || (GC.v.ok && GC.fails == 1u));
         g_uv_now = NULL;
     }

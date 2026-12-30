@@ -3687,6 +3687,10 @@ static volatile uint32_t g_gvf_bk_gen = 0xffffffffu, g_gvf_bk = 0;
 // is it the buffer of the frame at hand? The own flow of a frame against the vectors of the same one, of the one before and of the one behind
 static struct { uint32_t seq, n; uint64_t mask; float f[64][2], v[64][2]; double e[3]; } g_gvf_lag;
 static gvfit_t g_gvf;
+// a proven target is heard (gv.h GV_HAS_HEAR): frames of motion in a row in which the fit did not name the decode, and in which it spoke against it
+#define GVF_HEAR_INF 120u
+static volatile uint32_t g_hear_gen = 0xffffffffu, g_hear_req = 0;
+static struct { volatile uint32_t gen, mute, against; uint32_t inf; } g_gvf_say = { 0xffffffffu, 0, 0, 0 };
 static uint64_t g_gvf_addr; static uint32_t g_gvf_num = 99u, g_gvf_seen, g_gvf_inf_log;
 // f1x (NP13: no GVF line survived in the trace ring, no FIT in the journal): the fit's state goes to the gvw journal
 // too. g_gvf_why: cells of the fitted frames by gvfit_why (this address); g_gvf_busy: frames the canvas dropped while
@@ -4360,6 +4364,7 @@ static int gvf_nothing(void)
 {
     const gvfit_t *f = &g_gvf;
     const uint64_t now = sceKernelGetProcessTime(), a = V.addr;
+    if (V.seeded) return 0;   // proven: gv_mvfg_convicts
     if (f->inf < GVF_NONE_INF || f->npts < GVF_NONE_PTS || !(f->r2[0] < GVF_NONE_R2 && f->r2[1] < GVF_NONE_R2) || __atomic_load_n(&V.id, __ATOMIC_ACQUIRE)) return 0;
     int other = mvw_other_is(a, now, 0);   // not one that has just had its turn
     for (int k = 0; k < g_mvc_n && !other; k++) other = g_mvc[k].taa == UV_TAA && g_mvc[k].base != a && !mvw_banned(g_mvc[k].base, now);   // a dead one is out of the list (v4_failed)
@@ -4405,6 +4410,12 @@ static void gvf_tick(void)
     if (!(g0 & 1u) && g0 == g_gvf_box.gen && V.ok && V.wide && (!V.seeded || uv_is(V.addr)) && !g_mvw_gaveup) {
         // 2_10_10_10: the points of one layout say nothing about the other
         const uint32_t num = V.d.fmt != 9u ? V.d.num : !strcmp(V.dec.name, "sq-xy") ? 0x92u : 0x91u;
+        const int hear = __atomic_load_n(&g_hear_gen, __ATOMIC_ACQUIRE) == g0, anew = __atomic_exchange_n(&g_hear_req, 0u, __ATOMIC_ACQ_REL) && hear;
+        if (anew || g_gvf_say.gen != g0) {
+            if (anew || V.seeded) g_gvf_addr = 0;   // what it has seen before is no word about now
+            g_gvf_say.mute = g_gvf_say.against = 0u; g_gvf_say.inf = ~0u;
+            __atomic_store_n(&g_gvf_say.gen, g0, __ATOMIC_RELEASE);
+        }
         if (V.addr != g_gvf_addr || num != g_gvf_num) {
             if (V.d.fmt == 9u) gvfit_init_sz(&g_gvf, 5u, 7u, V.w, V.h, g_dw, g_dh);   // what the canvas reads is FLOAT
             else if (g_gvwide_ext) gvfit_init_sz(&g_gvf, V.d.fmt, V.d.num == 4u || V.d.num == 5u ? V.d.num - 4u : V.d.num, V.w, V.h, g_dw, g_dh);
@@ -4435,8 +4446,13 @@ static void gvf_tick(void)
         const uint32_t bk = g_gvf_seen - at > 240u ? 0u : (uint32_t)gvfit_backs(&g_gvf, &V.dec);
         if (bk == 2u && !(g_gvf_bk_gen == g0 && g_gvf_bk == 2u)) gvf_log("speaks strongly for the decode in the check");
         __atomic_store_n(&g_gvf_bk, bk, __ATOMIC_RELEASE); __atomic_store_n(&g_gvf_bk_gen, g0, __ATOMIC_RELEASE);
+        if (g_gvf.inf != g_gvf_say.inf) {
+            g_gvf_say.inf = g_gvf.inf;
+            __atomic_store_n(&g_gvf_say.mute, bk ? 0u : g_gvf_say.mute + 1u, __ATOMIC_RELEASE);
+            __atomic_store_n(&g_gvf_say.against, gvfit_against(&g_gvf, &V.dec) ? g_gvf_say.against + 1u : 0u, __ATOMIC_RELEASE);
+        }
         if (bk) gvf_lag(g_gvf_box.st, g_gvf_box.seq); else g_gvf_lag.mask = 0;
-        if (V.seeded) r = 0;           // its decode is the proven one: the fit only speaks for it
+        if (V.seeded || hear) r = 0;   // its decode is the proven one: the fit only speaks for it
         else if (V.d.fmt == 9u) r = r && gvfit_same(&d, &V.dec);   // it says which layout the canvas unpacks, not another one to try
         else if (!r && !bk) r = gvfit_return(&g_gvf, &d);   // a decode that was ended before the fit had seen enough: back into the check
         if (!r && (g_gvf_seen == 1u || g_gvf_seen % GVF_STATE_EVERY == 0u))
@@ -4454,13 +4470,39 @@ void gv_mvfg_fit(const float *st, uint32_t gen)
     static uint32_t seq;
     seq++;
     if (!g_gvwide_fg) { gvf_skip(0u); return; }
-    if (__atomic_load_n(&g_search_locked, __ATOMIC_RELAXED)) return;
+    if (__atomic_load_n(&g_search_locked, __ATOMIC_RELAXED) && __atomic_load_n(&g_hear_gen, __ATOMIC_ACQUIRE) != gen) return;
     if (__atomic_load_n(&g_gvf_box.full, __ATOMIC_ACQUIRE)) { __atomic_add_fetch(&g_gvf_busy, 1u, __ATOMIC_RELAXED); return; }
     memcpy(g_gvf_box.st, st, sizeof(g_gvf_box.st));
     g_gvf_box.gen = gen; g_gvf_box.seq = seq;
     __atomic_store_n(&g_gvf_box.full, 1u, __ATOMIC_RELEASE);
 #else
     (void)st; (void)gen;
+#endif
+}
+int gv_mvfg_hear(uint32_t gen)
+{
+#if GV_FIT
+    if (!g_gvwide_fg || g_mvw_gaveup) return 0;
+    __atomic_store_n(&g_hear_gen, gen, __ATOMIC_RELEASE);
+    __atomic_store_n(&g_gvf_say.gen, 0xffffffffu, __ATOMIC_RELEASE);
+    __atomic_store_n(&g_hear_req, 1u, __ATOMIC_RELEASE);
+    gvw_note("PAUSED %010llx '%s': the picture moves in a way it does not hold, own flow until its checks pass; kept, no search\n", (unsigned long long)V.addr, V.dec.name);
+    return 1;
+#else
+    (void)gen;
+    return 0;
+#endif
+}
+int gv_mvfg_convicts(uint32_t gen, uint32_t good, uint32_t bad)
+{
+#if GV_FIT
+    if (!g_gvwide_fg) return 1;
+    if (__atomic_load_n(&g_gvf_say.gen, __ATOMIC_ACQUIRE) != gen) return 0;
+    if (__atomic_load_n(&g_gvf_say.against, __ATOMIC_ACQUIRE) >= GVF_HEAR_INF && bad > good) return 1;
+    return __atomic_load_n(&g_gvf_say.mute, __ATOMIC_ACQUIRE) >= GVF_HEAR_INF && good + bad >= 360u && good * 9u < bad ? 2 : 0;
+#else
+    (void)gen; (void)good; (void)bad;
+    return 1;
 #endif
 }
 // ---- gv_wide end
