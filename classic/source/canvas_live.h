@@ -2523,6 +2523,21 @@ static inline uint32_t cv_mv_fb_step(uint32_t prev_bad_run, int r, uint32_t k, u
     *fb = run >= k ? 1u : 0u;
     return run;
 }
+/* HEARING (gv.h GV_HAS_HEAR): a target that goes by its name and has been proven, here or in an earlier start. Checks that fail do not drop it: they give the
+   picture to the own flow for a while, in the shadow, where the own flow is measured too: a frame it explains no better counts for nothing, and the
+   fit is fed. Back to the vectors when more than half of the last 16 checks pass (8 at least); every hearing makes the next one need twice as many
+   checks, up to 8 times. Out only when the fit convicts it. A target known by an address has the old rules: the address may be stale */
+static uint32_t cv_mv_hearing, cv_mv_hear, cv_mv_hold = 1u, cv_mv_hhist, cv_mv_hn, cv_mv_hgood, cv_mv_hbad, cv_mv_hsaid;   /* cv_mv_hear: the pending frame is one of it */
+static void cv_mv_hear_anew(void) { cv_mv_hsaid = cv_mv_hhist = cv_mv_hn = cv_mv_hgood = cv_mv_hbad = 0u; }
+static int cv_mv_hear_step(int r)   /* 1: the vectors explain the picture again */
+{
+    if (!r) return 0;
+    if (r > 0) cv_mv_hgood++; else cv_mv_hbad++;
+    if (cv_mv_hgood + cv_mv_hbad >= 720u) { cv_mv_hgood /= 2u; cv_mv_hbad /= 2u; }
+    cv_mv_hhist = (cv_mv_hhist << 1 | (r > 0)) & 0xffffu;
+    if (cv_mv_hn < 16u) cv_mv_hn++;
+    return cv_mv_hn >= 8u && 2u * (uint32_t)__builtin_popcount(cv_mv_hhist) > cv_mv_hn;
+}
 /* A cold / hitch / loading-gate frame (t[60] set in canvas_build_locked) runs no check, so the run would carry over a
    scene cut: 2 fails before it + 1 after = fallback on the cut. Such a frame ends the run (cut != 0 -> 0). */
 static inline uint32_t cv_mv_fb_cut(uint32_t prev_bad_run, int cut)
@@ -2675,6 +2690,11 @@ static uint32_t cv_passw_staged, cv_passw_flex_staged, cv_passw_warned;
 #if defined(GV_HAS_FIT)
 static uint32_t cv_mv_wpstrict, cv_mv_bgen = 0xffffffffu;   /* gvfit: px-scale decode pending; generation of cv_mv_bad */
 #define CV_MV_PROVEN (cv_mv_wpstrict & 12u)   /* a named target proven before, or a decode the fit names: leaves that move without vectors are no word against it */
+#if defined(GV_HAS_HEAR)
+#define CV_MV_NAMED (cv_mv_wpend && (cv_mv_wpstrict & 16u) && (cv_mv_pid || (cv_mv_wpstrict & 4u)))   /* HEARING */
+#else
+#define CV_MV_NAMED 0
+#endif
 #define CV_MV_BACKED (cv_mv_wpstrict & 8u)    /* the fit names this decode, and says so anew with every frame of motion */
 static uint32_t cv_mv_bkrun;
 /* Rain, spray, a dark storm: |A - B| hardly gets smaller along the vectors, nor along the own flow, which is made of these very pixels. Such a frame
@@ -2728,11 +2748,13 @@ static int canvas_mv_raw_silent(const float *st)
 #endif
 #else
 #define CV_MV_PROVEN 0
+#define CV_MV_NAMED 0
 #define CV_MV_BACKED 0
 #endif
 #else
 #define CV_WIDE 0
 #define CV_MV_PROVEN 0
+#define CV_MV_NAMED 0
 #define CV_MV_BACKED 0
 #endif
 /* 1 vectors explain the motion, 0 no evidence (still / flat / few cells), -1 they do not (or garbage) */
@@ -3079,6 +3101,7 @@ static void canvas_forget_pool(void)
 #if CV_MV_FG && CV_TRUST
     cv_mv_fb = cv_mv_fb_run = cv_mv_id_good = cv_mv_id_bad = cv_mv_fb_bad = 0u;
     cv_mv_fb_gen = 0xffffffffu;
+    cv_mv_hearing = 0u;
 #endif
     __atomic_store_n(&cv_next_seq, 0, __ATOMIC_RELEASE);
     __atomic_store_n(&cv_pending_seq, 0, __ATOMIC_RELEASE);
@@ -4008,7 +4031,7 @@ static void canvas_harvest(void)
         int r = canvas_mv_check(mst);
 #if CV_WIDE && CV_TRUST && defined(GV_HAS_FIT)
         if (r > 0 && (cv_mv_wpstrict & 1u)) r = canvas_mv_check_k(mst, .5f);
-        if (r < 0 && cv_mv_spend && (cv_mv_wpstrict & 24u) && canvas_mv_own_no_better(mst)) r = 0;
+        if (r < 0 && (cv_mv_spend || cv_mv_hear) && (cv_mv_wpstrict & 24u) && canvas_mv_own_no_better(mst)) r = 0;
 #endif
 #if CV_TRUST
         int sure = r > 0 && canvas_mv_sure(mst);
@@ -4025,21 +4048,54 @@ static void canvas_harvest(void)
             if (r > 0) { cv_mvn_good++; gv_mvfg_good(); cv_mv_id_good++; }
             else if (r == 0) cv_mvn_neutral++;
             else { cv_mvn_bad++; cv_mv_id_bad++; }
+            int out = 0;
+#if CV_WIDE && defined(GV_HAS_HEAR)
+            if (cv_mv_hearing) {
+                cv_mv_id_good = cv_mv_id_bad = 0u;
+                if (cv_mv_hear) {   /* not the pair that was built before it began */
+                    gv_mvfg_fit(mst, cv_mv_pgen);
+                    if (cv_mv_hear_step(r)) {
+                        lg("CANVAS: the game vectors explain the picture again (since the pause %u checks good, %u failed): they make the middle frame\n", cv_mv_hgood, cv_mv_hbad);
+                        cv_mv_hearing = 0u;
+                    } else if ((out = gv_mvfg_convicts(cv_mv_pgen, cv_mv_hgood, cv_mv_hbad)) != 0)
+                        lg("CANVAS: proven game vectors are wrong now (since the pause %u checks good, %u failed, the fit %s): out\n", cv_mv_hgood, cv_mv_hbad,
+                           out == 1 ? "speaks against the decode" : "does not name the decode any more");
+                }
+            } else
+#endif
             {
                 uint32_t nfb, nbad = cv_mv_fb_step(cv_mv_fb_bad, r, CV_MV_FB_K, &nfb);
                 if (nbad == CV_MV_FB_K) lg("CANVAS: vector check failed %u in a row -> fallback\n", nbad);
                 cv_mv_fb_bad = nbad;
                 cv_mv_fb = nfb;
-            }
 #if defined(GV_HAS_VSTALE)
             if (!cv_mv_fb && cv_mv_fb_run >= 90u) gv_mvfg_stale(cv_mv_pgen, 0);
             cv_mv_fb_run = cv_mv_fb ? cv_mv_fb_run + 1u : 0u;
             if (cv_mv_fb_run == 90u) gv_mvfg_stale(cv_mv_pgen, 1);
 #endif
             if (cv_mv_id_good >= cv_mv_id_bad && cv_mv_id_good >= 15u) cv_mv_id_good = cv_mv_id_bad = 0u;
-            else if (cv_mv_id_good + cv_mv_id_bad >= (weak ? 90u : 360u) && cv_mv_id_good * (weak ? 1u : 9u) < cv_mv_id_bad) {
-                lg("CANVAS: identified game vectors incompatible over %u checks (good %u, bad %u): revoking identification\n",
-                   cv_mv_id_good + cv_mv_id_bad, cv_mv_id_good, cv_mv_id_bad);
+            else if (cv_mv_id_good + cv_mv_id_bad >= (weak ? 90u : 360u) * cv_mv_hold && cv_mv_id_good * (weak ? 1u : 9u) < cv_mv_id_bad) {
+#if CV_WIDE && defined(GV_HAS_HEAR)
+                if (CV_MV_NAMED && g_cv_lite < 3 && cv_shadow_build() && gv_mvfg_hear(cv_mv_pgen)) {
+                    lg("CANVAS: the picture moves in a way the proven game vectors do not hold (%u checks good, %u failed): paused, own flow; the target and its record stay\n",
+                       cv_mv_id_good, cv_mv_id_bad);
+                    cv_mv_hearing = 1u;
+                    cv_mv_hear_anew();
+                    if (cv_mv_hold < 8u) cv_mv_hold *= 2u;
+                    cv_mv_id_good = cv_mv_id_bad = cv_mv_fb = cv_mv_fb_run = cv_mv_fb_bad = 0u;
+#if defined(GV_HAS_VSTALE)
+                    gv_mvfg_stale(cv_mv_pgen, 0);   /* no scan for another one meanwhile */
+#endif
+                } else
+#endif
+                {
+                    lg("CANVAS: identified game vectors incompatible over %u checks (good %u, bad %u): revoking identification\n",
+                       cv_mv_id_good + cv_mv_id_bad, cv_mv_id_good, cv_mv_id_bad);
+                    out = 1;
+                }
+            }
+            }
+            if (out) {
                 cv_mv_id_good = cv_mv_id_bad = cv_mv_fb = cv_mv_fb_run = cv_mv_fb_bad = 0u;
 #if defined(GV_HAS_VSTALE)
                 gv_mvfg_stale(cv_mv_pgen, 0);
@@ -4065,7 +4121,9 @@ static void canvas_harvest(void)
             if (cv_mv_pgen != cv_mv_bgen) {
                 cv_mv_bgen = cv_mv_pgen;
                 cv_mv_bad = cv_mv_subpx = cv_mv_sgood = cv_mv_sbad = cv_mv_dmov = 0u;
+                cv_mv_hear_anew();
             }
+            if (CV_MV_NAMED) (void)cv_mv_hear_step(r);
             if (gv_mvfg_moving(mst)) cv_mv_dmov++;
 #endif
 #if CV_TRUST && defined(GV_HAS_FIT) && CV_GMV_STATS_BYTES >= 3072u
@@ -4075,7 +4133,7 @@ static void canvas_harvest(void)
             if (silent) {
                 /* no evidence about the decode; 90 such frames while the picture moves hand the trial to another
                    candidate (gv keeps the decode index: why 4) */
-                if (gv_mvfg_moving(mst) && ++cv_mv_srun >= 90u) { cv_mv_srun = 0; cv_mv_bad = 14u; r = -1; srep = 1; CV_MV_WHY(4u); }
+                if (gv_mvfg_moving(mst) && !CV_MV_NAMED && ++cv_mv_srun >= 90u) { cv_mv_srun = 0; cv_mv_bad = 14u; r = -1; srep = 1; CV_MV_WHY(4u); }
             } else if (cv_mv_wpend) {
                 cv_mv_srun = 0;
                 if (r > 0) { cv_mv_wgood++; cv_mv_zrun = 0; }
@@ -4103,7 +4161,7 @@ static void canvas_harvest(void)
                     cv_mv_bad = 14u;
             }
             if (r > 0) cv_mv_quiet = 0;
-            else if (r == 0 && !silent && !CV_MV_BACKED && cv_mv_spend && gv_mvfg_moving(mst) && ++cv_mv_quiet >= GV_MV_QUIET_MAX) {
+            else if (r == 0 && !silent && !CV_MV_BACKED && !CV_MV_NAMED && cv_mv_spend && gv_mvfg_moving(mst) && ++cv_mv_quiet >= GV_MV_QUIET_MAX) {
                 lg("CANVAS: unconfirmed game vectors: %u moving frames without one good check: the decode fails\n", cv_mv_quiet);
                 cv_mv_quiet = 0; cv_mv_bad = 14u; r = -1; CV_MV_WHY(2u);
             }
@@ -4123,6 +4181,16 @@ static void canvas_harvest(void)
                 if (gv_mvfg_seeded() == 1 && cv_mv_bad < 14u) {}
 #if CV_WIDE && CV_TRUST && defined(GV_HAS_FIT)
                 else if (CV_MV_BACKED && cv_mv_bad < 14u && ++cv_mv_bkrun % 3u) {}   /* 45 in a row, not 15 */
+#endif
+#if CV_WIDE && CV_TRUST && defined(GV_HAS_HEAR)
+                else if (cv_mv_bad >= 14u && CV_MV_NAMED && !gv_mvfg_convicts(cv_mv_pgen, cv_mv_hgood, cv_mv_hbad)) {
+                    if (cv_mv_hgood + cv_mv_hbad >= cv_mv_hsaid) {   /* each time twice as many */
+                        cv_mv_hsaid = 2u * (cv_mv_hgood + cv_mv_hbad);
+                        lg("CANVAS: the picture moves in a way the proven game vectors do not hold (%u checks good, %u failed): own flow until they pass; the target and its record stay\n",
+                           cv_mv_hgood, cv_mv_hbad);
+                    }
+                    cv_mv_bad = cv_mv_sgood = cv_mv_sbad = 0u;
+                }
 #endif
                 else if (++cv_mv_bad == 15u) {
                     cv_mv_bad = 0;
@@ -4262,7 +4330,9 @@ static void canvas_harvest(void)
 #if CV_MV_FG
     if (cv_mvn_used || cv_mvn_bad || cv_mvn_sure)
         lg("CANVAS: game vectors used %u frames (check good %u, no evidence %u, failed %u), own flow %u (of %u), sure %u\n",
-           cv_mvn_used, cv_mvn_good, cv_mvn_neutral, cv_mvn_bad, cv_samples - cv_mvn_used, cv_samples, cv_mvn_sure);
+           cv_mvn_used, cv_mvn_good, cv_mvn_neutral, cv_mvn_bad,
+           cv_samples > cv_mvn_used ? cv_samples - cv_mvn_used : 0u,   /* used is counted at the build, the window at the harvest: one more at times */
+           cv_samples, cv_mvn_sure);
 #if CV_TRUST
     if (cv_mvn_shadow) gv_mvfg_window(cv_mvn_shadow, cv_mvn_good, cv_mvn_neutral, cv_mvn_bad, cv_mv_quiet);
     cv_mvn_shadow = 0;
@@ -4497,7 +4567,7 @@ static void canvas_stuck_check(void)
 #if CV_MV_FG
 #define CV_PEND_MV(X) X(cv_mv_pend)
 #if CV_TRUST
-#define CV_PEND_TRUST(X) X(cv_mv_spend) X(cv_mv_pid) X(cv_mv_pgen)
+#define CV_PEND_TRUST(X) X(cv_mv_spend) X(cv_mv_pid) X(cv_mv_pgen) X(cv_mv_hear)
 #else
 #define CV_PEND_TRUST(X)
 #endif
@@ -4969,9 +5039,10 @@ static uint32_t canvas_build_locked(uint32_t **out, uint64_t B, const uint64_t *
         if (mgen != cv_mv_fb_gen) {
             cv_mv_fb_gen = mgen; cv_mv_fb = cv_mv_fb_run = cv_mv_id_good = cv_mv_id_bad = cv_mv_fb_bad = 0u;
             cv_mv_lead = cv_mv_sure = cv_mv_mute = 0u; cv_mv_need = CV_MV_SURE;
+            cv_mv_hearing = 0u; cv_mv_hold = 1u; cv_mv_hear_anew();
         }
         v_id = gv_mvfg_trusted(mgen);
-        if ((!v_id && !cv_mv_lead) || cv_mv_fb) {   /* CHECKING (without a LEAD), or IDENTIFIED per-frame fallback after a bad check */
+        if ((!v_id && !cv_mv_lead) || cv_mv_fb || cv_mv_hearing) {   /* CHECKING (without a LEAD), HEARING, or IDENTIFIED per-frame fallback after a bad check */
             int sh_ok = g_cv_lite < 3 && (
 #if CV_C2
                 canvas_c2_active() ? cv_c2_shadow_build() :
@@ -6205,6 +6276,7 @@ static uint32_t canvas_build_locked(uint32_t **out, uint64_t B, const uint64_t *
 #if CV_MV_FG
     cv_mv_pend = mvmode; cv_mv_prev = mvmode && !shadow;
 #if CV_TRUST
+    cv_mv_hear = (uint32_t)(shadow && v_id && cv_mv_hearing);
     cv_mv_spend = (uint32_t)(shadow && !v_id); cv_mv_pid = (uint32_t)v_id; cv_mv_pgen = mgen;
 #endif
 #if CV_CAMMV
