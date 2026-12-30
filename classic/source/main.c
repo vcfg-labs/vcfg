@@ -16116,7 +16116,7 @@ static int32_t flip_inner_ex(int has_wl, uint32_t workload, uint32_t count, void
                         __atomic_store_n(&cv_rm_due[mids_i[0] & 31u], sp_on && g_sp_real_us ? g_sp_real_us - (uint64_t)nm_out * vblank_period_us() : 0ull, __ATOMIC_RELAXED);
                         __atomic_store_n(&cv_gov_pair_slots, sp_on ? SP_M_MAX + 1u : __atomic_load_n(&g_pair_slots, __ATOMIC_RELAXED), __ATOMIC_RELAXED);
                         uint32_t mid = mids_i[0];
-                        cv_two_free = g_submit_free != 0 && !g_own_pace.go;   // not while its own pace is measured: a longer queue makes it look slower
+                        cv_two_free = g_submit_free ? !g_own_pace.go : 2 * (cv_two_held && pace_way() && !phase60_run() && g_nmid == 1 && g_ngame > 2);   // not while its own pace is measured: a longer queue makes it look slower. 2: held, but behind its submit: a hold in front of it goes on for as long as a queue once was
                         if (alone) n = 0u;
                         else if (nm_out > 1u)
                             n = canvas_build_multi(&mine, g_buf[index], mids_va, nm_out, g_pitch, tidx,
@@ -16132,7 +16132,7 @@ static int32_t flip_inner_ex(int has_wl, uint32_t workload, uint32_t count, void
                             osd_real_set((int32_t)handle, index);
                             n = (nm_out == 1u) ? cv_osd_splice_canvas_dcb(mine, n, g_buf[index], mids_va[0], g_pitch, tidx, slot, g_flips)
                                                : cv_osd_splice_canvas_dcb_multi(mine, n, g_buf[index], mids_va, nm_out, g_pitch, tidx, slot, g_flips);
-                            second_flip = fr != 0;
+                            second_flip = fr != 0 && !cv_keep_only;   // two_held: the canvas has left its picture out itself
                             if (second_flip) flip_idx = mids_i[0];
                             if (nm_out >= 2u) { third_flip = 1; mid2_flip_idx = mids_i[1]; }
                             if (nm_out >= 3u) { fourth_flip = 1; mid3_flip_idx = mids_i[2]; }
@@ -16665,8 +16665,8 @@ static int32_t flip_inner_ex(int has_wl, uint32_t workload, uint32_t count, void
                 } else if (second_flip) {
                     g_rel_t = t_s2e;
                 }
-                // Canvas frame that carries only the overlay (busy skip): keep the 30 fps lock of the plain path above.
-                if (g_canvas_mode && !cv_built && !hib_skip && !g_detected_60fps && want_fg && !sp_on &&
+                // Canvas frame that carries only the overlay (busy skip), or no picture (two_held): keep the 30 fps lock of the plain path above.
+                if (g_canvas_mode && (!cv_built || (fr < 0 && cv_keep_only)) && !hib_skip && !g_detected_60fps && want_fg && !sp_on &&
                     !cv_gov_lock_free()) g_lk.want = fg_eff_mult_now();
                 if (fr >= 0) g_lk.want = 0u;   // FREE60
                 if (!second_flip) g_rel_t = sceKernelGetProcessTime();   // FG off: release -> submit is measured too
@@ -19796,6 +19796,9 @@ s32 attr_public __attribute__((force_align_arg_pointer)) plugin_load(s32 argc, c
         const int two = flag_fd_text(sceKernelOpen(LOG_DIR "/two_canvas", 0, 0), t, sizeof(t));
         cv_two_on = beta_flag_eff(two ? t : NULL, g_is_neo <= 0 && beta_default("two_canvas"), 1);
         if (cv_two_on) STAGE("two_canvas: on: a second canvas goes behind one that still waits on the GPU (x2, 60 Hz, a game that is not held)");
+        // the same for a game that is held to its pairs (two_canvas.h A HELD GAME): off, only with LOG_DIR/two_held "1" until a console has shown it
+        cv_two_held = cv_two_on && flag_fd_text(sceKernelOpen(LOG_DIR "/two_held", 0, 0), t, sizeof(t)) && t[0] == '1';
+        if (cv_two_held) STAGE("two_held: on: also in a game that is held, and a pair that is left out hands its vectors on");
     }
 #ifdef LOG_DIR
     // memo_retry (busy_memo.h): LOG_DIR/memo_retry, no file or "0" = off

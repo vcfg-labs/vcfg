@@ -569,7 +569,11 @@ static uint32_t cv_pending_seq, cv_pending_slot, cv_last_seq, cv_last_route;
    all the cv_pend_* are the older of the two then, the newer one lies in cv_next_* until the older is harvested. Other threads read these: the
    newer is asked first, it moves up before cv_next_seq is cleared, and the ring is in order, so when it is through both are. */
 static int cv_two_on;
-static int cv_two_free;                  /* main.c, before each build: nothing of ours holds the game's submit thread in this frame */
+static int cv_two_free;                  /* main.c, before each build: nothing of ours holds the game's submit thread in this frame. 2: it is held, and two_held is there */
+static int cv_two_held;                  /* LOG_DIR/two_held "1" (main.c): a second canvas for a held game too, and a pair that is left out hands on what the next one needs */
+static TwoHeld cv_th;
+static uint64_t cv_th_tick;              /* cv_th.end in ticks: the rate is measured again and again */
+static uint32_t cv_pend_keep;            /* that canvas makes no picture (cv_two_ask, not FREE60) */
 static int cv_two_was;                   /* the game was not held for a frame at least: a second canvas can go here (cv_gov_pics) */
 static TwoCanvas cv_tc;
 static uint32_t cv_tc_tier;              /* the governor's tier cv_tc was found on */
@@ -3797,6 +3801,13 @@ static void canvas_harvest(void)
     uint64_t fence = before_gather > t[cv_pend_wait] ? before_gather - t[cv_pend_wait] : 0;
     cv_fence_ticks += fence;
     if (cv_two_on && cv_rate) tc_done(&cv_tc, cv_pend_behind, (uint32_t)((fence * 1000ull) / cv_rate), cv_pending_dt);
+    if (cv_two_held && cv_rate) {
+        const uint64_t end = t[cv_pend_count], all = end - t[0], tail = before_gather && end > before_gather ? end - before_gather : 0u;
+        const uint64_t at = cv_th.end && end > cv_th_tick ? cv_th.end + (end - cv_th_tick) * 1000ull / cv_rate : 1ull;
+        th_done(&cv_th, cv_pending_seq, at, (uint32_t)(fence * 1000ull / cv_rate), (uint32_t)((all > fence ? all - fence : 0u) * 1000ull / cv_rate),
+                (uint32_t)(tail * 1000ull / cv_rate), cv_pend_behind != 0u, !cv_pend_keep, cv_gov_vb_us);
+        cv_th_tick = end;
+    }
 #if CV_C236
     if (cv_pend_c236) cv_c236_harvest(t, before_gather, fence);   /* its own pass list, not the net's passes */
     else
@@ -4104,7 +4115,7 @@ static void canvas_harvest(void)
         cv_own_pend_active = 0u;
     }
 #endif
-    if (reason == 0.f && !cv_gov_pend_cold && (!cv_two_on || cv_pend_tier == cv_gov_tier)   /* two_canvas: a step may lie between */
+    if (reason == 0.f && !cv_gov_pend_cold && (!cv_two_on || cv_pend_tier == cv_gov_tier) && !cv_pend_keep   /* two_canvas: a step may lie between; a pair left out was counted then */
 #if CV_C236
         && !cv_pend_c236x   /* a shadow check on the 2.36 tier's ladder: not the tier's cost */
 #endif
@@ -4194,6 +4205,9 @@ static void canvas_harvest(void)
     if (cv_two_on)
         lg("TWO CANVASES: %u went behind another one, %u pairs left out for a queue too long, %u times a full GPU, %u labels lost, %u frames without a picture of ours\n",
            cv_tc.sent, cv_tc.left, cv_tc.full, cv_tc.lost, cv_gov_lost_n);
+    if (cv_two_held)
+        lg("TWO CANVASES, a held game: %u pairs left out so that the game loses no refresh (the next one has its vectors) | the GPU is %.1f ms ahead of the display%s, a frame and its canvas take %.1f ms, the canvas %.1f\n",
+           cv_th.kept, cv_th.ahead / 1000.0, cv_th.known ? "" : " (not known)", cv_th.work / 1000.0, cv_th.own / 1000.0);
     cv_gov_lost_n = 0u;
 #if CV_MV_FG
     if (cv_mvn_used || cv_mvn_bad || cv_mvn_sure)
@@ -4412,7 +4426,7 @@ static void canvas_stuck_check(void)
    the harvest, and by the next build as "the frame before". */
 #define CV_PEND_CORE(X) X(cv_pending_mid) X(cv_pending_dt) X(cv_pending_load) X(cv_gov_pend_cold) X(cv_pend_order) X(cv_pend_count) \
     X(cv_pend_wait) X(cv_cpu) X(cv_pend_behind) X(cv_pend_alone) X(cv_pend_rep) X(cv_pend_tier) \
-    X(cv_pend_lost)
+    X(cv_pend_lost) X(cv_pend_keep)
 #if CV_C236
 #define CV_PEND_C236(X) X(cv_pend_c236) X(cv_pend_c236x) X(cv_c236_ordp) X(cv_c236_zcp) X(cv_c236_tb_fc) X(cv_c236_tb_fp) X(cv_c236_tb_sent)
 #if CV_CAMCAP
@@ -4514,14 +4528,15 @@ static void canvas_harvest_two(void)
     canvas_harvest();
 }
 
-/* May this frame go behind the canvas that still waits? TC_GO: yes. TC_ONE: native, as without the flag. TC_LEAVE: native, the queue is too long. */
-static int cv_two_ask(uint32_t slot, uint32_t n_mids, uint32_t route)
+/* May this frame go behind the canvas that still waits? TC_GO: yes. TC_ONE: native, as without the flag. TC_LEAVE: native, the queue is too long.
+   TC_KEEP: native too, but a canvas without a picture goes behind: the next pair has its A, with vectors and depth, and is no copy. */
+static int cv_two_ask(uint32_t slot, uint32_t n_mids, uint32_t route, uint32_t seq)
 {
     uint32_t vb_us = __atomic_load_n(&cv_gov_vb_us, __ATOMIC_RELAXED), idle = __atomic_load_n(&cv_want_idle, __ATOMIC_RELAXED);
     if (!cv_two_on) return TC_ONE;
     if (idle) { __atomic_store_n(&cv_want_idle, idle - 1u, __ATOMIC_RELAXED); return TC_ONE; }
     /* x2 at 60 Hz, flips on the GPU: with VideoOut's own flips the hook waits a refresh for the canvas, from 100 Hz on it waits for a finished one.
-       A held game: the hold is measured from the pair before and never lets a longer queue get short again (cadence rig: 59.9 -> 49 pictures/s) */
+       A held game: only with two_held. One that is held before its submit never gets a longer queue short again (cadence rig: 59.9 -> 49 pictures/s) */
     if (!cv_two_free || cv_next_seq || cv_pend_alone || slot == cv_pending_slot || n_mids != 1u || route != 1u || vb_us < 12500u || cv_plan_multi || cv_fill60 ||
         cv_keep_only || cv_gov_tier == CV_GOV_OFF) return TC_ONE;
 #if CV_C2
@@ -4531,7 +4546,9 @@ static int cv_two_ask(uint32_t slot, uint32_t n_mids, uint32_t route)
     if (gv_zfg_looking()) return TC_ONE;     /* canvas_look writes into the depth of the frame before */
 #endif
     if (cv_tc_tier != cv_gov_tier) { cv_tc_tier = cv_gov_tier; tc_again(&cv_tc); }
-    return tc_ask(&cv_tc, sceKernelGetProcessTime(), 2u * vb_us);
+    const int go = tc_ask(&cv_tc, sceKernelGetProcessTime(), 2u * vb_us);
+    if (go == TC_LEAVE) return cv_two_held ? TC_KEEP : go;
+    return cv_two_free == 2 ? th_ask(&cv_th, seq, cv_pend_keep != 0u, vb_us) : go;
 }
 
 /* The frame before is not harvested yet: what its harvest leaves for this one, as far as the CPU knows it. */
@@ -4609,11 +4626,15 @@ static uint32_t canvas_build_locked(uint32_t **out, uint64_t B, const uint64_t *
 #endif
     if (cv_gov_tier != CV_GOV_OFF) cv_gov_own_note(dt_us);   /* OWN30: every frame of the game, skipped ones and copies too */
     if (cv_two_free && route == 1u) cv_two_was = 1;
-    int two = cv_pending_seq ? cv_two_ask(slot, n_mids_out, route) : TC_ONE;
-    if (two == TC_GO) {
+    int two = cv_pending_seq ? cv_two_ask(slot, n_mids_out, route, seq) : TC_ONE;
+    if (two == TC_GO || two == TC_KEEP) {
         cv_pend_save(&cv_older);
         cv_two_behind = 1;
         cv_two_assume();
+        if (two == TC_KEEP) {
+            cv_keep_only = 1u;
+            if (!cv_still) cv_gov_lose_frame(dt_us);   /* PICTURES */
+        }
     } else if (two == TC_LEAVE) {   /* no sign of load */
         cv_busy_seq = seq;
         return 0;
@@ -6067,6 +6088,7 @@ static uint32_t canvas_build_locked(uint32_t **out, uint64_t B, const uint64_t *
         cv_label = (volatile uint32_t *)(uintptr_t)label;
         cv_pending_slot = slot;
     }
+    cv_pend_keep = two == TC_KEEP;
     cv_pend_behind = (uint32_t)cv_two_behind; cv_pend_alone = alone; cv_pend_rep = t[60]; cv_pend_tier = cv_gov_tier;
     cv_pending_mid = mid_index;
     cv_last_seq = seq;
@@ -6131,7 +6153,7 @@ static uint32_t canvas_build_locked(uint32_t **out, uint64_t B, const uint64_t *
 #endif
     cv_cpu = sceKernelGetProcessTime();
     __atomic_store_n(&cv_lp_sub_t, cv_cpu, __ATOMIC_RELAXED);
-    __atomic_store_n(&cv_lp_sub_seq, seq, __ATOMIC_RELEASE);
+    __atomic_store_n(&cv_lp_sub_seq, cv_pend_keep ? 0u : seq, __ATOMIC_RELEASE);   /* LOOP waits for its picture on the screen: this one has none */
     if (cv_two_behind) {   /* the older one keeps its place, this one waits for its harvest */
         cv_pend_save(&cv_next);
         cv_pend_load(&cv_older);
@@ -6186,8 +6208,10 @@ static uint32_t canvas_build_multi(uint32_t **out, uint64_t B, const uint64_t *m
 {
     if (__atomic_exchange_n(&cv_busy, 1, __ATOMIC_SEQ_CST)) return 0;
     cv_two_behind = 0;
+    if (!cv_fill60) cv_keep_only = 0u;   /* that of the frame before (TC_KEEP); FREE60 says it before each build */
     uint32_t n = canvas_build_locked(out, B, mid_addrs, n_mids_out, pitch, tile, slot, seq, dt_us, route, handle,
                                      mid_indices, tail);
+    if (!n && !cv_fill60) cv_keep_only = 0u;
     if (!n && cv_two_behind) cv_pend_load(&cv_older);   /* given up on the way: the one before is still there to be harvested */
     __atomic_store_n(&cv_busy, 0, __ATOMIC_SEQ_CST);
     return n;

@@ -1070,6 +1070,7 @@ def source(root: pathlib.Path = ROOT, say: bool = False) -> str:
     qd = "static int queue_drain(" in m                                      # QUEUE DRAIN
     p60 = "static int phase60_run(void)" in m                              # PHASE60
     two = (s / "two_canvas.h").exists()
+    held = two and "th_ask(" in _read(s / "two_canvas.h")      # a held game (held=1, with two=1)
     ahead = (s / "vout_ahead_ps4.h").exists()
     letgo = "static void vout_letgo_pair(" in m                              # VOUT LETGO: pairs that are never in time stop
     names = ["static uint32_t refresh_period_q8(void)\n{", "static uint32_t fg_eff_mult_now(void)\n{",
@@ -1214,17 +1215,25 @@ def source(root: pathlib.Path = ROOT, say: bool = False) -> str:
         # TWO CANVASES: canvas_live.h cv_two_ask, a canvas behind one that still waits (two=1)
         "@TWO_DECL@": """#include "two_canvas.h"
 static uint32_t vblank_period_us(void);
-static int two, two_behind, cv_two_free; static TwoCanvas tc; static struct { int64_t f; uint32_t behind, dt; } cvq[8]; static uint32_t cvq_r, cvq_w;""" if two else "",
-        "@TWO@": """for (; cvq_r != cvq_w && cvq[cvq_r & 7u].f <= gpu_done_frame; cvq_r++) tc_done(&tc, cvq[cvq_r & 7u].behind, wait_us[cvq[cvq_r & 7u].f & 0xFFFF], cvq[cvq_r & 7u].dt);
+static int two, two_behind, cv_two_free; static TwoCanvas tc; static struct { int64_t f; uint32_t behind, dt; } cvq[8]; static uint32_t cvq_r, cvq_w;""" + ("""
+static TwoHeld th; static struct { int64_t f; uint32_t behind, kept, own; } thq[8]; static uint32_t thq_r, thq_w; static int cv_two_held;""" if held else "") if two else "",
+        "@TWO@": ("""for (; thq_r != thq_w && thq[thq_r & 7u].f <= gpu_done_frame; thq_r++)   /* a held game: canvas_live.h cv_two_ask */
+        th_done(&th, (uint32_t)thq[thq_r & 7u].f, (uint64_t)done_t[thq[thq_r & 7u].f & 0xFFFF] / 1000u, wait_us[thq[thq_r & 7u].f & 0xFFFF], thq[thq_r & 7u].own, (uint32_t)(write_ns[1] && write_ns[1] < cost_ns[1] ? write_ns[1] / 1000 : cost_ns[1] / 1000), thq[thq_r & 7u].behind != 0u, !thq[thq_r & 7u].kept, vblank_period_us());
+    if (cv_two_held) cv_keep_only = 0u;
+    """ if held else "") + """for (; cvq_r != cvq_w && cvq[cvq_r & 7u].f <= gpu_done_frame; cvq_r++) tc_done(&tc, cvq[cvq_r & 7u].behind, wait_us[cvq[cvq_r & 7u].f & 0xFFFF], cvq[cvq_r & 7u].dt);
     two_behind = 0;
     if (two && cvq_r != cvq_w) {
         int go = !cv_two_free || cvq_w - cvq_r > 1u || n_mids_out != 1u || route != 1u || g_out_hz >= 100 || cv_plan_multi || cv_fill60 || cv_keep_only ? TC_ONE : tc_ask(&tc, (uint64_t)(T / 1000), 2u * vblank_period_us());
-        if (go == TC_LEAVE) return 0u;
+        """ + ("""if (go == TC_LEAVE && cv_two_held) go = TC_KEEP;
+        if (go == TC_GO && cv_two_free == 2) go = th_ask(&th, (uint32_t)cur_frame, thq[(thq_w - 1u) & 7u].kept != 0u, vblank_period_us());
+        if (go == TC_KEEP) { cv_keep_only = 1u; two_behind = 1; goto sent; }
+        """ if held else "") + """if (go == TC_LEAVE) return 0u;
         if (go == TC_GO) { two_behind = 1; goto sent; }
     }""" if two else "",
         "@TWO_LABEL@": "sent:" if two else "",
-        "@TWO_SENT@": "if (two) { cvq[cvq_w & 7u].f = cur_frame; cvq[cvq_w & 7u].dt = dt_us; cvq[cvq_w++ & 7u].behind = (uint32_t)two_behind; }" if two else "",
-        "@TWO_ARG@": 'two = (int)A("two", 0);' if two else "", "@TWO_N@": "tc.sent, tc.left, tc.full" if two else "0u, 0u, 0u",
+        "@TWO_SENT@": "if (two) { cvq[cvq_w & 7u].f = cur_frame; cvq[cvq_w & 7u].dt = dt_us; cvq[cvq_w++ & 7u].behind = (uint32_t)two_behind; }" + (
+            " { const uint32_t i = thq_w++ & 7u; thq[i].f = cur_frame; thq[i].behind = (uint32_t)two_behind; thq[i].kept = cv_keep_only; thq[i].own = (uint32_t)((cv_keep_only ? keep_ns : cost_ns[1]) / 1000); }" if held else "") if two else "",
+        "@TWO_ARG@": 'two = (int)A("two", 0);' + (' cv_two_held = (int)A("held", 0);' if held else "") if two else "", "@TWO_N@": "tc.sent, tc.left, tc.full" if two else "0u, 0u, 0u",
         "@GUARD_DECL@": "static int flip_room(int32_t handle, int gen);" if "static uint64_t g_pair_t;" in m else "",
         "@GUARD@": "if (!g_fg_submitting && sceKernelGetProcessTime() - g_pair_t < 100000ull) flip_room((int32_t)h, 1);" if "static uint64_t g_pair_t;" in m else "(void)h;",
         "@EOP_SENT@": "rig_sent();" if letgo else "",
