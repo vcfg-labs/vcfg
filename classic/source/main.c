@@ -6190,7 +6190,9 @@ static void safe_refuse(const char *why)
         __atomic_store_n(&g_pro_cv_active, 0, __ATOMIC_RELEASE);   // PROTRY: refused before the canvas ran
     }
 #endif
-    int ss_early = (__atomic_load_n(&g_late60_active, __ATOMIC_ACQUIRE) ||
+    // A render size on trial made the picture this one is refused for (CANVAS FORMAT at 1440x810, CUSA10249): it says nothing about the game at its own
+    // size, so the reserve and the pool stay for the next start
+    int ss_early = (RM_TRYING || __atomic_load_n(&g_late60_active, __ATOMIC_ACQUIRE) ||
                     (why && strcmp(why, "60FPS NATIVE") == 0)) ? 0 : ss_on_refuse(why);   // 60 fps: no memory lesson
     release_early_mem();
     release_early_work();
@@ -6200,7 +6202,7 @@ static void safe_refuse(const char *why)
     own_unused();
     if (g_np.on) {
         np_logf("NETPOOL the frame-%u set-up refused frame generation (%s): no canvas in this launch", g_flips, why);
-        if ((g_np.forced || g_auto_np_tried) && !__atomic_load_n(&g_late60_active, __ATOMIC_ACQUIRE) &&
+        if ((g_np.forced || g_auto_np_tried) && !__atomic_load_n(&g_late60_active, __ATOMIC_ACQUIRE) && !RM_TRYING &&
             strcmp(why, "FLIP COUNT") != 0 && strcmp(why, "60FPS NATIVE") != 0 && !ss_early) {   // remember pool failure (.nopool)
             np_strike_write(why);
             np_logf("NETPOOL %s (%s): " LOG_DIR "/netpool-%s.nopool written, the next launches skip retrying netpool "

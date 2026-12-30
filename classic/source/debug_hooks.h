@@ -1009,8 +1009,10 @@ static void crash_sig_handler(int sig, void *info, void *uctx)
 #define SEARCH_HIT 0
 #endif
     } else if (RM_TRYING) {
+        sceKernelUnlink(LOG_DIR "/hz_try");   // nor does the change of the output rate pay for it (main.c hz_try_died), when both came in the same second
         crash_write_both(fd_c, fd_b, "  RENDER MODE: this start tried a new render size (LOG_DIR/rmode-%s.txt); SELF-ADAPT skipped\n", g_title_id);
     } else if (UA_TRYING) {
+        sceKernelUnlink(LOG_DIR "/hz_try");
         crash_write_both(fd_c, fd_b, "  UNCAP AUTO: this start tried to lift the game's frame limit (LOG_DIR/uncap-%s.txt); SELF-ADAPT skipped\n", g_title_id);
     } else if (CR_TRYING) {
         crash_write_both(fd_c, fd_b, "  CANVAS RESERVE: this start kept more memory from the game for the first time (LOG_DIR/canvres-%s.txt); SELF-ADAPT skipped\n", g_title_id);
