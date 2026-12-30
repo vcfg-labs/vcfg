@@ -11439,6 +11439,7 @@ static int rec_shift_on_flip(int is_mid, uint64_t flip_vb, uint64_t now_us)
 #define MON_STARVED_PER_S 700u
 static void *mon_thread(void *arg)
 {
+    static FgsTrack fgs_trk;   // FGSTATE; also tells mon_late_look that the title is in play
     (void)arg;
     VoFlipStatus fs;
     VoVblankStatus vs;
@@ -11488,7 +11489,7 @@ static void *mon_thread(void *arg)
             vblank_pll_update(vs.count, vs.processTime);
             if (woke_vb) {
                 cc_mon_vblank_latency(vs.processTime);
-                mon_late_look(vs.processTime);
+                mon_late_look(vs.processTime, fgs_trk.on);
             }
         }
         __atomic_store_n(&g_cur_pending_flips, (uint32_t)(fs.flipPendingNum > 0 ? fs.flipPendingNum : 0), __ATOMIC_RELEASE);
@@ -11666,7 +11667,6 @@ static void *mon_thread(void *arg)
             uint32_t cmax_ = __atomic_exchange_n(&g_cpu_max_us, 0u, __ATOMIC_ACQ_REL);
             // FGSTATE (#13): "on" only when generated frames were on screen in this window; set up but none shown ->
             // "paused (<reason>)", one FGSTATE line per change. Not set up -> "off" as before.
-            static FgsTrack fgs_trk;
             static uint32_t fgs_noted0, fgs_flips0;
             uint32_t fgs_mids = g_hist[0][0] + g_hist[0][1] + g_hist[0][2] + g_hist[0][3];
             uint32_t fgs_noted = __atomic_load_n(&g_fgs_noted, __ATOMIC_RELAXED), fgs_flips = g_flips + g_vo_submit_flips;
