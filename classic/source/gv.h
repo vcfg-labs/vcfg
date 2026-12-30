@@ -136,7 +136,7 @@ int  gv_mvfg_convicts(uint32_t gen, uint32_t good, uint32_t bad);
 // the canvas check failed target generation gen (gv drops it on the IO thread, only if still current); 1 = the wide
 // decode is a px scale (px*2 / px/2): the canvas check asks for sv <= 0.5 s0 instead of 0.75
 void gv_mvfg_invalid_gen(uint32_t gen);
-int  gv_mvfg_wide_strict(void);   // 1: a px scale; 2: a target of scan_heavy, only a check that is sure counts for it (canvas_mv_sure); 4: a named target proven before; 8: the fit names this decode; 16: a target that goes by a name (velfind.h)
+int  gv_mvfg_wide_strict(void);   // 1: a px scale; 2: a target of scan_heavy, only a check that is sure counts for it (canvas_mv_sure); 4: a named target proven before; 8: the fit names this decode; 16: a target that goes by a name (velfind.h); 32: the raw values are 16-bit UNORM / UINT, 64: SNORM / SINT, or squares of 10 bits
 int  gv_mvfg_moving(const float *st);
 #define GV_HAS_NOTE_MOTION 1
 void gv_mvfg_note_motion(uint32_t dt_us);

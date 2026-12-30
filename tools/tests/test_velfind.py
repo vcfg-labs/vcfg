@@ -214,7 +214,7 @@ int main(int argc, char **argv)
         ASSERT(got == (in != 6));
         if (got) {
             ASSERT(a == uv && t[0] == (uint32_t)(uv >> 8) && ((t[1] >> 20) & 63u) == 5u && ((t[1] >> 26) & 15u) == 0u && (t[2] & 0x3FFFu) == 1741u && ((t[2] >> 14) & 0x3FFFu) == 979u &&
-                   (t[4] >> 13) == PITCH - 1u && gv_mvfg_wide_strict() == 18);
+                   (t[4] >> 13) == PITCH - 1u && gv_mvfg_wide_strict() == (2 | 16 | 32));
             ASSERT(target(&a, t, d) && a == uv);
         }
         if (i % 3 == 0) { gv_frame_end(); ASSERT(target(&a, t, d) == got && (!got || a == uv)); }   // built behind the end of the frame (vout_ahead)
@@ -273,7 +273,7 @@ int main(int argc, char **argv)
         AGAIN(); ASSERT(IS_UV && V.seeded == 1);
         gen = V.gen;
         scene(1); ASSERT(IS_UV && V.gen == gen && g_mvc_n >= 1);         // a scan finds a 16_16 FLOAT target with 300 draws: it waits
-        lists(UV0, 3); ASSERT(target(&a, t, d) && a == UV0 && gv_mvfg_wide_strict() == 22); gv_frame_end();
+        lists(UV0, 3); ASSERT(target(&a, t, d) && a == UV0 && gv_mvfg_wide_strict() == (2 | 4 | 16 | 32)); gv_frame_end();
         EMPTY_FAIL(); ASSERT(V.addr != UV_NAME(3u, 4u) || !V.ok);        // the picture moved, the vectors did not: out for ten seconds, and not counted
         ASSERT(log_seen("not counted") && GC.v.ok && GC.fails == 0u);
         scene(1); ASSERT(V.ok && V.addr == 0x0a08000000ull);
@@ -326,6 +326,13 @@ int main(int argc, char **argv)
     g_now += 200000000u; look(2200, 1, 0, 1); FAIL_ONE(); ASSERT(V.addr == UV_NAME(3u, 4u) && V.hyp == 0);
     for (n = 0; n < 40 && V.addr == UV_NAME(3u, 4u); n++) FAIL_ONE();
     g_now += 2000000000u; look(2200, 1, 0, 1); FAIL_ONE(); ASSERT(V.addr != UV_NAME(3u, 4u));
+    // every other candidate has failed and waits for its retry round, 60 s of motion: the integer one does not wait with them, and the round stays (CUSA08609: 150 s)
+    fresh("CUSA00001\n"); scene(1); for (n = 0; n < 40 && !g_mvw_gaveup; n++) FAIL_ONE(); ASSERT(g_mvw_gaveup && g_mvw_retry_pend && !g_mvw_retry_done);
+    look(2200, 1, 0, 1); ASSERT(IS_UV && !g_mvw_gaveup && g_mvw_retry_pend && log_seen("while they wait for their retry round"));
+    for (n = 0; n < 40 && V.ok && V.addr == UV_NAME(3u, 4u); n++) FAIL_ONE(); ASSERT(n == 6 && !V.ok && g_mvw_retry_pend);
+    __atomic_add_fetch(&g_mvw_mov_us, 61000000u, __ATOMIC_RELAXED); idle(); ASSERT(g_mvw_retry_done && !g_mvw_retry_pend && V.ok && V.addr == 0x0a08000000ull && V.hyp == 0);
+    // behind the second round it is over for all of them
+    for (n = 0; n < 40 && !g_mvw_gaveup; n++) FAIL_ONE(); ASSERT(g_mvw_gaveup && !g_mvw_retry_pend); g_now += 200000000u; look(2200, 1, 0, 1); ASSERT(g_mvw_gaveup && !V.ok);
     // SINT: as SNORM
     g_num = 5u; fresh("CUSA00001\n"); scene(0); look(2200, 1, 0, 1); lists(UV0, 3);
     ASSERT(V.ok && V.addr == UV_NAME(3u, 5u) && target(&a, t, d) && ((t[1] >> 26) & 15u) == 1u && !strcmp(V.dec.name, "uv") && d[0] == 1920.f && d[2] == 0.f);

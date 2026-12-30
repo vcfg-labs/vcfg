@@ -209,7 +209,7 @@ static void uv_candidate(const pm4_uv_t *u, uint32_t draws)
         return;
     }
     if (uv_take(u, name)) return;   // proven before: at once
-    if (__atomic_load_n(&g_mv_done, __ATOMIC_ACQUIRE) || g_scan_done || g_mvw_gaveup || g_none_wait || __atomic_load_n(&V.id, __ATOMIC_ACQUIRE) || v4_dead(name)) return;
+    if (__atomic_load_n(&g_mv_done, __ATOMIC_ACQUIRE) || g_scan_done || (g_mvw_gaveup && !g_mvw_retry_pend) || g_none_wait || __atomic_load_n(&V.id, __ATOMIC_ACQUIRE) || v4_dead(name)) return;
     int j = 0;
     while (j < g_mvc_n && g_mvc[j].base != name) j++;
     if (j == g_mvc_n) {
@@ -222,6 +222,10 @@ static void uv_candidate(const pm4_uv_t *u, uint32_t draws)
     c->base = name; c->d = u->d; c->cap = u->d; c->w = u->w; c->h = u->h; c->draws = c->zdraws = c->wdraws = u->draws; c->fdraws = draws;
     c->slots = 1u << u->slot; c->taa = UV_TAA; c->seen = 1; c->samp_ps = u->rd_ps; c->samp_cs = u->rd_cs;
     c->score = mv_score(c);
+    if (g_mvw_gaveup) {   // the others wait for 60 s of motion and one more round: this one does not
+        g_mvw_gaveup = 0; g_mvw_lent = 1;
+        lg("VELFIND %010llx: every other candidate has failed: it has the trial while they wait for their retry round\n", (unsigned long long)name);
+    }
     if (!V.ok || u->d.num == 7u) mvfg_pick();   // a FLOAT one also in the place of what is in the check, which nothing has proven (V.id above)
 }
 static const char *vf_kind(uint32_t k, char *o, size_t n)
@@ -509,7 +513,7 @@ static uint32_t vf_io(uint64_t now)
     }
     if (g_vf.looks >= VF_LOOKS) return 0u;
     if (VF_SAY) return VF_LOOK;
-    return g_mvfg && g_mvsearch && g_gvwide_fg && !g_scan_only && !g_scan_done && !g_mvw_gaveup && !g_none_wait && g_gvc_game_n && !__atomic_load_n(&g_mv_done, __ATOMIC_ACQUIRE) &&
+    return g_mvfg && g_mvsearch && g_gvwide_fg && !g_scan_only && !g_scan_done && !(g_mvw_gaveup && !g_mvw_retry_pend) && !g_none_wait && g_gvc_game_n && !__atomic_load_n(&g_mv_done, __ATOMIC_ACQUIRE) &&
            !__atomic_load_n(&V.id, __ATOMIC_ACQUIRE) && !__atomic_load_n(&g_search_locked, __ATOMIC_ACQUIRE) ? VF_LOOK : 0u;
 }
 

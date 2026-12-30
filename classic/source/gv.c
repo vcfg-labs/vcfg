@@ -1031,6 +1031,7 @@ static int g_mvw_repick = 0;   // IO thread: a silent candidate stepped aside (m
 static uint64_t g_mvw_dead[MVW_DEAD_N]; static uint32_t g_mvw_ndead = 0, g_mvw_dead_gvc = 0;
 static volatile uint64_t g_mvw_mov_us = 0;
 static uint64_t g_mvw_retry_mov0 = 0; static int g_mvw_retry_pend = 0, g_mvw_retry_done = 0;
+static int g_mvw_lent = 0;       // a named target has the trial while the others wait for their retry round (velfind.h uv_candidate)
 static int mvw_dead(uint64_t a) { for (uint32_t i = 0; i < g_mvw_ndead && i < MVW_DEAD_N; i++) if (g_mvw_dead[i] == a) return 1; return 0; }
 // GV_TRUST_GOOD defined above next to gv_trust_window_ok
 // /data/bb_probe/gvw-<CUSA>.txt (the trace ring loses the middle of a session): hypothesis starts and verdicts, target
@@ -1998,7 +1999,7 @@ int gv_probe_load(void *(*alloc)(size_t, size_t, int))
     g_zfg = zfg == 1 || g_mvfg;
     g_gv_alloc = alloc;
     g_zsw_addr = 0; g_zsw_n = 0; g_zsw_gen = 0;
-    g_mvw_ndead = 0; g_mvw_dead_gvc = 0; g_mvw_mov_us = 0; g_mvw_retry_mov0 = 0; g_mvw_retry_pend = 0; g_mvw_retry_done = 0;
+    g_mvw_ndead = 0; g_mvw_dead_gvc = 0; g_mvw_mov_us = 0; g_mvw_retry_mov0 = 0; g_mvw_retry_pend = 0; g_mvw_lent = 0; g_mvw_retry_done = 0;
     taa_reset();   // TAA resolve pass detector: state + the gv_taa flag file
     taa_load();
     heavy_load();
@@ -3817,6 +3818,11 @@ static void mvw_pause(uint64_t base, uint64_t now)
     mvw_ban(base, now);
     for (int i = 0; i < MVFG_BAN_N; i++) if (g_mvban[i].base == base) g_mvban[i].soft = 1;
 }
+static int mvw_unpause(uint64_t base)   // 1: it had stepped aside
+{
+    for (int i = 0; i < MVFG_BAN_N; i++) if (g_mvban[i].base == base && g_mvban[i].soft) { g_mvban[i].base = 0; g_mvban[i].until = 0; g_mvban[i].soft = 0; return 1; }
+    return 0;
+}
 // SUMMARY (IO thread): the candidates of this session, decodes tried and failures by reason
 static int gvs_slot(uint64_t base)
 {
@@ -3838,7 +3844,7 @@ static int mvw_all_banned_retry_tick(void)
     if (!g_mvw_retry_pend) return 0;
     uint64_t mov = __atomic_load_n(&g_mvw_mov_us, __ATOMIC_RELAXED);
     if (mov < g_mvw_retry_mov0 || mov - g_mvw_retry_mov0 < MVW_ALLBAN_RETRY_US) return 0;
-    g_mvw_retry_pend = 0;
+    g_mvw_retry_pend = 0; g_mvw_lent = 0;
     g_mvw_retry_done = 1;
     g_mvw_gaveup = 0;
     g_mvw_ndead = 0;
@@ -3877,7 +3883,7 @@ static int mvfg_pick_wide(uint64_t now)
 {
     uint32_t sw, sh;   // the gate's bounds follow the scene; the decodes give display px
     scene_size(&sw, &sh);
-    if (!g_mvw_gaveup) g_mvw_retry_pend = 0;
+    if (!g_mvw_gaveup && !g_mvw_lent) g_mvw_retry_pend = 0;
     (void)mvw_all_banned_retry_tick();
     uint64_t nreq = __atomic_exchange_n(&g_mvw_next_req, 0ull, __ATOMIC_ACQ_REL);
 #if GV_FIT
@@ -4357,6 +4363,7 @@ static void gvf_state(const char *when)
 // The values of a wrong buffer have nothing to do with the motion, whatever the decode: after 120 frames of motion the lines through them explain under
 // 5 % of it. In the logs of all titles no target that was proven later was ever that low behind 60 frames (the lowest 0.11 and 0.14), and fifteen decodes
 // of fifteen failed checks each took minutes. It steps aside for the others that wait, as a silent buffer does, and nothing is held against it: its decode stays
+// Half of the frames are enough where one cell of 200 is no number: no velocity of any log had a single one
 #define GVF_NONE_INF 120u
 #define GVF_NONE_PTS 250u
 #define GVF_NONE_R2  .05f
@@ -4365,9 +4372,10 @@ static int gvf_nothing(void)
     const gvfit_t *f = &g_gvf;
     const uint64_t now = sceKernelGetProcessTime(), a = V.addr;
     if (V.seeded) return 0;   // proven: gv_mvfg_convicts
-    if (f->inf < GVF_NONE_INF || f->npts < GVF_NONE_PTS || !(f->r2[0] < GVF_NONE_R2 && f->r2[1] < GVF_NONE_R2) || __atomic_load_n(&V.id, __ATOMIC_ACQUIRE)) return 0;
+    if (f->inf < (g_gvf_why[0] * 200u >= g_gvf_seen * 64u && g_gvf_why[0] ? GVF_NONE_INF / 2u : GVF_NONE_INF) || f->npts < GVF_NONE_PTS || !(f->r2[0] < GVF_NONE_R2 && f->r2[1] < GVF_NONE_R2) || __atomic_load_n(&V.id, __ATOMIC_ACQUIRE)) return 0;
     int other = mvw_other_is(a, now, 0);   // not one that has just had its turn
-    for (int k = 0; k < g_mvc_n && !other; k++) other = g_mvc[k].taa == UV_TAA && g_mvc[k].base != a && !mvw_banned(g_mvc[k].base, now);   // a dead one is out of the list (v4_failed)
+    // a named one also when it has just had its turn: it stepped aside because the game wrote no motion then (a menu), and may write it now. A dead one is out of the list (v4_failed)
+    for (int k = 0; k < g_mvc_n && !other; k++) if (g_mvc[k].taa == UV_TAA && g_mvc[k].base != a && mvw_banned(g_mvc[k].base, now) != 1) { (void)mvw_unpause(g_mvc[k].base); other = 1; }
     if (!other) return 0;
     lg("GVF %010llx: %u frames of motion, and its values have nothing to do with it (R2 %.3f, %.3f of %u points): another candidate takes the trial, decode %d/%d is kept\n",
        (unsigned long long)a, f->inf, (double)f->r2[0], (double)f->r2[1], f->npts, V.hyp + 1, V.nhyp);
@@ -4707,7 +4715,7 @@ static void scene_clear_search(void)   // candidates, failures and bans of anoth
     g_mvc_n = 0;
     memset(g_mvban, 0, sizeof(g_mvban));
     memset(g_mvw, 0, sizeof(g_mvw));
-    g_mvw_ndead = 0; g_mvw_dead_gvc = 0; g_mvw_gaveup = 0; g_mvw_retry_pend = 0; g_mvw_retry_done = 0;
+    g_mvw_ndead = 0; g_mvw_dead_gvc = 0; g_mvw_gaveup = 0; g_mvw_retry_pend = 0; g_mvw_lent = 0; g_mvw_retry_done = 0;
     g_mvw_unk_n = 0; g_mvw_unk_addr = 0; g_mvw_unk_next = 0;
 #if GV_FIT
     memset(g_gvf_ord, 0, sizeof(g_gvf_ord));
@@ -6365,7 +6373,7 @@ static void gvc_tick(uint64_t now)
     if (!GC.init) {
         GC.init = 1;
 #ifdef MVW_DEAD_N
-        g_mvw_retry_pend = 0; g_mvw_retry_done = 0; g_mvw_dead_gvc = 0;
+        g_mvw_retry_pend = 0; g_mvw_lent = 0; g_mvw_retry_done = 0; g_mvw_dead_gvc = 0;
 #endif
         gvc_load_first();
     }
@@ -7903,6 +7911,7 @@ static int mvw_target(uint32_t t[8], uint64_t *addr, uint32_t *bytes, uint32_t *
     if (V.seeded && uv_is(V.addr)) g_mvw_strict |= 4;
     if (__atomic_load_n(&g_gvf_bk_gen, __ATOMIC_ACQUIRE) == g0 && g_gvf_bk) g_mvw_strict |= 8;
     if (uv_is(V.addr)) g_mvw_strict |= 16;
+    if (d.fmt == 9u || d.num == 1u) g_mvw_strict |= 64; else if (d.num == 0u) g_mvw_strict |= 32;   // UINT / SINT are read as UNORM / SNORM
 #endif
     g_mvw_cur = 1;
     return 1;
@@ -8152,7 +8161,7 @@ static void gv_probe_reset_locked(void)
     g_scan_min = 8u; g_scan_cpu_ms = 15000u;
     memset(g_mvban, 0, sizeof(g_mvban)); g_mvban_req = 0; g_mvfg_only_banned = 0;
     memset(g_mvw, 0, sizeof(g_mvw)); g_mvw_next_req = 0; g_gvc_ban_addr = 0;
-    g_mvw_ndead = 0; g_mvw_dead_gvc = 0; g_mvw_mov_us = 0; g_mvw_retry_mov0 = 0; g_mvw_retry_pend = 0; g_mvw_retry_done = 0;
+    g_mvw_ndead = 0; g_mvw_dead_gvc = 0; g_mvw_mov_us = 0; g_mvw_retry_mov0 = 0; g_mvw_retry_pend = 0; g_mvw_lent = 0; g_mvw_retry_done = 0;
     g_mvw_gaveup = 0;
     g_mvw_unk_next = 0; g_mvw_unk_addr = 0; g_mvw_unk_n = 0; g_mvw_route_said = 0;
 }

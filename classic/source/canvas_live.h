@@ -2736,8 +2736,19 @@ static int canvas_mv_subpx_moving(const float *st)
    a loading screen). Every decode a * raw + b gives the same field there, so such a frame says nothing about the
    decode: it must not advance the decode walk (beta12 CUSA13323: the right decode was failed on a still screen,
    the real motion began on a wrong one). */
-static int canvas_mv_raw_silent(const float *st)
+static int canvas_mv_raw_silent(const float *st, uint32_t kind)   /* kind: gv_mvfg_wide_strict & 96 */
 {
+    if (kind) {   /* integers of 16 bits (32: UNORM / UINT, 64: SNORM / SINT, and the squares of 10 bits): one step is more than the limit below, and a
+                     velocity at rest lies on two of them (32767, 32768). Fewer than 8 cells away from the one value: no decode could show a motion (canvas_mv_check) */
+        const float lim = kind & 64u ? 2.5f / 32767.f : 2.5f / 65535.f;
+        for (uint32_t i = 0; i < 8u; ++i) {
+            const float *a = st + 258 + 4u * i;
+            uint32_t n = 0;
+            for (uint32_t j = 0; j < 64u; ++j) n += __builtin_fabsf(st[258u + 4u * j] - a[0]) <= lim && __builtin_fabsf(st[259u + 4u * j] - a[1]) <= lim;
+            if (n > 56u) return 1;
+        }
+        return 0;
+    }
     float x0 = st[258], x1 = x0, y0 = st[259], y1 = y0;
     for (uint32_t j = 1; j < 64u; ++j) {
         float x = st[256u + 4u * j + 2u], y = st[256u + 4u * j + 3u];
@@ -4130,7 +4141,7 @@ static void canvas_harvest(void)
             if (gv_mvfg_moving(mst)) cv_mv_dmov++;
 #endif
 #if CV_TRUST && defined(GV_HAS_FIT) && CV_GMV_STATS_BYTES >= 3072u
-            silent = cv_mv_wpend && r == 0 && canvas_mv_raw_silent(mst);
+            silent = cv_mv_wpend && r == 0 && canvas_mv_raw_silent(mst, cv_mv_wpstrict & 96u);
 #endif
             if (cv_mv_wpend && cv_mv_wgen != cv_mv_wpgen) { cv_mv_wgen = cv_mv_wpgen; cv_mv_wgood = 0; cv_mv_zrun = 0; cv_mv_srun = 0; }
             if (silent) {
