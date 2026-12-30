@@ -5,6 +5,9 @@
 // the refreshes and of our frames not seen at all. What the screen showed was not measured; the monitor lost the times the pacer gets.
 // Core 6 is no way out with events (see mon_thread), a better priority is: the monitor works about 4 ms in a second.
 // Asked for once, after a whole window that was late, and taken back when the next window is not at least twice as good.
+// Only windows in play (FG on) count: a menu or a load can be late by itself and would spend the one request before the game is played.
+// A start where generated frames never reach the screen (FG off, 60 fps title, inert) is therefore never judged: the monitor paces nothing there.
+// A monitor already at the best priority has nothing to ask for: that is said once and SetPrio is not called.
 /* mon late core */
 #define MON_LATE_WIN_US 2000000ull
 #define MON_LATE_MIN_N  40u      // vblanks seen in a window; fewer say nothing (a load, a rest)
@@ -18,9 +21,13 @@ typedef struct {
     uint64_t t0, sum;
 } MonLate;
 // One vblank seen lat_us late at now_us. Says what to do with the priority.
-static int mon_late_step(MonLate *m, uint64_t now_us, uint64_t lat_us)
+static int mon_late_step(MonLate *m, uint64_t now_us, uint64_t lat_us, int in_play)
 {
     if (m->state == MON_LATE_DONE) return MON_LATE_NOTHING;
+    if (!in_play) {   // not counted, and a fresh window once play is back
+        m->t0 = 0u;
+        return MON_LATE_NOTHING;
+    }
     if (!m->t0 || now_us < m->t0 || now_us - m->t0 > 2u * MON_LATE_WIN_US) {   // first one, or nothing seen for long: a new window
         m->t0 = now_us;
         m->n = 0u;
@@ -47,14 +54,19 @@ static int mon_late_step(MonLate *m, uint64_t now_us, uint64_t lat_us)
 }
 /* end mon late core */
 
-static void mon_late_look(uint64_t vb_t)
+static void mon_late_look(uint64_t vb_t, int in_play)
 {
     static MonLate m;
     static int32_t old_prio;
     const uint64_t now = sceKernelGetProcessTime();
-    const int act = mon_late_step(&m, now, now > vb_t ? now - vb_t : 0u);
+    const int act = mon_late_step(&m, now, now > vb_t ? now - vb_t : 0u, in_play);
     if (act == MON_LATE_RAISE) {
         int32_t rg = scePthreadGetprio(scePthreadSelf(), &old_prio);
+        if (rg == 0 && old_prio <= MON_LATE_PRIO) {   // lower is better
+            lg("cadence monitor: %u us behind the vblank in play, priority already %d - nothing to raise\n", m.before_us, (int)old_prio);
+            m.state = MON_LATE_DONE;
+            return;
+        }
         int32_t rs = rg == 0 ? scePthreadSetprio(scePthreadSelf(), MON_LATE_PRIO) : rg;
         lg("cadence monitor: %u us behind the vblank -> priority %d to %d: 0x%08x\n", m.before_us, (int)old_prio, MON_LATE_PRIO, (unsigned)rs);
         if (rs != 0) m.state = MON_LATE_DONE;
