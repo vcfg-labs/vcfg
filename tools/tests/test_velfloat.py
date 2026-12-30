@@ -1,0 +1,379 @@
+#!/usr/bin/env python3
+"""velfind.h, FLOAT targets: a velocity that lies at another address in every frame goes by a name, never by an address (CUSA10249).
+
+A. pm4_find_cb in a chain of small buffers: from the front, from a place in the middle, from behind the pass; the time limit says where it stopped; the
+   depth target by its size; a second target of the slot with another pitch is another one
+B. the whole gv.c. A target that lies still: no name, no search in the lists, the scanner's candidate stays. One that changes places from look to look, and
+   one that changes between two of them from frame to frame: the name comes first with the decode 'uv', the scanner's candidate, the target in the check
+   and the record are out and do not come back with the next scan. Four channels only with the word of the pass detector. Two of a kind in a frame: none.
+   The canvas gets the address of the frame at hand, over a pass that moves in the list; stored and used in the next start; the depth target the same way
+C. recorded frames, when VCFG_ATLAS_DUMP names the folder with their .npz files (needs numpy): the look finds the target and nothing else of its kind,
+   and the search finds the same one and the scene's depth from every place it may start at; its dwords and its time
+Broken copies fail A or B."""
+import json
+import os
+import pathlib
+import re
+import subprocess
+import sys
+
+import host_cc
+import test_velfind as tv
+
+HERE = pathlib.Path(__file__).resolve().parent
+ROOT = HERE.parents[1]
+SRC = ROOT / "classic" / "source"
+OUT = ROOT / "build" / "tests" / "velfloat"
+
+A = tv.C[:tv.C.index("static pm4_find_t key(void)")].replace("static uint32_t m[1 << 20], at;", "static uint32_t m[1 << 20], at;") + r"""
+#define VEL 0x130e320000ull
+#define DEP 0x1313580000ull
+static void put(uint32_t slot, uint64_t b, uint32_t pitch, uint32_t rows)
+{
+    const uint32_t v[14] = { (uint32_t)(b >> 8), (pitch / 8u - 1u) * 0x100001u, pitch * rows / 64u - 1u, 0, info(12, 7), 14u };
+    ctxn(0x318u + 15u * slot, v, 14);
+}
+static uint32_t *head, hn, place;
+static void next_buf(uint32_t **patch)   /* the buffer at hand ends with the packet that leads to the next one */
+{
+    m[at] = 0xC0023F00u; m[at + 1] = (uint32_t)(uintptr_t)(m + at + 4); m[at + 2] = (uint32_t)((uint64_t)(uintptr_t)(m + at + 4) >> 32); m[at + 3] = 0x01900000u;
+    if (*patch) **patch |= (uint32_t)(m + at + 4 - (*patch + 1)); else hn = at + 4u;
+    *patch = m + at + 3; at += 4u;
+}
+/* 60 buffers of about 1500 dwords; the depth target in the first, the pass from buffer v on (0: none), once more four buffers later, another target of the slot at the end */
+static void chain(uint32_t v, uint64_t vel, uint64_t dep)
+{
+    uint32_t *patch = NULL, total = 0;
+    at = 0; head = m; place = 0;
+    for (uint32_t b = 0; b < 60u; b++) {
+        const uint32_t s = at;
+        nop(3);
+        if (!b) { ctx(0x010, 3u); ctx(0x014, 0x13000000u); ctx(0x016, (1024u / 8u - 1u) | (1024u / 8u - 1u) << 11); zb(dep, 1); }
+        for (uint32_t q = 0; q < 40u + b % 7u; q++) { nop(30); draw(); }
+        if (v && (b == v || b == v + 4u)) { put(0, 0x1318f90000ull, 1920, 1088); put(3, vel, 1920, 1088); if (b == v) place = total + at - s; draw(); }
+        if (b == 57u) put(3, 0x1308d20000ull, 512, 512);
+        nop(9);
+        if (b < 59u) next_buf(&patch); else *patch |= (uint32_t)(m + at - (patch + 1));
+        total += at - s;
+    }
+}
+static pm4_find_t vkey(void) { pm4_find_t k; memset(&k, 0, sizeof(k)); k.slot = 3; k.fmt = 12; k.num = 7; k.pitch = 239; k.slice = 1920u * 1088u / 64u - 1u; k.readable = rd; k.clock = clk; return k; }
+static pm4_find_t zkey(void) { pm4_find_t k; memset(&k, 0, sizeof(k)); k.slot = PM4_FIND_Z; k.fmt = 3; k.pitch = (PITCH / 8u - 1u) | (ROWS / 8u - 1u) << 11; k.readable = rd; k.clock = clk; return k; }
+static void part_a(void)
+{
+    pm4_find_t k;
+    chain(30, VEL, DEP);
+    k = vkey(); OK(pm4_find_cb(&k, head, hn) == 1 && k.base == VEL && k.at == place && k.dw == place);
+    const uint32_t full = k.dw;
+    for (uint32_t back = 1; back < full; back += 777u) { k = vkey(); k.skip = place - back; OK(pm4_find_cb(&k, head, hn) == 1 && k.base == VEL && k.at == place && k.dw < back + 1700u); }
+    k = vkey(); k.skip = place + 2000u; OK(pm4_find_cb(&k, head, hn) == 1 && k.base == VEL && k.at > place);          /* the second pass of the frame binds the same one */
+    k = vkey(); k.skip = place + 9000u; OK(!pm4_find_cb(&k, head, hn) && !k.late);
+    k = vkey(); k.stop = place - 5000u; OK(!pm4_find_cb(&k, head, hn) && k.dw < place - 3000u);
+    k = vkey(); k.skip = 1u << 30; OK(!pm4_find_cb(&k, head, hn));
+    k = zkey(); OK(pm4_find_cb(&k, head, hn) == 1 && k.base == DEP && k.dw < 200u);
+    k = vkey(); step = 1; k.until = now_us + 3; OK(!pm4_find_cb(&k, head, hn) && k.late == 1 && k.at > 5000u && k.at <= k.dw); step = 0;
+}
+"""
+
+REC = r"""
+/* ---- recorded: the pages where they lay ---- */
+#ifdef _WIN32
+#include <windows.h>
+static int map_at(uint64_t a, size_t n) { return VirtualAlloc((void *)(uintptr_t)(a & ~0xFFFFull), n + (a & 0xFFFFu), MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE) != NULL || VirtualAlloc((void *)(uintptr_t)a, n, MEM_COMMIT, PAGE_READWRITE) != NULL; }
+static double wall(void) { LARGE_INTEGER f, c; QueryPerformanceFrequency(&f); QueryPerformanceCounter(&c); return 1e6 * (double)c.QuadPart / (double)f.QuadPart; }
+#else
+#include <sys/mman.h>
+#include <time.h>
+static int map_at(uint64_t a, size_t n) { return mmap((void *)(uintptr_t)a, n, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED, -1, 0) != MAP_FAILED; }
+static double wall(void) { struct timespec t; clock_gettime(CLOCK_MONOTONIC, &t); return 1e6 * (double)t.tv_sec + 1e-3 * (double)t.tv_nsec; }
+#endif
+static uint64_t pg[8192]; static uint32_t npg;
+static int has(uint64_t p) { uint32_t a = 0, b = npg; while (a < b) { const uint32_t c = (a + b) / 2u; if (pg[c] < p) a = c + 1u; else b = c; } return a < npg && pg[a] == p; }
+static int rrd(const void *p, size_t n, void *u) { (void)u; if (!n) return 1; for (uint64_t q = (uint64_t)(uintptr_t)p >> 14; q <= ((uint64_t)(uintptr_t)p + n - 1u) >> 14; q++) if (!has(q)) return 0; return 1; }
+static pm4_frame_t fr;
+static int recorded(const char *fn, uint64_t want, uint64_t dep, uint32_t fmt)
+{
+    static uint8_t b[16384];
+    uint64_t hd[3];
+    FILE *f = fopen(fn, "rb");
+    if (!f || fread(hd, 8, 3, f) != 3) return 1;
+    npg = (uint32_t)hd[2];
+    if (npg > 8192u || fread(pg, 8, npg, f) != npg) return 1;
+    for (uint32_t i = 0; i < npg; i++) { if (((i == 0 || pg[i - 1] >> 2 != pg[i] >> 2)) && !map_at(pg[i] >> 2 << 16, 65536)) { printf("no room at %llx\n", (unsigned long long)pg[i] << 14); return 2; } }
+    for (uint32_t i = 0; i < npg; i++) { if (fread(b, 1, 16384, f) != 16384) return 1; memcpy((void *)(uintptr_t)(pg[i] << 14), b, 16384); }
+    fclose(f);
+    const uint32_t *l = (const uint32_t *)(uintptr_t)hd[0], n = (uint32_t)hd[1];
+    memset(&fr, 0, sizeof(fr));
+    fr.mode = PM4_SIZES; fr.readable = rrd; fr.uv_on = 1; fr.pic_w = 1920; fr.pic_h = 1080; fr.max_dwords = 8u << 20;
+    pm4_frame_begin(&fr); pm4_call_begin(&fr); pm4_walk_entry(&fr, l, n, 0);
+    const pm4_uv_t *u = NULL; int two = 0;
+    for (uint32_t i = 0; i < fr.nuv; i++) {
+        const pm4_uv_t *x = &fr.uv[i];
+        printf("  look: colour %u %s %s %ux%u %010llx, %u draws%s, first at dword %u\n", x->slot, pm4_fmt_name(0, x->d.fmt), pm4_num_name(x->d.num), x->w, x->h, (unsigned long long)x->base, x->draws, x->by_draw ? ", overwritten" : "", x->dw);
+        if (x->slot == 3u && x->d.fmt == fmt && x->d.num == 7u && x->w == 1920u) { two += u != NULL; if (!u) u = x; }
+    }
+    OK(!fr.abort && u && !two && u->base == want && !u->by_draw && u->draws >= 8u);
+    if (!u) return 1;
+    pm4_find_t k; memset(&k, 0, sizeof(k)); k.slot = 3; k.fmt = fmt; k.num = 7; k.pitch = u->cb_pitch; k.slice = u->cb_slice; k.readable = rrd;
+    const pm4_find_t k0 = k;
+    double t = wall(); OK(pm4_find_cb(&k, l, n) == 1 && k.base == want); t = wall() - t;
+    const uint32_t at0 = k.at; printf("  search: from the front %u dwords, %.0f us here", k.dw, t);
+    uint32_t dm = 0, miss = 0; double tm = 0;
+    for (int d = -60000; d <= 60000; d += 1500) {      /* the pass lay so far from there in the frame before */
+        if ((int)at0 + d < 0) continue;
+        k = k0; k.skip = (uint32_t)((int)at0 + d) > 8192u ? (uint32_t)((int)at0 + d) - 4096u : 0u;
+        t = wall(); const int got = pm4_find_cb(&k, l, n); t = wall() - t;
+        OK(!got || k.base == want); miss += !got;
+        if (d >= -3000 && d <= 3000) { OK(got); if (k.dw > dm) dm = k.dw; if (t > tm) tm = t; }
+    }
+    printf(" | from the last place (+- 3000 dwords) at most %u dwords, %.0f us here | not behind the start: %u of 81 places\n", dm, tm, miss);
+    memset(&k, 0, sizeof(k)); k.slot = PM4_FIND_Z; k.fmt = 3; k.pitch = 255u | 143u << 11; k.readable = rrd;
+    const pm4_rt_t *z = NULL;
+    for (uint32_t i = 0; i < fr.nrt; i++) if (fr.rt[i].d.depth && fr.rt[i].w == 1920u && fr.rt[i].h == 1080u && (!z || fr.rt[i].zdraws > z->zdraws)) z = &fr.rt[i];
+    OK(pm4_find_cb(&k, l, n) == 1 && z);
+    if (z) printf("  depth: the scene's %010llx (%u draws), the search finds %010llx behind %u dwords%s\n", (unsigned long long)z->base, z->zdraws, (unsigned long long)k.base, k.dw, z->base == k.base ? "" : ": another one, the look says no");
+    if (fmt == 12u) OK(z && k.base == dep && z->base == dep);
+    return 0;
+}
+int main(int argc, char **argv)
+{
+    if (argc > 4) { const int r = recorded(argv[1], strtoull(argv[2], NULL, 16), strtoull(argv[3], NULL, 16), (uint32_t)atoi(argv[4])); if (r) printf("not read: %d\n", r); return r || bad; }
+    part_a();
+    printf("%s\n", bad ? "FAIL" : "ok");
+    return bad != 0;
+}
+"""
+
+
+B = tv.GV_MAIN[:tv.GV_MAIN.index("int main(")] + r"""
+#define VA 0x0a08000000ull
+#define NM UV_NAMEF(0u, 7u, 5u)
+// two lists; the pass stands `front` blocks of 21 dwords into the second, the scene's depth target near its beginning
+static void flists(uint64_t vel, uint64_t dep, uint32_t slot, uint32_t fmt, uint32_t front)
+{
+    void *l[2]; uint32_t z[2];
+    xn = 0; l[0] = xm; for (int q = 0; q < 50; q++) x_nop(20); z[0] = xn * 4u;
+    const uint32_t s = xn; l[1] = xm + xn; x_nop(20);
+    if (dep) { const uint32_t v[7] = { 3u, 0, (uint32_t)(dep >> 8), 0, (uint32_t)(dep >> 8), 0, (PITCH / 8u - 1u) | (ROWS / 8u - 1u) << 11 }; x_ctx(0x010u, v, 7); }
+    for (uint32_t q = 0; q < front; q++) x_nop(20);
+    if (vel) { const uint32_t v[14] = { (uint32_t)(vel >> 8), PITCH / 8u - 1u, PITCH * ROWS / 64u - 1u, 0, fmt << 2 | 7u << 8, 14u }; x_ctx(0x318u + 15u * slot, v, 14); }
+    for (uint32_t q = 0; q < 300u; q++) x_nop(20);
+    z[1] = (xn - s) * 4u;
+    vf_submit(2, l, z);
+}
+static void flook(uint64_t vel, uint64_t dep, uint32_t slot, uint32_t fmt, uint64_t second)
+{
+    memset(&g_lf, 0, sizeof(g_lf));
+    g_lf.draws = 2200;
+    for (int i = 0; i < 2; i++) if (i ? second : vel) {
+        pm4_uv_t *u = &g_lf.uv[g_lf.nuv++]; g_lf.nuvf++;
+        u->base = i ? second : vel; u->size = (uint64_t)PITCH * ROWS * 4u; u->d.fmt = fmt; u->d.num = 7; u->d.pitch = PITCH; u->d.alloc_h = ROWS; u->d.tile = 14; u->w = 1742; u->h = 980;
+        u->slot = slot; u->ncol = 4; u->cb_pitch = PITCH / 8u - 1u; u->cb_slice = PITCH * ROWS / 64u - 1u; u->draws = 142; u->last = 900;
+    }
+    if (dep) {
+        pm4_rt_t *r = &g_lf.rt[g_lf.nrt++]; r->base = dep; r->d = Z.d; r->d.depth = 1; r->d.pitch = PITCH; r->d.alloc_h = ROWS; r->w = 1742; r->h = 980; r->draws = r->zdraws = 600;
+        r = &g_lf.rt[g_lf.nrt++]; *r = r[-1]; r->base = dep + 0x4000000u; r->zdraws = 20;    // the readable copy
+    }
+    g_now += 100000u;
+    vf_look(&g_lf, 2, g_vf.seq, 1);
+    (void)vf_io(g_now);
+}
+static void ffresh(void) { fresh("CUSA00001\n"); memset(g_fv, 0, sizeof(g_fv)); memset(g_fv_ev, 0, sizeof(g_fv_ev)); g_fv_trial = -1; g_fv_again = g_fv_after = 0; memset(&g_zv, 0, sizeof(g_zv)); g_uv_znow = NULL; }
+static int in_mvc(uint64_t a) { for (int k = 0; k < g_mvc_n; k++) if (g_mvc[k].base == a) return 1; return 0; }
+int main(int argc, char **argv)
+{
+    uint64_t a; uint32_t t[8]; float d[4];
+    static char keep[1024], first[1024];
+    snprintf(g_bb_dir, sizeof(g_bb_dir), "%s", argv[1]);
+    // it lies still: nothing changes. A new level puts it somewhere else once: a trial of 40 frames, and nothing changes
+    ffresh(); scene(1); ASSERT(V.ok && V.addr == VA && !uv_is(V.addr));
+    uint32_t gen = V.gen;
+    for (int i = 0; i < 12; i++) flook(VA, 0, 0, 5, 0);
+    ASSERT(V.ok && V.gen == gen && !g_vf.on && g_mvc_n == 1 && g_fv_trial < 0 && !log_seen("VELF"));
+    flook(VA + 0x1000000u, 0, 0, 5, 0); ASSERT(g_fv_trial >= 0 && g_vf.on && vf_io(g_now) == 1000000u);
+    for (int i = 0; i < 45; i++) { flists(VA + 0x1000000u, 0, 0, 5, 40); gv_frame_end(); }
+    for (int i = 0; i < 8; i++) flook(VA + 0x1000000u, 0, 0, 5, 0);
+    ASSERT(g_fv_trial < 0 && !g_vf.on && V.ok && V.gen == gen && V.addr == VA && !log_seen("MOVES"));
+    // proven at that address by the canvas, and it stays there: four more looks, no more
+    for (int i = 0; i < 40; i++) { (void)gv_mvfg_trusted(V.gen); gv_mvfg_good(); }
+    ASSERT(gv_mvfg_trusted(V.gen) && V.id); gen = V.gen;
+    int n = 0; for (; n < 20 && vf_io(g_now) == 5000000u; n++) flook(VA + 0x1000000u, 0, 0, 5, 0);
+    ASSERT(n == 4 && V.gen == gen && V.addr == VA);
+    // three places in three looks: by its name, 'uv' first. What was known by an address is out and no scan brings it back
+    ffresh(); scene(1); ASSERT(V.addr == VA && !strstr(V.dec.name, "uv"));
+    flook(VA, 0, 0, 5, 0); flook(VA + 0x200000u, 0, 0, 5, 0); flook(VA + 0x400000u, 0, 0, 5, 0);
+    ASSERT(V.ok && V.addr == NM && V.wide && V.weak && !strcmp(V.dec.name, "uv") && !in_mvc(VA) && log_seen("MOVES"));
+    scene(1); scene(1); ASSERT(V.addr == NM && !in_mvc(VA));
+    ASSERT(!target(&a, t, d));
+    // the address of the frame at hand, the pass wanders through the list, and once jumps far away
+    gen = V.gen;
+    int got = 0;
+    for (int i = 0; i < 300; i++) {
+        const uint64_t uv = VA + (uint64_t)(i % 5) * 0x200000u;
+        flists(uv, 0, 0, 5, i < 150 ? 1000u + (uint32_t)(i * 7) : 1400u - (uint32_t)(i * 3));
+        if (target(&a, t, d)) { got++; ASSERT(a == uv && t[0] == (uint32_t)(uv >> 8) && ((t[1] >> 26) & 15u) == 7u && d[0] == 1920.f && d[1] == 1080.f && d[2] == 0.f); }
+        gv_frame_end();
+    }
+    ASSERT(got == 300 && V.gen == gen);
+    // every decode in shares of the picture stands in front of every one in pixels
+    { int px = 0; char seen[300] = ""; for (int k = 0; k < 40 && V.ok && V.addr == NM; k++) { strcat(seen, " "); strcat(seen, V.dec.name); if (strstr(V.dec.name, "px")) px = 1; else ASSERT(!px); FAIL_ONE(); } printf("decodes:%s\n", seen); ASSERT(px); }
+    // two places in turn, frame by frame: the looks alone would never say it
+    ffresh(); scene(1); flook(VA, 0, 0, 5, 0); flook(VA + 0x200000u, 0, 0, 5, 0); ASSERT(g_fv_trial >= 0 && V.addr == VA);
+    for (int i = 0; i < 45; i++) { flists(VA + (i & 1 ? 0x200000u : 0u), 0, 0, 5, 40); gv_frame_end(); }
+    flook(VA, 0, 0, 5, 0); ASSERT(V.addr == NM && !in_mvc(VA));
+    // proven, stored by its name, there at once in the next start
+    goods(); for (int i = 0; i < 40; i++) { (void)gv_mvfg_trusted(V.gen); gv_mvfg_good(); } idle();
+    ASSERT(V.addr == NM && has(GMAIN, "mv e0000007000 fmt 5 num 7 w 1742 h 980"));
+    snprintf(first, sizeof(first), "%s", text_of(GMAIN));
+    strcpy(g_keep_p[0], GMAIN); strcpy(g_keep_t[0], first); ffresh(); memset(g_keep_p, 0, sizeof(g_keep_p)); idle(); (void)vf_io(g_now);
+    ASSERT(V.ok && V.seeded && V.addr == NM && g_vf.on); flists(VA + 0x600000u, 0, 0, 5, 40); ASSERT(target(&a, t, d) && a == VA + 0x600000u); gv_frame_end();
+    // the record holds it by an address, as older ones do: out with the third look, in the file too
+    snprintf(keep, sizeof(keep), "%s", first); memcpy(strstr(keep, "mv e0000007000"), "mv 0a08000000", 13);
+    memmove(strstr(keep, "mv 0a08000000") + 13, strstr(keep, "mv 0a08000000") + 14, strlen(strstr(keep, "mv 0a08000000") + 14) + 1u);
+    strcpy(g_keep_p[0], GMAIN); strcpy(g_keep_t[0], keep); ffresh(); memset(g_keep_p, 0, sizeof(g_keep_p)); idle();
+    ASSERT(V.ok && V.seeded && V.addr == VA);
+    flook(VA, 0, 0, 5, 0); flook(VA + 0x200000u, 0, 0, 5, 0); flook(VA + 0x400000u, 0, 0, 5, 0);
+    ASSERT(V.ok && V.addr == NM && !GC.v.ok && log_seen("is a target that moves: out") && !has(GMAIN, "0a08000000 fmt 5"));
+    // proven at an address although it moves (the memory held the right picture for a while): the looks behind it say so
+    ffresh(); scene(1); for (int i = 0; i < 40; i++) { (void)gv_mvfg_trusted(V.gen); gv_mvfg_good(); } ASSERT(V.id && V.addr == VA);
+    ASSERT(vf_io(g_now) == 5000000u); flook(VA, 0, 0, 5, 0); flook(VA + 0x200000u, 0, 0, 5, 0); flook(VA + 0x400000u, 0, 0, 5, 0);
+    ASSERT(V.addr == NM && !gv_mvfg_trusted(V.gen));
+    // four channels are colour until the pass detector has named one of that slot
+    ffresh(); scene(0); for (int i = 0; i < 5; i++) flook(VA + (uint64_t)i * 0x200000u, 0, 3, 12, 0); ASSERT(!V.ok && !g_mvc_n);
+    { pm4_rt_t r; memset(&r, 0, sizeof(r)); r.d.fmt = 12; r.d.num = 7; r.d.pitch = PITCH; r.d.alloc_h = ROWS; r.slot_mask = 0x00Bu; fv_evid(&r); }
+    flook(VA, 0, 3, 12, 0); ASSERT(V.ok && V.addr == UV_NAMEF(3u, 7u, 12u) && V.d.fmt == 12u && !strcmp(V.dec.name, "uv"));
+    flists(VA + 0x800000u, 0, 3, 12, 900); { uint32_t b, g; float s; ASSERT(gv_mvfg_target(t, &a, &b, &g, &s) && a == VA + 0x800000u && b == PITCH * ROWS * 8u && ((t[1] >> 20) & 63u) == 12u); } gv_frame_end();
+    // two of one kind in a frame: which one the search would find is not known
+    ffresh(); scene(0); for (int i = 0; i < 6; i++) flook(VA + (uint64_t)i * 0x200000u, 0, 0, 5, VA + 0x3000000u); ASSERT(!V.ok);
+    // the depth target of the same frames
+    ffresh(); scene(1); ASSERT(Z.ok && Z.w == 1742u);
+    const uint64_t za = Z.addr; uint32_t zb, zg; int zr; uint32_t zgen = Z.gen;
+    flists(VA, za + 0x500000u, 0, 5, 300); ASSERT(gv_zfg_target(t, &a, &zb, &zr, &zg) && a == za); gv_frame_end();
+    for (int i = 0; i < 3; i++) flook(VA + (uint64_t)i * 0x200000u, za + (uint64_t)i * 0x40000u, 0, 5, 0);
+    ASSERT(!g_zv.on && g_zv.trial && log_seen("DEPTHFIND the depth target 1742x980"));
+    flists(VA, za + 0x500000u, 0, 5, 300); ASSERT(gv_zfg_target(t, &a, &zb, &zr, &zg) && a == za); gv_frame_end();      // not before a look agrees
+    flook(VA, za + 0x500000u, 0, 5, 0); ASSERT(g_zv.on && !g_zv.trial);
+    for (int i = 0; i < 20; i++) { flists(VA, za + (uint64_t)i * 0x80000u, 0, 5, 300); ASSERT(gv_zfg_target(t, &a, &zb, &zr, &zg) && a == za + (uint64_t)i * 0x80000u && t[0] == (uint32_t)(a >> 8)); gv_frame_end(); }
+    flists(VA, 0, 0, 5, 300); ASSERT(!gv_zfg_target(t, &a, &zb, &zr, &zg)); gv_frame_end();          // not in this frame: no depth, not that of another
+    ASSERT(Z.gen == zgen && Z.addr == za);
+    // the search finds another one than the scene's: it stays with the address
+    ffresh(); scene(1);
+    for (int i = 0; i < 3; i++) flook(VA + (uint64_t)i * 0x200000u, za + (uint64_t)i * 0x40000u, 0, 5, 0);
+    for (int i = 0; i < 2; i++) { flists(VA, za + 0x900000u, 0, 5, 300); gv_frame_end(); flook(VA, za + 0x500000u, 0, 5, 0); }
+    ASSERT(!g_zv.on && !g_zv.trial && !g_vf.zon && log_seen("DEPTHFIND off")); flists(VA, za + 0x500000u, 0, 5, 300); ASSERT(gv_zfg_target(t, &a, &zb, &zr, &zg) && a == za); gv_frame_end();
+    printf("all checks passed\n");
+    return 0;
+}
+""".replace("int main(int argc", tv.GV_MAIN[tv.GV_MAIN.index("    #define FAIL_ONE()"):].split("\n")[0].strip() + "\nint main(int argc", 1)
+
+BROKEN = [
+    ("any size", "((k->reg[CB_PITCH] ^ k->pitch) & 0x7FFu) || ((k->reg[CB_SLICE] ^ k->slice) & 0x3FFFFFu)", "0"),
+    ("the place is that of the buffer alone", "#define FIND_AT() (was + (uint32_t)(st[0].p - seg))", "#define FIND_AT() ((uint32_t)(st[0].p - seg))"),
+    ("nothing is left out", "if (sz < 4u || was + sz > k->skip) break;", "break;"),
+    ("a hop too far", "was + sz > k->skip", "was > k->skip"),
+    ("the stop is not kept", "if (k->stop && was >= k->stop) return 0;", ""),
+    ("any depth target", "((k->reg[CTX_DB_DEPTH_SIZE - CTX_DB_Z_INFO] ^ k->pitch) & 0x3FFFFFu)", "0"),
+]
+GV_BROKEN = [
+    ("velfind.h", "looks do not count", "if (!v->moves && d >= FV_MOVES) v->moves = 1;", ""),
+    ("velfind.h", "two of a kind are taken", "if (two || v->other >= 2u) {", "if (0) {"),
+    ("velfind.h", "any four channels", "    if (u->d.fmt == 5u) return 1;", "    return 1;"),
+    ("gv.c", "scans bring the address back", "|| fv_fixed(r->base, &r->d, r->flags & PM4RT_TSONLY ? 0u : r->slot_mask)) continue;", ") continue;"),
+    ("gv.c", "pixels first", "if (c->taa == UV_TAA && c->d.num == 7u) fv_order(h, nh);", ""),
+    ("gv.c", "the depth stays where it was", "if (zv_name(&d, w, h) && !(a = g_uv_znow ? g_uv_znow() : 0u)) return 0;", ""),
+]
+
+
+def build(name: str, edit=None) -> pathlib.Path:
+    d = OUT / name
+    d.mkdir(parents=True, exist_ok=True)
+    t = (SRC / "pm4scan.c").read_text(encoding="utf-8", errors="replace")
+    if edit:
+        assert t.count(edit[1]) == 1, edit
+        t = t.replace(edit[1], edit[2])
+    (d / "pm4scan.c").write_text(t, encoding="utf-8")
+    (d / "t.c").write_text("#include <stdarg.h>\n" + A + REC, encoding="utf-8")
+    exe = d / "t.exe"
+    subprocess.run(host_cc.cmd("-O2", "-Wall", "-Wno-unused-function", "-Wno-unused-variable", "-I", str(d), "-I", str(SRC), str(d / "t.c"), "-o", str(exe)), check=True)
+    return exe
+
+
+def recorded(exe: pathlib.Path) -> bool:
+    where = os.environ.get("VCFG_ATLAS_DUMP", "")
+    try:
+        import numpy as np
+    except ImportError:
+        np = None
+    files = [f for d in where.split(os.pathsep) if d for f in sorted(pathlib.Path(d).glob("*.npz"))]
+    if not files or np is None:
+        print("SKIPPED: the recorded frames, needs numpy and their folder in VCFG_ATLAS_DUMP")
+        return True
+    ok = True
+    for fn in files:
+        z = np.load(fn)
+        r = json.loads(str(z["meta"]))["result"] if "meta" in z.files else {}
+        txt = fn.with_suffix(".txt")   # the passes of the frame as the debugger read them
+        hit = re.search(r"@3 ([0-9a-f]+) (16_16(?:_16_16)?) FLOAT 1920x1080", txt.read_text(encoding="utf-8", errors="replace")) if txt.exists() else None
+        if not hit or not r.get("depth") or len(r["subs"]) != 1:
+            continue
+        zd = r["depth"][0]
+        want, dep, fmt = hit[1], zd if isinstance(zd, str) else f"{zd:x}", 12 if len(hit[2]) > 5 else 5
+        o = np.argsort(z["pages"])
+        o = o[z["pages"][o] < 1 << 29]   # a word that looked like a table's address
+        f = OUT / f"{fn.stem}.bin"
+        with open(f, "wb") as h:
+            np.array([r["subs"][0][0], r["subs"][0][1], len(o)], "<u8").tofile(h)
+            z["pages"][o].astype("<u8").tofile(h)
+            z["data"].reshape(-1, 16384)[o].tofile(h)
+        p = subprocess.run([str(exe), str(f), want, dep, str(fmt)], capture_output=True, text=True, timeout=120)
+        print(f"C {fn.parent.name} {fn.stem}:\n{p.stdout.rstrip()}")
+        ok &= p.returncode == 0
+        f.unlink()
+    return ok
+
+
+def main() -> int:
+    exe = build("real")
+    r = subprocess.run([str(exe)], capture_output=True, text=True, timeout=60)
+    print(r.stdout[-2000:], end="")
+    ok = r.returncode == 0
+    for i, e in enumerate(BROKEN):
+        try:
+            rc = subprocess.run([str(build(f"broken{i}", e))], capture_output=True, timeout=20).returncode
+        except subprocess.TimeoutExpired:
+            rc = 1
+        if rc == 0:
+            print(f"FAIL: broken copy '{e[0]}' passes")
+            ok = False
+    import shutil
+    import test_scene_size as sz
+    row = sz.MAIN[sz.MAIN.index("static row_t Row("):sz.MAIN.index("// a scene of w x h in pitch")]
+    keep = sz.MAIN[sz.MAIN.index("#define GMAIN "):sz.MAIN.index("// the size changes in the running game")]
+    body = sz.c_frames(json.loads(sz.FRAMES.read_text(encoding="utf-8"))[:1]) + sz.FEED + row + keep + B
+    print(sz.driver(ROOT, "velfloat", body).strip()[-400:])
+    for i, (f, what, old, new) in enumerate(GV_BROKEN):
+        tree = OUT / f"tree{i}"
+        shutil.rmtree(tree, ignore_errors=True)
+        shutil.copytree(SRC, tree / "classic" / "source")
+        shutil.copytree(ROOT / "overlay", tree / "overlay")
+        p = tree / "classic" / "source" / f
+        t = p.read_bytes().decode("utf-8")
+        assert t.count(old) == 1, (what, t.count(old))
+        p.write_bytes(t.replace(old, new).encode("utf-8"))
+        try:
+            import contextlib
+            import io
+            with contextlib.redirect_stdout(io.StringIO()):
+                sz.driver(tree, f"velfloat_broken{i}", body)
+            print(f"FAIL: broken copy '{what}' passes")
+            ok = False
+        except (SystemExit, AssertionError, subprocess.CalledProcessError):
+            pass
+        shutil.rmtree(tree, ignore_errors=True)
+    ok &= recorded(exe)
+    print("test_velfloat:", f"OK, {len(BROKEN) + len(GV_BROKEN)} broken copies fail" if ok else "FAIL")
+    return not ok
+
+
+if __name__ == "__main__":
+    sys.exit(main())
