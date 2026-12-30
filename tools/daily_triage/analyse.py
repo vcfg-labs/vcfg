@@ -49,6 +49,17 @@ def missing_flags(help_text: str) -> list[str]:
     return [f for f in NEEDED_FLAGS if not re.search(rf"(?<![\w-]){re.escape(f)}(?![\w-])", help_text)]
 
 
+def check_flags(binary: str, env: dict[str, str], runner=run_process) -> None:
+    probe = runner([binary, "--help"], timeout=60, env=env)
+    if probe.code != 0 or not probe.out.strip():
+        # A wrapper (for example a Docker launcher) that fails under the timer prints nothing on stdout.
+        reason = next((line for line in probe.err.splitlines() if line.strip()), "no message")
+        raise TriageError(f"claude --help failed (exit {probe.code}): {reason[:200]}")
+    lost = missing_flags(probe.out)
+    if lost:
+        raise TriageError(f"this claude version has no {', '.join(lost)}; update Claude Code")
+
+
 def build_args(binary: str, settings: Settings, out: Path) -> list[str]:
     return [
         binary, "-p", "--restricted", "--safe-mode", "--strict-mcp-config", "--no-session-persistence",
@@ -84,9 +95,7 @@ def run_analysis(run: Path, settings: Settings, *, timeout: float, log, runner=r
     out = run / "output"
     binary = binary or claude_binary()
     env = clean_env(dict(os.environ))
-    lost = missing_flags(runner([binary, "--help"], timeout=60, env=env).out)
-    if lost:
-        raise TriageError(f"this claude version has no {', '.join(lost)}; update Claude Code")
+    check_flags(binary, env, runner)
     before = repo_state()
     log(f"analysis: started, model {settings.claude_model}, at most ${settings.claude_max_usd:g}")
     res = runner(build_args(binary, settings, out), stdin=build_prompt(run), timeout=timeout,
