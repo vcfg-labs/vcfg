@@ -94,7 +94,7 @@ class LastRun(ctypes.Structure):   # launcher/src/checkup.h
 class CuIn(ctypes.Structure):
     _fields_ = [("last", LastRun)] + [(n, ctypes.c_int) for n in ("off", "testing", "fg", "fg_ver", "hz", "ups", "unlock", "lock", "classic", "old_engine", "newer", "crash", "crash_s", "crash_fg",
                                                                   "crash_other")] + [("crash_mod", ctypes.c_char * 40), ("ok120", ctypes.c_int), ("ups_no", ctypes.c_int),
-                                                                                     ("unlock_seen", ctypes.c_int), ("paused", ctypes.c_uint)]
+                                                                                     ("unlock_seen", ctypes.c_int), ("paused", ctypes.c_uint), ("srv_off", ctypes.c_int)]
 
 
 class CuOut(ctypes.Structure):

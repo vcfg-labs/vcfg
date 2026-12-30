@@ -202,6 +202,22 @@ def test_sentences_and_suggestions(h: LauncherHarness) -> None:
         assert Game(h, sb, last_T__txt=fast).g.cu.out.note.startswith(b"Quality cannot run in this game")
         sb.write_cfg("vcfg_fgpaths.ini", f"{CID}=3\n")
         assert Game(h, sb, last_T__txt=fast).g.cu.out.note == b""
+    NO = "AUTOSTART SEND FAILED rc -2 at connect (98) errno 61\n"   # BinLoader (Payload Server) was off in the start that found no memory
+    for what, files, say, note in (
+            ("off, no memory", {"netpool_T__txt": NO, "last_T__txt": last(fg=0, why="memory")}, "BinLoader was off: no memory", "Then start the game again."),
+            ("off, no memory, given up", {"netpool_T__txt": NO, "last_T__txt": last(fg=0, why="memory"), "netpool_T__nopool": "x\n"}, "BinLoader was off: no memory", "Then press R3 here."),
+            ("off, one more start", {"netpool_T__txt": NO, "last_T__txt": last(fg=0, why="memory", next=1)}, "BinLoader was off: no memory", "Then start the game again."),
+            ("off, 720p", {"netpool_T__txt": NO, "last_T__txt": last(rung="720")}, "Works", "BinLoader (Payload Server) was off. Turn it on in GoldHEN."),
+            ("off, and it works", {"netpool_T__txt": NO, "last_T__txt": last()}, "Works", ""),
+            ("on, no memory", {"netpool_T__txt": "AUTOSTART SENT 28680 bytes\n", "last_T__txt": last(fg=0, why="memory")}, "This game leaves no memory", "It runs as it does without VCFG.")):
+        with Sandbox(h) as sb:
+            g = Game(h, sb, **files)
+            assert g.say.startswith(say) and g.g.cu.out.note.decode().endswith(note), (what, g.say, g.g.cu.out.note)
+    with Sandbox(h) as sb:   # an old file of the pool says nothing about a later start
+        g = Game(h, sb, netpool_T__txt=NO, last_T__txt=last(fg=0, why="memory"))
+        os.utime(sb.cfgdir / f"netpool-{g.g.id.decode()}.txt", (1000, 1000))
+        g.load()
+        assert g.say.startswith("This game leaves no memory"), g.say
     with Sandbox(h) as sb:   # 720p is said, and that it is normal
         g = Game(h, sb, last_T__txt=last(rung="720"))
         assert g.sug == CUS_NONE and g.g.cu.out.note == b"Generated frames are 720p: the game is short of memory. That is normal."
