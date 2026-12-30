@@ -1676,6 +1676,9 @@ def pc_out(k, s):
     cell_at = lambda qx, qy: (k.op('lshr', _near(k, qx, FW), 2), k.op('lshr', _near(k, qy, FH), 2))  # noqa: E731
     shA = k.fm(shA, subfix_still(k, *cell_at(b1x, b1y), gone=True))
     shB = k.fm(shB, subfix_still(k, *cell_at(q1x, q1y)))
+    # no still overlay under either source: nothing can be dropped (run_sfc needs max(shA, shB) > 0), skip the fetches
+    k.e(f'  br i1 {k.compare("ogt", _sf_max(k, shA, shB), f(0), "float")},label %sf_pc_still,label %sf_pc_done')
+    k.e('sf_pc_still:')
     c_a1 = _rgb(k, 'a', b1x, b1y)
     c_b1 = _rgb(k, 'b', q1x, q1y)
     dab_pc = _sf_mad3(k, c_a1, c_b1)
@@ -1727,8 +1730,9 @@ def pc_out(k, s):
     k.e('  br label %sf_pc_done')
     k.e('sf_pc_done:')
     for n_k in STREAM:
-        wn[n_k] = k.v(f'phi float [{wn[n_k]},%{sf_in_lbl}],[{wn[n_k]},%sf_pc],[{wn_sf[n_k]},%sf_pc_conf]')
-    tot = k.v(f'phi float [{tot},%{sf_in_lbl}],[{tot},%sf_pc],[{tot_sf},%sf_pc_conf]')
+        wn[n_k] = k.v(f'phi float [{wn[n_k]},%{sf_in_lbl}],[{wn[n_k]},%sf_pc],[{wn[n_k]},%sf_pc_still],'
+                      f'[{wn_sf[n_k]},%sf_pc_conf]')
+    tot = k.v(f'phi float [{tot},%{sf_in_lbl}],[{tot},%sf_pc],[{tot},%sf_pc_still],[{tot_sf},%sf_pc_conf]')
 
     a0_tmp = {}
     d0_st = {}
@@ -1768,7 +1772,7 @@ def pc_out(k, s):
     rgb_d, d_lbl = subfix_dest_core(k, s, u, v, k.channel(cf, 0), k.channel(cf, 1), au_d, av_d, bu_d, bv_d,
                                     rgb, d0_st['v'], b0['c'], sf_mov, 'sf_pc_dest', '_pc', has_box4=False,
                                     still=lambda: subfix_still(k, k.op('lshr', x, 2), k.op('lshr', y, 2)),
-                                    rgb_fn=lambda side, su, sv: _rgb_uv(k, side, su, sv))
+                                    gate_still=True, rgb_fn=lambda side, su, sv: _rgb_uv(k, side, su, sv))
     k.e('  br label %sf_pc_dest_done')
     k.e('sf_pc_dest_done:')
     rgb = [k.v(f'phi float [{rgb[c]},%sf_pc_done],[{rgb_d[c]},%{d_lbl}]') for c in range(3)]
