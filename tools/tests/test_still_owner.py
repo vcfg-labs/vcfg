@@ -6,9 +6,11 @@ The passes of the mv order run on the host (tools/canvas_equiv), from the genera
 scene, the last pair is judged:
  - a dial, letters, a flat half transparent map and digits that change in the last frame: each of them once, none beside itself by the ground's motion
  - the ground beside the standing car: no second bumper
+ - the car itself, with grass in front of its lower part that has the ground's vector and is nearer: whole
  - a scene that fills a rectangle of the picture: nothing of the border inside it
  - the moving ground as before; a texture that moved by its own period, and a sky beside a trunk that uncovers it, are no overlay
- - gflags2.w = 0 (the net, x3 / x4, the shadow): the switch is really off; every part alone switched off, and two broken copies of the code: the test sees it
+ - the net's order: corrected_flow keeps its flow and tells which side to leave out
+ - gflags2.w = 0 (the shadow): the switch is really off; every part alone switched off, and two broken copies of the code: the test sees it
 """
 import ctypes
 import json
@@ -235,6 +237,25 @@ def main():
     check(on["own"] < 6 and on["disc"] < 7 and off["disc"] > 14, "the HUD itself is whole, the digit that changed too")
     check(on["ground"] < off["ground"] + .3, "the moving ground as before")
     check(on["rim"] < 3 and off["rim"] > 3 * on["rim"], "nothing of the border inside the game's picture")
+    grass = CAR & (Y > 560) & (X // 4 % 7 == 3)
+    blades = lambda k: np.where(grass[..., None], np.float32((VX, VY)), field(k)).astype(np.float32)  # noqa: E731
+    bdepth = lambda k: np.where(grass, .125, depth(k)).astype(np.float32)  # noqa: E731
+    body = CAR & (Y < 690) & (np.abs(X - 960) < 180)
+    parts = (CAR & (Y // 14 % 2 == 0) & (X // 18 % 2 == 0))[..., None]          # a plate, exhausts: something to damage
+    shown = [np.where(parts, I * .3, I).astype(np.float32) for I in pics]
+    whole_car = lambda st, w: (np.abs(st.run(shown, blades, bdepth, w) - shown[2]).mean(-1)[body] > .1).mean() * 100  # noqa: E731
+    g1, g0 = whole_car(S, W), whole_car(S, 0)
+    check(g1 < 1 and g0 > 3 * g1, f"the car behind grass: {g1:.1f} % of it damaged, {g0:.1f} % without the rule")
+    S.run(pics, field, depth, W | 4)
+    o = S.man["buffers"]["corrected_flow"]["offset"]
+    cf = S.pool[o:o + QW * QH * 16].view("<f4").reshape(QH, QW, 4).copy()
+    told = cf[..., 0].copy().view("<u4") & 3
+    q = lambda m: m[2::4, 2::4]  # noqa: E731
+    under = q(move(CAR, -1) & ~near_car & ~near_hud & IN)
+    check((told[under] & 1).mean() > .9 and (told[q(plain & ~edge)] > 0).mean() < .02 and (told[q(DISC)] == 3).mean() > .15,
+          f"net: A left out on {(told[under] & 1).mean() * 100:.0f} % of the second car's place, B(m) on {(told[q(DISC)] == 3).mean() * 100:.0f} % of the map, "
+          f"{(told[q(plain & ~edge)] > 0).mean() * 100:.1f} % of the ground touched")
+    check(np.abs(cf[..., :2] + cf[..., 2:]).max() < 1e-4, "net: its flow is the one of the vectors")
     r = judge(S.run(pics, field, depth, W & ~1))
     check(r["car"] > 20, f"without A's vectors the car is there twice ({r['car']:.0f} %): it is they who tell")
     r = judge(S.run(pics, field, depth, 3))
@@ -261,9 +282,9 @@ def main():
     a = stray(S)
     check(a < 1, f"a sky beside a trunk is no overlay ({a:.1f} of 10000 px wrong)")
 
-    B0, B1 = Stand(jobs[1][0]), Stand(jobs[2][0])
+    B0, B1 = (Stand(j[0]) for j in jobs[1:])
     r = judge(B0.run(pics, field, depth, W))
-    check(r["hud"] > 30, f"broken copy, {list(BROKEN)[0]}: seen ({r['hud']:.1f} % of the second HUD)")
+    check(r["hud"] > on["hud"] + 3, f"broken copy, {list(BROKEN)[0]}: seen ({r['hud']:.1f} % of the second HUD)")
     b = stray(B1)
     check(b > a + 2, f"broken copy, {list(BROKEN)[1]}: seen ({b:.1f} of 10000 px wrong)")
     print("test_still_owner:", "FAIL" if fails else "OK")

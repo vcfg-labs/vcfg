@@ -96,7 +96,7 @@ USES = {'pc_cell': ('cellstat', 'gmv_key'), 'pc_splat': ('vprev', 'gmv_key'),
         'pc_nbr': ('vprev', 'cellstat', 'nbr'), 'pc_feat': ('vprev', 'cellstat', 'nbr', 'corrected_flow', 'h0a', 'h0b'), 'pc_l1': ('h0a', 'h0b', 'h1'),
         'pc_pool': ('h1', 'e0'), 'pc_d1': ('e0', 'e1'), 'pc_d2': ('e1', 'e2'), 'pc_d3': ('e2', 'u'),
         'pc_range': ('cellstat', 'nbr', 'corrected_flow'), 'pc_layer': ('vprev', 'cellstat', 'nbr', 'corrected_flow'),
-        'pc_l5a': ('h1', 'u'), 'pc_l5': ('h1', 'lg0', 'lg1', 'lg2'),
+        'pc_l5a': ('h1', 'u'), 'pc_l5': ('h1', 'corrected_flow', 'lg0', 'lg1', 'lg2'),
         'pc_out': ('vprev', 'corrected_flow', 'lg0', 'lg1', 'lg2'), 'pc_vcopy': ('vprev', 'zidx')}
 
 
@@ -1553,9 +1553,22 @@ def pc_l5(k, s):
         d, w = k.fs(w, k.fm(t, f(3))), t
         pen[n] = k.fm(k.fm(d, d), q)
     pen[LAYER_CAND[-1]] = k.fm(k.fm(w, w), q)
+    # what gmv_resolve has seen (gmv.scene_word bit 2: the last two bits of corrected_flow.x): a side that shows a thing that stands on the
+    # screen, or that lies outside the game's picture, is no candidate; with both of them it is B at the place itself. Not in C2 (the word is 0)
+    if 'corrected_flow' in k.buffers and k.buffers['corrected_flow'].itemsize == 4:
+        word = k.v(f'extractelement <4 x i32> {k.desc(s["gtable"] + 128)},i32 3')
+        told = _ldu(k, k.vd('corrected_flow'), k.op('shl', i, 4))
+        told = k.sel(k.compare('ne', k.op('and', word, 4), 0), k.op('and', told, 3), 0, 'i32')
+        out_a, out_b = (k.sel(k.compare('ne', k.op('and', told, bit), 0), f(LEFT_OUT), f(0)) for bit in (1, 2))
+        for n in pen:
+            if n != 'B0':
+                pen[n] = k.fa(pen[n], out_b if n in ('WB1', 'WB2', 'SB') else out_a)
     for t in range(3):
         dsc = _vdesc(k, s, f'lg{t}')
         _st4h(k, dsc, off, [k.fs(k.fm(L[4 * t + c], f(LOG2E)), pen[CAND12[4 * t + c]]) for c in range(4)])
+
+
+LEFT_OUT = 40.      # log2 units off the logit of a candidate that must not count
 
 
 # candidate of each of the 12 net channels (nofull: SA1 = SA, SB1 = SB)

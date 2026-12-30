@@ -5155,9 +5155,9 @@ static uint32_t canvas_build_locked(uint32_t **out, uint64_t B, const uint64_t *
            gmv_resolve writes the gmv mask through its own V# at CV_GTABLE + 96, gmv_gather does not run */
 #ifdef CV_GFLAGS2
         if (pcmode || shadow) t[CV_GFLAGS2 / 4u + 2u] = 1u;   /* skip unused 9-tap edge_guide4 in gmv_resolve */
-        if (!pcmode && !shadow && n_mids_out == 1u) {   /* gmv.py scene_word: gmv_gather alone makes the frame. What stands still (HUD, the player's
-                                                           car) keeps one place, and the sides end at the edge of the game's picture */
-            uint32_t w = 2u;
+        if (!shadow) {   /* gmv.py scene_word: what stands still (HUD, the player's car) keeps one place, and the sides end at the edge of the game's
+                            picture. The net is told which side to leave out (4) */
+            uint32_t w = pcmode ? 6u : 2u;
 #if CV_PC
             w |= cv_pc_vprev;
 #endif
@@ -5840,7 +5840,7 @@ static uint32_t canvas_build_locked(uint32_t **out, uint64_t B, const uint64_t *
 #ifdef CV_RECT
     int rout = 0;
     const cv_rect_out_t ro = { t, rmem, mid_addrs, rr, rdec, slot, n_mids_out, pitch, tile, dfmt, rvel ? (rvt[1] >> 26) & 15u : 7u, rvel && !shadow && !t[60] &&
-                               !((t[CV_GFLAGS2 / 4u + 3u] & 2u) && (t[CV_GFLAGS2 / 4u] & 128u)) };   /* gmv_gather knows the edge itself */
+                               !((t[CV_GFLAGS2 / 4u + 3u] & 2u) && (t[CV_GFLAGS2 / 4u] & 128u)) };   /* the passes know the edge themselves */
     cv_rect_mids[slot & 7u] = 0u;
 #endif
     uint32_t keep_to = wait;   /* cv_keep_only: from here to the pass that writes the generated frame nothing is dispatched */
