@@ -89,6 +89,88 @@ def _start_f1q(k, s, on):
     return i, x, y, f1q_sample(k, s, i, x, y, 'load' if s.get('zidx') else 'compute'), zb
 
 
+# still_owner / overlay_mark: the thing that stands on the screen while the picture moves
+STILL_MIN = .75      # quarter cells (3 px): a vector below it makes no second picture
+STILL_FEW = .25      # a cell stands if its own vector is below this share of the vector used
+OV_CONF = .5         # hud_anchor's structure that stands (protect4.z)
+OV_SAME = .02        # A = B in the pixels of the cell (a4.w), and over the pair before (still_history4 above OV_SEEN)
+OV_SEEN = .3
+OV_OFF = .05         # so far A at the vector's place is from B: it is not there
+OV_GONE = .15        # the same for a cell that stood and has changed now (still_history4 = -1): a digit
+OV_CELLS = 3         # marks among the 9 cells 0, 2 cells apart around a place
+CLASH = .03          # A and B at the two places are two things
+
+
+def scene_word(k, g2):
+    """gflags2.w, set for a pair with one generated frame made by gmv_gather (0 for the net and for x3 / x4, which weigh the sides
+    themselves): bit 0 A's vectors (vprev) are valid, bit 1 on, bits 8..18 / 20..30 the margin beside / above the game's picture in
+    px (scene_rect.h; the picture is centred). Returns the word and the margins as floats"""
+    w = k.v(f'extractelement <4 x i32> {g2},i32 3')
+    return w, k.cf(k.op('and', k.op('lshr', w, 8), 2047)), k.cf(k.op('and', k.op('lshr', w, 20), 2047))
+
+
+def _still_run(k, g2, word):
+    return k.op('and', k.compare('ne', k.op('and', k.v(f'extractelement <4 x i32> {g2},i32 0'), 256), 0),
+                k.compare('ne', k.op('and', word, 2), 0), 'i1')
+
+
+def _big(k, p, q):
+    return _max(k, k.fn('fabs', p), k.fn('fabs', q))
+
+
+def _cell_at(k, px, py):
+    at = lambda v, n: k.clip(k.cast('fptosi', k.fn('floor', k.fa(k.clampf(v, -1, n), f(.5))), 'float', 'i32'), 0, n - 1)  # noqa: E731
+    return at(px, QW), at(py, QH)
+
+
+def _vec_a(k, s, q):
+    """A's own vector of the cell, quarter cells (vprev: what pc_vcopy left; a build without the net has none, and vok is 0)"""
+    if s.get('ptable') is None:
+        return [f(0), f(0)]
+    from pcnet import _ldh, _vdesc
+    vp = _vdesc(k, s, 'vprev')
+    return [k.fm(_ldh(k, vp, k.op('add', k.op('shl', q, 2), 2 * c)), f(.25)) for c in (0, 1)]
+
+
+def _off3(k, p, q):
+    """sum of the three differences: compared with 3 x the mean"""
+    return _sum3(k, [k.fn('fabs', k.fs(k.channel(p, c), k.channel(q, c))) for c in range(3)])
+
+
+def overlay_mark(k, s, x, y, dx, dy, zb):
+    """dx with its last mantissa bit telling whether the cell shows an overlay (HUD, map, subtitle: no game writes a velocity for it):
+    the field says the cell moves, the picture stands, and A at the place the vector tells is something else. The last part is what a
+    bush, a wall or a sky that only looks the same twice does not pass; where A had a nearer thing, or one that moved otherwise, at
+    that place, the cell was behind it, and that proves nothing"""
+    g2 = k.desc(s['gtable'] + 128)
+    word = k.v(f'extractelement <4 x i32> {g2},i32 3')
+    k.e('  br label %mark_pre')
+    k.e('mark_pre:')
+    far = k.compare('ogt', _big(k, dx, dy), f(STILL_MIN), 'float')
+    k.e(f'  br i1 {k.op("and", _still_run(k, g2, word), far, "i1")},label %mark,label %mark_done')
+    k.e('mark:')
+    a, bb = k.tex('a4', x, y), k.tex('b4', x, y, mask=7)
+    seen = k.read('still_history4', k.op('add', k.op('mul', y, QW), x))
+    off = _off3(k, bb, q_sample(k, 'a4', x, y, dx, dy, 7))
+    stands = k.op('or', k.compare('ogt', k.channel(k.tex('hud', x, y, mask=7), 2), f(OV_CONF), 'float'),
+                  k.op('and', k.compare('olt', k.channel(a, 3), f(OV_SAME), 'float'), k.compare('ogt', seen, f(OV_SEEN), 'float'), 'i1'), 'i1')
+    stands = k.op('and', stands, k.compare('ogt', off, f(3 * OV_OFF), 'float'), 'i1')
+    gone = k.op('and', k.compare('olt', seen, f(0), 'float'), k.compare('ogt', off, f(3 * OV_GONE), 'float'), 'i1')
+    qx, qy = _cell_at(k, k.fa(k.cf(x), dx), k.fa(k.cf(y), dy))
+    q = k.op('add', k.op('mul', qy, QW), qx)
+    zuse = k.compare('ne', k.v(f'extractelement <4 x i32> {k.desc(s["gtable"])},i32 1'), 0)
+    behind = k.op('and', k.compare('ogt', k.read('depth_a', q), k.fa(k.fm(zb, f(1 + ZTOL)), f(1e-4)), 'float'), zuse, 'i1')
+    was = _vec_a(k, s, q)
+    other = k.compare('ogt', _big(k, k.fs(was[0], dx), k.fs(was[1], dy)), k.fa(k.fm(_big(k, dx, dy), f(.5)), f(.25)), 'float')
+    other = k.op('and', other, k.compare('ne', k.op('and', word, 1), 0), 'i1')
+    mark = k.op('and', k.op('or', stands, gone, 'i1'), k.op('xor', k.op('or', behind, other, 'i1'), 'true', 'i1'), 'i1')
+    bits = k.op('or', k.op('and', k.cast('bitcast', dx, 'float', 'i32'), -2), k.sel(mark, 1, 0, 'i32'))
+    marked = k.cast('bitcast', bits, 'i32', 'float')
+    k.e('  br label %mark_done')
+    k.e('mark_done:')
+    return k.v(f'phi float [{dx},%mark_pre],[{marked},%mark]')
+
+
 def gmv_splat(k, s):
     on, _, scale, b = _setup(k, s)
     i, x, y, (ox, oy), zb = _start_f1q(k, s, on)
@@ -103,7 +185,7 @@ def gmv_splat(k, s):
     q = k.fm(scale, f(.25))
     dx = k.sel(ok, k.fm(vx, q), f(0))
     dy = k.sel(ok, k.fm(vy, q), f(0))
-    _stf(k, b['gmv_vec'], k.op('shl', i, 1), dx)
+    _stf(k, b['gmv_vec'], k.op('shl', i, 1), overlay_mark(k, s, x, y, dx, dy, zb))
     _stf(k, b['gmv_vec'], k.op('add', k.op('shl', i, 1), 1), dy)
     z = k.clampf(zb, 0, 1)
     zq = k.cast('fptosi', k.fm(z, f(16382)), 'float', 'i32')
@@ -159,7 +241,7 @@ def gmv_splat_w(k, s):
               k.compare('olt', k.fn('fabs', vy), f(VMAX), 'float'), 'i1')
     dx = k.sel(ok, k.fm(vx, f(.25)), f(0))
     dy = k.sel(ok, k.fm(vy, f(.25)), f(0))
-    _stf(k, b['gmv_vec'], k.op('shl', i, 1), dx)
+    _stf(k, b['gmv_vec'], k.op('shl', i, 1), overlay_mark(k, s, x, y, dx, dy, zb))
     _stf(k, b['gmv_vec'], k.op('add', k.op('shl', i, 1), 1), dy)
     z = k.clampf(zb, 0, 1)
     zq = k.cast('fptosi', k.fm(z, f(16382)), 'float', 'i32')
@@ -182,9 +264,9 @@ def gmv_splat_w(k, s):
             k.e(f'after_{tag}:')
 
 
-def ring_fill(k, i, x, y, load):
+def ring_fill(k, i, x, y, load, inside=None):
     """disocclusion: the farthest (smallest) key on rings 1..RINGS around a cell without one, 8 directions; nothing near: the cell itself.
-    In the block %fill, leaves in %ringed"""
+    In the block %fill, leaves in %ringed. inside(xx, yy): the cells that count, the whole grid without it"""
     k.e('  br label %ring')
     k.e('ring:')
     k.e('  %ring_i = phi i32 [1,%fill],[%ring_n,%ring]')
@@ -197,9 +279,9 @@ def ring_fill(k, i, x, y, load):
                 continue
             xx = x if sx == 0 else k.op('add' if sx > 0 else 'sub', x, '%ring_i')
             yy = y if sy == 0 else k.op('add' if sy > 0 else 'sub', y, '%ring_i')
-            inside = k.op('and', k.compare('ult', xx, QW), k.compare('ult', yy, QH), 'i1')
+            there = inside(xx, yy) if inside else k.op('and', k.compare('ult', xx, QW), k.compare('ult', yy, QH), 'i1')
             n = load(k.op('add', k.op('mul', k.clip(yy, 0, QH - 1), QW), k.clip(xx, 0, QW - 1)))
-            n = k.sel(k.op('and', inside, k.compare('ne', n, 0), 'i1'), n, '-1', 'i32')
+            n = k.sel(k.op('and', there, k.compare('ne', n, 0), 'i1'), n, '-1', 'i32')
             best = k.v(f'call i32 @llvm.umin.i32(i32 {best},i32 {n})')
     k.code[at] = k.code[at].replace('@', best)
     k.e('  %ring_n = add i32 %ring_i,1')
@@ -208,17 +290,90 @@ def ring_fill(k, i, x, y, load):
     return k.sel(k.compare('ne', best, '-1'), best, i, 'i32')
 
 
+def still_owner(k, s, b, i, x, y, d, m, no_a, no_b, ab, vok):
+    """Which side shows at m what the vector d says, and not a thing that stands still on the screen? No game writes a velocity for its
+    HUD, and what stands while the ground flows past it (the player's car) covers in A the ground that B shows: depth cannot tell
+    them where both are equally near, the motion can. Everything is judged on quarter cells, never on single pixels.
+    A's place p = m + d / 2, B's place q = m - d / 2.
+    covered: at p a thing stood in A (its own vector there, vprev) and stands in B (gmv_vec): A does not count. B needs no such
+             test, q is where d was read.
+    overlay: overlay_mark on OV_CELLS or more of the cells around the place, and the two places show two things. At p only: B
+             counts. At q only: A. At m, where the picture is not what its own vector says, or when that leaves no side: B(m)
+    no_a / no_b: the side has nothing anyway (outside the picture, a hole in B). Returns flow and mask"""
+    dx, dy = d
+    ax, ay, bx, by = ab
+    own = [_ldf(k, b['gmv_vec'], k.op('add', k.op('shl', i, 1), c)) for c in (0, 1)]
+    k.e('  br label %still_pre')
+    k.e('still_pre:')
+    k.e(f'  br i1 {k.compare("ogt", _max(k, _big(k, dx, dy), _big(k, *own)), f(STILL_MIN), "float")},label %still,label %still_done')
+    k.e('still:')
+    fx, fy = k.cf(x), k.cf(y)
+    pa, pb = _cell_at(k, k.fa(fx, ax), k.fa(fy, ay)), _cell_at(k, k.fa(fx, bx), k.fa(fy, by))
+    ia = k.op('add', k.op('mul', pa[1], QW), pa[0])
+    now = [_ldf(k, b['gmv_vec'], k.op('add', k.op('shl', ia, 1), c)) for c in (0, 1)]
+    few = k.fm(_big(k, dx, dy), f(STILL_FEW))
+    covered = k.op('and', k.op('and', k.compare('olt', _big(k, *now), few, 'float'),
+                               k.compare('olt', _big(k, *_vec_a(k, s, ia)), few, 'float'), 'i1'), vok, 'i1')
+
+    def overlay(c):
+        n = 0
+        for oy in (-2, 0, 2):
+            for ox in (-2, 0, 2):
+                q = k.op('add', k.op('mul', k.clip(k.op('add', c[1], oy), 0, QH - 1), QW), k.clip(k.op('add', c[0], ox), 0, QW - 1))
+                n = k.op('add', k.op('and', _ld(k, b['gmv_vec'], k.op('shl', q, 1)), 1), n)
+        return k.compare('uge', n, OV_CELLS)
+
+    def only(on, tag, body):         # most of a picture is where its vector says: the marks are read where it is not
+        k.e(f'  br label %{tag}_ask')
+        k.e(f'{tag}_ask:')
+        k.e(f'  br i1 {on},label %{tag},label %{tag}_end')
+        k.e(f'{tag}:')
+        got = body()
+        k.e(f'  br label %{tag}_end')
+        k.e(f'{tag}_end:')
+        return [k.v(f'phi i1 [false,%{tag}_ask],[{v},%{tag}]') for v in got]
+    clash = k.compare('ogt', _off3(k, q_sample(k, 'a4', x, y, ax, ay, 7), q_sample(k, 'b4', x, y, bx, by, 7)), f(3 * CLASH), 'float')
+    clash = k.op('or', clash, k.op('or', no_a, no_b, 'i1'), 'i1')
+    over_a, bad_b = only(clash, 'still_ab', lambda: [overlay(pa), overlay(pb)])
+    bad_a = k.op('or', covered, over_a, 'i1')
+    wrong = k.compare('ogt', _off3(k, k.tex('b4', x, y, mask=7), q_sample(k, 'a4', x, y, own[0], own[1], 7)), f(3 * CLASH), 'float')
+    over_m, = only(wrong, 'still_m', lambda: [overlay((x, y))])
+    none = k.op('and', k.op('or', bad_a, bad_b, 'i1'), k.op('and', k.op('or', bad_a, no_a, 'i1'), k.op('or', bad_b, no_b, 'i1'), 'i1'), 'i1')
+    stay = k.op('or', over_m, none, 'i1')
+    m1 = k.sel(stay, f(0), k.sel(bad_a, f(0), k.sel(bad_b, f(1), m)))
+    out = [k.sel(stay, f(0), v) for v in ab] + [m1]
+    k.e('  br label %still_done')
+    k.e('still_done:')
+    out = [k.v(f'phi float [{o},%still_pre],[{n},%still_m_end]') for o, n in zip([*ab, m], out)]
+    return out[:4], out[4]
+
+
 def gmv_resolve(k, s):
     on, zuse, _, b = _setup(k, s)
     i, x, y = _start(k, on)
     g2 = k.desc(s['gtable'] + 128)
-    gfix = k.compare('ne', k.op('and', k.v(f'extractelement <4 x i32> {g2},i32 0'), 128), 0)
+    flags = k.v(f'extractelement <4 x i32> {g2},i32 0')
+    gfix = k.compare('ne', k.op('and', flags, 128), 0)
+    # the cells of the game's picture: [x0, x1] x [y0, y1]; outside it there is nothing to show and nothing to fill from
+    word, mgx, mgy = scene_word(k, g2)
+    lo_x, lo_y = k.fm(mgx, f(.25)), k.fm(mgy, f(.25))
+    hi_x, hi_y = k.fs(f(QW - .5), lo_x), k.fs(f(QH - .5), lo_y)
+    lo_x, lo_y = k.fs(lo_x, f(.5)), k.fs(lo_y, f(.5))
+
+    def outside(px, py):
+        o = k.op('or', k.compare('olt', px, lo_x, 'float'), k.compare('ogt', px, hi_x, 'float'), 'i1')
+        o = k.op('or', o, k.compare('olt', py, lo_y, 'float'), 'i1')
+        return k.op('or', o, k.compare('ogt', py, hi_y, 'float'), 'i1')
     kd = b['gmv_key']
     key = _ld(k, kd, i)
-    hole = k.compare('eq', key, 0)
+    framed = k.compare('ne', k.op('lshr', word, 8), 0)
+    own_cell = k.op('and', key, (1 << KEY_SHIFT) - 1)
+    alien = outside(k.cf(k.op('urem', own_cell, QW)), k.cf(k.op('udiv', own_cell, QW)))
+    hole = k.op('or', k.compare('eq', key, 0), k.op('and', framed, alien, 'i1'), 'i1')
     k.e(f'  br i1 {hole},label %fill,label %have')
     k.e('fill:')
-    fkey = ring_fill(k, i, x, y, lambda p: _ld(k, kd, p))
+    fkey = ring_fill(k, i, x, y, lambda p: _ld(k, kd, p),
+                     lambda xx, yy: k.op('xor', outside(k.cf(xx), k.cf(yy)), 'true', 'i1'))
     k.e('  br label %have_join')
     k.e('have:')
     k.e('  br label %have_join')
@@ -242,16 +397,14 @@ def gmv_resolve(k, s):
     for _ in range(4):
         rx_i = k.fs(fx0, k.fm(vx_i, f(.5)))
         ry_i = k.fs(fy0, k.fm(vy_i, f(.5)))
-        cx_i = k.clip(k.cast('fptosi', k.fn('floor', k.fa(k.clampf(rx_i, -1, QW), f(.5))), 'float', 'i32'), 0, QW - 1)
-        cy_i = k.clip(k.cast('fptosi', k.fn('floor', k.fa(k.clampf(ry_i, -1, QH), f(.5))), 'float', 'i32'), 0, QH - 1)
+        cx_i = k.cast('fptosi', k.fn('floor', _min(k, _max(k, k.fa(rx_i, f(.5)), k.fa(lo_x, f(.5))), hi_x)), 'float', 'i32')
+        cy_i = k.cast('fptosi', k.fn('floor', _min(k, _max(k, k.fa(ry_i, f(.5)), k.fa(lo_y, f(.5))), hi_y)), 'float', 'i32')
         q_i = k.op('add', k.op('mul', cy_i, QW), cx_i)
         vx_i = _ldf(k, b['gmv_vec'], k.op('shl', q_i, 1))
         vy_i = _ldf(k, b['gmv_vec'], k.op('add', k.op('shl', q_i, 1), 1))
     rx_f = k.fs(fx0, k.fm(vx_i, f(.5)))
     ry_f = k.fs(fy0, k.fm(vy_i, f(.5)))
-    bo = k.op('or', k.compare('olt', rx_f, f(-.5), 'float'), k.compare('ogt', rx_f, f(QW - .5), 'float'), 'i1')
-    bo = k.op('or', bo, k.compare('olt', ry_f, f(-.5), 'float'), 'i1')
-    bo = k.op('or', bo, k.compare('ogt', ry_f, f(QH - .5), 'float'), 'i1')
+    bo = outside(rx_f, ry_f)
     dx_h = k.sel(bo, vx_i, dx0)
     dy_h = k.sel(bo, vy_i, dy0)
     k.e('  br label %hole_gf_done')
@@ -281,11 +434,6 @@ def gmv_resolve(k, s):
     own = [k.v(f'phi float [{v},%own_ld],[0.0,%own_pre]') for v in own_l]
     pax, pay = k.fa(k.cf(x), ax), k.fa(k.cf(y), ay)
     pbx, pby = k.fa(k.cf(x), bx), k.fa(k.cf(y), by)
-
-    def outside(px, py):
-        o = k.op('or', k.compare('olt', px, f(-.5), 'float'), k.compare('ogt', px, f(QW - .5), 'float'), 'i1')
-        o = k.op('or', o, k.compare('olt', py, f(-.5), 'float'), 'i1')
-        return k.op('or', o, k.compare('ogt', py, f(QH - .5), 'float'), 'i1')
     a_out, b_out = outside(pax, pay), outside(pbx, pby)
     # A side: depth A at the A sample vs the surface's depth in B (both 'near' values, bigger = nearer)
     ix = k.clip(k.cast('fptosi', k.fn('floor', k.fa(k.clampf(pax, -1, QW), f(.5))), 'float', 'i32'), 0, QW - 1)
@@ -322,9 +470,20 @@ def gmv_resolve(k, s):
     k.e('  br label %occl_done')
     k.e('occl_done:')
     m = k.v(f'phi float [{m_old},%own_done],[{m_gf},%occl_gf]')
+    run_s = _still_run(k, g2, word)
+    k.e('  br label %still_ask')
+    k.e('still_ask:')
+    k.e(f'  br i1 {run_s},label %still_go,label %still_end')
+    k.e('still_go:')
+    ab = [ax, ay, bx, by]
+    ab_s, m_s = still_owner(k, s, b, i, x, y, (dx, dy), m, a_out, k.op('or', is_hole, b_out, 'i1'), ab, k.compare('ne', k.op('and', word, 1), 0))
+    k.e('  br label %still_end')
+    k.e('still_end:')
+    shown = [k.v(f'phi float [{o},%still_ask],[{n},%still_done]') for o, n in zip([*ab, m], [*ab_s, m_s])]
+    ab_s, m = shown[:4], shown[4]
     m = k.sel(b_out, f(1), m)
     m = k.sel(a_out, f(0), m)
-    k.store_vector('corrected_flow', i, [ax, ay, bx, by])
+    k.store_vector('corrected_flow', i, ab_s)
     _stf(k, b['gmv_mask'], i, m)
     aa = k.tex('a4', x, y)
     bb = k.tex('b4', x, y)

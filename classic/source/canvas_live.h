@@ -2484,6 +2484,7 @@ static uint32_t cv_mv_why;
    instead of cv_mv_order. The net needs A's vectors (vprev, written by pc_vcopy in either mv order: valid when the
    previous frame was mv mode with seq - 1 and the same velocity target generation, and this frame is not cold) and
    A's depth (zuse); otherwise this frame takes cv_mv_order (the gmv gather with the first three flags). */
+static uint32_t cv_pc_vprev;   /* this frame: vprev holds A's vectors */
 static uint32_t cv_pc_vseq, cv_pc_vgen, cv_pcn_used, cv_pcn_noa, cv_pc_logged = 2u;
 #endif
 static uint32_t cv_mvn_used, cv_mvn_good, cv_mvn_neutral, cv_mvn_bad, cv_mvn_sure;
@@ -5085,6 +5086,7 @@ static uint32_t canvas_build_locked(uint32_t **out, uint64_t B, const uint64_t *
         {
             uint32_t fl = __atomic_load_n(&cv_gmv_flags, __ATOMIC_ACQUIRE);
             int vok = !cold && cv_pc_vseq && cv_pc_vseq + 1u == seq && cv_pc_vgen == mgen;
+            cv_pc_vprev = (uint32_t)vok;
 #ifdef CV_PCW
             wguard = cv_mv_wide && !__atomic_load_n(&cv_pcw, __ATOMIC_ACQUIRE);
             if (!shadow && (uint32_t)wguard != cv_pcw_glogged) {   /* not for the shadow's hypothesis */
@@ -5153,6 +5155,20 @@ static uint32_t canvas_build_locked(uint32_t **out, uint64_t B, const uint64_t *
            gmv_resolve writes the gmv mask through its own V# at CV_GTABLE + 96, gmv_gather does not run */
 #ifdef CV_GFLAGS2
         if (pcmode || shadow) t[CV_GFLAGS2 / 4u + 2u] = 1u;   /* skip unused 9-tap edge_guide4 in gmv_resolve */
+        if (!pcmode && !shadow && n_mids_out == 1u) {   /* gmv.py scene_word: gmv_gather alone makes the frame. What stands still (HUD, the player's
+                                                           car) keeps one place, and the sides end at the edge of the game's picture */
+            uint32_t w = 2u;
+#if CV_PC
+            w |= cv_pc_vprev;
+#endif
+#ifdef CV_RECT
+            if (rect > 0) {
+                const float mx = rr[0] > 1920.f - rr[0] - rr[2] ? rr[0] : 1920.f - rr[0] - rr[2], my = rr[1] > 1080.f - rr[1] - rr[3] ? rr[1] : 1080.f - rr[1] - rr[3];
+                w |= (uint32_t)(mx + .5f) << 8 | (uint32_t)(my + .5f) << 20;
+            }
+#endif
+            t[CV_GFLAGS2 / 4u + 3u] = w;
+        }
 #endif
         if (!shadow) canvas_float_texture(t + 40, pool + CV_O(GMV_MASK), 480u, 270u, 480u, 4u);
 #if CV_CAMMV
@@ -5823,7 +5839,8 @@ static uint32_t canvas_build_locked(uint32_t **out, uint64_t B, const uint64_t *
 #endif
 #ifdef CV_RECT
     int rout = 0;
-    const cv_rect_out_t ro = { t, rmem, mid_addrs, rr, rdec, slot, n_mids_out, pitch, tile, dfmt, rvel ? (rvt[1] >> 26) & 15u : 7u, rvel && !shadow && !t[60] };
+    const cv_rect_out_t ro = { t, rmem, mid_addrs, rr, rdec, slot, n_mids_out, pitch, tile, dfmt, rvel ? (rvt[1] >> 26) & 15u : 7u, rvel && !shadow && !t[60] &&
+                               !((t[CV_GFLAGS2 / 4u + 3u] & 2u) && (t[CV_GFLAGS2 / 4u] & 128u)) };   /* gmv_gather knows the edge itself */
     cv_rect_mids[slot & 7u] = 0u;
 #endif
     uint32_t keep_to = wait;   /* cv_keep_only: from here to the pass that writes the generated frame nothing is dispatched */

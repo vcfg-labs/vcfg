@@ -1961,9 +1961,12 @@ def gather(k,s,post=None):
             # rectangle border at |v|/2 while keeping pure valid-side warp outside and B(p) when both leave.
             def fmin(p,q):return k.v(f'call float @llvm.minnum.f32(float {p},float {q})')
             def fmax(p,q):return k.v(f'call float @llvm.maxnum.f32(float {p},float {q})')
+            from gmv import scene_word        # the edge of the game's picture, where that does not fill the screen
+            _,mgx,mgy=scene_word(k,k.desc(s['mvflags']))
+            mgu,mgv=k.fm(mgx,f(1/FULL_W)),k.fm(mgy,f(1/FULL_H))
             def edge_fade(su,sv):
-                du=k.fm(fmin(su,k.fs(f(1),su)),f(FULL_W/48.0))
-                dv=k.fm(fmin(sv,k.fs(f(1),sv)),f(FULL_H/48.0))
+                du=k.fm(k.fs(fmin(su,k.fs(f(1),su)),mgu),f(FULL_W/48.0))
+                dv=k.fm(k.fs(fmin(sv,k.fs(f(1),sv)),mgv),f(FULL_H/48.0))
                 t=k.clampf(fmin(du,dv),0,1)
                 return k.fm(k.fm(t,t),k.fs(f(3),k.fm(f(2),t)))
             ea=edge_fade(au,av)
