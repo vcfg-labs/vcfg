@@ -4737,7 +4737,7 @@ static int g_beta_exp_off = 0;
 static const char *const k_beta_on[] = {"load_gate", "np_slim", "ring_auto", "scan_tail",
                                         "sysflex_probe", "sysflex", "early_first", "gf_ladder", "res_plan",
                                         "pool_log",
-                                        "np720", "valve_flex", "gov_depth", "flip64", "post_only", "two_canvas", "lock_rate",
+                                        "np720", "valve_flex", "gov_depth", "flip64", "post_only", "two_canvas", "vout_ahead", "lock_rate",
                                         "spare", "tail_arena",
                                         "post_budget", "late_tail", "fade_hi"};
 // the k_beta_on names that are config-<TITLE>.ini keys, not flag files; index i = bit (1 << i) of g_beta_ini_set
@@ -19778,11 +19778,13 @@ s32 attr_public __attribute__((force_align_arg_pointer)) plugin_load(s32 argc, c
                   g_sh_stop > 1 ? "no hold for the pairs and no FPS lock" : "no hold for the pairs");
         }
         if (g_submit_free) STAGE("submit_hold: 0 (" LOG_DIR "/submit_hold): no pacer, no FPS lock, no Force FG, the flips of a pair go out back to back");
-        // vout_ahead.h: LOG_DIR/vout_ahead, no file or "0" = off, "s" = it only says what it would do
-        if (flag_fd_text(sceKernelOpen(LOG_DIR "/vout_ahead", 0, 0), t, sizeof(t)) && t[0] != '0') {
+        // vout_ahead.h: a beta default since beta 5 (CUSA08609 gets generated frames only with it: 18 000 pairs on a console, none late). LOG_DIR/vout_ahead
+        // "0" = off, "s" = it only says what it would do. PS4 Pro: only with the file, no game for it was seen there
+        const int ahead = flag_fd_text(sceKernelOpen(LOG_DIR "/vout_ahead", 0, 0), t, sizeof(t));
+        if (ahead ? t[0] != '0' : g_is_neo <= 0 && beta_default("vout_ahead")) {
             g_va.on = 1;
-            g_va.only_look = t[0] == 's';
-            STAGE("vout_ahead: on (" LOG_DIR "/vout_ahead)%s", g_va.only_look ? ": shadow only, nothing is sent ahead" : "");
+            g_va.only_look = ahead && t[0] == 's';
+            STAGE("vout_ahead: on%s%s", ahead ? " (" LOG_DIR "/vout_ahead)" : "", g_va.only_look ? ": shadow only, nothing is sent ahead" : "");
         }
         // STEP (canvas_live.h): LOG_DIR/gov_step, no file = only while vout_ahead.h sends passes ahead, "1" = in every game, "0" = never
         if (flag_fd_text(sceKernelOpen(LOG_DIR "/gov_step", 0, 0), t, sizeof(t)) && (t[0] == '0' || t[0] == '1')) {

@@ -1,4 +1,4 @@
-// vout_ahead.h: the generated frame goes into the GPU's ring in front of the game's next list. LOG_DIR/vout_ahead, off without the file.
+// vout_ahead.h: the generated frame goes into the GPU's ring in front of the game's next list. On in a beta on the base PS4, LOG_DIR/vout_ahead "0" = off.
 //
 // For the games of vout_letgo.h that send the list of frame n + 1 and call the flip of frame n right behind it, on the same thread: our pass, sent
 // in the hook of that flip, lies behind the list, the list waits for the flip (two display buffers), the flip for our pass. So the pass is sent in

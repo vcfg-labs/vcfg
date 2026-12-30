@@ -12,7 +12,7 @@
 // the first one has changed are put back (ahead_undo), and the game's flip has a hook of its own. Only the thread that began it ever runs on that stack; a flip of another
 // one goes to VideoOut as it is.
 //
-// Without LOG_DIR/vout_ahead g_va.on is 0 and nothing here does anything.
+// Switched off (main.c, plugin_load) g_va.on is 0 and nothing here does anything.
 #pragma once
 
 int32_t sceVideoOutSubmitFlip_hook(int32_t handle, int32_t index, uint32_t mode, int64_t arg);

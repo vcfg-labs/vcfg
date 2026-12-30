@@ -257,7 +257,8 @@ def places():
     f = rig.func(m, "static int32_t vo_submit_flip_raw(int32_t handle")
     check(f.index("if (g_ahead_front) ahead_raw(&index, &mode, &arg);") < f.index("flip_room("), "no flip goes out before the game has called for it")
     check("vout_submit_and_flip" not in read("vout_ahead_ps4.h") and "WaitFlipDone" not in read("vout_ahead_ps4.h"), "nothing here flips by the GPU or waits for a flip on it")
-    check(re.findall(r"g_va\.on\s*=[^=].*", m + read("vout_ahead_ps4.h")) == ["g_va.on = 1;"] and m.index('LOG_DIR "/vout_ahead"') < m.index("g_va.on = 1;"), "only the file switches it on")
+    check(re.findall(r"g_va\.on\s*=[^=].*", m + read("vout_ahead_ps4.h")) == ["g_va.on = 1;"] and m.index('LOG_DIR "/vout_ahead"') < m.index("g_va.on = 1;"), "one place switches it on: a beta's default on the base PS4, or the file")
+    check('if (ahead ? t[0] != \'0\' : g_is_neo <= 0 && beta_default("vout_ahead")) {' in m, "\"0\" in the file switches it off, a PS4 Pro needs the file")
 
 
 BROKEN = [
