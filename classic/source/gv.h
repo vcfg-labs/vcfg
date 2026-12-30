@@ -123,7 +123,7 @@ void gv_mvfg_fit(const float *st, uint32_t gen);
 // the canvas check failed target generation gen (gv drops it on the IO thread, only if still current); 1 = the wide
 // decode is a px scale (px*2 / px/2): the canvas check asks for sv <= 0.5 s0 instead of 0.75
 void gv_mvfg_invalid_gen(uint32_t gen);
-int  gv_mvfg_wide_strict(void);   // 2: a target of scan_heavy, only a check that is sure counts for it (canvas_mv_sure)
+int  gv_mvfg_wide_strict(void);   // 1: a px scale; 2: a target of scan_heavy, only a check that is sure counts for it (canvas_mv_sure); 4: an integer target proven before
 int  gv_mvfg_moving(const float *st);
 #define GV_HAS_NOTE_MOTION 1
 void gv_mvfg_note_motion(uint32_t dt_us);

@@ -293,6 +293,7 @@ static void scan_cusa13323(int include_main)
 
 /* kind: 1 = good (sv <= 0.75 s0), 0 = no evidence (still), -1 = bad (sv > 0.75 s0) */
 static uint32_t g_t60;   /* frames built with t[60] == 1 (real B copied to mid) */
+static uint64_t uv_here(void) { return AV_MAIN; }
 static void run_frame(int kind, float reset)
 {
     sim_now += 33333u;
@@ -306,7 +307,10 @@ static void run_frame(int kind, float reset)
     t[CV_COUNT + 1u] = t[CV_WAIT_PASS] + 10u;
     float *st = (float *)(g_work + CV_GMV_STATS_OFFSET);
     for (unsigned j = 0; j < 64u; j++) {
-        if (kind > 0) { st[4 * j] = 0.02f; st[4 * j + 1] = 0.10f; st[4 * j + 2] = 2.0f; st[4 * j + 3] = 0.5f; }
+        if (kind == 2) {   /* the picture moves, the vectors stand still: leaves, water */
+            st[4 * j] = 0.10f; st[4 * j + 1] = 0.10f; st[4 * j + 2] = 0.1f; st[4 * j + 3] = 0.5f;
+            st[256 + 4 * j] = 3.f; st[256 + 4 * j + 1] = 0.f; st[256 + 4 * j + 2] = .5f + .0001f * (float)j; st[256 + 4 * j + 3] = .5f; st[512 + 4 * j] = 0.02f;
+        } else if (kind > 0) { st[4 * j] = 0.02f; st[4 * j + 1] = 0.10f; st[4 * j + 2] = 2.0f; st[4 * j + 3] = 0.5f; }
         else if (kind == 0) { st[4 * j] = 0.0f; st[4 * j + 1] = 0.0f; st[4 * j + 2] = 0.1f; st[4 * j + 3] = 0.5f; }
         else { st[4 * j] = 0.10f; st[4 * j + 1] = 0.10f; st[4 * j + 2] = 2.0f; st[4 * j + 3] = 0.5f; }
     }
@@ -581,6 +585,19 @@ int main(void)
     run_frames(15, -1);
     ASSERT(!V.ok && !fs_get(FCACHE) && fs_unlinks == 1);
     ASSERT(seen("dropped (not picked again for 60 s)"));
+    /* 4b: the picture moves where the vectors do not: 15 frames end the trial of a stored address, not that of a stored integer target, whose address is
+       known by its pass (velfind.h); 120 end that too, and failed checks as ever */
+    for (int uv = 0; uv < 2; uv++) {
+        fs_reset(); fs_put(FCACHE, CACHE_F1); reset_session("02.19", 0); io_tick();
+        ASSERT(V.ok && V.seeded == 2);
+        if (uv) { V.addr = UV_NAME(3u, 4u); GC.v.addr = V.addr; g_uv_now = uv_here; }
+        int n = 0;
+        for (; n < 400 && V.ok; n++) run_frame(2, 0.f);
+        printf("4b %s: dropped after %d frames\n", uv ? "integer target" : "stored address", n);
+        ASSERT(uv ? n >= 115 && n <= 130 : n >= 14 && n <= 18);
+        ASSERT(!uv || (GC.v.ok && GC.fails == 1u));
+        g_uv_now = NULL;
+    }
     printf("4 pre-identification (< 30 good) and gvcache fails 1: fast reject on first 15-bad check preserved\n");
 
     /* =========================================================================

@@ -588,6 +588,7 @@ static uint64_t g_taa_depth = 0;                        // depthfix: depth the l
 // address, the same in every start (the slot and the number type are in it); gv_mvfg_target asks g_uv_now where it lies in the frame at hand
 #define UV_TAA      4u
 static uint64_t (*g_uv_now)(void) = NULL;               // 0 = the pass is not in this frame
+static int g_uv_gone = 0;                               // IO thread: three looks in a row without it: the one of the record is not seeded again before a look has seen it
 #define V4_DEAD_US  120000000u                          // every decode failed: not picked again for so long (addresses move here)
 #define V4_CACHED   3u                                  // scans without a candidate before a title with stored 16_16 vectors gets a light walk
 static int g_heavy = 1;
@@ -3817,6 +3818,9 @@ static int mvfg_pick_wide(uint64_t now)
     if (V.ok && V.wide && __atomic_load_n(&V.id, __ATOMIC_ACQUIRE)) {
         V.want_scan = 0; g_mvfg_only_banned = 0; return 1;
     }
+    // the integer target of the record (uv_take): no scan names it, and the first one that ran for another reason, a depth to look for, put its own
+    // candidate in its place (CUSA08609). The canvas and the looks of velfind.h end its trial
+    if (V.ok && V.wide && V.seeded && uv_is(V.addr)) { V.want_scan = 0; g_mvfg_only_banned = 0; return 1; }
     for (int tries = 0; tries < MV_NC; tries++) {
         int b = -1, u = -1;
         uint32_t banned = 0, paused = 0, small = 0, dead = 0;
@@ -5808,6 +5812,15 @@ static void gvc_failed(uint64_t now, int depth)
            depth ? "depth" : "velocity", *unc, depth ? "" : ", at most 3", GC.fails, GVC_FAIL_MAX, GVC_RETRY_US / 1000000u);
         return;
     }
+    // the address of an integer target is known by its pass and its decode was proven: a picture that moves where the vectors do not (leaves,
+    // water, a menu) is no word against either. Only failed checks are
+    if (!depth && uv_is(GC.v.addr) && __atomic_load_n(&g_tr_inf, __ATOMIC_ACQUIRE) - GC.vinf0 <= 1u && *unc < GVC_UNCOUNTED_MAX) {
+        ++*unc;
+        GC.v_retry = now + GVC_RETRY_US;
+        lg("gvcache: seeded velocity target found no evidence in a moving picture: not counted (%u this session, at most %u; failures %u of %u), seeded again in %u s\n",
+           *unc, GVC_UNCOUNTED_MAX, GC.fails, GVC_FAIL_MAX, GVC_RETRY_US / 1000000u);
+        return;
+    }
     uint32_t retry_us = (!depth && GC.v_f0) ? GVC_RETRY_US : MVFG_BAN_US;
     if (depth) GC.z_retry = now + retry_us;
     else GC.v_retry = now + retry_us;
@@ -6199,9 +6212,32 @@ static void gvc_tick(uint64_t now)
 #ifdef SCENE_MOVE_US
     if (g_scene_moved || g_scene_ask) return;   // the record may be the one of the old size
 #endif
-    if (g_mvfg && !gvc_mv_done() && GC.v.ok && !V.ok && now >= GC.v_retry && GC.v_unread < GVC_UNREAD_MAX) gvc_seed_v();
+    if (g_mvfg && !gvc_mv_done() && GC.v.ok && !V.ok && now >= GC.v_retry && GC.v_unread < GVC_UNREAD_MAX && !(g_uv_gone && uv_is(GC.v.addr))) gvc_seed_v();
     if (g_zfg && GC.z.ok && !Z.ok && now >= GC.z_retry && GC.z_unread < GVC_UNREAD_MAX &&
         !(Z.drs_n && GC.z.addr == Z.addr) && !gvc_odd(GC.z.w, GC.z.pitch)) gvc_seed_z();   // not the old size of a depth dropped because its size changes
+}
+// velfind.h: the canvas has proven the integer target of this name, in an earlier start or in this one
+static int gvs_trusted_now(void);
+static int uv_record(void) { return GC.file && GC.v.ok && GC.v.dec && uv_is(GC.v.addr); }
+// a look has seen it: it is seeded at once, also in the place of a candidate that has not proven anything. gvc_tick waits until there is none, and
+// one candidate after the other kept it out for ten minutes (CUSA08609). The other one keeps its decode for its next turn
+static int uv_take(const pm4_uv_t *u, uint64_t name)
+{
+    if (!uv_record() || GC.v.addr != name || GC.v.pitch != u->d.pitch || GC.v.alloch != u->d.alloc_h) return 0;
+    g_uv_gone = 0;
+    if (g_probe_idle || g_scan_done || gvc_mv_done() || __atomic_load_n(&V.id, __ATOMIC_ACQUIRE) || GC.v_unread >= GVC_UNREAD_MAX ||
+        sceKernelGetProcessTime() < GC.v_retry || gvs_trusted_now()) return 0;
+#ifdef SCENE_MOVE_US
+    if (g_scene_moved || g_scene_ask) return 0;
+#endif
+    if (V.ok) {
+        lg("VELFIND %010llx is proven and in the frame: it takes the place of %010llx, which is not\n", (unsigned long long)name, (unsigned long long)V.addr);
+        __atomic_add_fetch(&V.gen, 1u, __ATOMIC_ACQ_REL);
+        __atomic_store_n(&V.ok, 0, __ATOMIC_RELEASE); V.seeded = 0;
+        __atomic_add_fetch(&V.gen, 1u, __ATOMIC_ACQ_REL);
+    }
+    gvc_seed_v();
+    return V.ok;
 }
 // ---- gvcache end
 // another rectangle: a target in the check begins with its first decode again (it was judged at the wrong places), one the canvas has proven stays
@@ -6215,12 +6251,13 @@ static void sr_tick(void)
     }
     if (g_sr.ser == seen && g_sr.ready == ready) return;
     seen = g_sr.ser; ready = g_sr.ready;
-    if (!ready || !V.ok || __atomic_load_n(&V.id, __ATOMIC_ACQUIRE)) return;
+    if (!ready || !V.ok || gvs_trusted_now() || (!V.seeded && __atomic_load_n(&V.id, __ATOMIC_ACQUIRE))) return;   // a seeded one has an id from the start
     mvw_set_hyp(V.addr, 0);
     __atomic_add_fetch(&V.gen, 1u, __ATOMIC_ACQ_REL);
     __atomic_store_n(&V.ok, 0, __ATOMIC_RELEASE);
     __atomic_add_fetch(&V.gen, 1u, __ATOMIC_ACQ_REL);
-    if (V.seeded) V.seeded = 0; else if (g_mvc_n > 0) mvfg_pick();
+    if (V.seeded) { V.seeded = 0; if (GC.v.ok && GC.v.addr == V.addr) gvc_seed_v(); }
+    else if (g_mvc_n > 0) mvfg_pick();
 }
 // canvas (submit thread). 1: r = {x, y, w, h} of the scene in the picture; 0: it fills it, or nobody knows; -1: between two rectangles, no vectors now
 int gv_scene_rect(float r[4], uint32_t *ser)
@@ -7626,6 +7663,7 @@ static int mvw_target(uint32_t t[8], uint64_t *addr, uint32_t *bytes, uint32_t *
                    !strcmp(dec->name, "-px/2") || !strcmp(dec->name, "px*s") || !strcmp(dec->name, "-px*s") ||
                    !strcmp(dec->name, "px*s-") || !strcmp(dec->name, "-px*s+");
     if (V.weak) g_mvw_strict |= 2;
+    if (V.seeded && uv_is(V.addr)) g_mvw_strict |= 4;
 #endif
     g_mvw_cur = 1;
     return 1;

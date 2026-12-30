@@ -193,6 +193,7 @@ typedef struct {
         hz_pending,      // menu edit differs from live HDMI rate (applies when the row rests, or X)
         hz_err,          // 1: the display refused the 100/120 Hz mode, 2: this start did not ask it (another display, or the last time failed)
         hz_confirm_s,    // seconds left in 15s HDMI confirmation window (0 = confirmed / 60 Hz)
+        gv_closed,       // search_mark.h: no search in this version
         cv_gv_state,     // Canvas GV state: 0 none/not found, 1 searching, 2 verifying, 3 locked, 4 camera vectors
         c236_oom,        // 1: 2.36 tier FlexibleMemory alloc failed (menu shows 2.37 unavailable -> l3)
         c236_st,         // g_cv_c236: 1 / 3 the 2.37 tier may run and has no memory yet
@@ -374,7 +375,7 @@ static inline OptStat opt_gv(const OptState *s)
         if (s->cv_gv_state == 4) return opt_stat(OPT_ACTIVE, "camera vectors");
         if (s->cv_gv_state == 2) return opt_stat(OPT_READY, "verifying");
         if (s->cv_gv_state == 1) return opt_stat(OPT_READY, "searching");
-        return opt_stat(OPT_INERT, "not found");
+        return opt_stat(OPT_INERT, s->gv_closed ? "search closed: RETRY in the app" : "not found");
     }
     return s->gv_active ? opt_stat(OPT_ACTIVE, "") : opt_stat(OPT_READY, "calibrating");
 }

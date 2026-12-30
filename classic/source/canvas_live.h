@@ -2669,6 +2669,7 @@ static uint32_t cv_mv_wide, cv_mv_wpend, cv_mv_wgen, cv_mv_wpgen, cv_mv_wgood, c
 static uint32_t cv_passw_staged, cv_passw_flex_staged, cv_passw_warned;
 #if defined(GV_HAS_FIT)
 static uint32_t cv_mv_wpstrict, cv_mv_bgen = 0xffffffffu;   /* gvfit: px-scale decode pending; generation of cv_mv_bad */
+#define CV_MV_PROVEN (cv_mv_wpstrict & 4u)   /* an integer target proven before: leaves that move without vectors are no word against it */
 static uint32_t cv_mv_subpx, cv_mv_dmov;
 #if CV_GMV_STATS_BYTES >= 3072u
 /* Shadow wide decode: 1 = screen has >= 8 cells of verified multi-pixel own flow (>= 2 px, e_own <= 0.5 e0) while
@@ -2703,6 +2704,8 @@ static int canvas_mv_raw_silent(const float *st)
     return x1 - x0 <= 8e-6f && y1 - y0 <= 8e-6f;
 }
 #endif
+#else
+#define CV_MV_PROVEN 0
 #endif
 #else
 #define CV_WIDE 0
@@ -3994,11 +3997,11 @@ static void canvas_harvest(void)
                 cv_mv_srun = 0;
                 if (r > 0) { cv_mv_wgood++; cv_mv_zrun = 0; }
                 else if (r < 0) cv_mv_zrun = 0;
-                else if (cv_mv_wgood < 30u && gv_mvfg_check_wide(mst)) {
+                else if (cv_mv_wgood < 30u && !CV_MV_PROVEN && gv_mvfg_check_wide(mst)) {
                     if (++cv_mv_zrun >= 45u) { cv_mv_zrun = 0; cv_mv_bad = 14u; r = -1; CV_MV_WHY(3u); }
                 } else cv_mv_zrun = 0;
 #if CV_TRUST && defined(GV_HAS_FIT) && CV_GMV_STATS_BYTES >= 3072u
-                if (cv_mv_spend && cv_mv_wgood < 30u) {
+                if (cv_mv_spend && cv_mv_wgood < 30u && !CV_MV_PROVEN) {
                     if (r > 0) cv_mv_subpx = 0;
                     else if (r == 0) {
                         int sp = canvas_mv_subpx_moving(mst);

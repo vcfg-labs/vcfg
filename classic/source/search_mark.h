@@ -5,8 +5,8 @@
 //   adapted. The next start runs without one; if it dies early too, the search was not it: that crash and all later
 //   ones outside a walk count as ever.
 //   "No search" holds for every walk: the canvas', the scan-only one behind a refusal, and those of a classic start (gv_search_close).
-//   an end without a word (a game with a signal handler of its own, a console that stands still): start_mark.h, as for the PS4 Pro guards.
-//   A game that was closed says nothing, nor does one of which nobody knows who was in front.
+//   an end without a word (a game with a signal handler of its own, a console that stands still, a cut of the power, a game that was killed from
+//   outside): the second one in a row counts. start_mark.h tells some of them apart, but not a console that hung from one whose plug was pulled. A game that was closed says nothing, nor does one of which nobody knows who was in front.
 // "<why> v=<version>" is a pause (busy_memo.h mark_holds, the launcher's CHECK-UP and RETRY), "armed: .." is a start that has not told yet.
 // Part of main.c; the rules: tools/tests/test_search_mark.py
 #pragma once
@@ -19,7 +19,7 @@ static inline int sh_judge(const char *b, const char *ver, unsigned run)
     if (mark_holds(b, ver)) return strncmp(b, "cleared", 7) ? SH_CLOSED : SH_FREE;
     const int j = sm_judge(b, run, &missed);
     if (j == SM_VERDICT || j == SM_CLOSED || !strstr(b, ver)) return SH_NONE;       // of another version, or a closed game
-    if (j == SM_STOOD) return SH_COUNT;
+    if (j == SM_STOOD) return missed ? SH_COUNT : SH_AGAIN;
     if (strlen(b) <= SM_MISSED_AT || b[SM_FRONT_AT] == SM_NOT_KNOWN) return SH_NONE;
     return missed ? SH_COUNT : SH_AGAIN;
 }
@@ -27,7 +27,7 @@ static inline int sh_judge(const char *b, const char *ver, unsigned run)
 static inline int sh_blame(int in_walk, int searching, int early, int refused) { return in_walk || (searching && early && !refused); }
 /* end search mark core */
 #ifndef SH_HOST_TEST
-static struct { volatile int armed; int closed, freed, missed, wanted; char front; SmLook look; } g_smk;
+static struct { volatile int armed; int closed, said, freed, missed, wanted; char front, why[100]; SmLook look; } g_smk;
 static void sh_path(char *p, size_t n) { snprintf(p, n, LOG_DIR "/search-%s.lost", g_title_id); }
 static void sh_put(const char *t)   // also called by the crash handler: no lock, no log
 {
@@ -50,13 +50,15 @@ static void search_mark_load(void)   // plugin_load, behind gv_probe_load
     if (j == SH_NONE) { sh_drop(); return; }
     g_smk.missed = j == SH_AGAIN; g_smk.freed = j == SH_FREE;
     if (j == SH_AGAIN || j == SH_FREE) return;
-    if (j == SH_COUNT) sh_put("the console or the game stood still while it searched v=" VCFG_TRACE_VERSION "\n");
-    g_smk.closed = 1;
+    if (j == SH_COUNT) sh_put("two starts in a row ended without a word while they searched v=" VCFG_TRACE_VERSION "\n");
+    snprintf(g_smk.why, sizeof(g_smk.why), "%s", j == SH_COUNT ? "two starts in a row ended without a word while they searched" : t);
+    g_smk.closed = 1; g_search_closed = 1;
     gv_search_close();   // RETRY in the VCFG app searches again
 }
 static void search_mark_io(uint64_t now)   // io thread, in front of gv_io_tick: the mark is there before the first walk
 {
     static uint64_t next;
+    if (g_smk.closed && !g_smk.said) { g_smk.said = 1; lg("SEARCH CLOSED by " LOG_DIR "/search-%s.lost: %s. No game vectors in this version, not the stored ones either; RETRY in the app opens it\n", g_title_id, g_smk.why); }
     if (g_smk.closed || g_smk.freed || g_smk.wanted || __atomic_load_n(&g_in_crash, __ATOMIC_ACQUIRE)) return;
     const int on = gv_searching();
     if (!on) { if (g_smk.armed) { g_smk.armed = 0; g_smk.missed = 0; sh_drop(); } return; }
