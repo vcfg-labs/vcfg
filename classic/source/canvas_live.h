@@ -559,6 +559,7 @@ static int canvas_ring_a(uint32_t b_index)
 }
 
 #include "two_canvas.h"
+#include "light_pass.h"
 static uint8_t *cv_ctl;
 static long cv_ctl_phys;
 static uint8_t *cv_initialized_pool;
@@ -576,6 +577,8 @@ static uint64_t cv_th_tick;              /* cv_th.end in ticks: the rate is meas
 static uint32_t cv_pend_keep;            /* that canvas makes no picture (cv_two_ask, not FREE60) */
 static int cv_two_was;                   /* the game was not held for a frame at least: a second canvas can go here (cv_gov_pics) */
 static TwoCanvas cv_tc;
+static int cv_lt_on;                     /* LOG_DIR/light_pass "1" (main.c): light_pass.h */
+static LightPass cv_lt;                  /* .light: the frames of tier FULL are made by the passes of tier 1 for now, on the game's vectors only */
 static uint32_t cv_tc_tier;              /* the governor's tier cv_tc was found on */
 static volatile uint32_t *cv_next_label;
 static uint32_t cv_next_seq, cv_next_slot;
@@ -1142,7 +1145,7 @@ static void cv_gov_reset(void)
     cv_gov_before_v = cv_gov_off_v = cv_gov_base_v = cv_gov_from_v = 0u; cv_gov_susp_t = 0ull; cv_gov_settle_t = 0ull;
     cv_gov_from_x = cv_gov_base_x = cv_gov_verdict_x = 0; cv_gov_from_xv = cv_gov_base_xv = 0u;
     cv_gov_c236_dear = 0u; cv_gov_off_all = cv_gov_dear = 0u; cv_gov_free = 0u;
-    cv_gov_step_forget();
+    cv_gov_step_forget(); lt_reset(&cv_lt);
     cv_gov_busy_clear();
     /* GOVBUSY5: generation goes on (or starts again) here, on the full tier. With 0 the minute it had held was forgotten: a busy OFF, half
        an hour of generation, a menu or a loading screen, and the next busy OFF counted as the second in a row (classic for the next starts) */
@@ -4326,6 +4329,9 @@ static void canvas_harvest(void)
     if (cv_two_held)
         lg("TWO CANVASES, a held game: %u pairs left out so that the game loses no refresh (the next one has its vectors) | the GPU is %.1f ms ahead of the display%s, a frame and its canvas take %.1f ms, the canvas %.1f\n",
            cv_th.kept, cv_th.ahead / 1000.0, cv_th.known ? "" : " (not known)", cv_th.work / 1000.0, cv_th.own / 1000.0);
+    if (cv_lt_on)
+        lg("LIGHT PASS: %u of %u frames without the net, %u times down, %u tries of the net failed, the pause is %u frames\n", cv_lt.lights, cv_lt.frames, cv_lt.downs, cv_lt.fails, cv_lt.hold);
+    cv_lt.lights = cv_lt.frames = cv_lt.downs = cv_lt.fails = 0u;
     cv_gov_lost_n = 0u;
 #if CV_MV_FG
     if (cv_mvn_used || cv_mvn_bad || cv_mvn_sure)
@@ -4671,6 +4677,26 @@ static int cv_two_ask(uint32_t slot, uint32_t n_mids, uint32_t route, uint32_t s
     return cv_two_free == 2 ? th_ask(&cv_th, seq, cv_pend_keep != 0u, vb_us) : go;
 }
 
+/* LIGHT PASS (light_pass.h): once for every canvas, before its passes are chosen */
+static void cv_light(uint32_t n_mids, uint32_t dt_us)
+{
+    const uint32_t vb_us = __atomic_load_n(&cv_gov_vb_us, __ATOMIC_RELAXED);
+    if (!cv_lt_on) return;
+    if (n_mids != 1u || vb_us < 12500u || cv_plan_multi || cv_fill60 || cv_gov_tier != CV_GOV_FULL || cv_gov_probing || cv_gov_own60_was || g_cv_lite >= 3 || !cv_gov_net) {
+        lt_reset(&cv_lt);   /* no net to leave out, or another rule has its hand on the passes */
+        return;
+    }
+    /* STEP: a game with two buffers loses a refresh of its own instead. Everywhere else a late frame is the budget governor's */
+    const uint32_t n = cv_lt.n + 1u, lost = lt_bits(cv_lt.hist) + 1u;
+    const int late = cv_gov_step_on() && dt_us > vb_us * 5u / 2u && dt_us <= 100000u;
+    if (!lt_frame(&cv_lt, late, __atomic_load_n(&cv_lp_fence_us, __ATOMIC_RELAXED))) return;
+    if (cv_lt.light)
+        lg("LIGHT PASS: %u of the last %u canvases %s: the game's vectors without the net, the net is tried again after %u frames\n", lost, n < 32u ? n : 32u,
+           cv_lt.by_late ? "made the game a refresh late" : "were still on the GPU at the next frame, two pairs lost each time", cv_lt.hold);
+    else if (cv_lt.trying) lg("LIGHT PASS: no pair lost in the last %u frames: the net is tried\n", n < 32u ? n : 32u);
+    else lg("LIGHT PASS: as many frames late without the net: not our work, the net is back, not asked again for %u frames\n", cv_lt.rest);
+}
+
 /* The frame before is not harvested yet: what its harvest leaves for this one, as far as the CPU knows it. */
 static void cv_two_assume(void)
 {
@@ -4813,6 +4839,7 @@ static uint32_t canvas_build_locked(uint32_t **out, uint64_t B, const uint64_t *
                                            "probe up after the pause)" : "");
             cv_gov_busy = 0u;   /* the cheaper tier gets its own evidence */
         }
+        if (busy_loss && dt_us <= 66667u) cv_lt.skipped = 1u;   /* LIGHT PASS. A stall is no load */
         if (cv_two_on && busy_loss) {
             cv_lost_seq = seq;
             if (!cv_still) cv_gov_lose_frame(dt_us);
@@ -4838,6 +4865,7 @@ static uint32_t canvas_build_locked(uint32_t **out, uint64_t B, const uint64_t *
         cv_gov_c236_track(CV_GOV_OFF);   /* the end of a measurement window */
         if (cv_gov_tier == CV_GOV_OFF) { cv_last_dt = dt_us; return 0; }
     }
+    cv_light(n_mids_out, dt_us);
     /* GOVBUSY5/7: guard and completed windows counted purely on frames built on the new tier (never straddling the
        shared PASSES window of the old tier) */
     if (cv_gov_busy_guard) cv_gov_busy_guard--;
@@ -5284,7 +5312,7 @@ static uint32_t canvas_build_locked(uint32_t **out, uint64_t B, const uint64_t *
                 cv_pcw_glogged = (uint32_t)wguard;
             }
 #endif
-            int gov_gather = cv_gov_tier > CV_GOV_FULL && g_cv_lite < 3;
+            int gov_gather = (cv_gov_tier > CV_GOV_FULL || cv_lt.light) && g_cv_lite < 3;
             pcmode = !shadow && !wguard && (fl & 16u) && vok && zuse;
             cv_gov_net = pcmode ? CV_WINDOW : cv_gov_net ? cv_gov_net - 1u : 0u;
             if (gov_gather) pcmode = 0;
@@ -5715,7 +5743,7 @@ static uint32_t canvas_build_locked(uint32_t **out, uint64_t B, const uint64_t *
         shot_fi.b_addr = B;
         shot_fi.b_w = 1920u; shot_fi.b_h = 1080u; shot_fi.b_pitch = pitch;
         shot_fi.b_tiling = g_attr.tilingMode; shot_fi.b_tile_idx = tile; shot_fi.b_bytes = scan_bytes;
-        shot_fi.gov_tier = cv_gov_tier;
+        shot_fi.gov_tier = cv_gov_tier == CV_GOV_FULL && cv_lt.light ? (uint32_t)CV_GOV_LITE : cv_gov_tier;
         shot_fi.lite_level = g_cv_lite;
         shot_fi.cv_720 = g_cv_720;
 #if CV_MV_FG

@@ -487,6 +487,7 @@ static int cur_keep; static int64_t keep_ns;     /* FREE60: this frame only keep
 static uint32_t again_n;                     /* a pair made for a frame whose generated frame is out already */
 static uint32_t busy_skips, copies_n, last_canvas_seq;
 @TWO_DECL@
+@LIGHT_DECL@
 static int64_t copy_ns;                      /* > 0: the canvas time of a hitch or cold pair (copies of the real frame); 0: hitches are not looked at */
 static uint32_t cv_last_dt, cv_dt_seen[2];
 @HITCH_FN@
@@ -538,9 +539,10 @@ static uint32_t canvas_build_multi(uint32_t **out, uint64_t B, const uint64_t *m
     /* canvas_build_locked: the frame before is still on the GPU -> a native frame; the frame after a gap is cold (the
        generated frames are copies of the new real one) */
     @TWO@
-    if (last_canvas >= 0 && gpu_done_frame < last_canvas) { busy_skips++; return 0u; }
+    if (last_canvas >= 0 && gpu_done_frame < last_canvas) { @LIGHT_SKIP@ busy_skips++; return 0u; }
     @TWO_LABEL@
     if (gov_off) return 0u;                  /* off_from .. off_to: the governor is on tier OFF */
+    @LIGHT@
     if (last_canvas > 0) {
         cv_moved = (float)((double)(content[last_canvas] - content[last_canvas - 1]) / 1e6 * move_px);
         if (last_canvas >= film_at && last_canvas < film_to) { static uint32_t s = 7u; s = s * 1103515245u + 12345u; cv_moved = (float)(s >> 16 & 1023u) / 1023.f; }
@@ -587,6 +589,7 @@ static void push_job(int game_buf)   /* cur_nm 0: a native frame */
     if (cur_nm) { j->lbl = g_done; j->seq = g_last_seq; }
     j->game_ns = cur_game_ns; j->canvas_ns = (int64_t)(cost_ns[cur_nm] * (lite > 0 && cv_gov_tier ? lite : 1.0));
     j->write_ns = write_ns[cur_nm] && write_ns[cur_nm] < j->canvas_ns ? write_ns[cur_nm] : j->canvas_ns;
+    @LIGHT_COST@
     if (copy_ns && cur_nm && cur_cold) j->canvas_ns = j->write_ns = copy_ns;
     if (cur_keep) { j->canvas_ns = keep_ns; j->write_ns = 0; }
     if (plate_f == cur_frame && !cur_nm && !cur_keep) { j->plate = 1; j->canvas_ns = j->write_ns = (int64_t)plate_us * 1000; }
@@ -848,6 +851,7 @@ int main(int argc, char **argv)
     if (A("hz50", 0)) g_pll_period_q8 = 20000u << 8;
     const int cpu_wait = (int)A("cpu_wait", 0), rate_from = (int)A("rate_from", 0);
     @TWO_ARG@
+    @LIGHT_ARG@
     const int64_t front_ns = (int64_t)(A("front", 0) * 1000); copy_ns = (int64_t)(A("copy", 0) * 1000);
     no_vec = (int)A("no_vec", (double)use_c236);
     tick_ns = (int64_t)(A("tick_us", 0) * 1000);
@@ -1027,6 +1031,7 @@ stopped:
         printf("G %d %lld %lld %lld %u %u %u %llu %lld %lld %u %u %u %u %u\n", k, (long long)content[k], (long long)handed[k], (long long)done_t[k],
                plan_log[k][0], plan_log[k][1], plan_log[k][2], (unsigned long long)due_log[k], (long long)f60_log[k][0], (long long)f60_log[k][1],
                in_log[k][0], in_log[k][1], in_log[k][2], in_log[k][3], in_log[k][4]);
+    @LIGHT_OUT@
     printf("E stall_us %llu qpeak %d over %u regime %d busy %u c236 %u c236_in %u gov %u reg_changes %u sub %u tight %u lost %u miss %u section_us %u copies %u twice %u orphan %u fault %u again %u dup %u given %u hook_us %u blank %u keep %u lag %u known %u on %u gen10 %u pend_bad %u drained %u behind %u left %u full %u first %u plate_late %u letgo %u hold_us %u spin_us %u aside %u wrong %u ah_st %u ah_sent %u ah_shown %u ah_late %u stale %u held %u slots %u\n", (unsigned long long)(stall_ns / 1000), qpeak,
            over_n, g_hfr_60_regime, busy_skips, c236_n, c236_in, gov_changes, reg_changes, g_last_sub_mult, @TIGHT@, lost_n, miss_n, (uint32_t)(sect_max / 1000), copies_n, twice_n, orphan_n, fault_n, again_n, dup_n, given_n, (uint32_t)(hook_max / 1000), blank_n, keep_n, @F60_END@, @QD_N@, @TWO_N@, @FIRST@, plate_late, @VL_N@, (uint32_t)(hold_max / 1000), (uint32_t)(spin_ns / 1000), @P60_ASIDE@, wrong_n, @AHEAD_N@, stale_n, held_n, slots_n);
     return 0;
@@ -1072,6 +1077,7 @@ def source(root: pathlib.Path = ROOT, say: bool = False) -> str:
     two = (s / "two_canvas.h").exists()
     held = two and "th_ask(" in _read(s / "two_canvas.h")      # a held game (held=1, with two=1)
     ahead = (s / "vout_ahead_ps4.h").exists()
+    light = (s / "light_pass.h").exists()                                    # LIGHT PASS
     letgo = "static void vout_letgo_pair(" in m                              # VOUT LETGO: pairs that are never in time stop
     names = ["static uint32_t refresh_period_q8(void)\n{", "static uint32_t fg_eff_mult_now(void)\n{",
              "static int uncap_flip(void)", *(x for x in ("static int32_t lock_flip_rate(void)\n{", "static int32_t native_flip_rate(void)\n{") if x in m), "static int32_t hfr_desired_flip_rate(void)\n{", "static uint32_t hfr_pair_nvb(uint32_t em)\n{",
@@ -1230,6 +1236,19 @@ static TwoHeld th; static struct { int64_t f; uint32_t behind, kept, own; } thq[
         """ if held else "") + """if (go == TC_LEAVE) return 0u;
         if (go == TC_GO) { two_behind = 1; goto sent; }
     }""" if two else "",
+        # LIGHT PASS: canvas_live.h cv_light. light=1: the flag, cl: what the passes without the net take (us), step=1: late frames count (STEP)
+        "@LIGHT_DECL@": """#include "light_pass.h"
+static LightPass lt; static int light_on, light_step; static int64_t light_ns; static uint8_t light_of[1 << 16];
+static void light_frame(uint32_t dt_us)
+{
+    if (!light_on) return;
+    lt_frame(&lt, light_step && dt_us > vblank_period_us() * 5u / 2u && dt_us <= 100000u, last_canvas > 0 ? wait_us[last_canvas & 0xFFFF] : 0u);
+    light_of[cur_frame & 0xFFFF] = (uint8_t)lt.light;
+}""" if light else "",
+        "@LIGHT_SKIP@": "lt.skipped |= dt_us <= 66667u;" if light else "", "@LIGHT@": "light_frame(dt_us);" if light else "",
+        "@LIGHT_COST@": "if (light_on && lt.light && cur_nm == 1) j->canvas_ns = light_ns;" if light else "",
+        "@LIGHT_ARG@": 'light_on = (int)A("light", 0); light_step = (int)A("step", 0); light_ns = (int64_t)(A("cl", 2500) * 1000);' if light else "",
+        "@LIGHT_OUT@": 'if (light_on) for (int i = 0; i < frames; i++) if (light_of[i & 0xFFFF]) printf("N %d\\n", i);' if light else "",
         "@TWO_LABEL@": "sent:" if two else "",
         "@TWO_SENT@": "if (two) { cvq[cvq_w & 7u].f = cur_frame; cvq[cvq_w & 7u].dt = dt_us; cvq[cvq_w++ & 7u].behind = (uint32_t)two_behind; }" + (
             " { const uint32_t i = thq_w++ & 7u; thq[i].f = cur_frame; thq[i].behind = (uint32_t)two_behind; thq[i].kept = cv_keep_only; thq[i].own = (uint32_t)((cv_keep_only ? keep_ns : cost_ns[1]) / 1000); }" if held else "") if two else "",
@@ -1303,6 +1322,7 @@ class Run:
     held: list = None # per frame, us, at the hand-over: the game's time since its release (average), our hold and the canvas's wait in the frame before,
                       # submit -> finished (average, 0: not measured); and the flips waiting
     said: list = None # build(say=True): (seconds, line of the log)
+    light: set = None # light=1: the frames whose canvas was made without the net
 
 
 def run(exe: pathlib.Path, hz: int, trace, **kw) -> Run:
@@ -1312,7 +1332,7 @@ def run(exe: pathlib.Path, hz: int, trace, **kw) -> Run:
     p = subprocess.run([str(exe), *args], input="\n".join(f"{c:.3f} {g:.3f}" for c, g in trace), text=True,
                        capture_output=True, check=True, timeout=120)
     out, said = p.stdout, [(float(x.split(" ", 1)[0]), x.split(" ", 1)[1]) for x in p.stderr.splitlines()]
-    sh, ga, due, free, end, lag, held = [], [], [], [], {}, [], []
+    sh, ga, due, free, end, lag, held, light = [], [], [], [], {}, [], [], set()
     for line in out.splitlines():
         f = line.split()
         if f[0] == "S":
@@ -1324,11 +1344,13 @@ def run(exe: pathlib.Path, hz: int, trace, **kw) -> Run:
             held.append(tuple(int(x) for x in f[11:]))
         elif f[0] == "L":
             lag.append(tuple(int(x) / 1e6 for x in f[1:]))
+        elif f[0] == "N":
+            light.add(int(f[1]))
         elif f[0] == "E":
             end = {f[i]: int(f[i + 1]) for i in range(1, len(f), 2)}
         else:
             raise RuntimeError(line)
-    return Run(sh, ga, end, vb, due, free, lag, held, said)
+    return Run(sh, ga, end, vb, due, free, lag, held, said, light)
 
 
 def pairs(r: Run, first: int, last: int) -> list:
