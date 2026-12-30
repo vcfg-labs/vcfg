@@ -106,31 +106,36 @@ int main(void)
     CHECK(strcmp(fgs_why_name(FGW_NOT_SHOWN), "not_shown") == 0);
     printf("reasons: gate terms, canvas build, window fallbacks\n");
 
-    /* 6. a 2 s window of 120 refreshes, real and generated in turn, one flip each. step 2: the monitor sleeps through every
-       second refresh and is in step with the reals. step 1 with mids 0: it sees all of them and no generated one shows */
+    /* 3. a 2 s window of 120 refreshes, real (even) and generated (odd) in turn, one flip each. step 2: the monitor wakes on
+       alternate vblanks only and sees real frames only. step 1, no generated frame ever on screen: all seen, none of them */
     for (int step = 2; step >= 1; step--) {
         uint64_t last = 0, flips = 0;
-        uint32_t unseen = 0, missed = 0, mids = 0;
+        uint32_t unseen = 0, missed = 0, mids = 0, reals = 0, holds = 0;
         for (uint64_t vb = 1000; vb <= 1120; vb += (uint64_t)step) {
             const uint32_t u = fgs_vb_unseen(&last, vb);
+            const int mid = step == 2 && (vb & 1u);
             unseen += u;
-            if (flips) missed += fgs_missed(vb - flips - 1u, u);
+            if (flips) { missed += fgs_missed(vb - flips - 1u, u); holds += (uint32_t)fgs_hold_seen(vb - flips, u); }
             flips = vb;
-            if (step == 2) mids += (uint32_t)(vb & 1u);   /* 0: every look lands on a real frame */
+            mids += (uint32_t)mid;
+            reals += (uint32_t)!mid;
         }
-        CHECK(mids == 0 && missed == 0);
         const uint32_t why = fgs_window_why(FGW_NONE, 1, 1, 120, unseen);
-        if (step == 2) CHECK(unseen == 60 && why == FGW_NONE);      /* counted, no verdict: nothing is paused */
-        else CHECK(unseen == 0 && why == FGW_NOT_SHOWN);           /* all seen: the finding stands */
+        const char *tok = fgs_status(b, sizeof(b), 1, mids, why);
+        CHECK(mids == 0 && reals > 0 && missed == 0);
+        if (step == 2) CHECK(unseen == 60 && holds == 0 && why == FGW_UNSEEN && strcmp(tok, "unseen") == 0);
+        else CHECK(unseen == 0 && holds == 120 && why == FGW_NOT_SHOWN && strcmp(tok, "paused (not_shown)") == 0);
     }
     CHECK(fgs_window_why(FGW_NONE, 1, 1, 120, 30) == FGW_NOT_SHOWN);   /* 75% seen is enough */
-    CHECK(fgs_window_why(FGW_NONE, 1, 1, 120, 31) == FGW_NONE);
+    CHECK(fgs_window_why(FGW_NONE, 1, 1, 120, 31) == FGW_UNSEEN);
     CHECK(fgs_window_why(FGW_GOV_BUSY, 1, 1, 120, 60) == FGW_GOV_BUSY);   /* a reason the hooks noted stays */
+    CHECK(strcmp(fgs_status(b, sizeof(b), 0, 0, FGW_UNSEEN), "off") == 0);
+    CHECK(fgs_hold_seen(1, 3) && fgs_hold_seen(2, 0) && !fgs_hold_seen(2, 1));
     CHECK(fgs_missed(3, 1) == 2 && fgs_missed(1, 5) == 0);
     { uint64_t last = 50; CHECK(fgs_vb_unseen(&last, 10) == 0 && fgs_vb_unseen(&last, 11) == 0); }   /* count restarted */
-    printf("unseen: a monitor on every second refresh gives no not_shown\n");
+    printf("unseen: a monitor on every second refresh gives the unseen token, not not_shown\n");
 
-    /* 5. one line per reason and path; the reason is noted on every frame */
+    /* 4. one line per reason and path; the reason is noted on every frame */
     for (int i = 0; i < 50; i++) fgs_pass(FGW_BAD_DCB, 0, "x");
     CHECK(g_lines == 1 && g_fgs_noted == 50 && g_fgs_why == FGW_BAD_DCB && strstr(g_line, "(SubmitAndFlip): bad_dcb: x"));
     fgs_pass(FGW_BAD_DCB, 1, "x"); fgs_pass(FGW_BAD_DCB, 1, "x");
@@ -143,7 +148,7 @@ int main(void)
     g_gpu_state = -1; fgs_pass_gpu(1, 120); CHECK(g_lines == 2 && strstr(g_line, "failed"));
     printf("pass-through: one line per reason and flip path\n");
 
-    /* 3. transitions: the #13 shape (setup, generating, stop at ~209 s, back) */
+    /* 5. transitions: the #13 shape (setup, generating, stop at ~209 s, back) */
     FgsTrack t = { 0 };
     static const int win[] = { 0, 0, 1, 1, 1, 0, 0, 0, 1, 0 };
     static const int due[] = { 0, 0, 1, 0, 0, 1, 0, 0, 1, 1 };
@@ -194,10 +199,11 @@ def main() -> None:
     assert gnm.count("command buffers in one flip, limit") == 1, "the line about too many command buffers stays the only one"
     mon = m[m.index("static FgsTrack fgs_trk;"):m.index('lgd("CADENCE')]
     assert 'lg("FGSTATE on f=%u n=%u\\n"' in mon and 'lg("FGSTATE off reason=%s f=%u n=%u\\n"' in mon
-    assert "fgs_status(lat_fg_b, sizeof(lat_fg_b), lat_fg_set, fgs_mids || (fgs_blind && lat_fg_set), fgs_why)" in mon
+    assert "fgs_status(lat_fg_b, sizeof(lat_fg_b), lat_fg_set, fgs_mids, fgs_why)" in mon
     assert re.search(r"\(unsigned long long\)g_lat_n, lat_fg, g_cfg\.preset, pend_max\);", mon), "LATENCY prints lat_fg"
     for part in ("fgs_vb_unseen(&seen_vb, vs.count)", "fgs_missed(fs.count - last_count - 1, flip_unseen)",
-                 "vs.count - win_vb, g_mon_unseen)", "if (!fgs_blind && fgs_step(", "| unseen %u\\n"):
+                 "vs.count - win_vb, g_mon_unseen)", "if (!fgs_blind && fgs_step(", "unseen %u) |",
+                 "fgs_hold_seen(fs.count - last_count, flip_unseen)", "if (fgs_hold_seen(nf, flip_unseen)) g_mon_gaps++;"):
         assert part in m, part
     print("main.c wiring: hibernation / gate / canvas notes in both hooks; FGSTATE and LATENCY in the monitor")
     print("test_fg_state: all checks passed")

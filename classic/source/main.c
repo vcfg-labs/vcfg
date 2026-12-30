@@ -11516,6 +11516,7 @@ static void *mon_thread(void *arg)
         if (last_count && fs.count == last_count + 1ull && fs.currentBuffer == last_buf && IS_MID(last_buf)) {
             last_count = fs.count;   // hfr_mid_refreshes: the same generated frame for one more refresh, no new picture
             osd_fcnt++;
+            flip_unseen = 0u;
         }
         if (fs.count != last_count) {
             if (g_mon) { g_mon[1] = (uint32_t)fs.currentBuffer; g_mon[2] = (uint32_t)vs.count; }
@@ -11527,9 +11528,10 @@ static void *mon_thread(void *arg)
                     if (vb_u < 7500u || vb_u > 25000u) vb_u = 16683u;
                     uint32_t nv = (uint32_t)((dt + (vb_u >> 1)) / vb_u);
                     if (nv < 1) nv = 1;
-                    g_hist8[IS_MID(last_buf) ? 0 : 1][(nv > 8u ? 8u : nv) - 1u]++;
+                    const int hold_seen = fgs_hold_seen(fs.count - last_count, flip_unseen);
+                    if (hold_seen) g_hist8[IS_MID(last_buf) ? 0 : 1][(nv > 8u ? 8u : nv) - 1u]++;
                     if (nv > 4) nv = 4;
-                    g_hist[IS_MID(last_buf) ? 0 : 1][nv - 1]++;
+                    if (hold_seen) g_hist[IS_MID(last_buf) ? 0 : 1][nv - 1]++;
                     if (IS_MID(last_buf)) ft_mid_nv += nv;   // both generated frames of a 3-slot pair
                     else if (ft_real_rec && g_log && __atomic_load_n(&g_ft_w, __ATOMIC_ACQUIRE) - (ft_real_rec - 1u) < FT_N) {
                         uint32_t *fr = &g_ft[(ft_real_rec - 1u) % FT_N][2];
@@ -11554,7 +11556,7 @@ static void *mon_thread(void *arg)
                     uint64_t a = (nf + 1) / 2, b = nf / 2;
                     if (cur_mid) { g_mids_shown += a; g_reals_shown += b; pend_skipped_reals += (uint32_t)b; }
                     else { g_reals_shown += a; g_mids_shown += b; pend_skipped_reals += (a > 1) ? (uint32_t)(a - 1) : 0u; }
-                    g_mon_gaps++;
+                    if (fgs_hold_seen(nf, flip_unseen)) g_mon_gaps++;
                 } else {
                     if (nf > 1) pend_skipped_reals += (uint32_t)(cur_mid ? (nf / 2) : ((nf - 1) / 2));
                     if (fs.currentBuffer >= 0 && !IS_MID(fs.currentBuffer) && last_buf >= 0 && IS_MID(last_buf)) g_reals_shown++;
@@ -11670,7 +11672,7 @@ static void *mon_thread(void *arg)
             uint32_t fgs_noted = __atomic_load_n(&g_fgs_noted, __ATOMIC_RELAXED), fgs_flips = g_flips + g_vo_submit_flips;
             uint32_t fgs_why = fgs_window_why(__atomic_load_n(&g_fgs_why, __ATOMIC_RELAXED), fgs_flips != fgs_flips0,
                                               fgs_noted != fgs_noted0, vs.count - win_vb, g_mon_unseen);
-            const int fgs_blind = !fgs_mids && fgs_why == FGW_NONE;   // no verdict: state, FGSTATE and the last reason stay
+            const int fgs_blind = !fgs_mids && fgs_why == FGW_UNSEEN;   // no verdict: FGSTATE and the last reason stay
             fgs_noted0 = fgs_noted;
             fgs_flips0 = fgs_flips;
             if (!fgs_mids && !fgs_blind) g_lr_gate = fgs_why;
@@ -11683,7 +11685,7 @@ static void *mon_thread(void *arg)
 #endif
             int lat_fg_set = (g_cfg.framegen && !g_fg_off && g_fmt_supported && g_mbuf_state == 1 && !g_inert_reason[0]);
             char lat_fg_b[32];
-            const char *lat_fg = fgs_status(lat_fg_b, sizeof(lat_fg_b), lat_fg_set, fgs_mids || (fgs_blind && lat_fg_set), fgs_why);
+            const char *lat_fg = fgs_status(lat_fg_b, sizeof(lat_fg_b), lat_fg_set, fgs_mids, fgs_why);
             lgd("LATENCY real frame hand-over -> on screen: avg %.1f max %.1f ms (pace %.1f/%.1f vout %.1f/%.1f) (%llu frames) | FG %s preset %d | pending max %d\n",
                g_lat_n ? (double)g_lat_sum / 1000.0 / (double)g_lat_n : 0.0, (double)g_lat_max / 1000.0,
                g_lat_n ? (double)g_lat_pace_sum / 1000.0 / (double)g_lat_n : 0.0, (double)g_lat_pace_max / 1000.0,
@@ -11694,10 +11696,10 @@ static void *mon_thread(void *arg)
             g_lat_sum = g_lat_n = g_lat_max = 0;
             g_lat_pace_sum = g_lat_pace_max = g_lat_vout_sum = g_lat_vout_max = 0;
             lgd("CADENCE (vblanks on screen) mid 1:%u 2:%u 3:%u 4+:%u | real 1:%u 2:%u 3:%u 4+:%u | refresh %.3f Hz | "
-               "pending max %d gcq max %d | missed %u (gaps %u) | pace timeouts %u resync %u fix %u off %lld | game cpu release->submit avg %.1f max %.1f ms | unseen %u\n",
+               "pending max %d gcq max %d | missed %u (gaps %u, unseen %u) | pace timeouts %u resync %u fix %u off %lld | game cpu release->submit avg %.1f max %.1f ms\n",
                g_hist[0][0], g_hist[0][1], g_hist[0][2], g_hist[0][3], g_hist[1][0], g_hist[1][1], g_hist[1][2], g_hist[1][3],
-               hz, pend_max, gcq_max, g_mon_missed, g_mon_gaps, g_pace_timeouts, g_pace_resync, g_pace_fix, (long long)g_pace_off,
-               cn_ ? csum_ / 1000.0 / cn_ : 0.0, cmax_ / 1000.0, g_mon_unseen);
+               hz, pend_max, gcq_max, g_mon_missed, g_mon_gaps, g_mon_unseen, g_pace_timeouts, g_pace_resync, g_pace_fix, (long long)g_pace_off,
+               cn_ ? csum_ / 1000.0 / cn_ : 0.0, cmax_ / 1000.0);
             lgd("VB_PARITY (vs.count mod 2) mid even:%u odd:%u | real even:%u odd:%u | shift=%d(applied=%d) mark=%d\n",
                vb_par[0][0], vb_par[0][1], vb_par[1][0], vb_par[1][1],
                g_cfg.dbg_rec_shift, g_rec_shift_applied, g_cfg.dbg_mark_gen);
