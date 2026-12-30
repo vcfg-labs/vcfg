@@ -171,8 +171,7 @@ The script checks these rules. Claude cannot change them.
 - No answer in a locked thread. When somebody wrote after the collection, the answer waits for the next run.
 - At most `MAX_REPLIES` answers in a run. Discord answers have at most 1500 characters, GitHub answers 3000.
 - An answer is not posted when it holds a mention, an e-mail or IP address, a token, the server address, a local path,
-  a source file name, a console id, a name from the blocklist, a code block, text copied from this repository, or a
-  link outside our public pages.
+  a source file name, a console id, a name from the blocklist, a code block or a link outside our public pages.
   Use `ALLOWED_LINKS` to allow more links.
 - A blocked answer is written again on the next run, three times at most. The report shows the reason.
 - Only threads of the bug-reports forum get marks.

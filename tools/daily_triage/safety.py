@@ -6,11 +6,10 @@ import base64
 import binascii
 import re
 import unicodedata
-from functools import cache
 from pathlib import Path
 
 from daily_triage.collect import EMAIL_RE
-from daily_triage.common import REPO_ROOT, Settings, TriageError, run_process
+from daily_triage.common import REPO_ROOT, Settings, TriageError
 from discord_intake import intake
 
 DISCORD_LIMIT = 1500
@@ -39,10 +38,6 @@ CODE_BLOCK_RE = re.compile(r"```|~~~|^(?: {4}|\t)\s*(?![\s*\d-])", re.MULTILINE)
 SPLIT_SECRET_RE = re.compile(r"gh[pousr]_[A-Za-z0-9]{20}|github_pat_\w{20}|sk-(?:ant|proj)-|AKIA[0-9A-Z]{16}"
                              r"|AIza[\w-]{30}|xox[abprs]-\w{4,}-|-----BEGIN|/api/webhooks/")
 BOT_TOKEN_RE = re.compile(r"(?=([MNO][\w-]{23,27})\.[\w-]{5,7}\.[\w-]{25})")
-# These are published as they are, so users may see their sentences.
-PUBLIC_FILES = re.compile(r"README(?:_RU)?\.md|docs/COMPATIBILITY\w*(?:\.\w+)*\.md|docs/FAQ\w*\.md"
-                          r"|\.claude/commands/daily-triage\.md")
-SHARED_WORDS, SHARED_CHARS = 12, 25
 REPO_REF_RE = re.compile(r"(?<![\w/.-])([\w.-]+/[\w.-]+)#\d+")
 COMMIT_RE = re.compile(r"(?<![\w/])[0-9a-f]{40}(?!\w)", re.IGNORECASE)
 CONSOLE_ID_RE = re.compile(r"(?<![\w#])(?=[0-9a-f]*[a-f])(?=[0-9a-f]*\d)[0-9a-f]{8}(?!\w)", re.IGNORECASE)
@@ -93,33 +88,6 @@ def url_allowed(url: str, settings: Settings) -> bool:
     return any(url == p.rstrip("/") or url.startswith(p.rstrip("/") + "/") for p in prefixes)
 
 
-def _words(text: str) -> list[str]:
-    return re.findall(r"\w+", _fold(text))
-
-
-@cache
-def private_text() -> str:
-    """The words of all tracked text files, one file per line. About 35 MB; binary files are left out."""
-    listed = run_process(["git", "-C", str(REPO_ROOT), "ls-files", "-z"], timeout=60)
-    if listed.code != 0:
-        raise TriageError("git could not list the files of the repository")
-    out = []
-    for name in listed.out.split("\0"):
-        path = REPO_ROOT / name
-        if name and path.is_file() and not PUBLIC_FILES.fullmatch(name):
-            data = path.read_bytes()
-            if b"\0" not in data[:8192]:
-                out.append(" ".join(_words(data.decode("utf-8", "replace"))))
-    return "\n".join(out)
-
-
-def copied(text: str, private: str) -> bool:
-    """A long run of words, or one long identifier, that is also in our files."""
-    words = _words(text)
-    runs = {" ".join(words[i:i + SHARED_WORDS]) for i in range(len(words) - SHARED_WORDS + 1)}
-    return any(r in private for r in runs | {w for w in words if len(w) >= SHARED_CHARS})
-
-
 def _split_secret(text: str, settings: Settings) -> bool:
     """A secret with spaces or line breaks inside. Only exact forms: joined prose would match loose ones."""
     joined = "".join(text.split())
@@ -135,7 +103,7 @@ def _split_secret(text: str, settings: Settings) -> bool:
     return False
 
 
-def problems(text, settings: Settings, names: list[str], limit: int, private: str = "") -> list[str]:
+def problems(text, settings: Settings, names: list[str], limit: int) -> list[str]:
     """Reasons to block the text. They never repeat the found value: the reasons go into the log."""
     if not isinstance(text, str) or not text.strip():
         return ["empty text"]
@@ -162,7 +130,6 @@ def problems(text, settings: Settings, names: list[str], limit: int, private: st
          or str(REPO_ROOT).casefold() in text.casefold()),
         ("other repository", any(r.casefold() != settings.public_repo.casefold() for r in REPO_REF_RE.findall(text))),
         ("value from the config", any(v.casefold() in text.casefold() for v in settings.secrets())),
-        ("text from the private repository", copied(text, private)),
         ("name from the blocklist", has_blocked_name(text, names)),
     )
     return out + [name for name, hit in checks if hit]

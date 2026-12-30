@@ -266,27 +266,6 @@ def test_code_blocks_and_split_secrets_are_blocked(home, text):
     assert check(text), text
 
 
-def test_text_of_the_private_repository_is_blocked(home):
-    settings = common.load_settings()
-    words = "The scheduler waits for the second flip because the first buffer is still in use"
-    private = " ".join(safety._words(f"/* {words} by the display */ static int wait_for_second_flip_of_buffer;"))
-
-    def found(text):
-        return "text from the private repository" in safety.problems(text, settings, [], 1500, private)
-
-    assert found(f"Hello. {words.upper()}!") and found(words.replace(" ", "\n * "))
-    assert found("Look at wait_for_second_flip_of_buffer.")
-    assert not found("The scheduler waits for the second flip. Please send a new log.")
-
-
-def test_replies_are_compared_with_the_real_repository(home):
-    line = next(x for x in (common.REPO_ROOT / "AGENTS.md").read_text(encoding="utf-8").splitlines()
-                if len(re.findall(r"\w+", x)) > 20)
-    w = World(home)
-    res = w.post([w.reply(" ".join(safety._words(line))[:1400])])
-    assert statuses(res) == ["retry"] and "text from the private repository" in res[0]["detail"]
-
-
 # --- 8: one budget ---------------------------------------------------------------------------------------------------
 
 

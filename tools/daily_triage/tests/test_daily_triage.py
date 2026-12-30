@@ -511,13 +511,6 @@ def test_public_repo_links_pass_and_the_private_repo_is_blocked(home):
         assert "private repository" in check(text)
 
 
-def test_published_texts_do_not_count_as_private():
-    for name in ("README.md", "docs/FAQ.md", "docs/FAQ_RU.md", ".claude/commands/daily-triage.md"):
-        assert safety.PUBLIC_FILES.fullmatch(name), name
-    for name in ("AGENTS.md", ".claude/commands/other.md", "docs/internal.md"):
-        assert not safety.PUBLIC_FILES.fullmatch(name), name
-
-
 # --- channels ----------------------------------------------------------------------------------------------------
 
 

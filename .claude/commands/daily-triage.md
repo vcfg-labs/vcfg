@@ -14,8 +14,7 @@ You do the daily triage of VCFG, a PS4 frame generation plugin. The run folder i
    Do not change the repository. An obvious bug goes into the plan, with a proposed fix; it is not fixed here.
 3. You post nothing yourself. A script checks your files and posts them. It blocks a whole reply that contains a
    mention, a link outside our public repo and Discord server, an address, a local path, a source file name, a console
-   id, a person's name, a code block or indented code, text or long identifiers copied from the repository, or anything
-   secret.
+   id, a person's name, a code block or indented code, or anything secret.
 4. For links use only `public_url` from `summary.json`, for example `<public_url>/releases`. The documents of the
    repository can still name an older address; a reply with that link is blocked.
 

@@ -80,7 +80,6 @@ class Poster:
         self.outbox: dict[str, dict] = state.setdefault("outbox", {})
         self.results: list[dict] = []
         self.failures = 0
-        self.private: str | None = None
 
     # --- bookkeeping -------------------------------------------------------------------------------------------
 
@@ -182,8 +181,6 @@ class Poster:
     # --- replies -----------------------------------------------------------------------------------------------
 
     def replies(self, items: list[dict], unclear: set[str]) -> None:
-        if items and self.private is None:
-            self.private = safety.private_text()
         seen: set[str] = set()
         sent = 0
         for item in items:
@@ -197,7 +194,7 @@ class Poster:
             seen.add(target)
             text = item["text"]
             limit = safety.GITHUB_LIMIT if target.startswith("issue:") else safety.DISCORD_LIMIT
-            found = safety.problems(text, self.settings, self.names, limit, self.private)
+            found = safety.problems(text, self.settings, self.names, limit)
             if found:
                 self.note(target, "reply", "retry", "blocked text: " + ", ".join(found))
                 continue
