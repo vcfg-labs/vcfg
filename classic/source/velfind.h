@@ -24,6 +24,10 @@
 // do not share, and the address of that shader: another target of the kind stood first in the frames of CUSA33388, in colour 0 beside three more. Every look says the
 // shader anew, and while the search finds nothing the looks come sooner. If it finds another one than the looks twice, the target is out until they agree again,
 // twice in a row (sq_look). Lines: VELSQRT.
+// One that lies still has a name as well, and nothing says that it will: a menu lies still, and the play behind it does not (CUSA10249: 45 s of decodes at an old
+// address, and two proofs that did not last). So the target in the check or in use, if a look sees it as such a colour target at that very address and the search
+// finds it there too, goes by its name from then on (fv_lift): the same memory, the same decode, the same proof, and the record with it. While it has never
+// moved, a frame whose search ran out of time has the address it always had (vf_now). Whoever has no such role stays known by the address.
 // Lines: VELUINT (the looks) and VELFIND (the search in every frame); dev builds look and search whether anything uses it or not.
 #pragma once
 #ifndef VF_SAY
@@ -34,8 +38,9 @@
 #endif
 #endif
 #define VF_US     1000u           // the search of one frame stops there
-#define VF_LOOK   (VF_SAY ? 5000000u : 10000000u)   // between two looks while there are no vectors ..
-#define VF_LOOKS  60u             // .. of which there are so many in a start
+#define VF_LOOK   3000000u        // between two looks while there are no vectors (3 to 14 ms of the io thread each) ..
+#define VF_LOOKS  200u            // .. of which there are so many in a start
+#define VF_SOON   8u              // looks a second apart while the target in the check is known by an address and may have a name
 #define VF_WATCH  30000000u       // while such a target is in use: is it still of that size?
 #define VF_LISTS  256u            // lists of a frame (61 to 77 in CUSA08609). One with more has no address: what is not known is not used
 #define VF_SET    8u
@@ -62,6 +67,8 @@ static struct {
     uint64_t set[VF_SET]; uint32_t hits[VF_SET], nset;   // the addresses of this start
     char last[41];                                    // which of them, frame by frame
     uint32_t looks;
+    uint64_t fix;                                     // where a target that goes by its name has always been, 0 = it has moved
+    uint64_t soon_a; uint32_t soon;                   // the address in the check, and the looks it has had
 } g_vf;
 
 static int vf_readable(const void *p, size_t n, void *u) { (void)u; return mem_okc(&g_vf.mc, (uintptr_t)p, n, PROT_CPU_READ); }
@@ -128,6 +135,7 @@ static void vf_search(void)
     g_vf.us += us; if (us > g_vf.us_max) g_vf.us_max = us;
     g_vf.dw += dw; if (dw > g_vf.dw_max) g_vf.dw_max = dw;
     g_vf.late += g_vf.k.late;
+    if (hit && hit != g_vf.fix) g_vf.fix = 0;
     if (hit) { g_vf.found++; g_vf.first += g_vf.at == at; }
 }
 // submit thread, the canvas builds: where the target lies in the frame whose lists went out last. Behind gv_frame_end (vout_ahead) it is the frame that ended
@@ -137,7 +145,7 @@ static uint64_t vf_now(void)
     if (!g_vf.on) return 0;
     while (__atomic_exchange_n(&g_vf.lock, 1u, __ATOMIC_ACQUIRE)) if (++tries > 100000u) return 0;
     vf_search();
-    const uint64_t b = g_vf.lost ? 0u : g_vf.now;   // never the address of another frame
+    const uint64_t b = g_vf.lost || (!g_vf.now && g_vf.k.late) ? g_vf.fix : g_vf.now;   // never the address of another frame, but for one that has none
     g_vf.used += b != 0u;
     __atomic_store_n(&g_vf.lock, 0u, __ATOMIC_RELEASE);
     return b;
@@ -183,7 +191,7 @@ static void vf_key(uint32_t slot, uint32_t num, uint32_t fmt, uint32_t pitch, ui
     g_vf.k.slot = slot; g_vf.k.fmt = fmt; g_vf.k.num = num; g_vf.k.pitch = pitch; g_vf.k.slice = slice; g_vf.k.tile1 = tile1; g_vf.k.pc = pc;
     g_vf.k.readable = vf_readable; g_vf.k.clock = pm4_clock;
     g_vf.n = 0; g_vf.lost = 0; g_vf.done = 0; g_vf.now = 0; g_vf.at = 0; g_vf.pos = 0; g_vf.nohit = 0; g_vf.gone = 0;
-    g_vf.tn = g_vf.tmoved = 0; g_vf.tlast = 0;
+    g_vf.tn = g_vf.tmoved = 0; g_vf.tlast = 0; g_vf.fix = 0;
     memset(g_vf.base, 0, sizeof(g_vf.base));
     if (!g_vf.last[0]) { memset(g_vf.last, '.', sizeof(g_vf.last) - 1u); g_vf.last[sizeof(g_vf.last) - 1u] = 0; }
     g_uv_now = vf_now;
@@ -199,6 +207,23 @@ static int uv_record(void);
 static int uv_take(const pm4_uv_t *u, uint64_t name);
 // io thread: the target of a look, whole at the end of its frame, goes to the canvas check behind every other candidate
 static uint64_t uv_name(const pm4_uv_t *u) { return UV_NAMEF(u->slot, u->d.num, u->d.fmt); }
+static mv_cand_t *uv_entry(const pm4_uv_t *u, uint32_t draws)
+{
+    const uint64_t name = uv_name(u);
+    int j = 0;
+    while (j < g_mvc_n && g_mvc[j].base != name) j++;
+    if (j == g_mvc_n) {
+        if (g_mvc_n < MV_NC) g_mvc_n++;
+        else { j = 0; for (int k = 1; k < MV_NC; k++) if (g_mvc[k].score < g_mvc[j].score) j = k; if (g_mvc[j].base == V.addr) return NULL; }
+        lg("VELFIND %010llx is the name of that target from here on: to the canvas check, %s every other candidate\n", (unsigned long long)name, u->d.num == 7u ? "in front of" : "behind");
+    }
+    mv_cand_t *c = &g_mvc[j];
+    memset(c, 0, sizeof(*c));
+    c->base = name; c->d = u->d; c->cap = u->d; c->w = u->w; c->h = u->h; c->draws = c->zdraws = c->wdraws = u->draws; c->fdraws = draws;
+    c->slots = 1u << u->slot; c->taa = UV_TAA; c->seen = 1; c->samp_ps = u->rd_ps; c->samp_cs = u->rd_cs;
+    c->score = mv_score(c);
+    return c;
+}
 static void uv_candidate(const pm4_uv_t *u, uint32_t draws)
 {
     const uint64_t name = uv_name(u);
@@ -210,24 +235,14 @@ static void uv_candidate(const pm4_uv_t *u, uint32_t draws)
     }
     if (uv_take(u, name)) return;   // proven before: at once
     if (__atomic_load_n(&g_mv_done, __ATOMIC_ACQUIRE) || g_scan_done || (g_mvw_gaveup && !g_mvw_retry_pend) || g_none_wait || __atomic_load_n(&V.id, __ATOMIC_ACQUIRE) || v4_dead(name)) return;
-    int j = 0;
-    while (j < g_mvc_n && g_mvc[j].base != name) j++;
-    if (j == g_mvc_n) {
-        if (g_mvc_n < MV_NC) g_mvc_n++;
-        else { j = 0; for (int k = 1; k < MV_NC; k++) if (g_mvc[k].score < g_mvc[j].score) j = k; if (g_mvc[j].base == V.addr) return; }
-        lg("VELFIND %010llx is the name of that target from here on: to the canvas check, %s every other candidate\n", (unsigned long long)name, u->d.num == 7u ? "in front of" : "behind");
-    }
-    mv_cand_t *c = &g_mvc[j];
-    memset(c, 0, sizeof(*c));
-    c->base = name; c->d = u->d; c->cap = u->d; c->w = u->w; c->h = u->h; c->draws = c->zdraws = c->wdraws = u->draws; c->fdraws = draws;
-    c->slots = 1u << u->slot; c->taa = UV_TAA; c->seen = 1; c->samp_ps = u->rd_ps; c->samp_cs = u->rd_cs;
-    c->score = mv_score(c);
+    if (!uv_entry(u, draws)) return;
     if (g_mvw_gaveup) {   // the others wait for 60 s of motion and one more round: this one does not
         g_mvw_gaveup = 0; g_mvw_lent = 1;
         lg("VELFIND %010llx: every other candidate has failed: it has the trial while they wait for their retry round\n", (unsigned long long)name);
     }
     if (!V.ok || u->d.num == 7u) mvfg_pick();   // a FLOAT one also in the place of what is in the check, which nothing has proven (V.id above)
 }
+static int fv_lift(const pm4_uv_t *u, uint32_t draws);   // gv.c: the target in the check or in use goes by its name from here on
 static const char *vf_kind(uint32_t k, char *o, size_t n)
 {
     if (k == ~0u) snprintf(o, n, "a DMA");
@@ -306,11 +321,22 @@ static const pm4_uv_t *fv_look(const pm4_frame_t *f, uint32_t seq)
         if (v->n >= 3u * FV_RING) v->n -= FV_RING;
         const uint32_t d = fv_distinct(v);
         if (!v->moves && fv_known(u)) { v->moves = 1; moved = 1; }
+        // the target in the check or in use, known by its address so far: a second later the search has followed it, and both say the same
+        const int mine = !v->moves && !u->by_draw && V.ok && !uv_is(V.addr) && V.addr == u->base;
+        int gone = 0;   // .. or a look has seen it there, and now it lies elsewhere: what is read at that address is something else
+        for (uint32_t i2 = 0; !v->moves && !u->by_draw && V.ok && !uv_is(V.addr) && V.addr != u->base && i2 < v->nall && i2 < FV_ALL; i2++) gone |= v->all[i2] == V.addr;
+        if (((mine && b == u->base) || gone) && fv_lift(u, f->draws)) {
+            v->moves = 1; moved = 1;
+            if (g_fv_trial == (int)(v - g_fv)) g_fv_trial = -1;
+        }
+        // one like it: the address in the check may be of a frame long gone, where no look will ever see it. The search tells within 20 frames whether this one moves
+        const int like = !v->moves && v->tries < 4u && V.ok && V.wide && !uv_is(V.addr) && !__atomic_load_n(&V.id, __ATOMIC_ACQUIRE) && V.d.fmt == u->d.fmt && V.d.num == 7u && V.d.pitch == u->d.pitch && V.w == u->w && V.h == u->h;
         const int was = v->moves;
         if (!v->moves && d >= FV_MOVES) v->moves = 1;
         if (v->moves && (!was || was == 2)) { fv_say(v, u, was ? "from frame to frame" : "from look to look"); v->moves = 1; moved = 1; }
-        if (!v->moves && d == 2u && !busy && g_fv_trial < 0 && fv_likely(u) && !g_search_shut) {
+        if (!v->moves && (d == 2u || mine || like) && !busy && g_fv_trial < 0 && fv_likely(u) && !g_search_shut) {
             g_fv_trial = (int)(v - g_fv); again = 1;
+            if (d != 2u && !mine) v->tries++;
             vf_key(u->slot, u->d.num, u->d.fmt, u->cb_pitch, u->cb_slice, 0u, 0u);
             g_vf.tn = g_vf.tmoved = 0; g_vf.tlast = 0;
         }
@@ -434,6 +460,7 @@ static void vf_look(const pm4_frame_t *f, uint32_t nlists, uint32_t seq, int who
     const int used = V.ok && uv_is(V.addr);
     for (uint32_t i = 0; i < f->nuv; i++) if (f->uv[i].d.num != 7u && !f->uv[i].sq && (!u || f->uv[i].draws > u->draws)) u = &f->uv[i];
     const pm4_uv_t *fl = whole && f->draws >= GVW_GAME_DRAWS ? fv_look(f, seq) : NULL;
+    if (whole && f->draws >= GVW_GAME_DRAWS && V.ok && V.addr == g_vf.soon_a) g_vf.soon++;
     if (whole && f->draws >= GVW_GAME_DRAWS) { zv_look(f, seq, fl || used); if (g_fv_after) g_fv_after--; }
     static uint64_t counted;
     const uint64_t at = sceKernelGetProcessTime();
@@ -505,7 +532,12 @@ static uint32_t vf_io(uint64_t now)
     if (used) return VF_WATCH;
     if (g_search_shut) return 0u;   // search_mark.h: not one walk for the vectors in this start
     if (uv_record() && g_mvfg && g_gvwide_fg && !g_scan_only && !g_scan_done && !__atomic_load_n(&V.id, __ATOMIC_ACQUIRE)) return g_vf.looks < VF_LOOKS ? VF_LOOK : VF_WATCH;   // uv_take
+    if (g_fv_trial >= 0) return 700000u;
     if (g_fv_again || g_zv.trial) return 1000000u;   // a trial of the search is on
+    if (V.ok && V.wide && !V.pinned && V.d.num == 7u && g_mvfg && !g_scan_only && !g_scan_done) {   // known by an address: has it a name?
+        if (g_vf.soon_a != V.addr) { g_vf.soon_a = V.addr; g_vf.soon = 0; }
+        if (g_vf.soon < VF_SOON) return g_vf.soon ? 1000000u : 200000u;
+    }
     if (V.ok && V.wide && !V.d.depth && V.d.num == 7u && __atomic_load_n(&V.id, __ATOMIC_ACQUIRE) && g_mvfg && !g_scan_only && !g_scan_done) {   // proven, but at one address: does it stay there?
         const uint32_t g = __atomic_load_n(&V.gen, __ATOMIC_ACQUIRE);
         if (g != g_fv_gen) { g_fv_gen = g; g_fv_after = FV_AFTER; }

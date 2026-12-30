@@ -167,7 +167,7 @@ static void flook(uint64_t vel, uint64_t dep, uint32_t slot, uint32_t fmt, uint6
     g_lf.draws = 2200;
     for (int i = 0; i < 2; i++) if (i ? second : vel) {
         pm4_uv_t *u = &g_lf.uv[g_lf.nuv++]; g_lf.nuvf++;
-        u->base = i ? second : vel; u->size = (uint64_t)PITCH * ROWS * 4u; u->d.fmt = fmt; u->d.num = 7; u->d.pitch = PITCH; u->d.alloc_h = ROWS; u->d.tile = 14; u->w = 1742; u->h = 980;
+        u->base = i ? second : vel; u->size = (uint64_t)PITCH * ROWS * 4u; u->d.fmt = fmt; u->d.num = 7; u->d.pitch = PITCH; u->d.alloc_h = ROWS; u->d.tile = 0; u->w = 1742; u->h = 980;   // as Row() makes the scanner's
         u->slot = slot; u->ncol = 4; u->cb_pitch = PITCH / 8u - 1u; u->cb_slice = PITCH * ROWS / 64u - 1u; u->draws = 142; u->last = 900;
     }
     if (dep) {
@@ -178,7 +178,7 @@ static void flook(uint64_t vel, uint64_t dep, uint32_t slot, uint32_t fmt, uint6
     vf_look(&g_lf, 2, g_vf.seq, 1);
     (void)vf_io(g_now);
 }
-static void ffresh(void) { fresh("CUSA00001\n"); memset(g_fv, 0, sizeof(g_fv)); memset(g_fv_ev, 0, sizeof(g_fv_ev)); g_fv_trial = -1; g_fv_again = g_fv_after = 0; memset(&g_zv, 0, sizeof(g_zv)); g_uv_znow = NULL; }
+static void ffresh(void) { fresh("CUSA00001\n"); memset(g_gvf_ord, 0, sizeof(g_gvf_ord)); memset(g_fv, 0, sizeof(g_fv)); memset(g_fv_ev, 0, sizeof(g_fv_ev)); g_fv_trial = -1; g_fv_again = g_fv_after = 0; memset(&g_zv, 0, sizeof(g_zv)); g_uv_znow = NULL; }
 static int in_mvc(uint64_t a) { for (int k = 0; k < g_mvc_n; k++) if (g_mvc[k].base == a) return 1; return 0; }
 // one frame of the shadow check: 64 cells with a motion of their own around a camera's, dec of the raw value = that motion, or raw that has nothing to do with it
 static float g_st[GVF_STATS_FLOATS], g_mot[64][2];
@@ -216,29 +216,97 @@ static void half_size(void)
     g_taa_boost = 1;
     mvfg_pick();
 }
+// the first search as it goes: 30 frames a second, a look whenever vf_io asks for one, the check of the canvas on the address and the decode it is given. dx, dy: what the
+// raw values are shares of; moves: the target lies elsewhere in every frame of the play. Returns the frames of play until the trust
+static uint64_t g_look_at; static uint32_t g_bad_run; static float g_dx = 1920.f, g_dy = 1080.f;
+static void sim_frame(uint64_t base, uint32_t fmt, int play)
+{
+    uint64_t a = 0; uint32_t t[8], b, g; float s;
+    flists(base, 0, 3, fmt, 40);
+    const int got = gv_mvfg_target(t, &a, &b, &g, &s);
+    if (got && play) {
+        const int there = a == base && g_dx != 0.f;            // 0: normals, or light, whatever the address
+        motion(there ? RIGHT : FOREIGN, 0);
+        if (there) for (int j = 0; j < 64; j++) { g_st[GVF_B1 + 4 * j + 2] *= 1920.f / g_dx; g_st[GVF_B1 + 4 * j + 3] *= 1080.f / g_dy; }
+        const float ex = V.dec.ax / g_dx - 1.f, ey = V.dec.ay / g_dy - 1.f;
+        const int good = there && ex < .3f && ex > -.3f && ey < .3f && ey > -.3f;
+        (void)gv_mvfg_trusted(g);
+        if (good) { gv_mvfg_good(); g_bad_run = 0; } else { gv_mvfg_bad(); g_bad_run++; }
+        if (!gv_mvfg_trusted(g)) gv_mvfg_fit(g_st, g);
+        gvf_tick();
+        if (g_bad_run >= 15u) { g_bad_run = 0; g_mv_why = 1u | 0x8000u | 600u << 16; gv_mvfg_invalid_gen(g); gv_io_tick(); g_scan_state = 0; }
+    }
+    gv_frame_end();
+    g_now += 33333u;
+    const uint32_t every = vf_io(g_now);
+    if (every && g_now - g_look_at >= every) { g_look_at = g_now; const uint64_t was = g_now; flook(base, 0, 3, fmt, 0); g_now = was; }
+}
+static int first_search(uint32_t fmt, int menu, int moves, float dx, float dy)
+{
+    ffresh(); scene(0); memset(&g_gvf, 0, sizeof(g_gvf)); g_gvf_addr = 0; g_gvf_box.full = 0; g_gvf_bk = 0; g_gvf_bk_gen = ~0u; g_look_at = g_now; g_bad_run = 0; g_dx = dx; g_dy = dy; g_heavy = 1;
+    mv_cand_t *c = &g_mvc[g_mvc_n++]; memset(c, 0, sizeof(*c));      // what the scanner took it for in the menu, or in the first frame of the play
+    c->base = VA; c->d.fmt = fmt; c->d.num = 7; c->d.pitch = PITCH; c->d.alloc_h = ROWS; c->cap = c->d; c->w = 1742; c->h = 980; c->draws = c->zdraws = c->wdraws = 22; c->fdraws = 900; c->slots = 8; c->score = 40;
+    c->taa = fmt == 12u ? V4_TAA : 0; c->flags = PM4RT_SAMPLED; c->samp_ps = 1; if (fmt == 5u) c->score = 100;
+    if (fmt == 12u) { pm4_rt_t r; memset(&r, 0, sizeof(r)); r.d.fmt = 12; r.d.num = 7; r.d.pitch = PITCH; r.d.alloc_h = ROWS; r.slot_mask = 0x00Bu; fv_evid(&r); }
+    mvfg_pick(); ASSERT(V.ok && V.addr == VA);
+    for (int i = 0; i < menu; i++) sim_frame(VA, fmt, 0);
+    for (int i = 0; i < 3000; i++) { if (V.ok && gv_mvfg_trusted(V.gen) && uv_is(V.addr)) return i; sim_frame(moves ? VA + (uint64_t)(i % 7 + 1) * 0x200000u : VA, fmt, 1); }
+    return -1;
+}
 int main(int argc, char **argv)
 {
     uint64_t a; uint32_t t[8]; float d[4];
     static char keep[1024], first[1024];
     snprintf(g_bb_dir, sizeof(g_bb_dir), "%s", argv[1]);
-    // it lies still: nothing changes. A new level puts it somewhere else once: a trial of 40 frames, and nothing changes
-    ffresh(); scene(1); ASSERT(V.ok && V.addr == VA && !uv_is(V.addr));
+    // it lies still, tried by its address: a second after the first look the search has found it there too, and it goes by its name. Same memory, same decode
+    #define FRAMES_AT(v, n) do { for (int i_ = 0; i_ < (n); i_++) { flists(v, 0, 0, 5, 40); gv_frame_end(); } } while (0)
+    #define IS_NAME (V.ok && V.addr == NM && V.wide && V.weak)
+    ffresh(); scene(1); ASSERT(V.ok && V.addr == VA && !uv_is(V.addr) && strcmp(V.dec.name, "uv"));
     uint32_t gen = V.gen;
-    for (int i = 0; i < 12; i++) flook(VA, 0, 0, 5, 0);
-    ASSERT(V.ok && V.gen == gen && !g_vf.on && g_mvc_n == 1 && g_fv_trial < 0 && !log_seen("VELF"));
-    flook(VA + 0x1000000u, 0, 0, 5, 0); ASSERT(g_fv_trial >= 0 && g_vf.on && vf_io(g_now) == 1000000u);
-    for (int i = 0; i < 45; i++) { flists(VA + 0x1000000u, 0, 0, 5, 40); gv_frame_end(); }
-    for (int i = 0; i < 8; i++) flook(VA + 0x1000000u, 0, 0, 5, 0);
-    ASSERT(g_fv_trial < 0 && !g_vf.on && V.ok && V.gen == gen && V.addr == VA && !log_seen("MOVES"));
-    // proven at that address by the canvas, and it stays there: four more looks, no more
-    for (int i = 0; i < 40; i++) { (void)gv_mvfg_trusted(V.gen); gv_mvfg_good(); }
-    ASSERT(gv_mvfg_trusted(V.gen) && V.id); gen = V.gen;
-    int n = 0; for (; n < 20 && vf_io(g_now) == 5000000u; n++) flook(VA + 0x1000000u, 0, 0, 5, 0);
-    ASSERT(n == 4 && V.gen == gen && V.addr == VA);
+    flook(VA, 0, 0, 5, 0); ASSERT(V.addr == VA && V.gen == gen && g_fv_trial >= 0 && g_vf.on && vf_io(g_now) == 700000u);
+    flook(VA, 0, 0, 5, 0); ASSERT(V.addr == VA);                                  // the search has not said anything yet
+    FRAMES_AT(VA, 5); flook(VA, 0, 0, 5, 0); ASSERT(IS_NAME && V.gen == gen && !strcmp(V.dec.name, "px*s") && !in_mvc(VA) && in_mvc(NM) && !log_seen("MOVES"));
+    flists(VA, 0, 0, 5, 40); ASSERT(target(&a, t, d) && a == VA); gv_frame_end(); scene(1); scene(1); ASSERT(IS_NAME && !in_mvc(VA) && V.gen == gen);
+    FAIL_ONE(); ASSERT(IS_NAME && !strcmp(V.dec.name, "uv"));                      // and behind that one the shares of the picture
+    // proven at the address before the name was known: the proof, the decode, the generation and the record go along, no frame without it
+    ffresh(); scene(1); goods(); for (int i = 0; i < 40; i++) { (void)gv_mvfg_trusted(V.gen); gv_mvfg_good(); } idle();
+    ASSERT(gv_mvfg_trusted(V.gen) && V.id && V.addr == VA && has(GMAIN, "mv 0a08000000 fmt 5")); gen = V.gen;
+    { const gvw_dec_t was = V.dec; int got0 = 0;
+      flook(VA, 0, 0, 5, 0); for (int i = 0; i < 6; i++) { flists(VA, 0, 0, 5, 40); got0 += target(&a, t, d) && a == VA; gv_frame_end(); }
+      flook(VA, 0, 0, 5, 0); ASSERT(IS_NAME && V.gen == gen && gv_mvfg_trusted(gen) && V.id && !memcmp(&V.dec, &was, sizeof(was)) && g_vf.fix == VA && has(GMAIN, "mv e0000007000 fmt 5") && !has(GMAIN, "0a08000000 fmt 5"));
+      for (int i = 0; i < 20; i++) { flists(VA, 0, 0, 5, 1000); g_clock_step_per_pkt = i % 5 == 3 ? 600 : 0; got0 += target(&a, t, d) && a == VA; g_clock_step_per_pkt = 0; gv_frame_end(); if (i % 7 == 6) scene(1); }
+      ASSERT(got0 == 26 && g_vf.late >= 4u && IS_NAME && V.gen == gen);
+      // the play begins and it moves: the proof goes on, at the address of each frame, and there is no old one any more
+      for (int i = 1; i < 60; i++) { const uint64_t at = VA + (uint64_t)(i % 3 + 1) * 0x200000u; flists(at, 0, 0, 5, 40); ASSERT(target(&a, t, d) && a == at); (void)gv_mvfg_trusted(V.gen); gv_mvfg_good(); gv_frame_end(); if (i % 20 == 0) { flook(at, 0, 0, 5, 0); idle(); } }
+      ASSERT(IS_NAME && V.gen == gen && gv_mvfg_trusted(gen) && !g_vf.fix && !V.lost);
+      flists(VA, 0, 0, 5, 1000); g_clock_step_per_pkt = 600; ASSERT(!target(&a, t, d)); g_clock_step_per_pkt = 0; gv_frame_end(); }
+    // the next start of a record that still has the address: seeded there, lifted with its decode, nothing is searched
+    { snprintf(first, sizeof(first), "%s", text_of(GMAIN)); snprintf(keep, sizeof(keep), "%s", first); memcpy(strstr(keep, "mv e0000007000"), "mv 0a08000000", 13);
+      memmove(strstr(keep, "mv 0a08000000") + 13, strstr(keep, "mv 0a08000000") + 14, strlen(strstr(keep, "mv 0a08000000") + 14) + 1u);
+      strcpy(g_keep_p[0], GMAIN); strcpy(g_keep_t[0], keep); ffresh(); memset(g_keep_p, 0, sizeof(g_keep_p)); idle(); ASSERT(V.ok && V.seeded == 1 && V.addr == VA); gen = V.gen;
+      const gvw_dec_t was = V.dec; flook(VA, 0, 0, 5, 0); FRAMES_AT(VA, 5); flook(VA, 0, 0, 5, 0);
+      ASSERT(IS_NAME && V.gen == gen && V.seeded == 1 && gv_mvfg_known(gen) && V.dec.ax == was.ax && V.dec.ay == was.ay && has(GMAIN, "mv e0000007000 fmt 5") && !GC.fails); }
+    // a look has seen it there and the next one sees it elsewhere: the address is stale at once, also when it was proven there. Its decode is the first one of the name
+    ffresh(); scene(1); for (int i = 0; i < 3; i++) FAIL_ONE(); ASSERT(V.addr == VA && V.hyp == 3); { const gvw_dec_t was = V.dec;
+      goods(); for (int i = 0; i < 40; i++) { (void)gv_mvfg_trusted(V.gen); gv_mvfg_good(); } idle(); ASSERT(V.id && gv_mvfg_trusted(V.gen)); gen = V.gen;
+      flook(VA, 0, 0, 5, 0); flook(VA + 0x200000u, 0, 0, 5, 0); ASSERT(IS_NAME && V.gen != gen && !gv_mvfg_trusted(V.gen) && V.dec.ax == was.ax && V.dec.ay == was.ay && !in_mvc(VA)); }
+    // two of its key in a frame, or the search finds another one than the looks: the address stays the way
+    ffresh(); scene(1); gen = V.gen; for (int i = 0; i < 4; i++) { FRAMES_AT(VA, 5); flook(VA, 0, 0, 5, VA + 0x3000000u); } ASSERT(V.ok && V.addr == VA && V.gen == gen);
+    ffresh(); scene(1); gen = V.gen; for (int i = 0; i < 6; i++) { FRAMES_AT(VA + 0x3000000u, 5); flook(VA, 0, 0, 5, 0); } ASSERT(V.ok && V.addr == VA && V.gen == gen);
+    // a target of another size, or overwritten behind its last draw, is not that one
+    ffresh(); scene(1); g_mvc[0].w = g_mvc[0].h = 0; V.w = 871; gen = V.gen; for (int i = 0; i < 4; i++) { FRAMES_AT(VA, 5); flook(VA, 0, 0, 5, 0); } ASSERT(V.addr != NM || V.gen != gen);
+    // CUSA10249 at 120 Hz: taken by its address in the menu, 45 s of old addresses in the play and two proofs that did not last. And without a menu, lying still, and the
+    // shares of the height that only the fit knows (CUSA13801, CUSA18723)
+    for (int fmt = 5; fmt <= 12; fmt += 7) for (int menu = 0; menu <= 900; menu += 300) for (int mv = 0; mv < 2; mv++) for (int h = 0; h < 2; h++) {
+        const int n = first_search((uint32_t)fmt, menu, mv, h ? -1080.f : 1920.f, h ? -1080.f : 1080.f);
+        printf("first search: %s, %2d s of menu, %s, %s: trusted by its name %d frames into the play, '%s'\n", fmt == 5 ? "16_16" : "16_16_16_16", menu / 30, mv ? "moves" : "lies still", h ? "height" : "uv", n, V.dec.name);
+        ASSERT(n > 0 && n <= (menu ? 45 : 100) && !strcmp(V.dec.name, h ? "-h" : "uv"));
+    }
+    for (int mv = 0; mv < 2; mv++) { const int n = first_search(5u, 300, mv, 0.f, 0.f); ASSERT(n < 0 && !has(GMAIN, "mv e0000")); }   // a colour target that holds something else gets a name, and no proof
     // three places in three looks: by its name, 'uv' first. What was known by an address is out and no scan brings it back
     ffresh(); scene(1); ASSERT(V.addr == VA && !strstr(V.dec.name, "uv"));
     flook(VA, 0, 0, 5, 0); flook(VA + 0x200000u, 0, 0, 5, 0); flook(VA + 0x400000u, 0, 0, 5, 0);
-    ASSERT(V.ok && V.addr == NM && V.wide && V.weak && !strcmp(V.dec.name, "uv") && !in_mvc(VA) && log_seen("MOVES"));
+    ASSERT(V.ok && V.addr == NM && V.wide && V.weak && !strcmp(V.dec.name, "uv") && !in_mvc(VA) && log_seen("by its name from here on"));
     scene(1); scene(1); ASSERT(V.addr == NM && !in_mvc(VA));
     ASSERT(!target(&a, t, d));
     // the address of the frame at hand, the pass wanders through the list, and once jumps far away
@@ -254,7 +322,7 @@ int main(int argc, char **argv)
     // every decode in shares of the picture stands in front of every one in pixels
     { int px = 0; char seen[300] = ""; for (int k = 0; k < 40 && V.ok && V.addr == NM; k++) { strcat(seen, " "); strcat(seen, V.dec.name); if (strstr(V.dec.name, "px")) px = 1; else ASSERT(!px); FAIL_ONE(); } printf("decodes:%s\n", seen); ASSERT(px); }
     // two places in turn, frame by frame: the looks alone would never say it
-    ffresh(); scene(1); flook(VA, 0, 0, 5, 0); flook(VA + 0x200000u, 0, 0, 5, 0); ASSERT(g_fv_trial >= 0 && V.addr == VA);
+    ffresh(); scene(0); flook(VA, 0, 0, 5, 0); flook(VA + 0x200000u, 0, 0, 5, 0); ASSERT(g_fv_trial >= 0 && !V.ok);
     for (int i = 0; i < 45; i++) { flists(VA + (i & 1 ? 0x200000u : 0u), 0, 0, 5, 40); gv_frame_end(); }
     flook(VA, 0, 0, 5, 0); ASSERT(V.addr == NM && !in_mvc(VA));
     // proven, stored by its name, there at once in the next start
@@ -263,16 +331,16 @@ int main(int argc, char **argv)
     snprintf(first, sizeof(first), "%s", text_of(GMAIN));
     strcpy(g_keep_p[0], GMAIN); strcpy(g_keep_t[0], first); ffresh(); memset(g_keep_p, 0, sizeof(g_keep_p)); idle(); (void)vf_io(g_now);
     ASSERT(V.ok && V.seeded && V.addr == NM && g_vf.on); flists(VA + 0x600000u, 0, 0, 5, 40); ASSERT(target(&a, t, d) && a == VA + 0x600000u); gv_frame_end();
-    // the record holds it by an address, as older ones do: out with the third look, in the file too
+    // the record holds it by an address, as older ones do: by its name with the second look, in the file too
     snprintf(keep, sizeof(keep), "%s", first); memcpy(strstr(keep, "mv e0000007000"), "mv 0a08000000", 13);
     memmove(strstr(keep, "mv 0a08000000") + 13, strstr(keep, "mv 0a08000000") + 14, strlen(strstr(keep, "mv 0a08000000") + 14) + 1u);
     strcpy(g_keep_p[0], GMAIN); strcpy(g_keep_t[0], keep); ffresh(); memset(g_keep_p, 0, sizeof(g_keep_p)); idle();
     ASSERT(V.ok && V.seeded && V.addr == VA);
     flook(VA, 0, 0, 5, 0); flook(VA + 0x200000u, 0, 0, 5, 0); flook(VA + 0x400000u, 0, 0, 5, 0);
-    ASSERT(V.ok && V.addr == NM && !GC.v.ok && log_seen("is a target that moves: out") && !has(GMAIN, "0a08000000 fmt 5"));
+    ASSERT(V.ok && V.addr == NM && V.seeded && GC.v.ok && GC.v.addr == NM && has(GMAIN, "mv e0000007000 fmt 5") && !has(GMAIN, "0a08000000 fmt 5"));
     // proven at an address although it moves (the memory held the right picture for a while): the looks behind it say so
     ffresh(); scene(1); for (int i = 0; i < 40; i++) { (void)gv_mvfg_trusted(V.gen); gv_mvfg_good(); } ASSERT(V.id && V.addr == VA);
-    ASSERT(vf_io(g_now) == 5000000u); flook(VA, 0, 0, 5, 0); flook(VA + 0x200000u, 0, 0, 5, 0); flook(VA + 0x400000u, 0, 0, 5, 0);
+    ASSERT(vf_io(g_now) == 200000u); flook(VA, 0, 0, 5, 0); flook(VA + 0x200000u, 0, 0, 5, 0); flook(VA + 0x400000u, 0, 0, 5, 0);
     ASSERT(V.addr == NM && !gv_mvfg_trusted(V.gen));
     // four channels are colour until the pass detector has named one of that slot
     ffresh(); scene(0); for (int i = 0; i < 5; i++) flook(VA + (uint64_t)i * 0x200000u, 0, 3, 12, 0); ASSERT(!V.ok && !g_mvc_n);
@@ -365,6 +433,13 @@ GV_BROKEN = [
     ("velfind.h", "looks do not count", "if (!v->moves && d >= FV_MOVES) v->moves = 1;", ""),
     ("velfind.h", "two of a kind are taken", "if (two || v->other >= 2u) {", "if (0) {"),
     ("velfind.h", "any four channels", "    if (u->d.fmt == 5u) return 1;", "    return 1;"),
+    ("velfind.h", "what lies still has no name", "if (((mine && b == u->base) || gone) && fv_lift(u, f->draws)) {", "if (0) {"),
+    ("velfind.h", "named without the word of the search", "((mine && b == u->base) || gone)", "(mine || gone)"),
+    ("velfind.h", "no address when the time is up", "? g_vf.fix : g_vf.now;", "? 0u : g_vf.now;"),
+    ("velfind.h", "the old address when it has moved", "    if (hit && hit != g_vf.fix) g_vf.fix = 0;\n", ""),
+    ("gv.c", "the proof is thrown away", "    const int here = old == u->base, id", "    const int here = 0, id"),
+    ("gv.c", "a stale proof is kept", "    const int here = old == u->base, id", "    const int here = 1, id"),
+    ("gv.c", "the record keeps the address", "        GC.v.addr = name; GC.v.alloch", "        GC.v.alloch"),
     ("gv.c", "scans bring the address back", "|| fv_fixed(r->base, &r->d, r->flags & PM4RT_TSONLY ? 0u : r->slot_mask)) continue;", ") continue;"),
     ("gv.c", "a score comes first", "if (u >= 0 && !named && (b < 0", "if (u >= 0 && (b < 0"),
     ("velfind.h", "it waits for the trial of another", "if (!V.ok || u->d.num == 7u) mvfg_pick();", "if (!V.ok) mvfg_pick();"),

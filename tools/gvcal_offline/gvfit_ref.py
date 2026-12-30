@@ -28,7 +28,8 @@ def hyps(num, W=1920.0, H=1080.0):
     if num == 7:
         h += [('px', 1, 1, 0, 0, 1), ('uv', W, H, 0, 0, 1), ('-px', -1, -1, 0, 0, 1), ('-uv', -W, -H, 0, 0, 1),
               ('-ndc', -.5 * W, -.5 * H, 0, 0, 1), ('+ndc', .5 * W, -.5 * H, 0, 0, 1),
-              ('px*2', 2, 2, 0, 0, 0), ('-px*2', -2, -2, 0, 0, 0), ('px/2', .5, .5, 0, 0, 0), ('-px/2', -.5, -.5, 0, 0, 0)]
+              ('px*2', 2, 2, 0, 0, 0), ('-px*2', -2, -2, 0, 0, 0), ('px/2', .5, .5, 0, 0, 0), ('-px/2', -.5, -.5, 0, 0, 0),
+              ('h', H, H, 0, 0, 0), ('-h', -H, -H, 0, 0, 0)]
     elif num == 1:
         h += [('uv', W, H, 0, 0, 1), ('-uv', -W, -H, 0, 0, 1), ('ndc', .5 * W, -.5 * H, 0, 0, 1),
               ('-ndc', -.5 * W, -.5 * H, 0, 0, 1)]
@@ -151,6 +152,10 @@ class GvFit:
                 return None
             return ('fit', fx[0], fy[0], fx[1], fy[1])
         # y not determined: only a unique x match
+        if len(mx) > 1 and fx[2] >= .95:
+            near = sorted((abs(fx[0] / h[1] - 1), k) for k, h in enumerate(mx))
+            if near[0][0] <= .04 and near[1][0] >= .08 and ok(mx[near[0][1]]):
+                return mx[near[0][1]][:5]
         if len(mx) == 1 and ok(mx[0]):
             return mx[0][:5]
         return None

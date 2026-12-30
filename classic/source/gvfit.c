@@ -23,6 +23,8 @@
 #define GVF_BACK_TOL  .08f
 #define GVF_AG_PTS    250u     // gvfit_against: a whole ring of frames and so many points (gv.c GVF_NONE_PTS, GVF_NONE_R2)
 #define GVF_AG_NONE   .05f
+#define GVF_NEAR      .04f     // y not determined, more than one x: the one so near, when the next is twice as far
+#define GVF_NEAR_R2   .95f
 // a free 'fit' decode (fitted numbers when no named decode is near): off. Its intercept b shifts every pixel, a scale
 // error passes the 0.75 canvas check, and a trusted one goes to gvcache (review R-GC1); only the named decodes snap
 #ifndef GVF_FREE_FIT
@@ -52,6 +54,14 @@ static void dec_set(gvw_dec_t *d, float ax, float ay, float bx, float by, const 
     memcpy(d->name, name, n);
 }
 
+// Shares of the picture's HEIGHT on both axes: CUSA13801 and CUSA18723 (one engine; -1070 and -1060 with R2 0.99 in every log). The walk has no such decode and
+// proved '-ndc' there, 11 % short in x and half as long in y. Known to the fit alone, so no walk is longer for it
+static void add_height(gvfit_t *f, uint32_t num, uint32_t dw, uint32_t dh)
+{
+    if (num != 7u || dw == dh) return;
+    for (int s = 1; s >= -1 && f->nh < GVF_NH; s -= 2) { dec_set(&f->h[f->nh], (float)s * (float)dh, (float)s * (float)dh, 0.f, 0.f, s > 0 ? "h" : "-h"); f->listed[f->nh++] = 0; }
+}
+
 void gvfit_init(gvfit_t *f, uint32_t num, uint32_t dw, uint32_t dh)
 {
     memset(f, 0, sizeof(*f));
@@ -63,6 +73,7 @@ void gvfit_init(gvfit_t *f, uint32_t num, uint32_t dw, uint32_t dh)
         static const struct { float k; const char *name; } sc[4] = { { 2.f, "px*2" }, { -2.f, "-px*2" }, { .5f, "px/2" }, { -.5f, "-px/2" } };
         for (int i = 0; i < 4 && f->nh < GVF_NH; i++) { dec_set(&f->h[f->nh], sc[i].k, sc[i].k, 0.f, 0.f, sc[i].name); f->listed[f->nh++] = 0; }
     }
+    add_height(f, num, dw, dh);
 }
 
 void gvfit_init_sz(gvfit_t *f, uint32_t fmt, uint32_t num, uint32_t tw, uint32_t th, uint32_t dw, uint32_t dh)
@@ -82,6 +93,7 @@ void gvfit_init_sz(gvfit_t *f, uint32_t fmt, uint32_t num, uint32_t tw, uint32_t
             if (!dup) { f->h[f->nh] = d; f->listed[f->nh++] = 0; }
         }
     }
+    add_height(f, num, dw, dh);
 }
 
 uint32_t gvfit_usable(const float *st, uint64_t *mask)
@@ -252,6 +264,15 @@ static int evaluate(gvfit_t *f)
 #else
         return -1;   // no named decode near: the walk goes on (a free 'fit' is off, review R-GC1)
 #endif
+    }
+    if (nmx > 1 && f->r2[0] >= GVF_NEAR_R2) {   // half of the width and the height are 12 % apart: a good line tells them
+        int n0 = -1;
+        float d0 = 9.f, d1 = 9.f;
+        for (int k = 0; k < nmx; k++) {
+            const float q = fabs_(f->a[0] / f->h[mx[k]].ax - 1.0f);
+            if (q < d0) { d1 = d0; d0 = q; n0 = mx[k]; } else if (q < d1) d1 = q;
+        }
+        if (d0 <= GVF_NEAR && d1 >= 2.0f * GVF_NEAR && GVF_OK(n0)) return n0;
     }
     return nmx == 1 && GVF_OK(mx[0]) ? mx[0] : -1;   // y not determined: only a unique x match
 #undef GVF_OK

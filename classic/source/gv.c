@@ -783,10 +783,10 @@ static struct {
 #define FV_RING  6u              // looks
 #define FV_ALL   16u             // the last addresses a look has seen it at
 #define FV_MOVES 3u              // addresses in them
-#define FV_TRIAL 40u             // frames of the search, and so many of them at another address than the frame before
+#define FV_TRIAL 20u             // frames of the search, and so many of them at another address than the frame before
 #define FV_TRIAL_MOVED 8u
 #define FV_AFTER 4u              // looks behind a FLOAT target the canvas has just proven: is it one that moves?
-typedef struct { uint64_t name, base[FV_RING], all[FV_ALL]; uint32_t pitch, rows, n, other, nall; int out, moves; } fv_t;   // out: two of them in a frame, or the search finds another one
+typedef struct { uint64_t name, base[FV_RING], all[FV_ALL]; uint32_t pitch, rows, n, other, nall, tries; int out, moves; } fv_t;   // out: two of them in a frame, or the search finds another one
 static fv_t g_fv[FV_N];
 static struct { uint32_t slots, fmt, pitch, rows; } g_fv_ev[4]; static uint32_t g_fv_nev;   // what the scanner's pass detector took for a four-channel velocity
 static void fv_evid(const pm4_rt_t *r)   // gv.c v4_scan
@@ -6449,6 +6449,72 @@ static int uv_take(const pm4_uv_t *u, uint64_t name)
     return V.ok;
 }
 // ---- gvcache end
+// velfind.h: the target in the check or in use lies where a look has seen colour slot k of a depth pass, and the search of the lists finds it there: its name
+// takes the place of the address. All that is known of it stays, with the decode in the check and the proof, and no frame is lost. here = 0: a look has seen it at that
+// address and now it lies elsewhere. Then it is judged anew, a decode that was proven or named by the fit first. The record goes along. 1: done
+#if GV_FIT
+static void fv_dec_first(uint64_t name, const gvw_dec_t *d)   // gvf_hyps puts it in front of the list
+{
+    int j = gvf_ord_find(name);
+    for (int i = 0; i < MVW_N && j < 0; i++) if (!g_gvf_ord[i].n) j = i;
+    if (j < 0) return;
+    g_gvf_ord[j].base = name; g_gvf_ord[j].n = 1; g_gvf_ord[j].at[0] = 0; g_gvf_ord[j].dec[0] = *d;
+}
+#endif
+static int fv_lift(const pm4_uv_t *u, uint32_t draws)
+{
+    const uint64_t old = V.addr, name = uv_name(u);
+    const uint32_t gen = __atomic_load_n(&V.gen, __ATOMIC_ACQUIRE);
+    if (!g_gvwide_fg || !V.ok || !V.wide || V.pinned || V.d.depth || V.d.num != 7u || V.d.fmt != u->d.fmt || V.d.pitch != u->d.pitch || V.d.tile != u->d.tile ||
+        V.w != u->w || V.h != u->h || draws < GVW_GAME_DRAWS || v4_dead(name)) return 0;
+    const int here = old == u->base, id = __atomic_load_n(&V.id, __ATOMIC_ACQUIRE);
+    int first = V.seeded || id;   // its decode is tried first
+#if GV_FIT
+    first |= __atomic_load_n(&g_gvf_bk_gen, __ATOMIC_ACQUIRE) == gen && g_gvf_bk;
+#endif
+    if (!here && !g_mvsearch) return 0;
+    lg("VELFLOAT %010llx: colour %u, %s FLOAT %ux%u, known as %010llx, lies at %010llx%s: by its name from here on, decode '%s'%s\n", (unsigned long long)name, u->slot,
+       VEL_FMT(u->d.fmt), u->w, u->h, (unsigned long long)old, (unsigned long long)u->base, here ? ", where the search finds it too" : " now", V.dec.name,
+       here ? " and all that is known of it stay" : first ? " first" : " was only tried so far");
+    gvw_note("NAME %010llx was %010llx, '%s'%s\n", (unsigned long long)name, (unsigned long long)old, V.dec.name, here ? " kept" : first ? " first" : "");
+    for (int k = g_mvc_n - 1; k >= 0; k--) if (g_mvc[k].base == old) {
+        for (g_mvc_n--; k < g_mvc_n; k++) g_mvc[k] = g_mvc[k + 1];
+        break;
+    }
+    if (GC.v.ok && GC.v.addr == old && GC.v.fmt == u->d.fmt && GC.v.num == 7u && GC.v.pitch == u->d.pitch && GC.v.dec) {
+        GC.v.addr = name; GC.v.alloch = u->d.alloc_h; GC.v.weak = 1;
+        if (GC.file) gvc_store("by its name");
+    }
+    const gvw_dec_t dec = V.dec;
+    if (!here) {
+        mvw_reset_cand(old);
+        mvw_set_hyp(name, 0);
+#if GV_FIT
+        if (first) fv_dec_first(name, &dec);
+#endif
+        if (g_vn_trust_addr == old) g_vn_trust_addr = 0;
+        __atomic_store_n(&V.id, 0, __ATOMIC_RELEASE); V.seeded = 0;
+        __atomic_add_fetch(&V.gen, 1u, __ATOMIC_ACQ_REL);
+        __atomic_store_n(&V.ok, 0, __ATOMIC_RELEASE);
+        __atomic_add_fetch(&V.gen, 1u, __ATOMIC_ACQ_REL);
+        uv_candidate(u, draws);
+        return 1;
+    }
+    (void)uv_entry(u, draws);
+    mvw_set_hyp(name, 0);
+#if GV_FIT
+    if (g_gvf_addr == old) g_gvf_addr = name;
+    for (int i = 0; i < MVW_N; i++) if (g_gvf_ord[i].base == old) g_gvf_ord[i].n = 0;
+    fv_dec_first(name, &dec);
+#endif
+    for (uint32_t i = 0; i < g_sum_n; i++) if (g_sum[i].base == old) g_sum[i].base = name;
+    if (g_vn_trust_addr == old) g_vn_trust_addr = name;
+    // the generation stays, and with it the proof: whoever reads the address now or a moment ago is led to the same memory
+    V.hyp = 0; V.weak = 1; V.d.alloc_h = u->d.alloc_h;
+    __atomic_store_n(&V.addr, name, __ATOMIC_RELEASE);
+    g_vf.fix = old;
+    return 1;
+}
 // velfind.h: a FLOAT target moves. What the scanner took for it by an address, the target in the check or in use, and the record: all of it is out
 static void fv_drop_fixed(void)
 {
