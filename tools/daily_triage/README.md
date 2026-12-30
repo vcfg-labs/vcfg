@@ -5,12 +5,15 @@ the next beta, and answers the users. It runs on your own computer, on Windows o
 
 One run does this:
 
-1. **Collect.** Discord (all text and forum channels of the server that the bot can read), GitHub issues of the public repository, and new reports
-   from the server by SFTP.
-2. **Group.** Crashes are grouped by signal, thread, place in the module and Title ID (CUSAxxxxx).
-3. **Analyse.** `claude -p` reads the collected data and this repository. It writes only into the folder of the run.
-4. **Plan.** The next-beta plan is updated: new, still open, fixed.
-5. **Post.** A normal Python script checks every answer and posts it. Claude itself cannot post.
+1. **Collect.** Discord (all text and forum channels of the server that the bot can read) and GitHub issues of the
+   public repository. When there is nothing new, the run stops here: no reports, no analysis.
+2. **Pick reports.** A small model (`claude -p --model haiku`, no tools) reads the new messages. It names the games
+   with a crash, lag or other defect, as CUSA ids, and the log ids that users quote. The tool downloads by SFTP the
+   quoted logs and the 3 newest crash reports of each named game. Other reports stay on the server.
+3. **Group.** Crashes are grouped by signal, thread, place in the module and Title ID (CUSAxxxxx).
+4. **Analyse.** `claude -p` reads the collected data and this repository. It writes only into the folder of the run.
+5. **Plan.** The next-beta plan is updated: new, still open, fixed.
+6. **Post.** A normal Python script checks every answer and posts it. Claude itself cannot post.
 
 ## What it never does
 
@@ -130,7 +133,8 @@ The first line runs once a day, the second one every 3 hours. Use one of them; a
   hours, counted from 00:30.
 - Two runs never overlap: a run holds a lock file in the data folder, and a second one stops at once. The timers also
   do not start a task that is still running.
-- Every run calls `claude -p` with your subscription login and uses part of its usage limits. More runs use more.
+- Every run with new messages calls `claude -p` with your subscription login and uses part of its usage limits.
+  More runs use more.
 - `install --print` shows what would be installed and changes nothing.
 - The computer must be on and awake. When it was off or asleep at that time, the run starts later. Do not let it go to
   sleep during a run, which can take more than an hour.
@@ -208,11 +212,13 @@ The run folders hold chat texts and user logs. Do not share them and do not comm
 - A channel that the bot can read but cannot write in gets no answer: the reply is `skipped` in the report and is tried
   again only after new messages. Put such a channel in `DISCORD_EXCLUDE_CHANNEL_IDS` to save the work.
 
-A run reads server reports from the newest report time that the last finished run saw (the first run: the last
-`FIRST_RUN_DAYS` days), newest first, and downloads at most `MAX_REPORT_FILES` files and `MAX_REPORT_MB` megabytes.
-Logs quoted in a thread or issue always come first. A finished run saves that time and drops the older reports it left
-unread, so no report is read twice and no run works through an old backlog. A failed run saves nothing. All archives of a run together may unpack to 500 MB. A damaged file is named in the report and does
-not stop the run.
+A run downloads only the reports that the new messages need: first the logs quoted in a thread, channel or issue,
+then the 3 newest crash reports of each game that the first pass names (at most 10 games). It downloads at most
+`MAX_REPORT_FILES` files and `MAX_REPORT_MB` megabytes, and no file over `MAX_FILE_MB`. A run without new messages
+downloads nothing and does not call the analysis. When the first pass fails or gives a wrong answer, the tool uses
+only the log ids and CUSA ids that it finds in the text itself. A run lists only the server folders that changed. On
+the first run it leaves out folders older than `FIRST_RUN_DAYS` days. All archives of a run together may unpack to
+500 MB. A damaged file is named in the report and does not stop the run.
 
 The tool reads `.txt`, `.log` and `.zip` files attached to Discord messages. It does not read:
 

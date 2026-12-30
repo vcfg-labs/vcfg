@@ -13,7 +13,7 @@ from functools import cache
 from pathlib import Path
 
 import triage_logs
-from daily_triage import crashes, reports, unpack
+from daily_triage import analyse, crashes, reports, unpack
 from daily_triage.common import Deadline, Settings, TriageError, read_json, replace_file, write_json
 from daily_triage.unpack import Budget, NoRoom, NotWritten, UnsafeArchive
 from discord_intake import intake
@@ -312,6 +312,13 @@ def collect_issues(gh, settings: Settings, state: dict, people: People, log) -> 
     return shown, private, skipped
 
 
+def _from_people(item: dict) -> bool:
+    """Our own replies and other bots alone give the analysis nothing to answer."""
+    if "messages" in item:
+        return any(m["role"] not in ("our_bot", "bot") for m in item["messages"])
+    return not item["comments"] or item["comments"][-1]["role"] != "maintainer"
+
+
 def close_candidates(gh, now: datetime) -> list[int]:
     """Open issues with a waiting label and no activity for 14 days. The post step checks everything else."""
     found: set[int] = set()
@@ -361,16 +368,12 @@ def report_entry(check: Path, texts: list[Path], base: Path, *, ident: str, kind
         "parts": parts}
 
 
-def read_reports(files: list[reports.ReportFile], raw: Path, logs: Path, budget: Budget, sftp_state: dict,
-                 log) -> tuple[list[dict], list[dict], list[str]]:
-    """(entries, skipped, paths that are settled). One entry per report; every path is relative to input/.
-
-    A damaged file is settled: it would fail again. A file that this computer could not write waits for a few more
-    runs, and one without room in the budget waits as long as it takes.
-    """
+def read_reports(files: list[reports.ReportFile], raw: Path, logs: Path, budget: Budget,
+                 log) -> tuple[list[dict], list[dict]]:
+    """(entries, skipped). One entry per report; every path is relative to input/."""
     logs.mkdir(parents=True, exist_ok=True)
     _triage_data()  # a problem with our own files is not the fault of the first report
-    out, skipped, settled = [], [], []
+    out, skipped = [], []
     for f in files:
         source = raw / f.local_name
         try:
@@ -384,20 +387,17 @@ def read_reports(files: list[reports.ReportFile], raw: Path, logs: Path, budget:
             out.append(report_entry(check, texts, logs.parent, ident=f.id, kind=f.kind, time=f.stamp,
                                     folder_cusa=f.folder_cusa, version=f.version, console=f.console))
         except NoRoom:
-            skipped.append({"file": f.path, "reason": "the unpack limit of this run is reached, it waits"})
-            continue
+            skipped.append({"file": f.path, "reason": "the unpack limit of this run is reached"})
         except (NotWritten, OSError) as err:
             reason = str(err) if isinstance(err, NotWritten) else type(err).__name__
-            reports.postpone(sftp_state, f.path, f"could not be written or read on this computer ({reason})", skipped)
-            continue
+            skipped.append({"file": f.path, "reason": f"could not be written or read on this computer ({reason})"})
         except UnsafeArchive as err:
             skipped.append({"file": f.path, "reason": f"archive refused: {err}"})
         except Exception as err:  # noqa: BLE001 - one hostile file must not block all other reports
             skipped.append({"file": f.path, "reason": f"could not be read: {type(err).__name__}"})
-        settled.append(f.path)
     if skipped:
         log(f"reports: {len(skipped)} not read")
-    return out, skipped, settled
+    return out, skipped
 
 
 def summarise(entries: list[dict]) -> dict:
@@ -436,6 +436,15 @@ def restart_chat(state: dict, hours: int, now: datetime) -> None:
         chat[key] = {}
 
 
+def chat_text(threads: list[dict], channels: dict[str, dict], issues: list[dict], limit: int = 4000) -> str:
+    """The new messages for the first pass, at most `limit` characters of each thread, channel or issue."""
+    parts = [t["title"] + "\n" + "\n".join(m["text"] for m in t["messages"])[-limit:] for t in threads]
+    parts += ["\n".join(m["text"] for m in c["messages"])[-limit:] for c in channels.values()]
+    parts += [i["title"] + "\n" + "\n".join([i["text"], *(c["text"] for c in i["comments"])])[-limit:]
+              for i in issues]
+    return "\n\n---\n\n".join(parts)
+
+
 def run_collect(settings: Settings, state: dict, sftp_state: dict, run: Path, *, client=None, gh=None, sftp=None,
                 deadline: Deadline, save_sftp, log) -> dict:
     """A source that is None is not configured. An error in one source is reported and the others go on."""
@@ -445,7 +454,7 @@ def run_collect(settings: Settings, state: dict, sftp_state: dict, run: Path, *,
     inp.mkdir(parents=True)
     (run / "output").mkdir()
     out: dict = {"run": run.name, "targets": {}, "channels": {}, "close": [], "releases": [], "errors": [],
-                 "skipped": {}, "report_paths": [], "bot_id": None}
+                 "skipped": {}, "reports": 0, "bot_id": None}
     threads: list[dict] = []
     issues: list[dict] = []
     channels: dict[str, dict] = {}
@@ -486,30 +495,49 @@ def run_collect(settings: Settings, state: dict, sftp_state: dict, run: Path, *,
     def server() -> None:
         left = reports.refresh_index(sftp, sftp_state, settings.first_run_days, deadline, log, now)
         save_sftp(sftp_state)
-        out["newest_report"] = sftp_state.get("newest")
         quoted: dict[str, set[str]] = {}
+        games: list[str] = []
         for item in threads + issues:
+            games += item["cusa"]
             for i in item["log_ids"]:
                 quoted.setdefault(i, set()).update(item["cusa"])
         for channel in channels.values():
             for m in channel["messages"]:
+                cusa = intake.CUSA_RE.findall(m["text"])
+                games += cusa
                 for i in crashes.find_log_ids(m["text"]):
-                    quoted.setdefault(i, set()).update(intake.CUSA_RE.findall(m["text"]))
+                    quoted.setdefault(i, set()).update(cusa)
+        try:
+            games, picked = analyse.pick_logs(chat_text(threads, channels, issues), log=log,
+                                              timeout=deadline.left(analyse.PICK_TIMEOUT))
+            for i in picked:
+                quoted.setdefault(i, set())
+        except TriageError as err:
+            games = list(dict.fromkeys(games))[:analyse.PICK_MAX_GAMES]
+            log(f"first pass: {err}; only the log ids and CUSA ids found in the text are used")
         found = reports.find_quoted(sftp, sftp_state, quoted, deadline, log)
-        wanted = {p for paths in found.values() for p in paths}
+        save_sftp(sftp_state)
+        wanted = sorted({p for paths in found.values() for p in paths}, key=lambda p: p.rsplit("/", 1)[-1],
+                        reverse=True)
+        wanted += [p for game in games for p in reports.newest_crashes(sftp_state, game)]
         files, skipped = reports.download_reports(sftp, sftp_state, wanted, run / "raw", settings, deadline, log)
-        save_sftp(sftp_state)
-        done, refused, out["report_paths"] = read_reports(files, run / "raw", inp / "logs", budget, sftp_state, log)
-        save_sftp(sftp_state)
+        done, refused = read_reports(files, run / "raw", inp / "logs", budget, log)
+        out["reports"] = len(done)
         entries.extend(done)
         out["skipped"].update(reports=skipped + refused, folders=left, log_ids=sorted(set(quoted) - set(found)))
-        log(f"reports: {len(done)} read, {len(skipped)} left or failed, {len(left)} folders not listed")
+        log(f"reports: {len(done)} read for {len(found)} log ids and {len(games)} games, "
+            f"{len(skipped)} left or failed, {len(left)} folders not listed")
 
-    for name, thing, step in (("Discord", client, discord), ("GitHub", gh, github), ("SFTP", sftp, server)):
+    for name, thing, step in (("Discord", client, discord), ("GitHub", gh, github)):
         if thing is None:
             out["errors"].append(f"{name}: not configured")
         else:
             source(name, step)
+    out["new_chat"] = sum(map(_from_people, [*threads, *channels.values(), *issues]))
+    if sftp is None:
+        out["errors"].append("SFTP: not configured")
+    elif out["new_chat"]:
+        source("SFTP", server)
 
     entries.extend(attachments.entries)
     skipped = out["skipped"]

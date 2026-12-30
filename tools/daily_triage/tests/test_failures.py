@@ -117,14 +117,14 @@ def damaged_lzma() -> bytes:
     return bytes(data)
 
 
-def collect_server(home, files, state=None):
-    server = FakeServer(files)
-    settings, sftp_state = common.load_settings(), {} if state is None else state
+def collect_server(home, files):
+    """An issue quotes every report; the first pass is not there, so the ids in the text are used."""
+    server, settings = FakeServer(files), common.load_settings()
+    quoted = " ".join(f"#{f.id}" for f in map(reports.parse_path, files) if f)
     run = settings.runs / f"{datetime.now(UTC) + timedelta(seconds=len(list(settings.runs.glob('*')))):%Y%m%dT%H%M%SZ}"
-    out = collect.run_collect(settings, {}, sftp_state, run, client=None, gh=None, sftp=make_sftp(home, server),
-                              deadline=LONG, save_sftp=QUIET, log=QUIET)
-    reports.commit(sftp_state, out["report_paths"])
-    return out, json.loads((run / "input" / "reports.json").read_text(encoding="utf-8")), sftp_state
+    out = collect.run_collect(settings, {}, {}, run, client=None, gh=FakeGh([{**issue(7), "body": quoted}]),
+                              sftp=make_sftp(home, server), deadline=LONG, save_sftp=QUIET, log=QUIET)
+    return out, json.loads((run / "input" / "reports.json").read_text(encoding="utf-8"))
 
 
 def beta_path():
@@ -133,11 +133,10 @@ def beta_path():
 
 def test_a_damaged_archive_is_reported_once_and_blocks_nothing(home):
     bad, good = beta_path(), f"CUSA00001/{today_name()}"
-    out, entries, state = collect_server(home, {bad: damaged_lzma(), good: crash_report().encode()})
+    out, entries = collect_server(home, {bad: damaged_lzma(), good: crash_report().encode()})
     assert [e["id"] for e in entries] == ["AAAA11"] and not [e for e in out["errors"] if e.startswith("SFTP")]
     [skipped] = out["skipped"]["reports"]
     assert skipped["file"] == bad and "archive refused" in skipped["reason"]
-    assert state["pending"] == {}
 
 
 @pytest.mark.parametrize("data", [damaged_lzma(), b"", b"PK\x05\x06", beta_zip({"a.txt": "x" * 500})[:-30]])
@@ -158,9 +157,8 @@ def test_one_bad_log_does_not_block_the_others(home, monkeypatch):
         return real(text)
 
     monkeypatch.setattr(crashes, "summarise_report", breaks)
-    out, entries, state = collect_server(home, {bad: b"BOOM", good: crash_report().encode()})
+    out, entries = collect_server(home, {bad: b"BOOM", good: crash_report().encode()})
     assert [e["id"] for e in entries] == ["AAAA11"] and [s["file"] for s in out["skipped"]["reports"]] == [bad]
-    assert state["pending"] == {}
 
 
 @pytest.mark.parametrize("number", ["1.2.3", "...", "1" * 400, "."])
@@ -278,15 +276,10 @@ def test_the_unpack_budget_counts_for_the_whole_run(tmp_path):
     assert not (tmp_path / "two").exists()
 
 
-def test_an_archive_without_room_waits_for_the_next_run(home, monkeypatch):
-    name = beta_path()
-    files = {name: beta_zip({"a.txt": "x" * 1000})}
+def test_an_archive_without_room_is_named_in_the_report(home, monkeypatch):
     monkeypatch.setattr(collect, "Budget", lambda: unpack.Budget(10))
-    out, entries, state = collect_server(home, files)
-    assert entries == [] and "waits" in out["skipped"]["reports"][0]["reason"] and list(state["pending"]) == [name]
-    monkeypatch.setattr(collect, "Budget", unpack.Budget)
-    _, entries, state = collect_server(home, files, state)
-    assert len(entries) == 1 and state["pending"] == {}
+    out, entries = collect_server(home, {beta_path(): beta_zip({"a.txt": "x" * 1000})})
+    assert entries == [] and "unpack limit" in out["skipped"]["reports"][0]["reason"]
 
 
 # --- 9 and 10: visible failures and the stop -------------------------------------------------------------------------
@@ -578,18 +571,15 @@ def test_an_older_run_does_not_move_the_positions_back(home):
     assert w.state["chat"] == before
 
 
-def test_long_names_get_short_and_a_failed_write_is_not_settled(home, monkeypatch, tmp_path):
+def test_long_names_get_short_and_a_failed_write_is_named(home, monkeypatch, tmp_path):
     archive = write_zip(tmp_path / "a.zip", ("a" * 100 + "/" + "b" * 100 + ".txt", "x"))
     names = [p.name for p in unpack.unpack(archive, tmp_path / "out", unpack.Budget())]
     assert len(names[0]) <= unpack.MAX_NAME and names[0].endswith(".txt")
     name = beta_path()
     assert len(reports.parse_path(name).local_name) < len(name)
     monkeypatch.setattr(unpack, "_write", lambda *a: (_ for _ in ()).throw(unpack.NotWritten("FileNotFoundError")))
-    state = None
-    for n in range(reports.MAX_TRIES):
-        out, entries, state = collect_server(home, {name: beta_zip({"a.txt": "x"})}, state)
-        assert entries == [] and (name in state["pending"]) is (n < reports.MAX_TRIES - 1)
-    assert "given up" in out["skipped"]["reports"][0]["reason"]
+    out, entries = collect_server(home, {name: beta_zip({"a.txt": "x"})})
+    assert entries == [] and "could not be written" in out["skipped"]["reports"][0]["reason"]
 
 
 def test_plan_is_sorted_by_priority():
