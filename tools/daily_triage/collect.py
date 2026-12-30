@@ -427,6 +427,15 @@ def init_chat(state: dict, settings: Settings, now: datetime) -> dict:
     return chat
 
 
+def restart_chat(state: dict, hours: int, now: datetime) -> None:
+    """Read Discord and GitHub from `hours` ago on, for example before the first real run after dry runs."""
+    start = now - timedelta(hours=hours)
+    chat = state.setdefault("chat", {})
+    chat["floor"], chat["issues_from"] = intake.snowflake_at(start), f"{start:%Y-%m-%dT%H:%M:%SZ}"
+    for key in ("threads", "channels", "issues"):
+        chat[key] = {}
+
+
 def run_collect(settings: Settings, state: dict, sftp_state: dict, run: Path, *, client=None, gh=None, sftp=None,
                 deadline: Deadline, save_sftp, log) -> dict:
     """A source that is None is not configured. An error in one source is reported and the others go on."""

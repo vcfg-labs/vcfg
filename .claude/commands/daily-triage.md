@@ -94,7 +94,12 @@ frame plugin" instead.
 - Never name people. Put the CUSA id next to every game name: Game Name (CUSA00000).
 - No file names of our source code, no local paths, no private repository, no server details.
 - One reply per target at most. Write none when nothing useful can be said, when a maintainer already answered, or when
-  the user has not answered our last question. For a channel, one combined message that answers all open questions.
+  the user has not answered our last question.
+- **Never answer what a maintainer is already handling.** Messages with `role` `maintainer` are the team. A question
+  is theirs when a maintainer replied to it (`reply_to` is its `id`), replied to its author after it, or asked that
+  author for a log or more details. Leave out such a question even when the user answered the maintainer later (for
+  example with a log id): the maintainer goes on with it. List it under "Left for the maintainer" as "maintainer is
+  on it". In a channel message, answer only the questions that no maintainer touched. For a channel, one combined message that answers all open questions.
 - At most 1500 characters for `thread:` and `channel:`, 3000 for `issue:`.
 
 `replies.json`:

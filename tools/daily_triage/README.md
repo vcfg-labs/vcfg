@@ -103,7 +103,14 @@ This posts nothing. Then run `python tools/daily_triage/daily.py status` to see 
 - `report.md`: what was found, and every answer that would be posted
 - `plan.md`: the plan for the next beta
 
-The first run is always a dry run, even when posting is on.
+The first run is always a dry run, even when posting is on. The dry runs do not move the read positions, so the first
+real run would read back to `FIRST_RUN_DAYS`. To start it at the last day instead:
+
+```
+python tools/daily_triage/daily.py run --since-hours 24
+```
+
+Every later run reads from where the last finished run stopped.
 
 ### 8. Switch posting on
 
@@ -197,6 +204,8 @@ The run folders hold chat texts and user logs. Do not share them and do not comm
 - One run reads at most `MAX_CHANNELS` text channels with new messages, `MAX_CHANNEL_MESSAGES` messages in each of
   them, and `MAX_THREADS` threads. The rest waits for the next run.
 - In text channels only **active** public threads are read; archived and private threads there are not.
+- A thread where a maintainer (a person of `MAINTAINER_DISCORD_IDS`, not a bot) wrote in the last 7 days gets no
+  answer: the maintainer is handling it. In a channel, Claude leaves out every question that a maintainer replied to.
 - A channel that the bot can read but cannot write in gets no answer: the reply is `skipped` in the report and is tried
   again only after new messages. Put such a channel in `DISCORD_EXCLUDE_CHANNEL_IDS` to save the work.
 

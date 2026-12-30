@@ -7,7 +7,7 @@ text at the target before anything else.
 
 from __future__ import annotations
 
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
 from daily_triage import safety
@@ -24,6 +24,8 @@ MAX_FAILURES = 3
 MAX_TRIES = 3
 NO_PERMISSION = {50001, 50013}  # Discord: missing access, missing permissions
 KEEP_OUTBOX = 1000
+# A person of the team (not a bot) who wrote in a thread this recently is handling it: the triage keeps out.
+MAINTAINER_DAYS = 7
 
 
 class Denied(str):
@@ -284,6 +286,10 @@ class Poster:
         people = [m for m in messages if intake.is_reply_candidate(m) and not is_ours(m["author"], self.settings, bot)]
         if any(int(m["id"]) > int(info["seen_human"]) for m in people):
             return "retry", "new messages since the collection"
+        since = datetime.now(UTC) - timedelta(days=MAINTAINER_DAYS)
+        if any(m["author"].get("id") in self.settings.maintainer_ids and not m["author"].get("bot")
+               and intake.snowflake_time(m["id"]) > since for m in messages):
+            return "skipped", f"a maintainer wrote there in the last {MAINTAINER_DAYS} days and is handling it"
         reporter_left = info["owner"] is None or not any(m["author"]["id"] == info["owner"] for m in people)
         asking = people if reporter_left else [m for m in people if m["author"]["id"] == info["owner"]]
         if not asking or (ours and int(asking[-1]["id"]) < max(ours)):

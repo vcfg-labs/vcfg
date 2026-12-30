@@ -641,3 +641,22 @@ def test_a_source_that_is_not_configured_is_a_failure_in_part(home, monkeypatch)
     analysed(monkeypatch, w)
     sources = (None, w.gh, None)
     assert daily.cmd_run(w.settings, Namespace(scheduled=False, dry_run=True), QUIET, sources) is False
+
+
+# --- a maintainer handles it -----------------------------------------------------------------------------------------
+
+
+def test_thread_where_a_maintainer_wrote_lately_gets_no_reply(home):
+    w = World(home, extra=[msg(sf(0.8), TEAM, "Please send the log id.")])
+    res = w.post([w.reply()])
+    assert statuses(res) == ["skipped"] and w.discord.posts() == []
+
+
+def test_since_hours_restarts_the_read_positions():
+    now = datetime.now(UTC)
+    state = {"chat": {"floor": "1", "issues_from": "2026-01-01T00:00:00Z", "threads": {"5": "9"}, "channels": {},
+                      "issues": {}}}
+    collect.restart_chat(state, 24, now)
+    chat = state["chat"]
+    assert chat["threads"] == {} and chat["issues_from"] == f"{now - timedelta(hours=24):%Y-%m-%dT%H:%M:%SZ}"
+    assert abs(intake.snowflake_time(chat["floor"]) - (now - timedelta(hours=24))) < timedelta(seconds=1)

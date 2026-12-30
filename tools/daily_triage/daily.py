@@ -189,6 +189,9 @@ def cmd_run(settings: Settings, args, log, sources: tuple | None = None) -> bool
         log("the STOP file is present, nothing to do")
         write_notice(settings.data, "PAUSED", "The STOP file is present. `daily.py resume` removes it.")
         return True
+    if getattr(args, "since_hours", None):
+        collect.restart_chat(state, args.since_hours, datetime.now(UTC))
+        log(f"chat: read from {args.since_hours} hours ago on")
     sources = sources or clients(settings)
     deadline = Deadline(schedule.limit_minutes(settings))
     run = do_collect(settings, state, log, sources, Deadline(COLLECT_MINUTES))
@@ -331,6 +334,8 @@ def build_parser() -> argparse.ArgumentParser:
     sub = ap.add_subparsers(dest="command", required=True)
     run = sub.add_parser("run", parents=[dry], help="collect, analyse, update the plan and post")
     run.add_argument("--scheduled", action="store_true", help=argparse.SUPPRESS)
+    run.add_argument("--since-hours", type=int, metavar="N",
+                     help="read Discord and GitHub from N hours ago on and forget the saved read positions")
     run.add_argument("--env", type=Path, help=argparse.SUPPRESS)
     sub.add_parser("collect", help="only collect; posts nothing")
     for name, parents, text in (("analyse", [], "analyse a collected run and update the plan; posts nothing"),
