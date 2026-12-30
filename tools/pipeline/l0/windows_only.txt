@@ -33,5 +33,6 @@ test_neomap                              # __declspec(dllimport) Win32 VirtualAl
 # so it runs and passes on Linux (verified exit 0).
 test_uncap_auto                          # __declspec(dllimport) Win32 memory/thread API
 test_render_scale                        # memory API ported to mmap/mprotect, but the JIT crashes on page-rights checks; keep on Windows
+test_scene_depth                         # compiles --target=x86_64-pc-windows-msvc directly; needs a Windows sysroot
 test_scene_size                          # compiles --target=x86_64-pc-windows-msvc directly; needs a Windows sysroot
 test_vpad_daemon                         # needs the Windows-only OpenOrbis PS4Toolchain pad.h

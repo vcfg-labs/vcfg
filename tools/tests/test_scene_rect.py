@@ -135,7 +135,7 @@ int main(void)
 """
 
 A_BROKEN = [
-    ("pm4scan.c", "a shadow map is the scene", "|| rw * 10u < r->h * 13u || rw * 10u > r->h * 28u || !((r->w & (r->w - 1u)) || (r->h & (r->h - 1u)))) continue;\n", ") continue;\n"),
+    ("pm4scan.c", "a shadow map is the scene", "|| !pm4_picture(r->w, r->h)) continue;\n", ") continue;\n"),
     ("scene_rect.h", "a step without a source ends it", "        while (k && !f->blit[k - 1u].scene) k--;\n", "        k = 0;\n"),
     ("scene_rect.h", "the last step alone counts", "r[0] += (float)b->x * kx; r[1] += (float)b->y * ky; r[2] = (float)b->w * kx; r[3] = (float)b->h * ky;", "if (!steps) { r[0] = (float)b->x; r[1] = (float)b->y; r[2] = (float)b->w; r[3] = (float)b->h; }"),
     ("pm4scan.c", "any texture is the scene", "    b->tex = base; b->tex_w = w; b->tex_h = h; b->scene = s;", "    b->tex = base; b->tex_w = w; b->tex_h = h; b->scene = 1;"),

@@ -783,8 +783,7 @@ static void blit_tex(pm4_frame_t *f, const uint32_t *t, uint64_t base)
     for (uint32_t i = 0; i < f->nrt; i++) {
         const pm4_rt_t *r = &f->rt[i];
         const uint32_t rw = r->w < r->h ? 2u * r->w : r->w;   // half the width: checkerboard
-        // a shadow map is no scene, however many draws it has: square, or both sides a power of two (gv.c z_picture)
-        if (!r->d.depth || r->zdraws < 16u || rw * 10u < r->h * 13u || rw * 10u > r->h * 28u || !((r->w & (r->w - 1u)) || (r->h & (r->h - 1u)))) continue;
+        if (!r->d.depth || r->zdraws < 16u || !pm4_picture(r->w, r->h)) continue;
         if (2u * rw < f->pic_w || 3u * r->h < f->pic_h) continue;
         if (!z || r->zdraws > z->zdraws) z = r;
     }
@@ -3194,7 +3193,9 @@ void pm4_rank(pm4_frame_t *f, uint32_t sw, uint32_t sh)
         const pm4_rt_t *z = &f->rt[i];
         if (!z->d.depth) continue;
         if (z->score >= 50 && (bz < 0 || z->score > f->rt[bz].score)) bz = (int)i;
-        if (z->w >= 640u && (bd < 0 || z->zdraws > f->rt[bd].zdraws)) bd = (int)i;
+        if (z->w < 640u) continue;
+        const int p = pm4_picture(z->w, z->h), q = bd >= 0 && pm4_picture(f->rt[bd].w, f->rt[bd].h);   // a scene of 1920x817 has no score, and its shadow map of 1440x1440 has 100 times the draws (CUSA00512)
+        if (bd < 0 || p > q || (p == q && z->zdraws > f->rt[bd].zdraws)) bd = (int)i;
     }
     if (bz < 0) bz = bd;
     // CAMFIX: rank against the geometry pass, i.e. the display-shaped depth with the most z-draws, not the highest gv score
@@ -3204,7 +3205,7 @@ void pm4_rank(pm4_frame_t *f, uint32_t sw, uint32_t sh)
     uint32_t bg_zd = 0;
     for (uint32_t i = 0; i < f->nrt; i++) {
         const pm4_rt_t *z = &f->rt[i];
-        if (!z->d.depth || z->w < 640u || z->h < 360u) continue;
+        if (!z->d.depth || z->w < 640u || z->h < 360u || !pm4_picture(z->w, z->h)) continue;
         if (sw && sh) {   // display aspect within 20 % (excludes square shadow maps / cube faces)
             uint64_t a = (uint64_t)z->w * sh, b = (uint64_t)z->h * sw;
             if ((a > b ? a - b : b - a) * 5u > b) continue;

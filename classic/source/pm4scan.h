@@ -557,4 +557,11 @@ uint32_t pm4_cb_nch(uint32_t fmt);
 // target with, if one was seen and its data format fits the target. Returns 1 and fills *tile / *pitch, else 0.
 // The capture then uses these instead of the CB / DB derived ones when they differ ([HYP 6]: CB tile index == texture
 // tile index; the game's own T# is by construction what reads the surface correctly).
+// A picture is wide (or half as wide, checkerboard): 256x256, 1440x1440 and 2048x1024 are shadow maps, however many draws they have. The one rule
+// for every choice among the depth targets of a frame: one of another shape never wins over one of this shape
+static inline int pm4_picture(uint32_t rw, uint32_t h)
+{
+    const uint32_t w = rw < h ? 2u * rw : rw;
+    return w * 10u >= h * 13u && w * 10u <= h * 28u && ((rw & (rw - 1u)) || (h & (h - 1u)));
+}
 int pm4_rt_game_tsharp(const pm4_rt_t *r, uint32_t *tile, uint32_t *pitch);

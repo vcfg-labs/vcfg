@@ -799,8 +799,16 @@ def part_same(frames: list) -> None:
     new, old = driver(ROOT, "same_new", body), driver(base_tree(), "same_base", body)
     a, b = new.split("== ")[1:], old.split("== ")[1:]
     assert len(a) == len(b) == 3 * len(full)
-    square = 0
+    square = named = 0
+    line = re.compile(r"^GVW scan \d+: \d+ vector-like targets; depth .*$", re.M)   # which depth it names: once the one with the most draws, now the one that is taken
     for x, y in zip(a, b):
+        p, q = line.findall(x), line.findall(y)
+        assert len(p) == len(q)
+        for i, j in zip(p, q):
+            if i != j:
+                assert re.search(r" (\d+)x\1 zdraws ", j) or "NOT the shape" in i, (i, j)      # it was a shadow map, or there is none but shadow maps
+                named += 1
+        x, y = line.sub("", x), line.sub("", y)
         p, q = x.splitlines()[0], y.splitlines()[0]
         m = re.search(r" \| Z 1 [0-9a-f]+ (\d+)x\1$", q)   # a frame without a scene: the base took a shadow map for the depth, which the canvas cannot read
         if m:
@@ -813,7 +821,7 @@ def part_same(frames: list) -> None:
             raise SystemExit(f"{x.splitlines()[0]}: one log is longer")
     v = sum(" V 1 " in x.splitlines()[0] for x in a)
     print(f"3 {len(full)} frames of a 1920x1080 scene (or none) x 3 pin cases: log and decisions identical to {BASE} "
-          f"({v} with a velocity target), but for {square} whose only depth is a square shadow map: none now")
+          f"({v} with a velocity target), but for {square} whose only depth is a square shadow map: none now; {named} lines name the depth that is taken, not the shadow map")
 
 
 def main() -> None:

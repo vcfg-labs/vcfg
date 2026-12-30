@@ -4148,6 +4148,18 @@ static void mvw_invalid(void)
 // gv_wide diagnostics (read only, never changes the frame): every target of the scanned frame that could hold motion
 // vectors (2 channels, or 4 x 16 bit, at least 1/4 of the display), with the reason each gate refuses it, and the depth
 // target the canvas would need (mv mode reads only a 1920x1080 Z32F / Z16 depth). First 20 scans, then every 10th.
+// The depth target a log line speaks of, by the rule of z_pick (it was the one with the most draws: a shadow map of 1440x1440, while the right one was in use)
+static int z_shown(const pm4_frame_t *f)
+{
+    int b = -1, bk = 0;
+    for (uint32_t i = 0; i < f->nrt; i++) {
+        const pm4_rt_t *z = &f->rt[i];
+        if (!z->d.depth) continue;
+        const int k = !pm4_picture(z->w, z->h) ? 0 : g_taa_boost && g_taa_depth && z->base == g_taa_depth ? 3 : z_size_usable(z->w, z->h) || sr_size(z->w, z->h) ? 2 : 1;
+        if (b < 0 || k > bk || (k == bk && z->zdraws > f->rt[b].zdraws)) { b = (int)i; bk = k; }
+    }
+    return b;
+}
 static void mvw_scan_log(const pm4_frame_t *f)
 {
     if (P.scans > 20u && P.scans % 10u) return;
@@ -4172,15 +4184,14 @@ static void mvw_scan_log(const pm4_frame_t *f)
            r->last_pass, r->flags, r->samp_ps, r->samp_cs, r->samp_draw, r->ordinal, score, *sr ? sr : "would take it",
            gvw_reason(wr));
     }
-    int bz = -1;
-    for (uint32_t i = 0; i < f->nrt; i++)
-        if (f->rt[i].d.depth && (bz < 0 || f->rt[i].zdraws > f->rt[bz].zdraws)) bz = (int)i;
+    int bz = z_shown(f);
     if (bz >= 0) {
         const pm4_rt_t *z = &f->rt[bz];
         int ok = z_size_usable(z->w, z->h) && (z->d.fmt >= 1u && z->d.fmt <= 3u) && !(z->flags & PM4RT_MSAA);
         lg("GVW scan %u: %u vector-like targets; depth %010llx %s %ux%u zdraws %u: %s\n", P.scans, n,
            (unsigned long long)z->base, pm4_fmt_name(1, z->d.fmt), z->w, z->h, z->zdraws,
-           ok ? "the canvas can read it (mv mode possible)" : "NOT ~16:9 960..3840 Z32F/Z24/Z16: no mv mode with this depth");
+           ok ? "the canvas can read it (mv mode possible)" : !pm4_picture(z->w, z->h) ? "NOT the shape of a picture, and no other one in this frame: no depth of the scene" :
+                "NOT ~16:9 960..3840 Z32F/Z24/Z16: no mv mode with this depth, or not before the rectangle of the scene is known");
     } else lg("GVW scan %u: %u vector-like targets, no depth target\n", P.scans, n);
 }
 
@@ -4191,12 +4202,11 @@ static void gv_prodiag_scan_log(const pm4_frame_t *f)
 {
     if (g_gv_neo <= 0 || !f) return;
     static uint32_t s_pro_logged = 0u, s_pro_seen_mask = 0u;
-    int bz = -1, bv = -1;
+    int bz = z_shown(f), bv = -1;
     for (uint32_t i = 0; i < f->nrt; i++) {
         const pm4_rt_t *r = &f->rt[i];
-        if (r->d.depth) {
-            if (bz < 0 || r->zdraws > f->rt[bz].zdraws) bz = (int)i;
-        } else if ((r->nch == 2u || (r->nch == 4u && r->bpp == 8u)) && !(r->flags & PM4RT_DISPLAY) &&
+        if (r->d.depth) continue;
+        if ((r->nch == 2u || (r->nch == 4u && r->bpp == 8u)) && !(r->flags & PM4RT_DISPLAY) &&
                    4u * r->w >= g_dw && 4u * r->h >= g_dh) {
             if (bv < 0 || r->score > f->rt[bv].score || (r->score == f->rt[bv].score && r->draws > f->rt[bv].draws))
                 bv = (int)i;
@@ -5044,6 +5054,8 @@ static void probe_scan(void)
             if (!cur_ok) { Z.drs_w = z->w; Z.drs_h = z->h; }
             g_zsw_addr = 0; g_zsw_n = 0;
             zkeep = "its size changes from scan to scan (DRS)";
+        } else if (cur_ok && !pm4_picture(Z.w, Z.h) && pm4_picture(z->w, z->h)) {   // what is there is no picture's depth (a shadow map): the first one that is takes its place
+            g_zsw_addr = 0; g_zsw_n = 0;
         } else if (cur_use || (cur_ok && !new_use)) {
             int cur_here = 0;
             for (uint32_t i = 0; i < f->nrt; i++)
@@ -6647,19 +6659,15 @@ static void z_adopt(void)
                 : z_noise(a) ? "back to it, flat: what was taken for its copy holds other words" : "clean for long: the drawn surface is the target again");
 }
 // usable_only: 3 = one without depth now (z_noise), 1 = 1920x1080 or the scaled scene first, 2 = any ~16:9 960..3840x540..2160 Z32F/Z24/Z16 target the canvas can scale
-// a picture is wide (or half as wide, checkerboard): 256x256, 1440x1440 and 2048x1024 are shadow maps, however many draws they have
-static int z_picture(const pm4_rt_t *z)
-{
-    const uint32_t w = z->w < z->h ? 2u * z->w : z->w;
-    return w * 10u >= z->h * 13u && w * 10u <= z->h * 28u && ((z->w & (z->w - 1u)) || (z->h & (z->h - 1u)));
-}
+// 4 = the shape of a picture (pm4_picture), which without g_zfg is asked for first; with it always. 5 = the shape of the scene's rectangle (scene_rect.h)
 static int z_pick_pass(const pm4_frame_t *f, int use_rej, int usable_only)
 {
     int bz = -1, bd = -1, bt = -1, bg = -1;
     uint32_t bg_zt = 0;
     for (uint32_t i = 0; i < f->nrt; i++) {
         const pm4_rt_t *z = &f->rt[i];
-        if (!z->d.depth || (z_noise(z->base) && usable_only != 3) || (g_zfg && !z_picture(z))) continue;
+        if (!z->d.depth || (z_noise(z->base) && usable_only != 3) || ((g_zfg || usable_only == 4) && !pm4_picture(z->w, z->h))) continue;
+        if (usable_only == 5 && !(sr_size(z->w, z->h) && z_evidence(z))) continue;
         if (usable_only == 3 && !(z_noise(z->base) && (z_usable_first(z) || z_usable(z)) && z_evidence(z))) continue;
         if (usable_only == 1 && !(z_usable_first(z) && z_evidence(z))) continue;
         if (usable_only == 2 && !(z_usable(z) && z_evidence(z))) continue;
@@ -6690,7 +6698,9 @@ static int z_pick(const pm4_frame_t *f)
         // ZNOISE: nothing better than a flat one: the vectors need a target. One the canvas cannot read would end the search
         if (g_znoise) return z_pick_pass(f, 0, 3);
     }
-    int r = z_pick_pass(f, 1, 0);
+    int r = z_pick_pass(f, 1, 5);
+    if (r < 0) r = z_pick_pass(f, 1, 4);
+    if (r < 0 && !g_zfg) r = z_pick_pass(f, 1, 0);
     if (r >= 0) return r;
     int all_rej = z_pick_pass(f, 0, 0);
     if (all_rej >= 0 && !f->abort && f->draws >= GVW_GAME_DRAWS && z_evidence(&f->rt[all_rej])) {
