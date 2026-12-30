@@ -153,7 +153,7 @@ GV_MAIN = r"""
 static uint32_t xm[1 << 17], xn;
 static void x_ctx(uint32_t r, const uint32_t *v, uint32_t n) { xm[xn++] = 3u << 30 | n << 16 | 0x69u << 8; xm[xn++] = r; for (uint32_t i = 0; i < n; i++) xm[xn++] = v[i]; }
 static void x_nop(uint32_t n) { xm[xn++] = 3u << 30 | (n - 1u) << 16 | 0x10u << 8; for (uint32_t i = 0; i < n; i++) xm[xn++] = 0; }
-static uint32_t g_num = 4u;
+static uint32_t g_num = 4u; static char g_first[1024];
 // the lists of a frame, six in two calls, the pass in list `in` (6: in none)
 static void lists(uint64_t uv, int in)
 {
@@ -182,7 +182,7 @@ static const pm4_uv_t *look(uint32_t draws, int has, int over, int whole)
     (void)vf_io(g_now);
     return u;
 }
-static void fresh(const char *t) { memset(&g_vf, 0, sizeof(g_vf)); g_uv_now = NULL; memset(g_v4_dead, 0, sizeof(g_v4_dead)); start(t); g_host_lo1 = (uintptr_t)xm; g_host_hi1 = (uintptr_t)xm + sizeof(xm); }
+static void fresh(const char *t) { memset(&g_vf, 0, sizeof(g_vf)); g_uv_now = NULL; g_uv_gone = 0; memset(g_v4_dead, 0, sizeof(g_v4_dead)); start(t); g_host_lo1 = (uintptr_t)xm; g_host_hi1 = (uintptr_t)xm + sizeof(xm); }
 static void scene(int other)   // a complete scan of a scene of 1742x980 without vectors; other: a 16_16 FLOAT target is there too
 {
     frame_new(900u, 40u);
@@ -250,7 +250,7 @@ int main(int argc, char **argv)
     look(2200, 0, 0, 1); ASSERT(!V.ok && !V.id && log_seen("in none of the last three looks"));
     // the next start has it before any look
     {
-        char keep[1024]; snprintf(keep, sizeof(keep), "%s", text_of(GMAIN));
+        char keep[1024]; snprintf(keep, sizeof(keep), "%s", text_of(GMAIN)); strcpy(g_first, keep);
         strcpy(g_keep_p[0], GMAIN); strcpy(g_keep_t[0], keep);
         fresh("CUSA00001\n"); memset(g_keep_p, 0, sizeof(g_keep_p));
         idle(); (void)vf_io(g_now);
@@ -260,6 +260,53 @@ int main(int argc, char **argv)
         char *q = strstr(keep, "mv e0000004300"); memcpy(q, "mv 08da3b0000 ", 14);
         strcpy(g_keep_p[0], GMAIN); strcpy(g_keep_t[0], keep); fresh("CUSA00001\n"); memset(g_keep_p, 0, sizeof(g_keep_p));
         idle(); ASSERT(!V.ok);
+    }
+    // "stored at the last start -> seeded -> the rectangle settles -> used", the address another one in every frame; a scan for another reason,
+    // a trial without evidence and a target that is away for a while on the way there (CUSA08609, 2026-12-30: it never got back)
+    {
+        char keep[1024];
+        snprintf(keep, sizeof(keep), "%s", g_first);
+        #define AGAIN() do { strcpy(g_keep_p[0], GMAIN); strcpy(g_keep_t[0], keep); fresh("CUSA00001\n"); memset(g_keep_p, 0, sizeof(g_keep_p)); memset(&g_sr, 0, sizeof(g_sr)); idle(); (void)vf_io(g_now); } while (0)
+        #define IS_UV (V.ok && V.wide && V.weak && V.addr == UV_NAME(3u, 4u) && !strcmp(V.dec.name, "i-uv"))
+        #define EMPTY_FAIL() do { gv_mvfg_bad(); gv_mvfg_invalid_gen(V.gen); g_now += 1000u; gv_io_tick(); gv_io_tick(); g_scan_state = 0; } while (0)
+        AGAIN(); ASSERT(IS_UV && V.seeded == 1);
+        gen = V.gen;
+        scene(1); ASSERT(IS_UV && V.gen == gen && g_mvc_n >= 1);         // a scan finds a 16_16 FLOAT target with 300 draws: it waits
+        lists(UV0, 3); ASSERT(target(&a, t, d) && a == UV0 && gv_mvfg_wide_strict() == 6); gv_frame_end();
+        EMPTY_FAIL(); ASSERT(V.addr != UV_NAME(3u, 4u) || !V.ok);        // the picture moved, the vectors did not: out for ten seconds, and not counted
+        ASSERT(log_seen("not counted") && GC.v.ok && GC.fails == 0u);
+        scene(1); ASSERT(V.ok && V.addr == 0x0a08000000ull);
+        look(2200, 1, 0, 1); ASSERT(V.addr == 0x0a08000000ull);
+        g_now += 11000000u; look(2200, 1, 0, 1);                         // seen again: it does not wait for the fifteen decodes of the other one
+        ASSERT(IS_UV && V.seeded == 1 && log_seen("takes the place of 0a08000000"));
+        // away for three looks: others may try, no blind seed; back with the next look
+        look(2200, 0, 0, 1); look(2200, 0, 0, 1); look(2200, 0, 0, 1); ASSERT(!V.ok);
+        idle(); idle(); ASSERT(V.addr != UV_NAME(3u, 4u) || !V.ok);
+        look(2200, 1, 0, 1); ASSERT(IS_UV && V.seeded == 1);
+        // the rectangle settles in the middle of the trial
+        gen = V.gen;
+        for (int i = 0; i < 3; i++) sr_vote(96u << 16 | 54u, 1728u << 16 | 972u);
+        idle(); gv_scene_rect_ready(1); idle();
+        { float r[4]; uint32_t ser; ASSERT(gv_scene_rect(r, &ser) == 1 && r[0] == 96.f && r[3] == 972.f); }
+        ASSERT(IS_UV && V.seeded == 1 && V.gen != gen);                  // judged anew, at the right places, and at once
+        gen = V.gen;
+        const uint64_t at[5] = { UV0, UV1, 0x8da830000ull, UV0, 0x8daa70000ull };
+        int used = 0;
+        for (int i = 0; i < 60; i++) { lists(at[i % 5], 3); used += target(&a, t, d) && a == at[i % 5]; (void)gv_mvfg_trusted(V.gen); gv_mvfg_good(); gv_frame_end(); if (i % 10 == 9) idle(); }
+        ASSERT(used == 60 && IS_UV && V.gen == gen && gv_mvfg_trusted(V.gen));
+        scene(1); look(2200, 1, 0, 1); lists(UV1, 3); ASSERT(IS_UV && target(&a, t, d) && a == UV1); gv_frame_end();
+        ASSERT(has(GMAIN, "mv e0000004300") && has(GMAIN, "rect 6c003cc in 600036"));
+        // failed checks do count, and after the second time the record is gone
+        AGAIN();
+        for (int k = 0; k < 2; k++) {
+            for (int i = 0; i < 100 && !IS_UV; i++) { g_now += 11000000u; look(2200, 1, 0, 1); }
+            ASSERT(IS_UV); gv_mvfg_good(); for (int i = 0; i < 20; i++) gv_mvfg_bad();
+            gv_mvfg_invalid_gen(V.gen); g_now += 1000u; gv_io_tick(); gv_io_tick(); g_scan_state = 0;
+            ASSERT(k || GC.fails == 1u);
+        }
+        ASSERT(!GC.v.ok);
+        // a start without a search: no look, no search in the lists
+        AGAIN(); g_search_shut = 1; g_scan_done = 1; V.ok = 0; ASSERT(!vf_io(g_now) && !sr_every()); g_search_shut = 0; g_scan_done = 0;
     }
     // any other candidate is tried before it
     fresh("CUSA00001\n"); scene(1); ASSERT(V.ok && V.addr == 0x0a08000000ull);

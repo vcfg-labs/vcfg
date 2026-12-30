@@ -47,6 +47,7 @@ static void tex(uint64_t b, uint32_t w, uint32_t h, uint32_t pitch)
     const uint32_t t[8] = { (uint32_t)(b >> 8), (uint32_t)(b >> 40) | 10u << 20, (w - 1u) | (h - 1u) << 14, 14u << 20 | 9u << 28, (pitch - 1u) << 13, 0, 0, 0 };
     m[at++] = P3(0x76, 8); m[at++] = 0x00C; for (int i = 0; i < 8; i++) m[at++] = t[i];
 }
+static void no_tex(void) { m[at++] = P3(0x76, 8); m[at++] = 0x00C; for (int i = 0; i < 8; i++) m[at++] = 0; }
 static void draw(uint32_t n) { m[at++] = P3(0x2D, 1); m[at++] = n; m[at++] = 2; }
 #define DISP  0x8d4900000ull
 #define SCENE 0x8d7000000ull
@@ -73,6 +74,34 @@ int main(void)
     OK(look(&xy, &wh) == 1 && xy == XY(96, 54) && wh == XY(1728, 972)); OK(f.nblit >= 2 && f.blit[0].scene && f.blit[0].disp && f.blit[0].verts == 3 && !f.blit[1].scene);
     /* the whole allocation is bound */
     at = 0; scene(); cb(DISP, 1920, 1088); vp(96, 54, 1728, 972); tex(SCENE, sp, sr, sp); draw(3); OK(look(&xy, &wh) == 1 && wh == XY(1728, 972));
+    /* as it is in the game: into a target as large as the screen, a second one, post passes whose tables nobody reads, then the display buffer */
+    #define T1 0x8db2b0000ull
+    #define T2 0x8df130000ull
+    #define T3 0x8df930000ull
+    #define T4 0x8d71a0000ull
+    #define STEP(to, from, w, h, n) do { cb(to, 1920, 1088); vp(0, 0, 1920, 1080); tex(from, w, h, w); draw(n); } while (0)
+    #define BLIND(to, n) do { cb(to, 1920, 1088); vp(0, 0, 1920, 1080); no_tex(); draw(n); } while (0)
+    for (int k = 0; k < 6; k++) {
+        at = 0;
+        if (k == 4) { zb(1, 1024, 1024); cb(0x8e8000000ull, 1024, 1024); vp(0, 0, 1024, 1024); for (int i = 0; i < 300; i++) draw(300); }   /* a shadow map with more draws than the scene */
+        scene();
+        if (k != 1) STEP(T1, SCENE, sw, sh, 3);
+        STEP(T2, k == 1 ? ATLAS : T1, 1920, 1080, 3);
+        if (k == 5) { STEP(T3, T2, 1920, 1080, 4); } else { BLIND(T3, 4); BLIND(T4, 4); }
+        cb(DISP, 1920, 1088); vp(96, 54, 1728, 972); if (k == 2) tex(ATLAS, 1024, 1024, 1024); else tex(k == 3 ? 0x8e2000000ull : T3, 1920, 1080, 1920); draw(3);
+        no_tex(); draw(570); hud(96, 54, 1728, 972);
+        const int got = look(&xy, &wh);
+        if (k == 0 || k >= 4) OK(got == 1 && xy == XY(96, 54) && wh == XY(1728, 972));
+        else OK(!got);     /* 1: nothing has put the scene up; 2: an atlas on the display; 3: a target that nobody has made in this frame */
+    }
+    /* the steps are put into one another: a scene with bars, shown through the smaller viewport */
+    sw = 1920; sh = 810; sp = 1920; sr = 832;
+    at = 0; scene(); cb(T1, 1920, 1088); vp(0, 135, 1920, 810); tex(SCENE, sw, sh, sp); draw(3); cb(DISP, 1920, 1088); vp(96, 54, 1728, 972); tex(T1, 1920, 1080, 1920); draw(4); hud(96, 54, 1728, 972);
+    OK(look(&xy, &wh) == 1 && xy == XY(96, 176) && wh == XY(1728, 729));
+    /* a HUD in a target of its own behind it says nothing about the scene */
+    sw = 1742; sh = 980; sp = 1792; sr = 1024;
+    at = 0; scene(); STEP(T1, SCENE, sw, sh, 3); cb(DISP, 1920, 1088); vp(96, 54, 1728, 972); tex(T1, 1920, 1080, 1920); draw(3); BLIND(T4, 4); STEP(DISP, T4, 1920, 1080, 3);
+    OK(look(&xy, &wh) == 1 && wh == XY(1728, 972));
     /* only the HUD, a menu, a map */
     at = 0; hud(96, 54, 1728, 972); OK(!look(&xy, &wh)); at = 0; scene(); hud(96, 54, 1728, 972); OK(!look(&xy, &wh));
     /* a letterboxed one by its viewport, through a picture in between that is as large as the screen */
@@ -106,6 +135,9 @@ int main(void)
 """
 
 A_BROKEN = [
+    ("pm4scan.c", "a shadow map is the scene", "|| rw * 10u < r->h * 13u || rw * 10u > r->h * 28u || !((r->w & (r->w - 1u)) || (r->h & (r->h - 1u)))) continue;\n", ") continue;\n"),
+    ("scene_rect.h", "a step without a source ends it", "        while (k && !f->blit[k - 1u].scene) k--;\n", "        k = 0;\n"),
+    ("scene_rect.h", "the last step alone counts", "r[0] += (float)b->x * kx; r[1] += (float)b->y * ky; r[2] = (float)b->w * kx; r[3] = (float)b->h * ky;", "if (!steps) { r[0] = (float)b->x; r[1] = (float)b->y; r[2] = (float)b->w; r[3] = (float)b->h; }"),
     ("pm4scan.c", "any texture is the scene", "    b->tex = base; b->tex_w = w; b->tex_h = h; b->scene = s;", "    b->tex = base; b->tex_w = w; b->tex_h = h; b->scene = 1;"),
     ("scene_rect.h", "anywhere in the picture", "ex > 4 || ex < -4 || ey > 4 || ey < -4 ||", ""),
     ("scene_rect.h", "one look is enough", "#define SR_NEED 3u", "#define SR_NEED 1u"),

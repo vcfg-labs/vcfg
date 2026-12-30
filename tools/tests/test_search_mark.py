@@ -25,6 +25,7 @@ MARK, MAIN, HOOKS, BUSY = read("search_mark.h"), read("main.c"), read("debug_hoo
 PRE = r"""
 #include <stdint.h>
 #include <stddef.h>
+#include <stdarg.h>
 #include <stdio.h>
 #include <string.h>
 #include "start_mark.h"
@@ -43,6 +44,9 @@ static unsigned run = 0xffffb000u;
 static unsigned start_run(void) { return run; }
 static char front = SM_IN_FRONT;
 static char pro_front_look(SmLook *l, uint64_t now) { (void)l; (void)now; return front; }
+static volatile int g_search_closed;
+static char said[400]; static int lines;
+static void lg(const char *f, ...) { va_list a; va_start(a, f); vsnprintf(said, sizeof(said), f, a); va_end(a); lines++; }
 static int g_in_crash, closed, searching = 1, in_walk;
 static void gv_search_close(void) { closed = 1; }
 static int gv_searching(void) { return searching && !closed; }
@@ -92,11 +96,18 @@ int main(void)
     /* the player asks for a new start in the menu, ten times; one that is refused is guarded again */
     fresh(); for (int i = 0; i < 10; i++) { boot(); search_wanted(1); play(SM_IN_FRONT); OK(!there && !closed); }
     boot(); search_wanted(1); search_wanted(0); play(SM_IN_FRONT); OK(there);
-    /* the console stood still with the game in front */
-    fresh(); boot(); run += 0x100000u; boot(); OK(closed);
+    /* the console stood still with the game in front, or its plug was pulled: the second time in a row */
+    fresh(); boot(); run += 0x100000u; boot(); OK(!closed); run += 0x100000u; boot(); OK(closed);
+    /* a kill from outside (the game in front, the same run of the console), and then a stand-still: two ends without a word. A good end between them: none */
+    fresh(); boot(); boot(); OK(!closed); run += 0x100000u; boot(); OK(closed && strstr(file, "two starts in a row") && g_search_closed);
+    fresh(); boot(); run += 0x100000u; boot(); searching = 0; play(SM_IN_FRONT); run += 0x100000u; boot(); run += 0x100000u; boot(); OK(!closed);
     /* a mark of another version says nothing */
-    fresh(); boot(); { char *v = strstr(file, "beta5"); OK(v != NULL); if (v) v[4] = '4'; } run += 0x100000u; boot(); OK(!closed);
+    fresh(); boot(); boot(); OK(!closed); { char *v = strstr(file, "beta5"); OK(v != NULL); if (v) v[4] = '4'; } run += 0x100000u; boot(); OK(!closed);
     fresh(); there = 1; strcpy(file, "a walk of the game's lists crashed v=2.38-beta4\n"); boot(); OK(!closed);
+    /* a closed search says so, with the file and the reason, once a start */
+    fresh(); boot(); crash(1, 0); said[0] = 0; lines = 0; boot(); play(SM_IN_FRONT); play(SM_IN_FRONT);
+    OK(closed && strstr(said, "SEARCH CLOSED by /d/search-CUSA00001.lost: a walk of the game's lists crashed") && strstr(said, "RETRY in the app"));
+    OK(lines == 1);
     /* the disk is written on a change only */
     fresh(); boot(); { const int w = writes; for (int i = 0; i < 50; i++) play(SM_IN_FRONT); OK(writes == w); play(SM_LEFT); OK(writes == w + 1); }
     printf("%s\n", bad ? "FAIL" : "ok");
@@ -111,7 +122,8 @@ BROKEN = [
     ("a walk clears the mark", "if (early && !walk) sh_put", "if (early) sh_put"),
     ("a closed game counts", "j == SM_VERDICT || j == SM_CLOSED ||", "j == SM_VERDICT ||"),
     ("nobody knows who was in front, and it counts", "b[SM_FRONT_AT] == SM_NOT_KNOWN", "0"),
-    ("the first end without a word counts", "return missed ? SH_COUNT : SH_AGAIN;", "return SH_COUNT;"),
+    ("a cut of the power counts at once", "return missed ? SH_COUNT : SH_AGAIN;\n    if (strlen", "return SH_COUNT;\n    if (strlen"),
+    ("the first end without a word counts", "return missed ? SH_COUNT : SH_AGAIN;\n}", "return SH_COUNT;\n}"),
     ("the mark of another version counts", "|| !strstr(b, ver)) return SH_NONE;", ") return SH_NONE;"),
     ("a restart from the menu leaves the mark", "if (on && g_smk.armed) {", "if (0) {"),
     ("the mark stays when the search is over", "g_smk.missed = 0; sh_drop(); } return; }", "g_smk.missed = 0; } return; }"),

@@ -1515,6 +1515,7 @@ static void camvec_crashed(void) __attribute__((unused));      // the camera pat
 #define CAMVEC_CRASHED() camvec_crashed()
 static volatile int g_search_hit __attribute__((unused)) = 0;   // search_mark.h: the search for vectors answers for this crash
 #define SEARCH_HIT g_search_hit
+static volatile int g_search_closed __attribute__((unused)) = 0;   // search_mark.h: no search in this version, and the menu says so
 static int search_crashed(const void *uctx, int early) __attribute__((unused));
 #define SEARCH_CRASHED(u, e) (g_search_hit = search_crashed(u, e))
 static int pro_front_put(char f) __attribute__((unused));
@@ -10836,6 +10837,7 @@ static void opt_state_now(const fg_config_t *c, OptState *s)
     s->rest = g_f60_rest.rest ? g_f60_rest.look ? 2 : g_f60_rest.own10 < F60_LESS && g_f60_rest.line < F60_LESS ? 3 : 1 : g_fr60_wait ? 2 : 0;
     s->free60 = !free60_run() ? 0 : __atomic_load_n(&g_osd_real_fps_x10, __ATOMIC_RELAXED) >= 570u ? 2 : 1;
     if (s->free60 && fr) snprintf(s->f60_text, sizeof(s->f60_text), fg < 5u ? "x2: %u fps of the game, no gaps" : "x2: %u + %u fps now", (fr + 5u) / 10u, (fg + 5u) / 10u);
+    s->gv_closed = g_search_closed;
     if (g_canvas_mode) {
         uint32_t mvm = __atomic_load_n(&cv_mvg_mvmode, __ATOMIC_RELAXED);
         uint32_t shd = __atomic_load_n(&cv_mvg_shadow, __ATOMIC_RELAXED);

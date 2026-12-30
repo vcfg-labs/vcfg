@@ -250,7 +250,8 @@ typedef struct {
     uint64_t cs; uint32_t cs_draw;               // the first dispatch behind `last` that binds another texture in its memory (it may write it)
 } pm4_uv_t;
 // ---- draws that put a picture on a target of the size of the scan-out (scene_rect.h) ----
-#define PM4_MAX_BLIT  12u
+#define PM4_MAX_BLIT  24u
+#define PM4_BLIT_VERTS 6u     // a picture is put up by a triangle or a quad; more in one draw are letters and icons
 #define PM4_BLIT_LOOK 96u     // so many of a frame are looked at: the scene comes in front of the HUD
 typedef struct {
     int32_t x, y, w, h;                          // viewport

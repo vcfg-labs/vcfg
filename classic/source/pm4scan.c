@@ -778,7 +778,14 @@ static void blit_tex(pm4_frame_t *f, const uint32_t *t, uint64_t base)
     const uint32_t w = (t[2] & 0x3FFFu) + 1u, h = ((t[2] >> 14) & 0x3FFFu) + 1u;
     if (base == b->base || b->scene) return;
     const pm4_rt_t *z = NULL;
-    for (uint32_t i = 0; i < f->nrt; i++) if (f->rt[i].d.depth && f->rt[i].zdraws >= 16u && (!z || f->rt[i].zdraws > z->zdraws)) z = &f->rt[i];
+    for (uint32_t i = 0; i < f->nrt; i++) {
+        const pm4_rt_t *r = &f->rt[i];
+        const uint32_t rw = r->w < r->h ? 2u * r->w : r->w;   // half the width: checkerboard
+        // a shadow map is no scene, however many draws it has: square, or both sides a power of two (gv.c z_picture)
+        if (!r->d.depth || r->zdraws < 16u || rw * 10u < r->h * 13u || rw * 10u > r->h * 28u || !((r->w & (r->w - 1u)) || (r->h & (r->h - 1u)))) continue;
+        if (2u * rw < f->pic_w || 3u * r->h < f->pic_h) continue;
+        if (!z || r->zdraws > z->zdraws) z = r;
+    }
     #define NEAR16(a, c) ((a) + 16u - (c) <= 32u)
     const uint32_t s = z && ((NEAR16(w, z->w) && NEAR16(h, z->h)) || (w == z->d.pitch && h == z->d.alloc_h));
     #undef NEAR16
@@ -791,12 +798,12 @@ static void blit_begin(pm4_frame_t *f, const tgt_t *t)
     const float xs = bits_f32(f->ctx[CTX_PA_CL_VPORT_XSCALE]), xo = bits_f32(f->ctx[CTX_PA_CL_VPORT_XOFFSET]);
     const float ysr = bits_f32(f->ctx[CTX_PA_CL_VPORT_YSCALE]), ys = ysr < 0.f ? -ysr : ysr, yo = bits_f32(f->ctx[CTX_PA_CL_VPORT_YOFFSET]);
     f->blit_cur = 0;
-    if (t->d.pitch < f->pic_w || t->d.alloc_h < f->pic_h || t->d.alloc_h > f->pic_h + 128u || f->blit_all >= PM4_BLIT_LOOK) return;
+    if (t->d.pitch < f->pic_w || t->d.alloc_h < f->pic_h || t->d.alloc_h > f->pic_h + 128u || f->draw_n > PM4_BLIT_VERTS || f->blit_all >= PM4_BLIT_LOOK) return;
     if (!(xs >= .25f * (float)f->pic_w && xs <= 4096.f && ys >= .25f * (float)f->pic_h && ys <= 4096.f && xo >= -4096.f && xo <= 8192.f && yo >= -4096.f && yo <= 8192.f)) return;   // half the picture at least
     f->blit_all++;
     pm4_blit_t *b = &f->blit[f->nblit < PM4_MAX_BLIT ? f->nblit : PM4_MAX_BLIT - 1u];
     if (f->nblit < PM4_MAX_BLIT) f->nblit++;
-    else if (b->scene) return;                   // the last place goes to the last draw, but not from the scene's
+    else if (b->scene || 2u * b->tex_w >= f->pic_w) return;   // the last place goes to the last draw, but not from a picture's
     memset(b, 0, sizeof(*b));
     b->x = (int32_t)(xo - xs + 4096.5f) - 4096; b->y = (int32_t)(yo - ys + 4096.5f) - 4096; b->w = (int32_t)(2.f * xs + .5f); b->h = (int32_t)(2.f * ys + .5f);
     b->sx = br_x(f->ctx[CTX_PA_SC_VPORT_SCISSOR_0_BR]); b->sy = br_y(f->ctx[CTX_PA_SC_VPORT_SCISSOR_0_BR]); b->scissor = (f->ctx[CTX_PA_SC_MODE_CNTL_0] >> 1) & 1u;

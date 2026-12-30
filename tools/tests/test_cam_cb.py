@@ -998,7 +998,7 @@ static int sceKernelMunmap(void *a, size_t len) {
 static volatile uint32_t g_lock = 0;
 static int g_gv_neo = 0, g_probe = 0, g_armed = 0, g_probe_diag = 0;
 static int g_zfg = 0, g_mvfg = 0, g_gvwide_fg = 0, g_mvsearch = 0, g_gvscan = 0;
-static int g_mvw_gaveup = 0, g_sum_found_req = 0, g_gvc_vscore = 0, g_gvc_vtok = 0;
+static int g_mvw_gaveup = 0, g_sum_found_req = 0, g_gvc_vscore = 0, g_gvc_vtok = 0, g_uv_gone = 0;
 static int g_sum_said = 0;                 // night line (logfix): gv_io_tick / gvs gates
 static volatile uint32_t g_verdict_req = 0;
 static volatile int g_scan_blocked = 0, g_scan_done = 0, g_scan_only = 0;

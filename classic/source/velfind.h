@@ -9,7 +9,7 @@
 // (gvlook.h): one whole frame in one walk. The pieces of a scan are of several frames, and in each of them the layout may be another one.
 // A target that is whole at the end of its frame becomes a candidate below every other one (uv_candidate), under a name in place of an address
 // (UV_NAME). The canvas proves its decode like that of a weak target: only sure checks count, so ids and masks of the same format do not get
-// through. Every frame's address comes from vf_now, a frame without the pass has none, and the canvas takes its own flow.
+// through. One that an earlier start or this one has proven (gvcache) waits for nobody (uv_take), and no scan takes its place. Every frame's address comes from vf_now, a frame without the pass has none, and the canvas takes its own flow.
 // Lines: VELUINT (the looks) and VELFIND (the search in every frame); dev builds look and search whether anything uses it or not.
 #pragma once
 #ifndef VF_SAY
@@ -141,16 +141,19 @@ static int v4_dead(uint64_t base);
 static int mv_score(const mv_cand_t *c);
 static void mvfg_pick(void);
 int gv_mvfg_trusted(uint32_t gen);
+static int uv_record(void);
+static int uv_take(const pm4_uv_t *u, uint64_t name);
 // io thread: the target of a look, whole at the end of its frame, goes to the canvas check behind every other candidate
 static void uv_candidate(const pm4_uv_t *u, uint32_t draws)
 {
     const uint64_t name = UV_NAME(u->slot, u->d.num);
     if (!g_mvfg || !g_mvsearch || !g_gvwide_fg || g_scan_only || draws < GVW_GAME_DRAWS || u->draws < 8u) return;
     if (V.ok && V.addr == name && V.d.pitch == u->d.pitch && V.d.alloc_h == u->d.alloc_h) {
-        g_vf.miss = 0;
+        g_vf.miss = 0; g_uv_gone = 0;
         if (V.w != u->w || V.h != u->h) { pm4_rt_t r; memset(&r, 0, sizeof(r)); r.w = u->w; r.h = u->h; v_resize(&r); }
         return;
     }
+    if (uv_take(u, name)) return;   // proven before: at once
     if (__atomic_load_n(&g_mv_done, __ATOMIC_ACQUIRE) || g_scan_done || g_mvw_gaveup || g_none_wait || __atomic_load_n(&V.id, __ATOMIC_ACQUIRE) || v4_dead(name)) return;
     int j = 0;
     while (j < g_mvc_n && g_mvc[j].base != name) j++;
@@ -187,7 +190,7 @@ static void vf_look(const pm4_frame_t *f, uint32_t nlists, uint32_t seq, int who
             if (V.addr == UV_NAME(f->uv[i].slot, f->uv[i].d.num) && V.d.pitch == f->uv[i].d.pitch && V.d.alloc_h == f->uv[i].d.alloc_h) { u = &f->uv[i]; here = 1; }
         g_vf.miss = here ? 0u : g_vf.miss + 1u;
         if (g_vf.miss >= 3u) {
-            g_vf.miss = 0;
+            g_vf.miss = 0; g_uv_gone = 1;
             lg("VELFIND the target in use was in none of the last three looks: dropped\n");
             if (g_vn_trust_addr == V.addr) { g_vn_trust_addr = 0; vn_event(VN_LOST, 0, 0); }
             __atomic_store_n(&V.id, 0, __ATOMIC_RELEASE);
@@ -216,7 +219,7 @@ static void vf_look(const pm4_frame_t *f, uint32_t nlists, uint32_t seq, int who
     said = 1u + u->by_draw;
     if (u->cs) lg("VELUINT look %u: a dispatch behind draw %u binds %010llx, which lies in its memory: it may write there\n", g_vf.looks, u->cs_draw, (unsigned long long)u->cs);
     if (whole && !u->by_draw) uv_candidate(u, f->draws);
-    if (VF_SAY && u->draws >= 8u) vf_key(u->slot, u->d.num, u->cb_pitch, u->cb_slice);
+    if (VF_SAY && !g_search_shut && u->draws >= 8u) vf_key(u->slot, u->d.num, u->cb_pitch, u->cb_slice);
 }
 // io thread: a line every 10 s. Returns the time between two looks this part asks for, 0 = none
 static uint32_t vf_io(uint64_t now)
@@ -243,6 +246,8 @@ static uint32_t vf_io(uint64_t now)
         }
     }
     if (used) return VF_WATCH;
+    if (g_search_shut) return 0u;   // search_mark.h: not one walk for the vectors in this start
+    if (uv_record() && g_mvfg && g_gvwide_fg && !g_scan_only && !g_scan_done && !__atomic_load_n(&V.id, __ATOMIC_ACQUIRE)) return g_vf.looks < VF_LOOKS ? VF_LOOK : VF_WATCH;   // uv_take
     if (g_vf.looks >= VF_LOOKS) return 0u;
     if (VF_SAY) return VF_LOOK;
     return g_mvfg && g_mvsearch && g_gvwide_fg && !g_scan_only && !g_scan_done && !g_mvw_gaveup && !g_none_wait && g_gvc_game_n && !__atomic_load_n(&g_mv_done, __ATOMIC_ACQUIRE) &&
@@ -253,25 +258,32 @@ static uint32_t vf_io(uint64_t now)
 static void sr_look(const pm4_frame_t *f, int whole)
 {
     static uint32_t said;
-    uint32_t xy = 0, wh = 0, key = f->nblit;
+    uint32_t xy = 0, wh = 0, key = 1u;
     if (f->draws < 64u) return;
-    for (uint32_t i = 0; i < f->nblit && i < PM4_MAX_BLIT; i++) key = key * 31u + (uint32_t)(f->blit[i].x * 7 + f->blit[i].y * 5 + f->blit[i].w * 3 + f->blit[i].h) + f->blit[i].tex_w * 11u + f->blit[i].tex_h * 13u;
+    #define SR_TELL(b) ((b)->scene || !(b)->tex_w || 2u * (b)->tex_w >= f->pic_w)   // not the icons
+    for (uint32_t i = 0; i < f->nblit && i < PM4_MAX_BLIT; i++) if (SR_TELL(&f->blit[i])) key = key * 31u + (uint32_t)(f->blit[i].x * 7 + f->blit[i].y * 5 + f->blit[i].w * 3 + f->blit[i].h) + f->blit[i].tex_w * 11u + f->blit[i].tex_h * 13u;
     if (VF_SAY && key != said && g_sr.looks < 40u)   // dev builds: every draw that may be the one, also where none is
         for (uint32_t i = 0; i < f->nblit && i < PM4_MAX_BLIT; i++) {
             const pm4_blit_t *b = &f->blit[i];
+            if (!SR_TELL(b)) continue;
             lg("SCENE -> DISPLAY %u.%u: draw %u of %u, %s %010llx, viewport %d %d %dx%d, scissor %s %ux%u, %u vertices, samples %010llx %ux%u%s\n", g_sr.looks, i, b->draw, f->draws,
                b->disp ? "display buffer" : "a target of its size", (unsigned long long)b->base, (int)b->x, (int)b->y, (int)b->w, (int)b->h, b->scissor ? "to" : "off", b->sx, b->sy,
                b->verts, (unsigned long long)b->tex, b->tex_w, b->tex_h, b->scene ? " = THE SCENE" : "");
         }
+    const int got = sr_read(f, &xy, &wh);
+    if (VF_SAY && key != said && g_sr.looks < 40u) lg("SCENE -> DISPLAY %u: %s %ux%u at (%u, %u)%s\n", g_sr.looks, got ? "this frame says" : "no way from the display to the scene,", wh >> 16, wh & 0xFFFFu, xy >> 16, xy & 0xFFFFu,
+                                                              got && !wh ? " = the whole picture" : "");
+    #undef SR_TELL
     said = key;
     g_sr.looks++;
-    if (!sr_read(f, &xy, &wh) || (!whole && !wh)) return;   // half a frame can show the rectangle, not that there is none
+    if (!got || (!whole && !wh)) return;   // half a frame can show the rectangle, not that there is none
     const int was = g_sr.st;
     if (sr_vote(xy, wh)) lg("SCENE RECT %ux%u at (%u, %u) of %ux%u: settled%s\n", wh ? wh >> 16 : g_dw, wh ? wh & 0xFFFFu : g_dh, xy >> 16, xy & 0xFFFFu, g_dw, g_dh, wh ? "" : ", the whole picture");
     else if (was != g_sr.st) lg("SCENE RECT %s\n", g_sr.st == SR_MOVES ? "a look shows another one: no vectors until three agree" : "as before");
 }
 static uint32_t sr_every(void)   // time to the next look
 {
+    if (g_search_shut) return 0u;
     if (g_sr.st == SR_MOVES) return 1000000u;
     if (!g_mvfg || g_scan_only || !g_gvc_game_n) return 0u;
     if (g_sr.st == SR_NONE) return g_sr.looks < 40u ? 3000000u : 0u;
