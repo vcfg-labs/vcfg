@@ -1,4 +1,4 @@
-// velfind.h - the velocity in an integer target that lies at another address in every other frame (part of gv.c, CUSA08609).
+// velfind.h - the velocity in a target that lies at another address in every other frame (part of gv.c; CUSA08609 integer, CUSA10249 FLOAT).
 //
 // Some engines keep their targets in one block of transient memory and place them anew for every frame. The scan names an address that is
 // true for its own frame alone. What does not move is the pass: the lists set colour slot k to a target of the same format, pitch and size
@@ -10,6 +10,13 @@
 // A target that is whole at the end of its frame becomes a candidate below every other one (uv_candidate), under a name in place of an address
 // (UV_NAME). The canvas proves its decode like that of a weak target: only sure checks count, so ids and masks of the same format do not get
 // through. One that an earlier start or this one has proven (gvcache) waits for nobody (uv_take), and no scan takes its place. Every frame's address comes from vf_now, a frame without the pass has none, and the canvas takes its own flow.
+// FLOAT targets (16_16, and 16_16_16_16 among three or more colour targets) are nothing special: nearly every game has them, and most lie still. For those
+// all stays as it was. The looks note where they lie (fv_look): three addresses in the last six looks, or an address that changes from
+// frame to frame in a trial of the search, and the target moves. Then it goes by its name like the integer ones, and whatever the scanner or gvcache
+// hold of it by an address is out (fv_fixed): that memory holds something else in most frames, so no check of it says anything. One with four channels
+// also needs the word of the scanner's pass detector (fv_evid): colour has that format too. Two targets of one key in a frame: which of
+// them the search finds first is not known, so neither is used.
+// The depth target of such a game moves as well (zv_look). It has no name, only gv_zfg_target asks zv_now for its place instead of taking Z.addr.
 // Lines: VELUINT (the looks) and VELFIND (the search in every frame); dev builds look and search whether anything uses it or not.
 #pragma once
 #ifndef VF_SAY
@@ -26,18 +33,22 @@
 #define VF_LISTS  256u            // lists of a frame (61 to 77 in CUSA08609). One with more has no address: what is not known is not used
 #define VF_SET    8u
 #define VF_RING   64u
+#define VF_BACK   4096u           // dwords: the search of the next frame begins so far in front of the last place
 static struct {
-    volatile uint32_t lock, on;                       // on: the lists are kept and searched
+    volatile uint32_t lock, on, zon;                  // on: the lists are kept and searched; zon: for the depth target too
     uint32_t done;                                    // lists of this frame that have been searched (vf_now)
     uint64_t now;                                     // and what it was
     uint32_t miss, whole;                             // looks in a row without the target in use; ones that found it whole
     const void *p[VF_LISTS]; uint32_t sz[VF_LISTS], n;   // the lists of the frame that is being submitted, or that has just been
     uint32_t lost;                                    // .. and some of them are missing
-    pm4_find_t k;
+    pm4_find_t k, kz;
     mcache_t mc;
     uint32_t at, full;                                // the list it was in; frames that lost a list
+    uint32_t nohit, pos, zat, zpos;                          // and how far into it; the same of the depth target
+    uint64_t znow; uint32_t zfound, zlost;            // the depth target of this frame, 0 = not found; frames with and without it, since the last line
+    uint32_t tn, tmoved; uint64_t tlast;              // the trial of a FLOAT target: frames, how often it lay elsewhere than in the frame before
     volatile uint32_t seq;                            // frames ended
-    uint64_t base[VF_RING];                           // by seq; 0 = not found
+    uint64_t base[VF_RING], zbase[VF_RING];           // by seq; 0 = not found
     uint32_t used;                                    // passes of the canvas that were given an address, since the last line
     uint32_t frames, found, first, late, us, us_max, dw, dw_max, moved, lists;   // since the last line
     uint64_t set[VF_SET]; uint32_t hits[VF_SET], nset;   // the addresses of this start
@@ -48,11 +59,13 @@ static struct {
 static int vf_readable(const void *p, size_t n, void *u) { (void)u; return mem_okc(&g_vf.mc, (uintptr_t)p, n, PROT_CPU_READ); }
 // submit thread(s): every call of the game (gv_look_submit), whatever the scanner does. The first list behind the end of a frame ends what was known of
 // that frame: our pass that goes ahead of this list (vout_ahead) has been built by now
+static void zv_set(const pm4_desc_t *d, uint32_t w, uint32_t h);
 static void vf_submit(uint32_t count, void *const dcb[], const uint32_t *sz)
 {
-    if (!g_vf.on || !count || !dcb || !sz) return;
+    g_zv_start = zv_set;
+    if ((!g_vf.on && !g_vf.zon) || !count || !dcb || !sz) return;
     while (__atomic_exchange_n(&g_vf.lock, 1u, __ATOMIC_ACQUIRE)) {}
-    if (!g_vf.n) { g_vf.now = 0; g_vf.done = 0; g_vf.lost = 0; }
+    if (!g_vf.n) { g_vf.now = g_vf.znow = 0; g_vf.done = 0; g_vf.lost = 0; }
     for (uint32_t i = 0; i < count; i++) {
         if (g_vf.n >= VF_LISTS) { g_vf.lost = 1u; break; }
         g_vf.p[g_vf.n] = dcb[i]; g_vf.sz[g_vf.n++] = sz[i];
@@ -68,6 +81,20 @@ static void vf_note(uint64_t b)   // b = 0: not in this frame
     memmove(g_vf.last, g_vf.last + 1, sizeof(g_vf.last) - 2u);
     g_vf.last[sizeof(g_vf.last) - 2u] = !b ? '-' : i < VF_SET ? (char)('a' + i) : '?';
 }
+// lock held: one key in the n lists of the frame. *at, *pos: where it was the last time; the search begins a little in front of that, goes on to the end, then
+// takes the rest. Out of time: the next frame goes on where this one ended, so a pass that has moved far is found again in a few frames
+static uint64_t vf_find(pm4_find_t *k, uint32_t *at, uint32_t *pos)
+{
+    const uint32_t n = g_vf.n, a = *at < n ? *at : 0u, from = *at < n && *pos > 2u * VF_BACK ? *pos - VF_BACK : 0u;
+    k->dw = 0; k->late = 0; k->base = 0;
+    for (uint32_t i = 0; i < n + (from != 0u); i++) {
+        const uint32_t j = (a + i) % n;
+        k->have = 0; k->skip = i ? 0u : from; k->stop = i == n ? from : 0u;
+        if (pm4_find_cb(k, (const uint32_t *)g_vf.p[j], g_vf.sz[j] / 4u)) { *at = j; *pos = k->at; return k->base; }
+        if (k->late) { *at = j; *pos = k->at + VF_BACK; break; }
+    }
+    return 0;
+}
 // submit thread, lock held: the lists of the frame so far, once
 static void vf_search(void)
 {
@@ -75,23 +102,25 @@ static void vf_search(void)
     if (!n || g_vf.done == n) return;
     const uint64_t t0 = pm4_clock(NULL);
     volatile char here = 0;
-    uint32_t hit = ~0u;
+    uint64_t hit = 0;
     g_vf.done = n;
     g_vf.mc.n = 0;
-    g_vf.k.dw = 0; g_vf.k.late = 0; g_vf.k.base = 0; g_vf.k.until = t0 + VF_US;
+    g_vf.k.until = t0 + VF_US; g_vf.kz.until = t0 + VF_US / 4u;
+    g_vf.k.dw = g_vf.k.late = 0u;
     __atomic_store_n(&g_walk_sp, (uintptr_t)&here, __ATOMIC_RELEASE);
-    for (uint32_t i = 0; i < n && hit == ~0u && !g_vf.k.late; i++) {   // the list of the last frame, the ones behind it, then the ones in front
-        const uint32_t j = (at + i) % n;
-        g_vf.k.have = 0;
-        if (pm4_find_cb(&g_vf.k, (const uint32_t *)g_vf.p[j], g_vf.sz[j] / 4u)) hit = j;
+    if (g_vf.zon) g_vf.znow = vf_find(&g_vf.kz, &g_vf.zat, &g_vf.zpos);   // it is drawn first: near the front of its list
+    // one long list without a way through it: the time is up in front of the pass in every frame. After 64 of them only every 32nd tries
+    if (g_vf.on && (g_vf.nohit < 64u || !(++g_vf.nohit & 31u))) {
+        hit = vf_find(&g_vf.k, &g_vf.at, &g_vf.pos);
+        g_vf.nohit = hit ? 0u : g_vf.k.late ? g_vf.nohit + (g_vf.nohit < 64u) : g_vf.nohit;
     }
     __atomic_store_n(&g_walk_sp, (uintptr_t)0, __ATOMIC_RELEASE);
-    const uint32_t us = (uint32_t)(pm4_clock(NULL) - t0);
-    g_vf.now = hit != ~0u ? g_vf.k.base : 0u;
+    const uint32_t us = (uint32_t)(pm4_clock(NULL) - t0), dw = g_vf.k.dw + (g_vf.zon ? g_vf.kz.dw : 0u);
+    g_vf.now = hit;
     g_vf.us += us; if (us > g_vf.us_max) g_vf.us_max = us;
-    g_vf.dw += g_vf.k.dw; if (g_vf.k.dw > g_vf.dw_max) g_vf.dw_max = g_vf.k.dw;
+    g_vf.dw += dw; if (dw > g_vf.dw_max) g_vf.dw_max = dw;
     g_vf.late += g_vf.k.late;
-    if (hit != ~0u) { g_vf.found++; g_vf.first += hit == at; g_vf.at = hit; }
+    if (hit) { g_vf.found++; g_vf.first += g_vf.at == at; }
 }
 // submit thread, the canvas builds: where the target lies in the frame whose lists went out last. Behind gv_frame_end (vout_ahead) it is the frame that ended
 static uint64_t vf_now(void)
@@ -105,37 +134,53 @@ static uint64_t vf_now(void)
     __atomic_store_n(&g_vf.lock, 0u, __ATOMIC_RELEASE);
     return b;
 }
+// the same for the depth target
+static uint64_t zv_now(void)
+{
+    uint32_t tries = 0;
+    if (!g_vf.zon) return 0;
+    while (__atomic_exchange_n(&g_vf.lock, 1u, __ATOMIC_ACQUIRE)) if (++tries > 100000u) return 0;
+    vf_search();
+    const uint64_t b = g_vf.lost ? 0u : g_vf.znow;
+    __atomic_store_n(&g_vf.lock, 0u, __ATOMIC_RELEASE);
+    return b;
+}
 // submit thread, the end of a frame
 static void vf_frame_end(void)
 {
-    if (!g_vf.on) return;
+    if (!g_vf.on && !g_vf.zon) return;
     while (__atomic_exchange_n(&g_vf.lock, 1u, __ATOMIC_ACQUIRE)) {}
     if (g_vf.n) {
         vf_search();
         const uint64_t b = g_vf.lost ? 0u : g_vf.now, was = g_vf.base[g_vf.seq % VF_RING];
         g_vf.frames++; g_vf.lists = g_vf.n; g_vf.full += g_vf.lost;
         g_vf.moved += b && was && was != b;
+        if (b) { g_vf.tn++; g_vf.tmoved += g_vf.tlast && g_vf.tlast != b; g_vf.tlast = b; }
+        if (g_vf.zon) { if (g_vf.znow && !g_vf.lost) g_vf.zfound++; else g_vf.zlost++; }
         vf_note(b);
         g_vf.base[(g_vf.seq + 1u) % VF_RING] = b;
+        g_vf.zbase[(g_vf.seq + 1u) % VF_RING] = g_vf.zon && !g_vf.lost ? g_vf.znow : 0u;
         __atomic_store_n(&g_vf.seq, g_vf.seq + 1u, __ATOMIC_RELEASE);
         g_vf.n = 0;   // `now` stays until the next list: the pass of this frame may still be built
     }
     __atomic_store_n(&g_vf.lock, 0u, __ATOMIC_RELEASE);
 }
 // io thread: the write to look for from now on; the registers are those the game sets (low bits: pitch / 8 - 1, pitch * rows / 64 - 1)
-static void vf_key(uint32_t slot, uint32_t num, uint32_t pitch, uint32_t slice)
+static void vf_key(uint32_t slot, uint32_t num, uint32_t fmt, uint32_t pitch, uint32_t slice)
 {
-    if (g_vf.on && g_vf.k.slot == slot && g_vf.k.num == num && !((g_vf.k.pitch ^ pitch) & 0x7FFu) && !((g_vf.k.slice ^ slice) & 0x3FFFFFu)) return;
+    if (g_vf.on && g_vf.k.slot == slot && g_vf.k.num == num && g_vf.k.fmt == fmt && !((g_vf.k.pitch ^ pitch) & 0x7FFu) && !((g_vf.k.slice ^ slice) & 0x3FFFFFu)) return;
     while (__atomic_exchange_n(&g_vf.lock, 1u, __ATOMIC_ACQUIRE)) {}
     memset(&g_vf.k, 0, sizeof(g_vf.k));
-    g_vf.k.slot = slot; g_vf.k.fmt = 5u; g_vf.k.num = num; g_vf.k.pitch = pitch; g_vf.k.slice = slice;
+    g_vf.k.slot = slot; g_vf.k.fmt = fmt; g_vf.k.num = num; g_vf.k.pitch = pitch; g_vf.k.slice = slice;
     g_vf.k.readable = vf_readable; g_vf.k.clock = pm4_clock;
-    g_vf.n = 0; g_vf.lost = 0; g_vf.done = 0; g_vf.now = 0; g_vf.at = 0;
+    g_vf.n = 0; g_vf.lost = 0; g_vf.done = 0; g_vf.now = 0; g_vf.at = 0; g_vf.pos = 0; g_vf.nohit = 0;
+    g_vf.tn = g_vf.tmoved = 0; g_vf.tlast = 0;
+    memset(g_vf.base, 0, sizeof(g_vf.base));
     if (!g_vf.last[0]) { memset(g_vf.last, '.', sizeof(g_vf.last) - 1u); g_vf.last[sizeof(g_vf.last) - 1u] = 0; }
     g_uv_now = vf_now;
     __atomic_store_n(&g_vf.on, 1u, __ATOMIC_RELEASE);
     __atomic_store_n(&g_vf.lock, 0u, __ATOMIC_RELEASE);
-    lg("VELFIND the lists of every frame are searched for colour slot %u, 16_16 %s, pitch %u, from now on (at most %u us)\n", slot, pm4_num_name(num), ((pitch & 0x7FFu) + 1u) * 8u, VF_US);
+    lg("VELFIND the lists of every frame are searched for colour slot %u, %s %s, pitch %u, from now on (at most %u us)\n", slot, pm4_fmt_name(0, fmt), pm4_num_name(num), ((pitch & 0x7FFu) + 1u) * 8u, VF_US);
 }
 static int v4_dead(uint64_t base);
 static int mv_score(const mv_cand_t *c);
@@ -144,9 +189,10 @@ int gv_mvfg_trusted(uint32_t gen);
 static int uv_record(void);
 static int uv_take(const pm4_uv_t *u, uint64_t name);
 // io thread: the target of a look, whole at the end of its frame, goes to the canvas check behind every other candidate
+static uint64_t uv_name(const pm4_uv_t *u) { return UV_NAMEF(u->slot, u->d.num, u->d.fmt); }
 static void uv_candidate(const pm4_uv_t *u, uint32_t draws)
 {
-    const uint64_t name = UV_NAME(u->slot, u->d.num);
+    const uint64_t name = uv_name(u);
     if (!g_mvfg || !g_mvsearch || !g_gvwide_fg || g_scan_only || draws < GVW_GAME_DRAWS || u->draws < 8u) return;
     if (V.ok && V.addr == name && V.d.pitch == u->d.pitch && V.d.alloc_h == u->d.alloc_h) {
         g_vf.miss = 0; g_uv_gone = 0;
@@ -160,7 +206,7 @@ static void uv_candidate(const pm4_uv_t *u, uint32_t draws)
     if (j == g_mvc_n) {
         if (g_mvc_n < MV_NC) g_mvc_n++;
         else { j = 0; for (int k = 1; k < MV_NC; k++) if (g_mvc[k].score < g_mvc[j].score) j = k; if (g_mvc[j].base == V.addr) return; }
-        lg("VELFIND %010llx is the name of that target from here on: to the canvas check, behind every other candidate\n", (unsigned long long)name);
+        lg("VELFIND %010llx is the name of that target from here on: to the canvas check, %s every other candidate\n", (unsigned long long)name, u->d.num == 7u ? "in front of" : "behind");
     }
     mv_cand_t *c = &g_mvc[j];
     memset(c, 0, sizeof(*c));
@@ -175,19 +221,156 @@ static const char *vf_kind(uint32_t k, char *o, size_t n)
     else snprintf(o, n, "%s target %s %s", k >> 16 ? "depth" : "colour", pm4_fmt_name(k >> 16, k & 0xFFu), pm4_num_name((k >> 8) & 0xFFu));
     return o;
 }
+// ---- FLOAT targets: does it move? (io thread) ----
+static uint32_t g_fv_again, g_fv_after, g_fv_gen; static int g_fv_trial = -1;
+static int fv_known(const pm4_uv_t *u);   // gv.c: the record holds it by its name
+static int fv_likely(const pm4_uv_t *u)
+{
+    if (fv_known(u)) return 1;
+    if (u->d.fmt == 5u) return 1;
+    for (uint32_t i = 0; i < 4u; i++) if (g_fv_ev[i].fmt == u->d.fmt && g_fv_ev[i].pitch == u->d.pitch && g_fv_ev[i].rows == u->d.alloc_h && (g_fv_ev[i].slots >> u->slot & 1u)) return 1;
+    return 0;
+}
+static uint32_t fv_distinct(const fv_t *v)
+{
+    uint32_t n = 0;
+    for (uint32_t i = 0; i < FV_RING && i < v->n; i++) {
+        uint32_t j = 0;
+        while (j < i && v->base[j] != v->base[i]) j++;
+        n += j == i;
+    }
+    return n;
+}
+static void fv_drop_fixed(void);   // gv.c: from the candidates, the check and the record
+static fv_t *fv_of(const pm4_uv_t *u, int add)
+{
+    fv_t *o = &g_fv[0];
+    for (uint32_t i = 0; i < FV_N; i++) if (g_fv[i].name == uv_name(u) && g_fv[i].pitch == u->d.pitch && g_fv[i].rows == u->d.alloc_h) return &g_fv[i];
+    if (!add) return NULL;
+    for (uint32_t i = 1; i < FV_N; i++) if (!g_fv[i].moves && (o->moves || g_fv[i].n < o->n)) o = &g_fv[i];
+    if (o->moves || o == (g_fv_trial >= 0 ? &g_fv[g_fv_trial] : NULL)) return NULL;
+    memset(o, 0, sizeof(*o));
+    o->name = uv_name(u); o->pitch = u->d.pitch; o->rows = u->d.alloc_h;
+    return o;
+}
+static void fv_say(const fv_t *v, const pm4_uv_t *u, const char *how)
+{
+    char a[FV_RING * 12u + 4u] = "";
+    for (uint32_t i = 0, o = 0; i < FV_RING && i < v->n; i++) o += (uint32_t)snprintf(a + o, sizeof(a) - o, " %010llx", (unsigned long long)v->base[i]);
+    lg("VELFLOAT %010llx: colour %u, %s FLOAT %ux%u pitch %u rows %u MOVES (%s; the looks:%s): by its name from here on, what is known of it by an address is out\n",
+       (unsigned long long)v->name, u->slot, pm4_fmt_name(0, u->d.fmt), u->w, u->h, u->d.pitch, u->d.alloc_h, how, a);
+}
+// the FLOAT target of this look that moves and may be the velocity, NULL = none
+static const pm4_uv_t *fv_look(const pm4_frame_t *f, uint32_t seq)
+{
+    const pm4_uv_t *best = NULL;
+    const int busy = V.ok && uv_is(V.addr);
+    int again = 0, moved = 0;
+    if (g_fv_trial >= 0 && (busy || g_vf.tn >= FV_TRIAL)) {   // the search has followed it for a while
+        fv_t *v = &g_fv[g_fv_trial];
+        if (!busy && g_vf.tmoved >= FV_TRIAL_MOVED) v->moves = 2;
+        else { v->base[0] = v->base[(v->n - 1u) % FV_RING]; v->n = 1u; }   // it lies still: another place than before, that is all
+        g_fv_trial = -1;
+    }
+    for (uint32_t i = 0; i < f->nuv; i++) {
+        const pm4_uv_t *u = &f->uv[i];
+        if (u->d.num != 7u || u->draws < 8u) continue;
+        uint32_t two = 0;
+        for (uint32_t j = 0; j < i; j++) two |= f->uv[j].d.num == 7u && f->uv[j].slot == u->slot && f->uv[j].d.fmt == u->d.fmt && f->uv[j].d.pitch == u->d.pitch && f->uv[j].d.alloc_h == u->d.alloc_h;
+        fv_t *v = fv_of(u, !two);
+        if (!v || v->out) continue;
+        const uint64_t b = g_vf.on && g_vf.seq - seq < VF_RING && v->name == UV_NAMEF(g_vf.k.slot, g_vf.k.num, g_vf.k.fmt) ? g_vf.base[seq % VF_RING] : 0u;
+        if (b) v->other = b == u->base ? 0u : v->other + 1u;
+        if (two || v->other >= 2u) {
+            v->out = 1;
+            if (v->moves) lg("VELFLOAT %010llx: %s: not used by its name\n", (unsigned long long)v->name, two ? "two targets of its kind in one frame" : "the search finds another target than the looks");
+            continue;
+        }
+        v->base[v->n++ % FV_RING] = u->base;
+        if (v->n >= 3u * FV_RING) v->n -= FV_RING;
+        const uint32_t d = fv_distinct(v);
+        if (!v->moves && fv_known(u)) { v->moves = 1; moved = 1; }
+        const int was = v->moves;
+        if (!v->moves && d >= FV_MOVES) v->moves = 1;
+        if (v->moves && (!was || was == 2)) { fv_say(v, u, was ? "from frame to frame" : "from look to look"); v->moves = 1; moved = 1; }
+        if (!v->moves && d == 2u && !busy && g_fv_trial < 0 && fv_likely(u) && !g_search_shut) {
+            g_fv_trial = (int)(v - g_fv); again = 1;
+            vf_key(u->slot, u->d.num, u->d.fmt, u->cb_pitch, u->cb_slice);
+            g_vf.tn = g_vf.tmoved = 0; g_vf.tlast = 0;
+        }
+        if (v->moves && !u->by_draw && fv_likely(u) && (!best || u->draws > best->draws)) best = u;
+    }
+    if (moved) fv_drop_fixed();
+    g_fv_again = again || g_fv_trial >= 0;
+    return best;
+}
+// ---- the depth target: does it move? (io thread) ----
+static void zv_set(const pm4_desc_t *d, uint32_t w, uint32_t h)
+{
+    while (__atomic_exchange_n(&g_vf.lock, 1u, __ATOMIC_ACQUIRE)) {}
+    memset(&g_vf.kz, 0, sizeof(g_vf.kz));
+    g_vf.kz.slot = PM4_FIND_Z; g_vf.kz.fmt = d->fmt; g_vf.kz.pitch = (d->pitch / 8u - 1u) | (d->alloc_h / 8u - 1u) << 11;
+    g_vf.kz.readable = vf_readable; g_vf.kz.clock = pm4_clock;
+    g_vf.znow = 0; g_vf.zat = g_vf.zpos = 0; g_vf.done = 0;
+    g_zv.d = *d; g_zv.w = w; g_zv.h = h; g_zv.bad = 0;
+    g_uv_znow = zv_now;
+    memset(g_vf.zbase, 0, sizeof(g_vf.zbase));
+    __atomic_store_n(&g_vf.zon, 1u, __ATOMIC_RELEASE);
+    __atomic_store_n(&g_zv.on, !g_zv.trial, __ATOMIC_RELEASE);   // the record of an earlier start has had its trial
+    __atomic_store_n(&g_vf.lock, 0u, __ATOMIC_RELEASE);
+}
+static void zv_off(const char *why)
+{
+    g_zv.trial = 0; g_zv.never = 1;
+    __atomic_store_n(&g_zv.on, 0, __ATOMIC_RELEASE); __atomic_store_n(&g_vf.zon, 0u, __ATOMIC_RELEASE);
+    g_zv.n = 0;
+    lg("DEPTHFIND off: %s\n", why);
+}
+static void zv_look(const pm4_frame_t *f, uint32_t seq, int moves)   // moves: the velocity of this game does
+{
+    const pm4_rt_t *r = NULL, *first = NULL;
+    if (!g_zfg || !Z.ok || g_zv.never) return;
+    #define ZV_LIKE(x) ((x)->d.depth && (x)->d.fmt == Z.d.fmt && (x)->w == Z.w && (x)->h == Z.h && (x)->zdraws >= 16u)
+    for (uint32_t i = 0; i < f->nrt; i++) if (ZV_LIKE(&f->rt[i]) && (!r || f->rt[i].zdraws > r->zdraws)) r = &f->rt[i];   // the scene's: a readable copy is drawn too, with fewer draws
+    if (!r) return;
+    for (uint32_t i = 0; i < f->nrt && !first; i++) if (f->rt[i].d.depth && f->rt[i].d.fmt == r->d.fmt && f->rt[i].d.pitch == r->d.pitch && f->rt[i].d.alloc_h == r->d.alloc_h) first = &f->rt[i];
+    #undef ZV_LIKE
+    if (g_zv.on || g_zv.trial) {   // a frame may name another one of its kind first, and never draw into it (CUSA04529)
+        const uint64_t b = g_vf.seq - seq < VF_RING ? g_vf.zbase[seq % VF_RING] : 0u;
+        if (first != r || r->d.pitch != g_zv.d.pitch || r->d.alloc_h != g_zv.d.alloc_h || (b && b != r->base)) {
+            if (++g_zv.bad >= 2u) zv_off("the first depth target of its kind in the frame is not the scene's: by its address, as before");
+        } else if (b) {
+            g_zv.bad = 0;
+            if (g_zv.trial) { g_zv.trial = 0; if (g_znoise) z_noise_set(0u, 0); __atomic_store_n(&g_zv.on, 1, __ATOMIC_RELEASE); lg("DEPTHFIND the search and the look agree on %010llx: used from now on\n", (unsigned long long)b); }
+        }
+        return;
+    }
+    if (first != r) { g_zv.n = 0; return; }
+    g_zv.base[g_zv.n++ % FV_RING] = r->base;
+    if (g_zv.n >= 3u * FV_RING) g_zv.n -= FV_RING;
+    fv_t v; memset(&v, 0, sizeof(v)); memcpy(v.base, g_zv.base, sizeof(v.base)); v.n = g_zv.n;
+    const uint32_t d = fv_distinct(&v);
+    if (d < (moves ? 2u : FV_MOVES)) return;
+    lg("DEPTHFIND the depth target %ux%u pitch %u rows %u moves (%u places in the last %u looks, now %010llx, the scanner's %010llx): looked for in the lists of every frame\n", r->w, r->h,
+       r->d.pitch, r->d.alloc_h, d, g_zv.n < FV_RING ? g_zv.n : FV_RING, (unsigned long long)r->base, (unsigned long long)Z.addr);
+    g_zv.trial = 1;
+    zv_set(&r->d, r->w, r->h);
+}
 // io thread: a look has gone through one frame. seq: the frame it was, as vf_frame_end counts; whole: read to its end, and in time
 static void vf_look(const pm4_frame_t *f, uint32_t nlists, uint32_t seq, int whole)
 {
     const pm4_uv_t *u = NULL;
     const int used = V.ok && uv_is(V.addr);
-    for (uint32_t i = 0; i < f->nuv; i++) if (!u || f->uv[i].draws > u->draws) u = &f->uv[i];
+    for (uint32_t i = 0; i < f->nuv; i++) if (f->uv[i].d.num != 7u && (!u || f->uv[i].draws > u->draws)) u = &f->uv[i];
+    const pm4_uv_t *fl = whole && f->draws >= GVW_GAME_DRAWS ? fv_look(f, seq) : NULL;
+    if (whole && f->draws >= GVW_GAME_DRAWS) { zv_look(f, seq, fl || used); if (g_fv_after) g_fv_after--; }
     static uint64_t counted;
     const uint64_t at = sceKernelGetProcessTime();
     if (at - counted >= VF_LOOK && f->draws >= GVW_GAME_DRAWS) { counted = at; g_vf.looks++; }   // others ask for looks too, and a menu says nothing
     if (used && whole && f->draws >= GVW_GAME_DRAWS) {   // the target in use is gone from the frame, or has another size in memory: three looks in a row
         int here = 0;
         for (uint32_t i = 0; i < f->nuv; i++)
-            if (V.addr == UV_NAME(f->uv[i].slot, f->uv[i].d.num) && V.d.pitch == f->uv[i].d.pitch && V.d.alloc_h == f->uv[i].d.alloc_h) { u = &f->uv[i]; here = 1; }
+            if (V.addr == uv_name(&f->uv[i]) && V.d.pitch == f->uv[i].d.pitch && V.d.alloc_h == f->uv[i].d.alloc_h) { u = &f->uv[i]; here = 1; }
         g_vf.miss = here ? 0u : g_vf.miss + 1u;
         if (g_vf.miss >= 3u) {
             g_vf.miss = 0; g_uv_gone = 1;
@@ -200,6 +383,7 @@ static void vf_look(const pm4_frame_t *f, uint32_t nlists, uint32_t seq, int who
             V.want_scan = 1;
         }
     }
+    if (fl && !(u && whole && !u->by_draw && V.ok && V.addr == uv_name(u))) uv_candidate(fl, f->draws);
     if (!u) {
         if (VF_SAY && f->draws >= 64u) lg("VELUINT look %u: no 16_16 integer target of a depth pass in %u draws%s\n", g_vf.looks, f->draws, whole ? "" : " (not the whole frame)");
         return;
@@ -219,35 +403,42 @@ static void vf_look(const pm4_frame_t *f, uint32_t nlists, uint32_t seq, int who
     said = 1u + u->by_draw;
     if (u->cs) lg("VELUINT look %u: a dispatch behind draw %u binds %010llx, which lies in its memory: it may write there\n", g_vf.looks, u->cs_draw, (unsigned long long)u->cs);
     if (whole && !u->by_draw) uv_candidate(u, f->draws);
-    if (VF_SAY && !g_search_shut && u->draws >= 8u) vf_key(u->slot, u->d.num, u->cb_pitch, u->cb_slice);
+    if (VF_SAY && !g_search_shut && u->draws >= 8u && g_fv_trial < 0 && !(V.ok && uv_is(V.addr) && V.addr != uv_name(u))) vf_key(u->slot, u->d.num, u->d.fmt, u->cb_pitch, u->cb_slice);
 }
 // io thread: a line every 10 s. Returns the time between two looks this part asks for, 0 = none
 static uint32_t vf_io(uint64_t now)
 {
     static uint64_t next;
     const int used = V.ok && uv_is(V.addr);
-    if (used) vf_key((uint32_t)(V.addr >> 8) & 15u, V.d.num, V.d.pitch / 8u - 1u, V.d.pitch * V.d.alloc_h / 64u - 1u);   // picked just now, or stored by an earlier start
-    else if (!VF_SAY && g_vf.on) __atomic_store_n(&g_vf.on, 0u, __ATOMIC_RELEASE);
-    if (g_vf.on && now >= next) {
+    if (used) vf_key((uint32_t)(V.addr >> 8) & 15u, V.d.num, V.d.fmt, V.d.pitch / 8u - 1u, V.d.pitch * V.d.alloc_h / 64u - 1u);   // picked just now, or stored by an earlier start
+    else if (!VF_SAY && g_vf.on && g_fv_trial < 0) __atomic_store_n(&g_vf.on, 0u, __ATOMIC_RELEASE);
+    if ((g_vf.on || g_vf.zon) && now >= next) {
         next = now + (VF_SAY ? 10000000u : 120000000u);
         while (__atomic_exchange_n(&g_vf.lock, 1u, __ATOMIC_ACQUIRE)) {}
         const uint32_t fr = g_vf.frames, found = g_vf.found, first = g_vf.first, late = g_vf.late, us = g_vf.us, um = g_vf.us_max, dw = g_vf.dw, dm = g_vf.dw_max,
-                       mv = g_vf.moved, li = g_vf.lists, full = g_vf.full, ns = g_vf.nset, use = g_vf.used;
+                       mv = g_vf.moved, li = g_vf.lists, zf = g_vf.zfound, zl = g_vf.zlost, full = g_vf.full, ns = g_vf.nset, use = g_vf.used;
         uint64_t set[VF_SET]; uint32_t hits[VF_SET]; char last[sizeof(g_vf.last)];
         memcpy(set, g_vf.set, sizeof(set)); memcpy(hits, g_vf.hits, sizeof(hits)); memcpy(last, g_vf.last, sizeof(last));
-        g_vf.frames = g_vf.found = g_vf.first = g_vf.late = g_vf.us = g_vf.us_max = g_vf.dw = g_vf.dw_max = g_vf.moved = g_vf.full = g_vf.used = 0;
+        g_vf.frames = g_vf.found = g_vf.first = g_vf.late = g_vf.us = g_vf.us_max = g_vf.dw = g_vf.dw_max = g_vf.moved = g_vf.full = g_vf.used = g_vf.zfound = g_vf.zlost = 0;
         __atomic_store_n(&g_vf.lock, 0u, __ATOMIC_RELEASE);
         if (fr) {
-            char a[VF_SET * 28u + 8u] = "";
+            char a[VF_SET * 28u + 8u] = "", z[64] = "";
+            if (zf || zl) snprintf(z, sizeof(z), " | the depth target found in %u, not in %u", zf, zl);
             for (uint32_t i = 0, o = 0; i < ns && i < VF_SET && o < sizeof(a); i++) o += (uint32_t)snprintf(a + o, sizeof(a) - o, " %c=%010llx x%u", 'a' + (int)i, (unsigned long long)set[i], hits[i]);
             lg("VELFIND %u frames: found in %u (%u in the list of the frame before), out of time %u | %u us a frame, most %u | %u dwords, most %u | %u lists%s | moved %u times | "
-               "%s in %u passes of the canvas%s | addresses%s | last 40: %s\n", fr, found, first, late, us / fr, um, dw / fr, dm, li, full ? ", some frames had more than fit" : "", mv, use ? "USED" : "used", use,
-               !used ? "" : gv_mvfg_trusted(V.gen) ? ", trusted" : ", in the check", a, last);
+               "%s in %u passes of the canvas%s | addresses%s | last 40: %s%s\n", fr, found, first, late, us / fr, um, dw / fr, dm, li, full ? ", some frames had more than fit" : "", mv, use ? "USED" : "used", use,
+               !used ? "" : gv_mvfg_trusted(V.gen) ? ", trusted" : ", in the check", a, last, z);
         }
     }
     if (used) return VF_WATCH;
     if (g_search_shut) return 0u;   // search_mark.h: not one walk for the vectors in this start
     if (uv_record() && g_mvfg && g_gvwide_fg && !g_scan_only && !g_scan_done && !__atomic_load_n(&V.id, __ATOMIC_ACQUIRE)) return g_vf.looks < VF_LOOKS ? VF_LOOK : VF_WATCH;   // uv_take
+    if (g_fv_again || g_zv.trial) return 1000000u;   // a trial of the search is on
+    if (V.ok && V.wide && !V.d.depth && V.d.num == 7u && __atomic_load_n(&V.id, __ATOMIC_ACQUIRE) && g_mvfg && !g_scan_only && !g_scan_done) {   // proven, but at one address: does it stay there?
+        const uint32_t g = __atomic_load_n(&V.gen, __ATOMIC_ACQUIRE);
+        if (g != g_fv_gen) { g_fv_gen = g; g_fv_after = FV_AFTER; }
+        if (g_fv_after) return 5000000u;
+    }
     if (g_vf.looks >= VF_LOOKS) return 0u;
     if (VF_SAY) return VF_LOOK;
     return g_mvfg && g_mvsearch && g_gvwide_fg && !g_scan_only && !g_scan_done && !g_mvw_gaveup && !g_none_wait && g_gvc_game_n && !__atomic_load_n(&g_mv_done, __ATOMIC_ACQUIRE) &&

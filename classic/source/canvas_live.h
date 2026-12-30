@@ -4819,7 +4819,9 @@ static uint32_t canvas_build_locked(uint32_t **out, uint64_t B, const uint64_t *
         if (!gv_zfg_mbs()) zf[1] = 0u;   /* gv_scan: depth_mbs exits (the net order's frame as without depth); the gmv
                                             passes still get zuse (gf[1]) for the check of the vectors */
 #endif
-        if (zaddr != cv_zaddr_log || !cv_zlogged) {
+        static uint32_t zgen_log;   /* one that moves has another address in every frame */
+        if ((zaddr != cv_zaddr_log && zgen != zgen_log) || !cv_zlogged) {
+            zgen_log = zgen;
             lg("CANVAS: game depth %010llx (%u bytes, %s Z) -> depth_near + depth_mbs\n", (unsigned long long)zaddr, zbytes,
                zrev ? "reversed" : "normal");
             cv_zaddr_log = zaddr; cv_zlogged = 1;

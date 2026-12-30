@@ -122,7 +122,7 @@ void pm4_frame_begin(pm4_frame_t *f)
     f->us = 0; f->abort = 0; f->abort_at_dw = 0;
     f->badpkt = f->bad_hdr = f->bad_at_dw = 0;
     f->nrt = 0; f->nmark = 0; f->cur_mark = 0;
-    f->own_drawn = f->own_read = f->own_cs = f->own_seen = 0; f->nuv = 0; f->nblit = f->blit_all = f->blit_cur = f->draw_n = 0;
+    f->own_drawn = f->own_read = f->own_cs = f->own_seen = 0; f->nuv = f->nuvf = 0; f->nblit = f->blit_all = f->blit_cur = f->draw_n = 0;
     memset(&f->trk, 0, sizeof(f->trk));
     f->trk.lw_entry = -1; f->trk.al_entry = -1;
     f->last_set = 0; f->pending_tsharp = 0;
@@ -732,7 +732,7 @@ static void taa_merge(pm4_frame_t *cur, const pm4_frame_t *acc)   // pieces: the
     }
 }
 
-// ---- integer velocity (pm4_uv_t, pm4_find_cb) ----
+// ---- velocity in a target that moves (pm4_uv_t, pm4_find_cb) ----
 static void uv_wrote(pm4_frame_t *f, uint64_t base, uint64_t size, uint32_t kind, uint32_t w, uint32_t h, int skip)
 {
     for (uint32_t i = 0; i < f->nuv; i++) {
@@ -746,10 +746,12 @@ static void uv_draw(pm4_frame_t *f, const tgt_t *t, int n, int zon)
     int ncb = 0;
     for (int i = 0; i < n; i++) ncb += t[i].slot < 8u;
     for (int i = 0; i < n; i++) {
-        const int in = t[i].slot < 8u && t[i].d.fmt == 5u && (t[i].d.num == 4u || t[i].d.num == 5u) && !(t[i].flags & PM4RT_MSAA);
+        const int fl = t[i].d.num == 7u && (t[i].d.fmt == 5u || t[i].d.fmt == 12u);
+        const int in = t[i].slot < 8u && (fl || (t[i].d.fmt == 5u && (t[i].d.num == 4u || t[i].d.num == 5u))) && !(t[i].flags & PM4RT_MSAA);
         uint32_t j = 0;
-        while (in && j < f->nuv && !(f->uv[j].base == t[i].base && f->uv[j].d.num == t[i].d.num && f->uv[j].d.pitch == t[i].d.pitch)) j++;
-        if (in && j == f->nuv && j < 4u && ncb >= 2 && zon && t[i].w >= 640u && t[i].h >= 360u) {
+        while (in && j < f->nuv && !(f->uv[j].base == t[i].base && f->uv[j].d.num == t[i].d.num && f->uv[j].d.fmt == t[i].d.fmt && f->uv[j].d.pitch == t[i].d.pitch)) j++;
+        if (in && j == f->nuv && (fl ? f->nuvf < PM4_MAX_UVF : f->nuv - f->nuvf < 4u) && ncb >= (t[i].d.fmt == 12u ? 3 : 2) && zon && t[i].w >= 640u && t[i].h >= 360u) {
+            f->nuvf += (uint32_t)fl;
             pm4_uv_t *u = &f->uv[f->nuv++];
             const uint32_t *cb = f->ctx + CTX_CB_COLOR0_BASE + CB_STRIDE * t[i].slot;
             memset(u, 0, sizeof(*u));
@@ -2466,11 +2468,27 @@ int pm4_defer_walk(pm4_frame_t *f, pm4_defer_t *q)
 int pm4_find_cb(pm4_find_t *k, const uint32_t *dcb, uint32_t ndw)
 {
     struct { const uint32_t *p, *end; } st[4];
-    const uint32_t r0 = CTX_CB_COLOR0_BASE + CB_STRIDE * k->slot;
-    uint32_t left = 256u;
+    const int zk = k->slot == PM4_FIND_Z;
+    const uint32_t r0 = zk ? CTX_DB_Z_INFO : CTX_CB_COLOR0_BASE + CB_STRIDE * k->slot, nr = zk ? CTX_DB_DEPTH_SIZE - CTX_DB_Z_INFO + 1u : 5u;
+    const uint32_t need = zk ? 1u | 1u << (CTX_DB_Z_WRITE_BASE - CTX_DB_Z_INFO) | 1u << (CTX_DB_DEPTH_SIZE - CTX_DB_Z_INFO) : 0x17u;
+    uint32_t left = 256u, was = 0u;   // was: dwords of the list in front of the buffer at hand
     int d = 0;
+    k->at = 0;
     if (!dcb || ((uintptr_t)dcb & 3u) || !k->readable(dcb, (size_t)ndw * 4u, k->user)) return 0;
     st[0].p = dcb; st[0].end = dcb + ndw;
+    for (uint32_t hop = 0; hop < 8192u; hop++) {   // from buffer to buffer, up to the one that holds the place
+        const uint32_t sz = (uint32_t)(st[0].end - st[0].p);
+        if (sz < 4u || was + sz > k->skip) break;
+        const uint32_t *q = st[0].end - 4;
+        const uint64_t a = (uint64_t)(q[1] & ~3u) | ((uint64_t)(q[2] & 0xFFFFu) << 32);
+        const uint32_t nx = q[3] & 0xFFFFFu;
+        if (PKT_TYPE(q[0]) != 3u || PKT_OP(q[0]) != OP_INDIRECT_BUFFER || PKT_COUNT(q[0]) != 2u || !((q[3] >> 20) & 1u) || !nx || a < 0x100000ull || a >= (1ull << 47) ||
+            !k->readable((const void *)(uintptr_t)a, (size_t)nx * 4u, k->user)) break;
+        was += sz;
+        st[0].p = (const uint32_t *)(uintptr_t)a; st[0].end = st[0].p + nx;
+    }
+    const uint32_t *seg = st[0].p;
+    #define FIND_AT() (was + (uint32_t)(st[0].p - seg))
     while (d >= 0) {
         const uint32_t *p = st[d].p;
         if (p >= st[d].end) { d--; continue; }
@@ -2479,15 +2497,22 @@ int pm4_find_cb(pm4_find_t *k, const uint32_t *dcb, uint32_t ndw)
         const uint32_t n = type == 3u && PKT_OP(h) == OP_NOP && PKT_COUNT(h) == 0x3FFFu ? 1u : PKT_COUNT(h) + 2u;
         if (type == 1u || n > (uint32_t)(st[d].end - p)) { d--; continue; }
         st[d].p += n; k->dw += n;
-        if (!--left) { left = 256u; if (k->until && k->clock(k->user) > k->until) { k->late = 1u; return 0; } }
+        if (!--left) { left = 256u; if (k->until && k->clock(k->user) > k->until) { k->late = 1u; k->at = FIND_AT(); return 0; } }
         if (type != 3u) continue;
         if (PKT_OP(h) == OP_SET_CONTEXT_REG && n > 2u) {
             const uint32_t r = p[1] & 0xFFFFu, e = r + n - 2u;
-            if (r > r0 + 4u || e <= r0) continue;
-            for (uint32_t i = 0; i < 5u; i++) if (r0 + i >= r && r0 + i < e) { k->reg[i] = p[2u + r0 + i - r]; k->have |= 1u << i; }
-            if ((k->have & 0x17u) != 0x17u || !k->reg[CB_BASE] || ((k->reg[CB_INFO] >> 2) & 0x1Fu) != k->fmt || ((k->reg[CB_INFO] >> 8) & 7u) != k->num ||
+            if (r >= r0 + nr || e <= r0) continue;
+            for (uint32_t i = 0; i < nr; i++) if (r0 + i >= r && r0 + i < e) { k->reg[i] = p[2u + r0 + i - r]; k->have |= 1u << i; }
+            if ((k->have & need) != need) continue;
+            if (zk) {
+                const uint32_t b = k->reg[CTX_DB_Z_WRITE_BASE - CTX_DB_Z_INFO];
+                if (!b || (k->reg[0] & 3u) != k->fmt || ((k->reg[CTX_DB_DEPTH_SIZE - CTX_DB_Z_INFO] ^ k->pitch) & 0x3FFFFFu)) continue;
+                k->base = (uint64_t)b << 8; k->at = FIND_AT();
+                return 1;
+            }
+            if (!k->reg[CB_BASE] || ((k->reg[CB_INFO] >> 2) & 0x1Fu) != k->fmt || ((k->reg[CB_INFO] >> 8) & 7u) != k->num ||
                 ((k->reg[CB_PITCH] ^ k->pitch) & 0x7FFu) || ((k->reg[CB_SLICE] ^ k->slice) & 0x3FFFFFu)) continue;   // the other bits are those of the FMASK
-            k->base = (uint64_t)k->reg[CB_BASE] << 8;
+            k->base = (uint64_t)k->reg[CB_BASE] << 8; k->at = FIND_AT();
             return 1;
         }
         if (PKT_OP(h) == OP_INDIRECT_BUFFER && n >= 4u) {
@@ -2495,10 +2520,12 @@ int pm4_find_cb(pm4_find_t *k, const uint32_t *dcb, uint32_t ndw)
             const uint32_t sz = p[3] & 0xFFFFFu, chain = (p[3] >> 20) & 1u;
             if (!sz || a < 0x100000ull || a >= (1ull << 47) || (!chain && d == 3) || !k->readable((const void *)(uintptr_t)a, (size_t)sz * 4u, k->user)) { if (chain) d--; continue; }
             if (!chain) d++;
+            else if (!d) { was = FIND_AT(); if (k->stop && was >= k->stop) return 0; seg = (const uint32_t *)(uintptr_t)a; }
             st[d].p = (const uint32_t *)(uintptr_t)a; st[d].end = st[d].p + sz;
             if (k->dw > (8u << 20)) return 0;   // a chain that leads back to itself
         }
     }
+    #undef FIND_AT
     return 0;
 }
 

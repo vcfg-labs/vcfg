@@ -119,8 +119,9 @@ static void part_b(void)
         f.mode = PM4_SIZES; f.uv_on = 1; f.readable = rd; f.readable_fresh = rd; f.clock = clk; f.budget_us = 1000000u; f.max_dwords = 8u << 20;
         pm4_frame_begin(&f); pm4_call_begin(&f); OK(pm4_walk_entry(&f, m, at, 0) == 0);
         const pm4_uv_t *u = &f.uv[0];
-        if (kind == ONE_CB || kind == NO_Z) { OK(!f.nuv); continue; }
-        OK(f.nuv == 1 && u->base == UV0 && u->slot == 3 && u->ncol == 4 && u->draws == (kind == AGAIN ? 40u : 20u) && u->w == 1742 && u->h == 980 && u->d.num == 4 && u->cb_pitch == PITCH / 8u - 1u);
+        while (u < f.uv + f.nuv && u->d.num == 7u) u++;   /* colour 1 is 16_16 FLOAT: noted too (test_velfloat.py) */
+        if (kind == ONE_CB || kind == NO_Z) { OK(f.nuv == f.nuvf); continue; }
+        OK(f.nuv == f.nuvf + 1u && f.nuvf <= 1u && u->base == UV0 && u->slot == 3 && u->ncol == 4 && u->draws == (kind == AGAIN ? 40u : 20u) && u->w == 1742 && u->h == 980 && u->d.num == 4 && u->cb_pitch == PITCH / 8u - 1u);
         OK((u->by_draw != 0) == (kind == COLOUR || kind == DEPTH || kind == DMA));
         if (kind == COLOUR) OK(u->by == UV0 + 0x100000 && u->by_kind == 10u && u->by_draw == 22u);
         if (kind == DEPTH) OK(u->by_kind >> 16 == 1u);
@@ -337,10 +338,10 @@ int main(int argc, char **argv)
 BROKEN = [
     ("pm4scan.c", "any number format", "|| ((k->reg[CB_INFO] >> 8) & 7u) != k->num ||", "||"),
     ("pm4scan.c", "the bits of the FMASK count", "((k->reg[CB_PITCH] ^ k->pitch) & 0x7FFu)", "k->reg[CB_PITCH] != k->pitch"),
-    ("pm4scan.c", "a nested buffer ends the list", "            if (!chain) d++;", "            (void)0;"),
-    ("pm4scan.c", "no end of the time", "k->late = 1u; return 0;", "k->late = 0u;"),
+    ("pm4scan.c", "a nested buffer ends the list", "            if (!chain) d++;", "            if (!chain) (void)0;"),
+    ("pm4scan.c", "no end of the time", "k->late = 1u; k->at = FIND_AT(); return 0;", "k->late = 0u;"),
     ("pm4scan.c", "what was written before the pass counts", "u->draws++; u->last = f->draws; u->by_draw = 0;", "u->draws++; u->last = f->draws;"),
-    ("pm4scan.c", "a pass without depth", "ncb >= 2 && zon && t[i].w", "ncb >= 2 && t[i].w"),
+    ("pm4scan.c", "a pass without depth", "ncb >= (t[i].d.fmt == 12u ? 3 : 2) && zon && t[i].w", "ncb >= (t[i].d.fmt == 12u ? 3 : 2) && t[i].w"),
     ("pm4scan.c", "a DMA is no write", "if (f->uv_on) uv_wrote(f, dst, nbytes, ~0u, 0, 0, -1);", ""),
 ]
 
