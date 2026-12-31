@@ -16,6 +16,7 @@
 #define GVF_STABLE    2        // the same answer on this many informative frames in a row
 #define GVF_STABLE_FIT 4       // ... for a 'fit' decode (no usual encoding near)
 #define GVF_SLOPE_TOL_Y .35f   // y slope tolerance when x matches and the y line is weaker
+#define GVF_SLOPE_TOL_LITTLE .45f   // ... and when there was little motion in y: a decode of twice or half the slope is still refused
 #define GVF_FIT_R2    .90f     // both axes for a 'fit' decode
 #define GVF_FIT_BIT   31u
 #define GVF_BACK_R2   .90f     // gvfit_backs 2: both axes
@@ -25,6 +26,7 @@
 #define GVF_AG_NONE   .05f
 #define GVF_NEAR      .04f     // y not determined, more than one x: the one so near, when the next is twice as far
 #define GVF_NEAR_R2   .95f
+#define GVF_SIGN_R2   .50f     // y not determined (little motion that way), but its line is good enough to refuse a decode that turns it round or halves it
 // a free 'fit' decode (fitted numbers when no named decode is near): off. Its intercept b shifts every pixel, a scale
 // error passes the 0.75 canvas check, and a trusted one goes to gvcache (review R-GC1); only the named decodes snap
 #ifndef GVF_FREE_FIT
@@ -62,6 +64,14 @@ static void add_height(gvfit_t *f, uint32_t num, uint32_t dw, uint32_t dh)
     for (int s = 1; s >= -1 && f->nh < GVF_NH; s -= 2) { dec_set(&f->h[f->nh], (float)s * (float)dh, (float)s * (float)dh, 0.f, 0.f, s > 0 ? "h" : "-h"); f->listed[f->nh++] = 0; }
 }
 
+// NDC from the new place to the old one with y down, FLOAT: the fourth of the signs, which the walk has for SNORM alone. CUSA10213 stores it at half
+// resolution (x -968 R2 0.99, y +520 R2 0.98), and every decode of the walk failed there. Known to the fit alone, as the ones above
+static void add_ndc(gvfit_t *f, uint32_t num, uint32_t dw, uint32_t dh)
+{
+    if (num != 7u || f->nh >= GVF_NH) return;
+    dec_set(&f->h[f->nh], -.5f * (float)dw, .5f * (float)dh, 0.f, 0.f, "-ndc+"); f->listed[f->nh++] = 0;
+}
+
 void gvfit_init(gvfit_t *f, uint32_t num, uint32_t dw, uint32_t dh)
 {
     memset(f, 0, sizeof(*f));
@@ -74,6 +84,7 @@ void gvfit_init(gvfit_t *f, uint32_t num, uint32_t dw, uint32_t dh)
         for (int i = 0; i < 4 && f->nh < GVF_NH; i++) { dec_set(&f->h[f->nh], sc[i].k, sc[i].k, 0.f, 0.f, sc[i].name); f->listed[f->nh++] = 0; }
     }
     add_height(f, num, dw, dh);
+    add_ndc(f, num, dw, dh);
 }
 
 void gvfit_init_sz(gvfit_t *f, uint32_t fmt, uint32_t num, uint32_t tw, uint32_t th, uint32_t dw, uint32_t dh)
@@ -94,6 +105,7 @@ void gvfit_init_sz(gvfit_t *f, uint32_t fmt, uint32_t num, uint32_t tw, uint32_t
         }
     }
     add_height(f, num, dw, dh);
+    add_ndc(f, num, dw, dh);
 }
 
 uint32_t gvfit_usable(const float *st, uint64_t *mask)
@@ -244,6 +256,17 @@ static int evaluate(gvfit_t *f)
     for (int i = 0; i < f->nh; i++)
         if (match1(f->a[0], f->b[0], f->mr[0], f->h[i].ax, f->h[i].bx, GVF_SLOPE_TOL)) mx[nmx++] = i;
 #define GVF_OK(i) (!(f->excl & (1u << (i))))
+    f->yref = 0;
+    if (!f->dety && f->a[1] != 0.0f && f->r2[1] >= GVF_SIGN_R2 && f->nin[1] >= GVF_MIN_PTS && f->nin[1] * 2u >= n) {   // y goes the other way, or half as far: no match
+        int k2 = 0;
+        const float tol = f->sd[1] < GVF_STD_MIN ? GVF_SLOPE_TOL_LITTLE : GVF_SLOPE_TOL_Y;   // out of so little motion the slope is rough
+        for (int k = 0; k < nmx; k++) {
+            const float ay = f->h[mx[k]].ay;
+            if (ay != 0.0f && fabs_(f->a[1] / ay - 1.0f) <= tol) mx[k2++] = mx[k];
+        }
+        f->yref = nmx && !k2;
+        nmx = k2;
+    }
     if (f->dety) {
         int strict = 0;
         for (int k = 0; k < nmx; k++)

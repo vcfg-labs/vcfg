@@ -437,6 +437,17 @@ int main(int argc, char **argv)
         ASSERT(!in_mvc(v.base) && (!V.ok || V.addr != v.base));
     }
     { pm4_desc_t e; memset(&e, 0, sizeof(e)); e.fmt = 5; e.num = 7; e.pitch = PITCH; e.alloc_h = ROWS; ASSERT(!fv_fixed(0x0b00000000ull, &e, 2u)); e.pitch = 1024; ASSERT(!fv_fixed(VA, &e, 0u)); }   // another target is
+    // one like the moving target that lies still in another slot: in the check it is judged as among the candidates, so it is not thrown out of the check
+    // and picked again for good (CUSA10213). Seen as a texture only, it goes out of both
+    for (int tex = 0; tex < 2; tex++) {
+        ffresh(); scene(1); for (int i = 0; i < 5; i++) flook(VA + (uint64_t)i * 0x200000u, 0, 0, 5, 0); ASSERT(V.addr == NM && g_mvc_n > 0 && g_mvc_n < MV_NC);
+        const uint64_t still = 0x0c00000000ull; const int k = g_mvc_n++;
+        g_mvc[k] = g_mvc[0]; g_mvc[k].base = still; g_mvc[k].d.fmt = 5; g_mvc[k].d.num = 7; g_mvc[k].d.pitch = PITCH; g_mvc[k].d.alloc_h = ROWS;
+        g_mvc[k].slots = tex ? 0u : 1u << 1; g_mvc[k].wdraws = tex ? 0u : 300u;
+        V.d = g_mvc[k].d; V.addr = still; V.ok = 1; const uint32_t g0 = V.gen;
+        for (int i = 0; i < 3; i++) fv_drop_fixed();
+        ASSERT(in_mvc(still) == !tex && V.ok == !tex && (tex || V.gen == g0));
+    }
     // two of one kind in a frame: which one the search would find is not known
     ffresh(); scene(0); for (int i = 0; i < 6; i++) flook(VA + (uint64_t)i * 0x200000u, 0, 0, 5, VA + 0x3000000u); ASSERT(!V.ok);
     // the depth target of the same frames
@@ -485,6 +496,7 @@ GV_BROKEN = [
     ("gv.c", "a stale proof is kept", "    const int here = old == u->base, id", "    const int here = 1, id"),
     ("gv.c", "the record keeps the address", "        GC.v.addr = name; GC.v.alloch", "        GC.v.alloch"),
     ("gv.c", "scans bring the address back", "|| fv_fixed(r->base, &r->d, r->flags & PM4RT_TSONLY ? 0u : r->slot_mask)) continue;", ") continue;"),
+    ("gv.c", "the check forgets the slot", "vs = g_mvc[k].slots;", "vs = 0u;"),
     ("gv.c", "a score comes first", "if (u >= 0 && !named && (b < 0", "if (u >= 0 && (b < 0"),
     ("velfind.h", "it waits for the trial of another", "if (!V.ok || u->d.num == 7u) mvfg_pick();", "if (!V.ok) mvfg_pick();"),
     ("gv.c", "the fit is not heard", "const uint32_t bk = g_gvf_seen - at > 240u ? 0u : (uint32_t)gvfit_backs(&g_gvf, &V.dec);", "const uint32_t bk = 0;"),

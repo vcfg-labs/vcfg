@@ -18,6 +18,7 @@ PRED_TOL = 3.0           # |prediction difference at the mean raw| (display px)
 STABLE = 2               # the same answer on this many informative frames in a row
 STABLE_FIT = 4           # ... for a 'fit' decode (no usual encoding near)
 SLOPE_TOL_Y = 0.35       # y slope tolerance when x matches and the y line is weaker
+SIGN_R2 = 0.50           # y not determined, but its line refuses a decode that turns it round or halves it
 FIT_R2 = 0.90            # both axes for a 'fit' decode
 FREE_FIT = False         # a free 'fit' decode is off (review R-GC1): only the named decodes snap
 
@@ -29,7 +30,7 @@ def hyps(num, W=1920.0, H=1080.0):
         h += [('px', 1, 1, 0, 0, 1), ('uv', W, H, 0, 0, 1), ('-px', -1, -1, 0, 0, 1), ('-uv', -W, -H, 0, 0, 1),
               ('-ndc', -.5 * W, -.5 * H, 0, 0, 1), ('+ndc', .5 * W, -.5 * H, 0, 0, 1),
               ('px*2', 2, 2, 0, 0, 0), ('-px*2', -2, -2, 0, 0, 0), ('px/2', .5, .5, 0, 0, 0), ('-px/2', -.5, -.5, 0, 0, 0),
-              ('h', H, H, 0, 0, 0), ('-h', -H, -H, 0, 0, 0)]
+              ('h', H, H, 0, 0, 0), ('-h', -H, -H, 0, 0, 0), ('-ndc+', -.5 * W, .5 * H, 0, 0, 0)]
     elif num == 1:
         h += [('uv', W, H, 0, 0, 1), ('-uv', -W, -H, 0, 0, 1), ('ndc', .5 * W, -.5 * H, 0, 0, 1),
               ('-ndc', -.5 * W, -.5 * H, 0, 0, 1)]
@@ -140,6 +141,9 @@ class GvFit:
         # x matches over every decode (an excluded one is not replaced by a 'fit' of the same numbers)
         mx = [h for h in self.h if match(fx[0], fx[1], fx[5], h[1], h[3])]
         ok = lambda h: h[0] not in self.excluded
+        if not dety and fy[0] != 0 and fy[2] >= SIGN_R2 and fy[3] >= MIN_PTS and fy[3] * 2 >= len(P):
+            tol = .45 if fy[4] < STD_MIN else SLOPE_TOL_Y     # out of so little motion the slope is rough
+            mx = [h for h in mx if h[2] != 0 and abs(fy[0] / h[2] - 1) <= tol]
         if dety:
             m = [h for h in mx if match(fy[0], fy[1], fy[5], h[2], h[4])]
             if m:

@@ -2238,7 +2238,12 @@ static int pm4_walk_entry_raw(pm4_frame_t *f, const uint32_t *dcb, uint32_t ndw,
         uint32_t at = 0;
         if ((uint32_t)entry == f->rs_jentry && f->rs_jesz) {
             uint64_t from = f->rs_jesz ? (uint64_t)f->rs_jdoff * ndw / f->rs_jesz : f->rs_jdoff;   // same relative place
-            at = from < ndw ? pm4_sync(dcb, ndw, (uint32_t)from, 1024u, 8u) : ~0u;
+            // The list of a frame may be shorter than the one of the frame before, and its last packets are often one call or link: the scaled offset
+            // then falls inside that packet, no packet starts behind it, and the scan ended there. Behind a chain or in a deeper list the place is
+            // found level by level below; else it is near the end of the list
+            const int deep = f->rs_jch[0] > 0u || f->rs_jd_stk > 1u || (f->rs_jd_stk == 1u && f->rs_jch[1] > 0u);
+            at = deep ? 0u : from < ndw ? pm4_sync(dcb, ndw, (uint32_t)from, 1024u, 8u) : ~0u;
+            if (at == ~0u) at = pm4_sync_level(dcb, ndw, f->rs_jdoff, f->rs_jesz, f->rs_jd_stk > 0u);
             f->jump_try = 1;
             if (at == ~0u) { f->abort = PM4_ABORT_BADPKT; f->abort_at_dw = f->dwords; return f->abort; }
         }
