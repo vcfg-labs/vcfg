@@ -3031,7 +3031,18 @@ static void main_target_note(const pm4_frame_t *f)
         most = r->draws;
         g_main_w = r->w; g_main_h = r->h; g_main_draws = f->draws;
     }
-    if (most) { g_main_scans++; g_main_zdraws = mostz; }
+    if (!most) return;
+    g_main_scans++; g_main_zdraws = mostz;
+    // the scene is the largest of those targets with a real part of the depth tested draws (a quarter of the most, 16 at
+    // least), not the one with the most of them: half and quarter size helpers of a full size scene (particles, ambient
+    // occlusion, depth and velocity at 960x540) may take more depth tested draws than the scene itself
+    for (uint32_t i = 0, area = g_main_zw * g_main_zh; i < f->nrt; i++) {
+        const pm4_rt_t *r = &f->rt[i];
+        const uint32_t w = gv_half_wide && r->w < r->h ? 2u * r->w : r->w;
+        if ((r->flags & PM4RT_TSONLY) || !r->draws || ((w * 9u < r->h * 15u || w * 9u > r->h * 17u) && !sr_size(r->w, r->h))) continue;
+        if (r->zdraws < 16u || 4u * r->zdraws < mostz || r->w * r->h <= area) continue;
+        area = r->w * r->h; g_main_zw = r->w; g_main_zh = r->h;
+    }
 }
 uint32_t gv_target_scans(void) { return g_main_scans; }
 uint32_t gv_frame_draws(void) { return g_frame_draws; }

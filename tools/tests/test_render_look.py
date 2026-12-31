@@ -234,6 +234,24 @@ static void c_depth(void)
         CHECK(rm_scene_half(r[1][0], r[1][1], r[1][2]) == half, "the rule");
     }
 }
+/* a scene of 1920x1080 with helpers of half and quarter its size that take more depth tested draws: the scene is the size, not a helper
+   (the counter said 540P -> 1080P and 270P -> 1080P of a game that draws its scene at 1080P) */
+static void c_helpers(void)
+{
+    static pm4_frame_t f[2];
+    for (int k = 0; k < 2; k++) {
+        uint32_t w = 0, h = 0, z;
+        cur = cmd[0]; ncmd = 0;
+        bind(0x1500000000ull, 2048, 2048); depth(2048, 2048, 1); draws(900);
+        bind(0x1520000000ull, 1920, 1080); depth(1920, 1080, 1); draws(300);
+        bind(0x1530000000ull, 960, 540); depth(960, 540, 1); draws(k ? 400 : 500);
+        bind(0x1540000000ull, 480, 270); depth(480, 270, 1); draws(k ? 500 : 400);
+        f[k].mode = PM4_FULL; f[k].readable = look_readable; f[k].max_dwords = 1u << 24;
+        pm4_frame_begin(&f[k]); pm4_call_begin(&f[k]); pm4_walk_entry(&f[k], cmd[0], ncmd, 0); main_target_note(&f[k]);
+        z = gv_scene_target(&w, &h);
+        CHECK(w == 1920 && h / 8 == 1080 / 8 && z == 500, "helpers %d: scene %ux%u with %u depth tested draws", k, w, h, z);
+    }
+}
 /* upscale.h asks: does the game read its last picture again? Nobody scans, no render mode is on trial */
 static void c_own(void)
 {
@@ -315,7 +333,7 @@ static void d_threads(void)
 int main(int argc, char **argv)
 {
     g_talk = argc > 1; (void)argv;
-    a_case(); b_rest(); c_other(); c_depth(); c_own(); c_second(); d_threads();
+    a_case(); b_rest(); c_other(); c_depth(); c_helpers(); c_own(); c_second(); d_threads();
     printf("%d failures\n", bad);
     return bad != 0;
 }
