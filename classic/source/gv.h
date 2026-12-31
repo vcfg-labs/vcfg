@@ -275,7 +275,7 @@ extern uint32_t gv_off_gv8, gv_off_warp8g;
 extern volatile int g_gv_cal_winner;
 extern volatile int g_gv_cal_locked;
 
-// camnet (cam_mv, CAMNET_OPUS.md): /data/bb_probe/cam_mv with cam_cb. gv_cam_mv_on: armed this session (0 = every
+// camnet (cam_mv, CAMNET_OPUS.md): /data/bb_probe/cam_mv with cam_cb, on without a file on a base PS4. gv_cam_mv_on: armed this session (0 = every
 // cam_mv path of the canvas is skipped). gv_cam_mv_capture (submit thread, canvas build of frame seq): 1 and the xcam8
 // table H when the trusted camera CB gave M_T and M_{T-1} (in-buffer pair or the previous capture) and they passed
 // camcb.c cam_mv_table. gv_cam_mv_confirm: the canvas check verdict (good >= bad); the camera counts for SEARCH -> LOCKED

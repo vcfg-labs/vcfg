@@ -138,6 +138,7 @@ void gv_campub_set(int decided, int struck, void *(*dm)(size_t, size_t, int), in
                    void (*drop)(void))
 {
     CP.decided = decided; CP.struck = struck; CP.dm = dm; CP.scope = scope; CP.arm = arm; CP.drop = drop;
+    if (struck) camfol_struck();   // one guard for both: the camera the canvas reads starts with the same mark
     if (struck)
         klog("[bb_probe] camvec: camera path OFF for %s - /data/bb_probe/camvec-%s.strike exists (count 2: the camera set-up "
              "of two sessions in a row did not reach 600 good FG frames - a crash, or a quit both times); delete that file or "
@@ -150,6 +151,14 @@ void gv_campub_set(int decided, int struck, void *(*dm)(size_t, size_t, int), in
              "/data/bb_probe/camvec switches it off\n", decided == CAM_PUB_FORCED ? "forced" : "on by default", g_title,
              decided == CAM_PUB_FORCED ? "" : " and FG runs on the canvas of a base PS4 at 1920x1080 SDR");
 }
+// IO thread: the follow of cam_mv, on by default, is about to map its memory and to walk the game's lists. The same scope and the same mark as below
+static int camfol_may_start(void)
+{
+    if (!g_cammv_dflt) return 1;   // the player's own file: as it says
+    if (!CP.scope || !CP.scope(0)) return 0;
+    return CP.arm && CP.arm() ? 1 : -1;
+}
+static void camfol_start_refused(void) { if (g_cammv_dflt && CP.drop) CP.drop(); }
 // IO thread (gv io tick, main.c holds g_io_gate): the one-time set-up of the camera path
 static void campub_io_tick(void)
 {

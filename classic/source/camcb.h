@@ -178,8 +178,8 @@ const char *cam_stage_name(uint8_t stage);
 const char *cam_kind_name(uint8_t kind);
 
 // ---- cam_mv (camnet): camera-derived motion for the canvas vector path -----------------------------------------------
-// Flag /data/bb_probe/cam_mv (needs cam_cb armed as well): no file / "0" / "off" -> 0 (bit-identical: no memory, no
-// pass, no log); "*" / "1" / "all" / "on" -> every title; otherwise the CUSA ids listed (spaces, commas, new lines).
+// Flag /data/bb_probe/cam_mv (needs cam_cb armed as well): "0" / "off" -> 0 (no memory, no pass, no log;
+// no file at all is camfollow.h's to say); "*" / "1" / "all" / "on" -> every title; otherwise the CUSA ids listed (spaces, commas, new lines).
 int cam_mv_flag_decide(const char *text, const char *title, cam_same_title_fn same_fn);
 
 enum {

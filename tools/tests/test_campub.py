@@ -255,6 +255,7 @@ C_PRE = r"""
 static char g_title[16] = "CUSA08519";
 static int g_camrun = 0, g_camcap = 0, g_cammv = 0, g_camcb = 1, g_scan_only = 0, g_zfg = 0, g_zfg_cam = 0, novec = 0;
 static int gvcam_no_vectors(void) { return novec; }
+static int g_cammv_dflt = 0, struck_n = 0; static void camfol_struck(void) { struck_n++; }
 static void *(*g_gv_dm_only)(size_t, size_t, int) = NULL;
 static void *g_camvec_blk = NULL;
 typedef struct { int x; } camtrust_mb_t;
@@ -320,6 +321,17 @@ int main(void)
     reset(); novec = 1; dm_ok = 0; gv_campub_set(CAM_PUB_DEFAULT, 0, dm_fn, scope_fn, arm_fn, drop_fn);
     campub_io_tick(); campub_io_tick();
     ASSERT(!g_camrun && arm_n == 1 && prealloc_n == 1 && drop_n == 1 && strstr(said, "DirectMemory refused"));
+    /* 7b. the camera the canvas reads, on by default: the same scope, the same mark, before its memory; its own file: no question asked */
+    reset(); g_cammv = 1; struck_n = 0; gv_campub_set(CAM_PUB_DEFAULT, 0, dm_fn, scope_fn, arm_fn, drop_fn);
+    ASSERT(camfol_may_start() == 1 && !arm_n); camfol_start_refused(); ASSERT(!drop_n && !struck_n);
+    g_cammv_dflt = 1; scope_ok = 0; ASSERT(camfol_may_start() == 0 && !arm_n);          /* not now: asked again */
+    scope_ok = 1; ASSERT(camfol_may_start() == 1 && arm_n == 1); camfol_start_refused(); ASSERT(drop_n == 1);
+    arm_ok = 0; ASSERT(camfol_may_start() == -1 && arm_n == 2); arm_ok = 1;
+    novec = 1; for (int i = 0; i < 100; i++) campub_io_tick();
+    ASSERT(!g_camrun && !prealloc_n && arm_n == 2);                                      /* one owner of the camera, one mark */
+    gv_campub_set(CAM_PUB_DEFAULT, 1, dm_fn, scope_fn, arm_fn, drop_fn); ASSERT(struck_n == 1);
+    memset(&CP, 0, sizeof(CP)); ASSERT(camfol_may_start() == 0);                         /* main.c has not said anything yet */
+    g_cammv = g_cammv_dflt = 0;
     /* 8. the session's trust loss: one line, one notice */
     reset(); int s0 = say_n;
     campub_lost(); campub_lost(); campub_lost();

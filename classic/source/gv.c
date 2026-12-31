@@ -607,7 +607,7 @@ static int g_mvw_sq = 0;                                // submit thread: the la
 static int g_uv_gone = 0;                               // IO thread: three looks in a row without it: the one of the record is not seeded again before a look has seen it
 #define V4_DEAD_US  120000000u                          // every decode failed: not picked again for so long (addresses move here)
 #define V4_CACHED   3u                                  // scans without a candidate before a title with stored 16_16 vectors gets a light walk
-static void vprobe_load(void);                          // gvprobe.h, the flag file vec_probe
+static void vprobe_load(void);                          // gvprobe.h, the flag file vec_probe (none: 2)
 static void vprobe_arm(int mode);
 static int g_heavy = 1;
 static volatile int g_light_scan = 0;                   // the scan under way (g_scan_state) is a light walk
@@ -889,7 +889,7 @@ static volatile uint64_t g_gvc_ban_addr = 0;
 static volatile uint64_t g_gvc_drop_addr = 0; static float g_gvc_drop_dec[4];   // written before GVC_REQ_V_DROP is set
 static int g_gvc_vscore = 0, g_gvc_vtok = 0;
 static int g_camcb = 0, g_gvc_cam_dirty = 0;
-// camnet: /data/bb_probe/cam_mv (with cam_cb): the canvas builds motion vectors from the trusted camera (gvcam.h follow);
+// camnet: /data/bb_probe/cam_mv (with cam_cb; no file: on for a base PS4, camfollow.h): the canvas builds motion vectors from the trusted camera (gvcam.h follow);
 // g_cammv_conf = the canvas check confirmed them (good >= bad): only then the camera counts for SEARCH -> LOCKED
 static int g_cammv = 0;
 // camcap (dev switch /data/bb_probe/camcap, camcap.h): the title is run as if it had no game vectors while the camera
@@ -2234,7 +2234,21 @@ static void camfit_copy_note(uint32_t f);
 #define GVCAM_FIT_COPY(f) camfit_copy_note(f)
 #endif
 #include "gvcam.h"     // Stage 1 camera CB observation: uses the statics + gvpairs above
-#include "camfollow.h" // camnet: cam_mv follow of the trusted camera CB (inert without /data/bb_probe/cam_mv)
+// without a cam_mv file: on where it has been proven (base PS4), and nobody has said something about the camera path in camvec
+static int camfol_default_on(void)
+{
+    if (sceKernelIsNeoMode()) return 0;
+    int fd = sceKernelOpen(GV_DIR "/camvec", 0, 0);
+    if (fd < 0) return 1;
+    sceKernelClose(fd);
+    return 0;
+}
+static int camfol_may_start(void);        // camcap.h: the crash guard and the scope of the camera path
+static void camfol_start_refused(void);
+#define CF_DEFAULT_ON() camfol_default_on()
+#define CF_MAY_START() camfol_may_start()
+#define CF_START_REFUSED() camfol_start_refused()
+#include "camfollow.h" // camnet: cam_mv follow of the trusted camera CB
 static volatile uintptr_t g_walk_sp = 0;   // stack of the walk under way (gv_in_walk), 0 = none
 #include "velfind.h"   // the velocity in an integer target that moves from frame to frame (dev builds: looks only)
 #undef gvp_map            // CAMPROD R9b: the routing above ends with gvcam.h / camfollow.h
@@ -3396,7 +3410,7 @@ static void vprobe_load(void)
 {
     char b[16];
     int fd = sceKernelOpen(GV_DIR "/vec_probe", 0, 0);
-    if (fd < 0) return;
+    if (fd < 0) { vprobe_arm(2); return; }   // no file: measure and order
     long n = (long)sceKernelRead(fd, b, sizeof(b) - 1);
     sceKernelClose(fd);
     vprobe_arm(n > 0 && b[0] == '2' ? 2 : n > 0 && b[0] == '1' ? 1 : 0);
@@ -4612,7 +4626,7 @@ static void gvf_tick(void)
     }
 }
 #if GV_VPROBE
-#include "gvprobe.h"   // every candidate measured at once (off without the file vec_probe)
+#include "gvprobe.h"   // every candidate measured at once (on without the file vec_probe)
 #endif
 #endif
 #if GV_CAMFIT
