@@ -2230,6 +2230,9 @@ static void gvcam_fit_tick(void);
                    (c)->base, (ci), (bank), (hom), (pv), (cv), (hst), (f_prev), (f_curr), (zgrid), (zrev), (gw), (gh), (ev))
 #define GVCAM_FIT_ARM() gvcam_fit_arm()
 #define GVCAM_FIT_TICK() gvcam_fit_tick()
+static uint32_t gvcam_fit_points(int ci);
+#define GVCAM_FIT_POINTS(ci) (g_cammv ? gvcam_fit_points(ci) : 0u)
+#define GVCAM_NO_FOLLOW(c) (g_cammv && !g_camcap && ((c)->cam_rel || CF_GPU_ONLY((c)->flags, (c)->stage, (c)->prefer_gpu)))
 static void camfit_copy_note(uint32_t f);
 #define GVCAM_FIT_COPY(f) camfit_copy_note(f)
 #endif
@@ -4834,6 +4837,14 @@ static camfit_judge_t *camfit_judge_for(int ci, uint32_t key, uint32_t gen, uint
     }
     return &g_cfj[m->pool];
 }
+static uint32_t gvcam_fit_points(int ci)
+{
+    const cf_cand_t *m = ci >= 0 && ci < (int)GVCAM_MAX_CAND ? &g_cfc[ci] : NULL;
+    if (!m || !m->used || m->pool < 0 || g_cfj_owner[m->pool] != ci || m->gen != GCAM.cand[ci].fit_gen) return 0u;
+    uint32_t n = 0;
+    for (uint32_t l = 0; l < CAMFIT_LAGS; l++) if (g_cfj[m->pool].lag[l].npts > n) n = g_cfj[m->pool].lag[l].npts;
+    return n < CAMFIT_MIN_PTS ? n : CAMFIT_MIN_PTS;
+}
 static int gvcam_fit_step(cam_trust_t *tr, uint32_t key, uint32_t gen, uint64_t base, int ci, int bank,
                           const cam_hom_t *hom, const cam_vp_t *pv, const cam_vp_t *cv, int hst, uint32_t f_prev,
                           uint32_t f_curr, const float *zgrid, int zrev, uint32_t gw, uint32_t gh, const cam_eval_t *ev)
@@ -4842,7 +4853,7 @@ static int gvcam_fit_step(cam_trust_t *tr, uint32_t key, uint32_t gen, uint64_t 
     cf_cand_t *m = &g_cfc[ci];
     camfit_judge_t *jd = camfit_judge_for(ci, key, gen, f_curr);
     if (!jd) return 0;
-    if (g_cammv && cv && cv->cam_rel) return cam_trust_apply(tr, 0);   // no world position in it: the follow could not use it (camfollow.h), and a trust ends the search
+    if (GVCAM_NO_FOLLOW(&GCAM.cand[ci]) || (g_cammv && cv && cv->cam_rel)) return cam_trust_apply(tr, 0);   // the follow could not use it (camfollow.h), and a trust ends the search
     camfit_judge_pair(jd, f_curr, f_prev, camfit_skip(pv, cv, hst, f_prev, f_curr), hom, pv, cv);
     static camfit_ownf_t own[CFO_N];   // gvcam's evaluation thread only; too large for its stack
     const uint32_t n = camfit_own_since(jd->have_done, jd->done_f, own);
