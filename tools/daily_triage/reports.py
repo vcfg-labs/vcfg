@@ -249,6 +249,15 @@ def newest_crashes(state: dict, cusa: str, count: int = 3) -> list[str]:
     return [f.path for f in sorted(found, key=lambda f: (f.stamp, f.path), reverse=True)[:count]]
 
 
+def newest_betas(state: dict, consoles: list[str], after: str, count: int = 2) -> list[str]:
+    """The newest beta archives of these consoles that the index knows; those newer than the stamp `after` first."""
+    wanted = {c.upper() for c in consoles}
+    found = [f for paths in _known(state).values() for f in map(parse_path, paths)
+             if f and f.kind == "beta" and f.path.split("/")[1].upper() in wanted]
+    found.sort(key=lambda f: (f.stamp > after, f.stamp, f.path), reverse=True)
+    return [f.path for f in found[:count]]
+
+
 def download_reports(sftp: Sftp, state: dict, wanted: list[str], target: Path, settings: Settings,
                      deadline: Deadline, log) -> tuple[list[ReportFile], list[dict]]:
     """The files in the order of `wanted`, within the limits. Returns files and skipped items."""

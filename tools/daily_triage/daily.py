@@ -16,7 +16,7 @@ from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-from daily_triage import analyse, collect, plan, post, reports, safety, schedule  # noqa: E402
+from daily_triage import analyse, collect, plan, post, reports, safety, schedule, users  # noqa: E402
 from daily_triage.common import (  # noqa: E402
     BLOCKLIST_NAME, CONFIG_NAME, REPO_ROOT, RUN_ID_RE, STOP_NAME, Busy, Deadline, Log, PublicDiscord, PublicGh, RunLock,
     Settings, TriageError, config_dir, data_dir, load_settings, new_run_id, posting_blocker, read_json, redact,
@@ -79,7 +79,7 @@ def update_plan(settings: Settings, run: Path, log) -> None:
 
 
 def finish(settings: Settings, state: dict, run: Path, results: list[dict], dry_run: bool, log) -> None:
-    """Move the read positions. A dry run moves nothing: chat waits for the first real run."""
+    """Move the read positions and keep the setup answers. A dry run does neither: chat waits for the first real run."""
     collection = read_json(run / "collection.json")
     if dry_run:
         state["dry_run_done"] = True
@@ -121,6 +121,12 @@ def finish(settings: Settings, state: dict, run: Path, results: list[dict], dry_
             chat["issues_from"] = max(chat["issues_from"], start)
             chat["issues"] = {n: u for n, u in chat["issues"].items() if u >= chat["issues_from"]}
     write_json(settings.state_file, state)
+    stated = users.stated_setup(run / "output" / "users.json", collection.get("people", {}), log)
+    if stated:
+        now = datetime.now(UTC)
+        memory = users.load(settings.users_file, now)
+        users.remember_setup(memory, stated, now)
+        users.save(settings.users_file, memory, now)
 
 
 def trouble(collection: dict, results: list[dict]) -> list[str]:

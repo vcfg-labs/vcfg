@@ -95,6 +95,10 @@ class Settings:
         return self.data / "state.json"
 
     @property
+    def users_file(self) -> Path:
+        return self.data / "users.json"
+
+    @property
     def runs(self) -> Path:
         return self.data / "runs"
 

@@ -9,7 +9,8 @@ One run does this:
    public repository. When there is nothing new, the run stops here: no reports, no analysis.
 2. **Pick reports.** A small model (`claude -p --model haiku`, no tools) reads the new messages. It names the games
    with a crash, lag or other defect, as CUSA ids, and the log ids that users quote. The tool downloads by SFTP the
-   quoted logs and the 3 newest crash reports of each named game. Other reports stay on the server.
+   quoted logs, the 2 newest beta archives of each known user who wrote (see `users.json` below) and the 3 newest
+   crash reports of each named game. Other reports stay on the server.
 3. **Group.** Crashes are grouped by signal, thread, place in the module and Title ID (CUSAxxxxx).
 4. **Analyse.** `claude -p` reads the collected data and this repository. It writes only into the folder of the run.
 5. **Plan.** The next-beta plan is updated: new, still open, fixed.
@@ -199,8 +200,16 @@ If the computer crashes in the middle of a post, the next run first looks whethe
 | `daily.log` | Log of all runs, without secrets |
 | `runs/<time>/` | Everything of one run. Deleted after `KEEP_DAYS` days |
 | `state.json`, `sftp.json` | What was read and posted. Do not delete them |
+| `users.json` | What the tool knows of each person, by Discord id or GitHub login: VCFG ids, log ids and games from the logs they quoted, and their setup answers (loader, GoldHEN version, browser or Blu-ray). On Linux only you can read it |
 
 The run folders hold chat texts and user logs. Do not share them and do not commit them.
+
+`users.json` grows like this: when a user quotes a log id and the tool reads that report, it links the user to the
+VCFG ids, the log id and the game of the report. When that user writes again, the run also downloads the newest beta
+archives of those VCFG ids. Claude sees this memory only under the labels of the run (U1, U2, ...), with log ids,
+games and setup answers, never with a Discord id or a VCFG id, so it does not ask twice for the same setup. It writes
+the setup answers that people gave into `output/users.json`; a live run keeps them, after a strict check. Setup answers
+are forgotten after 30 days, a person after 180 days without a message.
 
 ## Limits
 
@@ -213,7 +222,7 @@ The run folders hold chat texts and user logs. Do not share them and do not comm
   again only after new messages. Put such a channel in `DISCORD_EXCLUDE_CHANNEL_IDS` to save the work.
 
 A run downloads only the reports that the new messages need: first the logs quoted in a thread, channel or issue,
-then the 3 newest crash reports of each game that the first pass names (at most 10 games). It downloads at most
+then the 2 newest beta archives of each known user who wrote, then the 3 newest crash reports of each game that the first pass names (at most 10 games). It downloads at most
 `MAX_REPORT_FILES` files and `MAX_REPORT_MB` megabytes, and no file over `MAX_FILE_MB`. A run without new messages
 downloads nothing and does not call the analysis. When the first pass fails or gives a wrong answer, the tool uses
 only the log ids and CUSA ids that it finds in the text itself. A run lists only the server folders that changed. On

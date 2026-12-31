@@ -13,7 +13,7 @@ from functools import cache
 from pathlib import Path
 
 import triage_logs
-from daily_triage import analyse, crashes, reports, unpack
+from daily_triage import analyse, crashes, reports, unpack, users
 from daily_triage.common import Deadline, Settings, TriageError, read_json, replace_file, write_json
 from daily_triage.unpack import Budget, NoRoom, NotWritten, UnsafeArchive
 from discord_intake import intake
@@ -29,6 +29,7 @@ MENTION_ID_RE = re.compile(r"<@!?(\d+)>")
 GH_TEAM = {"OWNER", "MEMBER", "COLLABORATOR"}
 WAIT_LABELS = ("needs-info", "needs-report")
 CLOSE_AFTER = timedelta(days=14)
+PEOPLE_ROLES = {"user", "reporter"}
 
 
 class People:
@@ -301,6 +302,7 @@ def collect_issues(gh, settings: Settings, state: dict, people: People, log) -> 
             "labels": [lb["name"] for lb in issue.get("labels") or []], "cusa": cusa, "versions": versions,
             "log_ids": crashes.find_log_ids(text), "created": issue["createdAt"],
             "author": people.label("gh:" + opener), "text": people.clean(issue.get("body") or ""),
+            "role": "maintainer" if opener.casefold() in settings.maintainer_logins else "reporter",
             "comments": [{"time": c["createdAt"], "author": people.label("gh:" + str((c.get("author") or {}).get("login"))),
                           "role": "maintainer" if issue_is_ours(c, settings) else
                           "reporter" if str((c.get("author") or {}).get("login")) == opener else "user",
@@ -436,6 +438,25 @@ def restart_chat(state: dict, hours: int, now: datetime) -> None:
         chat[key] = {}
 
 
+def said(threads: list[dict], channels: dict[str, dict], issues: list[dict],
+         issues_from: str) -> list[tuple[str, str, bool]]:
+    """(author label, text, new in this run) of what people wrote, without the team and bots."""
+    out = []
+    for t in threads:
+        first = t["messages"][0] if t["messages"] else None
+        if first and t["target"] == f"thread:{first['id']}" and first["role"] in PEOPLE_ROLES:
+            out.append((first["author"], t["title"], int(first["id"]) >= int(t["new_from"])))
+        out += [(m["author"], m["text"], int(m["id"]) >= int(t["new_from"]))
+                for m in t["messages"] if m["role"] in PEOPLE_ROLES]
+    out += [(m["author"], m["text"], True) for c in channels.values() for m in c["messages"]
+            if m["role"] in PEOPLE_ROLES]
+    for i in issues:
+        posts = [{"author": i["author"], "role": i["role"], "text": f"{i['title']}\n{i['text']}", "time": i["created"]},
+                 *i["comments"]]
+        out += [(p["author"], p["text"], p["time"] >= issues_from) for p in posts if p["role"] in PEOPLE_ROLES]
+    return out
+
+
 def chat_text(threads: list[dict], channels: dict[str, dict], issues: list[dict], limit: int = 4000) -> str:
     """The new messages for the first pass, at most `limit` characters of each thread, channel or issue."""
     parts = [t["title"] + "\n" + "\n".join(m["text"] for m in t["messages"])[-limit:] for t in threads]
@@ -468,6 +489,7 @@ def run_collect(settings: Settings, state: dict, sftp_state: dict, run: Path, *,
             log(f"{name} failed: {text}")
 
     people, budget = People(settings, None), Budget()
+    memory = users.load(settings.users_file, now)
     attachments = Attachments(client, inp / "attachments", budget, settings, deadline)
 
     def discord() -> None:
@@ -519,11 +541,17 @@ def run_collect(settings: Settings, state: dict, sftp_state: dict, run: Path, *,
         save_sftp(sftp_state)
         wanted = sorted({p for paths in found.values() for p in paths}, key=lambda p: p.rsplit("/", 1)[-1],
                         reverse=True)
+        wanted += [p for label in active if (user := memory.get(out["people"][label]))
+                   for p in reports.newest_betas(sftp_state, user["vcfg_ids"], users.last_log(user))]
         wanted += [p for game in games for p in reports.newest_crashes(sftp_state, game)]
         files, skipped = reports.download_reports(sftp, sftp_state, wanted, run / "raw", settings, deadline, log)
         done, refused = read_reports(files, run / "raw", inp / "logs", budget, log)
         out["reports"] = len(done)
         entries.extend(done)
+        read = {e["id"]: e for e in done}
+        for log_id in quotes.keys() & read.keys():
+            for label in quotes[log_id]:
+                users.link(memory, out["people"][label], read[log_id], now)
         out["skipped"].update(reports=skipped + refused, folders=left, log_ids=sorted(set(quoted) - set(found)))
         log(f"reports: {len(done)} read for {len(found)} log ids and {len(games)} games, "
             f"{len(skipped)} left or failed, {len(left)} folders not listed")
@@ -534,12 +562,24 @@ def run_collect(settings: Settings, state: dict, sftp_state: dict, run: Path, *,
         else:
             source(name, step)
     out["new_chat"] = sum(map(_from_people, [*threads, *channels.values(), *issues]))
+    spoken = said(threads, channels, issues, chat["issues_from"])
+    keys = {label: key for key, label in people.names.items()}
+    out["people"] = {label: keys[label] for label, _, _ in spoken}
+    active = {label for label, _, new in spoken if new}
+    quotes: dict[str, set[str]] = {}
+    for label, text, _ in spoken:
+        for i in crashes.find_log_ids(text):
+            quotes.setdefault(i, set()).add(label)
     if sftp is None:
         out["errors"].append("SFTP: not configured")
     elif out["new_chat"]:
         source("SFTP", server)
 
     entries.extend(attachments.entries)
+    for label in active:
+        users.touch(memory, out["people"][label], now)
+    if memory:
+        users.save(settings.users_file, memory, now)
     skipped = out["skipped"]
     write_json(inp / "threads.json", threads)
     write_json(inp / "channels.json", channels)
@@ -552,6 +592,7 @@ def run_collect(settings: Settings, state: dict, sftp_state: dict, run: Path, *,
                                       "log_ids_not_found": skipped.get("log_ids", []),
                                       "skipped": {k: len(v) for k, v in skipped.items()}})
     write_json(inp / "releases.json", out["releases"])
+    write_json(inp / "users.json", users.for_claude(memory, out["people"]))
     write_json(inp / "previous_plan.json", read_json(settings.plan_file, {"items": []}))
     out["cursors"] = chat
     write_json(run / "collection.json", out)
