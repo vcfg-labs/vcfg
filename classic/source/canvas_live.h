@@ -1978,9 +1978,11 @@ static void cv_gov_sample(uint64_t now, uint32_t dt_us, uint32_t gpu_us, uint32_
             cv_gov_step_off(now, cv_gov_before, t_nat)) return;
         {
             uint64_t gap = cv_gov_gap_next(cv_gov_gap_us, cv_gov_gap_tier == cv_gov_meas_tier);
-            if (gap != cv_gov_gap_us && gap != CV_GOV_MEAS_GAP_US)
-                lg("CANVAS: budget governor: the same verdict on tier %u again: the next window without FG not before %u s\n",
-                   cv_gov_meas_tier, (uint32_t)(gap / 1000000ull));
+            if (gap != cv_gov_gap_us && gap != CV_GOV_MEAS_GAP_US) {
+                int quant = cv_gov_on_divisor((uint32_t)((int32_t)t_nat + cv_gov_before), vb_us, felt);   /* QUANT cuts the wait, say so */
+                lg("CANVAS: budget governor: the same verdict on tier %u again: the next window without FG not before %u s%s\n",
+                   cv_gov_meas_tier, (uint32_t)(cv_gov_quant_wait(gap, quant) / 1000000ull), quant ? " (on a refresh divisor)" : "");
+            }
             cv_gov_gap_us = gap; cv_gov_gap_tier = cv_gov_meas_tier;
         }
         cv_gov_tier = cv_gov_meas_tier;
