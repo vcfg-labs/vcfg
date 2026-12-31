@@ -50,7 +50,7 @@ class GovGap(unittest.TestCase):
         self.assertIn("cv_gov_gap_us = 0ull;", dear, "another verdict resets the gap")
         self.assertLess(win.index("cv_gov_gap_next(cv_gov_gap_us, cv_gov_gap_tier == cv_gov_meas_tier)"),
                         win.index("back on tier %u for its own fresh window"))
-        self.assertIn("(cv_gov_gap_us ? cv_gov_gap_us : CV_GOV_MEAS_GAP_US)", CV)
+        self.assertIn("cv_gov_quant_wait(cv_gov_gap_us ? cv_gov_gap_us : CV_GOV_MEAS_GAP_US, quant)", CV)   # QUANT: test_gov_quant.py
         self.assertEqual(CV.count("CV_GOV_MEAS_GAP_US ?"), 0)
 
 
