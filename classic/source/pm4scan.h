@@ -180,7 +180,7 @@ typedef struct {
     uint8_t  stage;                   // 0 VS, 1 PS, 2 CS
     uint8_t  ud_slot;                 // 0..14
     uint8_t  kind;                    // 0 V#, 1 SRT
-    uint8_t  found;                   // 1 once resolved in this frame
+    uint8_t  found;                   // 1 once resolved in this frame, 2 = and taken by cam_accept
     uint8_t  nalt;                    // CAMLIVE2: distinct later VAs seen on this pass (0..max_alt)
     uint8_t  max_alt;                 // CAMLIVE2: extra distinct VAs to collect before watch_done (0 = stop on first)
     uint16_t tbl_dw;                  // 0xFFFF = inline V# / direct SRT, else EUD dword offset
@@ -288,6 +288,10 @@ typedef struct {
     // crashfix (CUSA29533): optional end of the VM region a descriptor table starts in. The table read is clamped to it
     // (a table does not span regions; the fixed 128-dword read did, into a region the game released). NULL = no clamp.
     pm4_region_end_fn region_end;
+    // camera follow: asked once per distinct address a watched binding resolves to (pm4_cam_watch_t with max_alt > 0).
+    // 1 = this is the camera's buffer: it becomes resolved_base, found = 2, and the watch is done. Without it a binding
+    // with fewer than max_alt addresses is walked to the end of the budget. NULL = as before.
+    int (*cam_accept)(uint64_t va, uint32_t bytes, void *user);
     uint32_t budget_us;         // walk time per frame (all calls), then abort
     uint32_t max_dwords;        // total dwords per frame
     uint64_t display[8]; uint32_t ndisplay;  // display buffer addresses (excluded from candidates)

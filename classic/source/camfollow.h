@@ -57,6 +57,7 @@ static int g_cammv_read = 0;
 static struct {
     uint32_t seq, frames, used, walks, walk_us_sum, walk_us_max, notfound, nocopy, cuts, camrel, bad, noprev, busy;
     uint32_t timeouts;               // R10b: walks that hit their budget (PM4_ABORT_TIME)
+    uint32_t taken;                  // walks ended by camfol_accept
     int      ok, dead, said_dead, said_on;
     cam_vp_t vp;                     // the current matrix of the last capture (canvas frame seq)
     uint64_t t_log;
@@ -69,6 +70,35 @@ static struct {
     uint8_t  last_layout;
     uint32_t ud_reg;                 // camcap R12b: the SH register of the binding's V# word 0 (inline V# only, else 0)
 } CF;
+
+// The binding of a ring / per-draw buffer has several addresses a frame: the scene camera, shadow and cube cameras,
+// buffers without a matrix. The right one is the first that holds a matrix with the trusted camera's lens and a world
+// position, and the walk ends there (pm4_frame_t.cam_accept). Before, it collected up to 16 addresses and looked
+// afterwards: with fewer of them it went on to the end of its budget, 2 ms of the game's submit thread in every frame
+// (CUSA05571). g_lock is held around the walk: one user of the statics
+static struct { float fx, fy; uint32_t off_dw; uint8_t zmode, layout, want_world; } s_cf_acc;
+static int camfol_accept(uint64_t va, uint32_t bytes, void *user)
+{
+    (void)user;
+    static uint32_t s_w[1024];
+    uint32_t ndw = ((bytes + 3u) & ~3u) / 4u;
+    if (ndw > 1024u) ndw = 1024u;
+    if (va < 0x100000ull || va >= (1ull << 47) || (va & 3ull) || ndw < 16u) return 0;
+    if (!mem_ok((uintptr_t)va, (size_t)ndw * 4u, CF_CPU_NEED)) return 0;
+    if (!vcfg_probe_copy(s_w, (const void *)(uintptr_t)va, (size_t)ndw * 4u)) return 0;
+    uint32_t od = s_cf_acc.off_dw;
+    uint8_t lay = s_cf_acc.layout;
+    cam_vp_t vp;
+    if (!cam_refind_at(s_w, ndw, s_cf_acc.fx, s_cf_acc.fy, s_cf_acc.zmode, &od, &lay)) return 0;
+    return !s_cf_acc.want_world || (cam_extract_vp_at(s_w, ndw, od, lay, &vp) && !vp.cam_rel);
+}
+
+// the copy of a followed binding that is searched for its matrix (several addresses a frame), not read at a fixed place
+static int camfol_searched(const gvcam_plan_t *pl, int w, uint32_t ndw)
+{
+    return (pl->watch[w].kind == CAM_KIND_SRT || ((pl->flags[w] & PM4_CAMF_RING) && ndw <= 512u)) &&
+           !(pl->layout[w] & CAM_LAYOUT_SPLIT) && pl->prev_dw[w] < 0 && ndw >= 16u;
+}
 
 // plugin load (after gv_probe_load / gv_cam_load): the flag, once
 void gv_cam_mv_load(void)
@@ -162,10 +192,10 @@ static void camfol_io_tick(uint64_t now)
     }
     if (CF.frames && now - CF.t_log >= 10000000ull) {
         CF.t_log = now;
-        char t[300];
-        snprintf(t, sizeof(t), "GVCAM cam_mv follow: frames %u used %u | walks %u (%u us avg, %u max) not found %u, "
+        char t[360];
+        snprintf(t, sizeof(t), "GVCAM cam_mv follow: frames %u used %u | walks %u (%u us avg, %u max; %u ended at the camera, %u out of time) not found %u, "
                  "no copy %u, no prev %u, cuts %u, camrel %u, bad %u, busy %u, CB moved %u | canvas confirmed %d",
-                 CF.frames, CF.used, CF.walks, CF.walks ? CF.walk_us_sum / CF.walks : 0u, CF.walk_us_max, CF.notfound,
+                 CF.frames, CF.used, CF.walks, CF.walks ? CF.walk_us_sum / CF.walks : 0u, CF.walk_us_max, CF.taken, CF.timeouts, CF.notfound,
                  CF.nocopy, CF.noprev, CF.cuts, CF.camrel, CF.bad, CF.busy, CF.moved,
                  __atomic_load_n(&g_cammv_conf, __ATOMIC_ACQUIRE));
         gvcam_say(t);
@@ -226,12 +256,20 @@ int gv_cam_mv_capture(uint32_t seq, float h[16])
                        &pf->trk_ordinal);
         pf->ncam_watch = 1u;
         pf->cam_watch[0] = pl.watch[w];
+        const gvcam_cand_t *cc = &GCAM.cand[ci];
+        if (!camfol_searched(&pl, w, ((bytes + 3u) & ~3u) / 4u)) pf->cam_watch[0].max_alt = 0u;   // the first address is the one read
+        else if (cc->fx > 0.f) {
+            s_cf_acc.fx = cc->fx; s_cf_acc.fy = cc->fy; s_cf_acc.zmode = cc->zmode; s_cf_acc.want_world = !cc->cam_rel;
+            s_cf_acc.off_dw = pl.off_dw[w]; s_cf_acc.layout = pl.layout[w];
+            pf->cam_accept = camfol_accept;
+        }
         pm4_frame_begin(pf);
         pm4_defer_walk(pf, &g_cfm->dq);
         CF.walks++;
         CF.walk_us_sum += pf->us;
         if (pf->us > CF.walk_us_max) CF.walk_us_max = pf->us;
         if (pf->abort == PM4_ABORT_TIME) CF.timeouts++;
+        if (pf->cam_watch[0].found == 2u) CF.taken++;
         CF_FOLLOW_NOTE(&GCAM.cand[ci], pf->cam_watch[0].found ? 1 : 0);
         if (!pf->cam_watch[0].found) { __atomic_store_n(&g_lock, 0u, __ATOMIC_RELEASE); CF.notfound++; CF.ok = 0; return 0; }
         va = pf->cam_watch[0].resolved_base;
@@ -253,8 +291,7 @@ int gv_cam_mv_capture(uint32_t seq, float h[16])
     uint32_t ndw = ((bytes + 3u) & ~3u) / 4u;
     if (ndw > 1024u) ndw = 1024u;
     uint8_t layout = pl.layout[w];   // CAMSPLIT-b S2: from the published plan
-    int srt_full = (pl.watch[w].kind == CAM_KIND_SRT || ((pl.flags[w] & PM4_CAMF_RING) && ndw <= 512u)) &&
-                   !(layout & CAM_LAYOUT_SPLIT) && pd < 0 && ndw >= 16u;
+    int srt_full = camfol_searched(&pl, w, ndw);
     int pair = pd >= 0 && (uint32_t)pd != od && (uint32_t)pd + 16u <= ndw && (uint32_t)pd + 16u <= 1024u;
     float cfx = GCAM.cand[ci].fx, cfy = GCAM.cand[ci].fy;
     uint8_t czm = GCAM.cand[ci].zmode;
