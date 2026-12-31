@@ -87,6 +87,7 @@ static struct {
     pm4_names_t k;
     uint32_t walks, cut, late, broken, us, us_max, dw, frames;   // since the last line; cut: from inside the frame
     uint64_t next;
+    uint32_t judged, changed, said_at, say, wc, f;   // strict (sst): walks that count, those it would judge otherwise, frame of the last such line; this walk's line
 } g_vn_t;
 static int vf_readable(const void *p, size_t n, void *u) { (void)u; return mem_okc(&g_vf.mc, (uintptr_t)p, n, PROT_CPU_READ); }
 // submit thread(s): every call of the game (gv_look_submit), whatever the scanner does. The first list behind the end of a frame ends what was known of
@@ -168,6 +169,14 @@ static uint32_t vn_walk(uint32_t nl)   // submit thread, lock held: the nl lists
         }
         if (!k->part) { g_vn_t.seen = mask; g_vn_t.parts = 0; }
         g_vn_t.far = !mask || (k->part && ((g_vn_t.seen & ~mask) || ++g_vn_t.parts >= VN_WHOLE)) ? 0u : far + far / 4u + VN_BACK;
+        uint32_t wc = 0;   // whole today, not so by the strict rule
+        for (uint32_t i = 0; i < PM4_NAMES; i++) wc += (want >> i & 1u) && k->at[i] && k->st[i] == 1u && k->sst[i] == 2u;
+        const uint32_t f = g_vf.seq, j = ++g_vn_t.judged;
+        g_vn_t.changed += wc != 0u;
+        // the first 30, then every 600th; one that would change: the first 30 of them, then at most one in 60 frames
+        g_vn_t.say = j <= 30u || !(j % 600u) || (wc && (g_vn_t.changed <= 30u || f - g_vn_t.said_at >= 60u));
+        if (g_vn_t.say && wc) g_vn_t.said_at = f;
+        g_vn_t.wc = wc; g_vn_t.f = f;
     } else g_vn_t.far = 0;
     const uint32_t us = (uint32_t)(pm4_clock(NULL) - t0);
     g_vn_t.walks++; g_vn_t.cut += k->part; g_vn_t.late += k->late; g_vn_t.broken += k->gone != 0u && !k->late; g_vn_t.us += us; g_vn_t.dw += k->dw;
@@ -251,8 +260,16 @@ static uint32_t vn_named(uint64_t at[PM4_NAMES], uint32_t *set)
     while (__atomic_exchange_n(&g_vf.lock, 1u, __ATOMIC_ACQUIRE)) if (++tries > 100000u) return 0;
     // behind gv_frame_end (vout_ahead) nothing: the game may be writing the next frame into the lists of the one that ended, and they would name what is not drawn yet
     const uint32_t nl = g_vf.n;
+    g_vn_t.say = 0;
     if (g_vn_t.on && !g_vn_t.wait && nl && !g_vf.lost) { mask = vn_walk(nl); memcpy(at, g_vn_t.k.at, sizeof(g_vn_t.k.at)); *set = g_vn_t.set; }
+    const uint32_t say = g_vn_t.say, wc = g_vn_t.wc, f = g_vn_t.f, jn = g_vn_t.judged, ch = g_vn_t.changed;
+    const pm4_names_cnt_t c = g_vn_t.k.cnt;
     __atomic_store_n(&g_vf.lock, 0u, __ATOMIC_RELEASE);
+    if (say) {
+        lg("NAMES: f=%u draws=%u mask_unseen=%u cc_unseen=%u zslice_unseen=%u zinfo_unseen=%u stencil_w=%u sciss=%u sciss_unseen=%u lift=%u lift_unproven=%u would_change=%u\n",
+           f, c.draws, c.mask_unseen, c.cc_unseen, c.zslice_unseen, c.zinfo_unseen, c.stencil_w, c.sciss, c.sciss_unseen, c.lift, c.lift_unproven, wc);
+        lg("NAMES total: %u of %u judged frames would change\n", ch, jn);
+    }
     return mask;
 }
 static void vn_io(uint64_t now)   // io thread: a line every 10 s

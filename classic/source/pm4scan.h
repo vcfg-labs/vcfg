@@ -36,6 +36,10 @@
 #define CTX_CB_SHADER_MASK      0x08F   // which MRT outputs the bound pixel shader exports (set with the PS state)
 #define CTX_PA_SC_GENERIC_SCISSOR_BR 0x091
 #define CTX_PA_SC_VPORT_SCISSOR_0_BR 0x095
+#define CTX_PA_SC_SCREEN_SCISSOR_TL  0x00C   // each TL right in front of its BR
+#define CTX_PA_SC_WINDOW_SCISSOR_TL  0x081
+#define CTX_PA_SC_GENERIC_SCISSOR_TL 0x090
+#define CTX_PA_SC_VPORT_SCISSOR_0_TL 0x094
 #define CTX_PA_CL_VPORT_XSCALE  0x10F
 #define CTX_PA_CL_VPORT_XOFFSET 0x110
 #define CTX_PA_CL_VPORT_YSCALE  0x111
@@ -466,6 +470,7 @@ int pm4_find_cb(pm4_find_t *k, const uint32_t *dcb, uint32_t ndw);   // 1 = foun
 // registers have not been set since is one into anything: no target named before it is whole, and none is named by it.
 #define PM4_NAMES 8u
 typedef struct { uint64_t base; uint32_t slot, fmt, num, pitch, rows; } pm4_name_t;   // base 0: by slot and shape
+typedef struct { uint32_t draws, mask_unseen, cc_unseen, zslice_unseen, zinfo_unseen, stencil_w, sciss, sciss_unseen, lift, lift_unproven; } pm4_names_cnt_t;
 typedef struct {
     uint32_t n; pm4_name_t key[PM4_NAMES];
     int (*readable)(const void *p, size_t n, void *user);
@@ -476,6 +481,12 @@ typedef struct {
     uint32_t top, first[PM4_NAMES];                              // dwords of the lists themselves so far, and as target i was named first
     uint32_t cb[8][5], have[8], z[8], zhave, dirty;              // the registers of this frame
     uint32_t mask, smask, cc, dc;                                // CB_TARGET_MASK, CB_SHADER_MASK, CB_COLOR_CONTROL, DB_DEPTH_CONTROL: not set yet = everything is written
+    // strict: st beside it, but a draw whose write is not proven (mask, colour control or depth slice not set in this frame, a scissor smaller than
+    // the target) never makes an overwritten target whole again. Measured only, nothing reads it yet
+    uint8_t sst[PM4_NAMES];
+    uint32_t seen, sdirty, sc[8], mode0;                         // bits: NAMES_SEEN_*; screen, window, generic, viewport 0 scissor TL/BR; PA_SC_MODE_CNTL_0
+    uint64_t zmax;                                               // the largest target named in this frame
+    pm4_names_cnt_t cnt;                                         // of this walk
 } pm4_names_t;
 void pm4_names_begin(pm4_names_t *k);                                      // a new frame; the keys and callbacks stay
 void pm4_names_list(pm4_names_t *k, const uint32_t *dcb, uint32_t ndw);    // its lists in their order
