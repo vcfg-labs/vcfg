@@ -53,7 +53,7 @@ A imagem fica quebrada em um jogo desses? Desligue o FG nele.
 - Água, chuva ou fogo não desligam mais vetores que estão funcionando.
 
 ## Mais quadros
-- FPS lock 120 para telas de 100 / 120 Hz: um jogo leve pode rodar a 120 sem geração de quadros. Se ele ficar rápido demais, coloque 60.
+- **120 Hz: um jogo leve o bastante agora roda a 120 FPS reais**, com todos os quadros próprios, sem geração de quadros. É preciso uma tela de 100 / 120 Hz: coloque 120 Hz e FPS lock 120. Se o jogo ficar rápido demais, coloque 60.
 - Force FG a 60 Hz: um jogo que roda de 35 a 57 fps mantém os próprios quadros, e o VCFG preenche os espaços até 60.
 - Foram corrigidos vários casos em que a nossa própria espera custava quadros. Se um jogo ainda cair de 30 para 20 com o FG ligado, envie o log, por favor.
 

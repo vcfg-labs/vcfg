@@ -53,7 +53,7 @@ Gambarnya rusak di game seperti itu? Matikan FG di game itu.
 - Air, hujan, atau api tidak lagi mematikan vektor yang berfungsi.
 
 ## Lebih banyak frame
-- FPS lock 120 untuk layar 100 / 120 Hz: game yang ringan bisa berjalan di 120 tanpa frame generation. Jika berjalan terlalu cepat, atur ke 60.
+- **120 Hz: game yang cukup ringan kini berjalan di 120 FPS asli**, semua frame milik game itu sendiri, tanpa frame generation. Perlu layar 100 / 120 Hz: atur 120 Hz dan FPS lock 120. Jika game berjalan terlalu cepat, atur ke 60.
 - Force FG di 60 Hz: game yang berjalan di 35 sampai 57 fps tetap memakai frame-nya sendiri, dan VCFG mengisi celahnya sampai 60.
 - Beberapa kasus sudah diperbaiki, yaitu saat waktu tunggu dari pihak kami sendiri mengurangi frame. Jika sebuah game masih turun dari 30 ke 20 dengan FG aktif, tolong kirim lognya.
 

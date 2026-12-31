@@ -53,7 +53,7 @@ Is the picture broken in such a game? Turn FG off there.
 - Water, rain or fire no longer switch working vectors off.
 
 ## More frames
-- FPS lock 120 for 100 / 120 Hz displays: a light game can run at 120 without frame generation. If it runs too fast, set 60.
+- **120 Hz: a game that is light enough now runs at real 120 FPS**, all frames its own, without frame generation. You need a 100 / 120 Hz display: set 120 Hz and FPS lock 120. If the game runs too fast, set 60.
 - Force FG at 60 Hz: a game that runs at 35 to 57 fps keeps its own frames, and VCFG fills the gaps up to 60.
 - Several cases are repaired in which our own waiting cost frames. If a game still falls from 30 to 20 with FG on, please send the log.
 

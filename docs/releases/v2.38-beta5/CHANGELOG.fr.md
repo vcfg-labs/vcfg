@@ -53,7 +53,7 @@ L'image est cassée dans un de ces jeux ? Désactivez-y la FG.
 - L'eau, la pluie ou le feu ne désactivent plus des vecteurs qui fonctionnent.
 
 ## Plus d'images
-- FPS lock 120 pour les écrans 100 / 120 Hz : un jeu léger peut tourner à 120 sans génération d'images. S'il va trop vite, réglez sur 60.
+- **120 Hz : un jeu assez léger tourne maintenant à 120 FPS réels**, avec uniquement ses propres images, sans génération d'images. Il faut un écran 100 / 120 Hz : réglez 120 Hz et FPS lock 120. Si le jeu va trop vite, réglez sur 60.
 - Force FG à 60 Hz : un jeu qui tourne entre 35 et 57 fps garde ses propres images, et VCFG comble les trous jusqu'à 60.
 - Plusieurs cas où notre propre attente coûtait des images sont corrigés. Si un jeu tombe encore de 30 à 20 avec la FG activée, envoyez le log, s'il vous plaît.
 
