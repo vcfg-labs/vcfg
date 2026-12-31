@@ -2,13 +2,13 @@
 """QUANT / TIE (console CUSA10213, FPS lock 30 / 60 at 60 Hz): a probe of FULL made 20.0 fps against 20.4 on LITE, FULL was kept and the next
 look came a minute later; the game stayed at 20.0 while LITE makes 27-29 once it runs. A rate on a whole number of refreshes is held by the
 vsync and hides what a tier leaves to spare (canvas_live.h):
-  - cv_gov_on_divisor: the mean period within half the felt margin of k >= 2 refreshes;
+  - cv_gov_held: the mean period on k >= 2 refreshes within k us (rounding of vb_us) or 2 standard errors, never beyond half the felt margin;
   - cv_gov_tie: neither window faster by the felt margin beyond 2 standard errors (cv_gov_harm both ways); a late probe of FULL that ties with
     the tier below on a divisor gives way to that tier, the cheaper one for the GPU;
   - cv_gov_quant_wait: on a divisor the wait before the next look is cut to CV_GOV_MEAS_GAP_US (30 s), never below it, and only for the
     first looks (cv_gov_quant_first_*: fewer than two verdicts in a row; after that the old growing wait).
 Host-compiled: the pure helpers. Source checks: where they are applied. The whole loop: test_gpu_governor.py case 8c, and here (review of
-PR 89) the windows without FG of the real cv_gov_sample in 10 minutes per case, built twice: as it is and with cv_gov_on_divisor 0 (the
+PR 89) the windows without FG of the real cv_gov_sample in 10 minutes per case, built twice: as it is and with cv_gov_held 0 (the
 behaviour before QUANT). The new count is never higher.
 """
 import os
@@ -48,16 +48,14 @@ class GovQuant(unittest.TestCase):
         if not cc:
             raise unittest.SkipTest("no host C compiler")
         defs = "".join(l + "\n" for l in CV.split("\n") if l.startswith("#define CV_GOV_MEAS_GAP_US"))
-        body = (fn("static int cv_gov_harm(") + fn("static int cv_gov_on_divisor(") + line("static int cv_gov_quant_first_gap(") +
-                line("static int cv_gov_quant_first_pause(") + fn("static uint64_t cv_gov_quant_wait(") + fn("static int cv_gov_tie(") +
-                fn("static int cv_gov_held("))
+        body = (fn("static int cv_gov_harm(") + fn("static int cv_gov_held(") + line("static int cv_gov_quant_first_gap(") +
+                line("static int cv_gov_quant_first_pause(") + fn("static uint64_t cv_gov_quant_wait(") + fn("static int cv_gov_tie("))
         main = r"""
 #include <stdlib.h>
 int main(int argc, char **argv) {
     const char *op = argv[1];
-    if (op[0] == 'd') { printf("%d\n", cv_gov_on_divisor((uint32_t)atol(argv[2]), (uint32_t)atol(argv[3]), (int32_t)atol(argv[4]))); return 0; }
     if (op[0] == 'w') { printf("%llu\n", (unsigned long long)cv_gov_quant_wait(strtoull(argv[2], 0, 10), atoi(argv[3]))); return 0; }
-    if (op[0] == 'h') { printf("%d\n", cv_gov_held((uint32_t)atol(argv[2]), (uint32_t)atol(argv[3]), strtoull(argv[4], 0, 10))); return 0; }
+    if (op[0] == 'h') { printf("%d\n", cv_gov_held((uint32_t)atol(argv[2]), (uint32_t)atol(argv[3]), (int32_t)atol(argv[4]), strtoull(argv[5], 0, 10))); return 0; }
     if (op[0] == 'g') { printf("%d\n", cv_gov_quant_first_gap(strtoull(argv[2], 0, 10))); return 0; }
     if (op[0] == 'p') { printf("%d\n", cv_gov_quant_first_pause((uint32_t)atol(argv[2]))); return 0; }
     if (op[0] == 't') { printf("%d\n", cv_gov_tie((int32_t)atol(argv[2]), (int32_t)atol(argv[3]), (int32_t)atol(argv[4]), strtoull(argv[5], 0, 10))); return 0; }
@@ -79,20 +77,20 @@ int main(int argc, char **argv) {
     def run_c(self, *a):
         return int(subprocess.run([self.exe, *map(str, a)], capture_output=True, text=True, timeout=30, check=True).stdout)
 
-    def divisor(self, own):
-        return self.run_c("d", own, VB, FELT)
+    def divisor(self, own, var=0):
+        return self.run_c("h", own, VB, FELT, var)
 
     def probe_keeps_full(self, full_us, below_us, var=0):
         """The new rule of the probe of FULL, late: back to the tier below when the rate is on a divisor and the two tie"""
         late = full_us - T30 >= FELT
         tie = self.run_c("t", full_us - T30, below_us - T30, FELT, var)
-        return not (late and self.divisor(full_us) and tie)
+        return not (late and self.divisor(full_us, var) and tie)
 
     def test_tie_on_divisor_takes_cheaper(self):
-        # the console case: FULL 20.0 fps (50.0 ms, 3 refreshes) against LITE 20.4 (49.0 ms): 980 us apart, under the felt 1390
-        self.assertEqual(self.divisor(50000), 1)
-        self.assertEqual(self.run_c("t", 50000 - T30, 49020 - T30, FELT, 0), 1)
-        self.assertFalse(self.probe_keeps_full(50000, 49020))
+        # the console case: FULL 20.0 fps (3 refreshes, 50.05 ms) against LITE 20.4 (49.0 ms): 1030 us apart, under the felt 1390
+        self.assertEqual(self.divisor(50050), 1)
+        self.assertEqual(self.run_c("t", 50050 - T30, 49020 - T30, FELT, 0), 1)
+        self.assertFalse(self.probe_keeps_full(50050, 49020))
         # felt-sized but inside 2 standard errors (noisy windows) is a tie too
         self.assertEqual(self.run_c("t", 1600, 0, FELT, 1000 * 1000), 1)
 
@@ -112,12 +110,17 @@ int main(int argc, char **argv) {
         self.assertTrue(self.probe_keeps_full(T30, T30))
 
     def test_divisor_rates(self):
-        for own in (2 * VB, 3 * VB, 4 * VB, 3 * VB + FELT // 2 - 1, 3 * VB - FELT // 2 + 1):
+        for own in (2 * VB, 3 * VB, 4 * VB, 3 * VB + 3, 3 * VB - 3):
             self.assertEqual(self.divisor(own), 1, own)
-        for own in (VB, 42000, 3 * VB + FELT // 2 + 1, 46000):
+        # with the noise of the mean the band widens up to half the felt margin, never beyond
+        noisy = (FELT // 2) ** 2
+        for own in (3 * VB + FELT // 2 - 1, 3 * VB - FELT // 2 + 1):
             self.assertEqual(self.divisor(own), 0, own)
+            self.assertEqual(self.divisor(own, noisy), 1, own)
+        for own in (VB, 42000, 3 * VB + FELT // 2 + 1, 46000):
+            self.assertEqual(self.divisor(own, 10 ** 8), 0, own)
         # 120 Hz: 6 refreshes = 20 fps (felt of the 30 fps period there: 4 refreshes)
-        self.assertEqual(self.run_c("d", 6 * 8341, 8341, 4 * 8341 // 24), 1)
+        self.assertEqual(self.run_c("h", 6 * 8341, 8341, 4 * 8341 // 24, 0), 1)
 
     def test_divisor_wait_shorter(self):
         for w in (60, 120, 240, 300):
@@ -134,11 +137,11 @@ int main(int argc, char **argv) {
 
     def test_held_by_vsync(self):
         # 3 refreshes at 60 Hz, no spread (test_gpu_governor 8c): held, the 1 us is the rounding of vb_us
-        self.assertEqual(self.run_c("h", 50050, VB, 0), 1)
+        self.assertEqual(self.run_c("h", 50050, VB, FELT, 0), 1)
         # 5 refreshes at 120 Hz = 41710; a game late by itself at 41940, standard error 91 us (test_gov_picture): near, not held
-        self.assertEqual(self.run_c("h", 41940, 8342, 8293), 0)
+        self.assertEqual(self.run_c("h", 41940, 8342, 33368 // 24, 8293), 0)
         # the same mean with a spread that covers the 230 us: held
-        self.assertEqual(self.run_c("h", 41940, 8342, 15000), 1)
+        self.assertEqual(self.run_c("h", 41940, 8342, 33368 // 24, 15000), 1)
 
     def test_first_looks_only(self):
         # GOVGAP: 0 / 30 s = no same verdict yet, 60 s = one: cut; 120 s and more = two in a row: the old growing gap
@@ -151,17 +154,18 @@ int main(int argc, char **argv) {
     def test_wiring(self):
         probe = between(CV, "if (cv_gov_probing) {   /* the probe against the tier below it", "if (cv_gov_trial) {")
         i = probe.index("if (!back && nb < CV_GOV_LONG) return;")
-        j = probe.index("int even = !back && full && !own30 && late && cv_gov_on_divisor((uint32_t)((int32_t)t_nat + ex), vb_us, felt) &&")
+        j = probe.index("int even = !back && full && !own30 && late && cv_gov_held((uint32_t)((int32_t)t_nat + ex), vb_us, felt, vm) &&")
         self.assertLess(i, j, "the tie is judged on the full window only")
-        self.assertIn("cv_gov_held((uint32_t)((int32_t)t_nat + ex), vb_us, vm) && cv_gov_tie(ex, cv_gov_base, felt, vm + cv_gov_base_v);", probe)
+        self.assertIn("cv_gov_tie(ex, cv_gov_base, felt, vm + cv_gov_base_v);", probe)
         self.assertIn("if (even) back = 1;", probe)
         self.assertLess(probe.index("if (even) back = 1;"), probe.index("if (back) {"), "a tie takes the back path: backoff++")
         self.assertIn('even ? "even on a refresh divisor, the cheaper tier"', probe)
         late = between(CV, "if ((late || shorted) && cv_gov_tier != CV_GOV_OFF && slk_max < 5000u && !light) {", "int32_t alone = cv_gov_alone(")
-        self.assertIn("int quant = cv_gov_on_divisor((uint32_t)((int32_t)t_nat + ex), vb_us, felt);", late, "the waits are cut only for a late title")
+        self.assertIn("int quant = cv_gov_tier != cv_gov_cheapest() && cv_gov_held((uint32_t)((int32_t)t_nat + ex), vb_us, felt, vm);", late, "the waits are cut only for a late title")
         self.assertIn("cv_gov_quant_wait(cv_gov_gap_us ? cv_gov_gap_us : CV_GOV_MEAS_GAP_US, quant && cv_gov_quant_first_gap(cv_gov_gap_us))", late)
         self.assertIn("since >= cv_gov_quant_wait(pause, quant && cv_gov_quant_first_pause(cv_gov_meas_backoff))", late)
         gap = between(CV, "uint64_t gap = cv_gov_gap_next(cv_gov_gap_us, cv_gov_gap_tier == cv_gov_meas_tier);", "cv_gov_gap_us = gap;")
+        self.assertIn("int quant = cv_gov_meas_tier != cv_gov_cheapest() && cv_gov_held((uint32_t)((int32_t)t_nat + cv_gov_before), vb_us, felt, cv_gov_before_v)", gap)
         self.assertIn("cv_gov_quant_first_gap(gap);", gap, "the GOVGAP line names the wait the go line uses")
         self.assertIn("cv_gov_quant_wait(gap, quant)", gap)
 
@@ -212,7 +216,7 @@ class GovQuantCount(unittest.TestCase):
             t = h.read_text(encoding="utf-8")
             a = "    if (!vb_us || felt <= 0) return 0;\n    uint32_t k = (own_us + vb_us / 2u) / vb_us;"
             self.assertEqual(t.count(a), 1)
-            h.write_text(t.replace(a, "    (void)own_us; (void)vb_us; (void)felt; return 0;\n    uint32_t k = 0u;"), encoding="utf-8")
+            h.write_text(t.replace(a, "    (void)own_us; (void)vb_us; (void)felt; (void)var; return 0;\n    uint32_t k = 0u;"), encoding="utf-8")
             for tag, src in (("new", ROOT / "classic" / "source"), ("old", old_src)):
                 os.environ["VCFG_TEST_OUT"] = str(ROOT / "build" / "tests" / ("gov_quant_" + tag))
                 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
