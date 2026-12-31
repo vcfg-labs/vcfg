@@ -210,11 +210,12 @@ static void part2(void)
     // a search that waits for its retry (every candidate failed at one size) starts again at once at another size
     start("CUSA00001\n");
     feed("h-same-1920x1080");
+    g_mvw_dead[g_mvw_ndead++] = V.addr;   // as the give-up leaves it
     gv_mvfg_invalid_gen(V.gen); g_mvw_gaveup = 1; g_mvw_retry_pend = 1;
     feed("h-same-1920x1080");
     ASSERT(!V.ok);
     feed("h-scaled-1280x720");
-    ASSERT(!V.ok);
+    ASSERT(!V.ok || V.w == 1280u);   // a target no trial has touched has its turn in the pause (test_search_half.py)
     feed("h-scaled-1280x720");
     ASSERT(V.ok && V.addr == 0x08bdc30000ull);
     // without the code slot of the wide pass: said once, no wide target
