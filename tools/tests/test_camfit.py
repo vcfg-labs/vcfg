@@ -278,6 +278,7 @@ static void run(const char *name, const char *path)
     cam_trust_t tr; memset(&tr, 0, sizeof(tr));
     int skips[CAMFIT_SKIP_N] = { 0 }, judged = 0, ever_proven = 0, ever_refused = 0, v = 0, first_proven = -1, ntrust = -1;
     int pk_first = -1, pk_final = -1, pk_n = 0, pk_last = -2, pk_changes = 0, pk_seen[3] = { 0, 0, 0 };
+    uint32_t far_max = 0;
     for (int i = 0; i < NF; i++) {
         fr_t *fr = &FR[i];
         if ((fr->have & HAVE_CORE) != HAVE_CORE) { skips[CAMFIT_SKIP_NAN]++; continue; }
@@ -320,17 +321,18 @@ static void run(const char *name, const char *path)
         if (jd->picked != pk_last) { pk_changes++; pk_last = jd->picked; }
         pk_final = jd->picked;
         const camfit_t *f = &jd->lag[jd->picked >= 0 ? jd->picked : 1];
-        printf("F %s %u v=%d pick=%d lm=%u err=%.2f/%.2f/%.2f pts=%u/%u/%u a=%.3f/%.3f r2=%.3f/%.3f mov=%d/%d off=%.2f/%.2f\n",
+        printf("F %s %u v=%d pick=%d lm=%u err=%.2f/%.2f/%.2f pts=%u/%u/%u a=%.3f/%.3f r2=%.3f/%.3f mov=%d/%d off=%.2f/%.2f far=%u\n",
                name, F, v, jd->picked, lm, jd->lag[0].err, jd->lag[1].err, jd->lag[2].err,
                jd->lag[0].npts, jd->lag[1].npts, jd->lag[2].npts, f->a[0], f->a[1], f->r2[0], f->r2[1],
-               f->mov[0], f->mov[1], f->off[0], f->off[1]);
+               f->mov[0], f->mov[1], f->off[0], f->off[1], f->nfar);
+        if (f->nfar > far_max) far_max = f->nfar;
     }
     for (int k = 0; k < CAMFIT_SKIP_N; k++) skips[k] += (int)jd->skips[k];
     printf("R %s final=%d judged=%d proven=%d refused=%d first_proven=%d trusted_at=%d good=%u pk_first=%d pk_final=%d "
-           "pk_n=%d pk_seen=%d,%d,%d pk_changes=%d err=%.2f,%.2f,%.2f skip=%d,%d,%d,%d,%d,%d\n",
+           "pk_n=%d pk_seen=%d,%d,%d pk_changes=%d err=%.2f,%.2f,%.2f skip=%d,%d,%d,%d,%d,%d far=%u\n",
            name, v, judged, ever_proven, ever_refused, first_proven, ntrust, tr.good, pk_first, pk_final, pk_n,
            pk_seen[0], pk_seen[1], pk_seen[2], pk_changes, jd->lag[0].err, jd->lag[1].err, jd->lag[2].err,
-           skips[0], skips[1], skips[2], skips[3], skips[4], skips[5]);
+           skips[0], skips[1], skips[2], skips[3], skips[4], skips[5], far_max);
 }
 @ECHO@
 int main(void)
@@ -443,10 +445,10 @@ def rec_lines(F, hdr, own, boff, z, L):
     return out
 
 
-def scene(n, pose, lag=0, zmode=2, flow_pose=None, hero=0.0, noise=0.3, seed=1, pair_mangle=None, drop=None):
+def scene(n, pose, lag=0, zmode=2, flow_pose=None, hero=0.0, noise=0.3, seed=1, pair_mangle=None, drop=None, reach=None):
     """record F = 1000 + t: own flow of the camera move t - lag - 1 -> t - lag (flow_pose, default pose); its pairs
     l = 0..2 (R.frames F - l) hold the matrices of pose t - l - 1, t - l. pair_mangle(f_curr, vp0, vp1) -> vp0, vp1,
-    dprev; drop(t): a record without pairs"""
+    dprev; drop(t): a record without pairs; reach: own flow beyond it on an axis under-reports (0.4 of the motion)"""
     rng = np.random.default_rng(seed)
     fp = flow_pose or pose
     mat = lambda p, t: T.build_vp_matrix(p(t)[0], p(t)[1], 0.0, p(t)[2], 70.0, 16.0 / 9.0, zmode, 0.1, 1000.0)
@@ -459,6 +461,8 @@ def scene(n, pose, lag=0, zmode=2, flow_pose=None, hero=0.0, noise=0.3, seed=1, 
         for j in range(64):
             o, bo, zz = true_cell(Mp, Mc, zmode, j)
             own[j] = o + rng.normal(0.0, noise, 2)
+            if reach:
+                own[j] = np.where(np.abs(o) > reach, 0.4 * o, own[j])
             boff[j] = bo; z[j] = zz
             if j in heroes:
                 own[j] += np.array([25.0, -8.0])
@@ -489,6 +493,10 @@ def scenes():
     S["late4"] = scene(30, vary, lag=4, seed=5)
     rnd = np.cumsum(np.random.default_rng(77).uniform(-2.5, 2.5, 64))
     S["late4_rand"] = scene(30, lambda t: (float(rnd[t + 8]), 0.0, C0), lag=4, seed=6)
+    # pans up to 8 deg / frame (~190 px at the centre, ~280 at the edges): the own flow breaks past 160 px (under the
+    # camfit_own limit, so kept) -> those cells are left out (far), the rest prove the matrix
+    pan = lambda t: 8.0 * (t / 2.0 - 1.5 * math.cos(t / 3.0))   # yaw rate 4 +- 4 deg / frame
+    S["fastpan"] = scene(40, lambda t: (pan(t), 0.0, C0), lag=1, seed=11, reach=160.0)
     S["still"] = scene(40, lambda t: (20.0, -2.0, C0), seed=7)
     S["still_hero"] = scene(40, lambda t: (20.0, -2.0, C0), hero=0.3, seed=9)   # objects move, camera not
 
@@ -558,6 +566,9 @@ def part_bc():
     assert i("constant", "pk_n") == 0 and i("constant", "pk_final") == -1, "constant turn: a lag picked"
     assert i("constant", "final") == 1 and i("constant", "refused") == 0, "constant turn: not proven by agreement"
     assert i("hero", "pk_final") == 1 and i("hero", "final") == 1 and i("hero", "refused") == 0, "hero: not proven"
+    assert i("fastpan", "final") == 1 and i("fastpan", "refused") == 0 and i("fastpan", "trusted_at") > 0, \
+        "fast pan: own flow past its reach judged"
+    assert i("fastpan", "far") > 0, "fast pan: no far cell counted"
     assert i("wrong", "final") == -1 and i("wrong", "proven") == 0, "wrong matrix not refused"
     for n in ("late4", "late4_rand"):
         assert i(n, "proven") == 0, f"{n}: matrices out of the lags searched proven"

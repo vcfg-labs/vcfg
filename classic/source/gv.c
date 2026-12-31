@@ -4854,12 +4854,12 @@ static int gvcam_fit_step(cam_trust_t *tr, uint32_t key, uint32_t gen, uint64_t 
         if (v != m->last || s < 0 || jd->judged % 30u == 1u) {
             char t[320];
             snprintf(t, sizeof(t),
-                     "CAMFIT fit #%d %010llx f=%u lag %d%s: slope x/y=%.3f/%.3f r2=%.2f/%.2f pts=%u inl=%u/%u mov=%d/%d "
-                     "off=%.1f/%.1f%s -> %s (grid %d) %u/%u",
+                     "CAMFIT fit #%d %010llx f=%u lag %d%s: slope x/y=%.3f/%.3f r2=%.2f/%.2f pts=%u (lags %u/%u/%u) far=%u "
+                     "inl=%u/%u mov=%d/%d off=%.1f/%.1f%s -> %s (grid %d) %u/%u",
                      ci, (unsigned long long)base, own[i].frame, jd->picked >= 0 ? jd->picked : 1,
                      jd->picked >= 0 ? "" : " (none picked)", (double)f->a[0], (double)f->a[1], (double)f->r2[0],
-                     (double)f->r2[1], f->npts, f->nin[0], f->nin[1], f->mov[0], f->mov[1], (double)f->off[0],
-                     (double)f->off[1], own[i].has_z ? " z" : "", camfit_verdict_name(v), cam_trust_class(ev), tr->good,
+                     (double)f->r2[1], f->npts, jd->lag[0].npts, jd->lag[1].npts, jd->lag[2].npts, f->nfar, f->nin[0],
+                     f->nin[1], f->mov[0], f->mov[1], (double)f->off[0], (double)f->off[1], own[i].has_z ? " z" : "", camfit_verdict_name(v), cam_trust_class(ev), tr->good,
                      CAM_TRUST_TARGET);
             gvcam_say(t);
         }

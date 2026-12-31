@@ -71,6 +71,10 @@ _Static_assert(CV_DCB + (80u + CV_COUNT * 32u + 128u + 160u) * 4u <= CV_DCB_END,
 #define CV_CAM_BYTES (480u * 270u * 4u)
 #define CV_CAM_GEN 0xCA4D0001u            /* the camera stream's vector generation (pcnet A vectors, harvest) */
 #define CV_CAM_CONF 30u
+/* a window end drops a confirmed camera only on at least this many bad checks: a still camera gives no good checks
+   (|v| < 0.5 everywhere: no evidence), so one frozen verdict of an F1 probe (every 15th frame) would drop it alone;
+   3 bad checks span at least two probe gaps (0.5 s at 60 Hz) */
+#define CV_CAM_WBAD_MIN 3u
 _Static_assert(CV_TABLE_BYTES <= CV_CAM_TAB && CV_CAM_TAB + 128u <= CV_STAMPS, "cam_mv table");
 _Static_assert(CV_STAMPS + (CV_COUNT + 2u) * 8u <= CV_CAM_STAMP && CV_CAM_STAMP + 16u <= CV_DCB, "cam_mv stamps");
 static void *cv_cam_buf;
@@ -3461,12 +3465,13 @@ static void canvas_cam_judge(int r)
     }
 }
 
-/* window end (CV_WINDOW frames): a confirmed camera with more bad than good checks in the window goes back to the shadow;
+/* window end (CV_WINDOW frames): a confirmed camera with more bad than good checks in the window (and at least
+   CV_CAM_WBAD_MIN bad) goes back to the shadow;
    CAMNET-b Z3: a confirmed camera that gave no camera frame in the whole window (the follow died, no capture, no
    depth) is no longer confirmed either: gv must not hold LOCKED on it */
 static void canvas_cam_window(int frames)
 {
-    if (cv_cam_conf && (!frames || cv_cam_wbad > cv_cam_wgood)) {
+    if (cv_cam_conf && (!frames || (cv_cam_wbad > cv_cam_wgood && cv_cam_wbad >= CV_CAM_WBAD_MIN))) {
         cv_cam_conf = 0;
         if (frames)
             lg("CANVAS: cam_mv camera vectors dropped back to the shadow (window good %u < bad %u)\n", cv_cam_wgood, cv_cam_wbad);
@@ -5683,11 +5688,15 @@ static uint32_t canvas_build_locked(uint32_t **out, uint64_t B, const uint64_t *
         if (!shadow) canvas_float_texture(t + 40, pool + CV_O(GMV_MASK), 480u, 270u, 480u, 4u);
 #if CV_CAMMV
         if (cammode) {
-            if (cv_cam_logged != 1u + (uint32_t)shadow)
-                lg(shadow ? "CANVAS: cam_mv camera vectors NOT confirmed yet: checked in the shadow, the middle frame from "
-                            "the own flow\n"
-                          : "CANVAS: cam_mv camera vectors -> the game-vector passes (gmv / pcnet) instead of the own flow\n");
-            cv_cam_logged = 1u + (uint32_t)shadow;
+            /* an F1 probe of a confirmed still camera is a shadow frame too, but the camera stays confirmed: no line */
+            if (!(shadow && cv_cam_conf)) {
+                if (cv_cam_logged != 1u + (uint32_t)shadow)
+                    lg(shadow ? "CANVAS: cam_mv camera vectors NOT confirmed yet: checked in the shadow, the middle frame "
+                                "from the own flow\n"
+                              : "CANVAS: cam_mv camera vectors -> the game-vector passes (gmv / pcnet) instead of the own "
+                                "flow\n");
+                cv_cam_logged = 1u + (uint32_t)shadow;
+            }
             cv_mv_addr_log = maddr; cv_mv_logged = 1u + (uint32_t)shadow;
         } else
 #endif

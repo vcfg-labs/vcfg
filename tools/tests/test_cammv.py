@@ -465,6 +465,16 @@ int main(void)
     cam_static = 0; own_mode = 2;
     frames(100, 2, "f1_live");
     ASSERT(cv_cam_conf && !seen("frozen-vector checks"));
+    /* H1: a still, confirmed camera whose probe sees one coherent move (16 frames: 1-2 probes, under CV_CAM_WBAD_MIN
+       frozen verdicts in the window) stays confirmed; the F1 probe frames are not logged as "NOT confirmed" */
+    cam_static = 100; own_mode = 1; log_clear();
+    frames(40, 2, "h1_still");
+    own_mode = 2;
+    frames(16, 2, "h1_blip");
+    own_mode = 1;
+    frames(200, 2, "h1_still");
+    ASSERT(seen("frozen-vector checks") && !seen("dropped back") && cv_cam_conf && cv_cam_drops == 1u);
+    ASSERT(!seen("NOT confirmed yet"));
     /* Z1: a frozen matrix while the own flow shows one coherent pan: bad -> shadow */
     cam_static = 100; own_mode = 2;
     for (int i = 0; i < 400 && cv_cam_conf; i++) frame(2, 0.f, "b_frozen");

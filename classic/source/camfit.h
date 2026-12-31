@@ -28,6 +28,9 @@
 #define CAMFIT_PX_TOL    3.0f     // |prediction error at the mean| (display px, gvfit GVF_PRED_TOL)
 #define CAMFIT_MOVE      2.0f     // spread or mean |predicted flow| for an axis to move (display px, gvfit GVF_STD_MIN)
 #define CAMFIT_FMAX      160.0f   // |own flow| limit (gvfit GVF_FMAX)
+// a cell whose predicted flow is over CAMFIT_FMAX on either axis is left out of the fit (counted in far): own flow
+// over the limit is dropped (camfit_own), so of fast cells only those whose own flow under-reports would stay and
+// pull the slope toward 0; a cut on the prediction (the regressor) does not bias the line
 #define CAMFIT_RAW_FRAMES 20u     // own-flow frames of raw data logged per arming (CAMFIT raw lines)
 // lag: R.frames of an own-flow frame minus R.frames of the copy of frame T is not known (canvas and copy timing differ
 // per title): lags 0 .. CAMFIT_LAGS - 1 are fitted side by side (as gv.c gvf_lag) and one is picked only when its
@@ -42,11 +45,12 @@ enum { CAMFIT_OK = 0, CAMFIT_SKIP_NAN, CAMFIT_SKIP_HOM, CAMFIT_SKIP_TORN, CAMFIT
 
 typedef struct {
     int16_t pt[CAMFIT_FR][CAMFIT_CELLS][4];   // predicted x, y, own x, y of the usable cells (1/64 display px)
-    uint8_t n[CAMFIT_FR];
+    uint8_t n[CAMFIT_FR], far[CAMFIT_FR];     // far: cells left out, predicted flow over CAMFIT_FMAX
     uint32_t head, stored, frames;
     // last evaluation (log): per axis own = a * predicted + b
     float a[2], b[2], r2[2], sd[2], mr[2], rs[2], mp[2], off[2];   // rs: spread of the prediction, mp: its mean
     uint32_t nin[2], npts;                    // off: median of own - predicted; nin: inliers of the line (or offset)
+    uint32_t nfar;                            // far cells over the ring
     float err;                                // median |own - predicted| (x + y, display px) over the ring
     int mov[2], verdict;
 } camfit_t;

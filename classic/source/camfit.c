@@ -182,21 +182,25 @@ static int cf_axis(camfit_t *f, int ax, uint32_t n, int *line)
 int camfit_add(camfit_t *f, const float pred[CAMFIT_CELLS][2], const float own[CAMFIT_CELLS][2], uint64_t ok)
 {
     f->frames++;
-    uint32_t k = 0, fr = f->head % CAMFIT_FR;
+    uint32_t k = 0, far = 0, fr = f->head % CAMFIT_FR;
     for (uint32_t j = 0; j < CAMFIT_CELLS; j++) {
         if (!(ok >> j & 1u)) continue;
         if (!cf_finite(pred[j][0]) || !cf_finite(pred[j][1]) || !cf_finite(own[j][0]) || !cf_finite(own[j][1])) continue;
+        if (cf_fabs(pred[j][0]) > CAMFIT_FMAX || cf_fabs(pred[j][1]) > CAMFIT_FMAX) { far++; continue; }
         int16_t *q = f->pt[fr][k++];
         q[0] = cf_q(pred[j][0]); q[1] = cf_q(pred[j][1]); q[2] = cf_q(own[j][0]); q[3] = cf_q(own[j][1]);
     }
     if (k >= CAMFIT_MIN_CELLS) {
         f->n[fr] = (uint8_t)k;
+        f->far[fr] = (uint8_t)far;
         f->head = (f->head + 1u) % CAMFIT_FR;
         if (f->stored < CAMFIT_FR) f->stored++;
     }
     uint32_t n = 0;
+    f->nfar = 0;
     for (uint32_t s = 0; s < f->stored; s++) {
         const uint32_t r = (f->head + CAMFIT_FR - f->stored + s) % CAMFIT_FR;
+        f->nfar += f->far[r];
         for (uint32_t j = 0; j < f->n[r]; j++) {
             const int16_t *q = f->pt[r][j];
             cf_p[0][n] = q[0] / CF_Q; cf_p[1][n] = q[1] / CF_Q; cf_o[0][n] = q[2] / CF_Q; cf_o[1][n] = q[3] / CF_Q; n++;
