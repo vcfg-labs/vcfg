@@ -59,6 +59,7 @@ A imagem fica quebrada em um jogo desses? Desligue o FG nele.
 
 ## Menos fechamentos, menos alarmes falsos
 - Uncharted 4 agora roda com geração de quadros.
+- Horizon Zero Dawn não fecha mais quando um vídeo começa. O nosso contador pegava a última memória do jogo.
 - PS4 Pro: chega de travamento ou tela preta logo depois de iniciar quando não havia espaço para a nossa imagem.
 - Fechar um jogo cedo, ou uma tentativa sem sucesso de um tamanho de renderização menor, não desliga mais o FG nem os 120 Hz nesse jogo.
 
@@ -73,7 +74,7 @@ A imagem fica quebrada em um jogo desses? Desligue o FG nele.
 - The Crew 2: as setas de rota e os rótulos aparecem duplicados ao dirigir.
 - O FG descansa onde o próprio jogo cai abaixo de 25 fps.
 - Resident Evil 2: onde ele roda sozinho acima de uns 40 fps, o FG fica desligado. Force FG liga.
-- Horizon Zero Dawn e Ghost of Tsushima: o jogo pode fechar com "Upscaling". Se isso acontecer, deixe "Upscaling" desligado.
+- Ghost of Tsushima: o jogo pode fechar com "Upscaling". Se isso acontecer, deixe "Upscaling" desligado.
 - Death Stranding: o jogo pode fechar depois de algum tempo com geração de quadros. Uma correção está prevista para a próxima beta.
 
 ## Testado
