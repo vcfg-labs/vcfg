@@ -59,7 +59,7 @@ classic_objs() {
   local f o xf; OBJS=()
   while IFS= read -r f; do
     o=$1/$(basename "$f" .c).o
-    case "$(basename "$f" .c)" in pm4scan|draw_guard|camcb|gvfit|gvcal|vov) xf=(-O2 -fno-strict-aliasing);;   # as in classic/build.ps1
+    case "$(basename "$f" .c)" in pm4scan|draw_guard|camcb|camfit|gvfit|gvcal|vov) xf=(-O2 -fno-strict-aliasing);;   # as in classic/build.ps1
       profile|profile_pairs|scanlog|gvwide|vnotify|probe_guard|evpack_rounds|plugin_common) xf=(-O2 -fno-strict-aliasing -fno-builtin-bcmp);;
       gv) xf=(-O2 -fno-strict-aliasing -fno-builtin-bcmp -fno-builtin-printf);;
       *) xf=();; esac

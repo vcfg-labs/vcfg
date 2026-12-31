@@ -25,6 +25,14 @@
 #if GV_FIT
 #include "gvfit.h"
 #endif
+// camfit: gvcam's camera matrix judged by a fit of its predicted flow against the canvas own flow (camfit.h). On in the
+// plugin; host harnesses that take pieces of gv.c keep the eval_grid judge unless they define GV_CAMFIT
+#if !defined(GV_CAMFIT) && defined(__PS4__)
+#define GV_CAMFIT 1
+#endif
+#if GV_CAMFIT
+#include "camfit.h"
+#endif
 #if GV_FIT && !defined(GV_VPROBE) && defined(__PS4__)
 #define GV_VPROBE 1    // gvprobe.h: the candidates measured together (inert without the flag file); a harness that wants it defines it as well
 #endif
@@ -2211,6 +2219,20 @@ static void camcap_offset_eval(int bank, int ci, uint32_t gw, uint32_t gh, int z
 #define GVCAM_ZNEAR_SCENE() (!g_camcap_r2)
 #define GVCAM_PAIR_LOG(bank, w, ci, pv, cv, rot) do { if (g_camcap) camcap_pair_log((bank), (w), (ci), (pv), (cv), (rot)); } while (0)
 static void camcap_pair_log(int bank, int w, int ci, const cam_vp_t *pv, const cam_vp_t *cv, double rot);
+#if GV_CAMFIT
+static int gvcam_fit_step(cam_trust_t *tr, uint32_t key, uint32_t gen, uint64_t base, int ci, int bank,
+                          const cam_hom_t *hom, const cam_vp_t *pv, const cam_vp_t *cv, int hst, uint32_t f_prev,
+                          uint32_t f_curr, const float *zgrid, int zrev, uint32_t gw, uint32_t gh, const cam_eval_t *ev);
+static void gvcam_fit_arm(void);
+static void gvcam_fit_tick(void);
+#define GVCAM_FIT_STEP(c, ci, bank, hom, pv, cv, hst, f_prev, f_curr, zgrid, zrev, gw, gh, ev) \
+    gvcam_fit_step(&(c)->tr, cam_bind_key((c)->stage, (c)->kind, (c)->ud_slot, (c)->tbl_dw, (c)->bytes), (c)->fit_gen, \
+                   (c)->base, (ci), (bank), (hom), (pv), (cv), (hst), (f_prev), (f_curr), (zgrid), (zrev), (gw), (gh), (ev))
+#define GVCAM_FIT_ARM() gvcam_fit_arm()
+#define GVCAM_FIT_TICK() gvcam_fit_tick()
+static void camfit_copy_note(uint32_t f);
+#define GVCAM_FIT_COPY(f) camfit_copy_note(f)
+#endif
 #include "gvcam.h"     // Stage 1 camera CB observation: uses the statics + gvpairs above
 #include "camfollow.h" // camnet: cam_mv follow of the trusted camera CB (inert without /data/bb_probe/cam_mv)
 static volatile uintptr_t g_walk_sp = 0;   // stack of the walk under way (gv_in_walk), 0 = none
@@ -4593,9 +4615,295 @@ static void gvf_tick(void)
 #include "gvprobe.h"   // every candidate measured at once (off without the file vec_probe)
 #endif
 #endif
+#if GV_CAMFIT
+// ---- camfit glue (gvcam judge, camfit.h) ----
+// The canvas thread puts the usable own flow of each gmv_stats frame into a small ring, stamped with R.frames when it
+// arrives: a wide velocity target's frame (gv_mvfg_fit) or a depth stand-in frame (gv_camfit_z_stats, the depth at the
+// B points in the raw value). gvcam (IO thread) keeps the last matrix pairs of each candidate (camfit_judge_t) and fits
+// each own-flow frame F against the pairs of F - 0, 1, 2 side by side: the lag is measured, not guessed. Each ring entry
+// has a sequence word (odd while written): the reader copies it and drops a copy that changed under it.
+// gvcam evaluates a pair of copies (T-1, T) every ~25 frames, so a pair at T is fitted against the own flow of frames
+// T .. T + CAMFIT_LAGS - 1, which must outlive the frames that come before the next evaluation: an entry of those
+// frames for one of the last CF_NOTE_N copies is pinned and the writer passes over it (oldest entry when all are)
+#define CFO_N 16u
+#define CF_NOTE_N 3u
+typedef struct {
+    volatile uint32_t seq;
+    camfit_ownf_t o;
+} cf_own_ent_t;
+static cf_own_ent_t g_cfo[CFO_N];
+static volatile uint32_t g_cfo_w;
+static volatile uint32_t g_cf_note[CF_NOTE_N], g_cf_note_w;
+// submit thread (gvcam_resolve_slot): the copy of frame T of a pair
+static void camfit_copy_note(uint32_t f)
+{
+    const uint32_t w = g_cf_note_w;
+    __atomic_store_n(&g_cf_note[w % CF_NOTE_N], f, __ATOMIC_RELAXED);
+    __atomic_store_n(&g_cf_note_w, w + 1u, __ATOMIC_RELEASE);
+}
+static int camfit_pinned(uint32_t frame)
+{
+    const uint32_t w = __atomic_load_n(&g_cf_note_w, __ATOMIC_ACQUIRE), n = w < CF_NOTE_N ? w : CF_NOTE_N;
+    for (uint32_t i = 0; i < n; i++)
+        if ((uint32_t)(frame - __atomic_load_n(&g_cf_note[(w - 1u - i) % CF_NOTE_N], __ATOMIC_RELAXED)) < CAMFIT_LAGS)
+            return 1;
+    return 0;
+}
+// canvas thread, the only writer
+static void camfit_own_put(const float *st, int has_z)
+{
+    uint32_t slot = g_cfo_w % CFO_N;
+    for (uint32_t k = 0; k < CFO_N; k++) {
+        const cf_own_ent_t *c = &g_cfo[(g_cfo_w + k) % CFO_N];
+        if (!c->seq || !camfit_pinned(c->o.frame)) { slot = (g_cfo_w + k) % CFO_N; break; }
+    }
+    cf_own_ent_t *e = &g_cfo[slot];
+    const uint32_t q = e->seq;
+    __atomic_store_n(&e->seq, q + 1u, __ATOMIC_RELEASE);
+    __atomic_thread_fence(__ATOMIC_SEQ_CST);
+    e->o.frame = __atomic_load_n(&R.frames, __ATOMIC_RELAXED);
+    e->o.has_z = has_z;
+    camfit_own(st, e->o.own, e->o.boff, has_z ? e->o.z : NULL, &e->o.mask);
+    __atomic_store_n(&e->seq, q + 2u, __ATOMIC_RELEASE);
+    __atomic_store_n(&g_cfo_w, slot + 1u, __ATOMIC_RELEASE);
+}
+// the entries newer than 'after' (all when !have), oldest first; returns their number
+static uint32_t camfit_own_since(int have, uint32_t after, camfit_ownf_t out[CFO_N])
+{
+    uint32_t n = 0;
+    for (uint32_t i = 0; i < CFO_N; i++) {
+        const cf_own_ent_t *e = &g_cfo[i];
+        const uint32_t q = __atomic_load_n(&e->seq, __ATOMIC_ACQUIRE);
+        if (!q || (q & 1u)) continue;
+        camfit_ownf_t t = e->o;
+        __atomic_thread_fence(__ATOMIC_ACQUIRE);
+        if (__atomic_load_n(&e->seq, __ATOMIC_RELAXED) != q) continue;
+        if (have && (int32_t)(t.frame - after) <= 0) continue;
+        uint32_t k = n++;
+        for (; k > 0 && (int32_t)(out[k - 1].frame - t.frame) > 0; k--) out[k] = out[k - 1];
+        out[k] = t;
+    }
+    return n;
+}
+// per candidate: its fit key (binding, fit_gen) and a judge from a small pool (least recently used among the open ones)
+#define CF_POOL 4u
+typedef struct { uint32_t key, gen, last_f, used; int pool, final, proven, last, picked; uint32_t skiplog[CAMFIT_SKIP_N]; } cf_cand_t;
+static cf_cand_t g_cfc[GVCAM_MAX_CAND];
+static camfit_judge_t g_cfj[CF_POOL];
+static int g_cfj_owner[CF_POOL] = { -1, -1, -1, -1 };
+static uint32_t g_cf_raw_left, g_cf_tick_f;
+static volatile int g_cf_want, g_cf_z_done;
+static volatile uint32_t g_cf_want_f;   // R.frames of the tick that set g_cf_want
+// raw data of one judged own-flow frame for offline replay (CAMFIT raw lines), a few lines per evaluation tick so the
+// 32-line log queue is never flooded
+#define CF_HDR_N 14u   // has_z, cand, bank, zmode, zrev, layout, gw, gh, why lag 0..2 (-1 no pair), dprev lag 0..2
+#define CF_RAW_LINES 27u   // hdr, own0..7, b0..7, z0..3, L<l>p / L<l>c
+#define CF_RAW_PER_TICK 4u
+typedef struct {
+    uint32_t serial, next, lagp;
+    float hdr[CF_HDR_N], own[CAMFIT_CELLS][2], boff[CAMFIT_CELLS][2], z[CAMFIT_CELLS], vp[CAMFIT_LAGS][2][16];
+} cf_raw_t;
+static cf_raw_t g_cf_raw = { .next = CF_RAW_LINES };   // nothing pending until an arming
+static void gvcam_fit_arm(void)
+{
+    g_cf_raw_left = CAMFIT_RAW_FRAMES;
+    g_cf_raw.next = CF_RAW_LINES;
+    memset(g_cfc, 0, sizeof(g_cfc));
+    for (uint32_t i = 0; i < CF_POOL; i++) g_cfj_owner[i] = -1;
+    __atomic_store_n(&g_cf_z_done, 0, __ATOMIC_RELAXED);
+}
+static void camfit_raw_pump(void)
+{
+    char b[384];
+    for (uint32_t k = 0; k < CF_RAW_PER_TICK && g_cf_raw.next < CF_RAW_LINES; g_cf_raw.next++) {
+        const uint32_t i = g_cf_raw.next;
+        char tag[8];
+        const float *v;
+        uint32_t n = 16u;
+        if (i == 0u) { snprintf(tag, sizeof(tag), "hdr"); v = g_cf_raw.hdr; n = CF_HDR_N; }
+        else if (i <= 8u) { snprintf(tag, sizeof(tag), "own%u", i - 1u); v = &g_cf_raw.own[8u * (i - 1u)][0]; }
+        else if (i <= 16u) { snprintf(tag, sizeof(tag), "b%u", i - 9u); v = &g_cf_raw.boff[8u * (i - 9u)][0]; }
+        else if (i <= 20u) { snprintf(tag, sizeof(tag), "z%u", i - 17u); v = g_cf_raw.z + 16u * (i - 17u); }
+        else {
+            const uint32_t l = (i - 21u) / 2u, pc = (i - 21u) % 2u;
+            if (!(g_cf_raw.lagp >> l & 1u)) continue;
+            snprintf(tag, sizeof(tag), "L%u%c", l, pc ? 'c' : 'p');
+            v = g_cf_raw.vp[l][pc];
+        }
+        if (camfit_raw_line(b, sizeof(b), g_cf_raw.serial, tag, v, n)) lg("%s\n", b);
+        k++;
+    }
+}
+static void camfit_raw_take(const camfit_judge_t *jd, const camfit_ownf_t *o, const float *zuse, int ci, int bank,
+                            int zrev, uint32_t gw, uint32_t gh)
+{
+    if (!g_cf_raw_left || g_cf_raw.next < CF_RAW_LINES) return;   // the last frame is not written out yet: this one is not logged
+    g_cf_raw_left--;
+    cf_raw_t *r = &g_cf_raw;
+    const camfit_pair_t *p1 = NULL;
+    r->serial = o->frame;
+    r->lagp = 0;
+    float h[CF_HDR_N] = { (float)o->has_z, (float)ci, (float)bank, 0.f, (float)zrev, 0.f, (float)gw, (float)gh };
+    for (uint32_t l = 0; l < CAMFIT_LAGS; l++) {
+        const camfit_pair_t *p = camfit_judge_pair_of(jd, o->frame - l);
+        h[8u + l] = p ? (float)p->why : -1.0f;
+        h[11u + l] = p ? (float)p->dprev : 0.0f;
+        if (!p) continue;
+        if (!p1) p1 = p;
+        r->lagp |= 1u << l;
+        memcpy(r->vp[l], p->vp, sizeof(p->vp));
+    }
+    if (p1) { h[3] = (float)p1->zmode; h[5] = (float)p1->layout; }
+    memcpy(r->hdr, h, sizeof(h));
+    memcpy(r->own, o->own, sizeof(o->own));
+    memcpy(r->boff, o->boff, sizeof(o->boff));
+    memcpy(r->z, zuse, sizeof(r->z));
+    r->next = 0;
+}
+// once per evaluation tick (gvcam_eval_grids): a few raw lines; the depth stand-in is wanted while a watched candidate
+// with a matrix has an open fit (not proven, not refused for good) and none was proven since the arming
+static void gvcam_fit_tick(void)
+{
+    const uint32_t now = __atomic_load_n(&R.frames, __ATOMIC_RELAXED);
+    if (now == g_cf_tick_f) return;
+    g_cf_tick_f = now;
+    camfit_raw_pump();
+    int want = 0;
+    if (g_camcb && !__atomic_load_n(&g_cf_z_done, __ATOMIC_RELAXED))
+        for (uint32_t i = 0; i < GVCAM_MAX_CAND; i++) {
+            const cf_cand_t *m = &g_cfc[i];
+            const int ci = (int)i;
+            if (!m->used || m->final || m->proven) continue;   // a judge lost to the pool still wants: it comes back on its next pair
+            if (ci >= GCAM.ncand || !GCAM.cand[ci].used || !GCAM.cand[ci].vp_known) continue;
+            if ((uint32_t)(now - m->last_f) <= 60u) { want = 1; break; }
+        }
+    __atomic_store_n(&g_cf_want_f, now, __ATOMIC_RELEASE);
+    __atomic_store_n(&g_cf_want, want, __ATOMIC_RELEASE);
+}
+static camfit_judge_t *camfit_judge_for(int ci, uint32_t key, uint32_t gen, uint32_t f_curr)
+{
+    cf_cand_t *m = &g_cfc[ci];
+    if (!m->used || m->key != key || m->gen != gen) {
+        if (m->used && m->pool >= 0 && g_cfj_owner[m->pool] == ci) g_cfj_owner[m->pool] = -1;
+        memset(m, 0, sizeof(*m));
+        m->used = 1; m->key = key; m->gen = gen; m->pool = -1; m->last = 2; m->picked = -2;
+    }
+    m->last_f = f_curr;
+    if (m->final) return NULL;   // refused for good (CAM_BAD_RESET in a row) until the matrix is found again
+    if (m->pool < 0 || g_cfj_owner[m->pool] != ci) {
+        int best = -1;
+        for (uint32_t i = 0; i < CF_POOL && best < 0; i++) if (g_cfj_owner[i] < 0) best = (int)i;
+        if (best < 0)
+            for (uint32_t i = 0; i < CF_POOL; i++) {
+                const int o = g_cfj_owner[i];
+                if (o == ci) { best = (int)i; break; }
+                if (best < 0 || (int32_t)(g_cfc[o].last_f - g_cfc[g_cfj_owner[best]].last_f) < 0) best = (int)i;
+            }
+        const int prev = g_cfj_owner[best];
+        if (prev >= 0 && prev != ci) g_cfc[prev].pool = -1;
+        g_cfj_owner[best] = ci;
+        m->pool = best;
+        camfit_judge_reset(&g_cfj[best]);
+        g_cfj[best].have_done = 1;
+        g_cfj[best].done_f = f_curr - 1u;   // own flow before this pair has no pair at any lag
+    }
+    return &g_cfj[m->pool];
+}
+static int gvcam_fit_step(cam_trust_t *tr, uint32_t key, uint32_t gen, uint64_t base, int ci, int bank,
+                          const cam_hom_t *hom, const cam_vp_t *pv, const cam_vp_t *cv, int hst, uint32_t f_prev,
+                          uint32_t f_curr, const float *zgrid, int zrev, uint32_t gw, uint32_t gh, const cam_eval_t *ev)
+{
+    if (ci < 0 || ci >= (int)GVCAM_MAX_CAND) return 0;
+    cf_cand_t *m = &g_cfc[ci];
+    camfit_judge_t *jd = camfit_judge_for(ci, key, gen, f_curr);
+    if (!jd) return 0;
+    camfit_judge_pair(jd, f_curr, f_prev, camfit_skip(pv, cv, hst, f_prev, f_curr), hom, pv, cv);
+    static camfit_ownf_t own[CFO_N];   // gvcam's evaluation thread only; too large for its stack
+    const uint32_t n = camfit_own_since(jd->have_done, jd->done_f, own);
+    int step = 0;
+    for (uint32_t i = 0; i < n; i++) {
+        float zuse[CAMFIT_CELLS];
+        int why;
+        uint32_t lm;
+        const int v = camfit_judge_own(jd, &own[i], zgrid, zrev, gw, gh, zuse, &why, &lm);
+        if (v == -2) break;   // no pair of this frame or a later one yet: the next evaluation
+        jd->have_done = 1; jd->done_f = own[i].frame;
+        camfit_raw_take(jd, &own[i], zuse, ci, bank, zrev, gw, gh);
+        if (v == -3) {
+            // not judged: the trust counters do not move
+            if (why < CAMFIT_SKIP_N && m->skiplog[why]++ % 300u == 0u) {
+                char t[160];
+                snprintf(t, sizeof(t), "CAMFIT skip #%d %010llx f=%u: %s (x%u)", ci, (unsigned long long)base,
+                         own[i].frame, camfit_skip_name(why), m->skiplog[why]);
+                gvcam_say(t);
+            }
+            continue;
+        }
+        const int s = cam_trust_apply(tr, v);
+        if (s < 0 ? (step >= 0 || s < step) : (step == 0)) step = s;   // the most significant: -2, -1, then 1
+        if (jd->picked != m->picked) {
+            char t[200];
+            snprintf(t, sizeof(t), "CAMFIT lag #%d %010llx f=%u: %s%d err=%.2f/%.2f/%.2f pts=%u/%u/%u", ci,
+                     (unsigned long long)base, own[i].frame, jd->picked >= 0 ? "picked " : "none ", jd->picked,
+                     (double)jd->lag[0].err, (double)jd->lag[1].err, (double)jd->lag[2].err,
+                     jd->lag[0].npts, jd->lag[1].npts, jd->lag[2].npts);
+            gvcam_say(t);
+            m->picked = jd->picked;
+        }
+        const camfit_t *f = &jd->lag[jd->picked >= 0 ? jd->picked : 1];
+        if (v != m->last || s < 0 || jd->judged % 30u == 1u) {
+            char t[384];
+            snprintf(t, sizeof(t),
+                     "CAMFIT fit #%d %010llx f=%u lag %d%s: slope x/y=%.3f/%.3f r2=%.2f/%.2f pts=%u (lags %u/%u/%u v %d/%d/%d) "
+                     "far=%u inl=%u/%u mov=%d/%d rs=%.1f/%.1f off=%.1f/%.1f%s -> %s (grid %d) %u/%u",
+                     ci, (unsigned long long)base, own[i].frame, jd->picked >= 0 ? jd->picked : 1,
+                     jd->picked >= 0 ? "" : " (none picked)", (double)f->a[0], (double)f->a[1], (double)f->r2[0],
+                     (double)f->r2[1], f->npts, jd->lag[0].npts, jd->lag[1].npts, jd->lag[2].npts, jd->lag[0].verdict,
+                     jd->lag[1].verdict, jd->lag[2].verdict, f->nfar, f->nin[0], f->nin[1], f->mov[0], f->mov[1],
+                     (double)f->rs[0], (double)f->rs[1], (double)f->off[0], (double)f->off[1], own[i].has_z ? " z" : "", camfit_verdict_name(v), cam_trust_class(ev), tr->good,
+                     CAM_TRUST_TARGET);
+            gvcam_say(t);
+        }
+        m->last = v;
+        if (tr->trusted) { m->proven = 1; __atomic_store_n(&g_cf_z_done, 1, __ATOMIC_RELAXED); }
+        if (s == -2) {   // refused for good: no more depth stand-in frames for it, its judge freed
+            m->final = 1;
+            if (m->pool >= 0 && g_cfj_owner[m->pool] == ci) g_cfj_owner[m->pool] = -1;
+            m->pool = -1;
+            break;
+        }
+    }
+    return step;
+}
+#endif
+
+// canvas thread (canvas_harvest): a depth stand-in frame of gmv_stats (canvas_live.h CV_CFZ, gv.h)
+int gv_camfit_want_z(void)
+{
+#if GV_CAMFIT
+    // the tick runs only while gvcam evaluates: once it stops (trusted, done, off, stuck) the last value expires
+    const uint32_t f = __atomic_load_n(&g_cf_want_f, __ATOMIC_ACQUIRE);
+    return __atomic_load_n(&g_cf_want, __ATOMIC_ACQUIRE) && !__atomic_load_n(&g_cf_z_done, __ATOMIC_RELAXED) &&
+           (uint32_t)(__atomic_load_n(&R.frames, __ATOMIC_RELAXED) - f) <= 60u;
+#else
+    return 0;
+#endif
+}
+void gv_camfit_z_stats(const float *st)
+{
+#if GV_CAMFIT
+    if (g_camcb && st) camfit_own_put(st, 1);
+#else
+    (void)st;
+#endif
+}
+
 // canvas thread (canvas_harvest): one gmv_stats frame of an unconfirmed wide target in the shadow, generation gen
 void gv_mvfg_fit(const float *st, uint32_t gen)
 {
+#if GV_CAMFIT
+    if (g_camcb && st) camfit_own_put(st, 0);   // gvcam's judge (camfit): only while the shadow observation is armed
+#endif
 #if GV_FIT
     static uint32_t seq;
     seq++;

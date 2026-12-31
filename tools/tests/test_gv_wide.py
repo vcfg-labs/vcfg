@@ -786,7 +786,8 @@ B22_CHANGED_SHADERS = {
     "block3_res3": "39783ffcd4d8", "block3_res4": "87449f008c87", "block3_res5": "a2c2a24ba98b",
     "block3_res6": "883717a19301", "block3_res7": "9480f4dacc4d", "c2_feat": "5275e0694769", "c2_out": "cd4ce0656fff",
     "c2_out_720": "f4d19903e350", "depth_mbs": "7b25dce2b79d", "depth_near": "c59a0a52866a", "gmv_gather": "5764eb8f85cc",
-    "gmv_gather_720": "02fd78d9cb90", "gmv_resolve": "78f1d9d20de2", "gmv_splat": "f20dfb9f7e67",
+    "gmv_gather_720": "02fd78d9cb90", "gmv_splat": "f20dfb9f7e67",
+    "gmv_resolve": "ceedb64e6f0d",   # camfit: block 2 slot 3 holds the packed B offset (4 fB) of each cell
     "gmv_splat_w": "b9eaf864e00f", "hud_anchor": "708abc945646", "pc_cell": "4b88e96f4c01", "pc_feat": "4be10af1617b",
     "pc_feat_y": "80ce430a8ee6", "pc_l5": "d89e83782bd6", "pc_resolve": "4f54262db030",
     "pc_out": "53c767785936", "pc_out_720": "6b7a9985ffc2",

@@ -662,8 +662,14 @@ def gmv_resolve(k, s):
     b1 = k.op('add', base, 256)
     for c, v in enumerate([ofx, ofy, k.channel(raw, 0), k.channel(raw, 1)]):
         _stf(k, b['gmv_stats'], k.op('add', b1, c), v)
+    # camfit (classic/source/camfit.h): the B point's offset from the cell centre (4 fB, display px) in the free
+    # fourth word of block 2, x in the low and y in the high 16 bits, signed, 1/16 px toward zero (the own flow need not be
+    # symmetric: the net order writes fA and fB apart)
+    def q16(v):
+        return k.op('and', k.cast('fptosi', k.clampf(k.fm(v, f(64)), -32000, 32000), 'float', 'i32'), 65535)
+    bofs = k.cast('bitcast', k.op('or', q16(own[2]), k.op('shl', q16(own[3]), 16)), 'i32', 'float')
     b2 = k.op('add', base, 512)
-    for c, v in enumerate([e_own, es, f(1), f(0)]):
+    for c, v in enumerate([e_own, es, f(1), bofs]):
         _stf(k, b['gmv_stats'], k.op('add', b2, c), v)
 
 

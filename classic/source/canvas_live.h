@@ -71,6 +71,10 @@ _Static_assert(CV_DCB + (80u + CV_COUNT * 32u + 128u + 160u) * 4u <= CV_DCB_END,
 #define CV_CAM_BYTES (480u * 270u * 4u)
 #define CV_CAM_GEN 0xCA4D0001u            /* the camera stream's vector generation (pcnet A vectors, harvest) */
 #define CV_CAM_CONF 30u
+/* a window end drops a confirmed camera only on at least this many bad checks: a still camera gives no good checks
+   (|v| < 0.5 everywhere: no evidence), so one frozen verdict of an F1 probe (every 15th frame) would drop it alone;
+   3 bad checks span at least two probe gaps (0.5 s at 60 Hz) */
+#define CV_CAM_WBAD_MIN 3u
 _Static_assert(CV_TABLE_BYTES <= CV_CAM_TAB && CV_CAM_TAB + 128u <= CV_STAMPS, "cam_mv table");
 _Static_assert(CV_STAMPS + (CV_COUNT + 2u) * 8u <= CV_CAM_STAMP && CV_CAM_STAMP + 16u <= CV_DCB, "cam_mv stamps");
 static void *cv_cam_buf;
@@ -2753,6 +2757,18 @@ static int cv_c2_shadow_build(void)
 #else
 #define CV_TRUST 0
 #endif
+#if CV_TRUST && defined(GV_HAS_CAMFIT_Z)
+/* camfit depth stand-in (gv.h gv_camfit_want_z): while a camera-matrix candidate (gvcam) waits for its fit and no velocity
+   target is open, a shadow frame binds the scene depth's T# in the velocity slot (CV_GTABLE + 32). gmv_resolve then
+   writes per cell the own flow and the depth at its B point (gmv_stats block 1, raw x), and canvas_harvest hands only
+   that to gv_camfit_z_stats. The frame is a shadow frame: the net builds the picture, the stand-in never becomes vtgt,
+   no game-vector trust / wide fit / CB action sees it, and its memory is the depth's own (gv_zfg_target). */
+#define CV_CFZ 1
+#define CV_CFZ_GEN 0xCF2D0001u
+static uint32_t cv_cfz_pend, cv_cfz_frames, cv_cfz_logged;
+#else
+#define CV_CFZ 0
+#endif
 /* gv_wide (gv.h, flag file /data/bb_probe/gv_wide): for a wide target (16_16 UNORM / SNORM / FLOAT, 1/2 .. 2 x display,
    per-axis decode) the DCB dispatches gmv_splat_w (cv_passw, code right after the main passes) where the order has
    gmv_splat, with the decode at CV_GWIDE. Its check: as the standard one, plus zero vectors on a picture that moves
@@ -3449,12 +3465,13 @@ static void canvas_cam_judge(int r)
     }
 }
 
-/* window end (CV_WINDOW frames): a confirmed camera with more bad than good checks in the window goes back to the shadow;
+/* window end (CV_WINDOW frames): a confirmed camera with more bad than good checks in the window (and at least
+   CV_CAM_WBAD_MIN bad) goes back to the shadow;
    CAMNET-b Z3: a confirmed camera that gave no camera frame in the whole window (the follow died, no capture, no
    depth) is no longer confirmed either: gv must not hold LOCKED on it */
 static void canvas_cam_window(int frames)
 {
-    if (cv_cam_conf && (!frames || cv_cam_wbad > cv_cam_wgood)) {
+    if (cv_cam_conf && (!frames || (cv_cam_wbad > cv_cam_wgood && cv_cam_wbad >= CV_CAM_WBAD_MIN))) {
         cv_cam_conf = 0;
         if (frames)
             lg("CANVAS: cam_mv camera vectors dropped back to the shadow (window good %u < bad %u)\n", cv_cam_wgood, cv_cam_wbad);
@@ -4011,6 +4028,9 @@ static void __attribute__((unused)) canvas_unshown(void)   /* vout_ahead_ps4.h: 
 #if CV_MV_FG
     cv_mv_pend = 0u;
 #endif
+#if CV_CFZ
+    cv_cfz_pend = 0u;
+#endif
 #if CV_DEPTH_FG
     cv_zpend_read = 0u;
 #endif
@@ -4144,6 +4164,13 @@ static void canvas_harvest(void)
     if (cv_mv_pend) cv_np_fresh(ev_stats, CV_GMV_STATS_BYTES);
 #ifdef CV_VPROBE
     if (gv_vprobe_on()) canvas_vprobe_done(ev_stats, cv_mv_pend && cv_mv_spend && cv_mv_wpend && reason == 0.f);
+#endif
+#if CV_CFZ
+    if (cv_cfz_pend) {   /* a camfit depth stand-in frame: only the own flow and the depth go out, no game-vector state */
+        if (reason == 0.f) gv_camfit_z_stats(ev_stats);
+        cv_cfz_pend = 0;
+        cv_mv_pend = 0;
+    }
 #endif
 #if CV_CAMMV
     if (cv_cam_pend) {   /* a camera frame: its own trust (canvas_cam_judge), none of the game-vector state below */
@@ -4788,8 +4815,13 @@ static void canvas_stuck_check(void)
 #else
 #define CV_PEND_C2(X)
 #endif
+#if CV_CFZ
+#define CV_PEND_CFZ(X) X(cv_cfz_pend)
+#else
+#define CV_PEND_CFZ(X)
+#endif
 #define CV_PEND_ALL(X) CV_PEND_CORE(X) CV_PEND_C236(X) CV_PEND_CAMCAP(X) CV_PEND_OWN(X) CV_PEND_MV(X) CV_PEND_TRUST(X) CV_PEND_WIDE(X) \
-    CV_PEND_FIT(X) CV_PEND_CAM(X) CV_PEND_EGO(X) CV_PEND_Z(X) CV_PEND_C2(X)
+    CV_PEND_FIT(X) CV_PEND_CAM(X) CV_PEND_EGO(X) CV_PEND_Z(X) CV_PEND_C2(X) CV_PEND_CFZ(X)
 #define CV_PEND_FIELD(v) __typeof__(v) v;
 typedef struct { CV_PEND_ALL(CV_PEND_FIELD) } CvPend;
 #undef CV_PEND_FIELD
@@ -5450,15 +5482,46 @@ static uint32_t canvas_build_locked(uint32_t **out, uint64_t B, const uint64_t *
         cv_ego_last_src = 0u;
     }
 #endif
+    int cfzmode = 0;
+#if CV_CFZ
+    /* the camfit depth stand-in: no vector target of any kind this frame (vtgt and mvmode clear), the game's full-screen
+       depth read (not the scene rectangle's copy), and gv still waiting for a matrix fit. The depth T# goes where the
+       velocity T# goes; maddr / mbytes are the depth's own (gv_zfg_target), only read by gmv_splat / gmv_resolve */
+    if (cv_gv_allow && !vtgt && !mvmode && zread && !cold && g_cv_lite < 3 &&
+#ifdef CV_RECT
+        rect <= 0 &&
+#endif
+        gv_camfit_want_z()) {
+        int sh_ok =
+#if CV_C2
+            canvas_c2_active() ? cv_c2_shadow_build() :
+#endif
+            cv_shadow_build();
+        if (sh_ok) {
+            cfzmode = 1;
+            mvmode = 1;
+            shadow = 1;
+            memcpy(t + (CV_GTABLE + 32u) / 4u, t + CV_ZTEX / 4u, 32u);
+            maddr = zaddr; mbytes = zbytes; mgen = CV_CFZ_GEN; mscale = 1.f;
+            cv_cfz_frames++;
+            if (!cv_cfz_logged) {
+                lg("CANVAS: camfit depth stand-in: the game's depth %010llx in the velocity slot of a shadow frame "
+                   "(own flow + depth per cell for the camera-matrix fit, seq=%u)\n", (unsigned long long)zaddr, seq);
+                cv_cfz_logged = 1u;
+            }
+        }
+    }
+#endif
     __atomic_store_n(&cv_mvg_zread, zread, __ATOMIC_RELAXED);
-    __atomic_store_n(&cv_mvg_shadow, (uint32_t)shadow, __ATOMIC_RELAXED);
-    __atomic_store_n(&cv_mvg_mvmode, mvmode, __ATOMIC_RELAXED);
+    __atomic_store_n(&cv_mvg_shadow, (uint32_t)(shadow && !cfzmode), __ATOMIC_RELAXED);   /* the stand-in is no vector frame */
+    __atomic_store_n(&cv_mvg_mvmode, mvmode && !cfzmode, __ATOMIC_RELAXED);
     __atomic_store_n(&cv_mvg_vtgt, (uint32_t)vtgt, __ATOMIC_RELAXED);
     __atomic_add_fetch(&cv_mvg_seq, 1u, __ATOMIC_RELEASE);
 #if CV_WIDE
     if (mvmode) {
         float wd[4];
         if (cammode || egomode) { wd[0] = wd[1] = 1.f; wd[2] = wd[3] = 0.f; cv_mv_wide = 1u; }   /* cam_mv / egomo: v = 1 * raw + 0 */
+        else if (cfzmode) { wd[0] = wd[1] = 1.f; wd[2] = wd[3] = 0.f; cv_mv_wide = 0u; }   /* camfit stand-in: depth, no decode */
         else cv_mv_wide = (uint32_t)(gv_mvfg_wide(wd) == 1);
         if (cv_mv_wide && !cv_passw_staged) {
             if (!cv_passw_warned) {
@@ -5477,7 +5540,7 @@ static uint32_t canvas_build_locked(uint32_t **out, uint64_t B, const uint64_t *
             __atomic_store_n(&cv_mvg_vtgt, 0u, __ATOMIC_RELAXED);
         }
 #ifdef CV_SQV
-        if (mvmode && !cammode && !egomode && gv_mvfg_packed()) {   /* unpacked by sqv8: half the size, 16_16 FLOAT. The rectangle below reads that one */
+        if (mvmode && !cammode && !egomode && !cfzmode && gv_mvfg_packed()) {   /* unpacked by sqv8: half the size, 16_16 FLOAT. The rectangle below reads that one */
             uint8_t *const sm = __atomic_load_n(&cv_sqv_mem, __ATOMIC_ACQUIRE);
             if (sm && cv_mv_wide) {
                 memcpy(svt, t + (CV_GTABLE + 32u) / 4u, 32u); smem = sm;
@@ -5487,7 +5550,7 @@ static uint32_t canvas_build_locked(uint32_t **out, uint64_t B, const uint64_t *
         }
 #endif
 #ifdef CV_RECT
-        if (rect > 0 && mvmode && !cammode && !egomode) {   /* the velocity comes from rin8: half the size, the game's bits */
+        if (rect > 0 && mvmode && !cammode && !egomode && !cfzmode) {   /* the velocity comes from rin8: half the size, the game's bits */
             uint32_t *vt = t + (CV_GTABLE + 32u) / 4u;
             const uint32_t df = (vt[1] >> 20) & 63u, nf = (vt[1] >> 26) & 15u;
             if ((df == 5u || df == 12u) && (nf == 0u || nf == 1u || nf == 7u) && cv_passw_staged) {
@@ -5625,11 +5688,15 @@ static uint32_t canvas_build_locked(uint32_t **out, uint64_t B, const uint64_t *
         if (!shadow) canvas_float_texture(t + 40, pool + CV_O(GMV_MASK), 480u, 270u, 480u, 4u);
 #if CV_CAMMV
         if (cammode) {
-            if (cv_cam_logged != 1u + (uint32_t)shadow)
-                lg(shadow ? "CANVAS: cam_mv camera vectors NOT confirmed yet: checked in the shadow, the middle frame from "
-                            "the own flow\n"
-                          : "CANVAS: cam_mv camera vectors -> the game-vector passes (gmv / pcnet) instead of the own flow\n");
-            cv_cam_logged = 1u + (uint32_t)shadow;
+            /* an F1 probe of a confirmed still camera is a shadow frame too, but the camera stays confirmed: no line */
+            if (!(shadow && cv_cam_conf)) {
+                if (cv_cam_logged != 1u + (uint32_t)shadow)
+                    lg(shadow ? "CANVAS: cam_mv camera vectors NOT confirmed yet: checked in the shadow, the middle frame "
+                                "from the own flow\n"
+                              : "CANVAS: cam_mv camera vectors -> the game-vector passes (gmv / pcnet) instead of the own "
+                                "flow\n");
+                cv_cam_logged = 1u + (uint32_t)shadow;
+            }
             cv_mv_addr_log = maddr; cv_mv_logged = 1u + (uint32_t)shadow;
         } else
 #endif
@@ -5644,6 +5711,9 @@ static uint32_t canvas_build_locked(uint32_t **out, uint64_t B, const uint64_t *
             else if (cv_mv_logged == 1u) cv_mv_logged = 0u;
         } else
 #endif
+        if (cfzmode) {
+            /* camfit stand-in: logged once where it is set; the game-vector log keeps its state */
+        } else
         if ((maddr != cv_mv_addr_log && mgen != cv_mv_gen_log) || cv_mv_logged != 1u + (uint32_t)(shadow && !v_id)) {
             lg((shadow && !v_id) ? "CANVAS: game vectors %010llx (%u bytes, scale %.3f) NOT confirmed yet: checked in the shadow, the "
                                    "middle frame from the own flow\n"
@@ -5653,7 +5723,7 @@ static uint32_t canvas_build_locked(uint32_t **out, uint64_t B, const uint64_t *
         }
 #if CV_TRUST
         if (shadow) {
-            if (!cammode && !egomode && !v_id) cv_mvn_shadow++;
+            if (!cammode && !egomode && !cfzmode && !v_id) cv_mvn_shadow++;
 #if CV_CAMMV
             else if (cammode) cv_cam_shadow_n++;
 #endif
@@ -5926,14 +5996,18 @@ static uint32_t canvas_build_locked(uint32_t **out, uint64_t B, const uint64_t *
     *p++ = (g_t_is_neo > 0 && tile != 8u ? ((pitch + 255u) & ~255u) * 1152u : pitch * 1088u) * 4u >> 8; *p++ = 0;
     *p++ = (uint32_t)(B >> 8); *p++ = (uint32_t)(B >> 40); *p++ = 0x0au;
 #if CV_DEPTH_FG
-    if (zread) {   /* the game's depth: flush the DB metadata (HTILE) and DB caches over the target (gv emit_capture) */
+    if (zread
+#if CV_CFZ
+        || cfzmode   /* the stand-in reads the depth in gmv_splat / gmv_resolve even when c236 took zread back */
+#endif
+        ) {   /* the game's depth: flush the DB metadata (HTILE) and DB caches over the target (gv emit_capture) */
         *p++ = PKT3(0x46, 1, 0); *p++ = 0x2Cu;
         *p++ = PKT3(0x58, 6, 0); *p++ = 0x86007FC0u; *p++ = (zbytes + 255u) >> 8; *p++ = 0;
         *p++ = (uint32_t)(zaddr >> 8); *p++ = (uint32_t)(zaddr >> 40); *p++ = 0x0au;
     }
 #endif
 #if CV_MV_FG
-    if (mvmode && !cammode && !egomode) {  /* the game's velocity target: CB actions over it (CB_META was flushed at the top) */
+    if (mvmode && !cammode && !egomode && !cfzmode) {  /* the game's velocity target: CB actions over it (CB_META was flushed at the top) */
         *p++ = PKT3(0x58, 6, 0); *p++ = 0x86007FC0u; *p++ = (mbytes + 255u) >> 8; *p++ = 0;
         *p++ = (uint32_t)(maddr >> 8); *p++ = (uint32_t)(maddr >> 40); *p++ = 0x0au;
     }
@@ -5988,8 +6062,8 @@ static uint32_t canvas_build_locked(uint32_t **out, uint64_t B, const uint64_t *
         shot_fi.cv_720 = g_cv_720;
 #if CV_MV_FG
         shot_fi.pcmode = (uint32_t)pcmode;
-        shot_fi.mvmode = mvmode;
-        shot_fi.shadow = (uint32_t)shadow;
+        shot_fi.mvmode = mvmode && !cfzmode;   /* the camfit stand-in is no vector frame */
+        shot_fi.shadow = (uint32_t)(shadow && !cfzmode);
 #endif
 #if CV_C2
         shot_fi.c2mode = (uint32_t)c2mode;
@@ -6562,7 +6636,10 @@ static uint32_t canvas_build_locked(uint32_t **out, uint64_t B, const uint64_t *
     cv_mv_pend = mvmode; cv_mv_prev = mvmode && !shadow;
 #if CV_TRUST
     cv_mv_hear = (uint32_t)(shadow && v_id && cv_mv_hearing);
-    cv_mv_spend = (uint32_t)(shadow && !v_id); cv_mv_pid = (uint32_t)v_id; cv_mv_pgen = mgen;
+    cv_mv_spend = (uint32_t)(shadow && !v_id && !cfzmode); cv_mv_pid = (uint32_t)v_id; cv_mv_pgen = mgen;
+#endif
+#if CV_CFZ
+    cv_cfz_pend = (uint32_t)cfzmode;   /* canvas_harvest: gv_camfit_z_stats, and cv_mv_pend off before the game-vector checks */
 #endif
 #if CV_CAMMV
     cv_cam_pend = (uint32_t)cammode;
@@ -6575,7 +6652,7 @@ static uint32_t canvas_build_locked(uint32_t **out, uint64_t B, const uint64_t *
     else cv_ego_pprobe = 0u;
 #endif
 #if CV_WIDE
-    cv_mv_wpend = mvmode && cv_mv_wide && !cammode && !egomode;   /* cam_mv / egomo: no gv_wide calibration / fit */
+    cv_mv_wpend = mvmode && cv_mv_wide && !cammode && !egomode && !cfzmode;   /* cam_mv / egomo: no gv_wide calibration / fit */
     cv_mv_wpgen = mgen;
 #if defined(GV_HAS_FIT)
     cv_mv_wpstrict = cv_mv_wpend ? (uint32_t)gv_mvfg_wide_strict() : 0u;
