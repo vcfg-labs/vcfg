@@ -2466,6 +2466,18 @@ static volatile int g_vov_req;     // canvas mode: submit/pad thread asks io_thr
 static const uint8_t *g_vov_pal, *g_vov_pix;
 static char g_vov_title[48];
 
+// The bitmaps from DirectMemory, when the game keeps so much of it. They are menu_memory's then (menu_rest, menu_not_ours).
+static void *vov_dm(size_t sz, size_t keep)
+{
+    if (dm_avail(0x10000u) < sz + keep) return NULL;
+    const int prev = g_dm_no_flex;
+    g_dm_no_flex = 1;   // alloc_dm_range falls back to FlexibleMemory otherwise
+    void *m = alloc_dm_range(0, (long)sceKernelGetDirectMemorySize(), sz, 0x10000, 0 /*WB_ONION*/, &g_menu_phys);
+    g_dm_no_flex = prev;
+    g_menu_va = m;
+    g_menu_sz = m ? sz : 0u;
+    return m;
+}
 static int vov_ready(void)
 {
     int st = __atomic_load_n(&g_vov_state, __ATOMIC_ACQUIRE);
@@ -2481,7 +2493,21 @@ static int vov_ready(void)
     // is the game's. The overlay then comes from DirectMemory or not at all.
     int no_flex = g_valve_flex_work != 0;
     const int alone = osd_alone();   // MENU: two bitmaps or one, and when the game cannot spare that, the same question again later
-    void *mem = no_flex || alone ? NULL : alloc_flex_gpu(vsz, 0x10000);
+    // The stacks of the game's threads come from FlexibleMemory. The overlay took the last of it, for a toast too, and the next film of
+    // the game had no thread: "Movie: BinkStartAsyncThread failed", its own fatal stop (Horizon Zero Dawn, all 11 reports of 2.38-beta2 to
+    // beta4 and the owner's of 2026-12-31). So DirectMemory comes first where little is left, and the game's last only when there is nothing else.
+    void *mem = NULL;
+    size_t fa = 0;
+    if (!no_flex && !alone) {
+        if (((int32_t (*)(size_t *))(void *)sceKernelAvailableFlexibleMemorySize)(&fa) != 0 || fa >= vsz + MF_FLEX_MARGIN) mem = alloc_flex_gpu(vsz, 0x10000);
+        else if (fa >= dbl_full_vsz + MF_FLEX_MARGIN) mem = alloc_flex_gpu(vsz = dbl_full_vsz, 0x10000);
+        else if (!is_cusa06782()) {
+            mem = vov_dm(vsz = dbl_full_vsz, 0x800000u);
+            if (!mem) mem = vov_dm(vsz = min_full_vsz, fa < 0x100000u ? 0x200000u : 0x800000u);
+            if (!mem) vsz = dbl_full_vsz;
+            lg("overlay: FlexibleMemory %u KB, the game keeps it: %s\n", (unsigned)(fa >> 10), mem ? "bitmaps in DirectMemory" : "no DirectMemory to spare, asked for all the same");
+        }
+    }
     if (alone) {
         mem = menu_memory(vsz = dbl_full_vsz, 0x10000, &g_menu_phys);
         if (!mem) mem = menu_memory(vsz = min_full_vsz, 0x10000, &g_menu_phys);
