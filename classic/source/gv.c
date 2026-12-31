@@ -4632,6 +4632,7 @@ static camfit_judge_t g_cfj[CF_POOL];
 static int g_cfj_owner[CF_POOL] = { -1, -1, -1, -1 };
 static uint32_t g_cf_raw_left, g_cf_tick_f;
 static volatile int g_cf_want, g_cf_z_done;
+static volatile uint32_t g_cf_want_f;   // R.frames of the tick that set g_cf_want
 // raw data of one judged own-flow frame for offline replay (CAMFIT raw lines), a few lines per evaluation tick so the
 // 32-line log queue is never flooded
 #define CF_HDR_N 14u   // has_z, cand, bank, zmode, zrev, layout, gw, gh, why lag 0..2 (-1 no pair), dprev lag 0..2
@@ -4711,10 +4712,11 @@ static void gvcam_fit_tick(void)
         for (uint32_t i = 0; i < GVCAM_MAX_CAND; i++) {
             const cf_cand_t *m = &g_cfc[i];
             const int ci = (int)i;
-            if (m->pool < 0 || !m->used || m->final || m->proven) continue;
+            if (!m->used || m->final || m->proven) continue;   // a judge lost to the pool still wants: it comes back on its next pair
             if (ci >= GCAM.ncand || !GCAM.cand[ci].used || !GCAM.cand[ci].vp_known) continue;
             if ((uint32_t)(now - m->last_f) <= 60u) { want = 1; break; }
         }
+    __atomic_store_n(&g_cf_want_f, now, __ATOMIC_RELEASE);
     __atomic_store_n(&g_cf_want, want, __ATOMIC_RELEASE);
 }
 static camfit_judge_t *camfit_judge_for(int ci, uint32_t key, uint32_t gen, uint32_t f_curr)
@@ -4817,7 +4819,10 @@ static int gvcam_fit_step(cam_trust_t *tr, uint32_t key, uint32_t gen, uint64_t 
 int gv_camfit_want_z(void)
 {
 #if GV_CAMFIT
-    return __atomic_load_n(&g_cf_want, __ATOMIC_ACQUIRE);
+    // the tick runs only while gvcam evaluates: once it stops (trusted, done, off, stuck) the last value expires
+    const uint32_t f = __atomic_load_n(&g_cf_want_f, __ATOMIC_ACQUIRE);
+    return __atomic_load_n(&g_cf_want, __ATOMIC_ACQUIRE) && !__atomic_load_n(&g_cf_z_done, __ATOMIC_RELAXED) &&
+           (uint32_t)(__atomic_load_n(&R.frames, __ATOMIC_RELAXED) - f) <= 60u;
 #else
     return 0;
 #endif
