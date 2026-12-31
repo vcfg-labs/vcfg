@@ -390,6 +390,9 @@ static void shot_writer_cleanup(void)
 
 static void shot_free_mem(void)
 {
+#ifdef CV_CAM_HOLD
+    cv_cam_hold = 0u;
+#endif
     uint8_t *va = g_shot_mem;
     long phys = g_shot_phys;
     size_t sz = g_shot_mem_sz;
@@ -638,6 +641,9 @@ static void shotseq_handle_cmd(const char *arg, uint64_t now)
     g_shot_seq_asked = c.k;
     g_shot_seq_last = 0u;
     g_shot_seq_on = 1u;
+#ifdef CV_CAM_HOLD
+    cv_cam_hold = 1u;   /* no turns for the search meanwhile: every frame is a camera frame once the camera is confirmed */
+#endif
     shot_arm(&c, g_shot_seq.n, va, phys, g_shot_seq.need, plane_stride, g_shot_seq.ts_off, is_flex, now);
     shot_log("REMOTE: shotseq armed req=%s frames=%u%s asked=%u stride=%u mem=%s %zu MB, %zu KB a frame (dm_free=%zu MB, flex_free=%zu MB)\n",
              g_shot_req, g_shot_seq.n, g_shot_seq.n < c.k ? " (CUT to the memory)" : "", c.k, stride, is_flex ? "flex" : "dm_onion",
