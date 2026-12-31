@@ -1251,7 +1251,12 @@ static int cv_gov_on_divisor(uint32_t own_us, uint32_t vb_us, int32_t felt)
     return 2 * (d < 0 ? -d : d) < felt;
 }
 /* ... so a wait before the next window without FG (or the next trial) is no longer than the shortest one there is, CV_GOV_MEAS_GAP_US:
-   at most 2 windows a minute, as everywhere */
+   at most 2 windows a minute, as everywhere. Only for the first looks (review of PR 89): after two in a row with the same verdict the title is
+   slow on its own, every look is a window without FG the player sees, and the old growing wait is back. Each wait has its own count:
+   cv_gov_meas_backoff for the pause of a verdict (60 s at 1, 120 at 2), the doubling of cv_gov_gap_us for GOVGAP (60 s after one same
+   verdict, 120 after two); cv_gov_backoff counts failed probes up, not looks. cv_gov_quant_first_*: fewer than two such verdicts */
+static int cv_gov_quant_first_gap(uint64_t gap) { return gap <= 2ull * CV_GOV_MEAS_GAP_US; }
+static int cv_gov_quant_first_pause(uint32_t backoff) { return backoff < 2u; }
 static uint64_t cv_gov_quant_wait(uint64_t wait, int quant)
 {
     if (quant && wait > CV_GOV_MEAS_GAP_US) return CV_GOV_MEAS_GAP_US;
@@ -1979,7 +1984,8 @@ static void cv_gov_sample(uint64_t now, uint32_t dt_us, uint32_t gpu_us, uint32_
         {
             uint64_t gap = cv_gov_gap_next(cv_gov_gap_us, cv_gov_gap_tier == cv_gov_meas_tier);
             if (gap != cv_gov_gap_us && gap != CV_GOV_MEAS_GAP_US) {
-                int quant = cv_gov_on_divisor((uint32_t)((int32_t)t_nat + cv_gov_before), vb_us, felt);   /* QUANT cuts the wait, say so */
+                int quant = cv_gov_on_divisor((uint32_t)((int32_t)t_nat + cv_gov_before), vb_us, felt) &&
+                            cv_gov_quant_first_gap(gap);   /* QUANT cuts the wait, say so */
                 lg("CANVAS: budget governor: the same verdict on tier %u again: the next window without FG not before %u s%s\n",
                    cv_gov_meas_tier, (uint32_t)(cv_gov_quant_wait(gap, quant) / 1000000ull), quant ? " (on a refresh divisor)" : "");
             }
@@ -2245,8 +2251,9 @@ static void cv_gov_sample(uint64_t now, uint32_t dt_us, uint32_t gpu_us, uint32_
         /* the 30 s between two questions are for windows without FG; lost pictures need none, FULL has the time LITE has before a probe */
         /* QUANT: a rate on a refresh divisor hides room: the next look after the shortest wait there is */
         int quant = cv_gov_on_divisor((uint32_t)((int32_t)t_nat + ex), vb_us, felt);
-        int go = (since >= cv_gov_quant_wait(cv_gov_gap_us ? cv_gov_gap_us : CV_GOV_MEAS_GAP_US, quant) || (shorted && since >= CV_GOV_PROBE_US)) &&
-                 (since >= cv_gov_quant_wait(pause, quant) || (cv_gov_meas_backoff && more >= felt && (uint64_t)((int64_t)more * more) >= 4u * lxv));
+        int go = (since >= cv_gov_quant_wait(cv_gov_gap_us ? cv_gov_gap_us : CV_GOV_MEAS_GAP_US, quant && cv_gov_quant_first_gap(cv_gov_gap_us)) ||
+                  (shorted && since >= CV_GOV_PROBE_US)) &&
+                 (since >= cv_gov_quant_wait(pause, quant && cv_gov_quant_first_pause(cv_gov_meas_backoff)) || (cv_gov_meas_backoff && more >= felt && (uint64_t)((int64_t)more * more) >= 4u * lxv));
         /* KNOWN: nothing to ask for. Also a game that is late by less than a tenth: the lighter tier can only bring it back on time, or to what
            the game makes alone. The first window without FG stays: it tells that rate (a game of 60 with FG at 28 is 6 % late, in the wrong
            class) */
