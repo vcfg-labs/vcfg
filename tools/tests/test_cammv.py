@@ -511,6 +511,15 @@ int main(void)
     }
     ASSERT(cv_cam_drops == 5u && cv_cam_state == -1 && seen("off for this session"));
     frame(1, 0.f, "b_off");
+    /* a drop is forgiven after CV_CAM_FORGIVE good checks of a confirmed camera, not before, and never under 0 */
+    cv_cam_conf = 1u; cv_cam_drops = 2u; cv_cam_good = cv_cam_bad = cv_cam_run = 0u;
+    for (uint32_t i = 0; i < CV_CAM_FORGIVE - 1u; i++) canvas_cam_judge(1);
+    ASSERT(cv_cam_drops == 2u);
+    canvas_cam_judge(1);
+    ASSERT(cv_cam_drops == 1u);
+    for (uint32_t i = 0; i < 3u * CV_CAM_FORGIVE; i++) canvas_cam_judge(1);
+    ASSERT(cv_cam_drops == 0u && cv_cam_conf);
+    cv_cam_conf = 0u; cv_cam_drops = 5u;
     ASSERT(!dcb_has(PKT3(0x76, 3, 1), 0x20C, (uint32_t)((uint64_t)(uintptr_t)(g_gpu + g_xcam_off) >> 8)));
     printf("C CAMNET-b: re-confirm needs 60 / 120 / 240 good, frozen vectors -> bad -> shadow, a confirmed camera without "
            "camera frames for a window is unconfirmed (gv told), the 5th drop turns cam_mv off\n");

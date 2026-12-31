@@ -75,6 +75,7 @@ _Static_assert(CV_DCB + (80u + CV_COUNT * 32u + 128u + 160u) * 4u <= CV_DCB_END,
    (|v| < 0.5 everywhere: no evidence), so one frozen verdict of an F1 probe (every 15th frame) would drop it alone;
    3 bad checks span at least two probe gaps (0.5 s at 60 Hz) */
 #define CV_CAM_WBAD_MIN 3u
+#define CV_CAM_FORGIVE 600u               /* good checks of a confirmed camera that take one drop back (canvas_cam_judge) */
 _Static_assert(CV_TABLE_BYTES <= CV_CAM_TAB && CV_CAM_TAB + 128u <= CV_STAMPS, "cam_mv table");
 _Static_assert(CV_STAMPS + (CV_COUNT + 2u) * 8u <= CV_CAM_STAMP && CV_CAM_STAMP + 16u <= CV_DCB, "cam_mv stamps");
 static void *cv_cam_buf;
@@ -3473,7 +3474,12 @@ static int canvas_cam_frozen(const float *st)
 
 static void canvas_cam_judge(int r)
 {
-    if (r > 0) { cv_cam_good++; cv_cam_wgood++; cv_cam_run = 0; }
+    if (r > 0) {
+        cv_cam_good++; cv_cam_wgood++; cv_cam_run = 0;
+        /* a drop is forgiven after a while of good work: the count is there for a camera that is wrong, not for a long session (CUSA00411, session 344:
+           2 drops in 8 minutes with 14695 of 14935 frames used; the 5th turns cam_mv off until the next start) */
+        if (cv_cam_conf && cv_cam_drops && cv_cam_good % CV_CAM_FORGIVE == 0u) cv_cam_drops--;
+    }
     else if (r < 0) { cv_cam_bad++; cv_cam_wbad++; cv_cam_run++; }
     else { cv_cam_neutral++; cv_cam_wneutral++; }
     uint32_t was = cv_cam_conf;
