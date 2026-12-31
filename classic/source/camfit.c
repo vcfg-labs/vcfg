@@ -181,7 +181,7 @@ static int cf_axis(camfit_t *f, int ax, uint32_t n, int *line)
 
 int camfit_add(camfit_t *f, const float pred[CAMFIT_CELLS][2], const float own[CAMFIT_CELLS][2], uint64_t ok)
 {
-    f->frames++;
+    f->frames++; f->fresh = 0u;
     uint32_t k = 0, far = 0, fr = f->head % CAMFIT_FR;
     for (uint32_t j = 0; j < CAMFIT_CELLS; j++) {
         if (!(ok >> j & 1u)) continue;
@@ -195,6 +195,7 @@ int camfit_add(camfit_t *f, const float pred[CAMFIT_CELLS][2], const float own[C
         f->far[fr] = (uint8_t)far;
         f->head = (f->head + 1u) % CAMFIT_FR;
         if (f->stored < CAMFIT_FR) f->stored++;
+        f->fresh = 1u;
     }
     uint32_t n = 0;
     f->nfar = 0;
@@ -229,7 +230,7 @@ int camfit_pick_lag(const camfit_t lag[CAMFIT_LAGS])
         if (lag[l].npts < CAMFIT_MIN_PTS) continue;
         uint32_t others = 0, under = 0;
         for (uint32_t k = 0; k < CAMFIT_LAGS; k++) {
-            if (k == l || lag[k].npts < CAMFIT_MIN_PTS) continue;
+            if (k == l || lag[k].npts < CAMFIT_CMP_PTS) continue;
             others++;
             under += lag[l].err < CAMFIT_LAG_RATIO * lag[k].err;
         }
@@ -294,6 +295,39 @@ void camfit_judge_pair(camfit_judge_t *jd, uint32_t f_curr, uint32_t f_prev, int
     if (cv) { w->zmode = cv->zmode; w->layout = cv->layout; }
 }
 
+uint32_t camfit_points(const camfit_judge_t *jd)
+{
+    uint32_t n = 0;
+    for (uint32_t l = 0; l < CAMFIT_LAGS; l++) if (jd->lag[l].npts > n) n = jd->lag[l].npts;
+    return n;
+}
+
+static int cf_turned(const camfit_pair_t *p)   // a step well over the jitter; NaN says no
+{
+    float top = 0.f, d = 0.f;
+    for (int i = 0; i < 16; i++) {
+        const float a = p->vp[0][i], b = p->vp[1][i], m = a < 0.f ? -a : a, e = a > b ? a - b : b - a;
+        if (!(m < 1e30f) || !(e < 1e30f)) return 0;
+        if (m > top) top = m;
+        if (e > d) d = e;
+    }
+    return d > .01f * top;
+}
+
+int camfit_judge_share(camfit_judge_t *to, const camfit_judge_t *from)
+{
+    if (camfit_points(from) < camfit_points(to) + CAMFIT_MIN_CELLS) return 0;
+    for (uint32_t i = 0; i < CAMFIT_PAIRS; i++) {
+        const camfit_pair_t *p = &to->pr[i];
+        if (!p->used || p->why != CAMFIT_OK || !cf_turned(p)) continue;
+        const camfit_pair_t *q = camfit_judge_pair_of(from, p->f_curr);
+        if (!q || q->why != CAMFIT_OK || q->dprev != p->dprev || memcmp(q->vp, p->vp, sizeof(p->vp))) continue;
+        *to = *from;
+        return 1;
+    }
+    return 0;
+}
+
 uint32_t camfit_judge_newest(const camfit_judge_t *jd)
 {
     uint32_t f = 0;
@@ -352,6 +386,17 @@ int camfit_judge_own(camfit_judge_t *jd, const camfit_ownf_t *o, const float *zg
 int camfit_trust(uint32_t good, uint32_t evals, uint32_t bad_total)
 {
     return good >= CAMFIT_TRUST_GOOD && evals >= CAMFIT_TRUST_EVALS && !bad_total;
+}
+
+int camfit_counts(const camfit_judge_t *jd, int verdict, uint32_t *few)
+{
+    if (verdict) return 1;
+    int told = 0, proves = 0;
+    for (uint32_t l = 0; l < CAMFIT_LAGS; l++) {
+        told |= jd->lag[l].npts >= CAMFIT_MIN_PTS && jd->lag[l].fresh;
+        proves |= jd->lag[l].verdict == CAMFIT_PROVEN;
+    }
+    return (told && !proves) || ++*few % CAMFIT_FEW == 0u;
 }
 
 const char *camfit_verdict_name(int v)

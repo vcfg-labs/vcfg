@@ -75,6 +75,7 @@ _Static_assert(CV_DCB + (80u + CV_COUNT * 32u + 128u + 160u) * 4u <= CV_DCB_END,
    (|v| < 0.5 everywhere: no evidence), so one frozen verdict of an F1 probe (every 15th frame) would drop it alone;
    3 bad checks span at least two probe gaps (0.5 s at 60 Hz) */
 #define CV_CAM_WBAD_MIN 3u
+#define CV_CAM_OLD 100u                   /* good checks since its confirmation: one bad window is no reason any more, two in a row are */
 #define CV_CAM_BACK 10u                   /* good checks that bring back a camera which was only away */
 #define CV_CAM_FORGIVE 600u               /* good checks of a confirmed camera that take one drop back (canvas_cam_judge) */
 _Static_assert(CV_TABLE_BYTES <= CV_CAM_TAB && CV_CAM_TAB + 128u <= CV_STAMPS, "cam_mv table");
@@ -3513,7 +3514,14 @@ static void canvas_cam_judge(int r)
    depth) is no longer confirmed either: gv must not hold LOCKED on it */
 static void canvas_cam_window(int frames)
 {
-    if (cv_cam_conf && (!frames || (cv_cam_wbad > cv_cam_wgood && cv_cam_wbad >= CV_CAM_WBAD_MIN))) {
+    /* a figure that fills the picture makes a window of bad checks out of a right camera (CUSA05571: a fight, 5 good < 8 bad after 500 good ones,
+       and 0 < 3; then 60 good checks without it). A camera that is wrong now has the next window as well, or 15 bad in a row before that */
+    static uint32_t lost;
+    int bad = cv_cam_wbad > cv_cam_wgood && cv_cam_wbad >= CV_CAM_WBAD_MIN;
+    if (!cv_cam_conf || cv_cam_wgood > cv_cam_wbad) lost = 0u;
+    if (cv_cam_conf && frames && bad && cv_cam_good >= CV_CAM_OLD && !lost++) bad = 0;
+    if (cv_cam_conf && (!frames || bad)) {
+        lost = 0u;
         cv_cam_conf = 0;
         if (frames)
             lg("CANVAS: cam_mv camera vectors dropped back to the shadow (window good %u < bad %u)\n", cv_cam_wgood, cv_cam_wbad);

@@ -212,6 +212,22 @@ int main(void)
     gvcam_rebuild_watch();
     ASSERT(GCAM.ban.n == 0 && GCAM.ban.clears == 2);
     printf("B a static false matrix does not keep the bans; all dead -> bans cleared\n");
+    {   /* eight bindings hold the camera's matrix, four are watched: the one with 88 points keeps its place whatever the scans rank in front, one
+           the follow cannot read is behind all that it can, and one that is dropped is not one with points */
+        memset(&GCAM, 0, sizeof(GCAM)); memset(t_pts, 0, sizeof(t_pts)); t_nofollow = 0;
+        GCAM.ncand = GVCAM_MAX_CAND;
+        for (int k = 0; k < GVCAM_MAX_CAND; k++) { gvcam_cand_t *c = &GCAM.cand[k]; c->used = c->vp_known = 1; c->score = 170; c->zdraws = 40; c->tbl_dw = (uint16_t)k; c->stage = CAM_STAGE_VS; }
+        GCAM.cand[6].score = 90; t_pts[6] = 88;
+        gvcam_rebuild_watch();
+        ASSERT(g_cam_plans[g_cam_plan_i].watch_idx[0] == 6);
+        t_pts[6] = 0; gvcam_rebuild_watch();
+        const gvcam_plan_t *pl = &g_cam_plans[g_cam_plan_i];
+        for (int w = 0; w < pl->nwatch; w++) ASSERT(pl->watch_idx[w] != 6);       /* before: evidence did not count */
+        t_nofollow = 0x0Fu; gvcam_rebuild_watch(); pl = &g_cam_plans[g_cam_plan_i];
+        for (int w = 0; w < pl->nwatch; w++) ASSERT(pl->watch_idx[w] >= 4);       /* 0 .. 3 cannot be followed */
+        t_nofollow = 0;
+        printf("B watch slots: the binding with the most points first, those the follow cannot read last\n");
+    }
     printf("DRIVER OK\n");
     return 0;
 }
@@ -229,6 +245,8 @@ def part_b() -> None:
     fns = "".join(T.cut_fn(g, h) for h in ("static void gvcam_plan_publish(", "static void gvcam_note_empty(", "static void gvcam_moved(",
                                             "static int gvcam_cand_prio(", "static int gvcam_camz_age(",
                                             "static void gvcam_rebuild_watch(", "static void gvcam_scan("))
+    head = ("static uint32_t t_pts[8], t_nofollow;\n#define GVCAM_FIT_POINTS(ci) t_pts[ci]\n"
+            "#define GVCAM_NO_FOLLOW(c) ((int)(t_nofollow >> (uint32_t)((c) - GCAM.cand) & 1u))\n") + head
     drv = (INC + '#include "pm4scan.h"\n#include "pm4scan.c"\n#include "camcb.c"\n' + B_PRE + head +
            "#define GVCAM_CAMZ_EXPIRE 3u\n" + fns + B_MAIN)
     out = T.run_c("camtrust_b", drv)

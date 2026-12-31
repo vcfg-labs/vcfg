@@ -523,6 +523,16 @@ int main(void)
     }
     ASSERT(cv_cam_drops == 5u && cv_cam_state == -1 && seen("off for this session"));
     frame(1, 0.f, "b_off");
+    /* a window with more bad than good checks: a young camera goes at once, one with CV_CAM_OLD good ones at the second in a row; a good window between, or 15 bad in a row */
+#define WIN(g, x) do { for (int k = 0; k < (g); k++) canvas_cam_judge(1); for (int k = 0; k < (x); k++) canvas_cam_judge(-1); canvas_cam_window(1); } while (0)
+    cv_cam_conf = 1u; cv_cam_drops = 0u; cv_cam_good = cv_cam_bad = cv_cam_run = cv_cam_wgood = cv_cam_wbad = 0u;
+    WIN(40, 0); ASSERT(cv_cam_conf); WIN(0, 3); ASSERT(!cv_cam_conf && cv_cam_drops == 1u);
+    cv_cam_conf = 1u; cv_cam_good = cv_cam_bad = cv_cam_run = 0u; WIN(CV_CAM_OLD, 0);
+    WIN(5, 8); ASSERT(cv_cam_conf); WIN(9, 2); WIN(0, 3); ASSERT(cv_cam_conf); WIN(0, 0); ASSERT(cv_cam_conf);
+    WIN(1, 4); ASSERT(!cv_cam_conf && cv_cam_drops == 2u);
+    cv_cam_conf = 1u; cv_cam_good = cv_cam_bad = cv_cam_run = 0u; WIN(CV_CAM_OLD, 0); WIN(0, 15); ASSERT(!cv_cam_conf);
+    cv_cam_conf = 1u; cv_cam_good = cv_cam_bad = cv_cam_run = 0u; WIN(CV_CAM_OLD, 0); canvas_cam_window(0); ASSERT(!cv_cam_conf);   /* no camera frames at all: at once */
+    cv_cam_state = 1; cv_cam_away = 0u;
     /* a drop is forgiven after CV_CAM_FORGIVE good checks of a confirmed camera, not before, and never under 0 */
     cv_cam_conf = 1u; cv_cam_drops = 2u; cv_cam_good = cv_cam_bad = cv_cam_run = 0u;
     for (uint32_t i = 0; i < CV_CAM_FORGIVE - 1u; i++) canvas_cam_judge(1);

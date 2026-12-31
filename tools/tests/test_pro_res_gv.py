@@ -53,7 +53,8 @@ static int sys_sdk_proc_info(struct proc_info *pi) {
     return 0;
 }
 static uint64_t sceKernelGetProcessTime(void) { return g_now_us; }
-static int sceKernelIsNeoMode(void) { return 1; }
+static int neo_mode = 1;
+static int sceKernelIsNeoMode(void) { return neo_mode; }
 static int32_t sceKernelAvailableFlexibleMemorySize(size_t *out) { *out = 0x4000000u; return 0; }
 static int sceKernelMapFlexibleMemory(void **addr, size_t len, int prot, int flags) {
     (void)prot; (void)flags;
@@ -171,6 +172,34 @@ static void frame120_and_emit(void) {
 }
 """
 
+DEFAULTS = r"""
+static void none(const char *n) { char p[512]; snprintf(p, sizeof(p), GV_DIR "/%s", n); remove(p); }
+static void again(void)
+{
+    gv_canvas_disarm();
+    g_cammv = g_cammv_read = g_cammv_dflt = 0; g_zfg = g_zfg_cam = 0; g_camcb = 1; g_scan_only = 0;
+    gv_cam_mv_load();
+}
+int main(void)
+{
+    canvas_boot(); none("cam_mv"); none("camvec"); none("vec_probe");
+    /* no file: on, and the depth target with it where nothing else asked for it */
+    neo_mode = 0; again(); ASSERT(g_cammv == 1 && g_cammv_dflt == 1 && g_zfg == 1 && g_zfg_cam == 1);
+    /* two marks of the crash guard: as if there were no camera */
+    camfol_struck(); ASSERT(!g_cammv && !g_cammv_dflt && !g_zfg && !g_zfg_cam);
+    /* a PS4 Pro: not without its file */
+    neo_mode = 1; again(); ASSERT(!g_cammv && !g_cammv_dflt && !g_zfg);
+    write_flag("cam_mv", "1"); again(); ASSERT(g_cammv == 1 && g_cammv_dflt == 0);
+    camfol_struck(); ASSERT(g_cammv == 1);                      /* asked for by hand: the guard is not asked */
+    neo_mode = 0; write_flag("cam_mv", "0"); again(); ASSERT(!g_cammv && !g_cammv_dflt && !g_zfg);
+    none("cam_mv"); write_flag("camvec", "0"); again(); ASSERT(!g_cammv);     /* somebody has switched the camera path off, or on by hand */
+    write_flag("camvec", "1"); again(); ASSERT(!g_cammv); none("camvec");
+    g_camcb = 0; g_cammv_read = 0; gv_cam_mv_load(); ASSERT(!g_cammv);        /* no camera search: nothing */
+    printf("DEFAULT_OK\n");
+    return 0;
+}
+"""
+
 MECHANISM = r"""
 int main(void) {
     canvas_boot();
@@ -251,6 +280,10 @@ def test_2_disarm_then_classic(root: pathlib.Path, tmpdir: pathlib.Path) -> None
     assert "FIXED_OK" in gv_harness(root, tmpdir, FIXED, "pro_res_gv_fixed")
 
 
+def test_2b_camera_default(root: pathlib.Path, tmpdir: pathlib.Path) -> None:
+    assert "DEFAULT_OK" in gv_harness(root, tmpdir, DEFAULTS, "pro_res_gv_default")
+
+
 def test_3_static_main(root: pathlib.Path) -> None:
     main_c = (root / "classic" / "source" / "main.c").read_text(encoding="utf-8").replace("\r\n", "\n")
     fn = extract_fn(main_c, r"^static void pro_res_classic_now\(uint32_t fmt\)")
@@ -270,7 +303,8 @@ def main() -> None:
         tmpdir = pathlib.Path(td)
         test_1_mechanism(ROOT, tmpdir)
         test_2_disarm_then_classic(ROOT, tmpdir)
-    print("test_pro_res_gv: all 3 suites passed")
+        test_2b_camera_default(ROOT, tmpdir)
+    print("test_pro_res_gv: all 4 suites passed")
 
 
 if __name__ == "__main__":

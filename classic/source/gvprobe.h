@@ -1,5 +1,5 @@
-// gvprobe.h - every candidate for the motion vectors measured at once (part of gv.c, inside gv_wide; flag file /data/bb_probe/vec_probe, off without it:
-// 1 = measure and log, 2 = measure and order; read at the start of a game).
+// gvprobe.h - every candidate for the motion vectors measured at once (part of gv.c, inside gv_wide; flag file /data/bb_probe/vec_probe:
+// 0 = off, 1 = measure and log, 2 or no file = measure and order; read at the start of a game).
 //
 // The search tries one target with one decode at a time, and a wrong one in front of the right one costs 15 to 30 s of motion (CUSA10213: three of them). While
 // nothing is trusted and the canvas has a target in the check, one dispatch behind that check (vecp8, canvas_live.h) reads up to eight candidates every few

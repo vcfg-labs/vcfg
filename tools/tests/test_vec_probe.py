@@ -685,7 +685,7 @@ def run_c(name: str, code: str, edit=None) -> "tuple[int, str]":
 def static() -> None:
     gv, cv, mn = ((SRC / n).read_text(encoding="utf-8") for n in ("gv.c", "canvas_live.h", "main.c"))
     assert gv.index("gvf_tick();   // gvfit") < gv.index("vp_tick();   // the scan") and '"/vec_probe"' in gv
-    assert "    if (fd < 0) return;\n    long n = (long)sceKernelRead(fd, b, sizeof(b) - 1);\n    sceKernelClose(fd);\n    vprobe_arm(" in gv   # no file: off
+    assert "    if (fd < 0) { vprobe_arm(2); return; }   // no file: measure and order\n    long n = (long)sceKernelRead(fd, b, sizeof(b) - 1);\n    sceKernelClose(fd);\n    vprobe_arm(" in gv
     assert mn.index("#define CV_VPROBE 1") < mn.index('#include "canvas_live.h"')
     i = cv.index("    int vprobe = shadow && !v_id")
     assert cv.index("p = canvas_stamp(p, ts + (k + 1u) * 8u, 1, 0);\n    }\n") < i < cv.index("p = cv_two_keep(p, page, pool, stats, zcm, &kept);")

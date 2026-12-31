@@ -607,7 +607,7 @@ static int g_mvw_sq = 0;                                // submit thread: the la
 static int g_uv_gone = 0;                               // IO thread: three looks in a row without it: the one of the record is not seeded again before a look has seen it
 #define V4_DEAD_US  120000000u                          // every decode failed: not picked again for so long (addresses move here)
 #define V4_CACHED   3u                                  // scans without a candidate before a title with stored 16_16 vectors gets a light walk
-static void vprobe_load(void);                          // gvprobe.h, the flag file vec_probe
+static void vprobe_load(void);                          // gvprobe.h, the flag file vec_probe (none: 2)
 static void vprobe_arm(int mode);
 static int g_heavy = 1;
 static volatile int g_light_scan = 0;                   // the scan under way (g_scan_state) is a light walk
@@ -889,7 +889,7 @@ static volatile uint64_t g_gvc_ban_addr = 0;
 static volatile uint64_t g_gvc_drop_addr = 0; static float g_gvc_drop_dec[4];   // written before GVC_REQ_V_DROP is set
 static int g_gvc_vscore = 0, g_gvc_vtok = 0;
 static int g_camcb = 0, g_gvc_cam_dirty = 0;
-// camnet: /data/bb_probe/cam_mv (with cam_cb): the canvas builds motion vectors from the trusted camera (gvcam.h follow);
+// camnet: /data/bb_probe/cam_mv (with cam_cb; no file: on for a base PS4, camfollow.h): the canvas builds motion vectors from the trusted camera (gvcam.h follow);
 // g_cammv_conf = the canvas check confirmed them (good >= bad): only then the camera counts for SEARCH -> LOCKED
 static int g_cammv = 0;
 // camcap (dev switch /data/bb_probe/camcap, camcap.h): the title is run as if it had no game vectors while the camera
@@ -2230,11 +2230,28 @@ static void gvcam_fit_tick(void);
                    (c)->base, (ci), (bank), (hom), (pv), (cv), (hst), (f_prev), (f_curr), (zgrid), (zrev), (gw), (gh), (ev))
 #define GVCAM_FIT_ARM() gvcam_fit_arm()
 #define GVCAM_FIT_TICK() gvcam_fit_tick()
+static uint32_t gvcam_fit_points(int ci);
+#define GVCAM_FIT_POINTS(ci) (g_cammv ? gvcam_fit_points(ci) : 0u)
+#define GVCAM_NO_FOLLOW(c) (g_cammv && !g_camcap && ((c)->cam_rel || CF_GPU_ONLY((c)->flags, (c)->stage, (c)->prefer_gpu)))
 static void camfit_copy_note(uint32_t f);
 #define GVCAM_FIT_COPY(f) camfit_copy_note(f)
 #endif
 #include "gvcam.h"     // Stage 1 camera CB observation: uses the statics + gvpairs above
-#include "camfollow.h" // camnet: cam_mv follow of the trusted camera CB (inert without /data/bb_probe/cam_mv)
+// without a cam_mv file: on where it has been proven (base PS4), and nobody has said something about the camera path in camvec
+static int camfol_default_on(void)
+{
+    if (sceKernelIsNeoMode()) return 0;
+    int fd = sceKernelOpen(GV_DIR "/camvec", 0, 0);
+    if (fd < 0) return 1;
+    sceKernelClose(fd);
+    return 0;
+}
+static int camfol_may_start(void);        // camcap.h: the crash guard and the scope of the camera path
+static void camfol_start_refused(void);
+#define CF_DEFAULT_ON() camfol_default_on()
+#define CF_MAY_START() camfol_may_start()
+#define CF_START_REFUSED() camfol_start_refused()
+#include "camfollow.h" // camnet: cam_mv follow of the trusted camera CB
 static volatile uintptr_t g_walk_sp = 0;   // stack of the walk under way (gv_in_walk), 0 = none
 #include "velfind.h"   // the velocity in an integer target that moves from frame to frame (dev builds: looks only)
 #undef gvp_map            // CAMPROD R9b: the routing above ends with gvcam.h / camfollow.h
@@ -3396,7 +3413,7 @@ static void vprobe_load(void)
 {
     char b[16];
     int fd = sceKernelOpen(GV_DIR "/vec_probe", 0, 0);
-    if (fd < 0) return;
+    if (fd < 0) { vprobe_arm(2); return; }   // no file: measure and order
     long n = (long)sceKernelRead(fd, b, sizeof(b) - 1);
     sceKernelClose(fd);
     vprobe_arm(n > 0 && b[0] == '2' ? 2 : n > 0 && b[0] == '1' ? 1 : 0);
@@ -4612,7 +4629,7 @@ static void gvf_tick(void)
     }
 }
 #if GV_VPROBE
-#include "gvprobe.h"   // every candidate measured at once (off without the file vec_probe)
+#include "gvprobe.h"   // every candidate measured at once (on without the file vec_probe)
 #endif
 #endif
 #if GV_CAMFIT
@@ -4698,7 +4715,7 @@ static uint32_t camfit_own_since(int have, uint32_t after, camfit_ownf_t out[CFO
 }
 // per candidate: its fit key (binding, fit_gen) and a judge from a small pool (least recently used among the open ones)
 #define CF_POOL 4u
-typedef struct { uint32_t key, gen, last_f, used, evals; int pool, final, proven, last, picked; uint32_t skiplog[CAMFIT_SKIP_N]; } cf_cand_t;   // evals: evaluations with a proven frame
+typedef struct { uint32_t key, gen, last_f, used, evals, few; int pool, final, proven, last, picked; uint32_t skiplog[CAMFIT_SKIP_N]; } cf_cand_t;   // evals: evaluations with a proven frame
 static cf_cand_t g_cfc[GVCAM_MAX_CAND];
 static camfit_judge_t g_cfj[CF_POOL];
 static int g_cfj_owner[CF_POOL] = { -1, -1, -1, -1 };
@@ -4820,6 +4837,13 @@ static camfit_judge_t *camfit_judge_for(int ci, uint32_t key, uint32_t gen, uint
     }
     return &g_cfj[m->pool];
 }
+static uint32_t gvcam_fit_points(int ci)
+{
+    const cf_cand_t *m = ci >= 0 && ci < (int)GVCAM_MAX_CAND ? &g_cfc[ci] : NULL;
+    if (!m || !m->used || m->pool < 0 || g_cfj_owner[m->pool] != ci || m->gen != GCAM.cand[ci].fit_gen) return 0u;
+    const uint32_t n = camfit_points(&g_cfj[m->pool]);
+    return n < CAMFIT_MIN_PTS ? n : CAMFIT_MIN_PTS;
+}
 static int gvcam_fit_step(cam_trust_t *tr, uint32_t key, uint32_t gen, uint64_t base, int ci, int bank,
                           const cam_hom_t *hom, const cam_vp_t *pv, const cam_vp_t *cv, int hst, uint32_t f_prev,
                           uint32_t f_curr, const float *zgrid, int zrev, uint32_t gw, uint32_t gh, const cam_eval_t *ev)
@@ -4828,8 +4852,15 @@ static int gvcam_fit_step(cam_trust_t *tr, uint32_t key, uint32_t gen, uint64_t 
     cf_cand_t *m = &g_cfc[ci];
     camfit_judge_t *jd = camfit_judge_for(ci, key, gen, f_curr);
     if (!jd) return 0;
-    if (g_cammv && cv && cv->cam_rel) return cam_trust_apply(tr, 0);   // no world position in it: the follow could not use it (camfollow.h), and a trust ends the search
+    if (GVCAM_NO_FOLLOW(&GCAM.cand[ci]) || (g_cammv && cv && cv->cam_rel)) return cam_trust_apply(tr, 0);   // the follow could not use it (camfollow.h), and a trust ends the search
     camfit_judge_pair(jd, f_curr, f_prev, camfit_skip(pv, cv, hst, f_prev, f_curr), hom, pv, cv);
+    for (uint32_t i = 0; i < CF_POOL; i++) {
+        const int o = g_cfj_owner[i];
+        if (o < 0 || o == ci || !g_cfc[o].used || g_cfc[o].final || !camfit_judge_share(jd, &g_cfj[i])) continue;
+        char t[160];
+        snprintf(t, sizeof(t), "CAMFIT same #%d %010llx holds the matrix of #%d: its %u points count for both", ci, (unsigned long long)base, o, camfit_points(jd));
+        gvcam_say(t);
+    }
     static camfit_ownf_t own[CFO_N];   // gvcam's evaluation thread only; too large for its stack
     const uint32_t n = camfit_own_since(jd->have_done, jd->done_f, own);
     int step = 0, counted = 0;
@@ -4851,7 +4882,7 @@ static int gvcam_fit_step(cam_trust_t *tr, uint32_t key, uint32_t gen, uint64_t 
             }
             continue;
         }
-        const int s = cam_trust_apply(tr, v);
+        const int s = camfit_counts(jd, v, &m->few) ? cam_trust_apply(tr, v) : 0;
         if (v > 0 && !counted) { counted = 1; m->evals++; }
         if (v > 0 && !tr->trusted && camfit_trust(tr->good, m->evals, tr->bad_total)) tr->trusted = 1u;
         if (s < 0 ? (step >= 0 || s < step) : (step == 0)) step = s;   // the most significant: -2, -1, then 1

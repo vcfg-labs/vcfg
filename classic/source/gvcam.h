@@ -20,7 +20,7 @@
 #define GVCAM_FRAG_DW     1024u
 #define GVCAM_WAIT_US     1500000u
 #define GVCAM_MAX_CAND    8
-#define GVCAM_PERIOD_FIT  12u        // the same while a candidate has its matrix: the evidence comes with the pairs (a game turns fast only for moments)
+#define GVCAM_PERIOD_FIT  6u         // the same while a candidate has its matrix: the evidence comes with the pairs (a game turns fast only for moments)
 #define GVCAM_PERIOD_HUNT 30u        // capture 2 consecutive frames every 30 frames while untrusted (~1 s at 30 fps)
 // Stage 1 retires and unmaps memory once 30/30 trusted; periodic post-30/30 health checks belong to Stage 2.
 #define GVCAM_UNMAP_DELAY 4u         // minimum completed flips after the last GPU-retired fragment before munmap
@@ -82,6 +82,14 @@ static uint32_t g_gvcam_fit_gen;   // camfit: source of gvcam_cand_t.fit_gen
 // camsplit: gv.c turns the derived ViewProj on with cam_mv (GVCAM_SPLIT_ON() = g_cammv); host harnesses: off
 #ifndef GVCAM_SPLIT_ON
 #define GVCAM_SPLIT_ON() 0
+#endif
+// gv.c with cam_mv: the points camfit holds for candidate ci (0 .. CAMFIT_MIN_PTS), and 1 when the follow could not use it (a matrix without a
+// world position, a buffer the CPU cannot read): such a one is never trusted, for a trust ends the search. Host harnesses: none
+#ifndef GVCAM_FIT_POINTS
+#define GVCAM_FIT_POINTS(ci) 0
+#endif
+#ifndef GVCAM_NO_FOLLOW
+#define GVCAM_NO_FOLLOW(c) 0
 #endif
 
 typedef struct {
@@ -519,7 +527,9 @@ static int gvcam_cand_prio(const gvcam_cand_t *c)
     if ((GVCAM_SPLIT_ON() || c->zdraws >= 16u) && c->stage != CAM_STAGE_CS && !(c->flags & PM4_CAMF_CS) && !c->prefer_gpu) p += 25;
     if (c->tr.trusted) p += 10000;
     else if (c->seeded) p += 2000;
-    else if (c->vp_known) p += 500 + (int)c->tr.good * 20;
+    // Several bindings hold the same matrix, and only PM4_MAX_CAM_WATCH are watched: the one with the most points goes on, or each starts at 0
+    // again (CUSA05571: 88 points of 120, then 100 s without its place)
+    else if (c->vp_known && !GVCAM_NO_FOLLOW(c)) p += 500 + (int)c->tr.good * 20 + 2 * (int)GVCAM_FIT_POINTS((int)(c - GCAM.cand));
     if (!c->vp_known) p -= 60 * (int)(c->vp_empty < 8u ? c->vp_empty : 8u);   // camtrust: rotate the watch slots
     if (c->dead) p -= 50000;
     return p;
@@ -1668,7 +1678,8 @@ static void gvcam_tick(uint64_t now, int gc_ready)
     }
     if (__atomic_load_n(&GCS[0].st, __ATOMIC_ACQUIRE) || __atomic_load_n(&GCS[1].st, __ATOMIC_ACQUIRE)) {
         gvcam_eval_standalone(now);
-        return;
+        // the next pair at once, not a tick later: only every fifth frame of own flow had one, and the evidence comes with the pairs
+        if (GCAM.trusted_any || __atomic_load_n(&GCS[0].st, __ATOMIC_ACQUIRE) || __atomic_load_n(&GCS[1].st, __ATOMIC_ACQUIRE)) return;
     }
     if (g_gcm_pend >= 0) return;
 

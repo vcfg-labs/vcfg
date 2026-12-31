@@ -7,7 +7,8 @@
 // The canvas asks at its build of frame T (before gv_frame_end(T)): the game wrote M_T before it submitted the frame.
 // GPU-written / compute / WC_GARLIC CBs (no CPU copy) are not followed. Own memory: one 64 KB FlexibleMemory block
 // (walk state + this frame's command buffer list), mapped at the first use with the 16 MB margin (R2).
-// Without the flag nothing here runs: g_cammv == 0 and every hook returns at once (0 memory, 0 work, 0 logs).
+// No cam_mv file: on by default on a base PS4 (CF_DEFAULT_ON), behind the camera path's crash guard (CF_MAY_START): nothing is
+// mapped or followed before the guard's mark is on the disk. '0' in the file: g_cammv == 0 and every hook returns at once.
 // Pure 7-bit ASCII. License: MIT / project own code.
 
 #ifndef CF_MAP_MARGIN
@@ -42,6 +43,16 @@
 #ifndef CF_FOLLOW_ARMED
 #define CF_FOLLOW_ARMED() (GCAM.trusted_any)
 #endif
+// gv.c: what counts without a file, and whether the follow may start now (1 yes, 0 ask again, -1 never in this start)
+#ifndef CF_DEFAULT_ON
+#define CF_DEFAULT_ON() 0
+#endif
+#ifndef CF_MAY_START
+#define CF_MAY_START() 1
+#endif
+#ifndef CF_START_REFUSED
+#define CF_START_REFUSED() do { } while (0)
+#endif
 #ifndef CF_FOLLOW_CAND
 #define CF_FOLLOW_CAND(c) ((c)->tr.trusted)
 #endif
@@ -54,6 +65,7 @@ typedef struct {
 static camfol_mem_t *g_cfm = NULL;
 static size_t g_cfm_sz = 0;
 static int g_cammv_read = 0;
+static int g_cammv_dflt = 0;   // 1: on because there is no file, so the crash guard has a say
 static struct {
     uint32_t seq, frames, used, walks, walk_us_sum, walk_us_max, notfound, nocopy, cuts, camrel, bad, noprev, busy;
     uint32_t timeouts;               // R10b: walks that hit their budget (PM4_ABORT_TIME)
@@ -77,22 +89,34 @@ void gv_cam_mv_load(void)
     g_cammv_read = 1;
     if (!g_camcb || g_scan_only) return;
     int fd = sceKernelOpen(GV_DIR "/cam_mv", 0, 0);
-    if (fd < 0) return;   // no file: cam_mv off, nothing below runs
-    char b[256];
-    long n = (long)sceKernelRead(fd, b, sizeof(b) - 1u);
-    sceKernelClose(fd);
-    if (n < 0) n = 0;
-    b[n] = 0;
-    g_cammv = cam_mv_flag_decide(b, g_title, gvcam_same_title);
+    if (fd < 0) g_cammv = g_cammv_dflt = CF_DEFAULT_ON();
+    else {
+        char b[256];
+        long n = (long)sceKernelRead(fd, b, sizeof(b) - 1u);
+        sceKernelClose(fd);
+        if (n < 0) n = 0;
+        b[n] = 0;
+        g_cammv = cam_mv_flag_decide(b, g_title, gvcam_same_title);
+    }
     if (g_cammv)
-        klog("[bb_probe] cam_mv: title %s camera-derived motion for the canvas armed (counts after the canvas check)\n",
-             g_title);
+        klog("[bb_probe] cam_mv: title %s camera-derived motion for the canvas armed%s (counts after the canvas check)\n",
+             g_title, g_cammv_dflt ? " by default, '0' in " GV_DIR "/cam_mv switches it off" : "");
     if (g_cammv && !g_zfg) {   // CAMLIVE: the depth target for xcam8 without depth_fg (depth_mbs stays off)
         g_zfg = 1;
         g_zfg_cam = 1;
         klog("[bb_probe] cam_mv: title %s not in depth_fg / mv_fg: the depth target is read for cam_mv only "
              "(depth_mbs off)\n", g_title);
     }
+}
+
+// plugin load, the crash guard's file has been read (camcap.h gv_campub_set): two starts in a row ended with the camera path just
+// begun, so this one is as if there were no camera
+static void camfol_struck(void)
+{
+    if (!g_cammv_dflt) return;
+    g_cammv = g_cammv_dflt = 0;
+    if (g_zfg_cam) { g_zfg = 0; g_zfg_cam = 0; }
+    klog("[bb_probe] cam_mv: off for %s, the crash guard has two marks in a row\n", g_title);
 }
 
 static void camfol_die(const char *why)
@@ -148,9 +172,12 @@ static void camfol_io_tick(uint64_t now)
 {
     if (!CF_RUN()) return;
     if (!g_cfm && camfol_on()) {
+        const int may = CF_MAY_START();
+        if (!may) return;
+        if (may < 0) { camfol_die("the crash guard's mark could not be written"); return; }
         size_t sz = (sizeof(camfol_mem_t) + 0xFFFFu) & ~(size_t)0xFFFFu;
         camfol_mem_t *m = (camfol_mem_t *)gvp_map(sz, CF_MAP_MARGIN(), "cam_mv follow");
-        if (!m) { camfol_die("FlexibleMemory below the 16 MB margin"); return; }
+        if (!m) { CF_START_REFUSED(); camfol_die("FlexibleMemory below the 16 MB margin"); return; }
         while (__atomic_exchange_n(&g_lock, 1u, __ATOMIC_ACQUIRE)) {}
         g_cfm_sz = sz;
         g_cfm = m;
