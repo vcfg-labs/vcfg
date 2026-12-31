@@ -4357,7 +4357,7 @@ static void gvf_log(const char *what)
        "y = %.5g raw + %.4g, R2 %.3f, sd %.1f px, inliers %u | %s%s\n", (unsigned long long)g_gvf_addr, what, g_gvf_seen,
        f->inf, f->npts, (double)f->a[0], (double)f->b[0], (double)f->r2[0], (double)f->sd[0], f->nin[0], (double)f->a[1],
        (double)f->b[1], (double)f->r2[1], (double)f->sd[1], f->nin[1], f->detx ? "x determined" : "x not determined",
-       f->dety ? ", y determined" : ", y not determined");
+       f->dety ? ", y determined" : f->yref ? ", y not determined, but it refuses every decode of that x" : ", y not determined");
 }
 // a decision of the fit for the current wide target (IO thread, V stable: only this thread writes it besides V.ok)
 static void gvf_decided(const gvw_dec_t *d)
@@ -6637,7 +6637,7 @@ static void fv_drop_fixed(void)
     if (n || v) g_mvw_gaveup = 0;   // its decodes were judged on other memory
     pm4_desc_t d; memset(&d, 0, sizeof(d));
     d.fmt = GC.v.fmt; d.num = GC.v.num; d.pitch = GC.v.pitch; d.alloc_h = GC.v.alloch;
-    if (GC.v.ok && fv_fixed(GC.v.addr, &d, 0u)) {
+    if (GC.v.ok && fv_fixed(GC.v.addr, &d, GC.v.addr == V.addr ? vs : 0u)) {
         lg("gvcache: the velocity %010llx of the record is a target that moves: out\n", (unsigned long long)GC.v.addr);
         memset(&GC.v, 0, sizeof(GC.v)); GC.vconf = 0; GC.v_f0 = GC.v_dec = 0; GC.fails = 0;
         if (GC.file) gvc_store("a target that moves");

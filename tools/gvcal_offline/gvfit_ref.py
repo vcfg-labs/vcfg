@@ -142,7 +142,8 @@ class GvFit:
         mx = [h for h in self.h if match(fx[0], fx[1], fx[5], h[1], h[3])]
         ok = lambda h: h[0] not in self.excluded
         if not dety and fy[0] != 0 and fy[2] >= SIGN_R2 and fy[3] >= MIN_PTS and fy[3] * 2 >= len(P):
-            mx = [h for h in mx if h[2] != 0 and abs(fy[0] / h[2] - 1) <= SLOPE_TOL_Y]
+            tol = .45 if fy[4] < STD_MIN else SLOPE_TOL_Y     # out of so little motion the slope is rough
+            mx = [h for h in mx if h[2] != 0 and abs(fy[0] / h[2] - 1) <= tol]
         if dety:
             m = [h for h in mx if match(fy[0], fy[1], fy[5], h[2], h[4])]
             if m:

@@ -16,6 +16,7 @@
 #define GVF_STABLE    2        // the same answer on this many informative frames in a row
 #define GVF_STABLE_FIT 4       // ... for a 'fit' decode (no usual encoding near)
 #define GVF_SLOPE_TOL_Y .35f   // y slope tolerance when x matches and the y line is weaker
+#define GVF_SLOPE_TOL_LITTLE .45f   // ... and when there was little motion in y: a decode of twice or half the slope is still refused
 #define GVF_FIT_R2    .90f     // both axes for a 'fit' decode
 #define GVF_FIT_BIT   31u
 #define GVF_BACK_R2   .90f     // gvfit_backs 2: both axes
@@ -255,9 +256,15 @@ static int evaluate(gvfit_t *f)
     for (int i = 0; i < f->nh; i++)
         if (match1(f->a[0], f->b[0], f->mr[0], f->h[i].ax, f->h[i].bx, GVF_SLOPE_TOL)) mx[nmx++] = i;
 #define GVF_OK(i) (!(f->excl & (1u << (i))))
+    f->yref = 0;
     if (!f->dety && f->a[1] != 0.0f && f->r2[1] >= GVF_SIGN_R2 && f->nin[1] >= GVF_MIN_PTS && f->nin[1] * 2u >= n) {   // y goes the other way, or half as far: no match
         int k2 = 0;
-        for (int k = 0; k < nmx; k++) if (f->h[mx[k]].ay != 0.0f && fabs_(f->a[1] / f->h[mx[k]].ay - 1.0f) <= GVF_SLOPE_TOL_Y) mx[k2++] = mx[k];
+        const float tol = f->sd[1] < GVF_STD_MIN ? GVF_SLOPE_TOL_LITTLE : GVF_SLOPE_TOL_Y;   // out of so little motion the slope is rough
+        for (int k = 0; k < nmx; k++) {
+            const float ay = f->h[mx[k]].ay;
+            if (ay != 0.0f && fabs_(f->a[1] / ay - 1.0f) <= tol) mx[k2++] = mx[k];
+        }
+        f->yref = nmx && !k2;
         nmx = k2;
     }
     if (f->dety) {
