@@ -3014,26 +3014,54 @@ static uint32_t g_main_w, g_main_h, g_main_draws;   // io thread only
 static uint32_t g_main_sizes[16], g_main_nsizes;    // width << 16 | height of every target of that shape in the same frame
 static uint32_t g_main_scans;                       // frames that had one
 static uint32_t g_frame_draws;                      // of the last frame, whether it had one or not
-static uint32_t g_main_zw, g_main_zh, g_main_zdraws;   // of those targets the one with the most depth tested draws
+static uint32_t g_main_zw, g_main_zh, g_main_zdraws;   // of those targets the scene: see main_target_note
+static int g_main_zwhole;                               // that scene is from a frame walked to its end
 int gv_half_wide;                                       // a PS4 Pro (set in plugin_load): a target half as wide counts too, checkerboard
+static uint32_t main_wide(const pm4_rt_t *r) { return gv_half_wide && r->w < r->h ? 2u * r->w : r->w; }
+static int main_shape(const pm4_rt_t *r)
+{
+    const uint32_t w = main_wide(r);
+    return !(r->flags & PM4RT_TSONLY) && r->draws && ((w * 9u >= r->h * 15u && w * 9u <= r->h * 17u) || sr_size(r->w, r->h));
+}
 static void main_target_note(const pm4_frame_t *f)
 {
-    uint32_t most = 0, n = 0, mostz = 0;
+    uint32_t most = 0, n = 0, mostz = 0, zw = 0, zh = 0, area = 0;
     g_frame_draws = f->draws;
     for (uint32_t i = 0; i < f->nrt; i++) {
         const pm4_rt_t *r = &f->rt[i];
-        const uint32_t w = gv_half_wide && r->w < r->h ? 2u * r->w : r->w;
-        if ((r->flags & PM4RT_TSONLY) || !r->draws || ((w * 9u < r->h * 15u || w * 9u > r->h * 17u) && !sr_size(r->w, r->h))) continue;
+        if (!main_shape(r)) continue;
         const uint32_t size = r->w << 16 | r->h;
         uint32_t j = 0;
         while (j < n && g_main_sizes[j] != size) j++;
         if (j == n && n < 16u) { g_main_sizes[n++] = size; g_main_nsizes = n; }
-        if (r->zdraws > mostz) { mostz = r->zdraws; g_main_zw = r->w; g_main_zh = r->h; }
+        if (r->zdraws > mostz) { mostz = r->zdraws; zw = r->w; zh = r->h; area = main_wide(r) * r->h; }
         if (r->draws <= most) continue;
         most = r->draws;
         g_main_w = r->w; g_main_h = r->h; g_main_draws = f->draws;
     }
-    if (most) { g_main_scans++; g_main_zdraws = mostz; }
+    if (!most) return;
+    g_main_scans++;
+    // the scene is the largest of those targets with a real part of the depth tested draws (a quarter of the most, 16 at
+    // least), not the one with the most of them: half and quarter size helpers of a full size scene (particles, ambient
+    // occlusion, depth and velocity at 960x540) may take more depth tested draws than the scene itself
+    for (uint32_t i = 0; i < f->nrt; i++) {
+        const pm4_rt_t *r = &f->rt[i];
+        if (!main_shape(r) || r->zdraws < 16u || 4u * r->zdraws < mostz || main_wide(r) * r->h <= area) continue;
+        area = main_wide(r) * r->h; zw = r->w; zh = r->h;
+    }
+    // a frame cut short (a list cut, the structure changed) names only the targets before the cut: often the helpers of
+    // the scene and not the scene. It does not replace the scene of a whole frame; before one it may only make it larger.
+    // With twice the depth tested draws it is another, bigger scene and replaces it: a menu walked to its end must not stay
+    // the size for good when the game itself is only ever seen in cut frames
+    if (f->abort) {
+        const pm4_rt_t was = { .w = g_main_zw, .h = g_main_zh };
+        const int bigger = mostz && mostz >= 2u * g_main_zdraws;
+        if (!bigger && (g_main_zwhole || !mostz || area <= main_wide(&was) * was.h)) return;
+        if (bigger) g_main_zwhole = 0;
+    }
+    g_main_zwhole |= !f->abort;
+    g_main_zdraws = mostz;
+    if (mostz) { g_main_zw = zw; g_main_zh = zh; }
 }
 uint32_t gv_target_scans(void) { return g_main_scans; }
 uint32_t gv_frame_draws(void) { return g_frame_draws; }
