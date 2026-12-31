@@ -240,10 +240,21 @@ int camfit_pick_lag(const camfit_t lag[CAMFIT_LAGS])
 int camfit_lag_verdict(const camfit_t lag[CAMFIT_LAGS], int picked)
 {
     if (picked >= 0 && picked < (int)CAMFIT_LAGS) return lag[picked].verdict;
-    const int v = lag[0].npts >= CAMFIT_MIN_PTS ? lag[0].verdict : CAMFIT_UNDECIDED;
-    for (uint32_t l = 1; l < CAMFIT_LAGS; l++)
-        if (lag[l].npts < CAMFIT_MIN_PTS || lag[l].verdict != v) return CAMFIT_UNDECIDED;
-    return v;
+    // none picked: the lags with CAMFIT_MIN_PTS points (comparable) and their verdicts
+    uint32_t nc = 0, np = 0, nr = 0;
+    for (uint32_t l = 0; l < CAMFIT_LAGS; l++) {
+        if (lag[l].npts < CAMFIT_MIN_PTS) continue;
+        nc++;
+        np += lag[l].verdict == CAMFIT_PROVEN;
+        nr += lag[l].verdict == CAMFIT_REFUSED;
+    }
+    // refused only when every lag has its points and refuses (a refusal is final for the candidate)
+    if (nr == CAMFIT_LAGS) return CAMFIT_REFUSED;
+    // proven when at least two comparable lags prove and none of them says otherwise: a steady motion predicts the
+    // same flow at every lag, so the matrix is proven while the lag stays open; a lag without its points (its copies
+    // missed or torn) does not hold the others back
+    if (nc >= 2u && np == nc) return CAMFIT_PROVEN;
+    return CAMFIT_UNDECIDED;
 }
 
 void camfit_judge_reset(camfit_judge_t *jd)

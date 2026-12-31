@@ -10,6 +10,7 @@
       lag0 / lag1 / lag2  the matrices of the own flow's frame are 0 / 1 / 2 frames older, the yaw rate varies
                           -> that lag picked (never another), proven; lag1 trusted after 30 proven frames
       constant            a constant turn: every lag sees the same motion -> no lag picked, proven by agreement
+      slowpan             a slow steady pan, flow spread under CAMFIT_MOVE -> no lag picked, undecided on every lag
       hero                lag 1, 15 % of the cells a moving hero        -> lag 1 picked, proven
       wrong               own flow of a yaw turn, matrices of a pitch turn -> refused
       late4 / late4_rand  matrices 4 frames late (out of the lags searched), smooth / random yaw -> never proven
@@ -135,7 +136,16 @@ int main(void)
     L[2].verdict = CAMFIT_REFUSED;
     ASSERT(camfit_lag_verdict(L, -1) == CAMFIT_UNDECIDED && camfit_lag_verdict(L, 2) == CAMFIT_REFUSED);
     ASSERT(camfit_lag_verdict(L, 0) == CAMFIT_PROVEN);
-    L[2].verdict = CAMFIT_PROVEN; L[1].npts = 149u; ASSERT(camfit_lag_verdict(L, -1) == CAMFIT_UNDECIDED);
+    /* none picked, a lag short of points: the other two decide a proof, never a refusal */
+    L[2].verdict = CAMFIT_PROVEN; L[1].npts = 149u; L[1].verdict = CAMFIT_UNDECIDED;
+    ASSERT(camfit_lag_verdict(L, -1) == CAMFIT_PROVEN);
+    L[2].verdict = CAMFIT_UNDECIDED; ASSERT(camfit_lag_verdict(L, -1) == CAMFIT_UNDECIDED);   /* one undecided */
+    L[2].verdict = CAMFIT_REFUSED; ASSERT(camfit_lag_verdict(L, -1) == CAMFIT_UNDECIDED);     /* one refused */
+    L[0].verdict = CAMFIT_REFUSED; ASSERT(camfit_lag_verdict(L, -1) == CAMFIT_UNDECIDED);     /* 2 of 3: no refusal */
+    L[1].npts = 200u; L[1].verdict = CAMFIT_REFUSED; ASSERT(camfit_lag_verdict(L, -1) == CAMFIT_REFUSED);   /* all 3 */
+    L[1].verdict = CAMFIT_PROVEN; ASSERT(camfit_lag_verdict(L, -1) == CAMFIT_UNDECIDED);
+    for (int l = 0; l < 3; l++) L[l].verdict = CAMFIT_PROVEN;
+    L[0].npts = 100u; L[2].npts = 100u; ASSERT(camfit_lag_verdict(L, -1) == CAMFIT_UNDECIDED);   /* one lag alone */
 
     /* the pair store: the first copy of a frame wins, the oldest is replaced */
     static camfit_judge_t jd;
@@ -321,10 +331,12 @@ static void run(const char *name, const char *path)
         if (jd->picked != pk_last) { pk_changes++; pk_last = jd->picked; }
         pk_final = jd->picked;
         const camfit_t *f = &jd->lag[jd->picked >= 0 ? jd->picked : 1];
-        printf("F %s %u v=%d pick=%d lm=%u err=%.2f/%.2f/%.2f pts=%u/%u/%u a=%.3f/%.3f r2=%.3f/%.3f mov=%d/%d off=%.2f/%.2f far=%u\n",
-               name, F, v, jd->picked, lm, jd->lag[0].err, jd->lag[1].err, jd->lag[2].err,
+        printf("F %s %u v=%d pick=%d lv=%d/%d/%d lm=%u err=%.2f/%.2f/%.2f pts=%u/%u/%u a=%.3f/%.3f r2=%.3f/%.3f mov=%d/%d "
+               "rs=%.2f/%.2f mp=%.2f/%.2f off=%.2f/%.2f far=%u\n",
+               name, F, v, jd->picked, jd->lag[0].verdict, jd->lag[1].verdict, jd->lag[2].verdict, lm,
+               jd->lag[0].err, jd->lag[1].err, jd->lag[2].err,
                jd->lag[0].npts, jd->lag[1].npts, jd->lag[2].npts, f->a[0], f->a[1], f->r2[0], f->r2[1],
-               f->mov[0], f->mov[1], f->off[0], f->off[1], f->nfar);
+               f->mov[0], f->mov[1], f->rs[0], f->rs[1], f->mp[0], f->mp[1], f->off[0], f->off[1], f->nfar);
         if (f->nfar > far_max) far_max = f->nfar;
     }
     for (int k = 0; k < CAMFIT_SKIP_N; k++) skips[k] += (int)jd->skips[k];
@@ -488,6 +500,10 @@ def scenes():
     for L in (0, 1, 2):
         S[f"lag{L}"] = scene(40, vary, lag=L, seed=10 + L, zmode=(2, 0, 1)[L])
     S["constant"] = scene(40, lambda t: (1.2 * t, 0.0, C0), lag=1, seed=2)
+    # a slow steady pan (0.3 deg / frame, ~8 px at the centre): the predicted flow spreads under CAMFIT_MOVE on both
+    # axes, so no axis has a line to prove on and every lag stays undecided (the identity within CAMFIT_PX_TOL alone
+    # does not prove the scale) -> undecided, never refused
+    S["slowpan"] = scene(40, lambda t: (0.3 * t, 0.0, C0), lag=1, seed=12)
     S["hero"] = scene(40, lambda t: (-6.0 * math.sin(t / 2.3), 2.0, C0), lag=1, hero=0.15, seed=3, zmode=1)
     S["wrong"] = scene(30, lambda t: (0.0, 1.0 * t, C0), flow_pose=lambda t: (1.2 * t, 0.0, C0), lag=1, seed=4)
     S["late4"] = scene(30, vary, lag=4, seed=5)
@@ -565,6 +581,8 @@ def part_bc():
     assert i("lag1", "trusted_at") == 30 + i("lag1", "first_proven") - 1, "lag1: trust after 30 proven frames"
     assert i("constant", "pk_n") == 0 and i("constant", "pk_final") == -1, "constant turn: a lag picked"
     assert i("constant", "final") == 1 and i("constant", "refused") == 0, "constant turn: not proven by agreement"
+    assert i("slowpan", "pk_n") == 0 and i("slowpan", "proven") == 0 and i("slowpan", "refused") == 0, \
+        "slow pan: judged without a spread to prove the scale on"
     assert i("hero", "pk_final") == 1 and i("hero", "final") == 1 and i("hero", "refused") == 0, "hero: not proven"
     assert i("fastpan", "final") == 1 and i("fastpan", "refused") == 0 and i("fastpan", "trusted_at") > 0, \
         "fast pan: own flow past its reach judged"
@@ -578,7 +596,8 @@ def part_bc():
     sk = [int(x) for x in R["broken"]["skip"].split(",")]
     assert sum(sk) == 40 and sk[CAMFIT_SKIP["own"]] == 10, sk
     assert sk[CAMFIT_SKIP["serial"]] > 0 and sk[CAMFIT_SKIP["torn"]] > 0 and sk[CAMFIT_SKIP["nan"]] > 0, sk
-    print("B: lag 0 / 1 / 2 each picked and proven, constant turn: none picked, proven by agreement; hero proven, "
+    print("B: lag 0 / 1 / 2 each picked and proven, constant turn: none picked, proven by agreement; slow pan "
+          "undecided; hero proven, "
           "wrong refused, 4 frames late never proven, still undecided, broken skipped")
 
     # C: the lines camfit_raw_line wrote, parsed back by Python, judged again

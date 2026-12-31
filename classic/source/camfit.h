@@ -110,8 +110,9 @@ int camfit_add(camfit_t *f, const float pred[CAMFIT_CELLS][2], const float own[C
 // the lag whose error is under CAMFIT_LAG_RATIO of every other lag with CAMFIT_MIN_PTS points (at least one other),
 // itself with CAMFIT_MIN_PTS points; -1 none
 int camfit_pick_lag(const camfit_t lag[CAMFIT_LAGS]);
-// the verdict over the lags: the picked lag's; with none picked, the one every lag agrees on (all CAMFIT_LAGS with a
-// verdict, the same: then the lag does not matter), else undecided
+// the verdict over the lags: the picked lag's; with none picked, refused when all CAMFIT_LAGS have CAMFIT_MIN_PTS points
+// and refuse, proven when at least two lags have CAMFIT_MIN_PTS points and every such lag proves (a steady motion: the
+// lag does not matter, it stays open), else undecided
 int camfit_lag_verdict(const camfit_t lag[CAMFIT_LAGS], int picked);
 
 void camfit_judge_reset(camfit_judge_t *jd);
