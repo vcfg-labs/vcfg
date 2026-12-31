@@ -73,6 +73,8 @@
 - The Crew 2：驾驶时路线箭头和标签看起来有重影。
 - 当游戏本身低于 25 fps 时，FG 会暂停。
 - Resident Evil 2：当它自身运行速度高于约 40 fps 时，FG 保持关闭。Force FG 可以将其开启。
+- Horizon Zero Dawn 和 Ghost of Tsushima：开启 "Upscaling" 时游戏可能崩溃。如果发生这种情况，请保持 "Upscaling" 关闭。
+- Death Stranding：开启帧生成时，游戏可能在运行一段时间后崩溃。修复计划在下一个测试版中推出。
 
 ## 已测试
 PS4 Slim：18 个游戏共启动 25 次；PS4 Pro：实际游玩 3 个游戏，另有 1 个进入到菜单：没有崩溃。120 Hz 仅在 Slim 上测试。

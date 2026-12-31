@@ -73,6 +73,8 @@ Is the picture broken in such a game? Turn FG off there.
 - The Crew 2: route arrows and labels look doubled while driving.
 - FG rests where a game itself falls below 25 fps.
 - Resident Evil 2: where it runs faster than about 40 fps by itself, FG stays off. Force FG turns it on.
+- Horizon Zero Dawn and Ghost of Tsushima: the game can crash with Upscaling. If it does, leave Upscaling off.
+- Death Stranding: the game can crash after some time with frame generation. A repair is planned for the next beta.
 
 ## Tested
 PS4 Slim, 25 starts of 18 games, and PS4 Pro, 3 games played and 1 to its menu: no crash. 120 Hz only on the Slim.

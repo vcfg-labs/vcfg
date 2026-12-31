@@ -73,6 +73,8 @@ L'image est cassée dans un de ces jeux ? Désactivez-y la FG.
 - The Crew 2 : les flèches d'itinéraire et les libellés apparaissent en double en roulant.
 - La FG se repose là où le jeu lui-même passe sous 25 fps.
 - Resident Evil 2 : là où il tourne de lui-même à plus d'environ 40 fps, la FG reste désactivée. Force FG l'active.
+- Horizon Zero Dawn et Ghost of Tsushima : le jeu peut planter avec "Upscaling". Si c'est le cas, laissez "Upscaling" désactivé.
+- Death Stranding : le jeu peut planter au bout d'un moment avec la génération d'images. Une correction est prévue pour la prochaine bêta.
 
 ## Testé
 PS4 Slim, 25 démarrages de 18 jeux, et PS4 Pro, 3 jeux joués et 1 jusqu'à son menu : aucun plantage. 120 Hz seulement sur la Slim.
