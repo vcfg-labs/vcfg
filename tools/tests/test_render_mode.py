@@ -488,7 +488,7 @@ static void e_record(void)
     /* every cut: the line is used whole or not at all */
     for (size_t n = 0; n < strlen(good); n++) {
         snprintf(t, sizeof(t), "%.*s", (int)n, good); fs_put(REC, t); start(3);
-        CHECK(n + 1 >= strlen(good) ? g_rm.k == REGS : g_rm.k == MOVABS, "cut at %zu: place %d", n, g_rm.k);
+        CHECK(n >= (size_t)(strstr(good, " end") - good) + 4 ? g_rm.k == REGS : g_rm.k == MOVABS, "cut at %zu: place %d", n, g_rm.k);
     }
     srand(7);
     for (int i = 0; i < 20000; i++) {
@@ -1004,9 +1004,9 @@ static void l_scaler(void)
     g_uns_auto = 0; g_uns_verdict = 0;
     ratio_image(); start(3); CHECK(!g_uns_auto && !now().foreign, "on trial: not yet"); ratio_play(60, 1);
     for (int m = 1; m <= 4; m++) { start(m); CHECK(g_uns_auto == (m == 3), "mode %d: %d, %s", m, g_uns_auto, fs_get(REC)); if (m != 3) { ratio_image(); start(3); ratio_play(60, 1); } g_uns_auto = 0; }
-    g_uns_auto = 0; start(3); CHECK(g_uns_auto && strstr(fs_get(REC), " end\n"), "proven: %s", fs_get(REC));
+    g_uns_auto = 0; start(3); CHECK(g_uns_auto && strstr(fs_get(REC), " end counts\n"), "proven: %s", fs_get(REC));
     g_uns_verdict = 1; ratio_play(5, 1); CHECK(!now().foreign, "the known scaler");
-    g_uns_verdict = 2; ratio_play(5, 1); CHECK(now().foreign && strstr(fs_get(REC), " end scaler\n") && now().pick == 0 && (now().ok & 8), "another one: %s", fs_get(REC));
+    g_uns_verdict = 2; ratio_play(5, 1); CHECK(now().foreign && strstr(fs_get(REC), " end scaler counts\n") && now().pick == 0 && (now().ok & 8), "another one: %s", fs_get(REC));
     g_uns_auto = g_uns_verdict = 0; start(3); CHECK(!g_uns_auto && ratio_now() == 2 && row(3) == OPT_RM_ON && now().foreign, "the next start draws small and leaves the picture alone: %s", fs_get(REC));
     { char *w = strstr(fs_get(REC), " scaler"); CHECK(w != NULL, "there"); if (w) memcpy(w, "       ", 7); } start(3); CHECK(g_uns_auto && !now().foreign && now().pick == 0, "the word taken out by hand: %s", fs_get(REC));
     g_uns_auto = 0; reader_image(); start(3); unreal(); uplay(60, 0, 0); start(3); CHECK(!g_rm_trying && row(3) == OPT_RM_ON && !g_uns_auto, "a proven percentage gives no 1280x720");
@@ -1356,6 +1356,13 @@ static void m_crashes(void)
     }
     /* another version of the plugin, and of the game */
     clean(); game(VAR, 1 << VAR, 0, 0); start(1); play(60); start(2); play(60); start(3); CHECK(limited(3), "%s", fs_get(REC)); g_title_upgraded = 1; start(3); CHECK(limited(3) && now().crashed == 2, "a new plugin does not crash it again: %s", fs_get(REC));
+    /* the records of beta2 to beta4 have no count: two dead places stop it once, until RETRY; with a count, places that died without a report are asked again */
+    { char o[RM_TEXT]; clean(); start(3); snprintf(o, sizeof(o), "%s", fs_get(REC)); char *e = strstr(o, " tried "); CHECK(e && strstr(o, " counts\n"), "%s", o);
+      if (e) strcpy(e, " tried 0:8,1:8 end\n"); else strcpy(o, "title TITLE00001 list 0 end\n"); fs_put(REC, o); { char *q = strstr(o, " open "); if (q) { char *z = strchr(q + 6, ' '); memmove(q + 8, z, strlen(z) + 1); memcpy(q, " open -1", 8); fs_put(REC, o); } }
+      g_title_upgraded = 1; start(3); g_title_upgraded = 0; CHECK(now().crashed == 2 && now().ntried == 2 && !touched(), "an old record: %s", fs_get(REC));
+      snprintf(o, sizeof(o), "%s", fs_get(REC)); e = strstr(o, " crashed 2"); CHECK(e, "%s", o); if (e) memmove(e, e + 10, strlen(e + 10) + 1); fs_put(REC, o);   /* RETRY takes the count only */
+      start(3); CHECK(touched() && now().ntried == 2, "asked again: %s", fs_get(REC)); play(12);
+      g_title_upgraded = 1; start(3); g_title_upgraded = 0; CHECK(!rm_why(g_rm.r, 0) && !rm_why(g_rm.r, 1) && now().crashed < 2, "the next version asks again: %s", fs_get(REC)); }
     clean(); judged(); start(3); die(); g_title_upgraded = 1; start(3); CHECK(g_rm.k == MOVABS && now().crashed == 1, "one crash before the update: its place stays off: %s", fs_get(REC)); g_title_upgraded = 1; play(12); start(3); CHECK(now().crashed == 1 && rm_why(g_rm.r, VAR), "%s", fs_get(REC));
     clean(); start(1); play(60); start(2); play(60); start(3); CHECK(limited(3), "%s", fs_get(REC)); image(1, 1); start(3); CHECK(touched() && !now().crashed, "a new version of the game: %s", fs_get(REC)); image(1, 0); start(3); CHECK(limited(3), "and the old one again: %s", fs_get(REC));
     /* Unreal, and a size changed in the running game */
@@ -1434,8 +1441,10 @@ for name, a, b in (
     ("early_proven", "(early ? proven ? 3 : 2 :", "(early ? 2 :"),
     ("black", "g_rm.r->seen = 3; rm_save();", ""),
     ("black_slow", "!was || was == 3 || s == 0", "!was || (was != 3 && s == 0)"),
-    ("forget", "for (int i = 0; i < g_rm.n && g_title_upgraded; i++) forgot", "for (int i = 0; i < 0; i++) forgot"),
-    ("forget_crash", "if (r->crashed || dead >= RM_MAX_CRASHED) {", "if (0) {"),
+    ("forget", "for (int i = 0; i < g_rm.n && g_title_upgraded; i++) stamped", "for (int i = 0; i < 0; i++) stamped"),
+    ("forget_crash", "    if (r->crashed) {\n        const int ok = g_is_neo", "    if (0) {\n        const int ok = g_is_neo"),
+    ("forget_old", "const int old = !r->counts && dead >= RM_MAX_CRASHED;", "const int old = 0;"),
+    ("forget_old_ever", "const int old = !r->counts && dead", "const int old = dead"),
     ("forget_all", "if (r->tried[i].why & 1) { r->tried[n].k", "if (0) { r->tried[n].k"),
     ("menu_pick", "if (!(r->ok & 0x1E)) { r->pick = -1; r->ok = 0; }", ""),
     ("menu_blame", "        proven = rm_firm(r, k, r->mode);\n", ""),
