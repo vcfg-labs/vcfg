@@ -491,6 +491,11 @@ int main(void)
         ASSERT(n == 1400 && !cv_gov_new && b0 >= 3u && !seen("are proven")); t_study = 0; for (int i = 0; i < 60; i++) frame(TURN); ASSERT(!t_study);
         (void)start;
     }
+    /* a trust that is gone is no reason for a try, nor is one of before a new start of the governor */
+    begin(2); horizon(0); mvfg_pick(); t_ring = 1; seq = 1u; for (int i = 0; i < 20; i++) frame(STANDS);
+    cv_gov_new = RIGHT; cv_gov_reset(); ASSERT(!cv_gov_new);
+    cv_gov_down(CV_GOV_OFF, sim_now); cv_gov_bound = 2u; cv_gov_backoff = 3u; cv_gov_new = RIGHT; log_clear(); for (int i = 0; i < 12; i++) frame(STANDS);
+    ASSERT(!cv_gov_new && cv_gov_tier == CV_GOV_OFF && !seen("are proven")); cv_gov_reset(); cv_gov_tier = 0;
     /* no frame of a window without FG, none on another source, none when the ring is not known */
     for (int why = 0; why < 4; why++) {
         begin(2); horizon(0); mvfg_pick(); t_ring = 1; seq = 1u; for (int i = 0; i < 20; i++) frame(TURN);
@@ -523,6 +528,7 @@ C_BROKEN = [
     ("canvas_live.h", "studied in every frame", "seq - cv_st_last >= cv_st_gap", "1"),
     ("canvas_live.h", "studied whatever it costs the game", "if (a >= b + 8u) {", "if (0) {"),
     ("canvas_live.h", "one try after the other", "if (cv_gov_news[i] == name) return;", ""),
+    ("canvas_live.h", "a try for a trust that is gone", "if (s == 2) cv_gov_proven(name); else cv_gov_new = 0ull;", "if (s == 2) cv_gov_proven(name);"),
     ("canvas_live.h", "the pause is waited for", "if (news) need = 0u;", ""),
     ("canvas_live.h", "studied in a window without FG", "if (cv_gov_meas || cv_gov_pin ||", "if (cv_gov_pin ||"),
     ("gvprobe.h", "one value everywhere is no matter", "if (one * 2u >= all) word = 0;", "if (0) word = 0;"),
@@ -563,8 +569,8 @@ int main(int argc, char **argv)
     { uint32_t hits = 0; for (int i = 0; i < 30; i++) { plists(VA, i & 1 ? UV0 : UV1, 0); m = ask(); if (m) { hits++; ASSERT(m == (1u << ka | 1u << ku) && pa[ka] == VA && pa[ku] == (i & 1 ? UV0 : UV1) && pset == g_vp.set);
           ASSERT(pt[8 * ka] == (uint32_t)(VA >> 8) && (pt[8 * ka + 1] >> 20 & 63u) == 4u && (pt[8 * ka + 1] >> 26 & 15u) == 4u && (pt[8 * ka + 2] & 16383u) == 1741u && pt[8 * ka + 4] >> 13 == PITCH - 1u && pb[ka] == PITCH * ROWS * 4u && !pk[ka]); ASSERT(!ask()); } gv_frame_end(); }
       ASSERT(hits == 10u); }
-    /* built behind the end of the frame (vout_ahead): that frame; the next one has begun: nothing */
-    for (int i = 0; i < 9; i++) { plists(VA, UV0, 0); gv_frame_end(); m = ask(); ASSERT(!m || (pa[ka] == VA && pa[ku] == UV0)); }
+    /* built behind the end of the frame (vout_ahead): nothing, the lists of that frame may be written again already; nor when the next one has only begun */
+    for (int i = 0; i < 9; i++) { plists(VA, UV0, 0); gv_frame_end(); m = ask(); ASSERT(!m); }
     while (g_vn_t.wait) { plists(VA, UV0, 0); gv_frame_end(); } { void *l[1] = { xm }; uint32_t z[1] = { 21u * 4u }; vf_submit(1, l, z); ASSERT(!ask()); gv_frame_end(); }
     /* not in this frame, or something else over it */
     m = turn(0, UV0, 0, &n); ASSERT(m == 1u << ku); m = turn(VA, 0, 0, &n); ASSERT(m == 1u << ka); m = turn(VB, 0, 0, &n); ASSERT(!m && n == 4);

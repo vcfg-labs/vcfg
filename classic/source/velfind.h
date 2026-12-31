@@ -82,7 +82,7 @@ static struct {
 #define VN_WHOLE  24u             // so many walks from inside the frame between two whole ones
 static struct {
     volatile uint32_t on, wait;                       // wait: frames until the next walk
-    uint32_t set, slow, mask, last;                   // last: lists of the frame that has just ended, 0 = a new one has begun
+    uint32_t set, slow, mask;
     uint32_t far, seen, parts;                        // dwords from the end of the frame to begin at, 0 = the whole frame; targets the last whole walk has found
     pm4_names_t k;
     uint32_t walks, cut, late, broken, us, us_max, dw, frames;   // since the last line; cut: from inside the frame
@@ -97,7 +97,6 @@ static void vf_submit(uint32_t count, void *const dcb[], const uint32_t *sz)
     g_zv_start = zv_set;
     if ((!g_vf.on && !g_vf.zon && !g_vn_t.on) || !count || !dcb || !sz) return;
     while (__atomic_exchange_n(&g_vf.lock, 1u, __ATOMIC_ACQUIRE)) {}
-    if (!g_vf.n) g_vn_t.last = 0;
     if (!g_vf.n) { g_vf.now = g_vf.znow = 0; g_vf.done = 0; g_vf.lost = 0; }
     for (uint32_t i = 0; i < count; i++) {
         if (g_vf.n >= VF_LISTS) { g_vf.lost = 1u; break; }
@@ -239,18 +238,19 @@ static void vn_keys(const pm4_name_t *key, uint32_t set)
     for (uint32_t i = 0; i < PM4_NAMES; i++) n += key[i].fmt != 0u;
     g_vn_t.k.n = PM4_NAMES; g_vn_t.k.readable = vf_readable; g_vn_t.k.clock = pm4_clock;
     g_vn_t.set = set; g_vn_t.mask = 0; g_vn_t.far = 0;
-    if (!g_vn_t.on) g_vn_t.last = g_vn_t.wait = 0;
+    if (!g_vn_t.on) g_vn_t.wait = 0;
     if (!g_vn_t.on && !g_vf.on && !g_vf.zon) { g_vf.n = 0; g_vf.done = 0; }   // lists of a frame long gone; of this one the rest is seen, and the end is what counts
     __atomic_store_n(&g_vn_t.on, n != 0u, __ATOMIC_RELEASE);
     __atomic_store_n(&g_vf.lock, 0u, __ATOMIC_RELEASE);
 }
-// submit thread, the canvas builds (g_vp_named): the targets the frame whose lists went out last draws into, 0 = none, or not known of this frame
+// submit thread, the canvas builds (g_vp_named): the targets this frame draws into so far, 0 = none, or not known of this frame
 static uint32_t vn_named(uint64_t at[PM4_NAMES], uint32_t *set)
 {
     uint32_t tries = 0, mask = 0;
     if (!g_vn_t.on || g_vn_t.wait) return 0;
     while (__atomic_exchange_n(&g_vf.lock, 1u, __ATOMIC_ACQUIRE)) if (++tries > 100000u) return 0;
-    const uint32_t nl = g_vf.n ? g_vf.n : g_vn_t.last;   // behind gv_frame_end (vout_ahead) the frame that ended, until the next one begins
+    // behind gv_frame_end (vout_ahead) nothing: the game may be writing the next frame into the lists of the one that ended, and they would name what is not drawn yet
+    const uint32_t nl = g_vf.n;
     if (g_vn_t.on && !g_vn_t.wait && nl && !g_vf.lost) { mask = vn_walk(nl); memcpy(at, g_vn_t.k.at, sizeof(g_vn_t.k.at)); *set = g_vn_t.set; }
     __atomic_store_n(&g_vf.lock, 0u, __ATOMIC_RELEASE);
     return mask;
@@ -284,7 +284,7 @@ static void vf_frame_end(void)
         g_vf.zbase[(g_vf.seq + 1u) % VF_RING] = g_vf.zon && !g_vf.lost ? g_vf.znow : 0u;
         __atomic_store_n(&g_vf.seq, g_vf.seq + 1u, __ATOMIC_RELEASE);
         if (g_vn_t.wait) g_vn_t.wait--;
-        g_vn_t.frames++; g_vn_t.last = g_vf.n;
+        g_vn_t.frames++;
         g_vf.n = 0;   // `now` stays until the next list: the pass of this frame may still be built
     }
     __atomic_store_n(&g_vf.lock, 0u, __ATOMIC_RELEASE);

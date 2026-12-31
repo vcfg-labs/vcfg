@@ -1136,8 +1136,10 @@ static uint64_t cv_gov_save_t;
 static uint32_t cv_gov_net;        /* NETPICTURE (cv_gov_net_lost): vector frames until "this title has the net" is forgotten; canvas_build */
 static uint32_t cv_gov_src_n;      /* frames of the other source in a row, the verdict is not theirs yet; 0: it is */
 static uint32_t cv_gov_src_tier;   /* meanwhile: the verdict's tier, cv_gov_tier is what the rules make of it */
+static uint64_t cv_gov_new;   /* PROVEN, below */
 static void cv_gov_reset(void)
 {
+    cv_gov_new = 0ull;
     cv_gov_srcs[0] = cv_gov_srcs[1] = (cv_gov_src_t)CV_GOV_SRC_NEW; cv_gov_src_n = 0u;
     cv_gov_give_up("the governor starts again");
     cv_gov_nm_cap = 0u; cv_gov_said = cv_gov_busy_said = cv_gov_off_why = cv_gov_nofg_us = 0u;
@@ -1369,7 +1371,7 @@ static int32_t cv_gov_alone(uint64_t now, int32_t ex, int32_t felt)
 /* PROVEN: FG went off for the cost of the own flow, and since then the game's vectors have been trusted, in frames nobody saw (STUDY, below). What the passes behind
    them cost has never been judged, so the pause has no reason to be waited for: the probe up comes now. It is judged like any other, and there is one such for each
    target: when it fails, the pauses are what they were */
-static uint64_t cv_gov_new, cv_gov_news[4];   /* the target of it, 0: nothing new; those that have had theirs */
+static uint64_t cv_gov_news[4];   /* cv_gov_new: the target of it, 0: nothing new; here those that have had theirs */
 static uint32_t cv_gov_news_n;
 static void cv_gov_proven(uint64_t name)
 {
@@ -4944,7 +4946,7 @@ static int canvas_study_ask(uint32_t seq, uint32_t route, uint32_t n_mids, uint3
     if (canvas_c2_active()) return 0;
 #endif
     const int s = gv_vprobe_study(&name);
-    if (s == 2) cv_gov_proven(name);
+    if (s == 2) cv_gov_proven(name); else cv_gov_new = 0ull;   /* the trust is gone, or another target is in the check: no reason any more */
     if (s != 1) return 0;
     canvas_study_note(seq, dt_us);
     return ring >= 0 && dt_us <= 66667u && !cv_pending_seq && seq - cv_st_last >= cv_st_gap && __atomic_load_n(&g_cv_gv_on, __ATOMIC_ACQUIRE);
