@@ -129,23 +129,43 @@ int main(void)
     L[0].err = 3.0f; L[1].err = 5.0f; L[2].err = 0.4f; ASSERT(camfit_pick_lag(L) == 2);
     L[0].err = 2.0f; L[1].err = 0.4f; L[2].err = 1.0f; ASSERT(camfit_pick_lag(L) == -1);   /* 0.4 is not under 1/4 of 1.0 */
     L[0].err = 1.0f; L[1].err = 1.1f; L[2].err = 0.9f; ASSERT(camfit_pick_lag(L) == -1);   /* the same motion at every lag */
-    L[0].err = 0.4f; L[1].err = 0.1f; L[1].npts = 100u; L[2].err = 5.0f; ASSERT(camfit_pick_lag(L) == 0);   /* lag 1 too few */
-    L[2].npts = 100u; ASSERT(camfit_pick_lag(L) == -1);   /* no other lag to compare with */
+    ASSERT(!camfit_trust(7u, 5u, 0u) && !camfit_trust(30u, 2u, 0u) && !camfit_trust(12u, 4u, 1u) && camfit_trust(8u, 3u, 0u));   /* the search ends */
+    L[0].err = 0.4f; L[1].err = 0.1f; L[1].npts = CAMFIT_MIN_PTS - 50u; L[2].err = 5.0f; ASSERT(camfit_pick_lag(L) == 0);   /* lag 1 too few */
+    L[2].npts = CAMFIT_MIN_PTS - 50u; ASSERT(camfit_pick_lag(L) == -1);   /* no other lag to compare with */
     for (int l = 0; l < 3; l++) L[l].npts = 200u;
     ASSERT(camfit_lag_verdict(L, -1) == CAMFIT_PROVEN);   /* all agree */
     L[2].verdict = CAMFIT_REFUSED;
     ASSERT(camfit_lag_verdict(L, -1) == CAMFIT_UNDECIDED && camfit_lag_verdict(L, 2) == CAMFIT_REFUSED);
     ASSERT(camfit_lag_verdict(L, 0) == CAMFIT_PROVEN);
     /* none picked, a lag short of points: the other two decide a proof, never a refusal */
-    L[2].verdict = CAMFIT_PROVEN; L[1].npts = 149u; L[1].verdict = CAMFIT_UNDECIDED;
+    L[2].verdict = CAMFIT_PROVEN; L[1].npts = CAMFIT_MIN_PTS - 1u; L[1].verdict = CAMFIT_UNDECIDED;
     ASSERT(camfit_lag_verdict(L, -1) == CAMFIT_PROVEN);
-    L[2].verdict = CAMFIT_UNDECIDED; ASSERT(camfit_lag_verdict(L, -1) == CAMFIT_UNDECIDED);   /* one undecided */
+    /* one undecided: the best lag's proof counts when the open one is twice as far off (session 342), not when it is near, not when the
+       open one fits best */
+    L[2].verdict = CAMFIT_UNDECIDED; L[0].err = 3.7f; L[2].err = 14.3f; ASSERT(camfit_lag_verdict(L, -1) == CAMFIT_PROVEN);
+    L[2].err = 7.0f; ASSERT(camfit_lag_verdict(L, -1) == CAMFIT_UNDECIDED);
+    L[2].err = 1.0f; ASSERT(camfit_lag_verdict(L, -1) == CAMFIT_UNDECIDED);
+    L[0].err = 0.4f; L[2].err = 5.0f;
     L[2].verdict = CAMFIT_REFUSED; ASSERT(camfit_lag_verdict(L, -1) == CAMFIT_UNDECIDED);     /* one refused */
     L[0].verdict = CAMFIT_REFUSED; ASSERT(camfit_lag_verdict(L, -1) == CAMFIT_UNDECIDED);     /* 2 of 3: no refusal */
     L[1].npts = 200u; L[1].verdict = CAMFIT_REFUSED; ASSERT(camfit_lag_verdict(L, -1) == CAMFIT_REFUSED);   /* all 3 */
     L[1].verdict = CAMFIT_PROVEN; ASSERT(camfit_lag_verdict(L, -1) == CAMFIT_UNDECIDED);
     for (int l = 0; l < 3; l++) L[l].verdict = CAMFIT_PROVEN;
-    L[0].npts = 100u; L[2].npts = 100u; ASSERT(camfit_lag_verdict(L, -1) == CAMFIT_UNDECIDED);   /* one lag alone */
+    L[0].npts = CAMFIT_MIN_PTS - 50u; L[2].npts = CAMFIT_MIN_PTS - 50u; ASSERT(camfit_lag_verdict(L, -1) == CAMFIT_UNDECIDED);   /* one lag alone */
+
+    /* a frame that adds nothing gives no verdict again: a still camera had one proof counted ten times (1/30 -> 11/30, session 337) */
+    {
+        static camfit_t s; float pr[CAMFIT_CELLS][2], ow[CAMFIT_CELLS][2];
+        camfit_reset(&s);
+        int v = 0;
+        for (int f = 0; f < 6; f++) {
+            for (uint32_t j = 0; j < CAMFIT_CELLS; j++) { pr[j][0] = (float)(j % 8u) * 3.f + (float)f; pr[j][1] = (float)(j / 8u) * 2.f - (float)f; ow[j][0] = pr[j][0]; ow[j][1] = pr[j][1]; }
+            v = camfit_add(&s, pr, ow, ~0ull);
+        }
+        ASSERT(v == CAMFIT_PROVEN && s.npts >= CAMFIT_MIN_PTS);
+        ASSERT(camfit_add(&s, pr, ow, 0ull) == CAMFIT_UNDECIDED && camfit_add(&s, pr, ow, 0x7full) == CAMFIT_UNDECIDED);
+        ASSERT(camfit_add(&s, pr, ow, 0xffull) == CAMFIT_PROVEN);
+    }
 
     /* the pair store: the first copy of a frame wins, the oldest is replaced */
     static camfit_judge_t jd;
@@ -513,6 +533,8 @@ def scenes():
     # camfit_own limit, so kept) -> those cells are left out (far), the rest prove the matrix
     pan = lambda t: 8.0 * (t / 2.0 - 1.5 * math.cos(t / 3.0))   # yaw rate 4 +- 4 deg / frame
     S["fastpan"] = scene(40, lambda t: (pan(t), 0.0, C0), lag=1, seed=11, reach=160.0)
+    # the same with an own flow that breaks past 80 px, as on the console
+    S["fastpan80"] = scene(40, lambda t: (pan(t), 0.0, C0), lag=1, seed=13, reach=80.0)
     S["still"] = scene(40, lambda t: (20.0, -2.0, C0), seed=7)
     S["still_hero"] = scene(40, lambda t: (20.0, -2.0, C0), hero=0.3, seed=9)   # objects move, camera not
 
@@ -575,18 +597,19 @@ def part_bc():
         assert i(n, "pk_first") == L and i(n, "pk_final") == L, f"{n}: lag {L} not picked"
         seen = [int(x) for x in R[n]["pk_seen"].split(",")]
         assert sum(seen) == seen[L] and seen[L] >= i(n, "judged") - 4, f"{n}: another lag picked or picked late: {seen}"
-        assert i(n, "final") == 1 and i(n, "refused") == 0 and 0 < i(n, "first_proven") <= 5, f"{n}: not proven"
+        # a frame at the turning points of the yaw has few cells or none that are slow enough: no verdict in it, so not the last one counts
+        assert i(n, "good") >= 20 and i(n, "refused") == 0 and 0 < i(n, "first_proven") <= 6, f"{n}: not proven"
         err = [float(x) for x in R[n]["err"].split(",")]
         assert err[L] < 1.0, f"{n}: the B point / depth do not match the own flow: err {err}"
-    assert i("lag1", "trusted_at") == 30 + i("lag1", "first_proven") - 1, "lag1: trust after 30 proven frames"
     assert i("constant", "pk_n") == 0 and i("constant", "pk_final") == -1, "constant turn: a lag picked"
     assert i("constant", "final") == 1 and i("constant", "refused") == 0, "constant turn: not proven by agreement"
     assert i("slowpan", "pk_n") == 0 and i("slowpan", "proven") == 0 and i("slowpan", "refused") == 0, \
         "slow pan: judged without a spread to prove the scale on"
     assert i("hero", "pk_final") == 1 and i("hero", "final") == 1 and i("hero", "refused") == 0, "hero: not proven"
-    assert i("fastpan", "final") == 1 and i("fastpan", "refused") == 0 and i("fastpan", "trusted_at") > 0, \
+    assert i("fastpan", "refused") == 0 and i("fastpan", "good") >= 8, \
         "fast pan: own flow past its reach judged"
     assert i("fastpan", "far") > 0, "fast pan: no far cell counted"
+    assert i("fastpan80", "good") >= 8 and i("fastpan80", "refused") == 0, "fast pan, own flow good to 80 px: not proven"
     assert i("wrong", "final") == -1 and i("wrong", "proven") == 0, "wrong matrix not refused"
     for n in ("late4", "late4_rand"):
         assert i(n, "proven") == 0, f"{n}: matrices out of the lags searched proven"
@@ -759,12 +782,13 @@ int main(void)
 {
     static float st[8192];
     static camfit_ownf_t out[CFO_N];
+    for (uint32_t c = 0; c < 64u; c++) st[4u * c + 1u] = .1f;   /* cells that change: a frame without them is not kept */
     uint32_t done = 0;
     int have = 0, checked = 0;
     for (uint32_t f = 1; f <= 400; f++) {
         R.frames = f;
         if (f % 25u == 0u && (f / 25u) % 2u) camfit_copy_note(f);   // odd copies: the note before the own frame
-        camfit_own_put(st, f & 1u);
+        camfit_own_put(st, 0);
         if (f % 25u == 0u && !((f / 25u) % 2u)) camfit_copy_note(f);   // even copies: the own frame of T came first
         if (f % 25u == 3u && f > 50u) {   // an evaluation of the pair at T = f - 3, ~a frame later each time
             const uint32_t n = camfit_own_since(have, done, out);
@@ -781,7 +805,19 @@ int main(void)
             done = f - 28u; have = 1;
         }
     }
-    printf("E ring: %d own frames of pairs kept until their evaluation\nDRIVER OK\n", checked);
+    /* depth stand-in frames every second frame: the frames between them have no depth of their own and are left out; 60 frames after the
+       last one they count again (with both kinds the line bent: CUSA05571, slope 0.67 .. 0.94 in place of 0.98) */
+    for (uint32_t f = 401; f <= 500; f++) { R.frames = f; camfit_own_put(st, f & 1u); }
+    uint32_t n = camfit_own_since(1, 440u, out);
+    ASSERT(n > 0u);
+    for (uint32_t i = 0; i < n; i++) ASSERT(out[i].has_z && (out[i].frame & 1u));
+    { static float still[8192]; const uint32_t w = g_cfo_w; R.frames = 500; camfit_own_put(still, 1); ASSERT(g_cfo_w == w); }   /* nothing changed in it */
+    g_cf_z_f = 499u;
+    for (uint32_t f = 501; f <= 570; f++) { R.frames = f; camfit_own_put(st, 0); }
+    n = camfit_own_since(1, 500u, out);
+    ASSERT(n > 0u);
+    for (uint32_t i = 0; i < n; i++) ASSERT(!out[i].has_z && out[i].frame >= 560u);
+    printf("E ring: %d own frames of pairs kept until their evaluation, without depth only while no stand-in frames come\nDRIVER OK\n", checked);
     return 0;
 }
 """

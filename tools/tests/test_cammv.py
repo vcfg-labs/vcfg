@@ -287,14 +287,17 @@ static uint8_t *fixed_alloc(uint64_t at, size_t n)
 C_STUBS = r"""
 /* cam_mv host environment (main.c / gv.c side) */
 static int cam_on = 0, cam_cap_ok = 0, cam_conf_calls = 0, cam_conf_last = -1, cam_caps = 0;
+static int cam_strict = 0;   /* as the real one: a motion needs the matrix of the frame before (camfollow.h CF.seq) */
 static float cam_h[16];
 int gv_cam_mv_on(void) { return cam_on; }
 static uint32_t cam_static = 0;   /* F1: captures with unchanged matrix bytes */
 static int own_mode = 0;          /* gmv_stats block 1 own flow: 0 none, 1 animation (small, every way), 2 pan (8, 0) */
 uint32_t gv_cam_mv_static(void) { return cam_static; }
+#define GV_HAS_CAM_LIVE 1
+int gv_cam_mv_live(void) { return cam_on && cam_cap_ok; }
 static float cv_sinf(float x) { while (x > 3.14159265f) x -= 6.2831853f; float t = x, s = x; for (int i = 1; i < 10; i++) { t *= -x * x / (float)((2 * i) * (2 * i + 1)); s += t; } return s; }
 static float cv_cosf(float x) { return cv_sinf(x + 1.5707963f); }
-int gv_cam_mv_capture(uint32_t seq, float h[16]) { (void)seq; cam_caps++; if (!cam_cap_ok) return 0; memcpy(h, cam_h, 64); return 1; }
+int gv_cam_mv_capture(uint32_t seq, float h[16]) { static uint32_t last; int prev = last + 1u == seq; last = seq; cam_caps++; if (!cam_cap_ok || (cam_strict && !prev)) return 0; memcpy(h, cam_h, 64); return 1; }
 void gv_cam_mv_confirm(int on) { cam_conf_calls++; cam_conf_last = on; }
 static uint32_t g_xcam_off = 0x1B800u;
 #define XCAM8_RSRC1 0x002C01C4u
@@ -356,6 +359,15 @@ static int dcb_has(uint32_t a, uint32_t b, uint32_t c)
     return 0;
 }
 
+static uint32_t cv_cam_frames_all(void)
+{
+#if MODE_ON
+    return cv_cam_turns;
+#else
+    return 0u;
+#endif
+}
+
 static void scenario_identity(void)
 {
     fs_reset();
@@ -396,6 +408,7 @@ int main(void)
     /* ---- cam_mv on ---- */
     for (int i = 0; i < 16; i++) cam_h[i] = (i % 5 == 0) ? 1.f : 0.f;
     cam_h[3] = 0.01f;
+    const int cam_state0 = cv_cam_state;
     fs_reset();
     reset_session("02.19", 0);
     cam_on = 1; cam_cap_ok = 1;
@@ -490,6 +503,18 @@ int main(void)
     ASSERT(!cv_cam_conf && cam_conf_last == 0 && cam_conf_calls == calls + 1 && seen("no camera frame in a whole window"));
     ASSERT(cv_cam_drops == 2u);
     cam_cap_ok = 1;
+    frames(9, 1, "b_back3");                 /* it was away, not wrong: 10 good checks, not 120 */
+    ASSERT(!cv_cam_conf && cv_cam_away);
+    frames(2, 1, "b_back3");
+    ASSERT(cv_cam_conf && !cv_cam_away);
+    cam_cap_ok = 0; frames(200, 1, "b_nocam"); cam_cap_ok = 1;
+    frames(15, -1, "b_wrong");               /* away again, and wrong when it is back: the long way */
+    ASSERT(!cv_cam_conf && !cv_cam_away);
+    frames(60, 1, "b_wrong");
+    ASSERT(!cv_cam_conf);
+    frames(60, 1, "b_wrong");
+    ASSERT(cv_cam_conf && cv_cam_drops == 2u);
+    cv_cam_conf = 0u; cv_cam_good = cv_cam_bad = cv_cam_run = 0u;
     for (int k = 0; k < 3; k++) {            /* Z3b: drops 3, 4, 5 (240 good each) -> off for the session */
         frames(240, 1, "b_cycle");
         ASSERT(cv_cam_conf);
@@ -498,9 +523,38 @@ int main(void)
     }
     ASSERT(cv_cam_drops == 5u && cv_cam_state == -1 && seen("off for this session"));
     frame(1, 0.f, "b_off");
+    /* a drop is forgiven after CV_CAM_FORGIVE good checks of a confirmed camera, not before, and never under 0 */
+    cv_cam_conf = 1u; cv_cam_drops = 2u; cv_cam_good = cv_cam_bad = cv_cam_run = 0u;
+    for (uint32_t i = 0; i < CV_CAM_FORGIVE - 1u; i++) canvas_cam_judge(1);
+    ASSERT(cv_cam_drops == 2u);
+    canvas_cam_judge(1);
+    ASSERT(cv_cam_drops == 1u);
+    for (uint32_t i = 0; i < 3u * CV_CAM_FORGIVE; i++) canvas_cam_judge(1);
+    ASSERT(cv_cam_drops == 0u && cv_cam_conf);
+    cv_cam_conf = 0u; cv_cam_drops = 5u;
     ASSERT(!dcb_has(PKT3(0x76, 3, 1), 0x20C, (uint32_t)((uint64_t)(uintptr_t)(g_gpu + g_xcam_off) >> 8)));
     printf("C CAMNET-b: re-confirm needs 60 / 120 / 240 good, frozen vectors -> bad -> shadow, a confirmed camera without "
            "camera frames for a window is unconfirmed (gv told), the 5th drop turns cam_mv off\n");
+    /* ---- the camera and an unconfirmed velocity target take turns ---- */
+    fs_reset(); reset_session("02.19", 1); io_tick();
+    cv_cam_state = cam_state0; cv_cam_drops = cv_cam_good = cv_cam_bad = cv_cam_neutral = cv_cam_run = cv_cam_conf = 0u;
+    cv_cam_wait = cv_cam_turns = 0u;
+    arm_z_direct(); scan_cusa13323(1); io_tick(); log_clear();
+    uint32_t c0 = cv_cam_frames_all(); cam_strict = 1;
+    frames((int)CV_CAM_WAIT, 0, "t_wait");              /* the target alone, nothing to see in it */
+    ASSERT(cv_cam_turns == 0u && cv_cam_frames_all() == c0 && cv_gov_vpend == 1u);
+    for (int i = 0; i < 160 && !cv_cam_conf; i++) { frame((seq & 63u) < 32u ? 1 : 0, 0.f, "t_half"); ASSERT(cv_gov_vpend == 1u); }
+    ASSERT(cv_cam_turns >= 30u && cv_cam_turns <= 70u && cv_cam_conf && seen("cam_mv camera vectors CONFIRMED"));   /* before: only after all its decodes had failed */
+    uint32_t t0 = cv_cam_turns; log_clear();
+    for (int i = 0; i < 1024; i++) frame((seq & 255u) < 192u ? 1 : 0, 0.f, "t_conf");
+    ASSERT(cv_cam_turns - t0 == 768u && cv_cam_conf && !seen("no camera frame in a whole window") && !seen("dropped back"));
+    for (int i = 0; i < 300 && cv_cam_wait; i++) frame(1, 0.f, "t_vec");   /* the target proves itself: it keeps every frame */
+    ASSERT(!cv_cam_wait && !cv_gov_vpend);
+    t0 = cv_cam_turns;
+    frames(40, 1, "t_vec");
+    ASSERT(cv_cam_turns == t0);
+    printf("C turns: an unconfirmed velocity target gives half of its frames away after %u of its own, 3/4 once the camera is confirmed, "
+           "none once it is trusted\n", CV_CAM_WAIT);
 #endif
     return 0;
 }

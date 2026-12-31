@@ -186,7 +186,7 @@ int camfit_add(camfit_t *f, const float pred[CAMFIT_CELLS][2], const float own[C
     for (uint32_t j = 0; j < CAMFIT_CELLS; j++) {
         if (!(ok >> j & 1u)) continue;
         if (!cf_finite(pred[j][0]) || !cf_finite(pred[j][1]) || !cf_finite(own[j][0]) || !cf_finite(own[j][1])) continue;
-        if (cf_fabs(pred[j][0]) > CAMFIT_FMAX || cf_fabs(pred[j][1]) > CAMFIT_FMAX) { far++; continue; }
+        if (cf_fabs(pred[j][0]) > CAMFIT_PMAX || cf_fabs(pred[j][1]) > CAMFIT_PMAX) { far++; continue; }
         int16_t *q = f->pt[fr][k++];
         q[0] = cf_q(pred[j][0]); q[1] = cf_q(pred[j][1]); q[2] = cf_q(own[j][0]); q[3] = cf_q(own[j][1]);
     }
@@ -210,7 +210,8 @@ int camfit_add(camfit_t *f, const float pred[CAMFIT_CELLS][2], const float own[C
     for (uint32_t i = 0; i < n; i++) cf_t[i] = cf_fabs(cf_o[0][i] - cf_p[0][i]) + cf_fabs(cf_o[1][i] - cf_p[1][i]);
     f->err = n ? cf_kth(cf_t, n, n / 2u) : 0.0f;
     f->verdict = CAMFIT_UNDECIDED;
-    if (n < CAMFIT_MIN_PTS) {
+    if (k < CAMFIT_MIN_CELLS) return CAMFIT_UNDECIDED;   // nothing new: the points of the ring have had their verdict (a still camera counted one of them ten times)
+    if (n < CAMFIT_MIN_PTS || f->stored < CAMFIT_MIN_FR) {
         memset(f->a, 0, sizeof(f->a)); memset(f->r2, 0, sizeof(f->r2)); memset(f->nin, 0, sizeof(f->nin));
         f->mov[0] = f->mov[1] = 0;
         return f->verdict;
@@ -254,6 +255,17 @@ int camfit_lag_verdict(const camfit_t lag[CAMFIT_LAGS], int picked)
     // same flow at every lag, so the matrix is proven while the lag stays open; a lag without its points (its copies
     // missed or torn) does not hold the others back
     if (nc >= 2u && np == nc) return CAMFIT_PROVEN;
+    // or when the lag that fits best proves, no other refuses, and the open ones are at least twice as far off: how far they are behind
+    // depends on how evenly the camera moves (CUSA05571, session 342: slope 0.90 / 0.99, R2 1.00, error 3.7 against 14.3 and 16.6 px was
+    // left open for a ratio just over CAMFIT_LAG_RATIO)
+    if (nc >= 2u && np && !nr) {
+        uint32_t best = CAMFIT_LAGS, near = 0;
+        for (uint32_t l = 0; l < CAMFIT_LAGS; l++)
+            if (lag[l].npts >= CAMFIT_MIN_PTS && (best == CAMFIT_LAGS || lag[l].err < lag[best].err)) best = l;
+        for (uint32_t l = 0; l < CAMFIT_LAGS; l++)
+            near += l != best && lag[l].npts >= CAMFIT_MIN_PTS && lag[l].verdict != CAMFIT_PROVEN && lag[l].err < 2.0f * lag[best].err;
+        if (lag[best].verdict == CAMFIT_PROVEN && !near) return CAMFIT_PROVEN;
+    }
     return CAMFIT_UNDECIDED;
 }
 
@@ -335,6 +347,11 @@ int camfit_judge_own(camfit_judge_t *jd, const camfit_ownf_t *o, const float *zg
     jd->picked = camfit_pick_lag(jd->lag);
     jd->verdict = camfit_lag_verdict(jd->lag, jd->picked);
     return jd->verdict;
+}
+
+int camfit_trust(uint32_t good, uint32_t evals, uint32_t bad_total)
+{
+    return good >= CAMFIT_TRUST_GOOD && evals >= CAMFIT_TRUST_EVALS && !bad_total;
 }
 
 const char *camfit_verdict_name(int v)

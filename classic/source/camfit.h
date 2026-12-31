@@ -3,7 +3,7 @@
 // each cell; per axis a robust line (gvfit_line) goes through (predicted, own flow), the own flow being what the canvas
 // shadow wrote for the same cells (gmv_stats block 1). Proven: on every axis the camera moves the line is the identity
 // (slope within CAMFIT_SLOPE_TOL of 1, R2 >= 0.9, >= 60 % inliers, the prediction at the mean within 3 px) over
-// >= 150 points of the last CAMFIT_FR frames. Refused: the camera moves and the line is clean with another slope, or
+// >= CAMFIT_MIN_PTS points of the last CAMFIT_FR frames. Refused: the camera moves and the line is clean with another slope, or
 // says nothing (R2 near 0), or is the identity shifted by a whole motion. Anything else (a still camera included):
 // undecided. Moving objects are the outliers the robust fit drops.
 // Own-flow source: gmv_stats of a wide velocity target in the shadow (depth from gvcam's grid at the B points), or a
@@ -17,9 +17,10 @@
 #include "camcb.h"
 
 #define CAMFIT_CELLS     64u
-#define CAMFIT_FR        12u      // frames kept (ring)
+#define CAMFIT_FR        16u      // frames kept (ring)
 #define CAMFIT_MIN_CELLS 8u       // usable cells of a frame that is kept
-#define CAMFIT_MIN_PTS   150u     // points before a verdict (gvfit_backs: GVF_BACK_PTS)
+#define CAMFIT_MIN_FR    4u       // and they come from that many frames: two can agree by luck
+#define CAMFIT_MIN_PTS   120u     // points before a verdict (150 while cells of any speed counted; the slow ones are the good ones)
 #define CAMFIT_R2        .90f
 #define CAMFIT_INL       .60f     // inlier share on a moving axis
 #define CAMFIT_SLOPE_TOL .10f     // |slope - 1| of a proven axis
@@ -28,7 +29,11 @@
 #define CAMFIT_PX_TOL    3.0f     // |prediction error at the mean| (display px, gvfit GVF_PRED_TOL)
 #define CAMFIT_MOVE      2.0f     // spread or mean |predicted flow| for an axis to move (display px, gvfit GVF_STD_MIN)
 #define CAMFIT_FMAX      160.0f   // |own flow| limit (gvfit GVF_FMAX)
-// a cell whose predicted flow is over CAMFIT_FMAX on either axis is left out of the fit (counted in far): own flow
+// Console, CUSA05571, 32 stand-in frames of six sessions at the right lag: of the cells predicted to move under 40 px 85 % agree with the
+// own flow, 60 % at 40 .. 80, 45 % at 80 .. 160, 4 % over it. Groups of 12 such frames proved the right matrix in 24 % of the cases with the
+// cut at 160 px, 76 % at 80, 96 % at 60
+#define CAMFIT_PMAX      64.0f    // |predicted flow| limit
+// a cell whose predicted flow is over CAMFIT_PMAX on either axis is left out of the fit (counted in far): own flow
 // over the limit is dropped (camfit_own), so of fast cells only those whose own flow under-reports would stay and
 // pull the slope toward 0; a cut on the prediction (the regressor) does not bias the line
 #define CAMFIT_RAW_FRAMES 20u     // own-flow frames of raw data logged per arming (CAMFIT raw lines)
@@ -45,7 +50,7 @@ enum { CAMFIT_OK = 0, CAMFIT_SKIP_NAN, CAMFIT_SKIP_HOM, CAMFIT_SKIP_TORN, CAMFIT
 
 typedef struct {
     int16_t pt[CAMFIT_FR][CAMFIT_CELLS][4];   // predicted x, y, own x, y of the usable cells (1/64 display px)
-    uint8_t n[CAMFIT_FR], far[CAMFIT_FR];     // far: cells left out, predicted flow over CAMFIT_FMAX
+    uint8_t n[CAMFIT_FR], far[CAMFIT_FR];     // far: cells left out, predicted flow over CAMFIT_PMAX
     uint32_t head, stored, frames;
     // last evaluation (log): per axis own = a * predicted + b
     float a[2], b[2], r2[2], sd[2], mr[2], rs[2], mp[2], off[2];   // rs: spread of the prediction, mp: its mean
@@ -129,6 +134,14 @@ int camfit_judge_own(camfit_judge_t *jd, const camfit_ownf_t *o, const float *zg
                      float zuse[CAMFIT_CELLS], int *why, uint32_t *lagmask);
 // the held pair of frame f (NULL none)
 const camfit_pair_t *camfit_judge_pair_of(const camfit_judge_t *jd, uint32_t f);
+
+// enough for the search to end: CAMFIT_TRUST_GOOD proven frames in CAMFIT_TRUST_EVALS evaluations (a second apart, each with its own
+// matrix pair) and no refused one. A proven frame speaks for CAMFIT_MIN_PTS points and more on a line of slope 1, so the 30 of the old
+// judge (one block match each) are not needed, and a title that moves its camera from binding to binding never reached them in one
+// place (CUSA05571, CUSA00411: 4 to 17 of 30, then another binding from 0). The picture has a gate of its own: 30 good canvas checks
+#define CAMFIT_TRUST_GOOD  8u
+#define CAMFIT_TRUST_EVALS 3u
+int camfit_trust(uint32_t good, uint32_t evals, uint32_t bad_total);
 
 const char *camfit_verdict_name(int v);
 const char *camfit_skip_name(int why);

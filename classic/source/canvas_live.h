@@ -75,6 +75,8 @@ _Static_assert(CV_DCB + (80u + CV_COUNT * 32u + 128u + 160u) * 4u <= CV_DCB_END,
    (|v| < 0.5 everywhere: no evidence), so one frozen verdict of an F1 probe (every 15th frame) would drop it alone;
    3 bad checks span at least two probe gaps (0.5 s at 60 Hz) */
 #define CV_CAM_WBAD_MIN 3u
+#define CV_CAM_BACK 10u                   /* good checks that bring back a camera which was only away */
+#define CV_CAM_FORGIVE 600u               /* good checks of a confirmed camera that take one drop back (canvas_cam_judge) */
 _Static_assert(CV_TABLE_BYTES <= CV_CAM_TAB && CV_CAM_TAB + 128u <= CV_STAMPS, "cam_mv table");
 _Static_assert(CV_STAMPS + (CV_COUNT + 2u) * 8u <= CV_CAM_STAMP && CV_CAM_STAMP + 16u <= CV_DCB, "cam_mv stamps");
 static void *cv_cam_buf;
@@ -2769,6 +2771,35 @@ static uint32_t cv_cfz_pend, cv_cfz_frames, cv_cfz_logged;
 #else
 #define CV_CFZ 0
 #endif
+/* The camera and the search for vectors take turns. Both are checked in the one shadow order, and an unconfirmed velocity target used
+   to hold it alone: in a title without vectors the camera had to wait until every decode of every candidate had failed (CUSA05571: 150 s of
+   play, and not at all in a run with 70 s of motion). A target that is not trusted after CV_CAM_WAIT frames of its own gives frames away:
+   half of them (runs of 32) while the camera's matrix is being proven or checked, three quarters (runs of 192 and 64: a change of the
+   source costs one real B, and every window of canvas_cam_window must see camera frames) once the camera is confirmed and builds the
+   picture. A trusted target gives none. Only with cam_mv */
+#if CV_CAMMV && CV_TRUST && defined(GV_HAS_CAM_LIVE)
+#define CV_CAM_TURNS 1
+#define CV_CAM_WAIT 120u
+static uint32_t cv_cam_wait, cv_cam_turns;
+#if defined(VCFG_DEV_REMOTE) && VCFG_DEV_REMOTE
+#define CV_CAM_HOLD 1
+static volatile uint32_t cv_cam_hold;   /* a recording of camera frames (shotseq) runs: a confirmed camera has every frame */
+#endif
+static int canvas_cam_turn(uint32_t seq)
+{
+    if (cv_cam_wait < CV_CAM_WAIT || cv_mv_lead || g_cv_lite >= 3 || !gv_cam_mv_on()) return 0;   /* a LEAD builds the picture already */
+#ifdef CV_CAM_HOLD
+    if (cv_cam_hold && cv_cam_conf) return 1;
+#endif
+    if (gv_cam_mv_live()) return cv_cam_conf ? (seq & 255u) < 192u : (seq & 63u) < 32u;
+#if CV_CFZ
+    if (gv_camfit_want_z()) return (seq & 63u) < 32u;   /* runs, not every second frame: the lags of the fit are compared with each other */
+#endif
+    return 0;
+}
+#else
+#define CV_CAM_TURNS 0
+#endif
 /* gv_wide (gv.h, flag file /data/bb_probe/gv_wide): for a wide target (16_16 UNORM / SNORM / FLOAT, 1/2 .. 2 x display,
    per-axis decode) the DCB dispatches gmv_splat_w (cv_passw, code right after the main passes) where the order has
    gmv_splat, with the decode at CV_GWIDE. Its check: as the standard one, plus zero vectors on a picture that moves
@@ -3419,6 +3450,7 @@ static float cv_sqrtf(float x)   /* no libm in the plugin: bit-hack start + 4 Ne
     for (int k = 0; k < 4; ++k) r = .5f * (r + x / r);
     return r;
 }
+static uint32_t cv_cam_away;   /* the last loss of the confirmation was for want of camera frames */
 static int canvas_cam_frozen(const float *st)
 {
     float mags[64], ux = 0.f, uy = 0.f;
@@ -3444,18 +3476,28 @@ static int canvas_cam_frozen(const float *st)
 
 static void canvas_cam_judge(int r)
 {
-    if (r > 0) { cv_cam_good++; cv_cam_wgood++; cv_cam_run = 0; }
+    if (r > 0) {
+        cv_cam_good++; cv_cam_wgood++; cv_cam_run = 0;
+        /* a drop is forgiven after a while of good work: the count is there for a camera that is wrong, not for a long session (CUSA00411, session 344:
+           2 drops in 8 minutes with 14695 of 14935 frames used; the 5th turns cam_mv off until the next start) */
+        if (cv_cam_conf && cv_cam_drops && cv_cam_good % CV_CAM_FORGIVE == 0u) cv_cam_drops--;
+    }
     else if (r < 0) { cv_cam_bad++; cv_cam_wbad++; cv_cam_run++; }
     else { cv_cam_neutral++; cv_cam_wneutral++; }
     uint32_t was = cv_cam_conf;
     if (!cv_cam_conf) {
         /* CAMNET-b Z3: each drop doubles the good checks a new confirmation needs (30, 60, 120, 240) */
         uint32_t need = CV_CAM_CONF << (cv_cam_drops < 3u ? cv_cam_drops : 3u);
+        /* it was away (a film, a menu, a load), not wrong: a short look is enough. CUSA00411, session 344: after every film up to 240 good checks and
+           minutes without the camera, 80 % of the frames in place of 98 */
+        if (cv_cam_away && need > CV_CAM_BACK) need = CV_CAM_BACK;
         if (cv_cam_good >= need && cv_cam_good >= cv_cam_bad) cv_cam_conf = 1;
     } else if (cv_cam_run >= 15u) {
         cv_cam_conf = 0;
     }
+    if (cv_cam_run >= 15u) cv_cam_away = 0u;   /* back, and wrong: the long way again */
     if (was != cv_cam_conf) {
+        cv_cam_away = 0u;
         lg("CANVAS: cam_mv camera vectors %s (check good %u, no evidence %u, bad %u%s)\n",
            cv_cam_conf ? "CONFIRMED: used for the generated frame" : "dropped back to the shadow", cv_cam_good, cv_cam_neutral,
            cv_cam_bad, cv_cam_run >= 15u ? ", 15 bad in a row" : "");
@@ -3479,6 +3521,7 @@ static void canvas_cam_window(int frames)
             lg("CANVAS: cam_mv no camera frame in a whole window: the camera is no longer confirmed\n");
         cv_cam_good = cv_cam_bad = cv_cam_neutral = cv_cam_run = 0;
         gv_cam_mv_confirm(0);
+        cv_cam_away = !frames;
         if (frames) canvas_cam_dropped();
     }
     cv_cam_wgood = cv_cam_wbad = cv_cam_wneutral = 0;
@@ -4163,7 +4206,11 @@ static void canvas_harvest(void)
 #endif
     if (cv_mv_pend) cv_np_fresh(ev_stats, CV_GMV_STATS_BYTES);
 #ifdef CV_VPROBE
-    if (gv_vprobe_on()) canvas_vprobe_done(ev_stats, cv_mv_pend && cv_mv_spend && cv_mv_wpend && reason == 0.f);
+    int vp_own = cv_mv_pend && cv_mv_spend && cv_mv_wpend;
+#if CV_CFZ
+    vp_own = vp_own || (cv_mv_pend && cv_cfz_pend);
+#endif
+    if (gv_vprobe_on()) canvas_vprobe_done(ev_stats, vp_own && reason == 0.f);
 #endif
 #if CV_CFZ
     if (cv_cfz_pend) {   /* a camfit depth stand-in frame: only the own flow and the depth go out, no game-vector state */
@@ -5323,7 +5370,7 @@ static uint32_t canvas_build_locked(uint32_t **out, uint64_t B, const uint64_t *
 #if CV_WIDE
     cv_mv_wide = 0;
 #endif
-    int shadow = 0, vtgt = 0, v_id = 0;
+    int shadow = 0, vtgt = 0, v_id = 0, vpend = 0;   /* vpend: an unconfirmed velocity target is there, also in a frame it gave away */
     int z_or_depthless = (int)zread || !gv_zfg_on()
 #ifdef GV_HAS_DEPTHLESS_OK
                          || gv_zfg_depthless_ok()
@@ -5339,6 +5386,17 @@ static uint32_t canvas_build_locked(uint32_t **out, uint64_t B, const uint64_t *
             cv_mv_hearing = 0u; cv_mv_hold = 1u; cv_mv_hear_anew();
         }
         v_id = gv_mvfg_trusted(mgen);
+        vpend = !v_id;
+#if CV_CAM_TURNS
+        if (v_id) cv_cam_wait = 0u;
+        else if (
+#ifdef CV_VPROBE
+                 study < 0 &&
+#endif
+                 canvas_cam_turn(seq)) { vtgt = 0; mvmode = 0; cv_cam_turns++; }
+        else if (cv_cam_wait < CV_CAM_WAIT) cv_cam_wait++;
+        if (vtgt)
+#endif
         if ((!v_id && !cv_mv_lead) || cv_mv_fb || cv_mv_hearing) {   /* CHECKING (without a LEAD), HEARING, or IDENTIFIED per-frame fallback after a bad check */
             int sh_ok = g_cv_lite < 3 && (
 #if CV_C2
@@ -5352,7 +5410,7 @@ static uint32_t canvas_build_locked(uint32_t **out, uint64_t B, const uint64_t *
 #endif
     }
 #if CV_TRUST
-    cv_gov_vpend = vtgt && !v_id;
+    cv_gov_vpend = (uint32_t)vpend;
 #endif
 #ifdef CV_VPROBE
     if (study >= 0 && (!shadow || v_id)) { cv_last_dt = dt_us; return 0; }   /* no target in this frame, or no order for it: nothing to measure */
@@ -5360,6 +5418,14 @@ static uint32_t canvas_build_locked(uint32_t **out, uint64_t B, const uint64_t *
     int cammode = 0;
 #if CV_CAMMV
     float camh[16];
+#if CV_CAM_TURNS
+    /* the target's own frame of the turns: the matrix is read all the same, the next frame needs this one as its previous */
+    if (cv_gv_allow && vtgt && vpend && cv_cam_wait >= CV_CAM_WAIT &&
+#ifdef CV_VPROBE
+        study < 0 &&
+#endif
+        g_cv_lite < 3 && gv_cam_mv_on() && canvas_cam_ready()) (void)gv_cam_mv_capture(seq, camh);
+#endif
     if (cv_gv_allow && !vtgt && g_cv_lite < 3 && gv_cam_mv_on() && canvas_cam_ready() && gv_cam_mv_capture(seq, camh) && z1080 &&
         !zflat) {   /* a camera and one flat depth give one motion for everything, the hero too: no vectors from that, egomo neither */
         cammode = 1;
@@ -5697,7 +5763,7 @@ static uint32_t canvas_build_locked(uint32_t **out, uint64_t B, const uint64_t *
                                 "flow\n");
                 cv_cam_logged = 1u + (uint32_t)shadow;
             }
-            cv_mv_addr_log = maddr; cv_mv_logged = 1u + (uint32_t)shadow;
+            if (!vpend) { cv_mv_addr_log = maddr; cv_mv_logged = 1u + (uint32_t)shadow; }   /* taking turns: the target's log keeps its state */
         } else
 #endif
 #if CV_EGOMO
@@ -6527,6 +6593,11 @@ static uint32_t canvas_build_locked(uint32_t **out, uint64_t B, const uint64_t *
     }
 #ifdef CV_VPROBE
     int vprobe = shadow && !v_id && mvmode && cv_mv_wide && (!cv_keep_only || study >= 0) && gv_vprobe_on();
+#if CV_CFZ
+    /* a depth stand-in frame has the own flow at the same places: the candidates are read there too, so the camera's turns cost the search nothing
+       (CUSA10213, session 343: named 27 s after the first turn of the player, 9 s before there were turns) */
+    vprobe = vprobe || (cfzmode && (!cv_keep_only || study >= 0) && gv_vprobe_on());
+#endif
 #if CV_CAMMV
     vprobe = vprobe && !cammode;
 #endif

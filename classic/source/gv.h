@@ -283,6 +283,8 @@ extern volatile int g_gv_cal_locked;
 #define GV_HAS_CAMMV 1
 void gv_cam_mv_load(void);   // plugin load, after gv_probe_load / gv_cam_load
 int  gv_cam_mv_on(void);
+#define GV_HAS_CAM_LIVE 1
+int  gv_cam_mv_live(void);   // the camera is trusted and followed: gv_cam_mv_capture can give frames
 uint32_t gv_cam_mv_static(void);   // captures in a row with unchanged camera matrix bytes (F1)
 void gv_cam_mv_flip(void);   // a flip without gv_frame_end (FG skipped): end of the follow's frame
 int  gv_cam_mv_capture(uint32_t seq, float h[16]);

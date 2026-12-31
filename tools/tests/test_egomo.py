@@ -1334,6 +1334,7 @@ static uint8_t *fixed_alloc(uint64_t at, size_t n)
 C_STUBS = r"""
 static int cam_on = 0;
 int gv_cam_mv_on(void) { return cam_on; }
+int gv_cam_mv_live(void) { return 0; }
 uint32_t gv_cam_mv_static(void) { return 0; }
 int gv_cam_mv_capture(uint32_t s, float h[16]) { (void)s; (void)h; return 0; }
 void gv_cam_mv_confirm(int on) { (void)on; }
