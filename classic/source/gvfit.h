@@ -60,6 +60,12 @@ int gvfit_backs(const gvfit_t *f, const gvw_dec_t *d);
 int gvfit_against(const gvfit_t *f, const gvw_dec_t *d);
 // 1 = an excluded decode has the strong word of the fit now, and had none when it failed: *out, proposed again
 int gvfit_return(gvfit_t *f, gvw_dec_t *out);
+// one evaluation of points that were gathered elsewhere (gvprobe.h: eight targets, one ring, one gvfit_t for all of them in turn; f from gvfit_init(_sz)): write n of them
+// through gvfit_points (at most GVF_FR * GVF_CELLS), `frames` = the frames of motion they are from. Returns the decode the line names, -1 none; gvfit_backs
+// and the numbers of the last evaluation in *f tell the rest. IO thread, as gvfit_add
+typedef struct { float *x, *y, *fx, *fy; } gvf_points_t;
+gvf_points_t gvfit_points(void);
+int gvfit_judge(gvfit_t *f, uint32_t n, uint32_t frames);
 // robust per-axis fit (exposed for the tests): flow = a raw + b over n points; returns inliers
 uint32_t gvfit_line(const float *r, const float *fl, uint32_t n, float *a, float *b, float *r2, float *sd, float *mr);
 // order of decodes: h[0..n) of gvw_hyps, the current index cur, a decode d from the fit: writes the new list to out

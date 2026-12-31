@@ -2613,6 +2613,99 @@ int pm4_find_cb(pm4_find_t *k, const uint32_t *dcb, uint32_t ndw)
     return 0;
 }
 
+// ---- pm4_names_t: which targets this frame draws into, and whether they are whole at its end ----
+void pm4_names_begin(pm4_names_t *k)
+{
+    memset(k->at, 0, sizeof(k->at)); memset(k->st, 0, sizeof(k->st));
+    memset(k->have, 0, sizeof(k->have));
+    k->zhave = 0; k->mask = k->smask = k->dc = ~0u; k->cc = 1u << 4; k->dirty = 0; k->dw = k->late = k->gone = 0;
+}
+static uint64_t names_size(const pm4_name_t *n) { return (uint64_t)n->pitch * n->rows * pm4_cb_bpp(n->fmt); }
+static void names_over(pm4_names_t *k, uint64_t a, uint64_t size, uint32_t but)   // these bytes are written; but: bit i = that is target i itself
+{
+    for (uint32_t i = 0; i < k->n && i < PM4_NAMES; i++)
+        if (k->st[i] == 1u && !(but >> i & 1u) && a < k->at[i] + names_size(&k->key[i]) && k->at[i] < a + size) k->st[i] = 2u;
+}
+static void names_draw(pm4_names_t *k)   // a draw behind a change of the targets
+{
+    k->dirty = 0;
+    const uint32_t mask = !(k->cc >> 4 & 7u) ? 0u : k->smask ? k->mask & k->smask : k->mask;   // as bound_targets
+    for (uint32_t s = 0; s < 8u; s++) {
+        const uint32_t *r = k->cb[s];
+        if ((k->have[s] & 0x17u) != 0x17u || !r[CB_BASE] || !(mask >> 4u * s & 15u)) continue;
+        const uint32_t fmt = (r[CB_INFO] >> 2) & 0x1Fu, num = (r[CB_INFO] >> 8) & 7u, pitch = ((r[CB_PITCH] & 0x7FFu) + 1u) * 8u;
+        const uint64_t a = (uint64_t)r[CB_BASE] << 8, texels = ((uint64_t)(r[CB_SLICE] & 0x3FFFFFu) + 1u) * 64u;
+        uint32_t me = 0;
+        if (!fmt) continue;
+        for (uint32_t i = 0; i < k->n && i < PM4_NAMES; i++) {
+            const pm4_name_t *n = &k->key[i];
+            if (n->fmt != fmt || n->num != num || n->pitch != pitch || (uint64_t)n->pitch * n->rows > texels) continue;
+            if (n->base ? n->base != a : n->slot != s || (k->at[i] && k->at[i] != a)) continue;
+            me |= 1u << i;
+        }
+        names_over(k, a, texels * pm4_cb_bpp(fmt), me);
+        for (uint32_t i = 0; i < PM4_NAMES; i++) if (me >> i & 1u) { k->at[i] = a; k->st[i] = 1u; }
+    }
+    const uint32_t zb = CTX_DB_Z_WRITE_BASE - CTX_DB_Z_INFO, zs = zb + 3u;   // DB_DEPTH_SLICE is the last of the eight
+    if ((k->dc & 6u) == 6u && (k->zhave & 1u) && (k->z[0] & 3u) && (k->zhave >> zb & 1u) && k->z[zb])
+        names_over(k, (uint64_t)k->z[zb] << 8, k->zhave >> zs & 1u ? ((uint64_t)(k->z[zs] & 0x3FFFFFu) + 1u) * 64u * ((k->z[0] & 3u) == 1u ? 2u : 4u) : 1u, 0u);
+}
+void pm4_names_list(pm4_names_t *k, const uint32_t *dcb, uint32_t ndw)
+{
+    struct { const uint32_t *p, *end; } lv[4];
+    uint32_t left = 256u;
+    int d = 0;
+    if (k->late) return;
+    if (!dcb || ((uintptr_t)dcb & 3u) || !k->readable(dcb, (size_t)ndw * 4u, k->user)) { k->gone++; return; }
+    lv[0].p = dcb; lv[0].end = dcb + ndw;
+    while (d >= 0) {
+        const uint32_t *p = lv[d].p;
+        if (p >= lv[d].end) { d--; continue; }
+        const uint32_t h = *p, type = PKT_TYPE(h), op = PKT_OP(h);
+        if (type == 2u) { lv[d].p++; k->dw++; continue; }
+        const uint32_t n = type == 3u && op == OP_NOP && PKT_COUNT(h) == 0x3FFFu ? 1u : PKT_COUNT(h) + 2u;
+        if (type == 1u || n > (uint32_t)(lv[d].end - p)) { k->gone++; d--; continue; }
+        lv[d].p += n; k->dw += n;
+        if (!--left) { left = 256u; if (k->until && k->clock(k->user) > k->until) { k->late = 1u; return; } }
+        if (type != 3u) continue;
+        if (op == OP_SET_CONTEXT_REG && n > 2u) {
+            const uint32_t r = p[1] & 0xFFFFu, e = r + n - 2u;
+            const uint32_t c1 = CTX_CB_COLOR0_BASE + CB_STRIDE * 8u;
+            if (r < c1 && e > CTX_CB_COLOR0_BASE) {
+                for (uint32_t i = r > CTX_CB_COLOR0_BASE ? r : CTX_CB_COLOR0_BASE; i < e && i < c1; i++) {
+                    const uint32_t s = (i - CTX_CB_COLOR0_BASE) / CB_STRIDE, o = (i - CTX_CB_COLOR0_BASE) % CB_STRIDE;
+                    if (o < 5u) { k->cb[s][o] = p[2u + i - r]; k->have[s] |= 1u << o; k->dirty = 1u; }
+                }
+            }
+            if (r < CTX_DB_Z_INFO + 8u && e > CTX_DB_Z_INFO)
+                for (uint32_t i = 0; i < 8u; i++) if (CTX_DB_Z_INFO + i >= r && CTX_DB_Z_INFO + i < e) { k->z[i] = p[2u + CTX_DB_Z_INFO + i - r]; k->zhave |= 1u << i; k->dirty = 1u; }
+            #define NAMES_REG(reg, v) if (r <= (reg) && e > (reg)) { (v) = p[2u + (reg) - r]; k->dirty = 1u; }
+            NAMES_REG(CTX_CB_TARGET_MASK, k->mask)
+            NAMES_REG(CTX_CB_SHADER_MASK, k->smask)
+            NAMES_REG(CTX_CB_COLOR_CONTROL, k->cc)
+            NAMES_REG(CTX_DB_DEPTH_CONTROL, k->dc)
+            #undef NAMES_REG
+            continue;
+        }
+        if (find_draw(op)) { if (k->dirty) names_draw(k); continue; }
+        if (op == OP_DMA_DATA && n >= 7u && ((p[1] >> 20) & 3u) != 1u) {   // to memory, not to the GDS
+            const uint64_t a = (uint64_t)p[4] | (uint64_t)(p[5] & 0xFFFFu) << 32;
+            names_over(k, a, p[6] & 0x1FFFFFu, 0u);
+            k->dirty = 1u;                                                 // a target that is drawn again behind it is whole again
+            continue;
+        }
+        if (op == OP_INDIRECT_BUFFER && n >= 4u) {
+            const uint64_t a = (uint64_t)(p[1] & ~3u) | ((uint64_t)(p[2] & 0xFFFFu) << 32);
+            const uint32_t sz = p[3] & 0xFFFFFu, chain = (p[3] >> 20) & 1u;
+            if (!sz) { if (chain) d--; continue; }
+            if (a < 0x100000ull || a >= (1ull << 47) || (!chain && d == 3) || !k->readable((const void *)(uintptr_t)a, (size_t)sz * 4u, k->user)) { k->gone++; if (chain) d--; continue; }
+            if (!chain) ++d;
+            lv[d].p = (const uint32_t *)(uintptr_t)a; lv[d].end = lv[d].p + sz;
+            if (k->dw > (8u << 20)) { k->late = 1u; return; }   // a chain that leads back to itself
+        }
+    }
+}
+
 uint32_t pm4_top_count(const uint32_t *p, uint32_t ndw, uint32_t *ibs, uint32_t *draws)
 {
     uint32_t i = 0, np = 0;

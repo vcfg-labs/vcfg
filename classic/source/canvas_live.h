@@ -3781,6 +3781,78 @@ static uint32_t *canvas_stamp(uint32_t *p, uint64_t addr, int counter, uint32_t 
     *p++ = 0;
     return p;
 }
+#ifdef CV_VPROBE
+/* The candidates for the vectors, measured together (gvprobe.h; nothing of it without the flag file vec_probe). Behind the canvas of a shadow frame, so in the
+   same list as the check and its reads: vecp8, one group of 64 lanes a target, reads the target at the place where the check has read the one it judges, and
+   writes the bits into the slot's page. No memory of its own: the page is free between the time stamps of the passes and those of cam_mv, and the code lies
+   in the free end of the first page.
+   table: +0x00 8 T#s, +0x100 V# gmv_stats, +0x110 V# out, +0x120 {mask, -, -, -}, +0x130 flags of the targets; the time stamps; 64 dwords a target */
+#define CV_VP_CODE 0x6F00u
+#define CV_VP_TAB  0x1580u
+#define CV_VP_TS   (CV_VP_TAB + 0x150u)
+#define CV_VP_NOTE (CV_VP_TAB + 0x160u)     /* for the harvest: {seq, mask, set, -} */
+#define CV_VP_OUT  (CV_VP_TAB + 0x180u)
+#define CV_VP_BYTES (8u * 64u * 4u)
+_Static_assert(CV_STAMPS + (CV_COUNT + 2u) * 8u <= CV_VP_TAB && CV_VP_OUT + CV_VP_BYTES <= 0x1F00u, "vec_probe: its table and what it reads fit behind the stamps");
+_Static_assert(CV_DCB_END + 0x100u <= CV_VP_CODE && CV_VP_CODE + sizeof(vecp8_code) <= 0x7400u && CV_GMV_STATS_BYTES >= 3072u, "vec_probe: the code fits in front of the overlay's tables");
+static uint32_t cv_vp_n, cv_vp_tn, cv_vp_room; static uint64_t cv_vp_ticks;
+static uint32_t *canvas_vprobe(uint32_t *p, uint8_t *page, uint64_t stats, uint32_t seq)
+{
+    uint32_t *t = (uint32_t *)(page + CV_VP_TAB), *note = (uint32_t *)(page + CV_VP_NOTE), pack[8] = { 0 }, bytes[8] = { 0 }, set = 0, n = 0;
+    uint64_t at[8];
+    note[0] = 0;
+    /* 7 a target for the flush, 7 + 7 + 6 + 3 + 3 + 3 + 5 + 9 + 6 + 3, the copies and the end of the list with the overlay (cv_two_keep) */
+    if ((uint32_t)((uint8_t *)p - page) + (56u + 52u + 35u + 84u + 132u) * 4u > CV_EV_OFF) { cv_vp_room++; return p; }
+    memset(t, 0, 0x140u);
+    const uint32_t mask = gv_vprobe_targets(t, pack, at, bytes, &set);
+    if (!mask) return p;
+    memcpy(cv_ctl + CV_VP_CODE, vecp8_code, sizeof(vecp8_code));         /* every time: the same bytes, and the block may be another one */
+    make_v(t + 64, stats, CV_GMV_STATS_BYTES);
+    make_v(t + 68, (uint64_t)(uintptr_t)(page + CV_VP_OUT), CV_VP_BYTES);
+    t[72] = mask;
+    for (uint32_t k = 0; k < 8u; ++k) t[76] |= (pack[k] & 1u) << k;
+    volatile uint64_t *s = (volatile uint64_t *)(page + CV_VP_TS);
+    s[0] = s[1] = 0u;
+    const uint64_t ta = (uint64_t)(uintptr_t)t, code = (uint64_t)(uintptr_t)(cv_ctl + CV_VP_CODE);
+    p = canvas_stamp(p, (uint64_t)(uintptr_t)s, 1, 0);
+    for (uint32_t k = 0; k < 8u; ++k) {   /* as for the target in the check: CB actions over it (CB_META was flushed at the top) */
+        if (!(mask >> k & 1u)) continue;
+        *p++ = PKT3(0x58, 6, 0); *p++ = 0x86007FC0u; *p++ = (bytes[k] + 255u) >> 8; *p++ = 0;
+        *p++ = (uint32_t)(at[k] >> 8); *p++ = (uint32_t)(at[k] >> 40); *p++ = 0x0au;
+        n++;
+    }
+    *p++ = PKT3(0x58, 6, 0); *p++ = 0x88400000u; *p++ = 1; *p++ = 0; *p++ = 0; *p++ = 0; *p++ = 0x0au;   /* the table is new: scalar and code caches too */
+    *p++ = PKT3(0x76, 3, 1); *p++ = 0x240; *p++ = (uint32_t)ta; *p++ = (uint32_t)(ta >> 32);
+    *p++ = PKT3(0x76, 3, 1); *p++ = 0x20C; *p++ = (uint32_t)(code >> 8); *p++ = (uint32_t)(code >> 40);
+    *p++ = PKT3(0x76, 3, 1); *p++ = 0x212; *p++ = VECP8_RSRC1; *p++ = VECP8_RSRC2;
+    *p++ = PKT3(0x15, 4, 1); *p++ = 8u; *p++ = 1u; *p++ = 1; *p++ = 1;
+    PASS_BARRIER();
+    p = canvas_stamp(p, (uint64_t)(uintptr_t)(s + 1), 1, 0);
+    const uint64_t back = (uint64_t)(uintptr_t)page;                     /* the canvas table for whatever follows */
+    *p++ = PKT3(0x76, 3, 1); *p++ = 0x240; *p++ = (uint32_t)back; *p++ = (uint32_t)(back >> 32);
+    note[1] = mask; note[2] = set; note[3] = 0; note[0] = seq;
+    if (!cv_vp_n++) lg("CANVAS: VPROBE the first reading: %u targets, mask %02x\n", n, mask);
+    return p;
+}
+static void canvas_vprobe_done(const float *stats, int own)   /* harvest; own: the own flow of the frame is in the stats (a shadow frame that was no cut) */
+{
+    uint8_t *page = cv_ctl + cv_pending_slot * CV_SLOT_BYTES;
+    uint32_t *note = (uint32_t *)(page + CV_VP_NOTE);
+    if (!note[0]) return;
+    const uint32_t mine = note[0] == cv_pending_seq, mask = note[1];
+    cv_np_fresh(page + CV_VP_TS, 16u);
+    const volatile uint64_t *s = (const volatile uint64_t *)(page + CV_VP_TS);
+    const uint64_t a = s[0], b = s[1];
+    note[0] = 0;
+    if (!mine || !a || b <= a) return;                                   /* that list has not run */
+    cv_vp_ticks += b - a; cv_vp_tn++;
+    if (cv_vp_tn == 30u || cv_vp_tn % 600u == 0u)
+        lg("CANVAS: VPROBE %u us a reading on the GPU with the flush of its targets (%u measured), %u lists were too long for it\n", cv_rate ? (uint32_t)(cv_vp_ticks * 1000ull / cv_rate / cv_vp_tn) : 0u, cv_vp_tn, cv_vp_room);
+    if (!own) return;
+    cv_np_fresh(page + CV_VP_OUT, CV_VP_BYTES);
+    gv_vprobe_frame(stats, (const uint32_t *)(page + CV_VP_OUT), mask, note[2]);
+}
+#endif
 
 #ifdef CV_RECT
 /* rout8 behind the generated frames of this list. a_there: the history still is A (retain_b, the last pass, makes it B) */
@@ -3993,6 +4065,9 @@ static void canvas_harvest(void)
     gov_ticks += canvas_sqv_time(cv_pending_slot);
 #endif
     if (cv_mv_pend) cv_np_fresh(ev_stats, CV_GMV_STATS_BYTES);
+#ifdef CV_VPROBE
+    if (gv_vprobe_on()) canvas_vprobe_done(ev_stats, cv_mv_pend && cv_mv_spend && cv_mv_wpend && reason == 0.f);
+#endif
 #if CV_CAMMV
     if (cv_cam_pend) {   /* a camera frame: its own trust (canvas_cam_judge), none of the game-vector state below */
         if (reason == 0.f) {
@@ -6230,6 +6305,19 @@ static uint32_t canvas_build_locked(uint32_t **out, uint64_t B, const uint64_t *
 #endif
         p = canvas_stamp(p, ts + (k + 1u) * 8u, 1, 0);
     }
+#ifdef CV_VPROBE
+    int vprobe = shadow && !v_id && mvmode && cv_mv_wide && !cv_keep_only && gv_vprobe_on();
+#if CV_CAMMV
+    vprobe = vprobe && !cammode;
+#endif
+#if CV_EGOMO
+    vprobe = vprobe && !egomode;
+#endif
+#ifdef CV_RECT
+    vprobe = vprobe && rect <= 0;   /* a scene in a part of the picture: the cells do not lie where the targets have them */
+#endif
+    if (vprobe) p = canvas_vprobe(p, page, pool + CV_O(GMV_STATS), seq);
+#endif
 #ifdef CV_RECT
     if (rect > 0 && !cv_keep_only && !rout) p = canvas_rect_out(p, &ro, 0);   /* the 2.36 tier, or nothing behind the generated frame: A may be B by now */
 #endif

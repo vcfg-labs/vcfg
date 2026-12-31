@@ -225,6 +225,7 @@ static int match1(float a_fit, float b_fit, float mr, float ah, float bh, float 
     return fabs_(q - 1.0f) <= tol && fabs_((a_fit - ah) * mr + (b_fit - bh)) <= GVF_PRED_TOL;
 }
 
+static int evaluate_points(gvfit_t *f, uint32_t n);
 // the answer of the stored frames: index into h, GVF_NH = 'fit', -1 none
 static int evaluate(gvfit_t *f)
 {
@@ -237,6 +238,10 @@ static int evaluate(gvfit_t *f)
             g_r[0][n] = p[0]; g_r[1][n] = p[1]; g_f[0][n] = p[2]; g_f[1][n] = p[3]; n++;
         }
     }
+    return evaluate_points(f, n);
+}
+static int evaluate_points(gvfit_t *f, uint32_t n)   // .. of the n points in g_r, g_f
+{
     f->npts = n;
     for (int ax = 0; ax < 2; ax++) {
         f->nin[ax] = gvfit_line(g_r[ax], g_f[ax], n, &f->a[ax], &f->b[ax], &f->r2[ax], &f->sd[ax], &f->mr[ax]);
@@ -292,6 +297,17 @@ static int evaluate(gvfit_t *f)
     }
     return nmx == 1 && GVF_OK(mx[0]) ? mx[0] : -1;   // y not determined: only a unique x match
 #undef GVF_OK
+}
+
+gvf_points_t gvfit_points(void) { const gvf_points_t p = { g_r[0], g_r[1], g_f[0], g_f[1] }; return p; }
+int gvfit_judge(gvfit_t *f, uint32_t n, uint32_t frames)
+{
+    f->inf = frames;
+    f->detx = f->dety = 0;
+    if (n > GVF_NP) n = GVF_NP;
+    if (frames < GVF_MIN_FRAMES || n < 2u) { f->npts = n; f->nin[0] = f->nin[1] = 0; f->r2[0] = f->r2[1] = 0.0f; return -1; }
+    f->stored = frames < GVF_FR ? frames : GVF_FR;
+    return evaluate_points(f, n);
 }
 
 int gvfit_add(gvfit_t *f, const float *st, gvw_dec_t *out)
