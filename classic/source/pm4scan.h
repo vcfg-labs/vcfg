@@ -457,6 +457,31 @@ typedef struct {
     uint32_t skip, stop, at;                     // of the next list: dwords to leave out, to stop at (0 = its end); where it was found or the time was up
 } pm4_find_t;
 int pm4_find_cb(pm4_find_t *k, const uint32_t *dcb, uint32_t ndw);   // 1 = found, 0 = not in this list
+// ---- which of these targets does this very frame draw into? (gvprobe.h) ----
+// The same hopping over packets as pm4_find_cb, once over all lists of a frame, for up to PM4_NAMES targets. A key with an address is named when a draw
+// has it as a colour target of its format, number type and pitch with at least its rows, and the target mask lets it write; one without an address when a draw
+// has such a target in its slot (the first one: velfind.h's rule). Behind that nothing else may lie in its memory: a colour or depth target of another
+// address or shape that is written, a DMA. A dispatch is not seen: what it writes there is garbage for the fit, the memory is the game's all the same.
+// The walk may begin inside the frame (part): what lies in front of that is not known then. A draw that may write through a slot, or a depth target, whose
+// registers have not been set since is one into anything: no target named before it is whole, and none is named by it.
+#define PM4_NAMES 8u
+typedef struct { uint64_t base; uint32_t slot, fmt, num, pitch, rows; } pm4_name_t;   // base 0: by slot and shape
+typedef struct {
+    uint32_t n; pm4_name_t key[PM4_NAMES];
+    int (*readable)(const void *p, size_t n, void *user);
+    uint64_t (*clock)(void *user); void *user; uint64_t until;   // 0: no limit
+    uint64_t at[PM4_NAMES]; uint8_t st[PM4_NAMES];               // 0 not named, 1 named and whole, 2 something else lies there now
+    uint32_t dw, late, gone;                                     // dwords gone over; out of time; a list or buffer that could not be read
+    uint32_t part;                                               // begun inside the frame
+    uint32_t top, first[PM4_NAMES];                              // dwords of the lists themselves so far, and as target i was named first
+    uint32_t cb[8][5], have[8], z[8], zhave, dirty;              // the registers of this frame
+    uint32_t mask, smask, cc, dc;                                // CB_TARGET_MASK, CB_SHADER_MASK, CB_COLOR_CONTROL, DB_DEPTH_CONTROL: not set yet = everything is written
+} pm4_names_t;
+void pm4_names_begin(pm4_names_t *k);                                      // a new frame; the keys and callbacks stay
+void pm4_names_list(pm4_names_t *k, const uint32_t *dcb, uint32_t ndw);    // its lists in their order
+// A list that is a chain of buffers, hopped over by the packet at the end of each: the buffer that holds dword `skip` of it, *p and *n. Returns the dwords in front
+// of that one; skip ~0: the last one, so that with *n more it is the length of the list. 0 and *n = 0: not readable
+uint32_t pm4_chain_hop(int (*readable)(const void *p, size_t n, void *user), void *user, const uint32_t *dcb, uint32_t ndw, uint32_t skip, const uint32_t **p, uint32_t *n);
 // start of one sceGnmSubmit* call (the tracker's entry indices are per call)
 void pm4_call_begin(pm4_frame_t *f);
 // walk one top-level entry (entry = its index in the current call). Returns PM4_OK or an abort code; after an
