@@ -28,7 +28,11 @@ import numpy as np
 
 HERE = Path(__file__).resolve().parent
 ROOT = Path(os.environ.get("VCFG_TEST_ROOT", str(HERE.parents[1]))).resolve()
-sys.path.insert(0, str(ROOT / "tools" / "shot"))
+sys.path[:0] = [str(ROOT / "tools" / "shot"), str(HERE)]
+
+import l3_standin  # noqa: E402
+
+l3_standin.install(ROOT)
 
 import ps4ctl       # noqa: E402
 import run_cycle    # noqa: E402

@@ -8,7 +8,7 @@
 #define VOV_W        512u                 // panel width in px (multiple of 16)
 #define VOV_MAX_H    720u                 // max panel height in px
 #define VOV_PIX_SZ   (VOV_W * VOV_MAX_H)  // one bitmap
-#define VOV_PAL_SZ   1024u                // 256 x BGRA8
+#define VOV_PAL_SZ   1024u                // 256 x 4 bytes in the order of the scanout format (vov_set_format)
 #define VOV_BUF_SZ   (VOV_PAL_SZ + VOV_PIX_SZ)
 #define VOV_NBUF     10u                  // ring of bitmaps: the GPU executes the frames still queued (up to ~6 flips) long after the CPU built them,
                                           // so a bitmap must stay untouched for that many later frames (2 buffers tore the panel under a deep queue)
@@ -38,7 +38,8 @@ typedef struct {
 typedef struct {
     unsigned out_fps_x10, frame_ms_x10;
     int detailed;         // 0: number only, 1: frame time + number
-    char badge[24];       // optional engine/Hz badge drawn in detailed box (e.g. "L3 120HZ")
+    char badge[24];       // optional engine/Hz badge drawn in detailed box (e.g. "QUALITY X4 120HZ")
+    char game[40];        // optional line above it, about the game itself (vov_game_line); the panel stays as high as it was
 } VovCounter;
 
 // mem: VOV_MEM_SZ bytes of CPU-writable, GPU-readable memory.
@@ -49,8 +50,9 @@ void vov_init_size(uint8_t *mem, size_t size);
 // *pal / *pix: addresses for the V#s, *w / *h: panel size in px (w, h multiples of 16).
 int vov_menu(const VovMenu *m, const uint8_t **pal, const uint8_t **pix, unsigned *w, unsigned *h);
 int vov_counter(const VovCounter *c, const uint8_t **pal, const uint8_t **pix, unsigned *w, unsigned *h);
-// 1 when the scanout is HDR10 (0x88740000, BT.2020 PQ): palette colours are re-encoded for it.
-void vov_set_hdr(int on);
+// The VideoOut format of the buffers the panel is drawn on: the order of red and blue, and HDR10 (0x88740000, BT.2020 PQ) colours.
+// From any thread; 0 (nothing registered yet) is A8R8G8B8.
+void vov_set_format(uint32_t scanout_fmt);
 // Buffers returned by the last vov_menu / vov_counter call (NULL before the first one).
 const uint8_t *vov_pal_ptr(void);
 const uint8_t *vov_pix_ptr(void);

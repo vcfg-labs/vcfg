@@ -1,18 +1,19 @@
 #!/usr/bin/env python3
-"""Profile replay regression test for CUSA13323 and CUSA08519 (night9 cf1d7d2 vs beta8 2776b8c vs current tree).
+"""Profile replay regression test for CUSA13323 and CUSA08519 (night9 75f34357 vs beta8 8b051ed4 vs current tree).
 
 Replays real hardware PM4 command streams from profile-CUSA13323-02.19.bin and profile-CUSA08519-01.32.bin through the
 full gv.c + pm4scan.c runtime with console-calibrated 30 fps walk timings and the launcher beta flag kit
 (gv_scan=*, cam_cb=*, egomo=*, netpool=*, mv_fg, depth_fg):
-  1. Compiles night9 (cf1d7d2) as the ground-truth oracle (zero hardcoded target addresses in this test).
-  2. Verifies beta8 (2776b8c) reproduces both regressions under the beta flag kit:
+  1. Compiles night9 (75f34357) as the ground-truth oracle (zero hardcoded target addresses in this test).
+  2. Verifies beta8 (8b051ed4) reproduces both regressions under the beta flag kit:
        - CUSA13323: 5 ms jump-resume gets stuck after 3 pieces (PM4_RS_STUCK, 0 draws) on CHAIN=1 chunks -> V.ok == 0.
        - CUSA08519: non-resumable walk aborts before main geometry (~140 draws < 305) while cam_on stays 1 -> V.ok == 0, Z.ok == 0.
   3. Verifies current tree finds the exact same velocity and depth targets as night9 on both profiles in a comparable
      number of frames under the current beta flag kit (both Base PS4 11 MB flex and PS4 Pro 64 MB flex), plus verifies
      piece-budget escalation (5 ms -> 12 ms -> 25 ms) if PM4_RS_STUCK occurs on a non-jump walk.
+The two .bin files are recordings of games and not in this repository: without them (VCFG_PROFILE_DIR) the replays are skipped
+and the made walks run alone (the piece-budget escalation, a chain change, a permanent STUCK, a bad pin).
 """
-import io
 import json
 import os
 import pathlib
@@ -20,15 +21,16 @@ import shutil
 import struct
 import subprocess
 import sys
-import tarfile
 
 HERE = pathlib.Path(__file__).resolve().parent
 ROOT = pathlib.Path(os.environ.get("VCFG_TEST_ROOT", str(HERE.parents[1]))).resolve()
 OUT = pathlib.Path(os.environ.get("VCFG_TEST_OUT", str(ROOT / "build" / "tests" / "regress_profile_walk"))).resolve()
-NIGHT9_REV = "cf1d7d2"
-BETA8_REV = "2776b8c"
+NIGHT9_REV = "75f34357"
+BETA8_REV = "8b051ed4"
 
 sys.path.insert(0, str(ROOT / "tools"))
+sys.path.insert(0, str(HERE))
+import history_files  # noqa: E402
 import profile_read as pr  # noqa: E402
 
 
@@ -38,8 +40,6 @@ def find_profile(fname: str) -> pathlib.Path | None:
     if env_dir:
         dirs.append(pathlib.Path(env_dir))
     dirs.extend([
-        pathlib.Path("E:/ngfg/port/scan/wave5"),
-        pathlib.Path("E:/ngfg/port/scan/wave6b"),
         ROOT.parents[1] / "port" / "scan" / "wave5",
         ROOT.parents[1] / "port" / "scan" / "wave6b",
     ])
@@ -65,18 +65,7 @@ def find_toolchain():
 
 def tree_at(rev: str) -> pathlib.Path:
     d = OUT / f"tree_{rev}"
-    if (d / "classic" / "source" / "gv.c").exists():
-        return d
-    d.mkdir(parents=True, exist_ok=True)
-    tar = subprocess.run(
-        ["git", "-C", str(ROOT), "archive", rev, "classic/source", "overlay"],
-        capture_output=True, check=True,
-    ).stdout
-    with tarfile.open(fileobj=io.BytesIO(tar)) as t:
-        try:
-            t.extractall(d, filter="data")
-        except TypeError:
-            t.extractall(d)
+    history_files.extract(rev, d)
     return d
 
 
@@ -1106,7 +1095,11 @@ def run_replay(built, blob: pathlib.Path, flags_tsv: pathlib.Path, title: str, v
         cmd = [lli, "--dlopen=msvcrt.dll", "--dlopen=kernel32.dll", str(target), *args]
     else:
         cmd = [str(target), *args]
-    r = subprocess.run(cmd, capture_output=True, text=True, timeout=60)
+    for _ in range(5):
+        r = subprocess.run(cmd, capture_output=True, text=True, timeout=60)
+        # the console's addresses are mapped as they are; now and then the system has put something of its own there
+        if r.returncode != 3 or "map_fixed_rw failed at" not in r.stderr:
+            break
     if r.returncode != 0:
         raise AssertionError(f"replay failed ({title}, rc={r.returncode}):\n{r.stdout[-2000:]}\n{r.stderr[-2000:]}")
     for line in r.stdout.splitlines():
@@ -1125,78 +1118,81 @@ def load_beta_kit_flags() -> dict[str, str]:
     return out
 
 
+def replay_profiles(p_13323: pathlib.Path, p_08519: pathlib.Path, drv_head) -> None:
+    blob_13323 = OUT / "blob_13323.bin"
+    blob_08519 = OUT / "blob_08519.bin"
+    build_profile_blob(p_13323, 0, blob_13323, own_ibs=True)
+    build_profile_blob(p_08519, 2, blob_08519, own_ibs=False)
+
+    drv_night9 = compile_driver("night9", tree_at(NIGHT9_REV))
+    drv_beta8 = compile_driver("beta8", tree_at(BETA8_REV))
+
+    # night9 console flag kit (wave5/wave6b) vs current launcher beta flag kit
+    beta_flags = load_beta_kit_flags()
+    night9_flags = {
+        "/data/bb_probe/mv_fg": beta_flags["/data/bb_probe/mv_fg"].rstrip("\n") + "\nCUSA13323\n",
+        "/data/bb_probe/depth_fg": "CUSA08519\nCUSA13323\n",
+        "/data/bb_probe/gv_scan": "*\n",
+        "/data/bb_probe/cam_cb": "* shadow\n",
+        "/data/bb_probe/netpool": "*\n",
+    }
+    tsv_night9 = OUT / "flags_night9.tsv"
+    tsv_beta = OUT / "flags_beta.tsv"
+    write_flags_tsv(tsv_night9, night9_flags)
+    write_flags_tsv(tsv_beta, beta_flags)
+
+    # 1. CUSA13323 (flex 3 MB as on console): night9 oracle vs beta8 regression vs current fix
+    n9_13323 = run_replay(drv_night9, blob_13323, tsv_night9, "CUSA13323", "02.19", flex_mb=3, modern_cam=0)
+    b8_13323 = run_replay(drv_beta8, blob_13323, tsv_beta, "CUSA13323", "02.19", flex_mb=3, modern_cam=1)
+    hd_13323 = run_replay(drv_head, blob_13323, tsv_beta, "CUSA13323", "02.19", flex_mb=3, modern_cam=1)
+
+    print(f"CUSA13323 night9 ({NIGHT9_REV}): {n9_13323}")
+    print(f"CUSA13323 beta8  ({BETA8_REV}): {b8_13323}")
+    print(f"CUSA13323 fixed  (HEAD)   : {hd_13323}")
+
+    assert n9_13323["v_ok"] == 1 and n9_13323["z_ok"] == 1, f"night9 oracle failed on CUSA13323: {n9_13323}"
+    assert b8_13323["v_ok"] == 0 and b8_13323["stuck"] > 0, (
+        f"beta8 did not reproduce CUSA13323 stuck regression: {b8_13323}"
+    )
+    assert hd_13323["v_ok"] == 1 and hd_13323["z_ok"] == 1 and hd_13323["stuck"] == 0, (
+        f"HEAD failed on CUSA13323: {hd_13323}"
+    )
+    for key in ("v_addr", "v_w", "v_h", "v_fmt", "z_addr", "z_w", "z_h", "z_fmt", "z_rev"):
+        assert hd_13323[key] == n9_13323[key], f"CUSA13323 {key} mismatch: HEAD={hd_13323[key]} vs night9={n9_13323[key]}"
+    assert hd_13323["frames"] <= 120, f"CUSA13323 took too many frames: {hd_13323['frames']}"
+
+    # 2. CUSA08519 (flex 11 MB Base PS4 & flex 64 MB PS4 Pro): night9 oracle vs beta8 regression vs current fix
+    n9_08519 = run_replay(drv_night9, blob_08519, tsv_night9, "CUSA08519", "01.32", flex_mb=11, modern_cam=0)
+    b8_08519 = run_replay(drv_beta8, blob_08519, tsv_beta, "CUSA08519", "01.32", flex_mb=11, modern_cam=1)
+    hd_08519 = run_replay(drv_head, blob_08519, tsv_beta, "CUSA08519", "01.32", flex_mb=11, modern_cam=1)
+    hd_08519_pro = run_replay(drv_head, blob_08519, tsv_beta, "CUSA08519", "01.32", flex_mb=64, modern_cam=1)
+
+    print(f"CUSA08519 night9 ({NIGHT9_REV}): {n9_08519}")
+    print(f"CUSA08519 beta8  ({BETA8_REV}): {b8_08519}")
+    print(f"CUSA08519 fixed  (HEAD)   : {hd_08519}")
+    print(f"CUSA08519 fixed  (Pro64MB): {hd_08519_pro}")
+
+    assert n9_08519["v_ok"] == 1 and n9_08519["z_ok"] == 1, f"night9 oracle failed on CUSA08519: {n9_08519}"
+    assert b8_08519["v_ok"] == 0 and b8_08519["z_ok"] == 0, (
+        f"beta8 did not reproduce CUSA08519 incomplete-walk regression: {b8_08519}"
+    )
+    for run_lbl, res in (("Base11MB", hd_08519), ("Pro64MB", hd_08519_pro)):
+        assert res["v_ok"] == 1 and res["z_ok"] == 1 and res["stuck"] == 0, f"HEAD ({run_lbl}) failed on CUSA08519: {res}"
+        for key in ("v_addr", "v_w", "v_h", "v_fmt", "v_pitch", "v_tile", "z_addr", "z_w", "z_h", "z_fmt", "z_rev"):
+            assert res[key] == n9_08519[key], f"CUSA08519 ({run_lbl}) {key} mismatch: {res[key]} vs {n9_08519[key]}"
+        assert res["frames"] <= 60, f"CUSA08519 ({run_lbl}) took too many frames: {res['frames']}"
+
+
 def main() -> int:
     p_13323 = find_profile("profile-CUSA13323-02.19.bin")
     p_08519 = find_profile("profile-CUSA08519-01.32.bin")
-    if p_13323 is None or p_08519 is None:
-        print("SKIP: hardware profile binaries not present in VCFG_PROFILE_DIR / wave5")
-        return 0
-
     try:
         OUT.mkdir(parents=True, exist_ok=True)
-        blob_13323 = OUT / "blob_13323.bin"
-        blob_08519 = OUT / "blob_08519.bin"
-        build_profile_blob(p_13323, 0, blob_13323, own_ibs=True)
-        build_profile_blob(p_08519, 2, blob_08519, own_ibs=False)
-
-        drv_night9 = compile_driver("night9", tree_at(NIGHT9_REV))
-        drv_beta8 = compile_driver("beta8", tree_at(BETA8_REV))
         drv_head = compile_driver("head", ROOT)
-
-        # night9 console flag kit (wave5/wave6b) vs current launcher beta flag kit
-        beta_flags = load_beta_kit_flags()
-        night9_flags = {
-            "/data/bb_probe/mv_fg": beta_flags["/data/bb_probe/mv_fg"].rstrip("\n") + "\nCUSA13323\n",
-            "/data/bb_probe/depth_fg": "CUSA08519\nCUSA13323\n",
-            "/data/bb_probe/gv_scan": "*\n",
-            "/data/bb_probe/cam_cb": "* shadow\n",
-            "/data/bb_probe/netpool": "*\n",
-        }
-        tsv_night9 = OUT / "flags_night9.tsv"
-        tsv_beta = OUT / "flags_beta.tsv"
-        write_flags_tsv(tsv_night9, night9_flags)
-        write_flags_tsv(tsv_beta, beta_flags)
-
-        # 1. CUSA13323 (flex 3 MB as on console): night9 oracle vs beta8 regression vs current fix
-        n9_13323 = run_replay(drv_night9, blob_13323, tsv_night9, "CUSA13323", "02.19", flex_mb=3, modern_cam=0)
-        b8_13323 = run_replay(drv_beta8, blob_13323, tsv_beta, "CUSA13323", "02.19", flex_mb=3, modern_cam=1)
-        hd_13323 = run_replay(drv_head, blob_13323, tsv_beta, "CUSA13323", "02.19", flex_mb=3, modern_cam=1)
-
-        print(f"CUSA13323 night9 ({NIGHT9_REV}): {n9_13323}")
-        print(f"CUSA13323 beta8  ({BETA8_REV}): {b8_13323}")
-        print(f"CUSA13323 fixed  (HEAD)   : {hd_13323}")
-
-        assert n9_13323["v_ok"] == 1 and n9_13323["z_ok"] == 1, f"night9 oracle failed on CUSA13323: {n9_13323}"
-        assert b8_13323["v_ok"] == 0 and b8_13323["stuck"] > 0, (
-            f"beta8 did not reproduce CUSA13323 stuck regression: {b8_13323}"
-        )
-        assert hd_13323["v_ok"] == 1 and hd_13323["z_ok"] == 1 and hd_13323["stuck"] == 0, (
-            f"HEAD failed on CUSA13323: {hd_13323}"
-        )
-        for key in ("v_addr", "v_w", "v_h", "v_fmt", "z_addr", "z_w", "z_h", "z_fmt", "z_rev"):
-            assert hd_13323[key] == n9_13323[key], f"CUSA13323 {key} mismatch: HEAD={hd_13323[key]} vs night9={n9_13323[key]}"
-        assert hd_13323["frames"] <= 120, f"CUSA13323 took too many frames: {hd_13323['frames']}"
-
-        # 2. CUSA08519 (flex 11 MB Base PS4 & flex 64 MB PS4 Pro): night9 oracle vs beta8 regression vs current fix
-        n9_08519 = run_replay(drv_night9, blob_08519, tsv_night9, "CUSA08519", "01.32", flex_mb=11, modern_cam=0)
-        b8_08519 = run_replay(drv_beta8, blob_08519, tsv_beta, "CUSA08519", "01.32", flex_mb=11, modern_cam=1)
-        hd_08519 = run_replay(drv_head, blob_08519, tsv_beta, "CUSA08519", "01.32", flex_mb=11, modern_cam=1)
-        hd_08519_pro = run_replay(drv_head, blob_08519, tsv_beta, "CUSA08519", "01.32", flex_mb=64, modern_cam=1)
-
-        print(f"CUSA08519 night9 ({NIGHT9_REV}): {n9_08519}")
-        print(f"CUSA08519 beta8  ({BETA8_REV}): {b8_08519}")
-        print(f"CUSA08519 fixed  (HEAD)   : {hd_08519}")
-        print(f"CUSA08519 fixed  (Pro64MB): {hd_08519_pro}")
-
-        assert n9_08519["v_ok"] == 1 and n9_08519["z_ok"] == 1, f"night9 oracle failed on CUSA08519: {n9_08519}"
-        assert b8_08519["v_ok"] == 0 and b8_08519["z_ok"] == 0, (
-            f"beta8 did not reproduce CUSA08519 incomplete-walk regression: {b8_08519}"
-        )
-        for run_lbl, res in (("Base11MB", hd_08519), ("Pro64MB", hd_08519_pro)):
-            assert res["v_ok"] == 1 and res["z_ok"] == 1 and res["stuck"] == 0, f"HEAD ({run_lbl}) failed on CUSA08519: {res}"
-            for key in ("v_addr", "v_w", "v_h", "v_fmt", "v_pitch", "v_tile", "z_addr", "z_w", "z_h", "z_fmt", "z_rev"):
-                assert res[key] == n9_08519[key], f"CUSA08519 ({run_lbl}) {key} mismatch: {res[key]} vs {n9_08519[key]}"
-            assert res["frames"] <= 60, f"CUSA08519 ({run_lbl}) took too many frames: {res['frames']}"
+        if p_13323 and p_08519:
+            replay_profiles(p_13323, p_08519, drv_head)
+        else:
+            print("SKIPPED: the replays of CUSA13323 and CUSA08519, needs their recorded profiles (VCFG_PROFILE_DIR)")
 
         # 3. Verify piece-budget escalation on PM4_RS_STUCK + review edge cases (a, b, c)
         mode, lli, target = drv_head

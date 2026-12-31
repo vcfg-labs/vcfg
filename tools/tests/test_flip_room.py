@@ -36,8 +36,12 @@ VALVE = r"""
 #define lg(...) (void)snprintf(line, sizeof(line), __VA_ARGS__)
 #define STAGE(...) ((void)0)
 typedef struct { uint64_t count; int32_t flipPendingNum; } VoFlipStatus;
+static int g_submit_free;
 static char line[256];
 static volatile int g_fg_submitting, g_mem_hibernating;
+static int taken_back;
+static int spare_enter(void) { return !taken_back; }
+static void spare_left(void) {}
 static int32_t g_handle = 1;
 static int g_mid_last, g_hib_sub_vain, g_gpu_state = 1;
 static uint32_t g_flips = 500, g_vo_submit_flips, g_hibernated_at_flip, g_hibernated_releases_base, g_dbg_releases, g_gpu_drain_waits;
@@ -70,6 +74,7 @@ int main(void)
     CHECK(fg_submit_try_enter(1, 0) && g_fg_submitting == 1);
     pend = 5; CHECK(flip_place(1, 1) && flip_place(1, 0) && now == 0);                     /* there is a place */
     pend = 6; moves_at = 8000; CHECK(flip_place(1, 1) && now >= 8000 && now < 8300);
+    pend = 6; moves_at = now + 8000; taken_back = 1; { const int was = g_fg_submitting; CHECK(!flip_place(1, 1) && g_fg_submitting == was); } taken_back = 0;   /* spare.h: the title took the picture back in the wait */
     moves_at = ~0ull; now = 0; CHECK(!flip_place(1, 1) && now >= 30000 && now < 34000);              /* a generated frame is dropped */
     moves_at = now + 200000; CHECK(flip_place(1, 0) && now >= moves_at && now < moves_at + 300);     /* the game's own waits */
     CHECK(strstr(line, "the flip queue was full for 18") );               /* in sleeps: 200 us are 220 here */

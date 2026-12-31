@@ -152,13 +152,13 @@ class Cls60(unittest.TestCase):
         self.assertIn('g_cls60 = cc_file("cls60");', MAIN)
         self.assertEqual(MAIN.count("!__atomic_load_n(&g_fg60_hold, __ATOMIC_ACQUIRE);   // fg60: watching"), 2)
         body = MAIN[MAIN.index("static void cls60_tick("):MAIN.index("static void tick(")]
-        for need in ("!g_canvas_mode", "!fg_forced()", "!lock_keeps60(0u)", "< 100", "g_auto_route",
+        for need in ("g_canvas_mode ? 10 : 11", "!fg_forced()", "!lock_keeps60(0u)", "< 100", "g_auto_route",
                      "rate <= 0", "ask = rate >= 1 ? -1 : last_rate >= 1", "if (native60_take())"):
             self.assertIn(need, body)
         self.assertLess(body.index("if (native60_take())"), body.index("fetch_and(&g_fg60_hold"))
         # in native 60 VideoOut hears the game's own rate, and the pairs take it over again when they are back
         self.assertLess(body.index("if (native60_take())"), body.index("g_cls60_native = 1;"))
-        back = body[body.index("if (g_cls60_native && !g_detected_60fps)"):]
+        back = body[body.index("if (g_cls60_native && !native60_blocks_fg())"):]
         self.assertLess(back.index("g_cls60_native = 0;"), back.index("hz_sync_flip_rate_hw();"))
         self.assertLess(body.index("hz_sync_flip_rate_hw();"), body.index("cls60_step("))
 

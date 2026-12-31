@@ -18,6 +18,7 @@ enum { SFF_TP3 = 0,   // sceKernelMtypeprotect to type 3
 #define SFF_PIECE 0x100000ull            // the small piece: 1 MB
 #define SFF_KEEP_PIECE 0x100000ull       // own: FlexibleMemory left to the title beside the piece (it is back after some ms)
 #define SFF_KEEP_POOL 0x3000000ull       // own: and beside the whole pool (sysflex.h MP_OWN_SPARE says why)
+static uint64_t sff_keep = SFF_KEEP_POOL;   // ... or what the title's note says (x3_least.h)
 #define SFF_PAT 0x5AFE0000u
 typedef struct { uint64_t start, end; int prot, type, flex; } SffVq;
 typedef struct {
@@ -99,7 +100,7 @@ static int sff_get(const SffOps *o, int w, void **va, uint64_t len, uint64_t hin
     if (w == SFF_OWN) {
         char why[96];
         why[0] = 0;
-        int64_t f = o->flex_av(), keep = (int64_t)(len > 2u * SFF_PIECE ? SFF_KEEP_POOL : SFF_KEEP_PIECE);
+        int64_t f = o->flex_av(), keep = (int64_t)(len > 2u * SFF_PIECE ? sff_keep : SFF_KEEP_PIECE);
         if (f < (int64_t)len + keep) {
             sff_log(o, "SF_FAST   own: the title has %lld KB of FlexibleMemory left, %lld KB are needed: not tried", (long long)(f / 1024),
                     (long long)(((int64_t)len + keep) / 1024));

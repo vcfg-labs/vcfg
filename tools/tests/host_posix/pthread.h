@@ -6,6 +6,8 @@
 #include <stdlib.h>
 __declspec(dllimport) unsigned long __stdcall WaitForSingleObject(void *h, unsigned long ms);
 __declspec(dllimport) int __stdcall CloseHandle(void *h);
+__declspec(dllimport) int __stdcall SwitchToThread(void);
+#define sched_yield() SwitchToThread()
 typedef struct host_thread { void *(*fn)(void *); void *arg, *ret; uintptr_t h; } *pthread_t;
 static __attribute__((unused)) unsigned __stdcall host_thread_main(void *p)
 {
@@ -13,6 +15,12 @@ static __attribute__((unused)) unsigned __stdcall host_thread_main(void *p)
     t->ret = t->fn(t->arg);
     return 0;
 }
+typedef struct { void *p; } pthread_mutex_t;   /* an SRWLOCK */
+#define PTHREAD_MUTEX_INITIALIZER { 0 }
+__declspec(dllimport) void __stdcall AcquireSRWLockExclusive(void *l);
+__declspec(dllimport) void __stdcall ReleaseSRWLockExclusive(void *l);
+#define pthread_mutex_lock(m) (AcquireSRWLockExclusive(m), 0)
+#define pthread_mutex_unlock(m) (ReleaseSRWLockExclusive(m), 0)
 static __inline__ __attribute__((unused)) int pthread_create(pthread_t *out, const void *attr, void *(*fn)(void *), void *arg)
 {
     pthread_t t = (pthread_t)calloc(1, sizeof(*t));

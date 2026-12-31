@@ -8,7 +8,7 @@
 4. Reopen VCFG, **04 PLUGIN → Circle → save report**.
 5. Attach `vcfg_report.txt` from USB or `/data/vcfg_report.txt` over FTP to a [bug report](https://github.com/vcfg-labs/vcfg/issues/new?template=bug.yml).
 
-Include VCFG version, CUSA ID and game update, console/firmware/GoldHEN, output resolution/HDR, Quality/Fast/Sharp and settings, reproduction steps, other plugins and whether it also happens with FG disabled. Use CUSA IDs rather than game names. A video helps for visual artifacts. Save a report before wiping settings.
+Include VCFG version, CUSA ID and game update, console/firmware/GoldHEN, output resolution/HDR, FG mode (2.38: Quality / Performance; up to 2.37: Quality / Fast / Sharp), Upscaling and other settings, reproduction steps, other plugins and whether it also happens with FG disabled. Use CUSA IDs rather than game names. A video helps for visual artifacts. Save a report before wiping settings.
 
 ## Reporting and triage
 
@@ -24,6 +24,7 @@ Include VCFG version, CUSA ID and game update, console/firmware/GoldHEN, output 
 
 - Keep changes focused and distinguish trace/host results from PS4 validation.
 - Follow `AGENTS.md`: before committing, both `python tools/tests/test_lowmem_valve.py` and `python tools/tests/test_real_traces.py` must pass.
+- Before a pull request, run `python tools/tests/run_all.py`: 0 red is the expected result ([how the tests work](DEVELOPMENT.md#tests)).
 - Shader changes go through IR → generated arrays; run `python tools/elf_arrays.py`.
 - Do not text-replace generated shader machine code or overwrite a PRX that a running title may have loaded.
 - Memory release/unregistration requires proof that GPU, command and scanout work have retired.

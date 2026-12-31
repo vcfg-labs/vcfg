@@ -105,6 +105,7 @@ static int sceKernelClose(int fd) { (void)fd; return 0; }
 @FORCEFG@
 static forcefg_t g_ff;
 static char g_ff_spin;
+static int g_submit_free;   /* SUBMIT HOLD: main.c */
 static int fg_next_start(void) { return 0; }   /* MENU: not a start with FG off in the file */
 static int menu_gv_canvas(void) { return g_canvas_mode; }
 @F60DECL@
@@ -455,6 +456,10 @@ static inline int hfr_allows_60fps_fg(void)
 static uint32_t cv_gov_off_all, g_forcefg_seen;
 static int t_free60;   /* FREE60: the switch */
 static int free60_want(void) { return t_free60; }
+static int g_free60 = 1, t_fill;   /* the switch is a file; or, without one, FROM60: whether the free way can run */
+static int free60_run(void) { return t_fill; }
+static struct { uint32_t own10; } g_f60_rest;
+#define FR60_LINE_X10 480u
 static int g_menu_open, g_fg60_left, g_late60_30_wins;
 static fg_config_t g_menu_edit;
 static char g_inert_reason[32];

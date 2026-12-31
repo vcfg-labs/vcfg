@@ -1301,7 +1301,8 @@ def static_checks():
     refs = [l for l in re.sub(r"//[^\n]*", "", MAIN_C).splitlines() if re.search(r"\bph_|g_ph_|PH_CALL", l)]
     # the io thread's tick, and (betafix2 C, e1d6d34) the netpool asking whether its own send found a listener
     # (since pool_fallback, 69ee0bc, not when the pool is an in-process one: no loader is needed for it)
-    assert len(refs) == 2 and refs[1].strip() == "PH_CALL(ph_io_tick());", refs
+    assert len(refs) == 3 and refs[2].strip() == "PH_CALL(ph_io_tick());", refs
+    assert "vn_event(VN_NP_OFF, a, !__atomic_load_n(&g_ph_d_refused" in refs[1], refs   # its notice: refused, or only no answer
     assert re.fullmatch(r"static int np_loader_gone\(void\) \{ return __atomic_load_n\(&g_ph_d_noconn, "
                         r"__ATOMIC_ACQUIRE\) != 0(?: && !g_sfp\.src)?; \}", refs[0].strip()), refs
     hrefs = [l.strip() for l in HOOKS_H.splitlines() if re.search(r"\bph_|g_ph_|PH_CALL|physhm", l)]

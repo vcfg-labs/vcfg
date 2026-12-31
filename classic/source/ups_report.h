@@ -7,14 +7,18 @@
 //  - sceVideoOutGetResolutionStatus: width / height and the pane size are replaced by the wanted size (only when the
 //    console reports a larger one); the refresh rate, screen size and flags stay the console's own
 //  - sceVideoOutGetDeviceCapabilityInfo_ and sceSystemServiceGetDisplaySafeAreaInfo: logged only
+// and, for the question "does this game turn to HDR behind our back?" (2026-12-28), logged only as well:
+//  - sceVideoOutSubmitChangeBufferAttribute: another format for buffers that are registered already. RegisterBuffers does not see it: our own
+//    buffers stay as they were, and the display gets an HDR and an SDR picture in turn (CUSA02299; CUSA08519 and one more title suspected)
+//  - sceVideoOutConfigureOutputMode_: the colorimetry a game asks for (0xff = any)
 // A game that never calls the first one cannot be steered this way: the count per call is in the STAGE lines, and
 // "0 calls" at the RegisterBuffers line says so.
 #pragma once
 #if defined(VCFG_DEV_REMOTE) && VCFG_DEV_REMOTE
 
 static uint32_t g_upsrep_w, g_upsrep_h;     // 0 = observe
-static int g_upsrep_on, g_upsrep_h1, g_upsrep_h2, g_upsrep_h3;
-static volatile uint32_t g_upsrep_n[3];     // calls: resolution status, device capability, safe area
+static int g_upsrep_on, g_upsrep_h1, g_upsrep_h2, g_upsrep_h3, g_upsrep_h4, g_upsrep_h5;
+static volatile uint32_t g_upsrep_n[5];     // calls: resolution status, device capability, safe area, buffer attribute, output mode
 
 // "1280x720" -> 1 and the size; anything else -> 0. Only sizes the video output takes (>= 640x360, even).
 static int upsrep_parse(const char *s, uint32_t *w, uint32_t *h)
@@ -48,6 +52,10 @@ int32_t sceSystemServiceGetDisplaySafeAreaInfo(float *info);
 HOOK_INIT(sceVideoOutGetResolutionStatus);
 HOOK_INIT(sceVideoOutGetDeviceCapabilityInfo_);
 HOOK_INIT(sceSystemServiceGetDisplaySafeAreaInfo);
+int32_t sceVideoOutSubmitChangeBufferAttribute(int32_t handle, int32_t slot, const VoAttr *attr, uint64_t a3, uint64_t a4, uint64_t a5);
+int32_t sceVideoOutConfigureOutputMode_(int32_t handle, uint32_t reserved, const VoModeHfr *mode, const void *opt, uint64_t mode_sz, uint64_t opt_sz);
+HOOK_INIT(sceVideoOutSubmitChangeBufferAttribute);
+HOOK_INIT(sceVideoOutConfigureOutputMode_);
 
 static int32_t upsrep_res_hook(int32_t handle, VoResStatus *st)
 {
@@ -85,6 +93,27 @@ static int32_t upsrep_safe_hook(float *info)
                        (r == 0 && info) ? (int)(info[0] * 1000.0f) : -1, __builtin_return_address(0));
     return r;
 }
+// All six registers go on: the arguments behind the attribute are not known for sure.
+static int32_t upsrep_attr_hook(int32_t handle, int32_t slot, const VoAttr *a, uint64_t a3, uint64_t a4, uint64_t a5)
+{
+    uint32_t n = __atomic_add_fetch(&g_upsrep_n[3], 1u, __ATOMIC_RELAXED), fmt = a ? a->format : 0u, w = a ? a->width : 0u, h = a ? a->height : 0u;
+    int32_t r = HOOK_CONTINUE(sceVideoOutSubmitChangeBufferAttribute,
+                              int32_t (*)(int32_t, int32_t, const VoAttr *, uint64_t, uint64_t, uint64_t), handle, slot, a, a3, a4, a5);
+    if (n <= 8u || (n & (n - 1u)) == 0u)
+        STAGE("UPSREP buffer attribute #%u at flip %u: slot %d fmt=0x%08x %ux%u (registered as 0x%08x, ours: slot %d 0x%08x) rc=0x%08x", n,
+              g_flips + g_vo_submit_flips, (int)slot, fmt, w, h, g_attr.format, (int)g_ext_attr_slot, g_ext_attr.format, (unsigned)r);
+    return r;
+}
+static int32_t upsrep_mode_hook(int32_t handle, uint32_t reserved, const VoModeHfr *m, const void *opt, uint64_t mode_sz, uint64_t opt_sz)
+{
+    uint32_t n = __atomic_add_fetch(&g_upsrep_n[4], 1u, __ATOMIC_RELAXED);
+    unsigned enc = m ? m->encoding : 0u, range = m ? m->range : 0u, color = m ? m->colorimetry : 0u, depth = m ? m->depth : 0u;
+    int32_t r = HOOK_CONTINUE(sceVideoOutConfigureOutputMode_,
+                              int32_t (*)(int32_t, uint32_t, const VoModeHfr *, const void *, uint64_t, uint64_t), handle, reserved, m, opt, mode_sz, opt_sz);
+    if (n <= 8u) STAGE("UPSREP output mode #%u at flip %u: enc %u range %u color %u depth %u rc=0x%08x caller=%p", n, g_flips + g_vo_submit_flips,
+                       enc, range, color, depth, (unsigned)r, __builtin_return_address(0));
+    return r;
+}
 // vcfg_hook_install moves RIP-relative operands and calls; what its stub cannot run is a relative jump among the copied
 // instructions. sceVideoOutGetResolutionStatus has one at +13 (console, 2026-12-22): only the 5-byte patch form (E9) is
 // right there, so a function with such a jump inside 14 bytes keeps the hook only in that form.
@@ -119,12 +148,16 @@ static void upsrep_install(void)
                                (void *)&upsrep_cap_hook, "sceVideoOutGetDeviceCapabilityInfo_");
     g_upsrep_h3 = upsrep_hook1(&Detour_sceSystemServiceGetDisplaySafeAreaInfo, (uintptr_t)sceSystemServiceGetDisplaySafeAreaInfo,
                                (void *)&upsrep_safe_hook, "sceSystemServiceGetDisplaySafeAreaInfo");
+    g_upsrep_h4 = upsrep_hook1(&Detour_sceVideoOutSubmitChangeBufferAttribute, (uintptr_t)sceVideoOutSubmitChangeBufferAttribute,
+                               (void *)&upsrep_attr_hook, "sceVideoOutSubmitChangeBufferAttribute");
+    g_upsrep_h5 = upsrep_hook1(&Detour_sceVideoOutConfigureOutputMode_, (uintptr_t)sceVideoOutConfigureOutputMode_,
+                               (void *)&upsrep_mode_hook, "sceVideoOutConfigureOutputMode_");
 }
 static void upsrep_note(const char *where)   // RegisterBuffers and frame 120: how often the game has asked so far
 {
     if (g_upsrep_on)
-        STAGE("UPSREP at %s: calls so far: resolution status %u, device capability %u, safe area %u", where,
-              g_upsrep_n[0], g_upsrep_n[1], g_upsrep_n[2]);
+        STAGE("UPSREP at %s: calls so far: resolution status %u, device capability %u, safe area %u, buffer attribute %u, output mode %u", where,
+              g_upsrep_n[0], g_upsrep_n[1], g_upsrep_n[2], g_upsrep_n[3], g_upsrep_n[4]);
 }
 // LOG_DIR/ups_dump (dev, removed as soon as it is seen, asked every 0.5 s on the io thread): the buffer on the screen
 // right now goes to LOG_DIR/ups_dump.bin as it lies in memory, one STAGE line says what it is. For still scenes: the
@@ -162,5 +195,7 @@ static void upsrep_remove(void)
     if (g_upsrep_h1) { g_upsrep_h1 = 0; UNHOOK(sceVideoOutGetResolutionStatus); }
     if (g_upsrep_h2) { g_upsrep_h2 = 0; UNHOOK(sceVideoOutGetDeviceCapabilityInfo_); }
     if (g_upsrep_h3) { g_upsrep_h3 = 0; UNHOOK(sceSystemServiceGetDisplaySafeAreaInfo); }
+    if (g_upsrep_h4) { g_upsrep_h4 = 0; UNHOOK(sceVideoOutSubmitChangeBufferAttribute); }
+    if (g_upsrep_h5) { g_upsrep_h5 = 0; UNHOOK(sceVideoOutConfigureOutputMode_); }
 }
 #endif

@@ -73,6 +73,11 @@ static int32_t insert_wait_flip_done(uint32_t *p, uint32_t n, int32_t h, uint32_
 #define insert_wait_flip_done sceGnmInsertWaitFlipDone
 #endif
 
+#ifdef VCFG_FLIP_ONCE
+static volatile uint32_t g_tb_poll_flip;   // crash_facts.h: what the game was told last, and at which flip
+static volatile int64_t g_tb_poll_arg;
+static volatile int32_t g_tb_poll_buf;
+#endif
 int32_t sceVideoOutGetFlipStatus_hook(int32_t h, VoFlipStatus *s)
 {
 #if VCFG_DEV_REMOTE
@@ -125,6 +130,12 @@ int32_t sceVideoOutGetFlipStatus_hook(int32_t h, VoFlipStatus *s)
                 // g_game_idx_hi: the game may flip in a group behind its first one (0..1, then 2..3, 4..5; g_ngame stays 2)
                 s->currentBuffer = (g_prev_idx < (uint32_t)(g_game_idx_hi > g_ngame ? g_game_idx_hi : g_ngame)) ? (int32_t)g_prev_idx : 0;
             }
+#ifdef VCFG_FLIP_ONCE
+            if (g_fo_on && fa_on(&g_fa)) fo_status(&g_fo, s->flipArg, &s->count, &s->processTime, &s->tsc, &s->gcQueueNum, &s->flipPendingNum, &s->currentBuffer);   // flip_once.h
+            __atomic_store_n(&g_tb_poll_flip, g_flips > g_vo_submit_flips ? g_flips : g_vo_submit_flips, __ATOMIC_RELAXED);   // a game uses one of the two paths
+            __atomic_store_n(&g_tb_poll_arg, s->flipArg, __ATOMIC_RELAXED);
+            __atomic_store_n(&g_tb_poll_buf, s->currentBuffer, __ATOMIC_RELAXED);
+#endif
             __atomic_store_n(&g_tb_last_vp, s->flipPendingNum, __ATOMIC_RELAXED);
             __atomic_store_n(&g_tb_last_vg, s->gcQueueNum, __ATOMIC_RELAXED);
         }

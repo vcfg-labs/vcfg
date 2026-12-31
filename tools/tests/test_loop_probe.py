@@ -78,7 +78,7 @@ class LoopProbe(unittest.TestCase):
 
     def test_wiring(self):
         self.assertIn('#include "loop_probe.h"', MAIN_C)
-        i_sub = CANVAS.find("__atomic_store_n(&cv_lp_sub_seq, seq")
+        i_sub = CANVAS.find("__atomic_store_n(&cv_lp_sub_seq, cv_pend_keep ? 0u : seq")
         i_pend = CANVAS.find("__atomic_store_n(&cv_pending_seq, seq, __ATOMIC_RELEASE);", i_sub)
         self.assertTrue(0 <= i_sub < i_pend, "submit time published before cv_pending_seq")
         self.assertIn("cv_lp_canvas_us", CANVAS)

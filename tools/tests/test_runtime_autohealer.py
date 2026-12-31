@@ -74,10 +74,11 @@ def test_classic_adapt_ini_roundtrip() -> None:
         "safe_path",
         "safe_state_read",
         "sceVideoOutSetFlipRate_hook",
+        "free_idx",
+        "ours_leave",
         "sceVideoOutRegisterBuffers_hook",
     ]
     hooks_text = (ROOT / "classic/source/debug_hooks.h").read_text(encoding="utf-8")
-    launcher_text = (ROOT / "launcher/src/main.c").read_text(encoding="utf-8")
     crash_mod_def = re.search(
         r"typedef struct \{\n    char name\[64\];.*?\} CrashModEntry;\nstatic CrashModEntry g_crash_mods\[256\];\nstatic int g_crash_nmods = 0;",
         hooks_text,
@@ -99,8 +100,6 @@ def test_classic_adapt_ini_roundtrip() -> None:
         + _extract_c_function(hooks_text, "is_third_party_prx_name")
         + "\n\n"
         + _extract_c_function(hooks_text, "crash_resolve_third_party_mod")
-        + "\n\n"
-        + _extract_c_function(launcher_text, "is_tp_prx_name")
         + "\n\n"
         + ah.adapt_fns() + ah.BETA_INI_COMMIT + ah.SIG_NAME + ah.FORCEFG_STUB
         + _extract_c_function(text, "classic_memo_keeps_on_upgrade") + "\n"
@@ -167,6 +166,7 @@ static volatile int g_fg_off = 0;
 static volatile uint32_t g_mem_hibernate_count = 0, g_lp_pauses = 0;
 static volatile int g_adapt_shave2_failed = 0;
 static volatile int g_adapt_early_crashes = 0;
+enum {{ SAFE_M = 1, SAFE_A = 2 }};
 static int g_safe_missed = 0;
 static volatile int g_adapt_audio_fix_off = 0, g_adapt_oom_adapt = 0;
 static int g_af_adapt_overridden = 0;
@@ -176,6 +176,7 @@ static uint64_t us = 0;
 static uint64_t g_scan_lin_lo = 0, g_scan_lin_hi = 0;
 static int g_t_is_neo = 0;
 static int uncap_flip(void) {{ return 0; }}
+#define native_flip_rate() (g_game_flip_rate)
 static int32_t hfr_desired_flip_rate(void) {{ return 0; }}   /* 60 Hz output */
 static size_t neo_tiled_scan_bytes(void) {{ return 0; }}
 static int boot_rotate_prev(const char *a, const char *b) {{ (void)a; (void)b; return 0; }}   /* test_crash_rotate */
@@ -212,6 +213,8 @@ static uint32_t g_bw = 1920, g_bh = 1080, g_pitch = 1920, g_t_dfmt = 10;
 static int g_fmt_supported = 1, g_mbuf_state = 0, g_mbase = 16, g_nmid = 0, g_nbuf = 0;
 static int g_pcopy_avail = 0, g_pcopy_on = 0, g_pcopy_k = 1;
 static uint64_t g_buf[16];
+static uint16_t g_buf_pitch[16];
+static int sceKernelUsleep(unsigned us) {{ (void)us; return 0; }}
 static uint32_t g_prev_idx = 0, g_prev2_idx = 0;
 static void *g_ext_va[8];
 static int g_ext_nm = 0, g_ext_attr_slot = -1, g_game_attr_slot = -1, g_og2_active = 0, g_boot_preset = 0;
@@ -231,6 +234,7 @@ static inline int cusa10249_audio_fix(void) {{
 static void cusa10249_apply_deferred_tail_if_needed(void) {{}}
 static void bw_start(void) {{}}
 static void psp_note(int32_t h, int32_t n, const VoAttr *a) {{ (void)h; (void)n; (void)a; }}
+static int spare_rereg(void) {{ return 1; }} static void spare_reg_end(int *on) {{ (void)on; }}
 static void ups_front_register(int32_t h, int32_t s, void *const **a, int32_t n, const VoAttr **at) {{ (void)h; (void)s; (void)a; (void)n; (void)at; }}   // upscale.h, flag off
 #define vo_register_raw(h, s, a, n, at) HOOK_CONTINUE(sceVideoOutRegisterBuffers, int32_t (*)(int32_t, int32_t, void *const *, int32_t, const VoAttr *), h, s, a, n, at)   // upscale.h, nothing shared: straight on
 #define rm_answer(rc, a) ((void)(rc), (void)(a))
@@ -239,7 +243,7 @@ static const VoAttr *rs_scanout_note(const VoAttr *a, VoAttr *f) {{ (void)f; ret
 static void flush_map_run(void) {{}}
 static void crash_handlers_install(void) {{}}
 static void pyr_cache_invalidate(void) {{}}
-static void vov_set_hdr(int h) {{ (void)h; }}
+static void vov_set_format(uint32_t f) {{ (void)f; }}
 static uint32_t g_cv_scanout_fmt;   /* canvas_10bit (canvas_live.h): set by the RegisterBuffers hook */
 static int fg_res_supported(uint32_t w, uint32_t h) {{ return w >= 960 && h >= 540; }}
 static void shrink_early_mem_to_ex(size_t k, int t) {{ (void)t; if (g_pre_size > k) g_pre_size = k; }}
@@ -487,7 +491,6 @@ int main(void) {{
     if (g_cfg.shave_mode != 2 || g_cfg.reg_mode != 1) return 21;
 
     // Test 9: Third-party PRX name classifier (game_patch.prx, OxagonLite_156.prx vs system/VCFG/game-internal modules)
-    // and 100% parity with launcher's is_tp_prx_name
     if (is_third_party_prx_name("game_patch.prx") != 1) return 22;
     if (is_third_party_prx_name("OxagonLite_156.prx") != 1) return 23;
     if (is_third_party_prx_name("libc.prx") != 0) return 24;
@@ -507,22 +510,6 @@ int main(void) {{
     if (is_third_party_prx_name("libfmod.prx") != 0) return 44;
     if (is_third_party_prx_name("libfmodstudio.prx") != 0) return 45;
     if (is_third_party_prx_name("libAkSoundEngine.prx") != 0) return 46;
-    {{
-        static const char * const parity_names[] = {{
-            "", "eboot.bin", "libc.prx", "libSceFios2.prx", "libkernel.sprx.prx",
-            "vcfg_classic51.prx", "vcfg.prx", "bb_probe.prx", "GoldHEN.prx",
-            "PS4Util.prx", "Il2CppUserAssemblies.prx", "MonoAssembliesPS4.prx",
-            "fullgame.prx", "{OTHER_FG_PRX}", "gs_resident_plugin.prx",
-            "steamnetworkingsockets.prx", "Party.prx", "logiWheel.prx",
-            "EOSSDK-Win64-Shipping.prx", "libfmod.prx", "libfmodstudio.prx",
-            "libAkSoundEngine.prx", "game_patch.prx", "OxagonLite_156.prx", "AFR.prx"
-        }};
-        for (size_t i = 0; i < sizeof(parity_names) / sizeof(parity_names[0]); i++) {{
-            if (is_third_party_prx_name(parity_names[i]) != is_tp_prx_name(parity_names[i]))
-                return 47;
-        }}
-    }}
-
     // Test 10 (Task C: R17 hole in flips=120..719 with alloc_fail=0 after save_adapt_ini(shave_mode=2)):
     // Session 1 saves shave_mode=2, reg_mode=1 on hibernation; Session 2 boots with shave_mode=2 and crashes
     // at flips=478 (in 120..719) with g_dbg_alloc_fail == 0. crash_sig_handler must roll back shave_mode=2 -> 0
@@ -1047,7 +1034,7 @@ import unittest
 
 
 def test_third_party_prx_crash_attribution() -> None:
-    """Verify third-party plugin crash attribution (game_patch.prx, OxagonLite_156.prx) in C, launcher, and triage_logs.py."""
+    """Verify third-party plugin crash attribution (game_patch.prx, OxagonLite_156.prx) in C and triage_logs.py."""
     import triage_logs as tl
 
     hooks_text = (ROOT / "classic/source/debug_hooks.h").read_text(encoding="utf-8")
@@ -1056,13 +1043,9 @@ def test_third_party_prx_crash_attribution() -> None:
     assert "THIRD_PARTY_PRX_FAULT" in hooks_text, "THIRD_PARTY_PRX_FAULT missing in classic/source/debug_hooks.h"
 
     plugin_fn = _extract_c_function(hooks_text, "is_third_party_prx_name")
-    launcher_fn = _extract_c_function(launcher_text, "is_tp_prx_name")
-    plugin_body = plugin_fn[plugin_fn.index("{") :]
-    launcher_body = launcher_fn[launcher_fn.index("{") :]
-    assert plugin_body == launcher_body, (
-        f"Mismatch between plugin is_third_party_prx_name and launcher is_tp_prx_name:\n"
-        f"--- plugin ---\n{plugin_body}\n--- launcher ---\n{launcher_body}"
-    )
+    assert "other_fg_prx(name)" in plugin_fn, "another FG plugin is named by its own line (debug_hooks.h other_fg), not as a fault"
+    # the app goes by the plugin's mark alone since 05 CHECK-UP (it had a copy of the list and searched the report for names)
+    assert '"THIRD_PARTY_PRX_FAULT: module=\'"' in launcher_text
 
     crash_sample = """plugin_load enter: title=CUSA07408 (family=CUSA07408) version=2.33 engine=classic neo=1 dm=0x150a00000
 === CRASH SIGSEGV (sig=11 code=2) at 7.515s | flips=4 vo_flips=4 in_submit=0 alloc_fail=0 shave=0 tight=0 | tid=101655 'eboot.bin' ===

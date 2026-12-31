@@ -34,6 +34,7 @@
 #include "../../overlay/other_fg.h"
 #include "../../overlay/title_families.h"
 #include "../../overlay/vo_mode_hfr.h"
+#include "../../overlay/ps4_stat.h"
 #include <GoldHEN.h>
 #define STB_IMAGE_IMPLEMENTATION
 #define STBI_ONLY_PNG
@@ -150,9 +151,9 @@ static const Supported *sup_for_title(const char *id)
     return NULL;
 }
 #define MAPMAX 2048  // plugins.ini sections we manage: the verified table + regional aliases + every game in the list (App.games)
-#define ENGFILE CFGDIR "/vcfg_engines.ini"   // the player's engine choice per game: CUSAxxxxx=<SEL_*>, AUTO not written
+#define ENGFILE CFGDIR "/vcfg_engines.ini"   // CUSAxxxxx=1: a title of the first engine that stays on the classic file (SEL_CLASSIC). Until 2.38 a choice for every game
 #define FGPFILE CFGDIR "/vcfg_fgpaths.ini"   // the player's FG path per game: CUSAxxxxx=<FGS_*>, FGS_GLOBAL not written
-#define BUFFILE CFGDIR "/vcfg_buffers.ini"   // the player's buffer mode choice per game: CUSAxxxxx=<BUF_*>, AUTO not written
+#define BUFFILE CFGDIR "/vcfg_buffers.ini"   // a buffer mode per game, until 2.38 (old_recipes)
 static const char *prx_of(int engine)
 {
     if (engine == ENGINE_NEW) return k_files[0];
@@ -215,6 +216,16 @@ static int replace_with(const char *tmp, const char *path)   // the old file sta
     if (!rename(tmp, path)) return 0;
     if ((errno == EEXIST || errno == EACCES) && !remove(path) && !rename(tmp, path)) return 0;
     remove(tmp); return -1;
+}
+// Time (seconds) and size of a file. Only through ps4_stat.h: the kernel does not fill the toolchain's struct stat, whose st_mtime reads as 0 on
+// the console and whose st_size counts blocks.
+static int file_stat(const char *path, int64_t *mtime, size_t *size)
+{
+    Ps4Stat st;
+    if (ps4_stat(path, &st) != 0) return -1;
+    if (mtime) *mtime = st.st_mtim.tv_sec;
+    if (size) *size = st.st_size > 0 ? (size_t)st.st_size : 0u;
+    return 0;
 }
 static int g_write_failed;   // save_settings: say so instead of "SAVED"
 // Never leaves a half-written file (full drive, power cut): a temporary file, synced, then renamed. Unchanged = untouched.
@@ -540,24 +551,6 @@ static size_t keep_rest_append(char *buf, size_t cap, const char *old)
     }
     return n;
 }
-// The app's two profile resets (05 DEV AUTO, the advisor's AUTO profile) take only the pipeline keys out of
-// config-<TITLE>.ini; everything set in the game's menu stays.
-static size_t drop_pipeline_keys(char *text)
-{
-    static const char *const k_pipe[] = { "manual_mode", "two_buffer", "present_copy", "shave_mode", "reg_mode", "pace_order", "post_mid", "tile_idx", "mode" };
-    char *w = text;
-    for (char *p = text; *p; ) {
-        char *e = p; while (*e && *e != '\n') e++;
-        if (*e) e++;
-        char k[32]; const char *v; int drop = 0;
-        if (ini_line_key(p, e, k, sizeof(k), &v))
-            for (size_t i = 0; i < sizeof(k_pipe) / sizeof(k_pipe[0]); i++) if (!strcmp(k, k_pipe[i])) drop = 1;
-        if (!drop) { memmove(w, p, (size_t)(e - p)); w += e - p; }
-        p = e;
-    }
-    *w = 0;
-    return (size_t)(w - text);
-}
 static void drop_opt_keys(char *text, unsigned changed)
 {
     char *w = text;
@@ -606,397 +599,24 @@ static int fg_path_next(int v) { return (v == 0) ? 1 : (v == 1) ? 2 : 0; }
 /* end pro try core */
 // FPS lock: the most frames the game makes itself (the plugin's pace_policy.h, the same steps and default). 60 comes first
 // (index 0 = default everywhere here), so the row counts up from 20 and goes round as the other rows do.
-#define DEV_LOCKS 9
-static const int k_dev_locks[DEV_LOCKS] = { 60, 20, 25, 30, 35, 40, 45, 50, 55 };
-static const int k_dev_tiles[7] = { -1, 10, 14, 13, 9, 12, 11 };
+// 120 is the last one: as fast as the display, at 100 / 120 Hz only.
+#define DEV_LOCKS 10
+static const int k_dev_locks[DEV_LOCKS] = { 60, 20, 25, 30, 35, 40, 45, 50, 55, 120 };
 // The lock a config file means (parse_ini_file_ex of the plugin): before the key lock_rule 0 was "unlocked" and 30 the default that
 // every saved file carried, chosen or not.
 static int lock_from_ini(const char *t)
 {
     int v = ini_int(t, "fps_lock", 60);
+    if (v == 120) return v;
     if (v <= 0 || v > 60 || (v == 30 && !ini_int(t, "lock_rule", 0))) return 60;
     return v < 20 ? 20 : v;
 }
 static int lock_to_dev(int lk)   // a value between two steps: the next one
 {
     int i = (lk + 4) / 5 - 3;
-    return i >= 1 && i < DEV_LOCKS ? i : 0;
+    return lk == 120 ? LOCK_FREE : i >= 1 && i < LOCK_FREE ? i : 0;
 }
-static int tile_to_dev(int ti)
-{
-    for (int i = 1; i < 7; i++) if (k_dev_tiles[i] == ti) return i;
-    return 0;
-}
-static int kv_uint_after(const char *s, const char *key, unsigned def)
-{
-    const char *p = strstr(s, key);
-    if (!p) return (int)def;
-    return atoi(p + strlen(key));
-}
-// Regime readings of the trace. The plugin writes one window line every 2-3 s; the first ones (7 s) are still the warm-up,
-// so the Advisor reads the last TR_WIN windows of each line, from the "last lines" part of the trace when there is one,
-// and takes their median. Values are fixed point x100 ("8.19" -> 819).
-#define TR_WIN 16
-static int x100_at(const char *p)
-{
-    while (*p == ' ') p++;
-    int v = 0, frac = 0, nf = 0;
-    while (*p >= '0' && *p <= '9') { v = v * 10 + (*p - '0'); p++; if (v > 1000000) break; }
-    if (*p == '.') { p++; while (*p >= '0' && *p <= '9' && nf < 2) { frac = frac * 10 + (*p - '0'); nf++; p++; } }
-    if (nf == 1) frac *= 10;
-    return v * 100 + frac;
-}
-// Value after key inside the line that starts at ln (up to its newline); -1 when the key is not on that line.
-static int line_x100(const char *ln, const char *key)
-{
-    const char *e = strchr(ln, '\n');
-    const char *p = strstr(ln, key);
-    if (!p || (e && p > e)) return -1;
-    return x100_at(p + strlen(key));
-}
-static int median_x100(const int *v, int n)
-{
-    if (n <= 0) return -1;
-    int s[TR_WIN];
-    for (int i = 0; i < n; i++) {
-        int x = v[i], j = i;
-        while (j > 0 && s[j - 1] > x) { s[j] = s[j - 1]; j--; }
-        s[j] = x;
-    }
-    return (n & 1) ? s[n / 2] : (s[n / 2 - 1] + s[n / 2]) / 2;
-}
-typedef struct {
-    int n_gpu, ours, fence;              // "GPU time of our passes: ... = X ms (+ fence wait F)"
-    int n_split, warp, rcas, pcopy;      // "PASSES split ms: warp8 W rcas8+osd R pcopy8 P"
-    int n_stat, fps, drops;              // "STAT gnm: F flips/s, max dt D ms": windows with a real frame held a refresh too long
-    int n_cad, pace_to, missed, hz;      // CADENCE: pace timeouts, missed (median), refresh
-} TraceRegime;
-static void trace_regime(const char *ts, TraceRegime *r)
-{
-    memset(r, 0, sizeof(*r));
-    r->ours = r->fence = r->warp = r->rcas = r->pcopy = r->fps = r->pace_to = r->missed = r->hz = -1;
-    if (!ts) return;
-    const char *base = strstr(ts, "---- last lines");
-    if (!base) base = ts;
-    int ours[TR_WIN], fence[TR_WIN], warp[TR_WIN], rcas[TR_WIN], pcopy[TR_WIN], fps[TR_WIN], dt[TR_WIN], pto[TR_WIN], mis[TR_WIN], hz[TR_WIN];
-    int ng = 0, ns = 0, nst = 0, nc = 0;
-    for (const char *p = base; (p = strstr(p, "GPU time of our passes:")) != NULL; p++) {
-        const char *eq = strstr(p, " = ");
-        const char *e = strchr(p, '\n');
-        int f = line_x100(p, "fence wait ");
-        if (!eq || (e && eq > e) || f < 0) continue;
-        ours[ng % TR_WIN] = x100_at(eq + 3); fence[ng % TR_WIN] = f; ng++;
-    }
-    for (const char *p = base; (p = strstr(p, "PASSES split ms:")) != NULL; p++) {
-        int w = line_x100(p, "warp8 "), rc = line_x100(p, "rcas8+osd "), pc = line_x100(p, "pcopy8 ");
-        if (w < 0 || rc < 0 || pc < 0) continue;
-        warp[ns % TR_WIN] = w; rcas[ns % TR_WIN] = rc; pcopy[ns % TR_WIN] = pc; ns++;
-    }
-    for (const char *p = base; (p = strstr(p, "STAT gnm:")) != NULL; p++) {
-        int f = line_x100(p, "STAT gnm:"), d = line_x100(p, "max dt ");
-        if (f < 0 || d < 0) continue;
-        fps[nst % TR_WIN] = f; dt[nst % TR_WIN] = d; nst++;
-    }
-    for (const char *p = base; (p = strstr(p, "CADENCE (")) != NULL; p++) {
-        int t = line_x100(p, "pace timeouts "), m = line_x100(p, "missed "), h = line_x100(p, "refresh ");
-        if (t < 0 || m < 0) continue;
-        pto[nc % TR_WIN] = t / 100; mis[nc % TR_WIN] = m / 100; hz[nc % TR_WIN] = h; nc++;
-    }
-    r->n_gpu = ng < TR_WIN ? ng : TR_WIN;
-    r->n_split = ns < TR_WIN ? ns : TR_WIN;
-    r->n_stat = nst < TR_WIN ? nst : TR_WIN;
-    r->n_cad = nc < TR_WIN ? nc : TR_WIN;
-    r->ours = median_x100(ours, r->n_gpu); r->fence = median_x100(fence, r->n_gpu);
-    r->warp = median_x100(warp, r->n_split); r->rcas = median_x100(rcas, r->n_split); r->pcopy = median_x100(pcopy, r->n_split);
-    r->fps = median_x100(fps, r->n_stat);
-    r->pace_to = median_x100(pto, r->n_cad); r->missed = median_x100(mis, r->n_cad); r->hz = median_x100(hz, r->n_cad);
-    if (r->hz < 2000) r->hz = 5994;
-    // A real frame held one refresh or more past its slot: 2 refreshes at 25+ fps, 3 below (x100 ms = 100000 * n / hz).
-    int nvb = r->fps >= 2500 ? 2 : 3;
-    int lim = (int)((100000LL * 100 * nvb + 50000LL * 100) / r->hz);   // n + 0.5 refreshes, x100 ms
-    for (int i = 0; i < r->n_stat; i++) if (dt[i] > lim) r->drops++;
-}
-static void add_tail_lines(DevCfg *d, const char *src)
-{
-    if (!src || !*src) return;
-    const char *lines[64];
-    int lens[64];
-    int cnt = 0;
-    const char *p = src;
-    while (*p) {
-        while (*p == '\r' || *p == '\n' || *p == ' ') p++;
-        if (!*p) break;
-        const char *e = p;
-        while (*e && *e != '\r' && *e != '\n') e++;
-        if (e - p >= 4) {
-            if (cnt == 64) {   // ring: keep the LAST 64 lines, the tail is what matters
-                memmove(lines, lines + 1, 63 * sizeof(lines[0]));
-                memmove(lens, lens + 1, 63 * sizeof(lens[0]));
-                cnt = 63;
-            }
-            lines[cnt] = p;
-            lens[cnt] = (int)(e - p);
-            cnt++;
-        }
-        p = e;
-    }
-    int start = cnt > 4 ? cnt - 4 : 0;
-    for (int i = start; i < cnt && d->n_tail < 4; i++) {
-        int l = lens[i] < 78 ? lens[i] : 78;
-        memcpy(d->log_tail[d->n_tail], lines[i], (size_t)l);
-        d->log_tail[d->n_tail][l] = 0;
-        d->n_tail++;
-    }
-}
-static int count_substr(const char *s, const char *needle)
-{
-    if (!s || !needle || !needle[0]) return 0;
-    int c = 0;
-    size_t l = strlen(needle);
-    const char *p = s;
-    while ((p = strstr(p, needle)) != NULL) { c++; p += l; }
-    return c;
-}
-static int last_reg_buf_num(const char *s)
-{
-    if (!s) return 0;
-    int last = 0;
-    const char *p = s;
-    while ((p = strstr(p, "num=")) != NULL) {
-        p += 4;
-        int v = atoi(p);
-        if (v > 0) last = v;
-    }
-    return last;
-}
-static const char *rec_shave_label(int m)
-{
-    return m == 2 ? "LATE (F120)" : (m == 1 ? "VALVE ONLY" : "EARLIEST");
-}
-static const char *rec_reg_label(int m, int long_form)
-{
-    return m == 2 ? (long_form ? "DEFERRED (F120)" : "DEFER REG") : (m == 1 ? "TOP GROUP" : "ALL BUFFERS");
-}
-static int is_tp_prx_name(const char *name)
-{
-    if (!name || !name[0]) return 0;
-    if (!strstr(name, ".prx")) return 0;
-    if (!strncmp(name, "libSce", 6) || !strncmp(name, "libkernel", 9) ||
-        !strcmp(name, "libc.prx") || !strncmp(name, "vcfg", 4) ||
-        !strncmp(name, "bb_probe", 8) || !strncmp(name, "GoldHEN", 7) ||
-        !strcmp(name, "eboot.bin") || !strcmp(name, "PS4Util.prx") ||
-        !strcmp(name, "Il2CppUserAssemblies.prx") || !strcmp(name, "MonoAssembliesPS4.prx") ||
-        !strcmp(name, "fullgame.prx") || other_fg_prx(name) ||
-        !strcmp(name, "gs_resident_plugin.prx") || !strcmp(name, "steamnetworkingsockets.prx") ||
-        !strcmp(name, "Party.prx") || !strcmp(name, "logiWheel.prx") ||
-        !strncmp(name, "EOSSDK", 6) || !strncmp(name, "libfmod", 7) || !strncmp(name, "libAk", 5))
-        return 0;
-    return 1;
-}
-static int extract_third_party_prx(const char *cs, char *out, size_t cap)
-{
-    out[0] = 0;
-    if (!cs || !*cs || cap < 2) return 0;
-    const char *m = strstr(cs, "THIRD_PARTY_PRX_FAULT:");
-    if (m) {
-        const char *q = strstr(m, "module='");
-        if (q) {
-            q += 8;
-            size_t i = 0;
-            while (q[i] && q[i] != '\'' && q[i] != '\r' && q[i] != '\n' && i + 1 < cap) {
-                out[i] = q[i];
-                i++;
-            }
-            out[i] = 0;
-            if (out[0] && strcmp(out, "unknown") != 0) return 1;
-            out[0] = 0;
-        }
-    }
-    const char *limit = strstr(cs, "LOADED MODULES");
-    const char *p = cs;
-    while ((p = strstr(p, ".prx")) != NULL) {
-        if (limit && p >= limit) break;
-        const char *end = p + 4;
-        if (*end == '+') {
-            const char *beg = p;
-            while (beg > cs) {
-                char c = beg[-1];
-                if ((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_' || c == '-' || c == '.')
-                    beg--;
-                else
-                    break;
-            }
-            size_t len = (size_t)(end - beg);
-            if (len > 4 && len < cap) {
-                char cand[64];
-                if (len < sizeof(cand)) {
-                    memcpy(cand, beg, len);
-                    cand[len] = 0;
-                    if (is_tp_prx_name(cand)) {
-                        snprintf(out, cap, "%s", cand);
-                        return 1;
-                    }
-                }
-            }
-        }
-        p = end;
-    }
-    if (m) {
-        snprintf(out, cap, "3rd-party.prx");
-        return 1;
-    }
-    return 0;
-}
-// Find key in t; for "inert" / "inert:", ignore matches on "options effective:" lines unless framegen itself is inert.
-// ---- advisor: the plugin's frame-120 verdict (2.37+) ----
-// Since 2.37 the plugin decides at frame 120 what this start can do and says so in one boot-log line:
-//   LADDER step N (tag): why | DM free ...
-// The advisor reads the LAST such line and tells the player what it means and what to do, in his terms. What the open
-// beta 14 logs showed people actually meet (2026-11-18, 21 sessions): PS4 Pro and 720p / HDR titles handed to the
-// classic engine, titles short of display memory that need a second start, titles already at 60 fps. None of these is
-// a fault to repair with a DEV profile, so no profile is recommended (rec_manual 0). 1 = a verdict was explained.
-static const char *advisor_last(const char *s, const char *key)
-{
-    const char *last = NULL;
-    for (const char *p = s ? strstr(s, key) : NULL; p; p = strstr(p + 1, key)) last = p;
-    return last;
-}
-static int advisor_ladder(DevCfg *d, const char *id, const char *bs, const char *ts, int ts_prev)
-{
-    // the verdict is written at frame 120, often after the boot log has stopped: the trace file is searched first,
-    // but only the current start's trace (ts_prev: ts is the previous start's .prev fallback, another boot than bs)
-    const char *l = ts_prev ? NULL : advisor_last(ts, "LADDER step ");
-    if (!l) l = advisor_last(bs, "LADDER step ");
-    if (!l) return 0;
-    char line[400];
-    size_t n = 0;
-    while (l[n] && l[n] != '\n' && n + 1 < sizeof(line)) { line[n] = l[n]; n++; }
-    line[n] = 0;
-    int step = line[12] >= '0' && line[12] <= '9' ? line[12] - '0' : -1; // NOLINT(clang-analyzer-core.UndefinedBinaryOperatorResult): false positive: line[12] is set by the length check above
-    const char *tag = strchr(line, '(');
-    if (step < 0 || !tag) return 0;
-    tag++;
-    int is = 0;
-#define TAG(t) (strncmp(tag, t ")", sizeof(t)) == 0)
-    d->rec_manual = 0;
-    if (TAG("scan_only") && strstr(line, "(PRO ")) {
-        // PROTRY: the plugin's PS4 Pro check (classic/source/prodiag.h pro_gate_tag); the same reasons as on screen
-        // PROPATH: these come from FG PATH NEW (AUTO takes classic 2.36 instead) or from the classic strike
-        int cls = strstr(line, "PRO CLASSIC STRIKE") != NULL, strike = strstr(line, "PRO TRY STRIKE") != NULL;
-        int res = strstr(line, "PRO RES") != NULL, hdr = strstr(line, "HDR") != NULL;
-        d->diag_kind = DIAG_INERT;
-        snprintf(d->diag_cause, sizeof(d->diag_cause), "%s", cls ? "PS4 PRO: CLASSIC 2.36 FAILED HERE BEFORE" :
-                 strike ? "PS4 PRO NEW MODE PAUSED: THE LAST TRY ENDED EARLY" : res ? "PS4 PRO: THE GAME FRAME IS ABOVE 1080P" :
-                 hdr ? "PS4 PRO: THE GAME FRAME IS HDR" : "PS4 PRO: THIS FRAME FORMAT IS NOT SUPPORTED");
-        snprintf(d->diag_stage, sizeof(d->diag_stage), "THE GAME RUNS WITHOUT IT");
-        snprintf(d->diag_advice, sizeof(d->diag_advice), "%s", (cls || strike) ? "RESET: 06 BETA, R2 (FG PATH)" :
-                 "FG PATH AUTO USES CLASSIC 2.36 HERE");
-        snprintf(d->diag_detail, sizeof(d->diag_detail),
-                 "On PS4 Pro the new mode (experimental) takes 1920x1080 SDR game frames only. %s",
-                 cls ? "Classic 2.36 crashed or showed broken frames on this game, so frame generation is off." :
-                 strike ? "The last try of this game ended before 20 s of generated frames, so it is paused." :
-                 "FG PATH AUTO falls back to classic 2.36 by itself.");
-        snprintf(d->step1, sizeof(d->step1), "%s", (cls || strike) ? "1. 06 BETA: press R2 (any change resets paused games)." :
-                 "1. 06 BETA: R2 until FG PATH: AUTO.");
-        snprintf(d->step2, sizeof(d->step2), "2. Press SQUARE to start %s again.", id);
-        snprintf(d->step3, sizeof(d->step3), "3. A problem? Send the logs (06 BETA).");
-        is = 1;
-    } else if ((TAG("scan_only") && strstr(line, "LOWMEM")) ||
-               (TAG("classic_refused") && (strstr(line, "DISPLAY MEM") || strstr(line, "NO MBUF")))) {
-        // classic_refused on display memory (NO MBUF): classic already ran from plugin_load, so no retry is offered
-        // the plugin says in this very line whether a second start will try again (classic/source/main.c ladder:
-        // "...; the player is told a restart retries FG" - the memo is on the disk and the reserve is allowed)
-        // (the first wording, "is told to restart the game", was written by test builds of 2026-11-18 only)
-        int retry = strstr(line, "restart retries FG") != NULL || strstr(line, "told to restart the game") != NULL;
-        d->diag_kind = DIAG_INERT;
-        if (retry) {
-            snprintf(d->diag_cause, sizeof(d->diag_cause), "NOT ENOUGH DISPLAY MEMORY ON THE FIRST START");
-            snprintf(d->diag_stage, sizeof(d->diag_stage), "THE NEXT START RESERVES IT EARLIER");
-            snprintf(d->diag_advice, sizeof(d->diag_advice), "CLOSE THE GAME AND START IT AGAIN");
-            snprintf(d->diag_detail, sizeof(d->diag_detail),
-                     "%s took all memory before frame generation could get its display buffers. VCFG noted it: the next start reserves them first and tries again. No profile change is needed.", id);
-            snprintf(d->step1, sizeof(d->step1), "1. Close %s completely.", id);
-            snprintf(d->step2, sizeof(d->step2), "2. Press SQUARE to start it again.");
-            snprintf(d->step3, sizeof(d->step3), "3. Still off after that? Send the logs (06 BETA).");
-        } else {
-            snprintf(d->diag_cause, sizeof(d->diag_cause), "NOT ENOUGH MEMORY FOR FRAME GENERATION");
-            snprintf(d->diag_stage, sizeof(d->diag_stage), "THE GAME RUNS WITHOUT IT");
-            snprintf(d->diag_advice, sizeof(d->diag_advice), "NOTHING TO CHANGE: SEND THE LOGS (06 BETA)");
-            snprintf(d->diag_detail, sizeof(d->diag_detail),
-                     "%s leaves too little memory for frame generation and a second start would not change that. The game runs normally without it.", id);
-            snprintf(d->step1, sizeof(d->step1), "1. Nothing to set: the game is not harmed.");
-            snprintf(d->step2, sizeof(d->step2), "2. Send the logs from 06 BETA so it can be fixed.");
-            snprintf(d->step3, sizeof(d->step3), "3. Press SQUARE to play.");
-        }
-        is = 1;
-    } else if (TAG("classic_236") && strstr(line, "[fg_path CLASSIC honoured]")) {
-        // ENGSEL: the player chose CLASSIC 2.36 on 06 BETA (classic/source/main.c ladder: "[fg_path CLASSIC honoured]")
-        d->diag_kind = DIAG_OK;
-        snprintf(d->diag_cause, sizeof(d->diag_cause), "YOUR CHOICE: CLASSIC 2.36 (06 BETA, R2)");
-        snprintf(d->diag_stage, sizeof(d->diag_stage), "CLASSIC FRAME GENERATION ACTIVE");
-        snprintf(d->diag_advice, sizeof(d->diag_advice), "NOTHING TO CHANGE");
-        snprintf(d->diag_detail, sizeof(d->diag_detail),
-                 "%s runs the classic 2.36 frame generation because FG PATH is CLASSIC 2.36 on 06 BETA. R2 there returns to AUTO.", id);
-        snprintf(d->step1, sizeof(d->step1), "1. Nothing to set.");
-        snprintf(d->step2, sizeof(d->step2), "2. Press SQUARE to play.");
-        snprintf(d->step3, sizeof(d->step3), "3. A problem in the game? Send the logs (06 BETA).");
-        is = 1;
-    } else if ((TAG("classic_memo") || TAG("classic_236")) && !strstr(line, "HDR") && !strstr(line, "PQ")) {
-        const char *why = strstr(line, "NEO") ? "PS4 PRO" : strstr(line, "RES") ? "THIS RESOLUTION" :
-                          strstr(line, "LOWMEM") ? "LOW MEMORY" : "THIS GAME";
-        int now = TAG("classic_236");
-        d->diag_kind = now ? DIAG_OK : DIAG_INERT;
-        snprintf(d->diag_cause, sizeof(d->diag_cause), "%s: THE CLASSIC ENGINE IS USED", why);
-        snprintf(d->diag_stage, sizeof(d->diag_stage), now ? "CLASSIC FRAME GENERATION ACTIVE" : "ACTIVE FROM THE NEXT START");
-        snprintf(d->diag_advice, sizeof(d->diag_advice), now ? "NOTHING TO CHANGE" : "CLOSE THE GAME AND START IT AGAIN");
-        snprintf(d->diag_detail, sizeof(d->diag_detail),
-                 "The new engine does not cover %s yet, so %s uses the classic 2.36 frame generation instead. This is expected, not a fault.",
-                 strstr(line, "NEO") ? "PS4 Pro output" : strstr(line, "RES") ? "this output resolution" : "this case", id);
-        snprintf(d->step1, sizeof(d->step1), now ? "1. Nothing to set." : "1. Close %s completely.", id);
-        snprintf(d->step2, sizeof(d->step2), now ? "2. Press SQUARE to play." : "2. Press SQUARE to start it again.");
-        snprintf(d->step3, sizeof(d->step3), "3. A problem in the game? Send the logs (06 BETA).");
-        is = 1;
-    } else if (TAG("flip_count")) {
-        // the plugin keeps generated frames out of this game (classic/source/flip_args.h); the same reason as on screen
-        d->diag_kind = DIAG_INERT;
-        snprintf(d->diag_cause, sizeof(d->diag_cause), "FRAME GENERATION WOULD CRASH THIS GAME");
-        snprintf(d->diag_stage, sizeof(d->diag_stage), "THE GAME RUNS WITHOUT IT");
-        snprintf(d->diag_advice, sizeof(d->diag_advice), "NOTHING TO CHANGE: WAIT FOR AN UPDATE");
-        snprintf(d->diag_detail, sizeof(d->diag_detail),
-                 "%s counts its own frames and runs out of memory when frames are added, so VCFG keeps frame generation off here. The menu, the counter, 120 Hz and the FPS lock work.", id);
-        snprintf(d->step1, sizeof(d->step1), "1. Nothing to set: no option changes this.");
-        snprintf(d->step2, sizeof(d->step2), "2. A later version of VCFG may switch it on.");
-        snprintf(d->step3, sizeof(d->step3), "3. Press SQUARE to play.");
-        is = 1;
-    } else if (TAG("native_60fps")) {
-        d->diag_kind = DIAG_OK;
-        snprintf(d->diag_cause, sizeof(d->diag_cause), "THE GAME ALREADY RUNS AT 60 FPS");
-        snprintf(d->diag_stage, sizeof(d->diag_stage), "60 HZ BYPASS (SET 100/120 HZ FOR FG)");
-        snprintf(d->diag_advice, sizeof(d->diag_advice), "SET OUTPUT HZ TO 100/120 FOR 2X FG");
-        snprintf(d->diag_detail, sizeof(d->diag_detail),
-                 "%s renders 60 FPS natively. At 60 Hz output VCFG stays out of the way; set Target Hz to 100 or 120 to enable 60 -> 100/120 FPS (x2) frame generation.", id);
-        snprintf(d->step1, sizeof(d->step1), "1. Keep 60 Hz for native 60 FPS.");
-        snprintf(d->step2, sizeof(d->step2), "2. Or select 100/120 Hz for x2 frame gen.");
-        snprintf(d->step3, sizeof(d->step3), "3. Not really 60 FPS? Send the logs (06 BETA).");
-        is = 1;
-    } else if (step >= 1 && step <= 3) {
-        int gv = (bs && strstr(bs, "FOUND vectors")) || (ts && strstr(ts, "FOUND vectors"));
-        d->diag_kind = DIAG_OK;
-        snprintf(d->diag_cause, sizeof(d->diag_cause), "FRAME GENERATION RAN (NEW ENGINE)");
-        snprintf(d->diag_stage, sizeof(d->diag_stage), gv ? "USING THE GAME'S OWN MOTION VECTORS" : "USING ITS OWN MOTION ESTIMATE");
-        snprintf(d->diag_advice, sizeof(d->diag_advice), "NOTHING TO CHANGE");
-        snprintf(d->diag_detail, sizeof(d->diag_detail),
-                 gv ? "Last session of %s ran 60 Hz frame generation on the game's motion vectors: the best case."
-                    : "Last session of %s ran 60 Hz frame generation. The game's motion vectors were not found (yet), so VCFG estimated motion itself.", id);
-        snprintf(d->step1, sizeof(d->step1), "1. Nothing to set.");
-        snprintf(d->step2, sizeof(d->step2), "2. Press SQUARE to play.");
-        snprintf(d->step3, sizeof(d->step3), "3. Picture problems? Send the logs (06 BETA).");
-        is = 1;
-    }
-#undef TAG
-    return is;
-}
-// ---- end advisor: the plugin's frame-120 verdict ----
+// Finds key in t; for "inert" / "inert:", ignores matches on "options effective:" lines unless framegen itself is inert.
 static const char *strstr_trace_key(const char *t, const char *key)
 {
     if (!t || !key || !*key) return NULL;
@@ -1019,11 +639,12 @@ static const char *strstr_trace_key(const char *t, const char *key)
     return NULL;
 }
 static void crash_plugin_version(const unsigned char *b, size_t n, char *out, size_t cap);
+static void addlog(App *a, const char *msg);
 // Installed plugin version ("" = unknown). Set at startup and by the update check; not the launcher version.
 static char g_plugin_ver[32];
-static long file_mtime(const char *p) { struct stat st; return stat(p, &st) == 0 ? (long)st.st_mtime : 0; }
+static int64_t file_mtime(const char *p) { int64_t t = 0; return file_stat(p, &t, NULL) == 0 ? t : 0; }
 // Files that hold what works in a game as well as what the plugin has given up there. 1 = given up; path = the file.
-//   rmode-, uncap-, pad-: "none 1", or for rmode- the size chosen now is refused. One line per version of the game, the running one first: what an older version did not take says nothing
+//   rmode-, uncap-, pad-: "none 1", or for rmode- the size chosen now is refused, or two crashes have stopped the search. One line per version of the game, the running one first: what an older version did not take says nothing
 //   adapt-: what makes the game start, or FG off after failed starts;  memstrike-, betaexp-: parts of the plugin that are off after crashes
 static const char *const k_note[] = { "rmode-%s.txt", "uncap-%s.txt", "pad-%s.txt", "adapt-%s.ini", "memstrike-%s.ini", "betaexp-%s.ini" };
 enum { NOTE_ADAPT = 3, NOTE_N = 6 };
@@ -1047,6 +668,31 @@ static int size_refused(const char *rec, const char *id)
     }
     return 0;
 }
+// rmode-: "crashed 2" = that many starts crashed while sizes were tested, so the plugin tests no more (render_mode.h RM_MAX_CRASHED).
+static int size_crashes(const char *rec) { const char *p = strstr(rec, " crashed "); return p ? atoi(p + 9) : 0; }
+// RETRY while that search is not over (no size proven in the scene, or stopped by crashes): the plugin goes on with the next place and still
+// knows what has crashed. report = the last crash report is the .prev one from now on, and the plugin has not seen it yet. 1 = the record stays.
+static int size_ask_again(const char *id, const char *path, int report)
+{
+    char first[400];
+    size_t n = 0;
+    char *b = (char *)read_all(path, &n);
+    if (!b) return 0;
+    const size_t l = strcspn(b, "\r\n");
+    snprintf(first, sizeof(first), "%.*s", (int)l, b);
+    const char *ok = strstr(first, " ok ");
+    char *c = strstr(first, " crashed ");
+    int keep = l < sizeof(first) && ok && strstr(first, " end") && !strstr(first, " none 1 ") && !size_refused(first, id) && (c || !(atoi(ok + 4) & 1));
+    if (c) { const char *e = c + 9 + strspn(c + 9, "0123456789"); memmove(c, e, strlen(e) + 1); }
+    char *t = keep ? malloc(n + 8) : NULL;
+    if (t) {
+        snprintf(t, n + 8, "%s%s%s", first, report ? " retry" : "", b + l);
+        keep = write_all(path, t, strlen(t)) == 0;
+    } else keep = 0;
+    free(t);
+    free(b);
+    return keep;
+}
 static int note_gave_up(int i, const char *id, char *path, size_t cap)
 {
     char fmt[64]; size_t n = 0;
@@ -1055,579 +701,326 @@ static int note_gave_up(int i, const char *id, char *path, size_t cap)
     char *b = (char *)read_all(path, &n);
     if (!b) return 0;
     if (i < NOTE_ADAPT) b[strcspn(b, "\n")] = 0;
-    int bad = i < NOTE_ADAPT ? strstr(b, " none 1 ") != NULL || (!i && size_refused(b, id)) : i == NOTE_ADAPT ? ini_int(b, "framegen", 1) == 0 || ini_int(b, "oom_fg_off", 0) > 0
+    int bad = i < NOTE_ADAPT ? strstr(b, " none 1 ") != NULL || (!i && (size_refused(b, id) || size_crashes(b) >= 2)) : i == NOTE_ADAPT ? ini_int(b, "framegen", 1) == 0 || ini_int(b, "oom_fg_off", 0) > 0
               : strstr(b, "_off = 1") != NULL || ini_int(b, "off", 0) > 0;
     free(b);
     return bad;
 }
-// A failure memo the plugin keeps for a game: strikes, a no-pool mark, a state file that still says "failed", or an
-// adapt file that switched FG off after failed starts.
-static int game_fail_memo(const char *id)
+#define VCFG_STR2(x) #x
+#define VCFG_STR(x) VCFG_STR2(x)
+#ifdef VCFG_VER
+#define VCFG_VERSION VCFG_STR(VCFG_VER)   // build_pkg.ps1 passes -DVCFG_VER=<version>
+#else
+#define VCFG_VERSION "dev"
+#endif
+// The last crash report says that the game stopped under a hold of the plugin: 1 for its pairs, 2 for the FPS lock (classic/source/submit_hold.h reads this place
+// at every start, in the present report or, without one, in the one before). forget: the next start may hold it again; the report itself says so.
+static int crash_hold(const char *id, int forget)
 {
-    static const char *const k_strike[] = { "early", "late60", "camvec", "pro_try", "pro_cls" };
-    char path[112];
-    for (size_t i = 0; i < sizeof(k_strike) / sizeof(k_strike[0]); i++) {
-        snprintf(path, sizeof(path), CFGDIR "/%s-%s.strike", k_strike[i], id);
-        if (file_exists(path)) return 1;
+    static const char *const f[2] = { CFGDIR "/crash-%s.txt", CFGDIR "/crash-%s.prev.txt" };
+    static const char key[] = " | stopped under a hold of ours: ";
+    char ver[64];
+    snprintf(ver, sizeof(ver), "BUILD: version=%s ", g_plugin_ver[0] ? g_plugin_ver : VCFG_VERSION);   // the plugins may be newer than the app (update over the air)
+    for (int i = 0; i < 2; i++) {
+        char path[128];
+        size_t n = 0;
+        snprintf(path, sizeof(path), f[i], id);
+        char *b = (char *)read_all(path, &n), *k = b ? strstr(b, key) : NULL;
+        if (!b) continue;
+        const int was = k && strstr(b, ver) && (k[sizeof(key) - 1] == '1' || k[sizeof(key) - 1] == '2') ? k[sizeof(key) - 1] - '0' : 0;   // a report of another version says nothing
+        if (was && forget) { k[sizeof(key) - 1] = '0'; write_all(path, b, n); }
+        free(b);
+        return was;
     }
-    snprintf(path, sizeof(path), CFGDIR "/netpool-%s.nopool", id);
-    if (file_exists(path)) return 1;
+    return 0;
+}
+// What the last crash report says that the player can use: when, inside whose plugin, whether VCFG was on, whether another plugin that
+// generates frames was loaded
+static void crash_facts(const char *cs, CuIn *in)
+{
+    const char *l = NULL;
+    for (const char *p = cs; (p = strstr(p, "=== CRASH")) != NULL; p++) l = p;   // the last one in the file
+    in->crash_s = in->crash_fg = -1;
+    in->crash_mod[0] = 0;
+    in->crash_other = other_fg_in_text(cs) != NULL;   // in the list of loaded modules
+    if (!l) return;
+    const size_t head = strcspn(l, "\n");
+    const char *at = strstr(l, " at "), *m = strstr(l, "THIRD_PARTY_PRX_FAULT: module='"), *f = strstr(l, "CFG_STATE: fg=");
+    if (at && (size_t)(at - l) < head && at[4] >= '0' && at[4] <= '9') in->crash_s = atoi(at + 4);
+    if (f) in->crash_fg = atoi(f + 14) != 0;
+    if (m) {
+        m += 31;
+        size_t n = strcspn(m, "'\r\n");
+        if (n && n < sizeof(in->crash_mod) && strncmp(m, "unknown", 7) != 0) { memcpy(in->crash_mod, m, n); in->crash_mod[n] = 0; }
+    }
+}
+static int has_note(const char *fmt, const char *id)
+{
+    char f[64], path[112];
+    snprintf(f, sizeof(f), CFGDIR "/%s", fmt);
+    snprintf(path, sizeof(path), f, id);
+    return file_exists(path);
+}
+// A strike is armed before a step and taken away behind it. "late60 1", "camvec 1" and a Pro's "armed: ..." are left by a start that was closed early: the plugin
+// tries again by itself. early- says that generation HAS been offered again. Only what keeps something off is a pause.
+static int strike_off(const char *fmt, const char *id)
+{
+    char f[64], path[112];
+    size_t n = 0;
+    snprintf(f, sizeof(f), CFGDIR "/%s", fmt);
+    snprintf(path, sizeof(path), f, id);
+    char *b = (char *)read_all(path, &n);
+    if (!b) return 0;
+    const int off = fmt[0] == 'p' ? strncmp(b, "armed:", 6) != 0 : atoi(b + strcspn(b, " \r\n")) >= 2;
+    free(b);
+    return off;
+}
+// Ways to a picture of ours in memory of the title that a crash or a hang has closed (classic/source/tail_scan.h, spare.h, spare_swap.h, borrow.h), and
+// the search for a game's vectors (search_mark.h):
+// "<why> v=<version>", and for that version only (busy_memo.h mark_holds), so a mark of an older one is no pause
+static const char *const k_lost[] = { "tailscan-%s.lost", "spare-%s.lost", "spare_swap-%s.lost", "borrow-%s.lost", "search-%s.lost" };
+#define LOST_N (sizeof(k_lost) / sizeof(k_lost[0]))
+static int lost_now(const char *fmt, const char *id)
+{
+    char f[64], path[112];
+    size_t n = 0;
+    snprintf(f, sizeof(f), CFGDIR "/%s", fmt);
+    snprintf(path, sizeof(path), f, id);
+    char *b = (char *)read_all(path, &n);
+    if (!b) return 0;
+    const char *ver = g_plugin_ver[0] ? g_plugin_ver : VCFG_VERSION, *at = NULL;
+    for (const char *p = b; (p = strstr(p, " v=")) != NULL; p += 3) at = p + 3;
+    const int now = at && strncmp(b, "cleared", 7) && strcspn(at, " \r\n") == strlen(ver) && !strncmp(at, ver, strlen(ver));
+    free(b);
+    return now;
+}
+// What the plugin has given up in this game, CUP_*: do_retry_game takes these files away. Strikes, a state file that still says "failed" and an adapt file that has
+// switched generation off are failed starts; the others are a part that is off in a game that runs.
+static unsigned game_paused(const char *id, int safe_state)
+{
+    static const char *const k_start[] = { "late60-%s.strike", "pro_try-%s.strike", "pro_cls-%s.strike" };
+    char path[112];
+    unsigned p = safe_state >= 2 ? CUP_START : safe_state == 1 ? CUP_LATE : 0;
+    for (size_t i = 0; i < sizeof(k_start) / sizeof(k_start[0]); i++) if (strike_off(k_start[i], id)) p |= CUP_START;
     snprintf(path, sizeof(path), CFGDIR "/state-%s.ini", id);
     size_t n = 0;
     unsigned char *b = read_all(path, &n);
-    int bad = b && (ini_int((const char *)b, "boot_pending", 0) > 0 || ini_int((const char *)b, "fail_count", 0) > 0);
+    if (b && ini_int((const char *)b, "boot_pending", 0) > 0 && ini_int((const char *)b, "fail_count", 0) > 0) p |= CUP_START;   // the second start in a row that did not arrive (plugin/source/main.c crash_guard): the next one is without us
     free(b);
-    return bad || note_gave_up(NOTE_ADAPT, id, path, sizeof(path));
+    if (has_note("netpool-%s.nopool", id)) p |= CUP_POOL;
+    if (has_note("classic-%s.auto", id)) p |= CUP_CLASSIC;   // the plugin's low-memory notice sends the player to RETRY too
+    if (has_note("scanout-%s.lost", id) || has_note("ownpool-%s.low", id) || has_note("canvres-%s.lost", id)) p |= CUP_SMALL;
+    if (strike_off("camvec-%s.strike", id) || crash_hold(id, 0) == 2) p |= CUP_PART;   // 2: the FPS lock is off
+    for (size_t i = 0; i < LOST_N; i++) if (lost_now(k_lost[i], id)) p |= CUP_PART;
+    static const unsigned k_bit[NOTE_N] = { CUP_SCALE, CUP_UNLOCK, CUP_PAD, CUP_START, CUP_PART, CUP_PART };   // k_note
+    for (int i = 0; i < NOTE_N; i++) if (note_gave_up(i, id, path, sizeof(path))) p |= k_bit[i];
+    return p;
 }
-// The plugin has given up on something in a game that runs: "Render scale", "Unlock FPS" or keeping the menu's buttons from the game (rmode-, uncap-, pad-<TITLE>.txt,
-// "none 1"), the 1080p generated frame (scanout-<TITLE>.lost), memory of the game's own for it (ownpool-<TITLE>.low, canvres-<TITLE>.lost), a part of itself that crashed (memstrike-, betaexp-<TITLE>.ini). Not a failure of the game, but RETRY can make it look again.
-static int menu_row_gave_up(const char *id)
+static int g_ok120 = -1;   // hz_confirmed.ini: 120 Hz has been kept on this console before (classic/source/main.c hz_confirmed_any)
+// The rules of checkup.h with the settings as they are now. No file is read here: the loop calls it before each drawing.
+static void checkup_judge(App *a, Game *g)
 {
-    char mark[112];
-    snprintf(mark, sizeof(mark), CFGDIR "/scanout-%s.lost", id);
-    if (file_exists(mark)) return 1;
-    snprintf(mark, sizeof(mark), CFGDIR "/ownpool-%s.low", id);
-    if (file_exists(mark)) return 1;
-    snprintf(mark, sizeof(mark), CFGDIR "/canvres-%s.lost", id);
-    if (file_exists(mark)) return 1;
-    for (int i = 0; i < NOTE_N; i++) if (note_gave_up(i, id, mark, sizeof(mark))) return 1;
-    return 0;
+    CheckUp *c = &g->cu;
+    if (g_ok120 < 0) {
+        size_t n = 0;
+        char *b = (char *)read_all(CFGDIR "/hz_confirmed.ini", &n);
+        g_ok120 = b && strstr(b, ":120\n") != NULL;
+        free(b);
+    }
+    c->in.off = a->turned_off;
+    c->in.testing = testing_blocks(g->testing) ? g->testing : 0;
+    c->in.fg = g->s.fg; c->in.fg_ver = g->s.fg_ver; c->in.hz = g->s.target_hz;
+    c->in.ups = g->opt.rscale; c->in.unlock = g->opt.uncap; c->in.lock = k_dev_locks[g->dev.fps_lock >= 0 && g->dev.fps_lock < DEV_LOCKS ? g->dev.fps_lock : 0];
+    c->in.ok120 = g_ok120;
+    c->in.old_engine = uses_vcfg_ini(g);
+    c->in.classic = game_fg_path(a, g) == 2;
+    const int now[6] = { 0, g->s.fg, g->s.fg_ver, g->opt.rscale, g->s.target_hz, g->opt.uncap }, did[6] = { 0, 1, 2, 1, 120, 1 };
+    if (c->done && now[c->done] != did[c->done]) c->done = 0;   // changed elsewhere since: nothing to take back
+    cu_judge(&c->in, &c->out);
 }
+static int server_refused(const char *netpool);
+// What the files say about a game: its last start, the last crash, what is given up
 static void refresh_dev_status(Game *g)
 {
-    char path[96]; size_t n = 0, an = 0, bn = 0, tn = 0;
+    char path[96], crash_ver[32] = "", gv[32] = "";
+    size_t n = 0;
     DevCfg *d = &g->dev;
+    CuIn *in = &g->cu.in;
+    memset(in, 0, sizeof(*in));
     snprintf(path, sizeof(path), CFGDIR "/safe-%s.state", g->id);
-    unsigned char *sb = read_all(path, &n);
-    d->safe_state = (sb && n >= 1 && sb[0] >= '0' && sb[0] <= '2') ? (sb[0] - '0') : 0;
-    free(sb);
+    unsigned char *b = read_all(path, &n);
+    const int safe = d->safe_state = (b && n >= 1 && b[0] >= '0' && b[0] <= '2') ? (b[0] - '0') : 0;
+    free(b);
+    int64_t proof_t = 0, start_t = 0;   // newest log that shows a start past frame 120; the trace of the last start
+    unsigned boot = 0;
+    static const char *const k_log[] = { "/boot-%s.txt", "/trace-%s.txt" };
+    for (int i = 0; i < 2; i++) {
+        char fmt[48];
+        snprintf(fmt, sizeof(fmt), CFGDIR "%s", k_log[i]);
+        snprintf(path, sizeof(path), fmt, g->id);
+        b = read_all(path, &n);
+        if (b && n >= 8) {
+            const int64_t t = file_mtime(path);
+            if (dv_log_proves_start((const char *)b) && t > proof_t) proof_t = t;
+            const char *h = i ? strstr((const char *)b, " boot=") : NULL;
+            if (h && h < (const char *)b + strcspn((const char *)b, "\n")) { boot = (unsigned)strtoul(h + 6, NULL, 16); start_t = t; }
+        }
+        free(b);
+    }
+    snprintf(path, sizeof(path), CFGDIR "/last-%s.txt", g->id);
+    b = read_all(path, &n);
+    cu_parse((const char *)b, &in->last);
+    in->newer = in->last.have && boot && in->last.boot != boot && start_t >= file_mtime(path);   // another start has written a trace since
+    free(b);
 
-    snprintf(path, sizeof(path), CFGDIR "/adapt-%s.ini", g->id);
-    unsigned char *ab = read_all(path, &an);
-    d->has_adapt = ab != NULL;
     snprintf(path, sizeof(path), CFGDIR "/crash-%s.txt", g->id);
-    unsigned char *cb = read_all(path, &n);
-    int crash_exists = cb != NULL;
-    long crash_t = crash_exists ? file_mtime(path) : 0;
-    char crash_ver[32] = "";
-    if (cb) crash_plugin_version(cb, n, crash_ver, sizeof(crash_ver));
-    snprintf(path, sizeof(path), CFGDIR "/regdefer-%s", g->id);
-    d->reg_deferred = file_exists(path);
-
-    snprintf(path, sizeof(path), CFGDIR "/boot-%s.txt", g->id);
-    unsigned char *bb = read_all(path, &bn);
-    long proof_t = 0;   // newest current log that shows a start past frame 120
-    if (bb && bn >= 8 && dv_log_proves_start((const char *)bb)) proof_t = file_mtime(path);
-    if (!bb || bn < 8) {
-        free(bb);
-        snprintf(path, sizeof(path), CFGDIR "/boot-%s.prev.txt", g->id);
-        bb = read_all(path, &bn);
+    b = read_all(path, &n);
+    const int crash_exists = b != NULL;
+    const int64_t crash_t = crash_exists ? file_mtime(path) : 0;
+    if (b) { crash_plugin_version(b, n, crash_ver, sizeof(crash_ver)); crash_facts((const char *)b, in); }
+    free(b);
+    snprintf(path, sizeof(path), CFGDIR "/vcfg_ver_%s", g->id);
+    b = read_all(path, &n);
+    if (b) {
+        size_t k = 0;
+        while (k < n && k + 1 < sizeof(gv) && b[k] > ' ') { gv[k] = (char)b[k]; k++; }
+        gv[k] = 0;
     }
-    snprintf(path, sizeof(path), CFGDIR "/trace-%s.txt", g->id);
-    unsigned char *tb = read_all(path, &tn);
-    if (tb && tn >= 8 && dv_log_proves_start((const char *)tb)) {
-        long t = file_mtime(path);
-        if (t > proof_t) proof_t = t;
+    free(b);
+    in->paused = game_paused(g->id, safe);
+    snprintf(path, sizeof(path), CFGDIR "/last-%s.txt", g->id);
+    const int64_t last_t = in->last.have ? file_mtime(path) : 0;
+    snprintf(path, sizeof(path), CFGDIR "/netpool-%s.txt", g->id);   // written in the first minute of a start, last-*.txt to its end
+    in->srv_off = in->last.have && file_mtime(path) + (in->last.play > 0 ? in->last.play : 0) + 600 >= last_t && server_refused(path);
+    in->ups_no = note_gave_up(0, g->id, path, sizeof(path));
+    in->unlock_seen = has_note("uncap-%s.txt", g->id);
+    DevVerdictIn vi;
+    memset(&vi, 0, sizeof(vi));
+    vi.has_crash = crash_exists; vi.crash_t = (long)crash_t; vi.proof_t = (long)proof_t;
+    vi.safe_state = safe;
+    vi.fail_memo = (in->paused & (CUP_START | CUP_POOL | CUP_PART)) != 0;
+    vi.crash_ver = crash_ver; vi.game_ver = gv; vi.inst_ver = g_plugin_ver;
+    const DevVerdict v = dev_verdict(&vi);   // an old crash file that a later good start outlived is not this game's current state
+    in->crash = d->has_crash = v.crash_live;
+    if (in->crash) for (int i = 0; i < NOTE_N; i++) if (has_note(k_note[i], g->id)) in->paused |= CUP_CRASH;   // do_retry_game, "died"
+    d->dv_state = v.state;
+}
+// The app had a CUSTOM profile per game until 2.38: an engine (ALT, NEW), a buffer mode and five places of the plugin set by hand or by the advisor's R2. None of
+// them fits a cause that is known today, and they switch off what the plugin does by itself. Once, at the first start of this version, they go back to automatic:
+// in every config file here, of games that are gone too. The FPS lock and every setting of 01 GAMES stay. A key set in a file by hand after that is left alone.
+#define RECIPES_KEY "recipes"   // vcfg_launcher.ini: 1 = done
+static int g_recipes_done;
+static int recipe_text(char *text)   // takes the keys of the profile out; 1 = there was one
+{
+    static const char *const k_pipe[] = { "manual_mode", "two_buffer", "present_copy", "shave_mode", "reg_mode", "pace_order", "post_mid", "tile_idx" };
+    if (ini_int(text, "manual_mode", 0) == 0) return 0;
+    char *w = text;
+    for (char *p = text; *p; ) {
+        char *e = p; while (*e && *e != '\n') e++;
+        if (*e) e++;
+        char k[32]; const char *v; int drop = 0;
+        if (ini_line_key(p, e, k, sizeof(k), &v))
+            for (size_t i = 0; i < sizeof(k_pipe) / sizeof(k_pipe[0]); i++) if (!strcmp(k, k_pipe[i])) drop = strcmp(k, "post_mid") || atoi(v) != 3;   // 3 (generated and real frame, anti-aliased) was kept in AUTO as well
+        if (!drop) { memmove(w, p, (size_t)(e - p)); w += e - p; }
+        p = e;
     }
-    int ts_prev = 0;   // the trace below is the previous start's .prev fallback
-    if (!tb || tn < 8) {
-        free(tb);
-        snprintf(path, sizeof(path), CFGDIR "/trace-%s.prev.txt", g->id);
-        tb = read_all(path, &tn);
-        ts_prev = 1;
+    *w = 0;
+    return 1;
+}
+static int is_cusa_id(const char *s)
+{
+    if (!s || strlen(s) != 9 || strncmp(s, "CUSA", 4) != 0) return 0;
+    for (int i = 4; i < 9; i++) if (s[i] < '0' || s[i] > '9') return 0;
+    return 1;
+}
+static void old_recipes(App *a)
+{
+    size_t n = 0;
+    char *t = (char *)read_all(CFGDIR "/vcfg_launcher.ini", &n);
+    g_recipes_done = t && ini_int(t, RECIPES_KEY, 0) != 0;
+    free(t);
+    if (g_recipes_done || file_exists(CFGDIR "/vcfg_off")) return;   // off: nothing is changed, the next start does it
+    char *eng = (char *)read_all(ENGFILE, &n), *buf = (char *)read_all(BUFFILE, &n);
+    static char keep[MAPMAX * 16];
+    size_t kn = 0;
+    int bad = 0;
+    for (int i = 0; i < a->ngames; i++) {
+        Game *g = &a->games[i];
+        const int e = eng ? ini_int(eng, g->id, 0) : 0, by_table = g->engine == ENGINE_NEW && (e == SEL_CLASSIC || e == 2);   // 2 = ALT, a copy of the classic file
+        int was = (e > 0 && !by_table) || (buf && ini_int(buf, g->id, 0) > 0);
+        char path[96];
+        snprintf(path, sizeof(path), CFGDIR "/config-%s.ini", g->id);
+        t = (char *)read_all(path, &n);
+        if (t && recipe_text(t)) { was = was || !by_table; bad |= write_all(path, t, strlen(t)); snprintf(path, sizeof(path), CFGDIR "/tile_%s", g->id); remove(path); }
+        free(t);
+        if (was) { a->old_recipes++; vlog("old manual settings of %s: automatic again\n", g->id); }
     }
-
-    // An old crash file that a later good start outlived is not this game's current state (older plugins never rotate it).
-    if (cb && dv_crash_superseded(crash_t, proof_t)) { free(cb); cb = NULL; }
-    d->diag_kind      = DIAG_NONE;
-    d->rec_row        = 0;
-    d->rec_mask       = 0;
-    d->rec_applied    = 0;
-    d->rec_manual     = 0;
-    d->rec_eng_sel    = SEL_AUTO;
-    d->rec_buf_sel    = BUF_AUTO;
-    d->rec_shave_mode = 0;
-    d->rec_reg_mode   = 0;
-    d->rec_pace_order = 0;
-    d->rec_post_mid   = 0;
-    d->rec_fps_lock   = 0;
-    d->rec_tile_mode  = 0;
-    d->n_tail         = 0;
-
-    snprintf(d->diag_cause, sizeof(d->diag_cause), "NO CRASH RECORDED");
-    snprintf(d->diag_stage, sizeof(d->diag_stage), "READY FOR TEST");
-    snprintf(d->diag_advice, sizeof(d->diag_advice), "AUTO (ALGORITHM) PROFILE");
-    snprintf(d->diag_detail, sizeof(d->diag_detail),
-             "No crash or error log found for %s. Press R2 to ensure the recommended AUTO profile is active, then launch with SQUARE.",
-             g->id);
-    snprintf(d->step1, sizeof(d->step1), "1. Press R2 to apply the recommended Advisor profile.");
-    snprintf(d->step2, sizeof(d->step2), "2. Press SQUARE to launch %s and test.", g->id);
-    snprintf(d->step3, sizeof(d->step3), "3. If an issue occurs, return here and press R2.");
-
-    const char *as = ab ? (const char *)ab : "";
-    const char *cs = cb ? (const char *)cb : "";
-    const char *bs = bb ? (const char *)bb : "";
-    const char *ts = tb ? (const char *)tb : "";
-
-    if (cb) add_tail_lines(d, cs);
-    if (d->n_tail < 4 && tb) add_tail_lines(d, ts);
-    if (d->n_tail < 4 && bb) add_tail_lines(d, bs);
-
-    // Deterministic log-based telemetry (never depends on live UI sliders so R2 is 100% idempotent):
-    int logged_shave   = kv_uint_after(cs, "shave_mode=", kv_uint_after(bs, "shave_mode=", 0));
-    int logged_reg     = kv_uint_after(cs, "reg_mode=", kv_uint_after(bs, "reg_mode=", 0));
-    int logged_pace    = kv_uint_after(cs, "pace_order=", kv_uint_after(bs, "pace_order=", 0));
-    int shave2_failed  = (ini_int(as, "shave2_failed", 0) > 0 ||
-                          (ab && ini_int(as, "shave_mode", 0) == 2 && ini_int(as, "adapt_ver", 0) < 234) ||
-                          strstr(cs, "shave2_failed=1") != NULL || strstr(bs, "shave2_failed=1") != NULL);
-    int no_shave2      = (logged_shave == 2 || shave2_failed);
-    int last_num_b     = last_reg_buf_num(bs);
-    int last_num_t     = last_reg_buf_num(ts);
-    int last_num_c     = kv_uint_after(cs, "ngame=", 0);
-    int has_3buf       = (last_num_b >= 3 || last_num_t >= 3 || last_num_c >= 3);
-    int is_2b_log      = auto_2buf(g->id) ||
-                         (!has_3buf && (last_num_b == 2 || last_num_t == 2 ||
-                                        strstr(bs, "(count=2)") != NULL || strstr(ts, "(count=2)") != NULL ||
-                                        strstr(ts, "double-buffered game") != NULL || strstr(ts, "1x1_gv_fallback") != NULL ||
-                                        strstr(bs, " 1x1 ") != NULL));
-    int multi_reg      = count_substr(bs, "RegisterBuffers enter:") + count_substr(ts, "RegisterBuffers handle=");
-    int has_shave_log  = (strstr(bs, "arena shave #") != NULL ||
-                          kv_uint_after(cs, "shave=", kv_uint_after(bs, "shave=", 0)) > 0);
-    int has_vout_only  = (strstr(ts, "flips via sceVideoOutSubmitFlip") != NULL || strstr(ts, "vout_flip") != NULL);
-    int has_60fps_inert= (strstr(ts, "60FPS NATIVE") != NULL || strstr(ts, "detected_60fps=1") != NULL || strstr(bs, "60FPS NATIVE") != NULL);
-    int has_hdr_inert  = (strstr(ts, "HDR/FMT") != NULL || strstr(bs, "HDR/FMT") != NULL);
-    int has_safe_mem   = (strstr(bs, "SAFE NO WORK MEM") != NULL || strstr(ts, "SAFE NO WORK MEM") != NULL ||
-                          strstr(bs, "refused (NO WORK MEM)") != NULL || strstr(ts, "NO WORK MEM") != NULL ||
-                          strstr(bs, "SAFE NO DISPLAY MEM") != NULL || strstr(ts, "SAFE NO DISPLAY MEM") != NULL ||
-                          strstr(bs, "refused (NO DISPLAY MEM)") != NULL || strstr(ts, "NO DISPLAY MEM") != NULL ||
-                          strstr(bs, "SAFE NO GPU MEM") != NULL || strstr(ts, "SAFE NO GPU MEM") != NULL ||
-                          strstr(bs, "refused (NO GPU MEM)") != NULL || strstr(ts, "NO GPU MEM") != NULL);
-    int has_inert_log  = (has_safe_mem || has_hdr_inert || has_60fps_inert ||
-                          strstr(bs, "INERT:") != NULL || strstr(ts, "INERT:") != NULL ||
-                          strstr(bs, "refused (") != NULL || strstr(ts, "safe mode: refused") != NULL);
-    // Flip queue and GPU readings of the session's regime (median of the last windows, never the warm-up window).
-    // CADENCE "missed" counts flips the monitor thread did not see, not frames that missed the screen: on CUSA02299
-    // the unpinned monitor saw 3-14 of 60 generated frames while VideoOut showed all of them (M1R1 by FLIPLOG and the
-    // camera), so it is shown in the text but decides nothing.
-    TraceRegime tr;
-    trace_regime(tb ? ts : NULL, &tr);
-    unsigned pace_to   = tr.pace_to > 0 ? (unsigned)tr.pace_to : 0u;
-    unsigned missed_vb = tr.missed > 0 ? (unsigned)tr.missed : 0u;
-    int stalled        = strstr(ts, "STALL SNAPSHOT") != NULL || pace_to > 10;
-    // No GPU headroom: real frames held past their slot in a quarter or more of the windows while our passes take
-    // 6 ms or more of the GPU (the 30 fps budget is 33.4 ms and the game needs the rest). "game span" is not the game's
-    // GPU cost (it is the time between our passes, idle included: span + ours stays ~33.4 ms whatever we cost).
-    int gpu_tight      = tr.n_gpu >= 3 && tr.n_stat >= 4 && tr.ours >= 600 && tr.drops * 4 >= tr.n_stat;
-    int fg_ran         = (strstr(ts, "mode4 #") != NULL || strstr(ts, "vout fg #") != NULL ||
-                          strstr(bs, "gnm #100") != NULL || strstr(bs, "flip #100") != NULL);
-    // alloc_dm logs a FAILED line for each range it tries; only a failure gpu_init never recovered from is OOM.
-    int alloc_dm_oom   = (strstr(bs, "alloc_dm FAIL") != NULL && strstr(bs, "gpu_init ok") == NULL);
-
-    if (!cb && advisor_ladder(d, g->id, bs, ts, ts_prev)) {
-        // the plugin's own frame-120 verdict of the last start explains it better than the rules below (2.37+)
-    } else if (cb) {
-        const char *sig = strstr(cs, "SIGBUS") ? "SIGBUS" :
-                          strstr(cs, "SIGILL") ? "SIGILL" :
-                          strstr(cs, "SIGABRT") ? "SIGABRT" : "SIGSEGV";
-        unsigned flips = (unsigned)kv_uint_after(cs, "flips=", 0);
-        int in_sub     = kv_uint_after(cs, "in_submit=", 0);
-        int afail      = kv_uint_after(cs, "alloc_fail=", 0);
-        char tp_name[64];
-        int tp_prx     = extract_third_party_prx(cs, tp_name, sizeof(tp_name));
-        int oom = afail > 0 || strstr(cs, "AllocateDirectMemory") || strstr(cs, "MapDirectMemory") ||
-                  strstr(bs, "dmem_FAIL") || strstr(ts, "gpu_init: no memory") || strstr(bs, "[LOWMEM] valve=0");
-        if (tp_prx) {
-            d->diag_kind  = DIAG_BOOT_EARLY;
-            d->rec_manual = 0;
-            snprintf(d->diag_cause, sizeof(d->diag_cause), "%s IN %s (3RD-PARTY PRX)", sig, tp_name);
-            snprintf(d->diag_stage, sizeof(d->diag_stage), "EXTERNAL GOLDHEN PLUGIN FAULT");
-            snprintf(d->diag_advice, sizeof(d->diag_advice), "CHECK / DISABLE %s IN PLUGINS.INI", tp_name);
-            snprintf(d->diag_detail, sizeof(d->diag_detail),
-                     "Crash (%s at flip %u) occurred inside third-party plugin %s, not inside VCFG.",
-                     sig, flips, tp_name);
-            snprintf(d->step1, sizeof(d->step1), "1. Fault address is inside %s.", tp_name);
-            snprintf(d->step2, sizeof(d->step2), "2. Update or disable %s for %s in plugins.ini.", tp_name, g->id);
-            snprintf(d->step3, sizeof(d->step3), "3. Press TRIANGLE to keep VCFG on AUTO.");
-        } else if (oom) {
-            d->diag_kind      = DIAG_OOM_BOOT;
-            d->rec_manual     = 1;
-            d->rec_eng_sel    = (g->engine == ENGINE_NEW) ? SEL_NEW : SEL_ALT;
-            d->rec_buf_sel    = is_2b_log ? BUF_2BUF : BUF_AUTO;
-            d->rec_shave_mode = no_shave2 ? 0 : ((flips == 0 && logged_shave >= 1) ? 2 : (has_shave_log ? 1 : 2));
-            d->rec_reg_mode   = (flips == 0 && no_shave2) ? 0 : ((flips == 0) ? 2 : 1);
-            d->rec_pace_order = is_2b_log ? 3 : 2;
-            d->rec_post_mid   = 1;
-            d->rec_row        = 2;
-            snprintf(d->diag_cause, sizeof(d->diag_cause), "%s: GPU / DIRECT MEM OOM", sig);
-            snprintf(d->diag_stage, sizeof(d->diag_stage), "VRAM EXHAUSTED AT FLIP %u", flips);
-            snprintf(d->diag_advice, sizeof(d->diag_advice), "ALT + %s + %s (R2: APPLY ALL)",
-                     rec_shave_label(d->rec_shave_mode),
-                     rec_reg_label(d->rec_reg_mode, 0));
-            snprintf(d->diag_detail, sizeof(d->diag_detail),
-                     "DirectMemory conflict (%s at flip %u, alloc_fail=%d). Press R2 to apply ALT low-VRAM engine + %s + %s + MID ONLY.",
-                     sig, flips, afail,
-                     rec_shave_label(d->rec_shave_mode),
-                     rec_reg_label(d->rec_reg_mode, 1));
-            snprintf(d->step1, sizeof(d->step1), "1. Press R2 to apply the full Low-VRAM Advisor profile.");
-            snprintf(d->step2, sizeof(d->step2), "2. Sets ALT Engine + %s + %s.",
-                     rec_shave_label(d->rec_shave_mode),
-                     rec_reg_label(d->rec_reg_mode, 1));
-            snprintf(d->step3, sizeof(d->step3), "3. Press SQUARE to re-test the game.");
-        } else if (flips == 0 || strstr(cs, "RegisterBuffers") || strstr(cs, "BatchMap")) {
-            d->diag_kind      = DIAG_BOOT_EARLY;
-            d->rec_manual     = 1;
-            d->rec_eng_sel    = (g->engine == ENGINE_NEW) ? SEL_NEW : SEL_ALT;
-            d->rec_buf_sel    = is_2b_log ? BUF_2BUF : BUF_AUTO;
-            d->rec_shave_mode = no_shave2 ? 0 : ((strstr(cs, "RegisterBuffers") || strstr(bs, "BatchMap")) ? 1 : 2);
-            d->rec_reg_mode   = no_shave2 ? 0 : ((logged_reg == 1) ? 2 : 1);
-            d->rec_pace_order = is_2b_log ? 3 : 2;
-            d->rec_post_mid   = 1;
-            d->rec_row        = (d->rec_shave_mode == 2) ? 2 : 3;
-            snprintf(d->diag_cause, sizeof(d->diag_cause), "%s BEFORE FIRST FRAME", sig);
-            snprintf(d->diag_stage, sizeof(d->diag_stage), "EARLY BOOT / BUFFER REG HOOK");
-            snprintf(d->diag_advice, sizeof(d->diag_advice), "ALT + %s + %s (R2: APPLY ALL)",
-                     rec_shave_label(d->rec_shave_mode),
-                     rec_reg_label(d->rec_reg_mode, 0));
-            snprintf(d->diag_detail, sizeof(d->diag_detail),
-                     "Crash (%s) during engine init before frame 1. Press R2 to isolate display buffers in %s and use %s memory hook.",
-                     sig,
-                     rec_reg_label(d->rec_reg_mode, 1),
-                     rec_shave_label(d->rec_shave_mode));
-            snprintf(d->step1, sizeof(d->step1), "1. Press R2 to apply the full Boot-Safe Advisor profile.");
-            snprintf(d->step2, sizeof(d->step2), "2. Sets ALT + %s + %s.",
-                     rec_shave_label(d->rec_shave_mode),
-                     rec_reg_label(d->rec_reg_mode, 1));
-            snprintf(d->step3, sizeof(d->step3), "3. Press SQUARE to test boot stability.");
-        } else if (in_sub || strstr(cs, "SubmitAndFlip") || strstr(cs, "SubmitDone") ||
-                   strstr(cs, "VideoOutSubmitFlip") || strstr(cs, "WaitOnAddress")) {
-            d->diag_kind      = DIAG_FLIP_STALL;
-            d->rec_manual     = 1;
-            d->rec_eng_sel    = SEL_AUTO;
-            d->rec_buf_sel    = is_2b_log ? BUF_2BUF : BUF_AUTO;
-            d->rec_shave_mode = 1;
-            d->rec_reg_mode   = 1;
-            d->rec_pace_order = (logged_pace == 2 || is_2b_log) ? 3 : 2;
-            d->rec_post_mid   = 1;
-            d->rec_row        = 4;
-            snprintf(d->diag_cause, sizeof(d->diag_cause), "%s IN FLIP SUBMIT (F%u)", sig, flips);
-            snprintf(d->diag_stage, sizeof(d->diag_stage), "SUBMIT / VBLANK PACER CONFLICT");
-            snprintf(d->diag_advice, sizeof(d->diag_advice), "%s + TOP GROUP + MID ONLY (R2)",
-                     d->rec_pace_order == 3 ? "TIMER (PAIR)" : "POST-SUBMIT");
-            snprintf(d->diag_detail, sizeof(d->diag_detail),
-                     "Crash (%s at flip %u, in_submit=%d) inside flip submission. Press R2 to configure %s pacing + TOP GROUP + MID ONLY.",
-                     sig, flips, in_sub, d->rec_pace_order == 3 ? "TIMER (PAIR)" : "POST-SUBMIT");
-            snprintf(d->step1, sizeof(d->step1), "1. Press R2 to apply the full Flip-Safe Advisor profile.");
-            snprintf(d->step2, sizeof(d->step2), "2. Sets %s + TOP GROUP + VALVE ONLY.",
-                     d->rec_pace_order == 3 ? "TIMER (PAIR)" : "POST-SUBMIT");
-            snprintf(d->step3, sizeof(d->step3), "3. Press SQUARE to launch.");
-        } else {
-            d->diag_kind      = DIAG_REG_CONFLICT;
-            d->rec_manual     = 1;
-            d->rec_eng_sel    = (g->engine == ENGINE_NEW) ? SEL_NEW : SEL_ALT;
-            d->rec_buf_sel    = is_2b_log ? BUF_2BUF : BUF_AUTO;
-            d->rec_shave_mode = 1;
-            d->rec_reg_mode   = 1;
-            d->rec_pace_order = is_2b_log ? 3 : 2;
-            d->rec_post_mid   = 1;
-            d->rec_row        = 3;
-            snprintf(d->diag_cause, sizeof(d->diag_cause), "%s AT FLIP %u", sig, flips);
-            snprintf(d->diag_stage, sizeof(d->diag_stage), "MID-GAME ARENA / REG CONFLICT");
-            snprintf(d->diag_advice, sizeof(d->diag_advice), "ALT + VALVE ONLY + TOP GROUP (R2)");
-            snprintf(d->diag_detail, sizeof(d->diag_detail),
-                     "Mid-session fault (%s at flip %u). Engine re-allocated display buffers or hit arena limits. Press R2 to apply full isolation profile.",
-                     sig, flips);
-            snprintf(d->step1, sizeof(d->step1), "1. Press R2 to apply VALVE ONLY + TOP GROUP (16-N).");
-            snprintf(d->step2, sizeof(d->step2), "2. Sets %s pacing + MID ONLY post target.",
-                     d->rec_pace_order == 3 ? "TIMER (PAIR)" : "POST-SUBMIT");
-            snprintf(d->step3, sizeof(d->step3), "3. Press SQUARE to verify stability.");
-        }
-    } else if (d->safe_state > 0 && !has_inert_log && !fg_ran) {
-        d->diag_kind      = DIAG_BOOT_EARLY;
-        d->rec_manual     = 1;
-        d->rec_eng_sel    = (g->engine == ENGINE_NEW) ? SEL_NEW : SEL_ALT;
-        d->rec_buf_sel    = is_2b_log ? BUF_2BUF : BUF_AUTO;
-        d->rec_shave_mode = no_shave2 ? 0 : ((multi_reg >= 2) ? 1 : 2);
-        d->rec_reg_mode   = 1;
-        d->rec_pace_order = is_2b_log ? 3 : 2;
-        d->rec_post_mid   = 1;
-        d->rec_row        = 2;
-        snprintf(d->diag_cause, sizeof(d->diag_cause),
-                 d->safe_state >= 2 ? "SAFE MODE: FG PAUSED FOR THIS GAME" : "SAFE MODE: LATE START (FRAME 120)");
-        snprintf(d->diag_stage, sizeof(d->diag_stage),
-                 d->safe_state >= 2 ? "PLUGIN SAFE MODE 2 (PASSIVE)" : "PLUGIN SAFE MODE 1 (DEFERRED)");
-        snprintf(d->diag_advice, sizeof(d->diag_advice), "ALT + %s + TOP GROUP (R2: APPLY)",
-                 rec_shave_label(d->rec_shave_mode));
-        snprintf(d->diag_detail, sizeof(d->diag_detail),
-                 "The plugin runs this game in safe mode (safe_state=%d) after %s before frame 120. Not a crash. R2 applies the Boot-Safe profile, R3 forgets the notes and retries.",
-                 d->safe_state, d->safe_state >= 2 ? "2+ incomplete starts" : "an incomplete start");
-        snprintf(d->step1, sizeof(d->step1), "1. Press R2 to apply ALT + %s + TOP GROUP.",
-                 rec_shave_label(d->rec_shave_mode));
-        snprintf(d->step2, sizeof(d->step2), "2. Or press TRIANGLE to restore AUTO (ALGORITHM).");
-        snprintf(d->step3, sizeof(d->step3), "3. Press SQUARE to launch and test.");
-    } else if (has_safe_mem || strstr(bs, "dmem_FAIL") || strstr(ts, "gpu_init: no memory") || strstr(ts, "work memory: none") || alloc_dm_oom) {
-        d->diag_kind      = DIAG_OOM_BOOT;
-        d->rec_manual     = 1;
-        d->rec_eng_sel    = SEL_ALT;
-        d->rec_buf_sel    = is_2b_log ? BUF_2BUF : BUF_AUTO;
-        d->rec_shave_mode = 0;
-        d->rec_reg_mode   = 1;
-        d->rec_pace_order = is_2b_log ? 3 : 2;
-        d->rec_post_mid   = 1;
-        d->rec_row        = 1;
-        snprintf(d->diag_cause, sizeof(d->diag_cause),
-                 has_safe_mem ? "INERT: SAFE NO WORK / DISPLAY MEM" : "GPU WORK MEMORY ALLOC FAILED");
-        snprintf(d->diag_stage, sizeof(d->diag_stage), "NOT ENOUGH FREE DIRECT MEMORY");
-        snprintf(d->diag_advice, sizeof(d->diag_advice), "ALT ENGINE + VALVE+SHAVE + TOP GROUP (R2)");
-        snprintf(d->diag_detail, sizeof(d->diag_detail),
-                 "Game booted without crashing, but VCFG could not allocate DirectMemory for optical flow textures (dmem_FAIL in log).");
-        snprintf(d->step1, sizeof(d->step1), "1. Press R2 to set ALT Engine + VALVE+SHAVE + TOP GROUP.");
-        snprintf(d->step2, sizeof(d->step2), "2. Enables MID ONLY post target to save memory.");
-        snprintf(d->step3, sizeof(d->step3), "3. Re-launch with SQUARE.");
-    } else if (is_2b_log && !fg_ran &&
-               (strstr_trace_key(ts, "inert") || strstr(ts, "no mid") || strstr(bs, "pcopy=0") || strstr(bs, "want_pcopy=0") || strstr(bs, "two_buffer=0"))) {
-        d->diag_kind      = DIAG_2BUF_NEEDED;
-        d->rec_manual     = 1;
-        d->rec_eng_sel    = auto_alt(g->id) ? SEL_ALT : SEL_CLASSIC;
-        d->rec_buf_sel    = BUF_2BUF;
-        d->rec_shave_mode = 1;
-        d->rec_reg_mode   = 1;
-        d->rec_pace_order = 3;
-        d->rec_post_mid   = 1;
-        d->rec_row        = 1;
-        snprintf(d->diag_cause, sizeof(d->diag_cause), "2-BUFFER / 1X1 FLIP WITHOUT PCOPY");
-        snprintf(d->diag_stage, sizeof(d->diag_stage), "ONLY 2 DISPLAY BUFFERS REGISTERED");
-        snprintf(d->diag_advice, sizeof(d->diag_advice), "2-BUFFER PCOPY + TOP GROUP + TIMER (R2)");
-        snprintf(d->diag_detail, sizeof(d->diag_detail),
-                 "Log shows a 2-buffer swapchain without extra mid-buffer slots. Press R2 to configure 2-BUFFER present copy + TOP GROUP + TIMER pacing.");
-        snprintf(d->step1, sizeof(d->step1), "1. Press R2 to apply 2-BUFFER + TOP GROUP + TIMER.");
-        snprintf(d->step2, sizeof(d->step2), "2. Sets VALVE ONLY + MID ONLY automatically.");
-        snprintf(d->step3, sizeof(d->step3), "3. Press SQUARE to launch.");
-    } else if (fg_ran) {
-        if (stalled) {
-            d->diag_kind      = DIAG_FLIP_STALL;
-            d->rec_manual     = 1;
-            d->rec_eng_sel    = SEL_AUTO;
-            d->rec_buf_sel    = is_2b_log ? BUF_2BUF : BUF_AUTO;
-            d->rec_shave_mode = (multi_reg >= 2) ? 1 : 0;
-            d->rec_reg_mode   = 1;
-            d->rec_pace_order = (logged_pace == 2 || is_2b_log) ? 3 : 2;
-            d->rec_post_mid   = 1;
-            d->rec_row        = 4;
-            snprintf(d->diag_cause, sizeof(d->diag_cause), "FLIP PACING CONTENTION (%u TO, %u MISS)", pace_to, missed_vb);
-            snprintf(d->diag_stage, sizeof(d->diag_stage), "FG ACTIVE WITH CADENCE STALLS");
-            snprintf(d->diag_advice, sizeof(d->diag_advice), "%s + TOP GROUP + MID ONLY (R2)",
-                     d->rec_pace_order == 3 ? "TIMER (PAIR)" : "POST-SUBMIT");
-            snprintf(d->diag_detail, sizeof(d->diag_detail),
-                     "FG ran, but trace recorded %u pace timeouts and %u missed vblanks. Press R2 to apply %s pacing + TOP GROUP + MID ONLY.",
-                     pace_to, missed_vb, d->rec_pace_order == 3 ? "TIMER (PAIR)" : "POST-SUBMIT");
-            snprintf(d->step1, sizeof(d->step1), "1. Press R2 to apply %s + TOP GROUP + MID ONLY.",
-                     d->rec_pace_order == 3 ? "TIMER (PAIR)" : "POST-SUBMIT");
-            snprintf(d->step2, sizeof(d->step2), "2. Eliminates flip queue contention on loading/cutscenes.");
-            snprintf(d->step3, sizeof(d->step3), "3. Press SQUARE to launch.");
-        } else if (strstr(ts, "CADENCE") == NULL) {
-            d->diag_kind = DIAG_NONE;
-            snprintf(d->diag_cause, sizeof(d->diag_cause), "TRACE LOG TRUNCATED (QUIETLOG)");
-            snprintf(d->diag_stage, sizeof(d->diag_stage), "NO CADENCE LINES IN TRACE");
-            snprintf(d->diag_advice, sizeof(d->diag_advice), "REMOVE QUIETLOG FOR CADENCE DIAG");
-            snprintf(d->diag_detail, sizeof(d->diag_detail),
-                     "Trace log for %s has no CADENCE lines (quietlog active or short run); cadence diagnostics are unavailable.",
-                     g->id);
-            snprintf(d->step1, sizeof(d->step1), "1. Remove quietlog_%s to restore CADENCE logging.", g->id);
-            snprintf(d->step2, sizeof(d->step2), "2. Or press R2 to sync the AUTO profile.");
-            snprintf(d->step3, sizeof(d->step3), "3. Press SQUARE to launch.");
-        } else if (gpu_tight) {
-            // The registration, pacing and memory recipe stay as they are (R2 changes nothing, do_apply_advice): the
-            // fix is a cheaper post-process. Name the most expensive pass of the split.
-            const char *pass = "WARP8";
-            int pms = tr.warp;
-            if (tr.rcas > pms) { pass = "RCAS8 (SHARPEN/AA)"; pms = tr.rcas; }
-            if (tr.pcopy > pms) { pass = "PCOPY8 (2-BUFFER COPY)"; pms = tr.pcopy; }
-            int rcas_top = tr.rcas >= 0 && tr.rcas >= tr.warp && tr.rcas >= tr.pcopy;
-            d->diag_kind      = DIAG_GPU_HEADROOM;
-            d->rec_manual     = d->manual_mode;
-            d->rec_eng_sel    = d->manual_mode ? g->eng_sel : SEL_AUTO;
-            d->rec_buf_sel    = d->manual_mode ? g->buf_sel : BUF_AUTO;
-            d->rec_shave_mode = d->manual_mode ? d->shave_mode : 0;
-            d->rec_reg_mode   = d->manual_mode ? d->reg_mode : 0;
-            d->rec_pace_order = d->manual_mode ? d->pace_order : 0;
-            d->rec_post_mid   = d->manual_mode ? d->post_mid : 0;
-            d->rec_fps_lock   = d->manual_mode ? d->fps_lock : 0;
-            d->rec_tile_mode  = d->manual_mode ? d->tile_mode : 0;
-            d->rec_row        = 0;
-            snprintf(d->diag_cause, sizeof(d->diag_cause), "NO GPU HEADROOM (OURS %d.%d MS, %d/%d DROPS)",
-                     tr.ours / 100, (tr.ours % 100) / 10, tr.drops, tr.n_stat);
-            snprintf(d->diag_stage, sizeof(d->diag_stage), "FG ACTIVE, GAME LOSES REAL FRAMES");
-            snprintf(d->diag_advice, sizeof(d->diag_advice), rcas_top ? "LOWER SHARPNESS / AA (NO R2 CHANGE)" :
-                     "LOWER POST-PROCESS COST (NO R2 CHANGE)");
-            snprintf(d->diag_detail, sizeof(d->diag_detail),
-                     "Our GPU passes take %d.%d ms per frame (largest: %s %d.%d ms) and the game held a frame too long in %d of %d windows. Flip queue OK (%u pace timeouts).",
-                     tr.ours / 100, (tr.ours % 100) / 10, pass, pms / 100, (pms % 100) / 10, tr.drops, tr.n_stat, pace_to);
-            snprintf(d->step1, sizeof(d->step1), rcas_top ? "1. VCFG game settings: Sharpness 0, Anti-aliasing OFF." :
-                     "1. VCFG game settings: lower Sharpness and Anti-aliasing.");
-            snprintf(d->step2, sizeof(d->step2), "2. Keep the current engine, buffers and pacing (R2: none).");
-            snprintf(d->step3, sizeof(d->step3), "3. Press SQUARE, play the same scene and check again.");
-        } else {
-            d->diag_kind = DIAG_OK;
-            if (g->experimental && is_2b_log) {
-                d->rec_manual     = 1;
-                d->rec_eng_sel    = auto_alt(g->id) ? SEL_ALT : SEL_CLASSIC;
-                d->rec_buf_sel    = BUF_2BUF;
-                d->rec_shave_mode = 1;
-                d->rec_reg_mode   = 1;
-                d->rec_pace_order = 3;
-                d->rec_post_mid   = 1;
-            }
-            snprintf(d->diag_cause, sizeof(d->diag_cause), "LAST SESSION RAN NORMALLY");
-            snprintf(d->diag_stage, sizeof(d->diag_stage), "FG PIPELINE ACTIVE & VERIFIED");
-            snprintf(d->diag_advice, sizeof(d->diag_advice), "OPTIMAL PROFILE VERIFIED (R2: SYNC)");
-            snprintf(d->diag_detail, sizeof(d->diag_detail),
-                     "Last session of %s reached steady-state 60Hz frame generation with no crashes. Press R2 to ensure the verified profile is synced.",
-                     g->id);
-            snprintf(d->step1, sizeof(d->step1), "1. Press R2 to sync the verified Advisor profile.");
-            snprintf(d->step2, sizeof(d->step2), "2. Garbled blocks? Cycle Tile Mode (0x0D / 0x0E / LINEAR).");
-            snprintf(d->step3, sizeof(d->step3), "3. Uneven frame rate? Set FPS Lock to one the game holds.");
-        }
-    } else if (bb || tb) {
-        // INERT only when a log really says so; a plain "no FG frames yet" boot is not an inert verdict
-        d->diag_kind = has_inert_log ? DIAG_INERT : DIAG_NONE;
-        if (has_hdr_inert) {
-            d->rec_manual = 0;
-            snprintf(d->diag_cause, sizeof(d->diag_cause), "PS4 HDR10 OUTPUT IS ENABLED");
-            snprintf(d->diag_stage, sizeof(d->diag_stage), "10-BIT PQ SWAPCHAIN (0x88740000)");
-            snprintf(d->diag_advice, sizeof(d->diag_advice), "DISABLE HDR IN PS4 VIDEO SETTINGS");
-            snprintf(d->diag_detail, sizeof(d->diag_detail),
-                     "Game registered a 10-bit HDR10 display buffer. Turn off HDR in PS4 Settings -> Sound and Screen -> Video Output Settings to run 60Hz FG.");
-            snprintf(d->step1, sizeof(d->step1), "1. Open PS4 Settings -> Sound and Screen -> Video Output.");
-            snprintf(d->step2, sizeof(d->step2), "2. Set HDR -> Off (switches game to 8-bit SDR).");
-            snprintf(d->step3, sizeof(d->step3), "3. Launch %s again with SQUARE.", g->id);
-        } else if (has_60fps_inert) {
-            d->rec_manual     = 1;
-            d->rec_eng_sel    = SEL_AUTO;
-            d->rec_buf_sel    = is_2b_log ? BUF_2BUF : BUF_AUTO;
-            d->rec_shave_mode = 1;
-            d->rec_reg_mode   = 1;
-            d->rec_pace_order = 2;
-            d->rec_post_mid   = 1;
-            d->rec_fps_lock   = lock_to_dev(30);
-            d->rec_row        = 6;
-            snprintf(d->diag_cause, sizeof(d->diag_cause), "UNLOCKED / 60 FPS NATIVE DETECTED");
-            snprintf(d->diag_stage, sizeof(d->diag_stage), "60 HZ BYPASS (SET 100/120 HZ FOR 2X FG)");
-            snprintf(d->diag_advice, sizeof(d->diag_advice), "100/120 HZ OR 30 FPS LOCK (R2)");
-            snprintf(d->diag_detail, sizeof(d->diag_detail),
-                     "Game ran above 48 FPS so 60 Hz bypass engaged. Select 100/120 Hz for 60 -> 100/120 FPS (x2), or press R2 to lock to 30 FPS for 60 Hz FG.");
-            snprintf(d->step1, sizeof(d->step1), "1. Set Output Hz to 100/120 for 60 -> 120 FG.");
-            snprintf(d->step2, sizeof(d->step2), "2. Or press R2 to lock 30 FPS at 60 Hz.");
-            snprintf(d->step3, sizeof(d->step3), "3. Press SQUARE to launch.");
-        } else {
-            d->rec_manual     = 1;
-            d->rec_eng_sel    = auto_alt(g->id) ? SEL_ALT : SEL_CLASSIC;
-            d->rec_buf_sel    = is_2b_log ? BUF_2BUF : BUF_AUTO;
-            d->rec_shave_mode = 1;
-            d->rec_reg_mode   = 1;
-            d->rec_pace_order = is_2b_log ? 3 : 2;
-            d->rec_post_mid   = 1;
-            d->rec_row        = (multi_reg >= 2) ? 3 : 4;
-            snprintf(d->diag_cause, sizeof(d->diag_cause),
-                     multi_reg >= 2 ? "LOADING SCREEN BUFFER RE-REG" :
-                     (has_vout_only ? "DIRECT VIDEOOUT FLIP PATH" : "NO FG FRAMES GENERATED YET"));
-            snprintf(d->diag_stage, sizeof(d->diag_stage),
-                     multi_reg >= 2 ? "STREAMING SWAPCHAIN RESET" : "GAME EXITED EARLY OR INERT PATH");
-            snprintf(d->diag_advice, sizeof(d->diag_advice), "TOP GROUP + %s + MID ONLY (R2)",
-                     d->rec_pace_order == 3 ? "TIMER (PAIR)" : "POST-SUBMIT");
-            snprintf(d->diag_detail, sizeof(d->diag_detail),
-                     "Boot log exists for %s, but no FG frames were recorded. Press R2 to apply TOP GROUP (16-N) + %s pacing + VALVE ONLY.",
-                     g->id, d->rec_pace_order == 3 ? "TIMER (PAIR)" : "POST-SUBMIT");
-            snprintf(d->step1, sizeof(d->step1), "1. Press R2 to apply TOP GROUP + %s + VALVE ONLY.",
-                     d->rec_pace_order == 3 ? "TIMER (PAIR)" : "POST-SUBMIT");
-            snprintf(d->step2, sizeof(d->step2), "2. Isolates loading-screen buffer resets and flip pacing.");
-            snprintf(d->step3, sizeof(d->step3), "3. Press SQUARE to launch and play past the menu.");
-        }
+    DIR *d = opendir(CFGDIR);   // and the files of games that are not in the list now
+    for (struct dirent *e; d && (e = readdir(d)); ) {
+        char id[12] = "", path[160];
+        if (strncmp(e->d_name, "config-", 7) || strlen(e->d_name) != 20 || strcmp(e->d_name + 16, ".ini")) continue;
+        memcpy(id, e->d_name + 7, 9); id[9] = 0;
+        if (!is_cusa_id(id) || find_game(a, id)) continue;
+        snprintf(path, sizeof(path), CFGDIR "/%s", e->d_name);
+        t = (char *)read_all(path, &n);
+        if (t && recipe_text(t)) bad |= write_all(path, t, strlen(t));
+        free(t);
     }
-
-    {
-        char gv[32] = "";
-        size_t vn = 0;
-        snprintf(path, sizeof(path), CFGDIR "/vcfg_ver_%s", g->id);
-        unsigned char *vb = read_all(path, &vn);
-        if (vb) {
-            size_t k = 0;
-            while (k < vn && k + 1 < sizeof(gv) && vb[k] > ' ') { gv[k] = (char)vb[k]; k++; }
-            gv[k] = 0;
-            free(vb);
+    if (d) closedir(d);
+    for (char *p = eng; p && *p; ) {   // a title of the first engine on the classic file stays there (SEL_CLASSIC)
+        const size_t l = strcspn(p, "\r\n");
+        char id[12] = "";
+        if (l == 11 && p[9] == '=' && (p[10] == '0' + SEL_CLASSIC || p[10] == '2')) {
+            memcpy(id, p, 9); id[9] = 0;
+            const Supported *s = is_cusa_id(id) ? sup_for_title(id) : NULL;
+            if (s && s->engine == ENGINE_NEW && kn + 13 < sizeof(keep)) kn += (size_t)snprintf(keep + kn, sizeof(keep) - kn, "%s=%d\n", id, SEL_CLASSIC);
         }
-        DevVerdictIn vi;
-        vi.has_crash = crash_exists; vi.crash_t = crash_t; vi.proof_t = proof_t;
-        vi.safe_state = d->safe_state;
-        vi.fail_memo = game_fail_memo(g->id);
-        vi.hint_diag = d->diag_kind == DIAG_OOM_BOOT || d->diag_kind == DIAG_2BUF_NEEDED || d->diag_kind == DIAG_FLIP_STALL;
-        vi.crash_ver = crash_ver; vi.game_ver = gv; vi.inst_ver = g_plugin_ver;
-        DevVerdict v = dev_verdict(&vi);
-        d->has_crash = v.crash_live;
-        d->dv_state = v.state;
-        // the plugin's low-memory notice sends the player to R3 RETRY: a refused canvas (classic-<id>.auto) is something to forget too
-        snprintf(path, sizeof(path), CFGDIR "/classic-%s.auto", g->id);
-        d->can_retry = v.can_retry || menu_row_gave_up(g->id) || file_exists(path);
-        if (v.state == DV_NEWVER) {
-            char old[64];
-            snprintf(old, sizeof(old), "%s", d->diag_cause);
-            snprintf(d->diag_cause, sizeof(d->diag_cause), "NEW VERSION: TRY AGAIN");
-            snprintf(d->diag_stage, sizeof(d->diag_stage), "BEFORE: %.50s", old);
-            snprintf(d->diag_advice, sizeof(d->diag_advice), "R3: RETRY, THEN SQUARE");
-            snprintf(d->diag_detail, sizeof(d->diag_detail),
-                     "The last failure of %s was on an older plugin than the installed one. Launch it again with SQUARE. R3 first forgets the old failure notes.",
-                     g->id);
-            snprintf(d->step1, sizeof(d->step1), "1. Press R3 to forget the old failure notes.");
-            snprintf(d->step2, sizeof(d->step2), "2. Press SQUARE to launch %s again.", g->id);
-            snprintf(d->step3, sizeof(d->step3), "3. If it fails again, return here and press R2.");
-        }
+        p += l; while (*p == '\r' || *p == '\n') p++;
     }
-
-    // Compare current settings against the full Advisor target recipe (rec_*):
-    int mask = 0;
-    if (d->rec_manual == 0) {
-        if (d->manual_mode != 0) {
-            if (g->eng_sel != SEL_AUTO || g->buf_sel != BUF_AUTO) mask |= (1 << 1);
-            if (d->shave_mode != 0) mask |= (1 << 2);
-            if (d->reg_mode   != 0) mask |= (1 << 3);
-            if (d->pace_order != 0) mask |= (1 << 4);
-            if (d->post_mid   != 0) mask |= (1 << 5);
-            if (d->fps_lock   != 0) mask |= (1 << 6);
-            if (d->tile_mode  != 0) mask |= (1 << 7);
-            if (!mask) mask = (1 << 1);
-        }
-    } else {
-        int cur_eng = d->manual_mode ? g->eng_sel : SEL_AUTO;
-        int cur_buf = d->manual_mode ? g->buf_sel : BUF_AUTO;
-        int cur_shv = d->manual_mode ? d->shave_mode : 0;
-        int cur_reg = d->manual_mode ? d->reg_mode   : 0;
-        int cur_pac = d->manual_mode ? d->pace_order : 0;
-        int cur_pst = d->manual_mode ? d->post_mid   : 0;
-        int cur_lck = d->manual_mode ? d->fps_lock   : 0;
-        int cur_til = d->manual_mode ? d->tile_mode  : 0;
-        if (cur_eng != d->rec_eng_sel || cur_buf != d->rec_buf_sel) mask |= (1 << 1);
-        if (cur_shv != d->rec_shave_mode) mask |= (1 << 2);
-        if (cur_reg != d->rec_reg_mode)   mask |= (1 << 3);
-        if (cur_pac != d->rec_pace_order) mask |= (1 << 4);
-        if (cur_pst != d->rec_post_mid)   mask |= (1 << 5);
-        if (cur_lck != d->rec_fps_lock)   mask |= (1 << 6);
-        if (cur_til != d->rec_tile_mode)  mask |= (1 << 7);
-        if (!d->manual_mode && !mask) mask = (1 << 1);
+    if (kn) bad |= write_all(ENGFILE, keep, kn); else if (eng) remove(ENGFILE);
+    if (buf) remove(BUFFILE);
+    free(eng); free(buf);
+    if (bad) { a->old_recipes = 0; return; }   // a full drive: the next start tries again
+    g_recipes_done = 1;
+    if (a->old_recipes) {
+        char m[96];
+        snprintf(m, sizeof(m), "%d GAME%s ON OLD MANUAL SETTINGS: AUTOMATIC AGAIN", a->old_recipes, a->old_recipes == 1 ? "" : "S");
+        addlog(a, m);
     }
-    d->rec_mask    = mask;
-    d->rec_applied = (mask == 0) ? 1 : 0;
-    if (d->rec_applied) {
-        d->rec_row = 0;
-    } else if (d->rec_row == 0 || !(mask & (1 << d->rec_row))) {
-        for (int i = 1; i <= 7; i++) {
-            if (mask & (1 << i)) { d->rec_row = i; break; }
-        }
-    }
-
-    free(ab); free(cb); free(bb); free(tb);
+}
+// System notifications (03 OVERLAY): the file the plugin reads at the start of a game (classic/source/vnotify.c). "all" in it is a tester's and stays.
+#define NOTIFYFILE CFGDIR "/notify"
+static int notify_word(const char *t, const char *w)
+{
+    char low[40];
+    size_t n = 0;
+    for (; t && t[n] && n + 1 < sizeof(low); n++) low[n] = t[n] >= 'A' && t[n] <= 'Z' ? (char)(t[n] + 32) : t[n];
+    low[n] = 0;
+    return strstr(low, w) != NULL;
+}
+static int notify_on(void)
+{
+    size_t n = 0;
+    char *t = (char *)read_all(NOTIFYFILE, &n);
+    const int on = !notify_word(t, "off");
+    free(t);
+    return on;
+}
+static void notify_save(int on)
+{
+    size_t n = 0;
+    char *t = (char *)read_all(NOTIFYFILE, &n);
+    const int all = notify_word(t, "all"), was = !notify_word(t, "off");
+    free(t);
+    if (on == was) return;
+    if (!on) write_all(NOTIFYFILE, all ? "off all\n" : "off\n", all ? 8 : 4);
+    else if (all) write_all(NOTIFYFILE, "all\n", 4);
+    else remove(NOTIFYFILE);
 }
 static void load_settings(App *a)
 {
     size_t n; char path[96];
+    old_recipes(a);
     unsigned char *l = read_all(CFGDIR "/vcfg_launcher.ini", &n);
     const char *t = l ? (const char *)l : "";
     a->defaults = (Settings){ ini_int(t, "fg", 1), ini_int(t, "preset", 0), ini_int(t, "sharp", 40), ini_int(t, "enhance", 1), ini_int(t, "overlay", 0),
@@ -1640,6 +1033,7 @@ static void load_settings(App *a)
     a->dark_theme = ini_int(t, "dark_theme", 1);
     a->pro_try = pro_try_from_ini(t);   // PROTRY switch (06 BETA, L2)
     a->fg_path = fg_path_from_ini(t);   // ENGSEL FG path (06 BETA, R2)
+    a->notify = notify_on();
     a->net_telemetry = ini_int(t, "auto_send", 1);
     ini_str(t, "telemetry_host", a->telemetry_host, sizeof(a->telemetry_host), "62.60.230.108");
     if (!a->telemetry_host[0]) snprintf(a->telemetry_host, sizeof(a->telemetry_host), "62.60.230.108");
@@ -1690,15 +1084,9 @@ static void load_settings(App *a)
     unsigned char *e = read_all(ENGFILE, &n);
     for (int i = 0; i < a->ngames; i++) {
         int v = e ? ini_int((const char *)e, a->games[i].id, SEL_AUTO) : SEL_AUTO;
-        a->games[i].eng_sel = (v >= 0 && v < SEL_COUNT) ? v : SEL_AUTO;
+        a->games[i].eng_sel = v == SEL_CLASSIC && a->games[i].engine == ENGINE_NEW ? SEL_CLASSIC : SEL_AUTO;
     }
     free(e);
-    unsigned char *bf = read_all(BUFFILE, &n);
-    for (int i = 0; i < a->ngames; i++) {
-        int v = bf ? ini_int((const char *)bf, a->games[i].id, BUF_AUTO) : BUF_AUTO;
-        a->games[i].buf_sel = (v >= 0 && v < BUF_COUNT) ? v : BUF_AUTO;
-    }
-    free(bf);
     unsigned char *fp = read_all(FGPFILE, &n);
     for (int i = 0; i < a->ngames; i++) {
         int v = fp ? ini_int((const char *)fp, a->games[i].id, FGS_GLOBAL) : FGS_GLOBAL;
@@ -1709,26 +1097,6 @@ static void load_settings(App *a)
         Game *g = &a->games[i]; g->menu_off = 0; g->s = a->defaults; if (testing_blocks(g->testing)) g->s.fg = 0; if (!g->s.fg) g->s.target_hz = 60;
         memset(&g->dev, 0, sizeof(g->dev));
         g->opt = GAMEOPT_DEFAULT;
-        if (g->eng_sel != SEL_AUTO || g->buf_sel != BUF_AUTO) g->dev.manual_mode = 1;
-        int shave2_failed = 0;
-        snprintf(path, sizeof(path), CFGDIR "/adapt-%s.ini", g->id);
-        unsigned char *ab = read_all(path, &n);
-        if (ab) {
-            const char *as = (const char *)ab;
-            int sm_a = ini_int(as, "shave_mode", g->dev.shave_mode);
-            int rm_a = ini_int(as, "reg_mode", g->dev.reg_mode);
-            int av_a = ini_int(as, "adapt_ver", 0);
-            int s2f  = ini_int(as, "shave2_failed", 0);
-            if (s2f > 0 || (sm_a == 2 && av_a < 234)) shave2_failed = 1;
-            if (sm_a == 2 && shave2_failed) {
-                sm_a = 0;
-                rm_a = 0;
-            }
-            g->dev.shave_mode = sm_a;
-            g->dev.reg_mode   = rm_a;
-            g->dev.pace_order = ini_int(as, "pace_order", g->dev.pace_order);
-            free(ab);
-        }
         if (uses_vcfg_ini(g)) {
             unsigned char *b = read_all(CFGDIR "/vcfg.ini", &n);
             if (b) {
@@ -1746,32 +1114,20 @@ static void load_settings(App *a)
                                    ini_int(s, "below30", 0) != 0, ini_int(s, "shallow_queue", 0) != 0,
                                    fg_ver_sanitize(ini_int(s, "fg_ver", a->defaults.fg_ver)), hz_sanitize(ini_int(s, "target_hz", a->defaults.target_hz)), mult_sanitize(ini_int(s, "fg_mult", a->defaults.fg_mult)) };   // absent = plugin default
                 g->menu_off = !ini_int(s, "framegen", 1) ? strstr(s, MENU_SAVED) ? 1 : ini_int(s, "menu_off", 0) : 0;
-                int mm = ini_int(s, "manual_mode", 0);
-                int pm = ini_int(s, "post_mid", 0);
-                if (pm == 3) g->dev.post_mid = 3;
                 g->opt = opt_from_ini(s);
-                g->dev.fps_lock   = lock_to_dev(lock_from_ini(s));   // also in AUTO: the game's menu sets it, a later dev row must not reset it
-                if (mm > 0) g->dev.manual_mode = 1;
-                if (g->dev.manual_mode) {
-                    int sm = ini_int(s, "shave_mode", 0);
-                    if (shave2_failed && sm == 2) sm = 0;
-                    if (sm > g->dev.shave_mode) g->dev.shave_mode = sm;
-                    int rm = ini_int(s, "reg_mode", 0);   if (rm > g->dev.reg_mode)   g->dev.reg_mode   = rm;
-                    int po = ini_int(s, "pace_order", 0); if (po > 0) g->dev.pace_order = po;
-                    if (pm > 0) g->dev.post_mid = pm;
-                    g->dev.tile_mode  = tile_to_dev(ini_int(s, "tile_idx", -1));
-                }
+                g->dev.fps_lock = lock_to_dev(lock_from_ini(s));
                 free(b);
             }
         }
         if (fg_locked(g->testing)) g->s.fg = 1;   // a saved framegen=0 must not keep the diagnostic plugin unmapped
         refresh_dev_status(g);
     }
+    g_ok120 = -1;
     a->turned_off = file_exists(CFGDIR "/vcfg_off");
     if (a->turned_off) snprintf(a->status, sizeof(a->status), "VCFG IS TURNED OFF - PRESS CROSS ON 04 PLUGIN TO ENABLE");
 }
 // SLIM (owner, 2026-11-18; second review, B): the five options the app no longer offers are written as off, whatever
-// an old vcfg_launcher.ini / config file brought in - CROSS on Defaults, the advisor's R2 and a plain overlay change
+// an old vcfg_launcher.ini / config file brought in - CROSS on Defaults and a plain overlay change
 // all save the whole profile, and the bundled new-engine plugin reads preset / sharp / enhance from that file itself.
 // post: "With FG off" is on SHARPEN, which keeps Sharpness and Anti-aliasing where frame generation is off (main.c cfg_slim).
 static void settings_slim(Settings *s, int post)
@@ -1792,17 +1148,37 @@ static int pro_strikes_clear(const char *id)
     if (file_exists(sp) && remove(sp) == 0) n++;
     return n;
 }
+// 1 while VCFG is turned off, and the status line says so: nothing is saved, sent or switched then
+static int say_off(App *a)
+{
+    if (!file_exists(CFGDIR "/vcfg_off")) return 0;
+    a->turned_off = 1;
+    snprintf(a->status, sizeof(a->status), "VCFG IS TURNED OFF - PRESS CROSS ON 04 PLUGIN TO ENABLE");
+    return 1;
+}
+// The per-game lists (engine, buffers, FG path; CUSAxxxxx=<n>) are written from the games in the app's list. A game that is not in it now keeps its line:
+// a start whose scan failed (the jailbreak did not work) knows few games or none, and must not forget what the player chose for the others.
+static size_t keep_absent_append(const App *a, const char *path, char *buf, size_t cap, size_t n)
+{
+    size_t m = 0; char *old = (char *)read_all(path, &m);
+    for (char *p = old; p && *p; ) {
+        size_t l = strcspn(p, "\r\n");
+        char id[12];
+        if (l > 10 && l < 24 && !strncmp(p, "CUSA", 4) && strspn(p + 4, "0123456789") == 5 && p[9] == '=' && n + l + 2 < cap) {
+            memcpy(id, p, 9); id[9] = 0;
+            if (!find_game(a, id)) { memcpy(buf + n, p, l); n += l; buf[n++] = '\n'; }
+        }
+        p += l; while (*p == '\r' || *p == '\n') p++;
+    }
+    free(old);
+    return n;
+}
 static void save_settings(App *a)
 {
     char buf[2048], path[96];
     settings_slim(&a->defaults, a->post_only);
     for (int i = 0; i < a->ngames; i++) settings_slim(&a->games[i].s, a->post_only);
-    if (file_exists(CFGDIR "/vcfg_off")) {
-        a->turned_off = 1;
-        snprintf(a->status, sizeof(a->status), "VCFG IS TURNED OFF - PRESS CROSS ON 04 PLUGIN TO ENABLE");
-        vlog("settings not saved: vcfg_off=1\n");
-        return;
-    }
+    if (say_off(a)) { vlog("settings not saved: vcfg_off=1\n"); return; }
     sceKernelMkdir(CFGDIR, 0777);
     g_write_failed = 0;
     const unsigned combo = menu_combo_sanitize(a->menu_combo);   // validated mask, written to every file the plugins read
@@ -1820,34 +1196,25 @@ static void save_settings(App *a)
              a->update_host[0] ? a->update_host : "62.60.230.108",
              (a->update_port > 0 && a->update_port <= 65535) ? a->update_port : 80,
              a->update_path[0] == '/' ? a->update_path : "/vcfg/beta");
+    if (g_recipes_done) { size_t bl = strlen(buf); snprintf(buf + bl, sizeof(buf) - bl, RECIPES_KEY "=1\n"); }
     pro_try_append(buf, sizeof(buf), a->pro_try);
     fg_path_append(buf, sizeof(buf), a->fg_path);
     write_all(CFGDIR "/vcfg_launcher.ini", buf, strlen(buf));
-    for (int i = 0; i < a->ngames; i++) {
-        if (!a->games[i].dev.manual_mode) {
-            a->games[i].eng_sel = SEL_AUTO;
-            a->games[i].buf_sel = BUF_AUTO;
-        }
-    }
+    notify_save(a->notify);
     {
         static char eb[MAPMAX * 16]; size_t en = 0;
         for (int i = 0; i < a->ngames; i++)
             if (a->games[i].eng_sel != SEL_AUTO && en + 16 < sizeof(eb))
                 en += (size_t)snprintf(eb + en, sizeof(eb) - en, "%s=%d\n", a->games[i].id, a->games[i].eng_sel);
+        en = keep_absent_append(a, ENGFILE, eb, sizeof(eb), en);
         if (en) write_all(ENGFILE, eb, en); else remove(ENGFILE);
-    }
-    {
-        static char bb[MAPMAX * 16]; size_t bn = 0;
-        for (int i = 0; i < a->ngames; i++)
-            if (a->games[i].buf_sel != BUF_AUTO && bn + 16 < sizeof(bb))
-                bn += (size_t)snprintf(bb + bn, sizeof(bb) - bn, "%s=%d\n", a->games[i].id, a->games[i].buf_sel);
-        if (bn) write_all(BUFFILE, bb, bn); else remove(BUFFILE);
     }
     {
         static char fb[MAPMAX * 16]; size_t fn = 0;
         for (int i = 0; i < a->ngames; i++)
             if (a->games[i].fgp_sel != FGS_GLOBAL && fn + 16 < sizeof(fb))
                 fn += (size_t)snprintf(fb + fn, sizeof(fb) - fn, "%s=%d\n", a->games[i].id, a->games[i].fgp_sel);
+        fn = keep_absent_append(a, FGPFILE, fb, sizeof(fb), fn);
         if (fn) write_all(FGPFILE, fb, fn); else remove(FGPFILE);
     }
     for (int i = 0; i < a->ngames; i++) {
@@ -1859,24 +1226,13 @@ static void save_settings(App *a)
             write_all(CFGDIR "/vcfg.ini", buf, strlen(buf));
         }
         if (!uses_vcfg_ini(g) || ov_only(a, g) || post_only(a, g) || hz_only(g)) {   // overlay/hz-only also writes config-<TITLE>.ini for the classic engine
-            int bmode = game_buf(g);
-            int pcopy = d->manual_mode ? ((g->buf_sel == BUF_2BUF) ? 1 : (g->buf_sel == BUF_STD) ? 2 : 0) : 0;
-            int sm = d->manual_mode ? d->shave_mode : 0;
-            int rm = d->manual_mode ? d->reg_mode   : 0;
-            int po = d->manual_mode ? d->pace_order : 0;
-            int pm = (d->manual_mode || d->post_mid == 3) ? d->post_mid : 0;
-            int ti = d->manual_mode ? k_dev_tiles[d->tile_mode >= 0 && d->tile_mode < 7 ? d->tile_mode : 0] : -1;
             snprintf(path, sizeof(path), CFGDIR "/config-%s.ini", g->id);
             // FORCEFG and the experimental keys (force_fg, post_budget, late_tail, fade_hi) have no app row: the old
             // file text is kept until the new text is built, and keep_keys_append carries each key that is on.
             size_t cn = 0;
             unsigned char *cb = read_all(path, &cn);
-            int lk = d->manual_mode || (g->opt.changed & OPTB_LOCK) ? k_dev_locks[d->fps_lock >= 0 && d->fps_lock < DEV_LOCKS ? d->fps_lock : 0]
+            int lk = (g->opt.changed & OPTB_LOCK) ? k_dev_locks[d->fps_lock >= 0 && d->fps_lock < DEV_LOCKS ? d->fps_lock : 0]
                                     : lock_from_ini(cb ? (const char *)cb : "");   // set in the game's menu: kept
-            if (cb && !d->manual_mode && pm == 0 && ini_int((const char *)cb, "post_mid", 0) == 3) {
-                pm = 3;
-                d->post_mid = 3;
-            }
             int op = a->overlay_opacity;
             if (cb && !a->opacity_dirty) {
                 int old_op = ini_int((const char *)cb, "menu_opacity", -1);
@@ -1884,11 +1240,16 @@ static void save_settings(App *a)
             }
             snprintf(buf, sizeof(buf),
                      "framegen=%d\npreset=%d\nsharpness=%d\nenhance=%d\noverlay=%d\nmenu_opacity=%d\nmenu_combo=%u\n"
-                     "manual_mode=%d\ntwo_buffer=%d\npresent_copy=%d\nshave_mode=%d\nreg_mode=%d\npace_order=%d\npost_mid=%d\nfps_lock=%d\nlock_rule=1\ntile_idx=%d\n"
+                     "fps_lock=%d\nlock_rule=1\n"
                      "below30=%d\nshallow_queue=%d\nfg_ver=%d\ntarget_hz=%d\nfg_mult=%d\n",
                      s->fg, s->preset, s->sharp, s->enhance, s->overlay, op, combo,
-                     d->manual_mode, bmode == BUF_2BUF, pcopy, sm, rm, po, pm, lk, ti, s->b30, s->shq,
-                     s->fg_ver, s->target_hz, s->fg_mult);
+                     lk, s->b30, s->shq, s->fg_ver, s->target_hz, s->fg_mult);
+            // manual_mode=1 is in the file only when somebody has written it there: then all keys of that kind are his, and keep_rest_append carries them
+            if (!cb || ini_int((const char *)cb, "manual_mode", 0) == 0) {
+                size_t bl = strlen(buf);
+                snprintf(buf + bl, sizeof(buf) - bl, "manual_mode=0\ntwo_buffer=%d\npresent_copy=0\nshave_mode=0\nreg_mode=0\npace_order=0\npost_mid=%d\ntile_idx=-1\n",
+                         game_buf(g) == BUF_2BUF, cb && ini_int((const char *)cb, "post_mid", 0) == 3 ? 3 : 0);
+            }
             pro_try_append(buf, sizeof(buf), a->pro_try);   // PROTRY: the plugin reads pro_try from this file
             const int fgp = game_fg_path(a, g);
             fg_path_append(buf, sizeof(buf), fgp);   // ENGSEL: and fg_path
@@ -1904,11 +1265,8 @@ static void save_settings(App *a)
             if (post_only(a, g)) { size_t bl = strlen(buf); snprintf(buf + bl, sizeof(buf) - bl, "post_only=1\n"); }
             if (!s->fg && g->menu_off) { size_t bl = strlen(buf); snprintf(buf + bl, sizeof(buf) - bl, "menu_off=%d\n", g->menu_off); }   // for the app's next start; the plugin does not read it
             write_all(path, buf, strlen(buf));
-            snprintf(path, sizeof(path), CFGDIR "/tile_%s", g->id);
-            if (ti >= 0) { char tb[16]; snprintf(tb, sizeof(tb), "%d\n", ti); write_all(path, tb, strlen(tb)); }
-            else remove(path);
-            // Safe mode is forgotten only for the game the player has just switched on (R3, R2 and 05 DEV AUTO remove it
-            // themselves): a save writes every game, and an unrelated one must not undo another game's safe mode.
+            // Safe mode is forgotten only for the game the player has just switched on (R3 removes it
+            // itself): a save writes every game, and an unrelated one must not undo another game's safe mode.
             if (turned_on) {
                 snprintf(path, sizeof(path), CFGDIR "/safe-%s.state", g->id); remove(path);
                 snprintf(path, sizeof(path), CFGDIR "/safe-%s.boot", g->id); remove(path);
@@ -1925,133 +1283,77 @@ static void save_settings(App *a)
     for (int i = 0; i < a->ngames; i++) if (a->games[i].installed) a->games[i].opt.changed = 0u;
     vlog("settings saved\n");
 }
-static void addlog(App *a, const char *msg);
-static void remap_if_changed(App *a);
-static void reset_pipeline_keys(const char *id)
+// RETRY: the plugin searches a game for motion vectors again that it has given up on. What it has found stays; the files are one for each scene
+// size (gvcache-<id>.txt, -full, -<pitch>), and the last line, the plugin's stamp, has to stay the last. Returns how many could not be changed.
+static int vectors_ask_again(const char *id)
 {
-    char path[96]; size_t n = 0;
-    snprintf(path, sizeof(path), CFGDIR "/config-%s.ini", id);
-    unsigned char *b = read_all(path, &n);
-    if (!b) return;
-    size_t m = drop_pipeline_keys((char *)b);
-    write_all(path, b, m);
-    free(b);
-}
-static void do_reset_dev(App *a)
-{
-    if (!a->ngames) return;
-    if (file_exists(CFGDIR "/vcfg_off")) {
-        a->turned_off = 1;
-        snprintf(a->status, sizeof(a->status), "VCFG IS TURNED OFF - PRESS CROSS ON 04 PLUGIN TO ENABLE");
-        addlog(a, a->status);
-        return;
+    char names[16][64], start[32];
+    int n = 0, left = 0;
+    snprintf(start, sizeof(start), "gvcache-%s", id);
+    DIR *d = opendir(CFGDIR);
+    struct dirent *e;
+    while (d && n < 16 && (e = readdir(d))) {
+        const size_t l = strlen(start), all = strlen(e->d_name);
+        if (all >= sizeof(names[0]) || all < l + 4 || strncmp(e->d_name, start, l) || (e->d_name[l] != '.' && e->d_name[l] != '-') || strcmp(e->d_name + all - 4, ".txt")) continue;
+        snprintf(names[n++], sizeof(names[0]), "%s", e->d_name);
     }
-    Game *g = &a->games[a->sel];
-    char path[96];
-    g->eng_sel = SEL_AUTO;
-    g->buf_sel = BUF_AUTO;
-    g->s.b30   = 0;
-    g->s.shq   = 0;
-    const int lk = g->dev.fps_lock;   // stays in the file: the row shows it
-    memset(&g->dev, 0, sizeof(g->dev));
-    g->dev.fps_lock = lk;
-    reset_pipeline_keys(g->id);
-    snprintf(path, sizeof(path), CFGDIR "/safe-%s.state", g->id); remove(path);
-    snprintf(path, sizeof(path), CFGDIR "/safe-%s.boot", g->id);  remove(path);
-    snprintf(path, sizeof(path), CFGDIR "/adapt-%s.ini", g->id);  remove(path);
-    snprintf(path, sizeof(path), CFGDIR "/crash-%s.txt", g->id);  remove(path);
-    snprintf(path, sizeof(path), CFGDIR "/regdefer-%s", g->id);   remove(path);
-    snprintf(path, sizeof(path), CFGDIR "/tile_%s", g->id);       remove(path);
-    save_settings(a);
-    remap_if_changed(a);
-    refresh_dev_status(g);
-    snprintf(a->status, sizeof(a->status), "AUTO (ALGORITHM) RESTORED FOR %s", g->id);
-    addlog(a, a->status);
+    if (d) closedir(d);
+    for (int i = 0; i < n; i++) {
+        char path[128];
+        size_t len = 0, o = 0;
+        snprintf(path, sizeof(path), CFGDIR "/%s", names[i]);
+        char *b = (char *)read_all(path, &len);
+        if (!b) continue;
+        for (size_t p = 0; p < len;) {
+            size_t q = p;
+            while (q < len && b[q] != '\n') q++;
+            if (q < len) q++;
+            if (strncmp(b + p, "none ", 5) && strncmp(b + p, "vfails ", 7) && strncmp(b + p, "vfttl ", 6)) { memmove(b + o, b + p, q - p); o += q - p; }
+            p = q;
+        }
+        if (o < len && write_all(path, b, o) != 0) left++;
+        free(b);
+    }
+    return left;
 }
 // R3: forget the plugin's failure notes of the selected game so it tries again. Settings (config-, tile_) stay. So does what the plugin has
 // found and what works (Render scale, Unlock FPS, the healed start), unless the last start crashed or ended too early: then it may be the reason.
+// A search for a render size that is not over goes on where it was (size_ask_again).
 static void do_retry_game(App *a)
 {
     if (!a->ngames) return;
-    if (file_exists(CFGDIR "/vcfg_off")) {
-        a->turned_off = 1;
-        snprintf(a->status, sizeof(a->status), "VCFG IS TURNED OFF - PRESS CROSS ON 04 PLUGIN TO ENABLE");
-        addlog(a, a->status);
-        return;
-    }
+    if (say_off(a)) { addlog(a, a->status); return; }
     static const char *const k_gone[] = {
         "safe-%s.state", "safe-%s.boot", "regdefer-%s", "state-%s.ini", "classic-%s.auto",
         "late60-%s.strike", "camvec-%s.strike", "pro_try-%s.strike", "pro_cls-%s.strike", "netpool-%s.nopool",
-        "netpool_scan-%s.refused", "scanout-%s.miss", "scanout-%s.lost", "canvres-%s.lost", "ownpool-%s.low", "early-%s.strike" };
+        "netpool_scan-%s.refused", "scanout-%s.miss", "scanout-%s.lost", "canvres-%s.lost", "ownpool-%s.low", "early-%s.strike",
+        "hz_died-%s", "flex120-%s", "lowmem-%s.txt" };
     Game *g = &a->games[a->sel];
     char path[128], fmt[64], prev[128];
     const int died = g->dev.has_crash || g->dev.safe_state >= 2;
     int left = 0;
+    snprintf(prev, sizeof(prev), CFGDIR "/crash-%s.txt", g->id);
+    const int report = file_exists(prev);
     for (size_t i = 0; i < sizeof(k_gone) / sizeof(k_gone[0]); i++) {
         snprintf(fmt, sizeof(fmt), CFGDIR "/%s", k_gone[i]);
         snprintf(path, sizeof(path), fmt, g->id);
         if (file_exists(path) && remove(path) != 0) left++;
     }
+    for (size_t i = 0; i < LOST_N; i++) {
+        snprintf(fmt, sizeof(fmt), CFGDIR "/%s", k_lost[i]);
+        snprintf(path, sizeof(path), fmt, g->id);
+        if (file_exists(path) && remove(path) != 0) left++;
+    }
     for (int i = 0; i < NOTE_N; i++)
-        if ((note_gave_up(i, g->id, path, sizeof(path)) || died) && file_exists(path) && remove(path) != 0) left++;
+        if ((note_gave_up(i, g->id, path, sizeof(path)) || died) && file_exists(path) && !(!i && size_ask_again(g->id, path, report)) && remove(path) != 0) left++;
+    left += vectors_ask_again(g->id);
     snprintf(path, sizeof(path), CFGDIR "/crash-%s.txt", g->id);
     snprintf(prev, sizeof(prev), CFGDIR "/crash-%s.prev.txt", g->id);
     if (file_exists(path)) { remove(prev); if (rename(path, prev) != 0) left++; }
+    (void)crash_hold(g->id, 1);
     refresh_dev_status(g);
     if (left) snprintf(a->status, sizeof(a->status), "RETRY: %d FAILURE NOTES OF %s COULD NOT BE CLEARED", left, g->id);
     else snprintf(a->status, sizeof(a->status), "RETRY: OLD FAILURE NOTES CLEARED FOR %s - LAUNCH WITH SQUARE", g->id);
-    addlog(a, a->status);
-}
-static void do_apply_advice(App *a)
-{
-    if (!a->ngames) return;
-    if (file_exists(CFGDIR "/vcfg_off")) {
-        a->turned_off = 1;
-        snprintf(a->status, sizeof(a->status), "VCFG IS TURNED OFF - PRESS CROSS ON 04 PLUGIN TO ENABLE");
-        addlog(a, a->status);
-        return;
-    }
-    Game *g = &a->games[a->sel];
-    DevCfg *d = &g->dev;
-    char path[96];
-    refresh_dev_status(g);
-    if (d->diag_kind == DIAG_GPU_HEADROOM) {   // the fix is a game setting; engine, buffers, pacing and adapt-*.ini stay
-        snprintf(a->status, sizeof(a->status), "NO GPU HEADROOM ON %s: LOWER SHARPNESS / AA (NOTHING CHANGED)", g->id);
-        addlog(a, a->status);
-        return;
-    }
-    if (d->rec_applied && g->s.fg && !d->has_adapt && !g->s.b30 && !g->s.shq) {
-        snprintf(a->status, sizeof(a->status), "ADVISOR PROFILE ALREADY ACTIVE FOR %s (NO CHANGES)", g->id);
-        addlog(a, a->status);
-        return;
-    }
-    int focus_row = d->rec_row > 0 ? d->rec_row : 0;
-    d->manual_mode = d->rec_manual;
-    g->eng_sel     = d->rec_eng_sel;
-    g->buf_sel     = d->rec_buf_sel;
-    d->shave_mode  = d->rec_shave_mode;
-    d->reg_mode    = d->rec_reg_mode;
-    d->pace_order  = d->rec_pace_order;
-    d->post_mid    = d->rec_post_mid;
-    if (d->rec_manual) d->fps_lock = d->rec_fps_lock;
-    d->tile_mode   = d->rec_tile_mode;
-    g->s.fg  = 1;
-    g->s.b30 = 0;
-    g->s.shq = 0;
-    if (!d->manual_mode && d->post_mid == 0) reset_pipeline_keys(g->id);
-    if (focus_row >= 1 && focus_row <= 7) a->row = focus_row;
-    snprintf(path, sizeof(path), CFGDIR "/safe-%s.state", g->id); remove(path);
-    snprintf(path, sizeof(path), CFGDIR "/safe-%s.boot", g->id);  remove(path);
-    snprintf(path, sizeof(path), CFGDIR "/adapt-%s.ini", g->id);  remove(path);
-    if (!d->manual_mode) {
-        snprintf(path, sizeof(path), CFGDIR "/tile_%s", g->id);   remove(path);
-    }
-    save_settings(a);
-    remap_if_changed(a);
-    refresh_dev_status(g);
-    snprintf(a->status, sizeof(a->status),
-             d->manual_mode ? "ADVISOR PROFILE APPLIED & SAVED FOR %s!" : "ADVISOR AUTO PROFILE APPLIED FOR %s!",
-             g->id);
     addlog(a, a->status);
 }
 
@@ -2060,12 +1362,6 @@ static void do_apply_advice(App *a)
 // Instead, VCFG maps every installed CUSAxxxxx title explicitly and strips any stale VCFG entry from [default].
 // Only titles that are on this console: GoldHEN reads the whole file at the start of every app, into the heap of that app and without a
 // check of what malloc returns (plugin_loader/source/config.c), and the full table is about 190 sections on a console with a few games.
-static int is_cusa_id(const char *s)
-{
-    if (!s || strlen(s) != 9 || strncmp(s, "CUSA", 4) != 0) return 0;
-    for (int i = 4; i < 9; i++) if (s[i] < '0' || s[i] > '9') return 0;
-    return 1;
-}
 typedef struct { char id[12]; const char *prx; const char *why; int guess; } Map;   // why: the reason prx is NULL, for the log; guess: see build_map
 static Map g_map[MAPMAX]; static int g_nmap;
 // CUSA folder names the startup scan saw under any user/app or appmeta listing, installed or not. A section of ours
@@ -2455,8 +1751,8 @@ static int dev_plugins_state(void)
     if (st == 2) { remove(DEVFILE); g_dev_other = 1; st = 0; }
     return st;
 }
-// 0 nothing installed, 1 in place, 2 the package's files must be installed, 3 a valid pushed set whose plugins.ini
-// lines are wrong (the mapping is repaired, the pushed files stay), 4 a pushed set that could not be checked now
+// 0 nothing installed, 1 in place, 2 the package's files must be installed, 3 the files are right (the package's, an update's or a pushed set)
+// and only the plugins.ini lines are wrong (the mapping is repaired, nothing else is touched), 4 a pushed set that could not be checked now
 // (nothing is installed or replaced at this start)
 // g_upd_diag: the last plugin_state's OTA diagnostics line (from the same scan that hashed the live plugins)
 static char g_upd_diag[400];
@@ -2488,8 +1784,7 @@ static int plugin_state(void)   // after build_map
         if (!st) break;
     }
     size_t n; unsigned char *ini = read_all(INI, &n);
-    if (st == 1 && !ini_state_ok((char *)ini, map_lines())) st = dev == 1 ? 3 : 2;
-    if (st == 2 && upd_ok && dev == 0 && !ini_state_ok((char *)ini, map_lines())) st = 3;
+    if (st == 1 && !ini_state_ok((char *)ini, map_lines())) st = dev == -1 ? 2 : 3;   // the files are right: an install would only cost the player's choices
     free(ini);
     if ((dev == -2 || unknown) && st) st = 4;
     return st;
@@ -2519,7 +1814,8 @@ static const char *plugin_reason_of(int off, int st, int dev, int other)
     return dev == 1 ? "DEV_PUSH" : NULL;
 }
 // "Turned off" marker: the app installs and maps the plugin by itself at every start, so a plain Square (remove from plugins.ini) was undone
-// by the next start. While this file exists the app neither installs nor maps anything; Cross (install) removes it.
+// by the next start. While this file exists the app neither installs, maps nor sends anything by itself, and the plugins stay idle in a game
+// (vcfg_is_turned_off). Cross removes it.
 #define OFFFILE CFGDIR "/vcfg_off"
 static int is_off(void) { FILE *f = fopen(OFFFILE, "rb"); if (f) { fclose(f); return 1; } return 0; }
 static void set_off(int on) { if (on) write_all(OFFFILE, "1\n", 2); else remove(OFFFILE); }
@@ -2543,21 +1839,58 @@ static void dm_diag_flags(void)
     }
 }
 #endif
+// Backups of plugins.ini: plugins.ini.vcfg_backup_<time>, made before each change of the file. The time in a name, 0 for any other name.
+#define INI_BACKUPS 5
+static long long ini_backup_time(const char *name)
+{
+    static const char pfx[] = "plugins.ini.vcfg_backup_";
+    if (strncmp(name, pfx, sizeof(pfx) - 1) != 0) return 0;
+    const char *d = name + sizeof(pfx) - 1; size_t l = strspn(d, "0123456789");
+    return l && l < 19 && !d[l] ? atoll(d) : 0;
+}
+// Deletes the oldest ones down to INI_BACKUPS. made: the one just written, which stays whatever the console's clock says.
+static void ini_backups_prune(long long made)
+{
+    for (;;) {
+        DIR *d = opendir("/data/GoldHEN"); if (!d) return;
+        struct dirent *e; int n = 0; long long old = 0;
+        while ((e = readdir(d))) {
+            long long t = ini_backup_time(e->d_name);
+            if (!t || t == made) continue;
+            n++; if (!old || t < old) old = t;
+        }
+        closedir(d);
+        char p[128]; snprintf(p, sizeof(p), INI ".vcfg_backup_%lld", old);
+        if (n < INI_BACKUPS || remove(p) != 0) return;
+    }
+}
 static int do_ini(App *a, int install)
 {
     size_t n = 0; unsigned char *ini = read_all(INI, &n);
     // Only a plugins.ini that is PROVEN absent may be written from nothing: one that is there and cannot be read (mode,
     // I/O error, no memory) holds the user's other plugins and has no backup yet.
+    const int there = ini != NULL;
     if (!ini && path_state(INI) == 0) { ini = (unsigned char *)strdup(""); n = 0; if (!ini) return -1; }
     else if (!ini) { addlog(a, "CANNOT READ PLUGINS.INI - NOTHING CHANGED"); return -1; }
-    else { char bk[128]; snprintf(bk, sizeof(bk), INI ".vcfg_backup_%lld", (long long)time(NULL)); if (write_all(bk, ini, n)) { free(ini); addlog(a, "CANNOT BACK UP PLUGINS.INI"); return -1; } }
     build_map(a);
 #ifdef VCFG_DM_DIAG
     if (install) dm_diag_flags();
 #endif
-    size_t un = 0; char *u = ini_update((char *)ini, install, &un); free(ini);
-    if (!u) { addlog(a, "PLUGINS.INI TOO LARGE"); return -1; }
+    size_t un = 0; char *u = ini_update((char *)ini, install, &un);
+    if (!u) { free(ini); addlog(a, "PLUGINS.INI TOO LARGE"); return -1; }
+    if (there && un == n && !memcmp(u, ini, n)) {
+        free(ini); free(u); addlog(a, install ? "PLUGINS.INI IS UP TO DATE" : "NO VCFG IN PLUGINS.INI");
+        return 0;
+    }
+    long long made = there ? (long long)time(NULL) : 0;
+    if (there) {
+        char bk[128];
+        do snprintf(bk, sizeof(bk), INI ".vcfg_backup_%lld", made); while (path_state(bk) == 1 && ++made);   // two changes in one second
+        if (write_all(bk, ini, n)) { free(ini); free(u); addlog(a, "CANNOT BACK UP PLUGINS.INI"); return -1; }
+    }
+    free(ini);
     int rc = write_verified(INI, u, un); vlog("plugins.ini rc=%d\n%s\n", rc, u); free(u);
+    if (!rc && there) ini_backups_prune(made);
     if (!rc) vlog("%s", g_ini_ev);
     addlog(a, rc ? "CANNOT WRITE PLUGINS.INI" : (install ? "PLUGINS.INI BACKED UP, GAMES MAPPED" : "VCFG REMOVED FROM PLUGINS.INI"));
     return rc;
@@ -2565,12 +1898,16 @@ static int do_ini(App *a, int install)
 static int clean_dir(const char *dir, const char *const *prefixes, int np, const char *suffix);
 static uint64_t exp_sig(const App *a);
 static uint64_t g_exp_written;
+// The player's DEBUG LOG: OFF. The kit brings debug_log with "1" at every start, and the plugins ask only whether that file is there.
+#define DEBUG_LOG_OFF CFGDIR "/debug_log_off"
+static int g_kit_missing;   // sync_bb_kit: files of the kit that are not in place (05 CHECK-UP)
 static void sync_bb_kit(App *a)
 {
     sceKernelMkdir(CFGDIR, 0777);
     int copied = 0, kept = 0, failed = 0;
     for (int i = 0; i < (int)(sizeof(k_bb_kit) / sizeof(k_bb_kit[0])); i++) {
         char src[96], dst[96], m[96]; size_t n1 = 0, n2 = 0;
+        if (!strcmp(k_bb_kit[i], "debug_log") && file_exists(DEBUG_LOG_OFF)) continue;
         snprintf(src, sizeof(src), "/app0/bb_probe/%s", k_bb_kit[i]);
         snprintf(dst, sizeof(dst), CFGDIR "/%s", k_bb_kit[i]);
         unsigned char *sb = read_all(src, &n1);
@@ -2597,6 +1934,7 @@ static void sync_bb_kit(App *a)
             copied++;
         }
     }
+    g_kit_missing = failed;
     if (copied > 0 || failed > 0) {
         char m[96];
         snprintf(m, sizeof(m), "BB_PROBE KIT: %d WRITTEN, %d UNCHANGED%s", copied, kept, failed ? ", ERRORS!" : "");
@@ -2639,7 +1977,7 @@ static void do_install(App *a)
             snprintf(m, sizeof(m), "CANNOT INSTALL %s", k_files[i]); addlog(a, m);
             snprintf(a->status, sizeof(a->status), "%s", m); return;
         }
-        struct stat sb; size_t sz = (stat(dst, &sb) == 0 && sb.st_size > 0) ? (size_t)sb.st_size : 0;
+        size_t sz = 0; file_stat(dst, NULL, &sz);
         snprintf(m, sizeof(m), "COPIED %s (%zu KB)", k_files[i], sz / 1024); addlog(a, m);
     }
 #if defined(VCFG_ENABLE_SELF_UPDATE) && VCFG_ENABLE_SELF_UPDATE
@@ -2662,15 +2000,6 @@ static void do_install(App *a)
         "pace_timer_", "post_mid_only_"
     };
     clean_dir(CFGDIR, stale_pfx, (int)(sizeof(stale_pfx) / sizeof(stale_pfx[0])), NULL);
-    remove(ENGFILE);
-    remove(BUFFILE);
-    for (int i = 0; i < a->ngames; i++) {
-        a->games[i].eng_sel = SEL_AUTO;
-        a->games[i].buf_sel = BUF_AUTO;
-        const int lk = a->games[i].dev.fps_lock;
-        memset(&a->games[i].dev, 0, sizeof(a->games[i].dev));
-        a->games[i].dev.fps_lock = lk;
-    }
     a->debug_log = file_exists(CFGDIR "/debug_log");
     save_settings(a);
     do_ini(a, 1);
@@ -2678,7 +2007,7 @@ static void do_install(App *a)
     a->plugin_state = plugin_state();
 }
 
-// Delete every VCFG file (plugins.ini mapping, plugin binaries, and EVERYTHING in /data/bb_probe). The app stays off until Cross.
+// WIPE ALL: delete every VCFG file (plugins.ini mapping, plugin binaries, and EVERYTHING in /data/bb_probe). The app stays off until Cross.
 static int clean_dir(const char *dir, const char *const *prefixes, int np, const char *suffix)
 {
     DIR *d = opendir(dir); if (!d) return 0; int n = 0; struct dirent *e;
@@ -2702,8 +2031,13 @@ static int clean_dir(const char *dir, const char *const *prefixes, int np, const
     }
     closedir(d); return n;
 }
+// The report WIPE ALL leaves behind: outside the folders it empties, one file, written over by the next wipe that has logs to lose.
+#define WIPE_REPORT "/data/vcfg_report_before_wipe.txt"
+static char *report_for_wipe(App *a, size_t *n);
 static void do_clean(App *a)
 {
+    // Made before anything is deleted, written after it: the wipe itself makes the room for it on a full drive.
+    size_t rn = 0; char *rep = report_for_wipe(a, &rn);
     do_ini(a, 0);
     static const char *const plug[] = { "vcfg", "bb_probe" };
     int np = clean_dir("/data/GoldHEN/plugins", plug, 2, ".prx");
@@ -2730,10 +2064,10 @@ static void do_clean(App *a)
     a->overlay_opacity = 80;
     a->menu_combo = MENU_COMBO_DEFAULT;
     a->dark_theme = 1;
+    a->notify = 1; a->old_recipes = 0;
     for (int i = 0; i < a->ngames; i++) {
         Game *g = &a->games[i];
         g->eng_sel = SEL_AUTO;
-        g->buf_sel = BUF_AUTO;
         g->fgp_sel = FGS_GLOBAL;
         memset(&g->dev, 0, sizeof(g->dev));
         g->opt = GAMEOPT_DEFAULT; g->menu_off = 0;
@@ -2743,17 +2077,22 @@ static void do_clean(App *a)
         refresh_dev_status(g);
     }
     char m[96]; snprintf(m, sizeof(m), "WIPED %d PLUGINS + %d FILES & RESET RAM.", np, nc); addlog(a, m);
+    if (rep) {
+        int bad = write_verified(WIPE_REPORT, rep, rn);
+        snprintf(m, sizeof(m), bad ? "NO ROOM TO KEEP THE LOGS (%zu KB)" : "THE LOGS ARE KEPT IN ONE FILE (%zu KB): CIRCLE SENDS IT", rn / 1024); addlog(a, m);
+        free(rep);
+    }
     a->plugin_state = plugin_state();
 }
 
-// Per-title fg switches and engine choices change plugins.ini: rewrite it when a switch changed.
+// Per-title fg switches change plugins.ini: rewrite it when a switch changed.
 static uint64_t exp_sig(const App *a)
 {
     uint64_t h = 1469598103934665603ull;
     for (int i = 0; i < a->ngames; i++) {
         for (const char *c = a->games[i].id; *c; c++) { h ^= (uint64_t)(unsigned char)*c; h *= 1099511628211ull; }
         h ^= (uint64_t)(a->games[i].s.fg != 0) + (uint64_t)i * 31u; h *= 1099511628211ull;
-        h ^= (uint64_t)a->games[i].eng_sel * 7u + (uint64_t)i * 131u; h *= 1099511628211ull;   // engine choice changes the mapping
+        h ^= (uint64_t)a->games[i].eng_sel * 7u + (uint64_t)i * 131u; h *= 1099511628211ull;   // the file of the first engine's titles
         h ^= (uint64_t)(ov_only(a, &a->games[i]) || post_only(a, &a->games[i]) || hz_only(&a->games[i])) * 13u + (uint64_t)i * 257u; h *= 1099511628211ull;   // overlay/hz-only keeps a FG-off game mapped
     }
     return h;
@@ -2773,18 +2112,282 @@ static void remap_if_changed(App *a)
     if (!do_ini(a, 1)) g_exp_written = exp_sig(a);
 }
 
-// ---- debug log switch and bug report ----
-#define VCFG_STR2(x) #x
-#define VCFG_STR(x) VCFG_STR2(x)
-#ifdef VCFG_VER
-#define VCFG_VERSION VCFG_STR(VCFG_VER)   // build_pkg.ps1 passes -DVCFG_VER=<version>
-#else
-#define VCFG_VERSION "dev"
+#if defined(VCFG_ENABLE_SELF_UPDATE) && VCFG_ENABLE_SELF_UPDATE
+static void upd_startup_recover(App *a);
+static void upd_write_notice(App *a);
 #endif
+// What follows from plugin_state's answer: at a start, and when Cross turns VCFG on again
+static void settle_plugins(App *a)
+{
+    plugin_reason_set(plugin_reason_of(0, a->plugin_state, g_dev_state, g_dev_other));
+    if (a->plugin_state == 4) {
+        snprintf(a->status, sizeof(a->status), "PLUGINS NOT CHECKED (READ ERROR) - OPEN THE APP AGAIN BEFORE PLAYING");
+    } else if (a->plugin_state == 3) {
+        if (!do_ini(a, 1)) addlog(a, "PLUGINS.INI REPAIRED, PLUGINS AND SETTINGS KEPT");
+        a->plugin_state = plugin_state();
+    } else if (a->plugin_state != 1) {
+        addlog(a, a->plugin_state ? "UPDATING PLUGINS" : "INSTALLING PLUGINS");
+        do_install(a);
+        load_settings(a);
+    } else {
+        remap_if_changed(a);
+    }
+}
+// TURN OFF: the marker, and VCFG's lines out of plugins.ini. Plugin files, settings and logs stay. (From 2.34 to 2.38-beta4 it was a second WIPE ALL.)
+// The marker comes first: with it the plugin does nothing in a game, even when plugins.ini cannot be written.
+static void do_turn_off(App *a)
+{
+    if (say_off(a)) return;
+    if (a->dirty) save_settings(a);   // a change of the last moment: nothing is saved while off
+    set_off(1);
+    if (!is_off()) {
+        snprintf(a->status, sizeof(a->status), "NOT TURNED OFF: CANNOT WRITE THE FILES (IS THE DRIVE FULL?)");
+        addlog(a, a->status);
+        return;
+    }
+    a->turned_off = 1;
+    const int rc = do_ini(a, 0);
+    plugin_reason_set(NULL);
+    a->plugin_state = plugin_state();
+#if defined(VCFG_ENABLE_SELF_UPDATE) && VCFG_ENABLE_SELF_UPDATE
+    upd_write_notice(a);
+#endif
+    snprintf(a->status, sizeof(a->status), rc ? "VCFG IS TURNED OFF. PLUGINS.INI IS UNCHANGED, THE PLUGIN STAYS IDLE. CROSS TURNS IT ON."
+                                              : "VCFG IS TURNED OFF. SETTINGS AND LOGS ARE KEPT. CROSS TURNS IT ON.");
+    addlog(a, a->status);
+}
+// Cross: installs the package's plugins again. While VCFG is off it takes the marker away and then does what a start does: after TURN OFF the files
+// are there and only the lines come back, after WIPE ALL or with a newer package it installs.
+static void do_cross(App *a)
+{
+    if (!is_off()) { do_install(a); return; }
+    set_off(0);
+    if (say_off(a)) return;
+    a->turned_off = 0;
+    a->status[0] = 0;
+    if (a->dirty) save_settings(a);   // what was changed in the app meanwhile
+#if defined(VCFG_ENABLE_SELF_UPDATE) && VCFG_ENABLE_SELF_UPDATE
+    upd_startup_recover(a);
+#endif
+    build_map(a);
+    a->plugin_state = plugin_state();
+    settle_plugins(a);
+    g_exp_written = exp_sig(a);
+#if defined(VCFG_ENABLE_SELF_UPDATE) && VCFG_ENABLE_SELF_UPDATE
+    upd_write_notice(a);
+#endif
+    if (!a->status[0]) snprintf(a->status, sizeof(a->status), "VCFG IS ON AGAIN.");
+}
+
+// ---- 05 CHECK-UP: clean-up and installation ----
+// Files of VCFG in CFGDIR that nothing needs any more: the recordings and logs of a game that is not on this console, and the recordings a game has left from an older
+// version of itself. Settings, what has been learned about a game (gvcache, rmode, uncap, canvres, fgok ...) and the choice lists stay: they are tiny, and a game that
+// comes back starts right with them. "Not on this console" needs every folder that would show the game: seen_gone, and no external drive away.
+enum { SEEN_APP = 1, SEEN_META = 2, SEEN_EXT = 4 };   // in a user/app folder, in /user/appmeta, in /user/appmeta/external
+static unsigned char g_seen_at[MAPMAX];
+static void seen_at(const char *id, int where)
+{
+    for (int i = 0; i < g_nseen; i++) if (!strcmp(g_seen[i], id)) { g_seen_at[i] |= (unsigned char)where; return; }
+}
+static int drive_away(void)   // a title is registered on extended storage, and no drive that is here has it
+{
+    for (int i = 0; i < g_nseen; i++) if ((g_seen_at[i] & SEEN_EXT) && !(g_seen_at[i] & SEEN_APP)) return 1;
+    return 0;
+}
+// A file name of the clean-up: 0 = none of it, 1 = goes with its game, 2 = a recording of version ver of the game. id = the title in the name
+static int clean_name(const char *name, char id[12], char ver[16])
+{
+    static const char *const k_pre[] = { "evpack-", "profile-", "scan-", "trace-", "boot-" };
+    const char *p = strstr(name, "CUSA");
+    size_t pl = 0;
+    ver[0] = 0;
+    if (!p) return 0;
+    snprintf(id, 12, "%.9s", p);
+    if (!is_cusa_id(id) || (p[9] >= '0' && p[9] <= '9')) return 0;
+    for (size_t i = 0; i < sizeof(k_pre) / sizeof(k_pre[0]); i++) if (!strncmp(name, k_pre[i], strlen(k_pre[i])) && p == name + strlen(k_pre[i])) pl = i + 1;
+    if (!pl) return p > name && p[-1] == '-' && (strstr(p, ".old") || strstr(p, ".prev"));   // the copy of a start before: crash-<TITLE>.prev.txt, gvw-<TITLE>.old.txt
+    if (pl <= 2 && p[9] == '-') {   // evpack-<TITLE>-01.00-a.bin, profile-<TITLE>-01.00.old.bin
+        size_t n = strspn(p + 10, "0123456789.");
+        while (n && p[10 + n - 1] == '.') n--;
+        if (n == 5 && p[12] == '.' && (p[15] == '-' || p[15] == '.')) { memcpy(ver, p + 10, 5); ver[5] = 0; return 2; }
+    }
+    return 1;
+}
+static int clean_wanted(const App *a, const char *name, char id[12], int *gone, int sure)
+{
+    char ver[16];
+    const int k = clean_name(name, id, ver);
+    if (!k) return 0;
+    const Game *g = find_game(a, id);
+    const int has_ver = g && strlen(g->version) == 5 && g->version[2] == '.';
+    *gone = sure && seen_gone(id) && !has_ver;   // a game that is gone stays in the list while its config file is there (load_meta), without a version
+    return *gone || (k == 2 && has_ver && strcmp(ver, g->version) < 0);
+}
+// del = 0: what is there, into the list of the tab. del = 1: the same rules once more, and the files go
+static void do_clean_old(App *a, int del)
+{
+    const int sure = g_seen_ok == 7 && !g_seen_full && !drive_away();
+    int done = 0, failed = 0;
+    uint64_t bytes = 0, row_b[CLEAN_ROWS];
+    a->nclean = a->clean_files = 0; a->clean_kb = 0; a->clean_top = 0;
+    a->clean_state = sure ? CLEAN_LOOKED : CLEAN_NOT_SURE;
+    if (del && say_off(a)) return;
+    DIR *d = opendir(CFGDIR);
+    if (!d) { snprintf(a->clean_msg, sizeof(a->clean_msg), "Cannot read /data/bb_probe."); a->clean_state = CLEAN_NOT_SURE; return; }
+    static char names[4096][72];   // first the names, then the files: nothing is removed from a folder that is being read
+    int nn = 0;
+    struct dirent *e;
+    while ((e = readdir(d)) && nn < 4096) {
+        char id[12];
+        int gone = 0;
+        if (strlen(e->d_name) < sizeof(names[0]) && clean_wanted(a, e->d_name, id, &gone, sure)) snprintf(names[nn++], sizeof(names[0]), "%s", e->d_name);
+    }
+    closedir(d);
+    for (int i = 0; i < nn; i++) {
+        char path[160], id[12];
+        int gone = 0, r = 0;
+        size_t sz = 0;
+        snprintf(path, sizeof(path), CFGDIR "/%s", names[i]);
+        (void)clean_wanted(a, names[i], id, &gone, sure);
+        if (file_stat(path, NULL, &sz) != 0) continue;
+        if (del) {
+            if (remove(path) == 0) { done++; bytes += sz; } else failed++;
+            continue;
+        }
+        while (r < a->nclean && strcmp(a->clean[r].id, id)) r++;
+        a->clean_files++; bytes += sz;
+        if (r == CLEAN_ROWS) continue;   // counted, not named
+        if (r == a->nclean) { memset(&a->clean[r], 0, sizeof(a->clean[r])); snprintf(a->clean[r].id, sizeof(a->clean[r].id), "%s", id); a->clean[r].gone = gone; row_b[r] = 0; a->nclean++; }
+        a->clean[r].files++; row_b[r] += sz; a->clean[r].kb = (uint32_t)((row_b[r] + 1023u) >> 10);
+    }
+    for (int i = 1; i < a->nclean; i++) for (int j = i; j > 0 && a->clean[j].kb > a->clean[j - 1].kb; j--) { CleanRow t = a->clean[j]; a->clean[j] = a->clean[j - 1]; a->clean[j - 1] = t; }
+    if (!del) { a->clean_kb = (uint32_t)((bytes + 1023u) >> 10); return; }
+    char m[96];
+    snprintf(m, sizeof(m), "%d file%s deleted, %u.%u MB free again.", done, done == 1 ? "" : "s", (unsigned)(bytes >> 20), (unsigned)(((bytes & 0xFFFFFu) * 10u) >> 20));
+    if (failed) snprintf(m, sizeof(m), "%d files deleted, %d could not be deleted.", done, failed);
+    snprintf(a->clean_msg, sizeof(a->clean_msg), "%s", m);
+    addlog(a, m);
+}
+// Is another plugin that changes the frames on where VCFG is? other_fg.h knows its name (31 of 79 consoles in the players' reports have it in plugins.ini).
+static int other_fg_games(const App *a, const char *ini, int *all)
+{
+    int n = 0;
+    char sec[24] = "";
+    *all = 0;
+    for (const char *p = ini; p && *p; ) {
+        const size_t l = strcspn(p, "\r\n");
+        char low[200];
+        size_t k = 0;
+        while (l && (*p == ' ' || *p == '\t') && k < l) { p++; k++; }
+        const size_t m = l - k;
+        for (k = 0; k < m && k + 1 < sizeof(low); k++) low[k] = p[k] >= 'A' && p[k] <= 'Z' ? (char)(p[k] + 32) : p[k];
+        low[k] = 0;
+        if (low[0] == '[') { size_t q = strcspn(low + 1, "]"); if (q >= sizeof(sec)) q = sizeof(sec) - 1; memcpy(sec, p + 1, q < m ? q : m); sec[q < m ? q : m] = 0; }
+        else if (low[0] != ';' && low[0] != '#' && other_fg_in_text(low) && strstr(low, ".prx")) {
+            const Game *g = find_game(a, sec);
+            if (!strcmp(sec, "default")) *all = 1;
+            else if (g && g->s.fg) n++;
+        }
+        p += m; while (*p == '\r' || *p == '\n') p++;
+    }
+    return n;
+}
+static int list_any_log(void)   // has a game ever run with the plugin? A trace says so
+{
+    DIR *d = opendir(CFGDIR);
+    int any = 0;
+    for (struct dirent *e; d && !any && (e = readdir(d)); ) any = !strncmp(e->d_name, "trace-CUSA", 10) || !strncmp(e->d_name, "boot-CUSA", 9);
+    if (d) closedir(d);
+    return any;
+}
+// Did the last start of a game find nobody behind GoldHEN's Payload Server? The plugin gets its memory outside the game through it, and says so in
+// netpool-<TITLE>.txt. The port itself is never asked from here: a connection without a payload stops the server.
+static int server_refused(const char *netpool)
+{
+    size_t n = 0;
+    char *b = (char *)read_all(netpool, &n);
+    const int off = b && strstr(b, "nothing listens on ") != NULL;   // refused (errno 61). No answer in time, or NP-NO-CREATOR: the server may have been on
+    free(b);
+    return off;
+}
+static int payload_server_off(void)
+{
+    DIR *d = opendir(CFGDIR);
+    char path[160], best[160] = "";
+    int64_t at = 0, newest = -1;
+    for (struct dirent *e; d && (e = readdir(d)); ) {
+        if (strncmp(e->d_name, "netpool-CUSA", 12) || strlen(e->d_name) != 21 || strcmp(e->d_name + 17, ".txt")) continue;
+        snprintf(path, sizeof(path), CFGDIR "/%s", e->d_name);
+        if (file_stat(path, &at, NULL) == 0 && at > newest) { newest = at; snprintf(best, sizeof(best), "%s", path); }
+    }
+    if (d) closedir(d);
+    return best[0] && server_refused(best);
+}
+static int g_payload_state = -1;   // payload_port_state() as it was seen last: 1 on, 0 off, -1 not known
+static void inst_say(App *a, int bad, const char *fmt, ...) __attribute__((format(printf, 3, 4)));
+static void inst_say(App *a, int bad, const char *fmt, ...)
+{
+    if (a->ninst >= (int)(sizeof(a->inst) / sizeof(a->inst[0]))) return;
+    va_list v; va_start(v, fmt); vsnprintf(a->inst[a->ninst++], sizeof(a->inst[0]), fmt, v); va_end(v);
+    a->inst_bad |= bad;
+}
+static void inst_check(App *a)   // after build_map and plugin_state
+{
+    a->ninst = a->inst_bad = 0;
+    if (a->turned_off) { inst_say(a, 1, "VCFG is turned off. 04 PLUGIN, CROSS turns it on."); return; }
+    if (a->plugin_state == 4) inst_say(a, 1, "The plugins could not be read. Open the app again before you play.");
+    else if (a->plugin_state != 1) inst_say(a, 1, "The plugins are not in place. 04 PLUGIN, CROSS installs them.");
+    if (g_kit_missing) inst_say(a, 1, "%d file%s of VCFG %s missing in /data/bb_probe. 04 PLUGIN, CROSS brings them back.", g_kit_missing, g_kit_missing == 1 ? "" : "s", g_kit_missing == 1 ? "is" : "are");
+    size_t n = 0, un = 0;
+    char *ini = (char *)read_all(INI, &n);
+    build_map(a);
+    char *u = ini_update(ini ? ini : "", 1, &un);
+    int named = 0;
+    for (int t = 0; t < g_nmap; t++) named += g_map[t].prx && find_game(a, g_map[t].id);
+    if (!ini || !u || un != n || memcmp(u, ini, n)) inst_say(a, 1, "plugins.ini does not name every game. 04 PLUGIN, CROSS puts that right.");
+    int all = 0;
+    const int other = other_fg_games(a, ini, &all);
+    if (all) inst_say(a, 1, "Another frame generation plugin is on for every game in plugins.ini. Keep one of the two.");
+    else if (other) inst_say(a, 1, "Another frame generation plugin is on in %d game%s with VCFG. Keep one of the two there.", other, other == 1 ? "" : "s");
+    free(ini); free(u);
+    if (!list_any_log()) inst_say(a, 0, "No game has run with VCFG yet. If one has: is Plugins on in the GoldHEN menu?");
+    if (!a->inst_bad) inst_say(a, 0, "Installed right: the plugins are in place, and plugins.ini names %d game%s.", named, named == 1 ? "" : "s");
+    if (g_payload_state == 0) inst_say(a, 0, "BinLoader (Payload Server) is off: less memory for VCFG. Turn it on in GoldHEN > Server Settings.");
+    else if (payload_server_off()) inst_say(a, 0, g_payload_state == 1 ? "BinLoader (Payload Server) was off in your last game. It is on now: start that game again."
+        : "BinLoader (Payload Server) was off in your last game: less memory for VCFG. Turn it on in GoldHEN > Server Settings.");
+}
+// CROSS on 05 CHECK-UP: the one thing that is offered, or back to what it was
+static void do_suggest(App *a)
+{
+    if (!a->ngames) return;
+    if (say_off(a)) { addlog(a, a->status); return; }
+    Game *g = &a->games[a->sel];
+    CheckUp *c = &g->cu;
+    checkup_judge(a, g);
+    const int what = c->done ? c->done : c->out.sug, back = c->done != 0;
+    int *v = what == CUS_FG ? &g->s.fg : what == CUS_PERF ? &g->s.fg_ver : what == CUS_SCALE ? &g->opt.rscale : what == CUS_HZ ? &g->s.target_hz : what == CUS_UNLOCK ? &g->opt.uncap : NULL;
+    static const int k_new[6] = { 0, 1, 2, 1, 120, 1 };
+    if (!v) return;
+    if (!back) c->was = *v;
+    *v = back ? c->was : k_new[what];
+    if (what == CUS_SCALE) g->opt.changed |= OPTB_RSCALE;
+    if (what == CUS_UNLOCK) g->opt.changed |= OPTB_UNCAP;
+    if (what == CUS_FG) { if (!back) c->was_off = g->menu_off; g->menu_off = back ? c->was_off : 0; }   // the plugin was there for Upscaling, the lock or the menu
+    c->done = back ? 0 : what;
+    a->status[0] = 0;
+    save_settings(a);
+    remap_if_changed(a);
+    char m[96];
+    snprintf(m, sizeof(m), "%s: %s%s", g->id, cu_sug_say(what, 0), back ? " - TAKEN BACK" : "");
+    addlog(a, m);
+}
+
+// ---- debug log switch and bug report ----
 static void do_debug_toggle(App *a)
 {
     a->debug_log = !a->debug_log;
-    int rc = a->debug_log ? write_all(CFGDIR "/debug_log", "1\n", 2) : remove(CFGDIR "/debug_log");
+    int rc = a->debug_log ? write_all(CFGDIR "/debug_log", "1\n", 2) : write_all(DEBUG_LOG_OFF, "1\n", 2) || remove(CFGDIR "/debug_log");
+    if (a->debug_log && !rc) remove(DEBUG_LOG_OFF);
     addlog(a, rc ? "CANNOT CHANGE THE DEBUG LOG SWITCH" : a->debug_log ? "DEBUG LOG ON: THE NEXT GAME START WRITES A LOG" : "DEBUG LOG OFF");
     if (rc) a->debug_log = !a->debug_log;
 }
@@ -2933,9 +2536,9 @@ static int64_t title_start_mtime(const char *id)
 {
     int64_t best = -1;
     for (int f = 0; f < 2; f++) {
-        char p[96]; struct stat sb;
+        char p[96]; int64_t mt = 0;
         snprintf(p, sizeof(p), CFGDIR "/%s-%s.txt", f ? "boot" : "trace", id);
-        if (stat(p, &sb) == 0 && (int64_t)sb.st_mtime > best) best = (int64_t)sb.st_mtime;
+        if (file_stat(p, &mt, NULL) == 0 && mt > best) best = mt;
     }
     return best;
 }
@@ -2946,7 +2549,7 @@ static int64_t newest_trace_title(const TraceFile *tf, int nt, char *out, size_t
     int64_t best = -1;
     out[0] = 0;
     for (int k = 0; k < nt; k++) {
-        if (tf[k].prev) continue;
+        if (tf[k].prev || strncmp(tf[k].id, "CUSA", 4) != 0) continue;   // a report cannot be filed under trace-UNKNOWN.txt
         int64_t mt = title_start_mtime(tf[k].id);
         if (mt > best) { best = mt; snprintf(out, on, "%s", tf[k].id); }
     }
@@ -3011,6 +2614,26 @@ static void net_set_nonblock(int s, int nb)
 {
     int fl = fcntl(s, F_GETFL, 0);
     if (fl >= 0) fcntl(s, F_SETFL, nb ? (fl | O_NONBLOCK) : (fl & ~O_NONBLOCK));
+}
+
+// Does anybody listen on GoldHEN's payload port? 1 yes, 0 nobody, -1 cannot tell. Never by a connection: one without a payload ends that server.
+// The port is asked for instead: it is refused as "in use" while the server has it, and given back at once when it is free.
+static int payload_port_state(void)
+{
+    struct sockaddr_in sa;
+    memset(&sa, 0, sizeof(sa));
+#if defined(__PS4__) || defined(__FreeBSD__) || defined(__APPLE__)
+    sa.sin_len = sizeof(sa);
+#endif
+    sa.sin_family = AF_INET;
+    sa.sin_port = htons(9090);
+    sa.sin_addr.s_addr = htonl(INADDR_ANY);
+    int s = net_socket_tcp();
+    if (s < 0) return -1;
+    errno = 0;
+    const int rc = bind(s, (struct sockaddr *)&sa, sizeof(sa)), e = errno;
+    net_close_sock(s);
+    return rc == 0 ? 0 : e == EADDRINUSE ? 1 : -1;
 }
 
 static int net_connect_ipv4(int s, const char *host, int port)
@@ -3266,6 +2889,7 @@ static void crash_plugin_version(const unsigned char *b, size_t n, char *out, si
 #define CRASH_BUDGET_MS 8000   // all crash reports of one call, every wait included
 static void check_auto_send_crashes(App *a)
 {
+    if (a->turned_off) return;   // the app sends nothing by itself while off (the start before TURN OFF has sent what there was)
     if (!a->net_telemetry || !a->telemetry_host[0]) return;
     size_t sn = 0;
     unsigned char *sent_raw = read_all(CFGDIR "/sent_crashes.ini", &sn);
@@ -3353,7 +2977,6 @@ static void check_auto_send_crashes(App *a)
 #define SESSION_DIR "/data/bb_probe/sessions"
 #define SESSION_MAX_SEND 50
 #define SESSION_MAX_BYTES 8192
-#define SESSION_LIVE_SECS 60
 #define SESSION_MAX_REFUSED 3   // non-200 answers in one run: stop (the server is unhappy; try again next start)
 #define SESSION_BUDGET_MS 5000  // whole upload, every wait included: it runs before video_init (black screen); files not
                                 // reached stay for the next start
@@ -3490,8 +3113,11 @@ static void send_log_bundle(App *a)
 }
 // ---- end log bundle ----
 
+// A file with "end":"running" goes too, however young: VCFG and a game never run at the same time, so it is the last word of a game that was closed
+// without its plugin_unload, often seconds ago, and the session the player has come about.
 static void send_pending_sessions(App *a)
 {
+    if (a->turned_off) return;
     // same gate as check_auto_send_crashes (auto_send=1 + host; the in-app L2 toggle just flips auto_send)
     if (!a->net_telemetry || !a->telemetry_host[0]) return;
     DIR *d = opendir(SESSION_DIR);
@@ -3509,10 +3135,8 @@ static void send_pending_sessions(App *a)
         if (strncmp(e->d_name, "session-", 8) != 0 || nl < 13 || nl >= sizeof(fl[0].name)) continue;
         if (strcmp(e->d_name + nl - 5, ".json") != 0) continue;
         char p[96]; snprintf(p, sizeof(p), SESSION_DIR "/%s", e->d_name);
-        struct stat sb;
-        if (stat(p, &sb) != 0) continue;
+        if (file_stat(p, &fl[nf].mt, NULL) != 0) continue;
         snprintf(fl[nf].name, sizeof(fl[nf].name), "%s", e->d_name);
-        fl[nf].mt = (int64_t)sb.st_mtime;
         nf++;
     }
     closedir(d);
@@ -3529,9 +3153,6 @@ static void send_pending_sessions(App *a)
         if (n == 0 || n > SESSION_MAX_BYTES) {   // empty (a write cut short) or too big: never sendable
             if (!skipped) vlog("session_send: %s has %zu B, deleted\n", fl[i].name, n);
             free(b); remove(p); skipped++; continue;
-        }
-        if (strstr((const char *)b, "\"end\":\"running\"") && (int64_t)time(NULL) - fl[i].mt < SESSION_LIVE_SECS) {
-            free(b); skipped++; continue;
         }
         tried++;
         int rc = net_send_payload(a->telemetry_host, a->telemetry_port, NULL, "session", "application/json",
@@ -3559,6 +3180,7 @@ static void send_pending_sessions(App *a)
 
 static void do_telemetry_toggle(App *a)
 {
+    if (say_off(a)) return;   // could not be saved, and nothing is sent anyway
     a->net_telemetry = !a->net_telemetry;
     save_settings(a);
     snprintf(a->status, sizeof(a->status), "NET TELEMETRY (AUTO-CRASH & REPORT UPLOAD): %s (%s)",
@@ -3568,20 +3190,21 @@ static void do_telemetry_toggle(App *a)
     if (a->net_telemetry && a->telemetry_host[0]) check_auto_send_crashes(a);
 }
 
-static void do_report(App *a)
+// The text of a bug report. tid: the title it is filed under. Returns 1 when it holds a log of a game, 0 when there was none, -1 without memory.
+static int report_build(App *a, Buf *out, char tid[16])
 {
     Buf r = { malloc(4u << 20), 0, 4u << 20 };
-    if (!r.b) { addlog(a, "OUT OF MEMORY FOR REPORT"); return; }
+    if (!r.b) return -1;
     time_t now = time(NULL);
     static TraceFile tf[128]; int terr = 0, nt = list_traces(tf, 128, &terr);
     const char *sel = (a->ngames && a->sel >= 0 && a->sel < a->ngames) ? a->games[a->sel].id : "";
     int64_t sel_mt = sel[0] ? title_start_mtime(sel) : -1;
     char last[sizeof(tf[0].id)]; int64_t last_mt = newest_trace_title(tf, nt, last, sizeof(last));
-    const char *tid = report_title(sel, sel_mt, last, last_mt, (int64_t)now);
+    snprintf(tid, 16, "%s", report_title(sel, sel_mt, last, last_mt, (int64_t)now));
     OrbisKernelSwVersion sw; memset(&sw, 0, sizeof(sw)); sw.Size = sizeof(sw);
     int swr = sceKernelGetSystemSwVersion(&sw);
-    bprintf(&r, "VCFG bug report\napp version: %s\nfirmware: %s\ntime: %lld\ndebug log: %s\nplugin state: %d\n", VCFG_VERSION,
-            swr == 0 ? sw.VersionString : "?", (long long)now, a->debug_log ? "on" : "off", a->plugin_state);
+    bprintf(&r, "VCFG bug report\napp version: %s\nfirmware: %s\ntime: %lld\ndebug log: %s\nplugin state: %d%s\n", VCFG_VERSION,
+            swr == 0 ? sw.VersionString : "?", (long long)now, a->debug_log ? "on" : "off", a->plugin_state, a->turned_off ? " (turned off)" : "");
     bprintf(&r, "selected: %s (last start file %lld)\nlast_run: %s (last start file %lld)\nfiled under: %s\n", sel[0] ? sel : "none",
             (long long)sel_mt, last[0] ? last : "none", (long long)last_mt, tid);
     bprintf(&r, "\n==== game scan (where the app looked for installed games) ====\n");
@@ -3629,7 +3252,7 @@ static void do_report(App *a)
         const Game *g = &a->games[i];
         bprintf(&r, "%s version=%s installed=%d experimental=%d fg=%d preset=%d sharp=%d enhance=%d overlay=%d fg_ver=%d target_hz=%d fg_mult=%d engine_choice=%d engine=%d buf_choice=%d buf=%d title='%s'\n", g->id,
                 g->version[0] ? g->version : "?", g->installed, g->experimental, g->s.fg, g->s.preset, g->s.sharp, g->s.enhance,
-                g->s.overlay, g->s.fg_ver, g->s.target_hz, g->s.fg_mult, g->eng_sel, game_engine(g), g->buf_sel, game_buf(g), g->title);
+                g->s.overlay, g->s.fg_ver, g->s.target_hz, g->s.fg_mult, g->eng_sel, game_engine(g), BUF_AUTO, game_buf(g), g->title);
     }
     bprintf(&r, "\n==== plugin files ====\n");
     for (int i = 0; i < (int)(sizeof(k_files) / sizeof(k_files[0])); i++) {
@@ -3640,11 +3263,12 @@ static void do_report(App *a)
     bfile(&r, "launcher settings", CFGDIR "/vcfg_launcher.ini", 8u << 10);
     bfile(&r, "new engine settings", CFGDIR "/vcfg.ini", 8u << 10);
     bfile(&r, "engine choice per game", ENGFILE, 16u << 10);
-    bfile(&r, "buffer choice per game", BUFFILE, 16u << 10);
     bfile(&r, "FG path choice per game", FGPFILE, 16u << 10);
     for (int i = 0; i < a->ngames; i++) {
         char p[96]; snprintf(p, sizeof(p), CFGDIR "/config-%s.ini", a->games[i].id);
         if (file_exists(p)) bfile(&r, "game settings", p, 8u << 10);
+        snprintf(p, sizeof(p), CFGDIR "/last-%s.txt", a->games[i].id);
+        if (file_exists(p)) bfile(&r, "last start in short", p, 8u << 10);
         snprintf(p, sizeof(p), CFGDIR "/adapt-%s.ini", a->games[i].id);
         if (file_exists(p)) bfile(&r, "auto-adapted settings", p, 8u << 10);
         snprintf(p, sizeof(p), CFGDIR "/crash-%s.txt", a->games[i].id);
@@ -3662,7 +3286,43 @@ static void do_report(App *a)
     bfile(&r, "plugin log, the start before", CFGDIR "/probe.prev.log", 1024u << 10);
     bfile(&r, "app log", "/data/vcfg_launcher.log", 64u << 10);
     if (!a->debug_log) bprintf(&r, "\nNOTE: the debug log was off. Switch it on in the app (PLUGIN tab, triangle), reproduce, save again.\n");
-
+    *out = r;
+    return nt > 0 || file_exists(CFGDIR "/probe.log");
+}
+// NULL when there is no log to lose: the report of an earlier wipe stays then
+static char *report_for_wipe(App *a, size_t *n)
+{
+    Buf r; char tid[16];
+    int logs = report_build(a, &r, tid);
+    if (logs < 0) return NULL;
+    if (!logs) { free(r.b); return NULL; }
+    *n = r.n;
+    return r.b;
+}
+// No log since WIPE ALL: the report made before it goes first, under its own title, and the present one behind it.
+static void report_add_wiped(Buf *r, char tid[16])
+{
+    size_t wn = 0; unsigned char *w = read_all(WIPE_REPORT, &wn);
+    if (!w) return;
+    Buf j = { malloc(wn + r->n + 128), 0, wn + r->n + 128 };
+    if (j.b) {
+        bput(&j, (const char *)w, wn);
+        bprintf(&j, "\n\n######## the report made now, after WIPE ALL ########\n\n");
+        bput(&j, r->b, r->n);
+        const char *f = strstr(j.b, "\nfiled under: ");
+        char id[16];
+        if (f && sscanf(f + 14, "%15s", id) == 1 && is_cusa_id(id)) snprintf(tid, 16, "%s", id);
+        free(r->b);
+        *r = j;
+    }
+    free(w);
+}
+static void do_report(App *a)
+{
+    Buf r; char tid[16];
+    int logs = report_build(a, &r, tid);
+    if (logs < 0) { addlog(a, "OUT OF MEMORY FOR REPORT"); return; }
+    if (!logs) report_add_wiped(&r, tid);
     int rc = write_all("/data/vcfg_report.txt", r.b, r.n);
     char m[96]; snprintf(m, sizeof(m), rc ? "CANNOT WRITE /DATA/VCFG_REPORT.TXT" : "REPORT SAVED: /DATA/VCFG_REPORT.TXT (%zu KB)", r.n / 1024);
     addlog(a, m);
@@ -4006,16 +3666,6 @@ static void get_anon_console_id(char *out, size_t cap)
     snprintf(line, sizeof(line), "%s\n", out);
     write_all("/data/vcfg_cid", line, strlen(line));
 }
-#ifndef VCFG_FILE_STAT_OVERRIDE
-static int beta_file_stat(const char *path, int64_t *out_mtime, size_t *out_size)
-{
-    struct stat st;
-    if (stat(path, &st) != 0) return -1;
-    if (out_mtime) *out_mtime = (int64_t)st.st_mtime;
-    if (out_size) *out_size = st.st_size > 0 ? (size_t)st.st_size : 0u;
-    return 0;
-}
-#endif
 
 static int build_beta_zip_ver(const char *cfgdir, const char *cid, const char *fw, const char *plugin_ver,
                               ZipPkg *zp, int *out_diag_files, char *titles_csv, size_t csv_cap,
@@ -4054,7 +3704,7 @@ static int build_beta_zip_ver(const char *cfgdir, const char *cid, const char *f
         // written by another version than the active plugin set: left out HERE, before anything is chosen among the files
         if (pack_stale_file(cfgdir, e->d_name, active_ver)) continue;
         int64_t mt = 0; size_t fsz = 0;
-        beta_file_stat(fp, &mt, &fsz);
+        file_stat(fp, &mt, &fsz);
         snprintf(names[nfiles], sizeof(names[0]), "%s", e->d_name);
         mtimes[nfiles] = mt;
         fsizes[nfiles] = fsz;
@@ -4084,13 +3734,15 @@ static int build_beta_zip_ver(const char *cfgdir, const char *cid, const char *f
     int64_t sess_mt = (has_probe && probe_mt > 0) ? probe_mt : max_diag_mt;
 
     // Pick at most ONE latest-session profile-*.bin (excluding stale profiles from older sessions); ALWAYS keep evpack-*!
+    // Of the game played last the newest one counts, however old: a profile is written in the first minutes of a start, probe.log to its end.
     int best_prof = -1;
     int64_t best_prof_mt = -1;
     for (int i = 0; i < nfiles; i++) {
         if (strncmp(names[i], "profile-", 8) != 0) continue;
         int64_t mt = mtimes[i];
-        if (sess_mt > 0 && mt > 0 && mt + 1800 < sess_mt) continue;
-        if (sess_cusa[0] && !strstr(names[i], sess_cusa) && probe_mt > 0 && mt < probe_mt) continue;
+        const int played_last = sess_cusa[0] && strstr(names[i], sess_cusa) != NULL;
+        if (!played_last && sess_mt > 0 && mt > 0 && mt + 1800 < sess_mt) continue;
+        if (sess_cusa[0] && !played_last && probe_mt > 0 && mt < probe_mt) continue;
         if (best_prof < 0 || mt > best_prof_mt || (mt == best_prof_mt && strcmp(names[i], names[best_prof]) > 0)) {
             best_prof = i;
             best_prof_mt = mt;
@@ -4321,9 +3973,16 @@ static int video_init(void)
     ready = 1;
     return 0;
 }
+#include "../../overlay/season.h"
+#if VCFG_NEW_YEAR
+#include "newyear_loop.h"
+#endif
 static void present(const uint32_t *px)
 {
     memcpy(g_fb[g_cur], px, (size_t)W * H * 4);
+#if VCFG_NEW_YEAR
+    ny_presented(px);
+#endif
     sceVideoOutSubmitFlip(g_vo, g_cur, 1, 0);
     OrbisKernelEvent ev; int n = 0; OrbisKernelUseconds to = 100000; sceKernelWaitEqueue(g_q, &ev, 1, &n, &to);
     g_cur ^= 1;
@@ -4361,7 +4020,7 @@ static void do_launch_game(App *a, Canvas *c, uint32_t *back)
     }
     save_settings(a);
     remap_if_changed(a);
-    snprintf(a->status, sizeof(a->status), "%s. LAUNCHING %s...", g_write_failed ? "SETTINGS NOT SAVED" : "SAVED", g->id);
+    snprintf(a->status, sizeof(a->status), "%s. LAUNCHING %s...", a->turned_off ? "VCFG IS TURNED OFF" : g_write_failed ? "SETTINGS NOT SAVED" : "SAVED", g->id);
     app_draw(c, a);
     present(back);
 
@@ -4565,6 +4224,7 @@ static void upd_startup_recover(App *a)
 // ENGSEL: 06 BETA, R2: AUTO -> NEW -> CLASSIC 2.36 -> AUTO, saved at once (every config-<CUSA>.ini), next game start.
 static void do_fg_path_cycle(App *a)
 {
+    if (say_off(a)) return;
     a->fg_path = fg_path_next(a->fg_path);
     int cleared = 0;   // PROPATH: the player's reset - the PS4 Pro strikes (canvas pro_try-, classic pro_cls-) go
     for (int i = 0; i < a->ngames; i++) cleared += pro_strikes_clear(a->games[i].id);
@@ -4577,6 +4237,7 @@ static void do_fg_path_cycle(App *a)
 
 static void do_update_set_never(App *a, int never)
 {
+    if (say_off(a)) return;
     a->update_never_check = never ? 1 : 0;
     save_settings(a);
     upd_write_notice(a);   // the in-game daily check follows the switch at once (upd_notice.ini check=)
@@ -4938,6 +4599,7 @@ int main(void)
             if (!is_cusa_id(e->d_name)) continue;
             sr->found++;
             seen_add(e->d_name);
+            seen_at(e->d_name, r < NROOT ? SEEN_APP : r == NROOT ? SEEN_META : SEEN_EXT);
             int known = 0; for (int i = 0; i < a->ngames; i++) if (!strcmp(a->games[i].id, e->d_name)) known = 1;
             if (known) { sr->known++; continue; }
             if (a->ngames >= (int)(sizeof(a->games) / sizeof(a->games[0]))) { sr->full++; continue; }   // counted, shown in the report
@@ -4974,6 +4636,7 @@ int main(void)
 #endif
     load_settings(a);
     a->debug_log = file_exists(CFGDIR "/debug_log");
+    if (a->old_recipes) save_settings(a);   // the files as AUTO writes them
     g_exp_written = exp_sig(a);
     build_map(a);
     a->plugin_state = plugin_state();
@@ -4986,29 +4649,18 @@ int main(void)
         char bn[32]; int bl = snprintf(bn, sizeof(bn), "%lld\n", (long long)VCFG_BUILD_EPOCH);
         write_all(BUILDFILE, bn, (size_t)bl);
         int dev = g_dev_state;      // the state plugin_state() decided on above: one check, one decision
-        if (a->plugin_state == 4) { addlog(a, "PLUGINS COULD NOT BE CHECKED (READ ERROR): NOTHING IS CHANGED"); vlog("plugins unchecked, dev %d\n", dev); }
+        if (a->turned_off) vlog("turned off: plugins left as they are, dev %d\n", dev);
+        else if (a->plugin_state == 4) { addlog(a, "PLUGINS COULD NOT BE CHECKED (READ ERROR): NOTHING IS CHANGED"); vlog("plugins unchecked, dev %d\n", dev); }
         else if (dev == 1) { addlog(a, "PLUGINS PUSHED FROM THE PC ARE KEPT (EVERY FILE MATCHES THE PUSH)"); vlog("dev plugins kept\n"); }
         else if (dev == -1) { addlog(a, "PUSHED PLUGINS DO NOT MATCH THEIR LIST: THE PACKAGE'S OWN ARE INSTALLED"); vlog("dev plugins damaged\n"); }
         else if (g_dev_other) { addlog(a, "PUSHED PLUGINS WERE FOR ANOTHER PACKAGE: THE PACKAGE'S OWN ARE INSTALLED"); vlog("dev plugins of another build\n"); }
     }
-    a->turned_off = is_off();
-    plugin_reason_set(plugin_reason_of(a->turned_off, a->plugin_state, g_dev_state, g_dev_other));
     if (a->turned_off) {
+        plugin_reason_set(NULL);
         snprintf(a->status, sizeof(a->status), "VCFG IS TURNED OFF - PRESS CROSS ON 04 PLUGIN TO ENABLE");
         addlog(a, "VCFG IS TURNED OFF. CROSS TURNS IT ON.");
-    } else if (a->plugin_state == 4) {
-        snprintf(a->status, sizeof(a->status), "PLUGINS NOT CHECKED (READ ERROR) - OPEN THE APP AGAIN BEFORE PLAYING");
-    } else if (a->plugin_state == 3) {
-        addlog(a, "PLUGINS.INI REPAIRED, PUSHED PLUGINS KEPT");
-        do_ini(a, 1);
-        a->plugin_state = plugin_state();
-    } else if (a->plugin_state != 1) {
-        addlog(a, a->plugin_state ? "UPDATING PLUGINS" : "INSTALLING PLUGINS");
-        do_install(a);
-        load_settings(a);
-    } else {
-        remap_if_changed(a);
-    }
+    } else settle_plugins(a);
+    inst_check(a);
     check_auto_send_crashes(a);
     send_pending_sessions(a);
 
@@ -5044,8 +4696,14 @@ int main(void)
         int sm = sceKernelLoadStartModule("/system/common/lib/libSceSystemService.sprx", 0, NULL, 0, NULL, NULL);
         if (sm >= 0) sceKernelDlsym(sm, "sceSystemServiceGetStatus", (void **)&fn_sys_status);
     }
-    uint32_t prev = 0; uint64_t hold_t = 0; int redraw = 1;
+    uint32_t prev = 0; uint64_t hold_t = 0, bin_t = 0; int redraw = 1;
     dirty_since = 0;
+    {
+        const int ps = g_payload_state = payload_port_state();
+        vlog("payload server (BinLoader): %s\n", ps == 1 ? "on" : ps == 0 ? "off" : "cannot tell");
+        a->bin_off = ps == 0 && !a->turned_off;
+        inst_check(a);
+    }
     for (;;) {
         OrbisPadData d; memset(&d, 0, sizeof(d));
         uint32_t btn = (pad >= 0 && scePadReadState(pad, &d) == 0 && d.connected) ? d.buttons : 0;
@@ -5055,19 +4713,30 @@ int main(void)
         if (edge & dirs) hold_t = now + 380000;
         else if (dirs && now > hold_t) { edge |= dirs; hold_t = now + 110000; }   // key repeat
         prev = btn;
+        if ((a->bin_off || a->tab == TAB_CHECK) && now > bin_t) {   // turned on meanwhile: the window goes by itself, and 05 CHECK-UP says what is so now
+            const int ps = payload_port_state();
+            bin_t = now + (a->bin_off ? 1000000 : 5000000);
+            if (ps != g_payload_state) {
+                g_payload_state = ps; redraw = 1;
+                if (ps == 1 && a->bin_off) { a->bin_off = 0; snprintf(a->status, sizeof(a->status), "BINLOADER (PAYLOAD SERVER) IS ON."); }
+                inst_check(a);
+            }
+        }
         if (app_pad(a, btn)) redraw = 1;   // hotkey recording needs the held buttons, not only the presses
         if (edge) {
             int act = app_input(a, edge); redraw = 1;
             if (a->dirty) dirty_since = now;
-            if (act == ACT_INSTALL) { do_install(a); a->dirty = 0; dirty_since = 0; }
-            else if (act == ACT_REMOVE || act == ACT_CLEAN) { do_clean(a); a->dirty = 0; dirty_since = 0; }
+            if (act == ACT_INSTALL) { do_cross(a); inst_check(a); a->dirty = 0; dirty_since = 0; }
+            else if (act == ACT_REMOVE) { do_turn_off(a); inst_check(a); a->dirty = 0; dirty_since = 0; }
+            else if (act == ACT_CLEAN) { do_clean(a); inst_check(a); a->dirty = 0; dirty_since = 0; }
             else if (act == ACT_DEBUG) do_debug_toggle(a);
             else if (act == ACT_TELEMETRY_TOGGLE) do_telemetry_toggle(a);
             else if (act == ACT_REPORT) do_report(a);
-            else if (act == ACT_RESET_DEV) { do_reset_dev(a); a->dirty = 0; dirty_since = 0; }
-            else if (act == ACT_APPLY_ADVICE) { do_apply_advice(a); a->dirty = 0; dirty_since = 0; }
+            else if (act == ACT_SUGGEST) { do_suggest(a); a->dirty = 0; dirty_since = 0; }
+            else if (act == ACT_CLEAN_LOOK) do_clean_old(a, 0);
+            else if (act == ACT_CLEAN_OLD) { do_clean_old(a, 1); do_clean_old(a, 0); }
             else if (act == ACT_RETRY_GAME) do_retry_game(a);
-            else if (act == ACT_SAVE) { save_settings(a); remap_if_changed(a); a->dirty = 0; dirty_since = 0; }
+            else if (act == ACT_SAVE) { save_settings(a); remap_if_changed(a); a->dirty = a->dirty && a->turned_off; dirty_since = 0; }   // off: a change waits for Cross
             else if (act == ACT_LAUNCH) { a->dirty = 0; dirty_since = 0; do_launch_game(a, &c, back); }
             else if (act == ACT_BETA_SEND) do_beta_send(a, &c, back);
             else if (act == ACT_FG_PATH_CYCLE) do_fg_path_cycle(a);
@@ -5085,11 +4754,11 @@ int main(void)
             else if (act == ACT_SAVE_EXIT) {
                 if (!is_off()) { save_settings(a); remap_if_changed(a); }
                 a->dirty = 0; dirty_since = 0;
-                if (!g_write_failed) snprintf(a->status, sizeof(a->status), "SAVED. START A GAME, HOLD THE MENU HOTKEY FOR 3 S.");
+                if (!g_write_failed && !a->turned_off) snprintf(a->status, sizeof(a->status), "SAVED. START A GAME, HOLD THE MENU HOTKEY FOR 3 S.");
                 app_draw(&c, a); present(back); sceKernelUsleep(900000); quit();
             }
         }
-        if (a->dirty && !a->rec) {
+        if (a->dirty && !a->rec && !a->turned_off) {
             int flush_now = 0;
             if (fn_sys_status) {
                 VcfgSysServiceStatus st;
@@ -5099,11 +4768,16 @@ int main(void)
             }
             if (!dirty_since) dirty_since = now;
             if (flush_now || now >= dirty_since + 450000ULL) {
-                if (!is_off()) { save_settings(a); remap_if_changed(a); }
+                save_settings(a); remap_if_changed(a);   // both ask for the marker themselves
                 a->dirty = 0;
                 dirty_since = 0;
             }
         }
+        if (redraw && a->ngames) checkup_judge(a, &a->games[a->sel]);   // with the settings as they are now
+#if VCFG_NEW_YEAR
+        if (redraw) ny_flakes_on(a->dark_theme);     // the next present() draws the flakes into the new picture
+        else if (ny_turn(back, &redraw)) continue;   // a step of the snow took the place of the sleep
+#endif
         if (redraw) { app_draw(&c, a); present(back); redraw = 0; }
         else sceKernelUsleep(16000);
     }

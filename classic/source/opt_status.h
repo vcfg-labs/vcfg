@@ -22,17 +22,20 @@
 #include <string.h>
 #include "pace_policy.h"
 
+// Names (since 2.38-beta5): the player reads "FG mode: Quality / Performance", "Upscaling" and "Upscale filter". Up to 2.38-beta3 these were
+// "FG version: L3 / 2.37", "Render scale" and "Upscaler", and the log, the report and the comments of this code keep the old words: the reasons
+// of the states (OptStat.why) go to the log as they are, and opt_new_words turns them round for the screen.
 enum { OPT_ROW_FG, OPT_ROW_FG_VER, OPT_ROW_HZ, OPT_ROW_MULT, OPT_ROW_MODE, OPT_ROW_SHARP, OPT_ROW_AA, OPT_ROW_COUNTER,
        OPT_ROW_GV, OPT_ROW_HUD, OPT_ROW_LOCK, OPT_ROW_FORCE, OPT_ROW_B30, OPT_ROW_SHQ, OPT_ROW_OPACITY, OPT_ROW_N };
 // "Render scale": not one of the fixed rows, it is there only for a title that can do it (opt_menu_add_render)
 #define OPT_ROW_RENDER OPT_ROW_N
-#define OPT_RENDER_LABEL "Render scale"
+#define OPT_RENDER_LABEL "Upscaling"
 // "Unlock FPS": the same, on a base console only (opt_menu_add_uncap)
 #define OPT_ROW_UNCAP (OPT_ROW_RENDER + 1)
 #define OPT_UNCAP_LABEL "Unlock FPS"
 // "Upscaler": in every game (opt_menu_add_upscaler)
 #define OPT_ROW_UPSCALER (OPT_ROW_UNCAP + 1)
-#define OPT_UPSCALER_LABEL "Upscaler"
+#define OPT_UPSCALER_LABEL "Upscale filter"
 
 static inline int opt_row_visible(int row, int framegen, int preset, int fps_lock)
 {
@@ -69,6 +72,7 @@ enum { OPT_RM_HIDDEN,   // a PS4 Pro, or tried without a result and switched off
        OPT_RM_NEXT,     // this start's place had no effect, there is another one
        OPT_RM_NOSIZE,   // not at this size
        OPT_RM_NONE,     // everything tried
+       OPT_RM_CRASHED,  // not everything, but the game crashed twice while sizes were tried
        OPT_RM_WAIT, OPT_RM_LIVE,   // Unreal Engine 4: its variable not found yet / held
        OPT_RM_FILE,     // the test file LOG_DIR/render_scale decides
        OPT_RM_STEP, OPT_RM_NOHALF,     // Ultra Performance: this start ran at 1280x720 and the next one can go to half / half is not possible
@@ -176,6 +180,8 @@ typedef struct {
         native60,        // a native 60 fps game that gets no generated frames (main.c native60_blocks_fg)
         fg_next,         // the game was started with frame generation off: it comes with the next start (main.c fg_next_start). 2 = the
                          // crash guard had switched it off, and lifts that when this start has run for a while, 3 = it does not any more (early-<TITLE>.strike)
+        mem_next,        // refused for want of memory, and the next start can do better (main.c mem_next)
+        memo_next,       // taken for a game of 60, slow all the same, and classic is noted for the next start (busy_memo.h, fast menu)
         fg_retry,        // two starts did not arrive with it, so it is no longer tried: the restart of the menu tries once more
         forced60,        // force_fg or a lock below 60 overrode a native-60 decision this boot (main.c g_forcefg_seen)
         hz_live,         // 1: this start began below 100 Hz, so frame 120 refused a 60 fps game that the output rate of now allows. 2: and its generated
@@ -187,6 +193,7 @@ typedef struct {
         hz_pending,      // menu edit differs from live HDMI rate (applies when the row rests, or X)
         hz_err,          // 1: the display refused the 100/120 Hz mode, 2: this start did not ask it (another display, or the last time failed)
         hz_confirm_s,    // seconds left in 15s HDMI confirmation window (0 = confirmed / 60 Hz)
+        gv_closed,       // search_mark.h: no search in this version
         cv_gv_state,     // Canvas GV state: 0 none/not found, 1 searching, 2 verifying, 3 locked, 4 camera vectors
         c236_oom,        // 1: 2.36 tier FlexibleMemory alloc failed (menu shows 2.37 unavailable -> l3)
         c236_st,         // g_cv_c236: 1 / 3 the 2.37 tier may run and has no memory yet
@@ -194,8 +201,12 @@ typedef struct {
         neo,             // a PS4 Pro
         slotplan,        // the slot planner's flag file: 0 absent, else the largest multiplier it allows
         free60,          // 60 Hz: 1 the game may keep its own rate (free60.h), 2 and that is 60 now; f60_text says what is shown
+        rest,            // Force FG at 60 Hz (free60.h f60_rest): 1 the game makes 60 by itself and gets no generated frames, 2 it is looked at, 3 it makes 45 and more, and that is better than with them (from60.h)
+        full,            // FPS lock 120 (full_rate.h): 1 the game makes the display's rate by itself and gets no generated frames, 2 it is looked at
+        asks30,          // the game asked VideoOut for 30 and "Unlock FPS" is off: 120 is 60 there (main.c player_lock)
         gov_off,         // the budget governor has switched generation off: 1 a pair costs more than it shows here, else 1 + CV_GOV_WHY_: 2 the game's own frames were under 25 with FG, 3 all pairs were copies, 4 the game alone shows more
-        mult_cap,        // ... or lets x3 / x4 run as x2 (cv_gov_nm_cap)
+        vo_late,         // vout_letgo.h: the game flips by VideoOut and generated frames were never ready for it: 1 none for a while, then another try, 2 none in this start any more (each held the game for half a second)
+        mult_cap,        // the governor lets x3 / x4 run as x2 (cv_gov_nm_cap)
         auto_want, room, // auto_mult.h: what Auto asks for, 2..4; the smaller multiplier the game has room for, 0 none
         render_mode,     // "Render scale" as set: 0 off, 1..4
         post,            // main.c post_only acts in this start: the Sharpness and AA rows are there
@@ -203,6 +214,8 @@ typedef struct {
         uncap_auto,      // "Unlock FPS" as set
         uc, uc_boot,     // OPT_UC_*; what this start was made with
         upscaler, us,    // "Upscaler" as set: 1 Sharp, 0 Soft; OPT_US_*
+        lock_off,        // the last start stopped under the lock, so this one runs without it (submit_hold.h, 2)
+        small,           // the generated frame is 1280x720, there was no memory for a full one (g_cv_720)
         ask;             // menu_restart.h: 0 no restart from the menu, 1 there is one, 2 its question is on the bottom line
     char rm_text[40];    // Render scale in a game that is not 1920x1080 (PS4 Pro): what the row says with the real sizes, "" = the words below
     char f60_text[40];   // Multiplier: the real and the generated frames that are shown now, "" = pairs of 30 + 30
@@ -237,6 +250,8 @@ static inline OptStat opt_fg(const OptState *s)
     if (s->fg_next) return opt_stat(OPT_READY, s->fg_next == 2 ? "crashed before, play on a minute" : "restart the game to use it");
     if (s->fg_retry) return opt_stat(OPT_LIMITED, "failed twice, restart to try again");
     if (s->lock_late) return opt_stat(OPT_READY, "starts in about 10 seconds");
+    if (s->full) return opt_stat(OPT_READY, s->full == 2 ? "looking at the game's own rate" : s->out_hz >= 120 ? "not needed, the game makes 120" : "not needed, the game makes 100");
+    if (s->memo_next) return opt_stat(OPT_READY, "restart the game to use it");
     if (strstr(s->fg_why, "60fps native")) {   // refused at frame 120, or taken later
         if (hfr_ok && s->hz_live) return opt_stat(OPT_READY, s->hz_live == 2 ? "starts in about 10 seconds" : "restart the game to use it");
         return opt_stat(OPT_INERT, hfr_ok ? "60 fps game" : "60 fps game: set 120 Hz");
@@ -248,12 +263,22 @@ static inline OptStat opt_fg(const OptState *s)
     if (!s->started) return opt_stat(OPT_READY, "starting");
     if (s->gov_off) return opt_stat(OPT_READY, s->free60 == 2 ? "not needed, the game makes 60" : s->gov_off == 2 ? "paused, own fps under 25" :
                                                s->gov_off == 3 ? "paused, no GPU time for a picture" : s->gov_off == 4 ? "paused, the game alone shows more" : "paused, the GPU is full here");
+    if (s->rest) return opt_stat(OPT_READY, s->rest == 2 ? "looking at the game's rate" : s->rest == 3 ? "paused, the game does better alone" : "not needed, the game makes 60");
+    if (s->vo_late) return s->vo_late == 2 ? opt_stat(OPT_INERT, "off till restart: the game stalled") : opt_stat(OPT_READY, "paused, frames come too late here");
     if (!s->fg_path) return opt_stat(OPT_READY, "waiting for buffers");
     if (s->detected_60fps && hfr_ok && s->fps_lock >= FPS_LOCK_MAX) return opt_stat(OPT_ACTIVE, s->out_hz >= 120 ? "60 -> 120 fps" : "50 -> 100 fps");
-    return opt_stat(OPT_ACTIVE, !s->forced60 || s->free60 ? "" : s->force_fg ? "forced on 60 fps game" : "60 fps game held for pairs");
+    return opt_stat(OPT_ACTIVE, !s->forced60 || s->free60 ? s->small ? "720p frames, low memory" : "" : s->force_fg ? "forced on 60 fps game" : "60 fps game held for pairs");
+}
+// The same on the screen: after a refusal for memory that the next start can do without, the row says so and the menu offers that start. The log keeps the
+// plugin's own word.
+static inline OptStat opt_fg_row(const OptState *s)
+{
+    OptStat f = opt_fg(s);
+    if (s->mem_next && f.st == OPT_INERT && f.why == s->fg_why) f.why = "low memory, restart the game";
+    return f;
 }
 static inline int opt_fg_running(const OptState *s) { return opt_fg(s).st == OPT_ACTIVE; }
-static inline const char *opt_fg_word(const OptState *s, OptStat fg) { return fg.st != OPT_READY ? "fg inert" : s->gov_off ? "fg paused" : "fg starting"; }   // for the rows that need it
+static inline const char *opt_fg_word(const OptState *s, OptStat fg) { return fg.st != OPT_READY ? "fg inert" : s->gov_off || s->rest || s->full || s->vo_late ? "fg paused" : "fg starting"; }   // for the rows that need it
 
 // Mode: Fast shows the number of generated frames per pair it can show (2 needs the 2nd buffer); Sharp is active while FG runs.
 static inline OptStat opt_mode(const OptState *s)
@@ -350,7 +375,7 @@ static inline OptStat opt_gv(const OptState *s)
         if (s->cv_gv_state == 4) return opt_stat(OPT_ACTIVE, "camera vectors");
         if (s->cv_gv_state == 2) return opt_stat(OPT_READY, "verifying");
         if (s->cv_gv_state == 1) return opt_stat(OPT_READY, "searching");
-        return opt_stat(OPT_INERT, "not found");
+        return opt_stat(OPT_INERT, s->gv_closed ? "search closed: RETRY in the app" : "not found");
     }
     return s->gv_active ? opt_stat(OPT_ACTIVE, "") : opt_stat(OPT_READY, "calibrating");
 }
@@ -366,18 +391,21 @@ static inline OptStat opt_hud(const OptState *s)
         return s->game_vectors && s->cv_gv_state ? opt_stat(OPT_READY, "acts once game vectors are found") : opt_stat(OPT_INERT, "works only with game vectors");
     return opt_stat(OPT_ACTIVE, s->hud_rect ? "static + hud rect" : "static ui guard");
 }
-// Force FG (force_fg): FG also on a game that runs a native 60, paced to 30. Active: FG runs; "60 fps game: fg forced"
-// once a native-60 decision was overridden.
+// Force FG (force_fg): FG also on a game that runs a native 60. At 60 Hz it keeps its own rate and FG fills the frames it misses, one that misses
+// none is left alone; where that cannot run (free60.h) it is paced to 30. Active: FG runs; "60 fps game: fg forced" once a native-60 decision was overridden.
 static inline OptStat opt_force(const OptState *s)
 {
     if (!s->force_fg) return opt_stat(OPT_OFF, "");
     if (!s->framegen) return opt_stat(OPT_INERT, "fg off");
     OptStat f = opt_fg(s);
+    if (s->rest && f.st == OPT_READY) return s->rest == 2 ? f : opt_stat(OPT_READY, "not needed, game makes 60");   // 38 letters with the name
     if (f.st != OPT_ACTIVE) return opt_stat(f.st == OPT_READY ? OPT_READY : OPT_INERT, opt_fg_word(s, f));
-    return opt_stat(OPT_ACTIVE, s->forced60 ? "60 fps game: fg forced" : "fg forced");
+    return opt_stat(OPT_ACTIVE, s->f60_text[0] ? "fills the game's rate to 60" : s->forced60 ? "60 fps game: fg forced" : "fg forced");
 }
 // FPS lock: the most frames the game makes itself. While frames are generated the display can ask for fewer (output rate /
-// multiplier), and the row says the number that counts.
+// multiplier), and the row says the number that counts. 120 is there with an output of 100 / 120 Hz only, and the row says what
+// it can do to a game: one that takes each frame for 1/60 s runs too fast. Nothing the plugin sees tells such a game from another.
+static inline int opt_lock_hfr(const OptState *s) { return s->target_hz >= 100 || s->out_hz >= 100; }
 static inline OptStat opt_lock(const OptState *s)
 {
     static const char *const now[3][3] = { { "30 now: 60 Hz with x2" },   // no x3 / x4 there
@@ -386,9 +414,14 @@ static inline OptStat opt_lock(const OptState *s)
     static const uint32_t hz[3] = { 60u, 100u, 120u };
     int o = s->out_hz >= 120 ? 2 : s->out_hz >= 100, m = !o || s->eff_mult < 2 ? 2 : s->eff_mult > 4 ? 4 : s->eff_mult;
     if (s->slotplan && s->fg_mult == FG_MULT_AUTO) m = 2;   // the planner takes fewer generated frames for a faster game
+    const int lock = s->fps_lock > FPS_LOCK_MAX && (!o || s->asks30) ? FPS_LOCK_MAX : s->fps_lock;   // as main.c player_lock
+    if (s->lock_off && lock < FPS_LOCK_MAX) return opt_stat(OPT_INERT, "crashed with it: RETRY in the app");
     if (s->lock_late) return opt_stat(OPT_READY, "30 now, until FG starts");
-    if (!s->free60 && opt_fg_running(s) && (int)fps_own_max(hz[o], (uint32_t)m, 0) < s->fps_lock) return opt_stat(OPT_LIMITED, now[o][m - 2]);
-    if (s->fps_lock < FPS_LOCK_MAX) return opt_stat(OPT_ACTIVE, "limits the game's own frames");
+    if (!s->free60 && opt_fg_running(s) && (int)fps_own_max(hz[o], (uint32_t)m, 0) < lock) return opt_stat(OPT_LIMITED, now[o][m - 2]);
+    if (lock < FPS_LOCK_MAX) return opt_stat(OPT_ACTIVE, "limits the game's own frames");
+    if (lock > FPS_LOCK_MAX) return opt_stat(OPT_ACTIVE, "no limit. Too fast? Set 60");
+    if (s->fps_lock > FPS_LOCK_MAX && o) return opt_stat(OPT_LIMITED, "60 here: needs Unlock FPS");
+    if (s->fps_lock > FPS_LOCK_MAX && s->target_hz >= 100) return opt_stat(OPT_READY, "60 now, the output is 60 Hz");
     return o && !opt_fg_running(s) ? opt_stat(OPT_ACTIVE, "caps the game at 60") : opt_stat(OPT_OFF, "");   // the display would show more (main.c lock_hold)
 }
 
@@ -490,6 +523,7 @@ static inline OptStat opt_render(const OptState *s)
     if (s->rm == OPT_RM_LOOK) return opt_stat(OPT_READY, "one moment, looking at the game");
     if (s->rm == OPT_RM_PICK) return opt_stat(OPT_READY, m ? "changes in a moment" : "goes off in a moment");
     if (m && s->rm == OPT_RM_NONE) return opt_stat(OPT_INERT, "does not work in this game, set Off");
+    if (m && s->rm == OPT_RM_CRASHED) return opt_stat(OPT_INERT, "off: the game crashed twice in tests");
     if (m != s->rm_boot) return opt_stat(OPT_READY, m ? s->rm_text[0] ? s->rm_text : "restart the game to use it" : "restart the game to switch it off");
     if (!m) return opt_stat(OPT_OFF, "");
     switch (s->rm) {
@@ -525,7 +559,7 @@ static inline OptStat opt_uncap(const OptState *s)
     case OPT_UC_NEXT: return opt_stat(OPT_READY, "restart the game for the next test");
     case OPT_UC_WAIT: return opt_stat(OPT_READY, "waits for the Render scale test");
     case OPT_UC_FULL: return opt_stat(OPT_READY, "GPU is full: try a lower Render scale");
-    case OPT_UC_ON: return opt_stat(OPT_ACTIVE, "it works: the limit is now 60 fps");
+    case OPT_UC_ON: return opt_stat(OPT_ACTIVE, s->fps_lock > FPS_LOCK_MAX && s->out_hz >= 100 ? "it works: the limit is off" : "it works: the limit is now 60 fps");
     case OPT_UC_ON_FULL: return opt_stat(OPT_LIMITED, "limit is off, but now the GPU is full");
     case OPT_UC_STAY: return opt_stat(OPT_LIMITED, "limit is off, the game stays at 30");
     default: return opt_stat(OPT_READY, "restart the game to use it");
@@ -579,7 +613,9 @@ static inline const char *opt_hints_hz(int hz, int out)
     if (hz != out) return "\xc3\x97 APPLY   \xe2\x97\x8b BACK TO 60 HZ";
     return out == 100 ? "\xc3\x97 KEEP 100 HZ   \xe2\x97\x8b BACK TO 60 HZ" : "\xc3\x97 KEEP 120 HZ   \xe2\x97\x8b BACK TO 60 HZ";
 }
-static inline const char *opt_fg_ver_name(int v) { return v == 2 ? "2.37" : "l3"; }
+static inline const char *opt_fg_ver_name(int v) { return v == 2 ? "2.37" : "l3"; }           // the log
+static inline const char *opt_fg_mode_name(int v) { return v == 2 ? "Performance" : "Quality"; }   // the screen
+static inline const char *opt_fg_mode_badge(int v) { return v == 2 ? "PERF" : "QUALITY"; }         // ... where there is little room: the FPS counter
 
 // Status of a menu row (OPT_OFF without a reason for rows that have no live state).
 static inline OptStat opt_row_stat(const OptState *s, int row)
@@ -591,7 +627,7 @@ static inline OptStat opt_row_stat(const OptState *s, int row)
         return f.st != OPT_READY ? opt_stat(OPT_INERT, "fg inert") : opt_stat(OPT_READY, opt_wants_restart(f) ? "fg needs a restart" : "fg comes later");
     }
     switch (row) {
-    case OPT_ROW_FG: return opt_fg(s);
+    case OPT_ROW_FG: return opt_fg_row(s);
     case OPT_ROW_FG_VER: return opt_fg_ver(s);
     case OPT_ROW_HZ: return opt_hz(s);
     case OPT_ROW_MULT: return opt_mult(s);
@@ -625,7 +661,7 @@ static inline const char *opt_fg_plain(const char *why)
 {
     static const char *const k[][2] = {
         { "flip count", "not yet: this game would crash" }, { "crisis", "the game took its memory back" }, { "strike", "failed before: RETRY in the app" }, { "given up", "failed before: RETRY in the app" }, { "conflict", "two VCFG plugins, keep one" },
-        { "88740000", "switch HDR off for this game" }, { "lowmem", "no free memory in this game" }, { "play mem", "no free memory in this game" },
+        { "88740000", "switch HDR off for this game" }, { "hdr pq", "switch HDR off for this game" }, { "lowmem", "no free memory in this game" }, { "play mem", "no free memory in this game" },
         { "work mem", "no free memory in this game" }, { "gpu mem", "no free memory in this game" }, { "budget", "no free memory in this game" },
         { "pool", "no free memory in this game" }, { "no mbuf", "no free memory in this game" }, { "gpu busy", "the GPU is full in this game" },
         { "fmt ", "not for this picture format" }, { "format", "not for this picture format" }, { "allocating", "the game was busy at the start" },
@@ -636,11 +672,25 @@ static inline const char *opt_fg_plain(const char *why)
     for (unsigned i = 0; i < sizeof(k) / sizeof(k[0]); i++) if (strstr(why, k[i][0])) return k[i][1];
     return strstr(why, "safe ") == why ? why + 5 : why;
 }
+// The same for the rows with new names: the log's words on the left, the player's on the right. Any other text as it is.
+static inline const char *opt_new_words(const char *why)
+{
+    static const char *const k[][2] = {
+        { "l3 neural", "the big neural network, best picture" }, { "2.37 fast", "the light one, takes less of the GPU" }, { "2.37", "the light one, takes less of the GPU" },
+        { "l3 cannot run here -> 2.37", "no Quality here, Performance runs" }, { "governor -> 2.37", "Performance runs at the moment" },
+        { "x3/x4 -> l3", "x3 and x4 always run in Quality" }, { "not on a PS4 Pro -> l3", "not on a PS4 Pro, Quality runs" },
+        { "2.37 unavailable -> l3", "no memory for it, Quality runs" }, { "game vectors in use -> l3", "game vectors in use, Quality runs" },
+        { "gpu budget -> l3", "GPU is full, a lighter Quality runs" }, { "switching to 2.37", "changing to Performance" }, { "layout -> l3", "not possible now, Quality runs" },
+        { "choose a Render scale first", "switch Upscaling on first" }, { "waits for the Render scale test", "waits for the Upscaling test" },
+        { "no Render scale in this game", "no Upscaling in this game" }, { "GPU is full: try a lower Render scale", "GPU is full: try more Upscaling" } };
+    for (unsigned i = 0; i < sizeof(k) / sizeof(k[0]); i++) if (!strcmp(why, k[i][0])) return k[i][1];
+    return why;
+}
 // Header line of the selected row ("BELOW 30: MEMORY TIGHT" once upper-cased by the overlay); 0 when the row has
 // nothing to say (off without a reason, no live state). The overlay shows 38 characters at most.
 static inline int opt_row_detail(char *out, size_t cap, int row, OptStat t)
 {
-    static const char *const names[OPT_ROW_N] = { "FG", "FG VERSION", "REFRESH", "MULTIPLIER", "FAST", "SHARPNESS", "AA",
+    static const char *const names[OPT_ROW_N] = { "FG", "FG MODE", "REFRESH", "MULTIPLIER", "FAST", "SHARPNESS", "AA",
                                                   "FPS COUNTER", "GAME VECTORS", "HUD", "FPS LOCK", "FORCE FG", "BELOW 30",
                                                   "LOW LATENCY", "OPACITY" };
     if (!cap) return 0;
@@ -650,8 +700,8 @@ static inline int opt_row_detail(char *out, size_t cap, int row, OptStat t)
         int k = snprintf(out, cap, "Lower input lag, holds 60 below 30 FPS");
         return k > 0;
     }
-    if (row == OPT_ROW_MULT || row == OPT_ROW_RENDER || row == OPT_ROW_UNCAP || row == OPT_ROW_UPSCALER) return snprintf(out, cap, "%s", t.why) > 0;
-    const char *nm = (row == OPT_ROW_MODE && (t.why[0] == 's' || t.why[0] == 'c')) ? "MODE" : names[row];
+    if (row == OPT_ROW_FG_VER || row == OPT_ROW_MULT || row == OPT_ROW_RENDER || row == OPT_ROW_UNCAP || row == OPT_ROW_UPSCALER) return snprintf(out, cap, "%s", opt_new_words(t.why)) > 0;
+    const char *nm = (row == OPT_ROW_MODE && (t.why[0] == 's' || t.why[0] == 'c')) ? "CLASSIC MODE" : names[row];
     const char *why = row == OPT_ROW_FG && t.why[0] ? opt_fg_plain(t.why) : t.why[0] ? t.why : opt_word(t, 0);
     // the state word is on the row already: the header says the reason ("BELOW 30: MEMORY TIGHT"), or the word alone
     int k = snprintf(out, cap, "%s: %s", nm, why);

@@ -2,8 +2,10 @@
 test_gf_ladder). The whole legacy trace corpus runs first with both options off: nothing may change for it."""
 from __future__ import annotations
 
+import os
 import subprocess
 
+import host_cc
 import test_lowmem_valve as lv
 
 SRC = lv.ROOT / "classic" / "source"
@@ -86,6 +88,8 @@ def run(name: str, tests_c: str, extra_stubs: str = "") -> None:
     src = out / f"{name}.c"
     exe = out / name
     src.write_text(lv.host_text(full), encoding="utf-8")
-    subprocess.run(["gcc", "-O0", "-Wall", "-Wextra", "-Werror", "-Wno-unused-function", "-Wno-unused-variable",
-                    "-fno-builtin", str(src), "-o", str(exe)], check=True)
+    subprocess.run(host_cc.cmd("-O0", "-Wall", "-Wextra", "-Werror", "-Wno-unused-function", "-Wno-unused-variable",
+                               "-Wno-unknown-warning-option", "-Wno-unused-but-set-global", "-fno-builtin", str(src), "-o", str(exe),
+                               *(["-llegacy_stdio_definitions"] if os.name == "nt" else []),   # snprintf is declared by hand there
+                               cc=host_cc.find("gcc", "cc", "clang")), check=True)
     subprocess.run([str(exe)], check=True)

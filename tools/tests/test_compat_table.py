@@ -80,12 +80,23 @@ class CompatTableTest(unittest.TestCase):
         with self.assertRaises(ValueError):
             compat.merge({'titles': []}, bad)
 
-    def test_version_order_handles_betas(self):
-        versions = ['2.37-beta19', '2.36', '2.37', '2.37-beta9', '2.9']
+    def test_version_order_handles_betas_rc_and_patches(self):
+        versions = ['2.37.1', '2.37-rc1', '2.38-beta2', '2.37', '2.37.1-beta2',
+                    '2.37.1-rc1', '2.37-beta19', '2.37.1-beta10', '2.36', '2.9',
+                    '2.37.1-beta1', '2.37.1-rc10', '2.10', '2.37.0',
+                    '2.37-beta1-extra', '2.37-alpha1', 'not-a-version']
         self.assertEqual(sorted(versions, key=compat.version_key),
-                         ['2.9', '2.36', '2.37-beta9', '2.37-beta19', '2.37'])
+                         ['2.37-beta1-extra', '2.37-alpha1', 'not-a-version',
+                          '2.9', '2.10', '2.36', '2.37-beta19', '2.37-rc1', '2.37', '2.37.0',
+                          '2.37.1-beta1', '2.37.1-beta2', '2.37.1-beta10', '2.37.1-rc1',
+                          '2.37.1-rc10', '2.37.1', '2.38-beta2'])
+        self.assertEqual(compat.version_key('2.37'), compat.version_key('2.37.0'))
+        self.assertEqual(compat.version_key('2.37-beta1-extra'), compat.version_key('not-a-version'))
+        self.assertEqual(compat.version_key('2.37-alpha1'), compat.version_key('not-a-version'))
         self.assertEqual(compat.last_version(SAMPLE['titles'][1], '?'), '2.36')
         self.assertEqual(compat.last_version({'evidence': []}, '2.36'), '2.36')
+        self.assertEqual(compat.last_version(
+            {'evidence': [{'version': '2.37-beta19'}, {'version': '2.37-rc1'}, {'version': '2.37'}]}, '?'), '2.37')
 
     def test_audit_only_columns(self):
         rows = rows_by_cusa(SAMPLE)
@@ -111,6 +122,29 @@ class CompatTableTest(unittest.TestCase):
         r6 = rows['CUSA00006']
         self.assertEqual(r6['columns']['Base/Slim'], 'Crashes')
         self.assertEqual(r6['note'], 'crash on boot')
+
+    def test_newer_rc_and_patch_versions_win_in_merge(self):
+        cases = [
+            ('CUSA00010', '2.37-beta19', '2.37-rc1'),
+            ('CUSA00011', '2.37-rc1', '2.37'),
+            ('CUSA00012', '2.37', '2.37.1-beta1'),
+            ('CUSA00013', '2.37.1-beta1', '2.37.1-rc1'),
+            ('CUSA00014', '2.37.1-rc1', '2.37.1'),
+        ]
+        update = {'titles': [
+            {'title_id': cusa, 'entries': [
+                entry('Pro', older, 'FG OBSERVED', fg=600),
+                entry('Pro', newer, 'CRASH LOGGED', crash=True)]}
+            for cusa, older, newer in cases
+        ]}
+        rows = rows_by_cusa({'titles': []}, update)
+        for cusa, _, newer in cases:
+            with self.subTest(cusa=cusa, newer=newer):
+                row = rows[cusa]
+                self.assertEqual(row['columns']['Pro'], 'Crashes')
+                self.assertEqual(row['status'], 'Crashes')
+                self.assertEqual(row['version'], newer)
+                self.assertEqual(row['note'], 'crash')
 
     def test_unknown_model_does_not_override_known_model(self):
         r7 = rows_by_cusa({'titles': []}, UPDATE)['CUSA00007']

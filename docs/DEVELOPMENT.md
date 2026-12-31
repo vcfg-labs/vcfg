@@ -14,7 +14,7 @@ See [compatibility and known issues](COMPATIBILITY.md) before enabling FG for a 
 
 1. **Observe and admit.** Inspect game buffers, pixel format, command submissions and available DirectMemory before enabling generation.
 2. **Generate.** GPU motion estimation and warping synthesize an intermediate image from consecutive game frames. Memory and presentation paths depend on the engine and title profile.
-3. **Present.** Quality, Fast and Sharp choose different pacing or sharpening behavior. When a runtime safety gate rejects a frame, it falls back to native presentation.
+3. **Present.** The classic engine's modes (Quality, Fast, Sharp) choose different pacing or sharpening behavior. When a runtime safety gate rejects a frame, it falls back to native presentation.
 
 Details: [ARCHITECTURE.md](ARCHITECTURE.md).
 
@@ -58,6 +58,22 @@ After you change the evidence file, run `python tools/compat_table.py`.
 python -I tools/console.py set CUSA07439 build/vcfg/vcfg.prx
 python -I tools/console.py logs
 ```
+
+## Tests
+
+```powershell
+python tools/tests/run_all.py                    # every test file, about 20 minutes
+python tools/tests/run_all.py test_real_traces   # some of them
+```
+
+They need `config.json` and Python with NumPy and Pillow, no console. **0 red is the expected result.** There is no list of
+known failures: a red file is a fault of your change until you have shown otherwise, and a test that is out of date is
+repaired in the same pull request, with the reason. What a test cannot check on your machine it says in a line
+`SKIPPED: <what>, needs <what>`; the run repeats these lines at the end. Two of them go away with a build:
+`test_beta3_early_boot` reads the linked plugins, so run it after both builds when you touch `plugin_load` or anything it calls.
+
+A test that compares with an older version of a file takes it from `tools/tests/fixtures/history.tar.xz`
+(`tools/tests/history_files.py`), not from `git show`.
 
 ## Contributing
 

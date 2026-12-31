@@ -1,0 +1,59 @@
+# Copy this file to the config folder as "config.env" and fill in the values. The folder is
+#   Linux:   ~/.config/vcfg-daily-triage/
+#   Windows: %APPDATA%\vcfg-daily-triage\
+# Save it as UTF-8. Never put real values into the repository.
+
+# --- Discord: your own bot ---
+DISCORD_BOT_TOKEN=
+DISCORD_GUILD_ID=
+# The bug-reports forum. Only its threads get marks.
+DISCORD_FORUM_CHANNEL_ID=
+# All other text and forum channels of the server that the bot can read are read and answered too.
+# Ids that must be left out, separated by commas: releases, off-topic. The rules and community updates
+# channels of the server settings are left out anyway.
+DISCORD_EXCLUDE_CHANNEL_IDS=
+
+# --- Server reports: SFTP only ---
+SFTP_HOST=
+SFTP_USER=
+SFTP_PORT=22
+# Full path of your private key file. A key with a passphrase needs a running ssh-agent.
+SFTP_KEY=
+SFTP_ROOT=reports
+
+# --- GitHub: the login comes from "gh auth login" ---
+PUBLIC_REPO=vcfg-labs/vcfg
+
+# --- Who we are, separated by commas. No reply is written after a message of these people. ---
+# Discord user ids of the maintainers and of our other bots
+MAINTAINER_DISCORD_IDS=
+MAINTAINER_GITHUB_LOGINS=
+
+# --- Posting: off or on ---
+POSTING=off
+
+# More links that replies may contain, separated by spaces. Our public repo and Discord server are always allowed.
+ALLOWED_LINKS=
+
+# --- Claude ---
+CLAUDE_MODEL=opus
+# Size limit of one analysis: Claude Code's cost estimate, not a charge. The run uses your subscription login
+# (claude -p), never an API key.
+CLAUDE_MAX_USD=8
+CLAUDE_TIMEOUT_MIN=60
+
+# --- Limits of one run. What does not fit is listed in the report; older server reports are then dropped. ---
+FIRST_RUN_DAYS=3
+MAX_THREADS=60
+MAX_ISSUES=40
+# Messages per channel
+MAX_CHANNEL_MESSAGES=400
+# Text channels with new messages in one run
+MAX_CHANNELS=30
+MAX_REPORT_FILES=600
+MAX_REPORT_MB=200
+MAX_FILE_MB=20
+MAX_REPLIES=25
+MAX_MARKS=50
+MAX_CLOSES=10
+KEEP_DAYS=30

@@ -28,3 +28,15 @@ static inline int other_fg_prx(const char *name)
     unsigned n;
     return other_fg_hash(name, 256u, &n) == OTHER_FG_PRX_HASH && n == 19u;
 }
+
+/* The first word of a text (a crash report, a line of plugins.ini) that begins like a module of that plugin; NULL: none. */
+static inline const char *other_fg_in_text(const char *s)
+{
+    for (int in_word = 0; *s; s++) {
+        const char c = *s;
+        const int w = (c >= '0' && c <= '9') || (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || c == '_';
+        if (w && !in_word && other_fg_module(s)) return s;
+        in_word = w;
+    }
+    return 0;
+}

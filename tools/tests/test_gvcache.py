@@ -114,12 +114,15 @@ static pm4_frame_t g_scan;
 static char fs_name[FS_N][96]; static char fs_data[FS_N][600]; static int fs_used[FS_N];
 static int fs_reads = 0, fs_writes = 0, fs_unlinks = 0;
 static int fs_find(const char *p) { for (int i = 0; i < FS_N; i++) if (fs_used[i] && !strcmp(fs_name[i], p)) return i; return -1; }
+static int fs_raw = 0;
 static void fs_put(const char *p, const char *t)
 {
     int i = fs_find(p);
     for (int k = 0; i < 0 && k < FS_N; k++) if (!fs_used[k]) i = k;
     ASSERT(i >= 0 && strlen(t) < sizeof(fs_data[0]));
     fs_used[i] = 1; strcpy(fs_name[i], p); strcpy(fs_data[i], t);
+    /* a record of this plugin and search, as gvc_store ends it; fs_raw: the text as it is */
+    if (!fs_raw && !strncmp(t, "gvcache 2\n", 10) && !strstr(t, "\nsearch ")) memcpy(fs_data[i] + strlen(t), "search dev 5\n", 14u);
 }
 static const char *fs_get(const char *p) { int i = fs_find(p); return i < 0 ? 0 : fs_data[i]; }
 static void fs_reset(void) { memset(fs_used, 0, sizeof(fs_used)); fs_reads = fs_writes = fs_unlinks = 0; }
@@ -308,7 +311,7 @@ int main(void)
     fs_put(F08519, "garbage\n");
     session("CUSA08519", "01.32", 1, 1);
     tick();
-    ASSERT(!V.ok && seen("not used: not a gvcache 2 file"));
+    ASSERT(!V.ok && seen("not used: not of this plugin and search"));
     fs_put(F08519, "gvcache 2\ntitle CUSA08519\nver 01.32\nmv 08c2610000 fmt 12 num 7 w 1920 h 1080 pitch 1920 alloch 1088 tile 14\n"
                    "z 08a2710001 fmt 3 num 7 w 1920 h 1080 pitch 2048 alloch 1152 tile 0 zrev 1\n");
     session("CUSA08519", "01.32", 1, 1);
@@ -389,7 +392,7 @@ int main(void)
         sim_now += 1000000u;
     }
     ASSERT(!fs_get(F08519) && fs_unlinks == 1 && GC.v_unc == 3 && episodes == 5 && seeds == 5);
-    ASSERT(seen("not counted (3 of 3 this session") && seen("gvcache dropped " F08519));
+    ASSERT(seen("not counted (3 this session, at most 3") && seen("gvcache dropped " F08519));
     sim_now += 300000000u; tick(); tick();
     ASSERT(!V.ok);                                   /* no seeding after the drop */
     /* the scanner picks a target: not seeded any more */
@@ -405,6 +408,46 @@ int main(void)
     printf("7 outside the game (no good frame and no game scan since the seed): not counted, seeded again in 10 s, "
            "at most 3 per session (blind scanner + wrong address: 3 + 2 episodes, file dropped); counted with one "
            "good frame or a game scan after the seed; gv_mvfg_seeded\n");
+    /* 8. an update searches anew: only a whole file with the last line of this plugin and search is taken */
+    {
+        #define HD "gvcache 2\ntitle CUSA08519\nver 01.32\nfails 0\n"
+        const char *old[] = { good, HD "vfails 2\nvfttl 3\n", HD "vfails 3\n", HD "ban 08c2610000 3\nban 08c5120000 2\n",
+                                     HD "scene 1280\nlast 1\n", HD "vfails 1\nban 08c2610000 3\nlast 1280\n" };
+        static const char *end[] = { "", "search 2.38-beta4 3\n", "search dev 3\n", "search dev 4\n", "search dev 53\n", "search dev 5", "search dev 5\nlast 1280\n" };
+        static char f[1200]; int n = 0;
+        #define FRESH() do { session("CUSA08519", "01.32", 1, 1); g_mvw_gaveup = 0; g_mvw_ndead = 0; g_mvw_dead_gvc = 0; fs_writes = 0; tick(); tick(); } while (0)
+        #define NOTHING() (!V.ok && !Z.ok && !GC.v.ok && !GC.z.ok && !GC.fails && !GC.vfails && !GC.vfttl && !GC.nban && !GC.sp && !GC.last && !GC.size && !GC.file && !g_mvw_gaveup && !g_mvw_ndead && !fs_writes)
+        fs_raw = 1;
+        for (unsigned i = 0; i < sizeof(old) / sizeof(old[0]); i++)
+            for (unsigned k = 0; k < sizeof(end) / sizeof(end[0]); k++) {
+                snprintf(f, sizeof(f), "%s%s", old[i], end[k]);
+                fs_reset(); fs_put(F08519, f); FRESH();
+                ASSERT(NOTHING() && seen("everything is searched anew")); n++;
+            }
+        /* cut short anywhere */
+        snprintf(f, sizeof(f), "%s" GVC_STAMP, good);
+        for (size_t c = strlen(f) - 1u; c > 0u; c--) { f[c] = 0; fs_reset(); fs_put(F08519, f); FRESH(); ASSERT(NOTHING()); }
+        /* the records of the other scene sizes */
+        for (uint32_t s = 1u; s <= 1280u; s += 1279u) {
+            fs_reset(); fs_put(s == 1u ? "/data/bb_probe/gvcache-CUSA08519-full.txt" : "/data/bb_probe/gvcache-CUSA08519-1280.txt", good);
+            session("CUSA08519", "01.32", 1, 1); GC.size = s; gvc_load();
+            ASSERT(!GC.v.ok && !GC.z.ok && !GC.file && seen("everything is searched anew"));
+        }
+        /* this plugin and search: as before */
+        snprintf(f, sizeof(f), "%s" GVC_STAMP, good); fs_reset(); fs_put(F08519, f); FRESH();
+        ASSERT(V.seeded && V.addr == AV && Z.seeded && Z.addr == AZ);
+        fs_reset(); fs_put(F08519, HD "vfails 2\nvfttl 3\n" GVC_STAMP); FRESH();
+        ASSERT(g_mvw_gaveup && GC.vfails == 2u && GC.vfttl == 2u); g_mvw_gaveup = 0;
+        fs_reset(); fs_put(F08519, HD "ban 08c5120000 3\n" GVC_STAMP); FRESH();
+        ASSERT(GC.nban == 1u && GC.ban_ttl[0] == 2u && g_mvw_ndead == 1u); g_mvw_ndead = 0;
+        /* the next record takes the place of the old file and ends as it should */
+        fs_reset(); fs_put(F08519, old[1]); FRESH();
+        scan_v(AV); scan_z(AZ); tick(); goods(60, 60); tick(); tick();
+        const char *w = fs_get(F08519);
+        ASSERT(w && strstr(w, "mv 08c2610000") && !strstr(w, "vfails") && strlen(w) > strlen(GVC_STAMP) && !strcmp(w + strlen(w) - strlen(GVC_STAMP), GVC_STAMP));
+        fs_raw = 0;
+        printf("8 a file of another plugin or search, or cut short: nothing of it is taken (%d kinds, every length); this one's own: as before\n", n);
+    }
     printf("test_gvcache: all checks passed\n");
     return 0;
 }
@@ -430,6 +473,17 @@ def main() -> None:
     if r.stderr:
         print(r.stderr[-3000:])
     assert r.returncode == 0, f"gvcache: exit {r.returncode}"
+    # copies with one check less, each caught by part 8
+    for what, old, new in (("any file is taken", "    if (!gvc_ours(text)) {", "    if (0) {"),
+                           ("the start of the line is enough", "return n > k && text[n - k - 1u] == '\\n' && !memcmp(text + n - k, GVC_STAMP, k);",
+                            "return n > k && strstr(text, \"\\nsearch dev 5\") != NULL;"),
+                           ("a record without the line", 'snprintf(text + k, sizeof(text) - k, "%s", GVC_STAMP) <', 'snprintf(text + k, sizeof(text) - k, "%s", "") <')):
+        assert body.count(old) == 1, what
+        src.write_text(body.replace(old, new), encoding="utf-8")
+        subprocess.run([str(LLVM / "clang.exe"), "--target=x86_64-pc-windows-msvc", "-O0", "-fno-builtin", "-w",
+                        "-I", str(SRC), "-emit-llvm", "-c", str(src), "-o", str(bc)], check=True)
+        assert subprocess.run([str(LLVM / "lli.exe"), "--dlopen=msvcrt.dll", str(bc)], capture_output=True).returncode, f"broken copy '{what}' passes"
+        print(f"broken copy '{what}': fails")
 
 
 if __name__ == "__main__":

@@ -1369,7 +1369,7 @@ def static_checks() -> None:
                                                          r"static const uint32_t \w+_code\[\d+\] = \{.*?\};", shd, re.S)}
     assert set(arrs) >= {"TR8", "WARP8T"}, "shaders.h: tr8 / warp8t"
     base = {k: v for k, v in arrs.items() if k not in ("TR8", "WARP8T", "EXT8", "XC8", "PM8", "EL3", "EP8", "OK8", "EV8", "OM8", "CT8", "TGC", "TGE", "DL8", "RS8", "GD8", "PK8", "ZS8", "ZM8", "ZC8", "WARP8Z", "ZG8", "ZD8", "CV8", "ME3C", "ME1C", "ME3R",   # CAMCAP R11: the camvec shaders (added)
-                                                "UPS4")}   # feat120 UPS: the upscaler (added, own stage, off by default)
+                                                "UPS4", "RIN8", "ROUT8", "SQV8")}   # scene_rect.h: two passes of their own; velfind.h: sqv8; feat120 UPS: the upscaler (added, own stage, off by default)
     assert hashlib.sha256("".join(base[k] for k in sorted(base)).encode()).hexdigest() == SHADERS_43B78D6_SHA, \
         "a classic shader array changed"
     gi = fn_text(MAIN_C, "static void gpu_init(")

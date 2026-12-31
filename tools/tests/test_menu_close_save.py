@@ -71,6 +71,7 @@ static int g_hz_has_saved;
 static int hz_try_hung(uint32_t crc, int hz) { (void)crc; (void)hz; return 0; }   /* the mark of a console that stood still: test_hz_safety.py */
 static void hz_try_over(uint64_t now) { (void)now; }
 static void hz_try_clear(void) {}
+static void hz_died_drop(void) {}
 static void hz_init_edid(void);
 static uint32_t g_pad_prev_nav, g_pad_last_raw, g_flips = 1000, g_vo_submit_flips, cv_last_used_c236;
 static int g_combo_fired, g_handle = 1, g_is_game_proc = 1, g_bench_enabled, g_safe, g_safe_done, g_hz_vo_mod;
@@ -508,7 +509,7 @@ static int part_i(void)
     go(OPT_ROW_COUNTER); press(PAD_RIGHT); g_fail = 1; io(1500); CHECK(g_saves == 4 && !strncmp(g_osd_toast, "NOT SAVED", 9) && LEFT > 2000000); g_fail = 0;      /* that is said */
     press(PAD_CIRCLE); CHECK(!g_menu_open && LEFT > 2000000);
     start(PROFILE); open_menu(); press(PAD_CIRCLE); CHECK(!g_menu_open && !strncmp(g_osd_toast, "FG:", 3) && LEFT > 2000000 && LEFT <= 2500000);
-    for (g_stopped = 2; g_stopped >= 0; g_stopped--) { start(PROFILE); open_menu(); press(PAD_CIRCLE); CHECK(!strcmp(g_osd_toast, g_stopped ? "FG: NOT RUNNING" : "FG:2.37 X2 60HZ")); } g_stopped = 0;
+    for (g_stopped = 2; g_stopped >= 0; g_stopped--) { start(PROFILE); open_menu(); press(PAD_CIRCLE); CHECK(!strcmp(g_osd_toast, g_stopped ? "FG: NOT RUNNING" : "FG:Performance X2 60HZ")); } g_stopped = 0;
     return 0;
 }
 int main(void) { return part_i() || part_h() || part_a() || part_b() || part_c() || part_d() || part_e() || part_f() || part_g(); }

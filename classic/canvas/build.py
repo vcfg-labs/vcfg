@@ -666,6 +666,8 @@ def build(args):
                 s.update(gtable=gtable,ptable=ptable,ztex=ztex,zflags=zflags,gwide=gtable+144,pcwb=pcwb,layer=layer)
                 if s['kind'] in PC.PHASE_PASSES:
                     s.update(fttable=fttable,pens=layer+16,corrt=layer+48)
+            if s['kind'] in ('gmv_resolve','gmv_splat','gmv_splat_w'):
+                s['ptable']=ptable                 # vprev: A's vectors (still_owner, overlay_mark)
             if s['kind'].startswith('c2_'):
                 s.update(gtable=gtable,ptable=ptable,pcwb=pcwb,ctable=ctable)
             if s['kind'].startswith('tr_'):

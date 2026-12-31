@@ -96,7 +96,7 @@ USES = {'pc_cell': ('cellstat', 'gmv_key'), 'pc_splat': ('vprev', 'gmv_key'),
         'pc_nbr': ('vprev', 'cellstat', 'nbr'), 'pc_feat': ('vprev', 'cellstat', 'nbr', 'corrected_flow', 'h0a', 'h0b'), 'pc_l1': ('h0a', 'h0b', 'h1'),
         'pc_pool': ('h1', 'e0'), 'pc_d1': ('e0', 'e1'), 'pc_d2': ('e1', 'e2'), 'pc_d3': ('e2', 'u'),
         'pc_range': ('cellstat', 'nbr', 'corrected_flow'), 'pc_layer': ('vprev', 'cellstat', 'nbr', 'corrected_flow'),
-        'pc_l5a': ('h1', 'u'), 'pc_l5': ('h1', 'lg0', 'lg1', 'lg2'),
+        'pc_l5a': ('h1', 'u'), 'pc_l5': ('h1', 'corrected_flow', 'lg0', 'lg1', 'lg2'),
         'pc_out': ('vprev', 'corrected_flow', 'lg0', 'lg1', 'lg2'), 'pc_vcopy': ('vprev', 'zidx')}
 
 
@@ -358,8 +358,9 @@ def _vel_n(k, s, pts, scale):
 def _texel(k, w, px, py):
     """gmv_splat_w's texel of display pixel p: floor((p + .5) * size / display) clamped to [0, size - 1]; trunc in place of
     floor (equal after the clamp: only (-1, 0) differs and goes to 0 both ways)"""
-    fx = k.fm(k.fa(k.cf(px), f(.5)), w['sx'])
-    fy = k.fm(k.fa(k.cf(py), f(.5)), w['sy'])
+    whole = lambda p: k.cast('sitofp', p, 'i32', 'float')  # noqa: E731  (not cf: the 720p variants too read the vector of a pixel)
+    fx = k.fm(k.fa(whole(px), f(.5)), w['sx'])
+    fy = k.fm(k.fa(whole(py), f(.5)), w['sy'])
     return (k.clip(k.cast('fptosi', fx, 'float', 'i32'), 0, w['hx']),
             k.clip(k.cast('fptosi', fy, 'float', 'i32'), 0, w['hy']))
 
@@ -429,6 +430,13 @@ def _rgb(k, name, X, Y):
     return [_q8(k, k.channel(c, j)) for j in range(3)]
 
 
+def _uv_at(k, px, py, X, Y):
+    """texture coordinate of pixel p = (X, Y); the 720p variants have it already (one pair of registers, not two)"""
+    if px in k.at720:
+        return k.at720[px][1], k.at720[py][1]
+    return k.fa(k.fm(X, f(1 / FW)), f(.5 / FW)), k.fa(k.fm(Y, f(1 / FH)), f(.5 / FH))
+
+
 def _rgb_uv(k, name, u, v):
     from emit import TEXTURES
     if name == 'a' and getattr(k, 'ay', False):
@@ -439,6 +447,8 @@ def _rgb_uv(k, name, u, v):
 
 
 def _rgb_at(k, name, px, py):
+    if px in k.at720:                                # 720p variant: the place lies between the pixels (emit.IR.grid720)
+        return _rgb_uv(k, name, k.at720[px][1], k.at720[py][1])
     from emit import TEXTURES
     if name == 'a' and getattr(k, 'ay', False):
         c = k.tex('a', px, py)
@@ -493,7 +503,8 @@ def va_pixel(k, s, px, py, scale):
     fx, fy = k.fs(sx, k.cf(x0)), k.fs(sy, k.cf(y0))
     x1, y1 = k.clip(k.op('add', x0, 1), 0, QW - 1), k.clip(k.op('add', y0, 1), 0, QH - 1)
     x0, y0 = k.clip(x0, 0, QW - 1), k.clip(y0, 0, QH - 1)
-    v = [_vprev(k, s, k.op('add', k.op('mul', yy, QW), xx), scale) for yy, xx in ((y0, x0), (y0, x1), (y1, x0), (y1, x1))]
+    del x1, scale
+    v = _vprev_rows(k, s, x0, y0, y1)
     gx, gy = k.fs(f(1), fx), k.fs(f(1), fy)
     for c in range(2):
         out.append(k.fa(k.fm(gy, k.fa(k.fm(gx, v[0][c]), k.fm(fx, v[1][c]))),
@@ -521,8 +532,7 @@ def stream(k, s, px, py, X, Y, g, sink, cf=None):
     """sample the candidates in STREAM order, sink(name, rgb) after each; cf: corrected_flow at p if the caller
     sampled it already (pc_out HUDFIX)"""
     from emit import TEXTURES
-    u0 = k.fa(k.fm(X, f(1 / FW)), f(.5 / FW))
-    v0 = k.fa(k.fm(Y, f(1 / FH)), f(.5 / FH))
+    u0, v0 = _uv_at(k, px, py, X, Y)
     if cf is None:
         cf = _img_sample(k, k.desc(TEXTURES['corrected'], 8), u0, v0)
     # corrected_flow is in quarter cells: x 4 px, / W -> one v_mad per coordinate
@@ -555,6 +565,28 @@ def _vprev(k, s, cell, scale):
     b = k.op('shl', cell, 2)
     del scale                      # pc_vcopy stored the cleaned, scaled (gv_wide: decoded) vector
     return _ldh(k, d, b), _ldh(k, d, k.op('add', b, 2))
+
+
+def _vprev_rows(k, s, x0, y0, y1):
+    """vprev at (y0, x0), (y0, x1), (y1, x0), (y1, x1) for the bilinear taps, x1 = min(x0 + 1, QW - 1), x0 clamped to
+    the grid: one 64-bit load per row of the cell pair (min(x0, QW - 2), + 1) instead of a load per cell and half. On
+    the last column (x0 == x1 == QW - 1) both taps take the high cell of the pair, so every tap equals the per-cell load."""
+    d = _vdesc(k, s, 'vprev')
+    xb = k.v(f'call i32 @llvm.smin.i32(i32 {x0},i32 {QW - 2})')
+    edge = k.compare('sgt', x0, QW - 2)
+
+    def half(w, sh):
+        h = k.cast('trunc', k.op('lshr', w, sh) if sh else w, 'i32', 'i16')
+        return k.cast('fpext', k.cast('bitcast', h, 'i16', 'half'), 'half', 'float')
+
+    v = []
+    for yy in (y0, y1):
+        b = k.op('shl', k.op('add', k.op('mul', yy, QW), xb), 2)
+        w = k.v(f'call <2 x i32> @llvm.amdgcn.raw.buffer.load.v2i32(<4 x i32> {d},i32 {b},i32 0,i32 0)')
+        lo, hi = (k.v(f'extractelement <2 x i32> {w},i32 {j}') for j in (0, 1))
+        lo = k.sel(edge, hi, lo, 'i32')
+        v += [(half(lo, 0), half(lo, 16)), (half(hi, 0), half(hi, 16))]
+    return v
 
 
 def _cell(k, x, y, dx, dy, w=QW, h=QH):
@@ -804,7 +836,8 @@ def _va_pixel32(k, s, px, py, scale):
     fx, fy = k.fs(sx, k.cf(x0)), k.fs(sy, k.cf(y0))
     x1, y1 = k.clip(k.op('add', x0, 1), 0, QW - 1), k.clip(k.op('add', y0, 1), 0, QH - 1)
     x0, y0 = k.clip(x0, 0, QW - 1), k.clip(y0, 0, QH - 1)
-    v = [_vprev32(k, s, k.op('add', k.op('mul', yy, QW), xx), scale) for yy, xx in ((y0, x0), (y0, x1), (y1, x0), (y1, x1))]
+    del x1, scale
+    v = _vprev_rows(k, s, x0, y0, y1)
     gx, gy = k.fs(f(1), fx), k.fs(f(1), fy)
     return [k.fa(k.fm(gy, k.fa(k.fm(gx, v[0][c]), k.fm(fx, v[1][c]))),
                  k.fm(fy, k.fa(k.fm(gx, v[2][c]), k.fm(fx, v[3][c])))) for c in range(2)]
@@ -1544,9 +1577,22 @@ def pc_l5(k, s):
         d, w = k.fs(w, k.fm(t, f(3))), t
         pen[n] = k.fm(k.fm(d, d), q)
     pen[LAYER_CAND[-1]] = k.fm(k.fm(w, w), q)
+    # what gmv_resolve has seen (gmv.scene_word bit 2: the last two bits of corrected_flow.x): a side that shows a thing that stands on the
+    # screen, or that lies outside the game's picture, is no candidate; with both of them it is B at the place itself. Not in C2 (the word is 0)
+    if 'corrected_flow' in k.buffers and k.buffers['corrected_flow'].itemsize == 4:
+        word = k.v(f'extractelement <4 x i32> {k.desc(s["gtable"] + 128)},i32 3')
+        told = _ldu(k, k.vd('corrected_flow'), k.op('shl', i, 4))
+        told = k.sel(k.compare('ne', k.op('and', word, 4), 0), k.op('and', told, 3), 0, 'i32')
+        out_a, out_b = (k.sel(k.compare('ne', k.op('and', told, bit), 0), f(LEFT_OUT), f(0)) for bit in (1, 2))
+        for n in pen:
+            if n != 'B0':
+                pen[n] = k.fa(pen[n], out_b if n in ('WB1', 'WB2', 'SB') else out_a)
     for t in range(3):
         dsc = _vdesc(k, s, f'lg{t}')
         _st4h(k, dsc, off, [k.fs(k.fm(L[4 * t + c], f(LOG2E)), pen[CAND12[4 * t + c]]) for c in range(4)])
+
+
+LEFT_OUT = 40.      # log2 units off the logit of a candidate that must not count
 
 
 # candidate of each of the 12 net channels (nofull: SA1 = SA, SB1 = SB)
@@ -1598,8 +1644,7 @@ def pc_out(k, s):
         # (A.3); the dropped weight goes to rem. Nothing dropped: the same weights bit for bit (select of the
         # original value) and rem = 0 exactly (tot - 0 = tot)
         from emit import TEXTURES
-        cf = _img_sample(k, k.desc(TEXTURES['corrected'], 8), k.fa(k.fm(X, f(1 / FW)), f(.5 / FW)),
-                         k.fa(k.fm(Y, f(1 / FH)), f(.5 / FH)))
+        cf = _img_sample(k, k.desc(TEXTURES['corrected'], 8), *_uv_at(k, x, y, X, Y))
         pts = dict(WB1=g['q1'], WB2=g['q2'], WAB1=g['b1'], WAB2=g['b2'], WA1=g['a1'],
                    SA=(k.fa(X, k.fm(k.channel(cf, 0), f(4))), k.fa(Y, k.fm(k.channel(cf, 1), f(4)))),
                    SB=(k.fs(X, k.fm(k.channel(cf, 0), f(4))), k.fs(Y, k.fm(k.channel(cf, 1), f(4)))),
@@ -1631,6 +1676,9 @@ def pc_out(k, s):
     cell_at = lambda qx, qy: (k.op('lshr', _near(k, qx, FW), 2), k.op('lshr', _near(k, qy, FH), 2))  # noqa: E731
     shA = k.fm(shA, subfix_still(k, *cell_at(b1x, b1y), gone=True))
     shB = k.fm(shB, subfix_still(k, *cell_at(q1x, q1y)))
+    # no still overlay under either source: nothing can be dropped (run_sfc needs max(shA, shB) > 0), skip the fetches
+    k.e(f'  br i1 {k.compare("ogt", _sf_max(k, shA, shB), f(0), "float")},label %sf_pc_still,label %sf_pc_done')
+    k.e('sf_pc_still:')
     c_a1 = _rgb(k, 'a', b1x, b1y)
     c_b1 = _rgb(k, 'b', q1x, q1y)
     dab_pc = _sf_mad3(k, c_a1, c_b1)
@@ -1682,8 +1730,9 @@ def pc_out(k, s):
     k.e('  br label %sf_pc_done')
     k.e('sf_pc_done:')
     for n_k in STREAM:
-        wn[n_k] = k.v(f'phi float [{wn[n_k]},%{sf_in_lbl}],[{wn[n_k]},%sf_pc],[{wn_sf[n_k]},%sf_pc_conf]')
-    tot = k.v(f'phi float [{tot},%{sf_in_lbl}],[{tot},%sf_pc],[{tot_sf},%sf_pc_conf]')
+        wn[n_k] = k.v(f'phi float [{wn[n_k]},%{sf_in_lbl}],[{wn[n_k]},%sf_pc],[{wn[n_k]},%sf_pc_still],'
+                      f'[{wn_sf[n_k]},%sf_pc_conf]')
+    tot = k.v(f'phi float [{tot},%{sf_in_lbl}],[{tot},%sf_pc],[{tot},%sf_pc_still],[{tot_sf},%sf_pc_conf]')
 
     a0_tmp = {}
     d0_st = {}
@@ -1723,7 +1772,7 @@ def pc_out(k, s):
     rgb_d, d_lbl = subfix_dest_core(k, s, u, v, k.channel(cf, 0), k.channel(cf, 1), au_d, av_d, bu_d, bv_d,
                                     rgb, d0_st['v'], b0['c'], sf_mov, 'sf_pc_dest', '_pc', has_box4=False,
                                     still=lambda: subfix_still(k, k.op('lshr', x, 2), k.op('lshr', y, 2)),
-                                    rgb_fn=lambda side, su, sv: _rgb_uv(k, side, su, sv))
+                                    gate_still=True, rgb_fn=lambda side, su, sv: _rgb_uv(k, side, su, sv))
     k.e('  br label %sf_pc_dest_done')
     k.e('sf_pc_dest_done:')
     rgb = [k.v(f'phi float [{rgb[c]},%sf_pc_done],[{rgb_d[c]},%{d_lbl}]') for c in range(3)]
@@ -2047,9 +2096,12 @@ def pc_out_t(k, s):
     scale = _setup(k, s, vel=True)
     k.decls = k.decls + ''.join(l_ + '\n' for l_ in FT_DECLS.splitlines() if l_ and l_ not in k.decls)
     # 8x8 pixels per wave, the layout of the textures (as gather_t): a wave reads a quarter of the cache lines of a 64x1 one
-    k.gx, k.gy = (FW // 8) * (FH // 8), 1
-    x = k.op('add', k.op('shl', k.op('urem', '%gx', FW // 8), 3), k.op('and', '%tid', 7))
-    y = k.op('add', k.op('shl', k.op('udiv', '%gx', FW // 8), 3), k.op('lshr', '%tid', 3))
+    if k.mid720:
+        x, y = k.grid720()
+    else:
+        k.gx, k.gy = (FW // 8) * (FH // 8), 1
+        x = k.op('add', k.op('shl', k.op('urem', '%gx', FW // 8), 3), k.op('and', '%tid', 7))
+        y = k.op('add', k.op('shl', k.op('udiv', '%gx', FW // 8), 3), k.op('lshr', '%tid', 3))
     t, _, _, _ = _ft_flags(k, s)
     t1 = k.fs(f(1), t)
     near_a = k.compare('olt', t, f(.5), 'float')

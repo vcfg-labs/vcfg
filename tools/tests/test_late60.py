@@ -133,10 +133,10 @@ def build_common_harness(root: pathlib.Path) -> tuple[str, dict[str, bool]]:
         "g_hfr_60_probe", "g_cv_np_scan", "g_np_mem", "g_ss_enabled", "g_ss_miss_new", "g_ss_memo_boot", "g_ss_refused",
         "g_valve_work_yielded", "g_valve_flex_work", "g_np_slim", "g_classic_lean", "g_scan_lin", "g_fg_decided")
     pro_state = between(main_c, "static volatile int g_pro_try __attribute__", '#include "post_budget.h"')
-    small_fns = (AC.fn(main_c, "static inline int hfr_allows_60fps_fg(void)") + "static int g_auto_route;\n" + "static uint64_t br_find(size_t one) { (void)one; return 0; } static int br_refused(int32_t rc) { (void)rc; return 0; } static int tail_on(void) { return 0; } static uint64_t tail_find(size_t one) { (void)one; return 0; } static void tail_lost(const char *why) { (void)why; } static int g_tail_scan;   /* tail_scan.h, its own test */\n" +
+    small_fns = (AC.fn(main_c, "static inline int hfr_allows_60fps_fg(void)") + "static int g_auto_route;\n" + "static uint64_t br_find(size_t one) { (void)one; return 0; } static uint64_t spare_find(size_t one) { (void)one; return 0; } static void spare_refused(void) {}\n#define SPARE_GAME_MEM(phys, len) ((void)0)\n#define SPARE_CALL(ours) ((void)0)\n#define SPARE_SWAP_ON() 0\n#define SPARE_SWAP_MAP(...) 0\n#define SPARE_SWAP_BATCH(...) 0\n#define SPARE_SWAP_REL(phys, len, checked) ((void)0)\n#define SPARE_SWAP_QUERY(addr, info) ((void)0)\n static int br_refused(int32_t rc) { (void)rc; return 0; } static int tail_on(void) { return 0; } static uint64_t tail_find(size_t one) { (void)one; return 0; } static void tail_lost(const char *why) { (void)why; } static void spare_busy(int on) { (void)on; } static int g_tail_scan;   /* tail_scan.h, its own test */\n" +
                  AC.fn(main_c, "static inline int native60_blocks_fg(void)") + AC.fn(main_c, "static uint32_t tile_idx_now(void)") +
                  between(main_c, "static int g_mid1080_on = 1;", "// generated frames can be written: the game still scans out") +
-                 AC.fn(main_c, "static int uncap_flip(void)") + "\n" + AC.fn(main_c, "static int32_t hfr_desired_flip_rate(void)"))
+                 AC.fn(main_c, "static int uncap_flip(void)") + "\n" + "static int32_t native_flip_rate(void) { return !uncap_flip() && g_game_flip_rate >= 0 ? g_game_flip_rate : 0; }\n" + AC.fn(main_c, "static int32_t hfr_desired_flip_rate(void)"))
     beta_flags = (between(main_c, "#ifndef VCFG_IS_BETA", "#endif") + "#endif\n" + between(main_c, "static const char *const k_beta_on[] = {", "/* beta heal core */") +
                   between(main_c, "/* mem gate core */", "/* end mem gate core */") +
                   between(main_c, "static int g_mem_flag[MEM_N];", "// small text file -> t"))
@@ -151,8 +151,8 @@ def build_common_harness(root: pathlib.Path) -> tuple[str, dict[str, bool]]:
                       "        g_fps_win_t = now;")
     ladder_part = AC.fn(main_c, "static int late60_can_start(void)") + AC.without(
         between(main_c, "#define AUTO_CANVAS_FILE ", "// Shared FG context initializer"),
-        "static int camvec_scope_now(", "static void camvec_boot(void)", "static void prodiag_log_reg(",
-        "static void prodiag_log_frame120(", "static void prodiag_wd_poll(", "static int crash_rotate_stale(void)")
+        "static int guard_rest(", "static void guards_rest_io(uint64_t now)", "static int camvec_scope_now(", "static void camvec_boot(void)", "static void prodiag_log_reg(",
+        "static void prodiag_log_frame120(", "static void prodiag_wd_poll(", "static void prodiag_wd_look(", "static int crash_rotate_stale(void)")
     vout_fn = extract_fn(main_c, r"^static void vout_fg_ctx_init\(uint32_t handle, int from_vout\)\n\{")
     late60_fn = extract_fn(main_c, r"^static void late60_flip_step\(uint32_t handle, int from_vout\)\n\{")
     gnm_hook_slice = between(main_c, "#ifdef VCFG_NETPOOL\n    // netpool: the frame-120 set-up",
@@ -402,6 +402,11 @@ static int ps4_stat(const char *path, Ps4Stat *st) {{ memset(st, 0, sizeof(*st))
 static int g_beta_exp_off = 0;
 #include "fgpath.h"
 #include "prodiag.h"
+#include "start_mark.h"
+static int pro_front_put(char f);
+static unsigned start_run(void) {{ return 0; }}   /* the PS4 Pro mark (test_start_mark.py): not used here */
+static int sceKernelFsync(int fd) {{ (void)fd; return 0; }}
+static long sceKernelLseek(int fd, long at, int how) {{ (void)fd; (void)how; return at; }}
 #include "late_tail.h"
 #include "busy_memo.h"
 #define MP_HOST_ONLY 1
@@ -417,7 +422,7 @@ static int g_inject_on = 8, g_canvas_mode = 1, g_fg_off = 0, g_detected_60fps = 
 static int g_safe = 1, g_safe_done = 0, g_safe_never = 0, g_safe_early = 0, g_safe_active = 0;
 static int g_adapt_early_crashes = 0, g_known_game = 0, g_menu_open = 0, g_dbg_hooks = 0;
 static int g_mbuf_state = 0, g_ngame = 3, g_nbuf = 3, g_game_idx_hi = 3, g_work_garlic = 1, g_runtime_2buf = 0;
-static int g_is_neo = 0, g_vout_fg_inited = 0, g_fmt_supported = 1, g_game_flip_rate = 0;
+static int g_title_upgraded = 1, g_is_neo = 0, g_vout_fg_inited = 0, g_fmt_supported = 1, g_game_flip_rate = 0;
 static uint32_t g_flips = 0, g_vo_submit_flips = 0;
 static uint32_t g_t_is_neo = 0, g_t_dfmt = 10u, g_bw = 1920u, g_bh = 1080u, g_pitch = 1920u;
 static int32_t g_tile_override = -1, g_tile_sweep = 0;
@@ -456,6 +461,7 @@ static int slotplan_on(void) {{ return 0; }}
 {beta_flags}
 static int g_ss_held = 0, g_np_slim_own_flex = 0, g_scan_ex = 0, g_valve_flex_on = 0;
 static uint64_t g_freq = 1000000ull, g_t0 = 0;
+#define game_left_tick(now) ((void)0)
 #define beta_exp_io_tick(now, flips) ((void)0)       // BETAHEAL: test_beta_heal
 {AC.fn(main_c, "static int classic_memo_res_stale(")}
 {AC.fn(main_c, "static int classic_memo_hdr_stale(")}
@@ -463,7 +469,9 @@ static uint64_t g_freq = 1000000ull, g_t0 = 0;
 static int fg_forced(void) {{ return 0; }}           // FORCEFG (force_fg = 0): test_forcefg
 static int lock_keeps60(uint32_t b) {{ return 0; }}
 static void lock60_sync(void) {{}}
+static void full_rate_tick(uint32_t a, uint32_t n) {{ (void)a; (void)n; }}
 static void forcefg_fg60_seen(int base, uint32_t sm, uint32_t raw, double rfps, uint32_t n) {{}}
+static void free60_rest(uint32_t raw, uint32_t n) {{}}   // Force FG at 60 Hz: test_free60
 static int np_loader_gone(void) {{ return 0; }}
 static int crash_rotate_stale(void) {{ return 1; }}
 static void prodiag_log_frame120(uint32_t handle) {{ (void)handle; }}
@@ -561,13 +569,16 @@ static void canvas_close(void) {{
 static int canvas_ring_listed(void) {{ return 0; }}
 static int canvas_ring_ok(void) {{ return 0; }}
 static int np_720_flag(void) {{ return 0; }}
+static int cv_720_can(void) {{ return 1; }}
 static int scan_lin_want(void) {{ return 0; }}
 static size_t scan_surface_stride(void) {{ return 0x7F8000u; }}
 static size_t scan_margin(void) {{ return 0x400000u; }}
 static void scan_lin_attr(VoAttr *a) {{ (void)a; }}
 // scanout_share (test_scanout_share, test_auto_canvas): off here
+static int RM_TRYING;   /* render_mode.h: a render size is on trial */
 static int ss_on_refuse(const char *why) {{ (void)why; return 0; }}
 static int ss_memo_read(void) {{ return 0; }}
+static int g_cr_next = 0;
 static int cr_on_refuse(const char *why) {{ (void)why; return 0; }}   /* its own test: test_canvas_reserve.py */
 static int cr_read(void) {{ return 0; }}
 static int ss_want(int en, int cv, int memo, int bench, int shave, int reg, int fail, int neo) {{ return 0; }}
@@ -578,6 +589,8 @@ static struct {{ int src, own, physhm_after, tried; }} g_sfp;
 static void own_unused(void) {{}}
 static int sfp_slow_asked(void) {{ return 0; }}
 static int own_marked(void) {{ return 0; }}
+static uint64_t xl_pool_spare(size_t flex) {{ (void)flex; return 0; }}   /* x3_least.h, off: test_x3_least.py */
+static int xl_pool_taken(const MpIn *in) {{ (void)in; return 1; }}
 static size_t np_flex_avail(void) {{ return 0; }}
 static int sfp_ok_read(void) {{ return 0; }}
 static size_t sfp_avail(void) {{ return 0; }}
@@ -726,12 +739,14 @@ static void cfg_apply_live(const fg_config_t *c, const char *reason) {{
 {np_step2_slice}
 {safe_slice}
 {AC.fn(main_c, "static const char *memo_next_name(")}
-{AC.fn(main_c, "static void memo_next_notice(")}
+{AC.between(main_c, "static int g_mem_next = -1;", "// BETAFIX4 A (busy_memo.h gbm_late_decide)")}
 {AC.fn(main_c, "static int late60_fallback_write(")}
 {ladder_part}
 {vout_fn}
 {late60_fn}
 {fg_note_fn}
+#include "from60.h"
+static int from60_on(void) {{ return 0; }} static int from60_fills(void) {{ return 0; }} static void from60_ask(void) {{}} static int g_fr60_wait, g_from60;   // FROM60 (flag file): test_from60
 
 static void sim_tick_win(uint32_t n, uint32_t sm_rfps, uint32_t handle) {{
     double rfps = (double)sm_rfps / 10.0;
@@ -1019,14 +1034,14 @@ int main(void) {
     {
         char nm[160] = {0};
         g_sim_now += 4000000ull;
-        /* Pop frame-120 VN_LADDER_NATIVE_60 first, then the refusal: its shortfall in MB and what the player can do */
+        /* Pop frame-120 VN_LADDER_NATIVE_60 first, then the refusal: what the player can do (the shortfall in MB is in the LADDER line) */
         ASSERT(vn_io_tick(g_sim_now, nm, sizeof(nm)) == 1);
         int seen = 0;
         for (int k = 0; k < 4; k++) {
             g_sim_now += 4000000ull;
             nm[0] = 0;
             if (vn_io_tick(g_sim_now, nm, sizeof(nm)) == 1) fprintf(stderr, "NOTE %s|\\n", nm);
-            seen += strstr(nm, "VCFG: canvas short ") && strstr(nm, " MB - restart the game for FG (classic 2.36)");
+            seen += !strcmp(nm, "VCFG: FG needs one more start - close the game and start it again");
         }
         ASSERT(seen == 1);
     }
@@ -1536,6 +1551,16 @@ static int check_item4_late_netpool_refuse_no_nopool(void) {{
     g_np.st = NP_FAIL;
     g_flips = 121; sim_gnm_flip_hook(1u);
     CHECK_ITEM(vfs_find(nopool_p) != NULL, 4, "normal frame-120 Step 2 netpool refusal failed to write .nopool");
+    /* 4d: the same refusal while a render size is on trial says nothing about the game: no .nopool */
+    vfs_clear();
+    vfs_set(NP_DIR "/physhm-d.ready", "1");
+    reset_session("CUSA09171", 0x80000000u, 10u, 0x01800000ull, 0);
+    g_flips = 100; sim_tick_win(100, 300u, 1u);
+    g_flips = 120; sim_gnm_flip_hook(1u);
+    RM_TRYING = 1; g_np.st = NP_FAIL;
+    g_flips = 121; sim_gnm_flip_hook(1u);
+    RM_TRYING = 0;
+    CHECK_ITEM(vfs_find(nopool_p) == NULL, 4, "a refusal on a render size trial wrote .nopool");
     return 1;
 }}
 

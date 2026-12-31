@@ -41,6 +41,8 @@ enum {
     FGW_NATIVE_PATH,    // real frames flipped but none reached the FG decision, and no exit above took them
     FGW_NO_FLIPS,       // the game did not flip in the window
     FGW_NOT_SHOWN,      // the hooks generated, but no generated frame was seen on screen
+    FGW_VOUT_LATE,      // vout_letgo.h: generated frames were never ready for their VideoOut flip, a pause
+    FGW_UNSEEN,         // too few of the window's refreshes were seen to say FGW_NOT_SHOWN
     FGW_N
 };
 
@@ -50,7 +52,7 @@ static inline const char *fgs_why_name(uint32_t w)
         "none", "hibernation", "safe_mode", "inert", "config_off", "fg_off", "game_60fps", "fg60_hold", "not_mode8",
         "no_work", "shader", "format", "resolution", "buffer_index", "mid_buffers", "gov_busy", "canvas_fault",
         "canvas_stop", "canvas_skip", "too_many_dcb", "no_scratch", "bad_dcb", "no_flip_packet", "gpu_not_ready", "upscale_pass",
-        "no_room", "native_path", "no_flips", "not_shown" };
+        "no_room", "native_path", "no_flips", "not_shown", "vout_late", "unseen" };
     return w < FGW_N ? k[w] : "?";
 }
 
@@ -59,6 +61,7 @@ static inline const char *fgs_why_name(uint32_t w)
 typedef struct {
     int inert, fg_off_kept, framegen, det60_kept, fg60_hold;
     int mode8, work, sh8, fmt, res, idx, mbufs;
+    int vout_late;   // of the reasons in fg60_hold
 } FgsGate;
 static inline uint32_t fgs_gate_why(const FgsGate *g)
 {
@@ -66,6 +69,7 @@ static inline uint32_t fgs_gate_why(const FgsGate *g)
     if (g->inert) return FGW_INERT;
     if (g->fg_off_kept) return g->framegen ? FGW_FG_OFF : FGW_CONFIG_OFF;
     if (g->det60_kept) return FGW_GAME_60FPS;
+    if (g->vout_late) return FGW_VOUT_LATE;
     if (g->fg60_hold) return FGW_FG60_HOLD;
     if (!g->mode8) return FGW_NOT_MODE8;
     if (!g->work) return FGW_NO_WORK;
@@ -93,20 +97,46 @@ static inline uint32_t fgs_canvas_why(int hibernating, int fault, int gov_off, u
          : stop_why ? FGW_CANVAS_STOP : FGW_CANVAS_SKIP;
 }
 
+// Refreshes the monitor slept through since its last look (vb: the driver's vblank count now). What was on screen then
+// is not known: "unseen", never "missed" or "not shown".
+static inline uint32_t fgs_vb_unseen(uint64_t *last, uint64_t vb)
+{
+    const uint64_t prev = *last;
+    *last = vb;
+    return prev && vb > prev + 1u ? (uint32_t)(vb - prev - 1u) : 0u;
+}
+// Flips that really got past a looking monitor: those in refreshes it slept through do not count.
+static inline uint32_t fgs_missed(uint64_t flips_skipped, uint32_t unseen)
+{
+    return flips_skipped > unseen ? (uint32_t)(flips_skipped - unseen) : 0u;
+}
+
+// A hold is known only if the monitor saw the whole of it: not when the flip count jumped (flips > 1) across refreshes
+// it slept through.
+static inline int fgs_hold_seen(uint64_t flips, uint32_t unseen) { return flips <= 1u || !unseen; }
+
+// A monitor that wakes only for every second refresh can be in step with the real frames and see no generated one. Below
+// this share of the window's refreshes seen, "not shown" is not a finding.
+#define FGW_SEEN_MIN_PCT 75u
+
 // The reason for a window without generated frames on screen. noted: the hooks noted a decision in the window.
-static inline uint32_t fgs_window_why(uint32_t last_why, int flips_moved, int noted)
+// FGW_UNSEEN: no verdict, too few of the window's refreshes (total, of which unseen) were seen to say "not shown".
+static inline uint32_t fgs_window_why(uint32_t last_why, int flips_moved, int noted, uint64_t total, uint32_t unseen)
 {
     if (!flips_moved) return FGW_NO_FLIPS;
     if (!noted) return FGW_NATIVE_PATH;
-    return last_why ? last_why : FGW_NOT_SHOWN;
+    if (last_why) return last_why;
+    const uint64_t seen = total > unseen ? total - unseen : 0u;
+    return seen * 100u >= total * FGW_SEEN_MIN_PCT ? FGW_NOT_SHOWN : FGW_UNSEEN;
 }
 
 // The LATENCY "FG" token: "on" with generated frames on screen; "off" when FG is not set up (the old test: framegen,
-// not g_fg_off, format, buffers, no inert reason); set up but nothing shown: "paused (<reason>)".
+// not g_fg_off, format, buffers, no inert reason); set up but nothing shown: "paused (<reason>)", or "unseen" when the monitor saw too little to tell.
 static inline const char *fgs_status(char *b, size_t n, int set_up, uint32_t mids_shown, uint32_t why)
 {
     if (mids_shown) return "on";
     if (!set_up) return "off";
+    if (why == FGW_UNSEEN) return "unseen";
     snprintf(b, n, "paused (%s)", fgs_why_name(why));
     return b;
 }

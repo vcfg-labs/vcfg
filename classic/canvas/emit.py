@@ -57,6 +57,8 @@ class IR:
         self.cached={}
         self.n=0
         self.gx=self.gy=1
+        self.mid720=False
+        self.at720={}   # grid720: 1080p pixel -> (the exact place it stands for, its texture coordinate, 1920 or 1080)
 
     def e(self,line):
         self.code.append(line)
@@ -73,7 +75,9 @@ class IR:
     def fm(self,a,b):return self.op('fmul',a,b,'float')
     def fn(self,op,a):return self.v(f'call float @llvm.{op}.f32(float {a})')
     def cast(self,op,x,t1,t2):return self.v(f'{op} {t1} {x} to {t2}')
-    def cf(self,x):return self.cast('sitofp',x,'i32','float')
+    def cf(self,x):
+        if x in self.at720:return self.at720[x][0]
+        return self.cast('sitofp',x,'i32','float')
     def compare(self,op,a,b,typ='i32'):return self.op(('f' if typ=='float' else 'i')+'cmp '+op,a,b,typ)
     def sel(self,p,a,b,t='float'):return self.v(f'select i1 {p},{t} {a},{t} {b}')
     def clip(self,x,lo,hi):
@@ -134,6 +138,8 @@ class IR:
 
     def tex(self,name,x,y,sample=False,mask=15):
         assert mask in (1,3,7,15),f'non-contiguous dmask {mask} shifts packed channel indices'
+        if not sample and name in ('a','b') and x in self.at720:
+            x,y,sample=self.at720[x][1],self.at720[y][1],True
         if name=='a' and getattr(self,'ay',False):
             return self.tex_ay(x,y,sample)
         d=self.desc(TEXTURES[name],8)
@@ -167,20 +173,8 @@ class IR:
 
     def tstore(self,name,x,y,color):
         d=self.desc(TEXTURES[name],8)
-        if name=='mid' and getattr(self,'mid720',False):
-            # 720p variant (build.py V720): the 1080p pixel (x, y) with x % 3 != 2 and y % 3 != 2 goes to
-            # (x - x / 3, y - y / 3) of the 1280x720 surface (nearest decimation 3:2), the other 5 of 9 are not stored
-            self.n+=1
-            tag=self.n
-            keep=self.op('and',self.compare('ne',self.op('urem',x,3),2),self.compare('ne',self.op('urem',y,3),2),'i1')
-            x=self.op('sub',x,self.op('udiv',x,3))
-            y=self.op('sub',y,self.op('udiv',y,3))
-            self.e(f'  br i1 {keep},label %m720s{tag},label %m720e{tag}')
-            self.e(f'm720s{tag}:')
-            self.e(f'  call void @llvm.amdgcn.image.store.2d.v4f32.i32(<4 x float> {color},i32 15,i32 {x},i32 {y},<8 x i32> {d},i32 0,i32 0)')
-            self.e(f'  br label %m720e{tag}')
-            self.e(f'm720e{tag}:')
-            return
+        if name=='mid' and self.mid720:
+            x,y=self.pixel720(x),self.pixel720(y)
         self.e(f'  call void @llvm.amdgcn.image.store.2d.v4f32.i32(<4 x float> {color},i32 15,i32 {x},i32 {y},<8 x i32> {d},i32 0,i32 0)')
 
     def channel(self,color,c):return self.v(f'extractelement <4 x float> {color},i32 {c}')
@@ -247,7 +241,41 @@ class IR:
     def barrier(self):
         self.e('  call void @llvm.amdgcn.s.barrier()')
 
+    def grid720(self):
+        """The pixels of a pass that writes the generated frame, in its 720p variant (build.py V720): the 1280x720 surface in squares of
+        8x8. The scanout stretches the surface by 1.5, its pixel i is shown at X = 1.5 i + .25 of the 1080p picture (pixel centres at whole
+        numbers), and there it is computed. Returns the nearest 1080p pixel (x, y) for what is looked up by pixel or cell; cf(x) / cf(y) is
+        the exact place, tex('a' / 'b', x, y) a bilinear sample there, a store of 'mid' at (x, y) goes to the pixel of the surface.
+        One sample, not a box over the 1.5 px: a box is no nearer to the 1080p picture after the stretch, and softer.
+        Until 2.38-beta4 the variants made all 1080p pixels and stored 4 of 9: thin strokes broke, and the GPU paid for the other 5."""
+        self.gx,self.gy=(1280//8)*(720//8),1
+        out=[]
+        for group,lane,n in (('urem',self.op('and','%tid',7),FULL_W),('udiv',self.op('lshr','%tid',3),FULL_H)):
+            i=self.op('or',self.op('shl',self.op(group,'%gx',1280//8),3),lane)
+            p=self.op('add',i,self.op('lshr',self.op('add',i,1),1))          # 0 2 3 5 6 8 ..
+            c=self.fa(self.fm(self.cf(i),f(1.5)),f(.25))
+            self.at720[p]=c,self.fm(self.fa(c,f(.5)),f(1/n)),n
+            out.append(p)
+        return out
+
+    def pixel720(self,p):
+        # i back from its texture coordinate (i + .5) / n. Not kept from grid720: two registers over the whole pass
+        c,n=self.at720[p][1:]
+        return self.cast('fptosi',self.fm(c,f(n*2/3)),'float','i32')
+
+    def cell(self,p):
+        """the quarter cell of pixel p"""
+        if p not in self.at720:return self.op('lshr',p,2)
+        c,n=self.at720[p][1:]
+        return self.cast('fptosi',self.fm(c,f(n/4)),'float','i32')      # 3/8 i + 3/16: never near a whole number
+
     def init(self,w,h,c=1,reset=None,reset_idx=0,label='work'):
+        if self.mid720:
+            assert (w,h,c)==(FULL_W,FULL_H,1) and not reset,'a 720p variant walks the picture'
+            x,y=self.grid720()
+            self.e(f'  br label %{label}')
+            self.e(f'{label}:')
+            return None,x,y
         self.gx=(w*h+63)//64
         self.gy=c
         if (w,h,c)==(1920,1080,1) and not reset:   # 8x8 squares, not rows of 64: the textures lie in tiles. Every pixel once, as before
@@ -1354,6 +1382,15 @@ def zero_q(k,s):
         packed=k.fa(packed,k.sel(k.compare('ogt',gb,f(.5),'float'),f(1024),f(0)))
         k.store('edge_guide4',k.op('add',k.op('shl',pos,2),3),packed)
 
+def inside_picture(k,s,*uv):
+    """u, v, u, v .. kept half a pixel inside the game's picture (gmv.scene_word; the whole screen: what the sampler does anyway)"""
+    from gmv import scene_word
+    _,mgx,mgy=scene_word(k,k.desc(s['mvflags']))
+    if mgx==f(0):return list(uv)
+    lo=[k.fm(k.fa(mgx,f(.5)),f(1/FULL_W)),k.fm(k.fa(mgy,f(.5)),f(1/FULL_H))]
+    hi=[k.fs(f(1),p) for p in lo]
+    return [_sf_min(k,_sf_max(k,p,lo[i&1]),hi[i&1]) for i,p in enumerate(uv)]
+
 def cell_pick(k,x,y,u,v,cell,d,mask,label):
     """mv mode: flow + mask of the pixel from ONE quarter cell instead of the bilinear mix of the 4 around it.
     cell 1: the cell of the 4 whose own flow explains the pixel best (min sum |A(x + 4 dA) - B(x + 4 dB)|), only where
@@ -1393,8 +1430,9 @@ def cell_pick(k,x,y,u,v,cell,d,mask,label):
     k.e('cell_best:')
     best=None
     for fl,m in cells:
-        a=k.tex('a',k.fa(u,k.fm(fl[0],f(1/QW))),k.fa(v,k.fm(fl[1],f(1/QH))),True,7)
-        b=k.tex('b',k.fa(u,k.fm(fl[2],f(1/QW))),k.fa(v,k.fm(fl[3],f(1/QH))),True,7)
+        at=[k.fa(u,k.fm(fl[0],f(1/QW))),k.fa(v,k.fm(fl[1],f(1/QH))),k.fa(u,k.fm(fl[2],f(1/QW))),k.fa(v,k.fm(fl[3],f(1/QH)))]
+        a=k.tex('a',at[0],at[1],True,7)
+        b=k.tex('b',at[2],at[3],True,7)
         cost=k.fa(k.fa(k.fn('fabs',k.fs(k.channel(a,0),k.channel(b,0))),k.fn('fabs',k.fs(k.channel(a,1),k.channel(b,1)))),
                   k.fn('fabs',k.fs(k.channel(a,2),k.channel(b,2))))
         vals=fl+[m]
@@ -1741,10 +1779,13 @@ def subfix_lean_dest_core(k,x,y,rgb,nt_q,label_in,tag=''):
     run_c=k.op('and',k.compare('olt',d0,f(.045),'float'),k.compare('ogt',dm,f(.028),'float'),'i1')
     k.e(f'  br i1 {run_c},label %sf_lcore{tag},label %sf_lcore_done{tag}')
     k.e(f'sf_lcore{tag}:')
-    x2=k.clip(k.op('add',x,2),0,FULL_W-1)
-    y2=k.clip(k.op('add',y,1),0,FULL_H-1)
-    ap_v=k.tex('a',x2,y2,mask=7)
-    bp_v=k.tex('b',x2,y2,mask=7)
+    if x in k.at720:
+        x2,y2=k.fa(k.at720[x][1],f(2/FULL_W)),k.fa(k.at720[y][1],f(1/FULL_H))
+    else:
+        x2=k.clip(k.op('add',x,2),0,FULL_W-1)
+        y2=k.clip(k.op('add',y,1),0,FULL_H-1)
+    ap_v=k.tex('a',x2,y2,x in k.at720,7)
+    bp_v=k.tex('b',x2,y2,x in k.at720,7)
     apc=[k.channel(ap_v,c) for c in range(3)]
     bpc=[k.channel(bp_v,c) for c in range(3)]
     al0=k.fm(k.fa(k.fa(a0c[0],a0c[1]),a0c[2]),f(1/3))
@@ -1763,14 +1804,19 @@ def subfix_lean_dest_core(k,x,y,rgb,nt_q,label_in,tag=''):
     out=[k.v(f'phi float [{rgb[c]},%{label_in}],[{locked[c]},%sf_lcore{tag}]') for c in range(3)]
     return out,f'sf_lcore_done{tag}'
 
-def subfix_dest_core(k,s,u,v,cf0,cf1,au,av,bu,bv,rgb,d0,b0,moving,label_in,tag='',*,has_box4=True,rgb_fn=None,a0=None,still=None):
+def subfix_dest_core(k,s,u,v,cf0,cf1,au,av,bu,bv,rgb,d0,b0,moving,label_in,tag='',*,has_box4=True,rgb_fn=None,a0=None,still=None,gate_still=False):
     """Generalized destination steady core lock (bit 8 subfix), guarded by high-frequency local contrast
     (hf_p), min(df_a,df_b) flow continuity (0 thin-pole FG holes), and opposite-slope symmetric-crossing
     rejection (da_y*db_y >= -1e-4 & da_x*db_x >= -1e-4) so moving periodic planks never crack.
     has_box4=False avoids aliased b4 in pc_out & c2_out via 2-tap +-2px low-pass of b.
-    still(): subfix_still of the cell of p."""
+    still(): subfix_still of the cell of p. gate_still: read it before the core and run the core only where it is > 0
+    (w_core is 0 there anyway, so the colour stays rgb)."""
     dm=_sf_mad3(k,b0,rgb)
     run_c=k.op('and',k.compare('olt',d0,f(.045),'float'),k.compare('ogt',dm,f(.028),'float'),'i1')
+    if still is not None and gate_still:
+        st=still()
+        still=lambda:st  # noqa: E731
+        run_c=k.op('and',run_c,k.compare('ogt',st,f(0),'float'),'i1')
     k.e(f'  br i1 {run_c},label %sf_core{tag},label %sf_core_done{tag}')
     k.e(f'sf_core{tag}:')
     def _srgb(side,su,sv):
@@ -1896,6 +1942,8 @@ def gather(k,s,post=None):
     av=k.fa(v,k.fm(d[1],f(1/QH)))
     bu=k.fa(u,k.fm(d[2],f(1/QW)))
     bv=k.fa(v,k.fm(d[3],f(1/QH)))
+    if gfix is not None:                 # no pixel from outside the game's picture
+        au,av,bu,bv=inside_picture(k,s,au,av,bu,bv)
     sample_label=infer_label
     use_b=None
     if steady:
@@ -1930,9 +1978,12 @@ def gather(k,s,post=None):
             # rectangle border at |v|/2 while keeping pure valid-side warp outside and B(p) when both leave.
             def fmin(p,q):return k.v(f'call float @llvm.minnum.f32(float {p},float {q})')
             def fmax(p,q):return k.v(f'call float @llvm.maxnum.f32(float {p},float {q})')
+            from gmv import scene_word        # the edge of the game's picture, where that does not fill the screen
+            _,mgx,mgy=scene_word(k,k.desc(s['mvflags']))
+            mgu,mgv=k.fm(mgx,f(1/FULL_W)),k.fm(mgy,f(1/FULL_H))
             def edge_fade(su,sv):
-                du=k.fm(fmin(su,k.fs(f(1),su)),f(FULL_W/48.0))
-                dv=k.fm(fmin(sv,k.fs(f(1),sv)),f(FULL_H/48.0))
+                du=k.fm(k.fs(fmin(su,k.fs(f(1),su)),mgu),f(FULL_W/48.0))
+                dv=k.fm(k.fs(fmin(sv,k.fs(f(1),sv)),mgv),f(FULL_H/48.0))
                 t=k.clampf(fmin(du,dv),0,1)
                 return k.fm(k.fm(t,t),k.fs(f(3),k.fm(f(2),t)))
             ea=edge_fade(au,av)
@@ -1945,8 +1996,11 @@ def gather(k,s,post=None):
             se=k.fa(wa_e,wb_e)
             se_ok=k.compare('ogt',se,f(1e-4),'float')
             inv_se=k.fn('amdgcn.rcp',fmax(se,f(1e-4)))
-            ma0=k.sel(se_ok,k.fm(wa_e,inv_se),k.sel(a_in,f(1),f(0)))
-            mb0=k.sel(se_ok,k.fm(wb_e,inv_se),k.sel(b_in,f(1),f(0)))
+            # the side that the mask has dropped does not come back because the other one ends here: that one goes on with its last pixel
+            keep_a=k.op('and',a_in,k.compare('ogt',mask,f(0),'float'),'i1')
+            keep_b=k.op('xor',keep_a,'true','i1')
+            ma0=k.sel(se_ok,k.fm(wa_e,inv_se),k.sel(keep_a,f(1),f(0)))
+            mb0=k.sel(se_ok,k.fm(wb_e,inv_se),k.sel(keep_b,f(1),f(0)))
             # (i) HUD-file source drop (same circle r+1 / rect +1 px geometry as pcnet._hud_drop)
             hudw=k.v(f'extractelement <4 x i32> {k.desc(s["gtable"])},i32 3')
             hlive=k.op('and',s['_hudflag'],k.compare('ne',hudw,0),'i1')
@@ -2244,21 +2298,8 @@ def _ft_flags(k,s):
     return tf,ft_mode,sf_kind,is_gv
 
 def _tstore_mid_ft(k,s,x,y,color):
-    if getattr(k,'mid720',False):
-        k.n+=1
-        tag=k.n
-        keep=k.op('and',k.compare('ne',k.op('urem',x,3),2),k.compare('ne',k.op('urem',y,3),2),'i1')
-        x=k.op('sub',x,k.op('udiv',x,3))
-        y=k.op('sub',y,k.op('udiv',y,3))
-        k.e(f'  br i1 {keep},label %m720s{tag},label %m720e{tag}')
-        k.e(f'm720s{tag}:')
-        _tstore_mid_ft_raw(k,s,x,y,color)
-        k.e(f'  br label %m720e{tag}')
-        k.e(f'm720e{tag}:')
-        return
-    _tstore_mid_ft_raw(k,s,x,y,color)
-
-def _tstore_mid_ft_raw(k,s,x,y,color):
+    if k.mid720:
+        x,y=k.pixel720(x),k.pixel720(y)
     # Branch on uniform %ft_step instead of select <8 x i32> so both 8-SGPR T#s are never live together (saves 8 SGPRs).
     k.n+=1
     tag=k.n
@@ -2475,11 +2516,14 @@ def gather_t(k,s):
     not used, and a pixel of one stays where it is."""
     k.ft_step=True
     k.decls=FT_DECLS
-    k.gx,k.gy=(FULL_W//8)*(FULL_H//8),1
-    tx_w=k.op('urem','%gx',FULL_W//8)
-    ty_w=k.op('udiv','%gx',FULL_W//8)
-    x=k.op('add',k.op('shl',tx_w,3),k.op('and','%tid',7))
-    y=k.op('add',k.op('shl',ty_w,3),k.op('lshr','%tid',3))
+    if k.mid720:
+        x,y=k.grid720()
+    else:
+        k.gx,k.gy=(FULL_W//8)*(FULL_H//8),1
+        tx_w=k.op('urem','%gx',FULL_W//8)
+        ty_w=k.op('udiv','%gx',FULL_W//8)
+        x=k.op('add',k.op('shl',tx_w,3),k.op('and','%tid',7))
+        y=k.op('add',k.op('shl',ty_w,3),k.op('lshr','%tid',3))
     tf,ft_mode,sf_kind,is_gv=_ft_flags(k,s)
     gf2w=k.v(f'extractelement <4 x i32> {k.desc(s["mvflags"])},i32 0')
     guards=k.sel(is_gv,k.compare('ne',k.op('and',gf2w,4),0),'true','i1')
@@ -2548,14 +2592,18 @@ def gather_t(k,s):
     v=k.fm(k.fa(k.cf(y),f(.5)),f(1/FULL_H))
     au,av=k.fa(u,k.fm(oax,f(1/QW))),k.fa(v,k.fm(oay,f(1/QH)))
     bu,bv=k.fa(u,k.fm(obx,f(1/QW))),k.fa(v,k.fm(oby,f(1/QH)))
+    from gmv import scene_word
+    _,mgx,mgy=scene_word(k,k.desc(s['mvflags']))
+    mgu,mgv=k.fm(mgx,f(1/FULL_W)),k.fm(mgy,f(1/FULL_H))
 
     def edge_fade(su,sv):
-        du=k.fm(_sf_min(k,su,k.fs(f(1),su)),f(FULL_W/48.0))
-        dv=k.fm(_sf_min(k,sv,k.fs(f(1),sv)),f(FULL_H/48.0))
+        du=k.fm(k.fs(_sf_min(k,su,k.fs(f(1),su)),mgu),f(FULL_W/48.0))
+        dv=k.fm(k.fs(_sf_min(k,sv,k.fs(f(1),sv)),mgv),f(FULL_H/48.0))
         te=k.clampf(_sf_min(k,du,dv),0,1)
         return k.fm(k.fm(te,te),k.fs(f(3),k.fm(f(2),te)))
 
     ea,eb=edge_fade(au,av),edge_fade(bu,bv)
+    au,av,bu,bv=inside_picture(k,s,au,av,bu,bv)
     has_hud=k.compare('ult',ft_mode,2)
     support=k.tex('hud',u,v,True,15)
     protect=k.sel(has_hud,k.channel(support,0),f(0))

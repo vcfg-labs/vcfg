@@ -33,6 +33,7 @@ import pcnet as PC                              # noqa: E402
 FH, FW, QH, QW = 1080, 1920, 270, 480
 PASSES = ("flow_t_clear", "flow_t", "gather_t")
 NET = ("pc_still", "pc_out_t")
+SMALL = dict(gather_t="gather_t_720", pc_out_t="pc_out_t_720")      # the same frames on the 1280x720 surface
 CAND = ("WB1", "WB2", "WAB1", "WAB2", "WA1", "A0", "B0", "SA", "SB", "SA", "SB", "SAA")      # pcnet.CAND12
 fails = 0
 
@@ -46,8 +47,8 @@ def check(ok, what):
 OUT.mkdir(parents=True, exist_ok=True)
 gen = OUT / "gen"
 r = subprocess.run([sys.executable, str(ROOT / "classic" / "canvas" / "build.py"), "--llc",
-                    "C:/vcfg-work/toolchain_22_1_8_codex/llvm-amd/bin/llc.exe", "--weights",
-                    "E:/ngfg/review23/final_generated/weights.fp16", "--out", str(gen), "--thin-mid", "--stationary", "--edge-history",
+                    json.loads((ROOT / "config.json").read_text(encoding="utf-8"))["llc_gfx700"], "--weights",
+                    str(ROOT / "classic" / "source" / "canvas_weights.h"), "--out", str(gen), "--thin-mid", "--stationary", "--edge-history",
                     "--depth-fg", "--mv-fg", "--pcnet", "--pcfeat-geom1", "--pcfeat-batch"], capture_output=True, text=True)
 assert r.returncode == 0, r.stdout[-2000:] + r.stderr[-2000:]
 for h in ("canvas_shaders.h", "canvas_plan.h"):
@@ -55,7 +56,7 @@ for h in ("canvas_shaders.h", "canvas_plan.h"):
 
 man = json.loads((gen / "manifest.json").read_text())
 D = {k: int(v) for k, v in re.findall(r"#define (CV_\w+) (\d+)u", (gen / "canvas_plan.h").read_text())}
-lib = ctypes.CDLL(str(cpuir.build_dll(gen / "ir", PASSES + NET, OUT / "dll", linker(OUT))))
+lib = ctypes.CDLL(str(cpuir.build_dll(gen / "ir", PASSES + NET + tuple(SMALL.values()), OUT / "dll", linker(OUT))))
 lib.rt_run.argtypes = [ctypes.c_void_p, ctypes.c_uint32, ctypes.c_uint32, ctypes.c_int]
 lib.rt_set_texture.argtypes = [ctypes.c_uint32, ctypes.c_void_p] + [ctypes.c_uint32] * 4
 pool = np.zeros(man["pool_bytes"] + 64, np.uint8)
@@ -63,15 +64,18 @@ ctypes.c_void_p.in_dll(lib, "g_pool").value = pool.ctypes.data
 ctypes.c_uint64.in_dll(lib, "g_pool_bytes").value = man["pool_bytes"]
 T = np.ctypeslib.as_array((ctypes.c_uint32 * 1024).in_dll(lib, "g_table"))
 step = {s["name"]: s for s in man["steps"]}
+for n, x_, y_ in re.findall(r'\{ "(\w+_720)", \w+, \d+u, \w+, \w+, (\d+)u, (\d+)u, ', (gen / "canvas_plan.h").read_text()):
+    step[n] = dict(gx=int(x_), gy=int(y_))
 
 
 def vsharp(at, off, size):
     T[at // 4:at // 4 + 4] = [off, 0, size, 0x27FAC]
 
 
-def frames(A, B, v, hud=0, flags=413, ts=(1 / 3, 2 / 3), net=None, va=None, layers=None):
+def frames(A, B, v, hud=0, flags=413, ts=(1 / 3, 2 / 3), net=None, va=None, layers=None, small=False):
     """gather order: middle -> A = v / 2 (display px), both sources seen; -> the generated frames, float RGB
     net: (270, 480, 12) logits -> the same frames by pc_still + pc_out_t; va: A's own vector, if it is not v
+    small: by the 720p variants
     layers: (sources that may not show what they show, the splat vector) as pc_t_lay and pc_t_res leave them for every t"""
     va = va or v
     keep = []
@@ -96,10 +100,11 @@ def frames(A, B, v, hud=0, flags=413, ts=(1 / 3, 2 / 3), net=None, va=None, laye
     tex(4, zero + .5, 1)
     for i in (5, 6, 7):
         tex(i, zero, 1)
-    mids = [np.zeros((FH, FW, 4), np.float32) for _ in range(3)]
+    mh, mw = (720, 1280) if small else (FH, FW)
+    mids = [np.zeros((mh, mw, 4), np.float32) for _ in range(3)]
     # first and last generated frame, and the middle one of x4 at pc_out's own T#
     for m, i, at in zip(mids, (8, 9, 14), (D["CV_FT_MID0"], D["CV_FT_MID1"], TEXTURES["mid"])):
-        lib.rt_set_texture(i, m.ctypes.data, FW, FH, FW, 1)
+        lib.rt_set_texture(i, m.ctypes.data, mw, mh, mw, 1)
         T[at // 4] = i
     g = D["CV_GTABLE"] // 4
     T[g:g + 4] = [1, 0, np.float32(1).view(np.uint32), hud]
@@ -139,6 +144,7 @@ def frames(A, B, v, hud=0, flags=413, ts=(1 / 3, 2 / 3), net=None, va=None, laye
     for j in range(len(ts)):
         T[1023] = j                              # %ft_step (cpuir.lower)
         for n in PASSES if net is None else NET[j > 0:]:
+            n = SMALL.get(n, n) if small else n
             assert lib.rt_run(ctypes.cast(getattr(lib, "k_" + n), ctypes.c_void_p), step[n]["gx"], step[n]["gy"], 0) == 0
     assert ctypes.c_uint64.in_dll(lib, "g_oob").value == 0
     return [m[..., :3].copy() for m in mids[:len(ts)]]
@@ -299,6 +305,31 @@ check(min(a) > 3 and np.abs(np.subtract(a, b)).max() < .01 and max(c) < 1.5, f"n
 a, b = off_by(dict(SA=0., SB=0.), ((), (-V, 0))), off_by(dict(SA=0., SB=0.), ((), (-V / 2, 0)))
 check(max(a) < 1.5 and min(b) > 3, f"net, the layers of t: SA, SB by the vector of the splat at t, {max(a):.2f} levels off, by a wrong one {min(b):.2f}")
 
+# the 720p surface: its pixel is shown at 1.5 i + .25 (stretched by the scanout), and that is what it holds: the 1080p frame read there. No
+# move against it, and an edge of the still overlay is not lost with a third of the rows and columns
+def at_720(m):
+    for ax, n in ((0, 720), (1, 1280)):
+        i = np.arange(n)
+        k, w = (3 * i + 1) // 2 - i % 2, np.where(i % 2, .75, .25).astype(np.float32)
+        w = w.reshape((-1, 1, 1) if ax == 0 else (1, -1, 1))
+        m = np.take(m, k, ax) * (1 - w) + np.take(m, k + 1, ax) * w
+    return m
+
+
+def moved(a, b):
+    a, b = a.mean(-1), b.mean(-1)
+    gy, gx = [g_[8:-8, 8:-8].ravel() for g_ in np.gradient((a + b) / 2)]
+    return np.linalg.lstsq(np.stack([gx, gy], 1), (a - b)[8:-8, 8:-8].ravel(), rcond=None)[0]
+
+
+for how, net in (("gather", None), ("net", logits(WAB1=0., WB1=0.))):
+    for t, m, s in zip((1 / 3, 2 / 3), frames(A, B, (-V, 0), net=net), frames(A, B, (-V, 0), net=net, small=True)):
+        want_ = at_720(m)
+        e, d = np.abs(s - want_).mean() * 255, np.abs(moved(want_, s)).max()
+        drop = np.arange(FH)[np.arange(FH) % 3 != 1], np.arange(FW)[np.arange(FW) % 3 != 1]
+        cut = np.abs(m[np.ix_(*drop)] - want_).mean() * 255
+        check(e < .6 * cut and d < .02, f"{how}, 720p, t {t:.2f}: {e:.2f} levels off the 1080p frame at the place of its pixels ({cut:.2f} with a third left out), moved by {d:.3f} px")
+
 src = (ROOT / "classic" / "source" / "canvas_live.h").read_text(encoding="utf-8")
 fn = re.search(r"static uint32_t \*canvas_net_phases\(.*?\n\}\n", src, re.S)[0]
 (OUT / "n.c").write_text("""#include <stdint.h>
@@ -330,7 +361,7 @@ int main(void)
 llvm = pathlib.Path(json.loads((ROOT / "config.json").read_text())["llvm_bin"])
 subprocess.run([str(llvm / "clang.exe"), "--target=x86_64-pc-windows-msvc", "-O1", "-w", "-I", str(gen), "-emit-llvm", "-c", str(OUT / "n.c"), "-o", str(OUT / "n.bc")], check=True)
 said = subprocess.run([str(llvm / "lli.exe"), "--dlopen=msvcrt.dll", str(OUT / "n.bc")], capture_output=True, text=True, check=True).stdout.splitlines()
-want = ["pc_still | pc_out_t | | 15:2025 76:0 15:32400 76:1 15:32400", "pc_still | pc_out_t_720 | | | 15:2025 76:0 15:32400 76:1 15:32400 76:2 15:32400",
+want = ["pc_still | pc_out_t | | 15:2025 76:0 15:32400 76:1 15:32400", "pc_still | pc_out_t_720 | | | 15:2025 76:0 15:14400 76:1 15:14400 76:2 15:14400",
         "pc_still | pc_t_prep | " + "pc_t_splat | pc_t_res | pc_t_lay | pc_out_t | " * 2 + "15:2025 15:2025 76:0 15:2025 15:2025 15:2025 76:0 15:32400 76:1 15:2025 15:2025 15:2025 76:1 15:32400"]
 check([x_.strip() for x_ in said] == want, f"packets of the net's way: {said}")
 

@@ -446,7 +446,7 @@ class TestOverlayLayout(unittest.TestCase):
         with tempfile.TemporaryDirectory() as td:
             t = pathlib.Path(td)
             (t / "h.c").write_text(VOV_HARNESS.replace("PADX", "24"))
-            r = subprocess.run([CLANG, "-O1", "-w", "-I", str(ROOT / "overlay"), str(t / "h.c"), "-o", str(t / "h")],
+            r = subprocess.run([CLANG, "-O1", "-w", "-DVCFG_NEW_YEAR=0", "-I", str(ROOT / "overlay"), str(t / "h.c"), "-o", str(t / "h")],   # the everyday colours (overlay/season.h)
                                capture_output=True, text=True)
             self.assertEqual(r.returncode, 0, r.stderr[-3000:])
             out = subprocess.run([str(t / "h"), str(t)], capture_output=True, text=True, check=True).stdout
@@ -502,9 +502,9 @@ int main(void) {
     s->preset = 2; a->row = 4; app_input(a, PAD_DOWN); printf("sharp down from 4 -> %d\n", a->row);
     s->preset = 0; s->fg = 0; a->row = 0; app_input(a, PAD_DOWN); printf("fg off down from 0 -> %d\n", a->row);
     a->row = 4; app_input(a, PAD_DOWN); printf("fg off down from 4 -> %d\n", a->row);
-    s->fg = 1; a->games[0].dev.manual_mode = 1; a->games[0].dev.fps_lock = 1; a->row = 4; app_input(a, PAD_DOWN);
+    s->fg = 1; a->games[0].dev.fps_lock = 1; a->row = 4; app_input(a, PAD_DOWN);
     printf("lock20 down from 4 -> %d\n", a->row);
-    a->games[0].dev.manual_mode = 0; a->games[0].dev.fps_lock = 0;
+    a->games[0].dev.fps_lock = 0;
     a->tab = TAB_DEFAULTS; a->defaults = SETTINGS_DEFAULT; a->defaults.preset = 1; a->row = 4; app_input(a, PAD_DOWN);
     printf("defaults fast down from 4 -> %d\n", a->row);
     a->row = 0; printf("defaults walk down 0");
@@ -534,12 +534,12 @@ class TestApp(unittest.TestCase):
         # changed; 5043112: 7 FG version, 8 Refresh rate, 9 Multiplier (this game runs the new engine: they are hidden)
         self.assertIn("preset 0 0 0 0", out)
         self.assertIn("back 0 0 0", out)
-        self.assertIn("fast down from 4 -> 10", out)
-        self.assertIn("fast up from 6 -> 4", out)     # (from 10)
-        self.assertIn("sharp down from 4 -> 10", out)
+        self.assertIn("fast down from 4 -> 0", out)   # row 10 (Pipeline control) is gone from a game: 05 CHECK-UP
+        self.assertIn("fast up from 6 -> 4", out)     # (from 0)
+        self.assertIn("sharp down from 4 -> 0", out)
         self.assertIn("fg off down from 0 -> 4", out)
-        self.assertIn("fg off down from 4 -> 10", out)
-        self.assertIn("lock20 down from 4 -> 10", out)
+        self.assertIn("fg off down from 4 -> 0", out)
+        self.assertIn("lock20 down from 4 -> 0", out)
         # 2.38: the rows are drawn and walked in the order of the menu in the game (app.c k_row_order), the overlay (4) after 7..9.
         # The defaults have none of a game's own rows (11..17).
         self.assertIn("defaults fast down from 4 -> 10", out)

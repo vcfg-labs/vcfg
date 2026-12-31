@@ -569,7 +569,8 @@ def check_p3_flip_paths() -> None:
     # the second vr_hib: beta21 #38, fg_submit_try_enter refused (the valve owns g_work): a raw flip of the real frame
     # vr_ups: the upscaler's pass is not finished, the game's frame goes out alone
     # the second vr: the game sends a refused frame again (owed_again), only its flip goes out
-    assert rets == ["vr", "vr", "vr_hib", "vr_ups", "vr_hib", "vr1", "vr"], f"unexpected sceVideoOutSubmitFlip_hook returns: {rets}"
+    # ahead_rc: the hook was begun at the game's list (vout_ahead.h) and has come to one of the others
+    assert rets == ["ahead_rc", "vr", "vr", "vr_hib", "vr_ups", "vr_hib", "vr1", "vr"], f"unexpected sceVideoOutSubmitFlip_hook returns: {rets}"
     passthru = vout[:vout.index("gv_note_submit")]
     assert "prof_flip()" not in passthru and "gv_frame_end()" not in passthru, "nested/blank pass-through must not flip"
     hib = vout[vout.index("if (on_sub_hibernation_gate"):vout.index("return vr_hib;")]

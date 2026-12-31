@@ -207,6 +207,7 @@ static void mpp_look(void)   // the address space once; about 2 us for each regi
           s.free_cached, s.used_flushed, s.used_cached, rc ? 0u : mpp_free_mb(&s), !rc && mpp_agree(&s, w.pool_committed) ? "AGREES with" : "does NOT agree with");
 }
 
+static void arena_note(void);   // tail_scan.h: the free end of the display buffers' own block
 static void mpp_io_tick(uint64_t now)
 {
     if (!g_mpp.on || g_flips + g_vo_submit_flips < MPP_FIRST || now < g_mpp.next) return;
@@ -214,6 +215,7 @@ static void mpp_io_tick(uint64_t now)
         static const uint32_t again[3] = { 120u, 240u, 0u };
         mpp_buffers();
         if (!g_mpp.walks) mpp_look();
+        arena_note();
         g_mpp.next = now + again[g_mpp.walks] * 1000000ull;
         if (++g_mpp.walks == 3u) g_mpp.on = 0;
         return;

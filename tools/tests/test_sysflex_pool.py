@@ -45,7 +45,7 @@ int main(int argc, char **argv)
     int v[7], own, slow;
     unsigned long long need, sys, flex;
     while (scanf("%d %d %d %d %d %d %d %llu %llu %d %d %llu", &v[0], &v[1], &v[2], &v[3], &v[4], &v[5], &v[6], &need, &sys, &own, &slow, &flex) == 12) {
-        MpIn in = { v[0], v[1], v[2], v[3], v[4], v[5], v[6], (size_t)need, { 0, 0, (size_t)flex, (size_t)sys }, own, slow };
+        MpIn in = { v[0], v[1], v[2], v[3], v[4], v[5], v[6], (size_t)need, { 0, 0, (size_t)flex, (size_t)sys }, own, slow, 0 };
         MpOut o = mp_place(&in);
         printf("%s|%s\n", mp_name(o.where), o.why);
     }
@@ -168,12 +168,12 @@ def main():
     check("form == NP_FIT_NONE && mp_scan_pool_ok(g_sfp.src) &&" in m and "mem_on" not in
           m[m.find("mp_scan_pool_ok(g_sfp.src)"):m.find("mp_scan_pool_ok(g_sfp.src)") + 120],
           "poolbig off only for a sysflex pool (physhm titles as HEAD)")
-    check("int rp720 = !np_720_flag() && mem_on(MEM_RES_PLAN);" in m, "np720 rung under res_plan")
+    check("int rp720 = !np_720_flag() && mem_on(MEM_RES_PLAN) && cv_720_can();" in m, "np720 rung under res_plan")
     check("a->sysflex = sfp_avail();" in m, "mem_avail_now reports the sysflex budget")
     scan = m[m.find("for (int n = want; !m && n >= 1;"):]
     scan = scan[:scan.find('safe_refuse("NO DISPLAY MEM");')]
     # tail_scan.h: behind the loop, with its flag file only, the end of the block of the title's own display buffer. Its own test: test_tail_scan.py
-    tail = scan[scan.find("#ifdef VCFG_NETPOOL\n    if (!m && !g_canvas_mode && !g_scan_lin"):]
+    tail = scan[scan.find("#ifdef VCFG_NETPOOL\n    if (!m && !g_canvas_mode && dm_avail"):]
     tail = tail[:tail.find("#endif\n") + 7]
     check(tail.count("tail_on()") == 1 and "Allocate" not in tail and "sfp" not in tail, "the picture behind the title's buffer: asked last, nothing allocated")
     scan = scan.replace(tail, "")

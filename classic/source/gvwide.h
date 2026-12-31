@@ -62,6 +62,7 @@ int gvw_eligible_ext(uint32_t depth, uint32_t fmt, uint32_t num, uint32_t w, uin
                      uint32_t dw, uint32_t dh, int taa);
 int gvw_target_ok_ext(uint32_t depth, uint32_t fmt, uint32_t num, uint32_t w, uint32_t h, uint32_t pitch, uint32_t alloc_h,
                       uint32_t dw, uint32_t dh);
+// 2_10_10_10 UNORM (velfind.h, by its pixel shader): 'sq-yz' / 'sq-xy', the channels that hold x and y; the numbers are those of the unpacked values
 int gvw_hyps_ext(const gvw_cfg_t *c, uint32_t fmt, uint32_t num, uint32_t pitch, uint32_t tw, uint32_t th, uint32_t dw,
                  uint32_t dh, gvw_dec_t *out, int max);
 // one token of the flag file (not NUL terminated): 1 = understood ('dec=...', 'walk=...', 'diag'), 0 = not ours

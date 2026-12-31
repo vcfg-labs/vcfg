@@ -13,7 +13,7 @@
 #define PRO_WD_BLACK_CONSEC   30u     // consecutive non-black-input + all-zero-output FG frames -> trip black_frame
 #define PRO_WD_BLACK_CONSEC_GOOD 150u // same, but once healthy frames were seen: a later loading screen/fade must not trip on a short blip
 #define PRO_WD_SRC_NZ_MIN     8u      // of PRO_WD_SAMPLES source L3 probes at least this many must be non-zero (source really lit at the probed pixels)
-#define PRO_WD_ALLZERO_CONSEC 600u    // ~20 s continuously all-zero with 0 healthy frames ever seen -> trip black_allzero
+#define PRO_WD_DARK_SAY       600u    // the game's own picture dark for so many generated frames (~20 s), none of ours seen yet: one line in the log, no verdict
 #define PRO_WD_HANG_CONSEC    10u     // legacy pro_wd_step(completed=0) count; prodiag_wd_poll uses pro_wd_pending_check instead
 #define PRO_WD_HANG_US        500000u // a submit's label must stay unwritten this long (wall time) before a miss counts toward a hang
 #define PRO_WD_HANG_STALE     3u      // stale (>= PRO_WD_HANG_US) unwritten checks in a row -> trip gpu_timeout
@@ -26,8 +26,7 @@ enum {
     PRO_WD_NONE         = 0,
     PRO_WD_CLEAR_ARMED  = 1,
     PRO_WD_TRIP_BLACK   = 2,
-    PRO_WD_TRIP_ALLZERO = 3,
-    PRO_WD_TRIP_HANG    = 4,
+    PRO_WD_TRIP_HANG    = 4,   // 3 was black_allzero: a long dark loading screen of the game counted as a fault of ours
 };
 
 // Mirrors OrbisVideoOutResolutionStatus (48 bytes on x86_64) from OpenOrbis orbis/_types/video.h
@@ -66,7 +65,7 @@ typedef struct {
 typedef struct {
     uint32_t good_frames;
     uint32_t black_consec;
-    uint32_t allzero_consec;
+    uint32_t dark_consec;    // generated frames in a row over a dark picture of the game, before the first good one
     uint32_t hang_consec;
     uint8_t  ever_good;
     uint8_t  armed_cleared;
@@ -122,7 +121,7 @@ enum {
     PRO_G_BASE = 0,   // not a Pro: nothing here applies
     PRO_G_OK,         // Pro, switch on, no strike, the canvas takes this frame: the normal path
     PRO_G_OFF,        // the canvas would take it, but the switch is off (default Pro policy: FG off)
-    PRO_G_STRUCK,     // switch on, but the last try of this title ended before PRO_CV_GOOD_FRAMES (pro_try-<CUSA>.strike)
+    PRO_G_STRUCK,     // switch on, but the last try of this title ended badly before PRO_CV_GOOD_FRAMES (pro_try-<CUSA>.strike, start_mark.h)
     PRO_G_RES,        // the game frame is not 1920x1080 (Pro output above 1080p)
     PRO_G_RES_HDR,    // ... and HDR PQ
     PRO_G_HDR,        // 1920x1080 but HDR PQ (0x88740000)
@@ -157,14 +156,16 @@ static inline int pro_gate(int neo, int try_on, int struck, uint32_t w, uint32_t
     return PRO_G_OK;
 }
 
-// #84: RegisterBuffers of a Pro canvas try under FG PATH AUTO, before the game's first flip. A primary scanout set the
-// canvas cannot take only for its size (PRO_G_RES) but classic 2.36 can (res_ok, 2..8 buffers) starts classic in this
+// #84: RegisterBuffers of a Pro canvas try under FG PATH AUTO, or NEW without a classic strike (may_cls), before the game's first flip. A primary scanout set the
+// canvas cannot take only for its size (PRO_G_RES, PRO_G_RES_HDR) but classic 2.36 can (res_ok, 2..8 buffers) starts classic in this
 // launch; without it frame 120 refuses (CANVAS RES) and only the next launch gets classic from classic-<CUSA>.auto.
-static inline int pro_res_to_classic(int neo, int pro_auto, int cv_try, int canvas_boot, int pro_try, uint32_t flips,
+// In HDR PQ too: that memo sends every later launch to classic anyway, SDR or HDR (CUSA08308, 3840x2160 PQ).
+static inline int pro_res_to_classic(int neo, int may_cls, int cv_try, int canvas_boot, int pro_try, uint32_t flips,
                                      uint32_t w, uint32_t h, uint32_t dfmt, uint32_t fmt, int res_ok, int nbuf)
 {
-    return neo > 0 && pro_auto && cv_try && canvas_boot && !pro_try && flips == 0u && dfmt != 0u &&
-           pro_gate_output(w, h, dfmt, fmt) == PRO_G_RES && res_ok && nbuf >= 2 && nbuf <= 8;
+    const int o = pro_gate_output(w, h, dfmt, fmt);
+    return neo > 0 && may_cls && cv_try && canvas_boot && !pro_try && flips == 0u && dfmt != 0u &&
+           (o == PRO_G_RES || o == PRO_G_RES_HDR) && res_ok && nbuf >= 2 && nbuf <= 8;
 }
 
 // the refusal tag (g_inert_reason "INERT: SAFE <tag>", the ladder line, PROTRY line); NULL for BASE / OK
@@ -346,7 +347,7 @@ static inline int pro_wd_step(ProWdState *w, int completed, uint32_t input_luma,
     w->hang_consec = 0u;
     if (mid_nz > 0u) {
         w->black_consec = 0u;
-        w->allzero_consec = 0u;
+        w->dark_consec = 0u;
         w->ever_good = 1u;
         w->good_frames++;
         if (!w->armed_cleared && w->good_frames >= PRO_WD_GOOD_CLEAR) {
@@ -357,7 +358,7 @@ static inline int pro_wd_step(ProWdState *w, int completed, uint32_t input_luma,
     }
     if (pro_wd_input_lit(input_luma, src_nz)) {
         w->black_consec++;
-        w->allzero_consec = 0u;
+        w->dark_consec = 0u;
         uint32_t need = (w->ever_good || w->armed_cleared) ? PRO_WD_BLACK_CONSEC_GOOD : PRO_WD_BLACK_CONSEC;
         if (w->black_consec >= need) {
             w->tripped = 1;
@@ -365,14 +366,10 @@ static inline int pro_wd_step(ProWdState *w, int completed, uint32_t input_luma,
         }
         return PRO_WD_NONE;
     }
+    // The game's own picture is dark: ours has to be. There is nothing to judge until the game shows something, however long that takes; then
+    // PRO_WD_BLACK_CONSEC frames tell. (A mean of 18 of 255 is still dark here: a small logo can miss all probes.)
     w->black_consec = 0u;
-    if (!w->ever_good) {
-        w->allzero_consec++;
-        if (w->allzero_consec >= PRO_WD_ALLZERO_CONSEC) {
-            w->tripped = 1;
-            return PRO_WD_TRIP_ALLZERO;
-        }
-    }
+    if (!w->ever_good) w->dark_consec++;
     return PRO_WD_NONE;
 }
 
@@ -380,7 +377,6 @@ static inline const char *pro_wd_reason(int code)
 {
     switch (code) {
     case PRO_WD_TRIP_BLACK:   return "black_frame";
-    case PRO_WD_TRIP_ALLZERO: return "black_allzero";
     case PRO_WD_TRIP_HANG:    return "gpu_timeout";
     default:                  return "none";
     }

@@ -163,9 +163,10 @@ static PhD g_ph_d;
 /* betafix2 C: the netpool creator send found nothing listening on 127.0.0.1:9090 (ph_d_autostart, PH_SEND_NOCONN):
    nothing was sent, so no creator can come; main.c np_loader_gone() stops the frame-120 wait and tells the player once */
 static volatile int g_ph_d_noconn = 0;
+static volatile int g_ph_d_refused = 0;   // with it: 1 = refused (nobody listens), 0 = no answer (the server may be on and slow)
 static void ph_reset_state(void)
 {
-    g_ph_d_noconn = 0;
+    g_ph_d_noconn = g_ph_d_refused = 0;
     char *p = (char *)&g_ph_res;
     for (unsigned i = 0; i < sizeof(g_ph_res); i++) p[i] = 0;
     g_ph_on = 0;
@@ -1093,6 +1094,7 @@ static void ph_d_autostart_in(const PhOps *o, uint8_t *g_ph_d_bin, int *res)
     if (rc == 0) ph_log(o, "AUTOSTART SENT %d bytes to 127.0.0.1:%d", n, PH_D_PORT);
     else ph_log(o, "AUTOSTART SEND FAILED rc %d at %s (the game process may not reach 127.0.0.1:%d; nothing else tried)", rc,
                 m, PH_D_PORT);
+    if (rc == -2 && ph_conn_refused(m)) __atomic_store_n(&g_ph_d_refused, 1, __ATOMIC_RELEASE);   // before g_ph_d_noconn
     if (rc == -2 && ph_conn_refused(m))
         ph_log(o, "AUTOSTART HINT: nothing listens on 127.0.0.1:%d (errno 61 = connection refused). Check in GoldHEN > Server Settings: Payload Server (BinLoader in older GoldHEN) is ON; if ticked already, turn it off and on (the server can be gone with the tick left on); no other tool holds port %d; then restart the game", PH_D_PORT, PH_D_PORT);
     else if (rc == -2)   // SO_ERROR other than 61, or no answer in 2 s: the reason is the one in the line above

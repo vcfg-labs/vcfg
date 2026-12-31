@@ -34,6 +34,9 @@
 #define SF_SAMPLES 4096u
 #define SF_KEEP 0x1000000ull                /* 16 MiB of the system pool always left to the system */
 #define SF_FAR 0x4000000ull                 /* 64 MiB from any other GPU mapping */
+#define SF_AWAY 0x1000000000ull             /* 64 GiB above the game's highest GPU mapping ... */
+#define SF_HOLE 0x200000000ull              /* ... with 8 GiB of nothing on both sides (more than a game can map) */
+#define SF_TOP 0xF000000000ull              /* and below this: the user area ends at 0xFC00000000 */
 #define SF_VQ_MAX 8192
 #define SF_NAME "vcfg_sf"
 
@@ -109,6 +112,41 @@ static uint64_t sf_gpu_top(const SfOps *o)
         va = q.hi;
     }
     return top;
+}
+
+// Where a block of ours may lie: far from everything the game has. It was 64 MiB above the game's highest mapping, and a game that maps its memory at
+// addresses of its own, one above the other (RE Engine, 4 reports: CUSA09171, 33387, 33388, dead at flips 157 to 193), put the next piece over it; our
+// unmap then took the game's piece away. 0 = no such place.
+static uint64_t sf_hint(const SfOps *o, uint64_t top, uint64_t len)
+{
+    const uint64_t c[5] = { top ? top + SF_AWAY : 0, 0x3000000000ull, 0x6000000000ull, 0x9000000000ull, 0xC000000000ull };
+    for (int i = 0; i < 5; i++) {
+        const uint64_t at = (c[i] + 0x1FFFFFull) & ~0x1FFFFFull;
+        SfVq q;
+        memset(&q, 0, sizeof(q));
+        if (!c[i] || at + len + SF_HOLE > SF_TOP) continue;
+        if (o->vq(at - SF_HOLE, 1, &q) == 0 && q.hi > at - SF_HOLE && q.lo < at + len + SF_HOLE) continue;
+        return at;
+    }
+    return 0;
+}
+
+// Takes [va, va + len) away, but only what is still ours: a piece that somebody has mapped over it stays. 1 = it was all ours.
+static int sf_unmap_ours(const SfOps *o, void *va, uint64_t len)
+{
+    const uint64_t lo = (uint64_t)(uintptr_t)va, hi = lo + len;
+    int all = 1;
+    for (uint64_t at = lo; at < hi;) {
+        SfVq q;
+        memset(&q, 0, sizeof(q));
+        if (o->vq(at, 1, &q) != 0 || q.hi <= at || q.lo >= hi) { all = 0; break; }
+        const uint64_t a = q.lo > at ? q.lo : at, b = q.hi < hi ? q.hi : hi;
+        q.name[sizeof(q.name) - 1] = 0;
+        if (!strcmp(q.name, SF_NAME)) o->unmap((void *)(uintptr_t)a, b - a); else all = 0;
+        if (q.lo > at) all = 0;
+        at = q.hi;
+    }
+    return all;
 }
 
 // Nearest other mapping with GPU access within SF_FAR of [lo, hi); 0 = none. *dist = its distance in bytes.
@@ -229,8 +267,7 @@ static void sf_run(const SfOps *o, const char *title, uint32_t flips, const char
     }
     o->stage(2);
     uint64_t top = sf_gpu_top(o);
-    uint64_t hint = top ? ((top + SF_FAR + 0x1FFFFFull) & ~0x1FFFFFull) : 0;
-    if (hint && hint + 0x10000000ull >= (1ull << 47)) hint = 0;
+    uint64_t hint = sf_hint(o, top, 0x10000000ull);
     void *va = NULL, *own = NULL;
     int via = 0, rc2 = 0, rc = 0;
     /* S2..S4, at most twice: a flex/DM change that stays after the unmap was the game's, not the block's */
@@ -251,7 +288,7 @@ static void sf_run(const SfOps *o, const char *title, uint32_t flips, const char
         r->dm1 = o->dm_av();
         r->budget_ok = r->flex1 == r->flex0 && r->dm1 == r->dm0;
         if (r->budget_ok || attempt == 1) break;
-        o->unmap(va, SF_TRIAL);
+        sf_unmap_ours(o, va, SF_TRIAL);
         va = NULL;
         via = 0;
         int64_t f2 = o->flex_av(), d2 = o->dm_av();
@@ -385,7 +422,7 @@ static void sf_run(const SfOps *o, const char *title, uint32_t flips, const char
 release:
     if (!r->leaked) {
         if (own) o->own_free(own, SF_OWN);
-        if (va) o->unmap(va, SF_TRIAL);
+        if (va && !sf_unmap_ours(o, va, SF_TRIAL)) sf_log(o, "SYSFLEX: somebody has mapped over the trial block, that piece stays");
         own = va = NULL;
     }
     /* S8 size ladder: CPU/GPU never touch these maps; N + 16 MiB must map so 16 MiB stay for the system */
@@ -399,7 +436,7 @@ release:
             int64_t fb = o->flex_av(), db = o->dm_av();
             int lrc = sf_map_gpu(o, &lv, len, hint, &lvia, &lrc2);
             int64_t fa = lrc == 0 ? o->flex_av() : fb, da = lrc == 0 ? o->dm_av() : db;
-            if (lrc == 0) o->unmap(lv, len);
+            if (lrc == 0 && !sf_unmap_ours(o, lv, len)) sf_log(o, "SYSFLEX: somebody has mapped over the block of the size try, that piece stays");
             sf_log(o, "SYSFLEX size try: %uM+16M rc=0x%08x flex %lldK -> %lldK dm %lldK -> %lldK", k_mb[i], (unsigned)lrc,
                    (long long)fb / 1024, (long long)fa / 1024, (long long)db / 1024, (long long)da / 1024);
             if (lrc != 0) continue;

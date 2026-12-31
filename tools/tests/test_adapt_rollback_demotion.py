@@ -134,7 +134,7 @@ static void lg(const char *f, ...) { (void)f; }
 /* CUSA10237 20261206_123802: last refused AllocDM 10.871 s at f:242, SIGILL at 14.175 s flips=426 */
 static void cusa10237(void) { g_game_oom_us = 10871000; g_game_oom_flips = 242; us = 14175000; g_crash_game_oom = 0; }
 static char vfs_adapt[1024], vfs_state[16];
-static int vfs_strike, vfs_full, g_inject_on;   /* early-<TITLE>.strike is there; no file can be made; 8 = FG set up */
+static int g_mbuf_state, g_fg_off, vfs_strike, vfs_full, g_inject_on;   /* early-<TITLE>.strike is there; no file can be made; 8 = FG set up */
 static int sceKernelOpen(const char *p, int flags, int mode) {
     (void)mode;
     if (strstr(p, "/early-")) { if (flags != 0xA01 || vfs_strike || vfs_full) return -1; vfs_strike = 1; return 14; }
@@ -166,7 +166,7 @@ static void sim_crash(void) {
 static void boot(void) {
     memset(&g_cfg, 0, sizeof(g_cfg)); g_cfg.framegen = 1; g_cfg.mode = 8; g_cfg.gv_conv = -1;
     g_adapt_shave2_failed = 0; g_adapt_early_crashes = 0; g_adapt_oom_adapt = 0; g_last_adapt_sig = 0;
-    g_adapt_oom_fg_off = 0; g_adapt_oom_safe_prev = 0; g_oom_fg_off_expired = 0;
+    g_adapt_oom_fg_off = 0; g_adapt_oom_safe_prev = 0; g_oom_fg_off_expired = 0; g_safe_missed = 0;   /* plugin_load reads the state anew */
     load_adapt_ini(&g_cfg, NULL);
 }
 int main(void) {
@@ -458,7 +458,7 @@ int main(void) {
         }
         /* the rule that also wrote safe state 2: the next start is a late one (1), not an observer */
         snprintf(vfs_adapt, sizeof(vfs_adapt), "adapt_ver = 234\nearly_crashes = 2\nframegen = 0\nshave_mode = 2\nreg_mode = 2\n"); snprintf(vfs_state, sizeof(vfs_state), "2\n"); vfs_strike = 0;
-        boot(); g_safe_st_boot = 2; oom_adapt_flip(INJECT_AFTER_FLIPS + 600); ASSERT(!strcmp(vfs_state, "1") && g_safe_st_boot == 1);
+        boot(); g_safe_st_boot = 2; oom_adapt_flip(INJECT_AFTER_FLIPS + 600); ASSERT(!strcmp(vfs_state, "1a") && g_safe_st_boot == 1);
         boot(); ASSERT(g_cfg.framegen); vfs_strike = 0; vfs_state[0] = 0; g_oom_adapt_on = 1; g_safe_st_boot = 0; g_flips = 0;
     }
     /* expiry, then a 2nd OOM crash in the same session (no boot in between): oom_safe_prev is the state the expiry put
@@ -580,7 +580,7 @@ def check_fix3() -> None:
     assert "ss_miss_write();\n                g_ss_miss_new = 1;" in no_ev
     assert "ss_miss_drop();" in between(c_function(MAIN_C, "ss_on_refuse"), "if (st == SS_DROP) {", "} else if")
     # the crash report survives to the next plugin_load unless the early start reached frame 120
-    assert MAIN_C.count('LOG_DIR "/crash-%s.txt"') == 7   # + warm_may (is it there), upgrade rotation, plugin_load snapshot, frame-120 rotation (crash_rotate_stale), beta21 mem_strikes_read (read only), beta21 beta_exp_heal (stat only)
+    assert MAIN_C.count('LOG_DIR "/crash-%s.txt"') == 8   # + hz_try_died (stat only), warm_may (is it there), upgrade rotation, plugin_load snapshot, frame-120 rotation (crash_rotate_stale), beta21 mem_strikes_read (read only), beta21 beta_exp_heal (stat only)
     heal = c_function(MAIN_C, "beta_exp_heal")
     assert 'LOG_DIR "/crash-%s.txt"' in heal and "ps4_stat(cp, &st)" in heal and "sceKernelUnlink" not in heal
     # stale-file rule: the boot marker mtime is taken before safe_marker(2) deletes it, before the SS decision

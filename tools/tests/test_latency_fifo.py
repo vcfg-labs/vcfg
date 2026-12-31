@@ -500,6 +500,7 @@ static void lat_fifo_push(uint32_t show_idx, int64_t real_arg, uint64_t t_in, ui
 #include <stdio.h>
 #include <string.h>
 #include "pace_policy.h"
+#include "fg_state.h"
 
 #define IS_MID(b) ((b) == 2 || (b) == 3)
 
@@ -752,6 +753,7 @@ int main(void)
 #include <stdio.h>
 #include <string.h>
 #include "pace_policy.h"
+#include "fg_state.h"
 
 #define IS_MID(b) ((b) == 2 || (b) == 3)
 

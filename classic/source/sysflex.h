@@ -30,13 +30,15 @@ typedef struct {
     MemAvail avail;   /* .sysflex: the budget left */
     int own_on;       /* the own pool is allowed (pool_fallback, no .nopool, not struck) */
     int slow_ok;      /* LOG_DIR/sysflex says "slow" */
+    uint64_t own_spare; /* what has to stay beside an own pool, when the title's note knows better (x3_least.h); 0 = MP_OWN_SPARE */
 } MpIn;
 
 /* own pool: FlexibleMemory that stays free for the title. From frame 120 on titles took up to 131 MB more, those with less than
    100 MB up to 49 MB. 215 of 393 starts (107 titles) have 32 + 48 MB at frame 120, and none of them would have run out later; with
    24 MB to spare one would have, with 32 none, for three titles more (tester logs, sessions up to 3 h) */
 #define MP_OWN_SPARE 0x3000000ull
-static inline int own_room(int64_t flex, uint64_t need) { return flex >= 0 && (uint64_t)flex >= need + MP_OWN_SPARE; }
+static inline int own_room_by(int64_t flex, uint64_t need, uint64_t spare) { return flex >= 0 && (uint64_t)flex >= need + (spare ? spare : MP_OWN_SPARE); }
+static inline int own_room(int64_t flex, uint64_t need) { return own_room_by(flex, need, 0u); }
 /* own pool held: the title runs out. The pool goes back and this start is native from then on; the next ones do without it (own_watch).
    None of the 215 starts above would have come under 24 MB */
 #define MP_OWN_LOW 0x1000000ull
@@ -50,7 +52,7 @@ static inline MpOut mp_place(const MpIn *in)
     if (in->dm_fits) { o.where = MP_DM; o.why = "dm fits"; return o; }
     if (!in->scanout) {
         if (in->physhm) { o.where = MP_PHYSHM; o.why = "dm short, the creator's pool"; return o; }
-        if (in->own_on && own_room(in->avail.flex, in->need)) {
+        if (in->own_on && own_room_by(in->avail.flex, in->need, in->own_spare)) {
             o.where = MP_OWN; o.why = "dm short, no creator, room in FlexibleMemory";
             return o;
         }
@@ -141,8 +143,7 @@ static int sfp_open(char *fail, size_t fail_n)
     int rc = 0, via = 0, rc2 = 0;
     if (!g_sfp.own && !g_sf_map_fn && !o->resolve(&rc)) { snprintf(fail, fail_n, "resolve rc=0x%08x", (unsigned)rc); return 0; }
     uint64_t top = sf_gpu_top(o);
-    uint64_t hint = top ? ((top + SF_FAR + 0x1FFFFFull) & ~0x1FFFFFull) : 0;
-    if (hint && hint + 0x10000000ull >= (1ull << 47)) hint = 0;
+    uint64_t hint = sf_hint(o, top, SFP_BYTES);   // held to the end of the session: the game must never grow into it
     int64_t f0 = o->flex_av(), d0 = o->dm_av();
     void *va = NULL;
     mem_arm(MEM_SYSFLEX);

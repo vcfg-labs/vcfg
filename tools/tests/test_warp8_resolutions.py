@@ -4,39 +4,32 @@
 Compiles the real classic/shaders/warp8.ll (@main + helpers) to LLVM bitcode via
 clang-22 + llvm-link-22 and executes it via lli-22 on a synthetic frame pair with a
 known uniform 1080p displacement (vx = 8.0 px, vy = 8.0 px) at t = 0.5:
-  1. Verifies bit-for-bit identical output (SHA-256 of all output float32 words)
-     against commit 9ffc637 across all 5 standard 16:9 resolutions:
+  1. Verifies bit-for-bit identical output (all output float32 words) against
+     the shader of release 2.36, run by the same harness on the same machine, across
+     all 5 standard 16:9 resolutions:
      1280x720, 1600x900, 1920x1080, 2560x1440, 3840x2160.
   2. Verifies accurate t=0.5 mid-frame reconstruction (MAE < 0.002, max_err < 0.003)
      at non-standard 16:9 resolutions (3200x1800, 2048x1152) and non-16:9 resolutions
      supported by fg_res_supported (1440x900, 1280x800, 1360x768).
-     Fails on 9ffc637 where warp8.ll only recognizes wm1 in {3839, 2559, 1599, 1279}
-     and ignores hm1.
+     (An early version recognised only wm1 in {3839, 2559, 1599, 1279} and ignored hm1.)
   3. Verifies gfx700 hardware budget (NumVgprs <= 64, ScratchSize == 0,
      aligned word count == 2960, shader region <= 0x1C000).
 """
-import hashlib
 import pathlib
 import re
-import shutil
 import subprocess
 import sys
 import tempfile
 import unittest
 
+import history_files
+import host_cc
+
 ROOT = pathlib.Path(__file__).resolve().parents[2]
 WARP8_LL = ROOT / "classic" / "shaders" / "warp8.ll"
 FG_RES_H = ROOT / "classic" / "source" / "fg_res.h"
 
-# Reference SHA-256 digests of the 64x3 float32 output words on commit 9ffc637
-# across all 5 standard 16:9 resolutions.
-STD_9FFC637_SHA256 = {
-    "1280x720": "bfa14ea1657cb78987c52e857aed828361b392f7a6acfdfa98d6d0801f926270",
-    "1600x900": "837cb6f8af49d642470ac18ba3dfbe054d4dc4c37c862b62f5e72f19efb31508",
-    "1920x1080": "a0eb53cf18b15c077b215dea0e89c8b4429db1d918add81dac69733e5fda1a42",
-    "2560x1440": "003caa5439466eeb05bbcad3093987a0158eba05c20c1e1f79b48693a4da44c6",
-    "3840x2160": "e6cf071f4254665fe83adb35266cd482176eb3576204c5cff8ebe6cdc13ad1af",
-}
+STD_RESOLUTIONS = ("1280x720", "1600x900", "1920x1080", "2560x1440", "3840x2160")
 
 NONSTD_RESOLUTIONS = (
     "3200x1800",
@@ -47,22 +40,13 @@ NONSTD_RESOLUTIONS = (
 )
 
 
-def _find_llvm_tool(name: str) -> str:
-    for cand in (f"/usr/bin/{name}-22", shutil.which(f"{name}-22"), shutil.which(name)):
-        if cand and pathlib.Path(cand).exists():
-            return str(cand)
-    return ""
-
-
-def _run_compiled_warp8() -> dict:
-    clang_bin = _find_llvm_tool("clang")
-    link_bin = _find_llvm_tool("llvm-link")
-    lli_bin = _find_llvm_tool("lli")
+def _run_compiled_warp8(ir_src: str) -> dict:
+    clang_bin, link_bin, lli_bin = (host_cc.llvm(n) for n in ("clang", "llvm-link", "lli"))
     if not (clang_bin and link_bin and lli_bin):
+        print("SKIPPED: warp8.ll on the CPU, needs clang, llvm-link and lli of LLVM 22")
         raise unittest.SkipTest("clang-22, llvm-link-22, and lli-22 required")
 
     target_triple = "x86_64-pc-windows-msvc" if sys.platform == "win32" else "aarch64-unknown-linux-gnu"
-    ir_src = WARP8_LL.read_text(encoding="utf-8")
     ir = ir_src.replace('target triple = "amdgcn--"', f'target triple = "{target_triple}"')
     ir = ir.replace(
         "define amdgpu_cs void @main(ptr addrspace(4) inreg %tbl, i32 inreg %gx, i32 inreg %gy, i32 %tid) #0",
@@ -235,7 +219,7 @@ int main(void) {
         memset(tbl, 0, sizeof(tbl));
         tbl[0] = 1;
         tbl[8] = 2;
-        tbl[18] = (uint32_t)((g_W - 1) | ((g_H - 1) << 14));
+        tbl[10] = tbl[18] = (uint32_t)((g_W - 1) | ((g_H - 1) << 14));   /* T#cur and T#out: the same size without mid1080 */
 
         double sum_abs_err = 0.0;
         double max_abs_err = 0.0;
@@ -302,36 +286,32 @@ int main(void) {
             res = parts[1]
             mae = float(parts[2].split("=")[1])
             mx = float(parts[3].split("=")[1])
-            whex = parts[4].split("=")[1]
-            sha = hashlib.sha256(bytes.fromhex(whex)).hexdigest()
-            out[res] = {"mae": mae, "max_err": mx, "sha256": sha}
+            out[res] = {"mae": mae, "max_err": mx, "words": parts[4].split("=")[1]}
         return out
 
 
 class TestWarp8Resolutions(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
-        cls.results = _run_compiled_warp8()
+        cls.results = _run_compiled_warp8(WARP8_LL.read_text(encoding="utf-8"))
 
     def test_1_fg_res_supported_contract(self):
         """Verify fg_res.h supports 3200x1800 and all tested non-standard/non-16:9 resolutions."""
         fg_res_src = FG_RES_H.read_text(encoding="utf-8")
         self.assertIn("{ 3200u, 1800u, 1 }", fg_res_src)
-        for res in list(STD_9FFC637_SHA256.keys()) + list(NONSTD_RESOLUTIONS):
+        for res in STD_RESOLUTIONS + NONSTD_RESOLUTIONS:
             w_s, h_s = res.split("x")
             w, h = int(w_s), int(h_s)
             self.assertTrue(960 <= w <= 3840 and (w & 7) == 0, f"Invalid width in {res}")
             self.assertTrue(540 <= h <= 2160 and (h & 3) == 0, f"Invalid height in {res}")
 
-    def test_2_compiled_warp8_standard_resolutions_bit_exact_with_9ffc637(self):
-        """All 5 standard 16:9 resolutions must remain bit-for-bit identical to 9ffc637."""
-        for res, exp_sha in STD_9FFC637_SHA256.items():
+    def test_2_compiled_warp8_standard_resolutions_bit_exact_with_release_236(self):
+        """All 5 standard 16:9 resolutions must remain bit-for-bit identical to 2.36."""
+        base = _run_compiled_warp8(history_files.text("v2.36", "classic/shaders/warp8.ll"))
+        for res in STD_RESOLUTIONS:
             r = self.results[res]
-            self.assertEqual(
-                r["sha256"],
-                exp_sha,
-                f"{res} output SHA-256 changed from 9ffc637 ({r['sha256']} != {exp_sha})",
-            )
+            self.assertEqual(len(r["words"]), 64 * 3 * 8)
+            self.assertEqual(r["words"], base[res]["words"], f"{res}: not the picture of 2.36")
             self.assertLess(r["mae"], 0.001, f"{res} MAE {r['mae']:.6f} >= 0.001")
             self.assertLess(r["max_err"], 0.002, f"{res} max_err {r['max_err']:.6f} >= 0.002")
 
@@ -354,7 +334,7 @@ class TestWarp8Resolutions(unittest.TestCase):
 
     def test_4_warp8_gfx700_hardware_budget(self):
         """Verify warp8.ll compiles within VGPR <= 64, ScratchSize == 0, and aligned 2960 words."""
-        llc_bin = _find_llvm_tool("llc")
+        llc_bin = host_cc.llvm("llc")
         if not llc_bin:
             self.skipTest("llc-22 required")
         sys.path.insert(0, str(ROOT / "classic"))

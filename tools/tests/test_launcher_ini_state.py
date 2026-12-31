@@ -25,7 +25,7 @@ src = (ROOT / "launcher" / "src" / "main.c").read_text(encoding="utf-8")
 assert '#define PLUG "/data/GoldHEN/plugins/"' in src
 ps = src[src.index("static int plugin_state(void)"):]
 ps = ps[:ps.index("\n}\n")]
-assert "if (st == 1 && !ini_state_ok((char *)ini, map_lines())) st = dev == 1 ? 3 : 2;" in ps
+assert "if (st == 1 && !ini_state_ok((char *)ini, map_lines())) st = dev == -1 ? 2 : 3;" in ps
 assert "strstr" not in ps
 block = src[src.index("/* ini state core */"):src.index("/* end ini state core */")]
 assert "fopen" not in block and "read_all" not in block

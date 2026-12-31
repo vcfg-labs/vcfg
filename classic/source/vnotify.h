@@ -87,6 +87,8 @@ size_t vn_format(char *out, size_t cap, uint32_t kind, uint32_t a, uint32_t b, c
 void vn_event(uint32_t kind, uint32_t a, uint32_t b);
 void vn_event_s(uint32_t kind, const char *s);
 void vn_event_full(uint32_t kind, uint32_t a, uint32_t b, const char *s);
+// 1 = this refusal of the plugin is for want of memory
+int vn_low_memory(const char *reason);
 // FG inert reason (main.c g_inert_reason) -> the event kind (VN_INERT_*), -1 = not inert
 int vn_inert_kind(const char *reason);
 // IO thread: the flag at the first call; sends at most one message. Returns 1 with the text in *sent (for the logs)

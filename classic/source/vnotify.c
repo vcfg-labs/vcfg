@@ -15,12 +15,21 @@ int vn_host_flag(char *b, int cap);
 // pure part
 _Static_assert(VN_KINDS <= 32, "vn_queue_t.once bitmask fits in uint32_t");
 
+#define VN_HDR_OFF "VCFG: HDR is on - turn it off in the PS4 settings and restart the game for FG"
+// The two ends of a refusal for memory (main.c mem_next). Half of the games that were refused once never got a second start: "low memory"
+// sounded like the last word, and it was not. Where it is, no word of another start.
+#define VN_MEM_NEXT "VCFG: FG needs one more start - close the game and start it again"
+#define VN_MEM_NONE "VCFG: FG off - this game leaves no memory for it"
+int vn_low_memory(const char *s)
+{
+    static const char *const k[] = { "LOWMEM", "DISPLAY MEM", "WORK MEM", "GPU MEM", "POOL", "BUDGET", "NO MBUF", "NO DMEM" };
+    for (unsigned i = 0; s && i < sizeof(k) / sizeof(k[0]); i++) if (strstr(s, k[i])) return 1;
+    return 0;
+}
 static const char *vn_reason_en(const char *s)
 {
     if (!s || !s[0]) return "unsupported";
-    if (strstr(s, "LOWMEM") || strstr(s, "DISPLAY MEM") || strstr(s, "WORK MEM") || strstr(s, "GPU MEM") ||
-        strstr(s, "POOL") || strstr(s, "BUDGET"))
-        return "low memory";
+    if (vn_low_memory(s)) return "low memory";
     if (strstr(s, "HDR") || strstr(s, "PQ") || strstr(s, "8874")) return "HDR PQ";
     if (strstr(s, "NEO")) return "PS4 Pro";
     if (strstr(s, "RES")) return "resolution";
@@ -128,13 +137,14 @@ size_t vn_format(char *out, size_t cap, uint32_t kind, uint32_t a, uint32_t b, c
     char t[VN_LEN];
     t[0] = 0;
     switch (kind) {
-    case VN_INERT_LOWMEM:  snprintf(t, sizeof(t), "VCFG: FG off - low memory"); break;
+    case VN_INERT_LOWMEM:  snprintf(t, sizeof(t), VN_MEM_NONE); break;
     case VN_INERT_FORMAT:  snprintf(t, sizeof(t), "VCFG: FG off - unsupported frame format"); break;
-    case VN_INERT_60:      snprintf(t, sizeof(t), "VCFG: FG off - already running at 60 fps"); break;
+    case VN_INERT_60:      snprintf(t, sizeof(t), s && !strcmp(s, "FORCE FG") ? "VCFG: FG off - nearly 60 fps by itself (in the menu: Force FG)" : "VCFG: FG off - already running at 60 fps"); break;
     case VN_INERT_RES:     snprintf(t, sizeof(t), "VCFG: FG off - unsupported resolution"); break;
     case VN_INERT_OTHER:
         if (s && !strncmp(s, "HOLD ", 5)) snprintf(t, sizeof(t), "VCFG: FG is off - hold %.40s for the menu", s + 5);
         else if (s && strstr(s, "FLIP COUNT")) snprintf(t, sizeof(t), "VCFG: FG off - this game would crash with it");   // flip_args.h
+        else if (vn_low_memory(s)) snprintf(t, sizeof(t), VN_MEM_NONE);
         else snprintf(t, sizeof(t), "VCFG: FG off (%.40s)", s ? s : "?");
         break;
     case VN_CACHE:         snprintf(t, sizeof(t), "VCFG: cached vectors - verifying..."); break;
@@ -168,12 +178,10 @@ size_t vn_format(char *out, size_t cap, uint32_t kind, uint32_t a, uint32_t b, c
         if (s && strstr(s, "PLUGIN_LOAD")) {
             snprintf(t, sizeof(t), a ? "VCFG: classic 2.36 active (saved from last run)"
                                      : "VCFG: classic 2.36 active");
-        } else if (s && (strstr(s, "LOWMEM") || strstr(s, "DISPLAY MEM") || strstr(s, "WORK MEM") ||
-                         strstr(s, "GPU MEM") || strstr(s, "POOL") || strstr(s, "BUDGET"))) {
-            if (a > 0u) snprintf(t, sizeof(t), "VCFG: canvas short %u.%u MB - restart the game for FG (classic 2.36)", a / 10u, a % 10u);
-            else snprintf(t, sizeof(t), "VCFG: canvas low memory - restart the game for FG (classic 2.36)");
+        } else if (vn_low_memory(s)) {
+            snprintf(t, sizeof(t), VN_MEM_NEXT);
         } else if ((s && (strstr(s, "HDR") || strstr(s, "PQ"))) || b == 0x88740000u) {
-            snprintf(t, sizeof(t), "VCFG: HDR PQ (0x%08x) - restart the game for FG (classic 2.36)", b ? b : 0x88740000u);
+            snprintf(t, sizeof(t), "VCFG: HDR is on - restart the game for FG (classic 2.36), or turn HDR off");
         } else if (s && strstr(s, "GPU BUSY")) {   // GOVBUSY3: the canvas could not generate (busy-skip rule)
             snprintf(t, sizeof(t), "VCFG: GPU too busy - restart the game for FG (classic 2.36)");
         } else if (s && strstr(s, "NEO")) {
@@ -190,18 +198,17 @@ size_t vn_format(char *out, size_t cap, uint32_t kind, uint32_t a, uint32_t b, c
         snprintf(t, sizeof(t), a ? "VCFG: already 60 fps - FG starts if it drops to 30" : "VCFG: already 60 fps - FG not needed");
         break;
     case VN_LADDER_SCAN_ONLY:
-        // "... RESTART": this launch learned that the next one must reserve display memory before the game's arenas
-        // (scanout-<title>.early written). The player can act on it; "native, scanning vectors" told him nothing and
-        // nobody in open beta 14 started such a title a second time (4 titles, 2026-11-18).
+        // "... RESTART": this launch has left something that the next one uses (main.c mem_next). The player can act on it;
+        // "native, scanning vectors" told him nothing, and how many MB were missing is in the LADDER line of the log.
+        // An HDR frame is no want of memory: the next start gets the same answer until HDR is off.
         if (s && strstr(s, "FLIP COUNT")) {
             snprintf(t, sizeof(t), "VCFG: FG off - this game would crash with it");   // flip_args.h
         } else if (s && strstr(s, "RESTART")) {
-            snprintf(t, sizeof(t), "VCFG: low memory - restart the game to retry FG");
-        } else if (s && (strstr(s, "LOWMEM") || strstr(s, "DISPLAY MEM") || strstr(s, "WORK MEM") ||
-                  strstr(s, "GPU MEM") || strstr(s, "POOL") || strstr(s, "BUDGET")) && a > 0u) {
-            snprintf(t, sizeof(t), "VCFG: low memory (-%u.%u MB) - native, scanning vectors", a / 10u, a % 10u);
+            snprintf(t, sizeof(t), strstr(s, "HDR") ? VN_HDR_OFF : VN_MEM_NEXT);
+        } else if (vn_low_memory(s)) {
+            snprintf(t, sizeof(t), VN_MEM_NONE);
         } else if ((s && (strstr(s, "HDR") || strstr(s, "PQ"))) || b == 0x88740000u) {
-            snprintf(t, sizeof(t), "VCFG: HDR PQ (0x%08x) - FG off, scanning vectors", b ? b : 0x88740000u);
+            snprintf(t, sizeof(t), VN_HDR_OFF);
         } else if (s && strstr(s, "RES") && a > 0u && b > 0u) {
             snprintf(t, sizeof(t), "VCFG: %ux%u - FG off, scanning vectors", a, b);
         } else if (s && (strstr(s, "FORMAT") || strstr(s, "FMT")) && b > 0u) {
@@ -229,12 +236,13 @@ size_t vn_format(char *out, size_t cap, uint32_t kind, uint32_t a, uint32_t b, c
         default: snprintf(t, sizeof(t), "VCFG: PS4 Pro - FG off"); break;
         }
         break;
-    case VN_NP_OFF:        // a = 1: no FG in this launch for want of memory, a restart tries again; 2: the next starts would not
+    case VN_NP_OFF:        // b = 1: the server gave no answer, it may be on;  a = 1: no FG in this launch for want of memory, a restart tries again; 2: the next starts would not
                            // (memo_retry pause), the launcher's RETRY clears that. main.c np_loader_notice limits the count
                            // "if on: off, on": an empty connect ends GoldHEN's server while its menu tick stays on (PS4 Pro, 2026-12-25)
-        snprintf(t, sizeof(t), a == 2u ? "VCFG: TURN ON PAYLOAD SERVER in GoldHEN, then launcher > 05 DEV > R3 RETRY"
-                             : a ? "VCFG: TURN ON PAYLOAD SERVER in GoldHEN (if on: off, on). Then restart game"
-                                 : "VCFG: Turn on Payload Server in GoldHEN for FG memory (if on: off, on)");
+        snprintf(t, sizeof(t), a == 2u ? "VCFG: BINLOADER / PAYLOAD SERVER IS OFF! Turn on, app > 05 CHECK-UP > R3 RETRY"
+                             : a ? "VCFG: BINLOADER / PAYLOAD SERVER IS OFF! Turn on in GoldHEN, then restart game"
+                                 : "VCFG: BINLOADER / PAYLOAD SERVER IS OFF! Turn on in GoldHEN (if on: off, on)");
+        if (b) snprintf(t, sizeof(t), "VCFG: NO ANSWER FROM BINLOADER / PAYLOAD SERVER. In GoldHEN: turn it off and on");
         break;
     case VN_UPD:           snprintf(t, sizeof(t), "VCFG: update may be available (%s) - open the launcher", s && s[0] ? s : "new"); break;
     case VN_CAM_LOST:      snprintf(t, sizeof(t), "VCFG: camera motion off for this session - standard frames"); break;

@@ -998,6 +998,10 @@ static void l_flip(void)
     for (int neo = 0; neo < 2; neo++) {
         clean(0, 0); g_is_neo = neo; g_game_flip_rate = 1; g_out_hz = 60; g_st_fg_on = 0; start2(0, 0); secs(20, 30); CHECK(row(0) == OPT_UC_OPEN, "neo %d: the row", neo);
         g_cfg.uncap_auto = 1; secs(9, 46); CHECK(row_ok(1, ON), "neo %d: live", neo);
+        /* it was on once, the record says that no other limit can be lifted, and it was switched off again: the row stays (25.12, it was gone in the game and still there in the app) */
+        clean(0, 0); g_is_neo = neo; g_game_flip_rate = 1; g_out_hz = 60; g_st_fg_on = 0; start(); secs(20, 46); CHECK(neo || now().none, "none left to try: %s", fs_get(REC));
+        start2(0, 0); secs(20, 30); CHECK(row(0) == OPT_UC_OPEN, "neo %d: off again, the row is still there", neo);
+        g_game_flip_rate = 0; CHECK(row(0) == OPT_UC_HIDDEN, "neo %d: nothing to lift at all: no row", neo);
     }
     /* places to search as well: that goes on as before, and "it works" is only said above 33.5 */
     clean(3, 1); g_game_flip_rate = 1; start(); secs(9, 30); CHECK(row_ok(1, "measuring the game, play on a minute"), "the search"); play(60); start(); CHECK(told() == 1, "and its trial"); secs(9, 60); CHECK(g_ua_trying && row_ok(1, "testing, play on for about a minute"), "60 fps in a menu is no verdict"); play(60); CHECK(now().pick == 0 && row_ok(1, ON), "%s", fs_get(REC));
@@ -1166,6 +1170,7 @@ M = (
     ("no_frames", "u", "return rm && rm < us ? rm : us;", "return rm;"),
     ("flip_live", "u", "if (was >= 0 && on != was) hz_sync_flip_rate_hw();", ";"),
     ("flip_proof", "u", "if (g_ua_flips10 > UA_FREE) return OPT_UC_ON;", "return OPT_UC_ON;"),
+    ("flip_row_off", "u", "return alone || g_ua.st == OPT_UC_HIDDEN ? OPT_UC_OPEN : -1;", "return alone ? OPT_UC_OPEN : -1;"),
     ("flip_over_trial", "u", "if (g_game_flip_rate < 1 || g_ua.k >= 0) return -1;", "if (g_game_flip_rate < 1) return -1;"),
     ("hand", "u", 'if (g_neo_census || ps4_stat(LOG_DIR "/uncap", &st) == 0) {', "if (0) {"),
     ("pro", "u", "if (!g_ua.want || g_is_neo > 0) return;", "if (!g_ua.want) return;"),
@@ -1197,6 +1202,7 @@ if rc == 0 and len(sys.argv) == 1:
 load = MAIN[MAIN.index("load_early_adapt_cfg();"):]
 order = [load.index(x) for x in ("ua_last_start();", "rm_last_start();", "beta_exp_heal();", "safe_marker(0)", "rs_boot();", "uc_boot();", "neo_boot();", "ua_boot();")]
 hooks = read("debug_hooks.h")
+label = re.search(r'#define OPT_UNCAP_LABEL "([^"]+)"', read("opt_status.h")).group(1)   # the READMEs speak to players: the row's name, not the key
 for ok, what in (
     (order == sorted(order), "plugin_load: the last start is settled before the self-healers, the game changed after them and after the other three"),
     (MAIN.count("ua_boot();") == 1 and MAIN.count("ua_last_start();") == 1 and MAIN.count("ua_io_tick(") == 2, "one call of each"),
@@ -1211,10 +1217,10 @@ for ok, what in (
     ("#define UA_TRYING g_ua_trying" in MAIN, "the crash handler sees the flag"),
     ('"uncap_auto"' in (ROOT / "launcher/src/main.c").read_text(encoding="utf-8", errors="replace"), "the app keeps the key"),
     (not re.search(r"CUSA\d", UAUTO), "no title in the code"),
-    ("gv_look_io(sceKernelGetProcessTime(), ua_looking(rm_looking()));" in MAIN, "frames are asked for"),
+    ("gv_look_io(sceKernelGetProcessTime(), ogl_io(ua_looking(rm_looking())));" in MAIN, "frames are asked for"),
     (MAIN.count("!__atomic_load_n(&g_fg60_hold, __ATOMIC_ACQUIRE);") == 2, "both hooks stop generating in a pause"),
     (len(re.findall(r"    const uint32_t subs = __atomic_load_n\(&g_vo_sub_w, __ATOMIC_ACQUIRE\);\n    vcfg_in_submit_inc\(\);\n    int32_t rc = flip_inner_ex\([01], (?:.*\n){1,8}?    __atomic_store_n\(&g_sub_flip, subs, __ATOMIC_RELEASE\);\n", MAIN)) == 2, "a flip closes the submits in front of it"),
-    (all("`uncap_auto`" in (ROOT / f).read_text(encoding="utf-8") for f in ("README.md", "README_RU.md")), "both READMEs"),
+    (all(f"**{label}" in (ROOT / f).read_text(encoding="utf-8") for f in ("README.md", "README_RU.md")), f"both READMEs name the row {label}"),
 ):
     if not ok:
         print("FAIL:", what)

@@ -810,13 +810,15 @@ int main(void)
                 }}
                 ASSERT(V.ok && !V.id && cv_mv_wgood == 9u);
             }}
+            /* the fit has named the decode in those 9 (gvfit_backs): its word lasts for 32 more frames of motion, or 240 without any */
+            const uint32_t word = pre_good && g_gvf_bk_gen == V.gen && g_gvf_bk ? 242u : 0u;
             uint32_t lost0 = V.lost, drop_at = 0u;
-            for (uint32_t f = 1u; f <= want_drop + 2u; ++f) {{
+            for (uint32_t f = 1u; f <= want_drop + word + 2u; ++f) {{
                 sim_now += 33333ull;
                 step_noev_frame(mode, f);
                 if (V.lost > lost0) {{ drop_at = f; break; }}
             }}
-            ASSERT(drop_at == want_drop);
+            ASSERT(drop_at >= want_drop && drop_at <= want_drop + word);
         }}
 
         /* beta13 (beta12 CUSA13323): the buffer is not written at all (a menu / a video over the game): the same raw
@@ -1187,7 +1189,12 @@ static void run_scan2_review_cases(void) {{
     emit_depth_wh(dcb, &n, Z_SHAD, 2048u, 2048u);
     emit_draws(dcb, &n, 80);
     run_one_scan_dcb(dcb, n, 0);
-    ASSERT(Z.ok == 1 && Z.addr == Z_SHAD && Z.w == 2048u);
+    ASSERT(!Z.ok);   /* a square shadow map is no scene, however alone it is */
+    n = 0;
+    emit_depth_wh(dcb, &n, Z_SHAD, 1920u, 817u);   /* a picture, but none the canvas can read */
+    emit_draws(dcb, &n, 80);
+    run_one_scan_dcb(dcb, n, 0);
+    ASSERT(Z.ok == 1 && Z.addr == Z_SHAD && Z.h != 1080u);
     n = 0;
     emit_depth_wh(dcb, &n, Z_A, 1920u, 1080u);
     emit_draws(dcb, &n, 300);

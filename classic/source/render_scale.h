@@ -502,13 +502,14 @@ static void rs_io_tick(uint64_t now)
         lg("RSCALE: r.ScreenPercentage found, the game's own value %.1f\n", (double)own);
     }
     float want = pct ? (float)pct : own;
+    const int other = told != pct + 1u;
+#ifdef GV_HAS_SCENE_CHANGED
+    if (other) gv_scene_changed();   // in front of the write: behind it the engine may throw the targets away that we still read
+#endif
     rs_ue_hold(g_rs_ue_val, want);
-    if (told != pct + 1u) {
+    if (other) {
         told = pct + 1u;
         lg("RSCALE: r.ScreenPercentage held at %.1f\n", (double)want);
-#ifdef GV_HAS_SCENE_CHANGED
-        gv_scene_changed();
-#endif
     }
 }
 // plugin_load, after the hooks: the flag file, else the config key render_mode

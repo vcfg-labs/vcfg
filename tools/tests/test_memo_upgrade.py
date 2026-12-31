@@ -16,8 +16,8 @@ with CANVAS RES at frame 120 and wrote the same memo again.
    files (adapt, safe, late60 strike, ...) are still deleted unconditionally.
 5. The way out of a kept memo: at frame INJECT_AFTER_FLIPS on a Pro, a CANVAS RES memo written for another size is
    deleted when this start's frame is 1920x1080 (classic_memo_res_stale, host-compiled), with one STAGE line.
-6. CANVAS HDR PQ follows the player's HDR setting: the same check deletes it when this start's frame is 1920x1080 SDR
-   (classic_memo_hdr_stale, host-compiled).
+6. CANVAS HDR PQ follows the player's HDR setting: hdr_memo_io deletes it when this start has shown 1920x1080 SDR for a long
+   time (classic_memo_hdr_stale, host-compiled; when: test_hdr_memo.py).
 """
 import pathlib
 import re
@@ -148,8 +148,7 @@ def test_res_memo_cleared_when_output_changes():
     assert "    if (g_is_neo > 0) classic_memo_res_check();\n" in fc, "checked at frame INJECT_AFTER_FLIPS on a Pro"
     ck = body("static void classic_memo_res_check(void)")
     assert "classic_memo_read(line, sizeof(line))" in ck and "classic_memo_res_stale(line, g_is_neo, g_bw, g_bh)" in ck
-    assert "classic_memo_hdr_stale(line, g_is_neo, g_bw, g_bh, pq)" in ck
-    assert "int pq = g_cv_scanout_fmt == 0x88740000u || g_attr.format == 0x88740000u;" in ck, "the frame-120 HDR PQ test"
+    assert "classic_memo_hdr_stale" not in ck, "HDR is not judged at frame 120: a game may turn to it later (test_hdr_memo)"
     assert ck.count("sceKernelUnlink(p)") == 1 and ck.count("STAGE(") == 1
     m = re.search(r"char line\[(\d+)\]", ck)
     assert m and int(m.group(1)) >= 160, "the whole memo line as classic_memo_read keeps it"
@@ -166,6 +165,11 @@ def test_hdr_memo_cleared_when_output_is_sdr():
         (hdr + "1", 1, 3840, 2160, 0, 0),
         (hdr + "1", 0, 1920, 1080, 0, 0),
         (hdr + "0", 1, 1920, 1080, 0, 0),
+        # 2026-12-28: a base PS4 as well (it was Pro only)
+        (hdr.replace("3840x2160", "1920x1080") + "0\n", 0, 1920, 1080, 0, 1),
+        (hdr.replace("3840x2160", "1920x1080") + "0", 0, 1920, 1080, 1, 0),
+        (hdr.replace("3840x2160", "1920x1080") + "0", 0, 1280, 720, 0, 0),
+        (hdr.replace("HDR PQ", "LOWMEM") + "0", 0, 1920, 1080, 0, 0),
         (hdr + "10", 1, 1920, 1080, 0, 0),
         (hdr.replace("HDR PQ", "LOWMEM") + "1", 1, 1920, 1080, 0, 0),
         (hdr.replace("HDR PQ", "FORMAT") + "1", 1, 1920, 1080, 0, 0),

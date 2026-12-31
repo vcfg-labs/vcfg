@@ -6,7 +6,7 @@
 2. Plugin INI (compiled from main.c with host clang): an old config-<TITLE>.ini without the two keys loads the
    defaults 0 / 1; the menu toggles them; the menu save (cfg_save_game_ini) writes them and they read back.
 3. App (launcher/src, compiled with host clang): the game settings panel toggles the two fields with Left/Right
-   (Pipeline control moved to the last row), an old ini without the keys loads the defaults, and both files the app
+   (a game has no Pipeline control any more: 05 CHECK-UP), an old ini without the keys loads the defaults, and both files the app
    writes carry them.
 """
 import pathlib
@@ -169,7 +169,7 @@ int main(void) {
     a->tab = TAB_GAMES; a->detail = 1; a->row = 0;
     Settings *s = &a->games[0].s;
     printf("default %d %d\n", s->b30, s->shq);
-    for (int i = 0; i < 5; i++) app_input(a, PAD_DOWN);   // 0 -> 4 -> 10 -> 0 -> 4 -> 10
+    for (int i = 0; i < 5; i++) app_input(a, PAD_DOWN);   // 0 -> 4 -> 0 -> 4 -> 0 -> 4
     app_input(a, PAD_RIGHT);
     app_input(a, PAD_DOWN); app_input(a, PAD_LEFT);
     printf("toggled %d %d row %d dirty %d\n", s->b30, s->shq, a->row, a->dirty);
@@ -177,9 +177,6 @@ int main(void) {
     app_input(a, PAD_DOWN); int wrap = a->row;
     app_input(a, PAD_UP);
     printf("last %d wrap %d now %d\n", r7, wrap, a->row);
-    a->row = 10; a->games[0].dev.manual_mode = 0;
-    int act = app_input(a, PAD_RIGHT);               // Pipeline control: CUSTOM
-    printf("pipeline %d act %d\n", a->games[0].dev.manual_mode, act);
     a->tab = TAB_DEFAULTS; a->row = 10; a->dark_theme = 1; app_input(a, PAD_RIGHT);
     printf("theme %d\n", a->dark_theme);
     a->tab = TAB_GAMES; a->detail = 1; a->row = 4; a->games[0].s.fg = 0; a->games[0].menu_off = 1;
@@ -199,10 +196,9 @@ int main(void) {
             out = subprocess.run([str(exe)], capture_output=True, text=True).stdout.splitlines()
         self.assertIn("default 0 0", out)
         # rows of today: 5 and 6 (Below 30, Low latency) are never shown (d0b3e79 slim), 7..9 not for this engine (5043112),
-        # 10 is Pipeline control / Theme (it was 7)
+        # 10 is the Theme, in the defaults only (Pipeline control was there in a game until 2.38-beta5)
         self.assertIn("toggled 0 0 row 0 dirty 1", out)
-        self.assertIn("last 4 wrap 10 now 4", out)
-        self.assertIn("pipeline 1 act 0", out)
+        self.assertIn("last 4 wrap 0 now 4", out)
         self.assertIn("theme 0", out)
         self.assertIn("menu_off 1 0 fg 0", out)   # Off chosen in the app takes the game out of plugins.ini, as ever
 
@@ -249,6 +245,23 @@ int main(void) {
         opt = (ROOT / "classic" / "source" / "opt_status.h").read_text(encoding="utf-8")
         self.assertIn("#define FG_MULT_AUTO 5 ", opt)   # the same number in the plugin
 
+    def test_the_number_with_fg_off_is_the_free_rate(self) -> None:
+        # a game at FPS lock 120 and 120 Hz without FG makes 120, and its card said 30 (long session, 2026-12-31)
+        app_c = (ROOT / "launcher" / "src" / "app.c").read_text(encoding="utf-8")
+        app_h = (ROOT / "launcher" / "src" / "app.h").read_text(encoding="utf-8")
+        settings = app_h[app_h.index("#define MULT_AUTO 5"):app_h.index("#define SETTINGS_DEFAULT")]
+        r = build_run("#include <stdio.h>\n#include <string.h>\n#define LOCK_FREE 9\n" + settings + function(app_c, "native_fps_str") + r"""
+int main(void) {
+    Settings s; memset(&s, 0, sizeof(s));
+    for (int hz = 60; hz <= 120; hz += hz == 60 ? 40 : 20) { s.target_hz = hz; printf("%s %s %s ", native_fps_str(&s, LOCK_FREE, 1), native_fps_str(&s, 0, 1), native_fps_str(&s, LOCK_FREE, 0)); }
+    return 0;
+}
+""")
+        self.assertEqual(r.stdout.split(), "30 30 30 100 30 30 120 30 30".split())
+        self.assertIn("#define LOCK_FREE 9 ", app_h)
+        self.assertEqual(app_c.count("native_fps_str("), 3)   # the card and the game's page
+        self.assertEqual(app_c.count("native_plugin(a, g))"), 2)   # by one rule
+
     def test_old_ini_loads_the_defaults_and_both_files_carry_the_keys(self) -> None:
         ini_int = function(APP_MAIN, "ini_int")
         r = build_run("#include <stdio.h>\n#include <stdlib.h>\n#include <string.h>\n" + ini_int + r"""
@@ -269,7 +282,7 @@ int main(void) {
         save = function(APP_MAIN, "save_settings")
         self.assertEqual(save.count('below30=%d\\nshallow_queue=%d\\n'), 2)   # launcher ini + config-<TITLE>.ini
         self.assertIn("a->defaults.b30, a->defaults.shq,", save)
-        self.assertIn("lk, ti, s->b30, s->shq,", save)
+        self.assertIn("lk, s->b30, s->shq,", save)
         self.assertIn("#define SETTINGS_DEFAULT ((Settings){ 1, 0, 40, 1, 0, 0, 0, 1, 60, 2 })", (ROOT / "launcher" / "src" / "app.h").read_text())
 
 

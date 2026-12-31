@@ -25,7 +25,7 @@ LLVM = pathlib.Path(json.loads((ROOT / "config.json").read_text(encoding="utf-8"
 src = (ROOT / "launcher" / "src" / "main.c").read_text(encoding="utf-8")
 # 5
 assert '"epoch="' not in src and "remote_launch" not in src and "g_launch_skip_check" not in src
-assert "st = dev == 1 ? 3 : 2;" in src and "a->plugin_state == 3" in src
+assert "st = dev == -1 ? 2 : 3;" in src and "a->plugin_state == 3" in src
 i3 = src.index("a->plugin_state == 3")
 assert "do_install" not in src[i3:src.index("a->plugin_state != 1", i3)]
 block = src[src.index("/* dev manifest core */"):src.index("/* end dev manifest core */")]

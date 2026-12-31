@@ -1401,7 +1401,9 @@ void run_dispatch(const uint8_t *tbl, int32_t ngx, int32_t ngy) {
             self.assertRegex(before, r"PKT3\(0x76, 2, 1\); \*p\+\+ = 0x242; \*p\+\+ = [ms];")
         # and in front of every dispatch of pc_out_t, which has one place: canvas_net_phases
         net = re.search(r"static uint32_t \*canvas_net_phases\(.*?\n\}\n", live_h, re.S)[0]
-        self.assertRegex(net, r"= 0x242; \*p\+\+ = m;\n[^\n]*PKT3\(0x15, 4, 1\); \*p\+\+ = cv_pass\[CV_PC_OUT_T_PASS\]\.gx;")
+        # (the 720p variant with its own size: it has a group per 8x8 pixels of the 1280x720 surface)
+        size = r"v < CV_720_COUNT \? cv_pass720\[v\]\.%s : cv_pass\[CV_PC_OUT_T_PASS\]\.%s;"
+        self.assertRegex(net, r"= 0x242; \*p\+\+ = m;\n[^\n]*PKT3\(0x15, 4, 1\); \*p\+\+ = " + size % ("gx", "gx") + r"\n *\*p\+\+ = " + size % ("gy", "gy"))
         self.assertRegex(net, r"= 0x242; \*p\+\+ = m;\n *CV_RUN_PASS\(CV_PC_T_SPLAT_PASS\);\n *CV_RUN_PASS\(CV_PC_T_RES_PASS\);\n *CV_RUN_PASS\(CV_PC_T_LAY_PASS\);\n")
         self.assertEqual(len(re.findall(r"SET_PASS\(cv_pass\[CV_PC_OUT_T_PASS\]", live_h)), 1)
 

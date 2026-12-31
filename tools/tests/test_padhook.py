@@ -15,6 +15,9 @@
  3. padhook_try: the 16-byte thunk becomes a jump to the hook, its target is called with no copy of anything, its bytes are kept for
     the unload; a function that is refused, or whose page does not open, is not touched. (The rule by which the menu's thread gave way
     to the game's reads was tested here: it is gone, the menu always reads for itself.)
+    A jump of another plugin that is there already (E9 rel32, nops; the bytes of a player's log): that plugin's target is called, never the
+    library behind it, and the unload puts its bytes back, but only over our own jump. When it went first (the GoldHEN SDK writes the
+    library's 7 bytes and 9 of its stub) or wrote its 5 bytes again, nothing is touched. A target that is not mapped: refused.
  4. padhook_install: both functions or none, and the note of a start on trial only when they are about to be changed (review 9A, 7: a firmware
     whose functions cannot be taken had "none 1" after two starts, and no line with its bytes any more).
 """
@@ -89,7 +92,8 @@ static uint8_t f_state[64], f_read[64], g_padsave_s[16], g_padsave_r[16];
 #define scePadRead f_read
 static Detour Detour_scePadReadState, Detour_scePadRead;
 static int g_padhook_s, g_padhook_r, g_pad_tries = -1, g_notes, g_note, g_unreadable; static uintptr_t g_padimpl_s, g_padimpl_r; static char g_line[400];
-static int vcfg_va_readable(uintptr_t va, size_t n) { return !g_unreadable; }
+static uintptr_t g_nowhere;
+static int vcfg_va_readable(uintptr_t va, size_t n) { return !g_unreadable && va != g_nowhere; }
 static int pad_note(int n) { g_notes++; g_note = n; return 1; }
 static int padhook_may(void) { g_pad_tries = 1; pad_note(1); return 1; }
 #define STAGE(...) snprintf(g_line, sizeof(g_line), __VA_ARGS__)
@@ -156,6 +160,13 @@ int main(void)
         if (padhook_thunk(x, 0xD2, &d)) { printf("FAILED thunk: not a near jump\n"); return 1; }
         memcpy(x, rs, 16); x[3] = 0xf9; x[4] = x[5] = x[6] = 0xff;   /* a jump to itself: distance 0 */
         if (padhook_thunk(x, 0xD2, &d)) { printf("FAILED thunk: zero distance\n"); return 1; }
+        /* another plugin's jump, from a player's log (2.38-beta2, 2026-12-26) */
+        static const uint8_t js[16] = { 0xe9,0xfb,0x3e,0xb4,0x7f,0x90,0x90,0x90,0x90,0x90,0x90,0x90,0x90,0x90,0x90,0x90 };
+        if (padhook_thunk(js, 0xD2, &d) != 2 || d != 5 + (int64_t)0x7fb43efb || padhook_thunk(js, 0xC9, &d) != 2 || padhook_thunk(rs, 0xD2, &d) != 1) { printf("FAILED jump of another plugin\n"); return 1; }
+        memcpy(x, js, 16); x[12] = 0xC3;
+        if (padhook_thunk(x, 0xD2, &d)) { printf("FAILED jump: something behind it\n"); return 1; }
+        memcpy(x, js, 16); x[1] = 0x03; x[2] = x[3] = x[4] = 0;      /* into its own nops */
+        if (padhook_thunk(x, 0xD2, &d)) { printf("FAILED jump into itself\n"); return 1; }
     }
     /* 3. padhook_try */
     {
@@ -191,6 +202,31 @@ int main(void)
             if (c[i].s == odd) ASSERT(strstr(g_line, "33d2e949ecffff"));      /* every start says how the library begins */
             if (c[i].s == ts) { padhook_remove(); ASSERT(!memcmp(f_state, ts, 16)); }
         }
+    }
+    /* another plugin was there first */
+    {
+        static const uint8_t lib[16] = { 0x31,0xd2,0xe9,0x49,0xec,0xff,0xff,0x90,0x90,0x90,0x90,0x90,0x90,0x90,0x90,0x90 }, tr[16] = { 0x31,0xc9,0xe9,0xe9,0xed,0xff,0xff,0x90,0x90,0x90,0x90,0x90,0x90,0x90,0x90,0x90 };
+        uint8_t js[16], jr[16], sdk[16];
+        memset(js, 0x90, 16); js[0] = 0xE9; js[1] = 0x00; js[2] = 0x10; js[3] = js[4] = 0; memcpy(jr, js, 16); jr[2] = 0x20;
+        memcpy(sdk, lib, 7); memcpy(sdk + 7, "\xff\x25\0\0\0\0\x11\x22\x33", 9);   /* what Detour_RestoreFunction of the SDK writes for a 7-byte prologue */
+        g_closed = g_unreadable = 0; g_stub = 1;
+        for (int i = 0; i < 6; i++) {
+            const int both = i != 3;   /* 3: that plugin has only the one function */
+            memcpy(f_state, js, 16); memcpy(f_read, both ? jr : tr, 16); g_padhook_s = g_padhook_r = 0; g_padimpl_s = g_padimpl_r = 0; g_line[0] = 0;
+            g_nowhere = i == 4 ? (uintptr_t)f_state + 0x1005 : i == 5 ? (uintptr_t)f_read + 0x2005 : 0;
+            padhook_install();
+            if (i >= 4) { ASSERT(!g_padhook_s && !g_padhook_r && !memcmp(f_state, js, 16) && !memcmp(f_read, jr, 16) && strstr(g_line, "to nowhere")); continue; }
+            ASSERT(g_padhook_s && g_padhook_r && f_state[0] == 0x48 && f_read[0] == 0x48 && strstr(g_line, "another plugin's jump"));
+            ASSERT(g_padimpl_s == (uintptr_t)f_state + 0x1005 && g_padimpl_r == (both ? (uintptr_t)f_read + 0x2005 : (uintptr_t)f_read + 7 - 0x1217));   /* it is called, not the library behind it */
+            if (i == 1) { memcpy(f_state, sdk, 16); memcpy(f_read, tr, 16); }        /* it was unloaded first */
+            if (i == 2) { memcpy(f_state, js, 5); memcpy(f_read, jr, 5); }           /* it has written its jump again */
+            uint8_t s0[16], r0[16]; memcpy(s0, f_state, 16); memcpy(r0, f_read, 16);
+            padhook_remove();
+            if (i == 0 || i == 3) ASSERT(!memcmp(f_state, js, 16) && !memcmp(f_read, both ? jr : tr, 16));   /* its own bytes are back */
+            else ASSERT(!memcmp(f_state, s0, 16) && !memcmp(f_read, r0, 16));
+            ASSERT(!g_padhook_s && !g_padhook_r);
+        }
+        g_nowhere = 0;
     }
     printf("test_padhook: source guards, prologue check (accepts %d, refuses 17), same as the pi14 installer, padhook_try, padhook_install: OK\n", 3);
     return 0;

@@ -148,6 +148,9 @@ HOOKS_VQUERY = extract_between(
 HARNESS_C = r"""
 #include <stdint.h>
 #include <stddef.h>
+static int spare_enter(void) { return 1; }
+static void spare_left(void) {}
+static void spare_closed(int32_t h) { (void)h; }
 
 typedef int64_t off_t;
 typedef struct { void *FunctionPtr; } Detour;
@@ -1114,6 +1117,24 @@ static void test_runtime_streaming_and_batchmap_guards(void)
     }
     printf("  synthetic chunks: %d more, %d above the pool (display block 0x%zx)\n", syn_more, syn_above, g_pre_size);
     ASSERT(syn_above == syn_more + 2);   // second review, A1: EVERY synthetic address is above the pool, the held block gives none
+    // a request for ONE place (the range is its own length), the engine of CUSA05486: it maps that place whatever the answer says, so a made-up address
+    // is a mapping into our block and a dead game (12 reports, 2.34 to 2.38-beta3). It gets the kernel's own "no". At the top of the pool the made-up one stays
+    sim_reset(0x20000000u);
+    reset_shave_state();
+    setup_early_buffers_top_first();
+    release_early_gpu();
+    release_early_work();
+    g_mbuf_state = 1;
+    g_flips = 380;
+    ASSERT(sceKernelAllocateDirectMemory(0, 0x20000000L, 0x1DE00000u, 0x200000u, 3, &main_arena) == 0 && dm_avail(0x4000u) == 0x200000u);   // 2 MB are free elsewhere
+    long one = -1;
+    const int shaves_was = g_shave_n;
+    ASSERT(sceKernelAllocateDirectMemory(0x10000000L, 0x10200000L, 0x200000u, 0x10000u, 0, &one) != 0 && g_shave_n == shaves_was);
+    // nothing is free anywhere: a game that has shared out all of it and maps what it is told (CUSA09665) keeps getting the made-up one
+    ASSERT(sceKernelAllocateDirectMemory(0, 0x20000000L, 0x200000u, 0x10000u, 0, &one) == 0 && one < 0x20000000L && dm_avail(0x4000u) == 0);
+    ASSERT(sceKernelAllocateDirectMemory(0x10000000L, 0x10200000L, 0x200000u, 0x10000u, 0, &one) == 0 && one >= 0x20000000L);
+    ASSERT(sceKernelAllocateDirectMemory(0x1FE00000L, 0x20000000L, 0x200000u, 0x10000u, 0, &one) == 0 && one >= 0x20000000L);
+    ASSERT(sceKernelAllocateDirectMemory(0, 0x20000000L, 0x200000u, 0x10000u, 0, &one) == 0 && one >= 0x20000000L);
     // the address itself is aligned as asked (4 MiB request on a pool whose top is only 2 MiB aligned)
     {
         long pal = 0;
@@ -2855,6 +2876,31 @@ static void test_pro_floor(void)
         ASSERT(sceKernelAllocateDirectMemory(0x3C000000L, 0x40000000L, 0x4000000u, 0x200000u, 3, &top) == 0 && top == 0x3C000000L);
         ASSERT(g_pre_mem != NULL && g_pre_size == (tight ? 0x800000u : 0xA00000u) && g_pre_mem_phys + (long)g_pre_size <= 0x3C000000L);
     }
+    // CUSA10249, audio_fix 1: its second arena is cut by the 6 MB of the sound beside 10 MB, and beside 8 MB where it does not fit otherwise
+    for (int tight = 0; tight < 3; tight++) {
+        static const size_t second[3] = { 0x15800000u, 0x1FE00000u, 0x1FE00000u }, keep[3] = { 0xA00000u, 0x800000u, 0x800000u };
+        const int af = g_cfg.audio_fix;
+        char was[10];
+        sim_reset(0x60000000u);
+        reset_shave_state();
+        for (int i = 0; i < 10; i++) { was[i] = g_title_id[i]; g_title_id[i] = "CUSA10249"[i]; }
+        g_cfg.audio_fix = 1;
+        g_pre_floor = tight == 2 ? 0x800000u : 0xA00000u;
+        g_sim_flex_avail = 0x10000000u;
+        own_alloc_inc();
+        ASSERT(raw_sceKernelAllocateDirectMemory(0x60000000L - (long)g_pre_floor, 0x60000000L, g_pre_floor, 0x200000u, 3, &g_pre_mem_phys) == 0);
+        ASSERT(raw_sceKernelMapDirectMemory(&g_pre_mem, g_pre_floor, 0x33, 0, g_pre_mem_phys, 0x200000u) == 0);
+        own_alloc_dec();
+        g_pre_size = g_pre_floor;
+        long a1 = 0, a2 = 0;
+        ASSERT(sceKernelAllocateDirectMemory(0, 0x60000000L, 0x40000000u, 0x200000u, 0, &a1) == 0);
+        ASSERT(sceKernelAllocateDirectMemory(0, 0x60000000L, second[tight], 0x200000u, 0, &a2) == 0);
+        ASSERT(g_pre_mem != NULL && g_pre_size == keep[tight]);
+        ASSERT(g_shave_n == 1 && g_shaves[0].orig_len == second[tight] && g_shaves[0].real_len == second[tight] - 0x600000u);
+        g_cfg.audio_fix = af;
+        for (int i = 0; i < 10; i++) g_title_id[i] = was[i];
+    }
+    g_pre_floor = 0xA00000u;
     // shave_mode 2: the answer to the free size and the late claim
     sim_reset(0x40000000u);
     reset_shave_state();

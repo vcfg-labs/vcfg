@@ -19,7 +19,7 @@ def main() -> int:
     main_c = (SRC / "main.c").read_text()
 
     # appended at the end of App: host harnesses keep their layout
-    assert re.search(r"char console_id\[12\];[^\n]*\n\} App;", app_h), "console_id must be the last App field"
+    assert re.search(r"char console_id\[12\];[^\n]*\n    int  bin_off;[^\n]*\n\} App;", app_h), "console_id, and after it only what came later"
 
     hdr = app_c[app_c.index("static int draw_header("):]
     hdr = hdr[:hdr.index("\n}\n")]

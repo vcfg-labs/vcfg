@@ -2,16 +2,20 @@
 """C2PORT-A + C2PORT-B host verification (< 1 min on Pi, OMP_NUM_THREADS=2, no torch).
 
 1. Pure NumPy C2 forward pass vs all 6 golden dumps in c2ref/dumps/*.npz (scene3, scene12 of CUSA05571 + synth,
-   cold step0 + warm step1), plus packed weight checks (c2_r1.fp16 == 4,827,520 B, pc_wb_c2 == 8,448 B).
+   cold step0 + warm step1), plus packed weight checks (R1 == 4,827,520 B, pc_wb_c2 == 8,448 B).
 2. Direct console-shader emulation (tools/canvas_equiv cpuir) against all 6 384x216 c2ref dumps:
-   - R1 (encode_0_0..lk_mix + c2_r1.fp16, cold + warm encoder reuse) vs d["rife_flow"] & d["q"] (g_oob == 0).
+   - R1 (encode_0_0..lk_mix + its weights, cold + warm encoder reuse) vs d["rife_flow"] & d["q"] (g_oob == 0).
    - Full-frame 384x216 C2+N7 (c2_tp_cost..c2_out + pc_l1..pc_l5, bilinear + bicubic) vs c2ref dumps (g_oob == 0).
    - C2 shadow order (cv_c2_sh_order: depth_near..gmv_resolve..c2_vb after c2_splat): bit-exact C2 output + gmv_stats.
-3. Bitwise identity of vq2zf pc_l1..pc_l5 (CV_PC_WB s_buffer_load vs e82ce57 ISA literals) + binary identity of all
-   untouched shaders and zero pool / flex / pc-lite memory growth vs e82ce57.
+3. Bitwise identity of vq2zf pc_l1..pc_l5 (CV_PC_WB s_buffer_load vs e82ce57 ISA literals), pc_layer's penalties at strength 0
+   included, and memory: the pool has grown by the code since e82ce57 and by nothing else. (That C2PORT itself left every
+   other shader alone is a step of the chain in test_gv_wide, c2port_delta.)
 4. Host C runtime test of canvas_live.h + main.c: 0 flip-thread disk reads, background c2_r1.fp16 load on bb_io / bb_np,
    0 re-reads across DirectMemory hibernation in lite / NP_FIT_HIST / netpool, warm C2 shadow check (shadow == 1 ->
    cv_c2_sh_order without weight swap), bilinear default, live c2_bic toggle, lite/720p/ring.
+
+c2ref (50 MB of reference dumps and the weights of R1) is not in this repository. Without it (VCFG_NONVEC_DIR) the NumPy
+forward pass of 1 is the reference for 2, on three made scenes, and only its own check against the dumps and R1 are left out.
 """
 import os
 
@@ -19,6 +23,7 @@ os.environ.setdefault("OMP_NUM_THREADS", "2")
 os.environ.setdefault("OPENBLAS_NUM_THREADS", "2")
 
 import ctypes
+import json
 import pathlib
 import re
 import shutil
@@ -36,7 +41,7 @@ SRC = ROOT / "classic" / "source"
 CANVAS_DIR = ROOT / "classic" / "canvas"
 
 
-def find_nonvec_dir() -> pathlib.Path:
+def find_nonvec_dir() -> pathlib.Path | None:
     env = os.environ.get("VCFG_NONVEC_DIR")
     if env:
         p = pathlib.Path(env)
@@ -48,7 +53,7 @@ def find_nonvec_dir() -> pathlib.Path:
     cand2 = ROOT / "build" / "nonvec"
     if (cand2 / "c2ref").is_dir():
         return cand2
-    raise FileNotFoundError("c2ref directory not found (set VCFG_NONVEC_DIR)")
+    return None
 
 
 def host_cc() -> str:
@@ -57,6 +62,12 @@ def host_cc() -> str:
         if p:
             return p
     raise RuntimeError("no host C compiler found")
+
+
+def unload(lib: ctypes.CDLL) -> None:
+    """Windows does not delete a loaded DLL, so the temporary folder would stay and its removal fail."""
+    if sys.platform == "win32":
+        ctypes.windll.kernel32.FreeLibrary(ctypes.c_void_p(lib._handle))
 
 
 # --------------------------------------------------------------------------- 1. Pure NumPy C2 reference
@@ -380,17 +391,14 @@ def c2_forward_np(A_u8: np.ndarray, B_u8: np.ndarray, a4: np.ndarray, b4: np.nda
     )
 
 
-def part1_numpy_vs_c2ref(nonvec_dir: pathlib.Path) -> tuple[dict, dict]:
-    t0 = time.monotonic()
-    c2ref = nonvec_dir / "c2ref"
-    wt = {k.replace("__", "."): v.astype(np.float64) for k, v in np.load(c2ref / "c2_n7.npz").items()}
+def n7_weights() -> dict:
+    raw = json.loads((CANVAS_DIR / "c2_n7_weights.json").read_text(encoding="utf-8"))
+    wt = {k: np.array(v, dtype=np.float64) for k, v in raw.items() if isinstance(v, list)}
     assert sum(v.size for v in wt.values()) == 2656
+    return wt
 
-    r1_fp16 = nonvec_dir / "c2_r1.fp16"
-    assert r1_fp16.is_file() and r1_fp16.stat().st_size == 4827520, r1_fp16
-    r1_npz = np.load(c2ref / "c2_r1.npz")
-    assert sum(r1_npz[k].size for k in r1_npz.files) == 1220680
 
+def packed_n7_check() -> None:
     sys.path.insert(0, str(CANVAS_DIR))
     import c2 as C2_MOD
     wb_c2 = C2_MOD.pack_c2_wb()
@@ -401,15 +409,23 @@ def part1_numpy_vs_c2ref(nonvec_dir: pathlib.Path) -> tuple[dict, dict]:
     committed_wb = np.array([int(x, 16) for x in re.findall(r"0x[0-9a-fA-F]+", m.group(1))], dtype=np.uint32)
     assert np.array_equal(wb_c2, committed_wb), "pc_wb_c2 != committed canvas_shaders.h"
 
+
+def part1_numpy_vs_c2ref(nonvec_dir: pathlib.Path, wt: dict) -> None:
+    t0 = time.monotonic()
+    c2ref = nonvec_dir / "c2ref"
+    ref = np.load(c2ref / "c2_n7.npz")
+    assert {k.replace("__", ".") for k in ref.files} == set(wt)
+    assert all(np.array_equal(wt[k.replace("__", ".")], ref[k].astype(np.float64)) for k in ref.files), "c2_n7_weights.json != c2ref"
+    r1_npz = np.load(c2ref / "c2_r1.npz")
+    assert sum(r1_npz[k].size for k in r1_npz.files) == 1220680
+
     worst = {}
-    np_refs = {}
     for scene in ("scene3", "scene12", "synth"):
         qf_prev = None
         for step in (0, 1):
             d = np.load(c2ref / "dumps" / f"{scene}_step{step}.npz")
             assert np.all(d["feat"][30:45] == 0.0), f"{scene}_step{step}: non-zero depth features"
             out = c2_forward_np(d["A_u8"], d["B_u8"], d["a4"], d["b4"], d["q"], qf_prev, wt)
-            np_refs[(scene, step)] = out
             if step == 1:
                 assert int((out["tp_pick"] != d["tp_pick"]).sum()) == 0, f"{scene}_step1 tp_pick mismatch"
                 for k in ("tp_carry", "tp_cost0", "tp_costt"):
@@ -439,12 +455,53 @@ def part1_numpy_vs_c2ref(nonvec_dir: pathlib.Path) -> tuple[dict, dict]:
     print(f"[1/4] PASS ({dt:.2f}s): pure NumPy C2 vs 6 c2ref dumps: "
           f"max|qf|={worst['qf']:.2e} max|feat|={worst['feat']:.2e} "
           f"max|logits|={worst['logits_q']:.2e} max|final|={worst['final']:.2e}; R1=4827520B, N7=8448B")
-    return wt, np_refs
+
+
+def made_dumps(wt: dict) -> dict:
+    """Three made scenes in the form of the c2ref dumps, the answers from the NumPy forward pass. A textured background moves by
+    (-8, -2) px per frame, a block over it by (9, -1); the field q is the true one with a small error, as the net's is: whole and
+    half pixels would lie right on the roundings. scene12: also patches that point elsewhere, for the prior to pick."""
+    H, W, QH, QW = 216, 384, 54, 96
+    rng = np.random.default_rng(0xC2)
+
+    def texture(h, w):
+        t = sum(up_bilinear(rng.random((3, h // s + 1, w // s + 1), dtype=np.float32), h, w) * g for s, g in ((24, 0.5), (6, 0.3), (2, 0.2)))
+        return (t * 255.0).astype(np.uint8).transpose(1, 2, 0)
+
+    out = {}
+    for scene, noise, patches in (("scene3", 0.01, 0), ("scene12", 0.05, 6), ("synth", 0.02, 2)):
+        bg, block = texture(H + 40, W + 60), texture(64, 96)
+
+        def frame(n):
+            img = bg[10 + 2 * n:10 + 2 * n + H, 10 + 8 * n:10 + 8 * n + W].copy()
+            img[80 - n:144 - n, 120 + 9 * n:216 + 9 * n] = block
+            return img
+
+        qf_prev = None
+        for step in (0, 1):
+            a, b = frame(step), frame(step + 1)
+            a4, b4 = ((x.transpose(2, 0, 1).astype(np.float32) / 255.0).reshape(3, QH, 4, QW, 4).mean((2, 4)) for x in (a, b))
+            half = np.empty((2, QH, QW), dtype=np.float32)      # half the way from A to B, in quarter pixels
+            half[0], half[1] = -1.0, -0.25
+            y, x = 20 - step // 4, 30 + (9 * (2 * step + 1)) // 8
+            half[0, y:y + 16, x:x + 24], half[1, y:y + 16, x:x + 24] = 1.125, -0.125
+            half += rng.normal(0.0, noise, half.shape).astype(np.float32)
+            for _ in range(patches):
+                py, px = int(rng.integers(0, QH - 10)), int(rng.integers(0, QW - 10))
+                half[:, py:py + 10, px:px + 10] += rng.uniform(-2.0, 2.0, (2, 1, 1)).astype(np.float32)
+            q = np.concatenate([-half, half])
+            o = c2_forward_np(a, b, a4, b4, q, qf_prev, wt)
+            qf_prev = o["qf"]
+            assert step == 0 or not patches or 0 < int(o["tp_pick"].sum()) < QH * QW, "nothing for the prior to pick"
+            bil = np.concatenate([o["cands_bil"][k] for k in (0, 1, 2, 3, 4, 7, 8, 11)])
+            out[(scene, step)] = dict(A_u8=a, B_u8=b, a4=a4, b4=b4, q=q, qf=o["qf"], logits_q=o["logits_q"], final=o["final"],
+                                      final_u8=np.floor(o["final"] * 255.0 + 0.5).astype(np.uint8), cand_bil=np.rint(bil * 255.0).astype(np.uint8))
+    return out
 
 
 # --------------------------------------------------------------------------- 2. Direct 384x216 R1 + C2+N7 + shadow vs c2ref
-def emit_384x216_shaders(ir_dir: pathlib.Path, r1_fp16: pathlib.Path):
-    """Emit R1 (encode_0_0..lk_mix), C2+N7 (c2_* + pc_l1..pc_l5) and shadow GMV passes for 384x216 (QW=96, QH=54)."""
+def emit_384x216_shaders(ir_dir: pathlib.Path, r1_npz: pathlib.Path | None):
+    """Emit R1 (encode_0_0..lk_mix; not without its weights), C2+N7 (c2_* + pc_l1..pc_l5) and shadow GMV passes for 384x216 (QW=96, QH=54)."""
     for mod in ("build", "c2", "pcnet", "gmv", "depth", "emit", "graph"):
         sys.modules.pop(mod, None)
     sys.path.insert(0, str(CANVAS_DIR))
@@ -483,9 +540,11 @@ def emit_384x216_shaders(ir_dir: pathlib.Path, r1_fp16: pathlib.Path):
         depth_cfg = dict(K=0.45, M=0.004, NW=(1.0, 0.0), win=1, step=4)
         buffers, steps = GR.make_graph((64, 72, 56, 40, 24), (4, 8, 8, 8, 8), True, True, depth_cfg, True, True)
         work = GR.allocate(buffers)
-        weights_u16, already = BD.pack_raw(steps, r1_fp16, buffers, False)
-        assert already and weights_u16.nbytes == 4827520
-        buffers["weights"] = GR.Buffer("weights", (1, 1, len(weights_u16)), 2, 0, len(steps), work)
+        weights = None
+        if r1_npz:      # packed here, in the order the convolutions read them today
+            weights = BD.repack32(buffers, steps, BD.pack_torch(buffers, steps, BD.load_weights(r1_npz), False))
+            assert weights.nbytes == 4827520
+        buffers["weights"] = GR.Buffer("weights", (1, 1, 4827520 // 2), 2, 0, len(steps), work)
         plan_txt = (SRC / "canvas_plan.h").read_text(encoding="utf-8")
         defs = {k: int(v) for k, v in re.findall(r"#define (CV_\w+) (\d+)u", plan_txt)}
         assert work == defs["CV_WEIGHT_OFFSET"]
@@ -502,17 +561,17 @@ def emit_384x216_shaders(ir_dir: pathlib.Path, r1_fp16: pathlib.Path):
                 s.update(f1q=True, zflags=defs["CV_ZFLAGS"], ztex=defs["CV_ZTEX"])
             if s["kind"].startswith("pc_"):
                 s.update(gtable=defs["CV_GTABLE"], ptable=defs["CV_PTABLE"], ztex=defs["CV_ZTEX"],
-                         zflags=defs["CV_ZFLAGS"], gwide=defs["CV_GWIDE"], pcwb=defs["CV_PC_WB"])
+                         zflags=defs["CV_ZFLAGS"], gwide=defs["CV_GWIDE"], pcwb=defs["CV_PC_WB"], layer=defs["CV_LAYER"])
             if s["kind"].startswith("c2_"):
                 s.update(gtable=defs["CV_GTABLE"], ptable=defs["CV_PTABLE"],
-                         pcwb=defs["CV_PC_WB"], ctable=defs["CV_CTABLE"])
+                         pcwb=defs["CV_PC_WB"], ctable=defs["CV_CTABLE"], layer=defs["CV_LAYER"])
             if s["kind"] in ("pc_vcopy", "gmv_splat", "depth_near"):
                 s["zidx"] = defs["CV_PTABLE"] + 128 + 16 * 13
                 s.setdefault("gtable", defs["CV_GTABLE"])
 
         by_name = {s["name"]: s for s in steps}
         s_names = [s["name"] for s in steps]
-        r1_names = s_names[s_names.index("encode_0_0"):s_names.index("lk_mix") + 1]
+        r1_names = s_names[s_names.index("encode_0_0"):s_names.index("lk_mix") + 1] if r1_npz else []
         c2_names = [
             "c2_tp_cost", "c2_tp_pick", "c2_anchor", "c2_splat", "c2_resolve", "c2_feat",
             "pc_l1", "pc_pool", "pc_d1", "pc_d2", "pc_d3", "pc_l5a", "pc_l5",
@@ -541,18 +600,18 @@ def emit_384x216_shaders(ir_dir: pathlib.Path, r1_fp16: pathlib.Path):
         sys.path.remove(str(CANVAS_DIR))
         for mod in ("build", "c2", "pcnet", "gmv", "depth", "emit", "graph"):
             sys.modules.pop(mod, None)
-    return r1_names, c2_names, sh_extra, step_meta, defs, buf_list, idx, wb_c2
+    return r1_names, c2_names, sh_extra, step_meta, defs, buf_list, idx, wb_c2, weights
 
 
-def part2_shaders_vs_c2ref(nonvec_dir: pathlib.Path, np_refs: dict, tmpdir: pathlib.Path) -> dict:
+def part2_shaders_vs_ref(nonvec_dir: pathlib.Path | None, wt: dict, tmpdir: pathlib.Path) -> None:
     t0 = time.monotonic()
     sys.path.insert(0, str(ROOT / "tools" / "canvas_equiv"))
     import cpuir
     from equiv import linker
 
-    r1_fp16 = nonvec_dir / "c2_r1.fp16"
     ir_dir = tmpdir / "c2_384_ir"
-    r1_names, c2_names, sh_extra, step_meta, defs, buf_list, idx, wb_c2 = emit_384x216_shaders(ir_dir, r1_fp16)
+    r1_names, c2_names, sh_extra, step_meta, defs, buf_list, idx, wb_c2, r1_weights = emit_384x216_shaders(
+        ir_dir, nonvec_dir / "c2ref" / "c2_r1.npz" if nonvec_dir else None)
     all_names = r1_names + c2_names + sh_extra
     dll = cpuir.build_dll(ir_dir, all_names, tmpdir / "c2_384_dll", linker(tmpdir))
     lib = ctypes.CDLL(str(dll))
@@ -571,10 +630,10 @@ def part2_shaders_vs_c2ref(nonvec_dir: pathlib.Path, np_refs: dict, tmpdir: path
     table = np.ctypeslib.as_array((ctypes.c_uint32 * 1024).in_dll(lib, "g_table"))
     oob = ctypes.c_uint64.in_dll(lib, "g_oob")
 
-    # Stage c2_r1.fp16 + pc_wb_c2 into the weight region at exact console offsets
-    r1_bytes = np.fromfile(r1_fp16, dtype=np.uint8)
+    # Stage R1 + pc_wb_c2 into the weight region at exact console offsets
     w_off = defs["CV_WEIGHT_OFFSET"]
-    pool[w_off:w_off + len(r1_bytes)] = r1_bytes
+    if r1_weights is not None:
+        pool[w_off:w_off + r1_weights.nbytes] = np.ascontiguousarray(r1_weights).view(np.uint8)
     wb_off = w_off + defs["CV_PC_WB_C2_OFFSET"]
     pool[wb_off:wb_off + wb_c2.nbytes] = wb_c2.view(np.uint8)
 
@@ -620,11 +679,12 @@ def part2_shaders_vs_c2ref(nonvec_dir: pathlib.Path, np_refs: dict, tmpdir: path
         for j, (bo, bsz) in enumerate(c2_vbuf):
             vsharp(ct + 16 * j, bo, bsz)
 
-    dumps_dir = nonvec_dir / "c2ref" / "dumps"
-    dumps = {(sc, st): np.load(dumps_dir / f"{sc}_step{st}.npz")
-             for sc in ("scene3", "scene12", "synth") for st in (0, 1)}
+    if nonvec_dir:
+        dumps = {(sc, st): np.load(nonvec_dir / "c2ref" / "dumps" / f"{sc}_step{st}.npz") for sc in ("scene3", "scene12", "synth") for st in (0, 1)}
+    else:
+        dumps = made_dumps(wt)
 
-    # ---- 2a. Direct R1 (encode_0_0 .. lk_mix + c2_r1.fp16) vs all 6 c2ref dumps
+    # ---- 2a. Direct R1 (encode_0_0 .. lk_mix + its weights) vs all 6 c2ref dumps
     rgb_off = dict((n, o) for n, o, _, _, _ in buf_list)["rgb_canvas"]
     enc_off = dict((n, o) for n, o, _, _, _ in buf_list)["enc_rgb_half"]
     flow_off = defs["CV_FLOW_OFFSET"]
@@ -635,12 +695,12 @@ def part2_shaders_vs_c2ref(nonvec_dir: pathlib.Path, np_refs: dict, tmpdir: path
 
     # scene3 & scene12 have identical (a4, b4, rife_flow, q) on step0 and step1 (C2_FORWARD.md:57);
     # synth_step1 is a real sequence (f1, f2) following (f0, f1) -> exercises warm encode_0 reuse!
-    for sc in ("scene3", "scene12"):
+    for sc in ("scene3", "scene12") if nonvec_dir else ():
         for k in ("a4", "b4", "rife_flow", "q"):
             assert np.array_equal(dumps[(sc, 0)][k], dumps[(sc, 1)][k])
 
     r1_max_rf, r1_max_q, r1_mean_q = 0.0, 0.0, 0.0
-    for sc in ("scene3", "scene12", "synth"):
+    for sc in ("scene3", "scene12", "synth") if nonvec_dir else ():
         pool[:w_off] = 0
         steps_to_run = (0, 1) if sc == "synth" else (0,)
         for st in steps_to_run:
@@ -766,7 +826,8 @@ def part2_shaders_vs_c2ref(nonvec_dir: pathlib.Path, np_refs: dict, tmpdir: path
                         )
 
     assert st_err["max_qf"] <= 1e-5, st_err
-    assert st_err["mean_lg"] <= 1e-3 and st_err["max_lg"] <= 2.5e-2, st_err
+    # one logit of all: the dumps come from the trained net itself; NumPy, the reference otherwise, is up to 3e-2 away from it (part 1)
+    assert st_err["mean_lg"] <= 1e-3 and st_err["max_lg"] <= (2.5e-2 if nonvec_dir else 5.5e-2), st_err
     assert st_err["mean_bic"] <= 1e-5 and st_err["max_bic"] <= 3e-3 and st_err["u8_gt1"] == 0, st_err
     assert st_err["mean_bil"] <= 5e-5 and st_err["max_bil"] <= 3e-3, st_err
 
@@ -856,12 +917,12 @@ def part2_shaders_vs_c2ref(nonvec_dir: pathlib.Path, np_refs: dict, tmpdir: path
                 assert abs(own_vx - expected_vx) <= 1e-4 and abs(own_vy - expected_vy) <= 1e-4, (own_vx, expected_vx, own_vy, expected_vy)
 
     dt = time.monotonic() - t0
-    print(f"[2/4] PASS ({dt:.2f}s): direct 384x216 R1 + C2+N7 + shadow vs 6 c2ref dumps (g_oob=0): "
-          f"max|rf|={r1_max_rf:.2e} max|q|={r1_max_q:.2e} mean|q|={r1_mean_q:.2e} "
+    r1 = f"max|rf|={r1_max_rf:.2e} max|q|={r1_max_q:.2e} mean|q|={r1_mean_q:.2e} " if nonvec_dir else ""
+    print(f"[2/4] PASS ({dt:.2f}s): direct 384x216 {'R1 + C2+N7 + shadow vs 6 c2ref dumps' if nonvec_dir else 'C2+N7 + shadow vs NumPy on 6 made frames'} (g_oob=0): {r1}"
           f"max|qf|={st_err['max_qf']:.2e} mean|lg|={st_err['mean_lg']:.2e} max|lg|={st_err['max_lg']:.2e} "
           f"mean|bic|={st_err['mean_bic']:.2e} max|bic|={st_err['max_bic']:.2e} u8>1={st_err['u8_gt1']} "
           f"mean|bil|={st_err['mean_bil']:.2e} max|bil|={st_err['max_bil']:.2e}; shadow mid=bit-exact")
-    return dict(r1_max_rf=r1_max_rf, r1_max_q=r1_max_q, r1_mean_q=r1_mean_q, **st_err)
+    unload(lib)
 
 
 # --------------------------------------------------------------------------- 3. vq2zf bitwise identity vs e82ce57
@@ -872,23 +933,18 @@ def part3_vq2zf_bitwise(tmpdir: pathlib.Path) -> None:
     def git_show(rel: str) -> str:
         return history_files.text("e82ce57", rel)
 
-    def sh_arrays(txt: str) -> dict:
-        return {m.group(1): m.group(2) for m in re.finditer(r"static const uint32_t cv_(\w+)\[\] = \{(.*?)\};", txt, re.S)}
-
-    sh_old = sh_arrays(git_show("classic/source/canvas_shaders.h"))
-    sh_new = sh_arrays((SRC / "canvas_shaders.h").read_text(encoding="utf-8"))
-    for name, body in sh_old.items():
-        if name not in wb_passes:
-            assert sh_new.get(name) == body, f"untouched shader cv_{name} changed vs e82ce57"
     defs_old = dict(re.findall(r"#define (CV_\w+) (\S+)", git_show("classic/source/canvas_plan.h")))
     defs_new = dict(re.findall(r"#define (CV_\w+) (\S+)", (SRC / "canvas_plan.h").read_text(encoding="utf-8")))
-    for k in ("CV_POOL_BYTES", "CV_WEIGHT_OFFSET", "CV_WEIGHT_BYTES", "CV_HISTORY_OFFSET",
-              "CV_CODE_OFFSET", "CV_DEPTH_A_OFFSET", "CV_DEPTH_B_OFFSET", "CV_PCL_SCRATCH_BYTES"):
+    for k in ("CV_WEIGHT_OFFSET", "CV_WEIGHT_BYTES", "CV_HISTORY_OFFSET", "CV_CODE_OFFSET", "CV_PCL_SCRATCH_BYTES"):
         assert defs_old[k] == defs_new[k], (k, defs_old[k], defs_new[k])
-    r64 = lambda v: (int(v.rstrip("u")) + 0xFFFF) & ~0xFFFF  # noqa: E731
-    assert r64(defs_old["CV_CODE_ALL_BYTES"]) == r64(defs_new["CV_CODE_ALL_BYTES"])
-    assert (int(defs_old["CV_CODE_ALL_BYTES"].rstrip("u")) + int(defs_old["CV_CODE_HY_BYTES"].rstrip("u")) + 0xFFFF) & ~0xFFFF == (
-           (int(defs_new["CV_CODE_ALL_BYTES"].rstrip("u")) + int(defs_new["CV_CODE_HY_BYTES"].rstrip("u")) + 0xFFFF) & ~0xFFFF)
+
+    def num(defs: dict, k: str) -> int:
+        return int(defs[k].rstrip("u"))
+
+    # the code lies in front of the depth buffers and ends the pool's fixed part: they move by its 64 KB blocks, all else stays
+    grown = [((num(d, "CV_CODE_ALL_BYTES") + num(d, "CV_CODE_HY_BYTES") + 0xFFFF) & ~0xFFFF) for d in (defs_old, defs_new)]
+    for k in ("CV_POOL_BYTES", "CV_DEPTH_A_OFFSET", "CV_DEPTH_B_OFFSET"):
+        assert num(defs_new, k) - num(defs_old, k) == grown[1] - grown[0], (k, defs_old[k], defs_new[k], grown)
 
     sys.path.insert(0, str(ROOT / "tools" / "canvas_equiv"))
     import cpuir
@@ -901,6 +957,8 @@ def part3_vq2zf_bitwise(tmpdir: pathlib.Path) -> None:
     for f_name in ("graph.py", "emit.py", "depth.py", "gmv.py", "pcnet_weights.json"):
         shutil.copy2(CANVAS_DIR / f_name, old_pkg / f_name)
     (old_pkg / "pcnet.py").write_text(old_pc_src, encoding="utf-8")
+
+    DEPTH_A = 983040   # where pc_layer leaves its penalties for pc_l5
 
     def build_wb_side(pkg_dir: pathlib.Path, tag: str, has_pcwb: bool):
         for mod in ("pcnet", "gmv", "depth", "emit", "graph"):
@@ -932,14 +990,14 @@ def part3_vq2zf_bitwise(tmpdir: pathlib.Path) -> None:
                 def __init__(self, offset, size, itemsize=4):
                     self.offset, self.size, self.itemsize = offset, size, itemsize
 
-            buffers = {"reset_flag": Buf(0, 12)}
-            idx = {"reset_flag": 0}
+            buffers = {"reset_flag": Buf(0, 12), "depth_a": Buf(DEPTH_A, 512, 2)}
+            idx = {"reset_flag": 0, "depth_a": 1}
             ir_d = tmpdir / f"ir_{tag}"
             ir_d.mkdir(parents=True, exist_ok=True)
             meta = {}
             for name in wb_passes:
                 ir = EM.IR(buffers, idx)
-                step = dict(name=name, kind=name, gtable=2752, ptable=2912, ztex=2720, zflags=2688, gwide=2896)
+                step = dict(name=name, kind=name, gtable=2752, ptable=2912, ztex=2720, zflags=2688, gwide=2896, layer=3616)
                 if has_pcwb:
                     step["pcwb"] = 3264
                 getattr(PC, name)(ir, step)
@@ -972,6 +1030,8 @@ def part3_vq2zf_bitwise(tmpdir: pathlib.Path) -> None:
         table = np.ctypeslib.as_array((ctypes.c_uint32 * 1024).in_dll(lib, "g_table"))
         oob = ctypes.c_uint64.in_dll(lib, "g_oob")
         table[480 // 4:480 // 4 + 4] = [0, 0, 12, 0x27FAC]
+        table[496 // 4:496 // 4 + 4] = [DEPTH_A, 0, 512, 0x27FAC]   # any digits: at strength 0 (the layer entry of the table) they take nothing off
+        pool[DEPTH_A:DEPTH_A + 512] = np.random.default_rng(1).integers(0, 256, 512, dtype=np.uint8)
         offs = []
         cur = 4096
         sizes = [256 * 4, 256 * 16, 256 * 8, 256 * 8, 256 * 16, 256 * 24,
@@ -1012,6 +1072,7 @@ def part3_vq2zf_bitwise(tmpdir: pathlib.Path) -> None:
                 else:
                     raw_u16 = raw_u16.reshape(ch, nn)
                 snaps[name] = raw_u16
+        unload(lib)
         return snaps
 
     s_old = run_side(dll_old, None)
@@ -1019,8 +1080,8 @@ def part3_vq2zf_bitwise(tmpdir: pathlib.Path) -> None:
     for name in wb_passes:
         assert np.array_equal(s_old[name], s_new[name]), f"{name}: bit mismatch vs e82ce57"
     dt = time.monotonic() - t0
-    print(f"[3/4] PASS ({dt:.2f}s): vq2zf bitwise identity vs e82ce57 (0 bit diffs across {len(wb_passes)} WB passes, "
-          f"all other shaders & pool sizes identical)")
+    print(f"[3/4] PASS ({dt:.2f}s): vq2zf bitwise identity vs e82ce57 (0 bit diffs across {len(wb_passes)} WB passes), "
+          f"the pool +{grown[1] - grown[0]} B of code, nothing else")
 
 
 # --------------------------------------------------------------------------- 4. Host C runtime & budget test
@@ -1047,7 +1108,7 @@ static FILE *counting_fopen(const char *path, const char *mode) {
 }
 static size_t hook_fread(void *ptr, size_t size, size_t nmemb, FILE *stream) {
     size_t r = fread(ptr, size, nmemb, stream);
-    if (hib_on_r1_chunk && size * nmemb == 16384u) {
+    if (hib_on_r1_chunk && size * nmemb == R1_CHUNK) {
         hib_on_r1_chunk = 0;
         __atomic_store_n(&g_mem_hibernating, 1, __ATOMIC_SEQ_CST);
     }
@@ -1118,7 +1179,7 @@ static int gv_mvfg_moving(const float *st) { (void)st; return 1; }
 static void gv_mvfg_window(uint32_t sh, uint32_t g, uint32_t n, uint32_t b, uint32_t q) {
     (void)sh; (void)g; (void)n; (void)b; (void)q;
 }
-static int gv_wide_on(void) { return wide_mode; }
+static int gv_wide_on(void) { return 1; }   /* listed from the start, or the wide splat is not staged and refused later */
 static int gv_mvfg_wide(float wd[4]) {
     if (!wide_mode) return 0;
     wd[0] = -64.f; wd[1] = -64.f; wd[2] = 32.f; wd[3] = 32.f;
@@ -1134,6 +1195,9 @@ static int g_ngame = 2, g_runtime_2buf = 0, g_mbase = 15, g_dm_no_flex = 0;
 static char g_title_id[16] = "CUSA05571";
 static uint32_t g_flip_ring_hist[8], g_flip_ring_cnt = 0;
 static uint64_t g_buf[16];
+static uint64_t g_scan_lin_lo, g_scan_lin_hi;
+static int gv_loading_now(void) { return 0; }
+static void gv_loading_info(uint32_t *dw, uint32_t *held) { *dw = *held = 0u; }
 static size_t cv_pool_need(void);
 static int32_t insert_wait_flip_done(uint32_t *p, unsigned n, int32_t handle, uint32_t idx) {
     if (fail_wait || n != 7 || handle != 1 || idx != 15) return -1;
@@ -1482,7 +1546,8 @@ def part4_runtime_and_budgets(tmpdir: pathlib.Path) -> None:
     plan_txt = (SRC / "canvas_plan.h").read_text(encoding="utf-8")
     pass_re = r'\{ "(\w+)", cv_\w+, (\d+)u, (0x[0-9a-f]+)u, (0x[0-9a-f]+)u,'
     entries = re.findall(pass_re, plan_txt)
-    assert len(entries) == 127, len(entries)
+    code = re.findall(r"static const uint32_t cv_\w+\[\] = \{", (SRC / "canvas_shaders.h").read_text(encoding="utf-8"))
+    assert len(entries) == len(code) > 127, (len(entries), len(code))
     for name, nbytes, r1_s, r2_s in entries:
         r1, r2 = int(r1_s, 16), int(r2_s, 16)
         vgpr_gran = r1 & 0x3F
@@ -1504,8 +1569,11 @@ def part4_runtime_and_budgets(tmpdir: pathlib.Path) -> None:
             out.append(lines[i])
         return "\n".join(out) + "\n"
 
+    live_txt = (SRC / "canvas_live.h").read_text(encoding="utf-8")
+    chunk = int(re.search(r"static uint8_t chunk\[(\d+)\];", live_txt[live_txt.index("canvas_c2_stream_r1("):]).group(1))   # one read of R1
     c_code = (
-        macro("PKT3")
+        f"#define R1_CHUNK {chunk}u\n"
+        + macro("PKT3")
         + C_HARNESS
         + desc_txt[desc_txt.index("static inline void make_t_ex"):desc_txt.index("static inline void fill_pcopy8_table")]
         + macro("PASS_BARRIER")
@@ -1520,16 +1588,21 @@ def part4_runtime_and_budgets(tmpdir: pathlib.Path) -> None:
     subprocess.run([str(c_bin), str(tmpdir / "c2_nonvec"), str(tmpdir / "c2_r1.fp16"), str(tmpdir / "c2_bic")], check=True)
     dt = time.monotonic() - t0
     print(f"[4/4] PASS ({dt:.2f}s): canvas_live.h host runtime (0 flip disk I/O, shadow C2 warm, hibernate 0 re-read) "
-          f"+ all 127 shader budgets verified")
+          f"+ all {len(entries)} shader budgets verified")
 
 
 def main() -> None:
     t_start = time.monotonic()
     nonvec_dir = find_nonvec_dir()
-    with tempfile.TemporaryDirectory() as td:
+    wt = n7_weights()
+    packed_n7_check()
+    with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as td:   # a DLL still loaded when a check fails
         tmpdir = pathlib.Path(td)
-        _, np_refs = part1_numpy_vs_c2ref(nonvec_dir)
-        part2_shaders_vs_c2ref(nonvec_dir, np_refs, tmpdir)
+        if nonvec_dir:
+            part1_numpy_vs_c2ref(nonvec_dir, wt)
+        else:
+            print("SKIPPED: the NumPy reference against the trained net's dumps, and R1's shaders, needs c2ref (VCFG_NONVEC_DIR)")
+        part2_shaders_vs_ref(nonvec_dir, wt, tmpdir)
         part3_vq2zf_bitwise(tmpdir)
         part4_runtime_and_budgets(tmpdir)
     total = time.monotonic() - t_start

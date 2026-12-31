@@ -62,6 +62,8 @@ CASES = [
     ("s.render_mode = 3; s.rm_boot = 3; s.rm = OPT_RM_BACK;", "RENDER", "INERT", "the game changes it back, try another"),
     ("s.render_mode = 3; s.rm_boot = 3; s.rm = OPT_RM_UNSEEN;", "RENDER", "LIMITED", "no effect so far, play on or set Off"),
     ("s.render_mode = 3; s.rm_boot = 3; s.rm = OPT_RM_NONE;", "RENDER", "INERT", "does not work in this game, set Off"),
+    ("s.render_mode = 1; s.rm_boot = 3; s.rm = OPT_RM_CRASHED;", "RENDER", "INERT", "off: the game crashed twice in tests"),   # another size does not help
+    ("s.render_mode = 0; s.rm_boot = 0; s.rm = OPT_RM_CRASHED;", "RENDER", "OFF", ""),
     ("s.render_mode = 2; s.rm_boot = 3; s.rm = OPT_RM_UNSEEN;", "RENDER", "READY", "restart the game to use it"),   # not live there
     ("s.render_mode = 0; s.rm_boot = 0; s.rm = OPT_RM_BACK;", "RENDER", "OFF", ""),
     # a native 60 fps game at 60 Hz: what to do, not the plugin's own reason ("SAFE 60FPS NATIVE")
@@ -74,6 +76,25 @@ CASES = [
     ("s.framegen = 0; s.out_hz = 120;", "LOCK", "ACTIVE", "caps the game at 60"),
     ("s.framegen = 0; s.out_hz = 60;", "LOCK", "OFF", ""),
     ("s.out_hz = 120;", "LOCK", "OFF", ""),
+    # ... and at 120 (full_rate.h): no cap, and what to do when a game runs too fast; pairs still say their number, and a game that needs none has none
+    ("s.framegen = 0; s.out_hz = s.target_hz = 120; s.fps_lock = 120;", "LOCK", "ACTIVE", "no limit. Too fast? Set 60"),
+    ("s.out_hz = s.target_hz = 120; s.fps_lock = 120;", "LOCK", "LIMITED", "60 now: 120 Hz with x2"),
+    ("s.out_hz = s.target_hz = 120; s.fps_lock = 120; s.full = 1; s.fg_path = 0;", "LOCK", "ACTIVE", "no limit. Too fast? Set 60"),
+    ("s.framegen = 0; s.out_hz = 60; s.target_hz = 120; s.fps_lock = 120;", "LOCK", "READY", "60 now, the output is 60 Hz"),
+    ("s.framegen = 0; s.out_hz = s.target_hz = 60; s.fps_lock = 120;", "LOCK", "OFF", ""),
+    ("s.framegen = 0; s.out_hz = s.target_hz = 120; s.fps_lock = 120; s.asks30 = 1;", "LOCK", "LIMITED", "60 here: needs Unlock FPS"),
+    ("s.out_hz = s.target_hz = 120; s.fps_lock = 120; s.full = 1; s.fg_path = 0;", "FG", "READY", "not needed, the game makes 120"),
+    ("s.out_hz = s.target_hz = 100; s.fps_lock = 120; s.full = 1; s.fg_path = 0;", "FG", "READY", "not needed, the game makes 100"),
+    ("s.out_hz = s.target_hz = 120; s.fps_lock = 120; s.full = 2; s.fg_path = 0;", "FG", "READY", "looking at the game's own rate"),
+    ("s.out_hz = s.target_hz = 120; s.fps_lock = 120; s.full = 1; s.fg_path = 0; s.game_vectors = 1;", "GV", "READY", "fg paused"),
+    ('s.out_hz = s.target_hz = 120; s.fps_lock = 120; s.full = 1; s.fg_path = 0; s.hz_live = 2; opt_norm_reason(s.fg_why, sizeof(s.fg_why), "INERT: SAFE 60FPS NATIVE");', "FG", "READY", "not needed, the game makes 120"),   # not "starts in about 10 seconds"
+    ("s.out_hz = s.target_hz = 120; s.fps_lock = 120; s.uncap_auto = s.uc_boot = 1; s.uc = OPT_UC_ON;", "UNCAP", "ACTIVE", "it works: the limit is off"),
+    ("s.out_hz = s.target_hz = 120; s.uncap_auto = s.uc_boot = 1; s.uc = OPT_UC_ON;", "UNCAP", "ACTIVE", "it works: the limit is now 60 fps"),
+    # both looks of the plugin: Force FG at 60 Hz (rest), and this one. The rows go by the output of now
+    ("s.force_fg = 1; s.rest = 1; s.fg_path = 0; s.target_hz = 120; s.fps_lock = 120;", "LOCK", "READY", "60 now, the output is 60 Hz"),
+    ("s.force_fg = 1; s.rest = 1; s.fg_path = 0; s.fps_lock = 120;", "FORCE", "READY", "not needed, game makes 60"),
+    ("s.force_fg = 1; s.rest = 1; s.fg_path = 0; s.fps_lock = 120; s.game_vectors = 1;", "GV", "READY", "fg paused"),
+    ("s.force_fg = 1; s.out_hz = s.target_hz = 120; s.fps_lock = 120;", "FORCE", "ACTIVE", "fg forced"),
     ("s.uncap_auto = s.uc_boot = 1; s.uc = OPT_UC_SEEK;", "UNCAP", "READY", "searching the limit, up to 2 minutes"),
     # Output: a switch is promised only while the display runs another rate (the line of main.c)
     ("s.target_hz = 120; s.out_hz = 120; g_hz_apply_req = 1; PENDING", "HZ", "ACTIVE", "120 hz rgb 24b"),
@@ -84,8 +105,28 @@ CASES = [
     ("s.target_hz = 60; s.out_hz = 120; g_menu_open = 1; g_cfg.target_hz = 120; PENDING", "HZ", "READY", "switches in a moment"),
     ("s.target_hz = 120; s.out_hz = 60; s.hz_err = 1; PENDING", "HZ", "INERT", "display refused, x asks again"),   # was "display unsupported": seen on one that had run 120 Hz minutes before
     ("s.target_hz = 120; s.out_hz = 60; s.hz_err = 2; PENDING", "HZ", "READY", "not set at start, x tries it"),
+    ("s.fg_path = 0; opt_norm_reason(s.fg_why, sizeof(s.fg_why), \"SAFE CANVAS HDR PQ\");", "FG", "INERT", "safe canvas hdr pq"),
 ]
+# what the header line shows for a reason of the log that holds an old name (nobody knows what L3, 2.37 and Render scale are)
+SHOWN = {"l3 neural": "the big neural network, best picture", "2.37 fast": "the light one, takes less of the GPU", "2.37": "the light one, takes less of the GPU",
+         "l3 cannot run here -> 2.37": "no Quality here, Performance runs", "game vectors in use -> l3": "game vectors in use, Quality runs", "not on a PS4 Pro -> l3": "not on a PS4 Pro, Quality runs",
+         "gpu budget -> l3": "GPU is full, a lighter Quality runs", "switching to 2.37": "changing to Performance", "2.37 unavailable -> l3": "no memory for it, Quality runs",
+         "x3/x4 -> l3": "x3 and x4 always run in Quality", "layout -> l3": "not possible now, Quality runs", "governor -> 2.37": "Performance runs at the moment",
+         "waits for the Render scale test": "waits for the Upscaling test", "GPU is full: try a lower Render scale": "GPU is full: try more Upscaling",
+         "choose a Render scale first": "switch Upscaling on first", "no Render scale in this game": "no Upscaling in this game"}
+CASES += [("s.fg_ver = 1; s.active_ver = 2;", "FG_VER", "LIMITED", "governor -> 2.37"), ("s.uncap_auto = s.uc_boot = 1; s.uc = OPT_UC_WAIT;", "UNCAP", "READY", "waits for the Render scale test"),
+          ("s.uncap_auto = s.uc_boot = 1; s.uc = OPT_UC_FULL;", "UNCAP", "READY", "GPU is full: try a lower Render scale"), ("s.upscaler = 1; s.us = OPT_US_SCALE;", "UPSCALER", "READY", "choose a Render scale first"),
+          ("s.upscaler = 1; s.us = OPT_US_WAIT;", "UPSCALER", "READY", "waits for the Render scale test"), ("s.upscaler = 1; s.us = OPT_US_NOSCALE;", "UPSCALER", "INERT", "no Render scale in this game")]
+assert set(SHOWN) == {c[3] for c in CASES} & set(SHOWN)
+OLD = re.compile(r"\bl3\b|2\.37|render scale|upscaler|fg version", re.I)
+assert set(re.findall(r'opt_stat\(OPT_\w+, "([^"]*)"\)', OPT)) >= set(SHOWN) - {"2.37"} and all(w in SHOWN for w in re.findall(r'"([^"]*)"', "\n".join(ln for ln in OPT.splitlines() if "opt_stat(" in ln)) if OLD.search(w)), "a reason with an old name has no new words"
 PENDING = re.search(r"    (s->hz_pending = .*;)\n", MAIN)[1]
+# a game that turns to HDR while the canvas runs (its group registered again as 0x88740000): the menu waited "for buffers" (2026-12-28)
+HDR_STOP = re.search(r"static int canvas_hdr_stop\(void\) \{ return ([^;]*); \}", MAIN)[1]
+for mode, why, fmt, want in ((1, 1, 0x88740000, 1), (0, 1, 0x88740000, 0), (1, 0, 0x88740000, 0), (1, 1, 0x80000000, 0), (1, 2, 0x88740000, 0)):
+    e = HDR_STOP.replace("__atomic_load_n(&cv_stop_why, __ATOMIC_RELAXED)", str(why)).replace("g_canvas_mode", str(mode)).replace("g_cv_scanout_fmt", str(fmt))
+    assert bool(eval(re.sub(r"(\d)u\b", r"\1", e).replace("&&", "and"))) == bool(want), (mode, why, hex(fmt))
+assert '!why[0] && canvas_hdr_stop() ? "SAFE CANVAS HDR PQ" : why);' in MAIN
 assert "    s->stopped = fg_stopped();\n" in MAIN and "g_inert_reason[0] == 0 && !fg_stopped();" in MAIN
 BROKEN = [
     ("a canvas that has stopped waits for its buffers", "    if (s->stopped) return", "    if (0) return"),
@@ -93,9 +134,12 @@ BROKEN = [
     ("a switch from 60 to 60", "if (s->hz_pending && (thz > 60 || ohz > 60))", "if (s->hz_pending)"),
     ("HUD protection says it works on the own flow", "if (s->canvas_mode && s->active_ver != 2 && s->cv_gv_state < 3)", "if (0)"),
     ("2.37 blames the layout for the vectors", 'if (s->cv_gv_state >= 2) return opt_stat(OPT_LIMITED, "game vectors', 'if (0) return opt_stat(OPT_LIMITED, "game vectors'),
+    ("120 at 60 Hz says no limit", "(!o || s->asks30) ? FPS_LOCK_MAX : s->fps_lock;", "s->asks30 ? FPS_LOCK_MAX : s->fps_lock;"),
+    ("a game that needs no pairs waits for buffers", "    if (s->full) return opt_stat(OPT_READY,", "    if (0) return opt_stat(OPT_READY,"),
     ("the FPS lock keeps quiet", "    case OPT_ROW_LOCK: return opt_lock(s);\n", ""),
     ("2.37 blames the layout for a Pro", "if (s->neo)", "if (0)"),
     ("2.37 blames the layout for the budget", "if (s->gov_tier > 0)", "if (0)"),
+    ("the log's words on the screen", "opt_new_words(t.why)", "t.why"),
 ]
 
 
@@ -114,7 +158,7 @@ static void say(const OptState *s, int row)
     char d[80];
     OptStat t = opt_row_stat(s, row);
     opt_row_detail(d, sizeof(d), row, t);
-    printf("%s|%s|%u\n", st[t.st], t.why, (unsigned)strlen(d));
+    printf("%s|%s|%u|%s\n", st[t.st], t.why, (unsigned)strlen(d), d);
 }
 int main(void)
 {
@@ -131,11 +175,13 @@ int main(void)
     assert len(out) == len(CASES)
     bad = []
     for (c, row, st, why), got in zip(CASES, out):
-        g_st, g_why, n = got.split("|")
+        g_st, g_why, n, line = got.split("|")
         if (g_st, g_why) != (st, why):
             bad.append(f"{row}: {c}\n    wanted {st} \"{why}\", got {g_st} \"{g_why}\"")
         elif int(n) > 38:   # the overlay's header line
             bad.append(f"{row}: \"{why}\" makes a line of {n} characters")
+        elif why in SHOWN and line != SHOWN[why] or OLD.search(line):
+            bad.append(f"{row}: \"{why}\" is shown as \"{line}\"")
     return bad
 
 

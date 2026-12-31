@@ -4,6 +4,7 @@ The full notes for each version are on its GitHub release page.
 
 | Version | Date | Main changes |
 |---|---|---|
+| [v2.38-beta5](https://github.com/vcfg-labs/vcfg/releases/tag/v2.38-beta5) (test) | 2026-12-31 | FG for some games that leave no free memory, the game's own motion vectors in five more games, Uncharted 4 runs, a window when BinLoader is off, new counter and CHECK-UP tab. Please install it by hand |
 | [v2.38-beta4](https://github.com/vcfg-labs/vcfg/releases/tag/v2.38-beta4) (test) | 2026-12-28 | Repairs beta3: the missing files are back, some games no longer crash, a clean `plugins.ini`. Please install it by hand |
 | [v2.38-beta3](https://github.com/vcfg-labs/vcfg/releases/tag/v2.38-beta3) (test) | 2026-12-27 | The refresh rate and Render scale apply by themselves, FG path per game, sharpening and anti-aliasing without frame generation, more games can get generated frames |
 | [v2.38-beta2](https://github.com/vcfg-labs/vcfg/releases/tag/v2.38-beta2) (test) | 2026-12-25 | Generation comes back after a lost frame, every row of the in-game menu is in the VCFG app, no lost button presses, less input lag at 60 Hz |

@@ -66,14 +66,8 @@ def main() -> None:
     load = MAIN_C[MAIN_C.find("    load_early_adapt_cfg();\r\n    "):] if "\r\n" in MAIN_C else MAIN_C[MAIN_C.find("    load_early_adapt_cfg();\n    "):]
     assert 'vcfg_in_family(g_title_id, "CUSA11456")) reg_defer_marker(0, 0, 0);' in load[:400], "3: marker cleared once at plugin_load"
 
-    app_h = (LAUNCHER / "app.h").read_text(encoding="utf-8")
     l_main = (LAUNCHER / "main.c").read_text(encoding="utf-8")
-    app_c = (LAUNCHER / "app.c").read_text(encoding="utf-8")
-    assert "int reg_deferred;" in app_h
-    assert 'CFGDIR "/regdefer-%s"' in l_main and "d->reg_deferred = file_exists(path);" in l_main
-    assert app_c.count("g->dev.reg_deferred") == 2 and "reg_deferred && g->dev.reg_mode" not in app_c, "2: note on the tile and on 01 GAMES, any reg_mode"
-    m2 = re.search(r'"(EARLY REG DEFERRED)"', app_c)
-    assert m2 and len(m2.group(1)) <= 21, "2: tile string"
+    assert '"regdefer-%s"' in l_main, "2: RETRY forgets the marker (the notes about it on the tile are gone: nothing a player can do about it)"
     print("test_reg_defer_family: PASS")
 
 

@@ -20,7 +20,7 @@ B. Static: plugin_load uses the helpers exactly in that order and form (so the m
    writes nothing under NEW; the LADDER line names a non-AUTO choice; cfg_defaults sets fg_path / pro_try; the key is
    parsed, copied at start and kept by the in-game menu save.
 C. Launcher: fg_path round trip vcfg_launcher.ini -> App -> config-<CUSA>.ini -> the plugin's own key parser; R2 on 06 BETA
-   cycles AUTO -> NEW -> CLASSIC -> AUTO; save writes it to both files; the advisor names a CLASSIC choice.
+   cycles AUTO -> NEW -> CLASSIC -> AUTO; save writes it to both files.
 D. The real decision block of plugin_load, compiled unchanged, plays starts of one title on files held in memory: under
    AUTO a memo boots classic for every fg_ver / target_hz / fg_mult, with and without the pool flag, base PS4 and Pro.
    The CUSA09171 case is replayed with the real frame-120 gate, refusal and ladder: memo, toast, classic at the next start.
@@ -432,7 +432,6 @@ check(ss.count("fg_path_append(buf, sizeof(buf), a->fg_path);") == 1 and ss.coun
 check("if (b & PAD_R2) return ACT_FG_PATH_CYCLE;" in func(LAPP, "int app_input(App *a, uint32_t b)"), "C: R2 on 06 BETA")
 check("else if (act == ACT_FG_PATH_CYCLE) do_fg_path_cycle(a);" in LMAIN, "C: dispatched")
 check("fg_path_next(a->fg_path)" in func(LMAIN, "static void do_fg_path_cycle(App *a)"), "C: cycles")
-check('strstr(line, "[fg_path CLASSIC honoured]")' in LMAIN and '"[fg_path %s %s%s] "' in MAIN_C, "C: advisor reads the plugin's tag")
 
 # ---------------------------------------------------------------------------------------------------------------- D
 # The engine decision block of plugin_load, compiled unchanged (from the fg_path line to the end of the ladder flags) with the
@@ -506,7 +505,8 @@ static struct { int fg_path, manual_mode, shave_mode, reg_mode, present_copy, pr
 static int g_is_neo, g_bench_enabled, g_safe, g_safe_never, g_vq_on, g_canvas_mode, g_auto_canvas = 1, g_auto_route, g_cls_auto;
 static int g_ss_enabled, g_ss_prev_fail, g_ss_prev_took, g_ss_memo_boot, g_ss_miss_new, g_ss_load_measured;
 static size_t g_ss_load_free_2m;
-static int g_pro_try, g_pro_try_active, g_pro_try_strike_armed, g_pro_cv_try, g_pro_auto, g_pro_cv_struck, g_pro_cls, g_pro_cls_off;
+static int g_title_upgraded = 1;
+static int g_pro_try, g_pro_try_active, g_pro_try_strike_armed, g_pro_cv_try, g_pro_auto, g_pro_res_cls, g_pro_cv_struck, g_pro_cls, g_pro_cls_off;
 static const char *g_pro_cls_why, *g_pro_strike_kind;
 static struct { int x; } g_pro_wd;
 static uint64_t g_pro_wd_last_mid_va; static int g_pro_wd_last_slot, g_pro_wd_last_seq, g_pro_wd_last_bytes, g_pro_wd_pend_seq;
@@ -576,7 +576,7 @@ static void boot(void)
     int pro_cv_struck = get(LOG_DIR "/pro_try-%s.strike") != NULL, pro_cls_struck = get(LOG_DIR "/pro_cls-%s.strike") != NULL;
     boot_log[0] = 0; done = forced = 0; np_reset_state(); g_memo_retry = g_np_retry = g_memo_busy_try = g_safe_active = 0;
     g_canvas_mode = g_safe = g_ladder_canvas_boot = g_ladder_classic_boot = g_ladder_memo_boot = g_ladder_wrote_memo = 0;
-    g_pro_try = g_pro_cv_try = g_pro_auto = g_pro_cls = g_pro_cls_off = 0; g_ladder_memo_line[0] = g_cv_fail_tag[0] = 0;
+    g_pro_try = g_pro_cv_try = g_pro_auto = g_pro_res_cls = g_pro_cls = g_pro_cls_off = 0; g_ladder_memo_line[0] = g_cv_fail_tag[0] = 0;
     g_pro_cls_why = 0; g_pro_strike_kind = "pro_try";
 @BLOCK@
     if (g_canvas_mode) g_safe = 1;
@@ -728,6 +728,7 @@ static uint64_t vn_clock = 1;
 uint64_t vn_now(void) { return vn_clock; }
 void vn_host_send(const char *t) { (void)t; }
 int vn_host_flag(char *b, int cap) { (void)b; (void)cap; return 0; }
+static void spare_refused(void) {}   /* spare.h, its own test */
 static char trace[4096];
 static void lg(const char *f, ...)
 {
@@ -759,6 +760,7 @@ static size_t ladder_ours_dm(void) { return 0; }
 static int32_t sceKernelAvailableFlexibleMemorySize(size_t *f) { *f = 0x2c00000; return 0; }
 static int fg_res_supported(uint32_t w, uint32_t h) { (void)w; (void)h; return 1; }
 static int mbufs_ready(uint32_t h) { (void)h; return g_mbuf_state == 1; }
+#define RM_TRYING 0   /* render_mode.h: no render size on trial */
 static int ss_on_refuse(const char *w) { (void)w; return 0; }
 static int ss_want(int a, int b, int c, int d, int e, int f, int g, int h) { (void)a; (void)b; (void)c; (void)d; (void)e; (void)f; (void)g; (void)h; return 0; }
 static void release_early_mem(void) {}
@@ -773,6 +775,9 @@ static int np_loader_gone(void) { return 0; }
 static int late60_can_start(void) { return g_late60_flag && g_canvas_mode; }
 static int late60_scope_ok(int neo, uint32_t w, uint32_t h, int f, uint32_t d, uint32_t s) { (void)neo; (void)w; (void)h; (void)f; (void)d; (void)s; return 1; }
 static int late60_gate(int flag, int scope) { return flag && scope; }
+static int mem_next(int left) { return left; }   /* test_mem_next.py */
+static void mem_next_over(void) {}
+static int mem_left(void) { return 0; }
 ''' + "".join(func(s, h) + "\n}\n" for s, h in (
     (LIVE_H, "static inline int cv_dfmt_ok(uint32_t dfmt, uint32_t fmt)"),
     (MAIN_C, "static inline int hfr_allows_60fps_fg(void)"), (MAIN_C, "static inline int native60_blocks_fg(void)"),
@@ -825,6 +830,16 @@ static void case_09171(void)
     CHECK(!g_canvas_mode && !g_np.on && !native60_blocks_fg());   /* classic, 60 -> 120 allowed */
     printf("D start 2 (120 Hz x4): '%s'\n   %s", t, strstr(trace, "LADDER") ? strstr(trace, "LADDER") : "no LADDER line\n");
     CHECK(strstr(trace, "LADDER step 4 (classic_236): classic 2.36 from plugin_load (memo: CANVAS HDR PQ") && strstr(t, "classic 2.36 active"));
+    /* a PS4 Pro whose canvas cannot take the title: it says so once per version, and nothing else in its place */
+    for (int up = 1; up >= 0; up--) {
+        const int neo = g_is_neo, memo = g_ladder_memo_boot;
+        g_ladder_memo_boot = 0;
+        g_is_neo = g_pro_res_cls = g_pro_cls = 1; g_title_upgraded = up;
+        memset(&g_vn, 0, sizeof(g_vn)); vn_clock += 60000000ull; t[0] = 0;
+        ladder_finish_frame120(1); vn_io_tick(vn_clock, t, sizeof(t));
+        CHECK(up ? !strcmp(t, "VCFG: PS4 Pro - new mode failed here before: classic 2.36") : !t[0]);
+        g_is_neo = neo; g_ladder_memo_boot = memo; g_pro_res_cls = g_pro_cls = 0; g_title_upgraded = 1;
+    }
     /* back to 60 Hz: still classic, inert at 60 fps, FG when the game drops to 30 */
     ini(FGP_AUTO, 0, 60, 2); boot(); frame120(1, t, sizeof(t));
     CHECK(!g_canvas_mode && native60_blocks_fg() && !strcmp(t, "VCFG: already 60 fps - FG starts if it drops to 30"));

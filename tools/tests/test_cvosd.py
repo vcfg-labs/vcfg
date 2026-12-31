@@ -14,7 +14,7 @@ fg8_table.h, opt_status.h, canvas_live.h, c236tier.h, and overlay/vov.c on the h
      ("canvas mode") while keeping 2.36 (canvas_mode=0) unchanged; cfg_apply_live + want_fg
      stops and resumes canvas generation in the same session.
   5. Static source checks: both submit paths wired, canvas_live.h untouched, shaders untouched except warp8 / warp8g,
-     which are proven equal to their b903226 version when mid1080 is not used.
+     which are proven equal to their 9dfb76f4 version when mid1080 is not used.
 """
 import hashlib
 import json
@@ -24,6 +24,8 @@ import re
 import shutil
 import subprocess
 import sys
+
+import host_cc
 
 HERE = pathlib.Path(__file__).resolve().parent
 ROOT = pathlib.Path(os.environ.get("VCFG_TEST_ROOT", str(HERE.parents[1]))).resolve()
@@ -97,7 +99,7 @@ def run_c(name: str, code: str) -> str:
 def build_runtime_harness() -> str:
     cfg_struct = MAIN_C[MAIN_C.index("typedef struct {\n    int framegen;"):MAIN_C.index("} fg_config_t;") + len("} fg_config_t;")]
     fn_vov_ready = "\n".join(extract_func(MAIN_C, f) for f in (
-        "static int osd_alone(void)", "static int fg_next_start(void)", "static int menu_gv_canvas(void)", "static void *menu_memory(size_t sz, size_t align, long *phys)\n{", "static int vov_ready(void)"))
+        "static int osd_alone(void)", "static int fg_next_start(void)", "static int menu_gv_canvas(void)", "static void *menu_memory(size_t sz, size_t align, long *phys)\n{", "static void *vov_dm(size_t sz, size_t keep)", "static int vov_ready(void)"))
     fn_overlay_label = extract_func(MAIN_C, "static const char *overlay_label(int ov)")
     fn_vov_row = extract_func(MAIN_C, "static void vov_row(VovMenu *m,")
     fn_cv_osd_want = extract_func(MAIN_C, "static int cv_osd_want(void)")
@@ -108,7 +110,8 @@ def build_runtime_harness() -> str:
     fn_cv_splice_multi = extract_func(MAIN_C, "static uint32_t cv_osd_splice_canvas_dcb_multi(")
     fn_cv_splice = extract_func(MAIN_C, "static uint32_t cv_osd_splice_canvas_dcb(")
     co = MAIN_C.index("static uint32_t g_co_tag[4]")   # its places
-    fn_cv_native = MAIN_C[co:MAIN_C.index("static uint32_t build_dcb_canvas_osd(", co)] + extract_func(MAIN_C, "static uint32_t build_dcb_canvas_osd(")
+    live = (SRC / "canvas_live.h").read_text(encoding="utf-8")
+    fn_cv_native = extract_func(live, "static int canvas_slot_open(uint32_t slot)") + "\n" + MAIN_C[co:MAIN_C.index("static uint32_t build_dcb_canvas_osd(", co)] + extract_func(MAIN_C, "static uint32_t build_dcb_canvas_osd(")
     fn_cfg_slim = extract_func(MAIN_C, "static void cfg_slim(fg_config_t *c)")
     keep = (SRC / "pad_keep.h").read_text(encoding="utf-8")
     fn_pad_keep = keep[keep.index("#define PAD_ALIVE_US"):keep.index("/* end pad keep core */")]
@@ -273,6 +276,11 @@ static fg_config_t g_cfg, g_menu_edit;
 
 static volatile uint32_t cv_pending_seq = 0;
 static uint32_t cv_pending_slot = 0;
+static uint32_t cv_next_seq = 0, cv_next_slot = 0;   /* two_canvas: the one behind it */
+static int cv_two_on = 0;
+static volatile uint32_t cv_label_mem[2], *cv_label = cv_label_mem, *cv_next_label = cv_label_mem + 1;
+static int cv_next_open(void) { return cv_next_seq && *cv_next_label != cv_next_seq; }
+static uint32_t cv_dcb_end = CV_DCB_END;
 static uint32_t cv_last_dfmt = 10u;
 static uint32_t cv_gov_pend_cold = 0u, cv_keep_only = 0u;   /* cv_keep_only: FREE60, no generated frame in front of this one */
 static int g_cv_720 = 0;
@@ -404,6 +412,7 @@ static void reset_pad_state(void)
     g_pad_last_ts = 0; g_pad_last_raw = 0; g_pad_prev_nav = 0;
     g_vov_state = 0; g_vov_req = 0; g_flex_calls = 0; g_dm_calls = 0;
     g_flex_fail = 0; g_dm_fail = 0; g_log_n = 0; g_log_buf[0] = 0;
+    g_menu_va = NULL; g_menu_sz = 0;
     g_now_us = 1000000ull;
 }
 
@@ -520,6 +529,22 @@ int main(void)
     CHECK(vov_ready() == 1 && g_vov_state == 1 && g_flex_calls == 1);
     g_dm_fail = 0; g_canvas_mode = 1;
     g_valve_flex_work = 0;
+
+    /* 1e2b: little FlexibleMemory is left to the game: its thread stacks come from there (Horizon Zero Dawn, "BinkStartAsyncThread failed"). DirectMemory first,
+     *       two bitmaps with 8 MB kept, one with 2 MB kept when FlexibleMemory is as good as gone; the game's last only when there is nothing else */
+    for (int canvas = 0; canvas < 2; canvas++) {
+        reset_pad_state(); g_canvas_mode = canvas; g_flex_av = 0; g_dm_av = 0x3980000u;
+        CHECK(vov_ready() == 1 && g_flex_calls == 0 && g_dm_calls == 1 && g_menu_va && g_menu_sz == ((2u * VOV_BUF_SZ + 0xFFFFu) & ~(size_t)0xFFFFu) && g_dm_no_flex == 0);
+        reset_pad_state(); g_canvas_mode = canvas; g_dm_av = 0x408000u;                       /* 4 MB: in play */
+        CHECK(vov_ready() == 1 && g_flex_calls == 0 && g_dm_calls == 1 && g_menu_sz == ((VOV_BUF_SZ + 0xFFFFu) & ~(size_t)0xFFFFu));
+        reset_pad_state(); g_canvas_mode = canvas; g_flex_av = 0x400000u;                     /* 4 MB of FlexibleMemory: the 8 MB rule holds, and there is no such block */
+        CHECK(vov_ready() == 1 && g_flex_calls == 1 && g_dm_calls == 0 && !g_menu_va);
+        reset_pad_state(); g_canvas_mode = canvas; g_flex_av = 0; g_dm_av = 0x100000u;        /* nothing anywhere: as before */
+        CHECK(vov_ready() == 1 && g_flex_calls == 1 && g_dm_calls == 0 && !g_menu_va);
+        reset_pad_state(); g_canvas_mode = canvas; g_flex_av = 0x600000u + 0x100000u; g_dm_av = 0x3980000u;   /* room for two bitmaps, not for ten */
+        CHECK(vov_ready() == 1 && g_flex_calls == 1 && g_dm_calls == 0);
+    }
+    g_flex_av = 0x4000000u; g_dm_av = 0x1000000u; g_canvas_mode = 1;
 
     /* 1e3: let go too early. The first short press is only in the log (a game may use the buttons itself), a second one within 10 s says
      *      how the menu is opened, once; both down in passing is nothing, nor is a menu that was held open and closed */
@@ -738,6 +763,22 @@ int main(void)
     uint32_t *tb_alt = (uint32_t *)(slotb_alt + SLOT_TB2_OFF);
     CHECK((tb_alt[139] >> 24) == 2u);
     CHECK(((tb_alt[9] >> 20) & 63u) == 9u);
+    /* two_canvas: a second canvas behind it, its place is passed over as well */
+    cv_next_seq = 400u; cv_next_slot = (slot + 1u) & 3u; memset(g_co_tag, 0, sizeof(g_co_tag));
+    CHECK(build_dcb_canvas_osd(&out_m, B_VA, 1920u, 1080u, 1920u, 10u, 1920u * 1088u * 4u, slot, 401u, nop64) > 64u);
+    CHECK(out_m == (uint32_t *)(g_gpu + DCB8_OFF + ((slot + 2u) & 3u) * DCB8_SZ));
+    /* FG off, both through and left for good: their places are free again; the older one alone through: only its own */
+    static const struct { int older, newer; uint32_t place; } gone[3] = { { 0, 0, 2u }, { 1, 0, 0u }, { 1, 1, 0u } };
+    for (int i = 0; i < 3; i++) {
+        cv_two_on = 1; cv_label_mem[0] = gone[i].older ? cv_pending_seq : 0u; cv_label_mem[1] = gone[i].newer ? cv_next_seq : 0u; memset(g_co_tag, 0, sizeof(g_co_tag));
+        CHECK(build_dcb_canvas_osd(&out_m, B_VA, 1920u, 1080u, 1920u, 10u, 1920u * 1088u * 4u, slot, 401u, nop64) > 64u);
+        CHECK(out_m == (uint32_t *)(g_gpu + DCB8_OFF + ((slot + gone[i].place) & 3u) * DCB8_SZ));
+        memset(g_co_tag, 0, sizeof(g_co_tag));
+        CHECK(build_dcb_canvas_osd(&out_m, B_VA, 1920u, 1080u, 1920u, 10u, 1920u * 1088u * 4u, slot + 1u, 402u, nop64) > 64u);
+        CHECK(out_m == (uint32_t *)(g_gpu + DCB8_OFF + ((slot + (gone[i].newer ? 1u : 2u)) & 3u) * DCB8_SZ));
+    }
+    cv_two_on = 0;
+    cv_next_seq = 0; memset(g_co_tag, 0, sizeof(g_co_tag));
     cv_pending_seq = 0; g_t_dfmt = 10u;
 
     /* 3c: FG off / hibernation (no g_work) with tail64 -> still draws cur-only overlay, slotb+0x900 preserved */
@@ -823,7 +864,7 @@ int main(void)
         char det[64];
         CHECK(opt_row_detail(det, sizeof(det), inert_rows[i], r) != 0);
         CHECK(strlen(det) <= 38u);
-        if (inert_rows[i] == OPT_ROW_MODE) CHECK(strcmp(det, "MODE: canvas mode") == 0);
+        if (inert_rows[i] == OPT_ROW_MODE) CHECK(strcmp(det, "CLASSIC MODE: canvas mode") == 0);
     }
     /* Classic 2.36 (canvas_mode == 0): rows behave as before */
     g_canvas_mode = 0;
@@ -853,7 +894,7 @@ WARP_BLOCK_SHA = {
 
 
 def git_show(path: str) -> str:
-    r = subprocess.run(["git", "-C", str(ROOT), "show", f"b903226:{path}"], capture_output=True, check=True)
+    r = subprocess.run(["git", "-C", str(ROOT), "show", f"9dfb76f4:{path}"], capture_output=True, check=True)
     return r.stdout.decode("utf-8").replace("\r\n", "\n")
 
 
@@ -886,11 +927,11 @@ def optimized_ir(name: str, ir: str) -> str:
 
 
 def check_warp_baseline() -> None:
-    """warp8 / warp8g with mid1080 not used are the b903226 shaders.
+    """warp8 / warp8g with mid1080 not used are the 9dfb76f4 shaders.
 
     Outside mid1080 every table gives T#out the W and H of T#cur (checked on the source first), and the shader reads only
     W-1 and H-1 of that dword. Reading them from T#out again must make the optimiser drop the whole mid1080 mapping and
-    leave the b903226 shader, instruction for instruction. warp8g also rebuilds the store coordinate from the lane number:
+    leave the 9dfb76f4 shader, instruction for instruction. warp8g also rebuilds the store coordinate from the lane number:
     the dispatch is 64 x 1 x 1 threads in one wave64, so the lane is the thread id."""
     flow = extract_func(MAIN_C, "static uint32_t build_dcb_flow8(")
     assert "fill_table8_wh(tb, P, C, M1, g_bw, g_bh, pitch, tidx," in flow
@@ -928,23 +969,23 @@ def check_warp_baseline() -> None:
         for a, b in swaps:
             assert ir.count(a) == 1, f"{name}: {a.strip()}"
             ir = ir.replace(a, b)
-        assert optimized_ir(f"{name}_same_size", ir) == base, f"{name}: not the b903226 shader when mid1080 is not used"
+        assert optimized_ir(f"{name}_same_size", ir) == base, f"{name}: not the 9dfb76f4 shader when mid1080 is not used"
 
-    # feat120 UPS: ups4 (the upscaler) is a new shader and is taken out first; all others must be the ones of b903226
-    text = re.sub(r"#define UPS4_RSRC1 .*?\n\};\n\n?", "", (SRC / "shaders.h").read_text(encoding="utf-8").replace("\r\n", "\n"), flags=re.S)
+    # feat120 UPS: ups4 (the upscaler), rin8 / rout8 (scene_rect.h) and sqv8 (velfind.h) are new shaders and are taken out first; all others must be the ones of 9dfb76f4
+    text = re.sub(r"#define (?:UPS4|RIN8|ROUT8|SQV8)_RSRC1 .*?\n\};\n\n?", "", (SRC / "shaders.h").read_text(encoding="utf-8").replace("\r\n", "\n"), flags=re.S)
     cur = shader_blocks(text)
     was = shader_blocks(git_show("classic/source/shaders.h"))
     assert cur.keys() == was.keys()
     diff = {k for k in cur if cur[k] != was[k]}
     # #35 fade_hi: me1 and me1c read a new flag bit; with it off they keep the old thresholds
-    assert diff <= set(WARP_BLOCK_SHA) | {"me1", "me1c", "osd8"}, f"shaders.h: other shaders changed vs b903226: {diff}"
+    assert diff <= set(WARP_BLOCK_SHA) | {"me1", "me1c", "osd8"}, f"shaders.h: other shaders changed vs 9dfb76f4: {diff}"
     print("5a warp_baseline: OK")
 
 
 def find_llc() -> "str | None":
-    """llc 22.1.8, the one shaders.h is generated with (VCFG_LLC, PATH or the LLVM 22 package); another version makes
+    """llc 22.1.8, the one shaders.h is generated with (VCFG_LLC, config.json, PATH or the LLVM 22 package); another version makes
     other code for the same .ll, so it cannot check the header."""
-    for llc in (os.environ.get("VCFG_LLC"), shutil.which("llc"), shutil.which("llc-22"), "/usr/lib/llvm-22/bin/llc"):
+    for llc in (os.environ.get("VCFG_LLC"), host_cc.llvm("llc"), shutil.which("llc"), "/usr/lib/llvm-22/bin/llc"):
         if llc and pathlib.Path(llc).exists():
             ver = subprocess.run([llc, "--version"], capture_output=True, text=True).stdout
             if re.search(r"LLVM version 22\.1\.8\b", ver):
@@ -961,7 +1002,7 @@ def check_warp_blocks() -> None:
     print("5b warp_blocks pinned: OK")
     llc = find_llc()
     if not llc:
-        print("5c warp_blocks rebuild: NOT RUN (no llc 22.1.8 here)")
+        print("SKIPPED: shaders.h against what llc makes of warp8.ll and warp8g.ll, needs llc 22.1.8 (VCFG_LLC, or llc_gfx700 in config.json)")
         return
     ll_dir = OUT / "warp_ll"
     shutil.rmtree(ll_dir, ignore_errors=True)
@@ -984,30 +1025,31 @@ def check_static_invariants() -> None:
     assert MAIN_C.count("build_dcb_canvas_osd(") >= 3, "expected def + 2 submit call sites for build_dcb_canvas_osd"
     assert "if (cv_built && rc != 0) canvas_submit_error(rc == (int32_t)0x80290012 ? 0 : rc);" in MAIN_C   # 0 since 23.12: refused by a full flip queue, never sent
     assert "if (cv_built && s_rc != 0) canvas_submit_error(s_rc);" in MAIN_C
-    assert "if (cv_built && second_flip && (s_rc != 0 || !canvas_wait_screen(slot, vf)))" in MAIN_C   # FREE60: a frame without a generated one waits for nothing
+    assert "if (cv_built && !gpu_flip && second_flip && (s_rc != 0 || !canvas_wait_screen(slot, vf)))" in MAIN_C   # FREE60: a frame without a generated one waits for nothing
     assert "if (!g_canvas_mode || cv_built)" in MAIN_C
     assert "int dm_try = !is_cusa06782() && !g_canvas_mode;" in MAIN_C
     assert "if (g_canvas_mode && __atomic_exchange_n(&g_vov_req, 0, __ATOMIC_ACQ_REL))" in MAIN_C
-    # No shaders modified relative to commit b903226 (when present in git), except warp8 / warp8g, which mid1080 changed
-    # (2bc964e3): check_warp_baseline proves those two equal b903226 when T#out has the size of T#cur. shot_live.h left
+    # No shaders modified relative to commit 9dfb76f4 (when present in git), except warp8 / warp8g, which mid1080 changed
+    # (2bc964e3): check_warp_baseline proves those two equal 9dfb76f4 when T#out has the size of T#cur. shot_live.h left
     # the list when the shot capture learned the Neo alt_tile footprint; canvas_live.h is checked by its epilogue
     # layout below (gvtrust changed the vector check in canvas_harvest, not the list builder)
-    chk = subprocess.run(["git", "-C", str(ROOT), "cat-file", "-e", "b903226^{commit}"], capture_output=True)
+    chk = subprocess.run(["git", "-C", str(ROOT), "cat-file", "-e", "9dfb76f4^{commit}"], capture_output=True)
     if chk.returncode == 0:
         d = subprocess.run(
-            ["git", "-C", str(ROOT), "diff", "--name-only", "b903226", "--",
+            ["git", "-C", str(ROOT), "diff", "--name-only", "9dfb76f4", "--",
              "classic/shaders", "classic/source/shaders.h", "classic/gen_shaders.py"],
             capture_output=True, text=True, check=True,
         ).stdout.split()
         # beta21 #35: me1 / me1c gain the fade_hi branch (consts.flags bit 13, test_me1_fade_hi); the bit is clear unless
-        # the option sets it, so their output is b903226's by default
+        # the option sets it, so their output is 9dfb76f4's by default
         # feat120 UPS: ups4.ll is a new shader of its own stage (flag upscale); no classic pass uses it
         assert set(d) <= {"classic/shaders/ups4.ll", "classic/shaders/warp8.ll", "classic/shaders/warp8g.ll", "classic/source/shaders.h",
-                          "classic/shaders/me1.ll", "classic/shaders/me1c.ll", "classic/shaders/osd8.ll"}, \
-            f"unexpected shader diff vs b903226: {d}"
+                          "classic/shaders/me1.ll", "classic/shaders/me1c.ll", "classic/shaders/osd8.ll",
+                          "classic/shaders/rin8.ll", "classic/shaders/rout8.ll", "classic/shaders/sqv8.ll"}, \
+            f"unexpected shader diff vs 9dfb76f4: {d}"
         check_warp_baseline()
     else:
-        print("5a warp_baseline: NOT RUN (commit b903226 is not in this clone)")
+        print("SKIPPED: warp8 / warp8g and the other shaders against 9dfb76f4, needs the whole git history (git fetch --unshallow)")
     check_warp_blocks()
     # Verify canvas_live.h epilogue layout still matches CV_OSD_EPI_DW (6 + 7 + 7 + 64 = 84 dwords)
     live_h = (SRC / "canvas_live.h").read_text(encoding="utf-8")

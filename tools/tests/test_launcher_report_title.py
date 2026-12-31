@@ -30,7 +30,7 @@ def between(src: str, a: str, b: str) -> str:
 def check_sources() -> None:
     up = between(MAIN, "if (a->net_telemetry && a->telemetry_host[0]) {", "net_send_report(")
     assert "newest_trace_title(" not in up, "the title is chosen once, at the top of do_report"
-    rep = between(MAIN, "static void do_report(App *a)", "\n}\n")
+    rep = between(MAIN, "static int report_build(App *a, Buf *out, char tid[16])", "\n}\n") + between(MAIN, "static void do_report(App *a)", "\n}\n")
     i_list = rep.find("list_traces(tf, 128, &terr)")
     i_new = rep.find("newest_trace_title(tf, nt, last, sizeof(last))")
     i_tid = rep.find("report_title(sel, sel_mt, last, last_mt, (int64_t)now)")
@@ -45,8 +45,7 @@ C_MAIN = r"""
 #include <stdio.h>
 #include <string.h>
 #include <stdint.h>
-#include <sys/stat.h>
-#include <sys/types.h>
+#include "host_ps4_stat.h"
 #define CHECK(x) do { if (!(x)) { printf("FAILED line %d: %s\n", __LINE__, #x); return 1; } } while (0)
 %TYPE%
 %FN%
@@ -100,7 +99,8 @@ def run_c() -> None:
         print("test_launcher_report_title: no host C compiler, function check skipped")
         return
     typ = between(MAIN, "typedef struct { char id[12]; int prev; } TraceFile;", "\n") + "\n"
-    fn = between(MAIN, "static int64_t title_start_mtime(", "\n// Last non-empty line of a text buffer") + "\n"
+    fn = between(MAIN, "static int file_stat(", "static int g_write_failed;")
+    fn += between(MAIN, "static int64_t title_start_mtime(", "\n// Last non-empty line of a text buffer") + "\n"
     with tempfile.TemporaryDirectory() as d:
         dp = pathlib.Path(d)
         cfg = dp / "bb_probe"
@@ -112,7 +112,7 @@ def run_c() -> None:
         # Windows clang mark strcpy/sscanf deprecated, an error under -Werror
         win = ["-D_CRT_SECURE_NO_WARNINGS"] if sys.platform == "win32" else []
         subprocess.run([cc, "-std=c11", "-Wall", "-Wextra", "-Werror", "-fsanitize=address,undefined", *win,
-                        f'-DCFGDIR="{cfg.as_posix()}"', "-o", str(exe), str(src)], check=True)
+                        f'-DCFGDIR="{cfg.as_posix()}"', "-I", str(pathlib.Path(__file__).resolve().parent), "-o", str(exe), str(src)], check=True)
         env = san_env(cc)
 
         def expect(*args: str) -> None:

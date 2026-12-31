@@ -98,6 +98,7 @@ static int tail_on(void) { return 0; } static uint64_t tail_find(size_t one) { (
 static void np_logf(const char *f, ...) { (void)f; }
 static int vcfg_in_family(const char *a, const char *b) { (void)a; (void)b; return 0; }
 static int np_720_flag(void) { return 1; }                 /* np720 is a beta default */
+static int cv_720_can(void) { return 1; }
 static int np_scan_refused(void) { return scan_refused_v; }
 static int np_scan_claim(uint64_t end) { (void)end; return 1; }
 static void canvas_np_c236(const NpPlan *pl, uint64_t va, uint64_t size) { (void)pl; (void)va; (void)size; }
@@ -110,6 +111,8 @@ static struct { int src, own, physhm_after, tried; } g_sfp;
 static int slow_v; static uint32_t g_mem_struck;
 static int sfp_slow_asked(void) { return slow_v; }
 static int low_v; static int own_marked(void) { return low_v; }
+static uint64_t xl_pool_spare(size_t flex) { (void)flex; return 0; }   /* x3_least.h, off: test_x3_least.py */
+#define xl_pool_taken(in) ((void)(in), 1)
 static int sfp_ok_read(void) { return sf_pass_v; }
 static size_t sfp_avail(void) { return (size_t)96 << 20; }
 /* one-directory file system: the memo, the strike and "the creator is installed" */

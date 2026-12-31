@@ -95,7 +95,7 @@ static void flip(uint32_t index)
 
 
 FRAME120 = "\n".join(fn(M, s) for s in (
-    "static int read_mode_raw(void)", "static int uncap_flip(void)", "static int32_t hfr_desired_flip_rate(void)\n{", "static void io_start(void)", "static void mon_start(void)", "static void menu_start(void)",
+    "static int read_mode_raw(void)", "static int uncap_flip(void)", "static int32_t lock_flip_rate(void)\n{", "static int32_t native_flip_rate(void)\n{", "static int32_t hfr_desired_flip_rate(void)\n{", "static void io_start(void)", "static void mon_start(void)", "static void menu_start(void)",
     "static void ladder_enter_scan_only(void)", "static void ladder_safe_refuse_scan_only(void)",
     "static void vout_fg_ctx_init(uint32_t handle, int from_vout)"))
 PAD_START = fn(M, "static void pad_poll_start(void)\n{")
@@ -169,10 +169,13 @@ static int g_ss_miss_new, g_ngame = 2, g_game_idx_hi = 2, g_auto_np_waiting, g_a
 static int g_opt_phase, g_opt_early, g_opt_marker, g_tile_override, g_tile_sweep, g_is_neo, g_scan_only;
 static volatile int g_late60_active, g_mem_hibernating;
 static int32_t g_game_flip_rate = 1;
+static int g_lock_rate, g_lock_rate_set;
+static int player_lock(void) { return 60; }
 static int g_blind;                       /* the game's lists end without a flip packet the plugin knows */
 static uint32_t g_pitch = 1920u;
 static struct { uint32_t format, tilingMode; } g_attr = { 0x80002200u, 0u };
 static uint64_t g_buf[16];
+static uint16_t g_buf_pitch[16];
 static const char *g_refuse;               /* what frame 120's checks say about frame generation, NULL: it runs */
 static void init_title_id(void) {}
 static int parse_ini_file(const char *p, fg_config_t *c, void *h) { (void)h; if (!strstr(p, "config-")) return 0; *c = g_file; return 1; }
@@ -211,6 +214,7 @@ static void canvas_lite_drop(void) {}
 static void canvas_close(void) {}
 static void safe_refuse(const char *why) { snprintf(g_inert_reason, sizeof(g_inert_reason), "INERT: SAFE %s", why); }
 /* the outcomes of the real one; its ways to them are test_auto_canvas.py's and test_late60.py's */
+static void spare_busy(int on) { (void)on; }
 static void safe_try_activate(uint32_t handle)
 {
     (void)handle;
@@ -509,7 +513,7 @@ def program(case: int, dev: int) -> str:
            "static uint32_t g_pro_wd_last_seq, g_pro_wd_last_slot, g_pro_wd_pend_seq, g_pro_wd_pend_slot;\n" + draw
     step = ("static int g_adapt_oom_fg_off;\n#include \"fg_state.h\"\n" + between("static volatile uint32_t g_fgs_why = 0", "// 1 the first time") + fn(M, "static int fgs_pass_first(uint32_t why, int vout)") +
             fn(M, "static void fgs_pass(uint32_t why, int vout, const char *what)") + fn(M, "static inline __attribute__((unused)) int adapt_fg_forced_off(void)") +
-            between("static int g_post_ok = 0;", "static int cv_osd_pipeline_ok(void)") + fn(M, "static void gpu_init_step(uint32_t handle)"))
+            between("static int g_post_ok = 0;", "static int cv_osd_pipeline_ok(void)") + fn(M, "static int flip_idx_ok(uint32_t i)") + fn(M, "static void gpu_init_step(uint32_t handle)"))
     return (f"#define VCFG_DEV_REMOTE {dev}\n#define CASE {case}\n" + h + STUBS_A + STUBS_B + draw + "\n" + step + "\n"
             + "static void pad_poll_start(void);\n" + FRAME120 + "\n" + PAD_START + "\n" + UPS + "\n" + flip_hook() + MAIN)
 

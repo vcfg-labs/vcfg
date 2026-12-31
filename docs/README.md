@@ -1,5 +1,6 @@
 # Documentation — VCFG v2.36
 
+- [Common questions](FAQ.md) ([по-русски](FAQ_RU.md))
 - [Compatibility table for players](COMPATIBILITY_PLAYERS.md)
 - [Current compatibility audit and known issues](COMPATIBILITY.md)
 - [v2.35 compatibility audit (historical)](COMPATIBILITY_v2.35.md)

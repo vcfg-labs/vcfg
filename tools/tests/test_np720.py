@@ -67,7 +67,7 @@ class TestNp720(unittest.TestCase):
         self.assertIn("in.have_reserve = g_pre_mem && g_pre_size >= CV_720_SURFACE;", blk)
         self.assertIn("if (form != NP_FIT_NONE) g_cv_720 = 1;", blk)
         # beta21 res_plan runs the same rung when the canvas_720 flag is off (mem gate, strikes on a crash)
-        self.assertIn("int rp720 = !np_720_flag() && mem_on(MEM_RES_PLAN);", ch)
+        self.assertIn("int rp720 = !np_720_flag() && mem_on(MEM_RES_PLAN) && cv_720_can();", ch)
         self.assertEqual(blk.count("np_fit(pl, &in)"), 1, "one retry")
         self.assertIn("NETPOOL 720 rung at frame %u", blk)
         self.assertIn("dm_big 0x%llx dm_64k 0x%llx", blk)

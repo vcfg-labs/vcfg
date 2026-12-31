@@ -144,12 +144,15 @@ static pm4_frame_t g_scan;
 static char fs_name[FS_N][96], fs_data[FS_N][600];
 static int fs_used[FS_N], fs_reads = 0, fs_writes = 0, fs_unlinks = 0;
 static int fs_find(const char *p) { for (int i = 0; i < FS_N; i++) if (fs_used[i] && !strcmp(fs_name[i], p)) return i; return -1; }
+static int fs_raw = 0;
 static void fs_put(const char *p, const char *t)
 {
     int i = fs_find(p);
     for (int k = 0; i < 0 && k < FS_N; k++) if (!fs_used[k]) i = k;
     ASSERT(i >= 0 && strlen(t) < sizeof(fs_data[0]));
     fs_used[i] = 1; strcpy(fs_name[i], p); strcpy(fs_data[i], t);
+    /* a record of this plugin and search, as gvc_store ends it; fs_raw: the text as it is */
+    if (!fs_raw && !strncmp(t, "gvcache 2\n", 10) && !strstr(t, "\nsearch ")) memcpy(fs_data[i] + strlen(t), "search dev 5\n", 14u);
 }
 static const char *fs_get(const char *p) { int i = fs_find(p); return i < 0 ? 0 : fs_data[i]; }
 static void fs_reset(void) { memset(fs_used, 0, sizeof(fs_used)); fs_reads = fs_writes = fs_unlinks = 0; }
@@ -290,6 +293,7 @@ static void scan_cusa13323(int include_main)
 
 /* kind: 1 = good (sv <= 0.75 s0), 0 = no evidence (still), -1 = bad (sv > 0.75 s0) */
 static uint32_t g_t60;   /* frames built with t[60] == 1 (real B copied to mid) */
+static uint64_t uv_here(void) { return AV_MAIN; }
 static void run_frame(int kind, float reset)
 {
     sim_now += 33333u;
@@ -303,9 +307,15 @@ static void run_frame(int kind, float reset)
     t[CV_COUNT + 1u] = t[CV_WAIT_PASS] + 10u;
     float *st = (float *)(g_work + CV_GMV_STATS_OFFSET);
     for (unsigned j = 0; j < 64u; j++) {
-        if (kind > 0) { st[4 * j] = 0.02f; st[4 * j + 1] = 0.10f; st[4 * j + 2] = 2.0f; st[4 * j + 3] = 0.5f; }
+        if (kind == 3) {   /* rain: neither the vectors nor the own flow make the difference smaller */
+            st[4 * j] = 0.10f; st[4 * j + 1] = 0.10f; st[4 * j + 2] = 2.0f; st[4 * j + 3] = 0.5f; st[512 + 4 * j] = 0.09f;
+            st[256 + 4 * j + 2] = .5f + .0001f * (float)j; st[256 + 4 * j + 3] = .5f;
+        } else if (kind == 2) {   /* the picture moves, the vectors stand still: leaves, water */
+            st[4 * j] = 0.10f; st[4 * j + 1] = 0.10f; st[4 * j + 2] = 0.1f; st[4 * j + 3] = 0.5f;
+            st[256 + 4 * j] = 3.f; st[256 + 4 * j + 1] = 0.f; st[256 + 4 * j + 2] = .5f + .0001f * (float)j; st[256 + 4 * j + 3] = .5f; st[512 + 4 * j] = 0.02f;
+        } else if (kind > 0) { st[4 * j] = 0.02f; st[4 * j + 1] = 0.10f; st[4 * j + 2] = 2.0f; st[4 * j + 3] = 0.5f; }
         else if (kind == 0) { st[4 * j] = 0.0f; st[4 * j + 1] = 0.0f; st[4 * j + 2] = 0.1f; st[4 * j + 3] = 0.5f; }
-        else { st[4 * j] = 0.10f; st[4 * j + 1] = 0.10f; st[4 * j + 2] = 2.0f; st[4 * j + 3] = 0.5f; }
+        else { st[4 * j] = 0.10f; st[4 * j + 1] = 0.10f; st[4 * j + 2] = 2.0f; st[4 * j + 3] = 0.5f; st[512 + 4 * j] = 0.02f; }   /* the own flow explains it */
     }
     *(float *)(g_work + CV_RESET_OFFSET) = reset;
     *cv_label = seq;
@@ -578,6 +588,43 @@ int main(void)
     run_frames(15, -1);
     ASSERT(!V.ok && !fs_get(FCACHE) && fs_unlinks == 1);
     ASSERT(seen("dropped (not picked again for 60 s)"));
+    /* 4b: the picture moves where the vectors do not: 15 frames end the trial of a stored address, not that of a stored integer target, whose address is
+       known by its pass (velfind.h): that one waits in the shadow (test_veltrust.py) */
+    for (int uv = 0; uv < 2; uv++) {
+        fs_reset(); fs_put(FCACHE, CACHE_F1); reset_session("02.19", 0); io_tick();
+        ASSERT(V.ok && V.seeded == 2);
+        if (uv) { V.addr = UV_NAME(3u, 4u); GC.v.addr = V.addr; g_uv_now = uv_here; }
+        int n = 0;
+        for (; n < 400 && V.ok; n++) run_frame(2, 0.f);
+        printf("4b %s: dropped after %d frames\n", uv ? "integer target" : "stored address", n);
+        ASSERT(uv ? V.ok && n == 400 : n >= 14 && n <= 18);
+        ASSERT(!uv || (GC.v.ok && GC.fails == 1u));
+        g_uv_now = NULL;
+    }
+    /* 4c: rain in every frame: no word against a target that goes by its name; one at an address fails as ever */
+    for (int uv = 0; uv < 2; uv++) {
+        fs_reset(); fs_put(FCACHE, CACHE_F1); reset_session("02.19", 0); io_tick();
+        if (uv) { V.addr = UV_NAME(3u, 4u); GC.v.addr = V.addr; g_uv_now = uv_here; }
+        int n = 0;
+        for (; n < 60 && V.ok; n++) run_frame(3, 0.f);
+        ASSERT(uv ? V.ok && n == 60 : n >= 14 && n <= 18);
+        g_uv_now = NULL;
+    }
+    /* 4d: the fit names the decode (gvfit_backs): 43 good and 31 failed checks do not end it, but 30 failed ones do, and more
+       failed than good ones. Without the fit 15 in a row end it, or 30 against fewer than 90 good ones */
+    for (int bk = 0; bk < 2; bk++) for (int how = 0; how < 3; how++) {
+        fs_reset(); fs_put(FCACHE, CACHE_F1); reset_session("02.19", 0); io_tick(); ASSERT(V.ok);
+        g_gvf_bk = bk ? 1u : 0u; g_gvf_bk_gen = V.gen;
+        const uint32_t gen = V.gen; int n = 0;
+        if (how == 0) for (; n < 74 && V.ok; n++) run_frame(n % 12 < 7 ? 1 : -1, 0.f);
+        else if (how == 1) for (; n < 200 && V.ok; n++) run_frame(-1, 0.f);
+        else for (; n < 200 && V.ok; n++) run_frame(n % 5 < 2 ? 1 : -1, 0.f);
+        printf("4d %s, %s: %d frames\n", bk ? "the fit names it" : "without the fit", how == 0 ? "7 good of 12" : how == 1 ? "all failed" : "2 good of 5", n);
+        if (how == 0) ASSERT(bk ? V.ok && V.gen == gen : !V.ok || gv_mvfg_trusted(V.gen) == 0);
+        if (how == 1) ASSERT(!V.ok && (bk ? n >= 28 && n <= 48 : n <= 16));
+        if (how == 2) ASSERT(!V.ok);
+        g_gvf_bk = 0; g_gvf_bk_gen = 0xffffffffu;
+    }
     printf("4 pre-identification (< 30 good) and gvcache fails 1: fast reject on first 15-bad check preserved\n");
 
     /* =========================================================================
