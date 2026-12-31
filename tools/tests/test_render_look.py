@@ -234,6 +234,73 @@ static void c_depth(void)
         CHECK(rm_scene_half(r[1][0], r[1][1], r[1][2]) == half, "the rule");
     }
 }
+/* a scene of 1920x1080 with helpers of half and quarter its size that take more depth tested draws: the scene is the size, not a helper
+   (the counter said 540P -> 1080P and 270P -> 1080P of a game that draws its scene at 1080P) */
+static void c_helpers(void)
+{
+    static pm4_frame_t f[2];
+    for (int k = 0; k < 2; k++) {
+        uint32_t w = 0, h = 0, z;
+        cur = cmd[0]; ncmd = 0;
+        bind(0x1500000000ull, 2048, 2048); depth(2048, 2048, 1); draws(900);
+        bind(0x1520000000ull, 1920, 1080); depth(1920, 1080, 1); draws(300);
+        bind(0x1530000000ull, 960, 540); depth(960, 540, 1); draws(k ? 400 : 500);
+        bind(0x1540000000ull, 480, 270); depth(480, 270, 1); draws(k ? 500 : 400);
+        f[k].mode = PM4_FULL; f[k].readable = look_readable; f[k].max_dwords = 1u << 24;
+        pm4_frame_begin(&f[k]); pm4_call_begin(&f[k]); pm4_walk_entry(&f[k], cmd[0], ncmd, 0); main_target_note(&f[k]);
+        z = gv_scene_target(&w, &h);
+        CHECK(w == 1920 && h / 8 == 1080 / 8 && z == 500, "helpers %d: scene %ux%u with %u depth tested draws", k, w, h, z);
+    }
+}
+/* scans cut short name only the targets before the cut (a helper of 960x540 first, the scene of 1920x1080 after it): a cut frame does not
+   replace the scene of a whole one, and before a whole one it may only make it larger. Then a PS4 Pro: a checkerboard 960x1080 is 1920x1080 */
+static uint32_t walk_note(int cut);
+static uint32_t cut_frame(int cut, uint32_t sw, uint32_t sh, uint32_t hw, uint32_t hh)   /* -> the scene, width << 16 | height */
+{
+    cur = cmd[0]; ncmd = 0;
+    bind(0x1500000000ull, 2048, 2048); depth(2048, 2048, 1); draws(900);
+    bind(0x1530000000ull, hw, hh); depth(hw, hh, 1); draws(400);
+    if (!cut) { bind(0x1520000000ull, sw, sh); depth(sw, sh, 1); draws(300); }
+    return walk_note(cut);
+}
+static uint32_t walk_note(int cut)   /* the frame in cmd[0], walked to its end or cut short -> the scene, width << 16 | height */
+{
+    static pm4_frame_t f;
+    uint32_t w = 0, h = 0;
+    f.mode = PM4_FULL; f.readable = look_readable; f.max_dwords = 1u << 24;
+    pm4_frame_begin(&f); pm4_call_begin(&f); pm4_walk_entry(&f, cmd[0], ncmd, 0);
+    if (cut) f.abort = PM4_ABORT_RESYNC;
+    main_target_note(&f); gv_scene_target(&w, &h);
+    return w << 16 | (h + 4u) / 8u * 8u;
+}
+static void c_cut(void)
+{
+    const uint32_t full = 1920u << 16 | 1080u, half = 960u << 16 | 544u, quarter = 480u << 16 | 272u;
+    uint32_t a, b, c;
+    g_main_zwhole = 0; g_main_zw = g_main_zh = 0;
+    a = cut_frame(0, 1920, 1080, 960, 540); b = cut_frame(1, 1920, 1080, 960, 540);
+    CHECK(a == full && b == full, "whole then cut: %ux%u, %ux%u", a >> 16, a & 0xFFFFu, b >> 16, b & 0xFFFFu);
+    g_main_zwhole = 0; g_main_zw = g_main_zh = 0;
+    a = cut_frame(1, 1920, 1080, 960, 540); b = cut_frame(0, 1920, 1080, 960, 540); c = cut_frame(1, 1920, 1080, 960, 540);
+    CHECK(a == half && b == full && c == full, "cut then whole: %ux%u, %ux%u, %ux%u", a >> 16, a & 0xFFFFu, b >> 16, b & 0xFFFFu, c >> 16, c & 0xFFFFu);
+    g_main_zwhole = 0; g_main_zw = g_main_zh = 0;
+    a = cut_frame(1, 1920, 1080, 480, 270); b = cut_frame(1, 1920, 1080, 960, 540); c = cut_frame(1, 1920, 1080, 480, 270);
+    CHECK(a == quarter && b == half && c == half, "cut, larger cut, smaller cut: %ux%u, %ux%u, %ux%u", a >> 16, a & 0xFFFFu, b >> 16, b & 0xFFFFu, c >> 16, c & 0xFFFFu);
+    g_main_zwhole = 0; g_main_zw = g_main_zh = 0; gv_half_wide = 1;
+    a = cut_frame(0, 960, 1080, 1440, 810);
+    gv_half_wide = 0; g_main_zwhole = 0; g_main_zw = g_main_zh = 0;
+    CHECK(a == (960u << 16 | 1080u), "checkerboard 960x1080 next to a 1440x810 helper: %ux%u", a >> 16, a & 0xFFFFu);
+    /* a menu walked to its end, then the game only in cut frames: twice the depth tested draws are another scene; its helpers alone are not */
+    uint32_t d, scene = 1600u << 16 | 904u;
+    g_main_zwhole = 0; g_main_zw = g_main_zh = 0; g_main_zdraws = 0;
+    cur = cmd[0]; ncmd = 0; bind(0x1520000000ull, 1920, 1080); depth(1920, 1080, 1); draws(20); a = walk_note(0);
+    cur = cmd[0]; ncmd = 0; bind(0x1500000000ull, 2048, 2048); depth(2048, 2048, 1); draws(900);
+    bind(0x1530000000ull, 960, 540); depth(960, 540, 1); draws(100); bind(0x1540000000ull, 1600, 900); depth(1600, 900, 1); draws(300);
+    b = walk_note(1); c = walk_note(1); d = cut_frame(1, 1600, 900, 960, 540);
+    g_main_zwhole = 0; g_main_zw = g_main_zh = 0; g_main_zdraws = 0;
+    CHECK(a == full && b == scene && c == scene && d == scene, "whole menu, cut scenes, cut helpers: %ux%u, %ux%u, %ux%u, %ux%u",
+          a >> 16, a & 0xFFFFu, b >> 16, b & 0xFFFFu, c >> 16, c & 0xFFFFu, d >> 16, d & 0xFFFFu);
+}
 /* upscale.h asks: does the game read its last picture again? Nobody scans, no render mode is on trial */
 static void c_own(void)
 {
@@ -315,7 +382,7 @@ static void d_threads(void)
 int main(int argc, char **argv)
 {
     g_talk = argc > 1; (void)argv;
-    a_case(); b_rest(); c_other(); c_depth(); c_own(); c_second(); d_threads();
+    a_case(); b_rest(); c_other(); c_depth(); c_helpers(); c_cut(); c_own(); c_second(); d_threads();
     printf("%d failures\n", bad);
     return bad != 0;
 }

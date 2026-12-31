@@ -178,7 +178,7 @@ static uint32_t g_scene_w, g_scene_h;   /* another target of the same frame */
 static int sr_size(uint32_t w, uint32_t h) { (void)w; (void)h; return 0; }   /* scene_rect.h: no rectangle */
 typedef struct { uint32_t w, h, draws, flags, zdraws; } pm4_rt_t;
 static uint32_t g_tz, g_sz;             /* depth tested draws of the two */
-typedef struct { pm4_rt_t rt[64]; uint32_t nrt, draws; } pm4_frame_t;
+typedef struct { pm4_rt_t rt[64]; uint32_t nrt, draws, abort; } pm4_frame_t;
 @TARGET@
 static int g_every = 1;                 /* seconds from scan to scan */
 static int g_noscan;
