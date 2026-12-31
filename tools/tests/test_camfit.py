@@ -129,6 +129,15 @@ int main(void)
     L[0].err = 3.0f; L[1].err = 5.0f; L[2].err = 0.4f; ASSERT(camfit_pick_lag(L) == 2);
     L[0].err = 2.0f; L[1].err = 0.4f; L[2].err = 1.0f; ASSERT(camfit_pick_lag(L) == -1);   /* 0.4 is not under 1/4 of 1.0 */
     L[0].err = 1.0f; L[1].err = 1.1f; L[2].err = 0.9f; ASSERT(camfit_pick_lag(L) == -1);   /* the same motion at every lag */
+    {   /* too few points for a verdict: one frame in four counts, so 45 checks are 180 such frames; with enough points, or a verdict, every one */
+        static camfit_judge_t few; uint32_t n = 0, c = 0;
+        few.lag[0].npts = 60u; few.lag[1].npts = 53u; few.lag[2].npts = CAMFIT_MIN_PTS - 1u;
+        for (int i = 0; i < 179; i++) c += (uint32_t)camfit_counts(&few, CAMFIT_UNDECIDED, &n);
+        ASSERT(c == 44u && camfit_counts(&few, CAMFIT_UNDECIDED, &n) == 1);
+        ASSERT(camfit_counts(&few, CAMFIT_REFUSED, &n) && camfit_counts(&few, CAMFIT_PROVEN, &n));
+        few.lag[2].npts = CAMFIT_MIN_PTS;
+        for (int i = 0; i < 10; i++) ASSERT(camfit_counts(&few, CAMFIT_UNDECIDED, &n) == 1);
+    }
     ASSERT(!camfit_trust(7u, 5u, 0u) && !camfit_trust(30u, 2u, 0u) && !camfit_trust(12u, 4u, 1u) && camfit_trust(8u, 3u, 0u));   /* the search ends */
     L[0].err = 0.4f; L[1].err = 0.1f; L[1].npts = CAMFIT_MIN_PTS - 50u; L[2].err = 5.0f; ASSERT(camfit_pick_lag(L) == 0);   /* lag 1 too few */
     L[2].npts = CAMFIT_MIN_PTS - 50u; ASSERT(camfit_pick_lag(L) == -1);   /* no other lag to compare with */

@@ -4712,7 +4712,7 @@ static uint32_t camfit_own_since(int have, uint32_t after, camfit_ownf_t out[CFO
 }
 // per candidate: its fit key (binding, fit_gen) and a judge from a small pool (least recently used among the open ones)
 #define CF_POOL 4u
-typedef struct { uint32_t key, gen, last_f, used, evals; int pool, final, proven, last, picked; uint32_t skiplog[CAMFIT_SKIP_N]; } cf_cand_t;   // evals: evaluations with a proven frame
+typedef struct { uint32_t key, gen, last_f, used, evals, few; int pool, final, proven, last, picked; uint32_t skiplog[CAMFIT_SKIP_N]; } cf_cand_t;   // evals: evaluations with a proven frame
 static cf_cand_t g_cfc[GVCAM_MAX_CAND];
 static camfit_judge_t g_cfj[CF_POOL];
 static int g_cfj_owner[CF_POOL] = { -1, -1, -1, -1 };
@@ -4865,7 +4865,7 @@ static int gvcam_fit_step(cam_trust_t *tr, uint32_t key, uint32_t gen, uint64_t 
             }
             continue;
         }
-        const int s = cam_trust_apply(tr, v);
+        const int s = camfit_counts(jd, v, &m->few) ? cam_trust_apply(tr, v) : 0;
         if (v > 0 && !counted) { counted = 1; m->evals++; }
         if (v > 0 && !tr->trusted && camfit_trust(tr->good, m->evals, tr->bad_total)) tr->trusted = 1u;
         if (s < 0 ? (step >= 0 || s < step) : (step == 0)) step = s;   // the most significant: -2, -1, then 1

@@ -142,6 +142,12 @@ const camfit_pair_t *camfit_judge_pair_of(const camfit_judge_t *jd, uint32_t f);
 #define CAMFIT_TRUST_GOOD  8u
 #define CAMFIT_TRUST_EVALS 3u
 int camfit_trust(uint32_t good, uint32_t evals, uint32_t bad_total);
+// does an undecided frame count among the checks that end a candidate (gvcam.h, 45 without a good one)? With CAMFIT_MIN_PTS points at some
+// lag, yes: there was something to say and it said nothing. With fewer nobody could have been judged: in fast turns the own flow has few cells
+// that hold, and the right matrix was thrown out and banned for it (CUSA05571, 53 points of 120). One in CAMFIT_FEW counts then, so that a
+// matrix that never gets points does not keep its place for ever
+#define CAMFIT_FEW 4u
+int camfit_counts(const camfit_judge_t *jd, int verdict, uint32_t *few);
 
 const char *camfit_verdict_name(int v);
 const char *camfit_skip_name(int why);

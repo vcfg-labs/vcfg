@@ -354,6 +354,13 @@ int camfit_trust(uint32_t good, uint32_t evals, uint32_t bad_total)
     return good >= CAMFIT_TRUST_GOOD && evals >= CAMFIT_TRUST_EVALS && !bad_total;
 }
 
+int camfit_counts(const camfit_judge_t *jd, int verdict, uint32_t *few)
+{
+    if (verdict) return 1;
+    for (uint32_t l = 0; l < CAMFIT_LAGS; l++) if (jd->lag[l].npts >= CAMFIT_MIN_PTS) return 1;
+    return ++*few % CAMFIT_FEW == 0u;
+}
+
 const char *camfit_verdict_name(int v)
 {
     return v > 0 ? "proven" : (v < 0 ? "refused" : "undecided");
