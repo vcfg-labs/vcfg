@@ -80,7 +80,7 @@ def frames(conv: str, n: int, seed: int, kind: str = "real", ymove: float = 9.0)
         m = true + rng.uniform(-.5, .5, 2)                     # TAA jitter: one offset per frame
         raw = {
             "px": m, "uv": m / [W, H], "-px": -m, "-uv": -m / [W, H], "-ndc": -2 * m / [W, H],
-            "+ndc": m * [2 / W, -2 / H], "px*2": m / 2, "fit": m * [2 / W, 2 / H],
+            "+ndc": m * [2 / W, -2 / H], "-ndc+": m * [-2 / W, 2 / H], "px*2": m / 2, "fit": m * [2 / W, 2 / H],
             "u-uv": np.round(np.clip((m / [W, H] + 1) / 2, 0, 1) * 65535) / 65535,
             "snorm-uv": np.round(np.clip(-m / [W, H], -1, 1) * 32767) / 32767,
             "noise": rng.normal(0, .01, (64, 2)), "const": np.full((64, 2), .25),
@@ -177,10 +177,10 @@ def same_dec(c, p):
 
 
 def part_a() -> None:
-    # 'y-down' = NDC with y down (not a named decode): x alone names '+ndc' while y is not determined; once the canvas
-    # fails it (excluded here) nothing else is named (a free 'fit' is off, review R-GC1)
+    # 'y-down' = NDC with y down (not a named decode of this list): x alone fits '+ndc', the line in y goes the other way, so
+    # nothing is named (a free 'fit' is off, review R-GC1). '-ndc+' (CUSA10213) shares its x with '-ndc': the line in y decides
     cases = [("px", 7, ["px"]), ("uv", 7, ["uv"]), ("-px", 7, ["-px"]), ("-uv", 7, ["-uv"]), ("-ndc", 7, ["-ndc"]),
-             ("+ndc", 7, ["+ndc"]), ("px*2", 7, ["px*2"]), ("fit", 7, ["+ndc"]), ("u-uv", 0, ["u-uv"]),
+             ("+ndc", 7, ["+ndc"]), ("px*2", 7, ["px*2"]), ("fit", 7, []), ("-ndc+", 7, ["-ndc+"]), ("u-uv", 0, ["u-uv"]),
              ("snorm-uv", 1, ["-uv"])]
     lines = []
     for k, (conv, num, want) in enumerate(cases):
