@@ -57,6 +57,22 @@ static int gvdm_kind_n(const void *a, const void *b) { return GVCAM_MEM_KIND(a)[
 #ifndef GVCAM_PAIR_LOG
 #define GVCAM_PAIR_LOG(bank, w, ci, pv, cv, rot) do { } while (0)
 #endif
+// camfit (gv.c): the judge of a candidate's pair. Default (harnesses without camfit): the eval_grid judge, as before.
+// f_prev / f_curr: R.frames of the two copies; zgrid: the gw x gh {min, max} depth grid of frame T. The fit of a
+// candidate is keyed by its binding (cam_bind_key) and c->fit_gen (new each time its matrix is found), not by base or
+// offset: those move every frame for ring / per-draw buffers
+#ifndef GVCAM_FIT_STEP
+#define GVCAM_FIT_STEP(c, ci, bank, hom, pv, cv, hst, f_prev, f_curr, zgrid, zrev, gw, gh, ev) cam_trust_step(&(c)->tr, (ev))
+#endif
+// camfit (gv.c): a new arming of the shadow observation (the raw-line budget starts again)
+#ifndef GVCAM_FIT_ARM
+#define GVCAM_FIT_ARM() do { } while (0)
+#endif
+// camfit (gv.c): once per evaluation call, before the candidates (raw lines, the depth stand-in request)
+#ifndef GVCAM_FIT_TICK
+#define GVCAM_FIT_TICK() do { } while (0)
+#endif
+static uint32_t g_gvcam_fit_gen;   // camfit: source of gvcam_cand_t.fit_gen
 
 // camsplit: gv.c turns the derived ViewProj on with cam_mv (GVCAM_SPLIT_ON() = g_cammv); host harnesses: off
 #ifndef GVCAM_SPLIT_ON
@@ -78,6 +94,8 @@ typedef struct {
     uint8_t  zfix;                   // camcap R2: 1 + the candidate whose near the target took (R3), 0 = not logged yet
     float    last_fx, last_near;     // camcap R3: the matrix of the last evaluation (zfix finds the scene's own near)
     uint32_t last_eval;
+    uint32_t fit_gen;                // camfit: new each time the matrix is found (vp_known 0 -> 1): the fit starts again
+    uint32_t evals;                  // judged pairs of this candidate (the obs log cadence)
     cam_trust_t tr;
 } gvcam_cand_t;
 
@@ -242,6 +260,7 @@ static void gvcam_load_with_probe(void)
     if (g_scan_only) { g_camcb = 0; return; }
     g_camcb = (gvcam_read_flag() == CAM_MODE_SHADOW) ? 1 : 0;
     if (g_camcb) {
+        GVCAM_FIT_ARM();
         klog("[bb_probe] cam_cb: title %s shadow observation armed (Stage 1: displayed image untouched)\n", g_title);
     }
 }
@@ -272,6 +291,7 @@ int gv_cam_load(void *(*alloc)(size_t, size_t, int))
     prof_set_readable(prof_rd);
     g_probe = 1;
     g_armed = 1;
+    GVCAM_FIT_ARM();
     klog("[bb_probe] gv: cam_cb standalone shadow observation armed, title %s ver %s (Stage 1: displayed image untouched)\n",
          g_title, g_appver);
     return 1;
@@ -1127,6 +1147,7 @@ static void gvcam_eval_grids(int bank, const uint8_t *y0_u8, const uint8_t *y1_u
     if (!g_gcc || bank < 0 || bank > 1 || !y0_u8 || !y1_u8 || !depth_480 ||
         gw < 16u || gh < 16u || ncells > 240u * 136u)
         return;
+    GVCAM_FIT_TICK();
     for (uint32_t i = 0; i < ncells; i++) {
         g_gcc->yf0[i] = (float)y0_u8[i];
         g_gcc->yf1[i] = (float)y1_u8[i];
@@ -1235,6 +1256,7 @@ static void gvcam_eval_grids(int bank, const uint8_t *y0_u8, const uint8_t *y1_u
                 c->pair_checked = 1u;
             }
             c->vp_known = 1u;
+            c->fit_gen = ++g_gvcam_fit_gen;
             c->vp_empty = 0;
             c->vp_miss = 0;
             c->resets = 0;
@@ -1284,9 +1306,9 @@ static void gvcam_eval_grids(int bank, const uint8_t *y0_u8, const uint8_t *y1_u
             if (++c->vp_miss >= 4u) { c->vp_known = 0; c->pair_checked = 0; need_rebuild = 1; }
             continue;
         }
-        int have_prev = 0;
+        int have_prev = 0, prev_in_curr = 0;   // prev_in_curr: the title's own T-1 matrix in the copy of frame T
         if (c->prev_dw >= 0 && c->pair_checked)
-            have_prev = cam_extract_vp_at(w1, ndw1, (uint32_t)c->prev_dw, c->layout, &prev_vp);
+            have_prev = prev_in_curr = cam_extract_vp_at(w1, ndw1, (uint32_t)c->prev_dw, c->layout, &prev_vp);
         if (!have_prev)
             have_prev = cam_extract_vp_at(w0, ndw0, poff, c->layout, &prev_vp);
         if (!have_prev) {
@@ -1337,10 +1359,13 @@ static void gvcam_eval_grids(int bank, const uint8_t *y0_u8, const uint8_t *y1_u
                       gw, gh, g_dw, g_dh, NULL, NULL, &ev);
         GVCAM_OFFSET_EVAL(bank, ci, gw, gh, z_rev, eff_zrev, &ev);   // camcap R5 (dev): frame offsets -1 / 0 / +1
         int was_trusted = c->tr.trusted;
-        int step = cam_trust_step(&c->tr, &ev);
+        const uint32_t f_curr = GCAM.slot_frame[bank][1], f_prev = prev_in_curr ? f_curr - 1u : GCAM.slot_frame[bank][0];
+        (void)f_prev; (void)hst;
+        int step = GVCAM_FIT_STEP(c, ci, bank, &hom, &prev_vp, &curr_vp, hst, f_prev, f_curr, g_gcc->zbuf, eff_zrev, gw, gh, &ev);
         if (step > 0) c->resets = 0;
+        c->evals++;   // the cadence of the obs line: tr.checks counts only judged frames (camfit skips some)
 
-        if (ev.informative && (!was_trusted || step < 0 || (c->tr.checks % 30u) == 0u)) {
+        if (ev.informative && (!was_trusted || step < 0 || (c->evals % 30u) == 0u)) {
             char t[300];
             snprintf(t, sizeof(t),
                      "GVCAM obs(%s) #%d %010llx %s/%s: rot=%.2f deg |v|=%.1f px mov=%u/%u sv/s0=%.3f (%.1f/%.1f) match=%.2f -> %s %u/%u",
@@ -1526,6 +1551,7 @@ static void gvcam_seed_from_cache(int gc_ready)
     c->kind = ce.kind;
     c->flags = (ce.stage == CAM_STAGE_CS ? PM4_CAMF_CS : 0u) | (ce.kind == CAM_KIND_SRT ? PM4_CAMF_SRT : 0u);
     c->vp_known = 1u;
+    c->fit_gen = ++g_gvcam_fit_gen;
     c->pair_checked = 1u;
     c->layout = ce.layout;
     c->zmode = ce.zmode;

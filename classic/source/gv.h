@@ -125,6 +125,12 @@ void gv_mvfg_stale(uint32_t gen, int on);   // identified velocity on fallback f
 // the shadow to gv (target generation gen); the IO thread fits the units and may put the fitted decode next in the walk
 #define GV_HAS_FIT 1
 void gv_mvfg_fit(const float *st, uint32_t gen);
+// camfit (gvcam judge): with no vector target open, while a watched camera matrix is neither proven nor refused, the canvas
+// binds the scene depth T# where the velocity target goes (a stand-in, never a target: no picture, no FG) and hands the
+// gmv_stats frame over: block 1 raw x is the depth at each cell's B point
+#define GV_HAS_CAMFIT_Z 1
+int  gv_camfit_want_z(void);
+void gv_camfit_z_stats(const float *st);
 // 10 sure checks (canvas_mv_sure) in place of 30: the fit speaks strongly for this very decode, at most one check failed for three that passed since the trial
 // began, and the target goes by its name, or a look has just seen the game draw at its address. Until the 30th good check it is on trial all the same: failed
 // checks still count (gv_mvfg_late_bad), and it goes back into the shadow, once and for the whole 30, when more than one fails for two that pass

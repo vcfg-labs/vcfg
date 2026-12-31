@@ -163,6 +163,10 @@ void cam_eval_grid(const cam_hom_t *hom,
 // Advance shadow -> good N/30 state machine from one evaluation; returns:
 //   1 = good check, 0 = neutral/uninformative, -1 = bad check, -2 = 15 consecutive bad checks (candidate reset/drop).
 int cam_trust_step(cam_trust_t *tr, const cam_eval_t *ev);
+// cam_trust_step in two halves: the class of one observation (1 good, -1 bad, 0 neutral) and the counters it moves
+// (same returns as cam_trust_step: 1, 0, -1, -2 = reset); camfit feeds its own verdict into cam_trust_apply
+int cam_trust_class(const cam_eval_t *ev);
+int cam_trust_apply(cam_trust_t *tr, int cls);
 
 // gvcache 'cam ...' line helpers (1 = valid line parsed / formatted, 0 = invalid).
 int cam_cache_parse(const char *line, cam_cache_ent_t *out);

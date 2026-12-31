@@ -859,16 +859,26 @@ void cam_eval_grid(const cam_hom_t *hom,
     ev->informative = (n_mov >= 20u && ev->mean_mag >= min_mag && ev->s0 >= 3.0f) ? 1 : 0;
 }
 
-int cam_trust_step(cam_trust_t *tr, const cam_eval_t *ev)
+// class of one eval_grid observation: 1 good, -1 bad, 0 neutral (not informative or in between)
+int cam_trust_class(const cam_eval_t *ev)
 {
-    if (!tr || !ev) return 0;
-    tr->checks++;
-    if (!ev->informative) {
-        tr->neutral++;
-        return 0;
-    }
+    if (!ev || !ev->informative) return 0;
     if ((ev->sv_s0 <= 0.88f && ev->match_frac >= 0.55f) ||
-        (ev->sv_s0 <= 0.93f && ev->match_frac >= 0.60f)) {
+        (ev->sv_s0 <= 0.93f && ev->match_frac >= 0.60f))
+        return 1;
+    if ((ev->sv_s0 > 1.05f && ev->match_frac < 0.40f) ||
+        (ev->sv_s0 > 1.20f && ev->match_frac < 0.45f) ||
+        (ev->sv_s0 > 0.95f && ev->match_frac < 0.30f) ||
+        ev->match_frac < 0.20f)
+        return -1;
+    return 0;
+}
+
+int cam_trust_apply(cam_trust_t *tr, int cls)
+{
+    if (!tr) return 0;
+    tr->checks++;
+    if (cls > 0) {
         tr->bad = 0;
         if (tr->good < CAM_TRUST_TARGET) tr->good++;
         if (tr->good >= CAM_TRUST_TARGET) {
@@ -882,10 +892,7 @@ int cam_trust_step(cam_trust_t *tr, const cam_eval_t *ev)
         }
         return 1;
     }
-    if ((ev->sv_s0 > 1.05f && ev->match_frac < 0.40f) ||
-        (ev->sv_s0 > 1.20f && ev->match_frac < 0.45f) ||
-        (ev->sv_s0 > 0.95f && ev->match_frac < 0.30f) ||
-        ev->match_frac < 0.20f) {
+    if (cls < 0) {
         tr->bad++;
         tr->bad_total++;
         if (tr->bad >= CAM_BAD_RESET) {
@@ -901,6 +908,12 @@ int cam_trust_step(cam_trust_t *tr, const cam_eval_t *ev)
     }
     tr->neutral++;
     return 0;
+}
+
+int cam_trust_step(cam_trust_t *tr, const cam_eval_t *ev)
+{
+    if (!tr || !ev) return 0;
+    return cam_trust_apply(tr, cam_trust_class(ev));
 }
 
 const char *cam_zmode_name(uint8_t zmode)
