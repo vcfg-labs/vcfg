@@ -6591,9 +6591,12 @@ static int fv_lift(const pm4_uv_t *u, uint32_t draws)
 // velfind.h: a FLOAT target moves. What the scanner took for it by an address, the target in the check or in use, and the record: all of it is out
 static void fv_drop_fixed(void)
 {
-    uint32_t n = 0;
+    uint32_t n = 0, vs = 0u;
+    // the target in the check is judged by the slots it was seen in, as the candidates are: with 0 it went out here and its candidate stayed,
+    // so the next pick took it again, five times a second for good (CUSA10213, 08cd0a0000)
+    for (int k = 0; k < g_mvc_n; k++) if (g_mvc[k].base == V.addr && g_mvc[k].wdraws) vs = g_mvc[k].slots;
     for (int k = g_mvc_n - 1; k >= 0; k--) if (fv_fixed(g_mvc[k].base, &g_mvc[k].d, g_mvc[k].wdraws ? g_mvc[k].slots : 0u)) { v4_forget(k); n++; }
-    const int v = V.ok && fv_fixed(V.addr, &V.d, 0u);
+    const int v = V.ok && fv_fixed(V.addr, &V.d, vs);
     if (n || v) lg("VELFLOAT out: %u candidates%s%s\n", n, v ? ", the target in use or in the check" : "", GC.v.ok && !uv_is(GC.v.addr) && GC.v.num == 7u ? ", and the record is looked at" : "");
     if (v) {
         if (g_vn_trust_addr && g_vn_trust_addr == V.addr) { g_vn_trust_addr = 0; vn_event(VN_LOST, 0, 0); }
