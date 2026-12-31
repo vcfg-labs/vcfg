@@ -49,13 +49,15 @@ class GovQuant(unittest.TestCase):
             raise unittest.SkipTest("no host C compiler")
         defs = "".join(l + "\n" for l in CV.split("\n") if l.startswith("#define CV_GOV_MEAS_GAP_US"))
         body = (fn("static int cv_gov_harm(") + fn("static int cv_gov_on_divisor(") + line("static int cv_gov_quant_first_gap(") +
-                line("static int cv_gov_quant_first_pause(") + fn("static uint64_t cv_gov_quant_wait(") + fn("static int cv_gov_tie("))
+                line("static int cv_gov_quant_first_pause(") + fn("static uint64_t cv_gov_quant_wait(") + fn("static int cv_gov_tie(") +
+                fn("static int cv_gov_held("))
         main = r"""
 #include <stdlib.h>
 int main(int argc, char **argv) {
     const char *op = argv[1];
     if (op[0] == 'd') { printf("%d\n", cv_gov_on_divisor((uint32_t)atol(argv[2]), (uint32_t)atol(argv[3]), (int32_t)atol(argv[4]))); return 0; }
     if (op[0] == 'w') { printf("%llu\n", (unsigned long long)cv_gov_quant_wait(strtoull(argv[2], 0, 10), atoi(argv[3]))); return 0; }
+    if (op[0] == 'h') { printf("%d\n", cv_gov_held((uint32_t)atol(argv[2]), (uint32_t)atol(argv[3]), strtoull(argv[4], 0, 10))); return 0; }
     if (op[0] == 'g') { printf("%d\n", cv_gov_quant_first_gap(strtoull(argv[2], 0, 10))); return 0; }
     if (op[0] == 'p') { printf("%d\n", cv_gov_quant_first_pause((uint32_t)atol(argv[2]))); return 0; }
     if (op[0] == 't') { printf("%d\n", cv_gov_tie((int32_t)atol(argv[2]), (int32_t)atol(argv[3]), (int32_t)atol(argv[4]), strtoull(argv[5], 0, 10))); return 0; }
@@ -130,6 +132,14 @@ int main(int argc, char **argv) {
         self.assertEqual(self.run_c("w", 30 * S, 1), 30 * S)
         self.assertEqual(self.run_c("w", 15 * S, 1), 15 * S)
 
+    def test_held_by_vsync(self):
+        # 3 refreshes at 60 Hz, no spread (test_gpu_governor 8c): held, the 1 us is the rounding of vb_us
+        self.assertEqual(self.run_c("h", 50050, VB, 0), 1)
+        # 5 refreshes at 120 Hz = 41710; a game late by itself at 41940, standard error 91 us (test_gov_picture): near, not held
+        self.assertEqual(self.run_c("h", 41940, 8342, 8293), 0)
+        # the same mean with a spread that covers the 230 us: held
+        self.assertEqual(self.run_c("h", 41940, 8342, 15000), 1)
+
     def test_first_looks_only(self):
         # GOVGAP: 0 / 30 s = no same verdict yet, 60 s = one: cut; 120 s and more = two in a row: the old growing gap
         for g, want in ((0, 1), (30, 1), (60, 1), (120, 0), (240, 0), (300, 0)):
@@ -143,7 +153,7 @@ int main(int argc, char **argv) {
         i = probe.index("if (!back && nb < CV_GOV_LONG) return;")
         j = probe.index("int even = !back && full && !own30 && late && cv_gov_on_divisor((uint32_t)((int32_t)t_nat + ex), vb_us, felt) &&")
         self.assertLess(i, j, "the tie is judged on the full window only")
-        self.assertIn("cv_gov_tie(ex, cv_gov_base, felt, vm + cv_gov_base_v);", probe)
+        self.assertIn("cv_gov_held((uint32_t)((int32_t)t_nat + ex), vb_us, vm) && cv_gov_tie(ex, cv_gov_base, felt, vm + cv_gov_base_v);", probe)
         self.assertIn("if (even) back = 1;", probe)
         self.assertLess(probe.index("if (even) back = 1;"), probe.index("if (back) {"), "a tie takes the back path: backoff++")
         self.assertIn('even ? "even on a refresh divisor, the cheaper tier"', probe)

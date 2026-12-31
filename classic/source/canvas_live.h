@@ -1250,6 +1250,18 @@ static int cv_gov_on_divisor(uint32_t own_us, uint32_t vb_us, int32_t felt)
     int64_t d = (int64_t)own_us - (int64_t)k * vb_us;
     return 2 * (d < 0 ? -d : d) < felt;
 }
+/* HELD (test_gov_picture, review of PR 89): at 120 Hz the band of cv_gov_on_divisor is a sixth of all periods, and a game late by itself on
+   every tier (42.0 ms on FULL, 41.9 on LITE, 41.8 alone, 5 refreshes = 41.7) falls into it by chance. A rate the vsync holds sits on k
+   refreshes within its own noise (2 standard errors of the mean, var = its variance) or within the rounding of vb_us to whole us (k us);
+   one that only lands near them does not, and the tie does not hand it the cheaper tier */
+static int cv_gov_held(uint32_t own_us, uint32_t vb_us, uint64_t var)
+{
+    if (!vb_us) return 0;
+    uint32_t k = (own_us + vb_us / 2u) / vb_us;
+    int64_t d = (int64_t)own_us - (int64_t)k * vb_us;
+    if (d < 0) d = -d;
+    return d <= (int64_t)k || (uint64_t)(d * d) <= 4u * var;
+}
 /* ... so a wait before the next window without FG (or the next trial) is no longer than the shortest one there is, CV_GOV_MEAS_GAP_US:
    at most 2 windows a minute, as everywhere. Only for the first looks (review of PR 89): after two in a row with the same verdict the title is
    slow on its own, every look is a window without FG the player sees, and the old growing wait is back. Each wait has its own count:
@@ -2043,7 +2055,7 @@ static void cv_gov_sample(uint64_t now, uint32_t dt_us, uint32_t gpu_us, uint32_
         if (!back && nb < CV_GOV_LONG) return;
         /* QUANT / TIE: late, on a refresh divisor and even with the cheaper tier below: that one */
         int even = !back && full && !own30 && late && cv_gov_on_divisor((uint32_t)((int32_t)t_nat + ex), vb_us, felt) &&
-                   cv_gov_tie(ex, cv_gov_base, felt, vm + cv_gov_base_v);
+                   cv_gov_held((uint32_t)((int32_t)t_nat + ex), vb_us, vm) && cv_gov_tie(ex, cv_gov_base, felt, vm + cv_gov_base_v);
         if (even) back = 1;
         cv_gov_probing = 0u;
         if (back) {
