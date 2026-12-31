@@ -12,6 +12,8 @@
  *    stalls the game or overflows g_lgq[32]. Terminal status lines flush/bypass g_lgq so they cannot be dropped.
  *  - Staging memory is allocated ONLY when `shot` arrives, from WB_ONION DirectMemory (CPU-cached, type=0)
  *    or FlexibleMemory (0x33) ONLY when >= 64 MiB headroom stays free; refused with one log line otherwise.
+ *
+ * shotseq N [stride]: a run of consecutive pairs for the HUD hold bench, see SHOTSEQ below.
  */
 #pragma once
 #if defined(VCFG_DEV_REMOTE) && VCFG_DEV_REMOTE
@@ -35,6 +37,8 @@ typedef struct {
     uint8_t  a_layout; /* 0 = rgba (4 B/px), 1 = ycocg420 (pc-lite history) */
     uint32_t g_w, g_h, g_pitch, g_tiling, g_tile_idx, g_bytes;
     uint32_t b_w, b_h, b_pitch, b_tiling, b_tile_idx, b_bytes;
+    uint64_t cam_addr, za_addr, zb_addr;   /* shotseq: xcam8's vectors, depth_near of A and of B; 0 = not there in this frame */
+    uint32_t cam_bytes, z_bytes, z_flags;   /* z_flags: 1 the game's Z is reversed, 2 flat depth */
     uint32_t gov_tier, pcmode, mvmode, shadow, c2mode, cammode, egomode;
     uint32_t cold, hitch_or_cold, gmv_flags, flip_period_us, route;
     int32_t  lite_level, cv_720;
@@ -44,6 +48,11 @@ typedef struct {
 
 #define SHOT_MAX_K          8u
 #define SHOT_DEFAULT_K      3u
+#define SHOTSEQ_MIN         12u          /* shotseq: fewer frames say nothing about a mask that needs 8 hits */
+#define SHOTSEQ_MAX         64u
+#define SHOTSEQ_MAX_STRIDE  60u
+#define SHOT_META_MAX       SHOTSEQ_MAX
+#define SHOT_PLANES         5u           /* shot: a g b; shotseq: a b cam za zb */
 #define SHOT_TIER_WAIT_US   20000000ull  /* 20 s max wait for governor tier > 0 */
 #define SHOT_CAP_TIMEOUT_US 10000000ull  /* 10 s timeout if no generated frames arrive */
 #define SHOT_GPU_TIMEOUT_US 5000000ull   /* 5 s timeout waiting for final GPU label */
@@ -88,8 +97,9 @@ typedef struct {
     int32_t  hud_protect;
     uint32_t flip_period_us, route;
     char     out_pass[32];
-    ShotPlane plane[3];
-    size_t   buf_off[3];
+    uint32_t gap, z_flags;   /* shotseq */
+    ShotPlane plane[SHOT_PLANES];
+    size_t   buf_off[SHOT_PLANES];
 } ShotFrameMeta;
 
 typedef struct {
@@ -102,10 +112,10 @@ typedef struct {
 typedef struct {
     int      active;
     uint32_t frame_i;
-    uint32_t plane_p;       /* 0=a, 1=g, 2=b, 3=json */
+    uint32_t plane_p;       /* 0=a, 1=g, 2=b, 3=json (shotseq: a b cam za zb json) */
     size_t   off;
     uint32_t crc;
-    uint32_t crc_done[3];
+    uint32_t crc_done[SHOT_PLANES];
     FILE    *fp;
     char     fname[64];
     char     path[180];
@@ -294,7 +304,7 @@ static uint32_t g_shot_next_n;
 static uint32_t g_shot_logged_frames;
 static uint32_t g_shot_logged_skips;
 static char     g_shot_req[24];
-static ShotFrameMeta g_shot_meta[SHOT_MAX_K];
+static ShotFrameMeta g_shot_meta[SHOT_META_MAX];
 static ShotWriter    g_shot_wr;
 
 static const char *shot_trigger_name(uint32_t trig)
@@ -428,6 +438,214 @@ static void shot_reset_idle(int free_buf)
     }
 }
 
+/* The checks both commands start with; *plane_stride_out: the room one full picture takes. */
+static int shot_can_start(const char *what, const char *req, size_t *plane_stride_out)
+{
+    uint32_t st = __atomic_load_n(&g_shot_state, __ATOMIC_ACQUIRE);
+    if (st != SHOT_IDLE) {
+        shot_log("REMOTE: %s refused req=%s: capture already in progress (state %u)\n", what, req, st);
+        return 0;
+    }
+    uint32_t bw = 0, bh = 0, pitch = 0;
+    int canvas_on = 0, fg_off = 0, fault = 0, mbuf_ok = 0;
+    shot_fg_ready(&bw, &bh, &pitch, &canvas_on, &fg_off, &fault, &mbuf_ok);
+    if (!canvas_on || fg_off || fault != 0 || !mbuf_ok || bw != 1920u || bh != 1080u || pitch < 1920u) {
+        shot_log("REMOTE: %s refused req=%s: frame generation is not active (canvas=%d fg_off=%d fault=%d mbuf=%d %ux%u pitch=%u)\n",
+                 what, req, canvas_on, fg_off, fault, mbuf_ok, bw, bh, pitch);
+        return 0;
+    }
+
+    /* Neo: a tiled plane spans pitch * align128(h) * 4 (alt_tile_mode macro tiles), Base: align64 */
+    size_t h_al = shot_t_neo() ? (((size_t)bh + 127u) & ~(size_t)127u) : (((size_t)bh + 63u) & ~(size_t)63u);
+    size_t plane_bytes = (size_t)pitch * h_al * 4u;
+    size_t plane_stride = (plane_bytes + 0xFFFFu) & ~(size_t)0xFFFFu;
+    if (plane_stride < 0x800000u) plane_stride = 0x800000u;
+    *plane_stride_out = plane_stride;
+    return 1;
+}
+
+static void shot_arm(const ShotCmd *c, uint32_t frames, void *va, long phys, size_t need, size_t plane_stride, size_t ts_off, int is_flex, uint64_t now)
+{
+    shot_crc32_init();
+    memset(&g_shot_wr, 0, sizeof(g_shot_wr));
+    g_shot_mem = (uint8_t *)va;
+    g_shot_phys = phys;
+    g_shot_mem_sz = need;
+    g_shot_plane_stride = plane_stride;
+    g_shot_ts_off = ts_off;
+    g_shot_mem_is_flex = is_flex;
+    g_shot_logged_frames = 0u;
+    g_shot_logged_skips = 0u;
+    snprintf(g_shot_req, sizeof(g_shot_req), "%s", c->req);
+    __atomic_store_n(&g_shot_want_k, frames, __ATOMIC_RELEASE);
+    __atomic_store_n(&g_shot_captured, 0u, __ATOMIC_RELEASE);
+    __atomic_store_n(&g_shot_inflight_seq, 0u, __ATOMIC_RELEASE);
+    __atomic_store_n(&g_shot_inflight_label, (volatile uint32_t *)NULL, __ATOMIC_RELEASE);
+    __atomic_store_n(&g_shot_submit_err, 0u, __ATOMIC_RELEASE);
+    __atomic_store_n(&g_shot_skipped_reset, 0u, __ATOMIC_RELEASE);
+    __atomic_store_n(&g_shot_trigger, c->wait_tier ? SHOT_TRIG_TIER : SHOT_TRIG_IMMEDIATE, __ATOMIC_RELEASE);
+    __atomic_store_n(&g_shot_start_logged, 0u, __ATOMIC_RELEASE);
+    __atomic_store_n(&g_shot_cmd_t, now, __ATOMIC_RELEASE);
+    __atomic_store_n(&g_shot_start_t, now, __ATOMIC_RELEASE);
+    __atomic_store_n(&g_shot_cap_t, now, __ATOMIC_RELEASE);
+    __atomic_store_n(&g_shot_sub_t, now, __ATOMIC_RELEASE);
+    __atomic_store_n(&g_shot_state, c->wait_tier ? SHOT_WAIT_TIER : SHOT_CAPTURING, __ATOMIC_RELEASE);
+}
+
+/* ---- shotseq N [stride]: a run of frame pairs (A, B, the camera vectors, both depths) for tools/bench/hud_hold_bench.py ----
+ *  - One entry a canvas frame: B in full, xcam8's vectors (480x270 16_16 FLOAT) and depth_near of B (480x270 16 FLOAT). A of an
+ *    entry is B of the entry before it, so A and its depth are copied for the first entry only. stride > 1: every stride-th
+ *    canvas frame, each with its own A and depth of A (its frame before was not kept).
+ *  - Nothing is left out quietly: a cut, a pause, a hitch, a cold frame and one without the camera are entries like any other,
+ *    with their flags (reset_reason, cold, hitch_or_cold, cammode, shadow) and 0 bytes for a plane the frame did not have. A game
+ *    frame the canvas built nothing for (GPU busy) cannot be copied: the entry behind it says so in `gap`.
+ *  - A and depth A are copied before the passes (retain_b and canvas_look write there), the rest behind the last pass and the L2
+ *    write-back, in front of the label. No canvas goes behind such a frame (shot_entered -> alone), so the next xcam8 and
+ *    depth_near come after the harvest of this one.
+ *  - Memory: the count is cut to what one pool gives above the headroom of `shot`; refused below SHOTSEQ_MIN. */
+enum { SHOTSEQ_A = 0, SHOTSEQ_B = 1, SHOTSEQ_CAM = 2, SHOTSEQ_ZA = 3, SHOTSEQ_ZB = 4 };
+#define SHOTSEQ_CAM_BYTES (480u * 270u * 4u)
+#define SHOTSEQ_Z_BYTES   (480u * 270u * 2u)
+
+typedef struct {
+    uint32_t n, stride;
+    size_t   plane_stride;   /* room of one full picture */
+    size_t   first;          /* A and its depth in front of the entries (stride 1), else 0 */
+    size_t   entry;          /* one entry */
+    size_t   ts_off, need;
+} ShotSeqPlan;
+
+static uint32_t       g_shot_seq_on;       /* the running capture is a shotseq */
+static ShotSeqPlan    g_shot_seq;
+static uint32_t       g_shot_seq_asked;
+static uint32_t       g_shot_seq_last;     /* flip thread: seq of the last entry that was submitted */
+
+static size_t shot_round64k(size_t v) { return (v + 0xFFFFu) & ~(size_t)0xFFFFu; }
+
+/* How many entries fit in `room` bytes: 0 = under SHOTSEQ_MIN. */
+static uint32_t shotseq_plan(ShotSeqPlan *o, uint32_t want, uint32_t stride, size_t plane_stride, size_t room)
+{
+    memset(o, 0, sizeof(*o));
+    const size_t own_a = shot_round64k(plane_stride + SHOTSEQ_Z_BYTES);
+    o->stride = stride;
+    o->plane_stride = plane_stride;
+    o->first = stride > 1u ? 0u : own_a;
+    o->entry = shot_round64k(plane_stride + SHOTSEQ_CAM_BYTES + SHOTSEQ_Z_BYTES) + (stride > 1u ? own_a : 0u);
+    const size_t fixed = o->first + SHOT_TS_PAGE_BYTES;
+    size_t fit = room > fixed ? (room - fixed) / o->entry : 0u;
+    if (fit > want) fit = want;
+    if (fit < SHOTSEQ_MIN) return 0u;
+    o->n = (uint32_t)fit;
+    o->ts_off = o->first + fit * o->entry;
+    o->need = o->ts_off + SHOT_TS_PAGE_BYTES;
+    return o->n;
+}
+
+/* Where a plane of an entry lies. */
+static size_t shotseq_off(const ShotSeqPlan *s, uint32_t idx, uint32_t plane)
+{
+    const size_t e = s->first + (size_t)idx * s->entry;
+    const size_t a = s->stride > 1u ? e + shot_round64k(s->plane_stride + SHOTSEQ_CAM_BYTES + SHOTSEQ_Z_BYTES) : 0u;
+    switch (plane) {
+        case SHOTSEQ_A:   return a;
+        case SHOTSEQ_ZA:  return a + s->plane_stride;
+        case SHOTSEQ_CAM: return e + s->plane_stride;
+        case SHOTSEQ_ZB:  return e + s->plane_stride + SHOTSEQ_CAM_BYTES;
+        default:          return e;
+    }
+}
+
+/* "<TITLE> N [stride] [req=<id>]". 0 ok, -1 another title, -2 not these arguments. */
+static int shotseq_parse_args(const char *arg, const char *expected_title, ShotCmd *out, uint32_t *stride)
+{
+    char buf[96], *tok[5];
+    uint32_t nt = 0u, num[2] = { 0u, 1u }, nn = 0u;
+    memset(out, 0, sizeof(*out));
+    snprintf(out->req, sizeof(out->req), "%s", "none");
+    if (!arg || strlen(arg) >= sizeof(buf)) return -2;
+    memcpy(buf, arg, strlen(arg) + 1u);
+    for (char *c = buf; *c;) {
+        while (*c == ' ' || *c == '\t' || *c == '\r' || *c == '\n') *c++ = 0;
+        if (!*c) break;
+        if (nt >= 5u) return -2;
+        tok[nt++] = c;
+        while (*c && *c != ' ' && *c != '\t' && *c != '\r' && *c != '\n') c++;
+    }
+    if (!nt) return -1;
+    snprintf(out->title, sizeof(out->title), "%.*s", (int)sizeof(out->title) - 1, tok[0]);
+    if (!expected_title || strcmp(tok[0], expected_title) != 0) return -1;
+    for (uint32_t i = 1u; i < nt; ++i) {
+        if (strncmp(tok[i], "req=", 4) == 0) {
+            const char *r = tok[i] + 4;
+            size_t n = strlen(r);
+            if (strcmp(out->req, "none") != 0 || !n || n >= sizeof(out->req)) return -2;
+            for (size_t j = 0; j < n; ++j)
+                if (!((r[j] >= '0' && r[j] <= '9') || (r[j] >= 'a' && r[j] <= 'z') || (r[j] >= 'A' && r[j] <= 'Z') || r[j] == '_' || r[j] == '-')) return -2;
+            memcpy(out->req, r, n + 1u);
+            continue;
+        }
+        if (nn >= 2u || strlen(tok[i]) > 3u) return -2;
+        uint32_t v = 0u;
+        for (const char *c = tok[i]; *c; ++c) {
+            if (*c < '0' || *c > '9') return -2;
+            v = v * 10u + (uint32_t)(*c - '0');
+        }
+        num[nn++] = v;
+    }
+    if (!nn || num[0] < SHOTSEQ_MIN || num[0] > SHOTSEQ_MAX || num[1] < 1u || num[1] > SHOTSEQ_MAX_STRIDE) return -2;
+    out->k = num[0];
+    *stride = num[1];
+    return 0;
+}
+
+static void shotseq_handle_cmd(const char *arg, uint64_t now)
+{
+    ShotCmd c;
+    uint32_t stride = 1u;
+    int pr = shotseq_parse_args(arg, shot_title(), &c, &stride);
+    if (pr == -1) { shot_log("REMOTE: 'shotseq' is for '%s', not for this game: not obeyed\n", c.title); return; }
+    if (pr != 0) {
+        shot_log("REMOTE: shotseq refused req=%s: invalid arguments '%s' (expected: shotseq <TITLE> <%u..%u> [stride 1..%u] [req=<id>])\n",
+                 c.req, arg ? arg : "", SHOTSEQ_MIN, SHOTSEQ_MAX, SHOTSEQ_MAX_STRIDE);
+        return;
+    }
+    size_t plane_stride = 0;
+    if (!shot_can_start("shotseq", c.req, &plane_stride)) return;
+
+    const size_t dm_free = shot_dm_avail(), flex_free = shot_flex_avail();
+    const size_t room[2] = { dm_free > SHOT_DM_HEADROOM ? dm_free - SHOT_DM_HEADROOM : 0u,
+                             flex_free > SHOT_FLEX_HEADROOM ? flex_free - SHOT_FLEX_HEADROOM : 0u };
+    ShotSeqPlan pl[2];
+    for (int i = 0; i < 2; ++i) (void)shotseq_plan(&pl[i], c.k, stride, plane_stride, room[i]);
+    int is_flex = pl[1].n > pl[0].n;   /* the pool that holds more of them; DirectMemory when equal */
+    if (!pl[is_flex].n) {
+        shot_log("REMOTE: shotseq refused req=%s: insufficient memory (under %u frames of %zu KB fit; dm_free %zu MB, flex_free %zu MB, headroom 64 MB)\n",
+                 c.req, SHOTSEQ_MIN, pl[0].entry >> 10, dm_free >> 20, flex_free >> 20);
+        return;
+    }
+    void *va = NULL;
+    long phys = 0;
+    for (int t = 0; t < 2 && !va; ++t) {
+        if (t) is_flex = !is_flex;
+        if (pl[is_flex].n) va = is_flex ? shot_alloc_flex(pl[1].need) : shot_alloc_dm_onion(pl[0].need, &phys);
+    }
+    if (!va) {
+        shot_log("REMOTE: shotseq refused req=%s: staging allocation failed (dm_free %zu MB, flex_free %zu MB)\n",
+                 c.req, dm_free >> 20, flex_free >> 20);
+        return;
+    }
+    g_shot_seq = pl[is_flex];
+    g_shot_seq_asked = c.k;
+    g_shot_seq_last = 0u;
+    g_shot_seq_on = 1u;
+    shot_arm(&c, g_shot_seq.n, va, phys, g_shot_seq.need, plane_stride, g_shot_seq.ts_off, is_flex, now);
+    shot_log("REMOTE: shotseq armed req=%s frames=%u%s asked=%u stride=%u mem=%s %zu MB, %zu KB a frame (dm_free=%zu MB, flex_free=%zu MB)\n",
+             g_shot_req, g_shot_seq.n, g_shot_seq.n < c.k ? " (CUT to the memory)" : "", c.k, stride, is_flex ? "flex" : "dm_onion",
+             g_shot_seq.need >> 20, g_shot_seq.entry >> 10, dm_free >> 20, flex_free >> 20);
+}
+
+static const char *shot_tag(void) { return g_shot_seq_on ? "shotseq" : "shot"; }
+
 static void shot_handle_cmd(const char *arg, uint64_t now)
 {
     ShotCmd c;
@@ -441,25 +659,8 @@ static void shot_handle_cmd(const char *arg, uint64_t now)
                  c.req, arg ? arg : "");
         return;
     }
-    uint32_t st = __atomic_load_n(&g_shot_state, __ATOMIC_ACQUIRE);
-    if (st != SHOT_IDLE) {
-        shot_log("REMOTE: shot refused req=%s: capture already in progress (state %u)\n", c.req, st);
-        return;
-    }
-    uint32_t bw = 0, bh = 0, pitch = 0;
-    int canvas_on = 0, fg_off = 0, fault = 0, mbuf_ok = 0;
-    shot_fg_ready(&bw, &bh, &pitch, &canvas_on, &fg_off, &fault, &mbuf_ok);
-    if (!canvas_on || fg_off || fault != 0 || !mbuf_ok || bw != 1920u || bh != 1080u || pitch < 1920u) {
-        shot_log("REMOTE: shot refused req=%s: frame generation is not active (canvas=%d fg_off=%d fault=%d mbuf=%d %ux%u pitch=%u)\n",
-                 c.req, canvas_on, fg_off, fault, mbuf_ok, bw, bh, pitch);
-        return;
-    }
-
-    /* Neo: a tiled plane spans pitch * align128(h) * 4 (alt_tile_mode macro tiles), Base: align64 */
-    size_t h_al = shot_t_neo() ? (((size_t)bh + 127u) & ~(size_t)127u) : (((size_t)bh + 63u) & ~(size_t)63u);
-    size_t plane_bytes = (size_t)pitch * h_al * 4u;
-    size_t plane_stride = (plane_bytes + 0xFFFFu) & ~(size_t)0xFFFFu;
-    if (plane_stride < 0x800000u) plane_stride = 0x800000u;
+    size_t plane_stride = 0;
+    if (!shot_can_start("shot", c.req, &plane_stride)) return;
     size_t ts_off = (size_t)c.k * 3u * plane_stride;
     size_t need = ts_off + SHOT_TS_PAGE_BYTES;
 
@@ -490,30 +691,8 @@ static void shot_handle_cmd(const char *arg, uint64_t now)
         return;
     }
 
-    shot_crc32_init();
-    memset(&g_shot_wr, 0, sizeof(g_shot_wr));
-    g_shot_mem = (uint8_t *)va;
-    g_shot_phys = phys;
-    g_shot_mem_sz = need;
-    g_shot_plane_stride = plane_stride;
-    g_shot_ts_off = ts_off;
-    g_shot_mem_is_flex = is_flex;
-    g_shot_logged_frames = 0u;
-    g_shot_logged_skips = 0u;
-    snprintf(g_shot_req, sizeof(g_shot_req), "%s", c.req);
-    __atomic_store_n(&g_shot_want_k, c.k, __ATOMIC_RELEASE);
-    __atomic_store_n(&g_shot_captured, 0u, __ATOMIC_RELEASE);
-    __atomic_store_n(&g_shot_inflight_seq, 0u, __ATOMIC_RELEASE);
-    __atomic_store_n(&g_shot_inflight_label, (volatile uint32_t *)NULL, __ATOMIC_RELEASE);
-    __atomic_store_n(&g_shot_submit_err, 0u, __ATOMIC_RELEASE);
-    __atomic_store_n(&g_shot_skipped_reset, 0u, __ATOMIC_RELEASE);
-    __atomic_store_n(&g_shot_trigger, c.wait_tier ? SHOT_TRIG_TIER : SHOT_TRIG_IMMEDIATE, __ATOMIC_RELEASE);
-    __atomic_store_n(&g_shot_start_logged, 0u, __ATOMIC_RELEASE);
-    __atomic_store_n(&g_shot_cmd_t, now, __ATOMIC_RELEASE);
-    __atomic_store_n(&g_shot_start_t, now, __ATOMIC_RELEASE);
-    __atomic_store_n(&g_shot_cap_t, now, __ATOMIC_RELEASE);
-    __atomic_store_n(&g_shot_sub_t, now, __ATOMIC_RELEASE);
-    __atomic_store_n(&g_shot_state, c.wait_tier ? SHOT_WAIT_TIER : SHOT_CAPTURING, __ATOMIC_RELEASE);
+    g_shot_seq_on = 0u;
+    shot_arm(&c, c.k, va, phys, need, plane_stride, ts_off, is_flex, now);
 
     shot_log("REMOTE: shot armed req=%s K=%u wait_tier=%d mem=%s %zu MB (dm_free=%zu MB, flex_free=%zu MB)\n",
              g_shot_req, c.k, c.wait_tier, is_flex ? "flex" : "dm_onion", need >> 20, dm_free >> 20, flex_free >> 20);
@@ -572,6 +751,127 @@ static void shot_note_skip(uint32_t seq, uint32_t reason, uint32_t tier)
     __atomic_add_fetch(&g_shot_skipped_reset, 1u, __ATOMIC_RELEASE);
 }
 
+static void shot_meta_fill(ShotFrameMeta *m, const ShotFrameInfo *fi, uint32_t idx, uint64_t now)
+{
+    memset(m, 0, sizeof(*m));
+    m->index = g_shot_next_n + idx;
+    m->shot_frame = idx;
+    m->seq = fi->seq;
+    m->time_us = now;
+    m->format = fi->format;
+    m->dfmt = fi->dfmt;
+    m->width = fi->width;
+    m->height = fi->height;
+    m->pitch = fi->pitch;
+    m->tiling_mode = fi->tiling_mode;
+    m->tile_idx = fi->tile_idx;
+    m->neo = fi->neo;
+    m->alt_tile = (shot_t_neo() && fi->tile_idx != 8u) ? 1u : 0u;
+    m->gov_tier = fi->gov_tier;
+    m->lite_level = fi->lite_level;
+    m->cv_720 = fi->cv_720;
+    m->pcmode = fi->pcmode;
+    m->mvmode = fi->mvmode;
+    m->shadow = fi->shadow;
+    m->c2mode = fi->c2mode;
+    m->cammode = fi->cammode;
+    m->egomode = fi->egomode;
+    m->cold = fi->cold;
+    m->hitch_or_cold = fi->hitch_or_cold;
+    m->gmv_flags = fi->gmv_flags;
+    shot_hud_state(&m->hud_file_packed, &m->hud_active_packed, &m->hud_protect);
+    m->flip_period_us = fi->flip_period_us;
+    m->route = fi->route;
+    snprintf(m->out_pass, sizeof(m->out_pass), "%s", fi->out_pass ? fi->out_pass : "unknown");
+}
+
+static void shot_plane_a(ShotFrameMeta *m, uint32_t i, const ShotFrameInfo *fi)
+{
+    m->plane[i].width = fi->a_w; m->plane[i].height = fi->a_h; m->plane[i].pitch = fi->a_pitch;
+    m->plane[i].tiling_mode = fi->a_tiling; m->plane[i].tile_idx = fi->a_tile_idx;
+    m->plane[i].bytes = shot_plane_copy_bytes(fi->a_bytes, fi->a_pitch, fi->a_h, fi->a_tiling, fi->a_tile_idx, fi->a_layout);
+    m->plane[i].layout = fi->a_layout;
+}
+
+static void shot_plane_b(ShotFrameMeta *m, uint32_t i, const ShotFrameInfo *fi)
+{
+    m->plane[i].width = fi->b_w; m->plane[i].height = fi->b_h; m->plane[i].pitch = fi->b_pitch;
+    m->plane[i].tiling_mode = fi->b_tiling; m->plane[i].tile_idx = fi->b_tile_idx;
+    m->plane[i].bytes = shot_plane_copy_bytes(fi->b_bytes, fi->b_pitch, fi->b_h, fi->b_tiling, fi->b_tile_idx, 0u);
+    m->plane[i].layout = 0u;
+}
+
+/* a quarter-grid buffer: 480x270, rows without a gap */
+static void shot_plane_grid(ShotFrameMeta *m, uint32_t i, uint32_t bytes)
+{
+    m->plane[i].width = m->plane[i].pitch = 480u; m->plane[i].height = 270u;
+    m->plane[i].tiling_mode = 1u; m->plane[i].tile_idx = 8u;
+    m->plane[i].bytes = bytes;
+}
+
+/* L2 to memory, so that DMA_DATA reads what the passes wrote; inv: the caches of the shaders too */
+static uint32_t *shot_emit_wb(uint32_t *p, int inv)
+{
+    *p++ = PKT3(0x58, 6, 0); *p++ = 0x80C40000u; *p++ = 1u; *p++ = 0u; *p++ = 0u; *p++ = 0u; *p++ = 0x0Au;
+    if (inv) { *p++ = PKT3(0x58, 6, 0); *p++ = 0x88400000u; *p++ = 1u; *p++ = 0u; *p++ = 0u; *p++ = 0u; *p++ = 0x0Au; }
+    return p;
+}
+
+/* The room both parts of a shotseq frame take is under that of `shot` (178 of 213 dwords). */
+static uint32_t *shotseq_emit_pre(uint32_t *p, uint32_t *end, const ShotFrameInfo *fi, uint8_t *mem, uint64_t now, int *active_out)
+{
+    const uint32_t idx = __atomic_load_n(&g_shot_captured, __ATOMIC_ACQUIRE);
+    const uint32_t want = __atomic_load_n(&g_shot_want_k, __ATOMIC_ACQUIRE);
+    if (idx >= want || idx >= SHOT_META_MAX || !fi->b_addr || (fi->b_addr & 3ull) || !fi->b_bytes || fi->b_bytes > g_shot_plane_stride) return p;
+    if (idx && fi->seq - g_shot_seq_last < g_shot_seq.stride) return p;
+    if (!idx) {
+        __atomic_store_n(&g_shot_start_tier, fi->gov_tier, __ATOMIC_RELEASE);
+        __atomic_store_n(&g_shot_start_t, now, __ATOMIC_RELEASE);
+    }
+    ShotFrameMeta *m = &g_shot_meta[idx];
+    shot_meta_fill(m, fi, idx, now);
+    m->gap = idx ? fi->seq - g_shot_seq_last - g_shot_seq.stride : 0u;
+    m->z_flags = fi->z_flags;
+    for (uint32_t i = 0; i < SHOT_PLANES; ++i) m->buf_off[i] = shotseq_off(&g_shot_seq, idx, i);
+    shot_plane_b(m, SHOTSEQ_B, fi);
+    /* a cold frame has no A: the canvas takes B for it */
+    const int own_a = (!idx || g_shot_seq.stride > 1u) && !fi->cold && fi->a_addr && !(fi->a_addr & 3ull) && fi->a_bytes && fi->a_bytes <= g_shot_plane_stride;
+    if (own_a) shot_plane_a(m, SHOTSEQ_A, fi);
+    if (own_a && fi->za_addr && fi->z_bytes == SHOTSEQ_Z_BYTES) shot_plane_grid(m, SHOTSEQ_ZA, SHOTSEQ_Z_BYTES);
+    if (fi->zb_addr && fi->z_bytes == SHOTSEQ_Z_BYTES) shot_plane_grid(m, SHOTSEQ_ZB, SHOTSEQ_Z_BYTES);
+    if (fi->cam_addr && fi->cam_bytes == SHOTSEQ_CAM_BYTES) shot_plane_grid(m, SHOTSEQ_CAM, SHOTSEQ_CAM_BYTES);
+
+    uint8_t *ts_ptr = mem + g_shot_ts_off + (size_t)idx * 32u;
+    memset(ts_ptr, 0, 32u);
+    const uint64_t ts = (uint64_t)(uintptr_t)ts_ptr, base = (uint64_t)(uintptr_t)mem;
+    uint32_t *q = shot_emit_ts(p, end, ts);
+    if (q && m->plane[SHOTSEQ_A].bytes) q = shot_emit_dma(q, end, fi->a_addr, base + m->buf_off[SHOTSEQ_A], m->plane[SHOTSEQ_A].bytes);
+    if (q && m->plane[SHOTSEQ_ZA].bytes) q = shot_emit_dma(q, end, fi->za_addr, base + m->buf_off[SHOTSEQ_ZA], SHOTSEQ_Z_BYTES);
+    if (q) q = shot_emit_ts(q, end, ts + 8u);
+    if (!q) return p;
+    *active_out = 1;
+    return q;
+}
+
+static uint32_t *shotseq_emit_post(uint32_t *p, uint32_t *end, const ShotFrameInfo *fi, int *active_io)
+{
+    const uint32_t idx = __atomic_load_n(&g_shot_captured, __ATOMIC_ACQUIRE);
+    uint8_t *mem = g_shot_mem;
+    if (!mem || idx >= SHOT_META_MAX || p + 27 > end) { *active_io = 0; return p; }
+    ShotFrameMeta *m = &g_shot_meta[idx];
+    if (fi->out_pass && fi->out_pass[0]) snprintf(m->out_pass, sizeof(m->out_pass), "%s", fi->out_pass);
+    const uint64_t ts = (uint64_t)(uintptr_t)(mem + g_shot_ts_off + (size_t)idx * 32u), base = (uint64_t)(uintptr_t)mem;
+    uint32_t *q = shot_emit_ts(p, end, ts + 16u);
+    if (q) q = shot_emit_wb(q, 1);
+    if (q) q = shot_emit_dma(q, end - 13, fi->b_addr, base + m->buf_off[SHOTSEQ_B], m->plane[SHOTSEQ_B].bytes);
+    if (q && m->plane[SHOTSEQ_CAM].bytes) q = shot_emit_dma(q, end - 13, fi->cam_addr, base + m->buf_off[SHOTSEQ_CAM], SHOTSEQ_CAM_BYTES);
+    if (q && m->plane[SHOTSEQ_ZB].bytes) q = shot_emit_dma(q, end - 13, fi->zb_addr, base + m->buf_off[SHOTSEQ_ZB], SHOTSEQ_Z_BYTES);
+    if (q) q = shot_emit_wb(q, 0);
+    if (q) q = shot_emit_ts(q, end, ts + 24u);
+    if (!q) { *active_io = 0; return p; }
+    return q;
+}
+
 static uint32_t *shot_emit_pre(uint32_t *p, uint32_t *dcb_end, const ShotFrameInfo *fi, int *active_out)
 {
     *active_out = 0;
@@ -592,6 +892,11 @@ static uint32_t *shot_emit_pre(uint32_t *p, uint32_t *dcb_end, const ShotFrameIn
     }
 
     uint64_t now = shot_now_us();
+    if (g_shot_seq_on) {
+        p = shotseq_emit_pre(p, dcb_end, fi, mem, now, active_out);
+        if (!*active_out) __atomic_sub_fetch(&g_shot_in_build, 1u, __ATOMIC_SEQ_CST);
+        return p;
+    }
     if (st == SHOT_WAIT_TIER) {
         if (fi->gov_tier > 0u) {
             __atomic_store_n(&g_shot_trigger, SHOT_TRIG_TIER, __ATOMIC_RELEASE);
@@ -637,51 +942,15 @@ static uint32_t *shot_emit_pre(uint32_t *p, uint32_t *dcb_end, const ShotFrameIn
     }
 
     ShotFrameMeta *m = &g_shot_meta[idx];
-    memset(m, 0, sizeof(*m));
-    m->index = g_shot_next_n + idx;
-    m->shot_frame = idx;
-    m->seq = fi->seq;
-    m->time_us = now;
-    m->format = fi->format;
-    m->dfmt = fi->dfmt;
-    m->width = fi->width;
-    m->height = fi->height;
-    m->pitch = fi->pitch;
-    m->tiling_mode = fi->tiling_mode;
-    m->tile_idx = fi->tile_idx;
-    m->neo = fi->neo;
-    m->alt_tile = (shot_t_neo() && fi->tile_idx != 8u) ? 1u : 0u;
-    m->gov_tier = fi->gov_tier;
-    m->lite_level = fi->lite_level;
-    m->cv_720 = fi->cv_720;
-    m->pcmode = fi->pcmode;
-    m->mvmode = fi->mvmode;
-    m->shadow = fi->shadow;
-    m->c2mode = fi->c2mode;
-    m->cammode = fi->cammode;
-    m->egomode = fi->egomode;
-    m->cold = fi->cold;
-    m->hitch_or_cold = fi->hitch_or_cold;
-    m->gmv_flags = fi->gmv_flags;
-    shot_hud_state(&m->hud_file_packed, &m->hud_active_packed, &m->hud_protect);
-    m->flip_period_us = fi->flip_period_us;
-    m->route = fi->route;
-    snprintf(m->out_pass, sizeof(m->out_pass), "%s", fi->out_pass ? fi->out_pass : "unknown");
-
-    m->plane[0].width = fi->a_w; m->plane[0].height = fi->a_h; m->plane[0].pitch = fi->a_pitch;
-    m->plane[0].tiling_mode = fi->a_tiling; m->plane[0].tile_idx = fi->a_tile_idx;
-    m->plane[0].bytes = shot_plane_copy_bytes(fi->a_bytes, fi->a_pitch, fi->a_h, fi->a_tiling, fi->a_tile_idx, fi->a_layout);
-    m->plane[0].layout = fi->a_layout;
+    shot_meta_fill(m, fi, idx, now);
+    shot_plane_a(m, 0u, fi);
 
     m->plane[1].width = fi->g_w; m->plane[1].height = fi->g_h; m->plane[1].pitch = fi->g_pitch;
     m->plane[1].tiling_mode = fi->g_tiling; m->plane[1].tile_idx = fi->g_tile_idx;
     m->plane[1].bytes = shot_plane_copy_bytes(fi->g_bytes, fi->g_pitch, fi->g_h, fi->g_tiling, fi->g_tile_idx, 0u);
     m->plane[1].layout = 0u;
 
-    m->plane[2].width = fi->b_w; m->plane[2].height = fi->b_h; m->plane[2].pitch = fi->b_pitch;
-    m->plane[2].tiling_mode = fi->b_tiling; m->plane[2].tile_idx = fi->b_tile_idx;
-    m->plane[2].bytes = shot_plane_copy_bytes(fi->b_bytes, fi->b_pitch, fi->b_h, fi->b_tiling, fi->b_tile_idx, 0u);
-    m->plane[2].layout = 0u;
+    shot_plane_b(m, 2u, fi);
 
     size_t base_off = (size_t)idx * 3u * g_shot_plane_stride;
     m->buf_off[0] = base_off + 0u * g_shot_plane_stride;
@@ -708,6 +977,7 @@ static uint32_t *shot_emit_pre(uint32_t *p, uint32_t *dcb_end, const ShotFrameIn
 static uint32_t *shot_emit_post(uint32_t *p, uint32_t *dcb_end, const ShotFrameInfo *fi, int *active_io)
 {
     if (!*active_io) return p;
+    if (g_shot_seq_on) return shotseq_emit_post(p, dcb_end, fi, active_io);
     uint32_t idx = __atomic_load_n(&g_shot_captured, __ATOMIC_ACQUIRE);
     uint8_t *mem = g_shot_mem;
     if (!mem || idx >= SHOT_MAX_K) { *active_io = 0; return p; }
@@ -751,6 +1021,7 @@ static void shot_on_submit(uint32_t seq, volatile uint32_t *label, int active)
         if (st == SHOT_CAPTURING) {
             uint32_t idx = __atomic_load_n(&g_shot_captured, __ATOMIC_ACQUIRE);
             uint32_t want = __atomic_load_n(&g_shot_want_k, __ATOMIC_ACQUIRE);
+            g_shot_seq_last = seq;
             __atomic_store_n(&g_shot_inflight_label, label, __ATOMIC_RELAXED);
             __atomic_store_n(&g_shot_sub_t, shot_now_us(), __ATOMIC_RELAXED);
             __atomic_store_n(&g_shot_inflight_seq, seq, __ATOMIC_RELEASE);
@@ -773,7 +1044,7 @@ static void shot_on_gpu_done(uint32_t seq, uint32_t reset_reason)
     __atomic_store_n(&g_shot_inflight_label, (volatile uint32_t *)NULL, __ATOMIC_RELEASE);
 
     /* Real-B copy (reset != 0: pause=1, cut=2, host=3): discard this slot and keep waiting for a generated frame. */
-    if (reset_reason != 0u) {
+    if (reset_reason != 0u && !g_shot_seq_on) {   /* shotseq keeps it, with the reason */
         uint32_t tier = (idx < SHOT_MAX_K) ? g_shot_meta[idx].gov_tier : 0u;
         shot_note_skip(seq, reset_reason, tier);
         uint32_t wg = SHOT_WAIT_GPU;
@@ -782,9 +1053,9 @@ static void shot_on_gpu_done(uint32_t seq, uint32_t reset_reason)
     }
 
     uint64_t now = shot_now_us();
-    if (idx < SHOT_MAX_K) {
+    if (idx < SHOT_META_MAX) {
         ShotFrameMeta *m = &g_shot_meta[idx];
-        m->reset_reason = 0u;
+        m->reset_reason = reset_reason;
         uint64_t st_t = __atomic_load_n(&g_shot_sub_t, __ATOMIC_ACQUIRE);
         m->cap_us = (now > st_t) ? (uint32_t)(now - st_t) : 0u;
         if (g_shot_mem) {
@@ -865,6 +1136,45 @@ static int shot_format_json(char *buf, size_t cap, const ShotFrameMeta *m, uint3
         "rgba", m->plane[2].bytes, crc[2]);
 }
 
+static const char *const shotseq_parts[SHOT_PLANES] = { "a", "b", "cam", "za", "zb" };
+
+static int shotseq_format_json(char *buf, size_t cap, const ShotFrameMeta *m, uint32_t frames, const char *title, const char *req,
+                               int is_flex, const uint32_t crc[SHOT_PLANES])
+{
+    static const char *const lay[SHOT_PLANES] = { "rgba", "rgba", "rg16f", "r16f", "r16f" };
+    int n = snprintf(buf, cap,
+        "{\n"
+        "\"schema\":1,\"kind\":\"shotseq\",\"title\":\"%s\",\"req\":\"%s\",\"index\":%u,\"shot_frame\":%u,\"shot_count\":%u,\"asked\":%u,\"stride\":%u,\n"
+        "\"seq\":%u,\"gap\":%u,\"time_us\":%llu,\"dma_us\":%u,\"cap_us\":%u,\n"
+        "\"format\":%u,\"format_hex\":\"0x%08x\",\"dfmt\":%u,\n"
+        "\"width\":%u,\"height\":%u,\"pitch\":%u,\"tiling_mode\":%u,\"tile_idx\":%u,\"neo\":%u,\"alt_tile\":%u,\n"
+        "\"out_pass\":\"%s\",\"gov_tier\":%u,\"lite_level\":%d,\"cv_720\":%d,\n"
+        "\"pcmode\":%u,\"mvmode\":%u,\"shadow\":%u,\"c2mode\":%u,\"cammode\":%u,\"egomode\":%u,\n"
+        "\"cold\":%u,\"hitch_or_cold\":%u,\"reset_reason\":%u,\"z_reversed\":%u,\"z_flat\":%u,\n"
+        "\"gmv_flags\":%u,\"hud_file_packed\":%u,\"hud_active_packed\":%u,\"hud_protect\":%d,\n"
+        "\"flip_period_us\":%u,\"route\":%u,\"mem_source\":\"%s\",\n"
+        "\"planes\":{\n",
+        title, req, m->index, m->shot_frame, frames, g_shot_seq_asked, g_shot_seq.stride,
+        m->seq, m->gap, (unsigned long long)m->time_us, m->dma_us, m->cap_us,
+        m->format, m->format, m->dfmt,
+        m->width, m->height, m->pitch, m->tiling_mode, m->tile_idx, m->neo, m->alt_tile,
+        m->out_pass, m->gov_tier, m->lite_level, m->cv_720,
+        m->pcmode, m->mvmode, m->shadow, m->c2mode, m->cammode, m->egomode,
+        m->cold, m->hitch_or_cold, m->reset_reason, m->z_flags & 1u, (m->z_flags >> 1) & 1u,
+        m->gmv_flags, m->hud_file_packed, m->hud_active_packed, m->hud_protect,
+        m->flip_period_us, m->route, is_flex ? "flex" : "dm_onion");
+    for (uint32_t i = 0; i < SHOT_PLANES; ++i) {
+        const ShotPlane *q = &m->plane[i];
+        if (n <= 0 || (size_t)n >= cap) return -1;
+        n += snprintf(buf + n, cap - (size_t)n,
+            "  \"%s\":{\"width\":%u,\"height\":%u,\"pitch\":%u,\"tiling_mode\":%u,\"tile_idx\":%u,\"layout\":\"%s\",\"bytes\":%u,\"crc32\":\"%08x\"}%s\n",
+            shotseq_parts[i], q->width, q->height, q->pitch, q->tiling_mode, q->tile_idx, q->layout ? "ycocg420" : lay[i], q->bytes,
+            q->bytes ? crc[i] : 0u, i + 1u < SHOT_PLANES ? "," : "");
+    }
+    if (n <= 0 || (size_t)n >= cap) return -1;
+    return n + snprintf(buf + n, cap - (size_t)n, "}\n}\n");
+}
+
 static void shot_log_started_once(void)
 {
     if (__atomic_exchange_n(&g_shot_start_logged, 1u, __ATOMIC_ACQ_REL)) return;
@@ -873,8 +1183,8 @@ static void shot_log_started_once(void)
     uint64_t t0 = __atomic_load_n(&g_shot_cmd_t, __ATOMIC_ACQUIRE);
     uint64_t ts = __atomic_load_n(&g_shot_start_t, __ATOMIC_ACQUIRE);
     uint32_t wait_ms = (ts > t0) ? (uint32_t)((ts - t0) / 1000ull) : 0u;
-    shot_log("REMOTE: shot started req=%s trigger=%s tier=%u wait_ms=%u K=%u\n",
-             g_shot_req, shot_trigger_name(trig), tier, wait_ms,
+    shot_log("REMOTE: %s started req=%s trigger=%s tier=%u wait_ms=%u K=%u\n",
+             shot_tag(), g_shot_req, shot_trigger_name(trig), tier, wait_ms,
              __atomic_load_n(&g_shot_want_k, __ATOMIC_ACQUIRE));
 }
 
@@ -882,8 +1192,15 @@ static void shot_log_progress(void)
 {
     uint32_t want = __atomic_load_n(&g_shot_want_k, __ATOMIC_ACQUIRE);
     uint32_t cap = __atomic_load_n(&g_shot_captured, __ATOMIC_ACQUIRE);
-    while (g_shot_logged_frames < cap && g_shot_logged_frames < SHOT_MAX_K) {
+    while (g_shot_logged_frames < cap && g_shot_logged_frames < SHOT_META_MAX) {
         const ShotFrameMeta *m = &g_shot_meta[g_shot_logged_frames];
+        if (g_shot_seq_on) {
+            shot_log("REMOTE: shotseq frame req=%s %u/%u seq=%u gap=%u cam=%u shadow=%u depth=%u cold=%u hitch=%u reset=%u tier=%u dma_ms=%.2f ms=%.2f\n",
+                     g_shot_req, g_shot_logged_frames + 1u, want, m->seq, m->gap, m->plane[SHOTSEQ_CAM].bytes != 0u, m->shadow, m->plane[SHOTSEQ_ZB].bytes != 0u,
+                     m->cold, m->hitch_or_cold, m->reset_reason, m->gov_tier, (double)m->dma_us / 1000.0, (double)m->cap_us / 1000.0);
+            g_shot_logged_frames++;
+            continue;
+        }
         shot_log("REMOTE: shot frame req=%s %u/%u idx=%u seq=%u out=%s tier=%u reset=%u dma_ms=%.2f ms=%.2f\n",
                  g_shot_req, g_shot_logged_frames + 1u, want, m->index, m->seq, m->out_pass,
                  m->gov_tier, m->reset_reason, (double)m->dma_us / 1000.0, (double)m->cap_us / 1000.0);
@@ -910,13 +1227,15 @@ static void shot_write_abort(const char *err_path, uint32_t saved, uint32_t n)
     snprintf(path_cp, sizeof(path_cp), "%s", (err_path && err_path[0]) ? err_path : "unknown");
     if (saved > 0u) g_shot_next_n = g_shot_wr.last_idx + 1u;
     shot_reset_idle(1);
-    shot_log("REMOTE: shot aborted req=%s: write error on %s (saved=%u/%u)\n", req_cp, path_cp, saved, n);
+    shot_log("REMOTE: %s aborted req=%s: write error on %s (saved=%u/%u)\n", shot_tag(), req_cp, path_cp, saved, n);
 }
 
 /* Executes at most ONE bounded IO step (~256 KiB chunk OR file close/rename OR 1 KB JSON) per tick. */
 static void shot_write_step(uint64_t now)
 {
-    static const char *const parts[3] = { "a", "g", "b" };
+    static const char *const shot_parts[3] = { "a", "g", "b" };
+    const uint32_t seq_on = g_shot_seq_on, np = seq_on ? SHOT_PLANES : 3u;
+    const char *const *parts = seq_on ? shotseq_parts : shot_parts;
     shot_log_started_once();
     shot_log_progress();
 
@@ -932,7 +1251,7 @@ static void shot_write_step(uint64_t now)
         g_shot_wr.active = 1;
     }
 
-    if (g_shot_wr.frame_i >= n || g_shot_wr.frame_i >= SHOT_MAX_K) {
+    if (g_shot_wr.frame_i >= n || g_shot_wr.frame_i >= SHOT_META_MAX) {
         uint32_t saved = g_shot_wr.saved;
         uint32_t first_idx = g_shot_wr.first_idx;
         uint32_t last_idx = g_shot_wr.last_idx;
@@ -942,28 +1261,29 @@ static void shot_write_step(uint64_t now)
         snprintf(req_cp, sizeof(req_cp), "%s", g_shot_req);
         if (saved > 0u) g_shot_next_n = last_idx + 1u;
         shot_reset_idle(1);
-        shot_log("REMOTE: shot done req=%s saved=%u first=%u last=%u trigger=%s tier=%u dir=%s\n",
-                 req_cp, saved, first_idx, last_idx, shot_trigger_name(trig), stier, SHOT_DIR);
+        shot_log("REMOTE: %s done req=%s saved=%u first=%u last=%u trigger=%s tier=%u dir=%s\n",
+                 shot_tag(), req_cp, saved, first_idx, last_idx, shot_trigger_name(trig), stier, SHOT_DIR);
         return;
     }
 
     const ShotFrameMeta *m = &g_shot_meta[g_shot_wr.frame_i];
     const char *title = shot_title();
 
-    if (g_shot_wr.plane_p < 3u) {
+    while (seq_on && g_shot_wr.plane_p < np && !m->plane[g_shot_wr.plane_p].bytes) g_shot_wr.plane_p++;   /* the frame did not have it */
+    if (g_shot_wr.plane_p < np) {
         uint32_t p = g_shot_wr.plane_p;
         size_t total = (size_t)m->plane[p].bytes;
 
         /* Step 1: open file & write first chunk (<= 256 KiB) */
         if (!g_shot_wr.fp) {
-            snprintf(g_shot_wr.fname, sizeof(g_shot_wr.fname), "shot-%s-%u-%s.raw", title, m->index, parts[p]);
+            snprintf(g_shot_wr.fname, sizeof(g_shot_wr.fname), "%s-%s-%u-%s.raw", shot_tag(), title, m->index, parts[p]);
             int pn = snprintf(g_shot_wr.path, sizeof(g_shot_wr.path), SHOT_DIR "/%s", g_shot_wr.fname);
             int tn = snprintf(g_shot_wr.tmp_path, sizeof(g_shot_wr.tmp_path), "%s.tmp", g_shot_wr.path);
             if (pn <= 0 || (size_t)pn >= sizeof(g_shot_wr.path) || tn <= 0 || (size_t)tn >= sizeof(g_shot_wr.tmp_path)) {
                 shot_write_abort(g_shot_wr.fname, g_shot_wr.saved, n);
                 return;
             }
-            shot_log("REMOTE: shot write start req=%s file=%s bytes=%u\n", g_shot_req, g_shot_wr.fname, m->plane[p].bytes);
+            if (!seq_on) shot_log("REMOTE: shot write start req=%s file=%s bytes=%u\n", g_shot_req, g_shot_wr.fname, m->plane[p].bytes);
             g_shot_wr.file_t0 = now;
             g_shot_wr.file_work_us = 0ull;
             g_shot_wr.off = 0u;
@@ -1012,7 +1332,7 @@ static void shot_write_step(uint64_t now)
             g_shot_wr.tmp_path[0] = 0;
             g_shot_wr.crc_done[p] = g_shot_wr.crc;
             uint64_t wall_us = (wt1 > g_shot_wr.file_t0) ? (wt1 - g_shot_wr.file_t0) : 0ull;
-            shot_log("REMOTE: shot write done req=%s file=%s bytes=%u crc32=%08x ms=%.1f io_ms=%.1f\n",
+            if (!seq_on) shot_log("REMOTE: shot write done req=%s file=%s bytes=%u crc32=%08x ms=%.1f io_ms=%.1f\n",
                      g_shot_req, g_shot_wr.fname, m->plane[p].bytes, g_shot_wr.crc,
                      (double)wall_us / 1000.0, (double)g_shot_wr.file_work_us / 1000.0);
             g_shot_wr.plane_p++;
@@ -1024,16 +1344,17 @@ static void shot_write_step(uint64_t now)
     /* Step 4: write frame JSON (~1 KB) atomically in one tick */
     {
         uint32_t trig = __atomic_load_n(&g_shot_trigger, __ATOMIC_ACQUIRE);
-        char json[2048];
-        int jn = shot_format_json(json, sizeof(json), m, want, title, g_shot_req, trig, g_shot_mem_is_flex, g_shot_wr.crc_done);
+        static char json[3072];   /* IO thread only */
+        int jn = seq_on ? shotseq_format_json(json, sizeof(json), m, n, title, g_shot_req, g_shot_mem_is_flex, g_shot_wr.crc_done) :
+                 shot_format_json(json, sizeof(json), m, want, title, g_shot_req, trig, g_shot_mem_is_flex, g_shot_wr.crc_done);
         char jfname[64], jpath[180];
-        snprintf(jfname, sizeof(jfname), "shot-%s-%u.json", title, m->index);
+        snprintf(jfname, sizeof(jfname), "%s-%s-%u.json", shot_tag(), title, m->index);
         snprintf(jpath, sizeof(jpath), SHOT_DIR "/%s", jfname);
         if (jn <= 0 || (size_t)jn >= sizeof(json)) {
             shot_write_abort(jpath, g_shot_wr.saved, n);
             return;
         }
-        shot_log("REMOTE: shot write start req=%s file=%s bytes=%d\n", g_shot_req, jfname, jn);
+        if (!seq_on) shot_log("REMOTE: shot write start req=%s file=%s bytes=%d\n", g_shot_req, jfname, jn);
         uint64_t wt0 = shot_now_us();
         int ok = shot_write_atomic(jpath, json, (size_t)jn);
         uint64_t wt1 = shot_now_us();
@@ -1042,8 +1363,8 @@ static void shot_write_step(uint64_t now)
             return;
         }
         uint32_t jcrc = shot_crc32_update(0u, (const uint8_t *)json, (size_t)jn);
-        shot_log("REMOTE: shot write done req=%s file=%s bytes=%d crc32=%08x ms=%.1f\n",
-                 g_shot_req, jfname, jn, jcrc, (double)(wt1 > wt0 ? wt1 - wt0 : 0ull) / 1000.0);
+        if (!seq_on || g_shot_wr.frame_i % 8u == 7u) shot_log("REMOTE: %s write done req=%s file=%s bytes=%d crc32=%08x ms=%.1f\n",
+                 shot_tag(), g_shot_req, jfname, jn, jcrc, (double)(wt1 > wt0 ? wt1 - wt0 : 0ull) / 1000.0);
         if (g_shot_wr.saved == 0u) g_shot_wr.first_idx = m->index;
         g_shot_wr.last_idx = m->index;
         g_shot_wr.saved++;
@@ -1067,7 +1388,7 @@ static void shot_io_tick(uint64_t now)
             char req_cp[24];
             snprintf(req_cp, sizeof(req_cp), "%s", g_shot_req);
             shot_reset_idle(retired);
-            shot_log("REMOTE: shot aborted req=%s: canvas submit error (retired=%d)\n", req_cp, retired);
+            shot_log("REMOTE: %s aborted req=%s: canvas submit error (retired=%d)\n", shot_tag(), req_cp, retired);
         }
         return;
     }
@@ -1080,7 +1401,9 @@ static void shot_io_tick(uint64_t now)
         /* Also poll the GPU label directly from IO thread in case game stopped flipping after the last frame. */
         uint32_t inf = __atomic_load_n(&g_shot_inflight_seq, __ATOMIC_ACQUIRE);
         volatile uint32_t *lbl = __atomic_load_n(&g_shot_inflight_label, __ATOMIC_ACQUIRE);
-        if (inf && lbl && *lbl == inf && __atomic_load_n(&g_shot_inflight_seq, __ATOMIC_ACQUIRE) == inf) {
+        /* shotseq: only for the last frame. Before it the flip thread harvests and builds the next one in the same call, and must not meet
+           this thread between the two halves of shot_on_gpu_done */
+        if (inf && lbl && *lbl == inf && __atomic_load_n(&g_shot_inflight_seq, __ATOMIC_ACQUIRE) == inf && (!g_shot_seq_on || st == SHOT_WAIT_GPU)) {
             shot_on_gpu_done(inf, shot_read_reset_reason());
             st = __atomic_load_n(&g_shot_state, __ATOMIC_ACQUIRE);
         }
@@ -1113,11 +1436,21 @@ static void shot_io_tick(uint64_t now)
             uint32_t want = __atomic_load_n(&g_shot_want_k, __ATOMIC_ACQUIRE);
             uint32_t sk = __atomic_load_n(&g_shot_skipped_reset, __ATOMIC_ACQUIRE);
             uint32_t gt = shot_cur_gov_tier();
+            if (g_shot_seq_on && cap >= SHOTSEQ_MIN && retired) {   /* enough of them for the bench: they are written, not thrown away */
+                uint32_t cs = SHOT_CAPTURING;
+                if (__atomic_compare_exchange_n(&g_shot_state, &cs, SHOT_WRITING, 0, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
+                    (void)shot_quiesce_build();
+                    if (inf) shot_on_gpu_done(inf, shot_read_reset_reason());   /* finished, and no build came to harvest it */
+                    shot_log("REMOTE: shotseq CUT SHORT req=%s: no canvas frame for 10 s, %u of %u are written (gov_tier=%u)\n", g_shot_req,
+                             __atomic_load_n(&g_shot_captured, __ATOMIC_ACQUIRE), want, gt);
+                }
+                return;
+            }
             char req_cp[24];
             snprintf(req_cp, sizeof(req_cp), "%s", g_shot_req);
             shot_reset_idle(retired);
-            shot_log("REMOTE: shot aborted req=%s: timed out waiting for generated frames (%u/%u, skipped_reset=%u, gov_tier=%u, retired=%d)\n",
-                     req_cp, cap, want, sk, gt, retired);
+            shot_log("REMOTE: %s aborted req=%s: timed out waiting for generated frames (%u/%u, skipped_reset=%u, gov_tier=%u, retired=%d)\n",
+                     shot_tag(), req_cp, cap, want, sk, gt, retired);
         }
         return;
     }
@@ -1128,7 +1461,7 @@ static void shot_io_tick(uint64_t now)
             char req_cp[24];
             snprintf(req_cp, sizeof(req_cp), "%s", g_shot_req);
             shot_reset_idle(0);
-            shot_log("REMOTE: shot aborted req=%s: GPU label timeout (keeping staging VA to avoid GPU fault)\n", req_cp);
+            shot_log("REMOTE: %s aborted req=%s: GPU label timeout (keeping staging VA to avoid GPU fault)\n", shot_tag(), req_cp);
         }
     }
 }
@@ -1149,7 +1482,7 @@ static void shot_on_quit(void)
     char req_cp[24];
     snprintf(req_cp, sizeof(req_cp), "%s", g_shot_req);
     shot_reset_idle(retired);
-    shot_log("REMOTE: shot aborted req=%s: quit (was state %u, retired=%d)\n", req_cp, st, retired);
+    shot_log("REMOTE: %s aborted req=%s: quit (was state %u, retired=%d)\n", shot_tag(), req_cp, st, retired);
 }
 
 #endif /* VCFG_DEV_REMOTE */

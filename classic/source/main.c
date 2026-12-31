@@ -18914,7 +18914,7 @@ static void ap_io_tick(uint64_t now)
     if (o.state == AP_GAMEPLAY) { ap_end(); lg("AUTOPILOT: gameplay t=%u class=%u fg=%d\n", el / 1000u, cls, (int)__atomic_load_n(&g_ap_fg_on, __ATOMIC_ACQUIRE)); }
     else if (o.state == AP_GIVEUP) { ap_end(); lg("AUTOPILOT: giveup t=%u class=%u\n", el / 1000u, cls); }
 }
-static void shot_io_tick(uint64_t now); static void shot_handle_cmd(const char *arg, uint64_t now); static void shot_on_quit(void);
+static void shot_io_tick(uint64_t now); static void shot_handle_cmd(const char *arg, uint64_t now); static void shotseq_handle_cmd(const char *arg, uint64_t now); static void shot_on_quit(void);
 static void remote_io_tick(uint64_t now) { shot_io_tick(now);   // IO thread, twice a second
     if (now - g_rem_poll_t < 500000u) return;
     g_rem_poll_t = now;
@@ -19017,7 +19017,7 @@ static void remote_io_tick(uint64_t now) { shot_io_tick(now);   // IO thread, tw
         if (*c == '\r' || *c == '\n') { *c = 0; break; }
         if (*c == ' ' && arg > c) { *c = 0; arg = c + 1; }
     }
-    if (!strcmp(cmd, "shot")) { shot_handle_cmd(arg, now); return; } else if (strcmp(arg, g_title_id) != 0) { lg("REMOTE: '%s' is for '%s', not for this game: not obeyed\n", cmd, arg); return; }
+    if (!strcmp(cmd, "shot")) { shot_handle_cmd(arg, now); return; } else if (!strcmp(cmd, "shotseq")) { shotseq_handle_cmd(arg, now); return; } else if (strcmp(arg, g_title_id) != 0) { lg("REMOTE: '%s' is for '%s', not for this game: not obeyed\n", cmd, arg); return; }
     if (g_rem_pend) { lg("REMOTE: '%s' ignored: a recording is still being written\n", cmd); return; }
     if (g_rem_rep_how) { lg("REMOTE: '%s' ignored: the last replay is still being closed\n", cmd); return; }
     char path[96];

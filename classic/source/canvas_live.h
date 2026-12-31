@@ -13,6 +13,8 @@ typedef struct {
     uint8_t  a_layout;
     uint32_t g_w, g_h, g_pitch, g_tiling, g_tile_idx, g_bytes;
     uint32_t b_w, b_h, b_pitch, b_tiling, b_tile_idx, b_bytes;
+    uint64_t cam_addr, za_addr, zb_addr;   /* shotseq: xcam8's vectors, depth_near of A and of B; 0 = not there in this frame */
+    uint32_t cam_bytes, z_bytes, z_flags;   /* z_flags: 1 the game's Z is reversed, 2 flat depth */
     uint32_t gov_tier, pcmode, mvmode, shadow, c2mode, cammode, egomode;
     uint32_t cold, hitch_or_cold, gmv_flags, flip_period_us, route;
     int32_t  lite_level, cv_720;
@@ -6070,6 +6072,15 @@ static uint32_t canvas_build_locked(uint32_t **out, uint64_t B, const uint64_t *
 #endif
 #if CV_CAMMV
         shot_fi.cammode = (uint32_t)cammode;
+        if (cammode) { shot_fi.cam_addr = maddr; shot_fi.cam_bytes = CV_CAM_BYTES; }
+#endif
+#if CV_DEPTH_FG
+        if (zread && !shot_fi.c2mode) {   /* c2 keeps its own data where the depths of A and B are */
+            shot_fi.zb_addr = cv_addr(zslot);
+            if (!cold && cv_zok_seq && cv_zok_seq + 1u == seq) shot_fi.za_addr = cv_addr(CV_DEPTH_OTHER(zslot));
+            shot_fi.z_bytes = CV_DEPTH_BYTES;
+            shot_fi.z_flags = (uint32_t)(zrev != 0) | (uint32_t)(zflat != 0) << 1;
+        }
 #endif
 #if CV_EGOMO
         shot_fi.egomode = (uint32_t)egomode;
