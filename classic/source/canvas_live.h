@@ -2769,6 +2769,28 @@ static uint32_t cv_cfz_pend, cv_cfz_frames, cv_cfz_logged;
 #else
 #define CV_CFZ 0
 #endif
+/* The camera and the search for vectors take turns. Both are checked in the one shadow order, and an unconfirmed velocity target used
+   to hold it alone: in a title without vectors the camera had to wait until every decode of every candidate had failed (CUSA05571: 150 s of
+   play, and not at all in a run with 70 s of motion). A target that is not trusted after CV_CAM_WAIT frames of its own gives frames away:
+   every second one while the camera's matrix is being proven or checked, three quarters (runs of 192 and 64: a change of the
+   source costs one real B, and every window of canvas_cam_window must see camera frames) once the camera is confirmed and builds the
+   picture. A trusted target gives none. Only with cam_mv */
+#if CV_CAMMV && CV_TRUST && defined(GV_HAS_CAM_LIVE)
+#define CV_CAM_TURNS 1
+#define CV_CAM_WAIT 120u
+static uint32_t cv_cam_wait, cv_cam_turns;
+static int canvas_cam_turn(uint32_t seq)
+{
+    if (cv_cam_wait < CV_CAM_WAIT || g_cv_lite >= 3 || !gv_cam_mv_on()) return 0;
+    if (gv_cam_mv_live()) return cv_cam_conf ? (seq & 255u) < 192u : (int)(seq & 1u);
+#if CV_CFZ
+    if (gv_camfit_want_z()) return (int)(seq & 1u);
+#endif
+    return 0;
+}
+#else
+#define CV_CAM_TURNS 0
+#endif
 /* gv_wide (gv.h, flag file /data/bb_probe/gv_wide): for a wide target (16_16 UNORM / SNORM / FLOAT, 1/2 .. 2 x display,
    per-axis decode) the DCB dispatches gmv_splat_w (cv_passw, code right after the main passes) where the order has
    gmv_splat, with the decode at CV_GWIDE. Its check: as the standard one, plus zero vectors on a picture that moves
@@ -5323,7 +5345,7 @@ static uint32_t canvas_build_locked(uint32_t **out, uint64_t B, const uint64_t *
 #if CV_WIDE
     cv_mv_wide = 0;
 #endif
-    int shadow = 0, vtgt = 0, v_id = 0;
+    int shadow = 0, vtgt = 0, v_id = 0, vpend = 0;   /* vpend: an unconfirmed velocity target is there, also in a frame it gave away */
     int z_or_depthless = (int)zread || !gv_zfg_on()
 #ifdef GV_HAS_DEPTHLESS_OK
                          || gv_zfg_depthless_ok()
@@ -5339,6 +5361,17 @@ static uint32_t canvas_build_locked(uint32_t **out, uint64_t B, const uint64_t *
             cv_mv_hearing = 0u; cv_mv_hold = 1u; cv_mv_hear_anew();
         }
         v_id = gv_mvfg_trusted(mgen);
+        vpend = !v_id;
+#if CV_CAM_TURNS
+        if (v_id) cv_cam_wait = 0u;
+        else if (
+#ifdef CV_VPROBE
+                 study < 0 &&
+#endif
+                 canvas_cam_turn(seq)) { vtgt = 0; mvmode = 0; cv_cam_turns++; }
+        else if (cv_cam_wait < CV_CAM_WAIT) cv_cam_wait++;
+        if (vtgt)
+#endif
         if ((!v_id && !cv_mv_lead) || cv_mv_fb || cv_mv_hearing) {   /* CHECKING (without a LEAD), HEARING, or IDENTIFIED per-frame fallback after a bad check */
             int sh_ok = g_cv_lite < 3 && (
 #if CV_C2
@@ -5352,7 +5385,7 @@ static uint32_t canvas_build_locked(uint32_t **out, uint64_t B, const uint64_t *
 #endif
     }
 #if CV_TRUST
-    cv_gov_vpend = vtgt && !v_id;
+    cv_gov_vpend = (uint32_t)vpend;
 #endif
 #ifdef CV_VPROBE
     if (study >= 0 && (!shadow || v_id)) { cv_last_dt = dt_us; return 0; }   /* no target in this frame, or no order for it: nothing to measure */
@@ -5697,7 +5730,7 @@ static uint32_t canvas_build_locked(uint32_t **out, uint64_t B, const uint64_t *
                                 "flow\n");
                 cv_cam_logged = 1u + (uint32_t)shadow;
             }
-            cv_mv_addr_log = maddr; cv_mv_logged = 1u + (uint32_t)shadow;
+            if (!vpend) { cv_mv_addr_log = maddr; cv_mv_logged = 1u + (uint32_t)shadow; }   /* taking turns: the target's log keeps its state */
         } else
 #endif
 #if CV_EGOMO

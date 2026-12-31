@@ -8765,6 +8765,7 @@ uint32_t gv_cam_mv_static(void)
     return g_cammv ? CF.same_n : 0u;
 }
 
+int gv_cam_mv_live(void) { return g_cammv && !g_camcap && g_cfm && camfol_on(); }
 int gv_cam_mv_on(void) { return g_cammv && !g_camcap; }   // camcap: the follow runs, the canvas never reads it
 
 void gv_cam_mv_confirm(int on)
