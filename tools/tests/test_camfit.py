@@ -153,6 +153,20 @@ int main(void)
     for (int l = 0; l < 3; l++) L[l].verdict = CAMFIT_PROVEN;
     L[0].npts = 100u; L[2].npts = 100u; ASSERT(camfit_lag_verdict(L, -1) == CAMFIT_UNDECIDED);   /* one lag alone */
 
+    /* a frame that adds nothing gives no verdict again: a still camera had one proof counted ten times (1/30 -> 11/30, session 337) */
+    {
+        static camfit_t s; float pr[CAMFIT_CELLS][2], ow[CAMFIT_CELLS][2];
+        camfit_reset(&s);
+        int v = 0;
+        for (int f = 0; f < 6; f++) {
+            for (uint32_t j = 0; j < CAMFIT_CELLS; j++) { pr[j][0] = (float)(j % 8u) * 3.f + (float)f; pr[j][1] = (float)(j / 8u) * 2.f - (float)f; ow[j][0] = pr[j][0]; ow[j][1] = pr[j][1]; }
+            v = camfit_add(&s, pr, ow, ~0ull);
+        }
+        ASSERT(v == CAMFIT_PROVEN && s.npts >= CAMFIT_MIN_PTS);
+        ASSERT(camfit_add(&s, pr, ow, 0ull) == CAMFIT_UNDECIDED && camfit_add(&s, pr, ow, 0x7full) == CAMFIT_UNDECIDED);
+        ASSERT(camfit_add(&s, pr, ow, 0xffull) == CAMFIT_PROVEN);
+    }
+
     /* the pair store: the first copy of a frame wins, the oldest is replaced */
     static camfit_judge_t jd;
     camfit_judge_reset(&jd);
@@ -590,7 +604,7 @@ def part_bc():
     assert i("slowpan", "pk_n") == 0 and i("slowpan", "proven") == 0 and i("slowpan", "refused") == 0, \
         "slow pan: judged without a spread to prove the scale on"
     assert i("hero", "pk_final") == 1 and i("hero", "final") == 1 and i("hero", "refused") == 0, "hero: not proven"
-    assert i("fastpan", "final") == 1 and i("fastpan", "refused") == 0 and i("fastpan", "trusted_at") > 0, \
+    assert i("fastpan", "final") == 1 and i("fastpan", "refused") == 0 and i("fastpan", "good") >= 24, \
         "fast pan: own flow past its reach judged"
     assert i("fastpan", "far") > 0, "fast pan: no far cell counted"
     assert i("wrong", "final") == -1 and i("wrong", "proven") == 0, "wrong matrix not refused"
@@ -765,6 +779,7 @@ int main(void)
 {
     static float st[8192];
     static camfit_ownf_t out[CFO_N];
+    for (uint32_t c = 0; c < 64u; c++) st[4u * c + 1u] = .1f;   /* cells that change: a frame without them is not kept */
     uint32_t done = 0;
     int have = 0, checked = 0;
     for (uint32_t f = 1; f <= 400; f++) {
@@ -793,6 +808,8 @@ int main(void)
     uint32_t n = camfit_own_since(1, 440u, out);
     ASSERT(n > 0u);
     for (uint32_t i = 0; i < n; i++) ASSERT(out[i].has_z && (out[i].frame & 1u));
+    { static float still[8192]; const uint32_t w = g_cfo_w; R.frames = 500; camfit_own_put(still, 1); ASSERT(g_cfo_w == w); }   /* nothing changed in it */
+    g_cf_z_f = 499u;
     for (uint32_t f = 501; f <= 570; f++) { R.frames = f; camfit_own_put(st, 0); }
     n = camfit_own_since(1, 500u, out);
     ASSERT(n > 0u);

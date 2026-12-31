@@ -174,6 +174,15 @@ int main(void)
         ASSERT(cam_detect_vp_split(cw02532, 96, h, CAM_MAX_HITS) == 0);
         n = cam_detect_vp(cw02532, 96, h, CAM_MAX_HITS);
         ASSERT(n >= 1 && h[0].off_dw == 0u && !h[0].cam_rel && dabs(h[0].fx - 2.894) < 0.002);
+        /* a slot cannot vouch for itself: {Proj, World} of an object, no camera in it, gives none by InvView */
+        {
+            double P[16], VPx[16]; int plain;
+            static uint32_t pw[48]; memset(pw, 0, sizeof(pw));
+            cam_read16(cw10416, 48, 1, P); put(pw, 0, P, 1); put(pw, 16, w0, 1); (void)VPx;
+            ASSERT(cam_split_vouched(pw, 48, h, CAM_MAX_HITS, &plain) == 0 && !plain);
+            double t1[3] = { 5.0, 2.0, -9.0 }, w1[16]; rot_y(0.3, 1.0, t1, w1); put(pw, 16, w1, 1);
+            ASSERT(cam_split_vouched(pw, 48, h, CAM_MAX_HITS, &plain) == 0 && !plain);
+        }
         printf("E InvView vouches: CUSA10416 pass and object give one camera by one layout, CUSA02532 keeps its plain ViewProj\n");
     }
     printf("DRIVER OK\n");

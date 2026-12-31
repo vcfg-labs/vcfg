@@ -210,6 +210,7 @@ int camfit_add(camfit_t *f, const float pred[CAMFIT_CELLS][2], const float own[C
     for (uint32_t i = 0; i < n; i++) cf_t[i] = cf_fabs(cf_o[0][i] - cf_p[0][i]) + cf_fabs(cf_o[1][i] - cf_p[1][i]);
     f->err = n ? cf_kth(cf_t, n, n / 2u) : 0.0f;
     f->verdict = CAMFIT_UNDECIDED;
+    if (k < CAMFIT_MIN_CELLS) return CAMFIT_UNDECIDED;   // nothing new: the points of the ring have had their verdict (a still camera counted one of them ten times)
     if (n < CAMFIT_MIN_PTS) {
         memset(f->a, 0, sizeof(f->a)); memset(f->r2, 0, sizeof(f->r2)); memset(f->nin, 0, sizeof(f->nin));
         f->mov[0] = f->mov[1] = 0;

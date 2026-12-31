@@ -2785,7 +2785,7 @@ static volatile uint32_t cv_cam_hold;   /* a recording of camera frames (shotseq
 #endif
 static int canvas_cam_turn(uint32_t seq)
 {
-    if (cv_cam_wait < CV_CAM_WAIT || g_cv_lite >= 3 || !gv_cam_mv_on()) return 0;
+    if (cv_cam_wait < CV_CAM_WAIT || cv_mv_lead || g_cv_lite >= 3 || !gv_cam_mv_on()) return 0;   /* a LEAD builds the picture already */
 #ifdef CV_CAM_HOLD
     if (cv_cam_hold && cv_cam_conf) return 1;
 #endif

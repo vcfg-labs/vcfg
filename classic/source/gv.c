@@ -4660,6 +4660,11 @@ static void camfit_own_put(const float *st, int has_z)
     const uint32_t f_now = __atomic_load_n(&R.frames, __ATOMIC_RELAXED);
     if (has_z) { g_cf_z_f = f_now; g_cf_z_seen = 1u; }
     else if (g_cf_z_seen && (uint32_t)(f_now - g_cf_z_f) <= CF_Z_FRESH) return;
+    // a frame in which hardly a cell changed (a still camera, fog, a dark room) says nothing about a matrix: it is not kept, so it is
+    // no check either. It was one, and a candidate was given up after 45 of them although nothing had moved
+    static camfit_ownf_t t;
+    if (camfit_own(st, t.own, t.boff, has_z ? t.z : NULL, &t.mask) < CAMFIT_MIN_CELLS) return;
+    t.frame = f_now; t.has_z = has_z;
     uint32_t slot = g_cfo_w % CFO_N;
     for (uint32_t k = 0; k < CFO_N; k++) {
         const cf_own_ent_t *c = &g_cfo[(g_cfo_w + k) % CFO_N];
@@ -4669,9 +4674,7 @@ static void camfit_own_put(const float *st, int has_z)
     const uint32_t q = e->seq;
     __atomic_store_n(&e->seq, q + 1u, __ATOMIC_RELEASE);
     __atomic_thread_fence(__ATOMIC_SEQ_CST);
-    e->o.frame = __atomic_load_n(&R.frames, __ATOMIC_RELAXED);
-    e->o.has_z = has_z;
-    camfit_own(st, e->o.own, e->o.boff, has_z ? e->o.z : NULL, &e->o.mask);
+    e->o = t;
     __atomic_store_n(&e->seq, q + 2u, __ATOMIC_RELEASE);
     __atomic_store_n(&g_cfo_w, slot + 1u, __ATOMIC_RELEASE);
 }
@@ -4825,6 +4828,7 @@ static int gvcam_fit_step(cam_trust_t *tr, uint32_t key, uint32_t gen, uint64_t 
     cf_cand_t *m = &g_cfc[ci];
     camfit_judge_t *jd = camfit_judge_for(ci, key, gen, f_curr);
     if (!jd) return 0;
+    if (g_cammv && cv && cv->cam_rel) return cam_trust_apply(tr, 0);   // no world position in it: the follow could not use it (camfollow.h), and a trust ends the search
     camfit_judge_pair(jd, f_curr, f_prev, camfit_skip(pv, cv, hst, f_prev, f_curr), hom, pv, cv);
     static camfit_ownf_t own[CFO_N];   // gvcam's evaluation thread only; too large for its stack
     const uint32_t n = camfit_own_since(jd->have_done, jd->done_f, own);
@@ -4875,7 +4879,7 @@ static int gvcam_fit_step(cam_trust_t *tr, uint32_t key, uint32_t gen, uint64_t 
             gvcam_say(t);
         }
         m->last = v;
-        if (tr->trusted) { m->proven = 1; __atomic_store_n(&g_cf_z_done, 1, __ATOMIC_RELAXED); }
+        if (tr->trusted) { m->proven = 1; __atomic_store_n(&g_cf_z_done, 1, __ATOMIC_RELAXED); break; }   // the frames behind it are not judged any more
         if (s == -2) {   // refused for good: no more depth stand-in frames for it, its judge freed
             m->final = 1;
             if (m->pool >= 0 && g_cfj_owner[m->pool] == ci) g_cfj_owner[m->pool] = -1;
@@ -4892,8 +4896,9 @@ int gv_camfit_want_z(void)
 {
 #if GV_CAMFIT
     // the tick runs only while gvcam evaluates: once it stops (trusted, done, off, stuck) the last value expires
+    const int want = __atomic_load_n(&g_cf_want, __ATOMIC_ACQUIRE);   // first: the frame is written before it
     const uint32_t f = __atomic_load_n(&g_cf_want_f, __ATOMIC_ACQUIRE);
-    return __atomic_load_n(&g_cf_want, __ATOMIC_ACQUIRE) && !__atomic_load_n(&g_cf_z_done, __ATOMIC_RELAXED) &&
+    return want && !__atomic_load_n(&g_cf_z_done, __ATOMIC_RELAXED) &&
            (uint32_t)(__atomic_load_n(&R.frames, __ATOMIC_RELAXED) - f) <= 60u;
 #else
     return 0;
