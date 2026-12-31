@@ -181,7 +181,7 @@ static int cf_axis(camfit_t *f, int ax, uint32_t n, int *line)
 
 int camfit_add(camfit_t *f, const float pred[CAMFIT_CELLS][2], const float own[CAMFIT_CELLS][2], uint64_t ok)
 {
-    f->frames++;
+    f->frames++; f->fresh = 0u;
     uint32_t k = 0, far = 0, fr = f->head % CAMFIT_FR;
     for (uint32_t j = 0; j < CAMFIT_CELLS; j++) {
         if (!(ok >> j & 1u)) continue;
@@ -195,6 +195,7 @@ int camfit_add(camfit_t *f, const float pred[CAMFIT_CELLS][2], const float own[C
         f->far[fr] = (uint8_t)far;
         f->head = (f->head + 1u) % CAMFIT_FR;
         if (f->stored < CAMFIT_FR) f->stored++;
+        f->fresh = 1u;
     }
     uint32_t n = 0;
     f->nfar = 0;
@@ -229,7 +230,7 @@ int camfit_pick_lag(const camfit_t lag[CAMFIT_LAGS])
         if (lag[l].npts < CAMFIT_MIN_PTS) continue;
         uint32_t others = 0, under = 0;
         for (uint32_t k = 0; k < CAMFIT_LAGS; k++) {
-            if (k == l || lag[k].npts < CAMFIT_MIN_PTS) continue;
+            if (k == l || lag[k].npts < CAMFIT_CMP_PTS) continue;
             others++;
             under += lag[l].err < CAMFIT_LAG_RATIO * lag[k].err;
         }
@@ -390,8 +391,12 @@ int camfit_trust(uint32_t good, uint32_t evals, uint32_t bad_total)
 int camfit_counts(const camfit_judge_t *jd, int verdict, uint32_t *few)
 {
     if (verdict) return 1;
-    for (uint32_t l = 0; l < CAMFIT_LAGS; l++) if (jd->lag[l].npts >= CAMFIT_MIN_PTS) return 1;
-    return ++*few % CAMFIT_FEW == 0u;
+    int told = 0, proves = 0;
+    for (uint32_t l = 0; l < CAMFIT_LAGS; l++) {
+        told |= jd->lag[l].npts >= CAMFIT_MIN_PTS && jd->lag[l].fresh;
+        proves |= jd->lag[l].verdict == CAMFIT_PROVEN;
+    }
+    return (told && !proves) || ++*few % CAMFIT_FEW == 0u;
 }
 
 const char *camfit_verdict_name(int v)

@@ -42,6 +42,7 @@
 // error is under CAMFIT_LAG_RATIO of every other comparable lag's
 #define CAMFIT_LAGS      3u
 #define CAMFIT_LAG_RATIO .25f
+#define CAMFIT_CMP_PTS   60u      // points of a lag that another one is compared with (the picked one needs CAMFIT_MIN_PTS)
 #define CAMFIT_PAIRS     6u       // matrix pairs kept per candidate (by R.frames of the copy of T)
 
 enum { CAMFIT_REFUSED = -1, CAMFIT_UNDECIDED = 0, CAMFIT_PROVEN = 1 };
@@ -51,7 +52,7 @@ enum { CAMFIT_OK = 0, CAMFIT_SKIP_NAN, CAMFIT_SKIP_HOM, CAMFIT_SKIP_TORN, CAMFIT
 typedef struct {
     int16_t pt[CAMFIT_FR][CAMFIT_CELLS][4];   // predicted x, y, own x, y of the usable cells (1/64 display px)
     uint8_t n[CAMFIT_FR], far[CAMFIT_FR];     // far: cells left out, predicted flow over CAMFIT_PMAX
-    uint32_t head, stored, frames;
+    uint32_t head, stored, frames, fresh;     // fresh: the last frame was kept
     // last evaluation (log): per axis own = a * predicted + b
     float a[2], b[2], r2[2], sd[2], mr[2], rs[2], mp[2], off[2];   // rs: spread of the prediction, mp: its mean
     uint32_t nin[2], npts;                    // off: median of own - predicted; nin: inliers of the line (or offset)
@@ -112,7 +113,7 @@ uint32_t camfit_predict(const cam_hom_t *hom, const float boff[CAMFIT_CELLS][2],
 // one judged frame: the cells in ok go to the ring (a frame with fewer than CAMFIT_MIN_CELLS is not kept), the fit is
 // evaluated over the ring; returns the verdict (also in f->verdict)
 int camfit_add(camfit_t *f, const float pred[CAMFIT_CELLS][2], const float own[CAMFIT_CELLS][2], uint64_t ok);
-// the lag whose error is under CAMFIT_LAG_RATIO of every other lag with CAMFIT_MIN_PTS points (at least one other),
+// the lag whose error is under CAMFIT_LAG_RATIO of every other lag with CAMFIT_CMP_PTS points (at least one other),
 // itself with CAMFIT_MIN_PTS points; -1 none
 int camfit_pick_lag(const camfit_t lag[CAMFIT_LAGS]);
 // the verdict over the lags: the picked lag's; with none picked, refused when all CAMFIT_LAGS have CAMFIT_MIN_PTS points
@@ -144,13 +145,14 @@ const camfit_pair_t *camfit_judge_pair_of(const camfit_judge_t *jd, uint32_t f);
 // matrix pair) and no refused one. A proven frame speaks for CAMFIT_MIN_PTS points and more on a line of slope 1, so the 30 of the old
 // judge (one block match each) are not needed, and a title that moves its camera from binding to binding never reached them in one
 // place (CUSA05571, CUSA00411: 4 to 17 of 30, then another binding from 0). The picture has a gate of its own: 30 good canvas checks
-#define CAMFIT_TRUST_GOOD  8u
+#define CAMFIT_TRUST_GOOD  5u
 #define CAMFIT_TRUST_EVALS 3u
 int camfit_trust(uint32_t good, uint32_t evals, uint32_t bad_total);
-// does an undecided frame count among the checks that end a candidate (gvcam.h, 45 without a good one)? With CAMFIT_MIN_PTS points at some
-// lag, yes: there was something to say and it said nothing. With fewer nobody could have been judged: in fast turns the own flow has few cells
-// that hold, and the right matrix was thrown out and banned for it (CUSA05571, 53 points of 120). One in CAMFIT_FEW counts then, so that a
-// matrix that never gets points does not keep its place for ever
+// does an undecided frame count among the checks that end a candidate (gvcam.h, 45 without a good one)? When it was kept at a lag that has
+// CAMFIT_MIN_PTS points and no lag proves, yes: there was something to say and it said nothing. Otherwise nobody could have been judged: in fast
+// turns the own flow has few cells that hold, and the right matrix was thrown out and banned with 53 points of 120, and with 129 on a line of
+// slope 1.00 that only waited for a lag to be compared with (CUSA05571). One in CAMFIT_FEW counts then, so that a matrix that never gets
+// points does not keep its place for ever
 #define CAMFIT_FEW 4u
 int camfit_counts(const camfit_judge_t *jd, int verdict, uint32_t *few);
 

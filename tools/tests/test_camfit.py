@@ -153,11 +153,16 @@ int main(void)
         ASSERT(c == 44u && camfit_counts(&few, CAMFIT_UNDECIDED, &n) == 1);
         ASSERT(camfit_counts(&few, CAMFIT_REFUSED, &n) && camfit_counts(&few, CAMFIT_PROVEN, &n));
         few.lag[2].npts = CAMFIT_MIN_PTS;
-        for (int i = 0; i < 10; i++) ASSERT(camfit_counts(&few, CAMFIT_UNDECIDED, &n) == 1);
+        few.lag[2].fresh = 1u; for (int i = 0; i < 10; i++) ASSERT(camfit_counts(&few, CAMFIT_UNDECIDED, &n) == 1);
+        few.lag[2].verdict = CAMFIT_PROVEN; c = 0; for (int i = 0; i < 40; i++) c += (uint32_t)camfit_counts(&few, CAMFIT_UNDECIDED, &n);
+        ASSERT(c == 10u);                                   /* on the line, but nothing to compare its lag with yet */
+        few.lag[2].verdict = CAMFIT_UNDECIDED; few.lag[2].fresh = 0u; c = 0; for (int i = 0; i < 40; i++) c += (uint32_t)camfit_counts(&few, CAMFIT_UNDECIDED, &n);
+        ASSERT(c == 10u);                                   /* the frame was not kept: nothing new */
     }
-    ASSERT(!camfit_trust(7u, 5u, 0u) && !camfit_trust(30u, 2u, 0u) && !camfit_trust(12u, 4u, 1u) && camfit_trust(8u, 3u, 0u));   /* the search ends */
-    L[0].err = 0.4f; L[1].err = 0.1f; L[1].npts = CAMFIT_MIN_PTS - 50u; L[2].err = 5.0f; ASSERT(camfit_pick_lag(L) == 0);   /* lag 1 too few */
-    L[2].npts = CAMFIT_MIN_PTS - 50u; ASSERT(camfit_pick_lag(L) == -1);   /* no other lag to compare with */
+    ASSERT(!camfit_trust(4u, 5u, 0u) && !camfit_trust(30u, 2u, 0u) && !camfit_trust(12u, 4u, 1u) && camfit_trust(5u, 3u, 0u));   /* the search ends */
+    L[0].err = 0.4f; L[1].err = 0.1f; L[1].npts = CAMFIT_CMP_PTS - 1u; L[2].err = 5.0f; ASSERT(camfit_pick_lag(L) == 0);   /* lag 1 too few */
+    L[2].npts = CAMFIT_CMP_PTS; ASSERT(camfit_pick_lag(L) == 0);   /* half the points are enough to compare with */
+    L[2].npts = CAMFIT_CMP_PTS - 1u; ASSERT(camfit_pick_lag(L) == -1);   /* no other lag to compare with */
     for (int l = 0; l < 3; l++) L[l].npts = 200u;
     ASSERT(camfit_lag_verdict(L, -1) == CAMFIT_PROVEN);   /* all agree */
     L[2].verdict = CAMFIT_REFUSED;
