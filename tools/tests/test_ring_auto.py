@@ -78,8 +78,10 @@ class TestRingAuto(unittest.TestCase):
 
     def test_ring_a_two_buffers(self) -> None:
         live = (SRC / "canvas_live.h").read_text(encoding="utf-8")
-        fn = between(live, "static int canvas_ring_a(uint32_t b_index)\n{", "\n}\n") + "\n}\n"
-        self.assertIn("if (!g_cv_ring_auto) return -1;", fn)
+        fn = between(live, "static int canvas_ring_from(uint32_t b_index, int two)", "\n}\n") + "\n}\n"
+        one = "static int canvas_ring_a(uint32_t b_index) { return canvas_ring_from(b_index, g_cv_ring_auto); }\n"
+        self.assertIn(one, live)
+        fn += one
         cc = next((shutil.which(c) for c in ("clang", "cc", "gcc") if shutil.which(c)), None)
         if not cc:
             self.skipTest("no host C compiler")
