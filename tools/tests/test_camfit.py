@@ -722,6 +722,50 @@ def part_d():
           "vector target present -> no stand-in;", r.stdout.strip().splitlines()[-1])
 
 
+E_MAIN = r"""
+static struct { volatile uint32_t frames; } R;
+@RING@
+int main(void)
+{
+    static float st[8192];
+    static camfit_ownf_t out[CFO_N];
+    uint32_t done = 0;
+    int have = 0, checked = 0;
+    for (uint32_t f = 1; f <= 400; f++) {
+        R.frames = f;
+        if (f % 25u == 0u && (f / 25u) % 2u) camfit_copy_note(f);   // odd copies: the note before the own frame
+        camfit_own_put(st, f & 1u);
+        if (f % 25u == 0u && !((f / 25u) % 2u)) camfit_copy_note(f);   // even copies: the own frame of T came first
+        if (f % 25u == 3u && f > 50u) {   // an evaluation of the pair at T = f - 3, ~a frame later each time
+            const uint32_t n = camfit_own_since(have, done, out);
+            ASSERT(n > 0);
+            for (uint32_t i = 1; i < n; i++) ASSERT((int32_t)(out[i].frame - out[i - 1].frame) > 0);
+            for (uint32_t t = f - 28u; t <= f - 3u; t += 25u)   // this pair's frames and the last pair's
+                for (uint32_t l = 0; l < CAMFIT_LAGS; l++) {
+                    int got = 0;
+                    for (uint32_t i = 0; i < n; i++) got |= out[i].frame == t + l;
+                    if (!got) printf("missing own frame %u (pair %u, lag %u) at eval %u\n", t + l, t, l, f);
+                    ASSERT(got);
+                    checked++;
+                }
+            done = f - 28u; have = 1;
+        }
+    }
+    printf("E ring: %d own frames of pairs kept until their evaluation\nDRIVER OK\n", checked);
+    return 0;
+}
+"""
+
+
+def part_e():
+    src = (HERE.parents[1] / "classic" / "source" / "gv.c").read_text(encoding="utf-8")
+    i = src.index("#define CFO_N")
+    ring = src[i:src.index("// per candidate: its fit key", i)]
+    out = T.run_c("camfit_ring", HEAD + E_MAIN.replace("@RING@", ring), "-O1")
+    print("E: own-flow ring keeps frames T .. T+2 of the last copies across ~25-frame evaluation gaps (either order of "
+          "copy note and own frame):", out.strip().splitlines()[-2])
+
+
 def main() -> None:
     if len(sys.argv) == 3 and sys.argv[1] == "--replay":
         replay(sys.argv[2])
@@ -729,6 +773,7 @@ def main() -> None:
     part_a()
     part_bc()
     part_d()
+    part_e()
     print("test_camfit: OK")
 
 

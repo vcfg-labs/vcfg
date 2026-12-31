@@ -2224,6 +2224,8 @@ static void gvcam_fit_tick(void);
                    (c)->base, (ci), (bank), (hom), (pv), (cv), (hst), (f_prev), (f_curr), (zgrid), (zrev), (gw), (gh), (ev))
 #define GVCAM_FIT_ARM() gvcam_fit_arm()
 #define GVCAM_FIT_TICK() gvcam_fit_tick()
+static void camfit_copy_note(uint32_t f);
+#define GVCAM_FIT_COPY(f) camfit_copy_note(f)
 #endif
 #include "gvcam.h"     // Stage 1 camera CB observation: uses the statics + gvpairs above
 #include "camfollow.h" // camnet: cam_mv follow of the trusted camera CB (inert without /data/bb_probe/cam_mv)
@@ -4587,16 +4589,42 @@ static void gvf_tick(void)
 // B points in the raw value). gvcam (IO thread) keeps the last matrix pairs of each candidate (camfit_judge_t) and fits
 // each own-flow frame F against the pairs of F - 0, 1, 2 side by side: the lag is measured, not guessed. Each ring entry
 // has a sequence word (odd while written): the reader copies it and drops a copy that changed under it.
-#define CFO_N 8u
+// gvcam evaluates a pair of copies (T-1, T) every ~25 frames, so a pair at T is fitted against the own flow of frames
+// T .. T + CAMFIT_LAGS - 1, which must outlive the frames that come before the next evaluation: an entry of those
+// frames for one of the last CF_NOTE_N copies is pinned and the writer passes over it (oldest entry when all are)
+#define CFO_N 16u
+#define CF_NOTE_N 3u
 typedef struct {
     volatile uint32_t seq;
     camfit_ownf_t o;
 } cf_own_ent_t;
 static cf_own_ent_t g_cfo[CFO_N];
 static volatile uint32_t g_cfo_w;
+static volatile uint32_t g_cf_note[CF_NOTE_N], g_cf_note_w;
+// submit thread (gvcam_resolve_slot): the copy of frame T of a pair
+static void camfit_copy_note(uint32_t f)
+{
+    const uint32_t w = g_cf_note_w;
+    __atomic_store_n(&g_cf_note[w % CF_NOTE_N], f, __ATOMIC_RELAXED);
+    __atomic_store_n(&g_cf_note_w, w + 1u, __ATOMIC_RELEASE);
+}
+static int camfit_pinned(uint32_t frame)
+{
+    const uint32_t w = __atomic_load_n(&g_cf_note_w, __ATOMIC_ACQUIRE), n = w < CF_NOTE_N ? w : CF_NOTE_N;
+    for (uint32_t i = 0; i < n; i++)
+        if ((uint32_t)(frame - __atomic_load_n(&g_cf_note[(w - 1u - i) % CF_NOTE_N], __ATOMIC_RELAXED)) < CAMFIT_LAGS)
+            return 1;
+    return 0;
+}
+// canvas thread, the only writer
 static void camfit_own_put(const float *st, int has_z)
 {
-    cf_own_ent_t *e = &g_cfo[g_cfo_w % CFO_N];
+    uint32_t slot = g_cfo_w % CFO_N;
+    for (uint32_t k = 0; k < CFO_N; k++) {
+        const cf_own_ent_t *c = &g_cfo[(g_cfo_w + k) % CFO_N];
+        if (!c->seq || !camfit_pinned(c->o.frame)) { slot = (g_cfo_w + k) % CFO_N; break; }
+    }
+    cf_own_ent_t *e = &g_cfo[slot];
     const uint32_t q = e->seq;
     __atomic_store_n(&e->seq, q + 1u, __ATOMIC_RELEASE);
     __atomic_thread_fence(__ATOMIC_SEQ_CST);
@@ -4604,7 +4632,7 @@ static void camfit_own_put(const float *st, int has_z)
     e->o.has_z = has_z;
     camfit_own(st, e->o.own, e->o.boff, has_z ? e->o.z : NULL, &e->o.mask);
     __atomic_store_n(&e->seq, q + 2u, __ATOMIC_RELEASE);
-    __atomic_store_n(&g_cfo_w, g_cfo_w + 1u, __ATOMIC_RELEASE);
+    __atomic_store_n(&g_cfo_w, slot + 1u, __ATOMIC_RELEASE);
 }
 // the entries newer than 'after' (all when !have), oldest first; returns their number
 static uint32_t camfit_own_since(int have, uint32_t after, camfit_ownf_t out[CFO_N])
@@ -4757,7 +4785,7 @@ static int gvcam_fit_step(cam_trust_t *tr, uint32_t key, uint32_t gen, uint64_t 
     camfit_judge_t *jd = camfit_judge_for(ci, key, gen, f_curr);
     if (!jd) return 0;
     camfit_judge_pair(jd, f_curr, f_prev, camfit_skip(pv, cv, hst, f_prev, f_curr), hom, pv, cv);
-    camfit_ownf_t own[CFO_N];
+    static camfit_ownf_t own[CFO_N];   // gvcam's evaluation thread only; too large for its stack
     const uint32_t n = camfit_own_since(jd->have_done, jd->done_f, own);
     int step = 0;
     for (uint32_t i = 0; i < n; i++) {

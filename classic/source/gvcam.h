@@ -68,6 +68,10 @@ static int gvdm_kind_n(const void *a, const void *b) { return GVCAM_MEM_KIND(a)[
 #ifndef GVCAM_FIT_ARM
 #define GVCAM_FIT_ARM() do { } while (0)
 #endif
+// camfit (gv.c): R.frames of a new copy of frame T (slot 1): the own-flow frames a pair of it is fitted against are kept
+#ifndef GVCAM_FIT_COPY
+#define GVCAM_FIT_COPY(f) do { } while (0)
+#endif
 // camfit (gv.c): once per evaluation call, before the candidates (raw lines, the depth stand-in request)
 #ifndef GVCAM_FIT_TICK
 #define GVCAM_FIT_TICK() do { } while (0)
@@ -855,6 +859,7 @@ static void gvcam_resolve_slot(int bank, int s)
     GCAM.slot_cb_mask[bank][s] = 0;
     GCAM.slot_skip[bank][s] = 0;
     GCAM.slot_frame[bank][s] = R.frames;
+    if (s == 1) GVCAM_FIT_COPY(R.frames);
     gvcam_plan_t pl;
     gvcam_plan_read(&pl);
     int nw = pl.nwatch;
