@@ -534,6 +534,18 @@ int main(int argc, char **argv)
     { int k = 0; while (cv_gov_tier != CV_GOV_FULL) { ASSERT(++k <= 30 * 30); run_cost(); } }
     { int k = 0; while (cv_gov_probing) { ASSERT(++k <= GOV_LONG_F); run_cost(); } }
     ASSERT(cv_gov_tier == CV_GOV_FULL && seen("kept"));
+    /* 8c. QUANT / TIE (console CUSA10213): as 8, but every rate with FG on 3 refreshes (20.0 fps at 60 Hz) and 30 without: FULL even with
+       LITE on a refresh divisor gives way to LITE, the cheaper one; the probe pause doubles as after any failed probe */
+    canvas_forget_pool();
+    arm_std_mv();
+    (void)cv_gov_down(CV_GOV_LITE, sim_now);
+    log_clear();
+    gov_cost(50050u, 50050u, 50050u, 33367u);
+    { int k = 0; while (!cv_gov_probing) { ASSERT(++k <= 20 * 30); run_cost(); } }
+    ASSERT(cv_gov_tier == CV_GOV_FULL);
+    { uint32_t bo = cv_gov_backoff; int k = 0; while (cv_gov_probing) { ASSERT(++k <= GOV_LONG_F); run_cost(); }
+      ASSERT(cv_gov_tier == CV_GOV_LITE && seen("even on a refresh divisor, the cheaper tier") && cv_gov_backoff == bo + 1u); }
+    printf("gov 8c: FULL even with LITE at 20.0 fps on a refresh divisor: LITE, probe backoff %u\n", cv_gov_backoff);
 
     /* 9. Console 2026-11-20 / beta13: the game itself late (42 ms with FG, 41.8 without) on FULL: measured at once
        (the first measurement waits for no pause), FULL kept, LITE / CHEAP never; while it stays late the measurement
