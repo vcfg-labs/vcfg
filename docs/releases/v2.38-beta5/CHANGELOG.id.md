@@ -59,6 +59,7 @@ Gambarnya rusak di game seperti itu? Matikan FG di game itu.
 
 ## Lebih sedikit crash, lebih sedikit alarm palsu
 - Uncharted 4 sekarang berjalan dengan frame generation.
+- Horizon Zero Dawn tidak lagi crash saat video dimulai. Penghitung kami mengambil memori terakhir milik game.
 - PS4 Pro: tidak ada lagi hang atau layar hitam tepat setelah mulai saat tidak ada ruang untuk gambar kami.
 - Menutup game terlalu cepat, atau percobaan ukuran render lebih kecil yang gagal, tidak lagi mematikan FG atau 120 Hz untuk game itu.
 
@@ -73,7 +74,7 @@ Gambarnya rusak di game seperti itu? Matikan FG di game itu.
 - The Crew 2: panah rute dan label terlihat ganda saat berkendara.
 - FG beristirahat saat game itu sendiri turun di bawah 25 fps.
 - Resident Evil 2: saat game berjalan sendiri lebih cepat dari sekitar 40 fps, FG tetap mati. Force FG menyalakannya.
-- Horizon Zero Dawn dan Ghost of Tsushima: game bisa crash dengan "Upscaling". Kalau itu terjadi, biarkan "Upscaling" mati.
+- Ghost of Tsushima: game bisa crash dengan "Upscaling". Kalau itu terjadi, biarkan "Upscaling" mati.
 - Death Stranding: game bisa crash setelah beberapa waktu dengan frame generation. Perbaikan direncanakan untuk beta berikutnya.
 
 ## Sudah diuji

@@ -59,6 +59,7 @@
 
 ## 更少崩溃，更少误报
 - Uncharted 4 现在可以配合帧生成运行。
+- Horizon Zero Dawn 在视频开始播放时不再崩溃。之前我们的计数器占用了游戏最后的内存。
 - PS4 Pro：在没有地方放我们画面的情况下，启动后不再立即卡死或黑屏。
 - 过早关闭游戏，或尝试更小渲染尺寸失败，不再导致该游戏的 FG 或 120 Hz 被关闭。
 
@@ -73,7 +74,7 @@
 - The Crew 2：驾驶时路线箭头和标签看起来有重影。
 - 当游戏本身低于 25 fps 时，FG 会暂停。
 - Resident Evil 2：当它自身运行速度高于约 40 fps 时，FG 保持关闭。Force FG 可以将其开启。
-- Horizon Zero Dawn 和 Ghost of Tsushima：开启 "Upscaling" 时游戏可能崩溃。如果发生这种情况，请保持 "Upscaling" 关闭。
+- Ghost of Tsushima：开启 "Upscaling" 时游戏可能崩溃。如果发生这种情况，请保持 "Upscaling" 关闭。
 - Death Stranding：开启帧生成时，游戏可能在运行一段时间后崩溃。修复计划在下一个测试版中推出。
 
 ## 已测试

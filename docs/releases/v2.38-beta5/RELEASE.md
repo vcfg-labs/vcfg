@@ -61,6 +61,7 @@ Is the picture broken in such a game? Turn FG off there.
 
 ## Fewer crashes, fewer false alarms
 - Uncharted 4 now runs with frame generation.
+- Horizon Zero Dawn no longer crashes when a video starts. Our counter had taken the last memory of the game.
 - PS4 Pro: no more freeze or black screen right after the start where our picture had no room.
 - Closing a game early, or a failed try of a smaller render size, no longer switches FG or 120 Hz off for that game.
 
@@ -75,7 +76,7 @@ Is the picture broken in such a game? Turn FG off there.
 - The Crew 2: route arrows and labels look doubled while driving.
 - FG rests where a game itself falls below 25 fps.
 - Resident Evil 2: where it runs faster than about 40 fps by itself, FG stays off. Force FG turns it on.
-- Horizon Zero Dawn and Ghost of Tsushima: the game can crash with Upscaling. If it does, leave Upscaling off.
+- Ghost of Tsushima: the game can crash with Upscaling. If it does, leave Upscaling off.
 - Death Stranding: the game can crash after some time with frame generation. A repair is planned for the next beta.
 
 ## Tested

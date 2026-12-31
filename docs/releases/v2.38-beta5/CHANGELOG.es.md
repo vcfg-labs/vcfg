@@ -59,6 +59,7 @@ Probablemente todavía no, pero queremos los registros igualmente:
 
 ## Menos cierres, menos falsas alarmas
 - Uncharted 4 ahora funciona con generación de fotogramas.
+- Horizon Zero Dawn ya no se cierra cuando empieza un vídeo. Nuestro contador se quedaba con la última memoria del juego.
 - PS4 Pro: se acabaron los bloqueos o la pantalla negra justo después del arranque cuando no había sitio para nuestra imagen.
 - Cerrar un juego pronto, o un intento fallido con un tamaño de renderizado menor, ya no desactiva FG ni los 120 Hz en ese juego.
 
@@ -73,7 +74,7 @@ Probablemente todavía no, pero queremos los registros igualmente:
 - The Crew 2: las flechas de ruta y las etiquetas se ven dobles al conducir.
 - FG descansa donde el propio juego baja de 25 fps.
 - Resident Evil 2: donde va por sí solo a más de unos 40 fps, FG se queda desactivada. Force FG la activa.
-- Horizon Zero Dawn y Ghost of Tsushima: el juego puede cerrarse con "Upscaling". Si pasa, deja "Upscaling" desactivado.
+- Ghost of Tsushima: el juego puede cerrarse con "Upscaling". Si pasa, deja "Upscaling" desactivado.
 - Death Stranding: el juego puede cerrarse después de un rato con generación de fotogramas. Hay un arreglo previsto para la próxima beta.
 
 ## Probado

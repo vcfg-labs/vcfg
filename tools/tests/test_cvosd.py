@@ -99,7 +99,7 @@ def run_c(name: str, code: str) -> str:
 def build_runtime_harness() -> str:
     cfg_struct = MAIN_C[MAIN_C.index("typedef struct {\n    int framegen;"):MAIN_C.index("} fg_config_t;") + len("} fg_config_t;")]
     fn_vov_ready = "\n".join(extract_func(MAIN_C, f) for f in (
-        "static int osd_alone(void)", "static int fg_next_start(void)", "static int menu_gv_canvas(void)", "static void *menu_memory(size_t sz, size_t align, long *phys)\n{", "static int vov_ready(void)"))
+        "static int osd_alone(void)", "static int fg_next_start(void)", "static int menu_gv_canvas(void)", "static void *menu_memory(size_t sz, size_t align, long *phys)\n{", "static void *vov_dm(size_t sz, size_t keep)", "static int vov_ready(void)"))
     fn_overlay_label = extract_func(MAIN_C, "static const char *overlay_label(int ov)")
     fn_vov_row = extract_func(MAIN_C, "static void vov_row(VovMenu *m,")
     fn_cv_osd_want = extract_func(MAIN_C, "static int cv_osd_want(void)")
@@ -412,6 +412,7 @@ static void reset_pad_state(void)
     g_pad_last_ts = 0; g_pad_last_raw = 0; g_pad_prev_nav = 0;
     g_vov_state = 0; g_vov_req = 0; g_flex_calls = 0; g_dm_calls = 0;
     g_flex_fail = 0; g_dm_fail = 0; g_log_n = 0; g_log_buf[0] = 0;
+    g_menu_va = NULL; g_menu_sz = 0;
     g_now_us = 1000000ull;
 }
 
@@ -528,6 +529,22 @@ int main(void)
     CHECK(vov_ready() == 1 && g_vov_state == 1 && g_flex_calls == 1);
     g_dm_fail = 0; g_canvas_mode = 1;
     g_valve_flex_work = 0;
+
+    /* 1e2b: little FlexibleMemory is left to the game: its thread stacks come from there (Horizon Zero Dawn, "BinkStartAsyncThread failed"). DirectMemory first,
+     *       two bitmaps with 8 MB kept, one with 2 MB kept when FlexibleMemory is as good as gone; the game's last only when there is nothing else */
+    for (int canvas = 0; canvas < 2; canvas++) {
+        reset_pad_state(); g_canvas_mode = canvas; g_flex_av = 0; g_dm_av = 0x3980000u;
+        CHECK(vov_ready() == 1 && g_flex_calls == 0 && g_dm_calls == 1 && g_menu_va && g_menu_sz == ((2u * VOV_BUF_SZ + 0xFFFFu) & ~(size_t)0xFFFFu) && g_dm_no_flex == 0);
+        reset_pad_state(); g_canvas_mode = canvas; g_dm_av = 0x408000u;                       /* 4 MB: in play */
+        CHECK(vov_ready() == 1 && g_flex_calls == 0 && g_dm_calls == 1 && g_menu_sz == ((VOV_BUF_SZ + 0xFFFFu) & ~(size_t)0xFFFFu));
+        reset_pad_state(); g_canvas_mode = canvas; g_flex_av = 0x400000u;                     /* 4 MB of FlexibleMemory: the 8 MB rule holds, and there is no such block */
+        CHECK(vov_ready() == 1 && g_flex_calls == 1 && g_dm_calls == 0 && !g_menu_va);
+        reset_pad_state(); g_canvas_mode = canvas; g_flex_av = 0; g_dm_av = 0x100000u;        /* nothing anywhere: as before */
+        CHECK(vov_ready() == 1 && g_flex_calls == 1 && g_dm_calls == 0 && !g_menu_va);
+        reset_pad_state(); g_canvas_mode = canvas; g_flex_av = 0x600000u + 0x100000u; g_dm_av = 0x3980000u;   /* room for two bitmaps, not for ten */
+        CHECK(vov_ready() == 1 && g_flex_calls == 1 && g_dm_calls == 0);
+    }
+    g_flex_av = 0x4000000u; g_dm_av = 0x1000000u; g_canvas_mode = 1;
 
     /* 1e3: let go too early. The first short press is only in the log (a game may use the buttons itself), a second one within 10 s says
      *      how the menu is opened, once; both down in passing is nothing, nor is a menu that was held open and closed */
