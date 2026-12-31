@@ -3048,10 +3048,14 @@ static void main_target_note(const pm4_frame_t *f)
         area = main_wide(r) * r->h; zw = r->w; zh = r->h;
     }
     // a frame cut short (a list cut, the structure changed) names only the targets before the cut: often the helpers of
-    // the scene and not the scene. It does not replace the scene of a whole frame; before one it may only make it larger
+    // the scene and not the scene. It does not replace the scene of a whole frame; before one it may only make it larger.
+    // With twice the depth tested draws it is another, bigger scene and replaces it: a menu walked to its end must not stay
+    // the size for good when the game itself is only ever seen in cut frames
     if (f->abort) {
         const pm4_rt_t was = { .w = g_main_zw, .h = g_main_zh };
-        if (g_main_zwhole || !mostz || area <= main_wide(&was) * was.h) return;
+        const int bigger = mostz && mostz >= 2u * g_main_zdraws;
+        if (!bigger && (g_main_zwhole || !mostz || area <= main_wide(&was) * was.h)) return;
+        if (bigger) g_main_zwhole = 0;
     }
     g_main_zwhole |= !f->abort;
     g_main_zdraws = mostz;
