@@ -4633,6 +4633,11 @@ typedef struct {
 } cf_own_ent_t;
 static cf_own_ent_t g_cfo[CFO_N];
 static volatile uint32_t g_cfo_w;
+// A velocity target's frame has no depth of its own: the grid of the copies' frame stands in for it, one to two frames off, and in a
+// fast turn that bends the line (CUSA05571: slope 0.67 .. 0.94 with both kinds in the ring, 0.98 with depth frames alone). While the
+// depth stand-in frames come, only they are judged
+#define CF_Z_FRESH 60u
+static volatile uint32_t g_cf_z_f, g_cf_z_seen;
 static volatile uint32_t g_cf_note[CF_NOTE_N], g_cf_note_w;
 // submit thread (gvcam_resolve_slot): the copy of frame T of a pair
 static void camfit_copy_note(uint32_t f)
@@ -4652,6 +4657,9 @@ static int camfit_pinned(uint32_t frame)
 // canvas thread, the only writer
 static void camfit_own_put(const float *st, int has_z)
 {
+    const uint32_t f_now = __atomic_load_n(&R.frames, __ATOMIC_RELAXED);
+    if (has_z) { g_cf_z_f = f_now; g_cf_z_seen = 1u; }
+    else if (g_cf_z_seen && (uint32_t)(f_now - g_cf_z_f) <= CF_Z_FRESH) return;
     uint32_t slot = g_cfo_w % CFO_N;
     for (uint32_t k = 0; k < CFO_N; k++) {
         const cf_own_ent_t *c = &g_cfo[(g_cfo_w + k) % CFO_N];

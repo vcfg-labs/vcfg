@@ -764,7 +764,7 @@ int main(void)
     for (uint32_t f = 1; f <= 400; f++) {
         R.frames = f;
         if (f % 25u == 0u && (f / 25u) % 2u) camfit_copy_note(f);   // odd copies: the note before the own frame
-        camfit_own_put(st, f & 1u);
+        camfit_own_put(st, 0);
         if (f % 25u == 0u && !((f / 25u) % 2u)) camfit_copy_note(f);   // even copies: the own frame of T came first
         if (f % 25u == 3u && f > 50u) {   // an evaluation of the pair at T = f - 3, ~a frame later each time
             const uint32_t n = camfit_own_since(have, done, out);
@@ -781,7 +781,17 @@ int main(void)
             done = f - 28u; have = 1;
         }
     }
-    printf("E ring: %d own frames of pairs kept until their evaluation\nDRIVER OK\n", checked);
+    /* depth stand-in frames every second frame: the frames between them have no depth of their own and are left out; 60 frames after the
+       last one they count again (with both kinds the line bent: CUSA05571, slope 0.67 .. 0.94 in place of 0.98) */
+    for (uint32_t f = 401; f <= 500; f++) { R.frames = f; camfit_own_put(st, f & 1u); }
+    uint32_t n = camfit_own_since(1, 440u, out);
+    ASSERT(n > 0u);
+    for (uint32_t i = 0; i < n; i++) ASSERT(out[i].has_z && (out[i].frame & 1u));
+    for (uint32_t f = 501; f <= 570; f++) { R.frames = f; camfit_own_put(st, 0); }
+    n = camfit_own_since(1, 500u, out);
+    ASSERT(n > 0u);
+    for (uint32_t i = 0; i < n; i++) ASSERT(!out[i].has_z && out[i].frame >= 560u);
+    printf("E ring: %d own frames of pairs kept until their evaluation, without depth only while no stand-in frames come\nDRIVER OK\n", checked);
     return 0;
 }
 """

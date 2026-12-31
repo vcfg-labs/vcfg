@@ -287,6 +287,7 @@ static uint8_t *fixed_alloc(uint64_t at, size_t n)
 C_STUBS = r"""
 /* cam_mv host environment (main.c / gv.c side) */
 static int cam_on = 0, cam_cap_ok = 0, cam_conf_calls = 0, cam_conf_last = -1, cam_caps = 0;
+static int cam_strict = 0;   /* as the real one: a motion needs the matrix of the frame before (camfollow.h CF.seq) */
 static float cam_h[16];
 int gv_cam_mv_on(void) { return cam_on; }
 static uint32_t cam_static = 0;   /* F1: captures with unchanged matrix bytes */
@@ -296,7 +297,7 @@ uint32_t gv_cam_mv_static(void) { return cam_static; }
 int gv_cam_mv_live(void) { return cam_on && cam_cap_ok; }
 static float cv_sinf(float x) { while (x > 3.14159265f) x -= 6.2831853f; float t = x, s = x; for (int i = 1; i < 10; i++) { t *= -x * x / (float)((2 * i) * (2 * i + 1)); s += t; } return s; }
 static float cv_cosf(float x) { return cv_sinf(x + 1.5707963f); }
-int gv_cam_mv_capture(uint32_t seq, float h[16]) { (void)seq; cam_caps++; if (!cam_cap_ok) return 0; memcpy(h, cam_h, 64); return 1; }
+int gv_cam_mv_capture(uint32_t seq, float h[16]) { static uint32_t last; int prev = last + 1u == seq; last = seq; cam_caps++; if (!cam_cap_ok || (cam_strict && !prev)) return 0; memcpy(h, cam_h, 64); return 1; }
 void gv_cam_mv_confirm(int on) { cam_conf_calls++; cam_conf_last = on; }
 static uint32_t g_xcam_off = 0x1B800u;
 #define XCAM8_RSRC1 0x002C01C4u
@@ -518,11 +519,11 @@ int main(void)
     cv_cam_state = cam_state0; cv_cam_drops = cv_cam_good = cv_cam_bad = cv_cam_neutral = cv_cam_run = cv_cam_conf = 0u;
     cv_cam_wait = cv_cam_turns = 0u;
     arm_z_direct(); scan_cusa13323(1); io_tick(); log_clear();
-    uint32_t c0 = cv_cam_frames_all();
+    uint32_t c0 = cv_cam_frames_all(); cam_strict = 1;
     frames((int)CV_CAM_WAIT, 0, "t_wait");              /* the target alone, nothing to see in it */
     ASSERT(cv_cam_turns == 0u && cv_cam_frames_all() == c0 && cv_gov_vpend == 1u);
     for (int i = 0; i < 60; i++) { frame((seq & 1u) ? 1 : 0, 0.f, "t_half"); ASSERT(cv_gov_vpend == 1u); }
-    ASSERT(cv_cam_turns >= 30u && cv_cam_turns <= 32u && cv_cam_conf && seen("cam_mv camera vectors CONFIRMED"));   /* before: only after all its decodes had failed */
+    ASSERT(cv_cam_turns >= 30u && cv_cam_turns <= 33u && cv_cam_conf && seen("cam_mv camera vectors CONFIRMED"));   /* before: only after all its decodes had failed */
     uint32_t t0 = cv_cam_turns; log_clear();
     for (int i = 0; i < 1024; i++) frame((seq & 255u) < 192u ? 1 : 0, 0.f, "t_conf");
     ASSERT(cv_cam_turns - t0 == 768u && cv_cam_conf && !seen("no camera frame in a whole window") && !seen("dropped back"));

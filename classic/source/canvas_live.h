@@ -5393,7 +5393,15 @@ static uint32_t canvas_build_locked(uint32_t **out, uint64_t B, const uint64_t *
     int cammode = 0;
 #if CV_CAMMV
     float camh[16];
-    if (cv_gv_allow && !vtgt && g_cv_lite < 3 && gv_cam_mv_on() && canvas_cam_ready() && gv_cam_mv_capture(seq, camh) && z1080 &&
+    int cam_keep = 0;
+#if CV_CAM_TURNS
+    /* the target's own frame of the turns: the matrix is read all the same, the next frame needs this one as its previous */
+    cam_keep = vpend && cv_cam_wait >= CV_CAM_WAIT;
+#ifdef CV_VPROBE
+    if (study >= 0) cam_keep = 0;
+#endif
+#endif
+    if (cv_gv_allow && (!vtgt || cam_keep) && g_cv_lite < 3 && gv_cam_mv_on() && canvas_cam_ready() && gv_cam_mv_capture(seq, camh) && !vtgt && z1080 &&
         !zflat) {   /* a camera and one flat depth give one motion for everything, the hero too: no vectors from that, egomo neither */
         cammode = 1;
         vtgt = 1;
