@@ -10,6 +10,13 @@
 4. **Open the VCFG app once** and wait until you see your games. Done. Now start your games as always.
 5. **Turn on BinLoader in GoldHEN.** Newer versions call it **Payload Server**: Settings > GoldHEN > Server Settings. VCFG gets memory through it. If it is off, VCFG now shows a window. It says off, but the switch is on? Turn it off and on again.
 
+## In short
+- **120 Hz: a game that is light enough now runs at real 120 FPS** by itself, without frame generation.
+- **Cleaner picture** in The Crew 2, The Last of Us Part II, Uncharted 4, Resident Evil 2 and 4, Elden Ring and Sekiro.
+- **Uncharted 4 runs with FG. Horizon Zero Dawn no longer crashes when a video starts.**
+- New counter, new tab **05 CHECK-UP**, a window when BinLoader (Payload Server) is off, a New Year look.
+- **We need your logs:** FG now tries games that had no room for it before, the list is below.
+
 ## Experimental: FG for games that leave no free memory
 Some games take all video memory at the start, so FG found no room for its picture and stayed off. Beta5 tries new ways: inside the game's own display memory, and in memory the game reserved but does not use. After a crash it turns itself off for that game.
 
@@ -55,12 +62,13 @@ Is the picture broken in such a game? Turn FG off there.
 - Water, rain or fire no longer switch working vectors off.
 
 ## More frames
-- FPS lock 120 for 100 / 120 Hz displays: a light game can run at 120 without frame generation. If it runs too fast, set 60.
+- **120 Hz: a game that is light enough now runs at real 120 FPS**, all frames its own, without frame generation. You need a 100 / 120 Hz display: set 120 Hz and FPS lock 120. If the game runs too fast, set 60.
 - Force FG at 60 Hz: a game that runs at 35 to 57 fps keeps its own frames, and VCFG fills the gaps up to 60.
 - Several cases are repaired in which our own waiting cost frames. If a game still falls from 30 to 20 with FG on, please send the log.
 
 ## Fewer crashes, fewer false alarms
 - Uncharted 4 now runs with frame generation.
+- Horizon Zero Dawn no longer crashes when a video starts. Our counter had taken the last memory of the game.
 - PS4 Pro: no more freeze or black screen right after the start where our picture had no room.
 - Closing a game early, or a failed try of a smaller render size, no longer switches FG or 120 Hz off for that game.
 
@@ -75,7 +83,7 @@ Is the picture broken in such a game? Turn FG off there.
 - The Crew 2: route arrows and labels look doubled while driving.
 - FG rests where a game itself falls below 25 fps.
 - Resident Evil 2: where it runs faster than about 40 fps by itself, FG stays off. Force FG turns it on.
-- Horizon Zero Dawn and Ghost of Tsushima: the game can crash with Upscaling. If it does, leave Upscaling off.
+- Ghost of Tsushima: the game can crash with Upscaling. If it does, leave Upscaling off.
 - Death Stranding: the game can crash after some time with frame generation. A repair is planned for the next beta.
 
 ## Tested

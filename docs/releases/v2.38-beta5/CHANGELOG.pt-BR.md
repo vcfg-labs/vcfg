@@ -53,12 +53,13 @@ A imagem fica quebrada em um jogo desses? Desligue o FG nele.
 - Água, chuva ou fogo não desligam mais vetores que estão funcionando.
 
 ## Mais quadros
-- FPS lock 120 para telas de 100 / 120 Hz: um jogo leve pode rodar a 120 sem geração de quadros. Se ele ficar rápido demais, coloque 60.
+- **120 Hz: um jogo leve o bastante agora roda a 120 FPS reais**, com todos os quadros próprios, sem geração de quadros. É preciso uma tela de 100 / 120 Hz: coloque 120 Hz e FPS lock 120. Se o jogo ficar rápido demais, coloque 60.
 - Force FG a 60 Hz: um jogo que roda de 35 a 57 fps mantém os próprios quadros, e o VCFG preenche os espaços até 60.
 - Foram corrigidos vários casos em que a nossa própria espera custava quadros. Se um jogo ainda cair de 30 para 20 com o FG ligado, envie o log, por favor.
 
 ## Menos fechamentos, menos alarmes falsos
 - Uncharted 4 agora roda com geração de quadros.
+- Horizon Zero Dawn não fecha mais quando um vídeo começa. O nosso contador pegava a última memória do jogo.
 - PS4 Pro: chega de travamento ou tela preta logo depois de iniciar quando não havia espaço para a nossa imagem.
 - Fechar um jogo cedo, ou uma tentativa sem sucesso de um tamanho de renderização menor, não desliga mais o FG nem os 120 Hz nesse jogo.
 
@@ -73,7 +74,7 @@ A imagem fica quebrada em um jogo desses? Desligue o FG nele.
 - The Crew 2: as setas de rota e os rótulos aparecem duplicados ao dirigir.
 - O FG descansa onde o próprio jogo cai abaixo de 25 fps.
 - Resident Evil 2: onde ele roda sozinho acima de uns 40 fps, o FG fica desligado. Force FG liga.
-- Horizon Zero Dawn e Ghost of Tsushima: o jogo pode fechar com "Upscaling". Se isso acontecer, deixe "Upscaling" desligado.
+- Ghost of Tsushima: o jogo pode fechar com "Upscaling". Se isso acontecer, deixe "Upscaling" desligado.
 - Death Stranding: o jogo pode fechar depois de algum tempo com geração de quadros. Uma correção está prevista para a próxima beta.
 
 ## Testado

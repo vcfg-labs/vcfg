@@ -53,12 +53,13 @@ Probablemente todavía no, pero queremos los registros igualmente:
 - El agua, la lluvia o el fuego ya no desactivan los vectores que funcionan.
 
 ## Más fotogramas
-- FPS lock 120 para pantallas de 100 / 120 Hz: un juego ligero puede ir a 120 sin generación de fotogramas. Si va demasiado rápido, pon 60.
+- **120 Hz: un juego lo bastante ligero ahora va a 120 FPS reales**, con todos los fotogramas propios, sin generación de fotogramas. Hace falta una pantalla de 100 / 120 Hz: pon 120 Hz y FPS lock 120. Si el juego va demasiado rápido, pon 60.
 - Force FG a 60 Hz: un juego que va de 35 a 57 fps conserva sus propios fotogramas, y VCFG rellena los huecos hasta 60.
 - Se han corregido varios casos en los que nuestra propia espera costaba fotogramas. Si un juego todavía cae de 30 a 20 con FG activada, envía el registro, por favor.
 
 ## Menos cierres, menos falsas alarmas
 - Uncharted 4 ahora funciona con generación de fotogramas.
+- Horizon Zero Dawn ya no se cierra cuando empieza un vídeo. Nuestro contador se quedaba con la última memoria del juego.
 - PS4 Pro: se acabaron los bloqueos o la pantalla negra justo después del arranque cuando no había sitio para nuestra imagen.
 - Cerrar un juego pronto, o un intento fallido con un tamaño de renderizado menor, ya no desactiva FG ni los 120 Hz en ese juego.
 
@@ -73,7 +74,7 @@ Probablemente todavía no, pero queremos los registros igualmente:
 - The Crew 2: las flechas de ruta y las etiquetas se ven dobles al conducir.
 - FG descansa donde el propio juego baja de 25 fps.
 - Resident Evil 2: donde va por sí solo a más de unos 40 fps, FG se queda desactivada. Force FG la activa.
-- Horizon Zero Dawn y Ghost of Tsushima: el juego puede cerrarse con "Upscaling". Si pasa, deja "Upscaling" desactivado.
+- Ghost of Tsushima: el juego puede cerrarse con "Upscaling". Si pasa, deja "Upscaling" desactivado.
 - Death Stranding: el juego puede cerrarse después de un rato con generación de fotogramas. Hay un arreglo previsto para la próxima beta.
 
 ## Probado

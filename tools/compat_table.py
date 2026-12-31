@@ -76,12 +76,16 @@ def plain_status(status):
 
 
 def version_key(version):
-    """2.36 < 2.37-beta1 < 2.37-beta19 < 2.37. Unparseable versions sort first."""
-    m = re.match(r'^(\d+)\.(\d+)(?:-beta(\d+))?$', str(version))
+    """Sort key for X.Y[.Z][-(beta|rc)N]. Pre-releases sort before their release.
+
+    2.36 < 2.37-beta19 < 2.37-rc1 < 2.37 < 2.37.1-rc1 < 2.37.1. Missing Z equals 0.
+    Unparseable versions sort first.
+    """
+    m = re.fullmatch(r'(\d+)\.(\d+)(?:\.(\d+))?(?:-(beta|rc)(\d+))?', str(version))
     if not m:
-        return (-1, -1, -1, -1)
-    beta = m.group(3)
-    return (int(m.group(1)), int(m.group(2)), 0 if beta else 1, int(beta or 0))
+        return (-1, -1, -1, -1, -1)
+    stage = {'beta': 1, 'rc': 2}.get(m.group(4), 3)
+    return (int(m.group(1)), int(m.group(2)), int(m.group(3) or 0), stage, int(m.group(5) or 0))
 
 
 def last_version(title, fallback):

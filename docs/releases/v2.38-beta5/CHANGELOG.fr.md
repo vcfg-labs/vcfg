@@ -53,12 +53,13 @@ L'image est cassée dans un de ces jeux ? Désactivez-y la FG.
 - L'eau, la pluie ou le feu ne désactivent plus des vecteurs qui fonctionnent.
 
 ## Plus d'images
-- FPS lock 120 pour les écrans 100 / 120 Hz : un jeu léger peut tourner à 120 sans génération d'images. S'il va trop vite, réglez sur 60.
+- **120 Hz : un jeu assez léger tourne maintenant à 120 FPS réels**, avec uniquement ses propres images, sans génération d'images. Il faut un écran 100 / 120 Hz : réglez 120 Hz et FPS lock 120. Si le jeu va trop vite, réglez sur 60.
 - Force FG à 60 Hz : un jeu qui tourne entre 35 et 57 fps garde ses propres images, et VCFG comble les trous jusqu'à 60.
 - Plusieurs cas où notre propre attente coûtait des images sont corrigés. Si un jeu tombe encore de 30 à 20 avec la FG activée, envoyez le log, s'il vous plaît.
 
 ## Moins de plantages, moins de fausses alertes
 - Uncharted 4 tourne maintenant avec la génération d'images.
+- Horizon Zero Dawn ne plante plus au démarrage d'une vidéo. Notre compteur prenait la dernière mémoire du jeu.
 - PS4 Pro : plus de blocage ni d'écran noir juste après le démarrage quand il n'y avait pas de place pour notre image.
 - Fermer un jeu tôt, ou un essai raté avec une taille de rendu plus petite, ne désactive plus la FG ni le 120 Hz pour ce jeu.
 
@@ -73,7 +74,7 @@ L'image est cassée dans un de ces jeux ? Désactivez-y la FG.
 - The Crew 2 : les flèches d'itinéraire et les libellés apparaissent en double en roulant.
 - La FG se repose là où le jeu lui-même passe sous 25 fps.
 - Resident Evil 2 : là où il tourne de lui-même à plus d'environ 40 fps, la FG reste désactivée. Force FG l'active.
-- Horizon Zero Dawn et Ghost of Tsushima : le jeu peut planter avec "Upscaling". Si c'est le cas, laissez "Upscaling" désactivé.
+- Ghost of Tsushima : le jeu peut planter avec "Upscaling". Si c'est le cas, laissez "Upscaling" désactivé.
 - Death Stranding : le jeu peut planter au bout d'un moment avec la génération d'images. Une correction est prévue pour la prochaine bêta.
 
 ## Testé
