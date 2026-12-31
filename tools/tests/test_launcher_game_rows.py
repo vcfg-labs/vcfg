@@ -84,6 +84,33 @@ def main() -> None:
     print("test_launcher_game_rows: OK")
 
 
+def bin_off_window(h, sb):
+    """BinLoader is off: the window takes every button, CROSS or CIRCLE closes it and does nothing else"""
+    g = opened(h, sb, None)
+    key(h, sb, CIRCLE)
+    sb.app.tab = 0
+    for closes in (CROSS, CIRCLE):
+        sb.app.bin_off, fg = 1, g.s.fg
+        key(h, sb, TRIANGLE, RIGHT, DOWN)
+        assert sb.app.bin_off == 1 and sb.app.detail == 0 and g.s.fg == fg
+        assert h.lib.harness_key(ctypes.byref(sb.app), 0x08) != 0 and sb.app.bin_off == 1, "OPTIONS saves and leaves as ever"
+        key(h, sb, closes)
+        assert sb.app.bin_off == 0 and sb.app.detail == 0 and g.s.fg == fg
+    main_c = (ROOT / "launcher" / "src" / "main.c").read_text(encoding="utf-8").replace("\r\n", "\n")
+    fn = main_c[main_c.index("static int payload_port_state(void)"):]
+    fn = re.sub(r"//[^\n]*", "", fn[:fn.index("\n}\n")])
+    assert "connect(" not in fn and "listen(" not in fn and fn.index("bind(") < fn.index("net_close_sock(s)"), "a connection without a payload ends GoldHEN's server"
+    app_c = (ROOT / "launcher" / "src" / "app.c").read_text(encoding="utf-8").replace("\r\n", "\n")
+    win = app_c[app_c.index("static void draw_bin_off("):]
+    win = win[:win.index("\n}\n")]
+    lines = [t.replace('\\"', '"') for t in re.findall(r'"((?:[1-3]\. |Then )(?:[^"\\]|\\.)*)"', win)]
+    assert len(lines) == 4 and "Payload Server" in lines[1] and "BinLoader" in lines[1]
+    assert max(_real_widths(*(("Inter-Medium.ttf", 37, 0, t) for t in lines))) <= 1240 - 88
+    says = re.findall(r'"(BinLoader \(Payload Server\)[^"]+)"', main_c)
+    assert len(says) == 3 and max(_real_widths(*(("JetBrainsMono-Medium.ttf", 25, 0, t) for t in says))) <= 1920 - 2 * 77 and max(map(len, says)) < 120, says
+    print("8 BinLoader is off: the window, its texts, no connection to the port")
+
+
 def check(h: LauncherHarness) -> None:
     full = "framegen=1\nfg_ver=1\nrender_mode=2\nuncap_auto=1\nupscaler=0\nhud_protect=0\ncv_gv=0\nforce_fg=1\nfps_lock=40\nlock_rule=1\n"
     with Sandbox(h) as sb:                                                    # 1
@@ -253,11 +280,15 @@ def check(h: LauncherHarness) -> None:
     for hz in ("", "/100 HZ", "/120 HZ"):
         num, *lab = _real_widths(("InterDisplay-Medium.ttf", 80, -3, "120" if hz else "60"), *(("JetBrainsMono-Medium.ttf", 25, 1, w + hz) for w in ("QUALITY", "PERF")))
         assert max(lab) + 8 <= 403 - 2 * 22 - num, (hz, lab, num)
+    num, *lab = _real_widths(("InterDisplay-Medium.ttf", 80, -3, "120"), *(("JetBrainsMono-Medium.ttf", 25, 1, w) for w in ("120 HZ IN GAME", "100 HZ IN GAME")))
+    assert max(lab) + 8 <= 403 - 2 * 22 - num, ("FG off, 120 FPS", lab, num)
     for f in ("app.c", "main.c", "checkup.h"):   # checkup.h: its sentences are measured by test_checkup.py
         for ln in (ROOT / "launcher" / "src" / f).read_text(encoding="utf-8").splitlines():
             for w in re.findall(r'"((?:[^"\\\\]|\\\\.)*)"', re.split(r"(?:^|\s)// ", ln)[0]):
                 assert not re.search(r"\bL3\b(?! ?\+ ?R3| R3)|\b2\.37\b|render scale|\bupscaler\b(?!$)|fg version", w, re.I), (f, w)
     print("7 the texts fit, no old names")
+    with Sandbox(h) as sb:
+        bin_off_window(h, sb)
 
 
 if __name__ == "__main__":

@@ -4,8 +4,8 @@ CRT and does not run on Linux; this file does.
 
 C4. main.c: one notice per session on the io thread (inside VCFG_NETPOOL), one log line; the text is ASCII <= 80 and
     names what is off and what to turn on.
-C5. the general advice (a = 0) is not shown when the pool would change nothing: a native 60 fps game, the full canvas in
-    game memory, a frame the canvas cannot take. It stays for a canvas or a multiplier short of memory, and a skipped one
+C5. the general warning (a = 0) is not shown when the pool would change nothing: a native 60 fps game, a frame the canvas
+    cannot take. It comes with every canvas, the full one in game memory too (owner, 2026-12-31), and a skipped one
     does not hold back a later a = 1 / 2. a = 2 (R3 RETRY) only when a classic memo is on the disk: read at the start
     (g_memo_retry) or written by it (g_memo_canvas_next < 0); with no memo the next start tries the canvas (a = 1) and
     R3 RETRY would have nothing to forget. The functions are cut out of main.c and run.
@@ -32,6 +32,7 @@ static struct { int fps_lock; } g_cfg;
 static struct { int src; } g_sfp;
 static int g_fg_off, g_fg_decided, g_inject_on, g_canvas_mode, g_mbuf_state, g_cv_lite, g_cv_720, g_cv_c236_oom, g_ml_row;
 static int g_detected_60fps, g_auto_route, g_late60_active, g_fmt_supported, g_ph_d_noconn, hz120, scan_only;
+static int g_ph_d_refused = 1;
 static int g_memo_retry, g_memo_wait, g_memo_canvas_next, g_ss_refused, g_cr_next, told, logged;
 static uint32_t g_bw, g_bh;
 static const char *g_inert_reason, *g_cv_fail_tag;
@@ -74,8 +75,8 @@ int main(void)
     native60(); check("native 60 fps, FG not needed", 0, -1);
     full(); g_detected_60fps = 1; check("native 60 fps by the verdict only", 0, -1);
     full(); g_inject_on = 0; g_inert_reason = "60FPS NATIVE (FG OFF)"; check("native 60 fps by the reason only", 0, -1);
-    full(); check("full canvas in game memory", 0, -1);
-    full(); g_ml_row = OPT_ML_WAIT; check("full canvas, x3 / x4 undecided", 0, -1);
+    full(); check("full canvas in game memory", 1, 0);
+    full(); g_ml_row = OPT_ML_WAIT; check("full canvas, x3 / x4 undecided", 1, 0);
     classic("CANVAS HDR PQ"); check("HDR PQ", 0, -1);
     classic("CANVAS RES"); check("not 1920x1080", 0, -1);
     classic("CANVAS FORMAT"); check("format", 0, -1);
@@ -103,8 +104,8 @@ int main(void)
     g_detected_60fps = scan_only = 0; g_inert_reason = ""; g_inject_on = 8; g_mbuf_state = 1; g_cv_lite = 2;
     check("late60: lite canvas", 1, 0);
     lowmem(); check("no FG after the general advice", 2, 1);
-    full(); check("full canvas", 0, -1);
-    g_ml_row = OPT_ML_NOMEM; check("full canvas, then x4 short of memory", 1, 0);
+    full(); check("full canvas", 1, 0);
+    g_ml_row = OPT_ML_NOMEM; check("full canvas, then x4 short of memory: said once", 1, 0);
     return g_fail;
 }
 """
@@ -143,7 +144,7 @@ def part_c4() -> None:
     cr = cr[cr.index("static int cr_on_refuse("):]
     cr = cr[:cr.index("\n}\n")]
     assert cr.count("return g_cr_next = 1;") == 2 and "return 1;" not in cr, "every refusal left to the next start is told so"
-    assert fn.count("lg(") == 1 and "if (!logged) lg(" in fn and "player told" not in fn and fn.count("vn_event(VN_NP_OFF, a, 0);") == 1
+    assert fn.count("lg(") == 1 and "if (!logged) lg(" in fn and "player told" not in fn and fn.count("vn_event(VN_NP_OFF, a, !__atomic_load_n(&g_ph_d_refused, __ATOMIC_ACQUIRE));") == 1
     assert "if (!__atomic_load_n(&g_fg_decided, __ATOMIC_ACQUIRE)) return;" in fn, "the text depends on the frame-120 verdict"
     pre = m[:m.index("static void np_loader_notice(void)")]
     assert pre.rstrip().endswith("#ifdef VCFG_NETPOOL") or pre[pre.rindex("#if"):].startswith("#ifdef VCFG_NETPOOL")
@@ -152,9 +153,11 @@ def part_c4() -> None:
     max_chars = int(re.search(r"#define VN_MAX_CHARS\s+(\d+)u", (src / "vnotify.h").read_text(encoding="utf-8")).group(1))   # the rest is cut off
     for t in mm.groups():
         assert t.startswith("VCFG: ") and len(t) <= max_chars and all(ord(c) < 128 for c in t), (len(t), t)
-        assert t.upper().startswith("VCFG: TURN ON PAYLOAD SERVER in GoldHEN".upper()), "the action first, the name of the current GoldHEN"
-    assert all("(if on: off, on)" in t for t in mm.groups()[1:])   # the tick stays on when the server is gone
-    assert "Then restart game" in mm.group(2)
+        assert t.startswith("VCFG: BINLOADER / PAYLOAD SERVER IS OFF! Turn on"), "what is off, by both names, and what to do"
+    slow = re.search(r'if \(b\) snprintf\(t, sizeof\(t\), "([^"]+)"\);', vn[mm.end():mm.end() + 300])   # no answer: "off" would be a guess
+    assert slow and len(slow.group(1)) <= max_chars and "OFF!" not in slow.group(1) and "BINLOADER / PAYLOAD SERVER" in slow.group(1)
+    assert "(if on: off, on)" in mm.group(3)   # the tick stays on when the server is gone
+    assert "then restart game" in mm.group(2)
     assert "05 CHECK-UP > R3 RETRY" in mm.group(1) and "restart" not in mm.group(1)
     assert "k == VN_NP_OFF" not in vn[vn.index("static int vn_once("):vn.index("static uint64_t vn_gap(")], "main.c counts: general, then no FG"
     code = re.sub(r"//[^\n]*", "", m)
@@ -166,6 +169,7 @@ def part_c4() -> None:
     auto = ph[ph.index("static int ph_d_autostart(const PhOps *o)"):]
     auto = auto[:auto.index("\n}\n")]
     assert "if (r == PH_SEND_NOCONN) __atomic_store_n(&g_ph_d_noconn, 1, __ATOMIC_RELEASE);" in auto
+    assert "if (rc == -2 && ph_conn_refused(m)) __atomic_store_n(&g_ph_d_refused, 1, __ATOMIC_RELEASE);" in ph
     assert "rc == -2 ? PH_SEND_NOCONN" in ph, "NOCONN = send_local -2 (connect refused / SO_ERROR / no answer)"
     print(f"C4 main.c: every frame-120 NP_HOLD() site released by np_loader_gone() ({len(holds)} sites)")
     print(f"C4 main.c: one notice per session on the io thread + one log line; text '{t}' ({len(t)} chars)")

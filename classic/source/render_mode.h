@@ -16,7 +16,8 @@
 // stopped showing frames or stood without one for RM_BLACK_US. The candidate is then not used again at that size (a proven one:
 // after the second time in a row) and this start goes on with the next one. A game the player closed early costs nothing. One that
 // ended before a frame, without a report and before RM_BLACK_US, can be either: once more on trial, twice where it has worked.
-// What died is asked again under another version of the plugin (rm_forget), and the launcher's RETRY forgets the record.
+// What died without a crash report is asked again under another version of the plugin (rm_forget). What has crashed the game stays off through an update,
+// or every version costs the player the same crashes again (CUSA13323, 2.38 betas); the launcher's RETRY forgets the record.
 // A menu alone proves less than the scene: until that was seen at this size the start stays on trial, also for the crash
 // handler. And a place that has worked at one size is the right place: what goes wrong at another size costs that size only.
 // Half the size (mode 4) is different in two ways. VideoOut refuses every scan-out below 1280x720, and a game that gets this error
@@ -123,6 +124,7 @@ typedef struct {
     int foreign;                                  // UNSCALE cannot undo the scaler of this game
     int crashed, left, retry;                     // crashed starts on trial since a size was proven; the last start's candidate had its verdict, no
                                                   // good, and stayed in the game (g_rm_left); RETRY in the launcher has moved the crash report to .prev
+    int counts;                                   // written by a version that counts the crashes (2.38-beta5): "crashed" missing means none
     int ntried;
     struct { uint16_t k, why; } tried[RM_TRIED];
 } RmRec;
@@ -208,6 +210,7 @@ static int rm_read_line(const char **s, const char *title, RmRec *r)
         if (!strcmp(k, "scaler")) r->foreign = 1;
         else if (!strcmp(k, "crashed")) rm_int(rm_word(s, v, sizeof(v)), 0, 99, &r->crashed);
         else if (!strcmp(k, "left")) r->left = 1;
+        else if (!strcmp(k, "counts")) r->counts = 1;
         else if (!strcmp(k, "retry")) r->retry = 1;
     }
     while (**s && **s != '\n') (*s)++;
@@ -231,7 +234,7 @@ static int rm_write(char *out, size_t cap, const char *title, const RmRec *rec, 
             at += (size_t)snprintf(out + at, cap - at, "%s%u:%u", j ? "," : "", r->tried[j].k, r->tried[j].why);
         if (at < cap) at += (size_t)snprintf(out + at, cap - at, "%s end%s", r->ntried ? "" : "-", r->foreign ? " scaler" : "");
         if (at < cap && r->crashed) at += (size_t)snprintf(out + at, cap - at, " crashed %d", r->crashed);
-        if (at < cap) at += (size_t)snprintf(out + at, cap - at, "%s\n", r->left ? " left" : "");
+        if (at < cap) at += (size_t)snprintf(out + at, cap - at, "%s%s\n", r->left ? " left" : "", r->counts ? " counts" : "");
     }
     return at < cap ? (int)at : 0;
 }
@@ -249,6 +252,7 @@ static RmRec *rm_take(RmRec *rec, int *n, uint32_t list)
     else {
         memset(&r, 0, sizeof(r));
         r.pick = r.open = -1;
+        r.counts = 1;
         if (*n < RM_LINES) (*n)++;
         at = *n - 1;
     }
@@ -356,8 +360,17 @@ static int rm_settle(RmRec *r, int crash, int *died)
 }
 static int rm_forget(RmRec *r)   // another version of the plugin: what died gets another chance, "no effect" stays. 1 = something was forgotten
 {
-    int n = 0, was = r->none | r->crashed | (g_is_neo > 0 && r->ok);
-    r->crashed = r->left = 0;
+    int n = 0, dead = 0, was = r->none | (g_is_neo > 0 && r->ok);
+    for (int i = 0; i < r->ntried; i++) dead += (r->tried[i].why & 0xE) && r->tried[i].k != r->pick;
+    const int old = !r->counts && dead >= RM_MAX_CRASHED;   // 2.38-beta2 to beta4 wrote no count: two dead places are taken for two crashes, this once. RETRY asks again
+    r->counts = 1;
+    if (old) r->crashed = RM_MAX_CRASHED;
+    if (r->crashed) {
+        const int ok = g_is_neo > 0 && r->ok;
+        if (ok) r->ok = 0;
+        return old | ok;
+    }
+    r->left = 0;
     if (g_is_neo > 0) r->ok = 0;   // the place stays the pick; what a mode means there may have changed with the version, so the size is on trial once more
     for (int i = 0; i < r->ntried; i++) {
         was |= r->tried[i].why & ~1;
@@ -622,9 +635,10 @@ static void rm_last_start(void)
     snprintf(p, sizeof(p), LOG_DIR "/rmode-%s.txt", g_title_id);
     if (!mem_read_text(p, t, sizeof(t))) return;
     g_rm.n = rm_read(t, g_title_id, g_rm.rec);
-    int forgot = 0;
-    for (int i = 0; i < g_rm.n && g_title_upgraded; i++) forgot += rm_forget(&g_rm.rec[i]);
-    if (forgot) { STAGE("RENDER MODE: another version of the plugin: sizes that failed may be tried again"); rm_save(); }
+    int forgot = 0, stamped = 0;
+    for (int i = 0; i < g_rm.n && g_title_upgraded; i++) stamped += !g_rm.rec[i].counts, forgot += rm_forget(&g_rm.rec[i]);
+    if (forgot) { STAGE("RENDER MODE: another version of the plugin: sizes that ended without a crash may be tried again, what crashed stays off"); rm_save(); }
+    else if (stamped) rm_save();
     for (int i = 0; i < g_rm.n; i++) {
         RmRec *r = &g_rm.rec[i];
         const long long sig = rm_crash_sig_of(r->retry ? ".prev.txt" : ".txt");

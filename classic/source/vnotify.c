@@ -236,12 +236,13 @@ size_t vn_format(char *out, size_t cap, uint32_t kind, uint32_t a, uint32_t b, c
         default: snprintf(t, sizeof(t), "VCFG: PS4 Pro - FG off"); break;
         }
         break;
-    case VN_NP_OFF:        // a = 1: no FG in this launch for want of memory, a restart tries again; 2: the next starts would not
+    case VN_NP_OFF:        // b = 1: the server gave no answer, it may be on;  a = 1: no FG in this launch for want of memory, a restart tries again; 2: the next starts would not
                            // (memo_retry pause), the launcher's RETRY clears that. main.c np_loader_notice limits the count
                            // "if on: off, on": an empty connect ends GoldHEN's server while its menu tick stays on (PS4 Pro, 2026-12-25)
-        snprintf(t, sizeof(t), a == 2u ? "VCFG: TURN ON PAYLOAD SERVER in GoldHEN, then app > 05 CHECK-UP > R3 RETRY"
-                             : a ? "VCFG: TURN ON PAYLOAD SERVER in GoldHEN (if on: off, on). Then restart game"
-                                 : "VCFG: Turn on Payload Server in GoldHEN for FG memory (if on: off, on)");
+        snprintf(t, sizeof(t), a == 2u ? "VCFG: BINLOADER / PAYLOAD SERVER IS OFF! Turn on, app > 05 CHECK-UP > R3 RETRY"
+                             : a ? "VCFG: BINLOADER / PAYLOAD SERVER IS OFF! Turn on in GoldHEN, then restart game"
+                                 : "VCFG: BINLOADER / PAYLOAD SERVER IS OFF! Turn on in GoldHEN (if on: off, on)");
+        if (b) snprintf(t, sizeof(t), "VCFG: NO ANSWER FROM BINLOADER / PAYLOAD SERVER. In GoldHEN: turn it off and on");
         break;
     case VN_UPD:           snprintf(t, sizeof(t), "VCFG: update may be available (%s) - open the launcher", s && s[0] ? s : "new"); break;
     case VN_CAM_LOST:      snprintf(t, sizeof(t), "VCFG: camera motion off for this session - standard frames"); break;

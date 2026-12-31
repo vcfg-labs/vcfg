@@ -109,6 +109,7 @@ typedef struct {
     int ok120;                      // the player has kept 120 Hz on this console before
     int ups_no, unlock_seen;        // rmode-<TITLE>.txt: nothing works here; uncap-<TITLE>.txt: there, so it has been looked at
     unsigned paused;                // CUP_*
+    int srv_off;                    // nobody answered at GoldHEN's payload port in the last start: BinLoader (Payload Server) was off
 } CuIn;
 
 enum { CUK_NONE, CUK_GOOD, CUK_FULL, CUK_IDLE, CUK_BAD };   // nothing known, works, works with too little GPU, makes no frames, crashed
@@ -233,6 +234,7 @@ static inline void cu_judge(const CuIn *in, CuOut *o)
         if (cu_fast(r)) return;
         if (r->fill) { if (o->kind == CUK_GOOD) NOTE("It runs at its own rate, and VCFG adds the frames it misses."); return; }
         if (o->kind == CUK_FULL && cu_searching(r)) NOTE("VCFG was still learning this game. Play it some minutes more, then look here.");
+        else if (!strcmp(r->rung, "720") && in->srv_off) NOTE("Generated frames are 720p: BinLoader (Payload Server) was off. Turn it on in GoldHEN.");
         else if (!strcmp(r->rung, "720")) NOTE("Generated frames are 720p: the game is short of memory. That is normal.");
         else if (r->pct >= 0 && r->pct < CU_PCT_FULL) NOTE("%d of 100 frames got a generated one of their own, the others were shown twice.", r->pct);
         else if (r->mode == 1 && r->ran == 2 && !r->canvas && !in->classic) NOTE("Quality cannot run in this game, so VCFG uses Performance by itself.");
@@ -246,6 +248,10 @@ static inline void cu_judge(const CuIn *in, CuOut *o)
         else if (r->hz < 100 && known && own < 55) NOTE("It made %d at the end. If that is its rate, set FPS lock to 30 in 01 GAMES.", own);
     } else if (!strcmp(r->why, "hdr")) { SAY(CUK_IDLE, "HDR is on. VCFG needs it off."); NOTE("PS4 Settings > Sound and Screen > Video Output Settings > HDR."); }
     else if (r->next && known && own >= 55 && r->hz < 100) SAY(CUK_IDLE, "This game already makes 60. On a 120 Hz TV VCFG can show 120.");
+    else if (!strcmp(r->why, "memory") && in->srv_off) {   // before the others: they would say that the game is the reason
+        SAY(CUK_IDLE, "BinLoader was off: no memory for generated frames.");
+        NOTE(in->paused ? "Turn on BinLoader (Payload Server): GoldHEN > Server Settings. Then press R3 here." : "Turn on BinLoader (Payload Server): GoldHEN > Server Settings. Then start the game again.");
+    }
     else if (r->next && !strcmp(r->why, "memory")) { SAY(CUK_IDLE, "One more start is needed: close the game and start it again."); NOTE("The game took all the memory first. The next start keeps some for VCFG, and frames are expected then."); }
     else if (r->next || !strcmp(r->why, "restart")) { SAY(CUK_IDLE, "Close the game and start it again."); NOTE("Frame generation tries another way in the next start."); }
     else if (!strcmp(r->why, "memory") && (r->ups != in->ups || (r->hz >= 100 && in->hz < 100))) { SAY(CUK_IDLE, "A setting has changed since the last start: start the game once more."); NOTE("The game left no memory for generated frames then."); }

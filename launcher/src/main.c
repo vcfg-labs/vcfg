@@ -838,6 +838,7 @@ static void checkup_judge(App *a, Game *g)
     if (c->done && now[c->done] != did[c->done]) c->done = 0;   // changed elsewhere since: nothing to take back
     cu_judge(&c->in, &c->out);
 }
+static int server_refused(const char *netpool);
 // What the files say about a game: its last start, the last crash, what is given up
 static void refresh_dev_status(Game *g)
 {
@@ -887,6 +888,10 @@ static void refresh_dev_status(Game *g)
     }
     free(b);
     in->paused = game_paused(g->id, safe);
+    snprintf(path, sizeof(path), CFGDIR "/last-%s.txt", g->id);
+    const int64_t last_t = in->last.have ? file_mtime(path) : 0;
+    snprintf(path, sizeof(path), CFGDIR "/netpool-%s.txt", g->id);   // written in the first minute of a start, last-*.txt to its end
+    in->srv_off = in->last.have && file_mtime(path) + (in->last.play > 0 ? in->last.play : 0) + 600 >= last_t && server_refused(path);
     in->ups_no = note_gave_up(0, g->id, path, sizeof(path));
     in->unlock_seen = has_note("uncap-%s.txt", g->id);
     DevVerdictIn vi;
@@ -2297,6 +2302,14 @@ static int list_any_log(void)   // has a game ever run with the plugin? A trace 
 }
 // Did the last start of a game find nobody behind GoldHEN's Payload Server? The plugin gets its memory outside the game through it, and says so in
 // netpool-<TITLE>.txt. The port itself is never asked from here: a connection without a payload stops the server.
+static int server_refused(const char *netpool)
+{
+    size_t n = 0;
+    char *b = (char *)read_all(netpool, &n);
+    const int off = b && strstr(b, "nothing listens on ") != NULL;   // refused (errno 61). No answer in time, or NP-NO-CREATOR: the server may have been on
+    free(b);
+    return off;
+}
 static int payload_server_off(void)
 {
     DIR *d = opendir(CFGDIR);
@@ -2308,12 +2321,9 @@ static int payload_server_off(void)
         if (file_stat(path, &at, NULL) == 0 && at > newest) { newest = at; snprintf(best, sizeof(best), "%s", path); }
     }
     if (d) closedir(d);
-    size_t n = 0;
-    char *b = best[0] ? (char *)read_all(best, &n) : NULL;
-    const int off = b && strstr(b, "AUTOSTART SEND FAILED rc -2") != NULL;   // NP-NO-CREATOR stands there too when the server was on and its answer took over 6 s
-    free(b);
-    return off;
+    return best[0] && server_refused(best);
 }
+static int g_payload_state = -1;   // payload_port_state() as it was seen last: 1 on, 0 off, -1 not known
 static void inst_say(App *a, int bad, const char *fmt, ...) __attribute__((format(printf, 3, 4)));
 static void inst_say(App *a, int bad, const char *fmt, ...)
 {
@@ -2342,7 +2352,9 @@ static void inst_check(App *a)   // after build_map and plugin_state
     free(ini); free(u);
     if (!list_any_log()) inst_say(a, 0, "No game has run with VCFG yet. If one has: is Plugins on in the GoldHEN menu?");
     if (!a->inst_bad) inst_say(a, 0, "Installed right: the plugins are in place, and plugins.ini names %d game%s.", named, named == 1 ? "" : "s");
-    if (payload_server_off()) inst_say(a, 0, "Payload Server was off when you last played: VCFG had less memory. Turn it on in GoldHEN > Server Settings.");
+    if (g_payload_state == 0) inst_say(a, 0, "BinLoader (Payload Server) is off: less memory for VCFG. Turn it on in GoldHEN > Server Settings.");
+    else if (payload_server_off()) inst_say(a, 0, g_payload_state == 1 ? "BinLoader (Payload Server) was off in your last game. It is on now: start that game again."
+        : "BinLoader (Payload Server) was off in your last game: less memory for VCFG. Turn it on in GoldHEN > Server Settings.");
 }
 // CROSS on 05 CHECK-UP: the one thing that is offered, or back to what it was
 static void do_suggest(App *a)
@@ -2602,6 +2614,26 @@ static void net_set_nonblock(int s, int nb)
 {
     int fl = fcntl(s, F_GETFL, 0);
     if (fl >= 0) fcntl(s, F_SETFL, nb ? (fl | O_NONBLOCK) : (fl & ~O_NONBLOCK));
+}
+
+// Does anybody listen on GoldHEN's payload port? 1 yes, 0 nobody, -1 cannot tell. Never by a connection: one without a payload ends that server.
+// The port is asked for instead: it is refused as "in use" while the server has it, and given back at once when it is free.
+static int payload_port_state(void)
+{
+    struct sockaddr_in sa;
+    memset(&sa, 0, sizeof(sa));
+#if defined(__PS4__) || defined(__FreeBSD__) || defined(__APPLE__)
+    sa.sin_len = sizeof(sa);
+#endif
+    sa.sin_family = AF_INET;
+    sa.sin_port = htons(9090);
+    sa.sin_addr.s_addr = htonl(INADDR_ANY);
+    int s = net_socket_tcp();
+    if (s < 0) return -1;
+    errno = 0;
+    const int rc = bind(s, (struct sockaddr *)&sa, sizeof(sa)), e = errno;
+    net_close_sock(s);
+    return rc == 0 ? 0 : e == EADDRINUSE ? 1 : -1;
 }
 
 static int net_connect_ipv4(int s, const char *host, int port)
@@ -4664,8 +4696,14 @@ int main(void)
         int sm = sceKernelLoadStartModule("/system/common/lib/libSceSystemService.sprx", 0, NULL, 0, NULL, NULL);
         if (sm >= 0) sceKernelDlsym(sm, "sceSystemServiceGetStatus", (void **)&fn_sys_status);
     }
-    uint32_t prev = 0; uint64_t hold_t = 0; int redraw = 1;
+    uint32_t prev = 0; uint64_t hold_t = 0, bin_t = 0; int redraw = 1;
     dirty_since = 0;
+    {
+        const int ps = g_payload_state = payload_port_state();
+        vlog("payload server (BinLoader): %s\n", ps == 1 ? "on" : ps == 0 ? "off" : "cannot tell");
+        a->bin_off = ps == 0 && !a->turned_off;
+        inst_check(a);
+    }
     for (;;) {
         OrbisPadData d; memset(&d, 0, sizeof(d));
         uint32_t btn = (pad >= 0 && scePadReadState(pad, &d) == 0 && d.connected) ? d.buttons : 0;
@@ -4675,6 +4713,15 @@ int main(void)
         if (edge & dirs) hold_t = now + 380000;
         else if (dirs && now > hold_t) { edge |= dirs; hold_t = now + 110000; }   // key repeat
         prev = btn;
+        if ((a->bin_off || a->tab == TAB_CHECK) && now > bin_t) {   // turned on meanwhile: the window goes by itself, and 05 CHECK-UP says what is so now
+            const int ps = payload_port_state();
+            bin_t = now + (a->bin_off ? 1000000 : 5000000);
+            if (ps != g_payload_state) {
+                g_payload_state = ps; redraw = 1;
+                if (ps == 1 && a->bin_off) { a->bin_off = 0; snprintf(a->status, sizeof(a->status), "BINLOADER (PAYLOAD SERVER) IS ON."); }
+                inst_check(a);
+            }
+        }
         if (app_pad(a, btn)) redraw = 1;   // hotkey recording needs the held buttons, not only the presses
         if (edge) {
             int act = app_input(a, edge); redraw = 1;

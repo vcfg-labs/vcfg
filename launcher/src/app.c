@@ -63,6 +63,13 @@ static const char *target_fps_str(const Settings *s, int fg_on)
     if (hz == 100) return m >= 3 ? "100" : "60";
     return m == 4 ? "120" : (m == 3 ? "90" : "60");
 }
+// FG off: 30 stands for "what the game makes"; a game let free to the output (FPS lock 120, 100 / 120 Hz) makes up to that rate
+static const char *native_fps_str(const Settings *s, int fps_lock, int plugin)
+{
+    if (!plugin || fps_lock != LOCK_FREE) return "30";
+    return s->target_hz == 120 ? "120" : s->target_hz == 100 ? "100" : "30";
+}
+static int native_plugin(const App *a, const Game *g) { return g->installed && !a->turned_off && !g->testing; }   // the card and the game's page: the same rule
 static const char *corner_name(int ov)
 {
     static const char *n[9] = { "OFF", "SMALL TL", "DETAIL TL", "SMALL TR", "DETAIL TR", "SMALL BR", "DETAIL BR", "SMALL BL", "DETAIL BL" };
@@ -288,7 +295,7 @@ static void draw_card(Canvas *c, App *a, Game *g, int idx, int x, int y, int w, 
         if (g->s.target_hz == 100 || g->s.target_hz == 120) { cat(lab, "/"); cat(lab, hz_name(g->s.target_hz)); }
     }
     draw_text(c, &f->mono, x + p, y + h - 30, lab, fg_ink, 1);
-    const char *num = (uses_vcfg_ini(g) && fg_on) ? "60" : target_fps_str(&g->s, fg_on);
+    const char *num = (uses_vcfg_ini(g) && fg_on) ? "60" : !fg_on ? native_fps_str(&g->s, g->dev.fps_lock, native_plugin(a, g)) : target_fps_str(&g->s, fg_on);
     int nw = text_width(&f->num, num, -3);
     draw_text(c, &f->num, x + w - p - nw, y + h - 26, num, num_col, -3);
 }
@@ -501,7 +508,7 @@ static void draw_detail(Canvas *c, App *a, int top, Game *g, Settings *s, const 
                        : s->target_hz == 100 ? (s->fg ? "IF THE GAME MAKES 30 (100 HZ IN GAME)" : "NATIVE, 100 HZ IN GAME")
                        : (s->fg ? "IF THE GAME MAKES 30" : pso ? "NATIVE, SHARPENED" : ovo ? "NATIVE, OVERLAY ONLY" : alone ? "FG OFF, PLUGIN ON" : "NATIVE");
     const char *sub = nm ? no_memory_text(NM_SUB) : noplug ? "NATIVE, PLUGIN NOT LOADED" : hz_sub;
-    draw_rows(c, a, M + left, y, c->w - 2 * M - left, head, (g && uses_vcfg_ini(g) && s->fg && !noplug && !nm) ? "60" : target_fps_str(s, s->fg && !noplug && !nm), sub, r, n, sel_i);
+    draw_rows(c, a, M + left, y, c->w - 2 * M - left, head, (g && uses_vcfg_ini(g) && s->fg && !noplug && !nm) ? "60" : (g && !s->fg) ? native_fps_str(s, g->dev.fps_lock, !noplug && native_plugin(a, g)) : target_fps_str(s, s->fg && !noplug && !nm), sub, r, n, sel_i);
     int crash = g && cu_note(g, 1);   // its line uses that space
     const char *guide = nm ? no_memory_text(NM_GUIDE) : settings_row_guide(a->row);
     if (!crash) draw_wrapped(c, &f->mono, M, c->h - FOOT - 156, 34, left - 60, 5, guide, th.dim, 0);
@@ -752,6 +759,24 @@ static void draw_health_prompt(Canvas *c, App *a, int top)
     draw_footer(c, a, hh, 2);
 }
 
+// Over any tab when the app opens (owner, 2026-12-31: players do not know that switch). Older GoldHEN calls it BinLoader, newer Payload Server.
+static void draw_bin_off(Canvas *c, App *a, int top)
+{
+    static const char *n[] = { "1. PS4 Settings > GoldHEN > Server Settings.", "2. Turn on \"Payload Server\" (old GoldHEN: \"BinLoader\").",
+                               "3. It is on already? Turn it off and on again.", "Then come back here: this window closes by itself." };
+    Theme th = theme_of(a);
+    Fonts *f = a->f;
+    const int w = 1240, h = 560, x = (c->w - w) / 2, y = top + 90;
+    fill_round(c, x - 8, y - 8, w + 16, h + 16, 28, RED);
+    fill_round(c, x, y, w, h, 22, th.panel);
+    draw_text_clip(c, &f->num, x + 44, y + 100, w - 88, "BINLOADER IS OFF!", RED, -3);
+    draw_text_clip(c, &f->mono, x + 44, y + 148, w - 88, "ALSO CALLED: PAYLOAD SERVER", a->dark_theme ? YEL : INK, 1);
+    draw_wrapped(c, &f->title, x + 44, y + 208, 44, w - 88, 2, "VCFG gets memory through it. Without it frame generation may not start, or not work well.", th.ink, 0);
+    for (int i = 0; i < 4; i++) draw_text_clip(c, &f->title, x + 44, y + 318 + i * 46, w - 88, n[i], i < 3 ? th.ink : th.dim, 0);
+    draw_button(c, BTN_CROSS, x + 62, y + h - 40, 40, YEL);
+    draw_text(c, &f->mono, x + 106, y + h - 31, "CLOSE", th.ink, 1);
+}
+
 static void draw_update_busy(Canvas *c, App *a, int top)
 {
     Theme th = theme_of(a);
@@ -992,6 +1017,7 @@ void app_draw(Canvas *c, App *a)
         Hint h[] = { { BTN_CROSS, a->turned_off ? "TURN ON" : "INSTALL" }, { BTN_SQUARE, "TURN OFF" }, { BTN_R2, "WIPE ALL" }, { BTN_TRIANGLE, "DEBUG LOG" }, { BTN_L2, "NET SEND" }, { BTN_CIRCLE, "REPORT" } };
         draw_footer(c, a, h, 6);
     }
+    if (a->bin_off) draw_bin_off(c, a, top);
 }
 
 // ---- input ----
@@ -1095,6 +1121,10 @@ int app_input(App *a, uint32_t b)
         if (b & PAD_CIRCLE) { a->upd_prompt = 0; return ACT_UPDATE_DECLINE; }
         if (b & PAD_SQUARE) { a->upd_prompt = 0; a->update_never_check = 1; return ACT_UPDATE_NEVER; }
         return ACT_NONE;
+    }
+    if (a->bin_off) {   // the first press only closes the window
+        if (b & (PAD_CROSS | PAD_CIRCLE)) a->bin_off = 0;
+        return b & PAD_OPTIONS ? ACT_SAVE_EXIT : ACT_NONE;
     }
     if (a->rec) {   // recording the hotkey: Cross saves, Circle cancels, the rest belongs to the recording
         if (b & PAD_CROSS) rec_finish(a);

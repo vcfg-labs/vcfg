@@ -41,7 +41,7 @@ def main():
     for scene, name in [(0, 'games'), (1, 'game_settings'), (2, 'defaults'), (3, 'overlay'), (4, 'install'), (5, 'games_scrolled'),
                         (6, 'checkup_works'), (7, 'checkup_full'), (8, 'checkup_done'), (9, 'checkup_works_light'), (16, 'checkup_retry'), (17, 'checkup_cleanup'),
                         (18, 'checkup_hdr'), (19, 'checkup_crash'), (20, 'checkup_off'),
-                        (13, 'game_all_rows'), (14, 'game_all_rows_light'), (15, 'game_fg_off'), (10, 'beta_fgpath_auto'), (11, 'beta_fgpath_new'), (12, 'beta_fgpath_classic')]:
+                        (13, 'game_all_rows'), (14, 'game_all_rows_light'), (15, 'game_fg_off'), (30, 'binloader_off'), (130, 'binloader_off_light'), (10, 'beta_fgpath_auto'), (11, 'beta_fgpath_new'), (12, 'beta_fgpath_classic')]:
         fb = (ctypes.c_uint32 * (W * H))()
         mem = ctypes.create_string_buffer(64 << 20)
         used = dll.vcfg_preview(fb, W, H, logo, text, mono, mem, ctypes.c_size_t(64 << 20), scene, n,

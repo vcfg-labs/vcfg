@@ -245,6 +245,23 @@ int main(void) {
         opt = (ROOT / "classic" / "source" / "opt_status.h").read_text(encoding="utf-8")
         self.assertIn("#define FG_MULT_AUTO 5 ", opt)   # the same number in the plugin
 
+    def test_the_number_with_fg_off_is_the_free_rate(self) -> None:
+        # a game at FPS lock 120 and 120 Hz without FG makes 120, and its card said 30 (long session, 2026-12-31)
+        app_c = (ROOT / "launcher" / "src" / "app.c").read_text(encoding="utf-8")
+        app_h = (ROOT / "launcher" / "src" / "app.h").read_text(encoding="utf-8")
+        settings = app_h[app_h.index("#define MULT_AUTO 5"):app_h.index("#define SETTINGS_DEFAULT")]
+        r = build_run("#include <stdio.h>\n#include <string.h>\n#define LOCK_FREE 9\n" + settings + function(app_c, "native_fps_str") + r"""
+int main(void) {
+    Settings s; memset(&s, 0, sizeof(s));
+    for (int hz = 60; hz <= 120; hz += hz == 60 ? 40 : 20) { s.target_hz = hz; printf("%s %s %s ", native_fps_str(&s, LOCK_FREE, 1), native_fps_str(&s, 0, 1), native_fps_str(&s, LOCK_FREE, 0)); }
+    return 0;
+}
+""")
+        self.assertEqual(r.stdout.split(), "30 30 30 100 30 30 120 30 30".split())
+        self.assertIn("#define LOCK_FREE 9 ", app_h)
+        self.assertEqual(app_c.count("native_fps_str("), 3)   # the card and the game's page
+        self.assertEqual(app_c.count("native_plugin(a, g))"), 2)   # by one rule
+
     def test_old_ini_loads_the_defaults_and_both_files_carry_the_keys(self) -> None:
         ini_int = function(APP_MAIN, "ini_int")
         r = build_run("#include <stdio.h>\n#include <stdlib.h>\n#include <string.h>\n" + ini_int + r"""

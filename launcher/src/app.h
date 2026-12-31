@@ -140,6 +140,7 @@ typedef struct {
     CleanRow clean[CLEAN_ROWS]; int nclean, clean_files; uint32_t clean_kb;
     char clean_msg[96];                                  // what the last clean-up has done
     char console_id[12];                                 // VCFGID: anonymous console id from /data/vcfg_cid, uppercase hex 8, shown in the header
+    int  bin_off;                                        // 1 = the window "BinLoader is off" is open: nobody listens on GoldHEN's payload port
 } App;
 
 // The fg_path of a game's config file, in the numbers of App.fg_path.
