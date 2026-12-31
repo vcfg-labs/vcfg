@@ -75,6 +75,7 @@ _Static_assert(CV_DCB + (80u + CV_COUNT * 32u + 128u + 160u) * 4u <= CV_DCB_END,
    (|v| < 0.5 everywhere: no evidence), so one frozen verdict of an F1 probe (every 15th frame) would drop it alone;
    3 bad checks span at least two probe gaps (0.5 s at 60 Hz) */
 #define CV_CAM_WBAD_MIN 3u
+#define CV_CAM_BACK 10u                   /* good checks that bring back a camera which was only away */
 #define CV_CAM_FORGIVE 600u               /* good checks of a confirmed camera that take one drop back (canvas_cam_judge) */
 _Static_assert(CV_TABLE_BYTES <= CV_CAM_TAB && CV_CAM_TAB + 128u <= CV_STAMPS, "cam_mv table");
 _Static_assert(CV_STAMPS + (CV_COUNT + 2u) * 8u <= CV_CAM_STAMP && CV_CAM_STAMP + 16u <= CV_DCB, "cam_mv stamps");
@@ -3449,6 +3450,7 @@ static float cv_sqrtf(float x)   /* no libm in the plugin: bit-hack start + 4 Ne
     for (int k = 0; k < 4; ++k) r = .5f * (r + x / r);
     return r;
 }
+static uint32_t cv_cam_away;   /* the last loss of the confirmation was for want of camera frames */
 static int canvas_cam_frozen(const float *st)
 {
     float mags[64], ux = 0.f, uy = 0.f;
@@ -3486,11 +3488,16 @@ static void canvas_cam_judge(int r)
     if (!cv_cam_conf) {
         /* CAMNET-b Z3: each drop doubles the good checks a new confirmation needs (30, 60, 120, 240) */
         uint32_t need = CV_CAM_CONF << (cv_cam_drops < 3u ? cv_cam_drops : 3u);
+        /* it was away (a film, a menu, a load), not wrong: a short look is enough. CUSA00411, session 344: after every film up to 240 good checks and
+           minutes without the camera, 80 % of the frames in place of 98 */
+        if (cv_cam_away && need > CV_CAM_BACK) need = CV_CAM_BACK;
         if (cv_cam_good >= need && cv_cam_good >= cv_cam_bad) cv_cam_conf = 1;
     } else if (cv_cam_run >= 15u) {
         cv_cam_conf = 0;
     }
+    if (cv_cam_run >= 15u) cv_cam_away = 0u;   /* back, and wrong: the long way again */
     if (was != cv_cam_conf) {
+        cv_cam_away = 0u;
         lg("CANVAS: cam_mv camera vectors %s (check good %u, no evidence %u, bad %u%s)\n",
            cv_cam_conf ? "CONFIRMED: used for the generated frame" : "dropped back to the shadow", cv_cam_good, cv_cam_neutral,
            cv_cam_bad, cv_cam_run >= 15u ? ", 15 bad in a row" : "");
@@ -3514,6 +3521,7 @@ static void canvas_cam_window(int frames)
             lg("CANVAS: cam_mv no camera frame in a whole window: the camera is no longer confirmed\n");
         cv_cam_good = cv_cam_bad = cv_cam_neutral = cv_cam_run = 0;
         gv_cam_mv_confirm(0);
+        cv_cam_away = !frames;
         if (frames) canvas_cam_dropped();
     }
     cv_cam_wgood = cv_cam_wbad = cv_cam_wneutral = 0;

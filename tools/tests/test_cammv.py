@@ -503,6 +503,18 @@ int main(void)
     ASSERT(!cv_cam_conf && cam_conf_last == 0 && cam_conf_calls == calls + 1 && seen("no camera frame in a whole window"));
     ASSERT(cv_cam_drops == 2u);
     cam_cap_ok = 1;
+    frames(9, 1, "b_back3");                 /* it was away, not wrong: 10 good checks, not 120 */
+    ASSERT(!cv_cam_conf && cv_cam_away);
+    frames(2, 1, "b_back3");
+    ASSERT(cv_cam_conf && !cv_cam_away);
+    cam_cap_ok = 0; frames(200, 1, "b_nocam"); cam_cap_ok = 1;
+    frames(15, -1, "b_wrong");               /* away again, and wrong when it is back: the long way */
+    ASSERT(!cv_cam_conf && !cv_cam_away);
+    frames(60, 1, "b_wrong");
+    ASSERT(!cv_cam_conf);
+    frames(60, 1, "b_wrong");
+    ASSERT(cv_cam_conf && cv_cam_drops == 2u);
+    cv_cam_conf = 0u; cv_cam_good = cv_cam_bad = cv_cam_run = 0u;
     for (int k = 0; k < 3; k++) {            /* Z3b: drops 3, 4, 5 (240 good each) -> off for the session */
         frames(240, 1, "b_cycle");
         ASSERT(cv_cam_conf);
