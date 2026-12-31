@@ -663,6 +663,29 @@ int main(void)
     put_vp_h(cb2, 0, 1.4280, 2.5386, 0.22, 0);   /* next frame: WORLD ViewProj moved to +0 dw inside 416B ring V#! */
     ASSERT(gv_cam_mv_capture(21u, hom) == 1 && !CF.dead && CF.used == 1);
 
+    /* H4: the follow's walk ends at the camera (pm4_frame_t.cam_accept). Before: 3 addresses of up to 16, so every walk went on to the end of
+     * the frame or of its 2 ms. Same buffer as the walk without it picks; the empty and the camera-relative one before it are passed over */
+    g_h_zs = 1; pl.need_watch = 1u; pl.camz_ok = 1; pl.camz_desc = f.rt[0].d; pl.camz_ord = 0;
+    g_cam_plans[0] = pl; g_cam_plans[1] = pl;
+    void *dl[1] = { dcb }; uint32_t ds[1] = { ndw_dcb * 4u };
+    const uint32_t all_packets = fw.packets;
+    pm4_defer_call(&g_cfm->dq, 1, dl, ds);
+    put_vp_h(cb2, 0, 1.4280, 2.5386, 0.24, 0);
+    ASSERT(gv_cam_mv_capture(22u, hom) == 1 && CF.last_va == v2);
+    ASSERT(g_cfm->pf.cam_watch[0].found == 2u && g_cfm->pf.cam_watch[0].nalt == 0u && CF.taken == 1u && CF.walks == 1u);
+    ASSERT(g_cfm->pf.packets + 19u <= all_packets);   /* 20 draws bind it, the first one is enough */
+    /* no camera with this lens in the frame: all addresses are collected as before, nothing is taken */
+    static uint32_t keep[104]; memcpy(keep, cb2, 416); memset(cb2, 0, 416);
+    pm4_defer_call(&g_cfm->dq, 1, dl, ds);
+    ASSERT(gv_cam_mv_capture(23u, hom) == 0 && CF.taken == 1u && CF.walks == 2u);
+    ASSERT(g_cfm->pf.cam_watch[0].found == 1u && g_cfm->pf.cam_watch[0].nalt == fw.cam_watch[0].nalt && g_cfm->pf.packets == all_packets);
+    memcpy(cb2, keep, 416);
+    /* a matrix read at a fixed place (the title's own previous matrix beside it): the first address is the one read, no other is collected */
+    pl.prev_dw[0] = 32; g_cam_plans[0] = pl; g_cam_plans[1] = pl;
+    pm4_defer_call(&g_cfm->dq, 1, dl, ds);
+    (void)gv_cam_mv_capture(24u, hom);
+    ASSERT(g_cfm->pf.cam_watch[0].found == 1u && g_cfm->pf.cam_watch[0].nalt == 0u && g_cfm->pf.packets < all_packets && CF.taken == 1u);
+
     /* H3: Untrusted false matrix hitting 2 GVCAM RESETs (2 * CAM_BAD_RESET bad checks) is marked dead=1, vp_known=0, and banned */
     memset(&GCAM, 0, sizeof(GCAM));
     GCAM.ncand = 2;
@@ -696,7 +719,7 @@ int main(void)
     ASSERT(c->dead == 1u && c->vp_known == 0u && GCAM.nwatch == 1 && g_cam_plans[g_cam_plan_i].watch_idx[0] == 1);
     ASSERT(cam_ban_is(&GCAM.ban, cam_bind_key(c->stage, c->kind, c->ud_slot, c->tbl_dw, c->bytes)));
 
-    printf("H CUSA00207: Z_WRITE=0 5.5%% + 0x76 SET_SH_REG + multi-draw WORLD pick + 416B ring V# +76->+0dw + 2x RESET ban\n");
+    printf("H CUSA00207: Z_WRITE=0 5.5%% + 0x76 SET_SH_REG + multi-draw WORLD pick + 416B ring V# +76->+0dw + 2x RESET ban + the walk ends at the camera\n");
     printf("DRIVER OK\n");
     return 0;
 }
@@ -741,7 +764,8 @@ static void vn_event(int a, int b, int c) { (void)a; (void)b; (void)c; }
 static uint8_t fake_gcm[2 * 1024 * 1024];
 #undef GVCAM_CB
 #define GVCAM_CB(b, s, w) (fake_gcm + ((b) * 8 + (s) * 4 + (w)) * 4096)
-static void gvcam_depth_snap(gvcam_zsnap_t *z) { memset(z, 0, sizeof(*z)); }
+static int g_h_zs = 0;
+static void gvcam_depth_snap(gvcam_zsnap_t *z) { memset(z, 0, sizeof(*z)); z->ok = g_h_zs; }
 """
     drv = (INC + '#include "pm4scan.h"\n#include "pm4scan.c"\n#include "camcb.c"\n' + CT.B_PRE + pre +
            head + post + fns + cf_defs + cf_fns + H_MAIN)

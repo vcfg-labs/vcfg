@@ -1282,21 +1282,27 @@ static void cam_credit_tbl(pm4_frame_t *f, uint64_t tbl_ptr, uint8_t stage, int 
     }
 }
 
-static void cam_watch_hit(pm4_cam_watch_t *cw, uint64_t b, uint32_t sz)
+static void cam_watch_hit(pm4_frame_t *f, pm4_cam_watch_t *cw, uint64_t b, uint32_t sz)
 {
     if (!cw->found) {
         cw->resolved_base = b;
         cw->resolved_bytes = sz;
         cw->found = 1u;
-        return;
+    } else {
+        uint8_t lim = cw->max_alt <= PM4_CAM_ALT_MAX ? cw->max_alt : PM4_CAM_ALT_MAX;
+        if (cw->resolved_base == b || cw->nalt >= lim) return;
+        for (uint32_t i = 0; i < cw->nalt; i++)
+            if (cw->alt_base[i] == b) return;
+        cw->alt_base[cw->nalt] = b;
+        cw->alt_bytes[cw->nalt] = sz;
+        cw->nalt++;
     }
-    uint8_t lim = cw->max_alt <= PM4_CAM_ALT_MAX ? cw->max_alt : PM4_CAM_ALT_MAX;
-    if (cw->resolved_base == b || cw->nalt >= lim) return;
-    for (uint32_t i = 0; i < cw->nalt; i++)
-        if (cw->alt_base[i] == b) return;
-    cw->alt_base[cw->nalt] = b;
-    cw->alt_bytes[cw->nalt] = sz;
-    cw->nalt++;
+    if (f->cam_accept && f->cam_accept(b, sz, f->user)) {   // the one looked for: nothing behind it is of interest
+        cw->resolved_base = b;
+        cw->resolved_bytes = sz;
+        cw->nalt = 0u;
+        cw->found = 2u;
+    }
 }
 
 // crash3: the camera watch walks read a V# (16 bytes) or a nested pointer (8 bytes) of game memory in place: the same
@@ -1316,7 +1322,7 @@ static int cam_watch_step_v2(pm4_frame_t *f, uint8_t stage, const uint32_t *ud)
     for (uint32_t w = 0; w < f->ncam_watch && w < PM4_MAX_CAM_WATCH; w++) {
         pm4_cam_watch_t *cw = &f->cam_watch[w];
         uint8_t lim = cw->max_alt <= PM4_CAM_ALT_MAX ? cw->max_alt : PM4_CAM_ALT_MAX;
-        if (cw->stage != stage || (cw->found >= 1u && cw->nalt >= lim)) continue;
+        if (cw->stage != stage || cw->found == 2u || (cw->found >= 1u && cw->nalt >= lim)) continue;
         if (stage == 2u && f->draws < cw->min_draws) continue;
         uint32_t s = cw->ud_slot;
         if (cw->kind == 0u) {
@@ -1324,7 +1330,7 @@ static int cam_watch_step_v2(pm4_frame_t *f, uint8_t stage, const uint32_t *ud)
                 if (s + 4u > 16u) continue;
                 uint64_t b = 0; uint32_t sz = 0;
                 if (pm4_vsharp_cb(ud + s, &b, &sz) && (!cw->exp_bytes || sz == cw->exp_bytes))
-                    cam_watch_hit(cw, b, sz);
+                    cam_watch_hit(f, cw, b, sz);
             } else if (s + 2u <= 16u && f->readable) {
                 uint64_t p = (uint64_t)ud[s] | ((uint64_t)ud[s + 1u] << 32);
                 if ((p & 3u) || p < 0x100000ull || p >= (1ull << 47)) continue;
@@ -1332,7 +1338,7 @@ static int cam_watch_step_v2(pm4_frame_t *f, uint8_t stage, const uint32_t *ud)
                 if (!watch_rd(f, vp, 16u)) continue;
                 uint64_t b = 0; uint32_t sz = 0;
                 if (pm4_vsharp_cb(vp, &b, &sz) && (!cw->exp_bytes || sz == cw->exp_bytes))
-                    cam_watch_hit(cw, b, sz);
+                    cam_watch_hit(f, cw, b, sz);
             }
         } else if (cw->tbl_dw != 0xFFFFu && (cw->tbl_dw & PM4_CAM_NESTED)) {
             if (s + 2u > 16u || !f->readable) continue;
@@ -1344,21 +1350,21 @@ static int cam_watch_step_v2(pm4_frame_t *f, uint8_t stage, const uint32_t *ud)
             uint32_t sz = cw->exp_bytes ? cw->exp_bytes : 256u;
             if ((p2 & 15u) || p2 < 0x10000000ull || p2 >= (1ull << 47)) continue;
             if (f->readable((const void *)(uintptr_t)p2, sz, f->user))
-                cam_watch_hit(cw, p2, sz);
+                cam_watch_hit(f, cw, p2, sz);
         } else {
             if (s + 2u > 16u || !f->readable) continue;
             uint64_t p = (uint64_t)ud[s] | ((uint64_t)ud[s + 1u] << 32);
             uint32_t sz = cw->exp_bytes ? cw->exp_bytes : 512u;
             if ((p & 15u) || p < 0x10000000ull || p >= (1ull << 47)) continue;
             if (f->readable((const void *)(uintptr_t)p, sz, f->user))
-                cam_watch_hit(cw, p, sz);
+                cam_watch_hit(f, cw, p, sz);
         }
     }
     if (f->watch_only && f->ncam_watch) {
         int done = 1;
         for (uint32_t w = 0; w < f->ncam_watch && w < PM4_MAX_CAM_WATCH; w++) {
             uint8_t lim = f->cam_watch[w].max_alt <= PM4_CAM_ALT_MAX ? f->cam_watch[w].max_alt : PM4_CAM_ALT_MAX;
-            if (!f->cam_watch[w].found || f->cam_watch[w].nalt < lim) { done = 0; break; }
+            if (f->cam_watch[w].found != 2u && (!f->cam_watch[w].found || f->cam_watch[w].nalt < lim)) { done = 0; break; }
         }
         f->watch_done = done;
     }
