@@ -7035,6 +7035,7 @@ int gv_scene_rect(float r[4], uint32_t *ser)
     *ser = s;
     return __atomic_load_n(&g_sr.st, __ATOMIC_ACQUIRE) == SR_SET && g_sr.ser == s ? 1 : -1;
 }
+int gv_scene_small(void) { g_sr_small.ask = 1; return g_sr_small.said == 1; }   // render_mode.h: from now on somebody looks
 int gv_scene_rect_wanted(void) { return sr_known() && g_mvfg && !g_scan_only; }
 void gv_scene_rect_ready(int on) { __atomic_store_n(&g_sr.ready, on, __ATOMIC_RELEASE); }
 int gv_mvfg_packed(void) { return g_gvwide_fg && g_mvw_cur && g_mvw_sq; }

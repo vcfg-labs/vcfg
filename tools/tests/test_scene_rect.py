@@ -118,6 +118,16 @@ int main(void)
     at = 0; scene(); cb(DISP, 1920, 1088); vp(260, 0, 1400, 1080); tex(SCENE, sw, sh, sp); draw(3); OK(!look(&xy, &wh));
     at = 0; scene(); cb(DISP, 1920, 1088); vp(96, 54, 1728, 972); tex(SCENE, sw, sh, sp); draw(3); OK(look(&xy, &wh) == 1 && wh == XY(1728, 972));
 
+    /* made smaller, and is it enlarged? In the corner at its own size, also through a target in between; three whole looks */
+    sw = 1280; sh = 720; sp = 1280; sr = 768;
+    at = 0; scene(); cb(DISP, 1920, 1088); vp(0, 0, 1280, 720); tex(SCENE, sw, sh, sp); draw(3); hud(0, 0, 1920, 1080); OK(!look(&xy, &wh) && sr_corner(&f) == 1);
+    sr_corner_look(&f, 1); OK(!g_sr_small.looks); g_sr_small.ask = 1; sr_corner_look(&f, 1); sr_corner_look(&f, 0); sr_corner_look(&f, 1); OK(!g_sr_small.said); sr_corner_look(&f, 1); OK(g_sr_small.said == 1);
+    at = 0; scene(); STEP(T1, SCENE, sw, sh, 3); cb(DISP, 1920, 1088); vp(0, 0, 1920, 1080); tex(T1, 1920, 1080, 1920); draw(3); look(&xy, &wh); OK(sr_corner(&f) == 2);
+    sr_corner_look(&f, 1); OK(g_sr_small.said == 2); at = 0; scene(); cb(DISP, 1920, 1088); vp(0, 0, 1280, 720); tex(SCENE, sw, sh, sp); draw(3); look(&xy, &wh); for (int i = 0; i < 9; i++) sr_corner_look(&f, 1); OK(g_sr_small.said == 2);   /* a loading picture later */
+    at = 0; scene(); cb(T1, 1920, 1088); vp(0, 0, 1280, 720); tex(SCENE, sw, sh, sp); draw(3); cb(DISP, 1920, 1088); vp(0, 0, 1920, 1080); tex(T1, 1920, 1080, 1920); draw(3); look(&xy, &wh); OK(sr_corner(&f) == 1);
+    at = 0; scene(); cb(DISP, 1920, 1088); vp(0, 0, 1920, 1080); tex(SCENE, sw, sh, sp); draw(3); vp(0, 0, 1280, 720); tex(SCENE, sw, sh, sp); draw(3); look(&xy, &wh); OK(sr_corner(&f) == 2);   /* a picture in the picture on top */
+    at = 0; scene(); cb(DISP, 1920, 1088); vp(320, 180, 1280, 720); tex(SCENE, sw, sh, sp); draw(3); look(&xy, &wh); OK(sr_corner(&f) == 0);
+    at = 0; scene(); hud(0, 0, 1920, 1080); look(&xy, &wh); OK(sr_corner(&f) == 0);
     /* votes */
     const uint32_t A = XY(96, 54), a = XY(1728, 972), B = XY(48, 27), b = XY(1824, 1026);
     OK(!sr_known() && !sr_size(1742, 980)); OK(!sr_vote(A, a) && !sr_vote(A, a) && g_sr.st == SR_NONE); OK(sr_vote(A, a) == 1 && g_sr.st == SR_SET && g_sr.ser == 1 && g_sr.dirty);

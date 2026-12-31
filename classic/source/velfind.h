@@ -667,6 +667,9 @@ static void sr_look(const pm4_frame_t *f, int whole)
     static uint32_t said;
     uint32_t xy = 0, wh = 0, key = 1u;
     if (f->draws < 64u) return;
+    const int small = g_sr_small.said;
+    sr_corner_look(f, whole);
+    if (g_sr_small.said != small) lg("SCENE SMALL: the scene %s\n", g_sr_small.said == 1 ? "lies in the corner of the screen at its own size" : "fills the screen");
     #define SR_TELL(b) ((b)->scene || !(b)->tex_w || 2u * (b)->tex_w >= f->pic_w)   // not the icons
     for (uint32_t i = 0; i < f->nblit && i < PM4_MAX_BLIT; i++) if (SR_TELL(&f->blit[i])) key = key * 31u + (uint32_t)(f->blit[i].x * 7 + f->blit[i].y * 5 + f->blit[i].w * 3 + f->blit[i].h) + f->blit[i].tex_w * 11u + f->blit[i].tex_h * 13u;
     if (VF_SAY && key != said && g_sr.looks < 40u)   // dev builds: every draw that may be the one, also where none is
@@ -690,6 +693,7 @@ static void sr_look(const pm4_frame_t *f, int whole)
 }
 static uint32_t sr_every(void)   // time to the next look
 {
+    if (g_sr_small.ask && !g_sr_small.said && g_sr_small.looks < 40u) return 3000000u;
     if (g_search_shut) return 0u;
     if (g_sr.st == SR_MOVES) return 1000000u;
     if (!g_mvfg || g_scan_only || !g_gvc_game_n) return 0u;

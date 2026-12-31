@@ -692,6 +692,17 @@ static void i_scene(void)
     /* only menus: three starts without a verdict, then the next place */
     s_start(3); int k = g_rm.k; for (int i = 0; i < 3; i++) { CHECK(g_rm.k == k, "menu start %d", i); g_ups.own_w = 1920; g_ups.own_h = 1080; frames(120, 1920, 1080, 0, 0, 40); start(3); }
     CHECK(g_rm.k >= 0 && g_rm.k != k, "a game without a scene: %s", fs_get(REC));
+    /* the scene is smaller and the game does not enlarge it: not a success, seen before the verdict, behind it, and in a start with a proven record */
+    g_small = 1; s_start(3); frames(60, 1280, 720, 1920, 1080, 900); CHECK(struck(3) && g_rm.small && !g_rm_trying, "small from the start: %s", fs_get(REC));
+    frames(60, 1280, 720, 1920, 1080, 900); CHECK(struck(3), "the size of its targets does not take that back: %s", fs_get(REC));
+    g_small = 0; s_start(3); frames(60, 1280, 720, 1920, 1080, 900); CHECK(now().pick >= 0 && !now().ntried && !g_rm.small, "large");
+    g_small = 1; frames(3, 1280, 720, 1920, 1080, 900); CHECK(struck(3) && !(now().ok & 31), "seen later: %s", fs_get(REC));
+    k = g_rm.k; g_small = 0; start(3); CHECK(g_rm.k != k && !g_rm.small, "the next start takes the next place: %s", fs_get(REC));
+    s_start(3); frames(60, 1280, 720, 1920, 1080, 900); start(2); g_ups.own_w = 1920; g_ups.own_h = 1080; frames(60, 1440, 810, 1920, 1080, 900); start(3); CHECK(!g_rm_trying && g_rm.n == 1, "proven at two sizes");
+    g_small = 1; g_ups.own_w = 1920; g_ups.own_h = 1080; frames(30, 1280, 720, 1920, 1080, 900); CHECK(struck(3), "a proven one: %s", fs_get(REC));
+    /* nobody is asked where the scan-out has the size itself */
+    clean(); image(1, 0); game(99, 0, 0, 0); g_small_asked = 0; start(3); g_ups.own_w = 1280; g_ups.own_h = 720; frames(60, 1280, 720, 0, 0, 900); CHECK(!g_small_asked && now().pick >= 0, "a smaller scan-out: %s", fs_get(REC));
+    g_small = 0;
     /* a crash on trial is still a death */
     s_start(3); k = g_rm.k; frames(60, 1920, 1080, 0, 0, 40); fs_put(CRASH, "report"); start(3); CHECK(g_rm.k != k && rm_why(&g_rm.rec[0], k) == 1 << 3, "died in the menu: %s", fs_get(REC));
 }
@@ -1391,7 +1402,8 @@ int main(int argc, char **argv)
 
 def run(name: str, rmode: str, uscale: str = USCALE) -> tuple[int, str]:
     c, bc = OUT / f"{name}.c", OUT / f"{name}.bc"
-    body = [PRE, heal, gate, "static BetaExpState g_bx;\n", real, marker, ups, '#include "opt_status.h"\n', RSCALE, uscale, rmode, WATCH, T]
+    body = [PRE, heal, gate, "static BetaExpState g_bx;\n", real, marker, ups, '#include "opt_status.h"\n', RSCALE, uscale,
+            '#define GV_HAS_SCENE_SMALL 1\nstatic int g_small, g_small_asked; static int gv_scene_small(void) { g_small_asked++; return g_small; }\n', rmode, WATCH, T]
     c.write_text("\n".join(body).replace("#pragma once\n", ""), encoding="utf-8", newline="\n")
     r = subprocess.run([str(LLVM / "clang.exe"), "--target=x86_64-pc-windows-msvc", "-O0", "-w", "-I", str(SRC), "-emit-llvm", "-c", str(c), "-o", str(bc)],
                        capture_output=True, text=True)
@@ -1455,7 +1467,7 @@ for name, a, b in (
     ("live_mark", "if (k >= 0) rm_begin(r, k, m, rm_crash_sig());\n    else {", "if (k < 0) {"),
     ("live_back", "} else if (g_us_by == 2) us_point(&g_us, g_us_game);", "}"),
     ("live_own", "if (g_us_by == 1 && g_rm.k < 0 && g_us_game) us_two(", "if (0) us_two("),
-    ("live_new", "g_rm.result = g_rm.last = -1; g_rm.same = g_rm.sure = 0;", ""),
+    ("live_new", "g_rm.result = g_rm.last = -1; g_rm.same = g_rm.sure = g_rm.small = 0;", ""),
     ("rate_back", "g_rm.k >= 0 ? rr_share", "g_rm.k >= 0 && g_rm.result ? rr_share"),
     ("rate_near", "off < (g_rr.fresh ? 0.101f : 0.03f)", "off == 0.0f"),
     ("rate_fresh", "(g_rr.fresh ? 0.101f : 0.03f)", "0.03f"),

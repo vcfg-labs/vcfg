@@ -493,6 +493,7 @@ static struct {
     int last, same;  // what the measurements say, and for how many seconds
     uint32_t from;   // the scan they began with
     int sure;        // the verdict has seen the scene
+    int small;       // gv_scene_small: no measurement of the targets takes that back
     BetaWatch watch;
     int memo;        // rm_memo has looked
     int asked;       // rm_size_note has looked for the note of an earlier start
@@ -856,8 +857,19 @@ static void rm_io_step(void)
         if (r->seen != was) rm_save();
         if (r->seen == 2) return;
     }
+#ifdef GV_HAS_SCENE_SMALL
+    // The scan-out is 1920x1080 as ever and the scene alone is smaller: that is a success only where the game enlarges it. CUSA07408 on a PS4 Pro shows
+    // 1280x720 in the corner (Discord, 31.12.2026), and rm_scene had called it "works". The place is not used again at any size, also one that was proven so
+    if (flips >= RM_FLIPS && g_rm.result != 0 && g_ups.own_w == g_rm_full.so_w && g_ups.own_h - g_rm_full.so_h < 16u && !rm_is_reader(&g_rs) && gv_scene_small()) {
+        if (r->pick == g_rm.k) r->ok = 0;
+        rm_result(0, 1);
+        g_rm.small = 1;
+        lg("RENDER MODE: candidate %d at %ux%u: the game shows the scene as small as it is -> not used\n", g_rm.k, g_rm_w[g_rm.mode], g_rm_h[g_rm.mode]);
+    }
+#endif
     // the main target of a loading picture or a menu may come first: the verdict can change until a proven one saw the scene's
-    if (flips >= RM_FLIPS && g_ups.own_w && !(rm_proven(r, g_rm.k, g_rm.mode) && (r->ok & 1))) {
+    if (g_rm.small) { }   // seen: no target of the right size takes that back
+    else if (flips >= RM_FLIPS && g_ups.own_w && !(rm_proven(r, g_rm.k, g_rm.mode) && (r->ok & 1))) {
         uint32_t w = 0, h = 0, draws = gv_main_target(&w, &h), scans = gv_target_scans();
         const int has = gv_has_target(g_rm_w[g_rm.mode], g_rm_h[g_rm.mode]), alone = g_ups.own_w == g_rm_full.so_w && g_ups.own_h - g_rm_full.so_h < 16u;
         int good = rm_is_reader(&g_rs) ? draws < 128u || has
@@ -923,7 +935,7 @@ static int rm_change(int m)   // 0 = not possible
     g_rm.want = want; g_rm.mode = m; g_rm.k = k;
     g_rm.st = k >= 0 ? proven ? OPT_RM_ON : OPT_RM_TRY : want ? rm_over(&g_rs, r) : 0;
     g_rm_trying = k >= 0 && !proven;
-    g_rm.result = g_rm.last = -1; g_rm.same = g_rm.sure = 0;
+    g_rm.result = g_rm.last = -1; g_rm.same = g_rm.sure = g_rm.small = 0;
     memset(&g_rm.watch, 0, sizeof(g_rm.watch));
     if (k >= 0) lg("RENDER MODE: the running game reads %u%% now (%s, %s)\n", g_rm_pct[m], g_us_by == 1 ? "room" : g_us_by == 2 ? "pointer" : "rate", proven ? "proven" : "on trial");
     else lg("RENDER MODE: the running game reads its own value again\n");
