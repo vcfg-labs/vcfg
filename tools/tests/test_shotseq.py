@@ -28,7 +28,7 @@ import test_shot as base  # noqa: E402
 
 ROOT = base.ROOT
 OUT = ROOT / "build" / "tests" / "shotseq"
-TOOLS = pathlib.Path(os.environ.get("VCFG_SHOTSEQ_TOOLS", "E:/ngfg/port/scan/feat120/scratch/N28/shotseq"))
+TOOLS = pathlib.Path(os.environ.get("VCFG_SHOTSEQ_TOOLS") or "no-folder-given")
 T = "CUSA05571"
 W, H = 1920, 1080
 
