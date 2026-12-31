@@ -140,7 +140,12 @@ int main(void)
     /* none picked, a lag short of points: the other two decide a proof, never a refusal */
     L[2].verdict = CAMFIT_PROVEN; L[1].npts = 149u; L[1].verdict = CAMFIT_UNDECIDED;
     ASSERT(camfit_lag_verdict(L, -1) == CAMFIT_PROVEN);
-    L[2].verdict = CAMFIT_UNDECIDED; ASSERT(camfit_lag_verdict(L, -1) == CAMFIT_UNDECIDED);   /* one undecided */
+    /* one undecided: the best lag's proof counts when the open one is twice as far off (session 342), not when it is near, not when the
+       open one fits best */
+    L[2].verdict = CAMFIT_UNDECIDED; L[0].err = 3.7f; L[2].err = 14.3f; ASSERT(camfit_lag_verdict(L, -1) == CAMFIT_PROVEN);
+    L[2].err = 7.0f; ASSERT(camfit_lag_verdict(L, -1) == CAMFIT_UNDECIDED);
+    L[2].err = 1.0f; ASSERT(camfit_lag_verdict(L, -1) == CAMFIT_UNDECIDED);
+    L[0].err = 0.4f; L[2].err = 5.0f;
     L[2].verdict = CAMFIT_REFUSED; ASSERT(camfit_lag_verdict(L, -1) == CAMFIT_UNDECIDED);     /* one refused */
     L[0].verdict = CAMFIT_REFUSED; ASSERT(camfit_lag_verdict(L, -1) == CAMFIT_UNDECIDED);     /* 2 of 3: no refusal */
     L[1].npts = 200u; L[1].verdict = CAMFIT_REFUSED; ASSERT(camfit_lag_verdict(L, -1) == CAMFIT_REFUSED);   /* all 3 */

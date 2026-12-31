@@ -254,6 +254,17 @@ int camfit_lag_verdict(const camfit_t lag[CAMFIT_LAGS], int picked)
     // same flow at every lag, so the matrix is proven while the lag stays open; a lag without its points (its copies
     // missed or torn) does not hold the others back
     if (nc >= 2u && np == nc) return CAMFIT_PROVEN;
+    // or when the lag that fits best proves, no other refuses, and the open ones are at least twice as far off: how far they are behind
+    // depends on how evenly the camera moves (CUSA05571, session 342: slope 0.90 / 0.99, R2 1.00, error 3.7 against 14.3 and 16.6 px was
+    // left open for a ratio just over CAMFIT_LAG_RATIO)
+    if (nc >= 2u && np && !nr) {
+        uint32_t best = CAMFIT_LAGS, near = 0;
+        for (uint32_t l = 0; l < CAMFIT_LAGS; l++)
+            if (lag[l].npts >= CAMFIT_MIN_PTS && (best == CAMFIT_LAGS || lag[l].err < lag[best].err)) best = l;
+        for (uint32_t l = 0; l < CAMFIT_LAGS; l++)
+            near += l != best && lag[l].npts >= CAMFIT_MIN_PTS && lag[l].verdict != CAMFIT_PROVEN && lag[l].err < 2.0f * lag[best].err;
+        if (lag[best].verdict == CAMFIT_PROVEN && !near) return CAMFIT_PROVEN;
+    }
     return CAMFIT_UNDECIDED;
 }
 
