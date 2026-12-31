@@ -410,15 +410,12 @@ int cam_resolve_pair_order(const uint32_t *words_t0, uint32_t ndw0,
         cam_vp_t t1_nb;
         if (!cam_extract_vp_at(words_t1, ndw1, (uint32_t)cand_i, layout, &t1_nb)) continue;
         if (!cam_compatible_pair(&t1_hit, &t1_nb)) continue;
+        int c1 = 0, c2 = 0;
         // Case 1: hit_dw is Curr, cand_i is Prev -> T1[cand_i] == T0[hit_dw] (when camera moved between T0 and T1)
         if (t0_ok) {
             double d_curr_prev = cam_mat_max_diff(t1_nb.m_unjit, t0_hit.m_unjit);
             double d_self      = cam_mat_max_diff(t1_hit.m_unjit, t0_hit.m_unjit);
-            if (d_curr_prev < 1e-3 && d_self > 2e-3) {
-                if (curr_dw_out) *curr_dw_out = hit_dw;
-                if (prev_dw_out) *prev_dw_out = cand_i;
-                return 1;
-            }
+            c1 = d_curr_prev < 1e-3 && d_self > 2e-3;
         }
         // Case 2: hit_dw is Prev, cand_i is Curr -> T1[hit_dw] == T0[cand_i] (e.g. Prev at 0x180, Curr at 0x1c0)
         if ((uint32_t)cand_i + 16u <= ndw0) {
@@ -426,12 +423,17 @@ int cam_resolve_pair_order(const uint32_t *words_t0, uint32_t ndw0,
             if (cam_extract_vp_at(words_t0, ndw0, (uint32_t)cand_i, layout, &t0_nb)) {
                 double d_prev_curr = cam_mat_max_diff(t1_hit.m_unjit, t0_nb.m_unjit);
                 double d_nb_self   = cam_mat_max_diff(t1_nb.m_unjit, t0_nb.m_unjit);
-                if (d_prev_curr < 1e-3 && d_nb_self > 2e-3) {
-                    if (curr_dw_out) *curr_dw_out = (uint32_t)cand_i;
-                    if (prev_dw_out) *prev_dw_out = (int32_t)hit_dw;
-                    return 1;
-                }
+                c2 = d_prev_curr < 1e-3 && d_nb_self > 2e-3;
             }
+        }
+        if (c1 && c2) {   // the camera turned back in this very frame: both readings fit, the next pair of copies tells (both places are copied)
+            if (prev_dw_out) *prev_dw_out = cand_i;
+            return 0;
+        }
+        if (c1 || c2) {
+            if (curr_dw_out) *curr_dw_out = c1 ? hit_dw : (uint32_t)cand_i;
+            if (prev_dw_out) *prev_dw_out = c1 ? cand_i : (int32_t)hit_dw;
+            return 1;
         }
     }
     return 0;

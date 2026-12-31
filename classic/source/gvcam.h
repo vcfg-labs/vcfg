@@ -20,6 +20,7 @@
 #define GVCAM_FRAG_DW     1024u
 #define GVCAM_WAIT_US     1500000u
 #define GVCAM_MAX_CAND    8
+#define GVCAM_PERIOD_FIT  12u        // the same while a candidate has its matrix: the evidence comes with the pairs (a game turns fast only for moments)
 #define GVCAM_PERIOD_HUNT 30u        // capture 2 consecutive frames every 30 frames while untrusted (~1 s at 30 fps)
 // Stage 1 retires and unmaps memory once 30/30 trusted; periodic post-30/30 health checks belong to Stage 2.
 #define GVCAM_UNMAP_DELAY 4u         // minimum completed flips after the last GPU-retired fragment before munmap
@@ -1683,7 +1684,9 @@ static void gvcam_tick(uint64_t now, int gc_ready)
         return;
 
     uint32_t cur_frame = R.frames;
-    if (GCAM.last_probe_frame && (uint32_t)(cur_frame - GCAM.last_probe_frame) < GVCAM_PERIOD_HUNT) return;
+    int fit = 0;
+    for (int i = 0; i < GCAM.ncand && !fit; i++) fit = GCAM.cand[i].used && !GCAM.cand[i].dead && GCAM.cand[i].vp_known && GCAM.cand[i].pair_checked;
+    if (GCAM.last_probe_frame && (uint32_t)(cur_frame - GCAM.last_probe_frame) < (fit ? GVCAM_PERIOD_FIT : GVCAM_PERIOD_HUNT)) return;
 
     if (!gvcam_ensure_mem()) return;
     GCAM.probes++;

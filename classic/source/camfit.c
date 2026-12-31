@@ -186,7 +186,7 @@ int camfit_add(camfit_t *f, const float pred[CAMFIT_CELLS][2], const float own[C
     for (uint32_t j = 0; j < CAMFIT_CELLS; j++) {
         if (!(ok >> j & 1u)) continue;
         if (!cf_finite(pred[j][0]) || !cf_finite(pred[j][1]) || !cf_finite(own[j][0]) || !cf_finite(own[j][1])) continue;
-        if (cf_fabs(pred[j][0]) > CAMFIT_FMAX || cf_fabs(pred[j][1]) > CAMFIT_FMAX) { far++; continue; }
+        if (cf_fabs(pred[j][0]) > CAMFIT_PMAX || cf_fabs(pred[j][1]) > CAMFIT_PMAX) { far++; continue; }
         int16_t *q = f->pt[fr][k++];
         q[0] = cf_q(pred[j][0]); q[1] = cf_q(pred[j][1]); q[2] = cf_q(own[j][0]); q[3] = cf_q(own[j][1]);
     }
@@ -211,7 +211,7 @@ int camfit_add(camfit_t *f, const float pred[CAMFIT_CELLS][2], const float own[C
     f->err = n ? cf_kth(cf_t, n, n / 2u) : 0.0f;
     f->verdict = CAMFIT_UNDECIDED;
     if (k < CAMFIT_MIN_CELLS) return CAMFIT_UNDECIDED;   // nothing new: the points of the ring have had their verdict (a still camera counted one of them ten times)
-    if (n < CAMFIT_MIN_PTS) {
+    if (n < CAMFIT_MIN_PTS || f->stored < CAMFIT_MIN_FR) {
         memset(f->a, 0, sizeof(f->a)); memset(f->r2, 0, sizeof(f->r2)); memset(f->nin, 0, sizeof(f->nin));
         f->mov[0] = f->mov[1] = 0;
         return f->verdict;
