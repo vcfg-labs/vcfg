@@ -4192,7 +4192,11 @@ static void canvas_harvest(void)
 #endif
     if (cv_mv_pend) cv_np_fresh(ev_stats, CV_GMV_STATS_BYTES);
 #ifdef CV_VPROBE
-    if (gv_vprobe_on()) canvas_vprobe_done(ev_stats, cv_mv_pend && cv_mv_spend && cv_mv_wpend && reason == 0.f);
+    int vp_own = cv_mv_pend && cv_mv_spend && cv_mv_wpend;
+#if CV_CFZ
+    vp_own = vp_own || (cv_mv_pend && cv_cfz_pend);
+#endif
+    if (gv_vprobe_on()) canvas_vprobe_done(ev_stats, vp_own && reason == 0.f);
 #endif
 #if CV_CFZ
     if (cv_cfz_pend) {   /* a camfit depth stand-in frame: only the own flow and the depth go out, no game-vector state */
@@ -6575,6 +6579,11 @@ static uint32_t canvas_build_locked(uint32_t **out, uint64_t B, const uint64_t *
     }
 #ifdef CV_VPROBE
     int vprobe = shadow && !v_id && mvmode && cv_mv_wide && (!cv_keep_only || study >= 0) && gv_vprobe_on();
+#if CV_CFZ
+    /* a depth stand-in frame has the own flow at the same places: the candidates are read there too, so the camera's turns cost the search nothing
+       (CUSA10213, session 343: named 27 s after the first turn of the player, 9 s before there were turns) */
+    vprobe = vprobe || (cfzmode && (!cv_keep_only || study >= 0) && gv_vprobe_on());
+#endif
 #if CV_CAMMV
     vprobe = vprobe && !cammode;
 #endif
