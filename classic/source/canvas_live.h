@@ -2772,7 +2772,7 @@ static uint32_t cv_cfz_pend, cv_cfz_frames, cv_cfz_logged;
 /* The camera and the search for vectors take turns. Both are checked in the one shadow order, and an unconfirmed velocity target used
    to hold it alone: in a title without vectors the camera had to wait until every decode of every candidate had failed (CUSA05571: 150 s of
    play, and not at all in a run with 70 s of motion). A target that is not trusted after CV_CAM_WAIT frames of its own gives frames away:
-   every second one while the camera's matrix is being proven or checked, three quarters (runs of 192 and 64: a change of the
+   half of them (runs of 32) while the camera's matrix is being proven or checked, three quarters (runs of 192 and 64: a change of the
    source costs one real B, and every window of canvas_cam_window must see camera frames) once the camera is confirmed and builds the
    picture. A trusted target gives none. Only with cam_mv */
 #if CV_CAMMV && CV_TRUST && defined(GV_HAS_CAM_LIVE)
@@ -2782,9 +2782,9 @@ static uint32_t cv_cam_wait, cv_cam_turns;
 static int canvas_cam_turn(uint32_t seq)
 {
     if (cv_cam_wait < CV_CAM_WAIT || g_cv_lite >= 3 || !gv_cam_mv_on()) return 0;
-    if (gv_cam_mv_live()) return cv_cam_conf ? (seq & 255u) < 192u : (int)(seq & 1u);
+    if (gv_cam_mv_live()) return cv_cam_conf ? (seq & 255u) < 192u : (seq & 63u) < 32u;
 #if CV_CFZ
-    if (gv_camfit_want_z()) return (int)(seq & 1u);
+    if (gv_camfit_want_z()) return (seq & 63u) < 32u;   /* runs, not every second frame: the lags of the fit are compared with each other */
 #endif
     return 0;
 }

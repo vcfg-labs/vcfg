@@ -129,6 +129,7 @@ int main(void)
     L[0].err = 3.0f; L[1].err = 5.0f; L[2].err = 0.4f; ASSERT(camfit_pick_lag(L) == 2);
     L[0].err = 2.0f; L[1].err = 0.4f; L[2].err = 1.0f; ASSERT(camfit_pick_lag(L) == -1);   /* 0.4 is not under 1/4 of 1.0 */
     L[0].err = 1.0f; L[1].err = 1.1f; L[2].err = 0.9f; ASSERT(camfit_pick_lag(L) == -1);   /* the same motion at every lag */
+    ASSERT(!camfit_trust(7u, 5u, 0u) && !camfit_trust(30u, 2u, 0u) && !camfit_trust(12u, 4u, 1u) && camfit_trust(8u, 3u, 0u));   /* the search ends */
     L[0].err = 0.4f; L[1].err = 0.1f; L[1].npts = 100u; L[2].err = 5.0f; ASSERT(camfit_pick_lag(L) == 0);   /* lag 1 too few */
     L[2].npts = 100u; ASSERT(camfit_pick_lag(L) == -1);   /* no other lag to compare with */
     for (int l = 0; l < 3; l++) L[l].npts = 200u;

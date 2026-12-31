@@ -130,6 +130,14 @@ int camfit_judge_own(camfit_judge_t *jd, const camfit_ownf_t *o, const float *zg
 // the held pair of frame f (NULL none)
 const camfit_pair_t *camfit_judge_pair_of(const camfit_judge_t *jd, uint32_t f);
 
+// enough for the search to end: CAMFIT_TRUST_GOOD proven frames in CAMFIT_TRUST_EVALS evaluations (a second apart, each with its own
+// matrix pair) and no refused one. A proven frame speaks for CAMFIT_MIN_PTS points and more on a line of slope 1, so the 30 of the old
+// judge (one block match each) are not needed, and a title that moves its camera from binding to binding never reached them in one
+// place (CUSA05571, CUSA00411: 4 to 17 of 30, then another binding from 0). The picture has a gate of its own: 30 good canvas checks
+#define CAMFIT_TRUST_GOOD  8u
+#define CAMFIT_TRUST_EVALS 3u
+int camfit_trust(uint32_t good, uint32_t evals, uint32_t bad_total);
+
 const char *camfit_verdict_name(int v);
 const char *camfit_skip_name(int why);
 // one 'CAMFIT raw' line: "CAMFIT raw <serial> <tag> v0 .. v(n-1)" with 6 significant digits (NaN as nan), n <= 16

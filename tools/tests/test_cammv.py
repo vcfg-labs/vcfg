@@ -522,8 +522,8 @@ int main(void)
     uint32_t c0 = cv_cam_frames_all(); cam_strict = 1;
     frames((int)CV_CAM_WAIT, 0, "t_wait");              /* the target alone, nothing to see in it */
     ASSERT(cv_cam_turns == 0u && cv_cam_frames_all() == c0 && cv_gov_vpend == 1u);
-    for (int i = 0; i < 60; i++) { frame((seq & 1u) ? 1 : 0, 0.f, "t_half"); ASSERT(cv_gov_vpend == 1u); }
-    ASSERT(cv_cam_turns >= 30u && cv_cam_turns <= 33u && cv_cam_conf && seen("cam_mv camera vectors CONFIRMED"));   /* before: only after all its decodes had failed */
+    for (int i = 0; i < 160 && !cv_cam_conf; i++) { frame((seq & 63u) < 32u ? 1 : 0, 0.f, "t_half"); ASSERT(cv_gov_vpend == 1u); }
+    ASSERT(cv_cam_turns >= 30u && cv_cam_turns <= 70u && cv_cam_conf && seen("cam_mv camera vectors CONFIRMED"));   /* before: only after all its decodes had failed */
     uint32_t t0 = cv_cam_turns; log_clear();
     for (int i = 0; i < 1024; i++) frame((seq & 255u) < 192u ? 1 : 0, 0.f, "t_conf");
     ASSERT(cv_cam_turns - t0 == 768u && cv_cam_conf && !seen("no camera frame in a whole window") && !seen("dropped back"));
@@ -532,7 +532,7 @@ int main(void)
     t0 = cv_cam_turns;
     frames(40, 1, "t_vec");
     ASSERT(cv_cam_turns == t0);
-    printf("C turns: an unconfirmed velocity target gives every second frame away after %u of its own, 3/4 once the camera is confirmed, "
+    printf("C turns: an unconfirmed velocity target gives half of its frames away after %u of its own, 3/4 once the camera is confirmed, "
            "none once it is trusted\n", CV_CAM_WAIT);
 #endif
     return 0;

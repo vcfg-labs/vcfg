@@ -337,6 +337,11 @@ int camfit_judge_own(camfit_judge_t *jd, const camfit_ownf_t *o, const float *zg
     return jd->verdict;
 }
 
+int camfit_trust(uint32_t good, uint32_t evals, uint32_t bad_total)
+{
+    return good >= CAMFIT_TRUST_GOOD && evals >= CAMFIT_TRUST_EVALS && !bad_total;
+}
+
 const char *camfit_verdict_name(int v)
 {
     return v > 0 ? "proven" : (v < 0 ? "refused" : "undecided");
