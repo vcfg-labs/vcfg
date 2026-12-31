@@ -2620,22 +2620,47 @@ void pm4_names_begin(pm4_names_t *k)
     memset(k->have, 0, sizeof(k->have));
     k->zhave = 0; k->mask = k->smask = k->dc = ~0u; k->cc = 1u << 4; k->dirty = 0; k->dw = k->late = k->gone = 0;
     k->part = k->top = 0; memset(k->first, 0, sizeof(k->first));
+    memset(k->sst, 0, sizeof(k->sst)); memset(&k->cnt, 0, sizeof(k->cnt));
+    k->seen = k->sdirty = k->mode0 = 0; k->zmax = 0;
+    for (uint32_t j = 0; j < 4u; j++) { k->sc[2u * j] = 0; k->sc[2u * j + 1u] = 0x40004000u; }   // not set: wide open
 }
+#define NAMES_SEEN_MASK  3u      // CB_TARGET_MASK, CB_SHADER_MASK
+#define NAMES_SEEN_CC    4u
+#define NAMES_SEEN_SC    3u      // bits 3 .. 10: k->sc[0 .. 7]; bit 11 PA_SC_MODE_CNTL_0
+#define NAMES_SEEN_DC    (1u << 12)   // DB_DEPTH_CONTROL: not set in this frame, a depth write is not known to happen
 static uint64_t names_size(const pm4_name_t *n) { return (uint64_t)n->pitch * n->rows * pm4_cb_bpp(n->fmt); }
-static void names_over(pm4_names_t *k, uint64_t a, uint64_t size, uint32_t but)   // these bytes are written; but: bit i = that is target i itself
+static void names_over(pm4_names_t *k, uint64_t a, uint64_t size, uint32_t but, uint32_t all)   // these bytes are written; but: bit i = that is target i itself; all = 0: sst alone
 {
     for (uint32_t i = 0; i < k->n && i < PM4_NAMES; i++)
-        if (k->st[i] == 1u && !(but >> i & 1u) && a < k->at[i] + names_size(&k->key[i]) && k->at[i] < a + size) k->st[i] = 2u;
+        if ((k->st[i] == 1u || k->sst[i] == 1u) && !(but >> i & 1u) && a < k->at[i] + names_size(&k->key[i]) && k->at[i] < a + size) {
+            if (all && k->st[i] == 1u) k->st[i] = 2u;
+            if (k->sst[i] == 1u) k->sst[i] = 2u;
+        }
 }
-static void names_draw(pm4_names_t *k)   // a draw behind a change of the targets
+static void names_draw(pm4_names_t *k, uint32_t all)   // a draw behind a change of the targets; all = 0: behind a change of a scissor alone, sst alone
 {
-    k->dirty = 0;
+    if (all) k->dirty = 0;
+    k->sdirty = 0;
     const uint32_t mask = !(k->cc >> 4 & 7u) ? 0u : k->smask ? k->mask & k->smask : k->mask;   // as bound_targets
+    // strict: is what it writes proven? Mask and colour control set in this frame; the scissors that cut it, as active_area reads them
+    uint32_t un = 0, x0 = 0, y0 = 0, x1 = 0x7FFFu, y1 = 0x7FFFu, sun = 0;
+    if (mask) { un = (k->seen & (NAMES_SEEN_MASK | NAMES_SEEN_CC)) != (NAMES_SEEN_MASK | NAMES_SEEN_CC); k->cnt.mask_unseen += (k->seen & NAMES_SEEN_MASK) != NAMES_SEEN_MASK; k->cnt.cc_unseen += !(k->seen & NAMES_SEEN_CC); }
+    for (uint32_t j = 0; j < 4u; j++) {
+        if (j == 3u && !(k->mode0 & 2u)) continue;   // VPORT_SCISSOR_ENABLE
+        const uint32_t tl = k->sc[2u * j], br = k->sc[2u * j + 1u];
+        sun |= !(k->seen >> (NAMES_SEEN_SC + 2u * j + 1u) & 1u);
+        if ((tl & 0x7FFFu) > x0) x0 = tl & 0x7FFFu;
+        if ((tl >> 16 & 0x7FFFu) > y0) y0 = tl >> 16 & 0x7FFFu;
+        if ((br & 0x7FFFu) >= 8u && (br & 0x7FFFu) < x1) x1 = br & 0x7FFFu;   // below 8: open, as active_area
+        if ((br >> 16 & 0x7FFFu) >= 8u && (br >> 16 & 0x7FFFu) < y1) y1 = br >> 16 & 0x7FFFu;
+    }
+    k->cnt.sciss_unseen += sun;
     if (k->part) {   // is there something it may write that is not known?
         uint32_t blind = (k->dc & 6u) == 6u && (k->zhave & 0x91u) != 0x91u && !((k->zhave & 1u) && !(k->z[0] & 3u));
         for (uint32_t s = 0; s < 8u; s++) blind |= (mask >> 4u * s & 15u) && (k->have[s] & 0x17u) != 0x17u;
-        if (blind) { for (uint32_t i = 0; i < PM4_NAMES; i++) if (k->st[i] == 1u) k->st[i] = 2u; return; }
+        if (blind) { for (uint32_t i = 0; i < PM4_NAMES; i++) { if (all && k->st[i] == 1u) k->st[i] = 2u; if (k->sst[i] == 1u) k->sst[i] = 2u; } return; }
     }
+    uint32_t cut = 0;
     for (uint32_t s = 0; s < 8u; s++) {
         const uint32_t *r = k->cb[s];
         if ((k->have[s] & 0x17u) != 0x17u || !r[CB_BASE] || !(mask >> 4u * s & 15u)) continue;
@@ -2649,12 +2674,31 @@ static void names_draw(pm4_names_t *k)   // a draw behind a change of the target
             if (n->base ? n->base != a : n->slot != s || (k->at[i] && k->at[i] != a)) continue;
             me |= 1u << i;
         }
-        names_over(k, a, texels * pm4_cb_bpp(fmt), me);
-        for (uint32_t i = 0; i < PM4_NAMES; i++) if (me >> i & 1u) { if (!k->at[i]) k->first[i] = k->top; k->at[i] = a; k->st[i] = 1u; }
+        names_over(k, a, texels * pm4_cb_bpp(fmt), me, all);
+        for (uint32_t i = 0; i < PM4_NAMES; i++) if (me >> i & 1u) {
+            if (all) { if (!k->at[i]) k->first[i] = k->top; k->at[i] = a; k->cnt.lift += k->st[i] == 2u; k->st[i] = 1u; }
+            const pm4_name_t *n = &k->key[i];
+            const uint32_t narrow = x0 || y0 || x1 + 128u <= n->pitch || y1 + 64u <= n->rows;   // pitch and rows are padded (tiles): 1920x1080 in 1920x1088 is whole
+            const uint64_t sz = names_size(n);
+            cut |= narrow;
+            if (sz > k->zmax) k->zmax = sz;
+            if (k->sst[i] == 2u && (un || narrow)) k->cnt.lift_unproven++; else k->sst[i] = 1u;
+        }
     }
+    k->cnt.sciss += cut;
     const uint32_t zb = CTX_DB_Z_WRITE_BASE - CTX_DB_Z_INFO, zs = zb + 3u;   // DB_DEPTH_SLICE is the last of the eight
-    if ((k->dc & 6u) == 6u && (k->zhave & 1u) && (k->z[0] & 3u) && (k->zhave >> zb & 1u) && k->z[zb])
-        names_over(k, (uint64_t)k->z[zb] << 8, k->zhave >> zs & 1u ? ((uint64_t)(k->z[zs] & 0x3FFFFFu) + 1u) * 64u * ((k->z[0] & 3u) == 1u ? 2u : 4u) : 1u, 0u);
+    if ((k->dc & 6u) == 6u && (k->zhave & 1u) && (k->z[0] & 3u) && (k->zhave >> zb & 1u) && k->z[zb]) {
+        const uint64_t za = (uint64_t)k->z[zb] << 8;
+        names_over(k, za, k->zhave >> zs & 1u ? ((uint64_t)(k->z[zs] & 0x3FFFFFu) + 1u) * 64u * ((k->z[0] & 3u) == 1u ? 2u : 4u) : 1u, 0u, all);
+        if (!(k->zhave >> zs & 1u)) {   // strict: its size is not known, so it may cover every target from its base on
+            k->cnt.zslice_unseen++;
+            for (uint32_t i = 0; i < PM4_NAMES; i++) if (k->sst[i] == 1u && k->at[i] >= za && k->at[i] - za < k->zmax) k->sst[i] = 2u;
+        }
+    } else if (!k->part && (k->seen & NAMES_SEEN_DC) && (k->dc & 6u) == 6u && (!(k->zhave & 1u) || ((k->z[0] & 3u) && !(k->zhave >> zb & 1u)))) {   // strict: a depth write to where is not known
+        k->cnt.zinfo_unseen++;
+        for (uint32_t i = 0; i < PM4_NAMES; i++) if (k->sst[i] == 1u) k->sst[i] = 2u;
+    }
+    k->cnt.stencil_w += (k->dc & 1u) && (k->zhave >> 5 & 1u) && k->z[5] && (!(k->zhave >> 1 & 1u) || (k->z[1] & 1u));   // counted only
 }
 uint32_t pm4_chain_hop(int (*readable)(const void *p, size_t n, void *user), void *user, const uint32_t *dcb, uint32_t ndw, uint32_t skip, const uint32_t **p, uint32_t *n)
 {
@@ -2707,12 +2751,28 @@ void pm4_names_list(pm4_names_t *k, const uint32_t *dcb, uint32_t ndw)
             NAMES_REG(CTX_CB_COLOR_CONTROL, k->cc)
             NAMES_REG(CTX_DB_DEPTH_CONTROL, k->dc)
             #undef NAMES_REG
+            // strict alone: which of them this frame has set, and the scissors (sdirty: not dirty, today's walk does not see them)
+            #define NAMES_SEEN(reg, v, b) if (r <= (reg) && e > (reg)) { (v) = p[2u + (reg) - r]; k->seen |= 1u << (b); k->sdirty = 1u; }
+            k->seen |= (uint32_t)(r <= CTX_CB_TARGET_MASK && e > CTX_CB_TARGET_MASK) | (uint32_t)(r <= CTX_CB_SHADER_MASK && e > CTX_CB_SHADER_MASK) << 1 |
+                       (uint32_t)(r <= CTX_CB_COLOR_CONTROL && e > CTX_CB_COLOR_CONTROL) << 2 | (r <= CTX_DB_DEPTH_CONTROL && e > CTX_DB_DEPTH_CONTROL ? NAMES_SEEN_DC : 0u);
+            if (r <= CTX_PA_SC_MODE_CNTL_0 && e > CTX_PA_SC_SCREEN_SCISSOR_TL) {
+                NAMES_SEEN(CTX_PA_SC_SCREEN_SCISSOR_TL, k->sc[0], NAMES_SEEN_SC + 0u)
+                NAMES_SEEN(CTX_PA_SC_SCREEN_SCISSOR_BR, k->sc[1], NAMES_SEEN_SC + 1u)
+                NAMES_SEEN(CTX_PA_SC_WINDOW_SCISSOR_TL, k->sc[2], NAMES_SEEN_SC + 2u)
+                NAMES_SEEN(CTX_PA_SC_WINDOW_SCISSOR_BR, k->sc[3], NAMES_SEEN_SC + 3u)
+                NAMES_SEEN(CTX_PA_SC_GENERIC_SCISSOR_TL, k->sc[4], NAMES_SEEN_SC + 4u)
+                NAMES_SEEN(CTX_PA_SC_GENERIC_SCISSOR_BR, k->sc[5], NAMES_SEEN_SC + 5u)
+                NAMES_SEEN(CTX_PA_SC_VPORT_SCISSOR_0_TL, k->sc[6], NAMES_SEEN_SC + 6u)
+                NAMES_SEEN(CTX_PA_SC_VPORT_SCISSOR_0_BR, k->sc[7], NAMES_SEEN_SC + 7u)
+                NAMES_SEEN(CTX_PA_SC_MODE_CNTL_0, k->mode0, NAMES_SEEN_SC + 8u)
+            }
+            #undef NAMES_SEEN
             continue;
         }
-        if (find_draw(op)) { if (k->dirty) names_draw(k); continue; }
+        if (find_draw(op)) { k->cnt.draws++; if (k->dirty) names_draw(k, 1u); else if (k->sdirty) names_draw(k, 0u); continue; }
         if (op == OP_DMA_DATA && n >= 7u && ((p[1] >> 20) & 3u) != 1u) {   // to memory, not to the GDS
             const uint64_t a = (uint64_t)p[4] | (uint64_t)(p[5] & 0xFFFFu) << 32;
-            names_over(k, a, p[6] & 0x1FFFFFu, 0u);
+            names_over(k, a, p[6] & 0x1FFFFFu, 0u, 1u);
             k->dirty = 1u;                                                 // a target that is drawn again behind it is whole again
             continue;
         }
