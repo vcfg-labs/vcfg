@@ -34,6 +34,7 @@ typedef struct {
     float a[2], b[2], r2[2], sd[2], mr[2], rs[2];   // rs: spread of the raw values
     uint32_t nin[2], npts;
     int detx, dety;
+    int yref;                         // the line in y has refused every decode that fits x (log)
 } gvfit_t;
 
 // num: 7 FLOAT, 1 SNORM, 0 UNORM (pm4 number type of the target); dw, dh: display size
