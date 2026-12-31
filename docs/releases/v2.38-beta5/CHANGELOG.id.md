@@ -73,6 +73,8 @@ Gambarnya rusak di game seperti itu? Matikan FG di game itu.
 - The Crew 2: panah rute dan label terlihat ganda saat berkendara.
 - FG beristirahat saat game itu sendiri turun di bawah 25 fps.
 - Resident Evil 2: saat game berjalan sendiri lebih cepat dari sekitar 40 fps, FG tetap mati. Force FG menyalakannya.
+- Horizon Zero Dawn dan Ghost of Tsushima: game bisa crash dengan "Upscaling". Kalau itu terjadi, biarkan "Upscaling" mati.
+- Death Stranding: game bisa crash setelah beberapa waktu dengan frame generation. Perbaikan direncanakan untuk beta berikutnya.
 
 ## Sudah diuji
 PS4 Slim, 25 kali mulai dari 18 game, dan PS4 Pro, 3 game dimainkan dan 1 sampai menunya: tanpa crash. 120 Hz hanya di Slim.

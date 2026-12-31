@@ -73,6 +73,8 @@ Probablemente todavía no, pero queremos los registros igualmente:
 - The Crew 2: las flechas de ruta y las etiquetas se ven dobles al conducir.
 - FG descansa donde el propio juego baja de 25 fps.
 - Resident Evil 2: donde va por sí solo a más de unos 40 fps, FG se queda desactivada. Force FG la activa.
+- Horizon Zero Dawn y Ghost of Tsushima: el juego puede cerrarse con "Upscaling". Si pasa, deja "Upscaling" desactivado.
+- Death Stranding: el juego puede cerrarse después de un rato con generación de fotogramas. Hay un arreglo previsto para la próxima beta.
 
 ## Probado
 PS4 Slim, 25 arranques de 18 juegos, y PS4 Pro, 3 juegos jugados y 1 hasta su menú: sin cierres. 120 Hz solo en la Slim.

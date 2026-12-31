@@ -73,6 +73,8 @@ A imagem fica quebrada em um jogo desses? Desligue o FG nele.
 - The Crew 2: as setas de rota e os rótulos aparecem duplicados ao dirigir.
 - O FG descansa onde o próprio jogo cai abaixo de 25 fps.
 - Resident Evil 2: onde ele roda sozinho acima de uns 40 fps, o FG fica desligado. Force FG liga.
+- Horizon Zero Dawn e Ghost of Tsushima: o jogo pode fechar com "Upscaling". Se isso acontecer, deixe "Upscaling" desligado.
+- Death Stranding: o jogo pode fechar depois de algum tempo com geração de quadros. Uma correção está prevista para a próxima beta.
 
 ## Testado
 PS4 Slim, 25 inicializações de 18 jogos, e PS4 Pro, 3 jogos jogados e 1 até o menu: sem fechamentos. 120 Hz só no Slim.
