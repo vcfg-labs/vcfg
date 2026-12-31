@@ -288,12 +288,12 @@ static int cam_check_matrix(const double m[16], uint32_t off_dw, uint8_t layout,
     return 1;
 }
 
-static int cam_split_vp(const uint32_t *words, uint32_t ndw, uint32_t off_dw, uint8_t layout, double vp[16]);
+static int cam_split_vp(const uint32_t *words, uint32_t ndw, uint32_t off_dw, uint8_t layout, double vp[16], int ident);
 int cam_extract_vp_at(const uint32_t *words, uint32_t ndw, uint32_t off_dw, uint8_t layout, cam_vp_t *out)
 {
     if (words && (layout & CAM_LAYOUT_SPLIT)) {   // camsplit: WorldViewProj * World^-1
         double vp[16];
-        if (!cam_split_vp(words, ndw, off_dw, layout, vp)) return 0;
+        if (!cam_split_vp(words, ndw, off_dw, layout, vp, 1)) return 0;   // the World slot is known: an object that stands at the origin is as good
         return cam_check_matrix(vp, off_dw, layout, out);
     }
     if (!words || off_dw + 16u > ndw || layout > CAM_LAYOUT_COL) return 0;
@@ -1200,7 +1200,14 @@ static int cam_affine_inv(const double w[16], double o[16])
     return 1;
 }
 
-static int cam_split_vp(const uint32_t *words, uint32_t ndw, uint32_t off_dw, uint8_t layout, double vp[16])
+static int cam_ident(const double w[16])
+{
+    for (int i = 0; i < 16; i++) if (!(cam_fabs(w[i] - (i % 5 == 0 ? 1.0 : 0.0)) < 1e-6)) return 0;
+    return 1;
+}
+
+// ident: 1 = an identity World gives the matrix itself, 0 = refused (a search cannot tell that slot from any other identity)
+static int cam_split_vp(const uint32_t *words, uint32_t ndw, uint32_t off_dw, uint8_t layout, double vp[16], int ident)
 {
     int k = CAM_SPLIT_K(layout), col = (layout & CAM_LAYOUT_SPLIT_COL) ? 1 : 0;
     if (!k) return 0;
@@ -1209,6 +1216,7 @@ static int cam_split_vp(const uint32_t *words, uint32_t ndw, uint32_t off_dw, ui
     double m[16], w[16], wi[16];
     cam_read16(words, off_dw, col, m);
     cam_read16(words, (uint32_t)woff, col, w);
+    if (ident && cam_ident(w)) { memcpy(vp, m, sizeof(m)); return 1; }
     if (!cam_affine_inv(w, wi)) return 0;
     for (int r = 0; r < 4; r++)
         for (int c = 0; c < 4; c++) {
@@ -1219,10 +1227,63 @@ static int cam_split_vp(const uint32_t *words, uint32_t ndw, uint32_t off_dw, ui
     return 1;
 }
 
+// A buffer that also holds the inverse of its View says which matrix is the world ViewProj: that inverse has the camera's place as its
+// translation and the view direction as its third axis. (The View itself does not tell: a WorldView stands beside a WorldViewProj just so)
+static int cam_view_inverse_in(const uint32_t *words, uint32_t ndw, int col, const double vp[16])
+{
+    const double nf = cam_sqrt(vp[12] * vp[12] + vp[13] * vp[13] + vp[14] * vp[14]);
+    if (!(nf > 0.5 && nf < 2.0)) return 0;
+    for (uint32_t i = 0; i + 16u <= ndw; i += 4u) {
+        double a[16];
+        cam_read16(words, i, col, a);
+        if (!(cam_fabs(a[12]) < 1e-5 && cam_fabs(a[13]) < 1e-5 && cam_fabs(a[14]) < 1e-5 && cam_fabs(a[15] - 1.0) < 1e-5)) continue;
+        const double x = a[3], y = a[7], z = a[11], far = 1.0 + cam_fabs(x) + cam_fabs(y) + cam_fabs(z);
+        if (!(far < 1e9) || cam_fabs(x) + cam_fabs(y) + cam_fabs(z) < 1e-3) continue;   // a camera at the origin proves nothing
+        const double ax = (a[2] * vp[12] + a[6] * vp[13] + a[10] * vp[14]) / nf;
+        if (!(cam_fabs(ax) > 0.9995 && cam_fabs(ax) < 1.0005)) continue;
+        int ok = 1;
+        for (int r = 0; r < 4 && ok; r++)      // the camera's place seen by the matrix: x = y = w = 0
+            if (r != 2) ok = cam_fabs(vp[r * 4] * x + vp[r * 4 + 1] * y + vp[r * 4 + 2] * z + vp[r * 4 + 3]) < 1e-3 * far;
+        if (ok) return 1;
+    }
+    return 0;
+}
+
+// The hits that inverse vouches for: a ViewProj derived with the World beside it (an identity World included: the full-screen passes and
+// the unmoved objects of a title that has one layout for all). *plain = 1: a matrix is the world ViewProj as it stands, nothing to derive
+static int cam_split_vouched(const uint32_t *words, uint32_t ndw, cam_vp_t *out, int max_out, int *plain)
+{
+    int n = 0;
+    *plain = 0;
+    for (int col = 0; col <= 1; col++)
+        for (uint32_t i = 0; i + 16u <= ndw && n < max_out; i += 4u) {
+            double m[16], vp[16];
+            cam_read16(words, i, col, m);
+            const double s2 = m[12] * m[12] + m[13] * m[13] + m[14] * m[14];
+            if (!(s2 > 1e-6 && s2 < 1e6)) continue;
+            cam_vp_t v;
+            const int as_is = cam_check_matrix(m, i, (uint8_t)(col ? CAM_LAYOUT_COL : CAM_LAYOUT_ROW), &v) && !v.cam_rel &&
+                              cam_view_inverse_in(words, ndw, col, m);
+            int found = 0;
+            for (int d = 1; d <= 62 && !found; d++) {      // the nearest slot first
+                const int k = (d & 1) ? (d + 1) / 2 : -(d / 2);
+                const uint8_t lay = (uint8_t)(CAM_LAYOUT_SPLIT | (col ? CAM_LAYOUT_SPLIT_COL : 0u) | ((uint32_t)k & 0x3Fu));
+                if (!cam_split_vp(words, ndw, i, lay, vp, 1)) continue;
+                if (!cam_check_matrix(vp, i, lay, &v) || v.cam_rel || !cam_view_inverse_in(words, ndw, col, vp)) continue;
+                out[n++] = v; found = 1;
+            }
+            if (as_is && !found) *plain = 1;
+        }
+    return n;
+}
+
 int cam_detect_vp_split(const uint32_t *words, uint32_t ndw, cam_vp_t *out, int max_out)
 {
     if (!words || ndw < 32u || !out || max_out <= 0) return 0;
-    int n = 0;
+    int n = 0, plain = 0;
+    n = cam_split_vouched(words, ndw, out, max_out, &plain);
+    if (plain) return 0;   // (Proj * InvView^-1 gives the same camera once more: the matrix that is there is enough)
+    if (n) return n;
     for (int col = 0; col <= 1 && n < max_out; col++) {
         for (uint32_t i = 0; i + 16u <= ndw && n < max_out; i += 4u) {
             // a projective row (w = f . x + t): row 3 of a WorldViewProj, any scale, not affine
@@ -1234,7 +1295,7 @@ int cam_detect_vp_split(const uint32_t *words, uint32_t ndw, cam_vp_t *out, int 
                 if (!k) continue;
                 uint8_t lay = (uint8_t)(CAM_LAYOUT_SPLIT | (col ? CAM_LAYOUT_SPLIT_COL : 0u) | ((uint32_t)k & 0x3Fu));
                 double vp[16];
-                if (!cam_split_vp(words, ndw, i, lay, vp)) continue;
+                if (!cam_split_vp(words, ndw, i, lay, vp, 0)) continue;
                 cam_vp_t v;
                 if (!cam_check_matrix(vp, i, lay, &v) || v.cam_rel) continue;
                 out[n++] = v;

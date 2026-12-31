@@ -5401,8 +5401,8 @@ static uint32_t canvas_build_locked(uint32_t **out, uint64_t B, const uint64_t *
     if (study >= 0) cam_keep = 0;
 #endif
 #endif
-    if (cv_gv_allow && (!vtgt || cam_keep) && g_cv_lite < 3 && gv_cam_mv_on() && canvas_cam_ready() && gv_cam_mv_capture(seq, camh) && !vtgt && z1080 &&
-        !zflat) {   /* a camera and one flat depth give one motion for everything, the hero too: no vectors from that, egomo neither */
+    if (cv_gv_allow && (!vtgt || cam_keep) && g_cv_lite < 3 && gv_cam_mv_on() && canvas_cam_ready() && gv_cam_mv_capture(seq, camh) && z1080 &&
+        !zflat && !vtgt) {   /* a camera and one flat depth give one motion for everything, the hero too: no vectors from that, egomo neither */
         cammode = 1;
         vtgt = 1;
         mvmode = 1;
