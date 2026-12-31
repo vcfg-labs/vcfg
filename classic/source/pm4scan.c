@@ -2619,6 +2619,7 @@ void pm4_names_begin(pm4_names_t *k)
     memset(k->at, 0, sizeof(k->at)); memset(k->st, 0, sizeof(k->st));
     memset(k->have, 0, sizeof(k->have));
     k->zhave = 0; k->mask = k->smask = k->dc = ~0u; k->cc = 1u << 4; k->dirty = 0; k->dw = k->late = k->gone = 0;
+    k->part = k->top = 0; memset(k->first, 0, sizeof(k->first));
 }
 static uint64_t names_size(const pm4_name_t *n) { return (uint64_t)n->pitch * n->rows * pm4_cb_bpp(n->fmt); }
 static void names_over(pm4_names_t *k, uint64_t a, uint64_t size, uint32_t but)   // these bytes are written; but: bit i = that is target i itself
@@ -2630,6 +2631,11 @@ static void names_draw(pm4_names_t *k)   // a draw behind a change of the target
 {
     k->dirty = 0;
     const uint32_t mask = !(k->cc >> 4 & 7u) ? 0u : k->smask ? k->mask & k->smask : k->mask;   // as bound_targets
+    if (k->part) {   // is there something it may write that is not known?
+        uint32_t blind = (k->dc & 6u) == 6u && (k->zhave & 0x91u) != 0x91u && !((k->zhave & 1u) && !(k->z[0] & 3u));
+        for (uint32_t s = 0; s < 8u; s++) blind |= (mask >> 4u * s & 15u) && (k->have[s] & 0x17u) != 0x17u;
+        if (blind) { for (uint32_t i = 0; i < PM4_NAMES; i++) if (k->st[i] == 1u) k->st[i] = 2u; return; }
+    }
     for (uint32_t s = 0; s < 8u; s++) {
         const uint32_t *r = k->cb[s];
         if ((k->have[s] & 0x17u) != 0x17u || !r[CB_BASE] || !(mask >> 4u * s & 15u)) continue;
@@ -2644,11 +2650,27 @@ static void names_draw(pm4_names_t *k)   // a draw behind a change of the target
             me |= 1u << i;
         }
         names_over(k, a, texels * pm4_cb_bpp(fmt), me);
-        for (uint32_t i = 0; i < PM4_NAMES; i++) if (me >> i & 1u) { k->at[i] = a; k->st[i] = 1u; }
+        for (uint32_t i = 0; i < PM4_NAMES; i++) if (me >> i & 1u) { if (!k->at[i]) k->first[i] = k->top; k->at[i] = a; k->st[i] = 1u; }
     }
     const uint32_t zb = CTX_DB_Z_WRITE_BASE - CTX_DB_Z_INFO, zs = zb + 3u;   // DB_DEPTH_SLICE is the last of the eight
     if ((k->dc & 6u) == 6u && (k->zhave & 1u) && (k->z[0] & 3u) && (k->zhave >> zb & 1u) && k->z[zb])
         names_over(k, (uint64_t)k->z[zb] << 8, k->zhave >> zs & 1u ? ((uint64_t)(k->z[zs] & 0x3FFFFFu) + 1u) * 64u * ((k->z[0] & 3u) == 1u ? 2u : 4u) : 1u, 0u);
+}
+uint32_t pm4_chain_hop(int (*readable)(const void *p, size_t n, void *user), void *user, const uint32_t *dcb, uint32_t ndw, uint32_t skip, const uint32_t **p, uint32_t *n)
+{
+    uint32_t front = 0;
+    *p = dcb; *n = 0;
+    if (!dcb || ((uintptr_t)dcb & 3u) || !readable(dcb, (size_t)ndw * 4u, user)) return 0;
+    *n = ndw;
+    for (uint32_t i = 0; i < 8192u && *n >= 4u && skip - front >= *n && front + *n > front; i++) {
+        const uint32_t *q = *p + *n - 4;
+        const uint64_t a = (uint64_t)(q[1] & ~3u) | ((uint64_t)(q[2] & 0xFFFFu) << 32);
+        const uint32_t nx = q[3] & 0xFFFFFu;
+        if (PKT_TYPE(q[0]) != 3u || PKT_OP(q[0]) != OP_INDIRECT_BUFFER || PKT_COUNT(q[0]) != 2u || !((q[3] >> 20) & 1u) || !nx || a < 0x100000ull || a >= (1ull << 47) ||
+            !readable((const void *)(uintptr_t)a, (size_t)nx * 4u, user)) break;
+        front += *n; *p = (const uint32_t *)(uintptr_t)a; *n = nx;
+    }
+    return front;
 }
 void pm4_names_list(pm4_names_t *k, const uint32_t *dcb, uint32_t ndw)
 {
@@ -2662,10 +2684,10 @@ void pm4_names_list(pm4_names_t *k, const uint32_t *dcb, uint32_t ndw)
         const uint32_t *p = lv[d].p;
         if (p >= lv[d].end) { d--; continue; }
         const uint32_t h = *p, type = PKT_TYPE(h), op = PKT_OP(h);
-        if (type == 2u) { lv[d].p++; k->dw++; continue; }
+        if (type == 2u) { lv[d].p++; k->dw++; k->top += !d; continue; }
         const uint32_t n = type == 3u && op == OP_NOP && PKT_COUNT(h) == 0x3FFFu ? 1u : PKT_COUNT(h) + 2u;
         if (type == 1u || n > (uint32_t)(lv[d].end - p)) { k->gone++; d--; continue; }
-        lv[d].p += n; k->dw += n;
+        lv[d].p += n; k->dw += n; if (!d) k->top += n;
         if (!--left) { left = 256u; if (k->until && k->clock(k->user) > k->until) { k->late = 1u; return; } }
         if (type != 3u) continue;
         if (op == OP_SET_CONTEXT_REG && n > 2u) {

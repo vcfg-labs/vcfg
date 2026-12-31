@@ -2,8 +2,8 @@
 // 1 = measure and log, 2 = measure and order; read at the start of a game).
 //
 // The search tries one target with one decode at a time, and a wrong one in front of the right one costs 15 to 30 s of motion (CUSA10213: three of them). While
-// nothing is trusted and the canvas has a target in the check, one dispatch behind that check (vecp8, canvas_live.h) reads up to eight candidates in every
-// VP_EVERY-th frame, in the 64 check cells, at the place the own flow of the cell came from. The io thread keeps the last frames of motion, and gvfit says of each
+// nothing is trusted and the canvas has a target in the check, one dispatch behind that check (vecp8, canvas_live.h) reads up to eight candidates every few
+// frames, in the 64 check cells, at the place the own flow of the cell came from. The io thread keeps the last frames of motion, and gvfit says of each
 // target in turn what its values have to do with the motion.
 //   names    the line through them is a known decode, by gvfit_backs 2 (R2 0.9 on both axes, 150 points ..), twice in a row on new frames: that target is
 //            next in the canvas check, and with that decode.
@@ -15,7 +15,8 @@
 // What may be read: a target the lists of this very frame draw into, with its format, number type and pitch and at least its rows, and that nothing else is
 // drawn over by the end of the frame (pm4_names_t; velfind.h has the lists). On top of that what holds for the target in the check: gvw_target_ok_ext, the
 // whole range readable for the GPU (mem_ok_canvas, asked anew every time). One that fails any of it is left out of that frame, its bit in the mask is 0 and
-// the shader's group for it ends before it touches the descriptor. What a dispatch of the game writes there is not seen: garbage for the fit, memory all the same.
+// the shader's group for it ends before it touches the descriptor. A target with the word nothing, or one that has had its
+// turn in front, is not looked for any more: the walk over the lists is short without it. What a dispatch of the game writes there is not seen: garbage for the fit, memory all the same.
 #pragma once
 #define VP_N      8u
 #define VP_FR     16u     // frames of motion kept
@@ -29,20 +30,23 @@ typedef struct {
     uint64_t name; pm4_desc_t d, cb; uint32_t w, h;    // name 0: free. d: as the canvas reads it, cb: as the game draws it
     uint32_t since, fresh, frames, reads;              // the list it came with; new frames since the last judgement; frames of motion; frames it was read in
     int said, now, run;                                // the word that counts, the last one, how often in a row: 0 none, 1 names, 2 nothing
-    int spent; gvw_dec_t dec;                          // it has been put in front; the decode it names
+    int spent, asked; gvw_dec_t dec;                   // it has been put in front; it is among the keys; the decode it names
     uint32_t pts, one, nan; float a[2], b[2], r2[2], sd[2];   // the last judgement
 } vp_slot_t;
 typedef struct { uint32_t set, mask; uint64_t ok; float f[VP_CELLS][2]; uint32_t raw[VP_N][VP_CELLS]; } vp_frame_t;
+typedef struct {
+    float f[VP_FR][VP_CELLS][2]; uint64_t ok[VP_FR]; uint32_t mask[VP_FR], raw[VP_FR][VP_N][VP_CELLS];   // ring of frames with motion
+    gvfit_t fit;
+} vp_ring_t;
+static vp_ring_t *g_vpr = NULL; static uint32_t g_vpr_votes;   // 75 KB in the memory of the camera vote (camcb.h), which rests on a title whose vectors are searched. io thread
 static struct {
     int mode;                                          // vec_probe
     volatile uint32_t on, set, lock;                   // measuring now; the list of targets, counted; of s[].name / d / w / h
     vp_slot_t s[VP_N];
     uint64_t first;                                    // the target that is next in the check, 0 = none
     vp_frame_t box; volatile uint32_t full; uint32_t busy;
-    float f[VP_FR][VP_CELLS][2]; uint64_t ok[VP_FR]; uint32_t mask[VP_FR], raw[VP_FR][VP_N][VP_CELLS];   // ring
     uint32_t head, turn, due, still, moving, said_at;       // frames without motion, with it
     uint32_t cmp, same;                                // cells of the target in the check, and those where the canvas read the same bits
-    gvfit_t fit;
 } g_vp;
 // velfind.h: takes the keys of list `set`; the addresses of the frame that is being shown, 0 = nothing known of it. NULL: nothing is read
 static void (*g_vp_keys)(const pm4_name_t *k, uint32_t set) = NULL;
@@ -101,10 +105,11 @@ static void vp_clear(void)   // a search begins, or is over
     memset(g_vp.s, 0, sizeof(g_vp.s));
     g_vp.set++;
     __atomic_store_n(&g_vp.lock, 0u, __ATOMIC_RELEASE);
-    memset(g_vp.mask, 0, sizeof(g_vp.mask));
+    if (g_vpr) memset(g_vpr->mask, 0, sizeof(g_vpr->mask));
     g_vp.first = 0; g_vp.head = g_vp.turn = g_vp.due = g_vp.still = g_vp.moving = g_vp.said_at = g_vp.cmp = g_vp.same = 0;
 }
 // The targets are the candidates of the scans. One that stays keeps its place and what is known of it
+static int vp_wanted(const vp_slot_t *s) { return s->said != 2 && !s->spent; }   // more of it would tell something
 static void vp_sync(uint32_t sw, uint32_t sh)
 {
     uint32_t keep = 0, fresh = 0, add[MV_NC], nadd = 0;
@@ -121,12 +126,15 @@ static void vp_sync(uint32_t sw, uint32_t sh)
         }
         if (k < VP_N) keep |= 1u << k; else add[nadd++] = (uint32_t)i;
     }
-    for (uint32_t k = 0; k < VP_N; k++) if (g_vp.s[k].name && !(keep >> k & 1u)) fresh = 1u;
+    for (uint32_t k = 0; k < VP_N; k++) {
+        const vp_slot_t *s = &g_vp.s[k];
+        if (s->name) fresh |= !(keep >> k & 1u) || s->asked != vp_wanted(s);
+    }
     if (!nadd && !fresh) return;
     pm4_name_t key[VP_N]; memset(key, 0, sizeof(key));
     while (__atomic_exchange_n(&g_vp.lock, 1u, __ATOMIC_ACQUIRE)) {}
     for (uint32_t k = 0; k < VP_N; k++) if (!(keep >> k & 1u)) memset(&g_vp.s[k], 0, sizeof(g_vp.s[0]));
-    for (uint32_t i = 0; i < VP_FR; i++) g_vp.mask[i] &= keep;
+    for (uint32_t i = 0; i < VP_FR; i++) g_vpr->mask[i] &= keep;
     const uint32_t set = ++g_vp.set;
     for (uint32_t j = 0, k = 0; j < nadd; j++) {
         const mv_cand_t *c = &g_mvc[add[j]];
@@ -136,8 +144,8 @@ static void vp_sync(uint32_t sw, uint32_t sh)
         s->name = c->base; s->d = c->cap; s->cb = c->d; s->w = c->w; s->h = c->h; s->since = set;
     }
     for (uint32_t k = 0; k < VP_N; k++) {
-        const vp_slot_t *s = &g_vp.s[k];
-        if (!s->name) continue;
+        vp_slot_t *s = &g_vp.s[k];
+        if (!s->name || !(s->asked = vp_wanted(s))) continue;
         key[k].base = uv_is(s->name) ? 0u : s->name; key[k].slot = uv_is(s->name) ? (uint32_t)(s->name >> 8) & 15u : 0u;
         key[k].fmt = s->cb.fmt; key[k].num = s->cb.num; key[k].pitch = s->cb.pitch;
         key[k].rows = (s->d.pitch * s->d.alloc_h + s->cb.pitch - 1u) / s->cb.pitch;   // all that is read lies in what the game draws into
@@ -157,8 +165,8 @@ static void vp_take(void)
     uint32_t mask = 0;
     for (uint32_t k = 0; k < VP_N; k++) if (b->mask >> k & 1u && g_vp.s[k].name && b->set - g_vp.s[k].since < 0x80000000u) mask |= 1u << k;
     g_vp.due = 2u;
-    memcpy(g_vp.f[i], b->f, sizeof(b->f)); memcpy(g_vp.raw[i], b->raw, sizeof(b->raw));
-    g_vp.ok[i] = b->ok; g_vp.mask[i] = mask;
+    memcpy(g_vpr->f[i], b->f, sizeof(b->f)); memcpy(g_vpr->raw[i], b->raw, sizeof(b->raw));
+    g_vpr->ok[i] = b->ok; g_vpr->mask[i] = mask;
     g_vp.head++;
     for (uint32_t k = 0; k < VP_N; k++) if (mask >> k & 1u) { g_vp.s[k].fresh++; g_vp.s[k].frames++; }
 }
@@ -175,26 +183,26 @@ static void vp_say(uint32_t k, const char *what)
 static int vp_judge(uint32_t k)
 {
     vp_slot_t *s = &g_vp.s[k];
-    gvfit_t *f = &g_vp.fit;
+    gvfit_t *f = &g_vpr->fit;
     const gvf_points_t p = gvfit_points();
     uint32_t n = 0, all = 0, acc = 0, fr = 0, major = 0, vote = 0, bad = 0;
     s->fresh = 0;
-    for (uint32_t i = 0; i < VP_FR; i++) if (g_vp.mask[i] >> k & 1u) all += vp_bits(g_vp.ok[i]);
+    for (uint32_t i = 0; i < VP_FR; i++) if (g_vpr->mask[i] >> k & 1u) all += vp_bits(g_vpr->ok[i]);
     for (uint32_t i = 0; i < VP_FR; i++) {
-        if (!(g_vp.mask[i] >> k & 1u)) continue;
+        if (!(g_vpr->mask[i] >> k & 1u)) continue;
         fr++;
-        for (uint64_t m = g_vp.ok[i]; m; m &= m - 1u) {
-            const uint32_t j = (uint32_t)__builtin_ctzll(m), v = g_vp.raw[i][k][j], num = s->d.fmt == 11u ? 7u : s->d.num;
+        for (uint64_t m = g_vpr->ok[i]; m; m &= m - 1u) {
+            const uint32_t j = (uint32_t)__builtin_ctzll(m), v = g_vpr->raw[i][k][j], num = s->d.fmt == 11u ? 7u : s->d.num;
             const float x = vp_value(v & 0xFFFFu, num), y = vp_value(v >> 16, num);
             if (!vp_finite(x) || !vp_finite(y)) { bad++; continue; }
             if (!vote) { major = v; vote = 1u; } else if (v == major) vote++; else vote--;
             if ((acc += VP_PTS) < all) continue;
             if (all > VP_PTS) acc -= all;
-            p.x[n] = x; p.y[n] = y; p.fx[n] = g_vp.f[i][j][0]; p.fy[n] = g_vp.f[i][j][1]; n++;
+            p.x[n] = x; p.y[n] = y; p.fx[n] = g_vpr->f[i][j][0]; p.fy[n] = g_vpr->f[i][j][1]; n++;
         }
     }
     uint32_t one = 0;
-    for (uint32_t i = 0; i < VP_FR; i++) if (g_vp.mask[i] >> k & 1u) for (uint64_t m = g_vp.ok[i]; m; m &= m - 1u) one += g_vp.raw[i][k][__builtin_ctzll(m)] == major;
+    for (uint32_t i = 0; i < VP_FR; i++) if (g_vpr->mask[i] >> k & 1u) for (uint64_t m = g_vpr->ok[i]; m; m &= m - 1u) one += g_vpr->raw[i][k][__builtin_ctzll(m)] == major;
     // UINT keeps its own decodes: that is the list the canvas walks for it
     if (g_gvwide_ext) gvfit_init_sz(f, s->d.fmt, s->d.num == 5u ? 1u : s->d.num, s->w, s->h, g_dw, g_dh);
     else gvfit_init(f, s->d.num == 5u ? 1u : s->d.num, g_dw, g_dh);
@@ -293,9 +301,14 @@ static void vp_tick(void)
     scene_size(&sw, &sh);
     if (!g_vp.on) {
         vp_clear();
+        g_vpr_votes = ~0u;
         __atomic_store_n(&g_vp.on, 1u, __ATOMIC_RELEASE);
         lg("VPROBE on (vec_probe %d): the candidates are measured together until one is trusted%s\n", g_vp.mode, g_vp.mode == 2 ? "" : ", nothing is ordered by it");
     }
+    uint32_t votes;
+    g_vpr = cam_vote_memory(sizeof(*g_vpr), &votes);
+    if (!g_vpr) return;
+    if (votes != g_vpr_votes) { g_vpr_votes = votes; memset(g_vpr->mask, 0, sizeof(g_vpr->mask)); }   // a camera has been judged since: what was here is gone
     vp_sync(sw, sh);
     if (__atomic_load_n(&g_vp.full, __ATOMIC_ACQUIRE)) {
         vp_take();
@@ -344,6 +357,14 @@ uint32_t gv_vprobe_targets(uint32_t t[8u * VP_N], uint32_t pack[VP_N], uint64_t 
     }
     __atomic_store_n(&g_vp.lock, 0u, __ATOMIC_RELEASE);
     return out;
+}
+// submit thread, FG paused by the budget governor (canvas_live.h, STUDY): 1 = a target is in the check and nothing is trusted, so a frame that measures tells
+// something; 2 = the one in the check has been trusted, *name says which; 0 neither
+int gv_vprobe_study(uint64_t *name)
+{
+    if (g_vp.mode != 2 || !__atomic_load_n(&V.ok, __ATOMIC_ACQUIRE) || !V.wide) return 0;
+    *name = V.addr;
+    return __atomic_load_n(&V.id, __ATOMIC_ACQUIRE) ? 2 : __atomic_load_n(&g_vp.on, __ATOMIC_ACQUIRE) != 0u;
 }
 // canvas thread (canvas_harvest): what vecp8 has read, and the gmv_stats of that frame
 void gv_vprobe_frame(const float *st, const uint32_t *raw, uint32_t mask, uint32_t set)

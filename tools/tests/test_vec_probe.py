@@ -85,11 +85,32 @@ int main(void)
     at = 0; nop(8); ib(m, 13, 1); go(); OK(K.late);
     pm4_names_begin(&K); pm4_names_list(&K, (const uint32_t *)0x200000, 9); OK(K.gone == 1); pm4_names_list(&K, 0, 9); OK(K.gone == 2);
     at = 0; for (int i = 0; i < 5000; i++) nop(4); K.until = now_us + 5u; step = 1; go(); OK(K.late && K.dw < 5000u * 5u); step = 0; K.until = 0;
+    /* begun inside the frame: a slot that may be written and is not known makes a draw one into anything */
+    #define PART() do { pm4_names_begin(&K); K.part = 1u; pm4_names_list(&K, m, at); } while (0)
+    #define KNOWN() do { ctx(0x08E, 0xFu); ctx(0x08F, 0xFu); ctx(0x202, 0xCC0010u); ctx(0x200, 0); } while (0)
+    one(N0, 0, 5, 7); K.until = 0;
+    at = 0; KNOWN(); cb(0, N0, 5, 7); draw(); PART(); OK(K.st[2] == 1 && K.first[2] == at && K.top == at);
+    at = 0; cb(0, N0, 5, 7); draw(); PART(); OK(K.st[2] == 0); KNOWN(); draw(); PART(); OK(K.st[2] == 1);          /* no mask since the beginning: slots 1 .. 7 may be written */
+    at = 0; KNOWN(); ctx(0x08E, 0xF0Fu); ctx(0x08F, 0xF0Fu); cb(0, N0, 5, 7); draw(); PART(); OK(K.st[2] == 0); cb(2, 0x1700000000ull, 10, 0); draw(); PART(); OK(K.st[2] == 1);
+    at = 0; KNOWN(); cb(0, N0, 5, 7); draw(); ctx(0x08E, 0xF0u); ctx(0x08F, 0xF0u); draw(); PART(); OK(K.st[2] == 2); go(); OK(K.st[2] == 1);   /* behind it: whole no more. In a whole walk the slot was never set */
+    at = 0; KNOWN(); ctx(0x200, 6u); cb(0, N0, 5, 7); draw(); PART(); OK(K.st[2] == 0); zb(0x1700000000ull, 1); draw(); PART(); OK(K.st[2] == 1);
+    at = 0; KNOWN(); ctx(0x200, 6u); ctx(0x010, 0); cb(0, N0, 5, 7); draw(); PART(); OK(K.st[2] == 1);
+    /* the buffers of a chain */
+    { const uint32_t *q; uint32_t n, len[3], f; static const uint32_t to[3] = { 0, 6000, 9000 };
+      for (int i = 2; i >= 0; i--) { at = to[i]; nop(20 + 10 * i); if (i < 2) ib(m + to[i + 1], len[i + 1], 1); len[i] = at - to[i]; }
+      f = pm4_chain_hop(rd, 0, m, len[0], ~0u, &q, &n); OK(f == len[0] + len[1] && n == len[2] && q == m + to[2]);
+      f = pm4_chain_hop(rd, 0, m, len[0], 0, &q, &n); OK(!f && n == len[0] && q == m); f = pm4_chain_hop(rd, 0, m, len[0], len[0] - 1u, &q, &n); OK(!f && q == m);
+      f = pm4_chain_hop(rd, 0, m, len[0], len[0], &q, &n); OK(f == len[0] && q == m + to[1]); f = pm4_chain_hop(rd, 0, m, len[0], len[0] + len[1] + 3u, &q, &n); OK(f == len[0] + len[1] && q == m + to[2]);
+      f = pm4_chain_hop(rd, 0, (const uint32_t *)0x200000, 9, 0, &q, &n); OK(!f && !n);
+      at = 0; nop(8); ib(m, 13, 1); f = pm4_chain_hop(rd, 0, m, at, ~0u, &q, &n); OK(f + n > 1000u); }              /* to itself: it ends */
     printf("A %s\n", bad ? "FAIL" : "ok");
     return bad != 0;
 }
 """
 A_BROKEN = [
+    ("what is not known writes nothing", "if (blind) { for", "if (0) { for"),
+    ("a depth target that is not known is none", "uint32_t blind = (k->dc & 6u) == 6u", "uint32_t blind = 0 && (k->dc & 6u) == 6u"),
+    ("a buffer too far", "skip - front >= *n && front", "skip - front > *n && front"),
     ("named without a draw", "NAMES_REG(CTX_CB_TARGET_MASK, k->mask)\n", "NAMES_REG(CTX_CB_TARGET_MASK, k->mask)\n            names_draw(k);\n"),
     ("any number type", "n->num != num ||", ""),
     ("any rows", "|| (uint64_t)n->pitch * n->rows > texels", ""),
@@ -221,21 +242,23 @@ static uint32_t bits(float v, uint32_t num)
     if (num == 1u || num == 5u) return (uint32_t)(int)(v * 32767.f + (v < 0.f ? -.5f : .5f)) & 0xFFFFu;
     v = v < 0.f ? 0.f : v > 1.f ? 1.f : v; return (uint32_t)(v * 65535.f + .5f);
 }
-/* gvprobe.h's two ends in velfind.h, played: every third frame, all targets of the list but the one that is gone */
+/* gvprobe.h's two ends in velfind.h, played: every fifth frame, all targets of the list but the one that is gone */
 static pm4_name_t t_key[8]; static uint32_t t_set, t_calls, t_nkeys, t_reads; static uint64_t t_gone, t_unreadable; static int t_other_set;
 static void t_keys(const pm4_name_t *k, uint32_t set) { memcpy(t_key, k, sizeof(t_key)); t_set = set; t_nkeys = 0; for (int i = 0; i < 8; i++) t_nkeys += k[i].fmt != 0u; }
 static uint32_t t_named(uint64_t at[8], uint32_t *set)
 {
     uint32_t m = 0;
     *set = t_set + (uint32_t)t_other_set;
-    if (t_calls++ % 3u) return 0;
+    if (t_calls && seq - t_calls < 5u) return 0;           /* 0.9 ms a walk, VN_AVG a frame */
+    t_calls = seq;
     for (uint32_t i = 0; i < 8u; i++) {
         at[i] = t_key[i].base ? t_key[i].base : PLACE;
         if (t_key[i].fmt && at[i] != t_gone) m |= 1u << i;
     }
     return m;
 }
-static uint64_t dcb_hash; static uint32_t seen_reads, flushed_gone;
+static uint64_t dcb_hash; static uint32_t t_dt = 33333u, t_built, t_study, t_study_last, t_two; static int t_ring, t_slow;
+static uint32_t seen_reads, flushed_gone;
 static void look_at_list(uint32_t n)
 {
     const uint8_t *page = cv_ctl + cv_pending_slot * CV_SLOT_BYTES;
@@ -268,13 +291,28 @@ static void look_at_list(uint32_t n)
 #endif
 }
 static uint64_t steps; static int cut_every;
+static void gv_ticks(void);
 static void frame(int phase)
 {
     sim_now += 33333u; g_phase = phase;
     fill_plausible_depth();
-    const uint32_t n = canvas_build(&dcb, B_ADDR, MID_ADDR, 1920, 8, seq % 4u, seq, 33333, 1, 1, 15, tail);
-    ASSERT(n > 0u);
+    if (t_ring) { for (int i = 0; i < 3; i++) g_buf[i] = B_ADDR + 0x1000000ull * i; g_ngame = 3; g_flip_ring_hist[g_flip_ring_cnt++ & 7u] = seq % 3u; }
+    const uint32_t n = canvas_build(&dcb, t_ring ? g_buf[seq % 3u] : B_ADDR, MID_ADDR, 1920, 8, seq % 4u, seq, t_dt, 1, 1, 15, tail);
+    ASSERT(n > 0u || cv_gov_tier == CV_GOV_OFF);
+    if (n) t_built++;
+    if (!n) { gv_ticks(); return; }
     look_at_list(n);
+#ifdef CV_VPROBE
+    if (cv_st_now) {
+        const uint32_t *tb = (const uint32_t *)(cv_ctl + cv_pending_slot * CV_SLOT_BYTES); uint32_t disp = 0;
+        ASSERT(cv_gov_tier == CV_GOV_OFF && cv_keep_only && cv_pend_keep == 2u && (!t_study_last || seq - t_study_last >= 4u) && tb[0] == (uint32_t)(g_buf[(seq + 2u) % 3u] >> 8) && !tb[60] && !tb[61]);
+        const uint32_t skip[3] = { cv_mv_order[4], CV_RETAIN_PASS, cv_sh_cheap_order[CV_CHEAP_WAIT] };      /* hud_anchor, retain_b, the pass that writes the picture */
+        for (uint32_t i = 0; i + 2u < n; i++) if (dcb[i] == PKT3(0x76, 3, 1) && dcb[i + 1] == 0x20Cu) for (int k = 0; k < 3; k++) ASSERT(dcb[i + 2] != (uint32_t)((cv_addr(CV_CODE_OFFSET) + cv_pass[skip[k]].offset) >> 8));
+        for (uint32_t i = 0; i < n; i++) disp += dcb[i] == PKT3(0x15, 4, 1);
+        ASSERT(disp >= cv_sh_cheap_count - 3u && disp <= cv_sh_cheap_count - 2u);      /* the reading of the candidates is one more, in some of them */
+        t_study++; t_study_last = seq;
+    }
+#endif
     volatile uint64_t *t = (volatile uint64_t *)(cv_ctl + cv_pending_slot * CV_SLOT_BYTES + CV_STAMPS);
     for (unsigned i = 0; i <= CV_COUNT; i++) t[i] = 1000000ull * seq + 100u * i;
     t[CV_COUNT + 1u] = t[CV_WAIT_PASS] + 10u;
@@ -292,6 +330,11 @@ static void frame(int phase)
     *(float *)(g_work + CV_RESET_OFFSET) = 0.f;
     *cv_label = seq;
     canvas_harvest();
+    gv_ticks();
+}
+static void gv_ticks(void)
+{
+    if (0) ;
     seq++;
     mvinv_tick();
     if (__atomic_load_n(&g_mvw_next_req, __ATOMIC_ACQUIRE) || g_mvw_repick) { g_mvw_repick = 0; mvfg_pick(); }
@@ -315,7 +358,7 @@ static void begin(int mode)
     memset(g_v4_dead, 0, sizeof(g_v4_dead)); g_uv_fails = 0; g_uv_now = uv_place; g_uv_gone = 0; g_gvwide_ext = 1;
     reset_session("02.19", 0); arm_z_direct(); g_gvc_game_n++;
     g_seen_whole = 1; g_seen_cut = 0; g_put_off = 0; g_mvw_ndead = 0; g_mvw_dead_gvc = 0; g_mvw_gaveup = 0; g_mvw_lent = 0; memset(g_gvf_ord, 0, sizeof(g_gvf_ord)); g_gvf_addr = 0; memset(g_mvban, 0, sizeof(g_mvban)); memset(g_mvw, 0, sizeof(g_mvw));
-    g_mvc_n = T_n = 0; V.id = 0; V.ok = 0; t_gone = t_unreadable = 0; t_other_set = 0; t_calls = 0; seen_reads = flushed_gone = 0; steps = 14695981039346656037ull; log_clear();
+    g_mvc_n = T_n = 0; V.id = 0; V.ok = 0; t_gone = t_unreadable = 0; t_other_set = 0; t_calls = 0; seen_reads = flushed_gone = 0; t_study = t_study_last = t_built = 0; t_dt = 33333u; t_ring = 0; g_ngame = 2; cv_gov_tier = 0; cv_gov_bound = 0; cv_gov_route_id = 0; canvas_invalidate(); steps = 14695981039346656037ull; log_clear();
 #ifdef GV_VPROBE
     if (g_vp.on) { g_vp.on = 0; vp_clear(); }
     g_vp.mode = mode; g_vp_keys = t_keys; g_vp_named = t_named; g_vp.full = 0; g_vp.busy = 0;
@@ -330,6 +373,9 @@ static void horizon(int order)   /* the candidates of V1a (0) and V1b (1), with 
     cand(OTHER, 5, 7, 960, 540, 70, 0, NOISE, 1, 1, 0, 0);
     cand(THIRD, 5, 7, 960, 540, 70, 0, NOISE, 1, 1, 0, 0);
 }
+#ifdef GV_VPROBE
+static uint32_t n_asked(void) { uint32_t n = 0; for (int k = 0; k < 8; k++) n += g_vp.s[k].name && g_vp.s[k].said != 2 && !g_vp.s[k].spent; return n; }
+#endif
 static int trusted(void) { return V.ok && gv_mvfg_trusted(V.gen); }
 static int until_trust(int phase, int max, int *check) { int n = 0; if (check) *check = -1; for (; n < max; n++) { if (check && *check < 0 && V.ok && V.addr == RIGHT) *check = n; if (trusted()) return n; frame(phase); } return -1; }
 """
@@ -353,7 +399,7 @@ int main(void)
             if (mode == 0) ASSERT(!seen_reads && !g_vp.on);
             if (mode == 1) ASSERT(steps == s0 && seen_reads > 20u && !g_vp.first && seen("VPROBE 3 08d6650000") && seen("names -ndc+"));
             if (mode == 2) {
-                ASSERT(chk < 150 && n < 200 && seen("VPROBE FIRST 08d6650000 '-ndc+'") && !V.hyp);
+                ASSERT(chk < 200 && n < 260 && seen("VPROBE FIRST 08d6650000 '-ndc+'") && !V.hyp);
                 { const char *p = strstr(logbuf, "VPROBE FIRST"); printf("  %.*s\n", (int)(strchr(p, '\n') - p), p); }
             }
             if (mode) { frame(TURN); __atomic_store_n(&V.id, 1, __ATOMIC_RELEASE); frame(TURN); ASSERT(!g_vp.on && !t_nkeys && seen("VPROBE off: a target is trusted")); const uint32_t r = seen_reads; for (int i = 0; i < 9; i++) frame(TURN); ASSERT(seen_reads == r); }
@@ -373,7 +419,7 @@ int main(void)
         }
         /* the scans know it no more: its place is free, its bits are out of the ring */
         if (how == 0) { t_gone = 0; for (int i = 0; i < 30; i++) frame(TURN); ASSERT(vp_of(RIGHT)->frames); for (int k = 0; k < g_mvc_n; k++) if (g_mvc[k].base == RIGHT) { g_mvc[k] = g_mvc[--g_mvc_n]; break; }
-            vp_tick(); ASSERT(!vp_of(RIGHT) && t_nkeys == 5u && t_set == g_vp.set && g_vp.first != RIGHT); for (int i = 0; i < 16; i++) ASSERT(!(g_vp.mask[i] & 8u));
+            vp_tick(); ASSERT(!vp_of(RIGHT) && t_nkeys == n_asked() && t_nkeys && t_set == g_vp.set && g_vp.first != RIGHT); for (int i = 0; i < 16; i++) ASSERT(!(g_vpr->mask[i] & 8u));
             /* another size at the same address is another target */
             const uint32_t set = g_vp.set; g_mvc[2].w = 1600; g_mvc[2].h = 900; g_mvc[2].d.pitch = g_mvc[2].cap.pitch = 1664; g_mvc[2].d.alloc_h = g_mvc[2].cap.alloc_h = 960; vp_tick(); ASSERT(g_vp.set == set + 1u && !vp_of(g_mvc[2].base)->frames); }
     }
@@ -403,7 +449,7 @@ int main(void)
     cand(THIRD, 9, 0, 1920, 1080, 60, UV_TAA, NOISE, 1, 1, 0, 0);                       /* 2_10_10_10 */
     cand(0x0922220000ull, 11, 7, 1920, 1080, 60, 1, VEL, 1920.f, 1080.f, 0, 0);         /* two 32 bit FLOATs */
     mvfg_pick(); ASSERT(V.ok); seq = 1u;
-    for (int i = 0; i < 200; i++) { g_refuse = V.addr; frame(TURN); }   /* nobody is trusted meanwhile */
+    for (int i = 0; i < 330; i++) { g_refuse = V.addr; memset(g_mvw, 0, sizeof(g_mvw)); g_mvw_ndead = 0; g_mvw_gaveup = 0; if (!V.ok) mvfg_pick(); frame(TURN); }   /* nobody is trusted meanwhile */
     g_refuse = 0;
     { static const struct { uint64_t b; int said; const char *dec; } w[7] = { { NORM, 1, "u-uv" }, { DEEP, 1, "uv" }, { HALF, 1, "-px" }, { RIGHT, 0, 0 }, { OTHER, 0, 0 }, { NAMED, 1, "i-uv" }, { 0x0922220000ull, 1, "uv" } };
       static const char *what[7] = { "UNORM", "four channels", "1280x720", "moving objects alone", "constant", "UINT by its name", "32_32 FLOAT" };
@@ -422,6 +468,40 @@ int main(void)
     /* 6: lost again, a new search */
     __atomic_store_n(&V.id, 1, __ATOMIC_RELEASE); vp_tick(); ASSERT(!g_vp.on); V.gen++; V.ok = 0; V.id = 0; V.gen++; T_in[0].kind = NOISE; g_tr_hist = 0; g_tr_inf = g_tr_inf0 = 0; g_mvw[0].hyp = 0;
     mvfg_pick(); { const uint32_t r = seen_reads; const int n = until_trust(TURN, 900, &chk); ASSERT(g_vp.on || trusted()); ASSERT(n > 0 && V.addr == RIGHT && seen_reads > r); printf("6 a new search: measured again, trusted after %d frames\n", n); }
+    /* 7: the governor has FG off for the cost of the own flow. How long until the vectors are trusted, and FG is asked for again */
+    for (int how = 0; how < 6; how++) {   /* 0 no probe, 1 measured only, 2 as it is, 3 the camera stands, 4 the game is late behind each such frame, 5 the try fails */
+        begin(how < 2 ? how : 2); horizon(0); mvfg_pick(); t_ring = 1; seq = 1u;
+        for (int i = 0; i < 40; i++) frame(STANDS);
+        cv_gov_reset(); cv_gov_down(CV_GOV_OFF, sim_now); cv_gov_bound = 2u; cv_gov_backoff = 3u; cv_need_cold = 1; cv_gov_new = 0; memset(cv_gov_news, 0, sizeof(cv_gov_news)); cv_st_gap = CV_ST_GAP; cv_st_all = cv_st_last = cv_st_n = cv_st_near = cv_st_near_late = cv_st_far = cv_st_far_late = 0;
+        t_built = 0; log_clear(); int n = 0, tr = -1; const uint32_t start = seq;
+        for (; n < 1500 && cv_gov_tier == CV_GOV_OFF; n++) {
+            t_dt = how == 4 && cv_st_last && seq - cv_st_last <= 1u ? 50000u : 33333u;
+            frame(how == 3 ? STANDS : TURN);
+            if (tr < 0 && V.ok && __atomic_load_n(&V.id, __ATOMIC_ACQUIRE)) tr = n;
+        }
+        printf("7 %s: %u frames of %d measured, trusted after %d, FG asked for after %d (%.1f s)\n", how == 0 ? "no probe" : how == 1 ? "measured only" : how == 2 ? "FG paused" : how == 3 ? "the camera stands" : how == 4 ? "the game is late behind each" : "the try fails", t_study, n, tr, n, n / 30.);
+        if (how < 2) { ASSERT(!t_built && tr < 0 && n == 1500); continue; }
+        if (how == 3) { ASSERT(tr < 0 && n == 1500 && t_study <= 1500u / 4u + 1u && !cv_gov_new); continue; }
+        ASSERT((tr > 0 || how == 4) && seen("STUDY FG is paused") && t_built == t_study + (cv_gov_tier != CV_GOV_OFF && t_built > t_study));
+        if (how == 4) { ASSERT(cv_st_gap >= 16u && seen(": less often")); continue; }
+        ASSERT(n < 500 && n - tr < 130 && t_study * 4u <= (uint32_t)n + 4u && seen("pause 0 s): the game's vectors are proven") && cv_gov_probing && cv_gov_trial_from == CV_GOV_OFF);
+        /* it fails: off again, and that target has had its try */
+        cv_gov_down(CV_GOV_OFF, sim_now); cv_gov_bound = 2u; cv_gov_route_id = 0; const uint32_t b0 = cv_gov_backoff; log_clear();
+        for (n = 0; n < 1400 && cv_gov_tier == CV_GOV_OFF; n++) frame(TURN);
+        ASSERT(n == 1400 && !cv_gov_new && b0 >= 3u && !seen("are proven")); t_study = 0; for (int i = 0; i < 60; i++) frame(TURN); ASSERT(!t_study);
+        (void)start;
+    }
+    /* no frame of a window without FG, none on another source, none when the ring is not known */
+    for (int why = 0; why < 4; why++) {
+        begin(2); horizon(0); mvfg_pick(); t_ring = 1; seq = 1u; for (int i = 0; i < 20; i++) frame(TURN);
+        cv_gov_reset(); cv_gov_down(CV_GOV_OFF, sim_now); cv_gov_bound = 2u; cv_st_gap = CV_ST_GAP; t_study = 0;
+        if (why == 0) cv_gov_meas = 1u; else if (why == 1) cv_gov_route_id = 1u; else if (why == 2) { t_ring = 0; g_flip_ring_cnt = 0; } else g_mvc_n = 0, V.ok = 0;
+        for (int i = 0; i < 40; i++) frame(TURN);
+        ASSERT(!t_study); cv_gov_reset(); cv_gov_tier = 0; cv_gov_route_id = 0;
+    }
+    /* the camera vote has had its memory back: what the ring held is gone, and no judgement is made of it */
+    begin(1); horizon(0); mvfg_pick(); seq = 1u; for (int i = 0; i < 30; i++) frame(TURN); { uint32_t m = 0; for (int i = 0; i < 16; i++) m |= g_vpr->mask[i]; ASSERT(m); }
+    memset(t_cam, 0x5A, sizeof(t_cam)); t_votes++; vp_tick(); for (int i = 0; i < 16; i++) ASSERT(!g_vpr->mask[i]);
     { uint64_t t0 = now_ns(), n = 0; begin(1); horizon(0); mvfg_pick(); seq = 1u; for (int i = 0; i < 60; i++) frame(TURN); t0 = now_ns(); for (; n < 2000; n++) vp_judge((uint32_t)(n % 6u)); const uint64_t j = now_ns() - t0;
       t0 = now_ns(); for (n = 0; n < 2000; n++) vp_take(); printf("COST judge %.1f us of %u points, take %.2f us\n", j / 2e6, g_vp.s[3].pts, (now_ns() - t0) / 2e6); }
 #endif
@@ -434,10 +514,17 @@ C_BROKEN = [
     ("gvprobe.h", "read whatever the lists say", "if (!(mask >> k & 1u) || !s->name || ", "if (!s->name || "),
     ("gvprobe.h", "not asked whether it is readable", "|| !mem_ok_canvas((uintptr_t)at[k], (size_t)size, PROT_GPU_READ)) continue;", ") continue;"),
     ("gvprobe.h", "the list is not compared", "if (g_vp.set != *set) mask = 0;", ""),
-    ("gvprobe.h", "the bits of the one before stay", "g_vp.mask[i] &= keep;", ";"),
+    ("gvprobe.h", "the bits of the one before stay", "g_vpr->mask[i] &= keep;", ";"),
     ("gvprobe.h", "measured only, ordered all the same", "if (g_vp.mode != 2) return;", ""),
     ("gvprobe.h", "put in front for good", "if (g_vp.first == base) g_vp.first = 0;", ""),
     ("gvprobe.h", "never off", "    if (!vp_active()) {", "    if (0) {"),
+    ("gvprobe.h", "a vote is not noticed", "if (votes != g_vpr_votes) {", "if (0) {"),
+    ("gvprobe.h", "looked for although it has its word", "return s->said != 2 && !s->spent; }", "return 1; }"),
+    ("canvas_live.h", "studied in every frame", "seq - cv_st_last >= cv_st_gap", "1"),
+    ("canvas_live.h", "studied whatever it costs the game", "if (a >= b + 8u) {", "if (0) {"),
+    ("canvas_live.h", "one try after the other", "if (cv_gov_news[i] == name) return;", ""),
+    ("canvas_live.h", "the pause is waited for", "if (news) need = 0u;", ""),
+    ("canvas_live.h", "studied in a window without FG", "if (cv_gov_meas || cv_gov_pin ||", "if (cv_gov_pin ||"),
     ("gvprobe.h", "one value everywhere is no matter", "if (one * 2u >= all) word = 0;", "if (0) word = 0;"),
 ]
 
@@ -478,7 +565,7 @@ int main(int argc, char **argv)
       ASSERT(hits == 10u); }
     /* built behind the end of the frame (vout_ahead): that frame; the next one has begun: nothing */
     for (int i = 0; i < 9; i++) { plists(VA, UV0, 0); gv_frame_end(); m = ask(); ASSERT(!m || (pa[ka] == VA && pa[ku] == UV0)); }
-    while (!g_vn_t.fresh) { plists(VA, UV0, 0); gv_frame_end(); } { void *l[1] = { xm }; uint32_t z[1] = { 21u * 4u }; vf_submit(1, l, z); ASSERT(!ask()); gv_frame_end(); }
+    while (g_vn_t.wait) { plists(VA, UV0, 0); gv_frame_end(); } { void *l[1] = { xm }; uint32_t z[1] = { 21u * 4u }; vf_submit(1, l, z); ASSERT(!ask()); gv_frame_end(); }
     /* not in this frame, or something else over it */
     m = turn(0, UV0, 0, &n); ASSERT(m == 1u << ku); m = turn(VA, 0, 0, &n); ASSERT(m == 1u << ka); m = turn(VB, 0, 0, &n); ASSERT(!m && n == 4);
     m = turn(VA, UV0, VA + 0x80000u, &n); ASSERT(m == 1u << ku);
@@ -486,11 +573,21 @@ int main(int argc, char **argv)
     for (int i = 0; i < 6; i++) { plists(VA, UV0, 0); void *l[1] = { (void *)(uintptr_t)0x10ull }; uint32_t z[1] = { 40u }; vf_submit(1, l, z); ASSERT(!ask()); gv_frame_end(); } ASSERT(g_vn_t.broken);
     for (int i = 0; i < 6; i++) { for (int k = 0; k < 140; k++) plists(VA, UV0, 0); ASSERT(g_vf.lost && !ask()); gv_frame_end(); }
     m = turn(VA, UV0, 0, &n); ASSERT(m == (1u << ka | 1u << ku));
-    /* nobody asks: no walks */
-    for (int i = 0; i < 40; i++) { plists(VA, UV0, 0); gv_frame_end(); } { const uint32_t w = g_vn_t.walks; for (int i = 0; i < 9; i++) { plists(VA, UV0, 0); gv_frame_end(); } ASSERT(g_vn_t.walks == w); }
-    log_clear(); g_now += 20000000u; (void)vf_io(g_now); ASSERT(log_seen("VPROBE lists:"));
-    /* out of time: the pause between two walks grows, and the first one in time ends that */
-    m = turn(VA, UV0, 0, &n); m = turn(VA, UV0, 0, &n); ASSERT(m);
+    log_clear(); g_now += 20000000u; (void)vf_io(g_now); ASSERT(log_seen("VPROBE lists:") && log_seen("us a frame"));
+    /* it begins inside the frame: the end of it is enough, and what is missed there asks for a whole walk */
+    { uint32_t whole = 0, part = 0, was = 0;
+      for (int i = 0; i < 40; i++) {
+          void *l[6]; uint32_t z[6]; const uint64_t v = i < 30 ? VA : 0; uint32_t s;
+          xn = 0; for (int k = 0; k < 5; k++) { s = xn; l[k] = xm + s; if (!k && !v) x_cb(0, VA, 5, 7); for (int q = 0; q < 500; q++) x_nop(20); z[k] = (xn - s) * 4u; } s = xn; l[5] = xm + s;
+          const uint32_t m0 = 0x0Fu, c0 = 0xCC0010u, d0 = 0; x_ctx(0x08Eu, &m0, 1); x_ctx(0x08Fu, &m0, 1); x_ctx(0x202u, &c0, 1); x_ctx(0x200u, &d0, 1);
+          if (v) x_cb(0, v, 5, 7); for (int q = 0; q < 50; q++) x_nop(20); z[5] = (xn - s) * 4u;
+          vf_submit(6, l, z); was = g_vn_t.k.dw; const uint32_t w = g_vn_t.walks; m = ask(); if (g_vn_t.walks != w) { if (g_vn_t.k.part) part++; else whole++; ASSERT(g_vn_t.k.part ? g_vn_t.k.dw < 24000u : g_vn_t.k.dw > 50000u); if (g_vn_t.k.part || v) ASSERT((m >> ka & 1u) == (v != 0)); } gv_frame_end();
+      }
+      printf("D walks: %u whole, %u from inside the frame\n", whole, part); ASSERT(whole >= 2u && whole <= 4u && part >= 8u); (void)was; }
+    /* what a walk takes is spread over the frames behind it */
+    g_vn_t.far = 0; while (g_vn_t.wait) { plists(VA, UV0, 0); gv_frame_end(); } plists(VA, UV0, 0); g_clock_step_per_pkt = 400u; m = ask(); g_clock_step_per_pkt = 0; ASSERT(m && g_vn_t.wait * VN_AVG >= g_vn_t.us_max && g_vn_t.wait > VN_EVERY); gv_frame_end();
+    /* out of time: nothing is known of that frame, and it takes longer every time */
+    { uint32_t w0 = 0; for (int i = 0; i < 3; i++) { while (g_vn_t.wait) { plists(VA, UV0, 0); gv_frame_end(); } xn = 0; for (int q = 0; q < 3000; q++) x_nop(20); void *l[1] = { xm }; uint32_t z[1] = { xn * 4u }; vf_submit(1, l, z); g_clock_step_per_pkt = 700u; m = ask(); g_clock_step_per_pkt = 0; ASSERT(!m && g_vn_t.k.late && g_vn_t.wait > w0); w0 = g_vn_t.wait; gv_frame_end(); } }
     /* trusted: over, and the lists are not kept for it any more */
     __atomic_store_n(&V.id, 1, __ATOMIC_RELEASE); vp_tick(); ASSERT(!g_vp.on && !g_vn_t.on); plists(VA, UV0, 0); ASSERT(!ask()); gv_frame_end();
     printf("D ok\n");
@@ -547,7 +644,8 @@ def code_c(probe: bool) -> str:
     fg_tbl = KV.DESC[KV.DESC.index("static uint64_t g_scan_lin_lo"):KV.DESC.index("static inline void fill_pcopy8_table")]
     pre = KV.TEST_MAIN[:KV.TEST_MAIN.index("int main(void)")]
     words = "".join(f"{0xBF810000 + i}u," for i in range(128))
-    head = ("#define GV_VPROBE 1\n#define CV_VPROBE 1\n#define PROBE 1\n#include <stdint.h>\n" + f"static const uint32_t vecp8_code[128] = {{ {words} }};\n"
+    head = ("#define GV_VPROBE 1\n#define CV_VPROBE 1\n#define PROBE 1\n#include <stdint.h>\nstatic float t_cam[6][8160]; static uint32_t t_votes;\n"
+            "void *cam_vote_memory(uint32_t bytes, uint32_t *votes) { *votes = t_votes; return bytes <= sizeof(t_cam) ? (void *)t_cam : 0; }\n" + f"static const uint32_t vecp8_code[128] = {{ {words} }};\n"
             "#define VECP8_RSRC1 0x002C00C1u\n#define VECP8_RSRC2 0x84u\n") if probe else "#define PROBE 0\n"
     harness = swap(KV.HARNESS, "#define mem_ok_canvas mem_ok\n", "static uint64_t t_unreadable_;\n#define t_unreadable t_unreadable_\n"
                    "static int mem_ok_canvas(uintptr_t a, size_t n, int prot) { (void)n; (void)prot; return !a || a != t_unreadable; }\n"

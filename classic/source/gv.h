@@ -152,6 +152,7 @@ int  gv_mvfg_moving(const float *st);
 int  gv_vprobe_on(void);
 uint32_t gv_vprobe_targets(uint32_t t[64], uint32_t pack[8], uint64_t addr[8], uint32_t bytes[8], uint32_t *set);
 void gv_vprobe_frame(const float *st, const uint32_t *raw, uint32_t mask, uint32_t set);
+int  gv_vprobe_study(uint64_t *name);   // 1 = measure on while FG is paused, 2 = the target `name` is trusted (mode 2 of the flag only)
 #define GV_HAS_NOTE_MOTION 1
 void gv_mvfg_note_motion(uint32_t dt_us);
 void gv_mvfg_window(uint32_t shadow, uint32_t good, uint32_t neutral, uint32_t bad, uint32_t quiet);

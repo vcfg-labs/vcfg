@@ -16184,7 +16184,8 @@ static int32_t flip_inner_ex(int has_wl, uint32_t workload, uint32_t count, void
                         cvmap_note(1u, index, mid, tidx, slot, n);
                         if (n) {
                             cv_built = 1;
-                            g_st_fg_hits++; __atomic_store_n(&g_st_fg_path, 1, __ATOMIC_RELAXED);
+                            if (cv_st_now) { fgs_note(fgs_canvas_why_now()); g_sp_real_us = 0ull; }   // STUDY: measured, not shown. FG is as paused as before
+                            else { g_st_fg_hits++; __atomic_store_n(&g_st_fg_path, 1, __ATOMIC_RELAXED); }
                             osd_real_set((int32_t)handle, index);
                             n = (nm_out == 1u) ? cv_osd_splice_canvas_dcb(mine, n, g_buf[index], mids_va[0], g_pitch, tidx, slot, g_flips)
                                                : cv_osd_splice_canvas_dcb_multi(mine, n, g_buf[index], mids_va, nm_out, g_pitch, tidx, slot, g_flips);
@@ -16589,7 +16590,8 @@ static int32_t flip_inner_ex(int has_wl, uint32_t workload, uint32_t count, void
                     return rc_hib;
                 }
                 uint64_t t_s1 = t_p1;
-                if ((!g_canvas_mode || cv_built) && can_fg8 && want_fg && !g_fg_off && raw_dt_us <= 66667ull) {
+                const int studied = cv_built && cv_st_now;   // STUDY: no picture of ours, so nothing for the pacers
+                if ((!g_canvas_mode || cv_built) && !studied && can_fg8 && want_fg && !g_fg_off && raw_dt_us <= 66667ull) {
                     if (!g_canvas_mode && !(hfr_out && third_flip) && (g_cfg.preset != 1 || !g_fast_pace) && !(VCFG_2BUF_TEST == 3 && tb_title() && g_pcopy_on)) {
                         uint32_t t_pll_q16 = pll_predict_t_interp_q16((int32_t)handle, t_s1, dt_enter_us, hold_mid_us);
                         uint32_t *tb_slot = (uint32_t *)(g_gpu + SLOT0 + slot * SLOT_SZ + 0xB00);
@@ -16626,9 +16628,10 @@ static int32_t flip_inner_ex(int has_wl, uint32_t workload, uint32_t count, void
                 int mid_again = second_flip && !third_flip && hfr_mid_refreshes() == 2u;   // the generated frame is flipped twice
                 if (mid_again) { mid2_flip_idx = flip_idx; flip_tail_again(fb2, tail, tail_dw); }
                 __atomic_store_n(&g_last_sub_mult, fourth_flip ? 4u : (third_flip || mid_again ? 3u : (second_flip ? 2u : 1u)), __ATOMIC_RELEASE);
-                if (hfr_out && cv_built && raw_dt_us <= 66667ull)
+                if (hfr_out && cv_built && !studied && raw_dt_us <= 66667ull)
                     pll_canvas_pair((int32_t)handle, sceKernelGetProcessTime(), dt_enter_us, slot, g_flips, fourth_flip ? 3u : (third_flip ? 2u : 1u));
-                if (fr >= 0 && cv_built) free60_sent(second_flip);
+                if (studied) {}
+                else if (fr >= 0 && cv_built) free60_sent(second_flip);
                 else if (cv_built && second_flip && phase60_run()) phase60_sent();
                 else if (cv_built) free60_pair_sent();
                 int32_t rc = gnm_submit_and_flip_raw(has_wl, workload, ncount, d2, s2, ccb ? c2 : ccb, ccbSz ? cs2 : ccbSz, handle, flip_idx, flipMode, flipArg);
