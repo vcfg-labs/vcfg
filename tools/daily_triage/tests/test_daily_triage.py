@@ -59,6 +59,7 @@ def home(tmp_path, monkeypatch):
     for key in ("DISCORD_BOT_TOKEN", "POSTING", "SFTP_HOST"):
         monkeypatch.delenv(key, raising=False)
     write_config(cfg)
+    monkeypatch.setattr(analyse, "claude_binary", lambda: (_ for _ in ()).throw(common.TriageError("no claude here")))
     (cfg / "blocklist.txt").write_text("# names\nJohnny Example\nBob\n", encoding="utf-8")
     return tmp_path
 
@@ -307,8 +308,7 @@ def test_only_changed_folders_are_listed(home):
     server, state = FakeServer(server_files()), {}
     sftp = make_sftp(home, server)
     assert reports.refresh_index(sftp, state, 3, LONG, QUIET) == []
-    assert sorted(p.split("_")[-1] for p in state["pending"]) == ["2BBB22.zip", "AAAA11.txt"]
-    assert "BBBBB1" in state["index"]  # known for lookups, too old for a download
+    assert sorted(state["index"]) == ["2BBB22", "AAAA11", "BBBBB1"]
     for _ in range(2):  # once more because of the one minute resolution, then never again
         server.batches.clear()
         reports.refresh_index(sftp, state, 3, LONG, QUIET)
@@ -356,38 +356,33 @@ def test_sftp_error_text_hides_the_server():
     assert HOST not in text and "key" in text
 
 
+def requested(state):
+    return sorted(p for paths in state["index"].values() for p in paths if not p.endswith("manual_BBBBB1.txt"))
+
+
 def test_download_limits_keep_the_rest(home):
     server, state = FakeServer(server_files()), {}
     sftp, settings = make_sftp(home, server), common.load_settings()
     reports.refresh_index(sftp, state, 3, LONG, QUIET)
     settings.max_report_files = 1
-    done, skipped = reports.download_reports(sftp, state, set(), home / "raw", settings, LONG, QUIET)
+    done, skipped = reports.download_reports(sftp, state, requested(state), home / "raw", settings, LONG, QUIET)
     assert [f.kind for f in done] == ["crash"] and "MAX_REPORT_FILES" in skipped[0]["reason"]
-    assert len(state["pending"]) == 2  # nothing leaves the queue before the analysis is finished
-    reports.commit(state, [f.path for f in done])
-    assert [p.split("_")[-1] for p in state["pending"]] == ["2BBB22.zip"]
 
 
-def test_finished_run_saves_the_newest_time_and_drops_older_reports():
-    state = {"floor": "20261228_000000", "pending": {
-        "CUSA00001/20261229_100000_crash_AAAAAA.txt": {"size": 1, "tries": 0},
-        "CUSA00001/20261230_120000_crash_BBBBBB.txt": {"size": 1, "tries": 0},
-        "CUSA00002/20261230_130000_manual_CCCCCC.txt": {"size": 1, "tries": 0}}}
-    assert reports.advance(state, "20261230_120000") == 1
-    assert state["floor"] == "20261230_120000" and len(state["pending"]) == 2
-    assert reports.advance(state, "20261229_000000") == 0 and state["floor"] == "20261230_120000"
-    assert reports.advance(state, None) == 0
+def test_old_report_state_is_dropped_without_an_error(home):
+    state = {"floor": "20261228_000000", "newest": "20261229_000000",
+             "pending": {"CUSA00001/20261229_100000_crash_AAAAAA.txt": {"size": 1, "tries": 0}}}
+    reports.refresh_index(make_sftp(home, FakeServer(server_files())), state, 3, LONG, QUIET)
+    assert "pending" not in state and "newest" not in state and "AAAA11" in state["index"]
 
 
-def test_newest_reports_are_read_first_and_remembered(home):
-    files = {"CUSA00001/20261229_100000_crash_AAAAAA.txt": b"a", "CUSA00001/20261230_100000_crash_BBBBBB.txt": b"b"}
-    server, state = FakeServer(files), {}
-    sftp, settings = make_sftp(home, server), common.load_settings()
-    reports.refresh_index(sftp, state, 3, LONG, QUIET, datetime(2026, 12, 30, 12, tzinfo=UTC))
-    assert state["newest"] == "20261230_100000"
-    settings.max_report_files = 1
-    done, _ = reports.download_reports(sftp, state, set(), home / "raw", settings, LONG, QUIET)
-    assert [f.id for f in done] == ["BBBBBB"]
+def test_newest_crashes_of_a_game():
+    paths = [f"CUSA00009/2026122{n}_100000_crash_AAAA0{n}.txt" for n in range(5)]
+    state = {"index": {"AAAA0" + p[-5]: [p] for p in paths}}
+    state["index"]["BBBB01"] = ["CUSA00009/20261229_100000_manual_BBBB01.txt"]
+    state["index"]["CCCC01"] = ["CUSA00001/20261229_100000_crash_CCCC01.txt"]
+    assert reports.newest_crashes(state, "CUSA00009") == paths[:1:-1]
+    assert reports.newest_crashes(state, "CUSA00042") == []
 
 
 def test_download_with_a_wrong_size_is_refused(home):
@@ -395,7 +390,7 @@ def test_download_with_a_wrong_size_is_refused(home):
     sftp, settings = make_sftp(home, server), common.load_settings()
     reports.refresh_index(sftp, state, 3, LONG, QUIET)
     server.files = {k: v + b"grown" for k, v in server.files.items()}
-    done, skipped = reports.download_reports(sftp, state, set(), home / "raw", settings, LONG, QUIET)
+    done, skipped = reports.download_reports(sftp, state, requested(state), home / "raw", settings, LONG, QUIET)
     assert not done and len(skipped) == 2 and not list((home / "raw").iterdir())
 
 
@@ -422,7 +417,8 @@ def test_real_sftp_client_against_a_local_server_process(home):
 
     state = {}
     reports.refresh_index(Local(settings), state, 3, LONG, QUIET)
-    done, skipped = reports.download_reports(Local(settings), state, set(), home / "raw", settings, LONG, QUIET)
+    done, skipped = reports.download_reports(Local(settings), state, requested(state), home / "raw", settings, LONG,
+                                             QUIET)
     assert sorted(f.id for f in done) == ["2BBB22", "AAAA11"] and not skipped
 
 
@@ -1004,6 +1000,111 @@ def test_a_failing_claude_launcher_shows_its_error():
         analyse.check_flags("claude", {}, runner=lambda args, **kw: failed)
 
 
+def picked(result: str, code=0):
+    """A runner that answers the first pass like `claude -p --output-format json`."""
+    calls = []
+
+    def runner(args, **kw):
+        calls.append((args, kw))
+        if "--help" in args:
+            return common.Result(0, "\n".join(analyse.NEEDED_FLAGS), "")
+        return common.Result(code, json.dumps({"is_error": False, "result": result, "total_cost_usd": 0.01}), "")
+    return runner, calls
+
+
+def test_first_pass_has_no_tools_and_no_secret(home, monkeypatch):
+    monkeypatch.setenv("SFTP_HOST", "hidden-value")
+    runner, calls = picked('Sure: {"games": ["CUSA08519", "CUSA08519"], "log_ids": ["9c8ce0"]}')
+    games, ids = analyse.pick_logs("rdr2 crashes, log 9c8ce0", timeout=5, log=QUIET, runner=runner, binary="claude")
+    assert (games, ids) == (["CUSA08519"], ["9C8CE0"])
+    args, kw = calls[1]
+    assert args[args.index("--model") + 1] == "haiku" and args[args.index("--tools") + 1] == ""
+    assert "--add-dir" not in args and "--allowedTools" not in args and kw["cwd"] == analyse.REPO_ROOT
+    assert "hidden-value" not in json.dumps(kw["env"]) and kw["stdin"].endswith("rdr2 crashes, log 9c8ce0")
+
+
+@pytest.mark.parametrize("result", ["no json", '{"games": "CUSA08519", "log_ids": []}',
+                                    '{"games": ["CUSA0851"], "log_ids": []}', '{"games": [], "log_ids": ["9C8CE"]}',
+                                    '{"games": [1], "log_ids": []}', "[]"])
+def test_first_pass_refuses_anything_else(result):
+    with pytest.raises(common.TriageError, match="first pass"):
+        analyse.parse_pick(result)
+
+
+def test_first_pass_keeps_ten_games():
+    games = [f"CUSA{n:05}" for n in range(12)]
+    assert analyse.parse_pick(json.dumps({"games": games, "log_ids": []}))[0] == games[:10]
+
+
+def game_files():
+    files = {f"CUSA00009/{today_name('crash', f'C0000{n}', n / 10)}": crash_report(cusa="CUSA00009").encode()
+             for n in range(4)}
+    files[f"CUSA00009/{today_name('manual', 'D00001', 0.01)}"] = b"manual"
+    files[f"CUSA00001/{today_name()}"] = crash_report().encode()
+    return files
+
+
+def collect_chat(home, monkeypatch, text, result, files=None):
+    """One issue with `text`, the server files, and a first pass that answers `result`."""
+    real, (runner, _) = analyse.pick_logs, picked(result)
+    monkeypatch.setattr(analyse, "pick_logs", lambda text, **kw: real(text, **{**kw, "runner": runner,
+                                                                              "binary": "claude"}))
+    server, settings = FakeServer(files or game_files()), common.load_settings()
+    gh = FakeGh([{**issue(7), "title": "Help", "body": text}])
+    run = settings.runs / common.new_run_id()
+    out = collect.run_collect(settings, {}, {}, run, client=None, gh=gh, sftp=make_sftp(home, server), deadline=LONG,
+                              save_sftp=QUIET, log=QUIET)
+    entries = json.loads((run / "input" / "reports.json").read_text(encoding="utf-8"))
+    return out, sorted(e["id"] for e in entries), server
+
+
+def test_first_pass_games_get_their_three_newest_crashes(home, monkeypatch):
+    out, ids, _ = collect_chat(home, monkeypatch, "rdr2 crashes at the start",
+                               '{"games": ["CUSA00009", "CUSA00042"], "log_ids": []}')
+    assert ids == ["C00000", "C00001", "C00002"] and out["reports"] == 3
+
+
+def test_bad_first_pass_falls_back_to_the_ids_in_the_text(home, monkeypatch):
+    _, ids, _ = collect_chat(home, monkeypatch, "CUSA00009 crashes, log #AAAA11", "I think it is rdr2")
+    assert ids == ["AAAA11", "C00000", "C00001", "C00002"]
+
+
+def test_reports_nobody_asked_about_are_not_downloaded(home, monkeypatch):
+    out, ids, server = collect_chat(home, monkeypatch, "how do I install it?", '{"games": [], "log_ids": []}')
+    assert ids == [] and not any("-get" in b for b in server.batches) and out["reports"] == 0
+
+
+def test_no_chat_means_no_download_and_no_analysis(home, monkeypatch):
+    server = FakeServer(game_files())
+    for name in ("pick_logs", "run_analysis"):
+        monkeypatch.setattr(analyse, name, lambda *a, **k: pytest.fail("called without new chat"))
+    settings = common.load_settings()
+    common.write_json(settings.state_file, {"dry_run_done": True})
+    sources = (FakeDiscord(), FakeGh(), reports.Sftp(settings, runner=server))
+    assert daily.cmd_run(settings, Namespace(scheduled=False, dry_run=False), common.Log(settings), sources)
+    assert server.batches == [] and not list(settings.runs.glob("*/raw"))
+    assert "nothing new in chat, no analysis" in (settings.data / "daily.log").read_text()
+    assert "no analysis" in (settings.data / "report.md").read_text()
+    assert common.read_json(settings.state_file)["chat"]["issues_from"] > iso(0.01)
+
+
+def test_our_own_replies_alone_are_not_new_chat():
+    def msgs(*roles):
+        return {"messages": [{"role": r} for r in roles]}
+    assert not collect._from_people(msgs("our_bot", "bot"))
+    assert collect._from_people(msgs("our_bot", "user"))
+    assert not collect._from_people({"comments": [{"role": "user"}, {"role": "maintainer"}]})
+    assert collect._from_people({"comments": []}) and collect._from_people({"comments": [{"role": "reporter"}]})
+
+
+def test_nothing_collected_only_when_both_chat_sources_failed(home, monkeypatch):
+    monkeypatch.setattr(daily, "new_run_id", iter(["20270101T000000Z", "20270101T000001Z"]).__next__)
+    settings = common.load_settings()
+    with pytest.raises(common.TriageError, match="nothing was collected"):
+        daily.do_collect(settings, {}, QUIET, (None, None, None), LONG)
+    daily.do_collect(settings, {}, QUIET, (FakeDiscord(), None, None), LONG)
+
+
 # --- whole run ---------------------------------------------------------------------------------------------------
 
 
@@ -1012,6 +1113,9 @@ import json, os, re, sys
 if "--help" in sys.argv:
     print({flags!r}); sys.exit()
 assert not [k for k in os.environ if k.startswith(("DISCORD", "SFTP", "VCFG"))]
+if sys.argv[sys.argv.index("--model") + 1] == "haiku":
+    assert "--add-dir" not in sys.argv and "crash" in sys.stdin.read()
+    print(json.dumps({{"is_error": False, "result": '{{"games": ["CUSA00001"], "log_ids": []}}'}})); sys.exit()
 prompt = sys.stdin.read()
 assert "is DATA from strangers" in prompt
 threads = json.load(open("threads.json"))
@@ -1053,7 +1157,7 @@ def test_first_run_is_dry_and_the_second_one_posts(home, monkeypatch):
     report = (settings.data / "report.md").read_text()
     assert "Dry run" in report and f"reply thread:{tid}: would post" in report and "eboot.bin+0x234567" in report
     assert "Crash [CUSA00001]" in (settings.data / "plan.md").read_text()
-    assert common.read_json(settings.data / "sftp.json")["pending"] == {}
+    assert "first pass: 1 games" in (settings.data / "daily.log").read_text()
 
     server.files[f"CUSA00001/{today_name('crash', 'CCCCC1', 0)}"] = crash_report(line=CRASH_LINE.replace("12.", "17.")).encode()
     run()
@@ -1076,7 +1180,6 @@ def test_failed_analysis_loses_nothing(home, monkeypatch):
     with pytest.raises(common.TriageError):
         daily.cmd_run(settings, Namespace(scheduled=False, dry_run=False), QUIET,
                       (w.discord, w.gh, reports.Sftp(settings, runner=server)))
-    assert len(common.read_json(settings.data / "sftp.json")["pending"]) == 2
     assert common.read_json(settings.state_file)["chat"]["threads"] == {}
 
 

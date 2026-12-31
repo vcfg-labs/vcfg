@@ -16,7 +16,7 @@ from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-from daily_triage import analyse, collect, plan, post, reports, safety, schedule  # noqa: E402
+from daily_triage import analyse, collect, plan, post, reports, safety, schedule, users  # noqa: E402
 from daily_triage.common import (  # noqa: E402
     BLOCKLIST_NAME, CONFIG_NAME, REPO_ROOT, RUN_ID_RE, STOP_NAME, Busy, Deadline, Log, PublicDiscord, PublicGh, RunLock,
     Settings, TriageError, config_dir, data_dir, load_settings, new_run_id, posting_blocker, read_json, redact,
@@ -54,10 +54,18 @@ def do_collect(settings: Settings, state: dict, log, sources: tuple, deadline: D
     out = collect.run_collect(settings, copy.deepcopy(state), read_json(sftp_file(settings), {}), run, client=client,
                               gh=gh, sftp=sftp, deadline=deadline, log=log,
                               save_sftp=lambda s: write_json(sftp_file(settings), s))
-    if not out["targets"] and not out["channels"] and not out["report_paths"] and out["errors"]:
+    chat_failed = {e.split(":")[0] for e in out["errors"]} >= {"Discord", "GitHub"}
+    if not out["new_chat"] and chat_failed:
         raise TriageError("nothing was collected: " + "; ".join(out["errors"]))
-    log(f"collected {len(out['targets'])} threads and issues, {len(out['report_paths'])} reports: {run}")
+    log(f"collected {len(out['targets'])} threads and issues, {out['reports']} reports: {run}")
     return run
+
+
+def skip_analysis(run: Path) -> None:
+    """Empty answers instead of an analysis, so that the post step still moves the positions and closes issues."""
+    write_json(run / "output" / "replies.json", {"replies": []})
+    write_json(run / "output" / "marks.json", {"marks": []})
+    write_text(run / "output" / "report.md", "Nothing new in chat or issues, so there was no analysis.\n")
 
 
 def update_plan(settings: Settings, run: Path, log) -> None:
@@ -71,13 +79,8 @@ def update_plan(settings: Settings, run: Path, log) -> None:
 
 
 def finish(settings: Settings, state: dict, run: Path, results: list[dict], dry_run: bool, log) -> None:
-    """Move the read positions. A dry run moves only the report queue: chat waits for the first real run."""
+    """Move the read positions and keep the setup answers. A dry run does neither: chat waits for the first real run."""
     collection = read_json(run / "collection.json")
-    sftp_state = read_json(sftp_file(settings), {})
-    reports.commit(sftp_state, collection["report_paths"])
-    if dropped := reports.advance(sftp_state, collection.get("newest_report")):
-        log(f"reports: {dropped} older unread reports dropped, the next run starts at {sftp_state['floor']}")
-    write_json(sftp_file(settings), sftp_state)
     if dry_run:
         state["dry_run_done"] = True
         write_json(settings.state_file, state)
@@ -118,6 +121,12 @@ def finish(settings: Settings, state: dict, run: Path, results: list[dict], dry_
             chat["issues_from"] = max(chat["issues_from"], start)
             chat["issues"] = {n: u for n, u in chat["issues"].items() if u >= chat["issues_from"]}
     write_json(settings.state_file, state)
+    stated = users.stated_setup(run / "output" / "users.json", collection.get("people", {}), log)
+    if stated:
+        now = datetime.now(UTC)
+        memory = users.load(settings.users_file, now)
+        users.remember_setup(memory, stated, now)
+        users.save(settings.users_file, memory, now)
 
 
 def trouble(collection: dict, results: list[dict]) -> list[str]:
@@ -195,8 +204,12 @@ def cmd_run(settings: Settings, args, log, sources: tuple | None = None) -> bool
     sources = sources or clients(settings)
     deadline = Deadline(schedule.limit_minutes(settings))
     run = do_collect(settings, state, log, sources, Deadline(COLLECT_MINUTES))
-    analyse.run_analysis(run, settings, timeout=deadline.left(settings.claude_timeout_min * 60), log=log)
-    update_plan(settings, run, log)
+    if read_json(run / "collection.json")["new_chat"]:
+        analyse.run_analysis(run, settings, timeout=deadline.left(settings.claude_timeout_min * 60), log=log)
+        update_plan(settings, run, log)
+    else:
+        log("nothing new in chat, no analysis")
+        skip_analysis(run)
     good = do_post(settings, state, run, args.dry_run, log, sources)
     clean_old_runs(settings)
     return good
@@ -308,7 +321,6 @@ def cmd_status(settings: Settings) -> None:
     state = read_json(settings.state_file, {})
     reason = posting_blocker(settings, state)
     print(f"config: {settings.cfg_dir}\ndata: {settings.data}\nposting: {f'off, {reason}' if reason else 'ON'}")
-    print(f"reports waiting: {len(read_json(sftp_file(settings), {}).get('pending', {}))}")
     for run in sorted(settings.runs.glob("*"))[-10:] if settings.runs.is_dir() else []:
         result = read_json(run / "post_result.json")
         print(f"{run.name}: {'not finished' if result is None else 'dry run' if result['dry_run'] else 'live'}")

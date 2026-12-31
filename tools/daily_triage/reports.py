@@ -16,7 +16,6 @@ GET_CHUNK = 40
 LIST_TIMEOUT = 150
 GET_TIMEOUT = 300
 LIST_ROUNDS = 3
-MAX_TRIES = 5
 MAX_FORCED_FOLDERS = 20
 PROMPT = "sftp> "
 TIME_LIMIT = "time limit"
@@ -28,7 +27,6 @@ CONSOLE_DIR_RE = re.compile(r"[0-9A-Za-z_-]{4,40}", re.ASCII)
 REPORT_RE = re.compile(r"(?P<stamp>\d{8}_\d{6})_(?P<kind>manual|crash)_(?P<id>[0-9A-F]{6})\.txt", re.ASCII)
 BETA_RE = re.compile(r"(?P<stamp>\d{8}_\d{6})_(?P<console>[0-9A-Za-z-]{1,40})_v(?P<version>[0-9A-Za-z.-]{1,30})_"
                      r"(?P<cusa>[0-9A-Za-z+-]{1,40})_(?P<id>[0-9A-F]{6})\.zip", re.ASCII)
-KIND_ORDER = {"crash": 0, "beta": 1, "manual": 2}
 
 
 @dataclass
@@ -179,22 +177,21 @@ def _known(state: dict) -> dict[str, list[str]]:
 
 
 def _remember(state: dict, folder: str, entries: list[Entry]) -> None:
-    index, pending, floor = _known(state), state.setdefault("pending", {}), state["floor"]
+    index = _known(state)
     for e in entries:
         rep = None if e.is_dir else parse_path(f"{folder}/{e.name}")
         if rep is None or rep.path in index.get(rep.id, []):
             continue
         index.setdefault(rep.id, []).append(rep.path)
         state.setdefault("sizes", {})[rep.path] = e.size
-        if rep.stamp >= floor:
-            pending[rep.path] = {"size": e.size, "tries": 0}
-            state["newest"] = max(state.get("newest", ""), rep.stamp)
 
 
 def refresh_index(sftp: Sftp, state: dict, first_run_days: int, deadline: Deadline, log,
                   now: datetime | None = None) -> list[str]:
-    """List changed folders only, note new files as pending. Returns the folders that could not be listed."""
+    """List changed folders only and note new files in the index. Returns the folders that could not be listed."""
     now = now or datetime.now(UTC)
+    for old in ("pending", "newest"):  # the report queue of earlier versions
+        state.pop(old, None)
     state.setdefault("floor", f"{now - timedelta(days=first_run_days):%Y%m%d_%H%M%S}")
     folders = state.setdefault("folders", {})
     top = list_many(sftp, ["", "beta"], deadline, log)
@@ -245,17 +242,28 @@ def find_quoted(sftp: Sftp, state: dict, quoted: dict[str, set[str]], deadline: 
     return {i: index[i] for i in quoted if i in index}
 
 
-def download_reports(sftp: Sftp, state: dict, wanted: set[str], target: Path, settings: Settings,
-                     deadline: Deadline, log) -> tuple[list[ReportFile], list[dict]]:
-    """Quoted ids first, then crashes, beta archives and manual logs, newest first. Returns files and skipped items.
+def newest_crashes(state: dict, cusa: str, count: int = 3) -> list[str]:
+    """The newest crash reports of one game that the index knows."""
+    found = [f for paths in _known(state).values() for f in map(parse_path, paths)
+             if f and f.kind == "crash" and f.folder_cusa == cusa]
+    return [f.path for f in sorted(found, key=lambda f: (f.stamp, f.path), reverse=True)[:count]]
 
-    Nothing leaves `pending` here except files that failed MAX_TRIES times: commit() does that after the analysis.
-    """
+
+def newest_betas(state: dict, consoles: list[str], after: str, count: int = 2) -> list[str]:
+    """The newest beta archives of these consoles that the index knows; those newer than the stamp `after` first."""
+    wanted = {c.upper() for c in consoles}
+    found = [f for paths in _known(state).values() for f in map(parse_path, paths)
+             if f and f.kind == "beta" and f.path.split("/")[1].upper() in wanted]
+    found.sort(key=lambda f: (f.stamp > after, f.stamp, f.path), reverse=True)
+    return [f.path for f in found[:count]]
+
+
+def download_reports(sftp: Sftp, state: dict, wanted: list[str], target: Path, settings: Settings,
+                     deadline: Deadline, log) -> tuple[list[ReportFile], list[dict]]:
+    """The files in the order of `wanted`, within the limits. Returns files and skipped items."""
     target.mkdir(parents=True, exist_ok=True)
-    pending, sizes = state.setdefault("pending", {}), state.setdefault("sizes", {})
-    files = [f for f in map(parse_path, {*pending, *wanted}) if f]
-    files.sort(key=lambda f: (f.stamp, f.path), reverse=True)
-    files.sort(key=lambda f: (f.path not in wanted, KIND_ORDER[f.kind]))
+    sizes = state.setdefault("sizes", {})
+    files = [f for f in map(parse_path, dict.fromkeys(wanted)) if f]
     chosen, skipped, total = [], [], 0
     for f in files:
         size = sizes.get(f.path, 0)
@@ -283,43 +291,10 @@ def download_reports(sftp: Sftp, state: dict, wanted: set[str], target: Path, se
             try:
                 replace_file(part, target / f.local_name)
             except OSError as err:
-                postpone(state, f.path, f"could not be written ({type(err).__name__})", skipped)
+                skipped.append({"file": f.path, "reason": f"could not be written ({type(err).__name__})"})
                 continue
             done.append(f)
             continue
         part.unlink(missing_ok=True)
-        if f.path in broken:  # the session ended early; that says nothing about this file
-            skipped.append({"file": f.path, "reason": "connection ended, tried again on the next run"})
-            continue
-        postpone(state, f.path, "download failed", skipped)
+        skipped.append({"file": f.path, "reason": "connection ended" if f.path in broken else "download failed"})
     return done, skipped
-
-
-def postpone(state: dict, path: str, reason: str, skipped: list[dict]) -> None:
-    """The file stays pending for the next run, but not for ever."""
-    entry = state["pending"].get(path, {"tries": 0})
-    entry["tries"] += 1
-    if entry["tries"] >= MAX_TRIES:
-        state["pending"].pop(path, None)
-        reason += f" {MAX_TRIES} times, given up"
-    skipped.append({"file": path, "reason": reason})
-
-
-def commit(state: dict, paths: list[str]) -> None:
-    for path in paths:
-        state.get("pending", {}).pop(path, None)
-
-
-def advance(state: dict, newest: str | None) -> int:
-    """After a finished run, the next one reads only reports from `newest` on (the server's own clock).
-
-    Older reports that this run left unread are dropped, so no run works through an old backlog. Returns their count.
-    """
-    if not newest or newest <= state.get("floor", ""):
-        return 0
-    state["floor"] = newest
-    pending = state.get("pending", {})
-    old = [p for p in pending if (f := parse_path(p)) is None or f.stamp < newest]
-    for p in old:
-        pending.pop(p)
-    return len(old)

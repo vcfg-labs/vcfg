@@ -13,7 +13,7 @@ from functools import cache
 from pathlib import Path
 
 import triage_logs
-from daily_triage import crashes, reports, unpack
+from daily_triage import analyse, crashes, reports, unpack, users
 from daily_triage.common import Deadline, Settings, TriageError, read_json, replace_file, write_json
 from daily_triage.unpack import Budget, NoRoom, NotWritten, UnsafeArchive
 from discord_intake import intake
@@ -29,6 +29,7 @@ MENTION_ID_RE = re.compile(r"<@!?(\d+)>")
 GH_TEAM = {"OWNER", "MEMBER", "COLLABORATOR"}
 WAIT_LABELS = ("needs-info", "needs-report")
 CLOSE_AFTER = timedelta(days=14)
+PEOPLE_ROLES = {"user", "reporter"}
 
 
 class People:
@@ -301,6 +302,7 @@ def collect_issues(gh, settings: Settings, state: dict, people: People, log) -> 
             "labels": [lb["name"] for lb in issue.get("labels") or []], "cusa": cusa, "versions": versions,
             "log_ids": crashes.find_log_ids(text), "created": issue["createdAt"],
             "author": people.label("gh:" + opener), "text": people.clean(issue.get("body") or ""),
+            "role": "maintainer" if opener.casefold() in settings.maintainer_logins else "reporter",
             "comments": [{"time": c["createdAt"], "author": people.label("gh:" + str((c.get("author") or {}).get("login"))),
                           "role": "maintainer" if issue_is_ours(c, settings) else
                           "reporter" if str((c.get("author") or {}).get("login")) == opener else "user",
@@ -310,6 +312,13 @@ def collect_issues(gh, settings: Settings, state: dict, people: People, log) -> 
     if skipped:
         log(f"GitHub: {len(skipped)} issues left for the next run (MAX_ISSUES)")
     return shown, private, skipped
+
+
+def _from_people(item: dict) -> bool:
+    """Our own replies and other bots alone give the analysis nothing to answer."""
+    if "messages" in item:
+        return any(m["role"] not in ("our_bot", "bot") for m in item["messages"])
+    return not item["comments"] or item["comments"][-1]["role"] != "maintainer"
 
 
 def close_candidates(gh, now: datetime) -> list[int]:
@@ -361,16 +370,12 @@ def report_entry(check: Path, texts: list[Path], base: Path, *, ident: str, kind
         "parts": parts}
 
 
-def read_reports(files: list[reports.ReportFile], raw: Path, logs: Path, budget: Budget, sftp_state: dict,
-                 log) -> tuple[list[dict], list[dict], list[str]]:
-    """(entries, skipped, paths that are settled). One entry per report; every path is relative to input/.
-
-    A damaged file is settled: it would fail again. A file that this computer could not write waits for a few more
-    runs, and one without room in the budget waits as long as it takes.
-    """
+def read_reports(files: list[reports.ReportFile], raw: Path, logs: Path, budget: Budget,
+                 log) -> tuple[list[dict], list[dict]]:
+    """(entries, skipped). One entry per report; every path is relative to input/."""
     logs.mkdir(parents=True, exist_ok=True)
     _triage_data()  # a problem with our own files is not the fault of the first report
-    out, skipped, settled = [], [], []
+    out, skipped = [], []
     for f in files:
         source = raw / f.local_name
         try:
@@ -384,20 +389,17 @@ def read_reports(files: list[reports.ReportFile], raw: Path, logs: Path, budget:
             out.append(report_entry(check, texts, logs.parent, ident=f.id, kind=f.kind, time=f.stamp,
                                     folder_cusa=f.folder_cusa, version=f.version, console=f.console))
         except NoRoom:
-            skipped.append({"file": f.path, "reason": "the unpack limit of this run is reached, it waits"})
-            continue
+            skipped.append({"file": f.path, "reason": "the unpack limit of this run is reached"})
         except (NotWritten, OSError) as err:
             reason = str(err) if isinstance(err, NotWritten) else type(err).__name__
-            reports.postpone(sftp_state, f.path, f"could not be written or read on this computer ({reason})", skipped)
-            continue
+            skipped.append({"file": f.path, "reason": f"could not be written or read on this computer ({reason})"})
         except UnsafeArchive as err:
             skipped.append({"file": f.path, "reason": f"archive refused: {err}"})
         except Exception as err:  # noqa: BLE001 - one hostile file must not block all other reports
             skipped.append({"file": f.path, "reason": f"could not be read: {type(err).__name__}"})
-        settled.append(f.path)
     if skipped:
         log(f"reports: {len(skipped)} not read")
-    return out, skipped, settled
+    return out, skipped
 
 
 def summarise(entries: list[dict]) -> dict:
@@ -436,6 +438,34 @@ def restart_chat(state: dict, hours: int, now: datetime) -> None:
         chat[key] = {}
 
 
+def said(threads: list[dict], channels: dict[str, dict], issues: list[dict],
+         issues_from: str) -> list[tuple[str, str, bool]]:
+    """(author label, text, new in this run) of what people wrote, without the team and bots."""
+    out = []
+    for t in threads:
+        first = t["messages"][0] if t["messages"] else None
+        if first and t["target"] == f"thread:{first['id']}" and first["role"] in PEOPLE_ROLES:
+            out.append((first["author"], t["title"], int(first["id"]) >= int(t["new_from"])))
+        out += [(m["author"], m["text"], int(m["id"]) >= int(t["new_from"]))
+                for m in t["messages"] if m["role"] in PEOPLE_ROLES]
+    out += [(m["author"], m["text"], True) for c in channels.values() for m in c["messages"]
+            if m["role"] in PEOPLE_ROLES]
+    for i in issues:
+        posts = [{"author": i["author"], "role": i["role"], "text": f"{i['title']}\n{i['text']}", "time": i["created"]},
+                 *i["comments"]]
+        out += [(p["author"], p["text"], p["time"] >= issues_from) for p in posts if p["role"] in PEOPLE_ROLES]
+    return out
+
+
+def chat_text(threads: list[dict], channels: dict[str, dict], issues: list[dict], limit: int = 4000) -> str:
+    """The new messages for the first pass, at most `limit` characters of each thread, channel or issue."""
+    parts = [t["title"] + "\n" + "\n".join(m["text"] for m in t["messages"])[-limit:] for t in threads]
+    parts += ["\n".join(m["text"] for m in c["messages"])[-limit:] for c in channels.values()]
+    parts += [i["title"] + "\n" + "\n".join([i["text"], *(c["text"] for c in i["comments"])])[-limit:]
+              for i in issues]
+    return "\n\n---\n\n".join(parts)
+
+
 def run_collect(settings: Settings, state: dict, sftp_state: dict, run: Path, *, client=None, gh=None, sftp=None,
                 deadline: Deadline, save_sftp, log) -> dict:
     """A source that is None is not configured. An error in one source is reported and the others go on."""
@@ -445,7 +475,7 @@ def run_collect(settings: Settings, state: dict, sftp_state: dict, run: Path, *,
     inp.mkdir(parents=True)
     (run / "output").mkdir()
     out: dict = {"run": run.name, "targets": {}, "channels": {}, "close": [], "releases": [], "errors": [],
-                 "skipped": {}, "report_paths": [], "bot_id": None}
+                 "skipped": {}, "reports": 0, "bot_id": None}
     threads: list[dict] = []
     issues: list[dict] = []
     channels: dict[str, dict] = {}
@@ -459,6 +489,7 @@ def run_collect(settings: Settings, state: dict, sftp_state: dict, run: Path, *,
             log(f"{name} failed: {text}")
 
     people, budget = People(settings, None), Budget()
+    memory = users.load(settings.users_file, now)
     attachments = Attachments(client, inp / "attachments", budget, settings, deadline)
 
     def discord() -> None:
@@ -486,32 +517,69 @@ def run_collect(settings: Settings, state: dict, sftp_state: dict, run: Path, *,
     def server() -> None:
         left = reports.refresh_index(sftp, sftp_state, settings.first_run_days, deadline, log, now)
         save_sftp(sftp_state)
-        out["newest_report"] = sftp_state.get("newest")
         quoted: dict[str, set[str]] = {}
+        games: list[str] = []
         for item in threads + issues:
+            games += item["cusa"]
             for i in item["log_ids"]:
                 quoted.setdefault(i, set()).update(item["cusa"])
         for channel in channels.values():
             for m in channel["messages"]:
+                cusa = intake.CUSA_RE.findall(m["text"])
+                games += cusa
                 for i in crashes.find_log_ids(m["text"]):
-                    quoted.setdefault(i, set()).update(intake.CUSA_RE.findall(m["text"]))
+                    quoted.setdefault(i, set()).update(cusa)
+        try:
+            games, picked = analyse.pick_logs(chat_text(threads, channels, issues), log=log,
+                                              timeout=deadline.left(analyse.PICK_TIMEOUT))
+            for i in picked:
+                quoted.setdefault(i, set())
+        except TriageError as err:
+            games = list(dict.fromkeys(games))[:analyse.PICK_MAX_GAMES]
+            log(f"first pass: {err}; only the log ids and CUSA ids found in the text are used")
         found = reports.find_quoted(sftp, sftp_state, quoted, deadline, log)
-        wanted = {p for paths in found.values() for p in paths}
+        save_sftp(sftp_state)
+        wanted = sorted({p for paths in found.values() for p in paths}, key=lambda p: p.rsplit("/", 1)[-1],
+                        reverse=True)
+        wanted += [p for label in active if (user := memory.get(out["people"][label]))
+                   for p in reports.newest_betas(sftp_state, user["vcfg_ids"], users.last_log(user))]
+        wanted += [p for game in games for p in reports.newest_crashes(sftp_state, game)]
         files, skipped = reports.download_reports(sftp, sftp_state, wanted, run / "raw", settings, deadline, log)
-        save_sftp(sftp_state)
-        done, refused, out["report_paths"] = read_reports(files, run / "raw", inp / "logs", budget, sftp_state, log)
-        save_sftp(sftp_state)
+        done, refused = read_reports(files, run / "raw", inp / "logs", budget, log)
+        out["reports"] = len(done)
         entries.extend(done)
+        read = {e["id"]: e for e in done}
+        for log_id in quotes.keys() & read.keys():
+            for label in quotes[log_id]:
+                users.link(memory, out["people"][label], read[log_id], now)
         out["skipped"].update(reports=skipped + refused, folders=left, log_ids=sorted(set(quoted) - set(found)))
-        log(f"reports: {len(done)} read, {len(skipped)} left or failed, {len(left)} folders not listed")
+        log(f"reports: {len(done)} read for {len(found)} log ids and {len(games)} games, "
+            f"{len(skipped)} left or failed, {len(left)} folders not listed")
 
-    for name, thing, step in (("Discord", client, discord), ("GitHub", gh, github), ("SFTP", sftp, server)):
+    for name, thing, step in (("Discord", client, discord), ("GitHub", gh, github)):
         if thing is None:
             out["errors"].append(f"{name}: not configured")
         else:
             source(name, step)
+    out["new_chat"] = sum(map(_from_people, [*threads, *channels.values(), *issues]))
+    spoken = said(threads, channels, issues, chat["issues_from"])
+    keys = {label: key for key, label in people.names.items()}
+    out["people"] = {label: keys[label] for label, _, _ in spoken}
+    active = {label for label, _, new in spoken if new}
+    quotes: dict[str, set[str]] = {}
+    for label, text, _ in spoken:
+        for i in crashes.find_log_ids(text):
+            quotes.setdefault(i, set()).add(label)
+    if sftp is None:
+        out["errors"].append("SFTP: not configured")
+    elif out["new_chat"]:
+        source("SFTP", server)
 
     entries.extend(attachments.entries)
+    for label in active:
+        users.touch(memory, out["people"][label], now)
+    if memory:
+        users.save(settings.users_file, memory, now)
     skipped = out["skipped"]
     write_json(inp / "threads.json", threads)
     write_json(inp / "channels.json", channels)
@@ -524,6 +592,7 @@ def run_collect(settings: Settings, state: dict, sftp_state: dict, run: Path, *,
                                       "log_ids_not_found": skipped.get("log_ids", []),
                                       "skipped": {k: len(v) for k, v in skipped.items()}})
     write_json(inp / "releases.json", out["releases"])
+    write_json(inp / "users.json", users.for_claude(memory, out["people"]))
     write_json(inp / "previous_plan.json", read_json(settings.plan_file, {"items": []}))
     out["cursors"] = chat
     write_json(run / "collection.json", out)
