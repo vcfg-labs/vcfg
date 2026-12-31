@@ -129,6 +129,23 @@ int main(void)
     L[0].err = 3.0f; L[1].err = 5.0f; L[2].err = 0.4f; ASSERT(camfit_pick_lag(L) == 2);
     L[0].err = 2.0f; L[1].err = 0.4f; L[2].err = 1.0f; ASSERT(camfit_pick_lag(L) == -1);   /* 0.4 is not under 1/4 of 1.0 */
     L[0].err = 1.0f; L[1].err = 1.1f; L[2].err = 0.9f; ASSERT(camfit_pick_lag(L) == -1);   /* the same motion at every lag */
+    {   /* the same matrices in the same frame while the camera turns: the points go over; at rest, in another frame, with another matrix or fewer points: not */
+        static camfit_judge_t A, B, B0; cam_vp_t v0, v1; cam_hom_t hh; memset(&hh, 0, sizeof(hh)); memset(&v0, 0, sizeof(v0)); memset(&v1, 0, sizeof(v1));
+        for (int i = 0; i < 16; i++) { v0.m_raw[i] = i % 5 == 0; v1.m_raw[i] = v0.m_raw[i]; }
+        camfit_judge_reset(&A); camfit_judge_reset(&B); A.lag[1].npts = 88u; A.done_f = 41u; A.have_done = 1;
+        camfit_judge_pair(&A, 40u, 39u, CAMFIT_OK, &hh, &v0, &v1); camfit_judge_pair(&B, 40u, 39u, CAMFIT_OK, &hh, &v0, &v1);
+        ASSERT(!camfit_judge_share(&B, &A));                                  /* at rest */
+        v1.m_raw[2] = .001; camfit_judge_pair(&A, 44u, 43u, CAMFIT_OK, &hh, &v0, &v1); camfit_judge_pair(&B, 44u, 43u, CAMFIT_OK, &hh, &v0, &v1);
+        ASSERT(!camfit_judge_share(&B, &A));                                  /* the jitter of an antialiased frame is no turn */
+        v1.m_raw[2] = .1; camfit_judge_pair(&A, 52u, 51u, CAMFIT_OK, &hh, &v0, &v1);
+        camfit_judge_pair(&B, 56u, 55u, CAMFIT_OK, &hh, &v0, &v1); ASSERT(!camfit_judge_share(&B, &A));   /* not the same frame */
+        v1.m_raw[2] = .11; camfit_judge_pair(&B, 52u, 51u, CAMFIT_OK, &hh, &v0, &v1); ASSERT(!camfit_judge_share(&B, &A));   /* not the same matrix */
+        v1.m_raw[2] = .1; camfit_judge_reset(&B); camfit_judge_pair(&B, 52u, 50u, CAMFIT_OK, &hh, &v0, &v1); ASSERT(!camfit_judge_share(&B, &A));   /* two frames apart */
+        camfit_judge_reset(&B); camfit_judge_pair(&B, 52u, 51u, CAMFIT_OK, &hh, &v0, &v1); B0 = B;
+        B.lag[0].npts = 81u; ASSERT(!camfit_judge_share(&B, &A)); B = B0;     /* 7 points more are no reason */
+        ASSERT(camfit_points(&B) == 0u && camfit_judge_share(&B, &A) && camfit_points(&B) == 88u && B.done_f == 41u && !camfit_judge_share(&B, &A) && !camfit_judge_share(&A, &B));
+        v0.m_raw[1] = v0.m_raw[1] / 0.0; B = B0; memset(B.pr, 0, sizeof(B.pr)); camfit_judge_pair(&B, 52u, 51u, CAMFIT_OK, &hh, &v0, &v1); ASSERT(!camfit_judge_share(&B, &A));   /* NaN */
+    }
     {   /* too few points for a verdict: one frame in four counts, so 45 checks are 180 such frames; with enough points, or a verdict, every one */
         static camfit_judge_t few; uint32_t n = 0, c = 0;
         few.lag[0].npts = 60u; few.lag[1].npts = 53u; few.lag[2].npts = CAMFIT_MIN_PTS - 1u;

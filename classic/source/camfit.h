@@ -124,6 +124,11 @@ void camfit_judge_reset(camfit_judge_t *jd);
 // a pair of the candidate (the newest copy of T): kept by f_curr (the first copy of a frame wins), oldest replaced
 void camfit_judge_pair(camfit_judge_t *jd, uint32_t f_curr, uint32_t f_prev, int why, const cam_hom_t *hom,
                        const cam_vp_t *pv, const cam_vp_t *cv);
+// Several bindings hold the same camera. 1 = both judges have a pair of the same frame with the same two matrices, taken while the camera
+// turned (at rest the buffer with the matrix of the frame before is equal too), and `from` has at least CAMFIT_MIN_CELLS points more: `to` is
+// a copy of it now. So what one binding has gathered is not lost when another one takes its place
+int camfit_judge_share(camfit_judge_t *to, const camfit_judge_t *from);
+uint32_t camfit_points(const camfit_judge_t *jd);   // the most points of its lags
 // the newest pair's f_curr (0 without one)
 uint32_t camfit_judge_newest(const camfit_judge_t *jd);
 // one own-flow frame o: ready when a pair of R.frames >= o->frame is held (else returns -2 and does nothing). For each

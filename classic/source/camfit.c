@@ -294,6 +294,39 @@ void camfit_judge_pair(camfit_judge_t *jd, uint32_t f_curr, uint32_t f_prev, int
     if (cv) { w->zmode = cv->zmode; w->layout = cv->layout; }
 }
 
+uint32_t camfit_points(const camfit_judge_t *jd)
+{
+    uint32_t n = 0;
+    for (uint32_t l = 0; l < CAMFIT_LAGS; l++) if (jd->lag[l].npts > n) n = jd->lag[l].npts;
+    return n;
+}
+
+static int cf_turned(const camfit_pair_t *p)   // a step well over the jitter; NaN says no
+{
+    float top = 0.f, d = 0.f;
+    for (int i = 0; i < 16; i++) {
+        const float a = p->vp[0][i], b = p->vp[1][i], m = a < 0.f ? -a : a, e = a > b ? a - b : b - a;
+        if (!(m < 1e30f) || !(e < 1e30f)) return 0;
+        if (m > top) top = m;
+        if (e > d) d = e;
+    }
+    return d > .01f * top;
+}
+
+int camfit_judge_share(camfit_judge_t *to, const camfit_judge_t *from)
+{
+    if (camfit_points(from) < camfit_points(to) + CAMFIT_MIN_CELLS) return 0;
+    for (uint32_t i = 0; i < CAMFIT_PAIRS; i++) {
+        const camfit_pair_t *p = &to->pr[i];
+        if (!p->used || p->why != CAMFIT_OK || !cf_turned(p)) continue;
+        const camfit_pair_t *q = camfit_judge_pair_of(from, p->f_curr);
+        if (!q || q->why != CAMFIT_OK || q->dprev != p->dprev || memcmp(q->vp, p->vp, sizeof(p->vp))) continue;
+        *to = *from;
+        return 1;
+    }
+    return 0;
+}
+
 uint32_t camfit_judge_newest(const camfit_judge_t *jd)
 {
     uint32_t f = 0;

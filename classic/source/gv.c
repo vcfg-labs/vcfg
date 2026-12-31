@@ -4841,8 +4841,7 @@ static uint32_t gvcam_fit_points(int ci)
 {
     const cf_cand_t *m = ci >= 0 && ci < (int)GVCAM_MAX_CAND ? &g_cfc[ci] : NULL;
     if (!m || !m->used || m->pool < 0 || g_cfj_owner[m->pool] != ci || m->gen != GCAM.cand[ci].fit_gen) return 0u;
-    uint32_t n = 0;
-    for (uint32_t l = 0; l < CAMFIT_LAGS; l++) if (g_cfj[m->pool].lag[l].npts > n) n = g_cfj[m->pool].lag[l].npts;
+    const uint32_t n = camfit_points(&g_cfj[m->pool]);
     return n < CAMFIT_MIN_PTS ? n : CAMFIT_MIN_PTS;
 }
 static int gvcam_fit_step(cam_trust_t *tr, uint32_t key, uint32_t gen, uint64_t base, int ci, int bank,
@@ -4855,6 +4854,13 @@ static int gvcam_fit_step(cam_trust_t *tr, uint32_t key, uint32_t gen, uint64_t 
     if (!jd) return 0;
     if (GVCAM_NO_FOLLOW(&GCAM.cand[ci]) || (g_cammv && cv && cv->cam_rel)) return cam_trust_apply(tr, 0);   // the follow could not use it (camfollow.h), and a trust ends the search
     camfit_judge_pair(jd, f_curr, f_prev, camfit_skip(pv, cv, hst, f_prev, f_curr), hom, pv, cv);
+    for (uint32_t i = 0; i < CF_POOL; i++) {
+        const int o = g_cfj_owner[i];
+        if (o < 0 || o == ci || !g_cfc[o].used || g_cfc[o].final || !camfit_judge_share(jd, &g_cfj[i])) continue;
+        char t[160];
+        snprintf(t, sizeof(t), "CAMFIT same #%d %010llx holds the matrix of #%d: its %u points count for both", ci, (unsigned long long)base, o, camfit_points(jd));
+        gvcam_say(t);
+    }
     static camfit_ownf_t own[CFO_N];   // gvcam's evaluation thread only; too large for its stack
     const uint32_t n = camfit_own_since(jd->have_done, jd->done_f, own);
     int step = 0, counted = 0;
