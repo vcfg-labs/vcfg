@@ -2779,9 +2779,16 @@ static uint32_t cv_cfz_pend, cv_cfz_frames, cv_cfz_logged;
 #define CV_CAM_TURNS 1
 #define CV_CAM_WAIT 120u
 static uint32_t cv_cam_wait, cv_cam_turns;
+#if defined(VCFG_DEV_REMOTE) && VCFG_DEV_REMOTE
+#define CV_CAM_HOLD 1
+static volatile uint32_t cv_cam_hold;   /* a recording of camera frames (shotseq) runs: a confirmed camera has every frame */
+#endif
 static int canvas_cam_turn(uint32_t seq)
 {
     if (cv_cam_wait < CV_CAM_WAIT || g_cv_lite >= 3 || !gv_cam_mv_on()) return 0;
+#ifdef CV_CAM_HOLD
+    if (cv_cam_hold && cv_cam_conf) return 1;
+#endif
     if (gv_cam_mv_live()) return cv_cam_conf ? (seq & 255u) < 192u : (seq & 63u) < 32u;
 #if CV_CFZ
     if (gv_camfit_want_z()) return (seq & 63u) < 32u;   /* runs, not every second frame: the lags of the fit are compared with each other */
