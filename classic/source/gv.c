@@ -25,6 +25,9 @@
 #if GV_FIT
 #include "gvfit.h"
 #endif
+#if GV_FIT && !defined(GV_VPROBE) && defined(__PS4__)
+#define GV_VPROBE 1    // gvprobe.h: the candidates measured together (inert without the flag file); a harness that wants it defines it as well
+#endif
 #include "probe_guard.h"   // dev self-test hook (vcfg_probe_selftest_submit, no-op outside VCFG_DEV_REMOTE)
 
 void lg(const char *fmt, ...) __attribute__((format(printf, 1, 2)));   // main.c (queued, IO thread writes)
@@ -596,6 +599,8 @@ static int g_mvw_sq = 0;                                // submit thread: the la
 static int g_uv_gone = 0;                               // IO thread: three looks in a row without it: the one of the record is not seeded again before a look has seen it
 #define V4_DEAD_US  120000000u                          // every decode failed: not picked again for so long (addresses move here)
 #define V4_CACHED   3u                                  // scans without a candidate before a title with stored 16_16 vectors gets a light walk
+static void vprobe_load(void);                          // gvprobe.h, the flag file vec_probe
+static void vprobe_arm(int mode);
 static int g_heavy = 1;
 static volatile int g_light_scan = 0;                   // the scan under way (g_scan_state) is a light walk
 static uint32_t g_light_on = 0, g_light_miss = 0;       // IO thread: light walks this session; scans without a candidate in a row
@@ -2009,6 +2014,7 @@ int gv_probe_load(void *(*alloc)(size_t, size_t, int))
     taa_reset();   // TAA resolve pass detector: state + the gv_taa flag file
     taa_load();
     heavy_load();
+    vprobe_load();
     memset(&R, 0, sizeof(R));
     R.pf.readable = pm4_readable; R.pf.readable_fresh = pm4_readable_fresh; R.pf.region_end = pm4_region_end; R.pf.clock = pm4_clock;
     R.pf.budget_us = 10000; R.pf.max_dwords = 8u << 20;
@@ -3364,6 +3370,15 @@ static void taa_reset(void)
     g_light_scan = 0; g_light_on = g_light_miss = 0; g_v4_vel = g_v4_seen = 0; g_v4_moves = 0; g_whole_said = 0; g_play_scans = 0; g_seen_whole = g_seen_cut = 0; g_put_off = 0;
     memset(g_v4_dead, 0, sizeof(g_v4_dead));
 }
+static void vprobe_load(void)
+{
+    char b[16];
+    int fd = sceKernelOpen(GV_DIR "/vec_probe", 0, 0);
+    if (fd < 0) return;
+    long n = (long)sceKernelRead(fd, b, sizeof(b) - 1);
+    sceKernelClose(fd);
+    vprobe_arm(n > 0 && b[0] == '2' ? 2 : n > 0 && b[0] == '1' ? 1 : 0);
+}
 static void heavy_load(void)
 {
     char b[16];
@@ -3892,6 +3907,17 @@ static int v_half(void)
     return __atomic_load_n(&g_gvc_vgood, __ATOMIC_ACQUIRE) == V.good0;
 }
 static int mvw_other_is(uint64_t base, uint64_t now, int paused);
+#if GV_VPROBE
+// gvprobe.h: the candidate that is next, whatever the scores (-1: none), and one that goes behind the others
+static int vp_first(uint64_t now, uint32_t sw, uint32_t sh);
+static int vp_behind(uint64_t base);
+static void vp_failed(uint64_t base);
+#else
+#define vp_first(now, sw, sh) (-1)
+#define vp_behind(base) 0
+#define vp_failed(base) ((void)(base))
+#endif
+static int mvc_order(const mv_cand_t *c) { return mvc_rank(c) - (vp_behind(c->base) ? 50000 : 0); }
 static int mvw_all_banned_retry_tick(void)
 {
     if (!g_mvw_retry_pend) return 0;
@@ -3943,7 +3969,7 @@ static int mvfg_pick_wide(uint64_t now)
     // the failed decode (V.dec until the next pick) is never proposed by the fit again
     if (nreq && nreq == g_gvf_addr && V.addr == nreq && V.wide) { gvf_state("failed"); gvfit_exclude(&g_gvf, &V.dec); }
 #endif
-    if (nreq) mvw_set_hyp(nreq, mvw_hyp(nreq) + 1);
+    if (nreq) { mvw_set_hyp(nreq, mvw_hyp(nreq) + 1); vp_failed(nreq); }
     // the pause is for candidates that have failed: one that a later scan has found has its turn now
     if (g_mvw_gaveup && g_mvw_retry_pend && !V.ok && mvw_other_is(0ull, now, -1)) {
         g_mvw_gaveup = 0; g_mvw_lent = 1;
@@ -3972,17 +3998,19 @@ static int mvfg_pick_wide(uint64_t now)
             if (mvw_dead(c->base)) { dead++; continue; }             // all its decodes failed (or pre-banned in gvcache)
             int bn = mvw_banned(c->base, now);
             if (bn) { banned++; paused += bn == 2; continue; }
-            if (c->wdraws || mvc_weak(c)) { if (b < 0 || mvc_rank(c) > mvc_rank(&g_mvc[b])) b = k; }
+            if (c->wdraws || mvc_weak(c)) { if (b < 0 || mvc_order(c) > mvc_order(&g_mvc[b])) b = k; }
             else if (u < 0 || c->score > g_mvc[u].score) u = k;
         }
         // a FLOAT one of velfind.h comes first, whatever the scores and whoever is in the check: written with the scene's depth, and the only one here
         // that is never read at a stale address. A smaller copy that the temporal pass reads kept it out to the end of a run (CUSA04529)
         int named = 0;
-        for (int k = 0; b >= 0 && k < g_mvc_n && !named; k++) if (g_mvc[k].taa == UV_TAA && g_mvc[k].d.num == 7u && g_mvc[k].wdraws && !mvw_banned(g_mvc[k].base, now)) { b = k; named = 1; }
+        for (int k = 0; b >= 0 && k < g_mvc_n && !named; k++) if (g_mvc[k].taa == UV_TAA && g_mvc[k].d.num == 7u && g_mvc[k].wdraws && !vp_behind(g_mvc[k].base) && !mvw_banned(g_mvc[k].base, now)) { b = k; named = 1; }
         // an integer one has its turn behind the two likeliest decodes of any other candidate: its own have to be proven as strictly as ever,
         // and all fifteen of a wrong candidate took minutes (CUSA08609)
         if (b >= 0 && !mvc_weak(&g_mvc[b]) && mvw_hyp(g_mvc[b].base) >= 2)
-            for (int k = 0; k < g_mvc_n; k++) if (g_mvc[k].taa == UV_TAA && g_mvc[k].wdraws && !mvw_banned(g_mvc[k].base, now)) b = k;
+            for (int k = 0; k < g_mvc_n; k++) if (g_mvc[k].taa == UV_TAA && g_mvc[k].wdraws && !vp_behind(g_mvc[k].base) && !mvw_banned(g_mvc[k].base, now)) b = k;
+        const int vp = vp_first(now, sw, sh);
+        if (vp >= 0) { b = vp; named = 1; }
         if (b < 0 && u < 0 && paused) {   // every candidate left is only paused: the next round
             for (int i = 0; i < MVFG_BAN_N; i++)
                 if (g_mvban[i].soft) { g_mvban[i].base = 0; g_mvban[i].until = 0; g_mvban[i].soft = 0; }
@@ -4142,23 +4170,25 @@ static int mvfg_pick_wide(uint64_t now)
     return 0;
 }
 
-// 1 = another candidate could take the trial now (eligible, seen in game frames, not dead, not banned for real)
-static int mvw_other_is(uint64_t base, uint64_t now, int paused)   // paused: one that stepped aside counts too; -1: only one whose first decode has not failed
+// 1 = this candidate could take the trial now, by the rules of the pick
+static int mvw_could(const mv_cand_t *o, uint64_t now, int paused)
 {
     uint32_t sw, sh;
     scene_size(&sw, &sh);
-    for (int k = 0; k < g_mvc_n; k++) {
-        const mv_cand_t *o = &g_mvc[k];
-        if (o->base == base || mvc_weak(o) || mvw_dead(o->base)) continue;
-        const int bn = mvw_banned(o->base, now);
-        if (bn == 1 || (bn && paused <= 0) || (paused < 0 && mvw_hyp(o->base))) continue;
-        int r = g_gvwide_ext ? gvw_eligible_ext(o->d.depth, o->d.fmt, o->d.num, o->w, o->h, o->flags, o->score, sw, sh, (int)o->taa)
-                             : gvw_eligible(o->d.depth, o->d.fmt, o->d.num, o->w, o->h, o->flags, o->score, sw, sh);
-        if (r == GVW_OK && !o->wdraws && !(g_taa_boost && o->taa)) r = gvw_unknown_ok(o->d.fmt, o->d.num, o->w, o->h, o->flags, (int)o->late, sw, sh);
-        int unk_ok = o->wdraws || o->base == g_mvw_unk_addr ||
-                     ((g_mvw_unk_n < GVW_UNK_MAX || (g_taa_boost && o->taa)) && now >= g_mvw_unk_next);
-        if (r == GVW_OK && o->fdraws >= GVW_GAME_DRAWS && unk_ok) return 1;
-    }
+    if (mvw_dead(o->base)) return 0;
+    const int bn = mvw_banned(o->base, now);
+    if (bn == 1 || (bn && paused <= 0) || (paused < 0 && mvw_hyp(o->base))) return 0;
+    int r = g_gvwide_ext ? gvw_eligible_ext(o->d.depth, o->d.fmt, o->d.num, o->w, o->h, o->flags, o->score, sw, sh, (int)o->taa)
+                         : gvw_eligible(o->d.depth, o->d.fmt, o->d.num, o->w, o->h, o->flags, o->score, sw, sh);
+    if (r == GVW_OK && !o->wdraws && !(g_taa_boost && o->taa)) r = gvw_unknown_ok(o->d.fmt, o->d.num, o->w, o->h, o->flags, (int)o->late, sw, sh);
+    int unk_ok = o->wdraws || o->base == g_mvw_unk_addr ||
+                 ((g_mvw_unk_n < GVW_UNK_MAX || (g_taa_boost && o->taa)) && now >= g_mvw_unk_next);
+    return r == GVW_OK && o->fdraws >= GVW_GAME_DRAWS && unk_ok;
+}
+// 1 = another candidate could take the trial now (eligible, seen in game frames, not dead, not banned for real)
+static int mvw_other_is(uint64_t base, uint64_t now, int paused)   // paused: one that stepped aside counts too; -1: only one whose first decode has not failed
+{
+    for (int k = 0; k < g_mvc_n; k++) if (g_mvc[k].base != base && !mvc_weak(&g_mvc[k]) && mvw_could(&g_mvc[k], now, paused)) return 1;
     return 0;
 }
 static int mvw_other(uint64_t base, uint64_t now) { return mvw_other_is(base, now, 1); }
@@ -4559,6 +4589,9 @@ static void gvf_tick(void)
         gvf_frame();
     }
 }
+#if GV_VPROBE
+#include "gvprobe.h"   // every candidate measured at once (off without the file vec_probe)
+#endif
 #endif
 // canvas thread (canvas_harvest): one gmv_stats frame of an unconfirmed wide target in the shadow, generation gen
 void gv_mvfg_fit(const float *st, uint32_t gen)
@@ -4610,6 +4643,24 @@ int gv_mvfg_convicts(uint32_t gen, uint32_t good, uint32_t bad)
 #endif
 }
 // ---- gv_wide end
+int gv_vprobe_on(void)
+{
+#if GV_VPROBE
+    return g_vp.mode != 0;
+#else
+    return 0;
+#endif
+}
+static void vprobe_arm(int mode)
+{
+#if GV_VPROBE
+    g_vp.mode = mode;
+    if (mode) { g_vp_keys = vn_keys; g_vp_named = vn_named; }
+    klog("[bb_probe] vec_probe: %s\n", mode == 2 ? "2 (the candidates are measured together, and ordered)" : mode ? "1 (the candidates are measured together, logged only)" : "off");
+#else
+    (void)mode;
+#endif
+}
 
 // mv_fg: cache the best FLOAT 16_16 candidate of display size (pinned addresses first) for the canvas, none the canvas
 // check failed in the last MVFG_BAN_US
@@ -5447,6 +5498,9 @@ static void probe_tick(void)
     }
 #if GV_FIT
     if (g_gvwide_fg && g_scan_state != 2) gvf_tick();   // gvfit: the canvas' shadow frame (may switch the decode)
+#endif
+#if GV_VPROBE
+    if (g_scan_state != 2) vp_tick();   // the scan that is read next may change the candidates
 #endif
     if (!P.t_stat) { P.t_stat = now; P.t_trig = now; }
     if (g_scan_state == 2 && g_light_scan) { g_scan_state = 0; g_light_scan = 0; light_done(); }

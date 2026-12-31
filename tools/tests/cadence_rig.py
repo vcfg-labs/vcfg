@@ -407,7 +407,7 @@ static volatile uint32_t cv_plan_multi;
 static int no_vec;                           /* 1: a title without game vectors */
 static int cv_gov_no_vec(void) { return no_vec; }
 /* FREE60: canvas_live.h's names, and the clock of the game */
-static uint32_t cv_keep_only, cv_moved_seq, keep_n;
+static uint32_t cv_keep_only, cv_moved_seq, keep_n, cv_st_now;
 static float cv_moved, move_px;              /* move: how much the picture changes per ms of the game's clock; 0: it stands still */
 static int film_at, film_to;                 /* between these frames it changes by chance: cuts and flashes */
 static int clock_lag, clock_mean;            /* the picture of frame n shows the time frame n - clock_lag began; or its clock is a mean of so many intervals */

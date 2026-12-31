@@ -144,6 +144,15 @@ int  gv_mvfg_convicts(uint32_t gen, uint32_t good, uint32_t bad);
 void gv_mvfg_invalid_gen(uint32_t gen);
 int  gv_mvfg_wide_strict(void);   // 1: a px scale; 2: a target of scan_heavy, only a check that is sure counts for it (canvas_mv_sure); 4: a named target proven before; 8: the fit names this decode; 16: a target that goes by a name (velfind.h); 32: the raw values are 16-bit UNORM / UINT, 64: SNORM / SINT, or squares of 10 bits
 int  gv_mvfg_moving(const float *st);
+// gvprobe.h (flag file vec_probe, off without it): the candidates for the vectors measured together while one of them is in the check. gv_vprobe_on: the flag is
+// set in this start. gv_vprobe_targets, canvas build: T#s of the targets that may be read in this very frame, 8 dwords each, their addresses and sizes (for the
+// flush), pack[k] 1 = two 32 bit FLOATs; returns the mask, 0 in most frames; *set names the list they are of. gv_vprobe_frame, canvas harvest: gmv_stats of a
+// shadow frame and what vecp8 has read, 64 dwords a target
+#define GV_HAS_VPROBE 1
+int  gv_vprobe_on(void);
+uint32_t gv_vprobe_targets(uint32_t t[64], uint32_t pack[8], uint64_t addr[8], uint32_t bytes[8], uint32_t *set);
+void gv_vprobe_frame(const float *st, const uint32_t *raw, uint32_t mask, uint32_t set);
+int  gv_vprobe_study(uint64_t *name);   // 1 = measure on while FG is paused, 2 = the target `name` is trusted (mode 2 of the flag only)
 #define GV_HAS_NOTE_MOTION 1
 void gv_mvfg_note_motion(uint32_t dt_us);
 void gv_mvfg_window(uint32_t shadow, uint32_t good, uint32_t neutral, uint32_t bad, uint32_t quiet);

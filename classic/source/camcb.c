@@ -1512,8 +1512,15 @@ int cam_pub_choose(int decided, int struck, int owned, int camcb, int scan_only,
 //   none   otherwise (between tol and 2 tol, or a translation explains F about as well)
 // The rule of camcap/r10/camvote_offline.py (the camraw proof). Static buffers: one caller at a time.
 #define CAM_PV_N (CAM_PV_W * CAM_PV_H)
-static float cam_pv_e[CAM_PV_N], cam_pv_fx[CAM_PV_N], cam_pv_fy[CAM_PV_N], cam_pv_cm[CAM_PV_N], cam_pv_z[CAM_PV_N];
-static float cam_pv_tmp[CAM_PV_N];
+static _Alignas(16) float cam_pv_all[6][CAM_PV_N];
+#define cam_pv_e   cam_pv_all[0]
+#define cam_pv_fx  cam_pv_all[1]
+#define cam_pv_fy  cam_pv_all[2]
+#define cam_pv_cm  cam_pv_all[3]
+#define cam_pv_z   cam_pv_all[4]
+#define cam_pv_tmp cam_pv_all[5]
+static uint32_t cam_pv_votes;
+void *cam_vote_memory(uint32_t bytes, uint32_t *votes) { *votes = cam_pv_votes; return bytes <= sizeof(cam_pv_all) ? (void *)cam_pv_all : NULL; }
 static uint16_t cam_pv_ix[CAM_PV_N];   // R11b: the block index (by x 120 + bx) of each voting block
 
 static void cam_sort_f(float *a, uint32_t n)   // insertion sort for n <= 9, else a heap sort (no libc qsort)
@@ -1592,6 +1599,7 @@ int cam_vote_pair(const float *cam, const float *F, const uint8_t *l2, const uin
     o->vote = CAM_VOTE_NONE;
     o->why = CAM_PV_WHY_INPUT;
     if (!cam || !F || !l2) return o->vote;
+    cam_pv_votes++;
     o->why = CAM_PV_WHY_BLOCKS;
     uint32_t n = 0;
     for (int by = CAM_PV_BORDER; by < CAM_PV_H - CAM_PV_BORDER; by++)

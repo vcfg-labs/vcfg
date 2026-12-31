@@ -350,6 +350,9 @@ enum { CAM_PV_WHY_NONE = 0, CAM_PV_WHY_BLOCKS = 1, CAM_PV_WHY_REACH = 2, CAM_PV_
 typedef struct { int vote, why; uint32_t n, nconf; float cam_med, in2, intol, tol, zero_med, trans_med, cam_mag, tx, ty;
                  float econf, sadc, sadf; } cam_pv_t;
 int cam_vote_pair(const float *cam, const float *F, const uint8_t *l2, const uint8_t *l2prev, cam_pv_t *o);
+// The memory of that vote, for somebody else on the io thread (gvprobe.h) while no camera is judged: a vote may write over it at any time, *votes counts them.
+// NULL: not that much
+void *cam_vote_memory(uint32_t bytes, uint32_t *votes);
 #define CAM_TS_K 5u
 #define CAM_TS_M 4u
 enum { CAM_TS_SEARCH = 0, CAM_TS_TRUSTED = 1, CAM_TS_DROPPED = 2 };
