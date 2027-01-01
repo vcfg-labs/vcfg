@@ -670,9 +670,11 @@ static void sr_look(const pm4_frame_t *f, int whole)
     const int small = g_sr_small.said;
     sr_corner_look(f, whole);
     if (g_sr_small.said != small) lg("SCENE SMALL: the scene %s\n", g_sr_small.said == 1 ? "lies in the corner of the screen at its own size" : "fills the screen");
+    // dev builds always; the first looks of a start that has made the scene smaller also in a player's log: how does it get to the screen there?
+    const int say = (VF_SAY && g_sr.looks < 40u) || (g_sr_small.ask && g_sr_small.looks <= 5u);
     #define SR_TELL(b) ((b)->scene || !(b)->tex_w || 2u * (b)->tex_w >= f->pic_w)   // not the icons
     for (uint32_t i = 0; i < f->nblit && i < PM4_MAX_BLIT; i++) if (SR_TELL(&f->blit[i])) key = key * 31u + (uint32_t)(f->blit[i].x * 7 + f->blit[i].y * 5 + f->blit[i].w * 3 + f->blit[i].h) + f->blit[i].tex_w * 11u + f->blit[i].tex_h * 13u;
-    if (VF_SAY && key != said && g_sr.looks < 40u)   // dev builds: every draw that may be the one, also where none is
+    if (say && key != said)   // every draw that may be the one, also where none is
         for (uint32_t i = 0; i < f->nblit && i < PM4_MAX_BLIT; i++) {
             const pm4_blit_t *b = &f->blit[i];
             if (!SR_TELL(b)) continue;
@@ -681,7 +683,7 @@ static void sr_look(const pm4_frame_t *f, int whole)
                b->verts, (unsigned long long)b->tex, b->tex_w, b->tex_h, b->scene ? " = THE SCENE" : "");
         }
     const int got = sr_read(f, &xy, &wh);
-    if (VF_SAY && key != said && g_sr.looks < 40u) lg("SCENE -> DISPLAY %u: %s %ux%u at (%u, %u)%s\n", g_sr.looks, got ? "this frame says" : "no way from the display to the scene,", wh >> 16, wh & 0xFFFFu, xy >> 16, xy & 0xFFFFu,
+    if (say && key != said) lg("SCENE -> DISPLAY %u: %s %ux%u at (%u, %u)%s\n", g_sr.looks, got ? "this frame says" : "no way from the display to the scene,", wh >> 16, wh & 0xFFFFu, xy >> 16, xy & 0xFFFFu,
                                                               got && !wh ? " = the whole picture" : "");
     #undef SR_TELL
     said = key;
