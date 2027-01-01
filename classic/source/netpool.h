@@ -628,6 +628,7 @@ static int canvas_np_stats(char *buf, int n);
 
 static uint32_t g_np_lines = 0;
 static volatile uint32_t g_np_log_lock = 0;
+static char g_np_buf[12288]; static uint32_t g_np_buf_n, g_np_lost;   // the lines on their way to the file
 // Own file /data/bb_probe/netpool-<TITLE>.txt (as physhm-<TITLE>.txt); the lines that are not periodic also go to the
 // plugin's main log. Called from the service thread and, a few times per launch, from the frame-120 set-up.
 static void np_ps4_log(const char *msg)
@@ -636,21 +637,40 @@ static void np_ps4_log(const char *msg)
     int periodic = !strncmp(msg, "SAMPLE", 6) || !strncmp(msg, "STATS", 5);
     if (!periodic) lg("netpool: %s\n", msg);
     if (g_np_lines >= NP_LINES_MAX) return;
-    char line[400], path[64];
+    char line[400];
     uint64_t us = sceKernelGetProcessTime();
     int n = snprintf(line, sizeof(line), "%5llu.%03llu f:%u %s\n", (unsigned long long)(us / 1000000ull),
                      (unsigned long long)(us / 1000ull % 1000ull), g_flips, msg);
     if (n <= 0) return;
     if ((size_t)n >= sizeof(line)) n = (int)sizeof(line) - 1;
-    snprintf(path, sizeof(path), LOG_DIR "/netpool-%s.txt", g_title_id);
     while (__atomic_exchange_n(&g_np_log_lock, 1u, __ATOMIC_ACQUIRE)) sceKernelUsleep(50);
-    int fd = sceKernelOpen(path, g_np_lines == 0 ? 0x601 : 0x209, 0666);   // first line truncates, then append
-    g_np_lines++;
+    if (g_np_buf_n + (uint32_t)n <= sizeof(g_np_buf)) { memcpy(g_np_buf + g_np_buf_n, line, (size_t)n); g_np_buf_n += (uint32_t)n; g_np_lines++; }
+    else g_np_lost++;
+    __atomic_store_n(&g_np_log_lock, 0u, __ATOMIC_RELEASE);
+}
+// The io thread writes the file. The first line makes it new, and that waited behind the game's loading on the game's own flip thread: 5.1 to 5.9 s in the
+// first flip of CUSA10213, in every start. Until frame 120 there is no io thread, and the lines wait here; the plugin's main log has them already
+static void np_log_io(void)
+{
+    static char out[sizeof(g_np_buf)];
+    static int made;
+    if (!__atomic_load_n(&g_np_buf_n, __ATOMIC_ACQUIRE) || g_in_crash) return;
+    while (__atomic_exchange_n(&g_np_log_lock, 1u, __ATOMIC_ACQUIRE)) sceKernelUsleep(50);
+    const uint32_t n = g_np_buf_n, lost = g_np_lost;
+    memcpy(out, g_np_buf, n);
+    g_np_buf_n = g_np_lost = 0;
+    __atomic_store_n(&g_np_log_lock, 0u, __ATOMIC_RELEASE);
+    char path[64];
+    snprintf(path, sizeof(path), LOG_DIR "/netpool-%s.txt", g_title_id);
+    const uint64_t t0 = sf_begin();
+    int fd = sceKernelOpen(path, made ? 0x209 : 0x601, 0666);   // the first time new, then append
     if (fd >= 0) {
-        sceKernelWrite(fd, line, (size_t)n);
+        made = 1;
+        sceKernelWrite(fd, out, n);
+        if (lost) { char t[48]; const int k = snprintf(t, sizeof(t), "(%u lines lost, no room)\n", lost); sceKernelWrite(fd, t, (size_t)k); }
         sceKernelClose(fd);
     }
-    __atomic_store_n(&g_np_log_lock, 0u, __ATOMIC_RELEASE);
+    sf_end("netpool-<title>.txt", t0, g_flips);
 }
 static void np_logf(const char *fmt, ...) __attribute__((format(printf, 1, 2)));
 static void np_logf(const char *fmt, ...)

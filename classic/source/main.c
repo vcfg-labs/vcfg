@@ -534,6 +534,7 @@ static int g_fg_inert_rate = 0;  // flip_rate_own: this start makes no generated
 static int g_fast_pace = 0;   // FG Fast pacing (pace_policy.h fast_slots): opt-in file LOG_DIR/fastpace_<TITLE>
 static volatile uint32_t g_cc_lines = 0, g_cc_klog_bytes = 0;   // lines through klog and their bytes (CPU plugin line)
 
+#include "slow_file.h"     // which file call of ours stood still
 static volatile uint32_t g_lgw_lock;   // lg_write may run on the game's thread (sync window) and the io thread at once
 static void lg_write(const char *buf)
 {
@@ -545,10 +546,9 @@ static void lg_write(const char *buf)
         klog("[bb_probe] %s", buf);
         g_cc_lines++;
         g_cc_klog_bytes += (uint32_t)strlen(buf) + 11u;
-        vcfg_trace(buf);
+        SLOW_FILE("trace line", vcfg_trace(buf));
     }
-    log_open();
-    if (g_log) { fputs(buf, g_log); fflush(g_log); }
+    SLOW_FILE("probe.log", log_open(); if (g_log) { fputs(buf, g_log); fflush(g_log); });
     __atomic_store_n(&g_lgw_lock, 0u, __ATOMIC_RELEASE);
 }
 
@@ -1178,6 +1178,12 @@ static int g_late60_wait_logged __attribute__((unused)) = 0;
 static uint32_t g_late60_wait_checks __attribute__((unused)) = 0;
 static uint64_t g_late60_wait_t_us __attribute__((unused)) = 0;
 static int g_late60_30_wins __attribute__((unused)) = 0;
+// The generated frames have proven a start: its guard's file goes. The io thread takes it away, for the flip thread that has counted them stood behind the
+// game's loading (CUSA10213 in play: 7.9 s for this one unlink). The crash handler does what is still to do (marks_crashed)
+enum { MG_LATE60 = 1, MG_CAMVEC = 2, MG_PRO = 4 };
+static volatile int g_mark_gone;
+#define MARK_LATER(m) (g_lg_async && (__atomic_fetch_or(&g_mark_gone, (m), __ATOMIC_ACQ_REL), 1))
+#define MARK_KEPT(m) ((void)__atomic_and_fetch(&g_mark_gone, ~(m), __ATOMIC_ACQ_REL))
 static volatile int g_late60_strike_armed __attribute__((unused)) = 0;
 static volatile uint32_t g_late60_fg_good __attribute__((unused)) = 0;
 static volatile uint32_t g_fmn_low __attribute__((unused)), g_fmn_all __attribute__((unused));   /* fast menu (busy_memo.h): windows of 0.5 s of a start refused as a native 60, slow ones / all; tick */
@@ -1512,7 +1518,7 @@ static void xl_crashed(void) __attribute__((unused));
 static int xl_trying(void) __attribute__((unused));
 #define XL_TRYING xl_trying()
 static void camvec_crashed(void) __attribute__((unused));      // the camera path's guard, taken away while the game is left alone
-#define CAMVEC_CRASHED() camvec_crashed()
+#define CAMVEC_CRASHED() do { marks_crashed(); camvec_crashed(); } while (0)
 static volatile int g_search_hit __attribute__((unused)) = 0;   // search_mark.h: the search for vectors answers for this crash
 #define SEARCH_HIT g_search_hit
 static volatile int g_search_closed __attribute__((unused)) = 0;   // search_mark.h: no search in this version, and the menu says so
@@ -6175,9 +6181,14 @@ static void beta_exp_io_tick(uint64_t now, uint32_t flips)
         STAGE("beta experiments: flips resumed -> stall marker cleared%s", ok ? "" : " (NOT written)");
 }
 // once per boot from both flip counters: n = that counter after this flip
+// What a start has earned at INJECT_AFTER_FLIPS + 600 is up to five files. The io thread writes them where there is one: on the game's flip thread they stood
+// behind its loading (CUSA00411 5.8 s, CUSA08609 0.8 s). A crash before they are written is one before that flip.
+static volatile int g_steady_due, g_steady_here;
+#define STEADY_LATER() (g_lg_async && !g_steady_here && __atomic_add_fetch(&g_steady_due, 1, __ATOMIC_ACQ_REL))
 static void oom_adapt_flip(uint32_t n)
 {
     static int asked;   // both counters may come here, and the second would find the crash counts ended
+    if (n == INJECT_AFTER_FLIPS + 600 && STEADY_LATER()) return;
     if (n == INJECT_AFTER_FLIPS + 600 && !__atomic_exchange_n(&asked, 1, __ATOMIC_ACQ_REL)) {
         safe_offer();   // before the next line, which ends the crash counts it asks for
         if (g_inject_on == 8 && g_mbuf_state == 1 && !g_fg_off && g_cfg.framegen) safe_offer_done();
@@ -6198,6 +6209,15 @@ static void oom_adapt_flip(uint32_t n)
         *(volatile int *)bad = 1;
     }
 #endif
+}
+
+static void steady_io(void)   // io thread
+{
+    for (int due = __atomic_exchange_n(&g_steady_due, 0, __ATOMIC_ACQ_REL); due > 0; due--) {
+        g_steady_here = 1;
+        oom_adapt_flip(INJECT_AFTER_FLIPS + 600);
+        g_steady_here = 0;
+    }
 }
 
 static void safe_refuse(const char *why)
@@ -7028,6 +7048,23 @@ static void canvas_np_report(size_t one, int nm)
 static uint8_t g_thumb_prev[THUMB_N], g_thumb_cur[THUMB_N];
 static uint32_t g_thumb_n;
 static int g_thumb_have_prev, g_thumb_pgm_warned;
+// The io thread writes thumb.pgm: on the game's flip thread the picture stood still for up to 11.3 s behind the game's loading, every 300 flips (CUSA00411)
+static uint8_t g_thumb_out[THUMB_N];
+static volatile int g_thumb_due;
+static void thumb_io(void)
+{
+    if (!__atomic_load_n(&g_thumb_due, __ATOMIC_ACQUIRE)) return;
+    FILE *f = fopen(LOG_DIR "/thumb.pgm", "wb");
+    if (f) {
+        fprintf(f, "P5\n%u %u\n255\n", THUMB_W, THUMB_H);
+        fwrite(g_thumb_out, 1, THUMB_N, f);
+        fclose(f);
+    } else if (!g_thumb_pgm_warned) {
+        g_thumb_pgm_warned = 1;
+        lg("THUMB: cannot open %s\n", LOG_DIR "/thumb.pgm");
+    }
+    __atomic_store_n(&g_thumb_due, 0, __ATOMIC_RELEASE);
+}
 static void thumb_note(uint32_t idx, const char *src)
 {
     if (g_flips % THUMB_EVERY || idx >= 16u || !g_bw || !g_bh || g_pitch < g_bw || g_bw > 3840u || g_bh > 2160u) return;
@@ -7043,21 +7080,15 @@ static void thumb_note(uint32_t idx, const char *src)
     g_thumb_n++;
     lg("THUMB f=%u t=%llu luma=%u motion=%u src=%s\n", g_flips, (unsigned long long)(sceKernelGetProcessTime() / 1000ull),
        thumb_mean(g_thumb_cur), motion, src);
-    if (g_thumb_n % THUMB_PGM_EVERY == 0) {
-        FILE *f = fopen(LOG_DIR "/thumb.pgm", "wb");
-        if (f) {
-            fprintf(f, "P5\n%u %u\n255\n", THUMB_W, THUMB_H);
-            fwrite(g_thumb_cur, 1, THUMB_N, f);
-            fclose(f);
-        } else if (!g_thumb_pgm_warned) {
-            g_thumb_pgm_warned = 1;
-            lg("THUMB: cannot open %s\n", LOG_DIR "/thumb.pgm");
-        }
+    if (g_thumb_n % THUMB_PGM_EVERY == 0 && !__atomic_load_n(&g_thumb_due, __ATOMIC_ACQUIRE)) {
+        memcpy(g_thumb_out, g_thumb_cur, THUMB_N);
+        __atomic_store_n(&g_thumb_due, 1, __ATOMIC_RELEASE);
     }
     memcpy(g_thumb_prev, g_thumb_cur, THUMB_N);
     g_thumb_have_prev = 1;
 }
 #define THUMB_NOTE(idx, src) thumb_note((idx), (src))
+#define THUMB_IO() thumb_io()
 #else
 #define THUMB_NOTE(idx, src) ((void)0)
 #endif
@@ -10794,6 +10825,7 @@ static int fg_stopped(void)
 static int canvas_hdr_stop(void) { return g_canvas_mode && __atomic_load_n(&cv_stop_why, __ATOMIC_RELAXED) == 1u && g_cv_scanout_fmt == 0x88740000u; }
 static int full_state(void);   // FULL RATE: OptState.full
 static void guards_rest_io(uint64_t now);
+static void marks_io(void);
 // Option status (opt_status.h) from the settings c and the state the flip hooks copied (g_st_*) or keep anyway.
 static void opt_state_now(const fg_config_t *c, OptState *s)
 {
@@ -11693,6 +11725,14 @@ static void *io_thread(void *arg)
             if (flst_line(sceKernelGetProcessTime(), flip_dcb_max(), fl, sizeof(fl))) lg("%s\n", fl);
         }
         pro_front_tick(sceKernelGetProcessTime());   // start_mark.h: a PS4 Pro start that is not proven yet, is the game in front?
+        steady_io();
+        marks_io();
+#ifdef THUMB_IO
+        THUMB_IO();
+#endif
+#ifdef VCFG_NETPOOL
+        np_log_io();
+#endif
         guards_rest_io(sceKernelGetProcessTime());   // the guards of the late start and of the camera path, while the game is left alone or behind the PS menu
         IOP(3);
         warm_tick(sceKernelGetProcessTime());   // WARM OFF: generation runs well in this title
@@ -11990,8 +12030,10 @@ static void *io_thread(void *arg)
             uint32_t sl = __atomic_exchange_n(&g_rs_slow_us, 0u, __ATOMIC_RELAXED);
             if (sl) {
                 uint32_t k = __atomic_load_n(&g_rs_slow_kind, __ATOMIC_RELAXED);
-                lg("RAWSUB SLOW %s %.1f ms (flips=%u vo=%u)\n", k == 1u ? "gnm" : (k == 2u ? "vo" : "own"), sl / 1000.0, g_flips, g_vo_submit_flips);
+                lg("RAWSUB SLOW %s %.1f ms (told at flips=%u vo=%u)\n", k == 1u ? "gnm" : (k == 2u ? "vo" : "own"), sl / 1000.0, g_flips, g_vo_submit_flips);
             }
+            const uint32_t fms = __atomic_exchange_n(&g_sf.ms, 0u, __ATOMIC_ACQ_REL);
+            if (fms) lg("SLOW FILE: %s took %u ms at flip %u\n", g_sf.what, fms, g_sf.flip);
             if (io_now - rs_t >= 10000000ull) {
                 rs_t = io_now;
                 rawsub_t a, b, c;
@@ -14679,7 +14721,7 @@ static void camvec_note_good_fg_frame(void)   // the flip paths, next to late60_
     uint32_t n = __atomic_add_fetch(&g_camvec_fg_good, 1u, __ATOMIC_ACQ_REL);
     int one = 1;   // 2: the io thread has just taken the mark away, and writes. It comes back with the next pairs and goes here
     if (n >= LATE60_GOOD_FG_FRAMES && __atomic_compare_exchange_n(&g_camvec_strike_armed, &one, 0, 0, __ATOMIC_ACQ_REL, __ATOMIC_RELAXED)) {
-        vstrike_clear("camvec");
+        if (!MARK_LATER(MG_CAMVEC)) vstrike_clear("camvec");
         STAGE("camvec: %u good FG frames with the camera path -> removed " LOG_DIR "/camvec-%s.strike", n, g_title_id);
     }
 }
@@ -14730,6 +14772,23 @@ static int camvec_scope_now(int forced)
     return late60_scope_ok(g_is_neo > 0, g_bw, g_bh, g_fmt_supported, g_t_dfmt, lf);
 }
 /* end CAMPUB core */
+static void marks_clear(int m)
+{
+    if (m & MG_LATE60) late60_strike_clear();
+    if (m & MG_CAMVEC) vstrike_clear("camvec");
+#ifdef PRODIAG_ENABLED
+    if (m & MG_PRO) pro_try_strike_clear();
+#endif
+}
+static void marks_io(void)   // io thread. Armed again meanwhile: the file is the new one's, so it is written once more
+{
+    const int m = __atomic_exchange_n(&g_mark_gone, 0, __ATOMIC_ACQ_REL);
+    if (!m || __atomic_load_n(&g_in_crash, __ATOMIC_ACQUIRE)) return;
+    marks_clear(m);
+    if (m & MG_LATE60 && __atomic_load_n(&g_late60_strike_armed, __ATOMIC_ACQUIRE) == 1) (void)late60_strike_write();
+    if (m & MG_CAMVEC && __atomic_load_n(&g_camvec_strike_armed, __ATOMIC_ACQUIRE) == 1) (void)vstrike_write("camvec", g_camvec_leftover + 1);
+}
+static void marks_crashed(void) { marks_clear(__atomic_exchange_n(&g_mark_gone, 0, __ATOMIC_ACQ_REL)); }
 static void camvec_boot(void)   // plugin_load, after gv_camcap_load (the dev camvec file may have armed CAMPROD already)
 {
     char buf[256];
@@ -15543,6 +15602,7 @@ static void late60_flip_step(uint32_t handle, int from_vout)
         }
         __atomic_store_n(&g_late60_fg_good, 0u, __ATOMIC_RELEASE);
         __atomic_store_n(&g_late60_strike_armed, 1, __ATOMIC_RELEASE);
+        MARK_KEPT(MG_LATE60);   // one that was still to go is this one now
         STAGE("late60: armed crash guard " LOG_DIR "/late60-%s.strike before activation", g_title_id);
     }
     if (first) {
@@ -15599,7 +15659,7 @@ static void pro_cv_note_good_fg_frame(void)
     uint32_t n = __atomic_add_fetch(&g_pro_cv_good, 1u, __ATOMIC_ACQ_REL);
     if (n >= PRO_CV_GOOD_FRAMES && __atomic_exchange_n(&g_pro_try_strike_armed, 0, __ATOMIC_ACQ_REL) == 1) {
         __atomic_store_n(&g_pro_cv_cleared, 1, __ATOMIC_RELEASE);
-        pro_try_strike_clear();
+        if (!MARK_LATER(MG_PRO)) pro_try_strike_clear();
         STAGE("PROTRY: survived %u generated frames (~%u s at 30 fps) -> removed " LOG_DIR "/pro_try-%s.strike",
               n, n / 30u, g_title_id);
         lg("PROTRY: survived %u generated frames (~%u s at 30 fps) -> removed " LOG_DIR "/pro_try-%s.strike\n",
@@ -15619,7 +15679,7 @@ static void late60_note_good_fg_frame(void)
     int one = 1;
     if (n >= LATE60_GOOD_FG_FRAMES &&
         __atomic_compare_exchange_n(&g_late60_strike_armed, &one, 0, 0, __ATOMIC_ACQ_REL, __ATOMIC_RELAXED)) {
-        late60_strike_clear();
+        if (!MARK_LATER(MG_LATE60)) late60_strike_clear();
         STAGE("late60: %u good FG frames completed -> removed " LOG_DIR "/late60-%s.strike",
               n, g_title_id);
     }

@@ -80,6 +80,7 @@ static int fg_live_now(void) { return fg_live; }
 static int full; static int full_state(void) { return full; } static struct { int rest, look; } g_f60_rest;   /* FULL RATE: 1 the game is left alone, 2 looked at */
 static void lg(const char *f, ...) { (void)f; }
 #include "start_mark.h"
+#define MARK_LATER(m) 0   /* no io thread here: at once (test_flip_files.py has the other way) */
 static int g_in_crash, g_late60_leftover; static volatile int g_late60_strike_armed;   /* the late start's guard goes by the same rule: test_guard_rest.py, with the PS menu */
 static int late60_strike_write(void) { return 1; } static void late60_strike_clear(void) {}
 static char pro_front_look(SmLook *l, uint64_t now) { l->t = now; return SM_IN_FRONT; }
@@ -245,7 +246,7 @@ def part_b() -> None:
             continue
         raise SystemExit("NOT caught: " + name)
     hooks = (SRC / "debug_hooks.h").read_text(encoding="utf-8")
-    assert hooks.count("    CAMVEC_CRASHED();") == 1 and "#define CAMVEC_CRASHED() camvec_crashed()" in MAIN_C   # the crash handler asks
+    assert hooks.count("    CAMVEC_CRASHED();") == 1 and "#define CAMVEC_CRASHED() do { marks_crashed(); camvec_crashed(); } while (0)" in MAIN_C   # the crash handler asks
 
 
 C_PRE = r"""

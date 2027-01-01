@@ -98,7 +98,7 @@ def real(main: str) -> str:
     a = HOOKS.index("    if (g_late60_strike_armed && !SEARCH_HIT")
     handler = "#define SEARCH_HIT 0\n" + HOOKS[a:HOOKS.index("#ifndef PRO_END_KNOWN", a)]
     cute = "static void __attribute__((unused)) "
-    body = STUB + cut(main, "static int g_late60_leftover = 0;", "\n") + "\n"
+    body = STUB + "#define MARK_LATER(m) 0\n" + cut(main, "static int g_late60_leftover = 0;", "\n") + "\n"
     body += "".join(fn(main, h) for h in ("static char start_front(", "static char pro_front_look(", cute + "late60_strike_path(", "static int __attribute__((unused)) late60_strike_read(",
                                           "static int __attribute__((unused)) late60_strike_write(", cute + "late60_strike_clear("))
     body += cut(main, "/* CAMPUB core */", "/* end CAMPUB core */") + fn(main, "static void late60_note_good_fg_frame(void)\n{") + fn(main, "static void from60_mark(int alone)\n{")
