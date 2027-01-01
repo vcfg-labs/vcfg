@@ -460,6 +460,8 @@ D_PRELUDE = r'''
 #define VCFG_TITLE_FAMILIES 1
 #define INJECT_AFTER_FLIPS 120
 static char boot_log[16384];
+static void np_park(void) {}
+static void disk_park(void) {}
 static void STAGE(const char *f, ...)
 {
     size_t n = strlen(boot_log);

@@ -105,6 +105,7 @@ STUBS_A = r"""
 #define INJECT_AFTER_FLIPS 120
 #define LOG_DIR "/data/bb_probe"
 #define STAGE(...) ((void)0)
+#define HK(name)
 #define klog(...) ((void)0)
 #define GVL_ON 1u
 #define WORK_SZ_8 0x190000u
