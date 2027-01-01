@@ -127,7 +127,7 @@ def run(src: str) -> bool:
 
 
 BROKEN = [
-    ("the crash handler forgets it", "m", "static void marks_crashed(void) { marks_clear(__atomic_exchange_n(&g_mark_gone, 0, __ATOMIC_ACQ_REL)); }", "static void marks_crashed(void) { }"),
+    ("the crash handler forgets it", "m", "static void __attribute__((unused)) marks_crashed(void) { marks_clear(__atomic_exchange_n(&g_mark_gone, 0, __ATOMIC_ACQ_REL)); }", "static void __attribute__((unused)) marks_crashed(void) { }"),
     ("a guard armed meanwhile loses its file", "m", "== 1) (void)late60_strike_write();", "== 9) (void)late60_strike_write();"),
     ("on the flip thread after all", "m", "(g_lg_async && !g_steady_here && ", "(0 && "),
     ("the io thread puts it off as well", "m", "        g_steady_here = 1;\n", ""),

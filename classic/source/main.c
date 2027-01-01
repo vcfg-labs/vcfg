@@ -1181,7 +1181,7 @@ static int g_late60_30_wins __attribute__((unused)) = 0;
 // The generated frames have proven a start: its guard's file goes. The io thread takes it away, for the flip thread that has counted them stood behind the
 // game's loading (CUSA10213 in play: 7.9 s for this one unlink). The crash handler does what is still to do (marks_crashed)
 enum { MG_LATE60 = 1, MG_CAMVEC = 2, MG_PRO = 4 };
-static volatile int g_mark_gone;
+static volatile int g_mark_gone __attribute__((unused));
 #define MARK_LATER(m) (g_lg_async && (__atomic_fetch_or(&g_mark_gone, (m), __ATOMIC_ACQ_REL), 1))
 #define MARK_KEPT(m) ((void)__atomic_and_fetch(&g_mark_gone, ~(m), __ATOMIC_ACQ_REL))
 static volatile int g_late60_strike_armed __attribute__((unused)) = 0;
@@ -1518,6 +1518,7 @@ static void xl_crashed(void) __attribute__((unused));
 static int xl_trying(void) __attribute__((unused));
 #define XL_TRYING xl_trying()
 static void camvec_crashed(void) __attribute__((unused));      // the camera path's guard, taken away while the game is left alone
+static void __attribute__((unused)) marks_crashed(void);
 #define CAMVEC_CRASHED() do { marks_crashed(); camvec_crashed(); } while (0)
 static volatile int g_search_hit __attribute__((unused)) = 0;   // search_mark.h: the search for vectors answers for this crash
 #define SEARCH_HIT g_search_hit
@@ -14788,7 +14789,7 @@ static void marks_io(void)   // io thread. Armed again meanwhile: the file is th
     if (m & MG_LATE60 && __atomic_load_n(&g_late60_strike_armed, __ATOMIC_ACQUIRE) == 1) (void)late60_strike_write();
     if (m & MG_CAMVEC && __atomic_load_n(&g_camvec_strike_armed, __ATOMIC_ACQUIRE) == 1) (void)vstrike_write("camvec", g_camvec_leftover + 1);
 }
-static void marks_crashed(void) { marks_clear(__atomic_exchange_n(&g_mark_gone, 0, __ATOMIC_ACQ_REL)); }
+static void __attribute__((unused)) marks_crashed(void) { marks_clear(__atomic_exchange_n(&g_mark_gone, 0, __ATOMIC_ACQ_REL)); }
 static void camvec_boot(void)   // plugin_load, after gv_camcap_load (the dev camvec file may have armed CAMPROD already)
 {
     char buf[256];
