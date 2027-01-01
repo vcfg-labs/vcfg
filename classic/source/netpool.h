@@ -785,11 +785,28 @@ static void np_rearm(void)
     __atomic_store_n(&g_np.decided, 0, __ATOMIC_RELEASE);   // the canvas decision runs again, with the new pool
     __atomic_store_n(&g_np_started, 0, __ATOMIC_RELEASE);
 }
+// The thread is made in plugin_load and waits: made in the game's first flip, it came behind the memory the game maps then, and the flip stood for 5.1 to
+// 5.9 s (CUSA10213, every start). 0 = not made, 1 = it waits, 2 = it runs, 3 = it is not needed
+static volatile int g_np_parked;
+static void *np_parked_thread(void *arg)
+{
+    while (__atomic_load_n(&g_np_parked, __ATOMIC_ACQUIRE) == 1) sceKernelUsleep(20000);
+    return __atomic_load_n(&g_np_parked, __ATOMIC_ACQUIRE) == 2 ? g_np_thread_fn(arg) : NULL;
+}
+static void np_park(void)   // plugin_load, behind np_install
+{
+    if (!g_np.on || g_np_parked) return;
+    g_np_parked = 1;
+    OrbisPthread th;
+    if (scePthreadCreate(&th, NULL, np_parked_thread, NULL, "bb_np") != 0) g_np_parked = 0;
+}
 static void np_start(void)
 {
     if (!g_np.on || __atomic_exchange_n(&g_np_started, 1, __ATOMIC_ACQ_REL)) return;
     if (!g_canvas_mode) {
         g_np.on = 0;
+        int parked = 1;
+        __atomic_compare_exchange_n(&g_np_parked, &parked, 3, 0, __ATOMIC_ACQ_REL, __ATOMIC_RELAXED);
         lg("netpool: listed, but this launch is not a canvas launch: the pool is not requested\n");
         return;
     }
@@ -809,6 +826,8 @@ static void np_start(void)
                 "within %u s, the frame-120 set-up waits at most %u s for it", g_title_id,
                 g_np.forced ? " (classic by default, canvas because of the pool)" : "", PH_D_PORT,
                 (unsigned)(NP_READY_US / 1000000u), (unsigned)(NP_HOLD_US / 1000000u));
+    int parked = 1;
+    if (__atomic_compare_exchange_n(&g_np_parked, &parked, 2, 0, __ATOMIC_ACQ_REL, __ATOMIC_RELAXED)) return;
     OrbisPthread th;
     int r = scePthreadCreate(&th, NULL, g_np_thread_fn, NULL, "bb_np");
     if (r != 0) {

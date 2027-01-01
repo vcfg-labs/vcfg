@@ -466,11 +466,25 @@ static void rs_note(rawsub_t *r, uint32_t kind, uint64_t dt)
     uint32_t us = rawsub_note(r, dt, rs_freq());
     if (us >= RS_SLOW_US) { __atomic_store_n(&g_rs_slow_kind, kind, __ATOMIC_RELAXED); __atomic_store_n(&g_rs_slow_us, us, __ATOMIC_RELAXED); }
 }
+// Which step of the flip hook was it that took half a second or more? HK(name) ends the one before and begins this one; the raw calls do not count. The io
+// thread tells the longest (SLOW STEP). Two hooks at once may mix their steps: it is a hint for the next look, nothing goes by it
+static struct { const char *volatile name; volatile uint64_t t; const char *volatile slow; volatile uint32_t ms, flip; } g_hk;
+static void hk_step(const char *name, uint32_t flip)
+{
+    const uint64_t now = sceKernelGetProcessTimeCounter();
+    const char *was = g_hk.name;
+    if (was && now > g_hk.t) {
+        const uint64_t ms = (now - g_hk.t) * 1000ull / rs_freq();
+        if (ms >= 500u && ms > __atomic_load_n(&g_hk.ms, __ATOMIC_RELAXED)) { g_hk.slow = was; g_hk.flip = flip; __atomic_store_n(&g_hk.ms, (uint32_t)ms, __ATOMIC_RELEASE); }
+    }
+    g_hk.name = name; g_hk.t = now;
+}
 static void rs_raw_end(rawsub_t *r, uint32_t kind, uint64_t t0)
 {
     uint64_t dt = sceKernelGetProcessTimeCounter() - t0;
     g_raw_enter_t = 0;
     __atomic_fetch_add(&g_raw_acc_t, dt, __ATOMIC_RELAXED);
+    g_hk.t += dt;
     rs_note(r, kind, dt);
 }
 // Own hook time: declared first in a hook; the cleanup runs on every return. Hook total minus the raw calls inside it.
@@ -478,16 +492,18 @@ typedef struct { uint64_t t0, acc0; int on; } rs_hook_t;
 static rs_hook_t rs_hook_begin(int on)
 {
     rs_hook_t h = { 0u, 0u, on };
-    if (on) { h.t0 = sceKernelGetProcessTimeCounter(); h.acc0 = __atomic_load_n(&g_raw_acc_t, __ATOMIC_RELAXED); g_hook_enter_t = h.t0; }
+    if (on) { h.t0 = sceKernelGetProcessTimeCounter(); h.acc0 = __atomic_load_n(&g_raw_acc_t, __ATOMIC_RELAXED); g_hook_enter_t = h.t0; hk_step("entry", 0); }
     return h;
 }
 static void rs_hook_end(rs_hook_t *h)
 {
     if (!h->on) return;
     g_hook_enter_t = 0;
+    hk_step(NULL, g_flips + g_vo_submit_flips);
     uint64_t tot = sceKernelGetProcessTimeCounter() - h->t0, raw = __atomic_load_n(&g_raw_acc_t, __ATOMIC_RELAXED) - h->acc0;
     rs_note(&g_rs_own, 3u, tot > raw ? tot - raw : 0u);
 }
+#define HK(name) hk_step((name), g_flips + g_vo_submit_flips)
 #define RS_HOOK_SCOPE(on) rs_hook_t rs_h __attribute__((cleanup(rs_hook_end))) = rs_hook_begin(on)
 // 1: a generated frame is the last picture in the queue, the flip of the game's frame behind it was refused (owe_flip). It stays on the screen
 // until another flip comes, and a new pair's GPU work would wait for its buffer: for ever. So no pair before a frame of the game is in.
@@ -12033,6 +12049,8 @@ static void *io_thread(void *arg)
                 uint32_t k = __atomic_load_n(&g_rs_slow_kind, __ATOMIC_RELAXED);
                 lg("RAWSUB SLOW %s %.1f ms (told at flips=%u vo=%u)\n", k == 1u ? "gnm" : (k == 2u ? "vo" : "own"), sl / 1000.0, g_flips, g_vo_submit_flips);
             }
+            const uint32_t sms = __atomic_exchange_n(&g_hk.ms, 0u, __ATOMIC_ACQ_REL);
+            if (sms) lg("SLOW STEP: %s took %u ms at flip %u\n", g_hk.slow, sms, g_hk.flip);
             const uint32_t fms = __atomic_exchange_n(&g_sf.ms, 0u, __ATOMIC_ACQ_REL);
             if (fms) lg("SLOW FILE: %s took %u ms at flip %u\n", g_sf.what, fms, g_sf.flip);
             if (io_now - rs_t >= 10000000ull) {
@@ -15432,6 +15450,7 @@ static void fa_flip(int64_t arg, uint32_t index, uint32_t flips)
 static void vout_fg_ctx_init(uint32_t handle, int from_vout)
 {
     if (g_late60_flag) __atomic_add_fetch(&g_late60_in_own, 1, __ATOMIC_ACQ_REL);
+    HK("frame 120: config files");
     g_inject_on = read_mode_raw();
     FILE *tf = fopen(LOG_DIR "/inject", "r");
     if (tf) {
@@ -15448,6 +15467,7 @@ static void vout_fg_ctx_init(uint32_t handle, int from_vout)
     if (!g_late60_active && g_dbg_hooks) { crash_load_modules(); crash_handlers_install(); }
     cfg_reload_from_disk(1);
     char safe_reason[sizeof(g_inert_reason)];
+    HK("frame 120: crash report and marks");
     int crash_rot = crash_rotate_stale();
     if (crash_rot < 0) lg("crash rotate failed: ret 0x%x\n", (unsigned)crash_rot);
     if (!g_late60_active && g_safe_early) {
@@ -15466,6 +15486,7 @@ static void vout_fg_ctx_init(uint32_t handle, int from_vout)
 #ifdef VCFG_CRASH_FACTS
     cf_start(from_vout ? g_vo_submit_flips : g_flips, 0);
 #endif
+    HK("frame 120: activation");
     if (g_is_neo > 0) classic_memo_res_check();
     if (g_ngame < 2 && g_game_idx_hi >= 2 && g_game_idx_hi <= 8) g_ngame = g_game_idx_hi;
     if (g_safe && g_safe_never) { g_safe_done = 1; snprintf(g_inert_reason, sizeof(g_inert_reason), "INERT: SAFE GIVEN UP"); }
@@ -15500,6 +15521,7 @@ static void vout_fg_ctx_init(uint32_t handle, int from_vout)
         if (g_late60_flag) __atomic_sub_fetch(&g_late60_in_own, 1, __ATOMIC_ACQ_REL);
         return;
     }
+    HK("frame 120: behind it");
     memcpy(safe_reason, g_inert_reason, sizeof(safe_reason));
     if (g_safe && !g_safe_active) g_inject_on = 0;   // unverified title that was refused: observe only
     if (!g_fmt_supported) snprintf(g_inert_reason, sizeof(g_inert_reason), "INERT: HDR/FMT 0x%x", g_attr.format);
@@ -15830,7 +15852,9 @@ static int32_t flip_inner_ex(int has_wl, uint32_t workload, uint32_t count, void
     THUMB_NOTE(index, "game");   // dev builds: frame thumbnail every 60 flips
     if (g_flips == 1) {
 #ifdef VCFG_NETPOOL
+        HK("pool thread");
         NP_CALL(np_start());   // netpool service thread, once (off unless /data/bb_probe/netpool lists the title)
+        HK("first lines");
 #endif
         lg("first SubmitAndFlip%s: count=%u flipMode=%u title=%s\n", has_wl ? "ForWorkload" : "", count, flipMode, g_title_id);
         lg("CLASSIC_BUILD version=%s test=%d target=%d two_buffer=%d status_hook=%d\n", VCFG_TRACE_VERSION, VCFG_2BUF_TEST, tb_title(),
@@ -15857,7 +15881,9 @@ static int32_t flip_inner_ex(int has_wl, uint32_t workload, uint32_t count, void
         if (us < 1000000) { g_cpu_n++; g_cpu_sum_us += (uint32_t)us; if (us > g_cpu_max_us) g_cpu_max_us = (uint32_t)us;
                             g_cpu_ema_us = g_cpu_ema_us ? (g_cpu_ema_us * 7u + (uint32_t)us) / 8u : (uint32_t)us; }
     }
+    HK("tick");
     tick(g_flips, handle, index, flipMode);
+    HK("set-up");
     if (g_flips == 300) mid1080_probe((int32_t)handle);   // diagnostic: /data/bb_probe/mid1080_probe, runs once until mid1080_probe.armed is deleted
     if (g_flips > INJECT_AFTER_FLIPS) og2_tick((int32_t)handle);   // one display group: a temporary group still to drop
     ml_flip((int32_t)handle);   // mids_live.h: buffers for x3 / x4 join between two pairs
@@ -15886,6 +15912,7 @@ static int32_t flip_inner_ex(int has_wl, uint32_t workload, uint32_t count, void
     if (__atomic_load_n(&g_late60_req, __ATOMIC_ACQUIRE) || __atomic_load_n(&g_late60_active, __ATOMIC_ACQUIRE))
         late60_flip_step(handle, 0);
 
+    HK("frames");
     int hib_skip = 0;
     if (on_sub_hibernation_gate(g_flips)) {
         fgs_note(FGW_HIBERNATION);
@@ -20295,6 +20322,9 @@ s32 attr_public __attribute__((force_align_arg_pointer)) plugin_load(s32 argc, c
                 }
             }
         }
+#ifdef VCFG_NETPOOL
+        if (g_canvas_mode) np_park();   // the first flip only lets the thread go
+#endif
         if (m == 8 && !g_bench_enabled && !g_canvas_mode)
             STAGE("canvas: title %s stays on classic frame generation (2.36 path: %s)", g_title_id,
                   fp == FGP_CLASSIC ? "the launcher's FG path CLASSIC 2.36" :
