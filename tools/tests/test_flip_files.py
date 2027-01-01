@@ -64,6 +64,7 @@ static void part_a(void)
     marks_io(); OK(!l60_file && !cam_file && !pro_file && files == 3 && !g_mark_gone); marks_io(); OK(files == 3);
     fresh(); OK(MARK_LATER(MG_CAMVEC)); marks_crashed(); OK(!cam_file && l60_file && files == 1); marks_io(); OK(files == 1);   /* a crash in between */
     fresh(); OK(MARK_LATER(MG_LATE60)); late60_strike_write(); g_late60_strike_armed = 1; MARK_KEPT(MG_LATE60); marks_io(); OK(l60_file && files == 1);   /* armed again first */
+    fresh(); g_in_crash = 1; OK(MARK_LATER(MG_LATE60)); marks_io(); OK(l60_file && g_mark_gone); marks_crashed(); OK(!l60_file); g_in_crash = 0;   /* a crash just before: its handler still has the bit */
     fresh(); g_late60_strike_armed = 0; OK(MARK_LATER(MG_LATE60)); g_late60_strike_armed = 1; marks_io(); OK(l60_file && !strcmp(order, "l60- l60+ "));       /* .. and while it is taken away */
     fresh(); g_camvec_strike_armed = 1; OK(MARK_LATER(MG_CAMVEC)); marks_io(); OK(cam_file == 1); g_late60_strike_armed = g_camvec_strike_armed = 0;
     fresh(); g_in_crash = 1; OK(MARK_LATER(MG_PRO)); marks_io(); OK(pro_file && !files); g_in_crash = 0;
@@ -80,7 +81,7 @@ static void part_b(void)
     order[0] = 0; files = 0; g_lg_async = 1; g_adapt_early_crashes = 1;
     for (uint32_t n = 1; n < 2000; n++) { oom_adapt_flip(n); OK(!files); }
     steady_io(); OK(!strcmp(order, "offer done expire unlink steady ")); steady_io(); OK(files == 5);
-    order[0] = 0; oom_adapt_flip(720); OK(files == 5); steady_io(); OK(!strcmp(order, "expire unlink steady "));   /* the other counter */
+    order[0] = 0; oom_adapt_flip(720); OK(files == 5); steady_io(); OK(files == 5);   /* the other counter: nothing twice, and never on the flip thread */
     order[0] = 0; g_lg_async = 0; oom_adapt_flip(720); OK(!strcmp(order, "expire unlink steady "));
 }
 """
@@ -115,11 +116,18 @@ static int d_open, d_read, d_unl, d_mods; static void crash_load_modules(void) {
 __GATE__
 static void part_e(void)
 {
-    OK(!gate_busy()); made = -1; gate_park(); OK(g_gate == GATE_NONE && !gate_busy());       /* no thread: as it always has been */
-    made = 0; gate_park(); OK(g_gate == GATE_PARKED); gate_park(); gate_ask(); OK(g_gate == GATE_ASKED && gate_busy());
-    now_us += GATE_WAIT_US - 1u; OK(gate_busy()); now_us += 1u; OK(!gate_busy());             /* never longer */
-    g_gate = GATE_PARKED; OK(gate_busy() && g_gate == GATE_ASKED); thr(NULL); OK(d_open == 2 && d_read == 1 && d_unl == 1 && d_mods == 1 && gate_done() && g_gate == GATE_FREE && !gate_busy()); gate_ask(); OK(!gate_busy());
+    OK(!gate_busy(120)); made = -1; gate_park(); OK(g_gate == GATE_NONE && !gate_busy(120));       /* no thread: as it always has been */
+    made = 0; gate_park(); OK(g_gate == GATE_PARKED); gate_park(); gate_ask(); OK(g_gate == GATE_ASKED && gate_busy(120));
+    now_us += GATE_WAIT_US - 1u; OK(gate_busy(120)); now_us += 1u; OK(!gate_busy(120));             /* never longer */
+    g_gate = GATE_PARKED; OK(gate_busy(120) && g_gate == GATE_ASKED); thr(NULL); OK(d_open == 2 && d_read == 1 && d_unl == 1 && d_mods == 1 && gate_done() && g_gate == GATE_FREE && !gate_busy(120)); gate_ask(); OK(!gate_busy(120));
     OK(GATE_ASK_AT < INJECT_AFTER_FLIPS);
+    /* the frames behind a late set-up are counted from it: 720 comes once, 600 flips later, and nothing of 120 .. 719 before */
+    g_gate_late = 0; OK(gate_flips(119) == 119 && gate_flips(720) == 720); g_gate = GATE_PARKED; now_us += 1000000u; int at = 0, n720 = 0;
+    for (uint32_t n = 1; n <= 2000; n++) {
+        const uint32_t g = gate_flips(n); OK(n >= 1000 || g <= INJECT_AFTER_FLIPS); if (g == 720) { n720++; at = (int)n; }
+        if (n >= 120 && n < 1000) OK(gate_busy(n)); if (n == 1000) { g_gate = GATE_FREE; OK(!gate_busy(n)); }
+    }
+    OK(n720 == 1 && at == 1600); g_gate_late = 0;
 }
 int main(void) { part_a(); part_b(); part_c(); part_d(); part_e(); puts("ok"); return 0; }
 """
@@ -130,7 +138,8 @@ def source(main: str, np: str) -> str:
     marks = between(main, "static void marks_clear(int m)\n", "static void camvec_boot(void)")
     steady = between(main, "static volatile int g_steady_due", "#if defined(VCFG_DEV_REMOTE) && VCFG_DEV_REMOTE\n    if (g_oom_adapt_test") + "}\n" + fn(main, "static void steady_io(void)")
     log = between(np, "static uint32_t g_np_lines = 0;", "static void np_logf(")
-    return PRE + SLOW + A + macros + marks + A_MAIN + B + steady + B_MAIN + "#define NP_LINES_MAX 6000u\n" + C + log + C_MAIN.replace("__GATE__", GATE)
+    gate = between(main, "static volatile uint32_t g_gate_late;", "static int save_adapt_ini(void)")
+    return PRE + gate + SLOW + A + macros + marks + A_MAIN + B + steady + B_MAIN + "#define NP_LINES_MAX 6000u\n" + C + log + C_MAIN.replace("__GATE__", GATE)
 
 
 def run(src: str) -> bool:
@@ -145,8 +154,8 @@ def run(src: str) -> bool:
 BROKEN = [
     ("the crash handler forgets it", "m", "static void __attribute__((unused)) marks_crashed(void) { marks_clear(__atomic_exchange_n(&g_mark_gone, 0, __ATOMIC_ACQ_REL)); }", "static void __attribute__((unused)) marks_crashed(void) { }"),
     ("a guard armed meanwhile loses its file", "m", "== 1) (void)late60_strike_write();", "== 9) (void)late60_strike_write();"),
-    ("on the flip thread after all", "m", "(g_lg_async && !g_steady_here && ", "(0 && "),
-    ("the io thread puts it off as well", "m", "        g_steady_here = 1;\n", ""),
+    ("on the flip thread after all", "m", "    if (!g_lg_async) return 0;\n    __atomic_compare", "    return 0;\n    __atomic_compare"),
+    ("the io thread puts it off as well", "m", "    if (n == STEADY_IO) n = INJECT_AFTER_FLIPS + 600;\n", ""),
     ("every pass makes the file new", "n", "made ? 0x209 : 0x601", "0x601"),
     ("lost lines are not told", "n", "if (lost) {", "if (0) {"),
 ]
@@ -159,8 +168,8 @@ def main() -> None:
         assert t.count(a) == 1, name
         assert not run(source(t.replace(a, b), NP) if where == "m" else source(MAIN, t.replace(a, b))), "NOT caught: " + name
     # both flip hooks ask, and both set-ups wait
-    assert MAIN.count("== GATE_ASK_AT) gate_ask();") == 2 and MAIN.count("gate_busy()") == 2 and MAIN.count("        gate_park();") == 1
-    assert "const int busy = gate_busy();" in MAIN and "g_np_deferred = (NP_HOLD() && !np_loader_gone()) || busy;" in MAIN
+    assert MAIN.count("== GATE_ASK_AT) gate_ask();") == 2 and MAIN.count("gate_busy(") == 2 and MAIN.count("        gate_park();") == 1
+    assert "const int busy = gate_busy(g_flips);" in MAIN and "g_np_deferred = (NP_HOLD() && !np_loader_gone()) || busy;" in MAIN
     io = fn(MAIN, "static void *io_thread(void *arg)")
     assert io.index("steady_io();") < io.index("marks_io();") < io.index("np_log_io();") < io.index("guards_rest_io(")
     assert "#define CAMVEC_CRASHED() do { marks_crashed(); camvec_crashed(); } while (0)" in MAIN

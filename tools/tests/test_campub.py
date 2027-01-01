@@ -80,6 +80,7 @@ static int fg_live_now(void) { return fg_live; }
 static int full; static int full_state(void) { return full; } static struct { int rest, look; } g_f60_rest;   /* FULL RATE: 1 the game is left alone, 2 looked at */
 static void lg(const char *f, ...) { (void)f; }
 #include "start_mark.h"
+#define MARK_KEPT(m)
 #define MARK_LATER(m) 0   /* no io thread here: at once (test_flip_files.py has the other way) */
 static int g_in_crash, g_late60_leftover; static volatile int g_late60_strike_armed;   /* the late start's guard goes by the same rule: test_guard_rest.py, with the PS menu */
 static int late60_strike_write(void) { return 1; } static void late60_strike_clear(void) {}

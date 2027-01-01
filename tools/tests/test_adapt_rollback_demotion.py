@@ -91,6 +91,7 @@ HARNESS = r"""
 #include "menu_combo.h"
 #include "title_families.h"
 #define LOG_DIR "/data/bb_probe"
+#define gate_flips(n) (n)   /* the set-up was not late: test_flip_files.py */
 #define INJECT_AFTER_FLIPS 120
 #define ASSERT(c) do { if (!(c)) { printf("ASSERT FAILED line %d: %s\nadapt=[%s]\n", __LINE__, #c, vfs_adapt); exit(1); } } while (0)
 __STRUCT__
@@ -597,6 +598,7 @@ STALE_HARNESS = r"""
 #include <stdio.h>
 #include <string.h>
 #define LOG_DIR "/data/bb_probe"
+#define gate_flips(n) (n)   /* the set-up was not late: test_flip_files.py */
 typedef struct { int64_t tv_sec; int64_t tv_nsec; } ts_t;
 typedef struct { ts_t st_mtim; } Ps4Stat;
 static char g_title_id[16] = "CUSA02299";

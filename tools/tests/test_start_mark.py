@@ -45,6 +45,7 @@ PRE = r"""
 #include <stdlib.h>
 #include <string.h>
 #define LOG_DIR "/d"
+#define MARK_KEPT(m)
 #define VCFG_DEV_REMOTE 0
 typedef struct { char path[96], data[256]; long n; int used; } F;
 static F g_fs[8];

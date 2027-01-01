@@ -543,12 +543,14 @@ static CrashModEntry g_crash_mods[256];
 static int g_crash_nmods = 0;
 
 static volatile int g_other_fg;
+static volatile int g_crash_mods_busy;   // the gate's thread reads the list while the crash handler may want it: the second one takes what is there
 static void crash_load_modules(void)
 {
+    if (__atomic_exchange_n(&g_crash_mods_busy, 1, __ATOMIC_ACQ_REL)) return;
     static OrbisKernelModule list[256];
     static OrbisKernelModuleInfo mi;
     size_t actual = 0;
-    if (sceKernelGetModuleList(list, 256, &actual) != 0 || actual == 0) return;
+    if (sceKernelGetModuleList(list, 256, &actual) != 0 || actual == 0) { __atomic_store_n(&g_crash_mods_busy, 0, __ATOMIC_RELEASE); return; }
     g_crash_nmods = 0;
     for (size_t i = 0; i < actual && i < 256; i++) {
         memset(&mi, 0, sizeof(mi));
@@ -569,6 +571,7 @@ static void crash_load_modules(void)
         g_other_fg = 1;   // and the io thread says it on the screen, once
         STAGE("OTHER PLUGIN: %s is loaded in this game too, it changes the same frames and takes DirectMemory", g_crash_mods[i].name);
     }
+    __atomic_store_n(&g_crash_mods_busy, 0, __ATOMIC_RELEASE);
 }
 
 static int is_third_party_prx_name(const char *name)

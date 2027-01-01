@@ -38,9 +38,11 @@ static void gate_ask(void)
     __atomic_store_n(&g_gate_t, sceKernelGetProcessTime(), __ATOMIC_RELEASE);
     __atomic_compare_exchange_n(&g_gate, &was, GATE_ASKED, 0, __ATOMIC_ACQ_REL, __ATOMIC_RELAXED);
 }
-static int gate_busy(void)   // 1 = the set-up waits
+static int gate_busy(uint32_t n)   // 1 = the set-up waits; n: the counter that has come to it
 {
     gate_ask();
-    return __atomic_load_n(&g_gate, __ATOMIC_ACQUIRE) == GATE_ASKED && sceKernelGetProcessTime() - __atomic_load_n(&g_gate_t, __ATOMIC_ACQUIRE) < GATE_WAIT_US;
+    const int busy = __atomic_load_n(&g_gate, __ATOMIC_ACQUIRE) == GATE_ASKED && sceKernelGetProcessTime() - __atomic_load_n(&g_gate_t, __ATOMIC_ACQUIRE) < GATE_WAIT_US;
+    if (busy && n >= INJECT_AFTER_FLIPS) g_gate_late = n + 1u - INJECT_AFTER_FLIPS;   // gate_flips: the frames behind the set-up
+    return busy;
 }
 static int gate_done(void) { return __atomic_load_n(&g_gate, __ATOMIC_ACQUIRE) == GATE_FREE; }

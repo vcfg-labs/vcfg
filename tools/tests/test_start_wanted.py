@@ -45,6 +45,7 @@ static const char *g_title_id = "TITLE00001"; static uint32_t g_flips = 300, g_v
 static uint64_t g_now = 5000000, g_pad_read_t, g_pad_read_first;
 static uint64_t sceKernelGetProcessTime(void) { return g_now; }
 #define PRODIAG_ENABLED 1
+#define MARK_KEPT(m)
 static volatile int g_pro_try_strike_armed, g_pro_try_tripped, g_late60_strike_armed, g_camvec_strike_armed;
 static int g_pro_quiet, g_late60_leftover, g_camvec_leftover, g_ladder_wrote_memo, g_bx_armed;
 static const char *g_pro_strike_kind = "pro_try";

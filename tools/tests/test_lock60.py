@@ -516,6 +516,7 @@ def reload(name: str, main_c: str) -> list:
 static int g_inject_on, g_bench_enabled, saves, reads;
 static uint32_t g_last_disk_hash;
 static void save_adapt_ini(void) { saves++; }
+static void steady_io(void) {}
 static void cfg_reload_from_disk(int force) { reads += force ? 100 : 1; }
 int main(void)
 {
