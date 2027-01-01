@@ -106,6 +106,7 @@ STUBS_A = r"""
 #define LOG_DIR "/data/bb_probe"
 #define STAGE(...) ((void)0)
 #define HK(name)
+#define gate_done() 0
 #define klog(...) ((void)0)
 #define GVL_ON 1u
 #define WORK_SZ_8 0x190000u
