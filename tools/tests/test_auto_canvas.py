@@ -586,7 +586,7 @@ static void stage_nop(const char *fmt, ...) {{ (void)fmt; }}
 #define HK(name)
 static int g_lg_async;
 static void np_park(void) {{}}
-static void disk_park(void) {{}}
+static void gate_park(void) {{}}
 #define klog(...) stage_nop(__VA_ARGS__)
 static void api_ring_push(const char *fmt, ...) {{ (void)fmt; }}
 

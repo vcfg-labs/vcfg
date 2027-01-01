@@ -7,6 +7,7 @@ A. marks of the crash guards: with the io thread running the 600th good frame to
 B. INJECT_AFTER_FLIPS + 600: no file on the flip thread, everything once on the io thread, in the same order, for both flip counters; without an io thread at once.
 C. the pool's log: no file call in np_ps4_log; the io thread writes all lines in order, the first time into a new file; lines without room are counted.
 D. slow_file.h: under 0.5 s nothing, the worst one is kept until it is told.
+E. setup_gate.h: no answer = the set-up waits, 30 s at most; an answer or no thread = it runs at once; the thread asks with a read, a create, an unlink and the list of modules.
 Broken copies fail."""
 import pathlib
 import re
@@ -19,6 +20,7 @@ ROOT = pathlib.Path(__file__).resolve().parents[2]
 SRC = ROOT / "classic" / "source"
 MAIN = (SRC / "main.c").read_text(encoding="utf-8")
 NP = (SRC / "netpool.h").read_text(encoding="utf-8")
+GATE = (SRC / "setup_gate.h").read_text(encoding="utf-8").replace("#pragma once\n", "")
 SLOW = (SRC / "slow_file.h").read_text(encoding="utf-8").replace("#pragma once\n", "")
 
 
@@ -105,7 +107,21 @@ static void part_d(void)
     SLOW_FILE("b", now_us += 2000000u); OK(g_sf.ms == 2000u && !strcmp(g_sf.what, "b")); SLOW_FILE("c", now_us += 900000u); OK(!strcmp(g_sf.what, "b"));
     SLOW_FILE("d", now_us += 7900000u); OK(g_sf.ms == 7900u && !strcmp(g_sf.what, "d"));
 }
-int main(void) { part_a(); part_b(); part_c(); part_d(); puts("ok"); return 0; }
+static int made; static void *(*thr)(void *); typedef int OrbisPthread;
+static int scePthreadCreate(OrbisPthread *t, const void *a, void *(*f)(void *), void *x, const char *n) { thr = f; return made; }
+static int d_open, d_read, d_unl, d_mods; static void crash_load_modules(void) { d_mods++; } static long sceKernelRead(int fd, void *b, size_t n) { d_read++; return 1; }
+#define sceKernelOpen(p, f, m) (d_open++, now_us += 2100000u, 5)
+#define sceKernelUnlink(p) (d_unl += !strcmp(p, "/d/gate.tmp"))
+__GATE__
+static void part_e(void)
+{
+    OK(!gate_busy()); made = -1; gate_park(); OK(g_gate == GATE_NONE && !gate_busy());       /* no thread: as it always has been */
+    made = 0; gate_park(); OK(g_gate == GATE_PARKED); gate_park(); gate_ask(); OK(g_gate == GATE_ASKED && gate_busy());
+    now_us += GATE_WAIT_US - 1u; OK(gate_busy()); now_us += 1u; OK(!gate_busy());             /* never longer */
+    g_gate = GATE_PARKED; OK(gate_busy() && g_gate == GATE_ASKED); thr(NULL); OK(d_open == 2 && d_read == 1 && d_unl == 1 && d_mods == 1 && gate_done() && g_gate == GATE_FREE && !gate_busy()); gate_ask(); OK(!gate_busy());
+    OK(GATE_ASK_AT < INJECT_AFTER_FLIPS);
+}
+int main(void) { part_a(); part_b(); part_c(); part_d(); part_e(); puts("ok"); return 0; }
 """
 
 
@@ -114,7 +130,7 @@ def source(main: str, np: str) -> str:
     marks = between(main, "static void marks_clear(int m)\n", "static void camvec_boot(void)")
     steady = between(main, "static volatile int g_steady_due", "#if defined(VCFG_DEV_REMOTE) && VCFG_DEV_REMOTE\n    if (g_oom_adapt_test") + "}\n" + fn(main, "static void steady_io(void)")
     log = between(np, "static uint32_t g_np_lines = 0;", "static void np_logf(")
-    return PRE + SLOW + A + macros + marks + A_MAIN + B + steady + B_MAIN + "#define NP_LINES_MAX 6000u\n" + C + log + C_MAIN
+    return PRE + SLOW + A + macros + marks + A_MAIN + B + steady + B_MAIN + "#define NP_LINES_MAX 6000u\n" + C + log + C_MAIN.replace("__GATE__", GATE)
 
 
 def run(src: str) -> bool:
@@ -142,6 +158,9 @@ def main() -> None:
         t = MAIN if where == "m" else NP
         assert t.count(a) == 1, name
         assert not run(source(t.replace(a, b), NP) if where == "m" else source(MAIN, t.replace(a, b))), "NOT caught: " + name
+    # both flip hooks ask, and both set-ups wait
+    assert MAIN.count("== GATE_ASK_AT) gate_ask();") == 2 and MAIN.count("gate_busy()") == 2 and MAIN.count("        gate_park();") == 1
+    assert "const int busy = gate_busy();" in MAIN and "g_np_deferred = (NP_HOLD() && !np_loader_gone()) || busy;" in MAIN
     io = fn(MAIN, "static void *io_thread(void *arg)")
     assert io.index("steady_io();") < io.index("marks_io();") < io.index("np_log_io();") < io.index("guards_rest_io(")
     assert "#define CAMVEC_CRASHED() do { marks_crashed(); camvec_crashed(); } while (0)" in MAIN

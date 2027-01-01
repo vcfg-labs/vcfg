@@ -1,0 +1,46 @@
+#pragma once
+// Is the console free for the set-up of frame 120? While a game loads its libraries, the system's linker lock is taken: our look at the list of modules waits for
+// it, and so does every thread we make. In CUSA10213 that is 4 to 6 s in every start, on the game's flip thread, so the picture stood still; our files can wait
+// behind the game's loading in the same way. A thread of its own makes these calls first, a few flips earlier; the set-up waits for its answer and the game goes
+// on without us meanwhile. At most GATE_WAIT_US, then the set-up runs as it always has.
+#define GATE_WAIT_US 30000000u
+#define GATE_ASK_AT (INJECT_AFTER_FLIPS - 4u)   // just before: an older answer says nothing about now
+enum { GATE_NONE, GATE_PARKED, GATE_ASKED, GATE_FREE };
+static volatile int g_gate;
+static volatile uint64_t g_gate_t;
+static void *gate_thread(void *arg)
+{
+    (void)arg;
+    while (__atomic_load_n(&g_gate, __ATOMIC_ACQUIRE) == GATE_PARKED) sceKernelUsleep(10000);
+    const uint64_t t = sceKernelGetProcessTime();
+    char c[64];
+    int fd = sceKernelOpen(LOG_DIR "/config.ini", 0, 0);
+    if (fd >= 0) { (void)sceKernelRead(fd, c, sizeof(c)); sceKernelClose(fd); }
+    fd = sceKernelOpen(LOG_DIR "/gate.tmp", 0x601, 0666);
+    if (fd >= 0) { (void)sceKernelWrite(fd, "1", 1); sceKernelClose(fd); sceKernelUnlink(LOG_DIR "/gate.tmp"); }
+    crash_load_modules();   // the set-up would do it, and need not any more (gate_done)
+    const uint32_t ms = (uint32_t)((sceKernelGetProcessTime() - t) / 1000u);
+    __atomic_store_n(&g_gate, GATE_FREE, __ATOMIC_RELEASE);
+    if (ms >= 100u) lg("SET-UP: the system was busy with the game for %u ms, frame %u waited for it\n", ms, (unsigned)INJECT_AFTER_FLIPS);
+    return NULL;
+}
+static void gate_park(void)   // plugin_load: a thread made in play can wait as long as a file
+{
+    if (__atomic_load_n(&g_gate, __ATOMIC_ACQUIRE) != GATE_NONE) return;
+    __atomic_store_n(&g_gate, GATE_PARKED, __ATOMIC_RELEASE);
+    OrbisPthread th;
+    if (scePthreadCreate(&th, NULL, gate_thread, NULL, "bb_gate") != 0) __atomic_store_n(&g_gate, GATE_NONE, __ATOMIC_RELEASE);
+}
+static void gate_ask(void)
+{
+    int was = GATE_PARKED;
+    if (__atomic_load_n(&g_gate, __ATOMIC_ACQUIRE) != GATE_PARKED) return;
+    __atomic_store_n(&g_gate_t, sceKernelGetProcessTime(), __ATOMIC_RELEASE);
+    __atomic_compare_exchange_n(&g_gate, &was, GATE_ASKED, 0, __ATOMIC_ACQ_REL, __ATOMIC_RELAXED);
+}
+static int gate_busy(void)   // 1 = the set-up waits
+{
+    gate_ask();
+    return __atomic_load_n(&g_gate, __ATOMIC_ACQUIRE) == GATE_ASKED && sceKernelGetProcessTime() - __atomic_load_n(&g_gate_t, __ATOMIC_ACQUIRE) < GATE_WAIT_US;
+}
+static int gate_done(void) { return __atomic_load_n(&g_gate, __ATOMIC_ACQUIRE) == GATE_FREE; }

@@ -453,6 +453,9 @@ static uint32_t g_dump_req = 0, g_dump_frame = 0;
 static uint32_t g_gv_letters_base = 0;
 static volatile int g_mem_hibernating = 0;
 #define HK(name)
+#define gate_busy() 0
+#define gate_ask() ((void)0)
+#define gate_done() 0
 static int g_lg_async, g_in_crash;   /* no io thread here: at once (test_flip_files.py has the other way) */
 {state}
 static struct {{ int ladder, rate_changes; }} g_vs;   // the session summary (vcfg_session.h)

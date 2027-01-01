@@ -11288,6 +11288,7 @@ static int fg_live_now(void)
     return g_inject_on == 8 && g_inert_reason[0] == 0 && !fg_stopped();
 }
 
+#include "setup_gate.h"
 #ifdef VCFG_NETPOOL
 // betafix2 C: the netpool's send to 127.0.0.1:9090 found no listener (physhm_probe.h ph_d_autostart, g_ph_d_noconn):
 // one log line and one notice per session; the canvas decides without the pool as for any pool failure
@@ -15445,7 +15446,6 @@ static void fa_flip(int64_t arg, uint32_t index, uint32_t flips)
 }
 #endif
 
-#include "disk_free.h"
 // Shared FG context initializer at frame INJECT_AFTER_FLIPS for both sceGnmSubmitAndFlipCommandBuffers and
 // decoupled sceVideoOutSubmitFlip games.
 static void vout_fg_ctx_init(uint32_t handle, int from_vout)
@@ -15465,7 +15465,7 @@ static void vout_fg_ctx_init(uint32_t handle, int from_vout)
         fclose(tf);
     }
     flush_map_run();
-    if (!g_late60_active && g_dbg_hooks) { crash_load_modules(); crash_handlers_install(); }
+    if (!g_late60_active && g_dbg_hooks) { if (!gate_done()) crash_load_modules(); crash_handlers_install(); }
     cfg_reload_from_disk(1);
     char safe_reason[sizeof(g_inert_reason)];
     HK("frame 120: crash report and marks");
@@ -15897,13 +15897,13 @@ static int32_t flip_inner_ex(int has_wl, uint32_t workload, uint32_t count, void
 #endif
 
 #if INJECT
-    if (g_flips == DK_ASK_AT) disk_ask();
+    if (g_flips == GATE_ASK_AT) gate_ask();
     if (g_flips == INJECT_AFTER_FLIPS && __atomic_load_n(&g_late60_active, __ATOMIC_ACQUIRE)) crash_rotate_stale();   // the set-up below does it by itself, and is skipped here
 #ifdef VCFG_NETPOOL
     // netpool: the frame-120 set-up of a listed canvas title waits while the pool is on its way (at most NP_HOLD_US;
     // the game runs native meanwhile, as before frame 120). Not listed: NP_HOLD() is 0, the set-up runs at frame 120.
     if ((g_flips == INJECT_AFTER_FLIPS || g_np_deferred) && !__atomic_load_n(&g_late60_active, __ATOMIC_ACQUIRE)) {
-        const int busy = disk_busy();   // disk_free.h; asked first, NP_HOLD may end the other half
+        const int busy = gate_busy();   // setup_gate.h; asked first, NP_HOLD may end the other half
         g_np_deferred = (NP_HOLD() && !np_loader_gone()) || busy;
         if (!g_np_deferred) vout_fg_ctx_init(handle, 0);
     }
@@ -17343,14 +17343,14 @@ int32_t sceVideoOutSubmitFlip_hook(int32_t handle, int32_t index, uint32_t mode,
     uint64_t raw_dt_us = (prev_flip_t && g_freq) ? ((g_last - prev_flip_t) * 1000000ull / g_freq) : 33366ull;
 
 #if INJECT
-    if (vf == DK_ASK_AT) disk_ask();
+    if (vf == GATE_ASK_AT) gate_ask();
     if (vf == INJECT_AFTER_FLIPS && __atomic_load_n(&g_late60_active, __ATOMIC_ACQUIRE)) crash_rotate_stale();
     if (((vf == INJECT_AFTER_FLIPS || (vf > INJECT_AFTER_FLIPS && !g_vout_fg_inited) ||
           (g_cfg.vout_path && !g_vout_fg_inited && (vf + g_flips) >= INJECT_AFTER_FLIPS)) &&
          !__atomic_load_n(&g_late60_active, __ATOMIC_ACQUIRE))
 #ifdef VCFG_NETPOOL
         && !(NP_HOLD() && !np_loader_gone())   // netpool: wait (bounded) for a pending pool; the next frames come back here
-        && !disk_busy()
+        && !gate_busy()
 #endif
         ) {
         vout_fg_ctx_init((uint32_t)handle, 1);
@@ -20329,7 +20329,7 @@ s32 attr_public __attribute__((force_align_arg_pointer)) plugin_load(s32 argc, c
         }
 #ifdef VCFG_NETPOOL
         if (g_canvas_mode) np_park();   // the first flip only lets the thread go
-        disk_park();
+        gate_park();
 #endif
         if (m == 8 && !g_bench_enabled && !g_canvas_mode)
             STAGE("canvas: title %s stays on classic frame generation (2.36 path: %s)", g_title_id,
