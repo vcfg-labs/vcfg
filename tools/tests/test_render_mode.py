@@ -652,6 +652,10 @@ static void g_reader(void)
     reader_image(); fs_put(LOG_DIR "/render_scale", "pct 50"); start(3); v = unreal(); sec(30); CHECK(!touched_code() && v[0] == 50.0f && !fs_find(REC), "pct");
     fs_put(LOG_DIR "/render_scale", "ue"); start(3); CHECK(!touched() && !fs_find(REC) && row(3) == OPT_RM_FILE, "ue: look only");
     fs_put(LOG_DIR "/render_scale", "ue 75"); start(3); v = unreal(); sec(30); CHECK(reads() == 75.0f && v[0] == 90.0f && !fs_find(REC) && !g_ups_auto, "ue 75");
+    for (int p = 75; p >= 67; p -= 8) {   /* and the variable with it: whoever reads, and however, sees one number */
+        fs_put(LOG_DIR "/render_scale", p == 75 ? "ue 75 hold" : "ue 67 hold"); start(3); sec(30); v = unreal(); sec(30); const float w = p == 75 ? 75.0f : 66.666664f; CHECK(reads() == w && v[0] == w && v[1] == w && !fs_find(REC) && row(3) == OPT_RM_FILE, "ue %d hold: %.2f %.2f %.2f", p, reads(), v[0], v[1]);
+        v[0] = v[1] = 100.0f; sec(30); CHECK(v[0] == w && v[1] == w, "held"); }
+    fs_put(LOG_DIR "/render_scale", "pct 50"); start(3); v = unreal(); sec(30); CHECK(v[0] == 50.0f && v[1] == 90.0f, "pct as it was: %.1f %.1f", v[0], v[1]);
 }
 /* the scan-out stays 1920x1080 and the scene alone gets the size: seconds, then what the frames look like */
 static void frames(int s, uint32_t w, uint32_t h, uint32_t ow, uint32_t oh, uint32_t draws)

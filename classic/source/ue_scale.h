@@ -3,6 +3,9 @@
 // file LOG_DIR/render_scale (render_scale.h), read once in plugin_load.
 //   ue        look only: what was found goes into LOG_DIR/rscale-<TITLE>.txt, nothing is written
 //   ue 67     from the first frame on that code reads 67 (25..100), whatever the game's settings put into the variable later
+//   ue 67 hold  the same, and the variable itself is held at 67 as well, both of its floats. For a game that draws the scene smaller and does not enlarge it:
+//             code that gets at the value in a way not known here (through the variable's object; a load of another shape) goes on reading the game's own,
+//             and if that code decides about the enlarging, it sees nothing to enlarge. Not proven on a console yet, so the menu does not do it
 // "pct" of render_scale.h holds the variable itself; this one needs neither its object nor the io thread.
 // The code that reads the variable gets at its two floats (game thread, render thread) through a pointer in a static
 // variable. Either it asks for the variable by its name once and keeps the pointer:
@@ -226,10 +229,14 @@ static uintptr_t us_room(const uint8_t *q, const uint8_t *hi)   // eight nops ri
     for (uint32_t i = 0; i < 0x80000u && f + 4 <= hi; i++, f += 16) if (!memcmp(f - 8, want, 12)) return (uintptr_t)(f - 8);
     return 0;
 }
+// Who takes the pointer and loads no float: code that sets the variable, or a reader of a shape not known here. Left alone, but the log of a search names them.
+static uintptr_t us_rest[US_MAX];
+static uint32_t us_nrest;
 // Every reader of the uses in u; [lo, hi) = the code, [wlo, whi) = the writable segment.
 static void us_find(UsRead *r, const RsUe *u, const uint8_t *lo, const uint8_t *hi, uintptr_t wlo, uintptr_t whi, int (*readable)(uintptr_t va, size_t len))
 {
     uint32_t any = 0;
+    us_nrest = 0;
     if (hi - lo < 512) return;
     lo += 128; hi -= 128;   // what a look around a hit may read
     for (uint32_t i = 0; i < u->uses && i < RS_UE_USES; i++) {
@@ -248,7 +255,10 @@ static void us_find(UsRead *r, const RsUe *u, const uint8_t *lo, const uint8_t *
             if (t < wlo || t >= whi) continue;
             while (i < RS_UE_USES && (r->keep[i] != t || (done >> i & 1u))) i++;
             const uintptr_t load = i < RS_UE_USES ? us_reader(q) : 0u;
-            if (!load) continue;
+            if (!load) {
+                if (i < RS_UE_USES && us_nrest++ < US_MAX) us_rest[us_nrest - 1u] = (uintptr_t)q;
+                continue;
+            }
             if (r->n >= US_MAX || load == 1u) { r->dropped++; continue; }
             r->by[r->n] = (uint8_t)i; r->at[r->n] = (uintptr_t)q; r->load[r->n++] = load;
         }
@@ -710,6 +720,10 @@ static void us_scan(const OrbisKernelModuleInfo *mi)
         rs_log("reader %u, the float load at +%u\n", i, (unsigned)(g_us.load[i] - g_us.at[i]));
         us_bytes(g_us.at[i], (uintptr_t)hi); us_bytes(g_us.load[i], (uintptr_t)hi);
     }
+    for (uint32_t i = 0; i < us_nrest && i < US_MAX; i++) {
+        rs_log("no reader %u of %u\n", i, us_nrest);
+        us_bytes(us_rest[i], (uintptr_t)hi); us_bytes(us_rest[i] + 32u, (uintptr_t)hi);
+    }
     rs_log("room 0x%08llx, %u readers, %u dropped, %u us\n", (unsigned long long)(g_us.room ? g_us.room - (uintptr_t)text + 0x400000u : 0u), g_us.n, g_us.dropped,
            (unsigned)(sceKernelGetProcessTime() - t0));
     rp_save(RS_READER);
@@ -722,5 +736,6 @@ static void us_boot(void)
     us_scan(&mi);
     if (g_rs_fd >= 0) { sceKernelClose(g_rs_fd); g_rs_fd = -1; }
     const uint32_t done = g_rs_cmd.pct ? us_write(&g_us, g_rs_cmd.pct, mi.segmentInfo[0].prot) : 0u;
-    STAGE("UE SCALE: %u uses of r.ScreenPercentage, %u readers (%u dropped), %u now read %u", g_rs_ue.uses, g_us.n, g_us.dropped, done, g_rs_cmd.pct);
+    if (g_rs_cmd.hold) g_rs_cmd.mode = 4;   // rs_io_tick holds the variable
+    STAGE("UE SCALE: %u uses of r.ScreenPercentage, %u readers (%u dropped), %u others, %u now read %u%s", g_rs_ue.uses, g_us.n, g_us.dropped, us_nrest, done, g_rs_cmd.pct, g_rs_cmd.hold ? ", the variable too" : "");
 }

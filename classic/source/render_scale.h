@@ -355,7 +355,7 @@ static volatile float *rs_ue_value(const RsUe *u, int (*readable)(uintptr_t va, 
     return 0;
 }
 static void rs_ue_hold(volatile float *val, float want) { if (val[0] != want) val[0] = want; }   // the game thread's float
-typedef struct { int mode; uint32_t lo, hi, w, h, nset, pct; uint16_t set[16]; } RsCmd;   // mode 0 off, 1 scan, 2 tag, 3 set, 4 pct, 5 ue
+typedef struct { int mode; uint32_t lo, hi, w, h, nset, pct, hold; uint16_t set[16]; } RsCmd;   // mode 0 off, 1 scan, 2 tag, 3 set, 4 pct, 5 ue
 static const char *rs_num(const char *s, uint32_t *v)
 {
     while (*s == ' ') s++;
@@ -375,8 +375,10 @@ static void rs_parse(const char *s, RsCmd *c)
     } else if (!strncmp(s, "pct", 3)) {
         if (rs_num(s + 3, &c->pct) && c->pct >= 25u && c->pct <= 100u) c->mode = 4;
     } else if (!strncmp(s, "ue", 2) && (s[2] <= ' ')) {
-        if (!rs_num(s + 2, &c->pct)) c->pct = 0;
+        const char *q = rs_num(s + 2, &c->pct);
+        if (!q) c->pct = 0;
         if (!c->pct || (c->pct >= 25u && c->pct <= 100u)) c->mode = 5;
+        c->hold = c->mode == 5 && c->pct && !strncmp(q, " hold", 5);
     } else if (!strncmp(s, "set", 3)) {
         const char *q = s + 2;
         uint32_t v;
@@ -411,6 +413,7 @@ static int rm_ready(void);
 static int rm_known(void);
 static int rm_rate(const OrbisKernelModuleInfo *mi);
 static int rm_ratio(const OrbisKernelModuleInfo *mi);
+static float us_float(uint32_t pct);
 static void rx_look(const uint8_t *lo, const uint8_t *hi, uintptr_t wlo, uintptr_t whi);   // ue_scale.h: one look for the code of every engine
 static int rp_load(const OrbisKernelModuleInfo *mi, size_t len);
 static void rp_save(int kind);
@@ -488,7 +491,7 @@ static void rs_io_tick(uint64_t now)
     if (rm_live() || g_rs_ue_read) return;
     if (g_rs_file ? g_rs_cmd.mode != 4 : g_rs_cmd.mode != 0 || !rm_ready()) return;   // no Unreal 4 start
     RsCmd c;
-    uint32_t pct = g_rs_file ? (rs_flag(&c) && c.mode == 4 ? c.pct : 0u) : g_rm_pct[g_cfg.render_mode];
+    uint32_t pct = g_rs_file ? (rs_flag(&c) && (c.mode == 4 || c.hold) ? c.pct : 0u) : g_rm_pct[g_cfg.render_mode];
     if (!g_rs_ue_done && pct) {   // switched on in the running game
         static OrbisKernelModuleInfo mi;
         g_rs_ue_done = 1;
@@ -501,12 +504,14 @@ static void rs_io_tick(uint64_t now)
         own = g_rs_ue_val[0];
         lg("RSCALE: r.ScreenPercentage found, the game's own value %.1f\n", (double)own);
     }
-    float want = pct ? (float)pct : own;
+    const int both = g_rs_cmd.hold;   // "ue 75 hold": the number the changed code has, for the render thread too
+    float want = pct ? both ? us_float(pct) : (float)pct : own;
     const int other = told != pct + 1u;
 #ifdef GV_HAS_SCENE_CHANGED
     if (other) gv_scene_changed();   // in front of the write: behind it the engine may throw the targets away that we still read
 #endif
     rs_ue_hold(g_rs_ue_val, want);
+    if (both) rs_ue_hold(g_rs_ue_val + 1, want);
     if (other) {
         told = pct + 1u;
         lg("RSCALE: r.ScreenPercentage held at %.1f\n", (double)want);

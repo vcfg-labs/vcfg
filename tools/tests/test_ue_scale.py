@@ -127,7 +127,7 @@ int main(void)
         /* A */
         noise(); name16(n, NAME); name16(h, HELP);
         e = lookup(c, n, keep); at[0] = e + 5; e = reader(e + 5, f, keep); d = room(e + 40);
-        scan(); changed("look-up", k, at, 1, d, 67u);
+        scan(); CHECK(!us_nrest, "look-up %d: %u others", k, us_nrest); changed("look-up", k, at, 1, d, 67u);
         noise(); name16(n, NAME);
         at[0] = c; e = reader(c, f, keep); e = lookup(e + 300, n, keep); at[1] = e + 0x900; e = reader(at[1], (f + 3) % FORMS, keep); d = room(c + 80);
         scan();
@@ -154,7 +154,7 @@ int main(void)
         /* C */
         noise(); name16(n, NAME);                                                                    /* only sets it */
         e = lookup(c, n, keep); e = rip(e, "488b1d", keep); e = put(e, "4885db" "740c" "488b03" "4889df" "ff5060"); room(e + 40);
-        scan(); CHECK(R.n == 0u, "setter %d", k); untouched("setter", k);
+        scan(); CHECK(R.n == 0u && us_nrest == 1u && us_rest[0] > (uintptr_t)(img + c) && ((uint8_t *)us_rest[0])[1] == 0x8B && rs_rip((uint8_t *)us_rest[0]) == (uintptr_t)(img + keep), "setter %d: %u named", k, us_nrest); untouched("setter", k);
         noise(); name16(n, NAME);                                                                    /* the register is loaded again */
         e = lookup(c, n, keep); at[0] = e; e = rip(e, FORM[f].mov, keep); e = rip(e, FORM[f].mov, keep + 0x40); e = put(put(e, FORM[f].gap), FORM[f].load); room(e + 40);
         scan(); CHECK(R.n == 0u, "register loaded again %d", k); untouched("register loaded again", k);
@@ -219,6 +219,8 @@ int main(void)
     RsCmd c;
     rs_parse("ue\n", &c); CHECK(c.mode == 5 && c.pct == 0u, "ue: mode %d %u", c.mode, c.pct);
     rs_parse("ue 67\n", &c); CHECK(c.mode == 5 && c.pct == 67u, "ue 67: mode %d %u", c.mode, c.pct);
+    CHECK(!c.hold, "no hold"); rs_parse("ue 75 hold\n", &c); CHECK(c.mode == 5 && c.pct == 75u && c.hold, "ue 75 hold: mode %d %u %u", c.mode, c.pct, c.hold);
+    static const char *odd[] = { "ue hold", "ue 10 hold", "pct 75 hold", "ue 75 holt" }; for (int i = 0; i < 4; i++) { rs_parse(odd[i], &c); CHECK(!c.hold, "\"%s\" holds", odd[i]); }
     static const char *no[] = { "ue 10", "ue 120", "uex", "u", "ue67" };
     for (int i = 0; i < 5; i++) { rs_parse(no[i], &c); CHECK(c.mode == 0, "\"%s\" gives mode %d", no[i], c.mode); }
     static const struct { uint32_t pct; float w, h; } SIZE[] = { { 67, 1280, 720 }, { 75, 1440, 810 }, { 83, 1600, 900 }, { 50, 960, 540 }, { 100, 1920, 1080 } };
