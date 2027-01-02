@@ -31,6 +31,7 @@ static int fails;
 static int inject_state;
 #define g_gpu_state inject_state
 #define INJECT_AFTER_FLIPS 120
+#define gate_flips(n) (n)   /* the set-up was not late: test_flip_files.py */
 #define post_stop(vout, count) 0   /* post_only is off: test_post_only.py has its own cases */
 static int g_lines;
 static char g_line[256];

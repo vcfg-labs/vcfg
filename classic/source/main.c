@@ -466,11 +466,25 @@ static void rs_note(rawsub_t *r, uint32_t kind, uint64_t dt)
     uint32_t us = rawsub_note(r, dt, rs_freq());
     if (us >= RS_SLOW_US) { __atomic_store_n(&g_rs_slow_kind, kind, __ATOMIC_RELAXED); __atomic_store_n(&g_rs_slow_us, us, __ATOMIC_RELAXED); }
 }
+// Which step of the flip hook was it that took half a second or more? HK(name) ends the one before and begins this one; the raw calls do not count. The io
+// thread tells the longest (SLOW STEP). Two hooks at once may mix their steps: it is a hint for the next look, nothing goes by it
+static struct { const char *volatile name; volatile uint64_t t; const char *volatile slow; volatile uint32_t ms, flip; } g_hk;
+static void hk_step(const char *name, uint32_t flip)
+{
+    const uint64_t now = sceKernelGetProcessTimeCounter();
+    const char *was = g_hk.name;
+    if (was && now > g_hk.t) {
+        const uint64_t ms = (now - g_hk.t) * 1000ull / rs_freq();
+        if (ms >= 500u && ms > __atomic_load_n(&g_hk.ms, __ATOMIC_RELAXED)) { g_hk.slow = was; g_hk.flip = flip; __atomic_store_n(&g_hk.ms, (uint32_t)ms, __ATOMIC_RELEASE); }
+    }
+    g_hk.name = name; g_hk.t = now;
+}
 static void rs_raw_end(rawsub_t *r, uint32_t kind, uint64_t t0)
 {
     uint64_t dt = sceKernelGetProcessTimeCounter() - t0;
     g_raw_enter_t = 0;
     __atomic_fetch_add(&g_raw_acc_t, dt, __ATOMIC_RELAXED);
+    g_hk.t += dt;
     rs_note(r, kind, dt);
 }
 // Own hook time: declared first in a hook; the cleanup runs on every return. Hook total minus the raw calls inside it.
@@ -478,16 +492,18 @@ typedef struct { uint64_t t0, acc0; int on; } rs_hook_t;
 static rs_hook_t rs_hook_begin(int on)
 {
     rs_hook_t h = { 0u, 0u, on };
-    if (on) { h.t0 = sceKernelGetProcessTimeCounter(); h.acc0 = __atomic_load_n(&g_raw_acc_t, __ATOMIC_RELAXED); g_hook_enter_t = h.t0; }
+    if (on) { h.t0 = sceKernelGetProcessTimeCounter(); h.acc0 = __atomic_load_n(&g_raw_acc_t, __ATOMIC_RELAXED); g_hook_enter_t = h.t0; hk_step("entry", 0); }
     return h;
 }
 static void rs_hook_end(rs_hook_t *h)
 {
     if (!h->on) return;
     g_hook_enter_t = 0;
+    hk_step(NULL, g_flips + g_vo_submit_flips);
     uint64_t tot = sceKernelGetProcessTimeCounter() - h->t0, raw = __atomic_load_n(&g_raw_acc_t, __ATOMIC_RELAXED) - h->acc0;
     rs_note(&g_rs_own, 3u, tot > raw ? tot - raw : 0u);
 }
+#define HK(name) hk_step((name), g_flips + g_vo_submit_flips)
 #define RS_HOOK_SCOPE(on) rs_hook_t rs_h __attribute__((cleanup(rs_hook_end))) = rs_hook_begin(on)
 // 1: a generated frame is the last picture in the queue, the flip of the game's frame behind it was refused (owe_flip). It stays on the screen
 // until another flip comes, and a new pair's GPU work would wait for its buffer: for ever. So no pair before a frame of the game is in.
@@ -534,6 +550,7 @@ static int g_fg_inert_rate = 0;  // flip_rate_own: this start makes no generated
 static int g_fast_pace = 0;   // FG Fast pacing (pace_policy.h fast_slots): opt-in file LOG_DIR/fastpace_<TITLE>
 static volatile uint32_t g_cc_lines = 0, g_cc_klog_bytes = 0;   // lines through klog and their bytes (CPU plugin line)
 
+#include "slow_file.h"     // which file call of ours stood still
 static volatile uint32_t g_lgw_lock;   // lg_write may run on the game's thread (sync window) and the io thread at once
 static void lg_write(const char *buf)
 {
@@ -545,10 +562,9 @@ static void lg_write(const char *buf)
         klog("[bb_probe] %s", buf);
         g_cc_lines++;
         g_cc_klog_bytes += (uint32_t)strlen(buf) + 11u;
-        vcfg_trace(buf);
+        SLOW_FILE("trace line", vcfg_trace(buf));
     }
-    log_open();
-    if (g_log) { fputs(buf, g_log); fflush(g_log); }
+    SLOW_FILE("probe.log", log_open(); if (g_log) { fputs(buf, g_log); fflush(g_log); });
     __atomic_store_n(&g_lgw_lock, 0u, __ATOMIC_RELEASE);
 }
 
@@ -556,11 +572,10 @@ static void lg_write(const char *buf)
 static char g_lgq[LGQ_N][384];
 static volatile uint32_t g_lgq_w = 0, g_lgq_r = 0, g_lgq_lock = 0, g_lgq_drop = 0;
 static volatile int g_lg_async = 0;
-// With the debug log on, the first seconds of a game start are written straight to disk on the calling thread (not
-// through the queue), so a crash during loading keeps every line. Later lines go through the queue as before.
-#define LG_SYNC_US 10000000ull
+// From the first flip on no line is written on the calling thread: while a game loads, one waited 1.0 to 1.5 s (CUSA10213, CUSA02532) and the picture with it.
+// The gate's thread writes them (setup_gate.h, every 10 ms) until the io thread is there. What a crash while loading needs is in boot-<TITLE>.txt (STAGE).
+static volatile int g_lg_early;
 static uint64_t g_boot_t0;
-static int lg_sync_window(void) { return g_log && g_boot_t0 && sceKernelGetProcessTime() - g_boot_t0 < LG_SYNC_US; }
 static int lgq_trylock(void)
 {
     for (int i = 0; i < 2000; i++)
@@ -589,7 +604,7 @@ static void lg_put_boot(char *buf)
 static void lg_put(char *buf)
 {
     if (__atomic_load_n(&g_pl_in, __ATOMIC_ACQUIRE)) { lg_put_boot(buf); return; }
-    if (g_lg_async && !lg_sync_window()) {
+    if (g_lg_async || g_lg_early) {
         if (lgq_trylock()) {
             if (g_lgq_w - g_lgq_r < LGQ_N) { memcpy(g_lgq[g_lgq_w % LGQ_N], buf, sizeof(g_lgq[0])); g_lgq_w++; } else g_lgq_drop++;
             lgq_unlock();
@@ -1178,6 +1193,12 @@ static int g_late60_wait_logged __attribute__((unused)) = 0;
 static uint32_t g_late60_wait_checks __attribute__((unused)) = 0;
 static uint64_t g_late60_wait_t_us __attribute__((unused)) = 0;
 static int g_late60_30_wins __attribute__((unused)) = 0;
+// The generated frames have proven a start: its guard's file goes. The io thread takes it away, for the flip thread that has counted them stood behind the
+// game's loading (CUSA10213 in play: 7.9 s for this one unlink). The crash handler does what is still to do (marks_crashed)
+enum { MG_LATE60 = 1, MG_CAMVEC = 2, MG_PRO = 4 };
+static volatile int g_mark_gone __attribute__((unused));
+#define MARK_LATER(m) (g_lg_async && (__atomic_fetch_or(&g_mark_gone, (m), __ATOMIC_ACQ_REL), 1))
+#define MARK_KEPT(m) ((void)__atomic_and_fetch(&g_mark_gone, ~(m), __ATOMIC_ACQ_REL))
 static volatile int g_late60_strike_armed __attribute__((unused)) = 0;
 static volatile uint32_t g_late60_fg_good __attribute__((unused)) = 0;
 static volatile uint32_t g_fmn_low __attribute__((unused)), g_fmn_all __attribute__((unused));   /* fast menu (busy_memo.h): windows of 0.5 s of a start refused as a native 60, slow ones / all; tick */
@@ -1512,7 +1533,8 @@ static void xl_crashed(void) __attribute__((unused));
 static int xl_trying(void) __attribute__((unused));
 #define XL_TRYING xl_trying()
 static void camvec_crashed(void) __attribute__((unused));      // the camera path's guard, taken away while the game is left alone
-#define CAMVEC_CRASHED() camvec_crashed()
+static void __attribute__((unused)) marks_crashed(void);
+#define CAMVEC_CRASHED() do { marks_crashed(); camvec_crashed(); } while (0)
 static volatile int g_search_hit __attribute__((unused)) = 0;   // search_mark.h: the search for vectors answers for this crash
 #define SEARCH_HIT g_search_hit
 static volatile int g_search_closed __attribute__((unused)) = 0;   // search_mark.h: no search in this version, and the menu says so
@@ -4140,6 +4162,9 @@ static void beta_ini_commit(const fg_config_t *c)
     g_beta_ini_set = c->beta_ini_set;
 }
 
+// The set-up of frame 120 can wait for the system (setup_gate.h). What counts the frames behind it counts from there: n = flips of one counter
+static volatile uint32_t g_gate_late;
+static uint32_t gate_flips(uint32_t n) { const uint32_t late = g_gate_late; return n <= INJECT_AFTER_FLIPS || !late ? n : n > INJECT_AFTER_FLIPS + late ? n - late : INJECT_AFTER_FLIPS; }
 static int save_adapt_ini(void)
 {
     if (!g_title_id[0] || strncmp(g_title_id, "CUSA", 4) != 0) return 0;
@@ -4148,7 +4173,7 @@ static int save_adapt_ini(void)
     ac.gv_conv = -1;
     load_adapt_ini(&ac, NULL);
     int prev_ec = g_adapt_early_crashes;
-    int healthy = g_flips >= INJECT_AFTER_FLIPS + 600 || g_vo_submit_flips >= INJECT_AFTER_FLIPS + 600;
+    int healthy = gate_flips(g_flips) >= INJECT_AFTER_FLIPS + 600 || gate_flips(g_vo_submit_flips) >= INJECT_AFTER_FLIPS + 600;
     if (healthy) {
         g_adapt_early_crashes = 0;
     }
@@ -6175,9 +6200,23 @@ static void beta_exp_io_tick(uint64_t now, uint32_t flips)
         STAGE("beta experiments: flips resumed -> stall marker cleared%s", ok ? "" : " (NOT written)");
 }
 // once per boot from both flip counters: n = that counter after this flip
+// What a start has earned at INJECT_AFTER_FLIPS + 600 is up to five files. The io thread writes them where there is one: on the game's flip thread they stood
+// behind its loading (CUSA00411 5.8 s, CUSA08609 0.8 s). A crash before they are written is one before that flip.
+static volatile int g_steady_due;   // 1: the io thread has to, 2: it has, and the other counter brings nothing new
+#define STEADY_IO 0u                // oom_adapt_flip of the io thread: no flip has this number
+static int steady_later(void)
+{
+    int none = 0;
+    if (!g_lg_async) return 0;
+    __atomic_compare_exchange_n(&g_steady_due, &none, 1, 0, __ATOMIC_ACQ_REL, __ATOMIC_RELAXED);
+    return 1;
+}
+#define STEADY_LATER(n) ((n) == INJECT_AFTER_FLIPS + 600 && steady_later())
 static void oom_adapt_flip(uint32_t n)
 {
     static int asked;   // both counters may come here, and the second would find the crash counts ended
+    if (STEADY_LATER(n)) return;
+    if (n == STEADY_IO) n = INJECT_AFTER_FLIPS + 600;
     if (n == INJECT_AFTER_FLIPS + 600 && !__atomic_exchange_n(&asked, 1, __ATOMIC_ACQ_REL)) {
         safe_offer();   // before the next line, which ends the crash counts it asks for
         if (g_inject_on == 8 && g_mbuf_state == 1 && !g_fg_off && g_cfg.framegen) safe_offer_done();
@@ -6198,6 +6237,12 @@ static void oom_adapt_flip(uint32_t n)
         *(volatile int *)bad = 1;
     }
 #endif
+}
+
+static void steady_io(void)   // io thread
+{
+    int due = 1;
+    if (__atomic_compare_exchange_n(&g_steady_due, &due, 2, 0, __ATOMIC_ACQ_REL, __ATOMIC_RELAXED)) oom_adapt_flip(STEADY_IO);
 }
 
 static void safe_refuse(const char *why)
@@ -7028,6 +7073,23 @@ static void canvas_np_report(size_t one, int nm)
 static uint8_t g_thumb_prev[THUMB_N], g_thumb_cur[THUMB_N];
 static uint32_t g_thumb_n;
 static int g_thumb_have_prev, g_thumb_pgm_warned;
+// The io thread writes thumb.pgm: on the game's flip thread the picture stood still for up to 11.3 s behind the game's loading, every 300 flips (CUSA00411)
+static uint8_t g_thumb_out[THUMB_N];
+static volatile int g_thumb_due;
+static void thumb_io(void)
+{
+    if (!__atomic_load_n(&g_thumb_due, __ATOMIC_ACQUIRE)) return;
+    FILE *f = fopen(LOG_DIR "/thumb.pgm", "wb");
+    if (f) {
+        fprintf(f, "P5\n%u %u\n255\n", THUMB_W, THUMB_H);
+        fwrite(g_thumb_out, 1, THUMB_N, f);
+        fclose(f);
+    } else if (!g_thumb_pgm_warned) {
+        g_thumb_pgm_warned = 1;
+        lg("THUMB: cannot open %s\n", LOG_DIR "/thumb.pgm");
+    }
+    __atomic_store_n(&g_thumb_due, 0, __ATOMIC_RELEASE);
+}
 static void thumb_note(uint32_t idx, const char *src)
 {
     if (g_flips % THUMB_EVERY || idx >= 16u || !g_bw || !g_bh || g_pitch < g_bw || g_bw > 3840u || g_bh > 2160u) return;
@@ -7043,21 +7105,15 @@ static void thumb_note(uint32_t idx, const char *src)
     g_thumb_n++;
     lg("THUMB f=%u t=%llu luma=%u motion=%u src=%s\n", g_flips, (unsigned long long)(sceKernelGetProcessTime() / 1000ull),
        thumb_mean(g_thumb_cur), motion, src);
-    if (g_thumb_n % THUMB_PGM_EVERY == 0) {
-        FILE *f = fopen(LOG_DIR "/thumb.pgm", "wb");
-        if (f) {
-            fprintf(f, "P5\n%u %u\n255\n", THUMB_W, THUMB_H);
-            fwrite(g_thumb_cur, 1, THUMB_N, f);
-            fclose(f);
-        } else if (!g_thumb_pgm_warned) {
-            g_thumb_pgm_warned = 1;
-            lg("THUMB: cannot open %s\n", LOG_DIR "/thumb.pgm");
-        }
+    if (g_thumb_n % THUMB_PGM_EVERY == 0 && !__atomic_load_n(&g_thumb_due, __ATOMIC_ACQUIRE)) {
+        memcpy(g_thumb_out, g_thumb_cur, THUMB_N);
+        __atomic_store_n(&g_thumb_due, 1, __ATOMIC_RELEASE);
     }
     memcpy(g_thumb_prev, g_thumb_cur, THUMB_N);
     g_thumb_have_prev = 1;
 }
 #define THUMB_NOTE(idx, src) thumb_note((idx), (src))
+#define THUMB_IO() thumb_io()
 #else
 #define THUMB_NOTE(idx, src) ((void)0)
 #endif
@@ -7953,6 +8009,7 @@ static int pro_try_strike_read(char *reason, size_t cap)
 
 static int pro_try_strike_write(const char *why)
 {
+    MARK_KEPT(MG_PRO);
     char b[96];
     int n;
     if (why && strncmp(why, "armed: ", 7) == 0) {
@@ -10794,6 +10851,7 @@ static int fg_stopped(void)
 static int canvas_hdr_stop(void) { return g_canvas_mode && __atomic_load_n(&cv_stop_why, __ATOMIC_RELAXED) == 1u && g_cv_scanout_fmt == 0x88740000u; }
 static int full_state(void);   // FULL RATE: OptState.full
 static void guards_rest_io(uint64_t now);
+static void marks_io(void);
 // Option status (opt_status.h) from the settings c and the state the flip hooks copied (g_st_*) or keep anyway.
 static void opt_state_now(const fg_config_t *c, OptState *s)
 {
@@ -11239,6 +11297,7 @@ static int fg_live_now(void)
     return g_inject_on == 8 && g_inert_reason[0] == 0 && !fg_stopped();
 }
 
+#include "setup_gate.h"
 #ifdef VCFG_NETPOOL
 // betafix2 C: the netpool's send to 127.0.0.1:9090 found no listener (physhm_probe.h ph_d_autostart, g_ph_d_noconn):
 // one log line and one notice per session; the canvas decides without the pool as for any pool failure
@@ -11693,6 +11752,14 @@ static void *io_thread(void *arg)
             if (flst_line(sceKernelGetProcessTime(), flip_dcb_max(), fl, sizeof(fl))) lg("%s\n", fl);
         }
         pro_front_tick(sceKernelGetProcessTime());   // start_mark.h: a PS4 Pro start that is not proven yet, is the game in front?
+        steady_io();
+        marks_io();
+#ifdef THUMB_IO
+        THUMB_IO();
+#endif
+#ifdef VCFG_NETPOOL
+        np_log_io();
+#endif
         guards_rest_io(sceKernelGetProcessTime());   // the guards of the late start and of the camera path, while the game is left alone or behind the PS menu
         IOP(3);
         warm_tick(sceKernelGetProcessTime());   // WARM OFF: generation runs well in this title
@@ -11957,6 +12024,7 @@ static void *io_thread(void *arg)
                   rw ? g_api_ring[(rw - 1u) % API_RING_N] : "none");
         }
         if (cfg_due && g_inject_on == 8 && !g_bench_enabled) {
+            steady_io();   // before the crash counts are ended here
             save_adapt_ini();
             cfg_reload_from_disk(0);
         }
@@ -11990,8 +12058,13 @@ static void *io_thread(void *arg)
             uint32_t sl = __atomic_exchange_n(&g_rs_slow_us, 0u, __ATOMIC_RELAXED);
             if (sl) {
                 uint32_t k = __atomic_load_n(&g_rs_slow_kind, __ATOMIC_RELAXED);
-                lg("RAWSUB SLOW %s %.1f ms (flips=%u vo=%u)\n", k == 1u ? "gnm" : (k == 2u ? "vo" : "own"), sl / 1000.0, g_flips, g_vo_submit_flips);
+                lg("RAWSUB SLOW %s %.1f ms (told at flips=%u vo=%u)\n", k == 1u ? "gnm" : (k == 2u ? "vo" : "own"), sl / 1000.0, g_flips, g_vo_submit_flips);
             }
+            const char *const step = g_hk.slow;
+            const uint32_t at = g_hk.flip, sms = __atomic_exchange_n(&g_hk.ms, 0u, __ATOMIC_ACQ_REL);
+            if (sms && step) lg("SLOW STEP: %s took %u ms at flip %u\n", step, sms, at);
+            const uint32_t fms = __atomic_exchange_n(&g_sf.ms, 0u, __ATOMIC_ACQ_REL);
+            if (fms) lg("SLOW FILE: %s took %u ms at flip %u\n", g_sf.what, fms, g_sf.flip);
             if (io_now - rs_t >= 10000000ull) {
                 rs_t = io_now;
                 rawsub_t a, b, c;
@@ -14041,6 +14114,8 @@ static void from60_mark(int alone)
         return;
     }
     if (!(owed | cam) || __atomic_load_n(&g_fg60_hold, __ATOMIC_ACQUIRE)) return;
+    if (owed) MARK_KEPT(MG_LATE60);
+    if (cam) MARK_KEPT(MG_CAMVEC);
     if (owed && late60_strike_write()) __atomic_store_n(&g_late60_strike_armed, 1, __ATOMIC_RELEASE);
     if (cam && !__atomic_load_n(&g_camvec_strike_armed, __ATOMIC_ACQUIRE) && vstrike_write("camvec", g_camvec_leftover + 1)) __atomic_store_n(&g_camvec_strike_armed, 1, __ATOMIC_RELEASE);
     owed = cam = 0;
@@ -14655,6 +14730,7 @@ static volatile uint32_t g_camvec_fg_good = 0;
 static int g_camvec_leftover = 0;   // CAMPUB2: the strike counter found at plugin load (0 none, 1 one earlier session)
 static int camvec_strike_arm(void)   // gv's IO thread, before the camera path's set-up (the write stays before the map)
 {
+    MARK_KEPT(MG_CAMVEC);
     if (!vstrike_write("camvec", g_camvec_leftover + 1)) {
         STAGE("camvec: strike_write_fail " LOG_DIR "/camvec-%s.strike -> camera path not started", g_title_id);
         return 0;
@@ -14679,7 +14755,7 @@ static void camvec_note_good_fg_frame(void)   // the flip paths, next to late60_
     uint32_t n = __atomic_add_fetch(&g_camvec_fg_good, 1u, __ATOMIC_ACQ_REL);
     int one = 1;   // 2: the io thread has just taken the mark away, and writes. It comes back with the next pairs and goes here
     if (n >= LATE60_GOOD_FG_FRAMES && __atomic_compare_exchange_n(&g_camvec_strike_armed, &one, 0, 0, __ATOMIC_ACQ_REL, __ATOMIC_RELAXED)) {
-        vstrike_clear("camvec");
+        if (!MARK_LATER(MG_CAMVEC)) vstrike_clear("camvec");
         STAGE("camvec: %u good FG frames with the camera path -> removed " LOG_DIR "/camvec-%s.strike", n, g_title_id);
     }
 }
@@ -14730,6 +14806,23 @@ static int camvec_scope_now(int forced)
     return late60_scope_ok(g_is_neo > 0, g_bw, g_bh, g_fmt_supported, g_t_dfmt, lf);
 }
 /* end CAMPUB core */
+static void marks_clear(int m)
+{
+    if (m & MG_LATE60) late60_strike_clear();
+    if (m & MG_CAMVEC) vstrike_clear("camvec");
+#ifdef PRODIAG_ENABLED
+    if (m & MG_PRO) pro_try_strike_clear();
+#endif
+}
+static void marks_io(void)   // io thread. Armed again meanwhile: the file is the new one's, so it is written once more
+{
+    if (!__atomic_load_n(&g_mark_gone, __ATOMIC_ACQUIRE) || __atomic_load_n(&g_in_crash, __ATOMIC_ACQUIRE)) return;
+    const int m = __atomic_exchange_n(&g_mark_gone, 0, __ATOMIC_ACQ_REL);   // whoever takes the bits does the work, here or in the crash handler
+    marks_clear(m);
+    if (m & MG_LATE60 && __atomic_load_n(&g_late60_strike_armed, __ATOMIC_ACQUIRE) == 1) (void)late60_strike_write();
+    if (m & MG_CAMVEC && __atomic_load_n(&g_camvec_strike_armed, __ATOMIC_ACQUIRE) == 1) (void)vstrike_write("camvec", g_camvec_leftover + 1);
+}
+static void __attribute__((unused)) marks_crashed(void) { marks_clear(__atomic_exchange_n(&g_mark_gone, 0, __ATOMIC_ACQ_REL)); }
 static void camvec_boot(void)   // plugin_load, after gv_camcap_load (the dev camvec file may have armed CAMPROD already)
 {
     char buf[256];
@@ -15372,6 +15465,7 @@ static void fa_flip(int64_t arg, uint32_t index, uint32_t flips)
 static void vout_fg_ctx_init(uint32_t handle, int from_vout)
 {
     if (g_late60_flag) __atomic_add_fetch(&g_late60_in_own, 1, __ATOMIC_ACQ_REL);
+    HK("frame 120: config files");
     g_inject_on = read_mode_raw();
     FILE *tf = fopen(LOG_DIR "/inject", "r");
     if (tf) {
@@ -15385,17 +15479,20 @@ static void vout_fg_ctx_init(uint32_t handle, int from_vout)
         fclose(tf);
     }
     flush_map_run();
-    if (!g_late60_active && g_dbg_hooks) { crash_load_modules(); crash_handlers_install(); }
+    if (!g_late60_active && g_dbg_hooks) { if (!gate_done()) crash_load_modules(); crash_handlers_install(); }
     cfg_reload_from_disk(1);
     char safe_reason[sizeof(g_inert_reason)];
+    HK("frame 120: crash report and marks");
     int crash_rot = crash_rotate_stale();
     if (crash_rot < 0) lg("crash rotate failed: ret 0x%x\n", (unsigned)crash_rot);
     if (!g_late60_active && g_safe_early) {
+        if (!gate_done()) {   // the gate's thread has done these three (setup_gate.h): here the picture stood for 0.9 to 1.5 s (CUSA09171)
         safe_marker(2);
         safe_arrived();
         // scanout_share: a start reached frame 120 -> the silent ends are no longer consecutive; the start that
         // wrote .miss itself keeps it (it is the one after the silent end, its frame 120 says nothing about it)
         if (!g_ss_miss_new) ss_miss_drop();
+        }
         STAGE("safe mode: the early start reached frame %d (%s) -> marker set; crash report %s", INJECT_AFTER_FLIPS,
               from_vout ? "VideoOutSubmitFlip" : "SubmitAndFlip",
               crash_rot == 0 ? "rotated to .prev" : crash_rot > 0 ? "absent (.prev kept)" : "rotate FAILED");
@@ -15406,6 +15503,7 @@ static void vout_fg_ctx_init(uint32_t handle, int from_vout)
 #ifdef VCFG_CRASH_FACTS
     cf_start(from_vout ? g_vo_submit_flips : g_flips, 0);
 #endif
+    HK("frame 120: activation");
     if (g_is_neo > 0) classic_memo_res_check();
     if (g_ngame < 2 && g_game_idx_hi >= 2 && g_game_idx_hi <= 8) g_ngame = g_game_idx_hi;
     if (g_safe && g_safe_never) { g_safe_done = 1; snprintf(g_inert_reason, sizeof(g_inert_reason), "INERT: SAFE GIVEN UP"); }
@@ -15440,6 +15538,7 @@ static void vout_fg_ctx_init(uint32_t handle, int from_vout)
         if (g_late60_flag) __atomic_sub_fetch(&g_late60_in_own, 1, __ATOMIC_ACQ_REL);
         return;
     }
+    HK("frame 120: behind it");
     memcpy(safe_reason, g_inert_reason, sizeof(safe_reason));
     if (g_safe && !g_safe_active) g_inject_on = 0;   // unverified title that was refused: observe only
     if (!g_fmt_supported) snprintf(g_inert_reason, sizeof(g_inert_reason), "INERT: HDR/FMT 0x%x", g_attr.format);
@@ -15519,7 +15618,7 @@ static void late60_flip_step(uint32_t handle, int from_vout)
 #endif
     int req = __atomic_exchange_n(&g_late60_req, 0, __ATOMIC_ACQ_REL);
     if (!req) return;
-    while (__atomic_exchange_n(&g_io_gate, 1u, __ATOMIC_ACQUIRE)) sceKernelUsleep(50);
+    if (__atomic_exchange_n(&g_io_gate, 1u, __ATOMIC_ACQUIRE)) { __atomic_store_n(&g_late60_req, 1, __ATOMIC_RELEASE); return; }   // the io thread may write a file now: the next flip asks again
     __atomic_add_fetch(&g_late60_in_own, 1, __ATOMIC_ACQ_REL);
     int first = !__atomic_load_n(&g_late60_active, __ATOMIC_ACQUIRE);
 #ifdef VCFG_NETPOOL
@@ -15543,6 +15642,7 @@ static void late60_flip_step(uint32_t handle, int from_vout)
         }
         __atomic_store_n(&g_late60_fg_good, 0u, __ATOMIC_RELEASE);
         __atomic_store_n(&g_late60_strike_armed, 1, __ATOMIC_RELEASE);
+        MARK_KEPT(MG_LATE60);   // one that was still to go is this one now
         STAGE("late60: armed crash guard " LOG_DIR "/late60-%s.strike before activation", g_title_id);
     }
     if (first) {
@@ -15599,7 +15699,7 @@ static void pro_cv_note_good_fg_frame(void)
     uint32_t n = __atomic_add_fetch(&g_pro_cv_good, 1u, __ATOMIC_ACQ_REL);
     if (n >= PRO_CV_GOOD_FRAMES && __atomic_exchange_n(&g_pro_try_strike_armed, 0, __ATOMIC_ACQ_REL) == 1) {
         __atomic_store_n(&g_pro_cv_cleared, 1, __ATOMIC_RELEASE);
-        pro_try_strike_clear();
+        if (!MARK_LATER(MG_PRO)) pro_try_strike_clear();
         STAGE("PROTRY: survived %u generated frames (~%u s at 30 fps) -> removed " LOG_DIR "/pro_try-%s.strike",
               n, n / 30u, g_title_id);
         lg("PROTRY: survived %u generated frames (~%u s at 30 fps) -> removed " LOG_DIR "/pro_try-%s.strike\n",
@@ -15619,7 +15719,7 @@ static void late60_note_good_fg_frame(void)
     int one = 1;
     if (n >= LATE60_GOOD_FG_FRAMES &&
         __atomic_compare_exchange_n(&g_late60_strike_armed, &one, 0, 0, __ATOMIC_ACQ_REL, __ATOMIC_RELAXED)) {
-        late60_strike_clear();
+        if (!MARK_LATER(MG_LATE60)) late60_strike_clear();
         STAGE("late60: %u good FG frames completed -> removed " LOG_DIR "/late60-%s.strike",
               n, g_title_id);
     }
@@ -15659,7 +15759,7 @@ static void fgs_pass_gpu(int vout, uint32_t flips)
 {
     if (post_stop(vout, 0)) return;
     const uint32_t why = fgs_gpu_why(fgs_gate_now());
-    if (g_gpu_state < 0 || flips >= INJECT_AFTER_FLIPS + 180u)
+    if (g_gpu_state < 0 || gate_flips(flips) >= INJECT_AFTER_FLIPS + 180u)
         fgs_pass(why, vout, g_gpu_state < 0 ? "the GPU block failed to start" : "the GPU block has not started");
     else fgs_note(why);
 }
@@ -15764,12 +15864,14 @@ static int32_t flip_inner_ex(int has_wl, uint32_t workload, uint32_t count, void
     if (index < 16u) __atomic_store_n(&g_sub_t[index], t_hook_in, __ATOMIC_RELEASE);
     uint64_t prev_flip_t = g_last;
     g_flips++;
-    oom_adapt_flip(g_flips);   // OOMADAPT: FG-off expiry at 720 flips, test crash
+    oom_adapt_flip(gate_flips(g_flips));   // OOMADAPT: FG-off expiry at 720 flips, test crash
     MP_CALL(mp_tick(g_flips));   // memprobe summaries (frames 120, 1800, 9000, then every 18000)
     THUMB_NOTE(index, "game");   // dev builds: frame thumbnail every 60 flips
     if (g_flips == 1) {
 #ifdef VCFG_NETPOOL
+        HK("pool thread");
         NP_CALL(np_start());   // netpool service thread, once (off unless /data/bb_probe/netpool lists the title)
+        HK("first lines");
 #endif
         lg("first SubmitAndFlip%s: count=%u flipMode=%u title=%s\n", has_wl ? "ForWorkload" : "", count, flipMode, g_title_id);
         lg("CLASSIC_BUILD version=%s test=%d target=%d two_buffer=%d status_hook=%d\n", VCFG_TRACE_VERSION, VCFG_2BUF_TEST, tb_title(),
@@ -15796,7 +15898,9 @@ static int32_t flip_inner_ex(int has_wl, uint32_t workload, uint32_t count, void
         if (us < 1000000) { g_cpu_n++; g_cpu_sum_us += (uint32_t)us; if (us > g_cpu_max_us) g_cpu_max_us = (uint32_t)us;
                             g_cpu_ema_us = g_cpu_ema_us ? (g_cpu_ema_us * 7u + (uint32_t)us) / 8u : (uint32_t)us; }
     }
+    HK("tick");
     tick(g_flips, handle, index, flipMode);
+    HK("set-up");
     if (g_flips == 300) mid1080_probe((int32_t)handle);   // diagnostic: /data/bb_probe/mid1080_probe, runs once until mid1080_probe.armed is deleted
     if (g_flips > INJECT_AFTER_FLIPS) og2_tick((int32_t)handle);   // one display group: a temporary group still to drop
     ml_flip((int32_t)handle);   // mids_live.h: buffers for x3 / x4 join between two pairs
@@ -15809,12 +15913,14 @@ static int32_t flip_inner_ex(int has_wl, uint32_t workload, uint32_t count, void
 #endif
 
 #if INJECT
-    if (g_flips == INJECT_AFTER_FLIPS) crash_rotate_stale();   // also when the set-up below is skipped (late60 active)
+    if (g_flips == GATE_ASK_AT) gate_ask();
+    if (g_flips == INJECT_AFTER_FLIPS && __atomic_load_n(&g_late60_active, __ATOMIC_ACQUIRE)) crash_rotate_stale();   // the set-up below does it by itself, and is skipped here
 #ifdef VCFG_NETPOOL
     // netpool: the frame-120 set-up of a listed canvas title waits while the pool is on its way (at most NP_HOLD_US;
     // the game runs native meanwhile, as before frame 120). Not listed: NP_HOLD() is 0, the set-up runs at frame 120.
     if ((g_flips == INJECT_AFTER_FLIPS || g_np_deferred) && !__atomic_load_n(&g_late60_active, __ATOMIC_ACQUIRE)) {
-        g_np_deferred = NP_HOLD() && !np_loader_gone();
+        const int busy = gate_busy(g_flips);   // setup_gate.h; asked first, NP_HOLD may end the other half
+        g_np_deferred = (NP_HOLD() && !np_loader_gone()) || busy;
         if (!g_np_deferred) vout_fg_ctx_init(handle, 0);
     }
 #else
@@ -15825,6 +15931,7 @@ static int32_t flip_inner_ex(int has_wl, uint32_t workload, uint32_t count, void
     if (__atomic_load_n(&g_late60_req, __ATOMIC_ACQUIRE) || __atomic_load_n(&g_late60_active, __ATOMIC_ACQUIRE))
         late60_flip_step(handle, 0);
 
+    HK("frames");
     int hib_skip = 0;
     if (on_sub_hibernation_gate(g_flips)) {
         fgs_note(FGW_HIBERNATION);
@@ -17215,7 +17322,7 @@ int32_t sceVideoOutSubmitFlip_hook(int32_t handle, int32_t index, uint32_t mode,
     if (u_idx < 16u) __atomic_store_n(&g_sub_t[u_idx], t_hook_in, __ATOMIC_RELEASE);
     uint64_t prev_flip_t = g_last;
     uint32_t vf = ++g_vo_submit_flips;
-    oom_adapt_flip(vf);   // OOMADAPT: FG-off expiry at 720 flips, test crash
+    oom_adapt_flip(gate_flips(vf));   // OOMADAPT: FG-off expiry at 720 flips, test crash
     neo_flip();                     // neomap.h: this is the thread that shows the frames
     tb_on_game_submit();
     og2_tick(handle);   // one display group: a temporary group still to drop (returns at once otherwise)
@@ -17252,12 +17359,14 @@ int32_t sceVideoOutSubmitFlip_hook(int32_t handle, int32_t index, uint32_t mode,
     uint64_t raw_dt_us = (prev_flip_t && g_freq) ? ((g_last - prev_flip_t) * 1000000ull / g_freq) : 33366ull;
 
 #if INJECT
-    if (vf == INJECT_AFTER_FLIPS) crash_rotate_stale();
+    if (vf == GATE_ASK_AT) gate_ask();
+    if (vf == INJECT_AFTER_FLIPS && __atomic_load_n(&g_late60_active, __ATOMIC_ACQUIRE)) crash_rotate_stale();
     if (((vf == INJECT_AFTER_FLIPS || (vf > INJECT_AFTER_FLIPS && !g_vout_fg_inited) ||
           (g_cfg.vout_path && !g_vout_fg_inited && (vf + g_flips) >= INJECT_AFTER_FLIPS)) &&
          !__atomic_load_n(&g_late60_active, __ATOMIC_ACQUIRE))
 #ifdef VCFG_NETPOOL
         && !(NP_HOLD() && !np_loader_gone())   // netpool: wait (bounded) for a pending pool; the next frames come back here
+        && !gate_busy(vf)
 #endif
         ) {
         vout_fg_ctx_init((uint32_t)handle, 1);
@@ -20234,6 +20343,10 @@ s32 attr_public __attribute__((force_align_arg_pointer)) plugin_load(s32 argc, c
                 }
             }
         }
+#ifdef VCFG_NETPOOL
+        if (g_canvas_mode) np_park();   // the first flip only lets the thread go
+        gate_park();
+#endif
         if (m == 8 && !g_bench_enabled && !g_canvas_mode)
             STAGE("canvas: title %s stays on classic frame generation (2.36 path: %s)", g_title_id,
                   fp == FGP_CLASSIC ? "the launcher's FG path CLASSIC 2.36" :

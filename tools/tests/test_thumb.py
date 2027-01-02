@@ -101,7 +101,7 @@ class TestThumb(unittest.TestCase):
             if gate_lo <= j < gate_hi:
                 continue
             line = main[main.rfind("\n", 0, j) + 1:main.index("\n", j)]
-            self.assertTrue("THUMB_NOTE" in line or "thumb_live.h" in line, line)
+            self.assertTrue("THUMB_NOTE" in line or "THUMB_IO" in line or "thumb_live.h" in line, line)
 
     def test_crlf(self) -> None:
         self.assertIn(b"\r\n", (SRC / "thumb_live.h").read_bytes())

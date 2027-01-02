@@ -451,8 +451,8 @@ class TestBetaHealSource(unittest.TestCase):
         flip = fn(self.main, "static void oom_adapt_flip(uint32_t n)")
         self.assertIn("if (n == INJECT_AFTER_FLIPS + 600) beta_exp_steady();", flip)
         self.assertIn("if (n == INJECT_AFTER_FLIPS + 600) oom_fg_off_expire();", flip)   # OOMADAPT unchanged
-        self.assertIn("g_flips++;\n    oom_adapt_flip(g_flips);", self.main)
-        self.assertIn("uint32_t vf = ++g_vo_submit_flips;\n    oom_adapt_flip(vf);", self.main)
+        self.assertIn("g_flips++;\n    oom_adapt_flip(gate_flips(g_flips));", self.main)
+        self.assertIn("uint32_t vf = ++g_vo_submit_flips;\n    oom_adapt_flip(gate_flips(vf));", self.main)
 
     def test_watchdog_on_io_thread_before_gate(self) -> None:
         io = fn(self.main, "static void *io_thread(void *arg)")

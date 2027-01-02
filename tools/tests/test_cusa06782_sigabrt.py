@@ -121,6 +121,7 @@ extern void exit(int);
     } \
 } while (0)
 
+#define gate_flips(n) (n)   /* the set-up was not late: test_flip_files.py */
 #define GPU_SZ_BASE 0x20000u
 #define GPU_SZ      0x40000u
 #define WORK_SZ     0x220000u
@@ -1002,6 +1003,7 @@ static int snprintf(char *buf, size_t sz, const char *fmt, ...)
 
 #define LOG_DIR "/data/bb_probe"
 #define INJECT_AFTER_FLIPS 120
+#define gate_flips(n) (n)   /* the set-up was not late: test_flip_files.py */
 #define STAGE(...) do {{}} while (0)
 
 {families_h}

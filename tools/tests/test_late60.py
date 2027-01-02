@@ -452,6 +452,12 @@ static void *g_dump_mem = 0;
 static uint32_t g_dump_req = 0, g_dump_frame = 0;
 static uint32_t g_gv_letters_base = 0;
 static volatile int g_mem_hibernating = 0;
+#define HK(name)
+#define gate_busy(n) 0
+#define gate_flips(n) (n)
+#define gate_ask() ((void)0)
+#define gate_done() 0
+static int g_lg_async, g_in_crash;   /* no io thread here: at once (test_flip_files.py has the other way) */
 {state}
 static struct {{ int ladder, rate_changes; }} g_vs;   // the session summary (vcfg_session.h)
 static uint32_t fg_eff_mult_now(void) {{ return 2u; }}
@@ -1945,13 +1951,18 @@ static int check_late60c_item3_no_io_gate_during_netpool_hold(void) {{
     sim_sustained_30_wins(&g_flips, 300u, 1u, 16);
     CHECK_C(g_late60_req == 1, 3, "expected initial g_late60_req == 1");
 
-    /* Initial req frame: g_late60_req IS 1 -> flip thread MUST take g_io_gate once and arm Step 2 netpool hold */
+    /* Initial req frame: g_late60_req IS 1. The io thread has the gate and may write a file: the flip does not wait for it, the next one asks again,
+     * takes g_io_gate once and arms the Step 2 netpool hold */
     g_count_io_gate_spin = 1;
     g_flip_gate_acqs = 0;
     __atomic_store_n(&g_io_gate, 1u, __ATOMIC_RELEASE);   /* simulate io_thread holding g_io_gate */
     g_flips++;
     sim_gnm_flip_hook(1u);
-    CHECK_C(g_flip_gate_acqs == 1, 3, "expected flip thread to take g_io_gate when g_late60_req == 1");
+    CHECK_C(g_flip_gate_acqs == 0 && g_late60_req == 1 && !g_late60_active, 3, "the flip thread waited for the io thread, or the request is lost");
+    __atomic_store_n(&g_io_gate, 0u, __ATOMIC_RELEASE);
+    g_flips++;
+    sim_gnm_flip_hook(1u);
+    CHECK_C(g_flip_gate_acqs == 0 && __atomic_load_n(&g_io_gate, __ATOMIC_ACQUIRE) == 0u, 3, "the gate is given back");
     CHECK_C(g_np.on == 1 && g_np_deferred == 1 && g_late60_active == 1 && g_late60_req == 0,
             3, "expected Step 2 netpool hold armed with g_late60_req == 0");
 
@@ -1968,15 +1979,19 @@ static int check_late60c_item3_no_io_gate_during_netpool_hold(void) {{
     CHECK_C(g_flip_gate_acqs == 0,
             3, "flip thread acquired g_io_gate during netpool hold frames while g_late60_req == 0!");
 
-    /* External netpool becomes ready -> next flip finishes hold, takes g_io_gate once, and activates Step 2! */
+    /* External netpool becomes ready -> the next flip that finds g_io_gate free finishes the hold and activates Step 2! */
     g_np.st = NP_READY;
     g_np.size = 0x2000000u;
     g_np.base = (uint64_t)(uintptr_t)sim_bump(0x100000u);
     __atomic_store_n(&g_io_gate, 1u, __ATOMIC_RELEASE);
     g_flips++;
     sim_gnm_flip_hook(1u);
+    CHECK_C(g_flip_gate_acqs == 0 && g_late60_req == 1 && g_cv_np == 0, 3, "the io thread has the gate: this flip passes, the request stays");
+    __atomic_store_n(&g_io_gate, 0u, __ATOMIC_RELEASE);
+    g_flips++;
+    sim_gnm_flip_hook(1u);
     g_count_io_gate_spin = 0;
-    CHECK_C(g_flip_gate_acqs == 1 && g_inject_on == 8 && g_cv_np != 0 && g_late60_active == 0,
+    CHECK_C(g_flip_gate_acqs == 0 && g_inject_on == 8 && g_cv_np != 0 && g_late60_active == 0,
             3, "failed to resume and activate Step 2 netpool after hold finished");
     return 1;
 }}

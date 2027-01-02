@@ -172,7 +172,7 @@ def main() -> None:
     cfg = json.loads((ROOT / "config.json").read_text(encoding="utf-8"))
     out = pathlib.Path(tempfile.mkdtemp(prefix="late60_step_"))
     src = out / "t.c"
-    src.write_text(PRELUDE + body + MAIN, encoding="utf-8")
+    src.write_text(PRELUDE + "#define MARK_LATER(m) 0\n#define MARK_KEPT(m) ((void)0)\n" + body + MAIN, encoding="utf-8")
     llvm = pathlib.Path(cfg["llvm_bin"])
     bc = out / "t.bc"
     subprocess.run([str(llvm / "clang.exe"), "--target=x86_64-pc-windows-msvc", "-O0", "-w", "-fno-builtin",

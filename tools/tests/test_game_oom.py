@@ -165,8 +165,8 @@ class TestGameOom(unittest.TestCase):
         flip = func_body(main, "static void oom_adapt_flip(uint32_t n)\n{")
         self.assertIn("if (n == INJECT_AFTER_FLIPS + 600) oom_fg_off_expire();", flip)   # the healthy-session mark
         # both flip counters, so an FG-off start (no save_adapt_ini) clears it too
-        self.assertIn("g_flips++;\n    oom_adapt_flip(g_flips);", main)
-        self.assertIn("uint32_t vf = ++g_vo_submit_flips;\n    oom_adapt_flip(vf);", main)
+        self.assertIn("g_flips++;\n    oom_adapt_flip(gate_flips(g_flips));", main)
+        self.assertIn("uint32_t vf = ++g_vo_submit_flips;\n    oom_adapt_flip(gate_flips(vf));", main)
         exp = func_body(main, "static void oom_fg_off_expire(void)\n{")
         for k in ('"oom_fg_off"', '"oom_safe_prev"', '"framegen"', "safe_state_write(prev);", "sceKernelUnlink(sp);"):
             self.assertIn(k, exp)

@@ -237,6 +237,9 @@ static void lg(const char *fmt, ...) {{
     if (logn + k + 1 < sizeof(logbuf)) {{ memcpy(logbuf + logn, b, k); logn += k; logbuf[logn] = 0; }}
 }}
 #define STAGE(...) do {{}} while (0)
+#define HK(name)
+#define gate_done() 0
+static int g_lg_async;
 static void free_dm_block(void **va, long *ph, size_t *sz, const char *tag) {{
     (void)tag;
     if (*va && *sz) {{

@@ -142,6 +142,7 @@ static int snprintf(char *buf, size_t sz, const char *fmt, ...)
 
 #define LOG_DIR "/data/bb_probe"
 #define VCFG_TRACE_VERSION "2.36"
+#define gate_flips(n) (n)   /* the set-up was not late: test_flip_files.py */
 #define INJECT_AFTER_FLIPS 120
 #define STAGE(...) do {{}} while (0)
 #define lg(...) do {{}} while (0)

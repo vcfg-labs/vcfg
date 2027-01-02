@@ -91,6 +91,7 @@ HARNESS = r"""
 #include "menu_combo.h"
 #include "title_families.h"
 #define LOG_DIR "/data/bb_probe"
+#define gate_flips(n) (n)   /* the set-up was not late: test_flip_files.py */
 #define INJECT_AFTER_FLIPS 120
 #define ASSERT(c) do { if (!(c)) { printf("ASSERT FAILED line %d: %s\nadapt=[%s]\n", __LINE__, #c, vfs_adapt); exit(1); } } while (0)
 __STRUCT__
@@ -125,6 +126,7 @@ static size_t total_shaved_bytes(void) { return 0; }
 static int g_sig = 11;                       /* the crash signal sim_crash reports */
 static uint64_t g_now_us = 0;
 static uint64_t sceKernelGetProcessTime(void) { return g_now_us; }
+static int g_lg_async;   /* no io thread here: at once (test_flip_files.py has the other way) */
 /* save_adapt_ini (main.c) inputs */
 static uint32_t g_last_adapt_sig = 0, g_mem_hibernate_count = 0, g_lp_pauses = 0, g_injects = 0;
 static int g_game_idx_hi = 0, g_vout_fg_inited = 0, g_gv_cal_locked = 0;
@@ -575,7 +577,7 @@ def check_fix3() -> None:
     pas = between(pl, "if (ss_passive) {", "int ss_crash = ")
     assert "g_ss_enabled = 0;" in pas and "if (st == SS_TAKE) st = SS_NONE;" in pas
     # .miss is removed when any start reaches frame 120 (not the one that wrote it) or a reserved one is refused there
-    f120 = between(MAIN_C, "if (!g_late60_active && g_safe_early) {\n        safe_marker(2);", "if (g_is_neo > 0) classic_memo_res_check();")
+    f120 = between(MAIN_C, "if (!g_late60_active && g_safe_early) {\n        if (!gate_done())", "if (g_is_neo > 0) classic_memo_res_check();")
     assert "if (!g_ss_miss_new) ss_miss_drop();" in f120 and "g_ss_memo_boot" not in f120
     assert "ss_miss_write();\n                g_ss_miss_new = 1;" in no_ev
     assert "ss_miss_drop();" in between(c_function(MAIN_C, "ss_on_refuse"), "if (st == SS_DROP) {", "} else if")
@@ -596,6 +598,7 @@ STALE_HARNESS = r"""
 #include <stdio.h>
 #include <string.h>
 #define LOG_DIR "/data/bb_probe"
+#define gate_flips(n) (n)   /* the set-up was not late: test_flip_files.py */
 typedef struct { int64_t tv_sec; int64_t tv_nsec; } ts_t;
 typedef struct { ts_t st_mtim; } Ps4Stat;
 static char g_title_id[16] = "CUSA02299";
