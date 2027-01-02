@@ -707,12 +707,26 @@ static void crash_map_around(int fd_c, int fd_b, uintptr_t addr)
 // SIGTRAP with the code TRAP_TRACE: the CPU has stepped or has met a debug register. That is the trace of a debugger or of a loader, never a fault of the
 // game: nexHEN leaves its breakpoint at the entry of the game armed (CUSA07408, 2 ms behind plugin_load), and the game goes on behind it. So no report,
 // which would switch things off in the next start. RF lets the instruction pass this time, TF ends the stepping. 64 are let go, then it is a report after all.
+// Code 1 is an int3 that somebody has written into code. In a module it is a fault: the game's own stop. In a page that no module owns, in front of the game's
+// first flip, it is the last byte of what a loader has run on the game's thread (players' logs of 2.38-beta4 and beta5: eight titles on two consoles, 1 to 3 ms
+// behind our hooks, every one of these games went on and reached frame 120). RIP stands behind the int3 already.
 #define TRAP_LET 64u
+static int crash_foreign_int3(uintptr_t rip)
+{
+    char where[64];
+    if (g_flips + g_vo_submit_flips) return 0;
+    if (!g_crash_nmods) crash_load_modules();   // the report would ask for the list next
+    if (!g_crash_nmods || crash_resolve_addr(rip - 1u, where, sizeof(where))) return 0;   // a module, the game's image, or memory that the game has mapped itself
+    return crash_addr_readable(rip - 1u, 1u) && *(const volatile uint8_t *)(rip - 1u) == 0xCCu;
+}
 static volatile uint32_t g_trap_n;
 static int crash_is_trace(int sig, const void *info, void *uctx)
 {
-    if (sig != 5 || !info || !uctx || *(const int *)((const uint8_t *)info + 8) != 2) return 0;
+    if (sig != 5 || !info || !uctx) return 0;
+    const int code = *(const int *)((const uint8_t *)info + 8);
+    if (code != 2 && (code != 1 || !crash_foreign_int3((uintptr_t)((uint64_t *)uctx)[28]))) return 0;
     if (__atomic_fetch_add(&g_trap_n, 1u, __ATOMIC_ACQ_REL) >= TRAP_LET) return 0;
+    if (code == 1) return 1;
     uint64_t *fl = &((uint64_t *)uctx)[30];   // RFLAGS
     *fl = (*fl & ~0x100ull) | 0x10000ull;
     return 1;
