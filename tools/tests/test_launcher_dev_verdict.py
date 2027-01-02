@@ -343,6 +343,7 @@ class TestRetryAction(unittest.TestCase):
                 (0, -1, 0, "1:8", "", 1, 1, 0, " retry"), (0, 5, 8, "1:8", "", 1, 1, 0, " retry"),   # the first crash; only a menu was seen
                 (0, -1, 0, "1:8", " crashed 1", 0, 0, 0, " crashed 1"),   # RETRY for something else
                 (0, 5, 9, "1:8", "", 1, 1, 0, None),                # it works in the scene and the game crashed: as ever
+                (1, -1, 0, "0:1", " small counts", 0, 0, 1, None), (1, -1, 0, "0:1", " flat 3 counts", 0, 0, 1, None), (0, -1, 0, "-", " flat 2 counts", 0, 0, 0, " flat 2 counts"),   # the code that asks for the size: of no use
                 (1, -1, 0, "1:8,3:8", " crashed 2", 0, 0, 1, None), (0, 5, 3, "5:8", " crashed 2", 0, 0, 1, None)):   # everything tried; this very size
             case = (none, pick, ok, tried, end, died, report)
             f.write_text(line % (self.ID, none, pick, ok, tried, end) + old)

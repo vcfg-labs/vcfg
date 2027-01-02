@@ -118,6 +118,29 @@ int main(void)
     at = 0; scene(); cb(DISP, 1920, 1088); vp(260, 0, 1400, 1080); tex(SCENE, sw, sh, sp); draw(3); OK(!look(&xy, &wh));
     at = 0; scene(); cb(DISP, 1920, 1088); vp(96, 54, 1728, 972); tex(SCENE, sw, sh, sp); draw(3); OK(look(&xy, &wh) == 1 && wh == XY(1728, 972));
 
+    /* made smaller, and is it enlarged? In the corner at its own size, also through a target in between; three whole looks */
+    sw = 1280; sh = 720; sp = 1280; sr = 768;
+    at = 0; scene(); cb(DISP, 1920, 1088); vp(0, 0, 1280, 720); tex(SCENE, sw, sh, sp); draw(3); hud(0, 0, 1920, 1080); OK(!look(&xy, &wh) && sr_corner(&f) == 1);
+    sr_corner_look(&f, 1); OK(!g_sr_small.looks); g_sr_small.ask = 1; sr_corner_look(&f, 1); sr_corner_look(&f, 0); sr_corner_look(&f, 1); OK(!g_sr_small.said); sr_corner_look(&f, 1); OK(g_sr_small.said == 1);
+    at = 0; scene(); STEP(T1, SCENE, sw, sh, 3); cb(DISP, 1920, 1088); vp(0, 0, 1920, 1080); tex(T1, 1920, 1080, 1920); draw(3); look(&xy, &wh); OK(sr_corner(&f) == 2);
+    sr_corner_look(&f, 1); OK(g_sr_small.said == 2); at = 0; scene(); cb(DISP, 1920, 1088); vp(0, 0, 1280, 720); tex(SCENE, sw, sh, sp); draw(3); look(&xy, &wh); for (int i = 0; i < 9; i++) sr_corner_look(&f, 1); OK(g_sr_small.said == 2);   /* a loading picture later */
+    at = 0; scene(); cb(T1, 1920, 1088); vp(0, 0, 1280, 720); tex(SCENE, sw, sh, sp); draw(3); cb(DISP, 1920, 1088); vp(0, 0, 1920, 1080); tex(T1, 1920, 1080, 1920); draw(3); look(&xy, &wh); OK(sr_corner(&f) == 1);
+    at = 0; scene(); cb(DISP, 1920, 1088); vp(0, 0, 1920, 1080); tex(SCENE, sw, sh, sp); draw(3); vp(0, 0, 1280, 720); tex(SCENE, sw, sh, sp); draw(3); look(&xy, &wh); OK(sr_corner(&f) == 2);   /* a picture in the picture on top */
+    at = 0; scene(); cb(DISP, 1920, 1088); vp(320, 180, 1280, 720); tex(SCENE, sw, sh, sp); draw(3); look(&xy, &wh); OK(sr_corner(&f) == 0);
+    at = 0; scene(); hud(0, 0, 1920, 1080); look(&xy, &wh); OK(sr_corner(&f) == 0);
+    /* does the draw on the display buffer itself say so? A step in between may enlarge by the corners of its texture */
+    for (int k = 0; k < 2; k++) {
+        memset((void *)&g_sr_small, 0, sizeof(g_sr_small)); g_sr_small.ask = 1;
+        at = 0; scene(); if (k) { cb(T1, 1920, 1088); vp(0, 0, 1280, 720); tex(SCENE, sw, sh, sp); draw(3); } cb(DISP, 1920, 1088); vp(0, 0, k ? 1920 : 1280, k ? 1080 : 720); if (k) tex(T1, 1920, 1080, 1920); else tex(SCENE, sw, sh, sp); draw(3); hud(0, 0, 1920, 1080);
+        look(&xy, &wh); for (int i = 0; i < 3; i++) { OK(!g_sr_small.said); sr_corner_look(&f, 1); } OK(g_sr_small.said == 1 && g_sr_small.via == k);
+    }
+    /* four players: a scene of its own in every quarter, the first one in the corner */
+    sw = 960; sh = 540; sp = 1024; sr = 576;
+    at = 0; scene(); cb(DISP, 1920, 1088); for (int i = 0; i < 4; i++) { vp(i & 1 ? 960 : 0, i & 2 ? 540 : 0, 960, 540); tex(SCENE, sw, sh, sp); draw(3); } look(&xy, &wh); OK(sr_corner(&f) == 0);
+    at = 0; scene(); cb(DISP, 1920, 1088); vp(0, 0, 960, 540); tex(SCENE, sw, sh, sp); draw(3); look(&xy, &wh); OK(sr_corner(&f) == 1);
+    /* 75 percent, as on the player's photo */
+    sw = 1440; sh = 810; sp = 1536; sr = 832;
+    at = 0; scene(); cb(DISP, 1920, 1088); vp(0, 0, 1440, 810); tex(SCENE, sw, sh, sp); draw(3); hud(0, 0, 1920, 1080); look(&xy, &wh); OK(sr_corner(&f) == 1 && !g_sr_via);
     /* votes */
     const uint32_t A = XY(96, 54), a = XY(1728, 972), B = XY(48, 27), b = XY(1824, 1026);
     OK(!sr_known() && !sr_size(1742, 980)); OK(!sr_vote(A, a) && !sr_vote(A, a) && g_sr.st == SR_NONE); OK(sr_vote(A, a) == 1 && g_sr.st == SR_SET && g_sr.ser == 1 && g_sr.dirty);
@@ -142,6 +165,8 @@ A_BROKEN = [
     ("scene_rect.h", "anywhere in the picture", "ex > 4 || ex < -4 || ey > 4 || ey < -4 ||", ""),
     ("scene_rect.h", "one look is enough", "#define SR_NEED 3u", "#define SR_NEED 1u"),
     ("scene_rect.h", "the old one goes on while it moves", "if (g_sr.st == SR_SET && g_sr.wh) g_sr.st = SR_MOVES; return 0;", "return 0;"),
+    ("scene_rect.h", "a target in between is the same", "        g_sr_via |= s != &f->blit[i];\n", ""),
+    ("scene_rect.h", "a split screen is a small picture", "return small && !beside;", "return small;"),
 ]
 
 # ---- B: the shaders on the host

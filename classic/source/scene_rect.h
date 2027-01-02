@@ -20,6 +20,9 @@ static struct {
     uint32_t looks; int dirty;
 } g_sr;
 
+// The render mode asks (render_mode.h): it has made the scene smaller, and the display buffer is as large as ever. Does the game enlarge the scene for it?
+static struct { volatile int ask, said, via; uint32_t n, looks; } g_sr_small;   // said: 0 not known, 1 = the picture is small on the screen, 2 = it fills it. via: see sr_corner
+
 static int sr_known(void) { return g_sr.st != SR_NONE && g_sr.wh; }
 // a scene of this size fills the rectangle: its shape, half to twice its size
 static int sr_size(uint32_t w, uint32_t h)
@@ -97,4 +100,37 @@ static int sr_read(const pm4_frame_t *f, uint32_t *xy, uint32_t *wh)
         return 1;
     }
     return 0;
+}
+// what one frame says of that: 1 = the only way from the display to the scene puts it into the corner at its own size, 2 = one fills the screen, 0 nothing.
+// A second scene beside it is a split screen: nothing. g_sr_via: there is a target in between, and the step that reads that one may enlarge by the corners
+// of its texture, which nobody sees here
+static int g_sr_via;
+static int sr_corner(const pm4_frame_t *f)
+{
+    int small = 0, beside = 0;
+    g_sr_via = 0;
+    for (uint32_t i = 0; i < f->nblit && i < PM4_MAX_BLIT; i++) {
+        const pm4_blit_t *s = NULL;
+        float r[4];
+        if (!f->blit[i].disp || !sr_follow(f, i, r, &s)) continue;
+        const int x = (int)(r[0] + (r[0] < 0.f ? -.5f : .5f)), y = (int)(r[1] + (r[1] < 0.f ? -.5f : .5f)), w = (int)(r[2] + .5f), h = (int)(r[3] + .5f);
+        if (w + 4 >= (int)f->pic_w && h + 4 >= (int)f->pic_h) return 2;
+        const int dw = w - (int)s->tex_w, dh = h - (int)s->tex_h;
+        beside |= x > 1 || y > 1;
+        if (x > 1 || x < -1 || y > 1 || y < -1 || dw > 2 || dw < -2 || dh > 2 || dh < -2 || w * 10 >= (int)f->pic_w * 9 || h * 10 >= (int)f->pic_h * 9) continue;
+        small = 1;
+        g_sr_via |= s != &f->blit[i];
+    }
+    return small && !beside;
+}
+static void sr_corner_look(const pm4_frame_t *f, int whole)   // three whole looks that agree; one that fills the screen ends it
+{
+    if (!g_sr_small.ask || g_sr_small.said == 2) return;
+    const int c = sr_corner(f);
+    g_sr_small.looks++;
+    if (c == 2) { g_sr_small.n = 0; g_sr_small.said = 2; }
+    else if (c == 1 && whole) {
+        g_sr_small.via |= g_sr_via;
+        if (++g_sr_small.n >= SR_NEED) g_sr_small.said = 1;
+    }
 }

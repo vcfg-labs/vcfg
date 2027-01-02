@@ -5230,6 +5230,7 @@ static void scene_moved_tick(uint64_t now)
     scene_clear_search();
     memset(&g_scene, 0, sizeof(g_scene)); memset(&g_scene_next, 0, sizeof(g_scene_next));
     __atomic_store_n(&g_scene_wh, 0u, __ATOMIC_RELEASE);
+    memset((void *)&g_sr_small, 0, sizeof(g_sr_small));   // what it says is about the old size
     g_scene_ask = 1;
     (void)__atomic_compare_exchange_n(&g_scene_moved, &t, 0ull, 0, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE);   // told again: once more
 }
@@ -7034,6 +7035,13 @@ int gv_scene_rect(float r[4], uint32_t *ser)
     r[0] = (float)(xy >> 16); r[1] = (float)(xy & 0xFFFFu); r[2] = (float)(wh >> 16); r[3] = (float)(wh & 0xFFFFu);
     *ser = s;
     return __atomic_load_n(&g_sr.st, __ATOMIC_ACQUIRE) == SR_SET && g_sr.ser == s ? 1 : -1;
+}
+// render_mode.h: from now on somebody looks. 1 = small, as far as the draws tell, 2 = and the draw on the display buffer itself says so
+int gv_scene_small(void)
+{
+    if (__atomic_load_n(&g_scene_moved, __ATOMIC_ACQUIRE)) return 0;   // the looks were at the old size
+    g_sr_small.ask = 1;
+    return g_sr_small.said != 1 ? 0 : g_sr_small.via ? 1 : 2;
 }
 int gv_scene_rect_wanted(void) { return sr_known() && g_mvfg && !g_scan_only; }
 void gv_scene_rect_ready(int on) { __atomic_store_n(&g_sr.ready, on, __ATOMIC_RELEASE); }
