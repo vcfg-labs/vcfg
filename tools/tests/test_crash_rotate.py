@@ -6,9 +6,10 @@ safe-<id>.state is not reset after a good start: state 1 / 2 is the reason the s
 """
 import pathlib
 import re
-import shutil
 import subprocess
 import tempfile
+
+import host_cc
 
 ROOT = pathlib.Path(__file__).resolve().parents[2]
 SRC = (ROOT / "classic" / "source" / "main.c").read_text(encoding="utf-8").replace("\r\n", "\n")
@@ -43,8 +44,8 @@ def test_frame_120_is_reached_in_passive_mode():
 
 def test_every_frame_120_path_calls_it():
     # gnm path (also with late60 active, where vout_fg_ctx_init is skipped) and the VideoOut path
-    assert "if (g_flips == INJECT_AFTER_FLIPS) crash_rotate_stale();" in SRC
-    assert "if (vf == INJECT_AFTER_FLIPS) crash_rotate_stale();" in SRC
+    assert "if (g_flips == INJECT_AFTER_FLIPS && __atomic_load_n(&g_late60_active, __ATOMIC_ACQUIRE)) crash_rotate_stale();" in SRC
+    assert "if (vf == INJECT_AFTER_FLIPS && __atomic_load_n(&g_late60_active, __ATOMIC_ACQUIRE)) crash_rotate_stale();" in SRC
     assert SRC.index("static int crash_rotate_stale(void)") < SRC.index("static void vout_fg_ctx_init(")
 
 
@@ -54,14 +55,12 @@ def test_rotate_is_once_and_keeps_this_starts_report():
     assert "crash_report_is_old(g_crash_old_seen, g_crash_old_sec, g_crash_old_nsec" in f
     assert "boot_rotate_prev(cpath, ppath)" in f
     # the mtime is taken in plugin_load, after the version check, before anything of this start can write a report
-    load = SRC[SRC.index("    check_title_version_upgrade();\n    crash_old_snapshot();"):]
-    assert load.index("crash_old_snapshot();") < load.index("STAGE(\"plugin_load enter")
+    load = SRC[SRC.index("plugin_load(s32 argc, const char *argv[])"):]
+    assert load.index("check_title_version_upgrade();") < load.index("crash_old_snapshot();") < load.index("HOOK(sceVideoOutRegisterBuffers")   # the crash handler is installed by the hooks
 
 
 def test_old_report_decision_host_compiled():
     fn = body("static int crash_report_is_old(int seen, int64_t old_sec, int64_t old_nsec, int64_t sec, int64_t nsec)") + "\n}\n"
-    cc = shutil.which("clang") or shutil.which("cc")
-    assert cc, "no C compiler"
     src = "#include <stdio.h>\n#include <stdint.h>\n" + fn + r"""
 int main(void)
 {
@@ -77,8 +76,8 @@ int main(void)
     with tempfile.TemporaryDirectory() as td:
         c = pathlib.Path(td) / "t.c"
         c.write_text(src, encoding="utf-8")
-        subprocess.run([cc, "-Wall", str(c), "-o", str(pathlib.Path(td) / "t")], check=True)
-        out = subprocess.run([str(pathlib.Path(td) / "t")], check=True, capture_output=True, text=True).stdout.strip()
+        subprocess.run(host_cc.cmd("-Wall", str(c), "-o", str(pathlib.Path(td) / "t.exe")), check=True)
+        out = subprocess.run([str(pathlib.Path(td) / "t.exe")], check=True, capture_output=True, text=True).stdout.strip()
     assert out == "0 1 0 0 1", out
 
 
@@ -104,8 +103,6 @@ def test_safe_state_is_not_reset_after_a_good_start():
 def _run_model(cases):
     """crash_rotate_stale on a fake file system: the real function body with its console calls mapped to a dict."""
     fn = body("static int crash_rotate_stale(void)") + "\n}\n"
-    cc = shutil.which("clang") or shutil.which("cc")
-    assert cc, "no C compiler"
     src = r"""
 #include <stdio.h>
 #include <string.h>
@@ -113,7 +110,7 @@ def _run_model(cases):
 #define LOG_DIR "/d"
 typedef struct { struct { int64_t tv_sec, tv_nsec; } st_mtim; } Ps4Stat;
 static char g_title_id[] = "CUSA00001";
-static int have_c, have_p; static int64_t c_s, c_n;
+static int have_c, have_p, g_in_crash; static int64_t c_s, c_n;
 static int g_crash_old_seen = 0, g_crash_rot_done = 0, g_crash_rot_ret = 1;
 static int64_t g_crash_old_sec = 0, g_crash_old_nsec = 0;
 static int ps4_stat(const char *p, Ps4Stat *s) { if (!have_c) return -1; s->st_mtim.tv_sec = c_s; s->st_mtim.tv_nsec = c_n; return 0; }
@@ -140,10 +137,17 @@ int main(void)
     with tempfile.TemporaryDirectory() as td:
         c = pathlib.Path(td) / "m.c"
         c.write_text(src, encoding="utf-8")
-        subprocess.run([cc, "-Wall", "-Wno-unused-function", str(c), "-o", str(pathlib.Path(td) / "m")], check=True)
-        return subprocess.run([str(pathlib.Path(td) / "m")], check=True, capture_output=True, text=True).stdout.splitlines()
+        subprocess.run(host_cc.cmd("-Wall", "-Wno-unused-function", str(c), "-o", str(pathlib.Path(td) / "m.exe")), check=True)
+        return subprocess.run([str(pathlib.Path(td) / "m.exe")], check=True, capture_output=True, text=True).stdout.splitlines()
 
 
 def test_rotate_behaviour_on_a_model_file_system():
     out = _run_model(None)
     assert out == ["old 0 c0 p1 again 0", "same 1 c1 p0", "new 1 c1 p0", "none 1 c0 p1"], out
+
+
+if __name__ == "__main__":   # run_all.py starts the file: without this nothing ran
+    for _name, _f in list(globals().items()):
+        if _name.startswith("test_") and callable(_f):
+            _f()
+    print("test_crash_rotate: OK")

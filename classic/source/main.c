@@ -15486,11 +15486,13 @@ static void vout_fg_ctx_init(uint32_t handle, int from_vout)
     int crash_rot = crash_rotate_stale();
     if (crash_rot < 0) lg("crash rotate failed: ret 0x%x\n", (unsigned)crash_rot);
     if (!g_late60_active && g_safe_early) {
+        if (!gate_done()) {   // the gate's thread has done these three (setup_gate.h): here the picture stood for 0.9 to 1.5 s (CUSA09171)
         safe_marker(2);
         safe_arrived();
         // scanout_share: a start reached frame 120 -> the silent ends are no longer consecutive; the start that
         // wrote .miss itself keeps it (it is the one after the silent end, its frame 120 says nothing about it)
         if (!g_ss_miss_new) ss_miss_drop();
+        }
         STAGE("safe mode: the early start reached frame %d (%s) -> marker set; crash report %s", INJECT_AFTER_FLIPS,
               from_vout ? "VideoOutSubmitFlip" : "SubmitAndFlip",
               crash_rot == 0 ? "rotated to .prev" : crash_rot > 0 ? "absent (.prev kept)" : "rotate FAILED");

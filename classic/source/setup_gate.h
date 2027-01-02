@@ -8,6 +8,15 @@
 enum { GATE_NONE, GATE_PARKED, GATE_ASKED, GATE_FREE };
 static volatile int g_gate;
 static volatile uint64_t g_gate_t;
+static int crash_rotate_stale(void);
+static void gate_marks(void)   // what frame 120 writes about this start, before the set-up as ever: it was reached, and the old crash report is an old one
+{
+    crash_rotate_stale();
+    if (g_late60_active || !g_safe_early) return;
+    safe_marker(2);
+    safe_arrived();
+    if (!g_ss_miss_new) ss_miss_drop();   // vout_fg_ctx_init says why not always
+}
 static void *gate_thread(void *arg)
 {
     (void)arg;
@@ -23,6 +32,7 @@ static void *gate_thread(void *arg)
     if (fd >= 0) { (void)sceKernelRead(fd, c, sizeof(c)); sceKernelClose(fd); }
     fd = sceKernelOpen(LOG_DIR "/gate.tmp", 0x601, 0666);
     if (fd >= 0) { (void)sceKernelWrite(fd, "1", 1); sceKernelClose(fd); sceKernelUnlink(LOG_DIR "/gate.tmp"); }
+    gate_marks();
     crash_load_modules();   // the set-up would do it, and need not any more (gate_done)
     const uint32_t ms = (uint32_t)((sceKernelGetProcessTime() - t) / 1000u);
     g_lg_early = 0;

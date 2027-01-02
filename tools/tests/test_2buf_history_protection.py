@@ -278,6 +278,7 @@ static void stage_nop(const char *fmt, ...) {{ (void)fmt; }}
 static void lg(const char *fmt, ...) {{ (void)fmt; }}
 #define STAGE(...) stage_nop(__VA_ARGS__)
 #define HK(name)
+#define gate_done() 0
 #define klog(...)  stage_nop(__VA_ARGS__)
 
 // ---- Simulated OrbisOS DirectMemory & FlexibleMemory kernel ----

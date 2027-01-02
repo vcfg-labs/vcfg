@@ -64,3 +64,10 @@ def test_netpool_autostart_hint():
     assert len(hints) == 2 and "errno 61" in hints[0] and "errno" not in hints[1], hints
     # retry logic untouched: the result mapping is still the same
     assert "*res = rc == 0 ? PH_SEND_SENT : rc == -2 ? PH_SEND_NOCONN : PH_SEND_FAILED;" in PH
+
+
+if __name__ == "__main__":   # run_all.py starts the file: without this nothing ran
+    for _name, _f in list(globals().items()):
+        if _name.startswith("test_") and callable(_f):
+            _f()
+    print("test_launcher_plugin_diag: OK")

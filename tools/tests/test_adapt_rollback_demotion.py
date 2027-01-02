@@ -577,7 +577,7 @@ def check_fix3() -> None:
     pas = between(pl, "if (ss_passive) {", "int ss_crash = ")
     assert "g_ss_enabled = 0;" in pas and "if (st == SS_TAKE) st = SS_NONE;" in pas
     # .miss is removed when any start reaches frame 120 (not the one that wrote it) or a reserved one is refused there
-    f120 = between(MAIN_C, "if (!g_late60_active && g_safe_early) {\n        safe_marker(2);", "if (g_is_neo > 0) classic_memo_res_check();")
+    f120 = between(MAIN_C, "if (!g_late60_active && g_safe_early) {\n        if (!gate_done())", "if (g_is_neo > 0) classic_memo_res_check();")
     assert "if (!g_ss_miss_new) ss_miss_drop();" in f120 and "g_ss_memo_boot" not in f120
     assert "ss_miss_write();\n                g_ss_miss_new = 1;" in no_ev
     assert "ss_miss_drop();" in between(c_function(MAIN_C, "ss_on_refuse"), "if (st == SS_DROP) {", "} else if")

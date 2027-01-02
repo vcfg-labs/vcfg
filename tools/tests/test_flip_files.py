@@ -108,6 +108,8 @@ static void part_d(void)
     SLOW_FILE("b", now_us += 2000000u); OK(g_sf.ms == 2000u && !strcmp(g_sf.what, "b")); SLOW_FILE("c", now_us += 900000u); OK(!strcmp(g_sf.what, "b"));
     SLOW_FILE("d", now_us += 7900000u); OK(g_sf.ms == 7900u && !strcmp(g_sf.what, "d"));
 }
+static int g_late60_active, g_safe_early = 1, g_ss_miss_new; static int safe_marker(int op) { did(op == 2 ? "reached" : "?"); return 1; }
+static void safe_arrived(void) { did("arrived"); } static void ss_miss_drop(void) { did("miss-"); }
 static volatile int g_lg_early; static int n_drain, asks; static void lg_drain(void) { n_drain++; }
 static int made; static void *(*thr)(void *); typedef int OrbisPthread;
 static int scePthreadCreate(OrbisPthread *t, const void *a, void *(*f)(void *), void *x, const char *n) { thr = f; return made; }
@@ -115,13 +117,15 @@ static int d_open, d_read, d_unl, d_mods; static void crash_load_modules(void) {
 #define sceKernelOpen(p, f, m) (d_open++, now_us += 2100000u, 5)
 #define sceKernelUnlink(p) (d_unl += !strcmp(p, "/d/gate.tmp"))
 __GATE__
+static int crash_rotate_stale(void) { did("rotate"); return 1; }
 static void slept(void) { asks--; if (asks == 8) g_flips = 1; if (!asks) g_gate = GATE_ASKED; }
 static void part_e(void)
 {
     OK(!gate_busy(120)); made = -1; gate_park(); OK(g_gate == GATE_NONE && !gate_busy(120));       /* no thread: as it always has been */
     made = 0; gate_park(); OK(g_gate == GATE_PARKED); gate_park(); gate_ask(); OK(g_gate == GATE_ASKED && gate_busy(120));
     now_us += GATE_WAIT_US - 1u; OK(gate_busy(120)); now_us += 1u; OK(!gate_busy(120));             /* never longer */
-    g_gate = GATE_PARKED; OK(gate_busy(120) && g_gate == GATE_ASKED); g_lg_early = 1; n_drain = 0; thr(NULL); OK(!g_lg_early && n_drain == 1); OK(d_open == 2 && d_read == 1 && d_unl == 1 && d_mods == 1 && gate_done() && g_gate == GATE_FREE && !gate_busy(120)); gate_ask(); OK(!gate_busy(120));
+    g_gate = GATE_PARKED; OK(gate_busy(120) && g_gate == GATE_ASKED); g_lg_early = 1; n_drain = 0; order[0] = 0; thr(NULL); OK(!g_lg_early && n_drain == 1 && !strcmp(order, "rotate reached arrived miss- "));
+    order[0] = 0; g_ss_miss_new = 1; gate_marks(); g_safe_early = 0; gate_marks(); g_safe_early = g_late60_active = 1; gate_marks(); g_late60_active = g_ss_miss_new = 0; OK(!strcmp(order, "rotate reached arrived rotate rotate ")); OK(d_open == 2 && d_read == 1 && d_unl == 1 && d_mods == 1 && gate_done() && g_gate == GATE_FREE && !gate_busy(120)); gate_ask(); OK(!gate_busy(120));
     OK(GATE_ASK_AT < INJECT_AFTER_FLIPS);
     /* the lines of the first flips: none before flip 1, then the gate's thread writes them every 10 ms until it is asked */
     g_gate = GATE_PARKED; g_flips = 0; n_drain = 0; asks = 12; on_sleep = slept; thr(NULL); on_sleep = NULL; OK(n_drain == 10 && !g_lg_early); g_flips = 0;   /* 8 .. 0, and the last one */
@@ -174,6 +178,9 @@ def main() -> None:
     # both flip hooks ask, and both set-ups wait
     assert MAIN.count("== GATE_ASK_AT) gate_ask();") == 2 and MAIN.count("gate_busy(") == 2 and MAIN.count("        gate_park();") == 1
     assert "const int busy = gate_busy(g_flips);" in MAIN and "g_np_deferred = (NP_HOLD() && !np_loader_gone()) || busy;" in MAIN
+    ctx = MAIN[MAIN.index("static void vout_fg_ctx_init(uint32_t handle, int from_vout)\n{"):]
+    i = ctx.index("if (!gate_done()) {")
+    assert i < ctx.index("safe_marker(2);") < ctx.index("ss_miss_drop();") < ctx.index("        }\n", i) < ctx.index("safe_try_activate(")   # never twice, and before the set-up
     io = fn(MAIN, "static void *io_thread(void *arg)")
     assert io.index("steady_io();") < io.index("marks_io();") < io.index("np_log_io();") < io.index("guards_rest_io(")
     assert "#define CAMVEC_CRASHED() do { marks_crashed(); camvec_crashed(); } while (0)" in MAIN
