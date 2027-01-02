@@ -572,11 +572,10 @@ static void lg_write(const char *buf)
 static char g_lgq[LGQ_N][384];
 static volatile uint32_t g_lgq_w = 0, g_lgq_r = 0, g_lgq_lock = 0, g_lgq_drop = 0;
 static volatile int g_lg_async = 0;
-// With the debug log on, the first seconds of a game start are written straight to disk on the calling thread (not
-// through the queue), so a crash during loading keeps every line. Later lines go through the queue as before.
-#define LG_SYNC_US 10000000ull
+// From the first flip on no line is written on the calling thread: while a game loads, one waited 1.0 to 1.5 s (CUSA10213, CUSA02532) and the picture with it.
+// The gate's thread writes them (setup_gate.h, every 10 ms) until the io thread is there. What a crash while loading needs is in boot-<TITLE>.txt (STAGE).
+static volatile int g_lg_early;
 static uint64_t g_boot_t0;
-static int lg_sync_window(void) { return g_log && g_boot_t0 && sceKernelGetProcessTime() - g_boot_t0 < LG_SYNC_US; }
 static int lgq_trylock(void)
 {
     for (int i = 0; i < 2000; i++)
@@ -605,7 +604,7 @@ static void lg_put_boot(char *buf)
 static void lg_put(char *buf)
 {
     if (__atomic_load_n(&g_pl_in, __ATOMIC_ACQUIRE)) { lg_put_boot(buf); return; }
-    if (g_lg_async && !lg_sync_window()) {
+    if (g_lg_async || g_lg_early) {
         if (lgq_trylock()) {
             if (g_lgq_w - g_lgq_r < LGQ_N) { memcpy(g_lgq[g_lgq_w % LGQ_N], buf, sizeof(g_lgq[0])); g_lgq_w++; } else g_lgq_drop++;
             lgq_unlock();

@@ -45,7 +45,7 @@ PRE = r"""
 #define PRODIAG_ENABLED 1
 static int g_lg_async, g_in_crash; static uint32_t g_flips, g_vo_submit_flips; static char g_title_id[] = "CUSA00001";
 static uint64_t now_us; static uint64_t sceKernelGetProcessTime(void) { return now_us; }
-static void sceKernelUsleep(uint32_t us) { now_us += us; }
+static void (*on_sleep)(void); static void sceKernelUsleep(uint32_t us) { now_us += us; if (on_sleep) on_sleep(); }
 static char order[400]; static int files;                 /* what has touched the disk */
 static void did(const char *s) { strcat(order, s); strcat(order, " "); files++; }
 """
@@ -108,19 +108,23 @@ static void part_d(void)
     SLOW_FILE("b", now_us += 2000000u); OK(g_sf.ms == 2000u && !strcmp(g_sf.what, "b")); SLOW_FILE("c", now_us += 900000u); OK(!strcmp(g_sf.what, "b"));
     SLOW_FILE("d", now_us += 7900000u); OK(g_sf.ms == 7900u && !strcmp(g_sf.what, "d"));
 }
+static volatile int g_lg_early; static int n_drain, asks; static void lg_drain(void) { n_drain++; }
 static int made; static void *(*thr)(void *); typedef int OrbisPthread;
 static int scePthreadCreate(OrbisPthread *t, const void *a, void *(*f)(void *), void *x, const char *n) { thr = f; return made; }
 static int d_open, d_read, d_unl, d_mods; static void crash_load_modules(void) { d_mods++; } static long sceKernelRead(int fd, void *b, size_t n) { d_read++; return 1; }
 #define sceKernelOpen(p, f, m) (d_open++, now_us += 2100000u, 5)
 #define sceKernelUnlink(p) (d_unl += !strcmp(p, "/d/gate.tmp"))
 __GATE__
+static void slept(void) { asks--; if (asks == 8) g_flips = 1; if (!asks) g_gate = GATE_ASKED; }
 static void part_e(void)
 {
     OK(!gate_busy(120)); made = -1; gate_park(); OK(g_gate == GATE_NONE && !gate_busy(120));       /* no thread: as it always has been */
     made = 0; gate_park(); OK(g_gate == GATE_PARKED); gate_park(); gate_ask(); OK(g_gate == GATE_ASKED && gate_busy(120));
     now_us += GATE_WAIT_US - 1u; OK(gate_busy(120)); now_us += 1u; OK(!gate_busy(120));             /* never longer */
-    g_gate = GATE_PARKED; OK(gate_busy(120) && g_gate == GATE_ASKED); thr(NULL); OK(d_open == 2 && d_read == 1 && d_unl == 1 && d_mods == 1 && gate_done() && g_gate == GATE_FREE && !gate_busy(120)); gate_ask(); OK(!gate_busy(120));
+    g_gate = GATE_PARKED; OK(gate_busy(120) && g_gate == GATE_ASKED); g_lg_early = 1; n_drain = 0; thr(NULL); OK(!g_lg_early && n_drain == 1); OK(d_open == 2 && d_read == 1 && d_unl == 1 && d_mods == 1 && gate_done() && g_gate == GATE_FREE && !gate_busy(120)); gate_ask(); OK(!gate_busy(120));
     OK(GATE_ASK_AT < INJECT_AFTER_FLIPS);
+    /* the lines of the first flips: none before flip 1, then the gate's thread writes them every 10 ms until it is asked */
+    g_gate = GATE_PARKED; g_flips = 0; n_drain = 0; asks = 12; on_sleep = slept; thr(NULL); on_sleep = NULL; OK(n_drain == 10 && !g_lg_early); g_flips = 0;   /* 8 .. 0, and the last one */
     /* the frames behind a late set-up are counted from it: 720 comes once, 600 flips later, and nothing of 120 .. 719 before */
     g_gate_late = 0; OK(gate_flips(119) == 119 && gate_flips(720) == 720); g_gate = GATE_PARKED; now_us += 1000000u; int at = 0, n720 = 0;
     for (uint32_t n = 1; n <= 2000; n++) {

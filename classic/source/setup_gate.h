@@ -11,7 +11,12 @@ static volatile uint64_t g_gate_t;
 static void *gate_thread(void *arg)
 {
     (void)arg;
-    while (__atomic_load_n(&g_gate, __ATOMIC_ACQUIRE) == GATE_PARKED) sceKernelUsleep(10000);
+    while (__atomic_load_n(&g_gate, __ATOMIC_ACQUIRE) == GATE_PARKED) {
+        sceKernelUsleep(10000);
+        if (!(g_flips + g_vo_submit_flips)) continue;   // stdio is not usable before the game runs (boot_stage.h)
+        g_lg_early = 1;
+        lg_drain();
+    }
     const uint64_t t = sceKernelGetProcessTime();
     char c[64];
     int fd = sceKernelOpen(LOG_DIR "/config.ini", 0, 0);
@@ -20,6 +25,8 @@ static void *gate_thread(void *arg)
     if (fd >= 0) { (void)sceKernelWrite(fd, "1", 1); sceKernelClose(fd); sceKernelUnlink(LOG_DIR "/gate.tmp"); }
     crash_load_modules();   // the set-up would do it, and need not any more (gate_done)
     const uint32_t ms = (uint32_t)((sceKernelGetProcessTime() - t) / 1000u);
+    g_lg_early = 0;
+    lg_drain();   // what the flips have said meanwhile, before the lines of the set-up
     __atomic_store_n(&g_gate, GATE_FREE, __ATOMIC_RELEASE);
     if (ms >= 100u) lg("SET-UP: the system was busy with the game for %u ms, frame %u waited for it\n", ms, (unsigned)INJECT_AFTER_FLIPS);
     return NULL;
