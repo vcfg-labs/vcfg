@@ -72,7 +72,7 @@ int  gv_mvfg_on(void);
 int  gv_canvas_vec_state(void);
 int  gv_scene_rect(float r[4], uint32_t *ser);   // scene_rect.h
 #define GV_HAS_SCENE_SMALL 1
-int  gv_scene_small(void);                       // the scene was made smaller: 1 = the game puts it on the screen as small as it is
+int  gv_scene_small(void);                       // the scene was made smaller: over 0 = the game puts it on the screen as small as it is, 2 = with the draw on the display buffer itself
 int  gv_scene_rect_wanted(void);
 void gv_scene_rect_ready(int on);
 int  gv_mvfg_wide_px(void);

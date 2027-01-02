@@ -11,7 +11,9 @@
 //   good       the game's own scan-out has the size asked for and no main target is larger -> "pick", used from then on
 //              or it is 1920x1080 as ever and the scene alone has the size (rm_scene): the game scales its picture up itself
 //   no effect  anything else: the mark goes, the next start tries the next candidate; where the game's code asks for the size (rm_is_reader):
-//              it may have been a menu, so this start goes on looking and the next one tries the same again
+//              it may have been a menu, so this start goes on looking and the next one tries the same again. Three starts in which the scene
+//              itself has shown no effect for a minute (rm_flat), or a scene that the game puts on the screen as small as it is: the game gets its
+//              own value back while it runs, and the next starts leave it alone until the player asks again (row Off and on, RETRY)
 // Every start settles the mark of the one before. That start died when it left a crash report, or before the verdict had
 // stopped showing frames or stood without one for RM_BLACK_US. The candidate is then not used again at that size (a proven one:
 // after the second time in a row) and this start goes on with the next one. A game the player closed early costs nothing. One that
@@ -50,6 +52,9 @@
 #define RM_MAX_CRASHED 2
 #define RM_NOEFF 4               // RmRec.seen: "no effect so far" (rm_unseen), only a crash report counts from there
 #define RM_MAX_TRIES 6
+#define RM_FLATS 3              // see "no effect" above
+#define RM_FLAT_S 60            // seconds of play in front of such a scene. Under a minute is a title screen (a menu with a scene in it)
+#define RM_FLAT_SCANS 3u
 #define RM_FLIPS 900u
 #define RM_BLACK_US 40000000ull // from plugin_load; the slowest game seen shows its 120th frame after 23 s
 #define RM_SURE 5              // seconds in a row the verdict has to be the same
@@ -124,6 +129,7 @@ typedef struct {
     int foreign;                                  // UNSCALE cannot undo the scaler of this game
     int crashed, left, retry;                     // crashed starts on trial since a size was proven; the last start's candidate had its verdict, no
                                                   // good, and stayed in the game (g_rm_left); RETRY in the launcher has moved the crash report to .prev
+    int small, flat;                              // the code that asks for the size: its scene stays small on the screen; starts without effect, RM_FLATS end it
     int counts;                                   // written by a version that counts the crashes (2.38-beta5): "crashed" missing means none
     int ntried;
     struct { uint16_t k, why; } tried[RM_TRIED];
@@ -176,7 +182,7 @@ static int rm_tried_read(const char *s, RmRec *r)
 }
 // One line at *s into r, *s behind it. 0 = not usable: damaged, another title's, or empty.
 // Behind "end", where older versions do not read: "scaler" = the game enlarges the smaller scene itself, but not in the way UNSCALE
-// (upscale.h) can undo, so the next starts leave it alone. It has to be the first word there. "crashed 2", "left", "retry": see RmRec.
+// (upscale.h) can undo, so the next starts leave it alone. It has to be the first word there. "crashed 2", "left", "retry", "small", "flat 2": see RmRec.
 static int rm_read_line(const char **s, const char *title, RmRec *r)
 {
     char k[12], v[160];
@@ -211,6 +217,8 @@ static int rm_read_line(const char **s, const char *title, RmRec *r)
         else if (!strcmp(k, "crashed")) rm_int(rm_word(s, v, sizeof(v)), 0, 99, &r->crashed);
         else if (!strcmp(k, "left")) r->left = 1;
         else if (!strcmp(k, "counts")) r->counts = 1;
+        else if (!strcmp(k, "small")) r->small = 1;
+        else if (!strcmp(k, "flat")) rm_int(rm_word(s, v, sizeof(v)), 0, 99, &r->flat);
         else if (!strcmp(k, "retry")) r->retry = 1;
     }
     while (**s && **s != '\n') (*s)++;
@@ -234,7 +242,8 @@ static int rm_write(char *out, size_t cap, const char *title, const RmRec *rec, 
             at += (size_t)snprintf(out + at, cap - at, "%s%u:%u", j ? "," : "", r->tried[j].k, r->tried[j].why);
         if (at < cap) at += (size_t)snprintf(out + at, cap - at, "%s end%s", r->ntried ? "" : "-", r->foreign ? " scaler" : "");
         if (at < cap && r->crashed) at += (size_t)snprintf(out + at, cap - at, " crashed %d", r->crashed);
-        if (at < cap) at += (size_t)snprintf(out + at, cap - at, "%s%s\n", r->left ? " left" : "", r->counts ? " counts" : "");
+        if (at < cap && r->flat) at += (size_t)snprintf(out + at, cap - at, " flat %d", r->flat);
+        if (at < cap) at += (size_t)snprintf(out + at, cap - at, "%s%s%s\n", r->small ? " small" : "", r->left ? " left" : "", r->counts ? " counts" : "");
     }
     return at < cap ? (int)at : 0;
 }
@@ -418,6 +427,7 @@ static void rm_verdict(RmRec *r, int k, int mode, int good, int seen)   // seen 
     if (!(r->ok >> mode & 1)) r->again = 0;
     r->ok |= 1 << mode | (seen != 0);
     if (seen) r->crashed = 0;
+    if (seen) r->flat = 0;
     r->open = k;   // the mark stays: a crash later in the game counts too
     r->none = 0;
     for (int i = 0; i < r->ntried; i++) if (r->tried[i].k == k) r->tried[i].why &= (uint16_t)~(1 | 1 << mode);
@@ -432,6 +442,25 @@ static void rm_unseen(RmRec *r, int k, int mode)
     if (r->pick != k) return;
     r->ok &= ~(1 << mode);
     if (!(r->ok & 0x1E)) r->pick = -1, r->ok = 0;
+}
+// The code that asks for the size is the right place and still no use: out at every size, as "no effect" is for any other place. There is only this one,
+// so the player's "once more" has to take the mark back (rm_again).
+static void rm_useless(RmRec *r, int k)
+{
+    rm_mark(r, k, 0);
+    r->open = r->pick = -1; r->ok = r->again = 0; r->none = 1;
+}
+static int rm_again(RmRec *r)   // 1 = there was something to forget
+{
+    int n = 0;
+    if (!r->small && !r->flat) return 0;
+    for (int i = 0; i < r->ntried; i++) {
+        r->tried[i].why &= (uint16_t)~1;
+        if (r->tried[i].why) r->tried[n++] = r->tried[i];
+    }
+    r->ntried = n;
+    r->small = r->flat = r->none = 0;
+    return 1;
 }
 // What the menu says when a start at this mode has no candidate: OPT_RM_NOSIZE = another size is still possible, OPT_RM_CRASHED = it would be, but
 // for the crashes.
@@ -494,6 +523,8 @@ static struct {
     uint32_t from;   // the scan they began with
     int sure;        // the verdict has seen the scene
     int small;       // gv_scene_small: no measurement of the targets takes that back
+    int flat_s, flat;                // rm_flat: seconds of the scene without effect; this trial has counted
+    uint32_t flat_n, flat_scan, flat_flips;   // scans of it; the last one; the flips a second ago
     BetaWatch watch;
     int memo;        // rm_memo has looked
     int asked;       // rm_size_note has looked for the note of an earlier start
@@ -650,6 +681,7 @@ static void rm_last_start(void)
         const int left = r->left, again = r->retry || (!g_cfg.render_mode && r->crashed >= RM_MAX_CRASHED);
         if (left && crash && !g_rm_excused) { r->crashed++; rm_blame(); }   // its candidate has a mark already, and the crash is the trial's all the same (RM_TRYING)
         if (again) r->crashed = 0;
+        if (!g_cfg.render_mode && rm_again(r)) { STAGE("RENDER MODE: switched off -> the next size chosen is tried again"); rm_save(); }
         r->left = r->retry = 0;
         if (left || again) {
             STAGE("RENDER MODE: %s, crashed trials: %d of %d", again ? "asked again" : crash ? "the last start crashed with a size that had no effect or was refused" : "the last start ended without a crash report", r->crashed, RM_MAX_CRASHED);
@@ -822,12 +854,60 @@ static void rm_refused(uint32_t w, uint32_t h)
     }
     rm_unlock();
 }
+static int rm_change(int m);
+// The code that asks for the size gives the game its own again, in the running game: what rm_live does for "off", but the row stays and the record
+// says why. Whoever asks for the list of ratios has made its targets already: that one goes on until the game ends.
+static void rm_back(void)
+{
+    RmRec *r = g_rm.r;
+    const int ratio = g_rs.c[0].kind == RS_RATIO;
+    rm_useless(r, g_rm.k);
+    if (ratio) {
+        g_rm.result = 0; g_rm.small = 1; g_rm.st = OPT_RM_NONE; g_rm_trying = 0;
+        r->left = g_rm_left = 1;   // a crash from here on is still its own
+        rm_save();
+        return;
+    }
+    // The pointers are asked all or none, and one of code that has not run is empty: then the finished object of the variable tells. Neither of them: no number
+    // is made up (100 is not what every game has: 71 on a Pro). rm_live goes on asking, and the next start is the game's own in any case
+    if (g_us_by == 1 && !g_us_game && !(g_us_game = us_game(&g_us, g_us_own, vcfg_va_readable))) g_us_game = rs_ue_value(&g_rs_ue, vcfg_va_readable);
+    rm_change(g_rm.want);
+    g_rm_left = g_us_by == 1 && !g_us_game;
+    if (g_rm_left) { r->left = 1; rm_save(); }
+}
+// Is there a target of the size that the changed number makes of the game's? On a Pro the sizes of the modes are those VideoOut takes, and the percentage
+// is rounded: 53 percent of 3840x2160 gave 2036x1144 where the verdict asks for 1920x1080 (CUSA07187, and 47 percent 1805x1016 in CUSA37522; players' logs of
+// 2.38-beta5). That "no effect" is wrong: nothing is counted.
+static int rm_follows(void)
+{
+    const int kind = g_rs.c[0].kind, ratio = kind == RS_RATIO;
+    const float s = kind == RS_READER ? us_float(g_rm_pct[g_rm.mode]) / 100.0f : kind == RS_RATE && g_rr_put > 0.0f ? g_rr_put : rr_share(g_rm.mode);
+    const uint32_t w = ratio ? g_rm_full.w : g_rm_full.so_w, h = ratio ? g_rm_full.h : g_rm_full.so_h;
+    return gv_has_target((uint32_t)((float)w * s + 0.5f), (uint32_t)((float)h * s + 0.5f));
+}
+// "No effect" stands, and it is the scene that says so: depth tested draws, our menu closed, the game running. Once per trial
+static int rm_flat(uint32_t flips)   // 1 = this trial counts now
+{
+    uint32_t w, h;
+    const uint32_t scans = gv_target_scans(), was = g_rm.flat_flips;
+    g_rm.flat_flips = flips;
+    if (g_rm.flat || g_rm.small || g_rm.result != 0 || g_rm.mode == RM_HALF || flips == was || g_menu_open) return 0;
+    if (gv_main_target(&w, &h) < 128u || gv_scene_target(&w, &h) < RM_ZDRAWS || rm_follows()) return 0;
+    g_rm.flat_n += scans != g_rm.flat_scan;
+    g_rm.flat_scan = scans;
+    if (++g_rm.flat_s < RM_FLAT_S || g_rm.flat_n < RM_FLAT_SCANS) return 0;
+    return g_rm.flat = 1;
+}
 static void rm_io_step(void)
 {
     RmRec *r = g_rm.r;
     if (g_is_neo > 0 && !g_rm_sized && g_cfg.render_mode > 0 && !g_rs_file) rm_size_note();
     if (r && !g_cfg.render_mode && r->crashed >= RM_MAX_CRASHED) {   // switched off by the player: the next choice of a size asks again
         r->crashed = 0;
+        rm_save();
+        lg("RENDER MODE: switched off -> the next size chosen is tried again\n");
+    }
+    if (r && !g_cfg.render_mode && rm_again(r)) {
         rm_save();
         lg("RENDER MODE: switched off -> the next size chosen is tried again\n");
     }
@@ -860,7 +940,16 @@ static void rm_io_step(void)
 #ifdef GV_HAS_SCENE_SMALL
     // The scan-out is 1920x1080 as ever and the scene alone is smaller: that is a success only where the game enlarges it. CUSA07408 on a PS4 Pro shows
     // 1280x720 in the corner (Discord, 31.12.2026), and rm_scene had called it "works". The place is not used again at any size, also one that was proven so
-    if (flips >= RM_FLIPS && g_rm.result != 0 && g_ups.own_w == g_rm_full.so_w && g_ups.own_h - g_rm_full.so_h < 16u && !rm_is_reader(&g_rs) && gv_scene_small()) {
+    const int reader = rm_is_reader(&g_rs), alike = flips >= RM_FLIPS && g_ups.own_w == g_rm_full.so_w && g_ups.own_h - g_rm_full.so_h < 16u;
+    // The same with r.ScreenPercentage at 75 (an Unreal title at 1920x1080, a player's photo, 2.1.2027). These engines draw into targets that can be larger than the
+    // scene and enlarge a part of them, so there only the draw on the display buffer itself counts
+    if (reader && alike && !g_rm.small && gv_scene_small() > 1) {
+        lg("RENDER MODE: %ux%u: the game shows the scene as small as it is -> its own size again\n", g_rm_w[g_rm.mode], g_rm_h[g_rm.mode]);
+        r->small = 1;
+        rm_back();
+        return;
+    }
+    if (!reader && alike && g_rm.result != 0 && gv_scene_small()) {
         if (r->pick == g_rm.k) r->ok = 0;
         rm_result(0, 1);
         g_rm.small = 1;
@@ -889,6 +978,12 @@ static void rm_io_step(void)
                g_rm_w[g_rm.mode], g_rm_h[g_rm.mode], g_ups.own_w, g_ups.own_h, w, h, draws, good ? "works" : "no effect");
         }
     } else if (flips >= RM_FLIPS && g_ups.own_w && g_rm.result < 0) g_rm.result = 1;   // proven before: only a crash report counts from here
+    if (rm_is_reader(&g_rs) && rm_flat(flips)) {
+        r->flat++;
+        lg("RENDER MODE: no effect on the scene for a minute, %d of %d%s\n", r->flat, RM_FLATS, r->flat < RM_FLATS ? "" : " -> its own size again");
+        if (r->flat >= RM_FLATS) { rm_back(); return; }
+        rm_save();
+    }
     // Half was asked for and this start runs at 1280x720 for it: could it be shown? Where the scan-out is still 1920x1080, always.
     if (g_rm.want == RM_HALF && g_rm.mode != RM_HALF && !g_rm.room && flips >= RM_FLIPS && rm_proven(r, g_rm.k, g_rm.mode)) {
         const int room = g_ups.own_w == UPS_OUT_W || g_ups.half ? RM_ROOM : 0;
@@ -936,6 +1031,7 @@ static int rm_change(int m)   // 0 = not possible
     g_rm.st = k >= 0 ? proven ? OPT_RM_ON : OPT_RM_TRY : want ? rm_over(&g_rs, r) : 0;
     g_rm_trying = k >= 0 && !proven;
     g_rm.result = g_rm.last = -1; g_rm.same = g_rm.sure = g_rm.small = 0;
+    g_rm.flat_s = g_rm.flat = 0; g_rm.flat_n = 0;
     memset(&g_rm.watch, 0, sizeof(g_rm.watch));
     if (k >= 0) lg("RENDER MODE: the running game reads %u%% now (%s, %s)\n", g_rm_pct[m], g_us_by == 1 ? "room" : g_us_by == 2 ? "pointer" : "rate", proven ? "proven" : "on trial");
     else lg("RENDER MODE: the running game reads its own value again\n");

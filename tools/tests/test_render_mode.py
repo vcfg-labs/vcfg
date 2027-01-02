@@ -42,6 +42,9 @@ K. Unreal in the running game: another mode, or off, acts within two seconds, th
 I. the scan-out stays 1920x1080 and the scene alone gets the size: that works too. Only a frame of the scene decides (a menu
    does not, however long), in two scans that agree; a target that has the size by chance below a 1080p scene does not
    count; a game that is never scanned, or never shows a scene, does not hold up the search.
+P. the code that asks for the size (Unreal, a rate, a list of ratios) and a scene that stays small on the screen: the game has its own value back in the
+   running game, by the pointer, the object or later, never a made up one; the record leaves the title alone until off and on or RETRY. "No effect" on
+   the scene for a minute in three starts does the same; menus, title screens, a stopped game, and a Pro's scene that has the percentage's size do not.
 Then the same program with a broken copy of the header has to fail (the mark, the ranking, the limit, the blame, the verdicts).
 """
 import concurrent.futures
@@ -1390,10 +1393,90 @@ static void m_crashes(void)
       r[0] = r[1] = r[2] = r[3] = w; CHECK(rm_write(t, sizeof(t), g_title_id, r, 4) > 0, "four full lines fit"); }
     clean();
 }
+/* the code that asks for the size, and it is no use: the scene stays small on the screen, or shows no effect in three starts. The game has its own value back */
+static const char *const p_none = "does not work in this game, set Off";
+static int p_out(void) { RmRec r = now(); return r.none == 1 && r.pick == -1 && r.open == -1 && !r.ok && rm_why(&r, 0) == 1 && g_rm.k < 0 && !g_rm_trying && !rm_now() && row_ok(g_cfg.render_mode, p_none); }
+static void p_scene(int s, uint32_t w, uint32_t h) { g_ups.own_w = g_rm_full.so_w; g_ups.own_h = g_rm_full.so_h; g_tz = 40; g_sz = 500; frames(s, g_rm_full.so_w, g_rm_full.so_h, w, h, 900); g_tz = g_sz = 0; }
+static void p_small(void)
+{
+    static uint8_t img[sizeof(g_img)];
+    float *v;
+    for (int from = 0; from <= 3; from += 3) for (int m = 1; m <= 4; m++) {   /* the row off at the start, or on; a proven size too */
+        reader_image(); start(from); keep(); memcpy(img, g_img, sizeof(img)); g_cfg.render_mode = m; follow(60, 0); const float p = code_reads(); CHECK(p < 84.0f && !now().none, "mode %d: %.1f", m, p);
+        g_small = 1; follow(10, 0); CHECK(code_reads() == p && !now().small, "through a target in between: nobody knows");
+        g_small = 2; v = (float *)(g_img + HEAP + 0x148); follow(1, 0); CHECK(code_reads() == 90.0f && v[0] == 90.0f && now().small && p_out() && !g_rm_left && !now().left, "from %d, mode %d: its own again, %.1f %s", from, m, code_reads(), fs_get(REC));
+        if (!from) CHECK(!memcmp(img, g_img, sizeof(img)), "every byte is back");
+        g_small = 0; follow(30, 0); v[0] = v[1] = 80.0f; follow(2, 0); CHECK(code_reads() == 80.0f && p_out(), "the game's settings count: %.1f", code_reads());
+        start(m); CHECK(!touched() && p_out() && g_rm.n == 1, "the next start leaves it alone: %s", fs_get(REC));
+        start(5 - m); CHECK(!touched() && p_out(), "at every size");
+        snprintf(g_app, sizeof(g_app), "01.00"); g_title_upgraded = 1; start(m); g_title_upgraded = 0; CHECK(!touched() && p_out(), "a new plugin does not ask again, as for every place without effect: %s", fs_get(REC));
+        start(0); CHECK(!touched() && row(0) == OPT_RM_OPEN && !now().none && !now().small && !now().ntried, "off: %s", fs_get(REC));
+        start(m); CHECK(reads() != 0.0f && g_rm_trying, "and on: asked again");
+        /* off and on in the running game */
+        keep(); g_small = 2; follow(40, 0); g_small = 0; CHECK(p_out(), "again"); g_cfg.render_mode = 0; follow(3, 0); CHECK(!now().none && !now().ntried && row_ok(0, ""), "off: %s", fs_get(REC));
+        g_cfg.render_mode = m; follow(3, 0); CHECK(code_reads() == p && g_rm_trying, "on: %.1f %s", code_reads(), fs_get(REC));
+    }
+    /* RETRY in the launcher deletes a record with "none 1" */
+    reader_image(); start(3); keep(); g_small = 2; follow(40, 0); g_small = 0; CHECK(p_out(), "small"); sceKernelUnlink(REC); start(3); CHECK(reads() != 0.0f, "RETRY");
+    /* the game's own value: one pointer is empty, and the finished object tells; neither: nothing is made up, a crash is still ours, and it comes when it is known */
+    reader_image(); start(3); unreal(); g_small = 2; p_scene(40, 1280, 720); CHECK(reads() == 90.0f && p_out() && !g_rm_left, "by the object: %.1f", reads());
+    reader_image(); start(3); p_scene(40, 1280, 720); CHECK(reads() == 66.666664f && p_out() && g_rm_left && now().left, "not known: %.1f %s", reads(), fs_get(REC)); keep(); sec(30); CHECK(reads() == 90.0f, "known now: %.1f", reads());
+    reader_image(); start(3); p_scene(40, 1280, 720); die(); start(3); CHECK(!touched() && now().crashed == 1 && !now().left, "a crash of that start: %s", fs_get(REC));
+    g_small = 0;
+    /* the scan-out is another one: nobody asks */
+    reader_image(); start(3); keep(); g_small = 2; g_small_asked = 0; g_ups.own_w = 1280; g_ups.own_h = 720; frames(60, 1280, 720, 0, 0, 900); CHECK(!g_small_asked && reads() != 90.0f, "a smaller scan-out"); g_small = 0;
+    /* a render rate, the player's own one too; a list of ratios goes on until the game ends */
+    for (int own = 0; own < 2; own++) { rate_image(); start(3); volatile float *r = rate_object(own ? 0.9f : 1.0f); rate_play(60, r, 1); g_small = 2; rate_play(2, r, 1); g_small = 0; CHECK(*r == (own ? 0.9f : 1.0f) && p_out(), "the rate %.3f: %s", *r, fs_get(REC)); rate_play(60, r, 1); CHECK(*r == (own ? 0.9f : 1.0f) && p_out(), "and it stays"); start(3); CHECK(!touched() && p_out(), "the next start"); }
+    for (int report = 0; report < 2; report++) {
+        ratio_image(); start(3); ratio_play(60, 1); g_small = 2; ratio_play(60, 1); g_small = 0; CHECK(ratio_now() == 2 && now().none && now().small && now().left && g_rm_left && !rm_now() && row_ok(3, p_none), "ratio: %s", fs_get(REC));
+        if (report) die(); start(3); CHECK(!touched() && p_out() && now().crashed == report, "ratio, the next start: %s", fs_get(REC)); start(0); start(3); CHECK(ratio_now() == 2, "off and on");
+    }
+}
+static void p_flat(void)
+{
+    reader_image();
+    for (int i = 1; i <= 3; i++) {   /* the scene keeps its size: two starts as ever, the third one ends it */
+        start(3); keep(); p_scene(90, 1920, 1080); CHECK(reads() == 66.666664f && row_ok(3, "no effect so far, play on or set Off") && now().flat == i - 1, "start %d, under a minute: %s", i, fs_get(REC));
+        p_scene(40, 1920, 1080); CHECK(now().flat == i && (i < 3 ? reads() == 66.666664f && !now().none && !now().ntried : reads() == 90.0f && p_out()), "start %d: %.1f %s", i, reads(), fs_get(REC));
+        p_scene(200, 1920, 1080); CHECK(now().flat == i, "once in a start: %s", fs_get(REC));
+    }
+    start(3); CHECK(!touched() && p_out(), "left alone"); start(0); start(3); CHECK(reads() != 0.0f && !now().flat, "off and on: %s", fs_get(REC));
+    /* the scene has the size after all: from the beginning again */
+    reader_image(); for (int i = 0; i < 2; i++) { start(3); keep(); p_scene(140, 1920, 1080); } CHECK(now().flat == 2, "two"); p_scene(60, 1280, 720); CHECK(!now().flat && now().pick == 0 && (now().ok & 9) == 9, "it works: %s", fs_get(REC));
+    /* no scene: a flat menu, one without depth tested draws, our menu open, a game that stands, a title screen for 50 seconds */
+    for (int k = 0; k < 5; k++) {
+        reader_image(); for (int i = 0; i < 5; i++) {
+            start(3); keep(); g_ups.own_w = 1920; g_ups.own_h = 1080;
+            if (k == 0) frames(300, 1920, 1080, 0, 0, 40); else if (k == 1) frames(300, 1920, 1080, 1920, 1080, 900);
+            else if (k == 2) { p_scene(40, 1920, 1080); g_menu_open = 1; g_menu_edit.render_mode = 3; p_scene(300, 1920, 1080); g_menu_open = 0; }
+            else if (k == 3) { p_scene(40, 1920, 1080); g_sz = 500; for (int s = 0; s < 300; s++) sec(0); g_sz = 0; } else p_scene(85, 1920, 1080);
+        }
+        CHECK(!now().flat && !now().none && reads() == 66.666664f, "k %d: %s", k, fs_get(REC));
+    }
+    /* seldom looked at, one frame in 50 seconds: behind the verdict it takes two more of them */
+    { reader_image(); start(3); keep(); g_every = 50; uint32_t at = 0; for (int i = 0; i < 900 && !now().flat; i++) { p_scene(1, 1920, 1080); if (g_rm.result < 0) at = gv_target_scans(); } g_every = 1; CHECK(now().flat == 1 && gv_target_scans() >= at + 3u, "%u looks behind %u: %s", gv_target_scans() - at, at, fs_get(REC)); }
+    /* players' Pros at 4K: the scene has what 53 and 47 percent make of it, the verdict asks for another size. Nothing may be taken away there */
+    static const struct { const char *size; int m; float pct; uint32_t w, h; } pro[2] = { { "3840x2160 2721x1531 end\n", 2, 53.0f, 2036, 1144 }, { "3840x2160 2716x1528 end\n", 3, 47.0f, 1805, 1016 } };
+    for (int k = 0; k < 2; k++) for (int other = 0; other < 2; other++) {
+        reader_image(); g_is_neo = 1; fs_put(SIZE, pro[k].size);
+        for (int i = 0; i < 4; i++) { start(pro[k].m); if (i < 3) CHECK(reads() == pro[k].pct, "%.1f percent", reads()); keep(); p_scene(150, other ? 2720 : pro[k].w, other ? 1530 : pro[k].h); CHECK(g_rm.result == 0 || g_rm.k < 0, "no effect, by the size of the mode"); }
+        CHECK(other ? p_out() : !now().flat && !now().none && reads() == pro[k].pct, "a Pro, %d %d: %s", k, other, fs_get(REC)); g_is_neo = 0;
+    }
+    /* half the size has a verdict of its own; a rate; the sizes of the running game count like starts */
+    reader_image(); start(4); keep(); p_scene(300, 1920, 1080); { RmRec r = now(); CHECK(!r.flat && rm_why(&r, 0) == 1 << 4, "half: %s", fs_get(REC)); }
+    rate_image(); for (int i = 0; i < 3; i++) { start(3); volatile float *r = rate_object(1.0f); rate_play(140, r, 0); CHECK(i < 2 ? *r == 0.6667f : *r == 1.0f && p_out(), "a rate, start %d: %.3f %s", i, *r, fs_get(REC)); }
+    reader_image(); start(3); keep(); for (int m = 3; m >= 1; m--) { g_cfg.render_mode = m; p_scene(140, 1920, 1080); } CHECK(code_reads() == 90.0f && p_out(), "three sizes in one game: %.1f %s", code_reads(), fs_get(REC));
+    /* the record */
+    { RmRec r[RM_LINES], q[RM_LINES]; char t[RM_TEXT]; memset(r, 0, sizeof(r));
+      for (int i = 0; i < RM_LINES; i++) { r[i].list = 0xFFFFFFFFu; snprintf(r[i].app, 8, "99.999"); r[i].none = 1; r[i].pick = r[i].open = 359; r[i].ok = 63; r[i].mode = 4; r[i].again = r[i].crashed = 99; r[i].crash = 9007199254740991LL; r[i].foreign = r[i].left = r[i].counts = r[i].small = 1; r[i].flat = 3;
+          for (int j = 0; j < RM_TRIED; j++) { r[i].tried[j].k = (uint16_t)(344 + j); r[i].tried[j].why = 31; } r[i].ntried = RM_TRIED; }
+      CHECK(rm_write(t, RM_TEXT, "TITLE00001", r, RM_LINES) > 0 && rm_read(t, "TITLE00001", q) == RM_LINES && !memcmp(&q[3], &r[3], sizeof(r[0])), "the longest record: %s", t); }
+    clean();
+}
 int main(int argc, char **argv)
 {
     g_talk = argc > 1; (void)argv;
-    m_crashes(); a_off(); b_search(); c_proven(); c_other_sizes(); c_menu(); c_memo(); d_closed(); e_record(); f_flags(); g_unreal(); g_reader(); i_scene(); j_half(); k_live(); l_rate(); l_menu(); l_ratio(); l_scaler(); l_places(); l_rounding(); l_menus(); l_wanted(); l_file(); m_shares(); n_pro(); o_refused(); h_menu();
+    m_crashes(); a_off(); b_search(); c_proven(); c_other_sizes(); c_menu(); c_memo(); d_closed(); e_record(); f_flags(); g_unreal(); g_reader(); i_scene(); j_half(); k_live(); l_rate(); l_menu(); l_ratio(); l_scaler(); l_places(); l_rounding(); l_menus(); l_wanted(); l_file(); m_shares(); n_pro(); o_refused(); h_menu(); p_small(); p_flat();
     printf("%d failures\n", bad);
     return bad != 0;
 }
@@ -1549,6 +1632,27 @@ for name, a, b in (
     ("crashed_not_written", "g_rm_left = g_rm.r->left = 0;\n    rm_save();", "g_rm_left = 0;"),
     ("crashed_row", "    if (want && g_rm.r && rm_next(&g_rs, g_rm.r, want) < 0 && rm_left(&g_rs, g_rm.r, want) >= 0) return OPT_RM_CRASHED;", "    ;"),
     ("crashed_row_on", "    if (g_rm.st == OPT_RM_CRASHED && (!want || rm_next(&g_rs, g_rm.r, want) >= 0)) return OPT_RM_OPEN;", "    ;"),
+    ("small_reader", "gv_scene_small() > 1)", "0)"),
+    ("small_via", "gv_scene_small() > 1)", "gv_scene_small())"),
+    ("back_live", "    rm_change(g_rm.want);\n", "    g_rm.k = -1;\n"),
+    ("back_mark", "    rm_mark(r, k, 0);\n    r->open = r->pick = -1;", "    r->open = r->pick = -1;"),
+    ("back_object", "g_us_game = rs_ue_value(&g_rs_ue, vcfg_va_readable);", ";"),
+    ("back_ratio", "const int ratio = g_rs.c[0].kind == RS_RATIO;\n    rm_useless", "const int ratio = 0;\n    rm_useless"),
+    ("back_left", "if (g_rm_left) { r->left = 1; rm_save(); }", ""),
+    ("again_start", "if (!g_cfg.render_mode && rm_again(r)) {", "if (0) {"),
+    ("again_live", "if (r && !g_cfg.render_mode && rm_again(r)) {", "if (0) {"),
+    ("again_mark", "r->tried[i].why &= (uint16_t)~1;", ";"),
+    ("flat_title", "#define RM_FLAT_S 60 ", "#define RM_FLAT_S 5 "),
+    ("flat_looks", "#define RM_FLAT_SCANS 3u", "#define RM_FLAT_SCANS 0u"),
+    ("flat_one", "#define RM_FLATS 3 ", "#define RM_FLATS 1 "),
+    ("flat_scene", "gv_scene_target(&w, &h) < RM_ZDRAWS || rm_follows()", "rm_follows()"),
+    ("flat_follows", " || rm_follows()) return 0;", ") return 0;"),
+    ("flat_once", "if (g_rm.flat || g_rm.small", "if (g_rm.small"),
+    ("flat_open", "flips == was || g_menu_open) return 0;", "flips == was) return 0;"),
+    ("flat_still", "flips == was || g_menu_open) return 0;", "g_menu_open) return 0;"),
+    ("flat_works", "    if (seen) r->flat = 0;\n", ""),
+    ("flat_half", "g_rm.result != 0 || g_rm.mode == RM_HALF ||", "g_rm.result != 0 ||"),
+    ("flat_live", "g_rm.flat_s = g_rm.flat = 0; g_rm.flat_n = 0;", ""),
     ("verdict", "return draws < 128u || (t_w <= so_w + 16u && t_h <= so_h + 16u);", "return 1;"),
 ):
     assert RMODE.count(a) == 1, name
